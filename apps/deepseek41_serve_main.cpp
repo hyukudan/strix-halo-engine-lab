@@ -34,8 +34,8 @@
 //       [--prefix-cache-dir DIR [--prefix-cache-disk-mb 0]] [--prefix-before-tail] [--prefix-session-snapshots]
 //       [--cache-profile agent|off] [--no-prefix-cache] [--no-prefix-disk] [--no-prefix-before-tail]
 //       [--no-prefix-session-snapshots] [--prefix-inrun-snapshots [--prefix-inrun-reach 0]] [--no-prefix-inrun-snapshots] (agent default)
-//       [--dspark DSPARK.gguf [--dspark-window controller|expert:GBps|fixed:R] [--dspark-vocab SPEC] [--dspark-ranks 2|1]
-//        [--dspark-max-inflight 4] [--no-graphs]]   (drafts on both ranks by default; plain steps while > N requests are in flight)
+//       [--dspark DSPARK.gguf [--dspark-window controller|balanced|expert:GBps|fixed:R] [--dspark-vocab SPEC] [--dspark-ranks 2|1]
+//        [--dspark-max-inflight 4] [--no-graphs]]   (drafts on both ranks by default; plain steps while > N sequences participate)
 //       [--hetero-listen HOST:PORT --hetero-token-file FILE [--hetero-cut 22] [--hetero-groups 2|1]]   (split decode, see below)
 //   strix-deepseek41-serve MODEL.gguf --describe-json: tensormeld/engine-describe-v1 (roles, capabilities, group mode and the
 //       model's parts descriptor, from the file header only)
@@ -312,7 +312,7 @@ struct Args : strix::deepseek41::ServeCachePolicy {
     std::uint32_t dspark_ranks = 2;  // 2 (default since P17.2): a drafter on each rank, requests draft on rank slot % 2; 1: rank 0
     bool decode_logits_fnv = false;
     bool allow_graphs = true;  // --no-graphs vetoes target and draft graphs on this rank
-    // --dspark-max-inflight: draft only while <= N requests are in flight (0: always). Unset: every request that can hold
+    // --dspark-max-inflight: draft only while <= N sequences participate (0: always). Unset: every request that can hold
     // its row plus a draft in one step (serve::drafting_lanes of the step rows: 4 at 8 rows, 8 at the model's 16).
     std::uint32_t dspark_max_inflight = UINT32_MAX;
     std::uint32_t dspark_seed_rows = 128;  // the device prefill keeps the inputs of its last rows for the drafter (0: none)
@@ -830,14 +830,12 @@ const serve::PrefillGroupPolicy& prefill_group_policy() {
     return policy;
 }
 
-// --serve-route cohort: the shared CohortSession plans the groups, so its limits come from the device prefill's group
-// pass (one chunk, PrefillOptions::chunk_rows; serve::PrefillGroupPolicy::sized_to_pass) instead of the native lead's
-// whole-prefill threshold above (sched min_rows): the meas15 C8 burst of eight ~347-row prompts shares passes two by
-// two instead of eight solo passes. The native lead groups only below its min_rows and keeps the short storage.
+// Both cohort and the native idle scheduler can use a physical pass.
+// Explicit policy limits still win. Keep non-native storage unchanged.
 const serve::PrefillGroupPolicy& route_group_policy(const Args& a) {
     static const auto sized = strix::deepseek41::pair_defaults::serve_prefill_group_policy(
         true, [](const char* key) { return strix::envcfg::text(key); });
-    return a.cohort() ? sized : prefill_group_policy();
+    return (a.cohort() || (!a.native_experts.empty() && a.slots > 1U)) ? sized : prefill_group_policy();
 }
 
 // DAYAUDIT 4: both ranks right after building their prefill (before the disk reconcile), with the prefill present on
@@ -890,6 +888,22 @@ strix::deepseek41::PrefillOptions slot_prefill_options(const Args& a, BatchForwa
     const auto members = std::min(gp.max_members, a.slots);
     if (members >= 2U && gp.storage_rows(a.context) >= kMinRows &&
         strix::deepseek41::DevicePrefill::group_options_supported(resolved)) {
+        // An explicitly enlarged native burst must still fit a single physical
+        // pass. Keep the default projection tile for ordinary and solo servers.
+        if (!a.cohort() && gp.explicit_rows && gp.explicit_short_rows && !a.native_experts.empty() &&
+            !a.prefill_rows_auto) {
+            // Keep the projection and expert chunks commensurate. Do not
+            // exceed the explicitly allocated scratch or the tested burst width.
+            const auto passes = std::min({gp.max_rows, o.max_rows, 10240U}) / o.chunk_rows;
+            if (passes > 1U) {
+                o.chunk_rows *= passes;
+                o.moe_chunk_rows = o.chunk_rows;
+                // Group passes compute every layer in full. Use that same
+                // geometry for the solo dense route signatures: otherwise
+                // different suffix cone tails can split an entire burst.
+                o.cone = false;
+            }
+        }
         o.group_members = members;
         o.group_rows = gp.storage_rows(a.context);
     }
@@ -2170,8 +2184,8 @@ void follow(const Args& initial, BatchForward& fwd, strix::dist::Communicator& c
     ready.set("group_id", serve::Json(a.group_id));
     ready.set("epoch", serve::Json(a.epoch));
     // the same FAST qualification as rank 0 (the agreement is the pair minimum either way)
-    if (prefill) (void)pair_group_agreement(fwd, prefill_group_policy(),
-                                            serve::qualify_fast(prefill->group_capacity(), prefill_group_policy(), strix::ds41::kGroupFastQualified));
+    if (prefill) (void)pair_group_agreement(fwd, route_group_policy(a),
+                                            serve::qualify_fast(prefill->group_capacity(), route_group_policy(a), strix::ds41::kGroupFastQualified));
     if (prefill) prefill->reconcile(fwd, 1U);
     warm_up(a, fwd, prefill, stage, dog, 1U);
     event(ready);
@@ -2822,7 +2836,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
     dog.pause(false);
     const bool pair_import_commit = a.pair_import_commit;
     const auto sched = strix::deepseek41::sched::options_from_env(a.device_prefill);  // STRIX_DS41_SERVE_SCHED (device: interleave unless =off)
-    const auto group_policy_own = prefill_group_policy();  // STRIX_SERVE_PREFILL_GROUP (serving-only, family default auto), resolved once
+    const auto group_policy_own = route_group_policy(a);  // STRIX_SERVE_PREFILL_GROUP (serving-only, family default auto), resolved once
     if (sched.mode != strix::deepseek41::sched::Mode::off) {
         if (!a.device_prefill) throw std::invalid_argument("STRIX_DS41_SERVE_SCHED needs --prefill-path device");
         std::fprintf(stderr, "sched: %s (starvation %.1f s, T_dev = %.3f + %.5f P s, unit %u rows, budget %u units / %.0f ms, MoE chunk %u, tasks from %u rows)\n", strix::deepseek41::sched::mode_name(sched.mode),
@@ -2862,13 +2876,19 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
             so.coop = dspark_coop(a).effective;
             so.exchange = [&](std::span<const std::byte> out, std::span<std::byte> in) { fwd.exchange_host(out, in); };
         }
+        if (a.dspark_window == "balanced") {
+            so.fixed_rows = 4U;
+            // A lookup can turn an eight-row plain sample into a nine-row
+            // verify even with drafts disabled. Keep the two prices isolated.
+            so.lookup = false;
+        }
         if (a.dspark_window.rfind("fixed:", 0) == 0) so.fixed_rows = static_cast<std::uint32_t>(std::stoul(a.dspark_window.substr(6)));
         if (stage) so.step_seconds = [&] { return hetero_step_seconds; };  // the split step's wall (FRONT wait, forward, TAIL)
         so.calib = serve_warm_on() && stage == nullptr;  // with the warm-up (split decode skips it)
         spec = std::make_unique<strix::deepseek41::BatchSpeculator>(fwd, drafter.get(), a.slots, so);
         if (w) log_dspark_memory(0U, w->weights, a, free_before, fwd.device_memory().first);
         std::cerr << "strix serve: DSpark windows in the batch steps (drafter " << (w ? a.dspark : std::string("copy")) << ", window " << a.dspark_window << ", ranks "
-                  << (drafter ? a.dspark_ranks : 1U) << ", drafting while <= " << a.dspark_max_inflight << " requests in flight (0: always))" << std::endl;
+                  << (drafter ? a.dspark_ranks : 1U) << ", drafting while <= " << a.dspark_max_inflight << " participating sequences (0: always))" << std::endl;
     }
     const auto prefill_owner = make_prefill(a);  // after the drafter (follow() does the same)
     SlotPrefill* const prefill = prefill_owner.get();
@@ -3950,20 +3970,57 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
     bool worked = false;  // a step or a prefill since the last quiesce (GPU-direct: a receive may be posted early)
     const bool comm_direct = comm != nullptr && comm->device_exchange() != nullptr;
     strix::deepseek41::serve_observe::StepDraftTally<BatchSequence> tally;  // drafts per request of a step
+    // A wide verification pass can cost several plain passes on UMA. Price
+    // committed tokens (including the anchor), independently by live width.
+    // Probe the losing arm once per 32 rounds and draft new lanes together.
+    struct WindowPrice {
+        double plain = 0.0, draft = 0.0;
+        unsigned rounds = 0;
+        bool choose(bool fresh) {
+            ++rounds;
+            if (fresh || !draft) return true;
+            if (!plain) return false;
+            return (draft <= plain) != (rounds % 32U == 0U);
+        }
+        void observe(bool wide, double seconds, std::size_t emitted) {
+            if (!emitted) return;
+            auto& price = wide ? draft : plain;
+            const double sample = seconds / static_cast<double>(emitted);
+            price = price ? 0.8 * price + 0.2 * sample : sample;
+        }
+    };
+    std::array<WindowPrice, BatchForward::extended_max_rows + 1U> prices{};
+    const bool balanced = a.dspark_window == "balanced";
     // the next step's rows of `seqs` (DSpark windows or plain rows)
     const auto plan_seqs = [&](std::vector<BatchSequence*>& seqs) {
         strix::deepseek41::PlannedStep planned;
         if (spec) {  // a window never emits past max_tokens or the context
-            std::vector<std::uint32_t> remaining;
+            // All planners select a subsequence of running, including parity groups.
+            std::array<std::uint32_t, BatchForward::extended_max_rows> limits;
+            if (seqs.size() > limits.size()) throw std::logic_error("too many DSpark lanes");
+            auto remaining = std::span(limits).first(seqs.size());
+            std::size_t next = 0;
+            const auto share = fwd.row_limit() / std::max<std::size_t>(1U, seqs.size());
             for (const auto& r : running) {
-                if (std::find(seqs.begin(), seqs.end(), &r->seq) == seqs.end()) continue;  // not in this step (interleave)
-                const std::uint64_t left = request(*r).job.max_tokens > r->seq.generated.size() ? request(*r).job.max_tokens - r->seq.generated.size() : 1U;
+                if (next == seqs.size()) break;
+                if (&r->seq != seqs[next]) continue;
+                const auto max_tokens = request(*r).job.max_tokens;
+                const std::uint64_t left = max_tokens > r->seq.generated.size() ? max_tokens - r->seq.generated.size() : 1U;
                 const std::uint64_t room = a.context > r->seq.position + 1U ? a.context - r->seq.position - 1U : 1U;
-                remaining.push_back(static_cast<std::uint32_t>(std::max<std::uint64_t>(1U, std::min(left, room))));
+                auto& limit = remaining[next++];
+                limit = static_cast<std::uint32_t>(std::max<std::uint64_t>(1U, std::min(left, room)));
+                // At saturation, price one extra row per participating lane.
+                if (balanced && seqs.size() >= 4U)
+                    limit = std::min(limit, 2U);  // one verified draft per lane
             }
-            // the drafting cap: above N requests in flight the steps are plain (DSpark gains little there and delays
-            // the prefills of new requests: campaign P17.1, C8 TTFT +45 %)
-            spec->allow_drafts(a.dspark_max_inflight == 0U || running.size() <= a.dspark_max_inflight);
+            if (next != seqs.size()) throw std::logic_error("unordered DSpark step");
+            // Only participating lanes consume verify rows.
+            bool allow = a.dspark_max_inflight == 0U || seqs.size() <= a.dspark_max_inflight;
+            if (balanced && allow && seqs.size() >= 4U) {
+                const bool fresh = std::any_of(seqs.begin(), seqs.end(), [](const auto* q) { return q->generated.size() == 1U; });
+                allow = share >= 2U && prices[seqs.size()].choose(fresh);
+            }
+            spec->allow_drafts(allow);
             planned = spec->plan(seqs, remaining);
         } else {
             planned = strix::deepseek41::plan_step(seqs, a.prompt_rows, fwd.row_limit());
@@ -4047,11 +4104,12 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         dog.progress();
         last_round = Clock::now();
         hetero_step_seconds = std::chrono::duration<double>(last_round - t0).count();
-        prof.count(plan.rows.size(), running.size(), spec && (a.dspark_max_inflight == 0U || running.size() <= a.dspark_max_inflight));
+        prof.count(plan.rows.size(), running.size(), spec && (a.dspark_max_inflight == 0U || seqs.size() <= a.dspark_max_inflight));
         std::uint32_t decode = 0;
         for (std::size_t r = 0; r < plan.rows.size(); ++r) decode += seqs[plan.owner[r]]->reading_prompt() ? 0U : 1U;
-        std::vector<BatchRow> kept_rows(plan.rows.begin(), plan.rows.end());
-        std::vector<std::uint32_t> kept_tokens(tokens.begin(), tokens.end());
+        std::vector<BatchRow> kept_rows;
+        std::vector<std::uint32_t> kept_tokens;
+        std::size_t emitted_count = seqs.size();
         if (spec) {  // verify the windows, commit, advance the sequences; the rows the commits dropped leave the history
             tally.begin(seqs, plan.owner);
             const auto commits = spec->finish(seqs, tokens);
@@ -4061,6 +4119,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
                 const auto d = tally.after(i, *seqs[i]);
                 const auto slot = seqs[i]->slot;
                 const auto neural = spec->neural_proposals(slot, d.proposed);
+                emitted_count += d.accepted;
                 if (!neural) continue;
                 for (auto& r : running) {
                     if (&r->seq != seqs[i]) continue;
@@ -4076,8 +4135,8 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
                 pending_commits.push_back(slot << 16U | k);
                 if (stage) stage->commit(slot, k);  // the FRONT drops the window's rejected rows with the slot's next step
             }
-            kept_rows.clear();
-            kept_tokens.clear();
+            kept_rows.reserve(plan.rows.size());
+            kept_tokens.reserve(tokens.size());
             for (std::size_t r = 0; r < plan.rows.size(); ++r) {
                 const auto slot = plan.rows[r].slot;
                 if (seen.at(slot)++ >= kept[slot]) continue;
@@ -4093,7 +4152,8 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
             // A snapshot's pending token can seed a subsequent greedy request.
             std::uint32_t writable = 0;
             for (const auto& r : running) writable |= static_cast<std::uint32_t>(r->writes.bit(r->seq.slot));
-            const auto cand = serve::CacheWrites::boundaries(prefill->on_step(kept_rows, kept_tokens), writable, sampled_slots);
+            const auto boundaries = spec ? prefill->on_step(kept_rows, kept_tokens) : prefill->on_step(plan.rows, tokens);
+            const auto cand = serve::CacheWrites::boundaries(boundaries, writable, sampled_slots);
             if (cand != 0U) {
                 Control snap;
                 snap.command = static_cast<std::uint32_t>(Command::heartbeat);
@@ -4114,6 +4174,8 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         prof.finish += std::chrono::duration<double>(Clock::now() - last_round).count();
         prof.last_end = Clock::now();
         prof.gaps.step_end(prof.last_end);
+        if (balanced && seqs.size() >= 4U && decode == plan.rows.size() && !pre)
+            prices.at(seqs.size()).observe(decode > seqs.size(), std::chrono::duration<double>(prof.last_end - t_loop).count(), emitted_count);
         if (run_on) {  // the step interval is the forward; planning, control and the commit work are host control
             std::uint64_t emitted = 0;
             for (const auto* seq : seqs)
@@ -4631,21 +4693,27 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
                         return request(*a0).submitted < request(*b0).submitted;
                     });
                     if (!waiting.empty()) {
-                        const auto pick = serve::select_waiting(waiting, sched.short_first,
+                        // A short-first pick in the middle discards all older candidates.
+                        // Preserve FIFO for an idle burst eligible for a shared pass.
+                        const bool idle_group = waiting.size() == running.size() && waiting.size() > 1U &&
+                            group_policy.groups() && group_capacity.members >= 2U &&
+                            waiting.front()->seq.prompt.size() < group_policy.short_rows;
+                        const auto pick = serve::select_waiting(waiting, sched.short_first && !idle_group,
                             [](const auto* r) { return r->seq.prompt.size(); },
                             [](auto* r) -> std::uint32_t& { return r->prefill_overtakes; });
                         auto& r = *waiting[pick];
                         const auto t_pf = (run_on || step_trace) ? Clock::now() : Clock::time_point{};
-                        // PFFIX (a): the waiting short prompts that need the same direct device prefill now (no resume possible: shorter
-                        // than one cache block; not mid-prefill: `active` is empty; not a task: below min_rows)
+                        // Long groups are indivisible. Once a decoder is live,
+                        // leave long arrivals on the resumable task path.
+                        const auto group_limit = idle_group ? group_policy.short_rows : sched.min_rows;
                         std::vector<Running*> group;
-                        if (group_policy.groups() && group_capacity.members >= 2U && r.seq.prompt.size() < sched.min_rows) {
+                        if (group_policy.groups() && group_capacity.members >= 2U && r.seq.prompt.size() < group_limit) {
                             std::vector<serve::GroupCandidate> cands;
                             // The selected head may have overtaken older requests. Only later
                             // arrivals may accompany it; retain indices in the original queue.
                             for (std::size_t i = pick; i < waiting.size(); ++i) {
                                 const auto* q = waiting[i];
-                                if (q->seq.prompt.empty() || q->seq.prompt.size() >= sched.min_rows || runtime.ticket_cancelled(q->owner)) continue;
+                                if (q->seq.prompt.empty() || q->seq.prompt.size() >= group_limit || runtime.ticket_cancelled(q->owner)) continue;
                                 if (prefill->has_cache() && q->seq.prompt.size() >= a.prefix_block) continue;
                                 const auto rows = static_cast<std::uint32_t>(q->seq.prompt.size());
                                 // DAYAUDIT 3: the group message carries no EmbedFrame and GroupMember no embeddings
@@ -6039,6 +6107,10 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
     if (expert.bytes_per_second != 0.0 && (a.world != 2U || a.dspark.empty() || a.no_spec || a.decode_route == serve::DecodeRoute::cohort ||
                                     (a.cohort() && !a.cohort_lane_spec)))
         throw std::invalid_argument("expert:GBps needs two-rank DSpark on the native or automatic singleton route");
+    if (a.dspark_window == "balanced" && a.slots > strix::serve::drafting_lanes(BatchForward::configured_row_limit()))
+        throw std::invalid_argument("balanced windows require two rows per slot (STRIX_DS41_BATCH_ROWS=16 for eight slots)");
+    if (a.dspark_window == "balanced" && (a.cohort() || a.dspark.empty() || !a.hetero_listen.empty()))
+        throw std::invalid_argument("balanced windows require native DSpark without split groups");
     if (a.cohort_lane_spec) {
         if (a.dspark_ranks < 1U || a.dspark_ranks > 2U) throw std::invalid_argument("--dspark-ranks is 1 or 2");
         if (expert.bytes_per_second == 0.0 && a.dspark_window != "controller" &&
