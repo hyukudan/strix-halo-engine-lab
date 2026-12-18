@@ -83,20 +83,24 @@ template <class P> struct DeltasRowMajor<P, std::void_t<decltype(P::kDeltasRowMa
 template <class P, class = void> struct HasColumn : std::false_type {};
 template <class P>
 struct HasColumn<P, std::void_t<decltype(std::declval<const P&>().column(std::uint32_t{}))>> : std::true_type {};
-template <class Policy, std::uint32_t OUT, std::uint32_t RMAX, std::uint32_t WARPS>
+template <class Policy, std::uint32_t OUT, std::uint32_t RMAX, std::uint32_t WARPS, bool Prompt = false>
 __global__ __launch_bounds__(WARPS * 32) void rows_gemv_kernel(Policy p, std::uint32_t rows, std::uint32_t k,
                                                               const std::int8_t* a, std::uint32_t a_stride,
                                                               const float* deltas, std::uint32_t pitch) {
     // blockIdx.y = row chunk of RMAX rows (same per-(n, r) chain: the split changes parallelism, never the bits).
-    const std::uint32_t r0 = blockIdx.y * RMAX;
-    if (r0 >= rows) return;
-    rows = rows - r0 < RMAX ? rows - r0 : RMAX;
+    // Prompt CTAs share OUT decoded columns across WARPS row stripes.
+    // Tail warps must participate in both barriers, even with no live rows.
+    const unsigned warp = threadIdx.x >> 5;
+    const std::uint32_t r0 = (Prompt ? blockIdx.y * WARPS + warp : blockIdx.y) * RMAX;
+    if constexpr (!Prompt) { if (r0 >= rows) return; }
+    rows = r0 < rows ? min(rows - r0, RMAX) : 0;
+    const unsigned start = rows ? r0 : 0;
     constexpr bool kRowMajor = DeltasRowMajor<Policy>::value;
-    a += static_cast<std::uint64_t>(r0) * a_stride;
-    if constexpr (kRowMajor) deltas += static_cast<std::uint64_t>(r0) * pitch;
-    else deltas += r0;
+    a += static_cast<std::uint64_t>(start) * a_stride;
+    if constexpr (kRowMajor) deltas += static_cast<std::uint64_t>(start) * pitch;
+    else deltas += start;
     const std::uint32_t lane = threadIdx.x & 31U;
-    const std::uint32_t n0 = (blockIdx.x * WARPS + (threadIdx.x >> 5)) * OUT;
+    const std::uint32_t n0 = (Prompt ? blockIdx.x : blockIdx.x * WARPS + warp) * OUT;
     const std::uint32_t outputs = p.outputs();
     if (n0 >= outputs) return;
     if constexpr (HasColumn<Policy>::value) {
@@ -115,17 +119,43 @@ __global__ __launch_bounds__(WARPS * 32) void rows_gemv_kernel(Policy p, std::ui
         for (std::uint32_t r = 0; r < RMAX; ++r) acc[o][r] = 0.0F;
     const std::uint32_t groups = k / kGroup;
 #pragma unroll 2
-    for (std::uint32_t g = lane; g < groups; g += kLanes) {
+    for (std::uint32_t base = 0; base < groups; base += kLanes) {
+        const unsigned g = base + lane;
+        if constexpr (!Prompt) { if (g >= groups) break; }
         std::uint32_t w[OUT][4];
         float s[OUT];
+        if constexpr (Prompt) {
+            // Each pair of warps decodes a column, one half warp of K each.
+            static_assert(WARPS == 2 * OUT);
+            __shared__ unsigned words[OUT][4][32];
+            __shared__ float scales[OUT][32];
+            const unsigned col = warp / 2;
+            if (g < groups && lane / 16 == warp % 2) {
+                const Row weight = p.operand(n0 + col < outputs ? n0 + col : n0);
+                unsigned tmp[4];
+                decode_group(__ldg(reinterpret_cast<const uint2*>(weight.codes) + g), tmp);
 #pragma unroll
-        for (std::uint32_t o = 0; o < OUT; ++o) {
-            decode_group(__ldg(reinterpret_cast<const uint2*>(op[o].codes) + g), w[o]);
-            s[o] = dev_e4m3(__ldg(op[o].scales + g));
+                for (int j = 0; j < 4; ++j) words[col][j][lane] = tmp[j];
+                scales[col][lane] = dev_e4m3(__ldg(weight.scales + g));
+            }
+            __syncthreads();
+#pragma unroll
+            for (unsigned o = 0; o < OUT; ++o) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) w[o][j] = g < groups ? words[o][j][lane] : 0;
+                s[o] = g < groups ? scales[o][lane] : 0;
+            }
+            __syncthreads();
+        } else {
+#pragma unroll
+            for (unsigned o = 0; o < OUT; ++o) {
+                decode_group(__ldg(reinterpret_cast<const uint2*>(op[o].codes) + g), w[o]);
+                s[o] = dev_e4m3(__ldg(op[o].scales + g));
+            }
         }
 #pragma unroll
         for (std::uint32_t r = 0; r < RMAX; ++r) {
-            if (r < rows) {
+            if (r < rows && g < groups) {
                 const int4 x = *reinterpret_cast<const int4*>(a + static_cast<std::uint64_t>(r) * a_stride + g * kGroup);
                 float delta;
                 if constexpr (kRowMajor) delta = deltas[static_cast<std::uint64_t>(r) * pitch + (g >> 1)];
@@ -154,6 +184,18 @@ __global__ __launch_bounds__(WARPS * 32) void rows_gemv_kernel(Policy p, std::ui
 #pragma unroll
             for (std::uint32_t o = 0; o < OUT; ++o)
                 if (n0 + o < outputs) p.store(r0 + r, n0 + o, __fmul_rn(acc[o][r], op[o].half_ts));
+}
+
+// A 64-row tile retains the decode reduction tree. Grouped operands
+// with only pair alignment use two columns and four 16-row stripes.
+template<unsigned Columns, class Policy>
+inline void launch_prompt(Policy p, unsigned outputs, unsigned rows, unsigned k,
+                          const std::int8_t* codes, unsigned stride, const float* deltas,
+                          unsigned pitch, cudaStream_t stream) {
+    constexpr unsigned warps = Columns * 2;
+    const dim3 grid((outputs - 1) / Columns + 1, (rows + 63) / 64);
+    rows_gemv_kernel<Policy, Columns, 64 / warps, warps, true><<<grid, warps * 32, 0, stream>>>(
+        p, rows, k, codes, stride, deltas, pitch);
 }
 
 }  // namespace strix::cuda::core::nvfp4_a8

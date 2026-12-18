@@ -2,6 +2,7 @@
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <random>
 #include <stdexcept>
@@ -52,6 +53,21 @@ static void run(unsigned n, bool fast) {
         check(strix::cuda::core::enqueue_mxfp4(v, nullptr, fast));
     }
     check(cudaDeviceSynchronize());
+    if (fast && prompt) {
+        const std::vector<float> expected_act(act, act + 2*n*I), expected_raw(raw, raw + 2*n*H);
+        v.packed_x = managed<unsigned char>(strix::cuda::core::mxfp4_prompt_bytes(n,H,2*n,I));
+        v.input_rows = n;
+        v.entries = 2*n;
+        check(cudaMemset(act, 0xff, 2*n*I*sizeof(float)));
+        check(cudaMemset(raw, 0xff, 2*n*H*sizeof(float)));
+        for (v.first = 0; v.first < 2; ++v.first)
+            check(strix::cuda::core::enqueue_mxfp4(v, nullptr, true));
+        check(cudaDeviceSynchronize());
+        if (std::memcmp(act, expected_act.data(), 2*n*I*sizeof(float)) ||
+            std::memcmp(raw, expected_raw.data(), 2*n*H*sizeof(float)))
+            throw std::runtime_error("packed FP8 prompt differs from inline MMA");
+        check(cudaFree(v.packed_x));
+    }
     double error = 0, norm = 0;
     for (unsigned slot = 0; slot < 2*n; ++slot) {
         auto* base = arena + (1-slot%2)*B;

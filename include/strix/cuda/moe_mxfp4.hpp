@@ -1,6 +1,7 @@
 #pragma once
 #include <cuda_runtime_api.h>
 #include <cstdint>
+#include <cstddef>
 
 namespace strix::cuda::core {
 // Each arena slot holds three contiguous E2M1 planes (gate, down, up)
@@ -15,6 +16,15 @@ struct Mxfp4Routes {
     // Optional prompt range in the logical union. Decode experts are already arena slots.
     const std::int32_t* slot_of = nullptr;
     unsigned first = 0;
+    // Optional word-aligned FP8 prompt workspace of mxfp4_prompt_bytes.
+    // entries covers all slots across the layer. Submit consecutive ranges starting at
+    // first=0 on one stream with unchanged input and workspace throughout.
+    std::uint8_t* packed_x = nullptr;
+    unsigned input_rows = 0, entries = 0;
 };
+constexpr std::size_t mxfp4_prompt_bytes(std::size_t rows, unsigned hidden,
+                                         std::size_t entries, unsigned inter) {
+    return (rows * hidden + entries * inter) / 32 * 33;
+}
 cudaError_t enqueue_mxfp4(Mxfp4Routes view, cudaStream_t stream, bool fast = false);
 } // namespace strix::cuda::core
