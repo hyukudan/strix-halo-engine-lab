@@ -5,6 +5,7 @@
 // STRIX_DS41_DSPARK_GGUF name the files. STRIX_DS41_BENCH=1 adds timings for T = 512 .. 8192 rows.
 
 #include "strix/hip/legacy_intrinsics.hpp"
+#include "../src/moe_core/hip_held_routes.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/ds41_moe.hpp"
 #include "strix/ds41_prefill.hpp"
@@ -896,6 +897,28 @@ void check_chunked(const DeviceExperts& x, std::uint32_t rows, std::uint32_t top
         weights.gate = arena.data;
         weights.down = arena.data + matrix;
         weights.up = arena.data + 2 * matrix;
+        for (const double mean : {0.0, 1e9}) bad += bit_mismatches(run_combine(rows, mean, false), whole);
+        // A nonzero layer starts after a deliberately wrong first slot.
+        // Rebase just its range and preserve the abort guard and error sink.
+        Device<std::uint32_t> control(5);
+        control.upload({0U, 1U, 1U + e.experts, 1U, 0U});
+        Device<std::int32_t> shifted(1U + e.experts);
+        table.insert(table.begin(), -1);
+        shifted.upload(table);
+        auto& map = weights.resident;
+        map.layer = 1U;
+        map.slot_of = shifted.data;
+        map.unit_base = control.data;
+        map.abort = control.data + 3;
+        map.absent_err = control.data + 4;
+        Device<std::uint32_t> staged(3U + e.experts);
+        auto aborted = map;
+        check(strix::moe_core::stage_held_routes(aborted, e.experts, staged.data, nullptr), "stage abort");
+        const auto snapshot = staged.download();
+        expect(aborted.layer == 0U && aborted.absent_err == map.absent_err && snapshot[0] == 0U &&
+               snapshot[1] == e.experts && snapshot[2] == 1U && snapshot[3] == e.experts - 1U, "held map metadata");
+        control.upload({0U, 1U, 1U + e.experts, 0U, 0U});
+        check(strix::moe_core::stage_held_routes(weights.resident, e.experts, staged.data, nullptr), "stage resident routes");
         for (const double mean : {0.0, 1e9}) bad += bit_mismatches(run_combine(rows, mean, false), whole);
         weights = moe_weights(x, 0);
     }

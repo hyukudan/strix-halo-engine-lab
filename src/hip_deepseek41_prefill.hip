@@ -63,6 +63,7 @@
 #include "strix/hip_ds41_rn_table.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "moe_core/grouped_iu4a4_csr.hpp"
+#include "moe_core/hip_held_routes.hpp"
 #include "moe_core/routed_iu4a4.hpp"
 #include "strix/hip_ggml_weight_formats.hpp"
 #include "strix/lowprec/a4_policy.hpp"
@@ -2965,6 +2966,15 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     if (P0 % m.options.window_rows != 0U) throw std::invalid_argument("deepseek41 prefill: extend needs the rows so far to be a multiple of window_rows");
     // group pass (run_group): the members' rows concatenated, the plan forced on the pass; nullptr = one sequence
     const PrefillGroupPlan* const grp = m.grp;
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    if (m.options.native && !m.q.p) {
+        const auto capacity = std::size_t{max_rows} + 4U * m.options.window_rows;
+        const auto storage = prefill_row_storage(m.options, capacity, m.split_min_rows);
+        LayerTemps temps;
+        temps.allocate_layer_temps(m.model, m.options, storage, m.q_banks, storage.exchange < capacity);
+        static_cast<LayerTemps&>(m) = std::move(temps);
+    }
+#endif
     // the solo sequence's whole-prompt route pin (a group pass routes by its plan: every member a fresh whole prompt)
     if (grp == nullptr) (void)m.prompt_seq.begin(DevicePrefill::prompt_tile_lever(m.options), kPromptTileRows, P0, T);
     if (grp != nullptr) m.upload_row_positions(grp->pos, m.stream);
@@ -3010,8 +3020,12 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     } native_drain{m.options.native, st};
     // A sliced task may yield to a decode and requires full layer holds.
     std::vector<unsigned> predictions;
-    const bool native_union = m.options.native && !m.task &&
-                              m.options.layer_span.dense_coverage > 0;
+    const bool native_span = m.options.native && !m.task && m.options.layer_span.dense_coverage > 0;
+    const bool stage_full = native_span && m.options.layer_span.stage_full_layer(T, K, c.n_routed_experts);
+    const bool native_union = native_span && !stage_full;
+    const auto local_experts = c.n_routed_experts / m.options.world;
+    Dev<std::uint32_t> held_map;
+    if (stage_full) held_map = Dev<std::uint32_t>(3U + local_experts);
     Dev<float> sample_x, sample_weights;
     Dev<unsigned> sample_ids;
     if (native_union && T >= 1024) {
@@ -4105,7 +4119,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             cut_layer = s.layer;
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
             const auto end = defer ? first_decoder : m.options.layers;
-            if (m.options.native && !native_union && layer < end) m.options.native->hold(layer, end);
+            if (m.options.native && !native_union && layer < end) m.options.native->hold(layer, end, stage_full);
 #endif
         }
         if (s.op == Op::head) cut(PrefillUnitLevel::layer, -1, "head");
@@ -5491,6 +5505,10 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     if (!m.moe_persist || streamed) check(hipStreamSynchronize(st), "moe");
                 };
                 auto w = m.moe_weights(layer);
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+                if (stage_full)
+                    check(::strix::moe_core::stage_held_routes(w.resident, local_experts, held_map.p, st), "held expert map");
+#endif
                 // After attention expansion, only the staged input prefix is live.
                 // All combines consume the slots on st before FFN hc_post writes this residual.
                 if (m.external_raw.p) w.borrowed_raw = m.external_raw.p;
@@ -6151,6 +6169,14 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         m.fast_used = false;
         if (const unsigned bad = m.dense_fp16.take_nonfinite(m.stream); bad != 0U)
             throw std::runtime_error("FP16 output form: " + std::to_string(bad) + " non-finite projection outputs");
+    }
+#endif
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    // The main stream has joined the attention lanes and the last MoE
+    // consumer. KV, residual streams and draft seeds live outside LayerTemps.
+    if (native_span && !grp && !defer && !outgoing.done) {
+        m.moe.reset();
+        static_cast<LayerTemps&>(m) = LayerTemps{};
     }
 #endif
     result.seconds = seconds_since(t_run);
