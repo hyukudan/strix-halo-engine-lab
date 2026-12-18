@@ -139,6 +139,11 @@ void streaming() {
     check(warm.keep(mru, 0) == std::vector<std::int32_t>{7, 2, 3});
     check(warm.keep(mru, 1) == std::vector<std::int32_t>{7, 2, 1, 3});
     check(warm.keep(std::array<std::int32_t, 1>{7}, 0) == std::vector<std::int32_t>{7});
+    auto busy = warm;
+    busy.active = {1, 2, 3, 4, 7};
+    busy.hot = {{1, 3, 10}, {1, 4, 9}, {1, 1, 8}};
+    check(busy.keep_ranked(mru, 1) == std::vector<std::int32_t>{7, 3, 1});
+    check(busy.keep_ranked(mru, 2) == std::vector<std::int32_t>{7, 3, 4});
     const std::array<unsigned, 6> dense{0, 1, 2, 3, 4, 5};
     check(SpanJob::make(policy, 1, 8, 1, dense, false).plan.reads.size() == 6);
     std::array<LayerSpanPrefill::Location, 8> disk{};

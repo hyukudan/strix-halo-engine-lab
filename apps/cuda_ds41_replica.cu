@@ -2866,13 +2866,26 @@ int main(int argc, char** argv) {
                     WindowTimes wt;
                     if (!splice.empty()) prompt.embeds = splice.slice(at, at + n);
                     const auto result = wide ? p.step(rows, prompt) : run_window(rows, wt, &prompt.embeds);
+                    const auto step_end = std::chrono::steady_clock::now();
                     if (wide) (void)ordinary_rows.accept(no_tier_token, rows, result, engram_gate);
                     for (const auto& [op_name, ms] : result.ops) prompt_ops[op_name] += ms;
                     qual_prompt(phase, pos, rows, result);
                     next = sample ? rs::sample_final_row(*sampler, result.logits, result.logits_rows, std::uint64_t{pos} + n) : result.tokens.back();
                     p.commit_window(n, next);
                     if (census && census_used) census_records[census_used - 1].committed = n;
+                    const auto committed = std::chrono::steady_clock::now();
                     if (draft) append_committed(n, at + n < count);
+                    if (prompt_timing && wide) {
+                        using Seconds = std::chrono::duration<double>;
+                        std::ostringstream q;
+                        q << R"({"event":"prompt_window_time","step_s":)" << result.seconds
+                          << R"(,"enqueue_s":)" << result.enqueue_seconds
+                          << R"(,"engram_s":)" << result.engram_seconds
+                          << R"(,"engram_wait_s":)" << result.engram_wait_seconds
+                          << R"(,"commit_and_sample_s":)" << Seconds(committed - step_end).count()
+                          << R"(,"draft_append_s":)" << Seconds(std::chrono::steady_clock::now() - committed).count() << "}";
+                        emit(q.str());
+                    }
                     at += n;
                     progress(at, count, ++windows);
                 }

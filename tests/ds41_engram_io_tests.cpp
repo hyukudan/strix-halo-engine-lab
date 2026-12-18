@@ -199,6 +199,20 @@ int main() try {
             check(gate[1] == gate[0] && gate[2] == gate[0], "paired lookahead generation");
         }
     }
+    for (bool direct : {false, true}) {
+        FileReader reader(path, direct, 2);
+        std::vector<std::uint64_t> offsets;
+        for (unsigned i = 0; i < 8192; ++i) offsets.push_back(4000 + (i % 1103) * 317);
+        const std::size_t ends[] = {0, 4096, 4096, offsets.size()};
+        std::vector<std::uint8_t> out(offsets.size() * kRecord);
+        std::size_t next = 0;
+        reader.read_records_queued_staged(offsets, kRecord, out.data(), ends, [&](std::size_t stage) {
+            check(stage == next++, "wide stage order");
+            for (auto i = stage ? ends[stage - 1] : 0U; i < ends[stage]; ++i)
+                check(std::memcmp(out.data() + i * kRecord, data.data() + offsets[i], kRecord) == 0, "wide staged record");
+        });
+        check(next == 4, "wide empty stages");
+    }
     std::size_t cases = 0;
     for (std::size_t fail_layer = 0; fail_layer < kLayers; ++fail_layer)
         for (bool staged : {false, true})

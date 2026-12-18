@@ -284,7 +284,7 @@ struct HotPromoter {
     };
     static std::vector<Rank> rank(unsigned layer, std::span<const unsigned> ids, unsigned k, unsigned experts,
                                   std::span<const LayerSpanPrefill::Location> disk = {}, unsigned first = 0,
-                                  unsigned count = 0) {
+                                  unsigned count = 0, unsigned limit = 24) {
         if (first > experts || count > experts - first)
             throw std::invalid_argument("invalid expert partition");
         if (!count)
@@ -303,8 +303,8 @@ struct HotPromoter {
             if (hits[e] >= std::max<std::size_t>(16, rows / 128) && (disk.empty() || !disk[e].resident))
                 out.push_back({layer, e - first, scores[e]});
         std::stable_sort(out.begin(), out.end(), [](auto a, auto b) { return a.score > b.score; });
-        if (out.size() > 24)
-            out.resize(24);
+        if (out.size() > limit)
+            out.resize(limit);
         return out;
     }
     static unsigned protected_floor(unsigned capacity) {
@@ -409,6 +409,39 @@ struct SpanJob {
             if (tail == floor) break;
             result[--tail] = id;
         }
+        return result;
+    }
+
+    // A dense prompt may touch every resident. Keep the MRU floor and
+    // prefer frequent recent routes over cold tail entries after their last
+    // use. Active victims remain held until completion, consuming at most
+    // the supplied overlap budget while the layer is executing.
+    std::vector<std::int32_t> keep_ranked(std::span<const std::int32_t> mru, unsigned overlap) const {
+        if (hot.empty()) return {mru.begin(), mru.end()};
+        const auto floor = HotPromoter::protected_floor(static_cast<unsigned>(mru.size()));
+        std::vector<std::int32_t> result(mru.begin(), mru.begin() + floor);
+        const auto capacity = mru.size();
+        auto room = overlap;
+        for (auto id : mru.subspan(floor))
+            if (!std::binary_search(active.begin(), active.end(), unsigned(id))) ++room;
+        for (const auto& rank : hot) {
+            if (result.size() == capacity) break;
+            const auto id = static_cast<std::int32_t>(rank.expert);
+            if (std::find(result.begin(), result.end(), id) != result.end()) continue;
+            if (std::find(mru.begin(), mru.end(), id) == mru.end()) {
+                if (!room) continue;
+                --room;
+            }
+            result.push_back(id);
+        }
+        // Fill from participating residents first so inactive tail entries
+        // budgeted as free slots above actually become available.
+        for (bool used : {true, false})
+            for (auto id : mru.subspan(floor)) {
+                if (result.size() == capacity) return result;
+                if (std::binary_search(active.begin(), active.end(), unsigned(id)) == used &&
+                    std::find(result.begin(), result.end(), id) == result.end()) result.push_back(id);
+            }
         return result;
     }
 

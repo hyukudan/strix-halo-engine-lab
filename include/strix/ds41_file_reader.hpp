@@ -52,8 +52,9 @@ public:
     // record per job).
     void read_records_queued(std::span<const std::uint64_t> offsets, std::size_t record, std::uint8_t* out);
     // read_records_queued over consecutive stages: records [ends[s-1], ends[s]) form stage s (ends ascending, the last
-    // = offsets.size()). Every stage's reads are issued at once (one queue), then stage_done(s) runs as soon as stage s's
-    // records are in `out`, in stage order (the same bytes as one read_records_queued per stage; Windows overlaps the
+    // = offsets.size()). On Windows small jobs share a queue across stages. Wide jobs deduplicate
+    // immutable records per stage and bound outstanding reads. stage_done(s) runs as soon as stage s's
+    // records are in `out`, in stage order (the same bytes as one read_records_queued per stage; Windows can overlap the
     // stages' latencies, elsewhere one read_records_queued per stage). The request is refused as a whole before any
     // read is issued when record is 0 or larger than `alignment` or the slices overflow (std::invalid_argument), or a
     // record does not lie inside the file (std::out_of_range). An error stops the callbacks and is thrown after every

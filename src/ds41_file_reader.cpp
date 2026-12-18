@@ -659,6 +659,38 @@ void FileReader::read_records_queued_staged(std::span<const std::uint64_t> offse
         return;
     }
 #ifdef _WIN32
+    // Wide cold prompts can repeat the same immutable record thousands of times.
+    // Bound live OVERLAPPED handles and bounce pages, and release each layer
+    // before issuing the next. Small decode jobs retain cross-stage overlap.
+    constexpr std::size_t batch = 1024;
+    if (offsets.size() > batch) {
+        std::unordered_map<std::uint64_t, std::size_t> index;
+        std::vector<std::uint64_t> unique;
+        std::vector<std::size_t> slots;
+        std::vector<std::uint8_t> data;
+        std::size_t first = 0;
+        for (std::size_t stage = 0; stage < ends.size(); ++stage) {
+            index.clear();
+            unique.clear();
+            slots.clear();
+            for (auto off : offsets.subspan(first, ends[stage] - first)) {
+                const auto [it, inserted] = index.try_emplace(off, unique.size());
+                if (inserted) unique.push_back(off);
+                slots.push_back(it->second);
+            }
+            data.resize(unique.size() * record);
+            for (std::size_t i = 0; i < unique.size(); i += batch) {
+                const auto n = std::min(batch, unique.size() - i);
+                read_records_queued(std::span<const std::uint64_t>(unique).subspan(i, n), record, data.data() + i * record);
+            }
+            for (auto slot : slots) {
+                std::memcpy(out + first * record, data.data() + slot * record, record);
+                ++first;
+            }
+            if (stage_done) stage_done(stage);
+        }
+        return;
+    }
     // every record's page(s) of every stage as one overlapped read issued from this thread (queue depth = records),
     // then waited for in order; a stage is copied out as soon as its last record is in
     const auto t0 = std::chrono::steady_clock::now();

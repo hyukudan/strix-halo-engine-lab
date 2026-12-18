@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <stdexcept>
@@ -119,9 +120,11 @@ private:
     static constexpr std::size_t kRecord = 264U;
     // Engram records by file offset (clock replacement); used by the I/O thread only.
     struct RowCache {
-        explicit RowCache(std::size_t n) : cap(n), rows(n * kRecord), key(n, ~std::uint64_t{0}), ref(n, 0) { where.reserve(n); }
+        explicit RowCache(std::size_t n) : cap(n), rows(new std::uint8_t[n * kRecord]), key(n, ~std::uint64_t{0}), ref(n, 0) { where.reserve(n); }
         std::size_t cap = 0, used = 0, hand = 0;
-        std::vector<std::uint8_t> rows;
+        // Only indexed slots are readable. Avoid touching the entire multi-GiB
+        // record budget on the first step before a single record is loaded.
+        std::unique_ptr<std::uint8_t[]> rows;
         std::vector<std::uint64_t> key;
         std::vector<std::uint8_t> ref;
         std::unordered_map<std::uint64_t, std::uint32_t> where;
@@ -145,7 +148,7 @@ private:
             key[slot] = kNoKey;
             ref[slot] = 0;
             where.emplace(off, static_cast<std::uint32_t>(slot));
-            std::memcpy(rows.data() + slot * kRecord, rec, kRecord);
+            std::memcpy(rows.get() + slot * kRecord, rec, kRecord);
             key[slot] = off;
         }
     };
@@ -160,7 +163,7 @@ private:
         for (std::size_t k = 0; k < offs.size(); ++k) {
             const auto it = cache_.where.find(offs[k]);
             if (it != cache_.where.end()) {
-                std::memcpy(out + k * kRecord, cache_.rows.data() + std::size_t{it->second} * kRecord, kRecord);
+                std::memcpy(out + k * kRecord, cache_.rows.get() + std::size_t{it->second} * kRecord, kRecord);
                 cache_.ref[it->second] = 1;
             } else {
                 miss_at_.push_back(k);
@@ -189,7 +192,7 @@ private:
             for (std::size_t k = 0; k < offs.size(); ++k) {
                 const auto it = cache_.cap ? cache_.where.find(offs[k]) : cache_.where.end();
                 if (it != cache_.where.end()) {
-                    std::memcpy(outs[i] + k * kRecord, cache_.rows.data() + std::size_t{it->second} * kRecord, kRecord);
+                    std::memcpy(outs[i] + k * kRecord, cache_.rows.get() + std::size_t{it->second} * kRecord, kRecord);
                     cache_.ref[it->second] = 1;
                 } else {
                     miss_at_.push_back(k);

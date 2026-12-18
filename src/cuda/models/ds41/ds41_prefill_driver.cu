@@ -4647,7 +4647,8 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
                 part.ids += std::size_t{start} * g.top_k;
                 part.weights += std::size_t{start} * g.top_k;
                 if (part.image_rows) part.image_rows += start;
-                if (pk_prompt) pk::enqueue_router(part, st);
+                if (pk_prompt || (io.routed_prompt && o.prefill_kernels && part.rows >= o.prefill_kernels_min_rows))
+                    pk::enqueue_router(part, st);
                 else if (o.decode_router_v2 && router_v2_supported(part)) enqueue_router_v2(part, D.router_counters.get(), st, true);
                 else enqueue_router(part, st);
             }
@@ -4764,7 +4765,8 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
                 rv.scores = sc;
                 rv.ids = ids;
                 rv.weights = wts;
-                if (o.decode_router_v2 && router_v2_supported(rv)) enqueue_router_v2(rv, D.router_counters.get() + 1, s2);
+                if (probe && o.prefill_kernels && rv.rows >= o.prefill_kernels_min_rows) pk::enqueue_router(rv, s2);
+                else if (o.decode_router_v2 && router_v2_supported(rv)) enqueue_router_v2(rv, D.router_counters.get() + 1, s2);
                 else enqueue_router(rv, s2);
             };
             io.moe_site(site);

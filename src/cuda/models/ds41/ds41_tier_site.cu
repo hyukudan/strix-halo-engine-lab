@@ -299,10 +299,21 @@ struct TierSite::Impl {
             for (unsigned e = 0; e < s.experts; ++e) disk[e].offset = e;
             for (auto e : base) disk.at(e).resident = true;
             const std::span<const unsigned> matrix(prompt_routes.value, count);
+#ifdef STRIX_TS_PROMPT_LANDINGS
+            // No speculative VRAM holds. Two groups can be live during upload,
+            // leaving two widths for hot replacements until active victims retire.
+            auto job = ::strix::exec::SpanJob::make(o.layer_span, layer, s.experts, K, matrix, false, {}, disk);
+            if (o.layer_span.warm_per_layer) {
+                const auto tail = matrix.last(std::min<std::size_t>(rows, 2048U) * K);
+                job.hot = ::strix::exec::HotPromoter::rank(layer, tail, K, s.experts, {}, 0, 0, s.experts);
+            }
+            hot = job.keep_ranked(protected_ids[layer], 2U * width);
+#else
             const auto job = ::strix::exec::SpanJob::make(o.layer_span, layer, s.experts, K, matrix, true, {}, disk);
-            demand.assign(job.active.begin(), job.active.end());
             const auto quota = width / L + unsigned(layer < width % L);
             hot = job.keep(protected_ids[layer], quota);
+#endif
+            demand.assign(job.active.begin(), job.active.end());
             // Release a cold tail slot only for a specific hot promotion.
             std::erase_if(base, [&](int e) {
                 return !std::binary_search(job.active.begin(), job.active.end(), unsigned(e)) &&
