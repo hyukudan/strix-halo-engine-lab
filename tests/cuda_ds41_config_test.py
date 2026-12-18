@@ -107,6 +107,11 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
     if not baseline_exe:
         native = ["--native-experts", "DIR/desc.json", "--max-rows", "1"]
         cfg = call(native + ["--prompt-rows", "4096", "--engram-cache-mb", "32768"])
+        assert not cfg["ooo_subset"]
+        split = call(native + ["--ooo-subset"])
+        assert split["ooo_subset"] and not split["decode_graphs"] and not split["disk_prefetch"]
+        assert not call(native + ["--ooo-subset", "--no-ooo-subset"])["ooo_subset"]
+        call(["--ooo-subset"], ok=False)
         assert cfg["disk_prefetch"] and cfg["predict"] == 8 and cfg["disk_staging"] == 32
         assert cfg["ram_inclusive_gib"] == "auto" and not cfg["tier_clean_evict"]
         assert cfg["engram_overlap"] and cfg["engram_device_gate"]
@@ -383,7 +388,10 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
         assert v['effective'] in ('on', 'on (serve only)'), (k, v)
     assert 'prompt_layer_major pending, not used' in call(raw=True).stderr
     fast = call(['--profile', 'fast'], profile=True)
-    assert dict(fast, profile=None) == dict(call(), profile=None)  # every qualified fast lever is today's default
+    # FAST also selects hybrid drafting on a non-native target.
+    ordinary = call()
+    assert not ordinary["hybrid_proposer"] and fast["hybrid_proposer"]
+    assert dict(fast, profile=None) == dict(ordinary, profile=None, hybrid_proposer=True)
     fr = fast['profile']
     assert fr['profile'] == 'fast' and fr['pending'] == ['prompt_layer_major'] and fr['qualification'] == 'qualified'
     lm = fr['levers']['prompt_layer_major']
