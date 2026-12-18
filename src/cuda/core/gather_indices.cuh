@@ -9,6 +9,24 @@ __global__ void gather_indices(const T* table, const unsigned* ids, T* out, unsi
         out[i] = ids[i] < limit ? table[ids[i]] : static_cast<T>(ids[i]);
 }
 
+// Preserve row and rank for weighted votes. Invalid advice is ignored by
+// the consumer. Each row contributes at most one vote per route.
+__global__ void filter_route_votes(unsigned* ids, unsigned count, unsigned width) {
+    const unsigned i = threadIdx.x;
+    const unsigned id = i < count ? ids[i] : ~0U;
+    bool keep = i < width;
+    for (unsigned j = 0; j < count; ++j) {
+        if (ids[j] != id) continue;
+        if (j / width != i / width) keep = true;
+        else if (j < i) {
+            keep = false;
+            break;
+        }
+    }
+    __syncthreads();
+    if (i < count && !keep) ids[i] = ~0U;
+}
+
 // Single-writer mapped mailbox. The host acquires count before reading IDs.
 // Never make device progress depend on the host consuming speculative data.
 template<unsigned Capacity>
