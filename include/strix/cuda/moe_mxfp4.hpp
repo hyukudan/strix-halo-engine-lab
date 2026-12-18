@@ -16,7 +16,7 @@ struct Mxfp4Routes {
     // Optional prompt range in the logical union. Decode experts are already arena slots.
     const std::int32_t* slot_of = nullptr;
     unsigned first = 0;
-    // Optional word-aligned FP8 prompt workspace of mxfp4_prompt_bytes.
+    // Optional word-aligned FP8 workspace of mxfp4_prompt_bytes.
     // entries covers all slots across the layer. Submit consecutive ranges starting at
     // first=0 on one stream with unchanged input and workspace throughout.
     std::uint8_t* packed_x = nullptr;
@@ -24,6 +24,9 @@ struct Mxfp4Routes {
     // A compact tile indexes intermediate rows by sorted route entry.
     // The down projection still scatters to the original contribution slot.
     unsigned entry_begin = 0, entry_end = 0, act_capacity = 0;
+    // Set only after pack_mxfp4_decode_input on this stream. Keep input,
+    // workspace and full contribution slot capacity unchanged across passes.
+    bool decode_input_ready = false;
 };
 constexpr unsigned mxfp4_act_rows(unsigned rows, bool compact) {
     return compact && rows > 1024U ? 1024U : rows;
@@ -32,6 +35,7 @@ constexpr std::size_t mxfp4_prompt_bytes(std::size_t rows, unsigned hidden,
                                          std::size_t entries, unsigned inter) {
     return (rows * hidden + entries * inter) / 32 * 33;
 }
+cudaError_t pack_mxfp4_decode_input(Mxfp4Routes view, cudaStream_t stream);
 // Single union group, arena points directly at its slot.
 cudaError_t enqueue_mxfp4_stage(Mxfp4Routes view, cudaStream_t stream, bool fast, bool gate);
 // One preselected expert. Arena order is w1 codes/scales then w2 codes/scales.

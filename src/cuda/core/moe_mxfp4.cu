@@ -78,8 +78,8 @@ __global__ void two_matrix_row(Mxfp4Routes v) {
 
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL)
 // mxf8f6f4 stores each nibble in bits 5:2 of an eight-bit container.
-__device__ unsigned expand4(const unsigned char* ptr) {
-    unsigned x = *reinterpret_cast<const unsigned short*>(ptr);
+__device__ unsigned expand4(unsigned short value) {
+    unsigned x = value;
     x = (x | (x << 8)) & 0x00ff00ffU;
     return ((x | (x << 4)) & 0x0f0f0f0fU) << 2;
 }
@@ -105,6 +105,18 @@ __device__ void quantize(const float* x, unsigned i, unsigned t, unsigned (&b)[2
     }
 }
 
+__device__ unsigned expand4(const unsigned char* ptr) {
+    return expand4(*reinterpret_cast<const unsigned short*>(ptr));
+}
+
+// Each lane loads one K32 slice. Broadcast slice u within the four-lane
+// row and take the same 16 bits as the scalar MMA operand loader.
+__device__ unsigned slice4(unsigned a, unsigned b, unsigned u, unsigned t) {
+    const unsigned lo = __shfl_sync(0xffffffffU, a, u, 4);
+    const unsigned hi = __shfl_sync(0xffffffffU, b, u, 4);
+    return expand4(static_cast<unsigned short>(((t & 2) ? hi : lo) >> (16*(t & 1))));
+}
+
 // Place both code matrices before the byte scales so that down codes
 // remain word aligned even when the input has an odd number of 64s.
 struct PackedRows {
@@ -118,7 +130,7 @@ __device__ PackedRows packed_rows(Mxfp4Routes v) {
     return {v.packed_x + offset, v.packed_x + input + size_t(v.act_capacity ? v.act_capacity : v.entries)*v.inter + offset/32};
 }
 
-template<bool Gate, bool Packed>
+template<bool Gate, bool Packed, bool Vector>
 __device__ void mma_tile(Mxfp4Routes v, Plane w, unsigned first, unsigned end, unsigned out) {
     const unsigned k = Gate ? v.hidden : v.inter;
     const unsigned g = (threadIdx.x / 4) % 8, t = threadIdx.x % 4;
@@ -126,28 +138,56 @@ __device__ void mma_tile(Mxfp4Routes v, Plane w, unsigned first, unsigned end, u
     const unsigned row = Gate ? v.rows[entry] : act_row(v, entry);
     const float* x = (Gate ? v.input : v.act) + size_t(row)*k;
     float acc[2][4]{};
-    for (unsigned i = 0; i < k; i += 32) {
-        unsigned b[2], sb;
-        if constexpr (Packed) {
-            const auto data = packed_rows<Gate>(v);
-            const size_t pos = size_t(row)*k + i;
-            const auto* words = reinterpret_cast<const unsigned*>(data.codes + pos);
-            b[0] = words[t];
-            b[1] = words[t+4];
-            sb = data.scales[pos/32];
-        } else quantize(x, i, t, b, sb);
+    constexpr unsigned U = Vector ? 4 : 1;
+    for (unsigned base = 0; base < k; base += 32*U) {
+        uint4 codes[Gate ? 2 : 1][2];
+        if constexpr (Vector) {
 #pragma unroll
-        for (unsigned p = 0; p < (Gate ? 2 : 1); ++p) {
-            const unsigned pos = 2*p*v.hidden*v.inter + (out+g)*k + i;
-            const auto* a = w.codes + pos/2 + 2*t;
-            const unsigned sa = w.scales[(pos + (t%2)*8*k)/32];
-            auto& c = acc[p];
-            asm volatile("mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X"
-                         ".f32.e2m1.e4m3.f32.ue8m0 "
-                         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0,0}, %11, {0,0};"
-                         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                         : "r"(expand4(a)), "r"(expand4(a+4*k)), "r"(expand4(a+8)), "r"(expand4(a+4*k+8)),
-                           "r"(b[0]), "r"(b[1]), "r"(sa), "r"(sb));
+            for (unsigned p = 0; p < (Gate ? 2 : 1); ++p) {
+                const auto* a = w.codes + p*v.hidden*v.inter + ((out+g)*k + base)/2 + t*16;
+                codes[p][0] = *reinterpret_cast<const uint4*>(a);
+                codes[p][1] = *reinterpret_cast<const uint4*>(a+4*k);
+            }
+        }
+#pragma unroll
+        for (unsigned u = 0; u < U; ++u) {
+            const unsigned i = base + 32*u;
+            unsigned b[2], sb;
+            if constexpr (Packed) {
+                const auto data = packed_rows<Gate>(v);
+                const size_t pos = size_t(row)*k + i;
+                const auto* words = reinterpret_cast<const unsigned*>(data.codes + pos);
+                b[0] = words[t];
+                b[1] = words[t+4];
+                sb = data.scales[pos/32];
+            } else quantize(x, i, t, b, sb);
+#pragma unroll
+            for (unsigned p = 0; p < (Gate ? 2 : 1); ++p) {
+                const unsigned pos = 2*p*v.hidden*v.inter + (out+g)*k + i;
+                const auto* a = w.codes + pos/2 + 2*t;
+                const unsigned sa = w.scales[(pos + (t%2)*8*k)/32];
+                unsigned frag[4];
+                if constexpr (Vector) {
+#pragma unroll
+                    for (unsigned h = 0; h < 2; ++h) {
+                        const uint4 q = codes[p][h];
+                        frag[h] = slice4(q.x, q.y, u, t);
+                        frag[h+2] = slice4(q.z, q.w, u, t);
+                    }
+                } else {
+                    frag[0] = expand4(a);
+                    frag[1] = expand4(a+4*k);
+                    frag[2] = expand4(a+8);
+                    frag[3] = expand4(a+4*k+8);
+                }
+                auto& c = acc[p];
+                asm volatile("mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X"
+                             ".f32.e2m1.e4m3.f32.ue8m0 "
+                             "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0,0}, %11, {0,0};"
+                             : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                             : "r"(frag[0]), "r"(frag[1]), "r"(frag[2]), "r"(frag[3]),
+                               "r"(b[0]), "r"(b[1]), "r"(sa), "r"(sb));
+            }
         }
     }
 #pragma unroll
@@ -186,7 +226,7 @@ __global__ void pack_rows(Mxfp4Routes v) {
 #endif
 }
 
-template<bool Gate, bool Fast, bool Packed = false, bool Direct = false>
+template<bool Gate, bool Fast, bool Packed = false, bool Direct = false, bool DecodePacked = false>
 __global__ void grouped(Mxfp4Routes v) {
     unsigned group = v.first + blockIdx.y;
     unsigned offset = 0;
@@ -220,7 +260,7 @@ __global__ void grouped(Mxfp4Routes v) {
     for (unsigned i = v.begins[group] + offset; i < end; i += 8) {
         if constexpr (Fast) {
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL)
-            mma_tile<Gate, Packed>(v, w, i, end, out);
+            mma_tile<Gate, Packed || DecodePacked, DecodePacked>(v, w, i, end, out);
             if constexpr (Packed) return;
 #else
             __trap();
@@ -230,6 +270,17 @@ __global__ void grouped(Mxfp4Routes v) {
     }
 }
 } // namespace
+
+// The input is independent of route residency. Pack it once after export,
+// then reuse it for both the resident and the remaining contributions.
+cudaError_t pack_mxfp4_decode_input(Mxfp4Routes v, cudaStream_t st) {
+    if (!v.input || !v.input_rows || !v.entries || !v.packed_x ||
+        reinterpret_cast<uintptr_t>(v.packed_x)%4 || !v.hidden || v.hidden%64 ||
+        !v.inter || v.inter%128 || v.hidden%128 || v.first || v.entry_begin || v.act_capacity)
+        return cudaErrorInvalidValue;
+    pack_rows<true><<<v.input_rows,128,0,st>>>(v);
+    return cudaGetLastError();
+}
 
 cudaError_t enqueue_mxfp4_stage(Mxfp4Routes v, cudaStream_t st, bool fast, bool gate) {
     if (!v.arena || !v.input || !v.hidden || !v.inter || v.hidden%64 || v.inter%64)
@@ -259,6 +310,18 @@ cudaError_t enqueue_mxfp4(Mxfp4Routes v, cudaStream_t st, bool fast) {
         return cudaErrorInvalidValue;
     if (v.act_capacity && (v.entry_end > v.entries || v.entry_end <= v.entry_begin ||
                            v.entry_end - v.entry_begin > v.act_capacity)) return cudaErrorInvalidValue;
+    if (fast && v.decode_input_ready) {
+        if (!v.packed_x || !v.entries || !v.input_rows || v.act_capacity || v.first || v.entry_begin ||
+            v.hidden%128 || v.inter%128 || reinterpret_cast<uintptr_t>(v.arena)%16)
+            return cudaErrorInvalidValue;
+        // One group per expert. Keep the eight-entry loop for repeated routes.
+        grouped<true,true,false,false,true><<<dim3(v.inter/64,v.groups),128,0,st>>>(v);
+        if (auto status = cudaGetLastError(); status != cudaSuccess) return status;
+        pack_rows<false><<<v.entries,128,0,st>>>(v);
+        if (auto status = cudaGetLastError(); status != cudaSuccess) return status;
+        grouped<false,true,false,false,true><<<dim3(v.hidden/64,v.groups),128,0,st>>>(v);
+        return cudaGetLastError();
+    }
     if (fast && v.packed_x) {
         const unsigned count = v.act_capacity ? v.entry_end - v.entry_begin : v.entries;
         const unsigned tiles = v.groups + (count + 7)/8;

@@ -53,19 +53,25 @@ static void run(unsigned n, bool fast) {
         check(strix::cuda::core::enqueue_mxfp4(v, nullptr, fast));
     }
     check(cudaDeviceSynchronize());
-    if (fast && prompt) {
+    if (fast) {
         const std::vector<float> expected_act(act, act + 2*n*I), expected_raw(raw, raw + 2*n*H);
         v.packed_x = managed<unsigned char>(strix::cuda::core::mxfp4_prompt_bytes(n,H,2*n,I));
         v.input_rows = n;
         v.entries = 2*n;
         check(cudaMemset(act, 0xff, 2*n*I*sizeof(float)));
         check(cudaMemset(raw, 0xff, 2*n*H*sizeof(float)));
-        for (v.first = 0; v.first < 2; ++v.first)
+        if (prompt) {
+            for (v.first = 0; v.first < 2; ++v.first)
+                check(strix::cuda::core::enqueue_mxfp4(v, nullptr, true));
+        } else {
+            check(strix::cuda::core::pack_mxfp4_decode_input(v, nullptr));
+            v.decode_input_ready = true;
             check(strix::cuda::core::enqueue_mxfp4(v, nullptr, true));
+        }
         check(cudaDeviceSynchronize());
         if (std::memcmp(act, expected_act.data(), 2*n*I*sizeof(float)) ||
             std::memcmp(raw, expected_raw.data(), 2*n*H*sizeof(float)))
-            throw std::runtime_error("packed FP8 prompt differs from inline MMA");
+            throw std::runtime_error("packed FP8 differs from inline MMA");
         check(cudaFree(v.packed_x));
     }
     double error = 0, norm = 0;
@@ -102,7 +108,7 @@ static void run(unsigned n, bool fast) {
 
 int main() try {
     for (bool fast : {false,true})
-        for (unsigned n : {1U,4U,6U,8U,137U}) run(n,fast);
+        for (unsigned n : {1U,2U,4U,6U,8U,137U}) run(n,fast);
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr,"%s\n",e.what());
