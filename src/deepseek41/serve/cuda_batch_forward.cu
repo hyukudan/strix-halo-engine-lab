@@ -3,6 +3,7 @@
 #include "strix/serve/api.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
 #include "ds41_cohort.hpp"
+#include "strix/serve/cohort_burst_scheduler.hpp"
 #include "strix/serve/deepseek_chat.hpp"
 #include "strix/serve/engine.hpp"
 #include "strix/serve/http_server.hpp"
@@ -69,11 +70,38 @@ void CudaBatchForward::seed_lane_speculation(spec::BlockDrafter& drafter) const 
     if (lanes_binding) lanes_binding->seed(drafter);
 }
 
+void CudaBatchForward::unpack(const Draft& result, unsigned room, std::vector<unsigned>& tokens,
+                              std::vector<double>& probability) {
+    tokens.assign(result.tokens.begin() + 1, result.tokens.begin() + 1 + room);
+    for (unsigned j = 0; j < room; ++j)
+        probability.push_back(::strix::ds41::dspark::sigmoid(result.confidence[j]));
+}
+
+void CudaBatchForward::propose_round(std::span<const common::CohortProposal> proposals) {
+    for (auto& offer : offers) offer.depth = 0;
+    std::array<DraftRequest, 16> requests{};
+    unsigned count = 0;
+    for (const auto& p : proposals) {
+        pending.at(p.lane) = p.pending;
+        if (p.room) requests.at(count++) = {p.lane, p.pending, std::min(p.room, dspark::block_size)};
+    }
+    if (!draft_batch || count < 2U) return;
+    const auto results = draft_batch(std::span(requests).first(count));
+    if (results.size() != count) throw std::logic_error("CUDA draft batch size mismatch");
+    for (unsigned i = 0; i < count; ++i)
+        offers[requests[i].sequence] = {results[i], requests[i].depth};
+}
+
 void CudaBatchForward::propose(unsigned lane, unsigned room, std::vector<unsigned>& tokens,
                                std::vector<double>& probability) {
     tokens.clear();
     probability.clear();
-    if (room && draft) draft(lane, pending.at(lane), std::min(room, dspark::block_size), tokens, probability);
+    auto& offer = offers.at(lane);
+    const auto depth = std::exchange(offer.depth, 0U);
+    room = std::min(room, dspark::block_size);
+    if (room && depth >= room && offer.draft.tokens[0] == pending.at(lane)) {
+        unpack(offer.draft, room, tokens, probability);
+    } else if (room && draft) draft(lane, pending.at(lane), room, tokens, probability);
 }
 
 void CudaBatchForward::propose(const common::CohortProposal& p, std::vector<unsigned>& tokens,
@@ -118,6 +146,8 @@ void CudaBatchForward::run(common::GenerationQueue& queue, const std::function<v
     binding.price_mixed_rows = binding.dynamic_draft_gate = bool(draft);
     auto config = ds41_cohort_scheduling(binding);
     config.prompt_slice = chunk;
+    config.prompt_group = common::burst_policy(common::PrefillGroupPolicy::from_process_env(), slots, rows);
+    config.balance_verify_windows = bool(draft_batch);
     if (draft) lanes_binding = std::make_shared<Ds41LaneDraft>(*this, config);
     common::CohortDecoder decoder(*this, config);
     if (ready) ready();

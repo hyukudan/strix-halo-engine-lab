@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/exec/prefill_lookahead_policy.hpp"
 #include "strix/exec/gpu_rows.cuh"
 #ifdef __HIPCC__
 #include "strix/exec/hip_graph_cache.hpp"
@@ -245,7 +246,7 @@ class GatedBank {
         if (opt.dg_landing_blocks) {
             // A landing outlives the layers between its prediction and its demand.
             opt.dg_landing_ttl = 4;
-            opt.dg_landing_max_queued = std::min<uint32_t>(opt.dg_landing_blocks, 24);
+            opt.dg_landing_max_queued = ::strix::exec::available_prefetch(opt.dg_landing_blocks, 0, 24);
             if (opt.dg_disk_queue == TS_DG_DISK_QUEUE_AUTO || opt.dg_disk_queue < 2)
                 opt.dg_disk_queue = 8;
         }

@@ -23,13 +23,14 @@ void serve_cuda(ds41::cuda::CudaPrefill& p, ds41::cuda::CudaDrafter* drafter, ds
     using Ids = Bridge::Ids;
     std::vector<DecodeSlice> layout;
     std::vector<unsigned> target;
+    if (drafter) bridge.draft_batch = [drafter](std::span<const Bridge::DraftRequest> requests) {
+        return drafter->draft_batch(requests);
+    };
     if (drafter) bridge.draft = [&](unsigned lane, unsigned anchor, unsigned room,
                                    std::vector<unsigned>& tokens, std::vector<double>& probability) {
         drafter->load_slot(lane);
         const auto draft = drafter->draft(anchor, false, nullptr, room);
-        tokens.assign(draft.tokens.begin() + 1, draft.tokens.begin() + 1 + room);
-        for (unsigned j = 0; j < room; ++j)
-            probability.push_back(strix::ds41::dspark::sigmoid(draft.confidence[j]));
+        Bridge::unpack(draft, room, tokens, probability);
     };
     bool fresh_group = false;
     bridge.reset = [&](unsigned lane) {

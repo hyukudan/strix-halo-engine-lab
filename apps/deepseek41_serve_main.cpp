@@ -137,7 +137,7 @@
 #include "strix/deepseek41_prefix_cache.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"  // mixed_row_cost_enabled: the shared pricing switch
 #include "strix/serve/co_forward_policy.hpp"
-#include "strix/serve/prefill_group.hpp"
+#include "strix/serve/cohort_burst_scheduler.hpp"
 #include "strix/serve/row_budget.hpp"
 #include "strix/serve/batch_sampling.hpp"
 #include "strix/serve/job_sampling.hpp"
@@ -833,8 +833,7 @@ const serve::PrefillGroupPolicy& prefill_group_policy() {
 // Both cohort and the native idle scheduler can use a physical pass.
 // Explicit policy limits still win. Keep non-native storage unchanged.
 const serve::PrefillGroupPolicy& route_group_policy(const Args& a) {
-    static const auto sized = strix::deepseek41::pair_defaults::serve_prefill_group_policy(
-        true, [](const char* key) { return strix::envcfg::text(key); });
+    static const auto sized = serve::burst_policy(prefill_group_policy(), a.slots, strix::deepseek41::PrefillOptions{}.chunk_rows);
     return (a.cohort() || (!a.native_experts.empty() && a.slots > 1U)) ? sized : prefill_group_policy();
 }
 
@@ -3970,26 +3969,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
     bool worked = false;  // a step or a prefill since the last quiesce (GPU-direct: a receive may be posted early)
     const bool comm_direct = comm != nullptr && comm->device_exchange() != nullptr;
     strix::deepseek41::serve_observe::StepDraftTally<BatchSequence> tally;  // drafts per request of a step
-    // A wide verification pass can cost several plain passes on UMA. Price
-    // committed tokens (including the anchor), independently by live width.
-    // Probe the losing arm once per 32 rounds and draft new lanes together.
-    struct WindowPrice {
-        double plain = 0.0, draft = 0.0;
-        unsigned rounds = 0;
-        bool choose(bool fresh) {
-            ++rounds;
-            if (fresh || !draft) return true;
-            if (!plain) return false;
-            return (draft <= plain) != (rounds % 32U == 0U);
-        }
-        void observe(bool wide, double seconds, std::size_t emitted) {
-            if (!emitted) return;
-            auto& price = wide ? draft : plain;
-            const double sample = seconds / static_cast<double>(emitted);
-            price = price ? 0.8 * price + 0.2 * sample : sample;
-        }
-    };
-    std::array<WindowPrice, BatchForward::extended_max_rows + 1U> prices{};
+    std::array<serve::WindowPrice, BatchForward::extended_max_rows + 1U> prices{};
     const bool balanced = a.dspark_window == "balanced";
     // the next step's rows of `seqs` (DSpark windows or plain rows)
     const auto plan_seqs = [&](std::vector<BatchSequence*>& seqs) {
@@ -4000,7 +3980,6 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
             if (seqs.size() > limits.size()) throw std::logic_error("too many DSpark lanes");
             auto remaining = std::span(limits).first(seqs.size());
             std::size_t next = 0;
-            const auto share = fwd.row_limit() / std::max<std::size_t>(1U, seqs.size());
             for (const auto& r : running) {
                 if (next == seqs.size()) break;
                 if (&r->seq != seqs[next]) continue;
@@ -4010,15 +3989,15 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
                 auto& limit = remaining[next++];
                 limit = static_cast<std::uint32_t>(std::max<std::uint64_t>(1U, std::min(left, room)));
                 // At saturation, price one extra row per participating lane.
-                if (balanced && seqs.size() >= 4U)
+                if (balanced && serve::balanced_width(seqs.size()))
                     limit = std::min(limit, 2U);  // one verified draft per lane
             }
             if (next != seqs.size()) throw std::logic_error("unordered DSpark step");
             // Only participating lanes consume verify rows.
             bool allow = a.dspark_max_inflight == 0U || seqs.size() <= a.dspark_max_inflight;
-            if (balanced && allow && seqs.size() >= 4U) {
+            if (balanced && allow && serve::balanced_width(seqs.size())) {
                 const bool fresh = std::any_of(seqs.begin(), seqs.end(), [](const auto* q) { return q->generated.size() == 1U; });
-                allow = share >= 2U && prices[seqs.size()].choose(fresh);
+                allow = prices[seqs.size()].admit(seqs.size(), fwd.row_limit(), fresh);
             }
             spec->allow_drafts(allow);
             planned = spec->plan(seqs, remaining);
@@ -4174,7 +4153,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         prof.finish += std::chrono::duration<double>(Clock::now() - last_round).count();
         prof.last_end = Clock::now();
         prof.gaps.step_end(prof.last_end);
-        if (balanced && seqs.size() >= 4U && decode == plan.rows.size() && !pre)
+        if (balanced && serve::balanced_width(seqs.size()) && decode == plan.rows.size() && !pre)
             prices.at(seqs.size()).observe(decode > seqs.size(), std::chrono::duration<double>(prof.last_end - t_loop).count(), emitted_count);
         if (run_on) {  // the step interval is the forward; planning, control and the commit work are host control
             std::uint64_t emitted = 0;

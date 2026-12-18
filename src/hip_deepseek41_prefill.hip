@@ -5739,6 +5739,10 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     if (partition_ids.n < n) partition_ids = Dev<unsigned>(n);
                     const auto run_group = [&](const auto& masked, bool last) {
                         partition_ids.upload(masked, st);
+                        // The attention lanes have joined. Reuse their upload
+                        // fence to recycle the host mask while the GPU runs.
+                        if (!gu_first && !last)
+                            check(hipEventRecord(m.chunk_ready, st), "partition mask uploaded");
                         const auto run = [&](const ds41::PrefillMoeInputs& input, unsigned offset, float* out) {
                             for (unsigned r = 0; r < input.rows; r += MC) {
                                 const auto original = view(input, r, MC);
@@ -5775,7 +5779,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         return;
                     }
                     bool carried = false;
-                    const auto bank = native_prompt_bank(transient_experts);
+                    const auto bank = ::strix::exec::native_prompt_bank(transient_experts);
                     native_prompt_groups(ids, c.n_routed_experts, first, local_experts, bank, staged_prefix,
                                          [&](auto group, const auto& masked, auto remaining, bool ready) {
                         const bool last = remaining.empty();
@@ -5792,8 +5796,10 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         else if (last && stage_prompt && transient_experts > 1U)
                             lookahead();
                         run_group(masked, last);
-                        if (carried) m.options.native->join_chunk(st);
-                        else m.options.native->advance(layer, st, true);
+                        if (carried) {
+                            m.options.native->join_chunk(st);
+                            check(hipEventSynchronize(m.chunk_ready), "partition mask reuse");
+                        } else m.options.native->advance(layer, st, true);
                         return next;
                     });
                 };

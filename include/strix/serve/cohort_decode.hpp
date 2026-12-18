@@ -1213,6 +1213,7 @@ struct CohortConfig {
     // the ordinary policy uses one prompt slice. Rolling prefill can use the
     // certified one-pass arena when the prompt backlog exceeds that slice.
     PrefillGroupPolicy prompt_group{};
+    bool balance_verify_windows = false;
     bool prompt_group_one_pass = false;  // deliver first ids between physical prefill passes
     // Prompt rows inside the decode forward (default on; false = the off switch): while a lane decodes, prompts within
     // the backend's CohortBackend::forward_prompt_rows ride in the decode round's forward (oldest first, after every

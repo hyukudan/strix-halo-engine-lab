@@ -1,6 +1,7 @@
 #pragma once
 #include "strix/tier/runtime_tier_plan.hpp"
 #include "strix/exec/layer_span_prefill.hpp"
+#include "strix/exec/prefill_lookahead_policy.hpp"
 #include "strix/serve/json.hpp"
 #include <algorithm>
 #include <array>
@@ -40,31 +41,14 @@ constexpr NativeSlotBudget native_prompt_pool(NativeSlotBudget budget, unsigned 
     return budget;
 }
 
-constexpr unsigned native_prompt_bank(unsigned spares) {
-    return std::max(1U, spares / 2U);
-}
+using ::strix::exec::native_prompt_bank;
+using ::strix::exec::native_prompt_width;
 
 // Budget speculative misses by the live output rows, not the original
 // prompt length. A 128-miss read takes about 440 ms, the attention time
 // of a full encoder layer. Measured demand can still use the whole bank.
 constexpr unsigned native_prefix_budget(unsigned spares, unsigned rows, unsigned count) {
-    const auto bank = native_prompt_bank(spares);
-    return count == 384U ? std::min(bank, 1U + rows / 64U) : bank;
-}
-
-// A hit needs a map entry but no new slot. Stop before the first
-// miss that would borrow from the consumer's bank.
-template<class Resident>
-unsigned native_prompt_width(std::span<const unsigned> ids, unsigned bank, Resident resident) {
-    unsigned width = 0;
-    for (auto id : ids) {
-        if (!resident(id)) {
-            if (!bank) break;
-            --bank;
-        }
-        ++width;
-    }
-    return width;
+    return ::strix::exec::PrefillLookahead{spares, 0}.prefix(rows, count == 384U, 8192U, 0U, 64U);
 }
 
 // Each rank visits every active expert once across both input views. Preserve
