@@ -3,6 +3,7 @@
 #include <strix/env_flags.hpp>
 #include "ds41_strix.hpp"
 #include "../../hip/core/subset_streamer.hpp"
+#include "strix/moe/hip_b17_short.hpp"
 #include "strix/ds41_tier_order.hpp"
 #include "strix/exec/layer_span_prefill.hpp"
 #include "strix/serve/json.hpp"
@@ -106,6 +107,9 @@ struct HipTierSite::State {
         std::filesystem::rename(temp, save_path);
         std::fprintf(stderr, "native experts: saved %u residency keys to %s\n", n, save_path.c_str());
     }
+    bool short_b17 = false;
+    using Cache = moe_core::B17HitGraphs<layers>;
+    std::unique_ptr<Cache> graphs;
     std::uint8_t* ready = nullptr;
     std::array<double, layers> hits{};
     std::array<double, layers> wait_per_row{};
@@ -158,6 +162,7 @@ struct HipTierSite::State {
                          static_cast<unsigned long long>(stats.landing_promoted),
                          static_cast<unsigned long long>(stats.landing_late));
 #endif
+        graphs.reset();
         if (ready) (void)hipFree(ready);
     }
     void protect_sweep() {
@@ -180,7 +185,8 @@ struct HipTierSite::State {
 };
 HipTierSite::~HipTierSite() = default;
 HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice slice,
-                         const ::strix::tier::Options& options, const std::string& sha, bool ooo_subset) : state_(std::make_unique<State>()) {
+                         const ::strix::tier::Options& options, const std::string& sha, bool ooo_subset,
+                         bool hit_graphs) : state_(std::make_unique<State>()) {
     auto& s = *state_;
     slice.validate();
     s.local_count = slice.count;
@@ -206,10 +212,10 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
             const auto& file = field(doc, "sources").as_array().at(static_cast<std::size_t>(field(part,"source").as_int()));
             s.sources.push_back(::strix::moe::SubsetSource::open(field(file,"path").as_string().c_str(),
                 static_cast<std::uint64_t>(field(part,"offset").as_int()),
-                static_cast<std::uint64_t>(field(part,"stride").as_int()), 3*matrix, slice.count));
+                static_cast<std::uint64_t>(field(part,"stride").as_int()), 3*matrix, slice.count + 1U));
         }
     }
-    require_hip(hipMalloc(&s.ready, slice.count));
+    require_hip(hipMalloc(&s.ready, slice.count + 1U));
     std::size_t free = 0, total = 0;
     require_hip(hipMemGetInfo(&free, &total));
     // Registered host payloads consume physical RAM but do not debit the
@@ -292,6 +298,10 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
 #endif
     require_hip(hipGetDevice(&o.device));
     s.device = o.device;
+    hipDeviceProp_t props{};
+    require_hip(hipGetDeviceProperties(&props, s.device));
+    s.short_b17 = moe_core::admits_short_b17(props);
+    if (hit_graphs) s.graphs = std::make_unique<State::Cache>();
 #ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
     // History hints require no prior. Keep the recipe's demand queue.
     if (totals.n_disk) {
@@ -625,10 +635,21 @@ void HipTierSite::decode(unsigned layer, const std::uint32_t* ids, unsigned rows
     // A sliced prefill may yield to a decode between MoE chunks. A held
     // layer is complete and cannot be exported as a layer token.
     s.release_warm(layer);
-    if (s.held == layer || s.staged == layer) {
-        if (s.partial_hold) throw std::logic_error("decode during unsliced span");
+    const bool short_rows = rows && rows <= moe_core::short_b17_rows;
+    const auto project = [&] {
+        if (s.short_b17 && short_rows) return ds41::enqueue_short_b17(gate, down, stream);
         ds41::enqueue_gate_up(w.gate_up_format, gate, stream);
         ds41::enqueue_routes_product(w.down_format, down, stream);
+    };
+    const bool eligible = s.graphs && short_rows && queue;
+    const auto all_hit = [&] {
+        if (eligible) s.graphs->launch(layer * moe_core::short_b17_rows + rows - 1,
+                                       moe_core::B17ProjectionKey{gate, down}, queue, project);
+        else project();
+    };
+    if (s.held == layer || s.staged == layer) {
+        if (s.partial_hold) throw std::logic_error("decode during unsliced span");
+        all_hit();
         require_hip(hipStreamSynchronize(queue));
         s.hits[layer] = 1.0;
         return;
@@ -720,13 +741,20 @@ void HipTierSite::decode(unsigned layer, const std::uint32_t* ids, unsigned rows
         require_ts(ts_dg_enqueue_export_part(ctx, g, p, reinterpret_cast<const int32_t*>(ids + off),
                                              static_cast<int>(std::min<unsigned>(ids_per_part, count - off)), stream));
     }
-    ds41::enqueue_resident_snapshot(w.resident, s.local_count, s.ready, stream);
-    for (bool hits : {true, false}) {
-        if (!hits)
-            for (int p = 0; p < parts; ++p) require_ts(ts_dg_enqueue_wait_part(ctx, g, p, stream));
-        gate.resident.hits = down.resident.hits = hits;
-        ds41::enqueue_gate_up(w.gate_up_format, gate, stream);
-        ds41::enqueue_routes_product(w.down_format, down, stream);
+    ds41::enqueue_resident_snapshot(w.resident, s.local_count, s.ready, stream, eligible ? ids : nullptr, count);
+    std::uint8_t complete = 0;
+    if (eligible) {
+        // Use the frozen partition. A late landing still belongs to the miss pass.
+        require_hip(hipMemcpyAsync(&complete, s.ready + s.local_count, 1, hipMemcpyDeviceToHost, queue));
+        require_hip(hipStreamSynchronize(queue));
+    }
+    gate.resident.hits = down.resident.hits = true;
+    if (complete) all_hit();
+    else project();
+    for (int p = 0; p < parts; ++p) require_ts(ts_dg_enqueue_wait_part(ctx, g, p, stream));
+    if (!complete) {
+        gate.resident.hits = down.resident.hits = false;
+        project();
     }
     require_ts(ts_dg_enqueue_end_layer(ctx, stream));
 #ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT

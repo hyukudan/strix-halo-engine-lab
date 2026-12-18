@@ -102,7 +102,8 @@ namespace strix::deepseek41 {
 class HipTierSite {
 public:
     HipTierSite(const std::filesystem::path& descriptor, NativeExpertSlice slice,
-                const ::strix::tier::Options& options, const std::string& sha, bool ooo_subset = false);
+                const ::strix::tier::Options& options, const std::string& sha, bool ooo_subset = false,
+                bool hit_graphs = false);
     ~HipTierSite();
     static std::string slim_identity(const std::filesystem::path& descriptor);
     ds41::PrefillMoeWeights weights(unsigned layer, float limit) const;

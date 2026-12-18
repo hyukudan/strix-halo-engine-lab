@@ -550,115 +550,7 @@ __device__ __forceinline__ void load_table(unsigned long long* grid, const std::
 }
 template <WeightFormat Format> inline constexpr unsigned grid_words = Format == WeightFormat::iq2_xxs ? 256U : Format == WeightFormat::cb4 ? 2U : 1U;
 
-// out[output(entry) * outputs + o] for the W outputs of each wave; Waves waves per block. Early: the first
-// group of every weight row is issued before the activations are staged.
-template <WeightFormat Format, unsigned MaxRows, unsigned W, unsigned Waves, bool Early, bool Tail = false>
-__global__ __launch_bounds__(32U * Waves) void routes_product_kernel(RoutesProductView view, unsigned dense_rows,
-                                                                            unsigned dense_experts) {
-    extern __shared__ int4 staged[];
-    __shared__ unsigned long long grid[grid_words<Format>];
-    if constexpr (Format == WeightFormat::iq2_xxs) load_grid(grid);
-    if constexpr (Format == WeightFormat::cb4) load_table(grid, view.table);
-    const auto range = entry_range(view.routes, dense_rows);
-    if (range.count == 0U) return; // padded union slot without entries (routes built on the device)
-    if constexpr (Format == WeightFormat::mxfp4)
-        if (view.resident.ready && (view.resident.ready[range.expert] != 0) != view.resident.hits) return;
-    auto* lds_codes = reinterpret_cast<signed char*>(staged);
-    auto* lds_deltas = reinterpret_cast<float*>(lds_codes + static_cast<unsigned long long>(MaxRows) * view.width);
-    const unsigned first = (blockIdx.x * Waves + threadIdx.x / 32U) * W;
-    const bool active = first < view.outputs;
-    const auto* base = static_cast<const unsigned char*>(view.weights) + view.resident.offset<Format>(range.expert, view.expert_stride_bytes);
-    const unsigned char* rows[W];
-#pragma unroll
-    for (unsigned w = 0; w < W; ++w) rows[w] = base + static_cast<unsigned long long>(min(first + w, view.outputs - 1U)) * view.row_bytes;
-    RawGroup<Format> first_groups[W];
-    if constexpr (Early) load_first<Format, W, Tail>(rows, view.width, first_groups);
-    // Entries are staged MaxRows at a time; an entry's result does not depend on the others.
-    for (unsigned chunk = 0; chunk < range.count; chunk += MaxRows) {
-        const EntryRange part{range.begin + chunk, min(MaxRows, range.count - chunk), range.expert};
-        if (chunk) __syncthreads();
-        stage_rows(view.routes, part, view.codes, view.deltas, view.width, lds_codes, lds_deltas);
-        if (!active) continue;
-        float acc[W][MaxRows];
-        accumulate_rows<Format, MaxRows, W, Tail>(rows, lds_codes, lds_deltas, part.count, view.width, grid, acc, first_groups,
-                                                  Early && chunk == 0U);
-        if (threadIdx.x % 32U != 0U) continue;
-#pragma unroll
-        for (unsigned r = 0; r < MaxRows; ++r)
-            if (r < part.count) {
-                const unsigned long long output = entry_output(view.routes, part.begin + r, dense_experts);
-#pragma unroll
-                for (unsigned w = 0; w < W; ++w)
-                    if (first + w < view.outputs) view.out[output * view.outputs + first + w] = acc[w][r];
-            }
-    }
-}
-
-// Fused gate/up: each wave owns 32 / waves outputs of both matrices (32 outputs per block); the block
-// then applies the clamped SwiGLU to its 32 outputs of every entry and A8-quantizes them as one group.
-// Waves: waves per block (32 / Waves outputs each). Early: every wave issues the first group of its
-// weight rows before the activations are staged.
-template <WeightFormat Format, unsigned MaxRows, unsigned Waves, bool Early>
-__global__ __launch_bounds__(32U * Waves) void gate_up_kernel(GateUpView view) {
-    constexpr unsigned outs = 32U / Waves;
-    extern __shared__ int4 staged[];
-    __shared__ unsigned long long grid[grid_words<Format>];
-    __shared__ float tile[2][MaxRows][32];
-    if constexpr (Format == WeightFormat::iq2_xxs) load_grid(grid);
-    if constexpr (Format == WeightFormat::cb4) load_table(grid, view.table);
-    const auto range = entry_range(view.routes, 0U);
-    if (range.count == 0U) return; // padded union slot without entries (routes built on the device)
-    if constexpr (Format == WeightFormat::mxfp4)
-        if (view.resident.ready && (view.resident.ready[range.expert] != 0) != view.resident.hits) return;
-    auto* lds_codes = reinterpret_cast<signed char*>(staged);
-    auto* lds_deltas = reinterpret_cast<float*>(lds_codes + static_cast<unsigned long long>(MaxRows) * view.hidden);
-    const unsigned wave = threadIdx.x / 32U, lane = threadIdx.x % 32U, first = blockIdx.x * 32U + wave * outs;
-    const unsigned long long expert_base = view.resident.offset<Format>(range.expert, view.expert_stride_bytes);
-    const unsigned char* rows[2U * outs];
-#pragma unroll
-    for (unsigned w = 0; w < outs; ++w) {
-        rows[w] = static_cast<const unsigned char*>(view.gate) + expert_base + static_cast<unsigned long long>(first + w) * view.row_bytes;
-        rows[w + outs] = static_cast<const unsigned char*>(view.up) + expert_base + static_cast<unsigned long long>(first + w) * view.row_bytes;
-    }
-    RawGroup<Format> first_groups[2U * outs];
-    if constexpr (Early) load_first<Format, 2U * outs>(rows, view.hidden, first_groups);
-    // Entries are staged MaxRows at a time; an entry's result does not depend on the others.
-    for (unsigned chunk = 0; chunk < range.count; chunk += MaxRows) {
-        const EntryRange part{range.begin + chunk, min(MaxRows, range.count - chunk), range.expert};
-        if (chunk) __syncthreads();
-        stage_rows(view.routes, part, view.codes, view.deltas, view.hidden, lds_codes, lds_deltas);
-        float acc[2U * outs][MaxRows];
-        accumulate_rows<Format, MaxRows, 2U * outs>(rows, lds_codes, lds_deltas, part.count, view.hidden, grid, acc, first_groups,
-                                                    Early && chunk == 0U);
-        if (lane == 0U)
-#pragma unroll
-            for (unsigned r = 0; r < MaxRows; ++r)
-                if (r < part.count)
-#pragma unroll
-                    for (unsigned w = 0; w < outs; ++w) {
-                        tile[0][r][wave * outs + w] = acc[w][r];
-                        tile[1][r][wave * outs + w] = acc[w + outs][r];
-                    }
-        __syncthreads();
-        for (unsigned e = wave; e < part.count; e += Waves) {
-            const unsigned long long slot = view.routes.outputs[part.begin + e];
-            const unsigned at = blockIdx.x * 32U + lane, groups = view.inter / 32U;
-            const float g = tile[0][e][lane], u = tile[1][e][lane];
-            if (view.gate_out) { view.gate_out[slot * view.inter + at] = g; view.up_out[slot * view.inter + at] = u; }
-            const float act = swiglu_clamped(g, u, view.limit);
-            float amax = fabsf(act);
-            for (int stride = 16; stride; stride /= 2) amax = fmaxf(amax, __shfl_xor(amax, stride, 32));
-            const bool tiny = amax > 0.0F && amax < 0x1p-119F;
-            const float delta = amax == 0.0F || tiny ? 1.0F : amax / 127.0F;
-            const float rounded = tiny ? 0.0F : rintf(act / delta);
-            const int code = static_cast<int>(fminf(127.0F, fmaxf(-127.0F, rounded)));
-            int sum = code;
-            for (int stride = 16; stride; stride /= 2) sum += __shfl_xor(sum, stride, 32);
-            view.act_codes[slot * view.inter + at] = static_cast<signed char>(code);
-            if (lane == 0U) { view.act_deltas[slot * groups + blockIdx.x] = delta; view.act_sums[slot * groups + blockIdx.x] = sum; }
-        }
-    }
-}
+#include "moe_core/hip_b17_short.inc"
 
 // STRIX_DS41_EXPERT_SLOTS: the two kernels above for routes built on the device, the grid covering gridDim.y
 // union slots; block (x, y) does slots y, y + gridDim.y, ... below counts[0], each exactly as the block
@@ -1995,20 +1887,54 @@ bool tp_down(const RoutesProductView& view, bool packed, hipStream_t stream) {
     return true;
 }
 
+#ifndef STRIX_DS41_FORMATS_VARIANT
+template<unsigned Rows>
+void launch_short_b17(const GateUpView& gate, const RoutesProductView& down, hipStream_t stream) {
+    constexpr auto fmt = WeightFormat::mxfp4;
+    // accumulate_rows hoists each A8 pair and scale above all gate/up
+    // columns. Prime both matrices before the LDS barrier.
+    launch_gate_up<fmt, Rows, 16, true>(gate, stream);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(routes_product_kernel<fmt, Rows, 1, 8, false, false, true>),
+                         dim3(down.outputs / 32U, down.routes.expert_count), dim3(256),
+                         staged_bytes<Rows>(down.width), stream, down, 0U, 0U);
+}
+#endif
 } // namespace
+
+#ifndef STRIX_DS41_FORMATS_VARIANT
+void enqueue_short_b17(const GateUpView& gate, const RoutesProductView& down, void* stream) {
+    if (gate.hidden != 5120 || gate.inter != 2304 || down.width != 2304 || down.outputs != 5120)
+        throw std::invalid_argument("unsupported short b17 dimensions");
+    const auto queue = static_cast<hipStream_t>(stream);
+    if (gate.routes.max_rows == 1) launch_short_b17<1>(gate, down, queue);
+    else if (gate.routes.max_rows >= 4) launch_short_b17<6>(gate, down, queue);
+    else launch_short_b17<2>(gate, down, queue);
+    check(hipGetLastError(), "short b17 projections");
+}
+#endif
 
 #if defined(STRIX_HAVE_TIERSTREAM_HIP) && !defined(STRIX_DS41_FORMATS_VARIANT)
 // Readiness is monotone within a device-gated token. A system acquire
 // pairs with publication of the landed bytes before the first projection.
-static __global__ void resident_snapshot_kernel(ResidentRoutesView view, unsigned count, std::uint8_t* ready) {
+static __global__ void resident_snapshot_kernel(ResidentRoutesView view, unsigned count, std::uint8_t* ready,
+                                                const unsigned* ids, unsigned routes) {
     const unsigned id = blockIdx.x * blockDim.x + threadIdx.x;
-    if (id >= count) return;
-    const unsigned base = view.unit_base ? view.unit_base[view.layer] : 0U;
-    ready[id] = __hip_atomic_load(view.slot_of + base + id, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) >= 0;
+    if (id < count) {
+        const unsigned base = view.unit_base ? view.unit_base[view.layer] : 0U;
+        ready[id] = __hip_atomic_load(view.slot_of + base + id, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) >= 0;
+    }
+    if (ids) {
+        __syncthreads();
+        const bool hit = id >= routes || (ids[id] < count && ready[ids[id]]);
+        const int complete = __syncthreads_and(hit);
+        if (!id) ready[count] = static_cast<std::uint8_t>(complete != 0);
+    }
 }
-void enqueue_resident_snapshot(ResidentRoutesView view, std::uint32_t count, std::uint8_t* ready, void* stream) {
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, resident_snapshot_kernel, dim3((count + 255U) / 256U), dim3(256),
-                         0, static_cast<hipStream_t>(stream), view, count, ready);
+void enqueue_resident_snapshot(ResidentRoutesView view, std::uint32_t count, std::uint8_t* ready, void* stream,
+                               const unsigned* ids, unsigned routes) {
+    if (ids && (count > 512 || routes > 512)) throw std::invalid_argument("snapshot exceeds one block");
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, resident_snapshot_kernel, dim3((count + 511U) / 512U), dim3(512),
+                         0, static_cast<hipStream_t>(stream), view, count, ready, ids, routes);
     check(hipGetLastError(), "resident expert snapshot");
 }
 #endif

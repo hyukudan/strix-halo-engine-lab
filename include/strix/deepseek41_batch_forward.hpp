@@ -101,6 +101,7 @@ struct BatchForwardOptions {
     bool ooo_subset = false;
     ::strix::tier::Options tier_options;
     std::string tier_sha256;
+    bool hip_hit_graphs = false;
 #endif
     bool allow_graphs = true;
     bool cohort_graphs = false;  // receipt owner for the shared decoder

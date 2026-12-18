@@ -1357,7 +1357,7 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
             throw std::invalid_argument("native b17 requires DS41 Flash geometry and uncaptured execution");
         m.native = std::make_unique<HipTierSite>(options.native_experts,
             NativeExpertSlice{options.world, options.rank, m.expert_first, m.expert_end - m.expert_first},
-            options.tier_options, options.tier_sha256, options.ooo_subset);
+            options.tier_options, options.tier_sha256, options.ooo_subset, options.hip_hit_graphs);
         for (auto& step : m.plan.steps)
             if (step.op == Op::routed_experts) step.identity = m.native->identity();
     }
