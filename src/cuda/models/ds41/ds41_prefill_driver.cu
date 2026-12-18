@@ -1521,6 +1521,9 @@ CudaPrefill::CudaPrefill(const std::filesystem::path& gguf, const CudaPrefillOpt
     const auto& c = m.cfg;
     require(o.first_layer < o.end_layer && o.end_layer <= c.num_hidden_layers, "layer range [first, end)");
     require(o.decode_rows >= 1U && o.decode_rows <= 8U && o.decode_bucket > 0U, "decode rows 1..8, decode bucket > 0");
+    require(!o.compact_span || (o.decode_only && o.routed_site && o.share_step_storage && !o.expert_tp),
+            "compact native prompt needs a shared decode-only site");
+    require(!o.external_prompt_stream || o.compact_span, "external prompt stream needs compact native span");
     require(!o.share_step_storage || (o.decode_only && !o.expert_tp && !o.pass_rows),
             "shared step storage needs serialized decode-only steps");
     if (o.layer_span.dense_coverage > 0)
@@ -1569,7 +1572,7 @@ CudaPrefill::CudaPrefill(const std::filesystem::path& gguf, const CudaPrefillOpt
     // dense weights of the range (tensor-core forms), embedding and head
     const std::size_t dense0 = device_buffer_bytes();
     m.core = std::make_unique<LayerCore>(*m.file, o.first_layer, o.end_layer, m.has_embed(), m.has_head(), std::max({1U, o.head_rows, o.step_capacity()}), m.st, o.share_step_storage,
-                                         o.dense_onfly);
+                                         o.dense_onfly, o.compact_span ? std::max(o.decode_rows, o.head_rows) : 0U, o.external_prompt_stream);
     if (o.dense_onfly != DenseOnfly::off) {
         const auto& os = m.core->onfly_stats();
         std::fprintf(stderr,
@@ -1627,6 +1630,7 @@ CudaPrefill::CudaPrefill(const std::filesystem::path& gguf, const CudaPrefillOpt
     ao.hidden = c.hidden_size;
     ao.q_lora_rank = c.q_lora_rank;
     ao = at::decode_attention_options(ao, o.decode_only, o.lean_state, o.step_capacity());
+    if (o.compact_span) ao.projection_rows = m.core->attention_rows();
     m.seqs.push_back(std::make_unique<Impl::Seq>());
     m.seq0().capacity = o.max_positions;
     m.seq0().attn = std::make_unique<at::AttentionState>(m.plan, ao);
@@ -1679,6 +1683,8 @@ CudaPrefill::CudaPrefill(const std::filesystem::path& gguf, const CudaPrefillOpt
     // the routed scratch: run()'s chunks, or only the decode rows (decode_only: no run buffers)
     const std::size_t MR = o.decode_only ? std::size_t{o.step_capacity()} : MC;
     auto& da = m.decode_alloc_options;
+    auto workspace_shape = m.moe_shape;
+    if (o.compact_span) workspace_shape.format = RoutedFormat::native_mxfp4;
     da.rows = o.step_capacity();
     da.raw_rows = static_cast<std::uint32_t>(MR);
     da.hidden = c.hidden_size;
@@ -1688,7 +1694,7 @@ CudaPrefill::CudaPrefill(const std::filesystem::path& gguf, const CudaPrefillOpt
     da.expert_tp = o.expert_tp;
     // Bounded runs cannot step or substitute a different site. Keep raw for the external combine.
     if (!(o.pass_rows && o.routed_site && o.routed_site_owns_workspace))
-        da.moe_workspace = std::max(moe_layer_workspace_bytes(static_cast<std::uint32_t>(MR), m.moe_shape),
+        da.moe_workspace = std::max(moe_layer_workspace_bytes(static_cast<std::uint32_t>(MR), workspace_shape),
                                     o.fast_moe ? moe_fast_workspace_bytes(static_cast<std::uint32_t>(MR), m.moe_shape) : std::size_t{0});
     const auto decode_alloc = at::decode_allocations(da);
     if (!m.core->buffers().shared_storage) m.raw.resize(decode_alloc.bytes("raw") / sizeof(float));
@@ -4172,6 +4178,15 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     auto& core = *m.core;
     auto& b = core.buffers();
     float* const raw = b.shared_storage ? b.logits.get() : m.raw.get();
+    const auto residual_space = io.routed_prompt && o.external_prompt_stream
+        ? io.prompt_stream : std::span<float>(b.stream.get(), b.stream.size());
+    require(residual_space.size() >= std::size_t{R} * SR, "insufficient prompt residual space");
+    auto* residual_rows = residual_space.data();
+    auto* query_tile = b.q.size() ? b.q.get() : raw;
+    auto* output_tile = b.o.size() ? b.o.get() : raw + std::size_t{core.attention_rows()} * g.q_out;
+    // The shared branch starts after attention and combine reads shared[i]
+    // before overwriting that same element. No other thread consumes it.
+    auto* layer_output = o.compact_span ? b.shared.get() : b.y.get();
     CudaStepResult result;
     require(embed || io.embeds.empty(), "image step needs the embedding stage");
     io.embeds.validate(R, H);
@@ -4354,238 +4369,248 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
         mark(layer, 0);
         if (io.draft_hidden && layer >= draft_first && layer < draft_first + 3U) {
             op("draft_hidden");
-            draft_hidden_kernel<<<dim3((H + 255U) / 256U, R), 256, 0, st>>>(b.stream.get(), H, io.draft_hidden + std::size_t{layer - draft_first} * H,
+            draft_hidden_kernel<<<dim3((H + 255U) / 256U, R), 256, 0, st>>>(residual_rows, H, io.draft_hidden + std::size_t{layer - draft_first} * H,
                                                                           3U * H);
             STRIX_CUDA_CHECK(cudaGetLastError());
             if (io.draft_hidden_raw)
-                STRIX_CUDA_CHECK(cudaMemcpy2DAsync(io.draft_hidden_raw + std::size_t{layer - draft_first} * SR, 3U * SR * 4U, b.stream.get(), SR * 4U,
+                STRIX_CUDA_CHECK(cudaMemcpy2DAsync(io.draft_hidden_raw + std::size_t{layer - draft_first} * SR, 3U * SR * 4U, residual_rows, SR * 4U,
                                                    SR * 4U, R, cudaMemcpyDeviceToDevice, st));
         }
-        if (engram_li[layer] != ~0U) {
-            op("engram");
-            const auto offset = std::size_t{engram_li[layer]} * o.step_capacity() * erow_bytes;
-            EngramView e;
-            if (gated) {
-                const auto* words = reinterpret_cast<const std::uint64_t*>(D.gate.device());
-                const auto ordinal = std::count_if(engram_li.begin() + first, engram_li.begin() + layer,
-                                                   [](auto li) { return li != ~0U; });
-                STRIX_CUDA_CHECK(::strix::engram::cuda::wait_engram(words + 1 + ordinal, words, st));
+        // Attention temporaries die at HC expansion. Keep the span-wide residual,
+        // mixes and candidate pool for later layers and one routed expert union.
+        const auto attention_tile = [&](unsigned start, unsigned nr) {
+            auto* residual = residual_rows + std::size_t{start} * SR;
+            auto* carry = b.pre_carry.get() + start * 4U;
+            auto* mixes = b.mix_attn.get() + start * 24U;
+            if (engram_li[layer] != ~0U) {
+                op("engram");
+                const auto offset = std::size_t{engram_li[layer]} * o.step_capacity() * erow_bytes + std::size_t{start} * erow_bytes;
+                EngramView e;
+                if (gated) {
+                    const auto* words = reinterpret_cast<const std::uint64_t*>(D.gate.device());
+                    const auto ordinal = std::count_if(engram_li.begin() + first, engram_li.begin() + layer,
+                                                       [](auto li) { return li != ~0U; });
+                    STRIX_CUDA_CHECK(::strix::engram::cuda::wait_engram(words + 1 + ordinal, words, st));
+                }
+                if (o.routed_overlay && o.decode_graphs) e.row_bytes = D.engram.device() + offset;
+                else {
+                    STRIX_CUDA_CHECK(cudaMemcpyAsync(b.engram_rows.get(), D.engram.get() + offset,
+                                                     std::size_t{nr} * erow_bytes, cudaMemcpyHostToDevice, st));
+                    e.row_bytes = b.engram_rows.get();
+                }
+                e.rows = nr;
+                e.cols = ecols;
+                e.hidden = H;
+                e.kv = {w.engram_kv, 5U * H, ecols * 256U};
+                e.q_norm = w.engram_q_norm;
+                e.k_norm = w.engram_k_norm;
+                e.stream = residual;
+                e.workspace = b.workspace.get();
+                if (pk_prompt) pk::enqueue_engram(e, st);
+                else enqueue_engram(e, st);
             }
-            if (o.routed_overlay && o.decode_graphs) e.row_bytes = D.engram.device() + offset;
-            else {
-                STRIX_CUDA_CHECK(cudaMemcpyAsync(b.engram_rows.get(), D.engram.get() + offset,
-                                                 std::size_t{R} * erow_bytes, cudaMemcpyHostToDevice, st));
-                e.row_bytes = b.engram_rows.get();
+            op(o.decode_fuse_hc ? "hc_norm_attn" : "hc_mix_attn");
+            {
+                auto& mv = hc_mix;
+                mv.stream = residual;
+                mv.rows = nr;
+                mv.hidden = H;
+                mv.fn = w.hc_attn_fn;
+                mv.base = w.hc_attn_base;
+                mv.scale = w.hc_attn_scale;
+                mv.iters = g.hc_iters;
+                mv.hc_eps = g.hc_eps;
+                mv.mixes = mixes;
+                mv.partial = reinterpret_cast<float*>(b.workspace.get());
+                if (!o.decode_fuse_hc) enqueue_hc_mixes(mv, st);
             }
-            e.rows = R;
-            e.cols = ecols;
-            e.hidden = H;
-            e.kv = {w.engram_kv, 5U * H, ecols * 256U};
-            e.q_norm = w.engram_q_norm;
-            e.k_norm = w.engram_k_norm;
-            e.stream = b.stream.get();
-            e.workspace = b.workspace.get();
-            if (pk_prompt) pk::enqueue_engram(e, st);
-            else enqueue_engram(e, st);
-        }
-        op(o.decode_fuse_hc ? "hc_norm_attn" : "hc_mix_attn");
-        {
-            auto& mv = hc_mix;
-            mv.stream = b.stream.get();
-            mv.rows = R;
-            mv.hidden = H;
-            mv.fn = w.hc_attn_fn;
-            mv.base = w.hc_attn_base;
-            mv.scale = w.hc_attn_scale;
-            mv.iters = g.hc_iters;
-            mv.hc_eps = g.hc_eps;
-            mv.mixes = b.mix_attn.get();
-            mv.partial = reinterpret_cast<float*>(b.workspace.get());
-            if (!o.decode_fuse_hc) enqueue_hc_mixes(mv, st);
-        }
-        if (!o.decode_fuse_hc) op("norm_attn");
-        {
-            NormView n;
-            n.hc_stream = b.stream.get();
-            n.pre = b.pre_carry.get();
-            n.pre_stride = 4;
-            n.weight = w.attn_norm;
-            n.rows = R;
-            n.n = H;
-            n.out = b.x.get();
-            n.a8 = b.xa.view();
-            n.a8.rows = R;
-            if (o.decode_fuse_hc) enqueue_hc_mixes_norm(hc_mix, n, st);
-            else enqueue_norm(n, st);
-        }
-        op("qa_kv");
-        if (onfly) {
-            Nvfp4A8View v;
-            v.weight = w.qa_kv4.view();
-            v.count = b.qkv_stride;
-            v.x = b.xa.view();
-            v.x.rows = R;
-            v.out = b.qkv.get();
-            enqueue_nvfp4_a8(v, st);
-        } else {
-            Q8A8View v;
-            v.tiled = w.qa_kv.view();
-            v.count = b.qkv_stride;
-            v.x = b.xa.view();
-            v.x.rows = R;
-            v.out = b.qkv.get();
-            v.split_scratch = b.split_storage().get();
-            v.split_scratch_floats = b.split_storage().size();
-            if (o.decode_qakv_s1) v.split = 1U;
-            v.pdl = o.decode_pdl;
-            q8_site(v);
-        }
-        op("q_norm");
-        {
-            NormView n;
-            n.x = b.qkv.get();
-            n.x_stride = b.qkv_stride;
-            n.weight = w.q_a_norm;
-            n.rows = R;
-            n.n = g.q_lora;
-            n.out = b.qr.get();
-            n.a8 = b.qa.view();
-            n.a8.rows = R;
-            enqueue_norm(n, st);
-        }
-        // decode_attn_fork: the attention preparation (reads x, qr, kv, pos) on the side branch while q_b runs
-        const float* kv_rows = b.qkv.get() + b.kv_offset;  // the window kernel reads contiguous 512-value kv rows
-        if (R > 1U) {
-            STRIX_CUDA_CHECK(cudaMemcpy2DAsync(D.kvrows.get(), at::kHeadDim * 4U, kv_rows, std::size_t{b.qkv_stride} * 4U, at::kHeadDim * 4U, R,
-                                               cudaMemcpyDeviceToDevice, st));
-            kv_rows = D.kvrows.get();
-        }
-        at::LayerIo lio;
-        lio.rows = R;
-        lio.pos = D.pos.get();
-        lio.pos_bound = pos_bound;
-        lio.x = b.x.get();
-        lio.qr = b.qr.get();
-        lio.q = b.q.get();
-        lio.kv = kv_rows;
-        lio.o = b.o.get();
-        if (o.decode_attn_fork) {
-            if (!D.shared_side) D.shared_side = std::make_unique<Stream>();
-            while (D.attn_fork.size() <= layer) {
-                D.attn_fork.push_back(std::make_unique<Event>());
-                D.attn_join.push_back(std::make_unique<Event>());
+            if (!o.decode_fuse_hc) op("norm_attn");
+            {
+                NormView n;
+                n.hc_stream = residual;
+                n.pre = carry;
+                n.pre_stride = 4;
+                n.weight = w.attn_norm;
+                n.rows = nr;
+                n.n = H;
+                n.out = b.x.get();
+                n.a8 = b.xa.view();
+                n.a8.rows = nr;
+                if (o.decode_fuse_hc) enqueue_hc_mixes_norm(hc_mix, n, st);
+                else enqueue_norm(n, st);
             }
-            const cudaStream_t side = D.shared_side->get();
-            STRIX_CUDA_CHECK(cudaEventRecord(D.attn_fork[layer]->e, st));
-            STRIX_CUDA_CHECK(cudaStreamWaitEvent(side, D.attn_fork[layer]->e, 0));
-            m.seq0().attn->enqueue_layer(layer, aw, lio, side, at::AttentionState::Phase::prep);
-            STRIX_CUDA_CHECK(cudaEventRecord(D.attn_join[layer]->e, side));
-        }
-        op("q_b");
-        if (onfly) {
-            Nvfp4A8View qb;
-            qb.weight = w.q_b4.view();
-            qb.count = g.q_out;
-            qb.x = b.qa.view();
-            qb.x.rows = R;
-            qb.out = b.q.get();
-            enqueue_nvfp4_a8(qb, st);
-        } else {
-            Q8A8View qb;
-            qb.tiled = w.q_b.view();
-            qb.count = g.q_out;
-            qb.x = b.qa.view();
-            qb.x.rows = R;
-            qb.out = b.q.get();
-            qb.split_scratch = b.split_storage().get();
-            qb.split_scratch_floats = b.split_storage().size();
-            qb.pdl = o.decode_pdl;
-            q8_site(qb);
-        }
-        op("attention");
-        if (o.decode_attn_fork) {
-            STRIX_CUDA_CHECK(cudaStreamWaitEvent(st, D.attn_join[layer]->e, 0));
-            m.seq0().attn->enqueue_layer(layer, aw, lio, st, at::AttentionState::Phase::attend);
-        } else {
-            m.seq0().attn->enqueue_layer(layer, aw, lio, st);
-        }
-        op("o_a_o_b");
-        {
-            const std::uint32_t ol = g.o_groups * g.o_lora, half = ol / 2U;
-            auto oa = b.oa.view();
-            oa.rows = R;
-            enqueue_quantize_a8({b.o.get(), R, g.q_out, 0, oa}, st);
-            if (onfly) {  // o_a grouped, A8, o_b over the full K in one launch; hc_expand below
-                Nvfp4A8View a;
-                a.weight = w.o_a4.view();
-                a.count = ol;
-                a.per_group = g.o_lora;
-                a.x = oa;
-                a.out = b.o_low.get();
-                enqueue_nvfp4_a8(a, st);
-                auto la = b.la.view();
-                la.rows = R;
-                enqueue_quantize_a8({b.o_low.get(), R, ol, 0, la}, st);
+            op("qa_kv");
+            if (onfly) {
                 Nvfp4A8View v;
-                v.weight = w.o_b4.view();
-                v.count = H;
-                v.x = la;
-                v.out = b.y.get();
+                v.weight = w.qa_kv4.view();
+                v.count = b.qkv_stride;
+                v.x = b.xa.view();
+                v.x.rows = nr;
+                v.out = b.qkv.get();
                 enqueue_nvfp4_a8(v, st);
             } else {
-                Q8A8View a;
-                a.tiled = w.o_a.view();
-                a.count = ol;
-                a.per_group = g.o_lora;
-                a.width = g.q_out / g.o_groups;
-                a.x = oa;
-                a.out = b.o_low.get();
-                a.split_scratch = b.split_storage().get();
-                a.split_scratch_floats = b.split_storage().size();
-                a.pdl = o.decode_pdl;
-                q8_site(a);
-                auto la = b.la.view();
-                la.rows = R;
-                enqueue_quantize_a8({b.o_low.get(), R, ol, 0, la}, st);
-                if (fast_prompt) {  // both K halves in one call; hc_expand below
-                    Q8A8View v;
-                    v.tiled = w.o_b.view();
+                Q8A8View v;
+                v.tiled = w.qa_kv.view();
+                v.count = b.qkv_stride;
+                v.x = b.xa.view();
+                v.x.rows = nr;
+                v.out = b.qkv.get();
+                v.split_scratch = b.split_storage().get();
+                v.split_scratch_floats = b.split_storage().size();
+                if (o.decode_qakv_s1) v.split = 1U;
+                v.pdl = o.decode_pdl;
+                q8_site(v);
+            }
+            op("q_norm");
+            {
+                NormView n;
+                n.x = b.qkv.get();
+                n.x_stride = b.qkv_stride;
+                n.weight = w.q_a_norm;
+                n.rows = nr;
+                n.n = g.q_lora;
+                n.out = b.qr.get();
+                n.a8 = b.qa.view();
+                n.a8.rows = nr;
+                enqueue_norm(n, st);
+            }
+            // decode_attn_fork: the attention preparation (reads x, qr, kv, pos) on the side branch while q_b runs
+            const float* kv_rows = b.qkv.get() + b.kv_offset;  // the window kernel reads contiguous 512-value kv rows
+            if (nr > 1U) {
+                STRIX_CUDA_CHECK(cudaMemcpy2DAsync(D.kvrows.get(), at::kHeadDim * 4U, kv_rows, std::size_t{b.qkv_stride} * 4U, at::kHeadDim * 4U, nr,
+                                                   cudaMemcpyDeviceToDevice, st));
+                kv_rows = D.kvrows.get();
+            }
+            at::LayerIo lio;
+            lio.rows = nr;
+            lio.pos = D.pos.get() + start;
+            lio.row_offset = start;
+            lio.pos_bound = pos_bound - (R - start - nr);
+            lio.x = b.x.get();
+            lio.qr = b.qr.get();
+            lio.q = query_tile;
+            lio.kv = kv_rows;
+            lio.o = output_tile;
+            if (o.decode_attn_fork) {
+                if (!D.shared_side) D.shared_side = std::make_unique<Stream>();
+                while (D.attn_fork.size() <= layer) {
+                    D.attn_fork.push_back(std::make_unique<Event>());
+                    D.attn_join.push_back(std::make_unique<Event>());
+                }
+                const cudaStream_t side = D.shared_side->get();
+                STRIX_CUDA_CHECK(cudaEventRecord(D.attn_fork[layer]->e, st));
+                STRIX_CUDA_CHECK(cudaStreamWaitEvent(side, D.attn_fork[layer]->e, 0));
+                m.seq0().attn->enqueue_layer(layer, aw, lio, side, at::AttentionState::Phase::prep);
+                STRIX_CUDA_CHECK(cudaEventRecord(D.attn_join[layer]->e, side));
+            }
+            op("q_b");
+            if (onfly) {
+                Nvfp4A8View qb;
+                qb.weight = w.q_b4.view();
+                qb.count = g.q_out;
+                qb.x = b.qa.view();
+                qb.x.rows = nr;
+                qb.out = query_tile;
+                enqueue_nvfp4_a8(qb, st);
+            } else {
+                Q8A8View qb;
+                qb.tiled = w.q_b.view();
+                qb.count = g.q_out;
+                qb.x = b.qa.view();
+                qb.x.rows = nr;
+                qb.out = query_tile;
+                qb.split_scratch = b.split_storage().get();
+                qb.split_scratch_floats = b.split_storage().size();
+                qb.pdl = o.decode_pdl;
+                q8_site(qb);
+            }
+            op("attention");
+            if (o.decode_attn_fork) {
+                STRIX_CUDA_CHECK(cudaStreamWaitEvent(st, D.attn_join[layer]->e, 0));
+                m.seq0().attn->enqueue_layer(layer, aw, lio, st, at::AttentionState::Phase::attend);
+            } else {
+                m.seq0().attn->enqueue_layer(layer, aw, lio, st);
+            }
+            op("o_a_o_b");
+            {
+                const std::uint32_t ol = g.o_groups * g.o_lora, half = ol / 2U;
+                auto oa = b.oa.view();
+                oa.rows = nr;
+                enqueue_quantize_a8({output_tile, nr, g.q_out, 0, oa}, st);
+                if (onfly) {  // o_a grouped, A8, o_b over the full K in one launch; hc_expand below
+                    Nvfp4A8View a;
+                    a.weight = w.o_a4.view();
+                    a.count = ol;
+                    a.per_group = g.o_lora;
+                    a.x = oa;
+                    a.out = b.o_low.get();
+                    enqueue_nvfp4_a8(a, st);
+                    auto la = b.la.view();
+                    la.rows = nr;
+                    enqueue_quantize_a8({b.o_low.get(), nr, ol, 0, la}, st);
+                    Nvfp4A8View v;
+                    v.weight = w.o_b4.view();
                     v.count = H;
                     v.x = la;
-                    v.out = b.y.get();
-                    fdn::enqueue_q8_0_a8(v, st);
-                }
-                for (std::uint32_t h = 0; h < (fast_prompt ? 0U : pq8_prompt ? 2U : o.decode_ob_one ? 1U : 2U); ++h) {
-                    Q8A8View v;
-                    v.tiled = w.o_b.view();
-                    v.count = H;
-                    v.k_offset = h * half;
-                    v.width = half;
-                    v.x = {la.codes + h * half, la.deltas + h * half / 32U, la.sums + h * half / 32U, R, half, ol};
-                    v.out = b.y.get();
-                    v.accumulate = h > 0;
-                    if (o.decode_ob_one && !pq8_prompt) v.k_halves = 2U;  // both halves, same bits
-                    if (o.decode_ob_one && o.decode_ob_expand && !pq8_prompt) {  // the hc_expand below, in the epilogue
-                        v.hc_residual = b.stream.get();
-                        v.hc_mixes = b.mix_attn.get();
-                        v.hc_out = b.stream.get();
-                        v.hc_hidden = H;
+                    v.out = layer_output;
+                    enqueue_nvfp4_a8(v, st);
+                } else {
+                    Q8A8View a;
+                    a.tiled = w.o_a.view();
+                    a.count = ol;
+                    a.per_group = g.o_lora;
+                    a.width = g.q_out / g.o_groups;
+                    a.x = oa;
+                    a.out = b.o_low.get();
+                    a.split_scratch = b.split_storage().get();
+                    a.split_scratch_floats = b.split_storage().size();
+                    a.pdl = o.decode_pdl;
+                    q8_site(a);
+                    auto la = b.la.view();
+                    la.rows = nr;
+                    enqueue_quantize_a8({b.o_low.get(), nr, ol, 0, la}, st);
+                    if (fast_prompt) {  // both K halves in one call; hc_expand below
+                        Q8A8View v;
+                        v.tiled = w.o_b.view();
+                        v.count = H;
+                        v.x = la;
+                        v.out = layer_output;
+                        fdn::enqueue_q8_0_a8(v, st);
                     }
-                    v.split_scratch = b.split_storage().get();
-                    v.split_scratch_floats = b.split_storage().size();
-                    v.pdl = o.decode_pdl;
-                    q8_site(v);
+                    for (std::uint32_t h = 0; h < (fast_prompt ? 0U : pq8_prompt ? 2U : o.decode_ob_one ? 1U : 2U); ++h) {
+                        Q8A8View v;
+                        v.tiled = w.o_b.view();
+                        v.count = H;
+                        v.k_offset = h * half;
+                        v.width = half;
+                        v.x = {la.codes + h * half, la.deltas + h * half / 32U, la.sums + h * half / 32U, nr, half, ol};
+                        v.out = layer_output;
+                        v.accumulate = h > 0;
+                        if (o.decode_ob_one && !pq8_prompt) v.k_halves = 2U;  // both halves, same bits
+                        if (o.decode_ob_one && o.decode_ob_expand && !pq8_prompt) {  // the hc_expand below, in the epilogue
+                            v.hc_residual = residual;
+                            v.hc_mixes = mixes;
+                            v.hc_out = residual;
+                            v.hc_hidden = H;
+                        }
+                        v.split_scratch = b.split_storage().get();
+                        v.split_scratch_floats = b.split_storage().size();
+                        v.pdl = o.decode_pdl;
+                        q8_site(v);
+                    }
                 }
             }
-        }
-        op("hc_post");
-        if (onfly || fast_prompt || pq8_prompt || !(o.decode_ob_one && o.decode_ob_expand))
-            enqueue_hc_expand({b.y.get(), 0, b.stream.get(), b.mix_attn.get(), R, H, b.stream.get()}, st);
+            op("hc_post");
+            if (onfly || fast_prompt || pq8_prompt || !(o.decode_ob_one && o.decode_ob_expand))
+                enqueue_hc_expand({layer_output, 0, residual, mixes, nr, H, residual}, st);
+        };
+        for (unsigned start = 0; start < R; start += core.attention_rows())
+            attention_tile(start, std::min(R - start, core.attention_rows()));
         mark(layer, 1);
         op(o.decode_fuse_hc ? "hc_norm_ffn" : "hc_mix_ffn");
         {
             auto& mv = hc_mix;
-            mv.stream = b.stream.get();
+            mv.stream = residual_rows;
             mv.rows = R;
             mv.hidden = H;
             mv.fn = w.hc_ffn_fn;
@@ -4600,7 +4625,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
         if (!o.decode_fuse_hc) op("norm_ffn");
         {
             NormView n;
-            n.hc_stream = b.stream.get();
+            n.hc_stream = residual_rows;
             n.pre = b.mix_attn.get();
             n.pre_stride = 24;
             n.weight = w.ffn_norm;
@@ -4691,7 +4716,18 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
                 linear(ts[2], m.tr_act.get(), b.shared.get());
             } else
 #endif
-            if (onfly) enqueue_shared_expert_nvfp4(e, w.gate_up4.view(), w.down4.view(), s);
+            if (onfly) {
+                for (unsigned start = 0; start < R; start += core.attention_rows()) {
+                    auto part = e;
+                    part.x.rows = std::min(R - start, core.attention_rows());
+                    const auto offset = std::size_t{start} * H;
+                    part.x.codes += offset;
+                    part.x.deltas += offset / 32U;
+                    part.x.sums += offset / 32U;
+                    part.out += offset;
+                    enqueue_shared_expert_nvfp4(part, w.gate_up4.view(), w.down4.view(), s);
+                }
+            }
             else if (fast_prompt) fdn::enqueue_shared_expert(e, s);
             else if (pq8_prompt) pk::enqueue_shared_expert(e, s);
             else if (o.decode_fuse_shared && R <= 8U) enqueue_shared_expert_fused(e, s);
@@ -4718,7 +4754,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             v.route_weights = b.route_w.get();
             v.shared = b.shared.get();
             v.raw = raw;
-            v.y = b.y.get();
+            v.y = layer_output;
             v.workspace = m.moe_ws.get();
             v.capacity = o.step_capacity();
             m.sweep->enqueue(v, *m.reader, m.extents[layer].offset,
@@ -4741,13 +4777,13 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             site.shared = b.shared.get();
             site.workspace = {m.moe_ws.get(), m.moe_ws.size()};
             site.raw = raw;
-            site.y = b.y.get();
+            site.y = layer_output;
             if (shared_fork) site.shared_join = D.shared_join[layer]->e;
             else site.shared_expert = shared_expert;
             if (o.decode_moe_expand) {  // the hc_post below, in the site's combine
-                site.hc_residual = b.stream.get();
+                site.hc_residual = residual_rows;
                 site.hc_mixes = b.mix_ffn.get();
-                site.hc_out = b.stream.get();
+                site.hc_out = residual_rows;
                 site.hc_pre_carry = o.decode_fuse_hc ? b.pre_carry.get() : nullptr;
             }
             site.x_f32 = b.x.get();
@@ -4836,7 +4872,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             v.shared = b.shared.get();
             v.raw = raw;
             v.raw1 = o.expert_tp ? m.raw1.get() : nullptr;  // ds41-expert-tp2-i1152-v1 sum order (decode steps)
-            v.y = b.y.get();
+            v.y = layer_output;
             v.workspace = m.moe_ws.get();
             v.capacity = o.decode_only ? o.step_capacity() : o.moe_chunk_rows;  // the rows moe_ws / raw were sized for
             enqueue_moe_layer(v, st);
@@ -4844,7 +4880,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
         }  // hooked
         op("hc_post");
         if (!(hooked && o.decode_moe_expand))
-            enqueue_hc_expand({b.y.get(), 0, b.stream.get(), b.mix_ffn.get(), R, H, b.stream.get(),
+            enqueue_hc_expand({layer_output, 0, residual_rows, b.mix_ffn.get(), R, H, residual_rows,
                                o.decode_fuse_hc ? b.pre_carry.get() : nullptr}, st);
         // the next attention input collapses with this site's pre
         if (!o.decode_fuse_hc) STRIX_CUDA_CHECK(cudaMemcpy2DAsync(b.pre_carry.get(), 4U * sizeof(float), b.mix_ffn.get(), 24U * sizeof(float), 4U * sizeof(float), R,
@@ -4853,7 +4889,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
         mark(layer, 3);
         if (o.stream_hashes && !use_graphs) {
             std::vector<float> row(SR);
-            STRIX_CUDA_CHECK(cudaMemcpyAsync(row.data(), b.stream.get() + std::size_t{R - 1U} * SR, SR * 4U, cudaMemcpyDeviceToHost, st));
+            STRIX_CUDA_CHECK(cudaMemcpyAsync(row.data(), residual_rows + std::size_t{R - 1U} * SR, SR * 4U, cudaMemcpyDeviceToHost, st));
             STRIX_CUDA_CHECK(cudaStreamSynchronize(st));
             result.stream_hashes.push_back(fnv_bytes(row.data(), SR * 4U));
         }
@@ -4873,10 +4909,10 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             STRIX_CUDA_CHECK(cudaMemcpyAsync(D.pos.get(), hpos, std::size_t{R} * 8U, cudaMemcpyHostToDevice, st));
             if (embed) {
                 STRIX_CUDA_CHECK(cudaMemcpyAsync(b.tokens.get(), htok, std::size_t{R} * 4U, cudaMemcpyHostToDevice, st));
-                enqueue_embed({{m.token_embedding, V, H}, b.tokens.get(), R, b.stream.get(), b.pre_carry.get()}, st);
-                m.seq0().image.splice(io.embeds, extras, b.stream.get(), st);
+                enqueue_embed({{m.token_embedding, V, H}, b.tokens.get(), R, residual_rows, b.pre_carry.get()}, st);
+                m.seq0().image.splice(io.embeds, extras, residual_rows, st);
             } else {
-                STRIX_CUDA_CHECK(cudaMemcpyAsync(b.stream.get(), D.io_in.get(), std::size_t{R} * SR * 4U, cudaMemcpyHostToDevice, st));
+                STRIX_CUDA_CHECK(cudaMemcpyAsync(residual_rows, D.io_in.get(), std::size_t{R} * SR * 4U, cudaMemcpyHostToDevice, st));
                 STRIX_CUDA_CHECK(
                     cudaMemcpyAsync(b.mix_ffn.get(), D.io_in.get() + std::size_t{R} * SR * 4U, std::size_t{R} * 24U * 4U, cudaMemcpyHostToDevice, st));
                 STRIX_CUDA_CHECK(cudaMemcpy2DAsync(b.pre_carry.get(), 4U * sizeof(float), b.mix_ffn.get(), 24U * sizeof(float), 4U * sizeof(float), R,
@@ -4909,12 +4945,12 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
         }
         if (j + 1U == nseg) {
             if (want_out) {
-                store_mapped(D.io_out.get(), b.stream.get(), std::size_t{R} * SR * 4U, st);
+                store_mapped(D.io_out.get(), residual_rows, std::size_t{R} * SR * 4U, st);
                 store_mapped(D.io_out.get() + std::size_t{R} * SR * 4U, b.mix_ffn.get(), std::size_t{R} * 24U * 4U, st);
             }
             if (head) {
                 op("head");
-                core.head(st, last_head);
+                core.head(st, last_head, residual_rows);
                 store_mapped(hcand, b.candidates.get(), std::size_t{head_rows} * 12U, st);
                 op("end");
             }

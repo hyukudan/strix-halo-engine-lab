@@ -182,6 +182,7 @@ struct LayerIo {
     const float* q = nullptr;            // R x 64 x 512, attn_q_b output
     const float* kv = nullptr;           // R x 512, attn_kv output
     float* o = nullptr;                  // R x 64 x 512, attention output after the inverse RoPE
+    std::uint32_t row_offset = 0;         // shared index, candidate and rollback rows
 };
 
 

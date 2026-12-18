@@ -639,6 +639,49 @@ void exercise_native() {
     stream.sync();
     const auto direct = raw.download(rows*k*H);
     require(!std::memcmp(direct.data(), reference.data(), direct.size()*sizeof(float)), "resident span differs from grouped prompt");
+    cudaDeviceProp props{};
+    int device = 0;
+    STRIX_CUDA_CHECK(cudaGetDevice(&device));
+    STRIX_CUDA_CHECK(cudaGetDeviceProperties(&props, device));
+    if (props.major == 12 && props.minor == 0) {
+        constexpr unsigned packed_rows = 1153;
+        opts.prompt_rows = packed_rows;
+        x.resize(packed_rows*H);
+        x.upload(std::vector<float>(packed_rows*H, 1.f));
+        weights.resize(packed_rows*k);
+        weights.upload(std::vector<float>(packed_rows*k, 1.f));
+        shared.resize(packed_rows*H);
+        shared.zero();
+        raw.resize(packed_rows*k*H);
+        y.resize(packed_rows*H);
+        workspace.resize(dc::moe_layer_workspace_bytes(packed_rows, shape));
+        route.resize(packed_rows*k);
+        ids.resize(packed_rows*k);
+        // Force one group across the 1024-row scratch boundary, with an
+        // uneven tail and a different contribution order on every row.
+        for (unsigned i = 0; i < route.size(); ++i) route[i] = (i + i/k) % k;
+        ids.upload(route);
+        opts.seed.clear();
+        opts.spare_slots = opts.spare_target = 24;
+        opts.slots = 30;
+        const auto packed = [&](bool tiled) {
+            auto config = opts;
+            if (!tiled) config.layer_span = {};
+            dc::TierSite fast(parsed, shape, config);
+            raw.zero();
+            fast.enqueue(0, packed_rows, {workspace.get(), workspace.size()}, {}, ids.get(), weights.get(), shared.get(),
+                         raw.get(), y.get(), {}, {}, stream.get(), nullptr, nullptr, nullptr, nullptr, nullptr, x.get(), true);
+            stream.sync();
+            return raw.download();
+        };
+        for (bool fast_mode : {false, true}) {
+            opts.native_mxfp4_fast = fast_mode;
+            const auto full = packed(false);
+            const auto tiled = packed(true);
+            require(full.front() != 0.f && full.back() == 0.f && full[(packed_rows*k-1)*H] != 0.f &&
+                    !std::memcmp(full.data(), tiled.data(), full.size()*sizeof(float)), "route tile changed contributions");
+        }
+    }
     std::puts("native MXFP4 direct-I/O decode, grouped prompt and bitwise span passed");
 }
 }  // namespace

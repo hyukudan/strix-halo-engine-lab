@@ -54,6 +54,7 @@ struct LayerAttentionOptions {
     std::uint32_t decoder_rows = 0;                // 0: max_rows; layers >= 20 only
     std::uint32_t candidate_rows = 0;              // 0: max_rows
     std::uint32_t ring_rows = 0;                   // 0: kWindow + max_rows; explicit physical ring capacity
+    std::uint32_t projection_rows = 0;             // 0: max_rows; per-call projection scratch
 };
 
 inline LayerAttentionOptions decode_attention_options(LayerAttentionOptions o, bool decode_only, bool lean_state,
@@ -154,7 +155,7 @@ inline AllocationLedger attention_allocations(std::span<const ds41::attn::LayerA
     }
     if (candidates) a.add("candidates", W, -1, std::size_t{o.candidate_rows ? o.candidate_rows : o.max_rows} * a.cand_stride);
     if (o.allocate_workspace) {
-        const std::size_t rows = o.max_rows, w = std::min(o.window_rows, o.max_rows);
+        const std::size_t rows = o.projection_rows ? o.projection_rows : o.max_rows, w = std::min(o.window_rows, o.max_rows);
         a.add("ckv", W, -1, rows * kHeadDim, 4);
         a.add("cscore", W, -1, rows * kHeadDim, 4);
         a.add("iq", W, -1, rows * kIdxHeads * kIdxDim, 4);
