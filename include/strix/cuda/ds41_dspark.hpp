@@ -13,6 +13,7 @@
 #include "strix/cuda/ds41_common.hpp"
 #include "strix/cuda/ds41_core.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_batch_plan.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -88,6 +89,10 @@ public:
     // Quiescent committed boundary only. Restore validates all shapes before device writes.
     [[nodiscard]] CudaDrafterState export_state() const;
     void import_state(const CudaDrafterState& state);
+    using DraftRequest = dspark::batch::DraftRequest;
+    // Read saved slots without advancing them. Results follow request order.
+    // Singletons and repeated sequences load the selected slot as in the serial loop.
+    [[nodiscard]] std::vector<dspark::Draft> draft_batch(std::span<const DraftRequest> requests);
     // Diagnostics (pruned-drafter study): counts of the routed experts each draft step selects, per stage
     // ([stage][expert], every row of the block x top_k); off by default, part of the draft graph when on.
     void set_route_stats(bool on);
@@ -99,7 +104,10 @@ public:
 
 private:
     struct Impl;
-    static void enqueue_draft_step(Impl& m, bool keep_logits, dspark::Draft& out, std::uint32_t heads);
+    static void launch_step(Impl& m, bool keep_logits, dspark::Draft& out, std::uint32_t heads,
+                            const dspark::batch::Pass* pass = nullptr);
+    static void enqueue_draft_step(Impl& m, bool keep_logits, dspark::Draft& out, std::uint32_t heads,
+                                   const dspark::batch::Pass* pass);
     std::unique_ptr<Impl> impl_;
 };
 
