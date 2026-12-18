@@ -31,6 +31,8 @@
 #include "strix/model_data/deepseek_v4_1_flash.hpp"
 #include "strix/session/kv.hpp"
 #include "strix/spec/block/block_parallel.hpp"
+#include "strix/spec/cost/acceptance_calibration.hpp"
+#include "strix/deepseek41/dspark/ds41_sampled.hpp"
 #include "strix/spec/lane/lane_speculation.hpp"
 #include "strix/spec/verify/pair_round.hpp"
 
@@ -617,7 +619,7 @@ private:
 class Ds41NativeDraftPolicy final : public ::strix::serve::NativeLaneDraftPolicy {
 public:
     explicit Ds41NativeDraftPolicy(const CohortDecoderConfig& config)
-        : controller_(config.slots), orders_(config.slots), fixed_rows_(config.native_fixed_rows), native_price_(config.native_price) {
+        : controller_(config.slots), orders_(config.slots), calibration_(config.slots), fixed_rows_(config.native_fixed_rows), native_price_(config.native_price) {
         controller_.set_expert_window(config.expert_window);
         if (config.native_calibration) controller_.seed_serving_prior();
     }
@@ -627,6 +629,7 @@ public:
         if (order != request.id) {
             controller_.reset(request.lane);
             order = request.id;
+            calibration_[request.lane] = {};
         }
         const auto limit = std::min(request.room, dspark::BatchWindowController::max_window);
         if (fixed_rows_ != 0U) return limit > 1U;
@@ -642,7 +645,13 @@ public:
         const auto limit = static_cast<std::uint32_t>(probability.size()) + 1U;
         if (fixed_rows_ != 0U) return std::min(limit, fixed_rows_);
         for (std::size_t row = 0; row < probability.size(); ++row) {
-            const double p = probability[row];
+            double p = probability[row];
+            if (request.sampler && request.sampler->policy().temperature > 0) {
+                // The native proposal wire carries confidence only. Use its
+                // pre-verify forecast and keep evidence local to this request.
+                features_.at(row) = {p, 0.};
+                p = calibration_[request.lane].predict(request.sampler->policy().temperature, row, features_[row]);
+            }
             draft_.confidence.at(row) = static_cast<float>(std::log(p) - std::log1p(-p));
         }
         return controller_.choose_rows(std::span(&request.lane, 1U), std::span(&limit, 1U), limit,
@@ -650,6 +659,9 @@ public:
     }
 
     void observe(const ::strix::serve::NativeLaneRequest& request, const spec::StepRecord& record) override {
+        if (fixed_rows_ == 0U && request.sampler && record.proposed && request.sampler->policy().temperature > 0)
+            calibration_[request.lane].observe(request.sampler->policy().temperature,
+                std::span(features_).first(record.proposed), record.accepted);
         if (fixed_rows_ == 0U && record.proposed != 0U)
             controller_.observe(request.lane, draft_, record.proposed, record.accepted);
     }
@@ -657,6 +669,8 @@ public:
 private:
     dspark::BatchWindowController controller_;
     std::vector<std::optional<std::uint64_t>> orders_;
+    std::vector<spec::AcceptanceCalibration> calibration_;
+    std::array<spec::DraftFeatures, dspark::block_size> features_{};
     std::uint32_t fixed_rows_;
     std::function<spec::ExpertWindow()> native_price_;
     dspark::Draft draft_{};
@@ -678,7 +692,7 @@ private:
         config.make_native_draft_policy = [c] { return std::make_unique<Ds41NativeDraftPolicy>(c); };
     config.context_draft = c.context_draft && c.max_draft != 0U;
     config.max_draft = c.max_draft;
-    config.sampled_drafts = c.max_draft != 0U;
+    config.sampled_drafts = c.max_draft != 0U && dspark::sampled_enabled();
     config.price_mixed_rows = c.price_mixed_rows;
     // Let the drafts arm measure an actual depth-one pass. The round selector
     // can then choose plain or lookup-only when DSpark costs more than it saves.
