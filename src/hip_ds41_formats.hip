@@ -1888,7 +1888,7 @@ void launch_short_b17(const GateUpView& gate, const RoutesProductView& down, hip
     constexpr auto fmt = WeightFormat::mxfp4;
     // accumulate_rows hoists each A8 pair and scale above all gate/up
     // columns. Prime both matrices before the LDS barrier.
-    launch_gate_up<fmt, Rows, 16, true>(gate, stream);
+    launch_gate_up<fmt, Rows, 32, true>(gate, stream);
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(routes_product_kernel<fmt, Rows, 1, 8, false, false, true>),
                          dim3(down.outputs / 32U, down.routes.expert_count), dim3(256),
                          staged_bytes<Rows>(down.width), stream, down, 0U, 0U);
@@ -1901,9 +1901,13 @@ void enqueue_short_b17(const GateUpView& gate, const RoutesProductView& down, vo
     if (gate.hidden != 5120 || gate.inter != 2304 || down.width != 2304 || down.outputs != 5120)
         throw std::invalid_argument("unsupported short b17 dimensions");
     const auto queue = static_cast<hipStream_t>(stream);
+    // Keep three-row buckets in one weight pass. Four rows need less LDS
+    // than the six-row chunk used for larger buckets.
     if (gate.routes.max_rows == 1) launch_short_b17<1>(gate, down, queue);
-    else if (gate.routes.max_rows >= 4) launch_short_b17<6>(gate, down, queue);
-    else launch_short_b17<2>(gate, down, queue);
+    else if (gate.routes.max_rows <= 2) launch_short_b17<2>(gate, down, queue);
+    else if (gate.routes.max_rows == 3) launch_short_b17<3>(gate, down, queue);
+    else if (gate.routes.max_rows == 4) launch_short_b17<4>(gate, down, queue);
+    else launch_short_b17<6>(gate, down, queue);
     check(hipGetLastError(), "short b17 projections");
 }
 #endif
