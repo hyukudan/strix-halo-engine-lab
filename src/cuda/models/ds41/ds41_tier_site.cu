@@ -556,10 +556,11 @@ struct TierSite::Impl {
             const auto act_rows = ::strix::cuda::core::mxfp4_act_rows(o.prompt_rows,
                 o.layer_span.dense_coverage > 0 && o.spare_slots >= 4);
             native_act.resize(std::size_t{std::max(o.max_rows, act_rows)} * K * s.inter);
+            if (o.native_mxfp4_fast)
+                native_fp8.resize(::strix::cuda::core::mxfp4_prompt_bytes(
+                    std::max(o.max_rows, o.prompt_rows), s.hidden,
+                    std::size_t{std::max(o.max_rows, act_rows)} * K, s.inter));
             if (o.prompt_rows) {
-                if (o.native_mxfp4_fast)
-                    native_fp8.resize(::strix::cuda::core::mxfp4_prompt_bytes(
-                        o.prompt_rows, s.hidden, std::size_t{act_rows} * K, s.inter));
                 logical_slots.resize(s.experts);
                 if (o.layer_span.dense_coverage > 0 && o.spare_slots >= 4) {
                     STRIX_CUDA_CHECK(cudaMallocHost(&prompt_routes.value, (std::size_t{o.prompt_rows} + probe_depth * 512) * K * sizeof(unsigned)));
@@ -1258,6 +1259,14 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
         }
         // the shared expert (its own scratch) runs while the service reacts to a miss (or on the engine's side branch)
         if (!prompt && shared_expert && !shared_join) shared_expert(st);
+        auto decode = native_view();
+        if (!prompt && m.native_fp8.size()) {
+            decode.packed_x = m.native_fp8.get();
+            decode.input_rows = rows;
+            decode.entries = rows * m.K;
+            STRIX_CUDA_CHECK(::strix::cuda::core::pack_mxfp4_decode_input(decode, st));
+            decode.decode_input_ready = true;
+        }
         ExpertWeights w;
         w.gate = static_cast<const std::uint8_t*>(m.v.parts[0].base);
         if (!m.native_act.size()) {
@@ -1299,7 +1308,7 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
         // the compact route arrays are reused after down has consumed them.
         const auto routed = [&](cudaStream_t stream) {
             if (m.native_act.size()) {
-                STRIX_CUDA_CHECK(::strix::cuda::core::enqueue_mxfp4(native_view(), stream, m.o.native_mxfp4_fast));
+                STRIX_CUDA_CHECK(::strix::cuda::core::enqueue_mxfp4(decode, stream, m.o.native_mxfp4_fast));
                 return;
             }
             if (s.is_rot_lut()) {
