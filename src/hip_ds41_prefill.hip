@@ -1029,6 +1029,17 @@ unsigned PrefillMoe::selected_batch_rows(unsigned /*rows*/) const {
     return prefill_r2() && w_.gate_up_format == WeightFormat::iq2_xxs && w_.down_format == WeightFormat::q2_k &&
                    w_.hidden % (split_chunk_groups * 32U) == 0U && w_.down_width % 256U == 0U ? 32U : 16U;
 }
+// The scan emits ceil(count / tile) blocks for each nonempty expert.
+// A masked bank can be much smaller than the full top-k launch bound.
+// Retain one guarded block for a list with no entries.
+static unsigned partition_grid(const PrefillMoeInputs& in, unsigned bound, unsigned tile, unsigned threshold, bool sparse) {
+    if (in.partition_counts.empty()) return bound;
+    unsigned blocks = 0;
+    for (unsigned count : in.partition_counts)
+        if (!threshold || (count <= threshold) == sparse) blocks += (count + tile - 1U) / tile;
+    return std::max(1U, blocks);
+}
+
 void PrefillMoe::experts_rows(const PrefillMoeInputs& in, std::uint32_t row0, std::uint32_t rows, void* stream) {
     if (w_.external_slots) throw std::logic_error("ds41 prefill: external slots require a slot producer");
     const std::uint32_t owned = end_ - first_;
@@ -1047,7 +1058,8 @@ void PrefillMoe::experts_rows(const PrefillMoeInputs& in, std::uint32_t row0, st
         // Each batch (<= 8 entries of one expert) is one window block of the decode kernels.
         RoutesView gr;
         gr.experts = routes_.batch_expert; gr.begins = routes_.batch_begin; gr.inputs = routes_.entry_rows; gr.outputs = routes_.entry_slots;
-        gr.expert_count = prefill_max_batches(rows, top_k_, owned, 8U); gr.max_rows = 8U; gr.counts = routes_.batch_total;
+        gr.expert_count = partition_grid(in, prefill_max_batches(rows, top_k_, owned, 8U), 8U, routes_.sparse_max, true);
+        gr.max_rows = 8U; gr.counts = routes_.batch_total;
         GateUpView gu;
         gu.resident = w_.resident; gu.gate = w_.gate; gu.up = w_.up; gu.expert_stride_bytes = w_.gate_row_bytes * w_.inter; gu.row_bytes = w_.gate_row_bytes;
         gu.hidden = w_.hidden; gu.inter = w_.inter; gu.routes = gr;
@@ -1065,7 +1077,8 @@ void PrefillMoe::experts_rows(const PrefillMoeInputs& in, std::uint32_t row0, st
         enqueue_routes_product(w_.down_format, dn, stream);
         return;
     }
-    const auto view = prefill_expert_assignments_view(routes_, rows, top_k_, owned, batch_rows);
+    auto view = prefill_expert_assignments_view(routes_, rows, top_k_, owned, batch_rows);
+    view.max_batches = partition_grid(in, view.max_batches, batch_rows, routes_.sparse_max, false);
     PrefillGateUpView gu;
     gu.resident = w_.resident; gu.gate = w_.gate; gu.up = w_.up; gu.expert_stride_bytes = w_.gate_row_bytes * w_.inter; gu.row_bytes = w_.gate_row_bytes;
     gu.hidden = w_.hidden; gu.inter = w_.inter; gu.routes = view;
@@ -1098,7 +1111,8 @@ void PrefillMoe::enqueue_experts_split(const PrefillMoeInputs& in, std::uint32_t
     if (routes_.sparse_max > 0U) {
         RoutesView gr;
         gr.experts = routes_.sparse_expert; gr.begins = routes_.sparse_begin; gr.inputs = routes_.entry_rows; gr.outputs = routes_.entry_slots;
-        gr.expert_count = prefill_max_batches(rows, top_k_, owned, 8U); gr.max_rows = 8U; gr.counts = routes_.sparse_total;
+        gr.expert_count = partition_grid(in, prefill_max_batches(rows, top_k_, owned, 8U), 8U, routes_.sparse_max, true);
+        gr.max_rows = 8U; gr.counts = routes_.sparse_total;
         GateUpView gu;
         gu.resident = w_.resident; gu.gate = w_.gate; gu.up = w_.up; gu.expert_stride_bytes = w_.gate_row_bytes * w_.inter; gu.row_bytes = w_.gate_row_bytes;
         gu.hidden = w_.hidden; gu.inter = w_.inter; gu.routes = gr; gu.codes = codes; gu.deltas = deltas;
@@ -1110,7 +1124,8 @@ void PrefillMoe::enqueue_experts_split(const PrefillMoeInputs& in, std::uint32_t
         dn.resident = w_.resident; dn.weights = w_.down; dn.expert_stride_bytes = w_.down_row_bytes * w_.hidden; dn.row_bytes = w_.down_row_bytes;
         dn.width = w_.down_width; dn.outputs = w_.hidden; dn.routes = dr; dn.codes = down_codes(); dn.deltas = down_deltas(); dn.out = raw_;
     }
-    const auto view = prefill_expert_assignments_view(routes_, rows, top_k_, owned, batch_rows);
+    auto view = prefill_expert_assignments_view(routes_, rows, top_k_, owned, batch_rows);
+    view.max_batches = partition_grid(in, view.max_batches, batch_rows, routes_.sparse_max, false);
     PrefillGateUpView gu;
     gu.resident = w_.resident; gu.gate = w_.gate; gu.up = w_.up; gu.expert_stride_bytes = w_.gate_row_bytes * w_.inter; gu.row_bytes = w_.gate_row_bytes;
     gu.hidden = w_.hidden; gu.inter = w_.inter; gu.routes = view; gu.codes = codes; gu.deltas = deltas;

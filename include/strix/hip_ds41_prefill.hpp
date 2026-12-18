@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <functional>
 #include <future>
+#include <span>
 
 namespace strix::ds41 {
 
@@ -195,6 +196,9 @@ struct PrefillMoeInputs {
     const float* deltas = nullptr;          // [rows * hidden / group], group 64 for staged rot-lut, else 32
     const float* shared = nullptr;          // [rows * hidden] shared-expert output (combine only)
     const float* source_rows = nullptr;     // normalized FP32 rows for external slot producers
+    // Optional host histogram for this exact masked partition. Never used
+    // for arithmetic, only to cap grids before the device count is ready.
+    std::span<const unsigned> partition_counts{};
 };
 class PrefillMoe {
 public:

@@ -5735,6 +5735,11 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                                 auto part = original;
                                 const auto at = offset + r;
                                 part.ids = partition_ids.p + std::size_t{at} * K;
+                                std::vector<unsigned> counts(local_experts);
+                                const auto entries = std::span(masked).subspan(std::size_t{at} * K, std::size_t{part.rows} * K);
+                                for (unsigned id : entries)
+                                    if (id >= first && id - first < local_experts) ++counts[id - first];
+                                part.partition_counts = counts;
                                 auto* slots = !at ? moe.raw_slots() : at < end_row ?
                                     spare.p + std::size_t{at - head} * K * H :
                                     partition_slots.p + (at - end_row) * K * H;
