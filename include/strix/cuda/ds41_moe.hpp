@@ -25,6 +25,7 @@
 namespace strix::ds41::cuda {
 
 // Separate from the token transaction limit. Prompt holds use physical unions.
+inline constexpr std::uint32_t kMaxNativeSpanRows = 16384U;
 inline constexpr std::uint32_t kMaxTierPromptRows = 4096U;
 
 // Routed expert storage format for CUDA DS41 (TierSite, ExpertSweep, MoeLayer).

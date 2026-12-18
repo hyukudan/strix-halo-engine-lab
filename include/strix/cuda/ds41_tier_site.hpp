@@ -123,6 +123,8 @@ struct TierSiteOptions {
     // cuda::core::rot_lut275 / rot_lut325 walks (PRMT + __dp4a + swiglu_clamped_a8).
     bool native_mxfp4_fast = false;
     ::strix::exec::SpanPolicy layer_span{};
+    // Caller supplies route_other with CudaStepIo::prompt_probe geometry.
+    bool prompt_probe = false;
     RoutedFormat routed_format = RoutedFormat::gguf_iq2_q2k;
     // Optional per-layer [gate, up, down] byte offsets into `model` when rot-lut slots live in a binary slot
     // container rather than GGUF tensors (empty: use GgufExpertReader offsets).
