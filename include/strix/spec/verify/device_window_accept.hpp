@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/spec/device_accept.hpp"
 #include "strix/recur/slot_commit.hpp"
 #include "strix/spec/verify/greedy_prefix.hpp"
 
@@ -20,6 +21,106 @@ struct DeviceWindowAcceptPlan {
     GdnRowSpanControl commit;
     bool terminal = true;
 };
+
+// Use after prefix resolution, before committing the pending input.
+// first_position is the absolute target draw position of verify row zero.
+template<unsigned M, class FullRow>
+STRIX_WINDOW_ACCEPT_HD constexpr DeviceAcceptSlot resolve_window_bonus(
+    std::uint32_t accepted, std::uint32_t round, const BonusSummary<M>* rows,
+    BonusPolicy policy, std::uint64_t key, std::uint64_t first_position, FullRow full) {
+    const double u = policy.sampled ? speculation_rng_detail::uniform(
+        key, first_position + accepted, SpeculationRandomDrawClass::serial_target) : 0.0;
+    const auto token = deferred_bonus(rows, accepted, policy, u, full);
+    return {accepted, token, token, round};
+}
+
+// A prepared row contains the final positive probabilities in reference
+// order. For policies with side effects or rejection, the incumbent decision
+// must already have run and its result is authoritative.
+struct PreparedBonusRow {
+    const std::uint32_t* tokens;
+    const double* probabilities;
+    std::uint32_t count;
+    std::uint32_t selection;
+};
+
+struct PreparedBonusFallback {
+    const PreparedBonusRow* rows;
+    BonusPolicy policy;
+
+    STRIX_WINDOW_ACCEPT_HD constexpr std::uint32_t operator()(std::uint32_t k, double u) const {
+        const auto& row = rows[k];
+        if (!row.count || !policy.sampled || policy.masked || policy.penalties || policy.logprobs || policy.residual)
+            return row.selection;
+        double cumulative = 0;
+        for (std::uint32_t j = 0; j < row.count; ++j) {
+            cumulative += row.probabilities[j];
+            if (u < cumulative) return row.tokens[j];
+        }
+        return row.tokens[row.count - 1];
+    }
+};
+
+template<unsigned M>
+STRIX_WINDOW_ACCEPT_HD constexpr BonusSummary<M> capture_bonus_row(
+    PreparedBonusRow row, BonusPolicy policy) {
+    BonusSummary<M> summary{};
+    if (!policy.eligible()) return summary;
+    if (!policy.sampled) summary.capture_argmax(row.selection);
+    else for (std::uint32_t j = 0; j < row.count; ++j)
+        summary.observe(row.tokens[j], row.probabilities[j]);
+    return summary;
+}
+
+#if defined(__HIPCC__) || defined(__CUDACC__)
+// Standalone adapter for already prepared verify distributions. Launch
+// one thread per row, including the final row without a draft.
+template<unsigned M>
+__global__ void capture_bonus_kernel(const PreparedBonusRow* rows, BonusPolicy policy,
+                                     BonusSummary<M>* summaries, std::uint32_t count) {
+    const auto i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) summaries[i] = capture_bonus_row<M>(rows[i], policy);
+}
+
+// One thread per window. Producers can instead call observe directly in
+// their verify walk and resolve_window_bonus inside the acceptance kernel.
+template<unsigned M>
+__global__ void resolve_bonus_kernel(const std::uint32_t* accepted, std::uint32_t round,
+    const BonusSummary<M>* summaries, const PreparedBonusRow* rows, BonusPolicy policy,
+    std::uint64_t key, std::uint64_t position, DeviceAcceptSlot* output) {
+    if (blockIdx.x == 0 && threadIdx.x == 0)
+        *output = resolve_window_bonus(*accepted, round, summaries, policy, key, position,
+                                      PreparedBonusFallback{rows, policy});
+}
+
+// Bind once per window. Both launches use the same policy and stream.
+// The caller owns storage through resolution and checks launch errors.
+template<unsigned M, class Stream>
+struct DeferredBonusWindow {
+    const PreparedBonusRow* rows;
+    BonusSummary<M>* summaries;
+    Stream stream;
+    BonusPolicy policy;
+
+    DeferredBonusWindow(const PreparedBonusRow* prepared, BonusSummary<M>* scratch,
+                        Stream queue, BonusPolicy request)
+        : rows(prepared), summaries(scratch), stream(queue), policy(request) {
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+        policy.enabled = deferred_bonus_enabled() && summaries;
+#endif
+    }
+
+    void capture(std::uint32_t count) const {
+        if (policy.eligible() && count)
+            capture_bonus_kernel<M><<<(count + 31U) / 32U, 32, 0, stream>>>(rows, policy, summaries, count);
+    }
+
+    void resolve(const std::uint32_t* accepted, std::uint32_t round, std::uint64_t key,
+                 std::uint64_t position, DeviceAcceptSlot* output) const {
+        resolve_bonus_kernel<M><<<1, 1, 0, stream>>>(accepted, round, summaries, rows, policy, key, position, output);
+    }
+};
+#endif
 
 // Select's first member is the draft ID, its second is the target ID. It
 // must supply target[keep-1] even when that row has no matching draft input.
