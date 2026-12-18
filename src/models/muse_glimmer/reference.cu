@@ -1,0 +1,905 @@
+#if defined(__HIPCC__)
+#include "strix/dist/mapped_reduction_hip.hpp"
+#endif
+#ifdef STRIX_PACKED_ROWS_SM120
+#include "cuda/core/arch/sm120/packed_four_rows.cuh"
+#endif
+#include "spec/dflash/packed_step.hpp"
+#include "strix/exec/dense_step_device.hpp"
+#include "strix/exec/gqa_step_device.hpp"
+#include "reference.hpp"
+#include "core/pointwise.hpp"
+#include "spec/dflash/dflash_rows.hpp"
+#include "strix/moe_prompt_pass_plan.hpp"
+#include "strix/spec/window_rate.hpp"
+#include "strix/spec/lookup/suffix_tail.hpp"
+#include "strix/spec/verify/predictable_depth.hpp"
+#include "strix/spec/verify/device_window_accept.hpp"
+#include <random>
+#include "strix/models/muse_glimmer/tp.hpp"
+#include "resident.hpp"
+#include "strix/spec/verify/greedy_prefix.hpp"
+#include "strix/weight/formats/fractional_q4.hpp"
+#include "strix/weight/formats/packed_four_device.hpp"
+
+namespace strix::models::muse_glimmer {
+namespace {
+namespace gpu = device::native;
+namespace fp = weight::scalar_float;
+namespace df = spec::dflash;
+using Vec = std::vector<float>;
+using Tokens = std::vector<std::uint32_t>;
+constexpr unsigned hidden = 6656, vocab = 202048, block = 16;
+constexpr unsigned prompt_tile = 256;
+constexpr unsigned scratch = moe_prompt_pass::reserved_rows(prompt_tile+16,prompt_tile);
+constexpr auto root = "model.language_model.";
+
+void transfer(void* dst, const void* src, std::size_t bytes, gpu::CopyKind kind) {
+#if defined(__HIPCC__)
+    gpu::check(hipMemcpy(dst,src,bytes,kind),"Muse copy");
+#else
+    gpu::check(cudaMemcpy(dst,src,bytes,kind),"Muse copy");
+#endif
+}
+
+template<class T>
+std::vector<T> read(const Resident& model, const std::string& name, std::size_t start = 0,
+                    std::size_t count = 0) {
+    const auto bytes = model.tensor(name);
+    if (!count) count = bytes.size()/sizeof(T);
+    if (start > bytes.size()/sizeof(T) || count > bytes.size()/sizeof(T)-start)
+        throw std::invalid_argument("Muse row outside " + name);
+    std::vector<T> out(count);
+    transfer(out.data(),bytes.data()+start*sizeof(T),count*sizeof(T),gpu::device_to_host);
+    return out;
+}
+
+Vec plain(const Resident& model, const std::string& name) {
+    const auto bits = read<std::uint16_t>(model,name);
+    Vec out;
+    out.reserve(bits.size());
+    for (auto v : bits) out.push_back(fp::u2f(std::uint32_t{v} << 16));
+    return out;
+}
+
+// Reference bridge for the shared CPU DFlash implementation and single embedding rows.
+// No writes to the resident wire image.
+void unpack(const Resident& model, bool nv, const std::string& base, std::size_t first, std::span<float> out) {
+    const auto codes = read<std::uint8_t>(model,base+(nv?".weight":".weight_packed"),first/2,out.size()/2);
+    if (nv) {
+        const auto scales = read<std::uint8_t>(model,base+".weight_scale",first/16,out.size()/16);
+        const float global = read<float>(model,base+".weight_scale_2")[0];
+        for (std::size_t i=0; i<out.size(); ++i)
+            out[i] = fp::bf16_round(weight::nvfp4_weight(weight::nibble(codes[i/2],unsigned(i%2)),scales[i/16],global));
+    } else {
+        const auto scales = read<std::uint16_t>(model,base+".weight_scale",first/256,out.size()/256);
+        const auto offsets = read<std::uint16_t>(model,base+".weight_offset",first/256,out.size()/256);
+        using numeric::f16_bits::f16_bits_to_f32;
+        for (std::size_t i=0; i<out.size(); ++i)
+            out[i] = weight::fractional_q4(weight::nibble(codes[i/2],unsigned(i%2)),
+                f16_bits_to_f32(offsets[i/256]),f16_bits_to_f32(scales[i/256]));
+    }
+}
+
+class DraftWeights final : public df::Weights {
+    std::map<std::string,Vec> data_;
+public:
+    DraftWeights(const Resident& model, const df::Config& config, bool nv) {
+        for (const auto& [name,shape] : df::inventory(config)) {
+            auto& out = data_[name];
+            if (name == "fc.weight" || name.ends_with("_proj.weight")) {
+                out.resize(shape.at(0)*shape.at(1));
+                unpack(model,nv,name.substr(0,name.size()-7),0,out);
+            } else out = plain(model,name);
+        }
+    }
+    std::span<const float> tensor(const std::string& name) const override { return data_.at(name); }
+};
+
+void rms(std::span<float> row, float eps, std::span<const float> weights = {}, bool centered = false) {
+    float sum = 0;
+    for (float v : row) sum += v*v;
+    const float inv = 1.F/std::sqrt(sum/static_cast<float>(row.size())+eps);
+    for (std::size_t i=0; i<row.size(); ++i)
+        row[i] = fp::bf16_round(row[i]*inv*(weights.empty()?1.F:weights[i]+float(centered)));
+}
+
+void activation(std::span<float> row, bool nv, float global) {
+    if (!nv) {
+        std::vector<std::int8_t> codes(row.size());
+        const float scale = weight::dynamic_int8(row,codes);
+        for (std::size_t i=0; i<row.size(); ++i) row[i] = scale*codes[i];
+    } else if (global > 0) {
+        for (std::size_t i=0; i<row.size(); i+=16) {
+            auto group = row.subspan(i,16);
+            float peak = 0;
+            for (float x : group) peak = std::max(peak,std::abs(x));
+            const float scale = global*fp::e4m3(fp::e4m3_encode(std::clamp(peak/(6*global),0x1p-9F,448.F)));
+            for (float& x : group) x = fp::e2m1(fp::e2m1_encode_scaled(x,scale))*scale;
+        }
+    }
+}
+
+class Engine final : public serve::GenerationEngine, public df::Target {
+    struct Command {
+        unsigned start, rows, capacity;
+        std::array<unsigned,scratch> tokens;
+    };
+    dist::Transport* peer_;
+    unsigned rank_;
+    std::unique_ptr<RowReduction> reduction_;
+    Plan plan_;
+    std::shared_ptr<Resident> owner_;
+    Resident& model_;
+    std::shared_ptr<const DraftWeights> shared_draft_;
+    struct DraftView final : df::Weights {
+        const DraftWeights& weights;
+        explicit DraftView(const DraftWeights& w) : weights(w) {}
+        std::span<const float> tensor(const std::string& name) const override { return weights.tensor(name); }
+    };
+    gpu::Buffer<float> input_{scratch*33280}, output_{block*vocab};
+    gpu::StreamOwner stream_;
+    bool poisoned_ = false;
+    std::map<std::pair<std::string,unsigned>,gpu::BasicStepGraph<>> graphs_;
+    std::uint64_t graph_launches_ = 0;
+    std::unique_ptr<df::Drafter> draft_;
+    std::array<ReferenceCache,52> cache_;
+    Vec taps_;
+    std::map<std::string,Vec> norms_;
+    std::map<std::string,float> scales_;
+
+    // A group shares its input activation and a single round trip. The
+    // resident graph contains only kernels with slot-stable device addresses.
+    std::vector<Vec> group(const std::vector<std::string>& names, Vec x, unsigned rows) {
+        const auto width = static_cast<unsigned>(x.size()/rows);
+        const bool nv = plan_.nvfp4;
+        const auto input_scale = [&](const std::string& base) {
+            return nv && base.find(".mlp.")!=base.npos ? scales_.at(base+".input_scale") : 0.F;
+        };
+        const float global = input_scale(names.front());
+        if (input_scale(names.back())!=global) {
+            std::vector<Vec> separate;
+            for (const auto& name : names) separate.push_back(project(name,x,rows));
+            return separate;
+        }
+        for (unsigned r=0; r<rows; ++r) activation(std::span<float>(x).subspan(r*width,width),nv,global);
+        struct Matrix {
+            const unsigned* codes;
+            const void* scales;
+            const __half* offsets;
+            float outer;
+            unsigned n, start;
+        };
+        std::vector<Matrix> matrices;
+        unsigned total = 0;
+        for (const auto& name : names) {
+            const auto codes = model_.tensor(name+(nv?".weight":".weight_packed"));
+            const auto scales = model_.tensor(name+".weight_scale");
+            const auto offsets = nv ? std::span<const std::uint8_t>{} : model_.tensor(name+".weight_offset");
+            const unsigned n = static_cast<unsigned>(codes.size()*2/width);
+            matrices.push_back({reinterpret_cast<const unsigned*>(codes.data()),
+                scales.data(),
+                nv ? nullptr : reinterpret_cast<const __half*>(offsets.data()),
+                nv ? scales_.at(name+".weight_scale_2") : 1.F,n,total});
+            total += n*rows;
+        }
+        const auto stream = stream_.get();
+        auto launch = [&] {
+            for (const auto& m : matrices) {
+                if (nv)
+                    weight::packed_four_project<true><<<dim3(m.n/4,rows),128,0,stream>>>(
+                        m.codes,m.scales,nullptr,m.outer,input_.data(),output_.data()+m.start,width);
+                else
+                    weight::packed_four_project<false><<<dim3(m.n/4,rows),128,0,stream>>>(
+                        m.codes,m.scales,m.offsets,1,input_.data(),output_.data()+m.start,width);
+            }
+        };
+        Vec host(total);
+        gpu::StreamDrainOnError drain(stream,poisoned_);
+        gpu::copy(input_.data(),x.data(),x.size()*sizeof(float),gpu::host_to_device,stream);
+        if ((rows==1 || rows==block) &&
+            graphs_[{names.front(),rows}].try_launch_resident(stream,rows,launch,block)) ++graph_launches_;
+        else launch();
+        gpu::copy(host.data(),output_.data(),host.size()*sizeof(float),gpu::device_to_host,stream);
+        gpu::synchronize(stream);
+        for (auto& f : host) f = fp::bf16_round(f);
+        std::vector<Vec> result;
+        for (const auto& m : matrices)
+            result.emplace_back(host.begin()+m.start,host.begin()+m.start+m.n*rows);
+        return result;
+    }
+
+    Vec project(const std::string& base, Vec x, unsigned rows) {
+        const bool nv = plan_.nvfp4;
+        const bool split = !nv && (base.ends_with(".o_proj") || base.ends_with(".down_proj"));
+        const unsigned width = static_cast<unsigned>(x.size()/rows);
+        const unsigned k = split && !peer_ ? width/2 : width;
+        const auto packed = model_.tensor(base+(nv?".weight":".weight_packed"));
+        const unsigned n = static_cast<unsigned>(packed.size()*2/k)/(split && !peer_ ? 2U : 1U);
+        const auto scales = model_.tensor(base+".weight_scale");
+        const auto offsets = nv ? std::span<const std::uint8_t>{} : model_.tensor(base+".weight_offset");
+        const float a = nv && base.find(".mlp.") != std::string::npos ? scales_.at(base+".input_scale") : 0;
+        // A8 is per full token. A local maximum would change the quantized
+        // operands, even if the partial sums themselves were exact.
+        if (split && peer_) {
+            Vec maxima(rows), remote(rows);
+            for (unsigned r=0; r<rows; ++r)
+                for (float v : std::span<float>(x).subspan(r*k,k)) maxima[r] = std::max(maxima[r],std::abs(v));
+            peer_->exchange(std::as_bytes(std::span(maxima)),std::as_writable_bytes(std::span(remote)));
+            for (unsigned r=0; r<rows; ++r) {
+                auto row = std::span<float>(x).subspan(r*k,k);
+                Vec scratch(row.begin(),row.end());
+                scratch.push_back(remote[r]);
+                activation(scratch,false,0);
+                std::copy_n(scratch.begin(),k,row.begin());
+            }
+        } else for (unsigned r=0; r<rows; ++r) activation(std::span<float>(x).subspan(r*width,width),nv,a);
+        auto part = [&](unsigned rank) {
+            Vec local(rows*k);
+            for (unsigned r=0; r<rows; ++r)
+                std::copy_n(x.data()+r*width+(width-k)*rank,k,local.data()+r*k);
+            transfer(input_.data(),local.data(),local.size()*sizeof(float),gpu::host_to_device);
+            const auto* codes = reinterpret_cast<const unsigned*>(packed.data()+rank*(packed.size()/2));
+            if (nv) {
+                const float global = scales_.at(base+".weight_scale_2");
+                weight::packed_four_project<true><<<dim3(n/4,rows),128>>>(codes,scales.data(),nullptr,global,input_.data(),output_.data(),k);
+            } else {
+                const auto* offset = reinterpret_cast<const __half*>(offsets.data()+rank*(offsets.size()/2));
+                const auto* scale = scales.data()+rank*(scales.size()/2);
+                weight::packed_four_project<false><<<dim3(n/4,rows),128>>>(codes,scale,offset,1,input_.data(),output_.data(),k);
+            }
+            Vec out(n*rows);
+            transfer(out.data(),output_.data(),out.size()*sizeof(float),gpu::device_to_host);
+            return out;
+        };
+        Vec y = part(0);
+        if (split && peer_) {
+            for (unsigned r=0; r<rows; ++r) reduction_->sum(std::span<float,hidden>(y.data()+r*hidden,hidden));
+        } else if (split) {
+            const auto other = part(1);
+            for (std::size_t i=0; i<y.size(); ++i) y[i] += other[i];
+        }
+        for (auto& v : y) v = fp::bf16_round(v);
+        return y;
+    }
+
+    void normalize(Vec& x, const std::string& name, bool post = false, bool centered = true) {
+        const auto& w = norms_.at(name+".weight");
+        for (std::size_t i=0; i<x.size(); i+=hidden)
+            rms(std::span<float>(x).subspan(i,hidden),post?1e-8F:1e-5F,w,centered);
+    }
+
+    void embed(std::uint32_t token, std::span<float> row) override {
+        if (token >= vocab || row.size()!=hidden) throw std::invalid_argument("Muse token");
+        unpack(model_,plan_.nvfp4,std::string(root)+"embed_tokens",token*hidden,row);
+        rms(row,1e-5F);
+    }
+    std::uint32_t vocab_out() const override { return vocab; }
+    void head(std::span<const float> x, std::uint32_t rows, std::span<float> logits) override {
+        if (!rows || rows>block || x.size()!=rows*hidden || logits.size()!=rows*vocab)
+            throw std::invalid_argument("Muse head dimensions");
+        const auto raw = project("lm_head",Vec(x.begin(),x.end()),rows);
+        for (std::size_t i=0; i<raw.size(); ++i) logits[i] = plan_.logit(raw[i]);
+    }
+
+    struct Workspace {
+        gpu::Buffer<unsigned> command{scratch+1}, result{scratch+1}, stops{vocab+1};
+        gpu::Buffer<float> x{scratch*hidden}, y{scratch*hidden}, q{scratch*4096}, k{scratch*1024},
+            v{scratch*1024}, gate{scratch*19968}, up{scratch*19968}, taps{scratch*hidden*5};
+        gpu::Buffer<float> filtered{scratch*hidden}, delta{block*1664}, selector{block*256}, unary{block*16};
+        gpu::Buffer<unsigned> candidates{block*16}, failure{1};
+        gpu::Buffer<float> edges{15*16*16};
+        gpu::Buffer<__half> draft_cache;
+        unsigned capacity;
+        gpu::Buffer<__half> kv;
+#if defined(__HIPCC__)
+        dist::MappedReduction::Graph direct_single, direct_four, direct_verify, direct_speculative, direct_spec_four;
+#endif
+        gpu::BasicStepGraph<> single, verify, speculative, propose;
+        gpu::BasicStepGraph<> verify_four, selector_graph, prompt_graph;
+        explicit Workspace(unsigned length, bool draft)
+            : draft_cache(draft?5*(2048+scratch)*2048:0), capacity(length), kv((39ULL*(2048+scratch)+13ULL*length)*512) {}
+    };
+    std::shared_ptr<Resident> packed_draft_;
+    df::Config draft_config_;
+    std::map<std::string,float> draft_scales_;
+    bool device_target_ = false, direct_ = false, adaptive_ = false, wide_ = false;
+    WindowPrices prices_{};
+#if defined(__HIPCC__)
+    std::unique_ptr<dist::MappedReduction> mapped_;
+#endif
+    std::unique_ptr<Workspace> work_;
+
+    Tokens resident_forward(std::span<const unsigned> ids, unsigned start, bool proposals=false,
+                            PackedSelector* selector=nullptr) {
+        namespace op = strix::exec::dense_step;
+        auto& w = *work_;
+        const auto stream = stream_.get();
+        const unsigned rows = static_cast<unsigned>(ids.size());
+        const bool nv = plan_.nvfp4;
+        std::array<unsigned,scratch+1> cmd{start};
+        for (unsigned r=0; r<rows; ++r) {
+            if (ids[r]>=vocab) throw std::invalid_argument("Muse token");
+            cmd[r+1]=ids[r];
+        }
+        Tokens result((rows>block ? 1U : rows)+unsigned(proposals));
+        if (proposals) std::fill(cmd.begin()+2,cmd.end(),draft_config_.mask_token);
+        gpu::StreamDrainOnError drain(stream,poisoned_);
+        gpu::copy(w.command.data(),cmd.data(),sizeof(cmd),gpu::host_to_device,stream);
+        auto ptr = [&](const std::string& name) { return model_.tensor(name).data(); };
+        auto offsets = [&](const std::string& name) {
+            return nv ? nullptr : reinterpret_cast<const __half*>(ptr(name+".weight_offset"));
+        };
+        auto outer = [&](const std::string& name) { return nv ? scales_.at(name+".weight_scale_2") : 1.F; };
+        auto linear = [&](const std::string& name, float* src, float* dst, unsigned width,
+                          unsigned n, bool split=false, bool assistant_matrix=false, unsigned count=0) {
+            if (!count) count=rows;
+            auto& matrix=assistant_matrix?*packed_draft_:model_;
+            auto& globals=assistant_matrix?draft_scales_:scales_;
+            float global = !assistant_matrix && nv && name.find(".mlp.")!=name.npos ? scales_.at(name+".input_scale") : 0.F;
+#ifdef STRIX_PACKED_ROWS_SM120
+            if (global>0) {
+                auto packed=reinterpret_cast<unsigned char*>(input_.data());
+                auto blocks=packed+count*width/2;
+                op::quantize<<<count*width/16,16,0,stream>>>(src,nullptr,16,global,packed,blocks);
+                strix::cuda::core::nvfp4::sm120::packed_rows<<<dim3(n/64,(count+7)/8),128,0,stream>>>(
+                    reinterpret_cast<const unsigned*>(ptr(name+".weight")),
+                    reinterpret_cast<const unsigned*>(ptr(name+".weight_scale")),
+                    reinterpret_cast<const unsigned*>(packed),reinterpret_cast<const unsigned*>(blocks),
+                    dst,width,count,global*outer(name));
+                return;
+            }
+#endif
+            const bool distributed=split && peer_;
+            const float* remote=nullptr;
+            float* partial=dst;
+#if defined(__HIPCC__)
+            if (distributed) {
+                dist::row_peak<<<count,256,0,stream>>>(src,width,mapped_->local());
+                mapped_->submit(stream,count);
+                remote=mapped_->remote();
+                partial=mapped_->local();
+            }
+#endif
+            if (!assistant_matrix && (!nv || global>0)) {
+                unsigned group = nv ? 16 : width;
+                op::quantize<<<count*width/group,nv?16:256,0,stream>>>(src,input_.data(),group,global,nullptr,nullptr,remote);
+                src=input_.data();
+            }
+            auto codes = reinterpret_cast<const uint4*>(matrix.tensor(name+(nv?".weight":".weight_packed")).data());
+            auto scale = matrix.tensor(name+".weight_scale").data();
+            // Only the remainder needs the one-row form. Keep row order and
+            // the reduction tree of each dot product independent of its tile.
+            auto launch = [&]<bool Nv, int R>(unsigned begin,unsigned take) {
+                weight::packed_four_tile<Nv,R><<<dim3(n/4,take/R),128,0,stream>>>(
+                    codes,scale,Nv?nullptr:reinterpret_cast<const __half*>(matrix.tensor(name+".weight_offset").data()),
+                    Nv?globals.at(name+".weight_scale_2"):1.F,src+begin*width,partial+begin*n,width,split && !Nv && !peer_ ? 2 : 1,!distributed);
+            };
+            const unsigned full=count-count%4;
+            if (nv) {
+                if (full) launch.template operator()<true,4>(0,full);
+                if (count>full) launch.template operator()<true,1>(full,count-full);
+            } else {
+                if (full) launch.template operator()<false,4>(0,full);
+                if (count>full) launch.template operator()<false,1>(full,count-full);
+            }
+#if defined(__HIPCC__)
+            if (distributed) {
+                mapped_->submit(stream,count*n);
+                dist::sum_mapped<<<count*n/256,256,0,stream>>>(partial,remote,dst);
+            }
+#endif
+        };
+        float* x=w.x.data();
+        float* y=w.y.data();
+        auto norm = [&](const std::string& name, bool post=false, bool centered=true) {
+            auto weights=reinterpret_cast<const unsigned short*>(ptr(name+".weight"));
+            op::norm<<<rows,256,0,stream>>>(post?y:x,post?x:y,weights,hidden,
+                post?1e-8F:1e-5F,centered,post,1);
+        };
+        auto embed_device = [&](unsigned count) {
+            auto embed_name=std::string(root)+"embed_tokens";
+            op::embedding<<<dim3(hidden/256,count),256,0,stream>>>(w.command.data()+1,
+                ptr(embed_name+(nv?".weight":".weight_packed")),ptr(embed_name+".weight_scale"),
+                offsets(embed_name),outer(embed_name),x,hidden);
+            op::norm<<<count,256,0,stream>>>(x,x,nullptr,hidden,1e-5F,false,false,1);
+        };
+        auto assistant_step = [&](bool context) {
+            const unsigned count=context?rows:block;
+            auto bits = [&](const std::string& key) {
+                return reinterpret_cast<const unsigned short*>(packed_draft_->tensor(key).data());
+            };
+            auto project_draft = [&](const std::string& name, float* src, float* dst, unsigned width, unsigned n) {
+                linear(name,src,dst,width,n,false,true,count);
+            };
+            auto dense = [&](const std::string& key, float* src, float* dst, unsigned n) {
+                df::packed::linear<<<dim3(n/4,count),128,0,stream>>>(bits(key),src,dst,hidden);
+            };
+            auto normalize_draft = [&](const std::string& key, float* src, float* dst, unsigned heads=1) {
+                op::norm<<<count*heads,heads==1?256:128,0,stream>>>(src,dst,bits(key+".weight"),
+                    heads==1?hidden:128,draft_config_.eps,false,false,1);
+            };
+            if (context) {
+                project_draft("fc",w.taps.data(),x,5*hidden,hidden);
+                normalize_draft("hidden_norm",x,y);
+            } else {
+                embed_device(block);
+            }
+            constexpr unsigned slots=2048+scratch;
+            for (unsigned l=0; l<5; ++l) {
+                auto prefix="layers."+std::to_string(l)+".";
+                auto att=prefix+"self_attn.";
+                auto conv = [&](const std::string& key, bool post) {
+                    if (!post) dense(key+"kernel_projection.weight",y,w.delta.data(),1664);
+                    df::packed::filter<<<block*hidden/256,256,0,stream>>>(
+                        {y,bits(key+"base_kernel"),w.delta.data(),w.filtered.data(),hidden,2,16,unsigned(post)},
+                        post?x:nullptr);
+                };
+                float* src=y;
+                if (!context) {
+                    normalize_draft(prefix+"input_layernorm",x,y);
+                    conv(prefix+"attention_conv.",false);
+                    src=w.filtered.data();
+                    project_draft(att+"q_proj",src,w.q.data(),hidden,4096);
+                    normalize_draft(att+"q_norm",w.q.data(),w.q.data(),32);
+                }
+                project_draft(att+"k_proj",src,w.k.data(),hidden,1024);
+                project_draft(att+"v_proj",src,w.v.data(),hidden,1024);
+                normalize_draft(att+"k_norm",w.k.data(),w.k.data(),8);
+                auto cache=w.draft_cache.data()+l*slots*2048;
+                unsigned heads=context?0:32;
+                op::store_heads<<<dim3(heads+8,count),64,0,stream>>>(w.q.data(),w.k.data(),w.v.data(),
+                    cache,w.command.data(),slots,heads,8,draft_config_.rope_theta,false);
+                if (context) continue;
+                op::causal_gate<<<dim3(32,block),32,0,stream>>>(w.q.data(),nullptr,cache,
+                    w.command.data(),slots,2048,32,8,block);
+                project_draft(att+"o_proj",w.q.data(),y,4096,hidden);
+                conv(prefix+"attention_conv.",true);
+                normalize_draft(prefix+"post_attention_layernorm",x,y);
+                conv(prefix+"mlp_conv.",false);
+                project_draft(prefix+"mlp.gate_proj",src,w.gate.data(),hidden,19968);
+                project_draft(prefix+"mlp.up_proj",src,w.up.data(),hidden,19968);
+                op::swiglu<<<block*19968/256,256,0,stream>>>(w.gate.data(),w.up.data());
+                project_draft(prefix+"mlp.down_proj",w.gate.data(),y,19968,hidden);
+                conv(prefix+"mlp_conv.",true);
+            }
+            if (context) return;
+            normalize_draft("norm",x,y);
+            linear("lm_head",y,output_.data(),hidden,vocab,false,false,block);
+            dense("candidate_selector.hidden_projection.weight",y,w.selector.data(),256);
+            df::packed::shortlist<<<block-1,256,0,stream>>>(output_.data(),vocab,plan_.multiplier,
+                plan_.cap,w.candidates.data(),w.unary.data());
+            if (!selector) df::packed::select_path<<<1,512,0,stream>>>(w.candidates.data(),w.unary.data(),w.selector.data(),
+                bits("candidate_selector.predecessor_codebook"),bits("candidate_selector.successor_codebook"),
+                w.command.data()+1);
+        };
+        if (selector) {
+            // Export all predecessor-conditioned scores before drawing the first candidate.
+            // A greedy predecessor path cannot supply q after a sampled branch.
+            auto prepare=[&] { assistant_step(false); };
+            if (!w.selector_graph.try_launch_resident(stream,block,prepare,block)) prepare();
+            auto bits = [&](const char* key) {
+                return reinterpret_cast<const unsigned short*>(packed_draft_->tensor(key).data());
+            };
+            unsigned failure=0;
+            gpu::copy(w.failure.data(),&failure,sizeof(failure),gpu::host_to_device,stream);
+            df::row_ops::EdgeScores edges{w.unary.data(),w.candidates.data(),w.selector.data()+256,
+                bits("candidate_selector.predecessor_codebook"),bits("candidate_selector.successor_codebook"),
+                ids.front(),vocab,16,256,0.F,false,w.edges.data(),w.failure.data()};
+            gpu::check(core::pointwise::elements(selector->edges.size(),edges,stream),"Muse selector");
+            gpu::copy(selector->ids.data(),w.candidates.data(),sizeof(selector->ids),gpu::device_to_host,stream);
+            gpu::copy(selector->edges.data(),w.edges.data(),sizeof(selector->edges),gpu::device_to_host,stream);
+            gpu::copy(&failure,w.failure.data(),sizeof(failure),gpu::device_to_host,stream);
+            gpu::synchronize(stream);
+            if (failure) throw std::runtime_error("invalid Muse selector edge");
+            return {};
+        }
+        if (peer_ && !rank_) {
+            if (proposals) {
+                auto propose=[&] { assistant_step(false); };
+                if (!w.propose.try_launch_resident(stream,block,propose,block)) propose();
+                gpu::copy(cmd.data()+1,w.command.data()+1,rows*sizeof(unsigned),gpu::device_to_host,stream);
+                gpu::synchronize(stream);
+            }
+            Command command{start,rows,w.capacity,{}};
+            std::copy_n(cmd.data()+1,rows,command.tokens.data());
+            peer_->send(std::as_bytes(std::span(&command,1)));
+        }
+#if defined(__HIPCC__)
+        if (mapped_) mapped_->begin_step(stream);
+#endif
+        auto step = [&] {
+            if (proposals && !peer_) assistant_step(false);
+            unsigned heads=peer_?16:32, kv=peer_?1:2, ff=peer_?9984:19968;
+            embed_device(rows);
+
+            auto cache=w.kv.data();
+            for (unsigned l=0; l<52; ++l) {
+                const auto& layer=plan_.layers[l];
+                const auto prefix=std::string(root)+"layers."+std::to_string(l)+".";
+                const auto att=prefix+"self_attn.";
+                norm(prefix+"input_layernorm");
+                linear(att+"q_proj",y,w.q.data(),hidden,heads*128);
+                linear(att+"k_proj",y,w.k.data(),hidden,kv*128);
+                linear(att+"v_proj",y,w.v.data(),hidden,kv*128);
+                linear(att+"gate_proj",y,w.gate.data(),hidden,heads*128);
+                op::norm<<<rows*heads,128,0,stream>>>(w.q.data(),w.q.data(),nullptr,128,1e-5F,false,false,3.87F);
+                op::norm<<<rows*kv,128,0,stream>>>(w.k.data(),w.k.data(),nullptr,128,1e-5F,false,false,1);
+                unsigned capacity=layer.window ? layer.window+scratch : w.capacity;
+                op::store_heads<<<dim3(heads+kv,rows),64,0,stream>>>(w.q.data(),w.k.data(),w.v.data(),
+                    cache,w.command.data(),capacity,heads,kv,layer.theta,!nv && !layer.window);
+                op::causal_gate<<<dim3(heads,rows),32,0,stream>>>(w.q.data(),w.gate.data(),
+                    cache,w.command.data(),capacity,layer.window,heads,kv);
+                cache+=capacity*512;
+                linear(att+"o_proj",w.q.data(),y,heads*128,hidden,true);
+                norm(prefix+"post_attention_layernorm",true);
+                norm(prefix+"pre_feedforward_layernorm");
+                linear(prefix+"mlp.gate_proj",y,w.gate.data(),hidden,ff);
+                linear(prefix+"mlp.up_proj",y,w.up.data(),hidden,ff);
+                op::swiglu<<<rows*ff/256,256,0,stream>>>(w.gate.data(),w.up.data());
+                linear(prefix+"mlp.down_proj",w.gate.data(),y,ff,hidden,true);
+                norm(prefix+"post_feedforward_layernorm",true);
+                if (packed_draft_ && l%12==1)
+                    for (unsigned r=0; r<rows; ++r)
+                        gpu::copy(w.taps.data()+(5*r+l/12)*hidden,x+r*hidden,
+                                  hidden*sizeof(float),gpu::device_to_device,stream);
+            }
+            if (rank_) return;
+            norm(std::string(root)+"norm",false,false);
+            // Prompt tiles consume only the terminal logits. Keep the decode graph unchanged.
+            const unsigned heads_out=rows>block ? 1U : rows;
+            linear("lm_head",y+(rows-heads_out)*hidden,output_.data(),hidden,vocab,false,false,heads_out);
+            op::capped_argmax<<<heads_out,256,0,stream>>>(output_.data(),vocab,plan_.multiplier,plan_.cap,w.result.data());
+            if (proposals) df::packed::verify_prefix<<<1,1,0,stream>>>(
+                w.command.data()+2,w.result.data(),rows,w.stops.data());
+            if (packed_draft_) assistant_step(true);
+        };
+        bool launched=false;
+        if (rows==1 || rows==block || (direct_ && rows==4)) {
+#if defined(__HIPCC__)
+            if (direct_) {
+                // Both ranks must replay the same widths even though only the
+                // owner performs verification and prefix selection.
+                auto& graph=rows==4 ? (proposals?w.direct_spec_four:w.direct_four)
+                                    : (proposals?w.direct_speculative:rows==1?w.direct_single:w.direct_verify);
+                launched=mapped_->launch(graph,stream,52*4,step);
+            }
+            else
+#endif
+            if (!peer_)
+                launched=(proposals?w.speculative:rows==1?w.single:w.verify).try_launch_resident(stream,rows,step,block);
+        }
+        if (!peer_ && !proposals && (rows==4 || rows==prompt_tile))
+            launched=(rows==4?w.verify_four:w.prompt_graph).try_launch_resident(stream,rows,step,rows);
+        if (launched) ++graph_launches_;
+        else step();
+        if (!rank_) gpu::copy(result.data(),w.result.data(),result.size()*sizeof(unsigned),gpu::device_to_host,stream);
+        gpu::synchronize(stream);
+#if defined(__HIPCC__)
+        if (mapped_) mapped_->check();
+#endif
+        if (proposals) {
+            unsigned kept=result.back();
+            if (!kept || kept>rows) throw std::runtime_error("invalid device commit");
+            result.resize(kept);
+        }
+        return result;
+    }
+
+    Tokens forward(std::span<const std::uint32_t> ids, unsigned start) {
+        const unsigned rows = static_cast<unsigned>(ids.size());
+        if (device_target_) return resident_forward(ids,start);
+        if (peer_ && !rank_) {
+            Command command{start,rows,0,{}};
+            std::copy(ids.begin(),ids.end(),command.tokens.begin());
+            peer_->send(std::as_bytes(std::span(&command,1)));
+        }
+        const unsigned qw = peer_ ? 2048 : 4096, kw = peer_ ? 128 : 256;
+        Vec x(rows*hidden);
+        for (unsigned r=0; r<rows; ++r) embed(ids[r],std::span<float>(x).subspan(r*hidden,hidden));
+        if (draft_) taps_.resize(rows*5*hidden);
+        for (unsigned l=0; l<52; ++l) {
+            const auto& layer = plan_.layers[l];
+            auto& cache = cache_[l];
+            cache.width = kw;
+            cache.prepare(layer.window,start+rows,rows);
+            const auto prefix = std::string(root)+"layers."+std::to_string(l)+".";
+            const auto att = prefix+"self_attn.";
+            Vec y = x;
+            normalize(y,prefix+"input_layernorm");
+            auto projections = group({att+"q_proj",att+"k_proj",att+"v_proj",att+"gate_proj"},std::move(y),rows);
+            auto& q = projections[0];
+            auto& k = projections[1];
+            auto& v = projections[2];
+            const auto& gate = projections[3];
+            for (auto* values : {&q,&k})
+                for (std::size_t i=0; i<values->size(); i+=128)
+                    rms(std::span<float>(*values).subspan(i,128),1e-5F);
+            for (auto& f : q) f = fp::bf16_round(f*3.87F);
+            if (!plan_.nvfp4 && !layer.window) {
+                for (auto* values : {&k,&v})
+                    for (std::size_t i=0; i<values->size(); i+=32) {
+                        auto group = std::span<float,32>(values->data()+i,32);
+                        auto encoded = weight::FractionalKV::encode(group);
+                        for (unsigned j=0; j<32; ++j) group[j] = encoded.decode(j);
+                    }
+            }
+            Vec out(q.size());
+            for (unsigned r=0; r<rows; ++r)
+                layer.reference_row(start+r,std::span<float>(q).subspan(r*qw,qw),
+                    std::span<float>(k).subspan(r*kw,kw),std::span<float>(v).subspan(r*kw,kw),
+                    std::span<const float>(gate).subspan(r*qw,qw),cache.keys,cache.values,
+                    std::span<float>(out).subspan(r*qw,qw));
+            for (auto& f : out) f = fp::bf16_round(f);
+            y = project(att+"o_proj",std::move(out),rows);
+            normalize(y,prefix+"post_attention_layernorm",true);
+            for (std::size_t i=0; i<x.size(); ++i) x[i] = fp::bf16_round(x[i]+y[i]);
+            y = x;
+            normalize(y,prefix+"pre_feedforward_layernorm");
+            auto mlp = group({prefix+"mlp.gate_proj",prefix+"mlp.up_proj"},std::move(y),rows);
+            auto& g = mlp[0];
+            const auto& up = mlp[1];
+            for (std::size_t i=0; i<g.size(); ++i) g[i] = fp::bf16_round(gated(g[i],g[i])*up[i]);
+            y = project(prefix+"mlp.down_proj",std::move(g),rows);
+            normalize(y,prefix+"post_feedforward_layernorm",true);
+            for (std::size_t i=0; i<x.size(); ++i) x[i] = fp::bf16_round(x[i]+y[i]);
+            if (draft_ && l%12==1)
+                for (unsigned r=0; r<rows; ++r)
+                    std::copy_n(x.data()+r*hidden,hidden,taps_.data()+(5*r+l/12)*hidden);
+        }
+        if (rank_) return {};
+        normalize(x,std::string(root)+"norm",false,false);
+        Vec logits(rows*vocab);
+        head(x,rows,logits);
+        Tokens selected;
+        for (unsigned r=0; r<rows; ++r) {
+            auto begin = logits.begin()+r*vocab;
+            selected.push_back(static_cast<unsigned>(std::max_element(begin,begin+vocab)-begin));
+        }
+        return selected;
+    }
+
+public:
+    Engine(const std::filesystem::path& target, const std::filesystem::path& draft,
+           dist::Transport* peer, unsigned rank, bool device_target, dist::DeviceExchange* direct, bool adaptive, bool wide, WindowPrices prices)
+        : peer_(peer), rank_(rank), plan_(inspect(target)),
+          owner_(std::make_shared<Resident>(target_checkpoint(target,plan_),peer ? std::optional<unsigned>{rank} : std::nullopt)), model_(*owner_) {
+        device_target_=device_target;
+        adaptive_=adaptive;
+        prices_=prices;
+        wide_=wide;
+        direct_=direct!=nullptr;
+        if (peer_) {
+#if defined(__HIPCC__)
+            if (device_target_) mapped_=std::make_unique<dist::MappedReduction>(*peer_,rank_,(wide_?scratch:block)*hidden,direct);
+#else
+            if (device_target_) throw std::invalid_argument("device TP2 requires HIP UMA");
+#endif
+            if (plan_.nvfp4) throw std::invalid_argument("TP2 reference requires INT4");
+            reduction_ = std::make_unique<RowReduction>(*peer_,rank_);
+        }
+        for (const auto& [name,file] : plan_.tensors) {
+            if (!peer_ && !plan_.nvfp4 && (name.find(".o_proj.")!=name.npos || name.find(".down_proj.")!=name.npos))
+                model_.split_columns(name,hidden);
+            if (name.ends_with("norm.weight")) norms_[name] = plain(model_,name);
+            if (name.ends_with(".input_scale") || name.ends_with(".weight_scale_2")) {
+                const float f = read<float>(model_,name)[0];
+                if (!(f>0 && std::isfinite(f))) throw std::invalid_argument("invalid scale "+name);
+                scales_[name] = f;
+            }
+        }
+        if (!rank_ && !draft.empty()) {
+            const auto config = assistant(draft,plan_.nvfp4);
+            if (device_target_) {
+                draft_config_=config;
+                packed_draft_=std::make_shared<Resident>(draft_checkpoint(draft,plan_.nvfp4));
+                if (plan_.nvfp4)
+                    for (const auto& entry : df::inventory(config)) {
+                        auto name=entry.first;
+                        if (name!="fc.weight" && !name.ends_with("_proj.weight")) continue;
+                        name+="_scale_2";
+                        float f=read<float>(*packed_draft_,name)[0];
+                        if (!(f>0 && std::isfinite(f))) throw std::invalid_argument("invalid draft scale "+name);
+                        draft_scales_[name]=f;
+                    }
+                return;
+            }
+            Resident packed(draft_checkpoint(draft,plan_.nvfp4));
+            shared_draft_ = std::make_shared<DraftWeights>(packed,config,plan_.nvfp4);
+            draft_ = std::make_unique<df::Drafter>(config,std::make_unique<DraftView>(*shared_draft_),*this);
+        }
+    }
+
+    explicit Engine(const Engine& first)
+        : peer_(nullptr), rank_(0), plan_(first.plan_), owner_(first.owner_), model_(*owner_),
+          shared_draft_(first.shared_draft_), norms_(first.norms_), scales_(first.scales_) {
+        device_target_=first.device_target_;
+        adaptive_=first.adaptive_;
+        prices_=first.prices_;
+        wide_=first.wide_;
+        packed_draft_=first.packed_draft_;
+        draft_config_=first.draft_config_;
+        draft_scales_=first.draft_scales_;
+        if (first.peer_) throw std::invalid_argument("TP2 reference supports one slot");
+        if (first.draft_) draft_ = std::make_unique<df::Drafter>(first.draft_->config(),
+            std::make_unique<DraftView>(*shared_draft_),*this);
+    }
+
+    void follow() {
+        if (!peer_ || rank_!=1) throw std::logic_error("expected rank 1");
+        unsigned start = 0, rows = 0;
+        for (;;) {
+            Command cmd{};
+            peer_->receive(std::as_writable_bytes(std::span(&cmd,1)));
+            if (!cmd.rows || cmd.rows>(device_target_ && wide_?scratch:block) || cmd.start>context_tokens()-cmd.rows ||
+                (cmd.start && (cmd.start<=start || cmd.start>start+rows)))
+                throw std::runtime_error("invalid Muse TP2 frontier");
+            if (device_target_) {
+                if (cmd.capacity>context_tokens() || cmd.capacity<cmd.start+cmd.rows ||
+                    (cmd.start && (!work_ || work_->capacity!=cmd.capacity)))
+                    throw std::runtime_error("invalid peer cache capacity");
+                if (!work_ || work_->capacity!=cmd.capacity)
+                    work_=std::make_unique<Workspace>(cmd.capacity,false);
+            } else if (cmd.capacity) throw std::runtime_error("mismatched TP2 modes");
+            if (!device_target_ && cmd.start && cmd.start<start+rows)
+                for (unsigned i=0; i<52; ++i) cache_[i].rollback(plan_.layers[i].window,start,cmd.start-start,rows);
+            rows = cmd.rows;
+            start = cmd.start;
+            forward(std::span<const unsigned>(cmd.tokens).first(rows),start);
+        }
+    }
+
+    bool supports_sampling() const override { return device_target_; }
+
+    std::uint64_t context_tokens() const override { return 1048576; }
+    serve::GenerationStats generate(serve::GenerationJob& job) override {
+        using Clock = std::chrono::steady_clock;
+        if (poisoned_) throw std::runtime_error("Muse device stream failed");
+        if (job.prompt.empty() || job.prompt.size()+job.max_tokens>context_tokens() || job.prompt_tail)
+            throw std::invalid_argument("Muse requires a complete prompt within context");
+        if (device_target_) {
+            unsigned need=static_cast<unsigned>(job.prompt.size()+job.max_tokens);
+            if (!work_ || work_->capacity<need) work_=std::make_unique<Workspace>(std::max(4096U,need),bool(packed_draft_));
+        }
+        if (packed_draft_) {
+            if (job.stop_tokens.size()>vocab) throw std::invalid_argument("too many stop tokens");
+            Tokens stops{static_cast<unsigned>(job.stop_tokens.size())};
+            stops.insert(stops.end(),job.stop_tokens.begin(),job.stop_tokens.end());
+            transfer(work_->stops.data(),stops.data(),stops.size()*sizeof(unsigned),gpu::host_to_device);
+        }
+        if (job.on_admitted) job.on_admitted();
+        serve::GenerationStats stats;
+        graph_launches_ = 0;
+        const auto begin = Clock::now();
+        if (draft_) draft_->truncate(0);
+        const auto prompt = std::span<const std::uint32_t>(job.prompt);
+        const auto& request=job.sampling;
+        const bool sampled=request.temperature>0;
+        if (sampled && !device_target_) throw std::invalid_argument("sampling requires --device-target");
+        const auto temperature=static_cast<float>(request.temperature);
+        const TokenSamplingPolicy policy{temperature,request.top_k,static_cast<float>(request.top_p),
+                                         static_cast<float>(request.min_p),request.seed};
+        const SpeculationRngIdentity rng{sampled && !request.seeded ? std::random_device{}() : request.seed,1,0};
+        const spec::ExactCounter choose(rng);
+        const bool planned=packed_draft_ && (adaptive_ || sampled);
+        std::optional<spec::DualSam> history;
+        if (planned) history.emplace(prompt);
+        spec::AcceptanceCalibration calibration;
+        std::array<spec::DraftFeatures,block-1> forecasts{};
+        const auto& prices=prices_;
+        auto target_law=[&](unsigned row) {
+            Vec raw(vocab);
+            transfer(raw.data(),output_.data()+row*vocab,vocab*sizeof(float),gpu::device_to_host);
+            for (float& x:raw) x=plan_.logit(x);
+            return head_law(raw,{},policy);
+        };
+        auto bonus=[&](unsigned row, unsigned position) {
+            const auto law=target_law(row);
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+            const bool enabled=spec::deferred_bonus_enabled();
+#else
+            constexpr bool enabled=false;
+#endif
+            return select_bonus(law,choose.key,position,enabled);
+        };
+        unsigned pos = 0, pending = 0, suffix_rows=0;
+        while (pos<prompt.size()) {
+            const unsigned left=static_cast<unsigned>(prompt.size())-pos;
+            const unsigned count = device_target_ && wide_ ? moe_prompt_pass::next_pass(left,prompt_tile)
+                                                           : std::min(block,left);
+            pending = forward(prompt.subspan(pos,count),pos).back();
+            if (draft_) draft_->append_context(taps_,count);
+            pos += count;
+            if (sampled && pos==prompt.size()) pending=bonus(count>block?0:count-1,pos);
+        }
+        stats.prompt_tokens = pos;
+        const auto decode = Clock::now();
+        stats.prefill_ms = std::chrono::duration<double,std::milli>(decode-begin).count();
+        auto stop = [&](unsigned t) { return std::ranges::find(job.stop_tokens,t)!=job.stop_tokens.end(); };
+        Tokens emit{pending};
+        while (stats.generated_tokens<job.max_tokens) {
+            stats.generated_tokens += emit.size();
+            if (job.on_tokens && !job.on_tokens(emit)) { stats.finish="cancelled"; break; }
+            if (stop(emit.back())) { stats.finish="stop"; break; }
+            if (stats.generated_tokens==job.max_tokens) break;
+            const auto remaining = static_cast<unsigned>(job.max_tokens-stats.generated_tokens);
+            Tokens inputs{emit.back()};
+            if (draft_ && remaining>1) {
+                df::Draft draft;
+                draft_->draft(inputs.front(),std::min(block-1,remaining-1),draft);
+                inputs.insert(inputs.end(),draft.tokens.begin(),draft.tokens.end());
+            }
+            spec::BlockProposal chain;
+            const unsigned limit=std::min(block,remaining);
+            unsigned neural=0;
+            if (planned) history->commit(emit);
+            // Avoid submitting the selector if even perfect acceptance cannot
+            // beat the no-proposal round at the supplied prices.
+            const auto upper=planned ? spec::best_window_rate<double>(
+                std::span(prices).subspan(1,limit),0,limit-1,0,0.,[](unsigned) { return 1.; }) : 0U;
+            if (upper) {
+                PackedSelector selector;
+                resident_forward(inputs,pos,true,&selector);
+                selector.forecast(std::span(forecasts).first(limit-1),policy);
+                neural=spec::calibrated_window_rate(calibration,temperature,
+                    std::span(forecasts).first(limit-1),std::span(prices).subspan(1,limit));
+                if (neural) {
+                    chain=selector.propose(pos+1,neural,policy,choose);
+                    spec::WindowExpectation<double> expectation;
+                    for (unsigned j=0;j<neural;++j) expectation.extend(calibration.predict(temperature,j,forecasts[j]));
+                    const auto tail=spec::append_suffix_tail(*history,chain.tokens,
+                        {prices,expectation.survival,expectation.tokens,1.,limit});
+                    suffix_rows+=tail;
+                    for (unsigned j=0;j<tail;++j) chain.q.emplace_back(chain.tokens[neural+j]);
+                    inputs.insert(inputs.end(),chain.tokens.begin(),chain.tokens.end());
+                }
+            }
+            bool propose=packed_draft_ && !planned && remaining>1;
+            if (propose) inputs.resize(std::min(block,remaining));
+            auto predictions = propose ? resident_forward(inputs,pos,true) : forward(inputs,pos);
+            const unsigned rows = static_cast<unsigned>(inputs.size());
+            if (sampled) {
+                predictions.clear();
+                for (unsigned j=0;j<rows;++j) {
+                    if (j+1==rows) {
+                        predictions.push_back(bonus(j,pos+1+j));
+                        break;
+                    }
+                    const auto decision=spec::decide_token(target_law(j),chain.q[j],chain.tokens[j],pos+1+j,rng);
+                    predictions.push_back(decision.token);
+                    if (!decision.accepted || stop(decision.token)) break;
+                }
+            }
+            const auto kept = (propose || sampled) ? static_cast<unsigned>(predictions.size()) : static_cast<unsigned>(spec::greedy_verified_rows(
+                std::span<const unsigned>(inputs).subspan(1),predictions,remaining,job.stop_tokens));
+            if (neural) {
+                const auto reached=std::min(neural,kept-unsigned(stop(predictions[kept-1])));
+                calibration.observe(temperature,std::span(forecasts).first(reached),std::min(reached,kept-1));
+            }
+            ++stats.cycles;
+            stats.proposed += rows-1;
+            stats.accepted += kept-1;
+            if (!device_target_ && kept<rows)
+                for (unsigned i=0; i<52; ++i) cache_[i].rollback(plan_.layers[i].window,pos,kept,rows);
+            if (draft_) draft_->append_context(std::span<const float>(taps_).first(kept*5*hidden),kept);
+            pos += kept;
+            emit.assign(predictions.begin(),predictions.begin()+kept);
+        }
+        stats.decode_ms = std::chrono::duration<double,std::milli>(Clock::now()-decode).count();
+        if (planned) stats.engine_extra.emplace_back("suffix_proposed",std::to_string(suffix_rows));
+        stats.engine_extra.emplace_back(device_target_?"target_graph_launches":"projection_graph_launches",std::to_string(graph_launches_));
+        return stats;
+    }
+};
+} // namespace
+
+std::unique_ptr<serve::GenerationEngine> reference_engine(const std::filesystem::path& target,
+                                                         const std::filesystem::path& draft,
+                                                         dist::Transport* peer, unsigned rank, bool device_target, dist::DeviceExchange* direct, bool adaptive, bool wide, WindowPrices prices) {
+    return std::make_unique<Engine>(target,draft,peer,rank,device_target,direct,adaptive,wide,prices);
+}
+std::unique_ptr<serve::GenerationEngine> reference_slot(serve::GenerationEngine& engine) {
+    return std::make_unique<Engine>(dynamic_cast<Engine&>(engine));
+}
+void run_peer(serve::GenerationEngine& engine) { dynamic_cast<Engine&>(engine).follow(); }
+} // namespace strix::models::muse_glimmer

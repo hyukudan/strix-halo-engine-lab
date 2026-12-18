@@ -1,0 +1,94 @@
+#pragma once
+#include "strix/weight/formats/packed_four_device.hpp"
+
+namespace strix::exec::dense_step {
+__device__ inline float shuffle(float x, unsigned mask) {
+#if defined(__HIPCC__)
+    return __shfl_xor(x,mask,32);
+#else
+    return __shfl_xor_sync(0xffffffffU,x,mask);
+#endif
+}
+
+__device__ inline float fractional_round(float x) {
+    float lo=x, hi=x;
+    for (unsigned d=16; d; d/=2) {
+        lo=fminf(lo,shuffle(lo,d));
+        hi=fmaxf(hi,shuffle(hi,d));
+    }
+    float s=__half2float(__float2half(fmaxf((hi>lo ? hi-lo : fabsf(hi))/15.F,0x1p-24F)));
+    float o=__half2float(__float2half(lo/s));
+    return (fminf(15.F,fmaxf(0.F,nearbyintf(x/s-o)))+o)*s;
+}
+
+// Split-half rotation. One CTA per head, packed KV rows follow Q heads.
+__global__ void store_heads(float* q, const float* k, const float* v, __half* cache,
+                            const unsigned* start, unsigned capacity, unsigned heads,
+                            unsigned kv, float theta, bool fractional) {
+    unsigned h=blockIdx.x, r=blockIdx.y, t=threadIdx.x, pos=*start+r;
+    bool query=h<heads;
+    unsigned i=(query ? r*heads+h : r*kv+h-heads)*128+t;
+    const float* src=query?q:k;
+    float a=src[i], b=src[i+64];
+    if (theta>0) {
+        float angle=pos*powf(theta,-float(t)/64.F);
+        float c=cosf(angle), s=sinf(angle);
+        float tmp=a*c-b*s;
+        b=b*c+a*s;
+        a=tmp;
+    }
+    if (query) {
+        __syncthreads();
+        q[i]=a;
+        q[i+64]=b;
+    } else {
+        unsigned j=((pos%capacity)*kv+h-heads)*256+t;
+        float u=v[i], w=v[i+64];
+        if (fractional) {
+            a=fractional_round(a);
+            b=fractional_round(b);
+            u=fractional_round(u);
+            w=fractional_round(w);
+        }
+        cache[j]=__float2half(a);
+        cache[j+64]=__float2half(b);
+        cache[j+128]=__float2half(u);
+        cache[j+192]=__float2half(w);
+    }
+}
+
+// One wave per query head, online softmax without a context-sized score buffer.
+// Capacity includes the entire uncommitted block so advancing start by just
+// the accepted prefix is sufficient to roll back, even across ring wrap.
+__global__ void causal_gate(float* q, const float* gate, const __half* cache,
+                            const unsigned* start, unsigned capacity, unsigned window,
+                            unsigned heads, unsigned kv, unsigned noncausal=0) {
+    unsigned h=blockIdx.x, t=threadIdx.x, pos=*start+blockIdx.y;
+    unsigned i=(blockIdx.y*heads+h)*128+t;
+    unsigned first=window && pos>=window ? pos+1-window : 0;
+    float a[4], acc[4]{}, peak=-1e30F, denom=0;
+#pragma unroll
+    for (int d=0; d<4; ++d) a[d]=q[i+32*d];
+    unsigned last=noncausal ? *start+noncausal-1 : pos;
+    for (unsigned p=first; p<=last; ++p) {
+        unsigned j=((p%capacity)*kv+h/(heads/kv))*256+t;
+        float dot=0;
+#pragma unroll
+        for (int d=0; d<4; ++d) dot+=a[d]*__half2float(cache[j+32*d]);
+        for (unsigned d=16; d; d/=2) dot+=shuffle(dot,d);
+        float score=dot*0.08838834764831844F;
+        float next=fmaxf(peak,score);
+        float old=expf(peak-next), add=expf(score-next);
+        denom=denom*old+add;
+#pragma unroll
+        for (int d=0; d<4; ++d)
+            acc[d]=acc[d]*old+add*__half2float(cache[j+128+32*d]);
+        peak=next;
+    }
+#pragma unroll
+    for (int d=0; d<4; ++d) {
+        unsigned col=i+32*d;
+        q[col]=weight::scalar_float::bf16_round(acc[d]/denom/(gate ? 1.F+expf(-gate[col]) : 1.F));
+    }
+}
+} // namespace strix::exec::dense_step

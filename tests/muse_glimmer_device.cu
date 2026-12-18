@@ -1,0 +1,133 @@
+#ifdef STRIX_PACKED_ROWS_SM120
+#include "cuda/core/arch/sm120/packed_four_rows.cuh"
+#endif
+#include "strix/exec/dense_step_device.hpp"
+#include "strix/exec/gqa_step_device.hpp"
+#include "strix/weight/formats/packed_four_device.hpp"
+#include <cstdio>
+#include <stdexcept>
+
+#if defined(__HIPCC__)
+#define GPU(name) hip##name
+#else
+#define GPU(name) cuda##name
+#endif
+
+namespace {
+void check(GPU(Error_t) status) {
+    if (status != GPU(Success)) throw std::runtime_error(GPU(GetErrorString)(status));
+}
+template<class T>
+T* buffer(unsigned n) {
+    T* p = nullptr;
+    check(GPU(MallocManaged)(reinterpret_cast<void**>(&p), n * sizeof(T)));
+    return p;
+}
+} // namespace
+
+int main() try {
+    constexpr unsigned k = 6656, n = 8, tokens = 16;
+    auto* codes = buffer<unsigned>(k*n/8);
+    auto* scales = buffer<__half>(k*n/256);
+    auto* offsets = buffer<__half>(k*n/256);
+    auto* blocks = buffer<std::uint8_t>(k*n/16);
+    auto* x = buffer<float>(k*tokens);
+    auto* y = buffer<float>(n*tokens*4);
+    auto* pos=buffer<unsigned>(1);
+    auto* cache=buffer<__half>(20*256);
+    auto* query=buffer<float>(tokens*128);
+    auto* key=buffer<float>(tokens*128);
+    auto* value=buffer<float>(tokens*128);
+    auto* gate=buffer<float>(tokens*128);
+    auto* winner=buffer<unsigned>(tokens);
+    for (unsigned i=0; i<20*256; ++i) cache[i]=__float2half(0);
+    for (unsigned i=0; i<tokens*128; ++i) {
+        key[i]=gate[i]=0;
+        value[i]=float(2*(i/128+1));
+    }
+    for (unsigned i = 0; i < k*n/8; ++i) codes[i] = 0x76543210U;
+    for (unsigned i = 0; i < k*n/256; ++i) {
+        scales[i] = __float2half(i % 2 ? .5F : 1.F);
+        offsets[i] = __float2half(-.25F);
+    }
+    for (unsigned i = 0; i < k*n/16; ++i) blocks[i] = 0x38;
+    for (unsigned i = 0; i < k*tokens; ++i) x[i] = static_cast<float>(i / k + 1);
+#ifdef STRIX_PACKED_ROWS_SM120
+    // Distinct row scales exercise both halves of each MMA fragment.
+    auto* a=buffer<unsigned>(64*8);
+    auto* sa=buffer<unsigned>(64);
+    auto* b=buffer<unsigned>(tokens*8);
+    auto* sb=buffer<unsigned>(tokens);
+    auto* mma=buffer<float>(64*(tokens+1));
+    for (unsigned i=0; i<64; ++i) {
+        sa[i]=(i%2?0x38383838U:0x30303030U);
+        for (unsigned j=0; j<8; ++j) a[i*8+j]=(i%16<8?0x22222222U:0x44444444U);
+    }
+    for (unsigned i=0; i<tokens; ++i) {
+        sb[i]=i%2?0x30303030U:0x38383838U;
+        for (unsigned j=0; j<8; ++j) b[i*8+j]=i<8?0x22222222U:0x44444444U;
+    }
+#endif
+    GPU(Stream_t) stream{};
+    GPU(Graph_t) graph{};
+    GPU(GraphExec_t) exec{};
+    check(GPU(StreamCreate)(&stream));
+    check(GPU(StreamBeginCapture)(stream,GPU(StreamCaptureModeGlobal)));
+    strix::weight::packed_four_project<false><<<dim3(2,tokens),128,0,stream>>>(
+        codes,scales,offsets,1,x,y,k);
+    strix::weight::packed_four_project<true><<<dim3(2,tokens),128,0,stream>>>(
+        codes,blocks,nullptr,.5F,x,y+n*tokens,k);
+    strix::weight::packed_four_tile<false,4><<<dim3(2,tokens/4),128,0,stream>>>(
+        reinterpret_cast<uint4*>(codes),scales,offsets,1,x,y+2*n*tokens,k,1);
+    strix::weight::packed_four_tile<true,1><<<dim3(2,tokens),128,0,stream>>>(
+        reinterpret_cast<uint4*>(codes),blocks,nullptr,.5F,x,y+3*n*tokens,k,1);
+    namespace op=strix::exec::dense_step;
+    op::store_heads<<<dim3(2,tokens),64,0,stream>>>(query,key,value,cache,pos,20,1,1,500000,false);
+    op::causal_gate<<<dim3(1,tokens),32,0,stream>>>(query,gate,cache,pos,20,4,1,1);
+    op::capped_argmax<<<tokens,256,0,stream>>>(query,128,.19611614F,20,winner);
+#ifdef STRIX_PACKED_ROWS_SM120
+    strix::cuda::core::nvfp4::sm120::packed_rows<<<dim3(1,2),128,0,stream>>>(a,sa,b,sb,mma,64,tokens,.25F);
+    strix::cuda::core::nvfp4::sm120::packed_rows<<<1,128,0,stream>>>(a,sa,b,sb,mma+64*tokens,64,1,.25F);
+#endif
+    check(GPU(StreamEndCapture)(stream,&graph));
+    check(GPU(GraphInstantiate)(&exec,graph,nullptr,nullptr,0));
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        // Replay after keeping only the first two rows, across wrap.
+        *pos=18+pass*2;
+        for (unsigned i=0; i<tokens*128; ++i) query[i]=0;
+        x[0] = 1 + static_cast<float>(pass);
+        check(GPU(GraphLaunch)(exec,stream));
+        check(GPU(StreamSynchronize)(stream));
+        if (query[0]!=(pass?1.F:.25F) || query[15*128]!=14.5F || winner[0]!=0)
+            throw std::runtime_error("GQA rollback or argmax mismatch");
+        for (unsigned i = 0; i < n*tokens; ++i) {
+            for (unsigned part=0; part<2; ++part) {
+                auto j=i+part*n*tokens;
+                if (y[j+2*n*tokens]!=strix::weight::scalar_float::bf16_round(y[j]))
+                    throw std::runtime_error("tiled projection mismatch");
+            }
+            const float m = static_cast<float>(i/n + 1);
+            const float correction = i < n ? .25F * static_cast<float>(pass) : 0;
+            if (y[i] != k * 3.25F * .75F * m - correction ||
+                y[n*tokens+i] != k * 18.F / 16.F * m)
+                throw std::runtime_error("packed projection mismatch");
+        }
+    }
+#ifdef STRIX_PACKED_ROWS_SM120
+    for (unsigned r=0; r<=tokens; ++r)
+        for (unsigned i=0; i<64; ++i) {
+            unsigned row=r%tokens;
+            float expected=16.F*(i%2?1.F:.5F)*(i%16<8?1.F:2.F)*(row%2?.5F:1.F)*(row<8?1.F:2.F);
+            if (mma[64*r+i]!=expected) throw std::runtime_error("native FP4 projection mismatch");
+        }
+    for (void* p : std::initializer_list<void*>{a,sa,b,sb,mma}) check(GPU(Free)(p));
+#endif
+    check(GPU(GraphExecDestroy)(exec));
+    check(GPU(GraphDestroy)(graph));
+    check(GPU(StreamDestroy)(stream));
+    for (void* p : std::initializer_list<void*>{codes,scales,offsets,blocks,x,y,pos,cache,query,key,value,gate,winner}) check(GPU(Free)(p));
+    return 0;
+} catch (const std::exception& e) {
+    std::fprintf(stderr,"%s\n",e.what());
+    return 1;
+}

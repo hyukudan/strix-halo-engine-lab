@@ -1,3 +1,4 @@
+#include "strix/serve/tool_parameter.hpp"
 #include "strix/serve/chat_template.hpp"
 
 #include <cstdint>
@@ -221,6 +222,11 @@ Json typed_value(const std::string& text, const Json* schema) {
 }
 }  // namespace
 
+Json tool_parameter(const Json& tools, const std::string& function,
+                    const std::string& key, const std::string& value) {
+    return typed_value(value, parameter_schema(tools, function, key));
+}
+
 AssistantOutput parse_assistant_output(const std::string& text, bool thinking, const Json& tools) {
     AssistantOutput out;
     out.tool_calls = Json::array();  // also when the reply ends inside the thinking block
@@ -255,7 +261,7 @@ AssistantOutput parse_assistant_output(const std::string& text, bool thinking, c
             const auto next = value_end == std::string::npos ? block.size() : value_end;
             auto value = block.substr(value_begin, next - value_begin);
             if (!value.empty() && value.back() == '\n') value.pop_back();
-            arguments.set(key, typed_value(value, parameter_schema(tools, name, key)));
+            arguments.set(key, tool_parameter(tools, name, key, value));
             p = value_end == std::string::npos ? block.size() : value_end + 12U;
         }
         Json call = Json::object();

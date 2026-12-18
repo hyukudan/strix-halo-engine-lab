@@ -154,3 +154,12 @@ description = "models/nemochonk_flash_422b.toml"
 family = "nemochonk"
 defaults = ["models/nemochonk_flash_422b.toml"]
 apps = ["tests/nemochonk_config_tests.cpp"]
+
+[models.muse_glimmer_15_30b]
+name = "muse-glimmer-1.5-30b"
+description = "models/muse-glimmer-1.5-30b.toml"
+family = "muse_glimmer"
+select = "exact"
+defaults = ["models/muse-glimmer-1.5-30b.toml"]
+apps = ["src/models/muse_glimmer/serve.cpp"]
+adapter = ["src/models/muse_glimmer/plan.cpp", "src/models/muse_glimmer/checkpoint.cpp", "src/models/muse_glimmer/reference.cu"]
