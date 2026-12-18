@@ -4,6 +4,9 @@
 #include "strix/moe/planar_experts.hpp"
 #include <iostream>
 #include <random>
+#ifdef STRIX_ROW_TIERSTREAM
+#include "nemochonk/tiers.hpp"
+#endif
 using namespace strix;
 using namespace strix::exec::gpu_rows;
 Vec sample(unsigned n) {
@@ -173,7 +176,86 @@ void mtp_test() {
     if (verify(draft, target, draft[0]).accepted)
         throw std::runtime_error("stop");
 }
+#ifdef STRIX_ROW_TIERSTREAM
+void tier_test(const std::string &path) {
+    namespace nc = strix::nemochonk;
+    constexpr size_t bytes = nc::recipe::unit_bytes;
+    constexpr auto gib = nc::recipe::GiB;
+    Vec logits(512), bias(512), z = sample(1536);
+    for (unsigned j = 0; j < 10; ++j)
+        logits[511 - 55 * j] = 2.f + j / 8.f;
+    std::ifstream file(path + ".bin", std::ios::binary);
+    file.exceptions(std::ios::failbit | std::ios::badbit);
+    std::vector<Byte> data(bytes);
+    auto fetch = [&](unsigned id) -> std::span<const Byte> {
+        file.seekg(id * bytes);
+        file.read(reinterpret_cast<char *>(data.data()), bytes);
+        return data;
+    };
+    auto ref = mixture(logits, bias, 10, 3.16f, z, 7168, 16, Layout::planar, fetch);
+    // Independent Phase 3 CPU matrix decoder. The ten positive logits
+    // outrank all other experts and are strictly increasing in j.
+    Vec cpu(z.size());
+    double sum = 0;
+    for (unsigned j = 0; j < 10; ++j)
+        sum += 1 / (1 + std::exp(-double(logits[511 - 55 * j])));
+    for (int j = 9; j >= 0; --j) {
+        auto id = 511 - 55 * j;
+        auto expert = moe::latent::planar_experts({5632, 1536, 7168, 1, 1, 3.16f, 1e-5f, 16}, fetch(id))[0];
+        auto h = expert.w1.apply(z, 7168);
+        for (auto &v : h) {
+            v = 16 * std::tanh(std::max(v, 0.f) / 16);
+            v *= v;
+        }
+        auto y = expert.w2.apply(h, 1536);
+        for (unsigned i = 0; i < cpu.size(); ++i)
+            cpu[i] += float(3.16 / sum / (1 + std::exp(-double(logits[id]))) * y[i]);
+    }
+    if (std::none_of(ref.begin(), ref.end(), [](float x) { return x != 0; }))
+        throw std::runtime_error("empty reference");
+    float error = 0;
+    for (unsigned i = 0; i < cpu.size(); ++i)
+        error = std::max(error, std::abs(cpu[i] - ref[i]));
+    std::cout << "CPU max absolute error " << error << "\n";
+    if (!(error < 1e-6f))
+        throw std::runtime_error("CPU oracle mismatch");
+    TierOptions opts;
+    opts.pinned = 2 * gib;
+    opts.save = path + ".seed";
+    for (int pass = 0; pass < 2; ++pass) {
+        std::vector<std::unique_ptr<GatedBank>> banks;
+        banks.push_back(nc::open_bank(path, opts, 1, 3 * gib, 3 * gib));
+        auto actual = mixture(logits, bias, 10, 3.16f, z, 7168, 16, Layout::planar,
+                              GatedRow{banks, 0, Buffer<Byte>(bytes)});
+        if (actual != ref || banks.front()->finish() != 0)
+            throw std::runtime_error("DG parity or expert D2H");
+        opts.seed = opts.save;
+    }
+#ifdef __HIPCC__
+    std::vector<std::unique_ptr<GatedBank>> pair;
+    for (unsigned rank = 0; rank < 2; ++rank)
+        pair.push_back(nc::open_bank(path + std::to_string(rank), {}, 1, 3 * gib, 3 * gib, rank, 2));
+    auto combined = mixture(logits, bias, 10, 3.16f, z, 7168, 16, Layout::planar,
+                            GatedRow{pair, 0, Buffer<Byte>(bytes)});
+    if (combined != ref || pair[0]->finish() || pair[1]->finish())
+        throw std::runtime_error("EP2 parity or expert D2H");
+    std::cout << "EP2 local ranks match\n";
+#endif
+    std::cout << "512 experts, cold and seeded parity, expert D2H 0 B\n";
+}
+#endif
 int main(int argc, char **argv) {
+#ifdef STRIX_ROW_TIERSTREAM
+    if (argc == 3 && std::string(argv[1]) == "tiers") {
+        try {
+            tier_test(argv[2]);
+            return 0;
+        } catch (const std::exception &e) {
+            std::cerr << e.what() << "\n";
+            return 1;
+        }
+    }
+#endif
     if (argc != 2)
         return 2;
     std::string mode = argv[1];
