@@ -72,7 +72,7 @@ bool unpack(View record, View expected, std::size_t n, PrefixSnapshot& output) {
         for (unsigned i = 0; i < 8; ++i) length |= std::uint64_t{body[i]} << (8 * i);
         body = body.subspan(8);
         if (length > body.size()) return false;
-        section->assign(body.begin(), body.begin() + length);
+        section->assign(body.begin(), body.begin() + static_cast<std::ptrdiff_t>(length));
         body = body.subspan(length);
     }
     if (!body.empty() || tmp.kv.empty()) return false;
@@ -94,7 +94,7 @@ void publish(const fs::path& path, View b) {
     temp += "." + std::to_string(random()) + "." + std::to_string(random()) + ".tmp";
     std::ofstream out(temp, std::ios::binary);
     if (!out) return;
-    out.write(reinterpret_cast<const char*>(b.data()), b.size());
+    out.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
     out.close();
     if (out) fs::rename(temp, path, ec);
     if (!out || ec) fs::remove(temp, ec);
