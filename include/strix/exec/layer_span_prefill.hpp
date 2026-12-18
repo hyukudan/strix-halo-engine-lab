@@ -126,6 +126,14 @@ struct SpanPolicy {
         return policy;
     }
 
+    // Before routes exist, use a full hold only for wide spans averaging
+    // at least one bank of visits per expert. Keep manifest updates on
+    // the measured-union path. A skewed span can only cause extra reads.
+    bool stage_full_layer(unsigned rows, unsigned k, unsigned experts) const {
+        return dense_coverage > 0 && warm_manifest.empty() && bank_width && experts &&
+               std::uint64_t{rows} * k >= std::uint64_t{experts} * bank_width;
+    }
+
     unsigned capacity(unsigned limit, unsigned world) const {
         if (!planner.device.budget)
             return limit;
@@ -156,6 +164,23 @@ struct LayerSpanPrefill {
             return std::span<const Visit>(visits).subspan(offsets.at(e), offsets.at(e + 1U) - offsets.at(e));
         }
     };
+    // A sequential sweep must not evict the next layers to fill the
+    // current one. Keep the resident prefix in round-robin layer order,
+    // leaving room for two complete holds even if they have no hits.
+    template <class Resident>
+    static auto sweep_keeps(unsigned layers, unsigned experts, std::size_t slots, Resident resident) {
+        std::vector<std::vector<std::int32_t>> keep(layers);
+        if (!layers || slots / 2 < experts) return keep;
+        slots -= 2ULL * experts;
+        for (unsigned e = 0; e < experts && slots; ++e)
+            for (unsigned l = 0; l < layers && slots; ++l)
+                if (resident(l, e)) {
+                    keep[l].push_back(static_cast<std::int32_t>(e));
+                    --slots;
+                }
+        return keep;
+    }
+
     template <class Body> static void tiles(unsigned from, unsigned end, unsigned width, Body &&body) {
         if (!width)
             throw std::invalid_argument("zero tile");

@@ -67,6 +67,20 @@ void sizing() {
 }
 
 void routing() {
+    const auto mapped = [](unsigned l, unsigned e) { return l != e; };
+    const auto kept = LayerSpanPrefill::sweep_keeps(3, 3, 9, mapped);
+    check(kept[0] == std::vector<std::int32_t>{1});
+    check(kept[1] == std::vector<std::int32_t>{0});
+    check(kept[2] == std::vector<std::int32_t>{0});
+    check(LayerSpanPrefill::sweep_keeps(3, 3, 5, mapped)[1].empty());
+    check(LayerSpanPrefill::sweep_keeps(3, 3, 6, mapped)[1].empty());
+    auto wide = SpanPolicy::native_file();
+    check(!wide.stage_full_layer(2047, 6, 384));
+    check(wide.stage_full_layer(2048, 6, 384));
+    check(wide.stage_full_layer(8192, 6, 384));
+    check(!wide.stage_full_layer(8192, 6, 0));
+    wide.warm_manifest = "ranked";
+    check(!wide.stage_full_layer(8192, 6, 384));
     std::vector<unsigned> ids;
     std::vector<float> weights;
     unsigned pieces = 0;
