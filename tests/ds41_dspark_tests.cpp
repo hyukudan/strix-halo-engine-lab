@@ -477,15 +477,18 @@ void test_driver() {
             std::uint32_t step(std::uint32_t id) override { return id % 4 + 1; }
             void main_hidden(std::span<float> row) const override { std::fill(row.begin(), row.end(), 0.F); }
         } repeat;
-        struct NeverLaunch final : Drafter {
+        struct CountingDraft final : Drafter {
+            unsigned calls = 0;
             void append(std::span<const float>, std::uint32_t) override {}
-            Draft draft(std::uint32_t) override { throw std::logic_error("verbatim window launched neural draft"); }
-        } never;
+            Draft draft(std::uint32_t) override { ++calls; return {}; }
+        } model;
         WindowPolicy policy;
         policy.hybrid_proposer = true;
         const std::vector<std::uint32_t> seed{1,2,3,4,1,2,3,4,1,2,3,4};
-        const auto generated = generate_speculative(repeat, never, seed, 65, policy);
-        expect(generated == generate_greedy(repeat, seed, 65), "retrieval-only windows equal greedy");
+        SpeculativeStats stats;
+        const auto generated = generate_speculative(repeat, model, seed, 65, policy, &stats);
+        expect(model.calls == stats.windows && stats.accepted > 40, "priced retrieval beats incorrect neural drafts");
+        expect(generated == generate_greedy(repeat, seed, 65), "hybrid windows equal greedy");
     }
     for (const char* window : {"fixed:0", "fixed:1", "fixed:3", "fixed:5", "auto", "survival", "controller", "hybrid"}) {
         WindowPolicy policy;

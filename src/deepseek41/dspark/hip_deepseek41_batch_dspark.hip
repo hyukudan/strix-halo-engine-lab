@@ -589,8 +589,8 @@ const PlannedStep& BatchSpeculator::plan(std::span<BatchSequence* const> seqs, s
             const auto share = budget / nd + (k < budget % nd ? 1U : 0U);
             limit[k] = std::min(limit[k], share);
             auto& h = lookup_slots_[slots[k]].hybrid;
-            if (h && !h->begin(allow_drafts_ ? limit[k] - 1U : 0U)) limit1[k] = 1U;
-            else limit1[k] = limit[k];
+            if (h) h->prepare(allow_drafts_ ? limit[k] - 1U : 0U);
+            limit1[k] = limit[k];
         }
     } else if (lookup_on_ && !arbiter_on_ && nd != 0U) {
         const auto t_lookup = clock_type::now();
@@ -903,7 +903,18 @@ const PlannedStep& BatchSpeculator::plan(std::span<BatchSequence* const> seqs, s
             auto& h = lookup_slots_[slots[k]].hybrid;
             if (!h) continue;
             const auto i = dec[k];
-            const auto out = h->finish(std::span(drafts[k].tokens).subspan(1, rows[k] - 1U));
+            spec::HybridArbiter::Prices prices;
+            double survival = 1.;
+            for (unsigned j = 0; j + 1 < rows[k]; ++j) {
+                survival *= controller_.probability(j, drafts[k].confidence[j]);
+                prices.neural_tokens += survival;
+            }
+            auto plan = rows;
+            for (unsigned j = 0; j < prices.seconds.size() && j < limit[k]; ++j) {
+                plan[k] = j + 1;
+                prices.seconds[j] = controller_.step_cost(plan, ndraft);
+            }
+            const auto out = h->select(std::span(drafts[k].tokens).subspan(1, rows[k] - 1U), prices);
             rows[k] = 1U + static_cast<unsigned>(out.size());
             if (!out.empty() && !h->neural_count()) {
                 lookup_[i] = drafted_[i] = true;

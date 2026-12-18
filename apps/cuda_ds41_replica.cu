@@ -97,14 +97,15 @@
 //   --controller-save FILE      the controller's survival table after every speculative phase / chat
 //   --controller-costs C1,..,C6[,D]  with the prior: seeded window costs in ms (verify[R] = window cycle minus the draft
 //                               step, R = 1..6; D = draft step), no initial sweep, exploration every
-//                               --controller-explore N decisions (default 0 = never), costs frozen unless
-//                               --controller-learn (EWMA as today). Applied wherever the prior is applied.
+//                               --controller-explore N decisions (default 0 = never). --controller-learn defaults
+//                               on for native three-tier plans. --no-controller-learn freezes cost updates.
 //   --controller-prior-alt      with --controller-prior and --controller-scope chat: the prior only in occurrences 1, 2
 //                               (mod 4) of each schats phase (A B B A in one process: cold, warm, warm, cold)
 //   --probe-phase NAME[,NAME]   probe windows (as --window probe) only in those phases (e.g. spec0 for the state digest,
 //                               schats0b0 for the record), the other phases as --window says
 // The trace covers probe, fixed-window and compared (spec) phases only, never a timed controller arm; the survival table
 // is saved after the phase's last window is credited (outside every timed cycle).
+#include "strix/ds41_landing.hpp"
 #include "strix/device/cuda_enumerator.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/ds41_replica_census.hpp"
@@ -192,7 +193,7 @@ using namespace strix::ds41::cuda;
 #define PERSIST_RUNTIME_VARS \
     qual_dump, state_file, ref_file, phases_arg, chats_arg, seqs_file, image_file, json_out, timeline_out, steps, chat_prompt, chat_steps, verify_n, warm, \
         chat_logits, pressure_free, pressure_recent, pf_layer, pf_token, window_arg, controller_scope, controller_prior, \
-        controller_save, controller_prior_alt, controller_costs, controller_explore, controller_learn, probe_phase, draft_vocab, \
+        controller_save, controller_prior_alt, controller_costs, controller_explore, controller_learn, learn_given, probe_phase, draft_vocab, \
         draft_trace, winpf_knobs, wb_alt, reset_cache, req_env, qual, wb_defer, flush_ready, controller_costs_given, evict, census
 
 namespace {
@@ -218,7 +219,7 @@ struct OnflyPromptScope {
     std::fprintf(stderr, "  --weight-dirs LIST (; separated; empty disables) --drive-readers N (4) --weight-verify cached|always (cached)\n  Environment when absent: STRIX_WEIGHT_DIRS, STRIX_WEIGHT_VERIFY\n");
     std::fprintf(stderr, "  tiers: --vram-expert-gib G|auto (= --arena-gib) --ram-expert-gib G|auto (auto) --ram-inclusive-gib G|auto|0 (default 0, exclusive)\n"
                          "         --screened-lm-head|--no-screened-lm-head (off, greedy token-only windows of 1-8 rows)\n"
-                         "         --ooo-subset|--no-ooo-subset (native, default off) --layer-span-prefill|--no-layer-span-prefill (native file tier) --hybrid-proposer|--no-hybrid-proposer --dspark-incremental-stop --no-suffix-truncate --file-tier|--no-file-tier (on; STRIX_DS41_FILE_TIER=0) --disk-prefetch|--no-disk-prefetch (native three-tier chat defaults to --predict K, 0 disables) --disk-landings N (32, 0 disables file lookahead) --winpf|--no-winpf --disk-staging N (native 32, otherwise 8) --disk-queue N (4; STRIX_DS41_DISK_QUEUE; 0 = library default, 1 = one read at a time)\n"
+                         "         --ooo-subset|--no-ooo-subset (native, default off) --layer-span-prefill|--no-layer-span-prefill (native file tier) --hybrid-proposer|--no-hybrid-proposer --controller-learn|--no-controller-learn --dspark-incremental-stop --no-suffix-truncate --file-tier|--no-file-tier (on; STRIX_DS41_FILE_TIER=0) --disk-prefetch|--no-disk-prefetch (native three-tier chat defaults to --predict K, 0 disables) --disk-landings N (32, 0 disables file lookahead) --winpf|--no-winpf --disk-staging N (native 32, otherwise 8) --disk-queue N (4; STRIX_DS41_DISK_QUEUE; 0 = library default, 1 = one read at a time)\n"
                          "  whole-device budgets: --vram-total-gib N|none --ram-total-gib M|none (STRIX_DS41_VRAM_TOTAL_GIB / STRIX_DS41_RAM_TOTAL_GIB;\n"
                          "         default none = today) --vram-margin-gib G (1.5) --ram-margin-gib G (1) --budget-receipt --budget-sample-ms N (100; 0 = stages only)\n");
     std::exit(2);
@@ -465,7 +466,7 @@ int main(int argc, char** argv) {
     bool controller_prior_alt = false;
     std::string controller_costs = "14.8,18.7,26.6,28.9,33.2,37.3,1.6";  // seeded costs (ms), adopted default; "none" = unseeded
     std::uint32_t controller_explore = 0;
-    bool controller_learn = false;
+    bool controller_learn = false, learn_given = false;
     int draft_device = -1;
     std::uint32_t max_rows = 6;
     std::uint32_t attn_warps = 0;  // 0: the attention default (--attn1 / --attn-h1 / replica default)
@@ -774,7 +775,10 @@ int main(int argc, char** argv) {
         else if (a == "--controller-prior-alt") controller_prior_alt = true;
         else if (a == "--controller-costs") { controller_costs = next(); controller_costs_given = true; }
         else if (a == "--controller-explore") controller_explore = u32();
-        else if (a == "--controller-learn") controller_learn = true;
+        else if (a == "--controller-learn" || a == "--no-controller-learn") {
+            learn_given = true;
+            controller_learn = a == "--controller-learn";
+        }
         else if (a == "--probe-phase") probe_phase = next();
         else if (a == "--max-rows") max_rows = u32();
         else if (a == "--stream-hashes") o.stream_hashes = true;  // eager steps: FNV of the last row's stream after each layer (csmoke)
@@ -948,6 +952,14 @@ int main(int argc, char** argv) {
         predict = 0;
     }
     const bool native_file = native && file_tier && !baseline_arena;
+    // Post-prefill priors in milliseconds. Explicit costs and cold starts win.
+    const auto initial_costs = [&](bool disk) -> std::string {
+        if (!disk || controller_costs_given || controller_costs.empty() || controller_costs == "none")
+            return controller_costs;
+        return strix::ds41::read_location_count(o.weight_read.weight_dirs) > 1
+            ? "37.8,58.3,82.7,101.6,122.4,143.1,1.6"
+            : "86.8,142.5,202.3,256.4,312.6,368.5,1.6";
+    };
     const bool bounded_share = native_file && !clean_evict && inclusive_given && ram_inclusive_gib < 0.0;
     if (native_file) {
         // The next router supplies predictions even without a window prior.
@@ -1303,7 +1315,7 @@ int main(int argc, char** argv) {
             for (const auto& row : t.hits) for (auto v : row) ps << v << ',';
             prior = ps.str();
         }
-        str("controller_prior", prior); str("controller_costs", controller_costs);
+        str("controller_prior", prior); str("controller_costs", initial_costs(native_file));
         const auto keep = resolve_keep([](const std::string&) {});
         std::ostringstream kj;
         kj << '[';
@@ -1314,7 +1326,7 @@ int main(int argc, char** argv) {
         }
         kj << ']';
         field("draft_keep_ids", kj.str());
-        field("controller_explore", controller_explore); field("controller_learn", controller_learn);
+        field("controller_explore", controller_explore); field("controller_learn", learn_given ? controller_learn : native_file);
         field("controller_prior_alt", controller_prior_alt); str("controller_save", controller_save);
         field("spares", spares); field("host_spares", host_spares); field("predict", predict);
         field("decode_graphs", !stream_pairs && !no_decode_graphs && !o.stream_hashes);
@@ -3009,10 +3021,13 @@ int main(int argc, char** argv) {
                 emit("{\"event\":\"controller_prior\",\"cap\":" + std::to_string(cap) + "}");
             }
             seed_costs.reset();
+            const bool native_disk = native && tplan.three_tier;
+            if (!learn_given) controller_learn = native_disk;
             // the default costs belong to the default warm start: a cold request (--controller-prior none) drops them
             if (!controller_costs.empty() && controller_costs != "none" && (prior_table || controller_costs_given)) {
                 if (!prior_table) usage("--controller-costs needs --controller-prior");
-                const auto v = split(controller_costs, ',');
+                const auto resolved_costs = initial_costs(native_disk);
+                const auto v = split(resolved_costs, ',');
                 if (v.size() != 6U && v.size() != 7U) usage("--controller-costs C1,..,C6[,D] (ms)");
                 strix::ds41::dspark::WindowController::Costs c{};
                 for (std::uint32_t r = 1; r <= 6U; ++r) {
@@ -3094,6 +3109,8 @@ int main(int argc, char** argv) {
             strix::spec::MarginalMissCutter cutter;
             strix::spec::IncrementalStop stop;
             stop.enabled = incremental_stop && tier->marginal_shadow();
+            std::vector<double> hits_by_layer(layers_arg);
+            const bool learn_costs = controller_learn || (!seeded && !learn_given);
             double wait_per_row_ms = 0;
             double prev_draft = 0, prev_verify = 0, prev_append = 0, prev_misses = 0, prev_fetched = 0, prev_pref = 0, prev_cov = 0, prev_lookups = 0;
             std::uint32_t prev_k = 0, prev_a = 0;
@@ -3103,9 +3120,9 @@ int main(int argc, char** argv) {
             std::size_t prev_census_id = std::size_t(-1);
             const auto credit = [&](double cycle) {
                 if (census && prev_census_id != std::size_t(-1)) census_records[prev_census_id].cycle_ms = cycle;  // the previous window's full cycle
-                if (cycle > 0 && prev_rows > 0 && prev_rows <= dspark_rows() && (!seeded || controller_learn)) {  // controller: verify[R] = the window's full cycle minus its draft step
-                    ewma(costs.verify[prev_rows], costs.samples[prev_rows], std::max(0.0, cycle - prev_draft) * 1e-3);
-                    controller.set_costs(costs);
+                if (cycle > 0 && prev_rows > 0 && prev_rows <= dspark_rows() && learn_costs) {  // controller: verify[R] = the window's full cycle minus its draft step
+                    controller.observe_verify(prev_rows, (cycle - prev_draft) * 1e-3);
+                    costs = controller.costs();
                 }
                 if (!prev_counted) return;
                 ++tot.windows;
@@ -3138,11 +3155,11 @@ int main(int argc, char** argv) {
                 for (const auto& n : probe_names)
                     if (!n.empty() && (phase == n || phase.rfind(n + "#", 0) == 0)) probe_here = true;
                 const bool active = hybrid && !probe_here;
-                const bool launch = !active || hybrid->begin(std::min(max_rows, remaining) - 1U);
+                if (active) hybrid->prepare(std::min(max_rows, remaining) - 1U);
                 const auto head_rows = stop.enabled && !fixed_drafts && !probe_here
                     ? controller.incremental_limit(stop, std::min(max_rows, remaining) - 1U)
                     : strix::ds41::dspark::block_size;
-                const bool want = launch && head_rows && drafter && (fixed_drafts || probe_here || controller.draft_next());
+                const bool want = head_rows && drafter && (fixed_drafts || probe_here || controller.draft_next());
                 const auto choice = arms && !fixed_drafts && !probe_here
                     ? arms->choose(1U, pos, std::min(max_rows, remaining), want, strix::ds41::dspark::block_size)
                     : strix::spec::CohortDraftArms::Choice{};
@@ -3157,14 +3174,14 @@ int main(int argc, char** argv) {
                     k = probe_here ? 0U : fixed_drafts ? fixed_drafts : controller.choose(d, head_rows);
                     k = std::min({k, max_rows - 1U, remaining - 1U, head_rows});
                 }
-                if (active && drafted) k = controller.hybrid_depth(d, k);
                 const auto proposed = k;
                 if (drafted && native && tplan.three_tier && suffix_truncate && !baseline_arena)
                     k = controller.safe_drafts(d, k, prev_verify * 1e-3, wait_per_row_ms * 1e-3);
-                const auto neural = k;
                 std::vector<std::uint32_t> rows{next};
+                const auto suffix_dropped = proposed - k;
                 const auto prefix = std::span<const std::uint32_t>(d.tokens).subspan(1, k);
-                const auto candidates = active ? hybrid->finish(prefix) : prefix;
+                const auto candidates = active ? hybrid->select(prefix, controller.hybrid_prices(d, k)) : prefix;
+                const auto neural = active ? hybrid->neural_count() : k;
                 rows.insert(rows.end(), candidates.begin(), candidates.end());
                 k = static_cast<unsigned>(candidates.size());
                 if (choice.source == strix::spec::Source::lookup) {
@@ -3266,10 +3283,10 @@ int main(int argc, char** argv) {
                 // costs: draft = every draft step run (also when it chose no draft); verify[R] = the window's full cycle (start
                 // to the next start: target, commit, append, vocabulary, controller, JSON) minus its draft step, set when the
                 // next window starts (credit); extra = 0, so the no-draft alternative carries the same per-window work
-                if (drafted && (!seeded || controller_learn)) ewma(costs.draft, draft_samples, draft_ms * 1e-3);
+                if (drafted && learn_costs) ewma(costs.draft, draft_samples, draft_ms * 1e-3);
                 costs.extra = 0.0F;
                 controller.set_costs(costs);
-                os << ",\"suffix_dropped\":" << (drafted ? proposed - neural : 0U);
+                os << ",\"suffix_dropped\":" << suffix_dropped;
                 os << ",\"cycle_prev_ms\":" << cycle << ",\"ms\":" << win_ms << ",\"draft_ms\":" << draft_ms << ",\"step_ms\":" << wt.step_ms << ",\"finish_ms\":" << wt.finish_ms
                    << ",\"boundary_ms\":" << wt.boundary_ms << ",\"append_ms\":" << append_ms << ",\"device_ms\":" << s.device_ms
                    << ",\"engram_wait_ms\":" << s.engram_wait_seconds * 1e3 << ",\"engram_wait_first_ms\":" << s.engram_wait_first_seconds * 1e3
@@ -3314,7 +3331,16 @@ int main(int argc, char** argv) {
                 prev_a = a;
                 prev_drafted = drafted;
                 prev_draft = draft_ms;
-                wait_per_row_ms = static_cast<double>(wt.st.disk_wait_ns) * 1e-6 / static_cast<double>(rows.size());
+                if (native && tplan.three_tier && wt.st.lookups) {
+                    // ExpertWindow only sums cold fractions. Uniform rates give
+                    // the same sum for equal top-k without per-layer timelines.
+                    const auto reads = wt.st.disk_reads + wt.st.landing_promoted;
+                    const double hit = std::max(0., 1. - static_cast<double>(reads) / wt.st.lookups);
+                    std::fill(hits_by_layer.begin(), hits_by_layer.end(), hit);
+                    controller.observe_native_io(hits_by_layer, wt.st.disk_read_bytes, wt.st.landing_promoted,
+                                                 wt.st.disk_wait_ns + wt.st.landing_wait_ns);
+                }
+                wait_per_row_ms = static_cast<double>(wt.st.disk_wait_ns + wt.st.landing_wait_ns) * 1e-6 / static_cast<double>(rows.size());
                 prev_verify = wt.step_ms + wt.finish_ms + wt.boundary_ms;
                 prev_append = append_ms;
                 prev_misses = wt.st.misses;
@@ -4672,13 +4698,14 @@ int main(int argc, char** argv) {
                                 if (propose) {
                                     const auto cap = std::min({c.fixed, c.steps-at-1, strix::ds41::dspark::block_size});
                                     strix::ds41::dspark::Draft d{};
-                                    if (!turn_hybrid || turn_hybrid->begin(cap)) {
+                                    if (turn_hybrid) turn_hybrid->prepare(cap);
+                                    {
                                         DeviceScope ds(ddev);
                                         d = drafter->draft(next);
                                         k = cap;
                                     }
                                     const auto prefix = std::span<const std::uint32_t>(d.tokens).subspan(1, k);
-                                    const auto copy = turn_hybrid ? turn_hybrid->finish(prefix) : prefix;
+                                    const auto copy = turn_hybrid ? turn_hybrid->select(prefix, controller.hybrid_prices(d, k)) : prefix;
                                     rows.insert(rows.end(), copy.begin(), copy.end());
                                     k = static_cast<unsigned>(copy.size());
                                 }

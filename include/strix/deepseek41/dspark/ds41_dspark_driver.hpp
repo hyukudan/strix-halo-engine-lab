@@ -22,6 +22,7 @@
 #include "strix/spec/chain_window.hpp"
 #include "strix/spec/marginal_miss_cutter.hpp"
 #include "strix/spec/expert_window.hpp"
+#include "strix/spec/hybrid_proposer.hpp"
 #include <string_view>
 
 #include <algorithm>
@@ -137,6 +138,10 @@ public:
     void set_expert_window(spec::ExpertWindow price) { expert_ = price; }
     void set_costs(const Costs& costs) { costs_ = costs; }
     [[nodiscard]] const Costs& costs() const noexcept { return costs_; }
+    void observe_verify(unsigned rows, double seconds);
+    [[nodiscard]] spec::HybridArbiter::Prices hybrid_prices(const Draft& draft, unsigned depth) const;
+    void observe_native_io(std::span<const double> hits, std::uint64_t bytes, std::uint64_t promoted,
+                           std::uint64_t wait_ns);
     void set_native_io(std::span<const double> hit_rates, double nvme_gbps);
     [[nodiscard]] unsigned incremental_limit(const spec::IncrementalStop&, unsigned limit) const;
     [[nodiscard]] bool draft_next();

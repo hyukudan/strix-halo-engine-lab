@@ -20,6 +20,63 @@ static void expect(Arbiter::Tokens tokens, Ids expected) {
 }
 
 int main() {
+    // All times include the same draft charge, in milliseconds here.
+    Arbiter::Prices prices{{27.7,39.7,55.7,66.1,78.5,90.7}, 1.668};
+    {
+        Arbiter h;
+        const Ids block{1,2,3,4,5,6,7,8};
+        h.commit(block);
+        h.commit(block);
+        for (unsigned i = 0; i < 12; ++i) {
+            h.prepare(5);
+            const auto proposal = h.select(Ids{99}, prices);
+            check(!h.neural_count() && proposal.size() == 5);
+            h.observe(5);
+            h.commit(proposal);
+            const unsigned bonus = (6 * i + 5) % 8 + 1;
+            h.commit({&bonus, 1});
+        }
+        h.prepare(5);
+        check(h.select(Ids{99}, prices).size() == 5);
+        h.observe(1); // partial rejection immediately yields to DSpark
+        h.prepare(5);
+        expect(h.select(Ids{99}, prices), {99});
+        check(h.neural_count() == 1);
+    }
+    {
+        // A 2328-token synthetic history with repeated punctuation-like
+        // four-grams and distinct continuations. Compare every verify charge.
+        Arbiter h;
+        std::vector<unsigned> prompt;
+        for (unsigned i = 0; i < 388; ++i)
+            prompt.insert(prompt.end(), {100+i, 500+i, 1, 2, 3, 4});
+        h.commit(prompt);
+        double baseline = 0, actual = 0;
+        for (unsigned i = 0; i < 64; ++i) {
+            h.prepare(5);
+            const auto proposal = h.select(Ids{900+i}, prices);
+            expect(proposal, {900+i});
+            check(h.neural_count() == 1);
+            baseline += prices.seconds[1];
+            actual += prices.seconds[proposal.size()];
+            h.observe(1);
+            h.commit(Ids{900+i, 1, 2, 3, 4});
+        }
+        check(actual == baseline);
+    }
+    {
+        Arbiter h;
+        h.commit(std::vector<unsigned>(20, 7));
+        h.prepare(5);
+        auto expensive = prices;
+        expensive.seconds.fill(1000.);
+        expensive.seconds[0] = 10.;
+        expensive.seconds[1] = 15.;
+        expect(h.select(Ids{9}, expensive), {7});
+        h.prepare(5);
+        expensive.neural_tokens = 1.99;
+        expect(h.select(Ids{9}, expensive), {9});
+    }
     {
         using Cut = strix::spec::MarginalMissCutter;
         Cut::Shadow s{};

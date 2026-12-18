@@ -1,3 +1,4 @@
+#include "strix/ds41_landing.hpp"
 #include "strix/tier/runtime_tier_plan.hpp"
 #include "../../core/gather_indices.cuh"
 #include "strix/cuda/ds41_tier_site.hpp"
@@ -825,6 +826,9 @@ struct TierSite::Impl {
             // budget falls back to demand reads, never speculative arena slots.
 #ifdef SS_DG_LANDING
             so.dg_landing_blocks = !subsets && o.disk_prefetch ? o.disk_landings : 0U;
+            if (so.dg_landing_blocks)
+                so.dg_landing_max_queued = ::strix::ds41::landing_readers(
+                    ::strix::ds41::read_location_count(o.weight_read.weight_dirs));
             so.dg_disk_prefetch = so.dg_landing_blocks ? 1U : 0U;
 #ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
             // Grouped/permuted sites only expose a logical L+1 router.
@@ -1589,6 +1593,8 @@ std::vector<TierLayer> TierSite::collect() {
             m.last.disk_reads += t.disk_reads;
             m.last.disk_read_bytes += t.disk_read_bytes;
             m.last.disk_wait_ns += t.disk_wait_ns;
+            m.last.landing_promoted += t.landing_promoted;
+            m.last.landing_wait_ns += t.landing_wait_ns;
             m.last.disk_stage_waits += t.disk_stage_waits;
             m.last.disk_drops += t.disk_drops;
             m.last.disk_carried += t.disk_carried;
@@ -1652,6 +1658,10 @@ std::vector<TierLayer> TierSite::collect() {
 #endif
 #ifdef SS_DG_DISK_QUEUE
     t.disk_wait_ns = now.disk_wait_ns - m.before.disk_wait_ns;
+#endif
+#ifdef SS_DG_LANDING
+    t.landing_promoted = now.landing_promoted - m.before.landing_promoted;
+    t.landing_wait_ns = now.landing_wait_ns - m.before.landing_wait_ns;
 #endif
 #ifdef SS_DG_DISK_RECEIPTS
     t.disk_carried = now.disk_carried - m.before.disk_carried;

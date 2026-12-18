@@ -81,6 +81,7 @@ void HybridArbiter::rescue() {
 }
 
 bool HybridArbiter::begin(unsigned limit) {
+    priced_ = false;
     limit_ = std::min(limit, 7U);
     neural_ = size_ = 0;
     launch_ = false;
@@ -110,7 +111,67 @@ HybridArbiter::Tokens HybridArbiter::finish(Tokens neural) {
     return Tokens(output_).first(size_);
 }
 
+void HybridArbiter::prepare(unsigned limit) {
+    priced_ = true;
+    limit_ = std::min(limit, 7U);
+    size_ = neural_ = available_ = 0;
+    if (!limit_) return;
+    if (pause_) {
+        --pause_;
+        return;
+    }
+    const auto m = find(4);
+    if (!m.length) return;
+    bucket_ = m.length - 4;
+    append(m, limit_);
+    candidate_ = output_;
+    available_ = size_;
+    size_ = 0;
+}
+
+HybridArbiter::Tokens HybridArbiter::select(Tokens neural, const Prices& prices) {
+    neural_ = size_ = std::min(limit_, static_cast<unsigned>(neural.size()));
+    std::copy_n(neural.begin(), neural_, output_.begin());
+    if (!available_ || !(prices.seconds[size_] > 0) || !(prices.seconds[0] > 0))
+        return Tokens(output_).first(size_);
+    double best = std::max(1. / prices.seconds[0], prices.neural_tokens / prices.seconds[size_]);
+    double tokens = 1., survival = 1.;
+    unsigned winner = 0;
+    for (unsigned j = 0; j < available_; ++j) {
+        const auto& e = evidence_[bucket_][j];
+        // Short matches need corroboration from verified neural prefixes.
+        const double prior = bucket_ == 4 ? .94 : .25 + .1 * bucket_;
+        survival *= (e.hits + 4 * prior) / (e.seen + 4);
+        tokens += survival;
+        const double cost = prices.seconds[j + 1];
+        if ((bucket_ == 4 || e.hits >= 3) && cost > 0 && tokens / cost > best) {
+            best = tokens / cost;
+            winner = j + 1;
+        }
+    }
+    if (winner) {
+        output_ = candidate_;
+        size_ = winner;
+        neural_ = 0;
+    }
+    return Tokens(output_).first(size_);
+}
+
 void HybridArbiter::observe(unsigned accepted) {
+    if (priced_) {
+        // A neural rejection reveals nothing about a different copy token.
+        for (unsigned j = 0; j < std::min(size_, available_); ++j) {
+            if (j >= accepted && output_[j] != candidate_[j]) break;
+            auto& e = evidence_[bucket_][j];
+            const bool hit = j < accepted && output_[j] == candidate_[j];
+            e.seen = .9 * e.seen + 1;
+            e.hits = .9 * e.hits + (hit ? 1 : 0);
+            if (!hit) break;
+        }
+        if (!neural_ && accepted * 5 < size_ * 2)
+            pause_ = 2 + 2 * (size_ - accepted);
+        return;
+    }
     if (!size_) return;
     if (!neural_) survival_ = .75 * survival_ + .25 * std::min(accepted, size_) / size_;
     if (accepted) rejects_ = 0;
