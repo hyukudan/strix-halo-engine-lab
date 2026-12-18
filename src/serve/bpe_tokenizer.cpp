@@ -334,14 +334,15 @@ bool field_is_unset(const Json& object, std::string_view name) {
     return !field || field->is_null();
 }
 
-bool plain_hf_byte_bpe_layout(const Json& root, const Json& model, const Json& pre, const Json& split, const Json& bytelevel) {
+bool plain_hf_byte_bpe_layout(const Json& root, const Json& model, const Json& pre, const Json& split, const Json& bytelevel,
+                               bool validated_prefix) {
     const auto* decoder = root.find("decoder");
     const auto* processor = root.find("post_processor");
     return field_is_string(pre, "type", "Sequence") && field_is_string(split, "type", "Split") &&
            field_is_string(split, "behavior", "Isolated") && field_is_bool(split, "invert", false) &&
            field_is_bool(bytelevel, "add_prefix_space", false) && field_is_bool(bytelevel, "use_regex", false) &&
            decoder && field_is_string(*decoder, "type", "ByteLevel") &&
-           (!processor || processor->is_null() || field_is_string(*processor, "type", "ByteLevel")) &&
+           (validated_prefix || !processor || processor->is_null() || field_is_string(*processor, "type", "ByteLevel")) &&
            field_is_unset(root, "truncation") && field_is_unset(root, "padding") &&
            field_is_unset(model, "dropout") && field_is_unset(model, "unk_token") &&
            field_is_unset(model, "continuing_subword_prefix") && field_is_unset(model, "end_of_word_suffix") &&
@@ -379,7 +380,7 @@ bool decimal_triplet_layout(const Json::Array& stages) {
 
 // encode() is the raw BPE API. A supported single-prefix template is validated
 // at load time, but protocol renderers own insertion of framing IDs.
-bool raw_prefix_template(const Json& root, const Json& vocab) {
+bool raw_prefix_template(const Json& root, const Json& vocab, bool allow_added = false) {
     const auto* processor = root.find("post_processor");
     if (!processor || processor->is_null()) return true;
     if (!field_is_string(*processor, "type", "TemplateProcessing")) return false;
@@ -392,6 +393,16 @@ bool raw_prefix_template(const Json& root, const Json& vocab) {
     const auto* ids = entry.find("ids");
     const auto* tokens = entry.find("tokens");
     const auto* vocab_id = vocab.find(prefix);
+    // A template can refer to a control token outside the base merge vocabulary.
+    const auto* added = root.find("added_tokens");
+    if (allow_added && !vocab_id && added && added->is_array()) {
+        for (const auto& token : added->as_array()) {
+            if (field_is_string(token, "content", prefix) && field_is_bool(token, "special", true)) {
+                if (vocab_id) return false;
+                vocab_id = token.find("id");
+            }
+        }
+    }
     if (!field_is_string(entry, "id", prefix) || !vocab_id || !ids || !ids->is_array() || ids->size() != 1U ||
         ids->as_array().front().as_int() != vocab_id->as_int() ||
         !tokens || !tokens->is_array() || tokens->size() != 1U || tokens->as_array().front().as_string() != prefix)
@@ -735,7 +746,9 @@ std::shared_ptr<const BpeTokenizer> BpeTokenizer::load_hf(const std::string& pat
     const auto& bytelevel = seq->as_array().back();
     const auto* pattern = split.find("pattern");
     const bool is_glm = pattern && field_is_string(*pattern, "Regex", glm_pattern);
-    const bool plain_layout = plain_hf_byte_bpe_layout(root, *model, *pre, split, bytelevel);
+    const bool checked_prefix = strict && pattern && field_is_string(*pattern, "Regex", o200k::kPattern) &&
+                                raw_prefix_template(root, *vocab, true);
+    const bool plain_layout = plain_hf_byte_bpe_layout(root, *model, *pre, split, bytelevel, checked_prefix);
     const bool is_o200k = pattern && field_is_string(*pattern, "Regex", o200k::kPattern) && plain_layout;
     const bool is_qwen = strict && pattern && field_is_string(*pattern, "Regex", qwen_pattern);
     const auto* decoder = root.find("decoder");
