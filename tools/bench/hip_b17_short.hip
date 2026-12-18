@@ -1,8 +1,9 @@
-// Link with hip_ds41_formats.hip and hip_ds41_formats_mall_q2_nt.hip
+// Link with hip_ds41_formats.hip, hip_ds41_routes_fast.hip and hip_ds41_formats_mall_q2_nt.hip
 // (-ffunction-sections -Wl,--gc-sections). Argument: two consecutive native w1/w2/w3 units.
 #include <hip/hip_runtime.h>
 #include "strix/moe/hip_b17_short.hpp"
 #include "strix/hip_ds41_formats.hpp"
+#include "../../src/moe_core/hip_e2m1.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <fstream>
@@ -27,9 +28,33 @@ struct Arena {
     ~Arena() { for (auto p : live) (void)hipFree(p); }
 };
 
+// Both projection paths share the unpacker. Check it independently for
+// every combination of four nibbles, including both signed zeros.
+__global__ void check_codes(unsigned* errors) {
+    constexpr int magnitude[]{0, 1, 2, 3, 4, 6, 8, 12};
+    const unsigned codes = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned input = 0, expected = 0;
+    for (unsigned j = 0; j < 4; ++j) {
+        const unsigned n = (codes >> (4 * j)) & 15U;
+        input |= n << (8 * j);
+        const int m = magnitude[n & 7U];
+        expected |= (static_cast<unsigned>((n & 8U) ? -m : m) & 255U) << (8 * j);
+    }
+    if (static_cast<unsigned>(strix::moe_core::e2m1_bytes(input)) != expected) atomicAdd(errors, 1U);
+}
+
 void run(unsigned rows, const char* bank, hipStream_t stream) {
     constexpr unsigned h = 5120, k = 2304, matrix = h * k / 32 * 17;
     Arena a;
+    if (rows == 1) {
+        auto* errors = a.upload<unsigned>({0});
+        check_codes<<<256, 256, 0, stream>>>(errors);
+        check(hipGetLastError());
+        check(hipStreamSynchronize(stream));
+        unsigned count{};
+        check(hipMemcpy(&count, errors, sizeof(count), hipMemcpyDeviceToHost));
+        if (count) throw std::runtime_error("packed E2M1 mismatch");
+    }
     auto* ids = a.upload<unsigned>({0, 1, 2, 3, 4, 5, 6, 7});
     RoutesView routes{ids, a.upload<unsigned>({0, rows}), ids, ids, 1, rows};
     std::vector<signed char> x(rows * h);

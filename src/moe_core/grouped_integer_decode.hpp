@@ -4,6 +4,7 @@
 #include <hip/hip_runtime.h>
 
 #include "grouped_policy.hpp"
+#include "hip_e2m1.hpp"
 
 namespace strix::moe_core {
 
@@ -45,14 +46,6 @@ static __device__ __forceinline__ unsigned sign_byte(unsigned index) {
 static __device__ __forceinline__ int apply_signs(unsigned magnitudes, unsigned mask) {
     return static_cast<int>((magnitudes ^ mask) + (mask & 0x01010101U));
 }
-static __device__ __forceinline__ int e2m1_bytes(unsigned nibbles) {
-    const unsigned index = nibbles & 0x07070707U, negative = ((nibbles >> 3U) & 0x01010101U) * 0xffU;
-    const unsigned positive_values = __builtin_amdgcn_perm(0x0c080604U, 0x03020100U, index);
-    const unsigned negative_values = __builtin_amdgcn_perm(0xf4f8fafcU, 0xfdfeff00U, index);
-    return static_cast<int>((positive_values & ~negative) | (negative_values & negative));
-}
-
-
 static __device__ __forceinline__ float magic_float(int bits) { return __int_as_float(bits) - 0x1.8p23F; }
 // Exact int32 dot of 32 values for every (row, output) of a 16 x 16 tile, as magic-offset bits.
 static __device__ __forceinline__ v8i group_dot(v4i a0, v4i b0, v4i a1, v4i b1) {

@@ -16,6 +16,7 @@
 #include "strix/levers.hpp"
 #include "moe_core/compact_route_plan.hpp"
 #include "moe_core/half_sum.hpp"
+#include "moe_core/hip_e2m1.hpp"
 #include "moe_core/route_block_scores.hpp"
 #include "moe_core/router_logit_projection_kernel.hpp"
 
@@ -108,13 +109,7 @@ __device__ __forceinline__ unsigned sign_byte(unsigned index) {
 __device__ __forceinline__ int apply_signs(unsigned magnitudes, unsigned mask) {
     return static_cast<int>((magnitudes ^ mask) + (mask & 0x01010101U));
 }
-// Doubled E2M1 of the four nibbles selected into bytes: entries 0-7 and 8-15 by v_perm.
-__device__ __forceinline__ int e2m1_bytes(unsigned nibbles) {
-    const unsigned index = nibbles & 0x07070707U, negative = ((nibbles >> 3U) & 0x01010101U) * 0xffU;
-    const unsigned positive_values = __builtin_amdgcn_perm(0x0c080604U, 0x03020100U, index);
-    const unsigned negative_values = __builtin_amdgcn_perm(0xf4f8fafcU, 0xfdfeff00U, index);
-    return static_cast<int>((positive_values & ~negative) | (negative_values & negative));
-}
+using ::strix::moe_core::e2m1_bytes;
 
 // One 32-weight group in integer form: eight dwords of int8 codes and the FP32 scale terms.
 struct IqGroup { int w[8]; float scale; };
