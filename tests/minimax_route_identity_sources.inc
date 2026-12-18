@@ -1,3 +1,5 @@
+// Since 183e72bcac the CMake changes add host tests, DS41-only landing flags
+// and DS41 drafter linkage. Only DS41 prefill uses the held map. No MiniMax selector changed.
 // Reviewed source receipt. Do not regenerate to silence a failure: audit the
 // changed/new selectors, update their allow-table and tests, then update hashes.
 // DS41 HIP resident offsets, half-sum progress/addend and folded trellis input
@@ -15,7 +17,7 @@
 // tools/bench/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0x5307c166577c90fbULL},
+{"CMakeLists.txt", 0x2d64c71f49f54f8aULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0xb6a0502a8a164cbbULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -362,6 +364,7 @@
 {"src/moe_core/hip_grouped_iu4_g64.hpp", 0x979ae09c813e6e5bULL},
 {"src/moe_core/hip_grouped_round_receipt.hpp", 0xc36c17c63987df51ULL},
 {"src/moe_core/hip_h32.hpp", 0xb970008ec13fd0ffULL},
+{"src/moe_core/hip_held_routes.hpp", 0xb8cb3dde6f89c77eULL},
 {"src/moe_core/hip_microscaled_wmma.hpp", 0x2b29d3fb75413098ULL},
 {"src/moe_core/hip_moe_da16_down_body.inc", 0x5d7c6fe1d0b61e1cULL},
 {"src/moe_core/hip_moe_da16_image_writer.inc", 0xf19a1e80c8d217abULL},
