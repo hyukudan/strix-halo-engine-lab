@@ -248,6 +248,7 @@ struct Args : strix::deepseek41::ServeCachePolicy {
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
     std::filesystem::path native_experts;
     bool ooo_subset = false;
+    ::strix::tier::Options tier_options;
 #endif
     strix::TokenSamplerOptions sampler_options{};
     std::string model, transport = "usb4auto", manifest, http_bind = "127.0.0.1", api_key_file, model_id = "deepseek-v4.1-flash";
@@ -426,6 +427,8 @@ strix::deepseek41::BatchForwardOptions forward_options(const Args& a, strix::dis
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
     o.native_experts = a.native_experts;
     o.ooo_subset = a.ooo_subset;
+    o.tier_options = a.tier_options;
+    o.tier_sha256 = strix::model_content_identity_hex(a.assets.model);
     // Native target steps publish multipart routes and wait on the host.
     // Only the independent draft graph can honor the user's graph setting.
     if (!o.native_experts.empty()) o.allow_graphs = false;
@@ -5772,6 +5775,8 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
                      "  --layer-span-prefill | --no-layer-span-prefill (default on with native device prefill)\n"
                      "  --native-experts DIR/desc.json (b17, single or EP2) [--ooo-subset|--no-ooo-subset]\n"
+                     "  --residency-seed FILE --residency-save FILE --pin-experts L:E[,L:E...] (global IDs)\n"
+                     "  --weight-dirs LIST --vram-total-gib N --ram-total-gib N --max-pinned-gib N\n"
 #endif
                      "  --hybrid-proposer | --no-hybrid-proposer (native DSpark, default off)\n"
                      "  --pair-mode auto|replica|split|disaggregate --print-effective-config\n"
@@ -5838,6 +5843,7 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         else if (s == "--no-layer-span-prefill") a.span_request = false;
         else if (s == "--ooo-subset") a.ooo_subset = true;
         else if (s == "--no-ooo-subset") a.ooo_subset = false;
+        else if (strix::tier::takes_value(s)) a.tier_options.parse_flag(s, next());
         else if (s == "--native-experts") {
             a.native_experts = next();
             if (a.native_experts.empty()) throw std::invalid_argument("--native-experts needs a b17 descriptor");
@@ -5963,6 +5969,8 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
     }
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
     if (a.ooo_subset && a.native_experts.empty()) throw std::invalid_argument("--ooo-subset requires --native-experts");
+    if (a.native_experts.empty() && !a.tier_options.empty())
+        throw std::invalid_argument("tier options require --native-experts");
     if (!a.native_experts.empty() && !explicit_prefill_rows) a.prefill_rows_auto = true;
 #endif
     if (a.model.empty()) throw std::invalid_argument("usage: strix-deepseek41-serve MODEL.gguf --rank R --transport T | --group-manifest FILE | --describe-json | --deploy FILE|auto [--deploy-check]");

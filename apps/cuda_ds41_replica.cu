@@ -213,6 +213,7 @@ struct OnflyPromptScope {
     if (g_serving) throw rs::RequestReject(why);
     std::fprintf(stderr, "strix-cuda-ds41-replica: %s\n", why);
     std::fprintf(stderr, "  --native-experts DIR/desc.json [--native-mxfp4-fast] --engram-cache-mb 0..32768\n");
+    std::fprintf(stderr, "  --residency-seed FILE --residency-save FILE --pin-experts L:E[,L:E...]\n");
     std::fprintf(stderr, "  --weight-dirs LIST (; separated; empty disables) --drive-readers N (4) --weight-verify cached|always (cached)\n  Environment when absent: STRIX_WEIGHT_DIRS, STRIX_WEIGHT_VERIFY\n");
     std::fprintf(stderr, "  tiers: --vram-expert-gib G|auto (= --arena-gib) --ram-expert-gib G|auto (auto) --ram-inclusive-gib G|auto|0 (native bounded auto, otherwise 0)\n"
                          "         --ooo-subset|--no-ooo-subset (native, default off) --layer-span-prefill|--no-layer-span-prefill (native file tier) --hybrid-proposer|--no-hybrid-proposer --no-suffix-truncate --file-tier|--no-file-tier (on; STRIX_DS41_FILE_TIER=0) --disk-prefetch|--no-disk-prefetch (native three-tier chat defaults to --predict K, 0 disables) --disk-landings N (32, 0 disables file lookahead) --winpf|--no-winpf --disk-staging N (native 32, otherwise 8) --disk-queue N (4; STRIX_DS41_DISK_QUEUE; 0 = library default, 1 = one read at a time)\n"
@@ -285,36 +286,6 @@ double pct(std::vector<double> v, double q) {
 double mean(const std::vector<double>& v) { return v.empty() ? 0.0 : std::accumulate(v.begin(), v.end(), 0.0) / static_cast<double>(v.size()); }
 
 // keys (layer * E + id) by recorded use outside test fold K of M, most used first
-std::vector<std::uint32_t> seed_order(const std::string& routes, const std::string& seqmod, std::uint32_t L, std::uint32_t E) {
-    std::vector<double> freq(std::size_t{L} * E, 0.0);
-    const auto mk = split(seqmod, ':');
-    const auto M = std::stoul(mk.at(0)), Kf = std::stoul(mk.at(1));
-    std::ifstream rf(routes);
-    if (!rf) usage("cannot read --routes");
-    std::string line;
-    long seq = -1;
-    while (std::getline(rf, line)) {
-        if (line.rfind("# seq", 0) == 0) { ++seq; continue; }
-        if (line.empty() || line[0] == '#' || (seq >= 0 && static_cast<unsigned long>(seq) % M == Kf)) continue;
-        std::istringstream ls(line);
-        std::string item;
-        while (ls >> item) {
-            const auto colon = item.find(':');
-            if (colon == std::string::npos) continue;
-            const auto l = static_cast<std::uint32_t>(std::stoul(item.substr(0, colon)));
-            if (l >= L) continue;
-            for (const auto& v : split(item.substr(colon + 1), ',')) {
-                const auto e = static_cast<std::uint32_t>(std::stoul(v));
-                if (e < E) freq[std::size_t{l} * E + e] += 1.0;
-            }
-        }
-    }
-    std::vector<std::uint32_t> idx(std::size_t{L} * E);
-    std::iota(idx.begin(), idx.end(), 0U);
-    std::stable_sort(idx.begin(), idx.end(), [&](std::uint32_t a, std::uint32_t b) { return freq[a] > freq[b]; });
-    return idx;
-}
-
 constexpr std::uint32_t dspark_rows() { return strix::ds41::dspark::block_size + 1U; }  // t + 5 drafts
 
 // The rows of the next window: (rows, kept) pairs R = 2..max_rows, kept = 1..R sequentially (wforce / wsmoke).
@@ -352,26 +323,7 @@ double host_available_gib() {
 
 }  // namespace
 
-// Only the expected model identity and requested geometry are consulted; never reads the model.
-static std::vector<std::uint32_t> residency_keys(const std::string& path, std::uint32_t L, std::uint32_t E,
-                                                 std::string_view expected_sha256) {
-    std::ifstream in(path);
-    if (!in) throw std::runtime_error("cannot read residency seed");
-    std::string head;
-    std::getline(in, head);
-    const std::string want = "ds41-residency-v1 sha256=" + std::string(expected_sha256) + " layers=" + std::to_string(L) + " experts=" + std::to_string(E);
-    if (head.rfind(want + " ", 0) != 0) throw std::runtime_error("residency seed: model / geometry mismatch");
-    std::vector<std::uint32_t> keys;
-    std::string tok;
-    while (in >> tok) {
-        std::size_t used = 0;
-        const auto k = std::stoull(tok, &used);
-        if (used != tok.size() || k >= std::uint64_t{L} * E) throw std::runtime_error("residency seed: invalid key");
-        keys.push_back(static_cast<std::uint32_t>(k));
-    }
-    if (keys.empty()) throw std::runtime_error("residency seed: no keys");
-    return keys;
-}
+
 
 static std::optional<strix::ds41::dspark::WindowController::Table> resolve_prior(const std::string& spec, std::uint32_t* cap_out = nullptr) {
     if (spec.empty() || spec == "none") return std::nullopt;
@@ -459,13 +411,11 @@ int main(int argc, char** argv) {
     // A load-time setting (not a request option); --baseline keeps it (a device limit, not a tuning).
     strix::ds41::rtx::BudgetCaps caps;
     std::uint32_t budget_sample_ms = 100;  // --budget-sample-ms N: the NVML sampler's period (0: stage samples only)
-    const auto total_gib_value = [](const std::string& name, const std::string& v) {
-        if (v == "none" || v == "0") return -1.0;
-        double g = -1.0;
-        try { g = std::stod(v); } catch (const std::exception&) { g = -1.0; }
-        if (!std::isfinite(g) || g <= 0.0 || g > 65536.0) usage(("bad value of " + name + ": " + v + " (GiB > 0, or none)").c_str());
-        return g;
+    const auto total_gib_value = [](const std::string& name, const std::string& value) {
+        try { return strix::tier::total_gib(name, value); }
+        catch (const std::exception& e) { usage(e.what()); }
     };
+    strix::tier::Options tier_options;
     // Given flags / env win over the bound device's declared budget (profile / memory_gib; strix/device/budget.hpp).
     std::optional<double> vram_given, ram_given;
     bool vram_card_cap = false;  // caps.vram_total_gib came from the bound entry (profile / memory_gib): a whole-card cap
@@ -705,7 +655,16 @@ int main(int argc, char** argv) {
         else if (a == "--verify") verify_n = u32();
         else if (a == "--warm") warm = u32();
         else if (a == "--host-margin-gib") host_margin_gib = std::stod(next());
-        else if (a == "--weight-dirs") { o.weight_read.weight_dirs = next(); weight_dirs_given = true; }
+        else if (strix::tier::takes_value(a)) {
+            try { tier_options.parse_flag(a, next()); }
+            catch (const std::exception& e) { usage(e.what()); }
+            if (a == "--weight-dirs") { o.weight_read.weight_dirs = *tier_options.weight_dirs; weight_dirs_given = true; }
+            if (a == "--max-pinned-gib") max_pinned_gib = *tier_options.max_pinned_gib;
+            if (a == "--vram-total-gib") vram_given = caps.vram_total_gib = *tier_options.vram_total_gib;
+            if (a == "--ram-total-gib") ram_given = caps.ram_total_gib = *tier_options.ram_total_gib;
+            if (a == "--residency-save") residency_save = *tier_options.residency_save;
+            if (a == "--residency-seed") residency_seed = *tier_options.residency_seed;
+        }
         else if (a == "--drive-readers") {
             try { o.weight_read.set_drive_readers(next()); }
             catch (const std::exception& e) { usage(e.what()); }
@@ -713,7 +672,6 @@ int main(int argc, char** argv) {
         else if (a == "--weight-verify") { o.weight_read.weight_verify = next(); weight_verify_given = true; }
         else if (a == "--engram") o.engram = next();
         else if (a == "--layers") layers_arg = u32();
-        else if (a == "--max-pinned-gib") max_pinned_gib = std::stod(next());
         else if (a == "--receipt") receipt = next();
         else if (a == "--chat-logits") chat_logits = true;
         else if (a == "--pressure-free") pressure_free = u32();
@@ -774,8 +732,6 @@ int main(int argc, char** argv) {
             if (disk_queue != strix::ds41::cuda::kDiskQueueAuto && (disk_queue > 64 || v.find_first_not_of("0123456789") != std::string::npos))
                 usage("--disk-queue must be auto or 0..64");
         }
-        else if (a == "--vram-total-gib") vram_given = caps.vram_total_gib = total_gib_value(a, next());
-        else if (a == "--ram-total-gib") ram_given = caps.ram_total_gib = total_gib_value(a, next());
         else if (a == "--vram-margin-gib" || a == "--ram-margin-gib") {
             const double g = gib_or_auto(-1.0);
             if (g < 0.0) usage(("bad value of " + a + " (GiB >= 0)").c_str());
@@ -895,8 +851,6 @@ int main(int argc, char** argv) {
         else if (a == "--max-positions" || a == "--positions") max_positions_arg = u32();   // capacity: absolute position bound (frozen at load)
         else if (a == "--serve-keep-on-fail") serve_keep_on_fail = true;  // persist: a failed gate does not end the worker
         else if (a == "--qual") qual = true;                          // qualification records (runtime)
-        else if (a == "--residency-save") residency_save = next();    // write the residency at exit
-        else if (a == "--residency-seed") residency_seed = next();    // seed the placement from such a file
         else if (a == "--ooo-subset") ooo_subset = true;
         else if (a == "--no-ooo-subset") ooo_subset = false;
         else if (a == "--no-decode-graphs") no_decode_graphs = true;
@@ -1160,6 +1114,14 @@ int main(int argc, char** argv) {
         try { target_sha256 = strix::weight::read_receipt_sha256(receipt); }
         catch (const std::exception& e) { if (!print_config) usage(e.what()); }
     }
+    const auto& tier_profile = strix::ds41::tier_profile();
+    strix::tier::Keys fixed_keys;
+    try { fixed_keys = strix::tier::fixed_keys(tier_profile, tier_options); }
+    catch (const std::exception& e) { usage(e.what()); }
+    if (!layers_arg || layers_arg > tier_profile.units.size()) usage("invalid tier layer count");
+    if (!fixed_keys.empty() && fixed_keys.back() / tier_profile.units.front() >= layers_arg)
+        usage("fixed expert outside active layers");
+    const strix::tier::Keys seed_units(layers_arg, tier_profile.units.front());
     const char* residency_env = ::strix::levers::raw("STRIX_DS41_RESIDENCY");
     const std::string auto_path = residency_env && *residency_env ? residency_env : model + ".residency";
     if (residency_seed == "auto") {
@@ -1168,8 +1130,7 @@ int main(int argc, char** argv) {
         std::error_code ec;
         if (fs::exists(auto_path, ec)) {
             try {
-                // The admitted target has 384 routed experts per layer. Rechecked against the reader below.
-                residency_keys(auto_path, layers_arg, 384, target_sha256);
+                strix::tier::read_seed(auto_path, seed_units, target_sha256);
                 residency_seed = auto_path;
                 std::fprintf(stderr, "residency: auto seed %s\n", auto_path.c_str());
             } catch (const std::exception& e) {
@@ -1182,7 +1143,7 @@ int main(int argc, char** argv) {
     if (warmup_graphs == "auto") warmup_graphs = serve_dir.empty() ? "" : "0,8";
     if (residency_seed == "none") residency_seed.clear();
     if (!residency_auto && !residency_seed.empty()) {
-        try { residency_keys(residency_seed, layers_arg, 384, target_sha256); }
+        try { strix::tier::read_seed(residency_seed, seed_units, target_sha256); }
         catch (const std::exception& e) { usage(e.what()); }
     }
     if (residency_save == "none") residency_save.clear();
@@ -1386,6 +1347,7 @@ int main(int argc, char** argv) {
         str("warmup_graphs", warmup_graphs.empty() ? "none" : warmup_graphs);
         str("residency_seed", residency_seed.empty() ? "none" : (residency_auto ? "auto:" : "") + residency_seed);
         str("residency_save", residency_save.empty() ? "none" : residency_save);
+        if (!fixed_keys.empty()) field("fixed_experts", fixed_keys.size());
         const char* serial = std::getenv("DG_LOAD_SERIAL");
         field("load_serial", serial && std::string(serial) == "1");
         field("layers", layers_arg); field("warm", warm); field("draft_device", draft_device);
@@ -1952,6 +1914,7 @@ int main(int argc, char** argv) {
         }
 
         const std::uint32_t L = layers_arg, E = shape.experts;
+        if (E != seed_units.front()) throw std::invalid_argument("tier profile / expert geometry mismatch");
         // Session captures allocate lazily, after expert placement. Reserve both copies on each
         // side of the transfer without charging them as live allocations in the meter.
         namespace sc = strix::ds41::session;
@@ -2225,10 +2188,10 @@ int main(int argc, char** argv) {
             to.bank_keep = bank_keep;
             to.clean_evict = clean_evict;
             to.revert_unused = revert_unused;
-            if (!routes.empty()) to.seed = seed_order(routes, seqmod, L, E);
+            if (!routes.empty()) to.seed = strix::tier::seed_from_routes(routes, seqmod, L, E);
             if (!residency_seed.empty()) {  // the last session's residency first (validated), then the routes' order
                 std::vector<std::uint32_t> keys;
-                try { keys = residency_keys(residency_seed, L, E, target_sha256); }
+                try { keys = strix::tier::read_seed(residency_seed, seed_units, target_sha256); }
                 catch (const std::exception& e) {
                     if (!residency_auto) usage(e.what());
                     std::fprintf(stderr, "residency: %s; using routes order\n", e.what());
@@ -2238,8 +2201,11 @@ int main(int argc, char** argv) {
                 to.seed = std::move(keys);
                 if (seeded_residency) emit("{\"event\":\"residency_seed\",\"keys\":" + std::to_string(seeded_residency) + "}");
             }
+            to.fixed = fixed_keys;
             if (native && tplan.three_tier && !baseline_arena)
-                to.seed = strix::ds41::native_tier_order(to.seed, E, slots - spare_reserve, to.pinned_units);
+                to.seed = strix::ds41::native_tier_order(to.seed, E, slots - spare_reserve, to.pinned_units, fixed_keys);
+            else if (!fixed_keys.empty())
+                to.seed = strix::tier::order(to.seed, seed_units, {}, slots - spare_reserve, 0, fixed_keys);
             to.split = E / 2U;
             to.native_mxfp4_fast = native_fast;
             // This replica routes prompts through the external site. The
@@ -4870,10 +4836,7 @@ int main(int argc, char** argv) {
         }
         if (!residency_save.empty()) {  // after the terminal drain
             const auto keys = tier->residency(/*for_seed=*/true);
-            std::ostringstream rs_out;
-            rs_out << "ds41-residency-v1 sha256=" << target_sha256 << " layers=" << L << " experts=" << E << " n=" << keys.size() << "\n";
-            for (std::size_t i = 0; i < keys.size(); ++i) rs_out << keys[i] << ((i + 1) % 32 == 0 ? "\n" : " ");
-            rs::write_atomic(residency_save, rs_out.str() + "\n");
+            rs::write_atomic(residency_save, strix::tier::encode_seed(keys, seed_units, target_sha256));
             emit("{\"event\":\"residency_saved\",\"keys\":" + std::to_string(keys.size()) + "}");
         }
     } catch (const std::exception& e) {

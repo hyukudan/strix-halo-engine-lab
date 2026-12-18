@@ -226,3 +226,15 @@ join = "reduce"
 expert_join = "slots"
 reduce_reference_world = 2
 drafter = true
+
+[tierstream]
+# Descriptor order. Pins are [layer, expert] pairs. Layer IDs here are bank indices.
+pin_experts = []
+fixed_experts = []
+fixed_layers = []
+layer_weights = [
+    165, 165, 130, 130, 130, 130, 130, 130, 130, 130,
+    130, 130, 130, 130, 130, 100, 100, 100, 100, 100,
+    100, 100, 100, 100, 100, 100, 100, 100, 100, 100,
+    100, 100, 100, 100, 100, 100, 100, 100, 115, 115,
+]

@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/tier/runtime_tier_plan.hpp"
 #include "strix/exec/layer_span_prefill.hpp"
 #include "strix/serve/json.hpp"
 #include <array>
@@ -100,7 +101,8 @@ namespace strix::deepseek41 {
 // One context per target. Prefill borrows the target's slot arena.
 class HipTierSite {
 public:
-    HipTierSite(const std::filesystem::path& descriptor, NativeExpertSlice slice, bool ooo_subset = false);
+    HipTierSite(const std::filesystem::path& descriptor, NativeExpertSlice slice,
+                const ::strix::tier::Options& options, const std::string& sha, bool ooo_subset);
     ~HipTierSite();
     static std::string slim_identity(const std::filesystem::path& descriptor);
     ds41::PrefillMoeWeights weights(unsigned layer, float limit) const;
