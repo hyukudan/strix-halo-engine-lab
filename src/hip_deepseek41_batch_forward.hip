@@ -1,3 +1,4 @@
+#include "strix/tier/draft_admission.hpp"
 #include "deepseek41/serve/batch_forward_impl.hpp"
 #include "strix/ds41_a8_readers.hpp"
 #include "strix/ds41_pipeline_export.hpp"
@@ -84,6 +85,15 @@ std::uint64_t row_bytes(ds41::WeightFormat f, std::uint32_t width) {
 std::string BatchForward::trellis_identity() const { return impl_->trellis_announced; }
 std::uint64_t BatchForward::trellis_bytes() const noexcept { return impl_->trellis_device; }
 std::uint64_t BatchForward::trellis_library_bytes() const noexcept { return impl_->trellis_library; }
+std::span<const std::uint8_t> BatchForward::base_output_device(std::size_t required) const {
+    const auto& m = *impl_;
+    constexpr auto name = "output.weight";
+    const bool transformed = m.overlay || !m.hybrid_head.empty() || !m.trellis_head.empty() ||
+                             m.uniform.contains(name) || m.cb4.contains(name);
+    const auto it = m.weights.find(name);
+    if (it == m.weights.end() || !::strix::tier::borrow_base_rows(m.options.world, transformed, it->second.n, required)) return {};
+    return {it->second.p, it->second.n};
+}
 const std::uint16_t* BatchForward::token_embd_device() const noexcept {
     if (impl_->overlay && impl_->overlay->find("token_embd.weight")) return nullptr;
     const auto it = impl_->weights.find("token_embd.weight");
