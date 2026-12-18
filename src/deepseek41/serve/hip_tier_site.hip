@@ -1,4 +1,5 @@
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
+#include "strix/ds41_landing.hpp"
 #include <hip/hip_runtime.h>
 #include "ds41_strix.hpp"
 #include "../../hip/core/subset_streamer.hpp"
@@ -254,6 +255,7 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
             o.dg_landing_ttl = 5;
         }
     }
+    if (o.dg_landing_blocks) o.dg_landing_max_queued = ::strix::ds41::landing_readers(1);
     // EP2 fills the aperture up to its margin. The open also bills the
     // reader pool against that same aperture. Keep the original cap and
     // remove those slots from the end of the weighted resident prefix.

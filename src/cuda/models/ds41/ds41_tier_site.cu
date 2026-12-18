@@ -1,3 +1,4 @@
+#include "strix/ds41_landing.hpp"
 #include "../../core/gather_indices.cuh"
 #include "strix/cuda/ds41_tier_site.hpp"
 #include "strix/cuda/ds41_prefill.hpp"
@@ -811,6 +812,9 @@ struct TierSite::Impl {
             // budget falls back to demand reads, never speculative arena slots.
 #ifdef SS_DG_LANDING
             so.dg_landing_blocks = !subsets && o.disk_prefetch ? o.disk_landings : 0U;
+            if (so.dg_landing_blocks)
+                so.dg_landing_max_queued = ::strix::ds41::landing_readers(
+                    ::strix::ds41::read_location_count(o.weight_read.weight_dirs));
             so.dg_disk_prefetch = so.dg_landing_blocks ? 1U : 0U;
 #ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
             // Grouped/permuted sites only expose a logical L+1 router.
