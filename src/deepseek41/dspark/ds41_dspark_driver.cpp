@@ -741,9 +741,9 @@ std::vector<std::uint32_t> generate_speculative(SpeculativeTarget& target, Draft
             st.draft_seconds += since(t0);
             proposal = chain_draft(d, &second);
             chained = true;
-            const std::uint32_t cap = std::min(chain->max_drafts, chain_drafts);
-            k = chain->policy.mode == spec::chain::Mode::forced ? cap
-                                                                : choose_chain_drafts(proposal, chain->cost, std::min(k, cap), cap);
+            const std::uint32_t chain_cap = std::min(chain->max_drafts, chain_drafts);
+            k = chain->policy.mode == spec::chain::Mode::forced ? chain_cap
+                                                                : choose_chain_drafts(proposal, chain->cost, std::min(k, chain_cap), chain_cap);
         }
         ++st.windows;
         st.verified += k;
