@@ -1,0 +1,177 @@
+#include "strix/attn/gdp_linear_attention.hpp"
+#include "strix/attn/selected_mqa_reference.hpp"
+#include "strix/exec/gpu_rows.cuh"
+#include "strix/moe/planar_experts.hpp"
+#include <iostream>
+#include <random>
+using namespace strix;
+using namespace strix::exec::gpu_rows;
+Vec sample(unsigned n) {
+    static std::mt19937 gen(37);
+    Vec v(n);
+    for (auto &x : v)
+        x = float(int(gen() % 257) - 128) / 128;
+    return v;
+}
+void compare(Row a, Row b) {
+    if (a.size() != b.size())
+        throw std::runtime_error("size");
+    float err = 0;
+    for (unsigned i = 0; i < a.size(); i++) {
+        if (!std::isfinite(a[i] - b[i]))
+            throw std::runtime_error("nonfinite");
+        err = std::max(err, std::abs(a[i] - b[i]));
+    }
+    std::cout << "max_abs " << err << std::endl;
+    if (err >= 1e-4f)
+        throw std::runtime_error("error");
+}
+void gdp_test() {
+    attn::gdp::State cpu({40, 128, 64, 4, 3, -20, 1e-5f, true});
+    Recurrent<128, 64, 3, 4> gpu(40);
+    auto taps = sample(40 * 704 * 4), a = sample(40), b = sample(40), gain = sample(2560);
+    for (int t = 0; t < 8; t++) {
+        auto x = sample(40 * 704), beta = sample(120), decay = sample(40), gate = sample(2560);
+        compare(cpu.step(x, taps, beta, decay, a, b, gate, gain),
+                gpu.step(x, taps, beta, decay, a, b, gate, gain));
+        compare(cpu.recurrent(), gpu.memory.get());
+    }
+}
+Vec round_cache(Vec x) {
+    for (float &v : x)
+        v = sf::e4m3(sf::e4m3_encode(v));
+    return x;
+}
+void dsa_test() {
+    attn::MqaHistory cpu;
+    Cache cache(1048576, 256, 128, 3), reuse(131072, 256, 0, 3);
+    Ids ids;
+    for (int t = 0; t < 9; t++) {
+        auto q = sample(8192), k = sample(256), v = sample(256), key = sample(128), iq = sample(1024),
+             w = sample(8);
+        auto ref = cpu.step({32, 1, 256, 8, 128, 3, true, true, true}, q,
+                            {round_cache(k), round_cache(v), round_cache(key)}, iq, w);
+        compare(ref, cache.step(q, k, v, key, iq, w, ids));
+        compare(ref, reuse.step(q, k, v, {}, {}, {}, ids));
+    }
+}
+void boundary_test() {
+    // Exercise the final absolute address, a tied prefix and the 2048-row cutoff.
+    Cache cache(1048576, 256, 128, 2048);
+    cache.kv.zero();
+    cache.index.zero();
+    cache.used = cache.capacity - 1;
+    Ids ids;
+    Vec q(8192), k(256), v(256, 2.f), key(128, 1.f), iq(1024, 1.f), weights(8, 1.f);
+    auto result = cache.step(q, k, v, key, iq, weights, ids);
+    if (ids.front() != cache.capacity - 1 || ids.back() != 2046)
+        throw std::runtime_error("long prefix ordering");
+    compare(result, Vec(q.size(), 2.f / 2048));
+    try {
+        cache.step(q, k, v, key, iq, weights, ids);
+    } catch (const std::invalid_argument &) {
+        return;
+    }
+    throw std::runtime_error("prefix overflow");
+}
+void moe_test() {
+    constexpr unsigned L = 1536, H = 7168, N = L * H / 32;
+    std::vector<Byte> planar(N * 34), b17(N * 34);
+    for (unsigned m = 0; m < 2; m++) {
+        auto p = planar.data() + m * N * 17;
+        for (unsigned i = 0; i < N; i++) {
+            auto b = b17.data() + (m * N + i) * 17;
+            b[0] = p[N * 16 + i] = 116 + i % 3;
+            for (unsigned j = 0; j < 16; j++)
+                p[i * 16 + j] = Byte((i * 37 + j * 19) % 256);
+            for (unsigned j = 0; j < 16; j++) {
+                auto a = p[i * 16 + j / 2], c = p[i * 16 + 8 + j / 2];
+                b[j + 1] = ((a >> (4 * (j % 2))) & 15) | ((c >> (4 * (j % 2))) << 4);
+            }
+        }
+    }
+    moe::latent::Contract c{5632, L, H, 1, 1, 3.16f, 1e-5f, 16};
+    auto e = moe::latent::planar_experts(c, planar)[0];
+    auto z = sample(L);
+    auto h = e.w1.apply(z, H);
+    for (auto &a : h) {
+        a = 16 * std::tanh(std::max(a, 0.f) / 16);
+        a *= a;
+    }
+    auto ref = e.w2.apply(h, L);
+    for (auto &a : ref)
+        a *= c.scale;
+    Vec logits(512), bias(512);
+    for (unsigned i = 0; i < 512; i++)
+        bias[i] = float(i) / 512;
+    for (auto layout : {Layout::planar, Layout::b17}) {
+        unsigned next = 512;
+        auto y =
+            mixture(logits, bias, 10, c.scale, z, H, 16, layout, [&](unsigned id) -> std::span<const Byte> {
+                if (id != --next)
+                    throw std::runtime_error("route");
+                return layout == Layout::planar ? planar : b17;
+            });
+        compare(ref, y);
+    }
+}
+void mtp_test() {
+    // Compare the scheduler to target-only decoding across round boundaries.
+    for (unsigned wrong = 0; wrong <= 3; wrong++) {
+        unsigned committed = 0, cursor = 0;
+        auto y = greedy(
+            {1.f}, 12, 11, 3,
+            [&](unsigned id) {
+                if (id != ++committed)
+                    throw std::runtime_error("target rollback");
+                return Vec{float(id + 1)};
+            },
+            [&](const Vec &, unsigned id) {
+                if (++cursor != id && id < 20)
+                    throw std::runtime_error("cache rollback");
+                return Vec{float(id + 1 + ((id % 4 == wrong && wrong != 0) ? 20 : 0))};
+            },
+            [](Row x) { return unsigned(x[0]); }, cursor);
+        if (y != Ids{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11} || cursor != committed)
+            throw std::runtime_error("greedy verification");
+    }
+    auto fusion = sample(32 * 64), head = sample(64 * 32);
+    Vec hidden = sample(32), cpu = hidden;
+    Ids draft, target;
+    for (int t = 0; t < 3; t++) {
+        auto e = sample(32);
+        hidden.insert(hidden.end(), e.begin(), e.end());
+        cpu.insert(cpu.end(), e.begin(), e.end());
+        hidden = project(fusion, hidden, 32);
+        cpu = moe::latent::project(fusion, cpu, 32);
+        auto a = project(head, hidden, 64), b = moe::latent::project(head, cpu, 64);
+        draft.push_back(std::max_element(a.begin(), a.end()) - a.begin());
+        target.push_back(std::max_element(b.begin(), b.end()) - b.begin());
+    }
+    target.push_back(73);
+    for (unsigned i = 0; i <= 3; i++) {
+        auto v = target;
+        v[i] = 73;
+        auto s = verify(draft, v, 99);
+        if (s.accepted != i || s.bonus != 73)
+            throw std::runtime_error("accept");
+    }
+    if (verify(draft, target, draft[0]).accepted)
+        throw std::runtime_error("stop");
+}
+int main(int argc, char **argv) {
+    if (argc != 2)
+        return 2;
+    std::string mode = argv[1];
+    if (mode == "gdp")
+        gdp_test();
+    else if (mode == "dsa") {
+        dsa_test();
+        boundary_test();
+    } else if (mode == "moe")
+        moe_test();
+    else if (mode == "mtp")
+        mtp_test();
+    else
+        return 2;
+}

@@ -51,13 +51,19 @@ struct Reference {
         Vec lanes;
         for (int i = 0; i < 3; ++i)
             lanes.insert(lanes.end(), e.begin(), e.end());
-        std::string a = "layers.0.attention";
+        gdp_layer("layers.0.", lanes, state,
+                  [this](const std::string &k, Row x, unsigned n) { return linear(k, x, n); });
+        return lanes;
+    }
+    template <class State, class Project>
+    void gdp_layer(const std::string &prefix, Vec &lanes, State &recurrent, Project project_row) const {
+        std::string a = prefix + "attention";
         auto x = norm(a + "_norm", read(a + "_connection.reader", lanes));
         a += ".";
         Vec qkv(40 * 704), kernel(qkv.size() * 4);
         unsigned offset = 0;
         for (auto [name, width] : {std::pair{"q", 128U}, {"k", 384U}, {"v", 192U}}) {
-            auto y = linear(a + "w" + name, x, 40 * width);
+            auto y = project_row(a + "w" + name, x, 40 * width);
             auto taps = w.dense(a + name + "_conv1d.weight", {40 * width, 4});
             for (unsigned h = 0; h < 40; ++h) {
                 auto dst = h * 704 + offset;
@@ -66,11 +72,11 @@ struct Reference {
             }
             offset += width;
         }
-        auto y = state.step(qkv, kernel, linear(a + "w_beta", x, 120), linear(a + "w_decay", x, 40),
-                            w.dense(a + "decay.A_log", {40}), w.dense(a + "decay.dt_bias", {40}),
-                            linear(a + "wo_gate", x, 2560), w.dense(a + "o_norm.weight", {2560}));
-        write("layers.0.attention_connection", lanes, linear(a + "wo", y, D));
-        return lanes;
+        auto y =
+            recurrent.step(qkv, kernel, project_row(a + "w_beta", x, 120), project_row(a + "w_decay", x, 40),
+                           w.dense(a + "decay.A_log", {40}), w.dense(a + "decay.dt_bias", {40}),
+                           project_row(a + "wo_gate", x, 2560), w.dense(a + "o_norm.weight", {2560}));
+        write(prefix + "attention_connection", lanes, project_row(a + "wo", y, D));
     }
     // Standalone first DSA/MoE block, with caller-provided residual streams.
     Vec layer5(Vec lanes, moe::latent::Bytes packed) {
