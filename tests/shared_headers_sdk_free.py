@@ -18,6 +18,7 @@ NATIVE_HEADERS = {
     "include/strix/device/hip_completion_wait.hpp",  # HIP event and stream completion wait.
     "include/strix/device/hip_dispatch_keepalive.hpp",  # HIP tick (empty dispatch) of the dispatch keepalive.
     "include/strix/spec/mtp/hip_mtp_target_window.hpp",  # HIP event of the native MTP target window.
+    "src/moe_core/hip_held_routes.hpp",  # Native HIP snapshot kernel and launcher for held expert maps.
     "src/moe_core/hip_h32.hpp",  # HIP body of the H32 IQ4_NL expert operand.
     "src/moe_core/hip_router_f16_wmma.hpp",  # HIP body of router-f16-wmma-v1 (contract: router_f16_wmma.hpp).
     "src/attn_core/sparse_block_indexer_wmma.hpp",  # HIP WMMA body of the sparse-block indexer score (QSA prefill).
@@ -272,7 +273,6 @@ NATIVE_HEADERS = {
     "src/core/packed_f16_prefill.hpp",  # HIP launch of the packed FP16 prompt weight staging (cx-pf-ink).
     "src/core/mxfp8_quant_hip.hpp",  # HIP expansion of MXFP8 rows (contract: mxfp8_quant.hpp).
     "src/xport/bf16_exchange_hip.hpp",  # HIP stream-ordered BF16 wire conversion.
-    "src/moe_core/hip_held_routes.hpp",  # HIP device snapshot of held expert routing metadata.
 }
 COMMENT_OR_LITERAL = re.compile(
     r"""(?P<comment>//[^\r\n]*|/\*[\s\S]*?\*/)|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'"""

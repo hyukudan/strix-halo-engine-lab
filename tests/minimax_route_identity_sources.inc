@@ -1,3 +1,5 @@
+// Since 183e72bcac the CMake changes add host tests, DS41-only landing flags
+// and DS41 drafter linkage. Only DS41 prefill uses the held map. No MiniMax selector changed.
 // Reviewed source receipt. Do not regenerate to silence a failure: audit the
 // changed/new selectors, update their allow-table and tests, then update hashes.
 // DS41 HIP resident offsets, half-sum progress/addend and folded trellis input
@@ -15,9 +17,6 @@
 // tools/bench/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-// CMakeLists.txt after the layer-span, tiled prompt and ready-subset folds: DS41 tier, DSpark and
-// host test targets only. No MiniMax rank or serve target, source list or option changed.
-// src/moe_core/hip_held_routes.hpp is included only by the DS41 HIP prefill and its test.
 {"CMakeLists.txt", 0x5f83b98beca0c1b5ULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0xb6a0502a8a164cbbULL},
