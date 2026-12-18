@@ -275,12 +275,15 @@ boundaries, can collide, and do not replace complete exactness comparisons.
 ## Native HIP expert memory
 
 With `--native-experts`, `STRIX_DS41_UMA_RESERVE` sets the bytes held back
-before planning the expert pool. The default and minimum are 14 GiB for
-the drafter, prefill scratch and transient allocations. Set
-`STRIX_DS41_UMA_RESERVE=16GiB` to restore the previous allowance. The
+before planning the expert pool. The default and minimum are 11.5 GiB for
+the drafter, prefill scratch and transient allocations. Set a larger value
+such as `STRIX_DS41_UMA_RESERVE=16GiB` for more headroom. The
 direct path budgets registered host pages against Linux MemAvailable
 and limits the extra capacity above the device-based plan to 8 GiB.
-The recipe applies its own margin after this deduction. Check the startup
+The recipe applies its own margin after this deduction. With transient
+prefill, EP uses the live budget on each rank without the standalone
+recipe's fixed pool cap. The two demand banks use the configured batch
+row limit up to the maximum part size. Check the startup
 `native experts` line for the final resident count. Increase the reserve
 when other processes or larger serving workspaces need more headroom.
 

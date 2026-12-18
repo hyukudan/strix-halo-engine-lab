@@ -55,6 +55,16 @@ void native_prompt_groups(std::span<const unsigned> ids, unsigned experts, unsig
         staged = 0;
     } while (!remaining.empty());
 }
+// First window lives in the MoE arena. Bound the following whole
+// windows by the idle residual, restarting the grid at the peer cut.
+constexpr std::size_t native_residual_end(unsigned first, unsigned rows, unsigned window,
+                                          std::size_t capacity) {
+    const auto head = std::min(window, first ? first : rows);
+    const auto limit = head + std::min<std::size_t>(capacity, rows - head);
+    const auto base = limit < first ? 0U : first;
+    return limit == rows ? rows : base + (limit - base) / window * window;
+}
+
 constexpr std::uint64_t uma_floor = 23ULL << 29;
 
 // One previous local row per layer. Empty EP unions invalidate stale advice.
@@ -142,7 +152,7 @@ namespace strix::deepseek41 {
 // One context per target. Prefill borrows the target's slot arena.
 class HipTierSite {
 public:
-    HipTierSite(const std::filesystem::path& descriptor, NativeExpertSlice slice,
+    HipTierSite(const std::filesystem::path& descriptor, NativeExpertSlice slice, unsigned row_capacity,
                 const ::strix::tier::Options& options, const std::string& sha, bool ooo_subset = false,
                 bool hit_graphs = false);
     ~HipTierSite();

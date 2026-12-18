@@ -18,6 +18,12 @@ int main() {
     static_assert(native_slot_budget(5296, 48, true, 80).residents * 2 == 10496);
     static_assert(native_slot_budget(5296, 48, true, 27).prompt_experts == 27);
     static_assert(strix::deepseek41::uma_floor == 11776ULL << 20);
+    using strix::deepseek41::native_residual_end;
+    static_assert(native_residual_end(0, 7, 4, 2) == 4);
+    static_assert(native_residual_end(3, 10, 4, 4) == 7);
+    static_assert(native_residual_end(5, 10, 4, 4) == 5);
+    static_assert(native_residual_end(5, 10, 4, 6) == 10);
+    static_assert(native_residual_end(8, 8, 4, 0) == 4);
     constexpr auto test_stride = 16ULL << 20;
     static_assert(native_buffer_slots(1, test_stride, 5, 8) == 37);
     static_assert(native_buffer_slots(2, test_stride, 5, 8) == 48);
