@@ -1,3 +1,4 @@
+#include "strix/spec/cost/miss_budget_controller.hpp"
 // strix-cuda-ds41-replica: the deepseek41 R1 decode as an independent replica on one CUDA device with streamed routed
 // experts (design notes): every layer's dense part here (CudaPrefill::step, graphs), the routed experts
 // in tierstream's device-gated arena of `--arena-gib` (least recently used out at token boundaries) and every other
@@ -3221,6 +3222,8 @@ int main(int argc, char** argv) {
             stop.enabled = incremental_stop && tier->marginal_shadow();
             std::vector<double> hits_by_layer(layers_arg);
             const bool learn_costs = controller_learn || (!seeded && !learn_given);
+            strix::spec::MissBudgetController miss_budget;
+            double plain_verify_ms = 0;
             double wait_per_row_ms = 0;
             double prev_draft = 0, prev_verify = 0, prev_append = 0, prev_misses = 0, prev_fetched = 0, prev_pref = 0, prev_cov = 0, prev_lookups = 0;
             std::uint32_t prev_k = 0, prev_a = 0;
@@ -3269,7 +3272,10 @@ int main(int argc, char** argv) {
                 const auto head_rows = stop.enabled && !fixed_drafts && !probe_here
                     ? controller.incremental_limit(stop, std::min(max_rows, remaining) - 1U)
                     : strix::ds41::dspark::block_size;
-                const bool want = head_rows && drafter && !(active && hybrid->skip_neural_draft()) &&
+                const bool budgeting = native && tplan.three_tier && suffix_truncate && !baseline_arena &&
+                                       !sampled && !active && !fixed_drafts && !probe_here && !arms;
+                const auto row_limit = budgeting ? miss_budget.limit(max_rows) : max_rows;
+                const bool want = row_limit > 1U && head_rows && drafter && !(active && hybrid->skip_neural_draft()) &&
                                   (fixed_drafts || probe_here || controller.draft_next());
                 const auto choice = arms && !fixed_drafts && !probe_here
                     ? arms->choose(1U, pos, std::min(max_rows, remaining), want, strix::ds41::dspark::block_size)
@@ -3292,7 +3298,7 @@ int main(int argc, char** argv) {
                     draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td).count();
                     drafted = true;
                     k = probe_here ? 0U : fixed_drafts ? fixed_drafts : controller.choose(d, head_rows);
-                    k = std::min({k, max_rows - 1U, remaining - 1U, head_rows});
+                    k = std::min({k, row_limit - 1U, remaining - 1U, head_rows});
                 }
                 const auto proposed = k;
                 if (!sampled && drafted && native && tplan.three_tier && suffix_truncate && !baseline_arena)
@@ -3465,6 +3471,13 @@ int main(int argc, char** argv) {
                     // ExpertWindow only sums cold fractions. Uniform rates give
                     // the same sum for equal top-k without per-layer timelines.
                     const auto reads = wt.st.disk_reads + wt.st.landing_promoted;
+                    if (budgeting) {
+                        // This backend reports serviced reads including promoted landings.
+                        const double wait_ms = static_cast<double>(wt.st.disk_wait_ns + wt.st.landing_wait_ns) * 1e-6;
+                        if (rows.size() == 1) plain_verify_ms = wt.step_ms + wt.finish_ms + wt.boundary_ms;
+                        miss_budget.observe({reads, wt.st.lookups, reads ? wait_ms / static_cast<double>(reads) : 0.0},
+                                            static_cast<unsigned>(rows.size()), a, plain_verify_ms);
+                    }
                     const double hit = std::max(0., 1. - static_cast<double>(reads) / wt.st.lookups);
                     std::fill(hits_by_layer.begin(), hits_by_layer.end(), hit);
                     controller.observe_native_io(hits_by_layer, wt.st.disk_read_bytes, wt.st.landing_promoted,

@@ -92,6 +92,8 @@ struct HipTierSite::State {
     ts_dg_device_view view{};
     const unsigned char* file_tiers = nullptr;
     const unsigned* file_counts = nullptr;
+    spec::MissSample retired{};
+    bool budget_drafts = false;
     unsigned* retired_files = nullptr;
     unsigned long long skipped = 0, files = 0, windows = 0, replays = 0;
     std::unique_ptr<::strix::hip::core::SubsetStreamer> subsets;
@@ -485,6 +487,7 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     if (slice.world == 1 && transient && totals.n_disk && ::strix::env_flag_default_off("STRIX_DS41_DECODE_LRU")) {
         o.policy = TS_POLICY_LRU;
         o.score_hysteresis = 0;
+        s.budget_drafts = true;
         std::fprintf(stderr, "native experts: decode LRU admission\n");
     }
     o.dg_seed = initial.data();
@@ -1019,6 +1022,8 @@ spec::ExpertWindow HipTierSite::price() const {
     // Under the uniform routing model each rank sees top_k / world selections per row.
     const unsigned active = top_k * state_->local_count / experts;
     auto price = spec::ExpertWindow::streamed(state_->local_count, active, 3 * matrix, state_->hits, state_->bandwidth);
+    price.retired = state_->retired;
+    price.budget_drafts = state_->budget_drafts && state_->retired_files;
     if (state_->min_rows) {
         price.min_verify_rows = state_->min_rows;
         price.cold_wait_per_row = std::accumulate(state_->wait_per_row.begin(), state_->wait_per_row.end(), 0.0);
@@ -1137,7 +1142,8 @@ void HipTierSite::retire_pass(unsigned rows, bool graphed) {
     if (s.retired_files) {
         ++s.windows;
         s.replays += graphed;
-        s.files = std::accumulate(s.retired_files, s.retired_files + layers, s.files);
+        s.retired.files = std::accumulate(s.retired_files, s.retired_files + layers, std::uint64_t{0});
+        s.files += s.retired.files;
     }
     ++s.passes;
     s.launches += graphed;
@@ -1149,6 +1155,10 @@ void HipTierSite::retire_pass(unsigned rows, bool graphed) {
     const auto exposed = after.disk_wait_ns + after.landing_wait_ns;
     const auto delta = exposed - s.before.disk_wait_ns - s.before.landing_wait_ns;
     s.bandwidth = native_exposed_gbps(after.disk_read_bytes + after.landing_promoted * (3 * matrix), exposed);
+    if (s.retired_files) {
+        s.retired.lookups = after.lookups - s.before.lookups;
+        s.retired.miss_ms = s.retired.files ? static_cast<double>(delta) * 1e-6 / static_cast<double>(s.retired.files) : 0.0;
+    }
     s.wait_per_row.fill(0);
     if (s.reply->miss_mask) s.wait_per_row[s.reply->layer] = static_cast<double>(delta) * 1e-9 / rows;
     for (unsigned l = 0; l < layers; ++l)

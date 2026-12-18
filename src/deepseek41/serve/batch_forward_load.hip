@@ -1,3 +1,4 @@
+#include "strix/tier/draft_admission.hpp"
 #include "batch_forward_impl.hpp"
 #include "strix/ds41_k2_slim.hpp"
 #include "strix/deepseek41_prefill.hpp"
@@ -1363,11 +1364,11 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
             throw std::invalid_argument("native b17 requires DS41 Flash geometry");
         // A priced plain forward owes prefill scratch and headroom, but
         // no drafter. Keep the full floor for unpriced and drafting ranks.
-        auto reserve_bytes = uma_floor;
         const auto& pending = options.resident_pending;
-        if (!options.capture_main_hidden && pending.entries.size() == 1 &&
-            pending.entries.front().owner == "device-prefill-scratch")
-            reserve_bytes = pending.total() + (std::uint64_t{3} << 30);
+        const bool prefill_only = pending.entries.size() == 1 &&
+                                  pending.entries.front().owner == "device-prefill-scratch";
+        const auto reserve_bytes = ::strix::tier::deferred_reserve(options.capture_main_hidden, prefill_only,
+            prefill_only ? pending.total() : 0U, std::uint64_t{3} << 30, uma_floor);
         m.native = std::make_unique<HipTierSite>(options.native_experts,
             NativeExpertSlice{options.world, options.rank, m.expert_first, m.expert_end - m.expert_first},
             m.row_capacity, options.tier_options, options.tier_sha256, options.ooo_subset, options.hip_hit_graphs, reserve_bytes);
