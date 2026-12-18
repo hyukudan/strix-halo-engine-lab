@@ -68,14 +68,21 @@ if(STRIX_NEMOCHONK_GPU)
         add_library(strix_row_mxfp4 STATIC src/cuda/core/moe_mxfp4.cu)
         target_include_directories(strix_row_mxfp4 PRIVATE src include)
     endif()
-    add_executable(nemochonk_gpu tests/nemochonk_gpu.cu)
-    target_include_directories(nemochonk_gpu PRIVATE include)
-    foreach(op gdp dsa moe mtp)
+    add_executable(nemochonk_gpu tests/nemochonk_gpu.cu src/spec/marginal_miss_cutter.cpp)
+    target_include_directories(nemochonk_gpu PRIVATE include src)
+    target_link_libraries(nemochonk_gpu PRIVATE strix-weight)
+    set(nemochonk_gpu_ops gdp dsa moe mtp sweep window)
+    if(NOT STRIX_NEMOCHONK_HIP)
+        list(APPEND nemochonk_gpu_ops screen)
+    endif()
+    foreach(op ${nemochonk_gpu_ops})
         add_test(NAME nemochonk_gpu_${op} COMMAND nemochonk_gpu ${op})
     endforeach()
-    add_executable(strix-nemochonk-run src/models/nemochonk/run.cu)
+    add_executable(strix-nemochonk-run src/models/nemochonk/run.cu src/spec/marginal_miss_cutter.cpp)
     target_include_directories(strix-nemochonk-run PRIVATE src)
     target_link_libraries(strix-nemochonk-run PRIVATE strix-weight strix_tekken)
+    target_compile_features(nemochonk_gpu PRIVATE cxx_std_20)
+    target_compile_features(strix-nemochonk-run PRIVATE cxx_std_20)
     if(WIN32)
         target_compile_definitions(nemochonk_gpu PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
         target_compile_definitions(strix-nemochonk-run PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -146,6 +153,18 @@ if(STRIX_NEMOCHONK_GPU)
                 "${STRIX_GPU_PROBE_INDEX}" "${STRIX_NEMOCHONK_EXPERTS}")
             set_tests_properties(nemochonk_ep2_probe PROPERTIES RUN_SERIAL TRUE)
         endif()
+        if(NOT STRIX_NEMOCHONK_HIP)
+            # One sorted union per layer in borrowed slots, exclusive device and host homes.
+            add_test(NAME nemochonk_tierstream_sweep COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/nemochonk_tiers.py" $<TARGET_FILE:nemochonk_gpu> --sweep)
+            set_tests_properties(nemochonk_tierstream_sweep PROPERTIES RUN_SERIAL TRUE ENVIRONMENT
+                "DG_HOTPIN=1;DG_PREFILL_TRANSIENT=1;DG_PREFILL_PROMOTE_MAX=16;DG_PREFILL_HOT_PROTECT_PCT=60")
+            # No clean copies and no hot-pin shadows: device and host residents stay disjoint.
+            add_test(NAME nemochonk_tierstream_exclusive COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/nemochonk_tiers.py" $<TARGET_FILE:nemochonk_gpu> --exclusive)
+            set_tests_properties(nemochonk_tierstream_exclusive PROPERTIES RUN_SERIAL TRUE ENVIRONMENT
+                "DG_HOTPIN=0;DG_PREFILL_TRANSIENT=0")
+        endif()
     endif()
     set(STRIX_GPU_PROBE_INDEX "" CACHE FILEPATH "Optional two-position GPU fixture or full checkpoint")
     set(STRIX_MTP_PROBE_INDEX "" CACHE FILEPATH "Optional MTP fixture or full checkpoint")
@@ -156,6 +175,11 @@ if(STRIX_NEMOCHONK_GPU)
         add_test(NAME nemochonk_gpu_generation COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/nemochonk_generation.py" $<TARGET_FILE:strix-nemochonk-run>
             "${asset_dir}" "${STRIX_GENERATION_SCHEMA}")
+        # Profiles, screened head, sweep prefill and dynamic drafts against the serial full-head tokens.
+        add_test(NAME nemochonk_gpu_speed COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/nemochonk_speed.py" $<TARGET_FILE:strix-nemochonk-run>
+            "${asset_dir}" "${STRIX_GENERATION_SCHEMA}" $<$<BOOL:${STRIX_TIERSTREAM_DIR}>:--tiers>)
+        set_tests_properties(nemochonk_gpu_speed PROPERTIES RUN_SERIAL TRUE TIMEOUT 3600)
     endif()
     if(STRIX_MTP_PROBE_INDEX)
         find_package(Python3 REQUIRED COMPONENTS Interpreter)

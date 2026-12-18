@@ -29,13 +29,14 @@ inline ts_status plan_bank(const ts_desc *d, const tierstream::ResidencySeed &se
     limits.max_pinned_bytes = options.pinned;
     limits.vram_total_bytes = device;
     limits.ram_total_bytes = options.explicit_ram ? host : 0;
+    limits.landings = options.landings;
     limits.skew_aware = !seed.hot.empty();
     limits.fixed_ids = seed.pinned;
     auto hot = seed.order();
 #ifdef __HIPCC__
     auto pool = std::min(device, host);
     if (world == 1)
-        return recipe::plan_strix(d, pool, hot, b, o, p, 1, limits);
+        return recipe::plan_strix(d, pool, hot, b, o, p, options.rows, limits);
     // The EP2 recipe geometry on its shared planner, which also takes a pinned
     // cap, fixed units and a partial descriptor. The pool is the measured share
     // of this rank, so no node size bounds it, and ranks that share a device
@@ -48,7 +49,7 @@ inline ts_status plan_bank(const ts_desc *d, const tierstream::ResidencySeed &se
     limits.rank = rank;
     limits.reserve_only = true;
     limits.vram_margin_bytes /= local;
-    auto status = tierstream::moe::plan_uma_ep(d, 1, pool, hot, r, p, limits);
+    auto status = tierstream::moe::plan_uma_ep(d, options.rows, pool, hot, r, p, limits);
     b = r.budget;
     o = r.options;
     return status;
@@ -56,7 +57,7 @@ inline ts_status plan_bank(const ts_desc *d, const tierstream::ResidencySeed &se
     (void)rank;
     (void)world;
     (void)local;
-    return recipe::plan(d, device, host, hot, b, o, p, 1, nullptr, limits);
+    return recipe::plan(d, device, host, hot, b, o, p, options.rows, nullptr, limits);
 #endif
 }
 

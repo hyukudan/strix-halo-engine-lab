@@ -1,6 +1,12 @@
 #include "nemochonk/reference.hpp"
+#include "strix/core/profile_name.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/exec/gpu_rows.cuh"
+#ifndef __HIPCC__
+#include "strix/exec/gpu_rows_screen.cuh"
+#endif
 #include "strix/serve/json.hpp"
+#include "strix/spec/draft_budget.hpp"
 #include "strix/tokenizer/tekken.hpp"
 #ifdef STRIX_ROW_TIERSTREAM
 #include "nemochonk/tiers.hpp"
@@ -10,6 +16,7 @@
 #include "strix/exec/ep_rows.hpp"
 #include "strix/pair/handshake_hip.hpp"
 #endif
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -35,6 +42,11 @@ struct Runner : Reference {
     std::string pattern;
 #ifdef STRIX_ROW_TIERSTREAM
     std::unique_ptr<gpu::GatedSite> site;
+    // The banks this process holds. Empty without a site.
+    std::span<const std::unique_ptr<gpu::GatedBank>> tiers() const {
+        return site ? std::span<const std::unique_ptr<gpu::GatedBank>>(site->banks)
+                    : std::span<const std::unique_ptr<gpu::GatedBank>>{};
+    }
 #else
     std::string dir;
 #endif
@@ -51,6 +63,22 @@ struct Runner : Reference {
     unsigned capacity;
     gpu::ProjectionStore projections{0, 0};
     gpu::Layout layout = gpu::Layout::planar;
+    // Layer of each routed slot of the target.
+    std::vector<unsigned> routed;
+    // A held window keeps each expert of a layer's union on the device once,
+    // without an export. Otherwise one export carries the rows of the window.
+    bool hold = false, count_cold = false, stats = false;
+    unsigned lookahead = 0;
+    std::vector<unsigned> cold;
+    std::vector<std::vector<std::uint8_t>> flags;
+    std::uint64_t digest = 14695981039346656037ULL;
+    void mark(Row hidden) {
+        for (auto byte : std::as_bytes(hidden))
+            digest = (digest ^ std::uint64_t(byte)) * 1099511628211ULL;
+    }
+#ifndef __HIPCC__
+    std::unique_ptr<gpu::ScreenedHead> screen;
+#endif
     // Every matrix the projection cache can admit. Embedding rows are read singly.
     size_t trunk() const {
         return w.matrix_bytes([](const std::string &name) { return name != "tok_embeddings.weight"; });
@@ -69,6 +97,9 @@ struct Runner : Reference {
         ledger = attn::IndexerSharing::parse(field(field(params, "dsa"), "sharing").as_string(), consumers);
         if (ledger.full != 12 || ledger.shared != 24)
             throw std::runtime_error("sharing");
+        for (unsigned i = 0; i + 1 < 92; i++)
+            if (pattern[i] != 'E' && pattern[i + 1] == 'E')
+                routed.push_back(i);
     }
     void validate(const std::string &path, unsigned units) {
         banks = 0;
@@ -101,12 +132,24 @@ struct Runner : Reference {
     unsigned banks = 0;
     void finish() {
 #ifdef STRIX_ROW_TIERSTREAM
-        if (!site)
-            return;
-        for (auto &bank : site->banks)
+        for (auto &bank : tiers()) {
+            if (stats) {
+                auto c = bank->counts();
+                std::cerr << "TierStream tiers device " << c.device << " host " << c.host << " file " << c.file
+                          << " overlap " << c.overlap << " disk-reads " << c.disk_reads << " held "
+                          << c.held_units << " held-evicted " << c.held_evicted << " held-file-reads "
+                          << c.held_file_reads << " held-writeback " << c.held_writeback_bytes
+                          << " B landings " << c.landing_issued << " promoted " << c.landing_promoted << "\n";
+            }
             std::cerr << "TierStream expert D2H " << bank->finish() << " B\n";
-        if (site->captured)
+        }
+        if (site && site->captured)
             std::cerr << "HIP hit graphs captured " << site->captured << " replayed " << site->replayed << "\n";
+#endif
+#ifndef __HIPCC__
+        if (stats && screen)
+            std::cerr << "screened head picks " << screen->picks << " fallbacks " << screen->fallbacks
+                      << " candidates " << screen->candidates << " rows " << screen->row_count() << "\n";
 #endif
     }
     Vec norm(const std::string &key, Row x, bool centered = false) const {
@@ -126,10 +169,18 @@ struct Runner : Reference {
             lanes.insert(lanes.end(), e.begin(), e.end());
         return lanes;
     }
-    void gdp(unsigned layer, Vec &lanes) {
-        gdp_layer("layers." + std::to_string(layer) + ".", lanes,
-                  recurrent.try_emplace(layer, 40).first->second,
+    // keep >= 0 snapshots the state after this row of a speculative window.
+    void gdp(unsigned layer, Vec &lanes, int keep = -1) {
+        auto &state = recurrent.try_emplace(layer, 40).first->second;
+        gdp_layer("layers." + std::to_string(layer) + ".", lanes, state,
                   [this](const std::string &k, Row x, unsigned n) { return mat(k, x, n); });
+        if (keep >= 0)
+            state.save(unsigned(keep));
+    }
+    void dense(unsigned layer, Vec &lanes) {
+        auto p = "layers." + std::to_string(layer) + ".";
+        auto x = norm(p + "ffn_norm", read(p + "ffn_connection.reader", lanes));
+        write(p + "ffn_connection", lanes, mat(p + "ffn.ffn.w2", mat(p + "ffn.ffn.w1", x, 22528, 16), D));
     }
     // A raw checkpoint can serve cold routes when no packed bank was requested.
     Bytes raw(const std::string &p, unsigned id) {
@@ -178,29 +229,40 @@ struct Runner : Reference {
                 return cold;
             });
         }
+        return combine(p, x, mixed);
+    }
+    Vec combine(const std::string &p, Row x, Row mixed) {
         auto out = mat(p + "routed_expert_up_proj", norm(p + "routed_expert_norm", mixed), D);
         auto shared = mat(p + "shared_experts.w2", mat(p + "shared_experts.w1", x, 7168, 16), D);
         for (unsigned i = 0; i < D; i++)
             out[i] += shared[i];
         return out;
     }
-    void block(unsigned layer, unsigned slot, Vec &lanes) {
+    static std::string prefix(unsigned layer) {
+        return layer == 92 ? "mtp_layers.0." : "layers." + std::to_string(layer) + ".";
+    }
+    void add(unsigned layer, const std::string &name, Vec &lanes, const Vec &v) {
+        if (layer != 92)
+            write(prefix(layer) + name + "_connection", lanes, v);
+        else
+            for (unsigned i = 0; i < D; i++)
+                lanes[i] += v[i];
+    }
+    Vec shortcut_of(unsigned layer, const Vec &lanes) {
+        auto p = prefix(layer);
+        return norm(p + "shortcut_moe_pre_norm", read(p + "shortcut_moe_reader", lanes));
+    }
+    // Attention half of a routed block. Returns the router's input.
+    Vec attend(unsigned layer, Vec &lanes, int keep = -1) {
         bool draft = layer == 92;
-        std::string p = draft ? "mtp_layers.0." : "layers." + std::to_string(layer) + ".";
+        std::string p = prefix(layer);
         auto a = p + "attention.", idx = a + "indexer.";
         Vec shortcut;
         if (!draft)
-            shortcut = norm(p + "shortcut_moe_pre_norm", read(p + "shortcut_moe_reader", lanes));
-        auto add = [&](std::string name, const Vec &v) {
-            if (!draft)
-                write(p + name + "_connection", lanes, v);
-            else
-                for (unsigned i = 0; i < D; i++)
-                    lanes[i] += v[i];
-        };
+            shortcut = shortcut_of(layer, lanes);
         // M+E slots have GDP projection shapes even though the next slot is routed.
         if (!draft && pattern[layer] == 'M')
-            gdp(layer, lanes);
+            gdp(layer, lanes, keep);
         else {
             auto &cache = caches.try_emplace(layer, capacity, 256, 128, 2048, !draft).first->second;
             auto x =
@@ -213,12 +275,156 @@ struct Runner : Reference {
             }
             auto y = cache.step(mat(a + "wq", x, 8192), mat(a + "wk", x, 256), mat(a + "wv", x, 256), key, iq,
                                 weights, selected);
-            add("attention", mat(a + "wo", y, D));
+            add(layer, "attention", lanes, mat(a + "wo", y, D));
         }
         if (!draft)
             record(lanes);
-        auto x = norm(p + "ffn_norm", draft ? lanes : read(p + "ffn_connection.reader", lanes));
-        add("ffn", moe_row(p, slot, x, shortcut));
+        return shortcut;
+    }
+    Vec ffn_input(unsigned layer, const Vec &lanes) {
+        auto p = prefix(layer);
+        return norm(p + "ffn_norm", layer == 92 ? lanes : read(p + "ffn_connection.reader", lanes));
+    }
+    void block(unsigned layer, unsigned slot, Vec &lanes) {
+        auto shortcut = attend(layer, lanes);
+        add(layer, "ffn", lanes, moe_row(prefix(layer), slot, ffn_input(layer, lanes), shortcut));
+    }
+    bool present(unsigned slot, unsigned id) const {
+#ifdef STRIX_ROW_TIERSTREAM
+        for (size_t b = 0; b < tiers().size() && b < flags.size(); ++b)
+            if (tiers()[b]->present(flags[b], slot, id))
+                return true;
+        return tiers().empty();
+#else
+        (void)slot, (void)id;
+        return true;
+#endif
+    }
+    double waited() const {
+        double seconds = 0;
+#ifdef STRIX_ROW_TIERSTREAM
+        for (auto &bank : tiers())
+            seconds += bank->wait_seconds();
+#endif
+        return seconds;
+    }
+#ifdef STRIX_ROW_TIERSTREAM
+    // Route later slots on the lanes entering this one and start their file reads.
+    void foresee(unsigned slot, std::span<const Vec> lanes) {
+        for (unsigned ahead = 1; ahead <= lookahead && slot + ahead < routed.size() && slot + ahead < banks;
+             ++ahead) {
+            auto p = prefix(routed[slot + ahead]);
+            auto bias = w.dense(p + "router_biases", {512}, "F32");
+            gpu::Ids ids;
+            for (auto &row : lanes) {
+                auto next = gpu::routes(mat(p + "gate", shortcut_of(routed[slot + ahead], row), 512), bias,
+                                        contract.top_k)
+                                .ids;
+                ids.insert(ids.end(), next.begin(), next.end());
+            }
+            std::sort(ids.begin(), ids.end());
+            ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+            for (auto &bank : tiers())
+                bank->predict(slot + ahead, ids);
+        }
+    }
+#endif
+    // Expert mixtures of several rows of one slot: one visit of the sorted union.
+    std::vector<Vec> sweep(const std::string &p, unsigned slot, std::span<const gpu::Routing> routing,
+                           std::span<const Vec> z) {
+        if (count_cold)
+            gpu::first_use_cold(routing, [&](unsigned id) { return present(slot, id); }, std::span(cold));
+        auto run = [&](auto &&bank) {
+            return gpu::mixture_sweep(routing, z, contract.scale, contract.hidden, contract.clamp, layout,
+                                      bank);
+        };
+#ifdef STRIX_ROW_TIERSTREAM
+        if (site) {
+            gpu::GatedUnion bank{*site, slot};
+            if (!hold) {
+                gpu::Ids ids;
+                for (auto &row : routing)
+                    ids.insert(ids.end(), row.ids.begin(), row.ids.end());
+                bank.begin(ids, unsigned(routing.size()));
+            }
+            auto mixed = run(bank);
+            if (bank.exported)
+                bank.end();
+            return mixed;
+        }
+#else
+        if (!dir.empty()) {
+            if (slot >= banks)
+                throw std::runtime_error("missing expert slot");
+            weight::PlanarFile packed(dir + "/moe-" + (slot < 10 ? "0" : "") + std::to_string(slot) + ".bin",
+                                      block_bytes);
+            return run([&](unsigned id) {
+                return packed.bytes().subspan(id * (block_bytes / 512), block_bytes / 512);
+            });
+        }
+#endif
+        Bytes bytes;
+        return run([&](unsigned id) -> std::span<const std::uint8_t> {
+            bytes = raw(p, id);
+            return bytes;
+        });
+    }
+    void block_rows(unsigned layer, unsigned slot, std::vector<Vec> &lanes, bool speculative) {
+        const auto p = prefix(layer);
+        const size_t n = lanes.size();
+#ifdef STRIX_ROW_TIERSTREAM
+        if (lookahead && site)
+            foresee(slot, lanes);
+#endif
+        std::vector<Vec> x(n), z(n);
+        std::vector<gpu::Routing> routing(n);
+        auto bias = w.dense(p + "router_biases", {512}, "F32");
+        for (size_t r = 0; r < n; r++) {
+            auto shortcut = attend(layer, lanes[r], speculative && r + 1 < n ? int(r) : -1);
+            x[r] = ffn_input(layer, lanes[r]);
+            z[r] = mat(p + "routed_expert_down_proj", shortcut, 1536);
+            routing[r] = gpu::routes(mat(p + "gate", shortcut, 512), bias, contract.top_k);
+        }
+        auto mixed = sweep(p, slot, routing, z);
+        for (size_t r = 0; r < n; r++)
+            add(layer, "ffn", lanes[r], combine(p, x[r], mixed[r]));
+    }
+    // Layer-major rows. Each layer sees the rows in order, so every row equals
+    // target() on the same inputs. A speculative window can be rolled back.
+    std::vector<Vec> window(std::span<const unsigned> inputs, bool speculative) {
+        std::vector<Vec> lanes;
+        for (auto id : inputs)
+            lanes.push_back(initial(id));
+        const size_t n = lanes.size();
+        cold.assign(n, 0);
+        unsigned slot = 0;
+        for (unsigned l = 0; l < 92; l++) {
+            if (pattern[l] == 'E')
+                continue;
+            if (l + 1 < 92 && pattern[l + 1] == 'E')
+                block_rows(l, slot++, lanes, speculative);
+            else if (pattern[l] == 'M')
+                for (size_t r = 0; r < n; r++)
+                    gdp(l, lanes[r], speculative && r + 1 < n ? int(r) : -1);
+            else if (pattern[l] == '-')
+                for (auto &row : lanes)
+                    dense(l, row);
+            else
+                throw std::runtime_error("slot");
+        }
+        for (auto &row : lanes)
+            row = norm("norm", read("wide_residual_readout", row));
+        return lanes;
+    }
+    // Keep the first rows of the last speculative window.
+    void rollback(unsigned kept, unsigned total) {
+        if (!kept || kept >= total)
+            return;
+        for (auto &entry : recurrent)
+            entry.second.restore(kept - 1);
+        for (auto &entry : caches)
+            if (entry.first != 92)
+                entry.second.used -= total - kept;
     }
     Vec target(unsigned id) {
         auto lanes = initial(id);
@@ -230,12 +436,9 @@ struct Runner : Reference {
                 block(l, slot++, lanes);
             else if (pattern[l] == 'M')
                 gdp(l, lanes);
-            else if (pattern[l] == '-') {
-                auto p = "layers." + std::to_string(l) + ".";
-                auto x = norm(p + "ffn_norm", read(p + "ffn_connection.reader", lanes));
-                write(p + "ffn_connection", lanes,
-                      mat(p + "ffn.ffn.w2", mat(p + "ffn.ffn.w1", x, 22528, 16), D));
-            } else
+            else if (pattern[l] == '-')
+                dense(l, lanes);
+            else
                 throw std::runtime_error("slot");
             record(lanes);
         }
@@ -251,7 +454,17 @@ struct Runner : Reference {
         return norm("mtp_norm", fused);
     }
     bool first_selection = false;
-    unsigned select(Row x) {
+    unsigned select(Row x) { return pick(x).id; }
+    // First maximum of the full head. The screened head returns the same row.
+    gpu::Picked pick(Row x, bool confidence = false) {
+#ifndef __HIPCC__
+        if (screen && !first_selection && !trace.is_open()) {
+            auto picked = screen->pick(x, confidence);
+            if (picked.screened)
+                return {picked.id, picked.confidence};
+        }
+#endif
+        const bool weigh = first_selection || confidence;
         auto &tensor = w.require("output.weight", {262144, D});
         float peak = -std::numeric_limits<float>::infinity();
         unsigned best = 0;
@@ -265,12 +478,12 @@ struct Runner : Reference {
                 if (!std::isfinite(logits[j]))
                     throw std::runtime_error("nonfinite logits");
                 if (logits[j] > peak) {
-                    if (first_selection)
+                    if (weigh)
                         mass *= std::exp(double(peak) - logits[j]);
                     peak = logits[j];
                     best = r + j;
                 }
-                if (first_selection)
+                if (weigh)
                     mass += std::exp(double(logits[j]) - peak);
             }
         }
@@ -278,7 +491,7 @@ struct Runner : Reference {
             std::cerr << "first probability " << 1 / mass << "\n";
             first_selection = false;
         }
-        return best;
+        return {best, weigh ? 1 / mass : 0};
     }
 };
 #ifdef STRIX_ROW_EP2
@@ -333,6 +546,18 @@ int main(int argc, char **argv) try {
     std::string root, experts, prompt, probe;
     bool mtp_probe = false, chat = false, probability = false;
     unsigned count = 1, depth = 3;
+    // Every schedule below keeps the tokens of the serial full-head path, so
+    // each tier admits all of them. The tier only chooses the defaults.
+    auto tier = profile::Name::standard;
+    bool serial = false, digest = false, stats = false, target_only = false;
+    int screened = -1, dynamic = -1, ahead = -1;
+    auto number = [](const std::string &value, unsigned long long low, unsigned long long high) {
+        size_t used = 0;
+        auto n = std::stoull(value, &used);
+        if (used != value.size() || n < low || n > high)
+            throw std::invalid_argument("invalid number " + value);
+        return unsigned(n);
+    };
     double ram = 0, vram = 0;
     auto budget = [](const std::string &value) {
         size_t used = 0;
@@ -353,7 +578,19 @@ int main(int argc, char **argv) try {
             continue;
         }
         if (arg == "--target-only") {
-            depth = 0;
+            target_only = true;
+            continue;
+        }
+        if (arg == "--serial-rows" || arg == "--digest" || arg == "--stats") {
+            (arg == "--serial-rows" ? serial : arg == "--digest" ? digest : stats) = true;
+            continue;
+        }
+        if (arg == "--screened-lm-head" || arg == "--full-lm-head") {
+            screened = arg == "--screened-lm-head";
+            continue;
+        }
+        if (arg == "--mtp-dynamic" || arg == "--mtp-fixed") {
+            dynamic = arg == "--mtp-dynamic";
             continue;
         }
 #if defined(STRIX_ROW_TIERSTREAM) && defined(__HIPCC__)
@@ -367,6 +604,12 @@ int main(int argc, char **argv) try {
         std::string value = argv[i];
         if (arg == "--model")
             root = value;
+        else if (arg == "--profile")
+            tier = profile::parse(value);
+        else if (arg == "--lookahead")
+            ahead = int(number(value, 0, 2));
+        else if (arg == "--mtp-max-drafts")
+            depth = number(value, 1, spec::DraftBudget::Cutter::max_rows - 1);
         else if (arg == "--experts-dir")
             experts = value;
 #ifdef STRIX_ROW_TIERSTREAM
@@ -378,6 +621,9 @@ int main(int argc, char **argv) try {
             options.seed = value;
         else if (arg == "--residency-save")
             options.save = value;
+        else if (arg == "--tier-clean-copies")
+            // Device experts that may keep a clean host copy. 0 keeps the tiers disjoint.
+            options.clean_copies = int(number(value, 0, 4096));
 #endif
 #ifdef STRIX_ROW_EP2
         else if (arg == "--ep2-rank") {
@@ -416,6 +662,35 @@ int main(int argc, char **argv) try {
     }
     if (root.empty())
         throw std::runtime_error("required --model DIRECTORY");
+    if (tier == profile::Name::quality)
+        throw std::invalid_argument("--profile quality needs a loop section, which this model does not declare");
+    if (target_only)
+        depth = 0;
+    const bool paired = pair_rank >= 0;
+    if (paired != !pair_peer.empty())
+        throw std::invalid_argument("--ep2-rank and --ep2-peer go together");
+    // A trace or a probe records rows in token order. A rank of a pair launches
+    // its own routes of a row and joins the peer's slots, and hit graphs replay
+    // those row launches, so both keep token-major rows as well.
+    serial = serial || !trace_path.empty() || !probe.empty() || paired || hit_graphs;
+    const bool quick = tier != profile::Name::standard;
+#ifdef __HIPCC__
+    if (screened > 0)
+        throw std::invalid_argument("--screened-lm-head is bound on CUDA only");
+    screened = 0;
+#else
+    if (screened < 0)
+        screened = quick;
+#endif
+    if (dynamic < 0)
+        dynamic = quick;
+    if (ahead < 0)
+        ahead = tier == profile::Name::turbo ? 2 : quick;
+    if (serial)
+        dynamic = ahead = 0;
+    // A trace records every logit, and a probe selects nothing.
+    if (!trace_path.empty() || !probe.empty())
+        screened = 0;
     tokenizer::Tekken tok(root + "/tekken.json");
     auto ids = chat ? tok.chat(prompt) : tok.encode(prompt);
     if (!chat)
@@ -426,6 +701,10 @@ int main(int argc, char **argv) try {
     constexpr size_t gib = 1ULL << 30;
     // Leave space for streamed matrices, recurrent state, workspaces and metadata.
     size_t state = gib + cap * (12 * 660 + (depth ? 2180 : 0));
+#ifndef __HIPCC__
+    if (screened && probe.empty())
+        state += gpu::ScreenedHead::device_bytes(262144, D, core::screened_head_plan::plane_bits());
+#endif
     if (cap > 1048576 || (ram && ram < 2) || (vram && vram * gib < state))
         throw std::runtime_error("context or streaming budget");
     size_t device = vram ? size_t(vram * gib) - state : 0;
@@ -433,9 +712,6 @@ int main(int argc, char **argv) try {
     auto descriptor = [](std::string path) {
         return std::filesystem::is_directory(path) ? path + "/desc.json" : path;
     };
-    const bool paired = pair_rank >= 0;
-    if (paired != !pair_peer.empty())
-        throw std::invalid_argument("--ep2-rank and --ep2-peer go together");
     Runner model(root, cap);
 #ifdef STRIX_ROW_TIERSTREAM
     if (experts.empty() && (!options.seed.empty() || !options.save.empty() || !options.dirs.empty() ||
@@ -454,6 +730,8 @@ int main(int argc, char **argv) try {
         }
 #endif
         paths.push_back(descriptor(experts));
+        options.rows = serial ? 1 : 1 + depth;
+        options.landings = 16 * unsigned(ahead);
         // The projection cache is sized from the checkpoint. A trunk smaller
         // than its share leaves the difference to the expert arena.
         split = gpu::split_tiers(size_t(vram * gib), size_t(ram * gib), state, 2 * gib, model.trunk(),
@@ -464,6 +742,7 @@ int main(int argc, char **argv) try {
 #endif
     model.projections = gpu::ProjectionStore(device, host);
     model.first_selection = probability;
+    model.stats = stats;
 #ifdef STRIX_ROW_TIERSTREAM
     // A paired process holds one rank of two. Otherwise every descriptor is local.
     const unsigned world = paired ? 2 : unsigned(paths.size());
@@ -553,16 +832,101 @@ int main(int argc, char **argv) try {
         model.trace.exceptions(std::ios::failbit | std::ios::badbit);
         model.trace.open(trace_path, std::ios::binary);
     }
-    Vec h;
-    for (auto id : ids)
-        h = model.target(id);
+#ifndef __HIPCC__
+    if (screened)
+        model.screen = std::make_unique<gpu::ScreenedHead>(
+            model.w.require("output.weight", {262144, D}).payload, 262144, D, core::screened_head_plan::plane_bits());
+#endif
+    const unsigned stop = tok.special("</s>");
     unsigned unused = 0;
     auto &cursor = depth ? model.caches.try_emplace(92, cap, 256, 128, 2048, false).first->second.used : unused;
-    auto output = gpu::greedy(
-        h, count, tok.special("</s>"), depth, [&](unsigned id) { return model.target(id); },
-        [&](const Vec &x, unsigned id) { return model.draft(x, id); }, [&](Row x) { return model.select(x); },
-        cursor);
+    spec::DraftBudget drafts;
+    drafts.limit = depth;
+    drafts.dynamic = dynamic && depth;
+    gpu::Ids output;
+    Vec h;
+    if (serial) {
+        for (auto id : ids)
+            h = model.target(id);
+        model.mark(h);
+        output = gpu::greedy(
+            h, count, stop, depth,
+            [&](unsigned id) {
+                auto hidden = model.target(id);
+                model.mark(hidden);
+                return hidden;
+            },
+            [&](const Vec &x, unsigned id) { return model.draft(x, id); },
+            [&](Row x) { return model.select(x); }, cursor);
+    } else {
+        // Prompt rows run layer-major. With DG_PREFILL_TRANSIENT=1 each layer
+        // holds its sorted expert union once, in borrowed slots. Otherwise a
+        // tile is the rows one export carries.
+        size_t tile = 256;
+#ifdef STRIX_ROW_TIERSTREAM
+        if (model.site) {
+            model.lookahead = unsigned(ahead);
+            model.hold = envcfg::flag("DG_PREFILL_TRANSIENT", false);
+            if (!model.hold)
+                tile = options.rows;
+        }
+#endif
+        const std::span<const unsigned> prompt_rows(ids);
+        for (size_t at = 0; at < ids.size(); at += tile)
+            h = std::move(model.window(prompt_rows.subspan(at, std::min(tile, ids.size() - at)), false).back());
+        model.hold = false;
+        model.mark(h);
+        model.count_cold = drafts.dynamic;
+        using Clock = std::chrono::steady_clock;
+        auto seconds = [](Clock::duration d) { return std::chrono::duration<double>(d).count(); };
+        std::vector<Vec> pending;
+        double pass = 0, wait = 0, drafting = 0;
+        unsigned steps = 0;
+        output = gpu::greedy_window(
+            h, count, stop,
+            [&](std::span<const unsigned> inputs) {
+#ifdef STRIX_ROW_TIERSTREAM
+                if (model.count_cold) {
+                    model.flags.clear();
+                    for (auto &bank : model.tiers())
+                        model.flags.push_back(bank->on_device());
+                }
+#endif
+                const auto before = model.waited();
+                const auto start = Clock::now();
+                pending = model.window(inputs, inputs.size() > 1);
+                pass = seconds(Clock::now() - start);
+                wait = model.waited() - before;
+                return pending;
+            },
+            [&](unsigned kept, unsigned total) {
+                model.rollback(kept, total);
+                for (unsigned i = 0; i < kept; i++)
+                    model.mark(pending[i]);
+                drafts.observe(total, kept - 1, std::max(0., pass - wait), wait, model.cold,
+                               steps ? drafting / steps : -1);
+                drafting = 0;
+                steps = 0;
+            },
+            [&](const Vec &x, unsigned id) {
+                const auto start = Clock::now();
+                auto hidden = model.draft(x, id);
+                drafting += seconds(Clock::now() - start);
+                ++steps;
+                return hidden;
+            },
+            [&](Row x) { return model.pick(x, drafts.dynamic); }, drafts, cursor);
+    }
     finish();
+    if (stats)
+        std::cerr << "profile " << (quick ? profile::name(tier) : "exact") << " rows "
+                  << (serial ? "serial" : "sweep") << " prompt " << ids.size() << " head "
+                  << (screened ? "screened" : "full") << " lookahead " << ahead << " drafts " << depth
+                  << (drafts.dynamic ? " dynamic" : " fixed") << " windows " << drafts.windows << " drafted "
+                  << drafts.drafted << " accepted " << drafts.accepted << " refused " << drafts.refused
+                  << " dropped " << drafts.dropped << "\n";
+    if (digest)
+        std::cerr << "hidden digest " << model.digest << "\n";
     for (auto id : output)
         std::cerr << id << " ";
     std::cerr << "\n";

@@ -65,4 +65,6 @@ with tempfile.TemporaryDirectory() as tmp:
         if any(codes):
             raise SystemExit(f"EP2 ranks exited {codes}")
     else:
-        subprocess.run([sys.argv[1], "graphs" if "--graphs" in sys.argv else "tiers", desc], check=True)
+        ops = {"--graphs": "graphs", "--sweep": "sweep-tiers", "--exclusive": "exclusive-tiers"}
+        op = next((ops[flag] for flag in ops if flag in sys.argv), "tiers")
+        subprocess.run([sys.argv[1], op, desc], check=True)

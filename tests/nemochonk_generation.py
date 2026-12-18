@@ -76,18 +76,23 @@ def language_shapes(path):
     return shapes
 
 
-exe, assets, shapes = sys.argv[1:]
-# Schema maps each language tensor name to [wire dtype, extents]. Only experts
-# 0..9 are needed because the zero router breaks ties by ascending ID.
-with tempfile.TemporaryDirectory() as temp:
-    root = Path(temp)
+def model(root, assets, shapes):
+    # Schema maps each language tensor name to [wire dtype, extents]. Only experts
+    # 0..9 are needed because the zero router breaks ties by ascending ID.
     for name in ["params.json", "tekken.json"]:
         shutil.copyfile(Path(assets)/name, root/name)
     checkpoint(root, language_shapes(Path(shapes)))
-    for mode in [[], ["--target-only"]]:
-        run = subprocess.run([exe, "--model", root, "--prompt", "hello", "--tokens", "4",
-                              "--ram-total-gib", "3", "--vram-total-gib", "2", *mode],
-                             capture_output=True)
-        print(mode, run.returncode, run.stderr, flush=True)
-        if run.returncode or run.stderr.split() != [b"1000", b"1001", b"1002", b"1003"]:
-            raise AssertionError("greedy token mismatch")
+
+
+if __name__ == "__main__":
+    exe, assets, shapes = sys.argv[1:]
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        model(root, assets, shapes)
+        for mode in [[], ["--target-only"]]:
+            run = subprocess.run([exe, "--model", root, "--prompt", "hello", "--tokens", "4",
+                                  "--ram-total-gib", "3", "--vram-total-gib", "2", *mode],
+                                 capture_output=True)
+            print(mode, run.returncode, run.stderr, flush=True)
+            if run.returncode or run.stderr.split() != [b"1000", b"1001", b"1002", b"1003"]:
+                raise AssertionError("greedy token mismatch")

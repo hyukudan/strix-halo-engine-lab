@@ -8,6 +8,7 @@
 #include <tierstream/recipes/moe_tiers.hpp>
 #include <tierstream/residency_seed.hpp>
 #include <array>
+#include <chrono>
 #include <fstream>
 #include <functional>
 #include <utility>
@@ -69,6 +70,16 @@ struct TierOptions {
     std::string dirs, seed, save;
     uint64_t pinned = TS_BUDGET_AUTO;
     bool explicit_ram = false;
+    // Rows one export may carry, and landing blocks for between-layer predictions.
+    unsigned rows = 1, landings = 0;
+    // Device units that may keep a clean host copy. Negative keeps the recipe's value.
+    int clean_copies = -1;
+};
+
+// Gauges and counters of one bank, read between tokens.
+struct TierCounts {
+    uint64_t device, host, file, overlap, d2h_bytes, disk_reads, held_units, held_evicted, held_file_reads,
+        held_writeback_bytes, landing_issued, landing_promoted;
 };
 
 struct TierSplit {
@@ -184,6 +195,19 @@ class GatedBank {
     std::unique_ptr<Buffer<unsigned>> local;
     int g = -1;
     bool open = false;
+    std::vector<int32_t> held;
+    std::chrono::steady_clock::duration waited{};
+    struct Wait {
+        GatedBank &bank;
+        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+        ~Wait() { bank.waited += std::chrono::steady_clock::now() - start; }
+    };
+    int gated(unsigned layer) const {
+        int index = layer < rows.size() ? ts_dg_gated_index(ctx.get(), int(layer)) : -1;
+        if (index < 0)
+            throw std::out_of_range("DG layer");
+        return index;
+    }
 
   public:
     template<class Planner>
@@ -216,6 +240,15 @@ class GatedBank {
         plan.reset(p);
         if (!dirs.empty())
             opt.weight_dirs = dirs.c_str();
+        if (options.clean_copies >= 0)
+            opt.dg_inclusive_blocks = uint32_t(options.clean_copies);
+        if (opt.dg_landing_blocks) {
+            // A landing outlives the layers between its prediction and its demand.
+            opt.dg_landing_ttl = 4;
+            opt.dg_landing_max_queued = std::min<uint32_t>(opt.dg_landing_blocks, 24);
+            if (opt.dg_disk_queue == TS_DG_DISK_QUEUE_AUTO || opt.dg_disk_queue < 2)
+                opt.dg_disk_queue = 8;
+        }
         ts_ctx *c = nullptr;
         checked(ts_open(d, &budget, p, &opt, &c));
         ctx.reset(c);
@@ -233,11 +266,12 @@ class GatedBank {
     };
     Lease lease() const { return {view.slot_of, view.parts[0].base, view.parts[0].stride, g, first, units}; }
     bool owns(unsigned id) const { return id - first < units; }
-    void begin(unsigned layer, const Buffer<unsigned> &ids, std::span<const unsigned> global) {
+    // ids holds count rows of routes. One export serves their union.
+    void begin(unsigned layer, const Buffer<unsigned> &ids, std::span<const unsigned> global,
+               unsigned count = 1) {
+        Wait wait{*this};
         auto c = ctx.get();
-        g = ts_dg_gated_index(c, layer);
-        if (g < 0 || layer >= rows.size())
-            throw std::out_of_range("DG layer");
+        g = gated(layer);
         auto routes = &ids;
         if (!global.empty()) {
             std::vector<unsigned> selected;
@@ -252,7 +286,7 @@ class GatedBank {
         }
         open = true;
         gate.join_rows();
-        rows[layer] = 1;
+        rows[layer] = count;
         checked(ts_begin(c, rows.data(), int(rows.size())));
         rows[layer] = 0;
         checked(ts_dg_enqueue_begin(c, gate.stream));
@@ -270,6 +304,91 @@ class GatedBank {
         checked(ts_dg_enqueue_end(ctx.get(), gate.stream));
         checked(ts_end(ctx.get()));
         local.reset();
+    }
+    // Between tokens. Keep the leading ids of a sorted global list on the
+    // device without an export, at most limit of them. Returns how many
+    // leading ids fit, or zero when the cache refuses the group. Every
+    // refusal precedes any placement change, so the caller may retry a
+    // shorter group. With DG_PREFILL_TRANSIENT=1 the copies borrow free slots
+    // and leave host homes alone. TierStream may then trade a reused copy for
+    // a clean resident outside its protected hot share, without a copy back.
+    size_t hold(unsigned layer, std::span<const unsigned> ids, size_t limit) {
+        Wait wait{*this};
+        g = gated(layer);
+        held.clear();
+        size_t taken = std::min(limit, ids.size());
+        for (size_t i = 0; i < taken; ++i)
+            if (ids[i] - first < units)
+                held.push_back(int32_t(ids[i] - first));
+        if (held.empty()) {
+            g = -1;
+            return taken;
+        }
+        gate.join_rows();
+        auto status = ts_dg_make_resident(ctx.get(), g, held.data(), int(held.size()));
+        if (status == TS_E_CAPACITY) {
+            g = -1;
+            return 0;
+        }
+        checked(status);
+        return taken;
+    }
+    void release() {
+        if (g < 0)
+            return;
+        gate.join_rows();
+        checked(ts_dg_keep(ctx.get(), g, nullptr, 0));
+        g = -1;
+    }
+    // Between tokens. Start file reads of a later layer's predicted units
+    // into landing blocks. Advice only: no slot, no eviction, no wait.
+    void predict(unsigned layer, std::span<const unsigned> ids) {
+        std::vector<int32_t> local_ids;
+        for (auto id : ids)
+            if (id - first < units)
+                local_ids.push_back(int32_t(id - first));
+        if (!local_ids.empty())
+            checked(ts_dg_prefetch_landings(ctx.get(), gated(layer), local_ids.data(), int(local_ids.size())));
+    }
+    // Between tokens. Device units as layer * units + local unit, most recent first.
+    std::vector<size_t> residents() {
+        std::vector<int> layer_of(rows.size(), -1);
+        for (unsigned layer = 0; layer < rows.size(); ++layer)
+            if (int index = ts_dg_gated_index(ctx.get(), int(layer)); index >= 0 && size_t(index) < rows.size())
+                layer_of[index] = int(layer);
+        std::vector<ts_dg_unit> keys(rows.size() * units);
+        uint32_t n = 0;
+        checked(ts_dg_residency(ctx.get(), keys.data(), uint32_t(keys.size()), &n));
+        std::vector<size_t> order;
+        for (uint32_t i = 0; i < n && i < keys.size(); ++i) {
+            auto key = keys[i];
+            if (key.gated >= 0 && size_t(key.gated) < layer_of.size() && layer_of[key.gated] >= 0 &&
+                uint32_t(key.unit) < units)
+                order.push_back(size_t(layer_of[key.gated]) * units + uint32_t(key.unit));
+        }
+        return order;
+    }
+    // Between tokens. One flag per (layer, local unit) that is on the device.
+    std::vector<uint8_t> on_device() {
+        std::vector<uint8_t> flags(rows.size() * units);
+        for (auto key : residents())
+            flags[key] = 1;
+        return flags;
+    }
+    bool present(const std::vector<uint8_t> &flags, unsigned layer, unsigned id) const {
+        return owns(id) && flags.at(size_t(layer) * units + (id - first));
+    }
+    double wait_seconds() const { return std::chrono::duration<double>(waited).count(); }
+    TierCounts counts() {
+        ts_dg_stats stats{};
+        checked(ts_stats_dg(ctx.get(), &stats));
+        auto flags = on_device();
+        uint64_t device = uint64_t(std::count(flags.begin(), flags.end(), uint8_t(1)));
+        uint64_t off = flags.size() - device;
+        uint64_t file = std::min<uint64_t>(stats.disk_units, off);
+        return {device, off - file, file, stats.backed_units, stats.expert_d2h_bytes,
+                stats.disk_reads, stats.resident_units, stats.resident_evicted, stats.mkres_file_reads,
+                stats.mkres_wb_bytes, stats.landing_issued, stats.landing_promoted};
     }
     uint64_t finish() {
         ts_dg_stats stats{};
@@ -387,6 +506,63 @@ struct GatedRow {
         auto host = slots.get();
         site.join(global, host);
         slots.put(host);
+    }
+};
+
+// Adapter for mixture_sweep. A transient union is kept in groups that the
+// cache accepts, each expert copied in once. An exported union was routed by
+// one multi-row export and is already waited for. Every expert of the union
+// is staged here, so the site must hold the whole layer.
+struct GatedUnion {
+    GatedSite &site;
+    unsigned layer;
+    bool exported = false;
+    size_t group = 64;
+    Buffer<unsigned> id{1};
+    void begin(std::span<const unsigned> routes, unsigned count) {
+        whole();
+        Buffer<unsigned> ids(routes);
+        for (auto &bank : site.banks)
+            bank->begin(layer, ids, site.banks.size() > 1 ? routes : std::span<const unsigned>{}, count);
+        exported = true;
+    }
+    size_t hold(std::span<const unsigned> ids) {
+        if (exported)
+            return ids.size();
+        whole();
+        for (;; group /= 2) {
+            if (!group)
+                throw std::runtime_error("TierStream cannot hold one prefill expert");
+            size_t taken = SIZE_MAX;
+            for (auto &bank : site.banks)
+                taken = std::min(taken, bank->hold(layer, ids, group));
+            if (taken)
+                return taken;
+            for (auto &bank : site.banks)
+                bank->release();
+        }
+    }
+    std::span<const Byte> device(unsigned unit) {
+        id.put(std::span<const unsigned>(&unit, 1));
+        for (auto &bank : site.banks)
+            bank->stage(id.p, site.scratch.p, Queue{});
+        return {site.scratch.p, site.scratch.n};
+    }
+    void release() {
+        if (!exported)
+            for (auto &bank : site.banks)
+                bank->release();
+    }
+    void end() {
+        for (auto &bank : site.banks)
+            bank->end();
+        exported = false;
+    }
+
+  private:
+    void whole() const {
+        if (site.held() != site.experts)
+            throw std::logic_error("a rank-local expert site cannot sweep a union");
     }
 };
 } // namespace strix::exec::gpu_rows
