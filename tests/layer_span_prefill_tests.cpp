@@ -68,6 +68,9 @@ void sizing() {
 
 void routing() {
     const auto mapped = [](unsigned l, unsigned e) { return l != e; };
+    static_assert(LayerSpanPrefill::sweep_spare(767, 384) == 0);
+    static_assert(LayerSpanPrefill::sweep_spare(768, 384) == 0);
+    static_assert(LayerSpanPrefill::sweep_spare(903, 384) == 135);
     const auto kept = LayerSpanPrefill::sweep_keeps(3, 3, 9, mapped);
     check(kept[0] == std::vector<std::int32_t>{1});
     check(kept[1] == std::vector<std::int32_t>{0});

@@ -29,8 +29,27 @@ constexpr NativeSlotBudget native_slot_budget(std::uint64_t planned, std::uint64
             transient ? spares : 0U};
 }
 
+// Only resize a full single-rank transient pool. Both banks are charged
+// to the same aperture, keeping fixed keys and reader reserves intact.
+constexpr NativeSlotBudget native_prompt_pool(NativeSlotBudget budget, unsigned world, bool fixed) {
+    constexpr unsigned target = 2U * 128U;
+    if (world == 1 && !fixed && budget.prompt_experts == 80U && budget.residents >= 4096U + target - 80U) {
+        budget.residents -= target - budget.prompt_experts;
+        budget.prompt_experts = target;
+    }
+    return budget;
+}
+
 constexpr unsigned native_prompt_bank(unsigned spares) {
     return std::max(1U, spares / 2U);
+}
+
+// Budget speculative misses by the live output rows, not the original
+// prompt length. A 128-miss read takes about 440 ms, the attention time
+// of a full encoder layer. Measured demand can still use the whole bank.
+constexpr unsigned native_prefix_budget(unsigned spares, unsigned rows, unsigned count) {
+    const auto bank = native_prompt_bank(spares);
+    return count == 384U ? std::min(bank, 1U + rows / 64U) : bank;
 }
 
 // A hit needs a map entry but no new slot. Stop before the first
@@ -201,11 +220,11 @@ public:
                                         std::shared_future<void>, bool)>;
     void prefill_banks(unsigned layer, std::span<const unsigned> ids, const ds41::PrefillMoeWeights& weights,
                        std::int32_t* slots, void* stream, const BankPass& pass);
-    void stage_prompt(unsigned layer);
+    void stage_prompt(unsigned layer, unsigned rows);
     unsigned join_prompt(unsigned layer);
     unsigned stage_chunk(unsigned layer, std::span<const unsigned> remaining, void* stream);
     void join_chunk(void* stream);
-    void lookahead_prompt(unsigned layer, unsigned end, void* stream);
+    void lookahead_prompt(unsigned layer, unsigned end, unsigned rows, void* stream);
     void hold_union(unsigned layer, std::span<const unsigned> ids, unsigned k, double coverage, unsigned warm,
                     std::span<const unsigned> predictions);
     void hint_window(std::span<const std::uint32_t> tokens);

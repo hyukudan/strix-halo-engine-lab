@@ -167,11 +167,14 @@ struct LayerSpanPrefill {
     // A sequential sweep must not evict the next layers to fill the
     // current one. Keep the resident prefix in round-robin layer order,
     // leaving room for two complete holds even if they have no hits.
+    static constexpr std::size_t sweep_spare(std::size_t slots, unsigned experts) {
+        return slots / 2 < experts ? 0 : slots - 2ULL * experts;
+    }
     template <class Resident>
     static auto sweep_keeps(unsigned layers, unsigned experts, std::size_t slots, Resident resident) {
         std::vector<std::vector<std::int32_t>> keep(layers);
-        if (!layers || slots / 2 < experts) return keep;
-        slots -= 2ULL * experts;
+        slots = sweep_spare(slots, experts);
+        if (!layers || !slots) return keep;
         for (unsigned e = 0; e < experts && slots; ++e)
             for (unsigned l = 0; l < layers && slots; ++l)
                 if (resident(l, e)) {
