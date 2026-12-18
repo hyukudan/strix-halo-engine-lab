@@ -166,7 +166,7 @@ __global__ void pack_rows(Mxfp4Routes v) {
 #endif
 }
 
-template<bool Gate, bool Fast, bool Packed = false>
+template<bool Gate, bool Fast, bool Packed = false, bool Direct = false>
 __global__ void grouped(Mxfp4Routes v) {
     unsigned group = v.first + blockIdx.y;
     unsigned offset = 0;
@@ -187,7 +187,7 @@ __global__ void grouped(Mxfp4Routes v) {
     }
     if (group >= *v.counts) return;
     const unsigned id = v.experts[group];
-    const unsigned slot = v.slot_of ? unsigned(v.slot_of[id]) : id;
+    const unsigned slot = Direct ? 0U : v.slot_of ? unsigned(v.slot_of[id]) : id;
     const unsigned size = v.hidden * v.inter;
     const auto* base = v.arena + size_t(slot) * 3 * Operand::row_bytes(size);
     Plane w{base + (Gate ? 0 : size/2), base + 3*size/2 + (Gate ? 0 : size/32)};
@@ -206,6 +206,20 @@ __global__ void grouped(Mxfp4Routes v) {
     }
 }
 } // namespace
+
+cudaError_t enqueue_mxfp4_stage(Mxfp4Routes v, cudaStream_t st, bool fast, bool gate) {
+    if (!v.arena || !v.input || !v.hidden || !v.inter || v.hidden%64 || v.inter%64)
+        return cudaErrorInvalidValue;
+    const unsigned blocks = (gate ? v.inter : v.hidden) / (fast ? 64 : 4);
+    if (gate) {
+        if (fast) grouped<true,true,false,true><<<blocks,128,0,st>>>(v);
+        else grouped<true,false,false,true><<<blocks,128,0,st>>>(v);
+    } else {
+        if (fast) grouped<false,true,false,true><<<blocks,128,0,st>>>(v);
+        else grouped<false,false,false,true><<<blocks,128,0,st>>>(v);
+    }
+    return cudaGetLastError();
+}
 
 cudaError_t enqueue_mxfp4(Mxfp4Routes v, cudaStream_t st, bool fast) {
     if (!v.groups || !v.hidden || !v.inter || v.hidden%64 || v.inter%64 || !v.input)

@@ -26,5 +26,7 @@ constexpr std::size_t mxfp4_prompt_bytes(std::size_t rows, unsigned hidden,
                                          std::size_t entries, unsigned inter) {
     return (rows * hidden + entries * inter) / 32 * 33;
 }
+// Single union group, arena points directly at its slot.
+cudaError_t enqueue_mxfp4_stage(Mxfp4Routes view, cudaStream_t stream, bool fast, bool gate);
 cudaError_t enqueue_mxfp4(Mxfp4Routes view, cudaStream_t stream, bool fast = false);
 } // namespace strix::cuda::core

@@ -12,6 +12,7 @@
 #include <iostream>
 
 #include "tierstream/ts.h"
+#include "strix/cuda/core/subset_streamer.hpp"
 #include "strix/cuda/moe_mxfp4.hpp"
 #include "strix/serve/json.hpp"
 #ifdef STRIX_HAVE_TIERSTREAM_SLOT_READY
@@ -159,6 +160,66 @@ struct TierSite::Impl {
     DeviceBuffer<int> logical_slots;
     DeviceBuffer<float> native_act;
     DeviceBuffer<std::uint8_t> native_fp8;
+    std::unique_ptr<::strix::cuda::core::SubsetStreamer> subsets;
+    std::vector<::strix::moe::SubsetSource> sources_by_layer;
+    std::deque<Handle<unsigned char*, cudaFreeHost>> pinned_layers;
+    std::vector<const unsigned char*> pinned_table;
+    std::uint64_t pinned_bytes = 0;
+    std::vector<TierLayer> subset_layers;
+    Handle<unsigned*, cudaFreeHost> subset_routes;
+    Handle<int*, cudaFreeHost> subset_slots;
+
+    // Outside a DG transaction the slot table is stationary. Keep the union
+    // and its original contribution indices intact for both stages and combine.
+    void native_subsets(unsigned layer, ::strix::cuda::core::Mxfp4Routes view, cudaStream_t stream,
+                        const std::function<void(cudaStream_t)>& shared, cudaEvent_t shared_join) {
+        auto* ids = subset_routes.value;
+        auto* slots = subset_slots.value;
+        auto& count = ids[s.experts];
+        auto& aborted = ids[s.experts+1];
+        const auto fetch = [&](void* dst, const void* src, size_t n) {
+            STRIX_CUDA_CHECK(cudaMemcpyAsync(dst, src, n, cudaMemcpyDeviceToHost, stream));
+        };
+        fetch(ids, view.experts, view.groups*sizeof(unsigned));
+        fetch(&count, view.counts, sizeof(count));
+        fetch(slots, v.slot_of+unit_base[layer], s.experts*sizeof(int));
+        fetch(&aborted, v.abort, sizeof(aborted));
+        STRIX_CUDA_CHECK(cudaEventRecord(ev_fork[layer], stream));
+        if (shared && !shared_join) shared(stream);
+        // Wait only for route metadata. Shared compute can overlap I/O.
+        STRIX_CUDA_CHECK(cudaEventSynchronize(ev_fork[layer]));
+        if (aborted || !count || count > view.groups) throw std::runtime_error("invalid native subset union");
+        std::vector<unsigned> misses, hits;
+        for (unsigned j = 0; j < count; ++j) {
+            if (ids[j] >= s.experts) throw std::runtime_error("invalid native subset id");
+            const int slot = slots[ids[j]];
+            if (slot < 0) misses.push_back(j);
+            else if (unsigned(slot) >= v.slots || unsigned(slot) == v.guard_slot)
+                throw std::runtime_error("invalid native subset slot");
+            else hits.push_back(j);
+        }
+        const auto* arena = view.arena;
+        const auto launch = [&](unsigned group, const unsigned char* base, bool gate) {
+            view.first = group;
+            view.arena = base;
+            STRIX_CUDA_CHECK(::strix::cuda::core::enqueue_mxfp4_stage(view, stream, o.native_mxfp4_fast, gate));
+        };
+        auto* pinned = pinned_table.data() + layer*s.experts;
+        if (in_token) {
+            subset_layers[layer].ids = count;
+            subset_layers[layer].misses = static_cast<unsigned>(misses.size());
+            last.lookups += count;
+            last.misses += static_cast<unsigned>(misses.size());
+            last.miss_layers += !misses.empty();
+        }
+        subsets->run(sources_by_layer.at(layer), ids, misses, pinned, stream, launch, [&] {
+            for (unsigned j : hits) {
+                const auto* base = arena + size_t(slots[ids[j]])*s.expert_bytes();
+                launch(j, base, true);
+                launch(j, base, false);
+            }
+        });
+    }
     TierSiteOptions o;
     using Pairs = ::strix::cuda::core::RoutedPairs<DeviceBuffer>;
     std::unique_ptr<Pairs> pairs;
@@ -427,6 +488,7 @@ struct TierSite::Impl {
         : o(opt), s(shape), L(opt.layers), K(shape.top_k ? shape.top_k : 6) {
         s.top_k = K;
         s.format = native ? RoutedFormat::native_mxfp4 : o.routed_format;
+        if (o.ooo_subset && !native) throw std::invalid_argument("subset dispatch requires native experts");
         if (native) {
             if (o.routed_storage != TierSiteOptions::RoutedStorage::tiered || !o.physical_ids.empty() ||
                 s.hidden != 5120 || s.inter != 2304 || s.experts < K || s.experts > 1024 || K != 6 || s.limit != 10 ||
@@ -529,6 +591,14 @@ struct TierSite::Impl {
             };
             const auto& layers = field(root, "layers").as_array();
             sources = static_cast<int>(field(root, "sources").size());
+            if (o.ooo_subset) {
+                if (o.verify_hash) throw std::invalid_argument("subset reads require whole-unit hash verification off");
+                const std::uint64_t codes = s.hidden*s.inter/2, scales = codes/16;
+                using Spans = std::vector<::strix::moe::SubsetSpan>;
+                subsets = std::make_unique<::strix::cuda::core::SubsetStreamer>(
+                    Spans{{0,codes},{2*codes,codes},{3*codes,scales},{3*codes+2*scales,scales}},
+                    Spans{{codes,codes},{3*codes+scales,scales}});
+            }
             for (unsigned l = 0; l < L; ++l) {
                 const auto& layer = layers.at(l);
                 const auto& parts = field(layer, "parts").as_array();
@@ -536,6 +606,13 @@ struct TierSite::Impl {
                     field(layer, "top_k").as_int() != K || ts_desc_layer_units(native, int(l)) != int(E) ||
                     ts_desc_unit_bytes(native, int(l)) != s.expert_bytes())
                     throw std::invalid_argument("invalid native MXFP4 layer " + std::to_string(l));
+                if (subsets) {
+                    const auto& part = parts.front();
+                    const auto& file = field(root, "sources").as_array().at(field(part,"source").as_int());
+                    sources_by_layer.push_back(::strix::moe::SubsetSource::open(field(file,"path").as_string().c_str(),
+                        field(part,"offset").as_int(), field(part,"stride").as_int(), s.expert_bytes(), E,
+                        o.weight_read.weight_dirs.c_str(), o.weight_read.drive_readers));
+                }
             }
         } else {
             if (!o.source) {
@@ -586,6 +663,36 @@ struct TierSite::Impl {
                 if (tiers[static_cast<std::size_t>(k)] != TS_TIER_RESIDENT && !pin[static_cast<std::size_t>(k)])
                     tiers[static_cast<std::size_t>(k)] = static_cast<std::uint8_t>(TS_TIER_DISK);
         }
+        if (subsets) {
+            // DG has no host-block borrow API. Transfer ownership of the
+            // planned pinned keys to immutable per-layer slabs. Never pay
+            // for a second pinned copy or move live weights under a reader.
+            STRIX_CUDA_CHECK(cudaMallocHost(&subset_routes.value, (E+2)*sizeof(unsigned)));
+            STRIX_CUDA_CHECK(cudaMallocHost(&subset_slots.value, E*sizeof(int)));
+            subset_layers.resize(L);
+            pinned_table.resize(tiers.size());
+            pinned_layers.resize(L);
+            const auto bytes = s.expert_bytes();
+            for (unsigned l = 0; l < L; ++l) {
+                auto first = tiers.begin() + l*E;
+                const auto n = std::count(first, first+E, TS_TIER_PINNED);
+                if (!n) continue;
+                pinned_bytes += n*bytes;
+                if (pinned_bytes + 2*bytes > o.host_bytes) throw std::runtime_error("subset pinned budget");
+                STRIX_CUDA_CHECK(cudaMallocHost(&pinned_layers[l].value, n*bytes));
+                auto* dst = pinned_layers[l].value;
+                const auto& src = sources_by_layer[l];
+                for (unsigned e = 0; e < E; ++e) {
+                    if (first[e] != TS_TIER_PINNED) continue;
+                    std::uint64_t got = 0;
+                    ts_check(ts_mfile_pread(src.file.get(), dst, bytes, src.offset + e*src.stride, &got), "pin subset");
+                    if (got != bytes) throw std::runtime_error("short pinned expert");
+                    pinned_table[l*E+e] = dst;
+                    dst += bytes;
+                    first[e] = TS_TIER_DISK;
+                }
+            }
+        }
         inclusive = o.inclusive_units != 0;
 #ifndef SS_DG_DISK_TIER
         if (inclusive) throw std::runtime_error("ds41 tier site: the inclusive share needs a tierstream with SS_DG_DISK_TIER");
@@ -594,6 +701,13 @@ struct TierSite::Impl {
         ts_budget_defaults(&b);
         b.device_bytes = o.device_bytes;
         b.host_pinned_bytes = o.host_bytes;
+        if (subsets) {
+            const auto staging = 2*s.expert_bytes();
+            if (o.host_bytes <= pinned_bytes+staging || o.device_bytes <= staging)
+                throw std::runtime_error("subset staging budget");
+            b.host_pinned_bytes -= pinned_bytes+staging;
+            // Device staging is already charged to the replica site reserve.
+        }
         b.margin_gib = 0;  // the caller's budgets are already net of its margins
         b.margin_fraction = 0;
         b.tier_mode = TS_TIER_MODE_EXCLUSIVE;
@@ -646,7 +760,7 @@ struct TierSite::Impl {
         so.dg_wb_defer = o.wb_defer ? 1U : 0U;
         so.dg_wb_stream = o.wb_stream ? 1U : 0U;  // explicit both ways: an older tierstream's default was 0
 #ifdef SS_DG_DISK_TIER
-        if (three_tier) {  // only then: a full pinned tier keeps the two-tier library path byte for byte
+        if (three_tier || subsets) {
             so.dg_disk_tier = 1U;
 #ifdef STRIX_HAVE_TIERSTREAM_SLOT_READY
             if (o.marginal_shadow) {
@@ -658,7 +772,7 @@ struct TierSite::Impl {
             // File speculation is host-only. A serial reader or zero landing
             // budget falls back to demand reads, never speculative arena slots.
 #ifdef SS_DG_LANDING
-            so.dg_landing_blocks = o.disk_prefetch ? o.disk_landings : 0U;
+            so.dg_landing_blocks = !subsets && o.disk_prefetch ? o.disk_landings : 0U;
             so.dg_disk_prefetch = so.dg_landing_blocks ? 1U : 0U;
 #ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
             // Grouped/permuted sites only expose a logical L+1 router.
@@ -668,7 +782,7 @@ struct TierSite::Impl {
             }
 #endif
 #endif
-            so.dg_disk_staging = o.disk_staging;
+            so.dg_disk_staging = subsets ? 1U : o.disk_staging;
 #if defined(SS_DG_DISK_QUEUE_ADAPT) && defined(SS_DG_DISK_QUEUE_AUTO)
             if (o.disk_queue_adapt && o.disk_queue != kDiskQueueAuto)
                 throw std::invalid_argument("adaptive FILE depth requires --disk-queue auto");
@@ -706,7 +820,7 @@ struct TierSite::Impl {
 #endif
 #endif
         }
-        so.dg_inclusive_blocks = o.inclusive_units;
+        so.dg_inclusive_blocks = subsets ? 0U : o.inclusive_units;
 #endif
         if (o.ce_pacing) {
             const auto p = rtx::ce_pacing(static_cast<std::uint32_t>(s.gate_expert_bytes()), static_cast<std::uint32_t>(s.down_expert_bytes()));
@@ -746,7 +860,7 @@ struct TierSite::Impl {
         ts_check(ts_stats_dg(c, &before), "stats");
     }
     void abort() noexcept {
-        if (resident()) { if (in_token) (void)cudaStreamSynchronize(step); in_token = false; return; }
+        if (resident() || subsets) { if (in_token) (void)cudaStreamSynchronize(step); in_token = false; return; }
         if (!c.value) return;
         // The close path publishes host_abort, joins readers and drains DMA.
         // It must see a device completion stamp to reclaim the arena. Fence
@@ -937,18 +1051,21 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
     if (m.physical.size()) scratch_shape.format = RoutedFormat::gguf_iq2_q2k;
     if (workspace.size() < moe_layer_workspace_bytes(capacity, scratch_shape)) throw std::invalid_argument("tier site MoE scratch");
     const MoeLayerScratch scratch = moe_layer_workspace_views(workspace.data(), capacity, scratch_shape);
-    const bool fork = !prompt && !m.pairs && m.predict && l + 1U < m.L && route_other;
+    const bool fork = !m.subsets && !prompt && !m.pairs && m.predict && l + 1U < m.L && route_other;
     const auto native_view = [&] {
         const auto& r = scratch.routes;
         return ::strix::cuda::core::Mxfp4Routes{static_cast<const std::uint8_t*>(m.v.parts[0].base),
             r.experts, r.begins, r.rows, r.slots, r.counts, x_f32, m.native_act.get(), raw,
             s.hidden, s.inter, std::min(rows*m.K, s.experts), s.limit};
     };
-    if (prompt && m.native_act.size()) {
+    if (m.subsets || (prompt && m.native_act.size())) {
         enqueue_moe_routes({ids, rows, m.K, s.experts, m.o.split, 0, 0, 0, scratch.routes_scratch, scratch.routes}, st);
-        const bool probe = m.o.prompt_probe && m.prompt_routes.value && rows >= 512 && l+1 < m.L && route_other;
-        if (probe) route_other(l+1, m.K, m.probe_scores.get(), m.probe_ids.get(), m.probe_weights.get(), st);
-        m.native_prompt(l, rows, ids, native_view(), st, probe, shared_expert, shared_join);
+        if (m.subsets) m.native_subsets(l, native_view(), st, shared_expert, shared_join);
+        else {
+            const bool probe = m.o.prompt_probe && m.prompt_routes.value && rows >= 512 && l+1 < m.L && route_other;
+            if (probe) route_other(l+1, m.K, m.probe_scores.get(), m.probe_ids.get(), m.probe_weights.get(), st);
+            m.native_prompt(l, rows, ids, native_view(), st, probe, shared_expert, shared_join);
+        }
     } else if (m.pairs) {
         if (shared_expert && !shared_join) shared_expert(st);
         MoeRoutesView routes;
@@ -1175,7 +1292,7 @@ void TierSite::set_predict(std::uint32_t k) {
         for (auto& group : impl_->groups) group->set_predict(k);
         return;
     }
-    if (impl_->resident()) return;
+    if (impl_->resident() || impl_->subsets) return;
     if (impl_->o.max_rows * k > kMaxPred || k > impl_->o.max_predict) throw std::invalid_argument("ds41 tier site: predict");
     impl_->predict = k;
 }
@@ -1185,7 +1302,7 @@ void TierSite::set_winpf(const TierWinpf& w) {
         for (auto& group : impl_->groups) group->set_winpf(w);
         return;
     }
-    if (impl_->resident()) return;
+    if (impl_->resident() || impl_->subsets) return;
     auto& m = *impl_;
     if (m.in_token) throw std::logic_error("ds41 tier site: set_winpf inside a token");
     ss_dg_winpf_params p;
@@ -1260,11 +1377,12 @@ void TierSite::begin_token(cudaStream_t stream) {
         m.next_hint = 2;
         for (unsigned g = 2; g < m.L; ++g) m.hints.value[g].count = 0;
     }
-    if (!m.resident()) ts_check(ts_begin(m.c, nullptr, 0), "begin");
+    if (m.subsets) { m.last = {}; m.subset_layers.assign(m.L, {}); }
+    if (!m.resident() && !m.subsets) ts_check(ts_begin(m.c, nullptr, 0), "begin");
     m.in_token = true;
     m.step = stream;
     m.fenced = false;
-    if (!m.resident()) ts_check(ts_dg_enqueue_begin(m.c, stream), "enqueue begin");
+    if (!m.resident() && !m.subsets) ts_check(ts_dg_enqueue_begin(m.c, stream), "enqueue begin");
 }
 
 void TierSite::poll_landings() {
@@ -1290,7 +1408,7 @@ void TierSite::finish_segments(cudaStream_t stream) {
     }
     auto& m = *impl_;
     if (!m.in_token || m.fenced || m.step != stream) throw std::logic_error("ds41 tier site: invalid token fence");
-    if (!m.resident()) ts_check(ts_dg_enqueue_end(m.c, stream), "enqueue end");
+    if (!m.resident() && !m.subsets) ts_check(ts_dg_enqueue_end(m.c, stream), "enqueue end");
     m.fenced = true;
 }
 
@@ -1307,8 +1425,8 @@ void TierSite::end_token(std::uint32_t rows) {
     }
     auto& m = *impl_;
     if (!m.in_token || !m.fenced) throw std::logic_error("ds41 tier site: incomplete token");
-    if (m.resident()) {
-        m.last.lookups = m.L * rows * m.K;
+    if (m.resident() || m.subsets) {
+        if (!m.subsets) m.last.lookups = m.L * rows * m.K;
         m.in_token = false;
         return;
     }
@@ -1384,6 +1502,7 @@ std::vector<TierLayer> TierSite::collect() {
         return result;
     }
     if (m.in_token) throw std::logic_error("ds41 tier site: collect inside a token");
+    if (m.subsets) return m.subset_layers;
     if (m.resident()) {
         std::vector<TierLayer> layers(m.L);
         for (auto& layer : layers) layer.ids = m.last.lookups / m.L;
@@ -1874,7 +1993,7 @@ std::uint64_t TierSite::predictor_bytes() const noexcept {
         return total;
     }
     const auto& m = *impl_;
-    return m.native_fp8.size() + (m.probe_scores.size() + m.probe_weights.size()) * sizeof(float) + m.probe_ids.size() * sizeof(unsigned) +
+    return (m.subsets ? 2*m.s.expert_bytes() : 0) + m.native_fp8.size() + (m.probe_scores.size() + m.probe_weights.size()) * sizeof(float) + m.probe_ids.size() * sizeof(unsigned) +
            m.native_act.size() * sizeof(float) + m.rot_lut_ws_buf.size() + (m.physical.size() + m.exported.size() + m.logical_slots.size() + m.d_pred.size()) * sizeof(std::uint32_t) + (m.d_scores.size() + m.d_pred_w.size()) * sizeof(float);
 }
 std::uint64_t TierSite::device_bytes() const noexcept {
@@ -1895,6 +2014,7 @@ std::uint64_t TierSite::host_bytes() const noexcept {
     }
     return impl_->before.blocks * impl_->s.expert_bytes() +
            (impl_->prompt_routes.value ? (std::size_t{impl_->o.prompt_rows} + 512) * impl_->K * sizeof(unsigned) : 0U) +
+           impl_->pinned_bytes + (impl_->subsets ? 2*impl_->s.expert_bytes() + (2*impl_->s.experts+2)*sizeof(unsigned) : 0) +
            (impl_->prompt_bits.value ? (impl_->s.experts / (impl_->native_act.size() ? 1 : 32) + 1) * sizeof(unsigned) : 0U);
 }
 

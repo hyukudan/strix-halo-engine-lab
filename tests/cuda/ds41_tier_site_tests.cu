@@ -568,7 +568,8 @@ void exercise_native() {
     opts.device_bytes = 3ULL << 30;
     opts.host_bytes = 1ULL << 30;
     opts.hits_first = true;
-    dc::TierSite site(parsed, shape, opts);
+    std::vector<std::vector<float>> samples;
+    std::vector<float> reference;
     dc::Stream stream;
     dc::DeviceBuffer<float> x, weights, shared, raw, y;
     dc::DeviceBuffer<unsigned> ids;
@@ -582,23 +583,39 @@ void exercise_native() {
     std::vector<unsigned> route(rows*k);
     for (unsigned i = 0; i < route.size(); ++i) route[i] = (5*i)%experts;
     ids.upload(route);
-    std::vector<float> reference;
-    for (unsigned n : {1U, rows, 4U, 6U}) {
-        const bool prompt = n == rows;
-        if (!prompt) site.begin_token(stream.get());
-        for (unsigned l = 0; l < opts.layers; ++l)
-            site.enqueue(l, n, {workspace.get(), workspace.size()}, {}, ids.get(), weights.get(), shared.get(),
-                         raw.get(), y.get(), {}, {}, stream.get(), nullptr, nullptr, nullptr, nullptr, nullptr, x.get(), prompt);
-        if (!prompt) site.finish_segments(stream.get());
-        stream.sync();
-        if (!prompt) site.end_token(n);
-        const auto result = raw.download(n*k*H);
-        if (prompt) reference = result;
-        for (unsigned i = 0; i < n*k; ++i) {
-            float ref = std::ldexp(1.f/(1.f+std::exp(-1.f)), int(route[i])-8);
-            require(std::abs(result[i*H]-ref) < ref*1.e-5f, "native routed contribution mismatch");
+    for (bool split : {false, true}) {
+        opts.ooo_subset = split;
+        unsigned sample = 0;
+        dc::TierSite site(parsed, shape, opts);
+        for (unsigned n : {1U, rows, 4U, 6U}) {
+            const bool prompt = n == rows;
+            if (!prompt) site.begin_token(stream.get());
+            for (unsigned l = 0; l < opts.layers; ++l) {
+                site.enqueue(l, n, {workspace.get(), workspace.size()}, {}, ids.get(), weights.get(), shared.get(),
+                             raw.get(), y.get(), {}, {}, stream.get(), nullptr, nullptr, nullptr, nullptr, nullptr, x.get(), prompt);
+                stream.sync();
+                const auto result = raw.download(n*k*H);
+                if (prompt && !split) reference = result;
+                for (const auto& data : {result, y.download(n*H)}) {
+                    if (!split) samples.push_back(data);
+                    else {
+                        const auto& expected = samples.at(sample++);
+                        require(expected.size() == data.size() &&
+                                std::memcmp(data.data(), expected.data(), data.size()*sizeof(float)) == 0,
+                                "native subset raw or combine changed bits");
+                    }
+                }
+                for (unsigned i = 0; i < n*k; ++i) {
+                    float ref = std::ldexp(1.f/(1.f+std::exp(-1.f)), int(route[i])-8);
+                    require(std::abs(result[i*H]-ref) < ref*1.e-5f, "native routed contribution mismatch");
+                }
+            }
+            if (!prompt) site.finish_segments(stream.get());
+            stream.sync();
+            if (!prompt) site.end_token(n);
         }
     }
+    opts.ooo_subset = false;
     opts.layer_span = strix::exec::SpanPolicy::native_file();
     opts.slots = 14;
     opts.spare_slots = opts.spare_target = 8;
