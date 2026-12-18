@@ -15,6 +15,17 @@ int main() {
     using strix::deepseek41::native_prompt_width;
     static_assert(native_prompt_bank(64) == 32 && native_prompt_bank(81) == 40);
     static_assert(native_prompt_bank(1) == 1);
+    using strix::deepseek41::native_prefix_budget;
+    using strix::deepseek41::native_prompt_pool;
+    constexpr auto wide = native_prompt_pool({5400, 80}, 1, false);
+    static_assert(wide.residents + wide.prompt_experts == 5480 && wide.prompt_experts == 256);
+    static_assert(native_prompt_pool({5400, 80}, 2, false).residents == 5400);
+    static_assert(native_prompt_pool({5400, 80}, 1, true).residents == 5400);
+    static_assert(native_prompt_pool({4096, 80}, 1, false).residents == 4096);
+    static_assert(native_prefix_budget(256, 8192, 384) == 128);
+    static_assert(native_prefix_budget(256, 2328, 384) == 37);
+    static_assert(native_prefix_budget(256, 1, 384) == 1);
+    static_assert(native_prefix_budget(80, 1, 192) == 40);
     constexpr auto off = native_slot_budget(5221, 37, false, 240);
     constexpr auto on = native_slot_budget(5221, 37, true, 240);
     static_assert(off.residents == on.residents && on.residents == 5184);

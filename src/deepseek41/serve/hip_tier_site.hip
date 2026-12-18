@@ -107,6 +107,13 @@ struct HipTierSite::State {
     unsigned long long passes = 0, launches = 0, cold = 0, probes = 0;
     ::strix::tier::Protection protection;
     unsigned prompt_experts = 0, prompt_prefix = 0;
+    hipEvent_t consumer_done = nullptr, map_ready = nullptr;
+    void snapshot_fence(void* stream) {
+        auto queue = static_cast<hipStream_t>(stream);
+        if (local_count != experts) return require_hip(hipStreamSynchronize(queue));
+        if (!map_ready) require_hip(hipEventCreateWithFlags(&map_ready, hipEventDisableTiming));
+        require_hip(hipEventRecord(map_ready, queue));
+    }
     unsigned prompt_pending = layers;
     unsigned prompt_full = 0, prompt_split = 0, prompt_refused = 0;
     unsigned long long* heat = nullptr;
@@ -179,6 +186,8 @@ struct HipTierSite::State {
     std::vector<std::int32_t> deferred_chunk;
     ~State() {
         if (loading.valid()) loading.wait();
+        if (consumer_done) (void)hipEventDestroy(consumer_done);
+        if (map_ready) (void)hipEventDestroy(map_ready);
         if (!save_path.empty()) {
             try { save(); }
             catch (const std::exception& e) { std::fprintf(stderr, "native residency save failed: %s\n", e.what()); }
@@ -236,7 +245,11 @@ struct HipTierSite::State {
         // The context is between tokens, under boundary and before the
         // loader starts. Only use this map as advice, never as a payload
         // address. make_resident remains authoritative for every layer.
-        auto rows = ::strix::exec::LayerSpanPrefill::sweep_keeps(layers, local_count, resident_slots,
+        auto slots = resident_slots;
+#ifdef STRIX_TS_PROMPT_TAIL
+        slots -= prompt_tail.slots();
+#endif
+        auto rows = ::strix::exec::LayerSpanPrefill::sweep_keeps(layers, local_count, slots,
             [&](unsigned l, unsigned e) { return ::strix::tier::RouteDirectory{mapped_slots}.lookup(l * local_count + e) >= 0; });
         for (unsigned l = 0; l < layers; ++l) {
             require_ts(protection.apply(ts_dg_keep, ctx.get(), static_cast<int>(l), rows[l].data(), static_cast<int>(rows[l].size())));
@@ -421,7 +434,9 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
         if (transient)
             o.dg_spare_slots = std::min<unsigned>(layers * b.dynamic_slots_per_layer,
                                                   static_cast<unsigned>(totals.n_disk + reserve));
-        const auto budget = native_slot_budget(totals.n_resident, reserve, transient, o.dg_spare_slots);
+        const auto budget = native_prompt_pool(native_slot_budget(totals.n_resident, reserve, transient,
+                                                                 o.dg_spare_slots), slice.world, !fixed.empty());
+        if (transient) o.dg_spare_slots = budget.prompt_experts;
         s.prompt_experts = budget.prompt_experts;
         if (transient && !s.prompt_experts) throw std::runtime_error("native experts: insufficient transient slots");
         if (!budget.residents) throw std::runtime_error("native experts: insufficient UMA for readers");
@@ -594,6 +609,13 @@ void* HipTierSite::borrow_prompt_bytes(std::uint64_t bytes) {
 #ifdef STRIX_TS_PROMPT_TAIL
     std::lock_guard lock(state_->boundary);
     auto& lease = state_->prompt_tail;
+    // A sweep needs two full layers in addition to the protected keys.
+    // The slot count below excludes the spare target reserved by the cache.
+    if (!bytes) return nullptr;
+    const auto slots = 1U + (bytes - 1U) / (3U * matrix);
+    if (!state_->banks && (slots > ::strix::exec::LayerSpanPrefill::sweep_spare(state_->resident_slots, state_->local_count) ||
+        std::any_of(state_->protection.rows.begin(), state_->protection.rows.end(),
+                    [](const auto& row) { return !row.empty(); }))) return nullptr;
     const auto status = lease.borrow(state_->ctx.get(), bytes);
     if (status == TS_E_CAPACITY) return nullptr;
     require_ts(status);
@@ -705,21 +727,22 @@ unsigned HipTierSite::prompt_experts() const { return state_->prompt_experts; }
 // Dense sweeps know the layer before attention starts. Lease the longest
 // prefix that fits the billed spares, counting only absent experts. A
 // capacity refusal changes no holds, so a conservative demand pass is safe.
-void HipTierSite::stage_prompt(unsigned layer) {
+void HipTierSite::stage_prompt(unsigned layer, unsigned rows) {
     auto& s = *state_;
     if (s.prompt_pending == layer) return; // already started by the previous MoE pass
     if (s.loading.valid() || s.staged != layers || (s.held != layers && s.held + 1U != layer))
         throw std::logic_error("overlapping prompt leases");
     s.prompt_pending = layer;
     s.prompt_prefix = 0;
-    s.loading = std::async(std::launch::async, [&s, layer] {
+    s.loading = std::async(std::launch::async, [&s, layer, rows] {
         require_hip(hipSetDevice(s.device));
+        if (s.map_ready) require_hip(hipEventSynchronize(s.map_ready));
         std::lock_guard lock(s.boundary);
         const auto present = s.prompt_residents(layer);
         std::array<unsigned, experts> local{};
         std::iota(local.begin(), local.begin() + s.local_count, 0U);
         const auto width = native_prompt_width(std::span(local).first(s.local_count),
-            native_prompt_bank(s.prompt_experts), [&](unsigned id) { return present[id]; });
+            native_prefix_budget(s.prompt_experts, rows, s.local_count), [&](unsigned id) { return present[id]; });
         std::array<std::int32_t, experts> ids{};
         std::iota(ids.begin(), ids.begin() + s.local_count, 0);
         const auto status = s.protection.apply(ts_dg_make_resident, s.ctx.get(), static_cast<int>(layer),
@@ -749,8 +772,9 @@ unsigned HipTierSite::join_prompt(unsigned layer) {
     std::lock_guard lock(s.boundary);
     if (s.prompt_pending != layer || (s.prompt_prefix && s.staged != layer))
         throw std::logic_error("wrong prompt lease");
-    // advance already fenced the previous consumer. Its hold stayed live
-    // through attention so the producer never had to wait at the boundary.
+    // A single-rank sweep can enqueue attention before retiring the old
+    // consumer. Its slots stay protected until this event completes.
+    if (s.held != layers && s.consumer_done) require_hip(hipEventSynchronize(s.consumer_done));
     if (s.held != layers)
         require_ts(s.protection.apply(ts_dg_keep, s.ctx.get(), static_cast<int>(s.held), nullptr, 0));
     s.held = std::exchange(s.staged, layers);
@@ -764,7 +788,7 @@ unsigned HipTierSite::join_prompt(unsigned layer) {
 unsigned HipTierSite::stage_chunk(unsigned layer, std::span<const unsigned> remaining, void* stream) {
     auto& s = *state_;
     if (s.held != layer || s.loading.valid() || remaining.empty()) throw std::logic_error("invalid prompt handoff");
-    require_hip(hipStreamSynchronize(static_cast<hipStream_t>(stream))); // private map is complete
+    s.snapshot_fence(stream);
     std::lock_guard lock(s.boundary);
     const auto present = s.prompt_residents(layer);
     const auto bank = native_prompt_bank(s.prompt_experts);
@@ -775,6 +799,7 @@ unsigned HipTierSite::stage_chunk(unsigned layer, std::span<const unsigned> rema
     for (auto id : remaining.first(width)) demand.push_back(static_cast<std::int32_t>(id - s.first_expert));
     s.loading = std::async(std::launch::async, [&s, layer, demand = std::move(demand)]() mutable {
         require_hip(hipSetDevice(s.device));
+        if (s.map_ready) require_hip(hipEventSynchronize(s.map_ready));
         std::lock_guard guard(s.boundary);
         const auto status = s.protection.apply(ts_dg_make_resident, s.ctx.get(), static_cast<int>(layer),
                                                demand.data(), static_cast<int>(demand.size()));
@@ -800,12 +825,12 @@ void HipTierSite::join_chunk(void* stream) {
     require_ts(s.protection.apply(ts_dg_make_resident, s.ctx.get(), layer,
                                   demand.data(), static_cast<int>(demand.size())));
 }
-void HipTierSite::lookahead_prompt(unsigned layer, unsigned end, void* stream) {
+void HipTierSite::lookahead_prompt(unsigned layer, unsigned end, unsigned rows, void* stream) {
     auto& s = *state_;
     if (s.held != layer || s.prompt_experts < 2U || layer + 1U >= end) return;
     // Finish the private snapshot before the producer publishes a new map.
-    require_hip(hipStreamSynchronize(static_cast<hipStream_t>(stream)));
-    stage_prompt(layer + 1U);
+    s.snapshot_fence(stream);
+    stage_prompt(layer + 1U, rows);
 }
 void HipTierSite::hold_union(unsigned layer, std::span<const unsigned> ids, unsigned k, double coverage, unsigned warm,
                              std::span<const unsigned> predictions) {
@@ -883,6 +908,11 @@ void HipTierSite::hold_union(unsigned layer, std::span<const unsigned> ids, unsi
 }
 void HipTierSite::advance(unsigned layer, void* stream, bool partial) {
     auto& s = *state_;
+    if (s.prompt_pending != layers && s.local_count == experts) {
+        if (!s.consumer_done) require_hip(hipEventCreateWithFlags(&s.consumer_done, hipEventDisableTiming));
+        require_hip(hipEventRecord(s.consumer_done, static_cast<hipStream_t>(stream)));
+        return;
+    }
     require_hip(hipStreamSynchronize(static_cast<hipStream_t>(stream)));
     // A dense successor owns the other bank. Defer the host join until
     // its routes are consumed, letting I/O overlap the next attention.
