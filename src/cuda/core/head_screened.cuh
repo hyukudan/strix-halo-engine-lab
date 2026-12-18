@@ -42,6 +42,7 @@
 #include "core/streaming_weight_load.hpp"
 #include "dense/rows_bf16_epilogue.cuh"
 #include "head_argmax.cuh"
+#include "head_screened_compact.cuh"
 #include "resident_tail.cuh"
 #include "strix/head_argmax.hpp"
 
@@ -57,15 +58,6 @@ using plan::HeadSpec;
 using plan::Launch;
 using plan::PlaneView;
 using plan::State;
-
-// Order-preserving key of a finite or infinite float (larger value -> larger key); 0 is below every key.
-__device__ __forceinline__ unsigned order_key(float v) {
-    const unsigned b = __float_as_uint(v);
-    return (b & 0x80000000U) != 0U ? ~b : (b | 0x80000000U);
-}
-__device__ __forceinline__ float key_value(unsigned k) {
-    return __uint_as_float((k & 0x80000000U) != 0U ? (k & 0x7fffffffU) : ~k);
-}
 
 // The incumbent post-transform: the same function row_transforms::Bf16Softcap applies.
 __device__ __forceinline__ float head_transform(float y, float cap) {
@@ -296,18 +288,10 @@ __global__ void __launch_bounds__(plan::kCompactThreads) compact_kernel(const fl
     upper += std::size_t{blockIdx.y} * strides.upper;
     ids += std::size_t{blockIdx.y} * strides.ids;
     const float threshold = head_transform(key_value(key), cap);
-    const unsigned lane = threadIdx.x & 31U;
     for (unsigned base = blockIdx.x * plan::kCompactThreads; base < rows; base += gridDim.x * plan::kCompactThreads) {
         const unsigned i = base + threadIdx.x;
         const bool hit = i < rows && head_transform(upper[i], cap) >= threshold;
-        const unsigned mask = __ballot_sync(0xffffffffU, hit);
-        if (mask == 0U) continue;
-        const unsigned leader = static_cast<unsigned>(__ffs(static_cast<int>(mask))) - 1U;
-        unsigned first = 0U;
-        if (lane == leader) first = atomicAdd(&st.count, static_cast<unsigned>(__popc(mask)));
-        first = __shfl_sync(0xffffffffU, first, static_cast<int>(leader));
-        const unsigned slot = first + static_cast<unsigned>(__popc(mask & ((1U << lane) - 1U)));
-        if (hit && slot < capacity) ids[slot] = i;
+        append_candidate(hit, i, capacity, ids, &st.count);
     }
 }
 
