@@ -3,6 +3,7 @@
 #include "strix/cuda/ds41_layer_core.hpp"
 #include "strix/head_argmax.hpp"
 #include "strix/cuda/core/dense.hpp"
+#include "strix/cuda/core/screened_q8.hpp"
 
 #include "ds41_cuda_common.cuh"
 
@@ -434,7 +435,15 @@ void LayerCore::ffn_output(std::uint32_t layer, cudaStream_t s) {
     tap(label("hc_post", layer, "ffn", "pre_carry"), b_.pre_carry.get(), 4U);
 }
 
-void LayerCore::head(cudaStream_t s, bool last_only, const float* stream) {
+void LayerCore::prepare_screen(cudaStream_t s) {
+    const auto bytes = ::strix::cuda::core::screened_q8::bytes(head_tiled());
+    if (!bytes) return;
+    screen_.resize(bytes);
+    ::strix::cuda::core::screened_q8::prepare(head_tiled(), screen_.get(), s);
+    STRIX_CUDA_CHECK(cudaGetLastError());
+}
+
+void LayerCore::head(cudaStream_t s, bool last_only, const float* stream, bool screen) {
     require(has_head_, "layer core without the head");
     // Compact the head outputs at row zero. The layer state still spans the full tile.
     const std::uint32_t count = last_only ? 1U : rows_;
@@ -456,7 +465,12 @@ void LayerCore::head(cudaStream_t s, bool last_only, const float* stream) {
     v.x = b_.xa.view();
     v.x.rows = count;
     v.out = b_.logits.get();
-    enqueue_q8_0_a8(v, s);
+    if (screen && screen_.get() && !tap_) {
+        ::strix::cuda::core::screened_q8::enqueue(v.tiled, v.x, screen_.get(), v.out, s);
+        STRIX_CUDA_CHECK(cudaGetLastError());
+    } else {
+        enqueue_q8_0_a8(v, s);
+    }
     if (tap_) tap_(label("head", 0xffffffffU, "", "logits"), b_.logits.get(), count, g_.vocab, g_.vocab);
     enqueue_argmax({b_.logits.get(), count, g_.vocab, 0, 0, b_.candidates.get(), b_.candidates.get() + max_rows_}, s);
     if (tap_) tap_(label("argmax", 0xffffffffU, "", "token"), reinterpret_cast<const float*>(b_.candidates.get()), count, 3U, 3U);

@@ -136,6 +136,13 @@ void invalid_values(Head head) {
 }  // namespace
 
 int main() {
+    static_assert(plan::Q8Window::admits(129280, 5120, 1));
+    static_assert(plan::Q8Window::admits(129280, 5120, 8));
+    static_assert(!plan::Q8Window::admits(129280, 5120, 0));
+    static_assert(!plan::Q8Window::admits(129280, 5120, 9));
+    static_assert(!plan::Q8Window::admits(129281, 5120, 2));
+    static_assert(!plan::Q8Window::admits(129280, 5136, 2));
+    static_assert(!plan::Q8Window::admits(129280, 8224, 2));
     static_assert(plan::kPackedPass2Threads == packed::kRescoreWaves * 32U, "pass-2 block is the rescore block");
     static_assert(plan::kPackedPass2Threads <= 1024U, "packed pass-2 block fits a launch");
     for (const auto head : {Head::int8_packed, Head::bf16}) {

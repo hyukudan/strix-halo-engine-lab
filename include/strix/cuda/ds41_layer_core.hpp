@@ -102,7 +102,8 @@ public:
     void ffn_input(std::uint32_t layer, cudaStream_t s);
     void ffn_core(std::uint32_t layer, cudaStream_t s);     // router + shared expert
     void ffn_output(std::uint32_t layer, cudaStream_t s);   // reads buffers().y
-    void head(cudaStream_t s, bool last_only = false, const float* stream = nullptr);                             // logits + candidates
+    void prepare_screen(cudaStream_t s);
+    void head(cudaStream_t s, bool last_only = false, const float* stream = nullptr, bool screen = false);                             // logits + candidates
     [[nodiscard]] DenseOnfly dense_onfly() const noexcept { return onfly_; }
     struct OnflyStats {
         std::uint32_t tensors = 0;
@@ -122,6 +123,7 @@ private:
     const std::uint16_t* embed_table_ = nullptr;
     const float* output_norm_ = nullptr;
     Q8TiledBuffer output_;
+    DeviceBuffer<std::uint8_t> screen_;
     bool has_head_ = false;
     bool fuse_hc_ = false, fuse_shared_ = false;
     DenseOnfly onfly_ = DenseOnfly::off;

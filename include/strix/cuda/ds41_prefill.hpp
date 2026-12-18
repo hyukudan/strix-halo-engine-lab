@@ -201,6 +201,7 @@ struct CudaPrefillOptions {
 
     // ---- incremental decode (step(): R <= decode_rows rows after a run(), an import_state() or a previous step) ----
     // Separate admission from verify. Both use the same physical step buffers and attention state.
+    bool screened_lm_head = false;  // token-only decode and verification
     bool share_step_storage = false;           // serialized decode-only replica, no simultaneous run()
     std::uint32_t prompt_rows = 0;                 // decode-only eager layer sweep, at most 128 (tiered pairs 4096, native spans 16384)
     // A compact native span only evaluates the final prompt logit.
