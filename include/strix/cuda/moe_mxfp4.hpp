@@ -10,7 +10,7 @@ struct Mxfp4Routes {
     const std::uint8_t* arena;
     const unsigned *experts, *begins, *rows, *slots, *counts;
     const float* input;
-    float *act, *raw; // indexed by contribution slot, widths inter and hidden
+    float *act, *raw; // inter and hidden widths, respectively. Raw always uses contribution slots.
     unsigned hidden, inter, groups;
     float limit;
     // Optional prompt range in the logical union. Decode experts are already arena slots.
@@ -21,7 +21,13 @@ struct Mxfp4Routes {
     // first=0 on one stream with unchanged input and workspace throughout.
     std::uint8_t* packed_x = nullptr;
     unsigned input_rows = 0, entries = 0;
+    // A compact tile indexes intermediate rows by sorted route entry.
+    // The down projection still scatters to the original contribution slot.
+    unsigned entry_begin = 0, entry_end = 0, act_capacity = 0;
 };
+constexpr unsigned mxfp4_act_rows(unsigned rows, bool compact) {
+    return compact && rows > 1024U ? 1024U : rows;
+}
 constexpr std::size_t mxfp4_prompt_bytes(std::size_t rows, unsigned hidden,
                                          std::size_t entries, unsigned inter) {
     return (rows * hidden + entries * inter) / 32 * 33;

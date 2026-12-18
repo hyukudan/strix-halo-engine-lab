@@ -159,6 +159,8 @@ public:
     // Layer `layer`'s MoE site on `stream` (the step's first layer is layer 0; route_other launches another layer's
     // router on this layer's input). shared_join (CudaMoeSite::shared_join): the shared expert runs on the engine's side
     // branch, joined before the combine; hc_* (CudaMoeSite::hc_*): the FFN hc_expand folded into the combine.
+    // Only during an eager native prompt, between completed token transactions.
+    [[nodiscard]] std::span<float> prompt_stream();
     void enqueue(std::uint32_t layer, std::uint32_t rows, std::span<std::uint8_t> workspace, const A8Rows& x, const std::uint32_t* ids, const float* weights, float* shared, float* raw, float* y,
                  const std::function<void(cudaStream_t)>& shared_expert,
                  const std::function<void(std::uint32_t, std::uint32_t, float*, std::uint32_t*, float*, cudaStream_t)>& route_other, cudaStream_t stream,

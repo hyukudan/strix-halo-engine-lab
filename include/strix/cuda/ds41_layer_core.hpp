@@ -66,7 +66,7 @@ struct LayerCoreBuffers {
     DeviceBuffer<float> logits;
     // In a serialized step, split K completes before the routed site, which
     // completes before head. None of the three spans cross a step boundary.
-    void reserve_step_storage(const LayerCoreGeometry& g, bool head, bool share);
+    void reserve_step_storage(const LayerCoreGeometry& g, bool head, bool share, std::uint32_t logit_rows = 0);
     [[nodiscard]] DeviceBuffer<float>& split_storage() noexcept {
         return shared_storage ? logits : split_scratch;
     }
@@ -85,11 +85,13 @@ public:
     // head) are also converted to nvfp4-a8-v1 images from the same staged Q8_0 bytes; free keeps no tiled Q8_0 form
     // of them.
     LayerCore(TensorFile& file, std::uint32_t first, std::uint32_t end, bool embed, bool head, std::uint32_t max_rows,
-              cudaStream_t stream, bool share_step_storage = false, DenseOnfly onfly = DenseOnfly::off);
+              cudaStream_t stream, bool share_step_storage = false, DenseOnfly onfly = DenseOnfly::off, std::uint32_t compact_rows = 0,
+              bool external_prompt_stream = false);
     [[nodiscard]] const LayerCoreGeometry& geometry() const noexcept { return g_; }
     [[nodiscard]] LayerCoreBuffers& buffers() noexcept { return b_; }
     [[nodiscard]] const LayerCoreWeights& weights(std::uint32_t layer) const { return *layers_.at(layer - first_); }
     void set_tap(LayerCoreTap tap) { tap_ = std::move(tap); }
+    std::uint32_t attention_rows() const { return attention_rows_; }
     void set_rows(std::uint32_t rows);
     void set_decode_fusions(bool hc, bool shared) noexcept { fuse_hc_ = hc; fuse_shared_ = shared; }
 
@@ -100,7 +102,7 @@ public:
     void ffn_input(std::uint32_t layer, cudaStream_t s);
     void ffn_core(std::uint32_t layer, cudaStream_t s);     // router + shared expert
     void ffn_output(std::uint32_t layer, cudaStream_t s);   // reads buffers().y
-    void head(cudaStream_t s, bool last_only = false);                             // logits + candidates
+    void head(cudaStream_t s, bool last_only = false, const float* stream = nullptr);                             // logits + candidates
     [[nodiscard]] DenseOnfly dense_onfly() const noexcept { return onfly_; }
     struct OnflyStats {
         std::uint32_t tensors = 0;
@@ -114,6 +116,7 @@ private:
     void tap(const std::string& label, const float* p, std::uint32_t count, std::uint32_t stride = 0) const;
     std::string label(const char* op, std::uint32_t layer, const char* site, const char* buffer) const;
     LayerCoreGeometry g_;
+    std::uint32_t attention_rows_ = 0;
     std::uint32_t first_ = 0, end_ = 0, rows_ = 0, max_rows_ = 0;
     std::vector<std::unique_ptr<LayerCoreWeights>> layers_;
     const std::uint16_t* embed_table_ = nullptr;

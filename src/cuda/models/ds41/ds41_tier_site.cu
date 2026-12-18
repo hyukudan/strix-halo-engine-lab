@@ -189,6 +189,11 @@ struct TierSite::Impl {
     std::future<ss_status> lookahead;
     Ids predicted;
     unsigned ring_width = 0;
+#ifdef STRIX_TS_PROMPT_LANDINGS
+    static constexpr unsigned probe_depth = 2;
+#else
+    static constexpr unsigned probe_depth = 1;
+#endif
     DeviceBuffer<unsigned> probe_ids;
     DeviceBuffer<float> probe_scores, probe_weights;
     Handle<unsigned*, cudaFreeHost> prompt_routes;
@@ -254,7 +259,8 @@ struct TierSite::Impl {
         // A completely protected layer needs neither a host union nor a
         // new hold. Extend the previous consumer event through this layer
         // so the next cache mutation also waits for this snapshot.
-        if (span && layer && pending_layer >= 0 && !protected_ids.empty() &&
+        const bool compact = span && rows > ::strix::cuda::core::mxfp4_act_rows(rows, true);
+        if (!compact && span && layer && pending_layer >= 0 && !protected_ids.empty() &&
             protected_ids[layer].size() == s.experts) {
             join_lookahead();
             if (shared_expert && !shared_join) shared_expert(stream);
@@ -269,8 +275,6 @@ struct TierSite::Impl {
         auto* ids = prompt_bits.value;
         if (span) {
             STRIX_CUDA_CHECK(cudaMemcpyAsync(prompt_routes.value, routes, count * sizeof(unsigned), cudaMemcpyDeviceToHost, stream));
-            if (probe) STRIX_CUDA_CHECK(cudaMemcpyAsync(prompt_routes.value + count, probe_ids.get(),
-                512U * K * sizeof(unsigned), cudaMemcpyDeviceToHost, stream));
         } else {
             STRIX_CUDA_CHECK(cudaMemcpyAsync(ids, view.experts, view.groups * sizeof(unsigned), cudaMemcpyDeviceToHost, stream));
             STRIX_CUDA_CHECK(cudaMemcpyAsync(ids + s.experts, view.counts, sizeof(unsigned), cudaMemcpyDeviceToHost, stream));
@@ -333,6 +337,23 @@ struct TierSite::Impl {
             // Keep the original residents and any speculative hits until
             // their final group. Only the misses require placement.
             misses = job.plan.reads;
+#ifdef STRIX_TS_PROMPT_LANDINGS
+            // Submit both probes before the first group upload. Leave current
+            // demand on the striped staging queue so it cannot starve hints.
+            if (!next.empty()) {
+                ts_check(ts_dg_prefetch_landings(c, g+1, next.data(), int(next.size())), "prompt landings");
+                ++prompt_prefetches;
+            }
+            if (probe && layer + 2 < L) {
+                const std::span<const unsigned> sample(prompt_routes.value + count + 512U*K, 512U*K);
+                const auto ids2 = Plan::predictions(sample, s.experts, 32U);
+                if (!ids2.empty()) {
+                    Ids ahead(ids2.begin(), ids2.end());
+                    ts_check(ts_dg_prefetch_landings(c, g+2, ahead.data(), int(ahead.size())), "second prompt lookahead");
+                    ++prompt_prefetches;
+                }
+            }
+#endif
         } else {
             const unsigned n = ids[s.experts];
             if (!n || n > view.groups || *std::max_element(ids, ids+n) >= s.experts)
@@ -346,6 +367,14 @@ struct TierSite::Impl {
             view.packed_x = native_fp8.get();
             view.input_rows = rows;
             view.entries = rows * K;
+            // routes_scan emits experts in increasing ID order. Count the
+            // already copied routes without another device-to-host fence.
+            std::vector<unsigned> counts;
+            if (compact) {
+                counts.resize(s.experts);
+                for (std::size_t i = 0; i < count; ++i) ++counts.at(prompt_routes.value[i]);
+                view.act_capacity = unsigned(native_act.size() / s.inter);
+            }
             Ids retained = base;
             for (unsigned first = 0; first < n; first += width) {
                 const unsigned end = std::min(first+width, n);
@@ -372,16 +401,23 @@ struct TierSite::Impl {
                     HeldSlot{v, layer}, view.experts+first, logical_slots.get(), view.groups);
                 STRIX_CUDA_CHECK(cudaGetLastError());
                 STRIX_CUDA_CHECK(cudaEventRecord(ev_fork[layer], stream));
-                STRIX_CUDA_CHECK(::strix::cuda::core::enqueue_mxfp4(view, stream, o.native_mxfp4_fast));
+                if (compact) {
+                    unsigned limit = view.entry_end;
+                    for (unsigned i = first; i < end; ++i) limit += counts[demand[i]];
+                    while (view.entry_end < limit) {
+                        view.entry_begin = view.entry_end;
+                        view.entry_end = std::min(limit, view.entry_begin + view.act_capacity);
+                        STRIX_CUDA_CHECK(::strix::cuda::core::enqueue_mxfp4(view, stream, o.native_mxfp4_fast));
+                    }
+                } else {
+                    STRIX_CUDA_CHECK(::strix::cuda::core::enqueue_mxfp4(view, stream, o.native_mxfp4_fast));
+                }
                 STRIX_CUDA_CHECK(cudaEventRecord(prompt_done, stream));
             }
             pending_hot = std::move(hot);
             pending_layer = g;
+#ifndef STRIX_TS_PROMPT_LANDINGS
             if (!next.empty()) {
-#ifdef STRIX_TS_PROMPT_LANDINGS
-                ts_check(ts_dg_prefetch_landings(c, g+1, next.data(), int(next.size())), "prompt landings");
-                ++prompt_prefetches;
-#else
                 // ABI without landing submission. Serialize cache mutations
                 // on the snapshot event, never on the MoE completion event.
                 int device;
@@ -394,8 +430,8 @@ struct TierSite::Impl {
                     STRIX_CUDA_CHECK(cudaEventSynchronize(ev_fork[g]));
                     return ts_dg_make_resident(c, g+1, next.data(), int(next.size()));
                 });
-#endif
             }
+#endif
         } catch (...) {
             (void)cudaStreamSynchronize(stream);
             (void)ts_dg_keep(c, g, nullptr, 0);
@@ -441,14 +477,16 @@ struct TierSite::Impl {
                 if (props.major != 12 || props.minor != 0)
                     throw std::invalid_argument("MXFP4 FP8 candidate requires sm_120a");
             }
-            native_act.resize(std::size_t{std::max(o.max_rows, o.prompt_rows)} * K * s.inter);
+            const auto act_rows = ::strix::cuda::core::mxfp4_act_rows(o.prompt_rows,
+                o.layer_span.dense_coverage > 0 && o.spare_slots >= 4);
+            native_act.resize(std::size_t{std::max(o.max_rows, act_rows)} * K * s.inter);
             if (o.prompt_rows) {
                 if (o.native_mxfp4_fast)
                     native_fp8.resize(::strix::cuda::core::mxfp4_prompt_bytes(
-                        o.prompt_rows, s.hidden, std::size_t{o.prompt_rows} * K, s.inter));
+                        o.prompt_rows, s.hidden, std::size_t{act_rows} * K, s.inter));
                 logical_slots.resize(s.experts);
                 if (o.layer_span.dense_coverage > 0 && o.spare_slots >= 4) {
-                    STRIX_CUDA_CHECK(cudaMallocHost(&prompt_routes.value, (std::size_t{o.prompt_rows} + 512) * K * sizeof(unsigned)));
+                    STRIX_CUDA_CHECK(cudaMallocHost(&prompt_routes.value, (std::size_t{o.prompt_rows} + probe_depth * 512) * K * sizeof(unsigned)));
                     probe_ids.resize(512U * K);
                     probe_weights.resize(512U * K);
                     probe_scores.resize(512U * s.experts);
@@ -879,6 +917,21 @@ TierSite::TierSite(const MoeShape& shape, const TierSiteOptions& opt, const Tier
     }
 }
 
+std::span<float> TierSite::prompt_stream() {
+    auto& m = *impl_;
+    // Protocol 1 retires both demand banks at end_token. Between tokens
+    // make_resident can only write the persistent slots, never these banks.
+    // The guard follows both banks and must remain untouched.
+    const auto& part = m.v.parts[0];
+    const auto banks = bank_slots(m.o.max_rows, m.K) - 1U;
+    if (m.in_token || !m.native_act.size() || m.v.protocol != 1 || m.v.n_parts != 1 ||
+        m.v.guard_slot != m.o.slots + banks || m.v.slots != m.v.guard_slot + 1U ||
+        part.stride != m.s.expert_bytes())
+        throw std::logic_error("native prompt requires idle contiguous demand banks");
+    auto* base = static_cast<std::uint8_t*>(part.base) + m.o.slots * part.stride;
+    return {reinterpret_cast<float*>(base), banks * part.stride / sizeof(float)};
+}
+
 void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8_t> workspace, const A8Rows& x, const std::uint32_t* ids, const float* weights, float* shared, float* raw, float* y,
                        const std::function<void(cudaStream_t)>& shared_expert,
                        const std::function<void(std::uint32_t, std::uint32_t, float*, std::uint32_t*, float*, cudaStream_t)>& route_other, cudaStream_t st,
@@ -947,7 +1000,16 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
     if (prompt && m.native_act.size()) {
         enqueue_moe_routes({ids, rows, m.K, s.experts, m.o.split, 0, 0, 0, scratch.routes_scratch, scratch.routes}, st);
         const bool probe = m.o.prompt_probe && m.prompt_routes.value && rows >= 512 && l+1 < m.L && route_other;
-        if (probe) route_other(l+1, m.K, m.probe_scores.get(), m.probe_ids.get(), m.probe_weights.get(), st);
+        if (probe) {
+            // Order probe copies on the route stream and reuse the GPU scratch.
+            // native_prompt fences them together with the actual route matrix.
+            for (unsigned d = 1; d <= Impl::probe_depth && l + d < m.L; ++d) {
+                route_other(l+d, m.K, m.probe_scores.get(), m.probe_ids.get(), m.probe_weights.get(), st);
+                auto* dst = m.prompt_routes.value + (std::size_t{rows} + (d-1)*512U) * m.K;
+                STRIX_CUDA_CHECK(cudaMemcpyAsync(dst, m.probe_ids.get(), 512U * m.K * sizeof(unsigned),
+                                                 cudaMemcpyDeviceToHost, st));
+            }
+        }
         m.native_prompt(l, rows, ids, native_view(), st, probe, shared_expert, shared_join);
     } else if (m.pairs) {
         if (shared_expert && !shared_join) shared_expert(st);
@@ -1894,7 +1956,7 @@ std::uint64_t TierSite::host_bytes() const noexcept {
         return total;
     }
     return impl_->before.blocks * impl_->s.expert_bytes() +
-           (impl_->prompt_routes.value ? (std::size_t{impl_->o.prompt_rows} + 512) * impl_->K * sizeof(unsigned) : 0U) +
+           (impl_->prompt_routes.value ? (std::size_t{impl_->o.prompt_rows} + Impl::probe_depth * 512) * impl_->K * sizeof(unsigned) : 0U) +
            (impl_->prompt_bits.value ? (impl_->s.experts / (impl_->native_act.size() ? 1 : 32) + 1) * sizeof(unsigned) : 0U);
 }
 

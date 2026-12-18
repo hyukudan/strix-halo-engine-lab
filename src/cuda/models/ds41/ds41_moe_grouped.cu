@@ -42,6 +42,11 @@ LayerSpace carve(void* base, std::uint32_t capacity, const MoeShape& s) {
     w.routes.low_counts = static_cast<std::uint32_t*>(take(4U * capacity));
     w.routes.counts = static_cast<std::uint32_t*>(take(8U));
     w.scratch = static_cast<std::uint32_t*>(take(4U * s.experts));
+    if (s.format == RoutedFormat::native_mxfp4) {
+        // The native site owns its own activation and FP8 tiles.
+        w.bytes = at;
+        return w;
+    }
     if (s.is_rot_lut()) {
         w.rot_lut = rot_lut_workspace_views(take(rot_lut_workspace_bytes(capacity, s)), capacity, s);
         w.bytes = at;

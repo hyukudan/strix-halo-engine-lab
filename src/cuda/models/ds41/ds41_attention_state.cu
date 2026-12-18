@@ -155,7 +155,8 @@ void AttentionState::enqueue_layer(std::uint32_t layer, const LayerWeights& w, c
     if (!o.allocate_workspace || o.decoder_rows != 0U || o.candidate_rows != 0U)
         throw std::logic_error("ds41 cuda attention: enqueue_layer needs its full workspace and row layout");
     if (layer < o.first_layer || layer >= o.end_layer) throw std::invalid_argument("ds41 cuda attention: layer outside the range");
-    if (io.rows == 0U || io.rows > o.max_rows || io.pos_bound >= o.max_positions || io.pos_bound + 1U < io.rows)
+    if (io.rows == 0U || io.rows > o.max_rows || io.row_offset > o.max_rows - io.rows ||
+        (o.projection_rows && io.rows > o.projection_rows) || io.pos_bound >= o.max_positions || io.pos_bound + 1U < io.rows)
         throw std::invalid_argument("ds41 cuda attention: rows 1..max_rows, positions below max_positions");
     const auto& r = I.plan[layer];
     const auto& c = I.caches[layer];
@@ -204,7 +205,7 @@ void AttentionState::enqueue_layer(std::uint32_t layer, const LayerWeights& w, c
         v.pos = io.pos;
         v.state = c.carry;
         v.state_valid = c.carry_valid;
-        v.stash = c.carry_rows;
+        v.stash = c.carry_rows ? c.carry_rows + std::size_t{io.row_offset} * 2U * kHeadDim : nullptr;
         v.kv_cache = c.kv_cache;
         v.idx_cache = c.idx_cache;
         enqueue_compress(v, stream);
@@ -238,12 +239,12 @@ void AttentionState::enqueue_layer(std::uint32_t layer, const LayerWeights& w, c
             sv.pool = r.candidate_source ? Pool::candidate_source : r.candidate_user ? Pool::candidate_user : Pool::plain;
             sv.pos = io.pos + w0;
             sv.scores = I.scores;
-            sv.candidates = candidates_ + std::size_t{w0} * cand_stride_;
+            sv.candidates = candidates_ + std::size_t{io.row_offset + w0} * cand_stride_;
             sv.cand_stride = cand_stride_;
             sv.block_keys = I.block_keys;
             sv.survivors = I.survivors;
-            sv.idx = c.idx + std::size_t{w0} * kTopK;
-            sv.idx_count = c.idx_count + w0;
+            sv.idx = c.idx + std::size_t{io.row_offset + w0} * kTopK;
+            sv.idx_count = c.idx_count + io.row_offset + w0;
             if (sv.pool != Pool::plain && candidates_ == nullptr) throw std::logic_error("ds41 cuda attention: no candidate pool");
             enqueue_select(sv, stream);
         }
@@ -260,8 +261,8 @@ void AttentionState::enqueue_layer(std::uint32_t layer, const LayerWeights& w, c
         if (r.ratio != 0U) {
             const auto& ic = I.caches[static_cast<std::size_t>(r.index_source)];
             av.kv_cache = I.caches[static_cast<std::size_t>(r.kv_source)].kv_cache;
-            av.idx = ic.idx + std::size_t{w0} * kTopK;
-            av.idx_count = ic.idx_count + w0;
+            av.idx = ic.idx + std::size_t{io.row_offset + w0} * kTopK;
+            av.idx_count = ic.idx_count + io.row_offset + w0;
         }
         av.partial = I.partial;
         av.o = io.o + std::size_t{w0} * kHeads * kHeadDim;

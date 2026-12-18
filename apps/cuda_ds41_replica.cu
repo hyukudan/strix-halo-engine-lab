@@ -1747,6 +1747,8 @@ int main(int argc, char** argv) {
         o.slots = 0;  // no expert bytes of its own (and no background expert loader): the MoE sites are TierSite's
         o.decode_rows = 8;
         o.share_step_storage = true;
+        o.compact_span = layer_span_prefill && !qual && !chat_logits && serve_dir.empty();
+        o.external_prompt_stream = o.compact_span && max_rows >= 6U && o.prompt_rows >= 8192U;
         o.decode_only = true;  // the replica imports its state and only decodes: no prefill buffers (~1.4 GiB at 2K)
         o.decode_graphs = !stream_pairs && !no_decode_graphs;
         // An eager first window waits on the host for file rows between
@@ -1913,10 +1915,14 @@ int main(int argc, char** argv) {
             ~HostRows() { if (p) cudaFreeHost(p); }
         } hidden_map;
         // STRIX_DS41_REPLICA_MAPPED_HIDDEN=1: the mapped capture also on one GPU (qualifies it in csmoke on a single GPU)
-        const bool force_mapped = strix::envcfg::flag("STRIX_DS41_REPLICA_MAPPED_HIDDEN", false);
+        const bool force_mapped = strix::envcfg::flag("STRIX_DS41_REPLICA_MAPPED_HIDDEN",
+            o.compact_span && o.prompt_rows >= 8192U);
         if ((load_drafter && ddev != target_device) || (force_mapped && (load_drafter || o.stream_hashes)))
             STRIX_CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&hidden_map.p), std::size_t{o.step_capacity()} * 3U * shape.hidden * sizeof(float),
                                            cudaHostAllocPortable | cudaHostAllocMapped));
+        const auto engine_pinned = [&] {
+            return p.pinned_bytes() + (hidden_map.p ? std::size_t{o.step_capacity()} * 3U * shape.hidden * sizeof(float) : 0U);
+        };
         if (!hidden_map.p && (load_drafter || o.stream_hashes)) hidden_dev.resize(std::size_t{o.step_capacity()} * 3U * shape.hidden);
         float* const hidden_cap = hidden_map.p ? hidden_map.p : hidden_dev.get();  // the speculative phases' capture
         if (o.stream_hashes) hidden_raw.resize(std::size_t{8} * 3U * 4U * shape.hidden);
@@ -1995,11 +2001,13 @@ int main(int argc, char** argv) {
         const std::uint64_t graph_reserve = 256ULL << 20U;
         const std::uint64_t bank_reserve = resident_routes ? 0 : TierSite::bank_slots(max_rows, shape.top_k) * (pack_plan ? pack_plan->bank_bytes : unit_bytes);
         // Predictor runs concurrently. Route scratch already landed in the step owner.
+        const auto act_rows = ::strix::cuda::core::mxfp4_act_rows(o.prompt_rows,
+            layer_span_prefill && spare_reserve >= 4);
         const auto pair_rows = std::max(max_rows, o.prompt_rows);
         const std::uint64_t site_reserve = resident_routes ? 0 : 4ULL * (L * 64U + arenas * (max_rows * E + 64U)) +
             (layer_span_prefill && spare_reserve >= 4 ? 4ULL * 512 * (E + 2 * shape.top_k) : 0ULL) +
-            (native ? 4ULL * (std::uint64_t{pair_rows} * shape.top_k * shape.inter + (o.prompt_rows ? E : 0U)) : 0ULL) +
-            (native && native_fast && o.prompt_rows ? static_cast<std::uint64_t>(::strix::cuda::core::mxfp4_prompt_bytes(o.prompt_rows, shape.hidden, std::size_t{o.prompt_rows} * shape.top_k, shape.inter)) : 0ULL) +
+            (native ? 4ULL * (std::uint64_t{std::max(max_rows, act_rows)} * shape.top_k * shape.inter + (o.prompt_rows ? E : 0U)) : 0ULL) +
+            (native && native_fast && o.prompt_rows ? static_cast<std::uint64_t>(::strix::cuda::core::mxfp4_prompt_bytes(o.prompt_rows, shape.hidden, std::size_t{act_rows} * shape.top_k, shape.inter)) : 0ULL) +
             (pack_plan ? 4ULL * (L * E + arenas * (pair_rows * shape.top_k + E)) +
                          arenas * rot_lut_workspace_bytes(pair_rows, shape) : 0ULL);
         // Fixed expert budgets also need the per-arena wide pair scratch.
@@ -2045,7 +2053,7 @@ int main(int argc, char** argv) {
             tin.inclusive_gib = ram_inclusive_gib;
             tin.host_avail_gib = have_host;
             tin.host_margin_gib = host_margin_gib;
-            tin.engine_pinned_gib = static_cast<double>(p.pinned_bytes()) / 1073741824.0;
+            tin.engine_pinned_gib = static_cast<double>(engine_pinned()) / 1073741824.0;
             tin.max_pinned_gib = max_pinned_gib;
             tin.file_tier = file_tier && TierSite::can_disk_tier();
             // Reserve demand staging before speculative landings. An explicit
@@ -2090,7 +2098,7 @@ int main(int argc, char** argv) {
                 bi.device_fixed = meter->stages();  // context, trunk, drafter, workspaces (measured)
                 const auto hm = replica_budget::host_mem();
                 bi.host_pageable = {{"process_commit", hm.commit == replica_budget::kNone ? 0U : hm.commit}};
-                bi.host_pinned = {{"engine_pinned", static_cast<std::uint64_t>(p.pinned_bytes())}};
+                bi.host_pinned = {{"engine_pinned", static_cast<std::uint64_t>(engine_pinned())}};
                 bi.units = tin.keys;
                 bi.unit_bytes = tin.unit_bytes;
                 bi.request_slots = slots;
@@ -2136,7 +2144,7 @@ int main(int argc, char** argv) {
             // host blocks + the two load bounce buffers + the engine's own pinned buffers (Engram rows, staging)
             const double need_host = tplan.need_host_gib, pinned_peak = tplan.pinned_peak_gib;
             std::ostringstream os;
-            os << "{\"event\":\"budget\",\"engine_pinned_gib\":" << static_cast<double>(p.pinned_bytes()) / 1073741824.0 << ",\"pinned_peak_gib\":" << pinned_peak << ",\"max_pinned_gib\":" << max_pinned_gib << ",\"device_free_gib\":" << have_dev << ",\"device_need_gib\":" << need_dev << ",\"host_avail_gib\":" << have_host
+            os << "{\"event\":\"budget\",\"engine_pinned_gib\":" << static_cast<double>(engine_pinned()) / 1073741824.0 << ",\"pinned_peak_gib\":" << pinned_peak << ",\"max_pinned_gib\":" << max_pinned_gib << ",\"device_free_gib\":" << have_dev << ",\"device_need_gib\":" << need_dev << ",\"host_avail_gib\":" << have_host
                << ",\"host_need_gib\":" << need_host << ",\"session_capture_reserve_bytes\":" << capture_reserve << "}";
             emit(os.str());
             std::ostringstream ts;  // the plan: GiB and experts per tier (also for 'auto')
@@ -2246,13 +2254,13 @@ int main(int argc, char** argv) {
             const auto reserve = capture_reserve + (arena_auto ? headroom_bytes + graph_reserve + site_reserve : fixed_site_reserve + (std::uint64_t{3} << 29));
             if (free_b <= reserve) throw std::runtime_error("no memory after arena reserves");
             to.device_bytes = static_cast<std::uint64_t>(free_b) - reserve;
-            to.host_bytes = static_cast<std::uint64_t>(max_pinned_gib * 1073741824.0) - p.pinned_bytes() - capture_reserve;
+            to.host_bytes = static_cast<std::uint64_t>(max_pinned_gib * 1073741824.0) - engine_pinned() - capture_reserve;
             if (native && tplan.three_tier) {
                 // A RAM cap can be tighter than --max-pinned-gib. Do not let
                 // optional load buffers grow beyond the admitted plan.
                 // Account for W-A dedicated hint-reader bounce buffers while still bounded by --max-pinned-gib.
                 const auto planned = static_cast<std::uint64_t>(tplan.pinned_peak_gib * 1073741824.0) + (std::uint64_t{512} << 20);
-                to.host_bytes = std::min<std::uint64_t>(to.host_bytes, planned - p.pinned_bytes() - capture_reserve);
+                to.host_bytes = std::min<std::uint64_t>(to.host_bytes, planned - engine_pinned() - capture_reserve);
             }
             if (direct_pairs) {
                 namespace dsel = strix::ds41::rtx;
@@ -2329,7 +2337,7 @@ int main(int argc, char** argv) {
                << ",\"bank_reserve\":" << bank_reserve << ",\"site_reserve\":" << site_reserve << ",\"graph_reserve\":" << graph_reserve << "}"
                << ",\"max_positions\":" << o.max_positions << ",\"draft_device\":" << ddev << ",\"target_device\":" << target_device
                << ",\"measured_host\":{\"commit_before_tiers\":" << commit_before_tiers << ",\"commit_after_tiers\":" << (hm.commit == replica_budget::kNone ? 0U : hm.commit)
-               << "},\"declared_host\":{\"pinned_tiers\":" << tier_pinned << ",\"engine_pinned\":" << p.pinned_bytes() << "}"
+               << "},\"declared_host\":{\"pinned_tiers\":" << tier_pinned << ",\"engine_pinned\":" << engine_pinned() << "}"
                << ",\"tiers\":{\"arena_slots\":" << slots << ",\"requested_slots\":" << requested_slots << ",\"vram_experts\":" << tplan.resident
                << ",\"pinned_experts\":" << tplan.pinned << ",\"pinned_blocks\":" << (tplan.pinned + tplan.spare_blocks + tplan.staging)
                << ",\"spare_blocks\":" << tplan.spare_blocks << ",\"staging\":" << tplan.staging << ",\"file_experts\":" << tplan.disk
@@ -2343,7 +2351,7 @@ int main(int argc, char** argv) {
             constexpr auto none = replica_budget::kNone;
             const auto pt = meter->sample();
             const auto unseen_pinned = pinned_in_commit ? 0ULL :
-                tier->host_bytes() + p.pinned_bytes() + (session_resources ? session_resources->pinned_bytes() : 0ULL);
+                tier->host_bytes() + engine_pinned() + (session_resources ? session_resources->pinned_bytes() : 0ULL);
             const std::uint64_t host_now = pt.host_commit == none ? none : pt.host_commit + unseen_pinned;
             const std::uint64_t host_peak = pt.host_peak == none ? none : pt.host_peak + unseen_pinned;
             static_assert(replica_budget::kNone == SS_BUDGET_NO_SAMPLE, "no sample = UINT64_MAX on both sides");
@@ -2843,6 +2851,7 @@ int main(int argc, char** argv) {
                 CudaStepIo prompt = io;
                 prompt.routed_prompt = packed;
                 prompt.prompt_probe = packed && layer_span_prefill;
+                if (packed && o.external_prompt_stream) prompt.prompt_stream = tier->prompt_stream();
                 prompt.prompt_all_tokens = qual;
                 if (packed) prompt.moe_site = [&](const CudaMoeSite& s) { route_site(s, true); };
                 else prompt.moe_site = {};
@@ -4297,7 +4306,7 @@ int main(int argc, char** argv) {
                         session_operational=session_supported&&session_bound<=session_total_budget&&
                             session_reserve<=session_total_budget-session_bound&&
                             session_reserve+session_bound+capture_pair<=sc::host_memory(true)&&
-                            tier->host_bytes()+p.pinned_bytes()+capture_pair<=static_cast<std::uint64_t>(max_pinned_gib*1073741824.0);
+                            tier->host_bytes()+engine_pinned()+capture_pair<=static_cast<std::uint64_t>(max_pinned_gib*1073741824.0);
                         session_admission_checked=true;
                         if(!session_operational)session_config.off("insufficient host memory for configured context");
                     }

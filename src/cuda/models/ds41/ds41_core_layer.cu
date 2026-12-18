@@ -83,13 +83,13 @@ LayerCoreGeometry LayerCoreGeometry::from(const deepseek41::Config& c) {
     return g;
 }
 
-void LayerCoreBuffers::reserve_step_storage(const LayerCoreGeometry& g, bool head, bool share) {
+void LayerCoreBuffers::reserve_step_storage(const LayerCoreGeometry& g, bool head, bool share, std::uint32_t logit_rows) {
     std::size_t split = 0;
     for (const auto count : {g.q_lora + g.head_dim, g.q_out, g.o_groups * g.o_lora, g.hidden, 2U * g.inter}) {
         const auto parts = ::strix::cuda::core::dense::q8_auto_split(count);
         if (parts > 1U) split = std::max(split, q8_0_a8_split_scratch_floats(count, rows, parts));
     }
-    const auto output = head ? std::size_t{rows} * g.vocab : 0U;
+    const auto output = head ? std::size_t{logit_rows ? logit_rows : rows} * g.vocab : 0U;
     shared_storage = share && head;
     const auto raw = std::size_t{rows} * g.top_k * g.hidden;
     split_scratch.resize(shared_storage ? 0U : split);
@@ -97,7 +97,7 @@ void LayerCoreBuffers::reserve_step_storage(const LayerCoreGeometry& g, bool hea
 }
 
 LayerCore::LayerCore(TensorFile& f, std::uint32_t first, std::uint32_t end, bool embed, bool head, std::uint32_t max_rows,
-                     cudaStream_t s, bool share_step_storage, DenseOnfly onfly)
+                     cudaStream_t s, bool share_step_storage, DenseOnfly onfly, std::uint32_t compact_rows, bool external_prompt_stream)
     : g_(LayerCoreGeometry::from(f.config())), first_(first), end_(end), rows_(max_rows), max_rows_(max_rows), onfly_(onfly) {
     require(first < end && max_rows > 0, "layer core range");
     const auto cfg = f.config();
@@ -175,33 +175,40 @@ LayerCore::LayerCore(TensorFile& f, std::uint32_t first, std::uint32_t end, bool
     const auto before = device_buffer_bytes().load();
     const std::size_t R = max_rows, H = g_.hidden;
     b_.rows = max_rows;
-    b_.stream.resize(R * 4U * H);
+    attention_rows_ = compact_rows ? std::min(max_rows, std::max(1024U, compact_rows)) : max_rows;
+    const auto tile = attention_rows_;
+    b_.stream.resize((external_prompt_stream ? compact_rows : R) * 4U * H);
     b_.pre_carry.resize(R * 4U);
     b_.mix_attn.resize(R * 24U);
     b_.mix_ffn.resize(R * 24U);
     b_.x.resize(R * H);
-    b_.xcol.resize(R * H);
+    if (!compact_rows) b_.xcol.resize(R * H);  // only used by LayerCore taps
     b_.qkv_stride = g_.q_lora + g_.head_dim;
     b_.kv_offset = g_.q_lora;
-    b_.qkv.resize(R * b_.qkv_stride);
-    b_.qr.resize(R * g_.q_lora);
-    b_.q.resize(R * g_.q_out);
-    b_.o.resize(R * g_.q_out);
-    b_.o_low.resize(R * g_.o_groups * g_.o_lora);
-    b_.y.resize(R * H);
+    b_.qkv.resize(std::size_t{tile} * b_.qkv_stride);
+    b_.qr.resize(std::size_t{tile} * g_.q_lora);
+    // NVFP4 has no split-K scratch. Q and O can occupy the later
+    // contribution buffer until attention joins, before the routed site.
+    if (!compact_rows || !share_step_storage || !head || onfly != DenseOnfly::free ||
+        2ULL * tile * g_.q_out > R * g_.top_k * H) {
+        b_.q.resize(std::size_t{tile} * g_.q_out);
+        b_.o.resize(std::size_t{tile} * g_.q_out);
+    }
+    b_.o_low.resize(std::size_t{tile} * g_.o_groups * g_.o_lora);
+    if (!compact_rows) b_.y.resize(R * H);
     b_.shared.resize(R * H);
     b_.route_w.resize(R * g_.top_k);
     b_.route_ids.resize(R * g_.top_k);
     b_.scores.resize(R * g_.experts);
     b_.tokens.resize(R);
-    b_.engram_rows.resize(R * g_.engram_cols * 264U);
+    b_.engram_rows.resize(std::size_t{tile} * g_.engram_cols * 264U);
     b_.xa.resize(max_rows, g_.hidden);
-    b_.qa.resize(max_rows, g_.q_lora);
-    b_.oa.resize(max_rows, g_.q_out);
-    b_.la.resize(max_rows, g_.o_groups * g_.o_lora);
-    b_.reserve_step_storage(g_, head, share_step_storage);
-    b_.workspace.resize(std::max({hc_mix_workspace_bytes(max_rows, g_.hidden), shared_expert_workspace_bytes(max_rows, g_.inter),
-                                  engram_workspace_bytes(max_rows, g_.engram_cols, g_.hidden)}));
+    b_.qa.resize(tile, g_.q_lora);
+    b_.oa.resize(tile, g_.q_out);
+    b_.la.resize(tile, g_.o_groups * g_.o_lora);
+    b_.reserve_step_storage(g_, head, share_step_storage, compact_rows ? compact_rows : max_rows);
+    b_.workspace.resize(std::max({hc_mix_workspace_bytes(max_rows, g_.hidden), shared_expert_workspace_bytes(onfly == DenseOnfly::free ? tile : max_rows, g_.inter),
+                                  engram_workspace_bytes(tile, g_.engram_cols, g_.hidden)}));
     if (head) {
         // [R] candidates, then the shared head pick's chunk workspace (12-byte words, the same size as a candidate)
         b_.candidates.resize(R + strix::head_argmax::workspace_bytes(static_cast<std::uint32_t>(R)) / sizeof(ArgmaxCandidate));
@@ -427,13 +434,14 @@ void LayerCore::ffn_output(std::uint32_t layer, cudaStream_t s) {
     tap(label("hc_post", layer, "ffn", "pre_carry"), b_.pre_carry.get(), 4U);
 }
 
-void LayerCore::head(cudaStream_t s, bool last_only) {
+void LayerCore::head(cudaStream_t s, bool last_only, const float* stream) {
     require(has_head_, "layer core without the head");
     // Compact the head outputs at row zero. The layer state still spans the full tile.
     const std::uint32_t count = last_only ? 1U : rows_;
+    require(std::size_t{count} * g_.vocab <= b_.logits.size(), "head exceeds compact logit storage");
     const std::size_t first = rows_ - count;
     NormView n;
-    n.hc_stream = b_.stream.get() + first * 4U * g_.hidden;
+    n.hc_stream = (stream ? stream : b_.stream.get()) + first * 4U * g_.hidden;
     n.pre = b_.pre_carry.get() + first * 4U;
     n.pre_stride = 4;
     n.weight = output_norm_;

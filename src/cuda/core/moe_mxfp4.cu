@@ -12,11 +12,15 @@ struct Plane {
     const unsigned char *codes, *scales;
 };
 
+__device__ unsigned act_row(Mxfp4Routes v, unsigned entry) {
+    return v.act_capacity ? entry - v.entry_begin : v.slots[entry];
+}
+
 template<bool Gate>
 __device__ void store(Mxfp4Routes v, unsigned entry, unsigned out, float a, float b) {
     const unsigned slot = v.slots[entry];
     if constexpr (Gate)
-        v.act[slot * v.inter + out] = moe::declared_math::swiglu_clamped(a, b, v.limit);
+        v.act[act_row(v, entry) * v.inter + out] = moe::declared_math::swiglu_clamped(a, b, v.limit);
     else v.raw[slot * v.hidden + out] = a;
 }
 
@@ -40,7 +44,7 @@ __device__ void fma_tile(Mxfp4Routes v, Plane w, unsigned first, unsigned end, u
 #pragma unroll
         for (unsigned t = 0; t < N; ++t) {
             if (first + t >= end) continue;
-            const float* x = Gate ? v.input + v.rows[first+t] * k : v.act + v.slots[first+t] * k;
+            const float* x = Gate ? v.input + v.rows[first+t] * k : v.act + act_row(v, first+t) * k;
 #pragma unroll
             for (unsigned p = 0; p < (Gate ? 2 : 1); ++p)
                 sum[p][t] = fmaf(weight[p].y, x[i+1], fmaf(weight[p].x, x[i], sum[p][t]));
@@ -95,7 +99,7 @@ template<bool Gate>
 __device__ PackedRows packed_rows(Mxfp4Routes v) {
     const size_t input = size_t(v.input_rows)*v.hidden;
     const size_t offset = Gate ? 0 : input;
-    return {v.packed_x + offset, v.packed_x + input + size_t(v.entries)*v.inter + offset/32};
+    return {v.packed_x + offset, v.packed_x + input + size_t(v.act_capacity ? v.act_capacity : v.entries)*v.inter + offset/32};
 }
 
 template<bool Gate, bool Packed>
@@ -103,7 +107,7 @@ __device__ void mma_tile(Mxfp4Routes v, Plane w, unsigned first, unsigned end, u
     const unsigned k = Gate ? v.hidden : v.inter;
     const unsigned g = (threadIdx.x / 4) % 8, t = threadIdx.x % 4;
     const unsigned entry = min(first + g, end - 1);
-    const unsigned row = Gate ? v.rows[entry] : v.slots[entry];
+    const unsigned row = Gate ? v.rows[entry] : act_row(v, entry);
     const float* x = (Gate ? v.input : v.act) + size_t(row)*k;
     float acc[2][4]{};
     for (unsigned i = 0; i < k; i += 32) {
@@ -142,12 +146,12 @@ __device__ void mma_tile(Mxfp4Routes v, Plane w, unsigned first, unsigned end, u
 template<bool Gate>
 __global__ void pack_rows(Mxfp4Routes v) {
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL)
-    const unsigned entry = blockIdx.x;
+    const unsigned entry = v.entry_begin + blockIdx.x;
     if constexpr (!Gate) {
         if (v.first >= *v.counts || entry < v.begins[v.first] ||
             entry >= v.begins[min(*v.counts, v.first + v.groups)]) return;
     }
-    const unsigned row = Gate ? entry : v.slots[entry];
+    const unsigned row = Gate ? blockIdx.x : act_row(v, entry);
     const unsigned k = Gate ? v.hidden : v.inter;
     const float* x = (Gate ? v.input : v.act) + size_t(row)*k;
     const auto data = packed_rows<Gate>(v);
@@ -176,13 +180,14 @@ __global__ void grouped(Mxfp4Routes v) {
         group = v.first;
         unsigned hi = min(*v.counts, v.first + v.groups);
         if (group >= hi) return;
-        const unsigned tile = blockIdx.y + v.begins[group]/8 + group;
+        const unsigned tile = blockIdx.y + max(v.entry_begin, v.begins[group])/8 + group;
         while (group + 1 < hi) {
             const unsigned mid = (group + hi)/2;
-            if (v.begins[mid]/8 + mid <= tile) group = mid;
+            if (max(v.entry_begin, v.begins[mid])/8 + mid <= tile) group = mid;
             else hi = mid;
         }
-        offset = 8*(tile - group - v.begins[group]/8);
+        const unsigned begin = max(v.entry_begin, v.begins[group]);
+        offset = begin - v.begins[group] + 8*(tile - group - begin/8);
         if (v.begins[group] + offset >= v.begins[group+1]) return;
     }
     if (group >= *v.counts) return;
@@ -192,7 +197,10 @@ __global__ void grouped(Mxfp4Routes v) {
     const auto* base = v.arena + size_t(slot) * 3 * Operand::row_bytes(size);
     Plane w{base + (Gate ? 0 : size/2), base + 3*size/2 + (Gate ? 0 : size/32)};
     const unsigned out = (blockIdx.x * 4 + threadIdx.x/32) * (Fast ? 16 : 1);
-    const unsigned end = v.begins[group+1];
+    if constexpr (!Packed) {
+        if (v.act_capacity) offset = max(v.begins[group], v.entry_begin) - v.begins[group];
+    }
+    const unsigned end = v.act_capacity ? min(v.entry_end, v.begins[group+1]) : v.begins[group+1];
     for (unsigned i = v.begins[group] + offset; i < end; i += 8) {
         if constexpr (Fast) {
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL)
@@ -210,16 +218,19 @@ __global__ void grouped(Mxfp4Routes v) {
 cudaError_t enqueue_mxfp4(Mxfp4Routes v, cudaStream_t st, bool fast) {
     if (!v.groups || !v.hidden || !v.inter || v.hidden%64 || v.inter%64 || !v.input)
         return cudaErrorInvalidValue;
+    if (v.act_capacity && (v.entry_end > v.entries || v.entry_end <= v.entry_begin ||
+                           v.entry_end - v.entry_begin > v.act_capacity)) return cudaErrorInvalidValue;
     if (fast && v.packed_x) {
-        const unsigned tiles = v.groups + (v.entries + 7)/8;
+        const unsigned count = v.act_capacity ? v.entry_end - v.entry_begin : v.entries;
+        const unsigned tiles = v.groups + (count + 7)/8;
         if (!v.entries || !v.input_rows || tiles > 65535 || reinterpret_cast<uintptr_t>(v.packed_x)%4) return cudaErrorInvalidValue;
-        if (!v.first) {
+        if (!v.first && !v.entry_begin) {
             pack_rows<true><<<v.input_rows,128,0,st>>>(v);
             if (auto status = cudaGetLastError(); status != cudaSuccess) return status;
         }
         grouped<true,true,true><<<dim3(v.inter/64,tiles),128,0,st>>>(v);
         if (auto status = cudaGetLastError(); status != cudaSuccess) return status;
-        pack_rows<false><<<v.entries,128,0,st>>>(v);
+        pack_rows<false><<<count,128,0,st>>>(v);
         if (auto status = cudaGetLastError(); status != cudaSuccess) return status;
         grouped<false,true,true><<<dim3(v.hidden/64,tiles),128,0,st>>>(v);
         return cudaGetLastError();

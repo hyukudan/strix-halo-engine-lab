@@ -203,6 +203,9 @@ struct CudaPrefillOptions {
     // Separate admission from verify. Both use the same physical step buffers and attention state.
     bool share_step_storage = false;           // serialized decode-only replica, no simultaneous run()
     std::uint32_t prompt_rows = 0;                 // decode-only eager layer sweep, at most 128 (tiered pairs 4096, native spans 16384)
+    // A compact native span only evaluates the final prompt logit.
+    bool compact_span = false;
+    bool external_prompt_stream = false;  // borrow idle native demand banks between tokens
     std::uint32_t step_capacity() const noexcept { return prompt_rows > decode_rows ? prompt_rows : decode_rows; }
     std::uint32_t decode_rows = 8;                  // decode_max_rows Dmax (the decode windows: 1..8)
     // CUDA graphs of the step: after decode_graph_warmup eager steps of a shape, the step runs as captured graph
@@ -401,6 +404,7 @@ struct CudaStepIo {
     bool routed_prompt = false;
     // Limit route_other to the first 512 rows for a native prompt probe.
     bool prompt_probe = false;
+    std::span<float> prompt_stream;
     bool prompt_all_tokens = false;  // qualification needs every greedy token even without logits
     // Routed-expert sites (optional): called for every layer of the step after the router instead of the shared
     // expert + routed experts + combine. The callee must enqueue the shared expert (site.shared_expert) and leave y
