@@ -117,6 +117,7 @@
 #include "strix/cuda/ds41_prefill.hpp"
 #include "strix/cuda/ds41_router_v2.hpp"
 #include "strix/cuda/ds41_tier_site.hpp"
+#include "strix/cuda/moe_mxfp4.hpp"
 #include "tierstream/ts.h"
 #include "strix/cuda/ds41_k2_experts.hpp"
 #include "strix/ds41_k2_slim.hpp"
@@ -1998,6 +1999,7 @@ int main(int argc, char** argv) {
         const std::uint64_t site_reserve = resident_routes ? 0 : 4ULL * (L * 64U + arenas * (max_rows * E + 64U)) +
             (layer_span_prefill && spare_reserve >= 4 ? 4ULL * 512 * (E + 2 * shape.top_k) : 0ULL) +
             (native ? 4ULL * (std::uint64_t{pair_rows} * shape.top_k * shape.inter + (o.prompt_rows ? E : 0U)) : 0ULL) +
+            (native && native_fast && o.prompt_rows ? static_cast<std::uint64_t>(::strix::cuda::core::mxfp4_prompt_bytes(o.prompt_rows, shape.hidden, std::size_t{o.prompt_rows} * shape.top_k, shape.inter)) : 0ULL) +
             (pack_plan ? 4ULL * (L * E + arenas * (pair_rows * shape.top_k + E)) +
                          arenas * rot_lut_workspace_bytes(pair_rows, shape) : 0ULL);
         // Fixed expert budgets also need the per-arena wide pair scratch.
@@ -2249,7 +2251,7 @@ int main(int argc, char** argv) {
                 // A RAM cap can be tighter than --max-pinned-gib. Do not let
                 // optional load buffers grow beyond the admitted plan.
                 // Account for W-A dedicated hint-reader bounce buffers while still bounded by --max-pinned-gib.
-                const auto planned = static_cast<std::uint64_t>(tplan.pinned_peak_gib * 1073741824.0) + (std::uint64_t{256} << 20);
+                const auto planned = static_cast<std::uint64_t>(tplan.pinned_peak_gib * 1073741824.0) + (std::uint64_t{512} << 20);
                 to.host_bytes = std::min<std::uint64_t>(to.host_bytes, planned - p.pinned_bytes() - capture_reserve);
             }
             if (direct_pairs) {
