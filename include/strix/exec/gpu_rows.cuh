@@ -11,7 +11,7 @@
 #include "strix/weight/formats/scalar_float.hpp"
 #include <algorithm>
 #include <cmath>
-#include <limits>
+
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -166,7 +166,7 @@ static __global__ void selected(const Byte *cache, const unsigned *ids, const fl
     }
     __syncthreads();
     if (j < d) {
-        float peak = -std::numeric_limits<float>::infinity(), total = 0, sum = 0;
+        float peak = -sf::u2f(0x7f800000U), total = 0, sum = 0;
         for (unsigned i = 0; i < n; i++)
             peak = fmaxf(peak, scores[i]);
         for (unsigned i = 0; i < n; i++) {
@@ -312,7 +312,7 @@ static __global__ void route(float *logits, const float *bias, unsigned n, unsig
                 best = i;
         ids[j] = best;
         float a = logits[best];
-        logits[best] = -std::numeric_limits<float>::infinity();
+        logits[best] = -sf::u2f(0x7f800000U);
         a = fminf(a, 0.f) - log1pf(expf(-fabsf(a)));
         if (!j)
             peak = a;
