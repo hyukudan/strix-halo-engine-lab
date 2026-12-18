@@ -176,6 +176,7 @@ struct HipTierSite::State {
     // Only the prefill owner touches the future. All context operations,
     // including interleaved decode, serialize through boundary.
     std::future<void> loading;
+    std::vector<std::int32_t> deferred_chunk;
     ~State() {
         if (loading.valid()) loading.wait();
         if (!save_path.empty()) {
@@ -772,17 +773,32 @@ unsigned HipTierSite::stage_chunk(unsigned layer, std::span<const unsigned> rema
     });
     std::vector<std::int32_t> demand;
     for (auto id : remaining.first(width)) demand.push_back(static_cast<std::int32_t>(id - s.first_expert));
-    s.loading = std::async(std::launch::async, [&s, layer, demand = std::move(demand)] {
+    s.loading = std::async(std::launch::async, [&s, layer, demand = std::move(demand)]() mutable {
         require_hip(hipSetDevice(s.device));
         std::lock_guard guard(s.boundary);
-        require_ts(s.protection.apply(ts_dg_make_resident, s.ctx.get(), static_cast<int>(layer),
-                                      demand.data(), static_cast<int>(demand.size())));
+        const auto status = s.protection.apply(ts_dg_make_resident, s.ctx.get(), static_cast<int>(layer),
+                                               demand.data(), static_cast<int>(demand.size()));
+        // A hit in the consumer can itself occupy a transient slot. A
+        // capacity refusal leaves its lease intact until the GPU fence.
+        if (status == TS_E_CAPACITY) {
+            ++s.prompt_refused;
+            s.deferred_chunk = std::move(demand);
+        } else require_ts(status);
     });
     return width;
 }
 void HipTierSite::join_chunk(void* stream) {
     require_hip(hipStreamSynchronize(static_cast<hipStream_t>(stream)));
-    state_->loading.get();
+    auto& s = *state_;
+    s.loading.get();
+    if (s.deferred_chunk.empty()) return;
+    std::lock_guard lock(s.boundary);
+    auto demand = std::exchange(s.deferred_chunk, {});
+    const auto layer = static_cast<int>(s.held);
+    // Drop only the finished consumer, preserving fixed protection.
+    require_ts(s.protection.apply(ts_dg_keep, s.ctx.get(), layer, nullptr, 0));
+    require_ts(s.protection.apply(ts_dg_make_resident, s.ctx.get(), layer,
+                                  demand.data(), static_cast<int>(demand.size())));
 }
 void HipTierSite::lookahead_prompt(unsigned layer, unsigned end, void* stream) {
     auto& s = *state_;
@@ -893,6 +909,7 @@ void HipTierSite::drain(void* stream) noexcept {
     }
     std::lock_guard lock(s.boundary);
     s.report_demand();
+    s.deferred_chunk.clear();
     s.retiring.clear();
     s.prompt_pending = layers;
     if (s.held == layers && s.staged == layers) return;
