@@ -164,6 +164,7 @@ struct TierSite::Impl {
         }
     };
     std::vector<PromptLayer> prompt_layers;
+    std::uint64_t span_lookups = 0;
     std::uint64_t prompt_prefetches = 0, prompt_prefetch_declines = 0;
     DeviceBuffer<unsigned long long> heat;
     DeviceBuffer<unsigned> physical, exported;
@@ -442,6 +443,11 @@ struct TierSite::Impl {
         }
         const unsigned n = static_cast<unsigned>(demand.size());
         if (!width || !n) throw std::runtime_error("invalid MXFP4 prompt group");
+        span_lookups += n;
+        // The spare budget limits new placements. All resident demand is
+        // protected already. A short union that fits needs only one slot
+        // snapshot, consumer launch and completion fence for this layer.
+        if (o.packed_decode && span && rows <= 32U && misses.size() <= width) width = n;
         try {
             view.slot_of = logical_slots.get();
             view.packed_x = native_fp8.get();
@@ -1800,6 +1806,22 @@ bool TierSite::can_disk_tier() noexcept {
 #else
     return false;
 #endif
+}
+
+TierSite::SpanStats TierSite::span_stats() const {
+    SpanStats result;
+    result.lookups = impl_->span_lookups;
+#ifdef SS_DG_MKRES_STATS
+    if (impl_->c.value && !impl_->resident()) {
+        ss_dg_stats s{};
+        ts_check(ts_stats_dg(impl_->c, &s), "native union counters");
+        result.file_bytes = s.mkres_file_bytes;
+        result.upload_bytes = s.mkres_h2d_bytes;
+        result.read_ns = s.mkres_read_ns;
+        result.resident_ns = s.resident_ns;
+    }
+#endif
+    return result;
 }
 
 std::string TierSite::tier3_json() const {

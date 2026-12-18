@@ -209,7 +209,7 @@ struct CudaPrefillOptions {
     bool compact_span = false;
     bool external_prompt_stream = false;  // borrow idle native demand banks between tokens
     std::uint32_t step_capacity() const noexcept { return prompt_rows > decode_rows ? prompt_rows : decode_rows; }
-    std::uint32_t decode_rows = 8;                  // decode_max_rows Dmax (the decode windows: 1..8)
+    std::uint32_t decode_rows = 8;                  // decode_max_rows Dmax (the decode windows: 1..32)
     // CUDA graphs of the step: after decode_graph_warmup eager steps of a shape, the step runs as captured graph
     // segments (one launch per segment: [first, first Engram layer) and the rest + head), the positions, token ids
     // and Engram rows read by the graph's own copies from pinned host buffers. Captured per (rows, position bucket,
@@ -394,6 +394,10 @@ struct CudaMoeSite {
     std::function<void(std::uint32_t layer, std::uint32_t top_k, float* scores, std::uint32_t* ids, float* weights, cudaStream_t)> route_other;
 };
 
+struct DecodeSlice {
+    std::uint32_t slot, rows;
+};
+
 struct CudaStepIo {
     // Nonempty only for an eager prompt tile. [layer][expert], null gate = stream from file.
     // The owner holds every non-null slot until step completes.
@@ -458,6 +462,7 @@ struct CudaStepIo {
     // Outside capture, immediately before the final target row is downloaded.
     std::function<void(float*, unsigned, cudaStream_t)> transform_last_row;
     session::EmbedSplice embeds{};  // relative to this window
+    std::span<const DecodeSlice> slices{};  // packed decode only, in token order
 };
 
 struct CudaStepSections {
@@ -578,7 +583,9 @@ public:
     // steps of an object of its own (every slot has the geometry of slot 0; its graphs are captured per slot). Slot 0 is
     // the object's own state (run() needs it selected). New slots start empty (reset_sequence() or import_state()).
     // Selecting another slot synchronizes the stream; outputs of the last step (stream_view) stay valid until the next step.
-    void set_sequences(std::uint32_t count);
+    void set_sequences(std::uint32_t count, bool share_workspace = false);
+    void seed_slot(std::uint32_t slot);
+    void commit_slice(DecodeSlice slice, std::uint32_t offset, std::uint32_t kept, std::uint32_t next);
     void select_sequence(std::uint32_t slot);
     [[nodiscard]] std::uint32_t sequences() const noexcept;
     [[nodiscard]] std::uint32_t sequence() const noexcept;
