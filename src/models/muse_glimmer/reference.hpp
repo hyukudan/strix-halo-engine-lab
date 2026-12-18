@@ -5,6 +5,7 @@
 #include <vector>
 #include "strix/dist/transport.hpp"
 
+namespace strix::dist { class DeviceExchange; }
 namespace strix::models::muse_glimmer {
 struct ReferenceCache {
     unsigned width = 256;
@@ -38,7 +39,8 @@ struct ReferenceCache {
 
 std::unique_ptr<serve::GenerationEngine> reference_engine(const std::filesystem::path& target,
                                                          const std::filesystem::path& draft,
-                                                         dist::Transport* peer = nullptr, unsigned rank = 0);
+                                                         dist::Transport* peer = nullptr, unsigned rank = 0, bool device_target = false,
+                                                         dist::DeviceExchange* direct = nullptr);
 std::unique_ptr<serve::GenerationEngine> reference_slot(serve::GenerationEngine& engine);
 void run_peer(serve::GenerationEngine& engine);
 }

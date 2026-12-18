@@ -1,3 +1,12 @@
+#if defined(__HIPCC__)
+#include "strix/dist/mapped_reduction_hip.hpp"
+#endif
+#ifdef STRIX_PACKED_ROWS_SM120
+#include "cuda/core/arch/sm120/packed_four_rows.cuh"
+#endif
+#include "spec/dflash/packed_step.hpp"
+#include "strix/exec/dense_step_device.hpp"
+#include "strix/exec/gqa_step_device.hpp"
 #include "reference.hpp"
 #include "strix/models/muse_glimmer/tp.hpp"
 #include "resident.hpp"
@@ -103,7 +112,7 @@ void activation(std::span<float> row, bool nv, float global) {
 
 class Engine final : public serve::GenerationEngine, public df::Target {
     struct Command {
-        unsigned start, rows;
+        unsigned start, rows, capacity;
         std::array<unsigned,block> tokens;
     };
     dist::Transport* peer_;
@@ -263,10 +272,279 @@ class Engine final : public serve::GenerationEngine, public df::Target {
         for (std::size_t i=0; i<raw.size(); ++i) logits[i] = plan_.logit(raw[i]);
     }
 
+    struct Workspace {
+        gpu::Buffer<unsigned> command{block+1}, result{block+1}, stops{vocab+1};
+        gpu::Buffer<float> x{block*hidden}, y{block*hidden}, q{block*4096}, k{block*1024},
+            v{block*1024}, gate{block*19968}, up{block*19968}, taps{block*hidden*5};
+        gpu::Buffer<float> filtered{block*hidden}, delta{block*1664}, selector{block*256}, unary{block*16};
+        gpu::Buffer<unsigned> candidates{block*16};
+        gpu::Buffer<__half> draft_cache;
+        unsigned capacity;
+        gpu::Buffer<__half> kv;
+#if defined(__HIPCC__)
+        dist::MappedReduction::Graph direct_single, direct_verify, direct_speculative;
+#endif
+        gpu::BasicStepGraph<> single, verify, speculative, propose;
+        explicit Workspace(unsigned length, bool draft)
+            : draft_cache(draft?5*(2048+block)*2048:0), capacity(length), kv((39ULL*(2048+block)+13ULL*length)*512) {}
+    };
+    std::shared_ptr<Resident> packed_draft_;
+    df::Config draft_config_;
+    std::map<std::string,float> draft_scales_;
+    bool device_target_ = false, direct_ = false;
+#if defined(__HIPCC__)
+    std::unique_ptr<dist::MappedReduction> mapped_;
+#endif
+    std::unique_ptr<Workspace> work_;
+
+    Tokens resident_forward(std::span<const unsigned> ids, unsigned start, bool proposals=false) {
+        namespace op = strix::exec::dense_step;
+        auto& w = *work_;
+        const auto stream = stream_.get();
+        const unsigned rows = static_cast<unsigned>(ids.size());
+        const bool nv = plan_.nvfp4;
+        std::array<unsigned,block+1> cmd{start};
+        for (unsigned r=0; r<rows; ++r) {
+            if (ids[r]>=vocab) throw std::invalid_argument("Muse token");
+            cmd[r+1]=ids[r];
+        }
+        Tokens result(rows+unsigned(proposals));
+        if (proposals) std::fill(cmd.begin()+2,cmd.end(),draft_config_.mask_token);
+        gpu::StreamDrainOnError drain(stream,poisoned_);
+        gpu::copy(w.command.data(),cmd.data(),sizeof(cmd),gpu::host_to_device,stream);
+        auto ptr = [&](const std::string& name) { return model_.tensor(name).data(); };
+        auto offsets = [&](const std::string& name) {
+            return nv ? nullptr : reinterpret_cast<const __half*>(ptr(name+".weight_offset"));
+        };
+        auto outer = [&](const std::string& name) { return nv ? scales_.at(name+".weight_scale_2") : 1.F; };
+        auto linear = [&](const std::string& name, float* src, float* dst, unsigned width,
+                          unsigned n, bool split=false, bool assistant_matrix=false, unsigned count=0) {
+            if (!count) count=rows;
+            auto& matrix=assistant_matrix?*packed_draft_:model_;
+            auto& globals=assistant_matrix?draft_scales_:scales_;
+            float global = !assistant_matrix && nv && name.find(".mlp.")!=name.npos ? scales_.at(name+".input_scale") : 0.F;
+#ifdef STRIX_PACKED_ROWS_SM120
+            if (global>0) {
+                auto packed=reinterpret_cast<unsigned char*>(input_.data());
+                auto blocks=packed+count*width/2;
+                op::quantize<<<count*width/16,16,0,stream>>>(src,nullptr,16,global,packed,blocks);
+                strix::cuda::core::nvfp4::sm120::packed_rows<<<dim3(n/64,(count+7)/8),128,0,stream>>>(
+                    reinterpret_cast<const unsigned*>(ptr(name+".weight")),
+                    reinterpret_cast<const unsigned*>(ptr(name+".weight_scale")),
+                    reinterpret_cast<const unsigned*>(packed),reinterpret_cast<const unsigned*>(blocks),
+                    dst,width,count,global*outer(name));
+                return;
+            }
+#endif
+            const bool distributed=split && peer_;
+            const float* remote=nullptr;
+            float* partial=dst;
+#if defined(__HIPCC__)
+            if (distributed) {
+                dist::row_peak<<<count,256,0,stream>>>(src,width,mapped_->local());
+                mapped_->submit(stream,count);
+                remote=mapped_->remote();
+                partial=mapped_->local();
+            }
+#endif
+            if (!assistant_matrix && (!nv || global>0)) {
+                unsigned group = nv ? 16 : width;
+                op::quantize<<<count*width/group,nv?16:256,0,stream>>>(src,input_.data(),group,global,nullptr,nullptr,remote);
+                src=input_.data();
+            }
+            auto codes = reinterpret_cast<const uint4*>(matrix.tensor(name+(nv?".weight":".weight_packed")).data());
+            auto scale = matrix.tensor(name+".weight_scale").data();
+            auto launch = [&]<bool Nv, int R>() {
+                weight::packed_four_tile<Nv,R><<<dim3(n/4,count/R),128,0,stream>>>(
+                    codes,scale,Nv?nullptr:reinterpret_cast<const __half*>(matrix.tensor(name+".weight_offset").data()),
+                    Nv?globals.at(name+".weight_scale_2"):1.F,src,partial,width,split && !Nv && !peer_ ? 2 : 1,!distributed);
+            };
+            if (nv) {
+                if (count%4==0) launch.template operator()<true,4>();
+                else launch.template operator()<true,1>();
+            } else {
+                if (count%4==0) launch.template operator()<false,4>();
+                else launch.template operator()<false,1>();
+            }
+#if defined(__HIPCC__)
+            if (distributed) {
+                mapped_->submit(stream,count*n);
+                dist::sum_mapped<<<count*n/256,256,0,stream>>>(partial,remote,dst);
+            }
+#endif
+        };
+        float* x=w.x.data();
+        float* y=w.y.data();
+        auto norm = [&](const std::string& name, bool post=false, bool centered=true) {
+            auto weights=reinterpret_cast<const unsigned short*>(ptr(name+".weight"));
+            op::norm<<<rows,256,0,stream>>>(post?y:x,post?x:y,weights,hidden,
+                post?1e-8F:1e-5F,centered,post,1);
+        };
+        auto embed_device = [&](unsigned count) {
+            auto embed_name=std::string(root)+"embed_tokens";
+            op::embedding<<<dim3(hidden/256,count),256,0,stream>>>(w.command.data()+1,
+                ptr(embed_name+(nv?".weight":".weight_packed")),ptr(embed_name+".weight_scale"),
+                offsets(embed_name),outer(embed_name),x,hidden);
+            op::norm<<<count,256,0,stream>>>(x,x,nullptr,hidden,1e-5F,false,false,1);
+        };
+        auto assistant_step = [&](bool context) {
+            const unsigned count=context?rows:block;
+            auto bits = [&](const std::string& key) {
+                return reinterpret_cast<const unsigned short*>(packed_draft_->tensor(key).data());
+            };
+            auto project_draft = [&](const std::string& name, float* src, float* dst, unsigned width, unsigned n) {
+                linear(name,src,dst,width,n,false,true,count);
+            };
+            auto dense = [&](const std::string& key, float* src, float* dst, unsigned n) {
+                df::packed::linear<<<dim3(n/4,count),128,0,stream>>>(bits(key),src,dst,hidden);
+            };
+            auto normalize_draft = [&](const std::string& key, float* src, float* dst, unsigned heads=1) {
+                op::norm<<<count*heads,heads==1?256:128,0,stream>>>(src,dst,bits(key+".weight"),
+                    heads==1?hidden:128,draft_config_.eps,false,false,1);
+            };
+            if (context) {
+                project_draft("fc",w.taps.data(),x,5*hidden,hidden);
+                normalize_draft("hidden_norm",x,y);
+            } else {
+                embed_device(block);
+            }
+            constexpr unsigned slots=2048+block;
+            for (unsigned l=0; l<5; ++l) {
+                auto prefix="layers."+std::to_string(l)+".";
+                auto att=prefix+"self_attn.";
+                auto conv = [&](const std::string& key, bool post) {
+                    if (!post) dense(key+"kernel_projection.weight",y,w.delta.data(),1664);
+                    df::packed::filter<<<block*hidden/256,256,0,stream>>>(
+                        {y,bits(key+"base_kernel"),w.delta.data(),w.filtered.data(),hidden,2,16,unsigned(post)},
+                        post?x:nullptr);
+                };
+                float* src=y;
+                if (!context) {
+                    normalize_draft(prefix+"input_layernorm",x,y);
+                    conv(prefix+"attention_conv.",false);
+                    src=w.filtered.data();
+                    project_draft(att+"q_proj",src,w.q.data(),hidden,4096);
+                    normalize_draft(att+"q_norm",w.q.data(),w.q.data(),32);
+                }
+                project_draft(att+"k_proj",src,w.k.data(),hidden,1024);
+                project_draft(att+"v_proj",src,w.v.data(),hidden,1024);
+                normalize_draft(att+"k_norm",w.k.data(),w.k.data(),8);
+                auto cache=w.draft_cache.data()+l*slots*2048;
+                unsigned heads=context?0:32;
+                op::store_heads<<<dim3(heads+8,count),64,0,stream>>>(w.q.data(),w.k.data(),w.v.data(),
+                    cache,w.command.data(),slots,heads,8,draft_config_.rope_theta,false);
+                if (context) continue;
+                op::causal_gate<<<dim3(32,block),32,0,stream>>>(w.q.data(),nullptr,cache,
+                    w.command.data(),slots,2048,32,8,block);
+                project_draft(att+"o_proj",w.q.data(),y,4096,hidden);
+                conv(prefix+"attention_conv.",true);
+                normalize_draft(prefix+"post_attention_layernorm",x,y);
+                conv(prefix+"mlp_conv.",false);
+                project_draft(prefix+"mlp.gate_proj",src,w.gate.data(),hidden,19968);
+                project_draft(prefix+"mlp.up_proj",src,w.up.data(),hidden,19968);
+                op::swiglu<<<block*19968/256,256,0,stream>>>(w.gate.data(),w.up.data());
+                project_draft(prefix+"mlp.down_proj",w.gate.data(),y,19968,hidden);
+                conv(prefix+"mlp_conv.",true);
+            }
+            if (context) return;
+            normalize_draft("norm",x,y);
+            linear("lm_head",y,output_.data(),hidden,vocab,false,false,block);
+            dense("candidate_selector.hidden_projection.weight",y,w.selector.data(),256);
+            df::packed::shortlist<<<block-1,256,0,stream>>>(output_.data(),vocab,plan_.multiplier,
+                plan_.cap,w.candidates.data(),w.unary.data());
+            df::packed::select_path<<<1,512,0,stream>>>(w.candidates.data(),w.unary.data(),w.selector.data(),
+                bits("candidate_selector.predecessor_codebook"),bits("candidate_selector.successor_codebook"),
+                w.command.data()+1);
+        };
+        if (peer_ && !rank_) {
+            if (proposals) {
+                auto propose=[&] { assistant_step(false); };
+                if (!w.propose.try_launch_resident(stream,block,propose,block)) propose();
+                gpu::copy(cmd.data()+1,w.command.data()+1,rows*sizeof(unsigned),gpu::device_to_host,stream);
+                gpu::synchronize(stream);
+            }
+            Command command{start,rows,w.capacity,{}};
+            std::copy_n(cmd.data()+1,rows,command.tokens.data());
+            peer_->send(std::as_bytes(std::span(&command,1)));
+        }
+#if defined(__HIPCC__)
+        if (mapped_) mapped_->begin_step(stream);
+#endif
+        auto step = [&] {
+            if (proposals && !peer_) assistant_step(false);
+            unsigned heads=peer_?16:32, kv=peer_?1:2, ff=peer_?9984:19968;
+            embed_device(rows);
+
+            auto cache=w.kv.data();
+            for (unsigned l=0; l<52; ++l) {
+                const auto& layer=plan_.layers[l];
+                const auto prefix=std::string(root)+"layers."+std::to_string(l)+".";
+                const auto att=prefix+"self_attn.";
+                norm(prefix+"input_layernorm");
+                linear(att+"q_proj",y,w.q.data(),hidden,heads*128);
+                linear(att+"k_proj",y,w.k.data(),hidden,kv*128);
+                linear(att+"v_proj",y,w.v.data(),hidden,kv*128);
+                linear(att+"gate_proj",y,w.gate.data(),hidden,heads*128);
+                op::norm<<<rows*heads,128,0,stream>>>(w.q.data(),w.q.data(),nullptr,128,1e-5F,false,false,3.87F);
+                op::norm<<<rows*kv,128,0,stream>>>(w.k.data(),w.k.data(),nullptr,128,1e-5F,false,false,1);
+                unsigned capacity=layer.window ? layer.window+block : w.capacity;
+                op::store_heads<<<dim3(heads+kv,rows),64,0,stream>>>(w.q.data(),w.k.data(),w.v.data(),
+                    cache,w.command.data(),capacity,heads,kv,layer.theta,!nv && !layer.window);
+                op::causal_gate<<<dim3(heads,rows),32,0,stream>>>(w.q.data(),w.gate.data(),
+                    cache,w.command.data(),capacity,layer.window,heads,kv);
+                cache+=capacity*512;
+                linear(att+"o_proj",w.q.data(),y,heads*128,hidden,true);
+                norm(prefix+"post_attention_layernorm",true);
+                norm(prefix+"pre_feedforward_layernorm");
+                linear(prefix+"mlp.gate_proj",y,w.gate.data(),hidden,ff);
+                linear(prefix+"mlp.up_proj",y,w.up.data(),hidden,ff);
+                op::swiglu<<<rows*ff/256,256,0,stream>>>(w.gate.data(),w.up.data());
+                linear(prefix+"mlp.down_proj",w.gate.data(),y,ff,hidden,true);
+                norm(prefix+"post_feedforward_layernorm",true);
+                if (packed_draft_ && l%12==1)
+                    for (unsigned r=0; r<rows; ++r)
+                        gpu::copy(w.taps.data()+(5*r+l/12)*hidden,x+r*hidden,
+                                  hidden*sizeof(float),gpu::device_to_device,stream);
+            }
+            if (rank_) return;
+            norm(std::string(root)+"norm",false,false);
+            linear("lm_head",y,output_.data(),hidden,vocab);
+            op::capped_argmax<<<rows,256,0,stream>>>(output_.data(),vocab,plan_.multiplier,plan_.cap,w.result.data());
+            if (proposals) df::packed::verify_prefix<<<1,1,0,stream>>>(
+                w.command.data()+2,w.result.data(),rows,w.stops.data());
+            if (packed_draft_) assistant_step(true);
+        };
+        bool launched=false;
+        if (rows==1 || rows==block) {
+#if defined(__HIPCC__)
+            if (direct_)
+                launched=mapped_->launch(proposals?w.direct_speculative:rows==1?w.direct_single:w.direct_verify,
+                                         stream,52*4,step);
+            else
+#endif
+            if (!peer_)
+                launched=(proposals?w.speculative:rows==1?w.single:w.verify).try_launch_resident(stream,rows,step,block);
+        }
+        if (launched) ++graph_launches_;
+        else step();
+        if (!rank_) gpu::copy(result.data(),w.result.data(),result.size()*sizeof(unsigned),gpu::device_to_host,stream);
+        gpu::synchronize(stream);
+#if defined(__HIPCC__)
+        if (mapped_) mapped_->check();
+#endif
+        if (proposals) {
+            unsigned kept=result.back();
+            if (!kept || kept>rows) throw std::runtime_error("invalid device commit");
+            result.resize(kept);
+        }
+        return result;
+    }
+
     Tokens forward(std::span<const std::uint32_t> ids, unsigned start) {
         const unsigned rows = static_cast<unsigned>(ids.size());
+        if (device_target_) return resident_forward(ids,start);
         if (peer_ && !rank_) {
-            Command command{start,rows,{}};
+            Command command{start,rows,0,{}};
             std::copy(ids.begin(),ids.end(),command.tokens.begin());
             peer_->send(std::as_bytes(std::span(&command,1)));
         }
@@ -337,10 +615,17 @@ class Engine final : public serve::GenerationEngine, public df::Target {
 
 public:
     Engine(const std::filesystem::path& target, const std::filesystem::path& draft,
-           dist::Transport* peer, unsigned rank)
+           dist::Transport* peer, unsigned rank, bool device_target, dist::DeviceExchange* direct)
         : peer_(peer), rank_(rank), plan_(inspect(target)),
           owner_(std::make_shared<Resident>(target_checkpoint(target,plan_),peer ? std::optional<unsigned>{rank} : std::nullopt)), model_(*owner_) {
+        device_target_=device_target;
+        direct_=direct!=nullptr;
         if (peer_) {
+#if defined(__HIPCC__)
+            if (device_target_) mapped_=std::make_unique<dist::MappedReduction>(*peer_,rank_,block*hidden,direct);
+#else
+            if (device_target_) throw std::invalid_argument("device TP2 requires HIP UMA");
+#endif
             if (plan_.nvfp4) throw std::invalid_argument("TP2 reference requires INT4");
             reduction_ = std::make_unique<RowReduction>(*peer_,rank_);
         }
@@ -356,6 +641,20 @@ public:
         }
         if (!rank_ && !draft.empty()) {
             const auto config = assistant(draft,plan_.nvfp4);
+            if (device_target_) {
+                draft_config_=config;
+                packed_draft_=std::make_shared<Resident>(draft_checkpoint(draft,plan_.nvfp4));
+                if (plan_.nvfp4)
+                    for (const auto& entry : df::inventory(config)) {
+                        auto name=entry.first;
+                        if (name!="fc.weight" && !name.ends_with("_proj.weight")) continue;
+                        name+="_scale_2";
+                        float f=read<float>(*packed_draft_,name)[0];
+                        if (!(f>0 && std::isfinite(f))) throw std::invalid_argument("invalid draft scale "+name);
+                        draft_scales_[name]=f;
+                    }
+                return;
+            }
             Resident packed(draft_checkpoint(draft,plan_.nvfp4));
             shared_draft_ = std::make_shared<DraftWeights>(packed,config,plan_.nvfp4);
             draft_ = std::make_unique<df::Drafter>(config,std::make_unique<DraftView>(*shared_draft_),*this);
@@ -365,6 +664,10 @@ public:
     explicit Engine(const Engine& first)
         : peer_(nullptr), rank_(0), plan_(first.plan_), owner_(first.owner_), model_(*owner_),
           shared_draft_(first.shared_draft_), norms_(first.norms_), scales_(first.scales_) {
+        device_target_=first.device_target_;
+        packed_draft_=first.packed_draft_;
+        draft_config_=first.draft_config_;
+        draft_scales_=first.draft_scales_;
         if (first.peer_) throw std::invalid_argument("TP2 reference supports one slot");
         if (first.draft_) draft_ = std::make_unique<df::Drafter>(first.draft_->config(),
             std::make_unique<DraftView>(*shared_draft_),*this);
@@ -379,7 +682,14 @@ public:
             if (!cmd.rows || cmd.rows>block || cmd.start>context_tokens()-cmd.rows ||
                 (cmd.start && (cmd.start<=start || cmd.start>start+rows)))
                 throw std::runtime_error("invalid Muse TP2 frontier");
-            if (cmd.start && cmd.start<start+rows)
+            if (device_target_) {
+                if (cmd.capacity>context_tokens() || cmd.capacity<cmd.start+cmd.rows ||
+                    (cmd.start && (!work_ || work_->capacity!=cmd.capacity)))
+                    throw std::runtime_error("invalid peer cache capacity");
+                if (!work_ || work_->capacity!=cmd.capacity)
+                    work_=std::make_unique<Workspace>(cmd.capacity,false);
+            } else if (cmd.capacity) throw std::runtime_error("mismatched TP2 modes");
+            if (!device_target_ && cmd.start && cmd.start<start+rows)
                 for (unsigned i=0; i<52; ++i) cache_[i].rollback(plan_.layers[i].window,start,cmd.start-start,rows);
             rows = cmd.rows;
             start = cmd.start;
@@ -393,6 +703,16 @@ public:
         if (poisoned_) throw std::runtime_error("Muse device stream failed");
         if (job.prompt.empty() || job.prompt.size()+job.max_tokens>context_tokens() || job.prompt_tail)
             throw std::invalid_argument("Muse requires a complete prompt within context");
+        if (device_target_) {
+            unsigned need=static_cast<unsigned>(job.prompt.size()+job.max_tokens);
+            if (!work_ || work_->capacity<need) work_=std::make_unique<Workspace>(std::max(4096U,need),bool(packed_draft_));
+        }
+        if (packed_draft_) {
+            if (job.stop_tokens.size()>vocab) throw std::invalid_argument("too many stop tokens");
+            Tokens stops{static_cast<unsigned>(job.stop_tokens.size())};
+            stops.insert(stops.end(),job.stop_tokens.begin(),job.stop_tokens.end());
+            transfer(work_->stops.data(),stops.data(),stops.size()*sizeof(unsigned),gpu::host_to_device);
+        }
         if (job.on_admitted) job.on_admitted();
         serve::GenerationStats stats;
         graph_launches_ = 0;
@@ -423,21 +743,23 @@ public:
                 draft_->draft(inputs.front(),std::min(block-1,remaining-1),draft);
                 inputs.insert(inputs.end(),draft.tokens.begin(),draft.tokens.end());
             }
-            auto predictions = forward(inputs,pos);
+            bool propose=packed_draft_ && remaining>1;
+            if (propose) inputs.resize(std::min(block,remaining));
+            auto predictions = propose ? resident_forward(inputs,pos,true) : forward(inputs,pos);
             const unsigned rows = static_cast<unsigned>(inputs.size());
-            const auto kept = static_cast<unsigned>(spec::greedy_verified_rows(
+            const auto kept = propose ? static_cast<unsigned>(predictions.size()) : static_cast<unsigned>(spec::greedy_verified_rows(
                 std::span<const unsigned>(inputs).subspan(1),predictions,remaining,job.stop_tokens));
             ++stats.cycles;
             stats.proposed += rows-1;
             stats.accepted += kept-1;
-            if (kept<rows)
+            if (!device_target_ && kept<rows)
                 for (unsigned i=0; i<52; ++i) cache_[i].rollback(plan_.layers[i].window,pos,kept,rows);
             if (draft_) draft_->append_context(std::span<const float>(taps_).first(kept*5*hidden),kept);
             pos += kept;
             emit.assign(predictions.begin(),predictions.begin()+kept);
         }
         stats.decode_ms = std::chrono::duration<double,std::milli>(Clock::now()-decode).count();
-        stats.engine_extra.emplace_back("projection_graph_launches",std::to_string(graph_launches_));
+        stats.engine_extra.emplace_back(device_target_?"target_graph_launches":"projection_graph_launches",std::to_string(graph_launches_));
         return stats;
     }
 };
@@ -445,8 +767,8 @@ public:
 
 std::unique_ptr<serve::GenerationEngine> reference_engine(const std::filesystem::path& target,
                                                          const std::filesystem::path& draft,
-                                                         dist::Transport* peer, unsigned rank) {
-    return std::make_unique<Engine>(target,draft,peer,rank);
+                                                         dist::Transport* peer, unsigned rank, bool device_target, dist::DeviceExchange* direct) {
+    return std::make_unique<Engine>(target,draft,peer,rank,device_target,direct);
 }
 std::unique_ptr<serve::GenerationEngine> reference_slot(serve::GenerationEngine& engine) {
     return std::make_unique<Engine>(dynamic_cast<Engine&>(engine));

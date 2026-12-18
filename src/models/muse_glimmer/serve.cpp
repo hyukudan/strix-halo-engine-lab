@@ -2,6 +2,7 @@
 #include "strix/core/profile_name.hpp"
 #ifdef MUSE_DIST
 #include "strix/dist/communicator.hpp"
+#include "strix/dist/open_transport.hpp"
 #endif
 #include <charconv>
 #include "reference.hpp"
@@ -82,7 +83,7 @@ int main(int argc, char** argv) try {
     serve::HttpServerConfig http;
     bool check = false, plain = false;
     unsigned slots = 1, rank = 0;
-    bool ranked = false;
+    bool ranked = false, device_target = false;
     std::string address, tier = "exact";
     auto number = [](std::string_view text, unsigned limit) {
         unsigned n = 0;
@@ -93,6 +94,7 @@ int main(int argc, char** argv) try {
     };
     for (int i=1; i<argc; ++i) {
         const std::string arg = argv[i];
+        if (arg=="--device-target") { device_target=true; continue; }
         if (arg=="--no-drafter") { plain = true; continue; }
         if (arg=="--check-template") { check = true; continue; }
         if (++i==argc) throw std::invalid_argument("missing value for "+arg);
@@ -114,16 +116,31 @@ int main(int argc, char** argv) try {
     if (!slots || (ranked && slots!=1) || ranked!=!address.empty())
         throw std::invalid_argument("use positive slots and both --rank and --peer for single-slot TP2");
     std::unique_ptr<dist::Transport> peer;
+    dist::DeviceExchange* direct=nullptr;
+#ifdef MUSE_DIST
+    dist::OpenedTransport opened;
+#endif
     if (ranked) {
 #ifdef MUSE_DIST
-        const auto colon = address.rfind(':');
-        if (colon==address.npos || !colon) throw std::invalid_argument("expected HOST:PORT");
-        const auto port = static_cast<std::uint16_t>(number(address.substr(colon+1),65535));
-        if (!port) throw std::invalid_argument("invalid peer port");
-        constexpr auto timeout = std::chrono::minutes(30);
-        peer = rank ? dist::tcp_connect(address.substr(0,colon),port,timeout) : dist::tcp_listen(port,timeout);
+        if (address=="usb4gpu" || address=="usb4auto") {
+            if (!device_target) throw std::invalid_argument("USB4 requires --device-target");
+            dist::PairOptions options;
+            options.replay_coherent=address=="usb4gpu";
+            opened=dist::open_pair(address,rank,options);
+            std::cerr << opened.receipt << '\n';
+            if (address=="usb4gpu" && !opened.direct) throw std::runtime_error("USB4 direct unavailable");
+            direct=opened.direct.get();
+            peer=std::move(opened.host);
+        } else {
+            const auto colon = address.rfind(':');
+            if (colon==address.npos || !colon) throw std::invalid_argument("expected HOST:PORT");
+            const auto port = static_cast<std::uint16_t>(number(address.substr(colon+1),65535));
+            if (!port) throw std::invalid_argument("invalid peer port");
+            constexpr auto timeout = std::chrono::minutes(30);
+            peer = rank ? dist::tcp_connect(address.substr(0,colon),port,timeout) : dist::tcp_listen(port,timeout);
+        }
         if (rank) {
-            auto follower = reference_engine(model,{},peer.get(),rank);
+            auto follower = reference_engine(model,{},peer.get(),rank,device_target,direct);
             run_peer(*follower);
             return 0;
         }
@@ -151,13 +168,13 @@ int main(int argc, char** argv) try {
     }
     std::cerr << "Muse BASE, " << slots << " slot(s), draft "
               << (draft.empty() ? "off" : draft.string()) << '\n';
-    auto engine = reference_engine(model,draft,peer.get(),rank);
+    auto engine = reference_engine(model,draft,peer.get(),rank,device_target,direct);
     std::vector<std::unique_ptr<serve::GenerationEngine>> extra;
     for (unsigned i=1; i<slots; ++i) extra.push_back(reference_slot(*engine));
     serve::GenerationQueue queue;
     serve::ApiConfig config;
     config.model_id = "Muse-Glimmer-1.5-30B";
-    config.engine_description = "Muse reference, host attention and GPU projections";
+    config.engine_description = device_target ? "Muse experimental GPU target" : "Muse reference, host attention and GPU projections";
     config.default_temperature = 0;
     config.http_slots = slots;
     config.profile_name = tier;
