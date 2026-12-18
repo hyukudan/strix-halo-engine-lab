@@ -57,6 +57,7 @@ struct TierWinpf {
     std::uint32_t prior_cap = 1;
     float prior_pmin = 0.7F;
     bool revert_unused = true;
+    std::uint32_t l1_min_votes = 1;
 };
 
 // --disk-queue auto: the library's resolved queue (tierstream SS_DG_DISK_QUEUE_AUTO), 4 on a library without it
@@ -112,6 +113,7 @@ struct TierSiteOptions {
     bool hits_first = false;  // mixed routed windows only, frozen at open
     bool disk_queue_adapt = false, clean_evict = false, revert_unused = false;
     std::uint32_t bank_keep = 0;
+    bool shadow_lookahead = false;  // file-only advice, no blind router fallback
     bool disk_prefetch = false;            // predictions may read file-tier experts too (off: demand reads only)
     std::uint32_t disk_landings = 0;
     std::uint32_t disk_staging = 8;        // pinned staging buffers of the file reads

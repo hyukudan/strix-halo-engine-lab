@@ -90,6 +90,16 @@ int main() {
             std::memcmp(ds.download().data(), shared.data(), H * 4) || dm.download() != mix || dw.download() != router ||
             dn.download() != norm || db.download() != bias) return 3;
     }
+    DeviceBuffer<std::uint8_t> tiers;
+    DeviceBuffer<unsigned> base;
+    tiers.upload(std::vector<std::uint8_t>{2, 2, 1, 2, 0, 0});
+    base.upload(std::vector<unsigned>{2});
+    const unsigned two = 2;
+    count.upload(&two, 1);
+    strix::cuda::core::shadow_probe<<<1, 256, (H + E) * sizeof(float), side>>>(
+        v, misses, 2, hints.get(), Score{}, tiers.get(), base.get());
+    STRIX_CUDA_CHECK(cudaStreamSynchronize(side));
+    if (hints.download() != std::vector<unsigned>{~0U, 1U}) return 6;
     STRIX_CUDA_CHECK(cudaGraphExecDestroy(exec));
     STRIX_CUDA_CHECK(cudaGraphDestroy(graph));
     STRIX_CUDA_CHECK(cudaStreamDestroy(side));
