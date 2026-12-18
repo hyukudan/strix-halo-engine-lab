@@ -50,4 +50,5 @@ with tempfile.TemporaryDirectory() as tmp:
                 local["sources"][0]["path"] = shard.as_posix()
                 local["layers"][0]["n_units"] = 256
                 Path(str(desc) + str(rank)).write_text(json.dumps(local))
-    subprocess.run([sys.argv[1], "tiers", desc], check=True)
+    op = "sweep-tiers" if "--sweep" in sys.argv else "exclusive-tiers" if "--exclusive" in sys.argv else "tiers"
+    subprocess.run([sys.argv[1], op, desc], check=True)

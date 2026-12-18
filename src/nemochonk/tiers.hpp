@@ -20,6 +20,7 @@ inline std::unique_ptr<gpu::GatedBank> open_bank(const std::string &path, gpu::T
     limits.max_pinned_bytes = options.pinned;
     limits.vram_total_bytes = device;
     limits.ram_total_bytes = options.explicit_ram ? host : 0;
+    limits.landings = options.landings;
     if (world > 1) {
         if (!options.seed.empty())
             options.seed += "." + std::to_string(rank);
@@ -35,10 +36,11 @@ inline std::unique_ptr<gpu::GatedBank> open_bank(const std::string &path, gpu::T
 #ifdef __HIPCC__
             auto pool = std::min(device, host);
             if (world == 1)
-                return recipe::plan_strix(d, pool, hot, b, o, p, 1, limits);
+                return recipe::plan_strix(d, pool, hot, b, o, p, options.rows, limits);
             tierstream::moe::Rank r{};
-            if (layers == recipe::layers && options.pinned == TS_BUDGET_AUTO && seed.pinned.empty()) {
-                auto status = recipe::strix_ep2::plan(d, rank, 1, pool, hot, r, p);
+            if (layers == recipe::layers && options.pinned == TS_BUDGET_AUTO && seed.pinned.empty() &&
+                !options.landings) {
+                auto status = recipe::strix_ep2::plan(d, rank, options.rows, pool, hot, r, p);
                 b = r.budget;
                 o = r.options;
                 return status;
@@ -50,12 +52,12 @@ inline std::unique_ptr<gpu::GatedBank> open_bank(const std::string &path, gpu::T
             limits.rank = rank;
             limits.uma_cap = 112 * recipe::GiB;
             limits.reserve_only = true;
-            auto status = tierstream::moe::plan_uma_ep(d, 1, pool, hot, r, p, limits);
+            auto status = tierstream::moe::plan_uma_ep(d, options.rows, pool, hot, r, p, limits);
             b = r.budget;
             o = r.options;
             return status;
 #else
-            return recipe::plan(d, device, host, hot, b, o, p, 1, nullptr, limits);
+            return recipe::plan(d, device, host, hot, b, o, p, options.rows, nullptr, limits);
 #endif
         });
 }
