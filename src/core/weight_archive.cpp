@@ -1,4 +1,5 @@
 #include "strix/weight_archive.hpp"
+#include "strix/file_snapshot.hpp"
 #include "strix/ggml_dequant.hpp"
 #include <bit>
 #include <cmath>
@@ -49,6 +50,11 @@ MappedFile::MappedFile(const std::filesystem::path& path) {
     const auto p = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd_, 0);
     if (p == MAP_FAILED) { close(fd_); throw std::runtime_error("cannot map model asset"); }
     data_ = static_cast<const std::uint8_t*>(p);
+#endif
+}
+void MappedFile::record_load([[maybe_unused]] const std::filesystem::path& path) const {
+#ifdef __linux__
+    LoaderCapture::record(path, fd_);
 #endif
 }
 MappedFile::~MappedFile() {

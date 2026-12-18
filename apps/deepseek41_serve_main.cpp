@@ -2132,7 +2132,7 @@ void follow(const Args& initial, BatchForward& fwd, strix::dist::Communicator& c
     std::unique_ptr<strix::deepseek41::BatchSpeculator> spec;
     std::uint64_t dspark_free_before = 0;  // device free memory before the drafter (0: no drafter on this rank)
     if (!a.dspark.empty() && a.dspark_ranks == 2U) {  // this rank drafts its half of the device-prefilled requests
-        const auto w = strix::ds41::dspark::load_weights(a.model, a.dspark, fwd.token_embd_device() != nullptr);
+        const auto w = strix::ds41::dspark::load_weights(a.model, a.dspark, fwd.token_embd_device() != nullptr, !a.native_experts.empty());
         const auto free_before = dspark_free_before = fwd.device_memory().first;
         drafter = std::make_unique<strix::ds41::dspark::DeviceDrafter>(w->weights, a.allow_graphs, fwd.token_embd_device());
         strix::deepseek41::BatchSpecOptions so;
@@ -2827,7 +2827,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
     if (!a.dspark.empty() || a.copy_windows) {
         std::unique_ptr<strix::ds41::dspark::LoadedWeights> w;
         if (!a.dspark.empty()) {
-            w = strix::ds41::dspark::load_weights(a.model, a.dspark, fwd.token_embd_device() != nullptr);
+            w = strix::ds41::dspark::load_weights(a.model, a.dspark, fwd.token_embd_device() != nullptr, !a.native_experts.empty());
             dspark_free_before = fwd.device_memory().first;
             drafter = std::make_unique<strix::ds41::dspark::DeviceDrafter>(w->weights, a.allow_graphs, fwd.token_embd_device());
         }
@@ -5204,7 +5204,7 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
         // EP2 cohort: both ranks own every slot and make the same collective calls with the same histories, so an
         // explicit STRIX_DS41_DSPARK_SHORTLIST=1 may keep the shortlist domain on the split head (checked per draft).
         dopts.replicated_history = ep_dspark;
-        const auto weights = cohort_dspark::load_weights(a.model, a.dspark, shared_embd != nullptr);
+        const auto weights = cohort_dspark::load_weights(a.model, a.dspark, shared_embd != nullptr, !a.native_experts.empty());
         const auto free_before = fwd.device_memory().first;
         const auto owned = ep_dspark ? CohortDspark::Owned(a.slots, 1U, 0U) : CohortDspark::Owned(a.slots, draft_ranks, rank);
         drafter = std::make_unique<CohortDspark>(fwd, weights->weights, owned, a.dspark_vocab, dopts, &comm, rank, ep_dspark ? 2U : 1U);
