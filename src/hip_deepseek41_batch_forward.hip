@@ -602,11 +602,43 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     }
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
     if (m.native) m.native->hint_window({m.token_pinned.p, R});
+    std::unique_lock<std::mutex> pass_lock;
+    if (m.native && m.options.allow_graphs && !tail && !front_cut && !tr && !m.options.layer_timing && !run_ahead_step)
+        pass_lock = m.native->prepare_pass(R);
+    const bool native_pass = pass_lock.owns_lock();
+    const auto& segment = segments.front();
+    // The prediction ABI requires an exact promise before the export.
+    // Use the last retired union as a cold-pass predictor. Only advice
+    // depends on this history, never demand or the live FFN result.
+    std::array<unsigned, 40> probe{};
+    bool cold_pass = false;
+    if (native_pass && !m.distributed() && segments.size() == 1 && !m.shexp_tp) {
+        for (unsigned l = 0; l + 1U < probe.size(); ++l) {
+            const auto misses = m.native->last_misses(l);
+            if (misses < 2 || m.model.layers[l + 1].engram) continue;
+            probe[l] = misses >= 4 && segment.position >= 16 && m.trellis_attn.empty() && m.hybrid_scratch.p == nullptr ? 2U : 1U;
+            cold_pass = true;
+        }
+    }
+    // Bound the score grids by a fixed bucket. The kernels still read
+    // exact positions and the selection regime must not change in a bucket.
+    const auto last_row = segment.position + R;
+    const auto pass_grid = std::min(m.options.max_positions, (last_row + 255U) & ~255U);
+    const bool whole_graph = !cold_pass && native_pass && !m.distributed() && segments.size() == 1 && !sampled_rows &&
+        !score_slots_ && !m.options.slice_logits && segment.position >= 8U &&
+        last_row != 2 * attn::kTopK + 1U && pass_grid <= attn::kCandBlocks * attn::kCandBlockSize &&
+        attn::hip::index_direct();
+#else
+    constexpr unsigned pass_grid = 0;
+    constexpr bool whole_graph = false;
 #endif
-    check(hipMemcpyAsync(m.token.p, m.token_pinned.p, R * 4U, hipMemcpyHostToDevice, st), "tokens");
-    check(hipMemcpyAsync(m.pos.p, m.pos_pinned.p, R * 4U, hipMemcpyHostToDevice, st), "positions");
-    check(hipMemcpyAsync(m.pos64.p, m.pos64_pinned.p, R * 8U, hipMemcpyHostToDevice, st), "positions");
-    check(hipMemcpyAsync(m.rope_rows.p, m.rope_pinned.p, 3U * W * sizeof(attn::RopeRow), hipMemcpyHostToDevice, st), "rope rows");
+    const auto upload_rows = [&] {
+        check(hipMemcpyAsync(m.token.p, m.token_pinned.p, R * 4U, hipMemcpyHostToDevice, st), "tokens");
+        check(hipMemcpyAsync(m.pos.p, m.pos_pinned.p, R * 4U, hipMemcpyHostToDevice, st), "positions");
+        check(hipMemcpyAsync(m.pos64.p, m.pos64_pinned.p, R * 8U, hipMemcpyHostToDevice, st), "positions");
+        check(hipMemcpyAsync(m.rope_rows.p, m.rope_pinned.p, 3U * W * sizeof(attn::RopeRow), hipMemcpyHostToDevice, st), "rope rows");
+    };
+    if (!whole_graph) upload_rows();
     const attn::RopeRow* rope_window = m.rope_rows.p;
     const attn::RopeRow* rope_compressed = m.rope_rows.p + W;
     const attn::RopeRow* rope_group = m.rope_rows.p + 2U * W;
@@ -617,7 +649,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     while (engram_in_range < engram_layers && e.layer_ids[engram_in_range] < layer_end) ++engram_in_range;
     std::uint32_t engram_first = 0;  // a TAIL step reads layer_ids [engram_first, engram_in_range) only
     while (engram_first < engram_in_range && e.layer_ids[engram_first] < first_layer) ++engram_first;
-    const bool engram_async = m.engram_async && m.engram_reader && engram_in_range > engram_first;
+    const bool engram_async = !whole_graph && m.engram_async && m.engram_reader && engram_in_range > engram_first;
     const bool engram_peer_rows = engram_async && m.engram_from_lead;
     const bool rows_from_lead = engram_peer_rows && m.options.rank != 0U;
     const bool local_lookup = !rows_from_lead && engram_in_range > engram_first;
@@ -694,7 +726,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 }
             }
         const std::size_t skip = std::size_t{engram_first} * R * cols * 264U;  // layers before the range: never read
-        check(hipMemcpyAsync(m.erows.p + skip, m.erows_pinned.p + skip, std::size_t{engram_count} * R * cols * 264U, hipMemcpyHostToDevice, st),
+        if (!whole_graph) check(hipMemcpyAsync(m.erows.p + skip, m.erows_pinned.p + skip, std::size_t{engram_count} * R * cols * 264U, hipMemcpyHostToDevice, st),
               "engram rows");
     }
 
@@ -1046,7 +1078,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     // the routed experts (which rows are unknown) and the embedding tables are skipped
     static const bool past_experts = strix::envcfg::flag("STRIX_DS41_PREFETCH_PAST_EXPERTS", false);
     const auto prefetch_after = [&](const Step& from) {
-        if (m.prefetch_bytes == 0U) return;
+        if (whole_graph || m.prefetch_bytes == 0U) return;
         std::uint64_t left = m.prefetch_bytes;
         if (m.prefetch_row_bytes) left = std::min<std::uint64_t>(left, m.prefetch_row_bytes * R);
         hipStream_t ps = st;
@@ -1736,7 +1768,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
             std::array<attn::hip::SelectView, extended_max_rows> svs{}, dvs{};
             std::size_t nv = 0, nd = 0;
             for (const auto& g : segments) {
-                const std::uint32_t count = (g.position + g.count) / ratio;  // of the segment's last row
+                const std::uint32_t count = (whole_graph ? pass_grid : g.position + g.count) / ratio;  // of the segment's last row
                 if (count == 0U) {
                     check(hipMemsetAsync(X.idx_count.p + g.first, 0, g.count * 4U, st), "empty top-k");
                     continue;
@@ -1808,7 +1840,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 v.rope = (r.rope == attn::RopeKind::window ? rope_window : rope_compressed) + g.first;
                 v.pos = m.pos64.p + g.first;
                 v.ring = S.layers[layer].ring.p;
-                if (attn::hip::attention_live_chunks()) {   // the segment's last row: window + selection bound
+                if (!whole_graph && attn::hip::attention_live_chunks()) {   // the segment's last row: window + selection bound
                     const std::uint64_t last = std::uint64_t{g.position} + g.count;
                     const std::uint64_t win = last < attn::kWindow ? last : attn::kWindow;
                     std::uint64_t sel = 0;
@@ -1902,6 +1934,14 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
             v.tickets = m.router_tickets.p;  // STRIX_DS41_ROUTER_FAST=1: the selection in the scores launch
             routes_ready = router_routes && ds41::enqueue_router_routes(v, route_view(layer), st);
             if (!routes_ready) ds41::enqueue_router(v, st);
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+            if (native_pass) {
+                const auto routes = route_view(layer);
+                if (!routes_ready) ds41::enqueue_build_routes(routes, st);
+                routes_ready = true;
+                m.native->export_routes(layer, routes, st, probe[layer] != 0);
+            }
+#endif
             break;
         }
         case Op::shared_expert: {
@@ -1968,7 +2008,13 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 down.codes = m.act_codes.p;
                 down.deltas = m.act_deltas.p;
                 down.out = m.raw.p;
-                m.native->decode(layer, m.ids.p, R, gu, down, st);
+                if (native_pass && probe[layer]) {
+                    m.native->decode(layer, m.ids.p, R, gu, down, st, true, true);
+                    join_shared();
+                    m.shadow_probe(layer + 1, segment.slot, R, segment.position, stream_now(), probe[layer] == 2, st);
+                    m.native->predict(layer, m.shadow.ids.p, R * K, st);
+                    m.native->decode(layer, m.ids.p, R, gu, down, st, true, false, true);
+                } else m.native->decode(layer, m.ids.p, R, gu, down, st, native_pass);
                 break;
             }
 #endif
@@ -2232,7 +2278,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
             };
             // Integer head windows reuse resident scratch in stream order. The copies
             // to full logits, when needed, use the same fixed slices and pitches.
-            auto* programs = m.options.allow_graphs && m.head_graphs.cache_stats().recaptures < Impl::graph_capacity &&
+            auto* programs = !whole_graph && m.options.allow_graphs && m.head_graphs.cache_stats().recaptures < Impl::graph_capacity &&
                 (!hybrid_head || m.segment_graphs) && ::strix::serve::capture_eligible({
                 .profiling = m.options.layer_timing, .tracing = static_cast<bool>(tr), .layer_dump = capture_at >= 0})
                 ? m.head_graphs.programs(key) : nullptr;
@@ -2344,7 +2390,11 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     };
     auto enqueue_plan = [&] {
         const auto& steps = m.plan.steps;
-        const bool capture = m.segment_graphs && m.segment_graphs->cache_stats().recaptures < Impl::graph_capacity &&
+        const bool capture =
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+            (!m.native || native_pass) &&
+#endif
+            m.segment_graphs && m.segment_graphs->cache_stats().recaptures < Impl::graph_capacity &&
             !front_cut && !tail && ::strix::serve::capture_eligible({
             .profiling = m.options.layer_timing, .tracing = tr != nullptr});
         // Consecutive stages often share the binding. Keep only the most
@@ -2514,6 +2564,63 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         check(hipMemcpyAsync(m.counts_pinned.p, m.built.counts.p, std::size_t{8U} * m.options.layers,
                              hipMemcpyDeviceToHost, st), "union counts");
     };
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    if (native_pass) {
+        const auto pass = [&] {
+            if (whole_graph) {
+                upload_rows();
+                if (engram_in_range)
+                    check(hipMemcpyAsync(m.erows.p, m.erows_pinned.p, std::size_t{engram_in_range} * R * cols * 264U,
+                                         hipMemcpyHostToDevice, st), "pass engram rows");
+            }
+            m.native->enqueue_begin(st);
+            enqueue_plan();
+            enqueue_counts();
+            m.native->enqueue_end(st);
+        };
+        bool launched = false;
+        if (whole_graph) {
+            auto& layers = m.slots[segment.slot].layers;
+            const auto snapshot = [&] {
+                PassState state{m.cur, m.identity_pre, m.head_rows_valid};
+                for (unsigned l = 0; l < state.carry.size(); ++l) state.carry[l] = layers[l].carry_cur;
+                return state;
+            };
+            const auto apply = [&](const PassState& state) {
+                m.cur = state.cur;
+                m.identity_pre = state.identity;
+                m.head_rows_valid = state.head_rows;
+                for (unsigned l = 0; l < state.carry.size(); ++l) layers[l].carry_cur = state.carry[l];
+            };
+            const auto entry = snapshot();
+            auto* program = m.warm_pass.programs({R, segment.slot, pass_grid, m.slots[segment.slot].pool_begin, entry});
+            if (program) {
+                launched = m.warm_pass.try_launch(*program, 0, st, [&] {
+                    pass();
+                    program->metadata = snapshot();
+                }, [&] {
+                    // Capture itself never opens a token.
+                    m.native->begin_pass();
+                    return true;
+                });
+                apply(launched ? program->metadata : entry);
+                if (!launched) {
+                    post = {};
+                    pending_sum = {};
+                    deferred_shared = site_mix = late_mix = nullptr;
+                    capture_at = -1;
+                    shared_forked = x_a8 = q_a8 = kv_done = routes_ready = false;
+                }
+            }
+        }
+        if (!launched) {
+            m.native->begin_pass();
+            pass();
+        }
+        m.native->retire_pass(R, launched);
+        pass_lock.unlock();
+    } else
+#endif
     if (run_ahead_step) {
         const exec::BorrowedRouteCounters attribution;
         auto submit_plan = [&] { attribution.run(enqueue_plan); };
@@ -2579,6 +2686,9 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         stats_.seconds = seconds_since(t_step);
         return tokens_;
     }
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    if (!native_pass)
+#endif
     if (!run_ahead_step) enqueue_counts();
     check(hipStreamSynchronize(st), "step");
     if (engram_async) {

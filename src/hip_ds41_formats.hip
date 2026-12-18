@@ -1913,6 +1913,49 @@ void enqueue_short_b17(const GateUpView& gate, const RoutesProductView& down, vo
 #endif
 
 #if defined(STRIX_HAVE_TIERSTREAM_HIP) && !defined(STRIX_DS41_FORMATS_VARIANT)
+// One block per route union. Only distinct union entries write the
+// projection directory. Missing entries are republished after the DG wait.
+static __global__ void route_probe_kernel(ResidentRoutesView view, unsigned width, const unsigned* ids,
+                                          unsigned routes, const unsigned* counts, unsigned* exported,
+                                          int* slots, tier::BailoutMailbox* mailbox, bool refresh) {
+    const unsigned i = threadIdx.x;
+    const unsigned layer = view.layer;
+    if (refresh && !mailbox->misses[layer]) return;
+    const unsigned n = counts[0];
+    const unsigned id = i < n ? ids[i] : n ? ids[0] : 0U;
+    // The export ABI takes a static nonzero length. Pad EP unions by
+    // repeating a local id. An empty union has no projection consumers.
+    if (!refresh && i < routes && exported) exported[i] = id;
+    bool missing = false;
+    if (i < n && i < routes && id < width) {
+        const auto key = view.unit_base[layer] + id;
+        const int slot = __hip_atomic_load(view.slot_of + key, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+        slots[key] = slot;
+        missing = slot < 0;
+    }
+    if (refresh) return;
+    __shared__ unsigned masks[2];
+    const auto mask = static_cast<unsigned>(__ballot(missing));
+    if ((i & 31U) == 0) masks[i >> 5U] = mask;
+    __syncthreads();
+    if (i == 0) {
+        const auto bits = (static_cast<unsigned long long>(masks[1]) << 32U) | masks[0];
+        mailbox->misses[layer] = static_cast<std::uint8_t>(__popcll(bits));
+        if (bits && !mailbox->miss_mask) {
+            mailbox->layer = layer;
+            mailbox->miss_mask = bits;
+        }
+    }
+}
+
+void enqueue_route_probe(ResidentRoutesView view, unsigned width, const unsigned* ids, unsigned routes,
+                         const unsigned* counts, unsigned* exported, int* slots,
+                         tier::BailoutMailbox* mailbox, bool refresh, void* stream) {
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, route_probe_kernel, dim3(1), dim3(64), 0, static_cast<hipStream_t>(stream),
+                         view, width, ids, routes, counts, exported, slots, mailbox, refresh);
+    check(hipGetLastError(), "route directory");
+}
+
 // Readiness is monotone within a device-gated token. A system acquire
 // pairs with publication of the landed bytes before the first projection.
 static __global__ void resident_snapshot_kernel(ResidentRoutesView view, unsigned count, std::uint8_t* ready,

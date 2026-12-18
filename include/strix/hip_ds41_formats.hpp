@@ -5,6 +5,7 @@
 // result is defined by the host reference in ds41_formats.hpp, operation by operation.
 
 #include "strix/ds41_formats.hpp"
+#include "strix/tier/route_directory.hpp"
 
 namespace strix::dist { struct ProducerStage; struct ConsumerStage; }
 
@@ -27,6 +28,7 @@ struct ResidentRoutesView {
     // routes even when a cold slot becomes ready between projections.
     const std::uint8_t* ready = nullptr;
     bool hits = false;
+    bool frozen = false;
 #if defined(__HIPCC__)
     template<WeightFormat Format>
     __device__ inline std::uint64_t offset(std::uint32_t expert, std::uint64_t stride) const {
@@ -35,7 +37,8 @@ struct ResidentRoutesView {
                 if (abort && *static_cast<const volatile std::uint32_t*>(abort)) return guard * slot_stride;
                 const auto base = unit_base ? unit_base[layer] : 0U;
                 if (unit_base && expert >= unit_base[layer + 1U] - base) return guard * slot_stride;
-                const auto slot = static_cast<const volatile std::int32_t*>(slot_of)[base + expert];
+                const auto slot = frozen ? slot_of[base + expert]
+                                         : static_cast<const volatile std::int32_t*>(slot_of)[base + expert];
                 if (slot >= 0) return static_cast<std::uint32_t>(slot) * slot_stride;
                 if (absent_err) __atomic_fetch_or(absent_err, 1U, __ATOMIC_RELAXED);
                 return guard * slot_stride;
@@ -46,6 +49,9 @@ struct ResidentRoutesView {
 #endif
 };
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
+void enqueue_route_probe(ResidentRoutesView view, unsigned width, const unsigned* ids, unsigned routes,
+                         const unsigned* counts, unsigned* exported, int* slots,
+                         tier::BailoutMailbox* mailbox, bool refresh, void* stream);
 // With ids, also write the all-hit flag at ready[count] (one block, <=512 ids and experts).
 void enqueue_resident_snapshot(ResidentRoutesView view, std::uint32_t count, std::uint8_t* ready, void* stream,
                                const unsigned* ids = nullptr, unsigned routes = 0);

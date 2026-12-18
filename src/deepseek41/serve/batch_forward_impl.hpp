@@ -185,10 +185,35 @@ using batch_forward_detail::control_bytes;
 using batch_forward_detail::pool_units;
 using batch_forward_detail::seconds_since;
 
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+struct PassState {
+    int cur = 0;
+    bool identity = false, head_rows = false;
+    std::array<int, 40> carry{};
+    bool operator==(const PassState&) const = default;
+};
+struct PassKey {
+    unsigned rows, slot, grid;
+    std::uint64_t pool_begin;
+    PassState entry;
+    bool operator==(const PassKey&) const = default;
+};
+#endif
+
 struct BatchForward::Impl {
     BatchForwardOptions options;
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
     std::unique_ptr<HipTierSite> native;
+    using WarmPassGraph = ::strix::serve::ForwardGraphs<PassKey, 16, PassState>;
+    WarmPassGraph warm_pass{1, true};
+    struct Shadow {
+        Dev<float> residual, expanded, x, scores, weights;
+        Dev<ds41::HcMix> mix;
+        Dev<std::uint32_t> ids, index, counts;
+        Dev<std::uint8_t> ring;
+    } shadow;
+    void shadow_probe(unsigned next, unsigned slot, unsigned rows, unsigned position,
+                      const float* residual, bool attention, hipStream_t st);
 #endif
     const std::uint32_t row_capacity = BatchForward::configured_row_limit();
     bool reuse_rot_lut_routes = false;
