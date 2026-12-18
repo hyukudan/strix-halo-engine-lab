@@ -18,6 +18,10 @@
 #include <iostream>
 
 #include "tierstream/ts.h"
+#if __has_include(<tierstream/dg_matrix.h>)
+#include "../../core/early_gate_up.hpp"
+#include "strix/tier/early_row.hpp"
+#endif
 #include "strix/cuda/core/subset_streamer.hpp"
 #include "strix/cuda/moe_mxfp4.hpp"
 #include "strix/serve/json.hpp"
@@ -243,6 +247,10 @@ struct TierSite::Impl {
     std::uint32_t L = 0, K = 0, predict = 0, residents = 0;
     Handle<ss_desc*, ts_desc_free> desc;
     Handle<ss_plan*, ts_plan_free> plan;
+#if __has_include(<tierstream/dg_matrix.h>)
+    using Early = tier::EarlyGateUpDispatcher<tier::CudaEarlySlot>;
+    std::unique_ptr<Early> early; // destroyed after c
+#endif
     Handle<ss_ctx*, ts_close> c;
     ::strix::tier::Protection protection;
     void protect_fixed() {
@@ -947,6 +955,18 @@ struct TierSite::Impl {
             if (v.parts[p].stride != want[p] || v.parts[p].bytes != want[p]) throw std::runtime_error("ds41 tier site: part " + std::to_string(p) + " stride != the engine's part bytes");
         for (std::uint32_t l = 0; l < L; ++l)
             if (ts_dg_gated_index(c, static_cast<int>(l)) != static_cast<int>(l)) throw std::runtime_error("ds41 tier site: layer " + std::to_string(l) + " is not gated in order");
+#if __has_include(<tierstream/dg_matrix.h>)
+        if (so.dg_landing_blocks && !s.is_rot_lut() && !o.native_mxfp4_fast && !o.hits_first &&
+            !physical.size() && !subsets) {
+            const auto code = uint64_t(s.hidden)*s.inter/2;
+            const auto bytes = want[0];
+            const tier::MatrixLayout layout = native
+                ? tier::MatrixLayout{0, code, 2*code, code, code, code, code/16}
+                : tier::MatrixLayout{0, bytes, bytes, bytes, 2*bytes, want[2]};
+            if (layout.total() == s.expert_bytes())
+                early = Early::open(c.value, layout, K, 256 + sizeof(float)*s.inter);
+        }
+#endif
         unit_base.resize(L + 1U);
         STRIX_CUDA_CHECK(cudaMemcpy(unit_base.data(), v.unit_base, (L + 1U) * sizeof(std::uint32_t), cudaMemcpyDeviceToHost));
         for (std::uint32_t l = 0; l <= L; ++l)
@@ -1270,6 +1290,37 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
                 }
             }
         } hold{m, st};
+#if __has_include(<tierstream/dg_matrix.h>)
+        tier::EarlyRow<tier::CudaEarlySlot> early;
+        if (m.early && !prompt && !permutation && rows == 1) {
+            const auto native = native_view();
+            early.begin(*m.early, g, st, ids, m.K, [native, s, x](auto& slot) {
+                unsigned* one = slot.single_route();
+                const auto* base = static_cast<const uint8_t*>(slot.weights);
+                if (native.act) {
+                    auto v = native;
+                    v.arena = base;
+                    v.act = reinterpret_cast<float*>(slot.payload());
+                    v.experts = v.begins = v.rows = v.slots = one;
+                    v.counts = one + 1;
+                    v.groups = 1;
+                    STRIX_CUDA_CHECK(::strix::cuda::core::enqueue_mxfp4_stage(v, slot.stream, false, true));
+                } else {
+                    RoutedGateUpView v{};
+                    v.shape = s;
+                    v.weights.gate = base;
+                    v.weights.up = base + s.gate_expert_bytes();
+                    v.routes = {one, one, one, one, nullptr, nullptr, one + 1};
+                    v.max_union = v.max_rows = 1;
+                    v.x = x;
+                    v.act = {reinterpret_cast<int8_t*>(slot.payload()),
+                             reinterpret_cast<float*>(slot.payload() + s.inter),
+                             reinterpret_cast<int32_t*>(slot.payload() + s.inter + s.inter/8), 1, s.inter, s.inter};
+                    enqueue_routed_gate_up(v, slot.stream);
+                }
+            });
+        }
+#endif
         auto* history = prompt && rows > 256 && !m.prompt_layers.empty() ? &m.prompt_layers[l] : nullptr;
         if (prompt) {
             if (m.pending_layer >= 0) STRIX_CUDA_CHECK(cudaStreamWaitEvent(st, m.prompt_done, 0));
@@ -1432,6 +1483,39 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
         // A whole-layer hold protects every entry against republication.
         const bool wait_snapshot = next == &m && history->window(prompt_position, rows).demand.size() != s.experts;
         if (wait_snapshot) STRIX_CUDA_CHECK(cudaEventRecord(m.ev_join[l], st));
+#if __has_include(<tierstream/dg_matrix.h>)
+        const bool projected = early.project(gu.routes.counts, gu.routes.slots,
+            [&](unsigned j, unsigned output, auto* slot) {
+                if (m.native_act.size()) {
+                    auto v = decode;
+                    v.first = j;
+                    v.groups = 1;
+                    if (!slot) {
+                        STRIX_CUDA_CHECK(::strix::cuda::core::enqueue_mxfp4(v, st, false));
+                        return;
+                    }
+                    unsigned physical_slot{};
+                    STRIX_CUDA_CHECK(cudaMemcpyAsync(&physical_slot, v.experts + j, sizeof(unsigned),
+                                                     cudaMemcpyDeviceToHost, st));
+                    STRIX_CUDA_CHECK(cudaStreamSynchronize(st));
+                    v.arena += size_t(physical_slot)*s.expert_bytes();
+                    STRIX_CUDA_CHECK(cudaMemcpyAsync(v.act + size_t(output)*s.inter, slot->payload(),
+                                                     s.inter*sizeof(float), cudaMemcpyDeviceToDevice, st));
+                    STRIX_CUDA_CHECK(::strix::cuda::core::enqueue_mxfp4_stage(v, st, false, false));
+                } else if (slot) {
+                    early.publish_a8(*slot, output, s.inter, gu.act.codes, gu.act.deltas, gu.act.sums);
+                } else {
+                    auto v = gu;
+                    v.max_union = 1;
+                    v.routes.experts += j;
+                    v.routes.begins += j;
+                    enqueue_routed_gate_up(v, st);
+                }
+            });
+        if (projected) {
+            if (!m.native_act.size()) enqueue_routed_down(d, st);
+        } else
+#endif
         routed(st);
         if (next) {
             if (wait_snapshot) STRIX_CUDA_CHECK(cudaEventSynchronize(m.ev_join[l]));

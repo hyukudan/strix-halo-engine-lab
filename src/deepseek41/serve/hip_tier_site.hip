@@ -2,6 +2,10 @@
 #include "strix/ds41_landing.hpp"
 #include "strix/ds41_prefill.hpp"
 #include <hip/hip_runtime.h>
+#if __has_include(<tierstream/dg_matrix.h>)
+#include "../../hip/core/early_gate_up.hpp"
+#include "strix/tier/early_row.hpp"
+#endif
 #include <strix/env_flags.hpp>
 #include "ds41_strix.hpp"
 #include "strix/tier/route_heat.cuh"
@@ -87,6 +91,10 @@ std::string HipTierSite::slim_identity(const std::filesystem::path& path) {
     return identity;
 }
 struct HipTierSite::State {
+#if __has_include(<tierstream/dg_matrix.h>)
+    using Early = tier::EarlyGateUpDispatcher<tier::HipEarlySlot>;
+    std::unique_ptr<Early> early; // must outlive ctx
+#endif
     std::unique_ptr<ts_desc, decltype(&ts_desc_free)> desc{nullptr, ts_desc_free};
     std::unique_ptr<ts_ctx, decltype(&ts_close)> ctx{nullptr, ts_close};
     ts_dg_device_view view{};
@@ -501,6 +509,11 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     ts_ctx* ctx = nullptr;
     require_ts(ts_open(d, &b, plan.get(), &o, &ctx));
     s.ctx.reset(ctx);
+#if __has_include(<tierstream/dg_matrix.h>)
+    if (o.dg_landing_blocks && slice.count == experts)
+        s.early = State::Early::open(ctx, {0, matrix, 2*matrix, matrix, matrix, matrix},
+                                     top_k, 256 + 2304*5/4);
+#endif
     s.protection.assign(fixed, slice.count);
     for (unsigned l = 0; l < s.protection.rows.size(); ++l)
         if (!s.protection.rows[l].empty())
@@ -1299,6 +1312,25 @@ void HipTierSite::decode(unsigned layer, const std::uint32_t* ids, unsigned rows
     const int parts = static_cast<int>((count + ids_per_part - 1) / ids_per_part);
     ts_dg_stats before{}, after{};
     require_ts(ts_stats_dg(ctx, &before));
+#if __has_include(<tierstream/dg_matrix.h>)
+    tier::EarlyRow<tier::HipEarlySlot> early;
+    if (s.early && rows == 1 && gate.routes.max_rows == 1 && gate.routes.counts && gate.routes.outputs &&
+        !gate.gate_out && !gate.up_out && gate.inter == 2304) {
+        early.begin(*s.early, g, queue, ids, top_k, [gate, format = w.gate_up_format](auto& slot) {
+            auto v = gate;
+            auto* one = slot.single_route();
+            v.routes = {one, one, one, one, 1, 1, one + 1};
+            v.resident = {};
+            v.expert_stride_bytes = 0;
+            v.gate = slot.weights;
+            v.up = static_cast<unsigned char*>(slot.weights) + 2*matrix;
+            v.act_codes = reinterpret_cast<int8_t*>(slot.payload());
+            v.act_deltas = reinterpret_cast<float*>(slot.payload() + v.inter);
+            v.act_sums = reinterpret_cast<int32_t*>(slot.payload() + v.inter + v.inter/8);
+            ds41::enqueue_gate_up(format, v, slot.stream);
+        });
+    }
+#endif
     require_ts(ts_dg_begin_layer(ctx, g, parts));
 #ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
     // begin_layer clears queued hints. Submit nearest first on the owner
@@ -1330,6 +1362,23 @@ void HipTierSite::decode(unsigned layer, const std::uint32_t* ids, unsigned rows
     for (int p = 0; p < parts; ++p) require_ts(ts_dg_enqueue_wait_part(ctx, g, p, stream));
     if (!complete) {
         gate.resident.hits = down.resident.hits = false;
+#if __has_include(<tierstream/dg_matrix.h>)
+        const bool split = early.project(gate.routes.counts, gate.routes.outputs,
+            [&](unsigned j, unsigned output, auto* slot) {
+                if (slot) {
+                    early.publish_a8(*slot, output, gate.inter, gate.act_codes, gate.act_deltas, gate.act_sums);
+                    return;
+                }
+                auto v = gate;
+                v.routes.experts += j;
+                v.routes.begins += j;
+                v.routes.expert_count = 1;
+                v.routes.counts = nullptr;
+                ds41::enqueue_gate_up(w.gate_up_format, v, stream);
+            });
+        if (split) ds41::enqueue_routes_product(w.down_format, down, stream);
+        else
+#endif
         project();
     }
 #ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT

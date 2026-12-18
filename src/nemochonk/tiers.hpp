@@ -7,9 +7,74 @@
 #include <recipes/nemochonk_rtx6000.hpp>
 #endif
 
+#if __has_include(<tierstream/dg_matrix.h>)
+#ifdef __HIPCC__
+#include "../hip/core/early_gate_up.hpp"
+#else
+#include "../cuda/core/early_gate_up.hpp"
+#endif
+#endif
+
 namespace strix::nemochonk {
 namespace gpu = exec::gpu_rows;
 namespace recipe = ::nemochonk;
+
+#if __has_include(<tierstream/dg_matrix.h>)
+#ifdef __HIPCC__
+using EarlySlot = tier::HipEarlySlot;
+#else
+using EarlySlot = tier::CudaEarlySlot;
+#endif
+// Native and planar banks both contain W1 then W2. There is no third
+// matrix. W1 includes the clamped squared-ReLU epilogue.
+struct EarlyExpert {
+    using Dispatcher = tier::EarlyGateUpDispatcher<EarlySlot>;
+    static constexpr size_t matrix = 1536ULL*7168/32*17;
+    static_assert(recipe::unit_bytes == 2*matrix);
+    static auto open(ts_ctx* ctx) {
+        return Dispatcher::open(ctx, {0, matrix, 0, 0, matrix, matrix}, 10, 7168*sizeof(float));
+    }
+
+    static void project(const gpu::ExpertCall& call, const gpu::Byte* base, float* act,
+                        gpu::Queue queue, bool first) {
+#ifndef __HIPCC__
+        if (call.layout == gpu::Layout::planar) {
+            cuda::core::Mxfp4Routes v{};
+            v.arena = base;
+            v.input = call.input;
+            v.act = act;
+            v.raw = first ? nullptr : call.out;
+            v.hidden = call.width;
+            v.inter = call.hidden;
+            v.limit = call.clamp;
+            gpu::check(cuda::core::enqueue_mxfp4_squared_stage(v, queue, first));
+            return;
+        }
+#endif
+        auto run = [&]<gpu::Layout L>() {
+            if (first)
+                gpu::matvec<L><<<call.hidden, 256, 0, queue>>>(base, call.input, act, call.width, call.hidden, call.clamp);
+            else
+                gpu::matvec<L><<<call.width, 256, 0, queue>>>(base + matrix, act, call.out, call.hidden, call.width, -1);
+        };
+        if (call.layout == gpu::Layout::b17) run.template operator()<gpu::Layout::b17>();
+        else run.template operator()<gpu::Layout::planar>();
+    }
+    static void begin(Dispatcher& d, int layer, gpu::ExpertCall call) {
+        d.begin(layer, [call](EarlySlot& s, int) {
+            project(call, static_cast<const gpu::Byte*>(s.weights), static_cast<float*>(s.scratch), s.stream, true);
+            return true;
+        });
+    }
+    static bool down(Dispatcher& d, int unit, const gpu::ExpertCall& call,
+                     const gpu::Byte* resident, gpu::Queue queue) {
+        auto* slot = d.verified(unit);
+        if (!slot) return false;
+        project(call, resident, static_cast<float*>(slot->scratch), queue, false);
+        return true;
+    }
+};
+#endif
 
 // A split keeps one residency file per rank, named as on the pair engines.
 inline std::string rank_file(const std::string &path, unsigned rank, unsigned world) {
