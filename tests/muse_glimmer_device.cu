@@ -86,11 +86,7 @@ int main() try {
         reinterpret_cast<uint4*>(codes),blocks,nullptr,.5F,x,y+3*n*tokens,k,1);
     namespace op=strix::exec::dense_step;
     op::store_heads<<<dim3(2,tokens),64,0,stream>>>(query,key,value,cache,pos,20,1,1,500000,false);
-#if defined(__HIPCC__)
-    op::causal_gate<4><<<dim3(1,tokens/4),32,0,stream>>>(query,gate,cache,pos,20,4,1,1);
-#else
     op::causal_gate<<<dim3(1,tokens),32,0,stream>>>(query,gate,cache,pos,20,4,1,1);
-#endif
     op::capped_argmax<<<tokens,256,0,stream>>>(query,128,.19611614F,20,winner);
 #ifdef STRIX_PACKED_ROWS_SM120
     strix::cuda::core::nvfp4::sm120::packed_rows<<<dim3(1,2),128,0,stream>>>(a,sa,b,sb,mma,64,tokens,.25F);
@@ -130,6 +126,22 @@ int main() try {
     for (void* p : std::initializer_list<void*>{a,sa,b,sb,mma}) check(GPU(Free)(p));
 #endif
 #if defined(__HIPCC__)
+    // Reuse key as a second query buffer after replay. Exercise nonzero
+    // scores, gates, a full prefix, and a sliding window across ring wrap.
+    for (unsigned i=0; i<20*256; ++i)
+        cache[i]=__float2half(float(int((i*37)%101)-50)/32.F);
+    for (unsigned window : {0U,4U}) {
+        *pos=window ? 18 : 4;
+        for (unsigned i=0; i<tokens*128; ++i) {
+            key[i]=query[i]=float(int((i*13)%31)-15)/16.F;
+            gate[i]=float(int(i%7)-3)/4.F;
+        }
+        op::causal_gate<<<dim3(1,tokens),32,0,stream>>>(query,gate,cache,pos,20,window,1,1);
+        op::causal_gate<4><<<dim3(1,tokens/4),32,0,stream>>>(key,gate,cache,pos,20,window,1,1);
+        check(hipStreamSynchronize(stream));
+        for (unsigned i=0; i<tokens*128; ++i)
+            if (query[i]!=key[i]) throw std::runtime_error("tiled causal attention mismatch");
+    }
     int device;
     hipDeviceProp_t prop{};
     check(hipGetDevice(&device));
