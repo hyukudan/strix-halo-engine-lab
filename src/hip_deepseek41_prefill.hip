@@ -1,6 +1,7 @@
 #include "strix/ds41_exact_flags.hpp"
 #include "strix/profile/decline.hpp"
 #include <cassert>
+#include <numeric>
 #include <iostream>
 #include "strix/ds41_dense_geometry.hpp"
 #include "strix/env_flags.hpp"
@@ -267,7 +268,7 @@ struct LayerTemps {
     ::strix::exec::ArenaPlan allocate_layer_temps(const ::strix::deepseek41::TargetModel& target,
                                                  const ::strix::deepseek41::PrefillOptions& opts,
                                                  ds41::w4a4_cache::RowStorage storage, unsigned banks, bool compact, std::size_t raw_elements = 0,
-                                                 bool plan_only = false) {
+                                                 bool plan_only = false, std::uint8_t* scratch = nullptr) {
         namespace attn = ds41::attn;
         const auto& c = target.config;
         const std::size_t R = storage.exchange, C = opts.chunk_rows, H = c.hidden_size, I = c.moe_intermediate_size;
@@ -367,7 +368,7 @@ struct LayerTemps {
             plan = std::move(wide);
         }
         if (plan_only) return plan;
-        arena = Dev<std::uint8_t>(plan.total_bytes);
+        arena = scratch ? Dev<std::uint8_t>::borrow(scratch, plan.total_bytes) : Dev<std::uint8_t>(plan.total_bytes);
         for (const auto& a : plan.allocations) bind[a.lifetime.id](arena.p + a.offset);
         bind_tp();
         return plan;
@@ -676,6 +677,8 @@ struct DevicePrefill::Impl : LayerTemps {
     std::uint32_t w4a4_pair_min_rows = 0;  // the voted STRIX_DS41_W4A4_MIN_ROWS of the pair
     std::uint64_t w4a4_pair_down = 0;      // the voted layers whose down stays A8 (":down" fallbacks, route kRouteGateUp)
     bool moe_persist = true;
+    void* moe_tail = nullptr;
+    std::uint64_t moe_tail_bytes = 0;
     // resumable runs (PrefillTask): the task whose run is in progress (its worker thread runs run_from and stops at the
     // unit boundaries), and a sequence left invalid by a cancelled task (extend refused until the next run)
     PrefillTask::State* task = nullptr;
@@ -900,7 +903,6 @@ struct DevicePrefill::Impl : LayerTemps {
     std::uint32_t rows_done = 0;  // rows of the sequence so far (every run)
     std::uint32_t d1_piece_total = 0;  // nonzero only between consecutive voted pieces
     std::unique_ptr<ds41::EngramHasher> hasher;   // the sequence's Engram history (extend continues it)
-    std::uint32_t pos_base = 0;                   // position of row 0 in pos64 / rope_window / rope_comp / rope_group
     // Per-run setup kept across runs (same bits; STRIX_DS41_PREFILL_OVERLAP=0: the previous per-run form): the dense-site
     // routes by (rows, groups), the token ids on the device, a pinned buffer the Engram rows are read into (on a thread,
     // while the layers before the first Engram layer run; no stream synchronisation per Engram layer).
@@ -1064,11 +1066,12 @@ struct DevicePrefill::Impl : LayerTemps {
     // row_split: producers of the gathered rows (K/V, MoE input) and their arrival, on the communication stream
     hipEvent_t gather_ready = nullptr, gathered = nullptr;
     Dev<std::uint64_t> pos64;
-    Dev<ds41::attn::RopeRow> rope_window, rope_comp, rope_group;
-    // positions and RoPE rows of this rank's rows (row_split; otherwise the same as the global tables)
+    Dev<::strix::attn::RopeFreqs32> frequencies;
+    ds41::attn::RopeRows rope_window, rope_comp, rope_group;
+    // The local view uses positions in rank order, including window restarts.
     Dev<std::uint64_t> lpos64;
     Dev<std::uint64_t> ppos64;  // row_split: the positions of the peer's local rows (STRIX_DS41_PREFILL_FINAL_KV)
-    Dev<ds41::attn::RopeRow> lrope_window, lrope_comp, lrope_group;
+    ds41::attn::RopeRows lrope_window, lrope_comp, lrope_group;
     // row_split: the peer's rows received (K/V for the ring and the compressor, MoE input), the peer's half sums of
     // this rank's rows, the last row's head input
     Dev<float> peer_xdeltas, peer_route_w, h_peer;
@@ -1140,26 +1143,6 @@ struct DevicePrefill::Impl : LayerTemps {
     Dev<std::int32_t> hsums;
     Dev<ds41::ArgmaxCandidate> partial, cand0, cand1, best, cand_own, cand_other;
 
-    // pos64 and the RoPE tables of rows [0, rows) at positions [base, base + rows)
-    void upload_positions(std::uint32_t base, hipStream_t s) {
-        namespace attn = ds41::attn;
-        const std::size_t rows = pos64.n;
-        std::vector<std::uint64_t> pos(rows);
-        std::vector<attn::RopeRow> rw(rows), rc(rows), rg(rows);
-        for (std::size_t r = 0; r < rows; ++r) {
-            const std::uint64_t p = base + r;
-            pos[r] = p;
-            rw[r] = attn::rope_row(attn::RopeKind::window, p);
-            rc[r] = attn::rope_row(attn::RopeKind::compressed, p);
-            rg[r] = attn::rope_row(attn::RopeKind::compressed, p / 2U * 2U);
-        }
-        pos64.upload(pos, s);
-        rope_window.upload(rw, s);
-        rope_comp.upload(rc, s);
-        rope_group.upload(rg, s);
-        if (hipStreamSynchronize(s) != hipSuccess) throw std::runtime_error("deepseek41 prefill: rope tables");
-        pos_base = base;
-    }
     // The per-object switches that change no allocation and no weight layout, resolved from the CURRENT environment and the
     // requested options: the constructor and DevicePrefill::apply_levers both call this (one resolver, one set of defaults).
     // Not here (they size buffers or select what is loaded; reload): EXPERT_TP, WINDOW, SLABS, OVERLAY, STAGED_HALF, MEM_GUARD.
@@ -1219,25 +1202,6 @@ struct DevicePrefill::Impl : LayerTemps {
             }
         }
         early_q_b = early_q_b_chunks != 0U;
-    }
-    // The same tables for rows at arbitrary positions (a group pass: every member's rows from position 0); the next
-    // single-sequence run uploads its own again (pos_base invalid)
-    void upload_row_positions(const std::vector<std::uint64_t>& positions, hipStream_t s) {
-        namespace attn = ds41::attn;
-        const std::size_t rows = positions.size();
-        std::vector<attn::RopeRow> rw(rows), rc(rows), rg(rows);
-        for (std::size_t r = 0; r < rows; ++r) {
-            const std::uint64_t p = positions[r];
-            rw[r] = attn::rope_row(attn::RopeKind::window, p);
-            rc[r] = attn::rope_row(attn::RopeKind::compressed, p);
-            rg[r] = attn::rope_row(attn::RopeKind::compressed, p / 2U * 2U);
-        }
-        pos64.upload(positions, s);
-        rope_window.upload(rw, s);
-        rope_comp.upload(rc, s);
-        rope_group.upload(rg, s);
-        if (hipStreamSynchronize(s) != hipSuccess) throw std::runtime_error("deepseek41 prefill: rope tables");
-        pos_base = 0xFFFFFFFFU;
     }
     [[nodiscard]] bool distributed() const noexcept { return options.world == 2U; }
     // Total prompt rows of each layer for a fresh run of T rows as the run plans them (the cone's plan, rounded down to
@@ -1316,7 +1280,7 @@ struct DevicePrefill::Impl : LayerTemps {
                                                                     std::uint64_t prefix = 0U) const {
         const auto& c = model.config;
         return std::make_unique<ds41::PrefillMoe>(w, c.num_experts_per_tok, c.n_routed_experts,
-            expert_tp ? c.n_routed_experts : plan.expert_split, rows, expert_first, expert_end, prefix, external_moe_only);
+            expert_tp ? c.n_routed_experts : plan.expert_split, rows, expert_first, expert_end, prefix, external_moe_only, moe_tail, moe_tail_bytes);
     }
     [[nodiscard]] ds41::w4a4_cache::MoeStorage moe_storage() const {
         if (!moe || !moe_persist) return {};
@@ -1955,15 +1919,20 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     }
     m.pos64 = Dev<std::uint64_t>(T);
     m.dtokens = Dev<std::uint32_t>(R);
-    m.rope_window = Dev<attn::RopeRow>(T);
-    m.rope_comp = Dev<attn::RopeRow>(T);
-    m.rope_group = Dev<attn::RopeRow>(T);
     m.lpos64 = Dev<std::uint64_t>(R);
     m.ppos64 = Dev<std::uint64_t>(R);
-    m.lrope_window = Dev<attn::RopeRow>(R);
-    m.lrope_comp = Dev<attn::RopeRow>(R);
-    m.lrope_group = Dev<attn::RopeRow>(R);
-    m.upload_positions(0U, m.stream);
+    using Frequencies = ::strix::attn::RopeFreqs32;
+    const std::array frequencies{Frequencies::make(attn::kWindowTheta),
+                                 Frequencies::make(attn::kCompressedTheta, &attn::kCompressedYarn)};
+    m.frequencies = Dev<Frequencies>(frequencies.size());
+    m.frequencies.upload(frequencies, m.stream);
+    const auto* compressed = m.frequencies.p + 1;
+    m.rope_window = {m.pos64.p, m.frequencies.p};
+    m.rope_comp = {m.pos64.p, compressed};
+    m.rope_group = {m.pos64.p, compressed, true};
+    m.lrope_window = {m.lpos64.p, m.frequencies.p};
+    m.lrope_comp = {m.lpos64.p, compressed};
+    m.lrope_group = {m.lpos64.p, compressed, true};
     m.hasher = std::make_unique<ds41::EngramHasher>(m.model.engram);
     const std::size_t H = c.hidden_size, hc = c.hc_mult, K = c.num_experts_per_tok;
     const std::size_t QH = std::size_t{c.num_attention_heads} * c.head_dim;
@@ -2013,7 +1982,7 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     const auto raw_elements = m.external_moe_only && !m.slot_offset ? bank_rows * K * H : 0U;
     // Native A8 has the same phase joins as the compact split path.
     // Keep full row extents, sharing only disjoint layer lifetimes.
-    m.allocate_layer_temps(m.model, options, storage, m.q_banks, R < T || transient_native, raw_elements);
+    m.allocate_layer_temps(m.model, options, storage, m.q_banks, options.world == 1U || R < T || transient_native, raw_elements);
     if (bank_rows) {
         const auto raw_bytes = bank_rows * K * H * sizeof(float);
         const auto saved = (m.slot_offset || m.external_raw.p) && raw_bytes > m.raw_growth ? raw_bytes - m.raw_growth : 0U;
@@ -2979,18 +2948,81 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     // group pass (run_group): the members' rows concatenated, the plan forced on the pass; nullptr = one sequence
     const PrefillGroupPlan* const grp = m.grp;
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
+    const bool gu_first = m.options.native && !m.task && !grp && !m.defer_next && !m.engram_projection &&
+                          m.options.layer_span.dense_coverage > 0 && m.options.layer_span.warm_manifest.empty() &&
+                          m.options.native->begin_prefill_banks();
+    struct PromptScratch {
+        Impl& owner;
+        bool active = false;
+        ~PromptScratch() {
+            if (!active) return;
+            // An exception can leave work on a secondary attention lane.
+            if (hipDeviceSynchronize() != hipSuccess) std::terminate();
+            owner.moe.reset();
+            owner.moe_tail = nullptr;
+            owner.moe_tail_bytes = 0;
+            static_cast<LayerTemps&>(owner) = LayerTemps{};
+            owner.streams[0].p = owner.streams[1].p = nullptr;
+            owner.prefill_ring.p = nullptr;
+            owner.ring16.p = owner.kv16.p = nullptr;
+            owner.options.native->return_prompt_bytes();
+        }
+    } prompt_scratch{m};
+    if (gu_first && m.moe_persist) {
+        const auto capacity = std::size_t{max_rows} + 4U * m.options.window_rows;
+        const auto storage = prefill_row_storage(m.options, capacity, m.split_min_rows);
+        LayerTemps temps;
+        const auto plan = temps.allocate_layer_temps(m.model, m.options, storage, m.q_banks, true, 0, true);
+        const auto moe_bytes = ds41::prefill_moe_layout(m.options.moe_chunk_rows, c.num_experts_per_tok,
+            c.n_routed_experts / m.options.world, c.hidden_size, c.moe_intermediate_size, 0).bytes;
+        const auto padded = [](std::uint64_t n) { return (n + 511U) & ~std::uint64_t{255}; };
+        const auto size = [&](const auto& d) { return padded(d.n * sizeof(*d.p)); };
+        const auto bytes = padded(plan.total_bytes) + padded(moe_bytes) + size(m.streams[0]) + size(m.streams[1]) +
+                           size(m.prefill_ring) + size(m.ring16) + size(m.kv16);
+        if (auto* ptr = static_cast<std::uint8_t*>(m.options.native->borrow_prompt_bytes(bytes))) {
+            prompt_scratch.active = true;
+            const auto bind = [&]<class U>(Dev<U>& d) {
+                if (d.n) d = Dev<U>::borrow(ptr, d.n);
+                ptr += size(d);
+            };
+            bind(m.streams[0]);
+            bind(m.streams[1]);
+            bind(m.prefill_ring);
+            bind(m.ring16);
+            bind(m.kv16);
+            m.moe.reset();
+            m.moe_tail = ptr;
+            m.moe_tail_bytes = moe_bytes;
+            temps.allocate_layer_temps(m.model, m.options, storage, m.q_banks, true, 0, false, ptr + padded(moe_bytes));
+            static_cast<LayerTemps&>(m) = std::move(temps);
+            m.prefill_ring.zero(m.stream);
+            if (m.ring16.p) m.ring16.zero(m.stream);
+        }
+    }
+    if (m.options.native && !m.streams[0].p) {
+        m.streams[0] = Dev<float>(m.streams[0].n);
+        m.streams[1] = Dev<float>(m.streams[1].n);
+        m.prefill_ring = Dev<std::uint8_t>(m.prefill_ring.n);
+        m.prefill_ring.zero(m.stream);
+        if (m.ring16.n) m.prepare_flash_mirrors();
+    }
     if (m.options.native && !m.q.p) {
         const auto capacity = std::size_t{max_rows} + 4U * m.options.window_rows;
         const auto storage = prefill_row_storage(m.options, capacity, m.split_min_rows);
         LayerTemps temps;
-        temps.allocate_layer_temps(m.model, m.options, storage, m.q_banks, storage.exchange < capacity);
+        temps.allocate_layer_temps(m.model, m.options, storage, m.q_banks, m.options.world == 1U || storage.exchange < capacity);
         static_cast<LayerTemps&>(m) = std::move(temps);
     }
 #endif
     // the solo sequence's whole-prompt route pin (a group pass routes by its plan: every member a fresh whole prompt)
     if (grp == nullptr) (void)m.prompt_seq.begin(DevicePrefill::prompt_tile_lever(m.options), kPromptTileRows, P0, T);
-    if (grp != nullptr) m.upload_row_positions(grp->pos, m.stream);
-    else if (m.pos_base != P0) m.upload_positions(P0, m.stream);
+    std::vector<std::uint64_t> positions;
+    if (grp) m.pos64.upload(grp->pos, m.stream);
+    else {
+        positions.resize(T);
+        std::iota(positions.begin(), positions.end(), std::uint64_t{P0});
+        m.pos64.upload(positions, m.stream);
+    }
     if (d1_resume) {
         // Canonical cache bytes contain no BF16 scratch. Rebuild the previous window in
         // exactly the same absolute slots that ring_copy_kernel restores on each layer.
@@ -3031,17 +3063,34 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         ~NativeDrain() { if (site) site->drain(stream); }
     } native_drain{m.options.native, st};
     // Transient leases end before any task boundary.
-    const auto transient_experts = m.options.native ? m.options.native->prompt_experts() : 0U;
+    const auto transient_experts = gu_first ? 1U : m.options.native ? m.options.native->prompt_experts() : 0U;
     Dev<unsigned> partition_ids;
     Dev<float> partition_slots;
     std::vector<unsigned> predictions;
+    // The host waits only for the route copy. Shared work queued behind
+    // this event continues while the storage owner pins the measured union.
+    struct RouteFence {
+        unsigned* ids = nullptr;
+        hipEvent_t ready = nullptr;
+        ~RouteFence() {
+            if (ready) {
+                (void)hipEventSynchronize(ready);
+                (void)hipEventDestroy(ready);
+            }
+            if (ids) (void)hipHostFree(ids);
+        }
+        std::span<const unsigned> join(std::size_t n) const {
+            check(hipEventSynchronize(ready), "route publication");
+            return {ids, n};
+        }
+    } route_fence;
     const bool native_span = !transient_experts && m.options.native && !m.task && m.options.layer_span.dense_coverage > 0;
     const bool stage_full = native_span && m.options.layer_span.stage_full_layer(T, K, c.n_routed_experts);
     const bool native_union = native_span && !stage_full;
     const auto local_experts = c.n_routed_experts / m.options.world;
     Dev<std::uint32_t> held_map;
-    const bool stage_prompt = transient_experts && !m.task && m.options.layer_span.stage_full_layer(T, K, c.n_routed_experts);
-    if (stage_full || transient_experts) held_map = Dev<std::uint32_t>(3U + local_experts);
+    const bool stage_prompt = !gu_first && transient_experts && !m.task && m.options.layer_span.stage_full_layer(T, K, c.n_routed_experts);
+    if (native_span || transient_experts) held_map = Dev<std::uint32_t>(3U + local_experts);
     Dev<float> sample_x, sample_weights;
     Dev<unsigned> sample_ids;
     if (native_union && T >= 1024) {
@@ -3290,20 +3339,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             if (w.owner == me) global_row.push_back(w.row0 + i);
             lpos[w.owner].push_back(std::uint64_t{w.pos0} + i);
         }
-    {
-        std::vector<attn::RopeRow> rw(Tn), rc(Tn), rg(Tn);
-        for (std::uint32_t l = 0; l < Tn; ++l) {
-            const std::uint64_t p = lpos[me][l];
-            rw[l] = attn::rope_row(attn::RopeKind::window, p);
-            rc[l] = attn::rope_row(attn::RopeKind::compressed, p);
-            rg[l] = attn::rope_row(attn::RopeKind::compressed, p / 2U * 2U);
-        }
-        m.lpos64.upload(lpos[me], st);
-        if (split && Tp) m.ppos64.upload(lpos[peer], st);
-        m.lrope_window.upload(rw, st);
-        m.lrope_comp.upload(rc, st);
-        m.lrope_group.upload(rg, st);
-    }
+    m.lpos64.upload(lpos[me], st);
+    if (split && Tp) m.ppos64.upload(lpos[peer], st);
     // the same ranges in this rank's local rows
     std::vector<Rows> lrows(m.options.layers);
     for (std::uint32_t l = 0; l < m.options.layers; ++l)
@@ -3343,10 +3380,10 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         }
     }
     // Draft structural paths remain opt-in until the paired device gates pass.
-    const auto structure_enabled = [](const char* name) {
+    const auto structure_enabled = [](const char* name, bool fallback = false) {
         const char* baseline = ::strix::levers::raw("STRIX_DS41_BASELINE");
         const char* value = std::getenv(name);
-        return !(baseline && std::strcmp(baseline, "1") == 0) && value && std::strcmp(value, "1") == 0;
+        return !(baseline && std::strcmp(baseline, "1") == 0) && (value ? std::strcmp(value, "1") == 0 : fallback);
     };
     // The communicator and Channel must never progress the same transport together. Task scheduling can park and run
     // other communicator users; it retains its existing route until that ownership is qualified.
@@ -3860,7 +3897,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             if (!requests.empty())
             {
                 engram_split_read = strix::ds41::engram_split_read_default();
-                engram_layer_blocks = structure_enabled("STRIX_DS41_ENGRAM_DEVICE_READY");
+                engram_layer_blocks = structure_enabled("STRIX_DS41_ENGRAM_DEVICE_READY", true);
                 // OFF retains the qualified first/rest read order. ON generalises
                 // the same shared read-ahead loop to independently ready layers.
                 const std::size_t layer_requests = std::size_t{Tn} * engram_cols;
@@ -4409,7 +4446,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 };
                 if (!final_kv) index_projections();
                 // ring and compressor: global window w0 (positions from w0), K/V rows from the window's owner
-                const auto ring_write = [&](std::uint32_t sg, const float* kv, std::uint32_t w0, std::uint32_t n, const attn::RopeRow* rope) {
+                const auto ring_write = [&](std::uint32_t sg, const float* kv, std::uint32_t w0, std::uint32_t n, const attn::RopeRows rope) {
                     attn::hip::WindowView v{};
                     v.kv = kv;
                     v.norm = m.devf(p + "attn_kv_a_norm.weight");
@@ -4431,7 +4468,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     v.norm = m.devf(p + "attn_compressor_norm.weight");
                     v.wk = m.devh(p + "indexer.attn_k.weight");
                     v.knorm = m.devf(p + "indexer.k_norm.weight");
-                    v.rope = (r.ratio == 2U ? m.rope_group.p : m.rope_comp.p) + w0;
+                    v.rope = (r.ratio == 2U ? m.rope_group : m.rope_comp) + w0;
                     v.pos = m.pos64.p + w0;
                     v.state_in = L.carry[L.carry_cur].p;
                     v.state_valid_in = L.carry_valid[L.carry_cur].p;
@@ -4442,7 +4479,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     attn::hip::enqueue_compress(v, st);
                     L.carry_cur = 1 - L.carry_cur;
                 };
-                const auto ring_write_bulk = [&](std::uint32_t sg, const float* kv, const std::uint64_t* pos, const attn::RopeRow* rope,
+                const auto ring_write_bulk = [&](std::uint32_t sg, const float* kv, const std::uint64_t* pos, const attn::RopeRows rope,
                                                  std::uint32_t n) {
                     const std::uint32_t cap = seq_capacity(sg);
                     const std::uint32_t step = !split ? cap : (cap >= 2U * W ? (cap / (2U * W)) * W : (cap > W ? cap - W : 1U));  // window-aligned in split mode so global span < cap
@@ -4461,7 +4498,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     }
                 };
                 const auto compress_bulk = [&](Impl::LayerState& L, const float* ckv, const float* cscore, const std::uint64_t* pos,
-                                               const attn::RopeRow* rope, std::uint32_t n) {
+                                               const attn::RopeRows rope, std::uint32_t n) {
                     if (n == 0U) return;
                     attn::hip::CompressView v{};
                     v.ratio = r.ratio;
@@ -4527,7 +4564,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         v.out_stride = QL;
                         v.exact = pin_exact(layer, ds41::kDenseQb);
                         // Flash layers may store the BF16 image after RoPE directly in the chunk's bank.
-                        const attn::RopeRow* qrope = (r.rope == attn::RopeKind::window ? m.lrope_window.p : m.lrope_comp.p) + r0;
+                        const attn::RopeRows qrope = (r.rope == attn::RopeKind::window ? m.lrope_window : m.lrope_comp) + r0;
                         if (!v.exact && !fp16_q_b && q16_layer && ds41::enqueue_q_b_rope_image(v, reinterpret_cast<std::uint16_t*>(q), qrope, st))
                             return true;
                         m.dense(v, m.qr.p + std::size_t{r0} * QA, st, fp16_q_b,
@@ -4592,8 +4629,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     // Bulk per-segment ring write, flash mirror, and compress over contiguous local rows (exact schedule:
                     // same kernels and per-row math as the per-window loop, one launch per segment instead of per window).
                     const bool bulk_comp_ok = !r.owns_kv || r.ratio == 1U || ((W % 2U) == 0U && (grp != nullptr || (P0 % 2U) == 0U));
-                    const attn::RopeRow* lown_rope = r.rope == attn::RopeKind::window ? m.lrope_window.p : m.lrope_comp.p;
-                    const attn::RopeRow* lcomp_rope = r.ratio == 2U ? m.lrope_group.p : m.lrope_comp.p;
+                    const attn::RopeRows lown_rope = r.rope == attn::RopeKind::window ? m.lrope_window : m.lrope_comp;
+                    const attn::RopeRows lcomp_rope = r.ratio == 2U ? m.lrope_group : m.lrope_comp;
                     for (std::uint32_t sg = 0; sg < nseg; ++sg) {
                         const auto& sc = sec_me[sg];
                         if (sc.ring_n != 0U)
@@ -4733,13 +4770,13 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                             {m.prefill_ring.p, m.ring16.p, m.restore_pos.p, P0 - first, m.prefill_capacity, true}, st);
                 }
                 mark_part(0);
-                const attn::RopeRow* rope_rows = r.rope == attn::RopeKind::window ? m.rope_window.p : m.rope_comp.p;
-                const attn::RopeRow* lrope_rows = r.rope == attn::RopeKind::window ? m.lrope_window.p : m.lrope_comp.p;
+                const attn::RopeRows rope_rows = r.rope == attn::RopeKind::window ? m.rope_window : m.rope_comp;
+                const attn::RopeRows lrope_rows = r.rope == attn::RopeKind::window ? m.lrope_window : m.lrope_comp;
                 if (!final_kv && !split && grp == nullptr) {
                     if (T > R0.k0)
                         ring_write_bulk(0U, m.kv.p + std::size_t{R0.k0} * D, m.pos64.p + R0.k0, rope_rows + R0.k0, T - R0.k0);
                     if (r.owns_kv && T > R0.x0) {
-                        const attn::RopeRow* crope = (r.ratio == 2U ? m.rope_group.p : m.rope_comp.p) + R0.x0;
+                        const attn::RopeRows crope = (r.ratio == 2U ? m.rope_group : m.rope_comp) + R0.x0;
                         compress_bulk(Lof(0U), m.ckv.p + std::size_t{R0.x0} * D, m.cscore.p + std::size_t{R0.x0} * D,
                                       m.pos64.p + R0.x0, crope, T - R0.x0);
                     }
@@ -4927,7 +4964,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         auto& ln = m.lanes[jw % m.lanes.size()];
                         hipStream_t ls = slab_stream ? st : ln.stream;
                         const std::uint64_t* pos = m.lpos64.p + w0;
-                        const attn::RopeRow* rope = lrope_rows + w0;
+                        const attn::RopeRows rope = lrope_rows + w0;
                         if (r.owns_index && !seg_index) {  // the window's indexer on its lane
                             attn::hip::IndexView iv{};
                             attn::hip::SelectView sv{};
@@ -5373,11 +5410,16 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                             download(sample_ids.p,512ULL*K,st),c.n_routed_experts,m.options.layer_span.bank_width);
                     }
                 }
-                if (!split) {
-                    const auto ids = download(route_ids, std::size_t{no} * K, st);
-                    m.options.native->hold_union(layer, ids, K, m.options.layer_span.dense_coverage,
-                                                 m.options.layer_span.warm_per_layer, predictions);
+            }
+            if ((native_union || gu_first) && !split && no) {
+                if (!route_fence.ready) {
+                    check(hipHostMalloc(reinterpret_cast<void**>(&route_fence.ids), std::size_t{T} * K * sizeof(unsigned),
+                                        hipHostMallocDefault), "route staging");
+                    check(hipEventCreateWithFlags(&route_fence.ready, hipEventDisableTiming), "route event");
                 }
+                check(hipMemcpyAsync(route_fence.ids, route_ids, std::size_t{no} * K * sizeof(unsigned),
+                                     hipMemcpyDeviceToHost, st), "route copy");
+                check(hipEventRecord(route_fence.ready, st), "route publication");
             }
 #endif
             if (m.options.routing_loads) {  // per-expert entries of this layer's output rows
@@ -5517,6 +5559,11 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         throw std::logic_error("deepseek41 prefill: expert slot not loaded");
                 }
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
+                if (native_union && !split && no) {
+                    const auto union_ids = route_fence.join(std::size_t{no} * K);
+                    m.options.native->hold_union(layer, union_ids, K, m.options.layer_span.dense_coverage,
+                                                 m.options.layer_span.warm_per_layer, predictions);
+                }
                 const unsigned staged_prefix = stage_prompt ? m.options.native->join_prompt(layer) : 0U;
                 const bool partitioned = transient_experts && staged_prefix < local_experts;
 #endif
@@ -5531,7 +5578,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 };
                 auto w = m.moe_weights(layer);
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
-                if (stage_full || staged_prefix == local_experts)
+                if (stage_full || (native_union && !split && no) || staged_prefix == local_experts)
                     check(::strix::moe_core::stage_held_routes(w.resident, local_experts, held_map.p, st), "held expert map");
                 if (stage_prompt && !partitioned)
                     m.options.native->lookahead_prompt(layer, defer ? first_decoder : m.options.layers, st);
@@ -5658,7 +5705,11 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         return;
                     }
                     const auto n = std::size_t{rows} * K;
-                    auto ids = a.rows ? download(a.ids, std::size_t{a.rows} * K, st) : std::vector<unsigned>{};
+                    std::vector<unsigned> ids;
+                    if (gu_first && !split) {
+                        const auto published = route_fence.join(n);
+                        ids.assign(published.begin(), published.end());
+                    } else if (a.rows) ids = download(a.ids, std::size_t{a.rows} * K, st);
                     if (b.rows) {
                         const auto more = download(b.ids, std::size_t{b.rows} * K, st);
                         ids.insert(ids.end(), more.begin(), more.end());
@@ -5676,6 +5727,38 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     const auto extra = (rows - end_row) * K * H;
                     if (partition_slots.n < extra) partition_slots = Dev<float>(extra);
                     if (partition_ids.n < n) partition_ids = Dev<unsigned>(n);
+                    const auto run_group = [&](const auto& masked, bool last) {
+                        partition_ids.upload(masked, st);
+                        const auto run = [&](const ds41::PrefillMoeInputs& input, unsigned offset, float* out) {
+                            for (unsigned r = 0; r < input.rows; r += MC) {
+                                const auto original = view(input, r, MC);
+                                auto part = original;
+                                const auto at = offset + r;
+                                part.ids = partition_ids.p + std::size_t{at} * K;
+                                auto* slots = !at ? moe.raw_slots() : at < end_row ?
+                                    spare.p + std::size_t{at - head} * K * H :
+                                    partition_slots.p + (at - end_row) * K * H;
+                                moe.enqueue_partition(part, original, slots, last ? out + std::size_t{r} * H : nullptr,
+                                                      moe_half, !m.distributed(), st);
+                            }
+                        };
+                        run(a, 0U, dst_a);
+                        run(b, a.rows, dst_b);
+                    };
+                    if (gu_first) {
+                        std::vector<unsigned> masked(ids.size());
+                        m.options.native->prefill_banks(layer, ids, w, reinterpret_cast<std::int32_t*>(held_map.p), st,
+                            [&](const auto& weights, auto group, auto down, bool last) {
+                                std::vector<bool> active(c.n_routed_experts);
+                                for (unsigned id : group) active.at(first + id) = true;
+                                for (std::size_t i = 0; i < ids.size(); ++i)
+                                    masked[i] = active.at(ids[i]) ? ids[i] : c.n_routed_experts;
+                                moe.set_weights(weights);
+                                moe.wait_before_down(std::move(down));
+                                run_group(masked, last);
+                            });
+                        return;
+                    }
                     bool carried = false;
                     const auto bank = native_prompt_bank(transient_experts);
                     native_prompt_groups(ids, c.n_routed_experts, first, local_experts, bank, staged_prefix,
@@ -5693,22 +5776,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         if (carried) next = m.options.native->stage_chunk(layer, remaining, st);
                         else if (last && stage_prompt && transient_experts > 1U)
                             m.options.native->lookahead_prompt(layer, defer ? first_decoder : m.options.layers, st);
-                        partition_ids.upload(masked, st);
-                        const auto run = [&](const ds41::PrefillMoeInputs& input, unsigned offset, float* out) {
-                            for (unsigned r = 0; r < input.rows; r += MC) {
-                                const auto original = view(input, r, MC);
-                                auto part = original;
-                                const auto at = offset + r;
-                                part.ids = partition_ids.p + std::size_t{at} * K;
-                                auto* slots = !at ? moe.raw_slots() : at < end_row ?
-                                    spare.p + std::size_t{at - head} * K * H :
-                                    partition_slots.p + (at - end_row) * K * H;
-                                moe.enqueue_partition(part, original, slots, last ? out + std::size_t{r} * H : nullptr,
-                                                      moe_half, !m.distributed(), st);
-                            }
-                        };
-                        run(a, 0U, dst_a);
-                        run(b, a.rows, dst_b);
+                        run_group(masked, last);
                         if (carried) m.options.native->join_chunk(st);
                         else m.options.native->advance(layer, st, true);
                         return next;

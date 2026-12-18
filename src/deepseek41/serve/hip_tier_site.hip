@@ -1,10 +1,16 @@
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
 #include "strix/ds41_landing.hpp"
+#include "strix/ds41_prefill.hpp"
 #include <hip/hip_runtime.h>
 #include <strix/env_flags.hpp>
 #include "ds41_strix.hpp"
 #include "strix/tier/route_heat.cuh"
 #include "../../hip/core/subset_streamer.hpp"
+#include "../../hip/core/prefill_banks.hpp"
+#if __has_include(<tierstream/transient_arena_lease.hpp>)
+#include <tierstream/transient_arena_lease.hpp>
+#define STRIX_TS_PROMPT_TAIL 1
+#endif
 #include "strix/moe/hip_b17_short.hpp"
 #include "strix/ds41_tier_order.hpp"
 #include "strix/exec/layer_span_prefill.hpp"
@@ -85,6 +91,13 @@ struct HipTierSite::State {
     ts_dg_device_view view{};
     std::unique_ptr<::strix::hip::core::SubsetStreamer> subsets;
     std::vector<::strix::moe::SubsetSource> sources;
+    std::unique_ptr<::strix::hip::core::PrefillBanks> banks;
+#ifdef STRIX_TS_PROMPT_TAIL
+    ts::TransientArenaLease prompt_tail;
+#endif
+    unsigned warm_layer = layers;
+    std::vector<unsigned> warm_ids;
+    std::uint64_t prompt_generation = 0;
     std::mutex boundary;
     ::strix::tier::Protection protection;
     unsigned prompt_experts = 0, prompt_prefix = 0;
@@ -245,12 +258,14 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
         using Spans = std::vector<::strix::moe::SubsetSpan>;
         s.subsets = std::make_unique<::strix::hip::core::SubsetStreamer>(
             Spans{{0,matrix},{2*matrix,matrix}}, Spans{{matrix,matrix}});
+    }
+    if (ooo_subset || ::strix::env_flag_default_off("STRIX_DS41_PREFILL_GU_FIRST")) {
         for (const auto& bank : field(doc, "layers").as_array()) {
             const auto& part = field(bank, "parts").as_array().front();
             const auto& file = field(doc, "sources").as_array().at(static_cast<std::size_t>(field(part,"source").as_int()));
             s.sources.push_back(::strix::moe::SubsetSource::open(field(file,"path").as_string().c_str(),
                 static_cast<std::uint64_t>(field(part,"offset").as_int()),
-                static_cast<std::uint64_t>(field(part,"stride").as_int()), 3*matrix, slice.count + 1U));
+                static_cast<std::uint64_t>(field(part,"stride").as_int()), 3*matrix, slice.count));
         }
     }
     require_hip(hipMalloc(&s.ready, slice.count + 1U));
@@ -545,6 +560,117 @@ void HipTierSite::hold(unsigned layer, unsigned end, bool lookahead) {
         s.staged = next;
     });
 }
+void* HipTierSite::borrow_prompt_bytes(std::uint64_t bytes) {
+#ifdef STRIX_TS_PROMPT_TAIL
+    std::lock_guard lock(state_->boundary);
+    auto& lease = state_->prompt_tail;
+    const auto status = lease.borrow(state_->ctx.get(), bytes);
+    if (status == TS_E_CAPACITY) return nullptr;
+    require_ts(status);
+    auto* data = lease.allocate(bytes);
+    if (!data) require_ts(lease.release());
+    else std::fprintf(stderr, "native prefill: leased %u slots for %llu bytes\n", lease.slots(),
+                      static_cast<unsigned long long>(bytes));
+    return data;
+#else
+    (void)bytes;
+    return nullptr;
+#endif
+}
+
+void HipTierSite::return_prompt_bytes() noexcept {
+#ifdef STRIX_TS_PROMPT_TAIL
+    std::lock_guard lock(state_->boundary);
+    if (state_->prompt_tail.release() != TS_OK) std::terminate();
+#endif
+}
+
+static std::uint64_t arena_generation(const ts_dg_device_view& view) {
+#ifdef STRIX_TS_PROMPT_TAIL
+    if (view.arena_write_gen) return __atomic_load_n(view.arena_write_gen, __ATOMIC_ACQUIRE);
+#else
+    (void)view;
+#endif
+    return 0;
+}
+
+bool HipTierSite::begin_prefill_banks() {
+    auto& s = *state_;
+    if (s.sources.empty() || !::strix::env_flag_default_off("STRIX_DS41_PREFILL_GU_FIRST")) return false;
+    s.warm_layer = layers;
+    s.warm_ids.clear();
+    s.prompt_generation = arena_generation(s.view);
+    s.banks = std::make_unique<::strix::hip::core::PrefillBanks>(matrix);
+    std::fprintf(stderr, "native prefill: gate/up first, %u landing slots\n", 3U * s.banks->width);
+    return true;
+}
+
+void HipTierSite::prefill_banks(unsigned layer, std::span<const unsigned> ids, const ds41::PrefillMoeWeights& weights,
+                                std::int32_t* slots, void* stream, const BankPass& pass) {
+    using Banks = ::strix::hip::core::PrefillBanks;
+    auto& s = *state_;
+    std::lock_guard lock(s.boundary);
+    const auto queue = static_cast<hipStream_t>(stream);
+    // A changed generation requires a new acquire before launching readers.
+    // The boundary lock excludes publication until the jobs are submitted.
+    const auto generation = arena_generation(s.view);
+    if (s.prompt_generation != generation) {
+        require_hip(hipStreamSynchronize(queue));
+        s.prompt_generation = generation;
+    }
+    const auto present = s.prompt_residents(layer);
+    const auto counts = ::strix::exec::LayerSpanPrefill::counts(ids, experts);
+    std::vector<unsigned> hits, misses;
+    for (unsigned j = 0; j < s.local_count; ++j)
+        if (counts[s.first_expert + j]) (present[j] ? hits : misses).push_back(j);
+    // Spend idle read capacity on one decoder bank. Never displace a
+    // resident and never change which slots contribute to the combine.
+    constexpr auto decoder = ds41::SuffixReplayGeometry{}.first_decoder;
+    if (misses.empty() && layer < decoder && s.warm_layer == layers) {
+        for (unsigned next = decoder; next < layers; ++next) {
+            const auto future = s.prompt_residents(next);
+            for (unsigned j = 0; j < s.local_count && s.warm_ids.size() < Banks::width; ++j)
+                if (!future[j]) s.warm_ids.push_back(j);
+            if (s.warm_ids.empty()) continue;
+            s.warm_layer = next;
+            s.banks->start(2, s.sources.at(next), s.warm_ids);
+            break;
+        }
+    }
+    const bool warm = layer == s.warm_layer;
+    if (warm) std::erase_if(misses, [&](unsigned j) {
+        return std::binary_search(s.warm_ids.begin(), s.warm_ids.end(), j);
+    });
+    const auto start = [&](unsigned bank, std::size_t offset) {
+        s.banks->start(bank, s.sources.at(layer), std::span(misses).subspan(offset, std::min<std::size_t>(Banks::width, misses.size() - offset)));
+    };
+    if (!misses.empty()) start(0, 0);
+    if (!hits.empty() || (!warm && misses.empty())) pass(weights, hits, {}, !warm && misses.empty());
+    const auto consume = [&](unsigned bank, std::span<const unsigned> group, bool last) {
+        s.banks->consume(bank, queue, [&](const unsigned char* base, auto ready) {
+            std::array<std::int32_t, experts> map;
+            map.fill(-1);
+            for (unsigned j = 0; j < group.size(); ++j) map[group[j]] = static_cast<std::int32_t>(j);
+            require_hip(hipMemcpyAsync(slots, map.data(), s.local_count * sizeof(*slots), hipMemcpyHostToDevice, queue));
+            auto w = weights;
+            w.gate = base;
+            w.down = base + matrix;
+            w.up = base + 2 * matrix;
+            w.resident = {slots, nullptr, nullptr, weights.resident.absent_err, 3 * matrix, 0, 0};
+            w.resident.frozen = true;
+            pass(w, group, ready, last);
+        });
+    };
+    if (warm) consume(2, s.warm_ids, misses.empty());
+    unsigned bank = 0;
+    for (std::size_t at = 0; at < misses.size(); at += Banks::width, bank ^= 1U) {
+        const auto n = std::min<std::size_t>(Banks::width, misses.size() - at);
+        const bool last = at + n == misses.size();
+        if (!last) start(bank ^ 1U, at + n);
+        consume(bank, std::span(misses).subspan(at, n), last);
+    }
+}
+
 unsigned HipTierSite::prompt_experts() const { return state_->prompt_experts; }
 // Dense sweeps know the layer before attention starts. Lease the longest
 // prefix that fits the billed spares, counting only absent experts. A
@@ -731,6 +857,7 @@ void HipTierSite::advance(unsigned layer, void* stream, bool partial) {
 }
 void HipTierSite::drain(void* stream) noexcept {
     auto& s = *state_;
+    s.banks.reset();
     if (s.loading.valid()) {
         s.loading.wait();
         s.loading = {};
