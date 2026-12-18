@@ -29,6 +29,7 @@ hipError_t stage_held_routes(View& view, unsigned count, std::uint32_t* scratch,
     hipLaunchKernelGGL(snapshot_held_routes<View>, dim3((count + 255U) / 256U), dim3(256), 0, stream, view, count, scratch);
     const auto status = hipGetLastError();
     if (status != hipSuccess) return status;
+    view.frozen = true;
     view.layer = 0;
     view.unit_base = scratch;
     view.abort = scratch + 2;

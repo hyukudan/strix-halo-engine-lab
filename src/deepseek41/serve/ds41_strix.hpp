@@ -194,6 +194,13 @@ public:
     void bind_warm(const ::strix::exec::SpanPolicy& policy);
     void hold(unsigned layer, unsigned end, bool lookahead);
     unsigned prompt_experts() const;
+    bool begin_prefill_banks();
+    void* borrow_prompt_bytes(std::uint64_t bytes);
+    void return_prompt_bytes() noexcept;
+    using BankPass = std::function<void(const ds41::PrefillMoeWeights&, std::span<const unsigned>,
+                                        std::shared_future<void>, bool)>;
+    void prefill_banks(unsigned layer, std::span<const unsigned> ids, const ds41::PrefillMoeWeights& weights,
+                       std::int32_t* slots, void* stream, const BankPass& pass);
     void stage_prompt(unsigned layer);
     unsigned join_prompt(unsigned layer);
     unsigned stage_chunk(unsigned layer, std::span<const unsigned> remaining, void* stream);

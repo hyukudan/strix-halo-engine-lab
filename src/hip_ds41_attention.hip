@@ -95,19 +95,25 @@ __device__ __forceinline__ float wave_max(float v, int from = 16) {
 __device__ __forceinline__ void norm512(float (&x)[16], const float* w, unsigned lane) {
     ops::norm::rmsnorm_contiguous_lane<512>(x, w, lane, kNormEps, [](float sum) { return wave_sum(sum); });
 }
+__device__ __forceinline__ void rotate_pair(float& a, float& b, const RopeRows::Rotation& row, unsigned pair, bool inverse) {
+    float c, s;
+    row.pair(pair, c, s);
+    rope_pair(a, b, c, s, inverse);
+}
+
 // lanes 28..31 own dims 448..511 = rope pairs 8(lane-28)..+7
-__device__ __forceinline__ void rope512(float (&x)[16], const RopeRow& rope, unsigned lane, bool inverse) {
+__device__ __forceinline__ void rope512(float (&x)[16], const RopeRows::Rotation& rope, unsigned lane, bool inverse) {
     if (lane < 28U) return;
 #pragma unroll
     for (unsigned i = 0; i < 8; ++i) {
         const unsigned pair = 8U * (lane - 28U) + i;
-        rope_pair(x[2 * i], x[2 * i + 1], rope.c[pair], rope.s[pair], inverse);
+        rotate_pair(x[2 * i], x[2 * i + 1], rope, pair, inverse);
     }
 }
 
 // One wave: the ring entry of one kv row (lane: dims 16 lane .. +15, its 16 code bytes and, even lanes, the scale byte).
 __device__ unsigned short bf_rn(float f);
-__device__ __forceinline__ void window_entry(const float* kv, const float* norm, const RopeRow& rope, unsigned lane, std::uint8_t* entry, std::uint16_t* mirror = nullptr) {
+__device__ __forceinline__ void window_entry(const float* kv, const float* norm, const RopeRows::Rotation& rope, unsigned lane, std::uint8_t* entry, std::uint16_t* mirror = nullptr) {
     float x[16];
 #pragma unroll
     for (unsigned i = 0; i < 16; ++i) x[i] = kv[16 * lane + i];
@@ -344,7 +350,7 @@ __device__ __forceinline__ void compress_body(const CompressView& v, const uint3
     __syncthreads();
     DS41_CMARK(5U);
     if (wave != 0U) return;
-    const RopeRow& rope = v.rope[r];
+    const RopeRows::Rotation& rope = v.rope[r];
     const std::uint64_t slot = p / v.ratio;
     float k[4];
 #pragma unroll
@@ -357,8 +363,8 @@ __device__ __forceinline__ void compress_body(const CompressView& v, const uint3
     for (unsigned o = 0; o < 4; ++o) k[o] = (k[o] * rk) * v.knorm[4 * lane + o];
     DS41_CMARK(6U);
     if (lane >= 16U) {
-        rope_pair(k[0], k[1], rope.c[2 * (lane - 16U)], rope.s[2 * (lane - 16U)], false);
-        rope_pair(k[2], k[3], rope.c[2 * (lane - 16U) + 1], rope.s[2 * (lane - 16U) + 1], false);
+        rotate_pair(k[0], k[1], rope, 2 * (lane - 16U), false);
+        rotate_pair(k[2], k[3], rope, 2 * (lane - 16U) + 1, false);
     }
     float amax = fmaxf(fmaxf(fabsf(k[0]), fabsf(k[1])), fmaxf(fabsf(k[2]), fabsf(k[3])));
     amax = fmaxf(wave_max(amax, 4), 7.05296657e-38F);
@@ -503,9 +509,9 @@ __device__ __forceinline__ void index_qprep_body(const IndexView& v, const uint3
 #pragma unroll
     for (unsigned i = 0; i < 16; ++i) q[i] = v.q[(r * kIdxHeads + h) * kIdxDim + 16 * part + i];
     if (part >= 4U) {
-        const RopeRow& rope = v.rope[r];
+        const RopeRows::Rotation& rope = v.rope[r];
 #pragma unroll
-        for (unsigned i = 0; i < 8; ++i) rope_pair(q[2 * i], q[2 * i + 1], rope.c[8 * (part - 4U) + i], rope.s[8 * (part - 4U) + i], false);
+        for (unsigned i = 0; i < 8; ++i) rotate_pair(q[2 * i], q[2 * i + 1], rope, 8 * (part - 4U) + i, false);
     }
     float amax = 0.0F;
 #pragma unroll

@@ -26,6 +26,8 @@
 
 #include <cstdint>
 #include <functional>
+#include <future>
+#include <span>
 
 namespace strix::ds41 {
 
@@ -194,12 +196,15 @@ struct PrefillMoeInputs {
     const float* deltas = nullptr;          // [rows * hidden / group], group 64 for staged rot-lut, else 32
     const float* shared = nullptr;          // [rows * hidden] shared-expert output (combine only)
     const float* source_rows = nullptr;     // normalized FP32 rows for external slot producers
+    // Optional host histogram for this exact masked partition. Never used
+    // for arithmetic, only to cap grids before the device count is ready.
+    std::span<const unsigned> partition_counts{};
 };
 class PrefillMoe {
 public:
     PrefillMoe(const PrefillMoeWeights& weights, std::uint32_t top_k, std::uint32_t experts, std::uint32_t split,
                std::uint32_t chunk_rows, std::uint32_t first = 0, std::uint32_t end = 0, std::uint64_t slot_workspace = 0U,
-               bool external_only = false);
+               bool external_only = false, void* scratch = nullptr, std::uint64_t capacity = 0);
     ~PrefillMoe();
     PrefillMoe(const PrefillMoe&) = delete;
     PrefillMoe& operator=(const PrefillMoe&) = delete;
@@ -272,6 +277,7 @@ public:
     void set_select_hist(bool hist) noexcept { select_hist_ = hist; }
     // Weights of another layer (same geometry), so one PrefillMoe and its scratch serve every layer.
     void set_weights(const PrefillMoeWeights& weights);
+    void wait_before_down(std::shared_future<void> ready) { down_ready_ = std::move(ready); }
     // Device scratch held (bytes).
     [[nodiscard]] std::uint64_t scratch_bytes() const noexcept { return scratch_bytes_; }
 
@@ -289,11 +295,13 @@ private:
     [[nodiscard]] const std::int8_t* down_codes() const noexcept { return pad_codes_ ? pad_codes_ : act_codes_; }
     [[nodiscard]] const float* down_deltas() const noexcept { return pad_deltas_ ? pad_deltas_ : act_deltas_; }
     PrefillMoeWeights w_;
+    std::shared_future<void> down_ready_;
     std::uint32_t top_k_, experts_, split_, chunk_rows_, first_, end_;
     std::uint64_t scratch_bytes_ = 0, slot_workspace_bytes_ = 0;
     double window_mean_ = 5.0;
     bool select_hist_ = true;
     bool external_only_ = false;
+    bool borrowed_ = false;
     void* memory_ = nullptr;
     PrefillExpertAssignmentsBuffers routes_{};
     std::int8_t* act_codes_ = nullptr;

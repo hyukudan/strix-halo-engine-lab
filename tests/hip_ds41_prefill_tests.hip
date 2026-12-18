@@ -920,6 +920,29 @@ void check_chunked(const DeviceExperts& x, std::uint32_t rows, std::uint32_t top
         control.upload({0U, 1U, 1U + e.experts, 0U, 0U});
         check(strix::moe_core::stage_held_routes(weights.resident, e.experts, staged.data, nullptr), "stage resident routes");
         for (const double mean : {0.0, 1e9}) bad += bit_mismatches(run_combine(rows, mean, false), whole);
+        // Noncontiguous expert partitions retain original contribution slots.
+        // Include an empty bank and exercise the split histogram launch bounds.
+        PrefillMoe banked(weights, top_k, e.experts, split, rows);
+        banked.set_window_mean(5.0);
+        banked.set_select_hist(true);
+        Device<float> combined(n);
+        Device<unsigned> selected(ids.size());
+        for (unsigned bank : {2U, 0U, 1U}) {
+            auto masked = ids;
+            std::vector<unsigned> counts(e.experts);
+            for (auto& id : masked) {
+                if (id % 2U == bank) ++counts[id];
+                else id = e.experts;
+            }
+            selected.upload(masked);
+            auto piece = pin;
+            piece.ids = selected.data;
+            piece.partition_counts = counts;
+            banked.enqueue_partition(piece, pin, banked.raw_slots(), bank == 1U ? combined.data : nullptr,
+                                     0U, true, nullptr);
+        }
+        check(hipDeviceSynchronize(), "partitioned MoE");
+        bad += bit_mismatches(combined.download(), whole);
         weights = moe_weights(x, 0);
     }
     for (const std::uint32_t chunk : {37U, 128U, rows / 2U + 1U}) bad += bit_mismatches(run_combine(chunk, 0.0), whole);

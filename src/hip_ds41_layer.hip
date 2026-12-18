@@ -3475,24 +3475,26 @@ bool enqueue_q8_0_a8_fast_core(const Q8A8DensePrefillView& v, void* stream) {
 // transform is the flash prologue's rope512 (rope_pair on pairs (d, d + 1), d = o % 512 >= 448, pair (d - 448) / 2,
 // the row's table), so image = to_bf16(rope(q)) with the bits query16 + frag_from_f32 produced from the FP32 q.
 struct QbRopeImage {
-    using Args = const attn::RopeRow*;
+    using Args = attn::RopeRows;
     static constexpr strix::attn_core::tile::Operand kOp = strix::attn_core::tile::Operand::bf16;
     static __device__ __forceinline__ void pair(const Args& rope, unsigned r, unsigned o, float& x0, float& x1) {
         const unsigned d = o % attn::kHeadDim;
         if (d < attn::kHeadDim - attn::kRopeDim) return;
         const unsigned p = (d - (attn::kHeadDim - attn::kRopeDim)) / 2U;
-        attn::rope_pair(x0, x1, rope[r].c[p], rope[r].s[p], false);
+        float c, s;
+        rope[r].pair(p, c, s);
+        attn::rope_pair(x0, x1, c, s, false);
     }
 };
-bool enqueue_q_b_rope_image(const Q8A8DensePrefillView& v, std::uint16_t* image, const void* rope, void* stream) {
+bool enqueue_q_b_rope_image(const Q8A8DensePrefillView& v, std::uint16_t* image, attn::RopeRows rope, void* stream) {
     static strix::lever_cache<unsigned> min_rows_cache{[] { return fast_profile::dense_min_rows(); }};
     const unsigned min_rows = min_rows_cache.get();
     namespace q8a8 = strix::core::f16_dense_tall::q8a8;
     const q8a8::View f = fast_dense_view(v);
-    if (!fast_dense_on() || rope == nullptr || v.k_parts != 1U || v.a8_codes != nullptr || v.rows < min_rows ||
+    if (!fast_dense_on() || (!rope.rows && !rope.positions) || v.k_parts != 1U || v.a8_codes != nullptr || v.rows < min_rows ||
         v.count % attn::kHeadDim != 0U || !q8a8::supported_image(f, image))
         return false;
-    q8a8::enqueue_image<QbRopeImage>(f, image, static_cast<const attn::RopeRow*>(rope), as_stream(stream));
+    q8a8::enqueue_image<QbRopeImage>(f, image, rope, as_stream(stream));
     hip_check(hipGetLastError(), "Q8_0 x A8 FP16 dense q image launch");
     return true;
 }
