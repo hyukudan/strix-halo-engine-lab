@@ -45,3 +45,11 @@ void read_logits_row(const ExecutionBufferAddress& row, std::uint32_t vocabulary
     } while (false)
 
 #include "core/token_sampling_device_body.inl"
+
+#include "strix/spec/verify/device_window_accept.hpp"
+
+namespace strix::spec {
+
+template struct DeferredBonusWindow<8, hipStream_t>;
+
+} // namespace strix::spec
