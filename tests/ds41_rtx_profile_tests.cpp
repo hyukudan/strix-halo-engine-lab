@@ -163,7 +163,18 @@ int main() {
     CHECK(pf::select(in({}, {{"STRIX_DS41_PROFILE", "fast"}})).name == pf::Name::fast);
     CHECK(pf::select(in({"--profile", "quality"}, {{"STRIX_DS41_PROFILE", "fast"}})).name == pf::Name::quality);
     CHECK(pf::select(in({}, {{"STRIX_DS41_PROFILE", ""}})).name == pf::Name::standard);
-    CHECK(throws({"--profile", "turbo"}));
+    const auto turbo = run({"--profile", "turbo"});
+    CHECK(turbo.name == pf::Name::turbo);
+    CHECK(turbo.qualification() == fast.qualification() && turbo.pending() == fast.pending());
+    CHECK(run({"--profile", "turbo", "--fast-attention"}).qualification() == "unqualified: fast_attention");
+    try {
+        (void)run({"--profile", "turbo"}, {}, pf::App::prefill_service);
+        CHECK(false);
+    } catch (const std::invalid_argument&) {
+        // The prefill service has no turbo cache namespace.
+    }
+    for (const auto& entry : run({"--profile", "fast"}).entries)
+        CHECK(value(turbo, entry.lever->name.data()) == entry.value);
     CHECK(throws({"--profile"}));
     CHECK(throws({}, {{"STRIX_DS41_PROFILE", "Fast"}}));
     CHECK(!pf::select(in({})).allow_pending);
@@ -330,7 +341,7 @@ int main() {
         CHECK(sf.qualification() == "qualified");
     }
     // Replica and service resolve the same word through the same function: same name / allow-pending, the same
-    // --baseline and STRIX_DS41_RTX_BASELINE=1 reading, turbo refused by both.
+    // --baseline and STRIX_DS41_RTX_BASELINE=1 reading, turbo inherits fast.
     {
         const std::vector<Case> cases = {
             Case{{"--profile", "fast"}, {}}, Case{{"--profile", "exact", "--allow-pending"}, {}}, Case{{}, {{"STRIX_DS41_PROFILE", "fast"}}},
@@ -345,7 +356,7 @@ int main() {
         CHECK(!run({}, {{"STRIX_DS41_RTX_BASELINE", "1"}}, pf::App::prefill_service).on("host_promote"));
         CHECK(!run({}, {{"STRIX_DS41_RTX_BASELINE", "1"}}).on("lean_state"));
         CHECK(run({"--baseline", "--host-promote"}, {}, pf::App::prefill_service).on("host_promote"));
-        CHECK(throws({"--profile", "turbo"}) && throws({"--profile", "bogus"}) && throws({"--profile"}));
+        CHECK(!throws({"--profile", "turbo"}) && throws({"--profile", "bogus"}) && throws({"--profile"}));
         CHECK(pf::parse("exact") == pf::Name::standard && pf::parse("default") == pf::Name::standard);
         CHECK(pf::shared_rows().size() == pf::levers().size());
     }

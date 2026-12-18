@@ -183,6 +183,11 @@ struct LayerIo {
     const float* kv = nullptr;           // R x 512, attn_kv output
     float* o = nullptr;                  // R x 64 x 512, attention output after the inverse RoPE
     std::uint32_t row_offset = 0;         // shared index, candidate and rollback rows
+    // Eager routed prompts only. With these buffers pos_bound must be the actual last position.
+    std::uint16_t* win16 = nullptr;
+    std::uint16_t* kv16 = nullptr;
+    std::uint8_t* k8 = nullptr;
+    float* kscale = nullptr;
 };
 
 

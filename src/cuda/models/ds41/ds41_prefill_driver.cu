@@ -1387,10 +1387,13 @@ void alloc_run_buffers(CudaPrefill::Impl& m) {
         if (m.fast_index) {
             m.k8.resize((T + 1U) * at::kIdxDim);
             m.kscale.resize(T + 1U);
-            m.fqprep.resize(IC * at::kFastIdxPrepBytes);
-            m.fscores.resize(IC * (T + 1U));
-            m.fblock_keys.resize(IC * m.seq0().attn->cand_stride());
-            m.fsurvivors.resize(std::max<std::size_t>(1, at::select_survivor_words(IC, static_cast<std::uint32_t>(T + 1U), at::kTopK)));
+            // Routed step() reuses AttentionState's window score and selection scratch.
+            if (!o.decode_only) {
+                m.fqprep.resize(IC * at::kFastIdxPrepBytes);
+                m.fscores.resize(IC * (T + 1U));
+                m.fblock_keys.resize(IC * m.seq0().attn->cand_stride());
+                m.fsurvivors.resize(std::max<std::size_t>(1, at::select_survivor_words(IC, static_cast<std::uint32_t>(T + 1U), at::kTopK)));
+            }
         }
     }
     if (!o.decode_only) m.erows.resize(C * m.g.engram_cols * 264U);
@@ -4491,6 +4494,16 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             lio.q = query_tile;
             lio.kv = kv_rows;
             lio.o = output_tile;
+            if (io.routed_prompt && o.fast_attention) {
+                require(m.win16.get() && !o.pass_rows, "fast routed attention requires full context buffers");
+                lio.pos_bound = P + start + nr - 1U;
+                lio.win16 = m.win16.get();
+                lio.kv16 = m.kv16.get();
+                if (m.fast_index) {
+                    lio.k8 = m.k8.get();
+                    lio.kscale = m.kscale.get();
+                }
+            }
             if (o.decode_attn_fork) {
                 if (!D.shared_side) D.shared_side = std::make_unique<Stream>();
                 while (D.attn_fork.size() <= layer) {

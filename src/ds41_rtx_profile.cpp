@@ -9,8 +9,8 @@
 namespace strix::ds41::rtx::profile {
 namespace {
 constexpr unsigned replica = unsigned(App::replica), service = unsigned(App::prefill_service);
-constexpr std::array<bool, 3> all{true, true, true}, none{false, false, false};
-// Profile columns: default, fast, quality. One row per lever; a qualification (GPU screen, quality band, owner decision)
+constexpr std::array<bool, 4> all{true, true, true}, none{false, false, false};
+// Profile columns: default, fast, quality, turbo (inherits fast). One row per lever; a qualification (GPU screen, quality band, owner decision)
 // flips its own row's `ready` (and `runnable` once the implementation is merged into this build).
 // Every exact row below is ON in all three profiles: they are the replica's defaults today, so `default` (and no
 // --profile) is today's configuration byte for byte, and `quality` = `default` (no higher-precision expert pack on the
@@ -67,6 +67,22 @@ constexpr Lever kTable[] = {
     {.name = "engram_cache", .options = {{{"--engram-cache-mb", "*"}}},
      .value = {"on", "on", "on"}, .builtin = "on", .ready = all, .runnable = all, .kind = Kind::exact, .apps = replica,
      .source = "daf741e7: decode Engram rows from RAM after the first read (512 MB)", .identity = {{{"on", "v1"}, {"off", "v1"}}}},
+    // Explicit experiments only. Empty columns keep unqualified arithmetic out of every preset.
+    {.name = "fast_attention", .options = {{{"--fast-attention", "on"}, {"--no-fast-attention", "off"}}},
+     .value = {}, .builtin = "off", .ready = none, .runnable = all, .kind = Kind::bit_changing, .apps = replica,
+     .source = "explicit RTX replica experiment", .identity = {{{"off", "v1"}, {"on", "fast-attention-v1"}}}},
+    {.name = "fast_index", .options = {{{"--fast-index", "on"}, {"--no-fast-index", "off"}}},
+     .value = {}, .builtin = "off", .ready = none, .runnable = all, .kind = Kind::bit_changing, .apps = replica,
+     .source = "explicit RTX replica experiment", .identity = {{{"off", "v1"}, {"on", "fast-index-v1"}}}},
+    {.name = "fast_dense", .options = {{{"--fast-dense", "on"}, {"--no-fast-dense", "off"}}},
+     .value = {}, .builtin = "off", .ready = none, .runnable = all, .kind = Kind::bit_changing, .apps = replica,
+     .source = "explicit RTX replica experiment", .identity = {{{"off", "v1"}, {"on", "fast-dense-v1"}}}},
+    {.name = "prompt_tile_kernels", .options = {{{"--prompt-tile-kernels", "on"}, {"--no-prompt-tile-kernels", "off"}}},
+     .value = {}, .builtin = "off", .ready = none, .runnable = all, .kind = Kind::exact, .apps = replica,
+     .source = "explicit RTX replica experiment", .identity = {{{"off", "v1"}, {"on", "v1"}}}},
+    {.name = "hc_pdl", .options = {{{"--hc-pdl", "on"}, {"--no-hc-pdl", "off"}}},
+     .value = {}, .builtin = "off", .ready = none, .runnable = all, .kind = Kind::exact, .apps = replica,
+     .source = "explicit RTX replica experiment", .identity = {{{"off", "v1"}, {"on", "v1"}}}},
     // Environment only until full-target parity. --allow-pending alone must not enable it.
     {.name = "prompt_layer_major", .env = "STRIX_DS41_REPLICA_WIDE_PREFILL", .value = {"on", "on", "on"}, .builtin = "off",
      .ready = none, .runnable = none, .kind = Kind::exact, .apps = replica,
@@ -168,7 +184,7 @@ Selection select(const Inputs& inputs) {
     for (std::size_t i = 0; i < inputs.args.size(); ++i) {
         const auto& a = inputs.args[i];
         if (a == "--profile") {
-            if (i + 1 >= inputs.args.size()) throw std::invalid_argument("missing value of --profile (exact, fast or quality)");
+            if (i + 1 >= inputs.args.size()) throw std::invalid_argument("missing value of --profile (exact, fast, quality or turbo)");
             cli = parse(inputs.args[++i]);
         } else if (a == "--allow-pending") {
             s.allow_pending = true;
@@ -176,9 +192,6 @@ Selection select(const Inputs& inputs) {
     }
     if (cli) s.name = *cli;
     else if (const char* v = environment(inputs.env, "STRIX_DS41_PROFILE"); v && *v) s.name = parse(v);
-    if (s.name == Name::turbo)  // PROVISIONAL decline, reason at resolve(): refused at selection, before any work
-        throw std::invalid_argument("ds41 RTX: --profile turbo is not bound on this backend yet (pending: RTX cache "
-                                    "namespace and turbo column; use the pair engine's ds41-turbo-v1)");
     if (const char* v = environment(inputs.env, "STRIX_DS41_PROFILE_ALLOW_PENDING"); v && std::string_view(v) == "1")
         s.allow_pending = true;
     return s;
@@ -194,13 +207,8 @@ Resolution resolve(Name profile, bool allow_pending, App app, const Inputs& inpu
     out.name = profile;
     out.app = app;
     out.allow_pending = allow_pending;
-    // PROVISIONAL decline: the shared parser accepts 'turbo', but this backend's rows have three columns and its
-    // replica / prefill-service caches do not read the TURBO namespace (strix/turbo.hpp exported_namespace) yet, so a
-    // turbo state would alias the fast one. Lifted when the RTX adapter binds ds41-turbo-v1 (columns + cache key).
-    if (profile == Name::turbo)
-        throw std::invalid_argument("ds41 RTX: --profile turbo is not bound on this backend yet (pending: RTX cache "
-                                    "namespace and turbo column; use the pair engine's ds41-turbo-v1)");
-    const auto column = unsigned(profile);
+    if (profile == Name::turbo && app != App::replica)
+        throw std::invalid_argument("ds41 RTX turbo requires the replica session namespace");
     const char* baseline_env = environment(inputs.env, "STRIX_DS41_RTX_BASELINE");
     const bool env_baseline = baseline_env && std::string_view(baseline_env) == "1";
     // The value source of every lever of this app: the last of the lever's own options and --baseline decides (the
@@ -238,7 +246,7 @@ Resolution resolve(Name profile, bool allow_pending, App app, const Inputs& inpu
         // Adapt legacy RTX policy before using the common value selector: empty
         // own variables are ignored, booleans map to on/off, and environment
         // baseline overrides the own variable. CLI ordering was resolved above.
-        const std::string row_name(lever.name), row_env(lever.env), row_on(lever.value[column]);
+        const std::string row_name(lever.name), row_env(lever.env), row_on(lever.value[strix::profile::value_column(lever, profile)]);
         const strix::profile::DefaultItem row{row_name.c_str(), row_env.c_str(), row_on.c_str(), "off", "",
                                               true, lever.baseline};
         const Lookup own_env = [&](const char*) -> const char* {

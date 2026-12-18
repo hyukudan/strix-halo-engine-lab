@@ -378,6 +378,9 @@ struct TierSite::Impl {
             const auto quota = width / L + unsigned(layer < width % L);
             hot = job.keep(protected_ids[layer], quota);
 #endif
+            // DG protects every decode resident in transient mode. Holding newly
+            // ranked experts across layers would eventually pin the entire ring.
+            if (transient_prefill) hot = protected_ids[layer];
             demand.assign(job.active.begin(), job.active.end());
             // Release a cold tail slot only for a specific hot promotion.
             std::erase_if(base, [&](int e) {
@@ -517,6 +520,7 @@ struct TierSite::Impl {
     TierTokenStats last{};
     bool in_token = false;
     bool winpf = false;
+    bool transient_prefill = false;
     bool three_tier = false, inclusive = false;  // the file tier / the inclusive share are on
 
     Impl(const MoeShape& shape, const TierSiteOptions& options) : o(options), s(shape), L(o.layers), K(shape.top_k) {}
@@ -682,6 +686,7 @@ struct TierSite::Impl {
         // file-tier (rtx::tier_plan sized the counts); pinned_units >= the non-resident keys = the two-tier tiers
         three_tier = std::uint64_t{o.pinned_units} < keys - residents;
         if (three_tier) {
+            transient_prefill = envcfg::choice("DG_PREFILL_TRANSIENT", {"1", "true", "on"}, -1) >= 0;
 #ifndef SS_DG_DISK_TIER
             throw std::runtime_error("ds41 tier site: the file tier needs a tierstream with SS_DG_DISK_TIER");
 #endif
@@ -1697,6 +1702,7 @@ std::string TierSite::tier3_json() const {
     j << ",\"landing_issued\":" << s.landing_issued << ",\"landing_promoted\":" << s.landing_promoted
       << ",\"landing_late\":" << s.landing_late << ",\"landing_dropped_full\":" << s.landing_dropped_full;
 #endif
+    if (m.transient_prefill) j << ",\"prefill_transient\":true";
     if (m.device_hints) j << ",\"landing_l2_ids_submitted\":" << m.hint_ids;
     if (!m.prompt_layers.empty() || m.native_act.size())
         j << ",\"prompt_prefetches\":" << m.prompt_prefetches
