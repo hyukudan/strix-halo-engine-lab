@@ -96,6 +96,8 @@ struct HipTierSite::State {
     std::string identity;
     unsigned held = layers, local_count = experts;
     unsigned staged = layers;
+    std::size_t resident_slots = 0;
+    const std::int32_t* mapped_slots = nullptr;
     unsigned warm_cap = 0, first_expert = 0;
     std::array<std::vector<std::int32_t>,layers> warm;
     std::vector<std::int32_t> retiring;
@@ -128,6 +130,18 @@ struct HipTierSite::State {
                          static_cast<unsigned long long>(stats.landing_late));
 #endif
         if (ready) (void)hipFree(ready);
+    }
+    void protect_sweep() {
+        if (!mapped_slots) return;
+        // The context is between tokens, under boundary and before the
+        // loader starts. Only use this map as advice, never as a payload
+        // address. make_resident remains authoritative for every layer.
+        auto rows = ::strix::exec::LayerSpanPrefill::sweep_keeps(layers, local_count, resident_slots,
+            [&](unsigned l, unsigned e) { return mapped_slots[l * local_count + e] >= 0; });
+        for (unsigned l = 0; l < layers; ++l) {
+            require_ts(ts_dg_keep(ctx.get(), static_cast<int>(l), rows[l].data(), static_cast<int>(rows[l].size())));
+            warm[l].swap(rows[l]);
+        }
     }
     void pin(unsigned layer) {
         std::array<int32_t, experts> ids{};
@@ -170,11 +184,9 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     constexpr std::size_t deferred = 16ULL << 30;
     if (free <= deferred) throw std::runtime_error("native experts: insufficient UMA for serving");
     free -= deferred;
-#ifdef STRIX_TS_PROMPT_LANDINGS
-    constexpr unsigned landing_count = ::strix::exec::SpanPolicy{}.bank_width;
-#else
+    // Wide spans use the existing pair of holds for bulk I/O. Share
+    // decode's small landing pool instead of reserving a prompt bank.
     constexpr unsigned landing_count = 5;
-#endif
     ts_budget b;
     ts_options o;
     std::vector<std::uint32_t> hot(layers * slice.count);
@@ -274,6 +286,11 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
         throw std::runtime_error("native slot geometry mismatch");
     for (int i = 0; i < static_cast<int>(layers); ++i)
         if (ts_dg_gated_index(ctx, i) != i) throw std::runtime_error("native layer mapping mismatch");
+    s.resident_slots = totals.n_resident;
+    hipPointerAttribute_t attr{};
+    require_hip(hipPointerGetAttributes(&attr, s.view.slot_of));
+    if (attr.hostPointer && attr.devicePointer == s.view.slot_of)
+        s.mapped_slots = static_cast<const std::int32_t*>(attr.hostPointer);
     s.hits.fill(1.0);
 }
 const std::string& HipTierSite::identity() const { return state_->identity; }
@@ -317,23 +334,40 @@ void HipTierSite::bind_warm(const ::strix::exec::SpanPolicy& policy) {
     s.priority = std::move(ranks);
     s.manifest = std::move(manifest);
 }
-void HipTierSite::hold(unsigned layer, unsigned end) {
+void HipTierSite::hold(unsigned layer, unsigned end, bool lookahead) {
     auto& s = *state_;
     std::lock_guard lock(s.boundary);
-    s.release_warm(layer);
+    if (!lookahead) s.release_warm(layer);
+    else if (s.held == layers) s.protect_sweep();
     s.partial_hold = false;
     if (s.held == layers) {
         s.pin(layer);
         s.held = layer;
     }
     if (s.held != layer || s.loading.valid()) throw std::logic_error("native prefill out of order");
+    // A successful full hold subsumes the keep. Restore that same set
+    // after the last consumer so decode starts with its hot pages.
+    if (lookahead) s.retiring.swap(s.warm[layer]);
     if (layer + 1 >= end) return;
+#ifdef STRIX_TS_PROMPT_LANDINGS
+    if (lookahead) {
+        // Leave room for the second horizon. TierStream skips non-file
+        // homes and caps admission at the available landing blocks.
+        std::array<std::int32_t, experts> ids{};
+        std::iota(ids.begin(), ids.end(), 0);
+        const auto count = static_cast<int>(s.local_count);
+        require_ts(ts_dg_prefetch_landings(s.ctx.get(), static_cast<int>(layer + 1),
+                                           ids.data() + count - 2, 2));
+        if (layer + 2 < end)
+            require_ts(ts_dg_prefetch_landings(s.ctx.get(), static_cast<int>(layer + 2), ids.data(), count));
+    }
+#endif
     // Whole-layer holds protect both slot ranges and slot table entries.
     // Start before attention so even host-synchronized MoE chunks overlap I/O.
-    s.loading = std::async(std::launch::async, [&s, next = layer + 1] {
+    s.loading = std::async(std::launch::async, [&s, next = layer + 1, lookahead] {
         require_hip(hipSetDevice(s.device));
         std::lock_guard guard(s.boundary);
-        s.release_warm(next);
+        if (!lookahead) s.release_warm(next);
         s.pin(next);
         s.staged = next;
     });
@@ -440,8 +474,10 @@ void HipTierSite::drain(void* stream) noexcept {
     // Cancellation may arrive between chunks. Never recycle a live slot.
     if (hipStreamSynchronize(static_cast<hipStream_t>(stream)) != hipSuccess) return;
     for (auto* slot : {&s.held, &s.staged})
-        if (*slot != layers && ts_dg_keep(s.ctx.get(), static_cast<int>(*slot), nullptr, 0) == TS_OK)
+        if (*slot != layers && ts_dg_keep(s.ctx.get(), static_cast<int>(*slot), nullptr, 0) == TS_OK) {
+            s.warm[*slot].clear();
             *slot = layers;
+        }
 }
 void HipTierSite::hint_window(std::span<const std::uint32_t> tokens) {
     auto& s = *state_;
