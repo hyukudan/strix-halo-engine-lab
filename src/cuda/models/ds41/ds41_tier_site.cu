@@ -1561,6 +1561,8 @@ std::vector<TierLayer> TierSite::collect() {
             m.last.disk_reads += t.disk_reads;
             m.last.disk_read_bytes += t.disk_read_bytes;
             m.last.disk_wait_ns += t.disk_wait_ns;
+            m.last.landing_promoted += t.landing_promoted;
+            m.last.landing_wait_ns += t.landing_wait_ns;
             m.last.disk_stage_waits += t.disk_stage_waits;
             m.last.disk_drops += t.disk_drops;
             m.last.disk_carried += t.disk_carried;
@@ -1624,6 +1626,10 @@ std::vector<TierLayer> TierSite::collect() {
 #endif
 #ifdef SS_DG_DISK_QUEUE
     t.disk_wait_ns = now.disk_wait_ns - m.before.disk_wait_ns;
+#endif
+#ifdef SS_DG_LANDING
+    t.landing_promoted = now.landing_promoted - m.before.landing_promoted;
+    t.landing_wait_ns = now.landing_wait_ns - m.before.landing_wait_ns;
 #endif
 #ifdef SS_DG_DISK_RECEIPTS
     t.disk_carried = now.disk_carried - m.before.disk_carried;

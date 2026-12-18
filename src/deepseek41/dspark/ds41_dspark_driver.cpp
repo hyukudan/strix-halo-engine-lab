@@ -171,8 +171,35 @@ double WindowController::window_rate(std::uint32_t drafts, const std::array<doub
     return expected.tokens / (costs_.draft + verify_cost(drafts + 1U) + costs_.extra);
 }
 
+void WindowController::observe_verify(unsigned rows, double seconds) {
+    if (!rows || rows > max_rows || !(seconds > 0)) return;
+    auto& value = costs_.verify[rows];
+    auto& samples = costs_.samples[rows];
+    value = static_cast<float>(samples ? .8 * value + .2 * seconds : seconds);
+    ++samples;
+}
+
+spec::HybridArbiter::Prices WindowController::hybrid_prices(const Draft& draft, unsigned depth) const {
+    spec::HybridArbiter::Prices prices;
+    for (unsigned k = 0; k < prices.seconds.size(); ++k)
+        prices.seconds[k] = costs_.draft + verify_cost(k + 1) + costs_.extra;
+    spec::WindowExpectation<double> expected;
+    for (unsigned j = 0; j < std::min(depth, block_size); ++j)
+        expected.extend(probability(j, draft.confidence[j]));
+    prices.neural_tokens = expected.tokens;
+    return prices;
+}
+
+static constexpr double native_expert_bytes = 3.0 * 5120 * 2304 / 32 * 17;
+
+void WindowController::observe_native_io(std::span<const double> hits, std::uint64_t bytes,
+                                         std::uint64_t promoted, std::uint64_t wait_ns) {
+    const double served = static_cast<double>(bytes) + static_cast<double>(promoted) * native_expert_bytes;
+    set_native_io(hits, wait_ns ? served / static_cast<double>(wait_ns) : 0.);
+}
+
 void WindowController::set_native_io(std::span<const double> hit_rates, double nvme_gbps) {
-    expert_ = spec::ExpertWindow::streamed(384, 6, 3.0 * 5120 * 2304 / 32 * 17, hit_rates, nvme_gbps);
+    expert_ = spec::ExpertWindow::streamed(384, 6, native_expert_bytes, hit_rates, nvme_gbps);
     if (expert_.bytes_per_second && expert_.bytes_per_expert) {
         // Do not force a full cold verification sweep before pricing the first step.
         sweep_ = block_size;
@@ -680,15 +707,16 @@ std::vector<std::uint32_t> generate_speculative(SpeculativeTarget& target, Draft
     }
     while (out.size() < count) {
         t0 = clock::now();
-        const bool launch = !hybrid || hybrid->begin(count - static_cast<unsigned>(out.size()));
-        const auto d = launch ? drafter.draft(t) : Draft{};
+        if (hybrid) hybrid->prepare(count - static_cast<unsigned>(out.size()));
+        const auto d = drafter.draft(t);
         st.draft_seconds += since(t0);
-        std::uint32_t k = launch ? policy.choose(d) : 0U;
+        std::uint32_t k = policy.choose(d);
         // Chained window: block 2 from d_5 at p + 5 (never appended); k over both blocks. Off: the incumbent window.
         ChainDraft proposal = chain_draft(d, nullptr);
         if (hybrid) {
-            if (policy.controller) k = policy.controller->hybrid_depth(d, k);
-            const auto copy = hybrid->finish(std::span(d.tokens).subspan(1, k));
+            const auto prices = policy.controller ? policy.controller->hybrid_prices(d, k)
+                                                  : WindowController{}.hybrid_prices(d, k);
+            const auto copy = hybrid->select(std::span(d.tokens).subspan(1, k), prices);
             std::copy(copy.begin(), copy.end(), proposal.tokens.begin() + 1);
             k = static_cast<unsigned>(copy.size());
         }
@@ -730,7 +758,7 @@ std::vector<std::uint32_t> generate_speculative(SpeculativeTarget& target, Draft
         for (std::size_t j = 0; j < prefix.tested && j < block_size; ++j) ++st.reached_at_depth[j];
         // the window policy learns block 1 only (its depths 1..5); a chained window's block-1 part is a full window
         const auto depth = hybrid ? hybrid->neural_count() : block_size;
-        if (launch) policy.observe(d, std::min(static_cast<std::uint32_t>(prefix.tested), depth), std::min(accepted, depth));
+        if (depth) policy.observe(d, std::min(static_cast<std::uint32_t>(prefix.tested), depth), std::min(accepted, depth));
         if (hybrid) hybrid->observe(accepted);
         if (chained) {
             ++st.chain_windows;
