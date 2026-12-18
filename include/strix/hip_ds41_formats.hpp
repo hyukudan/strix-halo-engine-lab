@@ -16,6 +16,7 @@ namespace strix::ds41 {
 // Each weight pointer already includes its part offset. A null table selects
 // the contiguous bank. Device-gated tables publish one entry per logical id.
 struct ResidentRoutesView {
+    bool operator==(const ResidentRoutesView&) const = default;
     const std::int32_t* slot_of = nullptr;
     const std::uint32_t* unit_base = nullptr;
     const std::uint32_t* abort = nullptr;
@@ -45,7 +46,9 @@ struct ResidentRoutesView {
 #endif
 };
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
-void enqueue_resident_snapshot(ResidentRoutesView view, std::uint32_t count, std::uint8_t* ready, void* stream);
+// With ids, also write the all-hit flag at ready[count] (one block, <=512 ids and experts).
+void enqueue_resident_snapshot(ResidentRoutesView view, std::uint32_t count, std::uint8_t* ready, void* stream,
+                               const unsigned* ids = nullptr, unsigned routes = 0);
 #endif
 
 
@@ -124,6 +127,7 @@ void enqueue_product(WeightFormat format, const ProductView& view, void* stream)
 // begins[j] .. begins[j + 1]; entry i reads activation row inputs[i] and writes output row outputs[i].
 // max_rows bounds the entries of any expert (1..16), or with device routes the entries staged at a time.
 struct RoutesView {
+    bool operator==(const RoutesView&) const = default;
     const std::uint32_t* experts = nullptr;
     const std::uint32_t* begins = nullptr;
     const std::uint32_t* inputs = nullptr;
@@ -137,6 +141,7 @@ struct RoutesView {
 // out[outputs[i] * outputs_per_row + o] = row o of expert experts[j] times activation row inputs[i]
 // (the declared product), e.g. the down projection writing every (row, slot)'s unweighted vector.
 struct RoutesProductView {
+    bool operator==(const RoutesProductView&) const = default;
     const void* weights = nullptr;
     std::uint64_t expert_stride_bytes = 0;
     std::uint64_t row_bytes = 0;
@@ -159,6 +164,7 @@ void enqueue_routes_product_groups(WeightFormat format, const RoutesProductView&
 // act_codes[slot * inter], act_deltas/act_sums[slot * inter / 32]; gate_out/up_out (optional, both
 // or neither) receive the FP32 gate and up products.
 struct GateUpView {
+    bool operator==(const GateUpView&) const = default;
     const void* gate = nullptr;
     const void* up = nullptr;
     std::uint64_t expert_stride_bytes = 0;
@@ -177,6 +183,8 @@ struct GateUpView {
     std::uint32_t table[4] = {0, 0, 0, 0};  // WeightFormat::cb4: the 16-entry int8 table
     ResidentRoutesView resident{};
 };
+// Native routed pair, 5120 x 2304, canonical A8 slot intermediates.
+void enqueue_short_b17(const GateUpView& gate, const RoutesProductView& down, void* stream);
 void enqueue_gate_up(WeightFormat format, const GateUpView& view, void* stream);
 // y[row] = (shared + low) + high over the row's slots in `order` (ascending expert id), the first
 // low_counts[row] of them being the low half (ds41_moe.hpp).
