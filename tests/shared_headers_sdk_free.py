@@ -19,6 +19,8 @@ NATIVE_HEADERS = {
     "include/strix/device/hip_dispatch_keepalive.hpp",  # HIP tick (empty dispatch) of the dispatch keepalive.
     "include/strix/spec/mtp/hip_mtp_target_window.hpp",  # HIP event of the native MTP target window.
     "src/moe_core/hip_held_routes.hpp",  # Native HIP snapshot kernel and launcher for held expert maps.
+    "include/strix/exec/hip_graph_cache.hpp",  # Native HIP graph capture and replay cache keyed by launch arguments.
+    "include/strix/moe/hip_b17_short.hpp",  # Native HIP device admission and graph key of the b17 short-row projections.
     "src/moe_core/hip_h32.hpp",  # HIP body of the H32 IQ4_NL expert operand.
     "src/moe_core/hip_router_f16_wmma.hpp",  # HIP body of router-f16-wmma-v1 (contract: router_f16_wmma.hpp).
     "src/attn_core/sparse_block_indexer_wmma.hpp",  # HIP WMMA body of the sparse-block indexer score (QSA prefill).
