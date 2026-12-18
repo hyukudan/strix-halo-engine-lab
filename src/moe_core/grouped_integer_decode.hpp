@@ -5,6 +5,7 @@
 
 #include "grouped_policy.hpp"
 #include "strix/moe/b17_decode.cuh"
+#include "hip_e2m1.hpp"
 
 namespace strix::moe_core {
 
@@ -46,11 +47,6 @@ static __device__ __forceinline__ unsigned sign_byte(unsigned index) {
 static __device__ __forceinline__ int apply_signs(unsigned magnitudes, unsigned mask) {
     return static_cast<int>((magnitudes ^ mask) + (mask & 0x01010101U));
 }
-static __device__ __forceinline__ int e2m1_bytes(unsigned nibbles) {
-    return b17_e2m1_bytes(nibbles);
-}
-
-
 static __device__ __forceinline__ float magic_float(int bits) { return __int_as_float(bits) - 0x1.8p23F; }
 // Exact int32 dot of 32 values for every (row, output) of a 16 x 16 tile, as magic-offset bits.
 static __device__ __forceinline__ v8i group_dot(v4i a0, v4i b0, v4i a1, v4i b1) {

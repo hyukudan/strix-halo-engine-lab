@@ -1,11 +1,15 @@
-// Link with hip_ds41_formats.hip and hip_ds41_formats_mall_q2_nt.hip
+// Link with hip_ds41_formats.hip, hip_ds41_routes_fast.hip and hip_ds41_formats_mall_q2_nt.hip
 // (-ffunction-sections -Wl,--gc-sections). Argument: two consecutive native w1/w2/w3 units.
+// Append --bandwidth for a layer file with at least 288 consecutive units.
 #include <hip/hip_runtime.h>
 #include "strix/moe/hip_b17_short.hpp"
 #include "strix/hip_ds41_formats.hpp"
+#include "../../src/moe_core/hip_e2m1.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <fstream>
+#include <numeric>
+#include <string_view>
 #include <vector>
 
 using namespace strix::ds41;
@@ -13,6 +17,13 @@ namespace {
 void check(hipError_t e) { strix::hip_check(e, "b17 probe"); }
 struct Arena {
     std::vector<void*> live;
+    std::vector<void*> mapped;
+    template<class T> T* coherent(std::size_t n) {
+        T* p{};
+        check(hipHostMalloc(&p, n * sizeof(T), hipHostMallocMapped | hipHostMallocCoherent));
+        mapped.push_back(p);
+        return p;
+    }
     template<class T> T* alloc(std::size_t n) {
         T* p{};
         check(hipMalloc(&p, n * sizeof(T)));
@@ -24,15 +35,46 @@ struct Arena {
         check(hipMemcpy(p, v.data(), v.size() * sizeof(T), hipMemcpyHostToDevice));
         return p;
     }
-    ~Arena() { for (auto p : live) (void)hipFree(p); }
+    ~Arena() {
+        for (auto p : live) (void)hipFree(p);
+        for (auto p : mapped) (void)hipHostFree(p);
+    }
 };
 
-void run(unsigned rows, const char* bank, hipStream_t stream) {
+// Both projection paths share the unpacker. Check it independently for
+// every combination of four nibbles, including both signed zeros.
+__global__ void check_codes(unsigned* errors) {
+    constexpr int magnitude[]{0, 1, 2, 3, 4, 6, 8, 12};
+    const unsigned codes = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned input = 0, expected = 0;
+    for (unsigned j = 0; j < 4; ++j) {
+        const unsigned n = (codes >> (4 * j)) & 15U;
+        input |= n << (8 * j);
+        const int m = magnitude[n & 7U];
+        expected |= (static_cast<unsigned>((n & 8U) ? -m : m) & 255U) << (8 * j);
+    }
+    if (static_cast<unsigned>(strix::moe_core::e2m1_bytes(input)) != expected) atomicAdd(errors, 1U);
+}
+
+void run(unsigned rows, const char* bank, hipStream_t stream, unsigned experts = 1) {
     constexpr unsigned h = 5120, k = 2304, matrix = h * k / 32 * 17;
     Arena a;
-    auto* ids = a.upload<unsigned>({0, 1, 2, 3, 4, 5, 6, 7});
-    RoutesView routes{ids, a.upload<unsigned>({0, rows}), ids, ids, 1, rows};
-    std::vector<signed char> x(rows * h);
+    if (rows == 1 && experts == 1) {
+        auto* errors = a.upload<unsigned>({0});
+        check_codes<<<256, 256, 0, stream>>>(errors);
+        check(hipGetLastError());
+        check(hipStreamSynchronize(stream));
+        unsigned count{};
+        check(hipMemcpy(&count, errors, sizeof(count), hipMemcpyDeviceToHost));
+        if (count) throw std::runtime_error("packed E2M1 mismatch");
+    }
+    const unsigned entries = experts * rows;
+    std::vector<unsigned> indices(std::max(8U, entries)), begins(experts + 1);
+    std::iota(indices.begin(), indices.end(), 0U);
+    for (unsigned i = 0; i <= experts; ++i) begins[i] = rows * i;
+    auto* ids = a.upload(indices);
+    RoutesView routes{ids, a.upload(begins), ids, ids, experts, rows};
+    std::vector<signed char> x(entries * h);
     for (unsigned i = 0; i < x.size(); ++i) x[i] = static_cast<signed char>(int((i * 73 + i / 17) % 255) - 127);
     GateUpView g;
     g.gate = bank;
@@ -42,12 +84,10 @@ void run(unsigned rows, const char* bank, hipStream_t stream) {
     g.inter = k;
     g.routes = routes;
     g.codes = a.upload(x);
-    g.deltas = a.upload(std::vector<float>(rows * h / 32, 0.001F));
-    g.gate_out = a.alloc<float>(rows * k);
-    g.up_out = a.alloc<float>(rows * k);
-    g.act_codes = a.alloc<signed char>(rows * k);
-    g.act_deltas = a.alloc<float>(rows * k / 32);
-    g.act_sums = a.alloc<int>(rows * k / 32);
+    g.deltas = a.upload(std::vector<float>(entries * h / 32, 0.001F));
+    g.act_codes = a.alloc<signed char>(entries * k);
+    g.act_deltas = a.alloc<float>(entries * k / 32);
+    g.act_sums = a.alloc<int>(entries * k / 32);
     RoutesProductView d;
     d.weights = bank + matrix;
     d.row_bytes = k / 32 * 17;
@@ -56,7 +96,41 @@ void run(unsigned rows, const char* bank, hipStream_t stream) {
     d.routes = routes;
     d.codes = g.act_codes;
     d.deltas = g.act_deltas;
-    d.out = a.alloc<float>(rows * h);
+    d.out = a.alloc<float>(entries * h);
+    if (experts > 1) {
+        // Device-only control words hide the cost of the serving slot lookup.
+        auto* slots = a.coherent<int>(experts);
+        std::iota(slots, slots + experts, 0);
+        auto* abort_flag = a.coherent<unsigned>(1);
+        *abort_flag = 0;
+        g.resident.slot_of = slots;
+        g.resident.abort = abort_flag;
+        g.resident.unit_base = a.upload<unsigned>({0, experts});
+        g.resident.slot_stride = 3 * matrix;
+        g.resident.ready = a.upload(std::vector<std::uint8_t>(experts, 1));
+        g.resident.hits = true;
+        d.resident = g.resident;
+        hipEvent_t start{}, stop{};
+        check(hipEventCreate(&start));
+        check(hipEventCreate(&stop));
+        enqueue_short_b17(g, d, stream);
+        float times[5]{};
+        for (float& ms : times) {
+            check(hipEventRecord(start, stream));
+            enqueue_short_b17(g, d, stream);
+            check(hipEventRecord(stop, stream));
+            check(hipEventSynchronize(stop));
+            check(hipEventElapsedTime(&ms, start, stop));
+        }
+        std::sort(times, times + 5);
+        std::printf("experts=%u R=%u median=%.3f ms useful=%.2f GB/s\n",
+                    experts, rows, times[2], 3.0 * matrix * experts / (1e6 * times[2]));
+        check(hipEventDestroy(start));
+        check(hipEventDestroy(stop));
+        return;
+    }
+    g.gate_out = a.alloc<float>(rows * k);
+    g.up_out = a.alloc<float>(rows * k);
     auto submit = [&](bool candidate) {
         if (candidate) return enqueue_short_b17(g, d, stream);
         enqueue_gate_up(WeightFormat::mxfp4, g, stream);
@@ -156,7 +230,8 @@ void run(unsigned rows, const char* bank, hipStream_t stream) {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 2) return 2;
+    const bool bandwidth = argc == 3 && std::string_view(argv[2]) == "--bandwidth";
+    if (argc != 2 && !bandwidth) return 2;
     hipDeviceProp_t prop{};
     check(hipGetDeviceProperties(&prop, 0));
     std::printf("%s wave=%d\n", prop.gcnArchName, prop.warpSize);
@@ -168,5 +243,12 @@ int main(int argc, char** argv) {
     hipStream_t stream{};
     check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
     for (unsigned rows = 1; rows <= 8; ++rows) run(rows, weights, stream);
+    if (bandwidth) {
+        constexpr std::size_t bytes = 288ULL * 3 * 5120 * 2304 / 32 * 17;
+        auto* layer = a.coherent<char>(bytes);
+        if (!std::ifstream(argv[1], std::ios::binary).read(layer, static_cast<std::streamsize>(bytes))) return 2;
+        for (unsigned experts : {120U, 288U})
+            for (unsigned rows : {1U, 2U, 3U, 4U, 6U}) run(rows, layer, stream, experts);
+    }
     check(hipStreamDestroy(stream));
 }

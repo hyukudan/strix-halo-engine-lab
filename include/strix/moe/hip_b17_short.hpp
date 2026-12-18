@@ -12,6 +12,14 @@ inline bool admits_short_b17(const hipDeviceProp_t& props) {
            props.warpSize == 32;
 }
 
+// BuildRoutesView writes the local union size and its largest bucket together.
+// Only trim eager grids. Captured grids must cover future routes as well.
+inline void trim_b17_grid(ds41::GateUpView& gate, ds41::RoutesProductView& down,
+                          unsigned count, unsigned largest) {
+    gate.routes.expert_count = down.routes.expert_count = count;
+    gate.routes.max_rows = down.routes.max_rows = largest;
+}
+
 // A site owns a single device and arena. Capture only the projections, which
 // have no position-dependent parameters. The slot table is read on every
 // launch under the current lease. Replacing the table itself forces capture.

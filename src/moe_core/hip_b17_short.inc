@@ -1,3 +1,20 @@
+// Each block owns one expert. Its slot is leased through both projections,
+// and the readiness mask is frozen before either pass. Share the volatile
+// guard and slot lookup in the table word that MXFP4 leaves unused.
+template <WeightFormat Format, class View>
+__device__ __forceinline__ unsigned long long projection_offset(const View& view, unsigned expert,
+                                                                unsigned long long* grid) {
+    if constexpr (Format == WeightFormat::mxfp4) {
+        if (view.resident.slot_of) {
+            if (threadIdx.x == 0U)
+                grid[0] = view.resident.template offset<Format>(expert, view.expert_stride_bytes);
+            __syncthreads();
+            return grid[0];
+        }
+    }
+    return view.resident.template offset<Format>(expert, view.expert_stride_bytes);
+}
+
 // Included beside the staged A8 helpers. Four logical wave32 lanes per
 // physical lane preserve the b17 chain and both high butterfly stages.
 template<unsigned Rows>
@@ -45,7 +62,7 @@ __global__ __launch_bounds__(32U * Waves) void routes_product_kernel(RoutesProdu
     constexpr unsigned lanes = Octets ? 8U : 32U;
     const unsigned first = (blockIdx.x * Waves * (32U / lanes) + threadIdx.x / lanes) * W;
     const bool active = first < view.outputs;
-    const auto* base = static_cast<const unsigned char*>(view.weights) + view.resident.offset<Format>(range.expert, view.expert_stride_bytes);
+    const auto* base = static_cast<const unsigned char*>(view.weights) + projection_offset<Format>(view, range.expert, grid);
     const unsigned char* rows[W];
 #pragma unroll
     for (unsigned w = 0; w < W; ++w) rows[w] = base + static_cast<unsigned long long>(min(first + w, view.outputs - 1U)) * view.row_bytes;
@@ -94,7 +111,7 @@ __global__ __launch_bounds__(32U * Waves) void gate_up_kernel(GateUpView view) {
     auto* lds_codes = reinterpret_cast<signed char*>(staged);
     auto* lds_deltas = reinterpret_cast<float*>(lds_codes + static_cast<unsigned long long>(MaxRows) * view.hidden);
     const unsigned wave = threadIdx.x / 32U, lane = threadIdx.x % 32U, first = blockIdx.x * 32U + wave * outs;
-    const unsigned long long expert_base = view.resident.offset<Format>(range.expert, view.expert_stride_bytes);
+    const unsigned long long expert_base = projection_offset<Format>(view, range.expert, grid);
     const unsigned char* rows[2U * outs];
 #pragma unroll
     for (unsigned w = 0; w < outs; ++w) {
