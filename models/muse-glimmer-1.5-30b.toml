@@ -1,0 +1,52 @@
+schema = "strix-model/v1"
+name = "muse-glimmer-1.5-30b"
+
+# Descriptive assertions for the dedicated reference executable.
+[graph]
+adapter = "muse-glimmer-text-v1"
+attention_pattern = "window,window,window,full"
+ffn_pattern = "dense:0-51"
+
+[dims]
+hidden = 6656
+layers = 52
+vocab = 202048
+intermediate = 19968
+context = 1048576
+
+[attention]
+kind = "gated-gqa"
+heads = 32
+kv_heads = 2
+head_dim = 128
+output_gate = "sigmoid"
+qk_scale_factor = 3.87
+
+[attention.window]
+window = 2048
+rope_dim = 128
+rope_theta = 500000.0
+
+[attention.full]
+rope_dim = 0
+
+[arithmetic]
+rms_eps = 1e-5
+post_norm_eps = 1e-8
+output_multiplier = 0.19611613513818404
+final_logit_softcapping = 20.0
+
+[weights.role]
+dense = ["fractional_q4", "nvfp4"]
+
+[drafter]
+kind = "model"
+arms = ["dflash"]
+target_layer_ids = [1, 13, 25, 37, 49]
+mask_token_id = 201818
+
+[drafter.policy]
+forward_rows = 16
+default_rows = 16
+window_rows = 16
+physical_rows = 16

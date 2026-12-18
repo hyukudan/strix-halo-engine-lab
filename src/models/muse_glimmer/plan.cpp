@@ -48,14 +48,15 @@ unsigned Layer::first_key(unsigned position) const {
 void Layer::reference_row(unsigned position, std::span<float> q, std::span<float> k,
                           std::span<const float> v, std::span<const float> gate,
                           std::span<float> keys, std::span<float> values, std::span<float> output) const {
-    check(q.size() == 4096 && k.size() == 256 && v.size() == 256 && gate.size() == q.size() &&
+    const bool half = q.size() == 2048;
+    check((half || q.size() == 4096) && k.size() == (half ? 128U : 256U) && v.size() == k.size() && gate.size() == q.size() &&
           output.size() == q.size(), "attention row");
     if (theta != 0) {
         const attn_core::RotaryReferenceRow rope(128,position,theta);
         rope.apply_leading_split_half(q,128);
         rope.apply_leading_split_half(k,128);
     }
-    attn_core::causal_gqa_reference({32,2,128,window}, {position,q,k,v,0,{},{}}, {keys,values}, output);
+    attn_core::causal_gqa_reference({half ? 16U : 32U,half ? 1U : 2U,128,window}, {position,q,k,v,0,{},{}}, {keys,values}, output);
     for (unsigned i = 0; i < output.size(); ++i) output[i] = gated(output[i],gate[i]);
 }
 

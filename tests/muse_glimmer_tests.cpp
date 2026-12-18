@@ -1,3 +1,5 @@
+#include "models/muse_glimmer/reference.hpp"
+#include "muse_glimmer_fixture.hpp"
 #include "strix/models/muse_glimmer/plan.hpp"
 #include "strix/spec/verify/greedy_prefix.hpp"
 #include "strix/weight/formats/packed_four.hpp"
@@ -71,6 +73,24 @@ void loopback() {
 int main(int argc, char** argv) try {
     using namespace strix;
     using namespace models::muse_glimmer;
+    {
+        muse_fixture::Fixture fixture;
+        auto& checkpoint = fixture.checkpoint;
+        require(!checkpoint.open().find("vision"),"vision exclusion");
+        auto rejected = [&] {
+            try { (void)checkpoint.open(); }
+            catch (const std::runtime_error&) { return true; }
+            return false;
+        };
+        checkpoint.specs.front().wire_dtype = "I8";
+        require(rejected(),"wrong packed dtype");
+        checkpoint.specs.front().wire_dtype = "U8";
+        checkpoint.specs.front().extents = {128,2};
+        require(rejected(),"wrong packed shape");
+        checkpoint.specs.front().extents = {8,32};
+        std::filesystem::resize_file(fixture.dir/"a.safetensors",32);
+        require(rejected(),"truncated shard");
+    }
     for (auto role : {Projection::query,Projection::key,Projection::value,Projection::attention_gate,
                       Projection::output,Projection::gate,Projection::up,Projection::down}) {
         const auto a = partition(role,0);
@@ -103,13 +123,48 @@ int main(int argc, char** argv) try {
                              "<atem:parameter name=\"n\">2</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
     require(parse_turn(call,tools).unfinished_call && parse_turn(call,tools).tool_calls.size() == 0,"open call");
     require(parse_turn(call+"<|eot|>",tools).tool_calls.dump() == R"([{"name":"f","arguments":{"n":2}}])","typed call");
+    // A verification block crossing slot 2047 must restore evicted rows,
+    // including both sides of the wrap, for every possible acceptance count.
+    for (unsigned window : {2048U,0U}) for (unsigned kept=1; kept<=16; ++kept) {
+        ReferenceCache cache;
+        cache.width = 1;
+        constexpr unsigned start = 2043;
+        cache.prepare(window,start,1);
+        for (unsigned i=0; i<start; ++i) {
+            cache.keys[i] = static_cast<float>(i+1);
+            cache.values[i] = -cache.keys[i];
+        }
+        auto expected = cache;
+        cache.prepare(window,start+16,16);
+        expected.prepare(window,start+kept,kept);
+        for (unsigned i=0; i<16; ++i) {
+            unsigned slot = window ? (start+i)%window : start+i;
+            cache.keys[slot] = static_cast<float>(3000+i);
+            cache.values[slot] = -cache.keys[slot];
+            if (i<kept) {
+                expected.keys[slot] = cache.keys[slot];
+                expected.values[slot] = cache.values[slot];
+            }
+        }
+        cache.rollback(window,start,kept,16);
+        require(cache.keys==expected.keys && cache.values==expected.values,"speculative KV rollback");
+    }
     for (const Layer layer : {Layer{2048,500000},Layer{0,0}}) {
         std::vector<float> q(4096), k(256), v(256), gate(4096), output(4096);
         std::vector<float> keys(2049 * 256), values(keys.size());
         q[0] = 1;
         values[0] = 4098;
         v[128] = 4096;
+        auto original = q;
         layer.reference_row(2048,q,k,v,gate,keys,values,output);
+        for (unsigned rank=0; rank<2; ++rank) {
+            std::vector<float> local_keys(2049*128), local_values(local_keys.size()), part(2048);
+            if (!rank) local_values[0] = 4098;
+            layer.reference_row(2048,std::span<float>(original).subspan(rank*2048,2048),
+                std::span<float>(k).subspan(rank*128,128),std::span<float>(v).subspan(rank*128,128),
+                std::span<float>(gate).subspan(rank*2048,2048),local_keys,local_values,part);
+            require(std::equal(part.begin(),part.end(),output.begin()+rank*2048),"TP2 GQA");
+        }
         require(output[0] == (layer.window ? 0.F : 1.F),"ring eviction");
         require(output[2048] == (layer.window ? 1.F : 2048.F/2049.F),"GQA second group");
         require(layer.window ? q[64] != 0 : (q[64] == 0 && q[0] == 1),"split-half rotation");
@@ -144,6 +199,25 @@ int main(int argc, char** argv) try {
         require(plan.layers[2].first_key(2048) == 1 && plan.layers[3].first_key(2048) == 0 &&
                 plan.layers[3].theta == 0,"mask");
         require(std::abs(plan.logit(100) - 20 * std::tanh(5 / std::sqrt(26.0))) < 1e-5,"cap");
+        for (const auto& cp : {target_checkpoint(dir,plan),draft_checkpoint(dir.string()+"-assistant",nv)}) {
+            require(cp.specs.size() == cp.files.size(),"wire schema size");
+            std::uint64_t total = 0;
+            unsigned singleton = 0;
+            for (const auto& spec : cp.specs) {
+                require(cp.files.contains(spec.name),"schema role");
+                auto bytes = weight::safetensors_dtype_bytes(spec.wire_dtype);
+                for (auto extent : spec.extents) bytes *= extent;
+                total += bytes;
+                if (spec.wire_dtype=="F32" && spec.extents.size()==1) ++singleton;
+            }
+            if (cp.directory==dir) {
+                require(total==(nv ? 15670316280ULL : 14364686336ULL),"text payload size");
+                require(singleton==(nv ? 262U : 0U),"W4A16 global scale rank");
+            } else require(singleton==0,"draft global scale rank");
+            if (std::ranges::all_of(cp.files,[&](const auto& f) {
+                return std::filesystem::is_regular_file(cp.directory/f.second);
+            })) (void)cp.open();
+        }
         const auto d = assistant(dir.string() + "-assistant",nv);
         require(d.block == 16 && d.softcap == 0,"draft");
         std::cout << dir << " text tensors " << plan.tensors.size() << '\n';
