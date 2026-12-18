@@ -10,8 +10,12 @@
 #endif
 #include "strix/spec/device_accept.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
+#include "strix/weight/source.hpp"
 #include <algorithm>
 #include <cmath>
+#include <map>
+#include <memory>
+#include <string>
 #include <thrust/execution_policy.h>
 #include <thrust/sort.h>
 
@@ -265,9 +269,66 @@ inline Vec norm(Row x, Row gain, Row bias, float eps) {
     return row.get();
 }
 
-enum class Layout { dense, planar, b17 };
+enum class Layout { dense, bf16, planar, b17 };
 // Rowwise FP32 accumulation for streamed weights. Both formats occupy
 // 17 bytes per group, with different nibble pairing and scale placement.
+template <Layout L>
+__global__ void matvec(const void *data, const float *x, float *y, unsigned k, unsigned rows, float clamp);
+
+// One immutable checkpoint per store. Reserve scratch and sequence state before
+// giving the store its budgets. First-touch admission avoids cyclic LRU churn
+// when the working set is larger than both tiers.
+class ProjectionStore {
+    using Word = std::uint16_t;
+    using Host = std::vector<Word>;
+    using Key = std::pair<std::string, size_t>;
+    std::map<Key, Buffer<Word>> device;
+    std::map<Key, Host> host;
+    size_t device_left, host_left;
+
+  public:
+    ProjectionStore(size_t device_bytes, size_t host_bytes)
+        : device_left(device_bytes), host_left(host_bytes) {}
+    Vec apply(const std::string &name, const weight::Slice &source, Row x, unsigned rows, float clamp = -1,
+              size_t first_row = 0) {
+        if (!rows || x.empty() || x.size() > UINT32_MAX || source.range.bytes / 2 / x.size() < rows ||
+            first_row > source.range.bytes / 2 / x.size() - rows)
+            throw std::invalid_argument("projection slice");
+        const size_t count = size_t(rows) * x.size(), bytes = count * 2;
+        Key key{name, first_row};
+        auto run = [&](const Buffer<Word> &matrix) {
+            if (matrix.n != count)
+                throw std::invalid_argument("projection key");
+            Buffer<> input(x), output(rows);
+            matvec<Layout::bf16><<<rows, 256>>>(matrix.p, input.p, output.p, x.size(), rows, clamp);
+            return output.get();
+        };
+        if (auto it = device.find(key); it != device.end())
+            return run(it->second);
+        if (auto it = host.find(key); it != host.end())
+            return run(Buffer<Word>(it->second));
+        weight::Slice tile;
+        auto status = weight::subslice(source, {first_row * x.size() * 2, bytes}, tile);
+        if (!status)
+            throw std::runtime_error(status.detail);
+        Host raw(count);
+        status = weight::read_slice(tile, std::as_writable_bytes(std::span(raw)));
+        if (!status)
+            throw std::runtime_error(status.detail);
+        if (bytes <= device_left) {
+            auto it = device.try_emplace(key, std::span<const Word>(raw)).first;
+            device_left -= bytes;
+            return run(it->second);
+        }
+        Buffer<Word> matrix(raw);
+        if (bytes <= host_left) {
+            host.emplace(key, std::move(raw));
+            host_left -= bytes;
+        }
+        return run(matrix);
+    }
+};
+
 template <Layout L>
 __global__ void matvec(const void *data, const float *x, float *y, unsigned k, unsigned rows, float clamp) {
     unsigned r = blockIdx.x, t = threadIdx.x;
@@ -293,6 +354,8 @@ __global__ void matvec(const void *data, const float *x, float *y, unsigned k, u
             float a;
             if constexpr (L == Layout::dense)
                 a = static_cast<const float *>(data)[i];
+            else if constexpr (L == Layout::bf16)
+                a = sf::u2f(unsigned(static_cast<const std::uint16_t *>(data)[i]) << 16U);
             else {
                 auto p = static_cast<const Byte *>(data);
                 Byte code, scale;
@@ -329,7 +392,7 @@ inline Vec project(Row matrix, Row x, unsigned rows, float clamp = -1) {
 }
 template <Layout L>
 void expert(std::span<const Byte> bytes, Row x, unsigned hidden, float clamp, Buffer<> &out) {
-    static_assert(L != Layout::dense);
+    static_assert(L == Layout::planar || L == Layout::b17);
     if (!hidden || x.empty() || x.size() % 32 || hidden % 32 || bytes.size() != x.size() / 32 * hidden * 34)
         throw std::invalid_argument("expert shape");
     Buffer<Byte> w(bytes);
@@ -385,7 +448,8 @@ static __global__ void route(float *logits, const float *bias, unsigned n, unsig
 template <class Fetch>
 Vec mixture(Row logits, Row bias, unsigned k, float scale, Row z, unsigned hidden, float clamp, Layout layout,
             Fetch fetch) {
-    if (!k || k > logits.size() || bias.size() != logits.size() || layout == Layout::dense)
+    if (!k || k > logits.size() || bias.size() != logits.size() ||
+        (layout != Layout::planar && layout != Layout::b17))
         throw std::invalid_argument("routing");
     Buffer<> l(logits), b(bias), w(k);
     Buffer<unsigned> ids(k);
