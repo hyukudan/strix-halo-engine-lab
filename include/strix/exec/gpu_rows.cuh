@@ -1,5 +1,6 @@
 #pragma once
 #ifdef __HIPCC__
+#include "strix/moe/b17_decode.cuh"
 #include <hip/hip_runtime.h>
 #define STRIX_ROWS_API(x) hip##x
 #else
@@ -222,6 +223,46 @@ struct Cache {
     }
 };
 
+// Tree reduction keeps the RMS sum independent of serial row length.
+static __device__ float row_sum(float local, float *work) {
+    unsigned t = threadIdx.x;
+    work[t] = local;
+    for (unsigned stride = 128; stride; stride /= 2) {
+        __syncthreads();
+        if (t < stride)
+            work[t] += work[t + stride];
+    }
+    __syncthreads();
+    float result = work[0];
+    __syncthreads();
+    return result;
+}
+static __global__ void normalize(float *x, const float *gain, const float *bias, unsigned n, float eps) {
+    __shared__ float work[256];
+    float mean = 0, ss = 0;
+    if (bias) {
+        for (unsigned j = threadIdx.x; j < n; j += 256)
+            mean += x[j];
+        mean = row_sum(mean, work) / n;
+    }
+    for (unsigned j = threadIdx.x; j < n; j += 256) {
+        float a = x[j] - mean;
+        ss += a * a;
+    }
+    float rms = sqrtf(row_sum(ss, work) / n + eps);
+    for (unsigned j = threadIdx.x; j < n; j += 256)
+        x[j] = (x[j] - mean) * gain[j] / rms + (bias ? bias[j] : 0.f);
+}
+inline Vec norm(Row x, Row gain, Row bias, float eps) {
+    if (x.size() != gain.size() || (!bias.empty() && bias.size() != x.size()) || !(eps > 0))
+        throw std::invalid_argument("normalization");
+    Buffer<> row(x), g(gain), b(bias.empty() ? 1 : bias.size());
+    if (!bias.empty())
+        b.put(bias);
+    normalize<<<1, 256>>>(row.p, g.p, bias.empty() ? nullptr : b.p, x.size(), eps);
+    return row.get();
+}
+
 enum class Layout { dense, planar, b17 };
 // Rowwise FP32 accumulation for streamed weights. Both formats occupy
 // 17 bytes per group, with different nibble pairing and scale placement.
@@ -229,35 +270,45 @@ template <Layout L>
 __global__ void matvec(const void *data, const float *x, float *y, unsigned k, unsigned rows, float clamp) {
     unsigned r = blockIdx.x, t = threadIdx.x;
     float sum = 0;
-    for (unsigned j = t; j < k; j += 256) {
-        size_t i = size_t(r) * k + j;
-        float a;
-        if constexpr (L == Layout::dense)
-            a = static_cast<const float *>(data)[i];
-        else {
-            auto p = static_cast<const Byte *>(data);
-            Byte code, scale;
-            if constexpr (L == Layout::b17) {
-                p += 17 * (i / 32);
-                scale = p[0];
-                code = p[1 + i % 16] >> ((i % 32 >= 16) * 4);
-            } else {
-                scale = p[size_t(rows) * k / 2 + i / 32];
-                code = p[i / 2] >> ((i % 2) * 4);
+#ifdef __HIPCC__
+    if constexpr (L == Layout::b17) {
+        for (unsigned j = t * 4; j < k; j += 1024) {
+            size_t i = size_t(r) * k + j;
+            auto p = static_cast<const Byte *>(data) + 17 * (i / 32);
+            unsigned packed;
+            __builtin_memcpy(&packed, p + 1 + i % 16, 4);
+            unsigned codes = moe_core::b17_e2m1_bytes(packed >> ((i % 32 >= 16) * 4));
+            float scale = sf::e8m0(p[0]);
+            for (unsigned b = 0; b < 4; b++) {
+                auto a = static_cast<signed char>(codes >> (8 * b));
+                sum += x[j + b] * (0.5f * a * scale);
             }
-            a = sf::e2m1(code & 15) * sf::e8m0(scale);
         }
-        sum += x[j] * a;
-    }
+    } else
+#endif
+        for (unsigned j = t; j < k; j += 256) {
+            size_t i = size_t(r) * k + j;
+            float a;
+            if constexpr (L == Layout::dense)
+                a = static_cast<const float *>(data)[i];
+            else {
+                auto p = static_cast<const Byte *>(data);
+                Byte code, scale;
+                if constexpr (L == Layout::b17) {
+                    p += 17 * (i / 32);
+                    scale = p[0];
+                    code = p[1 + i % 16] >> ((i % 32 >= 16) * 4);
+                } else {
+                    scale = p[size_t(rows) * k / 2 + i / 32];
+                    code = p[i / 2] >> ((i % 2) * 4);
+                }
+                a = sf::e2m1(code & 15) * sf::e8m0(scale);
+            }
+            sum += x[j] * a;
+        }
     __shared__ float part[256];
-    part[t] = sum;
-    for (unsigned stride = 128; stride; stride /= 2) {
-        __syncthreads();
-        if (t < stride)
-            part[t] += part[t + stride];
-    }
+    float v = row_sum(sum, part);
     if (!t) {
-        float v = part[0];
         if (clamp >= 0) {
             v = fmaxf(v, 0.f);
             if (clamp > 0)
