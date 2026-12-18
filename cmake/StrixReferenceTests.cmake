@@ -138,8 +138,9 @@ if(STRIX_NEMOCHONK_GPU)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/nemochonk_tiers.py" $<TARGET_FILE:nemochonk_gpu>
             $<$<BOOL:${STRIX_NEMOCHONK_HIP}>:--ep2>)
         set_tests_properties(nemochonk_tierstream_test PROPERTIES ENVIRONMENT "DG_HOTPIN=1" RUN_SERIAL TRUE)
-        add_test(NAME nemochonk_uma_plan_test COMMAND nemochonk_gpu uma)
         if(STRIX_NEMOCHONK_HIP)
+            # Host planning of the unified-memory recipe, which only the HIP build binds.
+            add_test(NAME nemochonk_uma_plan_test COMMAND nemochonk_gpu uma)
             foreach(check graphs pair)
                 add_test(NAME nemochonk_${check}_test COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/nemochonk_tiers.py" $<TARGET_FILE:nemochonk_gpu> --${check})
