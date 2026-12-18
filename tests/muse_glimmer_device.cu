@@ -4,10 +4,13 @@
 #include "strix/exec/dense_step_device.hpp"
 #include "strix/exec/gqa_step_device.hpp"
 #include "strix/weight/formats/packed_four_device.hpp"
+#include <cmath>
+#include <string_view>
 #include <cstdio>
 #include <stdexcept>
 
 #if defined(__HIPCC__)
+#include "strix/weight/formats/fractional_wmma.hpp"
 #define GPU(name) hip##name
 #else
 #define GPU(name) cuda##name
@@ -83,7 +86,11 @@ int main() try {
         reinterpret_cast<uint4*>(codes),blocks,nullptr,.5F,x,y+3*n*tokens,k,1);
     namespace op=strix::exec::dense_step;
     op::store_heads<<<dim3(2,tokens),64,0,stream>>>(query,key,value,cache,pos,20,1,1,500000,false);
+#if defined(__HIPCC__)
+    op::causal_gate<4><<<dim3(1,tokens/4),32,0,stream>>>(query,gate,cache,pos,20,4,1,1);
+#else
     op::causal_gate<<<dim3(1,tokens),32,0,stream>>>(query,gate,cache,pos,20,4,1,1);
+#endif
     op::capped_argmax<<<tokens,256,0,stream>>>(query,128,.19611614F,20,winner);
 #ifdef STRIX_PACKED_ROWS_SM120
     strix::cuda::core::nvfp4::sm120::packed_rows<<<dim3(1,2),128,0,stream>>>(a,sa,b,sb,mma,64,tokens,.25F);
@@ -121,6 +128,43 @@ int main() try {
             if (mma[64*r+i]!=expected) throw std::runtime_error("native FP4 projection mismatch");
         }
     for (void* p : std::initializer_list<void*>{a,sa,b,sb,mma}) check(GPU(Free)(p));
+#endif
+#if defined(__HIPCC__)
+    int device;
+    hipDeviceProp_t prop{};
+    check(hipGetDevice(&device));
+    check(hipGetDeviceProperties(&prop,device));
+    if (std::string_view(prop.gcnArchName).starts_with("gfx1151")) {
+        // Compare both part layouts on exactly representable operands,
+        // including a partial row tile and an unrounded TP output.
+        constexpr unsigned cols=16, width=512, rows=13;
+        auto* packed=buffer<float>(rows*width);
+        auto* rounded=buffer<float>(rows*cols+1);
+        rounded[rows*cols]=123.F;
+        for (unsigned j=0; j<cols*width/8; ++j) codes[j]=j*1664525U+1013904223U;
+        for (unsigned j=0; j<rows*width; ++j) x[j]=float(int(j%17)-8)*.125F;
+        for (unsigned parts : {1U,2U}) {
+            strix::weight::packed_four_tile<false,1><<<dim3(cols/4,rows),128,0,stream>>>(
+                reinterpret_cast<uint4*>(codes),scales,offsets,1,x,y,width,parts,false);
+            strix::weight::fractional_fragments<<<rows*width/256,16,0,stream>>>(x,packed);
+            strix::weight::fractional_wmma<<<1,256,0,stream>>>(
+                codes,scales,offsets,packed,y+rows*cols,width,rows,parts,false);
+            strix::weight::fractional_wmma<<<1,256,0,stream>>>(
+                codes,scales,offsets,packed,rounded,width,rows,parts,true);
+            check(hipStreamSynchronize(stream));
+            if (rounded[rows*cols]!=123.F) throw std::runtime_error("fractional WMMA row tail");
+            for (unsigned j=0; j<rows*cols; ++j) {
+                // A tiny FP32 difference can cross a BF16 midpoint. Bound
+                // the raw dot error and check the epilogue independently.
+                float raw=y[j+rows*cols];
+                if (!(std::abs(y[j]-raw)<=0x1p-14F) ||
+                    rounded[j]!=strix::weight::scalar_float::bf16_round(raw))
+                    throw std::runtime_error("fractional WMMA mismatch");
+            }
+        }
+        check(hipFree(rounded));
+        check(hipFree(packed));
+    }
 #endif
     check(GPU(GraphExecDestroy)(exec));
     check(GPU(GraphDestroy)(graph));

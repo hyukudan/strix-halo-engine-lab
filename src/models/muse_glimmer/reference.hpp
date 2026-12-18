@@ -7,6 +7,7 @@
 #include <array>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <algorithm>
 #include <vector>
 #include "strix/dist/transport.hpp"
@@ -37,6 +38,17 @@ inline spec::ExactDistribution head_law(std::span<const float> scores,std::span<
 // Without a measured table use relative weight passes for the packed
 // projections. The five assistant layers always process the full block.
 using WindowPrices=std::array<double,17>;
+inline WindowPrices read_window_prices(const std::filesystem::path& path) {
+    std::ifstream in(path);
+    WindowPrices prices{};
+    for (unsigned r=1;r<=16;++r)
+        if (!(in>>prices[r]) || !(prices[r]>0 && std::isfinite(prices[r])))
+            throw std::invalid_argument("--window-ms expects 16 positive complete round times");
+    std::string extra;
+    if (in>>extra) throw std::invalid_argument("extra --window-ms entries");
+    return prices;
+}
+
 inline WindowPrices packed_prices() {
     WindowPrices prices{};
     for (unsigned r=1;r<=16;++r)

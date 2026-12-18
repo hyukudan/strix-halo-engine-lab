@@ -60,35 +60,56 @@ __global__ void store_heads(float* q, const float* k, const float* v, __half* ca
 // One wave per query head, online softmax without a context-sized score buffer.
 // Capacity includes the entire uncommitted block so advancing start by just
 // the accepted prefix is sufficient to roll back, even across ring wrap.
+// Keep each query's original online reduction order. A wave loads
+// one K,V pair for all Queries, masking each sliding window separately.
+template<unsigned Queries=1>
 __global__ void causal_gate(float* q, const float* gate, const __half* cache,
                             const unsigned* start, unsigned capacity, unsigned window,
                             unsigned heads, unsigned kv, unsigned noncausal=0) {
-    unsigned h=blockIdx.x, t=threadIdx.x, pos=*start+blockIdx.y;
-    unsigned i=(blockIdx.y*heads+h)*128+t;
+    unsigned h=blockIdx.x, t=threadIdx.x, pos=*start+blockIdx.y*Queries;
+    unsigned i=(blockIdx.y*Queries*heads+h)*128+t;
     unsigned first=window && pos>=window ? pos+1-window : 0;
-    float a[4], acc[4]{}, peak=-1e30F, denom=0;
+    float a[Queries][4], acc[Queries][4]{}, peak[Queries], denom[Queries]{};
 #pragma unroll
-    for (int d=0; d<4; ++d) a[d]=q[i+32*d];
-    unsigned last=noncausal ? *start+noncausal-1 : pos;
+    for (unsigned r=0; r<Queries; ++r) {
+        peak[r]=-1e30F;
+#pragma unroll
+        for (int d=0; d<4; ++d) a[r][d]=q[i+r*heads*128+32*d];
+    }
+    unsigned last=noncausal ? *start+noncausal-1 : pos+Queries-1;
     for (unsigned p=first; p<=last; ++p) {
         unsigned j=((p%capacity)*kv+h/(heads/kv))*256+t;
-        float dot=0;
+        float key[4],value[4];
 #pragma unroll
-        for (int d=0; d<4; ++d) dot+=a[d]*__half2float(cache[j+32*d]);
-        for (unsigned d=16; d; d/=2) dot+=shuffle(dot,d);
-        float score=dot*0.08838834764831844F;
-        float next=fmaxf(peak,score);
-        float old=expf(peak-next), add=expf(score-next);
-        denom=denom*old+add;
+        for (int d=0; d<4; ++d) {
+            key[d]=__half2float(cache[j+32*d]);
+            value[d]=__half2float(cache[j+128+32*d]);
+        }
 #pragma unroll
-        for (int d=0; d<4; ++d)
-            acc[d]=acc[d]*old+add*__half2float(cache[j+128+32*d]);
-        peak=next;
+        for (unsigned r=0; r<Queries; ++r) {
+            if constexpr (Queries>1)
+                if ((!noncausal && p>pos+r) || (window && p+window<=pos+r)) continue;
+            float dot=0;
+#pragma unroll
+            for (int d=0; d<4; ++d) dot+=a[r][d]*key[d];
+            for (unsigned d=16; d; d/=2) dot+=shuffle(dot,d);
+            float score=dot*0.08838834764831844F;
+            float next=fmaxf(peak[r],score);
+            float old=expf(peak[r]-next), add=expf(score-next);
+            denom[r]=denom[r]*old+add;
+#pragma unroll
+            for (int d=0; d<4; ++d)
+                acc[r][d]=acc[r][d]*old+add*value[d];
+            peak[r]=next;
+        }
     }
 #pragma unroll
-    for (int d=0; d<4; ++d) {
-        unsigned col=i+32*d;
-        q[col]=weight::scalar_float::bf16_round(acc[d]/denom/(gate ? 1.F+expf(-gate[col]) : 1.F));
+    for (unsigned r=0; r<Queries; ++r) {
+#pragma unroll
+        for (int d=0; d<4; ++d) {
+            unsigned col=i+r*heads*128+32*d;
+            q[col]=weight::scalar_float::bf16_round(acc[r][d]/denom[r]/(gate ? 1.F+expf(-gate[col]) : 1.F));
+        }
     }
 }
 } // namespace strix::exec::dense_step

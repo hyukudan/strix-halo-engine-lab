@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <vector>
 #if defined(__HIPCC__)
+#include "strix/weight/formats/fractional_wmma.hpp"
 #define GPU(name) hip##name
 #else
 #define GPU(name) cuda##name
@@ -29,7 +30,7 @@ T* upload(const std::vector<T>& data) {
 
 // Logical bytes count a matrix once per launch, even when a smaller
 // physical tile reads it several times. Use different inputs for every row.
-template<bool Nv, unsigned Rows, bool Native=false>
+template<bool Nv, unsigned Rows, bool Native=false, bool Wmma=false>
 void run() {
     constexpr unsigned k=6656, n=65536, groups=n*k/256;
     int device=0;
@@ -63,11 +64,20 @@ void run() {
     auto a=upload(packed);
     auto blocks=upload(std::vector<unsigned>(k*Rows/64,0x38383838U));
     auto y=upload(std::vector<float>(n*Rows));
+    float* fragments=Wmma ? upload(input) : nullptr;
     auto launch=[&] {
 #ifdef BENCH_NATIVE_FP4
         if constexpr (Native) {
             strix::cuda::core::nvfp4::sm120::packed_rows<<<dim3(n/64,(Rows+7)/8),128>>>(
                 codes,static_cast<unsigned*>(scales),a,blocks,y,k,Rows,1.F);
+            return;
+        }
+#endif
+#if defined(__HIPCC__)
+        if constexpr (Wmma) {
+            strix::weight::fractional_fragments<<<Rows*k/256,16>>>(x,fragments);
+            strix::weight::fractional_wmma<<<dim3(n/16,(Rows+15)/16),256>>>(
+                codes,static_cast<const __half*>(scales),offsets,fragments,y,k,Rows,1,true);
             return;
         }
 #endif
@@ -104,11 +114,21 @@ void run() {
     }
     check(GPU(EventDestroy)(begin));
     check(GPU(EventDestroy)(end));
-    for (void* p:std::initializer_list<void*>{codes,scales,offsets,x,y,a,blocks}) if (p) check(GPU(Free)(p));
+    for (void* p:std::initializer_list<void*>{codes,scales,offsets,x,y,a,blocks,fragments}) if (p) check(GPU(Free)(p));
 }
 
 int main(int argc,char** argv) try {
     if (argc==1) run<false,1>();
+#if defined(__HIPCC__)
+    else if (argc==2 && std::string_view(argv[1])=="--wmma") {
+        run<false,1>();
+        run<false,4,false,true>();
+        run<false,8,false,true>();
+        run<false,16,false,true>();
+        run<false,64,false,true>();
+        run<false,256,false,true>();
+    }
+#endif
     else if (argc==2 && std::string_view(argv[1])=="--matrix") {
         run<false,1>();
         run<false,16>();

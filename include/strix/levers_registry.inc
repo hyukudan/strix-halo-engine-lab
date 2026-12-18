@@ -547,6 +547,7 @@
 {"STRIX_F16_Q8A8_WPACK", "flag", "on", "unclassified", "docs/engine/shared-cores.es.md"},
 {"STRIX_FINAL_STATE_DIGEST", "flag", "off", "unclassified", "docs/engine/decode/sampled-decoding.md"},
 {"STRIX_FMOE_TIMES", "text", "site", "unclassified", ""},
+{"STRIX_FRACTIONAL_WMMA", "flag", "off", "unclassified", ""},
 {"STRIX_G4_A8_FFN_PLE_FUSE", "text", "site", "profile", "docs/measured-gains.es.md"},
 {"STRIX_G4_A8_HALF", "text", "site", "unclassified", ""},
 {"STRIX_G4_A8_PIPE", "text", "site", "unclassified", ""},

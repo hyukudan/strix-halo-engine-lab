@@ -84,7 +84,7 @@ int main(int argc, char** argv) try {
     bool check = false, plain = false;
     unsigned slots = 1, rank = 0;
     bool ranked = false, device_target = false, adaptive = false, wide = false;
-    auto prices=packed_prices();
+    WindowPrices prices{};
     std::string address, tier = "exact";
     auto number = [](std::string_view text, unsigned limit) {
         unsigned n = 0;
@@ -104,12 +104,7 @@ int main(int argc, char** argv) try {
         const std::string value = argv[i];
         if (arg=="--model") model = value;
         else if (arg=="--window-ms") {
-            std::ifstream in(value);
-            for (unsigned r=1;r<=16;++r)
-                if (!(in>>prices[r]) || !(prices[r]>0 && std::isfinite(prices[r])))
-                    throw std::invalid_argument("--window-ms expects 16 positive complete round times");
-            std::string extra;
-            if (in>>extra) throw std::invalid_argument("extra --window-ms entries");
+            prices=read_window_prices(value);
             adaptive=true;
         }
         else if (arg=="--drafter") draft = value;
@@ -152,7 +147,7 @@ int main(int argc, char** argv) try {
             peer = rank ? dist::tcp_connect(address.substr(0,colon),port,timeout) : dist::tcp_listen(port,timeout);
         }
         if (rank) {
-            auto follower = reference_engine(model,{},peer.get(),rank,device_target,direct);
+            auto follower = reference_engine(model,{},peer.get(),rank,device_target,direct,false,wide);
             run_peer(*follower);
             return 0;
         }

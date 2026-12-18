@@ -1,4 +1,6 @@
 #if defined(__HIPCC__)
+#include "strix/weight/formats/fractional_wmma.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/dist/mapped_reduction_hip.hpp"
 #endif
 #ifdef STRIX_PACKED_ROWS_SM120
@@ -304,6 +306,7 @@ class Engine final : public serve::GenerationEngine, public df::Target {
     df::Config draft_config_;
     std::map<std::string,float> draft_scales_;
     bool device_target_ = false, direct_ = false, adaptive_ = false, wide_ = false;
+    bool wmma_ = false;
     WindowPrices prices_{};
 #if defined(__HIPCC__)
     std::unique_ptr<dist::MappedReduction> mapped_;
@@ -380,8 +383,20 @@ class Engine final : public serve::GenerationEngine, public df::Target {
                 if (full) launch.template operator()<true,4>(0,full);
                 if (count>full) launch.template operator()<true,1>(full,count-full);
             } else {
-                if (full) launch.template operator()<false,4>(0,full);
-                if (count>full) launch.template operator()<false,1>(full,count-full);
+#if defined(__HIPCC__)
+                const unsigned parts=split && !peer_ ? 2 : 1;
+                if (wmma_ && count>=4 && n%64==0 && width%(256*parts)==0) {
+                    weight::fractional_fragments<<<count*width/256,16,0,stream>>>(src,input_.data());
+                    weight::fractional_wmma<<<dim3(n/16,(count+15)/16),256,0,stream>>>(
+                        reinterpret_cast<const unsigned*>(codes),reinterpret_cast<const __half*>(scale),
+                        reinterpret_cast<const __half*>(matrix.tensor(name+".weight_offset").data()),
+                        input_.data(),partial,width,count,parts,!distributed);
+                } else
+#endif
+                {
+                    if (full) launch.template operator()<false,4>(0,full);
+                    if (count>full) launch.template operator()<false,1>(full,count-full);
+                }
             }
 #if defined(__HIPCC__)
             if (distributed) {
@@ -528,6 +543,12 @@ class Engine final : public serve::GenerationEngine, public df::Target {
                 unsigned capacity=layer.window ? layer.window+scratch : w.capacity;
                 op::store_heads<<<dim3(heads+kv,rows),64,0,stream>>>(w.q.data(),w.k.data(),w.v.data(),
                     cache,w.command.data(),capacity,heads,kv,layer.theta,!nv && !layer.window);
+#if defined(__HIPCC__)
+                if (wide_ && rows>=16 && rows%4==0)
+                    op::causal_gate<4><<<dim3(heads,rows/4),32,0,stream>>>(w.q.data(),w.gate.data(),
+                        cache,w.command.data(),capacity,layer.window,heads,kv);
+                else
+#endif
                 op::causal_gate<<<dim3(heads,rows),32,0,stream>>>(w.q.data(),w.gate.data(),
                     cache,w.command.data(),capacity,layer.window,heads,kv);
                 cache+=capacity*512;
@@ -662,9 +683,30 @@ public:
           owner_(std::make_shared<Resident>(target_checkpoint(target,plan_),peer ? std::optional<unsigned>{rank} : std::nullopt)), model_(*owner_) {
         device_target_=device_target;
         adaptive_=adaptive;
-        prices_=prices;
+        prices_=prices[1]>0 ? prices : packed_prices();
         wide_=wide;
+#if defined(__HIPCC__)
+        if (device_target && !plan_.nvfp4 && envcfg::flag("STRIX_FRACTIONAL_WMMA",false,EnvFlagMatch::exact) &&
+            !envcfg::flag("STRIX_PREFILL_EXACT_FP16",false)) {
+            int device;
+            hipDeviceProp_t prop{};
+            wmma_=hipGetDevice(&device)==hipSuccess && hipGetDeviceProperties(&prop,device)==hipSuccess &&
+                std::string_view(prop.gcnArchName).starts_with("gfx1151");
+        }
+#endif
         direct_=direct!=nullptr;
+#if defined(__HIPCC__) && defined(__linux__)
+        // Keep measured rounds local to the deployment. Explicit --window-ms
+        // takes precedence, and other transports retain the fallback.
+        if (wmma_ && adaptive_ && !prices[1] && (!peer_ || direct_)) {
+            std::error_code ec;
+            auto exe=std::filesystem::read_symlink("/proc/self/exe",ec);
+            if (!ec) {
+                auto path=exe.parent_path()/(peer_ ? "muse-gfx1151-wmma-usb4gpu.ms" : "muse-gfx1151-wmma.ms");
+                if (std::filesystem::exists(path)) prices_=read_window_prices(path);
+            }
+        }
+#endif
         if (peer_) {
 #if defined(__HIPCC__)
             if (device_target_) mapped_=std::make_unique<dist::MappedReduction>(*peer_,rank_,scratch*hidden,direct);
@@ -713,6 +755,7 @@ public:
         adaptive_=first.adaptive_;
         prices_=first.prices_;
         wide_=first.wide_;
+        wmma_=first.wmma_;
         packed_draft_=first.packed_draft_;
         draft_config_=first.draft_config_;
         draft_scales_=first.draft_scales_;
@@ -813,6 +856,10 @@ public:
         stats.prefill_ms = std::chrono::duration<double,std::milli>(decode-begin).count();
         auto stop = [&](unsigned t) { return std::ranges::find(job.stop_tokens,t)!=job.stop_tokens.end(); };
         Tokens emit{pending};
+        // Greedy confidence is a softmax forecast, not an observed hit
+        // rate. Allow exploration until it costs one extra full round.
+        double draft_debt=0;
+        const bool explore=wmma_ && !sampled && planned;
         while (stats.generated_tokens<job.max_tokens) {
             stats.generated_tokens += emit.size();
             if (job.on_tokens && !job.on_tokens(emit)) { stats.finish="cancelled"; break; }
@@ -833,12 +880,20 @@ public:
             // beat the no-proposal round at the supplied prices.
             const auto upper=planned ? spec::best_window_rate<double>(
                 std::span(prices).subspan(1,limit),0,limit-1,0,0.,[](unsigned) { return 1.; }) : 0U;
-            if (upper) {
+            if (upper && (!explore || draft_debt<prices[block])) {
                 PackedSelector selector;
                 resident_forward(inputs,pos,true,&selector);
                 selector.forecast(std::span(forecasts).first(limit-1),policy);
                 neural=spec::calibrated_window_rate(calibration,temperature,
                     std::span(forecasts).first(limit-1),std::span(prices).subspan(1,limit));
+                if (explore && !neural) {
+                    // Once the selector has run, try the best nonempty
+                    // window. Its accepted prefix trains the next forecast.
+                    neural=spec::best_window_rate<double>(std::span(prices).subspan(1,limit),
+                        1,limit-1,0,0.,[&](unsigned j) {
+                            return calibration.predict(temperature,j,forecasts[j]);
+                        });
+                }
                 if (neural) {
                     chain=selector.propose(pos+1,neural,policy,choose);
                     spec::WindowExpectation<double> expectation;
@@ -869,6 +924,7 @@ public:
             const auto kept = (propose || sampled) ? static_cast<unsigned>(predictions.size()) : static_cast<unsigned>(spec::greedy_verified_rows(
                 std::span<const unsigned>(inputs).subspan(1),predictions,remaining,job.stop_tokens));
             if (neural) {
+                if (explore) draft_debt+=prices[rows]-kept*prices[1];
                 const auto reached=std::min(neural,kept-unsigned(stop(predictions[kept-1])));
                 calibration.observe(temperature,std::span(forecasts).first(reached),std::min(reached,kept-1));
             }
@@ -882,6 +938,7 @@ public:
             emit.assign(predictions.begin(),predictions.begin()+kept);
         }
         stats.decode_ms = std::chrono::duration<double,std::milli>(Clock::now()-decode).count();
+        if (wmma_) stats.engine_extra.emplace_back("fractional_wmma_v1","1");
         if (planned) stats.engine_extra.emplace_back("suffix_proposed",std::to_string(suffix_rows));
         stats.engine_extra.emplace_back(device_target_?"target_graph_launches":"projection_graph_launches",std::to_string(graph_launches_));
         return stats;
