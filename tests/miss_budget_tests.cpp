@@ -3,6 +3,12 @@
 
 using strix::tier::deferred_reserve;
 using strix::tier::guard_drafts;
+using strix::tier::borrow_base_rows;
+static_assert(borrow_base_rows(1, false, 703283200, 703283200));
+static_assert(!borrow_base_rows(2, false, 100, 100));
+static_assert(!borrow_base_rows(1, true, 100, 100));
+static_assert(!borrow_base_rows(1, false, 50, 100));
+static_assert(!borrow_base_rows(1, false, 0, 0));
 static_assert(deferred_reserve(true, true, 4071, 3072, 11776) == 11776);
 static_assert(deferred_reserve(false, true, 4071, 3072, 11776) == 7143);
 static_assert(deferred_reserve(false, false, 0, 3072, 11776) == 11776);
