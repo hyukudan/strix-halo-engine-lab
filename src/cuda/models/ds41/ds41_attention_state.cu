@@ -1,5 +1,6 @@
 // Per-layer state and the layer-level sequence of the deepseek41 CUDA attention (see cuda_ds41_attention.hpp).
 #include "strix/cuda/ds41_attention.hpp"
+#include "strix/cuda/ds41_fast_attention.hpp"
 
 #include <algorithm>
 #include <stdexcept>
@@ -210,6 +211,11 @@ void AttentionState::enqueue_layer(std::uint32_t layer, const LayerWeights& w, c
         v.idx_cache = c.idx_cache;
         enqueue_compress(v, stream);
     }
+    const auto end = static_cast<std::uint32_t>(io.pos_bound + 1U);
+    if (io.k8 && index_ratio && needs_scores(end / index_ratio) && end >= index_ratio) {
+        const auto& sc = I.caches[static_cast<std::size_t>(r.kv_source)];
+        enqueue_fast_index_keys({sc.idx_cache, end / index_ratio, io.k8, io.kscale}, stream);
+    }
     const std::uint32_t W = std::min(o.window_rows, o.max_rows);
     for (std::uint32_t w0 = 0; w0 < io.rows; w0 += W) {
         const std::uint32_t n = std::min(W, io.rows - w0);
@@ -228,7 +234,13 @@ void AttentionState::enqueue_layer(std::uint32_t layer, const LayerWeights& w, c
             iv.idx_cache = sc.idx_cache;
             iv.scores = I.scores;
             iv.qprep = I.qprep;
-            if (needs_scores(max_count)) enqueue_index_scores(iv, stream);
+            if (needs_scores(max_count)) {
+                if (io.k8 && max_count) {
+                    static_assert(kFastIdxPrepBytes <= kIdxPrepBytes);
+                    enqueue_fast_index_scores({n, index_ratio, max_count, iv.q, iv.w, rope, iv.pos,
+                                               io.k8, io.kscale, I.scores, I.qprep}, stream);
+                } else enqueue_index_scores(iv, stream);
+            }
             SelectView sv{};
             sv.rows = n;
             sv.ratio = index_ratio;
@@ -248,7 +260,7 @@ void AttentionState::enqueue_layer(std::uint32_t layer, const LayerWeights& w, c
             if (sv.pool != Pool::plain && candidates_ == nullptr) throw std::logic_error("ds41 cuda attention: no candidate pool");
             enqueue_select(sv, stream);
         }
-        if (!attend) continue;
+        if (!attend || io.win16) continue;
         AttentionView av{};
         av.rows = n;
         av.capacity = ring_capacity_;
@@ -268,6 +280,36 @@ void AttentionState::enqueue_layer(std::uint32_t layer, const LayerWeights& w, c
         av.o = io.o + std::size_t{w0} * kHeads * kHeadDim;
         av.heads = kHeads;
         enqueue_attention(av, stream);
+    }
+    if (attend && io.win16) {
+        // All selections are complete. Convert the tile and its sliding-window history once.
+        FastKvView kv{};
+        kv.ring = c.ring;
+        kv.capacity = ring_capacity_;
+        kv.first = end - io.rows > kWindow - 1U ? end - io.rows - (kWindow - 1U) : 0U;
+        kv.count = end - kv.first;
+        kv.win16 = io.win16;
+        FastAttentionView fv{};
+        fv.rows = io.rows;
+        fv.q = io.q;
+        fv.sink = w.sinks;
+        fv.rope = rope;
+        fv.pos = io.pos;
+        fv.win16 = io.win16;
+        fv.win_first = kv.first;
+        fv.o = io.o;
+        if (r.ratio) {
+            const auto source = static_cast<std::size_t>(r.kv_source);
+            kv.kv_cache = I.caches[source].kv_cache;
+            kv.kv_count = end / I.plan[source].ratio;
+            kv.kv16 = io.kv16;
+            fv.kv16 = io.kv16;
+            const auto& ic = I.caches[static_cast<std::size_t>(r.index_source)];
+            fv.idx = ic.idx + std::size_t{io.row_offset} * kTopK;
+            fv.idx_count = ic.idx_count + io.row_offset;
+        }
+        enqueue_fast_kv(kv, stream);
+        enqueue_fast_attention(fv, stream);
     }
 }
 

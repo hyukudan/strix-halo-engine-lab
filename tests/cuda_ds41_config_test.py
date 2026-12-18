@@ -426,8 +426,22 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
     assert call(['--profile', 'fast', '--baseline']) == old  # --baseline still restores the reference forms
     assert lv(['--evict', 'lru'])['evict_auto'] == dict(lv()['evict_auto'], value='lru', status='explicit-cli', effective='lru')
     assert lv(['--controller-prior', 'none'])['controller']['effective'] == 'custom'
-    for bad in (['--profile', 'turbo'], ['--profile']):
-        assert 'profile' in call(bad, ok=False).stderr
+    turbo = ['--profile', 'turbo']
+    tr = call(turbo, profile=True)
+    assert tr['profile']['profile'] == 'turbo' and tr['profile']['levers'] == fr['levers']
+    assert tr['session_dir'].endswith('ds41-rtx-turbo-v1')
+    assert not tr['fast_attention'] and not tr['fast_index']
+    opts = ['--fast-attention', '--fast-index', '--fast-dense', '--prompt-tile-kernels', '--hc-pdl']
+    exp = call(turbo + opts, profile=True)
+    assert set(exp['profile']['unqualified']) == {'fast_attention', 'fast_index', 'fast_dense'}
+    for flag in opts:
+        key = flag[2:].replace('-', '_')
+        assert exp[key] and exp['profile']['levers'][key]['effective'] == 'on'
+    assert not call(turbo + opts + ['--baseline'])['fast_attention']
+    call(turbo + ['--fast-index'], ok=False)
+    call(['--profile', 'exact', '--fast-attention'], ok=False)
+    call(['--profile', 'exact', '--fast-dense'], ok=False)
+    assert 'profile' in call(['--profile'], ok=False).stderr
     call(extra={'STRIX_DS41_PROFILE': 'Fast'}, ok=False)
     assert call([*worker, '--profile', 'fast'], profile=True)['profile']['levers']['warmup_graphs']['effective'] == 'on'
     # --drafter auto|on|off: default auto, env, CLI over env, --baseline = on (in order), bad values refused

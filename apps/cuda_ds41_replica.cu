@@ -50,12 +50,14 @@
 // STRIX_DS41_RTX_BASELINE=1 applies baseline before all arguments. --print-config emits
 // resolved JSON and exits before CUDA, fixtures or model reads (dummy model paths allowed; --draft under caps
 // reads the model's GGUF header when it can).
-// --profile default|fast|quality (STRIX_DS41_PROFILE; strix/profiles/ds41_rtx.hpp): one switch for every lever. default (= no
+// --profile default|fast|quality|turbo (STRIX_DS41_PROFILE; strix/profiles/ds41_rtx.hpp): one switch for every lever. default (= no
 // --profile) is today's configuration; quality = default (no higher-precision expert pack on the RTX); fast = default +
 // the qualified fast-only levers (none yet: they are listed as pending and not used). Per-lever options stay as expert
 // overrides (CLI > environment > profile > builtin); --allow-pending (STRIX_DS41_PROFILE_ALLOW_PENDING=1) runs a pending
 // lever that is in this build, for benchmarks only (receipts "unqualified: <rows>"). The resolution is the "profile"
 // object of --print-config / the census effective_config and the run's first "profile" event.
+// Turbo inherits fast. --fast-attention [--fast-index] opts into unqualified routed prompt kernels.
+// --chat-ids emits generated tokens for offline comparison after timing. Treat logs as model output.
 //
 // Phases, in the given order, in one loaded process (each re-imports the state):
 //   exact0 / exact<K>   greedy steps from the imported state with prediction off / K predicted experts per layer:
@@ -476,6 +478,7 @@ int main(int argc, char** argv) {
     bool prompt_timing = false;  // --prompt-timing: the prompt_timing event (host wall clock) without --timing's device events
     bool prompt_op_timing = false;  // --prompt-op-timing: per-op device ms of the prompt tiles (diagnostic events)
     CudaPrefillOptions o;
+    o.fast_index = false;  // independent opt-in for the FP8 indexer
     // replica tracks dsrtxk_on / fuse_on / pdl_on explicitly so --dsrtxk-off / --fuse-off / --baseline clear cleanly.
     o.decode_fuse_hc = o.decode_fuse_shared = false;
     o.decode_router_v2 = o.decode_ob_one = o.decode_shared_fork = o.decode_attn_fork = false;
@@ -495,6 +498,7 @@ int main(int argc, char** argv) {
     strix::ds41::session::Config session_config;
     std::optional<std::uint64_t> prefix_ring_mb;
     std::string prefix_ring_dir;
+    bool chat_ids = false;  // opt-in token comparison outside the timed interval
     bool qual = false;  // --qual: qualification records (every window row's token + logits FNV, prompt windows, chat token
                         // vectors and end states, draft confidences as bits); off = today's lines byte for byte
     std::vector<std::string> req_env;  // --env NAME=VALUE (request variables, applied at the request's start)
@@ -514,6 +518,7 @@ int main(int argc, char** argv) {
         router_pf_explicit = hc_cluster = hc_pdl = false;
         o.engram_device_gate = o.engram_overlap = false;
         o.dense_onfly = strix::ds41::cuda::DenseOnfly::off;
+        o.fast_attention = o.fast_index = false;
         o.fast_dense = false;
         o.prompt_tile_kernels = false;
         q8_r1 = false;
@@ -573,6 +578,13 @@ int main(int argc, char** argv) {
                 usage(("bad value of " + a + ": " + v).c_str());
             }
         };
+        if (a == "--chat-ids") { chat_ids = true; continue; }
+        if (a == "--fast-attention") { o.fast_attention = true; continue; }
+        if (a == "--no-fast-attention") { o.fast_attention = false; continue; }
+        if (a == "--fast-index") { o.fast_index = true; continue; }
+        if (a == "--no-fast-index") { o.fast_index = false; continue; }
+        if (a == "--no-fast-dense") { o.fast_dense = false; continue; }
+        if (a == "--no-prompt-tile-kernels") { o.prompt_tile_kernels = false; continue; }
         bool known = true;  // two chains: one else-if chain this long nests too deeply for MSVC inside a lambda
         if (a == "--baseline") baseline();
         else if (a == "--print-config" || a == "--print-effective-config") print_config = true;
@@ -936,6 +948,17 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "profile %s: %s (benchmarks only)\n", rprof::name(prof.name), prof.qualification().c_str());
     }
     parse_args(launch_args);
+    const bool turbo = prof.name == rprof::Name::turbo;
+    if (o.fast_index && !o.fast_attention) usage("--fast-index requires --fast-attention");
+    if (o.fast_attention && !turbo) usage("--fast-attention requires --profile turbo (unqualified)");
+    if (o.fast_dense && !turbo && prof.name != rprof::Name::fast)
+        usage("--fast-dense requires --profile fast or turbo (unqualified)");
+    if (turbo) {
+        session_config.resolve_directory();
+        session_config.dir /= "ds41-rtx-turbo-v1";
+        if (o.fast_attention || o.fast_dense)
+            session_config.off("unqualified turbo arithmetic");
+    }
     const bool pairs = !routed_pack.empty();
     // the K2 / K1 trellis expert pack (launch-time only): --k2-experts, else STRIX_DS41_K2_EXPERTS / STRIX_DS41_K2_PACK
     std::filesystem::path k2_pack;
@@ -1282,6 +1305,11 @@ int main(int argc, char** argv) {
                 return warmup_graphs_auto ? (serve_dir.empty() ? "on (serve only)" : "on") : warmup_graphs.empty() ? "off" : "custom";
             if (lever == "engram_cache")
                 return o.engram_cache_mb == 512U ? "on" : o.engram_cache_mb == 0U ? "off" : std::to_string(o.engram_cache_mb);
+            if (lever == "fast_attention") return onoff(o.fast_attention);
+            if (lever == "fast_index") return onoff(o.fast_index);
+            if (lever == "fast_dense") return onoff(o.fast_dense);
+            if (lever == "prompt_tile_kernels") return onoff(o.prompt_tile_kernels);
+            if (lever == "hc_pdl") return onoff(hc_pdl);
             if (lever == "prompt_layer_major") return onoff(wide_prefill);
             return "";
         });
@@ -1398,6 +1426,8 @@ int main(int argc, char** argv) {
         field("decode_ob_expand", dsrtxk_on || o.decode_ob_expand);
         field("decode_moe_expand", dsrtxk_on || o.decode_moe_expand);
         str("dense_onfly", strix::ds41::cuda::dense_onfly_name(o.dense_onfly));
+        field("fast_attention", o.fast_attention);
+        field("fast_index", o.fast_index);
         field("fast_dense", o.fast_dense);
         field("prompt_tile_kernels", o.prompt_tile_kernels);
         field("moe_v1b3", dsrtxk_on || moe_v1b3);
@@ -4083,6 +4113,12 @@ int main(int argc, char** argv) {
             }
         // every arm's greedy vector as a hash (persist: arms run as separate requests are compared across requests)
         for (const auto& [key, v] : arms) {
+            if (chat_ids) {
+                std::ostringstream ids;
+                ids << "{\"event\":\"chat_ids\",\"key\":\"" << key << "\",\"tokens\":[";
+                for (std::size_t i = 0; i < v->size(); ++i) ids << (i ? "," : "") << (*v)[i];
+                emit(ids.str() + "]}");
+            }
             std::uint64_t h = 1469598103934665603ULL;
             for (const std::uint32_t t : *v)
                 for (int b = 0; b < 4; ++b) h = (h ^ ((t >> (8 * b)) & 0xffU)) * 1099511628211ULL;
@@ -4231,6 +4267,7 @@ int main(int argc, char** argv) {
                 sc::text(record,session_resources->hashes.full("/proc/self/exe",progress));
 #endif
                 part("exe");
+                if (turbo) sc::text(record, "ds41-rtx-turbo-v1");
                 // Include all unknown options; exclude only transport, fixtures and
                 // output destinations. The executable hash binds compiled defaults.
                 // Resolve the selected device through CUDA, independently of index/UUID spelling.
