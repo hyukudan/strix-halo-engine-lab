@@ -11,7 +11,9 @@ namespace strix::cuda::core {
 // logits and reductions in private shared memory. Never publish model state.
 template<class Score>
 __global__ void shadow_probe(tier::ShadowInputs v, const unsigned* misses, unsigned k,
-                             unsigned* predictions, Score score) {
+                             unsigned* predictions, Score score,
+                             const volatile std::uint8_t* tiers = nullptr,
+                             const unsigned* next_base = nullptr) {
     const unsigned r = blockIdx.x, t = threadIdx.x;
     const unsigned level = tier::ShadowProbePolicy::tier(*misses);
     unsigned* ids = predictions + r * k;
@@ -98,7 +100,8 @@ __global__ void shadow_probe(tier::ShadowInputs v, const unsigned* misses, unsig
             unsigned best = 0;
             for (unsigned e = 1; e < v.experts; ++e)
                 if (scores[e] > scores[best]) best = e;
-            ids[j] = best;
+            // Filter after ranking. A hot winner must not promote a lower-ranked cold guess.
+            ids[j] = tiers && tiers[*next_base + best] != 2 ? ~0U : best;
             scores[best] = -CUDART_INF_F;
         }
     }

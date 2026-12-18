@@ -221,7 +221,7 @@ struct OnflyPromptScope {
     std::fprintf(stderr, "  --weight-dirs LIST (; separated; empty disables) --drive-readers N (4) --weight-verify cached|always (cached)\n  Environment when absent: STRIX_WEIGHT_DIRS, STRIX_WEIGHT_VERIFY\n");
     std::fprintf(stderr, "  tiers: --vram-expert-gib G|auto (= --arena-gib) --ram-expert-gib G|auto (auto) --ram-inclusive-gib G|auto|0 (default 0, exclusive)\n"
                          "         --screened-lm-head|--no-screened-lm-head (off, greedy token-only windows of 1-8 rows)\n"
-                         "         --ooo-subset|--no-ooo-subset (native, default off) --layer-span-prefill|--no-layer-span-prefill (native file tier) --hybrid-proposer|--no-hybrid-proposer --controller-learn|--no-controller-learn --dspark-incremental-stop --no-suffix-truncate --file-tier|--no-file-tier (on; STRIX_DS41_FILE_TIER=0) --disk-prefetch|--no-disk-prefetch (native three-tier chat defaults to --predict K, 0 disables) --disk-landings N (32, 0 disables file lookahead) --winpf|--no-winpf --disk-staging N (native 32, otherwise 8) --disk-queue N (4; STRIX_DS41_DISK_QUEUE; 0 = library default, 1 = one read at a time)\n"
+                         "         --ooo-subset|--no-ooo-subset (native, default off) --layer-span-prefill|--no-layer-span-prefill (native file tier) --hybrid-proposer|--no-hybrid-proposer --controller-learn|--no-controller-learn --dspark-incremental-stop --no-suffix-truncate --file-tier|--no-file-tier (on; STRIX_DS41_FILE_TIER=0) --disk-prefetch|--no-disk-prefetch (native three-tier chat defaults to --predict K, 0 disables) --shadow-lookahead (file-only Shadow, requires --predict K and disk prefetch) --winpf-min-votes N (default 1) --disk-landings N (32, 0 disables file lookahead) --winpf|--no-winpf --disk-staging N (native 32, otherwise 8) --disk-queue N (4; STRIX_DS41_DISK_QUEUE; 0 = library default, 1 = one read at a time)\n"
                          "  whole-device budgets: --vram-total-gib N|none --ram-total-gib M|none (STRIX_DS41_VRAM_TOTAL_GIB / STRIX_DS41_RAM_TOTAL_GIB;\n"
                          "         default none = today) --vram-margin-gib G (1.5) --ram-margin-gib G (1) --budget-receipt --budget-sample-ms N (100; 0 = stages only)\n");
     std::exit(2);
@@ -397,6 +397,7 @@ int main(int argc, char** argv) {
     bool incremental_stop = false;
     bool suffix_truncate = true;
     bool staging_given = false, inclusive_given = false, overlap_given = false, gate_given = false;
+    bool shadow_lookahead = false;
     bool disk_prefetch = false, disk_explicit = false, prior_floor_explicit = false;
     std::uint32_t disk_landings = 32;
     bool winpf_on = false;
@@ -623,6 +624,7 @@ int main(int argc, char** argv) {
         else if (a == "--arena-headroom-gib") arena_headroom_gib = std::stod(next());
         else if (a == "--spares") spares = u32();
         else if (a == "--host-spares") host_spares = u32();
+        else if (a == "--shadow-lookahead") shadow_lookahead = true;
         else if (a == "--predict") predict = u32();
         else if (a == "--prefetch-layer") pf_layer = u32();
         else if (a == "--prefetch-token") pf_token = u32();
@@ -809,6 +811,7 @@ int main(int argc, char** argv) {
             o.engram_overlap = a == "--engram-overlap";
         }
         else if (a == "--winpf-prior") winpf_prior_file = next();
+        else if (a == "--winpf-min-votes") winpf_knobs.l1_min_votes = u32();
         else if (a == "--winpf-l1-cap") winpf_knobs.l1_cap = u32();
         else if (a == "--winpf-pmin") winpf_knobs.l1_pmin = std::stof(next());
         else if (a == "--winpf-prior-cap") winpf_knobs.prior_cap = u32();
@@ -1386,6 +1389,7 @@ int main(int argc, char** argv) {
         field("tier_disk_queue_adapt", disk_queue_adapt); field("tier_bank_keep", bank_keep);
         field("tier_clean_evict", clean_evict); field("tier_revert_unused", revert_unused);
         field("disk_landings", disk_landings); field("winpf", winpf_on);
+        field("shadow_lookahead", shadow_lookahead);
         field("disk_prefetch", disk_prefetch); field("disk_staging", disk_staging); if (disk_queue == strix::ds41::cuda::kDiskQueueAuto) str("disk_queue", "auto"); else field("disk_queue", disk_queue);
         str("vram_total_gib", caps.device_capped() ? gib_str(caps.vram_total_gib) : std::string("none"));
         str("ram_total_gib", caps.host_capped() ? gib_str(caps.ram_total_gib) : std::string("none"));
@@ -1437,6 +1441,7 @@ int main(int argc, char** argv) {
         field("engram_device_gate", o.engram_device_gate);
         field("decode_pdl", pdl_on || o.decode_pdl);
         str("winpf_prior", winpf_prior_file);
+        field("winpf_min_votes", winpf_knobs.l1_min_votes);
         field("winpf_l1_cap", winpf_knobs.l1_cap); field("winpf_pmin", winpf_knobs.l1_pmin);
         field("winpf_prior_cap", winpf_knobs.prior_cap); field("winpf_prior_pmin", winpf_knobs.prior_pmin);
         field("winpf_revert", winpf_knobs.revert_unused);
@@ -2239,6 +2244,9 @@ int main(int argc, char** argv) {
             to.host_spares = static_cast<std::uint32_t>(tplan.spare_blocks);  // --host-spares + the inclusive share
             to.inclusive_units = static_cast<std::uint32_t>(tplan.inclusive);
             if (tplan.three_tier) to.pinned_units = static_cast<std::uint32_t>(tplan.pinned);
+            if (shadow_lookahead && (!native || !disk_prefetch || !predict || !hits_first || !tplan.three_tier || !landings))
+                throw std::invalid_argument("--shadow-lookahead requires native three-tier hits-first, disk prefetch, landings and --predict K > 0");
+            to.shadow_lookahead = shadow_lookahead;
             to.disk_prefetch = disk_prefetch;
             to.disk_staging = disk_staging;
             to.disk_landings = tplan.three_tier ? landings : 0U;

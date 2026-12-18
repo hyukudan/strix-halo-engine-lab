@@ -911,6 +911,12 @@ struct TierSite::Impl {
             if (ts_source_direct(c, i) != 1) throw std::runtime_error("native shard requires direct I/O: " + std::to_string(i));
         if (!native) (void)weight::source_mtime_ns(*o.source);
         ts_check(ts_dg_get_device_view(c, &v), "device view");
+#ifdef SS_DG_SHADOW_PIPELINE
+        if (o.shadow_lookahead && (!v.file_misses || !v.tier_of || !v.unit_base))
+            throw std::runtime_error("Shadow requires TierStream file-tier counters");
+#else
+        if (o.shadow_lookahead) throw std::runtime_error("Shadow requires SS_DG_SHADOW_PIPELINE");
+#endif
         if (v.struct_size < sizeof(ss_dg_device_view) || !v.absent_err) throw std::runtime_error("ds41 tier site: the library's view has no absent_err (needs rev 3.4)");
         // the routed GEMVs derive the slot stride from the shape: the library's arena must match it exactly
         const std::uint64_t want[3] = {native ? s.expert_bytes() : s.gate_expert_bytes(), s.gate_expert_bytes(), s.down_expert_bytes()};
@@ -1153,7 +1159,7 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
     const MoeLayerScratch scratch = moe_layer_workspace_views(workspace.data(), capacity, scratch_shape);
     if (prompt) m.prompt_stats_pending = true;
     bool probe_join = false;
-    const bool fork = !m.subsets && !prompt && !m.pairs && m.predict && l + 1U < m.L && route_other;
+    bool fork = !m.subsets && !prompt && !m.pairs && m.predict && l + 1U < m.L && route_other;
     const auto native_view = [&] {
         const auto& r = scratch.routes;
         return ::strix::cuda::core::Mxfp4Routes{static_cast<const std::uint8_t*>(m.v.parts[0].base),
@@ -1193,11 +1199,12 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
         // TierStream publishes this count as n_pred_promised before the export flag.
         // The side producer and main export must capture the same count.
         const bool filter = m.device_hints && rows > 1;
-        const int n_pred = fork ? static_cast<int>(rows * m.predict) : 0;
         const auto* file_misses = ::strix::tier::ShadowProbePolicy::counters(m.v);
         const bool probe = fork && file_misses && m.o.disk_prefetch && m.o.hits_first && shadow.ring &&
                            shadow.hidden >= 512 && shadow.capacity >= 128 && shadow.experts >= m.predict &&
                            (shadow.hidden + shadow.experts) <= 8192 && (shared_join || shared_expert);
+        if (m.o.shadow_lookahead && !probe) fork = false;
+        const int n_pred = fork ? static_cast<int>(rows * m.predict) : 0;
         if (fork && !probe) {  // layer l+1's router on this layer's input, in parallel with the export / shared expert / routed experts
             std::uint32_t* pred = m.d_pred.get() + std::size_t{l + 1U} * kMaxPred;
             STRIX_CUDA_CHECK(cudaEventRecord(m.ev_fork[l], st));
@@ -1365,8 +1372,12 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
             STRIX_CUDA_CHECK(cudaEventRecord(m.ev_fork[l], st));
             STRIX_CUDA_CHECK(cudaStreamWaitEvent(m.side.get(), m.ev_fork[l], 0));
             if (shared_join) STRIX_CUDA_CHECK(cudaStreamWaitEvent(m.side.get(), shared_join, 0));
+            const std::uint8_t* tiers = nullptr;
+#ifdef SS_DG_SHADOW_PIPELINE
+            if (m.o.shadow_lookahead) tiers = m.v.tier_of;
+#endif
             ::strix::cuda::core::shadow_probe<<<rows, 256, (shadow.hidden + shadow.experts) * sizeof(float), m.side.get()>>>(
-                shadow, file_misses + g, m.predict, pred, ShadowScore{});
+                shadow, file_misses + g, m.predict, pred, ShadowScore{}, tiers, m.v.unit_base + g + 1);
             STRIX_CUDA_CHECK(cudaGetLastError());
             ts_check(ts_dg_enqueue_predict(m.c, g, reinterpret_cast<const std::int32_t*>(pred), n_pred, m.side.get()),
                      "enqueue shadow prediction");
@@ -1466,6 +1477,7 @@ void TierSite::set_winpf(const TierWinpf& w) {
     ts_dg_winpf_defaults(&p);
     p.enable = w.enable ? 1U : 0U;
     p.top_k = m.K;  // an export holds rows x top_k ids, the prediction rows x predict (row-major)
+    p.l1_min_votes = static_cast<float>(w.l1_min_votes);
     p.l1_cap = w.l1_cap;
     p.l1_pmin = w.l1_pmin;
     p.prior_layers = 5;
@@ -1530,6 +1542,12 @@ void TierSite::begin_token(cudaStream_t stream) {
     m.release_prompt();
     m.release_warm();
     if (m.prompt_stats_pending && !m.resident()) {
+#ifdef SS_DG_SHADOW_PIPELINE
+        // The prompt hints have expired. In-token pruning belongs to the service.
+        if (m.o.shadow_lookahead && m.predict)
+            for (unsigned g = 0; g < m.L; ++g)
+                ts_check(ts_dg_prune_landings(m.c, g, nullptr, 0), "retire prompt landings");
+#endif
         ts_check(ts_stats_dg(m.c, &m.before), "post-prompt stats");
         m.prompt_stats_pending = false;
     }
