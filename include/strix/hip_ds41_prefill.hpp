@@ -103,6 +103,7 @@ struct PrefillGateUpView {
     std::int8_t* act_codes = nullptr;
     float* act_deltas = nullptr;
     std::int32_t* act_sums = nullptr;
+    ResidentRoutesView resident{};
 };
 void enqueue_prefill_gate_up(WeightFormat format, const PrefillGateUpView& view, void* stream);
 // FAST lever ds41-moe-relaxed-v1 (NOT bit-exact; STRIX_DS41_FAST_MOE=1, default off): IQ2_XXS gate/up and Q2_K down of the
@@ -153,6 +154,7 @@ struct PrefillDownView {
     const std::int8_t* codes = nullptr;
     const float* deltas = nullptr;
     float* out = nullptr;
+    ResidentRoutesView resident{};
 };
 void enqueue_prefill_down(WeightFormat format, const PrefillDownView& view, void* stream);
 
@@ -180,6 +182,7 @@ struct PrefillMoeWeights {
     [[nodiscard]] bool valid_source() const noexcept {
         return external_slots ? !gate && !up && !down : gate && up && down;
     }
+    ResidentRoutesView resident{};
 };
 // Per-call inputs over all T rows; chunk c covers rows [c * chunk_rows, min(T, (c + 1) * chunk_rows)).
 struct PrefillMoeInputs {

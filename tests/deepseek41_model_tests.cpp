@@ -287,8 +287,30 @@ void test_slim_target(const std::filesystem::path& path) {
     expect_invalid([&] { (void)validate_prefill_target(info, mask, &overlay); }, "partial prefill", "full routed bank coverage");
     mask.pop_back();
     expect_invalid([&] { (void)validate_prefill_target(info, mask, &overlay); }, "short prefill mask", "full routed bank coverage");
+    // A routed-expert pack outside the GGUF (the K2 trellis pack, ds41_k2_slim.hpp) binds the slim banks instead of the overlay.
+    std::uint32_t bound_layers = 0;
+    const SlimRoutedBinder k2 = [&](const Config& c) {
+        bound_layers = c.num_hidden_layers;
+        return std::string("k2:ds41-expert-k21-v1:single:files:0123456789abcdef");
+    };
+    const auto k2_model = validate_routed_batch_target(info, k2);
+    expect(k2_model.slim_banks == "k2:ds41-expert-k21-v1:single:files:0123456789abcdef" &&
+               bound_layers == k2_model.config.num_hidden_layers, "a K2 pack binds every slim layer and records its receipt");
+    expect(k2_model.manifest.layout_identity == model.manifest.layout_identity, "the K2 binder admits the same slim manifest");
+    expect(model.slim_banks.empty(), "the overlay binder records no pack receipt");
+    (void)build_decode_plan(k2_model, 0, k2_model.config.num_hidden_layers, true, true);
+    expect_invalid([&] { (void)validate_batch_target(info, overlay, k2); }, "overlay and K2 pack", "mutually exclusive");
+    const SlimRoutedBinder refusing = [](const Config&) -> std::string { throw std::invalid_argument("the pack does not bind layer 3"); };
+    expect_invalid([&] { (void)validate_routed_batch_target(info, refusing); }, "K2 pack without every layer", "does not bind layer 3");
+    const SlimRoutedBinder silent = [](const Config&) { return std::string(); };
+    expect_invalid([&] { (void)validate_routed_batch_target(info, silent); }, "K2 pack without a receipt", "no receipt");
+    const auto k2_prefill = validate_prefill_target(info, {}, nullptr, k2);
+    expect(k2_prefill.slim_banks == k2_model.slim_banks, "prefill admits the slim target with the K2 pack and no mask");
+    expect_invalid([&] { (void)validate_prefill_target(info, {}, &overlay, k2); }, "prefill overlay and K2 pack", "mutually exclusive");
+    expect(validate_routed_batch_target(small_target().info(), k2).slim_banks.empty(), "a full target ignores the K2 binder");
     fixture.set("deepseek41.slim.pack", std::string("wrong"));
     expect_invalid([&] { (void)validate_batch_target(fixture.info(), overlay); }, "wrong pack identity");
+    expect(!validate_routed_batch_target(fixture.info(), k2).slim_banks.empty(), "the K2 binder does not read the rot-lut pack identity");
 }
 
 void test_prepared_pack() {

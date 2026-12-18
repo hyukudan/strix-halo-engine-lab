@@ -6,6 +6,7 @@
 #include "strix/ds41_attention.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/ds41_expert_tp.hpp"
+#include "strix/ds41_k2_experts.hpp"
 #include "strix/ds41_trellis.hpp"
 #include "strix/ds41_native_fp8.hpp"
 #include "strix/session/cache_identity.hpp"
@@ -538,6 +539,9 @@ PrefixNamespace prefix_namespace_for_layout(bool expert_tp_decode, bool expert_t
         }
         t += "trellis_sites=" + sites + ";";
     }
+    // Trellis routed experts (STRIX_DS41_K2_EXPERTS + STRIX_DS41_K2_PACK): the pack's fingerprint (its <root>.sha256 manifest,
+    // else every file's name and size below the root, so the K mix is in it); absent while the lever is off.
+    if (const auto k2 = ds41::k2::pack_from_env(); !k2.empty()) t += "k2=" + ds41::k2::pack_fingerprint(k2) + ";";
     t += "shexp_tp=" + std::string(trellis_on && strix::env_flag_default_off("STRIX_DS41_SHEXP_TP") ? "1" : "0") + ";";
     const auto ep_map = env_or("STRIX_DS41_EP_MAP");
     t += "ep_map=" + (ep_map.empty() ? std::string("-") : cache_asset_digest(ep_map)) + ";";

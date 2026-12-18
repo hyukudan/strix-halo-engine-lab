@@ -28,6 +28,7 @@
 #include "strix/ds41_moe.hpp"
 #include "strix/ds41_weight_overlay.hpp"
 #include "strix/ds41_packed.hpp"
+#include "strix/ds41_dense_u6.hpp"
 #include "strix/ds41_shexp_tp.hpp"
 #include "strix/ds41_trellis.hpp"
 #include "strix/ds41_trellis_group.hpp"
@@ -39,6 +40,7 @@
 #include "strix/ds41_hybrid_rot_lut.hpp"
 #include "strix/hip_ds41_routed_rot_lut.hpp"
 #include "strix/hip_ds41_k2_experts.hpp"
+#include "ds41_strix.hpp"
 #include "strix/hip_hybrid_rot_lut_overlay.hpp"
 #include "strix/hip_ds41_attention.hpp"
 #include "strix/hip_ds41_expert_tp.hpp"
@@ -185,6 +187,9 @@ using batch_forward_detail::seconds_since;
 
 struct BatchForward::Impl {
     BatchForwardOptions options;
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    std::unique_ptr<HipTierSite> native;
+#endif
     const std::uint32_t row_capacity = BatchForward::configured_row_limit();
     bool reuse_rot_lut_routes = false;
     TargetModel model;
@@ -215,6 +220,10 @@ struct BatchForward::Impl {
     // STRIX_DS41_SHEXP_TP=1 (ds41-trellis-k5-v1:shexp-tp, as DeviceForward): per layer the rank slices this process runs;
     // tr_p1 = rank 1's partial when one process runs both
     bool shexp_tp = false;
+    // STRIX_DS41_HALF_SUM_ADD=1 (default off until a same-build pair identity receipt): where the shared expert's
+    // partial joins this rank's MoE half sum (shexp-tp, shared split), one fused launch (enqueue_half_sum_add) in place
+    // of the half sum and an in-place add over the coherent TX rows. Same fp32 sum + partial (EXACT).
+    bool half_sum_add = false;
     std::vector<std::vector<ds41::ShexpTpSlices>> trellis_shexp_tp;
     Dev<float> tr_p1;
     // trellis attention projections (as DeviceForward): per layer, this process's linears in rank-slice order
@@ -243,10 +252,43 @@ struct BatchForward::Impl {
         bool input_ready;
         bool operator==(const SegmentBinding&) const = default;
     };
+    // The host bookkeeping of the step loop that a captured span reads and changes (run_step's enqueue_op). A replay
+    // runs no host code, so it applies the exit state recorded with the graph, and only from the recorded entry state.
+    struct SpanHostState {
+        int cur = 0;
+        bool identity_pre = false, x_a8 = false, q_a8 = false, kv_done = false, routes_ready = false, post_on = false;
+        const float* post_sub = nullptr;
+        const float* post_sub_low = nullptr;
+        const float* post_sub_high = nullptr;
+        const float* post_residual = nullptr;
+        const void* post_mixes = nullptr;
+        const void* site_mix = nullptr;
+        const void* late_mix = nullptr;
+        const void* deferred_shared = nullptr;
+        bool shared_forked = false;  // STRIX_DS41_SHARED_OVERLAP: a shared expert forked and not yet joined
+        std::int64_t pending_layer = -1;
+        const float* pending_shared = nullptr;
+        const float* pending_low = nullptr;
+        const float* pending_high = nullptr;
+        std::int64_t capture_at = -1;
+        std::uint32_t* layer_counts = nullptr;
+        bool operator==(const SpanHostState&) const = default;
+    };
+    struct SpanRecord {
+        bool recorded = false;
+        std::size_t end = 0U;  // one past the span's last step
+        SpanHostState entry, exit;
+    };
+    // Per cohort width: one record per stage (the span's first step); empty until the first span of the width runs.
+    struct SpanRecords {
+        std::vector<SpanRecord> spans;
+    };
     // Two input states per cohort width. After a cache worth of recaptures, stay eager.
     static constexpr std::size_t graph_capacity = 64U;
-    using SegmentGraphs = ::strix::serve::ForwardGraphs<SegmentBinding, graph_capacity>;
+    using SegmentGraphs = ::strix::serve::ForwardGraphs<SegmentBinding, graph_capacity, SpanRecords>;
     std::unique_ptr<SegmentGraphs> segment_graphs;
+    bool graph_spans = false;               // STRIX_DS41_BATCH_GRAPH_SPANS with STRIX_DS41_BATCH_GRAPHS
+    std::uint64_t span_entry_mismatches = 0;  // spans run eagerly: the entry state differed from the recorded one
     struct HeadBinding {
         const float* stream_rows;
         const float* residual;
@@ -269,8 +311,9 @@ struct BatchForward::Impl {
     // Routed expert replacement on pair banks (rot-lut275 / rot-lut325, uniform or intra-layer mixed gate/up vs down):
     // replaced layers skip incumbent _exps.weight allocations at plan time and dispatch the shared pair walks.
     ds41::hip_routed_rot_lut::State routed_rot_lut;
-    // STRIX_DS41_K2_EXPERTS=1 + STRIX_DS41_K2_PACK (lever decode_k2_experts; default off, world 1): the routed experts of
-    // every layer run the EXL3 trellis pack (K2, K1 or a per-matrix K2+K1 mix); their _exps.weight banks are never loaded.
+    // STRIX_DS41_K2_EXPERTS=1 + STRIX_DS41_K2_PACK (lever decode_k2_experts; default off; world 1, or world 2 expert
+    // parallel: this rank's whole experts [expert_first, expert_end)): the routed experts of every layer run the EXL3 trellis
+    // pack (K2, K1 or a per-matrix K2+K1 mix); their _exps.weight banks are never loaded.
     ds41::k2::Experts k2;
     std::shared_ptr<const strix::weight::hybrid_rot_lut::Overlay> prefill_overlay;
     // The slices of a head step that went to head_rows.
@@ -401,6 +444,10 @@ struct BatchForward::Impl {
     // half_other is free between combines; startup agreement checks the complete payload fits on both ranks.
     bool engram_from_lead = false;
     Dev<float> half_own, half_other;  // R x H, including the local shared partial in split mode
+    // STRIX_DS41_HALF_SUM_CHUNKS (1..4, default 1): the decode Channel's MoE half sum in this many row chunks, each its
+    // own message (one TX slot each, within the Channel's depth). Both ranks agree at load; a mismatch keeps 1.
+    static constexpr std::uint32_t max_half_sum_chunks = 4U;
+    std::uint32_t half_sum_chunks = 1U;
     // 0 replicated, 1 replicated with overlap (default), 2 intermediate-axis TP (different reduction order).
     int shared_mode = 0;
     // world 2: while an exchange travels, read ahead the weights of the next steps (at most prefetch_bytes) so they
@@ -413,6 +460,16 @@ struct BatchForward::Impl {
     std::uint64_t prefetch_row_bytes = 0;
     hipStream_t prefetch_stream = nullptr;
     hipEvent_t prefetch_ready = nullptr;
+    // STRIX_DS41_SHARED_OVERLAP=1 (exact, default off): the shared expert of each layer on this queue, forked from
+    // `stream` after the A8 of x (shared_fork) and joined back after the routed experts (shared_join), so it runs
+    // alongside the router and the routed experts. It reads x / its A8 and writes only the shared expert's scratch and
+    // `shared`; same kernels, same inputs, same bits. Created at load (and reserved on the trellis context); used only
+    // with the replicated shared expert before the routed experts (shared_mode 0, no shexp-tp): world 1, or world 2
+    // with STRIX_DS41_BATCH_SHARED=off. Both events and the fork/join work inside the batch graphs' capture.
+    hipStream_t shared_stream = nullptr;
+    hipEvent_t shared_fork = nullptr, shared_join = nullptr;
+    bool shared_stream_trellis = false;     // shared_stream holds its own trellis workspace (released with the context)
+    std::uint64_t shared_stream_bytes = 0;  // that workspace (opt-in memory, outside footprint())
     Dev<std::uint32_t> never;
     std::vector<float> logits_host;  // [row][slice or vocab]
     std::uint64_t fixed_bytes = 0, expert_bytes = 0, state_bytes = 0, workspace = 0;
@@ -451,6 +508,7 @@ struct BatchForward::Impl {
     // at every R <= max_rows.
     std::map<std::string, std::array<std::uint32_t, 4>> cb4;  // weights packed to CB4 and their tables
     std::map<std::string, std::uint32_t> uniform;              // weights packed to U5 / U6 (bits)
+    std::string dense_u6_suffix;  // STRIX_DS41_DENSE_U6 (ds41_dense_u6.hpp): weight identity suffix, empty when off
     [[nodiscard]] const std::uint8_t* dev(const std::string& name) const { return weights.at(name).p; }
     void site_weight(ds41::Q8A8View& v, const std::string& name) const {  // Q8_0 rows, or the packed rows of an overlay tensor
         v.weight = dev(name);

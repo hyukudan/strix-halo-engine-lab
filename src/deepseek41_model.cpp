@@ -708,7 +708,8 @@ TargetModel validate_target(const gguf::FileInfo& info) {
     return model;
 }
 
-TargetModel validate_batch_target(const gguf::FileInfo& info, const weight::hybrid_rot_lut::Overlay& overlay) {
+TargetModel validate_batch_target(const gguf::FileInfo& info, const weight::hybrid_rot_lut::Overlay& overlay,
+                                  const SlimRoutedBinder& routed) {
     if (!info.find_metadata("deepseek41.slim.pack")) return validate_target(info);
     auto model = target_contract(info);
     const auto& c = model.config;
@@ -716,6 +717,12 @@ TargetModel validate_batch_target(const gguf::FileInfo& info, const weight::hybr
     for (auto& t : expected)
         if (t.role == TensorRole::moe_expert) t.dimensions = {256, 1, 1};  // One legal block, never a fallback bank.
     model.manifest = manifest_of(info, expected, "deepseek41");
+    if (routed) {  // a pack outside the GGUF binds every routed bank: the rot-lut identities of the slim manifest do not apply
+        require(!overlay.on(), "slim target: a routed-expert pack and a rot-lut overlay are mutually exclusive");
+        model.slim_banks = routed(c);
+        require(!model.slim_banks.empty(), "slim target: the routed-expert pack returned no receipt");
+        return model;
+    }
     require(overlay.on() && overlay.request().checkpoint.has_value(), "slim target requires a routed overlay");
     namespace hy = weight::hybrid_rot_lut;
     require(meta_text(info, "deepseek41.slim.pack") == hy::content_hex(overlay.content_identity()), "slim pack identity mismatch");
@@ -727,6 +734,10 @@ TargetModel validate_batch_target(const gguf::FileInfo& info, const weight::hybr
         if (t.role == TensorRole::moe_expert)
             require(ds41::hybrid_rot_lut::routed_plan_skips_gguf_bank(plan, t.name), "unbound slim bank " + t.name);
     return model;
+}
+
+TargetModel validate_routed_batch_target(const gguf::FileInfo& info, const SlimRoutedBinder& routed) {
+    return validate_batch_target(info, weight::hybrid_rot_lut::Overlay{}, routed);
 }
 
 DraftModel validate_draft(const gguf::FileInfo& info, const Config& c) {

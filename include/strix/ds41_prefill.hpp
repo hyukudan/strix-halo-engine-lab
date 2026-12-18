@@ -115,9 +115,11 @@ struct PrefillMoeLayout {
 // codes and one FP32 step per 64 values even for a padded peer exchange.
 // Return the raw slot offset in floats, or zero for a separate allocation.
 [[nodiscard]] constexpr std::size_t prefill_slot_offset(std::size_t residual_floats, std::size_t exchange_rows,
-                                                        unsigned rows, unsigned top_k, unsigned hidden) noexcept {
+                                                        unsigned rows, unsigned top_k, unsigned hidden,
+                                                        bool fp32_input = false) noexcept {
     const auto staged = exchange_rows * hidden;
-    const auto first = ((staged / 4U + staged / 64U + 63U) / 64U) * 64U;
+    const auto live = fp32_input ? staged : staged / 4U + staged / 64U;
+    const auto first = ((live + 63U) / 64U) * 64U;
     const auto raw = std::size_t{rows} * top_k * hidden;
     return first <= residual_floats && raw <= residual_floats - first ? first : 0U;
 }

@@ -4,6 +4,20 @@ From the P17.1 timing campaign (3 interleaved rounds per arm, every arm's tokens
 reference). Code defaults change only what was measured as a gain and is exact; the production identity needs the
 deployment's environment (pack paths), listed below.
 
+## Skeleton Thinking
+
+Use `--skeleton-planner-tokens N` at server startup to cap planning on native
+and cohort routes. The default is 512. The planner uses at most half the
+request token budget and falls back to one generation if the outline is
+unusable. Changing the cap or retaining the planner hint in section prompts
+can change generated tokens.
+
+Skeleton Thinking is opt-in via `strix.skeleton` set to `on` or `auto`.
+Native serving (including `--transport single`) uses `--slots` for admission,
+the `X-Strix-Http-Slots` header and the status fallback. At least two slots
+are required. Check `strix.skeleton` in the final receipt for the decision.
+Native device and prefix-cache comparisons are pending.
+
 ## Experimental routed rot-lut prefill
 
 Set both ranks identically before startup. Changes to these controls
@@ -68,12 +82,39 @@ then the compact layer arena. Startup reports net slot bytes saved against a
 separate allocation and the bytes deferred until group flash attention runs.
 The group admission estimate still reserves all members.
 
+`STRIX_DS41_K2_DIRECT_R1=1` skips route planning for single-row HIP K1/K2 expert calls.
+The direct schedule uses the same unweighted raw slots and ascending split reduction.
+Default off pending device bitwise and timing checks. Restart to change the setting.
+
+HIP K1/K2 decode and verify chunks (up to eight rows per expert) stream each wave's
+weight ring without draining it: the ring is issued before the LDS input staging, the
+barrier orders LDS only and every slot is reissued after use. The input transform issues
+its loads together. Every split partial keeps its one-split chain and the finishes are
+unchanged, so the outputs are bitwise those of the previous schedule. Two launch-geometry
+options keep those bits and are off by default pending device timing:
+`STRIX_DS41_K2_GATE_GROUP=2` or `4` streams that many consecutive gate/up splits per wave
+(one partial per split), and `STRIX_DS41_K2_TIGHT_CHUNKS=1` launches at most one chunk slot
+per routed entry instead of the general chunk bound. Restart to change either setting.
+
 Single-node HIP trellis prefill requests 512 rows by default.
-`STRIX_DS41_K2_PREFILL_ROWS` sets the requested limit from 64 to 1024.
+`STRIX_DS41_K2_PREFILL_ROWS` sets the requested limit from 64 to 2048.
 Restart to change it. Prompt capacity, the MoE window and available memory
 can reduce it. The startup line reports the admitted width. Use 64 for the
-reference comparison. Wider passes retain eight-row expert tiles and are
-pending device parity and throughput checks.
+reference comparison. Scalar passes retain eight-row expert tiles.
+
+On gfx1151 FAST or TURBO, `STRIX_DS41_K2_PREFILL_WMMA=1` opts into
+`k21-wmma-f16-v2` and requests 2048 rows unless the row limit is set.
+Passes of at least 16 rows run the FP16 WMMA prompt form of the shared
+trellis family: each row's gate and up inputs are transformed once, and every
+gate, up and down sum is one full-K FP32 accumulation over expert chunks of up
+to 64 rows (zero-padded 16-row tiles). The SwiGLU and output finishes run in
+the same kernels, so there are no split partials: the pass workspace at 2048
+rows is 308,342,272 bytes instead of 4,687,211,776. This changes reduction
+order. A row's sums use only its own inputs; the device test checks that its bits
+do not depend on which rows share its expert chunk.
+Shorter passes use scalar arithmetic. Restart with the switch unset or set to
+0 to restore the scalar path. Device parity, quality and throughput checks are
+pending.
 
 Split prefill stages the signed rotated A8 input before the shared expert.
 The gather carries one FP32 step per 64 codes plus route IDs and weights.
@@ -134,6 +175,39 @@ and two intermediate FP32 buffers (`2 * W * I` floats) for shared experts.
 The server records the effective sites, split mode, row cap and pack
 digest in rank agreement and cache identity. This changes logits and needs
 a quality gate and measured gain before promotion.
+
+### Onfly U6 dense weights (`--dense-u6-onfly`, `STRIX_DS41_DENSE_U6`)
+
+`STRIX_DS41_DENSE_U6=1` (serve: `--dense-u6-onfly`) requantizes the dense Q8_0
+sites of a native checkpoint at load into 6.5 bpw U6 rows: `attn_q_a`,
+`attn_kv`, `attn_q_b`, `attn_output_a`, `attn_output_b` and
+`ffn_{gate,up,down}_shexp`. `=head` (`--dense-u6-onfly=head`) also converts
+`output.weight`, which the drafter head reads too. Default `0`: no tensor is
+converted and every load and kernel is unchanged. `STRIX_DS41_BASELINE=1`
+resolves it off. Restart both ranks.
+
+The requantizer `ds41-dense-u6-rtn-v1`
+([strix/ds41_packed.hpp](../../../include/strix/ds41_packed.hpp),
+binding [strix/ds41_dense_u6.hpp](../../../include/strix/ds41_dense_u6.hpp))
+copies a block whose codes already lie in [-32, 31] bit for bit. Other blocks
+get a new f16 scale `d * amax / s`, with `s` in {31, 31.5, 32, 30.5, 30}
+chosen by least squared error, and codes rounded and clamped to [-32, 31]. The
+result is packed with the same `pack_rows` U6 layout as a six-bit overlay, so
+decode reads it through the existing `packed = 6` site kernels (`q8_0_a8` and
+`rn_wide`). Both `BatchForward` and `DeviceForward` bind it. A tensor that an
+overlay already supplies (for example an auto-discovered `c-u6` overlay) keeps
+the overlay's form. The importance-weighted offline overlay
+(`requant.py --spec attn=u6,sh=u6`) is the calibrated alternative. The converted
+tensors are not lent to the device prefill, which loads its own Q8_0 copies, so
+device prompt windows keep their bits. The load prints one `dense u6 onfly`
+line with the tensor count, the bytes before and after, the share of
+requantized blocks and the relative RMS weight error. The weight identity
+(`hybrid_head_identity`, which feeds the rank agreement, the execution
+identity and the prefix-cache namespace) gains `;ds41-dense-u6-rtn-v1`
+(`+head`).
+
+This option changes bits. The quality gate has not been run and no device
+timing exists, so it is unqualified and opt-in only.
 
 ### Dense 4.5 bpw overlay (CB4 / LM4) for revision-tagged checkpoints
 
@@ -283,6 +357,8 @@ previous form for a same-build comparison. A row that changes which launches ove
 | `STRIX_DS41_PREFILL_KV16_REUSE` | on (`=0`: every layer converts again; read per run) | with `ds41-attn-bf16flash-v1`, a sequence's BF16 mirror of the compressed KV entries is converted once per KV source layer (2, 8, 14, 20) and entry count, and reused by the layers that read that source, instead of once on each of the 38 layers with compressed keys. A run always starts from an invalid mirror, and the source's own step (its compressor, the peer's final entries) or an imported state invalidates it. The per-layer mirror of the window ring is not affected. | the mirror is a pure function of the source's entries; `strix-ds41-kv16-mirror-tests` replays the layer walk (fresh, odd lengths, extends, group members, import, an abandoned run, the cone) and compares every mirror word read with the per-layer form |
 | `STRIX_DS41_ENGRAM_ROWS_FUSED` | on (`=0`: the decode launch, then the rounding launch; a cached lever) | prefill and decode steps prepare a piece's Engram rows (264-byte FP8 rows with E8M0 block scales to BF16-rounded FP32) in one launch of the shared row preparation's `decode_bf16` form instead of a decode launch followed by a rounding launch that read and wrote the same FP32 rows again. No norm is involved | the rounded value is the same FP32 product, rounded by the same function before the store instead of after a store and load; `strix-engram-row-prep-tests` compares the two forms and the model's CPU reference on all 65,536 (E4M3 code, E8M0 scale) pairs, NaN codes and zeros included; `strix-hip-ds41-formats-tests` holds the same comparison for the device kernels |
 | `STRIX_DS41_PREFILL_INDEX_SEGMENTS` | off (`=1` on; read per run) | the indexer of a prefill chunk's windows (query preparation, scores, selection, or the direct selection) runs in segment launches of up to four windows, the form the decode batch step uses, instead of one set of launches per window: 768 -> 192 launches for a 2,048-row chunk in windows of 8. A group's windows keep their lane scratches; the groups run in window order on the first lane's stream and the other lanes wait for them before their attention. This changes which launches overlap, so it is off until a device comparison. A layer with the opt-in BF16 tensor scores (`STRIX_DS41_HIP_INDEX_BF16`) keeps the per-window calls: the segment launcher has only the scalar scores kernel | the views and kernel bodies are those of the per-window calls; `strix-ds41-index-segments-tests` replays both schedules over the lane scratches (lanes 1 to 16, every mix of empty, direct and scored windows) with a negative control |
+| `STRIX_DS41_SHARED_OVERLAP` | off (`=1` on; read at load) | BatchForward decode runs each layer's shared expert on its own HIP stream: forked from the main stream by an event after the A8 of the FFN input, it runs alongside the router and the routed experts (K2 trellis, rot-lut or IQ2/Q2_K banks) and is joined back by an event after the routed experts, before the combine or any other step reads its output. The fork and join are recorded inside the batch graph capture (`STRIX_DS41_BATCH_GRAPHS`, `STRIX_DS41_BATCH_GRAPH_SPANS`). A trellis shared expert gets its own stream workspace on the trellis context (opt-in memory outside `footprint()`, printed at load). Admitted with the replicated shared expert before the routed experts (`shared_mode` 0, no shexp-tp): world 1, and world 2 only with `STRIX_DS41_BATCH_SHARED=off`; any other configuration prints `ds41 shared overlap: declined` and runs the incumbent order. This changes which launches overlap, so it is off until a device comparison | every kernel keeps its views, inputs and arithmetic; the shared expert reads only the FFN input and its A8 and writes only its own scratch and output, none of which the router or the routed experts read or write; the same-build check compares token ids and logits with `=0` |
+| `STRIX_DS41_IDX_SCAN_TILE` | off (`=1` on; a cached lever) | the scalar index scores of a call whose compressed key set takes more than half of the device's L2 (`hipDeviceAttributeL2CacheSize`, read at run time; long contexts) run in a cache-aware tile (the shared [index scan planner](../../../include/strix/attn/index_scan_plan.hpp) and [tiled scan kernel](../../../src/attn_core/index_scan_tiled.hpp), DS41 binding `Ds41IndexScan`): row groups of 16 or 32 queries instead of 8 (fewer passes over the keys) and then two keys per thread (fewer passes over the prepared queries), only while the grid keeps at least two blocks per compute unit; a block stops at its row group's largest causal count. Calls whose keys fit the cache (short and medium prompts, ratio-128 layers) keep today's launch. Prediction for a 128-row window over 32,768 keys (131,072 positions, ratio 4): key reads 35.7 -> 8.9 MB per call (row groups of 32; the prepared-query reads, 77.6 MB of L2-resident rows, are unchanged). The segment launcher and the BF16 tensor scores are unchanged | each score is the incumbent expression on the same (row, key) operands with `-ffp-contract=off`, stored under the same condition, and unstored positions stay unwritten: the same score bits, hence the same selected IDs, ties and candidate masks; the incumbent scores kernels' machine code is unchanged and each tile's per-key FP/dot instruction mix equals theirs (gfx1151, `ScratchSize` 0); the planner's admission, traffic model and scan bound are covered by `strix-index-scan-plan-tests`. Device identity and timing at 16K/32K/64K/128K are pending |
 
 Decode steps (DeviceForward and BatchForward) write an A8 operand (int8 codes, deltas and sums per 32 values) only
 for a site that reads it. A site the process runs from the trellis pack reads the FP32 rows, so with such a site the
@@ -514,6 +590,20 @@ See the [transport routing guide](../../coord/transport-routing.md).
   +4..7 %, R1 -1 % (two host streams instead of four), batch tied.
   The same comparison found 2b at latency_qos_us 0 slower across these cells.
 - `STRIX_DS41_OB_SPLIT=K` (o_b exchange in K column chunks overlapping the products) is exact but slower on the host path (R6 +1.2 / +3 / +5 ms at K=2 / 4 / 8). It stays opt-in.
+- `STRIX_DS41_HALF_SUM_CHUNKS=K` (1 to 4, default 1) splits the batch decode MoE half sum on the decode Channel
+  (`STRIX_DS41_DECODE_XPORT` channel route) into K row chunks. Each chunk is summed into its own TX slot and posted
+  before the next is summed. The shared expert or read-ahead overlaps every chunk on the wire, and each chunk's combine
+  waits only for its own RX slot. A row's half sum reads only its own routes, and the combine is elementwise, so the
+  sums and their order are unchanged (EXACT). Both ranks agree on K at load; a mismatch keeps one message and the
+  startup line `ds41 decode half-sum chunks` reports requested and effective values. Other exchange routes keep one
+  message. The predicted C8/C16 gain is not measured yet, so the lever stays opt-in until an interleaved pair A/B with
+  identical ids and logits gives a receipt.
+- `STRIX_DS41_HALF_SUM_ADD=1` (default off) fuses the shared expert's partial (shexp-tp, shared split) into the MoE
+  half sum: one launch writes `half sum + partial` into the exchange row instead of the half sum followed by an
+  in-place add over the coherent TX rows (one launch and one read-modify-write of `R x H` floats per chunk or
+  message). It is the same single fp32 addition of the same two values, so the bits are unchanged (EXACT); the
+  incumbent half-sum kernel is untouched. It stays opt-in until a same-build pair comparison with identical ids and
+  logits on both ranks gives a receipt.
 
 ### One node: `--transport single` (world 1, unqualified)
 

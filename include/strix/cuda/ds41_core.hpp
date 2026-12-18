@@ -121,6 +121,9 @@ void enqueue_hc_mixes(const HcMixView& view, cudaStream_t stream);
 void enqueue_hc_mixes_norm(const HcMixView& mix, const NormView& norm, cudaStream_t stream);
 // hc_mixes_norm as one cluster of norm parts per row on compute capability 9.0+ (same bits; default off)
 void set_hc_norm_cluster(bool on);
+// hc partials and hc_mixes_norm launched with PDL on compute capability 9.0+ (same bits; default off): the partials load
+// their constant fn halves before the wait, the split / norm hides only its launch latency; no kernel triggers early
+void set_hc_pdl(bool on);
 // the PDL prologue of the tiled Q8 GEMV prefetches its weights into L2 (default) or only waits
 void set_q8_pdl_prefetch(bool on);
 // PDL prologue mode: 0 wait at entry, 1 L2 slab prefetch (default), 2 the first step's weights into registers

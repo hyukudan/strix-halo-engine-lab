@@ -1,5 +1,9 @@
 // Reviewed source receipt. Do not regenerate to silence a failure: audit the
 // changed/new selectors, update their allow-table and tests, then update hashes.
+// DS41 HIP resident offsets, half-sum progress/addend and folded trellis input
+// are not selected by MiniMax. The TierStream reader is linked to DS41 HIP.
+// Soft repetition and skeleton planner budget/prefix changes are request
+// policies, not MiniMax rank arithmetic switches. No identity gate promoted.
 // Additional linked host dependency census (source coverage only; fingerprint
 // admission remains PENDING, with no numerical/native qualification):
 // include/strix/route_receipt.hpp; include/strix/serve/token_memo.hpp;
@@ -11,7 +15,7 @@
 // tools/bench/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0xa40d8c770337e73bULL},
+{"CMakeLists.txt", 0x5307c166577c90fbULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0xb6a0502a8a164cbbULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -160,7 +164,7 @@
 {"include/strix/spec/verify/pair_round.hpp", 0x2787dae57c4f2f88ULL},
 {"include/strix/spec/verify/row_rule.hpp", 0xe05acf1eee622950ULL},
 {"include/strix/token_penalties.hpp", 0xce177f05cf3664f9ULL},
-{"include/strix/token_sampling.hpp", 0x302606f8f2612e20ULL},
+{"include/strix/token_sampling.hpp", 0xcea46e46c50224f3ULL},
 {"include/strix/weight/admission.hpp", 0x406ad247871e83c7ULL},
 {"include/strix/weight/shard_integrity.hpp", 0x1ebaf2502105baa6ULL},
 {"models/minimax-m3.1-flash.toml", 0x8aa1ee789617f8ffULL},
@@ -311,7 +315,7 @@
 {"src/moe_core/exl3_lane_window.hpp", 0x885875a408b04391ULL},
 {"src/moe_core/exl3_rot_residency.hpp", 0x8c8cd9e376645194ULL},
 {"src/moe_core/exl3_rot_source.hpp", 0xb101d7f32d8e01f0ULL},
-{"src/moe_core/exl3_trellis.hpp", 0x5052033c726c77b6ULL},
+{"src/moe_core/exl3_trellis.hpp", 0x4c7e18020e8c1604ULL},
 {"src/moe_core/expert_activation.hpp", 0x9a19cd053ccd83fcULL},
 {"src/moe_core/expert_batch_decode_plan.hpp", 0x01d0477d5a640875ULL},
 {"src/moe_core/expert_gemm_select.hpp", 0x665a38d9e4cb9a92ULL},
@@ -351,8 +355,9 @@
 {"src/moe_core/grouped_tall_plan.hpp", 0x7854b23be03cd408ULL},
 {"src/moe_core/grouped_w4a4.hpp", 0xad0588268b89b7f7ULL},
 {"src/moe_core/hip_bf16_dot2.hpp", 0x7afe1c164e505a82ULL},
-{"src/moe_core/hip_ds41_prefill_grouped.inc", 0xe22de859b33e2ae7ULL},
-{"src/moe_core/hip_ds41_prefill_variants.inc", 0x7eea65481e054c10ULL},
+{"src/moe_core/half_sum.hpp", 0xa95e4d59f3f5da53ULL},
+{"src/moe_core/hip_ds41_prefill_grouped.inc", 0x18c06b35d0e3ea2dULL},
+{"src/moe_core/hip_ds41_prefill_variants.inc", 0xd81e7d1e7c46af6cULL},
 {"src/moe_core/hip_expert_tile_plan.hpp", 0x04011d86bb8b184eULL},
 {"src/moe_core/hip_grouped_iu4_g64.hpp", 0x979ae09c813e6e5bULL},
 {"src/moe_core/hip_grouped_round_receipt.hpp", 0xc36c17c63987df51ULL},
@@ -430,7 +435,7 @@
 {"src/moe_core/short_persistent_plan.hpp", 0x6eaf82c14078e04dULL},
 {"src/moe_core/slot_owner_join.hpp", 0x7f24317cb1a9bc75ULL},
 {"src/moe_core/slot_sum.hpp", 0x264a844039b8c775ULL},
-{"src/moe_core/split_trellis_kernels.hpp", 0xe23d6ee1f790dcc5ULL},
+{"src/moe_core/split_trellis_kernels.hpp", 0x69072f72ec65b942ULL},
 {"src/moe_core/swiglu_h_tiles.hpp", 0x82970088829256acULL},
 {"src/moe_core/wave_raw_decode.hpp", 0x7449077ef52d323aULL},
 {"src/serve/adaptive_cluster.cpp", 0xcd56e84e0ae8b154ULL},
@@ -492,13 +497,13 @@
 {"src/xport/decode_eager.hpp", 0x37421a7fe265bec6ULL},
 {"src/xport/device_crc32c.hip", 0xfcafa513347cd017ULL},
 {"src/xport/device_crc32c.hpp", 0xd03f95cfa599d987ULL},
-{"src/xport/ds41_adapter.hpp", 0xc12c5b651906dc98ULL},
+{"src/xport/ds41_adapter.hpp", 0x7ffb87bcfa0fb25bULL},
 {"src/xport/exchange_format.hpp", 0xe69593dc5ae173daULL},
 {"src/xport/exchange_format_hip.hpp", 0xd0d14b44988bfe59ULL},
 {"src/xport/exchange_join_hip.hpp", 0x71bc468ad4ad0333ULL},
 {"src/xport/failure_log.hpp", 0x763ccf736466b978ULL},
 {"src/xport/framed_exchange.hpp", 0xdbb896d8223a1c6bULL},
-{"src/xport/half_sum_wire.hpp", 0x63275ac8e3bc3cd1ULL},
+{"src/xport/half_sum_wire.hpp", 0x9fcc0ec2756b5ad5ULL},
 {"src/xport/hip_bulk_channel.hpp", 0xa37b202e4f1e8bf2ULL},
 {"src/xport/hip_bulk_channel_impl.hpp", 0x2006b31cabeafdfaULL},
 {"src/xport/hip_channel_runtime.hpp", 0x59fc216891ea1d95ULL},
@@ -547,6 +552,6 @@
 {"tools/minimax/dspark/ref/quant_draft.py", 0xe097f32797c62fb8ULL},
 {"tools/minimax/dspark/ref/quant_head.py", 0xa5753eed7231664cULL},
 {"tools/minimax/dspark/ref/target_taps.py", 0x9fb1576aa32325f7ULL},
-{"include/strix/serve/skeleton_orchestrator.hpp", 0x2cf624b49191a560ULL},
+{"include/strix/serve/skeleton_orchestrator.hpp", 0x908aa76e80d30411ULL},
 {"src/minimax/serve/minimax_verified_rows.hpp", 0x54a18fd969820302ULL},
-{"src/serve/skeleton_orchestrator.cpp", 0xb66084c2898808ceULL},
+{"src/serve/skeleton_orchestrator.cpp", 0x60bf8585a7e41da8ULL},

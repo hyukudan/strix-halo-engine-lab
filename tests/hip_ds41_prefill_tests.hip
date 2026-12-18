@@ -495,6 +495,7 @@ void test_synthetic() {
         const DeviceExperts x(e);
         check_case(x, 50, 3, 6, 32, 0.5, 6, "synthetic MXFP4 h5120");
         check_case(x, 50, 3, 6, 16, 0.5, 9, "synthetic MXFP4 h5120");
+        check_chunked(x, 50, 3, 6, 9, "synthetic MXFP4 b17 resident slots");
     }
     {
         const auto e = synthetic_experts(WeightFormat::q8_0, WeightFormat::q8_0, 1, 5120, 2304, 35);
@@ -859,8 +860,9 @@ void check_chunked(const DeviceExperts& x, std::uint32_t rows, std::uint32_t top
     pin.rows = rows; pin.ids = dids.data; pin.weights = in.weights.data; pin.codes = in.codes.data; pin.deltas = in.deltas.data;
     pin.shared = in.shared.data;
     const std::size_t n = static_cast<std::size_t>(rows) * e.hidden;
+    auto weights = moe_weights(x, 0);
     const auto run_combine = [&](std::uint32_t chunk_rows, double window_mean, bool hist = true) {
-        PrefillMoe moe(moe_weights(x, 0), top_k, e.experts, split, chunk_rows);
+        PrefillMoe moe(weights, top_k, e.experts, split, chunk_rows);
         moe.set_window_mean(window_mean);
         moe.set_select_hist(hist);
         Device<float> y(n);
@@ -871,6 +873,32 @@ void check_chunked(const DeviceExperts& x, std::uint32_t rows, std::uint32_t top
     };
     const auto whole = run_combine(rows, 0.0);
     std::size_t bad = 0;
+    if (e.gate_up == WeightFormat::mxfp4 && e.down == WeightFormat::mxfp4) {
+        // Reverse physical placement, store w1/w2/w3, and exercise both
+        // split WMMA (including the partial down chunk) and window reads.
+        const std::size_t matrix = e.gate_row() * e.inter;
+        const std::size_t stride = matrix * 3;
+        Device<std::uint8_t> arena(stride * e.experts);
+        Device<std::int32_t> slots(e.experts);
+        std::vector<std::int32_t> table(e.experts);
+        for (unsigned id = 0; id < e.experts; ++id) {
+            const unsigned slot = e.experts - 1U - id;
+            table[id] = static_cast<std::int32_t>(slot);
+            auto* dst = arena.data + slot * stride;
+            for (const auto* src : {x.gate.data, x.down.data, x.up.data}) {
+                check(hipMemcpy(dst, src + id * matrix, matrix, hipMemcpyDeviceToDevice), "b17 slot");
+                dst += matrix;
+            }
+        }
+        slots.upload(table);
+        weights.resident.slot_of = slots.data;
+        weights.resident.slot_stride = stride;
+        weights.gate = arena.data;
+        weights.down = arena.data + matrix;
+        weights.up = arena.data + 2 * matrix;
+        for (const double mean : {0.0, 1e9}) bad += bit_mismatches(run_combine(rows, mean, false), whole);
+        weights = moe_weights(x, 0);
+    }
     for (const std::uint32_t chunk : {37U, 128U, rows / 2U + 1U}) bad += bit_mismatches(run_combine(chunk, 0.0), whole);
     // The decode window kernels over batches of 8 (the sparse-chunk path) give the same bits.
     for (const std::uint32_t chunk : {37U, rows}) bad += bit_mismatches(run_combine(chunk, 1e9), whole);

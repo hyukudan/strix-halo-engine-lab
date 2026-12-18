@@ -52,6 +52,23 @@ struct TierPlan {
     bool ram_auto = true;
     const char* refuse = nullptr;    // set: the load cannot go on (the message)
 };
+// A full file tier has no leftover blocks. Carve the bounded clean share
+// out of its homes without increasing peak pinning or consuming the last home.
+inline void reserve_native_backings(TierPlan& p, const TierPlanIn& in) {
+    if (!p.three_tier || p.refuse || !in.host_spares || p.pinned <= 1 || p.inclusive) return;
+    auto n = in.host_spares + p.pinned / 8;
+    if (n > 512) n = 512;
+    if (n >= p.pinned) n = p.pinned - 1;
+    p.inclusive = n;
+    p.spare_blocks += n;
+    p.pinned -= n;
+    p.disk += n;
+    const double unit = static_cast<double>(in.unit_bytes) / 1073741824.0;
+    p.ram_gib = static_cast<double>(p.pinned) * unit;
+    p.file_gib = static_cast<double>(p.disk) * unit;
+    p.inclusive_gib = static_cast<double>(n) * unit;
+}
+
 inline TierPlan tier_plan(const TierPlanIn& in) {
     constexpr double gib = 1073741824.0;
     TierPlan p;

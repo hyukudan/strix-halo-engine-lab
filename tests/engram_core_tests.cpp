@@ -555,13 +555,19 @@ void test_ds41_payload_cache_budget_diagnostic() {
     set_env("STRIX_DS41_ENGRAM_PAYLOAD_CACHE", "1");
     strix::profile::process_declines().clear();
 
-    set_env("STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB", "512");
-    expect(strix::ds41::engram_payload_cache_budget() == 0U, "MIB > 256 disables payload cache");
+    for (const char* size : {"4096", "8192"}) {
+        set_env("STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB", size);
+        const auto bytes = strix::ds41::engram_payload_cache_budget();
+        expect(bytes <= (std::stoull(size) << 20U) && strix::profile::process_declines().snapshot().empty(),
+               "explicit multi-GiB payload budget admitted");
+    }
+    set_env("STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB", "8193");
+    expect(strix::ds41::engram_payload_cache_budget() == 0U, "MIB > 8192 disables payload cache");
     const auto declines_hi = strix::profile::process_declines().snapshot();
     expect(declines_hi.size() == 1U && declines_hi[0].lever == "STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB" &&
-               declines_hi[0].requested == "512" && declines_hi[0].effective == "0" &&
-               declines_hi[0].reason.find("256") != std::string::npos,
-           "MIB > 256 records a clear strix-decline/v1 diagnostic");
+               declines_hi[0].requested == "8193" && declines_hi[0].effective == "0" &&
+               declines_hi[0].reason.find("8192") != std::string::npos,
+           "MIB > 8192 records a clear strix-decline/v1 diagnostic");
 
     strix::profile::process_declines().clear();
     set_env("STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB", "notanumber");

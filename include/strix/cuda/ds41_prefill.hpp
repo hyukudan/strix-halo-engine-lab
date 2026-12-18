@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/exec/layer_span_prefill.hpp"
 // deepseek41 CUDA prefill (sm_120): T prompt rows of layers [first, end) at once on one device, the plan of the HIP
 // DevicePrefill (deepseek41_prefill.hpp) on the CUDA layer kernels (cuda_ds41_core / _attention / _moe): every row gets
 // the bits its decode step would give, and the attention state left behind is the one T decode steps leave.
@@ -17,8 +18,10 @@
 #include "strix/session/embed_splice.hpp"
 #include "strix/cuda/ds41_common.hpp"
 #include "strix/cuda/ds41_core.hpp"
+#include "strix/cuda/ds41_dense_nvfp4.hpp"
 #include "strix/cuda/ds41_moe.hpp"
 #include "strix/deepseek41_attention_state.hpp"
+#include "strix/deepseek41_model.hpp"
 #include "strix/ds41_host_pin_plan.hpp"
 #include "strix/ds41_host_pin_admission.hpp"
 #include "strix/ds41_weight_read_options.hpp"
@@ -95,9 +98,13 @@ struct CudaPrefillOptions {
     std::shared_ptr<const weight::hybrid_rot_lut::Overlay> routed_overlay;  // external MoE site owns every routed layer
     // External routed experts (K2Experts::bind, strix/cuda/ds41_k2_experts.hpp): every routed-expert site of run() and
     // step() is this callee's (a step whose CudaStepIo has its own moe_site keeps that one). The object reads no
-    // routed-expert weights: every tier file, slots 0, no expert streamer, expert_tp, prompt sweep or routed_overlay.
+    // routed-expert weights: every tier file, slots 0, no expert streamer, expert_tp or routed_overlay; a decode-only
+    // object's prompt tiles (prompt_rows) run as routed prompts on this site (CudaStepIo::routed_prompt), no GGUF sweep.
     // In run() the shared expert is already in site.shared (shared_expert empty, no join) and the hc fields are null.
     std::function<void(const CudaMoeSite&)> routed_site;
+    // The routed site's binder of a slim target's placeholder banks (K2Experts::bind; deepseek41_model.hpp
+    // SlimRoutedBinder): with routed_site, a slim GGUF loads and records its receipt. Empty: slim targets are refused.
+    deepseek41::SlimRoutedBinder routed_slim_banks;
     bool routed_site_owns_workspace = false;  // bounded runs only: omit the unused GGUF MoE scratch
     bool routed_site_graphs = false;     // routed_site enqueues only capturable work that stays valid across replays
     std::uint32_t routed_site_epoch = 0;
@@ -186,12 +193,16 @@ struct CudaPrefillOptions {
     // A8 rows of o from the attention's epilogue. NOT the exact bits (quality gate: KL against the exact logits).
     bool fast_attention = false;
     bool fast_index = true;  // with fast_attention: FP8 index scores (else the exact indexer per window)
+    // step() prompt tiles (routed prompts and sweeps; decode / verify steps keep the decode kernels):
+    // prompt_tile_kernels (EXACT, same bits): router, Engram projection, dense Q8_0 x A8 sites and shared expert on the
+    // prefill-shape kernels above (prefill_kernels / prefill_q8 and their minimum rows); fast_dense also applies there.
+    bool prompt_tile_kernels = false;
     int device = 0;
 
     // ---- incremental decode (step(): R <= decode_rows rows after a run(), an import_state() or a previous step) ----
     // Separate admission from verify. Both use the same physical step buffers and attention state.
     bool share_step_storage = false;           // serialized decode-only replica, no simultaneous run()
-    std::uint32_t prompt_rows = 0;                 // decode-only eager layer sweep, at most 128 (tiered pairs 4096)
+    std::uint32_t prompt_rows = 0;                 // decode-only eager layer sweep, at most 128 (tiered pairs 4096, native spans 16384)
     std::uint32_t step_capacity() const noexcept { return prompt_rows > decode_rows ? prompt_rows : decode_rows; }
     std::uint32_t decode_rows = 8;                  // decode_max_rows Dmax (the decode windows: 1..8)
     // CUDA graphs of the step: after decode_graph_warmup eager steps of a shape, the step runs as captured graph
@@ -200,7 +211,7 @@ struct CudaPrefillOptions {
     // stop layer, io); the bucket bounds the indexer launches (blocks past a row's count exit at once: same bits).
     // Exact launch fusions of decode sites only (qualified bitwise on sm_120; PDL self-gates on sm_90+).
     bool decode_fuse_hc = true;
-    bool decode_fuse_shared = true;  // two-launch shared at R1; wider rows retain the legacy plan
+    bool decode_fuse_shared = true;  // two-launch shared for decode and verify through R8
     // router of decode steps (and the predictor's route_other) as one launch with the weight rows streamed at full
     // width and the selection in the last block (cuda_ds41_router_v2.hpp, same bits); rows 1..8
     bool decode_router_v2 = true;
@@ -223,6 +234,12 @@ struct CudaPrefillOptions {
     // with a moe_site hook, the FFN site's hc_expand in the site's combine (CudaMoeSite::hc_*); same bits
     bool decode_moe_expand = true;
     bool decode_graphs = true;
+    // TURBO-class dense onfly route (opt in; strix/cuda/ds41_dense_nvfp4.hpp, arithmetic nvfp4-a8-v1): the dense Q8_0
+    // sites of the layers (q_a + kv, q_b, o_a, o_b, shared gate + up, down; not the head) converted at load to NVFP4
+    // images and read by step()'s GEMVs on the same A8 rows. keep: decode steps read the images, prompt steps (prompt
+    // sweeps, routed prompts, set_dense_onfly_prompt) and run() the tiled Q8_0 forms (their bits unchanged); free: no
+    // tiled Q8_0 dense forms in VRAM, every step reads the images and run() is refused. off: the exact route only.
+    DenseOnfly dense_onfly = DenseOnfly::off;
     std::uint32_t decode_graph_warmup = 1;
     std::uint32_t decode_bucket = 512;              // positions per graph bucket
     // Non-resident expert layers in a step (exactness checks, not a speed path): the step synchronises after the
@@ -233,6 +250,12 @@ struct CudaPrefillOptions {
     // Engram rows of the next token read as soon as a head step knows its greedy token (R1): the next step whose
     // token is that one finds its rows in (or in flight), any other token drops them and reads its own. Same bytes.
     bool engram_prefetch = true;
+    // Decode Engram I/O schedule (the same bytes, default OFF pending its device A/B): a step's job issues every
+    // Engram layer's file rows as one queue and releases each layer as its own rows land (a later Engram layer no longer
+    // waits behind the earlier layers' read latency), and a head step issues its greedy-token prefetch as soon as the
+    // step's graph is done, before the logits download is waited for.
+    bool engram_overlap = false;
+    bool engram_device_gate = false;  // opt in with overlap and decode graphs
     // The pair's P15 target identity on this device (docs/models/deepseek-v4.1/expert-tp2-i1152-v1.md): decode steps compute the routed
     // experts' down products and combine in the order of ds41-expert-tp2-i1152-v1 (two K-half parts per output, each
     // folded over the row's experts, then (shared + S0) + S1). run() (prefill) keeps the EP order, as the pair's prefill.
@@ -275,6 +298,7 @@ struct CudaPrefillOptions {
     // (row buffers + attention state; allocated before the expert budget, so they come out of the resident experts).
     // Context 0 is the run() one (max_positions). Empty: no batches.
     std::vector<std::uint32_t> batch_positions;
+    ::strix::exec::SpanPolicy layer_span{};
 };
 
 // One prompt of a closed batch (run_batch).
@@ -375,6 +399,9 @@ struct CudaStepIo {
                                                   std::span<ExpertWeights>, cudaStream_t)>;
     PromptLayerAcquire prompt_layer_acquire;
     bool routed_prompt = false;
+    // Limit route_other to the first 512 rows for a native prompt probe.
+    bool prompt_probe = false;
+    bool prompt_all_tokens = false;  // qualification needs every greedy token even without logits
     // Routed-expert sites (optional): called for every layer of the step after the router instead of the shared
     // expert + routed experts + combine. The callee must enqueue the shared expert (site.shared_expert) and leave y
     // on site.stream with the one-device combine's bits. Steps with a hook run eagerly (unless moe_site_graphs) and never read
@@ -417,6 +444,7 @@ struct CudaStepIo {
     // Called by step() once its device work is enqueued, before it waits for it: caller host work that may overlap the
     // step (e.g. the previous step's records). Not called by a step that fails before that point.
     std::function<void()> after_launch;
+    std::function<void()> poll_step;  // engine-thread progress while polling completion
     // Once per execution (including graph replay), outside capture. Allows a
     // device-gated provider to fence even an incomplete sequence of segments.
     std::function<void(cudaStream_t)> before_segments, after_segments;
@@ -445,7 +473,7 @@ struct CudaStepResult {
     std::uint32_t position = 0, rows = 0;        // the step's first position and rows
     const float* stream_view = nullptr;          // io.stream_view: rows x 4 x hidden in mapped host memory (until the next step)
     const float* mix_view = nullptr;             // io.stream_view: rows x 24
-    std::vector<std::uint32_t> tokens;           // greedy token of every row (head)
+    std::vector<std::uint32_t> tokens;           // greedy tokens (last only for routed prompts unless logits or prompt_all_tokens)
     std::vector<float> logits;                   // [logits_rows][vocab] (head, io.logits or io.logits_last_row)
     std::uint32_t logits_rows = 0;               // R when io.logits, 1 when io.logits_last_row, else 0
     std::vector<std::uint64_t> logits_fnv;       // per row (head, io.logits)
@@ -570,6 +598,7 @@ public:
     // job, as the head step's own prefetch; R > 1: rows 1..R-1 are read after it). No-op without file Engram, before
     // the first step, or when the head step already issued this token.
     void prefetch_engram(std::uint32_t token);
+    void prefetch_engram(std::span<const std::uint32_t> tokens);
     // Diagnostics: every Engram job's records read again after use and compared (CudaStepResult::engram_checked /
     // engram_check_mismatches); the initial value comes from STRIX_DS41_CUDA_ENGRAM_CHECK=1.
     void set_engram_check(bool on) noexcept;
@@ -593,6 +622,9 @@ public:
     // Turns the graph runs on or off for the next runs (A/B in one process; the captured graphs are kept).
     void set_graphs(bool on) noexcept;
     void set_decode_graphs(bool on) noexcept;
+    // dense_onfly keep: the next steps are prompt steps (true; their dense sites read the tiled Q8_0 forms) or decode
+    // steps (false, the default; the NVFP4 images). No effect with off or free.
+    void set_dense_onfly_prompt(bool prompt) noexcept;
     void set_timing(bool on, bool ops) noexcept;
     // Turns the fast attention on or off for the next runs (a policy by prompt length in one process). On needs
     // fast_attention at construction (its buffers); returns whether it is on. A change drops the captured graphs.

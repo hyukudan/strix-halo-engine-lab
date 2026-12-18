@@ -1,6 +1,8 @@
 #pragma once
 #include "strix/token_sampling.hpp"
+#include "strix/serve/reasoning_effort.hpp"
 #include <array>
+#include <bitset>
 #include <atomic>
 #include <string>
 #include <string_view>
@@ -17,17 +19,19 @@ public:
     static unsigned budget(unsigned limit, unsigned effort, unsigned requested = 0) noexcept;
     ThinkingLoopGuard(unsigned close, unsigned limit, std::shared_ptr<LoopMetrics> metrics,
                       std::vector<unsigned> boundaries = {}, std::vector<unsigned> breakers = {},
-                      std::vector<unsigned> stops = {}, TokenBytes bytes = {}, unsigned threshold = 3)
+                      std::vector<unsigned> stops = {}, TokenBytes bytes = {}, unsigned threshold = 3,
+                      ThinkGuardPolicy policy = {})
         : close_(close), limit_(limit), metrics_(std::move(metrics)),
           boundaries_(std::move(boundaries)), breakers_(std::move(breakers)), stops_(std::move(stops)),
-          bytes_(std::move(bytes)), threshold_(threshold) {}
+          bytes_(std::move(bytes)), threshold_(threshold), policy_(policy) {}
     std::shared_ptr<SamplingHistory> fresh(unsigned limit) const override {
-        return std::make_shared<ThinkingLoopGuard>(close_, budget(limit, 75, limit_), metrics_,
-                                                   boundaries_, breakers_, stops_, bytes_, threshold_);
+        return std::make_shared<ThinkingLoopGuard>(close_, limit_ ? budget(limit, 75, limit_) : 0, metrics_,
+                                                   boundaries_, breakers_, stops_, bytes_, threshold_, policy_);
     }
     void commit(std::uint32_t token) noexcept override;
     LogitPatch patch() const noexcept override;
     std::unique_ptr<SamplingHistory> preview() const override;
+    bool live() const noexcept { return !closed_ || tail_; }
     float uniq4() const noexcept;
     const char* closure_reason() const noexcept { return reason_ ? reason_ : "off"; }
 private:
@@ -45,13 +49,17 @@ private:
     // A copyable streaming lexer. A marker or identifier can span several BPE pieces.
     TokenBytes bytes_;
     unsigned threshold_;
+    ThinkGuardPolicy policy_;
+    unsigned tail_ = 0;
+    std::bitset<128> echoes_;
+    void feed_dry(unsigned token) noexcept;
     struct Rechecks {
         std::array<char, 24> prefix{};
         std::array<char, 64> word{};
         std::array<std::uint64_t, 256> atoms{};
         unsigned prefix_size = 0, word_size = 0, next_atom = 0, ticks = 0, streak = 0;
         bool line_start = true, fenced = false, episode = false, sentence = false;
-        void push(std::string_view bytes) noexcept;
+        void push(std::string_view bytes, bool fence_only) noexcept;
         void finish_word() noexcept;
         void progress() noexcept { episode = false; streak = 0; }
     } checks_;
@@ -60,7 +68,8 @@ private:
 
 template<class Tokenizer>
 std::shared_ptr<ThinkingLoopGuard> make_thinking_guard(const std::shared_ptr<const Tokenizer>& tokenizer,
-        unsigned close, unsigned budget, std::shared_ptr<LoopMetrics> metrics, std::vector<unsigned> stops, unsigned threshold = 3) {
+        unsigned close, unsigned budget, std::shared_ptr<LoopMetrics> metrics, std::vector<unsigned> stops, unsigned threshold = 3,
+        ThinkGuardPolicy policy = {}) {
     std::vector<unsigned> boundaries, breakers;
     for (const auto* piece : {"\n", ".", "\n\n", ";", "{", "}"}) {
         const auto ids = tokenizer->encode(piece, false);
@@ -70,6 +79,6 @@ std::shared_ptr<ThinkingLoopGuard> make_thinking_guard(const std::shared_ptr<con
     }
     return std::make_shared<ThinkingLoopGuard>(close, budget, std::move(metrics),
         std::move(boundaries), std::move(breakers), std::move(stops),
-        [tokenizer](unsigned id) { return tokenizer->token_bytes(id); }, threshold);
+        [tokenizer](unsigned id) { return tokenizer->token_bytes(id); }, threshold, policy);
 }
 } // namespace strix::serve

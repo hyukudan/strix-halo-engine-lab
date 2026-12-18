@@ -516,6 +516,8 @@ std::string extended_case(const std::string& name){
     std::ostringstream out;out<<"CASE "<<name<<'\n';for(auto& t:witness::trace)out<<t<<'\n';
     for(unsigned i=0;i<tickets.size();++i){
         const auto stats=tickets[i]->stats();
+        if (name == "spec" && i == 0)
+            witness::check(stats.proposed > 0 && stats.accepted <= stats.proposed, "unarmed DSpark draft usage");
         witness::check(stats.generated_tokens==outputs[i].size(),"native receipt must replace logical publications");
         if(stats.finish!="cancelled" && tickets[i]->error().empty()){
             std::vector<unsigned> expected;

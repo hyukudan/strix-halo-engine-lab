@@ -97,7 +97,15 @@ struct TargetModel {
     EngramContract engram;
     std::vector<LayerAttributes> layers;
     ModelManifest manifest;
+    // A slim target whose routed banks a pack outside the GGUF binds (SlimRoutedBinder): that binder's receipt,
+    // e.g. "k2:ds41-expert-k21-v1:single:sha256-manifest:0123456789abcdef"; empty otherwise.
+    std::string slim_banks;
 };
+
+// A routed-expert source outside the GGUF that binds every routed bank of a slim target (the EXL3 trellis pack,
+// ds41_k2_slim.hpp). Called with the target's config, it checks that it binds every layer [0, num_hidden_layers) and
+// returns its receipt; it throws otherwise. An empty function binds nothing.
+using SlimRoutedBinder = std::function<std::string(const Config&)>;
 
 struct DraftModel {
     std::uint32_t stages = 0, block_size = 0, markov_rank = 0, noise_token_id = 0;
@@ -123,8 +131,13 @@ struct ExpectedTensor {
 // Full structural validation (metadata cross-checks, Engram contract, inventory: no missing, extra or
 // mismatched tensor). Throws std::invalid_argument naming the first violation.
 [[nodiscard]] TargetModel validate_target(const gguf::FileInfo& info);
-// Only for consumers that skip every routed bank in both the residency plan and the upload loop.
-[[nodiscard]] TargetModel validate_batch_target(const gguf::FileInfo& info, const weight::hybrid_rot_lut::Overlay& overlay);
+// Only for consumers that skip every routed bank in both the residency plan and the upload loop. A slim target needs
+// exactly one routed binder: the rot-lut overlay (its pack and checkpoint identities must match the slim manifest) or
+// `routed` (a pack outside the GGUF, recorded in TargetModel::slim_banks); the two are mutually exclusive.
+[[nodiscard]] TargetModel validate_batch_target(const gguf::FileInfo& info, const weight::hybrid_rot_lut::Overlay& overlay,
+                                                const SlimRoutedBinder& routed = {});
+// The same without a rot-lut overlay: a slim target needs `routed`.
+[[nodiscard]] TargetModel validate_routed_batch_target(const gguf::FileInfo& info, const SlimRoutedBinder& routed);
 [[nodiscard]] DraftModel validate_draft(const gguf::FileInfo& info, const Config& target);
 
 // The image tower file (`general.architecture = deepseek4-vision`): a pre-norm ViT (RMSNorm, fused qkv with bias,

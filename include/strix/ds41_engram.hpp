@@ -43,8 +43,8 @@ using EngramRowRequest = engram::RowRequest;
 using EngramReaderStats = engram::ReaderStats;
 
 // STRIX_DS41_ENGRAM_PAYLOAD_CACHE=1 enables a per-reader CLOCK cache and batch offset deduplication.
-// Default off. Budget is at most 1/64 of available host RAM and 256 MiB, including the fixed index;
-// STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB optionally lowers that budget. Unknown RAM disables caching.
+// Default off. Automatic budget is at most 1/64 of available host RAM and 256 MiB, including the fixed index;
+// STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB overrides it up to 8192 MiB and available RAM. Unknown RAM disables caching.
 [[nodiscard]] std::uint64_t engram_payload_cache_budget();
 
 // The shared reader on 264-byte rows. STRIX_DS41_ENGRAM_URING=0: worker threads instead of the read queue;

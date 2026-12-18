@@ -22,7 +22,8 @@ def section(begin, end):
 
 (out / 'graph_state.inc').write_text(section('    struct Graphs {', '    std::uint32_t runs_done'), encoding='utf-8')
 (out / 'graph_bind.inc').write_text(section('    auto& G = m.graphs;', '    bool capturing = false;'), encoding='utf-8')
-(out / 'pending.inc').write_text(section('    bool pf_pending = false;', '    PinnedBuffer params;'), encoding='utf-8')
+(out / 'pending.inc').write_text(section('    bool pf_pending = false;', '    void submit_engram(') +
+                                 section('    void cancel_pending_engram(', '    PinnedBuffer params;'), encoding='utf-8')
 (out / 'select.inc').write_text(section('    if (slot == m.sequence) return;', '\n}'), encoding='utf-8')
 
 source = (root / 'apps/cuda_ds41_prefill_main.cu').read_text(encoding='utf-8')

@@ -5,6 +5,7 @@
 #include "ds41_cuda_common.cuh"
 
 #include "strix/cuda/ds41_core.hpp"
+#include "strix/cuda/ds41_dense_nvfp4.hpp"
 
 #include <cmath>
 
@@ -194,6 +195,29 @@ void enqueue_shared_expert(const SharedExpertView& v, cudaStream_t stream) {
     d.out_stride = v.out_stride ? v.out_stride : hidden;
     d.pdl = v.pdl && tiled;
     enqueue_q8_0_a8(d, stream);
+}
+
+void enqueue_shared_expert_nvfp4(const SharedExpertView& v, const Nvfp4Dense& gate_up, const Nvfp4Dense& down, cudaStream_t stream) {
+    const std::uint32_t rows = v.x.rows, inter = gate_up.rows / 2U, hidden = gate_up.width;
+    require(rows > 0 && v.workspace && v.out && v.x.width == hidden && gate_up.rows == 2U * inter && inter % 32U == 0U &&
+                down.rows == hidden && down.width == inter,
+            "nvfp4 shared expert geometry");
+    const auto s = shared_scratch(v.workspace, rows, inter);
+    const A8Rows act{s.codes, s.deltas, s.sums, rows, inter, inter};
+    Nvfp4A8View g;
+    g.weight = gate_up;
+    g.count = 2U * inter;
+    g.x = v.x;
+    g.out = s.gate;
+    enqueue_nvfp4_a8(g, stream);
+    enqueue_swiglu_a8({s.gate, s.gate + inter, rows, inter, 2U * inter, v.limit, nullptr, act}, stream);
+    Nvfp4A8View d;
+    d.weight = down;
+    d.count = hidden;
+    d.x = act;
+    d.out = v.out;
+    d.out_stride = v.out_stride ? v.out_stride : hidden;
+    enqueue_nvfp4_a8(d, stream);
 }
 
 void enqueue_shared_expert_fused(const SharedExpertView& v, cudaStream_t stream) {

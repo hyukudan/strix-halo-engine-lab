@@ -1132,6 +1132,11 @@ and 24576 above 80, bounded by the request's remaining room.
 The separate `thinking_loop_guard` capability describes the token-changing
 `think-loop-guard-v2` policy. DeepSeek pair FAST and TURBO apply it during
 thinking, including at temperature zero. EXACT and baseline leave it off.
+Set `STRIX_THINK_LOOP_GUARD_V3=1` before startup to opt into
+`think-loop-guard-v3` on eligible routes (default 0). It matches spans across
+punctuation outside code fences and adds the `paragraph_loop` closure reason.
+After closure it penalizes spans with two prior matching continuations for
+1024 tokens, renewing that window on a hit. Later loops go unchecked after expiry.
 Set `strix.think_loop_guard` to `"off"` to disable the guard for one request.
 Explicit hard budgets remain independent. Penalties and bias precede the
 guard. The terminal `strix.closure_reason` reports `natural`, `budget`,
@@ -2012,6 +2017,19 @@ token 1.6 s against 1.8 s; one to four concurrent requests run the same order (n
 `STRIX_SERVE_ADMIT_FIRST_MIN_LIVE` moves the crossover and `STRIX_SERVE_ADMIT_FIRST_GAP_MS` the wait bound.
 `STRIX_DS41_SERVE_STEP_TRACE=1` prints one line per decode step, device prefill and held step. The rule is
 `serve::AdmitFirst` in `include/strix/serve/prompt_service.hpp`, engine neutral.
+
+**Due-first decode deadline (opt-in).** `STRIX_SERVE_DUE_FIRST_MS=D` (milliseconds, default 0 = off; interleave
+schedule only) holds a persistent decode deadline: the time since the decoding requests last advanced. The clock
+restarts only when a decode step runs or no request decodes, so a terminal prefill unit, a cancellation or an
+admission never erases the obligation of a decoder that is already waiting. Once that gap reaches `D`, the lead
+runs one decode step before it starts another prefill (task begin, direct short prefill or prefill group) and before
+an admit-first hold; the step restarts the clock, so the yielded prompt work runs on the next tick and cannot starve.
+A unit that is already running is not interrupted (`STRIX_DS41_SERVE_SERVICE_MS` bounds it), so the visible gap is
+about `max(D, unit) + one direct prefill` at worst instead of a terminal unit followed by a new prompt's prefill.
+Every prompt keeps its prefill path, pieces and units, so the generated tokens are the same in either order. The
+startup line `sched: due-first on` and the `due_first_ms` policy field report the value; `STRIX_DS41_SERVE_STEP_TRACE=1`
+prints a `steptrace due` line for every yielded tick. No C4/C8 gap receipt exists yet, so the switch stays opt-in.
+The rule is `serve::DecodeDeadline` in `include/strix/serve/prompt_service.hpp`, engine neutral.
 
 **Prefill chunks grouped by the decode cohort.** A server that prefills a new prompt in chunks between decode rounds
 pays a cost per prefill call on top of the cost per token, so many small chunks cost more per token than a few large

@@ -654,6 +654,45 @@ struct DeviceDrafter::Impl {
     std::optional<::strix::spec::dspark::shortlist_domain::Domain> sl;
     const char* sl_reason = "off";
     std::vector<::strix::spec::dspark::shortlist_domain::Edit> sl_edits;
+    // Two ranks with replicated histories (Options::replicated_history) and an explicit STRIX_DS41_DSPARK_SHORTLIST=1:
+    // the split head keeps the dynamic domain, halved by position as local_rows() halves any domain. set_rank first
+    // exchanges both ranks' admission words (shortlist::split_admission_word; unequal words throw on both ranks), so the
+    // per-draft exchanges below run on both ranks or on neither. Every draft then exchanges an 8-byte digest of its lanes'
+    // contexts, anchors, depths, decisions and domains; both ranks compare and throw on a mismatch (each sees the other's
+    // digest, so neither goes on to an exchange the other would not make).
+    bool replicated_history = false;
+    [[nodiscard]] bool split_shortlist() const noexcept {
+        return world == 2U && shortlist::split_admitted(sl_settings, replicated_history);
+    }
+    static void sl_mix(std::uint64_t& key, std::uint64_t v) noexcept { key = (key ^ v) * 1099511628211ULL; }
+    // One lane of a draft's digest: the selected context's domain, the draft depth and the decision taken for it.
+    void sl_digest_lane(std::uint64_t& key, std::uint32_t sequence, std::uint32_t token, std::uint32_t depth,
+                        bool full) const noexcept {
+        sl_mix(key, sequence);
+        sl_mix(key, token);
+        sl_mix(key, depth);
+        sl_mix(key, sl.has_value() ? 1U : 0U);
+        sl_mix(key, full ? 1U : 0U);
+        sl_mix(key, core);
+        sl_mix(key, extra_host.size());
+        for (const auto id : extra_host) sl_mix(key, id);
+    }
+    static constexpr std::uint64_t sl_digest_seed = 14695981039346656037ULL;
+    std::array<std::uint32_t, 2> sl_agree_host{};
+    Buffer<std::uint32_t> sl_agree, sl_agree_peer;  // allocated at the first split-shortlist draft
+    void sl_agree_check(std::uint64_t key) {
+        if (sl_agree.count == 0U) {
+            sl_agree = Buffer<std::uint32_t>(2U);
+            sl_agree_peer = Buffer<std::uint32_t>(2U);
+        }
+        sl_agree_host = {static_cast<std::uint32_t>(key), static_cast<std::uint32_t>(key >> 32U)};
+        sl_agree.upload(sl_agree_host.data(), 2U, stream);
+        exchange(stream, sl_agree.data, sl_agree_peer.data, 2U * sizeof(std::uint32_t));
+        const auto peer = sl_agree_peer.download(stream);
+        if (peer[0] != sl_agree_host[0] || peer[1] != sl_agree_host[1])
+            throw std::runtime_error("ds41 dspark shortlist-split: the ranks' draft domains or decisions differ "
+                                     "(histories are not replicated; STRIX_DS41_DSPARK_SHORTLIST=0 restores the full head)");
+    }
     // A draft whose shortlist decision is the full head: the whole vocabulary is the domain while it runs (the packed
     // extras stay resident and return with the scope; the candidate chain re-derives H for each domain).
     struct FullHead {
@@ -834,6 +873,7 @@ struct DeviceDrafter::Impl {
             memlog_stages_expected = stage_bytes;
             memlog("members (head weights + scratch)", gtt_mark, f.weights - stage_bytes + f.scratch);
         }
+        replicated_history = opts.replicated_history;
         check(hipStreamCreate(&stream), "stream");
         for (std::uint32_t s = 0; s < stages; ++s) {
             const auto& h = w.stage[s];
@@ -936,9 +976,17 @@ struct DeviceDrafter::Impl {
     }
 
     ~Impl() {
-        if (group_open || !programs.empty()) (void)hipStreamSynchronize(stream);
+        const bool fenced = std::any_of(rope_ring.begin(), rope_ring.end(), [](const RopeSlot& r) { return r.armed; }) ||
+                            std::any_of(append_fences.begin(), append_fences.end(), [](const AppendFence& f) { return f.armed; });
+        if (group_open || !programs.empty() || fenced) (void)hipStreamSynchronize(stream);
         programs.clear();
         if (group_event) (void)hipEventDestroy(group_event);
+        for (auto& r : rope_ring)
+            if (r.done) (void)hipEventDestroy(r.done);
+        for (auto& f : append_fences) {
+            if (f.producer) (void)hipEventDestroy(f.producer);
+            if (f.done) (void)hipEventDestroy(f.done);
+        }
         (void)hipStreamDestroy(stream);
     }
 
@@ -981,7 +1029,19 @@ struct DeviceDrafter::Impl {
     // kernel when the staged rows do not fit in LDS, 2 = the wide-row kernel for every multi-row linear.
     unsigned wide_rows = 1;
     bool gpu_routes = true;     // STRIX_DS41_DSPARK_GPU_ROUTES=0 builds the MoE routes on the host
-    std::vector<float> rope_host;
+    // Ungrouped RoPE uploads stage their host rows in a small ring retired by events: a slot's host vector is
+    // rewritten only after the event recorded behind its previous upload has completed (normally long ago), in
+    // place of a whole-stream host wait per append, which also waited for the producer dependency, the main
+    // projection and the norm the append had just enqueued. EXACT: the same rows, the same upload, the same stream
+    // order; only the host's wait moves.
+    struct RopeSlot {
+        std::vector<float> host;
+        hipEvent_t done = nullptr;
+        bool armed = false;
+    };
+    static constexpr std::size_t rope_slots = 4U;
+    std::array<RopeSlot, rope_slots> rope_ring{};
+    std::size_t rope_cursor = 0;
     static void fill_rope(std::uint64_t first, std::uint32_t rows, std::span<float> t) {
         for (std::uint32_t r = 0; r < rows; ++r) {
             const auto row = rope_row(first + r);
@@ -995,6 +1055,16 @@ struct DeviceDrafter::Impl {
     // upload keeps its own wait and the shared staging vectors below.
     bool group_open = false;
     hipEvent_t group_event = nullptr;
+    // append_hidden_device: producer -> drafter (`producer`) and append -> producer (`done`) events. A pair is
+    // re-recorded only after its previous `done` completed (which implies its `producer` did, as the drafter's stream
+    // waited for it), so no event is recorded while an earlier record of it may still be pending.
+    struct AppendFence {
+        hipEvent_t producer = nullptr;
+        hipEvent_t done = nullptr;
+        bool armed = false;
+    };
+    std::array<AppendFence, 4> append_fences{};
+    std::size_t append_cursor = 0;
     std::deque<std::vector<float>> leased_rope;
     std::deque<std::vector<std::uint32_t>> leased_ids;
     void settle_group() {
@@ -1012,10 +1082,21 @@ struct DeviceDrafter::Impl {
             rope_table.upload(host.data(), host.size(), stream);
             return;
         }
-        check(hipStreamSynchronize(stream), "rope table reuse");
-        rope_host.resize(static_cast<std::size_t>(rows) * rope_dim);
-        fill_rope(first, rows, rope_host);
-        rope_table.upload(rope_host.data(), rope_host.size(), stream);
+        auto& slot = rope_ring[rope_cursor];
+        rope_cursor = (rope_cursor + 1U) % rope_slots;
+        if (!slot.done) check(hipEventCreateWithFlags(&slot.done, hipEventDisableTiming), "rope slot event");
+        if (slot.armed) {
+            check(hipEventSynchronize(slot.done), "rope slot reuse");
+            slot.armed = false;
+        }
+        slot.host.resize(static_cast<std::size_t>(rows) * rope_dim);
+        fill_rope(first, rows, slot.host);
+        rope_table.upload(slot.host.data(), slot.host.size(), stream);
+        if (const auto status = hipEventRecord(slot.done, stream); status != hipSuccess) {
+            (void)hipStreamSynchronize(stream);  // the submitted copy may still read the slot: drain before reporting
+            check(status, "rope slot record");
+        }
+        slot.armed = true;
     }
     // kv entries of `rows` rows whose kv projection is already in kv.data: into the ring or `linear`.
     void kv_entries_from_kv(const DeviceStage& s, std::uint32_t rows, std::uint64_t first, std::uint8_t* linear) {
@@ -1321,26 +1402,39 @@ struct DeviceDrafter::Impl {
     // than C positions, or a row of either half has a nonfinite logit (its count is not C). Both ranks decide alike:
     // same domain, and the counts of both halves are in both ranks' payloads.
     bool cand_head(std::uint32_t rows, const HeadIo& io) {
+        auto* own = cs.pay[0].data;
+        auto* peer = cs.pay[1].data;
+        const auto bytes = select_payload(rows, io.logits, own, peer);
+        if (!bytes) return false;
+        if (world > 1U) exchange(stream, own, peer, bytes);
+        read_counts(own, peer, cs.counts.data());
+        check(hipStreamSynchronize(stream), "markov cand counts");
+        if (!gate::admitted(cs.counts.data(), cs.counts.data() + block_size, rows, mcfg.C)) return false;
+        chain_payload(rows, io, own, peer);
+        return true;
+    }
+    std::size_t select_payload(std::uint32_t rows, const float* row_logits, unsigned char* own, unsigned char* peer) {
         const auto size = core + static_cast<std::uint32_t>(extra_host.size()), half = (size + 1U) / 2U;
-        if (size - half < mcfg.C) return false;
+        if (size - half < mcfg.C) return 0U;
         cand_h(half);
         const auto l = local_rows();
-        unsigned char *own = cs.pay[0].data, *peer = cs.pay[1].data;
-        const std::uint32_t mine = world == 1U ? 0U : rank, other = 1U - mine;
+        const std::uint32_t mine = world == 1U ? 0U : rank;
         if (world == 1U) {
-            cand_select(half_view(0U, half, l, io.logits), rows, 0U, own);
-            cand_select(half_view(half, size, l, io.logits), rows, 1U, peer);
+            cand_select(half_view(0U, half, l, row_logits), rows, 0U, own);
+            cand_select(half_view(half, size, l, row_logits), rows, 1U, peer);
         } else {
-            cand_select(rank == 0U ? half_view(0U, half, l, io.logits) : half_view(half, size, l, io.logits), rows, mine, own);
+            cand_select(rank == 0U ? half_view(0U, half, l, row_logits) : half_view(half, size, l, row_logits), rows, mine, own);
         }
         check(hipGetLastError(), "markov cand select");
-        if (world > 1U) exchange(stream, own, peer, mc::payload_bytes(mcfg.C, block_size, cs.hmax));
+        return mc::payload_bytes(mcfg.C, block_size, cs.hmax);
+    }
+    void read_counts(const unsigned char* own, const unsigned char* peer, std::uint32_t* counts) {
         const std::size_t counts_at = std::size_t{block_size} * mcfg.C * 4U;  // Payload::counts
-        check(hipMemcpyAsync(cs.counts.data(), own + counts_at, block_size * 4U, hipMemcpyDeviceToHost, stream), "markov cand counts");
-        check(hipMemcpyAsync(cs.counts.data() + block_size, peer + counts_at, block_size * 4U, hipMemcpyDeviceToHost, stream), "markov cand counts");
-        check(hipStreamSynchronize(stream), "markov cand counts");
-        for (std::uint32_t k = 0; k < rows; ++k)
-            if (cs.counts[k] != mcfg.C || cs.counts[block_size + k] != mcfg.C) return false;
+        check(hipMemcpyAsync(counts, own + counts_at, block_size * 4U, hipMemcpyDeviceToHost, stream), "markov cand counts");
+        check(hipMemcpyAsync(counts + block_size, peer + counts_at, block_size * 4U, hipMemcpyDeviceToHost, stream), "markov cand counts");
+    }
+    void chain_payload(std::uint32_t rows, const HeadIo& io, unsigned char* own, unsigned char* peer) {
+        const std::uint32_t mine = world == 1U ? 0U : rank, other = 1U - mine;
         const auto nh_own = static_cast<std::uint32_t>(cs.hid[mine].size()), nh_peer = static_cast<std::uint32_t>(cs.hid[other].size());
         const std::uint32_t nb = (2U * mcfg.C + nh_own + nh_peer + 7U) / 8U;
         for (std::uint32_t k = 0; k < rows; ++k) {
@@ -1350,7 +1444,6 @@ struct DeviceDrafter::Impl {
         }
         STRIX_HIP_LAUNCH_GGL(Wave32, markov_rows_kernel, dim3(rows), dim3(256), 0, stream, transition_token_embedding.data, io.tokens, io.markov);
         check(hipGetLastError(), "markov cand chain");
-        return true;
     }
     // The candidate chain admitted on the device (one rank): the same selection, chain kernels and markov rows as
     // cand_head, with no host wait; both payloads' counts go to `counts` on the stream. A refused chain writes no token
@@ -1688,9 +1781,34 @@ struct DeviceDrafter::Impl {
                 }
             }
         }
-        for (std::uint32_t i = 0; i < lanes; ++i) {
+        // A lane's domain determines its H width. Pack just its actual payload,
+        // skipping small domains (the ordinary full chain on both ranks).
+        const bool pair = world == 2U && mcfg.cand && lanes >= 2U && lanes <= 4U;
+        std::array<std::size_t, 5> offsets{};
+        const auto lane_logits = [&](std::uint32_t i, const LocalRows& local) {
             const auto& lane = pass.lanes[i];
             const auto& g = pass.groups[lane.group];
+            return b.logits.data + g.logit_offset + std::size_t{lane.head_row0 - g.row0} * local.core_count;
+        };
+        if (pair) {
+            for (std::uint32_t i = 0; i < lanes; ++i) {
+                const auto& lane = pass.lanes[i];
+                select_context(lane.sequence);
+                std::optional<FullHead> full_scope;
+                if (lane_full[lane.request] != 0U) full_scope.emplace(*this);
+                offsets[i + 1U] = offsets[i] + select_payload(lane.depth, lane_logits(i, local_rows()),
+                    cs.pay[0].data + offsets[i], cs.pay[1].data + offsets[i]);
+            }
+            if (offsets[lanes]) {
+                exchange(stream, cs.pay[0].data, cs.pay[1].data, offsets[lanes]);
+                for (std::uint32_t i = 0; i < lanes; ++i)
+                    if (offsets[i] != offsets[i + 1U])
+                        read_counts(cs.pay[0].data + offsets[i], cs.pay[1].data + offsets[i], gate_counts.slot(i));
+                check(hipStreamSynchronize(stream), "markov batch cand counts");
+            }
+        }
+        for (std::uint32_t i = 0; i < lanes; ++i) {
+            const auto& lane = pass.lanes[i];
             select_context(lane.sequence);
             std::optional<FullHead> full_scope;
             if (lane_full[lane.request] != 0U) full_scope.emplace(*this);
@@ -1698,10 +1816,21 @@ struct DeviceDrafter::Impl {
             std::uint32_t* lane_token = lane_tokens + std::size_t{lane.request} * token_words;
             float* lane_markov = b.markov.data + std::size_t{lane.row0} * markov_rank;
             float* lane_confidence = b.confidence.data + lane.row0;
-            const bool lane_gated =
-                head_chain(lane.depth, HeadIo{b.logits.data + g.logit_offset + std::size_t{lane.head_row0 - g.row0} * local.core_count, lane_token, lane_markov,
-                                              b.hx.data + std::size_t{lane.head_row0} * hidden, lane_confidence},
-                           counts_on ? gate_counts.slot(lane.request) : nullptr);
+            const HeadIo io{lane_logits(i, local), lane_token, lane_markov,
+                            b.hx.data + std::size_t{lane.head_row0} * hidden, lane_confidence};
+            bool lane_gated = false;
+            if (pair) {
+                if (offsets[i] != offsets[i + 1U] && gate_counts.admitted(i, lane.depth, mcfg.C)) {
+                    // Selection of a subsequent lane may have replaced the H tables.
+                    cand_h((core + static_cast<std::uint32_t>(extra_host.size()) + 1U) / 2U);
+                    chain_payload(lane.depth, io, cs.pay[0].data + offsets[i], cs.pay[1].data + offsets[i]);
+                } else {
+                    full_chain(lane.depth, io);
+                }
+                enqueue_confidence(confidence.data, io.x, io.markov, lane.depth, io.confidence_out, stream);
+            } else {
+                lane_gated = head_chain(lane.depth, io, counts_on ? gate_counts.slot(lane.request) : nullptr);
+            }
             gated[lane.request] = static_cast<std::uint8_t>(lane_gated);
             auto* storage = reinterpret_cast<std::byte*>(replies + lane.request);
             check(hipMemcpyAsync(storage + offsetof(DraftReply, tokens), lane_token, (lane.depth + 1U) * sizeof(std::uint32_t),
@@ -1725,11 +1854,12 @@ void DeviceDrafter::set_vocabulary(const Vocab& requested) {
     auto& m = *impl_;
     // TP2 splits packed positions, not global token IDs. Owner-local histories can
     // disagree on slot contents, split point and full-head fallback. The candidate
-    // exchange cannot reconcile those differences, so keep the common full domain
-    // until the ranks synchronize edits and fallback before scoring (see set_rank).
+    // exchange cannot reconcile those differences, so two ranks keep the common full domain
+    // unless the caller replicates histories and the switch opts in (split_shortlist(); each
+    // draft then checks the ranks' agreement before scoring, see set_rank).
     m.sl.reset();
     const auto admission = shortlist::admit(m.sl_settings.requested, requested.core == vocab && requested.extra.empty(),
-                                            sequences(), m.world);
+                                            sequences(), m.world, shortlist::split_admitted(m.sl_settings, m.replicated_history));
     m.sl_reason = admission.reason;
     Vocab shortlisted;
     if (admission.on) {
@@ -1769,11 +1899,24 @@ std::size_t DeviceDrafter::add_vocabulary(std::span<const std::uint32_t> ids) {
 }
 void DeviceDrafter::set_rank(std::uint32_t rank, std::uint32_t world, RankExchange exchange) {
     if (world == 0U || world > 2U || rank >= world || (world == 2U && !exchange)) throw std::invalid_argument("ds41 dspark rank");
+    // Replicated histories (a pair-level option both ranks pass alike): agree the split-shortlist admission once, before
+    // any draft or domain install, so a rank-local switch cannot leave one rank making per-draft digest exchanges its
+    // peer does not make. Unequal words throw on both ranks (shortlist::split_agreed).
+    if (world == 2U && impl_->replicated_history) {
+        const auto word = shortlist::split_admission_word(impl_->sl_settings, true);
+        Buffer<std::uint32_t> mine(word.data(), word.size()), theirs(word.size());
+        exchange(impl_->stream, mine.data, theirs.data, sizeof(word));
+        const auto got = theirs.download(impl_->stream);
+        shortlist::SplitWord peer{};
+        std::copy(got.begin(), got.end(), peer.begin());
+        (void)shortlist::split_agreed(word, peer);
+    }
     impl_->rank = rank;
     impl_->world = world;
     impl_->exchange = std::move(exchange);
-    // Prompt history can be owner-local. Retire every dynamic domain before a cooperative head.
-    if (world == 2U) {
+    // Prompt history can be owner-local. Retire every dynamic domain before a cooperative head, unless the caller
+    // replicates histories and the switch opts in (the domains stay; each draft checks the ranks agree).
+    if (world == 2U && !impl_->split_shortlist()) {
         const auto retire = [](auto& ctx) {
             if (!ctx.sl) return;
             ctx.sl.reset();
@@ -2014,12 +2157,44 @@ void DeviceDrafter::append_hidden_device(const float* main_hidden, std::uint32_t
     auto& m = *impl_;
     if (rows == 0U || rows > Impl::max_rows || !main_hidden) throw std::invalid_argument("ds41 dspark append geometry");
     m.settle_group();
-    if (stream) check(hipStreamSynchronize(as_stream(stream)), "producer");
-    else check(hipDeviceSynchronize(), "producer");
-    m.q8_linear(m.main_proj, main_hidden, rows, m.proj.data);
-    enqueue_rms_norm(m.proj.data, rows, hidden, m.main_norm.data, m.main_x.data, m.stream);
-    m.append_device(m.main_x.data, rows);
-    check(hipStreamSynchronize(m.stream), "append");
+    if (!stream || as_stream(stream) == m.stream) {  // legacy null stream (or the drafter's own): the host waits
+        if (stream) check(hipStreamSynchronize(as_stream(stream)), "producer");
+        else check(hipDeviceSynchronize(), "producer");
+        m.q8_linear(m.main_proj, main_hidden, rows, m.proj.data);
+        enqueue_rms_norm(m.proj.data, rows, hidden, m.main_norm.data, m.main_x.data, m.stream);
+        m.append_device(m.main_x.data, rows);
+        check(hipStreamSynchronize(m.stream), "append");
+        return;
+    }
+    // Device-side ordering in place of the two host waits (same kernels, same inputs, same order on the drafter's
+    // stream, so the context bits are unchanged): the drafter's stream runs behind everything the producer enqueued so
+    // far (the staged rows), and the producer's stream runs behind this append, so a later write of the staging rows
+    // on the producer's stream (DeviceTapStaging::stage, SpecTailDrafter::stage) cannot overtake their reads. Work the
+    // host enqueues next on the drafter's stream (the draft) is ordered after the append by the stream itself. The RoPE
+    // rows' host vector is retired by its ring slot's event and the event pair by its own completion, so nothing here
+    // waits on the host.
+    auto& fence = m.append_fences[m.append_cursor];
+    m.append_cursor = (m.append_cursor + 1U) % m.append_fences.size();
+    if (!fence.producer) check(hipEventCreateWithFlags(&fence.producer, hipEventDisableTiming), "append event");
+    if (!fence.done) check(hipEventCreateWithFlags(&fence.done, hipEventDisableTiming), "append event");
+    if (fence.armed) {
+        check(hipEventSynchronize(fence.done), "append event reuse");
+        fence.armed = false;
+    }
+    check(hipEventRecord(fence.producer, as_stream(stream)), "append producer event");
+    check(hipStreamWaitEvent(m.stream, fence.producer, 0U), "append producer dependency");
+    try {
+        m.q8_linear(m.main_proj, main_hidden, rows, m.proj.data);
+        enqueue_rms_norm(m.proj.data, rows, hidden, m.main_norm.data, m.main_x.data, m.stream);
+        m.append_device(m.main_x.data, rows);
+        check(hipEventRecord(fence.done, m.stream), "append done event");
+        fence.armed = true;
+        check(hipStreamWaitEvent(as_stream(stream), fence.done, 0U), "append consumer dependency");
+    } catch (...) {
+        (void)hipStreamSynchronize(m.stream);  // retire `producer` and staged reads on any error
+        fence.armed = false;
+        throw;
+    }
 }
 
 DeviceTapStaging::DeviceTapStaging(DeviceDrafter& drafter, std::uint32_t slots,
@@ -2028,7 +2203,10 @@ DeviceTapStaging::DeviceTapStaging(DeviceDrafter& drafter, std::uint32_t slots,
     check(hipMalloc(reinterpret_cast<void**>(&buffer_), bytes(slots)), "tap staging");
 }
 
-DeviceTapStaging::~DeviceTapStaging() { (void)hipFree(buffer_); }
+DeviceTapStaging::~DeviceTapStaging() {
+    if (target_stream_) (void)hipStreamSynchronize(as_stream(target_stream_));
+    (void)hipFree(buffer_);
+}
 
 void DeviceTapStaging::stage(std::uint32_t slot, std::array<const float*, 3> taps, std::uint32_t first,
                             std::uint32_t count, void* stream) {
@@ -2038,6 +2216,9 @@ void DeviceTapStaging::stage(std::uint32_t slot, std::array<const float*, 3> tap
     if (drafter_.group_open()) drafter_.settle_group();
     auto& rows = rows_.at(slot);
     if (count > capacity - rows) flush(slot);
+    // A flush made target_stream_ wait for the drafter's reads of the staging rows (append_hidden_device); a write on
+    // another stream waits for them on the host instead.
+    if (stream != target_stream_ && target_stream_) check(hipStreamSynchronize(as_stream(target_stream_)), "staging reuse");
     const auto at = std::size_t{first} * row_elements_;
     auto* out = buffer_ + (std::size_t{slot} * capacity + rows) * main_width;
     enqueue_main_hidden(taps[0] + at, taps[1] + at, taps[2] + at, count, out, stream);
@@ -2074,8 +2255,14 @@ Draft DeviceDrafter::draft(std::uint32_t token, bool keep_logits, DraftTimes* ti
         m.gate_counts.reserve(1U);
         counts = m.gate_counts.slot(0U);
     }
-    if (m.sl && token < vocab &&
-        m.sl->decide(token).head == ::strix::spec::dflash::shortlist::HeadKind::full) {  // shortlist: the full head now
+    const bool full_now = m.sl && token < vocab &&
+                          m.sl->decide(token).head == ::strix::spec::dflash::shortlist::HeadKind::full;
+    if (m.split_shortlist()) {  // two ranks over one shortlist domain: both must hold the same domain and decision
+        std::uint64_t key = Impl::sl_digest_seed;
+        m.sl_digest_lane(key, m.active, token, depth, full_now);
+        m.sl_agree_check(key);
+    }
+    if (full_now) {  // shortlist: the full head now
         const Impl::FullHead full(m);
         return draft_impl(token, keep_logits, times, depth, nullptr, nullptr, nullptr, counts, nullptr);
     }
@@ -2114,6 +2301,8 @@ std::vector<Draft> DeviceDrafter::draft_batch(std::span<const DraftRequest> requ
     std::vector<batch::LaneRequest> lane_requests(count);
     std::vector<Impl::LaneState> lane_states(count);
     std::vector<std::uint8_t> lane_full(count, 0U);
+    const bool split_check = m.split_shortlist();
+    std::uint64_t split_key = Impl::sl_digest_seed;
     for (std::size_t i = 0; i < count; ++i) {
         select(requests[i].sequence);
         tokens[i * token_words] = requests[i].token;
@@ -2123,15 +2312,26 @@ std::vector<Draft> DeviceDrafter::draft_batch(std::span<const DraftRequest> requ
             m.sl && requests[i].token < vocab &&
             m.sl->decide(requests[i].token).head == ::strix::spec::dflash::shortlist::HeadKind::full;
         lane_full[i] = static_cast<std::uint8_t>(full_now);
+        if (split_check) m.sl_digest_lane(split_key, requests[i].sequence, requests[i].token, requests[i].depth, full_now);
         const std::uint32_t eff_core = full_now ? vocab : m.core;
         const std::uint32_t eff_extra = full_now ? 0U : static_cast<std::uint32_t>(m.extra_host.size());
         lane_requests[i] = {requests[i].sequence, requests[i].depth, eff_core, eff_extra};
         lane_states[i] = m.lane_state();
     }
+    if (split_check) m.sl_agree_check(split_key);  // one digest exchange for every lane of the call
     const auto schedule = batch::plan(lane_requests, m.bcfg, batch::Eligibility{m.world, m.gpu_routes, m.bs ? m.bs->lanes : 0U, m.shard_count < max_experts});
     m.bstats.reason = schedule.reason;
     // Device-admitted candidate chains: lane i's counts in pinned slot i, tested once after the replies' wait.
     const bool counts_on = m.device_gate();
+    if (schedule.batched && m.world == 2U && m.mcfg.cand) {
+        std::size_t width = 0;
+        for (const auto& pass : schedule.passes)
+            if (pass.lanes.size() >= 2U && pass.lanes.size() <= 4U) width = std::max(width, pass.lanes.size());
+        m.gate_counts.reserve(width);
+        const auto bytes = width * mc::payload_bytes(m.mcfg.C, block_size, m.mcfg.H);
+        for (auto& pay : m.cs.pay)
+            if (pay.count < bytes) pay = Buffer<unsigned char>(bytes);
+    }
     if (counts_on) m.gate_counts.reserve(count);
     std::vector<std::uint8_t> gated(count, 0U);
     const auto slot = [&](std::size_t i) { return counts_on ? m.gate_counts.slot(i) : nullptr; };

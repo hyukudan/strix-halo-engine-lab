@@ -1,0 +1,123 @@
+#pragma once
+#include "strix/exec/layer_span_prefill.hpp"
+#include "strix/serve/json.hpp"
+#include <array>
+#include <limits>
+
+namespace strix::deepseek41 {
+// Reduce residency inside the recipe budget so the shared UMA check sees
+// landing space and 512 MiB of transient headroom in addition to deferred
+// allocations. Only EP2 still owes the reset, reader and control buffers.
+constexpr std::uint64_t native_buffer_slots(unsigned world, std::uint64_t stride,
+                                            unsigned landings, unsigned queue) {
+    constexpr std::uint64_t mib = 1ULL << 20;
+    const auto extra = world == 2 ? stride + ((1ULL + queue) * 16 + 1) * mib : 0ULL;
+    return landings + (extra + 512 * mib + stride - 1) / stride;
+}
+
+// One previous local row per layer. Empty EP unions invalidate stale advice.
+struct NativeRouteHistory {
+    struct Row {
+        std::array<std::uint32_t, 6> ids{};
+        unsigned count = 0;
+    };
+    std::array<Row, 40> rows{};
+    template<class Submit>
+    void suggest(unsigned layer, Submit submit) const {
+        for (unsigned next = layer + 1; next <= layer + 2 && next < rows.size(); ++next)
+            if (rows[next].count) submit(next, rows[next]);
+    }
+};
+
+// disk_read_ns sums concurrent readers. Only service wait is exposed to
+// verification. Bytes per nanosecond are decimal GB/s for ExpertWindow.
+inline double native_exposed_gbps(std::uint64_t bytes, std::uint64_t wait_ns) {
+    return wait_ns ? static_cast<double>(bytes) / static_cast<double>(wait_ns) : 0.0;
+}
+
+struct NativeLookahead {
+    unsigned min_rows = 0;
+    std::string prior;
+};
+
+struct NativeExpertSlice {
+    unsigned world, rank, first, count;
+
+    void validate() const {
+        if ((world != 1 && world != 2) || rank >= world || count != 384 / world || first != rank * count)
+            throw std::invalid_argument("invalid native expert partition");
+    }
+
+    [[nodiscard]] NativeLookahead lookahead(const serve::Json& descriptor) const {
+        validate();
+        const auto* config = descriptor.find("x-lookahead");
+        if (!config) return {};
+        const auto* minimum = config->find("min_rows");
+        if (!minimum || (minimum->as_int() != 3 && minimum->as_int() != 4))
+            throw std::invalid_argument("lookahead min_rows must be 3 or 4");
+        NativeLookahead result{static_cast<unsigned>(minimum->as_int()), {}};
+        if (const auto* files = config->find("priors")) {
+            if (files->as_array().size() != world)
+                throw std::invalid_argument("lookahead requires one prior per rank");
+            result.prior = files->as_array().at(rank).as_string();
+            if (result.prior.empty()) throw std::invalid_argument("empty lookahead prior path");
+        }
+        return result;
+    }
+
+    // The global descriptor has already passed TierStream validation. Keep
+    // the original source and physical stride, including any file padding.
+    void slice_layer(serve::Json& bank) const {
+        if (world == 1) return;
+        bank.set("n_units", static_cast<int>(count));
+        for (auto& [key, value] : bank.as_object()) {
+            if (key == "parts") {
+                auto& part = value.as_array().at(0);
+                const auto offset = part.find("offset")->as_int();
+                const auto stride = part.find("stride") ? part.find("stride")->as_int() : part.find("bytes")->as_int();
+                if (offset < 0 || stride <= 0 || first > (std::numeric_limits<std::int64_t>::max() - offset) / stride)
+                    throw std::invalid_argument("native expert offset overflow");
+                part.set("offset", offset + first * stride);
+            } else if ((key == "hash" || key == "benefit") && value.size()) {
+                const auto& entries = value.as_array();
+                if (entries.size() != 384) throw std::invalid_argument("invalid native expert metadata");
+                value = serve::Json::Array(entries.begin() + first, entries.begin() + first + count);
+            } else if (key == "router" && value.find("rows") && value.find("rows")->as_int()) {
+                value.set("rows", static_cast<int>(count));
+            }
+        }
+    }
+};
+}
+
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+#include "strix/hip_ds41_prefill.hpp"
+#include "strix/spec/expert_window.hpp"
+#include <filesystem>
+#include <memory>
+
+namespace strix::deepseek41 {
+// One context per target. Prefill borrows the target's slot arena.
+class HipTierSite {
+public:
+    HipTierSite(const std::filesystem::path& descriptor, NativeExpertSlice slice);
+    ~HipTierSite();
+    static std::string slim_identity(const std::filesystem::path& descriptor);
+    ds41::PrefillMoeWeights weights(unsigned layer, float limit) const;
+    void decode(unsigned layer, const std::uint32_t* ids, unsigned rows,
+                ds41::GateUpView gate, ds41::RoutesProductView down, void* stream);
+    void bind_warm(const ::strix::exec::SpanPolicy& policy);
+    void hold(unsigned layer, unsigned end);
+    void hold_union(unsigned layer, std::span<const unsigned> ids, unsigned k, double coverage, unsigned warm,
+                    std::span<const unsigned> predictions);
+    void hint_window(std::span<const std::uint32_t> tokens);
+    void advance(unsigned layer, void* stream, bool partial = false);
+    void drain(void* stream) noexcept;
+    spec::ExpertWindow price() const;
+    const std::string& identity() const;
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
+}
+#endif

@@ -8,7 +8,10 @@
 //       core::trellis::reference_bits) with the DS41 clamped SwiGLU: relative L2 error < 1e-2 (FP16 activations);
 //   (4) the routed engine form (enqueue_routed: entries grouped per expert, raw unweighted slots) == the entry form,
 //       bitwise: y from the raw slots with the finish's weighted sum order equals enqueue_k2_down_finish's y;
-//   (5) a uniform layer through the descriptor instantiation (the K2 pack with desc forced) == its uniform kernels.
+//   (5) a uniform layer through the descriptor instantiation (the K2 pack with desc forced) == its uniform kernels;
+//   (6) 1031 routed rows: every prefill pass width == the 64-row scalar slots, bitwise; the FP16 WMMA prompt form
+//       (k21-wmma-f16-v2): short passes scalar bitwise, repeatable, invariant to the chunk grouping of the rows, rel L2
+//       < 1e-3 vs the scalar slots and < 1e-2 vs float64 slots.
 // Usage: strix-hip-ds41-k2-experts-tests [scratch dir]   (writes synthetic packs there, removes them at the end)
 #include "strix/hip_ds41_k2_experts.hpp"
 
@@ -209,12 +212,34 @@ bool run_case(const Case& cs, const std::filesystem::path& root, std::mt19937& r
                 yr[std::size_t{r} * g.hidden + n] = out;
             }
         same_routed = uniform_ok && std::memcmp(yr.data(), y1.data(), 4 * ny) == 0;
+        // Compare R1 slots before weighting, including the expert shared by both routed rows.
+        k2::Experts single;
+        single.load({dir, 0U, 1U, g, kTopK, 1U, false});
+        HIP_OK(hipMemset(draw, 0xff, raw.size() * sizeof(float)));
+        for (unsigned r = 0; r < kRows; ++r)
+            single.enqueue(0U, dx + r * g.hidden, rv.ids + r * kTopK, draw + r * kTopK * g.hidden, 1U, 10.0F, nullptr);
+        const auto actual = download(draw, raw.size());
+        if (std::memcmp(raw.data(), actual.data(), raw.size() * sizeof(float))) {
+            std::fprintf(stderr, "K2GPU R1 raw slot mismatch\n");
+            same_routed = false;
+        }
         HIP_OK(hipFree(dws));
         k2::free_layer(L);
     }
-    // Mixed bank, uneven expert groups and a tail on every pass width.
+    // float64 output of expert e on one input row (unweighted): the EXL3 linears with the DS41 clamped SwiGLU.
+    auto expert_ref = [&](const std::vector<double>& xd, unsigned e) {
+        const auto gt = linear_ref(T[e][0], cs.bits(e, 0), SU[e][0], SV[e][0], xd, g.hidden, g.inter);
+        const auto ut = linear_ref(T[e][1], cs.bits(e, 1), SU[e][1], SV[e][1], xd, g.hidden, g.inter);
+        std::vector<double> hh(g.inter);
+        for (unsigned i = 0; i < g.inter; ++i) {
+            const double gg = std::min(gt[i], 10.0), uu = std::max(-10.0, std::min(ut[i], 10.0));
+            hh[i] = gg / (1.0 + std::exp(-gg)) * uu;
+        }
+        return linear_ref(T[e][2], cs.bits(e, 2), SU[e][2], SV[e][2], hh, g.inter, g.hidden);
+    };
+    // Uneven expert groups and a tail on every pass width (every pack: the uniform and the descriptor instantiations).
     // Compare every unweighted slot before any cancellation in the combine.
-    if (cs.uniform == 0U) {
+    {
         constexpr unsigned rows = 1031U;
         k2::Experts bank;
         bank.load({dir, 0U, 1U, g, kTopK, 64U, false});
@@ -236,7 +261,7 @@ bool run_case(const Case& cs, const std::filesystem::path& root, std::mt19937& r
         bank.enqueue(0U, source, route, slots, rows, 10.0F, nullptr);
         const auto reference = download(slots, count);
         for (unsigned width : {64U, 512U, 1024U}) {
-            auto wide = bank.share_prefill(width == 64U ? 1024U : width, width == 64U ? 0U : UINT64_MAX, 0U);
+            auto wide = bank.share_prefill(width == 64U ? 2048U : width, width == 64U ? 0U : UINT64_MAX, 0U);
             HIP_OK(hipMemset(slots, 0xff, count * sizeof(float)));
             wide.enqueue(0U, source, route, slots, rows, 10.0F, nullptr);
             const auto actual = download(slots, count);
@@ -245,21 +270,98 @@ bool run_case(const Case& cs, const std::filesystem::path& root, std::mt19937& r
                 same_routed = false;
             }
         }
+        // The FP16 WMMA prompt form (k21-wmma-f16-v2) on a 2048-row share: one pass of the 1031 rows (expert chunks of
+        // 64 rows with 16-row tile tails). Passes under 16 rows keep the scalar routed form bitwise; a WMMA pass repeats
+        // its bits, its slots stay within rel L2 1e-3 of the scalar slots and 1e-2 of float64, and a row's bits do not
+        // depend on the rows sharing its chunks (512-row passes group the experts' rows differently).
+        static_assert(k2::smaller_pass(2048U) == 1024U);
+        auto tiled = bank.share_prefill(2048U, UINT64_MAX, 0U, true);
+        auto run_tiled = [&](const k2::Experts& b, unsigned n) {
+            const auto size = std::size_t{n} * kTopK * g.hidden;
+            HIP_OK(hipMemset(slots, 0xff, size * sizeof(float)));
+            b.enqueue(0U, source, route, slots, n, 10.0F, nullptr);
+            return download(slots, size);
+        };
+        auto rel_l2 = [](const float* a, const float* b, std::size_t n) {
+            double error = 0.0, energy = 0.0;
+            for (std::size_t i = 0; i < n; ++i) {
+                const double delta = static_cast<double>(a[i]) - b[i];
+                error += delta * delta;
+                energy += static_cast<double>(b[i]) * b[i];
+            }
+            return std::sqrt(error / energy);
+        };
+        const auto short_pass = run_tiled(tiled, 15U);
+        const bool short_scalar = std::memcmp(short_pass.data(), reference.data(), short_pass.size() * sizeof(float)) == 0;
+        const auto wmma = run_tiled(tiled, rows), repeat = run_tiled(tiled, rows);
+        const bool wmma_repeat = std::memcmp(wmma.data(), repeat.data(), count * sizeof(float)) == 0;
+        const bool wmma_changed = std::memcmp(wmma.data(), reference.data(), count * sizeof(float)) != 0;
+        const double vs_scalar = rel_l2(wmma.data(), reference.data(), count);
+        auto narrow = bank.share_prefill(512U, UINT64_MAX, 0U, true);
+        const auto regrouped = run_tiled(narrow, 1024U);  // two WMMA passes of 512 rows
+        const bool grouping = std::memcmp(regrouped.data(), wmma.data(), regrouped.size() * sizeof(float)) == 0;
+        // float64 reference of a few slots: row 0 (both slots) and the last row's first slot.
+        double vs_f64 = 0.0, scalar_vs_f64 = 0.0;
+        for (const unsigned entry : {0U, 1U, (rows - 1U) * kTopK}) {
+            const auto r = static_cast<std::ptrdiff_t>(entry / kTopK);
+            const std::vector<double> xd(input.begin() + r * g.hidden, input.begin() + (r + 1) * g.hidden);
+            const auto yd = expert_ref(xd, routes[entry]);
+            std::vector<float> yf(yd.begin(), yd.end());
+            vs_f64 = std::max(vs_f64, rel_l2(wmma.data() + std::size_t{entry} * g.hidden, yf.data(), g.hidden));
+            scalar_vs_f64 = std::max(scalar_vs_f64, rel_l2(reference.data() + std::size_t{entry} * g.hidden, yf.data(), g.hidden));
+        }
+        const bool wmma_ok = tiled.max_rows() == 2048U && narrow.max_rows() == 512U && short_scalar && wmma_repeat && wmma_changed &&
+                             grouping && vs_scalar < 1e-3 && vs_f64 < 1e-2;
+        std::printf("K2GPU %-6s wmma rows=%u rel_l2_vs_scalar=%.3e rel_l2_vs_f64=%.3e (scalar %.3e) repeat_equal=%d "
+                    "regrouped_equal=%d short_pass_scalar=%d %s\n",
+                    cs.name, rows, vs_scalar, vs_f64, scalar_vs_f64, wmma_repeat ? 1 : 0, grouping ? 1 : 0, short_scalar ? 1 : 0,
+                    wmma_ok ? "PASS" : "FAIL");
+        if (!wmma_ok) same_routed = false;
+        // Two expert-parallel ranks (Experts::Options ranks 2): each shard holds whole experts and reads the global ids;
+        // the slots of its experts are the one-node bank's bits (scalar routed form, one-row decode and the WMMA prompt
+        // form), every other slot stays untouched (the engine's half sum reads only the rank's own slots).
+        bool ep2_ok = true;
+        for (const auto& [first, end] : {std::pair{0U, 2U}, std::pair{2U, kExperts}}) {
+            k2::Experts::Options so{dir, 0U, 1U, g, kTopK, 64U, false};
+            so.ranks = 2U;
+            so.expert_first = first;
+            so.expert_end = end;
+            k2::Experts shard;
+            shard.load(so);
+            const auto compare = [&](const std::vector<float>& want, const std::vector<float>& got, unsigned n) {
+                bool same = shard.shard();
+                for (unsigned entry = 0; entry < n * kTopK && same; ++entry) {
+                    const std::size_t at = std::size_t{entry} * g.hidden;
+                    if (routes[entry] >= first && routes[entry] < end) {
+                        same = std::memcmp(want.data() + at, got.data() + at, g.hidden * sizeof(float)) == 0;
+                    } else {
+                        for (unsigned i = 0; i < g.hidden && same; ++i) {
+                            std::uint32_t bits = 0;
+                            std::memcpy(&bits, got.data() + at + i, sizeof(bits));
+                            same = bits == 0xffffffffU;
+                        }
+                    }
+                }
+                return same;
+            };
+            const bool scalar = compare(reference, run_tiled(shard, rows), rows);
+            const bool one_row = compare(reference, run_tiled(shard, 1U), 1U);
+            const auto shard_tiled = shard.share_prefill(2048U, UINT64_MAX, 0U, true);
+            const bool tiled_same = compare(wmma, run_tiled(shard_tiled, rows), rows);
+            const bool identity = shard.identity().ends_with(":ep2");
+            std::printf("K2GPU %-6s ep2 experts=[%u,%u) scalar_equal=%d r1_equal=%d wmma_equal=%d identity=%s %s\n", cs.name, first, end,
+                        scalar ? 1 : 0, one_row ? 1 : 0, tiled_same ? 1 : 0, shard.identity().c_str(),
+                        scalar && one_row && tiled_same && identity ? "PASS" : "FAIL");
+            ep2_ok = ep2_ok && scalar && one_row && tiled_same && identity;
+        }
+        if (!ep2_ok) same_routed = false;
         HIP_OK(hipFree(source)); HIP_OK(hipFree(route)); HIP_OK(hipFree(slots));
     }
     std::vector<double> ref(ny, 0.0);
     for (unsigned r = 0; r < kRows; ++r) {
         const std::vector<double> xd(x.begin() + static_cast<std::ptrdiff_t>(r * g.hidden), x.begin() + static_cast<std::ptrdiff_t>((r + 1) * g.hidden));
         for (unsigned s = 0; s < kTopK; ++s) {
-            const unsigned e = static_cast<unsigned>(ids[r * kTopK + s]);
-            const auto gt = linear_ref(T[e][0], cs.bits(e, 0), SU[e][0], SV[e][0], xd, g.hidden, g.inter);
-            const auto ut = linear_ref(T[e][1], cs.bits(e, 1), SU[e][1], SV[e][1], xd, g.hidden, g.inter);
-            std::vector<double> hh(g.inter);
-            for (unsigned i = 0; i < g.inter; ++i) {
-                const double gg = std::min(gt[i], 10.0), uu = std::max(-10.0, std::min(ut[i], 10.0));
-                hh[i] = gg / (1.0 + std::exp(-gg)) * uu;
-            }
-            const auto yd = linear_ref(T[e][2], cs.bits(e, 2), SU[e][2], SV[e][2], hh, g.inter, g.hidden);
+            const auto yd = expert_ref(xd, static_cast<unsigned>(ids[r * kTopK + s]));
             for (unsigned n = 0; n < g.hidden; ++n) ref[std::size_t{r} * g.hidden + n] += wts[r * kTopK + s] * yd[n];
         }
     }

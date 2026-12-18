@@ -50,16 +50,16 @@ std::uint64_t engram_payload_cache_budget() {
         errno = 0;
         const auto mib = std::strtoull(v, &end, 10);
         const bool bad_parse = (errno != 0 || end == v || *end != 0 || *v == '-');
-        if (bad_parse || mib > 256U) {
+        if (bad_parse || mib > 8192U) {
             const std::string reason = bad_parse
-                ? "invalid value (expected integer 0..256 MiB); payload cache disabled"
-                : "value exceeds maximum 256 MiB (expected 0..256 MiB); payload cache disabled";
+                ? "invalid value (expected integer 0..8192 MiB); payload cache disabled"
+                : "value exceeds maximum 8192 MiB (expected 0..8192 MiB); payload cache disabled";
             profile::record_decline({"STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB", v, "0",
                                      profile::DeclineOrigin::load, "", reason},
                                     std::cerr);
             return 0;
         }
-        budget = std::min<std::uint64_t>(budget, mib << 20U);
+        budget = std::min<std::uint64_t>(mib > 256U ? available : budget, mib << 20U);
     }
     return budget;
 }

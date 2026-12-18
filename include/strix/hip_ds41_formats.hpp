@@ -13,6 +13,42 @@ namespace strix::dist { struct ProducerStage; struct ConsumerStage; }
 
 namespace strix::ds41 {
 
+// Each weight pointer already includes its part offset. A null table selects
+// the contiguous bank. Device-gated tables publish one entry per logical id.
+struct ResidentRoutesView {
+    const std::int32_t* slot_of = nullptr;
+    const std::uint32_t* unit_base = nullptr;
+    const std::uint32_t* abort = nullptr;
+    std::uint32_t* absent_err = nullptr;
+    std::uint64_t slot_stride = 0;
+    std::uint32_t layer = 0, guard = 0;
+    // Snapshot once before the wait. The two launches partition the same
+    // routes even when a cold slot becomes ready between projections.
+    const std::uint8_t* ready = nullptr;
+    bool hits = false;
+#if defined(__HIPCC__)
+    template<WeightFormat Format>
+    __device__ inline std::uint64_t offset(std::uint32_t expert, std::uint64_t stride) const {
+        if constexpr (Format == WeightFormat::mxfp4) {
+            if (slot_of) {
+                if (abort && *static_cast<const volatile std::uint32_t*>(abort)) return guard * slot_stride;
+                const auto base = unit_base ? unit_base[layer] : 0U;
+                if (unit_base && expert >= unit_base[layer + 1U] - base) return guard * slot_stride;
+                const auto slot = static_cast<const volatile std::int32_t*>(slot_of)[base + expert];
+                if (slot >= 0) return static_cast<std::uint32_t>(slot) * slot_stride;
+                if (absent_err) __atomic_fetch_or(absent_err, 1U, __ATOMIC_RELAXED);
+                return guard * slot_stride;
+            }
+        }
+        return expert * stride;
+    }
+#endif
+};
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+void enqueue_resident_snapshot(ResidentRoutesView view, std::uint32_t count, std::uint8_t* ready, void* stream);
+#endif
+
+
 inline constexpr std::uint32_t product_max_rows = 8;
 // The most rows one route entry (one expert of a step) holds, and the most rows of one router / route-builder view:
 // the product kernels take an entry in parts of their row class (the same per-row arithmetic at every count) and the
@@ -111,6 +147,7 @@ struct RoutesProductView {
     const float* deltas = nullptr;
     float* out = nullptr;
     std::uint32_t table[4] = {0, 0, 0, 0};  // WeightFormat::cb4: the 16-entry int8 table
+    ResidentRoutesView resident{};
 };
 void enqueue_routes_product(WeightFormat format, const RoutesProductView& view, void* stream);
 // The routed Q2_K down over a part of the K dimension (expert tensor parallelism, ds41_expert_tp.hpp): the same kernel and
@@ -138,6 +175,7 @@ struct GateUpView {
     float* act_deltas = nullptr;
     std::int32_t* act_sums = nullptr;
     std::uint32_t table[4] = {0, 0, 0, 0};  // WeightFormat::cb4: the 16-entry int8 table
+    ResidentRoutesView resident{};
 };
 void enqueue_gate_up(WeightFormat format, const GateUpView& view, void* stream);
 // y[row] = (shared + low) + high over the row's slots in `order` (ascending expert id), the first
@@ -208,6 +246,9 @@ struct HalfSumView {
     float* out = nullptr;
 };
 void enqueue_half_sum(const HalfSumView& view, void* stream);
+// out[row] = the half sum + addend[row] (rows x hidden, same row indexing as out) in one launch: the bits of
+// enqueue_half_sum followed by an elementwise in-place add of addend (one fp32 rounding of sum + addend).
+void enqueue_half_sum_add(const HalfSumView& view, const float* addend, void* stream);
 // out = (shared + low) + high elementwise: the combine from the two half sums.
 void enqueue_canonical_sum(const float* shared, const float* low, const float* high, std::size_t count, float* out, void* stream);
 // Ready forms of the MoE half-sum exchange (STRIX_DS41_MOE_READY=1, staged_ready.hpp lean releases): the half sum

@@ -6,6 +6,7 @@
 
 #include "ds41_cuda_common.cuh"
 
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -14,9 +15,19 @@ namespace {
 
 using detail::require;
 
-// Concatenated Q8_0 tensors (row-wise) streamed into a reused scratch buffer and repacked into the tiled form.
+// With an onfly mode: the nvfp4-a8-v1 image of the staged Q8_0 rows (one tensor scale per source tensor).
+struct OnflyTarget {
+    DenseOnfly mode = DenseOnfly::off;
+    Nvfp4DenseBuffer* image = nullptr;
+    float* scratch = nullptr;
+    LayerCore::OnflyStats* stats = nullptr;
+};
+
+// Concatenated Q8_0 tensors (row-wise) streamed into a reused scratch buffer and repacked into the tiled form
+// (not with DenseOnfly::free) and / or converted into the onfly image.
 void tile_tensors(TensorFile& f, const std::vector<std::string>& names, std::uint32_t width, Q8TiledBuffer& out,
-                  DeviceBuffer<std::uint8_t>& scratch, cudaEvent_t repack_done, bool& scratch_busy, cudaStream_t s) {
+                  DeviceBuffer<std::uint8_t>& scratch, cudaEvent_t repack_done, bool& scratch_busy, cudaStream_t s,
+                  const OnflyTarget& onfly = {}) {
     std::size_t total = 0;
     for (const auto& n : names) total += f.tensor(n).byte_size;
     if (total > scratch.size()) {
@@ -29,7 +40,23 @@ void tile_tensors(TensorFile& f, const std::vector<std::string>& names, std::uin
         f.wait_for_consumer(repack_done);
     }
     f.upload_concat(names, scratch.get(), s);
-    out.repack(scratch.get(), static_cast<std::uint32_t>(total / q8_0_row_bytes(width)), width, s);
+    const bool convert = onfly.mode != DenseOnfly::off && onfly.image != nullptr;
+    if (!convert || onfly.mode != DenseOnfly::free)
+        out.repack(scratch.get(), static_cast<std::uint32_t>(total / q8_0_row_bytes(width)), width, s);
+    if (convert) {
+        std::vector<std::uint32_t> rows;
+        for (const auto& n : names) {
+            const auto& t = f.tensor(n);
+            require(t.byte_size % q8_0_row_bytes(width) == 0U, "onfly source rows");
+            rows.push_back(static_cast<std::uint32_t>(t.byte_size / q8_0_row_bytes(width)));
+        }
+        onfly.image->convert(scratch.get(), rows, width, onfly.scratch, s);  // synchronises s (reads each tensor's amax)
+        if (onfly.stats) {
+            onfly.stats->tensors += static_cast<std::uint32_t>(names.size());
+            onfly.stats->source_bytes += total;
+            onfly.stats->image_bytes += onfly.image->bytes();
+        }
+    }
     STRIX_CUDA_CHECK(cudaEventRecord(repack_done, s));
     scratch_busy = true;
 }
@@ -70,8 +97,8 @@ void LayerCoreBuffers::reserve_step_storage(const LayerCoreGeometry& g, bool hea
 }
 
 LayerCore::LayerCore(TensorFile& f, std::uint32_t first, std::uint32_t end, bool embed, bool head, std::uint32_t max_rows,
-                     cudaStream_t s, bool share_step_storage)
-    : g_(LayerCoreGeometry::from(f.config())), first_(first), end_(end), rows_(max_rows), max_rows_(max_rows) {
+                     cudaStream_t s, bool share_step_storage, DenseOnfly onfly)
+    : g_(LayerCoreGeometry::from(f.config())), first_(first), end_(end), rows_(max_rows), max_rows_(max_rows), onfly_(onfly) {
     require(first < end && max_rows > 0, "layer core range");
     const auto cfg = f.config();
     DeviceBuffer<std::uint8_t> tile_scratch;
@@ -92,6 +119,11 @@ LayerCore::LayerCore(TensorFile& f, std::uint32_t first, std::uint32_t end, bool
         }
     } staging_guard{f, s};
     bool scratch_busy = false;
+    DeviceBuffer<float> onfly_scratch(onfly != DenseOnfly::off ? 1U : 0U);
+    const auto onfly_t0 = std::chrono::steady_clock::now();
+    const auto target = [&](Nvfp4DenseBuffer& image) {
+        return OnflyTarget{onfly, &image, onfly_scratch.get(), &onfly_stats_};
+    };
     for (std::uint32_t l = first; l < end; ++l) {
         auto w = std::make_unique<LayerCoreWeights>();
         const std::string p = "blk." + std::to_string(l) + ".";
@@ -115,12 +147,16 @@ LayerCore::LayerCore(TensorFile& f, std::uint32_t first, std::uint32_t end, bool
             w->engram_q_norm = f.device_f32_async(p + "engram_q_norm.weight");
             w->engram_k_norm = f.device_f32_async(p + "engram_k_norm.weight");
         }
-        tile_tensors(f, {p + "attn_q_a.weight", p + "attn_kv.weight"}, g_.hidden, w->qa_kv, tile_scratch, repack_done, scratch_busy, s);
-        tile_tensors(f, {p + "attn_q_b.weight"}, g_.q_lora, w->q_b, tile_scratch, repack_done, scratch_busy, s);
-        tile_tensors(f, {p + "attn_output_a.weight"}, g_.q_out / g_.o_groups, w->o_a, tile_scratch, repack_done, scratch_busy, s);
-        tile_tensors(f, {p + "attn_output_b.weight"}, g_.o_groups * g_.o_lora, w->o_b, tile_scratch, repack_done, scratch_busy, s);
-        tile_tensors(f, {p + "ffn_gate_shexp.weight", p + "ffn_up_shexp.weight"}, g_.hidden, w->gate_up, tile_scratch, repack_done, scratch_busy, s);
-        tile_tensors(f, {p + "ffn_down_shexp.weight"}, g_.inter, w->down, tile_scratch, repack_done, scratch_busy, s);
+        tile_tensors(f, {p + "attn_q_a.weight", p + "attn_kv.weight"}, g_.hidden, w->qa_kv, tile_scratch, repack_done, scratch_busy, s,
+                     target(w->qa_kv4));
+        tile_tensors(f, {p + "attn_q_b.weight"}, g_.q_lora, w->q_b, tile_scratch, repack_done, scratch_busy, s, target(w->q_b4));
+        tile_tensors(f, {p + "attn_output_a.weight"}, g_.q_out / g_.o_groups, w->o_a, tile_scratch, repack_done, scratch_busy, s,
+                     target(w->o_a4));
+        tile_tensors(f, {p + "attn_output_b.weight"}, g_.o_groups * g_.o_lora, w->o_b, tile_scratch, repack_done, scratch_busy, s,
+                     target(w->o_b4));
+        tile_tensors(f, {p + "ffn_gate_shexp.weight", p + "ffn_up_shexp.weight"}, g_.hidden, w->gate_up, tile_scratch, repack_done,
+                     scratch_busy, s, target(w->gate_up4));
+        tile_tensors(f, {p + "ffn_down_shexp.weight"}, g_.inter, w->down, tile_scratch, repack_done, scratch_busy, s, target(w->down4));
         layers_.push_back(std::move(w));
     }
     if (embed) embed_table_ = f.device_f16_async("token_embd.weight");
@@ -131,6 +167,8 @@ LayerCore::LayerCore(TensorFile& f, std::uint32_t first, std::uint32_t end, bool
     }
     f.order_uploads(s);
     STRIX_CUDA_CHECK(cudaStreamSynchronize(s));
+    if (onfly != DenseOnfly::off)
+        onfly_stats_.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - onfly_t0).count();
     tile_scratch = {};
     f.release_staging();
     // buffers
@@ -374,7 +412,7 @@ void LayerCore::ffn_core(std::uint32_t layer, cudaStream_t s) {
     e.x.rows = rows_;
     e.out = b_.shared.get();
     e.workspace = b_.workspace.get();
-    if (fuse_shared_ && rows_ == 1U) enqueue_shared_expert_fused(e, s);
+    if (fuse_shared_ && rows_ <= 8U) enqueue_shared_expert_fused(e, s);
     else enqueue_shared_expert(e, s);
     tap(label("shared_expert", layer, "", "shared"), b_.shared.get(), g_.hidden);
 }
@@ -389,28 +427,31 @@ void LayerCore::ffn_output(std::uint32_t layer, cudaStream_t s) {
     tap(label("hc_post", layer, "ffn", "pre_carry"), b_.pre_carry.get(), 4U);
 }
 
-void LayerCore::head(cudaStream_t s) {
+void LayerCore::head(cudaStream_t s, bool last_only) {
     require(has_head_, "layer core without the head");
+    // Compact the head outputs at row zero. The layer state still spans the full tile.
+    const std::uint32_t count = last_only ? 1U : rows_;
+    const std::size_t first = rows_ - count;
     NormView n;
-    n.hc_stream = b_.stream.get();
-    n.pre = b_.pre_carry.get();
+    n.hc_stream = b_.stream.get() + first * 4U * g_.hidden;
+    n.pre = b_.pre_carry.get() + first * 4U;
     n.pre_stride = 4;
     n.weight = output_norm_;
-    n.rows = rows_;
+    n.rows = count;
     n.n = g_.hidden;
     n.a8 = b_.xa.view();
-    n.a8.rows = rows_;
+    n.a8.rows = count;
     enqueue_norm(n, s);
     Q8A8View v;
     v.tiled = output_.view();
     v.count = g_.vocab;
     v.x = b_.xa.view();
-    v.x.rows = rows_;
+    v.x.rows = count;
     v.out = b_.logits.get();
     enqueue_q8_0_a8(v, s);
-    tap(label("head", 0xffffffffU, "", "logits"), b_.logits.get(), g_.vocab);
-    enqueue_argmax({b_.logits.get(), rows_, g_.vocab, 0, 0, b_.candidates.get(), b_.candidates.get() + max_rows_}, s);
-    tap(label("argmax", 0xffffffffU, "", "token"), reinterpret_cast<const float*>(b_.candidates.get()), 3U);
+    if (tap_) tap_(label("head", 0xffffffffU, "", "logits"), b_.logits.get(), count, g_.vocab, g_.vocab);
+    enqueue_argmax({b_.logits.get(), count, g_.vocab, 0, 0, b_.candidates.get(), b_.candidates.get() + max_rows_}, s);
+    if (tap_) tap_(label("argmax", 0xffffffffU, "", "token"), reinterpret_cast<const float*>(b_.candidates.get()), count, 3U, 3U);
 }
 
 }  // namespace strix::ds41::cuda

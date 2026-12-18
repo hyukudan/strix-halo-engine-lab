@@ -472,9 +472,25 @@ void test_driver() {
     const std::vector<std::uint32_t> prompt{1, 2, 3, 4, 5};
     ToyTarget plain;
     const auto greedy = generate_greedy(plain, prompt, 300);
-    for (const char* window : {"fixed:0", "fixed:1", "fixed:3", "fixed:5", "auto", "survival", "controller"}) {
+    {
+        struct Repeat final : SpeculativeTarget {
+            std::uint32_t step(std::uint32_t id) override { return id % 4 + 1; }
+            void main_hidden(std::span<float> row) const override { std::fill(row.begin(), row.end(), 0.F); }
+        } repeat;
+        struct NeverLaunch final : Drafter {
+            void append(std::span<const float>, std::uint32_t) override {}
+            Draft draft(std::uint32_t) override { throw std::logic_error("verbatim window launched neural draft"); }
+        } never;
         WindowPolicy policy;
-        if (std::string(window) == "controller") policy.controller = std::make_shared<WindowController>();
+        policy.hybrid_proposer = true;
+        const std::vector<std::uint32_t> seed{1,2,3,4,1,2,3,4,1,2,3,4};
+        const auto generated = generate_speculative(repeat, never, seed, 65, policy);
+        expect(generated == generate_greedy(repeat, seed, 65), "retrieval-only windows equal greedy");
+    }
+    for (const char* window : {"fixed:0", "fixed:1", "fixed:3", "fixed:5", "auto", "survival", "controller", "hybrid"}) {
+        WindowPolicy policy;
+        if (std::string(window) == "hybrid") policy.hybrid_proposer = true;
+        else if (std::string(window) == "controller") policy.controller = std::make_shared<WindowController>();
         else if (std::string(window).rfind("auto", 0) == 0) policy.automatic = true;
         else if (std::string(window).rfind("survival", 0) == 0) policy.survival = std::make_shared<SurvivalController>(policy.cost);
         else policy.drafts = static_cast<std::uint32_t>(std::stoul(std::string(window).substr(6)));
@@ -493,6 +509,19 @@ void test_driver() {
 // The window controller: measured costs with interpolation, the initial sweep, the gate against single steps,
 // exploration every 16th decision, and the same decisions for two copies fed the same inputs (the two ranks).
 void test_controller() {
+    {
+        WindowController ctl;
+        WindowController::Costs costs{};
+        costs.verify[1] = costs.verify[2] = 1.F;
+        costs.draft = .5F;
+        ctl.set_costs(costs);
+        Draft candidate{};
+        for (unsigned i = 0; i < 16; ++i) ctl.observe(candidate, 1, 0);
+        expect(ctl.hybrid_depth(candidate, 1) == 0, "poor first-token survival vetoes neural proposal");
+        candidate.confidence[0] = 1.F;
+        for (unsigned i = 0; i < 16; ++i) ctl.observe(candidate, 1, 1);
+        expect(ctl.hybrid_depth(candidate, 1) == 1, "profitable first-token survival admits neural proposal");
+    }
     WindowController::Costs c;
     c.verify[1] = 0.050F;
     c.verify[6] = 0.088F;
@@ -509,6 +538,9 @@ void test_controller() {
     expect(std::abs(w.verify_cost(2) - 0.050 * 1.15) < 1e-6, "controller: only R1 measured, +15 % per row");
     // Sweep: the first five windows verify 5, 4, 3, 2, 1 drafts whatever the drafts say.
     Draft d{};
+    expect(w.safe_drafts(d, 5, 1, 0) == 5 && w.safe_drafts(d, 5, 0, 1) == 5, "no unpriced suffix cut");
+    expect(w.safe_drafts(d, 5, 1, 0.02) == 4, "only last draft fails survival price");
+    expect(w.safe_drafts(d, 5, 1, 1) == 2 && w.safe_drafts(d, 1, 1, 1) == 1, "preserve safe prefix");
     for (std::uint32_t k = 5; k >= 1; --k) {
         expect(w.draft_next(), "controller: the sweep drafts");
         expect(w.choose(d) == k, "controller: sweep order");
@@ -552,6 +584,14 @@ void test_controller() {
 // Batch window controller: cost model, stage 1 (who drafts) and stage 2 (rows) under the row budget, exploration,
 // per-request survival, and a toy batch whose every request must end with its greedy tokens.
 void test_batch_controller() {
+    const std::array<double, 2> rates{1.0, 0.5};
+    const auto native = strix::spec::ExpertWindow::streamed(384, 6, 18800640, rates, 4.0);
+    expect(native.bytes_per_expert == 9400320 && native.bytes_per_second == 4e9,
+           "native traffic uses only cold units, full rank and decimal GB/s");
+    WindowController cold;
+    std::array<double, 40> misses{};
+    cold.set_native_io(misses, 1.0);
+    expect(!cold.draft_next(), "cold I/O can select plain decode without a sweep");
     const auto price = expert_window("expert:100");
     expect(price.marginal_bytes(1, 2) > price.marginal_bytes(5, 6) &&
            price.marginal_bytes(5, 6) > 1.4e9 && price.marginal_bytes(1, 2) < 1.6e9,
@@ -583,6 +623,19 @@ void test_batch_controller() {
     // are 1.70, 2.19, 2.533 against approximately 62, 77, 93 ms.
     expect(depth(70, true) == 2U && depth(70, false) > 2U, "prose optimum shortens to two drafts");
     expect(depth(99, true) == 5U, "high survival code keeps the full block");
+    {
+        BatchWindowController model(1);
+        Draft draft{};
+        for (int i = 0; i < 64; ++i) model.observe(0, draft, 5, 5);
+        const std::uint32_t lane = 0, cap = 6;
+        const auto choose = [&] { return model.choose_rows({&lane, 1}, {&cap, 1}, cap, {true}, {&draft, 1}).front(); };
+        expect(choose() == cap, "hot window retained");
+        strix::spec::ExpertWindow cold_price;
+        cold_price.cold_wait_per_row = 1.0;
+        cold_price.min_verify_rows = 4;
+        model.set_expert_window(cold_price);
+        expect(choose() == 4, "cold wait caps the planned prefix before packing");
+    }
     WindowController single;
     single.set_expert_window(price);
     expect(std::abs(single.verify_cost(2) - single.verify_cost(1) - price.seconds(1, 2, 0.0)) < 1e-9,

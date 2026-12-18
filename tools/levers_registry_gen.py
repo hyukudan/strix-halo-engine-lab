@@ -44,9 +44,20 @@ NUMERICAL_TIERS = {"exact", "fast", "turbo"}
 SITE_TIERS = {
     # DS41 device-gated FILE placement and scheduling, opt-in at open.
     "STRIX_DS41_COHORT_DYNAMIC_DRAFT_GATE": "exact",
+    # docs/models/deepseek-v4.1/production-defaults.md: opt-in launch geometry of the HIP K1/K2 decode / verify chunk
+    # kernels; every split partial keeps the one-split chain (same bits).
+    "STRIX_DS41_K2_GATE_GROUP": "exact",
+    "STRIX_DS41_K2_TIGHT_CHUNKS": "exact",
     "STRIX_DS41_PREFILL_OVERLAP_ENGRAM": "exact",
+    # docs/models/deepseek-v4.1/production-defaults.md: the batch decode shared expert on its own stream (event fork /
+    # join around the router and the routed experts); same kernels and views. Default off.
+    "STRIX_DS41_SHARED_OVERLAP": "exact",
     "STRIX_DS41_PREFILL_OVERLAP_INPUT": "exact",
+    "STRIX_DS41_PREFILL_OVERLAP_USB4": "exact",
     "STRIX_DS41_PREFILL_SKIP_NORM_SUMS": "exact",
+    # docs/models/deepseek-v4.1/production-defaults.md: cache-aware tile of the DS41 scalar index scores; every score is
+    # the incumbent expression for the same (row, key) operands, stored under the same condition. Default off.
+    "STRIX_DS41_IDX_SCAN_TILE": "exact",
     "STRIX_DS41_TIER_DISK_QUEUE_ADAPT": "exact",
     "STRIX_DS41_TIER_HITS_FIRST": "exact",
     "STRIX_DS41_TIER_BANK_KEEP": "exact",

@@ -11,6 +11,7 @@
 // (Form 1, an x prefetch one step ahead, measured slower on the PRO (scores 14.2 vs 9.8 us): the
 // loop-carried registers stopped nvcc's 4-step unroll, so every step waited for its own L2 round trip.)
 
+#include "../../core/common.cuh"
 #include "../../core/launch_smem.hpp"
 #include "../../core/ptx.cuh"
 #include "../../core/route_pick_ordered.cuh"
@@ -130,7 +131,8 @@ __device__ __forceinline__ unsigned long long gtime() {
     return t;
 }
 
-template <int RR, int FORM, unsigned FixedExperts>
+// PDL (set_router_v2_pdl): the PDL = false instantiations are the kernels as before (same machine code)
+template <int RR, int FORM, unsigned FixedExperts, bool PDL = false>
 __global__ void __launch_bounds__(kWarpsPerBlock * 32) router_v2_kernel(RouterArgs a) {
     constexpr unsigned PerLane = FixedExperts ? FixedExperts / 32U : kMaxExpertsPerLane;
     const unsigned experts = FixedExperts ? FixedExperts : a.experts;
@@ -148,6 +150,9 @@ __global__ void __launch_bounds__(kWarpsPerBlock * 32) router_v2_kernel(RouterAr
         for (std::uint32_t i = lane; i < a.hidden / 4U; i += 32U) cp_async16(row + 4U * i, src + 4U * i);
         asm volatile("cp.async.commit_group;\n" ::: "memory");
     }
+    // PDL: the constant weight rows above stream while the predecessor (the norm that writes x) drains; every thread
+    // waits here before anything else (x, image flags, scores, the counter)
+    if constexpr (PDL) (void)::strix::cuda_core::pdl_wait();
     if constexpr (kPre) {  // row `warp`'s bias for the finisher and the x rows into L1, while the weight rows are in flight
         for (std::uint32_t i = 32U * threadIdx.x; i < a.hidden; i += 32U * blockDim.x)  // one 128-byte line per thread
 #pragma unroll
@@ -220,8 +225,10 @@ unsigned long long* g_router_v2_stamps = nullptr;
 void set_router_v2_stamps(unsigned long long* stamps) { g_router_v2_stamps = stamps; }
 int g_router_v2_form = 0;
 void set_router_v2_form(int form) { g_router_v2_form = form; }
+bool g_router_v2_pdl = false;
+void set_router_v2_pdl(bool on) { g_router_v2_pdl = on; }
 
-void enqueue_router_v2(const RouterView& v, std::uint32_t* counter, cudaStream_t stream) {
+void enqueue_router_v2(const RouterView& v, std::uint32_t* counter, cudaStream_t stream, bool allow_pdl) {
     require(router_v2_supported(v) && counter && v.scores && v.ids && v.weights && v.bias && (!v.image_rows || v.bias_image),
             "router v2 geometry");
     const std::uint32_t experts = v.weight.rows, hidden = v.weight.width;
@@ -229,9 +236,14 @@ void enqueue_router_v2(const RouterView& v, std::uint32_t* counter, cudaStream_t
                        v.image_rows, v.top_k, v.route_scale, v.ids, v.weights, counter, g_router_v2_stamps};
     const std::size_t smem = std::size_t{kWarpsPerBlock} * std::max(hidden, experts) * sizeof(float);
     const unsigned blocks = (experts + kWarpsPerBlock - 1U) / kWarpsPerBlock;
+    const bool pdl = allow_pdl && g_router_v2_pdl;
     auto go = [&](auto kernel) {
         STRIX_CUDA_CHECK(::strix::cuda_core::launch_smem::ensure_smem(reinterpret_cast<const void*>(kernel), smem));
         kernel<<<blocks, kWarpsPerBlock * 32U, smem, stream>>>(a);
+    };
+    auto go_pdl = [&](auto kernel) {  // the PDL instantiation with programmatic stream serialization
+        STRIX_CUDA_CHECK(::strix::cuda_core::launch_smem::ensure_smem(reinterpret_cast<const void*>(kernel), smem));
+        STRIX_CUDA_CHECK(::strix::cuda_core::launch_pdl_smem(kernel, dim3(blocks), dim3(kWarpsPerBlock * 32U), smem, stream, a));
     };
     // Keep only the twelve live keys per lane for the released router.
     // The dynamic form still admits smaller, wider and partial-warp tables.
@@ -248,7 +260,23 @@ void enqueue_router_v2(const RouterView& v, std::uint32_t* counter, cudaStream_t
         default: go(router_v2_kernel<8, 0, N>); break;
         }
     };
-    if (experts == kTargetExperts) dispatch.template operator()<kTargetExperts>();
+    // PDL instantiations for the target's expert count only (any other table keeps the ordinary launch)
+    auto dispatch_pdl = [&]() {
+        constexpr unsigned N = kTargetExperts;
+        const bool f2 = g_router_v2_form == 2;
+        switch (v.rows) {
+        case 1: f2 ? go_pdl(router_v2_kernel<1, 2, N, true>) : go_pdl(router_v2_kernel<1, 0, N, true>); break;
+        case 2: f2 ? go_pdl(router_v2_kernel<2, 2, N, true>) : go_pdl(router_v2_kernel<2, 0, N, true>); break;
+        case 3: go_pdl(router_v2_kernel<3, 0, N, true>); break;
+        case 4: go_pdl(router_v2_kernel<4, 0, N, true>); break;
+        case 5: go_pdl(router_v2_kernel<5, 0, N, true>); break;
+        case 6: go_pdl(router_v2_kernel<6, 0, N, true>); break;
+        case 7: go_pdl(router_v2_kernel<7, 0, N, true>); break;
+        default: go_pdl(router_v2_kernel<8, 0, N, true>); break;
+        }
+    };
+    if (pdl && experts == kTargetExperts) dispatch_pdl();
+    else if (experts == kTargetExperts) dispatch.template operator()<kTargetExperts>();
     else dispatch.template operator()<0>();
     STRIX_CUDA_CHECK(cudaGetLastError());
 }

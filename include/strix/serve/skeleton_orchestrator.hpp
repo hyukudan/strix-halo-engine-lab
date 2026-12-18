@@ -32,6 +32,7 @@ struct SkeletonOrchestrator {
     std::string reasoning_end; // empty for non-thinking prompts
     // Written by the worker before parent.finish(). The caller reads only after draining.
     std::shared_ptr<SamplingHistory>* published_history = nullptr;
+    std::uint32_t planner_max_tokens = 512;
     static bool should_parallelize(SkeletonMode mode, std::string_view prompt, std::uint32_t budget);
     static std::vector<std::string> parse_outline(std::string_view text);
     // Runs outside the engine owner thread. The caller owns and drains the parent ticket.

@@ -10,6 +10,10 @@ HEADER_SUFFIXES = {".h", ".hpp", ".cuh", ".hh", ".hxx", ".inl"}
 NATIVE_PREFIXES = ("include/strix/cuda/", "include/strix/hip_", "src/core/lowprec_hip/")  # HIP low-precision bodies
 # Native bindings and kernel bodies sharing directories with neutral contracts.
 NATIVE_HEADERS = {
+    "src/attn_core/index_scan_tiled.hpp",  # HIP kernel and launcher. Neutral policy lives in attn/index_scan_plan.hpp.
+    "src/core/mxfp8_quant.hpp",  # HIP-only unpack_rows_f16 kernel under __HIPCC__ alongside host scalar helpers.
+    "src/moe_core/half_sum.hpp",  # Device body using HIP thread and block indices.
+    "src/xport/bf16_exchange.hpp",  # Native BF16 wire conversion on a HIP stream.
     "include/strix/attn/rounded_stage_image.hpp",  # __HIPCC__-guarded HIP runtime include for __forceinline__.
     "include/strix/device/hip_completion_wait.hpp",  # HIP event and stream completion wait.
     "include/strix/device/hip_dispatch_keepalive.hpp",  # HIP tick (empty dispatch) of the dispatch keepalive.

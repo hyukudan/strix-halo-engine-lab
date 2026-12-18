@@ -179,10 +179,28 @@ launch as before. Host fixture: `tests/qwen35_host_guards` (`qwen35-audit-*`). N
 
 ## Routed CUDA prefill controls
 
-These process settings default to off. Restart the replica after changing them.
+### Native MXFP4 routed experts
+
+Use `--native-experts DIR/desc.json` with the slim GGUF trunk. Each TierStream
+unit stores gate, down and up E2M1 weight planes followed by their UE8M0
+scale planes, one scale per 32 inputs. Shards require direct I/O. Decode
+uses the resident-first schedule unless disabled with
+`STRIX_DS41_TIER_HITS_FIRST=0`. Set `--prompt-rows` up to 4096 for grouped
+prompt execution. The arena protects two groups of up to 40 experts each.
+At 512 rows and above the final group overlaps admission of the next
+layer’s first group. Actual routes always determine the required experts.
+
+The FP32 accumulation path has identity `cuda-ds41-mxfp4-e8m0-v1`.
+The sm_120a candidate `--native-mxfp4-fast` requires the fast or turbo profile
+and quantizes activations to MXFP8. Both paths still require full-model
+qualification. The Engram row cache accepts `--engram-cache-mb 0..32768`.
+
+### Routed pack process settings
+
+Restart the replica after changing these settings. IMMA and L2 persistence default to off.
 
 - `STRIX_CUDA_ROTLUT_IMMA=1` admits the integer tensor-core walk for eligible wide routed lists.
-- `STRIX_CUDA_ROTLUT_PREFETCH=1` lets the next layer reuse its preceding prompt window as a residency prediction.
+- `STRIX_CUDA_ROTLUT_PREFETCH=0` disables the default next-layer prediction from the preceding wide prompt window.
   The first window has no prediction. The router still determines the required experts.
 - `STRIX_CUDA_L2_PERSIST=1` requests a device-limited L2 reservation at tiered pack startup.
   The loaded event reports `l2_persist_bytes`. Zero means no reservation. The workspace window applies

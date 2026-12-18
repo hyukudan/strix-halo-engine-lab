@@ -1,4 +1,5 @@
 #include "batch_forward_impl.hpp"
+#include "strix/ds41_k2_slim.hpp"
 #include "strix/deepseek41_prefill.hpp"
 #include "xport/decode_eager.hpp"
 #include "strix/profile/decline.hpp"
@@ -43,22 +44,56 @@ std::set<std::string> trellis_replaced_names(const Plan& plan, const BatchForwar
     return out;
 }
 
+bool batch_expert_tp(const BatchForwardOptions& options, std::uint32_t inter) {
+    bool streamed = false;
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    streamed = !options.native_experts.empty();
+#endif
+    return ds41::expert_tp::decode_enabled(options.world, inter, streamed);
+}
+
 // STRIX_DS41_K2_EXPERTS=1 (lever decode_k2_experts, default off) with STRIX_DS41_K2_PACK: the trellis pack whose routed
-// experts replace every layer's _exps.weight banks (one node only), or empty. The load, the residency ledger, the host
-// sizing and the prefill's binding read this one switch.
+// experts replace every layer's _exps.weight banks, or empty. One node holds every expert; two ranks are expert parallel
+// (rank r the whole experts of plan::uniform_rank_range, 192 + 192 at DS41, combined by the half-sum exchange as the
+// incumbent EP2 banks), so the intermediate-split expert TP (STRIX_DS41_EXPERT_TP) is refused. The load, the residency
+// ledger, the host sizing and the prefill's binding read this one switch.
 std::filesystem::path k2_pack_for(const BatchForwardOptions& options) {
     auto pack = ds41::k2::pack_from_env();
-    if (!pack.empty() && options.world != 1U)
-        throw std::invalid_argument("deepseek41 batch forward: STRIX_DS41_K2_EXPERTS binds one node (--transport single) only");
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    if (!options.native_experts.empty() && ((options.world != 1 && options.world != 2) || options.first_layer || options.layers != 40 ||
+        !pack.empty() || strix::weight::hybrid_rot_lut::process_request().on()))
+        throw std::invalid_argument("native b17 requires single or EP2, all layers and no other expert pack");
+    if (!options.native_experts.empty() && options.world == 2 && batch_expert_tp(options, ds41::expert_tp::inter))
+        throw std::invalid_argument("native b17 requires whole experts; disable STRIX_DS41_EXPERT_TP");
+#endif
+    if (!pack.empty() && options.world != 1U && options.world != 2U)
+        throw std::invalid_argument("deepseek41 batch forward: STRIX_DS41_K2_EXPERTS binds one node or two expert-parallel ranks");
+    if (!pack.empty() && options.world == 2U && ds41::expert_tp::decode_enabled(options.world, ds41::expert_tp::inter, false))
+        throw std::invalid_argument("deepseek41 batch forward: STRIX_DS41_K2_EXPERTS on two ranks is expert parallel (whole experts "
+                                    "per rank); set STRIX_DS41_EXPERT_TP=0");
     if (!pack.empty() && strix::weight::hybrid_rot_lut::process_request().on())
         throw std::invalid_argument("deepseek41 batch forward: STRIX_DS41_K2_EXPERTS does not combine with a hybrid rot-lut overlay");
     return pack;
 }
 bool k2_skips(const std::filesystem::path& pack, const std::string& name) { return !pack.empty() && name.ends_with("_exps.weight"); }
-ds41::k2::Geometry k2_geometry(const TargetModel& model) {
-    const auto& c = model.config;
-    return {static_cast<std::uint32_t>(c.hidden_size), static_cast<std::uint32_t>(c.moe_intermediate_size),
-            static_cast<std::uint32_t>(c.n_routed_experts), 0U};
+ds41::k2::Geometry k2_geometry(const TargetModel& model) { return ds41::k2::target_geometry(model.config); }
+// A slim target's routed banks: the rot-lut overlay (slim_probe) or the K2 pack (STRIX_DS41_K2_EXPERTS), never both
+// (k2_pack_for refuses the overlay).
+TargetModel validate_for_batch(const std::filesystem::path& gguf, const BatchForwardOptions& options) {
+    namespace hy = strix::weight::hybrid_rot_lut;
+    const hy::Overlay slim_probe = hy::process_request().on()
+        ? hy::Overlay::probe(ds41::hybrid_rot_lut::kRoutedFamily, hy::process_request()) : hy::Overlay{};
+    const auto pack = k2_pack_for(options);
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    if (!options.native_experts.empty())
+        return validate_batch_target(read_file(gguf), slim_probe, [&](const Config& c) {
+            if (c.num_hidden_layers != 40 || c.n_routed_experts != 384 || c.num_experts_per_tok != 6 ||
+                c.hidden_size != 5120 || c.moe_intermediate_size != 2304)
+                throw std::invalid_argument("native slim geometry");
+            return HipTierSite::slim_identity(options.native_experts);
+        });
+#endif
+    return validate_batch_target(read_file(gguf), slim_probe, ds41::k2::slim_binder(pack));
 }
 
 std::map<std::string, std::uint64_t> resident_weight_sizes(const TargetModel& model, const Plan& plan, const BatchForwardOptions& options,
@@ -76,11 +111,14 @@ std::map<std::string, std::uint64_t> resident_weight_sizes(const TargetModel& mo
     const auto k2_pack = k2_pack_for(options);
     for (const auto& n : names) {
         if (hybrid_head && n == "output.weight") continue;
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+        if (!options.native_experts.empty() && n.ends_with("_exps.weight")) continue;
+#endif
         if (k2_skips(k2_pack, n)) continue;  // trellis routed bank (its own term, hybrid_bytes_for)
         if (routed_plan != nullptr && ds41::hybrid_rot_lut::routed_plan_skips_gguf_bank(*routed_plan, n)) continue;
         if (replaced.contains(n)) continue;  // trellis prefill binding: no Q8_0 copy (the trellis bytes are their own term)
         const std::uint64_t bytes = tensors.at(n)->byte_size;
-        if (n.ends_with("_exps.weight") && ds41::expert_tp::decode_enabled(options.world, c.moe_intermediate_size, false))  // every expert's part
+        if (n.ends_with("_exps.weight") && batch_expert_tp(options, c.moe_intermediate_size))  // every expert's part
             sizes[n] = ds41::expert_tp::part_bytes(bytes, c.n_routed_experts, n.ends_with("ffn_down_exps.weight"), c.hidden_size);
         else if (n.ends_with("_exps.weight"))
             sizes[n] = bytes / c.n_routed_experts * strix::plan::uniform_rank_cut(c.n_routed_experts, options.world);
@@ -355,7 +393,7 @@ HybridBytes hybrid_bytes_for(const TargetModel& model, const BatchForwardOptions
         out.head_rows = ds41::extra_hybrid_head_rows_bytes(true, trellis_headout, head_slices, W, first.count);
     }
     if (routed_plan != nullptr && routed_plan->replaced != 0U) {
-        const bool expert_tp = ds41::expert_tp::decode_enabled(options.world, c.moe_intermediate_size, false);
+        const bool expert_tp = batch_expert_tp(options, c.moe_intermediate_size);
         const auto resident = plan::uniform_rank_range(c.n_routed_experts, options.world, options.rank);
         const unsigned ef = expert_tp ? 0U : resident.begin;
         const unsigned ee = expert_tp ? c.n_routed_experts : resident.end;
@@ -365,13 +403,17 @@ HybridBytes hybrid_bytes_for(const TargetModel& model, const BatchForwardOptions
     }
     if (const auto k2_pack = k2_pack_for(options); !k2_pack.empty()) {  // the images and the routed workspace of W rows
         const auto g = k2_geometry(model);
+        // world 2: this rank's whole experts (the load's Experts::Options range), routed from global ids (shard)
+        const auto resident = plan::uniform_rank_range(g.experts, options.world, options.rank);
+        const std::uint32_t first = resident.begin, count = resident.count();
         ds41::k2::DeviceLayer shape;
-        shape.expert_count = g.experts;
+        shape.expert_first = first;
+        shape.expert_count = count;
         shape.hidden = g.hidden;
         shape.inter = shape.local = g.inter;
         shape.plan = ds41::k2::split_plan(g, ds41::k2::rank_slice(g, 0, 1));
-        out.k2 = ds41::k2::planned_device_bytes(k2_pack, g, options.first_layer, options.layers) +
-                 ds41::k2::routed_workspace_bytes(shape, W * static_cast<std::uint32_t>(c.num_experts_per_tok));
+        out.k2 = ds41::k2::planned_device_bytes(k2_pack, g, options.first_layer, options.layers, first, count) +
+                 ds41::k2::routed_workspace_bytes(shape, W * static_cast<std::uint32_t>(c.num_experts_per_tok), distributed);
     }
     return out;
 }
@@ -402,9 +444,7 @@ BatchForward::Footprint BatchForward::footprint(const std::filesystem::path& ggu
     namespace hy = strix::weight::hybrid_rot_lut;
     if (options.layers == 0U || options.first_layer >= options.layers)
         throw std::invalid_argument("deepseek41 batch forward: first_layer must be in [0, layers)");
-    const hy::Overlay slim_probe = hy::process_request().on()
-        ? hy::Overlay::probe(ds41::hybrid_rot_lut::kRoutedFamily, hy::process_request()) : hy::Overlay{};
-    const auto model = validate_batch_target(read_file(gguf), slim_probe);
+    const auto model = validate_for_batch(gguf, options);
     const auto plan = build_decode_plan(model, options.first_layer, options.layers, options.first_layer == 0U, true);
     const auto tb = trellis_bytes_for(model, plan, options);
     const hy::Overlay hybrid_ov = batch_overlay(model, options);
@@ -419,8 +459,6 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     const auto t_load = std::chrono::steady_clock::now();
     auto& m = *impl_;
     m.options = options;
-    if (options.allow_graphs && ::strix::envcfg::flag("STRIX_DS41_BATCH_GRAPHS", false, EnvFlagMatch::exact))
-        m.segment_graphs = std::make_unique<Impl::SegmentGraphs>(2U * options.layers);
     if (options.layers == 0U || options.first_layer >= options.layers)
         throw std::invalid_argument("deepseek41 batch forward: first_layer must be in [0, layers)");
     if (options.world != 1U && options.world != 2U) throw std::invalid_argument("deepseek41 batch forward: world must be 1 or 2");
@@ -436,13 +474,17 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     strix::weight::hybrid_rot_lut::Overlay hybrid_overlay;
     strix::weight::hybrid_rot_lut::RoutedPlan routed_plan;
     const std::string hybrid_regime = strix::profile::decline_regime("load", 0U, 0U, {}, options.rank);
-    {
-        namespace hy = strix::weight::hybrid_rot_lut;
-        const hy::Overlay slim_probe = hy::process_request().on()
-            ? hy::Overlay::probe(ds41::hybrid_rot_lut::kRoutedFamily, hy::process_request()) : hy::Overlay{};
-        m.model = validate_batch_target(read_file(gguf), slim_probe);
-    }
+    m.model = validate_for_batch(gguf, options);
+    if (!m.model.slim_banks.empty()) std::fprintf(stderr, "deepseek41 batch forward: slim-banks=%s\n", m.model.slim_banks.c_str());
     m.plan = build_decode_plan(m.model, options.first_layer, options.layers, options.first_layer == 0U, true);
+    if (options.allow_graphs && ::strix::envcfg::flag("STRIX_DS41_BATCH_GRAPHS", false, EnvFlagMatch::exact)) {
+        // STRIX_DS41_BATCH_GRAPH_SPANS (default on with the graphs, =0 the two fixed segments per layer): every maximal
+        // run of device-only steps between exchanges and position-dependent attention, one stage per first step.
+        m.graph_spans = ::strix::envcfg::flag("STRIX_DS41_BATCH_GRAPH_SPANS", true, EnvFlagMatch::exact);
+        m.segment_graphs = std::make_unique<Impl::SegmentGraphs>(
+            std::max<std::size_t>(2U * std::size_t{options.layers}, m.plan.steps.size()));
+        std::fprintf(stderr, "deepseek41 batch forward: target graphs=%s\n", m.graph_spans ? "spans" : "segments");
+    }
     if (strix::weight::hybrid_rot_lut::process_request().on())
         hybrid_overlay = batch_overlay(m.model, options, &hybrid_regime);
     routed_plan = plan_routed_for(m.model, hybrid_overlay);
@@ -456,7 +498,7 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         {
             const auto& cfg = m.model.config;
             const auto resident = plan::uniform_rank_range(cfg.n_routed_experts, options.world, options.rank);
-            const bool every_expert = ds41::expert_tp::decode_enabled(options.world, cfg.moe_intermediate_size, false);
+            const bool every_expert = batch_expert_tp(options, cfg.moe_intermediate_size);
             const auto range = every_expert ? static_cast<std::uint32_t>(cfg.n_routed_experts) : static_cast<std::uint32_t>(resident.end - resident.begin);
             if (!ds41::build_routes_wide_available(static_cast<std::uint32_t>(cfg.num_experts_per_tok), range))
                 throw std::invalid_argument(wide + "needs the compact split route builder (more than 16 rows in one launch): it is switched off "
@@ -482,12 +524,19 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         if (!path.empty()) m.overlay = std::make_unique<ds41::WeightOverlay>(path, m.model.manifest);
     }
     check(hipStreamCreateWithFlags(&m.stream, hipStreamNonBlocking), "stream");
+    // STRIX_DS41_SHARED_OVERLAP=1 (exact, default off): the shared expert's queue and its fork / join events
+    // (Impl::shared_stream); admitted below once the shared expert's mode is known, else released.
+    if (strix::envcfg::flag("STRIX_DS41_SHARED_OVERLAP", false)) {
+        check(hipStreamCreateWithFlags(&m.shared_stream, hipStreamNonBlocking), "shared overlap stream");
+        check(hipEventCreateWithFlags(&m.shared_fork, hipEventDisableTiming), "shared overlap fork event");
+        check(hipEventCreateWithFlags(&m.shared_join, hipEventDisableTiming), "shared overlap join event");
+    }
     const auto& c = m.model.config;
     {
         const auto resident = plan::uniform_rank_range(c.n_routed_experts, options.world, options.rank);
         m.expert_first = resident.begin;
         m.expert_end = resident.end;
-        m.expert_tp = ds41::expert_tp::decode_enabled(options.world, c.moe_intermediate_size, false);  // default on since P16
+        m.expert_tp = batch_expert_tp(options, c.moe_intermediate_size);  // default on since P16
         if (m.expert_tp) {
             if (!m.distributed() || c.moe_intermediate_size != ds41::expert_tp::inter)
                 throw std::invalid_argument("deepseek41 batch forward: STRIX_DS41_EXPERT_TP=1 needs two ranks and I = 2304");
@@ -528,9 +577,17 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     const bool use_router_bf16 = strix::env_flag_default_on("STRIX_DS41_ROUTER_BF16", strix::EnvFlagMatch::first_character);
     const bool use_f16_as_f8 = strix::env_flag_default_on("STRIX_DS41_F16_AS_F8", strix::EnvFlagMatch::first_character);
     const bool use_packed = strix::env_flag_default_on("STRIX_DS41_BATCH_PACKED", strix::EnvFlagMatch::first_character);  // P11: +4-7.5 % at N <= 4 with c-u6, same bits
+    // Opt-in onfly U6 dense weights (default off: no tensor below takes the branch, every load unchanged)
+    const auto dense_u6 = ds41::dense_u6::mode_from_env();
+    ds41::RequantU6Stats u6_stats;
+    std::size_t u6_tensors = 0;
+    std::uint64_t u6_q8_bytes = 0, u6_bytes = 0;
     m.trellis_replaced = trellis_replaced_names(m.plan, options);
     const auto k2_pack = k2_pack_for(options);
     for (const auto& n : names) {
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+        if (!options.native_experts.empty() && n.ends_with("_exps.weight")) continue;
+#endif
         if (k2_skips(k2_pack, n)) continue;  // plan-time skip: replaced by the trellis routed bank (STRIX_DS41_K2_EXPERTS)
         if (ds41::hybrid_rot_lut::routed_plan_skips_gguf_bank(routed_plan, n)) continue;  // plan-time skip: replaced by rot-lut routed bank
         if (n == "output.weight" && !m.hybrid_head.empty()) continue;
@@ -632,6 +689,17 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
             }
             m.compact_saved += bytes - packed.size();
             bytes = packed.size();
+        } else if (over == nullptr && t->ggml_type == 8U && ds41::dense_u6::site(n, dense_u6)) {
+            // onfly U6 (STRIX_DS41_DENSE_U6): this rank's Q8_0 range requantized and packed, read as packed = 6 rows
+            const auto packed = ds41::dense_u6::convert(m.host_tensor(n).subspan(offset - t->absolute_offset, bytes), t->dimensions[0], u6_stats);
+            d = Dev<std::uint8_t>(packed.size());
+            check(hipMemcpy(d.p, packed.data(), packed.size(), hipMemcpyHostToDevice), "onfly U6 weight upload");
+            m.uniform.emplace(n, static_cast<std::uint32_t>(ds41::PackedKind::u6));
+            ++u6_tensors;
+            u6_q8_bytes += bytes;
+            u6_bytes += packed.size();
+            m.compact_saved += bytes - packed.size();
+            bytes = packed.size();
         } else {
             d = Dev<std::uint8_t>(bytes);
             (over != nullptr ? *overlay_loader : loader).load(offset, bytes, d.p);
@@ -645,6 +713,8 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         m.weights.emplace(n, std::move(d));
     }
     loaded();  // end-of-load publication: the one wait for every tensor queued above
+    ds41::dense_u6::report("deepseek41 batch forward", dense_u6, u6_tensors, u6_q8_bytes, u6_bytes, u6_stats);
+    if (u6_tensors != 0U) m.dense_u6_suffix = ds41::dense_u6::identity_suffix(dense_u6);
     prepared.report();
     ds41::prepared::device_hashes(m.weights, options.rank, m.stream);
     m.expert_bytes /= std::max<std::uint32_t>(options.layers - options.first_layer, 1U);  // per active layer (every layer has the same expert shapes)
@@ -755,6 +825,17 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         m.trellis_announced = m.trellis->announced_identity(m.trellis_classes, tp_env != nullptr && *tp_env == '1');
         m.trellis_library = m.trellis->library_workspace_bytes() + (m.trellis_oa ? m.trellis_oa->library_workspace_bytes() : 0U);
         m.trellis_device = m.trellis->device_bytes() + m.trellis->staging_bytes() + (m.trellis_oa ? m.trellis_oa->staging_bytes() : 0U);
+        // A trellis shared expert on the overlap queue needs that queue's own workspace (enqueue on an unreserved stream
+        // throws; split-K counters are per stream). Opt-in memory outside footprint(): reported at admission below.
+        if (m.shared_stream != nullptr &&
+            std::any_of(m.plan.steps.begin(), m.plan.steps.end(), [&](const auto& ps) {
+                return ps.op == Op::shared_expert && !ps.weights.empty() && m.trellis_site(ps.weights[0]) != nullptr;
+            })) {
+            const auto before = m.trellis->staging_bytes() + m.trellis->library_workspace_bytes();
+            m.trellis->reserve(m.shared_stream, m.row_capacity);
+            m.shared_stream_trellis = true;
+            m.shared_stream_bytes = m.trellis->staging_bytes() + m.trellis->library_workspace_bytes() - before;
+        }
     }
     if (!m.trellis_replaced.empty()) {
         // STRIX_DS41_TRELLIS_PREFILL=1: every tensor the load skipped has its prepared sites (whole, or every rank slice
@@ -797,6 +878,7 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
                      m.trellis_replaced.size(), static_cast<double>(m.trellis_replaced_bytes) / 1073741824.0);
     }
     m.shexp_tp = !m.trellis_shexp_tp.empty();
+    m.half_sum_add = ::strix::envcfg::flag("STRIX_DS41_HALF_SUM_ADD", false, EnvFlagMatch::exact);
     ds41::trellis_shared_grouped_admit(m.shexp_tp, !m.trellis_shared_halves.empty());
     {  // STRIX_DS41_SHARED_DOWN_FUSED: inventory of every shared down site + startup probe, before any capture
         std::vector<const ds41::TrellisSite*> downs;
@@ -1012,6 +1094,7 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         }
     }
     if (!k2_pack.empty()) {
+        ds41::k2::require_source_revision(k2_pack, gguf);
         ds41::k2::Experts::Options ko;
         ko.pack = k2_pack;
         ko.first_layer = options.first_layer;
@@ -1019,6 +1102,12 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         ko.geometry = k2_geometry(m.model);
         ko.top_k = static_cast<std::uint32_t>(c.num_experts_per_tok);
         ko.max_rows = static_cast<std::uint32_t>(W);
+        if (m.distributed()) {  // expert parallel (k2_pack_for refused expert TP): this rank's whole experts
+            if (m.expert_tp) throw std::logic_error("deepseek41 batch forward: K2 experts with expert TP");
+            ko.ranks = options.world;
+            ko.expert_first = m.expert_first;
+            ko.expert_end = m.expert_end;
+        }
         m.k2.load(ko);
         for (auto& s : m.plan.steps)
             if (s.op == Op::routed_experts && s.layer >= 0 && m.k2.replaces(static_cast<std::uint32_t>(s.layer))) {
@@ -1122,6 +1211,24 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
             m.prefetch_row_bytes = (row && *row ? std::strtoull(row, nullptr, 10) : 3U) << 20U;
         }
     }
+    if (m.shared_stream != nullptr) {
+        // The overlap runs the replicated shared expert before the routed experts: shared_mode 0 without shexp-tp
+        // (world 1; world 2 only with STRIX_DS41_BATCH_SHARED=off, the default there hides it in the half-sum exchange).
+        const bool admitted = m.shared_mode == 0 && !m.shexp_tp;
+        std::fprintf(stderr, "ds41 shared overlap: %s rank=%u world=%u shared_mode=%d shexp_tp=%d trellis_bytes=%llu\n",
+                     admitted ? "active" : "declined", options.rank, options.world, m.shared_mode, m.shexp_tp ? 1 : 0,
+                     static_cast<unsigned long long>(m.shared_stream_bytes));
+        if (!admitted) {
+            if (m.shared_stream_trellis) m.trellis->release(m.shared_stream);
+            check(hipStreamDestroy(m.shared_stream), "shared overlap stream");
+            check(hipEventDestroy(m.shared_fork), "shared overlap fork event");
+            check(hipEventDestroy(m.shared_join), "shared overlap join event");
+            m.shared_stream = nullptr;
+            m.shared_fork = m.shared_join = nullptr;
+            m.shared_stream_trellis = false;
+            m.shared_stream_bytes = 0;
+        }
+    }
     // also STRIX_DS41_BATCH_ENGRAM_ASYNC=1 (ds41/batch-perf cd5e640, the same per-layer reads on a host thread)
     const bool engram_async = strix::envcfg::flag("STRIX_DS41_ENGRAM_ASYNC", true);
     const bool batch_engram_async = strix::envcfg::flag("STRIX_DS41_BATCH_ENGRAM_ASYNC", true);
@@ -1211,17 +1318,30 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
             const bool eager = xport::decode_eager_bytes(1U) != 0U;
             m.decode_eager = options.communicator->agree_exchange(eager, 1U, 1U,
                 dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x65616772U, 0U});
+            // STRIX_DS41_HALF_SUM_CHUNKS: the same chunk count on both ranks (each chunk is a message of the pair's
+            // sequence), else one message as before. At most the Channel's depth (four slots) is ever outstanding.
+            const auto requested_chunks = ::strix::envcfg::number<std::uint32_t>("STRIX_DS41_HALF_SUM_CHUNKS", 1U, 1U,
+                                                                                  Impl::max_half_sum_chunks);
+            const std::byte local_chunks{static_cast<unsigned char>(requested_chunks)};
+            std::byte peer_chunks{};
+            options.communicator->exchange_host({&local_chunks, 1U}, {&peer_chunks, 1U},
+                dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x68736368U, 0U});
+            m.half_sum_chunks = local_chunks == peer_chunks ? requested_chunks : 1U;
+            if (requested_chunks != 1U || m.half_sum_chunks != 1U)
+                std::fprintf(stderr, "ds41 decode half-sum chunks: requested=%u effective=%u\n", requested_chunks,
+                             m.half_sum_chunks);
         }
         if (requested_channel || m.decode_xport)
             std::fprintf(stderr, "ds41 decode xport: requested=%s effective=%s eager=%s\n", ds41::decode_xport_name(requested_channel),
                          ds41::decode_xport_name(m.decode_xport), m.decode_eager ? "on" : "off");
         if (m.decode_xport && dist::hip_run_ahead_enabled()) {
             m.run_ahead.emplace();
-            if (m.engram_async && m.engram_reader && (!m.engram_from_lead || options.rank == 0U))
-                m.run_ahead_engram.emplace();
             if (!m.logits_host.empty()) m.run_ahead_logits = Pinned<float>(m.logits_host.size());
         }
     }
+    // Local file reads can release uploads independently of transport run-ahead.
+    if (m.engram_async && m.engram_reader && (!m.engram_from_lead || options.rank == 0U))
+        m.run_ahead_engram.emplace();
     // Dispatch keepalive (strix/device/dispatch_keepalive.hpp): the host enqueues a step far ahead of the device, so the
     // dependent dispatch after a long kernel would lose the doorbell state; run_step arms it while a step is in flight.
     // Scheduling only (an empty dispatch on a private stream): no kernel, byte or order of the step changes.
@@ -1230,6 +1350,17 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         m.keepalive = ::strix::device::HipDispatchKeepalive::make(keepalive);
         std::fprintf(stderr, "ds41 %s\n", ::strix::device::keepalive_receipt(keepalive).c_str());
     }
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    if (!options.native_experts.empty()) {
+        if (m.segment_graphs || c.hidden_size != 5120 || c.moe_intermediate_size != 2304 ||
+            c.n_routed_experts != 384 || c.num_experts_per_tok != 6)
+            throw std::invalid_argument("native b17 requires DS41 Flash geometry and uncaptured execution");
+        m.native = std::make_unique<HipTierSite>(options.native_experts,
+            NativeExpertSlice{options.world, options.rank, m.expert_first, m.expert_end - m.expert_first});
+        for (auto& step : m.plan.steps)
+            if (step.op == Op::routed_experts) step.identity = m.native->identity();
+    }
+#endif
     load_seconds_ = seconds_since(t_load);
 }
 
@@ -1237,6 +1368,9 @@ void BatchForward::share_prefill_weights(PrefillOptions& out) const {
     const auto& m = *impl_;
     if (out.rank != m.options.rank || out.world != m.options.world)
         throw std::invalid_argument("ds41 prefill: mismatched batch partition");
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    out.native = m.native.get();
+#endif
     out.shared_weights = file_form_weights();
     out.group_seed_consumer_stream = stream();
     out.shared_router_bf16.clear();
@@ -1266,9 +1400,7 @@ std::map<std::string, std::uint64_t> BatchForward::file_form_weight_sizes(const 
     namespace hy = strix::weight::hybrid_rot_lut;
     if (options.layers == 0U || options.first_layer >= options.layers)
         throw std::invalid_argument("deepseek41 batch forward: first_layer must be in [0, layers)");
-    const hy::Overlay slim_probe = hy::process_request().on()
-        ? hy::Overlay::probe(ds41::hybrid_rot_lut::kRoutedFamily, hy::process_request()) : hy::Overlay{};
-    const auto model = validate_batch_target(read_file(gguf), slim_probe);
+    const auto model = validate_for_batch(gguf, options);
     const hy::Overlay hybrid_ov = batch_overlay(model, options);
     const auto routed_plan = plan_routed_for(model, hybrid_ov);
     if (hybrid_layers) {
@@ -1287,8 +1419,10 @@ std::map<std::string, std::uint64_t> BatchForward::file_form_weight_sizes(const 
     const bool may_pack = (!options.weights_overlay.empty() || (overlay != nullptr && *overlay != 0 && std::string(overlay) != "0")) &&
                           env_on("STRIX_DS41_BATCH_PACKED");
     const bool router_bf16 = env_on("STRIX_DS41_ROUTER_BF16"), f16_as_f8 = env_on("STRIX_DS41_F16_AS_F8");
+    const auto dense_u6 = ds41::dense_u6::mode_from_env();  // onfly U6 sites are converted too (default off: none)
     std::erase_if(sizes, [&](const auto& entry) {
         const std::string& n = entry.first;
+        if (ds41::dense_u6::site(n, dense_u6)) return true;
         if (router_bf16 && n.ends_with("ffn_gate_inp.weight")) return true;
         if (f16_as_f8 && n.ends_with("engram_kv.weight")) return true;
         return may_pack && (n.ends_with("attn_q_a.weight") || n.ends_with("attn_q_b.weight") || n.ends_with("attn_kv.weight") ||

@@ -22,6 +22,7 @@
 //       [--engram-direct] [--http-bind 127.0.0.1] [--http-port 0] [--http-api-key-file F] [--http-max-queue 64]
 //       [--http-max-connections 64] [--http-responses on|off] [--http-capabilities on|off]
 //       [--http-stream-receipts on|off] [--http-sse-keepalive 10] [--model-id deepseek-v4.1-flash] [--default-max-tokens 16384]
+//       [--skeleton-planner-tokens N]
 //       [--default-thinking off|on] (chat mode of requests that set neither enable_thinking nor thinking.type)
 //       [--http-sampling reject|greedy] (a route that only decodes greedy, the staged tail: a request with
 //        temperature > 0 answers 400 (reject, default) or runs greedy and says so in its strix block (greedy))
@@ -155,6 +156,7 @@
 #include "strix/core/pack_residency.hpp"
 #include "strix/ds41_engram.hpp"
 #include "strix/ds41_expert_tp.hpp"
+#include "strix/ds41_k2_experts.hpp"
 #include "strix/ds41_pipeline_identity.hpp"
 #include "strix/ds41_trellis.hpp"
 #include "strix/dist/communicator_hip.hpp"
@@ -195,6 +197,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <atomic>
 #include <chrono>
@@ -240,6 +243,11 @@ using Clock = std::chrono::steady_clock;
 namespace sampling_defaults = strix::model_data::deepseek_v4_1_flash_1214::sampling;
 
 struct Args : strix::deepseek41::ServeCachePolicy {
+    bool hybrid_proposer = false, layer_span_prefill = false;
+    std::optional<bool> span_request;
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    std::filesystem::path native_experts;
+#endif
     strix::TokenSamplerOptions sampler_options{};
     std::string model, transport = "usb4auto", manifest, http_bind = "127.0.0.1", api_key_file, model_id = "deepseek-v4.1-flash";
     std::string group_id = "local";
@@ -255,6 +263,7 @@ struct Args : strix::deepseek41::ServeCachePolicy {
     std::uint32_t pool = 0;  // BatchForwardOptions::pool_positions (0: every slot owns `context` positions)
     bool pool_explicit = false;
     std::uint32_t default_max_tokens = sampling_defaults::default_max_tokens;
+    std::optional<std::uint32_t> skeleton_planner_tokens;
     bool http_responses = true, http_capabilities = true, http_stream_receipts = true;  // ApiConfig defaults (on)
     bool default_thinking = sampling_defaults::default_thinking;
     bool http_sampling_greedy = false;  // --http-sampling greedy: a greedy-only route downgrades temperature > 0 instead of 400
@@ -413,6 +422,12 @@ std::uint32_t max_serve_slots(const Args& a) {
 strix::deepseek41::BatchForwardOptions forward_options(const Args& a, strix::dist::Communicator* comm, std::uint32_t rank) {
     strix::deepseek41::BatchForwardOptions o;
     o.allow_graphs = a.allow_graphs;
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    o.native_experts = a.native_experts;
+    // Native target steps publish multipart routes and wait on the host.
+    // Only the independent draft graph can honor the user's graph setting.
+    if (!o.native_experts.empty()) o.allow_graphs = false;
+#endif
     o.cohort_graphs = a.cohort();
     o.first_layer = !a.hetero_listen.empty() ? a.hetero_cut : 0U;
     o.layers = a.layers;
@@ -451,13 +466,19 @@ constexpr std::size_t kImportChunk = std::size_t{64} << 10U;  // BatchForward::e
 // Lockstep round of this rank's Control channel. Each rank runs its whole Control conversation on one thread (lead() /
 // follow(); the --emulate peer is a second thread in the same process), so the counter is per thread.
 thread_local strix::pair::Lockstep control_lock(0);
+thread_local bool control_single = false;
 
 ds_control::Frame::Block exchange_control_frame(BatchForward& fwd, const Control& out) {
+    if (control_single) {
+        fwd.exchange_host({}, {});  // world 1: keep the pair path's drain of the model stream at every control round
+        return ds_control::Frame::Block{};
+    }
     return ds_control::exchange_frame(out, control_lock,
                                       [&](auto sent, auto received) { fwd.exchange_host(sent, received); });
 }
 
 Control accept_control_frame(BatchForward& fwd, const Control& out, const ds_control::Frame::Block& received) {
+    if (control_single) return out;
     return ds_control::accept_frame(out, received, fwd.row_limit(), control_lock,
                                     [&](auto sent, auto in) { fwd.exchange_host(sent, in); });
 }
@@ -651,6 +672,7 @@ std::string execution_identity(const Args& a, const std::string& hybrid_head) {
         "|context=" + std::to_string(a.context) + "|slots=" + std::to_string(a.slots) + "|pool=" + std::to_string(a.pool) +
         "|rows=" + std::to_string(BatchForward::configured_row_limit()) + "|prefill=" + std::to_string(a.device_prefill) +
         ":" + std::to_string(a.prefill_rows) + ":" + std::to_string(a.piece_rows()) + ":" + std::to_string(a.prefill_min) +
+        (a.layer_span_prefill ? "|span=1" : "") + (a.hybrid_proposer ? "|hybrid=1" : "") +
         "|draft=" + std::to_string(a.dspark_seed_rows) + ":" + std::to_string(a.dspark_max_inflight) +
         "|acceptance=" + std::to_string(static_cast<unsigned>(a.sampler_options.acceptance)) +
         "|max_tokens=" + std::to_string(a.default_max_tokens) + "|head=" + std::to_string(hybrid_head.size()) +
@@ -675,7 +697,8 @@ strix::pair::PairHello hello(const Args& a, std::uint32_t rank, std::uint16_t ca
         (a.prefix_session ? 64U : 0U) | (a.prefix_inrun ? 128U : 0U) | (a.prefix_dir.empty() ? 0U : 256U) |
         (!a.hetero_listen.empty() ? 512U : 0U) | (a.cohort() ? 1024U : 0U) |
         (a.cohort() && a.no_spec ? 2048U : 0U) | (a.cohort_lane_spec ? 4096U : 0U) |
-        (a.decode_route == serve::DecodeRoute::automatic ? 8192U : 0U) | (a.cohort_sample_batch ? 16384U : 0U);
+        (a.decode_route == serve::DecodeRoute::automatic ? 8192U : 0U) | (a.cohort_sample_batch ? 16384U : 0U) |
+        (a.layer_span_prefill ? 32768U : 0U) | (a.hybrid_proposer ? 65536U : 0U);
     c.contract = {fnv(a.deployment_plan ? a.group_id + "/" + a.deployment_plan->hash() : a.group_id), a.epoch,
                   (std::uint64_t{a.layers} << 32U) | a.pool, flags, a.prefix_cache_mb, a.prefix_disk_mb,
                   (std::uint64_t{a.prefix_block} << 32U) | (a.prefix_inrun ? a.prefix_inrun_reach : 0U),
@@ -974,6 +997,20 @@ public:
                 std::fprintf(stderr, "rank %u: prefill_group off (fixed capacity, local or peer refusal)\n", rank);
                 o.group_members = o.group_rows = 0U;
             }
+        }
+        if (a.layer_span_prefill) {
+            // The scheduler already voted the piece size. Admit that entire
+            // piece or decline together, never silently shrink a rank's rows.
+            auto& span = o.layer_span;
+            span = strix::exec::SpanPolicy::native_file();
+            span.planner.unified = true;
+            span.planner.tile = o.max_rows;
+            auto& ledger = span.planner.device;
+            ledger.budget = fwd.device_memory().first;
+            if (const auto host = mem_available_mb() << 20U; host && host < ledger.budget) ledger.budget = host;
+            ledger.weights = strix::deepseek41::DevicePrefill::owned_weight_bytes(a.model, o);
+            ledger.kv.fixed = strix::deepseek41::DevicePrefill::group_state_bytes(o);
+            ledger.scratch[0].fixed = strix::deepseek41::sched::prefill_piece_bytes(o.max_rows, a.context, o.row_split);
         }
         prefill_ = std::make_unique<strix::deepseek41::DevicePrefill>(a.model, o);
         if (a.prefix_cache_mb != 0U) {
@@ -2083,6 +2120,7 @@ using PrefillFactory = std::function<std::unique_ptr<SlotPrefill>(Args&)>;
 void follow(const Args& initial, BatchForward& fwd, strix::dist::Communicator& comm, Watchdog& dog, const PrefillFactory& make_prefill, strix::ds41::hetero::Stage* stage,
             StepTokenDigest& step_tokens, StepProfile& step_profile) {
     control_lock = strix::pair::Lockstep(1U);
+    control_single = false;
     Args a = initial;
     dog.pause(true);
     auto sessions = make_sessions(a, 1U);
@@ -2096,6 +2134,7 @@ void follow(const Args& initial, BatchForward& fwd, strix::dist::Communicator& c
         const auto free_before = dspark_free_before = fwd.device_memory().first;
         drafter = std::make_unique<strix::ds41::dspark::DeviceDrafter>(w->weights, a.allow_graphs, fwd.token_embd_device());
         strix::deepseek41::BatchSpecOptions so;
+        so.hybrid_proposer = a.hybrid_proposer;
         so.expert_window = strix::ds41::dspark::expert_window(a.dspark_window);
         so.vocabulary = a.dspark_vocab;
         so.rank = 1U;
@@ -2426,7 +2465,7 @@ struct Running {
     bool device_prefill = false;  // the prompt goes through the device prefill before the next step
     // every request: prompt tokens resumed from the prefix cache / continued from an imported state (disjoint)
     strix::deepseek41::serve_observe::PromptAccount account;
-    // observed requests (submitted after the instrumentation armed): DSpark drafts proposed / accepted
+    // Every request: DSpark drafts proposed / accepted
     std::uint64_t proposed = 0, accepted = 0;
     std::uint64_t session_emitted = 0;
 };
@@ -2444,7 +2483,7 @@ struct ServeState {
     std::atomic<bool> draining{false}, failed{false};
     // copies the engine thread publishes in the per-step block (the HTTP threads read only these): the communicator's
     // counters at every step while armed, else at the first step after a status or metrics read asked for them
-    // (stats_wanted, which also refreshes the KV pool's largest free reservation); the speculator's while armed.
+    // (stats_wanted, which also refreshes the KV pool's largest free reservation); the speculator's on every step.
     // The reads ask at most once a second (wanted_at, by the clock read under the step lock, so the asks are a second
     // apart in lock order whatever the readers' delays) and pending asks coalesce: however often the status is polled,
     // the engine thread does, over any interval of T seconds, at most T + 2 communicator copies (88 bytes) and free-list
@@ -2474,15 +2513,15 @@ struct ServeState {
     };
     // under mutex: the counters and the communicator's copy (and asks the next step for a fresh one when the last ask is
     // a second old, by the clock read here under the lock, so asks are a second apart in lock order); the speculator's
-    // copy only while armed
-    Copy copy_locked(bool armed, strix::deepseek41::BatchSpecStats& spec_out) {
+    // copy on every snapshot
+    Copy copy_locked(strix::deepseek41::BatchSpecStats& spec_out) {
         if (const auto now = Clock::now(); now - wanted_at >= std::chrono::seconds(1)) {
             wanted_at = now;
             stats_wanted.store(true, std::memory_order_relaxed);
         }
-        if (armed) spec_out = spec;
+        spec_out = spec;
         return Copy{busy, steps, rows, decode_rows, prompt_rows, step_seconds, prefills, prefill_tokens, cached_tokens,
-                    prefill_seconds, prefill_cancellations, scheduler_max_unit_ms, cache, comm, pool_free, armed && spec_published};
+                    prefill_seconds, prefill_cancellations, scheduler_max_unit_ms, cache, comm, pool_free, spec_published};
     }
 };
 
@@ -2714,6 +2753,7 @@ void frames_import_session(const Args& a, ServeState& state, ImportBox& box, str
 void configure_pair_http(serve::ApiConfig& config, const Args& a, std::uint32_t eos, bool expert_tp, bool engine_samples) {
     config.model_id = a.model_id;
     config.default_max_tokens = a.default_max_tokens;
+    if (a.skeleton_planner_tokens) config.planner_max_tokens = *a.skeleton_planner_tokens;
     config.default_thinking = a.default_thinking;  // --default-thinking (off: chat mode unless the request enables thinking)
     config.sampling_policy = engine_samples ? "sampling-v1" : a.http_sampling_greedy ? "greedy" : "reject";
     config.responses = a.http_responses;
@@ -2754,6 +2794,7 @@ void configure_pair_http(serve::ApiConfig& config, const Args& a, std::uint32_t 
 void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* comm, Watchdog& dog, const PrefillFactory& make_prefill, strix::ds41::hetero::Stage* stage,
           StepTokenDigest& step_tokens, StepProfile& step_profile, const serve::ServiceFactory::ServeScoped* scoped = nullptr) {
     control_lock = strix::pair::Lockstep(0U);
+    control_single = initial.single();
     Args a = initial;
     dog.pause(true);
     auto sessions = make_sessions(a, 0U);
@@ -2772,6 +2813,9 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
                  strix::deepseek41::sched::mode_name(sched.mode), sched.service_ms, sched.budget_source(), sched.short_first ? 1U : 0U);
     std::fprintf(stderr, "sched: admit-first %s (from %zu live requests, decode gap <= %.0f ms)\n", sched.admit_first.name(), sched.admit_first.min_live,
                  sched.admit_first.max_decode_gap_ms);
+    if (sched.due_first.enabled())
+        std::fprintf(stderr, "sched: due-first on (decode due after %.1f ms; %s)\n", sched.due_first.due_ms,
+                     sched.mode == strix::deepseek41::sched::Mode::interleave ? "interleave" : "inactive: interleave only");
     const auto tokenizer = serve::BpeTokenizer::load_gguf(a.model);
     // the drafter is loaded before READY (requests may come as soon as READY is out)
     std::unique_ptr<strix::ds41::dspark::DeviceDrafter> drafter;
@@ -2787,6 +2831,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         }
         const auto free_before = dspark_free_before;
         strix::deepseek41::BatchSpecOptions so;
+        so.hybrid_proposer = a.hybrid_proposer;
         so.expert_window = strix::ds41::dspark::expert_window(a.dspark_window);
         so.vocabulary = a.dspark_vocab;
         so.prompt_rows = a.prompt_rows;
@@ -2838,6 +2883,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
     }
     const bool engine_samples = stage == nullptr;
     configure_pair_http(config, a, tokenizer->eos_token(), fwd.expert_tp(), engine_samples);
+    config.http_slots = a.slots;
     config.sessions_enabled = a.session_ram_bytes != 0;
     config.capabilities_extra = [sched, group_policy, group_capacity, group_mode, group_reason, coop = dspark_coop(a),
                                  admission = a.prefill_admission](serve::Json& out) {
@@ -2851,6 +2897,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         policy.set("admit_first", serve::Json(sched.admit_first.name()));
         policy.set("admit_first_min_live", serve::Json(static_cast<std::uint64_t>(sched.admit_first.min_live)));
         policy.set("admit_first_max_decode_gap_ms", serve::Json(sched.admit_first.max_decode_gap_ms));
+        policy.set("due_first_ms", serve::Json(sched.due_first.due_ms));
         policy.set("short_first", serve::Json(sched.short_first));
         policy.set("nested_prefill", serve::Json(false));
         policy.set("direct_prefill_below_rows", serve::Json(static_cast<std::uint64_t>(sched.min_rows)));
@@ -2920,9 +2967,8 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         ServeState::Copy st;
         {
             const std::lock_guard lock(state.mutex);
-            st = state.copy_locked(armed, ss);
+            st = state.copy_locked(ss);
         }
-        const bool spec_published = st.spec_published;
         serve::Json slots = serve::Json::object();
         slots.set("total", serve::Json(static_cast<std::uint64_t>(a.slots)));
         slots.set("busy", serve::Json(static_cast<std::uint64_t>(st.busy)));
@@ -2966,6 +3012,8 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         }
         pf.set("fallback_reason", serve::Json(sched.mode != strix::deepseek41::sched::Mode::interleave ? "scheduler-not-interleave" :
             sched.legacy_units ? "explicit-legacy-budget" : sched.service_ms == 0.0 ? "service-disabled" : ""));
+        pf.set("layer_span_prefill", serve::Json(a.layer_span_prefill));
+        pf.set("hybrid_proposer", serve::Json(a.hybrid_proposer));
         pf.set("path", serve::Json(a.device_prefill ? "device" : "rows"));
         pf.set("prefills", serve::Json(st.prefills));
         pf.set("prefill_tokens", serve::Json(st.prefill_tokens));
@@ -3059,7 +3107,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
             group.set("mean_check_us", mean_us(cs.check));
         }
         out.set("group", std::move(group));
-        if (armed && spec && spec_published) {  // DSpark windows (the speculator's lifetime counters)
+        if (spec && st.spec_published) {  // DSpark windows (the speculator's lifetime counters)
             serve::Json d = serve::Json::object();
             d.set("steps", serve::Json(ss.steps));
             d.set("drafted_steps", serve::Json(ss.drafted_steps));
@@ -3101,29 +3149,30 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         ServeState::Copy st;
         {
             const std::lock_guard lock(state.mutex);  // copies only; formatting after it
-            st = state.copy_locked(armed, ss);
+            st = state.copy_locked(ss);
         }
         m << "# HELP strix_slots_busy Request slots in use.\n# TYPE strix_slots_busy gauge\nstrix_slots_busy " << st.busy << '\n';
         m << "# HELP strix_batch_steps_total Forward steps.\n# TYPE strix_batch_steps_total counter\nstrix_batch_steps_total " << st.steps << '\n';
         m << "# HELP strix_batch_rows_total Rows of the forward steps.\n# TYPE strix_batch_rows_total counter\nstrix_batch_rows_total " << st.rows << '\n';
         m << "# HELP strix_group_exchanges_total Exchanges with the peer rank.\n# TYPE strix_group_exchanges_total counter\nstrix_group_exchanges_total "
           << st.comm.exchanges << '\n';
-        if (!armed) return m.str();
-        const auto& cs = st.comm;
-        const double step_seconds = st.step_seconds;
-        const bool spec_published = st.spec_published;
         const auto counter = [&](const char* name, const char* help, auto value) {
             m << "# HELP " << name << ' ' << help << "\n# TYPE " << name << " counter\n" << name << ' ' << value << '\n';
         };
+        if (spec && st.spec_published) {
+            counter("strix_dspark_drafts_proposed_total", "DSpark drafts verified.", ss.drafts_verified);
+            counter("strix_dspark_drafts_accepted_total", "DSpark drafts accepted.", ss.drafts_accepted);
+        }
+        if (!armed) return m.str();
+        const auto& cs = st.comm;
+        const double step_seconds = st.step_seconds;
         counter("strix_group_bytes_sent_total", "Bytes sent to the peer rank.", cs.bytes_sent);
         counter("strix_group_exchange_seconds_total", "Wall time inside the exchanges with the peer rank.", cs.seconds);
         counter("strix_group_exchange_stage_seconds_total", "Exchange time staging device data to host memory.", cs.stage);
         counter("strix_group_exchange_wire_seconds_total", "Exchange time on the transport, waiting for the peer included.", cs.wire);
         counter("strix_group_exchange_check_seconds_total", "Exchange time in checks and host to device copies.", cs.check);
         counter("strix_batch_step_seconds_total", "Wall time of the forward steps.", step_seconds);
-        if (spec && spec_published) {
-            counter("strix_dspark_drafts_proposed_total", "DSpark drafts verified.", ss.drafts_verified);
-            counter("strix_dspark_drafts_accepted_total", "DSpark drafts accepted.", ss.drafts_accepted);
+        if (spec && st.spec_published) {
             counter("strix_dspark_windows_total", "DSpark windows (steps of a request with drafts).", ss.windows);
             m << "# HELP strix_dspark_depth_reached_total Drafts verified at each depth (after every earlier draft was correct).\n"
                  "# TYPE strix_dspark_depth_reached_total counter\n";
@@ -3356,11 +3405,10 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         st.finish = reason;
         st.sampling = "greedy";
         serve::record_job_sampling(st, r.sampler.get());
-        if (request(r).job.observation_complete()) {  // its armed period held to here: the drafts of every step were attributed
-            st.proposed = r.proposed;
-            st.accepted = r.accepted;
-            if (r.has_first) st.first_token_ms = std::chrono::duration<double, std::milli>(r.first_token - request(r).submitted).count();
-        }
+        st.proposed = r.proposed;
+        st.accepted = r.accepted;
+        if (request(r).job.observation_complete() && r.has_first)
+            st.first_token_ms = std::chrono::duration<double, std::milli>(r.first_token - request(r).submitted).count();
         std::string session_error = error;
         if (sessions && r.writes.allowed() && !request(r).job.session_id.empty() && error.empty() && reason != "cancelled" && !r.seq.generated.empty()) {
             auto message = serve::Json::object();
@@ -3869,13 +3917,14 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
     // one batch step of `seqs` on both ranks, then the new tokens published
     double step_ema = 0.0;  // seconds per step (recent), for the deferred admission's W
     Clock::time_point decode_gap_from = Clock::now();  // throughput policy: when the decoding requests last advanced
+    bool due_yield_prefill = false;  // one-shot progress guarantee after an overdue decode preempted prefill
     // STRIX_DS41_SERVE_STEP_TRACE=1: one stderr line per decode step, device prefill and held step (ms since start)
     const bool step_trace = ::strix::levers::raw("STRIX_DS41_SERVE_STEP_TRACE") != nullptr && std::string(::strix::levers::raw("STRIX_DS41_SERVE_STEP_TRACE")) == "1";
     const auto trace_t0 = Clock::now();
     const auto trace_ms = [&](Clock::time_point t) { return std::chrono::duration<double, std::milli>(t - trace_t0).count(); };
     bool worked = false;  // a step or a prefill since the last quiesce (GPU-direct: a receive may be posted early)
     const bool comm_direct = comm != nullptr && comm->device_exchange() != nullptr;
-    strix::deepseek41::serve_observe::StepDraftTally<BatchSequence> tally;  // armed: drafts per request of a step
+    strix::deepseek41::serve_observe::StepDraftTally<BatchSequence> tally;  // drafts per request of a step
     // the next step's rows of `seqs` (DSpark windows or plain rows)
     const auto plan_seqs = [&](std::vector<BatchSequence*>& seqs) {
         strix::deepseek41::PlannedStep planned;
@@ -3900,7 +3949,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
     const auto batch_step = [&](std::vector<BatchSequence*>& seqs, const strix::deepseek41::PlannedStep* pre = nullptr,
                                 const std::shared_ptr<strix::deepseek41::BatchSpeculator::ParkedPlan>& parked_plan = {}) {
         worked = true;
-        const bool armed = serve::observe_armed();  // one load per step: the draft tally and the published snapshot
+        const bool armed = serve::observe_armed();  // one load per step for communication diagnostics
         const auto t_loop = Clock::now();
         prof.gaps.step_begin(t_loop);
         strix::deepseek41::PlannedStep planned;
@@ -3970,32 +4019,21 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         std::vector<BatchRow> kept_rows(plan.rows.begin(), plan.rows.end());
         std::vector<std::uint32_t> kept_tokens(tokens.begin(), tokens.end());
         if (spec) {  // verify the windows, commit, advance the sequences; the rows the commits dropped leave the history
-            if (armed) tally.begin(seqs, plan.owner);
+            tally.begin(seqs, plan.owner);
             const auto commits = spec->finish(seqs, tokens);
-            if (armed) {
-                // seqs is a subsequence of `running` in its order (every caller builds it walking `running`): one merge
-                // walk pairs each sequence with its request
-                std::size_t i = 0;
+            // Usage belongs to the request even when dashboard sampling is off.
+            // Prompt lookup has separate counters in the speculator.
+            for (std::size_t i = 0; i < seqs.size(); ++i) {
+                const auto d = tally.after(i, *seqs[i]);
+                const auto slot = seqs[i]->slot;
+                const auto neural = spec->neural_proposals(slot, d.proposed);
+                if (!neural) continue;
                 for (auto& r : running) {
-                    if (i == seqs.size()) break;
-                    if (seqs[i] != &r->seq) continue;
-                    if (request(*r).job.observed) {
-                        const auto d = tally.after(i, r->seq);
-                        r->proposed += d.proposed;
-                        r->accepted += d.accepted;
-                    }
-                    ++i;
+                    if (&r->seq != seqs[i]) continue;
+                    r->proposed += neural;
+                    r->accepted += std::min(neural, d.accepted);
+                    break;
                 }
-                for (; i < seqs.size(); ++i)  // not reached by the callers: a sequence out of order is paired by a search
-                    for (auto& r : running)
-                        if (seqs[i] == &r->seq) {
-                            if (request(*r).job.observed) {
-                                const auto d = tally.after(i, r->seq);
-                                r->proposed += d.proposed;
-                                r->accepted += d.accepted;
-                            }
-                            break;
-                        }
             }
             std::array<std::uint32_t, 64> kept{}, seen{};
             kept.fill(0xFFFFFFFFU);
@@ -4077,7 +4115,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
             state.step_seconds += dt;
             if (comm && (armed || wanted)) state.comm = comm->stats();  // unarmed: one branch; the copy only when a read asked for it
             if (wanted) state.pool_free = pool_free;
-            if (armed && spec) {
+            if (spec) {
                 state.spec = spec->stats();
                 state.spec_published = true;
             }
@@ -4537,8 +4575,21 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
                 if (swapped) publish();
                 // the decode gap starts when requests are ready to step, not while nothing decodes
                 if (std::none_of(running.begin(), running.end(), [](const auto& r) { return !r->device_prefill; })) decode_gap_from = Clock::now();
+                // due-first (serve::DecodeDeadline, STRIX_SERVE_DUE_FIRST_MS): decode_gap_from survives a terminal unit,
+                // a cancellation and every admission, so an overdue decode step runs before the next prefill start (task
+                // begin, direct short prefill or group) and before an admit-first hold; that step restarts the clock.
+                // A one-shot yield prevents prefill starvation when due_ms is shorter than inter-tick overhead.
+                bool decode_due = false;
+                if (sched.due_first.enabled()) {
+                    const bool yield_now = std::exchange(due_yield_prefill, false);
+                    if (!yield_now) {
+                        const auto decoding_now = static_cast<std::size_t>(std::count_if(running.begin(), running.end(), [](const auto& r) { return !r->device_prefill; }));
+                        decode_due = sched.due_first.due(decoding_now, std::chrono::duration<double, std::milli>(Clock::now() - decode_gap_from).count());
+                        if (decode_due && step_trace) std::fprintf(stderr, "steptrace due t %.1f seqs %zu\n", trace_ms(Clock::now()), decoding_now);
+                    }
+                }
                 bool prefilled_now = false;
-                if (!active) {
+                if (!active && !decode_due) {
                     std::vector<Running*> waiting;
                     for (auto& r : running)
                         if (r->device_prefill) waiting.push_back(r.get());
@@ -4617,14 +4668,17 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
                 // still in the queue after a prefill counts once: the loop admits it before the others step.
                 const std::size_t queued = sched.admit_first.select == serve::AdmitFirst::Select::never ? 0U : static_cast<std::size_t>(queue.snapshot().queued);
                 const auto waiting_prefill = static_cast<std::size_t>(std::count_if(running.begin(), running.end(), [](const auto& r) { return r->device_prefill; }));
-                const bool hold = sched.admit_first.prompt_before_decode(running.size() + queued, waiting_prefill + (prefilled_now && queued != 0U ? 1U : 0U),
-                    seqs.size(), std::chrono::duration<double, std::milli>(Clock::now() - decode_gap_from).count());
+                const double gap_now_ms = std::chrono::duration<double, std::milli>(Clock::now() - decode_gap_from).count();
+                const bool decode_due_hold = decode_due || sched.due_first.due(seqs.size(), gap_now_ms);
+                const bool hold = !decode_due_hold && sched.admit_first.prompt_before_decode(running.size() + queued, waiting_prefill + (prefilled_now && queued != 0U ? 1U : 0U),
+                    seqs.size(), gap_now_ms);
                 if (hold) {
                     if (run_on) run_window.hold();
                     if (step_trace) std::fprintf(stderr, "steptrace hold t %.1f seqs %zu waiting %zu queued %zu\n", trace_ms(Clock::now()), seqs.size(), waiting_prefill, queued);
                 } else if (!seqs.empty()) {
                     decode_step(seqs);
                     decode_gap_from = Clock::now();
+                    if (decode_due && !active && waiting_prefill != 0U) due_yield_prefill = true;
                     if (active) ++active->steps_between;
                 }
                 if (active) {
@@ -5145,6 +5199,9 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
         const std::uint16_t* shared_embd = fwd.token_embd_device();
         auto dopts = dspark_options(a, rank);
         dopts.shared_token_embd = shared_embd;
+        // EP2 cohort: both ranks own every slot and make the same collective calls with the same histories, so an
+        // explicit STRIX_DS41_DSPARK_SHORTLIST=1 may keep the shortlist domain on the split head (checked per draft).
+        dopts.replicated_history = ep_dspark;
         const auto weights = cohort_dspark::load_weights(a.model, a.dspark, shared_embd != nullptr);
         const auto free_before = fwd.device_memory().first;
         const auto owned = ep_dspark ? CohortDspark::Owned(a.slots, 1U, 0U) : CohortDspark::Owned(a.slots, draft_ranks, rank);
@@ -5215,6 +5272,9 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     cc.keep_draft_probes = strix::spec::continuous_draft_probes_enabled();
     cc.decode_route = a.decode_route;
     cc.expert_window = strix::ds41::dspark::expert_window(a.dspark_window);
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    if (!a.native_experts.empty()) cc.native_price = [&fwd] { return fwd.native_price(); };
+#endif
     cc.native_calibration = strix::envcfg::flag("STRIX_DS41_DSPARK_CALIB", serve_warm_on());
     cc.draft_live = draft_ranks != 0U ? a.dspark_max_inflight : 0U;
     cc.context_draft = !a.no_spec && strix::envcfg::flag("STRIX_DS41_LOOKUP", true);
@@ -5643,6 +5703,8 @@ void describe(const Args& a) {
     mode.set("world", serve::Json(static_cast<std::uint64_t>(a.world)));
     // What the two-rank forward of this launch would run (the serve default keeps the exact partition; an expert-TP
     // request, STRIX_DS41_EXPERT_TP=1, changes the bits and is named as such).
+    mode.set("layer_span_prefill", serve::Json(a.layer_span_prefill));
+    mode.set("hybrid_proposer", serve::Json(a.hybrid_proposer));
     mode.set("numerical_profile", serve::Json(strix::ds41::pipe::describe_numerical_profile(serve_expert_tp_requested())));
     if (const auto ns = strix::ds41::trellis_weights_namespace(); !ns.empty()) mode.set("trellis", serve::Json(ns));
     mode.set("transports", serve::Json(serve::Json::Array{serve::Json("usb4_host_auto"), serve::Json("usb4_gpu_auto")}));
@@ -5705,6 +5767,11 @@ void describe(const Args& a) {
 static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory::ServeScoped* scoped) try {
     if (argc == 2 && (std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h")) {
         std::cout << "strix-deepseek41-serve MODEL.gguf --rank 0|1 --transport T | --transport single\n"
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+                     "  --layer-span-prefill | --no-layer-span-prefill (default on with native device prefill)\n"
+                     "  --native-experts DIR/desc.json (b17, single or EP2)\n"
+#endif
+                     "  --hybrid-proposer | --no-hybrid-proposer (native DSpark, default off)\n"
                      "  --pair-mode auto|replica|split|disaggregate --print-effective-config\n"
                      "  --vision VISION.gguf|CHECKPOINT_DIR [--rot-lut-pack PACK]\n"
                      "  --context N --slots N --deploy FILE|auto [--deploy-check]\n";
@@ -5747,6 +5814,9 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
     (void)::setenv("STRIX_DIST_USB4_TIMEOUT_MS", "60000", 0);
     (void)::setenv("STRIX_DIST_WAIT_TIMEOUT_MS", "60000", 0);
     Args a;
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    bool explicit_prefill_rows = false;
+#endif
     a.pair_import_commit = pair_import_commit;
     a.sampler_options = sampler_options;
     a.session_explicit = session_explicit;
@@ -5761,6 +5831,16 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         if (s == "--deploy") a.deploy = next();
         else if (s == "--deploy-check") a.deploy_check = true;
         else if (strix::pair::is_mode_option(s)) strix::pair::take_mode(a.pair_mode, s, next);
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+        else if (s == "--layer-span-prefill") a.span_request = true;
+        else if (s == "--no-layer-span-prefill") a.span_request = false;
+        else if (s == "--native-experts") {
+            a.native_experts = next();
+            if (a.native_experts.empty()) throw std::invalid_argument("--native-experts needs a b17 descriptor");
+        }
+#endif
+        else if (s == "--hybrid-proposer") a.hybrid_proposer = true;
+        else if (s == "--no-hybrid-proposer") a.hybrid_proposer = false;
         else if (s == "--rank") a.rank = u32();
         else if (s == "--transport") a.transport = next();
         else if (s == "--group-manifest") a.manifest = next();
@@ -5783,6 +5863,12 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         else if (s == "--hetero-groups") {
             a.hetero_groups = u32();
             if (a.hetero_groups != 1U && a.hetero_groups != 2U) throw std::invalid_argument("--hetero-groups is 1 or 2");
+        }
+        else if (s == "--dense-u6-onfly" || s.starts_with("--dense-u6-onfly=")) {
+            // opt-in onfly U6 dense weights (strix/ds41_dense_u6.hpp): the load reads STRIX_DS41_DENSE_U6
+            const std::string v = s.size() > 16U ? s.substr(17) : std::string("1");
+            if (v != "1" && v != "head" && v != "0" && v != "off") throw std::invalid_argument("--dense-u6-onfly[=head|off]");
+            (void)::setenv("STRIX_DS41_DENSE_U6", v == "off" ? "0" : v.c_str(), 1);
         }
         else if (s == "--tp-attention") a.tp = tp_set = true;
         else if (s == "--no-tp-attention") a.tp = false, tp_set = true;
@@ -5825,6 +5911,15 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         }
         else if (s == "--model-id") a.model_id = next();
         else if (s == "--default-max-tokens") a.default_max_tokens = u32();
+        else if (s == "--skeleton-planner-tokens") {
+            const auto value = next();
+            std::uint32_t limit = 0;
+            const auto end = value.data() + value.size();
+            const auto [ptr, error] = std::from_chars(value.data(), end, limit);
+            if (error != std::errc{} || ptr != end || !limit)
+                throw std::invalid_argument(s + " requires a positive 32-bit integer");
+            a.skeleton_planner_tokens = limit;
+        }
         else if (s == "--import-parked") a.import_parked = u32();
         else if (s == "--import-timeout-ms") {
             a.import_timeout_ms = u32();
@@ -5843,6 +5938,9 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         }
         else if (s == "--prefill-rows") {
             const auto v = next();
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+            explicit_prefill_rows = true;
+#endif
             a.prefill_rows_auto = v == "auto";
             if (!a.prefill_rows_auto) a.prefill_rows = static_cast<std::uint32_t>(std::stoul(v));
         }
@@ -5859,10 +5957,14 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         else if (a.model.empty()) a.model = s;
         else throw std::invalid_argument("unknown argument " + s);
     }
-    (void)tp_set;
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    if (!a.native_experts.empty() && !explicit_prefill_rows) a.prefill_rows_auto = true;
+#endif
     if (a.model.empty()) throw std::invalid_argument("usage: strix-deepseek41-serve MODEL.gguf --rank R --transport T | --group-manifest FILE | --describe-json | --deploy FILE|auto [--deploy-check]");
     if (!a.manifest.empty()) apply_manifest(a);
     if (a.transport == "single") a.world = 1U;  // world 1: one process, every expert, no peer
+    // TP attention is a two-rank form: world 1 resolves it off unless --tp-attention was given (then refused below).
+    if (a.single() && !tp_set) a.tp = false;
     if (a.cohort() && !route_explicit && a.pool != 0U && a.slots <= BatchForward::configured_row_limit()) {
         a.decode_route = serve::DecodeRoute::native;
         std::fprintf(stderr, "serve route: native (manifest KV pool)\n");
@@ -5920,7 +6022,13 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         const char* base = strix::envcfg::text("STRIX_DS41_BASELINE");
         const bool baseline_on = base != nullptr && *base != '\0' && base[0] != '0';
         const auto& resolved = strix::deepseek41::pair_defaults::profile_resolution();
-        tp::set_decode_default(!baseline_on && (resolved.profile == strix::profile::Name::fast || resolved.is_turbo()));
+        // STRIX_DS41_K2_EXPERTS=1: two ranks bind the trellis bank expert parallel (whole experts per rank), so expert TP
+        // defaults off there (an explicit STRIX_DS41_EXPERT_TP=1 is refused by the batch forward's load).
+        bool whole_experts = !strix::ds41::k2::pack_from_env().empty();
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+        if (!a.native_experts.empty() && a.world == 2) whole_experts = true;
+#endif
+        tp::set_decode_default(!baseline_on && !whole_experts && (resolved.profile == strix::profile::Name::fast || resolved.is_turbo()));
     }
     if (a.device_prefill) {
         const auto* forced = strix::envcfg::text("STRIX_DS41_PREFILL_EXPERT_TP");
@@ -5928,6 +6036,14 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
             tp::set_packed(0);
     }
     if (!a.deploy.empty()) prepare_deployment(a);
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    const bool span_available = !a.native_experts.empty() && a.device_prefill;
+    if (a.span_request.value_or(false) && !span_available)
+        throw std::invalid_argument("--layer-span-prefill requires --native-experts and device prefill");
+    a.layer_span_prefill = a.span_request.value_or(span_available);
+#endif
+    if (a.hybrid_proposer && (a.cohort() || a.dspark.empty()))
+        throw std::invalid_argument("--hybrid-proposer requires native serving with --dspark");
     if (a.session_ram_bytes && a.session_ram_bytes < (16ULL << 20U) + std::uint64_t{a.context} * 2048ULL) {
         a.session_ram_bytes = 0; a.session_dir.clear();
         std::fprintf(stderr, "session cache: off (effective manifest context exceeds RAM budget)\n");

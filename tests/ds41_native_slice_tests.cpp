@@ -1,0 +1,107 @@
+#include "strix/ds41_tier_order.hpp"
+#include "deepseek41/serve/ds41_strix.hpp"
+#include "strix/ds41_prefill.hpp"
+#include <vector>
+
+using strix::deepseek41::NativeExpertSlice;
+using strix::serve::Json;
+
+int main() {
+    using strix::deepseek41::native_exposed_gbps;
+    if (native_exposed_gbps(8000, 2000) != 4.0 || native_exposed_gbps(8000, 0) != 0.0) return 25;
+    using strix::deepseek41::native_buffer_slots;
+    constexpr auto test_stride = 16ULL << 20;
+    static_assert(native_buffer_slots(1, test_stride, 5, 8) == 37);
+    static_assert(native_buffer_slots(2, test_stride, 5, 8) == 48);
+    static_assert(native_buffer_slots(1, test_stride, 0, 0) == 32);
+    constexpr std::int64_t bytes = 18800640;
+    for (unsigned world : {1U, 2U}) {
+        const unsigned width = 384 / world;
+        const std::uint32_t seed[]{width - 1, width - 1, 0};
+        const auto order = strix::ds41::native_tier_order(seed, width, 2000, 2000);
+        if (order.front() != width - 1 || order.size() != width * 40) return 20;
+        std::vector<bool> seen(order.size());
+        for (auto key : order) {
+            if (key >= seen.size() || seen[key]) return 21;
+            seen[key] = true;
+        }
+        for (unsigned start : {0U, 2000U}) {
+            unsigned counts[40]{};
+            for (unsigned i = start; i < start + 2000; ++i) ++counts[order[i] / width];
+            if (!(counts[0] > counts[14] && counts[14] > counts[15] && counts[39] > counts[15])) return 22;
+        }
+        for (unsigned rank = 0; rank < world; ++rank) {
+            const NativeExpertSlice slice{world, rank, rank * 192, 384 / world};
+            slice.validate();
+            strix::deepseek41::NativeRouteHistory history;
+            for (auto& row : history.rows) {
+                row.ids[0] = width - 1;
+                row.count = 1;
+            }
+            unsigned calls = 0;
+            for (unsigned layer = 0; layer < 40; ++layer) {
+                unsigned expected = layer + 1;
+                history.suggest(layer, [&](unsigned next, const auto& row) {
+                    if (next != expected++ || row.ids[0] >= slice.count) throw std::logic_error("bad local hint");
+                    ++calls;
+                });
+            }
+            if (calls != 77) return 23;
+            history.rows[39].count = 0;
+            history.suggest(38, [&](unsigned, const auto&) { ++calls; });
+            if (calls != 77) return 24;
+            Json descriptor = Json::object(), config = Json::object(), files = Json::array();
+            if (slice.lookahead(descriptor).min_rows != 0) return 7;
+            config.set("min_rows", 3);
+            for (unsigned r = 0; r < world; ++r) files.push(std::to_string(r));
+            config.set("priors", files);
+            descriptor.set("x-lookahead", config);
+            const auto lookahead = slice.lookahead(descriptor);
+            if (lookahead.min_rows != 3 || lookahead.prior != std::to_string(rank)) return 8;
+            config.set("min_rows", 2);
+            descriptor.set("x-lookahead", config);
+            try {
+                (void)slice.lookahead(descriptor);
+                return 9;
+            } catch (const std::invalid_argument&) {}
+            // Interleave both halves so each row contributes three slots to each rank.
+            std::vector<std::uint32_t> ids(384);
+            for (unsigned i = 0; i < 192; ++i) {
+                ids[2 * i] = i + 192;
+                ids[2 * i + 1] = i;
+            }
+            const auto routes = strix::ds41::build_prefill_expert_assignments(
+                ids, 64, 6, 384, 192, 16, slice.first, slice.first + slice.count);
+            if (routes.batch_expert.size() != slice.count || routes.entry_slots.size() != slice.count) return 5;
+            for (unsigned i = 0; i < slice.count; ++i)
+                if (routes.batch_expert[i] != i || ids.at(routes.entry_slots[i]) != slice.first + i) return 6;
+            for (const auto stride : {bytes, bytes + 4096}) {
+                Json part = Json::object(), parts = Json::array(), bank = Json::object(), benefit = Json::array();
+                constexpr std::int64_t offset = 123456789012;
+                part.set("offset", offset);
+                part.set("bytes", bytes);
+                part.set("source", 7);
+                if (stride != bytes) part.set("stride", stride);
+                parts.push(part);
+                bank.set("parts", parts);
+                bank.set("n_units", 384);
+                for (int i = 0; i < 384; ++i) benefit.push(i);
+                bank.set("benefit", benefit);
+                const auto original = bank.dump();
+                slice.slice_layer(bank);
+                if (world == 1 && bank.dump() != original) return 1;
+                const auto& local = bank.find("parts")->as_array().front();
+                if (local.find("source")->as_int() != 7 || bank.find("n_units")->as_int() != slice.count) return 2;
+                for (unsigned i = 0; i < slice.count; ++i) {
+                    const unsigned global = rank * 192 + i;
+                    if (local.find("offset")->as_int() + i * stride != offset + global * stride ||
+                        bank.find("benefit")->as_array().at(i).as_int() != global) return 3;
+                }
+            }
+        }
+    }
+    try {
+        NativeExpertSlice{2, 1, 0, 192}.validate();
+        return 4;
+    } catch (const std::invalid_argument&) {}
+}

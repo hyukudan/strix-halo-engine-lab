@@ -101,7 +101,16 @@ void ds41_exchange_half_sum(Communicator& half_communicator, StreamType half_str
         half_backend{half_communicator, half_runtime};
     const auto half_ticket = half_backend.post(
         half_tag, {own_payload, other_payload, AddressSpace::device}, half_bytes, {false, false});
-    overlap_work();
+    try {
+        overlap_work();
+    } catch (...) {
+        // Drain the posted exchange, but never let its failure replace the overlap's exception.
+        try {
+            finish_half_sum(half_backend, half_ticket, half_stream, [](const auto&) {});
+        } catch (...) {
+        }
+        throw;
+    }
     finish_half_sum(half_backend, half_ticket, half_stream, [](const auto&) {});
 }
 // Raw-slot exchanges retain the caller's route and opaque byte/slot ordering.

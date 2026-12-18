@@ -4,8 +4,10 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <cstdio>
+#include <exception>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -620,56 +622,175 @@ void FileReader::read_records_queued(std::span<const std::uint64_t> offsets, std
 #ifdef _WIN32
     // every record's page(s) as one overlapped read issued from this thread (queue depth = records, no pool wake-ups),
     // then all waited for
+    const std::size_t ends[1] = {offsets.size()};
+    read_records_queued_staged(offsets, record, out, ends, nullptr);
+#else
+    read_records(offsets, record, out, 1);
+#endif
+}
+
+void FileReader::read_records_queued_staged(std::span<const std::uint64_t> offsets, std::size_t record, std::uint8_t* out,
+                                            std::span<const std::size_t> ends, const std::function<void(std::size_t stage)>& stage_done) {
+    if (ends.empty() || ends.back() != offsets.size()) throw std::invalid_argument("read_records_queued_staged: stage ends");
+    for (std::size_t s = 1; s < ends.size(); ++s)
+        if (ends[s] < ends[s - 1U]) throw std::invalid_argument("read_records_queued_staged: stage ends not ascending");
+    // the whole request is checked before any read is issued: every record fits one bounce slice of two pages, the
+    // slices' total size is representable and every record lies inside the file (no wrap of off + record)
+    if (record == 0 || record > alignment) throw std::invalid_argument("read_records_queued_staged: invalid record size");
+    if (offsets.size() > SIZE_MAX / (2U * alignment)) throw std::invalid_argument("read_records_queued_staged: queued records too large");
+    for (const auto off : offsets)
+        if (off > size_ || record > size_ - off) throw std::out_of_range("read_records_queued_staged: record beyond the end of the file");
+#if defined(_WIN32)
+#ifdef STRIX_HAVE_TIERSTREAM_MFILE
+    const bool one_queue = mfile_ == nullptr;
+#else
+    const bool one_queue = true;
+#endif
+#else
+    const bool one_queue = false;
+#endif
+    if (!one_queue) {  // one read_records_queued per stage (no overlap across stages)
+        std::size_t at = 0;
+        for (std::size_t s = 0; s < ends.size(); ++s) {
+            read_records_queued(offsets.subspan(at, ends[s] - at), record, out + at * record);
+            at = ends[s];
+            if (stage_done) stage_done(s);
+        }
+        return;
+    }
+#ifdef _WIN32
+    // Wide cold prompts can repeat the same immutable record thousands of times.
+    // Bound live OVERLAPPED handles and bounce pages, and release each layer
+    // before issuing the next. Small decode jobs retain cross-stage overlap.
+    constexpr std::size_t batch = 1024;
+    if (offsets.size() > batch) {
+        std::unordered_map<std::uint64_t, std::size_t> index;
+        std::vector<std::uint64_t> unique;
+        std::vector<std::size_t> slots;
+        std::vector<std::uint8_t> data;
+        std::size_t first = 0;
+        for (std::size_t stage = 0; stage < ends.size(); ++stage) {
+            index.clear();
+            unique.clear();
+            slots.clear();
+            for (auto off : offsets.subspan(first, ends[stage] - first)) {
+                const auto [it, inserted] = index.try_emplace(off, unique.size());
+                if (inserted) unique.push_back(off);
+                slots.push_back(it->second);
+            }
+            data.resize(unique.size() * record);
+            for (std::size_t i = 0; i < unique.size(); i += batch) {
+                const auto n = std::min(batch, unique.size() - i);
+                read_records_queued(std::span<const std::uint64_t>(unique).subspan(i, n), record, data.data() + i * record);
+            }
+            for (auto slot : slots) {
+                std::memcpy(out + first * record, data.data() + slot * record, record);
+                ++first;
+            }
+            if (stage_done) stage_done(stage);
+        }
+        return;
+    }
+    // every record's page(s) of every stage as one overlapped read issued from this thread (queue depth = records),
+    // then waited for in order; a stage is copied out as soon as its last record is in
     const auto t0 = std::chrono::steady_clock::now();
     const std::size_t n = offsets.size();
-    AlignedPage pages = aligned_alloc_bytes(n * 2U * alignment);
-    std::vector<OVERLAPPED> ov(n);
-    std::vector<HANDLE> events(n, nullptr);
+    AlignedPage pages = aligned_alloc_bytes(std::max<std::size_t>(n, 1U) * 2U * alignment);
+    // Owns the issued requests: every exit (also exceptional) cancels and waits for the reads still outstanding
+    // before their OVERLAPPED blocks and the bounce pages are freed, and closes every event it created.
+    struct Requests {
+        HANDLE file;
+        std::vector<OVERLAPPED> ov;
+        std::vector<HANDLE> events;
+        std::size_t issued = 0, waited = 0;
+        Requests(HANDLE h, std::size_t count) : file(h), ov(count), events(count, nullptr) {}
+        Requests(const Requests&) = delete;
+        Requests& operator=(const Requests&) = delete;
+        ~Requests() {
+            if (waited < issued) CancelIoEx(file, nullptr);
+            for (std::size_t i = waited; i < issued; ++i) {
+                DWORD got = 0;
+                (void)GetOverlappedResult(file, &ov[i], &got, TRUE);
+            }
+            for (HANDLE e : events)
+                if (e != nullptr) CloseHandle(e);
+        }
+    };
     std::vector<std::uint64_t> base(n);
     std::vector<DWORD> want(n);
-    std::string error;
-    std::size_t issued = 0;
+    Requests req(static_cast<HANDLE>(handle_), n);
+    // failures while reads are outstanding are recorded as codes; their messages are formatted after every read is in
+    enum class Fail { none, event, issue, wait, short_read } fail = Fail::none;
+    DWORD fail_code = 0;
     for (std::size_t i = 0; i < n; ++i) {
-        const std::uint64_t off = offsets[i];
-        if (off + record > size_) {
-            error = "record beyond the end of " + path_.string();
-            break;
-        }
+        const std::uint64_t off = offsets[i];  // validated above: off + record <= size_
         base[i] = direct_ ? off / alignment * alignment : off;
         const std::uint64_t span = direct_ ? ((off + record - base[i]) > alignment ? 2U * alignment : alignment) : record;
         want[i] = static_cast<DWORD>(std::min<std::uint64_t>(span, size_ - base[i]));
-        events[i] = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        ov[i] = OVERLAPPED{};
-        ov[i].Offset = static_cast<DWORD>(base[i] & 0xffffffffULL);
-        ov[i].OffsetHigh = static_cast<DWORD>(base[i] >> 32U);
-        ov[i].hEvent = events[i];
-        ++issued;
-        if (!ReadFile(static_cast<HANDLE>(handle_), pages.get() + i * 2U * alignment, direct_ ? static_cast<DWORD>(span) : want[i], nullptr, &ov[i])) {
+        req.events[i] = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (req.events[i] == nullptr) {
+            fail = Fail::event;
+            fail_code = GetLastError();
+            break;
+        }
+        req.ov[i] = OVERLAPPED{};
+        req.ov[i].Offset = static_cast<DWORD>(base[i] & 0xffffffffULL);
+        req.ov[i].OffsetHigh = static_cast<DWORD>(base[i] >> 32U);
+        req.ov[i].hEvent = req.events[i];
+        if (!ReadFile(req.file, pages.get() + i * 2U * alignment, direct_ ? static_cast<DWORD>(span) : want[i], nullptr, &req.ov[i])) {
             const DWORD e = GetLastError();
             if (e != ERROR_IO_PENDING) {
-                error = "ReadFile failed, error " + std::to_string(e);
-                break;
+                fail = Fail::issue;
+                fail_code = e;
+                break;  // this request was not queued: it is not waited for
             }
         }
+        ++req.issued;
     }
     const double issue = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    for (std::size_t i = 0; i < issued; ++i) {
+    std::size_t stage = 0, from = 0;
+    std::exception_ptr callback_error;
+    // stages that end at or before record i are complete once records [0, i) are in (no error so far)
+    const auto finish_stages = [&](std::size_t in) {
+        while (stage < ends.size() && ends[stage] <= in && fail == Fail::none && !callback_error) {
+            for (std::size_t k = from; k < ends[stage]; ++k)
+                std::memcpy(out + k * record, pages.get() + k * 2U * alignment + (offsets[k] - base[k]), record);
+            from = ends[stage];
+            try {
+                if (stage_done) stage_done(stage);
+            } catch (...) {
+                callback_error = std::current_exception();
+            }
+            ++stage;
+        }
+    };
+    finish_stages(0);  // empty leading stages
+    for (std::size_t i = 0; i < req.issued; ++i) {
         DWORD got = 0;
-        if (!GetOverlappedResult(static_cast<HANDLE>(handle_), &ov[i], &got, TRUE) && error.empty())
-            error = "ReadFile failed, error " + std::to_string(GetLastError());
-        else if (got < want[i] && error.empty())
-            error = "short record read in " + path_.string();
-        CloseHandle(events[i]);
+        const BOOL ok = GetOverlappedResult(req.file, &req.ov[i], &got, TRUE);
+        const DWORD e = ok ? 0 : GetLastError();
+        req.waited = i + 1U;
+        if (!ok && fail == Fail::none) {
+            fail = Fail::wait;
+            fail_code = e;
+        } else if (ok && got < want[i] && fail == Fail::none) {
+            fail = Fail::short_read;
+        }
+        if (req.issued == n) finish_stages(i + 1U);
     }
-    if (!error.empty()) throw std::runtime_error(error);
-    for (std::size_t i = 0; i < n; ++i) std::memcpy(out + i * record, pages.get() + i * 2U * alignment + (offsets[i] - base[i]), record);
+    switch (fail) {
+    case Fail::none: break;
+    case Fail::event: throw std::runtime_error("CreateEventW failed, error " + std::to_string(fail_code));
+    case Fail::issue:
+    case Fail::wait: throw std::runtime_error("ReadFile failed, error " + std::to_string(fail_code));
+    case Fail::short_read: throw std::runtime_error("short record read in " + path_.string());
+    }
+    if (callback_error) std::rethrow_exception(callback_error);
     std::lock_guard<std::mutex> lock(mutex_);
     stats_.bytes += n * record;
     stats_.reads += n;
     stats_.seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     stats_.issue_seconds += issue;
-#else
-    read_records(offsets, record, out, 1);
 #endif
 }
 

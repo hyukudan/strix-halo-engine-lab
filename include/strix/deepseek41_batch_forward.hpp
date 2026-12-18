@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/spec/expert_window.hpp"
 
 #include "strix/deepseek41_attention_state.hpp"
 #include "strix/weight/borrowed_shard.hpp"
@@ -94,6 +95,9 @@ std::uint64_t batch_pool_free_bytes(const Ranges& ranges, const Roles& roles, co
 
 
 struct BatchForwardOptions {
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    std::filesystem::path native_experts;
+#endif
     bool allow_graphs = true;
     bool cohort_graphs = false;  // receipt owner for the shared decoder
     // Pipeline TAIL (strix/ds41-pipeline-multi-v1): first_layer > 0 loads only layers [first_layer, layers) and the
@@ -147,6 +151,9 @@ struct BatchStepStats {
 
 class BatchForward {
 public:
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    [[nodiscard]] spec::ExpertWindow native_price() const;
+#endif
     static constexpr std::uint32_t max_slots = 64U;
     // The model's step data ([drafter.policy] in models/deepseek-v4.1-flash.toml, strix/deepseek41_batch_rows.hpp):
     // max_rows is the longest segment of one request (a verify window included), qualified_max_rows the widest step with

@@ -10,6 +10,7 @@
 #include "strix/serve/serial_target.hpp"
 #include "strix/serve/request_fields.hpp"
 
+#include "strix/serve/reasoning_effort.hpp"
 #include <algorithm>
 #include <array>
 #include <limits>
@@ -169,7 +170,7 @@ public:
             script = "Reason</think>Checking.<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"weather\">\n"
                      "</｜DSML｜ invoke>\n</｜DSML｜ calls><|im_end|>";
         if (prompt.find("FANOUT") != std::string::npos) {
-            if (prompt.find("Plan the answer") != std::string::npos)
+            if (!job.fork_frontier && prompt.find("Plan the answer") != std::string::npos)
                 script = "Once</think>1. A\n2. B<|im_end|>";
             else if (job.fork_frontier)
                 script = prompt.find("section 1 (") != std::string::npos ? "First<|im_end|>" : "Second<|im_end|>";
@@ -1473,6 +1474,9 @@ void test_sampled_api(const std::shared_ptr<const BpeTokenizer>& tokenizer) {
         const auto caps = parse_json(call(service, "GET", "/v1/capabilities").body);
         check(at(at(caps, "thinking_loop_guard"), "greedy").as_bool() && at(caps, "thinking_budget").as_bool(),
               "DS41 guard and budget advertised");
+        check(at(at(caps, "thinking_loop_guard"), "policy").as_string() ==
+                  (thinking_guard_policy().span_dry ? "think-loop-guard-v3" : "think-loop-guard-v2"),
+              "DS41 advertises the resolved guard version");
         auto capped = parse_json(R"({"messages":[{"role":"user","content":"hi"}],"temperature":0,"max_tokens":64,"reasoning_effort":"minimal","thinking_budget":3})");
         const auto reply = post("/v1/chat/completions", capped, service);
         check(reply.status == 200 && at(at(parse_json(reply.body), "strix"), "closure_reason").as_string() == "budget" &&
@@ -2148,6 +2152,21 @@ int main(int argc, char** argv) try {
         check(fanout.status == 200 && fanout.body.find("FirstSecond") != std::string::npos &&
               fanout.body.find("skeleton_branches") != std::string::npos &&
               fanout.body.find("effective_wall_tps") != std::string::npos, "ordered skeleton receipt");
+        check(at(at(at(parse_json(fanout.body), "strix"), "skeleton"), "effective").as_string() == "on",
+              "skeleton effective");
+        const auto decision = [&](const char* body) {
+            const auto reply = http(port, "POST", path_chat, body, auth + "X-Test-Config: constraints-greedy\r\n");
+            check(reply.status == 200, "skeleton bypass status");
+            return at(at(parse_json(reply.body), "strix"), "skeleton");
+        };
+        const auto constrained = decision(
+            R"({"messages":[{"role":"user","content":"FANOUT"}],"max_tokens":256,"presence_penalty":1,"strix":{"skeleton":"on"}})");
+        check(at(constrained, "requested").as_string() == "on" && at(constrained, "effective").as_string() == "off" &&
+              at(constrained, "reason").as_string() == "constraint", "skeleton constraint bypass");
+        const auto automatic = decision(
+            R"({"messages":[{"role":"system","content":"list items"},{"role":"user","content":"FANOUT"}],"max_tokens":256,"strix":{"skeleton":"auto"}})");
+        check(at(automatic, "requested").as_string() == "auto" && at(automatic, "effective").as_string() == "off" &&
+              at(automatic, "reason").as_string() == "classifier", "ignore system list instruction");
         const auto events = http(port, "POST", path_chat,
             R"({"messages":[{"role":"user","content":"FANOUT"}],"max_tokens":256,"stream":true})",
             auth + "X-Strix-Skeleton: on\r\n");

@@ -1,0 +1,570 @@
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+#include <hip/hip_runtime.h>
+#include "ds41_strix.hpp"
+#include "strix/ds41_tier_order.hpp"
+#include "strix/exec/layer_span_prefill.hpp"
+#include "strix/serve/json.hpp"
+#include <recipes/ds41_strix.hpp>
+#include <recipes/ds41_strix_ep2.hpp>
+#include <algorithm>
+#include <array>
+#include <cstdio>
+#include <fstream>
+#include <future>
+#include <utility>
+#include <mutex>
+#include <numeric>
+#include <stdexcept>
+
+namespace strix::deepseek41 {
+namespace {
+constexpr unsigned layers = 40, experts = 384, top_k = 6;
+constexpr unsigned rows_per_part = TS_DG_MAX_IDS / top_k;
+constexpr unsigned ids_per_part = rows_per_part * top_k;
+constexpr std::uint64_t matrix = 5120ULL * 2304 / 32 * 17;
+void require_ts(ts_status status) {
+    if (status != TS_OK) throw std::runtime_error(std::string("native experts: ") + ts_last_error());
+}
+void require_hip(hipError_t status) {
+    if (status != hipSuccess) throw std::runtime_error(hipGetErrorString(status));
+}
+const serve::Json& field(const serve::Json& j, const char* name) {
+    const auto* v = j.find(name);
+    if (!v) throw std::invalid_argument(std::string("native descriptor missing ") + name);
+    return *v;
+}
+
+using Descriptor = std::unique_ptr<ts_desc, decltype(&ts_desc_free)>;
+serve::Json read_descriptor(const std::filesystem::path& path, Descriptor& desc, std::string& identity, bool slim) {
+    std::ifstream input(path);
+    if (!input) throw std::runtime_error("cannot open native expert descriptor");
+    const std::string text{std::istreambuf_iterator<char>(input), {}};
+    auto doc = serve::parse_json(text);
+    const auto& banks = field(doc, "layers").as_array();
+    if (banks.size() != layers) throw std::invalid_argument("native experts require 40 layers");
+    for (unsigned i = 0; i < layers; ++i) {
+        const auto& parts = field(banks[i], "parts").as_array();
+        if (parts.size() != 1 || field(parts.front(), "format").as_string() != "x-ds41-mxfp4-b17" ||
+            field(banks[i], "index").as_int() != i || field(banks[i], "top_k").as_int() != top_k ||
+            field(banks[i], "n_units").as_int() != experts || field(parts.front(), "bytes").as_int() != 3 * matrix)
+            throw std::invalid_argument("native experts require DS41 b17 w1/w2/w3 units");
+    }
+    if (slim) {
+        const auto& files = field(doc, "sources").as_array();
+        if (files.size() != layers) throw std::invalid_argument("native slim source count");
+        for (unsigned i = 0; i < layers; ++i) {
+            const auto& part = field(banks[i], "parts").as_array().front();
+            if (field(part, "source").as_int() != i || field(part, "offset").as_int() != 0 ||
+                field(part, "stride").as_int() != 3 * matrix ||
+                std::filesystem::file_size(field(files[i], "path").as_string()) != experts * 3 * matrix)
+                throw std::invalid_argument("invalid native slim bank");
+        }
+    }
+    ts_desc* d = nullptr;
+    require_ts(ts_desc_from_json(text.data(), text.size(), &d));
+    desc.reset(d);
+    std::uint64_t hash = 14695981039346656037ULL;
+    for (char c : text) hash = (hash ^ static_cast<unsigned char>(c)) * 1099511628211ULL;
+    identity = "ds41-native-b17-v1-" + std::to_string(hash);
+    return doc;
+}
+}
+
+std::string HipTierSite::slim_identity(const std::filesystem::path& path) {
+    Descriptor desc(nullptr, ts_desc_free);
+    std::string identity;
+    read_descriptor(path, desc, identity, true);
+    return identity;
+}
+struct HipTierSite::State {
+    std::unique_ptr<ts_desc, decltype(&ts_desc_free)> desc{nullptr, ts_desc_free};
+    std::unique_ptr<ts_ctx, decltype(&ts_close)> ctx{nullptr, ts_close};
+    ts_dg_device_view view{};
+    std::mutex boundary;
+    std::uint8_t* ready = nullptr;
+    std::array<double, layers> hits{};
+    std::array<double, layers> wait_per_row{};
+    unsigned min_rows = 0;
+    bool prior_enabled = false, hint_pending = false;
+#ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
+    // Last observed routes are already rank-local, including EP unions.
+    NativeRouteHistory history;
+    bool rolling = false;
+    std::uint64_t hint_calls = 0;
+#endif
+    double bandwidth = 0;
+    std::string identity;
+    unsigned held = layers, local_count = experts;
+    unsigned staged = layers;
+    unsigned warm_cap = 0, first_expert = 0;
+    std::array<std::vector<std::int32_t>,layers> warm;
+    std::vector<std::int32_t> retiring;
+    bool partial_hold = false;
+    ::strix::exec::WarmManifest manifest;
+    std::vector<::strix::exec::HotPromoter::Rank> priority;
+    void release_warm(unsigned layer) {
+        if (warm[layer].empty()) return;
+        require_ts(ts_dg_keep(ctx.get(),static_cast<int>(layer),nullptr,0));
+        warm[layer].clear();
+    }
+    int device = 0;
+    // Only the prefill owner touches the future. All context operations,
+    // including interleaved decode, serialize through boundary.
+    std::future<void> loading;
+    ~State() {
+        if (loading.valid()) loading.wait();
+        try { manifest.commit(priority); }
+        catch (const std::exception&) { std::fprintf(stderr,"could not save native span warm rank\n"); }
+#ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
+        // One shutdown receipt per rank. Submission is best effort, so keep
+        // calls distinct from reads actually issued and used by demand.
+        ts_dg_stats stats{};
+        if (rolling && ts_stats_dg(ctx.get(), &stats) == TS_OK)
+            std::fprintf(stderr, "ds41 native local_experts=%u hint_calls=%llu landing_issued=%llu "
+                                 "landing_promoted=%llu landing_late=%llu\n", local_count,
+                         static_cast<unsigned long long>(hint_calls),
+                         static_cast<unsigned long long>(stats.landing_issued),
+                         static_cast<unsigned long long>(stats.landing_promoted),
+                         static_cast<unsigned long long>(stats.landing_late));
+#endif
+        if (ready) (void)hipFree(ready);
+    }
+    void pin(unsigned layer) {
+        std::array<int32_t, experts> ids{};
+        std::iota(ids.begin(), ids.end(), 0);
+        require_ts(ts_dg_make_resident(ctx.get(), static_cast<int>(layer), ids.data(), static_cast<int>(local_count)));
+    }
+};
+HipTierSite::~HipTierSite() = default;
+HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice slice) : state_(std::make_unique<State>()) {
+    auto& s = *state_;
+    slice.validate();
+    s.local_count = slice.count;
+    s.first_expert = slice.first;
+    auto doc = read_descriptor(path, s.desc, s.identity, false);
+    auto* d = s.desc.get();
+    if (slice.world == 2) {
+        for (auto& [key, value] : doc.as_object())
+            if (key == "layers")
+                for (auto& bank : value.as_array()) slice.slice_layer(bank);
+        const auto local = doc.dump();
+        d = nullptr;
+        require_ts(ts_desc_from_json(local.data(), local.size(), &d));
+        s.desc.reset(d);
+        s.identity += "-ep2-r" + std::to_string(slice.rank);
+    }
+    require_hip(hipMalloc(&s.ready, slice.count));
+    std::size_t free = 0, total = 0;
+    require_hip(hipMemGetInfo(&free, &total));
+    // On UMA the device aperture can exceed remaining physical memory.
+    std::ifstream meminfo("/proc/meminfo");
+    std::string key, unit;
+    std::size_t kib = 0;
+    while (meminfo >> key >> kib >> unit)
+        if (key == "MemAvailable:") {
+            free = std::min(free, kib * 1024U);
+            break;
+        }
+    // The drafter and remaining serving workspaces are allocated after this
+    // site. Neither recipe can see those allocations in hipMemGetInfo yet.
+    constexpr std::size_t deferred = 16ULL << 30;
+    if (free <= deferred) throw std::runtime_error("native experts: insufficient UMA for serving");
+    free -= deferred;
+#ifdef STRIX_TS_PROMPT_LANDINGS
+    constexpr unsigned landing_count = ::strix::exec::SpanPolicy{}.bank_width;
+#else
+    constexpr unsigned landing_count = 5;
+#endif
+    ts_budget b;
+    ts_options o;
+    std::vector<std::uint32_t> hot(layers * slice.count);
+    // plan_strix applies its own weighted quotas. EP2 consumes a ranked prefix.
+    const auto config = slice.lookahead(doc);
+    constexpr spec::PrefetchGatePolicy policy;
+    for (unsigned i = 0; i < hot.size(); ++i) hot[i] = (i % layers) * slice.count + i / layers;
+    ts_plan* raw = nullptr;
+    if (slice.world == 2) {
+        hot = ::strix::ds41::native_tier_order(hot, slice.count, layers * slice.count, 0);
+        ::ds41::strix_ep2::Rank ep{};
+        require_ts(::ds41::strix_ep2::plan(d, slice.rank, rows_per_part, free, hot, ep, &raw));
+        b = ep.budget;
+        o = ep.options;
+    } else {
+        require_ts(::ds41::plan_strix(d, free, hot, b, o, &raw, rows_per_part));
+    }
+    std::unique_ptr<ts_plan, decltype(&ts_plan_free)> plan(raw, ts_plan_free);
+    ts_plan_totals totals{};
+    ts_plan_get_totals(raw, &totals);
+#ifdef STRIX_HIP_TIER_BUFFERED
+    // Without a staging adapter Linux direct reads can fail on HIP pages.
+    o.direct_io = 0;
+#endif
+    require_hip(hipGetDevice(&o.device));
+    s.device = o.device;
+#ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
+    // History hints require no prior. Keep the recipe's demand queue.
+    if (totals.n_disk) {
+        o.dg_landing_blocks = landing_count;
+        o.dg_landing_ttl = 2;
+    }
+#endif
+    // The prior is bound to the sliced descriptor (including file offsets).
+    // ts_open validates its identity and copies the table.
+    std::string prior;
+    s.min_rows = config.min_rows;
+    if (!config.prior.empty()) {
+        std::ifstream file(path.parent_path() / config.prior, std::ios::binary);
+        prior.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+        if (prior.empty() || file.bad()) throw std::runtime_error("cannot read native token prior");
+        o.dg_prior = prior.data();
+        o.dg_prior_len = prior.size();
+        // The native queue covers demand and speculation together.
+        if (totals.n_disk) {
+            o.dg_disk_queue = policy.max_inflight_disk_prefetch;
+            o.dg_landing_blocks = landing_count;
+            // Each multipart layer ends a TierStream token. Keep early
+            // layer landings across those boundaries through layer four.
+            o.dg_landing_ttl = 5;
+        }
+    }
+    // EP2 fills the aperture up to its margin. The open also bills the
+    // reader pool against that same aperture. Keep the original cap and
+    // remove those slots from the end of the weighted resident prefix.
+    // The single-rank recipe already reserves reset and reader buffers.
+    if (totals.n_disk) {
+        constexpr std::uint64_t stride = (3 * matrix + 4095) / 4096 * 4096;
+        const auto reserve = native_buffer_slots(slice.world, stride, o.dg_landing_blocks, o.dg_disk_queue);
+        if (totals.n_resident <= reserve) throw std::runtime_error("native experts: insufficient UMA for readers");
+        std::vector<std::uint8_t> tiers(hot.size(), TS_TIER_DISK);
+        if (slice.world == 1) {
+            require_ts(::ds41::assign(hot, ::ds41::Limits{}.weights, totals.n_resident - reserve, 0, tiers));
+        } else {
+            for (std::size_t i = 0; i < totals.n_resident - reserve; ++i) tiers[hot[i]] = TS_TIER_RESIDENT;
+        }
+        ts_plan* adjusted = nullptr;
+        require_ts(ts_plan_from_tiers(d, &b, tiers.data(), tiers.size(), &adjusted));
+        plan.reset(adjusted);
+        ts_plan_get_totals(adjusted, &totals);
+    }
+    // Both holds must fit without ring or spare slots.
+    if (totals.n_resident < 2 * slice.count)
+        throw std::runtime_error("native experts: insufficient UMA for two held layers");
+    s.warm_cap = static_cast<unsigned>(std::min<std::uint64_t>(24,(totals.n_resident-2*slice.count)/layers));
+    ts_ctx* ctx = nullptr;
+    require_ts(ts_open(d, &b, plan.get(), &o, &ctx));
+    s.ctx.reset(ctx);
+#ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
+    s.rolling = totals.n_disk && o.dg_landing_blocks;
+#endif
+    if (!prior.empty()) {
+        ts_dg_winpf_params params{};
+        ts_dg_winpf_defaults(&params);
+        params.enable = 1;
+        params.top_k = top_k;
+        params.prior_layers = 5;
+        // One threshold for the entire table: never let a file-backed
+        // candidate through the cheaper warm gate on a mixed placement.
+        params.prior_pmin = static_cast<float>(totals.n_disk ? policy.p_min_disk : policy.p_min_warm);
+        params.prior_cap = totals.n_disk ? 1U : policy.max_warm_per_layer;
+        require_ts(ts_dg_winpf_set(ctx, &params));
+        s.prior_enabled = true;
+    }
+    require_ts(ts_dg_get_device_view(ctx, &s.view));
+    if (s.view.n_parts != 1 || s.view.parts[0].bytes != 3 * matrix || s.view.n_gated != layers)
+        throw std::runtime_error("native slot geometry mismatch");
+    for (int i = 0; i < static_cast<int>(layers); ++i)
+        if (ts_dg_gated_index(ctx, i) != i) throw std::runtime_error("native layer mapping mismatch");
+    s.hits.fill(1.0);
+}
+const std::string& HipTierSite::identity() const { return state_->identity; }
+ds41::PrefillMoeWeights HipTierSite::weights(unsigned layer, float limit) const {
+    const auto& v = state_->view;
+    const auto* base = static_cast<const std::uint8_t*>(v.parts[0].base);
+    ds41::PrefillMoeWeights w;
+    w.gate_up_format = w.down_format = ds41::WeightFormat::mxfp4;
+    w.gate = base;
+    w.down = base + matrix;
+    w.up = base + 2 * matrix;
+    w.hidden = 5120;
+    w.inter = 2304;
+    w.limit = limit;
+    w.gate_row_bytes = w.hidden / 32 * 17;
+    w.down_row_bytes = w.inter / 32 * 17;
+    w.resident = {v.slot_of, v.unit_base, v.abort, v.absent_err, v.parts[0].stride, layer, v.guard_slot};
+    return w;
+}
+void HipTierSite::bind_warm(const ::strix::exec::SpanPolicy& policy) {
+    auto& s = *state_;
+    std::lock_guard lock(s.boundary);
+    if (!s.manifest.path.empty()) {
+        if (s.manifest.path!=policy.warm_manifest || s.manifest.identity!=policy.manifest_identity)
+            throw std::invalid_argument("native warm manifest changed on live target");
+        return;
+    }
+    ::strix::exec::WarmManifest manifest;
+    auto ranks = manifest.open(policy,layers,s.local_count);
+    for (auto r : ranks) {
+        auto& row = s.warm[r.layer];
+        if (row.size()<std::min(s.warm_cap,policy.warm_per_layer))
+            row.push_back(static_cast<std::int32_t>(r.expert));
+    }
+    for (unsigned l=0;l<layers;++l) {
+        auto& row = s.warm[l];
+        if (row.empty()) continue;
+        std::sort(row.begin(),row.end());
+        require_ts(ts_dg_make_resident(s.ctx.get(),static_cast<int>(l),row.data(),static_cast<int>(row.size())));
+    }
+    s.priority = std::move(ranks);
+    s.manifest = std::move(manifest);
+}
+void HipTierSite::hold(unsigned layer, unsigned end) {
+    auto& s = *state_;
+    std::lock_guard lock(s.boundary);
+    s.release_warm(layer);
+    s.partial_hold = false;
+    if (s.held == layers) {
+        s.pin(layer);
+        s.held = layer;
+    }
+    if (s.held != layer || s.loading.valid()) throw std::logic_error("native prefill out of order");
+    if (layer + 1 >= end) return;
+    // Whole-layer holds protect both slot ranges and slot table entries.
+    // Start before attention so even host-synchronized MoE chunks overlap I/O.
+    s.loading = std::async(std::launch::async, [&s, next = layer + 1] {
+        require_hip(hipSetDevice(s.device));
+        std::lock_guard guard(s.boundary);
+        s.release_warm(next);
+        s.pin(next);
+        s.staged = next;
+    });
+}
+void HipTierSite::hold_union(unsigned layer, std::span<const unsigned> ids, unsigned k, double coverage, unsigned warm,
+                             std::span<const unsigned> predictions) {
+    auto& s = *state_;
+    std::lock_guard lock(s.boundary);
+    if ((s.held != layers && s.held != layer) || s.loading.valid())
+        throw std::logic_error("invalid native span hold");
+    const auto previous = s.warm[layer];
+    s.release_warm(layer);
+    using Span = ::strix::exec::LayerSpanPrefill;
+    bool dense = false;
+    const auto hits = Span::counts(ids, experts);
+    const auto order = Span::requests(std::span(hits).subspan(s.first_expert,s.local_count), coverage, dense);
+    std::vector<std::int32_t> demand(order.begin(), order.end());
+    if (demand.empty() && s.held==layers) return;
+    if (!demand.empty())
+        require_ts(ts_dg_make_resident(s.ctx.get(), static_cast<int>(layer), demand.data(), static_cast<int>(demand.size())));
+    s.held = layer;
+    s.partial_hold = true;
+    s.retiring.clear();
+    const auto tail = ids.last(std::min(ids.size(), std::size_t{2048} * k));
+    const auto ranks = warm ? ::strix::exec::HotPromoter::rank(layer,tail,k,experts,{},s.first_expert,s.local_count)
+                            : std::vector<::strix::exec::HotPromoter::Rank>{};
+    if (!s.manifest.path.empty() && !ranks.empty()) {
+        std::erase_if(s.priority,[&](auto r){return r.layer==layer;});
+        s.priority.insert(s.priority.end(),ranks.begin(),ranks.end());
+    }
+    for (auto r : ranks) {
+        if (s.retiring.size() >= std::min(warm,s.warm_cap)) break;
+        s.retiring.push_back(static_cast<std::int32_t>(r.expert));
+    }
+    // Only keep slots protected by this hold. A sparse union can omit old routes.
+    if (!previous.empty() && !s.retiring.empty()) {
+        ::strix::exec::SpanJob job;
+        job.active.assign(order.begin(), order.end());
+        std::sort(job.active.begin(), job.active.end());
+        job.hot = ranks;
+        std::vector<std::int32_t> live;
+        for (auto e : previous)
+            if (std::binary_search(job.active.begin(), job.active.end(), unsigned(e))) live.push_back(e);
+        for (auto e : s.retiring)
+            if (live.size() < s.retiring.size() && std::find(live.begin(), live.end(), e) == live.end())
+                live.push_back(e);
+        s.retiring = job.keep_ranked(live, s.warm_cap);
+    }
+    std::vector<std::int32_t> ahead;
+    for (auto e : predictions)
+        if (e>=s.first_expert && e-s.first_expert<s.local_count)
+            ahead.push_back(static_cast<std::int32_t>(e-s.first_expert));
+    if (!ahead.empty() && layer+1 < layers) {
+#ifdef STRIX_TS_PROMPT_LANDINGS
+        // TierStream filters non-file homes and joins only requested landings.
+        require_ts(ts_dg_prefetch_landings(s.ctx.get(), static_cast<int>(layer + 1),
+                                           ahead.data(), static_cast<int>(ahead.size())));
+#else
+        s.loading = std::async(std::launch::async,[&s,next=layer+1,ahead=std::move(ahead)] {
+            require_hip(hipSetDevice(s.device));
+            std::lock_guard guard(s.boundary);
+            s.release_warm(next);
+            require_ts(ts_dg_make_resident(s.ctx.get(),static_cast<int>(next),ahead.data(),static_cast<int>(ahead.size())));
+            s.staged = next;
+        });
+#endif
+    }
+#ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
+    if (warm && s.rolling) {
+        auto& row = s.history.rows.at(layer);
+        row.count = 0;
+        for (auto r : ranks) {
+            if (row.count >= warm || row.count >= row.ids.size()) break;
+            row.ids[row.count++] = r.expert;
+        }
+    }
+#endif
+}
+void HipTierSite::advance(unsigned layer, void* stream, bool partial) {
+    auto& s = *state_;
+    require_hip(hipStreamSynchronize(static_cast<hipStream_t>(stream)));
+    if (s.loading.valid()) s.loading.get();
+    std::lock_guard lock(s.boundary);
+    if (partial && s.held == layers) return; // empty replay cone
+    if (s.held != layer) throw std::logic_error("native prefill lost its held layer");
+    // Retain already registered slots until the first decode export.
+    // No expert payload crosses a PCIe or host-copy boundary here.
+    require_ts(ts_dg_keep(s.ctx.get(),static_cast<int>(layer),
+                          s.retiring.empty() ? nullptr : s.retiring.data(),static_cast<int>(s.retiring.size())));
+    s.warm[layer].swap(s.retiring);
+    s.retiring.clear();
+    s.held = std::exchange(s.staged, layers);
+    s.partial_hold = partial && s.held != layers;
+}
+void HipTierSite::drain(void* stream) noexcept {
+    auto& s = *state_;
+    if (s.loading.valid()) {
+        s.loading.wait();
+        s.loading = {};
+    }
+    std::lock_guard lock(s.boundary);
+    s.retiring.clear();
+    if (s.held == layers && s.staged == layers) return;
+    // Cancellation may arrive between chunks. Never recycle a live slot.
+    if (hipStreamSynchronize(static_cast<hipStream_t>(stream)) != hipSuccess) return;
+    for (auto* slot : {&s.held, &s.staged})
+        if (*slot != layers && ts_dg_keep(s.ctx.get(), static_cast<int>(*slot), nullptr, 0) == TS_OK)
+            *slot = layers;
+}
+void HipTierSite::hint_window(std::span<const std::uint32_t> tokens) {
+    auto& s = *state_;
+    if (!s.prior_enabled || tokens.empty() || tokens.size() > TS_DG_MAX_IDS) return;
+    std::lock_guard lock(s.boundary);
+    // An EP rank with no local routes may not have opened a layer token
+    // since the previous hint. Never append a second window to that hint.
+    if (s.held != layers || s.hint_pending) return;
+    std::array<std::int32_t, TS_DG_MAX_IDS> symbols{};
+    std::copy(tokens.begin(), tokens.end(), symbols.begin());
+    require_ts(ts_dg_window_hint(s.ctx.get(), symbols.data(), nullptr, static_cast<unsigned>(tokens.size())));
+    s.hint_pending = true;
+}
+spec::ExpertWindow HipTierSite::price() const {
+    std::lock_guard lock(state_->boundary);
+    // Under the uniform routing model each rank sees top_k / world selections per row.
+    const unsigned active = top_k * state_->local_count / experts;
+    auto price = spec::ExpertWindow::streamed(state_->local_count, active, 3 * matrix, state_->hits, state_->bandwidth);
+    if (state_->min_rows) {
+        price.min_verify_rows = state_->min_rows;
+        price.cold_wait_per_row = std::accumulate(state_->wait_per_row.begin(), state_->wait_per_row.end(), 0.0);
+    }
+    return price;
+}
+void HipTierSite::decode(unsigned layer, const std::uint32_t* ids, unsigned rows,
+                         ds41::GateUpView gate, ds41::RoutesProductView down, void* stream) {
+    auto& s = *state_;
+    std::lock_guard lock(s.boundary);
+    auto* ctx = s.ctx.get();
+    const auto queue = static_cast<hipStream_t>(stream);
+    const int g = static_cast<int>(layer);
+    const auto w = weights(layer, gate.limit);
+    s.wait_per_row[layer] = 0;
+    gate.gate = w.gate;
+    gate.up = w.up;
+    gate.row_bytes = w.gate_row_bytes;
+    gate.expert_stride_bytes = matrix;
+    down.weights = w.down;
+    down.row_bytes = w.down_row_bytes;
+    down.expert_stride_bytes = matrix;
+    gate.resident = down.resident = w.resident;
+    // A sliced prefill may yield to a decode between MoE chunks. A held
+    // layer is complete and cannot be exported as a layer token.
+    s.release_warm(layer);
+    if (s.held == layer || s.staged == layer) {
+        if (s.partial_hold) throw std::logic_error("decode during unsliced span");
+        ds41::enqueue_gate_up(w.gate_up_format, gate, stream);
+        ds41::enqueue_routes_product(w.down_format, down, stream);
+        require_hip(hipStreamSynchronize(queue));
+        s.hits[layer] = 1.0;
+        return;
+    }
+    gate.resident.ready = down.resident.ready = s.ready;
+    unsigned count = rows * top_k;
+    if (s.local_count != experts) {
+        // BuildRoutesView has already filtered and rebased the union. The
+        // export API takes a host count and accepts no padding or empty part.
+        require_hip(hipMemcpyAsync(&count, gate.routes.counts, sizeof(count), hipMemcpyDeviceToHost, queue));
+        require_hip(hipStreamSynchronize(queue));
+        if (!count) {
+            s.hits[layer] = 1.0;
+#ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
+            s.history.rows[layer].count = 0;
+#endif
+            return;
+        }
+        if (count > s.local_count || count > rows * top_k)
+            throw std::runtime_error("native expert route count out of range");
+        ids = gate.routes.experts;
+    }
+    const int parts = static_cast<int>((count + ids_per_part - 1) / ids_per_part);
+    ts_dg_stats before{}, after{};
+    require_ts(ts_stats_dg(ctx, &before));
+    require_ts(ts_dg_begin_layer(ctx, g, parts));
+#ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
+    // begin_layer clears queued hints. Submit nearest first on the owner
+    // thread, before the first part export, while the layer token is open.
+    if (s.rolling) {
+        s.history.suggest(layer, [&](unsigned next, const auto& hint) {
+            require_ts(ts_dg_landing_hint(ctx, next, hint.ids.data(), hint.count));
+            ++s.hint_calls;
+        });
+    }
+#endif
+    s.hint_pending = false;
+    require_ts(ts_dg_enqueue_begin(ctx, stream));
+    for (int p = 0; p < parts; ++p) {
+        const unsigned off = static_cast<unsigned>(p) * ids_per_part;
+        require_ts(ts_dg_enqueue_export_part(ctx, g, p, reinterpret_cast<const int32_t*>(ids + off),
+                                             static_cast<int>(std::min<unsigned>(ids_per_part, count - off)), stream));
+    }
+    ds41::enqueue_resident_snapshot(w.resident, s.local_count, s.ready, stream);
+    for (bool hits : {true, false}) {
+        if (!hits)
+            for (int p = 0; p < parts; ++p) require_ts(ts_dg_enqueue_wait_part(ctx, g, p, stream));
+        gate.resident.hits = down.resident.hits = hits;
+        ds41::enqueue_gate_up(w.gate_up_format, gate, stream);
+        ds41::enqueue_routes_product(w.down_format, down, stream);
+    }
+    require_ts(ts_dg_enqueue_end_layer(ctx, stream));
+#ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
+    // Bound advice to one row and reuse the existing end-of-layer fence.
+    auto& history = s.history.rows[layer];
+    const unsigned saved = s.rolling ? std::min(count, top_k) : 0U;
+    if (saved) require_hip(hipMemcpyAsync(history.ids.data(), ids, saved * sizeof(*ids), hipMemcpyDeviceToHost, queue));
+#endif
+    require_hip(hipStreamSynchronize(queue));
+    require_ts(ts_dg_end_rows(ctx, rows));
+#ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
+    history.count = saved;
+#endif
+    require_ts(ts_stats_dg(ctx, &after));
+    // Use exposed wall wait, not the summed durations of overlapped reads.
+    const auto exposed = [](const ts_dg_stats& stats) {
+        return stats.disk_wait_ns + stats.landing_wait_ns;
+    };
+    if (rows && exposed(after) > exposed(before))
+        s.wait_per_row[layer] = static_cast<double>(exposed(after) - exposed(before)) * 1e-9 / rows;
+    const auto lookups = after.lookups - before.lookups;
+    if (lookups) s.hits[layer] = 1.0 - static_cast<double>(after.misses - before.misses) / static_cast<double>(lookups);
+    // A promoted unit also satisfied a miss. Do not count unused speculative
+    // reads toward the effective demand rate.
+    s.bandwidth = native_exposed_gbps(after.disk_read_bytes + after.landing_promoted * (3 * matrix), exposed(after));
+}
+}
+#endif

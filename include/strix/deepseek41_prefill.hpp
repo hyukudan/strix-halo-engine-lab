@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/exec/layer_span_prefill.hpp"
 
 #include "strix/deepseek41_attention_state.hpp"
 #include "strix/weight/borrowed_shard.hpp"
@@ -47,6 +48,9 @@ namespace strix::hip_rot_lut { struct MatrixView; }
 namespace strix::deepseek41 {
 
 struct PrefillOptions {
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    class HipTierSite* native = nullptr;
+#endif
     bool fp16_dense = false;          // non-exact, optional hipBLASLt backend
     bool prompt_q8_f16 = false;       // explicit FP16 WMMA on full Q8_0 projection views
     bool bf16_attention = false;      // non-exact, prefill only, independent of dense
@@ -186,6 +190,7 @@ struct PrefillOptions {
     // prefill group policy (serve::PrefillGroupPolicy max_members / short_rows); the CLI never groups (one prompt).
     std::uint32_t group_members = 0;
     std::uint32_t group_rows = 64;
+    ::strix::exec::SpanPolicy layer_span{};
 };
 
 // Rows of the explicit prompt tile (core::prompt_projection::kMinRows, checked where both are visible): a prompt of at

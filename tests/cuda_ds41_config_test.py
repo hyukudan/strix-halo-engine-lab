@@ -104,6 +104,25 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
         assert call(["--prompt-rows", str(rows)], base=pack)["wide_prefill_rows"] == rows
     call(["--prompt-rows", "4097"], base=pack, ok=False)
     call(["--prompt-rows", "129"], ok=False)
+    if not baseline_exe:
+        native = ["--native-experts", "DIR/desc.json", "--max-rows", "1"]
+        cfg = call(native + ["--prompt-rows", "4096", "--engram-cache-mb", "32768"])
+        assert cfg["disk_prefetch"] and cfg["predict"] == 8 and cfg["disk_staging"] == 32
+        assert cfg["ram_inclusive_gib"] == "auto" and not cfg["tier_clean_evict"]
+        assert cfg["engram_overlap"] and cfg["engram_device_gate"]
+        off = call(native + ["--no-disk-prefetch", "--disk-staging", "8", "--ram-inclusive-gib", "0",
+                             "--no-engram-overlap", "--predict", "0"])
+        assert not off["disk_prefetch"] and off["disk_staging"] == 8 and off["predict"] == 0
+        assert off["ram_inclusive_gib"] == "0" and not off["engram_device_gate"]
+        assert not call(native + ["--no-engram-device-gate"])["engram_device_gate"]
+        assert not call(native + ["--no-decode-graphs"])["engram_device_gate"]
+        assert call(native, extra={"STRIX_DS41_TIER_CLEAN_EVICT": "1"})["tier_clean_evict"]
+        assert cfg["wide_prefill_rows"] == 4096 and cfg["engram_cache_mb"] == 32768
+        assert cfg["routed_format"] == "cuda-ds41-mxfp4-e8m0-v1" and cfg["tier_hits_first"]
+        assert not call(native, extra={"STRIX_DS41_TIER_HITS_FIRST": "0"})["tier_hits_first"]
+        call(native + ["--engram-cache-mb", "32769"], ok=False)
+        call(native + ["--native-mxfp4-fast"], ok=False)
+        call(native + ["--k2-experts", "K2"], ok=False)
     assert default["trusted"] is False
     call(["--trust-local-slim"], base=pack, ok=False)
     call(["--trust-local-slim", "--receipt", "R", "--weight-verify", "always"], base=pack, ok=False)
@@ -151,6 +170,10 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
     assert diff(call(['--no-ce-pacing']), call(['--no-ce-pacing', '--no-wb-stream'])) == {'wb_stream'}
     # Three-tier placement: the file tier (instead of the refusal) is on by default, the RAM tier auto, no clean copies.
     assert default['file_tier'] is True and default['ram_expert_gib'] == 'auto' and default['ram_inclusive_gib'] == '0'
+    assert default['disk_landings'] == 32
+    assert call(['--disk-landings', '0'])['disk_landings'] == 0
+    assert call(['--winpf'])['winpf'] is True
+    assert call(['--winpf', '--no-winpf'])['winpf'] is False
     assert default['disk_prefetch'] is False and default['disk_staging'] == 8
     assert diff(default, call(['--no-file-tier'])) == {'file_tier'}
     assert call(extra={'STRIX_DS41_FILE_TIER': '0'})['file_tier'] is False
@@ -250,8 +273,11 @@ with tempfile.TemporaryDirectory(prefix='ds41-config-', dir=Path.cwd()) as tmp:
                         (['--residency-seed', 'none'], {'residency_seed'}),
                         (['--controller-scope', 'run'], {'controller_scope'}),
                         (['--host-spares', '96'], {'host_spares'}),
-                        (['--no-lean-state'], {'lean_state'}), (['--arena-gib', 'fixed'], {'arena_auto'})]:
+                        (['--no-lean-state'], {'lean_state'}), (['--arena-gib', 'fixed'], {'arena_auto'}),
+                        (['--hc-pdl'], {'hc_pdl'}), (['--engram-overlap'], {'engram_overlap'})]:
         assert diff(default, call(flags)) == keys, flags
+    assert default['hc_pdl'] is False and default['engram_overlap'] is False  # opt-in pending their device A/B
+    assert call(['--hc-pdl', '--engram-overlap', '--baseline']) == old
     assert diff(default, call(extra={'DG_LOAD_SERIAL': '1'})) == {'load_serial'}
     assert call(['--baseline'], extra={'DG_LOAD_SERIAL': '0'})['load_serial'] is False
     # Ordering: baseline resets earlier options; later flags override their own items.

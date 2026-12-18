@@ -413,6 +413,7 @@ struct ApiRequestScope {
     std::shared_ptr<GenerationTicket> ticket; // one external generation per request
     std::shared_ptr<SamplingHistory> thinking_guard;
     std::jthread skeleton_worker;
+    std::string skeleton_requested, skeleton_decline;
     ClusterLease cluster_lease;
     ApiRequestScope* previous;
     ApiRequestObservation observation;
@@ -715,13 +716,50 @@ struct ApiService::Impl {
         }
         for (auto& entry : listed) req.listing.push(std::move(entry)); // /tokenize: prompt order whatever the kind
     }
-    // strix receipts gain the media members of this request; a text request returns its receipt untouched.
-    static Json with_media(Json receipt) {
-        if (!api_media || !api_media->receipts.is_object() || !receipt.is_object()) return receipt;
+    static bool skeleton_requested() {
+        return api_request_scope && !api_request_scope->skeleton_requested.empty();
+    }
+    static Json with_extensions(Json receipt, const GenerationStats* stats) {
+        const bool media = api_media && api_media->receipts.is_object();
+        if (!receipt.is_object() || (!media && !skeleton_requested())) return receipt;
         Json out = Json::object(); // receipts can be shared objects: never edit in place
         for (const auto& [key, value] : receipt.as_object()) out.set(key, value);
-        for (const auto& [key, value] : api_media->receipts.as_object()) out.set(key, value);
+        if (media) for (const auto& [key, value] : api_media->receipts.as_object()) out.set(key, value);
+        if (skeleton_requested()) {
+            const bool parallel = stats && std::any_of(stats->engine_extra.begin(), stats->engine_extra.end(),
+                [](const auto& field) { return field.first == "skeleton_branches"; });
+            auto reason = api_request_scope->skeleton_decline;
+            if (reason.empty()) reason = parallel ? "parallel" : stats ? "fallback" : "pending";
+            Json decision = Json::object();
+            decision.set("requested", Json(api_request_scope->skeleton_requested));
+            decision.set("effective", Json(parallel ? "on" : "off"));
+            decision.set("reason", Json(reason));
+            out.set("skeleton", std::move(decision));
+        }
         return out;
+    }
+
+    static std::string last_user_text(const Json& body) {
+        const auto* messages = body.find("messages");
+        if (!messages || !messages->is_array()) {
+            const auto* prompt = body.find("prompt");
+            return prompt && prompt->is_string() ? prompt->as_string() : std::string{};
+        }
+        const auto& turns = messages->as_array();
+        for (auto it = turns.rbegin(); it != turns.rend(); ++it) {
+            const auto* role = it->find("role");
+            if (!role || !role->is_string() || role->as_string() != "user") continue;
+            const auto* content = it->find("content");
+            if (!content) return {};
+            if (content->is_string()) return content->as_string();
+            std::string text;
+            if (content->is_array()) for (const auto& part : content->as_array()) {
+                const auto* value = part.find("text");
+                if (value && value->is_string()) text += value->as_string();
+            }
+            return text;
+        }
+        return {};
     }
 
     bool sampled_constraints() const { return engine_samples && config.engine_constraints && config.engine_sampled_constraints; }
@@ -783,7 +821,7 @@ struct ApiService::Impl {
         const bool guard = config.thinking_loop_guard &&
             thinking_closure_usable(*tokenizer, config.stop_tokens, config.reasoning_end_marker) &&
             tokenizer->find(config.reasoning_end_marker) != tokenizer->eos_token();
-        Json guard_policy = Json::Object{{"policy", "think-loop-guard-v2"}, {"changes_tokens", true},
+        Json guard_policy = Json::Object{{"policy", guard && thinking_guard_policy().span_dry ? "think-loop-guard-v3" : "think-loop-guard-v2"}, {"changes_tokens", true},
                                    {"default", guard}, {"greedy", guard}, {"sampled", guard && engine_samples},
                                    {"off", "strix.think_loop_guard"}};
         if (config.numeric_reasoning_effort || guard) {
@@ -1860,7 +1898,7 @@ struct ApiService::Impl {
                         throw ApiError(400, "invalid_request_error", "expected 0 (off) or 2..100", "strix.recheck_threshold");
                     threshold = static_cast<unsigned>(*n);
                 }
-                auto guard = make_thinking_guard(tokenizer, end, budget, loop_metrics, job.stop_tokens, threshold);
+                auto guard = make_thinking_guard(tokenizer, end, budget, loop_metrics, job.stop_tokens, threshold, thinking_guard_policy());
                 if (api_request_scope) api_request_scope->thinking_guard = guard;
                 job.sampling.history = std::move(guard);
             }
@@ -1949,15 +1987,29 @@ struct ApiService::Impl {
         }
         // A stateful session, structured decoder or family parser owns a
         // single continuation. Preserve its original admission and output.
-        if (mode != SkeletonMode::off && config.http_slots >= 2 && !job.constraint && !job.output &&
-            !job.family_context && !job.embeds && !job.trace_emissions && !job.prompt_tail &&
-            job.session_id.empty() && job.cache_conversation.empty() && job.session.empty() &&
-            !body.find("tools") && !body.find("response_format") && !body.find("session") &&
-            SkeletonOrchestrator::should_parallelize(mode, tokenizer->decode(job.prompt, true), max_tokens)) {
+        if (mode != SkeletonMode::off) {
+            api_request_scope->skeleton_requested = mode == SkeletonMode::on ? "on" : "auto";
+            auto& reason = api_request_scope->skeleton_decline;
+            if (config.http_slots < 2) reason = "slots";
+            else if (body.find("tools")) reason = "tools";
+            else if (!job.session_id.empty() || !job.cache_conversation.empty() || !job.session.empty() ||
+                     body.find("session")) reason = "session";
+            else if (job.constraint || body.find("response_format")) reason = "constraint";
+            else if (job.output) reason = "output";
+            else if (job.family_context) reason = "family_context";
+            else if (job.embeds) reason = "embeds";
+            else if (job.trace_emissions) reason = "trace";
+            else if (job.prompt_tail) reason = "prompt_tail";
+            else if (max_tokens < 4 || (mode == SkeletonMode::automatic && max_tokens < 128)) reason = "budget";
+            else if (mode == SkeletonMode::automatic &&
+                     !SkeletonOrchestrator::should_parallelize(mode, last_user_text(body), max_tokens)) reason = "classifier";
+        }
+        if (mode != SkeletonMode::off && api_request_scope->skeleton_decline.empty()) {
             ticket = std::make_shared<GenerationTicket>();
             const auto ceiling = request_context_ceiling ? std::min(context_tokens, request_context_ceiling) : context_tokens;
             SkeletonOrchestrator runner{queue, *tokenizer, ceiling, config.http_slots,
-                                        thinking ? config.reasoning_end_marker : std::string{}, &api_request_scope->thinking_guard};
+                                        thinking ? config.reasoning_end_marker : std::string{}, &api_request_scope->thinking_guard,
+                                        config.planner_max_tokens};
             api_request_scope->skeleton_worker = std::jthread(
                 [runner, ticket, job = std::move(job), id = current_request_id] {
                     runner.run(job, *ticket, id);
@@ -2030,6 +2082,10 @@ struct ApiService::Impl {
             Json extension = Json::object(); extension.set("token_ids", std::move(ids)); out.set("strix", std::move(extension));
         }
         if (o.repetition) add_guard_receipt(out, *o.repetition);
+        if (skeleton_requested()) {
+            const auto* extension = out.find("strix");
+            out.set("strix", with_extensions(extension ? *extension : Json::object(), &o.stats));
+        }
     }
     std::string completion_id(std::string_view prefix) {
         if (config.timed_completion_envelope && api_request_scope) return api_request_scope->observation.completion_id;
@@ -2061,7 +2117,7 @@ struct ApiService::Impl {
         return t;
     }
     static void request_declines_json(Json& out, const GenerationStats& stats) { set_declined_levers(out, stats.declined); }
-    Json engine_json(const Outcome& o, const std::string& note, const Json& body) const { return with_media(engine_json_text(o, note, body)); }
+    Json engine_json(const Outcome& o, const std::string& note, const Json& body) const { return with_extensions(engine_json_text(o, note, body), &o.stats); }
     Json engine_json_text(const Outcome& o, const std::string& note, const Json& body) const {
         Json e = Json::object();
         if (o.stats.emission_trace) {
@@ -2110,7 +2166,7 @@ struct ApiService::Impl {
     }
     // The applied policy: alone at the start of a stream (o == nullptr), after the engine members at its end.
     Json receipt(const Outcome* o, const std::string& note, const Json& body, std::uint32_t limit, const ResolvedSampling& resolved, std::shared_ptr<const ConstraintSpec> spec = {}) const {
-        return with_media(receipt_text(o, note, body, limit, resolved, std::move(spec)));
+        return with_extensions(receipt_text(o, note, body, limit, resolved, std::move(spec)), o ? &o->stats : nullptr);
     }
     Json receipt_text(const Outcome* o, const std::string& note, const Json& body, std::uint32_t limit, const ResolvedSampling& resolved, std::shared_ptr<const ConstraintSpec> spec = {}) const {
         if (spec && !config.stream_receipts) {
@@ -2346,7 +2402,7 @@ struct ApiService::Impl {
             if ((config.stream_receipts || spec) && ((!config.compact_chat_envelope && first_chunk) || !finish.is_null()))
                 out.set("strix", first_chunk && !config.compact_chat_envelope ? initial_receipt : final_receipt);
             if (!finish.is_null() && !config.stream_receipts && !spec && !config.timed_completion_envelope &&
-                final_receipt.is_object() && (final_receipt.find("loop_guard") || final_receipt.find("closure_reason")))
+                final_receipt.is_object() && (final_receipt.find("skeleton") || final_receipt.find("loop_guard") || final_receipt.find("closure_reason")))
                 out.set("strix", final_receipt);
             first_chunk = false;
             return writer.write("data: " + out.dump() + "\n\n");
@@ -2444,6 +2500,7 @@ struct ApiService::Impl {
             }
         }
         if (config.stream_receipts || spec) final_receipt = receipt(&outcome, note, body, limit, sampling_params, spec);
+        else if (skeleton_requested()) final_receipt = engine_json(outcome, note, body);
         else if (outcome.repetition) final_receipt = Json::Object{{"loop_guard", outcome.repetition->json()}};
         if (config.thinking_loop_guard && !spec && !config.stream_receipts) {
             if (!final_receipt.is_object()) final_receipt = Json::object();

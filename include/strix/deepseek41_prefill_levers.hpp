@@ -27,6 +27,7 @@ inline constexpr std::string_view kPrefillLeverSources[] = {
     "apps/deepseek41_prefill_main.cpp",
     "include/strix/deepseek41_batch_forward.hpp",
     "include/strix/deepseek41_pair_profile_table.hpp",
+    "include/strix/ds41_dense_u6.hpp",
     "include/strix/ds41_engram.hpp",
     "include/strix/ds41_engram_tp.hpp",
     "include/strix/ds41_exact_flags.hpp",
@@ -89,6 +90,7 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_DENSE_STATS", PrefillLeverClass::cached},
     {"STRIX_DS41_DENSE_TALL", PrefillLeverClass::cached},
     {"STRIX_DS41_DENSE_TALL_ROTATE", PrefillLeverClass::cached},
+    {"STRIX_DS41_DENSE_U6", PrefillLeverClass::reload},  // onfly U6 dense weights (ds41_dense_u6.hpp): converted at load
     {"STRIX_DS41_DSPARK_CALIB", PrefillLeverClass::reload},
     {"STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE", PrefillLeverClass::reload},
     {"STRIX_DS41_DSPARK_SHORTLIST", PrefillLeverClass::reload},
@@ -153,6 +155,7 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_FP16_CACHE_READONLY", PrefillLeverClass::reload},
     {"STRIX_DS41_FP16_TUNE", PrefillLeverClass::reload},
     {"STRIX_DS41_FP8_W", PrefillLeverClass::cached},  // launch shape only (outputs per wave), not a layout
+    {"STRIX_DS41_HALF_SUM_ADD", PrefillLeverClass::reload},
     {"STRIX_DS41_HC_COLLAPSE_ONCE", PrefillLeverClass::cached},  // scheduling only (hc collapse site), same bits
     {"STRIX_DS41_HC_SITE", PrefillLeverClass::reload},
     {"STRIX_DS41_HC_SITE_FAST", PrefillLeverClass::cached},
@@ -161,7 +164,9 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_HOST_EXCHANGE", PrefillLeverClass::reload},
     {"STRIX_DS41_IDX_CAND_FILTER", PrefillLeverClass::cached},
     {"STRIX_DS41_IDX_DIRECT", PrefillLeverClass::cached},
+    {"STRIX_DS41_IDX_SCAN_TILE", PrefillLeverClass::cached},
     {"STRIX_DS41_K2_PREFILL_ROWS", PrefillLeverClass::reload},
+    {"STRIX_DS41_K2_PREFILL_WMMA", PrefillLeverClass::reload},
     {"STRIX_DS41_LATE_HC_LAYERS", PrefillLeverClass::reload},
     {"STRIX_DS41_MOE_HEAD", PrefillLeverClass::reload},
     {"STRIX_DS41_MOE_PREFILL", PrefillLeverClass::reload},
@@ -221,6 +226,7 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_PREFILL_OVERLAP", PrefillLeverClass::construct},
     {"STRIX_DS41_PREFILL_OVERLAP_ENGRAM", PrefillLeverClass::runtime},
     {"STRIX_DS41_PREFILL_OVERLAP_INPUT", PrefillLeverClass::runtime},
+    {"STRIX_DS41_PREFILL_OVERLAP_USB4", PrefillLeverClass::runtime},
     {"STRIX_DS41_PREFILL_O_A8_FUSED", PrefillLeverClass::runtime},
     {"STRIX_DS41_PREFILL_O_B_ONE", PrefillLeverClass::runtime},
     {"STRIX_DS41_PREFILL_O_LOW_A8_FUSED", PrefillLeverClass::runtime},

@@ -404,32 +404,46 @@ std::size_t owned_bytes(const DeviceBuffer<T>&... buffers) noexcept {
     return ((buffers.size() * sizeof(T)) + ...);
 }
 
-struct DeviceQ8 {
-    DeviceBuffer<std::uint8_t> bytes;
-    std::uint32_t width = 0, outputs = 0;
-    DeviceQ8() = default;
-    DeviceQ8(const Q8WeightGrid& m, ::strix::cuda::core::PinnedUploadRing& ring)
-        : bytes(upload_span(m.bytes, ring)), width(m.width), outputs(m.outputs) {}
-    [[nodiscard]] Q8Weights view() const noexcept { return {bytes.get(), outputs, width}; }
-};
+// Upload consecutive Q8_0 row ranges into one temporary packed image. The
+// shared repacker consumes it on the drafter stream before the scratch is freed.
+Q8TiledBuffer tile_q8(const Q8WeightGrid& grid, ::strix::cuda::core::PinnedUploadRing& ring,
+                      cudaStream_t st, std::span<const std::uint8_t> second = {}) {
+    if (grid.bytes.size() != grid.outputs * grid.row_bytes() ||
+        (!second.empty() && second.size() != grid.bytes.size()))
+        throw std::invalid_argument("ds41 cuda dspark: Q8 row geometry");
+    DeviceBuffer<std::uint8_t> packed(grid.bytes.size() + second.size());
+    ring.upload_from_host(packed.get(), grid.bytes.data(), grid.bytes.size());
+    if (!second.empty()) ring.upload_from_host(packed.get() + grid.bytes.size(), second.data(), second.size());
+    ring.order_after(st);
+    Q8TiledBuffer tiled;
+    tiled.repack(packed.get(), grid.outputs * (second.empty() ? 1U : 2U), grid.width, st);
+    STRIX_CUDA_CHECK(cudaStreamSynchronize(st));
+    return tiled;
+}
+
+std::size_t tiled_bytes(const Q8TiledBuffer& w) noexcept {
+    return owned_bytes(w.codes, w.scales);
+}
+
 struct DeviceStage {
     DeviceBuffer<std::uint16_t> hc_attn_fn, hc_ffn_fn;
     DeviceBuffer<float> hc_attn_scale, hc_attn_base, hc_ffn_scale, hc_ffn_base, attn_norm, ffn_norm, sinks, q_norm, kv_norm;
-    DeviceQ8 q_a, q_b, kv, out_a, out_b;
+    Q8TiledBuffer q_a, q_b, kv, out_a, out_b;
     DeviceBuffer<float> router, bias, bias_image;
     DeviceBuffer<std::uint8_t> routed_gate, routed_up, routed_down;
     std::uint64_t routed_gate_row = 0, routed_down_row = 0, routed_gate_expert = 0, routed_down_expert = 0;
     DeviceBuffer<std::uint32_t> remap;  // pruned stage: expert id -> compact index (empty: identity)
     std::uint32_t experts = max_experts;  // router rows of the stage (stage_experts: 128, or a pruned sidecar's count)
-    DeviceBuffer<std::uint8_t> shared_gate, shared_up, shared_down;
+    Q8TiledBuffer shared_gate_up, shared_down;
     float limit = swiglu_limit;
     DeviceBuffer<std::uint8_t> ring;
 
     [[nodiscard]] std::size_t device_bytes() const noexcept {
         return owned_bytes(hc_attn_fn, hc_ffn_fn, hc_attn_scale, hc_attn_base, hc_ffn_scale, hc_ffn_base,
-                           attn_norm, ffn_norm, sinks, q_norm, kv_norm, q_a.bytes, q_b.bytes, kv.bytes,
-                           out_a.bytes, out_b.bytes, router, bias, bias_image, routed_gate, routed_up, routed_down,
-                           remap, shared_gate, shared_up, shared_down, ring);
+                           attn_norm, ffn_norm, sinks, q_norm, kv_norm, router, bias, bias_image, routed_gate, routed_up, routed_down,
+                           remap, ring) +
+               tiled_bytes(q_a) + tiled_bytes(q_b) + tiled_bytes(kv) + tiled_bytes(out_a) + tiled_bytes(out_b) +
+               tiled_bytes(shared_gate_up) + tiled_bytes(shared_down);
     }
 };
 
@@ -439,7 +453,8 @@ struct CudaDrafter::Impl {
     std::uint32_t max_rows = 128;
     Stream stream;
     cudaStream_t st = nullptr;
-    DeviceQ8 main_proj, output_own;
+    Q8TiledBuffer main_proj;
+    DeviceBuffer<std::uint8_t> output_own;
     const std::uint8_t* output = nullptr;       // raw Q8_0 rows (null with a tiled head)
     std::uint64_t output_row_bytes = 0;
     Q8Tiled output_tiled{};                     // the head in the tiled layout (the target's, or the own copy tiled)
@@ -514,7 +529,7 @@ struct CudaDrafter::Impl {
     // Count the live owners, including member initializers and vocabulary growth.
     // Borrowed target tensors and buffers owned by other drafters never contribute.
     [[nodiscard]] std::size_t device_bytes() const noexcept {
-        auto bytes = owned_bytes(main_proj.bytes, output_own.bytes, output_tiled_own.codes, output_tiled_own.scales,
+        auto bytes = tiled_bytes(main_proj) + owned_bytes(output_own, output_tiled_own.codes, output_tiled_own.scales,
                                  main_norm, final_norm, confidence, transition_token_embedding, markov_head, token_embd_own,
                                  a8.codes, a8.deltas, a8.sums, x_main, proj, main_x, kv, kv_normed, rope_table,
                                  tokens, streams, streams2, attn_mix, ffn_mix, pre_mix, identity, mix_scratch,
@@ -528,15 +543,15 @@ struct CudaDrafter::Impl {
 
     Impl(const Weights& w, const CudaDrafterOptions& opt) : max_rows(opt.max_append_rows), st(stream.get()) {
         ::strix::cuda::core::PinnedUploadRing ring(2U, ::strix::cuda::core::PinnedUploadRing::kDefaultSlotBytes);
-        main_proj = DeviceQ8(w.main_proj, ring);
+        main_proj = tile_q8(w.main_proj, ring, st);
         if (opt.output_tiled.codes) {
             if (opt.output_tiled.rows != vocab || opt.output_tiled.width != hidden) throw std::invalid_argument("ds41 cuda dspark: tiled head geometry");
             output_tiled = opt.output_tiled;
         } else if (opt.output) {
             output = opt.output;
         } else {
-            output_own = DeviceQ8(w.output, ring);
-            output = output_own.bytes.get();
+            output_own = upload_span(w.output.bytes, ring);
+            output = output_own.get();
             if (opt.tile_head) {
                 ring.order_after(st);
                 output_tiled_own.repack(output, vocab, hidden, st);
@@ -570,7 +585,11 @@ struct CudaDrafter::Impl {
             d.hc_ffn_scale = upload_span(h.hc_ffn_scale, ring); d.hc_ffn_base = upload_span(h.hc_ffn_base, ring);
             d.attn_norm = upload_span(h.attn_norm, ring); d.ffn_norm = upload_span(h.ffn_norm, ring); d.sinks = upload_span(h.sinks, ring);
             d.q_norm = upload_span(h.q_norm, ring); d.kv_norm = upload_span(h.kv_norm, ring);
-            d.q_a = DeviceQ8(h.q_a, ring); d.q_b = DeviceQ8(h.q_b, ring); d.kv = DeviceQ8(h.kv, ring); d.out_a = DeviceQ8(h.out_a, ring); d.out_b = DeviceQ8(h.out_b, ring);
+            d.q_a = tile_q8(h.q_a, ring, st);
+            d.q_b = tile_q8(h.q_b, ring, st);
+            d.kv = tile_q8(h.kv, ring, st);
+            d.out_a = tile_q8(h.out_a, ring, st);
+            d.out_b = tile_q8(h.out_b, ring, st);
             d.router = upload_span(h.router, ring);
             d.experts = stage_experts(h);
             const std::uint32_t experts = d.experts;
@@ -607,7 +626,9 @@ struct CudaDrafter::Impl {
                 d.bias = masked(h.bias); d.bias_image = masked(h.bias_image);
                 d.remap = upload_span(std::span<const std::uint32_t>(remap), ring);
             }
-            d.shared_gate = upload_span(h.shared.gate, ring); d.shared_up = upload_span(h.shared.up, ring); d.shared_down = upload_span(h.shared.down, ring);
+            if (h.shared.up.empty()) throw std::invalid_argument("ds41 cuda dspark: missing shared up");
+            d.shared_gate_up = tile_q8({h.shared.gate, hidden, inter}, ring, st, h.shared.up);
+            d.shared_down = tile_q8({h.shared.down, inter, hidden}, ring, st);
             d.limit = h.routed.limit;
             d.ring = DeviceBuffer<std::uint8_t>(static_cast<std::size_t>(window) * entry_bytes);
             STRIX_CUDA_CHECK(cudaMemsetAsync(d.ring.get(), 0, d.ring.size(), st));
@@ -672,9 +693,9 @@ struct CudaDrafter::Impl {
         return out;
     }
     // y[rows][outputs] = Q8_0 linear of x (A8 per row).
-    void q8_linear(const Q8Weights& w, const float* xin, std::uint32_t rows, float* out, cudaEvent_t release = nullptr) {
+    void q8_linear(const Q8Tiled& w, const float* xin, std::uint32_t rows, float* out, cudaEvent_t release = nullptr) {
         Q8A8View v;
-        v.weight = w;
+        v.tiled = w;
         v.count = w.rows;
         v.x = quantize(xin, rows, w.width);
         if (release) STRIX_CUDA_CHECK(cudaEventRecord(release, st));  // only quantize reads xin
@@ -758,7 +779,8 @@ struct CudaDrafter::Impl {
         const A8Rows xa = quantize(xin, rows, hidden);
         // Shared expert (Q8_0).
         SharedExpertView sv;
-        sv.gate = {s.shared_gate.get(), inter, hidden}; sv.up = {s.shared_up.get(), inter, hidden}; sv.down = {s.shared_down.get(), hidden, inter};
+        sv.gate_up_tiled = s.shared_gate_up.view();
+        sv.down_tiled = s.shared_down.view();
         sv.limit = s.limit; sv.x = xa; sv.out = shared_out.get(); sv.workspace = shared_ws.get();
         enqueue_shared_expert(sv, st);
         // Routes of the window (union in ascending id, entries in ascending row; split = the stage's experts / 2).
@@ -786,7 +808,7 @@ struct CudaDrafter::Impl {
     void output_projection(DeviceStage& s, float* out) {
         constexpr std::uint32_t rows = block_size;
         Q8A8View v;
-        v.weight = s.out_a.view();
+        v.tiled = s.out_a.view();
         v.count = o_width;
         v.per_group = o_rank;
         v.width = o_group_width;
