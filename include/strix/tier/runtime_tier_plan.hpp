@@ -48,11 +48,12 @@ struct Protection {
     std::vector<std::vector<std::int32_t>> rows;
     void assign(View fixed, unsigned width);
     template <class F, class Context> auto apply(F call, Context ctx, int layer, const std::int32_t* ids, int n) const {
-        if (static_cast<unsigned>(layer) >= rows.size() || rows[layer].empty()) return call(ctx, layer, ids, n);
-        auto merged = rows[layer];
+        const auto row = static_cast<std::size_t>(layer);
+        if (layer < 0 || row >= rows.size() || rows[row].empty()) return call(ctx, layer, ids, n);
+        auto merged = rows[row];
         for (int i = 0; i < n; ++i) {
             bool duplicate = false;
-            for (auto id : rows[layer])
+            for (auto id : rows[row])
                 duplicate |= id == ids[i];
             if (!duplicate) merged.push_back(ids[i]);
         }
