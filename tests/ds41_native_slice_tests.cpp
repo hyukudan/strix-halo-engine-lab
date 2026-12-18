@@ -2,11 +2,20 @@
 #include "deepseek41/serve/ds41_strix.hpp"
 #include "strix/ds41_prefill.hpp"
 #include <vector>
+#include "strix/tier/shadow_probe.hpp"
 
 using strix::deepseek41::NativeExpertSlice;
 using strix::serve::Json;
 
 int main() {
+    using Probe = strix::tier::ShadowProbePolicy;
+    constexpr unsigned probe_ids[]{3, 3, 7, 4, 7, 9};
+    constexpr float weights[]{1, 3, 3};
+    static_assert(!Probe::confident(probe_ids, weights, 2, 3, 0));
+    static_assert(Probe::confident(probe_ids, weights, 2, 3, 2));
+    static_assert(!Probe::confident(probe_ids, weights, 2, 3, 4));
+    static_assert(Probe::confident(probe_ids, weights, 1, 3, 1));
+    static_assert(!Probe::confident(probe_ids, weights, 1, 3, 2));
     using strix::deepseek41::native_exposed_gbps;
     if (native_exposed_gbps(8000, 2000) != 4.0 || native_exposed_gbps(8000, 0) != 0.0) return 25;
     using strix::deepseek41::native_buffer_slots;
