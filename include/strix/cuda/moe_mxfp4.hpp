@@ -16,5 +16,8 @@ struct Mxfp4Routes {
     const std::int32_t* slot_of = nullptr;
     unsigned first = 0;
 };
+// One preselected expert. Arena order is w1 codes/scales then w2 codes/scales.
+// Only arena, input, act, raw, hidden, inter and limit are used.
+cudaError_t enqueue_mxfp4_squared_row(Mxfp4Routes view, cudaStream_t stream);
 cudaError_t enqueue_mxfp4(Mxfp4Routes view, cudaStream_t stream, bool fast = false);
 } // namespace strix::cuda::core
