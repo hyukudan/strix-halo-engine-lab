@@ -3,6 +3,7 @@
 #include <hip/hip_runtime.h>
 #define STRIX_ROWS_API(x) hip##x
 #else
+#include "strix/cuda/moe_mxfp4.hpp"
 #include <cuda_runtime.h>
 #define STRIX_ROWS_API(x) cuda##x
 #endif
@@ -10,6 +11,7 @@
 #include "strix/weight/formats/scalar_float.hpp"
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -164,7 +166,7 @@ static __global__ void selected(const Byte *cache, const unsigned *ids, const fl
     }
     __syncthreads();
     if (j < d) {
-        float peak = -INFINITY, total = 0, sum = 0;
+        float peak = -std::numeric_limits<float>::infinity(), total = 0, sum = 0;
         for (unsigned i = 0; i < n; i++)
             peak = fmaxf(peak, scores[i]);
         for (unsigned i = 0; i < n; i++) {
@@ -278,6 +280,22 @@ template <Layout L> Vec expert(std::span<const Byte> bytes, Row x, unsigned hidd
         throw std::invalid_argument("expert shape");
     Buffer<Byte> w(bytes);
     Buffer<> input(x), act(hidden), out(x.size());
+#ifndef __HIPCC__
+    if constexpr (L == Layout::planar) {
+        if (hidden % 64 == 0 && x.size() % 64 == 0) {
+            cuda::core::Mxfp4Routes route{};
+            route.arena = w.p;
+            route.input = input.p;
+            route.act = act.p;
+            route.raw = out.p;
+            route.hidden = x.size();
+            route.inter = hidden;
+            route.limit = clamp;
+            check(cuda::core::enqueue_mxfp4_squared_row(route, nullptr));
+            return out.get();
+        }
+    }
+#endif
     matvec<L><<<hidden, 256>>>(w.p, input.p, act.p, x.size(), hidden, clamp);
     matvec<L><<<x.size(), 256>>>(w.p + bytes.size() / 2, act.p, out.p, hidden, x.size(), -1);
     return out.get();
@@ -294,7 +312,7 @@ static __global__ void route(float *logits, const float *bias, unsigned n, unsig
                 best = i;
         ids[j] = best;
         float a = logits[best];
-        logits[best] = -INFINITY;
+        logits[best] = -std::numeric_limits<float>::infinity();
         a = fminf(a, 0.f) - log1pf(expf(-fabsf(a)));
         if (!j)
             peak = a;
