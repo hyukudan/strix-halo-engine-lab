@@ -83,6 +83,7 @@ struct TierSiteOptions {
     std::uint32_t spare_slots = 96;        // the library's spare slots D, one global count (dg_spare_slots)
     std::uint32_t spare_target = 96;       // free slots each boundary keeps (<= spare_slots)
     std::uint32_t host_spares = 48;        // spare host blocks (>= 1)
+    std::vector<std::uint32_t> fixed;
     std::vector<std::uint32_t> seed;       // keys (layer * experts + id) by priority: the first slots - spares start resident
     std::uint32_t split = 192;
     std::uint32_t max_rows = 1;

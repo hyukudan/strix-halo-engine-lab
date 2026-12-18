@@ -1,3 +1,4 @@
+#include "strix/tier/runtime_tier_plan.hpp"
 #include "../../core/gather_indices.cuh"
 #include "strix/cuda/ds41_tier_site.hpp"
 #include "strix/cuda/ds41_prefill.hpp"
@@ -231,6 +232,12 @@ struct TierSite::Impl {
     Handle<ss_desc*, ts_desc_free> desc;
     Handle<ss_plan*, ts_plan_free> plan;
     Handle<ss_ctx*, ts_close> c;
+    ::strix::tier::Protection protection;
+    void protect_fixed() {
+        for (unsigned l = 0; l < protection.rows.size(); ++l)
+            if (!protection.rows[l].empty())
+                ts_check(protection.apply(ts_dg_keep, c.value, int(l), nullptr, 0), "keep fixed experts");
+    }
     cudaStream_t step = nullptr;  // borrowed until end or abort
     bool fenced = false;
     ss_dg_device_view v{};
@@ -284,7 +291,7 @@ struct TierSite::Impl {
         ts_check(ts_dg_set_budgets(c, 0, o.prefetch_per_layer, o.prefetch_per_token), "borrow prompt slots");
         for (unsigned l = 0; l < L; ++l) {
             const auto& ids = protected_ids[l];
-            ts_check(ts_dg_keep(c, int(l), ids.data(), int(ids.size())), "protect decode slots");
+            ts_check(protection.apply(ts_dg_keep, c.value, int(l), ids.data(), int(ids.size())), "protect decode slots");
         }
     }
 
@@ -292,7 +299,7 @@ struct TierSite::Impl {
         join_lookahead();
         if (!protected_ids.empty()) {
             for (unsigned l = 0; l < L; ++l)
-                ts_check(ts_dg_keep(c, int(l), nullptr, 0), "release decode slots");
+                ts_check(protection.apply(ts_dg_keep, c.value, int(l), nullptr, 0), "release decode slots");
             ts_check(ts_dg_set_budgets(c, o.spare_target, o.prefetch_per_layer, o.prefetch_per_token), "restore decode slots");
             protected_ids.clear();
             predicted.clear();
@@ -306,7 +313,7 @@ struct TierSite::Impl {
         if (pending_layer < 0) return;
         if (!ordered) STRIX_CUDA_CHECK(cudaEventSynchronize(prompt_done));
         if (s.is_rot_lut()) ::strix::cuda::core::l2::finish_phase();
-        ts_check(ts_dg_keep(c, pending_layer, pending_hot.empty() ? nullptr : pending_hot.data(),
+        ts_check(protection.apply(ts_dg_keep, c.value, pending_layer, pending_hot.empty() ? nullptr : pending_hot.data(),
                             static_cast<int>(pending_hot.size())), "release routed prompt");
         pending_hot.clear();
         pending_layer = -1;
@@ -453,8 +460,8 @@ struct TierSite::Impl {
                 // consumer runs. It can retire after the new upload.
                 if (first) STRIX_CUDA_CHECK(cudaEventSynchronize(ev_fork[layer]));
                 if (!load.empty())
-                    ts_check(ts_dg_make_resident(c, g, load.data(), int(load.size())), "hold MXFP4 group");
-                if (span) ts_check(ts_dg_keep(c, g, group.data(), int(group.size())), "protect prompt group");
+                    ts_check(protection.apply(ts_dg_make_resident, c.value, g, load.data(), int(load.size())), "hold MXFP4 group");
+                if (span) ts_check(protection.apply(ts_dg_keep, c.value, g, group.data(), int(group.size())), "protect prompt group");
                 if (first) STRIX_CUDA_CHECK(cudaEventSynchronize(prompt_done));
                 view.first = first;
                 view.groups = end-first;
@@ -489,13 +496,13 @@ struct TierSite::Impl {
                 lookahead = std::async(std::launch::async, [this, device, g, next = std::move(next)] {
                     STRIX_CUDA_CHECK(cudaSetDevice(device));
                     STRIX_CUDA_CHECK(cudaEventSynchronize(ev_fork[g]));
-                    return ts_dg_make_resident(c, g+1, next.data(), int(next.size()));
+                    return protection.apply(ts_dg_make_resident, c.value, g+1, next.data(), int(next.size()));
                 });
             }
 #endif
         } catch (...) {
             (void)cudaStreamSynchronize(stream);
-            (void)ts_dg_keep(c, g, nullptr, 0);
+            (void)protection.apply(ts_dg_keep, c.value, g, nullptr, 0);
             throw;
         }
     }
@@ -867,7 +874,10 @@ struct TierSite::Impl {
         }
         so.budget = o.ledger;
         if (!native) (void)weight::source_mtime_ns(*o.source);
+        if (o.fixed.size() > o.slots - o.spare_slots) throw std::invalid_argument("too many fixed experts");
+        protection.assign(o.fixed, E);
         ts_check(ts_open(layout, &b, plan, &so, &c.value), "open");
+        protect_fixed();
         for (int i = 0; i < sources; ++i)
             if (ts_source_direct(c, i) != 1) throw std::runtime_error("native shard requires direct I/O: " + std::to_string(i));
         if (!native) (void)weight::source_mtime_ns(*o.source);
@@ -968,6 +978,7 @@ TierSite::TierSite(const MoeShape& shape, const TierSiteOptions& opt, const Tier
         child.model = overlay.request().pack;
         child.source = pack.source();
         child.seed.clear();
+        child.fixed.clear();
         child.rot_lut_layer_offsets.clear();
         child.source_strides.clear();
         const auto share = [&](unsigned n) {
@@ -1008,6 +1019,11 @@ TierSite::TierSite(const MoeShape& shape, const TierSiteOptions& opt, const Tier
                     id = j;
                 }
             }
+        }
+        for (auto key : opt.fixed) {
+            const auto [g, i] = m.location.at(key / E);
+            if (g == m.groups.size())
+                child.fixed.push_back(i * E + child.physical_ids[i * E + key % E]);
         }
         for (auto key : opt.seed) {
             if (key >= m.L * E) continue;
@@ -1176,7 +1192,7 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
             ~PromptHold() {
                 if (layer >= 0) {
                     (void)cudaStreamSynchronize(stream);
-                    (void)ts_dg_keep(site.c, layer, nullptr, 0);
+                    (void)site.protection.apply(ts_dg_keep, site.c.value, layer, nullptr, 0);
                 }
             }
         } hold{m, st};
@@ -1201,7 +1217,7 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
             demand.reserve(s.experts);
             for (unsigned id = 0; id < s.experts; ++id)
                 if (present(id)) demand.push_back(static_cast<std::int32_t>(id));
-            ts_check(ts_dg_make_resident(m.c, g, demand.data(), static_cast<int>(demand.size())), "hold routed prompt");
+            ts_check(m.protection.apply(ts_dg_make_resident, m.c.value, g, demand.data(), static_cast<int>(demand.size())), "hold routed prompt");
             hold.layer = g;
             if (history) history->window(prompt_position, rows) = {prompt_position, rows, std::move(demand)};
         } else {
@@ -1314,9 +1330,9 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
             const int layer = static_cast<int>(history->index);
             const auto& ids_next = prediction->demand;
             if (next != &m) next->release_prompt();
-            const auto status = ts_dg_make_resident(next->c, layer, ids_next.data(), static_cast<int>(ids_next.size()));
+            const auto status = next->protection.apply(ts_dg_make_resident, next->c.value, layer, ids_next.data(), static_cast<int>(ids_next.size()));
             if (status == TS_OK) {
-                ts_check(ts_dg_keep(next->c, layer, nullptr, 0), "release prompt lookahead");
+                ts_check(next->protection.apply(ts_dg_keep, next->c.value, layer, nullptr, 0), "release prompt lookahead");
                 ++m.prompt_prefetches;
             } else if (status == TS_E_CAPACITY) {
                 ++m.prompt_prefetch_declines;
@@ -1773,7 +1789,7 @@ void TierSite::with_prompt_experts(const std::function<void(const std::vector<Ex
         for (std::uint32_t l = 0; l < m.L && !capacity_reached; ++l) {
             if (ids[l].empty()) continue;
             const auto g = static_cast<int>(l);
-            auto status = ts_dg_make_resident(m.c, g, ids[l].data(), static_cast<int>(ids[l].size()));
+            auto status = m.protection.apply(ts_dg_make_resident, m.c.value, g, ids[l].data(), static_cast<int>(ids[l].size()));
             if (status == TS_E_CAPACITY) {
                 // Hold the largest prefix (most-recent-first) that fits within the remaining spare-target cap
                 // instead of dropping the entire layer's VRAM hits.
@@ -1781,7 +1797,7 @@ void TierSite::with_prompt_experts(const std::function<void(const std::vector<Ex
                 bool g_held = false;
                 while (lo + 1U < hi) {
                     const std::size_t mid = lo + (hi - lo) / 2U;
-                    const auto s = ts_dg_make_resident(m.c, g, ids[l].data(), static_cast<int>(mid));
+                    const auto s = m.protection.apply(ts_dg_make_resident, m.c.value, g, ids[l].data(), static_cast<int>(mid));
                     if (s == TS_OK) {
                         lo = mid;
                         if (!g_held) {
@@ -1824,10 +1840,10 @@ void TierSite::with_prompt_experts(const std::function<void(const std::vector<Ex
         consume(weights);
     } catch (...) {
         (void)cudaDeviceSynchronize();  // exceptional drain before releasing borrowed addresses
-        for (int g : held) (void)ts_dg_keep(m.c, g, nullptr, 0);
+        for (int g : held) (void)m.protection.apply(ts_dg_keep, m.c.value, g, nullptr, 0);
         throw;
     }
-    for (int g : held) ts_check(ts_dg_keep(m.c, g, nullptr, 0), "release prompt hits");
+    for (int g : held) ts_check(m.protection.apply(ts_dg_keep, m.c.value, g, nullptr, 0), "release prompt hits");
 #else
     consume(weights);
 #endif
@@ -1869,7 +1885,7 @@ void TierSite::with_prompt_layer_experts(const std::function<void(const PromptLa
         // ExpertSweep just synchronized on this layer's routed event on `stream`, so the previous held layer's MoE
         // kernels on `stream` have already completed — release it now with zero extra device synchronization.
         if (held_layer >= 0) {
-            ts_check(ts_dg_keep(m.c, held_layer, nullptr, 0), "release prompt layer");
+            ts_check(m.protection.apply(ts_dg_keep, m.c.value, held_layer, nullptr, 0), "release prompt layer");
             held_layer = -1;
         }
         if (unique_ids.empty()) return;
@@ -1878,7 +1894,7 @@ void TierSite::with_prompt_layer_experts(const std::function<void(const PromptLa
         const int g = static_cast<int>(layer);
         // Per-layer ts_dg_make_resident promotes TS_TIER_PINNED experts directly from DDR5 RAM via DMA (zero NVMe
         // re-reads) and keeps at most one layer (<= 384 experts) held at a time, eliminating 40-layer TS_E_CAPACITY.
-        auto status = ts_dg_make_resident(m.c, g, req.data(), static_cast<int>(req.size()));
+        auto status = m.protection.apply(ts_dg_make_resident, m.c.value, g, req.data(), static_cast<int>(req.size()));
         if (status == TS_E_CAPACITY) {
             // Tiny arena fallback: prioritize currently VRAM-resident experts of this layer, then binary-search max prefix.
             std::fill(in_vram.begin(), in_vram.end(), std::uint8_t{0});
@@ -1888,7 +1904,7 @@ void TierSite::with_prompt_layer_experts(const std::function<void(const PromptLa
             std::size_t lo = 0, hi = req.size();
             while (lo + 1U < hi) {
                 const std::size_t mid = lo + (hi - lo) / 2U;
-                const auto s = ts_dg_make_resident(m.c, g, req.data(), static_cast<int>(mid));
+                const auto s = m.protection.apply(ts_dg_make_resident, m.c.value, g, req.data(), static_cast<int>(mid));
                 if (s == TS_OK) {
                     lo = mid;
                     held_layer = g;
@@ -1899,7 +1915,7 @@ void TierSite::with_prompt_layer_experts(const std::function<void(const PromptLa
                 }
             }
             if (lo == 0U && !req.empty()) {
-                const auto s = ts_dg_make_resident(m.c, g, req.data(), 1);
+                const auto s = m.protection.apply(ts_dg_make_resident, m.c.value, g, req.data(), 1);
                 if (s == TS_OK) {
                     lo = 1U;
                     held_layer = g;
@@ -1933,13 +1949,13 @@ void TierSite::with_prompt_layer_experts(const std::function<void(const PromptLa
         consume(acquire);
     } catch (...) {
         (void)cudaDeviceSynchronize();
-        if (held_layer >= 0) (void)ts_dg_keep(m.c, held_layer, nullptr, 0);
+        if (held_layer >= 0) (void)m.protection.apply(ts_dg_keep, m.c.value, held_layer, nullptr, 0);
         throw;
     }
     if (held_layer >= 0) {
         if (last_stream) STRIX_CUDA_CHECK(cudaStreamSynchronize(last_stream));
         else STRIX_CUDA_CHECK(cudaDeviceSynchronize());
-        ts_check(ts_dg_keep(m.c, held_layer, nullptr, 0), "release prompt layer");
+        ts_check(m.protection.apply(ts_dg_keep, m.c.value, held_layer, nullptr, 0), "release prompt layer");
     }
 #else
     const PromptLayerAcquire empty_acquire = [](std::uint32_t, std::span<const std::uint32_t>,
@@ -2024,6 +2040,7 @@ void TierSite::reset_cache() {
     m.release_warm();
 #ifdef SS_DG_RESET_OPEN
     ts_check(ts_dg_reset_open(m.c), "reset_open");
+    m.protect_fixed();
     ts_check(ts_stats_dg(m.c, &m.before), "stats");  // the per-token deltas start from the rebased counters
     m.last = TierTokenStats{};
 #else

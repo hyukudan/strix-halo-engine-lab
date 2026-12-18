@@ -85,6 +85,27 @@ struct HipTierSite::State {
     std::unique_ptr<::strix::hip::core::SubsetStreamer> subsets;
     std::vector<::strix::moe::SubsetSource> sources;
     std::mutex boundary;
+    ::strix::tier::Protection protection;
+    std::string save_path, sha;
+
+    void save() const {
+        std::uint32_t n = 0;
+        require_ts(ts_dg_seed_order(ctx.get(), nullptr, 0, &n));
+        std::vector<ts_dg_unit> units(n);
+        require_ts(ts_dg_seed_order(ctx.get(), units.data(), n, &n));
+        ::strix::tier::Keys keys;
+        for (auto u : units)
+            keys.push_back(static_cast<unsigned>(u.gated)*local_count + static_cast<unsigned>(u.unit));
+        const ::strix::tier::Slice slice{experts, first_expert, local_count};
+        const auto text = ::strix::tier::encode_seed(slice.global(keys), ::strix::ds41::tier_profile().units, sha);
+        const auto temp = save_path + ".tmp";
+        std::ofstream out(temp, std::ios::binary);
+        out << text;
+        out.close();
+        if (!out) throw std::runtime_error("cannot write " + temp);
+        std::filesystem::rename(temp, save_path);
+        std::fprintf(stderr, "native experts: saved %u residency keys to %s\n", n, save_path.c_str());
+    }
     std::uint8_t* ready = nullptr;
     std::array<double, layers> hits{};
     std::array<double, layers> wait_per_row{};
@@ -110,7 +131,7 @@ struct HipTierSite::State {
     std::vector<::strix::exec::HotPromoter::Rank> priority;
     void release_warm(unsigned layer) {
         if (warm[layer].empty()) return;
-        require_ts(ts_dg_keep(ctx.get(),static_cast<int>(layer),nullptr,0));
+        require_ts(protection.apply(ts_dg_keep, ctx.get(),static_cast<int>(layer),nullptr,0));
         warm[layer].clear();
     }
     int device = 0;
@@ -119,6 +140,10 @@ struct HipTierSite::State {
     std::future<void> loading;
     ~State() {
         if (loading.valid()) loading.wait();
+        if (!save_path.empty()) {
+            try { save(); }
+            catch (const std::exception& e) { std::fprintf(stderr, "native residency save failed: %s\n", e.what()); }
+        }
         try { manifest.commit(priority); }
         catch (const std::exception&) { std::fprintf(stderr,"could not save native span warm rank\n"); }
 #ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
@@ -143,18 +168,19 @@ struct HipTierSite::State {
         auto rows = ::strix::exec::LayerSpanPrefill::sweep_keeps(layers, local_count, resident_slots,
             [&](unsigned l, unsigned e) { return mapped_slots[l * local_count + e] >= 0; });
         for (unsigned l = 0; l < layers; ++l) {
-            require_ts(ts_dg_keep(ctx.get(), static_cast<int>(l), rows[l].data(), static_cast<int>(rows[l].size())));
+            require_ts(protection.apply(ts_dg_keep, ctx.get(), static_cast<int>(l), rows[l].data(), static_cast<int>(rows[l].size())));
             warm[l].swap(rows[l]);
         }
     }
     void pin(unsigned layer) {
         std::array<int32_t, experts> ids{};
         std::iota(ids.begin(), ids.end(), 0);
-        require_ts(ts_dg_make_resident(ctx.get(), static_cast<int>(layer), ids.data(), static_cast<int>(local_count)));
+        require_ts(protection.apply(ts_dg_make_resident, ctx.get(), static_cast<int>(layer), ids.data(), static_cast<int>(local_count)));
     }
 };
 HipTierSite::~HipTierSite() = default;
-HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice slice, bool ooo_subset) : state_(std::make_unique<State>()) {
+HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice slice,
+                         const ::strix::tier::Options& options, const std::string& sha, bool ooo_subset) : state_(std::make_unique<State>()) {
     auto& s = *state_;
     slice.validate();
     s.local_count = slice.count;
@@ -190,6 +216,7 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     // driver's free GTT counter. Bound the pool by both resources and
     // charge the deferred allocations to physical RAM only once.
     const std::size_t device_free = free;
+    const auto used = total - std::min(total, free);
     std::ifstream meminfo("/proc/meminfo");
     std::string key, unit;
     std::size_t kib = 0;
@@ -202,6 +229,11 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
 #endif
             break;
         }
+    const auto bytes = [](double gib) { return static_cast<std::size_t>(gib * 1073741824.0); };
+    for (auto cap : {options.vram_total_gib, options.ram_total_gib}) {
+        if (!cap || *cap <= 0) continue;
+        free = std::min(free, bytes(*cap) > used ? bytes(*cap) - used : 0U);
+    }
     // The drafter and remaining serving workspaces are allocated after this
     // site. Neither recipe can see those allocations in hipMemGetInfo yet.
     // DSpark uses ~8.2 GiB and 8192-row prefill estimates ~4 GiB.
@@ -219,20 +251,37 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     constexpr unsigned landing_count = 5;
     ts_budget b;
     ts_options o;
-    std::vector<std::uint32_t> hot(layers * slice.count);
-    // plan_strix applies its own weighted quotas. EP2 consumes a ranked prefix.
+    const auto& profile = ::strix::ds41::tier_profile();
+    if (profile.units != ::strix::tier::Keys(layers, experts))
+        throw std::invalid_argument("native tier profile / descriptor mismatch");
+    const ::strix::tier::Slice partition{experts, slice.first, slice.count};
+    auto fixed = partition.local(::strix::tier::fixed_keys(profile, options));
+    auto seed = options.residency_seed.value_or("none");
+    auto save = options.residency_save.value_or("none");
+    if (slice.world > 1) {
+        const auto suffix = ".rank" + std::to_string(slice.rank);
+        if (seed != "none" && std::filesystem::exists(seed + suffix))
+            seed += suffix;
+        if (save != "none") save += suffix;
+    }
+    ::strix::tier::Keys ranked;
+    if (seed != "none") {
+        ranked = partition.local(::strix::tier::read_seed(seed, profile.units, sha));
+        std::fprintf(stderr, "native experts: rank %u seeded %zu local keys\n", slice.rank, ranked.size());
+    }
+    auto hot = ::strix::ds41::native_tier_order(ranked, slice.count, layers * slice.count, 0, fixed);
     const auto config = slice.lookahead(doc);
     constexpr spec::PrefetchGatePolicy policy;
-    for (unsigned i = 0; i < hot.size(); ++i) hot[i] = (i % layers) * slice.count + i / layers;
     ts_plan* raw = nullptr;
     if (slice.world == 2) {
-        hot = ::strix::ds41::native_tier_order(hot, slice.count, layers * slice.count, 0);
         ::ds41::strix_ep2::Rank ep{};
         require_ts(::ds41::strix_ep2::plan(d, slice.rank, rows_per_part, free, hot, ep, &raw));
         b = ep.budget;
         o = ep.options;
     } else {
-        require_ts(::ds41::plan_strix(d, free, hot, b, o, &raw, rows_per_part));
+        ::ds41::Limits limits;
+        limits.weights.clear(); // hot is already apportioned, including fixed slots
+        require_ts(::ds41::plan_strix(d, free, hot, b, o, &raw, rows_per_part, limits));
     }
     std::unique_ptr<ts_plan, decltype(&ts_plan_free)> plan(raw, ts_plan_free);
     ts_plan_totals totals{};
@@ -278,11 +327,7 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
         const auto reserve = native_buffer_slots(slice.world, stride, o.dg_landing_blocks, o.dg_disk_queue);
         if (totals.n_resident <= reserve) throw std::runtime_error("native experts: insufficient UMA for readers");
         std::vector<std::uint8_t> tiers(hot.size(), TS_TIER_DISK);
-        if (slice.world == 1) {
-            require_ts(::ds41::assign(hot, ::ds41::Limits{}.weights, totals.n_resident - reserve, 0, tiers));
-        } else {
-            for (std::size_t i = 0; i < totals.n_resident - reserve; ++i) tiers[hot[i]] = TS_TIER_RESIDENT;
-        }
+        for (std::size_t i = 0; i < totals.n_resident - reserve; ++i) tiers[hot[i]] = TS_TIER_RESIDENT;
         ts_plan* adjusted = nullptr;
         require_ts(ts_plan_from_tiers(d, &b, tiers.data(), tiers.size(), &adjusted));
         plan.reset(adjusted);
@@ -291,13 +336,36 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     std::fprintf(stderr, "native experts: available=%zu MiB device=%zu MiB deferred=%zu MiB resident=%llu disk=%llu\n",
                  (free + deferred) >> 20, device_free >> 20, deferred >> 20, static_cast<unsigned long long>(totals.n_resident),
                  static_cast<unsigned long long>(totals.n_disk));
+    if (options.weight_dirs) o.weight_dirs = options.weight_dirs->c_str();
+    if (options.max_pinned_gib) {
+        ts_budget_in in;
+        ts_budget_in_defaults(&in);
+        in.unit_bytes = (3 * matrix + 4095) / 4096 * 4096;
+        in.max_pinned_bytes = bytes(*options.max_pinned_gib);
+        require_ts(ts_budget_in_dg_library(&in, d, &o));
+        ts_budget_out out{};
+        out.struct_size = sizeof out;
+        require_ts(ts_budget_plan(&in, &out));
+    }
+    std::vector<ts_dg_unit> initial;
+    for (auto k : hot) initial.push_back({static_cast<int>(k/slice.count), static_cast<int>(k%slice.count)});
+    o.dg_seed = initial.data();
+    o.dg_seed_n = static_cast<unsigned>(initial.size());
     // Both holds must fit without ring or spare slots.
     if (totals.n_resident < 2 * slice.count)
         throw std::runtime_error("native experts: insufficient UMA for two held layers");
-    s.warm_cap = static_cast<unsigned>(std::min<std::uint64_t>(24,(totals.n_resident-2*slice.count)/layers));
+    if (totals.n_disk && fixed.size() > totals.n_resident - 2*slice.count)
+        throw std::invalid_argument("fixed experts leave insufficient UMA for two held layers");
+    const auto available = totals.n_resident - fixed.size();
+    s.warm_cap = available <= 2*slice.count ? 0U :
+        static_cast<unsigned>(std::min<std::uint64_t>(24,(available-2*slice.count)/layers));
     ts_ctx* ctx = nullptr;
     require_ts(ts_open(d, &b, plan.get(), &o, &ctx));
     s.ctx.reset(ctx);
+    s.protection.assign(fixed, slice.count);
+    for (unsigned l = 0; l < s.protection.rows.size(); ++l)
+        if (!s.protection.rows[l].empty())
+            require_ts(s.protection.apply(ts_dg_keep, ctx, static_cast<int>(l), nullptr, 0));
 #ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
     s.rolling = totals.n_disk && o.dg_landing_blocks;
 #endif
@@ -325,6 +393,8 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     if (attr.hostPointer && attr.devicePointer == s.view.slot_of)
         s.mapped_slots = static_cast<const std::int32_t*>(attr.hostPointer);
     s.hits.fill(1.0);
+    s.sha = sha;
+    if (save != "none") s.save_path = save;
 }
 const std::string& HipTierSite::identity() const { return state_->identity; }
 ds41::PrefillMoeWeights HipTierSite::weights(unsigned layer, float limit) const {
@@ -362,7 +432,7 @@ void HipTierSite::bind_warm(const ::strix::exec::SpanPolicy& policy) {
         auto& row = s.warm[l];
         if (row.empty()) continue;
         std::sort(row.begin(),row.end());
-        require_ts(ts_dg_make_resident(s.ctx.get(),static_cast<int>(l),row.data(),static_cast<int>(row.size())));
+        require_ts(s.protection.apply(ts_dg_make_resident, s.ctx.get(),static_cast<int>(l),row.data(),static_cast<int>(row.size())));
     }
     s.priority = std::move(ranks);
     s.manifest = std::move(manifest);
@@ -420,7 +490,7 @@ void HipTierSite::hold_union(unsigned layer, std::span<const unsigned> ids, unsi
     std::vector<std::int32_t> demand(order.begin(), order.end());
     if (demand.empty() && s.held==layers) return;
     if (!demand.empty())
-        require_ts(ts_dg_make_resident(s.ctx.get(), static_cast<int>(layer), demand.data(), static_cast<int>(demand.size())));
+        require_ts(s.protection.apply(ts_dg_make_resident, s.ctx.get(), static_cast<int>(layer), demand.data(), static_cast<int>(demand.size())));
     s.held = layer;
     s.partial_hold = true;
     s.retiring.clear();
@@ -463,7 +533,7 @@ void HipTierSite::hold_union(unsigned layer, std::span<const unsigned> ids, unsi
             require_hip(hipSetDevice(s.device));
             std::lock_guard guard(s.boundary);
             s.release_warm(next);
-            require_ts(ts_dg_make_resident(s.ctx.get(),static_cast<int>(next),ahead.data(),static_cast<int>(ahead.size())));
+            require_ts(s.protection.apply(ts_dg_make_resident, s.ctx.get(),static_cast<int>(next),ahead.data(),static_cast<int>(ahead.size())));
             s.staged = next;
         });
 #endif
@@ -488,7 +558,7 @@ void HipTierSite::advance(unsigned layer, void* stream, bool partial) {
     if (s.held != layer) throw std::logic_error("native prefill lost its held layer");
     // Retain already registered slots until the first decode export.
     // No expert payload crosses a PCIe or host-copy boundary here.
-    require_ts(ts_dg_keep(s.ctx.get(),static_cast<int>(layer),
+    require_ts(s.protection.apply(ts_dg_keep, s.ctx.get(),static_cast<int>(layer),
                           s.retiring.empty() ? nullptr : s.retiring.data(),static_cast<int>(s.retiring.size())));
     s.warm[layer].swap(s.retiring);
     s.retiring.clear();
@@ -507,7 +577,7 @@ void HipTierSite::drain(void* stream) noexcept {
     // Cancellation may arrive between chunks. Never recycle a live slot.
     if (hipStreamSynchronize(static_cast<hipStream_t>(stream)) != hipSuccess) return;
     for (auto* slot : {&s.held, &s.staged})
-        if (*slot != layers && ts_dg_keep(s.ctx.get(), static_cast<int>(*slot), nullptr, 0) == TS_OK) {
+        if (*slot != layers && s.protection.apply(ts_dg_keep, s.ctx.get(), static_cast<int>(*slot), nullptr, 0) == TS_OK) {
             s.warm[*slot].clear();
             *slot = layers;
         }
