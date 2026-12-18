@@ -9504,14 +9504,19 @@ if(STRIX_ENABLE_HIP_RUNTIME)
                             OUTPUT_VARIABLE _tier_imports)
             # Older HIP archives use driver pages for expert payloads. Those
             # reject O_DIRECT under the default runtime host-memory policy.
-            if(_tier_imports MATCHES " U _ZN2ts9ring_readEmiPvmm[\r\n]" AND
-               _tier_imports MATCHES "dg_ctx_hip.cpp.o:[^:]* U hipHostRegister[\r\n]")
+            if(NOT _tier_imports MATCHES "dg_ctx_hip.cpp.o:[^:]* U hipHostRegister[\r\n]")
+                target_compile_definitions(strix_ds41_hip PRIVATE STRIX_HIP_TIER_BUFFERED=1)
+                message(STATUS "HIP TierStream: buffered reads (no registered arena)")
+            elseif(_tier_imports MATCHES " U _ZN2ts9ring_readEmiPvmm[\r\n]")
+                message(STATUS "HIP TierStream: registered arena with direct read adapter")
                 add_library(strix_hip_tier_read OBJECT src/core/hip_tier_read.cpp)
                 strix_target_warnings(strix_hip_tier_read)
                 target_sources(strix_ds41_hip PRIVATE $<TARGET_OBJECTS:strix_hip_tier_read>)
                 target_link_options(strix_ds41_hip INTERFACE "LINKER:--wrap=_ZN2ts9ring_readEmiPvmm,-u,__wrap__ZN2ts9ring_readEmiPvmm")
             else()
-                target_compile_definitions(strix_ds41_hip PRIVATE STRIX_HIP_TIER_BUFFERED=1)
+                # Without liburing the registered arena still accepts direct
+                # reads. TierStream already dispatches to pread in this build.
+                message(STATUS "HIP TierStream: registered arena with native pread")
             endif()
             unset(_tier_imports)
         endif()
