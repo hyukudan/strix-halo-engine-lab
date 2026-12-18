@@ -1,9 +1,16 @@
 #pragma once
 #include "strix/exec/gpu_rows.cuh"
+#ifdef __HIPCC__
+#include "strix/exec/hip_graph_cache.hpp"
+#endif
 #include "core/sha256.hpp"
+#include "strix/serve/json.hpp"
 #include <tierstream/recipes/moe_tiers.hpp>
 #include <tierstream/residency_seed.hpp>
+#include <array>
 #include <fstream>
+#include <functional>
+#include <utility>
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -68,26 +75,82 @@ struct TierSplit {
     size_t projection_cache, device_per_rank, host_per_rank;
 };
 
+// Free memory and fixed commitments of one node. trunk is the size of every
+// matrix the projection cache can admit, as read from the checkpoint.
+struct TierMemory {
+    uint64_t device, host, state, host_state, trunk;
+    unsigned ranks = 1;
+    bool unified = false;
+};
+
 // Reserve the trunk and the streaming workspace before planning the expert
-// arena. UMA uses one physical pool for both device and host allocations.
+// arena. Unified memory is one physical pool for device and host allocations.
+// The cache takes no more than the trunk needs and at most half the pool, so
+// every byte the trunk cannot use reaches the expert planner.
+inline TierSplit split_memory(TierMemory m) {
+    if (!m.ranks || m.device <= m.state || m.host <= m.host_state)
+        throw std::invalid_argument("insufficient memory for streaming");
+    auto device = m.device - m.state, host = m.host - m.host_state;
+    if (m.unified) {
+        if (host <= m.state)
+            throw std::invalid_argument("insufficient UMA");
+        device = std::min(device, host - m.state);
+    }
+    auto cache = std::min<uint64_t>(m.trunk, device / 2);
+    return {size_t(cache), size_t((device - cache) / m.ranks), size_t(host / m.ranks)};
+}
+
 inline TierSplit split_tiers(size_t vram, size_t ram, size_t state, size_t host_state,
                              size_t trunk, unsigned ranks, TierOptions &options) {
-    auto device = std::min<uint64_t>(vram ? vram : SIZE_MAX, available_device());
-    auto host = std::min<uint64_t>(ram ? ram : SIZE_MAX, available_host());
-    if (!ranks || device <= state || host <= host_state)
-        throw std::invalid_argument("insufficient memory for streaming");
-    device -= state;
-    host -= host_state;
+    TierMemory m{std::min<uint64_t>(vram ? vram : SIZE_MAX, available_device()),
+                 std::min<uint64_t>(ram ? ram : SIZE_MAX, available_host()), state, host_state, trunk, ranks};
 #ifdef __HIPCC__
-    if (host <= state)
-        throw std::invalid_argument("insufficient UMA");
-    device = std::min(device, host - state);
+    m.unified = true;
 #endif
+    auto split = split_memory(m);
     options.explicit_ram = ram != 0;
     if (options.pinned != TS_BUDGET_AUTO)
         options.pinned /= ranks;
-    auto cache = std::min<uint64_t>(trunk, device / 2);
-    return {cache, (device - cache) / ranks, host / ranks};
+    return split;
+}
+
+// A descriptor that lists every unit of a layer serves one rank through that
+// rank's slice of each bank: the same sources and strides, a unit range and a
+// file offset. Returns false for a descriptor that is already rank-local.
+inline bool slice_units(serve::Json &doc, unsigned first, unsigned count) {
+    bool sliced = false;
+    for (auto &[name, layers] : doc.as_object()) {
+        if (name != "layers")
+            continue;
+        for (auto &bank : layers.as_array()) {
+            auto units = bank.find("n_units");
+            if (!units || units->as_int() < 0)
+                throw std::invalid_argument("descriptor layer has no unit count");
+            auto total = uint64_t(units->as_int());
+            if (total == count && !sliced)
+                continue;
+            if (total < uint64_t(first) + count)
+                throw std::invalid_argument("descriptor does not hold this rank's units");
+            bank.set("n_units", int(count));
+            for (auto &[key, value] : bank.as_object()) {
+                if (key == "parts") {
+                    for (auto &part : value.as_array()) {
+                        auto offset = part.find("offset"), stride = part.find("stride");
+                        if (!offset || !stride || offset->as_int() < 0 || stride->as_int() <= 0)
+                            throw std::invalid_argument("descriptor part has no offset and stride");
+                        part.set("offset", offset->as_int() + int64_t(first) * stride->as_int());
+                    }
+                } else if ((key == "hash" || key == "benefit") && value.size()) {
+                    auto &entries = value.as_array();
+                    if (entries.size() != total)
+                        throw std::invalid_argument("descriptor unit metadata");
+                    value = serve::Json::Array(entries.begin() + first, entries.begin() + first + count);
+                }
+            }
+            sliced = true;
+        }
+    }
+    return sliced;
 }
 
 // DG requires an explicit stream. Row kernels use the default stream.
@@ -120,6 +183,7 @@ class GatedBank {
     std::vector<uint32_t> rows;
     std::unique_ptr<Buffer<unsigned>> local;
     int g = -1;
+    bool open = false;
 
   public:
     template<class Planner>
@@ -127,7 +191,16 @@ class GatedBank {
               size_t bytes, Planner planner)
         : save(options.save), dirs(options.dirs), first(start), units(count) {
         ts_desc *d = nullptr;
-        checked(ts_desc_from_file(path.c_str(), &d));
+        std::ifstream file(path);
+        std::string text{std::istreambuf_iterator<char>(file), {}};
+        if (!file)
+            throw std::runtime_error("cannot read " + path);
+        auto doc = serve::parse_json(text);
+        if (slice_units(doc, start, count)) {
+            text = doc.dump();
+            checked(ts_desc_from_json(text.data(), text.size(), &d));
+        } else
+            checked(ts_desc_from_file(path.c_str(), &d));
         desc.reset(d);
         rows.resize(ts_desc_n_layers(d));
         seed.sha256 = core::sha256_file_hex(path);
@@ -150,6 +223,16 @@ class GatedBank {
         if (view.n_parts != 1 || view.parts[0].bytes != bytes || bytes % sizeof(uint4))
             throw std::runtime_error("invalid DG unit");
     }
+    // The slot table, arena and unit range a staging launch reads.
+    struct Lease {
+        const void *table, *base;
+        uint64_t stride;
+        int gated;
+        unsigned first, units;
+        bool operator==(const Lease &) const = default;
+    };
+    Lease lease() const { return {view.slot_of, view.parts[0].base, view.parts[0].stride, g, first, units}; }
+    bool owns(unsigned id) const { return id - first < units; }
     void begin(unsigned layer, const Buffer<unsigned> &ids, std::span<const unsigned> global) {
         auto c = ctx.get();
         g = ts_dg_gated_index(c, layer);
@@ -159,15 +242,15 @@ class GatedBank {
         if (!global.empty()) {
             std::vector<unsigned> selected;
             for (auto id : global)
-                if (id - first < units)
+                if (owns(id))
                     selected.push_back(id - first);
-            if (selected.empty()) {
-                g = -1;
+            // No lease is taken. The staging launch returns before the table.
+            if (selected.empty())
                 return;
-            }
             local = std::make_unique<Buffer<unsigned>>(selected);
             routes = local.get();
         }
+        open = true;
         gate.join_rows();
         rows[layer] = 1;
         checked(ts_begin(c, rows.data(), int(rows.size())));
@@ -177,12 +260,11 @@ class GatedBank {
         checked(ts_dg_enqueue_wait(c, g, gate.stream));
         gate.join();
     }
-    void stage(const unsigned *id, Byte *dst) {
-        if (g >= 0)
-            stage_unit<<<512, 256>>>(view, g, id, first, units, reinterpret_cast<uint4 *>(dst));
+    void stage(const unsigned *id, Byte *dst, Queue queue) {
+        stage_unit<<<512, 256, 0, queue>>>(view, g, id, first, units, reinterpret_cast<uint4 *>(dst));
     }
     void end() {
-        if (g < 0)
+        if (!std::exchange(open, false))
             return;
         gate.join_rows();
         checked(ts_dg_enqueue_end(ctx.get(), gate.stream));
@@ -210,25 +292,101 @@ class GatedBank {
     }
 };
 
-struct GatedRow {
-    std::vector<std::unique_ptr<GatedBank>> &banks;
-    unsigned layer;
+// The banks one process holds and the staging unit their routes share. A site
+// whose banks cover fewer units than the layer is one rank of a split: it
+// launches only its own routes and needs a join for the remaining slots.
+struct GatedSite {
+    static constexpr unsigned max_banks = 2;
+    // Fills the slots of routes this site does not own, in route order.
+    using Join = std::function<void(std::span<const unsigned> ids, std::span<float> slots)>;
+    std::vector<std::unique_ptr<GatedBank>> banks;
     Buffer<Byte> scratch;
+    unsigned experts;
+    Join join;
+    uint64_t captured = 0, replayed = 0;
+    GatedSite(size_t unit_bytes, unsigned total) : scratch(unit_bytes), experts(total) {}
+    unsigned held() const {
+        unsigned n = 0;
+        for (auto &bank : banks)
+            n += bank->lease().units;
+        return n;
+    }
+#ifdef __HIPCC__
+    struct Segment {
+        ExpertCall call;
+        std::array<GatedBank::Lease, max_banks> leases;
+        const unsigned *id;
+        const Byte *unit;
+        bool operator==(const Segment &) const = default;
+    };
+    // One slot per route of a row. Launches of a layer are serialized on replay.
+    using Graphs = GraphCache<Segment, TS_DG_MAX_IDS>;
+    std::vector<std::unique_ptr<Graphs>> graphs;
+    std::unique_ptr<GateStream> replay;
+    // Replay the staging and both projections of a route as one captured
+    // segment. Only the slot table contents change between equal calls.
+    void capture(unsigned layers) {
+        if (banks.empty() || banks.size() > max_banks)
+            throw std::invalid_argument("hit graphs need one or two banks");
+        replay = std::make_unique<GateStream>();
+        for (unsigned l = 0; l < layers; ++l)
+            graphs.push_back(std::make_unique<Graphs>());
+    }
+#endif
+};
+
+struct GatedRow {
+    GatedSite &site;
+    unsigned layer;
     const unsigned *ids = nullptr;
+    std::vector<unsigned> global;
     void begin(const Buffer<unsigned> &routes) {
         ids = routes.p;
-        auto global = banks.size() > 1 ? routes.get() : std::vector<unsigned>{};
-        for (auto &bank : banks)
+        bool split = site.held() != site.experts;
+        if (split && !site.join)
+            throw std::logic_error("a rank-local expert site needs its peer");
+        global = site.banks.size() > 1 || split ? routes.get() : std::vector<unsigned>{};
+        for (auto &bank : site.banks)
             bank->begin(layer, routes, global);
     }
-    std::span<const Byte> device(unsigned i) {
-        for (auto &bank : banks)
-            bank->stage(ids + i, scratch.p);
-        return {scratch.p, scratch.n};
+    bool owned(unsigned i) const {
+        return global.empty() ||
+               std::any_of(site.banks.begin(), site.banks.end(), [&](auto &bank) { return bank->owns(global[i]); });
+    }
+    std::span<const Byte> device(unsigned i, Queue queue) {
+        for (auto &bank : site.banks)
+            bank->stage(ids + i, site.scratch.p, queue);
+        return {site.scratch.p, site.scratch.n};
+    }
+    template<class Submit> void launch(unsigned i, const ExpertCall &call, Submit submit) {
+#ifdef __HIPCC__
+        if (site.replay) {
+            GatedSite::Segment key{call, {}, ids + i, site.scratch.p};
+            for (size_t b = 0; b < site.banks.size(); ++b)
+                key.leases[b] = site.banks[b]->lease();
+            auto queue = site.replay->stream;
+            bool hit = site.graphs.at(layer)->launch(i, key, queue, [&] { submit(queue); });
+            ++(hit ? site.replayed : site.captured);
+            return;
+        }
+#endif
+        submit(Queue{});
     }
     void end() {
-        for (auto &bank : banks)
+#ifdef __HIPCC__
+        if (site.replay)
+            site.replay->join();
+#endif
+        for (auto &bank : site.banks)
             bank->end();
+    }
+    // The leases are released. Every local slot is complete on the device.
+    void join(Buffer<> &slots) {
+        if (!site.join)
+            return;
+        auto host = slots.get();
+        site.join(global, host);
+        slots.put(host);
     }
 };
 } // namespace strix::exec::gpu_rows

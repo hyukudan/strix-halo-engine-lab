@@ -1,7 +1,11 @@
-"""Exercise resident, host and disk routes with a sparse full-width expert bank."""
+"""Exercise resident, host and disk routes with a sparse full-width expert bank.
+
+--ep2 adds rank-local shards, --graphs checks replayed launches and --pair runs
+two rank processes joined over a loopback TCP link."""
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -50,4 +54,15 @@ with tempfile.TemporaryDirectory() as tmp:
                 local["sources"][0]["path"] = shard.as_posix()
                 local["layers"][0]["n_units"] = 256
                 Path(str(desc) + str(rank)).write_text(json.dumps(local))
-    subprocess.run([sys.argv[1], "tiers", desc], check=True)
+    if "--pair" in sys.argv:
+        # Rank 0 listens on a free loopback port and rank 1 connects to it.
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        specs = [f"tcp-listen:{port}", f"tcp-connect:127.0.0.1:{port}"]
+        ranks = [subprocess.Popen([sys.argv[1], "pair", desc, str(rank), specs[rank]]) for rank in range(2)]
+        codes = [rank.wait(timeout=600) for rank in ranks]
+        if any(codes):
+            raise SystemExit(f"EP2 ranks exited {codes}")
+    else:
+        subprocess.run([sys.argv[1], "graphs" if "--graphs" in sys.argv else "tiers", desc], check=True)

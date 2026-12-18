@@ -5,6 +5,11 @@
 #ifdef STRIX_ROW_TIERSTREAM
 #include "nemochonk/tiers.hpp"
 #endif
+#ifdef STRIX_ROW_EP2
+#include "strix/dist/open_transport.hpp"
+#include "strix/exec/ep_rows.hpp"
+#include "strix/pair/handshake_hip.hpp"
+#endif
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -29,10 +34,11 @@ Json load(const std::string &path) {
 struct Runner : Reference {
     std::string pattern;
 #ifdef STRIX_ROW_TIERSTREAM
-    std::vector<std::unique_ptr<gpu::GatedBank>> tiers;
+    std::unique_ptr<gpu::GatedSite> site;
 #else
     std::string dir;
 #endif
+    gpu::RouteWork work{contract.experts, contract.top_k, contract.latent, contract.hidden};
     attn::IndexerSharing ledger;
     std::map<unsigned, gpu::Recurrent<128, 64, 3, 4>> recurrent;
     std::map<unsigned, gpu::Cache> caches;
@@ -43,11 +49,14 @@ struct Runner : Reference {
             trace.write(reinterpret_cast<const char *>(row.data()), row.size_bytes());
     }
     unsigned capacity;
-    gpu::ProjectionStore projections;
+    gpu::ProjectionStore projections{0, 0};
     gpu::Layout layout = gpu::Layout::planar;
-    Runner(const std::string &root, unsigned cap, size_t device_bytes, size_t host_bytes)
-        : Reference(root + "/consolidated.safetensors.index.json"), capacity(cap),
-          projections(device_bytes, host_bytes) {
+    // Every matrix the projection cache can admit. Embedding rows are read singly.
+    size_t trunk() const {
+        return w.matrix_bytes([](const std::string &name) { return name != "tok_embeddings.weight"; });
+    }
+    Runner(const std::string &root, unsigned cap)
+        : Reference(root + "/consolidated.safetensors.index.json"), capacity(cap) {
         auto params = load(root + "/params.json");
         pattern = field(params, "hybrid_layer_pattern").as_string();
         if (pattern.size() != 92 || field(params, "dim").as_int() != D ||
@@ -71,7 +80,9 @@ struct Runner : Reference {
             throw std::runtime_error("TierStream slots");
         for (const auto &l : layers) {
             const auto &parts = field(l, "parts").as_array();
-            if (field(l, "index").as_int() != banks || field(l, "n_units").as_int() != units ||
+            // A rank takes its own descriptor or its slice of the complete one.
+            auto held = field(l, "n_units").as_int();
+            if (field(l, "index").as_int() != banks || (held != units && held != contract.experts) ||
                 field(l, "top_k").as_int() != 10 || parts.size() != 1)
                 throw std::runtime_error("TierStream layer");
             auto &part = parts[0];
@@ -90,8 +101,12 @@ struct Runner : Reference {
     unsigned banks = 0;
     void finish() {
 #ifdef STRIX_ROW_TIERSTREAM
-        for (auto &bank : tiers)
+        if (!site)
+            return;
+        for (auto &bank : site->banks)
             std::cerr << "TierStream expert D2H " << bank->finish() << " B\n";
+        if (site->captured)
+            std::cerr << "HIP hit graphs captured " << site->captured << " replayed " << site->replayed << "\n";
 #endif
     }
     Vec norm(const std::string &key, Row x, bool centered = false) const {
@@ -139,12 +154,12 @@ struct Runner : Reference {
         auto mix = [&](auto &&fetch) {
             return gpu::mixture(mat(p + "gate", routed, 512), w.dense(p + "router_biases", {512}, "F32"),
                                 contract.top_k, contract.scale, z, contract.hidden, contract.clamp, layout,
-                                std::move(fetch));
+                                std::move(fetch), &work);
         };
         Vec mixed;
 #ifdef STRIX_ROW_TIERSTREAM
-        if (!tiers.empty())
-            mixed = mix(gpu::GatedRow{tiers, slot, gpu::Buffer<gpu::Byte>(block_bytes / 512)});
+        if (site)
+            mixed = mix(gpu::GatedRow{*site, slot});
 #else
         if (!dir.empty()) {
             if (slot >= banks)
@@ -266,6 +281,44 @@ struct Runner : Reference {
         return best;
     }
 };
+#ifdef STRIX_ROW_EP2
+// A bare HOST:PORT is the TCP pair: rank 0 listens on PORT, rank 1 connects.
+std::string pair_spec(const std::string &peer, unsigned rank) {
+    try {
+        (void)dist::parse_transport(peer, dist::pair_transport);
+        return peer;
+    } catch (const std::invalid_argument &) {
+    }
+    auto colon = peer.rfind(':');
+    if (colon == std::string::npos || colon + 1 == peer.size())
+        throw std::invalid_argument("--ep2-peer takes HOST:PORT or a pair transport");
+    return rank ? "tcp-connect:" + peer : "tcp-listen:" + peer.substr(colon + 1);
+}
+// Both ranks replay the same rows, so they must hold the same build, model,
+// expert layout and request before the first routed row.
+void agree(dist::Transport &link, unsigned rank, const Runner &model, const std::string &root,
+           std::span<const unsigned> ids, std::array<std::uint64_t, 4> request) {
+    try {
+        auto hello = pair::native_hello(0x3243454eU, rank); // "NEC2"
+        auto digest = core::sha256_file_hex(root + "/consolidated.safetensors.index.json");
+        for (size_t i = 0; i < hello.model_sha256.size(); ++i)
+            hello.model_sha256[i] = std::uint8_t(std::stoul(digest.substr(2 * i, 2), nullptr, 16));
+        hello.context = model.capacity;
+        hello.slots = hello.max_rows = 1;
+        hello.contract = {dist::frame_checksum({reinterpret_cast<const std::uint8_t *>(ids.data()), ids.size_bytes()}),
+                          ids.size(), request[0], request[1], request[2], request[3], model.banks,
+                          std::uint64_t(model.layout), contract.experts, contract.top_k};
+        constexpr std::array<std::string_view, 10> fields{
+            "prompt IDs",     "prompt length",  "token count",  "draft depth",   "probe mode",
+            "context reserve", "expert layers", "expert layout", "expert count", "routes per row"};
+        (void)pair::exchange_hello(
+            hello, [&](auto out, auto in) { link.exchange(out, in); }, fields);
+    } catch (const std::exception &e) {
+        link.abort_pair({rank, pair::FailureReason::protocol}, e.what());
+        throw;
+    }
+}
+#endif
 } // namespace strix::nemochonk
 int main(int argc, char **argv) try {
     using namespace strix;
@@ -273,6 +326,10 @@ int main(int argc, char **argv) try {
 #ifdef STRIX_ROW_TIERSTREAM
     gpu::TierOptions options;
 #endif
+    [[maybe_unused]] bool hit_graphs = false;
+    int pair_rank = -1;
+    std::string pair_peer;
+    [[maybe_unused]] unsigned pair_wait = 180;
     std::string root, experts, prompt, probe;
     bool mtp_probe = false, chat = false, probability = false;
     unsigned count = 1, depth = 3;
@@ -299,6 +356,12 @@ int main(int argc, char **argv) try {
             depth = 0;
             continue;
         }
+#if defined(STRIX_ROW_TIERSTREAM) && defined(__HIPCC__)
+        if (arg == "--hip-hit-graphs") {
+            hit_graphs = true;
+            continue;
+        }
+#endif
         if (++i == argc)
             throw std::runtime_error("missing value");
         std::string value = argv[i];
@@ -315,6 +378,21 @@ int main(int argc, char **argv) try {
             options.seed = value;
         else if (arg == "--residency-save")
             options.save = value;
+#endif
+#ifdef STRIX_ROW_EP2
+        else if (arg == "--ep2-rank") {
+            if (value != "0" && value != "1")
+                throw std::invalid_argument("--ep2-rank is 0 or 1");
+            pair_rank = value[0] - '0';
+        } else if (arg == "--ep2-peer")
+            pair_peer = value;
+        else if (arg == "--ep2-timeout") {
+            size_t used = 0;
+            auto n = std::stoull(value, &used);
+            if (!n || n > 86400 || used != value.size())
+                throw std::invalid_argument("invalid --ep2-timeout seconds");
+            pair_wait = unsigned(n);
+        }
 #endif
         else if (arg == "--trace")
             trace_path = value;
@@ -355,9 +433,13 @@ int main(int argc, char **argv) try {
     auto descriptor = [](std::string path) {
         return std::filesystem::is_directory(path) ? path + "/desc.json" : path;
     };
+    const bool paired = pair_rank >= 0;
+    if (paired != !pair_peer.empty())
+        throw std::invalid_argument("--ep2-rank and --ep2-peer go together");
+    Runner model(root, cap);
 #ifdef STRIX_ROW_TIERSTREAM
     if (experts.empty() && (!options.seed.empty() || !options.save.empty() || !options.dirs.empty() ||
-                            options.pinned != TS_BUDGET_AUTO))
+                            options.pinned != TS_BUDGET_AUTO || hit_graphs || paired))
         throw std::invalid_argument("TierStream options require --experts-dir");
     std::vector<std::string> paths;
     gpu::TierSplit split{};
@@ -365,30 +447,72 @@ int main(int argc, char **argv) try {
 #ifdef __HIPCC__
         // Two rank-local descriptors can share one UMA device for EP2 validation.
         if (auto separator = experts.find(';'); separator != std::string::npos) {
+            if (paired)
+                throw std::invalid_argument("--ep2-rank takes this rank's descriptor only");
             paths.push_back(descriptor(experts.substr(0, separator)));
             experts.erase(0, separator + 1);
         }
 #endif
         paths.push_back(descriptor(experts));
-        split = gpu::split_tiers(size_t(vram * gib), size_t(ram * gib), state, 2 * gib,
-                                 36 * gib, unsigned(paths.size()), options);
+        // The projection cache is sized from the checkpoint. A trunk smaller
+        // than its share leaves the difference to the expert arena.
+        split = gpu::split_tiers(size_t(vram * gib), size_t(ram * gib), state, 2 * gib, model.trunk(),
+                                 unsigned(paths.size()), options);
         device = split.projection_cache;
         host = 0;
     }
 #endif
-    Runner model(root, cap, device, host);
+    model.projections = gpu::ProjectionStore(device, host);
     model.first_selection = probability;
 #ifdef STRIX_ROW_TIERSTREAM
-    for (unsigned rank = 0; rank < paths.size(); ++rank) {
+    // A paired process holds one rank of two. Otherwise every descriptor is local.
+    const unsigned world = paired ? 2 : unsigned(paths.size());
+    if (!paths.empty())
+        model.site = std::make_unique<gpu::GatedSite>(block_bytes / 512, contract.experts);
+    for (unsigned i = 0; i < paths.size(); ++i) {
         auto layout = model.layout;
         auto layers = model.banks;
-        model.validate(paths[rank], 512 / unsigned(paths.size()));
-        if (rank && (layout != model.layout || layers != model.banks))
+        model.validate(paths[i], contract.experts / world);
+        if (i && (layout != model.layout || layers != model.banks))
             throw std::runtime_error("inconsistent EP2 descriptors");
-        model.tiers.push_back(open_bank(paths[rank], options, model.banks, split.device_per_rank,
-                                        split.host_per_rank, rank, unsigned(paths.size())));
+        model.site->banks.push_back(open_bank(paths[i], options, model.banks, split.device_per_rank,
+                                              split.host_per_rank, paired ? unsigned(pair_rank) : i, world,
+                                              unsigned(paths.size())));
     }
+#ifdef __HIPCC__
+    if (hit_graphs)
+        model.site->capture(model.banks);
+#endif
+#ifdef STRIX_ROW_EP2
+    // Opened after the load: the peer may load slower and the opener waits.
+    dist::OpenedTransport opened;
+    std::unique_ptr<exec::ep_rows::SlotLink> link;
+    if (paired) {
+        dist::PairOptions wait;
+        wait.timeout = std::chrono::seconds(pair_wait);
+        wait.print_receipt = true;
+        opened = dist::open_pair(pair_spec(pair_peer, unsigned(pair_rank)), std::uint32_t(pair_rank), wait);
+        agree(*opened.host, unsigned(pair_rank), model, root, ids,
+              {count, depth, probe.empty() ? 0U : mtp_probe ? 2U : 1U, cap});
+        link = std::make_unique<exec::ep_rows::SlotLink>(*opened.host, unsigned(pair_rank), contract.experts,
+                                                         contract.top_k, contract.latent);
+        model.site->join = [&](std::span<const unsigned> routed, std::span<float> slots) {
+            link->join(routed, slots);
+        };
+        std::cerr << "EP2 rank " << pair_rank << " of 2 over " << opened.host->name() << ", experts "
+                  << link->slice().first << ".." << link->slice().first + link->slice().count - 1 << "\n";
+    }
+    const dist::PairAbortOnUnwind abort_on_failure(opened.host.get(), std::uint32_t(paired ? pair_rank : 0));
+    auto finish = [&] {
+        model.finish();
+        if (link)
+            std::cerr << "EP2 slot rounds " << link->rounds() << " wire " << link->bytes() << " B\n";
+    };
 #else
+    auto finish = [&] { model.finish(); };
+#endif
+#else
+    auto finish = [&] { model.finish(); };
     if (!experts.empty()) {
         auto path = descriptor(experts);
         model.validate(path, 512);
@@ -412,7 +536,7 @@ int main(int argc, char **argv) try {
                 f.write(reinterpret_cast<const char *>(h.data()), h.size() * sizeof(float));
                 f.write(reinterpret_cast<const char *>(&token), sizeof(token));
             }
-            model.finish();
+            finish();
             return 0;
         }
         for (auto id : {1U, 35909U}) {
@@ -422,7 +546,7 @@ int main(int argc, char **argv) try {
             model.block(5, 0, lanes);
             f.write((char *)lanes.data(), lanes.size() * 4);
         }
-        model.finish();
+        finish();
         return 0;
     }
     if (!trace_path.empty()) {
@@ -438,7 +562,7 @@ int main(int argc, char **argv) try {
         h, count, tok.special("</s>"), depth, [&](unsigned id) { return model.target(id); },
         [&](const Vec &x, unsigned id) { return model.draft(x, id); }, [&](Row x) { return model.select(x); },
         cursor);
-    model.finish();
+    finish();
     for (auto id : output)
         std::cerr << id << " ";
     std::cerr << "\n";

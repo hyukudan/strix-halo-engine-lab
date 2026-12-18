@@ -7,6 +7,10 @@
 #ifdef STRIX_ROW_TIERSTREAM
 #include "nemochonk/tiers.hpp"
 #endif
+#ifdef STRIX_ROW_EP2
+#include "strix/dist/open_transport.hpp"
+#include "strix/exec/ep_rows.hpp"
+#endif
 using namespace strix;
 using namespace strix::exec::gpu_rows;
 Vec sample(unsigned n) {
@@ -177,45 +181,54 @@ void mtp_test() {
         throw std::runtime_error("stop");
 }
 #ifdef STRIX_ROW_TIERSTREAM
-void tier_test(const std::string &path) {
-    namespace nc = strix::nemochonk;
-    constexpr size_t bytes = nc::recipe::unit_bytes;
-    constexpr auto gib = nc::recipe::GiB;
-    Vec logits(512), bias(512), z = sample(1536);
-    for (unsigned j = 0; j < 10; ++j)
-        logits[511 - 55 * j] = 2.f + j / 8.f;
-    std::ifstream file(path + ".bin", std::ios::binary);
-    file.exceptions(std::ios::failbit | std::ios::badbit);
-    std::vector<Byte> data(bytes);
-    auto fetch = [&](unsigned id) -> std::span<const Byte> {
-        file.seekg(id * bytes);
-        file.read(reinterpret_cast<char *>(data.data()), bytes);
+namespace nc = strix::nemochonk;
+constexpr size_t unit = nc::recipe::unit_bytes;
+constexpr auto gib = nc::recipe::GiB;
+// One routed row over the sparse bank. The ten positive logits outrank all
+// other experts and are strictly increasing in j.
+struct TierRow {
+    Vec logits = Vec(512), bias = Vec(512), z = sample(1536), ref;
+    std::ifstream file;
+    std::vector<Byte> data = std::vector<Byte>(unit);
+    explicit TierRow(const std::string &path) : file(path + ".bin", std::ios::binary) {
+        for (unsigned j = 0; j < 10; ++j)
+            logits[511 - 55 * j] = 2.f + float(j) / 8.f;
+        file.exceptions(std::ios::failbit | std::ios::badbit);
+        ref = mix([&](unsigned id) { return fetch(id); });
+        if (std::none_of(ref.begin(), ref.end(), [](float x) { return x != 0; }))
+            throw std::runtime_error("empty reference");
+    }
+    std::span<const Byte> fetch(unsigned id) {
+        file.seekg(std::streamoff(id * unit));
+        file.read(reinterpret_cast<char *>(data.data()), unit);
         return data;
-    };
-    auto ref = mixture(logits, bias, 10, 3.16f, z, 7168, 16, Layout::planar, fetch);
-    // Independent Phase 3 CPU matrix decoder. The ten positive logits
-    // outrank all other experts and are strictly increasing in j.
-    Vec cpu(z.size());
+    }
+    template <class Fetch> Vec mix(Fetch &&fetch, RouteWork *keep = nullptr) {
+        return mixture(logits, bias, 10, 3.16f, z, 7168, 16, Layout::planar, std::forward<Fetch>(fetch), keep);
+    }
+};
+void tier_test(const std::string &path) {
+    TierRow row(path);
+    // Independent Phase 3 CPU matrix decoder.
+    Vec cpu(row.z.size());
     double sum = 0;
     for (unsigned j = 0; j < 10; ++j)
-        sum += 1 / (1 + std::exp(-double(logits[511 - 55 * j])));
+        sum += 1 / (1 + std::exp(-double(row.logits[511 - 55 * j])));
     for (int j = 9; j >= 0; --j) {
         auto id = 511 - 55 * j;
-        auto expert = moe::latent::planar_experts({5632, 1536, 7168, 1, 1, 3.16f, 1e-5f, 16}, fetch(id))[0];
-        auto h = expert.w1.apply(z, 7168);
+        auto expert = moe::latent::planar_experts({5632, 1536, 7168, 1, 1, 3.16f, 1e-5f, 16}, row.fetch(id))[0];
+        auto h = expert.w1.apply(row.z, 7168);
         for (auto &v : h) {
             v = 16 * std::tanh(std::max(v, 0.f) / 16);
             v *= v;
         }
         auto y = expert.w2.apply(h, 1536);
         for (unsigned i = 0; i < cpu.size(); ++i)
-            cpu[i] += float(3.16 / sum / (1 + std::exp(-double(logits[id]))) * y[i]);
+            cpu[i] += float(3.16 / sum / (1 + std::exp(-double(row.logits[id]))) * y[i]);
     }
-    if (std::none_of(ref.begin(), ref.end(), [](float x) { return x != 0; }))
-        throw std::runtime_error("empty reference");
     float error = 0;
     for (unsigned i = 0; i < cpu.size(); ++i)
-        error = std::max(error, std::abs(cpu[i] - ref[i]));
+        error = std::max(error, std::abs(cpu[i] - row.ref[i]));
     std::cout << "CPU max absolute error " << error << "\n";
     if (!(error < 1e-6f))
         throw std::runtime_error("CPU oracle mismatch");
@@ -223,37 +236,215 @@ void tier_test(const std::string &path) {
     opts.pinned = 2 * gib;
     opts.save = path + ".seed";
     for (int pass = 0; pass < 2; ++pass) {
-        std::vector<std::unique_ptr<GatedBank>> banks;
-        banks.push_back(nc::open_bank(path, opts, 1, 3 * gib, 3 * gib));
-        auto actual = mixture(logits, bias, 10, 3.16f, z, 7168, 16, Layout::planar,
-                              GatedRow{banks, 0, Buffer<Byte>(bytes)});
-        if (actual != ref || banks.front()->finish() != 0)
+        GatedSite site(unit, 512);
+        site.banks.push_back(nc::open_bank(path, opts, 1, 3 * gib, 3 * gib));
+        if (row.mix(GatedRow{site, 0}) != row.ref || site.banks.front()->finish() != 0)
             throw std::runtime_error("DG parity or expert D2H");
         opts.seed = opts.save;
     }
 #ifdef __HIPCC__
-    std::vector<std::unique_ptr<GatedBank>> pair;
-    for (unsigned rank = 0; rank < 2; ++rank)
-        pair.push_back(nc::open_bank(path + std::to_string(rank), {}, 1, 3 * gib, 3 * gib, rank, 2));
-    auto combined = mixture(logits, bias, 10, 3.16f, z, 7168, 16, Layout::planar,
-                            GatedRow{pair, 0, Buffer<Byte>(bytes)});
-    if (combined != ref || pair[0]->finish() || pair[1]->finish())
-        throw std::runtime_error("EP2 parity or expert D2H");
+    // Rank-local descriptors, then each rank's slice of the complete one.
+    for (bool sliced : {false, true}) {
+        GatedSite pair(unit, 512);
+        for (unsigned rank = 0; rank < 2; ++rank)
+            pair.banks.push_back(
+                nc::open_bank(sliced ? path : path + std::to_string(rank), {}, 1, 2 * gib, 2 * gib, rank, 2, 2));
+        if (row.mix(GatedRow{pair, 0}) != row.ref || pair.banks[0]->finish() || pair.banks[1]->finish())
+            throw std::runtime_error("EP2 parity or expert D2H");
+    }
     std::cout << "EP2 local ranks match\n";
 #endif
     std::cout << "512 experts, cold and seeded parity, expert D2H 0 B\n";
 }
+#ifdef __HIPCC__
+// Captured segments against direct launches. The first row captures one
+// segment per route. Equal calls at stable addresses then replay them.
+void graph_test(const std::string &path) {
+    TierRow row(path);
+    for (unsigned world : {1U, 2U}) {
+        GatedSite site(unit, 512);
+        const auto share = (world == 1 ? 5 : 3) * gib / 2;
+        for (unsigned rank = 0; rank < world; ++rank)
+            site.banks.push_back(nc::open_bank(path, {}, 1, share, share, rank, world, world));
+        RouteWork work(512, 10, row.z.size(), 7168);
+        if (row.mix(GatedRow{site, 0}, &work) != row.ref)
+            throw std::runtime_error("direct launch parity");
+        site.capture(1);
+        for (int pass = 0; pass < 4; ++pass)
+            if (row.mix(GatedRow{site, 0}, &work) != row.ref)
+                throw std::runtime_error("hit graph parity");
+        // A workspace at other addresses is a different launch and captures again.
+        if (row.mix(GatedRow{site, 0}) != row.ref)
+            throw std::runtime_error("hit graph recapture parity");
+        if (site.captured != 20 || site.replayed != 30)
+            throw std::runtime_error("hit graph counts");
+        for (auto &bank : site.banks)
+            if (bank->finish())
+                throw std::runtime_error("expert D2H");
+    }
+    std::cout << "hit graphs match direct launches bitwise, captured 20 replayed 30 per site\n";
+}
+#endif
+#ifdef STRIX_ROW_EP2
+// One rank of two processes on a host link. Each holds its slice of the bank
+// and must reproduce the bits of a process that holds every expert.
+void pair_test(const std::string &path, unsigned rank, const std::string &spec) {
+    TierRow row(path);
+    GatedSite site(unit, 512);
+    site.banks.push_back(nc::open_bank(path, {}, 1, 5 * gib / 2, 5 * gib / 2, rank, 2));
+    dist::PairOptions wait;
+    wait.timeout = std::chrono::seconds(60);
+    auto opened = dist::open_pair(spec, rank, wait);
+    exec::ep_rows::SlotLink link(*opened.host, rank, 512, 10, row.z.size());
+    site.join = [&](std::span<const unsigned> ids, std::span<float> slots) { link.join(ids, slots); };
+    RouteWork work(512, 10, row.z.size(), 7168);
+    constexpr unsigned rows = 6;
+    for (unsigned i = 0; i < rows; ++i) {
+#ifdef __HIPCC__
+        if (i == rows / 2)
+            site.capture(1);
+#endif
+        if (row.mix(GatedRow{site, 0}, &work) != row.ref)
+            throw std::runtime_error("EP2 link parity");
+    }
+    const auto frame = sizeof(exec::ep_rows::SlotHeader) + 10 * row.z.size() * sizeof(float);
+    if (site.banks[0]->finish() || link.bytes() != 2 * rows * frame)
+        throw std::runtime_error("EP2 link traffic or expert D2H");
+    std::cout << "EP2 rank " << rank << " over " << opened.host->name() << ": " << rows
+              << " rows bitwise equal to one node, wire " << link.bytes() << " B, graph replays " << site.replayed
+              << "\n";
+}
+#endif
+// Host planning only. Every byte the trunk and the fixed state do not need
+// must reach resident expert slots, and the plan must stay inside the pool.
+void uma_test() {
+    serve::Json::Array sources, layers;
+    for (unsigned l = 0; l < nc::recipe::layers; ++l) {
+        auto source = serve::Json::object(), part = serve::Json::object(), layer = serve::Json::object();
+        source.set("path", "moe-" + std::to_string(l) + ".bin");
+        source.set("align", 4096);
+        part.set("name", "expert");
+        part.set("source", int(l));
+        part.set("format", "x-nemochonk-mxfp4-e8m0");
+        part.set("offset", 0);
+        part.set("stride", std::int64_t(unit));
+        part.set("bytes", std::int64_t(unit));
+        layer.set("index", int(l));
+        layer.set("kind", "moe");
+        layer.set("n_units", int(nc::recipe::experts));
+        layer.set("top_k", int(nc::recipe::top_k));
+        layer.set("parts", serve::Json::Array{part});
+        sources.push_back(source);
+        layers.push_back(layer);
+    }
+    auto complete = serve::Json::object();
+    complete.set("schema", "strix-stream/desc-v1");
+    complete.set("engine", "nemochonk");
+    complete.set("unit_align", 256);
+    complete.set("sources", sources);
+    complete.set("layers", layers);
+    const auto every = complete.dump();
+    const uint64_t state = gib + (64ULL << 20);
+    // Residents over the ranks one node holds, for its free memory and trunk.
+    auto residents = [&](uint64_t free, uint64_t trunk, unsigned world, unsigned ranks) {
+        auto split = split_memory({free, free, state, 2 * gib, trunk, ranks, true});
+        uint64_t total = 0;
+        for (unsigned rank = 0; rank < ranks; ++rank) {
+            auto doc = serve::parse_json(every);
+            const unsigned held = nc::recipe::experts / world;
+            if (slice_units(doc, rank * held, held) != (world > 1))
+                throw std::runtime_error("descriptor slice");
+            auto text = doc.dump();
+            ts_desc *d = nullptr;
+            checked(ts_desc_from_json(text.data(), text.size(), &d));
+            std::unique_ptr<ts_desc, decltype(&ts_desc_free)> desc(d, ts_desc_free);
+            tierstream::ResidencySeed seed;
+            seed.units.assign(nc::recipe::layers, held);
+            ts_budget budget{};
+            ts_options options{};
+            ts_plan *p = nullptr;
+            checked(nc::plan_bank(d, seed, {}, nc::recipe::layers, split.device_per_rank, split.host_per_rank, rank,
+                                  world, ranks, budget, options, &p));
+            std::unique_ptr<ts_plan, decltype(&ts_plan_free)> plan(p, ts_plan_free);
+            ts_plan_totals totals{};
+            ts_plan_get_totals(p, &totals);
+            const uint64_t keys = uint64_t(nc::recipe::layers) * held;
+            if (totals.n_pinned || totals.n_resident + totals.n_disk != keys)
+                throw std::runtime_error("UMA tiers");
+            // The arena and its margin fit the share. Residents and the spare
+            // slots of the layers and the route ring then fill it up to the
+            // reset slot, the staging buffers and one slot of rounding.
+            const auto planned = totals.peak_device_bytes + totals.margin_bytes;
+            const auto margin = 2 * gib / ranks;
+            const uint64_t spares = 2 * nc::recipe::layers + 2 * nc::recipe::top_k + 1;
+            if (planned > split.device_per_rank || totals.margin_bytes > margin ||
+                totals.margin_bytes < margin - 2 * unit)
+                throw std::runtime_error("UMA plan exceeds its share");
+            if (totals.n_resident + 1 < keys &&
+                split.device_per_rank - margin - (totals.n_resident + spares) * unit >= 3 * unit)
+                throw std::runtime_error("UMA plan leaves resident slots unused");
+            total += totals.n_resident;
+        }
+        // The shares, the cache and the fixed state never exceed free memory.
+        if (split.projection_cache + uint64_t(ranks) * split.device_per_rank + state + 2 * gib > free)
+            throw std::runtime_error("UMA split exceeds the node");
+        return total;
+    };
+    // A 128 GB node reports about 124 GiB. Leave what a loaded desktop keeps.
+    const uint64_t node = 120 * gib, step = 8 * gib;
+    uint64_t larger = 0;
+    for (uint64_t trunk : {44 * gib, 36 * gib, 28 * gib}) {
+        const auto one = residents(node, trunk, 1, 1), local = residents(node, trunk, 2, 2),
+                   paired = residents(node, trunk, 2, 1);
+        std::cout << "trunk " << trunk / gib << " GiB: residents one node " << one << ", two local ranks " << local
+                  << ", one paired rank " << paired << " of " << nc::recipe::keys / 2 << "\n";
+        // A smaller trunk yields its unused cache bytes to resident slots.
+        if (larger && one < larger + step / unit - 1)
+            throw std::runtime_error("UMA trunk slack is not planned");
+        // Two local ranks pay the spare slots twice and one margin together.
+        if (one >= nc::recipe::keys || local > one || one - local > 2 * 96 || paired > nc::recipe::keys / 2 ||
+            paired + 96 < one)
+            throw std::runtime_error("UMA resident counts");
+        larger = one;
+    }
+    // The pool is the smaller of device and host, and state is charged once.
+    auto split = split_memory({100 * gib, 90 * gib, 2 * gib, 2 * gib, 30 * gib, 2, true});
+    if (split.projection_cache != 30 * gib || split.device_per_rank != (86 * gib - 30 * gib) / 2 ||
+        split.host_per_rank != 44 * gib)
+        throw std::runtime_error("UMA split");
+    for (auto bad :
+         {TierMemory{gib, 8 * gib, gib, gib, gib, 1, true}, TierMemory{8 * gib, 3 * gib, gib, 2 * gib, gib, 1, true}}) {
+        bool refused = false;
+        try {
+            (void)split_memory(bad);
+        } catch (const std::invalid_argument &) {
+            refused = true;
+        }
+        if (!refused)
+            throw std::runtime_error("UMA split admitted no pool");
+    }
+    std::cout << "UMA planner fills every share\n";
+}
 #endif
 int main(int argc, char **argv) {
 #ifdef STRIX_ROW_TIERSTREAM
-    if (argc == 3 && std::string(argv[1]) == "tiers") {
-        try {
-            tier_test(argv[2]);
-            return 0;
-        } catch (const std::exception &e) {
-            std::cerr << e.what() << "\n";
-            return 1;
-        }
+    try {
+        std::string test = argc > 1 ? argv[1] : "";
+        if (argc == 3 && test == "tiers")
+            return tier_test(argv[2]), 0;
+#ifdef __HIPCC__
+        if (argc == 3 && test == "graphs")
+            return graph_test(argv[2]), 0;
+#endif
+#ifdef STRIX_ROW_EP2
+        if (argc == 5 && test == "pair")
+            return pair_test(argv[2], argv[3][0] == '1', argv[4]), 0;
+#endif
+        if (argc == 2 && test == "uma")
+            return uma_test(), 0;
+    } catch (const std::exception &e) {
+        std::cerr << e.what() << "\n";
+        return 1;
     }
 #endif
     if (argc != 2)

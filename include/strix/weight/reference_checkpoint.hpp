@@ -25,6 +25,15 @@ class ReferenceCheckpoint {
             throw std::runtime_error("invalid tensor " + key);
         return *t;
     }
+    // Stored bytes of every rank-2 tensor of one wire type whose name passes
+    // the filter: the most a matrix cache of this checkpoint can hold.
+    template <class Keep> std::uint64_t matrix_bytes(Keep keep, std::string_view type = "BF16") const {
+        std::uint64_t total = 0;
+        for (auto &t : checkpoint.tensors())
+            if (t.extents.size() == 2 && t.wire_dtype == type && keep(t.name))
+                total += t.payload.range.bytes;
+        return total;
+    }
     std::vector<float> dense(const std::string &key, const Shape &dims,
                              std::string_view type = "BF16") const {
         auto &t = require(key, dims, type);

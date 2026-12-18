@@ -28,6 +28,7 @@ using Vec = std::vector<float>;
 using Row = std::span<const float>;
 using Byte = std::uint8_t;
 namespace sf = weight::scalar_float;
+using Queue = STRIX_ROWS_API(Stream_t);
 inline void check(STRIX_ROWS_API(Error_t) status) {
     if (status != STRIX_ROWS_API(Success))
         throw std::runtime_error(STRIX_ROWS_API(GetErrorString)(status));
@@ -430,39 +431,60 @@ inline Vec project(Row matrix, Row x, unsigned rows, float clamp = -1) {
     matvec<Layout::dense><<<rows, 256>>>(a.p, b.p, y.p, x.size(), rows, clamp);
     return y.get();
 }
-template <Layout L>
-void device_expert(std::span<const Byte> bytes, Row x, unsigned hidden, float clamp, Buffer<> &out) {
+// Complete by-value arguments of one expert launch. A caller that keeps the
+// operands at stable addresses can replay a captured launch for an equal call.
+struct ExpertCall {
+    const float *input;
+    float *act, *out;
+    unsigned width, hidden;
+    float clamp;
+    Layout layout;
+    bool operator==(const ExpertCall &) const = default;
+};
+template <Layout L> void device_expert(std::span<const Byte> bytes, const ExpertCall &call, Queue queue) {
     static_assert(L == Layout::planar || L == Layout::b17);
-    if (!hidden || x.empty() || x.size() % 32 || hidden % 32 || bytes.size() != x.size() / 32 * hidden * 34)
+    if (!call.hidden || !call.width || call.width % 32 || call.hidden % 32 ||
+        bytes.size() != size_t(call.width) / 32 * call.hidden * 34)
         throw std::invalid_argument("expert shape");
     auto weights = bytes.data();
-    if (out.n != x.size())
-        throw std::invalid_argument("expert output");
-    Buffer<> input(x), act(hidden);
 #ifndef __HIPCC__
     if constexpr (L == Layout::planar) {
-        if (hidden % 64 == 0 && x.size() % 64 == 0) {
+        if (call.hidden % 64 == 0 && call.width % 64 == 0) {
             cuda::core::Mxfp4Routes route{};
             route.arena = weights;
-            route.input = input.p;
-            route.act = act.p;
-            route.raw = out.p;
-            route.hidden = x.size();
-            route.inter = hidden;
-            route.limit = clamp;
-            check(cuda::core::enqueue_mxfp4_squared_row(route, nullptr));
+            route.input = call.input;
+            route.act = call.act;
+            route.raw = call.out;
+            route.hidden = call.width;
+            route.inter = call.hidden;
+            route.limit = call.clamp;
+            check(cuda::core::enqueue_mxfp4_squared_row(route, queue));
             return;
         }
     }
 #endif
-    matvec<L><<<hidden, 256>>>(weights, input.p, act.p, x.size(), hidden, clamp);
-    matvec<L><<<x.size(), 256>>>(weights + bytes.size() / 2, act.p, out.p, hidden, x.size(), -1);
+    matvec<L><<<call.hidden, 256, 0, queue>>>(weights, call.input, call.act, call.width, call.hidden, call.clamp);
+    matvec<L><<<call.width, 256, 0, queue>>>(weights + bytes.size() / 2, call.act, call.out, call.hidden,
+                                             call.width, -1);
 }
-template <Layout L>
-void expert(std::span<const Byte> bytes, Row x, unsigned hidden, float clamp, Buffer<> &out) {
-    Buffer<Byte> device(bytes);
-    device_expert<L>({device.p, device.n}, x, hidden, clamp, out);
+inline void device_expert(std::span<const Byte> bytes, const ExpertCall &call, Queue queue = {}) {
+    if (call.layout == Layout::planar)
+        device_expert<Layout::planar>(bytes, call, queue);
+    else if (call.layout == Layout::b17)
+        device_expert<Layout::b17>(bytes, call, queue);
+    else
+        throw std::invalid_argument("expert layout");
 }
+// One routed row at stable device addresses: the routing operands, the shared
+// input and activation, one output slot per route and the mixed result.
+struct RouteWork {
+    unsigned top;
+    Buffer<> logits, bias, weights, input, act, slots, result;
+    Buffer<unsigned> ids;
+    RouteWork(size_t experts, unsigned k, size_t width, unsigned hidden)
+        : top(k), logits(experts), bias(experts), weights(k), input(width), act(hidden),
+          slots(size_t(k) * width), result(width), ids(k) {}
+};
 static __global__ void accumulate(float *result, const float *y, unsigned n, float scale,
                                   const float *weights, unsigned i) {
     unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
@@ -489,42 +511,55 @@ static __global__ void route(float *logits, const float *bias, unsigned n, unsig
     for (unsigned j = 0; j < k; j++)
         weights[j] /= sum;
 }
+// Every route writes its own slot and the weighted sum then runs in route
+// order, so a slot produced elsewhere (a replayed launch, another rank) joins
+// the same reduction as a local one. A gated fetch owns the launch of the
+// routes it holds: begin(ids), owned(i), launch(i, call, submit), end() and
+// join(slots).
 template <class Fetch>
 Vec mixture(Row logits, Row bias, unsigned k, float scale, Row z, unsigned hidden, float clamp, Layout layout,
-            Fetch &&fetch) {
-    if (!k || k > logits.size() || bias.size() != logits.size() ||
+            Fetch &&fetch, RouteWork *keep = nullptr) {
+    if (!k || k > logits.size() || bias.size() != logits.size() || z.empty() || z.size() > UINT32_MAX ||
         (layout != Layout::planar && layout != Layout::b17))
         throw std::invalid_argument("routing");
-    Buffer<> l(logits), b(bias), w(k);
-    Buffer<unsigned> ids(k);
-    route<<<1, 1>>>(l.p, b.p, logits.size(), k, ids.p, w.p);
-    std::vector<unsigned> order;
-    constexpr bool gated = requires { fetch.begin(ids); };
-    if constexpr (gated)
-        fetch.begin(ids);
-    else
-        order = ids.get();
-    Buffer<> result(z.size()), y(z.size());
-    result.zero();
-    for (unsigned i = 0; i < k; i++) {
-        if constexpr (gated) {
-            auto bytes = fetch.device(i);
-            if (layout == Layout::planar)
-                device_expert<Layout::planar>(bytes, z, hidden, clamp, y);
-            else
-                device_expert<Layout::b17>(bytes, z, hidden, clamp, y);
-        } else {
-            auto bytes = fetch(order[i]);
-            if (layout == Layout::planar)
-                expert<Layout::planar>(bytes, z, hidden, clamp, y);
-            else
-                expert<Layout::b17>(bytes, z, hidden, clamp, y);
-        }
-        accumulate<<<(z.size() + 255) / 256, 256>>>(result.p, y.p, z.size(), scale, w.p, i);
+    std::unique_ptr<RouteWork> local;
+    if (!keep) {
+        local = std::make_unique<RouteWork>(logits.size(), k, z.size(), hidden);
+        keep = local.get();
     }
+    auto &w = *keep;
+    const unsigned n = unsigned(z.size());
+    if (w.top != k || w.logits.n != logits.size() || w.input.n != n || w.act.n != hidden)
+        throw std::invalid_argument("route workspace");
+    w.logits.put(logits);
+    w.bias.put(bias);
+    w.input.put(z);
+    route<<<1, 1>>>(w.logits.p, w.bias.p, logits.size(), k, w.ids.p, w.weights.p);
+    std::vector<unsigned> order;
+    constexpr bool gated = requires { fetch.begin(w.ids); };
     if constexpr (gated)
+        fetch.begin(w.ids);
+    else
+        order = w.ids.get();
+    for (unsigned i = 0; i < k; i++) {
+        ExpertCall call{w.input.p, w.act.p, w.slots.p + size_t(i) * n, n, hidden, clamp, layout};
+        if constexpr (gated) {
+            if (fetch.owned(i))
+                fetch.launch(i, call, [&](Queue queue) { device_expert(fetch.device(i, queue), call, queue); });
+        } else {
+            std::span<const Byte> bytes = fetch(order[i]);
+            Buffer<Byte> device(bytes);
+            device_expert({device.p, device.n}, call);
+        }
+    }
+    if constexpr (gated) {
         fetch.end();
-    return result.get();
+        fetch.join(w.slots);
+    }
+    w.result.zero();
+    for (unsigned i = 0; i < k; i++)
+        accumulate<<<(n + 255) / 256, 256>>>(w.result.p, w.slots.p + size_t(i) * n, n, scale, w.weights.p, i);
+    return w.result.get();
 }
 static __global__ void accept(const unsigned *drafts, unsigned n, const unsigned *target,
                               const unsigned *stop, spec::DeviceAcceptSlot *slot) {
