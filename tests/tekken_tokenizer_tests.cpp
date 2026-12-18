@@ -50,6 +50,8 @@ int main(int argc, char **argv) {
         check(real.size() == 262144);
         exercise(real);
         check(real.encode("hello") == Tekken::Tokens{35909});
+        check(real.encode("The capital of France is") == Tekken::Tokens{2599, 9056, 1398, 10188, 1460});
+        check(real.decode(Tekken::Tokens{13125}) == " Paris");
         check(real.decode(real.chat("Hi")) ==
               R"(<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]Hi[/INST])");
     }

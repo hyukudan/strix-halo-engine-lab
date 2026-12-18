@@ -100,6 +100,13 @@ if(STRIX_NEMOCHONK_GPU)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/nemochonk_oracle.py" $<TARGET_FILE:strix-nemochonk-run>
             "${STRIX_MTP_PROBE_INDEX}" - --mtp)
     endif()
+    set(STRIX_NEMOCHONK_FULL_MODEL "" CACHE PATH "Optional full checkpoint for greedy fidelity test")
+    if(STRIX_NEMOCHONK_FULL_MODEL)
+        add_test(NAME nemochonk_greedy_paris COMMAND strix-nemochonk-run
+            --model "${STRIX_NEMOCHONK_FULL_MODEL}" --target-only --prompt "The capital of France is"
+            --tokens 1 --vram-total-gib 38 --trace "${CMAKE_CURRENT_BINARY_DIR}/greedy.bin")
+        set_tests_properties(nemochonk_greedy_paris PROPERTIES PASS_REGULAR_EXPRESSION " Paris" RUN_SERIAL TRUE)
+    endif()
     if(STRIX_GPU_PROBE_INDEX)
         find_package(Python3 REQUIRED COMPONENTS Interpreter)
         add_test(NAME nemochonk_gpu_numpy COMMAND "${Python3_EXECUTABLE}"

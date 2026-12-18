@@ -28,6 +28,11 @@ struct Runner : Reference {
     std::map<unsigned, gpu::Recurrent<128, 64, 3, 4>> recurrent;
     std::map<unsigned, gpu::Cache> caches;
     gpu::Ids selected;
+    std::ofstream trace;
+    void record(Row row) {
+        if (trace.is_open())
+            trace.write(reinterpret_cast<const char *>(row.data()), row.size_bytes());
+    }
     unsigned capacity;
     gpu::ProjectionStore projections;
     gpu::Layout layout = gpu::Layout::planar;
@@ -113,7 +118,8 @@ struct Runner : Reference {
         return data;
     }
     Vec moe_row(const std::string &p, unsigned slot, Row x, Row shortcut) {
-        auto z = norm(p + "routed_expert_norm", mat(p + "routed_expert_down_proj", x, 1536));
+        Row routed = shortcut.empty() ? x : shortcut;
+        auto z = mat(p + "routed_expert_down_proj", routed, 1536);
         std::unique_ptr<weight::PlanarFile> packed;
         if (!dir.empty() && slot >= banks)
             throw std::runtime_error("missing expert slot");
@@ -122,7 +128,7 @@ struct Runner : Reference {
                 dir + "/moe-" + (slot < 10 ? "0" : "") + std::to_string(slot) + ".bin", block_bytes);
         Bytes cold;
         auto mixed =
-            gpu::mixture(mat(p + "gate", x, 512), w.dense(p + "router_biases", {512}, "F32"), contract.top_k,
+            gpu::mixture(mat(p + "gate", routed, 512), w.dense(p + "router_biases", {512}, "F32"), contract.top_k,
                          contract.scale, z, contract.hidden, contract.clamp, layout,
                          [&](unsigned id) -> moe::latent::Bytes {
                              if (packed)
@@ -130,10 +136,10 @@ struct Runner : Reference {
                              cold = raw(p, id);
                              return cold;
                          });
-        auto out = mat(p + "routed_expert_up_proj", mixed, D);
+        auto out = mat(p + "routed_expert_up_proj", norm(p + "routed_expert_norm", mixed), D);
         auto shared = mat(p + "shared_experts.w2", mat(p + "shared_experts.w1", x, 7168, 16), D);
         for (unsigned i = 0; i < D; i++)
-            out[i] += shared[i] + (shortcut.empty() ? 0 : shortcut[i]);
+            out[i] += shared[i];
         return out;
     }
     void block(unsigned layer, unsigned slot, Vec &lanes) {
@@ -154,7 +160,7 @@ struct Runner : Reference {
         if (!draft && pattern[layer] == 'M')
             gdp(layer, lanes);
         else {
-            auto &cache = caches.try_emplace(layer, capacity, 256, 128, 2048).first->second;
+            auto &cache = caches.try_emplace(layer, capacity, 256, 128, 2048, !draft).first->second;
             auto x =
                 norm(p + "attention_norm", draft ? lanes : read(p + "attention_connection.reader", lanes));
             Vec key, iq, weights;
@@ -167,6 +173,8 @@ struct Runner : Reference {
                                 weights, selected);
             add("attention", mat(a + "wo", y, D));
         }
+        if (!draft)
+            record(lanes);
         auto x = norm(p + "ffn_norm", draft ? lanes : read(p + "ffn_connection.reader", lanes));
         add("ffn", moe_row(p, slot, x, shortcut));
     }
@@ -187,8 +195,11 @@ struct Runner : Reference {
                       mat(p + "ffn.ffn.w2", mat(p + "ffn.ffn.w1", x, 22528, 16), D));
             } else
                 throw std::runtime_error("slot");
+            record(lanes);
         }
-        return norm("norm", read("wide_residual_readout", lanes));
+        auto hidden = norm("norm", read("wide_residual_readout", lanes));
+        record(hidden);
+        return hidden;
     }
     Vec draft(const Vec &h, unsigned id) {
         auto x = norm("mtp_norm_e", embed(id)), u = norm("mtp_norm_h", h);
@@ -205,6 +216,7 @@ struct Runner : Reference {
 
         for (unsigned r = 0; r < 262144; r += tile) {
             auto logits = projections.apply("output", tensor.payload, x, tile, -1, r);
+            record(logits);
             for (unsigned j = 0; j < tile; j++) {
                 if (!std::isfinite(logits[j]))
                     throw std::runtime_error("nonfinite logits");
@@ -222,7 +234,7 @@ int main(int argc, char **argv) try {
     using namespace strix;
     using namespace strix::nemochonk;
     std::string root, experts, prompt, probe;
-    bool mtp_probe = false;
+    bool mtp_probe = false, chat = false;
     unsigned count = 1, depth = 3;
     double ram = 0, vram = 0;
     auto budget = [](const std::string &value) {
@@ -232,8 +244,13 @@ int main(int argc, char **argv) try {
             throw std::invalid_argument("invalid budget");
         return gib;
     };
+    std::string trace_path;
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];
+        if (arg == "--chat") {
+            chat = true;
+            continue;
+        }
         if (arg == "--target-only") {
             depth = 0;
             continue;
@@ -245,6 +262,8 @@ int main(int argc, char **argv) try {
             root = value;
         else if (arg == "--experts-dir")
             experts = value;
+        else if (arg == "--trace")
+            trace_path = value;
         else if (arg == "--prompt")
             prompt = value;
         else if (arg == "--probe" || arg == "--mtp-probe") {
@@ -266,14 +285,15 @@ int main(int argc, char **argv) try {
     if (root.empty())
         throw std::runtime_error("required --model DIRECTORY");
     tokenizer::Tekken tok(root + "/tekken.json");
-    auto ids = tok.encode(prompt);
-    ids.insert(ids.begin(), tok.special("<s>"));
+    auto ids = chat ? tok.chat(prompt) : tok.encode(prompt);
+    if (!chat)
+        ids.insert(ids.begin(), tok.special("<s>"));
     size_t cap = ids.size() + size_t(count);
     if (!probe.empty())
         cap = mtp_probe ? 3 : 2;
     constexpr size_t gib = 1ULL << 30;
     // Leave space for streamed matrices, recurrent state, workspaces and metadata.
-    size_t state = gib + cap * (12 * 640 + (depth ? 640 : 0));
+    size_t state = gib + cap * (12 * 660 + (depth ? 2180 : 0));
     if (cap > 1048576 || (ram && ram < 2) || (vram && vram * gib < state))
         throw std::runtime_error("context or streaming budget");
     Runner model(root, experts, cap, vram ? size_t(vram * gib) - state : 0,
@@ -304,11 +324,15 @@ int main(int argc, char **argv) try {
         }
         return 0;
     }
+    if (!trace_path.empty()) {
+        model.trace.exceptions(std::ios::failbit | std::ios::badbit);
+        model.trace.open(trace_path, std::ios::binary);
+    }
     Vec h;
     for (auto id : ids)
         h = model.target(id);
     unsigned unused = 0;
-    auto &cursor = depth ? model.caches.try_emplace(92, cap, 256, 128, 2048).first->second.used : unused;
+    auto &cursor = depth ? model.caches.try_emplace(92, cap, 256, 128, 2048, false).first->second.used : unused;
     auto output = gpu::greedy(
         h, count, tok.special("</s>"), depth, [&](unsigned id) { return model.target(id); },
         [&](const Vec &x, unsigned id) { return model.draft(x, id); }, [&](Row x) { return model.select(x); },
