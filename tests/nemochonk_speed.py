@@ -122,7 +122,8 @@ with tempfile.TemporaryDirectory() as temp:
         held = run(exe, root, *memory, "--profile", "fast", env=env)
         same(serial, held)
         tiers = held["tiers"][0]
-        if held["d2h"] or tiers["held-writeback"] or tiers["held-file-reads"] > 10 * 37:
+        # Total D2H includes async RAM refill of persistent victims. Check the held-layer counter separately.
+        if tiers["held-writeback"] or tiers["held-file-reads"] > 10 * 37:
             raise AssertionError("transient prefill copied an expert to the host or read one twice")
         # Without the transient switch a tile is the rows one export carries. No clean host copies.
         env = dict(os.environ, DG_HOTPIN="0", DG_PREFILL_TRANSIENT="0")

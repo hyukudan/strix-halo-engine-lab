@@ -128,6 +128,7 @@ struct TierSiteOptions {
     // rot_lut275 / rot_lut325 / rot_lut275_325 pack H64 pair tiles per slot and dispatch the shared
     // cuda::core::rot_lut275 / rot_lut325 walks (PRMT + __dp4a + swiglu_clamped_a8).
     bool native_mxfp4_fast = false;
+    bool packed_decode = false;  // short native unions budget only nonresident demand
     ::strix::exec::SpanPolicy layer_span{};
     // Caller supplies route_other with CudaStepIo::prompt_probe geometry.
     bool prompt_probe = false;
@@ -221,6 +222,11 @@ public:
     // Three-tier / inclusive counters since open as a JSON object body ("" when both are off): file reads and their host
     // time, pinned drops, victim discards, clean copies kept / dropped, file-tier and clean-copy units now.
     [[nodiscard]] std::string tier3_json() const;
+    // Cumulative counters for native unions outside the device-gated bank.
+    struct SpanStats {
+        std::uint64_t lookups = 0, file_bytes = 0, upload_bytes = 0, read_ns = 0, resident_ns = 0;
+    };
+    [[nodiscard]] SpanStats span_stats() const;
     static bool can_disk_tier() noexcept;  // the linked tierstream has SS_DG_DISK_TIER
     [[nodiscard]] static constexpr std::uint64_t bank_slots(std::uint32_t rows, std::uint32_t k) noexcept {
         return 2ULL * rows * k + 1U;  // two demand banks and the abort guard

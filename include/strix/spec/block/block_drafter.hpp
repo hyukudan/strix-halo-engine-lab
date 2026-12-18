@@ -59,6 +59,7 @@
 #include "strix/spec/lookup/mtp_context_draft.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/spec/selector/drafting.hpp"
+#include "strix/spec/verify/block_proposer.hpp"
 #include "strix/spec/verify/row_rule.hpp"
 
 namespace strix::spec {
@@ -216,6 +217,8 @@ struct Block {
     std::vector<std::uint8_t> sib;
     std::uint32_t siblings = 0;  // sibling rows placed
     double sib_gain = 0.0;       // predicted extra tokens of the placed siblings (before calibration)
+    std::vector<ExactDistribution> q{};  // linear drafts only, including any copy prefix
+    [[nodiscard]] ProposalView proposal() const noexcept { return {drafts, q}; }
     [[nodiscard]] std::uint32_t rows() const { return std::uint32_t(drafts.size()) + 1 + siblings; }
     [[nodiscard]] bool hybrid() const { return copy > 0 && ext > 0; }
     // The verify rows (anchor first) in the layout described in the header comment.

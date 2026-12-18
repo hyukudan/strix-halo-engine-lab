@@ -7,6 +7,8 @@
 // per round. The body below is the one contract shared by the host reference and the device kernel; it
 // equals spec::greedy_matching_prefix(drafts, target, stops) and keeps commit order and bits.
 
+#include "strix/spec/verify/speculation_rng.hpp"
+
 #include <cstdint>
 
 #if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
@@ -32,6 +34,86 @@ struct DeviceAcceptSlot {
 };
 
 inline constexpr std::uint32_t kDeviceAcceptRing = 4U;
+
+struct BonusPolicy {
+    bool enabled = false;
+    bool sampled = false;
+    bool masked = false;  // includes grammar constraints
+    bool penalties = false;
+    bool logprobs = false;
+    bool residual = false;
+
+    STRIX_SPEC_ACCEPT_HD constexpr bool eligible() const {
+        return enabled && !masked && !penalties && !logprobs && !residual;
+    }
+};
+
+// Feed the verification walk in its actual sampling order, after normalization.
+// A high-probability token can be anywhere in ID order. Keep its original
+// interval, never a CDF renormalized over the retained entries.
+template<unsigned M>
+struct BonusSummary {
+    static_assert(M > 0);
+    struct Interval {
+        double lower, upper, probability;
+        std::uint32_t token;
+    };
+    Interval top[M]{};
+    unsigned size = 0;
+    double cumulative = 0;
+    std::uint32_t argmax = 0;
+    bool greedy_ready = false;
+    bool valid = true;
+
+    // The existing full-row reduction owns tie breaking and nonfinite handling.
+    STRIX_SPEC_ACCEPT_HD constexpr void capture_argmax(std::uint32_t token) {
+        argmax = token;
+        greedy_ready = true;
+    }
+
+    STRIX_SPEC_ACCEPT_HD constexpr void observe(std::uint32_t token, double probability) {
+        if (!(probability >= 0 && probability <= 1)) {
+            valid = false;
+            return;
+        }
+        const double lower = cumulative;
+        cumulative += probability;
+        if (probability == 0 || (size == M && probability <= top[M - 1].probability)) return;
+        unsigned j = size < M ? size++ : M - 1;
+        while (j && probability > top[j - 1].probability) {
+            top[j] = top[j - 1];
+            --j;
+        }
+        top[j] = Interval{lower, cumulative, probability, token};
+    }
+
+    STRIX_SPEC_ACCEPT_HD constexpr bool lookup(bool sampled, double u, std::uint32_t& token) const {
+        if (!sampled) {
+            if (greedy_ready) token = argmax;
+            return greedy_ready;
+        }
+        if (!valid) return false;
+        for (unsigned j = 0; j < size; ++j) {
+            const auto& c = top[j];
+            if (u >= c.lower && u < c.upper) {
+                token = c.token;
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+// rows has K+1 entries for K drafts. FullRow owns all request transforms
+// and side effects. A miss replays the original draw over the entire row.
+template<unsigned M, class FullRow>
+STRIX_SPEC_ACCEPT_HD constexpr std::uint32_t deferred_bonus(
+    const BonusSummary<M>* rows, std::uint32_t k, BonusPolicy policy,
+    double u, FullRow full) {
+    std::uint32_t token = 0;
+    if (policy.eligible() && rows && rows[k].lookup(policy.sampled, u, token)) return token;
+    return full(k, u);
+}
 
 // drafts[0, count) against target[0, count]; target holds count + 1 selections (one per verified row).
 STRIX_SPEC_ACCEPT_HD inline std::uint32_t device_accept_prefix(const std::uint32_t* drafts, std::uint32_t count,
@@ -78,6 +160,11 @@ public:
 private:
     volatile DeviceAcceptSlot* pinned_;
 };
+
+inline bool deferred_bonus_enabled() {
+    static const bool on = envcfg::flag("STRIX_SPEC_DEFERRED_BONUS", false, EnvFlagMatch::exact);
+    return on;
+}
 
 inline bool device_accept_enabled() {
     static const bool on = envcfg::flag("STRIX_SPEC_DEVICE_ACCEPT", false, EnvFlagMatch::exact);

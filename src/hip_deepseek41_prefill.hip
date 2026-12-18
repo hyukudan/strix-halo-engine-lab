@@ -2948,9 +2948,13 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     // group pass (run_group): the members' rows concatenated, the plan forced on the pass; nullptr = one sequence
     const PrefillGroupPlan* const grp = m.grp;
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
-    const bool gu_first = m.options.native && !m.task && !grp && !m.defer_next && !m.engram_projection &&
-                          m.options.layer_span.dense_coverage > 0 && m.options.layer_span.warm_manifest.empty() &&
-                          m.options.native->begin_prefill_banks();
+    const bool native_prompt = m.options.native && !m.task && !grp && !m.defer_next && !m.engram_projection &&
+                               m.options.layer_span.dense_coverage > 0 && m.options.layer_span.warm_manifest.empty();
+    const bool gu_first = native_prompt && m.options.native->begin_prefill_banks();
+    // Whole-layer holds can evict ordinary residents. The transient reader
+    // can recycle only prompt slots and needs both banks intact.
+    const bool whole_prompt = native_prompt && m.options.world == 1U && !m.options.native->prompt_experts() &&
+        m.options.layer_span.stage_full_layer(T, c.num_experts_per_tok, c.n_routed_experts);
     struct PromptScratch {
         Impl& owner;
         bool active = false;
@@ -2968,7 +2972,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             owner.options.native->return_prompt_bytes();
         }
     } prompt_scratch{m};
-    if (gu_first && m.moe_persist) {
+    if ((gu_first || whole_prompt) && m.moe_persist) {
         const auto capacity = std::size_t{max_rows} + 4U * m.options.window_rows;
         const auto storage = prefill_row_storage(m.options, capacity, m.split_min_rows);
         LayerTemps temps;
@@ -3064,6 +3068,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     } native_drain{m.options.native, st};
     // Transient leases end before any task boundary.
     const auto transient_experts = gu_first ? 1U : m.options.native ? m.options.native->prompt_experts() : 0U;
+    const bool publish_routes = gu_first || (transient_experts && m.options.world == 1U && !m.task && !grp);
     Dev<unsigned> partition_ids;
     Dev<float> partition_slots;
     std::vector<unsigned> predictions;
@@ -4172,7 +4177,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             cut_layer = s.layer;
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
             const auto end = defer ? first_decoder : m.options.layers;
-            if (stage_prompt && layer < end) m.options.native->stage_prompt(layer);
+            if (stage_prompt && layer < end) m.options.native->stage_prompt(layer, Tn - lrows[layer].o0);
             if (m.options.native && !transient_experts && !native_union && layer < end) m.options.native->hold(layer, end, stage_full);
 #endif
         }
@@ -5411,7 +5416,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     }
                 }
             }
-            if ((native_union || gu_first) && !split && no) {
+            if ((native_union || publish_routes) && !split && no) {
                 if (!route_fence.ready) {
                     check(hipHostMalloc(reinterpret_cast<void**>(&route_fence.ids), std::size_t{T} * K * sizeof(unsigned),
                                         hipHostMallocDefault), "route staging");
@@ -5565,6 +5570,11 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                                                  m.options.layer_span.warm_per_layer, predictions);
                 }
                 const unsigned staged_prefix = stage_prompt ? m.options.native->join_prompt(layer) : 0U;
+                const auto lookahead = [&] {
+                    const auto end = defer ? first_decoder : m.options.layers;
+                    if (layer + 1U < end)
+                        m.options.native->lookahead_prompt(layer, end, Tn - lrows[layer + 1U].o0, st);
+                };
                 const bool partitioned = transient_experts && staged_prefix < local_experts;
 #endif
                 const auto finish_moe = [&](bool streamed) {
@@ -5581,7 +5591,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 if (stage_full || (native_union && !split && no) || staged_prefix == local_experts)
                     check(::strix::moe_core::stage_held_routes(w.resident, local_experts, held_map.p, st), "held expert map");
                 if (stage_prompt && !partitioned)
-                    m.options.native->lookahead_prompt(layer, defer ? first_decoder : m.options.layers, st);
+                    lookahead();
 #endif
                 // After attention expansion, only the staged input prefix is live.
                 // All combines consume the slots on st before FFN hc_post writes this residual.
@@ -5706,7 +5716,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     }
                     const auto n = std::size_t{rows} * K;
                     std::vector<unsigned> ids;
-                    if (gu_first && !split) {
+                    if (publish_routes && !split) {
                         const auto published = route_fence.join(n);
                         ids.assign(published.begin(), published.end());
                     } else if (a.rows) ids = download(a.ids, std::size_t{a.rows} * K, st);
@@ -5729,6 +5739,10 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     if (partition_ids.n < n) partition_ids = Dev<unsigned>(n);
                     const auto run_group = [&](const auto& masked, bool last) {
                         partition_ids.upload(masked, st);
+                        // The attention lanes have joined. Reuse their upload
+                        // fence to recycle the host mask while the GPU runs.
+                        if (!gu_first && !last)
+                            check(hipEventRecord(m.chunk_ready, st), "partition mask uploaded");
                         const auto run = [&](const ds41::PrefillMoeInputs& input, unsigned offset, float* out) {
                             for (unsigned r = 0; r < input.rows; r += MC) {
                                 const auto original = view(input, r, MC);
@@ -5765,7 +5779,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         return;
                     }
                     bool carried = false;
-                    const auto bank = native_prompt_bank(transient_experts);
+                    const auto bank = ::strix::exec::native_prompt_bank(transient_experts);
                     native_prompt_groups(ids, c.n_routed_experts, first, local_experts, bank, staged_prefix,
                                          [&](auto group, const auto& masked, auto remaining, bool ready) {
                         const bool last = remaining.empty();
@@ -5780,10 +5794,12 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         auto next = std::min<std::size_t>(bank, remaining.size());
                         if (carried) next = m.options.native->stage_chunk(layer, remaining, st);
                         else if (last && stage_prompt && transient_experts > 1U)
-                            m.options.native->lookahead_prompt(layer, defer ? first_decoder : m.options.layers, st);
+                            lookahead();
                         run_group(masked, last);
-                        if (carried) m.options.native->join_chunk(st);
-                        else m.options.native->advance(layer, st, true);
+                        if (carried) {
+                            m.options.native->join_chunk(st);
+                            check(hipEventSynchronize(m.chunk_ready), "partition mask reuse");
+                        } else m.options.native->advance(layer, st, true);
                         return next;
                     });
                 };

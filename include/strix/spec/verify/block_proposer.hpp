@@ -19,19 +19,69 @@
 //                                            learned from the previous sequence does not describe this one, also
 //                                            when the new sequence starts at the position the previous one ended
 // Home: shared (strix::spec).
+#include <algorithm>
 #include <cstdint>
+#include <stdexcept>
+#include <utility>
 #include <span>
 #include <string>
 #include <vector>
 
 namespace strix::spec {
 
+// Canonical sparse law. Positive integer masses bound support by denominator,
+// including for a full target row. Missing ids have mass zero.
+class ExactDistribution {
+public:
+    static constexpr std::uint32_t denominator = 1U << 24;
+    struct Entry {
+        std::uint32_t token_id, mass;
+    };
+
+    explicit ExactDistribution(std::uint32_t id) : entries_{{id, denominator}} {}
+    explicit ExactDistribution(std::vector<Entry> entries) : entries_(std::move(entries)) {
+        auto remaining = denominator;
+        for (std::size_t i = 0; i < entries_.size(); ++i) {
+            const auto [id, mass] = entries_[i];
+            if (!mass || mass > remaining || (i && entries_[i - 1].token_id >= id))
+                throw std::invalid_argument("expected increasing ids and positive bounded masses");
+            remaining -= mass;
+        }
+        if (remaining) throw std::invalid_argument("incomplete probability mass");
+    }
+
+    [[nodiscard]] std::span<const Entry> support() const noexcept { return entries_; }
+    [[nodiscard]] std::uint32_t mass(std::uint32_t id) const noexcept {
+        const auto it = std::lower_bound(entries_.begin(), entries_.end(), id,
+            [](Entry entry, std::uint32_t key) { return entry.token_id < key; });
+        return it != entries_.end() && it->token_id == id ? it->mass : 0U;
+    }
+
+private:
+    std::vector<Entry> entries_;
+};
+
+// tokens[i] is y_i. An absent sidecar denotes deterministic ids, including suffix copies.
+struct ProposalView {
+    std::span<const std::uint32_t> tokens;
+    std::span<const ExactDistribution> q;
+
+    [[nodiscard]] ExactDistribution distribution(std::size_t i) const {
+        if (i >= tokens.size() || (!q.empty() && q.size() != tokens.size()))
+            throw std::invalid_argument("unaligned proposal");
+        return q.empty() ? ExactDistribution(tokens[i]) : q[i];
+    }
+};
+
 struct BlockProposal {
     std::vector<std::uint32_t> tokens;  // candidate ids at position + 1, position + 2, ...
     std::vector<double> acceptance;     // per row, conditional on the earlier rows accepted; same size as tokens
+    std::vector<ExactDistribution> q{};
+    [[nodiscard]] ProposalView proposal() const noexcept { return {tokens, q}; }
     void clear() noexcept {
         tokens.clear();
         acceptance.clear();
+        q.clear();
     }
 };
 

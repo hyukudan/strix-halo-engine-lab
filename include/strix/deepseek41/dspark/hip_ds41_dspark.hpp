@@ -5,6 +5,7 @@
 // bitwise (tests/hip_ds41_dspark_tests.hip).
 
 #include "strix/deepseek41/dspark/ds41_dspark.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_batch_plan.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_context.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_driver.hpp"
 
@@ -121,9 +122,7 @@ public:
     static constexpr std::uint64_t chain_scratch_bytes = std::uint64_t{stages} * (window + block_size) * entry_bytes;
     void set_chain_capture(bool on);
     [[nodiscard]] Draft draft_next_block(std::uint32_t token, ChainContext context, DraftTimes* times = nullptr);
-    struct DraftRequest {
-        std::uint32_t sequence, token, depth;
-    };
+    using DraftRequest = batch::DraftRequest;
     // Independent context proposals in request order. Input staging and the
     // reply transfer are shared. Each request uses its own rings and vocabulary.
     // STRIX_DS41_DSPARK_BATCH_1PASS=1 (default 0, read at construction): two or more requests run as one batched

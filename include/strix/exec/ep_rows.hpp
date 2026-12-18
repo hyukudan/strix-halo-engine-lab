@@ -33,7 +33,7 @@ struct SlotHeader {
     std::uint64_t round = 0, ack_round = pair::kNoRound;
     std::uint32_t routes = 0; // FNV-1a of the routed ids: both trunks chose the same experts
     std::uint32_t owned = 0;  // bit i: the sender owns route i
-    std::uint32_t payload = 0; // CRC-32C of the slots
+    std::uint32_t payload = 0; // CRC-32C of the slots, unused on delivery-verified links
     std::uint32_t checksum = 0; // FNV-1a of the preceding header bytes
 };
 static_assert(sizeof(SlotHeader) == 40);
@@ -49,6 +49,7 @@ class SlotLink {
     unsigned experts_, top_;
     std::size_t width_;
     std::vector<std::byte> tx_, rx_;
+    std::uint32_t dirty_ = 0; // only slots written by this rank can need clearing
     std::uint64_t bytes_ = 0;
 
     static std::uint32_t seal(const SlotHeader &h) {
@@ -81,13 +82,21 @@ class SlotLink {
         for (unsigned i = 0; i < top_; ++i) {
             if (ids[i] >= experts_)
                 throw std::out_of_range("expert slot join id");
-            if (mine_.owns(ids[i])) {
-                mine.owned |= 1U << i;
+            if (mine_.owns(ids[i])) mine.owned |= 1U << i;
+        }
+        // Validate the entire route before modifying the persistent frame.
+        // Never forward unowned device scratch, even after an ownership flip.
+        for (unsigned i = 0; i < top_; ++i) {
+            if (mine.owned & (1U << i))
                 std::memcpy(payload + i * slot_bytes, slots.data() + i * width_, slot_bytes);
-            } else
+            else if (dirty_ & (1U << i))
                 std::memset(payload + i * slot_bytes, 0, slot_bytes);
         }
-        mine.payload = dist::crc32c(std::span(tx_).subspan(sizeof(SlotHeader)));
+        dirty_ = mine.owned;
+        // Both ranks use the same delivery contract. USB4 already verifies
+        // each piece before returning it; the receiver skips this CRC too.
+        const bool verified = transport_.verifies_delivery();
+        if (!verified) mine.payload = dist::crc32c(std::span(tx_).subspan(sizeof(SlotHeader)));
         mine.checksum = seal(mine);
         std::memcpy(tx_.data(), &mine, sizeof(mine));
         transport_.exchange(tx_, rx_);
@@ -105,7 +114,7 @@ class SlotLink {
         const std::uint32_t all = top_ == 32 ? ~0U : (1U << top_) - 1U;
         if ((peer.owned ^ mine.owned) != all)
             throw pair::ProtocolError("expert slots: the ranks disagree on expert ownership");
-        if (!transport_.verifies_delivery() &&
+        if (!verified &&
             peer.payload != dist::crc32c(std::span<const std::byte>(rx_).subspan(sizeof(SlotHeader))))
             throw pair::ProtocolError("expert slots: damaged payload");
         rounds_.accept(theirs_round);

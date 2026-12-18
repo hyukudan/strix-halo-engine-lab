@@ -1,3 +1,4 @@
+#include "strix/exec/prefill_lookahead_policy.hpp"
 #include "strix/ds41_landing.hpp"
 #include "strix/ds41_moe.hpp"
 #include "../../core/shadow_probe.cuh"
@@ -42,6 +43,7 @@
 #include "strix_stream/ss_test.h"  // the pressure phases' knob (opened with dg_test_hooks only for them)
 
 namespace strix::ds41::cuda {
+using ::strix::exec::prompt_probe_rows;
 
 namespace {
 struct ShadowScore {
@@ -164,6 +166,7 @@ struct TierSite::Impl {
         }
     };
     std::vector<PromptLayer> prompt_layers;
+    std::uint64_t span_lookups = 0;
     std::uint64_t prompt_prefetches = 0, prompt_prefetch_declines = 0;
     DeviceBuffer<unsigned long long> heat;
     DeviceBuffer<unsigned> physical, exported;
@@ -265,7 +268,7 @@ struct TierSite::Impl {
     std::vector<Ids> protected_ids;
     std::future<ss_status> lookahead;
     Ids predicted;
-    unsigned ring_width = 0;
+    unsigned ring_width = 0, previous_prompt_misses = 0;
 #ifdef STRIX_TS_PROMPT_LANDINGS
     static constexpr unsigned probe_depth = 2;
 #else
@@ -403,8 +406,11 @@ struct TierSite::Impl {
                 return !std::binary_search(job.active.begin(), job.active.end(), unsigned(e)) &&
                        std::find(hot.begin(), hot.end(), e) == hot.end();
             });
-            if (rows >= 512 && layer + 1 < L) {
-                const auto sample = probe ? std::span<const unsigned>(prompt_routes.value + count, 512U*K) : matrix;
+#ifdef STRIX_TS_PROMPT_LANDINGS
+            unsigned second_budget = 0;
+#endif
+            if (rows >= prompt_probe_rows && layer + 1 < L) {
+                const auto sample = probe ? std::span<const unsigned>(prompt_routes.value + count, prompt_probe_rows * K) : matrix;
                 const auto& warm = protected_ids[layer+1];
                 for (auto e : Plan::predictions(sample, s.experts, s.experts)) {
                     if (std::find(warm.begin(), warm.end(), int(e)) == warm.end()) next.push_back(int(e));
@@ -412,6 +418,17 @@ struct TierSite::Impl {
                     if (next.size() == width) break;
 #endif
                 }
+#ifdef STRIX_TS_PROMPT_LANDINGS
+                // Landings are host-only. Bound the ranked prefix before sorting
+                // for disk locality, leaving headroom for current routed reads.
+                const auto capacity = o.disk_prefetch ? o.disk_landings : 0U;
+                const auto current = std::min(capacity / 2U, static_cast<unsigned>(job.plan.reads.size()));
+                const ::strix::exec::PrefillLookahead policy{capacity, layer ? previous_prompt_misses : 0U};
+                const auto budget = policy.budget(capacity, current);
+                if (next.size() > budget) next.resize(budget);
+                second_budget = ::strix::exec::available_prefetch(budget, static_cast<unsigned>(next.size()), 32U);
+                previous_prompt_misses = current;
+#endif
                 std::sort(next.begin(), next.end());
             }
             // Keep the original residents and any speculative hits until
@@ -424,9 +441,9 @@ struct TierSite::Impl {
                 ts_check(ts_dg_prefetch_landings(c, g+1, next.data(), int(next.size())), "prompt landings");
                 ++prompt_prefetches;
             }
-            if (probe && layer + 2 < L) {
-                const std::span<const unsigned> sample(prompt_routes.value + count + 512U*K, 512U*K);
-                const auto ids2 = Plan::predictions(sample, s.experts, 32U);
+            if (probe && second_budget && layer + 2 < L) {
+                const std::span<const unsigned> sample(prompt_routes.value + count + prompt_probe_rows * K, prompt_probe_rows * K);
+                const auto ids2 = Plan::predictions(sample, s.experts, second_budget);
                 if (!ids2.empty()) {
                     Ids ahead(ids2.begin(), ids2.end());
                     ts_check(ts_dg_prefetch_landings(c, g+2, ahead.data(), int(ahead.size())), "second prompt lookahead");
@@ -442,6 +459,11 @@ struct TierSite::Impl {
         }
         const unsigned n = static_cast<unsigned>(demand.size());
         if (!width || !n) throw std::runtime_error("invalid MXFP4 prompt group");
+        span_lookups += n;
+        // The spare budget limits new placements. All resident demand is
+        // protected already. A short union that fits needs only one slot
+        // snapshot, consumer launch and completion fence for this layer.
+        if (o.packed_decode && span && rows <= 32U && misses.size() <= width) width = n;
         try {
             view.slot_of = logical_slots.get();
             view.packed_x = native_fp8.get();
@@ -570,10 +592,10 @@ struct TierSite::Impl {
             if (o.prompt_rows) {
                 logical_slots.resize(s.experts);
                 if (o.layer_span.dense_coverage > 0 && o.spare_slots >= 4) {
-                    STRIX_CUDA_CHECK(cudaMallocHost(&prompt_routes.value, (std::size_t{o.prompt_rows} + probe_depth * 512) * K * sizeof(unsigned)));
-                    probe_ids.resize(512U * K);
-                    probe_weights.resize(512U * K);
-                    probe_scores.resize(512U * s.experts);
+                    STRIX_CUDA_CHECK(cudaMallocHost(&prompt_routes.value, (std::size_t{o.prompt_rows} + probe_depth * prompt_probe_rows) * K * sizeof(unsigned)));
+                    probe_ids.resize(prompt_probe_rows * K);
+                    probe_weights.resize(prompt_probe_rows * K);
+                    probe_scores.resize(prompt_probe_rows * s.experts);
                 }
                 STRIX_CUDA_CHECK(cudaMallocHost(&prompt_bits.value, (s.experts + 1U) * sizeof(unsigned)));
                 STRIX_CUDA_CHECK(cudaEventCreateWithFlags(&prompt_done.value, cudaEventDisableTiming));
@@ -1170,14 +1192,14 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
         enqueue_moe_routes({ids, rows, m.K, s.experts, m.o.split, 0, 0, 0, scratch.routes_scratch, scratch.routes}, st);
         if (m.subsets) m.native_subsets(l, native_view(), st, shared_expert, shared_join);
         else {
-            const bool probe = m.o.prompt_probe && m.prompt_routes.value && rows >= 512 && l+1 < m.L && route_other;
+            const bool probe = m.o.prompt_probe && m.prompt_routes.value && rows >= prompt_probe_rows && l+1 < m.L && route_other;
             if (probe) {
                 // Order probe copies on the route stream and reuse the GPU scratch.
                 // native_prompt fences them together with the actual route matrix.
                 for (unsigned d = 1; d <= Impl::probe_depth && l + d < m.L; ++d) {
                     route_other(l+d, m.K, m.probe_scores.get(), m.probe_ids.get(), m.probe_weights.get(), st);
-                    auto* dst = m.prompt_routes.value + (std::size_t{rows} + (d-1)*512U) * m.K;
-                    STRIX_CUDA_CHECK(cudaMemcpyAsync(dst, m.probe_ids.get(), 512U * m.K * sizeof(unsigned),
+                    auto* dst = m.prompt_routes.value + (std::size_t{rows} + (d-1) * prompt_probe_rows) * m.K;
+                    STRIX_CUDA_CHECK(cudaMemcpyAsync(dst, m.probe_ids.get(), prompt_probe_rows * m.K * sizeof(unsigned),
                                                      cudaMemcpyDeviceToHost, st));
                 }
             }
@@ -1802,6 +1824,22 @@ bool TierSite::can_disk_tier() noexcept {
 #endif
 }
 
+TierSite::SpanStats TierSite::span_stats() const {
+    SpanStats result;
+    result.lookups = impl_->span_lookups;
+#ifdef SS_DG_MKRES_STATS
+    if (impl_->c.value && !impl_->resident()) {
+        ss_dg_stats s{};
+        ts_check(ts_stats_dg(impl_->c, &s), "native union counters");
+        result.file_bytes = s.mkres_file_bytes;
+        result.upload_bytes = s.mkres_h2d_bytes;
+        result.read_ns = s.mkres_read_ns;
+        result.resident_ns = s.resident_ns;
+    }
+#endif
+    return result;
+}
+
 std::string TierSite::tier3_json() const {
     const auto& m = *impl_;
     if (!m.groups.empty()) {
@@ -2213,7 +2251,7 @@ std::uint64_t TierSite::host_bytes() const noexcept {
         return total;
     }
     return impl_->before.blocks * impl_->s.expert_bytes() +
-           (impl_->prompt_routes.value ? (std::size_t{impl_->o.prompt_rows} + Impl::probe_depth * 512) * impl_->K * sizeof(unsigned) : 0U) +
+           (impl_->prompt_routes.value ? (std::size_t{impl_->o.prompt_rows} + Impl::probe_depth * prompt_probe_rows) * impl_->K * sizeof(unsigned) : 0U) +
            impl_->pinned_bytes + (impl_->subsets ? 2*impl_->s.expert_bytes() + (2*impl_->s.experts+2)*sizeof(unsigned) : 0) +
            (impl_->prompt_bits.value ? (impl_->s.experts / (impl_->native_act.size() ? 1 : 32) + 1) * sizeof(unsigned) : 0U);
 }

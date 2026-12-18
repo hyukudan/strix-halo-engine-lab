@@ -1,3 +1,4 @@
+#include "strix/exec/prefill_lookahead_policy.hpp"
 #include "strix/exec/layer_span_prefill.hpp"
 #include <sstream>
 #include <memory>
@@ -68,6 +69,9 @@ void sizing() {
 
 void routing() {
     const auto mapped = [](unsigned l, unsigned e) { return l != e; };
+    static_assert(LayerSpanPrefill::sweep_spare(767, 384) == 0);
+    static_assert(LayerSpanPrefill::sweep_spare(768, 384) == 0);
+    static_assert(LayerSpanPrefill::sweep_spare(903, 384) == 135);
     const auto kept = LayerSpanPrefill::sweep_keeps(3, 3, 9, mapped);
     check(kept[0] == std::vector<std::int32_t>{1});
     check(kept[1] == std::vector<std::int32_t>{0});
@@ -248,6 +252,19 @@ void promotion() {
 }
 } // namespace
 int main() {
+    static_assert(PrefillLookahead{256, 12}.prefix(8192, true, 8192, 80, 64) == 176);
+    static_assert(PrefillLookahead{256, 12}.prefix(2328, true, 8192, 80, 64) == 37);
+    static_assert(PrefillLookahead{256, 120}.budget(256, 80) == 136);
+    static_assert(PrefillLookahead{256, 257}.partition() == 0);
+    static_assert(PrefillLookahead{256, 0}.retry(175) == 87);
+    static_assert(available_prefetch(12, 4, 24) == 8);
+    const unsigned ids[] = {0, 1, 2, 3, 4, 5, 6, 7};
+    std::vector<unsigned> attempts;
+    const auto prefix = admit_prompt_prefix(ids, {8, 2}, 6, [](unsigned id) { return id == 1; },
+        [&](unsigned n) { attempts.push_back(n); return n <= 4; });
+    check(prefix == 4 && attempts == std::vector<unsigned>({7, 5, 4}));
+    check(!admit_prompt_prefix(ids, {8, 8}, 0, [](unsigned) { return false; },
+                               [](unsigned) -> bool { throw std::logic_error("empty acquisition"); }));
     sizing();
     routing();
     promotion();

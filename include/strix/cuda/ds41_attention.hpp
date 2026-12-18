@@ -188,6 +188,7 @@ struct LayerIo {
     std::uint16_t* kv16 = nullptr;
     std::uint8_t* k8 = nullptr;
     float* kscale = nullptr;
+    unsigned packed_rows = 0;  // first slice projects the entire contiguous batch
 };
 
 
@@ -198,6 +199,9 @@ class AttentionState {
 public:
     // plan: one entry per model layer (released_plan() or plan_from_contract()).
     AttentionState(std::vector<ds41::attn::LayerAttention> plan, const LayerAttentionOptions& options);
+    // Owner outlives the slot. Enqueue serially with disjoint row offsets until commit.
+    [[nodiscard]] std::unique_ptr<AttentionState> make_slot() const;
+    void seed_slot(const AttentionState& prompt, unsigned length, cudaStream_t stream);
     ~AttentionState();
     AttentionState(const AttentionState&) = delete;
     AttentionState& operator=(const AttentionState&) = delete;
@@ -272,6 +276,7 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    explicit AttentionState(const AttentionState* owner);
     std::uint32_t ring_capacity_ = 0, cand_stride_ = 0;
     std::uint32_t candidate_row0_ = 0;
     std::uint8_t* candidates_ = nullptr;
