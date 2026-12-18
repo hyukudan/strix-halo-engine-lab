@@ -34,7 +34,7 @@ template <class T = float> struct Buffer {
     explicit Buffer(std::span<const T> x) : Buffer(x.size()) { put(x); }
     Buffer(const Buffer &) = delete;
     Buffer &operator=(const Buffer &) = delete;
-    ~Buffer() { STRIX_ROWS_API(Free)(p); }
+    ~Buffer() { (void)STRIX_ROWS_API(Free)(p); }
     void zero() { check(STRIX_ROWS_API(Memset)(p, 0, n * sizeof(T))); }
     void put(std::span<const T> x) {
         if (x.size() != n)
@@ -335,5 +335,53 @@ inline spec::DeviceAcceptSlot verify(std::span<const unsigned> drafts, std::span
     Buffer<spec::DeviceAcceptSlot> slot(1);
     accept<<<1, 1>>>(a.p, drafts.size(), b.p, s.p, slot.p);
     return slot.get()[0];
+}
+} // namespace strix::exec::gpu_rows
+
+namespace strix::exec::gpu_rows {
+// The pending selection has been emitted but has not entered the recurrent
+// target. Stop evaluating target rows at first mismatch so no GDP rollback
+// is needed. Truncate speculative cache entries beyond committed inputs.
+template <class Target, class Draft, class Select>
+Ids greedy(Vec hidden, unsigned limit, unsigned stop, unsigned depth, Target target, Draft draft,
+           Select select, unsigned &draft_used) {
+    Ids result;
+    if (!limit)
+        return result;
+    result.push_back(select(hidden));
+    while (result.size() < limit && result.back() != stop) {
+        unsigned pending = result.back();
+        if (!depth) {
+            hidden = target(pending);
+            result.push_back(select(hidden));
+            continue;
+        }
+        unsigned start = draft_used;
+        unsigned count = std::min<unsigned>(depth, limit - result.size());
+        Ids guesses, truth;
+        auto h = hidden;
+        for (unsigned i = 0; i < count; i++) {
+            h = draft(h, i ? guesses.back() : pending);
+            guesses.push_back(select(h));
+            if (guesses.back() == stop)
+                break;
+        }
+        for (unsigned i = 0; i <= guesses.size(); i++) {
+            unsigned input = i ? guesses[i - 1] : pending;
+            if (i == guesses.size())
+                draft(h, input);
+            hidden = target(input);
+            truth.push_back(select(hidden));
+            if (truth.back() == stop || i == guesses.size() || truth.back() != guesses[i])
+                break;
+        }
+        truth.resize(guesses.size() + 1, stop);
+        auto slot = verify(guesses, truth, stop);
+        draft_used = start + slot.accepted + 1;
+        result.insert(result.end(), guesses.begin(), guesses.begin() + slot.accepted);
+        if (result.size() < limit)
+            result.push_back(slot.bonus);
+    }
+    return result;
 }
 } // namespace strix::exec::gpu_rows
