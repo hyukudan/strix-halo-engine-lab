@@ -716,8 +716,10 @@ void HipTierSite::decode(unsigned layer, const std::uint32_t* ids, unsigned rows
     if (s.local_count != experts) {
         // BuildRoutesView has already filtered and rebased the union. The
         // export API takes a host count and accepts no padding or empty part.
-        require_hip(hipMemcpyAsync(&count, gate.routes.counts, sizeof(count), hipMemcpyDeviceToHost, queue));
+        unsigned shape[2]{};
+        require_hip(hipMemcpyAsync(shape, gate.routes.counts, sizeof(shape), hipMemcpyDeviceToHost, queue));
         require_hip(hipStreamSynchronize(queue));
+        count = shape[0];
         if (!count) {
             s.hits[layer] = 1.0;
 #ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
@@ -727,6 +729,10 @@ void HipTierSite::decode(unsigned layer, const std::uint32_t* ids, unsigned rows
         }
         if (count > s.local_count || count > rows * top_k)
             throw std::runtime_error("native expert route count out of range");
+        if (s.short_b17 && short_rows && !eligible) {
+            if (!shape[1] || shape[1] > rows) throw std::runtime_error("invalid native expert bucket size");
+            moe_core::trim_b17_grid(gate, down, count, shape[1]);
+        }
         ids = gate.routes.experts;
     }
     const int parts = static_cast<int>((count + ids_per_part - 1) / ids_per_part);
@@ -765,14 +771,15 @@ void HipTierSite::decode(unsigned layer, const std::uint32_t* ids, unsigned rows
         gate.resident.hits = down.resident.hits = false;
         project();
     }
-    require_ts(ts_dg_enqueue_end_layer(ctx, stream));
 #ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
-    // Bound advice to one row and reuse the existing end-of-layer fence.
+    // Include the history copy in the token's completion edge.
     auto& history = s.history.rows[layer];
     const unsigned saved = s.rolling ? std::min(count, top_k) : 0U;
     if (saved) require_hip(hipMemcpyAsync(history.ids.data(), ids, saved * sizeof(*ids), hipMemcpyDeviceToHost, queue));
 #endif
-    require_hip(hipStreamSynchronize(queue));
+    // end_rows waits for the end kernel and the service. No stream drain
+    // is needed when every reader and the history copy precede that kernel.
+    require_ts(ts_dg_enqueue_end_layer(ctx, stream));
     require_ts(ts_dg_end_rows(ctx, rows));
 #ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
     history.count = saved;
