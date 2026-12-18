@@ -114,6 +114,9 @@ struct HipTierSite::State {
         if (!map_ready) require_hip(hipEventCreateWithFlags(&map_ready, hipEventDisableTiming));
         require_hip(hipEventRecord(map_ready, queue));
     }
+    // Estimate the current consumer's share of the ring. Existing hits
+    // can themselves be transient, so TierStream still decides admission.
+    unsigned consumer_misses = 0;
     unsigned prompt_pending = layers;
     unsigned prompt_full = 0, prompt_split = 0, prompt_refused = 0;
     unsigned long long* heat = nullptr;
@@ -741,17 +744,33 @@ void HipTierSite::stage_prompt(unsigned layer, unsigned rows) {
         const auto present = s.prompt_residents(layer);
         std::array<unsigned, experts> local{};
         std::iota(local.begin(), local.begin() + s.local_count, 0U);
-        const auto width = native_prompt_width(std::span(local).first(s.local_count),
-            native_prefix_budget(s.prompt_experts, rows, s.local_count), [&](unsigned id) { return present[id]; });
+        auto budget = native_prefix_budget(s.prompt_experts, rows, s.local_count);
+        // Full encoder attention can hide about 0.5 s of reads. Borrow
+        // unused capacity from a short final partition, leaving at least
+        // 80 of the 256 slots for the first exact demand pass.
+        if (s.local_count == experts && s.prompt_experts == 256U && rows >= 8192U)
+            budget = std::min(176U, s.prompt_experts - s.consumer_misses);
+        const auto prefix = std::span(local).first(s.local_count);
+        const auto fits = [&](unsigned id) { return present[id]; };
+        auto width = native_prompt_width(prefix, budget, fits);
         std::array<std::int32_t, experts> ids{};
         std::iota(ids.begin(), ids.begin() + s.local_count, 0);
-        const auto status = s.protection.apply(ts_dg_make_resident, s.ctx.get(), static_cast<int>(layer),
-                                               ids.data(), static_cast<int>(width));
+        const auto acquire = [&] {
+            return s.protection.apply(ts_dg_make_resident, s.ctx.get(), static_cast<int>(layer),
+                                      ids.data(), static_cast<int>(width));
+        };
+        auto status = acquire();
+        const auto bank = native_prompt_bank(s.prompt_experts);
+        if (status == TS_E_CAPACITY && budget > bank) {
+            width = native_prompt_width(prefix, bank, fits);
+            status = acquire();
+        }
         if (status == TS_E_CAPACITY) {
             ++s.prompt_refused;
             return;
         }
         require_ts(status);
+        s.consumer_misses = static_cast<unsigned>(std::count(present.begin(), present.begin() + width, false));
         s.prompt_prefix = width;
         s.staged = layer;
         if (width < s.local_count) ++s.prompt_split;
@@ -791,12 +810,17 @@ unsigned HipTierSite::stage_chunk(unsigned layer, std::span<const unsigned> rema
     s.snapshot_fence(stream);
     std::lock_guard lock(s.boundary);
     const auto present = s.prompt_residents(layer);
-    const auto bank = native_prompt_bank(s.prompt_experts);
+    const auto bank = std::min(native_prompt_bank(s.prompt_experts), s.prompt_experts - s.consumer_misses);
     const auto width = native_prompt_width(remaining, bank, [&](unsigned id) {
         return present.at(id - s.first_expert);
     });
     std::vector<std::int32_t> demand;
-    for (auto id : remaining.first(width)) demand.push_back(static_cast<std::int32_t>(id - s.first_expert));
+    s.consumer_misses = 0;
+    for (auto id : remaining.first(width)) {
+        const auto local = id - s.first_expert;
+        if (!present.at(local)) ++s.consumer_misses;
+        demand.push_back(static_cast<std::int32_t>(local));
+    }
     s.loading = std::async(std::launch::async, [&s, layer, demand = std::move(demand)]() mutable {
         require_hip(hipSetDevice(s.device));
         if (s.map_ready) require_hip(hipEventSynchronize(s.map_ready));
@@ -938,6 +962,7 @@ void HipTierSite::drain(void* stream) noexcept {
         s.loading = {};
     }
     std::lock_guard lock(s.boundary);
+    s.consumer_misses = 0;
     s.report_demand();
     s.deferred_chunk.clear();
     s.retiring.clear();
