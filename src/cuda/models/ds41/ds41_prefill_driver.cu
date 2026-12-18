@@ -1528,8 +1528,8 @@ CudaPrefill::CudaPrefill(const std::filesystem::path& gguf, const CudaPrefillOpt
                 o.batch_positions.empty() && o.slots && !use_streamer &&
                 !o.routed_site && !o.expert_tp && !o.layer_span.planner.unified && o.chunk_rows >= 512,
                 "span union needs single-sequence CUDA file slots and a 512-row router workspace");
-    require(!o.prompt_rows || (o.decode_only && !o.pass_rows && o.prompt_rows <= (o.routed_overlay || o.routed_site ? kMaxTierPromptRows : 128U) && !o.expert_tp &&
-            !use_streamer && !o.slots && o.trellis_shexp.empty()), "prompt sweep needs a decode-only external expert site, <=128 rows (tiered pairs / routed site <=4096)");
+    require(!o.prompt_rows || (o.decode_only && !o.pass_rows && o.prompt_rows <= (o.routed_site ? kMaxNativeSpanRows : o.routed_overlay ? kMaxTierPromptRows : 128U) && !o.expert_tp &&
+            !use_streamer && !o.slots && o.trellis_shexp.empty()), "prompt sweep needs a decode-only external expert site, <=128 rows (tiered pairs <=4096, native spans <=16384)");
     require(o.window_rows >= 1U && o.window_rows <= at::kMaxCallRows, "window rows 1..64");
     require(o.chunk_rows > 0U && o.chunk_rows % o.window_rows == 0U && o.moe_chunk_rows > 0U && o.max_positions > 0U,
             "positive chunk rows, a multiple of window rows");
@@ -4636,9 +4636,21 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             rv.scores = b.scores.get();
             rv.ids = b.route_ids.get();
             rv.weights = b.route_w.get();
-            if (pk_prompt) pk::enqueue_router(rv, st);
-            else if (o.decode_router_v2 && router_v2_supported(rv)) enqueue_router_v2(rv, D.router_counters.get(), st, true);
-            else enqueue_router(rv, st);
+            // Keep one route matrix per layer. Attention windows and router
+            // tiles share the span, so the routed site sees every row once.
+            const auto tile = io.routed_prompt && R > kMaxTierPromptRows ? 1024U : R;
+            for (unsigned start = 0; start < R; start += tile) {
+                auto part = rv;
+                part.rows = std::min(tile, R - start);
+                part.x += std::size_t{start} * H;
+                part.scores += std::size_t{start} * g.experts;
+                part.ids += std::size_t{start} * g.top_k;
+                part.weights += std::size_t{start} * g.top_k;
+                if (part.image_rows) part.image_rows += start;
+                if (pk_prompt) pk::enqueue_router(part, st);
+                else if (o.decode_router_v2 && router_v2_supported(part)) enqueue_router_v2(part, D.router_counters.get(), st, true);
+                else enqueue_router(part, st);
+            }
         }
         const auto shared_expert = [&](cudaStream_t s) {
             SharedExpertView e;
@@ -4738,11 +4750,11 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
                 site.hc_pre_carry = o.decode_fuse_hc ? b.pre_carry.get() : nullptr;
             }
             site.x_f32 = b.x.get();
-            site.route_other = [&core, &b, &g, &o, &D, &m, &extras, R, H](std::uint32_t ly, std::uint32_t k, float* sc, std::uint32_t* ids, float* wts, cudaStream_t s2) {
+            site.route_other = [&core, &b, &g, &o, &D, &m, &extras, R, H, probe = io.routed_prompt && io.prompt_probe && R > 512U](std::uint32_t ly, std::uint32_t k, float* sc, std::uint32_t* ids, float* wts, cudaStream_t s2) {
                 const auto& w2 = core.weights(ly);
                 RouterView rv;
                 rv.x = b.x.get();
-                rv.rows = R;
+                rv.rows = probe ? 512U : R;
                 rv.weight = {w2.router, g.experts, H};
                 rv.bias = w2.bias;
                 rv.bias_image = w2.bias_image;

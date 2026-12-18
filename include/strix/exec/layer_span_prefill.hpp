@@ -192,7 +192,7 @@ struct LayerSpanPrefill {
         dense = static_cast<double>(active) >= threshold * static_cast<double>(hits.size());
         std::vector<unsigned> ids;
         for (unsigned i = 0; i < hits.size(); ++i)
-            if ((dense || hits[i]) && (disk.empty() || !disk[i].resident))
+            if (hits[i] && (disk.empty() || !disk[i].resident))
                 ids.push_back(i);
         if (!disk.empty())
             std::stable_sort(ids.begin(), ids.end(), [&](unsigned a, unsigned b) {
@@ -388,15 +388,41 @@ struct SpanJob {
     LayerSpanPrefill::Plan plan;
     std::vector<HotPromoter::Rank> hot;
     std::vector<unsigned> sample;
+    // The device union includes hits. Only reads are ordered by file.
+    std::vector<unsigned> active;
+
+    // Reserve room only for ranked promotions. Preserve the MRU floor
+    // and every decode expert that also participates in this prompt.
+    std::vector<std::int32_t> keep(std::span<const std::int32_t> mru, unsigned extra) const {
+        std::vector<std::int32_t> result(mru.begin(), mru.end());
+        auto tail = static_cast<unsigned>(mru.size());
+        const auto floor = HotPromoter::protected_floor(tail);
+        for (const auto& rank : hot) {
+            const auto id = static_cast<std::int32_t>(rank.expert);
+            if (std::find(mru.begin(), mru.end(), id) != mru.end()) continue;
+            if (extra) {
+                result.push_back(id);
+                --extra;
+                continue;
+            }
+            while (tail > floor && std::binary_search(active.begin(), active.end(), unsigned(mru[tail - 1]))) --tail;
+            if (tail == floor) break;
+            result[--tail] = id;
+        }
+        return result;
+    }
 
     static SpanJob make(const SpanPolicy &policy, unsigned layer, unsigned experts, unsigned top_k,
-                        std::span<const unsigned> ids, bool final, std::vector<unsigned> probe = {}) {
+                        std::span<const unsigned> ids, bool final, std::vector<unsigned> probe = {},
+                        std::span<const LayerSpanPrefill::Location> disk = {}) {
         if (!top_k || ids.size() % top_k || (!probe.empty() && probe.size() != 512ULL * top_k))
             throw std::invalid_argument("invalid span job");
         SpanJob job;
         job.sample = std::move(probe);
         auto hits = LayerSpanPrefill::counts(ids, experts);
-        job.plan.reads = LayerSpanPrefill::requests(hits, policy.dense_coverage, job.plan.dense);
+        job.plan.reads = LayerSpanPrefill::requests(hits, policy.dense_coverage, job.plan.dense, disk);
+        for (unsigned e = 0; e < experts; ++e)
+            if (hits[e]) job.active.push_back(e);
         if (final && policy.warm_per_layer) {
             job.hot = HotPromoter::rank(layer, ids, top_k, experts);
             if (job.hot.size() > policy.warm_per_layer)

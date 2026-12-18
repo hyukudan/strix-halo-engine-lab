@@ -95,7 +95,7 @@ void routing() {
         }
     }
     auto dense = LayerSpanPrefill::build(ids, weights, 2, 5, 0.6, disk);
-    check(dense.dense && dense.reads == std::vector<unsigned>{2, 3, 1, 4});
+    check(dense.dense && dense.reads == std::vector<unsigned>{3, 1});
     rejects([&] { (void)LayerSpanPrefill::build(ids, weights, 0, 5, 0.9); });
     rejects([&] { (void)LayerSpanPrefill::build(ids, weights, 2, 3, 0.9); });
 
@@ -135,8 +135,19 @@ void streaming() {
     check(policy.warm_per_layer == 24);
     const auto warm = SpanJob::make(policy, 1, 8, 1, std::vector<unsigned>(1024, 3), true);
     check(warm.plan.reads == std::vector<unsigned>{3} && warm.hot.size() == 1 && warm.hot[0].expert == 3);
+    const std::array<std::int32_t, 3> mru{7, 2, 1};
+    check(warm.keep(mru, 0) == std::vector<std::int32_t>{7, 2, 3});
+    check(warm.keep(mru, 1) == std::vector<std::int32_t>{7, 2, 1, 3});
+    check(warm.keep(std::array<std::int32_t, 1>{7}, 0) == std::vector<std::int32_t>{7});
     const std::array<unsigned, 6> dense{0, 1, 2, 3, 4, 5};
-    check(SpanJob::make(policy, 1, 8, 1, dense, false).plan.reads.size() == 8);
+    check(SpanJob::make(policy, 1, 8, 1, dense, false).plan.reads.size() == 6);
+    std::array<LayerSpanPrefill::Location, 8> disk{};
+    disk[2].resident = true;
+    disk[0].volume = 1;
+    disk[1].offset = 80;
+    const auto filtered = SpanJob::make(policy, 1, 8, 1, dense, false, {}, disk);
+    check(filtered.active == std::vector<unsigned>(dense.begin(), dense.end()));
+    check(filtered.plan.dense && filtered.plan.reads == std::vector<unsigned>{3, 4, 5, 1, 0});
     policy.warm_per_layer = 2;
     SpanStream stream(3, 8, 2, 2);
     check(stream.slots() == 10);
@@ -172,7 +183,7 @@ void streaming() {
     reads.clear();
     uploads.clear();
     stream.consume(1, SpanJob::make(policy, 1, 8, 1, std::array{0U, 1U, 2U, 3U, 4U, 5U}, false), read, upload, bulk);
-    check(reads.size() == 6 && uploads.size() == 8);
+    check(reads.size() == 4 && uploads.size() == 6);
     SpanStream restored(3, 8, 2, 2);
     reads.clear();
     restored.restore(stream.ranks(), [](unsigned l) { return l == 1; }, read);

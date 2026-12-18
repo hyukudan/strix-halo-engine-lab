@@ -833,7 +833,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-winpf") { winpf_off = true; winpf_on = false; }
         else if (a == "--prompt-rows") {
             const auto pr = u32();
-            if (pr > kMaxTierPromptRows) usage("--prompt-rows must be in 0..4096");
+            if (pr > kMaxNativeSpanRows) usage("--prompt-rows must be in 0..16384");
             prompt_rows_override = pr;
         }
         else if (a == "--evict") {
@@ -1241,8 +1241,11 @@ int main(int argc, char** argv) {
     if (span_request.value_or(false) && !span_available)
         usage("--layer-span-prefill needs full native file-tier prompts without baseline");
     const bool layer_span_prefill = span_request.value_or(span_available);
-    o.prompt_rows = prompt_rows_override.value_or(layer_span_prefill ? 1024U :
+    o.prompt_rows = prompt_rows_override.value_or(layer_span_prefill ?
+        std::min(kMaxNativeSpanRows, serve_dir.empty() ? std::max(1024U, chat_prompt) : max_positions_arg) :
         !stream_pairs && prof.on("prompt_layer_major") ? 128U : 0U);
+    if (!layer_span_prefill && o.prompt_rows > kMaxTierPromptRows)
+        usage("--prompt-rows above 4096 requires native layer-span prefill");
     const bool wide_prefill = o.prompt_rows != 0U;
     if (stream_pairs && wide_prefill) usage("streamed pairs exclude wide prompts");
     if (!native && !pairs && !k2_on && o.prompt_rows > 128U) usage("prompt tiles above 128 require a tiered routed pack, --native-experts or --k2-experts");
@@ -1993,6 +1996,7 @@ int main(int argc, char** argv) {
         // Predictor runs concurrently. Route scratch already landed in the step owner.
         const auto pair_rows = std::max(max_rows, o.prompt_rows);
         const std::uint64_t site_reserve = resident_routes ? 0 : 4ULL * (L * 64U + arenas * (max_rows * E + 64U)) +
+            (layer_span_prefill && spare_reserve >= 4 ? 4ULL * 512 * (E + 2 * shape.top_k) : 0ULL) +
             (native ? 4ULL * (std::uint64_t{pair_rows} * shape.top_k * shape.inter + (o.prompt_rows ? E : 0U)) : 0ULL) +
             (pack_plan ? 4ULL * (L * E + arenas * (pair_rows * shape.top_k + E)) +
                          arenas * rot_lut_workspace_bytes(pair_rows, shape) : 0ULL);
@@ -2213,6 +2217,7 @@ int main(int argc, char** argv) {
             to.native_mxfp4_fast = native_fast;
             // This replica routes prompts through the external site. The
             // driver's internal file slots are deliberately disabled.
+            to.prompt_probe = layer_span_prefill;
             if (layer_span_prefill) to.layer_span = strix::exec::SpanPolicy::native_file();
             to.prompt_rows = native || pack_plan || k2 ? o.prompt_rows : 0U;
             to.max_rows = max_rows;  // verify windows: banks and dg_max_ids of R rows (R x top_k <= 64)
@@ -2835,6 +2840,7 @@ int main(int argc, char** argv) {
                 const bool wide = packed || static_cast<bool>(acquire_layer);
                 CudaStepIo prompt = io;
                 prompt.routed_prompt = packed;
+                prompt.prompt_probe = packed && layer_span_prefill;
                 prompt.prompt_all_tokens = qual;
                 if (packed) prompt.moe_site = [&](const CudaMoeSite& s) { route_site(s, true); };
                 else prompt.moe_site = {};

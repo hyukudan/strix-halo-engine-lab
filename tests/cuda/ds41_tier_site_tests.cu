@@ -582,6 +582,7 @@ void exercise_native() {
     std::vector<unsigned> route(rows*k);
     for (unsigned i = 0; i < route.size(); ++i) route[i] = (5*i)%experts;
     ids.upload(route);
+    std::vector<float> reference;
     for (unsigned n : {1U, rows, 4U, 6U}) {
         const bool prompt = n == rows;
         if (!prompt) site.begin_token(stream.get());
@@ -592,12 +593,36 @@ void exercise_native() {
         stream.sync();
         if (!prompt) site.end_token(n);
         const auto result = raw.download(n*k*H);
+        if (prompt) reference = result;
         for (unsigned i = 0; i < n*k; ++i) {
             float ref = std::ldexp(1.f/(1.f+std::exp(-1.f)), int(route[i])-8);
             require(std::abs(result[i*H]-ref) < ref*1.e-5f, "native routed contribution mismatch");
         }
     }
-    std::puts("native MXFP4 direct-I/O decode and grouped prompt passed");
+    opts.layer_span = strix::exec::SpanPolicy::native_file();
+    opts.slots = 14;
+    opts.spare_slots = opts.spare_target = 8;
+    dc::TierSite span(parsed, shape, opts);
+    const auto warm = span.residency();
+    for (unsigned l = 0; l < opts.layers; ++l)
+        span.enqueue(l, rows, {workspace.get(), workspace.size()}, {}, ids.get(), weights.get(), shared.get(),
+                     raw.get(), y.get(), {}, {}, stream.get(), nullptr, nullptr, nullptr, nullptr, nullptr, x.get(), true);
+    stream.sync();
+    const auto actual = raw.download(rows*k*H);
+    require(!std::memcmp(actual.data(), reference.data(), actual.size()*sizeof(float)), "native span differs from grouped prompt");
+    const auto after = span.residency();
+    for (auto e : warm) require(std::find(after.begin(), after.end(), e) != after.end(), "span evicted warm expert");
+    require(span.tier3_json().find("\"prompt_prefetches\":1") != std::string::npos, "missing span lookahead");
+    opts.slots = opts.spare_slots + experts;
+    for (unsigned e = 0; e < experts; ++e) opts.seed.push_back(experts + e);
+    dc::TierSite covered(parsed, shape, opts);
+    for (unsigned l = 0; l < opts.layers; ++l)
+        covered.enqueue(l, rows, {workspace.get(), workspace.size()}, {}, ids.get(), weights.get(), shared.get(),
+                        raw.get(), y.get(), {}, {}, stream.get(), nullptr, nullptr, nullptr, nullptr, nullptr, x.get(), true);
+    stream.sync();
+    const auto direct = raw.download(rows*k*H);
+    require(!std::memcmp(direct.data(), reference.data(), direct.size()*sizeof(float)), "resident span differs from grouped prompt");
+    std::puts("native MXFP4 direct-I/O decode, grouped prompt and bitwise span passed");
 }
 }  // namespace
 
