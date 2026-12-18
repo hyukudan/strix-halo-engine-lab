@@ -21,12 +21,39 @@ constexpr std::uint64_t native_buffer_slots(unsigned world, std::uint64_t stride
 // remain reserved for decode. Never subtract prompt holds from residency.
 struct NativeSlotBudget {
     std::uint64_t residents;
-    unsigned prompt_rows;
+    unsigned prompt_experts;
 };
 constexpr NativeSlotBudget native_slot_budget(std::uint64_t planned, std::uint64_t readers,
-                                               bool transient, unsigned spares, unsigned top_k) {
+                                               bool transient, unsigned spares) {
     return {planned > readers ? planned - readers : 0,
-            transient && top_k ? std::min(64U, spares) / top_k : 0U};
+            transient ? spares : 0U};
+}
+
+// Each rank visits every active expert once across both input views. Preserve
+// slot indices: out-of-range ids are ignored by route_count and route_fill.
+// Even an empty rank must run the final reduction to produce zero half sums.
+template<class Pass>
+void native_prompt_groups(std::span<const unsigned> ids, unsigned experts, unsigned first,
+                          unsigned count, unsigned capacity, unsigned staged, Pass pass) {
+    if (!capacity || first > experts || count > experts - first || staged > count)
+        throw std::invalid_argument("invalid transient expert range");
+    const auto hits = ::strix::exec::LayerSpanPrefill::counts(ids, experts);
+    bool dense = false;
+    auto active = ::strix::exec::LayerSpanPrefill::requests(std::span(hits).subspan(first, count), 1.0, dense);
+    for (auto& id : active) id += first;
+    std::vector<unsigned> masked(ids.size());
+    std::span<const unsigned> remaining(active);
+    do {
+        // The asynchronous prefix already owns all of its resident hits.
+        const auto width = staged ? static_cast<std::size_t>(std::lower_bound(remaining.begin(), remaining.end(),
+            first + staged) - remaining.begin()) : std::min<std::size_t>(capacity, remaining.size());
+        const auto group = remaining.first(width);
+        remaining = remaining.subspan(group.size());
+        for (std::size_t i = 0; i < ids.size(); ++i)
+            masked[i] = !group.empty() && ids[i] >= group.front() && ids[i] <= group.back() ? ids[i] : experts;
+        pass(group, masked, remaining.empty(), staged != 0U);
+        staged = 0;
+    } while (!remaining.empty());
 }
 constexpr std::uint64_t uma_floor = 23ULL << 29;
 
@@ -125,7 +152,10 @@ public:
                 ds41::GateUpView gate, ds41::RoutesProductView down, void* stream);
     void bind_warm(const ::strix::exec::SpanPolicy& policy);
     void hold(unsigned layer, unsigned end, bool lookahead);
-    unsigned prompt_rows() const;
+    unsigned prompt_experts() const;
+    void stage_prompt(unsigned layer);
+    unsigned join_prompt(unsigned layer);
+    void lookahead_prompt(unsigned layer, unsigned end, void* stream);
     void hold_union(unsigned layer, std::span<const unsigned> ids, unsigned k, double coverage, unsigned warm,
                     std::span<const unsigned> predictions);
     void hint_window(std::span<const std::uint32_t> tokens);

@@ -11,12 +11,12 @@ int main() {
     if (native_exposed_gbps(8000, 2000) != 4.0 || native_exposed_gbps(8000, 0) != 0.0) return 25;
     using strix::deepseek41::native_buffer_slots;
     using strix::deepseek41::native_slot_budget;
-    constexpr auto off = native_slot_budget(5221, 37, false, 240, 6);
-    constexpr auto on = native_slot_budget(5221, 37, true, 240, 6);
+    constexpr auto off = native_slot_budget(5221, 37, false, 240);
+    constexpr auto on = native_slot_budget(5221, 37, true, 240);
     static_assert(off.residents == on.residents && on.residents == 5184);
-    static_assert(off.prompt_rows == 0 && on.prompt_rows == 10);
-    static_assert(native_slot_budget(5296, 48, true, 80, 6).residents * 2 == 10496);
-    static_assert(native_slot_budget(5296, 48, true, 27, 6).prompt_rows == 4);
+    static_assert(off.prompt_experts == 0 && on.prompt_experts == 240);
+    static_assert(native_slot_budget(5296, 48, true, 80).residents * 2 == 10496);
+    static_assert(native_slot_budget(5296, 48, true, 27).prompt_experts == 27);
     static_assert(strix::deepseek41::uma_floor == 11776ULL << 20);
     constexpr auto test_stride = 16ULL << 20;
     static_assert(native_buffer_slots(1, test_stride, 5, 8) == 37);
@@ -79,6 +79,30 @@ int main() {
             for (unsigned i = 0; i < 192; ++i) {
                 ids[2 * i] = i + 192;
                 ids[2 * i + 1] = i;
+            }
+            // Repeated routes on both sides of the peer/own boundary, partial
+            // last lease, and a rank with no local requests.
+            for (unsigned n : {1U, 8192U}) for (unsigned staged : {0U, 93U}) {
+                std::vector<unsigned> prompt(n * 6), visits(prompt.size()), loads(384);
+                for (unsigned i = 0; i < prompt.size(); ++i) prompt[i] = n == 1 ? i : ids[i % ids.size()];
+                unsigned reductions = 0;
+                strix::deepseek41::native_prompt_groups(prompt, 384, slice.first, slice.count, 60, staged,
+                    [&](auto group, const auto& masked, bool last, bool ready) {
+                        if (group.size() > (ready ? staged : 60U) || reductions) throw std::logic_error("lease");
+                        for (auto id : group) ++loads.at(id);
+                        for (unsigned i = 0; i < masked.size(); ++i) {
+                            if (masked[i] == 384) continue;
+                            if (masked[i] != prompt[i] || !std::binary_search(group.begin(), group.end(), masked[i]))
+                                throw std::logic_error("slot");
+                            ++visits[i];
+                        }
+                        reductions += last;
+                    });
+                if (reductions != 1) return 26;
+                for (unsigned i = 0; i < prompt.size(); ++i) {
+                    const unsigned owned = prompt[i] >= slice.first && prompt[i] < slice.first + slice.count;
+                    if (loads[prompt[i]] != owned || visits[i] != owned) return 27;
+                }
             }
             const auto routes = strix::ds41::build_prefill_expert_assignments(
                 ids, 64, 6, 384, 192, 16, slice.first, slice.first + slice.count);

@@ -1,4 +1,5 @@
 #pragma once
+#include <stdexcept>
 
 // Device side of the deepseek41 prefill experts (gfx1151, wave32, v_wmma_i32_16x16x16_iu8).
 //
@@ -207,6 +208,23 @@ public:
     // Routes, gate/up and down of chunk c (the owned experts), then y = (shared + low) + high of its
     // rows (requires every expert) ...
     void enqueue_combine(const PrefillMoeInputs& in, std::uint32_t chunk, float* y, void* stream);
+    // A masked route list writes only its original top-k slots. Keep those
+    // products across expert partitions and reduce once with the unmasked ids.
+    void enqueue_partition(const PrefillMoeInputs& routes, const PrefillMoeInputs& original,
+                           float* slots, float* output, unsigned half, bool combine, void* stream) {
+        if (!slots || !routes.rows || routes.rows > chunk_rows_ || routes.rows != original.rows)
+            throw std::invalid_argument("ds41 prefill: invalid expert partition");
+        struct Restore {
+            float*& target;
+            float* saved;
+            ~Restore() { target = saved; }
+        } restore{raw_, raw_};
+        raw_ = slots;
+        experts_rows(routes, 0U, routes.rows, stream);
+        if (!output) return;
+        if (combine) enqueue_combine_slots(original, output, stream);
+        else half_from_slots(original, half, output, stream);
+    }
     // The slot rows of a routed pass that is not this class's own (the shared W4A4 body, STRIX_MOE_EXPERT_GEMM=w4a4): they are
     // written to raw_slots() (row * top_k + slot, `hidden` floats each, at most chunk_rows rows, unweighted); this builds the
     // routes' combine order for `in` (rows <= chunk_rows, a view of one chunk) and runs the same combine on them. Every expert.

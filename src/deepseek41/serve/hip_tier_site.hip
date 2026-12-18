@@ -89,7 +89,10 @@ struct HipTierSite::State {
     std::vector<::strix::moe::SubsetSource> sources;
     std::mutex boundary;
     ::strix::tier::Protection protection;
-    unsigned prompt_rows = 0;
+    unsigned prompt_experts = 0, prompt_prefix = 0;
+    unsigned prompt_room = 0;
+    std::vector<std::int32_t> prompt_ahead;
+    unsigned prompt_full = 0, prompt_split = 0, prompt_refused = 0;
     unsigned long long* heat = nullptr;
     std::string save_path, sha;
 
@@ -170,9 +173,26 @@ struct HipTierSite::State {
                          static_cast<unsigned long long>(stats.landing_promoted),
                          static_cast<unsigned long long>(stats.landing_late));
 #endif
+        if (prompt_experts) {
+            ts_dg_stats totals{};
+            if (ts_stats_dg(ctx.get(), &totals) == TS_OK)
+                std::fprintf(stderr, "native prompt: full=%u split=%u refused=%u make_resident_reads=%llu copies=%llu\n",
+                             prompt_full, prompt_split, prompt_refused,
+                             static_cast<unsigned long long>(totals.mkres_file_reads),
+                             static_cast<unsigned long long>(totals.resident_units));
+        }
         if (heat) (void)hipFree(heat);
         graphs.reset();
         if (ready) (void)hipFree(ready);
+    }
+    std::array<bool, experts> prompt_residents(unsigned layer) const {
+        std::array<bool, experts> present{};
+        std::vector<ts_dg_unit> units(layers * local_count);
+        unsigned total = 0;
+        require_ts(ts_dg_residency(ctx.get(), units.data(), static_cast<unsigned>(units.size()), &total));
+        for (unsigned i = 0; i < total; ++i)
+            if (units[i].gated == static_cast<int>(layer)) present.at(static_cast<unsigned>(units[i].unit)) = true;
+        return present;
     }
     void protect_sweep() {
         if (!mapped_slots || ::strix::env_flag_default_off("DG_PREFILL_TRANSIENT")) return;
@@ -352,9 +372,9 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
         if (transient)
             o.dg_spare_slots = std::min<unsigned>(layers * b.dynamic_slots_per_layer,
                                                   static_cast<unsigned>(totals.n_disk + reserve));
-        const auto budget = native_slot_budget(totals.n_resident, reserve, transient, o.dg_spare_slots, top_k);
-        s.prompt_rows = budget.prompt_rows;
-        if (transient && !s.prompt_rows) throw std::runtime_error("native experts: insufficient transient slots");
+        const auto budget = native_slot_budget(totals.n_resident, reserve, transient, o.dg_spare_slots);
+        s.prompt_experts = budget.prompt_experts;
+        if (transient && !s.prompt_experts) throw std::runtime_error("native experts: insufficient transient slots");
         if (!budget.residents) throw std::runtime_error("native experts: insufficient UMA for readers");
         std::vector<std::uint8_t> tiers(hot.size(), TS_TIER_DISK);
         for (std::size_t i = 0; i < budget.residents; ++i) tiers[hot[i]] = TS_TIER_RESIDENT;
@@ -381,13 +401,13 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     for (auto k : hot) initial.push_back({static_cast<int>(k/slice.count), static_cast<int>(k%slice.count)});
     o.dg_seed = initial.data();
     o.dg_seed_n = static_cast<unsigned>(initial.size());
-    const unsigned holds = s.prompt_rows ? 0U : 2U * slice.count;
+    const unsigned holds = s.prompt_experts ? 0U : 2U * slice.count;
     if (totals.n_resident < holds)
         throw std::runtime_error("native experts: insufficient UMA for two held layers");
     if (totals.n_disk && fixed.size() > totals.n_resident - holds)
         throw std::invalid_argument("fixed experts leave insufficient UMA for two held layers");
     const auto available = totals.n_resident - fixed.size();
-    s.warm_cap = s.prompt_rows || available <= 2*slice.count ? 0U :
+    s.warm_cap = s.prompt_experts || available <= 2*slice.count ? 0U :
         static_cast<unsigned>(std::min<std::uint64_t>(24,(available-2*slice.count)/layers));
     if (totals.n_disk && ::strix::env_flag_default_off("DG_PREFILL_TRANSIENT")) s.warm_cap = 0;
     ts_ctx* ctx = nullptr;
@@ -511,7 +531,95 @@ void HipTierSite::hold(unsigned layer, unsigned end, bool lookahead) {
         s.staged = next;
     });
 }
-unsigned HipTierSite::prompt_rows() const { return state_->prompt_rows; }
+unsigned HipTierSite::prompt_experts() const { return state_->prompt_experts; }
+// Dense sweeps know the layer before attention starts. Lease the longest
+// prefix that fits the billed spares, counting only absent experts. A
+// capacity refusal changes no holds, so a conservative demand pass is safe.
+void HipTierSite::stage_prompt(unsigned layer) {
+    auto& s = *state_;
+    if (s.loading.valid() || (s.held != layers && s.held != layer)) throw std::logic_error("overlapping prompt leases");
+    s.prompt_prefix = 0;
+    s.loading = std::async(std::launch::async, [&s, layer] {
+        require_hip(hipSetDevice(s.device));
+        std::lock_guard lock(s.boundary);
+        const auto present = s.prompt_residents(layer);
+        std::array<std::int32_t, experts> ids{};
+        // The carried prefix is already present, but still occupies spares.
+        const auto carried = std::exchange(s.prompt_ahead, {});
+        unsigned width = 0, misses = static_cast<unsigned>(carried.size());
+        for (; width < s.local_count; ++width) {
+            if (!present[width] && ++misses > s.prompt_experts) break;
+            ids[width] = static_cast<std::int32_t>(width);
+        }
+        // Each borrowed id gets one demand. Asking again would train the
+        // promotion policy on a scheduling detail instead of route reuse.
+        std::vector<std::int32_t> demand;
+        std::set_difference(ids.begin(), ids.begin() + width, carried.begin(), carried.end(),
+                            std::back_inserter(demand));
+        const auto status = demand.empty() ? TS_OK :
+            s.protection.apply(ts_dg_make_resident, s.ctx.get(), static_cast<int>(layer),
+                               demand.data(), static_cast<int>(demand.size()));
+        if (status == TS_E_CAPACITY) {
+            if (s.held == layer) {
+                require_ts(s.protection.apply(ts_dg_keep, s.ctx.get(), static_cast<int>(layer), nullptr, 0));
+                s.held = layers;
+            }
+            ++s.prompt_refused;
+            return;
+        }
+        require_ts(status);
+        if (!carried.empty())
+            require_ts(s.protection.apply(ts_dg_keep, s.ctx.get(), static_cast<int>(layer),
+                                          ids.data(), static_cast<int>(width)));
+        s.prompt_room = s.prompt_experts - std::min(misses, s.prompt_experts);
+        s.prompt_prefix = width;
+        s.held = layer;
+        s.partial_hold = width != s.local_count;
+        if (s.partial_hold) ++s.prompt_split;
+        else ++s.prompt_full;
+#ifdef STRIX_TS_PROMPT_LANDINGS
+        // The landing queue is separate from slot ownership. Submit the
+        // overflow while this prefix runs. Demand joins matching reads.
+        if (s.partial_hold) {
+            std::iota(ids.begin() + width, ids.end(), static_cast<std::int32_t>(width));
+            require_ts(ts_dg_prefetch_landings(s.ctx.get(), static_cast<int>(layer), ids.data() + width,
+                                               static_cast<int>(s.local_count - width)));
+        }
+#endif
+    });
+}
+unsigned HipTierSite::join_prompt(unsigned layer) {
+    auto& s = *state_;
+    s.loading.get();
+    if (s.prompt_prefix && s.held != layer) throw std::logic_error("wrong prompt lease");
+    return s.prompt_prefix;
+}
+void HipTierSite::lookahead_prompt(unsigned layer, unsigned end, void* stream) {
+    auto& s = *state_;
+    // A whole-layer hold protects all its slots and table entries. Only
+    // unused spares can be leased by the next layer during this MoE pass.
+    // advance joins this work before releasing the current layer.
+    if (s.prompt_prefix == s.local_count && s.prompt_room && layer + 1U < end) {
+        // A merged keep can trigger a whole-table upload. The current
+        // kernels use a private snapshot, completed before any publication.
+        require_hip(hipStreamSynchronize(static_cast<hipStream_t>(stream)));
+        s.loading = std::async(std::launch::async, [&s, next = layer + 1U] {
+            require_hip(hipSetDevice(s.device));
+            std::lock_guard lock(s.boundary);
+            const auto present = s.prompt_residents(next);
+            std::vector<std::int32_t> ahead;
+            for (unsigned e = 0; e < s.local_count && ahead.size() < s.prompt_room; ++e)
+                if (!present[e]) ahead.push_back(static_cast<std::int32_t>(e));
+            if (ahead.empty()) return;
+            const auto status = s.protection.apply(ts_dg_make_resident, s.ctx.get(), static_cast<int>(next),
+                                                   ahead.data(), static_cast<int>(ahead.size()));
+            if (status == TS_E_CAPACITY) return;
+            require_ts(status);
+            s.prompt_ahead = std::move(ahead);
+            s.staged = next;
+        });
+    }
+}
 void HipTierSite::hold_union(unsigned layer, std::span<const unsigned> ids, unsigned k, double coverage, unsigned warm,
                              std::span<const unsigned> predictions) {
     auto& s = *state_;
@@ -610,6 +718,7 @@ void HipTierSite::drain(void* stream) noexcept {
     }
     std::lock_guard lock(s.boundary);
     s.retiring.clear();
+    s.prompt_ahead.clear();
     if (s.held == layers && s.staged == layers) return;
     // Cancellation may arrive between chunks. Never recycle a live slot.
     if (hipStreamSynchronize(static_cast<hipStream_t>(stream)) != hipSuccess) return;
