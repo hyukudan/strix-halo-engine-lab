@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/tier/runtime_tier_plan.hpp"
 #include "strix/spec/expert_window.hpp"
 
 #include "strix/deepseek41_attention_state.hpp"
@@ -97,6 +98,8 @@ std::uint64_t batch_pool_free_bytes(const Ranges& ranges, const Roles& roles, co
 struct BatchForwardOptions {
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
     std::filesystem::path native_experts;
+    ::strix::tier::Options tier_options;
+    std::string tier_sha256;
 #endif
     bool allow_graphs = true;
     bool cohort_graphs = false;  // receipt owner for the shared decoder
