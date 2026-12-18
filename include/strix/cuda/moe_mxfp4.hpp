@@ -16,5 +16,7 @@ struct Mxfp4Routes {
     const std::int32_t* slot_of = nullptr;
     unsigned first = 0;
 };
+// Single union group, arena points directly at its slot.
+cudaError_t enqueue_mxfp4_stage(Mxfp4Routes view, cudaStream_t stream, bool fast, bool gate);
 cudaError_t enqueue_mxfp4(Mxfp4Routes view, cudaStream_t stream, bool fast = false);
 } // namespace strix::cuda::core
