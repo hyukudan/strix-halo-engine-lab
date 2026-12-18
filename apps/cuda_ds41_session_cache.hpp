@@ -191,7 +191,7 @@ inline bool compat_operational(const std::string& arg) {
         "--ref","--seqs-file","--chats","--chat-prompt","--chat-steps","--steps",
         "--phases","--import-state","--residency-save","--residency-seed","--warm",
         "--draft-device","--session-cache","--session-disk","--session-ram-bytes",
-        "--session-max-parked","--session-dir","--session-disk-bytes"}) if(arg==option)return true;
+        "--prefix-ring-mb","--prefix-ring-dir","--session-max-parked","--session-dir","--session-disk-bytes"}) if(arg==option)return true;
     return false;
 }
 inline bool compat_environment(std::wstring v) {

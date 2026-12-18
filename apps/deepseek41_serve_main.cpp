@@ -29,7 +29,7 @@
 //       [--connect-timeout 60] [--peer-timeout 60]
 //       [--serve-route auto|native|cohort] [--prefill-path rows|device] [--prefill-rows 4096] [--prefill-min 0]
 //       [--vision VISION.gguf|CHECKPOINT_DIR]
-//       [--prefix-cache-mb 512] [--prefix-cache-ceiling-mb M] [--prefix-block 256] [--prefix-reserve-mb 8192] [--import-parked 1] [--import-timeout-ms 300000]
+//       [--prefix-ring-mb 512] [--prefix-ring-dir DIR] [--prefix-cache-mb 512] [--prefix-cache-ceiling-mb M] [--prefix-block 256] [--prefix-reserve-mb 8192] [--import-parked 1] [--import-timeout-ms 300000]
 //       [--prefix-cache-dir DIR [--prefix-cache-disk-mb 0]] [--prefix-before-tail] [--prefix-session-snapshots]
 //       [--cache-profile agent|off] [--no-prefix-cache] [--no-prefix-disk] [--no-prefix-before-tail]
 //       [--no-prefix-session-snapshots] [--prefix-inrun-snapshots [--prefix-inrun-reach 0]] [--no-prefix-inrun-snapshots] (agent default)
@@ -3018,6 +3018,8 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         pf.set("prefills", serve::Json(st.prefills));
         pf.set("prefill_tokens", serve::Json(st.prefill_tokens));
         pf.set("cached_tokens", serve::Json(st.cached_tokens));
+        pf.set("restored_tokens", serve::Json(st.cached_tokens));
+        pf.set("fresh_tokens", serve::Json(st.prefill_tokens - st.cached_tokens));
         pf.set("prefill_seconds", serve::Json(st.prefill_seconds));
         if (!a.continuation_decline.empty()) pf.set("prefix_cache_declined", serve::Json(a.continuation_decline));
         if (a.prefix_cache_mb != 0U) {
@@ -5771,6 +5773,7 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
                      "  --layer-span-prefill | --no-layer-span-prefill (default on with native device prefill)\n"
                      "  --native-experts DIR/desc.json (b17, single or EP2)\n"
 #endif
+                     "  --prefix-ring-mb M [--prefix-ring-dir DIR] (128-token blocks, 512 MiB by default, 0 disables)\n"
                      "  --hybrid-proposer | --no-hybrid-proposer (native DSpark, default off)\n"
                      "  --pair-mode auto|replica|split|disaggregate --print-effective-config\n"
                      "  --vision VISION.gguf|CHECKPOINT_DIR [--rot-lut-pack PACK]\n"

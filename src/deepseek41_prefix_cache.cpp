@@ -1,6 +1,7 @@
 #include "strix/session/paired_disk_quota.hpp"
 #include "strix/ds41_fast_profile.hpp"
 #include "strix/deepseek41_prefix_cache.hpp"
+#include "strix/exec/prefix_ring.hpp"
 #include "strix/turbo.hpp"
 
 #include "strix/ds41_attention.hpp"
@@ -53,9 +54,7 @@ std::uint64_t fnv_bytes(const void* data, std::size_t n, std::uint64_t h) {
 }
 
 std::uint64_t chain(std::uint64_t parent, std::span<const std::uint32_t> block) {
-    std::uint64_t h = fnv_bytes(&parent, sizeof(parent), kFnvOffset);
-    h = fnv_bytes(block.data(), block.size() * 4U, h);
-    return h == 0U ? 1U : h;  // 0 means "no prefix"
+    return strix::exec::prefix_chain(parent, block);
 }
 
 // The parent of a chain's first block for a whole-prompt route pin (AttentionState::prompt_route): 0 for pin 0 (the

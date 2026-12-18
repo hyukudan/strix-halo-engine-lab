@@ -150,6 +150,7 @@
 #include "cuda_ds41_replica_vision.hpp"
 #include "cuda_ds41_replica_rows.hpp"
 #include "cuda_ds41_session_draft.hpp"
+#include "strix/exec/prefix_ring.hpp"
 #include "cuda_ds41_replica_budget.hpp"
 
 #include "strix/cuda/ds41_moe_v2.hpp"
@@ -526,6 +527,8 @@ int main(int argc, char** argv) {
     o.decode_ob_expand = o.decode_moe_expand = o.decode_qakv_s1 = o.decode_pdl = false;
     bool weight_dirs_given = false, weight_verify_given = false;
     o.engram_cache_mb = 512;  // decode Engram rows from RAM after their first read (the same bytes; storage stalls hit once)
+    // --prefix-ring-mb M / --prefix-ring-dir DIR opt named full prompts into
+    // aligned snapshots. Directory alone selects 512 MiB. Explicit zero wins.
     // --serve (design notes): the persistent worker; a request = the launch args + its runtime args
     std::string serve_dir, reset_cache = "warm";
     double serve_idle_s = 300.0;
@@ -535,6 +538,8 @@ int main(int argc, char** argv) {
     std::string warmup_graphs = "auto";                   // K list; every (K, rows, logits, capture) graph before ready
     std::string qual_dump;
     strix::ds41::session::Config session_config;
+    std::optional<std::uint64_t> prefix_ring_mb;
+    std::string prefix_ring_dir;
     bool qual = false;  // --qual: qualification records (every window row's token + logits FNV, prompt windows, chat token
                         // vectors and end states, draft confidences as bits); off = today's lines byte for byte
     std::vector<std::string> req_env;  // --env NAME=VALUE (request variables, applied at the request's start)
@@ -625,6 +630,8 @@ int main(int argc, char** argv) {
             if(a=="--session-cache"){session_config.enabled=v=="on";session_config.explicit_opt_in=v=="on";session_config.reason=v=="off"?"switch":"";}
             else session_config.disk=v=="on";
         }
+        else if (a == "--prefix-ring-mb") prefix_ring_mb = u32();
+        else if (a == "--prefix-ring-dir") prefix_ring_dir = next();
         else if (a == "--session-ram-bytes") session_config.ram=strix::ds41::session::unsigned_value(next());
         else if (a == "--session-max-parked") session_config.max_parked=strix::ds41::session::unsigned_value(next());
         else if (a == "--session-dir") session_config.dir=next();
@@ -1411,6 +1418,7 @@ int main(int argc, char** argv) {
         field("profile", profile_json());
         if (session_policy) {
         field("session_cache",session_config.enabled);field("session_disk",session_config.enabled&&session_config.disk);
+        field("prefix_ring_mb",prefix_ring_mb.value_or(prefix_ring_dir.empty()?0:512));
         field("session_ram_bytes",session_config.ram==UINT64_MAX?0:session_config.ram);field("session_max_parked",session_config.max_parked);
         field("session_explicit_opt_in",session_config.explicit_opt_in);str("session_route","rtx-tp1-decode-rows");
         field("session_disk_bytes",session_config.disk_bytes);str("session_dir",session_config.dir.string());
@@ -1455,6 +1463,10 @@ int main(int argc, char** argv) {
     if (!std::isfinite(arena_headroom_gib) || arena_headroom_gib < 0.0 || arena_headroom_gib > 1024.0)
         usage("--arena-headroom-gib must be finite in 0..1024");
     const bool serving = !serve_dir.empty();
+    const auto ring_bytes = prefix_ring_mb.value_or(prefix_ring_dir.empty() ? 0 : 512) << 20;
+    if (ring_bytes && (!serving || !session_config.enabled))
+        usage("--prefix-ring-mb / --prefix-ring-dir require --serve with session caching");
+    strix::exec::PrefixRing prefix_ring(ring_bytes, prefix_ring_dir);
     if (serve_session_mib && !serving) usage("--serve-session-mib requires --serve");
     if (serving && max_positions_arg == 0) usage("--serve needs --max-positions N (the absolute capacity every request and its fresh reference share)");
     if (serving && max_rows == 0) usage("--serve needs --max-rows R");
@@ -1946,6 +1958,7 @@ int main(int argc, char** argv) {
             using sc::Resources::Resources;
             std::unique_ptr<attn::ExportCapture> capture[2];
             unsigned capture_slot = 0;
+            std::string model_sha, seed_sha;
             [[nodiscard]] std::uint64_t pinned_bytes() const {
                 std::uint64_t bytes = 0;
                 for (const auto& c : capture) if (c) bytes += c->pinned_bytes();
@@ -4166,7 +4179,10 @@ int main(int argc, char** argv) {
                            sc::sha(std::span<const std::uint8_t>(record.data()+mark,record.size()-mark)).substr(0,16);
                     mark=record.size();
                 };
-                sc::text(record,session_resources->hashes.full(model,progress));part("model");
+                session_resources->model_sha=session_resources->hashes.full(model,progress);
+                sc::text(record,session_resources->model_sha);part("model");
+                if(ring_bytes)session_resources->seed_sha=sc::sha(strix::deepseek41::serialize_attention_state(
+                    session_seed_holder.materialize(imported0)));
                 sc::text(record,draft_file.empty()?"no-drafter":session_resources->hashes.full(draft_file,progress));part("draft");
 #ifdef _WIN32
                 std::vector<wchar_t> exe(32768);
@@ -4273,6 +4289,9 @@ int main(int argc, char** argv) {
                     std::vector<std::uint32_t> session_tokens,session_prefix,session_output;
                     std::vector<std::uint32_t> full_history;
                     bool automatic=false,history_hit=false,recompute=false;
+                    std::optional<strix::exec::PrefixIdentity> ring_key;
+                    bool ring_eligible=false;
+                    std::size_t restored_tokens=0;
                     std::optional<std::decay_t<decltype(launch_runtime)>> runtime;
                     std::string session_result="null";
                     std::ofstream session_logits,session_token_dump;
@@ -4296,7 +4315,7 @@ int main(int argc, char** argv) {
                         session_config.resolve_ram();session_total_budget=session_config.ram;
                         session_operational=session_supported&&session_bound<=session_total_budget&&
                             session_reserve<=session_total_budget-session_bound&&
-                            session_reserve+session_bound+capture_pair<=sc::host_memory(true)&&
+                            session_reserve+session_bound+capture_pair+ring_bytes<=sc::host_memory(true)&&
                             tier->host_bytes()+p.pinned_bytes()+capture_pair<=static_cast<std::uint64_t>(max_pinned_gib*1073741824.0);
                         session_admission_checked=true;
                         if(!session_operational)session_config.off("insufficient host memory for configured context");
@@ -4381,10 +4400,48 @@ int main(int argc, char** argv) {
                             if(c.dspark){sc::DraftState d;d.start=d.next=session_seed.position;for(auto& r:d.rings)r.resize(128*528);session_request->session_input->snapshot.drafter=d.encode();}
                             saved=session_seed;
                         }
+                        // The GGUF digest also binds its embedded tokenizer. The session
+                        // compatibility digest covers numerical switches, hardware and drafter.
+                        auto& req=*session_request;
+                        if(req.ring_eligible) {
+                            const auto& res=*session_resources;
+                            req.ring_key=strix::exec::PrefixIdentity{res.model_sha,res.model_sha,
+                                res.compat+res.seed_sha+std::to_string(c.dspark)+"/"+std::to_string(c.fixed),
+                                "fp8/40/136x528/288/68/"+std::to_string(o.max_positions),"tp1/ep1/rank0"};
+                            // A cold aligned prompt also needs the session producer so it
+                            // can capture its boundary before generating the answer.
+                            const auto stride=strix::exec::prefix_block_tokens;
+                            if(history.size()/stride*stride>saved.tokens.size())req.recompute=false;
+                            strix::exec::PrefixSnapshot image;
+                            const auto hit=prefix_ring.restore(*req.ring_key,history,image);
+                            if(hit.restored_tokens>saved.tokens.size()) {
+                                try {
+                                    sc::Snapshot candidate;
+                                    candidate.compat=res.compat;
+                                    candidate.frontier=sc::Frontier::decode(image.frontier);
+                                    candidate.attention=std::move(image.kv);
+                                    candidate.drafter=std::move(image.drafter);
+                                    session_validate(candidate);
+                                    auto state=strix::deepseek41::deserialize_attention_state(candidate.attention);
+                                    sc::require(state.position==hit.restored_tokens && candidate.frontier.dspark==c.dspark &&
+                                        candidate.frontier.fixed==c.fixed && std::equal(state.tokens.begin(),state.tokens.end(),history.begin()),
+                                        "prefix state mismatch");
+                                    req.session_input->snapshot=std::move(candidate);
+                                    req.session_input->generation=0;
+                                    saved=std::move(state);
+                                    req.recompute=false;
+                                    req.history_hit=true;
+                                } catch(const std::exception& e) {
+                                    std::cerr<<"prefix ring rejected snapshot: "<<e.what()<<"\n";
+                                }
+                            }
+                        }
+                        req.restored_tokens=saved.tokens.size();
                         session_request->session_tokens.assign(history.begin()+saved.tokens.size(),history.end());
                         if(session_request->history_hit)++session_hits;else ++session_misses;
                     } else if(c.op=="turn") {
                         ++session_hits;
+                        session_request->restored_tokens=session_request->session_input->snapshot.frontier.consumed;
                     }
                     session_validate(session_request->session_input->snapshot);
                     session_read_verify_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-tr).count();
@@ -4547,7 +4604,28 @@ int main(int argc, char** argv) {
                                 consume(session_request->session_prefix);++f.turns;
                                 // L reaches P here: no capture, checkpoint, import or reset.
                             }
-                            consume(session_request->session_tokens);
+                            // Split only at the last complete block. The attention codec
+                            // includes token history (Engram), KV, index and compressor carry.
+                            const auto& req=*session_request;
+                            const auto block=strix::exec::prefix_block_tokens;
+                            const auto end=req.full_history.size()/block*block;
+                            if(req.ring_key && end>req.restored_tokens) {
+                                const auto cut=req.session_tokens.begin()+(end-req.restored_tokens);
+                                consume({req.session_tokens.begin(),cut});
+                                auto boundary=f;
+                                boundary.accepted=boundary.consumed=end;
+                                boundary.pending=next;
+                                boundary.draft=c.dspark?end:0;
+                                auto snap=session_capture_now(boundary);
+                                session_validate(snap);
+                                strix::exec::PrefixSnapshot image;
+                                image.causal_length=end;
+                                image.kv=std::move(snap.attention);
+                                image.drafter=std::move(snap.drafter);
+                                image.frontier=boundary.encode();
+                                prefix_ring.store(*req.ring_key,std::span(req.full_history).first(end),image);
+                                if(cut!=req.session_tokens.end())consume({cut,req.session_tokens.end()});
+                            } else consume(req.session_tokens);
                             io.logits=session_request->session_logits.is_open() || chat_logits;
                             // A session publishes its pending token first. Project no drafts while
                             // the guard is live, but keep the drafter state current for the answer.
@@ -4644,6 +4722,8 @@ int main(int argc, char** argv) {
                     for(std::size_t j=0;j<session_request->session_output.size();++j)output_ids<<(j?",":"")<<session_request->session_output[j];
                     output_ids<<"]";
                     session_request->session_result="{\"tokens\":"+output_ids.str()+",\"session\":"+rs::json_str(c.id)+",\"operation\":"+rs::json_str(c.op=="restore"?"resume":c.op)+
+                        ",\"restored_tokens\":"+std::to_string(session_request->restored_tokens)+
+                        ",\"fresh_tokens\":"+std::to_string(session_request->session_tokens.size()+session_request->session_prefix.size())+
                         ",\"history_hit\":"+(session_request->history_hit?"true":"false")+
                         ",\"recomputed\":"+(session_request->recompute?"true":"false")+
                         ",\"durability\":"+rs::json_str(c.op=="checkpoint"?c.durability:"ram")+
@@ -4679,6 +4759,8 @@ int main(int argc, char** argv) {
                             auto& r=*session_request;r.automatic=true;
                             r.session_command.id=sc::automatic_name(args);
                             rs::check_request_args(args);parse_args(args);
+                            // automatic_name admits no numerical overrides.
+                            r.ring_eligible=ring_bytes && image_file.empty() && !qual;
                             if (phases_arg == "auto") phases_arg = "chats0";
                             prepare_request();note_plain(*name);
                             sc::require(phases.size()==1&&chats_arg.find(',')==std::string::npos,"named prompt requires one phase and chat");
