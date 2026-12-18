@@ -12,8 +12,8 @@ class SubsetStreamer {
         unsigned char *host{}, *device{};
         hipEvent_t consumed{};
         ~Buffer() {
-            if (consumed) hipEventDestroy(consumed);
-            if (host) hipHostFree(host);
+            if (consumed) (void)hipEventDestroy(consumed);
+            if (host) (void)hipHostFree(host);
         }
     } buffers[2];
     moe::ReadySubsets runner;
@@ -53,7 +53,7 @@ public:
                 return true;
             }, hits);
         } catch (...) {
-            hipStreamSynchronize(compute);
+            (void)hipStreamSynchronize(compute);
             throw;
         }
     }

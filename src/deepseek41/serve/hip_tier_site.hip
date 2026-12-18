@@ -176,9 +176,10 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
             Spans{{0,matrix},{2*matrix,matrix}}, Spans{{matrix,matrix}});
         for (const auto& bank : field(doc, "layers").as_array()) {
             const auto& part = field(bank, "parts").as_array().front();
-            const auto& file = field(doc, "sources").as_array().at(field(part,"source").as_int());
+            const auto& file = field(doc, "sources").as_array().at(static_cast<std::size_t>(field(part,"source").as_int()));
             s.sources.push_back(::strix::moe::SubsetSource::open(field(file,"path").as_string().c_str(),
-                field(part,"offset").as_int(), field(part,"stride").as_int(), 3*matrix, slice.count));
+                static_cast<std::uint64_t>(field(part,"offset").as_int()),
+                static_cast<std::uint64_t>(field(part,"stride").as_int()), 3*matrix, slice.count));
         }
     }
     require_hip(hipMalloc(&s.ready, slice.count));
