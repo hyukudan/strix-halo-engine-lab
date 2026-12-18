@@ -24,8 +24,6 @@
 namespace strix::deepseek41 {
 namespace {
 constexpr unsigned layers = 40, experts = 384, top_k = 6;
-constexpr unsigned rows_per_part = TS_DG_MAX_IDS / top_k;
-constexpr unsigned ids_per_part = rows_per_part * top_k;
 constexpr std::uint64_t matrix = 5120ULL * 2304 / 32 * 17;
 void require_ts(ts_status status) {
     if (status != TS_OK) throw std::runtime_error(std::string("native experts: ") + ts_last_error());
@@ -117,11 +115,17 @@ struct HipTierSite::State {
         std::filesystem::rename(temp, save_path);
         std::fprintf(stderr, "native experts: saved %u residency keys to %s\n", n, save_path.c_str());
     }
+    unsigned ids_per_part = 0;
     bool short_b17 = false;
     using Cache = moe_core::B17HitGraphs<layers>;
     std::unique_ptr<Cache> graphs;
     std::uint8_t* ready = nullptr;
     std::array<double, layers> hits{};
+    unsigned long long demand = 0, missed = 0;
+    void report_demand() {
+        if (demand) std::fprintf(stderr, "native demand: lookups=%llu misses=%llu\n", demand, missed);
+        demand = missed = 0;
+    }
     std::array<double, layers> wait_per_row{};
     unsigned min_rows = 0;
     bool prior_enabled = false, hint_pending = false;
@@ -172,6 +176,7 @@ struct HipTierSite::State {
                          static_cast<unsigned long long>(stats.landing_promoted),
                          static_cast<unsigned long long>(stats.landing_late));
 #endif
+        report_demand();
         if (prompt_experts) {
             ts_dg_stats totals{};
             if (ts_stats_dg(ctx.get(), &totals) == TS_OK)
@@ -212,11 +217,16 @@ struct HipTierSite::State {
     }
 };
 HipTierSite::~HipTierSite() = default;
-HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice slice,
+HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice slice, unsigned row_capacity,
                          const ::strix::tier::Options& options, const std::string& sha, bool ooo_subset,
                          bool hit_graphs) : state_(std::make_unique<State>()) {
     auto& s = *state_;
     slice.validate();
+    // Decode exports at most the batch row capacity. Wider batches still
+    // use multipart exports. Prefill holds use a separate resident API.
+    const auto rows_per_part = std::min<unsigned>(row_capacity, TS_DG_MAX_IDS / top_k);
+    if (!rows_per_part) throw std::invalid_argument("empty native batch");
+    s.ids_per_part = rows_per_part * top_k;
     s.local_count = slice.count;
     s.first_expert = slice.first;
     auto doc = read_descriptor(path, s.desc, s.identity, false);
@@ -308,14 +318,20 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     const auto config = slice.lookahead(doc);
     constexpr spec::PrefetchGatePolicy policy;
     ts_plan* raw = nullptr;
-    if (slice.world == 2) {
+    const bool transient = ::strix::env_flag_default_off("DG_PREFILL_TRANSIENT");
+    if (slice.world == 2 && !transient) {
         ::ds41::strix_ep2::Rank ep{};
         require_ts(::ds41::strix_ep2::plan(d, slice.rank, rows_per_part, free, hot, ep, &raw));
         b = ep.budget;
         o = ep.options;
     } else {
+        // Transient EP uses the same sliced descriptor and landing policy
+        // as the standalone EP recipe, with the live per-rank UMA bound.
         ::ds41::Limits limits;
-        limits.skew_aware = !ranked.empty();
+        limits.world = slice.world;
+        limits.rank = slice.rank;
+        if (slice.world == 2) limits.unit_bytes = ::ds41::strix_ep2::unit_bytes;
+        limits.skew_aware = slice.world == 1 && !ranked.empty();
         limits.weights.clear(); // hot is already apportioned, including fixed slots
         require_ts(::ds41::plan_strix(d, free, hot, b, o, &raw, rows_per_part, limits));
     }
@@ -365,7 +381,6 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     // The single-rank recipe already reserves reset and reader buffers.
     if (totals.n_disk) {
         constexpr std::uint64_t stride = (3 * matrix + 4095) / 4096 * 4096;
-        const bool transient = ::strix::env_flag_default_off("DG_PREFILL_TRANSIENT");
         const auto reserve = native_buffer_slots(slice.world, stride, o.dg_landing_blocks, o.dg_disk_queue);
         // Keep the already billed global pool even for fully seeded layers.
         if (transient)
@@ -721,6 +736,7 @@ void HipTierSite::drain(void* stream) noexcept {
         s.loading = {};
     }
     std::lock_guard lock(s.boundary);
+    s.report_demand();
     s.retiring.clear();
     s.prompt_pending = layers;
     if (s.held == layers && s.staged == layers) return;
@@ -814,6 +830,8 @@ void HipTierSite::decode(unsigned layer, const std::uint32_t* ids, unsigned rows
         if (n > groups.size()) throw std::runtime_error("invalid native subset union");
         std::vector<unsigned> misses;
         for (unsigned j = 0; j < n; ++j) if (!ready.at(groups[j])) misses.push_back(j);
+        s.demand += n;
+        s.missed += misses.size();
         s.hits[layer] = n ? 1.0 - double(misses.size())/n : 1.0;
         gate.resident.hits = down.resident.hits = true;
         s.subsets->run(s.sources.at(layer), groups.data(), misses, queue,
@@ -871,6 +889,7 @@ void HipTierSite::decode(unsigned layer, const std::uint32_t* ids, unsigned rows
         }
         ids = gate.routes.experts;
     }
+    const auto ids_per_part = s.ids_per_part;
     const int parts = static_cast<int>((count + ids_per_part - 1) / ids_per_part);
     ts_dg_stats before{}, after{};
     require_ts(ts_stats_dg(ctx, &before));
@@ -928,6 +947,8 @@ void HipTierSite::decode(unsigned layer, const std::uint32_t* ids, unsigned rows
     if (rows && exposed(after) > exposed(before))
         s.wait_per_row[layer] = static_cast<double>(exposed(after) - exposed(before)) * 1e-9 / rows;
     const auto lookups = after.lookups - before.lookups;
+    s.demand += lookups;
+    s.missed += after.misses - before.misses;
     if (lookups) s.hits[layer] = 1.0 - static_cast<double>(after.misses - before.misses) / static_cast<double>(lookups);
     // A promoted unit also satisfied a miss. Do not count unused speculative
     // reads toward the effective demand rate.

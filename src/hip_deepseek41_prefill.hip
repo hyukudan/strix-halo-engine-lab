@@ -995,9 +995,13 @@ struct DevicePrefill::Impl : LayerTemps {
             make(sq.prefill_capacity, 0U, sq.ring16, sq.kv16);
         }
         // The flash runs join on the main stream before attention hc_post.
-        // On the external route the inactive residual is free for this entire phase.
+        // External and transient native routes leave the other residual idle here.
         const auto flash_partial_elems = std::size_t{options.chunk_rows} * ds41::attn::kHeads * (2U + ds41::attn::kHeadDim);
-        if (!flash_partial.p && (!external_moe_only || flash_partial_elems > std::min(streams[0].n, streams[1].n)))
+        bool borrow = external_moe_only;
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+        borrow |= options.native && options.native->prompt_experts();
+#endif
+        if (!flash_partial.p && (!borrow || flash_partial_elems > std::min(streams[0].n, streams[1].n)))
             flash_partial = Dev<float>(flash_partial_elems);
     }
     // Group pass (run_group; PrefillOptions::group_members > 0): one sequence state per member beside the full-size one
@@ -1925,7 +1929,6 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     m.prefill_capacity = static_cast<std::uint32_t>(T + W + attn::kWindow);
     m.prefill_ring = Dev<std::uint8_t>(std::size_t{m.prefill_capacity} * attn::kWindowEntryBytes);
     m.prefill_ring.zero(m.stream);
-    if (m.options.fast_attention && m.options.fast_attention_flash) m.prepare_flash_mirrors();
     check(hipEventCreateWithFlags(&m.chunk_ready, hipEventDisableTiming), "event");
     check(hipEventCreateWithFlags(&m.index_ready, hipEventDisableTiming), "event");
     check(hipStreamCreateWithFlags(&m.comm_stream, hipStreamNonBlocking), "comm stream");
@@ -1933,6 +1936,12 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     check(hipEventCreateWithFlags(&m.half_received, hipEventDisableTiming), "event");
     check(hipEventCreateWithFlags(&m.gather_ready, hipEventDisableTiming), "event");
     check(hipEventCreateWithFlags(&m.gathered, hipEventDisableTiming), "event");
+    bool transient_native = false;
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    transient_native = options.native && options.native->prompt_experts();
+#endif
+    const bool flash_mirrors = m.options.fast_attention && m.options.fast_attention_flash;
+    if (flash_mirrors && !transient_native) m.prepare_flash_mirrors();
     m.lanes.resize(options.attention_lanes);
     for (auto& ln : m.lanes) {
         check(hipStreamCreateWithFlags(&ln.stream, hipStreamNonBlocking), "lane stream");
@@ -1967,6 +1976,7 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     m.router_stride = std::size_t{H} * c.n_routed_experts;
     m.streams[0] = Dev<float>(stream_rows * hc * H);
     m.streams[1] = Dev<float>(stream_rows * hc * H);
+    if (flash_mirrors && transient_native) m.prepare_flash_mirrors();
     if (options.draft_rows != 0U) {
         if (options.layers < 4U) throw std::invalid_argument("deepseek41 prefill: draft_rows needs at least 4 layers");
         for (int j = 0; j < 3; ++j) {
@@ -2001,7 +2011,9 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     if (m.external_moe_only && bank_rows)
         m.slot_offset = ds41::prefill_slot_offset(m.streams[0].n, R, bank_rows, c.num_experts_per_tok, c.hidden_size);
     const auto raw_elements = m.external_moe_only && !m.slot_offset ? bank_rows * K * H : 0U;
-    m.allocate_layer_temps(m.model, options, storage, m.q_banks, R < T, raw_elements);
+    // Native A8 has the same phase joins as the compact split path.
+    // Keep full row extents, sharing only disjoint layer lifetimes.
+    m.allocate_layer_temps(m.model, options, storage, m.q_banks, R < T || transient_native, raw_elements);
     if (bank_rows) {
         const auto raw_bytes = bank_rows * K * H * sizeof(float);
         const auto saved = (m.slot_offset || m.external_raw.p) && raw_bytes > m.raw_growth ? raw_bytes - m.raw_growth : 0U;
@@ -5655,7 +5667,13 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     // Reuse the normal raw arena for the first window. Only
                     // later windows need extra storage between partitions.
                     const unsigned head = std::min(MC, a.rows ? a.rows : b.rows);
-                    const auto extra = std::size_t{rows - head} * K * H;
+                    // After gather the next residual is dead until FFN hc_post.
+                    // Borrow whole windows only. The second view restarts its
+                    // window grid, even when the first ends with a short tail.
+                    auto& spare = m.streams[1 - m.cur];
+                    const auto capacity = spare.n / (std::size_t{K} * H);
+                    const auto end_row = native_residual_end(a.rows, rows, MC, capacity);
+                    const auto extra = (rows - end_row) * K * H;
                     if (partition_slots.n < extra) partition_slots = Dev<float>(extra);
                     if (partition_ids.n < n) partition_ids = Dev<unsigned>(n);
                     bool carried = false;
@@ -5682,7 +5700,9 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                                 auto part = original;
                                 const auto at = offset + r;
                                 part.ids = partition_ids.p + std::size_t{at} * K;
-                                auto* slots = at ? partition_slots.p + std::size_t{at - head} * K * H : moe.raw_slots();
+                                auto* slots = !at ? moe.raw_slots() : at < end_row ?
+                                    spare.p + std::size_t{at - head} * K * H :
+                                    partition_slots.p + (at - end_row) * K * H;
                                 moe.enqueue_partition(part, original, slots, last ? out + std::size_t{r} * H : nullptr,
                                                       moe_half, !m.distributed(), st);
                             }
