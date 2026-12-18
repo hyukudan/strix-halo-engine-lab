@@ -166,14 +166,14 @@ struct HipTierSite::State {
         if (ready) (void)hipFree(ready);
     }
     void protect_sweep() {
-        if (!mapped_slots) return;
+        if (!mapped_slots || ::strix::env_flag_default_off("DG_PREFILL_TRANSIENT")) return;
         // The context is between tokens, under boundary and before the
         // loader starts. Only use this map as advice, never as a payload
         // address. make_resident remains authoritative for every layer.
         auto rows = ::strix::exec::LayerSpanPrefill::sweep_keeps(layers, local_count, resident_slots,
             [&](unsigned l, unsigned e) { return mapped_slots[l * local_count + e] >= 0; });
         for (unsigned l = 0; l < layers; ++l) {
-            require_ts(ts_dg_keep(ctx.get(), static_cast<int>(l), rows[l].data(), static_cast<int>(rows[l].size())));
+            require_ts(protection.apply(ts_dg_keep, ctx.get(), static_cast<int>(l), rows[l].data(), static_cast<int>(rows[l].size())));
             warm[l].swap(rows[l]);
         }
     }
@@ -334,7 +334,15 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     // The single-rank recipe already reserves reset and reader buffers.
     if (totals.n_disk) {
         constexpr std::uint64_t stride = (3 * matrix + 4095) / 4096 * 4096;
-        const auto reserve = native_buffer_slots(slice.world, stride, o.dg_landing_blocks, o.dg_disk_queue);
+        auto reserve = native_buffer_slots(slice.world, stride, o.dg_landing_blocks, o.dg_disk_queue);
+        // Transient prefill cannot displace decode homes. Trade resident
+        // slots for two simultaneous whole-layer holds, keeping decode's
+        // existing spare allowance and the same total UMA allocation.
+        if (::strix::env_flag_default_off("DG_PREFILL_TRANSIENT")) {
+            const unsigned holds = 2U * slice.count;
+            o.dg_spare_slots = layers * b.dynamic_slots_per_layer + holds;
+            reserve += holds;
+        }
         if (totals.n_resident <= reserve) throw std::runtime_error("native experts: insufficient UMA for readers");
         std::vector<std::uint8_t> tiers(hot.size(), TS_TIER_DISK);
         for (std::size_t i = 0; i < totals.n_resident - reserve; ++i) tiers[hot[i]] = TS_TIER_RESIDENT;
@@ -369,6 +377,7 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     const auto available = totals.n_resident - fixed.size();
     s.warm_cap = available <= 2*slice.count ? 0U :
         static_cast<unsigned>(std::min<std::uint64_t>(24,(available-2*slice.count)/layers));
+    if (totals.n_disk && ::strix::env_flag_default_off("DG_PREFILL_TRANSIENT")) s.warm_cap = 0;
     ts_ctx* ctx = nullptr;
     require_ts(ts_open(d, &b, plan.get(), &o, &ctx));
     s.ctx.reset(ctx);
