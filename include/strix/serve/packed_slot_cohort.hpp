@@ -58,6 +58,12 @@ struct NoSlotDrafts {
 template <class Engine, class Drafts = NoSlotDrafts>
 class PackedSlotCohort final : public CohortBackend {
     static constexpr bool kDrafts = !std::is_same_v<Drafts, NoSlotDrafts>;
+    static constexpr bool kBoundedWindow = requires { Engine::kMaxSlotWindow; };
+    static constexpr std::uint32_t kSlotWindow = [] {
+        if constexpr (kBoundedWindow) return Engine::kMaxSlotWindow;
+        else return std::numeric_limits<std::uint32_t>::max();
+    }();
+    static_assert(kSlotWindow != 0U);
     static constexpr bool kDeviceSamples = requires(Engine& engine, TokenSampler& sampler) {
         { engine.sample_slot_row(std::uint32_t{}, sampler, std::uint64_t{}) } -> std::convertible_to<std::uint32_t>;
     };
@@ -110,10 +116,22 @@ public:
     [[nodiscard]] std::uint32_t lanes() const override { return slots_; }
     [[nodiscard]] std::uint32_t rows_per_forward() const override { return row_limit_; }
     [[nodiscard]] std::uint32_t max_batch_verify_rows() const override { return row_limit_; }
+    // A packed projection may tile across slots even when each sequence's
+    // attention lists can describe only one narrow window.
+    [[nodiscard]] std::uint32_t max_window(std::uint32_t lane) const override {
+        if constexpr (kBoundedWindow) return std::min(row_limit_, kSlotWindow);
+        else return CohortBackend::max_window(lane);
+    }
     [[nodiscard]] std::uint32_t max_positions() const override { return context_; }
     [[nodiscard]] bool prefill_emits_first() const override { return emits_first_; }
     [[nodiscard]] bool supports_final_logits() const override { return kLogits; }
+    [[nodiscard]] PromptLeafPlan prompt_leaf_plan() const override {
+        if constexpr (kLogits && kLaneState)
+            if (emits_first_) return {1U, static_cast<std::uint32_t>(logits_.size())};
+        return {};
+    }
     [[nodiscard]] bool reads_window_rows() const override { return kLogits; }
+    [[nodiscard]] bool reads_host_window_rows() const override { return kLogits; }
     [[nodiscard]] bool samples_on_device() const override { return kDeviceSamples; }
     [[nodiscard]] bool samples_windows_in_round() const override {
         return requires(Engine& engine, std::span<CohortSampleWindow> windows) { engine.sample_slot_windows(windows); };
@@ -157,13 +175,14 @@ public:
     [[nodiscard]] ForwardPromptRows forward_prompt_rows() const override {
         if (phase_.enabled) return CohortBackend::forward_prompt_rows();
         if (!ride_) return {};
-        return {row_limit_, 0, 0, context_, chunked_ ? row_limit_ : 0U};
+        return {row_limit_, kSlotWindow < row_limit_ ? kSlotWindow : 0U, 0, context_, chunked_ ? row_limit_ : 0U};
     }
     [[nodiscard]] PromptPieceRule prompt_piece_rule() const override { return pieces_; }
     [[nodiscard]] PrefillGroupCapacity prompt_group_capacity() const override {
         const auto rows = group_rows_ != 0U ? group_rows_ : prompt_rows_;
         const auto window = group_rows_ != 0U ? group_rows_ : row_limit_;
-        return {.members = prompt_members_, .rows = rows, .member_rows = rows, .windows = prompt_members_,
+        const auto member_rows = prompt_members_ > 1U ? std::min(rows, kSlotWindow) : rows;
+        return {.members = prompt_members_, .rows = rows, .member_rows = member_rows, .windows = prompt_members_,
                 .local_rows = rows, .window_rows = window, .reason = group_reason_, .burst_rows = group_rows_,
                 .max_rows_per_pass = rows, .max_members_per_pass = prompt_members_};
     }
@@ -200,6 +219,16 @@ private:
     void forward(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
                  std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top, std::uint32_t limit) {
         if (pending_groups_ != 0U) throw std::logic_error("packed cohort: unresolved verify window");
+        if constexpr (kBoundedWindow) {
+            // Validate before resetting a rider or replacing any previous row mappings.
+            if (prompts.size() != 1U || !groups.empty())
+                for (const auto& prompt : prompts)
+                    if (prompt.tokens.size() > kSlotWindow)
+                        throw std::invalid_argument("packed cohort prompt exceeds the slot window");
+            for (const auto& group : groups)
+                if (group.rows > kSlotWindow)
+                    throw std::invalid_argument("packed cohort verify exceeds the slot window");
+        }
         groups_.clear();
         ids_.clear();
         packed_rows_ = 0;
@@ -221,21 +250,33 @@ private:
         ids_.insert(ids_.end(), tokens.begin(), tokens.end());
         for (const auto& prompt : prompts)
             if (prompt.first) engine_.reset_slot(prompt.lane);
+        if constexpr (requires { engine_.set_serial_score_demand(true); }) {
+            // Serial decode has one group. The replica protocol carries reads_scores on both ranks.
+            if (groups.size() == 1U && prompts.empty()) engine_.set_serial_score_demand(groups.front().reads_scores);
+        }
         const auto eager = static_cast<std::uint32_t>(prompts.size());
         const auto picks = std::span(picks_).first(ids_.size());
-        if constexpr (requires { engine_.forward_slots(groups_, ids_, eager, picks, true); })
-            engine_.forward_slots(groups_, ids_, eager, picks, emits_first_ || !groups.empty());
+        const bool want_head = emits_first_ || !groups.empty();
+        const auto score_row0 = static_cast<std::uint32_t>(emits_first_ ? 0U : prompt_rows);
+        if constexpr (requires { engine_.forward_slots(groups_, ids_, eager, picks, want_head, score_row0); })
+            engine_.forward_slots(groups_, ids_, eager, picks, want_head, score_row0);
+        else if constexpr (requires { engine_.forward_slots(groups_, ids_, eager, picks, want_head); })
+            engine_.forward_slots(groups_, ids_, eager, picks, want_head);
         else
             engine_.forward_slots(groups_, ids_, eager, picks);
         pending_groups_ = groups.size();
         std::ranges::copy(std::span(picks_).subspan(prompt_rows, decode_rows), top.begin());
         if constexpr (kDrafts) {
+            selected_commit_ = false;
             if (drafts_.on()) {
                 const auto rows = engine_.slot_rows();
                 for (const auto& prompt : prompts)
                     drafts_.prompt(prompt.lane, prompt.first, drafts_.at(rows, starts_[prompt.lane]), prompt.tokens);
                 staged_.clear();
-                for (const auto& group : groups) staged_.push_back({group.lane, starts_[group.lane], group.rows});
+                for (const auto& group : groups) {
+                    staged_.push_back({group.lane, starts_[group.lane], group.rows});
+                    selected_commit_ |= group.output == CohortOutput::scores;
+                }
                 drafts_.stage(rows, staged_, ids_, std::span(picks_).first(ids_.size()));
             }
         }
@@ -261,6 +302,13 @@ public:
         pending_groups_ = 0U;
         if constexpr (kDrafts) drafts_.commit(keep);
     }
+    [[nodiscard]] bool selected_commit_pending() const override {
+        return pending_groups_ != 0U && selected_commit_;
+    }
+    void commit_selected(std::span<const std::uint32_t> keep, std::span<const std::uint32_t> terminal) override {
+        if constexpr (kDrafts) drafts_.select_successors(keep, terminal);
+        commit(keep);
+    }
     [[nodiscard]] bool aborts_verify_lanes() const override {
         if constexpr (requires { engine_.aborts_slot_windows(); }) return engine_.aborts_slot_windows();
         return false;
@@ -275,6 +323,7 @@ public:
         if constexpr (kDrafts) return drafts_.on();
         else return false;
     }
+    using CohortBackend::propose;  // the proposal overload forwards to this lane implementation
     void propose(std::uint32_t lane, std::uint32_t room, std::vector<std::uint32_t>& tokens,
                  std::vector<double>& probability) override {
         if constexpr (kDrafts) drafts_.propose(lane, room, tokens, probability);
@@ -331,6 +380,7 @@ private:
     std::vector<session::SlotRows> groups_;
     std::uint32_t packed_rows_ = 0;
     std::size_t pending_groups_ = 0;
+    bool selected_commit_ = false;
     std::vector<std::uint32_t> discard_counts_;
     Drafts drafts_;
     std::vector<typename Drafts::Staged> staged_;

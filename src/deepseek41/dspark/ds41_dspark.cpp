@@ -1,4 +1,5 @@
 #include "strix/spec/verify/greedy_prefix.hpp"
+#include "strix/spec/chain_window.hpp"
 #include "../../spec/dspark/markov_wave_dot.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark.hpp"
 
@@ -206,15 +207,27 @@ std::vector<std::uint8_t> kv_entries(const StageWeights& w, std::span<const floa
 
 std::vector<float> block_attention(std::span<const float> q, std::uint32_t rows, const Ring& ring, std::span<const std::uint8_t> block_entries,
                                    std::span<const float> sinks, std::uint64_t first) {
+    require(ring.next == first, "block attention geometry");
+    return block_attention_chained(q, rows, ring, {}, block_entries, sinks, first);
+}
+
+std::vector<float> block_attention_chained(std::span<const float> q, std::uint32_t rows, const Ring& ring,
+                                           std::span<const std::uint8_t> tail_entries, std::span<const std::uint8_t> block_entries,
+                                           std::span<const float> sinks, std::uint64_t first) {
     require(q.size() == static_cast<std::size_t>(rows) * q_width && block_entries.size() == static_cast<std::size_t>(rows) * entry_bytes &&
-                sinks.size() == heads && ring.next == first,
+                sinks.size() == heads && first >= ring.next && first - ring.next < window,
             "block attention geometry");
+    const auto tail_rows = static_cast<std::uint32_t>(tail_entries.size() / entry_bytes);
+    require(tail_entries.size() % entry_bytes == 0U && (tail_rows == 0U || tail_rows == first - ring.next), "block attention tail geometry");
     const std::uint64_t oldest = std::max<std::uint64_t>(first > window ? first - window : 0U, ring.start);
-    const auto ring_keys = static_cast<std::uint32_t>(first - oldest), keys = ring_keys + rows;
+    const auto ring_keys = static_cast<std::uint32_t>(ring.next > oldest ? ring.next - oldest : 0U), keys = ring_keys + tail_rows + rows;
     std::vector<std::span<const std::uint8_t>> key(keys);
     for (std::uint32_t j = 0; j < ring_keys; ++j)
         key[j] = std::span<const std::uint8_t>(ring.entries).subspan(((oldest + j) % window) * entry_bytes, entry_bytes);
-    for (std::uint32_t j = 0; j < rows; ++j) key[ring_keys + j] = block_entries.subspan(static_cast<std::size_t>(j) * entry_bytes, entry_bytes);
+    for (std::uint32_t j = 0; j < tail_rows; ++j)
+        key[ring_keys + j] = tail_entries.subspan(static_cast<std::size_t>(j) * entry_bytes, entry_bytes);
+    for (std::uint32_t j = 0; j < rows; ++j)
+        key[ring_keys + tail_rows + j] = block_entries.subspan(static_cast<std::size_t>(j) * entry_bytes, entry_bytes);
     // Decoded keys (exact values).
     std::vector<float> values(static_cast<std::size_t>(keys) * head_dim);
     for (std::uint32_t j = 0; j < keys; ++j)
@@ -264,6 +277,7 @@ std::vector<float> output_projection(const StageWeights& w, std::span<const floa
 }
 
 std::vector<float> moe(const StageWeights& w, std::span<const float> x, std::uint32_t rows) {
+    const auto experts = stage_experts(w);
     const auto router = reference_router(x, rows, hidden, w.router, experts, w.bias, w.bias_image, {}, top_k, route_scale);
     std::vector<A8Activation> xs;
     for (std::uint32_t r = 0; r < rows; ++r) xs.push_back(quantize_a8(x.subspan(static_cast<std::size_t>(r) * hidden, hidden)));
@@ -342,9 +356,20 @@ float markov_dot(const std::uint16_t* head_row, const float* e) noexcept {
 }
 
 Draft draft(const Weights& w, const State& state, std::uint32_t token, bool keep_logits, const Vocab& vocabulary) {
+    return draft_block(w, state, token, state.rings[0].next, nullptr, nullptr, keep_logits, vocabulary);
+}
+
+Draft draft_block(const Weights& w, const State& state, std::uint32_t token, std::uint64_t first, const BlockTail* tail, BlockTail* capture,
+                  bool keep_logits, const Vocab& vocabulary) {
     constexpr std::uint32_t rows = block_size;
     require(token < vocab, "draft token");
-    const auto first = state.rings[0].next;
+    const auto next = state.rings[0].next;
+    require(first >= next && first - next < window, "draft block position");
+    require(!tail || (tail->valid && tail->first == next && first == next + block_size), "draft block tail: block 1 entries at the ring's next");
+    if (capture) {
+        capture->first = first;
+        capture->valid = false;
+    }
     Draft out;
     out.tokens[0] = token;
     std::vector<float> streams(static_cast<std::size_t>(rows) * stream_width);
@@ -363,7 +388,9 @@ Draft draft(const Weights& w, const State& state, std::uint32_t token, bool keep
         auto q = q8_linear(sw.q_b, rms_norm(q8_linear(sw.q_a, x, rows), rows, sw.q_norm), rows);
         apply_rope(q, rows, head_dim, first, false);
         const auto block = kv_entries(sw, x, rows, first);
-        const auto o = block_attention(q, rows, state.rings[s], block, sw.sinks, first);
+        const auto tail_entries = tail ? std::span<const std::uint8_t>(tail->entries[s]) : std::span<const std::uint8_t>{};
+        const auto o = block_attention_chained(q, rows, state.rings[s], tail_entries, block, sw.sinks, first);
+        if (capture) capture->entries[s] = block;
         streams = hc_post(output_projection(sw, o, rows), streams, rows, attn_mix);
         const auto ffn_mix = hc_mixes(streams, rows, sw.hc_ffn_fn, sw.hc_ffn_scale, sw.hc_ffn_base);
         x = rms_norm(hc_pre(streams, rows, attn_mix, mix_count), rows, sw.ffn_norm);
@@ -372,7 +399,21 @@ Draft draft(const Weights& w, const State& state, std::uint32_t token, bool keep
         out.stage_out[s] = streams;
     }
     draft_head(w, streams, pre, out, keep_logits, vocabulary);
+    if (capture) capture->valid = true;
     return out;
+}
+
+ChainDraft chain_draft(const Draft& first, const Draft* second) {
+    ChainDraft c;
+    std::copy(first.tokens.begin(), first.tokens.end(), c.tokens.begin());
+    std::copy(first.confidence.begin(), first.confidence.end(), c.confidence.begin());
+    if (second) {
+        require(second->tokens[0] == first.tokens[block_size], "chain draft: block 2 starts from block 1's last draft");
+        std::copy(second->tokens.begin() + 1, second->tokens.end(), c.tokens.begin() + block_size + 1);
+        std::copy(second->confidence.begin(), second->confidence.end(), c.confidence.begin() + block_size);
+        c.drafted = chain_drafts;
+    }
+    return c;
 }
 
 VerifyOutcome verify_greedy(std::span<const std::uint32_t> drafts, std::span<const std::uint32_t> target) {
@@ -382,6 +423,31 @@ VerifyOutcome verify_greedy(std::span<const std::uint32_t> drafts, std::span<con
     out.committed_rows = out.accepted + 1U;
     out.next_token = target[out.accepted];
     return out;
+}
+
+VerifyOutcome verify_greedy_chain(std::span<const std::uint32_t> drafts, std::span<const std::uint32_t> target) {
+    require(target.size() == drafts.size() + 1U && drafts.size() <= chain_drafts, "chained verify window");
+    VerifyOutcome out;
+    out.accepted = static_cast<std::uint32_t>(spec::greedy_matching_prefix(drafts, target));
+    out.committed_rows = out.accepted + 1U;
+    out.next_token = target[out.accepted];
+    return out;
+}
+
+float block_survival(std::span<const float, block_size> confidence) {
+    float s = 1.0F;
+    for (const float c : confidence) s = s * sigmoid(c);
+    return s;
+}
+
+std::uint32_t choose_chain_drafts(const ChainDraft& chain, std::span<const float, chain_drafts + 1U> cost, std::uint32_t min_drafts,
+                                  std::uint32_t max_drafts) {
+    max_drafts = std::min(max_drafts, chain.drafted);
+    require(min_drafts <= max_drafts && max_drafts <= chain_drafts, "chained window bounds");
+    std::array<double, chain_drafts + 1U> c{};
+    for (std::uint32_t k = 0; k <= chain_drafts; ++k) c[k] = cost[k];
+    return spec::chain::choose(std::span<const double>(c), min_drafts, max_drafts,
+                               [&](std::uint32_t depth) { return static_cast<double>(sigmoid(chain.confidence[depth])); });
 }
 
 std::uint32_t choose_drafts(std::span<const float, block_size> confidence, std::span<const float, block_size + 1U> cost,

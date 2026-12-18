@@ -10,10 +10,16 @@ The registry describes model contracts. Check the installed executable and suppo
 | `strix doctor [--json]` | OS, CPU model, usable CPU ISA and AVX/AVX-512 OS state, RAM, runtime loading, Linux device-node access, installed support receipts and matrix-based package recommendations. |
 | `strix support [--family F] [--backend B] [--state S] [--json]` | Installed support matrix, rendered as Markdown or JSON. Filters match exact values. |
 | `strix devices [--json]` | Device declarations and observations from the shared discovery sources. Uses the same declaration lookup as engine startup. Discovery may be incomplete. |
+| `strix devices init [--output PATH]` | Create a validated `strix-devices-v1` declaration for detected GPUs with decode, prefill and replica roles. Existing files are preserved. |
 | `strix models list [--json]` | Model names and families from the registry |
 | `strix inspect MODEL [--json]` | Registered model description. Reads the descriptor metadata without opening a weight file. |
 | `strix plan MODEL --context N [--devices FILE] --json` | Read-only plan using declared budgets and existing deployment providers. It performs no device work. |
 | `strix update` or `strix rollback` | Prints “not available in this release” and exits 2 |
+
+Without `--output`, initialization uses `STRIX_DEVICES` or the default declaration path.
+Windows checks `%APPDATA%\strix\devices.toml` before `%ProgramData%\Strix\devices.toml`.
+Review the generated roles before launching. Discovery needs a PCI address or UUID for each GPU
+and initialization refuses an empty inventory.
 
 Doctor JSON contains a `checks` array. Each check has `name`, `status` (`ok`, `warn`, `fail`, or `skip`) and `detail`.
 Doctor matches support rows to the host OS and the architectures it discovers for available backends.
@@ -30,6 +36,16 @@ safetensors headers and the registered Gemma-family GGUF header through their de
 The CLI treats declared budgets as planning ceilings. The result is a plan and carries no measurement or runtime
 admission verdict. MiniMax layer-cut selection requires stage costs and qualification evidence. An unavailable
 provider, missing inputs, or a refused plan returns exit 2 with a reason.
+
+## Select a rot-lut pack
+
+Use `--rot-lut auto`, `--rot-lut off` or `--rot-lut PATH` before `--` on `strix run`, `strix serve`
+or `strix-serve`. Set it on each worker. `auto` requests sibling discovery subject to the model's
+profile and checkpoint checks. `off` overrides inherited pack settings for this launch.
+Explicit paths still require the engine's normal admission checks, including any required
+[hybrid checkpoint identity](../engine/hybrid-rot-lut-overlay.md). `--rot-lut-pack PATH` remains
+available. Omitting both options preserves the family's `STRIX_ROT_LUT_PACK` or
+`STRIX_HYBRID_ROT_LUT_PACK` behavior.
 
 ## Launch an installed engine
 

@@ -1,4 +1,5 @@
 #include "profile.hpp"
+#include "strix/profile/multi_option.hpp"
 
 #include "strix/engine_profile.hpp"
 #include "strix/model_data/glm_5_3_flash.hpp"
@@ -122,35 +123,7 @@ constexpr Lever kTable[] = {
 
 const char* environment(const Lookup& env, const char* name) { return env ? env(name) : std::getenv(name); }
 
-void escape(std::string& out, std::string_view text) {
-    out += '"';
-    for (const char c : text) {
-        if (c == '"' || c == '\\') { out += '\\'; out += c; }
-        else if (static_cast<unsigned char>(c) < 0x20) {
-            constexpr char digits[] = "0123456789abcdef";
-            out += "\\u00"; out += digits[(c >> 4) & 15]; out += digits[c & 15];
-        } else out += c;
-    }
-    out += '"';
-}
-
-bool takes_value(std::string_view flag, std::span<const Lever> table) {
-    for (const auto& l : table)
-        for (const auto& o : l.options)
-            if (!o.flag.empty() && o.flag == flag) return o.value == "*";
-    return false;
-}
-
-std::string switches(const Lever& l) {
-    std::string s;
-    for (const auto& o : l.options) {
-        if (o.flag.empty()) continue;
-        if (!s.empty()) s += ' ';
-        s += o.flag;
-    }
-    if (!l.env.empty()) s += (s.empty() ? "" : " ") + std::string(l.env);
-    return s;
-}
+using strix::profile::multi_option::takes_value;
 
 strix::profile::Status qualification_status(const Entry& entry) {
     return strix::profile::qualification_status(entry, "off");
@@ -215,55 +188,8 @@ std::vector<std::string> Resolution::notices() const {
     return out;
 }
 std::string Resolution::json(const std::function<std::string(std::string_view)>& effective) const {
-    std::string out = "{\"profile\":";
-    escape(out, profile::name(name));
-    out += ",\"app\":";
-    escape(out, app_name(app));
-    out += ",\"qualification\":";
-    escape(out, qualification());
-    out += allow_pending ? ",\"allow_pending\":true" : ",\"allow_pending\":false";
-    if (name == Name::quality) out += ",\"note\":\"quality = default: no higher-precision expert pack for GLM on the RTX\"";
-    out += ",\"levers\":{";
-    std::string pend, unq;
-    bool first = true;
-    for (const auto& e : entries) {
-        if (!first) out += ',';
-        first = false;
-        escape(out, e.lever->name);
-        out += ":{\"value\":";
-        escape(out, e.value);
-        out += ",\"status\":";
-        escape(out, status_name(e.status));
-        if (!e.wanted.empty()) {
-            out += ",\"wanted\":";
-            escape(out, e.wanted);
-        }
-        if (effective) {
-            const auto v = effective(e.lever->name);
-            if (!v.empty()) {
-                out += ",\"effective\":";
-                escape(out, v);
-            }
-        }
-        out += ",\"switch\":";
-        escape(out, switches(*e.lever));
-        out += ",\"kind\":";
-        escape(out, kind_name(e.lever->kind));
-        out += ",\"source\":";
-        escape(out, e.lever->source);
-        if (!e.ladder.empty()) {
-            out += ",\"ladder\":";
-            escape(out, e.ladder);
-        }
-        out += '}';
-        std::string& list = e.status == Status::pending ? pend : unq;
-        if (e.status == Status::pending || qualification_status(e) == strix::profile::Status::unqualified) {
-            if (!list.empty()) list += ',';
-            escape(list, e.lever->name);
-        }
-    }
-    out += "},\"pending\":[" + pend + "],\"unqualified\":[" + unq + "]}";
-    return out;
+    return strix::profile::multi_option::json(*this, effective,
+        "quality = default: no higher-precision expert pack for GLM on the RTX");
 }
 
 Selection select(const Inputs& inputs) {

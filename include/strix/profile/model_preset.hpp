@@ -3,6 +3,7 @@
 #include "strix/engine_profile.hpp"
 #include "strix/model_description.hpp"
 #include "strix/profile/multi_device.hpp"
+#include "strix/profile/moe_expansion.hpp"
 #include "strix/serve/json.hpp"
 
 #include <filesystem>
@@ -28,7 +29,7 @@ struct ModelPreset {
     std::string model_file{};
     std::string model_pack{};
 
-    void append_options(std::vector<std::string>& args) const;
+    void append_options(std::vector<std::string>& args, std::string_view kv_option = "--kv") const;
 };
 
 [[nodiscard]] std::string_view tier_word(Name);
@@ -42,7 +43,8 @@ struct ModelPreset {
 // The preset is inspection: a launcher that executes it first calls multi_device::admit(preset.placement, its executor).
 [[nodiscard]] ModelPreset resolve_model_preset(const model_description::ModelDescription&,
                                                std::optional<Name>, std::string_view backend,
-                                               const multi_device::Query& placement = {});
+                                               const multi_device::Query& placement = {},
+                                               const moe_expansion::Decision& width = {});
 [[nodiscard]] serve::Json description_json(const model_description::Value&);
 // The replica router's admission through the same resolver: `replicas` whole-model endpoints must resolve the
 // model's replica form (else std::invalid_argument with the rule and reason). The result's
@@ -63,7 +65,7 @@ void append_native_profile(std::vector<std::string>& args, std::optional<Name> r
 
 class PresetScope {
 public:
-    explicit PresetScope(bool enabled = true);
+    explicit PresetScope(bool enabled = true, bool quality = false);
     ~PresetScope();
     PresetScope(const PresetScope&) = delete;
     PresetScope& operator=(const PresetScope&) = delete;

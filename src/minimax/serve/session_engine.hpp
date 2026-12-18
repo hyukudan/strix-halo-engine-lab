@@ -90,7 +90,7 @@ public:
     SessionEngine(strix::session::Backend&, std::uint32_t slots, std::uint64_t capacity,
                   std::function<void(strix::session::KvHandle)> release,
                   std::function<engine::PfProgress()> progress, bool paired_state = false,
-                  paired::InputProfile input_profile = paired::InputProfile::off);
+                  paired::InputProfile input_profile = paired::InputProfile::off, bool owner_sampling = false);
     strix::session::Hooks storage_hooks();
     void attach(strix::session::KvStore& store) noexcept { store_ = &store; }
     void begin(strix::session::KvHandle, std::span<const std::uint32_t>, bool,
@@ -134,6 +134,7 @@ private:
     strix::session::KvStore* store_ = nullptr;
     bool paired_state_ = false;
     paired::InputProfile input_profile_ = paired::InputProfile::off;
+    bool owner_sampling_ = false;
     void require_input() const;
     void validate_input(strix::session::KvHandle, std::span<const std::uint32_t>, bool terminal = false) const;
     static void validate_sampler(const strix::session::SamplerState&);

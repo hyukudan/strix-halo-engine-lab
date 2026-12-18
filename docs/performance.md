@@ -2,9 +2,10 @@
 
 For current benchmark commands, model requirements, reference verdicts and machine interfaces, see [Reproduce engine measurements](reproduce.md).
 
-The [README results](../README.md#results) and model guides carry the latest measurements by workload.
-The [performance ledger](records/best_on_record.md) tracks records for individual regimes.
-The measurements below retain their original build, settings and workload.
+The [README results](../README.md#results) include the 2026-12-11 campaign. See the [model guides](models/README.md)
+for workload-specific evidence and the [performance ledger](records/best_on_record.md) for records by regime.
+This page preserves historical measurements with their original builds, settings and workloads.
+Any defaults described below apply to the measured revision.
 
 Hardware names used below:
 
@@ -14,9 +15,11 @@ Hardware names used below:
   [USB4 driver series](https://github.com/hyukudan/strix-halo-usb4-driver).
 - **Workstation:** a PC with an NVIDIA RTX PRO 6000 Blackwell (96 GB), reaching the pair over 1 GbE.
 
-## Current snapshot
+<a id="current-snapshot"></a>
 
-See the [2026-11-30 results](../README.md#results) for single-request decode, prefill, and served cohorts.
+## Historical snapshot (2026-11-30)
+
+This snapshot covers the November campaign and earlier workload measurements.
 
 ### HIP results from 2026-11-30
 
@@ -104,7 +107,9 @@ each run. Measurements for GLM on one RTX PRO 6000 are on the [GLM page](models/
 | GLM-5.3 Flash, exact prefill | Pair TP2, 1K / 8K / 32K, 8192-row chunks | TTFT **2.83 / 15.15 / 61.96 s** | #300 `32ec66bd3` | logits bitwise; MoE remainder tiles 32K −1.2 % over both run orders |
 | Nemotron 3.5 Bolt E4B, served | One node, `default`, short chat prompts, 128 tokens, prefix cache off | C1 / C4 / C8 **92.1 / 143.8 / 187.4 tok/s** aggregate | main `d7069831d` | exact `default` |
 
-## Earlier snapshot
+<a id="earlier-snapshot"></a>
+
+## Earlier historical snapshot
 
 All six engines are **Production**: Qwen, DeepSeek on the pair, standalone RTX, RTX + pair, MiniMax and GLM.
 New optimizations require separate qualification and publication. Measurements below supersede historical
@@ -228,7 +233,9 @@ The shared gate/up bandwidth redesign remains off: on 2026-10-26, a cold-rotatio
 existing declared pair. Device results match; host/device NaN-payload selection remains a separate contract
 question. This is not an end-to-end speedup.
 
-### MiniMax latest measurements
+<a id="minimax-latest-measurements"></a>
+
+### MiniMax measurements in this snapshot
 
 All rows: EXL3 trellis weights at 3.06 bpw, two Strix Halo nodes TP2 over USB4, greedy reference.
 The engine is Production; these rows record earlier builds. The later sets are published; the current snapshot has their numbers.
@@ -259,7 +266,9 @@ production arithmetic **0.1425**; top-1 agreement difference **−0.47 percentag
 pre-registered **2-point** margin; next-token accuracy difference **+0.01 point**. Both independent TP2 runs
 are byte-identical. Qualification is conditional on those eight texts; the older two-prompt failure below is historical.
 
-### GLM latest measurements
+<a id="glm-latest-measurements"></a>
+
+### GLM measurements in this snapshot
 
 EXL3 4.05 bpw, two Strix Halo nodes TP2 over USB4. Production engine; these rows record earlier builds, and
 the current snapshot has the later published numbers. R1b is the default decode identity; `--identity r1` restores R1.

@@ -1,3 +1,5 @@
+#include <cmath>
+#include "strix/serve/reasoning_effort.hpp"
 #include "strix/serve/ollama.hpp"
 
 #include "strix/env_flags.hpp"
@@ -174,9 +176,12 @@ void format_into(const Json* format, Json& body) {
 void think_into(const Json* think, Json& body) {
     if (!think || think->is_null()) return;
     if (think->is_bool()) body.set("chat_template_kwargs", obj({{"enable_thinking", *think}}));
-    else if (think->is_string() && (think->as_string() == "low" || think->as_string() == "medium" || think->as_string() == "high"))
+    else if ((think->is_string() && effort_level(think->as_string())) ||
+             (think->is_number() && think->as_double() >= 1 && think->as_double() <= 100 &&
+              std::floor(think->as_double()) == think->as_double())) {
+        body.set("chat_template_kwargs", obj({{"enable_thinking", Json(true)}}));
         body.set("reasoning_effort", *think);
-    else bad("invalid_field", "think must be a boolean or one of \"low\", \"medium\", \"high\"");
+    } else bad("invalid_field", "think must be boolean, none, minimal, low, medium, high, xhigh, max or an integer 1..100");
 }
 
 Json details() {
@@ -185,7 +190,7 @@ Json details() {
 }
 
 Json model_entry(const Served& served) {
-    return obj({{"name", Json(served.model_id)}, {"model", Json(served.model_id)}, {"size", Json(0)}, {"digest", Json("")},
+    return obj({{"name", Json(served.model_id)}, {"model", Json(served.model_id)}, {"size", Json(served.size_bytes)}, {"digest", Json("")},
         {"details", details()}});
 }
 
@@ -275,7 +280,7 @@ Json tags(const Served& served, std::int64_t modified_unix) {
 Json ps(const Served& served) {
     auto entry = model_entry(served);
     entry.set("expires_at", Json("9999-12-31T23:59:59Z"));  // resident for the life of the server
-    entry.set("size_vram", Json(0));
+    entry.set("size_vram", Json(served.size_vram_bytes));
     entry.set("context_length", Json(served.context_tokens));
     Json models = Json::array(); models.push(std::move(entry));
     return obj({{"models", std::move(models)}});

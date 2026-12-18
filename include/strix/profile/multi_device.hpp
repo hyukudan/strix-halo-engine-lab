@@ -42,7 +42,11 @@
 // partials stay FP32); narrower wires (fp16, fp8-*) are FAST / TURBO data and never resolve under EXACT. A regime
 // whose `enabled = false` is kept as data (awaiting its receipt) and never selected.
 namespace strix::device { struct Topology; }
+namespace strix::pair::partition { struct Cluster; }
 namespace strix::profile::multi_device {
+
+// Rank-ordered host cost inputs. An unpriced rank or a missing required link is an error.
+[[nodiscard]] pair::partition::Cluster partition_cluster(const device::Topology& topology);
 
 enum class Form { single, replica, layers, tensor, speculation, hybrid_ep_tp, rotated, grouped, rows, prefill_decode };
 enum class Phase { request, prefill, decode };
@@ -180,7 +184,7 @@ struct Decision {
 //   prefill_decode  a scheduler with compatible whole-model peers and a reserved import slot.
 // Anything else throws std::invalid_argument with the rule and reason (a replica launch outside the router is told
 // to start one worker per endpoint and the router). No executed form carries a bit-changing wire.
-enum class Executor { engine, router, prefill_decode };
+enum class Executor { engine, router, prefill_decode, rank_engine };
 [[nodiscard]] std::string_view executed_by(Form) noexcept;
 void admit(const Decision&, Executor);
 

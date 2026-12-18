@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -499,8 +500,59 @@ void test_admission() {
 }
 }  // namespace
 
+// The stream encoder's code arithmetic (grouped_iu4a4_csr::a4_code_of_rint, pack_codes8) against the rule it replaces:
+// a4_code_f(v, s) == a4_code_of_rint(rint(v / s)) on edge quotients, NaN / infinite values and steps and a sweep of float
+// bit patterns; pack_codes8 == the OR of (c & 15) << 4 j on every code pair and random code words.
+void test_stream_code_arithmetic(std::mt19937& rng) {
+    namespace r4 = strix::moe_core::grouped_iu4a4_csr;
+    namespace im = strix::core::integer_math;
+    const auto same = [](float v, float s) { return im::a4_code_f(v, s) == r4::a4_code_of_rint(std::rint(v / s)); };
+    bool ok = true;
+    const float inf = std::numeric_limits<float>::infinity(), nan = std::numeric_limits<float>::quiet_NaN();
+    const float specials[] = {0.0F, -0.0F, inf, -inf, nan, -nan, std::numeric_limits<float>::denorm_min(), -std::numeric_limits<float>::denorm_min(),
+                              std::numeric_limits<float>::min(), std::numeric_limits<float>::max(), -std::numeric_limits<float>::max(),
+                              1.0F, -1.0F, 0.3F, 1e-30F, 1e30F};
+    for (float v : specials)
+        for (float st : specials) ok = ok && same(v, st);
+    for (int k = -9; k <= 9; ++k)
+        for (float base : {static_cast<float>(k), static_cast<float>(k) + 0.5F}) {
+            float v = base;
+            for (int i = 0; i < 4; ++i) v = std::nextafter(v, -inf);
+            for (int i = 0; i < 9; ++i, v = std::nextafter(v, inf)) ok = ok && same(v, 1.0F) && same(v * 0.25F, 0.25F) && same(-v, 1.0F);
+        }
+    for (std::uint64_t bits = 0; bits <= 0xFFFFFFFFULL; bits += 4099U) {
+        const float q = std::bit_cast<float>(static_cast<std::uint32_t>(bits));
+        ok = ok && same(q, 1.0F);
+    }
+    std::uniform_real_distribution<float> val(-12.0F, 12.0F), stp(0.01F, 3.0F);
+    for (int i = 0; i < 1000000 && ok; ++i) ok = same(val(rng), stp(rng));
+    check(ok, "stream codes: a4_code_of_rint(rint(v / s)) == a4_code_f(v, s)");
+    const auto reference = [](const int (&c)[8]) {
+        std::uint32_t w = 0;
+        for (unsigned j = 0; j < 8U; ++j) w |= (static_cast<std::uint32_t>(c[j]) & 15U) << (4U * j);
+        return w;
+    };
+    bool packed = true;
+    for (unsigned j = 0; j < 7U; ++j)
+        for (int a = -8; a <= 7; ++a)
+            for (int b = -8; b <= 7; ++b) {
+                int c[8] = {};
+                c[j] = a;
+                c[j + 1U] = b;
+                packed = packed && r4::pack_codes8(c) == reference(c);
+            }
+    std::uniform_int_distribution<int> code(-7, 7);
+    for (int i = 0; i < 1000000 && packed; ++i) {
+        int c[8];
+        for (int& x : c) x = code(rng);
+        packed = r4::pack_codes8(c) == reference(c);
+    }
+    check(packed, "stream codes: pack_codes8 == OR of (c & 15) << 4 j");
+}
+
 int main() {
     std::mt19937 rng(20261206U);
+    test_stream_code_arithmetic(rng);
     test_hadamard(rng);
     test_activation_quantiser(rng);
     test_weight_image(rng);

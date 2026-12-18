@@ -12,7 +12,7 @@
 // teacher-forced: context, then label i is fed after row i is captured (row i scores label i).
 //
 // Outputs (DIR/tasks.jsonl, DIR/tokens.jsonl, q_gate's --tasks / --tokens): rows with case, input_sha256 (SHA-256 of
-// the little-endian u32 prompt ids / labels, the plan's encoding), setup_sha256 (--qgate-setup), warm, order and
+// the little-endian u32 task ids or the v2 window key binding context and labels), setup_sha256 (--qgate-setup), warm, order and
 // arms{Ref, Cand, Null-Rand, Null-Pass0}. Task arms: config_sha256, tokens, wall_ms_to_answer, think_end_token (when
 // --qgate-think-end is given and seen), ids, text, triggered. `correct` is left to the task scorer. Window arms:
 // config_sha256, triggered, logits_sha256, top1, nll.
@@ -50,6 +50,7 @@ struct QualityStep {
     std::uint64_t index = 0;      // emitted row of this request (0 = the prefill row)
     std::uint64_t position = 0;   // stream position of the emitted token (prompt tokens + index)
     std::optional<bool> forced;   // Null-Rand: the seeded selection (the lever must act exactly there); else nullopt
+    std::uint64_t positions = UINT64_MAX;  // this request's capacity, even when the load serves longer requests
 };
 
 struct QualityOutcome {

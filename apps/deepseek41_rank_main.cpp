@@ -13,6 +13,7 @@
 #include "strix/deepseek41_session_cache.hpp"
 #include "strix/deepseek41/dspark/ds41_pipeline_dspark.hpp"
 #include "strix/ds41_pipeline_front.hpp"
+#include "strix/ds41_pipeline_identity.hpp"
 #include "strix/ds41_spec_tail.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_driver.hpp"
 #include "strix/dist/communicator_hip.hpp"
@@ -95,6 +96,7 @@
 // windows of the listed sizes, cycled; every N-th window keeps only some rows and the rest is fed again), printing per
 // row "wc rank r pos p rows R kept k argmax t slice s fnv": the FNV of each vocabulary slice of the head this process
 // computes (world 1: both). With R = 1 it is the R1 reference: every pos must have the same argmax and slice FNVs.
+// Sizes above 8 (up to 16) build the forward for a 16-row verify window (DeviceForwardOptions::window_rows).
 // --state-in FILE: start from a saved attention state (strix-deepseek41-longctx / --state-out) instead of position 0.
 // --aba N [--aba-flags filter,direct,seghpw,fold,f16,live,engtp]: the prompt + generation and the --window-rows windows 2N times in this
 // process from the same start (--state-in or position 0), the listed attention flags (STRIX_DS41_IDX_CAND_FILTER,
@@ -805,13 +807,15 @@ void serve_stage(const Args& a, strix::deepseek41::DeviceForward& fwd, std::uint
             ack.max_positions = a.max_positions;
             ack.model_identity = identity;
             ack.engine = "strix-deepseek41-rank";
-            ack.numeric_identity = "ds41-exact-v1";
+            ack.numeric_identity = pipe::stage_numeric_identity(fwd.expert_tp());  // of the forward this TAIL runs
             if (!pipe::same_token(h.token, token)) ack.status = 1, ack.message = "wrong session token";
             else if (h.cut != a.first_layer) ack.status = 2, ack.message = "the FRONT cuts at " + std::to_string(h.cut) + ", this TAIL starts at " + std::to_string(a.first_layer);
             else if (h.layers != a.layers || h.hidden != c.hidden_size || h.hc != c.hc_mult || h.vocab != c.vocab_size)
                 ack.status = 3, ack.message = "model geometry or layer count differs";
             else if (h.model_identity != identity) ack.status = 4, ack.message = "the model files differ (layout identity)";
             else if (h.max_positions > a.max_positions) ack.status = 5, ack.message = "the FRONT's max_positions exceeds the TAIL's";
+            else if (auto why = pipe::refuse_stage_declaration(h.numeric_identity, ack.numeric_identity); !why.empty())
+                ack.status = pipe::kStatusNumericIdentity, ack.message = std::move(why);
             conn->send(pipe::MsgType::hello_ack, first.header.request, pipe::encode(ack));
             std::printf("hello from %s backend %s (%s): %s\n", conn->peer().c_str(), h.backend.c_str(), h.numeric_identity.c_str(),
                         ack.status == 0U ? "accepted" : ack.message.c_str());
@@ -1251,7 +1255,7 @@ void record_front(const Args& a, strix::deepseek41::DeviceForward& fwd, std::uin
         h.max_positions = a.max_positions;
         h.model_identity = model.manifest.layout_identity;
         h.backend = "hip-recorded";
-        h.numeric_identity = "ds41-exact-v1";
+        h.numeric_identity = pipe::stage_numeric_identity(fwd.expert_tp());  // the recording forward's: its TAIL must run the same
         put_type = pipe::MsgType::hello;
         put(pipe::encode(h));
         if (msg_log) {
@@ -1659,7 +1663,7 @@ void run_grouped_front(const Args& a, strix::deepseek41::DeviceForward& fwd, str
     hello.max_positions = a.max_positions;
     hello.model_identity = model.manifest.layout_identity;
     hello.backend = "hip";
-    hello.numeric_identity = "ds41-exact-v1";
+    hello.numeric_identity = pipe::stage_numeric_identity(fwd.expert_tp());  // the group's own arithmetic, required of the tail
     pipe::ClientOptions co;
     co.connect = a.stage_connect;
     co.token = pipe::read_token_file(a.stage_token_file);
@@ -1733,6 +1737,10 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
     o.record_routes = !a.routes_path.empty();
     o.first_layer = a.first_layer;
     o.head = a.role != "pipeline-record" && a.role != "pipeline-front";
+    // --window-check above 8 rows: the forward built for the widest verify window (DeviceForwardOptions::window_rows)
+    if (const auto widest = a.window_check.empty() ? 0U : *std::max_element(a.window_check.begin(), a.window_check.end());
+        widest > strix::deepseek41::DeviceForward::max_window_rows)
+        o.window_rows = strix::deepseek41::DeviceForward::max_verify_rows;
     o.capture_main_hidden = a.session_dspark || (a.role == "pipeline-stage" && !a.stage_dspark.empty() && (rank == 0U || a.stage_dspark_placement == "split"));  // the drafter input
     if (a.session_validate_only) {
         namespace ds = strix::deepseek41;
@@ -2279,7 +2287,7 @@ int main(int argc, char** argv) try {
             std::stringstream ws(next());
             for (std::string t; std::getline(ws, t, ',');) {
                 const auto r = static_cast<std::uint32_t>(std::stoul(t));
-                if (r == 0U || r > strix::deepseek41::DeviceForward::max_window_rows) throw std::invalid_argument("--window-check 1..8");
+                if (r == 0U || r > strix::deepseek41::DeviceForward::max_verify_rows) throw std::invalid_argument("--window-check 1..16");
                 a.window_check.push_back(r);
             }
         }

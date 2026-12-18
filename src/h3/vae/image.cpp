@@ -3,18 +3,63 @@
 #include "h3/block/torch_rng.hpp"
 #include "h3/vae/latent_stats.hpp"
 #include <array>
+#include <limits>
 namespace strix::h3::vae {
 namespace {
 using Map = enc::MapT<float>;
 std::vector<float> read(const block::SafeTensors& st, const std::string& key) {
     return block::detail::read_as_f32(st,key,false);
 }
-LinearT<float> linear(const block::SafeTensors& st, const std::string& key) {
-    const auto& t=st.at(key+".weight");
-    if (t.shape.size()<2 || t.shape[0]<=0) throw std::invalid_argument("image VAE: malformed linear");
-    LinearT<float> l; l.out=int(t.shape[0]); l.in=int(t.numel()/t.shape[0]);
-    l.w=read(st,key+".weight"); l.b=read(st,key+".bias");
-    if (l.b.size()!=std::size_t(l.out)) throw std::invalid_argument("image VAE: bias shape");
+const block::StTensor& operand(const block::SafeTensors& st, const std::string& key) {
+    const auto& t = st.at(key);
+    using D = block::StDtype;
+    if (t.dtype != D::f16 && t.dtype != D::bf16 && t.dtype != D::f32)
+        throw std::invalid_argument("image VAE: expected float tensor " + key);
+    return t;
+}
+void vector_shape(const block::SafeTensors& st, const std::string& key, std::size_t count) {
+    if (operand(st, key).numel() != count) throw std::invalid_argument("image VAE: vector shape " + key);
+}
+LinearT<float> linear_spec(const block::SafeTensors& st, const std::string& key) {
+    const auto weight = key + ".weight";
+    const auto& t = operand(st, weight);
+    if (t.shape.size() < 2 || t.shape[0] <= 0 || t.shape[0] > std::numeric_limits<int>::max())
+        throw std::invalid_argument("image VAE: malformed linear " + key);
+    const auto n = static_cast<std::uint64_t>(t.shape[0]);
+    if (t.numel() / n > std::numeric_limits<int>::max()) throw std::invalid_argument("image VAE: input width");
+    vector_shape(st, key + ".bias", n);
+    LinearT<float> l;
+    l.out = static_cast<int>(n);
+    l.in = static_cast<int>(t.numel() / n);
+    return l;
+}
+void materialize(const block::SafeTensors& st, const std::string& key, LinearT<float>& l,
+                 const ImageVae::BindProduct& bind = {}) {
+    l.w = read(st, key + ".weight");
+    l.b = read(st, key + ".bias");
+    if (bind) bind(l);
+}
+LayerT<float> image_layer(const block::SafeTensors& st, int i, int width, const ImageVae::BindProduct* bind) {
+    const auto prefix = "decoder.transformer_blocks." + std::to_string(i) + ".";
+    const auto vector = [&](const char* name) {
+        vector_shape(st, prefix + name, static_cast<std::size_t>(width));
+        return bind ? read(st, prefix + name) : std::vector<float>{};
+    };
+    const auto linear = [&](const char* name, int in, int out) {
+        auto l = linear_spec(st, prefix + name);
+        if (l.in != in || l.out != out) throw std::invalid_argument("image VAE: unsupported block geometry");
+        if (bind) materialize(st, prefix + name, l, *bind);
+        return l;
+    };
+    LayerT<float> l;
+    l.norm1 = vector("norm1.weight");
+    l.norm2 = vector("norm2.weight");
+    l.scale1 = vector("scale1");
+    l.scale2 = vector("scale2");
+    l.qkv = linear("attn.to_qkv", width, 3 * width);
+    l.out = linear("attn.to_out", width, width);
+    l.w1 = linear("ff.w1", width, 8 * width);
+    l.w2 = linear("ff.w2", 4 * width, width);
     return l;
 }
 enc::Conv2T<float> conv(const block::SafeTensors& st,const std::string& key) {
@@ -83,9 +128,9 @@ std::vector<float> tiled(const std::vector<float>& x,int C,int H,int W,int outpu
 std::vector<float> assemble_image_tiles(int H,int W,
     const std::function<std::vector<float>(std::size_t,int,int)>& tile) {
     if(H<32 || W<32 || H%32 || W%32) throw std::invalid_argument("image VAE: tile canvas shape");
-    std::vector<float> canvas(std::size_t(H)*W,0);
+    // Zero source channels: the decoder callback supplies the raw tile.
     std::size_t index=0;
-    return tiled(canvas,1,H,W,1,[&](const auto&,int h,int w) {
+    return tiled({},0,H,W,1,[&](const auto&,int h,int w) {
         auto out=tile(index++,h,w);
         if(out.size()!=std::size_t(3)*h*w) throw std::invalid_argument("image VAE: RGB tile shape");
         return out;
@@ -112,38 +157,63 @@ RopeTable image_rope_table(int ny,int nx,bool fp32,int axes) {
 }
 
 ImageVae::ImageVae(const std::string& weights):st_(weights,block::CheckpointNames::image_vae) {
-    head_.post_quant=linear(st_,"post_quant_conv"); head_.x_embed=linear(st_,"decoder.x_embedder");
-    head_.proj=linear(st_,"decoder.proj_out");
-    head_.registers=read(st_,"decoder.register_tokens");
-    head_.norm_out_w=read(st_,"decoder.norm_out.weight"); head_.norm_out_b=read(st_,"decoder.norm_out.bias");
+    head_.post_quant = linear_spec(st_, "post_quant_conv");
+    head_.x_embed = linear_spec(st_, "decoder.x_embedder");
+    head_.proj = linear_spec(st_, "decoder.proj_out");
+    const int width = decoder_width();
+    if (width != 1024 && width != kDim) throw std::invalid_argument("image VAE: unsupported decoder width");
+    rope_axes_ = width == 1024 ? 2 : 3;
+    if (head_.post_quant.in != 24 || head_.post_quant.out != 24 || head_.x_embed.in != 24 ||
+        head_.proj.in != width || head_.proj.out != 768)
+        throw std::invalid_argument("image VAE: unsupported head geometry");
+    vector_shape(st_, "decoder.register_tokens", 4U * static_cast<unsigned>(width));
+    vector_shape(st_, "decoder.norm_out.weight", static_cast<unsigned>(width));
+    vector_shape(st_, "decoder.norm_out.bias", static_cast<unsigned>(width));
+    materialize(st_, "post_quant_conv", head_.post_quant);
     // Packs without the statistics use the released constants. Both or neither.
     if(st_.find("latents_mean") || st_.find("latents_std")) { head_.latents_mean=read(st_,"latents_mean"); head_.latents_std=read(st_,"latents_std"); }
     else { head_.latents_mean.assign(std::begin(kLatentsMean),std::end(kLatentsMean)); head_.latents_std.assign(std::begin(kLatentsStd),std::end(kLatentsStd)); }
-    // Width 2048 / 32 heads / 3-axis rope: p-h3-image. Width 1024 / 16 heads / 2-axis half-head rope: the released
-    // MiniMax-H3-Image VAE (released 1024-wide image decoder). Head dim 64, FFN 4x and 24 layers in both.
-    const int kDim=head_.x_embed.out, kQkv=3*kDim, kFf=4*kDim, kFf2=2*kFf;
-    if(kDim!=1024 && kDim!=vae::kDim) throw std::invalid_argument("image VAE: unsupported decoder width");
-    rope_axes_=kDim==1024?2:3;
-    if(head_.post_quant.in!=24 || head_.post_quant.out!=24 || head_.x_embed.in!=24 || head_.x_embed.out!=kDim ||
-       head_.proj.in!=kDim || head_.proj.out!=768 || head_.registers.size()!=4*kDim || head_.norm_out_w.size()!=kDim ||
-       head_.norm_out_b.size()!=kDim || head_.latents_mean.size()!=24 || head_.latents_std.size()!=24)
-        throw std::invalid_argument("image VAE: unsupported head geometry");
-    for(auto sd:head_.latents_std) if(!(sd>0) || !std::isfinite(sd)) throw std::invalid_argument("image VAE: invalid latent scale");
-    for(int i=0;i<24;++i) {
-        const auto p="decoder.transformer_blocks."+std::to_string(i)+".";
-        LayerT<float> l;
-        l.norm1=read(st_,p+"norm1.weight"); l.norm2=read(st_,p+"norm2.weight");
-        l.scale1=read(st_,p+"scale1"); l.scale2=read(st_,p+"scale2");
-        l.qkv=linear(st_,p+"attn.to_qkv"); l.out=linear(st_,p+"attn.to_out");
-        l.w1=linear(st_,p+"ff.w1"); l.w2=linear(st_,p+"ff.w2");
-        if(l.norm1.size()!=kDim || l.norm2.size()!=kDim || l.scale1.size()!=kDim || l.scale2.size()!=kDim ||
-           l.qkv.in!=kDim || l.qkv.out!=kQkv || l.out.in!=kDim || l.out.out!=kDim ||
-           l.w1.in!=kDim || l.w1.out!=kFf2 || l.w2.in!=kFf || l.w2.out!=kDim)
-            throw std::invalid_argument("image VAE: unsupported block geometry");
-        layers_.push_back(std::move(l));
-    }
-    if(st_.find("decoder.transformer_blocks.24.norm1.weight")) throw std::invalid_argument("image VAE: expected 24 decoder layers");
+    if (head_.latents_mean.size() != 24 || head_.latents_std.size() != 24)
+        throw std::invalid_argument("image VAE: unsupported statistics");
+    for (auto sd : head_.latents_std)
+        if (!(sd > 0) || !std::isfinite(sd)) throw std::invalid_argument("image VAE: invalid latent scale");
+    for (int i = 0; i < 24; ++i) (void)image_layer(st_, i, width, nullptr);
+    if (st_.find("decoder.transformer_blocks.24.norm1.weight"))
+        throw std::invalid_argument("image VAE: expected 24 decoder layers");
 }
+
+const HeadT<float>& ImageVae::head() const {
+    if (head_.registers.empty()) {
+        materialize(st_, "decoder.x_embedder", head_.x_embed);
+        materialize(st_, "decoder.proj_out", head_.proj);
+        head_.norm_out_w = read(st_, "decoder.norm_out.weight");
+        head_.norm_out_b = read(st_, "decoder.norm_out.bias");
+        head_.registers = read(st_, "decoder.register_tokens");
+    }
+    return head_;
+}
+
+void ImageVae::prepare_decoder(const BindProduct& bind) {
+    if (decoder_ready()) {
+        if (bind) throw std::logic_error("image VAE: decoder already bound");
+        return;
+    }
+    (void)head();
+    std::vector<LayerT<float>> layers;
+    layers.reserve(24);
+    for (int i = 0; i < 24; ++i) layers.push_back(image_layer(st_, i, decoder_width(), &bind));
+    if (bind) {
+        // Publish only after every product, including the head, is ready.
+        // On failure the original host head remains usable for a retry.
+        auto embed = head_.x_embed, proj = head_.proj;
+        bind(embed);
+        bind(proj);
+        head_.x_embed = std::move(embed);
+        head_.proj = std::move(proj);
+    }
+    layers_ = std::move(layers);
+}
+
 void ImageVae::load_encoder() {
     if(encoder_) return;
     auto w=std::make_unique<enc::WeightsT<float>>();
@@ -185,6 +255,7 @@ std::vector<float> ImageVae::encode(const std::vector<float>& pixels,int H,int W
 std::vector<float> ImageVae::decode(const std::vector<float>& z,int H,int W,const TileFn& fn,const TileDispatch& dispatch) {
     if(H<32 || W<32 || H%32 || W%32 || z.size()!=std::size_t(24)*(H/16)*(W/16))
         throw std::invalid_argument("image VAE: latent shape");
+    if (!fn) prepare_decoder();
     std::vector<float> den=z;
     const auto plane=std::size_t(H/16)*(W/16);
     for(std::size_t i=0;i<den.size();++i) den[i]=den[i]*head_.latents_std[i/plane]+head_.latents_mean[i/plane];

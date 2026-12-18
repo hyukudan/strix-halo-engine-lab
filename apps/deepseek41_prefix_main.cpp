@@ -3,6 +3,7 @@
 #include "strix/deepseek41_batch_forward.hpp"
 #include "strix/deepseek41_prefill.hpp"
 #include "strix/deepseek41_prefix_cache.hpp"
+#include "strix/session/cache_identity.hpp"
 #include "strix/ds41_expert_tp.hpp"
 #include "strix/dist/communicator_hip.hpp"
 #include "strix/dist/open_transport.hpp"
@@ -154,7 +155,7 @@ public:
         o.communicator = comm;
         o.stream_experts = a.stream_experts;
         min_rows_ = comm ? o.window_rows + 1U : 1U;
-        if (batch_ && a.shared) o.shared_weights = batch_->file_form_weights();
+        if (batch_ && a.shared) batch_->share_prefill_weights(o);
         o.expert_tp = batch_ ? batch_->expert_tp() : false;  // the batch forward's expert identity, read in place (as the serve)
         const auto t0 = Clock::now();
         prefill_ = std::make_unique<ds::DevicePrefill>(a.model, o);
@@ -168,7 +169,11 @@ public:
         if (!a.cache_dir.empty()) {
             co.dir = rank_dir(a, rank);
             co.disk_budget_bytes = a.disk_mb << 20U;
-            co.model_id = ds::prefix_model_id(a.model, a.layers, ds::prefix_namespace_from_env(batch_ && batch_->expert_tp()));
+            const auto identity = strix::session::CacheIdentity::from_loaded(a.model, strix::LoaderCapture::snapshot(), [&] {
+                return ds::prefix_namespace_for_layout(batch_ && batch_->expert_tp(), prefill_->expert_tp()).text;
+            });
+            co.model_id = identity.state_key("layers=" + std::to_string(a.layers) + ";world=" + std::to_string(o.world) +
+                                             ";rank=" + std::to_string(rank)).bytes;
         }
         cache_ = std::make_unique<ds::PrefixCache>(co);
         if (print_ && cache_->has_disk()) {
@@ -800,6 +805,7 @@ int main(int argc, char** argv) try {
     // prefill reads in place (else the two-rank default would load expert TP and the prefill a second expert copy).
     strix::ds41::expert_tp::set_decode_default(false);
     if (strix::ds41::expert_tp::enabled_from_env()) strix::ds41::expert_tp::set_packed(0);
+    strix::LoaderCapture loaded(!a.cache_dir.empty());
     const auto prompt = read_prompt(a.prompt_path, a.rows);
     std::printf("prompt %zu tokens, block %u, max rows %u, layers %u\n", prompt.size(), a.block, a.max_rows, a.layers);
     if (a.world == 1U) return run(a, prompt, 0U, nullptr, true) == 0 ? 0 : 1;

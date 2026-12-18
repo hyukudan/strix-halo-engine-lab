@@ -74,6 +74,22 @@ At the default K = 23 one row at 8K context carries 81 920 + 96 + 356 + <= 2 052
 Engram rows never cross: the TAIL reads its own tables from the token ids. The TAIL keeps mirrors of the KV sources'
 caches it reads, filled by the `kv@s` sections, so a step carries only the entries it completed.
 
+The shared partition planner prices a layer cut with these bytes. `[multi_device.partition]` of
+`models/deepseek-v4.1-flash.toml` declares the row (`seam_bytes_per_row` = 81 920 + 4 + 96), the framing of a step
+(`seam_fixed_bytes`) and one `seam_state_*` entry per live-in state: its producer layer, the last layer that reads it and
+its bytes per row, per row and context position, and per step. A cut K carries the entries with `producer < K <=
+last_reader` (`split::Costs::hop_bytes`), so the layer forms (line, chain, grouped, rotated) price the cut they place:
+cut 20 carries rows only at any context, cut 23 also layer 20's entry, selection and candidate blocks, which grow with
+the context (calculated: 82 092 bytes for one row at cut 20; 85 572 at cut 23 and 8 192 positions, 215 620 at 1 048 576).
+A model without `seam_state_*` rows keeps `rows x seam_bytes_per_row`. `strix-ds41-pipeline-seam-tests` compares the
+declared rows with `step_bytes` for every cut.
+
+A FRONT reads its cut from the device in one pass: `export_layout` (`include/strix/ds41_pipeline_export.hpp`) places
+every piece of the cut (2 at cut 20, 7 at cut 23) in one pinned staging buffer that the forward keeps, the backend
+queues one device-to-host copy per piece and waits for the stream once, and `unpack_export` builds the boundary, which
+owns its bytes. The STEP message is the same bytes as before (`strix-ds41-pipeline-export-tests`). `DeviceForward::
+export_boundary` and the batch forward's FRONT step (all segments of a step in one buffer, one wait) use it.
+
 ## Messages
 
 32-byte little-endian header: magic `DS4P`, version 1, type, request id, payload bytes, flags, header check (FNV-32
@@ -82,7 +98,7 @@ session ends). TCP with `TCP_NODELAY`; every blocking wait is bounded.
 
 | request | answer | payload |
 |---|---|---|
-| `HELLO` | `HELLO_ACK` (status 0, or 1 token / 2 cut / 3 geometry / 4 model identity / 5 max_positions) | token, K, layers, hidden, hc, vocab, max_positions, model identity (GGUF layout identity), backend, numeric identity |
+| `HELLO` | `HELLO_ACK` (status 0, or 1 token / 2 cut / 3 geometry / 4 model identity / 5 max_positions / 6 numeric identity) | token, K, layers, hidden, hc, vocab, max_positions, model identity (GGUF layout identity), backend, numeric identity |
 | `STEP` | `RESULT` | flags (1: full logits, R = 1), position, rows, tokens, stream, sections (kind, layer, first, count, bytes) / position, tokens, logits FNV per row, logits |
 | `COMMIT` | `ACK` | rows kept of the last step (verify windows) |
 | `RESET` | `ACK` | new sequence |
@@ -90,6 +106,15 @@ session ends). TCP with `TCP_NODELAY`; every blocking wait is bounded.
 | `IMPORT_STATE` | `ACK` | manifest + state with at least the TAIL's layers and the caches of the KV sources it mirrors |
 | `PING` | `PONG` | JSON status |
 | `CLOSE` | `ACK` | end of session |
+
+Numeric identity (`ds41_pipeline_identity.hpp`). Each stage names the arithmetic of the forward it constructed:
+`ds41-expert-tp2-i1152-v1` when that forward runs the two-rank expert partition (the default of a two-rank TAIL),
+`ds41-exact-v1` otherwise. The `HELLO` carries the identity the FRONT requires of the TAIL, with `+front=<identity>`
+when the FRONT's own layers run another one; the TAIL refuses (status 6) a `HELLO` that requires another identity
+than its forward's, and the FRONT refuses a TAIL that answers with another than it required. A one-device FRONT
+requires its own identity unless `--tail-numeric ds41-expert-tp2-i1152-v1` names a two-rank TAIL; the FRONT then
+reports `ds41-pipeline(front=ds41-exact-v1;tail=ds41-expert-tp2-i1152-v1)`, which is bitwise neither whole-engine
+identity. `STRIX_DS41_EXPERT_TP=0` on the TAIL keeps the whole pipeline at `ds41-exact-v1`.
 
 ## State
 
@@ -101,6 +126,15 @@ every layer) imports and continues bitwise; `slice_attention_state` cuts one. `s
 bytes in memory (the `STATE` message). The FRONT's `--export-at N --state-out FILE` writes the merged state;
 `--handoff HOST:PORT` moves the TAIL's state to a second TAIL over TCP mid-run (a TAIL's export carries its mirrors of
 the KV sources before K as absent layers, so another TAIL imports it alone).
+
+Device state of a TAIL (`DeviceForward` with `first_layer = K`, `include/strix/ds41_stage_state.hpp`): the rings, caches,
+carries and selections of its layers `[K, n)`, and of the layers before K only the live-in state of the cut: the caches
+of the KV sources its layers read (the mirrors) and the selections the `topk@s` sections fill. The rest of `[0, K)` is
+not allocated; the table keeps the absolute layer index. At K = 20 nothing before layer 20 is held (layer 20 owns its
+KV, index and candidates); at K = 23 the caches and the selection of layer 20 are, without its ring or carry.
+Calculated against holding every layer, K = 20: 68.3 MiB less at 131 072 positions and 535.5 MiB less at 1 048 576
+(20 rings and the caches, compressor inputs and selections of sources 2 / 8 / 14). The scratch sized by the longest
+source and the candidate pool are unchanged. A whole forward and a FRONT hold what they held.
 
 ## `--describe-json`
 
@@ -118,7 +152,9 @@ is required (the descriptor needs it). The serve's previous launch description (
 
 - CPU: `strix-ds41-pipeline-wire-tests` (cut of the released model per K, every message round trip, rejections, token
   file, loopback TCP), `strix-deepseek41-describe-tests`, `strix-deepseek41-attention-state-tests` (serialize == file,
-  split/merge at K = 1/20/21/23).
+  split/merge at K = 1/20/21/23), `strix-ds41-pipeline-seam-tests` (the planner's seam == `step_bytes` for every cut),
+  `strix-ds41-pipeline-export-tests` (packed export == the piece-by-piece STEP bytes for every cut),
+  `strix-ds41-stage-state-tests` (every access of a stage lands on held state for every cut; cut 20 and cut 23).
 - Device (one node, world 1, experts streamed): FRONT `[0, K)` + TAIL `[K, 40)` over TCP loopback == the whole run
   (tokens, logits FNV, op hashes of the TAIL's layers and of the FRONT's) for K in {1, 5, 20, 21, 23}; windows of 8 rows
   on a trimmed model; state handoff between TAIL processes and the merged state imported by a whole forward == the

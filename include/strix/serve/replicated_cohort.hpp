@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/dist/transport.hpp"
+#include "strix/serve/cluster_handoff.hpp"
 #include "strix/serve/cohort_decode.hpp"
 
 #include <cstdint>
@@ -8,6 +9,7 @@
 #include <memory>
 #include <set>
 #include <span>
+#include <string_view>
 #include <vector>
 
 // Two-rank serving over the shared multi-request decoder: rank 0 owns the scheduler, rank 1 replays its steps.
@@ -38,6 +40,9 @@
 // Pure host code: no device types. Engines bind CohortBackend on each rank; the replication lives here.
 namespace strix::serve {
 
+struct CohortSessionHooks;
+class GenerationQueue;
+
 inline constexpr std::uint32_t kReplicaBlockWords = 64;  // 256-byte control block
 
 // Independent slot owners can draft on rank 0 while rank 1 waits for the verify.
@@ -60,13 +65,36 @@ struct ReplicaOptions {
     // The verify call already gathered its score rows on rank 0.
     // Prompt sampling can still be collective.
     bool window_scores_on_lead = false;
+    // With collective_reads: CohortBackend::sample_window is a call (rank 1 makes the same call on its backend, with
+    // an equal sampler), for an engine that decides a window's rows in one collective gather, decision and publish.
+    // Both ranks set it alike. false (the default): sample_window is not offered and each row is a sample_row call.
+    bool collective_window_samples = false;
     bool local_slot_proposal_rounds = false;  // split-owner backends that can omit the peer when all drafts are local
     // Rank 0: the byte budget of the lane state home (the value its CohortLaneStore budgets rank 0's shares with).
     // Rank 0 announces it and rank 1 bounds the bytes of ITS shares with the same value, so one setting governs both
     // ranks and the two cannot be started with different budgets. 0 = rank 1 keeps every share rank 0's home holds
     // (bounded only by the home's entry count). Rank 1 ignores its own copy of this field.
     std::uint64_t lane_state_budget_bytes = 0;
+    // Both sides must explicitly bind complete local replicas. A conventional
+    // sharded pair never accepts ownership changes.
+    std::shared_ptr<ClusterHandoff> handoff{};
 };
+
+// An independently serving worker supplies its own endpoint, local reservation
+// and device hooks. A sharded pair supplies none of these. Worker admission
+// and the pair control loop must use the very same ownership epoch.
+struct CohortReplicaOwner {
+    DeploymentCallbacks& endpoint;
+    ClusterWorker worker;
+    std::uint64_t generation;
+    ClusterReplicaPlan resident;
+    ClusterHandoffHooks hooks;
+    ClusterAdmission admission;
+    bool whole_drafter = false;  // including the local draft cursor and taps
+};
+
+void bind_cohort_ownership(ReplicaOptions& options, dist::Transport& link, CohortReplicaOwner owner,
+                           std::uint32_t rank, std::uint32_t slots, bool drafting, std::string_view execution);
 
 // Rank 0's view of the pair's lane states (ReplicatedCohort::lane_state_stats): the announced budget, what rank 1
 // reported holding in its last block, the shares rank 1 gave up to stay within the budget, the restores rank 0
@@ -111,6 +139,12 @@ public:
     void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
                 std::span<std::uint32_t> top) override;
     [[nodiscard]] bool supports_final_logits() const override;
+    [[nodiscard]] PromptLeafPlan prompt_leaf_plan() const override {
+        if (!lane_state_supported()) return {};
+        auto plan = local_.prompt_leaf_plan();
+        plan.topology = "replicated-pair";
+        return plan;
+    }
     // rank 0 decides; with collective_reads rank 1 makes the same read (its share of the gather) and discards it
     std::span<const float> read_final_logits(std::uint32_t lane) override;
     // Device sampling is a replicated trait (rank 0 query: both ranks bind the same engine). sample_final is treated
@@ -128,10 +162,15 @@ public:
     [[nodiscard]] bool samples_rejection_windows() const override;
     void sample_windows(std::span<CohortSampleWindow>) override;
     void sample_round(std::span<CohortSample> lanes) override;
+    // One native call for a sampled window's rows: offered only with collective_window_samples (see ReplicaOptions);
+    // otherwise false, and the rows are decided one sample_row each.
+    bool sample_window(std::uint32_t lane, TokenSampler& sampler, std::uint64_t position,
+                       std::span<std::uint32_t> picks) override;
     // Window rows (sampled drafts) follow read_final_logits / sample_final: reads_window_rows is a rank 0 query;
     // with collective_reads read_row_logits and sample_row are calls (rank 1 makes the same read or decision and
     // discards it), else rank 0 queries.
     [[nodiscard]] bool reads_window_rows() const override;
+    [[nodiscard]] bool reads_host_window_rows() const override { return local_.reads_host_window_rows(); }
     [[nodiscard]] bool reads_mixed_window_rows() const override;
     [[nodiscard]] std::uint32_t max_scored_verify_rows() const override;
     std::span<const float> read_row_logits(std::uint32_t lane, std::uint32_t row) override;
@@ -181,6 +220,7 @@ public:
     [[nodiscard]] bool proposes_in_round() const override;
     [[nodiscard]] bool proposal_is_local(std::uint32_t lane, std::uint32_t room) const override;
     [[nodiscard]] std::uint64_t restore(std::uint32_t lane, std::span<const std::uint32_t> prompt) override;
+    [[nodiscard]] bool may_restore_prefix() const override { return !options_.handoff && local_.may_restore_prefix(); }
     // Rank 0 scores free lanes. The selected lane and the actual restore still follow the replicated protocol.
     [[nodiscard]] std::uint64_t resident_prefix_rows(std::uint32_t lane, std::span<const std::uint32_t> prompt,
                                                     std::span<const std::uint32_t> traits) const noexcept override {
@@ -204,13 +244,18 @@ public:
                                                   LaneStatePurpose purpose) override;
     [[nodiscard]] bool restore_lane(std::uint32_t lane, const session::RankState& state, std::uint64_t rows) override;
     [[nodiscard]] bool decode_rows_reusable() const override;
+    [[nodiscard]] std::uint64_t lane_prefill_rows(const session::RankState& state) const override;
+    [[nodiscard]] std::uint64_t lane_reuse_limit(std::uint32_t lane) const override { return local_.lane_reuse_limit(lane); }
     [[nodiscard]] std::uint64_t lane_restore_alignment() const override { return local_.lane_restore_alignment(); }
     // Lane state files: rank 0 writes / reads its share at file + ".r0" now; the same record makes rank 1 write / read
-    // its share of the same handle at file + ".r1" (on its own disk) before the next call. A rank 1 file that cannot be
-    // read is a ProtocolError on rank 1 (the pair stops: rank 0 has already installed its share's handle).
+    // its share of the same handle at file + ".r1" (on its own disk). save_lane_state returns only after rank 1 wrote
+    // its share (two control messages), so the home never publishes a turn whose rank 1 share is missing; a load is
+    // applied before the next call. A rank 1 file that cannot be written or read stops the pair (rank 0 has already
+    // installed its share's handle on a load).
     [[nodiscard]] bool lane_state_files() const override;
     void save_lane_state(const session::RankState& state, const std::string& file) override;
     [[nodiscard]] session::RankState load_lane_state(const std::string& file) override;
+    [[nodiscard]] std::vector<std::string> lane_state_local_files(const std::string& file) const override;
     [[nodiscard]] PrefillGroupCapacity prompt_group_capacity() const override;
     [[nodiscard]] std::uint32_t prompt_route_class(std::uint64_t rows) const override;
     void prefill_group(std::span<const CohortPrompt> members) override;
@@ -231,10 +276,21 @@ public:
     // next message (local_ops) or go as their own message, and rank 1's backend receives the same call with the same
     // words (a 64-bit request id travels as two words) at the same point in the call sequence.
     void bind_lane(std::uint32_t lane, std::uint64_t request_id, std::span<const std::uint32_t> traits) override;
+    // A sampled request's sampler binds rank 0's lane only and sends nothing: rank 0 decides every sampled id and the
+    // ids reach rank 1 as prompt / verify rows. A backend that samples on the device with collective_reads makes
+    // rank 1 build its own equal sampler from the policy sent by sample_final / sample_round.
+    void bind_sampler(std::uint32_t lane, const std::shared_ptr<TokenSampler>& sampler) override;
+    void bind_score_selection(std::uint32_t lane) override;
     void control(std::span<const std::uint32_t> words) override;
 
     // Delivers the queued commits / releases with no forward (an idle heartbeat for transports with a timeout).
     void keepalive();
+    // Owner thread only, at a completed decoder boundary. The control call
+    // serializes the final deferred commit ahead of the checkpoint vote.
+    [[nodiscard]] bool handoff(ClusterOwnership target, std::uint32_t live);
+    // Install once before constructing the session. Its queue must outlive
+    // admission. Wake an idle owner immediately via its existing control path.
+    void bind_handoff(CohortSessionHooks& hooks, GenerationQueue& queue);
     // Delivers the queued operations and ends follow_cohort() on rank 1. Further calls throw std::logic_error.
     // After a failure aborted the link (a transport error, or a rank 0 verify failure) the peer is gone: release() frees
     // only rank 0's lane, close() does nothing, and every other call throws std::runtime_error without touching the
@@ -244,7 +300,11 @@ public:
     [[nodiscard]] ReplicaLaneStats lane_state_stats() const noexcept;
 
 private:
+    [[nodiscard]] bool local_only() const noexcept;
     void abort_replica(const char* reason) noexcept;
+    // Runs rank 0's half of a call already published to rank 1. Rank 1 may be inside the backend's collective (a tensor
+    // pair's prefill gathers), so a local failure aborts the link before it propagates, as verify does.
+    template<class Call> void run_published(Call&& local, const char* reason);
     void check_open() const;  // runtime_error after an abort, logic_error after close()
     void send(std::uint32_t op, std::uint32_t arg, std::uint32_t flag, std::span<const std::uint32_t> body);
     void defer(std::uint32_t kind, std::span<const std::uint32_t> head, std::span<const std::uint32_t> body);
@@ -262,6 +322,8 @@ private:
     std::uint64_t next_lane_handle_ = 0;
     dist::Transport& link_;
     ReplicaOptions options_;
+    struct DetachedControl;
+    std::unique_ptr<DetachedControl> detached_;
     std::vector<std::uint32_t> deferred_;  // encoded commit / release records not yet on the wire
     std::uint32_t deferred_records_ = 0;
     std::vector<std::uint32_t> body_;
@@ -274,6 +336,8 @@ private:
         bool bound = false;
         std::uint64_t request_id = 0;
         std::vector<std::uint32_t> traits;
+        std::shared_ptr<TokenSampler> sampler;  // rank 0 only (bind_sampler), bound again after a refused restore
+        bool score_selection = false;
     };
     std::set<std::uint64_t> lane_live_, peer_absent_;
     std::vector<Bind> binds_;

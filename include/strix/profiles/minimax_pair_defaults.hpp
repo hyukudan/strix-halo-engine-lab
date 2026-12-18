@@ -54,6 +54,10 @@ inline constexpr DefaultItem kItems[] = {
     {"draft_lin", "STRIX_MM_DRAFT_LIN", "opt", "lib", "Optimized draft linears (measurement evidence)", true, true, DefaultEvidence::incumbent},
     {"linear_v11", "STRIX_MMX_LINEAR_V11", "1", "0",
      "Draft linear measurement: same bits as v10 (bitwise, ids == greedy 36/36), DSpark draft block -11.9 %", true, true, DefaultEvidence::incumbent},
+    {"dspark_tp2", "STRIX_MM_DSPARK_TP2", "all", "0",
+     "Drafter measurement (pair, EXACT): output-split q/o/gate/up/down, drafts bit for bit the replicated drafter's, "
+     "-840 MB device memory per node; with markov_device_gate decode +2 %. Declines to replicated on one rank, with an "
+     "EXL3 drafter hook or with slot-owner drafts", true, true, DefaultEvidence::incumbent},
     // DSpark Markov chain (acceptance only, verify unchanged; C / |H| / top-C act on the cand form)
     {"markov_cand", "STRIX_MM_MARKOV", "cand", "full",
      "Markov measurement: cand C4096/H8192 + device exchange + top-C v2, verify exact, acceptance unchanged", true, true, DefaultEvidence::incumbent},
@@ -63,6 +67,9 @@ inline constexpr DefaultItem kItems[] = {
      "Markov measurement: |H| 8192 (offline approx1-K3: C4096/H8192 0 acceptance changes on 1857 anchors)", true, true, DefaultEvidence::incumbent},
     {"markov_topc_v2", "STRIX_MM_MARKOV_TOPC", "v2", "v1",
      "Markov measurement: top-C v2 = v1 canonical set / scores / picks (payload gates v1/v2 vs CPU)", true, true, DefaultEvidence::incumbent},
+    {"markov_device_gate", "STRIX_MM_MARKOV_DEVICE_GATE", "1", "0",
+     "Markov measurement (pair, EXACT): chain admission tested on the device, one host wait per drafted block instead of "
+     "three, same picks bit for bit; with dspark_tp2 decode +2 %. Host form with the full chain or the host exchange", true, true, DefaultEvidence::incumbent},
     // prefill
     {"pf_msa_batch", "STRIX_MM_PF_MSA_BATCH", "1", "0", "Prefill measurement: exact, pfall TTFT 1K -17 %, 8K -20 %", true, true, DefaultEvidence::incumbent},
     {"pf_dense_mlp", "STRIX_MM_PF_DENSE_MLP", "1", "0",
@@ -90,6 +97,9 @@ inline constexpr DefaultItem kItems[] = {
      "Prefill MoE measurement: exact (partials/xt/at/output bitwise), tail classes beside MT8: MoE call -1.9 to -3.0 % real routes", true, true, DefaultEvidence::incumbent},
     {"pf_moe_pipe_tail", "STRIX_MMX_PREFILL_PIPE_TAIL", "1", "0",
      "Prefill MoE measurement: bitwise (pipe-tail fixture 12,480 cells, logits and state fnv of both ranks identical), tail rows (MT 1..7) on the pipelined kernel: PAIR TTFT 8K 12.68 -> 12.47 s, 32K 51.81 -> 50.91 s", true, true, DefaultEvidence::incumbent},
+    {"pf_lds_input", "STRIX_MMX_PF_LDS_INPUT", "1", "0",
+     "Prefill MoE measurement: exact (same fragments, K chains and stores), MT8 PIPE A rows staged once per CTA in LDS: "
+     "pair prefill 2 x 32.5K -581 ms; a staged kernel that needs scratch declines to the global-load kernel", true, true, DefaultEvidence::incumbent},
     {"pf_gather_tok", "STRIX_MMX_PREFILL_GATHER_TOK", "1", "0",
      "Prefill MoE measurement: exact (tiled xt/at, partials, output bitwise), gather 6.35 -> 4.14 ms per 4096-row call", true, true, DefaultEvidence::incumbent},
     {"pf_gather_prefetch", "STRIX_MMX_PREFILL_GATHER_PREFETCH", "1", "0",

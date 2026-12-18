@@ -11,6 +11,7 @@
 #include "strix/serve/deployment.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/spec/lane/round_depth.hpp"
+#include "strix/spec/prompt_taps.hpp"
 #include "strix/token_sampling.hpp"
 #include <functional>
 #include <map>
@@ -35,11 +36,14 @@ namespace strix::gemma4::engine {
 // Backends own cache allocation and transaction type. Scheduling knows only the frozen
 // Target/RowPlan/KvTxn contract. All assets and the backend outlive the coordinator.
 // Rows of the next prompt chunk the coordinator gives prefill_rows for one stream alone (no decode budget):
-// chunks end on multiples of `chunk`; the last 9 prompt rows (the decode tail and its anchor) never go to
+// chunks end on multiples of `chunk` or at the anchor. Up to eight tail rows and the anchor do not go to
 // prefill_rows. 0 = none left. The two-node route (pair.hpp) schedules its stage A with the same rule.
 [[nodiscard]] inline std::size_t prompt_chunk_rows(std::size_t prompt, std::size_t processed, std::uint64_t position,
                                                   std::size_t chunk) {
     return session::prompt_windows::next_aligned_chunk(prompt, processed, position, chunk, 8, 1);
+}
+[[nodiscard]] inline auto prompt_prefix(std::size_t prompt, std::size_t chunk) {
+    return session::prompt_windows::grouped_prefix(prompt, chunk, prompt_chunk_rows);
 }
 class StreamState {
 public:
@@ -95,11 +99,23 @@ struct PrefillRows {
     std::vector<float> taps, hidden;
     std::uint32_t tap_width = 0;
     std::span<const float> tap_view, hidden_view;
+    spec::DeviceTapRows device_taps;
     // Prefill levers that ran for this call (receipt counters, prefill::Lever bits).
     std::uint32_t levers = 0;
     double host_ms = 0; // backend host time outside its device work (receipt timings.prefill_host_ms)
     [[nodiscard]] std::span<const float> tap_rows() const { return tap_view.empty() ? std::span<const float>(taps) : tap_view; }
     [[nodiscard]] std::span<const float> hidden_rows() const { return hidden_view.empty() ? std::span<const float>(hidden) : hidden_view; }
+    [[nodiscard]] spec::PromptRows prompt_rows(std::size_t count, std::size_t width, HiddenDemand wanted,
+                                                spec::TapRequest request, bool finite_checked) const {
+        auto exported = wanted == HiddenDemand::none ? std::span<const float>{} : hidden_rows();
+        if (wanted == HiddenDemand::last_committed && exported.size() == count * width) exported = exported.last(width);
+        if (tap_width != 5U * width || (wanted == HiddenDemand::last_committed && exported.size() != width) ||
+            (wanted == HiddenDemand::all_rows && exported.size() != count * width))
+            throw std::invalid_argument("invalid backend prefill layout");
+        const spec::PromptRows result{tap_width, width, tap_rows(), device_taps, exported};
+        result.validate(count, request, finite_checked);
+        return result;
+    }
 };
 // One stream's prompt chunk in a batched prefill call.
 struct PrefillItem {
@@ -111,7 +127,7 @@ public:
     // Optional exact many-row prefill (prefill-exact). prefill_rows evaluates
     // consecutive positions of a fresh transaction; its committed KV, taps and
     // hidden rows equal forward_rows passes over the same rows. 0 = unsupported.
-    // taps=false: the caller consumes no taps, which the backend may then omit.
+    // TapRequest::none may omit taps. A resident request may return host rows instead.
     [[nodiscard]] virtual std::size_t prefill_chunk_rows() const { return 0; }
     // true when prefill_rows writes the same KV, taps and hidden bytes as forward_rows passes over the same rows
     // under this backend's decode identity; then where prompt chunks end cannot change outputs. false (default)
@@ -120,7 +136,7 @@ public:
     [[nodiscard]] virtual bool prefill_matches_decode() const { return false; }
     // A qualified many-row route can defer a drafter's replaceable hidden row until later prompt rows.
     [[nodiscard]] virtual bool defer_prefill_draft_hidden() const { return false; }
-    virtual PrefillRows prefill_rows(KvTxn& transaction, std::span<const std::uint32_t> tokens, HiddenDemand hidden, bool taps) {
+    virtual PrefillRows prefill_rows(KvTxn& transaction, std::span<const std::uint32_t> tokens, HiddenDemand hidden, spec::TapRequest taps) {
         (void)transaction; (void)tokens; (void)hidden; (void)taps;
         throw std::logic_error("backend has no many-row prefill");
     }
@@ -133,7 +149,7 @@ public:
     }
     // Several streams' fresh transactions in one many-row pass, at most prefill_chunk_rows() rows in total: one
     // PrefillRows per item, each equal to prefill_rows on that item alone. Called only for admitted batch classes.
-    virtual std::vector<PrefillRows> prefill_rows_batch(std::span<const PrefillItem> items, HiddenDemand hidden, bool taps) {
+    virtual std::vector<PrefillRows> prefill_rows_batch(std::span<const PrefillItem> items, HiddenDemand hidden, spec::TapRequest taps) {
         (void)items; (void)hidden; (void)taps;
         return {};
     }
@@ -151,6 +167,9 @@ public:
     // Existing device/pinned buffer payload only; not full service memory/RSS.
     [[nodiscard]] virtual std::optional<memory::Payload> native_buffer_payload() const { return {}; }
     [[nodiscard]] virtual bool uses_packed_serve() const { return false; }
+    // Guaranteed minimum allocation for a prefix fork trimmed to its frontier.
+    // Unknown layouts leave it at zero. The owner still charges the actual copy.
+    [[nodiscard]] virtual std::uint64_t prefix_payload_floor(std::uint32_t) const { return 0; }
     virtual std::unique_ptr<StreamState> create_stream() = 0;
     virtual std::unique_ptr<StreamState> create_stream(std::uint32_t admitted_context) {
         (void)admitted_context;
@@ -158,6 +177,18 @@ public:
     }
     [[nodiscard]] virtual const ModelConfig& config() const = 0;
     [[nodiscard]] virtual strix::serve::Json identity() const = 0;
+    // A row-only backend uses decode for every prompt position. A many-row
+    // implementation must also name and confirm its actual prompt arithmetic.
+    [[nodiscard]] bool exact_prompt_state(const strix::serve::Json& resolved) const {
+        const auto matches = [&](const char* name, std::string_view expected) {
+            const auto* value = resolved.find(name);
+            return value && value->is_string() && value->as_string() == expected;
+        };
+        return matches("identity",arithmetic_id) && matches("cache_dtype","F32") && !resolved.find("rot_lut") &&
+            (!resolved.find("decode_attention") || matches("decode_attention","exact")) &&
+            (!resolved.find("prefill_identity") || matches("prefill_identity","prefill-exact")) &&
+            (!prefill_chunk_rows() || (resolved.find("prefill_identity") && prefill_matches_decode()));
+    }
     // Returns a resident read-only alias only for this exact host matrix.
     // An empty result requests the explicit copy fallback.
     [[nodiscard]] virtual LinearView resident_embedding(LinearView source) const {
@@ -186,10 +217,20 @@ public:
     [[nodiscard]] virtual HiddenDemand hidden_demand() const { return HiddenDemand::none; }
     // false: stage_rows ignores its taps, so prompt prefill may skip copying them.
     [[nodiscard]] virtual bool wants_taps() const { return true; }
+    [[nodiscard]] virtual spec::TapRequest prompt_taps() const {
+        return wants_taps() ? spec::TapRequest::host : spec::TapRequest::none;
+    }
+    virtual void stage_prompt(const spec::PromptGroup& group) {
+        if (group.device && wants_taps()) throw std::logic_error("drafter requires host taps");
+        stage_rows(group.taps, group.hidden, group.next, group.positions);
+    }
     // true: a drafter whose cost grows per depth from a small base (MTP). Only such sessions are planned, probed
     // or measured by the multi-stream auto policy; it still admits them only on their measured cost. Default
     // false keeps DFlash (fixed block cost) C1-only exactly as before.
     [[nodiscard]] virtual bool multi_stream_candidate() const { return false; }
+    // Side-effect-free capability before renting or copying a target stream.
+    // seed() still validates this particular payload after attach().
+    [[nodiscard]] virtual bool can_seed_prompt() const { return false; }
     // Optional: start from a committed prefix restored without staging its rows. tokens = the committed tokens
     // [0, F) followed by the token after them; hidden = the final hidden row of position F-1 (empty when
     // hidden_demand() is none). Must leave the session as staging and publishing those rows would. false = unsupported.
@@ -257,6 +298,9 @@ private:
     std::vector<float> pending_taps_;
     std::vector<std::uint64_t> pending_positions_;
 };
+[[nodiscard]] inline spec::TapRequest prompt_taps(const DraftSession* draft) {
+    return draft ? draft->prompt_taps() : spec::TapRequest::none;
+}
 struct DraftRoundOffer {
     DraftSession* session = nullptr;
     strix::serve::CohortProposal lane;
@@ -299,6 +343,7 @@ struct Request {
     // selection with (step, logits row position, greedy winner, FP32 logits); the token it returns is emitted and fed
     // back (teacher forcing). Needs greedy plain decode (temperature 0, dflash off); arithmetic is unchanged.
     strix::GreedyEmissionHook emission_hook{};
+    bool retain_prompt_prefix = false; // a checkpoint can consume the otherwise dead last hidden row
 };
 [[nodiscard]] strix::serve::Json effective_config(const Backend& backend, const Request& request,
     bool drafter_available, std::size_t streams = 1);
@@ -441,7 +486,13 @@ public:
 private:
     struct Slot;
     [[nodiscard]] StreamCandidate stream_candidate(const Slot&) const;
-    bool advance_bounded(std::span<const LaneAdvance>, bool subset, const spec::RoundDepth::Choice* depth);
+    friend class SessionEngine;
+    enum class Rollback { local, session };
+    bool advance_bounded(std::span<const LaneAdvance>, bool subset, const spec::RoundDepth::Choice* depth,
+                         Rollback owner = Rollback::local, std::size_t mixed_pass = 0);
+    bool advance_staged(std::span<const LaneAdvance> lanes) {
+        return advance_bounded(lanes, true, nullptr, Rollback::session);
+    }
     bool advance_with_depth(std::span<const LaneAdvance>, spec::RoundDepth&, const spec::RoundDepth::Choice&);
     Backend& backend_;
     DraftFactory drafts_;

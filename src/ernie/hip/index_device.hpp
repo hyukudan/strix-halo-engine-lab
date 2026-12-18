@@ -10,7 +10,7 @@
 
 namespace strix::ernie::device::idx {
 
-inline constexpr unsigned kDim = 128U, kHeads = 64U, kPrefillHeads = 8U, kHidden = 4096U, kRopePairs = 32U;
+inline constexpr unsigned kDim = 128U, kHidden = 4096U, kRopePairs = 32U;
 
 struct Shape {
     static constexpr unsigned kDim = idx::kDim, kHeads = idx::kHeads, kPrefillHeads = idx::kPrefillHeads,

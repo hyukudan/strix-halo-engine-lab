@@ -180,10 +180,7 @@ __device__ __forceinline__ void core(Mat m, Rows rows, unsigned nr, Lds& lds, Ou
         const unsigned nk = units - base < 4U ? units - base : 4U;
 #pragma unroll
         for (unsigned kk = 0; kk < 4U; ++kk) if (kk < nk) {
-            typename Dec::template TileStates<Bits> st;
-            st.high = __builtin_amdgcn_alignbit(raw[kk][0], raw[kk][1], geo.align);
-            st.low = __builtin_amdgcn_alignbit(raw[kk][1], raw[kk][2], geo.align);
-            st.tail = raw[kk][2] << (32U - geo.align);
+            const auto st = Dec::template TileStates<Bits>::from_words(raw[kk][0], raw[kk][1], raw[kk][2], geo.align);
             const unsigned o = wave * 16U + lane / 4U, p = kk * 8U + (lane & 3U);
             lds.stage.w[o][p] = __builtin_bit_cast(std::uint32_t, Dec::mul1_pair(st.template state<0>(), st.template state<1>()));
             lds.stage.w[o][p + 4U] = __builtin_bit_cast(std::uint32_t, Dec::mul1_pair(st.template state<2>(), st.template state<3>()));

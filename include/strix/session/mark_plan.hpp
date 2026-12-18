@@ -12,7 +12,8 @@
 //   GenerationJob::stable_prefix). Strictly inside, so the token at the mark (which a checkpoint with a draft head
 //   records and matches on restore) is part of the repeated prefix;
 // - end: the deepest block boundary a restore of this same prompt may use (tokens - tail);
-// - requested joiner cuts and previously verified message cuts at aligned frontiers.
+// - requested joiner cuts and previously verified message cuts at aligned frontiers;
+// - optionally, intermediate marks covering only the stable part before a mutable suffix or verified message seam.
 #include <algorithm>
 #include <bit>
 #include <cstdint>
@@ -34,6 +35,11 @@ struct MarkPlanRequest {
     std::optional<std::uint64_t> max_intermediate = {}; // unset: full grid; set: bounded publication
     std::span<const std::uint64_t> joiners = {};       // already certified by the producer
     std::span<const std::uint32_t> message_starts = {}; // verified token offsets at message seams
+    // Bounded publication only. The final replay_tail tokens may change on the next request.
+    // A narrower capture schedule can supply its existing grid.
+    std::uint64_t replay_tail = 0;
+    std::uint64_t replay_grid = 0; // 0: any block boundary, otherwise a multiple of block
+    bool replay_lookahead = true; // a checkpoint at p matches [0, p] instead of [0, p)
 };
 
 // Deepest row a restore of a prompt of `tokens` may resume at (0 when the prompt is not longer than `tail`).
@@ -53,6 +59,7 @@ struct MarkPlanRequest {
 [[nodiscard]] inline std::vector<std::uint64_t> plan_marks(const MarkPlanRequest& r) {
     if (!r.block) throw std::invalid_argument("mark plan: block must be positive");
     if (r.stride % r.block) throw std::invalid_argument("mark plan: stride must be 0 or a multiple of block");
+    if (r.replay_grid % r.block) throw std::invalid_argument("mark plan: replay grid must be a multiple of block");
     if (!r.tail) throw std::invalid_argument("mark plan: tail must be at least 1");
     const auto last = mark_limit(r.tokens, r.tail) / r.block * r.block;
     std::vector<std::uint64_t> marks;
@@ -74,8 +81,23 @@ struct MarkPlanRequest {
         }
     } else if (*r.max_intermediate) {
         std::vector<std::uint64_t> extra;
-        for (const auto p : r.message_starts)
+        const auto prefer = [&](std::uint64_t p) {
             if (eligible(p) && !std::binary_search(marks.begin(), marks.end(), p)) extra.push_back(p);
+        };
+        if (r.replay_tail) {
+            const auto grid = r.replay_grid ? r.replay_grid : r.block;
+            const auto stable = mark_limit(r.tokens, r.replay_tail);
+            // A seam can fall inside a block. No token matched by a checkpoint may enter the mutable suffix.
+            const auto inside = [&](std::uint64_t seam) {
+                if (!seam || seam > stable) return;
+                const auto safe = std::min(last, seam - (r.replay_lookahead ? 1U : 0U));
+                prefer(safe / grid * grid);
+            };
+            inside(stable);
+            for (const auto seam : r.message_starts) inside(seam);
+        } else {
+            for (const auto p : r.message_starts) prefer(p);
+        }
         std::sort(extra.begin(), extra.end(), std::greater<>{});
         extra.erase(std::unique(extra.begin(), extra.end()), extra.end());
         if (extra.size() > *r.max_intermediate) extra.resize(static_cast<std::size_t>(*r.max_intermediate));

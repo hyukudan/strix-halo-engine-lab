@@ -7,15 +7,31 @@
 #include "hy4/serve/session_service.hpp"
 #include "strix/hy4/profile_options.hpp"
 #include "strix/env_arms.hpp"
+#include "strix/gguf_reader.hpp"
 #include "strix/profile/decline.hpp"
 #include "strix/profiles/hy4.hpp"
 #include "strix/model_family_registry.hpp"
 #include "strix/serve/engine.hpp"
+#include "hy4/serve/lane_request.hpp"
+#include "strix/serve/cohort_decode.hpp"
+#include "strix/serve/logit_transform_selection.hpp"
+#include "strix/serve/replicated_cohort.hpp"
+#include "strix/serve/serial_session_service.hpp"
+#include "strix/token_sampling.hpp"
 #include "strix/session/kv_form_matrix.hpp"
+#include <algorithm>
+#include <condition_variable>
 #include <cstdio>
+#include <cstring>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <sstream>
 #include <cstdlib>
 #include <string>
@@ -94,6 +110,19 @@ void mixed_round_binding() {
     check(h::effective_config(h::parse_options(args), mtp).dump() == baseline,
           "mixed rounds off has byte-identical Hy4 config");
     env::apply(arms, arms.arms[1]);
+    for (const auto* count : {"9", "16", "32", "64"}) {
+        const auto plain = h::parse_options(std::vector<std::string>{"--slots", count, "--no-mtp"});
+        const auto plan = h::served_decode(plain, mtp);
+        const auto document = h::effective_config(plain, mtp);
+        const auto& spec = *document.find("speculation");
+        check(plan.wide_cohort && !plan.mtp && !plan.speculation.enabled && plan.verify_rows >= plain.slots &&
+                  spec.find("verify_round_rows")->as_int() == plan.verify_rows && !spec.find("shared_row_cost")->as_bool(),
+              "turning off mixed drafts preserves all admitted anchors and declines draft pricing");
+    }
+    try {
+        (void)h::parse_options(std::vector<std::string>{"--slots", "65", "--no-mtp"});
+        check(false, "mixed rounds refuse slots above kMaxServeSlots (64)");
+    } catch (const std::invalid_argument&) {}
     const auto options = h::parse_options(args);
     sv::CohortConfig incumbent;
     incumbent.lane_speculation.enabled = true;
@@ -133,6 +162,10 @@ void option_tests() {
     check(refused({"--ctx"}), "missing value refused");
     check(refused({"--max-tokens", "0"}), "zero max tokens refused");
     check(refused({"--ctx", "-1"}), "negative ctx refused");
+    check(o.model_id_given && o.max_tokens_given, "explicit service settings retained");
+    check(refused({"--pair-port", "0"}) && refused({"--pair-port", "65536"}), "pair port must fit and be nonzero");
+    check(refused({"--prompt-u32", ""}) && refused({"--model-id", ""}), "empty prompt path and model id refused");
+    check(refused({"--pair-cut", "0"}) && refused({"--prefix-cache-mb", "-1"}), "invalid pair capacity refused");
     using Args = std::vector<std::string>;
     for (const auto* tier : {"exact", "default", "quality", "fast", "turbo"}) {
         for (auto preset_args : {Args{"--profile", tier}, Args{std::string("--profile=") + tier}}) {
@@ -158,7 +191,11 @@ void option_tests() {
     check(o.slots == 1U && !o.slots_given, "one slot is the default");
     check(refused({"--slots", "0"}), "zero slots refused");
     check(refused({"--slots", "9"}), "resident slots cannot exceed the physical forward width");
-    check(refused({"--slots", "4", "--dfly", "beside"}), "DFly2 requires a serial slot");
+    check(h::parse_options(std::vector<std::string>{"--slots", "4", "--dfly", "beside"}).dfly == "beside" &&
+              h::parse_options(std::vector<std::string>{"--slots", "4", "--dfly", "shard"}).dfly == "shard",
+          "DFly2 depends on active lanes, not reserved slots");
+    check(refused({"--slots", "4", "--pair-cut", "12", "--rank", "0", "--dfly", "beside"}),
+          "a layer split still has no whole-model drafter");
     const auto multi = h::parse_options(std::vector<std::string>{"--slots", "4", "--dfly", "off"});
     check(multi.slots == 4U && multi.slots_given, "explicit slots with DFly2 off");
     const auto pair = h::parse_options(std::vector<std::string>{
@@ -205,8 +242,8 @@ void option_tests() {
               refused({"--slots", "8", "--pair-cut", "21", "--profile", "fast"}) &&
               refused({"--slots", "8", "--pair-cut", "21", "--rank", "0", "--profile", "quality"}),
           "the layer pair keeps its slot, rank and tier requirements");
-    // Tensor pair: one slot and plain decode in every tier; the tier, the prompt window and the head copy are the
-    // one-node cells (as the native rank's --tp-rank).
+    // Tensor pair: one slot in every tier; the tier, the prompt window and the head copy are the one-node cells (as the
+    // native rank's --tp-rank); decode is the exact speculative default with the drafters on rank 0.
     const auto tp_exact = h::parse_options(std::vector<std::string>{"--tp2", "--rank", "0", "--profile", "exact"});
     check(tp_exact.tensor_pair && tp_exact.profile.profile == strix::profile::Name::standard && !tp_exact.prompt_rows &&
               !tp_exact.head_q8,
@@ -222,18 +259,84 @@ void option_tests() {
               strix::profile::Name::turbo, "the tensor pair admits TURBO");
     check(refused({"--tp2", "--rank", "0", "--profile", "fast", "--slots", "2"}) &&
               refused({"--tp2", "--profile", "fast"}) &&
-              refused({"--tp2", "--rank", "0", "--profile", "fast", "--dfly", "beside"}) &&
               refused({"--tp2", "--rank", "0", "--profile", "fast", "--prefix-cache-mb", "64"}) &&
               refused({"--tp2", "--rank", "0", "--pair-cut", "21"}) &&
               refused({"--tp2", "--rank", "0", "--profile", "quality"}),
-          "the tensor pair keeps one slot, its rank, DFly2 off and no retention");
+          "the tensor pair keeps one slot, its rank and no retention");
+    check(h::parse_options(std::vector<std::string>{"--tp2", "--rank", "0", "--dfly", "beside"}).dfly == "beside" &&
+              h::parse_options(std::vector<std::string>{"--tp2", "--rank", "1", "--dfly", "beside"}).tensor_pair,
+          "the tensor pair admits DFly2 (it drafts on rank 0; rank 1 replays the verify rows)");
     {
+        namespace env = strix::env_arms;
+        const auto saved_mtp = [] {
+            const char* v = std::getenv(strix::session::speculation_environment);
+            return v ? std::optional<std::string>(v) : std::nullopt;
+        }();
+        const auto saved_tp = [] {
+            const char* v = std::getenv("STRIX_HY4_TP_SERVE_SPEC");
+            return v ? std::optional<std::string>(v) : std::nullopt;
+        }();
+        env::set_env(strix::session::speculation_environment, std::nullopt);
+        env::set_env("STRIX_HY4_TP_SERVE_SPEC", std::nullopt);
         const h::PackFacts facts{.context_length = 8192U, .next_token_block = true};
+        const auto spec_of = [&facts](const h::Options& tp) { return *h::effective_config(tp, facts).find("speculation"); };
+        const auto enabled = [&](const h::Options& tp) { return spec_of(tp).find("enabled")->as_bool(); };
+        const auto source = [&](const h::Options& tp) { return spec_of(tp).find("source")->dump(); };
         const auto exact = h::effective_config(tp_exact, facts);
         const auto fast = h::effective_config(tp_fast, facts);
-        check(!fast.find("speculation")->find("enabled")->as_bool() && !exact.find("speculation")->find("enabled")->as_bool(),
-              "the served tensor pair decodes plain in every tier");
         check(exact.find("profile")->dump() != fast.find("profile")->dump(), "the tensor pair's FAST resolution is its own");
+        // MTP on: both tiers, both ranks, the native rank's default decision (MTP block, lookup, drafter rank 0).
+        for (const auto* rank : {"0", "1"})
+            for (const auto* tier : {"exact", "fast", "turbo"}) {
+                const auto tp = h::parse_options(std::vector<std::string>{"--tp2", "--rank", rank, "--profile", tier});
+                const auto spec = spec_of(tp);
+                const auto plan = h::served_decode(tp, facts);
+                check(plan.tensor_contract() == 3U && plan.load_mtp() == (tp.pair_rank == 0U) &&
+                          spec.find("mtp_resident")->as_bool() == plan.load_mtp(),
+                      "the HTTP tensor ranks agree on verification and only rank 0 loads the MTP block");
+                check(tp.tp_speculation && enabled(tp) && source(tp) == "\"default\"" &&
+                          spec.find("mtp")->as_bool() && spec.find("lookup")->as_bool() &&
+                          spec.find("drafter_rank")->dump() == "0" && !spec.find("sampled_drafts")->as_bool() &&
+                          spec.find("tp_switch")->find("value")->as_bool() &&
+                          h::served_speculation(tp, facts).enabled,
+                      std::string("the served tensor pair speculates with MTP by default (rank ") + rank + ", " + tier + ")");
+            }
+        // --no-mtp: plain tensor lane, the shared CLI opt-out source (the ids of plain greedy decode).
+        for (const auto* rank : {"0", "1"}) {
+            const auto tp = h::parse_options(std::vector<std::string>{"--tp2", "--rank", rank, "--no-mtp"});
+            check(h::served_decode(tp, facts).tensor_contract() == 0U && !h::served_decode(tp, facts).load_mtp(),
+                  "plain tensor verification has no resident MTP block on either rank");
+            check(!enabled(tp) && source(tp) == "\"cli-opt-out\"" && !spec_of(tp).find("mtp")->as_bool() &&
+                      !h::served_speculation(tp, facts).enabled,
+                  std::string("--tp2 --no-mtp decodes plain (rank ") + rank + ")");
+        }
+        check(!h::effective_config(h::parse_options(std::vector<std::string>{"--slots", "1"}), facts)
+                   .find("speculation")->find("drafter_rank"),
+              "the one-node effective configuration keeps its incumbent speculation keys");
+        // STRIX_MTP=0: every whole-model route off, the tensor pair included.
+        env::set_env(strix::session::speculation_environment, std::string("0"));
+        {
+            const auto tp = h::parse_options(std::vector<std::string>{"--tp2", "--rank", "0"});
+            check(!enabled(tp) && source(tp) == "\"env-opt-out\"", "STRIX_MTP=0 turns the tensor pair's speculation off");
+        }
+        env::set_env(strix::session::speculation_environment, std::nullopt);
+        // STRIX_HY4_TP_SERVE_SPEC=0: the tensor pair's own rollback; one node keeps its default.
+        env::set_env("STRIX_HY4_TP_SERVE_SPEC", std::string("0"));
+        {
+            const auto tp = h::parse_options(std::vector<std::string>{"--tp2", "--rank", "0"});
+            const auto spec = spec_of(tp);
+            check(!tp.tp_speculation && !enabled(tp) && source(tp) == "\"tp-serve-opt-out\"" &&
+                      !spec.find("tp_switch")->find("value")->as_bool() &&
+                      spec.find("tp_switch")->find("origin")->dump() == "\"env STRIX_HY4_TP_SERVE_SPEC\"",
+                  "STRIX_HY4_TP_SERVE_SPEC=0 restores the plain tensor lane and names its origin");
+            const auto one = h::parse_options(std::vector<std::string>{});
+            check(one.tp_speculation && enabled(one) && source(one) == "\"default\"",
+                  "STRIX_HY4_TP_SERVE_SPEC leaves the one-node route on its default");
+            const auto layer = h::parse_options(std::vector<std::string>{"--slots", "8", "--pair-cut", "21", "--rank", "0"});
+            check(!enabled(layer), "the layer pair holds no whole model and stays without a model drafter");
+        }
+        env::set_env("STRIX_HY4_TP_SERVE_SPEC", saved_tp);
+        env::set_env(strix::session::speculation_environment, saved_mtp);
     }
     // One node: no lane retention binding; the refusal names the flag.
     const auto refusal = [](std::vector<std::string> a) -> std::string {
@@ -244,20 +347,52 @@ void option_tests() {
               refusal({"--sessions"}).find("layer pair only") != std::string::npos &&
               refusal({"--rank", "0"}).find("pair flags require") != std::string::npos,
           "one-node retention and pair flags are refused by name");
-    // Slots above one: the server's regime declines pf_mha (one sequence's halo rows) instead of failing at load.
+    // Slots above one: pf_mha is supported directly on each slot's latent ring, so no pf_mha decline is emitted.
     {
         const h::PackFacts facts{.context_length = 4096U, .next_token_block = true};
         const auto config = h::effective_config(
             h::parse_options(std::vector<std::string>{"--slots", "4", "--profile", "fast", "--dfly", "off"}), facts);
-        check(config.find("profile_declines") != nullptr &&
-                  config.dump().find("slots share one forward") != std::string::npos,
-              "FAST with several slots reports the declined pf_mha cell");
+        check(config.find("profile_declines") == nullptr,
+              "FAST with several slots enables pf_mha without a prefill decline");
         check(h::effective_config(h::parse_options(std::vector<std::string>{"--profile", "fast"}), facts)
                       .find("profile_declines") == nullptr &&
                   h::effective_config(h::parse_options(std::vector<std::string>{"--slots", "4", "--profile", "exact"}), facts)
                       .find("profile_declines") == nullptr,
               "one slot and EXACT keep the incumbent effective configuration document");
     }
+}
+
+void pack_stop_tests() {
+    namespace gg = strix::gguf;
+    gg::FileInfo info;
+    info.metadata.resize(3);
+    info.metadata[0].key = "general.architecture";
+    info.metadata[0].string_value = h::kArchitecture;
+    info.metadata[1].key = "tokenizer.chat_template";
+    info.metadata[1].string_value = "set HYTK = 'opensource' reasoning_effort not in ['high']";
+    auto& eos = info.metadata[2];
+    eos.key = "tokenizer.ggml.eos_token_id";
+    const auto admitted = [&] {
+        try { return h::pack_facts({}, info).dialect_from_pack; }
+        catch (const std::invalid_argument&) { return false; }
+        catch (const std::out_of_range&) { return false; }
+    };
+    eos.type = gg::ValueType::int32;
+    eos.signed_value = 120025;
+    check(admitted(), "signed template EOS");
+    eos.signed_value = 42;
+    check(!admitted(), "wrong signed EOS");
+    eos.signed_value = -1;
+    check(!admitted(), "negative EOS");
+    eos.signed_value.reset();
+    eos.type = gg::ValueType::uint32;
+    eos.unsigned_value = 120025U;
+    check(admitted(), "unsigned template EOS");
+    eos.unsigned_value = 42U;
+    check(!admitted(), "wrong unsigned EOS");
+    eos.type = gg::ValueType::uint64;
+    eos.unsigned_value = (1ULL << 32U) + 120025U;
+    check(!admitted(), "oversized EOS cannot wrap to a valid stop");
 }
 
 void shell_tests(const std::filesystem::path& root) {
@@ -274,6 +409,22 @@ void shell_tests(const std::filesystem::path& root) {
     check(hy::resolve_block_drafter("off", checkpoint, true).source == DrafterSource::off, "DFly2 off");
     check(hy::resolve_block_drafter("named", checkpoint, true).path == "named", "DFly2 explicit file wins");
     check(!hy::resolve_block_drafter({}, checkpoint, false).enabled(), "master opt-out skips discovery");
+    {
+        const h::PackFacts facts{.context_length = 4096U, .next_token_block = true};
+        auto slots = h::parse_options(std::vector<std::string>{"--gguf", checkpoint.string(), "--slots", "4", "--profile", "fast"});
+        const auto mixed = h::effective_config(slots, facts);
+        const auto& spec = *mixed.find("speculation");
+        check(spec.find("block_source")->as_string() == "beside-model" && spec.find("block_max_live")->as_int() == 1 &&
+                  mixed.find("profile_declines")->size() == 1 && mixed.dump().find(hy::dfly_live_decline) != std::string::npos,
+              "discovered block records only its conditional multi-lane decline (pf_mha is enabled across slots)");
+        slots.dfly = "off";
+        check(h::effective_config(slots, facts).dump().find(hy::dfly_live_decline) == std::string::npos,
+              "explicit block opt-out is not a live-width decline");
+        slots.dfly.clear();
+        slots.no_mtp = true;
+        check(h::effective_config(slots, facts).dump().find("block_max_live") == std::string::npos,
+              "master opt-out disables multi-slot discovery");
+    }
     std::filesystem::create_directories(root / "models");
     write(root / "models" / "registry.toml",
           "schema = \"strix-registry/v1\"\n\n[models.hy4_flash]\nname = \"hy4-flash\"\ndescription = \"models/hy4-flash.toml\"\n"
@@ -391,6 +542,20 @@ void shell_tests(const std::filesystem::path& root) {
             };
             check(strix::hy4::forward_profile(hp::resolve(regime, inputs)->resolution).moe_route_bf16 ==
                       (tier != sp::Name::standard), "explicit compact MoE slot image is FAST/TURBO only");
+            // router-f16-wmma-v1: off unless named, and only FAST / TURBO run it (EXACT refuses or ignores it).
+            inputs.env = [](const char*) -> const char* { return nullptr; };
+            check(!strix::hy4::forward_profile(hp::resolve(regime, inputs)->resolution).pf_router_wmma,
+                  "unqualified prompt router WMMA leaves the exact router selected");
+            inputs.env = [](const char* name) -> const char* {
+                return std::string_view(name) == "STRIX_HY4_PF_ROUTER_WMMA" ? "1" : nullptr;
+            };
+            const auto router = hp::resolve(regime, inputs);
+            if (tier == sp::Name::standard)
+                check(!router || !strix::hy4::forward_profile(router->resolution).pf_router_wmma,
+                      "EXACT never runs the prompt router WMMA");
+            else
+                check(router && strix::hy4::forward_profile(router->resolution).pf_router_wmma,
+                      "explicit prompt router WMMA runs under FAST/TURBO");
         }
         sp::Inputs dense;
         dense.profile = sp::Name::fast;
@@ -416,9 +581,9 @@ void shell_tests(const std::filesystem::path& root) {
         check(hp::pair_prompt_rows(sp::Name::standard, 4096U, false, true) == 0U &&
                   hp::pair_prompt_rows(sp::Name::standard, 4096U, true, true) == 0U,
               "EXACT keeps the layer pair's verify rows (even with an explicit window)");
-        check(hp::pair_prompt_rows(sp::Name::fast, 4096U, false, false) == 0U &&
-                  hp::pair_prompt_rows(sp::Name::turbo, 4096U, false, false) == 0U,
-              "the FAST / TURBO default keeps the layer pair's verify rows");
+        check(hp::pair_prompt_rows(sp::Name::fast, 4096U, false, false) == 4096U &&
+                  hp::pair_prompt_rows(sp::Name::turbo, 4096U, false, false) == 4096U,
+              "FAST / TURBO enable the layer pair's prompt windows by default");
         check(hp::pair_prompt_rows(sp::Name::fast, 2048U, false, true) == 2048U &&
                   hp::pair_prompt_rows(sp::Name::turbo, 4096U, true, false) == 4096U,
               "an explicit window or the tiled Q8 candidate selects the pair's prompt windows in FAST / TURBO");
@@ -585,6 +750,221 @@ void request_tests() {
     }
 }
 
+// Publish one byte per token so both multibyte text and every marker cross
+// delivery boundaries. Exercise the actual serial owner and HTTP parser.
+struct ScriptEngine final : sv::GenerationEngine {
+    explicit ScriptEngine(std::string suffix, bool samples, bool transforms = false, bool budget = false)
+        : suffix_(std::move(suffix)), samples_(samples), transforms_(transforms), budget_(budget) {}
+    std::uint64_t context_tokens() const override { return 8192U; }
+    bool supports_sampling() const override { return samples_; }
+    bool supports_logit_transforms() const override { return transforms_; }
+    bool supports_sampled_transforms() const override { return samples_ && transforms_; }
+    bool supports_thinking_budget() const override { return budget_; }
+    bool supports_sampled_thinking_budget() const override { return samples_ && budget_; }
+    std::vector<std::string> constraint_execution_routes() const override {
+        return transforms_ || budget_ ? std::vector<std::string>{"serial-host"} : std::vector<std::string>{};
+    }
+    sv::GenerationStats generate(sv::GenerationJob& job) override {
+        const auto prompt = ByteTokenizer{}.decode(job.prompt);
+        const auto tag = [&](const char* name) { return "<" + std::string(name) + suffix_ + ">"; };
+        std::string text;
+        if (prompt.find("reasoning_effort:no_think") == std::string::npos)
+            text = "  caf\xc3\xa9 \xe6\x9d\xb1 \n\t  " + tag("/think") + "\n ";
+        text += "Done \xf0\x9f\x8c\x8d!";
+        if (prompt.find("TOOL") != std::string::npos)
+            text += " \n  " + tag("tool_calls") + tag("tool_call") + "get_weather" + tag("arg_key") +
+                    "city" + tag("/arg_key") + tag("arg_value") + "Paris" + tag("/arg_value") +
+                    tag("/tool_call") + tag("/tool_calls");
+        sv::GenerationStats stats;
+        stats.prompt_tokens = job.prompt.size();
+        if (job.sampling.temperature > 0) {
+            if (!samples_ || job.sampling.seed != 42U) throw std::logic_error("wrong serial sampling policy");
+            stats.sampling = "sampling-v1";
+        }
+        if (job.on_admitted) job.on_admitted();
+        for (const char c : text) {
+            const std::uint32_t token = static_cast<unsigned char>(c);
+            if (!job.on_tokens(std::span(&token, 1))) break;
+            ++stats.generated_tokens;
+        }
+        stats.finish = "stop";
+        if (job.constraint && (job.constraint->thinking || job.constraint->transform.active())) {
+            sv::ConstraintVerdict verdict;
+            verdict.status = "complete";
+            verdict.accepting = true;
+            verdict.execution = "serial-host";
+            verdict.profile_rows = stats.generated_tokens;
+            stats.constraint = std::move(verdict);
+        }
+        return stats;
+    }
+    std::string suffix_;
+    bool samples_;
+    bool transforms_ = false;
+    bool budget_ = false;
+};
+
+struct Capture final : sv::HttpResponseWriter {
+    using Headers = std::vector<std::pair<std::string, std::string>>;
+    int status = 0;
+    std::string body;
+    void send(int code, std::string_view, std::string_view data, const Headers&) override { status = code; body = data; }
+    bool begin_stream(int code, std::string_view, const Headers&) override { status = code; return true; }
+    bool write(std::string_view data) override { body += data; return true; }
+    void end_stream() override {}
+    bool client_gone() const override { return false; }
+};
+
+std::pair<std::string, std::string> stream_text(const std::string& stream) {
+    std::string reason, answer, line;
+    std::istringstream input(stream);
+    while (std::getline(input, line)) {
+        if (!line.starts_with("data: ") || line == "data: [DONE]") continue;
+        const auto event = sv::parse_json(line.substr(6U));
+        check(!event.find("error"), "no SSE error event");
+        if (const auto* choices = event.find("choices"); choices && choices->size()) {
+            const auto* delta = choices->as_array().front().find("delta");
+            if (!delta) continue;
+            if (const auto* r = delta->find("reasoning_content")) reason += r->as_string();
+            if (const auto* a = delta->find("content"); a && a->is_string()) answer += a->as_string();
+        } else if (const auto* delta = event.find("delta")) {
+            const auto type = event.find("type")->as_string();
+            if (type == "response.reasoning_text.delta") reason += delta->as_string();
+            if (type == "response.output_text.delta") answer += delta->as_string();
+            if (type == "content_block_delta") {
+                if (const auto* r = delta->find("thinking")) reason += r->as_string();
+                if (const auto* a = delta->find("text")) answer += a->as_string();
+            }
+        }
+    }
+    return {reason, answer};
+}
+
+void streaming_tests() {
+    const auto options = h::parse_options(std::vector<std::string>{"--max-tokens", "512"});
+    const std::string user = R"("messages":[{"role":"user","content":"Hi"}])";
+    const std::string chat = "/v1/chat/completions";
+    const std::string reason = "caf\xc3\xa9 \xe6\x9d\xb1", answer = "Done \xf0\x9f\x8c\x8d!";
+    for (const auto* suffix : {":opensource", ":pack-42", ""}) {
+        const bool samples = *suffix != '\0';
+        h::PackFacts facts;
+        if (samples) facts.dialect.suffix = suffix;
+        sv::ApiConfig config;
+        h::bind_api(config, options, facts);
+        check(config.reasoning_end_marker == "</think" + facts.dialect.suffix + ">", "dialect end marker");
+        sv::SerialSessionService service(config, std::make_shared<ByteTokenizer>(),
+                                         std::make_unique<ScriptEngine>(facts.dialect.suffix, samples));
+        std::jthread owner([&](std::stop_token stop) {
+            const std::stop_callback shutdown(stop, [&] { service.runtime().shutdown(); });
+            service.runtime().run();
+        });
+        const auto call = [&](const std::string& path, const std::string& fields, int status = 200) {
+            sv::HttpRequest request;
+            request.method = fields.empty() ? "GET" : "POST";
+            request.target = request.path = path;
+            request.headers.emplace_back("content-type", "application/json");
+            if (!fields.empty()) request.body = "{" + fields + "}";
+            Capture response;
+            service.handle(request, response);
+            check(response.status == status, path + " expected HTTP " + std::to_string(status) + " got " +
+                      std::to_string(response.status) + " " + response.body.substr(0, 256));
+            return response.body;
+        };
+        const auto caps = sv::parse_json(call("/v1/capabilities", ""));
+        check(caps.find("sampling")->find("sample")->as_bool() == samples && !caps.find("logit_transforms"),
+              "serial HTTP advertises the native sampler and refuses unsupported transforms");
+        const auto response = call(chat, user + R"(,"temperature":0.8,"seed":42)", samples ? 200 : 400);
+        call(chat, user + R"(,"logit_bias":{"3":2})", 400);
+        if (!samples) continue;
+        const auto buffered = sv::parse_json(response);
+        const auto& message = *buffered.find("choices")->as_array().front().find("message");
+        check(message.find("reasoning_content")->as_string() == reason && message.find("content")->as_string() == answer,
+              "buffered serial request preserves typed reasoning and UTF-8 content");
+        const auto streamed = [&](const std::string& path, const std::string& fields, bool thinking = true) {
+            const auto body = call(path, fields + R"(,"stream":true)");
+            const auto [r, a] = stream_text(body);
+            check(r == (thinking ? reason : "") && a == answer, path + " streamed fields match buffered output: " + r + "|" + a);
+            return body;
+        };
+        streamed(chat, user + R"(,"temperature":0.8,"seed":42)");
+        streamed(chat, user + R"(,"reasoning_effort":"no_think")", false);
+        streamed("/v1/responses", R"("input":"Hi")");
+        streamed("/v1/messages", user + R"(,"max_tokens":512,"thinking":{"type":"enabled"})");
+        const auto tools = std::string(R"("messages":[{"role":"user","content":"TOOL"}],"tools":)") + kTools;
+        const auto tool_stream = streamed(chat, tools);
+        check(tool_stream.find("get_weather") != std::string::npos && tool_stream.find("Paris") != std::string::npos &&
+                  tool_stream.find("<tool_call") == std::string::npos, "the tool frame stays out of text deltas");
+    }
+    // Verify --slots 1 serial engine advertising logit_transforms + thinking_budget accepts penalties and
+    // thinking-budget-v1 with HY4's dialect closing marker without HTTP 400.
+    {
+        struct MarkerTokenizer final : sv::ApiTokenizer {
+            std::string marker;
+            explicit MarkerTokenizer(std::string m) : marker(std::move(m)) {}
+            std::vector<std::uint32_t> encode(std::string_view text, bool) const override {
+                std::vector<std::uint32_t> out;
+                for (const char c : text) out.push_back(static_cast<unsigned char>(c));
+                return out;
+            }
+            std::string decode(std::span<const std::uint32_t> ids, bool = false) const override {
+                std::string out;
+                for (const auto id : ids) {
+                    if (id == 300U) out += marker;
+                    else if (id < 256U) out.push_back(static_cast<char>(id));
+                }
+                return out;
+            }
+            std::string token_bytes(std::uint32_t id) const override {
+                if (id == 300U) return marker;
+                if (id < 256U) return std::string(1U, static_cast<char>(id));
+                return {};
+            }
+            std::size_t vocab_size() const override { return 120832U; }
+            std::uint32_t eos_token() const override { return 120025U; }
+            TokenType type(std::uint32_t id) const override {
+                return (id == 300U || id == eos_token()) ? TokenType::control : TokenType::normal;
+            }
+            std::uint32_t find(std::string_view text) const override {
+                if (text == marker) return 300U;
+                if (text.size() == 1U) return static_cast<unsigned char>(text[0]);
+                return eos_token();
+            }
+        };
+        const auto serial_options = h::parse_options({});
+        h::PackFacts facts;
+        facts.dialect.suffix = ":opensource";
+        sv::ApiConfig config;
+        h::bind_api(config, serial_options, facts);
+        sv::SerialSessionService service(config, std::make_shared<MarkerTokenizer>(config.reasoning_end_marker),
+                                         std::make_unique<ScriptEngine>(facts.dialect.suffix, true, true, true));
+        std::jthread owner([&](std::stop_token stop) {
+            const std::stop_callback shutdown(stop, [&] { service.runtime().shutdown(); });
+            service.runtime().run();
+        });
+        const auto call = [&](const std::string& path, const std::string& fields, int status = 200) {
+            sv::HttpRequest request;
+            request.method = fields.empty() ? "GET" : "POST";
+            request.target = request.path = path;
+            request.headers.emplace_back("content-type", "application/json");
+            if (!fields.empty()) request.body = "{" + fields + "}";
+            Capture response;
+            service.handle(request, response);
+            check(response.status == status, path + " expected HTTP " + std::to_string(status) + " got " +
+                      std::to_string(response.status) + " " + response.body.substr(0, 256));
+            return response.body;
+        };
+        const auto caps = sv::parse_json(call("/v1/capabilities", ""));
+        check(caps.find("penalties")->as_bool() && caps.find("logit_bias")->as_bool() &&
+                  caps.find("thinking_budget")->as_bool() &&
+                  caps.find("thinking_budget_policy")->as_string() == "thinking-budget-v1" &&
+                  caps.find("sampling")->find("sampled_transforms")->as_bool() &&
+                  caps.find("sampling")->find("sampled_thinking_budget")->as_bool(),
+              "serial --slots 1 capabilities advertise penalties, logit_bias, and thinking-budget-v1 with HY4 marker");
+        (void)call(chat, user + R"(,"repetition_penalty":1.1,"presence_penalty":0.2,"frequency_penalty":0.1)", 200);
+        (void)call(chat, user + R"(,"temperature":0.8,"seed":42,"repetition_penalty":1.1,"thinking_policy":"thinking-budget-v1","thinking_budget_tokens":64)", 200);
+    }
+}
+
 void placement_tests(const std::filesystem::path& root) {
     namespace md = strix::profile::multi_device;
     const auto model = strix::model_description::load((root / "models/hy4-flash.toml").string());
@@ -663,6 +1043,360 @@ void admission_tests() {
         check(family->reader_limits().max_retained_array_elements > 0U, "reader keeps the per-layer arrays the resolver reads");
     }
 }
+
+// ---- the --tp2 Lane's request lifecycle (hip_session.cpp Lane over lane_request.hpp) ----
+
+// In-memory two-rank transport: whole messages, in order, per direction (tests/replicated_cohort_tests.cpp's form).
+struct Wire {
+    std::mutex m;
+    std::condition_variable cv;
+    std::deque<std::vector<std::byte>> q[2];
+    bool aborted = false;
+    std::string why;
+};
+class QueueTransport final : public strix::dist::Transport {
+public:
+    QueueTransport(std::shared_ptr<Wire> wire, int rank) : wire_(std::move(wire)), rank_(rank) {}
+    void send(std::span<const std::byte> message) override {
+        std::lock_guard lock(wire_->m);
+        if (wire_->aborted) throw std::runtime_error("link aborted: " + wire_->why);
+        wire_->q[1 - rank_].emplace_back(message.begin(), message.end());
+        wire_->cv.notify_all();
+    }
+    void receive(std::span<std::byte> message) override {
+        std::unique_lock lock(wire_->m);
+        wire_->cv.wait(lock, [&] { return wire_->aborted || !wire_->q[rank_].empty(); });
+        if (wire_->q[rank_].empty()) throw std::runtime_error("link aborted: " + wire_->why);
+        auto got = std::move(wire_->q[rank_].front());
+        wire_->q[rank_].pop_front();
+        if (got.size() != message.size()) throw std::runtime_error("message size mismatch");
+        std::memcpy(message.data(), got.data(), got.size());
+    }
+    void exchange(std::span<const std::byte> out, std::span<std::byte> in) override {
+        send(out);
+        receive(in);
+    }
+    std::string name() const override { return "test-queue"; }
+    bool supports_peer_abort() const noexcept override { return true; }
+    void abort(const std::string& why) override {
+        std::lock_guard lock(wire_->m);
+        if (!wire_->aborted) wire_->why = why;
+        wire_->aborted = true;
+        wire_->cv.notify_all();
+    }
+    [[nodiscard]] bool aborted() {
+        std::lock_guard lock(wire_->m);
+        return wire_->aborted;
+    }
+
+private:
+    std::shared_ptr<Wire> wire_;
+    int rank_;
+};
+
+constexpr std::uint32_t kLaneVocab = 23, kLaneRows = 4, kLaneContext = 64;
+
+// Deterministic scores of the next id after `ctx`: one clear maximum, the rest spread so a sampled draw usually differs.
+std::vector<float> lane_logits(const std::vector<std::uint32_t>& ctx) {
+    const std::uint32_t a = ctx.empty() ? 0U : ctx.back();
+    const auto n = static_cast<std::uint32_t>(ctx.size());
+    std::vector<float> out(kLaneVocab);
+    for (std::uint32_t i = 0; i < kLaneVocab; ++i)
+        out[i] = static_cast<float>((a * 7U + n * 3U + i * 5U) % 11U) * 0.25F;
+    out[(a * 5U + 1U + n) % kLaneVocab] = 4.0F;
+    return out;
+}
+std::uint32_t lane_argmax(const std::vector<std::uint32_t>& ctx) {
+    const auto l = lane_logits(ctx);
+    return static_cast<std::uint32_t>(std::ranges::max_element(l) - l.begin());
+}
+std::string join_ids(std::span<const std::uint32_t> v) {
+    std::string out;
+    for (const auto x : v) out += std::to_string(x) + ',';
+    return out;
+}
+
+// The Hy4 TP Lane's protocol on a fake forward: the same LaneRequest / prompt_anchor / speculative_window the HIP Lane
+// binds, one whole-model lane per rank. Every forward and commit is logged: under ReplicatedCohort the lead and the
+// follower must log the same sequence (they are collectives on the device).
+class FakeTpLane final : public sv::CohortBackend {
+public:
+    std::uint32_t lanes() const override { return 1U; }
+    std::uint32_t rows_per_forward() const override { return kLaneRows; }
+    std::uint32_t max_positions() const override { return kLaneContext; }
+    bool prefill_emits_first() const override { return true; }
+    bool supports_final_logits() const override { return true; }
+    bool samples_on_device() const override { return true; }
+    std::uint32_t prefill_top(std::uint32_t) override { return anchor_; }
+    std::uint32_t max_window(std::uint32_t) const override {
+        return h::speculative_window(ctx_.size(), kLaneRows, kLaneContext);
+    }
+    void bind_sampler(std::uint32_t, const std::shared_ptr<strix::TokenSampler>& sampler) override {
+        request_.bind_sampler(sampler);
+    }
+    void bind_score_selection(std::uint32_t) override { request_.bind_score_selection(); }
+    void prefill(std::uint32_t, std::span<const std::uint32_t> tokens, bool first) override {
+        const auto selection = request_.take_prompt();
+        if (!first) throw std::logic_error("whole prompts only");
+        if (on_prefill) on_prefill();
+        pending_ = false;
+        verified_ = false;
+        ctx_.assign(tokens.begin(), tokens.end());
+        scores_ = lane_logits(ctx_);
+        request_.remember(selection, scores_);
+        score_reads.push_back(!request_.prompt_logits().empty());
+        target_only.push_back(selection.target_only());
+        anchor_ = h::prompt_anchor(scores_, selection.sampler.get(), tokens.size());
+        anchors.push_back(anchor_);
+        log.push_back("P:" + join_ids(tokens));
+    }
+    void verify(std::span<const sv::CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                std::span<std::uint32_t> top) override {
+        if (groups.size() != 1U) throw std::logic_error("one verify group");
+        if (pending_) throw std::logic_error("forward_rows before commit_rows of the previous pass");
+        pending_ = true;
+        verified_ = true;
+        window_.assign(tokens.begin(), tokens.end());
+        auto c = ctx_;
+        for (std::size_t r = 0; r < tokens.size(); ++r) {
+            c.push_back(tokens[r]);
+            top[r] = lane_argmax(c);
+        }
+        scores_ = lane_logits(c);
+        log.push_back("V:" + join_ids(tokens));
+    }
+    std::span<const float> read_final_logits(std::uint32_t) override {
+        return verified_ ? std::span<const float>(scores_) : request_.prompt_logits();
+    }
+    std::uint32_t sample_final(std::uint32_t lane, strix::TokenSampler& sampler, std::uint64_t position) override {
+        return sampler.decide(read_final_logits(lane), position, nullptr).token;
+    }
+    void commit(std::span<const std::uint32_t> keep) override {
+        if (!pending_) throw std::logic_error("commit without a pass");
+        ctx_.insert(ctx_.end(), window_.begin(), window_.begin() + keep.front());
+        pending_ = false;
+        log.push_back("C:" + std::to_string(keep.front()));
+    }
+    void discard_verify() override {
+        pending_ = false;
+        log.push_back("D");
+    }
+    void release(std::uint32_t) override {
+        request_.release();
+        verified_ = false;
+        pending_ = false;
+        log.push_back("R");
+    }
+
+    std::vector<std::string> log;
+    std::vector<std::uint32_t> anchors;
+    std::vector<bool> score_reads, target_only;
+    std::function<void()> on_prefill;
+
+private:
+    h::LaneRequest request_;
+    std::vector<std::uint32_t> ctx_, window_;
+    std::vector<float> scores_;
+    std::uint32_t anchor_ = 0;
+    bool pending_ = false, verified_ = false;
+};
+
+sv::CohortRequest lane_request(std::uint64_t id, std::vector<std::uint32_t> prompt, std::uint32_t n, bool sampled) {
+    sv::CohortRequest r;
+    r.id = id;
+    r.prompt = std::move(prompt);
+    r.max_tokens = n;
+    if (sampled) {
+        r.sampling.temperature = 1.5F;
+        r.sampling.seed = 4242U + static_cast<std::uint32_t>(id);
+        r.sampler_options.request_identity = 77U + id;
+    }
+    return r;
+}
+
+std::vector<std::uint32_t> greedy_ids(std::vector<std::uint32_t> ctx, std::uint32_t n) {
+    std::vector<std::uint32_t> out;
+    while (out.size() < n) {
+        out.push_back(lane_argmax(ctx));
+        ctx.push_back(out.back());
+    }
+    return out;
+}
+
+void lane_request_tests() {
+    // The binding ends with the prompt that takes it, or with the release when no prompt took it.
+    h::LaneRequest request;
+    strix::TokenSamplingPolicy policy;
+    policy.temperature = 1.0F;
+    auto sampler = std::make_shared<strix::TokenSampler>(policy);
+    request.bind_sampler(sampler);
+    check(request.bound(), "lane request: a sampled request binds its sampler");
+    check(request.take_prompt().sampler == sampler, "lane request: the prompt takes the bound sampler");
+    check(!request.take_prompt().sampler, "lane request: the next (greedy) prompt sees no sampler");
+    request.bind_sampler(sampler);
+    request.release();
+    check(!request.bound() && !request.take_prompt().sampler, "lane request: release drops an untaken binding");
+    request.bind_score_selection();
+    check(request.bound() && request.take_prompt().target_only() && !request.bound(), "one-shot host selection");
+    request.bind_score_selection();
+    request.release();
+    check(!request.take_prompt().target_only() && request.prompt_logits().empty(), "cancel before prefill drops the selector");
+
+    // The anchor: the first maximum without a sampler, the sampler's draw at the prompt length with one.
+    const std::vector<float> tie{1.0F, 3.0F, 3.0F, 0.5F};
+    check(h::prompt_anchor(tie, nullptr, 4U) == 1U, "prompt anchor: the first maximum without a sampler");
+    const auto scores = lane_logits({3U, 9U, 1U});
+    const auto drawn = h::prompt_anchor(scores, sampler.get(), 3U);
+    check(drawn == strix::sample_token_row(scores, {}, sampler->policy(), sampler->uniforms(3U, false).plain),
+          "prompt anchor: the sampler's draw at the prompt length");
+
+    // End-of-context guard: full windows while a pass and a look-ahead fit, one row (plain decode) after.
+    check(h::speculative_window(0U, 8U, 64U) == 8U, "speculative window: an empty lane verifies full windows");
+    check(h::speculative_window(48U, 8U, 64U) == 8U, "speculative window: the last full window");
+    check(h::speculative_window(49U, 8U, 64U) == 1U, "speculative window: one row near the context end");
+    check(h::speculative_window(63U, 8U, 64U) == 1U, "speculative window: one row at the last position");
+}
+
+// Sampled request, then a greedy one, on the same long-lived TP lane pair: the sampled request's sampler reaches the
+// lead's lane through ReplicatedCohort::bind_sampler (its first id is the sampler's draw over the prompt's logits, which
+// the lane keeps only when bound), the greedy request's first id is the first maximum on both ranks (no stale sampler
+// on the lead), its ids are plain greedy decode, and the lead and the follower run the same forward / commit sequence.
+void lane_lockstep_tests() {
+    auto wire = std::make_shared<Wire>();
+    QueueTransport t0(wire, 0), t1(wire, 1);
+    FakeTpLane lead, follow;
+    std::string follower_error;
+    std::thread follower([&] {
+        try {
+            (void)sv::follow_cohort(follow, t1);
+        } catch (const std::exception& e) {
+            follower_error = e.what();
+        }
+    });
+    const std::vector<std::uint32_t> sampled_prompt{3U, 9U, 1U, 7U}, greedy_prompt{5U, 2U, 8U};
+    std::vector<sv::CohortResult> results;
+    std::string lead_error;
+    try {
+        sv::ReplicatedCohort replica(lead, t0);
+        sv::CohortConfig config;
+        config.sampled_drafts = false;
+        sv::CohortDecoder decoder(replica, config);
+        decoder.set_fake_clock(1.0);
+        decoder.submit(lane_request(1U, sampled_prompt, 6U, true));
+        decoder.run();
+        for (auto& r : decoder.take_finished()) results.push_back(std::move(r));
+        decoder.submit(lane_request(2U, greedy_prompt, 12U, false));
+        decoder.run();
+        for (auto& r : decoder.take_finished()) results.push_back(std::move(r));
+        // CohortSession transfers the sampler to the transform and clears the
+        // request policy. Rank 0 still needs the scores of the very first row.
+        const auto transform = [&](unsigned id, bool sample, unsigned forced) {
+            auto request = lane_request(id, greedy_prompt, 5U, sample);
+            sv::LogitTransform policy;
+            policy.bias.emplace_back(forced, 80.0);
+            request.sampling.top_k = 1U;
+            auto sampler = sample ? std::make_shared<strix::TokenSampler>(request.sampling, request.sampler_options) : nullptr;
+            auto selector = std::make_shared<sv::LogitTransformSelection>(policy, request.prompt, sampler);
+            request.sampling = {};
+            request.selection = selector;
+            request.selection_reads_logits = true;
+            decoder.submit(std::move(request));
+            decoder.run();
+            const auto done = decoder.take_finished();
+            if (forced >= kLaneVocab) {
+                check(done.size() == 1U && !done.front().error.empty() && done.front().ids.empty() &&
+                          selector->selected() == 0U && selector->reply_counts().empty(),
+                      "a refused transform publishes no tokens or penalty history");
+            } else {
+                check(done.size() == 1U && done.front().error.empty() && done.front().ids == std::vector<std::uint32_t>(5U, forced) &&
+                          selector->selected() == 5U && selector->reply_counts().at(forced) == 5U,
+                      "TP transform selects the first and all later ids, publishing each decision once");
+            }
+        };
+        transform(3U, false, 21U);
+        transform(4U, true, kLaneVocab);
+        transform(5U, true, 22U);
+        decoder.submit(lane_request(6U, greedy_prompt, 7U, false));
+        decoder.run();
+        const auto retry = decoder.take_finished();
+        check(retry.size() == 1U && retry.front().ids == greedy_ids(greedy_prompt, 7U) && retry.front().error.empty(),
+              "plain greedy after a refusal and a sampled transform starts with fresh state");
+        replica.close();
+    } catch (const std::exception& e) {  // e.g. a sampled first id read from an empty prompt row
+        lead_error = e.what();
+        t0.abort(lead_error);  // the follower leaves follow_cohort
+    }
+    follower.join();
+    check(lead_error.empty(), "tp lane lockstep: the lead served the requests (" + lead_error + ")");
+    check(follower_error.empty(), "tp lane lockstep: the follower ends at close (" + follower_error + ")");
+    check(results.size() == 2U && results[0].error.empty() && results[1].error.empty(), "tp lane lockstep: both served");
+    if (results.size() == 2U) {
+        const auto sampled = lane_request(1U, sampled_prompt, 6U, true);
+        const strix::TokenSampler expected(sampled.sampling, sampled.sampler_options);
+        const auto draw =
+            expected.decide_uncounted(lane_logits(sampled_prompt), sampled_prompt.size(), nullptr).token;
+        auto serial = sampled_prompt;
+        for (unsigned i = 0; i < 6U; ++i)
+            serial.push_back(expected.decide_uncounted(lane_logits(serial), serial.size(), nullptr).token);
+        check(results[0].ids == std::vector<std::uint32_t>(serial.end() - 6, serial.end()),
+              "all fixed-seed sampled ids match the serial score-row reference");
+        check(!results[0].ids.empty() && results[0].ids.front() == draw,
+              "tp lane lockstep: the sampled request's first id is the sampler's draw over the prompt's logits");
+        check(!lead.anchors.empty() && lead.anchors.front() == draw,
+              "tp lane lockstep: the sampler reaches the lead's lane (its anchor is the same draw)");
+        check(!follow.anchors.empty() && follow.anchors.front() == lane_argmax(sampled_prompt),
+              "tp lane lockstep: the follower is never bound (first maximum)");
+        check(results[1].ids == greedy_ids(greedy_prompt, 12U), "tp lane lockstep: greedy after sampled = plain greedy ids");
+        check(!results[1].ids.empty() && results[1].ids.front() == lane_argmax(greedy_prompt),
+              "tp lane lockstep: the greedy request's first id is the first maximum");
+    }
+    check(lead.score_reads == std::vector<bool>{true, false, true, true, true, false} &&
+              lead.target_only == std::vector<bool>{false, false, true, true, true, false} &&
+              follow.score_reads == std::vector<bool>(6U, false) && lead.read_final_logits(0U).empty(),
+          "only a deciding sampler or transform retains prompt scores, and only through release");
+    check(lead.anchors.size() == 6U && follow.anchors.size() == 6U && lead.anchors.back() == follow.anchors.back(),
+          "tp lane lockstep: both ranks hold the same greedy anchor");
+    check(!lead.log.empty() && lead.log == follow.log, "tp lane lockstep: the same forward / commit sequence on both ranks");
+    std::size_t passes = 0;
+    for (const auto& entry : lead.log) passes += entry.starts_with("V:") ? 1U : 0U;
+    check(passes != 0U, "tp lane lockstep: the requests ran verify passes");
+}
+
+// A lead prefill failure after the call reached the follower (whose prefill is a collective: it waits for the lead):
+// the link aborts, the follower leaves its collective at once and the request fails as a backend failure.
+void lane_prefill_failure_tests() {
+    auto wire = std::make_shared<Wire>();
+    QueueTransport t0(wire, 0), t1(wire, 1);
+    FakeTpLane lead, follow;
+    lead.on_prefill = [] { throw std::runtime_error("lead drafter allocation failed"); };
+    follow.on_prefill = [&] {
+        std::byte unused{};
+        t1.receive({&unused, 1});  // the follower's half of the prompt's gathers
+    };
+    std::string follower_error;
+    std::thread follower([&] {
+        try {
+            (void)sv::follow_cohort(follow, t1);
+        } catch (const std::exception& e) {
+            follower_error = e.what();
+        }
+    });
+    std::vector<sv::CohortResult> results;
+    {
+        sv::ReplicatedCohort replica(lead, t0);
+        sv::CohortDecoder decoder(replica, sv::CohortConfig{});
+        decoder.set_fake_clock(1.0);
+        decoder.submit(lane_request(1U, {5U, 2U, 8U}, 4U, false));
+        decoder.run();
+        results = decoder.take_finished();
+        replica.close();
+    }
+    follower.join();
+    check(t0.aborted(), "tp lane prefill failure: the lead aborts the link");
+    check(follower_error == "link aborted: lead drafter allocation failed",
+          "tp lane prefill failure: the follower leaves its collective (" + follower_error + ")");
+    check(results.size() == 1U && !results.front().error.empty(), "tp lane prefill failure: the request fails");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -673,10 +1407,15 @@ int main(int argc, char** argv) {
         check(argc == 2, "source fixture root passed");
         if (argc == 2) placement_tests(argv[1]);
         option_tests();
+        pack_stop_tests();
         mixed_round_binding();
         shell_tests(root);
         request_tests();
+        streaming_tests();
         admission_tests();
+        lane_request_tests();
+        lane_lockstep_tests();
+        lane_prefill_failure_tests();
         std::filesystem::remove_all(root, ignored);
     } catch (const std::exception& e) {
         std::cerr << "FAIL: exception " << e.what() << '\n';

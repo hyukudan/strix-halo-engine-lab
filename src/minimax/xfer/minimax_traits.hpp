@@ -36,7 +36,7 @@ struct MinimaxTraits : MmSchedule {
     static constexpr std::uint32_t kHeadLayer = 60; // standalone argmax helper's historical tag
     static constexpr const char* kEnvironment = "STRIX_MMX_";
     static constexpr bool kCrc = true, kCrcDeferred = true;
-    static constexpr unsigned kFoldRows = 0;  // xport row fold of the decode all-reduce sum (STRIX_MMX_FOLD=rows)
+    static constexpr unsigned kFoldRows = 8;  // xport row fold of the decode all-reduce sum (STRIX_MMX_FOLD=rows)
     static constexpr const char* kMemoryChoices = "host or device";
     [[nodiscard]] static constexpr const char* crc_description(bool enabled, bool deferred) {
         return enabled ? (deferred ? "deferred" : "inline") : "off";

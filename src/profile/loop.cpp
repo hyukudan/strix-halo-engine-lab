@@ -25,12 +25,24 @@ serve::Json Decision::json() const {
     return out;
 }
 
+void Decision::report(serve::Json& config) const {
+    if (!reported()) return;
+    config.set("loop", json());
+    if (changes_schedule() || plan.selective()) {
+        const auto* base = config.find("arithmetic_base");
+        const ProfileContract contract{Name::quality, base && base->as_string() == "fast" ? Name::fast : Name::standard, ProfileContract::Depth::unbound};
+        config.set("quality", serve::parse_json(contract.quality_json()));
+    }
+}
+
 Decision resolve(const core::LoopSpec& spec, Name tier, const char* option, const char* env,
                  std::string_view profile_cell) {
     // The preset cell belongs to the quality profile only; another tier never reads it.
     Decision d;
-    // Under the quality profile an absent cell is "auto" (the model's passes_default).
-    const std::string_view cell = tier != Name::quality ? std::string_view{} : profile_cell.empty() ? "auto" : profile_cell;
+    // Only a model with a loop can supply a default pass count. A width-only
+    // quality request leaves the depth control at its builtin value.
+    const std::string_view cell = tier != Name::quality ? std::string_view{} :
+        profile_cell.empty() && spec.declared ? "auto" : profile_cell;
     d.value = lever::resolve_value(kLever, option, env, cell);
     d.native = spec.declared ? spec.passes_native : 1U;
     if (d.value.numeric) {
@@ -100,13 +112,14 @@ Decision launch(const model_description::ModelDescription* description, std::opt
     return d;
 }
 
-void admit(const Decision& decision) {
+void admit(const Decision& decision, bool fixed_depth) {
     if (decision.plan.selective())
         throw std::invalid_argument(std::string(kExitOption) + " on: no engine executes selective exit in this build");
-    if (!decision.changes_schedule()) return;
+    if (!decision.changes_schedule() || fixed_depth) return;
     throw std::invalid_argument(std::string(kOption) + " " + decision.value.word + " selects " +
                                 std::to_string(decision.passes) + " passes (native " + std::to_string(decision.native) +
-                                "): no engine executes a run-time loop depth in this build");
+                                "): the common launchers cannot change depth on this route; use Qwen 27B HIP or "
+                                "strix-hip-qwen35-decode --loop N --loop-spec MODEL.toml --loop-adapter FILE");
 }
 
 }  // namespace strix::profile::loop

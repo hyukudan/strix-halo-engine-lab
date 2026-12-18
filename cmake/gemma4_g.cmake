@@ -99,6 +99,10 @@ if(STRIX_FAMILY_GEMMA4 AND BUILD_TESTING)
         add_test(NAME gemma4-serve-cohort-host COMMAND strix-gemma4-serve-batch-tests
             --tokenizer "${_g4_cohort_tokenizer}" --cohort-only)
         set_tests_properties(gemma4-serve-cohort-host PROPERTIES FIXTURES_REQUIRED gemma4_cohort_tokenizer TIMEOUT 60)
+        if(WIN32)
+            # Repeated listener startup and drain can exceed a minute on Windows.
+            set_tests_properties(gemma4-serve-cohort-host PROPERTIES TIMEOUT 300)
+        endif()
     endif()
     if(STRIX_GEMMA4_TOKENIZER_JSON)
         add_test(NAME gemma4-serve-batch COMMAND strix-gemma4-serve-batch-tests --tokenizer "${STRIX_GEMMA4_TOKENIZER_JSON}")

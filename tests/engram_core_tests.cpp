@@ -12,6 +12,8 @@
 #include "strix/engram/read_ahead.hpp"
 #include "strix/engram/row_reader.hpp"
 #include "strix/engram/spec.hpp"
+#include "strix/engram/step_worker.hpp"
+#include "strix/profile/decline.hpp"
 #if defined(STRIX_ENGRAM_HY4)
 #include "strix/hy4/engram_spec.hpp"
 #endif
@@ -162,6 +164,7 @@ void test_ds41_rebind() {
     strix::ds41::EngramHasher h(c);
     std::vector<std::uint64_t> rows(16);
     expect(throws([&] { h.push(500, rows); }), "DS41 rejects an unmapped token");
+    expect(throws([&] { h.advance(500); }) && h.positions() == 0, "advance validates before extending history");
     expect(throws([&] { h.rows_at(std::vector<std::uint32_t>{500}, 0, 0, std::span<std::uint64_t>(rows.data(), h.columns())); }),
            "DS41 rows_at rejects an unmapped token");
     {
@@ -176,6 +179,33 @@ void test_ds41_rebind() {
         }
         const auto all = sh.hash_sequence(tokens);
         const std::size_t per = static_cast<std::size_t>(sh.layers()) * sh.columns();
+        for (const auto width : {1U, 4U, 8U, 16U, 128U}) {
+            for (unsigned rank = 0; rank < 2; ++rank) {
+                auto local = sh;
+                local.reset();
+                std::vector<std::uint64_t> actual(per);
+                for (std::size_t i = 0; i < tokens.size(); ++i) {
+                    if ((i / width) % 2 != rank) local.advance(tokens[i]);
+                    else {
+                        local.push(tokens[i], actual);
+                        expect(std::equal(actual.begin(), actual.end(), all.data() + i * per), "peer history preserves local rows");
+                    }
+                }
+                expect(local.positions() == tokens.size(), "peer positions count toward history");
+                local.truncate(0);
+                for (std::size_t i = 0; i + 1 < tokens.size(); ++i) local.advance(tokens[i]);
+                local.push(tokens.back(), actual);
+                expect(std::equal(actual.begin(), actual.end(), all.data() + all.size() - per), "replay preserves continuation");
+            }
+        }
+        for (std::size_t width : {6U, 128U}) {
+            strix::ds41::EngramHasher stepped(ds41_contract());
+            std::vector<std::uint64_t> result(all.size());
+            for (std::size_t begin = 0; begin < tokens.size(); begin += width)
+                for (auto i = begin; i < std::min(begin + width, tokens.size()); ++i)
+                    stepped.push(tokens[i], std::span<std::uint64_t>(result).subspan(i * per, per));
+            expect(result == all, "six-row and wide prompt Engram history");
+        }
         std::vector<std::uint64_t> one(sh.columns());
         bool equal_rows = true;
         for (std::size_t t = 0; t < tokens.size(); ++t)
@@ -509,16 +539,160 @@ void test_read_ahead() {
     std::filesystem::remove(path);
 }
 
+void test_ds41_payload_cache_budget_diagnostic() {
+#if !defined(_WIN32)
+    auto set_env = [](const char* key, const char* value) {
+        if (value) ::setenv(key, value, 1);
+        else ::unsetenv(key);
+    };
+    const char* prev_mib = std::getenv("STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB");
+    const std::string saved_mib = prev_mib ? prev_mib : "";
+    const bool had_mib = prev_mib != nullptr;
+    const char* prev_on = std::getenv("STRIX_DS41_ENGRAM_PAYLOAD_CACHE");
+    const std::string saved_on = prev_on ? prev_on : "";
+    const bool had_on = prev_on != nullptr;
+
+    set_env("STRIX_DS41_ENGRAM_PAYLOAD_CACHE", "1");
+    strix::profile::process_declines().clear();
+
+    set_env("STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB", "512");
+    expect(strix::ds41::engram_payload_cache_budget() == 0U, "MIB > 256 disables payload cache");
+    const auto declines_hi = strix::profile::process_declines().snapshot();
+    expect(declines_hi.size() == 1U && declines_hi[0].lever == "STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB" &&
+               declines_hi[0].requested == "512" && declines_hi[0].effective == "0" &&
+               declines_hi[0].reason.find("256") != std::string::npos,
+           "MIB > 256 records a clear strix-decline/v1 diagnostic");
+
+    strix::profile::process_declines().clear();
+    set_env("STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB", "notanumber");
+    expect(strix::ds41::engram_payload_cache_budget() == 0U, "invalid MIB disables payload cache");
+    const auto declines_bad = strix::profile::process_declines().snapshot();
+    expect(declines_bad.size() == 1U && declines_bad[0].lever == "STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB" &&
+               declines_bad[0].effective == "0",
+           "invalid MIB records a strix-decline/v1 diagnostic");
+
+    strix::profile::process_declines().clear();
+    set_env("STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB", had_mib ? saved_mib.c_str() : nullptr);
+    set_env("STRIX_DS41_ENGRAM_PAYLOAD_CACHE", had_on ? saved_on.c_str() : nullptr);
+#endif
+}
+
+void test_uring_idle_workers_and_step_worker() {
+    const auto bytes = row_file_bytes();
+    const auto path = write_file("strix_engram_step_worker.bin", bytes);
+    const std::vector<strix::engram::Table> tables{{4096U + 5U, 400U}, {4096U + 5U + 400U * 264U, 500U}};
+    const std::vector<strix::engram::RowRequest> req0{{0U, 1U}, {0U, 17U}, {0U, 399U}};
+    const std::vector<strix::engram::RowRequest> req1{{1U, 0U}, {1U, 42U}, {1U, 499U}};
+
+    // 1. Worker threads are not spawned when io_uring is active; non-ring mode spawns the requested pool.
+    {
+        strix::engram::ReaderOptions opt;
+        opt.row_bytes = 264U;
+        opt.threads = 8U;
+        opt.direct_io = true;
+        opt.ring_io = true;
+        opt.ring_depth = 64U;
+        strix::engram::RowReader ring_reader(path, tables, opt);
+        if (ring_reader.ring_io()) {
+            expect(ring_reader.worker_threads() == 0U, "io_uring active: zero idle worker threads at construction");
+            std::vector<std::uint8_t> out(req0.size() * 264U);
+            ring_reader.read(req0, out);
+            expect(ring_reader.worker_threads() == 0U, "io_uring active: zero worker threads after read");
+        }
+        opt.ring_io = false;
+        strix::engram::RowReader pool_reader(path, tables, opt);
+        expect(!pool_reader.ring_io() && pool_reader.worker_threads() == 8U,
+               "non-ring mode spawns the configured worker pool");
+    }
+
+    // 2. StepWorker: lazy start, single persistent thread across steps, staged reads, error propagation, unwinding.
+    {
+        strix::engram::ReaderOptions opt;
+        opt.row_bytes = 264U;
+        opt.threads = 2U;
+        opt.direct_io = false;
+        opt.ring_io = false;
+        strix::engram::RowReader reader(path, tables, opt);
+        strix::engram::StepWorker worker;
+        expect(!worker.started(), "StepWorker does not spawn a thread before first start()");
+
+        std::thread::id first_tid{};
+        std::vector<std::uint8_t> out0(req0.size() * 264U), out1(req1.size() * 264U);
+        std::vector<std::uint8_t> ref0(req0.size() * 264U), ref1(req1.size() * 264U);
+        reader.read(req0, ref0);
+        reader.read(req1, ref1);
+
+        {
+            auto active = worker.start([&](strix::engram::StepWorker& w) {
+                first_tid = std::this_thread::get_id();
+                reader.read(req0, out0);
+                w.signal_stage(1U);
+                reader.read(req1, out1);
+                w.signal_stage(2U);
+            });
+            active.wait_stage(1U);
+            expect(out0 == ref0, "StepWorker stage 1 bytes match RowReader::read");
+            active.wait_stage(2U);
+            expect(out1 == ref1, "StepWorker stage 2 bytes match RowReader::read");
+            active.finish();
+            expect(!active.active(), "StepWorker::Active becomes inactive after finish()");
+        }
+        expect(worker.started(), "StepWorker thread persists after step");
+
+        // Second step reuses the exact same thread id (zero per-step thread creation).
+        std::thread::id second_tid{};
+        {
+            auto active = worker.start([&](strix::engram::StepWorker& w) {
+                second_tid = std::this_thread::get_id();
+                w.signal_stage(1U);
+            });
+            active.finish();
+        }
+        expect(first_tid == second_tid && first_tid != std::this_thread::get_id(),
+               "StepWorker reuses one persistent worker thread across steps");
+
+        // Error propagation on wait_stage and RAII unwinding safety.
+        {
+            auto active = worker.start([&](strix::engram::StepWorker&) {
+                throw std::runtime_error("simulated engram failure");
+            });
+            expect(throws([&] { active.wait_stage(1U); }), "StepWorker rethrows task exception on wait_stage");
+            // active destructor runs here without throwing (unwinding safety) and resets busy state.
+        }
+        // Error propagation on finish() when wait_stage is not called.
+        {
+            auto active = worker.start([&](strix::engram::StepWorker&) {
+                throw std::runtime_error("simulated finish failure");
+            });
+            expect(throws([&] { active.finish(); }), "StepWorker rethrows task exception on finish()");
+        }
+        // Worker remains healthy after exceptions.
+        bool ran = false;
+        {
+            auto active = worker.start([&](strix::engram::StepWorker& w) {
+                ran = true;
+                w.signal_stage(1U);
+            });
+            active.finish();
+        }
+        expect(ran, "StepWorker remains usable after failed steps");
+    }
+
+    std::filesystem::remove(path);
+}
+
 } // namespace
 
 int main() {
     test_ds41_rebind();
+    test_ds41_payload_cache_budget_diagnostic();
 #if defined(STRIX_ENGRAM_HY4)
     test_hy4();
 #endif
     test_decode();
     test_reader_96();
     test_read_ahead();
+    test_uring_idle_workers_and_step_worker();
     if (failures == 0) std::printf("engram core tests: PASS\n");
     return failures == 0 ? 0 : 1;
 }

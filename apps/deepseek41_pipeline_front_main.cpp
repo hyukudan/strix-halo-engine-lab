@@ -1,7 +1,9 @@
 #include "strix/device/hip_gate.hpp"
 #include "strix/deepseek41_attention_host.hpp"
 #include "strix/deepseek41_device_forward.hpp"
+#include "strix/ds41_expert_tp.hpp"
 #include "strix/ds41_pipeline_front.hpp"
+#include "strix/ds41_pipeline_identity.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
@@ -41,6 +43,9 @@
 //                              run continues there
 //       [--close]  end the TAIL session at the end (CLOSE)
 //       [--tail-layers N]  the TAIL's end layer when it runs a trimmed model (default: every layer)
+//       [--tail-numeric ID]  the numerical identity required of the TAIL (default: this FRONT's own; a two-rank TAIL
+//                            with the expert partition runs ds41-expert-tp2-i1152-v1). A TAIL that runs another
+//                            identity refuses the session, and the FRONT refuses a TAIL that answers with another.
 //   HTTP (instead of --prompt-ids): --http HOST:PORT [--context N] [--model-id ID] [--http-api-key-file F]
 //       [--default-max-tokens N] [--http-sampling reject|greedy]: the OpenAI/Anthropic routes of strix_serve (one
 //       request at a time, greedy; temperature > 0 answers 400, or runs greedy and says so with greedy), GET /health
@@ -58,6 +63,7 @@ struct Args {
     std::string model, backend = "hip", connect, token_file, prompt, fill_ids, state_out, handoff;
     std::string http, model_id = "deepseek-v4.1-flash", api_key_file;
     std::uint32_t context = 4096, default_max_tokens = 1024;
+    std::string tail_numeric;  // --tail-numeric: the identity required of the TAIL (empty: the FRONT's own)
     std::uint32_t layers = 0, tail_layers = 0, generate = 8, max_positions = 4096, fill = 0, export_at = 0;
     bool op_hashes = false, stream_experts = false, close = false;
     bool http_sampling_greedy = false;  // --http-sampling greedy: temperature > 0 runs greedy (stated) instead of 400
@@ -87,7 +93,9 @@ public:
     [[nodiscard]] std::uint32_t cut() const override { return cut_; }
     [[nodiscard]] std::uint32_t max_rows() const override { return ds::DeviceForward::max_window_rows; }
     [[nodiscard]] std::string backend() const override { return "hip"; }
-    [[nodiscard]] std::string numeric_identity() const override { return "ds41-exact-v1"; }
+    [[nodiscard]] std::string numeric_identity() const override {
+        return std::string(pipe::stage_numeric_identity(fwd_->expert_tp()));
+    }
     [[nodiscard]] ds::DeviceForward& forward() { return *fwd_; }
 
 private:
@@ -163,7 +171,10 @@ public:
     [[nodiscard]] std::uint32_t cut() const override { return cut_; }
     [[nodiscard]] std::uint32_t max_rows() const override { return 1U; }
     [[nodiscard]] std::string backend() const override { return "host"; }
-    [[nodiscard]] std::string numeric_identity() const override { return "ds41-exact-v1"; }
+    // HostForward runs the declared expert partition exactly when STRIX_DS41_EXPERT_TP=1 (its only selector).
+    [[nodiscard]] std::string numeric_identity() const override {
+        return std::string(pipe::stage_numeric_identity(::strix::ds41::expert_tp::enabled_from_env()));
+    }
     [[nodiscard]] const ds::HostForward& forward() const { return *fwd_; }
 
 private:
@@ -403,13 +414,20 @@ int run(const Args& a) {
     hello.max_positions = a.max_positions;
     hello.model_identity = model.manifest.layout_identity;
     hello.backend = front.backend();
-    hello.numeric_identity = front.numeric_identity();
+    // The composition is declared, then verified on both sides: the TAIL refuses a HELLO that requires another
+    // identity than its forward's, and this FRONT refuses a TAIL that answers with another than the one it required.
+    const auto front_numeric = front.numeric_identity();
+    const auto tail_numeric = a.tail_numeric.empty() ? front_numeric : a.tail_numeric;
+    hello.numeric_identity = pipe::front_hello_identity(front_numeric, tail_numeric);
     pipe::ClientOptions co;
     co.connect = a.connect;
     co.token = pipe::read_token_file(a.token_file);
     auto client = std::make_unique<pipe::StageClient>(co, hello);
-    std::printf("TAIL %s: layers [%u, %u), world %u, %s\n", a.connect.c_str(), client->ack().first_layer, client->ack().end_layer, client->ack().world,
-                client->ack().numeric_identity.c_str());
+    if (const auto why = pipe::refuse_tail_identity(tail_numeric, client->ack().numeric_identity); !why.empty())
+        throw std::runtime_error(why);
+    std::printf("TAIL %s: layers [%u, %u), world %u, %s; pipeline numerics %s\n", a.connect.c_str(), client->ack().first_layer,
+                client->ack().end_layer, client->ack().world, client->ack().numeric_identity.c_str(),
+                pipe::composed_numeric_identity(front_numeric, client->ack().numeric_identity).c_str());
     if (!a.http.empty()) return serve_http(a, front, *client);
     std::printf("READY {\"role\":\"pipeline-front\",\"layers\":[0,%u],\"stage\":\"%s\",\"model_identity\":\"%016llx\"}\n", a.layers, a.connect.c_str(),
                 static_cast<unsigned long long>(hello.model_identity));
@@ -514,6 +532,7 @@ int main(int argc, char** argv) try {
         if (s == "--backend") a.backend = next();
         else if (s == "--layers") a.layers = u32();
         else if (s == "--tail-layers") a.tail_layers = u32();
+        else if (s == "--tail-numeric") a.tail_numeric = next();
         else if (s == "--stage-connect") a.connect = next();
         else if (s == "--stage-token-file") a.token_file = next();
         else if (s == "--prompt-ids") a.prompt = next();

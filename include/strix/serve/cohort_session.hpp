@@ -3,6 +3,7 @@
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/cohort_lane_store.hpp"
 #include "strix/serve/group_member_outcomes.hpp"
+#include "strix/serve/logit_transform_selection.hpp"
 #include "strix/serve/session_runtime.hpp"
 
 #include <chrono>
@@ -14,6 +15,13 @@
 
 namespace strix::serve {
 
+// Common receipt for serial serving owners, including non-cohort workers.
+Json route_counters_json(const exec::RouteCounters& counts, std::uint64_t finished_requests);
+
+// Map the generation fields of a fresh lane, without changing its ownership,
+// sampler acceptance policy, callbacks or cache settings.
+void bind_cohort_generation(const GenerationJob& job, CohortRequest& request);
+
 // Binds a CohortBackend to the shared HTTP session owner. The backend owns
 // physical lane state. The runtime holds request leases and publishes tokens.
 // This adapter serves request-only cohorts (greedy, or sampled when the backend reads final logits); retained
@@ -21,8 +29,10 @@ namespace strix::serve {
 // Owner hooks of an engine bound to the cohort. Each is optional; none set = the plain request-only session.
 struct CohortSessionHooks {
     std::function<void(const GenerationJob&)> validate;
-    // Builds the engine's request fields from the job before submit: may add engine default stop ids, set
-    // sampler_options, context_tokens and traits. Throwing std::invalid_argument refuses the job like validate.
+    // The shared transform's selection_reads_logits demand is set before this
+    // hook builds wire traits. The actual sampler uses the hook's final options.
+    // May add default stops, sampler_options or context_tokens. Throwing
+    // std::invalid_argument refuses the job like validate.
     std::function<void(const GenerationJob&, CohortRequest&)> prepare;
     // Called once per finished request with its result, before the runtime publishes the end.
     std::function<void(const GenerationJob&, const CohortResult&)> finished;
@@ -74,6 +84,10 @@ struct CohortSessionHooks {
     // Output selections the owner builds in prepare (CohortRequest::selection): response_format programs, thinking
     // budgets, logprobs, logit transforms. The session advertises them to the shared admission (session::Capabilities)
     // only when set; default false: such jobs are refused before prepare, as before.
+    // Logit transforms (penalties, logit_bias) are the exception: with logit_transforms unset, a backend that reads
+    // final logits serves a request whose only selection policy is its transform through the shared
+    // LogitTransformSelection (greedy or sampled, row by row over the reachable prefix of each window). Set
+    // logit_transforms only for an owner that builds the transform's selection itself in prepare.
     bool constraints = false;
     bool thinking_budget = false;
     bool logprobs = false;
@@ -86,6 +100,16 @@ struct CohortSessionHooks {
     // held while exactly one request is live (strix/device/dispatch_keepalive_lifecycle.hpp), never armed per step.
     // Unset: nothing is reported (scheduling and bits unchanged either way).
     std::function<void(std::size_t)> live_requests;
+    // Optional ownership mailbox. Service runs on the forward owner after
+    // committed decisions and before the next admission, including at idle.
+    std::function<bool()> ownership_pending{};
+    std::function<void(std::uint32_t)> service_ownership{};
+    // Translate the resolved consumer into engine words after owner and shared
+    // selections are built, before activation, prefix lookup or lane binding.
+    std::function<void(CohortOutput, std::vector<std::uint32_t>& traits)> finalize_scores{};
+    // Opt into the session's greedy and sampled thinking-budget-v1 selection, including transforms.
+    // The API checks the loaded tokenizer and stop tokens before advertising or accepting it.
+    bool shared_thinking_budget = false;
 };
 
 // The quiet window of a one-pass burst gather after `admitted` requests (the reference V1 scheduler takes every
@@ -168,7 +192,11 @@ private:
     struct Admitted {
         session::KvHandle handle;
         ReservedCompletion<GenerationStats> reserve;
+        std::shared_ptr<LogitTransformSelection> selection{};  // shared row selection, if any
     };
+    // The session itself executes these policies when the backend reads final logits.
+    [[nodiscard]] bool shared_logit_transforms() const;
+    [[nodiscard]] bool shared_thinking_budget() const;
     std::map<std::uint64_t, Admitted> requests_;
     std::uint64_t next_request_ = 0;
     std::chrono::steady_clock::time_point last_idle_{};

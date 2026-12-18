@@ -22,6 +22,10 @@ typedef _Float16 f16x16 __attribute__((ext_vector_type(16)));
 typedef float f32x8 __attribute__((ext_vector_type(8)));
 typedef unsigned u32x4 __attribute__((ext_vector_type(4)));
 constexpr unsigned kDim = qsa_shape::kHeadDim, kPitch = kDim + 8U, kChunk = 16U, kRangeBlocks = 8192U, kPartial = kDim + 2U;
+// KV source of the attend loaders (attn_core/selected_flash_kv_tiled.hpp): the token-major BF16 rows (incumbent) or the
+// block-tiled image of the same rows.
+namespace kv_source = ::strix::attn_core::selected_flash_kv;
+static_assert(kv_source::kChunkSlots == kChunk);
 
 template <unsigned Rows> struct Views {
     const float* q_gate[Rows];
@@ -132,6 +136,8 @@ template <unsigned TR> constexpr unsigned kUnionLdsWords = kMergeFits<TR> && TR 
 constexpr unsigned kUnionStatsBins = 16U * kMergeCap + 1U;
 struct UnionStatsResult {
     unsigned long long rows = 0, tiles = 0, per_row_blocks = 0, blocks = 0, chunks = 0, padded = 0;
+    // Chunks the two half-height tiles of the same rows would run (their own unions; strix::QsaAttendTileWork).
+    unsigned long long half_chunks = 0;
     unsigned p50 = 0, p90 = 0, maximum = 0;
 };
 struct UnionStats { UnionStatsResult result; unsigned histogram[kUnionStatsBins]; };
@@ -141,14 +147,20 @@ __device__ void union_stats_add(const std::uint32_t* header, UnionStats* stats) 
     const auto* pairs = reinterpret_cast<const uint2*>(header + 4U + TR);
     unsigned n = header[0];
     while (n && !pairs[n - 1U].y) --n;
-    unsigned memberships = 0U;
-    for (unsigned i = 0; i < n; ++i) memberships += static_cast<unsigned>(__popc(pairs[i].y));
+    using Work = ::strix::QsaAttendTileWork;
+    unsigned memberships = 0U, lower = 0U, upper = 0U;
+    for (unsigned i = 0; i < n; ++i) {
+        memberships += static_cast<unsigned>(__popc(pairs[i].y));
+        lower += (pairs[i].y & Work::half_mask(TR, false)) != 0U ? 1U : 0U;
+        upper += (pairs[i].y & Work::half_mask(TR, true)) != 0U ? 1U : 0U;
+    }
     atomicAdd(&stats->result.rows, static_cast<unsigned long long>(TR));
     atomicAdd(&stats->result.tiles, 1ULL);
     atomicAdd(&stats->result.per_row_blocks, static_cast<unsigned long long>(memberships));
     atomicAdd(&stats->result.blocks, static_cast<unsigned long long>(n));
     atomicAdd(&stats->result.chunks, static_cast<unsigned long long>(header[0] / 4U));
     atomicAdd(&stats->result.padded, static_cast<unsigned long long>(header[0] - n));
+    atomicAdd(&stats->result.half_chunks, static_cast<unsigned long long>(Work::half_chunks(lower, upper)));
     atomicMax(&stats->result.maximum, n);
     atomicAdd(&stats->histogram[min(n, kUnionStatsBins - 1U)], 1U);
 }
@@ -173,52 +185,55 @@ __device__ __forceinline__ unsigned union_score_key(float score) {
     if (!(bits & 0x7fffffffU)) bits = 0U;
     return bits & 0x80000000U ? ~bits : bits | 0x80000000U;
 }
-template <unsigned Rows, unsigned TR>
-__device__ unsigned union_block_score(const Views<Rows>& v, unsigned r0, uint2 pair) {
-    unsigned best = union_score_key(-INFINITY);
-    for (unsigned r = 0; r < TR; ++r)
-        if ((pair.y & (1U << r)) && pair.x < v.score_blocks[r0 + r])
-            best = max(best, union_score_key(v.block_scores[r0 + r][pair.x]));
-    return best;
-}
 __device__ __forceinline__ unsigned union_rank_byte(uint2 pair, unsigned score, unsigned pass, unsigned rows) {
-    if (!pass) return rows - static_cast<unsigned>(__popc(pair.y & 0xffffU));
-    if (pass < 5U) return (~score >> (8U * (4U - pass))) & 255U;
-    return (pair.x >> (8U * (8U - pass))) & 255U;
+    return ::strix::qsa_union_cap_rank_byte(static_cast<unsigned>(__popc(pair.y & 0xffffU)), pair.x, score, pass, rows);
 }
 // Four-row production tiles only. Reuse the union builder's LDS; no additional launch or allocation.
-// Mandatory entries can exceed the requested cap. Nine radix bytes choose a total order in O(9*N).
+// Mandatory entries can exceed the requested cap. Up to nine radix bytes choose a total order in O(9*N); the passes
+// end at the first byte whose cut bucket is kept whole (strix/qsa_prefill_stage_plan.hpp qsa_union_cap_cut): the
+// later bytes would keep the same entries. Every lane scans its share of the union once for the score keys and for
+// each row's best-scored visible entry (lowest index on ties, as an ascending scan finds it): the lanes' maxima
+// meet in LDS, then the lowest index holding a row's maximum.
 // For fixed finite Q/K/V in real arithmetic, dropped softmax mass p gives ||delta O|| <= 2*p*max||V||.
 // Rechunking also changes rounding; this is neither a floating-point error bound nor model qualification.
 template <unsigned Rows, unsigned TR>
 __device__ void union_cap_body(const Views<Rows>& v, unsigned r0, std::uint32_t* header,
     unsigned cap, unsigned* scores, unsigned* waves) {
     static_assert(TR == 4U);
-    constexpr unsigned Keep = 1U << 31U, Candidate = 1U << 30U;
-    __shared__ unsigned n, remaining, bucket, mandatory;
-    __shared__ unsigned row_keep[TR], histogram[256];
+    constexpr unsigned Keep = 1U << 31U, Candidate = 1U << 30U, None = ~0U;
+    __shared__ unsigned n, remaining, bucket, mandatory, last;
+    __shared__ unsigned row_best[TR], row_keep[TR], histogram[256];
     const unsigned t = threadIdx.x;
     auto* pairs = reinterpret_cast<uint2*>(header + 4U + TR);
     __syncthreads();
-    if (!t) { n = header[0]; while (n && !pairs[n - 1U].y) --n; }
+    if (!t) { n = header[0]; while (n && !pairs[n - 1U].y) --n; mandatory = 0U; }
+    if (t < TR) { row_best[t] = 0U; row_keep[t] = None; } // every score key is above 0
     __syncthreads();
     if (!cap || n <= cap) return; // preserve every byte, including the old padding and header
-    if (t < TR) {
-        unsigned best = 0U, at = n;
-        for (unsigned i = 0; i < n; ++i) {
-            const auto pair = pairs[i];
-            if (!(pair.y & (1U << t)) || pair.x * 4U >= v.visible[r0 + t]) continue;
-            const unsigned key = pair.x < v.score_blocks[r0 + t] ?
-                union_score_key(v.block_scores[r0 + t][pair.x]) : union_score_key(-INFINITY);
-            if (at == n || key > best) { best = key; at = i; } // ascending IDs break ties
+    unsigned lane_best[TR], lane_at[TR];
+#pragma unroll
+    for (unsigned r = 0; r < TR; ++r) { lane_best[r] = 0U; lane_at[r] = None; }
+    for (unsigned i = t; i < n; i += 256U) {
+        const auto pair = pairs[i];
+        unsigned best = union_score_key(-INFINITY);
+#pragma unroll
+        for (unsigned r = 0; r < TR; ++r) {
+            if (!(pair.y & (1U << r))) continue;
+            const unsigned key = pair.x < v.score_blocks[r0 + r] ?
+                union_score_key(v.block_scores[r0 + r][pair.x]) : union_score_key(-INFINITY);
+            best = max(best, key);
+            if (pair.x * 4U < v.visible[r0 + r] && (lane_at[r] == None || key > lane_best[r])) { lane_best[r] = key; lane_at[r] = i; }
         }
-        row_keep[t] = at;
+        scores[i] = best;
     }
-    if (!t) mandatory = 0U;
+#pragma unroll
+    for (unsigned r = 0; r < TR; ++r) if (lane_at[r] != None) atomicMax(&row_best[r], lane_best[r]);
+    __syncthreads();
+#pragma unroll
+    for (unsigned r = 0; r < TR; ++r) if (lane_at[r] != None && lane_best[r] == row_best[r]) atomicMin(&row_keep[r], lane_at[r]);
     __syncthreads();
     for (unsigned i = t; i < n; i += 256U) {
         auto pair = pairs[i];
-        scores[i] = union_block_score<Rows, TR>(v, r0, pair);
         bool keep = false;
         for (unsigned r = 0; r < TR; ++r) {
             keep = keep || row_keep[r] == i;
@@ -230,9 +245,9 @@ __device__ void union_cap_body(const Views<Rows>& v, unsigned r0, std::uint32_t*
         if (keep) atomicAdd(&mandatory, 1U);
     }
     __syncthreads();
-    if (!t) remaining = cap > mandatory ? cap - mandatory : 0U;
+    if (!t) { remaining = cap > mandatory ? cap - mandatory : 0U; last = 0U; }
     __syncthreads();
-    for (unsigned pass = 0; pass < 9U && remaining; ++pass) {
+    for (unsigned pass = 0; pass < ::strix::qsa_union_cap_passes && remaining; ++pass) {
         histogram[t] = 0U;
         __syncthreads();
         for (unsigned i = t; i < n; i += 256U) {
@@ -241,19 +256,21 @@ __device__ void union_cap_body(const Views<Rows>& v, unsigned r0, std::uint32_t*
         }
         __syncthreads();
         if (!t) {
-            bucket = 0U;
-            while (bucket < 255U && remaining > histogram[bucket]) remaining -= histogram[bucket++];
+            const auto cut = ::strix::qsa_union_cap_cut(histogram, remaining, pass);
+            bucket = cut.bucket; remaining = cut.remaining; last = cut.last ? 1U : 0U;
         }
         __syncthreads();
         for (unsigned i = t; i < n; i += 256U) {
             auto pair = pairs[i];
             if (!(pair.y & Candidate)) continue;
             const auto byte = union_rank_byte(pair, scores[i], pass, TR);
-            if (byte < bucket || (pass == 8U && byte == bucket)) pair.y = (pair.y & ~Candidate) | Keep;
+            if (byte < bucket || (last && byte == bucket)) pair.y = (pair.y & ~Candidate) | Keep;
             else if (byte > bucket) pair.y &= ~Candidate;
+            else continue; // still a candidate: nothing to store
             pairs[i] = pair;
         }
         __syncthreads();
+        if (last) break; // the cut bucket was kept whole
     }
     unsigned written = 0U;
     for (unsigned base = 0; base < n; base += 256U) {
@@ -466,9 +483,16 @@ struct SelectedFlashPolicy {
     __device__ static __forceinline__ unsigned value_row(unsigned d) { return v_row(d); }
 };
 
-template <bool Compact, unsigned Rows, unsigned TR, unsigned G, unsigned D, bool Int8, bool Capture = false>
+// Kv (kv_source::Source): rows_bf16 reads `kv`, the token-major rows; a tiled source reads `image` (kv is unused):
+// the K words of a slot and the V pair groups of a block come from the block-tiled image, the V task is staged without
+// the transposition, and tiled_f16v stages the stored FP16 V without conversion. tiled_bf16 stages the bits rows_bf16
+// stages (tests/selected_flash_kv_tiled_tests.cpp), so every later statement and the output are the same.
+template <bool Compact, unsigned Rows, unsigned TR, unsigned G, unsigned D, bool Int8, bool Capture = false,
+    kv_source::Source Kv = kv_source::Source::rows_bf16>
 __device__ __forceinline__ void attend_body(const Views<Rows>& v, const std::uint16_t* kv, std::uint32_t kv_heads,
-    std::uint32_t heads, std::uint32_t union_at, std::uint32_t splits, std::uint32_t debug, unsigned tile, unsigned yb) {
+    std::uint32_t heads, std::uint32_t union_at, std::uint32_t splits, std::uint32_t debug, unsigned tile, unsigned yb,
+    [[maybe_unused]] kv_source::Image image = {}) {
+    static_assert(!(Int8 && kv_source::tiled(Kv)), "the block-tiled image of the attend is a BF16 / FP16 source");
     constexpr unsigned HPW = 16U / TR, HG = G * HPW, Loaders = 128U, Compute = 2U * G;
     constexpr unsigned KT = kChunk * 32U / Loaders; // V: one task per loader thread
     __shared__ __align__(16) _Float16 k_lds[2][kChunk][kPitch];
@@ -519,6 +543,9 @@ __device__ __forceinline__ void attend_body(const Views<Rows>& v, const std::uin
                 g.valid |= (token < tile_visible ? 1U : 0U) << i;
                 const unsigned at = token < tile_visible ? token : tile_visible - 1U;
                 if constexpr (Int8) g.k[i] = load8(bytes + at * row_bytes + static_cast<std::uint64_t>(kvh) * kDim + 8U * (task % 32U));
+                else if constexpr (kv_source::tiled(Kv))
+                    g.k[i] = load16(image.base + kv_source::k_task_offset(image, kv_source::loader_block(token / 4U, tile_visible),
+                        task / 32U % 4U, kvh, task % 32U));
                 else g.k[i] = load16(k_base + at * row_elements + 8U * (task % 32U));
             }
 #pragma unroll
@@ -527,6 +554,9 @@ __device__ __forceinline__ void attend_body(const Views<Rows>& v, const std::uin
                 g.valid |= (token < tile_visible ? 1U : 0U) << (KT + h);
                 const unsigned at = token < tile_visible ? token : tile_visible - 1U;
                 if constexpr (Int8) g.v[h] = load8(bytes + at * row_bytes + kv_width + static_cast<std::uint64_t>(kvh) * kDim + 8U * (lt / 4U));
+                else if constexpr (kv_source::tiled(Kv)) // v[h]: the pair group of features 8 (lt / 4) + 2 h, + 1 (4 tokens each)
+                    g.v[h] = load16(image.base + kv_source::v_pair_offset(image, kv_source::loader_block(token / 4U, tile_visible),
+                        kvh, 8U * (lt / 4U) + 2U * h));
                 else g.v[h] = load16(v_base + at * row_elements + 8U * (lt / 4U));
             }
             if constexpr (Int8) { // lane lt % 32: K scale of slot lt % 16 (lt % 32 < 16) or V scale of slot lt % 16
@@ -574,6 +604,21 @@ __device__ __forceinline__ void attend_body(const Views<Rows>& v, const std::uin
                 *reinterpret_cast<uint4*>(&k_lds[buf][task / 32U][8U * (task % 32U)]) =
                     uint4{bf16x2_to_f16x2(x.x), bf16x2_to_f16x2(x.y), bf16x2_to_f16x2(x.z), bf16x2_to_f16x2(x.w)};
             }
+            const unsigned feature = 8U * (lt / 4U), slot = 4U * (lt % 4U);
+            if constexpr (kv_source::tiled(Kv)) {
+            // The image word group of a feature pair is already [feature][token]: convert (BF16 V), zero the tokens past
+            // the visible prefix, store. Valid bit KT + t is token t of the block.
+            const unsigned live = (g.valid >> KT) & 15U;
+            const unsigned m01 = kv_source::pair_mask(live, 0U), m23 = kv_source::pair_mask(live, 2U);
+#pragma unroll
+            for (unsigned k = 0; k < 4U; ++k) {
+                u32x4 x = g.v[k];
+                if constexpr (Kv != kv_source::Source::tiled_f16v)
+                    x = u32x4{bf16x2_to_f16x2(x.x), bf16x2_to_f16x2(x.y), bf16x2_to_f16x2(x.z), bf16x2_to_f16x2(x.w)};
+                *reinterpret_cast<uint2*>(&v_lds[buf][v_row(feature + 2U * k)][slot]) = make_uint2(x.x & m01, x.y & m23);
+                *reinterpret_cast<uint2*>(&v_lds[buf][v_row(feature + 2U * k + 1U)][slot]) = make_uint2(x.z & m01, x.w & m23);
+            }
+            } else {
             unsigned f[4][4]; // token h, FP16 pair k = features 8p + 2k, + 1
 #pragma unroll
             for (unsigned h = 0; h < 4U; ++h) {
@@ -581,13 +626,13 @@ __device__ __forceinline__ void attend_body(const Views<Rows>& v, const std::uin
                 f[h][0] = bf16x2_to_f16x2(x.x); f[h][1] = bf16x2_to_f16x2(x.y);
                 f[h][2] = bf16x2_to_f16x2(x.z); f[h][3] = bf16x2_to_f16x2(x.w);
             }
-            const unsigned feature = 8U * (lt / 4U), slot = 4U * (lt % 4U);
 #pragma unroll
             for (unsigned k = 0; k < 4U; ++k) {
                 *reinterpret_cast<uint2*>(&v_lds[buf][v_row(feature + 2U * k)][slot]) =
                     make_uint2((f[0][k] & 0xffffU) | (f[1][k] << 16U), (f[2][k] & 0xffffU) | (f[3][k] << 16U));
                 *reinterpret_cast<uint2*>(&v_lds[buf][v_row(feature + 2U * k + 1U)][slot]) =
                     make_uint2((f[0][k] >> 16U) | (f[1][k] & 0xffff0000U), (f[2][k] >> 16U) | (f[3][k] & 0xffff0000U));
+            }
             }
             if (lt < 4U) meta_lds[buf][lt] = m;
           }

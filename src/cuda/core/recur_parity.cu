@@ -9,6 +9,7 @@
 #include <cmath>
 
 #include "recur_math.cuh"
+#include "strix/lever.hpp"
 #include "../../ops/recur/recur_decode_plan.hpp"
 
 namespace strix::cuda_core {
@@ -49,11 +50,12 @@ __device__ __forceinline__ float block_sum128(float v, float* smem) {
 constexpr int kConvBatch = 16;  // decode window rows per batch (prefill blocks use 8: no spill at its address terms)
 // TREE (token-tree window, strix/spec/tree_window.hpp): a row whose bit is set in `leaf` (window rows < 32) computes its output
 // from the current taps and does not shift them (the next row's parent is the last non-leaf row).
-template <int B, bool TREE = false>
+// ROW0 (delta_conv_window_kernel): row 0's output is also returned in *row0, and stored only when store0 (n == 1).
+template <int B, bool TREE = false, bool ROW0 = false>
 __device__ __forceinline__ void conv_rows(float w0, float w1, float w2, float w3, float& s0, float& s1, float& s2,
                                           const float* __restrict__ raw, float* qc, std::uint32_t channels, std::uint32_t c,
                                           std::uint32_t r, std::uint32_t n, bool qk, float scale, float (*red)[4],
-                                          std::uint32_t leaf = 0) {
+                                          std::uint32_t leaf = 0, float* row0 = nullptr, bool store0 = true) {
     float xv[B], yv[B];
 #pragma unroll
     for (int i = 0; i < B; ++i)
@@ -102,6 +104,11 @@ __device__ __forceinline__ void conv_rows(float w0, float w1, float w2, float w3
             }
         }
         __syncthreads();  // red is reused by the next batch
+    }
+    if constexpr (ROW0) {
+        *row0 = yv[0];
+        if (store0) qc[static_cast<std::size_t>(r) * channels + c] = yv[0];
+        return;
     }
 #pragma unroll
     for (int i = 0; i < B; ++i)
@@ -179,13 +186,27 @@ struct CommitBatch {
     DeltaArgs a[kMaxGdnLayers];
 };
 
+// The one-row causal conv of conv_pre_kernel, carried by the delta window (delta_conv_window_kernel).
+struct ConvIn {
+    const float* w;      // [channels][4]
+    const float* state;  // [channels][3] committed taps
+    const float* raw;    // [1][channels]
+    float* qc;           // [1][channels] conv output (read by the commit replay)
+    float qscale;
+};
+
 // TREE (token-tree window / path replay, strix/spec/tree_window.hpp): a row whose bit is set in `leaf` does not change S. With OUT
 // it runs the same row code (the bits a linear window gives that row) between a backup of S to `bk` (shared memory) and its
 // restore; without OUT (commit replay) the row is skipped.
-template <bool OUT, bool TREE = false>
+// CONV (one linear row, delta_conv_window_kernel): the row's q / k (key head h % key_heads) and v (value head h) channels
+// come from conv_rows on cv (conv_pre_kernel's body for that row, same operations and order) instead of a.qkvc. v is
+// stored to cv.qc by every block, q / k by the block h < key_heads that owns the key head, so every channel of the row
+// is stored once, as conv_pre_kernel stores it.
+template <bool OUT, bool TREE = false, bool CONV = false>
 __device__ __forceinline__ void delta_body(const DeltaArgs& a, const GdnDims& d, std::uint32_t rows, std::uint32_t parity,
                                            std::uint32_t h, float eps, std::uint32_t leaf = 0,
-                                           const std::uint32_t* leafp = nullptr, float* bk = nullptr) {
+                                           const std::uint32_t* leafp = nullptr, float* bk = nullptr,
+                                           const ConvIn* cv = nullptr) {
     constexpr int K = static_cast<int>(WindowHeads::head_dim);
     __shared__ float ks[K], qs[K];
     __shared__ float red[4];
@@ -199,6 +220,20 @@ __device__ __forceinline__ void delta_body(const DeltaArgs& a, const GdnDims& d,
     pdl_trigger();
 #pragma unroll
     for (int k = 0; k < K; ++k) S[k] = sp[static_cast<std::size_t>(k) * d.value_dim];
+    [[maybe_unused]] float cw[3][4], cs[3][3];
+    [[maybe_unused]] std::uint32_t cc[3];
+    if constexpr (CONV) {  // conv weights and committed taps: constant during the window (conv_pre_kernel reads them pre-wait)
+        cc[0] = kh * K + t;
+        cc[1] = d.qk_width() + kh * K + t;
+        cc[2] = 2 * d.qk_width() + h * d.value_dim + t;
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+#pragma unroll
+            for (int q = 0; q < 4; ++q) cw[j][q] = cv->w[cc[j] * 4 + q];
+#pragma unroll
+            for (int q = 0; q < 3; ++q) cs[j][q] = cv->state[cc[j] * 3 + q];
+        }
+    }
     pdl_wait();
     if constexpr (TREE) {
         if (leafp) leaf = *leafp;  // device mask written by the window's input kernel (complete after the wait)
@@ -208,16 +243,26 @@ __device__ __forceinline__ void delta_body(const DeltaArgs& a, const GdnDims& d,
     float c_ks = 0.f, c_qs = 0.f, c_v = 0.f, c_b = 0.f, c_a = 0.f, c_z = 0.f;
     auto fetch = [&](std::uint32_t r) {
         const float* row = a.qkvc + static_cast<std::size_t>(r) * channels;
-        c_ks = row[d.qk_width() + kh * K + t];
+        if constexpr (!CONV) c_ks = row[d.qk_width() + kh * K + t];
         if constexpr (OUT) {
-            c_qs = row[kh * K + t];
+            if constexpr (!CONV) c_qs = row[kh * K + t];
             c_z = a.z[static_cast<std::size_t>(r) * d.v_width() + h * d.value_dim + t];
         }
-        c_v = row[2 * d.qk_width() + h * d.value_dim + t];
+        if constexpr (!CONV) c_v = row[2 * d.qk_width() + h * d.value_dim + t];
         c_b = a.b_raw[static_cast<std::size_t>(r) * d.value_heads + h];
         c_a = a.a_raw[static_cast<std::size_t>(r) * d.value_heads + h];
     };
     if (rows > 0) fetch(0);
+    if constexpr (CONV) {
+        __shared__ float cred[4][4];
+        const bool owner = h < d.key_heads;
+        float* const outs[3] = {&c_qs, &c_ks, &c_v};
+#pragma unroll
+        for (int j = 0; j < 3; ++j)
+            conv_rows<4, false, true>(cw[j][0], cw[j][1], cw[j][2], cw[j][3], cs[j][0], cs[j][1], cs[j][2], cv->raw, cv->qc,
+                                      channels, cc[j], 0, 1, j < 2, j == 0 ? cv->qscale : 1.0f, cred, 0u, outs[j],
+                                      j == 2 || owner);
+    }
     for (std::uint32_t r = 0; r < rows; ++r) {
         ks[t] = c_ks;
         if constexpr (OUT) qs[t] = c_qs;
@@ -308,6 +353,12 @@ __global__ void __launch_bounds__(128) delta_window_kernel(DeltaArgs a, GdnDims 
         return;
     }
     delta_body<true>(a, d, rows, *parity, blockIdx.x, eps);
+}
+
+// One linear row: conv_pre_kernel + delta_window_kernel in one launch (delta_body CONV). Bitwise both kernels.
+__global__ void __launch_bounds__(128) delta_conv_window_kernel(DeltaArgs a, GdnDims d, const std::uint32_t* parity, float eps,
+                                                                ConvIn cv) {
+    delta_body<true, false, true>(a, d, 1, *parity, blockIdx.x, eps, 0u, nullptr, nullptr, &cv);
 }
 
 __global__ void __launch_bounds__(128) delta_window_tree_kernel(DeltaArgs a, GdnDims d, std::uint32_t rows,
@@ -534,9 +585,35 @@ cudaError_t enqueue_publish(std::uint32_t* parity_dev, cudaStream_t stream) {
 
 namespace strix::cuda_core {
 
+namespace {
+// STRIX_CUDA_GDN_CONV_FOLD: bitwise (qkv_c, out and the new state side equal conv_pre + delta_window;
+// tests/cuda_core/gdn_conv_fold_test.cu); default ON. =0 restores the two launches.
+inline constexpr ::strix::lever::Decl gdn_conv_fold_lever{
+    .name = "cuda_gdn_conv_fold", .env = "STRIX_CUDA_GDN_CONV_FOLD", .exactness = ::strix::lever::Exactness::bitwise,
+    .default_on = true, .source = "tests/cuda_core/gdn_conv_fold_test.cu (bitwise vs conv_pre + delta_window)"};
+int g_gdn_conv_fold_mode = -1;
+}  // namespace
+
+bool gdn_conv_fold_enabled() {
+    if (g_gdn_conv_fold_mode >= 0) return g_gdn_conv_fold_mode == 1;
+    static const bool on = ::strix::lever::select(gdn_conv_fold_lever, {}).on;
+    return on;
+}
+void gdn_conv_fold_set(int mode) { g_gdn_conv_fold_mode = mode < 0 ? -1 : (mode ? 1 : 0); }
+
 cudaError_t gdn_row_span(const GdnDims& d, const GdnLayer& layer, const GdnState& state, const GdnRowSpan& win, const float* z,
                        float* out, std::uint32_t rows, float eps, const std::uint32_t* parity_dev, cudaStream_t stream,
                        const std::uint32_t* leaf_dev) {
+    if (rows == 1 && leaf_dev == nullptr && gdn_conv_fold_enabled()) {  // one linear row: conv carried by the delta window
+        if (!valid_window(d, rows) || d.value_heads < d.key_heads) return cudaErrorInvalidValue;
+        DeltaArgs a{state.delta_base, win.qkv_c, win.a_raw, win.b_raw, layer.ssm_a, layer.dt_bias, layer.norm_gain, z, out,
+                    nullptr, nullptr};
+        const ConvIn cv{layer.conv_w, state.conv, win.raw, win.qkv_c,
+                        static_cast<float>(1.0 / std::sqrt(static_cast<double>(d.key_dim)))};
+        const device::LaunchGeometry geometry = device::decode_geometry::gdn(d.value_heads);
+        return launch_pdl(delta_conv_window_kernel, geometry.grid<dim3>(), geometry.block<dim3>(), stream, a, d, parity_dev, eps,
+                          cv);
+    }
     if (auto e = gdn_row_span_convolution(d, layer, state, win, rows, stream, leaf_dev); e != cudaSuccess) return e;
     return gdn_row_span_recurrence(d, layer, state, win, z, out, rows, eps, parity_dev, stream, leaf_dev);
 }

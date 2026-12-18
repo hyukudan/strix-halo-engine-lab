@@ -13,12 +13,13 @@
 #include "strix/attn/norm_rope_append.hpp"
 #include "strix/qsa_shape.hpp"  // qsa_shape:: used by hip_qsa_prefill_index.inc and hip_qsa_fast_prefill.inc
 #include "strix/env_flags.hpp"  // envcfg::flag used by hip_qsa_prefill_flash.inc
-#include "strix/hip_qwen_dpp_reduce.hpp"  // qwen_dpp::xor32 used by hip_qsa_prefill_flash.inc
+#include "strix/hip_wave32_dpp.hpp"  // hip_wave32_dpp::xor32 used by hip_qsa_prefill_flash.inc
 #include <hip/hip_runtime.h>
 #include "../src/attn_core/index_score_wmma.hpp"
 #include "../src/attn_core/qsa_rows_input_hip.hpp"
 #include "../src/attn_core/index_score_band.hpp"
 #include "../src/attn_core/index_score_decode_hip.hpp"
+#include "../src/attn_core/selected_flash_kv_tiled.hpp"
 #include <hip/hip_fp16.h>
 #include "../src/hip_rounded_stage_image.hpp"
 #include "../src/attn_core/selected_flash_prefill.hpp"
@@ -203,6 +204,7 @@ __global__ __launch_bounds__(kSelectThreads) void select_rows_kernel(QsaRowsSele
 // ---- end verbatim ----
 #include "../src/hip_qsa_fast_prefill.inc"
 #include "../src/attn_core/selected_flash_prefill_kv_pair.hpp"
+#include "../src/attn_core/selected_flash_prefill_kv_tiled.hpp"
 #include "../src/hip_qsa_fast_prefill_pipe.inc"
 #include "../src/hip_qsa_fast_prefill_share.inc"
 #include "../src/hip_qsa_fast_prefill_shadow.inc"

@@ -64,9 +64,30 @@ nuevas de los argumentos para que cualquier binario las acepte, como `--devices`
 
 ## Descubrimiento
 
-`observe(topology, rank, ObservedNode)` recibe lo que midió un nodo (arquitectura, memoria usable, unidades), de la
-sonda local o del saludo de un par. Rellena lo que el fichero dejó desconocido y rechaza una arquitectura declarada
-distinta o una memoria declarada mayor que la que informa el nodo.
+`observe(topology, rank, ObservedNode)` valida el fabricante, la arquitectura y los contadores
+de memoria antes de modificar el rango. El perfil puede indicar más memoria unificada instalada
+de la que ve el dispositivo. Se rechaza un `memory_gib` explícito superior al total visible.
+
+Para cada rango observado, la capacidad disponible es `max(0, límite - (visible - libre))`.
+El límite es el menor entre el total visible y los topes aplicables. Un resultado de cero
+indica que el rango está lleno. El presupuesto incluye `available_device_bytes` solo cuando el
+rango informa de la memoria libre. Sin esa lectura solo se conoce el límite de capacidad.
+`deploy::bind_topology` aplica el mismo cálculo a una copia del inventario ordenado
+por rango. Se conserva el formato de intercambio. El despliegue reserva después el margen de
+la carga. `gorgon-halo-192` aporta 192 GiB instalados para planificar. La arquitectura y el
+ancho de banda del dispositivo requieren datos propios.
+
+## Enlaces paralelos
+
+Los planificadores del host agrupan los puertos distintos que unen los mismos dos rangos.
+Suman las velocidades útiles, usan la mayor latencia de ida y vuelta y conservan la mayor
+incertidumbre. Si falta una velocidad o una latencia, ese coste queda sin determinar. La
+búsqueda de particiones toma el enlace agregado más lento y tiene en cuenta los puertos
+compartidos. El despliegue atribuye la duración de la transferencia a cada puerto activo e
+indica todos los enlaces utilizados.
+
+La velocidad agregada es una predicción. Para acreditarla en ejecución, el transporte debe
+poder repartir la carga y medirse con los puertos activos a la vez.
 
 ## Impresión y consumidores
 

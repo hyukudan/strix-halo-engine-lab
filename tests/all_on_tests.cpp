@@ -476,6 +476,16 @@ void binding_tests(const std::filesystem::path& root) {
     }
     require(::strix::levers::raw("STRIX_QPF2K_HC_RECOMPUTE_NORM") == nullptr && std::getenv(ao::kLeversEnv) == nullptr,
             "the scope restores the environment");
+    {
+        const auto quality = strix::model_description::parse(
+            "schema = \"strix-model/v1\"\nname = \"fixture\"\n[dims]\nlayers = 24\n"
+            "[loop]\nfirst = 8\nlast = 15\npasses_max = 4\npasses_default = 3\n"
+            "[presets]\ndefault = \"exact\"\n[presets.exact]\n[presets.quality]\nlevers = \"fast\"\n");
+        std::ostringstream report;
+        std::vector<std::string> options;
+        const auto scope = ao::begin(&quality, Name::quality, "hip", "", report, false, options);
+        require(report.str().starts_with("all-on: tier=fast "), "quality uses the declared base for all-on");
+    }
     // Dry run: arguments and lines, no exports.
     std::ostringstream dry;
     const auto desc27 = description(root, "qwen3.8-27b");

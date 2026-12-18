@@ -1,8 +1,12 @@
 #include "strix/serve/run.hpp"
+#include "strix/serve/model_service.hpp"
+#include "strix/serve/model_sampling.hpp"
+#include "strix/serve/token_output.hpp"
 #include "strix/serve/native_control_owner.hpp"
 #include "strix/serve/native_loop_service.hpp"
 #include "session_replay/legacy_reference.hpp"
 
+#include <algorithm>
 #include <filesystem>
 #include <set>
 #include <fstream>
@@ -42,11 +46,83 @@ Invocation invoke(std::vector<std::string> args, const sv::ServiceFactories& f, 
     const auto code = sv::run(static_cast<int>(pointers.size()), pointers.data(), f, out, error, shell);
     return {code, out.str(), error.str()};
 }
+void generation_bindings() {
+    sv::ApiConfig config;
+    const strix::TokenSamplingPolicy policy{0.0F, 4U, 0.9F, 0.05F, 0U};
+    sv::apply_sampling_defaults(config, policy, sv::FilterTemperature::infer);
+    CHECK(config.infer_filter_temperature && !config.default_temperature && config.default_seed == 0U &&
+          config.float_sampling_parameters && config.default_top_k == 4U &&
+          config.default_top_p == static_cast<double>(policy.top_p) &&
+          config.default_min_p == static_cast<double>(policy.min_p));
+    sv::apply_sampling_defaults(config, policy, sv::FilterTemperature::infer, true);
+    CHECK(config.default_temperature == 0.0);
+    sv::apply_sampling_defaults(config, policy);
+    CHECK(!config.infer_filter_temperature && config.default_temperature == 0.0);
+
+    struct Parser {
+        unsigned& calls;
+        explicit Parser(unsigned& count) : calls(count) {}
+        void push(std::span<const std::uint32_t> ids, sv::GenerationOutput&) { calls += unsigned(ids.size()); }
+        void finish(sv::GenerationOutput&) { ++calls; }
+    };
+    unsigned calls = 0;
+    auto output = sv::make_token_output<Parser>(calls);
+    const std::weak_ptr<sv::GenerationOutput> weak = output;
+    const auto consume = output->consume_tokens;
+    const auto finish = output->finish_tokens;
+    const std::uint32_t ids[]{3, 5};
+    CHECK(output->tool_frames_parsed && consume(ids));
+    finish();
+    CHECK(calls == 3U);
+    output.reset();
+    CHECK(weak.expired() && consume(ids));
+    finish();
+    CHECK(calls == 3U);
+}
+
+void typed_preparation() {
+    struct State {
+        struct { bool help = false, print_effective_config = false; } options;
+        std::string value;
+    };
+    constexpr sv::ModelServiceBinding<State> binding{"fixture", "--checkpoint"};
+    constexpr sv::ModelServiceBinding<State> other{"other", "--checkpoint"};
+    unsigned parses = 0;
+    auto factory = binding.factory([&](const sv::ServiceSelection& selection, State& state) {
+        ++parses;
+        if (selection.arguments.empty()) throw std::invalid_argument("missing fixture");
+        state.value = selection.arguments.front();
+        state.options.print_effective_config = true;
+    }, [] { return "fixture help"; }, [](const State& state) { return sv::Json(state.value); });
+    sv::ServiceSelection selection{};
+    selection.model.id = "shape";
+    selection.arguments = {"pack"};
+    const auto rejected = [&](const auto& descriptor) {
+        try { (void)descriptor.prepared(selection); }
+        catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    CHECK(rejected(binding));
+    factory.validate(selection);
+    CHECK(factory.asset_option == "--checkpoint" && rejected(other));
+    std::ostringstream config, inspection;
+    CHECK(factory.early_exit(selection, config) == 0);
+    factory.inspect(selection, inspection);
+    CHECK(config.str() == "\"pack\"\n" && inspection.str() == "shape\t\t\n\"pack\"\n");
+    CHECK(binding.prepared(selection).value == "pack" && parses == 1U);
+    selection.arguments.clear();
+    bool refused = false;
+    try { factory.validate(selection); } catch (const std::invalid_argument&) { refused = true; }
+    CHECK(refused && rejected(binding));
+}
+
 void write(const std::filesystem::path& p, const std::string& text) { std::ofstream f(p); f << text; CHECK(bool(f)); }
 }
 int main(int argc, char** argv) {
     try {
         CHECK(argc == 2);
+        generation_bindings();
+        typed_preparation();
         const std::string root = argv[1];
         sv::ServiceFactories production;sv::install_service_factories(production);
         {
@@ -115,6 +191,21 @@ int main(int argc, char** argv) {
                 "--asset", "model.gguf", "--print-effective-config"}, factories);
             CHECK(result.code == 0 && result.out.find("\"profile\":\"turbo\"") != std::string::npos &&
                   result.out.ends_with("native config\n") && !profile::model_preset());
+            const auto width = invoke({"serve", "--registry-root", root, "--model", "qwen4-35b-a3b",
+                "--moe-topk", "16", "--profile", "quality", "--moe-norm-scale=eq4", "--concurrency", "4",
+                "--print-effective-config"}, factories);
+            CHECK(width.code == 0 && width.out.find("\"executed_k\":16") != std::string::npos &&
+                  width.out.find("\"norm_scale\":\"eq4\"") != std::string::npos &&
+                  width.out.find("\"loop\":") == std::string::npos);
+            const auto native_width = invoke({"serve", "--registry-root", root, "--model", "qwen4-35b-a3b",
+                "--moe-topk", "8", "--profile", "quality", "--moe-norm-scale=eq4", "--print-effective-config"}, factories);
+            CHECK(native_width.code == 0 && native_width.out.find("\"executed_k\":8") != std::string::npos &&
+                  native_width.out.find("\"norm_scale\":\"none\"") != std::string::npos &&
+                  native_width.out.find("\"arithmetic_base\":\"exact\"") != std::string::npos &&
+                  native_width.out.find("\"loop\":") == std::string::npos);
+            const auto unsupported = invoke({"serve", "--registry-root", root, "--model", "glm5",
+                "--moe-topk", "12", "--print-effective-config"}, factories);
+            CHECK(unsupported.code != 0 && unsupported.error.find("--moe-topk") != std::string::npos);
             const auto host = invoke({"serve", "--registry-root", root, "--model", "qwen3.8-27b", "--profile=turbo",
                 "--backend", "cuda", "--print-effective-config"}, factories);
             CHECK(host.code == 0 && host.out.find("\"policy\":\"fp8\"") != std::string::npos);
@@ -141,6 +232,71 @@ int main(int argc, char** argv) {
             expected_native_tier = "fast";
             const auto cuda = invoke(cuda_args, in_process, no_launch);
             CHECK(cuda.code == 0 && cuda.out.ends_with("native config\n"));
+        }
+        {
+            // --backend is a shell option: the adapter receives it typed in the selection, never dropped, and a
+            // family --backend after `--` has to agree with it.
+            struct Seen { unsigned calls = 0; std::string backend; std::vector<std::string> arguments; } seen;
+            const auto make = [&seen](bool serves_cuda) {
+                sv::ServiceFactory factory{
+                    [&seen](const sv::ServiceSelection& s) { ++seen.calls; seen.backend = s.backend; seen.arguments = s.arguments; },
+                    [](const sv::ServiceSelection&, std::ostream&) {},
+                    [](const sv::ServiceSelection&) -> std::unique_ptr<sv::SessionService> {
+                        throw std::logic_error("inspection constructed a service");
+                    },
+                    [](const sv::ServiceSelection&, std::ostream&) -> std::optional<int> { return 0; }};
+                factory.serves_cuda = serves_cuda;
+                sv::ServiceFactories factories;
+                factories.install("gemma4", std::move(factory));
+                return factories;
+            };
+            const auto both = make(true), hip_only = make(false);
+            const auto run_with = [&](const sv::ServiceFactories& factories, std::vector<std::string> shell_backend,
+                                      std::vector<std::string> family_backend) {
+                std::vector<std::string> args{"serve", "--registry-root", root, "--model", "gemma4"};
+                args.insert(args.end(), shell_backend.begin(), shell_backend.end());
+                args.insert(args.end(), {"--asset", "model.gguf", "--print-effective-config"});
+                if (!family_backend.empty()) {
+                    args.emplace_back("--");
+                    args.insert(args.end(), family_backend.begin(), family_backend.end());
+                }
+                seen = {};
+                return invoke(std::move(args), factories);
+            };
+            const auto carries = [&](const std::vector<std::string>& arguments, std::string_view word) {
+                const auto at = std::ranges::find(arguments, "--backend");
+                return at != arguments.end() && at + 1 != arguments.end() && *(at + 1) == word;
+            };
+            for (const std::string word : {"hip", "cuda"}) {
+                const std::string other = word == "hip" ? "cuda" : "hip";
+                // Before `--`: consumed by the shell, delivered typed, not re-spelled into the family arguments.
+                auto result = run_with(both, {"--backend", word}, {});
+                CHECK(result.code == 0 && seen.calls == 1 && seen.backend == word &&
+                      std::ranges::find(seen.arguments, "--backend") == seen.arguments.end());
+                // After `--`: the family's own option, left in its arguments; the shell selected nothing.
+                result = run_with(both, {}, {"--backend", word});
+                CHECK(result.code == 0 && seen.calls == 1 && seen.backend.empty() && carries(seen.arguments, word));
+                // Both, in agreement.
+                result = run_with(both, {"--backend", word}, {"--backend", word});
+                CHECK(result.code == 0 && seen.calls == 1 && seen.backend == word && carries(seen.arguments, word));
+                // Both, contradicting: refused before the adapter is asked anything.
+                result = run_with(both, {"--backend", word}, {"--backend", other});
+                CHECK(result.code == 2 && seen.calls == 0 && result.error.find("contradicts the family argument --backend " +
+                      other) != std::string::npos);
+                result = run_with(both, {"--backend", word, "--backend", other}, {});
+                CHECK(result.code == 2 && seen.calls == 0 &&
+                      result.error.find("--backend " + word + " contradicts --backend " + other) != std::string::npos);
+                result = run_with(both, {"--backend", word, "--backend", word}, {});
+                CHECK(result.code == 0 && seen.backend == word);
+            }
+            // A backend this build cannot serve is refused before the adapter: no silent run on the other one.
+            auto result = run_with(hip_only, {"--backend", "cuda"}, {});
+            CHECK(result.code == 2 && seen.calls == 0 && result.error.find("no CUDA launcher in this build") != std::string::npos);
+            result = run_with(hip_only, {"--backend", "hip"}, {});
+            CHECK(result.code == 0 && seen.backend == "hip");
+            // No --backend anywhere: the selection carries none and the adapter keeps its own default.
+            result = run_with(both, {}, {});
+            CHECK(result.code == 0 && seen.calls == 1 && seen.backend.empty());
         }
         {
             namespace profile = strix::profile;
@@ -172,12 +328,17 @@ int main(int argc, char** argv) {
             sv::ServiceFactories none;
             CHECK(!sv::install_serve_engine("no-such-engine", none) && !sv::install_serve_engine("", none));
             CHECK(!none.find("gemma4") && !none.find("minimax") && !none.find("hy4_flash") && !none.find("qwen"));
+            const auto entries = strix::model_registry::load(root + "/models/registry.toml");
             std::set<std::string> keys;
             for (const auto& engine : sv::built_serve_engines()) {
                 CHECK(engine.key && engine.install && keys.insert(engine.key).second);
                 sv::ServiceFactories one;
                 CHECK(sv::install_serve_engine(engine.key, one));
-                CHECK(one.find(engine.key) && production.find(engine.key));  // the engine key is its registry family
+                // A shape-specific installer can register its family's existing key.
+                CHECK(std::ranges::any_of(entries, [&](const auto& entry) {
+                    return (entry.family == engine.key || entry.id == engine.key) &&
+                           one.find(entry.family) && production.find(entry.family);
+                }));
             }
         }
 #ifdef STRIX_EXPECT_GEMMA4_SERVICE

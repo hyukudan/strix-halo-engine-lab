@@ -49,6 +49,18 @@ static void check_invariants(const std::vector<std::uint32_t>& want, std::uint32
 }
 
 int main() {
+    for (const auto sessions : {8U, 16U, 32U, 64U}) {
+        const std::vector<std::uint32_t> want(sessions, 8U), depths(sessions, 7U);
+        const auto budget = sessions * 8U;
+        check_invariants(want, budget);
+        EXPECT(qc::window_sizes(sessions, budget) == std::vector<std::uint32_t>{sessions});
+        EXPECT(qc::plan_draft_depths(depths, qc::DepthPolicy::fair, budget) == depths);
+        EXPECT(qc::plan_draft_depths(depths, qc::DepthPolicy::max, budget) == depths);
+        EXPECT(qc::plan_draft_depths(depths, qc::DepthPolicy::fair, budget / 2U) ==
+               std::vector<std::uint32_t>(sessions, 3U));
+    }
+    EXPECT(qc::window_sizes(65, 512) == (std::vector<std::uint32_t>{33, 32}));
+    check_invariants(std::vector<std::uint32_t>(129, 8U), 127U);
     // single session: the whole window
     {
         const auto ws = qc::pack({8});
@@ -171,10 +183,10 @@ int main() {
     // randomized invariants
     std::mt19937 rng(12345);
     for (int t = 0; t < 20000; ++t) {
-        const std::uint32_t n = rng() % 20;
+        const std::uint32_t n = static_cast<std::uint32_t>(rng() % 20U);
         const std::uint32_t budget = 1 + rng() % 16;
         std::vector<std::uint32_t> want(n);
-        for (auto& w : want) w = rng() % 10;
+        for (auto& w : want) w = static_cast<std::uint32_t>(rng() % 10U);
         check_invariants(want, budget);
     }
     // wide copy window rule: measured sm_120 costs (wide 62.5 ms) -> off; a decode-shaped wide form (26 ms) -> on at 16
@@ -189,6 +201,46 @@ int main() {
         EXPECT(!qc::copy_wide_pays(16, qc::copy_wide_measured(8)));
         EXPECT(qc::copy_wide_pays(16, qc::copy_wide_measured(16)));
         EXPECT(!qc::copy_wide_pays(12, qc::copy_wide_measured(16)));
+    }
+    // E01: per-session draft depth planning with tokens_left caps and wide copy row clamping
+    {
+        // Zero proposals when 1 token remains; freed rows redistribute to other eligible streams in fair mode.
+        const std::vector<std::uint32_t> drain2{0U, 7U};
+        EXPECT(qc::plan_draft_depths(drain2, qc::DepthPolicy::fair, 8U) == (std::vector<std::uint32_t>{0U, 6U}));
+        EXPECT(qc::plan_draft_depths(drain2, qc::DepthPolicy::max, 8U) == (std::vector<std::uint32_t>{0U, 6U}));
+
+        // Mixed residual limits 1, 2, 3 alongside a long stream in C4 (budget 8):
+        // max_draft = {0, 1, 2, 7} -> fair pack of {1, 2, 3, 8} under budget 8 = {1, 2, 3, 2} -> depths {0, 1, 2, 1}.
+        const std::vector<std::uint32_t> mix4{0U, 1U, 2U, 7U};
+        EXPECT(qc::plan_draft_depths(mix4, qc::DepthPolicy::fair, 8U) == (std::vector<std::uint32_t>{0U, 1U, 2U, 1U}));
+        // In max mode, each stream is still bounded by its own max_draft (never exceeding tokens_left - 1).
+        EXPECT(qc::plan_draft_depths(mix4, qc::DepthPolicy::max, 8U) == (std::vector<std::uint32_t>{0U, 1U, 2U, 4U}));
+
+        // C2 with 2 tokens left (max_draft 1) and long stream (max_draft 7): {2, 6} -> depths {1, 5}.
+        const std::vector<std::uint32_t> mix2{1U, 7U};
+        EXPECT(qc::plan_draft_depths(mix2, qc::DepthPolicy::fair, 8U) == (std::vector<std::uint32_t>{1U, 5U}));
+
+        // C8 under budget 16 with half draining (tokens_left == 1) and half long:
+        // 4 draining take 4 anchor rows; remaining 12 rows split across 4 long streams = 3 rows each (depth 2).
+        const std::vector<std::uint32_t> mix8{0U, 7U, 0U, 7U, 0U, 7U, 0U, 7U};
+        EXPECT(qc::plan_draft_depths(mix8, qc::DepthPolicy::fair, 16U) ==
+               (std::vector<std::uint32_t>{0U, 2U, 0U, 2U, 0U, 2U, 0U, 2U}));
+
+        // Lone stream with tokens_left == 1 gets 0 proposals; tokens_left == 3 gets 2 proposals.
+        EXPECT(qc::plan_draft_depths(std::vector<std::uint32_t>{0U}, qc::DepthPolicy::fair, 8U) ==
+               (std::vector<std::uint32_t>{0U}));
+        EXPECT(qc::plan_draft_depths(std::vector<std::uint32_t>{2U}, qc::DepthPolicy::fair, 8U) ==
+               (std::vector<std::uint32_t>{2U}));
+
+        // Wide copy clamping by tokens_left: never exceeds remaining rows or kMaxWindowRows.
+        EXPECT(qc::clamp_wide_copy_rows(16U, 1U) == 1U);
+        EXPECT(qc::clamp_wide_copy_rows(16U, 5U) == 5U);
+        EXPECT(qc::clamp_wide_copy_rows(16U, 8U) == 8U);
+        EXPECT(qc::clamp_wide_copy_rows(16U, 12U) == 12U);
+        EXPECT(qc::clamp_wide_copy_rows(16U, 32U) == 16U);
+        EXPECT(qc::clamp_wide_copy_rows(24U, 32U) == 16U);
+        EXPECT(qc::clamp_wide_copy_rows(12U, 16U) == 12U);
+        EXPECT(qc::clamp_wide_copy_rows(16U, 0U) == 1U);
     }
     std::printf("%s (%d failures)\n", failures == 0 ? "COHORT PLAN PASS" : "COHORT PLAN FAIL", failures);
     return failures == 0 ? 0 : 1;

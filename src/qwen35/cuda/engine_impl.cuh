@@ -75,6 +75,7 @@ struct FillSpec {
 
 
 struct WeightStore {
+    split_k::Plan split_plan{};
     cc::UniqueHandle<void*, cudaFree> owner;
     unsigned char* base = nullptr;
     std::uint64_t total = 0, trunk_bytes = 0;
@@ -90,6 +91,7 @@ struct WeightStore {
         w.out = static_cast<std::uint32_t>(t.out);
         if (t.fp4) {
             w.format = cc::WeightFormat::nvfp4;
+            w.nvfp4_splits = split_plan.splits(w.out, w.in);
             w.gscale = t.gscale;
             return w;
         }
@@ -212,6 +214,12 @@ struct CudaEngine::Impl {
     cc::UniqueHandle<void*, cudaFreeHost> h_feed_owner;
     std::uint32_t* h_feed = nullptr;
     cc::UniqueHandle<cudaEvent_t, cudaEventDestroy> feed_ev;
+    // One-step-ahead greedy feed (forward_top_fed / read_top_async): rows of d_top the last main-session window wrote
+    // (0 = none readable), and kTopStages pinned staging rows of top ids, each with the event that marks its copy.
+    std::uint32_t top_valid = 0;
+    cc::UniqueHandle<void*, cudaFreeHost> h_top_owner;
+    std::uint32_t* h_top = nullptr;
+    std::array<cc::UniqueHandle<cudaEvent_t, cudaEventDestroy>, CudaEngine::kTopStages> top_ev;
     // Draft-only subset head (set_draft_rows): compact NVFP4 tiles of `head` + slot -> source tile table.
     strix::spec::DraftRows* drows = nullptr;
     unsigned char* dhead = nullptr;
@@ -283,6 +291,20 @@ struct CudaEngine::Impl {
         }
         CK(cc::dense_rows(w, x_in, out, rows, residual, s, opt.dense_arithmetic));
     }
+    // window_project(..., out, rows, residual) followed by the norm of `out` into xn (rmsnorm with `gain`, one group per
+    // row) when the NVFP4 split-K finish can carry it (cuda_core::nvfp4_dense_rows_norm: bitwise the two launches).
+    // Returns false, having run only the projection, when it cannot: the caller runs its own rmsnorm as before.
+    bool project_norm(const cc::DenseWeight& w, Activation activation, bool trunk_projection, const float* x_in, float* out,
+                      std::uint32_t rows, const float* residual, const float* gain, float* xn) {
+        if (gain && w.format == cc::WeightFormat::nvfp4 && !(trunk_projection && narrow_rows &&
+                                                             narrow_weight(w, activation).activation != Activation::native)) {
+            const auto e = cc::nvfp4_dense_rows_norm(w, x_in, out, rows, residual, gain, xn, c.rms_eps, s);
+            if (e == cudaSuccess) return true;
+            if (e != cudaErrorNotSupported) CK(e);
+        }
+        window_project(w, activation, trunk_projection, x_in, out, rows, residual);
+        return false;
+    }
 
     void init();
 
@@ -301,9 +323,12 @@ struct CudaEngine::Impl {
 
     void multi(const cc::DenseWeight* ws, float* const* ys, int n, const float* xin, std::uint32_t rows);
 
-    void attn_mixer(const LayerW& w, const Bufs& b, std::uint32_t rows, bool kv_only = false);
+    // post_gain (trunk windows): the o projection also writes b.xn = rmsnorm(b.x, post_gain) when it can carry the norm
+    // (project_norm); returns whether it did. mlp: normed = b.xn already holds post_norm(b.x); next_gain = the next
+    // layer's attn_norm for its down projection to carry; returns whether b.xn now holds that norm.
+    bool attn_mixer(const LayerW& w, const Bufs& b, std::uint32_t rows, bool kv_only = false, const float* post_gain = nullptr);
 
-    void mlp(const LayerW& w, const Bufs& b, std::uint32_t rows);
+    bool mlp(const LayerW& w, const Bufs& b, std::uint32_t rows, bool normed = false, const float* next_gain = nullptr);
 
     void output_norm(const float* x_in, const cc::GroupedView& src, float* y, const cc::GroupedView& dst,
                      cudaStream_t stream) {
@@ -319,6 +344,9 @@ struct CudaEngine::Impl {
 
     RowsOut forward_fed(const std::uint32_t* host_ids, std::uint32_t nhost, const std::uint32_t* slot, const std::uint32_t* host_vals,
                         std::uint32_t k, LogitRows want);
+    RowsOut forward_top_fed(std::uint32_t src_row, LogitRows want);
+    void read_top_async(const RowsOut& o, std::uint32_t rows, std::uint32_t stage);
+    void read_top_wait(std::uint32_t stage, std::uint32_t rows, std::uint32_t* host);
     void mtp_feed_read_async(std::uint32_t n);
     void mtp_feed_wait(std::uint32_t n, std::uint32_t* host);
 
@@ -342,10 +370,13 @@ struct CudaEngine::Impl {
         std::uint32_t* parity = nullptr;     // [slot]
         SlotDev dev{};
         std::uint32_t *accept = nullptr;
+        cc::UniqueHandle<void*, cudaFreeHost> h_accept_owner;
+        std::uint32_t* h_accept = nullptr;
+        cc::UniqueHandle<cudaEvent_t, cudaEventDestroy> accept_ev;
         std::uint32_t eager_groups = 0;
         strix::session::SlotBook book;  // lengths, batch layout, per-group commit (shared: strix/session/slot_book.hpp)
         std::vector<cc::GdnCommitLayer> cl;
-        RowGraphs graphs{1U, true};
+        ::strix::serve::ForwardGraphs<std::uint64_t, 32> graphs{1U, true};
         __nv_bfloat16 *mtp_k = nullptr, *mtp_v = nullptr;
         std::size_t kv_stride = 0, conv_stride = 0, delta_stride = 0;
     } ss;
@@ -361,8 +392,13 @@ struct CudaEngine::Impl {
         graphs.clear();
         mtp_graphs.clear();
         ss.graphs.clear();
+        ss.accept_ev.reset();
+        ss.h_accept_owner.reset();
+        ss.h_accept = nullptr;
         feed_ev.reset();
         h_feed_owner.reset();
+        for (auto& event : top_ev) event.reset();
+        h_top_owner.reset();
         for (auto& event : step_uploaded) event.reset();
         h_step_uploads.reset();
         narrow_rows.reset();
@@ -412,10 +448,13 @@ struct CudaEngine::Impl {
 
     void copy_slot(std::uint32_t dst, std::uint32_t src);
 
-    void trunk_slots(std::uint32_t rows, std::uint32_t groups, LogitRows want, bool auto_commit);
+    void trunk_slots(std::uint32_t rows, std::uint32_t groups, LogitRows want, bool auto_commit,
+                     std::uint32_t score_row0 = 0);
 
     RowsOut forward_slots(const SlotRows* g, std::uint32_t n, const std::uint32_t* tokens, LogitRows want,
-                          bool auto_commit, std::uint32_t eager_groups);
+                          bool auto_commit, std::uint32_t eager_groups, std::uint32_t score_row0 = 0);
+
+    void enqueue_commit_slot_state(std::span<const std::uint32_t> keep, bool partial);
 
     void commit_slot_state(std::span<const std::uint32_t> keep, bool partial);
 
@@ -470,22 +509,21 @@ struct CudaEngine::Impl {
         std::unique_ptr<cc::BigOperandCache, CacheDel> cache;
         bool cache_tried = false;
         std::vector<std::unique_ptr<Slot>> sl;
-        // e4m3 KV shadow (opt.prefill_attn8): per attention layer, allocated on first use; positions < sh_end mirror the BF16 cache.
+        // E4M3 KV storage is shared by prefill and decode, allocated on first use.
         std::vector<cc::KvShadowE4m3> sh;
-        std::uint32_t sh_end = 0, sh_from = 0, start = 0;
+        std::uint32_t sh_from = 0, start = 0;
         // admit_prefill: slots the budget admitted (no call: unbounded, the old behaviour); declined: prefill() runs windows
         std::uint32_t slot_cap = UINT32_MAX;
         bool declined = false;
     } pf;
     [[nodiscard]] bool attn8_on() const { return opt.prefill_attn8 && opt.prefill_arith != PrefillArith::exact; }
-    // decode_attn8 (FAST8 decode / verify attention over the same e4m3 shadow, identity -d8): positions < d8_end mirror the
-    // BF16 cache for decode. Main-session trunk only: slot batches (rm.slot) and the MTP block keep BF16 attention_decode.
-    std::uint32_t d8_end = 0;
+    // Each physical shadow mirrors the committed BF16 prefix up to its own cursor.
+    // Slot batches (rm.slot) and the MTP block keep BF16 attention_decode.
+    std::uint32_t e4m3_valid_end = 0, q4_valid_end = 0;
     [[nodiscard]] bool decode8_on() const { return opt.decode_attn8; }
-    // decode_nvfp4 (--kv nvfp4) / decode_int4 (--kv int4): the same bookkeeping over the 4-bit K/V shadow (NVFP4 or the Int4G16
-    // trait of the same writer / reader; d8_end counts the mirrored prefix of either shadow).
     [[nodiscard]] bool q4_on() const { return opt.decode_nvfp4 || opt.decode_int4; }
     [[nodiscard]] bool shadow_on() const { return decode8_on() || q4_on(); }
+    [[nodiscard]] std::uint32_t& decode_valid_end() { return q4_on() ? q4_valid_end : e4m3_valid_end; }
     std::vector<cc::KvShadowNvfp4> q4;
     void q4_init() {
         if (!q4.empty()) return;

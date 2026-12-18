@@ -28,6 +28,13 @@ inline constexpr unsigned kPlanExperts = std::bit_ceil(Experts) < 32U ? 32U : st
 // Status word bits (device, cleared by the caller; the engine decides what a set bit means for its rows).
 inline constexpr unsigned kPlanFailed = 1U, kNonFinite = 2U;
 
+// The experts one rank holds under expert parallelism: expert_rows::OwnerRange [first, end) of the bank of Experts (the
+// planner's own range, moe_core/expert_rows_plan.hpp). The image of an owned pass holds end - first experts, expert id at
+// local index id - first; a route to an expert outside the range is another rank's and is left out of this rank's plan
+// (its slot rows are not written), not a plan failure. An id past the bank still fails the plan. [0, Experts) is the whole
+// bank: the engine calls enqueue (the plan of every slot) for it.
+using Owned = expert_rows::OwnerRange;
+
 // Device bytes of one call over at most `capacity` prompt rows.
 template <unsigned Experts, unsigned TopK>
 struct Sizes {
@@ -73,7 +80,15 @@ struct View {
     __device__ __forceinline__ std::uint32_t destination(unsigned pos) const { return t.rows[pos] * top_k + t.slots[pos]; }
     __device__ __forceinline__ void slot_max(unsigned, float) const {}
 };
-
+// Owned pass (enqueue_owned): the planner's tiles name bank ids of the held range only; the image is indexed locally.
+template <class Input, class Act>
+struct OwnedView : View<Input, Act> {
+    unsigned first;
+    __device__ __forceinline__ csr::hip::Tile tile(unsigned i) const {
+        const unsigned begin = this->t.begins[i];
+        return {this->t.experts[i] - first, begin, this->t.begins[i + 1U] - begin};
+    }
+};
 // The common input forms.
 struct F32Rows {  // FP32 rows, `stride` floats apart
     const float* x;
@@ -105,8 +120,36 @@ struct Buffers {
     unsigned* status;
 };
 
+// Build the CSR route plan into `plan` and mirror any plan failure into `status`.
+template <unsigned Experts, unsigned TopK>
+inline hipError_t enqueue_plan(const std::uint32_t* ids, unsigned rows, unsigned capacity, unsigned* plan, unsigned* status,
+                               expert_rows::Tables& tables, hipStream_t s) {
+    if (!ids || rows == 0U || rows > capacity || capacity > 65535U || !plan || !status) return hipErrorInvalidValue;
+    tables = {};
+    if (const hipError_t e = expert_rows::enqueue<kPlanExperts<Experts>, TopK>(ids, rows, capacity, csr::kTileRows, csr::kTileRows, plan, tables, s);
+        e != hipSuccess)
+        return e;
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, plan_status_kernel<>, dim3(1), dim3(32), 0, s, static_cast<const unsigned*>(tables.failure), status);
+    return hipGetLastError();
+}
+
+// Launch the routed W4A4 body against a CSR plan already built by `enqueue_plan`.
+template <unsigned Experts, unsigned TopK, class Input, class Act>
+inline hipError_t enqueue_planned(const expert_rows::Tables& tables, unsigned rows, const Input& input, const Act& act,
+                                  const csr::Image& image, const Buffers& b, hipStream_t s) {
+    if (rows == 0U || image.experts != Experts || !image.down_codes || !csr::supported(image.hidden, image.intermediate) ||
+        !b.workspace || !b.eo || !b.status)
+        return hipErrorInvalidValue;
+    const unsigned assignments = rows * TopK;
+    const unsigned tiles = expert_rows::tile_capacity(rows, TopK, kPlanExperts<Experts>, csr::kTileRows);
+    const View<Input, Act> view{input, act, tables, b.status, TopK};
+    const auto status = csr::hip::launch(view, image, rows, assignments, tiles, true, {b.eo, image.hidden}, b.workspace, s, [] {});
+    return status.status;
+}
+
 // One routed pass over `rows` <= capacity prompt rows (ids: device [rows][TopK], every id < Experts, no repeat in a row).
-// The image holds Experts experts of (hidden, inter); down must be in the image (full pass).
+// The image holds Experts experts of (hidden, inter); down must be in the image (full pass). A rank that holds part of the
+// bank calls enqueue_owned.
 template <unsigned Experts, unsigned TopK, class Input, class Act>
 inline hipError_t enqueue(const std::uint32_t* ids, unsigned rows, unsigned capacity, const Input& input, const Act& act,
                           const csr::Image& image, const Buffers& b, hipStream_t s) {
@@ -114,16 +157,54 @@ inline hipError_t enqueue(const std::uint32_t* ids, unsigned rows, unsigned capa
         !csr::supported(image.hidden, image.intermediate) || !b.plan || !b.workspace || !b.eo || !b.status)
         return hipErrorInvalidValue;
     expert_rows::Tables tables{};
-    if (const hipError_t e = expert_rows::enqueue<kPlanExperts<Experts>, TopK>(ids, rows, capacity, csr::kTileRows, csr::kTileRows, b.plan, tables, s);
+    if (const hipError_t e = enqueue_plan<Experts, TopK>(ids, rows, capacity, b.plan, b.status, tables, s); e != hipSuccess) return e;
+    return enqueue_planned<Experts, TopK>(tables, rows, input, act, image, b, s);
+}
+
+namespace detail {
+template <unsigned Experts, unsigned TopK, class Input, class Act>
+inline hipError_t enqueue_owned_pass(const std::uint32_t* ids, unsigned rows, unsigned capacity, Owned owned, const Input& input,
+                                     const Act& act, const csr::Image& image, const Buffers& b, bool down, hipStream_t s) {
+    if (!ids || rows == 0U || rows > capacity || capacity > 65535U || !expert_rows::admits(owned, Experts) ||
+        image.experts != owned.count() || (down && !image.down_codes) || !csr::supported(image.hidden, image.intermediate) || !b.plan ||
+        !b.workspace || !b.eo || !b.status)
+        return hipErrorInvalidValue;
+    const unsigned assignments = rows * TopK;
+    // The plan table is padded past the bank (kPlanExperts): the planner's bank policy fails an id at or past Experts
+    // (kPlanFailed below), as the whole-bank pass refuses such an id at tile admission.
+    expert_rows::Tables tables{};
+    if (const hipError_t e = expert_rows::enqueue<kPlanExperts<Experts>, TopK, Experts>(ids, rows, capacity, csr::kTileRows, csr::kTileRows,
+                                                                                        b.plan, tables, s, owned);
         e != hipSuccess)
         return e;
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, plan_status_kernel<>, dim3(1), dim3(32), 0, s, static_cast<const unsigned*>(tables.failure), b.status);
     if (const hipError_t e = hipGetLastError(); e != hipSuccess) return e;
-    const unsigned assignments = rows * TopK;
     const unsigned tiles = expert_rows::tile_capacity(rows, TopK, kPlanExperts<Experts>, csr::kTileRows);
-    const View<Input, Act> view{input, act, tables, b.status, TopK};
-    const auto status = csr::hip::launch(view, image, rows, assignments, tiles, true, {b.eo, image.hidden}, b.workspace, s, [] {});
+    const OwnedView<Input, Act> view{{input, act, tables, b.status, TopK}, owned.first};
+    const csr::hip::Destination dest{b.eo, down ? image.hidden : image.intermediate};
+    const auto status = csr::hip::launch(view, image, rows, assignments, tiles, down, dest, b.workspace, s, [] {});
     return status.status;
+}
+}  // namespace detail
+
+// One routed pass of the experts this rank holds (`owned`, inside the bank of Experts) over `rows` <= capacity prompt
+// rows: the same plan buffers and sizes as enqueue (Sizes<Experts, TopK>), the planner keeps only the assignments of the
+// held experts (in the order enqueue plans them), the image holds owned.count() experts (local index id - first). Writes
+// the slot rows eo[row * TopK + slot] of held experts only; every other slot row is left as it was. A tile runs the same
+// body on the same rows as in enqueue, so a held slot's row is enqueue's row for that slot.
+template <unsigned Experts, unsigned TopK, class Input, class Act>
+inline hipError_t enqueue_owned(const std::uint32_t* ids, unsigned rows, unsigned capacity, Owned owned, const Input& input,
+                                const Act& act, const csr::Image& image, const Buffers& b, hipStream_t s) {
+    return detail::enqueue_owned_pass<Experts, TopK>(ids, rows, capacity, owned, input, act, image, b, true, s);
+}
+// Gate / up only form of enqueue_owned (a layer whose down keeps the engine's incumbent kernel, moe-a4-policy-v1
+// ":down" fallback): the same plan and W4A4 gate / up, then b.eo[row * TopK + slot] takes the activated row h
+// (image.intermediate FP32 values, unweighted) of each held slot instead of its down output; every other slot row is
+// left as it was. The image's down part is not read (it may be absent). Non-finite h sets kNonFinite.
+template <unsigned Experts, unsigned TopK, class Input, class Act>
+inline hipError_t enqueue_owned_gate_up(const std::uint32_t* ids, unsigned rows, unsigned capacity, Owned owned, const Input& input,
+                                        const Act& act, const csr::Image& image, const Buffers& b, hipStream_t s) {
+    return detail::enqueue_owned_pass<Experts, TopK>(ids, rows, capacity, owned, input, act, image, b, false, s);
 }
 
 }  // namespace strix::moe_core::routed_iu4a4

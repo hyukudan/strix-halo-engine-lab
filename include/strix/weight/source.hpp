@@ -51,6 +51,8 @@ struct FileKey {
 };
 // The key of the file a source opened from a file holds (nullopt: not a file source).
 std::optional<FileKey> source_file_key(const Source&);
+// Unix nanoseconds from the held handle. Reject changes since open (including ctime).
+std::uint64_t source_mtime_ns(const Source&);
 // While alive, open_source of exactly `path` returns `source` (a file the caller already holds open, under the shard
 // name open_source gives that path) instead of looking the name up again: two loaders of one run read one file. One
 // pin per process at a time; uses() counts the opens it served.

@@ -26,6 +26,12 @@ struct PrefixMatch {
     bool inflight = false;
 };
 
+// The caller needs a suffix row to resume decode. The router caps its
+// estimated credit at the same limit. Only the directory verifies a hit.
+[[nodiscard]] constexpr std::uint64_t prefix_reuse_limit(std::uint64_t prompt_tokens) noexcept {
+    return prompt_tokens ? prompt_tokens - 1 : 0;
+}
+
 enum class PrefixState : std::uint8_t { absent, inflight, sealed, withdrawn };
 
 struct PrefixStatus {
@@ -56,6 +62,10 @@ public:
     // suffix prefill produces the lane's first target row. Matches shorter than min_tokens are dropped.
     // Ties prefer a sealed entry, then the older one.
     PrefixMatch lookup(const PrefixKey& key, std::span<const std::uint32_t> tokens) const;
+
+    // A sealed state at exactly P, never a clipped cut or an in-flight
+    // producer. The caller must also validate the paired leaf and its owner.
+    PrefixMatch lookup_exact(const PrefixKey& key, std::span<const std::uint32_t> tokens) const;
 
     // Every in-flight entry of the same identity whose usable length (common prefix, one suffix token left to the
     // caller) is at least min_tokens, ascending by entry. For families whose join point is not monotone in the common

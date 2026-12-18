@@ -13,8 +13,8 @@ en sí: [dos nodos por USB4](../../pair.es.md).
 <a id="glm-pair"></a>
 
 En el par HIP, EXACT usa R1b para decode, R1 para prefill y MTP en la ruta greedy
-admisible. FAST, el perfil del modelo por defecto, habilita el prefill WMMA en
-prompts frescos admisibles de 1.024 a 8.192 tokens. TURBO hereda FAST y añade la
+admisible. FAST, el perfil del modelo por defecto, habilita el cable BF16 del prefill
+en el par de dos ranks y el prefill WMMA en prompts frescos admisibles de 1.024 a 8.192 tokens. TURBO hereda FAST y añade la
 ejecución CLI medida a 31.258 tokens. De 8.193 a 131.072 tokens la banda está declarada
 como provisional, sin cualificar: solo `--allow-pending` (FAST o TURBO) ejecuta ahí el
 conjunto WMMA, marcado como no cualificado y con cualquier `--capacity` que contenga el
@@ -27,7 +27,8 @@ cual se publica). Ficheros y revisiones: [reproducir](../../reproduce.md#models-
 
 La división de GLM por tokens es un perfil FAST de memoria calificado. Está desactivada por defecto;
 `STRIX_GLM_KV_SHARD=auto` (con `STRIX_GLM_PF_PIPELINE=1`) selecciona la división solo después de que todos los candidatos replicados
-de scratch/ventana permitidos fallen la admisión de inicio en alguno de los ranks; `=1` fuerza la división y `=0` fuerza la replicación. Exige una solicitud,
+de scratch/ventana permitidos fallen la admisión de inicio en alguno de los ranks; `=1` fuerza la división y `=0` fuerza la replicación. Solo `--profile fast` o `turbo` admiten la organización dividida:
+con EXACT, QUALITY o `--baseline`, `=1` se rechaza y `auto` conserva las organizaciones replicadas. Exige una solicitud,
 `STRIX_GLM_PF_PIPELINE=1`, prefill por chunks y ausencia de MTP o especulación. FAST cambia el
 orden de suma, por lo que no es bit a bit igual al perfil exacto replicado predeterminado.
 Consulte la [guía de almacenamiento KV y división por tokens](../../engine/kv-sharding.es.md)
@@ -66,7 +67,7 @@ bit a bit) está activado de forma predeterminada (sin definir o `1`); `=0` rest
 interruptores solo aceptan `0` o `1`.
 
 Los selectores de variante de kernel del prefill (`STRIX_GLM_PF_HC`, `_MLA`, `_IDX`, `_SELECT`, `_OBAR`,
-`_MLA_GEMM`, `_SCORES`, `_KDA_SCAN`, `_DENSE_ROWS`, `_DENSE_FORM`) comparten una tabla que usan el motor y
+`_MLA_GEMM`, `_SCORES`, `_KDA_SCAN`, `_DENSE_ROWS`, `_DENSE_FORM`, `_MERGE`) comparten una tabla que usan el motor y
 `--print-effective-config`. Sin definir se elige el predeterminado; cualquier valor definido, incluido el vacío,
 debe ser una variante de la lista o el arranque se rechaza con
 `ENV='v' is not a known variant (allowed: ...; unset = D)`. La línea de configuración efectiva indica la variante
@@ -78,6 +79,7 @@ que se ejecuta.
 | `STRIX_GLM_PF_MLA` | 2, 1 |
 | `STRIX_GLM_PF_IDX` | 3, 2, 1 |
 | `STRIX_GLM_PF_SELECT` | 2, 1 |
+| `STRIX_GLM_PF_MERGE` | 1, 2 (2 = fusión entre ventanas del indexador acotado con escaneo por onda, opcional, mismas listas de tokens; puerta de dispositivo pendiente) |
 | `STRIX_GLM_PF_OBAR` | 10, 7, 6, 5, 4, 2 |
 | `STRIX_GLM_PF_MLA_GEMM` | 3, 2, 1 |
 | `STRIX_GLM_PF_SCORES` | 7, 6, 5, 4, 3, 2 |
@@ -105,6 +107,31 @@ mismo `MODEL_DIR/tokenizer.json` que carga el servidor) en la línea de comandos
 las [familias de modelos](../model-families.md) y la [cualificación/rendimiento](../../performance.md).
 
 Interruptores MLA del prefill: `STRIX_GLM_PF_SCORES=6` y `STRIX_GLM_PF_OBAR=7` (o-bar v7; `=5` v5) restauran etapas anteriores; la o-bar v10, predeterminada, prepara 2 k por lote con las mismas cadenas (logits del par idénticos bit a bit a la v7 con 8K y 32K; tiempo de o-bar un 7-9 % menor, TTFT con 8K −0.7 % y con 32K −0.3 %). `STRIX_GLM_PF_MLA_GEMM=2` restaura la GEMM v2 (`=1`, la heredada); la v3, predeterminada, conserva las cadenas FMA con k ascendente (logits y estado del par idénticos bit a bit a la v2 con 8K y 32K; tiempo de la GEMM MLA un 41-43 % menor, TTFT con 8K −1.9 % y con 32K −2.3 %).
+
+Recorte MTP del prompt (activo por defecto, exacto; `STRIX_GLM_PF_MTP_TRIM=0` en ambos ranks restaura la pasada
+completa, igual que `--baseline`): la capa MTP (capa 45, una capa DSA sin estado recurrente) procesa cada chunk del
+prompt con teacher forcing solo para llenar su propia caché, y nadie lee la salida de esas filas (la fila terminal la
+recalcula entera la semilla del drafter). Las filas del prompt ejecutan solo los productores de la caché (`eh_proj`,
+`in_norm`, `kv_a`, norma latente, clave y puerta del índice, append) con los mismos kernels sobre las mismas entradas;
+se omiten la proyección `weights_proj` del indexador, la ruta de la query, la atención dispersa, la o-proj, los dos
+all-reduce, el router y el MoE. La lectura del flag y la sincronización del stream tras cada pieza no cambian. El
+estado de la caché, los logits y los tokens son bit a bit los de la pasada completa (par, prompt de 32.5K + 128 de
+decode: hashes de logits, estado incluida la capa 45 y tokens iguales; prefill 37.27 -> 36.10 s, +3.2 %). El estado
+DSA con KV repartido, `--mtp 0`, el prefill de referencia, el drafter de decode y las repeticiones de verify mantienen
+la pasada completa. Un valor no finito que solo verían las etapas omitidas ya no levanta el flag del drafter (ningún
+valor consumido depende de él). El recibo de ruta registra `glm.pf_mtp_trim` con el valor efectivo y su motivo, y el
+hello del par lo empareja. Diseño y contrato host: [glm_mtp_trim.hpp](../../../src/glm/engine/glm_mtp_trim.hpp).
+
+Cable BF16 del prefill (activo por defecto en FAST y TURBO, clase FAST; `STRIX_GLM_PF_WIRE_BF16=0` en ambos ranks
+restaura FP32, igual que `--profile exact` y `--baseline`): el all-gather y el reduce-scatter por capa del prefill
+secuencia-paralelo viajan como imágenes BF16, la mitad de los bytes FP32, y cada suma de fila es
+`rne(rank 0) + rne(rank 1)` en ambos ranks. Los gathers del hidden final (cabeza LM, caché MTP del prompt, semilla del
+drafter) siguen en FP32. La puerta FAST v2 en el par pasa con los límites absolutos (10 ventanas reservadas, 2.295
+filas puntuadas, repetición de rutas y ejecución libre: KL agregada 0,00421, top-1 0,9795, dNLL -0,00166 con se
+0,00215; las dos clases de longitud de prompt pasan). FAST, par, prompt de 32.5K tokens, cable activo frente a
+inactivo: prefill 1,44 s más corto, 935,9 tok/s con el pack EXL3. Con un solo rank, el prefill de referencia,
+`STRIX_GLM_PF_SEQPAR=0` o el KV repartido se mantiene FP32. La configuración efectiva imprime `prefill-wire` y el voto
+de identidad del par lo incluye. Diseño y cualificación: [glm-wire-bf16.md](../../engine/prefill/glm-wire-bf16.md).
 
 <a id="glm-image"></a>
 
@@ -159,6 +186,14 @@ decodifica por MTP, y el rank 0 decide cada fila de verificación con el muestre
 completo de la fila (el rank 1 envía su mitad), aceptando un borrador solo cuando coincide con ese token muestreado, de modo que una semilla da los tokens del muestreo simple. Desde temperatura 0.7 los borradores se extraen de las filas del borrador de la misma forma. `rejection` selecciona muestreo por rechazo (exacto en distribución, no los tokens del muestreo simple; solo con `--profile fast` o `turbo`). Los recuentos de borradores están en `strix.sampling_receipt`; los campos `strix.mtp_*` de la respuesta valen 0 en este servidor, voraz o muestreado.
 `--selftest N` en el rank 0 (sin HTTP) ejecuta N prompts integrados juntos
 y cada uno por separado e informa EXACT/FAIL con tok/s por nivel de concurrencia.
+
+Controles opcionales de la cohorte, desactivados por defecto y pendientes de sus puertas del par y de su medición en esta compilación:
+`STRIX_GLM_COHORT_LOOKUP=1` añade a los borradores MTP la búsqueda en el propio prompt de cada petición (requiere
+`STRIX_SPEC_ARBITER` activo; se rechaza con ventanas de muestreo por rechazo; stderr imprime `glm cohort lookup: on` o el
+motivo); el objetivo verifica cada ventana, así que los tokens no cambian. `STRIX_GLM_KDA_GATHER=N` (N = 2..8) ejecuta
+como un solo lanzamiento agrupado las filas de decode cuyos slots KDA son distintos pero no consecutivos cuando un
+bloque tiene N filas así (la misma aritmética que un lanzamiento por fila). Con MTP muestreado activo, las peticiones
+greedy conservan la cinta diferida del contexto del borrador (motivo `admitted-greedy-lanes`).
 
 `--prefix-cache-gib G` fija la LRU de snapshots de prompts en RAM en G GiB por rango
 (4 por defecto; `--prefix-cache-gib 0` la desactiva; ambos rangos deben usar el mismo presupuesto). Solo se guarda si ambos rangos

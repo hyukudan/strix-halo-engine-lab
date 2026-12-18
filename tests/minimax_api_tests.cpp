@@ -4,6 +4,7 @@
 // armed-only ring.
 #include "minimax/serve/minimax_api.hpp"
 #include "minimax/serve/minimax_observe.hpp"
+#include "strix/model_description.hpp"
 #include "strix/route_receipt.hpp"
 #include "strix/serve/engine.hpp"
 #include "strix/serve/http_server.hpp"
@@ -131,6 +132,7 @@ public:
         return max_tokens_;
     }
     sv::SamplingParameters sampling() { const std::lock_guard<std::mutex> lock(m_); return sampling_; }
+    std::shared_ptr<const sv::ConstraintSpec> constraint() { const std::lock_guard<std::mutex> lock(m_); return constraint_; }
     std::vector<std::uint32_t> prompt() {
         const std::lock_guard<std::mutex> l(m_);
         return prompt_;
@@ -169,6 +171,7 @@ private:
                 s = script_;
                 session_ = t->job.session;
                 sampling_ = t->job.sampling;
+                constraint_ = t->job.constraint;
                 max_tokens_ = t->job.max_tokens;
                 prompt_ = t->job.prompt;
             }
@@ -204,6 +207,12 @@ private:
                 cv_.wait(l, [&] { return released_; });
             }
             st.finish = why;
+            if (t->job.constraint) {
+                sv::ConstraintVerdict verdict;
+                verdict.status = "complete";
+                verdict.execution = "serial-host";
+                st.constraint = std::move(verdict);
+            }
             st.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - decode_start).count();
             // as the serve scheduler: the first-token time only while armed
             if (t->job.observed && st.generated_tokens > 0)
@@ -245,6 +254,7 @@ private:
     Script script_;
     std::string session_;
     sv::SamplingParameters sampling_;
+    std::shared_ptr<const sv::ConstraintSpec> constraint_;
     std::uint32_t max_tokens_ = 0;
     std::vector<std::uint32_t> prompt_;
     bool released_ = false;
@@ -821,7 +831,6 @@ void test_request_fields() {
     refused(R"("logprobs":true)", "logprobs");
     refused(R"("top_logprobs":3)", "top_logprobs");
     refused(R"("response_format":{"type":"json_object"})", "response_format");
-    refused(R"("presence_penalty":0.5)", "presence_penalty");
     refused(R"("logit_bias":{"5":-100})", "logit_bias");
     refused(R"("tool_choice":"required")", "tool_choice");
     refused(R"("temperature":3)", "temperature");
@@ -842,7 +851,6 @@ void test_request_fields() {
     refused(R"("tool_choice":{"type":"auto","disable_parallel_tool_use":true})", "tool_choice.disable_parallel_tool_use");
     refused(R"("tools":[{"type":"function","function":{"name":"f","strict":true}}])", "tools[0].function.strict");
     refused(R"("prefill_disable":["x"])", "prefill_disable");
-    refused(R"("frequency_penalty":0.5)", "frequency_penalty");
     refused(R"("stream":true,"stop":"END")", "stop");
     {
         Writer w;  // max_tokens sits in kChat, so the overriding field is max_completion_tokens
@@ -964,7 +972,151 @@ void test_scheduler_callback_error() {
     check(rig.engine.finished()==0 && rig.engine.take_calls()==0,"scheduler callback failure submits no generation and takes no receipt");
 }
 
+void test_p0_sampling_thinking_tools_and_penalties() {
+    mo::observe_reset_for_tests();
+    struct RichTokenizer final : sv::ApiTokenizer {
+        std::vector<std::uint32_t> encode(std::string_view text, bool) const override {
+            return {1, static_cast<std::uint32_t>(text.size() % 1000U)};
+        }
+        std::string decode(std::span<const std::uint32_t>, bool) const override { return {}; }
+        std::string token_bytes(std::uint32_t id) const override {
+            if (id == 42U) return "</mm:think>";
+            if (id == 41U) return "<mm:think>";
+            return "x";
+        }
+        std::size_t vocab_size() const override { return 100U; }
+        std::uint32_t find(std::string_view text) const override {
+            if (text == "</mm:think>") return 42U;
+            if (text == "<mm:think>") return 41U;
+            return UINT32_MAX;
+        }
+        TokenType type(std::uint32_t id) const override {
+            return (id == 41U || id == 42U) ? TokenType::user_defined : TokenType::normal;
+        }
+        std::uint32_t eos_token() const override { return kEos; }
+    };
+    sv::GenerationQueue queue{8};
+    FakeEngine engine{queue};
+    mo::Observer observer{mo::ObserverInfo{}};
+    std::string last_encoded;
+    std::string decoded_reply;
+    mo::ApiTokenizer tok = fake_tokenizer();
+    tok.encode = [&](std::string_view text) {
+        last_encoded = std::string(text);
+        return std::vector<std::uint32_t>{1, 2, static_cast<std::uint32_t>(text.size() % 1000U)};
+    };
+    tok.decode = [&](std::span<const std::uint32_t>) { return decoded_reply; };
+    tok.stream_bytes = [](std::uint32_t id) { return id == 42U ? std::string("</mm:think>") : id == 41U ? std::string("<mm:think>") : "<" + std::to_string(id) + ">"; };
+    tok.delegated = std::make_shared<RichTokenizer>();
+    mo::MinimaxApiOptions opts;
+    opts.context_tokens = 8256;
+    opts.default_max_tokens = 32;
+    opts.engine_samples = true;
+    opts.session_enabled = true;
+    opts.model_description = strix::model_description::parse(
+        "schema = \"strix-model/v1\"\nname = \"minimax-m3.1-flash\"\n[sampling]\ntemperature = 1.0\ntop_p = 0.95\ntop_k = 40\n");
+    mo::MinimaxApi api(tok, queue, std::move(opts), observer);
+
+    // 1. Model [sampling] defaults apply when omitted; explicit temperature=0 stays greedy; session omits temp -> greedy.
+    decoded_reply = "ok";
+    engine.next({{5, kEos}});
+    Writer w_def;
+    api.handle(post("/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":8})"), w_def);
+    check(w_def.status == 200, "model sampling defaults request accepted");
+    check(engine.sampling().temperature == 1.0 && engine.sampling().top_p == 0.95 && engine.sampling().top_k == 40U,
+          "apply_model_sampling_defaults propagates [sampling]");
+    engine.next({{5, kEos}});
+    Writer w_greedy;
+    api.handle(post("/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":8,"temperature":0})"), w_greedy);
+    check(w_greedy.status == 200 && engine.sampling().temperature == 0.0, "explicit temperature=0 stays greedy");
+    engine.next({{5, kEos}});
+    Writer w_sess;
+    api.handle(post("/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":8,"session":"s1"})"), w_sess);
+    check(w_sess.status == 200 && engine.sampling().temperature == 0.0, "named session without explicit temperature downgrades to greedy");
+
+    // 2. Bug 1: enable_thinking is accepted (no HTTP 400) and reaches prepare_chat.
+    engine.next({{5, kEos}});
+    Writer w_no_think;
+    api.handle(post("/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"}],"enable_thinking":false,"temperature":0})"), w_no_think);
+    check(w_no_think.status == 200 && last_encoded.find("Current thinking mode: disabled.") != std::string::npos,
+          "enable_thinking=false reaches prepare_chat without 400");
+    engine.next({{5, kEos}});
+    Writer w_think_on;
+    api.handle(post("/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"}],"enable_thinking":true,"temperature":0})"), w_think_on);
+    check(w_think_on.status == 200 && last_encoded.find("Current thinking mode: enabled.") != std::string::npos,
+          "enable_thinking=true reaches prepare_chat without 400");
+
+    // 3. Bug 2: unclosed <mm:think> on max_tokens exhaustion goes to reasoning_content, NOT message.content.
+    decoded_reply = "<mm:think>step 1 still thinking";
+    engine.next({{5, 6}, "", false, "length"});
+    Writer w_unclosed;
+    api.handle(post("/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":2,"temperature":0})"), w_unclosed);
+    const auto j_unclosed = sv::parse_json(w_unclosed.body);
+    const auto& msg_unclosed = at(at(j_unclosed, "choices").as_array()[0], "message");
+    check(w_unclosed.status == 200 && at(msg_unclosed, "reasoning_content").as_string() == "step 1 still thinking" &&
+              at(msg_unclosed, "content").as_string().empty(),
+          "unclosed <mm:think> stays in reasoning_content, never leaks to content");
+    // Also when enable_thinking=true already opened <mm:think> in the prompt.
+    decoded_reply = "prompt-opened reasoning truncated";
+    engine.next({{5, 6}, "", false, "length"});
+    Writer w_unclosed2;
+    api.handle(post("/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"}],"enable_thinking":true,"max_tokens":2,"temperature":0})"), w_unclosed2);
+    const auto j_unclosed2 = sv::parse_json(w_unclosed2.body);
+    const auto& msg_unclosed2 = at(at(j_unclosed2, "choices").as_array()[0], "message");
+    check(w_unclosed2.status == 200 && at(msg_unclosed2, "reasoning_content").as_string() == "prompt-opened reasoning truncated" &&
+              at(msg_unclosed2, "content").as_string().empty(),
+          "enable_thinking=true truncated reasoning stays in reasoning_content");
+
+    // 4. Bug 3: parse ]<]minimax[>[<tool_call> XML into message.tool_calls with typed arguments.
+    decoded_reply = "<mm:think>need weather</mm:think>Checking now.]<]minimax[>[<tool_call>\n"
+                    "]<]minimax[>[<invoke name=\"get_weather\">"
+                    "]<]minimax[>[<city>Madrid]<]minimax[>[</city>"
+                    "]<]minimax[>[<days>3]<]minimax[>[</days>"
+                    "]<]minimax[>[<tags>]<]minimax[>[<item>sun]<]minimax[>[</item>]<]minimax[>[<item>wind]<]minimax[>[</item>]<]minimax[>[</tags>"
+                    "]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>";
+    engine.next({{5, kEos}});
+    Writer w_tools;
+    api.handle(post("/v1/chat/completions",
+                    R"({"messages":[{"role":"user","content":"weather"}],"temperature":0,"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"},"tags":{"type":"array","items":{"type":"string"}}}}}}]})"),
+               w_tools);
+    const auto j_tools = sv::parse_json(w_tools.body);
+    const auto& ch0 = at(j_tools, "choices").as_array()[0];
+    const auto& msg_tools = at(ch0, "message");
+    const auto& tcs = at(msg_tools, "tool_calls");
+    check(w_tools.status == 200 && at(ch0, "finish_reason").as_string() == "tool_calls" &&
+              at(msg_tools, "reasoning_content").as_string() == "need weather" &&
+              at(msg_tools, "content").as_string() == "Checking now." &&
+              tcs.is_array() && tcs.size() == 1U,
+          "minimax XML tool_call parsed into tool_calls");
+    if (tcs.is_array() && tcs.size() == 1U) {
+        const auto& fn = at(tcs.as_array()[0], "function");
+        const auto args = sv::parse_json(at(fn, "arguments").as_string());
+        check(at(fn, "name").as_string() == "get_weather" &&
+                  at(args, "city").as_string() == "Madrid" &&
+                  at(args, "days").as_int() == 3 &&
+                  at(args, "tags").size() == 2U,
+              "minimax XML tool_call name and typed nested arguments");
+    }
+
+    // 5. Penalties (repetition/presence/frequency) and thinking_budget accepted without HTTP 400.
+    decoded_reply = "done";
+    engine.next({{5, kEos}});
+    Writer w_pen;
+    api.handle(post("/v1/chat/completions",
+                    R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":32,"repetition_penalty":1.15,"presence_penalty":0.5,"frequency_penalty":0.25,"thinking_budget":8})"),
+               w_pen);
+    check(w_pen.status == 200 && engine.constraint() != nullptr &&
+              engine.constraint()->transform.repetition == 1.15 &&
+              engine.constraint()->transform.presence == 0.5 &&
+              engine.constraint()->transform.frequency == 0.25 &&
+              engine.constraint()->thinking.has_value() &&
+              engine.constraint()->thinking->max_thinking_tokens == 8U,
+          "penalties and thinking_budget accepted without HTTP 400 and bound to job.constraint (status=" +
+              std::to_string(w_pen.status) + " body=" + w_pen.body + ")");
+}
+
 int main() {
+    test_p0_sampling_thinking_tools_and_penalties();
     test_explicit_sampling_refusal();
     test_scheduler_callback_error();
     test_neutral_scoring_fields();

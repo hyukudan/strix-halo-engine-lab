@@ -69,7 +69,7 @@ void PrefixDirectory::unindex(std::uint64_t id, const Entry& entry, std::size_t 
 PrefixMatch PrefixDirectory::lookup(const PrefixKey& key, std::span<const std::uint32_t> tokens) const {
     PrefixMatch best;
     if (tokens.size() < 2 || entries_.empty()) return best;
-    const std::uint64_t limit = tokens.size() - 1; // one suffix token stays with the caller
+    const auto limit = prefix_reuse_limit(tokens.size());
     if (limit < min_tokens_) return best;
     std::vector<std::uint64_t> chain;
     chain_of(key, tokens, chain);
@@ -105,11 +105,28 @@ PrefixMatch PrefixDirectory::lookup(const PrefixKey& key, std::span<const std::u
     return best;
 }
 
+PrefixMatch PrefixDirectory::lookup_exact(const PrefixKey& key, std::span<const std::uint32_t> tokens) const {
+    PrefixMatch best;
+    if (tokens.size() < min_tokens_ || entries_.empty()) return best;
+    auto frontier = seed(key);
+    for (std::size_t offset = 0; tokens.size() - offset >= block_tokens_; offset += block_tokens_)
+        frontier = hash_(frontier, tokens.subspan(offset, block_tokens_));
+    const auto range = index_.equal_range(frontier);
+    for (auto it = range.first; it != range.second; ++it) {
+        const auto id = it->second;
+        if (best.entry && id >= best.entry) continue;
+        const auto& entry = entries_.at(id);
+        if (entry.state == PrefixState::sealed && entry.key == key && std::ranges::equal(entry.tokens, tokens))
+            best = {id, tokens.size(), false};
+    }
+    return best;
+}
+
 std::vector<PrefixMatch> PrefixDirectory::inflight_matches(const PrefixKey& key,
                                                            std::span<const std::uint32_t> tokens) const {
     std::vector<PrefixMatch> out;
     if (tokens.size() < 2 || entries_.empty()) return out;
-    const std::uint64_t limit = tokens.size() - 1; // one suffix token stays with the caller
+    const auto limit = prefix_reuse_limit(tokens.size());
     if (limit < min_tokens_) return out;
     // An entry sharing >= min_tokens tokens shares the first min_tokens / block_tokens full blocks, so it is indexed
     // under that one chain value (depth 0 = the identity seed); the token compare below decides.

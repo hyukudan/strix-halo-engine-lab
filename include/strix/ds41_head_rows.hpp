@@ -37,6 +37,25 @@ struct HeadRowsAt {
     return k * row_capacity * slice_count;
 }
 
+// Physical byte size of the shared `head_rows` buffer: one allocation serves either a bound hybrid rot-lut head or
+// trellis HEADOUT (never allocated twice when both are active).
+[[nodiscard]] constexpr std::uint64_t head_rows_buffer_bytes(bool hybrid_head, bool trellis_headout,
+                                                             std::uint32_t head_slices, std::uint32_t row_capacity,
+                                                             std::uint32_t slice_count) noexcept {
+    if (!hybrid_head && !trellis_headout) return 0U;
+    return std::uint64_t{head_slices} * row_capacity * slice_count * sizeof(float);
+}
+
+// Head-rows bytes added solely because a hybrid rot-lut head is bound: zero when trellis HEADOUT already owns the
+// physical buffer (or when no hybrid head is bound).
+[[nodiscard]] constexpr std::uint64_t extra_hybrid_head_rows_bytes(bool hybrid_head, bool trellis_headout,
+                                                                   std::uint32_t head_slices, std::uint32_t row_capacity,
+                                                                   std::uint32_t slice_count) noexcept {
+    return hybrid_head && !trellis_headout
+               ? head_rows_buffer_bytes(true, false, head_slices, row_capacity, slice_count)
+               : 0U;
+}
+
 // The rows of the slice that starts at vocabulary id `slice_first`. slice_at(k), k < slices: the slices the last
 // head step wrote, in the order it wrote them (the owner's hybrid or trellis list); `valid`: that step used the
 // head-rows form. A slice the step did not write (the peer rank's, exchanged into logits) and every logits-form step

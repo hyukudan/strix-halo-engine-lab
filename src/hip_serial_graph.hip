@@ -1,5 +1,8 @@
 #include "strix/device/graph_inspection.hpp"
 #include "strix/graph_ple.hpp"
+#include "strix/dist/lockstep_execution_hip.hpp"
+#include "strix/dist/lockstep_witness_hip.hpp"
+#include "strix/hip_generation_output.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/hip_serial_graph.hpp"
 #include "strix/hip_launch_context.hpp"
@@ -19,6 +22,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace strix {
@@ -53,13 +57,35 @@ public:
     // not recorded and not launched here; their routes are kept for the replay, which runs them eagerly.
     CaptureDispatcher(const CompiledLaunchPlan& plan, std::uint32_t vocabulary, HipPleDeviceGather* overlap = nullptr,
         const ExecutionRuntimeResources* resources = nullptr, std::span<const ExecutionStep> steps = {},
-        bool split = false)
+        bool split = false, HipGreedyRowsReply* reply = nullptr)
         : direct_(plan), vocabulary_(vocabulary), overlap_(overlap), resources_(resources), steps_(steps),
-          recorder_(split) {}
+          recorder_(split), reply_(reply) {}
     void dispatch_kernel(const ExecutionDispatchContext& context) override {
         if (route(context, true) != serial_graph::StepRoute::captured) return;
         enter();
+        auto* pair = reply_ ? dist::lockstep::ExecutionScope::checked(hip_execution_stream()) : nullptr;
+        if (pair && pair->during_routed && !independent(context))
+            std::exchange(pair->during_routed, {})();
+        if (context.op == SerialOp::lm_head)
+            dist::lockstep::LogitWitness::record(false, 1U, hip_execution_stream(),
+                [&](unsigned) { return resolve_dispatch_read(context, 0); });
+        if (context.op == SerialOp::lm_head && reply_) {
+            auto* binding = dist::lockstep::ExecutionScope::checked(hip_execution_stream());
+            if (!binding || !binding->greedy) throw std::logic_error("missing serial split greedy binding");
+            const auto view = resolve_dispatch_read(context, 0);
+            if (!view.address || view.bytes < 2ULL * binding->routed.width)
+                throw std::invalid_argument("serial split greedy hidden row");
+            const void* input = reinterpret_cast<const void*>(view.address);
+            binding->greedy({&input, 1U}, reply_);
+            return;
+        }
         direct_.dispatch_kernel(context);
+        if (pair && pair->during_routed) {
+            if (context.op != SerialOp::shared_expert) throw std::logic_error("missing routed overlap");
+            shared_step_ = context.step_id;
+            shared_input_ = resolve_dispatch_read(context, 0);
+            shared_output_ = resolve_dispatch_write(context, 0);
+        }
         if (context.op == SerialOp::lm_head) {
             const auto output = resolve_dispatch_write(context, 0);
             if (output.bytes < static_cast<std::uint64_t>(vocabulary_) * 4)
@@ -72,11 +98,36 @@ public:
     void dispatch_runtime_step(const ExecutionDispatchContext& context) override {
         if (route(context, false) != serial_graph::StepRoute::captured) return;
         enter();
+        if (reply_) {
+            auto* pair = dist::lockstep::ExecutionScope::checked(hip_execution_stream());
+            if (pair && pair->during_routed) std::exchange(pair->during_routed, {})();
+        }
         direct_.dispatch_runtime_step(context);
     }
     [[nodiscard]] const serial_graph::HostPrefixRecorder& recorder() const noexcept { return recorder_; }
     [[nodiscard]] std::vector<serial_graph::StepRoute> take_routes() noexcept { return std::move(routes_); }
 private:
+    bool independent(const ExecutionDispatchContext& next) const {
+        if (next.op != SerialOp::moe_experts || next.step_id != shared_step_ + 1U ||
+            !next.layer || next.layer != steps_[shared_step_].layer || next.reads.empty()) return false;
+        const auto input = resolve_dispatch_read(next, 0);
+        if (input.address != shared_input_.address || input.bytes != shared_input_.bytes) return false;
+        const auto overlaps = [](const auto& a, const auto& b) {
+            return a.address <= b.address ? b.address - a.address < a.bytes : a.address - b.address < b.bytes;
+        };
+        const auto unsafe = [&](const auto& view) {
+            return overlaps(view, shared_input_) || overlaps(view, shared_output_);
+        };
+        for (std::size_t j = 0; j < next.writes.size(); ++j)
+            if (unsafe(resolve_dispatch_write(next, j))) return false;
+        for (std::size_t j = 0; j < next.temporaries.size(); ++j)
+            if (unsafe(resolve_dispatch_temporary(next, j))) return false;
+        for (std::size_t j = 1; j < next.reads.size(); ++j)
+            if (overlaps(resolve_dispatch_read(next, j), shared_output_)) return false;
+        return true;
+    }
+    std::uint32_t shared_step_ = 0;
+    ExecutionBufferAddress shared_input_{}, shared_output_{};
     serial_graph::StepRoute route(const ExecutionDispatchContext& context, bool kernel_step) {
         if (context.step_id >= steps_.size() || steps_[context.step_id].id != context.step_id ||
             steps_[context.step_id].op != context.op)
@@ -99,6 +150,7 @@ private:
     const ExecutionRuntimeResources* resources_;
     std::span<const ExecutionStep> steps_;
     serial_graph::HostPrefixRecorder recorder_;
+    HipGreedyRowsReply* reply_;
     std::vector<serial_graph::StepRoute> routes_;
     bool entered_ = false;
 };
@@ -113,6 +165,8 @@ struct HipSerialGraph::Impl {
     HipLaunchContext scope;
     hipStream_t stream = nullptr;
     hipGraph_t graph = nullptr, abandoned_graph = nullptr;
+    std::size_t pair_messages = 0;
+    HipGreedyRowsReply winner{};
     hipGraphExec_t executable = nullptr;
     void* auxiliary = nullptr;
     int device = -1;
@@ -243,7 +297,27 @@ struct HipSerialGraph::Impl {
             hipMemcpyHostToDevice, stream), "graph input upload");
         if (history_count && !history_resident) hip_check(hipMemcpyAsync(reinterpret_cast<void*>(scope.ngram_input.arena_base), previous.data(),
             history_count * 4ULL, hipMemcpyHostToDevice, stream), "graph history upload");
-        hip_check(hipGraphLaunch(executable, stream), "whole serial graph replay");
+        if (pair_messages) {
+            auto* pair = dist::lockstep::ExecutionScope::checked(stream);
+            if (!pair || !pair->replay || host_prefix()) throw std::logic_error("missing serial lockstep graph");
+            auto* reply = reinterpret_cast<HipGreedyRowsReply*>(static_cast<std::byte*>(auxiliary) + 96U);
+            static_assert(sizeof(HipGreedyRowsReply) <= 16U);
+            pair->replay(scope.arguments.memory.allocation_generation, 1U, pair_messages, [&] {
+                // Capture the same device-input plan, replacing its terminal
+                // logits with a split winner. No host prefix or host selectors.
+                EagerExecutionRequest request;
+                for (const auto& step : compiled.execution.steps)
+                    request.state.valid = request.state.valid | step.reads_state | step.writes_state;
+                request.state.generations.fill(1);
+                CaptureDispatcher dispatcher(launches, scope.vocabulary_size, nullptr, &resources,
+                    std::span<const ExecutionStep>(compiled.execution.steps), false, reply);
+                HipLaunchScope active(scope);
+                const auto result = execute_compiled_serial_eager(compiled, resources, request, dispatcher);
+                if (order != result.completion_order) throw std::logic_error("split serial graph order changed");
+            });
+            hip_check(hipMemcpyAsync(&winner, reply, sizeof(winner), hipMemcpyDeviceToHost, stream),
+                "split graph winner");
+        } else hip_check(hipGraphLaunch(executable, stream), "whole serial graph replay");
         hip_check(hipMemcpyAsync(&status, reinterpret_cast<void*>(scope.status.arena_base), 4, hipMemcpyDeviceToHost, stream),
             "graph completion status");
         if (history_count) hip_check(hipMemcpyAsync(next.data(), reinterpret_cast<void*>(scope.ngram_output.arena_base),
@@ -251,6 +325,8 @@ struct HipSerialGraph::Impl {
         hip_check(hipStreamSynchronize(stream), "graph replay completion");
         pending = false;
         if (status != 0) throw std::runtime_error("whole graph device validation failed");
+        if (pair_messages && (winner.status || winner.token >= scope.vocabulary_size))
+            throw std::runtime_error("split serial graph rejected the winner");
         (void)current();
         if (history_count) std::memcpy(reinterpret_cast<void*>(ngram.address), next.data(), history_count * 4ULL);
         history_mirrored = device_ple() && history_count != 0;
@@ -439,6 +515,19 @@ HipSerialGraph::HipSerialGraph(CompiledSerialExecution compiled, std::shared_ptr
 }
 HipSerialGraph::~HipSerialGraph() {
     if (impl_ && (!impl_->drain() || !impl_->destroy())) (void)impl_.release();
+}
+void* HipSerialGraph::stream() const noexcept { return impl_->stream; }
+std::uint32_t HipSerialGraph::execute_greedy(SerialSessionContext& session, std::uint32_t token,
+    dist::lockstep::Execution& binding, std::size_t messages) {
+    auto& p = *impl_;
+    if (!messages || !binding.replay || binding.stream != p.stream || p.host_prefix())
+        throw std::invalid_argument("split serial decode requires a whole device-input graph");
+    dist::lockstep::ExecutionScope scope(binding);
+    p.pair_messages = messages;
+    try { (void)execute(session, token); }
+    catch (...) { p.pair_messages = 0; binding.during_routed = {}; throw; }
+    p.pair_messages = 0;
+    return p.winner.token;
 }
 bool HipSerialGraph::failed() const noexcept { return impl_->failed; }
 bool HipSerialGraph::drain() noexcept { return impl_->drain(); }

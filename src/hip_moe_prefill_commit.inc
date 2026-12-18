@@ -1,9 +1,9 @@
-// MC certificate: |w| <= 1 and every stored raw dot |d| < 2^120 imply all ten FP32 FMA
-// intermediates < 2^124. Admitted calls cannot set merge bit 8. Unproven calls execute the
+// MC certificate: |w| <= 1 and every stored raw dot |d| < 2^120 bound the FP32 FMA
+// intermediates for up to 16 slots below 2^125. Admitted calls cannot set merge bit 8. Unproven calls execute the
 // original merge_z body and publish only after its final header is known. No public admission bits.
 // A row status implies header[0] != 0 before merge (production CSR/projection invariant).
 // Prune (moe_core/route_prune.hpp): a zero-weight slot was left out of the route plan, its raw dots are stale and are
-// replaced by 0 before the chain (the chain keeps its ten steps; 0 * 0 adds nothing).
+// replaced by 0 before the chain (the chain keeps its slot order).
 template <bool Acc, bool RouteBF16 = false, bool RouteI8 = false, bool Prune = false>
 __device__ __forceinline__ void moe_prefill_merge_commit_element(std::uint32_t* header, std::uint32_t* status,
     const std::uint32_t* routes, const float* rawdots, const float* route_weights, float* accumulation, std::uint16_t* output,
@@ -15,12 +15,12 @@ __device__ __forceinline__ void moe_prefill_merge_commit_element(std::uint32_t* 
         output[out] = 0U;
         return;
     }
-    float dots[10];
+    float dots[moe::kMaxExpandedTopK];
 #pragma unroll
-    for (std::uint32_t slot = 0; slot < 10U; ++slot) if (slot < top_k) dots[slot] = moe_route_load<RouteBF16, RouteI8>(rawdots, static_cast<std::uint64_t>(slot) * hidden_size + out, hidden_size, top_k);
+    for (std::uint32_t slot = 0; slot < moe::kMaxExpandedTopK; ++slot) if (slot < top_k) dots[slot] = moe_route_load<RouteBF16, RouteI8>(rawdots, static_cast<std::uint64_t>(slot) * hidden_size + out, hidden_size, top_k);
     float current = 0.0F;
 #pragma unroll
-    for (std::uint32_t slot = 0; slot < 10U; ++slot) if (slot < top_k) {
+    for (std::uint32_t slot = 0; slot < moe::kMaxExpandedTopK; ++slot) if (slot < top_k) {
         const float weight = route_weights[slot];
         if constexpr (Prune) if (weight == 0.0F) dots[slot] = 0.0F;
         asm volatile("v_fmac_f32 %0, %1, %2" : "+v"(current) : "s"(weight), "v"(dots[slot]));
@@ -69,12 +69,12 @@ __device__ __forceinline__ void moe_prefill_merge_z_body(View view, std::uint32_
     for (std::uint32_t slot = 0; slot < top_k; ++slot) if (routes[slot] >= experts) { row_at(view.accumulation, row)[out] = 0.0F; return; }
     const auto* rawdots = row_at(view.rawdots, row);
     const auto* route_weights = row_at(view.route_weights, row);
-    float dots[10];
+    float dots[moe::kMaxExpandedTopK];
 #pragma unroll
-    for (std::uint32_t slot = 0; slot < 10U; ++slot) if (slot < top_k) dots[slot] = moe_route_load<RouteBF16, RouteI8>(rawdots, static_cast<std::uint64_t>(slot) * hidden_size + out, hidden_size, top_k);
+    for (std::uint32_t slot = 0; slot < moe::kMaxExpandedTopK; ++slot) if (slot < top_k) dots[slot] = moe_route_load<RouteBF16, RouteI8>(rawdots, static_cast<std::uint64_t>(slot) * hidden_size + out, hidden_size, top_k);
     float current = 0.0F;
 #pragma unroll
-    for (std::uint32_t slot = 0; slot < 10U; ++slot) if (slot < top_k) {
+    for (std::uint32_t slot = 0; slot < moe::kMaxExpandedTopK; ++slot) if (slot < top_k) {
         const float weight = route_weights[slot];
         if constexpr (Prune) if (weight == 0.0F) dots[slot] = 0.0F;
         asm volatile("v_fmac_f32 %0, %1, %2" : "+v"(current) : "s"(weight), "v"(dots[slot]));
@@ -111,9 +111,9 @@ __device__ __forceinline__ void moe_prefill_merge_z_body_vec4(View view, std::ui
     }
     const auto* rawdots = row_at(view.rawdots, row);
     const auto* route_weights = row_at(view.route_weights, row);
-    float4 dots[10];
+    float4 dots[moe::kMaxExpandedTopK];
 #pragma unroll
-    for (std::uint32_t slot = 0; slot < 10U; ++slot) if (slot < top_k) {
+    for (std::uint32_t slot = 0; slot < moe::kMaxExpandedTopK; ++slot) if (slot < top_k) {
         if constexpr (RouteI8) {
             const auto index = static_cast<std::uint64_t>(slot) * hidden_size + out;
             dots[slot] = moe_route_i8_load4(rawdots,index,hidden_size,top_k);
@@ -127,7 +127,7 @@ __device__ __forceinline__ void moe_prefill_merge_z_body_vec4(View view, std::ui
     }
     float current[4] = {0.0F, 0.0F, 0.0F, 0.0F};
 #pragma unroll
-    for (std::uint32_t slot = 0; slot < 10U; ++slot) if (slot < top_k) {
+    for (std::uint32_t slot = 0; slot < moe::kMaxExpandedTopK; ++slot) if (slot < top_k) {
         const float weight = route_weights[slot];
         if constexpr (Prune) if (weight == 0.0F) dots[slot] = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
         asm volatile("v_fmac_f32 %0, %1, %2" : "+v"(current[0]) : "s"(weight), "v"(dots[slot].x));

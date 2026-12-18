@@ -28,7 +28,8 @@
 #endif
 
 namespace {
-enum class ProxyPausePoint { before_placement, before_connect_failure };
+enum class ProxyPausePoint { before_placement, before_connect_failure, copy_metadata };
+std::atomic<bool> fail_metadata{false};
 struct ProxyPause {
     ProxyPausePoint point;
     std::barrier<> reached{2}, resume{2};
@@ -36,6 +37,7 @@ struct ProxyPause {
 std::atomic<ProxyPause*> active_pause{nullptr};
 
 void pause_forward(ProxyPausePoint point) {
+    if (point == ProxyPausePoint::copy_metadata && fail_metadata.exchange(false)) throw std::bad_alloc();
     auto* pause = active_pause.load();
     if (pause && point == pause->point && active_pause.compare_exchange_strong(pause, nullptr)) {
         pause->reached.arrive_and_wait();
@@ -150,6 +152,23 @@ struct FakeReplica {
     std::atomic<int> paced_events{6}, pace_ms{4};
     std::atomic<bool> hold{false};
     std::atomic<int> active{0}, peak{0};
+    // Measure generation occupancy. Once the final chunk is visible, the
+    // proxy may reuse this slot before the HTTP handler returns.
+    struct ActiveGeneration {
+        FakeReplica& worker;
+        bool live = true;
+        explicit ActiveGeneration(FakeReplica& owner) : worker(owner) {
+            const int now = ++worker.active;
+            auto& high = worker.peak;
+            for (int seen = high.load(); now > seen && !high.compare_exchange_weak(seen, now);) {}
+        }
+        ~ActiveGeneration() { if (live) --worker.active; }
+        void finish(HttpResponseWriter& r) {
+            --worker.active;
+            live = false;
+            r.end_stream();
+        }
+    };
     // POST /v1/responses, /v1/messages and (with `preamble`) /v1/completions and /v1/chat/completions answer as
     // api.cpp does: the first event right after the headers, then `: progress` and `: keepalive` comments while the
     // prompt prefills (at least `prefill_ms`, and while `hold_prefill` is set), then `paced_events` token events.
@@ -273,9 +292,7 @@ struct FakeReplica {
                 const std::lock_guard lock(order_mutex);
                 order.emplace_back(tag);
             }
-            const int now = ++active;
-            for (int seen = peak.load(); now > seen && !peak.compare_exchange_weak(seen, now);) {}
-            struct Leave { std::atomic<int>& count; ~Leave() { --count; } } leave{active};
+            ActiveGeneration turn(*this);
             if (!r.begin_stream(200, "text/event-stream")) return;
             for (int i = 0; i < paced_events.load(); ++i) {
                 if (i != 0) std::this_thread::sleep_for(std::chrono::milliseconds(pace_ms.load()));
@@ -284,7 +301,7 @@ struct FakeReplica {
             const auto deadline = std::chrono::steady_clock::now() + 20s;
             while (hold.load() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(2ms);
             (void)r.write(kDone);
-            r.end_stream();
+            turn.finish(r);
             return;
         }
         if (q.path == "/endless") {
@@ -310,9 +327,7 @@ struct FakeReplica {
 
 // The stream shapes of src/serve/api.cpp: what is on the wire before the first token is not output.
 void FakeReplica::worker_stream(const HttpRequest& q, HttpResponseWriter& r) {
-    const int now = ++active;
-    for (int seen = peak.load(); now > seen && !peak.compare_exchange_weak(seen, now);) {}
-    struct Leave { std::atomic<int>& count; ~Leave() { --count; } } leave{active};
+    ActiveGeneration turn(*this);
     if (!r.begin_stream(200, "text/event-stream")) return;
     std::string first, token, last;
     if (q.path == "/v1/responses") {
@@ -353,7 +368,7 @@ void FakeReplica::worker_stream(const HttpRequest& q, HttpResponseWriter& r) {
     }
     while (hold.load() && std::chrono::steady_clock::now() < limit) std::this_thread::sleep_for(2ms);
     (void)r.write(last);
-    r.end_stream();
+    turn.finish(r);
 }
 
 HttpClientRequest to(std::uint16_t port, std::string method, std::string target, std::string_view body = {}) {
@@ -729,6 +744,149 @@ bool eventually(Condition&& condition, std::chrono::milliseconds limit = 10s) {
         std::this_thread::sleep_for(2ms);
     }
     return condition();
+}
+
+void adaptive_dispatch() {
+    std::atomic<bool> release{false}, missing_ack{false};
+    std::atomic<bool> deny_joint{false}, deny_local{false}, changed_group{false};
+    std::atomic<int> joint{0}, local{0}, active{0};
+    auto endpoint = [&](unsigned rank) {
+        return [&, rank](const HttpRequest& q, HttpResponseWriter& r) {
+            const auto id = std::to_string(rank);
+            DeploymentCallbacks callbacks;
+            callbacks.execution_identity = [] { return "fixture"; };
+            const ClusterWorker worker{changed_group ? "different" : "leased", rank, 4,
+                                       strix::profile::Name::standard, true, true};
+            if (q.path == "/api/status") {
+                Json status = Json::Object{{"worker_instance_id", id}, {"execution_identity", "fixture"},
+                    {"capacity", Json::Object{{"slots_total", 4}, {"kv_bytes_free", 64}}}, {"cluster", cluster_worker_json(worker)},
+                    {"cluster_status", Json::Object{{"ownership", "joint"}, {"epoch", 9}, {"extra", "ignored"}}}};
+                r.send(200, "application/json", status.dump());
+                return;
+            }
+            if (const auto why = dispatch_identity_refusal(q, id, "fixture"); !why.empty()) {
+                send_dispatch_refusal(r, why);
+                return;
+            }
+            r.add_response_header(std::string(kAdmittedWorkerHeader), id);
+            if (missing_ack) {
+                ++joint;
+                r.send(200, "application/json", "{}");
+                return;
+            }
+            callbacks.cluster = ClusterBinding{worker, [&](bool paired, std::string_view peer, const HttpRequest&) {
+                if (peer != std::to_string(1U - rank)) return ClusterLease{};
+                if (paired ? deny_joint.load() : deny_local.load()) return ClusterLease{};
+                ++active;
+                if (paired) ++joint;
+                else ++local;
+                return ClusterLease{std::shared_ptr<void>(&active, [&](void*) { --active; }), paired ? 9U : 10U};
+            }};
+            ClusterLease lease;
+            if (refuse_unavailable_ownership(q, r, callbacks, lease)) return;
+            if (rank == 0) (void)eventually([&] { return release.load(); }, 5s);
+            r.send(200, "application/json", "{}");
+        };
+    };
+    Served a(endpoint(0)), b(endpoint(1));
+    ReplicaProxyConfig config;
+    config.replicas = {{"127.0.0.1", a.port}, {"127.0.0.1", b.port}};
+    config.work = WorkPolicy::priced;
+    config.slot_cap = true;
+    ClusterPolicy policy;
+    policy.execution_identity = "other";
+    policy.curve = {{10, 12}, {7, 11}};
+    policy.prefill_ms_per_ktok = 100;
+    policy.long_prefill_tokens = 4096;
+    policy.rejoin_dwell_ms = 0;
+    config.kv_bytes_per_token = 1;
+    config.cluster = policy;
+    refuses_admission([&] { ReplicaProxy(config).admit_distinct_workers(); }, "calibration", "stale price admitted");
+    config.cluster->execution_identity = "fixture";
+    ReplicaProxy proxy(config);
+    proxy.admit_distinct_workers();
+    changed_group = true;
+    proxy.refresh();
+    require(!proxy.states()[0].healthy && !proxy.states()[1].healthy, "new group silently replaced the admitted one");
+    changed_group = false;
+    proxy.refresh();
+    require(proxy.states()[0].healthy && proxy.states()[1].healthy &&
+            number(proxy.status(), "status_sweep") == 3, "missing group recovery");
+    Served front([&](const HttpRequest& q, HttpResponseWriter& r) {
+        try { proxy.handle(q, r); }
+        catch (const std::bad_alloc&) { r.send(500, "text/plain", "allocation failure"); }
+    });
+    const auto post = [&](std::uint16_t port = 0) {
+        HttpClientRequest q;
+        q.host = "127.0.0.1"; q.port = port ? port : front.port; q.method = "POST"; q.target = "/v1/completions";
+        q.body = R"({"prompt":"abc","max_tokens":32})";
+        for (auto header : {kClusterGroupHeader, kClusterPeerHeader, kClusterOwnershipHeader})
+            q.headers.emplace_back(header, "forged");
+        std::string body;
+        return http_fetch(q, body);
+    };
+    fail_metadata = true;
+    require(post().head.status == 500, "metadata failure was not injected");
+    const auto rollback = proxy.status();
+    for (const auto& row : rollback.find("replicas")->as_array())
+        require(!number(row, "inflight") && !number(row, "prefill_tokens_inflight"), "failed placement leaked capacity");
+    // Only one request fits the KV credit. The next joint grant proves it was returned on both workers.
+    int status = 0;
+    std::thread first([&] {
+        const auto result = post();
+        if (result.head.header("x-strix-cluster-mode") == "lockstep_pair") status = result.head.status;
+    });
+    const bool paired = eventually([&] { return joint.load() == 1; }, 5s);
+    const auto second = post();
+    release = true;
+    first.join();
+    require(paired && status == 200 && second.head.status == 200 &&
+        second.head.header("x-strix-cluster-mode") == "replicated_dp" && second.head.header("x-strix-replica") == "1",
+        "C1 joint to C2 peer dispatch");
+    require(local == 1 && eventually([&] { return active.load() == 0; }), "ownership lease leak");
+    const auto stats = *proxy.status().find("adaptive_cluster");
+    const auto& ack = *stats.find("acknowledged");
+    require(number(ack, "lockstep_pair") == 1 && number(ack, "replicated_dp") == 1 && number(stats, "changes") == 1,
+        "adaptive acknowledgements or transitions");
+    const auto physical = *proxy.status().find("replicas")->as_array().front().find("cluster_status");
+    require(number(physical, "epoch") == 9 && !physical.find("extra"), "unfiltered or missing ownership telemetry");
+    deny_joint = true;
+    const auto fallback = post();
+    require(fallback.head.status == 200 && fallback.head.header("x-strix-cluster-mode") == "local_single" &&
+        joint == 1 && local == 2, "pre-work joint refusal did not fall back once");
+    deny_local = true;
+    require(post().head.status == 503 && joint == 1 && local == 2 &&
+            number(*proxy.status().find("adaptive_cluster"), "ownership_declines") == 3,
+        "pre-work local refusal retried or marked a peer unhealthy");
+    deny_joint = deny_local = false;
+    missing_ack = true;
+    require(post().head.status == 502 && joint == 2 && local == 2, "unverified ownership replayed");
+    require(number(*proxy.status().find("adaptive_cluster")->find("acknowledged"), "lockstep_pair") == 1,
+        "missing ownership ACK counted as success");
+
+    // At width four the pair wins again. All four admissions must price
+    // the same waiting burst even though two staggered jobs would split.
+    missing_ack = false;
+    release = false;
+    config.kv_bytes_per_token = 0;
+    config.cluster->curve = {{10, 12, 14, 16}, {7, 11, 13, 9}};
+    config.cluster->arrival_gather_ms = 250;
+    ReplicaProxy gathered(config);
+    gathered.admit_distinct_workers();
+    Served batch([&](const HttpRequest& q, HttpResponseWriter& r) { gathered.handle(q, r); });
+    std::vector<std::future<HttpClientResult>> replies;
+    for (int i = 0; i < 4; ++i)
+        replies.emplace_back(std::async(std::launch::async, [&] { return post(batch.port); }));
+    const bool whole = eventually([&] { return joint.load() == 6; }, 4s);
+    release = true;
+    for (auto& reply : replies) {
+        const auto result = reply.get();
+        require(result.head.status == 200 && result.head.header("x-strix-cluster-mode") == "lockstep_pair",
+                "burst did not dispatch jointly");
+    }
+    const auto receipt = *gathered.status().find("adaptive_cluster");
+    require(whole && number(receipt, "changes") == 0 &&
+            number(*receipt.find("acknowledged"), "lockstep_pair") == 4, "queued burst changed modes");
 }
 
 // The three policies that have no device qualification yet, switched on together; every sample is taken (no
@@ -1566,7 +1724,7 @@ int main(int argc, char** argv) {
             selected != "legacy-worker" && selected != "auth-error" && selected != "live-estimators" &&
             selected != "slot-cap-queue" && selected != "published-kv" && selected != "incumbent-defaults" &&
             selected != "sse-token-events" && selected != "prefill-comments" && selected != "queue-order" &&
-            selected != "session-fanout" && selected != "preset-kv"))
+            selected != "session-fanout" && selected != "preset-kv" && selected != "adaptive"))
             throw std::invalid_argument("unknown replica proxy test selector");
         if (selected.empty() || selected == "scoped-alias") scoped_alias();
         if (selected.empty() || selected == "scoped-uri") scoped_uri();
@@ -1578,6 +1736,7 @@ int main(int argc, char** argv) {
         if (selected.empty() || selected == "unpinned-replacement") unpinned_affinity_invalidation(AffinityFailure::replacement);
         if (selected.empty() || selected == "unpinned-response") unpinned_affinity_invalidation(AffinityFailure::response);
         if (selected.empty() || selected == "execution-admission") execution_admission();
+        if (selected.empty() || selected == "adaptive") adaptive_dispatch();
         if (selected.empty() || selected == "dispatch-admission") dispatch_admission();
         if (selected.empty() || selected == "legacy-worker") legacy_worker_not_relayed();
         if (selected.empty() || selected == "auth-error") auth_error_relayed();

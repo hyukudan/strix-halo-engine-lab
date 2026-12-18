@@ -925,7 +925,7 @@ void bench() {
             std::printf("%s screened-head-cuda pass1 schedule lanes=%u: %u group(s) x %u lanes, tile rows %u, blocks %u "
                         "(resident %u, cap %u); upper/Lstar vs R=1: %u/%u lane(s) differ\n",
                         upper_diff == 0U && lkey_diff == 0U ? "PASS" : "FAIL", lanes, groups, lane_launch.pass1_lanes,
-                        plan::pass1_tile_rows(lane_launch.pass1_lanes),
+                        plan::pass1_tile_rows(lane_launch.pass1_lanes, hs::detail::pass1_tile_limit),
                         plan::pass1_blocks(lane_launch.grids.pass1, lane_launch.pass1_resident, groups),
                         lane_launch.pass1_resident, lane_launch.grids.pass1, upper_diff, lkey_diff);
             auto* dpicks2 = device_alloc<ha::Pick2>(lanes);

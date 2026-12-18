@@ -30,7 +30,7 @@ struct HipPleDeviceGatherStats {
 };
 
 // Device PLE lookup of one execution owner (captured path): the n-gram hash and the row gather run in
-// kernels over a resident BF16, Q8_0 or Q5_1 table, through a direct-mapped hot row cache
+// kernels over a resident BF16, Q8_0, Q5_1 or IQ4_NL table, through a direct-mapped hot row cache
 // (strix/ple_device_gather.hpp), reading the token, the position and the n-gram history from device memory.
 //
 // Layer-0 overlap: fork() records an event on the main stream at step entry, lets an auxiliary stream wait
@@ -126,7 +126,7 @@ struct HipPleLauncherConfig {
     static constexpr std::uint64_t owned_event_upload_maximum_bytes =
         PleHistoryHashContract::maximum_heads * 512;
     bool enable_owned_event_upload = false;
-    // Captured path uses a resident BF16 or Q8_0 table (ple_resident_row_bytes) and stable
+    // Captured path uses a resident BF16, Q8_0, Q5_1 or IQ4_NL table (ple_resident_row_bytes) and stable
     // device n-gram IO.
     // File-backed lookup and event-upload paths remain eager only.
     bool enable_resident_graph = false;
@@ -205,18 +205,26 @@ public:
     // Stage a successor before its predecessor launches; an occupied stage is
     // retained until its slot is selected. Never used for reclaim windows.
     bool stage_serve(std::span<const ExecutionDispatchContext> rows, bool current);
-    void launch(std::span<const ExecutionDispatchContext> rows);
+    // tokens (verify windows only): the rows' input tokens when the row contexts carry placeholders, i.e. a
+    // resident window whose drafts were produced on the device (one token per row). Empty: the contexts' own.
+    void launch(std::span<const ExecutionDispatchContext> rows, std::span<const std::uint32_t> tokens = {});
+    // Retained verification: stage the live history and lookup before
+    // recording or replay. Every execution retires before the next stage.
+    void stage_verify(std::span<const ExecutionDispatchContext>, std::span<const std::uint32_t>);
+    void enqueue_staged_verify() const;
     // Enqueues on `stream` (a hipStream_t); the host history is written immediately.
     void commit(std::uint32_t n_keep, void* stream);
     [[nodiscard]] std::uint32_t last_rows() const noexcept;
 private:
+    void launch_impl(std::span<const ExecutionDispatchContext>, std::span<const std::uint32_t>, bool stage_only);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
 
 namespace testing {
-// Device PLE hash + gather of one input row against a resident table of GGML type 30 (BF16), 8 (Q8_0) or
-// 7 (Q5_1): the kernels the captured PLE step records. token, position, previous (ngram - 1 ids), gathered
+// Device PLE hash + gather of one input row against a resident table of GGML type 30 (BF16), 8 (Q8_0),
+// 7 (Q5_1) or 20 (IQ4_NL). These kernels are recorded by the captured PLE step. token, position, previous
+// (ngram - 1 ids), gathered
 // (head_count x head_dim BF16) and status are device addresses. A null cache runs the incumbent captured
 // gather; otherwise the gather probes and then fills the given hot row cache arrays
 // (ple_device::hot_cache_layout: tags[slots] zeroed by the caller, rows[slots * head_dim], row_ids[32],

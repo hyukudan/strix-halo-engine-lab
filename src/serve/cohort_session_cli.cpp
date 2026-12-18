@@ -5,6 +5,7 @@
 #include "strix/session/checkpoint_io.hpp"
 #include "strix/session/state_image.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -89,6 +90,7 @@ std::vector<std::uint32_t> run_session_job(CohortSession& session, GenerationQue
 }
 
 std::string history_layout(const std::string& id) { return "cohort-cli-history/v1|" + id; }
+constexpr char kHistory[] = "history";
 
 } // namespace
 
@@ -132,8 +134,12 @@ CohortCliResult run_cohort_cli(CohortSession& session, GenerationQueue& queue, c
     if (home == nullptr || !turn) throw std::runtime_error("session cli: this server keeps no named sessions");
     CohortCliResult result;
     if (!o.load.empty()) {
-        result.history = ids_of(lane_state_file::read(o.load + "/history", history_layout(o.id)));
-        if (!home->load_turn(*turn, o.load)) throw std::runtime_error("session cli: the saved session does not fit the home");
+        // The history is an attachment of the saved turn: one generation with its tokens and lane state.
+        std::vector<CohortTurnAttachment> saved;
+        if (!home->load_turn(*turn, o.load, &saved)) throw std::runtime_error("session cli: the saved session does not fit the home");
+        const auto history = std::find_if(saved.begin(), saved.end(), [](const auto& a) { return a.name == kHistory; });
+        if (history == saved.end()) throw std::runtime_error("session cli: the saved session has no history");
+        result.history = ids_of(lane_state_file::decode(history->bytes, history_layout(o.id)));
     } else {
         if (o.prompt.empty()) throw std::runtime_error("session cli: a prompt or a saved session is needed");
         result.history = read_token_file(o.prompt);
@@ -141,8 +147,9 @@ CohortCliResult run_cohort_cli(CohortSession& session, GenerationQueue& queue, c
         result.history.insert(result.history.end(), ids.begin(), ids.end());
     }
     if (!o.save.empty()) {
-        if (!home->save_turn(*turn, o.save)) throw std::runtime_error("session cli: no kept turn to save");
-        lane_state_file::write(o.save + "/history", history_layout(o.id), as_bytes_of(result.history));
+        const CohortTurnAttachment history{kHistory, lane_state_file::encode(history_layout(o.id), as_bytes_of(result.history))};
+        if (!home->save_turn(*turn, o.save, std::span(&history, 1U)))
+            throw std::runtime_error("session cli: no kept turn to save");
     }
     std::vector<std::uint32_t> suffix;
     if (!o.suffix.empty()) {

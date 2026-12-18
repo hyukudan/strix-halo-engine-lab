@@ -1,8 +1,13 @@
 #pragma once
 
+#include "strix/ds41_prefill_budget.hpp"
+#include "strix/env_flags.hpp"
+#include "strix/serve/deployment.hpp"
 #include "strix/serve/prompt_service.hpp"
 #include "strix/serve/short_first.hpp"
+#include "strix/session/cache_identity.hpp"
 #include "strix/session/prefill_session.hpp"
+#include "strix/spec/verify/pair_round.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -49,6 +54,9 @@ struct Options {
     // (serve::AdmitFirst; STRIX_SERVE_ADMIT_FIRST=auto|0|1, _MIN_LIVE, _GAP_MS). Same prefill path, pieces and units
     // either way, so the same tokens.
     serve::AdmitFirst admit_first;
+    // interleave: persistent decode deadline (serve::DecodeDeadline; STRIX_SERVE_DUE_FIRST_MS, default 0 = off). An
+    // overdue decode step runs before the next prefill start or admit-first hold. Same pieces and units, same tokens.
+    serve::DecodeDeadline due_first;
     double tdev_a = 0.17, tdev_b = 0.00169;  // T_dev(P) = a + b P seconds (measured on the two-node pair)
     std::uint32_t unit_rows = 256;           // interleave: rows of one unit while requests decode
     // interleave: prompts shorter than this run their whole prefill at once (no task). On the pair T_dev(64) ~ 0.28 s:
@@ -137,43 +145,71 @@ inline Options options_from(bool device_prefill, Env env) {
 }
 
 inline Options options_from_env(bool device_prefill) {
-    return options_from(device_prefill, [](const char* k) -> std::string {
+    auto o = options_from(device_prefill, [](const char* k) -> std::string {
         const char* v = std::getenv(k);
         return v ? std::string(v) : std::string();
     });
+    // STRIX_SERVE_DUE_FIRST_MS (milliseconds, 0..60000; default 0 = off): serve::DecodeDeadline::due_ms, interleave only
+    o.due_first.due_ms = ::strix::envcfg::number<double>("STRIX_SERVE_DUE_FIRST_MS", 0.0, 0.0, 60000.0);
+    return o;
 }
 
 // --prefill-rows auto (serve): the device prefill's piece size. Each piece re-reads every routed expert and replays the
 // decoder cone, so fewer, larger pieces are faster (pieces are bitwise-exact for any size).
-// prefill_piece_bytes: the device prefill's row scratch for pieces of `rows` rows at `context` positions (DevicePrefill's
-// T-sized buffers, deepseek41 shapes, row split: 272 KiB per row + the context's candidate bits per row + 1.2 GiB of
-// row-independent buffers, rounded up; measured 6.37 GiB at 16384 rows and 11.69 GiB at 32768 rows, context 49152, while
-// the two residual streams held every row (80 KiB per row more; they hold one rank's rows since).
-[[nodiscard]] constexpr std::uint64_t prefill_piece_bytes(std::uint32_t rows, std::uint32_t context) noexcept {
-    return (std::uint64_t{rows} + 32U) * ((std::uint64_t{272} << 10U) + (std::uint64_t{context} + 8U) / 8U) + (std::uint64_t{1229} << 20U);
+// prefill_piece_bytes: the device prefill's scratch for a capacity of `rows` rows per run at a conversation context of
+// `context` positions, itemised by ds41::prefill_budget::piece_budget (the statements DevicePrefill allocates from):
+// the row buffers (272 KiB per row with the pair's row split, measured; 352 KiB per row without it, world 1), the
+// candidate bit rows (rows x context), the KV / index caches and the lanes' score and key rows (context alone) and
+// 1.2 GiB that follow neither. The context is the longest conversation, not a prompt length: at 1,048,576 positions the
+// context-scaled part is 1.25 GiB whatever the piece. row_split: the pair's default (true); world 1 passes false.
+[[nodiscard]] constexpr ds41::prefill_budget::PieceBudget prefill_piece_budget(std::uint32_t rows, std::uint32_t context,
+                                                                               bool row_split = true) noexcept {
+    return ds41::prefill_budget::piece_budget({.capacity_rows = rows, .context = context, .row_split = row_split});
+}
+[[nodiscard]] constexpr std::uint64_t prefill_piece_bytes(std::uint32_t rows, std::uint32_t context, bool row_split = true) noexcept {
+    return prefill_piece_budget(rows, context, row_split).total();
 }
 struct AutoPrefillRoom {
     std::uint64_t device_free = 0, mem_available = 0;  // after the batch forward's weights (mem_available 0: unknown)
     std::uint64_t own_weights = 0;                     // DevicePrefill::owned_weight_bytes
     std::uint64_t drafter = 0;                         // a drafter still to load on this rank (its peak: device + host copy); the serve loads it first
     std::uint64_t margin = std::uint64_t{3} << 30U;
-    // candidates above 16384 rows (none in kAutoPrefillRows today): only where prefill_piece_bytes was measured (context
-    // <= 65536, the default attention window rows, no large slabs); elsewhere other row buffers can exceed the estimate
+    // capacities above 16384 rows (the whole-prompt band; none in kAutoPrefillRows): only with the prefill forms
+    // prefill_piece_bytes itemises (auto_wide_pieces); the context is inside the budget, not a condition of it
     bool wide_pieces = false;
+    std::uint64_t whole_row_savings = 0;  // split-row storage saved on this whole-prompt candidate only
+    bool row_split = true;                // the prefill's rows split between two ranks; false: world 1 (every row here)
+    std::uint64_t hybrid_scratch = 0;  // private routed workspace and lazy slot arena
 };
 // 32768-row pieces are no longer a candidate: with the deferred decoder cone of non-final pieces they measured slower
 // than 16384 (exact pair server TTFT 8.01 / 28.30 / 39.94 s vs 7.94 / 27.44 / 38.98 s at 8,399 / 32,499 / 44,699 tokens)
 inline constexpr std::uint32_t kAutoPrefillRows[] = {16384U, 8192U, 4096U};
 inline constexpr std::uint32_t kAutoPrefillFallback = 2048U;
-// AutoPrefillRoom::wide_pieces for a serve configuration: the context and prefill switches prefill_piece_bytes was
-// measured with (context <= 65536, the default attention window rows, no large slabs, and none of the opt-in prefill
-// forms that keep their own buffers outside the estimate: FP16 dense, BF16 attention, a prefill expert-TP override that
-// loads its own expert copies). env(name): the value or "".
+// AutoPrefillRoom::wide_pieces for a serve configuration: the prefill forms whose buffers prefill_piece_bytes states
+// (the default attention window rows, no large slabs, and none of the opt-in prefill forms that keep their own buffers
+// outside it: FP16 dense, BF16 attention, a prefill expert-TP override that loads its own expert copies). The
+// conversation context is not a condition: its buffers are itemised in the budget, and auto_prefill_rows decides a
+// capacity against the memory left, at 64K as at 1M positions. env(name): the value or "".
 template <class Env>
-[[nodiscard]] bool auto_wide_pieces(std::uint32_t context, Env env) {
-    return context <= 65536U && env("STRIX_DS41_PREFILL_WINDOW").empty() && env("STRIX_DS41_PREFILL_SLABS") != "1" &&
+[[nodiscard]] bool auto_wide_pieces(Env env) {
+    return env("STRIX_DS41_PREFILL_WINDOW").empty() && env("STRIX_DS41_PREFILL_SLABS") != "1" &&
            env("STRIX_DS41_PREFILL_FP16_DENSE") != "1" && env("STRIX_DS41_PREFILL_BF16_ATTN") != "1" && env("STRIX_DS41_PREFILL_EXPERT_TP").empty();
 }
+[[nodiscard]] constexpr std::uint64_t prefill_scratch_room(const AutoPrefillRoom& r) noexcept {
+    std::uint64_t room = r.mem_available != 0U ? std::min(r.device_free, r.mem_available) : r.device_free;
+    for (const auto hold : {r.own_weights, r.drafter, r.margin, r.hybrid_scratch}) {
+        if (hold >= room) return 0U;
+        room -= hold;
+    }
+    return room;
+}
+
+[[nodiscard]] constexpr bool fixed_group_fits(const AutoPrefillRoom& r, std::uint64_t group_bytes,
+                                              std::uint32_t rows, std::uint32_t context) noexcept {
+    const auto room = prefill_scratch_room(r);
+    return group_bytes <= room && prefill_piece_bytes(rows, context, r.row_split) <= room - group_bytes;
+}
+
 // The largest candidate (at most the context) whose scratch fits in min(device free, MemAvailable) less the prefill's
 // own weights, the drafter's peak and the margin; else min(2048, the context) (at least 32 rows, a multiple of 8) when that
 // fits too; else 0: no piece size fits (the serve refuses before READY instead of overcommitting into the margin).
@@ -182,16 +218,15 @@ template <class Env>
 // 1,290 tok/s in two exact pieces; the tier rows now run D1 alone above 8,192); it comes first when it is wider than the default pieces and fits under the same rule (wide_pieces).
 // The capacity it returns is not the default piece size: auto_piece_rows keeps the measured pieces for other requests.
 [[nodiscard]] inline std::uint32_t auto_prefill_rows(std::uint32_t context, const AutoPrefillRoom& r, std::uint32_t whole_rows = 0U) noexcept {
-    std::uint64_t room = r.mem_available != 0U ? std::min(r.device_free, r.mem_available) : r.device_free;
-    const std::uint64_t reserve = r.own_weights + r.drafter + r.margin;
-    room = room > reserve ? room - reserve : 0U;
-    if (const std::uint32_t whole = whole_rows / 8U * 8U; whole > kAutoPrefillRows[0] && whole <= context && r.wide_pieces &&
-                                                           prefill_piece_bytes(whole, context) <= room)
-        return whole;
+    const auto room = prefill_scratch_room(r);
+    if (const std::uint32_t whole = whole_rows / 8U * 8U; whole > kAutoPrefillRows[0] && whole <= context && r.wide_pieces) {
+        const auto bytes = prefill_piece_bytes(whole, context, r.row_split);
+        if (r.whole_row_savings < bytes && bytes - r.whole_row_savings <= room) return whole;
+    }
     for (const auto rows : kAutoPrefillRows)
-        if (rows <= context && (rows <= 16384U || r.wide_pieces) && prefill_piece_bytes(rows, context) <= room) return rows;
+        if (rows <= context && (rows <= 16384U || r.wide_pieces) && prefill_piece_bytes(rows, context, r.row_split) <= room) return rows;
     const std::uint32_t fallback = std::max<std::uint32_t>(32U, std::min(kAutoPrefillFallback, context / 8U * 8U));
-    return prefill_piece_bytes(fallback, context) <= room ? fallback : 0U;
+    return prefill_piece_bytes(fallback, context, r.row_split) <= room ? fallback : 0U;
 }
 // --prefill-rows auto: the default plan's piece size under an auto capacity (the measured pieces, at most 16,384 rows).
 [[nodiscard]] constexpr std::uint32_t auto_piece_rows(std::uint32_t capacity_rows) noexcept {
@@ -215,6 +250,11 @@ template <class Predict>
     if (o.idle_whole && !o.legacy_units && o.service_ms > 0.0 && !decoding && !others_waiting) return 0U;
     return o.target_ms() > 0.0 ? std::max(1U, predict(o.target_ms())) : o.unit_budget;
 }
+// A solitary prompt's first tick. A positive prediction stands for any bounded-unit
+// budget. Both the row limit and the unit budget must permit a whole run.
+[[nodiscard]] inline bool whole_idle_tick(const Options& o, std::size_t rows) {
+    return row_budget(o, true) >= rows && tick_budget(o, false, false, [](double) { return 1U; }) == 0U;
+}
 template <class Predict>
 [[nodiscard]] std::uint32_t unit_budget(const Options& o, Predict predict) {
     return o.target_ms() > 0.0 ? std::max(1U, predict(o.target_ms())) : o.unit_budget;
@@ -235,6 +275,50 @@ template <class Predict>
     std::string t = namespace_text + "dspark=";
     if (dspark_bytes == 0U) return t + "-;";
     return t + std::to_string(dspark_bytes) + ":ranks=" + std::to_string(dspark_ranks) + ":window=" + dspark_window + ":vocab=" + dspark_vocab + ";";
+}
+
+// Two drafting ranks split the head. Cohort pairs also split routed experts and need lane speculation.
+// The hello, worker identity and capabilities advertise the effective decision.
+struct DsparkCoop {
+    bool requested = false;          // the switch: on unless STRIX_DS41_DSPARK_COOP=0
+    bool explicit_request = false;   // the environment names a value other than 0
+    bool effective = false;
+    const char* reason = "";         // why it is not effective (empty when it is)
+    [[nodiscard]] constexpr bool declined() const noexcept { return explicit_request && !effective; }
+};
+[[nodiscard]] constexpr DsparkCoop resolve_dspark_coop(const char* raw, bool cohort_route, bool drafter, std::uint32_t drafter_ranks,
+                                                       bool cohort_lane_pair = false) noexcept {
+    DsparkCoop out;
+    out.requested = raw == nullptr || !(raw[0] == '0' && raw[1] == '\0');
+    out.explicit_request = raw != nullptr && raw[0] != '\0' && out.requested;
+    if (!out.requested) out.reason = "STRIX_DS41_DSPARK_COOP=0";
+    else if (!drafter) out.reason = "no drafter is loaded";
+    else if (cohort_route && !cohort_lane_pair) out.reason = "cooperative cohort drafts need pair lane speculation";
+    else if (drafter_ranks != 2U) out.reason = "cooperative drafts need a drafter on both ranks (--dspark-ranks 2)";
+    else out.effective = true;
+    return out;
+}
+
+// The drafter contexts (DeviceDrafter sequences and their kept-row staging, about 50 MiB each) a rank allocates. The
+// native route keeps one per slot on every drafting rank: a cooperative draft and the commits of the peer's slots
+// address any slot there. Cooperative cohorts also keep every slot. Other cohorts draft a slot only on its owner rank (spec::pair_round::slot_drafter_rank),
+// so a rank holds the contexts of the slots it owns, addressed by spec::pair_round::owned_slot_index; without lane
+// speculation that route loads no drafter at all.
+[[nodiscard]] constexpr std::uint32_t dspark_context_slots(bool cohort_route, bool cohort_lane_spec, bool drafter, std::uint32_t slots,
+                                                         std::uint32_t drafter_ranks, std::uint32_t rank, bool cooperative = false) noexcept {
+    if (!drafter) return 0U;
+    if (cohort_route && cohort_lane_spec && cooperative && drafter_ranks == 2U) return slots;
+    if (!cohort_route) return rank == 0U || drafter_ranks == 2U ? slots : 0U;
+    return cohort_lane_spec ? ::strix::spec::pair_round::owned_slot_count(slots, drafter_ranks, rank) : 0U;
+}
+
+// The standard identity exposes the tier to the cluster policy. Hash the entire
+// producer and resolved route, including the draft and vocabulary identities.
+[[nodiscard]] inline std::string worker_identity(const ::strix::session::CacheIdentity& assets,
+                                                 profile::Name tier, std::string_view route) {
+    return ::strix::serve::worker_execution_identity(
+        "deepseek41", model_content_identity_hex(assets.model), profile::ProfileContract{tier, tier}.requested_word(),
+        "route=" + model_content_identity_hex(assets.state_key(route)));
 }
 
 [[nodiscard]] inline const char* mode_name(Mode m) {

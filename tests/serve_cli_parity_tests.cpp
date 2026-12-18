@@ -221,6 +221,33 @@ void helper_tests() {
 void drafter() {
     namespace pd = strix::profile::drafter;
     using strix::profile::Name;
+    for (const Name tier : {Name::standard, Name::fast, Name::quality, Name::turbo})
+        for (const bool burst : {true, false}) {
+            const auto settings = [tier, burst](const strix::profile::Lookup& env) {
+                const auto v = pd::mtp_feedback(tier, false, burst, env);
+                return sp::Config{{std::string(pd::kMtpFeedbackEnv), v.requested ? "1" : "0"},
+                                  {"eligible", v.eligible ? "1" : "0"}};
+            };
+            const auto cli = settings([](const char* key) { return pd::kMtpFeedbackEnv == key ? "1" : nullptr; });
+            const auto server = settings([&cli](const char* key) { return cli.at(key).c_str(); });
+            gate("drafter", cli, server, {});
+            check(cli.at("eligible") == (burst && (tier == Name::fast || tier == Name::turbo) ? "1" : "0"),
+                  "native feedback stays within the burst policy");
+        }
+    for (const Name tier : {Name::standard, Name::fast, Name::quality, Name::turbo})
+        for (const auto key : {pd::kTapRingEnv, pd::kTapBatchEnv, pd::kTapTailEnv, pd::kSurvivalFeedbackEnv}) {
+            const auto settings = [tier](const strix::profile::Lookup& env) {
+                const auto schedule = pd::post_mix_schedule(tier, false, env);
+                return sp::Config{{std::string(pd::kTapRingEnv), schedule.use_ring() ? "1" : "0"},
+                                  {std::string(pd::kTapBatchEnv), schedule.use_batch() ? "1" : "0"},
+                                  {std::string(pd::kTapTailEnv), schedule.use_tail() ? "1" : "0"},
+                                  {std::string(pd::kSurvivalFeedbackEnv), schedule.use_feedback() ? "1" : "0"}};
+            };
+            const auto cli = settings([key](const char* name) { return name == key ? "1" : nullptr; });
+            const auto server = settings([&cli](const char* name) { return cli.at(name).c_str(); });
+            gate("drafter", cli, server, {});
+            check(cli.at(std::string(key)) == "1", "post-mix switch survives the server export");
+        }
     for (const bool hip : {true, false})
     for (const char* value : {static_cast<const char*>(nullptr), "0", "1"})
         for (const Name tier : {Name::standard, Name::fast, Name::quality, Name::turbo}) {
@@ -543,6 +570,7 @@ void glm() {
         {"STRIX_GLM_HC_NORM", "1", "0"},
         {"STRIX_GLM_HC_SITE", "1", "0"},
         {"STRIX_GLM_STEP_FLAG", "1", "0"},
+        {"STRIX_GLM_PF_MTP_TRIM", "1", "0"},
     };
     const std::vector<std::string> exact_args{"--world", "2", "--profile", "exact"};
     record_switches("GLM exact pair", exact_pair, [&](const char* key, const rd::EnvGet& env) {
@@ -773,6 +801,25 @@ void glm() {
                                                      rd::kMeasuredPrefillLayouts[0], long_scope);
     check(!continuation.pair_ready && !rd::select_prefill_wmma(c1_turbo, c1_turbo_config, none, continuation),
           "GLM served scope does not make a continuation eligible for whole-prompt prefill");
+    // The pair vote probes 8K at the admitted chunk before the HTTP request is
+    // known. A smaller arena must not disable later long or wider benchmark runs.
+    for (const char* profile : {"fast", "turbo"}) {
+        const auto shape_request = rd::scan(rd::serve_request_args({"--world","2","--profile",profile,"--allow-pending"},true));
+        const auto config = rd::resolve(shape_request,none,complete);
+        for (const auto chunk : {512U,4096U,8192U}) {
+            const auto probe = rd::serve_prefill_work(true,true,rd::kPrefillProbePrompt,65536,chunk,64,true);
+            const bool ready = rd::select_prefill_wmma(shape_request,config,none,probe);
+            for (const auto length : {16384U,32768U}) for (const auto lanes : {1U,2U,8U}) {
+                const auto served = rd::serve_prefill_work(ready,true,length,65536,chunk,64,true,
+                                                            rd::kMeasuredPrefillLayouts[0],{},lanes);
+                const rd::PrefillWork rank{ready,length,65536,chunk,lanes,64,true};
+                check(rd::select_prefill_wmma(shape_request,config,none,served) &&
+                          rd::select_prefill_wmma(shape_request,config,none,rank) &&
+                          rd::resolve_product(shape_request,none,false,served)->find("pf_wmma")->status == p::Status::unqualified,
+                      "GLM CLI and HTTP admit the same unqualified benchmark shape after the startup vote");
+            }
+        }
+    }
     // Scratch storage (full arena vs routed) is spelled in the execution key: the band row binds either (the gate and
     // the FAST timing ran on the full arena), the TURBO literal key names routed scratch only.
     verify_profile("fast", {true, 8192, 8448, 8192, 1, 64, false}, none, true);
@@ -1361,7 +1408,7 @@ void ds41() {
         }
     }
     // The served piece plan: a fresh prompt in the tier's band runs as one piece when the prefill holds it; everything
-    // else keeps the default pieces (cache capture, a disk tier, image rows, a continuation, EXACT).
+    // else keeps the default pieces unless a complete D1 prefix plan can be pinned.
     {
         const auto band = [&](const char* profile) {
             return pd::whole_prompt_band(*pd::resolve(pd::App::serve, {model, "--rank", "0", "--transport", "usb4auto",
@@ -1382,10 +1429,35 @@ void ds41() {
               pd::served_piece_rows(16384U, 32768U, 32768U, fast, 0U, false, true, false) == 16384U &&
               pd::served_piece_rows(16384U, 32768U, 32768U, fast, 0U, true, false, false) == 16384U &&
               pd::served_piece_rows(16384U, 32768U, 32768U, fast, 512U, false, false, false) == 16384U,
-              "ds41: capture, a disk tier, image rows and a continuation keep the pieces");
+              "ds41: unpinned capture, disk, image and continuation keep the pieces");
         check(pd::served_piece_rows(16384U, 32768U, 40000U, fast, 0U, false, false, false) == 16384U &&
               pd::served_piece_rows(16384U, 32768U, 8192U, fast, 0U, false, false, false) == 16384U,
               "ds41: outside the band, and inside one piece already, nothing changes");
+        for (const auto tier : {fast, turbo}) {
+            for (const auto resume : {0U, 4096U, 28672U}) {
+                const auto pinned = pd::served_d1_prefix(tier, 30975U, 32768U, 256U, true, 0U, false);
+                const auto rows = pd::served_piece_rows(16384U, 32768U, 30975U, tier, resume, false, true, true, pinned);
+                const auto plan = ds::select_prefix_prefill_plan(resume, resume, 30975U, 256U, rows, 9U, true, true, false, 0U, 8200U);
+                const auto bypass = ds::select_prefix_prefill_plan(resume, resume, 30975U, 256U, rows, 9U, false, true, false, 0U, 8200U);
+                const ds::PrefillPrefix prefix{256U, resume};
+                check(bypass.ends == std::vector<std::uint32_t>{30975U} && bypass.points.empty(),
+                      "ds41: host pressure can decline capture without cutting a D1 suffix at an absolute block boundary");
+                check(pinned && plan.ends == std::vector<std::uint32_t>{30975U} && !plan.points.empty() &&
+                      plan.points.back() == 30720U && prefix.aligned(30975U, 32768U, 8U, plan.points),
+                      "ds41: cold, disk and short-tail D1 use one aligned run and keep interior checkpoints");
+                check((resume >= 8192U || plan.points.front() == 8192U) &&
+                      pd::served_full_prompt(resume, plan.ends.back(), 30975U, false, true, pinned) &&
+                      !pd::served_route_decline(resume, plan.ends.back(), 30975U, tier, false, true, false, pinned),
+                      "ds41: stable prefix rounds down and the whole length controls admission after a hit");
+            }
+        }
+        check(!pd::served_d1_prefix(exact, 30975U, 32768U, 256U, true, 0U, false) &&
+              !pd::served_d1_prefix(fast, 30975U, 30975U, 256U, true, 0U, false) &&
+              !pd::served_d1_prefix(fast, 30975U, 16384U, 256U, true, 0U, false) &&
+              !pd::served_d1_prefix(fast, 30975U, 32768U, 256U, true, 0U, true) &&
+              !pd::served_d1_prefix(fast, 30975U, 32768U, 256U, true, 512U, false) &&
+              !pd::served_d1_prefix(fast, 30975U, 32768U, 256U, false, 0U, false),
+              "ds41: EXACT, capacity, parked sessions and forced cuts exclude D1 cache admission");
         // the served 32K prompt (30,975 tokens): the piece rows round up to 8 and the default plan is ONE piece to the end
         const auto rows = pd::served_piece_rows(16384U, 32768U, 30975U, fast, 0U, false, false, false);
         const auto plan = ds::select_prefix_prefill_plan(0U, 0U, 30975U, 1024U, rows, 9U, false, false, false, 0U, 0U);

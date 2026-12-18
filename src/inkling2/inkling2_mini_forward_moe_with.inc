@@ -131,6 +131,15 @@
                                 "model.llm.layers." + std::to_string(layer) + ".mlp.experts.");
             workspace.calibration = &*calibration;
         }
+#if defined(__HIPCC__)
+        const bool slot_step = cooperative_slots_ && !prefill_phase && cooperative_slots_->admits_rows(rows);
+        if (slot_step && (alternate || iu4 || block_scaled_decode || format != mini_expert_format(layer) ||
+            format == weight::microscaled::MatrixFormat::affine4 || weights_.sp3_experts() ||
+            weights_.narrow_experts() || weights_.affine_experts() || program.fp16() ||
+            (route_.packed_moe && !expert_batch_decode) || gate_route_tap_ || process_route_tap_ ||
+            (integer_ && integer_->moe_active(integer_kind_))))
+            throw std::invalid_argument("cooperative slots require the native grouped BF16 bank and router");
+#endif
         if (route_.packed_moe && !expert_batch_decode) {
             const auto prune = mini_route_prune_for_visit(route_prune_, chunk_kind_, visit.logical_layer);
             const auto packed = [&](const auto& packed_tail) {
@@ -173,7 +182,7 @@
                                              route_ksplit_ ? moe_core::RouteProjection::cta_per_expert
                                                  : moe_core::RouteProjection::wave_per_expert};
         // Deferred: the resident route hook launches it (with the sparse plan as its epilogue when admitted).
-        const bool defer_route = MiniGroupedRoute::enabled() && !gate_route_tap_ && (!weights_.sp3_experts() || sp3_short) &&
+        const bool defer_route = !slot_step && MiniGroupedRoute::enabled() && !gate_route_tap_ && (!weights_.sp3_experts() || sp3_short) &&
             format != weight::microscaled::MatrixFormat::affine4 && grouped_route.admits();
         const auto fused_route = defer_route ? std::optional<hipError_t>{hipSuccess}
                                              : grouped_route.enqueue(stream_);
@@ -182,6 +191,14 @@
         } else {
             const std::array projection{Projection{router.data(), kExperts, logits.data()}};
             dense(input.data(), kHiddenWidth, rows, projection);
+        }
+        if (slot_step) {
+            const MiniGroupedSelect select{layer, nullptr, fused_route.has_value(), nullptr};
+            check(select(logits, bias, buffers, rows, stream_));
+            if (cooperative_slots_->dispatch(layer, rows, input.data(), buffers.ids.data(), buffers.weights.data(),
+                                              buffers.status.data(), planned.failure, output.data(), stream_)) {
+                return;
+            }
         }
         if (expert_batch_decode && register_scales_) workspace.register_scales = register_scales_->view(image_layer);
         if (weights_.sp3_experts())

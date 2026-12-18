@@ -1,5 +1,5 @@
 #include "serve_runner.hpp"
-#include "minimax/engine/mm_common.hpp"
+#include "minimax/engine/mm_dimensions.hpp"
 #include "strix/serve/resident_plan.hpp"
 #include "strix/session/state_image.hpp"
 #include <fstream>
@@ -34,12 +34,14 @@ void Runner::sample_outputs(std::size_t rows, std::uint32_t mask, std::span<cons
 void Runner::sample_cohort_outputs(std::size_t rows, const sv::SamplingRowMask& mask,
                                   std::span<const sv::PairSamplingRow> choices, std::span<std::uint32_t> out) {
     const std::size_t width = eng.vocab_range().second;
-    const auto local = eng.last_logits(rows);
     constexpr std::size_t follower_width = mm::detail::kVocab - mm::detail::kVocabPad;
-    sv::sample_pair_rows(mask, eng.rank() == 0, follower_width, sampling_vocab, choices, out,
-        [&](std::size_t row) { return std::span(local).subspan(row * width, width); },
-        [&](std::span<const float> send, std::span<float> receive) {
-            eng.exchange_bytes(send.data(), receive.data(), send.size_bytes());
+    sv::sample_pair_topk_or_full_rows(mask, rows, width, eng.rank() == 0, follower_width, sampling_vocab, choices, out,
+        [&](std::span<const std::size_t> row_indices, std::span<const std::uint32_t> top_ks) {
+            return eng.last_logits_topk(row_indices, top_ks, sampling_vocab);
+        },
+        [&](std::size_t first, std::size_t count) { return eng.last_logits_range(first, count); },
+        [&](const void* send, void* receive, std::size_t bytes) {
+            eng.exchange_bytes(send, receive, bytes);
         });
 }
 

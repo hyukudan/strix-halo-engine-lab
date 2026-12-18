@@ -6,6 +6,7 @@
 #include "strix/hip_ggml_weight_formats.hpp"
 #include "strix/hip_embedding_launcher.hpp"
 #include "strix/hip_launch_context.hpp"
+#include "dist/lockstep_position_hip.hpp"
 #include "strix/spec/mtp/hip_mtp_stage_gate.hpp"
 
 #include "strix/dispatch_resources.hpp"
@@ -278,6 +279,18 @@ __global__ void device_token_embedding_kernel(
     for (std::uint64_t feature = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          feature < row_width; feature += static_cast<std::uint64_t>(gridDim.x) * blockDim.x)
         store_output(&output[feature], load_weight<Kind>(weights, row_width, id, static_cast<std::uint32_t>(feature)));
+}
+
+template <typename Output, EmbeddingWeightKind Kind>
+__global__ void device_token_embedding_rows_kernel(
+    const void* weights, std::uint32_t row_width, std::uint32_t vocabulary_size,
+    const std::uint32_t* tokens, Output* output, std::uint64_t pitch) {
+    const std::uint32_t raw_id = tokens[blockIdx.y];
+    const auto id = raw_id < vocabulary_size ? raw_id : 0U;
+    Output* const row = output + static_cast<std::size_t>(blockIdx.y) * pitch;
+    for (std::uint64_t feature = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         feature < row_width; feature += static_cast<std::uint64_t>(gridDim.x) * blockDim.x)
+        store_output(&row[feature], load_weight<Kind>(weights, row_width, id, static_cast<std::uint32_t>(feature)));
 }
 
 // Multi-session draft batch: row blockIdx.y loads its token's row as the one-token kernels do (a device token
@@ -718,6 +731,18 @@ void launch_embedding(
         return;
     }
 
+    if (const auto* retained = dist::lockstep::WindowFrontier::get()) {
+        const auto* scope = current_hip_launch_context();
+        if (!scope || context.position < scope->mtp_window_begin ||
+            context.position - scope->mtp_window_begin >= scope->mtp_window_rows || embed_rows_override)
+            throw std::invalid_argument("invalid retained embedding row");
+        const auto row = context.position - scope->mtp_window_begin;
+        const HipEmbeddingTable table{reinterpret_cast<const void*>(runtime_tensor.address),
+            manifest_tensor.ggml_type, config.hidden_size, static_cast<std::uint32_t>(manifest_tensor.dimensions[1])};
+        launch_hip_embedding_device_row(table, config.output, retained->tokens + row,
+            reinterpret_cast<void*>(output.address), scope->stream);
+        return;
+    }
     if (const auto* scope = current_hip_launch_context(); scope && scope->mtp_device_drafts &&
         context.position > scope->mtp_window_begin) {
         const auto row = context.position - scope->mtp_window_begin;
@@ -788,6 +813,7 @@ void launch_rows_by_weight(EmbeddingWeightKind kind, const RuntimeTensorBinding&
 // and their outputs sit at one pitch.
 bool launch_embedding_rows(std::span<const ExecutionDispatchContext> rows, void* user_data) {
     if (rows.size() < 2U) return false;
+    if (dist::lockstep::WindowFrontier::get()) return false;
     if (const auto* scope = current_hip_launch_context(); scope && (scope->graph_capture || scope->mtp_device_drafts)) return false;
     const auto first = prepare_embedding(rows[0], user_data);
     const auto element = static_cast<std::uint64_t>(static_cast<std::uint32_t>(first.config.output));
@@ -1230,6 +1256,21 @@ void launch_hip_embedding_device_row(const HipEmbeddingTable& table, HipActivati
             dim3((table.row_width + kThreads - 1U) / kThreads), dim3(kThreads), 0, reinterpret_cast<hipStream_t>(stream),
             table.weights, table.row_width, table.vocabulary_size, device_id, static_cast<Output*>(out), nullptr);
         check_hip(hipGetLastError(), "HIP embedding device row launch");
+    });
+}
+
+void launch_hip_embedding_device_rows(const HipEmbeddingTable& table, HipActivationStorage output,
+    const std::uint32_t* device_ids, std::uint32_t count, void* out, std::uint64_t pitch, void* stream) {
+    check_table(table, out);
+    if (count == 0U) return;
+    if (!device_ids) throw std::invalid_argument("HIP embedding device rows require device token ids");
+    if (pitch < table.row_width) throw std::invalid_argument("HIP embedding device rows: pitch below the row width");
+    const auto blocks = std::min<std::uint32_t>(32U, (table.row_width - 1U) / kThreads + 1U);
+    with_table_kind(table.ggml_type, output, [&]<typename Output, EmbeddingWeightKind Kind>() {
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(device_token_embedding_rows_kernel<Output, Kind>),
+            dim3(blocks, count), dim3(kThreads), 0, reinterpret_cast<hipStream_t>(stream),
+            table.weights, table.row_width, table.vocabulary_size, device_ids, static_cast<Output*>(out), pitch);
+        check_hip(hipGetLastError(), "HIP embedding device rows launch");
     });
 }
 

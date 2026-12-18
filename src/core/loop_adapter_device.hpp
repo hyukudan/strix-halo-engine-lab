@@ -72,13 +72,18 @@ struct MixerCombine {
 struct LoopCdArgs {
     float* m;                    // [rows][width], extrapolated in place
     const float* ref;            // m of the previous pass [rows][width]
-    const std::uint8_t* thinking;  // [rows] 1 = thinking row
+    const std::uint8_t* thinking;  // wide windows: [rows] 1 = thinking row. Null selects the inline mask.
     float omega;
     unsigned width;
+    std::uint64_t think_mask = 0;
 };
 
 static __global__ void __launch_bounds__(kThreads) loopcd_rows(LoopCdArgs args) {
-    if (args.omega == 0.0F || args.thinking[blockIdx.x] == 0U) return;  // block-uniform
+    const unsigned row = blockIdx.x;
+    if (args.omega == 0.0F) return;
+    const bool active = args.thinking ? args.thinking[row] != 0U
+                                      : row < 64U && ((args.think_mask >> row) & 1U) != 0U;
+    if (!active) return;  // block-uniform
     __shared__ float red[kThreads];
     const std::size_t base = std::size_t{blockIdx.x} * args.width;
     float* m = args.m + base;

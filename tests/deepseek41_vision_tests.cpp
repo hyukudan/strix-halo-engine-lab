@@ -253,6 +253,7 @@ void test_validate() {
     CHECK(bad([&](File& f) { f.set(a + "patch_size", 2.0F); }, "must be unsigned"));
     CHECK(bad([&](File& f) { f.set(a + "rope.freq_base", std::uint32_t{10000}); }, "must be a float"));
     CHECK(bad([&](File& f) { f.set(a + "checkpoint_variant", std::string("v4.1-pro")); }, "variant"));
+    CHECK(!bad([&](File& f) { f.set("general.source.revision", std::string(ds::pinned_source_revision_1214)); }, "source revision"));
     CHECK(bad([&](File& f) { f.set("general.source.revision", std::string("0000")); }, "source revision"));
     CHECK(bad([&](File& f) { f.set(a + "attention.head_count", std::uint32_t{3}); }, "head count"));
     CHECK(bad([&](File& f) { f.set(a + "attention.head_count", std::uint32_t{16}); }, "multiple of 4"));
@@ -267,6 +268,7 @@ void test_validate() {
     CHECK(bad([&](File& f) { f.set(a + "feed_forward_length", std::uint32_t{25}); }, "unexpected dimensions"));
 
     ds::Config target;
+    target.source_revision = m.config.source_revision;
     target.image_token_id = 5;
     target.vocab_size = 64;
     target.hidden_size = 40;
@@ -278,6 +280,8 @@ void test_validate() {
         edit(t);
         return throws([&] { ds::require_vision_matches_target(m.config, t); });
     };
+    CHECK(mismatch([](ds::Config& t) { t.source_revision = ds::pinned_source_revision_1214; }));
+    CHECK(mismatch([](ds::Config& t) { t.source_revision.clear(); }));
     CHECK(mismatch([](ds::Config& t) { t.image_token_id = 6; }));
     CHECK(mismatch([](ds::Config& t) { t.vocab_size = 5; }));
     CHECK(mismatch([](ds::Config& t) { t.hidden_size = 48; }));
@@ -305,6 +309,9 @@ void test_weight_source() {
     std::vector<std::byte> cut(w.bytes().begin(), w.bytes().end() - 64);
     vision::GgufWeights truncated(std::move(info), std::move(cut));
     CHECK(throws([&] { (void)truncated.tensor("vision.patch_embed.proj.weight"); }, "does not fit"));
+    w.release_payload();
+    CHECK(w.bytes().empty() && w.weight_map().empty() && !w.has("image_start"));
+    CHECK(throws([&] { (void)w.tensor("image_start"); }, "no tensor"));
 }
 
 void test_tables() {
@@ -695,6 +702,35 @@ void test_refusals() {
         std::ofstream o(p, std::ios::out | std::ios::binary | std::ios::trunc);
         o.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
     };
+    {
+        const auto index = dir / "strix-vision-test.index.json";
+        const auto shard = [&](const char* file, const char* key, std::uint16_t value) {
+            std::string header = std::string(R"({")") + key + R"(":{"dtype":"BF16","shape":[1,2],"data_offsets":[0,4]}})";
+            while (header.size() % 8U) header += ' ';
+            std::string bytes;
+            put<std::uint64_t>(bytes, header.size());
+            bytes += header;
+            put(bytes, value);
+            put(bytes, value);
+            put_file(dir / file, bytes);
+        };
+        shard("strix-vision-a.safetensors", "vision.a", 0x3f80);
+        shard("strix-vision-b.safetensors", "vision.b", 0x4000);
+        put_file(index, R"({"metadata":{"total_size":8},"weight_map":{"vision.b":"strix-vision-b.safetensors","vision.a":"strix-vision-a.safetensors"}})");
+        constexpr std::string_view prefixes[]{"vision."};
+        std::vector<gguf::TensorInfo> table{{"vision.b", {2, 1}, 30}, {"vision.a", {2, 1}, 30}};
+        auto indexed = vision::GgufWeights::from_index(index, table, prefixes);
+        CHECK(indexed.bytes().size() == 8 && indexed.info().tensors.front().name == "vision.a");
+        CHECK(indexed.tensor("vision.a").at(1) == 1.0F && indexed.tensor("vision.b").at(0) == 2.0F);
+        vision::HostBudget cap;
+        cap.max_bytes = 7;
+        CHECK(throws([&] { (void)vision::GgufWeights::from_index(index, table, prefixes, cap); }, "budget"));
+        table[0].dimensions = {1, 2};
+        CHECK(throws([&] { (void)vision::GgufWeights::from_index(index, table, prefixes); }, "shape"));
+        std::filesystem::remove(index);
+        std::filesystem::remove(dir / "strix-vision-a.safetensors");
+        std::filesystem::remove(dir / "strix-vision-b.safetensors");
+    }
     put_file(good_path, good);
     put_file(junk_path, std::string(4096, '\x5a'));
     const gguf::Limits limits = ds::vision_reader_limits();

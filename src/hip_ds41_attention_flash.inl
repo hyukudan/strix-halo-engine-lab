@@ -4,7 +4,8 @@
 // 512): BF16 WMMA, one pass per product. Keys: BF16 mirrors of the FP8 entries (E4M3 x 2^k and E2M1 x E4M3 have at
 // most 7 significant bits and BF16 has the FP32 exponent range, so the mirror is exact and needs no exponent bands).
 // Queries (after RoPE, FP32) and probabilities are rounded once to BF16. The work-group writes ONE (m, l, acc)
-// partial into chunk slot 0 and the unchanged combine finishes the row (sink, 1 / L, inverse RoPE, A8 of o).
+// partial (a compact R x heads x (2 + 512) scratch, one slot) and the combine's code finishes the row (sink, 1 / L,
+// inverse RoPE, A8 of o).
 __global__ __launch_bounds__(32) void flash_mirror_kernel(KeyMirrorView v) {
     const unsigned lane = threadIdx.x;
     const std::size_t e = v.window ? static_cast<std::size_t>(v.pos[blockIdx.x] % v.capacity) : blockIdx.x;
@@ -68,7 +69,7 @@ struct FlashAttentionPolicy {
         rope512(x, v.rope[r], chunk, false);
     }
     __device__ static __forceinline__ float* part(const Args& v, unsigned wg, unsigned head) {
-        return v.partial + (static_cast<std::size_t>(row(v, wg)) * v.heads + head0(v, wg) + head) * kMaxChunks * (2 + kHeadDim);
+        return v.partial + (static_cast<std::size_t>(row(v, wg)) * v.heads + head0(v, wg) + head) * (2 + kHeadDim);  // one slot
     }
     // the combine's units: m of the scaled score in natural-log units
     __device__ static __forceinline__ void emit_state(const Args& v, unsigned wg, unsigned head, float m, float l) {
@@ -111,7 +112,14 @@ struct FlashAttentionFloorQ16Policy : FlashAttentionFloorPolicy {
         return FlashAttentionQ16Policy::query_op(v, wg);
     }
 };
-// the row's single partial (slot 0) through the unchanged combine
+// Keep the incumbent natural-log sink, division, inverse RoPE and A8 arithmetic.
+template <class Base> struct FlashPostHead : Base {
+    static constexpr bool kSameKV = true;
+    __device__ static __forceinline__ void post_head(const AttentionView& v, unsigned wg, unsigned h, unsigned lane, const float* slot) {
+        attention_combine_head<false, 1U>(v, Base::row(v, wg), Base::head0(v, wg) + h, lane, 1U, slot);
+    }
+};
+// the row's single partial (the compact one-slot scratch) through the combine's code
 __global__ __launch_bounds__(32) void attention_flash_combine_kernel(AttentionView v) {
-    attention_combine_head(v, blockIdx.y, blockIdx.x, threadIdx.x, 1U);
+    attention_combine_head<false, 1U>(v, blockIdx.y, blockIdx.x, threadIdx.x, 1U);
 }

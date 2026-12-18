@@ -374,6 +374,39 @@ __global__ __launch_bounds__(256) void bf16_q8_0_convert_kernel(const uint16_t* 
     for (unsigned j = 0; j < 32U; ++j) x[j] = onfly::bf16_bits_to_f32(w[b * 32U + j]);
     onfly::quantise_q8_0_block(x, q8 + b * 34U);
 }
+// BF16 -> Q4_0 (load-time drafter compaction): one thread per 32-weight block, two-pass scan (0 B scratch).
+// Exact ggml Q4_0 layout: FP16 scale d = max_signed / -8.0f at bytes [0..1], 16 nibble bytes at [2..17]
+// with low nibble = element j and high nibble = element j + 16, bias +8.
+__global__ __launch_bounds__(256) void bf16_q4_0_convert_kernel(const uint16_t* w, size_t blocks, uint8_t* q4) {
+    const size_t b = size_t(blockIdx.x) * 256U + threadIdx.x;
+    if (b >= blocks) return;
+    const uint16_t* const src = w + b * 32U;
+    float amax = 0.0F;
+    float maxv = 0.0F;
+    for (unsigned j = 0; j < 32U; ++j) {
+        const float v = onfly::bf16_bits_to_f32(src[j]);
+        const float av = fabsf(v);
+        if (av > amax) {
+            amax = av;
+            maxv = v;
+        }
+    }
+    const float d = maxv / -8.0F;
+    const float id = d != 0.0F ? 1.0F / d : 0.0F;
+    uint8_t* const dst = q4 + b * 18U;
+    const uint16_t dbits = onfly::f32_to_f16_bits(d);
+    dst[0] = static_cast<uint8_t>(dbits & 0xffU);
+    dst[1] = static_cast<uint8_t>(dbits >> 8U);
+    for (unsigned j = 0; j < 16U; ++j) {
+        const float v0 = onfly::bf16_bits_to_f32(src[j]);
+        const float v1 = onfly::bf16_bits_to_f32(src[j + 16U]);
+        int q0 = static_cast<int>(truncf(v0 * id + 8.5F));
+        int q1 = static_cast<int>(truncf(v1 * id + 8.5F));
+        q0 = q0 < 0 ? 0 : (q0 > 15 ? 15 : q0);
+        q1 = q1 < 0 ? 0 : (q1 > 15 ? 15 : q1);
+        dst[2U + j] = static_cast<uint8_t>((q0 & 0x0f) | ((q1 & 0x0f) << 4));
+    }
+}
 // Q8_0 -> IU4 g64 (TURBO+ onfly weights): one thread per (output column, K64 group); the arithmetic is
 // core/iu4_onfly.hpp quantise_group, the host-tested reference. The caller zero-fills the padded copy first.
 __global__ __launch_bounds__(256) void q8_0_iu4_convert_kernel(const uint8_t* q8, int inputs, int outputs, int padded,
@@ -452,6 +485,12 @@ hipError_t convert_bf16_q8_0(const uint16_t* w, int inputs, int outputs, uint8_t
     if (!w || !q8 || inputs <= 0 || inputs % 32 || outputs <= 0) return hipErrorInvalidValue;
     const size_t blocks = size_t(outputs) * size_t(inputs / 32);
     STRIX_HIP_LAUNCH(Rdna3Layout, wmma_tiled::bf16_q8_0_convert_kernel<<<unsigned((blocks + 255U) / 256U), 256, 0, stream>>>(w, blocks, q8));
+    return hipGetLastError();
+}
+hipError_t convert_bf16_q4_0(const uint16_t* w, int inputs, int outputs, uint8_t* q4, hipStream_t stream) {
+    if (!w || !q4 || inputs <= 0 || inputs % 32 || outputs <= 0) return hipErrorInvalidValue;
+    const size_t blocks = size_t(outputs) * size_t(inputs / 32);
+    STRIX_HIP_LAUNCH(Rdna3Layout, wmma_tiled::bf16_q4_0_convert_kernel<<<unsigned((blocks + 255U) / 256U), 256, 0, stream>>>(w, blocks, q4));
     return hipGetLastError();
 }
 hipError_t convert_exl3_iu4(const uint32_t* const* trellis, int bits, int experts, int inputs, int outputs,

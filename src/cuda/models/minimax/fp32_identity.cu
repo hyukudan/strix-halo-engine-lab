@@ -33,6 +33,7 @@ __device__ __forceinline__ float mmx_u2f(std::uint32_t b) { return __uint_as_flo
 }  // namespace dev
 
 static_assert(sizeof(F32Job) == sizeof(dev::F32Job), "F32Job layout");
+static_assert(sizeof(DevicePlanCounts) == sizeof(dev::F32DevicePlanCounts), "DevicePlanCounts layout");
 
 Extent layout_jobs(std::vector<F32Job>& jobs, std::uint32_t tile_rows) {
     if (tile_rows != 64 && tile_rows != 128) throw std::invalid_argument("fp32 identity: tile rows 64 or 128");
@@ -51,6 +52,16 @@ Extent layout_jobs(std::vector<F32Job>& jobs, std::uint32_t tile_rows) {
 template<unsigned Version>
 static void launch_core_version(const GroupedCall& c, float* xt, float* raw, cudaStream_t stream) {
     const auto* jobs = reinterpret_cast<const dev::F32Job*>(c.jobs_d);
+    if (c.device_counts_d != nullptr) {
+        const auto* counts = reinterpret_cast<const dev::F32DevicePlanCounts*>(c.device_counts_d);
+        if (c.tile_rows == 128) {
+            if (c.max_tiles) dev::core_kernel_dev<128, Version, false><<<c.max_tiles, 256, 0, stream>>>(jobs, counts, xt, raw);
+            if (c.max_tail_tiles) dev::core_kernel_dev<64, Version, true><<<c.max_tail_tiles, 256, 0, stream>>>(jobs, counts, xt, raw);
+        } else if (c.max_tiles) {
+            dev::core_kernel_dev<64, Version, false><<<c.max_tiles, 256, 0, stream>>>(jobs, counts, xt, raw);
+        }
+        return;
+    }
     if (c.tile_rows == 128) {
         if (c.tiles) dev::core_kernel<128, Version><<<c.tiles, 256, 0, stream>>>(jobs, c.jobs, xt, raw);
         if (c.tail_tiles) dev::core_kernel<64, Version><<<c.tail_tiles, 256, 0, stream>>>(jobs + c.jobs, c.tail_jobs, xt, raw);
@@ -66,9 +77,37 @@ void enqueue_grouped(const GroupedCall& c, float* xt, float* raw, void* stream_v
     const auto stream = static_cast<cudaStream_t>(stream_v);
     if (c.entries == 0) return;
     const unsigned ti = c.entries * (c.input / 128), to = c.entries * (c.output / 128);
+    if (c.device_counts_d != nullptr) {
+        const auto* jobs = reinterpret_cast<const dev::F32Job*>(c.jobs_d);
+        const auto* counts = reinterpret_cast<const dev::F32DevicePlanCounts*>(c.device_counts_d);
+        dev::transform_kernel_dev<<<dim3((ti + 7) / 8), dim3(256), 0, stream>>>(jobs, counts, c.x, c.x_stride, c.xmap, c.input, c.entries, xt);
+        launch_grouped_core(c, xt, raw, stream);
+        dev::output_kernel_dev<<<dim3((to + 7) / 8), dim3(256), 0, stream>>>(jobs, counts, raw, c.output, c.entries, c.y, c.y_stride, c.ymap);
+        return;
+    }
     dev::transform_kernel<<<dim3((ti + 7) / 8), dim3(256), 0, stream>>>(reinterpret_cast<const dev::F32Job*>(c.jobs_d), c.jobs, c.x, c.x_stride, c.xmap, c.input, c.entries, xt);
     launch_grouped_core(c, xt, raw, stream);
     dev::output_kernel<<<dim3((to + 7) / 8), dim3(256), 0, stream>>>(reinterpret_cast<const dev::F32Job*>(c.jobs_d), c.jobs, raw, c.output, c.entries, c.y, c.y_stride, c.ymap);
+}
+
+void enqueue_pack_routes(const std::uint32_t* ids_d, std::uint32_t rows, std::uint32_t experts, std::uint32_t top_e,
+                         std::uint32_t* first_d, std::uint32_t* fill_d, std::uint32_t* maps_d, void* stream_v) {
+    if (rows == 0U || experts == 0U || top_e == 0U) return;
+    if (experts > 256U || top_e > 8U) throw std::invalid_argument("fp32 identity: device route packing exceeds limits");
+    const auto stream = static_cast<cudaStream_t>(stream_v);
+    dev::route_count_and_scan_kernel<<<dim3(1), dim3(256), 0, stream>>>(ids_d, rows * top_e, experts, first_d, fill_d);
+    dev::route_scatter_kernel<<<dim3((rows + 255U) / 256U), dim3(256), 0, stream>>>(ids_d, rows, top_e, first_d, fill_d, maps_d);
+}
+
+void enqueue_plan_moe_jobs(const F32Job* templates_d, const std::uint32_t* first_d, std::uint32_t experts,
+                           std::uint32_t tile_rows, bool split_tail, F32Job* jobs_out_d,
+                           DevicePlanCounts* counts_d, void* stream_v) {
+    if (experts == 0U || experts > 256U) throw std::invalid_argument("fp32 identity: device moe job plan exceeds limits");
+    if (tile_rows != 64U && tile_rows != 128U) throw std::invalid_argument("fp32 identity: tile rows 64 or 128");
+    const auto stream = static_cast<cudaStream_t>(stream_v);
+    dev::plan_moe_jobs_kernel<<<dim3(1), dim3(1), 0, stream>>>(
+        reinterpret_cast<const dev::F32Job*>(templates_d), first_d, experts, tile_rows, split_tail,
+        reinterpret_cast<dev::F32Job*>(jobs_out_d), reinterpret_cast<dev::F32DevicePlanCounts*>(counts_d));
 }
 
 void enqueue_combine(const float* ye, const float* shared, const std::uint32_t* slot, const float* weight, std::uint32_t rows, float* out,

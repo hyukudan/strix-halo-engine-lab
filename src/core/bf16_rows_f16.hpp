@@ -14,6 +14,7 @@
 
 #if defined(__HIPCC__)
 #include "f16_dense_tall.hpp"
+#include "register_schedule.hpp"
 
 namespace strix::core::bf16_rows_f16 {
 namespace tall = f16_dense_tall;
@@ -51,6 +52,32 @@ struct Columns {
         return {nullptr, y[s] + static_cast<std::size_t>(t - first[s]) * 16U, y_stride[s], true};
     }
 
+    // stage() in two steps for the core's split schedule (f16_dense_tall.hpp ColsStageSplit): stage_load issues the
+    // eight 16-byte BF16 loads of the next stage, stage_decode rounds them to FP16 after the stage's WMMAs. In one step
+    // the rounding stood in front of the WMMAs and every stager waited there for the loads it had just issued (ISA:
+    // s_waitcnt vmcnt ahead of each cast group, 0 WMMAs hiding the 8 loads). stage() is their composition: same bits.
+    // The split holds the eight raw words (32 VGPRs) across the WMMAs (254 of 256 VGPRs, clang 23), so it is bound
+    // only under STRIX_STAGE_WAIT_BEHIND_WMMA (register_schedule.hpp); otherwise the core sees stage() alone and
+    // keeps the one-step schedule.
+#if STRIX_STAGE_WAIT_BEHIND_WMMA
+    struct StageRaw {
+        tall::U4 q0, q1, q2, q3, q4, q5, q6, q7;  // named members: the words stay in registers across the WMMAs
+    };
+    __device__ __forceinline__ StageRaw stage_load(unsigned t, unsigned col, unsigned unit) const {
+        const unsigned s = segment(t);
+        const auto* src = reinterpret_cast<const tall::U4*>(
+            w[s] + (static_cast<std::size_t>(t - first[s]) * 16U + col) * width + static_cast<std::size_t>(unit) * 16U);
+        return {src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7]};
+    }
+    __device__ __forceinline__ void stage_decode(const StageRaw& r, tall::U4* nb) const {
+        const tall::U4 q[8] = {r.q0, r.q1, r.q2, r.q3, r.q4, r.q5, r.q6, r.q7};
+#pragma unroll
+        for (unsigned i = 0; i < 8U; ++i) nb[i] = __builtin_bit_cast(tall::U4, half8(q[i]));
+    }
+    __device__ __forceinline__ void stage(unsigned t, unsigned col, unsigned unit, tall::U4* nb) const {
+        stage_decode(stage_load(t, col, unit), nb);
+    }
+#else
     __device__ __forceinline__ void stage(unsigned t, unsigned col, unsigned unit, tall::U4* nb) const {
         const unsigned s = segment(t);
         const auto* src = reinterpret_cast<const tall::U4*>(
@@ -58,6 +85,7 @@ struct Columns {
 #pragma unroll
         for (unsigned i = 0; i < 8U; ++i) nb[i] = __builtin_bit_cast(tall::U4, half8(src[i]));
     }
+#endif
 
     struct RawRow {
         tall::U4 lo, hi;

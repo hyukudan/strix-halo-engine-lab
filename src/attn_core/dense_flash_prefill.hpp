@@ -152,12 +152,13 @@ template <class P> concept DenseRopeKey = requires { P::kRope; };
 template <class P> concept DenseCanonicalDecode = requires { P::kCanonicalDecode; } && P::kCanonicalDecode;
 template <class P> concept DenseFarNear = requires { P::kFarNearPrefill; } && P::kFarNearPrefill;
 // Output epilogue: P::output_epilogue(a, row, head, channel, value) runs after the final FP32 store of an output
-// element (combine_body's merge; after a one-split flash, flash_output_epilogue re-reads the work-group's stored
-// rows once the key loop's registers are dead, so the tuned loop keeps its register budget) with the value, e.g.
-// a per-element consumer of the attention row (the output gate). It must not change the stored output.
+// element (combine_body's merge; on a one-split flash, a pointwise epilogue runs inline from the writer's register
+// without a fence or global reload, while a non-pointwise epilogue uses flash_output_epilogue). Must not alter P::out.
 template <class P> concept DenseOutputEpilogue = requires(const typename P::Args& a, float v) {
     P::output_epilogue(a, 0U, 0U, 0U, v);
 };
+template <class P> concept DensePointwiseOutputEpilogue =
+    DenseOutputEpilogue<P> && requires { P::kPointwiseOutputEpilogue; } && P::kPointwiseOutputEpilogue;
 // In-flash split merge: P::merge_tickets(a) (host and device) is either null (the separate combine launch) or one
 // counter per (row block, KV head) work-group column, zero before the launch. The last live split work-group of a
 // column runs combine_body for the column's heads (the same ascending merge, the same bits) and returns its counter to
@@ -831,6 +832,12 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
                     else value = acc_component(f, e) / total;
                     bad_value |= (__builtin_bit_cast(unsigned, value) & 0x7f800000U) == 0x7f800000U;
                     o[16U * f + rr] = value;
+                    if constexpr (DensePointwiseOutputEpilogue<P>) {
+                        if constexpr (requires { P::output_epilogue_at(a, o, value); })
+                            P::output_epilogue_at(a, o + 16U * f + rr, value);
+                        else
+                            P::output_epilogue(a, row_base + r, head, d0 + 16U * f + rr, value);
+                    }
                 }
             }
         }
@@ -858,7 +865,7 @@ __global__ __launch_bounds__(P::Shape::threads)
     if constexpr (DenseFlashMerge<P>) {
         if (splits > 1U && P::merge_tickets(a)) flash_merge_epilogue<P>(a, ws, splits, blockIdx.x);
     }
-    if constexpr (DenseOutputEpilogue<P>) {
+    if constexpr (DenseOutputEpilogue<P> && !DensePointwiseOutputEpilogue<P>) {
         if (splits == 1U || !ws) flash_output_epilogue<P>(a, blockIdx.x);
     }
 }

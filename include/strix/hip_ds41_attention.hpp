@@ -1,6 +1,7 @@
 #pragma once
 // gfx1151 kernels of the deepseek41 decode attention; arithmetic = the host references in ds41_attention.hpp.
 // All pointers are device memory; nothing allocates or synchronizes. Rows of one call are consecutive positions.
+#include "strix/attn/candidate_bits.hpp"
 #include "strix/ds41_attention.hpp"
 
 #include <hip/hip_runtime.h>
@@ -18,7 +19,11 @@ struct WindowView {
     std::uint32_t rows, capacity;
     std::uint8_t* ring;           // capacity x 528
 };
+// Local prefill rows may be discontiguous. Positions must be unique modulo capacity.
+void enqueue_window_slab(const WindowView& v, std::uint16_t* mirror, hipStream_t stream);
 void enqueue_window_write(const WindowView& v, hipStream_t stream);
+// Bulk form for prefill: arbitrary row count <= capacity (same window_write_kernel, one block per row).
+void enqueue_window_write_bulk(const WindowView& v, hipStream_t stream, std::uint16_t* mirror = nullptr);
 
 struct CompressView {
     std::uint32_t ratio, rows;
@@ -37,6 +42,8 @@ struct CompressView {
     std::uint8_t* idx_cache;      // entries of 68 B
 };
 void enqueue_compress(const CompressView& v, hipStream_t stream);
+// Bulk form for prefill: arbitrary row count (same compress_kernel; caller guarantees ratio-2 pair contiguity).
+void enqueue_compress_bulk(const CompressView& v, hipStream_t stream);
 // STRIX_DS41_COMPRESS_AHEAD=1 (default off): the index key weights of each thread are read three 64-weight steps ahead,
 // the first ones before the latent barrier; the same chains, the same bytes. Tests: 0 off, 1 on, -1 the environment.
 void set_compress_ahead(int mode);
@@ -44,6 +51,11 @@ void set_compress_ahead(int mode);
 // weights, 16-byte latent reads, the next weight step requested ahead, branch-free exp range tests); the same chains,
 // the same bytes. Tests: 0 off, 1 on, -1 the environment.
 void set_compress_fast(int mode);
+
+// 32-bit words of one row of a call's candidate blocks (the row stride of SelectView / IndexView::candidates).
+[[nodiscard]] constexpr std::size_t candidate_words(std::uint64_t max_count, std::uint32_t block_size = kCandBlockSize) noexcept {
+    return static_cast<std::size_t>(::strix::attn::candidate_bits::row_words(max_count, block_size));
+}
 
 struct IndexView {
     std::uint32_t rows, ratio, max_count;   // max_count >= every row's (pos + 1) / ratio
@@ -54,13 +66,13 @@ struct IndexView {
     const std::uint8_t* idx_cache;
     float* scores;                // R x max_count
     void* qprep = nullptr;        // scratch R x kIdxPrepBytes (required): quantised queries, scales and head weights
-    // candidate-user call with STRIX_DS41_IDX_CAND_FILTER: the rows' candidate blocks (SelectView::candidates, row stride
-    // ceil(max_count / block_size)); only the keys of a block some row takes are read and scored, and a row's score is
+    // candidate-user call with STRIX_DS41_IDX_CAND_FILTER: the rows' candidate blocks (SelectView::candidates, the same
+    // bit rows and row stride); only the keys of a block some row takes are read and scored, and a row's score is
     // stored only where its block is a candidate (select maps every other position to -inf without reading it). Null: all.
     // Callers set it only when the pool is a strict subset (count > cand_blocks x block_size): otherwise every block is one.
-    const std::uint8_t* candidates = nullptr;
+    const std::uint32_t* candidates = nullptr;
     std::uint32_t block_size = 0;
-    bool tensor_scores = false;  // FAST BF16 score path, only without a candidate mask
+    bool tensor_scores = false;  // FAST BF16 score path, optionally filtered by candidate blocks
 };
 inline constexpr unsigned kIdxPrepBytes = (kIdxHeads * 32 + kIdxHeads * 4 + kIdxHeads) * 4;
 void enqueue_index_scores(const IndexView& v, hipStream_t stream);
@@ -70,7 +82,9 @@ struct SelectView {
     Pool pool;
     const std::uint64_t* pos;     // R (count = (pos + 1) / ratio)
     const float* scores;          // R x max_count
-    std::uint8_t* candidates;     // R x ceil(max_count / block_size): written by the source, read by users
+    // One BIT per candidate block (strix/attn/candidate_bits.hpp): R rows of candidate_words(max_count, block_size)
+    // 32-bit words, block b = bit b % 32 of word b / 32. Written by the source (each word by one thread), read by users.
+    std::uint32_t* candidates;
     std::uint32_t* keys;          // scratch R x max_count
     std::uint32_t* idx;           // R x topk, ascending
     std::uint32_t* idx_count;     // R
@@ -93,6 +107,12 @@ void set_index_candidate_filter(int mode);
 [[nodiscard]] bool index_candidate_filter();
 void set_index_direct(int mode);
 [[nodiscard]] bool index_direct();
+// STRIX_DS41_IDX_SCAN_TILE (default off, =1 on; EXACT schedule): enqueue_index_scores' scalar scores of a call whose key
+// set does not stay resident in the device cache take the cache-aware tile of strix/attn/index_scan_plan.hpp (wider row
+// groups, then two keys per thread) and the batch-local scan end; the same scores bit for bit. Calls whose keys fit
+// keep today's launch; the segment launcher and the BF16 tensor scores are unchanged. Tests / A-B: 0 off, 1 on, -1 env.
+void set_index_scan_tile(int mode);
+[[nodiscard]] bool index_scan_tile();
 
 // heads: the query heads of this call (all 64, or a tensor-parallel rank's 32): q, sink, o and partial hold them
 // contiguously (head index local to the call); the shared KV head is the same for every head.
@@ -106,7 +126,7 @@ struct AttentionView {
     const std::uint8_t* kv_cache; // may be null when idx_count is null (window-only layer)
     const std::uint32_t* idx;     // R x topk
     const std::uint32_t* idx_count; // R, or null
-    float* partial;               // scratch R x heads x kMaxChunks x (2 + 512)
+    float* partial;               // scratch R x heads x kMaxChunks x (2 + 512) (the flash form: R x heads x (2 + 512))
     float* o;                     // R x heads x 512
     std::uint32_t* tickets = nullptr; // R x kAttnGroupCount counters, zero before the first call and left zero by every
                                   // call: the last chunk block of each (row, head group) combines; null: combine kernel
@@ -158,6 +178,8 @@ struct KeyMirrorView {
     bool window;                  // false: entries [0, count)
 };
 void enqueue_attention_flash_mirror(const KeyMirrorView& v, hipStream_t stream);
+// Null partial selects the fused single-fetch epilogue. With a complete A8 destination,
+// o may be null when the consumer reads only codes, deltas and sums.
 void enqueue_attention_flash_prefill(const AttentionView& v, hipStream_t stream);
 // Benchmarks only: chunks per block (1, 2 = default, 5, 10), an ablation mask (0 = none; see the kernel; non-zero = wrong
 // results) and heads per block (16 = default, 32 where the call's heads allow it: measured slower, kept for benchmarks).
@@ -205,7 +227,7 @@ void enqueue_attention_segments(std::span<const AttentionView> views, hipStream_
 // blocks together (the per-call rule over the sum), instead of each segment's own (an N8 step of one row per request
 // takes 4 heads per wave instead of 1); every form computes each head identically. Tests: 0 off, 1 on, -1 environment.
 void set_attention_segment_hpw(int mode);
-// STRIX_DS41_ATTN_MIN_BLOCKS=N (default 40): a call takes the most heads per wave (4, 2, 1) whose grid still has >= N
+// STRIX_DS41_ATTN_MIN_BLOCKS=N (default 10): a call takes the most heads per wave (4, 2, 1) whose grid still has >= N
 // blocks; more heads per wave dequantise each key tile once for more heads, fewer give more blocks. Same bits for any N.
 // Tests: 0 = the environment.
 void set_attention_min_blocks(unsigned blocks);

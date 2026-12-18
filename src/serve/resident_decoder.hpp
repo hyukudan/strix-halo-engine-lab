@@ -48,6 +48,7 @@
 #include "strix/exec/cohort_programs.hpp"
 #include "strix/head_argmax.hpp"
 #include "strix/logit_rows.hpp"
+#include "strix/quality/scl.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/cohort_pass_limits.hpp"
 #include "strix/serve/cycle_receipt.hpp"
@@ -139,6 +140,12 @@ class ResidentDecoder {
     using ConstRows = std::span<const float>;
     using MutableRows = std::span<float>;
 
+    struct Top2Read {
+        const quality::scl::Params& policy;
+        std::span<float> scores;
+        quality::scl::Top2 top{};
+    };
+
 public:
     using ModelBinding = Binding;  // the model the shared binders of this decoder read constants from
     using HeadSelection = typename Model::HeadSelection;
@@ -229,8 +236,13 @@ public:
         std::cerr << Model::log_name << " head " << Model::head_field(head_);
         if (head_.screened && screen_) {
             std::cerr << " plane_mib " << (screen_->device_bytes() >> 20U);
+            if (const auto* tiered = screen_->tiered()) {
+                const auto& layout = tiered->image().layout;
+                std::cerr << " greedy_plane " << core::tiered_head::identity << " hot_rows " << layout.hot
+                          << " shortlist " << layout.shortlist;
+            }
 #if defined(__HIPCC__)
-            if (!uses_packed_screen_weights()) std::cerr << " plane_bits " << screen_->plane_bits();
+            else if (!uses_packed_screen_weights()) std::cerr << " plane_bits " << screen_->plane_bits();
 #endif
             if (uses_packed_screen_weights())
                 std::cerr << " candidate_format " << tensor_weights_->head->matrix().storage.name
@@ -308,6 +320,10 @@ public:
 
     // Greedy picks that ran screened so far (both routes; the CUDA step program counts its screened steps here).
     [[nodiscard]] std::uint64_t screened_picks() const noexcept { return screened_picks_; }
+    // Explicit reporting only, outside graph capture and after the last requested step.
+    [[nodiscard]] core::tiered_head::Stats tiered_head_stats() const {
+        return screen_ && screen_->tiered() ? screen_->tiered()->stats(stream_.get()) : core::tiered_head::Stats{};
+    }
     // Verify rows level 2: multi-row picks that ran through the lanes screened head (cohorts and verify windows), and the
     // most rows one such pick screens (0 when the lanes pick is not admitted); wider ones keep the full head.
     [[nodiscard]] std::uint64_t lanes_picks() const noexcept { return lanes_picks_; }
@@ -323,8 +339,20 @@ public:
     // the output projection. If a later chunk fails after an earlier one
     // committed, retire the session so a retry cannot append the prefix twice.
     [[nodiscard]] unsigned prefill(std::span<const unsigned> prompt, std::span<float> logits = {}) {
-        backend_.programs().abandon_step_capture();  // the verify window programs stay (prewarm_window_programs)
+        backend_.programs().begin_prompt();
         return append_prefill(slots_.front()->state(), prompt, true, logits);
+    }
+
+    // Natural SCL decisions only. Supply one vocabulary row of scratch.
+    // decide(result, policy) == keep leaves it untouched. Otherwise it holds
+    // the same scores as a full read, before any tap or verifier can reuse them.
+    [[nodiscard]] quality::scl::Top2 prefill_top2(std::span<const unsigned> prompt,
+            const quality::scl::Params& policy, std::span<float> scores) {
+        return append_top2(prompt, ResidentAppendKind::prefill, policy, scores);
+    }
+    [[nodiscard]] quality::scl::Top2 decode_top2(unsigned token,
+            const quality::scl::Params& policy, std::span<float> scores) {
+        return append_top2({&token, 1U}, ResidentAppendKind::decode, policy, scores);
     }
 
     // Pair prefill stage on a visit cut (via strix/pair/first_token.hpp
@@ -397,6 +425,29 @@ public:
     [[nodiscard]] unsigned prefill_slot_spliced(unsigned slot, std::span<const unsigned> ids, bool first, bool final,
                                                const session::EmbedSplice& splice);
     [[nodiscard]] static constexpr unsigned embed_width() noexcept { return Model::hidden_width; }
+
+#if defined(__HIPCC__)
+    // Eager or transport-owned greedy decode and verify. A producer writes native replies
+    // on the decoder stream before the ordinary commit fence.
+    using EagerHead = std::function<void(const float*, unsigned, HipGreedyRowsReply*, hipStream_t)>;
+    void set_eager_head(EagerHead head) {
+        if (head && (backend_.programs().step_graphs() || window_programs()) && !backend_.programs().pair_graphs())
+            throw std::logic_error("external head requires eager or paired programs");
+        if (backend_.programs().pair_graphs()) backend_.programs().invalidate_step_graph();
+        eager_head_ = std::move(head);
+    }
+#endif
+    // External stateless head on a dedicated eager session. The returned device
+    // row remains valid until the next append. Never replay a graph with a bound head.
+    [[nodiscard]] std::span<const float> decode_hidden(unsigned token) {
+        if (backend_.programs().step_graphs() || visit_first_ != 0U || visit_last_ != Model::visits)
+            throw std::logic_error("external head requires full eager decode");
+        auto& state = slots_.front()->state();
+        const std::span<const unsigned> ids{&token, 1U};
+        validate_inputs(state, ids, {});
+        (void)append(state, ids, false, {}, ResidentAppendKind::decode);
+        return last_hidden_rows(1U);
+    }
 
     [[nodiscard]] unsigned decode(unsigned token, std::span<float> logits = {}) try {
         auto& state = slots_.front()->state();
@@ -728,10 +779,16 @@ public:
 
     void set_sampling_profile(profile::Name tier) {
         device_cdf_rows_ = Backend::kBackendHip || resident_device_cdf_candidate(tier);
-        device_cdf_windows_ = device_sampled_windows_candidate(tier);
+        // HIP decides one-row sampled turns with the device CDF in every tier, so its coupled windows keep each
+        // request's sampled tokens and are admitted by default under FAST and TURBO (sampled_windows_admission).
+        const auto windows = sampled_windows_admission(tier, Backend::kBackendHip);
+        device_cdf_windows_ = windows.enabled();
+        device_rejection_windows_ = windows.rejection();
+        std::fprintf(stderr, "strix-sampled-windows/v1 engine=%s mode=%s reason=%s\n", Model::short_name,
+                     windows.name(), windows.reason);
     }
     [[nodiscard]] bool samples_windows_in_round() const noexcept { return device_cdf_windows_; }
-    [[nodiscard]] bool samples_rejection_windows() const noexcept { return samples_windows_in_round(); }
+    [[nodiscard]] bool samples_rejection_windows() const noexcept { return device_rejection_windows_; }
     [[nodiscard]] bool mixed_window_sampling_enabled() const noexcept { return samples_windows_in_round(); }
     [[nodiscard]] std::uint32_t max_mixed_score_rows() const noexcept {
         return mixed_window_scores_ ? mixed_window_score_rows_ : max_mixed_rows();
@@ -755,7 +812,7 @@ public:
         const auto rows = mixed ? last_logit_rows_ : staged_window_score_rows_;
         window_sampler_.template sample<std::logic_error>(windows, rows, [&](std::uint32_t row) {
             return scores + ::strix::head::logit_row_offset(row, kLogitPitch);
-        }, kLogitPitch, Model::output_vocabulary, spec::sampled_window_max_rows, true, stream_.get(),
+        }, kLogitPitch, Model::output_vocabulary, spec::sampled_window_max_rows, device_rejection_windows_, stream_.get(),
            "invalid resident sampled window score row");
     }
 
@@ -1896,7 +1953,12 @@ public:
     // An empty context for a new request in the same load, with a fresh load's bits: the load's own reset (slot 0's
     // committed and staged rows, histories cleared, a new tap sequence; the step graph recaptured on next use).
     // Positions, chunk capacity, levers and the tap scale cache are unchanged.
-    void rewind() { reset_gate_session(); }
+    void rewind() {
+        if (!backend_.programs().pair_graphs()) return reset_gate_session();
+        // One fixed pair binding across requests, with a new state frontier.
+        reset_slot(0U);
+        device::native::synchronize(stream_.get());
+    }
 
     void set_request_expert_weights(bool alternate) noexcept {
         if (backend_.select_expert_image(alternate)) backend_.programs().select_expert_image(alternate);
@@ -2926,10 +2988,13 @@ private:
         staged_logits_size_ = elements;
     }
 
+    [[nodiscard]] quality::scl::Top2 append_top2(std::span<const unsigned> ids, ResidentAppendKind kind,
+            const quality::scl::Params& policy, std::span<float> scores);
     [[nodiscard]] unsigned append(AppendState& state, std::span<const unsigned> ids, bool pick_next,
                                   std::span<float> host_logits, ResidentAppendKind kind = ResidentAppendKind::prefill,
                                   std::span<unsigned> verify_top = {}, const session::EmbedSplice* splice = nullptr,
-                                  bool scores_read = false, std::span<float> gate_head_scores = {});
+                                  bool scores_read = false, std::span<float> gate_head_scores = {},
+                                  Top2Read* top2 = nullptr);
 
     // Counts a greedy pick that ran screened; the lever's first one is reported once (the route ran, not only built).
     void note_screened_pick() {
@@ -3088,11 +3153,12 @@ private:
     void move_visit_state(unsigned visit, std::byte* host, std::size_t bytes, bool save, bool live_ring_only);
 
     unsigned append_prefill(AppendState& state, std::span<const unsigned> prompt, bool project_final,
-                            std::span<float> logits = {}) {
+                            std::span<float> logits = {}, Top2Read* top2 = nullptr) {
         validate_inputs(state, prompt, logits);
         return state.append_sequence(prompt, [&](std::span<const unsigned> chunk, bool last) {
             const bool project = last && project_final;
-            return append(state, chunk, project, project ? logits : std::span<float>{});
+            return append(state, chunk, project, project ? logits : std::span<float>{},
+                          ResidentAppendKind::prefill, {}, nullptr, false, {}, project ? top2 : nullptr);
         }, prefill_rows_, served_cli_route_ ? call_tail_rows(prompt.size()) : tail_rows_);
     }
 
@@ -3214,7 +3280,11 @@ private:
     bool calibrated_decode_;            // calibrated decode-only image bound (BF16 prefill rows, compact decode rows)
     bool decode_only_weight_routes_ = false;
     bool fixed_decode_weight_image_ = false;
+#if defined(__HIPCC__)
+    EagerHead eager_head_;
+#endif
     core::ResidentGreedy greedy_;
+    std::optional<core::ResidentGreedyTop2> greedy_top2_;
     CohortVerifyWork decode_advance_work_{};
     unsigned long long plain_advance_submitted_ = 0U, plain_advance_used_ = 0U, plain_advance_discarded_ = 0U;
     ResidentAsyncDecode async_decode_;
@@ -3236,6 +3306,7 @@ private:
     unsigned staged_window_score_rows_ = 0U;
     bool device_cdf_rows_ = Backend::kBackendHip;
     bool device_cdf_windows_ = false;
+    bool device_rejection_windows_ = false;
     bool batch_sample_rows_declined_ = false;
     DeviceWindowSampler<resident_detail::NativeSampler> window_sampler_;
     std::optional<device::native::Buffer<float>> mixed_window_scores_;
@@ -4048,6 +4119,7 @@ private:
     bool wide_served_rows_ = false;
     bool screened_graph_{false};
     bool device_picks_graph_ = false;
+    bool top2_graph_ = false;
     bool resident_preview_ = false;
     unsigned long long solo_preview_submitted_ = 0U, solo_preview_used_ = 0U;
     HeadSelection head_{};                  // the effective greedy head (set_screened_head / release_screen)

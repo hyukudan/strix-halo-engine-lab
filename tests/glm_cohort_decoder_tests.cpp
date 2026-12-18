@@ -2,6 +2,9 @@
 // - every request's ids equal its run alone (greedy), at 1 / 2 / 4 / 8 requests, with the MTP drafter chain (kmax 3)
 //   and without drafts (plain steps), and drafts are verified and accepted on the drafted route;
 // - prompts are prefilled in the lead's chunks (calls start at multiples of the chunk, `last` only on the final one);
+//   with the solo-prefill policy (default) a prompt read while no other lane decodes is ONE whole call (the rank CLI's
+//   geometry, admitted to the FAST ladder with the CLI's call rows), a prompt read beside decoding lanes keeps the
+//   chunks to its end, and every request's ids still equal its solo run;
 // - on a two-rank pair (ReplicatedCohort + follow_cohort over an in-memory link) both ranks' engines receive exactly
 //   the same calls in the same order and every request's ids still equal its solo run.
 #include "glm/serve/glm_cohort_decoder.hpp"
@@ -20,12 +23,14 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -67,16 +72,29 @@ struct FakeGlm {
     unsigned draft_batches = 0, target_rows = gs::kMaxRows;
     std::uint64_t accepted_drafts = 0, prefill_calls = 0, last_flags = 0, step_calls = 0, verify_calls = 0;
     bool chunk_ok = true;
+    // Solo-prefill policy bound (CohortDecoderConfig::solo_whole_prompt): a call longer than the chunk is admitted only
+    // as the prompt's final call (a solo prompt, or a solo suffix after a restore), starting at a chunk multiple.
+    bool allow_whole = false;
+    std::uint64_t whole_calls = 0;
+    std::vector<bool> closed = std::vector<bool>(ctx.size(), false);  // per slot: a whole call ended its prompt
 
     void note(const std::string& s) { log.push_back(s); }
     void reset(std::uint32_t slot) {
         note("reset " + std::to_string(slot));
         ctx.at(slot).clear();
         spec.at(slot) = {};
+        closed.at(slot) = false;
     }
     std::uint32_t append_prompt(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t pos0) {
         if (pos0 != ctx.at(slot).size()) throw std::logic_error("prefill at a wrong position");
-        if (chunk_rows != 0U && (pos0 % chunk_rows != 0U || tokens.size() > chunk_rows)) chunk_ok = false;
+        if (closed.at(slot)) chunk_ok = false;  // a prompt call after the whole call
+        if (chunk_rows != 0U && tokens.size() > chunk_rows) {
+            if (!allow_whole || pos0 % chunk_rows != 0U) chunk_ok = false;
+            ++whole_calls;
+            closed[slot] = true;
+        } else if (chunk_rows != 0U && pos0 % chunk_rows != 0U) {
+            chunk_ok = false;
+        }
         ++prefill_calls;
         ctx[slot].insert(ctx[slot].end(), tokens.begin(), tokens.end());
         return next_id(ctx[slot]);
@@ -161,6 +179,7 @@ struct FakeGlm {
             for (std::size_t k = h; k <= r; ++k) c.push_back(rows[k].token);
             out.id.push_back(next_id(c));
             out.flag.push_back(0U);
+            if (tamper) tamper(r, out.id.back(), out.flag.back());
             s += " " + std::to_string(rows[r].slot) + ":" + std::to_string(rows[r].token);
         }
         staged.assign(rows.begin(), rows.end());
@@ -195,6 +214,8 @@ struct FakeGlm {
         if (keeps.size() > 1) ++keep_batches;
     }
     std::vector<std::uint32_t> pending_;
+    // Scripted verify output (flag tests): called per verify row, by its index in the call, to replace the id / flag.
+    std::function<void(std::size_t, std::uint32_t&, std::uint32_t&)> tamper;
 };
 
 // prefill_mtp's seed records the pending token for spec_draft's context
@@ -207,8 +228,12 @@ struct Engine : FakeGlm {
     }
 };
 
-struct DeferredEngine : Engine {
-    using Engine::Engine;
+template <class Base>
+struct DeferredContext : Base {
+    using Base::Base;
+    using Base::staged;
+    using Base::ctx;
+    using Base::pending_;
     struct Capture {
         gs::WireRow row;
         std::uint32_t successor;
@@ -218,11 +243,11 @@ struct DeferredEngine : Engine {
 
     void keep_deferred_draft_context(const gs::WireRow& row, std::uint32_t index, std::size_t destination) {
         if (staged.at(index) != row) throw std::logic_error("wrong verify row retained");
-        spec_keep(row.slot, index, row.pos, 1U, {});
+        this->spec_keep(row.slot, index, row.pos, 1U, {});
         if (destination >= saved.size()) saved.resize(destination + 1U);
         saved[destination] = {row, next_id(ctx.at(row.slot))};
         ++retained_rows;
-        note("stash " + std::to_string(row.slot) + " " + std::to_string(row.pos));
+        this->note("stash " + std::to_string(row.slot) + " " + std::to_string(row.pos));
     }
 
     void reseed_draft_context(std::uint32_t slot, std::size_t source, std::uint64_t pos,
@@ -236,11 +261,12 @@ struct DeferredEngine : Engine {
                 throw std::logic_error("reseed used the wrong retained row");
         }
         pending_.at(slot) = tokens.back();
-        seed(slot, tokens.back());
+        this->seed(slot, tokens.back());
         reseed_rows += tokens.size();
-        note("reseed " + std::to_string(slot) + " " + std::to_string(pos) + " " + std::to_string(tokens.size()));
+        this->note("reseed " + std::to_string(slot) + " " + std::to_string(pos) + " " + std::to_string(tokens.size()));
     }
 };
+using DeferredEngine = DeferredContext<Engine>;
 
 // The grouped prompt pass (EngineOps::prefill_mtp_group): one call for several whole prompts; each member's state and
 // seed are those of its prefill_mtp(slot, prompt, 0, last) (the engine contract), so ids must still equal solo runs.
@@ -315,12 +341,14 @@ gs::CohortDecoderConfig config(std::uint32_t kmax, std::uint32_t chunk, bool eag
     return c;
 }
 
-void run_single(std::uint32_t n, std::uint32_t kmax, std::uint32_t chunk, bool eager = true) {
+void run_single(std::uint32_t n, std::uint32_t kmax, std::uint32_t chunk, bool eager = true, bool solo_whole = true) {
     const std::string name = "single n=" + std::to_string(n) + " kmax=" + std::to_string(kmax) + " chunk=" +
-                             std::to_string(chunk) + (eager ? " eager" : " lazy");
+                             std::to_string(chunk) + (eager ? " eager" : " lazy") + (solo_whole ? "" : " chunked");
     std::cerr << name << '\n';
     Engine eng(8, chunk);
-    const auto cc = config(kmax, chunk, eager);
+    eng.allow_whole = solo_whole;
+    auto cc = config(kmax, chunk, eager);
+    cc.solo_whole_prompt = solo_whole;
     auto backend = gs::make_glm_cohort(eng, cc);
     sv::CohortDecoder dec(*backend, gs::glm_cohort_scheduling(cc));
     const auto reqs = requests(n);
@@ -391,8 +419,8 @@ std::array<float, 2U * kShard> sample_scores(std::uint32_t top) {
 }
 
 struct ScoredEngine : GroupEngine {
-    ScoredEngine(std::uint32_t slots, QueueTransport& wire, bool lead)
-        : GroupEngine(slots, 32U), link(wire), selecting(lead) {}
+    ScoredEngine(std::uint32_t slots, QueueTransport& wire, bool lead, std::uint32_t chunk = 32U)
+        : GroupEngine(slots, chunk), link(wire), selecting(lead) {}
 
     QueueTransport& link;
     bool selecting, device_candidate = true;
@@ -593,6 +621,7 @@ std::uint64_t run_pair(std::uint32_t n, std::uint32_t kmax, bool local = true, b
     const bool wide = lane_spec != sv::PairLaneSpec::legacy;
     const auto slots = wide ? n : 8U;
     Engine e0(slots, 4), e1(slots, 4);
+    e0.allow_whole = e1.allow_whole = true;
     auto cc = config(kmax, 4, eager);
     cc.slots = slots;
     cc.lane_spec = lane_spec;
@@ -735,18 +764,152 @@ std::vector<std::string> run_deferred_context_pair(sv::DraftContextPolicy policy
     return lead.log;
 }
 
+// The pair's sampled capability admits the deferred draft context for its greedy lanes (G09b): sampled lanes run
+// scored rounds (their tapes are always settled), greedy lanes defer while the cohort is wider than the draft regime.
+// Greedy ids equal solo, coupled sampled ids equal serial sampling, both ranks make the same calls.
+void deferred_context_sampled_pair() {
+    using ScoredDeferred = DeferredContext<ScoredEngine>;
+    constexpr std::uint32_t slots = 8U;
+    const auto policy = sv::DraftContextPolicy::resolve(4U, true, true, true, slots, 64U, 16384U);
+    check(policy.rows_per_slot != 0U && std::string_view(policy.reason) == "admitted-greedy-lanes",
+          "sampled capability admits the tape for greedy lanes");
+    auto cc = config(3U, 64U);
+    cc.lane_spec = sv::PairLaneSpec::speculate;
+    cc.lane_spec_regime = true;
+    cc.batch_mtp = true;
+    cc.sampled_windows = true;
+    cc.draft_context = policy;
+    auto schedule = gs::glm_cohort_scheduling(cc);
+    schedule.exact_schedule = true;
+    schedule.learn_cost = false;
+    auto wire = std::make_shared<Wire>();
+    QueueTransport t0(wire, 0), t1(wire, 1);
+    ScoredDeferred lead(slots, t0, true, 64U), peer(slots, t1, false, 64U);
+    auto lead_backend = gs::make_glm_cohort(lead, cc);
+    auto peer_backend = gs::make_glm_cohort(peer, cc);
+    sv::ReplicaOptions options;
+    options.local_ops = true;
+    options.collective_reads = true;
+    options.window_scores_on_lead = true;
+    std::string follower_error;
+    std::thread follower([&] {
+        try {
+            (void)sv::follow_cohort(*peer_backend, t1, options);
+        } catch (const std::exception& e) {
+            follower_error = e.what();
+            t1.abort(follower_error);
+        }
+    });
+    auto reqs = requests(slots);
+    for (std::size_t i = 0; i < reqs.size(); ++i) {
+        auto& r = reqs[i];
+        r.stop.clear();
+        if (i < 2U) {  // sampled, short: the cohort then runs six greedy lanes, wider than the four-lane regime
+            r.sampling = {0.6F, 2U, 1.0F, 0.0F, i + 41U};
+            r.sampler_options.acceptance = strix::SampledAcceptance::coupled;
+            r.max_tokens = 5U;
+        } else {
+            r.max_tokens = i < 4U ? 12U : 28U;  // then four greedy lanes draft again and replay their tapes
+        }
+    }
+    std::vector<sv::CohortResult> results;
+    try {
+        sv::ReplicatedCohort pair(*lead_backend, t0, options);
+        sv::CohortDecoder dec(pair, std::move(schedule));
+        for (const auto& r : reqs) dec.submit(r);
+        dec.run();
+        results = dec.take_finished();
+        pair.close();
+    } catch (const std::exception& e) {
+        check(false, std::string("sampled deferred context lead: ") + e.what());
+        t0.abort(e.what());
+    }
+    follower.join();
+    check(follower_error.empty(), "sampled deferred context peer: " + follower_error);
+    check(results.size() == reqs.size(), "sampled deferred context: every request finished");
+    for (const auto& result : results) {
+        const auto& r = reqs.at(static_cast<std::size_t>(result.id - 100U));
+        check(result.error.empty(), "sampled deferred context: request succeeded (" + result.error + ")");
+        if (r.sampling.temperature == 0.0F) check(result.ids == solo(r), "sampled deferred context: greedy ids match solo");
+        else check(result.ids == solo_sampled(r), "sampled deferred context: coupled sampled ids match serial sampling");
+    }
+    check(lead.log == peer.log && lead.ctx == peer.ctx, "sampled deferred context: identical pair calls and commits");
+    check(lead.retained_rows > 0U && lead.reseed_rows > 0U, "greedy lanes deferred and replayed beside sampled capability");
+}
+
+// Opt-in per-request lookup in the GLM cohort (G09a): the shared lane drafter continues or replaces the MTP chain's
+// proposal; ids stay the target's greedy picks, both ranks replay the same windows, each lane indexes only its own
+// request. Returns the drafted / accepted totals.
+std::pair<std::uint64_t, std::uint64_t> run_lookup_pair(bool lookup) {
+    const std::string name = std::string("lookup pair ") + (lookup ? "on" : "off");
+    auto cc = config(3U, 4U);
+    cc.context_lookup = lookup;
+    auto schedule = gs::glm_cohort_scheduling(cc);
+    check(schedule.context_draft == lookup, name + ": scheduling binds the lookup switch");
+    auto wire = std::make_shared<Wire>();
+    QueueTransport t0(wire, 0), t1(wire, 1);
+    Engine e0(8U, 4U), e1(8U, 4U);
+    auto b0 = gs::make_glm_cohort(e0, cc);
+    auto b1 = gs::make_glm_cohort(e1, cc);
+    sv::ReplicaOptions options;
+    options.local_ops = true;
+    options.collective_reads = true;
+    std::string follower_error;
+    std::thread follower([&] {
+        try {
+            (void)sv::follow_cohort(*b1, t1, options);
+        } catch (const std::exception& e) {
+            follower_error = e.what();
+        }
+    });
+    auto reqs = requests(6U);
+    std::vector<sv::CohortResult> res;
+    try {
+        sv::ReplicatedCohort rep(*b0, t0, options);
+        sv::CohortDecoder dec(rep, std::move(schedule));
+        for (const auto& r : reqs) dec.submit(r);
+        dec.run();
+        res = dec.take_finished();
+        rep.close();
+    } catch (const std::exception& e) {
+        check(false, name + ": rank 0 threw " + e.what());
+        t0.abort("rank 0 failed");
+    }
+    follower.join();
+    check(follower_error.empty(), name + ": rank 1 finished cleanly (" + follower_error + ")");
+    check_results(res, reqs, name);
+    check(e0.log == e1.log && e0.ctx == e1.ctx, name + ": both ranks made the same calls and commits");
+    std::pair<std::uint64_t, std::uint64_t> totals{};
+    for (const auto& r : res) {
+        totals.first += r.drafted;
+        totals.second += r.accepted;
+    }
+    return totals;
+}
+
+void cohort_lookup() {
+    const auto off = run_lookup_pair(false);
+    const auto on = run_lookup_pair(true);
+    check(off != on, "the lookup drafter changes the proposed windows (and only them)");
+    std::cerr << "lookup pair drafted/accepted off " << off.first << "/" << off.second << " on " << on.first << "/"
+              << on.second << '\n';
+}
+
 void deferred_draft_context() {
     constexpr auto admitted = sv::DraftContextPolicy::resolve(4U, true, true, false, 8U, 4096U, 16384U);
     static_assert(admitted.rows_per_slot == 256U && admitted.defers(5U) && !admitted.defers(4U));
     static_assert(sv::DraftContextPolicy::resolve(0U, true, true, false, 8U, 4096U, 16384U).rows_per_slot == 0U);
     static_assert(sv::DraftContextPolicy::resolve(4U, false, true, false, 8U, 4096U, 16384U).rows_per_slot == 0U);
     static_assert(sv::DraftContextPolicy::resolve(4U, true, false, false, 8U, 4096U, 16384U).rows_per_slot == 0U);
-    static_assert(sv::DraftContextPolicy::resolve(4U, true, true, true, 8U, 4096U, 16384U).rows_per_slot == 0U);
+    // The sampled capability admits the tape (greedy lanes defer; sampled lanes never do).
+    static_assert(sv::DraftContextPolicy::resolve(4U, true, true, true, 8U, 4096U, 16384U).rows_per_slot == 256U);
     static_assert(sv::DraftContextPolicy::resolve(4U, true, true, false, 4U, 4096U, 16384U).rows_per_slot == 0U);
     const auto incumbent = run_deferred_context_pair<Engine>({});
     check(run_deferred_context_pair<DeferredEngine>({}) == incumbent,
           "GLM draft-context OFF executes the incumbent call trace byte for byte");
     (void)run_deferred_context_pair<DeferredEngine>(admitted);
+    deferred_context_sampled_pair();
+    cohort_lookup();
 
     // Check bounded storage without making the engine fixture generate beyond the context.
     sv::DraftContextTape tape(2U, {1U, 1U, "admitted"});
@@ -797,6 +960,7 @@ void run_group(std::uint32_t n, std::uint32_t chunk, bool on, bool supported = t
     std::cerr << name << '\n';
     GroupEngine eng(8, chunk);
     eng.supported = supported;
+    eng.allow_whole = true;
     const auto cc = config(3U, chunk);
     auto backend = gs::make_glm_cohort(eng, cc);
     auto sched = gs::glm_cohort_scheduling(cc);
@@ -977,6 +1141,113 @@ void wide_target() {
     }
 }
 
+// A non-finite flag inside a verify window the decoder trims (stop id, cancel) before that row: the rows before the first
+// flag commit cleanly and the same on both ranks (flags are merged), a keep that reaches a flagged row is still the request
+// abort (as plain greedy), and nothing changes for a finite window. Both the legacy and the wide cohort.
+struct FlagLane {
+    std::vector<std::uint32_t> tokens, ids, flags;  // window inputs (x0, drafts), scripted verify ids and flags
+    std::uint32_t keep = 0;                         // the decoder's keep (the stop id / cancel trim)
+};
+enum class Flagged { clean, aborted, kept_past };
+struct FlagResult {
+    Flagged kind = Flagged::clean;
+    std::vector<std::size_t> frontier;  // per lane: committed context length of the engine
+    std::vector<std::uint64_t> position;
+    std::vector<std::string> log;
+};
+
+FlagResult flag_window(bool wide, const std::vector<FlagLane>& lanes) {
+    const auto n = static_cast<std::uint32_t>(lanes.size());
+    FakeGlm eng(8U, 0U);
+    gs::CohortDecoderConfig cfg;
+    cfg.slots = 8U;
+    cfg.capacity = 64U;
+    cfg.mtp = true;
+    cfg.kmax = 3U;
+    if (wide) {
+        cfg.batch_mtp = true;
+        cfg.lane_spec = sv::PairLaneSpec::speculate;
+        cfg.draft_lookahead = true;
+    }
+    gs::GlmCohortDecoder decoder(eng, cfg);
+    std::vector<strix::session::SlotRows> windows;
+    std::vector<std::uint32_t> tokens, keep, pick;
+    std::vector<std::uint32_t> scripted_id, scripted_flag;
+    for (std::uint32_t i = 0; i < n; ++i) {
+        const std::uint32_t prompt[] = {3U + i};
+        (void)decoder.prefill_slot_first(i, prompt, true);
+        windows.push_back({i, static_cast<std::uint32_t>(lanes[i].tokens.size())});
+        tokens.insert(tokens.end(), lanes[i].tokens.begin(), lanes[i].tokens.end());
+        scripted_id.insert(scripted_id.end(), lanes[i].ids.begin(), lanes[i].ids.end());
+        scripted_flag.insert(scripted_flag.end(), lanes[i].flags.begin(), lanes[i].flags.end());
+        keep.push_back(lanes[i].keep);
+    }
+    pick.resize(tokens.size());
+    eng.tamper = [&](std::size_t row, std::uint32_t& id, std::uint32_t& flag) {
+        id = scripted_id.at(row);
+        flag = scripted_flag.at(row);
+    };
+    FlagResult out;
+    decoder.stage_slot_rows(windows, tokens, pick);
+    try {
+        decoder.commit_slot_rows(windows, tokens, keep);
+    } catch (const std::runtime_error&) {
+        out.kind = Flagged::aborted;
+    } catch (const std::logic_error&) {
+        out.kind = Flagged::kept_past;
+    }
+    for (std::uint32_t i = 0; i < n; ++i) {
+        out.frontier.push_back(eng.ctx.at(i).size());
+        out.position.push_back(decoder.position(i));
+    }
+    out.log = eng.log;
+    return out;
+}
+
+void flagged_prefix_after_stop() {
+    // x0 = 7 then drafts 42, 43; the target repeats them (ids 42, 43, then a bonus 99): a full greedy window of 3 rows
+    const std::vector<std::uint32_t> in3{7U, 42U, 43U}, id3{42U, 43U, 99U};
+    for (const bool wide : {false, true}) {
+        const std::string w = wide ? "wide: " : "legacy: ";
+        const auto same = [&](const std::string& name, const FlagResult& r, Flagged kind, std::size_t committed) {
+            check(r.kind == kind, w + name + ": outcome");
+            if (kind == Flagged::clean && !r.frontier.empty())
+                check(r.frontier[0] == 1U + committed && r.position[0] == 1U + committed, w + name + ": committed rows");
+        };
+        // the audit's case: inputs [7, 42], target [42, 17], flags [0, 1], stop id 42 at row 0 (keep 1)
+        same("stop before the flagged row 1", flag_window(wide, {{{7U, 42U}, {42U, 17U}, {0U, 1U}, 1U}}), Flagged::clean, 1U);
+        same("flag at row 1, stop at row 1 (keep 2)", flag_window(wide, {{in3, id3, {0U, 1U, 0U}, 2U}}), Flagged::aborted, 0U);
+        same("flag at row 2 after a stop at row 1", flag_window(wide, {{in3, id3, {0U, 0U, 1U}, 2U}}), Flagged::clean, 2U);
+        same("flag at row 2, keep 3 reaches it", flag_window(wide, {{in3, id3, {0U, 0U, 1U}, 3U}}), Flagged::aborted, 0U);
+        same("flag at row 1, keep 3 passes it", flag_window(wide, {{in3, id3, {0U, 1U, 0U}, 3U}}), Flagged::aborted, 0U);
+        same("flag at row 0, keep 1", flag_window(wide, {{in3, id3, {1U, 0U, 0U}, 1U}}), Flagged::aborted, 0U);
+        same("flag at row 0, cancel (keep 0)", flag_window(wide, {{in3, id3, {1U, 0U, 0U}, 0U}}), Flagged::clean, 0U);
+        same("flag at row 1, cancel (keep 0)", flag_window(wide, {{in3, id3, {0U, 1U, 0U}, 0U}}), Flagged::clean, 1U);
+        same("flag at row 1, stop at row 0, three drafts", flag_window(wide,
+            {{{7U, 42U, 43U, 44U}, {42U, 43U, 44U, 99U}, {0U, 1U, 0U, 1U}, 1U}}), Flagged::clean, 1U);
+        // a rejected draft ends the greedy window at row 1 (ids 42, 43 vs the input 50): a flag beyond it is not needed
+        const std::vector<std::uint32_t> rej{7U, 42U, 50U};
+        same("rejected draft, flag beyond the window", flag_window(wide, {{rej, id3, {0U, 0U, 1U}, 2U}}), Flagged::clean, 2U);
+        same("rejected draft, stop before the flagged row 1", flag_window(wide, {{rej, id3, {0U, 1U, 0U}, 1U}}), Flagged::clean, 1U);
+        same("rejected draft, keep reaches the flagged row", flag_window(wide, {{rej, id3, {0U, 1U, 0U}, 2U}}), Flagged::aborted, 0U);
+        same("rejected draft, keep past the greedy window (finite)", flag_window(wide, {{rej, id3, {0U, 0U, 0U}, 3U}}),
+             Flagged::kept_past, 0U);
+        // finite windows are untouched: every keep up to the greedy window commits the greedy rows
+        for (std::uint32_t keep = 0; keep <= 3U; ++keep)
+            same("finite window keep " + std::to_string(keep), flag_window(wide, {{in3, id3, {0U, 0U, 0U}, keep}}), Flagged::clean, 3U);
+        // a second lane of the same pass is unaffected by the cut lane: it commits its full window and keeps drafting
+        const auto two = flag_window(wide, {{in3, id3, {0U, 1U, 0U}, 1U}, {in3, id3, {0U, 0U, 0U}, 3U}});
+        check(two.kind == Flagged::clean && two.frontier[0] == 2U && two.frontier[1] == 4U, w + "two lanes: the cut lane does not hold its neighbour");
+        check(std::ranges::none_of(two.log, [](const std::string& l) { return l == "spec_draft 0"; }),
+              w + "two lanes: a cut lane drafts nothing");
+        check(std::ranges::any_of(two.log, [](const std::string& l) { return l.starts_with("spec_draft 1") || l.starts_with("draft batch"); }),
+              w + "two lanes: the finite lane still drafts");
+        // an aborting neighbour still fails the pass
+        const auto bad = flag_window(wide, {{in3, id3, {0U, 1U, 0U}, 1U}, {in3, id3, {0U, 0U, 1U}, 3U}});
+        check(bad.kind == Flagged::aborted, w + "two lanes: a kept flagged row of one lane aborts the pass");
+    }
+}
+
 static void graph_binding() {
     struct Row { unsigned slot; std::uint64_t pos; };
     struct Segment { unsigned slot, n_rep, cur, row0, n; };
@@ -1071,11 +1342,18 @@ struct RetentionEngine : GroupEngine {
     using GroupEngine::GroupEngine;
     bool allow_store = true;
     bool wmma = false;
+    std::uint64_t wmma_min = 0;
+    std::vector<bool> arithmetic;
     unsigned media_calls = 0;
     mutable std::uint32_t selection_lanes = 0;
-    bool select_turbo_prefill(std::uint64_t, unsigned, bool, std::uint32_t lanes, std::uint32_t) const {
+    bool select_turbo_prefill(std::uint64_t total, unsigned, bool, std::uint32_t lanes, std::uint32_t) const {
         selection_lanes = lanes;
-        return wmma;
+        return wmma && total >= wmma_min;
+    }
+    void prefill_mtp_group(std::span<const std::uint32_t> slots, std::span<const std::span<const std::uint32_t>> prompts,
+                           std::span<std::uint32_t> firsts) {
+        arithmetic.push_back(strix::glm::pf::wmma_x::profile_enabled());
+        GroupEngine::prefill_mtp_group(slots, prompts, firsts);
     }
     std::uint64_t bound_request = 0;
     void bind_cohort_slot(std::uint32_t, std::uint64_t request, std::span<const std::uint32_t>) {
@@ -1097,9 +1375,54 @@ struct RetentionEngine : GroupEngine {
     std::uint32_t cohort_prefill(std::uint32_t slot, std::span<const std::uint32_t> tokens,
                                  std::uint64_t pos, bool last, bool mtp) {
         ++media_calls;
+        arithmetic.push_back(strix::glm::pf::wmma_x::profile_enabled());
         return mtp ? Engine::prefill_mtp(slot, tokens, pos, last) : Engine::prefill(slot, tokens, pos);
     }
 };
+
+void prefill_arithmetic_by_slot() {
+    using Purpose = sv::CohortBackend::LaneStatePurpose;
+    constexpr unsigned chunk = 4096U;
+    auto cfg = config(3U, chunk);
+    cfg.capacity = 65536U;
+    RetentionEngine engine(cfg.slots, chunk);
+    engine.max_rows = 2U * chunk;
+    engine.wmma = true;
+    engine.wmma_min = 1024U;
+    auto backend = gs::make_glm_cohort(engine, cfg);
+    const std::vector<std::uint32_t> a(chunk, 3U), b(chunk, 7U), short_prompt(32U, 1U);
+    const sv::CohortPrompt group[]{{2U, a}, {5U, b}};
+    backend->prefill_group(group);
+    check(engine.selection_lanes == 2U && engine.arithmetic == std::vector<bool>{true} && engine.group_calls == 1U,
+          "the group uses its physical lane count and a single WMMA scope");
+    for (const auto& member : group) {
+        check(backend->prefill_top(member.lane) == next_id(engine.ctx[member.lane]) &&
+              !backend->capture_lane(member.lane, chunk, Purpose::prompt).owner,
+              "each grouped WMMA slot has its own first token and declines ordinary prefix storage");
+    }
+    engine.arithmetic.clear();
+    const sv::CohortPrompt mixed[]{{2U, short_prompt}, {5U, b}};
+    backend->prefill_group(mixed);
+    check(engine.arithmetic == std::vector<bool>{false, true} && engine.group_calls == 1U &&
+          engine.ctx[2] == short_prompt && engine.ctx[5] == b, "a short member keeps its own arithmetic");
+    engine.wmma = false;
+    backend->prefill_group(group);
+    check(!engine.arithmetic.back() && backend->capture_lane(5U, chunk, Purpose::prompt).owner,
+          "a new exact group clears the slot's previous WMMA identity");
+    engine.arithmetic.clear();
+    for (unsigned i = 0; i < 8U; ++i) {
+        if (i < 4U) {
+            engine.wmma = i == 0U;
+            backend->prefill_scoped(0U, a, i == 0U, 4U * chunk);
+        }
+        engine.wmma = i != 0U;
+        backend->prefill_scoped(1U, b, i == 0U, 8U * chunk);
+        check(!strix::glm::pf::wmma_x::profile_enabled(), "cohort prefill leaves no WMMA scope behind");
+    }
+    check(engine.arithmetic == std::vector<bool>{true,false,true,false,true,false,true,false,false,false,false,false} &&
+          engine.ctx[0].size() == 4U * chunk && engine.ctx[1].size() == 8U * chunk && engine.chunk_ok,
+          "interleaved 16K and 32K prompts keep their original decisions over every chunk");
+}
 
 void prompt_retention_and_media_binding() {
     for (const bool mtp : {false, true}) {
@@ -1108,6 +1431,7 @@ void prompt_retention_and_media_binding() {
         cfg.slots = 64U;
         cfg.capacity = 128U;
         cfg.prefill_chunk = 4U;
+        cfg.solo_whole_prompt = false;  // the incumbent chunk geometry (solo_prefill_parity covers the solo regime)
         cfg.mtp = mtp;
         cfg.lane_spec = sv::PairLaneSpec::plain;
         cfg.media = true;
@@ -1164,8 +1488,229 @@ void prompt_retention_and_media_binding() {
     }
 }
 
+
+// Solo-prefill parity (strix/serve/solo_prefill.hpp) on the GLM cohort route.
+struct LadderEngine : GroupEngine {
+    using GroupEngine::GroupEngine;
+    // The FAST ladder of the fake: pf_wmma is measured only in the CLI geometry (call rows 0 = the engine's own
+    // max-rows calls), one lane, prompts of at least wmma_min rows; any other call rows is "outside measured
+    // execution: chunk" (rank_defaults::report_prefill_wmma).
+    bool fast = true;
+    std::uint64_t wmma_min = 16U;
+    mutable std::vector<std::uint32_t> asked_rows;
+    std::vector<bool> arithmetic;
+    bool select_turbo_prefill(std::uint64_t total, unsigned, bool, std::uint32_t lanes, std::uint32_t rows) const {
+        asked_rows.push_back(rows);
+        return fast && lanes == 1U && rows == 0U && total >= wmma_min;
+    }
+    std::uint32_t prefill_mtp(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t pos0, bool last) {
+        arithmetic.push_back(strix::glm::pf::wmma_x::profile_enabled());
+        return GroupEngine::prefill_mtp(slot, tokens, pos0, last);
+    }
+    std::uint32_t prefill(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t pos0) {
+        arithmetic.push_back(strix::glm::pf::wmma_x::profile_enabled());
+        return GroupEngine::prefill(slot, tokens, pos0);
+    }
+};
+
+void solo_prefill_policy() {
+    using sv::PrefillRegime;
+    // The measured GLM shape: a 31,258-token prompt, chunk 512, a 36,864-position slot.
+    constexpr sv::SoloPrefill on{512U, 36864U, true}, off{512U, 36864U, false}, whole{0U, 36864U, true};
+    static_assert(on.binds() && !off.binds() && !whole.binds());
+    static_assert(on.regime(31258U, 31258U) == PrefillRegime::solo, "a whole opening call is the solo regime");
+    static_assert(on.regime(512U, 31258U) == PrefillRegime::interleaved, "a piece beside decoders is interleaved");
+    static_assert(off.regime(31258U, 31258U) == PrefillRegime::interleaved, "the off switch keeps every prompt chunked");
+    static_assert(whole.regime(1U, 31258U) == PrefillRegime::solo, "chunk 0: whole prompts as before");
+    static_assert(on.admission_rows(PrefillRegime::solo) == 0U && on.admission_rows(PrefillRegime::interleaved) == 512U,
+                  "the ladder sees the CLI's whole-prompt call rows only in the solo regime");
+    static_assert(on.call_rows(PrefillRegime::solo, 0U, 31258U) == 31258U, "solo: the whole piece in one engine call");
+    static_assert(on.call_rows(PrefillRegime::interleaved, 0U, 31258U) == 512U &&
+                  on.call_rows(PrefillRegime::interleaved, 700U, 30000U) == 324U, "interleaved: up to the next chunk multiple");
+    static_assert(on.prompt_slice() == 36864U && off.prompt_slice() == 512U && whole.prompt_slice() == 36864U);
+    static_assert(on.call_chunk(36864U) == 36864U && off.call_chunk(36864U) == 512U);
+    static_assert(on.piece_rule().align == 256U && off.piece_rule().align == 512U &&
+                  sv::SoloPrefill{513U, 36864U, true}.piece_rule().align == 1U);
+    static_assert(!sv::SoloPrefill{36864U, 36864U, true}.binds() &&
+                  sv::SoloPrefill{36864U, 36864U, true}.regime(1U, 2U) == PrefillRegime::solo,
+                  "a chunk that holds the slot: whole calls anyway");
+    static_assert(std::string_view(sv::prefill_regime_name(PrefillRegime::solo)) == "solo");
+
+    // The shared binder: whole-slot slices, chunk pieces beside decoding lanes, accepted by the decoder's checks.
+    sv::CohortConfig bound;
+    bound.prompt_share = 0.0;
+    sv::bind_solo_prefill(bound, on);
+    check(bound.prompt_slice == 36864U && bound.prompt_slice_decoding == 512U && bound.prompt_share == 0.0,
+          "solo binder: a whole-slot slice while nothing decodes, chunk pieces beside decoding lanes");
+    bool valid = true;
+    try {
+        sv::validate_prompt_pieces(bound, on.piece_rule(), on.call_chunk(bound.prompt_slice));
+    } catch (const std::exception&) {
+        valid = false;
+    }
+    check(valid, "solo binder: the bounded pieces pass the shared decoder's validation");
+    sv::CohortConfig chunked;
+    sv::bind_solo_prefill(chunked, off);
+    check(chunked.prompt_slice == 512U && chunked.prompt_slice_decoding == 0U,
+          "STRIX_SERVE_SOLO_WHOLE_PROMPT=0: one chunk per slice, as before");
+    sv::CohortConfig no_chunk;
+    sv::bind_solo_prefill(no_chunk, whole);
+    check(no_chunk.prompt_slice == 36864U && no_chunk.prompt_slice_decoding == 0U, "chunk 0: whole prompts");
+
+    // The GLM scheduling binds it from the decoder config.
+    auto cc = config(3U, 512U);
+    cc.capacity = 36864U;
+    const auto sched = gs::glm_cohort_scheduling(cc);
+    check(sched.prompt_slice == 36864U && sched.prompt_slice_decoding == 512U && sched.prompt_share == 0.0,
+          "GLM cohort: solo prompts in the CLI geometry, the 512 chunk only beside decoding lanes");
+    cc.solo_whole_prompt = false;
+    const auto legacy = gs::glm_cohort_scheduling(cc);
+    check(legacy.prompt_slice == 512U && legacy.prompt_slice_decoding == 0U, "GLM cohort off switch: the incumbent slices");
+}
+
+// The decoder's regime per prompt: what reaches the engine and the ladder, and that every regime ends in the same
+// context (EXACT: the fake's ids are a function of the context only; the GLM EXACT cores give one bit pattern for any
+// call rows, X3 == TM16, so only the schedule differs).
+void solo_prefill_decoder() {
+    constexpr std::uint32_t chunk = 4U;
+    const std::vector<std::uint32_t> prompt = [] {
+        std::vector<std::uint32_t> p(37U);
+        for (std::uint32_t i = 0; i < p.size(); ++i) p[i] = (i * 11U + 3U) % kVocab;
+        return p;
+    }();
+    auto cfg = config(3U, chunk);
+    cfg.capacity = 128U;
+    LadderEngine whole_eng(cfg.slots, chunk), split(cfg.slots, chunk), cold(cfg.slots, chunk);
+    whole_eng.allow_whole = split.allow_whole = true;
+    auto backend = gs::make_glm_cohort(whole_eng, cfg);
+    auto split_backend = gs::make_glm_cohort(split, cfg);
+    // Solo HTTP prefill (no other lane decodes: the scheduler hands the whole prompt): one engine call, admitted to
+    // pf_wmma with the CLI's call rows, the whole call inside the WMMA scope.
+    backend->prefill_request(0U, prompt, true, sv::CohortPrefillScope{.prompt_rows = prompt.size(), .final = true});
+    check(whole_eng.prefill_calls == 1U && whole_eng.whole_calls == 1U && whole_eng.chunk_ok,
+          "solo prefill: the whole prompt in ONE engine call (the rank CLI's geometry)");
+    check(whole_eng.asked_rows == std::vector<std::uint32_t>{0U} && whole_eng.arithmetic == std::vector<bool>{true},
+          "solo prefill: the ladder is asked with the CLI's call rows and admits pf_wmma in FAST");
+    check(!strix::glm::pf::wmma_x::profile_enabled(), "solo prefill leaves no WMMA scope behind");
+    check(backend->prefill_top(0U) == next_id(prompt), "solo prefill: the first id of the whole prompt");
+    // Concurrent HTTP prefill (another lane decodes: the scheduler hands pieces): the ladder is asked with the chunk
+    // and declines (the measured regime is the CLI's), every engine call is one chunk at a chunk multiple, also when
+    // the decoders finish and the rest of the prompt arrives in one piece.
+    const auto piece = std::span(prompt).first(2U * chunk);
+    split_backend->prefill_request(0U, piece, true, sv::CohortPrefillScope{.prompt_rows = prompt.size(), .final = false});
+    split_backend->prefill_request(0U, std::span(prompt).subspan(piece.size()), false,
+                                   sv::CohortPrefillScope{.prompt_rows = prompt.size(), .final = true});
+    check(split.asked_rows == std::vector<std::uint32_t>{chunk} &&
+          std::ranges::none_of(split.arithmetic, [](bool w) { return w; }),
+          "interleaved prefill: the ladder sees the chunk and keeps the exact cores");
+    check(split.prefill_calls == (prompt.size() + chunk - 1U) / chunk && split.whole_calls == 0U && split.chunk_ok,
+          "interleaved prefill: chunk calls to the prompt's end, also for a whole remainder");
+    check(split_backend->prefill_top(0U) == backend->prefill_top(0U) && split.ctx[0] == whole_eng.ctx[0],
+          "both regimes end in the same context and first id");
+    // EXACT (the ladder admits nothing): the solo regime still runs one call; the arithmetic stays exact.
+    cold.fast = false;
+    cold.allow_whole = true;
+    auto exact_backend = gs::make_glm_cohort(cold, cfg);
+    exact_backend->prefill_request(3U, prompt, true, sv::CohortPrefillScope{.prompt_rows = prompt.size(), .final = true});
+    check(cold.prefill_calls == 1U && cold.arithmetic == std::vector<bool>{false} && cold.ctx[3] == whole_eng.ctx[0],
+          "EXACT solo prefill: one call on the exact cores, the same context");
+    // The off switch: every prompt in chunks, as before, and the ladder sees the chunk.
+    auto off_cfg = cfg;
+    off_cfg.solo_whole_prompt = false;
+    LadderEngine legacy(cfg.slots, chunk);
+    auto legacy_backend = gs::make_glm_cohort(legacy, off_cfg);
+    legacy_backend->prefill_request(0U, prompt, true, sv::CohortPrefillScope{.prompt_rows = prompt.size(), .final = true});
+    check(legacy.whole_calls == 0U && legacy.chunk_ok && legacy.asked_rows == std::vector<std::uint32_t>{chunk} &&
+          legacy.ctx[0] == whole_eng.ctx[0], "STRIX_SERVE_SOLO_WHOLE_PROMPT=0: chunked calls, the chunk at the ladder");
+    // A restored prefix: the suffix's opening call decides its geometry (whole suffix: one call; arithmetic exact).
+    using Purpose = sv::CohortBackend::LaneStatePurpose;
+    struct Store : LadderEngine {
+        using LadderEngine::LadderEngine;
+        static std::uint64_t prefix_state_bound(std::uint64_t rows) { return rows * sizeof(std::uint32_t); }
+        static bool prefix_store_allowed(std::uint64_t) { return true; }
+        std::vector<std::uint8_t> state_bytes_upto(std::uint32_t slot, std::uint64_t rows) {
+            std::vector<std::uint8_t> bytes(static_cast<std::size_t>(rows) * sizeof(std::uint32_t));
+            std::memcpy(bytes.data(), ctx.at(slot).data(), bytes.size());
+            return bytes;
+        }
+        void restore_state(std::uint32_t slot, const std::vector<std::uint8_t>& bytes, std::uint64_t rows) {
+            ctx.at(slot).resize(static_cast<std::size_t>(rows));
+            std::memcpy(ctx[slot].data(), bytes.data(), bytes.size());
+        }
+    };
+    Store store(cfg.slots, chunk);
+    store.allow_whole = true;
+    store.fast = false;
+    auto store_backend = gs::make_glm_cohort(store, cfg);
+    const auto head = std::span(prompt).first(8U * chunk);
+    store_backend->prefill_request(1U, head, true, sv::CohortPrefillScope{.prompt_rows = head.size(), .final = true});
+    const auto image = store_backend->capture_lane(1U, head.size(), Purpose::prompt);
+    check(image.owner != nullptr, "an aligned EXACT solo prompt is retained");
+    const auto before = store.prefill_calls;
+    check(store_backend->restore_lane(2U, image, head.size()), "the retained trunk restores into another slot");
+    store_backend->prefill_request(2U, std::span(prompt).subspan(head.size()), false,
+                                   sv::CohortPrefillScope{.prompt_rows = prompt.size(), .final = true});
+    check(store.prefill_calls == before + 1U && store.chunk_ok && store.ctx[2] == whole_eng.ctx[0] &&
+          store_backend->prefill_top(2U) == backend->prefill_top(0U),
+          "a restored solo suffix: one call, the cold prompt's context and first id");
+}
+
+// The shared scheduler end to end: a lone long prompt is ONE engine call; a long prompt admitted while another lane
+// decodes runs in chunks; every request's ids equal its solo run.
+void solo_prefill_schedule() {
+    constexpr std::uint32_t chunk = 4U;
+    auto cc = config(0U, chunk);
+    cc.capacity = 256U;
+    sv::CohortRequest lone;
+    lone.id = 7U;
+    for (std::uint32_t k = 0; k < 41U; ++k) lone.prompt.push_back((k * 3U + 1U) % kVocab);
+    lone.max_tokens = 6U;
+    lone.retain = false;
+    {
+        LadderEngine eng(8U, chunk);
+        eng.allow_whole = true;
+        auto backend = gs::make_glm_cohort(eng, cc);
+        sv::CohortDecoder dec(*backend, gs::glm_cohort_scheduling(cc));
+        dec.submit(lone);
+        dec.run();
+        const auto res = dec.take_finished();
+        check(res.size() == 1U && res[0].error.empty() && res[0].ids == solo(lone), "lone prompt: ids == solo run");
+        check(eng.prefill_calls == 1U && eng.whole_calls == 1U && eng.chunk_ok &&
+              eng.asked_rows == std::vector<std::uint32_t>{0U} && eng.arithmetic == std::vector<bool>{true},
+              "lone prompt (no other lane decodes): one whole call in the CLI regime, pf_wmma admitted");
+    }
+    {
+        LadderEngine eng(8U, chunk);
+        eng.allow_whole = true;
+        auto backend = gs::make_glm_cohort(eng, cc);
+        sv::CohortDecoder dec(*backend, gs::glm_cohort_scheduling(cc));
+        sv::CohortRequest decoding;
+        decoding.id = 3U;
+        decoding.prompt = {5U, 6U, 7U};
+        decoding.max_tokens = 48U;
+        decoding.retain = false;
+        dec.submit(decoding);
+        for (int i = 0; i < 3; ++i) dec.step();  // the short request is decoding
+        const auto calls_before = eng.prefill_calls;
+        eng.asked_rows.clear();
+        dec.submit(lone);
+        dec.run();
+        const auto res = dec.take_finished();
+        check(res.size() == 2U && std::ranges::all_of(res, [&](const sv::CohortResult& r) {
+                  return r.error.empty() && r.ids == solo(r.id == lone.id ? lone : decoding);
+              }), "concurrent prompt: every request's ids == its solo run");
+        check(eng.prefill_calls - calls_before >= (lone.prompt.size() + chunk - 1U) / chunk && eng.chunk_ok &&
+              eng.asked_rows == std::vector<std::uint32_t>{chunk},
+              "concurrent prompt (another lane decodes): chunk calls for latency, the chunk at the ladder (declined)");
+    }
+}
+
 int main() {
     try {
+        solo_prefill_policy();
+        solo_prefill_decoder();
+        solo_prefill_schedule();
+        prefill_arithmetic_by_slot();
         prompt_retention_and_media_binding();
         seeded_draft_pricing();
         (void)run_pair(4U, 3U, true, true, true, sv::PairLaneSpec::speculate, false, true);
@@ -1174,6 +1719,7 @@ int main() {
         graph_binding();
         linear_workspace();
         wide_target();
+        flagged_prefix_after_stop();
         retained_target_catchup_uses_drafter_capacity();
         run_pacing();
         run_sampled_pair(1U, strix::SampledAcceptance::coupled);
@@ -1193,6 +1739,7 @@ int main() {
             run_single(n, 3U, 4U);
             run_single(n, 0U, 4U);
             run_single(n, 3U, 4U, false);
+            run_single(n, 3U, 4U, true, false);
         }
         for (const std::uint32_t n : {1U, 2U, 4U, 8U}) {
             run_group(n, 16U, true);

@@ -324,9 +324,97 @@ void test_whole_row_matches_general() {
     }
 }
 
+void test_bounded_top_k() {
+    // Independent full sort on the same rounded z. Explicit IDs run in reverse order to
+    // force replacements even on a flat row. Filtering the sorted subset is the oracle.
+    std::vector<float> logits(4099U);
+    std::vector<std::uint32_t> ids(logits.size()), order(logits.size());
+    for (std::size_t i = 0; i < logits.size(); ++i) {
+        ids[i] = static_cast<std::uint32_t>(2 * (logits.size() - i));
+        order[i] = static_cast<std::uint32_t>(i);
+    }
+    for (const bool tied : {true, false}) {
+        if (!tied)
+            for (std::size_t i = 0; i < logits.size(); ++i) logits[i] = -static_cast<float>((i * 17U) % 317U) / 8.0F;
+        for (const auto k : {1U, 2U, 40U, 1025U, 4099U, UINT32_MAX}) {
+            for (const auto top_p : {1.0F, 0.9F}) {
+                strix::TokenSamplingPolicy p{0.7F, k, top_p, 0.0F, 77U};
+                std::sort(order.begin(), order.end(), [&](std::uint32_t a, std::uint32_t b) {
+                    const double za = strix::token_sampling_logit_offset(logits[a], 0.0F, p.temperature);
+                    const double zb = strix::token_sampling_logit_offset(logits[b], 0.0F, p.temperature);
+                    return za > zb || (za == zb && ids[a] < ids[b]);
+                });
+                std::vector<float> subset;
+                std::vector<std::uint32_t> subset_ids;
+                for (std::size_t i = 0; i < std::min<std::size_t>(k, order.size()); ++i) {
+                    subset.push_back(logits[order[i]]);
+                    subset_ids.push_back(ids[order[i]]);
+                }
+                const auto actual = strix::make_token_distribution(logits, ids, p);
+                auto unbounded = p;
+                unbounded.top_k = 0;
+                const auto expected = strix::make_token_distribution(subset, subset_ids, unbounded);
+                expect(std::ranges::equal(actual.tokens(), expected.tokens()) &&
+                       std::ranges::equal(actual.probabilities(), expected.probabilities()), "top-k support and probability bits");
+                double boundary = 0.0;
+                for (std::size_t i = 0; i < std::min<std::size_t>(3, expected.tokens().size()); ++i) {
+                    boundary += expected.probabilities()[i];
+                    if (boundary >= 1.0) break;
+                    for (const double u : {std::nextafter(boundary, 0.0), boundary})
+                        expect(strix::sample_token_row(logits, ids, p, u) == expected.sample(u), "top-k CDF boundary");
+                }
+            }
+        }
+    }
+    const strix::TokenSamplingPolicy p{1.0F, 2U};
+    const std::array<std::uint32_t, 4> duplicates{7, 7, 4, 8};
+    const std::array<float, 4> late{-1.0F, -2.0F, 1.0F, 0.0F};
+    expect(strix::make_token_distribution(late, duplicates, p).tokens().size() == 2, "duplicates outside top-k");
+    const auto rejected = [&](const std::array<float, 4>& row) {
+        try { (void)strix::make_token_distribution(row, duplicates, p); }
+        catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    expect(rejected({3, 2, 1, 0}), "duplicate retained IDs");
+    expect(rejected({0, 1, 2, -std::numeric_limits<float>::infinity()}), "nonfinite outside top-k");
+}
+
 }  // namespace
 
 int main() {
+    {
+        strix::DryPenalty dry;
+        for (unsigned pass = 0; pass < 2; ++pass) {
+            for (unsigned i = 0; i < 20; ++i) {
+                if (i == 9) dry.push_soft('.');
+                else if (i == 18) dry.push_soft('\n');
+                else dry.push(100 + i);
+                if (!pass) continue;
+                strix::LogitPatch patch;
+                dry.append(patch, 1);
+                if ((i == 8 || i == 17) && patch.size) return 1;
+                if (i == 18 && (dry.echo() != 19 || patch.size != 1 ||
+                    patch.entries[0].token != 119 || patch.entries[0].delta != -40.F)) return 1;
+            }
+        }
+        dry.push(0, true);
+        if (dry.echo()) return 1;
+    }
+    {
+        strix::DryPenalty dry;
+        for (auto id : {1U, 2U, 3U, 7U, 1U, 2U, 3U}) dry.push(id);
+        strix::LogitPatch patch;
+        dry.append(patch);
+        if (patch.size != 1 || patch.entries[0].token != 7 || patch.entries[0].delta != -0.8F) return 1;
+        dry.push(0, true);
+        for (auto id : {1U, 2U, 3U}) dry.push(id);
+        patch = {};
+        dry.append(patch);
+        if (patch.size) return 1;
+        for (unsigned id = 100; id < 4300; ++id) dry.push(id);
+        dry.append(patch);
+        if (patch.size) return 1;
+    }
     test_policy_and_distribution();
     test_history_point_draft();
     test_single_decision();
@@ -336,6 +424,7 @@ int main() {
     test_sequences({0.6F, 0, 1.0F, 0.1F, 0}, "T=0.6 min-p 0.1");
     test_reproducible();
     test_whole_row_matches_general();
+    test_bounded_top_k();
     if (failures) {
         std::cerr << failures << " token sampling check(s) failed\n";
         return 1;

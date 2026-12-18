@@ -1,7 +1,13 @@
+#include "fixtures/halo_topology.hpp"
+#include "strix/deploy/binding.hpp"
 #include "strix/deploy/plan.hpp"
+#include "strix/deploy/minimax_layercut.hpp"
 #include "strix/serve/json.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <span>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -145,6 +151,95 @@ DeviceFacts device(std::uint64_t gib) {
     d.mem_total_bytes = d.mem_free_bytes = gib * GiB; d.unified = true; d.source = "fixture";
     return d;
 }
+void ranked_inventory() {
+    const auto topology = strix::device::parse_topology(halo_fixture::pair);
+    auto small = device(120);
+    small.mem_free_bytes = 116 * GiB;
+    auto large = device(176);
+    large.gfx_target = "gfx1152";
+    large.cu_count = 0;
+    large.mem_free_bytes = 156 * GiB;
+    const auto inventory = bind_topology(topology, {small, large});
+    require(inventory.devices[0].mem_total_bytes == 120 * GiB && inventory.devices[0].mem_free_bytes == 116 * GiB &&
+            inventory.devices[1].mem_total_bytes == 160 * GiB && inventory.devices[1].mem_free_bytes == 140 * GiB &&
+            inventory.topology.nodes[1].placement_bytes() == inventory.devices[1].mem_free_bytes,
+            "rank observations and capped deployment budgets agree");
+    require(topology.nodes[1].arch.empty() && !topology.nodes[0].observation.visible_bytes &&
+            inventory.topology.nodes[1].arch == large.gfx_target, "a projection cannot change the process declaration");
+    Spec spec;
+    spec.context = 65536;
+    spec.slots = 2;
+    spec.link = "usb4auto";
+    spec.topology = "tp2";
+    const auto plan = resolve(spec, inventory.devices, Synthetic{});
+    require(!plan.refused && plan.ranks[0].budget_bytes == 108 * GiB && plan.ranks[1].budget_bytes == 132 * GiB,
+            "the per-rank deployment margin is applied once after usage");
+    const auto local = bind_topology(topology, {large}, 1U);
+    require(local.devices.size() == 1 && local.devices[0].mem_free_bytes == 140 * GiB &&
+            !local.topology.nodes[0].observation.visible_bytes, "local inspection of rank one invents no peer");
+    rejects([&] { (void)bind_topology(topology, {small}); });
+    rejects([&] { (void)bind_topology(topology, {large, small}); });
+    rejects([&] { (void)bind_topology(topology, {small, device(159)}); });
+    large.mem_free_bytes = 16 * GiB;
+    const auto full = bind_topology(topology, {small, large});
+    require(full.devices[1].mem_free_bytes == 0 && resolve(spec, full.devices, Synthetic{}).refused,
+            "an exhausted rank refuses the whole pinned pair");
+}
+
+void ranked_exchange() {
+    Tree tree;
+    tree.put("pair.toml", halo_fixture::pair);
+    Spec spec;
+    spec.context = 2048;
+    spec.link = "usb4auto";
+    spec.topology = "tp2";
+    spec.devices = {device(120), device(176)};
+    spec.devices[0].mem_free_bytes = 116 * GiB;
+    spec.devices[1].gfx_target = "gfx1152";
+    spec.devices[1].mem_free_bytes = 156 * GiB;
+    const Synthetic footprints;
+    const MinimaxLayercutProvider provider(footprints);
+    std::string first;
+    for (unsigned rank = 0; rank < 2; ++rank) {
+        strix::device::reset_process_topology_for_tests();
+        strix::device::keep_topology_command_line({(tree.root / "pair.toml").string(), rank ? "gorgon" : "strix"});
+        const auto& declared = strix::device::process_topology(static_cast<int>(rank), spec.link);
+        const auto peer = 1U - rank;
+        const auto& local = spec.devices[rank];
+        const auto wire = detail::encode_facts(peer, spec.devices[peer]);
+        const auto seen = exchange_pair_facts(rank, local, [&](auto sent, auto received) {
+            const auto payload = std::as_bytes(std::span(&wire, 1));
+            require(sent.size() == payload.size() && received.size() == payload.size(), "unchanged fact wire");
+            std::copy(payload.begin(), payload.end(), received.begin());
+        });
+        require(seen.size() == 2 && seen[0].mem_free_bytes == 116 * GiB && seen[1].mem_free_bytes == 140 * GiB &&
+                !declared.nodes[1].observation.visible_bytes, "both ranks see the same capped peer inventory");
+        const auto plan = resolve_native_route(spec, seen, provider);
+        require(!plan.refused && plan.hash() == resolve_native_route(spec, inspection_devices(spec, rank, local), provider).hash(),
+                "inspection and live exchange agree");
+        if (rank == 0) first = plan.hash();
+        else require(first == plan.hash(), "both participants agree on one deployment");
+        const auto route = strix::serve::parse_json(plan.route_json);
+        const auto& transfers = route.find("options")->as_array().at(0).find("transfers")->as_array();
+        require(transfers.size() == 2, "one transfer envelope per direction");
+        for (const auto& transfer : transfers) {
+            const double bytes = static_cast<double>(transfer.find("bytes")->as_int());
+            const double expected = bytes / 5e6 + 0.06 * provider.layers() * provider.native_pair_prefill()->exchanges_per_layer;
+            require(transfer.find("edges")->size() == 2 && transfer.find("rate")->as_string() == "predicted" &&
+                    std::abs(transfer.find("ms")->as_double() - expected) <= 0.0005, // three decimal places in v1
+                    "both directions price both declared ports with the slowest round trip");
+        }
+        auto measured = spec;
+        measured.link_gbps_measured = 32;
+        measured.link_rtt_us_measured = 25;
+        const auto explicit_route = resolve_native_route(measured, seen, provider);
+        require(!explicit_route.refused && explicit_route.route_json.find("\"rate\":\"measured\"") != std::string::npos &&
+                explicit_route.route_json.find("link:first") == std::string::npos,
+                "explicit transport measurement takes precedence over a striped prediction");
+    }
+    strix::device::reset_process_topology_for_tests();
+}
+
 void decisions() {
     Synthetic provider;
     Spec s; s.context = 65536; s.slots = 2; s.link = "usb4auto";
@@ -211,7 +306,7 @@ void decisions() {
 }
 } // namespace
 int main() try {
-    probes(); specs(); decisions();
+    probes(); specs(); ranked_inventory(); decisions(); ranked_exchange();
     std::cout << "deploy host tests passed\n";
     return 0;
 } catch (const std::exception& e) { env(""); std::cerr << e.what() << '\n'; return 1; }

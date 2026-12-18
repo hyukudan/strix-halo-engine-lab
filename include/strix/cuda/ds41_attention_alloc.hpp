@@ -3,6 +3,7 @@
 #include "strix/ds41_attention.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 #include <sstream>
 #include <string_view>
@@ -12,8 +13,30 @@ namespace strix::ds41::cuda::attn {
 
 using namespace ::strix::ds41::attn;
 
+// ExportCapture reserves the same payload capacity on host and device.
+[[nodiscard]] constexpr std::size_t capture_payload_bytes(std::size_t bytes) {
+    constexpr std::size_t mask = 65536U - 1U;
+    if (bytes > std::numeric_limits<std::size_t>::max() - mask) throw std::overflow_error("capture payload size");
+    return (bytes + mask) & ~mask;
+}
+
 // Rows above kSelDirect use two selection levels over kSelSlice entries.
 inline constexpr unsigned kSelDirect = 8192, kSelSlice = 4096, kSelMaxSlices = 512;
+inline constexpr unsigned kSelDecodeSlices = 128;
+// Incremental decode and unbounded prefill use the short selector. Check the
+// actual index owners before allocating weights or starting the expert service.
+[[nodiscard]] constexpr bool decode_selection_fits(std::span<const LayerAttention> plan, unsigned first, unsigned end,
+                                                   std::uint32_t positions) {
+    if (first >= end || end > plan.size()) return false;
+    for (unsigned l = first; l < end; ++l) {
+        if (!plan[l].owns_index) continue;
+        const auto source = static_cast<std::size_t>(plan[l].kv_source);
+        if (source >= plan.size() || !plan[source].ratio ||
+            positions / plan[source].ratio > kSelDecodeSlices * kSelSlice) return false;
+    }
+    return true;
+}
+
 [[nodiscard]] constexpr std::size_t select_survivor_words(std::uint32_t rows, std::uint32_t max_count, std::uint32_t topk) {
     const std::size_t slices = (std::size_t{max_count} + kSelSlice - 1U) / kSelSlice;
     return max_count > kSelDirect ? std::size_t{rows} * slices * (2U * std::size_t{topk} + 1U) : 0U;
@@ -185,8 +208,9 @@ inline AllocationLedger decode_allocations(const DecodeAllocationOptions& o) {
     if (o.expert_tp) a.add("raw1", W, -1, std::size_t{o.rows} * o.top_k * o.hidden, 4);
     // DeviceBuffer's empty buffers do not allocate.
     if (o.moe_workspace) a.add("moe_ws", W, -1, o.moe_workspace);
-    a.add("pos", W, -1, 8, 8);
-    a.add("kvrows", W, -1, 8U * kHeadDim, 4);
+    const auto capacity = std::max(8U, o.rows);
+    a.add("pos", W, -1, capacity, 8);
+    a.add("kvrows", W, -1, capacity * kHeadDim, 4);
     a.add("router_counters", W, -1, 2, 4);
     a.add("sec_dev", W, -1, std::size_t{o.rows} * (4U * (kKvEntryBytes + kIdxEntryBytes) +
           40U * (4U + kTopK * 4U) + o.cand_stride) + 4096U);

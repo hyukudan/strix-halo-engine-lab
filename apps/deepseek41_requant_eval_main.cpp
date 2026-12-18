@@ -4,6 +4,10 @@
 #include "strix/dist/open_transport.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/ds41_layer.hpp"
+#include "strix/ds41_moe.hpp"
+#include "strix/weight/calib_moments.hpp"
+#include "strix/weight_archive.hpp"
+#include "strix/weight/host_rot_lut_calib.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -12,10 +16,14 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <exception>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <limits>
 #include <map>
+#include <optional>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -36,13 +44,25 @@
 //                                  gen tokens greedily (single steps); F.u32 holds the sequence, F.segs the segments
 //     | --calib F                  single steps with op outputs downloaded: per-channel sums of squares of the
 //                                  inputs of the attention and shared-expert projections (rank 0 writes F)
+//     | --tap-moments-dir DIR [--tap-routed-layer L|A-B|all]
+//                                  single steps, full K x K moments of the dense projections' inputs (one file per layer)
+//                                  and, for a routed layer, per-expert moments of the gate / up input and of the down
+//                                  input (the clamped SwiGLU of the expert, ds41::reference_expert_activation on the
+//                                  model file's experts; base model only). A range or "all" streams layer by layer: one
+//                                  pass over the sequence per routed layer (DeviceForward::reset between passes), its file
+//                                  written and its moments freed before the next, so only one routed layer is resident.
+//       [--tap-experts FIRST:COUNT] per-expert moments of experts [FIRST, FIRST + COUNT) only (the pools see every row):
+//                                  a pass's routed moments scale with COUNT; other windows run as further invocations.
 // Rank 0 and rank 1 must get the same arguments; each writes its own files.
 namespace {
 
 struct Args {
-    std::string model, transport = "emulate", overlay, seq_path, save_ref, compare_ref, out, greedy, calib;
+    std::string model, transport = "emulate", overlay, seq_path, save_ref, compare_ref, out, greedy, calib, tap_moments_dir;
     std::string native_fp8, native_fp8_sites;  // DeviceForwardOptions::native_fp8 / native_fp8_sites (empty: as the options)
     std::uint32_t rank = 0, layers = 40, rows = 8, max_positions = 0, limit = 0;
+    std::string tap_routed_layer_text;
+    std::vector<std::int32_t> tap_routed_layers;  // --tap-routed-layer L | A-B | all: one pass per layer (empty: no routed layer)
+    std::uint32_t tap_expert_first = 0, tap_expert_count = 0;  // --tap-experts FIRST:COUNT (count 0: every expert)
     unsigned connect_timeout = 60;
     bool cb4 = false, tp = false, router_bf16 = false, planar = false, f8 = false;
     std::uint32_t bench = 0;
@@ -102,6 +122,177 @@ struct Calib {
     }
 };
 
+// Full K x K calibration moments tap (strix-calib-moments/v4 & v5 with Kish n_eff for routed experts).
+struct MomentsTap {
+    static constexpr std::size_t kExperts = 384U;
+    std::vector<std::uint32_t> window_ids;
+    std::int32_t routed_layer = -1;
+    std::map<int, strix::weight::calib::MomentSet> layers;
+    std::map<int, std::size_t> layer_windows;
+    std::optional<strix::weight::rot_lut::calib::RoutedConeMoments> routed_cone;
+    std::vector<float> last_ffn_in;
+    // The down projection's input of each routed slot (w2 input: the expert's clamped SwiGLU, F32 before its A8), from
+    // the model file's experts; null experts: not captured (an overlay or native storage changes the experts' bits).
+    const strix::ds41::ExpertTensors* experts = nullptr;
+    std::optional<strix::weight::rot_lut::calib::RoutedConeMoments> down_cone;
+    bool dense = true;  // false: a later pass of the layer-by-layer stream (the dense layers were written by the first)
+    std::size_t expert_first = 0, expert_count = kExperts;  // the per-expert moments held (the pools see every row)
+
+    MomentsTap(std::span<const std::uint32_t> seq, std::int32_t routed_layer_in, const strix::ds41::ExpertTensors* experts_in = nullptr,
+               bool dense_in = true, std::size_t expert_first_in = 0, std::size_t expert_count_in = 0)
+        : window_ids(seq.begin(), seq.end()), routed_layer(routed_layer_in), experts(experts_in), dense(dense_in),
+          expert_first(expert_first_in), expert_count(expert_count_in != 0U ? expert_count_in : kExperts - expert_first_in) {
+        if (expert_first >= kExperts || expert_count > kExperts - expert_first) throw std::invalid_argument("--tap-experts outside the experts");
+    }
+
+    strix::weight::calib::MomentSet& layer_set(int layer) {
+        auto it = layers.find(layer);
+        if (it == layers.end()) {
+            auto [ins, _] = layers.emplace(layer, strix::weight::calib::MomentSet(0U, strix::weight::calib::MomentLayout::full));
+            layer_windows[layer] = ins->second.add_window(window_ids);
+            it = ins;
+        }
+        return it->second;
+    }
+
+    static bool parse_layer(const std::string& label, int& out_layer) {
+        const auto at = label.find('@');
+        if (at == std::string::npos) return false;
+        std::size_t end = at + 1U;
+        while (end < label.size() && label[end] >= '0' && label[end] <= '9') ++end;
+        if (end == at + 1U) return false;
+        out_layer = std::stoi(label.substr(at + 1U, end - (at + 1U)));
+        return true;
+    }
+
+    void add_buffer(const std::string& label, const std::vector<float>& v) {
+        if (v.empty() || label.starts_with("hc_")) return;
+        int layer = -1;
+        if (!parse_layer(label, layer)) return;
+        const std::string p = "blk." + std::to_string(layer) + ".";
+        std::string input_name;
+        std::vector<std::string> consumers;
+        if (!dense && !(layer == routed_layer && label.starts_with("rms_norm@") && label.find("/ffn:") != std::string::npos)) return;
+        if (label.starts_with("rms_norm@") && label.find("/attn:") != std::string::npos) {
+            input_name = "L" + std::to_string(layer) + ".attn_in";
+            consumers = {p + "attn_q_a.weight", p + "attn_kv.weight"};  // the model file's names (ds41 plan)
+        } else if (label.starts_with("rms_norm@") && label.find("/q:") != std::string::npos) {
+            input_name = "L" + std::to_string(layer) + ".q_in";
+            consumers = {p + "attn_q_b.weight"};
+        } else if (label.starts_with("attention@")) {
+            input_name = "L" + std::to_string(layer) + ".o_a_in";
+            consumers = {p + "attn_output_a.weight"};
+        } else if (label.starts_with("o_a@")) {
+            input_name = "L" + std::to_string(layer) + ".o_b_in";
+            consumers = {p + "attn_output_b.weight"};
+        } else if (label.starts_with("rms_norm@") && label.find("/ffn:") != std::string::npos) {
+            if (layer == routed_layer) {
+                last_ffn_in = v;
+                if (!routed_cone) routed_cone.emplace(kExperts, v.size(), expert_first, expert_count);
+                routed_cone->add_pooled(v.data());
+                return;  // exported via RoutedConeMoments with per-expert Kish weights
+            }
+            input_name = "L" + std::to_string(layer) + ".ffn_pool";
+            consumers = {p + "ffn_gate_shexp.weight", p + "ffn_up_shexp.weight"};
+        } else {
+            return;
+        }
+        auto& set = layer_set(layer);
+        auto* in = &set.declare(input_name, static_cast<std::uint32_t>(v.size()), consumers);
+        strix::weight::calib::InputMoments* const targets[] = {in};
+        set.add(layer_windows.at(layer), targets, v.data(), 1U);
+    }
+
+    void add_route(std::int32_t layer, std::span<const std::uint32_t> ids, std::span<const float> weights) {
+        if (layer != routed_layer || !routed_cone || last_ffn_in.empty()) return;
+        const std::size_t n = std::min(ids.size(), weights.size());
+        for (std::size_t i = 0; i < n; ++i) {
+            if (ids[i] < kExperts) routed_cone->add_routed(ids[i], static_cast<double>(weights[i]), last_ffn_in.data());
+        }
+        if (experts == nullptr) return;
+        // w2 inputs: every slot's activation from the same A8 row the device's gate / up read, one thread per slot;
+        // the moments then add in slot order (the result does not depend on the threads)
+        const auto x = strix::ds41::quantize_a8(last_ffn_in);
+        const std::size_t inter = experts->inter;
+        std::vector<float> act(n * inter);
+        std::vector<std::thread> workers;
+        std::vector<std::exception_ptr> failed(n);
+        for (std::size_t i = 0; i < n; ++i)
+            if (ids[i] < kExperts)
+                workers.emplace_back([&, i] {
+                    try {
+                        strix::ds41::reference_expert_activation(*experts, x, ids[i], nullptr, nullptr, act.data() + i * inter);
+                    } catch (...) {
+                        failed[i] = std::current_exception();
+                    }
+                });
+        for (auto& w : workers) w.join();
+        for (const auto& e : failed)
+            if (e) std::rethrow_exception(e);
+        if (!down_cone) down_cone.emplace(kExperts, inter, expert_first, expert_count);
+        for (std::size_t i = 0; i < n; ++i) {
+            if (ids[i] >= kExperts) continue;
+            down_cone->add_pooled(act.data() + i * inter);
+            down_cone->add_routed(ids[i], static_cast<double>(weights[i]), act.data() + i * inter);
+        }
+    }
+
+    void write_dir(const std::string& dir) const {
+        std::filesystem::create_directories(dir);
+        for (const auto& [layer, set] : layers) {
+            if (layer == routed_layer && routed_cone) continue;
+            set.write(dir + "/ds41.L" + std::to_string(layer) + ".moments");
+        }
+        if (routed_layer >= 0 && routed_cone && routed_cone->pooled_rows() > 0U) {
+            strix::weight::calib::MomentSet set(0U, strix::weight::calib::MomentLayout::packed_lower);
+            const std::size_t w = set.add_window(window_ids);
+            const std::uint32_t width = static_cast<std::uint32_t>(routed_cone->width());
+            const std::string p = "blk." + std::to_string(routed_layer) + ".";
+            const std::vector<std::string> pool_c{p + "ffn_gate_shexp.weight", p + "ffn_up_shexp.weight"};
+            auto& pool = set.declare("L" + std::to_string(routed_layer) + ".ffn_pool", width, pool_c);
+            set.set_packed_moments(pool, w, routed_cone->pooled_rows(), 0.0, 0.0, routed_cone->pooled_packed());
+            for (std::size_t e = expert_first; e < expert_first + expert_count; ++e) {
+                const std::vector<std::string> ec{p + "ffn_gate_exps.weight#" + std::to_string(e),
+                                                  p + "ffn_up_exps.weight#" + std::to_string(e)};
+                auto& in = set.declare("L" + std::to_string(routed_layer) + ".exp" + std::to_string(e) + ".in", width, ec);
+                set.set_packed_moments(in, w, routed_cone->rows(e), routed_cone->sum_w(e), routed_cone->sum_w2(e),
+                                       routed_cone->raw_packed(e));
+            }
+            if (down_cone && down_cone->pooled_rows() > 0U) {  // w2 inputs: the activation pool and each expert's
+                const std::uint32_t inter = static_cast<std::uint32_t>(down_cone->width());
+                const std::vector<std::string> act_c{p + "ffn_down_exps.weight"};
+                auto& act_pool = set.declare("L" + std::to_string(routed_layer) + ".act_pool", inter, act_c);
+                set.set_packed_moments(act_pool, w, down_cone->pooled_rows(), 0.0, 0.0, down_cone->pooled_packed());
+                for (std::size_t e = expert_first; e < expert_first + expert_count; ++e) {
+                    const std::vector<std::string> dc{p + "ffn_down_exps.weight#" + std::to_string(e)};
+                    auto& in = set.declare("L" + std::to_string(routed_layer) + ".exp" + std::to_string(e) + ".act", inter, dc);
+                    set.set_packed_moments(in, w, down_cone->rows(e), down_cone->sum_w(e), down_cone->sum_w2(e), down_cone->raw_packed(e));
+                }
+            }
+            set.write(dir + "/ds41.L" + std::to_string(routed_layer) + ".routed.moments");
+        }
+    }
+};
+
+// --tap-routed-layer: one layer "L", a range "A-B" (inclusive) or "all" (every layer of the run), in ascending order.
+std::vector<std::int32_t> parse_routed_layers(const std::string& text, std::uint32_t layers) {
+    const auto number = [&](const std::string& s) {
+        if (s.empty() || s.size() > 4U || !std::all_of(s.begin(), s.end(), [](char ch) { return ch >= '0' && ch <= '9'; }))
+            throw std::invalid_argument("--tap-routed-layer takes L, A-B or all, got '" + text + "'");
+        return static_cast<std::int32_t>(std::stoi(s));
+    };
+    std::int32_t first = 0, last = static_cast<std::int32_t>(layers) - 1;
+    if (text != "all") {
+        const auto dash = text.find('-');
+        first = number(text.substr(0, dash));
+        last = dash == std::string::npos ? first : number(text.substr(dash + 1U));
+    }
+    if (first > last || last >= static_cast<std::int32_t>(layers)) throw std::invalid_argument("--tap-routed-layer outside the run's layers");
+    std::vector<std::int32_t> out;
+    for (std::int32_t l = first; l <= last; ++l) out.push_back(l);
+    return out;
+}
+
 void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport> transport, bool print,
               std::unique_ptr<strix::dist::DeviceExchange> direct = nullptr) {
     const auto t0 = std::chrono::steady_clock::now();
@@ -141,7 +332,7 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
     o.rank = rank;
     o.world = 2;
     o.communicator = &comm;
-    o.op_hashes = !a.calib.empty();
+    o.op_hashes = !a.calib.empty() || !a.tap_moments_dir.empty();
     o.gather_logits = false;  // each rank keeps its slice; the gate combines the slices' statistics offline
     o.weights_overlay = a.overlay;
     o.cb4_overlay = a.cb4;
@@ -152,7 +343,49 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
     if (!a.native_fp8.empty()) o.native_fp8 = a.native_fp8;
     if (!a.native_fp8_sites.empty()) o.native_fp8_sites = a.native_fp8_sites;
     Calib calib;
+    std::optional<MomentsTap> moments_tap;
+    // w2 inputs of the routed layers: the model file's experts (the base model's formats; not with an overlay or native
+    // storage, whose experts the host reference would not reproduce)
+    std::unique_ptr<strix::weights::MappedFile> expert_file;
+    std::optional<strix::ds41::ExpertTensors> expert_view;
+    std::optional<strix::deepseek41::TargetModel> target;
+    const bool base_experts = a.overlay.empty() && a.native_fp8.empty() && !a.cb4;
+    const auto experts_of = [&](std::int32_t layer) -> const strix::ds41::ExpertTensors* {
+        if (layer < 0 || !base_experts) return nullptr;
+        if (!expert_file) {
+            target = strix::deepseek41::validate_target(strix::deepseek41::read_file(a.model));
+            expert_file = std::make_unique<strix::weights::MappedFile>(a.model);
+        }
+        const auto span_of = [&](const std::string& name) {
+            for (const auto& t : target->manifest.tensors)
+                if (t.name == name) {
+                    if (t.absolute_offset + t.byte_size > expert_file->size()) throw std::runtime_error("model file shorter than " + name);
+                    return std::span<const std::uint8_t>(expert_file->data() + t.absolute_offset, t.byte_size);
+                }
+            throw std::runtime_error("model file has no " + name);
+        };
+        const std::string p = "blk." + std::to_string(layer) + ".";
+        strix::ds41::ExpertTensors t;  // the target's routed storage: IQ2_XXS gate / up, Q2_K down (ExpertTensors defaults)
+        t.gate = span_of(p + "ffn_gate_exps.weight");
+        t.up = span_of(p + "ffn_up_exps.weight");
+        t.down = span_of(p + "ffn_down_exps.weight");
+        t.hidden = target->config.hidden_size;
+        t.inter = target->config.moe_intermediate_size;
+        t.limit = static_cast<float>(target->config.swiglu_limit);
+        expert_view = t;
+        return &*expert_view;
+    };
+    const std::vector<std::int32_t> routed_passes = a.tap_routed_layers.empty() ? std::vector<std::int32_t>{-1} : a.tap_routed_layers;
     if (!a.calib.empty() && rank == 0U) o.buffer_tap = [&](const std::string& l, const std::vector<float>& v) { calib.add(l, v); };
+    if (!a.tap_moments_dir.empty() && rank == 0U) {
+        moments_tap.emplace(seq, routed_passes.front(), experts_of(routed_passes.front()), true, a.tap_expert_first, a.tap_expert_count);
+        if (routed_passes.front() >= 0 && !base_experts)
+            std::printf("tap: routed w2 inputs not captured (overlay / native storage: the host reference reads the base experts)\n");
+        o.buffer_tap = [&](const std::string& l, const std::vector<float>& v) { moments_tap->add_buffer(l, v); };
+        o.route_tap = [&](std::int32_t layer, std::span<const std::uint32_t> ids, std::span<const float> w) {
+            moments_tap->add_route(layer, ids, w);
+        };
+    }
     strix::deepseek41::DeviceForward fwd(a.model, o);
     const auto V = 129280U;
     const auto slice = strix::ds41::vocab_slice(V, 2U, rank);
@@ -236,17 +469,37 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
         return;
     }
 
-    if (!a.calib.empty()) {  // single steps with the op outputs downloaded
-        for (std::size_t pos = 0; pos < seq.size(); ++pos) {
-            (void)fwd.step(seq[pos]);
-            if (print && (pos % 64U == 0U || pos + 1U == seq.size())) {
-                std::printf("calib pos %zu (%.1f s)\n", pos, elapsed());
+    if (!a.calib.empty() || !a.tap_moments_dir.empty()) {  // single steps with the op outputs downloaded
+        // one pass per routed layer of the stream (both ranks run every pass: the steps are collective)
+        const std::size_t passes = a.tap_moments_dir.empty() ? 1U : routed_passes.size();
+        for (std::size_t pass = 0; pass < passes; ++pass) {
+            const std::int32_t routed = a.tap_moments_dir.empty() ? -1 : routed_passes[pass];
+            if (pass > 0U) {
+                fwd.reset();  // a new sequence: the same positions again
+                if (rank == 0U) moments_tap.emplace(seq, routed, experts_of(routed), false, a.tap_expert_first, a.tap_expert_count);
+            }
+            for (std::size_t pos = 0; pos < seq.size(); ++pos) {
+                (void)fwd.step(seq[pos]);
+                if (print && (pos % 64U == 0U || pos + 1U == seq.size())) {
+                    std::printf("calib pos %zu (%.1f s)%s\n", pos, elapsed(),
+                                routed >= 0 ? (" routed layer " + std::to_string(routed)).c_str() : "");
+                    std::fflush(stdout);
+                }
+            }
+            if (rank != 0U) continue;
+            if (!a.calib.empty() && pass == 0U) {
+                calib.write(a.calib);
+                std::printf("wrote %s (%zu inputs, %zu positions)\n", a.calib.c_str(), calib.sums.size(), seq.size());
+            }
+            if (moments_tap) {
+                moments_tap->write_dir(a.tap_moments_dir);
+                std::printf("wrote full moments to %s (%zu dense layers%s%s, %zu positions)\n", a.tap_moments_dir.c_str(),
+                            moments_tap->dense ? moments_tap->layers.size() : 0U,
+                            routed >= 0 ? (" + routed layer " + std::to_string(routed)).c_str() : "",
+                            moments_tap->down_cone ? " with w2 inputs" : "", seq.size());
+                moments_tap.reset();  // this layer's moments freed before the next pass
                 std::fflush(stdout);
             }
-        }
-        if (rank == 0U) {
-            calib.write(a.calib);
-            std::printf("wrote %s (%zu inputs, %zu positions)\n", a.calib.c_str(), calib.sums.size(), seq.size());
         }
         return;
     }
@@ -352,16 +605,29 @@ int main(int argc, char** argv) try {
         else if (s == "--out") a.out = next();
         else if (s == "--greedy") a.greedy = next();
         else if (s == "--calib") a.calib = next();
+        else if (s == "--tap-moments-dir") a.tap_moments_dir = next();
+        else if (s == "--tap-routed-layer") a.tap_routed_layer_text = next();
+        else if (s == "--tap-experts") {
+            const std::string w = next();
+            const auto colon = w.find(':');
+            if (colon == std::string::npos) throw std::invalid_argument("--tap-experts takes FIRST:COUNT");
+            a.tap_expert_first = static_cast<std::uint32_t>(std::stoul(w.substr(0, colon)));
+            a.tap_expert_count = static_cast<std::uint32_t>(std::stoul(w.substr(colon + 1U)));
+            if (a.tap_expert_count == 0U) throw std::invalid_argument("--tap-experts: COUNT must be at least 1");
+        }
         else if (s == "--connect-timeout") a.connect_timeout = static_cast<unsigned>(std::stoul(next()));
         else if (a.model.empty()) a.model = s;
         else throw std::invalid_argument("unknown argument " + s);
     }
-    const int modes = !a.save_ref.empty() + !a.compare_ref.empty() + !a.greedy.empty() + !a.calib.empty() + (a.bench != 0U);
+    const int modes = !a.save_ref.empty() + !a.compare_ref.empty() + !a.greedy.empty() + !a.calib.empty() +
+                      !a.tap_moments_dir.empty() + (a.bench != 0U);
     if (a.model.empty() || modes < 1 || (a.greedy.empty() && a.seq_path.empty()) || a.rows < 1U ||
         a.rows > strix::deepseek41::DeviceForward::max_window_rows || ((!a.compare_ref.empty() || !a.greedy.empty()) && a.out.empty()) ||
         (modes > 1 && !(modes == 2 && !a.save_ref.empty() && !a.compare_ref.empty())))
         throw std::invalid_argument("usage: strix-deepseek41-requant-eval MODEL.gguf --rank R --transport usb4auto|emulate [--overlay O] "
-                                    "--seq S.u32 (--save-ref DIR | --compare-ref DIR --out F) | --greedy PROMPTS --out F | --calib F");
+                                    "--seq S.u32 (--save-ref DIR | --compare-ref DIR --out F) | --greedy PROMPTS --out F | --calib F | "
+                                    "--tap-moments-dir DIR [--tap-routed-layer L|A-B|all] [--tap-experts FIRST:COUNT]");
+    if (!a.tap_routed_layer_text.empty()) a.tap_routed_layers = parse_routed_layers(a.tap_routed_layer_text, a.layers);
     if (a.transport == "emulate") {
         auto [t0, t1] = strix::dist::memory_pair();
         std::exception_ptr failure;

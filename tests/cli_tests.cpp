@@ -1,7 +1,9 @@
 #include "strix/cli/cli.hpp"
+#include "strix/device/gate.hpp"
 #include "strix/cli/registry_root.hpp"
 #include "strix/pair/mode.hpp"
 #include "strix/profile/pair_mode.hpp"
+#include "strix/profile/rot_lut.hpp"
 #include "strix/deploy/route.hpp"
 #include "strix/serve/json.hpp"
 #include "../src/cli/detail.hpp"
@@ -69,6 +71,50 @@ private:
     }
 };
 
+void model_catalog(const fs::path& data) {
+    const auto entries = strix::model_registry::load((data / "models/registry.toml").string());
+    const auto matrix = support::load(data / "support/matrix.toml");
+    const auto catalog = strix::model::bindings();
+    const auto routes = strix::model::launch_routes();
+    require(catalog.size() == entries.size(), "one binding per registry description");
+    for (const auto& entry : entries) {
+        const auto bound = [&](const auto& row) { return row.describes(entry); };
+        require(std::ranges::count_if(catalog, bound) == 1, "model binding and registry disagree");
+        const auto& binding = *std::ranges::find_if(catalog, bound);
+        auto wrong = entry;
+        wrong.family += "_other";
+        require(!binding.describes(wrong), "description ID alone cannot admit a different family");
+        if (entry.family == "qwen35" || entry.id == "inkling2_small")
+            require(binding.engine_key.empty(), "no implicit dense or inspection-only service");
+        if (entry.id == "inkling2_mini")
+            require(binding.engine_key == entry.family, "Mini keeps the family installer key");  // factories.install("inkling2")
+    }
+    for (const auto& route : routes) {
+        const bool serving = route.function == "serve";
+        const auto accepts = [&](const auto& entry) { return route.matches(entry, serving, route.backend); };
+        const auto entry = std::ranges::find_if(entries, accepts);
+        require(entry != entries.end(), "launcher source absent from registry");
+        auto missing_app = *entry;
+        missing_app.apps.clear();
+        require(!accepts(missing_app) && !route.matches(*entry, !serving, {}) &&
+                !route.matches(*entry, serving, "absent"), "launcher requires source, function and backend");
+        require(std::ranges::any_of(matrix.rows, [&](const auto& row) {
+            return row.family == route.family && row.backend == route.backend && row.function == route.function;
+        }), "launcher has no matching support contract");
+    }
+    // Sharing a source or changing a known ID's family cannot confer admission.
+    for (auto entry : entries) {
+        if (entry.id != "inkling2_small") continue;
+        for (const auto& route : routes) {
+            entry.apps = {std::string(route.source)};
+            require(!route.matches(entry, false, {}), "inspection-only shape inherited a Mini route");
+            entry.id = "qwen3_8_27b";
+            require(!route.matches(entry, false, {}), "known ID changed family");
+            entry.id = "inkling2_small";
+        }
+    }
+}
+
 void parsing() {
     require(parse({"--version"}).verb == Verb::version, "version alias");
     require(parse({"version"}).verb == Verb::version, "version command");
@@ -76,6 +122,47 @@ void parsing() {
                                 "model path.gguf", "--json"});
     require(request.host == "::1" && request.port == "9000" && !request.json &&
             request.args == std::vector<std::string>{"model path.gguf", "--json"}, "passthrough boundary");
+    require(parse({"run", "fixture-qwen", "--rot-lut", "auto"}).rot_lut == "auto" &&
+            parse({"serve", "fixture-qwen", "--rot-lut=off"}).rot_lut == "off" &&
+            parse({"run", "fixture-qwen", "--rot-lut-pack", "my pack"}).rot_lut == "my pack", "rot-lut aliases");
+    refuses([] { (void)parse({"run", "fixture-qwen", "--rot-lut="}); }, "requires");
+    refuses([] { (void)parse({"run", "fixture-qwen", "--rot-lut=auto", "--rot-lut-pack", "p"}); }, "duplicate");
+    namespace regular = strix::weight::rot_lut::family;
+    namespace hybrid = strix::weight::hybrid_rot_lut;
+    const auto read = [](const char* key) {
+        const auto* v = strix::levers::raw(key);
+        return std::string(v ? v : "");
+    };
+    const auto old = read(regular::kPackEnv), old_hybrid = read(hybrid::kPackEnv);
+    std::ostringstream log;
+    {
+        strix::profile::rot_lut::Scope outer;
+        outer.apply("test.pack", "qwen", "", {}, nullptr, {}, log);
+        require(read(regular::kPackEnv) == "test.pack" && read(hybrid::kPackEnv).empty(), "manifest pack");
+        for (auto family : {"glm5", "deepseek41", "minimax"}) {
+            strix::profile::rot_lut::Scope inner;
+            inner.apply("overlay.pack", family, "", {}, nullptr, {}, log);
+            require(read(regular::kPackEnv).empty() && read(hybrid::kPackEnv) == "overlay.pack", "hybrid pack");
+            strix::profile::rot_lut::Scope disabled;
+            disabled.apply("off", family, "", {}, nullptr, {}, log);
+            require(read(hybrid::kPackEnv).empty(), "off overrides environment");
+        }
+        strix::profile::rot_lut::Scope discovery;
+        discovery.apply("auto", "qwen", "", {}, nullptr, {}, log);
+        require(read(regular::kPackEnv) == "off", "auto without sibling");
+    }
+    require(read(regular::kPackEnv) == old && read(hybrid::kPackEnv) == old_hybrid, "restore pack environment");
+    const auto init = parse({"devices", "init", "--output", "cards.toml"});
+    require(init.devices_init && init.devices == "cards.toml", "devices init output");
+    refuses([] { (void)parse({"devices", "--output", "cards.toml"}); }, "unexpected");
+    strix::device::Visible gpu;
+    gpu.pci = "0000:03:00.0";
+    gpu.arch = "gfx1151";
+    gpu.name = "GPU \"A\"";
+    const auto cards = strix::device::parse_declaration(devices_toml({gpu}));
+    require(cards.devices.size() == 1 && cards.devices.front().pci == gpu.pci &&
+            cards.devices.front().name == gpu.name && !cards.devices.front().planned, "round-trip detected GPU");
+    refuses([] { (void)devices_toml({}); }, "no GPUs");
     const auto pair = parse({"serve", "fixture-qwen", "--pair", "--replica", "first:8080",
                              "--replica", "second:8080", "--profile", "exact", "--print-effective-config"});
     require(pair.pair && pair.pair_replicas == std::vector<std::string>{"first:8080", "second:8080"} &&
@@ -125,6 +212,9 @@ void inspection(const fs::path& data, const Probes& probes, const ExecutableExis
     require(planned.find("kind")->as_string() == "plan" && !planned.find("measurement")->as_bool() &&
             planned.find("status")->as_string() == "refused" && planned.find("device_budgets")->size() == 1,
             "plan reports budgets and preserves unknown admission");
+    const auto& ceiling = planned.find("device_budgets")->as_array().front();
+    require(ceiling.find("planned")->as_bool() && ceiling.find("arch")->as_string() == "gfx1151" &&
+            ceiling.find("unified")->as_bool(), "profile-only CLI shape retains planning status and UMA facts");
     require(invoke({"update"}, 2) == "not available in this release\n", "update stub");
     require(invoke({"rollback"}, 2) == "not available in this release\n", "rollback stub");
 
@@ -439,13 +529,20 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
     require(e4b_turbo.levers == Name::turbo, "E4B TURBO reaches the native TURBO resolver");
 
     const auto dense = strix::model_description::load((data / "models/qwen3.8-27b.toml").string());
+    for (const std::string backend : {"hip", "cuda"}) {
+        probes.host = backend == "hip" ? Platform::linux_host : Platform::windows_host;
+        const auto server = resolve(parse({"serve", "qwen3.8-27b", "--backend", backend, "--asset", "model.gguf"}),
+                                    entries, matrix, probes, "bin", exists, &dense);
+        require(server.executable.stem() == "strix-" + backend + "-qwen35-serve" &&
+                server.args == std::vector<std::string>{"--model", "model.gguf"}, "dense server native defaults");
+    }
     probes.host = Platform::windows_host;
     auto req = parse({"run", "--model", "qwen3.8-27b", "--backend", "cuda", "--profile=turbo",
                       "--asset", "model.gguf", "--print-effective-config", "--", "--n-gen", "32"});
     auto command = resolve(req, entries, matrix, probes, "bin", exists, &dense);
     require(command.executable.stem() == "strix-cuda-qwen35-decode", "launches the qualified backend route");
     require(command.args == std::vector<std::string>{"--model", "model.gguf", "--n-gen", "32", "--profile",
-        "fast", "--kv", "fp8", "--print-effective-config"}, "TURBO and native config arguments");
+        "fast", "--preset-kv", "fp8", "--print-effective-config"}, "TURBO preset KV provenance");
     {
         // --device-count / --placement are resolver inputs: the engine arguments do not change, and the effective config
         // is the shared resolver's for the same query (strix-serve builds the same query from the same options).
@@ -454,7 +551,7 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
         require(placed.device_count == 2 && placed.placement == "single", "run parses --device-count and --placement");
         const auto placed_command = resolve(placed, entries, matrix, probes, "bin", exists, &dense);
         require(placed_command.args == std::vector<std::string>{"--model", "model.gguf", "--n-gen", "32", "--profile",
-            "fast", "--kv", "native", "--print-effective-config"}, "placement options never reach the engine");
+            "fast", "--preset-kv", "native", "--print-effective-config"}, "placement options never reach the engine");
         strix::profile::multi_device::Query query;
         query.devices = 2;
         query.placement = strix::profile::multi_device::Form::single;
@@ -571,9 +668,28 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
     req.args = {"--profile", "exact"};
     refuses([&] { (void)resolve(req, entries, matrix, probes, "bin", exists, &dense); }, "before engine arguments");
     refuses([] { (void)parse({"run", "qwen3.8-27b", "--profile", "best"}); }, "requires exact, fast, quality or turbo");
-    // quality parses (a base tier + the loop depth) but a model without [presets.quality] refuses it.
+    // The dense HIP quality preset uses exact arithmetic and the declared depth.
     require(parse({"run", "qwen3.8-27b", "--profile", "quality"}).profile == profile::Name::quality, "quality tier parses");
-    refuses([&] { (void)profile::resolve_model_preset(dense, profile::Name::quality, "hip"); }, "declares no quality profile");
+    require(profile::resolve_model_preset(dense, Name::quality, "hip").levers == Name::standard, "quality base");
+    probes.host = Platform::linux_host;
+    for (const std::string verb : {"run", "serve"}) {
+        const auto quality = parse({verb, "qwen3.8-27b", "--backend", "hip", "--asset", "model.gguf",
+                                    "--profile", "quality", "--dry-run"});
+        std::ostringstream line;
+        Command expected;
+        expected.executable = "--loop";
+        expected.args = {"4", "--loop-spec"};
+        require(strix::cli::launch(quality, entries, &dense, "bin", data, probes, exists, line) == 0 &&
+                line.str().find(command_line(expected)) != std::string::npos &&
+                line.str().find("qwen3.8-27b.toml") != std::string::npos, "quality forwards the declared depth");
+    }
+    probes.host = Platform::windows_host;
+    refuses([&] {
+        const auto unsupported = parse({"serve", "qwen3.8-27b", "--backend", "cuda", "--asset", "model.gguf",
+                                        "--loop", "2", "--dry-run"});
+        std::ostringstream line;
+        (void)strix::cli::launch(unsupported, entries, &dense, "bin", data, probes, exists, line);
+    }, "cannot change depth");
     refuses([] { (void)parse({"run", "qwen3.8-27b", "--loop", "fast"}); }, "--loop=fast: expected off|auto|1..64");
 
     const auto invalid = strix::model_description::parse(
@@ -681,14 +797,47 @@ void deployment(const fs::path& fixture, const Probes& probes, const ExecutableE
     const auto native = strix::deploy::resolve_native_route(spec, observations, *provider);
     require(!native.refused && parse_json(native.route_json).find("route_id")->as_string() ==
         result.find("route")->find("route_id")->as_string(), "CLI route equals provider resolution with the same budgets");
+
+    const auto dual_file = file.parent_path().parent_path() / "two-ports.toml";
+    {
+        std::ofstream ports(dual_file);
+        ports << R"(schema = "strix-devices-v1"
+[devices.a]
+profile = "strix-halo-128"
+[devices.b]
+profile = "gorgon-halo-192"
+memory_gib = 160
+[links.first]
+between = ["a", "b"]
+class = "usb4"
+gbps_measured = 16
+rtt_us_measured = 20
+[links.second]
+between = ["b", "a"]
+class = "usb4"
+gbps_measured = 24
+rtt_us_measured = 60
+)";
+    }
+    const auto dual = parse({"plan", asset.string(), "--context", "2048", "--devices", dual_file.string(), "--json"});
+    std::ostringstream dual_out;
+    const auto status = dispatch(dual, "test bin", STRIX_CLI_BUILD_DATA, probes, exists, dual_out);
+    fs::remove(dual_file);
+    require(status == 0, "CLI plan for heterogeneous pair");
+    const auto heterogeneous = parse_json(dual_out.str());
+    const auto& nodes = heterogeneous.find("deployment")->find("devices")->as_array();
+    const auto& transfers = heterogeneous.find("route")->find("options")->as_array().at(0).find("transfers")->as_array();
+    require(nodes.size() == 2 && nodes[0].find("mem_total_bytes")->as_int() == 125829120000LL &&
+            nodes[1].find("mem_total_bytes")->as_int() == (160LL << 30) &&
+            nodes[0].find("unified")->as_bool() && nodes[1].find("unified")->as_bool() &&
+            transfers.size() == 2 && transfers[0].find("edges")->size() == 2 && transfers[1].find("edges")->size() == 2,
+            "CLI carries both planning budgets and both ports into each direction of the route");
 }
 
-// Every `strix run` / `strix-serve` command the README shows (inline code spans and fenced blocks) must resolve
-// through the launcher without an option error: the arguments are parsed, the preset and placement are resolved and
-// the engine command is printed (--dry-run); no model is loaded.
-std::vector<std::vector<std::string>> readme_quick_starts(const fs::path& readme) {
+// Collect launcher examples from inline code spans and fenced blocks in each quick-start guide.
+void readme_quick_starts(const fs::path& readme, std::vector<std::vector<std::string>>& commands) {
     std::ifstream in(readme);
-    require(static_cast<bool>(in), "README is readable");
+    if (!in) throw std::runtime_error("cannot read quick-start guide: " + readme.string());
     std::vector<std::string> units;
     std::string line, fenced;
     bool fence = false;
@@ -709,34 +858,47 @@ std::vector<std::vector<std::string>> readme_quick_starts(const fs::path& readme
             open = line.find('`', close + 1);
         }
     }
-    std::vector<std::vector<std::string>> commands;
     for (const auto& unit : units) {
         std::istringstream words(unit);
         std::vector<std::string> tokens;
         for (std::string word; words >> word;) tokens.push_back(word);
         if (tokens.size() < 3) continue;
-        if (tokens[0] == "strix" && (tokens[1] == "run" || tokens[1] == "serve")) tokens.erase(tokens.begin());
-        else if (tokens[0] == "strix-serve") tokens[0] = "serve";
+        const auto executable = fs::path(tokens[0]).filename();
+        if (executable == "strix" && (tokens[1] == "run" || tokens[1] == "serve")) tokens.erase(tokens.begin());
+        else if (executable == "strix-serve") tokens[0] = "serve";
         else continue;
-        // Templates (NAME) and prose mentions without an asset cannot resolve; the rank placeholder is a value.
-        const auto has = [&](std::string_view word) { return std::find(tokens.begin(), tokens.end(), word) != tokens.end(); };
-        if (!(tokens[0] == "run" || tokens[0] == "serve") || has("NAME") || !has("--asset")) continue;
+        // The launcher accepts --asset PATH or a positional asset immediately after --.
+        // Standalone server examples with only engine flags after -- use a different parser.
+        const auto split = std::find(tokens.begin(), tokens.end(), "--");
+        if (std::find(tokens.begin(), split, "NAME") != split) continue;
+        const bool named_asset = std::find(tokens.begin(), split, "--asset") != split;
+        const bool positional_asset = split != tokens.end() && split + 1 != tokens.end() && !split[1].starts_with('-');
+        if (!named_asset && !positional_asset) continue;
         for (auto& token : tokens) if (token == "R") token = "0";
         commands.push_back(std::move(tokens));
     }
-    return commands;
 }
 
 void readme_commands_resolve(const fs::path& readme, const fs::path& data) {
-    const auto commands = readme_quick_starts(readme);
+    std::vector<std::vector<std::string>> commands;
+    readme_quick_starts(readme, commands);
+    require(!commands.empty(), "the root README contains a launcher quick start");
+    const auto docs = readme.parent_path() / "docs";
+    readme_quick_starts(docs / "getting-started/README.md", commands);
+    readme_quick_starts(docs / "getting-started/strix-cli.md", commands);
+    readme_quick_starts(docs / "serving.md", commands);
+    readme_quick_starts(docs / "models/qwen4-35b-a3b.md", commands);
+    for (const auto& model : fs::directory_iterator(docs / "models")) {
+        const auto guide = model.path() / "README.md";
+        if (model.is_directory() && fs::is_regular_file(guide)) readme_quick_starts(guide, commands);
+    }
     require(commands.size() >= 10, "README quick starts were found");
     std::string failures;
     std::size_t resolved = 0;
     for (auto command : commands) {
-        if (command[1] != "--model") command.insert(command.begin() + 1, "--model");
-        // Keep each quick start's own placement; only add the no-launch switch before the engine arguments.
+        // Preserve the documented arguments and ensure the launcher never starts an engine.
         const auto split = std::find(command.begin(), command.end(), "--");
-        command.insert(split, "--dry-run");
+        if (std::find(command.begin(), split, "--dry-run") == split) command.insert(split, "--dry-run");
         std::string joined;
         for (const auto& word : command) joined += word + " ";
         Probes probes;
@@ -862,6 +1024,32 @@ void qwen4_hip_route_parity(const fs::path& data) {
                                     "--asset", "MODEL.gguf", "--", "--context", "4096", "--kv", "bf16"});
         return resolve(request, registry, matrix, probes, "test bin", [](const auto&) { return true; }, &description);
     };
+    for (const auto* verb : {"run", "serve"}) {
+        const auto implicit = resolve(parse({verb, "qwen4-35b-a3b", "--backend", "hip", "--asset", "MODEL.gguf"}),
+                                      registry, matrix, probes, "test bin", [](const auto&) { return true; }, &description);
+        require(implicit.preset && implicit.preset->levers == strix::profile::Name::standard &&
+                    strix::profile::native_profile_option(implicit.args) == "exact",
+                "Qwen4 projects its EXACT default to HIP even though the unidentified target defaults to FAST");
+    }
+    for (const auto* verb : {"run", "serve"}) {
+        const auto batched = resolve(parse({verb, "qwen4-35b-a3b", "--backend", "hip", "--asset", "MODEL.gguf",
+            "--concurrency", "4", "--moe-topk", "12", "--moe-norm-scale=eq4"}),
+            registry, matrix, probes, "test bin", [](const auto&) { return true; }, &description);
+        require(std::ranges::count(batched.args, "--moe-topk") == 1 &&
+                std::ranges::count(batched.args, "--no-mtp") == 0,
+                "Qwen4 launch retains default drafting with an expanded multi-request target");
+        for (const auto* tier : {"exact", "fast", "turbo", "quality"}) {
+            const auto request = parse({verb, "qwen4-35b-a3b", "--backend", "hip", "--profile", tier,
+                "--asset", "MODEL.gguf", "--moe-topk=12", "--", "--no-mtp", "--moe-norm-scale", "eq4"});
+            auto cmd = resolve(request, registry, matrix, probes, "test bin", [](const auto&) { return true; }, &description);
+            strix::profile::moe_expansion::Request forwarded;
+            forwarded.extract(cmd.args);
+            require(forwarded.width == 12 && forwarded.scale == strix::moe::NormScale::eq4 &&
+                    std::ranges::count(cmd.args, "--no-mtp") == 1, "Qwen4 launch forwards one MoE policy and target-only");
+        }
+    }
+    refuses([] { (void)parse({"run", "qwen4-35b-a3b", "--moe-topk", "10", "--", "--moe-topk", "16"}); },
+            "duplicate --moe-topk");
     const auto run = launch("run");
     auto serve = launch("serve");
     require(run.executable == serve.executable && run.native_resolution && serve.native_resolution,
@@ -890,6 +1078,18 @@ void pair_router_options(const fs::path& data) {
     const std::vector<std::string> pair{"serve", "qwen4-35b-a3b", "--pair", "--replica", "http://a:8080",
                                         "--replica", "http://b:8080", "--port", "9000", "--dry-run"};
     auto with = [&](std::vector<std::string> extra) { auto args = pair; args.insert(args.end(), extra.begin(), extra.end()); return args; };
+    for (const auto* mode : {"--cluster", "--replicas", "--pair"}) {
+        auto cluster = with({"--replica", "http://c:8080", "--replica", "http://d:8080"});
+        cluster[2] = mode;
+        const auto line = dry(cluster);
+        require(line.find("http://c:8080") < line.find("http://d:8080") &&
+                line.find("http://d:8080") != std::string::npos, "four ordered replicas");
+        for (int i = 4; i < 64; ++i)
+            cluster.insert(cluster.end(), {"--replica", "host" + std::to_string(i) + ":8080"});
+        require(dry(cluster).find("host63:8080") != std::string::npos, "64 replicas");
+        cluster.insert(cluster.end(), {"--replica", "overflow:8080"});
+        refuses([&] { (void)dry(cluster); }, "2..64");
+    }
     const auto plain = dry(pair);
     require(plain.find("strix-router") != std::string::npos && plain.find("--preset") == std::string::npos,
             "a pair launch without router options keeps the incumbent router command");
@@ -1116,6 +1316,37 @@ void pair_mode_every_family(const fs::path& data) {
     refuses([&] { (void)run_cli({verb, entry->name, "--backend", "cuda", "--pair-mode", "replica", "--dry-run", "--", "asset.bin"}); }, "");
 }
 
+void serve_routes_for_inkling_ernie_qwen35(const fs::path& data) {
+    const auto entries = strix::model_registry::load((data / "models/registry.toml").string());
+    const auto matrix = support::load(data / "support/matrix.toml");
+    const ExecutableExists exists = [](const auto&) { return true; };
+    Probes hip;
+    hip.host = Platform::linux_host;
+    hip.nodes_open = true;
+    Probes cuda;
+    cuda.host = Platform::windows_host;
+    cuda.cuda_loaded = true;
+
+    const auto ink_hip = resolve(parse({"serve", "inkling2-mini", "--backend", "hip", "--asset", "MODEL_DIR",
+                                        "--host", "127.0.0.1", "--port", "8080"}), entries, matrix, hip, "bin", exists);
+    require(ink_hip.executable.stem() == "strix-serve" && ink_hip.launch_kind == strix::model::LaunchKind::service_shell,
+            "inkling2-mini HIP serve uses strix-serve shell");
+    const auto ink_cuda = resolve(parse({"serve", "inkling2-mini", "--backend", "cuda", "--asset", "MODEL_DIR",
+                                         "--host", "127.0.0.1", "--port", "8080"}), entries, matrix, cuda, "bin", exists);
+    require(ink_cuda.executable.stem() == "strix-serve" && ink_cuda.launch_kind == strix::model::LaunchKind::service_shell,
+            "inkling2-mini CUDA serve uses strix-serve shell");
+    const auto ernie_hip = resolve(parse({"serve", "ernie-5.5-flash-preview", "--backend", "hip", "--asset", "RANK_DIR",
+                                          "--host", "127.0.0.1", "--port", "8080"}), entries, matrix, hip, "bin", exists);
+    require(ernie_hip.executable.stem() == "strix-serve" && ernie_hip.launch_kind == strix::model::LaunchKind::service_shell,
+            "ernie HIP serve uses strix-serve shell");
+    const auto q35_hip = resolve(parse({"serve", "qwen3.8-27b", "--backend", "hip", "--asset", "MODEL.gguf",
+                                        "--host", "127.0.0.1", "--port", "8080"}), entries, matrix, hip, "bin", exists);
+    require(q35_hip.executable.stem() == "strix-hip-qwen35-serve", "qwen35 HIP serve uses dedicated dense server");
+    const auto q35_cuda = resolve(parse({"serve", "qwen3.8-27b", "--backend", "cuda", "--asset", "MODEL.gguf",
+                                         "--host", "127.0.0.1", "--port", "8080"}), entries, matrix, cuda, "bin", exists);
+    require(q35_cuda.executable.stem() == "strix-cuda-qwen35-serve", "qwen35 CUDA serve uses dedicated dense server");
+}
+
 void registry_root_fallback() {
     const auto base = fs::temp_directory_path() / "strix-cli-registry-root";
     fs::remove_all(base);
@@ -1132,6 +1363,7 @@ int main() {
         const Probes probes;
         const ExecutableExists exists = [](const auto&) { return true; };
         parsing();
+        model_catalog(STRIX_CLI_BUILD_DATA);
         inspection(STRIX_CLI_FIXTURE, probes, exists);
         support_policy(STRIX_CLI_FIXTURE, exists);
         launch(STRIX_CLI_FIXTURE, exists);
@@ -1144,6 +1376,7 @@ int main() {
         qwen4_hip_route_parity(STRIX_CLI_BUILD_DATA);
         pair_mode_every_family(STRIX_CLI_BUILD_DATA);
         pair_router_options(STRIX_CLI_BUILD_DATA);
+        serve_routes_for_inkling_ernie_qwen35(STRIX_CLI_BUILD_DATA);
         registry_root_fallback();
         readme_commands_resolve(STRIX_CLI_README, STRIX_CLI_BUILD_DATA);
         return 0;

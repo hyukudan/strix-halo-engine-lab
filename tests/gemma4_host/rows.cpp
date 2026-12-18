@@ -1,4 +1,5 @@
 #include "test.hpp"
+#include "gemma4/kv/layout.hpp"
 #include "gemma4/ref/target.hpp"
 #include <algorithm>
 #include <cstring>
@@ -205,8 +206,19 @@ int main() {
                 tx->commit(prefix); refuses([&] { tx->commit(prefix); });
                 for (std::size_t r = 0; r < prefix; ++r) (void)ingest(target,reference,1,3+std::uint32_t(r));
                 CHECK(candidate.digest() == reference.digest());
+                auto kept = candidate.snapshot();
+                const auto saved = candidate.digest();
+                const auto retained = static_cast<std::uint32_t>(kept->frontier());
+                const auto storage = gpu::cache_bytes(model.config, retained);
+                // A sliding and a global owner. Aliases need no extra payload.
+                CHECK(storage == (8U + retained) * (2U * 8U * sizeof(float) + sizeof(std::uint64_t)));
+                CHECK(kept->retained_bytes() >= storage && kept->digest() == saved);
                 const auto a = ingest(target,candidate,1,17), b = ingest(target,reference,1,17);
                 CHECK(a == b); CHECK(candidate.digest() == reference.digest());
+                CHECK(kept->digest() == saved); // independent even when this append wraps the ring
+                const auto next = ingest(target,*kept,1,17);
+                CHECK(std::memcmp(a.data(),next.data(),a.size()*sizeof(float)) == 0);
+                CHECK(kept->digest() == candidate.digest());
                 if (aliases) {
                     bool nonzero = false;
                     for (auto x : out.taps) nonzero |= x != 0;

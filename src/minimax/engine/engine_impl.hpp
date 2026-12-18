@@ -52,9 +52,6 @@
 #include "minimax/moe/mmx_prefill.hpp"
 #include "minimax/moe/mmx_moe_traits.hpp"
 #include "moe_core/exl3_rot_source.hpp"
-#include "strix/lowprec/a4_policy.hpp"
-#include "strix/model_data/minimax_m3_1_flash.hpp"
-#include "strix/moe/expert_gemm_override.hpp"
 #include "moe_core/grouped_policy.hpp"
 #include "moe_core/route_tap_hip.hpp"
 #include "minimax/rtxpf/fp32_identity.hpp"
@@ -64,6 +61,7 @@
 #include "minimax/engine/mm_hybrid_rot_lut.hpp"
 #include "strix/hip_hybrid_rot_lut_overlay.hpp"
 #include "core/resident_q8_rows.hpp"
+#include "core/hip_pair_topk.hpp"
 #include "strix/weight/lowbit_pack.hpp"
 #include "strix/deploy/device.hpp"
 #include "strix/env_flags.hpp"
@@ -90,6 +88,8 @@
 namespace strix::minimax::moe::opt {
 const ::strix::moe_core::GroupedSplitContract& prefill_moe_order();
 }
+
+namespace strix::xport::hip { class PackedPairJoin; }
 
 namespace strix::minimax::engine {
 
@@ -606,6 +606,7 @@ struct Engine::Impl {
     float *h = nullptr, *hn = nullptr, *q = nullptr, *k = nullptr, *v = nullptr, *iq = nullptr, *ik = nullptr, *attn = nullptr,
           *big1 = nullptr, *big2 = nullptr, *xe = nullptr, *ye = nullptr, *part = nullptr, *remote = nullptr, *logits = nullptr,
           *scores = nullptr, *partial = nullptr, *wts4_d = nullptr;
+    mutable strix::core::HipPairTopkScratch pair_topk_scratch;
     std::uint32_t* route_tap_ids_d = nullptr;  // decode route tap scratch (lazy; only with a STRIX_MOE_ROUTES_* switch)
     float* route_tap_w_d = nullptr;
     // routes of the current call: [ids n x 4][weights n x 4] (post-exchange output), and the per-expert packing
@@ -680,6 +681,18 @@ struct Engine::Impl {
     static constexpr strix::sparse_select::Geometry kMsaSelect{msa::kBlock, msa::kTopK, true};
     // decode fused exchange boundary (decode, module path; qualification notes), same bits:
     bool xb_wait = false;     // STRIX_MM_XB_WAIT=1: post_exchange waits for the peer's partial in-kernel (recv_view) instead of a stream wait packet
+    // STRIX_MM_DECODE_WIRE_BF16 (defaults::decode_wire): the decode joins through the shared pair adapter
+    // (xport/pair_exchange_adapter_hip.hpp PackedPairJoin: send packs into the TX slot, receive gives the rank-ordered
+    // wire operands and the in-kernel wait, settle reads its host-coherent invalid counter). f32: no join object; the
+    // module path below stays as it is. The adapter is included by engine_decode.hip only (its sole user), so the other
+    // engine TUs keep their machine code.
+    strix::xport::ExchangeFormat decode_fmt = strix::xport::ExchangeFormat::f32;
+    struct DecodeJoinDelete {
+        void operator()(strix::xport::hip::PackedPairJoin* join) const noexcept;
+    };
+    std::unique_ptr<strix::xport::hip::PackedPairJoin, DecodeJoinDelete> decode_join;
+    void bind_decode_join(strix::xport::ExchangeFormat format);
+    void settle_decode_join(bool agree);
     bool xb_inplace = false;  // STRIX_MM_XB_INPLACE=1: o_proj / FFN producers write the module's TX slot, a publish kernel replaces the copy
     float* xb_tx = nullptr;   // the TX slot send_buffer() handed to the producers of the next exchange (XB_INPLACE), else null
     std::uint64_t xb_count[6] = {0, 0, 0, 0, 0, 0};  // in-kernel wait / in-place producer / prepare fold / self-publish / warms / ilp posts
@@ -771,6 +784,7 @@ struct Engine::Impl {
     std::uint16_t** pf_tab_d = nullptr;
     std::uint32_t pf_tab_slot = ~0U;  // immutable cache allocation/layout; decode has its own table
     bool linears_loaded = true;  // STRIX_MM_LINEARS (load time; default on; =off: no raw copies, =load: loaded but off)
+    bool dense_raw_only = false;  // true when raw q/k/v/o + dense MLP serve both decode and all prefill widths (no <strix_trellis.h> duplicate)
     bool linears_opt = true;     // decode linears on enqueue_linears (runtime switch once loaded)
     void* lin_ws = nullptr;
     bool moe_opt = true;  // STRIX_MM_MOE (load time; default opt, =off: G4 chain): MoE layers on the src/minimax/moe kernels
@@ -859,6 +873,7 @@ struct Engine::Impl {
         std::uint64_t workspace;
         std::size_t rows;
         bool sp4;
+        ::strix::weight::hybrid_rot_lut::Pass pass;
         bool operator==(const HeadBinding&) const = default;
     };
     std::optional<device::native::StreamOwner> head_capture_stream;
@@ -921,15 +936,11 @@ struct Engine::Impl {
     // STRIX_MOE_EXPERT_GEMM=w4a4 (FAST / TURBO, default off): the routed and shared experts of the layers the model's
     // [moe.a4_policy] keeps at A4 run on the shared rotated W4A4 body over the stored EXL3 (moe_core/exl3_rot_source.hpp).
     // Resident step tables per layer (built on first use), one codes scratch + buffers (created on first use).
-    bool w4a4 = false;
-    static constexpr auto kW4a4Policy = STRIX_A4_POLICY(::strix::model_data::minimax_m3_1_flash::moe);
+    fast_i4::RotatedW4a4 w4a4;
+    static constexpr auto kW4a4Policy = fast_i4::RotatedW4a4::policy;
     static_assert(kW4a4Policy.gate_up.rotation == 128 && kW4a4Policy.gate_up.group == 32 && kW4a4Policy.down.rotation == 128 &&
                       kW4a4Policy.down.group == 32 && kW4a4Policy.gate_up.weight == kW4a4Policy.down.weight,
                   "the rotated W4A4 body is rotation 128, group 32, one weight rule");
-    static constexpr bool w4a4_layer(unsigned L) {
-        return kW4a4Policy.act_class(L, ::strix::lowprec::a4::Projection::gate_up) == ::strix::lowprec::a4::ActClass::a4 &&
-               kW4a4Policy.act_class(L, ::strix::lowprec::a4::Projection::down) == ::strix::lowprec::a4::ActClass::a4;
-    }
     static constexpr strix::core::iu4a4_rot::WeightRule w4a4_weight_rule() {
         return strix::moe_core::grouped_iu4a4_csr::weight_rule(kW4a4Policy.gate_up.weight);
     }
@@ -948,6 +959,29 @@ struct Engine::Impl {
             pass.release();
         }
     } w4a4_state;
+    std::uint64_t w4a4_encodes = 0, w4a4_reuses = 0;  // routed passes that encoded / reused the layer's codes
+    void w4a4_report() const {  // with the prefill timeline (STRIX_MM_PF_TIMELINE): the encode / reuse split since load
+        if (w4a4.enabled)
+            std::printf("pftimeline rank %u: w4a4 layer codes encoded %llu, reused %llu (passes since load)\n", opt.rank,
+                        static_cast<unsigned long long>(w4a4_encodes), static_cast<unsigned long long>(w4a4_reuses));
+    }
+    // The resident step table of layer L of one bank (routed or shared): built by setup_w4a4 at load; a layer missing
+    // there (none in production) is built here, synchronously, as before.
+    const strix::moe_core::exl3_rot::Layer& w4a4_layer(std::map<unsigned, strix::moe_core::exl3_rot::Layer>& cached, unsigned L,
+                                                       const mmoe::ExpertSlices* slices, unsigned experts_n) {
+        auto it = cached.find(L);
+        if (it == cached.end()) {
+            strix::moe_core::exl3_rot::Layer l;
+            hip_ok(strix::moe_core::exl3_rot::build_layer(l, slices, experts_n, kHidden, kExpertLocal, w4a4_weight_rule(), nullptr),
+                   "w4a4 layer steps");
+            it = cached.emplace(L, l).first;
+        }
+        return it->second;
+    }
+    // STRIX_MOE_EXPERT_GEMM=w4a4: every A4 layer's step tables and the pass buffers at load (the step search is a
+    // synchronous device search per layer; the first prompt no longer pays it inside its prefill).
+    void setup_w4a4();
+    void setup_w4a4_cache(unsigned candidates);  // STRIX_MM_W4A4_CACHE_LAYERS: resident layer codes (opt-in)
     std::size_t i4_min_rows = fast_i4::kMinRows;  // STRIX_MMX_FAST_I4_MIN_ROWS: shorter prompts prefill on EXL3
     struct JitSlot {
         std::uint8_t* pack = nullptr;
@@ -998,6 +1032,7 @@ struct Engine::Impl {
     // Shared route receipt (strix/route_receipt.hpp): why a MoE layer's prefill runs IU4 or keeps the EXL3 operator.
     strix::route::Reason route_i4_reason(unsigned L, bool i4) const {
         using R = strix::route::Reason;
+        if (w4a4.enabled) return w4a4.layer(L) ? R::selected : R::layer_mask;
         return i4 ? R::selected : !model_fast_i4 || !mmoe::prefill_iu4() ? R::disabled : !task.i4.on ? R::short_call :
                !i4_jit_layer(L) ? R::layer_mask : R::no_match;
     }
@@ -1135,7 +1170,7 @@ struct Engine::Impl {
     // dense down, enqueue_moe); no decode reader of the partial exists after its exchange (taps read h, tracing records
     // events and routes), so taps / tracing keep the in-place path.
     bool xb_inplace_now() const {
-        return xb_inplace && use_xfer() && !pf_active && linears_opt && moe_opt && decode_tiles.empty();
+        return decode_fmt == strix::xport::ExchangeFormat::f32 && xb_inplace && use_xfer() && !pf_active && linears_opt && moe_opt && decode_tiles.empty();
     }
 
     void xb_warm(unsigned layer, unsigned which, const std::uint64_t* flag, std::uint64_t seq);
@@ -1170,10 +1205,11 @@ struct Engine::Impl {
     void f32_moe(const Layer& y, std::size_t n, float* out);
 
     void run_mlp(const Mlp& m, const float* xin, std::size_t n, unsigned inter_local, float* out) {
-        lib.mm(m.g, xin, big1, n, gemv);
-        lib.mm(m.u, xin, big2, n, gemv);
+        const bool use_gemv = gemv && n <= kMaxStepRows;
+        lib.mm(m.g, xin, big1, n, use_gemv);
+        lib.mm(m.u, xin, big2, n, use_gemv);
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, swiglu_kernel, dim3(grid(n * inter_local)), dim3(256), 0, nullptr, big1, big2, big1, n * inter_local);
-        lib.mm(m.d, big1, out, n, gemv);
+        lib.mm(m.d, big1, out, n, use_gemv);
     }
 
     void prefill_table(std::uint32_t slot);
@@ -1245,20 +1281,21 @@ struct Engine::Impl {
         return available;
     }
     bool dense_qkv(std::size_t n, const mmoe::PrefillDenseJob (&jobs)[3]) const {
-        return dense_admit(n, jobs, pf_dense_qkv && n >= kDenseQkvMinRows);
+        return dense_admit(n, jobs, dense_raw_only || (pf_dense_qkv && n >= kDenseQkvMinRows));
     }
 
     // Prefill o_proj on the v4 core only for exactly 4096-row pieces (bench pfdv4 o: 0.96 at 4096 rows, 1.10 at 1024 rows;
-    // larger --max-rows pieces are not qualified).
+    // larger --max-rows pieces are not qualified). When dense_raw_only is active (no duplicate <strix_trellis.h> copy),
+    // the v4 core serves every prefill width n >= 1.
     static constexpr std::size_t kDenseORows = 4096;
     bool dense_o(std::size_t n, const mmoe::PrefillDenseJob (&job)[1]) const {
-        return dense_admit(n, job, pf_dense_o && n == kDenseORows);
+        return dense_admit(n, job, dense_raw_only || (pf_dense_o && n == kDenseORows));
     }
 
-    // With STRIX_MM_PF_DENSE_TAIL_FIXED=1 the three projections move together so an off-contract gate, up or down cannot
-    // send the chain to the library. Default: the 4096-row preference only; other tails keep the library chain.
+    // With STRIX_MM_PF_DENSE_TAIL_FIXED=1 or dense_raw_only the three projections move together so an off-contract gate,
+    // up or down cannot send the chain to the library.
     bool dense_mlp(std::size_t n, const mmoe::PrefillDenseJob (&gu)[2], const mmoe::PrefillDenseJob (&dn)[1]) const {
-        const bool forced = pf_dense_tail_fixed && (dense_forced(n, gu) || dense_forced(n, dn));
+        const bool forced = dense_raw_only || (pf_dense_tail_fixed && (dense_forced(n, gu) || dense_forced(n, dn)));
         if (!forced && !(pf_dense_mlp && n == kDenseORows)) return false;
         const bool available = dense_available(n, gu) && dense_available(n, dn);
         if (forced && !available)
@@ -1274,7 +1311,7 @@ struct Engine::Impl {
     // Chunks per group-wide MoE call for layer L of a unit of m chunks (1 = one stage_ffn per chunk). The conditions are
     // those of stage_ffn_impl's device-plan branch for an EXL3 layer; identical on both ranks.
     std::size_t pf_moe_width(unsigned L, bool i4_layer, std::size_t m) const {
-        if (pf_gws == nullptr || i4_layer || !layers[L].moe || !moe_opt || gemv || fp32_prefill || pf_table_stats || profiling ||
+        if (pf_gws == nullptr || i4_layer || w4a4.layer(L) || !layers[L].moe || !moe_opt || gemv || fp32_prefill || pf_table_stats || profiling ||
             !mmoe::prefill_moe_device_plan(opt.max_rows))
             return 1;
         return std::min<std::size_t>(pf_moe_cap, strix::pair::prefill_group::moe_width(pf_moe_group, static_cast<unsigned>(m)));
@@ -1282,7 +1319,7 @@ struct Engine::Impl {
     // Members per group-wide MoE call of a multi-slot unit: all of them when their summed rows fit the multi-slot
     // workspace (the eligibility of pf_moe_width otherwise), else one call per member.
     std::size_t pf_slots_moe_width(unsigned L, bool i4_layer, std::span<const std::size_t> rows) const {
-        if (pf_sws == nullptr || i4_layer || !layers[L].moe || !moe_opt || gemv || fp32_prefill || pf_table_stats ||
+        if (pf_sws == nullptr || i4_layer || w4a4.layer(L) || !layers[L].moe || !moe_opt || gemv || fp32_prefill || pf_table_stats ||
             profiling || !mmoe::prefill_moe_device_plan(opt.max_rows) || grp_route.size() + 1U < rows.size())
             return 1;
         std::size_t total = 0;
@@ -1315,14 +1352,18 @@ struct Engine::Impl {
     ::strix::hip_rot_lut::HybridDevice hybrid;
     ::strix::hip_rot_lut::HybridDevice::HeadWindow hybrid_head{};
     void load_hybrid_rot_lut(std::uint64_t vocab_first);
+    [[nodiscard]] std::string hybrid_head_identity() const {
+        return hybrid.effective_head_identity(
+            resident.head && ::strix::weight::hybrid_rot_lut::process_request().on(), hybrid_head);
+    }
     // True when the overlay's head ran the pass ([count][kHidden] FP32 -> y [count][vn]); false: the caller's head runs.
     bool hybrid_head_rows(const float* x, std::size_t count, float* y, ::strix::weight::hybrid_rot_lut::Pass pass,
                           hipStream_t stream) {
         return hybrid_head && hybrid.launch(hybrid_head.view, hybrid_head.role, pass, x, static_cast<unsigned>(count), y, stream);
     }
     void enqueue_head_tiles(const float* rows_in, std::size_t n, float* out, std::size_t tile_rows, hipStream_t stream,
-                            ::strix::weight::hybrid_rot_lut::Pass pass = ::strix::weight::hybrid_rot_lut::Pass::decode);
-    void head_decode(const float* rows_in, std::size_t n);
+                            ::strix::weight::hybrid_rot_lut::Pass pass);
+    void head_decode(const float* rows_in, std::size_t n, ::strix::weight::hybrid_rot_lut::Pass pass);
 
     std::vector<std::uint32_t> head_argmax(const float* rows_in, std::size_t n);
 
@@ -1506,20 +1547,16 @@ struct Engine::Impl {
 
     // Prompt-state hand-off blob (engine.hpp export_rows / import_rows): per layer K, V, index key rows.
     void state_rows(std::uint32_t slot, std::uint64_t pos0, std::uint64_t n, std::uint8_t* host, bool to_host, unsigned l0 = 0,
-                    unsigned l1 = kLayers) {
+                    unsigned l1 = kLayers, std::uint64_t captured = 0) {
         no_task("state rows");
         if (slot >= opt.slots || pos0 > opt.capacity || n > opt.capacity - pos0 || l1 > kLayers) throw std::invalid_argument("state rows: bad slot / range");
         const hipMemcpyKind kind = to_host ? hipMemcpyDeviceToHost : hipMemcpyHostToDevice;
-        for (unsigned L = l0; L < l1; ++L) {
-            auto* bytes_host = host + static_cast<std::size_t>(L - l0) * n * kv::layer_row_bytes;
-            for (unsigned plane = 0; plane < cache.size(); ++plane) {
-                auto* dev = cache_rows(plane, slot, L, pos0);
-                const auto bytes = pair::state::piece_bytes(kv::pieces[plane], pos0, pos0 + n);
-                if (to_host) hip_ok(hipMemcpy(bytes_host, dev, bytes, kind), "export rows");
-                else hip_ok(hipMemcpy(dev, bytes_host, bytes, kind), "import rows");
-                bytes_host += bytes;
-            }
-        }
+        pair::state::for_each_dense_plane(kv::pieces, l0, l1, captured ? captured : n, n,
+            [&](unsigned layer, unsigned plane, std::size_t offset, std::size_t bytes) {
+                auto* dev = cache_rows(plane, slot, layer, pos0);
+                if (to_host) hip_ok(hipMemcpy(host + offset, dev, bytes, kind), "export rows");
+                else hip_ok(hipMemcpy(dev, host + offset, bytes, kind), "import rows");
+            });
     }
 
     void set_taps(bool on) {

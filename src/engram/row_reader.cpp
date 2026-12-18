@@ -1,9 +1,11 @@
 #include "strix/engram/row_reader.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/file_snapshot.hpp"
 #include "core/direct_row_fetch.hpp"
 
 #include <chrono>
 #include <algorithm>
+#include <fstream>
 
 #include <cerrno>
 #include <cstdlib>
@@ -203,12 +205,21 @@ RowReader::RowReader(const std::filesystem::path& file, std::vector<Table> table
             close_fd(fd_);
             throw std::invalid_argument("Engram table lies outside the model file");
         }
+    thread_count_ = threads;
     if (direct_) {
         // reads in flight on the ring (ReaderOptions::ring_depth, default 256: the measured best of 64..512 on the
         // NVMe drives of both nodes; one ring against 96 threads: +15-25 % rows per second and one busy core, not 96 threads)
         if (ring && depth != 0U) fetcher_ = core::DirectRowFetcher::make(fd_, depth);
     }
-    for (unsigned i = 0; i < threads; ++i) threads_.emplace_back([this] { worker(); });
+    // Avoid spawning idle worker threads (and their per-thread page buffers) when io_uring is active;
+    // workers are still lazily spawned if a non-ring fallback read is ever needed.
+    if (!fetcher_ || !fetcher_->usable()) ensure_workers();
+}
+
+void RowReader::ensure_workers() {
+    if (!threads_.empty()) return;
+    threads_.reserve(thread_count_);
+    for (unsigned i = 0; i < thread_count_; ++i) threads_.emplace_back([this] { worker(); });
 }
 
 RowReader::~RowReader() {
@@ -234,6 +245,11 @@ RowReader::~RowReader() {
 bool RowReader::ring_io() const {
     std::lock_guard<std::mutex> lock(read_mutex_);
     return fetcher_ && fetcher_->usable();
+}
+
+std::size_t RowReader::worker_threads() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return threads_.size();
 }
 
 void RowReader::read_one(const RowRequest& r, std::uint8_t* out, std::uint8_t* page) {
@@ -361,7 +377,11 @@ void RowReader::read(std::span<const RowRequest> requests, std::span<std::uint8_
     failed_ = false;
     error_.clear();
     next_.store(0, std::memory_order_relaxed);
-    if (!batch_.empty()) { ++generation_; wake_.notify_all(); }
+    if (!batch_.empty()) {
+        ensure_workers();
+        ++generation_;
+        wake_.notify_all();
+    }
     // Every request is counted once, and no worker may still hold this batch when read() returns.
     done_.wait(lock, [&] { return finished_ == batch_.size() && active_ == 0; });
     batch_ = {};
@@ -402,6 +422,24 @@ ReaderStats RowReader::stats() const {
         s.cache_evictions = cache_->evictions;
     }
     return s;
+}
+
+std::uint64_t default_payload_cache_budget(std::uint64_t default_mib) {
+    const auto mib = ::strix::envcfg::number<std::uint64_t>("STRIX_ENGRAM_PAYLOAD_CACHE_MIB", default_mib, 0U, 2048U);
+    if (mib == 0U) return 0U;
+    std::uint64_t budget = mib << 20U;
+#if !defined(_WIN32)
+    std::ifstream info("/proc/meminfo");
+    std::string key, unit;
+    std::uint64_t kib = 0;
+    while (info >> key >> kib >> unit) {
+        if (key == "MemAvailable:") {
+            budget = std::min<std::uint64_t>(budget, (kib * 1024ULL) / 64ULL);
+            break;
+        }
+    }
+#endif
+    return budget;
 }
 
 } // namespace strix::engram

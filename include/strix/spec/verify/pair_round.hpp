@@ -42,6 +42,16 @@ namespace strix::spec::pair_round {
     return ranks > 1U ? slot % ranks : 0U;
 }
 
+// The slots one rank drafts are every `ranks`-th slot, so they have a dense rank-local index: a drafter that keeps
+// state per drafted slot sizes it by owned_slot_count and addresses it by owned_slot_index (valid for an owned slot).
+[[nodiscard]] constexpr std::uint32_t owned_slot_count(std::uint32_t slots, std::uint32_t ranks, std::uint32_t rank) noexcept {
+    if (ranks <= 1U) return rank == 0U ? slots : 0U;
+    return rank < ranks && slots > rank ? (slots - rank + ranks - 1U) / ranks : 0U;
+}
+[[nodiscard]] constexpr std::uint32_t owned_slot_index(std::uint32_t slot, std::uint32_t ranks) noexcept {
+    return ranks > 1U ? slot / ranks : slot;
+}
+
 inline constexpr std::uint32_t kMaxRows = 8;
 struct SlotDraft {
     std::uint32_t slot;
@@ -202,6 +212,28 @@ inline Message decode(std::span<const std::uint8_t> b) {
 // The symmetric swap of one message: send `mine` (kMessageBytes), receive the peer's into `peer` (kMessageBytes).
 using Exchange = std::function<void(const std::uint8_t* mine, std::uint8_t* peer)>;
 
+// Leader-only draft exchange. Keep the existing checked header and commit.
+// The end position replaces the unused token array when rows == 0.
+using LockstepRoundCmd = std::array<std::byte, 64>;
+template<class Swap>
+Exchange compact_verify_exchange(Swap exchange) {
+    return [exchange](const std::uint8_t* mine, std::uint8_t* peer) {
+        const auto m = decode({mine, kMessageBytes});
+        if (m.kind != kVerify || m.draft_k || m.emitted_n != kNoAccept || m.draft_hash)
+            throw pair::ProtocolError("compact verify requires a leader-only drafter");
+        LockstepRoundCmd out{}, in{};
+        std::memcpy(out.data(), mine, 32U);
+        std::memcpy(out.data() + 32U, mine + (m.rows ? 40U : 32U), m.rows ? 32U : 8U);
+        exchange(std::span<const std::byte>(out), std::span<std::byte>(in));
+        auto expanded = encode(Message{});
+        std::memcpy(expanded.data(), in.data(), 32U);
+        const auto header = decode(expanded);
+        if (header.kind != kVerify) throw pair::ProtocolError("invalid compact verify kind");
+        std::memcpy(expanded.data() + (header.rows ? 40U : 32U), in.data() + 32U, header.rows ? 32U : 8U);
+        std::copy(expanded.begin(), expanded.end(), peer);
+    };
+}
+
 namespace detail {
 inline Message swap(pair::Lockstep& ls, Exchange& ex, Message mine) {
     mine.header = ls.header();
@@ -228,12 +260,15 @@ public:
         : inner_(inner), ex_(std::move(exchange)), position_(std::move(position)), ls_(0U) {}
     PairVerifyLeader(const PairVerifyLeader&) = delete;
     PairVerifyLeader& operator=(const PairVerifyLeader&) = delete;
+    void set_row_rule(const RowRule& rule) override { inner_.set_row_rule(rule); }
+    [[nodiscard]] bool supports_row_rule(bool sampled) const override { return inner_.supports_row_rule(sampled); }
+    void set_first_position(std::uint64_t position) override { inner_.set_first_position(position); }
+    std::span<const float> verify_serial_logits(std::uint32_t anchor) override {
+        announce(std::span(&anchor, 1));
+        return inner_.verify_serial_logits(anchor);
+    }
     void verify(std::span<const std::uint32_t> tokens, std::vector<std::uint32_t>& greedy) override {
-        if (tokens.empty() || tokens.size() > kMaxRows) throw std::invalid_argument("spec pair round: verify rows outside 1..8");
-        Message m = take_pending();
-        m.rows = static_cast<std::uint32_t>(tokens.size());
-        std::copy(tokens.begin(), tokens.end(), m.tokens.begin());
-        (void)detail::swap(ls_, ex_, m);
+        announce(tokens);
         inner_.verify(tokens, greedy);
     }
     void commit(std::uint32_t k) override {
@@ -244,17 +279,33 @@ public:
         chain_ = std::make_unique<Chain>(*this, inner);
         return *chain_;
     }
-    void finish() {
+    // Optional continuation receipt. The follower has all committed inputs already.
+    // The unused token cells of the end message carry the last (unfed) id and an
+    // identity of the complete output. With no receipt the wire bytes stay unchanged.
+    void finish(std::span<const std::uint32_t> continuation = {}) {
         if (finished_) return;
         Message m = take_pending();
         m.rows = 0;
         m.position = position_();
+        if (!continuation.empty()) {
+            const auto hash = draft_hash(continuation);
+            m.tokens[0] = continuation.back();
+            m.tokens[1] = static_cast<std::uint32_t>(hash);
+            m.tokens[2] = static_cast<std::uint32_t>(hash >> 32U);
+        }
         (void)detail::swap(ls_, ex_, m);
         finished_ = true;
     }
     [[nodiscard]] std::uint64_t rounds() const noexcept { return ls_.round(); }
 
 private:
+    void announce(std::span<const std::uint32_t> tokens) {
+        if (tokens.empty() || tokens.size() > kMaxRows) throw std::invalid_argument("spec pair round: verify rows outside 1..8");
+        Message m = take_pending();
+        m.rows = static_cast<std::uint32_t>(tokens.size());
+        std::copy(tokens.begin(), tokens.end(), m.tokens.begin());
+        (void)detail::swap(ls_, ex_, m);
+    }
     class Chain final : public ChainDrafter {
     public:
         Chain(PairVerifyLeader& lead, ChainDrafter& inner) : lead_(lead), inner_(inner) {}
@@ -318,8 +369,11 @@ struct FollowResult {
 // until the end message; `position` = this rank's target position after the last commit, checked against the leader's.
 // The follower's chain must have seen the same prompt and anchor as the leader's (its own prefill observation).
 inline FollowResult pair_follow(VerifyTarget& target, Exchange exchange, const std::function<std::uint64_t()>& position,
-                                ChainDrafter* chain = nullptr) {
+                                ChainDrafter* chain = nullptr, std::vector<std::uint32_t>* continuation = nullptr,
+                                std::vector<std::uint32_t>* committed_picks = nullptr) {
     pair::Lockstep ls(1U);
+    Message previous;
+    if (continuation) continuation->clear();
     FollowResult res;
     std::vector<std::uint32_t> greedy, drafted;
     std::uint64_t mine = 0;  // hash of this rank's last draft, until the leader's arrives
@@ -330,7 +384,16 @@ inline FollowResult pair_follow(VerifyTarget& target, Exchange exchange, const s
         const Message m = detail::swap(ls, exchange, Message{});
         ++res.rounds;
         if (m.commit != kNoCommit) {
+            if (continuation) {
+                if (m.commit > previous.rows) throw pair::ProtocolError("spec pair round: invalid continuation prefix");
+                continuation->insert(continuation->end(), previous.tokens.begin(), previous.tokens.begin() + m.commit);
+                previous.rows = 0;
+            }
+            if (committed_picks && m.commit > greedy.size())
+                throw pair::ProtocolError("spec pair round: commit exceeds verified rows");
             target.commit(m.commit);
+            if (committed_picks)
+                committed_picks->insert(committed_picks->end(), greedy.begin(), greedy.begin() + m.commit);
             res.committed += m.commit;
         }
         if (m.emitted_n != kNoAccept) {
@@ -353,8 +416,14 @@ inline FollowResult pair_follow(VerifyTarget& target, Exchange exchange, const s
             if (pos != m.position)
                 throw pair::ProtocolError("spec pair round: follower position " + std::to_string(pos) + " != leader " +
                                           std::to_string(m.position));
+            if (continuation) {
+                continuation->push_back(m.tokens[0]);
+                const auto expected = (std::uint64_t{m.tokens[2]} << 32U) | m.tokens[1];
+                if (draft_hash(*continuation) != expected) throw pair::ProtocolError("spec pair round: continuation mismatch");
+            }
             return res;
         }
+        if (continuation) previous = m;
         target.verify(std::span<const std::uint32_t>(m.tokens.data(), m.rows), greedy);
         ++res.passes;
         res.rows += m.rows;

@@ -4,6 +4,7 @@
 #include "strix/deepseek41/dspark/ds41_dspark_vocab.hpp"
 #include "strix/gguf_reader.hpp"
 #include "strix/deepseek41_session_cache.hpp"
+#include "strix/serve/cache_retention.hpp"
 #include "strix/serve/session_api.hpp"
 #include "strix/deepseek41_attention_host.hpp"
 #include "strix/ds41_attention.hpp"
@@ -517,9 +518,11 @@ void full_hash(const std::filesystem::path &dir) {
     shard(duplicate / "a.safetensors", "x", 80);
     shard(duplicate / "b.safetensors", "x", 81);
     const auto duplicate_key = [&] { return session_compat({}, {{"env:STRIX_DS41_NATIVE_FP8", duplicate}}, file).key(); };
-    strix::ds41::SafetensorsCheckpoint ordinary(duplicate);
-    require(ordinary.find("x") != nullptr, "ordinary duplicate loading changed");
-    refuses(duplicate_key);
+    {
+        strix::ds41::SafetensorsCheckpoint ordinary(duplicate);
+        require(ordinary.find("x") != nullptr, "ordinary duplicate loading changed");
+        refuses(duplicate_key);
+    } // Release the loader's file handles before renaming a shard on Windows.
     // Recreate the first shard with identical bytes, changing directory scan order.
     std::filesystem::rename(duplicate / "a.safetensors", dir / "archived-a.safetensors");
     shard(duplicate / "a.safetensors", "x", 80);
@@ -579,7 +582,24 @@ void group_tests(const std::filesystem::path &dir) {
             require(std::string(e.what()).find("session_not_found") != std::string::npos, "missing error category on both ranks");
         }
     }
-    pair.run([&](unsigned r, const auto &ex) { cache[r]->capture(cache[r]->resume("aa", true, ex), ex); });
+    // A generation may consume the durable parent without admitting it to
+    // either RAM store. The ordinary restore that follows must still promote.
+    using strix::serve::CacheRetention;
+    using strix::serve::CacheWrites;
+    const CacheWrites veto{CacheRetention::no_store};
+    const auto mask = veto.bit(0U);
+    pair.run([&](unsigned r, const auto& ex) {
+        const auto writes = r == 0U ? veto : CacheWrites::from_mask(mask, 0U);
+        const auto restored = strix::serve::restore_cached_session(*cache[r], "aa", true, ex, writes);
+        require(serialize_session(restored) == serialize_session(sample(r)), "read-only disk restore changed the parent");
+    });
+    for (const auto& owner : cache) {
+        const auto info = owner->inspect("aa");
+        require(!info.ram && info.disk, "no-store disk restore must not promote the parent to RAM");
+    }
+    pair.run([&](unsigned r, const auto& ex) {
+        (void)strix::serve::restore_cached_session(*cache[r], "aa", true, ex, CacheWrites{CacheRetention::server_policy});
+    });
     for (unsigned r = 0; r < 2; ++r)
         require(cache[r]->inspect("aa").disk && cache[r]->inspect("aa").ram, "disk restore admission retains durable generation");
     const auto file = d1 / "aa.generation1.rank1.state";

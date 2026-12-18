@@ -36,6 +36,178 @@ struct ExpertStreamer::Event {
     Event& operator=(const Event&) = delete;
 };
 
+struct ExpertSweep::Impl {
+    struct Slot {
+        ExpertStreamer::Event ready, consumed;
+        PinnedBytes page;
+        DeviceBuffer<std::uint8_t> weights;
+        bool used = false;
+        explicit Slot(std::size_t bytes, std::uint32_t group)
+            : page(bytes + (3U * group + 1U) * FileReader::alignment), weights(bytes) {}
+    };
+    Stream copy;
+    const std::uint32_t group;
+    Slot slots[2];
+    std::uint32_t next = 0;
+    DeviceBuffer<std::uint32_t> perm, mapped;
+    DeviceBuffer<const std::uint8_t*> ptr_dev;
+    PinnedBytes routes, permutation, ptr_host;
+    ExpertStreamer::Event routed;
+    std::vector<ExpertWeights> layer_resident;
+
+    Impl(const MoeShape& s, std::uint32_t rows, std::uint32_t g)
+        : group(g), slots{Slot(g * s.expert_bytes(), g), Slot(g * s.expert_bytes(), g)},
+          perm(s.experts), mapped(rows * s.top_k), ptr_dev(std::size_t{3U} * s.experts),
+          routes(mapped.size() * 4U), permutation(perm.size() * 4U),
+          ptr_host(std::size_t{3U} * s.experts * sizeof(const std::uint8_t*)),
+          layer_resident(s.experts) {}
+    ~Impl() { (void)cudaStreamSynchronize(copy.get()); }
+};
+
+ExpertSweep::ExpertSweep(const MoeShape& shape, std::uint32_t rows, std::uint32_t group) {
+    if (!group || !rows || !shape.experts) throw std::invalid_argument("empty expert sweep");
+    impl_ = std::make_unique<Impl>(shape, rows, group);
+}
+ExpertSweep::~ExpertSweep() = default;
+std::size_t ExpertSweep::pinned_bytes() const noexcept {
+    return 2U * impl_->slots[0].page.size() + impl_->routes.size() + impl_->permutation.size() + impl_->ptr_host.size();
+}
+std::size_t ExpertSweep::device_bytes() const noexcept {
+    return 2U * impl_->slots[0].weights.size() + (impl_->mapped.size() + impl_->perm.size()) * 4U +
+           impl_->ptr_dev.size() * sizeof(const std::uint8_t*);
+}
+
+void ExpertSweep::enqueue(MoeLayerView layer, FileReader& file, const std::uint64_t* offsets,
+                          std::span<const ExpertWeights> resident, cudaEvent_t shared_join, cudaStream_t stream,
+                          std::uint32_t layer_index, const LayerAcquire& acquire_layer) {
+    auto& m = *impl_;
+    const auto& s = layer.shape;
+    const auto n = layer.rows * s.top_k;
+    if (!n || n > m.mapped.size() || (!acquire_layer && resident.size() != s.experts) || s.experts != m.perm.size() ||
+        m.group * s.expert_bytes() != m.slots[0].weights.size())
+        throw std::invalid_argument("expert sweep geometry");
+    // Only the route list crosses to the host. This fence also retires the
+    // preceding layer's permutation upload, MoE kernels and final group on the same stream.
+    auto* ids = reinterpret_cast<std::uint32_t*>(m.routes.get());
+    STRIX_CUDA_CHECK(cudaMemcpyAsync(ids, layer.ids, n * 4U, cudaMemcpyDeviceToHost, stream));
+    STRIX_CUDA_CHECK(cudaEventRecord(m.routed.e, stream));
+    STRIX_CUDA_CHECK(cudaEventSynchronize(m.routed.e));
+    std::sort(ids, ids + n);
+    const auto count = static_cast<std::uint32_t>(std::unique(ids, ids + n) - ids);
+    if (ids[count - 1U] >= s.experts) throw std::runtime_error("invalid prompt expert");
+    std::span<const ExpertWeights> eff_resident = resident;
+    if (acquire_layer) {
+        std::fill(m.layer_resident.begin(), m.layer_resident.end(), ExpertWeights{});
+        acquire_layer(layer_index, std::span<const std::uint32_t>(ids, count), m.layer_resident, stream);
+        eff_resident = m.layer_resident;
+    }
+    // Partition VRAM-resident hits first (served directly via pointer tables with zero D2D copies on GGUF, C05;
+    // on rot-lut275/325, staged contiguously in ping-pong slots via overlapped GDDR7 D2D alongside H2D/file hits).
+    const bool direct_vram_ptrs = !s.is_rot_lut();
+    const auto cold_begin = direct_vram_ptrs
+        ? std::stable_partition(ids, ids + count, [&](std::uint32_t id) { return eff_resident[id].gate != nullptr; })
+        : ids;
+    const auto n_vram = static_cast<std::uint32_t>(cold_begin - ids);
+    const auto n_cold = count - n_vram;
+    auto* perm = reinterpret_cast<std::uint32_t*>(m.permutation.get());
+    std::fill_n(perm, s.experts, 0U);
+    for (std::uint32_t j = 0; j < count; ++j) perm[ids[j]] = j;
+    m.perm.upload_async(perm, s.experts, stream);
+    if (n_vram > 0U) {
+        auto** h_ptrs = reinterpret_cast<const std::uint8_t**>(m.ptr_host.get());
+        for (std::uint32_t j = 0; j < n_vram; ++j) {
+            const auto& hit = eff_resident[ids[j]];
+            if (!hit.up || !hit.down) throw std::invalid_argument("incomplete VRAM resident expert");
+            if (reinterpret_cast<std::uintptr_t>(hit.down) % 16U)
+                throw std::invalid_argument("ds41 expert sweep: resident down weights not 16-byte aligned");
+            h_ptrs[j] = hit.gate;
+            h_ptrs[n_vram + j] = hit.up;
+            h_ptrs[2U * n_vram + j] = hit.down;
+        }
+        m.ptr_dev.upload_async(h_ptrs, std::size_t{3U} * n_vram, stream);
+    }
+
+    MoeRangesView ranges;
+    ranges.layer = layer;
+    ranges.perm = m.perm.get();
+    ranges.mapped_ids = m.mapped.get();
+    ranges.shared_join = shared_join;
+    const std::uint32_t vram_ranges = n_vram > 0U ? 1U : 0U;
+    ranges.range_count = vram_ranges + (n_cold + m.group - 1U) / m.group;
+    ranges.acquire = [&](std::uint32_t index) {
+        if (vram_ranges && index == 0U) {
+            ExpertWeights direct;
+            direct.gate_ptrs = m.ptr_dev.get();
+            direct.up_ptrs = m.ptr_dev.get() + n_vram;
+            direct.down_ptrs = m.ptr_dev.get() + 2U * n_vram;
+            return MoeRange{0U, n_vram, 0U, direct, nullptr};
+        }
+        const std::uint32_t cold_index = index - vram_ranges;
+        auto& slot = m.slots[m.next++ % 2U];
+        const auto copy = m.copy.get();
+        const auto first = n_vram + cold_index * m.group, end = std::min(first + m.group, count);
+        bool needs_page = false;
+        for (auto i = first; i < end; ++i)
+            if (!eff_resident[ids[i]].host_gate) { needs_page = true; break; }
+        if (slot.used) {
+            // Only synchronize host page reuse when this group writes into slot.page (file reads);
+            // direct H2D from pinned host_gate needs only device-side stream ordering on slot.consumed.
+            if (needs_page) STRIX_CUDA_CHECK(cudaEventSynchronize(slot.ready.e));
+            STRIX_CUDA_CHECK(cudaStreamWaitEvent(copy, slot.consumed.e, 0));  // device weights available
+        }
+        const auto gate = s.gate_expert_bytes();
+        auto* base = slot.weights.get();
+        for (int part = 0; part < 3; ++part) {
+            const auto bytes = part == 2 ? s.down_expert_bytes() : gate;
+            for (auto i = first; i < end;) {
+                const auto id = ids[i];
+                const auto& hit = eff_resident[id];
+                const auto at = part * gate * m.group + (i - first) * bytes;
+                if (hit.gate) {
+                    // rot-lut VRAM-resident expert: overlapped GDDR7 D2D into contiguous tile bank.
+                    if (!hit.up || !hit.down) throw std::invalid_argument("incomplete VRAM resident expert");
+                    const auto* dsrc = part == 0 ? hit.gate : part == 1 ? hit.up : hit.down;
+                    STRIX_CUDA_CHECK(cudaMemcpyAsync(base + at, dsrc, bytes, cudaMemcpyDeviceToDevice, copy));
+                    ++i;
+                } else if (hit.host_gate) {
+                    // C02: TS_TIER_PINNED RAM-resident expert -> direct H2D copy (zero file read).
+                    if (!hit.host_up || !hit.host_down) throw std::invalid_argument("incomplete pinned host expert");
+                    const auto* hsrc = part == 0 ? hit.host_gate : part == 1 ? hit.host_up : hit.host_down;
+                    STRIX_CUDA_CHECK(cudaMemcpyAsync(base + at, hsrc, bytes, cudaMemcpyHostToDevice, copy));
+                    ++i;
+                } else {
+                    // Coalesce consecutive file-backed tensor slices without reading holes.
+                    auto j = i + 1U;
+                    while (j < end && ids[j] == ids[j - 1U] + 1U && !eff_resident[ids[j]].gate && !eff_resident[ids[j]].host_gate) ++j;
+                    const auto size = (j - i) * bytes;
+                    const auto off = offsets[part] + id * bytes;
+                    // Match file alignment or a direct read bounces every page. Leave
+                    // one page of padding per possible slice until its DMA completes.
+                    constexpr auto alignment = FileReader::alignment;
+                    auto* dst = slot.page.get() + at + (part * m.group + i - first) * alignment;
+                    dst += (off - reinterpret_cast<std::uintptr_t>(dst)) % alignment;
+                    file.read_range(off, size, dst);
+                    STRIX_CUDA_CHECK(cudaMemcpyAsync(base + at, dst, size, cudaMemcpyHostToDevice, copy));
+                    i = j;
+                }
+            }
+        }
+        STRIX_CUDA_CHECK(cudaEventRecord(slot.ready.e, copy));
+        slot.used = true;
+        MoeRange range{first, end, first, {base, base + gate * m.group, base + 2U * gate * m.group}, slot.ready.e};
+        range.consumed = slot.consumed.e;
+        return range;
+    };
+    try {
+        enqueue_moe_layer_ranges(ranges, stream);
+    } catch (...) {
+        // A partial group may have submitted DMA without publishing ready.
+        (void)cudaStreamSynchronize(m.copy.get());
+        (void)cudaStreamSynchronize(stream);
+        throw;
+    }
+}
+
 PinnedBytes::PinnedBytes(std::size_t n) : n_(n) {
     if (n) STRIX_CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&p_), n, cudaHostAllocDefault));
 }
@@ -125,7 +297,6 @@ ExpertStreamer::ExpertStreamer(FileReader& file, StreamerPlan plan) : file_(file
     }
     p_.host_pin_choice = ring;
     p_.staging_pages = ring.ring_mib / 64U;
-    STRIX_CUDA_CHECK(cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking));
     resident_.resize(p_.end);
     perm_.resize(p_.end);
     host_.resize(p_.end);
@@ -264,8 +435,7 @@ ExpertStreamer::~ExpertStreamer() {
     }
     wake_.notify_all();
     if (worker_.joinable()) worker_.join();
-    cudaStreamSynchronize(copy_);
-    cudaStreamDestroy(copy_);
+    (void)cudaStreamSynchronize(copy_);
 }
 
 std::uint32_t ExpertStreamer::groups(std::uint32_t l) const {

@@ -16,13 +16,17 @@ read and what "exact" covers: [methodology](../../methodology.md). Build instruc
 | Tier | HIP USB4 pair |
 |---|---|
 | EXACT | R1b decode identity, R1 prompt prefill and bundled MTP for eligible greedy decode |
-| FAST (model preset) | Keeps the decode and MTP defaults. Adds the WMMA prefill bundle for eligible fresh prompts of 1,024–8,192 tokens |
+| FAST (model preset) | Keeps the decode and MTP defaults. Adds the BF16 prefill wire for the layer exchanges, and the WMMA prefill bundle for eligible fresh prompts of 1,024–8,192 tokens |
 | TURBO | Inherits FAST and admits the WMMA set at the matching 31,258-token CLI execution |
 
 The FAST band requires the measured Radeon 8060S pair and host-stream layout, one lane,
 a matching EXL3 route and admitted prefill capacity. Cached, interleaved or out-of-band
 requests use the fallback. `STRIX_GLM_PF_WMMA=0` disables the bundle and `--mtp 0` disables
-MTP. Sampled MTP is explicit. The CUDA preset projects TURBO onto FAST. Its pending pair
+MTP. The BF16 prefill wire (`STRIX_GLM_PF_WIRE_BF16`, identity `glm-pf-wire-bf16-v1`) is a
+startup decision of FAST and TURBO on the two-rank pair with the sequence-parallel `gemv`
+prefill; `=0` on both ranks or `--baseline` restore the FP32 messages, and EXACT never
+selects it ([design and qualification](../../engine/prefill/glm-wire-bf16.md)).
+Sampled MTP is explicit. The CUDA preset projects TURBO onto FAST. Its pending pair
 arithmetic does not become a CUDA default. The RTX producer defaults to
 `--hc-projection packed` in every tier. Prefill, decode and verification use the
 same packed identity. Use `--hc-projection serial` to select the earlier serial
@@ -42,12 +46,12 @@ snapshot into a fresh slot and re-seed MTP from the prompt suffix. Reply state a
 profile-selected WMMA prompt state are not retained. These new cohort bindings
 still need native pair token/logit/state checks; host fixtures do not qualify them.
 
-WMMA admission has no structural 8K prompt or single-lane ceiling. Explicit
-`STRIX_GLM_PF_WMMA=1` can exercise 16K/32K and wider served regimes using admitted
-chunks; `=0` restores the exact cores. Automatic FAST selection retains the sealed
-receipt bands above until each wider execution has its own compiler, native,
-fidelity and workload evidence. An 8K receipt does not qualify 32K or a wider
-cohort. EXACT keeps the incumbent arithmetic. `STRIX_GLM_XPORT_FMT=bf16` remains
+Use `--profile fast --allow-pending` on both ranks to exercise WMMA on fresh
+16K/32K prompts, smaller admitted chunks and wider workloads. TURBO includes
+the same benchmark arm. Its receipt says `unqualified` until the shape passes
+its own compiler, native, fidelity and workload checks. The process override
+`STRIX_GLM_PF_WMMA=1` remains available for controlled comparisons. `=0` restores
+the exact cores. EXACT keeps the incumbent arithmetic. `STRIX_GLM_XPORT_FMT=bf16` remains
 an explicit FAST/TURBO wire identity (`f32` restores the incumbent), and
 `STRIX_GLM_PAIR_RUN_AHEAD=1` remains explicit and plain-decode-only (`=0` off):
 verify reply/checkpoint lifetimes have no late-retirement binding yet.
@@ -65,7 +69,8 @@ published). Files and revisions: [reproduce](../../reproduce.md#models-and-prove
 Optional GLM token sharding is a qualified FAST memory profile. It is off by default; `STRIX_GLM_KV_SHARD=auto`
 (with `STRIX_GLM_PF_PIPELINE=1`) selects sharding only after all permitted replicated scratch/window candidates
 fail startup admission on either rank;
-`=1` forces sharding and `=0` forces replication. It requires one request,
+`=1` forces sharding and `=0` forces replication. Only `--profile fast` or `turbo` admit the sharded layout:
+under EXACT, QUALITY or `--baseline`, `=1` is refused and `auto` keeps the replicated layouts. It requires one request,
 `STRIX_GLM_PF_PIPELINE=1`, chunked prefill and no MTP or speculation. FAST sharding changes
 the summation order, so it is not bitwise equal to the default replicated exact profile.
 See the [KV storage and token-sharding guide](../../engine/kv-sharding.md) for the layout,
@@ -101,7 +106,7 @@ mismatch. `0` restores the legacy path. Restart both ranks after a change.
 `0` or `1`.
 
 Prefill kernel variant selectors (`STRIX_GLM_PF_HC`, `_MLA`, `_IDX`, `_SELECT`, `_OBAR`, `_MLA_GEMM`, `_SCORES`,
-`_KDA_SCAN`, `_DENSE_ROWS`, `_DENSE_FORM`) share one table used by the engine and by `--print-effective-config`. Unset selects
+`_KDA_SCAN`, `_DENSE_ROWS`, `_DENSE_FORM`, `_MERGE`) share one table used by the engine and by `--print-effective-config`. Unset selects
 the default; any set value, empty included, must be a listed variant or startup is refused with
 `ENV='v' is not a known variant (allowed: ...; unset = D)`. The effective-config line reports the variant that
 runs.
@@ -112,6 +117,7 @@ runs.
 | `STRIX_GLM_PF_MLA` | 2, 1 |
 | `STRIX_GLM_PF_IDX` | 3, 2, 1 |
 | `STRIX_GLM_PF_SELECT` | 2, 1 |
+| `STRIX_GLM_PF_MERGE` | 1, 2 (2 = opt-in wave-scan cross-window merge of the bounded indexer, same token lists; device gate pending) |
 | `STRIX_GLM_PF_OBAR` | 10, 7, 6, 5, 4, 2 |
 | `STRIX_GLM_PF_MLA_GEMM` | 3, 2, 1 |
 | `STRIX_GLM_PF_SCORES` | 7, 6, 5, 4, 3, 2 |
@@ -138,6 +144,29 @@ same `MODEL_DIR/tokenizer.json` the server loads) on the command line. `--identi
 [model families](../model-families.md) and [qualification/performance](../../performance.md).
 
 Prefill MLA switches: `STRIX_GLM_PF_SCORES=6` and `STRIX_GLM_PF_OBAR=7` (o-bar v7; `=5` v5) restore earlier stages; default o-bar v10 stages 2 k per batch with the same chains (pair logits bitwise equal to v7 at 8K and 32K; o-bar time 7-9 % lower, TTFT 8K -0.7 %, 32K -0.3 %). `STRIX_GLM_PF_MLA_GEMM=2` restores GEMM v2 (`=1` legacy); default v3 keeps the ascending-k FMA chains (pair logits and state bitwise equal to v2 at 8K and 32K; MLA GEMM time 41-43 % lower, TTFT 8K -1.9 %, 32K -2.3 %).
+
+Prompt MTP trim (default on, exact; `STRIX_GLM_PF_MTP_TRIM=0` on both ranks restores the full pass, and so does
+`--baseline`): the MTP layer (layer 45, a DSA layer without recurrent state) teacher-forces every prompt chunk only
+to fill its own cache, and no caller reads the output of those rows (the terminal row is recomputed in full by the
+drafter seed). The prompt rows run only the cache producers (`eh_proj`, `in_norm`, `kv_a`, latent norm, index key and
+gate, append) with the same kernels on the same inputs; the indexer `weights_proj` projection, the query path, sparse
+attention, o-proj, both all-reduces, router and MoE are skipped. The flag readback and stream synchronization after
+every piece are unchanged. The cached state, logits and tokens are bitwise those of the full pass (pair, 32.5K
+prompt + 128 decode: logits, state including layer 45, and token hashes equal; prefill 37.27 -> 36.10 s, +3.2 %).
+The KV-sharded DSA state, `--mtp 0`, the reference prefill, the decode drafter and verify replays keep the full pass.
+A non-finite value that only the skipped stages would see no longer raises the drafter flag (no consumed value
+depends on it). The route receipt records `glm.pf_mtp_trim` with the effective value and its reason, and the pair
+hello pairs on it. Design and host contract: [glm_mtp_trim.hpp](../../../src/glm/engine/glm_mtp_trim.hpp).
+
+BF16 prefill wire (default on under FAST and TURBO, class FAST; `STRIX_GLM_PF_WIRE_BF16=0` on both ranks restores
+FP32, and so do `--profile exact` and `--baseline`): the per-layer all-gather and reduce-scatter of the
+sequence-parallel prefill travel as BF16 images, half the FP32 bytes, with every row sum `rne(rank 0) + rne(rank 1)`
+on both ranks. The final hidden gathers (LM head, MTP prompt cache, drafter seed) stay FP32. FAST gate v2 on the pair
+passes with absolute bars (10 held-out windows, 2,295 scored rows, route replay and free-running: pooled KL 0.00421,
+top-1 0.9795, dNLL -0.00166 with se 0.00215; both prompt-length classes pass). FAST, pair, 32.5K-token prompt, wire
+on against off: prefill 1.44 s shorter, 935.9 tok/s on the EXL3 pack. One rank, the reference prefill,
+`STRIX_GLM_PF_SEQPAR=0` and the KV shard keep FP32. The effective configuration prints `prefill-wire`, and the pair
+identity vote carries it. Design and qualification: [glm-wire-bf16.md](../../engine/prefill/glm-wire-bf16.md).
 
 <a id="glm-image"></a>
 
@@ -187,6 +216,13 @@ values `0` = off, `coupled`, `rejection`; resolved by the same profile resolutio
 `effective serve-sampled-mtp=...`). With `coupled` one sampled request in flight decodes through MTP, and rank 0 decides every verify row with the request's sampler over the
 row's full vocabulary (rank 1 sends its half), accepting a draft only when it equals that sampled token, so a seed gives the tokens of plain sampling. From temperature 0.7 the drafts are drawn from the drafter's rows the same way. `rejection` selects rejection sampling (exact in distribution, not the tokens of plain sampling; `--profile fast` or `turbo` only). Draft counts are in `strix.sampling_receipt`; the response's `strix.mtp_*` fields read 0 on this server, greedy or sampled. `--selftest N` on rank 0 (no HTTP) runs N built-in
 prompts together and each alone and reports EXACT/FAIL with tok/s per concurrency level.
+
+Opt-in cohort controls, off by default and pending their pair gates and timing on this build:
+`STRIX_GLM_COHORT_LOOKUP=1` adds each request's own prompt lookup to the MTP drafts (needs `STRIX_SPEC_ARBITER` on;
+declined with rejection-sampled windows; stderr prints `glm cohort lookup: on` or the reason); the target verifies
+every window, so tokens are unchanged. `STRIX_GLM_KDA_GATHER=N` (N = 2..8) runs decode rows whose KDA slots are
+distinct but not consecutive as one gathered launch once a chunk has N such rows (same arithmetic as one launch per
+row). With sampled MTP on, greedy requests keep the deferred draft-context tape (reason `admitted-greedy-lanes`).
 
 `--prefix-cache-gib G` sets the host-RAM prompt snapshot LRU to G GiB per rank (default 4;
 `--prefix-cache-gib 0` turns it off; set the same budget on both ranks). Stores require both ranks to snapshot successfully and each rank to have
@@ -345,19 +381,19 @@ windows of 8,192 tokens (1,275 rows): pooled KL 0.00018 (null 0.00007), top-1 0.
 dNLL -0.0013 (se 0.0009), route-flip ratio 1.05. The band receipt is the lower observed
 8K EXACT-to-bundle ratio (12.319 to 8.227 s cold, x1.50 with a 10 % margin; see
 [glm-pf-wmma-x](../../optimizations.md#glm-pf-wmma-x)). TURBO also admits it at the
-measured 31,258-token prompt (55.006 to 35.552 s against FAST); that row is CLI-only:
-the server asks the ladder only for a fresh whole prompt (no decoding cohort, so the
-engine cuts it into 8,192-row pieces as the CLI does) up to the FAST band's own upper
-edge (the band row's data). Prompts of 8,193-131,072 tokens are a declared provisional
-band, not a qualified one: `--allow-pending` (FAST or TURBO) runs the bundle there as an
-unqualified benchmark arm in any `--capacity` that holds the prompt, and the row sealed
-as `glm-pair-pf-wmma-long-fast` will make it the FAST and TURBO default. Prompts below
-1,024 tokens and other prompts above 8,192 tokens keep the exact cores; a served prompt above the band says so in its line
-(`outside measured execution: prompt above the FAST band`).
+measured 31,258-token prompt (55.006 to 35.552 s against FAST). That row is CLI-only.
+HTTP needs a matching scoped receipt outside the measured bands. The benchmark arm
+covers prompts from 1,024 to 131,072 tokens on the admitted pair, including a
+4,096-row memory fallback. The prompt receipt reports the chunk and workload lanes.
 
-Other executions use the FAST route, including host-only inspection, memory
-fallback to a smaller chunk, cached or interleaved prefill, and native modes
-without configuration agreement. The prompt receipt names the selected route.
+The lead resolves the full prompt once. Both ranks apply the chosen arithmetic to
+each token chunk or layer-unit call and release it before the next decode step.
+An independent prefill pass has one workload lane even when other slots decode
+between chunks. A grouped cohort pass uses its member count. When only some
+members qualify for WMMA, the cohort runs each prompt independently.
+Both ranks must use control protocol v17. Restored suffixes,
+cache-root splits, sampled and image prompts keep their existing lead routes.
+The lead excludes WMMA-prefilled prompts and replies from ordinary prefix storage.
 Explicit arithmetic switches retain their controls and require pair
 configuration agreement. `STRIX_GLM_PF_WMMA=0` disables the umbrella.
 

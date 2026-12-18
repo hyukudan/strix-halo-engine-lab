@@ -1,4 +1,6 @@
 #include "strix/serve/cohort_session.hpp"
+#include "strix/serve/cache_retention.hpp"
+#include "strix/serve/co_forward_policy.hpp"
 #include "strix/serve/cohort_host_timing.hpp"
 #include "strix/serve/step_budget.hpp"
 #include "strix/serve/step_family_timer.hpp"
@@ -16,6 +18,16 @@
 #include <sstream>
 
 namespace strix::serve {
+
+void bind_cohort_generation(const GenerationJob& job, CohortRequest& request) {
+    request.prompt = job.prompt;
+    request.fork_frontier = job.fork_frontier;
+    request.max_tokens = job.max_tokens;
+    request.stop = job.stop_tokens;
+    request.sampling = job_sampling_policy(job.sampling);
+    request.sampling_history = job.sampling.history;
+}
+
 namespace {
 
 session::Hooks request_lease_hooks() {
@@ -63,6 +75,8 @@ Json named_counts(const auto& names, const auto& values) {
     return Json(std::move(counts));
 }
 
+} // namespace
+
 Json route_counters_json(const exec::RouteCounters& counts, std::uint64_t finished_requests) {
     Json::Object graphs;
     graphs.reserve(graph_names.size());
@@ -81,8 +95,6 @@ Json route_counters_json(const exec::RouteCounters& counts, std::uint64_t finish
         {"advance_used", named_counts(advance_names, counts.advance_used)},
     });
 }
-
-} // namespace
 
 struct CohortSession::HostTiming {
     std::array<CohortHostStep, 512> rows{};
@@ -151,6 +163,8 @@ CohortSession::CohortSession(GenerationQueue& queue, CohortBackend& backend, Coh
           };
           return hooks;
       }()), requested_gap_ms_(cohort_.prompt_gap_ms()), applied_gap_ms_(requested_gap_ms_) {
+    if (static_cast<bool>(owner_.ownership_pending) != static_cast<bool>(owner_.service_ownership))
+        throw std::invalid_argument("cohort session: incomplete ownership hooks");
     // the shared arrival gather (CohortSessionHooks::kArrivalGather or the engine's value), or the A/B switch in ms
     if (const long ms = env_number<long>("STRIX_SERVE_ARRIVAL_GATHER_MS", -1L, 0L, 1000L); ms >= 0L)
         owner_.arrival_gather = std::chrono::milliseconds(ms);
@@ -178,9 +192,9 @@ session::Capabilities CohortSession::caps() const {
     const bool samples = backend_.supports_final_logits() || backend_.samples_on_device();
     capability.temperature = capability.top_k = capability.top_p = capability.min_p = capability.seed = samples;
     capability.constraints = owner_.constraints;
-    capability.thinking_budget = owner_.thinking_budget;
+    capability.thinking_budget = owner_.thinking_budget || shared_thinking_budget();
     capability.logprobs = owner_.logprobs;
-    capability.logit_transforms = owner_.logit_transforms;
+    capability.logit_transforms = owner_.logit_transforms || shared_logit_transforms();
     capability.embed_rows = owner_.embed_rows;
     capability.owner_control = true;
     return capability;
@@ -191,9 +205,29 @@ void CohortSession::bind_embeds(session::KvHandle&, std::shared_ptr<const sessio
     if (table && !owner_.embed_rows) throw std::invalid_argument("engine does not support embedding rows");
 }
 
+bool CohortSession::shared_logit_transforms() const {
+    return !owner_.logit_transforms && backend_.supports_final_logits();
+}
+
+bool CohortSession::shared_thinking_budget() const {
+    return owner_.shared_thinking_budget && !owner_.thinking_budget && shared_logit_transforms();
+}
+
 void CohortSession::configure_api(ApiConfig& config) const {
     runtime_.configure_api(config);
+    // The shared transform selection samples from the transformed row itself (LogitTransformSelection).
+    if (shared_logit_transforms()) {
+        config.engine_sampled_transforms = true;
+        if (shared_thinking_budget()) config.engine_sampled_thinking_budget = true;
+        if (config.constraint_execution_routes.empty()) {
+            if (cohort_.host_selection_windows()) config.constraint_execution_routes.emplace_back("mtp-host");
+            config.constraint_execution_routes.emplace_back("serial-host");
+        }
+    }
     config.http_slots = slots_;
+    config.deployment.phase_prompt_rows =
+        !config.deployment.cluster || co_forward_tier(config.deployment.cluster->worker.tier)
+            ? cohort_.phase_prompt_limit() : 0;
     const auto sampling = config.capabilities_extra;
     const auto capacity = backend_.prompt_group_capacity();
     const auto members = std::min<std::uint64_t>({slots_, prompt_group_.max_members, capacity.members});
@@ -418,6 +452,10 @@ void CohortSession::turn(SessionRuntime& owner) {
     const bool count_routes = exec::route_counters_enabled();
     const exec::RouteCounterScope count(count_routes ? &route_counters_ : nullptr);
     // With an idle hook the owner never blocks in the queue: it waits at most idle_interval below.
+    if (owner_.ownership_pending && owner_.ownership_pending()) {
+        cohort_.fence_ownership();
+        owner_.service_ownership(cohort_.live());
+    }
     const bool from_idle = cohort_.idle();
     // Lazy lanes held idle: never block past the next idle-release instant (the wait below is bounded by it).
     bool wait = from_idle && !owner_.idle && !cohort_.idle_release_due() && !cohort_.has_finished();
@@ -451,17 +489,42 @@ void CohortSession::turn(SessionRuntime& owner) {
                     staged.try_emplace(id);
                     entry = staged.extract(staged.begin());
                 }
+                if (job.cluster_lease.guard && !job.cluster_lease)
+                    throw std::runtime_error("cluster ownership expired before admission");
                 request.id = id;
-                request.prompt = job.prompt;
-                request.max_tokens = job.max_tokens;
-                request.stop = job.stop_tokens;
-                request.sampling = job_sampling_policy(job.sampling);
-                request.retain = job.cache_retention != CacheRetention::no_store;  // reuse stays the backend's (no_store keeps reads)
+                bind_cohort_generation(job, request);
+                request.retain = CacheWrites{job.cache_retention}.allowed();  // reuse stays the backend's (no_store keeps reads)
                 request.cache_conversation = job.cache_conversation;
+                if (cohort_.visible_prefill()) {
+                    auto ticket = owner.reservation()->ticket;
+                    ticket->request_visibility();
+                    request.visible_age_ms = [ticket = std::move(ticket)] { return ticket->visible_age_ms(); };
+                }
                 if (job.sampling.temperature > 0.0 && !token_sampling_enabled(request.sampling))
                     throw std::invalid_argument("temperature is too small to sample with");
                 if (home_ && owner_.turn) request.turn = owner_.turn(job);
+                // A transform needs the full target row, including the first
+                // prompt decision. Resolve demand before any rank builds its
+                // traits, but construct the transaction after sampler setup.
+                const auto* spec = job.constraint.get();
+                const bool shared_transform = spec && !spec->program && !spec->logprobs && shared_logit_transforms() &&
+                                              (spec->thinking ? shared_thinking_budget() : spec->transform.active());
+                request.selection_reads_logits = shared_transform;
                 if (owner_.prepare) owner_.prepare(job, request);
+                if (spec && !request.selection) {
+                    // JSON programs, scores and owner-specific policies still need an owner selection.
+                    if (!shared_transform)
+                        throw std::invalid_argument("selection: the engine did not bind this request's selection policy");
+                    entry.mapped().selection = std::make_shared<LogitTransformSelection>(
+                        job.constraint, request.prompt.size(), make_job_sampler(job.sampling, request.sampler_options));
+                    request.selection = entry.mapped().selection;
+                    request.selection_reads_logits = true;
+                    request.sampling = {};  // the selection owns every draw, including on a drafted window
+                }
+                const auto output = request.resolved_output();
+                if (output == CohortOutput::scores && !backend_.supports_final_logits())
+                    throw std::invalid_argument("selection: this cohort backend cannot read final logits");
+                if (owner_.finalize_scores) owner_.finalize_scores(output, request.traits);
                 handle = owner.activate(0, true).state;
             } catch (const std::invalid_argument& error) {
                 // a request error (sampling, an owner prepare refusal): HTTP 400, not the execution-failure default
@@ -628,8 +691,14 @@ void CohortSession::turn(SessionRuntime& owner) {
             if (result.native_steps != 0U)
                 metrics.set("native_steps", Json(static_cast<std::uint64_t>(result.native_steps)));
             metrics.set("restored_rows", Json(result.restored));
+            metrics.set("leaf_replayed", Json(result.leaf_replayed));
             metrics.set("restored_reply_rows", Json(result.restored_reply));
             stats.engine_extra.emplace_back("cohort_scheduler", metrics.dump());
+        }
+        if (const auto admitted = requests_.find(result.id); admitted != requests_.end() && admitted->second.selection) {
+            const auto& selection = *admitted->second.selection;
+            if (selection.sampled()) stats.sampling = "sampling-v1";
+            stats.constraint = selection.verdict(stats.finish, !result.error.empty(), result.drafted != 0U);
         }
         if (owner_.annotate) owner_.annotate(job, result, stats);
     };

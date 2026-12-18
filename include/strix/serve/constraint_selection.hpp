@@ -6,20 +6,21 @@
 #include <mutex>
 #include <span>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_map>
 #include "strix/spec/verify/mtp_selection_transaction.hpp"
 #include "strix/serve/engine.hpp"
 #include "strix/serve/json_constraint.hpp"
+#include "strix/serve/logit_transform_selection.hpp"
+#include "strix/serve/thinking_budget.hpp"
 #include "strix/token_sampling.hpp"
 
 namespace strix::serve {
 
 [[nodiscard]] TokenSamplingPolicy token_sampling_policy(const SamplingParameters&) noexcept;
 
-// Apply logit-transform-v1 to a final logits row in place before selection.
-using ReplyTokenCounts = std::unordered_map<std::uint32_t, std::uint64_t>;
-void apply_logit_transform(std::span<float>, const LogitTransform&,
-    std::span<const std::uint32_t> prompt_ids, const ReplyTokenCounts&);
+// The reply counts logit-transform-v1 reads (apply_logit_transform, strix/serve/logit_transform_selection.hpp).
+using ReplyTokenCounts = TokenCounts;
 
 class ConstraintWindowSelection;
 class ConstraintWindowReceipt;
@@ -50,13 +51,9 @@ public:
     struct Frontier {
         std::shared_ptr<Frontier> parent;
     };
-    struct State {
+    struct State : ThinkingState {
         ReplyTokenCounts reply_counts;
-        bool reasoning;
         ConstraintCursor cursor;
-        bool terminal = false;
-        std::uint32_t reasoning_tokens = 0;
-        std::vector<std::uint32_t> forced_ids{};
         std::shared_ptr<Frontier> frontier = std::make_shared<Frontier>();
     };
     struct Prepared {
@@ -128,6 +125,7 @@ private:
     [[nodiscard]] std::optional<Staged> select_ranked(std::span<const float>, const State&) const;
     void publish_prefix(const std::shared_ptr<Frontier>&, const std::vector<Staged>&);
     std::shared_ptr<const ConstraintSpec> spec_;
+    TokenPenaltyPlan penalties_;
     std::shared_ptr<const TokenByteTrie> trie_;
     std::shared_ptr<const BpeTokenizer> tokenizer_;
     State state_;
@@ -187,17 +185,6 @@ private:
     std::unique_ptr<ConstraintSelection::Staged> staged_;
     std::shared_ptr<ConstraintMaskAhead> ahead_;
 };
-
-// The end-thinking token a thinking budget forces: "</think>" as one control (or user-defined) token that is not a
-// stop token. One predicate for the API's policy check and for every engine that advertises thinking budgets
-// (`Tokenizer`: BpeTokenizer or the API's tokenizer view: find / vocab_size / token_bytes / type).
-template <class Tokenizer>
-[[nodiscard]] bool thinking_closure_usable(const Tokenizer& tokenizer, std::span<const std::uint32_t> stops) {
-    const auto id = tokenizer.find("</think>");
-    return id < tokenizer.vocab_size() && tokenizer.token_bytes(id) == "</think>" &&
-        (tokenizer.type(id) == BpeTokenizer::TokenType::control || tokenizer.type(id) == BpeTokenizer::TokenType::user_defined) &&
-        std::find(stops.begin(), stops.end(), id) == stops.end();
-}
 
 // Requests of a device-greedy engine (the host gets each verified row's argmax only; select_greedy_window in
 // strix/mtp_selection_transaction.hpp): argmax-first selections over one tokenizer-wide trie, built on first use.

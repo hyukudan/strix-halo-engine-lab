@@ -1215,7 +1215,10 @@
       "operations": [
         "block",
         "invalid_argument",
+        "load",
+        "pack_activation_block",
         "product",
+        "quantize_row",
         "ref_gemv_q8_0_a8",
         "ref_quantize_a8",
         "reference_kernels",
@@ -1238,7 +1241,8 @@
       "status": "incumbent",
       "capture": "legacy-public-entrypoint",
       "operations": [
-        "reference_kernels"
+        "reference_kernels",
+        "rot_lut_kernel"
       ],
       "operand_source": "src/cpu/weight/source.hpp",
       "source_registry": "src/cpu/weight/registry.cpp"
@@ -1256,6 +1260,7 @@
       "status": "incumbent",
       "capture": "legacy-public-entrypoint",
       "operations": [
+        "q8_scale",
         "row_bytes",
         "run_reference",
         "supported"

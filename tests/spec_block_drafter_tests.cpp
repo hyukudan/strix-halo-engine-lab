@@ -176,10 +176,11 @@ struct RoundCapture final : sp::RoundSink {
 // legal_rows / capacity: the caller binds StepParams::max_rows = min(backend rows, context room), as the engine apps do.
 Run run(const World& w, std::uint32_t n_tokens, double accuracy, bool copy, bool chain, bool hybrid, bool seed_costs,
         std::uint32_t legal_rows = 32, std::uint32_t capacity = ~0U,
-        std::uint32_t frontier_every = sp::ArbiterConfig{}.frontier_every) {
+        std::uint32_t frontier_every = sp::ArbiterConfig{}.frontier_every, std::uint32_t fixed_depth = 0U) {
     sp::BlockConfig cfg;
     cfg.copy = copy; cfg.chain = chain; cfg.hybrid = hybrid;
     cfg.arbiter.frontier_every = frontier_every;
+    cfg.fixed_model_depth = fixed_depth;
     cfg.clock_ms = [] { return g_clock; };
     if (g_fixed) {  // the fake's true costs as the fixed model: chain g_chain_step per position, verify 10 + 0.15 r + commit 0.2
         cfg.fixed_costs = true;
@@ -830,6 +831,18 @@ void wide_edit_copy_test() {
 }
 
 int main() {
+    {
+        const auto w = make_world("prose", 40U, 22U, 100U);
+        const auto fixed = [&](bool seed, double accuracy) {
+            return run(w, 22U, accuracy, false, true, false, seed, 8U, ~0U, 0U, 7U);
+        };
+        const auto a = fixed(false, 1.0), b = fixed(true, 1.0);
+        BD_CHECK(a.out == w.response && a.out == b.out && a.trace == b.trace, "fixed-depth price parity");
+        BD_CHECK(a.steps == 3U && a.max_rows == 8U && a.chain_blocks == 3U, "fixed-depth full windows and tail");
+        const auto c = fixed(false, 0.55), d = fixed(true, 0.55);
+        BD_CHECK(c.steps > a.steps && c.out == w.response && c.out == d.out && c.trace == d.trace,
+                 "fixed-depth rejection and repair price parity");
+    }
     wide_edit_copy_test();
     live_depth_tests();
     plain_row_probe_tests();

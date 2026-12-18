@@ -14,7 +14,9 @@ envcfg / env_* governed reads and `.env = "..."` table rows): name, type, defaul
 The reference also lists unreferenced candidates: switches whose name occurs in the tracked tree only at their own
 read sites (nothing sets, documents, tests or scripts them). That is a removal candidate, not proof of dead code.
 
---check fails when either generated file differs from what the tree would generate now.
+--check fails when either generated file differs from what the tree would generate now. --stats prints the totals
+(switches, undocumented, unreferenced candidates). The reference does not carry them, so parallel changes that each
+add a switch do not conflict on one summary line.
 """
 from __future__ import annotations
 
@@ -40,6 +42,134 @@ NUMERICAL_TIERS = {"exact", "fast", "turbo"}
 
 # Site policies with explicit evidence in prose. A class describes the controlled route; it grants no admission.
 SITE_TIERS = {
+    # DS41 device-gated FILE placement and scheduling, opt-in at open.
+    "STRIX_DS41_COHORT_DYNAMIC_DRAFT_GATE": "exact",
+    # docs/models/deepseek-v4.1/production-defaults.md: opt-in launch geometry of the HIP K1/K2 decode / verify chunk
+    # kernels; every split partial keeps the one-split chain (same bits).
+    "STRIX_DS41_K2_GATE_GROUP": "exact",
+    "STRIX_DS41_K2_TIGHT_CHUNKS": "exact",
+    "STRIX_DS41_PREFILL_OVERLAP_ENGRAM": "exact",
+    # docs/models/deepseek-v4.1/production-defaults.md: the batch decode shared expert on its own stream (event fork /
+    # join around the router and the routed experts); same kernels and views. Default off.
+    "STRIX_DS41_SHARED_OVERLAP": "exact",
+    "STRIX_DS41_PREFILL_OVERLAP_INPUT": "exact",
+    "STRIX_DS41_PREFILL_OVERLAP_USB4": "exact",
+    "STRIX_DS41_PREFILL_SKIP_NORM_SUMS": "exact",
+    # docs/models/deepseek-v4.1/production-defaults.md: cache-aware tile of the DS41 scalar index scores; every score is
+    # the incumbent expression for the same (row, key) operands, stored under the same condition. Default off.
+    "STRIX_DS41_IDX_SCAN_TILE": "exact",
+    "STRIX_DS41_TIER_DISK_QUEUE_ADAPT": "exact",
+    "STRIX_DS41_TIER_HITS_FIRST": "exact",
+    "STRIX_DS41_TIER_BANK_KEEP": "exact",
+    "STRIX_DS41_TIER_CLEAN_EVICT": "exact",
+    "STRIX_DS41_TIER_REVERT_UNUSED": "exact",
+    # docs/engine/vision-adapters.md: explicit schedules within the selected HIP arithmetic.
+    "STRIX_VISION_HILO": "exact",
+    "STRIX_VISION_MLP_PAIR": "exact",
+    "STRIX_VISION_NORM_WAVE": "exact",
+    "STRIX_VISION_COLUMN_FAST": "exact",
+    "STRIX_VISION_PACK_TILED": "exact",
+    "STRIX_VISION_STAGE_F16": "exact",
+    # docs/models/minimax-h3/decoder-schedules.md: schedules within a fixed
+    # image, video or conditioning identity, pending native qualification.
+    "STRIX_H3_VAE_GROUP_ROWS": "exact",
+    "STRIX_H3_VAE_WORKERS": "exact",
+    "STRIX_H3_VAE_UPLOAD_BATCH": "exact",
+    "STRIX_H3_VAE_ALIAS": "exact",
+    "STRIX_H3_VAE_DEVICE_FINALIZE": "exact",
+    "STRIX_H3_TE_EXPAND_TILED": "exact",
+    "STRIX_H3_TE_GEMM_PIPE": "exact",
+    "STRIX_H3_TE_VISION_GROUP": "exact",
+    "STRIX_H3_TE_UPLOAD_BATCH": "exact",
+    # Widen the two Q4_K header fields once per K256 in the existing FP16 tile.
+    "STRIX_QPF2K_MOE_REUSE_SCALES": "exact",
+    # docs/engine/shared-cores.md: two row tiles per wave on the Q8_0 x A8 dense core's 16-tile CTA columns; every chain
+    # keeps its operands and ascending k order (per-kernel ISA identity of the one-row-tile kernels). Default off.
+    "STRIX_F16_Q8A8_ROWS2": "exact",
+    # docs/engine/shared-cores.md: the A operand staged once per CTA stage in LDS (core kStageA), its 4 x 4 wave form and
+    # the column-fast grid of the staged forms; every chain keeps its operands and order. STAGE_A alone is default off;
+    # ROWS4 (which implies the A stage) and COLFAST are default on, =0 restores the one-row-tile form / rows-fast grid.
+    "STRIX_F16_Q8A8_STAGE_A": "exact",
+    "STRIX_F16_Q8A8_ROWS4": "exact",
+    "STRIX_F16_Q8A8_COLFAST": "exact",
+    # docs/engine/shared-cores.md: the 32-k weight and A stages of the staged forms (30,720 bytes of LDS; value 2 issues
+    # the next stage's loads after the WMMAs); default off. COLFAST_AUTO selects the grid per launch (default on unless
+    # COLFAST is set). Both keep the same loads, decodes and chains.
+    "STRIX_F16_Q8A8_STAGE32": "exact",
+    "STRIX_F16_Q8A8_COLFAST_AUTO": "exact",
+    # docs/engine/shared-cores.md: the 64-k kRows4 form with the next stage's loads issued with no branch around them
+    # (the core's kStageHold: no weight-load wait ahead of the WMMAs); the same loads, decodes and chains. Default on,
+    # =0 keeps the kRows4 kernel.
+    "STRIX_F16_Q8A8_STAGE_HOLD": "exact",
+    # docs/engine/prefill/routed-moe-organizations.md: the pinned core2 down values run the same body without the
+    # occupancy pin (one include, same bits; register allocation and residency only). Default off.
+    "STRIX_QPF2K_MOE_UNPIN": "exact",
+    # docs/engine/prefill/known-input-windows.md: one launch for the whole 64-row groups of the all-Q8 GDN gates, same
+    # kernel body and per-row chains (tests/q8_grouped_rows_tests.cpp). Default on, =0 keeps the per-group launches.
+    "STRIX_GDN_Q8_GATES_GROUPED": "exact",
+    # docs/engine/prefill/hc-normalized-recompute.md: the 128-row projection CTA keeps every accumulator's operands and
+    # ascending K chain (tests/hc_projection_tile_tests.cpp). Default 128 on rank 256, =64 is the rollback.
+    "STRIX_QPF2K_HC_PROJ_TILE": "exact",
+    # All slot FMAs, BF16 round trips and the global validation boundary are preserved.
+    "STRIX_CUDA_MOE_COMMIT_INJECT": "exact",
+    # docs/optimizations.md#mm-markov-device-gate: where the MiniMax candidate Markov chain's admission is decided (host
+    # waits or a device test of the same counts); the same drafts bit for bit (tests/minimax_dspark_tp2_tests.cpp).
+    "STRIX_MM_MARKOV_DEVICE_GATE": "exact",
+    # docs/optimizations.md#mm-dspark-tp2: output-split placement of the MiniMax drafter's dense linears over the pair;
+    # every output is still one rank's whole dot product in the kernel's order, so the drafts are unchanged bit for bit.
+    "STRIX_MM_DSPARK_TP2": "exact",
+    # docs/models/deepseek-v4.1/dspark-drafter.md: where the candidate Markov chain's admission is decided (host wait or
+    # device test of the same counts); the same drafts bit for bit (tests/dspark_markov_gate_tests.cpp). Default on, =0 host.
+    "STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE": "exact",
+    # Draft-only identities: the target verifies every drafted row, so served ids are the exact path's whatever the
+    # drafts (tests/dspark_shortlist_domain_tests.cpp, tests/dspark_markov_cand_plan_tests.cpp,
+    # tests/ernie_dspark_tests.cpp). The DS41 shortlist is on by default (=0 restores the full head); the ERNIE chain
+    # stays opt-in (default off), acceptance and timing receipts pending.
+    # docs/models/deepseek-v4.1/dspark-drafter.md: the DSpark shortlist head (static + control + prompt/stream slots).
+    "STRIX_DS41_DSPARK_SHORTLIST": "exact",
+    "STRIX_DS41_DSPARK_SHORTLIST_ROWS": "exact",
+    "STRIX_DS41_DSPARK_SHORTLIST_SLOTS": "exact",
+    # docs/models/ernie-5.5-flash-preview/engine-bind.md: the device candidate Markov chain of the ERNIE DSpark readout.
+    "STRIX_ERNIE_DSPARK_MARKOV_CAND": "exact",
+    "STRIX_ERNIE_DSPARK_MARKOV_C": "exact",
+    "STRIX_ERNIE_DSPARK_MARKOV_H": "exact",
+    # Only a scheduling choice inside the existing BF16 rowgroup identity.
+    "STRIX_CUDA_ROWGROUP_PAIRED": "exact",
+    # docs/optimizations.md#mm-pf-lds-input: the MT8 PIPE A rows staged once per CTA in LDS; same fragments, K chains
+    # and stores (tests/moe_pipe_input_stage_tests.cpp; incumbent kernels ISA-identical). Raw default 0; the MiniMax
+    # resolver (pf_lds_input) exports 1, STRIX_MM_BASELINE=1 or =0 restores the global loads.
+    "STRIX_MMX_PF_LDS_INPUT": "exact",
+    # docs/architecture/backend-intel.md. Opt-in scheduling only, native qualification pending.
+    "STRIX_INTEL_REFERENCE_BATCH": "exact",
+    "STRIX_INTEL_REFERENCE_REUSE": "exact",
+    "STRIX_INTEL_GATHER_IMAGE_BYTES": "exact",
+    # docs/models/deepseek-v4.1/dspark-drafter.md: chained 2-block DSpark windows, opt-in (default 0). Only which drafts
+    # the target verifies changes; every served token is the target's greedy token (tests/ds41_dspark_tests.cpp).
+    "STRIX_DS41_DSPARK_CHAIN2": "exact",
+    "STRIX_DS41_DSPARK_CHAIN2_MIN_SURV": "exact",
+    "STRIX_DS41_DSPARK_CHAIN2_CTX": "exact",
+    "STRIX_DS41_DSPARK_CHAIN2_COSTS": "exact",
+    # docs/engine/prefill/glm-wire-bf16.md: BF16 prefill AG/RS, FAST / TURBO default on the pair; EXACT refuses it.
+    "STRIX_GLM_PF_WIRE_BF16": "fast",
+    # Draft HIP prefill arms. Tier eligibility only, all default off.
+    "STRIX_DS41_FAST_ROUTER_WMMA": "fast",
+    "STRIX_DS41_FAST_PROJECTION_WMMA": "fast",
+    "STRIX_DS41_FAST_SINGLE_OB": "fast",
+    "STRIX_DS41_FAST_HC_BF16": "fast",
+    "STRIX_DS41_FAST_FULL_PEER_LEAD": "fast",
+    "STRIX_DS41_FAST_HALF_BF16": "fast",
+    "STRIX_DS41_FAST_DENSE_A8": "fast",
+    "STRIX_DS41_FAST_SHARED_A8": "fast",
+    "STRIX_DS41_FLASH_POST_HEAD": "fast",
+    "STRIX_ATTN_FLASH_SAME_KV": "exact",
+    # docs/engine/prefill/moe-swiglu-h.md: FP16 SwiGLU h with a per-(row, slot, tile) exponent; image words differ from
+    # EXACT only below the FP16 normal range (tests/moe_core/swiglu_h_tiles_host_test.cpp). Default off.
+    "STRIX_QPF2K_MOE_H_FP16": "fast",
+    # docs/engine/prefill/router-bf16-wmma.md: the capability prompt route's router logits on BF16 WMMA (own identity
+    # router-bf16-wmma-v1, FAST/TURBO explicit opt-in, EXACT declines). Default off.
+    "STRIX_QPF2K_ROUTER_WMMA": "fast",
+    # docs/engine/prefill/glm-index-row-split.md: row ownership and byte-copy gathering only, OFF/ON bitwise on the pair.
+    "STRIX_GLM_PF_IDX_SPLIT": "exact",
     # docs/engine/serving/serving.md: native EXACT R1 scratch is reused after completion.
     "STRIX_MTP_SERIAL_SCRATCH_POOL": "exact",
     # docs/measured-gains.md (Nemotron: paired multiply-add issue in the exact rows tiles): issue schedule only, the
@@ -49,6 +179,9 @@ SITE_TIERS = {
     "STRIX_Q8_ROWS_SHORT_K": "exact",
     # docs/engine/prefill/index-score-wmma.md: the paired index-score schedule has the single schedule's bits.
     "STRIX_QSA_INDEX_PAIRED": "exact",
+    # docs/engine/prefill/qsa-attend-kv-tiled.md: the block-tiled BF16 attend image stages the row source's K and V tiles
+    # bit for bit (tests/selected_flash_kv_tiled_tests.cpp).
+    "STRIX_QSA_ATTEND_KV_TILED": "exact",
     # docs/engine/qsa-committed-pool.md: window maxima selection (select_row_body) and packed BF16 window-pool keys.
     "STRIX_QSA_WINDOW_SELECT": "exact",
     "STRIX_QSA_WINDOW_POOL_BF16": "exact",
@@ -105,9 +238,14 @@ SITE_TIERS = {
     "STRIX_HCW_NORM16": "fast",
     "STRIX_QWEN_PAIR_NATIVE_TAIL": "fast",
     "STRIX_SERVE_KV_LOOKAHEAD_ROWS": "operational",
+    # Opt-in earlier chat events, identical final parser and target token selection.
+    "STRIX_SERVE_TOOL_DELTAS": "operational",
     # GLM pair schedule and MTP transfers apply to every admitted numerical profile.
     "STRIX_GLM_MTP_PINNED_REPLY": "operational",
     "STRIX_GLM_SERVE_G2_PRICE_SEED": "operational",
+    # docs/models/hy4-flash/README.md: the served tensor pair's speculation switch in every tier; drafts change which
+    # rows are verified, never an emitted id (0 = the plain tensor lane).
+    "STRIX_HY4_TP_SERVE_SPEC": "operational",
     # docs/optimizations.md: default-on schedule on native HIP TURBO H32 packs (=0 off).
     "STRIX_MOE_H32_DECODE_STAGE": "turbo",
     # docs/optimizations.md: the CUDA GQA batch requires the TURBO W8A8 row-band image.
@@ -115,15 +253,35 @@ SITE_TIERS = {
     "STRIX_HC_LOADS_AHEAD": "exact",
     "STRIX_HC_C1_INJECT_NORM": "exact",
     "STRIX_MOE_WAVE_AHEAD": "exact",
+    # docs/engine/transport/communicator.md. Scheduling only. The scatter's
+    # system-release event remains mandatory under both prepost schedules.
+    "STRIX_DIST_GPU_GAP_PREPOST": "exact",
+    "STRIX_DIST_GPU_WEIGHTED": "exact",
+    "STRIX_DIST_GPU_SPREAD_CABLES": "exact",
+    "STRIX_DIST_GPU_CABLE_SHARES": "exact",
+    # Replay launch structure only: one fused scatter+gather launch, same words, checksums and headers.
+    "STRIX_DIST_GPU_FUSED_PAIR": "exact",
+    "STRIX_DIST_LOCKSTEP_CHANNEL_BYTES": "exact",
     # docs/engine/scheduling/multi-request-cohort.md: opt-in cohort forms. The singleton batch and the one-pass head
     # keep every operand, expression and order; the A8 head and the WMMA HC step change bits.
     "STRIX_MOE_WINDOW_SINGLETON": "exact",
     "STRIX_QPF2K_MOE_FUSED_INJECT": "exact",
+    # docs/optimizations.md (router overlap): the router's own launches on the owner's side stream beside the layer's
+    # shared expert; same kernels, arguments and buffers, joined before the first reader of the routes.
+    "STRIX_QPF2K_ROUTER_OVERLAP": "exact",
     "STRIX_LM_HEAD_COHORT_ONE_PASS": "exact",
     "STRIX_LM_HEAD_COHORT_A8_WMMA": "fast",
     "STRIX_HC_COHORT_WMMA": "fast",
     # docs/engine/prefill/teacher-forced-tiled-prefill.md: step scope of the FAST A8 envelope union.
     "STRIX_PROMPT_A8_ENVELOPE_MIN_ROWS": "fast",
+    # docs/engine/prefill/teacher-forced-tiled-prefill.md: which DS41 layers take the explicit W4A4 body (FAST MoE only).
+    "STRIX_DS41_W4A4_MIN_ROWS": "fast",
+    "STRIX_DS41_W4A4_A8_LAYERS": "fast",
+    # Same document: resident codes of that body's layers between prompts (bitwise within the route; FAST MoE only).
+    "STRIX_DS41_W4A4_CACHE_LAYERS": "fast",
+    "STRIX_DS41_W4A4_STEPS_AT_LOAD": "fast",
+    # Same document: the weight image rule of that body (mse_s16 = contract dense-iu4a4-rot-v3; FAST MoE only).
+    "STRIX_DS41_W4A4_WEIGHT": "fast",
     # docs/engine/paged-kv-binding.md, include/strix/paged_levers.hpp. Opt-in candidates (default off / unset).
     # The mode is listed at the lowest tier that admits a bound value (exact_bf16, a permutation of the canonical
     # BF16 rows); kv_tier_refusal() refuses fast_f16v / fast_hybrid_int8 below FAST and turbo_int8 below TURBO.
@@ -134,6 +292,8 @@ SITE_TIERS = {
     # Drafts only (the target verifies every token); FAST and TURBO admit it, EXACT declines it until an identity
     # receipt covers its verify windows (the rule of the suffix-copy family it owns).
     "STRIX_PAGED_TRIGRAM_LOOKUP": "fast",
+    # Opt-in host proposals on a serial-equivalent target. Every selection is the target's.
+    "STRIX_SPEC_DUAL_SAM": "exact",
     # docs/engine/speculative/burst-depth-and-block-drafter-contract.md. Opt-in draft schedule and checkpoint check of
     # the greedy verify-window route (default off / unset): drafts only, FAST and TURBO admit them, EXACT declines.
     "STRIX_MTP_BURST_DEPTH": "fast",
@@ -143,6 +303,14 @@ SITE_TIERS = {
     # Same document: opt-in pass carry of an external block drafter (default off). A pass wider than the route's
     # widest verify window keeps its remaining ids for the next cycle. Scheduling only, as above.
     "STRIX_DFLASH_PASS_CARRY": "exact",
+    # Optional checkpoint selection inside an existing intermediate budget. Off at zero or without a budget.
+    "STRIX_PREFIX_CACHE_REPLAY_TAIL": "exact",
+    # Opt-in bound on automatic owner trials. Existing arithmetic and capacity admission still apply.
+    "STRIX_PROMPT_TILE_MAX": "exact",
+    # docs/engine/speculative/block-drafter-levers.md: default-off A/B switch of the post-mix drafter's tap order
+    # (=1: a device-wide completion before every commit and a failure-word readback on every health check, the
+    # earlier order). Order and waits only: every tap and every proposal has the same value under either setting.
+    "STRIX_DFLASH_TAP_DEVICE_SYNC": "exact",
     "STRIX_BLOCK_DRAFTER_FILE": "fast",
     # Compares every device proposal of the paged lookup with the host statement (instrumentation).
     "STRIX_PAGED_TRIGRAM_LOOKUP_ORACLE": "diagnostic",
@@ -155,10 +323,12 @@ SITE_TIERS = {
     # docs/engine/hybrid-rot-lut-overlay.md, include/strix/weight/hybrid_rot_lut_overlay.hpp. Opt-in candidate arm
     # (unset: off). The pack and its parameters are listed at the lowest tier that admits a pack without the explicit
     # opt-in (a 6-bit pack under FAST; tier_refusal() refuses a 4-bit entry below TURBO and everything under baseline).
+    "STRIX_HYBRID_ROT_LUT_VERIFY": "exact",
     "STRIX_HYBRID_ROT_LUT_PACK": "fast",
     "STRIX_HYBRID_ROT_LUT_CHECKPOINT": "fast",
     "STRIX_HYBRID_ROT_LUT_PACK_ID": "fast",
     "STRIX_HYBRID_ROT_LUT_ROLES": "fast",
+    "STRIX_HYBRID_ROT_LUT_ROUTED": "turbo",
     "STRIX_HYBRID_ROT_LUT_WIDE": "fast",
     # The explicit candidate arm under the EXACT / quality profile: the run then has the pack's identity, not EXACT.
     "STRIX_HYBRID_ROT_LUT_EXACT_OPT_IN": "fast",
@@ -278,7 +448,7 @@ def collect(root: Path):
     return rows, sites
 
 
-def generate(root: Path) -> tuple[str, str]:
+def generate(root: Path) -> tuple[str, str, dict[str, int]]:
     rows, sites = collect(root)
     where = documented_where(root)
     corpus = tracked_text(root)
@@ -295,7 +465,8 @@ def generate(root: Path) -> tuple[str, str]:
           "Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` helpers). The resolved\n",
           "set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an\n",
           "input layer and, until every site is converted, a compatibility export.\n\n",
-          f"Switches: {len(rows)}. Undocumented: {len(undocumented)}. Unreferenced candidates: {len(unreferenced)}.\n\n",
+          "Totals (switches, undocumented, unreferenced candidates): `tools/levers_registry_gen.py --stats`. They\n",
+          "are not written here, so changes that each add a switch do not all edit one line of this file.\n\n",
           "Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =\n",
           "decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).\n\n",
           "Tier labels come from the profile tables and the optimization catalog. `profile` uses that table's\n",
@@ -311,16 +482,22 @@ def generate(root: Path) -> tuple[str, str]:
     for name, typ, default, tier in rows:
         doc = where.get(name)
         md.append(f"| `{name}` | {typ} | {default} | {tier} | {('`' + doc + '`') if doc else '**UNDOCUMENTED**'} |\n")
-    return "".join(inc), "".join(md)
+    totals = {"switches": len(rows), "undocumented": len(undocumented), "unreferenced": len(unreferenced)}
+    return "".join(inc), "".join(md), totals
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--root", type=Path, default=HERE.parent)
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--stats", action="store_true", help="print the totals; write and check nothing")
     args = parser.parse_args()
     root = args.root.resolve()
-    inc, md = generate(root)
+    inc, md, totals = generate(root)
+    if args.stats:
+        print(f"Switches: {totals['switches']}. Undocumented: {totals['undocumented']}. "
+              f"Unreferenced candidates: {totals['unreferenced']}.")
+        return 0
     targets = {root / "include/strix/levers_registry.inc": inc, root / "docs/levers/README.md": md}
     if args.check:
         stale = [str(p.relative_to(root)) for p, text in targets.items()

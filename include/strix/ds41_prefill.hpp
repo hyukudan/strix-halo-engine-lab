@@ -98,8 +98,35 @@ struct SuffixReplayPlan {
 struct PrefillMoeLayout {
     std::uint64_t o_counts, o_begins, o_rows, o_slots, o_bexp, o_bbeg, o_bcnt, o_btot, o_order, o_low, o_sexp, o_sbeg, o_stot, o_codes, o_deltas, o_sums, o_raw, o_pcodes, o_pdeltas, bytes;
 };
+// External producers publish raw slots directly. Only the canonical
+// per-row order and split counts are needed by either combine form.
+[[nodiscard]] constexpr PrefillMoeLayout prefill_external_layout(std::uint32_t rows, std::uint32_t top_k,
+                                                                  std::uint32_t hidden) noexcept {
+    const auto align = [](std::uint64_t n) { return (n + 255U) / 256U * 256U; };
+    const auto slots = std::uint64_t{rows} * top_k;
+    PrefillMoeLayout layout{};
+    layout.o_low = align(slots * sizeof(std::uint32_t));
+    layout.o_raw = layout.o_low + align(std::uint64_t{rows} * sizeof(std::uint32_t));
+    layout.bytes = layout.o_raw + align(slots * hidden * sizeof(float));
+    return layout;
+}
+
+// The inactive HC residual holds the staged A8 input at the front. Reserve
+// codes and one FP32 step per 64 values even for a padded peer exchange.
+// Return the raw slot offset in floats, or zero for a separate allocation.
+[[nodiscard]] constexpr std::size_t prefill_slot_offset(std::size_t residual_floats, std::size_t exchange_rows,
+                                                        unsigned rows, unsigned top_k, unsigned hidden,
+                                                        bool fp32_input = false) noexcept {
+    const auto staged = exchange_rows * hidden;
+    const auto live = fp32_input ? staged : staged / 4U + staged / 64U;
+    const auto first = ((live + 63U) / 64U) * 64U;
+    const auto raw = std::size_t{rows} * top_k * hidden;
+    return first <= residual_floats && raw <= residual_floats - first ? first : 0U;
+}
+
 inline PrefillMoeLayout prefill_moe_layout(std::uint32_t chunk_rows, std::uint32_t top_k,
-    std::uint32_t owned, std::uint32_t hidden, std::uint32_t inter, std::uint32_t down_width) {
+    std::uint32_t owned, std::uint32_t hidden, std::uint32_t inter, std::uint32_t down_width,
+    std::uint64_t slot_workspace = 0U) {
     if (down_width == 0U) down_width = inter;
     const std::uint64_t slots = static_cast<std::uint64_t>(chunk_rows) * top_k;
     const std::uint64_t batches = prefill_max_batches(chunk_rows, top_k, owned, 8U);
@@ -111,10 +138,25 @@ inline PrefillMoeLayout prefill_moe_layout(std::uint32_t chunk_rows, std::uint32
     const auto o_order = take(slots * 4U), o_low = take(static_cast<std::uint64_t>(chunk_rows) * 4U);
     const auto o_sexp = take(batches * 4U), o_sbeg = take((batches + 1U) * 4U), o_stot = take(4U);
     const auto o_codes = take(slots * inter), o_deltas = take(slots * inter / 32U * 4U), o_sums = take(slots * inter / 32U * 4U);
+    // A slot producer can use the A8 routes and activations until it publishes
+    // raw. The combine rebuilds the order afterwards on the same stream.
+    if (slot_workspace > offset) take(slot_workspace - offset);
     const auto o_raw = take(slots * hidden * 4U);
     const bool pad = down_width != inter;
     const auto o_pcodes = pad ? take(slots * down_width) : 0U, o_pdeltas = pad ? take(slots * down_width / 32U * 4U) : 0U;
     return {o_counts, o_begins, o_rows, o_slots, o_bexp, o_bbeg, o_bcnt, o_btot, o_order, o_low, o_sexp, o_sbeg, o_stot, o_codes, o_deltas, o_sums, o_raw, o_pcodes, o_pdeltas, offset};
+}
+
+// The joint pass gathers A8 rows, scales, expert ids and weights in one allocation.
+// Admission and enqueue_half_joint must account for the same aligned byte ranges.
+struct PrefillJointLayout {
+    std::uint64_t codes, deltas, ids, weights, bytes;
+};
+[[nodiscard]] constexpr PrefillJointLayout prefill_joint_layout(std::uint32_t rows, std::uint32_t top_k, std::uint32_t hidden) {
+    const auto aligned = [](std::uint64_t n) { return (n + 255U) / 256U * 256U; };
+    const std::uint64_t elements = std::uint64_t{rows} * hidden, slots = std::uint64_t{rows} * top_k;
+    const auto deltas = aligned(elements), ids = deltas + aligned(elements / 32U * 4U), weights = ids + aligned(slots * 4U);
+    return {0U, deltas, ids, weights, weights + slots * 4U};
 }
 
 // Budget is free memory while the old allocation remains live. Commit only after success.
@@ -166,6 +208,36 @@ inline std::uint32_t bounded_moe_window_rows(std::uint32_t base, std::uint32_t c
     std::uint32_t pass_rows, std::uint32_t cap, bool automatic, std::uint32_t task_cap) {
     const auto rows = automatic ? moe_window_rows(base, chunk, pass_rows, cap) : base;
     return task_cap != 0U && task_cap < rows ? task_cap : rows;
+}
+inline constexpr std::uint32_t kAutoJointRows = 1024U;
+// A complete wide bank is explicitly requested at load. Keep the measured
+// narrow crossover for the ordinary 2048-row allocation.
+inline constexpr std::uint32_t joint_bank_limit(std::uint32_t capacity) {
+    return capacity >= 4096U ? 4096U : kAutoJointRows;
+}
+// Bit 0 admits the original split, bit 1 BF16, bit 2 flexible FAST splits, bit 3 full BF16 lead.
+// Intersect the offers before choosing message lengths, including with older peers.
+inline constexpr unsigned joint_wire_offer(bool eligible, bool fast_moe, bool requested, bool usb4,
+                                           bool full_peer_lead = false) {
+    if (!eligible || !fast_moe) return eligible ? 1U : 0U;
+    if (!requested || !usb4) return 5U;
+    return full_peer_lead ? 15U : 7U;
+}
+// Both ranks use the smaller live count. Each 5120-element row already
+// satisfies BF16 wire alignment, even for an odd number of rows.
+inline constexpr unsigned joint_lead_rows(bool paired, unsigned peer, unsigned own, bool bf16 = false,
+                                          bool flexible = true, bool full_peer_lead = false) {
+    const unsigned rows = peer < own ? peer : own;
+    if (!paired || rows < 512U) return 0U;
+    if (!flexible) return peer == 2048U && own == 2048U ? (bf16 ? 1024U : 512U) : 0U;
+    if (bf16 && full_peer_lead) return rows;
+    const unsigned capped = rows < 2048U ? rows : 2048U;
+    return (bf16 ? capped * 5U / 8U : capped / 4U) & ~63U;
+}
+// The padded send starts immediately after the live peer rows. Only the live
+// peer rows are unpacked, even when the local rank sends more rows.
+[[nodiscard]] constexpr bool joint_input_fits(std::uint32_t peer, std::uint32_t own, std::size_t capacity) {
+    return std::uint64_t{peer} + (peer > own ? peer : own) <= capacity;
 }
 // moe_joint_layer: one expert pass over [peer rows; own rows] when the LAYER's rows (peer + own, the same on both ranks)
 // are at most max_rows (0: never). The two-pass form overlaps the peer rows' half sums with the own rows but reads every

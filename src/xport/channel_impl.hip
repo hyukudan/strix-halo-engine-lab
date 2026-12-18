@@ -1,12 +1,16 @@
 // Template implementation; included by each engine instantiation TU.
 #include "channel_hip.hpp"
+#include "strix/pinned_host.hpp"
 #include "strix/dist/deadline.hpp"
 #include "channel_publish_hip.hpp"
 #include "wire.hpp"
 #include "small_progress.hpp"
 #include "failure_log.hpp"
 #include "stream_retirement.hpp"
+#include "zero_copy_grant.hpp"
+#include "../dist/worker_affinity.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/hip/arch.hpp"
 #include "strix/hip_argmax_core.hpp"
 #include "strix/pair/replicated_state.hpp"
 
@@ -66,15 +70,19 @@ __global__ void publish_kernel(ProducerTarget target) {
 // epoch count, so the recorded node is the same for every epoch and the host may already have published the bases
 // of later epochs in the other words.
 __global__ void load_replay_base(std::uint64_t* device_base, std::uint64_t* device_epoch, const std::uint64_t* mapped_ring) {
-    const std::uint64_t epoch = *device_epoch;
-    *device_epoch = epoch + 1U;
-    *device_base = __hip_atomic_load(mapped_ring + (epoch % dist::kReplayRingEpochs) * dist::kReplayRingStride,
-                                     __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    acquire_replay_base(device_base, device_epoch, mapped_ring);
 }
 
-__global__ void wait_replay_payload(RxView view) { wait_view(view); }
-
 constexpr unsigned kArgThreads = 1024;
+constexpr unsigned kArgSplitThreads = 256;
+constexpr unsigned kArgSplitMinElems = 2048;
+struct ArgmaxPartial {
+    float value;
+    std::uint32_t id;
+    std::uint32_t bad;
+    std::uint32_t pad;
+};
+static_assert(sizeof(ArgmaxPartial) == 16U);
 __device__ __forceinline__ bool better(float v, std::uint32_t i, float bv, std::uint32_t bi) { return v > bv || (v == bv && i < bi); }
 
 [[maybe_unused]] __global__ __launch_bounds__(kArgThreads) void argmax_candidate_kernel(const float* logits, unsigned vn, unsigned ld, std::uint32_t id0,
@@ -112,7 +120,86 @@ __device__ __forceinline__ bool better(float v, std::uint32_t i, float bv, std::
     publish(target, gridDim.x);
 }
 
-[[maybe_unused]] __global__ void argmax_pick_kernel(const std::uint32_t* c0, const std::uint32_t* c1, unsigned rows, std::uint32_t* out) {
+// Multi-block fan-out per row for small row counts (notably rows == 1 TP2 decode) and large vocabularies:
+// grid (splits, rows), block kArgSplitThreads. Each block reduces its strided slice with the exact same
+// associative/commutative `better` total order and finite flag, writes one ArgmaxPartial, and the single
+// finalizing block per row reduces the `splits` partials, writes the row's (value, id) to `tx`, and participates
+// in `publish(target, rows)`.
+[[maybe_unused]] __global__ __launch_bounds__(kArgSplitThreads) void argmax_split_candidate_kernel(
+    const float* logits, unsigned vn, unsigned ld, std::uint32_t id0, std::uint32_t* tx,
+    ArgmaxPartial* partials, unsigned* row_counters, ProducerTarget target) {
+    struct Best {
+        float value;
+        std::uint32_t id;
+    };
+    __shared__ Best sb[kArgSplitThreads];
+    __shared__ unsigned bad;
+    __shared__ unsigned is_last;
+    const unsigned t = threadIdx.x;
+    const unsigned split = blockIdx.x;
+    const unsigned splits = gridDim.x;
+    const unsigned row = blockIdx.y;
+    const unsigned rows = gridDim.y;
+    if (t == 0U) bad = 0U;
+    __syncthreads();
+    const float* l = logits + static_cast<std::size_t>(row) * ld;
+    float bv = -__builtin_inff();
+    std::uint32_t bi = 0xFFFFFFFFU;
+    bool finite = true;
+    const unsigned stride = splits * kArgSplitThreads;
+    for (unsigned j = split * kArgSplitThreads + t; j < vn; j += stride) {
+        const float v = l[j];
+        finite &= __builtin_isfinite(v);
+        if (better(v, j, bv, bi)) {
+            bv = v;
+            bi = j;
+        }
+    }
+    if (!finite) atomicOr(&bad, 1U);
+    const Best best = strix::argmax::block_reduce<kArgSplitThreads>(
+        sb, t, Best{bv, bi}, [](const Best& a, const Best& b) { return better(b.value, b.id, a.value, a.id) ? b : a; });
+    if (t == 0U) {
+        partials[static_cast<std::size_t>(row) * splits + split] = ArgmaxPartial{best.value, best.id, bad, 0U};
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    __syncthreads();
+    if (t == 0U) {
+        const unsigned done = __hip_atomic_fetch_add(&row_counters[row], 1U, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT) + 1U;
+        if (done == splits) {
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+            __hip_atomic_store(&row_counters[row], 0U, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            is_last = 1U;
+        } else {
+            is_last = 0U;
+        }
+    }
+    __syncthreads();
+    if (is_last == 0U) return;
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    if (t == 0U) bad = 0U;
+    __syncthreads();
+    float fbv = -__builtin_inff();
+    std::uint32_t fbi = 0xFFFFFFFFU;
+    unsigned fbad = 0U;
+    if (t < splits) {
+        const ArgmaxPartial p = partials[static_cast<std::size_t>(row) * splits + t];
+        fbv = p.value;
+        fbi = p.id;
+        fbad = p.bad;
+    }
+    if (fbad != 0U) atomicOr(&bad, 1U);
+    const Best final_best = strix::argmax::block_reduce<kArgSplitThreads>(
+        sb, t, Best{fbv, fbi}, [](const Best& a, const Best& b) { return better(b.value, b.id, a.value, a.id) ? b : a; });
+    if (t == 0U) {
+        tx[2U * row] = __float_as_uint(final_best.value);
+        tx[2U * row + 1U] = bad != 0U || final_best.id == 0xFFFFFFFFU ? 0xFFFFFFFFU : id0 + final_best.id;
+    }
+    publish(target, rows);
+}
+
+[[maybe_unused]] __global__ void argmax_pick_kernel(RxView view, const std::uint32_t* c0, const std::uint32_t* c1,
+                                                    unsigned rows, std::uint32_t* out) {
+    wait_view(view);
     const unsigned r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= rows) return;
     const std::uint32_t i0 = c0[2 * r + 1], i1 = c1[2 * r + 1];
@@ -134,12 +221,8 @@ template<class Traits>
 class Channel<Traits>::CrcWorker {
 public:
     explicit CrcWorker(int cpu) : thread_([this] { run(); }) {
-        if (cpu >= 0) {
-            cpu_set_t set;
-            CPU_ZERO(&set);
-            CPU_SET(cpu, &set);
-            pthread_setaffinity_np(thread_.native_handle(), sizeof(set), &set);
-        }
+        try { if (cpu >= 0) dist::pin_worker(thread_, cpu); }
+        catch (...) { stop_ = true; thread_.join(); throw; }
     }
     ~CrcWorker() {
         stop_ = true;
@@ -241,8 +324,8 @@ void ChannelOptions<Traits>::from_env() {
     };
     tx_memory = memory((std::string(Traits::kEnvironment) + "TX_MEM").c_str(), tx_memory);
     rx_memory = memory((std::string(Traits::kEnvironment) + "RX_MEM").c_str(), rx_memory);
-    if (const char* v = envcfg::lookup_unrecorded((std::string(Traits::kEnvironment) + "PROGRESS_CPU").c_str()); v != nullptr && *v != '\0') progress_cpu = std::atoi(v);
-    if (const char* v = envcfg::lookup_unrecorded((std::string(Traits::kEnvironment) + "CRC_CPU").c_str()); v != nullptr && *v != '\0') crc_cpu = std::atoi(v);
+    progress_cpu = envcfg::number<int>((std::string(Traits::kEnvironment) + "PROGRESS_CPU").c_str(), progress_cpu, -1, CPU_SETSIZE - 1);
+    crc_cpu = envcfg::number<int>((std::string(Traits::kEnvironment) + "CRC_CPU").c_str(), crc_cpu, -1, CPU_SETSIZE - 1);
     test_corrupt_sequence = env_u64((std::string(Traits::kEnvironment) + "TEST_CORRUPT").c_str(), test_corrupt_sequence);
     eager_bytes = static_cast<std::size_t>(env_u64((std::string(Traits::kEnvironment) + "EAGER").c_str(), eager_bytes,
                                                    std::uint64_t{1} << 20U));
@@ -250,7 +333,8 @@ void ChannelOptions<Traits>::from_env() {
     busy_telemetry = env_u64((std::string(Traits::kEnvironment) + "BUSY").c_str(), busy_telemetry ? 1U : 0U, 1U) != 0;
     idle_spin_us = static_cast<unsigned>(env_u64((std::string(Traits::kEnvironment) + "IDLE_SPIN_US").c_str(), idle_spin_us,
                                                  std::numeric_limits<unsigned>::max()));
-    timeout = std::chrono::milliseconds(env_u64((std::string(Traits::kEnvironment) + "TIMEOUT_MS").c_str(), static_cast<std::uint64_t>(timeout.count())));
+    timeout = std::chrono::milliseconds(env_u64((std::string(Traits::kEnvironment) + "TIMEOUT_MS").c_str(),
+                                               static_cast<std::uint64_t>(timeout.count()), static_cast<std::uint64_t>(dist::max_wait_ms.count())));
 }
 
 template<class Traits>
@@ -269,6 +353,11 @@ void Channel<Traits>::init() {
     if (options_.replicated_state_check) options_.run_ahead_jobs = 0;
     run_ahead_jobs_.resize(options_.run_ahead_jobs);
     if (options_.rank > 1) throw std::invalid_argument("glmxfer: rank must be 0 or 1");
+    if (options_.timeout.count() <= 0 || options_.timeout > dist::max_wait_ms)
+        throw std::invalid_argument("xport: invalid timeout");
+    if (options_.progress_cpu < -1 || options_.progress_cpu >= CPU_SETSIZE ||
+        options_.crc_cpu < -1 || options_.crc_cpu >= CPU_SETSIZE)
+        throw std::invalid_argument("xport: invalid worker CPU");
     busy_link_ = BusyLink(options_.busy_telemetry);
     // A deferred CRC releases the RX flag before the payload is checked: allowed only when the transport verified the
     // bytes already (USB4 integrity links, in-process). Over a raw stream every payload is checked before publication.
@@ -278,12 +367,25 @@ void Channel<Traits>::init() {
     if (options_.capacity == 0 || options_.capacity > 0xFFFFFFFFULL) throw std::invalid_argument("glmxfer: capacity");
     if (options_.depth < 2 || options_.depth > 64) throw std::invalid_argument("glmxfer: depth must be 2..64");
     stride_ = (options_.capacity + sizeof(Trailer) + 4095) & ~std::size_t{4095};
-    const std::size_t total = stride_ * options_.depth;
+    // Zero-copy: on a direct-capable transport, for a channel that allows it (ChannelOptions::zero_copy; <ENV>DIRECT=0
+    // declines), the host-coherent slots come from pages the NIC can pin, with one spare slot (see ChannelOptions).
+    // register_direct is collective: both ranks take part whenever the transport and the channel allow zero-copy
+    // (the same on both: the transport's handshake checks its own setting), and a rank whose <ENV>DIRECT=0 declines
+    // inside it, so both decline together instead of one rank waiting in an exchange the other never joins.
+    const bool direct_collective = options_.zero_copy && transport_->direct_capable() &&
+                                   options_.tx_memory == Memory::host_coherent && options_.rx_memory == Memory::host_coherent;
+    direct_slots_ = direct_collective && env_u64((std::string(Traits::kEnvironment) + "DIRECT").c_str(), 1U, 1U) != 0;
+    slots_ = physical_slot_count(options_.depth, direct_slots_);
+    const std::size_t total = stride_ * slots_;
     const unsigned flags = hipHostMallocMapped | hipHostMallocCoherent;
     // A constructor that throws never runs ~Channel: whatever was allocated so far is released here.
     try {
     auto slots = [&](Memory m, std::byte** host, std::byte** dev, void** alloc, const char* what) {
-        if (m != Memory::host_coherent) {
+        if (m == Memory::host_coherent && direct_slots_) {
+            hip_check(strix::host_pin::allocate_io(alloc, total, flags), what);
+            *host = static_cast<std::byte*>(*alloc);
+            hip_check(hipHostGetDevicePointer(reinterpret_cast<void**>(dev), *host, 0), what);
+        } else if (m != Memory::host_coherent) {
             hip_check(hipExtMallocWithFlags(alloc, total, m == Memory::device_fine ? hipDeviceMallocFinegrained : hipDeviceMallocUncached), what);
             *host = *dev = static_cast<std::byte*>(*alloc);
         } else {
@@ -302,33 +404,54 @@ void Channel<Traits>::init() {
     {  // device wait backstop: twice the host timeout in shader cycles at the peak clock (the host path, which releases the
        // flag with ~0 on a failure or its own timeout, always acts first)
         int dev = 0, khz = 0;
-        if (hipGetDevice(&dev) == hipSuccess && hipDeviceGetAttribute(&khz, hipDeviceAttributeClockRate, dev) == hipSuccess && khz > 0)
-            wait_budget_ = wait_budget_ticks(options_.timeout, static_cast<std::uint64_t>(khz));
+        if (hipGetDevice(&dev) == hipSuccess) {
+            if (hipDeviceGetAttribute(&khz, hipDeviceAttributeClockRate, dev) == hipSuccess && khz > 0)
+                wait_budget_ = wait_budget_ticks(options_.timeout, static_cast<std::uint64_t>(khz));
+            hipDeviceProp_t prop{};
+            if (hipGetDeviceProperties(&prop, dev) == hipSuccess && prop.multiProcessorCount > 0) {
+                const auto mp = static_cast<unsigned>(prop.multiProcessorCount);
+                const auto units = strix::hip::arch::processor_units_from(prop.gcnArchName, mp);
+                const unsigned cus = units.compute_units != 0U ? units.compute_units : mp;
+                argmax_target_blocks_ = std::clamp(cus, 1U, kArgmaxMaxSplits);
+            }
+        }
     }
     hip_check(hipMalloc(reinterpret_cast<void**>(&counter_dev_), 64), "counter");
     hip_check(hipMemset(counter_dev_, 0, 64), "counter");
     hip_check(hipMalloc(reinterpret_cast<void**>(&gate_dev_), 64), "gate");
     hip_check(hipMemset(gate_dev_, 0, 64), "gate");
+    constexpr std::size_t kArgmaxScratchBytes =
+        static_cast<std::size_t>(kArgmaxMaxSplits) * sizeof(ArgmaxPartial) +
+        static_cast<std::size_t>(kArgmaxSplitMaxRows) * sizeof(unsigned);
+    hip_check(hipMalloc(reinterpret_cast<void**>(&argmax_scratch_dev_), kArgmaxScratchBytes), "argmax scratch");
+    hip_check(hipMemset(argmax_scratch_dev_, 0, kArgmaxScratchBytes), "argmax scratch");
+    hip_check(hipStreamSynchronize(nullptr), "initialize channel counter and gate");
     if (options_.fold_capacity != 0) {
         fx_stride_ = (options_.fold_capacity + 4095) & ~std::size_t{4095};
-        hip_check(hipHostMalloc(reinterpret_cast<void**>(&fx_host_), fx_stride_ * options_.depth, flags), "fold slots");
+        hip_check(hipHostMalloc(reinterpret_cast<void**>(&fx_host_), fx_stride_ * slots_, flags), "fold slots");
         hip_check(hipHostGetDevicePointer(reinterpret_cast<void**>(&fx_dev_), fx_host_, 0), "fold slots");
-        std::memset(fx_host_, 0, fx_stride_ * options_.depth);
-        folded_.assign(options_.depth, 0);
+        std::memset(fx_host_, 0, fx_stride_ * slots_);
+        folded_.assign(slots_, 0);
     }
     if (const char* v = envcfg::lookup_unrecorded((std::string(Traits::kEnvironment) + "RX_TRACE").c_str()); v != nullptr && *v != '\0') {
         rx_trace_path_ = v;
         rx_trace_.reserve(std::size_t{1} << 20);
     }
     if (options_.crc && options_.crc_deferred) crc_worker_ = std::make_unique<CrcWorker>(options_.crc_cpu);
+    // Collective (both ranks construct the pair's channel at the same point), before the progress thread exists.
+    if (direct_slots_)
+        direct_id_ = transport_->register_direct(std::span<const std::byte>(tx_host_, total), std::span<std::byte>(rx_host_, total));
+    else if (direct_collective)
+        (void)transport_->register_direct({}, {});  // this rank declines; the peer learns it in the same exchange
     thread_ = std::thread([this] { run(); });
-    if (options_.progress_cpu >= 0) {
-        cpu_set_t set;
-        CPU_ZERO(&set);
-        CPU_SET(options_.progress_cpu, &set);
-        pthread_setaffinity_np(thread_.native_handle(), sizeof(set), &set);
-    }
+    if (options_.progress_cpu >= 0) dist::pin_worker(thread_, options_.progress_cpu);
     } catch (...) {
+        if (thread_.joinable()) {
+            { std::lock_guard lock(mutex_); stop_ = true; }
+            wake_.notify_all();
+            run_ahead_wake_.signal();
+            thread_.join();
+        }
         crc_worker_.reset();
         release_buffers();
         throw;
@@ -341,14 +464,18 @@ void Channel<Traits>::release_buffers() noexcept {
     (void)hipFree(gate_dev_);
     (void)hipHostFree(flags_host_);
     if (options_.rx_memory != Memory::host_coherent) (void)hipFree(rx_alloc_);
+    else if (direct_slots_) (void)strix::host_pin::release(rx_alloc_);
     else (void)hipHostFree(rx_alloc_);
     if (options_.tx_memory != Memory::host_coherent) (void)hipFree(tx_alloc_);
+    else if (direct_slots_) (void)strix::host_pin::release(tx_alloc_);
     else (void)hipHostFree(tx_alloc_);
+    (void)hipFree(argmax_scratch_dev_);
     (void)hipFree(counter_dev_);
     fx_host_ = nullptr;
     gate_dev_ = nullptr;
     flags_host_ = nullptr;
     rx_alloc_ = tx_alloc_ = nullptr;
+    argmax_scratch_dev_ = nullptr;
     counter_dev_ = nullptr;
 }
 
@@ -366,9 +493,14 @@ Channel<Traits>::~Channel() {
     }
     if (thread_.joinable()) thread_.join();
     crc_worker_.reset();
+    if (direct_id_ >= 0 && transport_ != nullptr) transport_->unregister_direct(direct_id_);  // before the slots go
+    direct_id_ = -1;
     bool retired = true;
     if (flags_host_ != nullptr) {
-        __atomic_store_n(&flags_host_[kRxFlag], ~std::uint64_t{0}, __ATOMIC_RELEASE);  // release any waiting stream
+        // A completed job can still have a queued reader. Poison only on
+        // failure, otherwise that reader would trap on a successful drain.
+        if (failed_.load(std::memory_order_acquire))
+            __atomic_store_n(&flags_host_[kRxFlag], kTerminalRx, __ATOMIC_RELEASE);
         retired = stream_retired(options_.stream, Clock::now() + options_.timeout);
     }
     if (!rx_trace_path_.empty()) {
@@ -388,9 +520,13 @@ Channel<Traits>::~Channel() {
 }
 
 template<class Traits>
-std::byte* Channel<Traits>::tx_slot(std::uint64_t sequence) const { return tx_host_ + ((sequence - 1) % options_.depth) * stride_; }
+std::byte* Channel<Traits>::tx_slot(std::uint64_t sequence) const { return tx_host_ + slot_index(sequence) * stride_; }
 template<class Traits>
-std::byte* Channel<Traits>::rx_slot(std::uint64_t sequence) const { return rx_host_ + ((sequence - 1) % options_.depth) * stride_; }
+std::byte* Channel<Traits>::rx_slot(std::uint64_t sequence) const { return rx_host_ + slot_index(sequence) * stride_; }
+template<class Traits>
+std::byte* Channel<Traits>::fx_slot_host(std::uint64_t sequence) const { return fx_host_ + slot_index(sequence) * fx_stride_; }
+template<class Traits>
+std::byte* Channel<Traits>::fx_slot_dev(std::uint64_t sequence) const { return fx_dev_ + slot_index(sequence) * fx_stride_; }
 
 template<class Traits>
 void Channel<Traits>::begin_replay(Replay& replay, std::size_t messages) {
@@ -460,7 +596,7 @@ void Channel<Traits>::submit_replay(const Replay& replay, std::uint64_t step) {
         job.sequence = ++next_;
         job.tag.step = step;
         job_at(jobs_posted_++) = job;
-        if (!folded_.empty()) folded_[(next_ - 1) % options_.depth] = job.fold != RowFold::none ? 1 : 0;
+        if (!folded_.empty()) folded_[slot_index(next_)] = job.fold != RowFold::none ? 1 : 0;
     }
     received_ = next_;
     const auto bytes = replay.jobs.back().bytes;
@@ -470,7 +606,7 @@ void Channel<Traits>::submit_replay(const Replay& replay, std::uint64_t step) {
         job_at(jobs_posted_++) = Job{next_, 0, Tag{Kind::control, 0xFFFFFFFFU, 0}, true};
     tail_deferred_ = false;
     last_local_ = tx_dev_ + (tx_slot(next_) - tx_host_);
-    last_folded_ = replay.jobs.back().fold != RowFold::none ? fx_dev_ + ((next_ - 1) % options_.depth) * fx_stride_ : nullptr;
+    last_folded_ = replay.jobs.back().fold != RowFold::none ? fx_slot_dev(next_) : nullptr;
     replay_ring_.launch(jobs_posted_);
     publish_jobs();
 }
@@ -557,6 +693,8 @@ void Channel<Traits>::send(std::size_t bytes, const Tag& tag, Publish how) {
         hip_check(hipStreamWriteValue64(options_.stream, publication.flag, publication.sequence, 0), "publish write");
     }
     Job job{s, bytes, tag, false};
+    job.recorded = recording_ != nullptr;
+    job.released = job.recorded ? 0 : released_;
     if (head_next_ != 0) {
         job.head = head_next_;
         head_next_ = 0;
@@ -573,12 +711,14 @@ void Channel<Traits>::send(std::size_t bytes, const Tag& tag, Publish how) {
     }
     next_ = s;
     tail_deferred_ = options_.crc && options_.crc_deferred && bytes > kInlineCrcMax;
-    if (!folded_.empty()) folded_[(s - 1) % options_.depth] = job.fold != RowFold::none ? 1 : 0;
+    if (!folded_.empty()) folded_[slot_index(s)] = job.fold != RowFold::none ? 1 : 0;
     post(job);
 }
 
 template<class Traits>
 void Channel<Traits>::require_run_ahead_slot() {
+    if (!recording_ && (next_ >= kTerminalRx - 1U || jobs_posted_ >= kTerminalRx - 1U))
+        fail("xport: channel sequence exhausted");
     if (!recording_ && !run_ahead_jobs_.empty() &&
         !dist::run_ahead_slot_available(jobs_posted_, done_.load(std::memory_order_acquire), run_ahead_jobs_.size()))
         fail("xport: decode exceeded its reserved run-ahead job count", pair::FailureReason::worker);
@@ -614,6 +754,7 @@ void Channel<Traits>::publish_jobs() {
 
 template<class Traits>
 void Channel<Traits>::send_copy(const void* local, std::size_t bytes, const Tag& tag) {
+    if (!local || !bytes || bytes > options_.capacity) throw std::invalid_argument("xport: invalid send_copy span");
     auto* dst = static_cast<std::byte*>(tx());
     const unsigned blocks = static_cast<unsigned>(std::clamp<std::size_t>((bytes + 16 * hip::kCopyThreads - 1) / (16 * hip::kCopyThreads), 1, 64));
     hipLaunchKernelGGL(hip::copy_publish_kernel, dim3(blocks), dim3(hip::kCopyThreads), 0, options_.stream, dst,
@@ -638,7 +779,7 @@ void Channel<Traits>::exchange_host(const void* local, void* remote, std::size_t
         hip_check(hipStreamWriteValue64(options_.stream, flags_dev_ + kTxFlag, s, 0), "direct host producer ready");
         next_ = s;
         tail_deferred_ = false;  // a CRC worker must never retain borrowed host spans
-        if (!folded_.empty()) folded_[(s - 1) % options_.depth] = 0;
+        if (!folded_.empty()) folded_[slot_index(s)] = 0;
         post(Job{s, bytes, tag, false, static_cast<const std::byte*>(local), static_cast<std::byte*>(remote)});
         (void)recv();
         return;
@@ -652,7 +793,7 @@ void Channel<Traits>::exchange_host(const void* local, void* remote, std::size_t
     else hip_check(hipMemcpy(tx, local, bytes, hipMemcpyHostToDevice), "host exchange: TX slot");
     next_ = s;
     tail_deferred_ = options_.crc && options_.crc_deferred && bytes > kInlineCrcMax;
-    if (!folded_.empty()) folded_[(s - 1) % options_.depth] = 0;
+    if (!folded_.empty()) folded_[slot_index(s)] = 0;
     __atomic_store_n(&flags_host_[kTxFlag], s, __ATOMIC_RELEASE);
     post(Job{s, bytes, tag, false});
     // A failure releases the RX flag with ~0 and cancels the host wait.
@@ -673,34 +814,48 @@ template<class Traits>
 void argmax_exchange(Channel<Traits>& x, const float* logits, unsigned rows, unsigned vn, unsigned ld, std::uint32_t id0, std::uint64_t step,
                      std::uint32_t* out_ids) {
     if (rows == 0 || vn == 0 || ld < vn) throw std::invalid_argument("glmxfer argmax: bad shape");
+    static_assert(Channel<Traits>::kArgmaxMaxSplits <= kArgSplitThreads, "split finalize fits in one block");
     auto* tx = static_cast<std::uint32_t*>(x.tx());
     const hipStream_t s = x.options().stream;
-    hipLaunchKernelGGL(argmax_candidate_kernel, dim3(rows), dim3(kArgThreads), 0, s, logits, vn, ld, id0, tx, x.producer_target());
+    const unsigned target_blocks = x.argmax_target_blocks();
+    unsigned splits = 1U;
+    if (rows <= Channel<Traits>::kArgmaxSplitMaxRows && x.argmax_partials() != nullptr && target_blocks > rows && vn > kArgSplitMinElems) {
+        const unsigned by_cu = target_blocks / rows;
+        const unsigned by_work = (vn + kArgSplitMinElems - 1U) / kArgSplitMinElems;
+        splits = std::min(by_cu, by_work);
+    }
+    if (splits > 1U) {
+        hipLaunchKernelGGL(argmax_split_candidate_kernel, dim3(splits, rows), dim3(kArgSplitThreads), 0, s,
+                           logits, vn, ld, id0, tx, static_cast<ArgmaxPartial*>(x.argmax_partials()),
+                           x.argmax_row_counters(), x.producer_target());
+    } else {
+        hipLaunchKernelGGL(argmax_candidate_kernel, dim3(rows), dim3(kArgThreads), 0, s, logits, vn, ld, id0, tx, x.producer_target());
+    }
     hip_check(hipGetLastError(), "argmax candidate kernel");
     x.send(std::size_t{rows} * 8, typename Traits::Tag{Traits::Kind::argmax, Traits::kHeadLayer, step}, Publish::producer);
-    const auto* peer = static_cast<const std::uint32_t*>(x.recv());
+    const RxView rx_view = x.recv_view();
+    const auto* peer = static_cast<const std::uint32_t*>(rx_view.payload);
     const auto* local = static_cast<const std::uint32_t*>(x.last_local());
     const bool r0 = x.options().rank == 0;
-    hipLaunchKernelGGL(argmax_pick_kernel, dim3((rows + 63) / 64), dim3(64), 0, s, r0 ? local : peer, r0 ? peer : local, rows, out_ids);
+    hipLaunchKernelGGL(argmax_pick_kernel, dim3((rows + 63) / 64), dim3(64), 0, s, rx_view, r0 ? local : peer, r0 ? peer : local, rows, out_ids);
     hip_check(hipGetLastError(), "argmax pick kernel");
 }
 
 template<class Traits>
+void Channel<Traits>::acquire_view(RxView view, hipStream_t stream, void* dst, std::size_t bytes) {
+    if (!view.flag || !view.sequence || view.sequence == kTerminalRx || (bytes && (!dst || !view.payload)))
+        throw std::invalid_argument("xport: invalid receive view");
+    const unsigned blocks = bytes ? static_cast<unsigned>(std::min<std::size_t>(1 + (bytes - 1) / (16 * hip::kCopyThreads), 64)) : 1U;
+    hipLaunchKernelGGL(hip::acquire_copy_kernel, dim3(blocks), dim3(bytes ? hip::kCopyThreads : 32U), 0,
+                       stream, view, static_cast<std::byte*>(dst), bytes);
+    hip_check(hipGetLastError(), "checked channel receive");
+}
+
+template<class Traits>
 const void* Channel<Traits>::recv() {
-    if (recording_) {
-        const auto view = recv_view();
-        hipLaunchKernelGGL(wait_replay_payload, dim3(1), dim3(32), 0, options_.stream, view);
-        hip_check(hipGetLastError(), "graph receive wait");
-        return view.payload;
-    }
-    const std::uint64_t s = received_ + 1;
-    if (s > next_) throw std::logic_error("glmxfer: recv() without a matching send()");
-    hip_check(hipStreamWaitValue64(options_.stream, flags_dev_ + kRxFlag, s, hipStreamWaitValueGte, ~std::uint64_t{0}),
-              "wait for the peer's message");
-    received_ = s;
-    last_local_ = tx_dev_ + (tx_slot(s) - tx_host_);
-    last_folded_ = !folded_.empty() && folded_[(s - 1) % options_.depth] != 0 ? fx_dev_ + ((s - 1) % options_.depth) * fx_stride_ : nullptr;
-    return rx_dev_ + (rx_slot(s) - rx_host_);
+    const auto view = recv_view();
+    acquire_view(view, options_.stream);
+    return view.payload;
 }
 
 template<class Traits>
@@ -714,7 +869,7 @@ RxView Channel<Traits>::recv_view() {
                             flags_dev_ + kAbortWord, wait_budget_, gate_dev_ + kDeviceReplayBase};
     received_ = s;
     last_local_ = tx_dev_ + (tx_slot(s) - tx_host_);
-    last_folded_ = !folded_.empty() && folded_[(s - 1) % options_.depth] != 0 ? fx_dev_ + ((s - 1) % options_.depth) * fx_stride_ : nullptr;
+    last_folded_ = !folded_.empty() && folded_[slot_index(s)] != 0 ? fx_slot_dev(s) : nullptr;
     return RxView{payload, flags_dev_ + kRxFlag, s, gate_dev_, flags_dev_ + kAbortWord, wait_budget_};
 }
 
@@ -727,7 +882,7 @@ template<class Traits>
 const void* Channel<Traits>::last_folded() const noexcept {
     if (!recording_) return last_folded_;
     if (recording_->received == 0 || recording_->jobs[recording_->received - 1].fold == RowFold::none) return nullptr;
-    return fx_dev_ + ((last_received() - 1) % options_.depth) * fx_stride_;
+    return fx_slot_dev(last_received());
 }
 
 template<class Traits>
@@ -891,7 +1046,8 @@ void Channel<Traits>::process(const Job& job, const Job& previous_job) {
         return *crc;
     };
     if (deferred) tx_ticket = submit_crc(tx);  // overlaps the wire below
-    auto t = make_trailer<Traits>(job.tag, options_.epoch, options_.plan, job.sequence,
+    const auto plan = channel_crc_plan(options_.plan, options_.crc, options_.crc_deferred);
+    auto t = make_trailer<Traits>(job.tag, options_.epoch, plan, job.sequence,
         job.bytes, options_.rank, deferred,
         !deferred && options_.crc ? dist::crc32c(std::span<const std::byte>(tx, job.bytes)) : 0U,
         prev_deferred_, prev_tx_crc_);
@@ -910,6 +1066,20 @@ void Channel<Traits>::process(const Job& job, const Job& previous_job) {
                         link.exchange(out, in);
                 };
                 exchange_frame_direct(wire, tx, rx, job.bytes, t, p);
+            } else if (direct_id_ >= 0 && !job.seal && !job.recorded && job.head == 0) {
+                // Zero-copy (design: Phase 1b). The peer may write this rank's RX slots up to the grant: slot s is
+                // free once TX s is seen (the channel invariant this thread already relies on to fill rx_slot(s)),
+                // and slots up to released + depth hold sequences whose consumers retired before this publication.
+                // The spare slot orders TX reuse (ChannelOptions::zero_copy): the transport need not wait for this
+                // write's send completion before the RX flag goes out.
+                struct DirectLink {
+                    dist::Transport& transport;
+                    std::uint64_t sequence, grant;
+                    void exchange(std::span<const std::byte> out, std::span<std::byte> in) const {
+                        transport.exchange_direct(out, in, sequence, grant, true);
+                    }
+                } direct{*transport_, job.sequence, zero_copy_grant(job.sequence, job.released, slots_)};
+                exchange_frame(direct, tx_slot(job.sequence), rx, job.bytes, t);
             } else {
                 exchange_frame(link, (job.seal ? seal_tx_ : tx_slot(job.sequence)) + job.head, rx + job.head,
                                job.bytes - job.head, t);
@@ -936,7 +1106,7 @@ void Channel<Traits>::process(const Job& job, const Job& previous_job) {
     if (metered) busy_link_.received(t, p, options_.rank, job.tag.step);  // after the identity check: equal flags
     if (job.fold != RowFold::none) {  // rank 0's partial first on both ranks; the consumer reads it only after the flag
         ++folds_;
-        std::byte* const folded = fx_host_ + ((job.sequence - 1) % options_.depth) * fx_stride_;
+        std::byte* const folded = fx_slot_host(job.sequence);
         const std::byte* const rank0 = options_.rank == 0 ? tx : rx;
         const std::byte* const rank1 = options_.rank == 0 ? rx : tx;
         if (job.fold == RowFold::sum_f32) fold_rows(job.fold, folded, rank0, rank1, job.bytes);

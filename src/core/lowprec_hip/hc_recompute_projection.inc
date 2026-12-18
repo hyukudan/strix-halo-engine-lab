@@ -1,5 +1,7 @@
+// RT 8 (128 rows, 512 threads) is the RT 4 CTA twice over: each wave's row tile, column tiles and rows per lane are
+// RT 4's, the stage's weight vectors split over twice the threads, and one staged K step serves 128 rows.
 template <unsigned RT, unsigned LowMode, class G>
-__global__ __launch_bounds__(256) void qpf2k_hc_projection_tile_kernel(HyperWideRows rows, const _Float16* __restrict__ pack,
+__global__ __launch_bounds__(RT == 8U ? 512 : 256) void qpf2k_hc_projection_tile_kernel(HyperWideRows rows, const _Float16* __restrict__ pack,
     const float* __restrict__ inject, unsigned streams, _Float16* __restrict__ low16) {
     using Tile = ::strix::core::hc::RecomputeProjectionTile<G, RT>;
     constexpr unsigned T = Tile::threads, R = Tile::rows, WR = Tile::waves_per_row_tile,
@@ -9,6 +11,7 @@ __global__ __launch_bounds__(256) void qpf2k_hc_projection_tile_kernel(HyperWide
     __shared__ __align__(16) _Float16 as[2][R * G::stage_pitch];
     // Per-row stream RMS inverses: stage / stream_stages is the stream of a staged K step.
     __shared__ float inv[R * G::streams];
+    static_assert(sizeof(bs) + sizeof(as) + sizeof(inv) == Tile::lds_bytes, "the tile's shared-memory contract");
     const unsigned tid = threadIdx.x, lane = tid % 32U, wave = tid / 32U, sub = lane % 8U, rq = lane / 8U;
     const unsigned base = blockIdx.x * R, slot = (wave * 4U + rq) * Q, rt = wave / WR, cw = wave % WR;
     if (tid < R * G::streams)

@@ -91,6 +91,11 @@ private:
     RouteCounters* previous_;
 };
 
+// Attribute shared executable launches to the caller in scope.
+[[nodiscard]] inline GraphRoute current_graph_route() noexcept {
+    return route_counter_detail::route;
+}
+
 class GraphRouteScope {
 public:
     explicit GraphRouteScope(GraphRoute route) noexcept : previous_(std::exchange(route_counter_detail::route, route)) {}
@@ -100,6 +105,27 @@ public:
 
 private:
     GraphRoute previous_;
+};
+
+// A serial owner may lend attribution to a worker while blocked in
+// submit_and_retire. The worker must finish before the owner resumes.
+class BorrowedRouteCounters {
+public:
+    template<class Work>
+    void run(Work&& work) const {
+        const RouteCounterScope counts(owner_);
+        const GraphRouteScope route(route_);
+        struct RestoreWatch {
+            bool* previous;
+            ~RestoreWatch() { route_counter_detail::capture_watch = previous; }
+        } restore{std::exchange(route_counter_detail::capture_watch, watch_)};
+        std::forward<Work>(work)();
+    }
+
+private:
+    RouteCounters* owner_ = route_counter_detail::owner;
+    GraphRoute route_ = current_graph_route();
+    bool* watch_ = route_counter_detail::capture_watch;
 };
 
 inline void record_window_admission() noexcept {
@@ -182,7 +208,11 @@ public:
 private:
     [[nodiscard]] GraphRouteCounts* current_counts() const noexcept {
         auto* owner = route_counter_detail::owner;
-        return owner && route_ != GraphRoute::untracked ? &owner->graphs[static_cast<std::size_t>(route_)] : nullptr;
+        // Shared bindings can replay under another caller. Preserve the recording
+        // route for asynchronous launches outside a caller scope.
+        const auto active = current_graph_route();
+        const auto route = active == GraphRoute::untracked ? route_ : active;
+        return owner && route != GraphRoute::untracked ? &owner->graphs[static_cast<std::size_t>(route)] : nullptr;
     }
 
     FusionSiteCounts sites_{};

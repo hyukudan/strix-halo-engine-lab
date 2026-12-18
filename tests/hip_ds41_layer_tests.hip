@@ -207,12 +207,37 @@ std::vector<float> dev_f16(const Device<std::uint16_t>& w, std::uint32_t width, 
     enqueue_f16_rows(v, nullptr);
     return out.down();
 }
+void projection_overflow() {
+    constexpr unsigned rows = 128, width = 128, count = 32;
+    std::vector<float> input(rows * width, 1.0F);
+    input[width] = 70000.0F;
+    input.back() = -70000.0F;
+    Device<float> x(input), out(rows * count);
+    Device<std::uint16_t> w(std::vector<std::uint16_t>(width * count, 0x3c00U));
+    Device<unsigned> flags(rows);
+    const auto exact = dev_f16(w, width, count, x, rows);
+    F16RowsView v{w.p, width, 0U, count, x.p, rows, width, count, out.p};
+    enqueue_f16_rows(v, nullptr, flags.p);
+    expect(same_bits(out.down(), exact), "projection repairs FP16 overflow in interior and final rows");
+}
 // Fused norm: input x (or hc stream + mixes), optional RoPE, outputs FP32 and A8.
 void dev_norm(NormView v, Device<float>& out, DevA8* a8) {
     v.out = out.p; v.out_stride = v.n;
     if (a8) { v.codes = a8->codes.p; v.deltas = a8->deltas.p; v.sums = a8->sums.p; v.a8_stride = v.n; }
     enqueue_norm(v, nullptr);
     check(hipDeviceSynchronize(), "norm sync");
+    if (a8 && v.x != out.p) {
+        Device<float> retained(std::size_t{v.rows} * v.n);
+        DevA8 compact(v.rows, v.n);
+        v.out = retained.p;
+        v.codes = compact.codes.p;
+        v.deltas = compact.deltas.p;
+        v.sums = nullptr;
+        enqueue_norm(v, nullptr);
+        check(hipDeviceSynchronize(), "norm without sums sync");
+        expect(same_bits(out.down(), retained.down()) && same_bits(a8->codes.down(), compact.codes.down()) &&
+                   same_bits(a8->deltas.down(), compact.deltas.down()), "norm without sums bitwise");
+    }
 }
 void dev_rope(Device<float>& x, std::uint32_t rows, std::uint32_t vectors, std::uint32_t row_stride, std::uint32_t vector_stride,
               std::uint32_t offset, const RopeTable& t, const std::vector<std::uint32_t>& positions, bool inverse) {
@@ -458,6 +483,37 @@ void synthetic(std::mt19937& rng) {
                            (route.once ? "one-read" : "per-copy") + " requested tile " + std::to_string(v.tile) +
                            " effective tile " + std::to_string(route.tile) + " pass " +
                            std::to_string(pass));
+            if (pass == 0 || pass == 8) {
+                // Both collapse schedules, including a partial final tile. Only the
+                // first half of st may be written by the packed producer.
+                auto wide = v;
+                wide.stream = sref.p;
+                wide.collapse_out = xref.p;
+                enqueue_hc_site(wide, nullptr, true);
+                const auto expected = sref.down();
+                const auto expected_mix = mixes.down();
+                st.up(std::vector<float>(st.n, -1.0F));
+                enqueue_hc_site(v, nullptr, true, HcPacked::output);
+                const auto image = st.down();
+                bool packed_ok = same_bits(x.down(), xref.down()) && same_mix(mixes.down(), expected_mix);
+                for (std::size_t i = 0; i < image.size(); ++i) {
+                    std::uint16_t bits;
+                    std::memcpy(&bits, reinterpret_cast<const unsigned char*>(image.data()) + 2 * i, sizeof(bits));
+                    std::uint32_t raw;
+                    std::memcpy(&raw, &expected[i], sizeof(raw));
+                    packed_ok = packed_ok && bits == (raw >> 16U) && image[image.size() / 2 + i / 2] == -1.0F;
+                }
+                expect(packed_ok, "BF16 scratch bytes, guard, collapse and mixes");
+                auto consumer = v;
+                consumer.residual = st.p;
+                consumer.stream = sterm.p;
+                enqueue_hc_expand(dsb.p, sref.p, dem.p, sr, hidden, dres.p, nullptr, nullptr, nullptr, true);
+                enqueue_hc_site(consumer, nullptr, true, HcPacked::input);
+                expect(same_bits(sterm.down(), dres.down()), "packed BF16 residual fused expansion");
+                enqueue_hc_expand_packed_input(dsb.p, st.p, dem.p, sr, hidden, sterm.p, nullptr, nullptr, nullptr);
+                expect(same_bits(sterm.down(), dres.down()), "packed BF16 residual terminal expansion");
+                dres.up(res);
+            }
             // the same site reading the canonical sum's terms in place: the stored-sum results bit for bit
             sterm.up(std::vector<float>(std::size_t{sr} * n, -1.0F));
             xterm.up(std::vector<float>(std::size_t{sr} * hidden, -1.0F));
@@ -785,6 +841,32 @@ void synthetic(std::mt19937& rng) {
         enqueue_q8_0_a8_dense_prefill(v, nullptr);
         expect(same_bits(out.down(), host_q8(w, width, 0, count, count, xa)),
                "dense prefill (WMMA) = product_q8_0 bitwise, width=" + std::to_string(width) + " rows=" + std::to_string(many));
+    }
+
+    // A row tail crossing the 128-row CTA, multiple output groups, distinct gate/up weights.
+    for (unsigned count : {32U, 96U, 256U, 288U}) {
+        constexpr unsigned a8_rows = 131U, width = 256U;
+        Device<std::uint8_t> gate(random_q8(rng, count, width)), up(random_q8(rng, count, width));
+        DevA8 x(host_a8(random_vector(rng, a8_rows * width, 1.0F), a8_rows, width)), ref(a8_rows, count), got(a8_rows, count);
+        Device<float> g(a8_rows * count), u(a8_rows * count), out(a8_rows * count);
+        Q8A8DensePrefillView v;
+        v.weight = gate.p; v.width = v.x_stride = width; v.count = v.out_stride = count; v.rows = a8_rows;
+        v.codes = x.codes.p; v.deltas = x.deltas.p; v.out = g.p;
+        expect(enqueue_q8_0_a8_fast_core(v, nullptr), "fast gate");
+        v.weight = up.p; v.out = u.p;
+        expect(enqueue_q8_0_a8_fast_core(v, nullptr), "fast up");
+        v.weight = gate.p; v.out = out.p;
+        v.a8_codes = got.codes.p; v.a8_deltas = got.deltas.p; v.a8_sums = got.sums.p; v.a8_stride = count;
+        const auto equal = [&] {
+            return same_bits(ref.codes.down(), got.codes.down()) && same_bits(ref.deltas.down(), got.deltas.down()) &&
+                   same_bits(ref.sums.down(), got.sums.down());
+        };
+        enqueue_quantize_a8(g.p, count, a8_rows, ref.codes.p, ref.deltas.p, ref.sums.p, nullptr);
+        expect(enqueue_fast_a8(v, 1U, nullptr, 0.0F, nullptr) && equal() && same_bits(g.down(), out.down()), "dense pair A8");
+        enqueue_swiglu_a8(g.p, u.p, a8_rows, count, 3.0F, ref.codes.p, ref.deltas.p, ref.sums.p, nullptr);
+        expect(enqueue_fast_a8(v, 1U, up.p, 3.0F, nullptr) && equal(), "paired clamped SwiGLU A8");
+        v.exact = true;
+        expect(!enqueue_fast_a8(v, 1U, up.p, 3.0F, nullptr), "exact pin declines fused FAST");
     }
 
     // Dense prefill with the outputs' A8 (o_a -> o_low): every tall form that reports it written gives the outputs of the same
@@ -1369,6 +1451,7 @@ int main() {
         f16_step_rows(rng);
     }
     else {
+        projection_overflow();
         synthetic(rng);
         f8_rows16(rng);
         f16_step_rows(rng);

@@ -7,6 +7,7 @@
 #include "strix/pair/layer_pipeline.hpp"
 #include "strix/profiles/hy4.hpp"
 #include "attn_core/declared_order_reference.hpp"
+#include "attn_core/masks.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -121,6 +122,9 @@ void check_config(const strix::hy4::Config& c, const char* name) {
                 CHECK(k.latent.ring == 0U && k.latent_rows == 8192U);
                 CHECK(k.token_keys.width == c.index_dim && k.token_keys.ring == c.index_ratio - 1U + rows);
                 CHECK(k.group_rows == 8192U / c.index_ratio && k.group_keys.ring == 0U);
+                const auto tail = hb::layer_caches(c, l, 8193U, rows);
+                CHECK(tail.group_rows == k.group_rows + 1U);
+                CHECK(tail.bytes() == k.bytes() + 2ULL * (k.latent.width + k.group_keys.width));
             }
         }
     }
@@ -136,6 +140,74 @@ void check_config(const strix::hy4::Config& c, const char* name) {
 // a launch of `rows` positions reads.
 // Batched prompt plan: windows start 8-aligned, are multiples of 8 and >= 16 (grouped expert prefill admission), cover
 // every position exactly once with the lead / tail steps; the indexed dense / select split of a window.
+// Alternate owners using only the actual cache-row transfer ranges. Unwritten
+// slots are NaNs. A fresh owner has no other representation of earlier keys.
+void check_expanded_windows() {
+    strix::hy4::Config c;
+    c.layers = 2U;
+    c.indexed = {0U, 1U};
+    c.heads = {64U, 32U};
+    constexpr unsigned cols = 512U;
+    const auto both = hb::prompt_attention_layout(c, 0U, 2U, 4096U, true);
+    const auto indexed = hb::prompt_attention_layout(c, 1U, 2U, 4096U, true);
+    const auto sliding = hb::prompt_attention_layout(c, 0U, 1U, 4096U, true);
+    const auto absorbed = hb::prompt_attention_layout(c, 0U, 2U, 4096U, false);
+    CHECK(both.absorbed_heads == 32U && both.expanded_rows != 0U);
+    CHECK(indexed.absorbed_heads == 32U && indexed.expanded_rows == 0U);
+    CHECK(sliding.absorbed_heads == 0U && sliding.expanded_rows == both.expanded_rows);
+    CHECK(absorbed.absorbed_heads == 64U && absorbed.expanded_rows == 0U);
+    CHECK(both.a8_bytes >= strix::a8_codes_bytes(32U * cols, 4096U));
+    CHECK(absorbed.a8_bytes >= strix::a8_codes_bytes(64U * cols, 4096U));
+    CHECK(both.a8_bytes < absorbed.a8_bytes);
+    const auto run = [&](unsigned start, unsigned count, unsigned limit) {
+        const auto plan = hb::prompt_plan(start, count, limit);
+        const auto layout = hb::prompt_attention_layout(c, 0U, 2U, limit, true);
+        const auto ring = hb::layer_caches(c, 0U, start + count, limit).latent;
+        using Image = std::vector<std::uint16_t>;
+        Image owners[2];
+        for (auto& owner : owners) owner.assign(std::size_t{ring.ring} * ring.width, 0x7fc0U);
+        const auto bits = [](unsigned p, unsigned col) {
+            return static_cast<std::uint16_t>(0x3000U + (p * 73U + col) % 4093U);
+        };
+        const auto store = [&](Image& cache, unsigned p0, unsigned end) {
+            for (unsigned p = p0; p < end; ++p)
+                for (unsigned j = 0; j < ring.width; ++j) cache[cr::row_offset(ring, p) + j] = bits(p, j);
+        };
+        const auto first = start + plan.lead;
+        const auto restored = first - std::min(first, c.window - 1U);
+        for (auto& cache : owners) store(cache, restored, first);
+        unsigned rank = 0U;
+        CHECK(plan.windows.size() >= 2U);
+        for (const auto& w : plan.windows) {
+            const auto end = w.p0 + w.rows;
+            auto& cache = owners[rank];
+            store(cache, w.p0, end);
+            const auto keys = cr::aligned_window<hb::kMhaKeyTile>(strix::attn_core::mask::window_lo(w.p0, c.window), end);
+            const cr::WindowPrefix<cols> input{cache.data(), ring, keys};
+            CHECK(input.valid() && keys.rows() <= layout.expanded_rows);
+            CHECK(strix::a8_codes_bytes(cols, keys.rows()) <= layout.a8_bytes);
+            for (unsigned p = keys.begin; p < end; ++p) {
+                for (unsigned j : {0U, 31U, cols - 1U}) {
+                    const auto value = input(std::size_t{p - keys.begin} * cols + j);
+                    CHECK(cr::encode(value) == (p < keys.live ? 0U : bits(p, j)));
+                }
+                const unsigned key = keys.readable(p);
+                CHECK(cache[cr::row_offset(ring, key) + cols] == bits(key, cols));
+            }
+            rank ^= 1U;
+            const auto spans = cr::slot_spans(ring, w.p0, end);
+            for (unsigned i = 0; i < spans.count; ++i) {
+                const auto at = spans.span[i].slot * ring.width;
+                std::copy_n(cache.data() + at, spans.span[i].rows * ring.width, owners[rank].data() + at);
+            }
+        }
+    };
+    run(0U, 8192U, 4096U);
+    run(0U, 3U * 4096U + 24U, 4096U);
+    run(513U, 2080U, 24U);  // restored prefix, seven scalar lead rows, repeated ring wraps
+    run(8192U, 1032U, 16U);
+}
+
 void check_prompt_plan() {
     for (const std::uint32_t rmax : {16U, 24U, 512U, 2048U, 4096U}) {
         for (const std::uint32_t pos : {0U, 3U, 8U, 2045U}) {
@@ -408,6 +480,51 @@ void check_profile_regime() {
 
 // pf_mha (environment lever STRIX_HY4_PF_MHA): fast sets it, and strix::profile::apply exports it, exactly where a
 // `qualified` row covers the regime; elsewhere it stays pending and nothing is exported; an explicit value wins.
+// The one-slot server resolves the prompt-window cells at the longest prompt of their gate band (it picks the prompt
+// route per request), instead of the longest prompt of its context, which declined them for every request.
+void check_profile_serve_band() {
+    namespace sp = strix::profile;
+    namespace hp = strix::hy4::profile;
+    const auto g = hp::Device::gfx1151;
+    const auto band = hp::prompt_window_band(g, hp::Topology::one_node);
+    CHECK(band == 32568U && hp::prompt_window_band(g, hp::Topology::pair) == 32568U);
+    CHECK(hp::prompt_window_band(hp::Device::unknown, hp::Topology::one_node) == 0U);  // no gate row: nothing to band
+    CHECK(hp::prompt_window_cell("prompt_rows") && hp::prompt_window_cell("pf_mha") && !hp::prompt_window_cell("head_q8"));
+    const auto resolve = [&](const char* tier, std::uint64_t tokens, std::uint32_t slots = 1U, bool head_off = false) {
+        sp::Inputs in;
+        in.env = [](const char*) -> const char* { return nullptr; };
+        std::vector<std::string> args{"--profile", tier};
+        if (head_off) args.insert(args.end(), {"--head-q8", "0"});
+        sp::take_options(hp::engine(), args, in);
+        hp::Regime r;
+        r.device = g;
+        r.topology = hp::Topology::one_node;
+        r.prompt_tokens = tokens;
+        r.slots = slots;
+        return hp::resolve(r, in);
+    };
+    for (const char* tier : {"fast", "turbo"}) {
+        const auto longest = resolve(tier, 262143U);  // a pack context beyond the band: every window cell pending
+        const auto banded = resolve(tier, band);
+        CHECK(longest->find("prompt_rows")->value == "0" && longest->find("pf_mha")->value != "1");
+        CHECK(banded->find("prompt_rows")->value == "4096" && banded->find("pf_mha")->value == "1");
+        CHECK(hp::differs_only_in_prompt_windows(*longest, *banded));
+        // multi-slot, TP2, and layer-pair also qualify under prompt_window_band when ctx > 32568
+        const auto multi_longest = resolve(tier, 262143U, 8U);
+        const auto multi_banded = resolve(tier, band, 8U);
+        CHECK(multi_banded->find("prompt_rows")->value == "4096" && multi_banded->find("pf_mha")->value == "1");
+        CHECK(hp::differs_only_in_prompt_windows(*multi_longest, *multi_banded));
+        // every other cell is the same decision at both prompt lengths (head_q8 has no prompt bound)
+        CHECK(longest->find("head_q8")->value == banded->find("head_q8")->value);
+        CHECK(!hp::differs_only_in_prompt_windows(*banded, *banded));  // nothing differs: the resolution stands
+        CHECK(!hp::differs_only_in_prompt_windows(*longest, *resolve(tier, band, 1U, true)));  // another cell differs
+    }
+    // EXACT resolves no window cell at either length: the band never replaces its resolution.
+    CHECK(!hp::differs_only_in_prompt_windows(*resolve("exact", 262143U), *resolve("exact", band)));
+    // Inside the band both lengths agree: a context within the band keeps the one resolution.
+    CHECK(!hp::differs_only_in_prompt_windows(*resolve("fast", 4095U), *resolve("fast", band)));
+}
+
 void check_profile_pf_mha() {
     namespace sp = strix::profile;
     namespace hp = strix::hy4::profile;
@@ -447,9 +564,8 @@ void check_profile_pf_mha() {
         }
     std::string ex;
     CHECK(run(hp::Device::unknown, one, 17, nullptr, &ex) == "0/pending" && ex.empty());
-    // Slots (the server's --slots): pf_mha's halo rows are one sequence's, so above one slot the FAST cell is declined
-    // by name and nothing is exported (Forward::configure_slots would refuse the forward); an explicit 1 is refused,
-    // an explicit 0 and the other FAST cells are untouched, and EXACT does not see the field.
+    // Slots (the server's --slots): multi-slot forwards read pf_mha directly from each bound slot's latent ring,
+    // so pf_mha=1 is enabled across slots 1..N with the same fingerprint as one slot.
     const auto slots_run = [](std::uint32_t slots, const char* tier, const char* env, std::string* exported, std::string* reason,
                               std::uint64_t* fingerprint, std::string* width) {
         sp::Inputs in;
@@ -477,18 +593,11 @@ void check_profile_pf_mha() {
     std::uint64_t lone = 0, wide = 0;
     CHECK(slots_run(1U, "fast", nullptr, &ex, &reason, &lone, &width) == "1/profile" && ex == "1" && width == "4096/1");
     for (const std::uint32_t slots : {2U, 8U, 32U}) {
-        CHECK(slots_run(slots, "fast", nullptr, &ex, &reason, &wide, &width) == "0/pending" && ex.empty());
-        CHECK(reason.find("slots share one forward") != std::string::npos);
+        CHECK(slots_run(slots, "fast", nullptr, &ex, &reason, &wide, &width) == "1/profile" && ex == "1");
         CHECK(width == "4096/1");  // the window and the head copy keep their FAST cells
-        CHECK(wide != lone);       // another arithmetic than the one-slot FAST composition: another fingerprint
+        CHECK(wide == lone);       // same FAST composition across slots
         CHECK(slots_run(slots, "fast", "0", &ex, &reason, &wide, &width) == "0/off" && ex.empty());
-        bool refused = false;
-        try {
-            (void)slots_run(slots, "fast", "1", &ex, &reason, &wide, &width);
-        } catch (const std::invalid_argument& error) {
-            refused = std::string_view(error.what()).find("requires one slot") != std::string_view::npos;
-        }
-        CHECK(refused);
+        CHECK(slots_run(slots, "fast", "1", &ex, &reason, &wide, &width) == "1/explicit-env" && ex.empty());
     }
     CHECK(slots_run(1U, "exact", nullptr, &ex, &reason, &lone, &width) == "0/builtin" && ex.empty());
     CHECK(slots_run(8U, "exact", nullptr, &ex, &reason, &wide, &width) == "0/builtin" && ex.empty() && wide == lone);
@@ -536,12 +645,14 @@ int main(int argc, char** argv) {
         const auto tiny = strix::hy4::Config::tiny();
         check_config(tiny, "tiny");
         check_cache_images(tiny);
+        check_expanded_windows();
         check_indexer_binding();
         check_prompt_plan();
         check_stage_windows();
         check_profile();
         check_profile_regime();
         check_profile_pf_mha();
+    check_profile_serve_band();
         if (argc > 1 && std::filesystem::exists(argv[1])) {
             const auto real = strix::hy4::Config::from_gguf(argv[1]);
             check_config(real, "pack");

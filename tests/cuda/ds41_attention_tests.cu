@@ -808,6 +808,52 @@ bool capture_matches(const ca::AttentionState& st, ca::ExportCapture& cap, std::
     return ok;
 }
 
+// Same sequence, two physical ring sizes. Compare all layer outputs and the
+// canonical handoff at an odd boundary, then continue both with one decode row.
+void prompt_handoff() {
+    constexpr unsigned H = 512, QA = 256, end = 25;
+    const auto arr = a::released_plan();
+    const std::vector<a::LayerAttention> plan(arr.begin(), arr.end());
+    ca::LayerAttentionOptions opt;
+    opt.end_layer = end; opt.hidden = H; opt.q_lora_rank = QA; opt.max_positions = 1024;
+    ca::AttentionState wide(plan, ca::decode_attention_options(opt, true, true, 128));
+    ca::AttentionState small(plan, ca::decode_attention_options(opt, true, true, 8));
+    DevRows rows(128, H, QA);
+    std::vector<DevLayerWeights> weights;
+    for (unsigned l = 0; l < end; ++l) weights.push_back(upload(synthetic_weights(plan[l], H, QA)));
+    unsigned pos = 0;
+    for (unsigned n : {17U, 128U, 1U}) {
+        std::vector<std::uint64_t> positions(n);
+        for (unsigned i = 0; i < n; ++i) positions[i] = pos + i;
+        std::vector<RowInputs> inputs;
+        std::vector<std::vector<float>> outputs;
+        for (unsigned l = 0; l < end; ++l) {
+            inputs.push_back(row_inputs(n, H, QA));
+            outputs.push_back(rows.run(wide, l, weights[l], positions, inputs.back()));
+        }
+        // Selection rows are reused across layers within each call. Finish all
+        // consumers before the next six-row window overwrites the producer.
+        for (unsigned b = 0; b < n; b += 6U) {
+            const auto e = std::min(n, b + 6U);
+            const auto slice = [&](const std::vector<float>& data, unsigned stride) {
+                return std::vector<float>(data.begin() + b * stride, data.begin() + e * stride);
+            };
+            for (unsigned l = 0; l < end; ++l) {
+                const auto& in = inputs[l];
+                const auto out = rows.run(small, l, weights[l], {positions.begin() + b, positions.begin() + e},
+                    {slice(in.x, H), slice(in.qr, QA), slice(in.q, 32768), slice(in.kv, 512)});
+                if (!same(slice(outputs[l], 32768), out))
+                    throw std::runtime_error("wide attention mismatch layer " + std::to_string(l));
+            }
+        }
+        pos += n;
+        const auto lhs = wide.export_state(0, end, pos, n - 1U, nullptr);
+        const auto rhs = small.export_state(0, end, pos, (n - 1U) % 6U, nullptr);
+        if (!same_state(lhs, rhs, true, "six-row vs wide")) throw std::runtime_error("wide handoff mismatch");
+    }
+    std::printf("six-row vs wide attention, exported KV and continuation passed\n");
+}
+
 void state_handoff(unsigned end, unsigned H, unsigned QA, unsigned max_positions, unsigned max_rows, unsigned import_rows,
                    const std::vector<unsigned>& prefill, const std::vector<unsigned>& decode) {
     const auto started = std::chrono::steady_clock::now();
@@ -857,6 +903,11 @@ void state_handoff(unsigned end, unsigned H, unsigned QA, unsigned max_positions
     ok = ok && same_state(back, exported, true, tag + " round trip") && sd::serialize_attention_state(back) == bytes;
     {  // the capture into the serialized bytes: whole range and a sub-range, last row known or not, 1 or default threads
         ca::ExportCapture cap;
+        const auto metadata = cap.pinned_bytes();
+        cap.reserve(65537);
+        ok = ok && metadata > 0 && cap.capacity() == 131072 &&
+             cap.pinned_bytes() == metadata + 131072 &&
+             cap.pinned_bytes() == ca::ExportCapture::reservation_bytes(65537);
         ok = ok && capture_matches(run_a, cap, 0, end, p0, last - 1, tokens, 0, tag);
         ok = ok && capture_matches(run_a, cap, 1, end, p0, ca::AttentionState::kNoLastRow, tokens, 1, tag);
         ok = ok && capture_matches(run_a, cap, 0, 3, p0, last - 1, tokens, 2, tag);
@@ -1236,6 +1287,7 @@ int main() {
         // (the host replica takes ~1 min per case; STRIX_DS41_ATTN_HANDOFF_CASE=N runs case N only)
         const char* hc = ::strix::levers::raw("STRIX_DS41_ATTN_HANDOFF_CASE");
         const int handoff_case = hc != nullptr ? std::atoi(hc) : -1;
+        if (handoff_case < 0 || handoff_case == 4) prompt_handoff();
         if (handoff_case < 0 || handoff_case == 0) state_handoff(25, 512, 256, 1024, 64, 8, {37, 64, 1, 3, 40}, {1, 3, 8});
         if (handoff_case < 0 || handoff_case == 1) state_handoff(25, 512, 256, 1024, 8, 64, {8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 1, 7}, {1, 8});
         if (handoff_case < 0 || handoff_case == 2) state_handoff(25, 512, 256, 1024, 64, 64, {37, 5, 20}, {1, 8, 64});

@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "id": "qwen4-udplus-g5-q8ple-v1",
+  "formats": {
+    "dense": "Q8_0",
+    "embedding_head": "Q8_0",
+    "hc": "Q8_0",
+    "hc_output": "Q8_0",
+    "indexer": "BF16",
+    "ple_proj": "BF16",
+    "ple_table": "Q8_0",
+    "expert_gate_up": {"format": "Q5_K", "copy": ["Q5_K"], "copy_from_block": 24},
+    "expert_down": {"copy": ["Q5_K", "Q6_K"]},
+    "aux": "F32"
+  }
+}

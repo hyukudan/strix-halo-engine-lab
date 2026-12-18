@@ -4,6 +4,11 @@ add_library(strix-weight STATIC
     ${STRIX_WEIGHT_ROOT}/src/weight/block_draft.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/host_q8.cpp
     ${STRIX_WEIGHT_ROOT}/src/core/strixpack_cpu.cpp
+    ${STRIX_WEIGHT_ROOT}/src/core/rot_lut_pair.cpp
+    ${STRIX_WEIGHT_ROOT}/src/core/rot_lut325.cpp
+    ${STRIX_WEIGHT_ROOT}/src/core/rot_lut275.cpp
+    ${STRIX_WEIGHT_ROOT}/src/core/rot_lut225.cpp
+    ${STRIX_WEIGHT_ROOT}/src/moe_core/rot_lut325.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/lowbit_pack.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/rot_lut_pack.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/rot_lut_binding.cpp
@@ -32,6 +37,7 @@ add_library(strix-weight STATIC
     ${STRIX_WEIGHT_ROOT}/src/weight/tensor_map.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/resolve.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/cache.cpp
+    ${STRIX_WEIGHT_ROOT}/src/weight/dual_resident.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/image_identity.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/decision_table.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/runtime.cpp
@@ -70,10 +76,13 @@ add_library(strix-weight STATIC
     ${STRIX_WEIGHT_ROOT}/src/serve/json.cpp)
 target_include_directories(strix-weight PUBLIC ${STRIX_WEIGHT_ROOT}/include PRIVATE ${STRIX_WEIGHT_ROOT}/src)
 target_compile_features(strix-weight PUBLIC cxx_std_20)
+include("${CMAKE_CURRENT_LIST_DIR}/StrixCpuIsa.cmake")
+target_link_libraries(strix-weight PRIVATE strix_cpu_isa)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64)$" AND
    CMAKE_CXX_COMPILER_ID MATCHES "^(MSVC|GNU|Clang|AppleClang)$")
     set(strix_sp_cpu "${STRIX_WEIGHT_ROOT}/src/core/strixpack_cpu")
-    target_sources(strix-weight PRIVATE "${strix_sp_cpu}_avx2.cpp" "${strix_sp_cpu}_avx512.cpp")
+    target_sources(strix-weight PRIVATE "${strix_sp_cpu}_avx2.cpp" "${strix_sp_cpu}_avx512.cpp"
+        "${STRIX_WEIGHT_ROOT}/src/cpu/arch/x86/widen.cpp")
     target_compile_definitions(strix-weight PRIVATE STRIX_SP_X86_SIMD=1)
     if(MSVC)
         set_source_files_properties("${strix_sp_cpu}_avx2.cpp" PROPERTIES COMPILE_OPTIONS /arch:AVX2)
@@ -83,6 +92,9 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64)$" AND
         set_source_files_properties("${strix_sp_cpu}_avx512.cpp" PROPERTIES COMPILE_OPTIONS
             "-mavx2;-mfma;-mavx512f;-mavx512dq;-mavx512cd;-mavx512bw;-mavx512vl")
     endif()
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|aarch64|arm64|AARCH64)$")
+    target_sources(strix-weight PRIVATE "${STRIX_WEIGHT_ROOT}/src/cpu/arch/neon/strixpack.cpp")
+    target_compile_definitions(strix-weight PRIVATE STRIX_SP_NEON=1)
 endif()
 if(MSVC)
     target_compile_options(strix-weight PRIVATE /fp:strict /D_CRT_SECURE_NO_WARNINGS)

@@ -1,4 +1,5 @@
 #include "strix/serve/deepseek_chat.hpp"
+#include "strix/serve/reasoning_effort.hpp"
 
 #include <algorithm>
 #include <map>
@@ -162,11 +163,27 @@ std::string call_to_dsml(const Json& call) {
     return "<" + invoke + " name=\"" + (space ? *space + "::" + name : name) + "\">\n" + params + "\n</" + invoke + ">";
 }
 
-std::string user_text(const Message& m) {
+std::string user_text(const Message& m, std::size_t base, std::vector<std::size_t>* breaks) {
     std::string out;
     for (std::size_t i = 0; i < m.blocks.size(); ++i) {
         if (i) out += "\n\n";
-        out += m.blocks[i].tool_result ? "<tool_result>" + m.blocks[i].text + "</tool_result>" : m.blocks[i].text;
+        const auto& block = m.blocks[i];
+        if (block.tool_result) out += "<tool_result>";
+        if (breaks) {
+            // parse_special=false still recognizes user-defined BPE pieces.
+            // Split inside their spelling without changing the decoded bytes.
+            const std::string_view text = block.text;
+            for (std::size_t j = 0; j < text.size(); ++j) {
+                const auto tail = text.substr(j);
+                if (tail.starts_with("<think>") || tail.starts_with("</think>") ||
+                    tail.starts_with("<｜") || tail.starts_with("</｜") ||
+                    tail.starts_with("<tool_result>") || tail.starts_with("</tool_result>"))
+                    breaks->push_back(base + out.size() + j + 1);
+                if (tail.starts_with(kDsml)) breaks->push_back(base + out.size() + j + 3);
+            }
+        }
+        out += block.text;
+        if (block.tool_result) out += "</tool_result>";
     }
     return out;
 }
@@ -265,19 +282,10 @@ std::string render_deepseek_v41_chat(const ChatTemplateInput& input) {
         }
     }
     // ---- mode, effort, dropped reasoning ----
-    const bool thinking = input.enable_thinking.value_or(true);
-    std::string effort = "75";
-    if (input.reasoning_effort) {
-        const auto& e = *input.reasoning_effort;
-        if (e == "low") effort = "50";
-        else if (e == "medium") effort = "62";
-        else if (e == "high") effort = "75";
-        else if (e == "xhigh" || e == "max") effort = "100";
-        else if (!e.empty() && e.size() <= 3U && std::all_of(e.begin(), e.end(), [](char ch) { return ch >= '0' && ch <= '9'; }) &&
-                 std::stoi(e) >= 1 && std::stoi(e) <= 100)
-            effort = std::to_string(std::stoi(e));
-        else raise("Invalid reasoning effort " + e + ": low, medium, high, xhigh, max or an integer in [1, 100]");
-    }
+    const auto level = effort_level(input.reasoning_effort.value_or("high"));
+    if (!level) raise("Invalid reasoning effort: expected a supported name or integer 1..100");
+    const bool thinking = input.enable_thinking.value_or(true) && *level != 0;
+    const auto effort = std::to_string(*level);
     bool drop_thinking = !input.preserve_thinking.value_or(false);
     for (const auto& m : ms)
         if (m.tools.is_array()) drop_thinking = false;
@@ -305,7 +313,7 @@ std::string render_deepseek_v41_chat(const ChatTemplateInput& input) {
             out += m.content;
             if (m.tools.is_array()) out += "\n\n" + render_tools(tools_for_encoding(m.tools));
         } else if (m.role == "user") {
-            out += kUser + user_text(m);
+            out += kUser + user_text(m, prompt.size() + out.size() + kUser.size(), input.literal_breaks);
         } else if (m.role == "latest_reminder") {
             out += kLatestReminder + m.content;
         } else {  // assistant
@@ -346,9 +354,12 @@ AssistantOutput parse_deepseek_v41_output(const std::string& text, bool thinking
         out.reasoning_complete = true;
         at = end + kThinkEnd.size();
     }
-    const std::string calls_start = "\n\n<" + kDsml + kCallsBlock;
+    const std::string calls_start = "<" + kDsml + kCallsBlock;
     const auto calls = text.find(calls_start, at);
-    out.content = text.substr(at, calls == std::string::npos ? std::string::npos : calls - at);
+    auto end_content = calls;
+    if (calls != std::string::npos && calls >= at + 2 && text.compare(calls - 2, 2, "\n\n") == 0)
+        end_content -= 2;
+    out.content = text.substr(at, end_content - at);
     if (calls == std::string::npos) return out;
     // parse_tool_calls: a malformed block leaves the whole text as content
     const std::string block_end = "</" + kDsml + kCallsBlock + ">", call_start = "<" + kDsml + kInvoke, call_end = "</" + kDsml + kInvoke;

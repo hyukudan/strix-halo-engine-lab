@@ -79,9 +79,12 @@ namespace rot_lut_detail {
 // The launch-time binding for the checkpoint this engine loads (the command line and the HTTP server share it:
 // engine/runtime.cpp). Off (nothing read) unless STRIX_ROT_LUT_PACK is set. An EXL3 arm is its own weight source: a
 // rot-lut pack beside it is refused by name.
+[[nodiscard]] inline bool rot_lut_requested(std::string_view pack) {
+    return !pack.empty() && !rot_lut_family::pack_switch_off(pack);
+}
 [[nodiscard]] inline rot_lut_family::Binding bind_rot_lut_pack(const std::filesystem::path& model, bool exl3_arm,
     ::strix::profile::Name tier, std::ostream& log, const std::string& pack = rot_lut_family::pack_from_environment()) {
-    if (pack.empty()) return {};
+    if (!rot_lut_requested(pack)) return {};
     if (exl3_arm)
         throw std::invalid_argument(std::string(rot_lut_family::kPackEnv) + ": " + std::string(kRotLutFamily) +
                                     " runs an EXL3 arm, which is its own weight source; a rot-lut pack binds the "

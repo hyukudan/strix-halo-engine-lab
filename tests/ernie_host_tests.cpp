@@ -10,6 +10,7 @@
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
+#include <string_view>
 
 namespace {
 using namespace strix;
@@ -77,8 +78,13 @@ void check_description(const char* file) {
     require(std::get<std::string>(field("presets.default")) == "fast" &&
             std::get<std::string>(field("presets.fast.levers")) == "fast" &&
             std::get<std::string>(field("presets.turbo.levers")) == "turbo", "unexpected preset");
-    require(kDefaultProfile == profile::parse("fast") && kProfileEngine.table.size() == 8U &&
+    constexpr std::string_view expected[]{"decoded_tile", "prompt_e4m3_f16", "index_bf16", "expert_grouping",
+                                          "prefill_window", "draft", "draft_depth", "greedy_id_only",
+                                          "hca_group_sweep", "compact_head"};
+    require(kDefaultProfile == profile::parse("fast") && kProfileEngine.table.size() == std::size(expected) &&
             kProfileEngine.turbo_version == "ernie-turbo-v1", "unexpected profile declaration");
+    for (const auto name : expected)
+        require(std::ranges::count(kProfileEngine.table, name, &profile::Lever::name) == 1, "profile entry missing or repeated");
 }
 
 void check_inventory() {

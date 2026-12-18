@@ -244,6 +244,28 @@ if constexpr(BWords>=4U)
         f16_by_mb(mb,[&]<unsigned MB>(){f16_pipeline_d<prefill_core2_depth(Core),Regs>(steps,fetch,stage,[&](unsigned){f16_step_rows_u<MB,Core>(sb[0],rbase,cols,i,acc);});});
     else f16_pipeline<Tune,Regs>(steps,fetch,stage,[&](unsigned){if constexpr((Tune&256U)==0U)f16_step_rows(sb[0],rbase,mb,cols,i,acc);});
     const unsigned out=tile*Outputs+16U*cg+i;
+#ifdef STRIX_F16X_PROJECT_COMPACT_ACTIVATION
+    constexpr bool Compact=STRIX_F16X_PROJECT_COMPACT_ACTIVATION;
+#else
+    constexpr bool Compact=false;
+#endif
+#ifdef STRIX_F16X_PROJECT_H_FP16
+    constexpr bool H16=STRIX_F16X_PROJECT_H_FP16; // FAST: FP16 h with a tile exponent (moe_core/swiglu_h_tiles.hpp)
+#else
+    constexpr bool H16=false;
+#endif
+    // max |h| of each (row, slot): the T::Groups waves of a row band own disjoint columns of the same rows. Each group's
+    // lane 0 stores its word into an LDS table placed on the K loop's stage (dead once every wave has left the loop), and
+    // one thread per row publishes the CTA's word with a single global atomicMax: T::Groups times fewer global atomics,
+    // the same final word (unsigned max, moe_core/swiglu_h_tiles.hpp). A stage too small for the table keeps the
+    // per-group atomics.
+    using HMax=strix::moe_core::swiglu_h::MaxPartials<T::Groups,Batch>;
+    constexpr bool LdsMax=H16&&!Compact&&!CodeImg&&sizeof(Stage)>=HMax::bytes+4U*Batch;
+    static_assert(!H16||(LdsMax&&!Code&&!Panel),"FP16 h: plain f16x tiles with the LDS max table");
+    const bool publish_max=!Compact&&!CodeImg&&(!Code||!view.code_activation_bf16); // CTA-uniform (kernel argument)
+    [[maybe_unused]] std::uint32_t* const hmax=reinterpret_cast<std::uint32_t*>(&sb[0]);
+    if constexpr(LdsMax)if(publish_max)__syncthreads();
+    [[maybe_unused]] std::conditional_t<H16, float[RowTiles][8], int> hkeep{};
 #pragma unroll
     for(unsigned mi=0;mi<RowTiles;++mi)if(mi<mb)
 #pragma unroll
@@ -261,17 +283,14 @@ if constexpr(BWords>=4U)
 #else
         const float hv=(g/(1.0F+expf(-g)))*u;
 #endif
-#ifdef STRIX_F16X_PROJECT_COMPACT_ACTIVATION
-        constexpr bool Compact=STRIX_F16X_PROJECT_COMPACT_ACTIVATION;
-#else
-        constexpr bool Compact=false;
-#endif
         bool bad=!isfinite(g)||!isfinite(u)||!isfinite(hv);
         if(live) {
             if constexpr(Compact) {
                 const auto word=static_cast<std::uint16_t>(bf16_word(hv));
                 reinterpret_cast<std::uint16_t*>(at(view.output,r))[slot*outputs+out]=word;
                 bad=bad||(word&0x7f80U)==0x7f80U; // A finite FP32 value can round to BF16 infinity.
+            } else if constexpr(H16) {
+                hkeep[mi][e]=hv; // stored once the tile exponent of its (row, slot) is known
             } else {
 #ifdef STRIX_F16X_PROJECT_CODE_IMAGE
                 // Each tile owns disjoint columns. Down runs after the whole gate/up launch on the same stream.
@@ -286,10 +305,50 @@ if constexpr(BWords>=4U)
                 else at(view.output,r)[slot*2U*outputs+out]=hv;
             }
         }
-        if (!Compact && !CodeImg && (!Code || !view.code_activation_bf16)) {
+        if (publish_max) {
             float m=fabsf(hv);
-            for(int stride=8;stride!=0;stride/=2)m=fmaxf(m,strix::qwen_dpp::xor32(m, stride));
+            for(int stride=8;stride!=0;stride/=2)m=fmaxf(m,strix::hip_wave32_dpp::xor32(m, stride));
+            if constexpr(LdsMax) {
+                if(live&&i==0U)hmax[HMax::index(cg,a)]=__float_as_uint(m);
+            } else if(live&&i==0U)atomicMax(reinterpret_cast<unsigned*>(at(view.down_sums,r))+slot,__float_as_uint(m));
+        }
+#ifdef STRIX_F16X_PROJECT_COMPACT_MAX
+        // Packed BF16 h with the FP16 product down (moe-kquant-bf16-activation-da16-v2): the slot maximum the down's
+        // scale reads is the maximum of the stored values, i.e. of BF16(h) (rounding is monotonic, so it is BF16(max |h|)).
+        if constexpr(Compact&&STRIX_F16X_PROJECT_COMPACT_MAX) {
+            float m=fabsf(__uint_as_float(bf16_word(hv)<<16U));
+            for(int stride=8;stride!=0;stride/=2)m=fmaxf(m,strix::hip_wave32_dpp::xor32(m, stride));
             if(live&&i==0U)atomicMax(reinterpret_cast<unsigned*>(at(view.down_sums,r))+slot,__float_as_uint(m));
         }
+#endif
         if(live&&bad){atomicOr(at(view.status,r),projection_nonfinite);atomicOr(csr.summary,projection_nonfinite);}
+    }
+    if constexpr(LdsMax)if(publish_max) {
+        __syncthreads();
+        // Every live row has a word from each of its T::Groups waves (they share the row band and its mb).
+        [[maybe_unused]] int* const hexp=reinterpret_cast<int*>(hmax+HMax::words);
+        for(unsigned a=t;a<count;a+=T::Threads) {
+            const unsigned r=row_of(a),slot=slot_of(a);
+            const std::uint32_t word=HMax::reduce(hmax,a);
+            atomicMax(reinterpret_cast<unsigned*>(at(view.down_sums,r))+slot,word);
+            if constexpr(H16) {
+                const int e=strix::moe_core::swiglu_h::f16_scale_exponent(word);
+                hexp[a]=e;
+                reinterpret_cast<int*>(at(view.output,r)+slot*2U*outputs)[strix::moe_core::swiglu_h::h16_exponent_word(outputs,tile)]=e;
+            }
+        }
+        if constexpr(H16) {
+            __syncthreads();
+#pragma unroll
+            for(unsigned mi=0;mi<RowTiles;++mi)if(mi<mb)
+#pragma unroll
+            for(unsigned e=0;e<8U;++e) {
+                const unsigned a=rbase+16U*mi+2U*e+h;
+                if(a<count) {
+                    const _Float16 x=static_cast<_Float16>(hkeep[mi][e]*strix::moe_core::swiglu_h::pow2(hexp[a]));
+                    reinterpret_cast<std::uint16_t*>(at(view.output,row_of(a))+slot_of(a)*2U*outputs)[out]=
+                        __builtin_bit_cast(unsigned short,x);
+                }
+            }
+        }
     }

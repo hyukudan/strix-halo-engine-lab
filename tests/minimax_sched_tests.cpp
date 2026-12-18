@@ -42,14 +42,35 @@ struct Trace {
         calls.push_back(6);
     }
     void draft(unsigned slot, unsigned anchor, std::uint64_t pos) { calls.push_back(slot + anchor + static_cast<unsigned>(pos)); }
-    void step(std::span<const unsigned> rows, unsigned append) { calls.push_back(300 + static_cast<unsigned>(rows.size()) + append); }
+    void step(std::span<const strix::minimax::engine::Row> rows, unsigned append) { calls.push_back(300 + static_cast<unsigned>(rows.size()) + append); }
 };
 struct Control {
     unsigned command = 0, bank = 0, plen = 0, pslot = 0, pstart = 0, pflags = 0, layers = 0, rows = 0, append = 0, dslots = 0;
-    unsigned row[8]{}, dslot[8]{}, danchor[8]{};
+    strix::minimax::engine::Row row[8]{};
+    unsigned dslot[8]{}, danchor[8]{};
     std::uint64_t dpos[8]{}, task_id = 0, parent_task_id = 0, slot_generation = 0;
 };
 namespace ms = strix::minimax::serve;
+struct SampleTrace : Trace {
+    std::array<std::uint8_t, 8> sent{}, received{};
+    unsigned syncs = 0;
+    void sample_outputs(unsigned rows, unsigned mask) { calls.push_back(400U + rows + mask); }
+    void exchange_bytes(const void* out, void* in, std::size_t n) {
+        if (n != sent.size()) throw std::runtime_error("unexpected sampled keep count");
+        std::copy_n(static_cast<const std::uint8_t*>(out), n, sent.begin());
+        std::copy_n(received.begin(), n, static_cast<std::uint8_t*>(in));
+        calls.push_back(500U);
+    }
+    void synchronize() { ++syncs; }
+    bool commit_taps(std::span<const strix::minimax::engine::Row> rows, unsigned append,
+                     std::span<const strix::session::SlotRows> lanes, std::span<const unsigned> keep) {
+        strix::serve::for_each_kept_slot("trace", lanes, keep, [&](auto slot, auto offset, auto n) {
+            if (rows[offset].slot != slot) throw std::logic_error("wrong tap offset");
+            if ((append >> slot) & 1U) calls.push_back(600U + slot * 10U + n);
+        });
+        return true;
+    }
+};
 #ifndef _WIN32
 // The production 512-byte exchange and replay run on both endpoints of a real host socket.
 struct WireTrace : Trace {
@@ -78,9 +99,51 @@ struct WireTrace : Trace {
 };
 #endif
 
+#include "minimax/serve/minimax_verified_rows.hpp"
 int main() {
+    {
+        struct Item { std::uint32_t token; };
+        Item rows[33]{};
+        std::uint32_t greedy[32]{};
+        using strix::minimax::serve::verified_rows;
+        if (verified_rows<Item>({rows, 32}, greedy) != 32U) return 1;
+        rows[31].token = 1;
+        if (verified_rows<Item>({rows, 32}, greedy) != 31U) return 1;
+        for (auto n : {0U, 33U}) {
+            try { (void)verified_rows<Item>({rows, n}, greedy); return 1; }
+            catch (const std::invalid_argument&) {}
+        }
+    }
     int bad = 0;
     const auto check = [&](bool ok) { if (!ok) { ++bad; std::cerr << "scheduler check failed\n"; } };
+    {
+        ms::Control c;
+        c.command = static_cast<unsigned>(ms::Command::step);
+        c.rows = 6U;
+        c.append = 7U;
+        c.pflags = ms::kSampleOutput | 0b111110U;
+        const unsigned slots[] = {2, 0, 0, 1, 1, 1};
+        for (unsigned i = 0; i < c.rows; ++i) c.row[i].slot = slots[i];
+        SampleTrace lead, follower;
+        ms::SampledStepTaps taps(c, c.pflags & ~ms::kSampleOutput);
+        check(taps.deferred == 3U && taps.count == 3U);
+        taps.keep = {1, 2, 1};
+        taps.commit(lead, lead, c, true);
+        check(lead.calls == std::vector<unsigned>({500, 602, 611}) && lead.syncs == 1U);
+        follower.received = lead.sent;
+        auto replay = [&] {
+            return ms::replay_command(c, follower, follower, [](unsigned n) { return std::vector<unsigned>(n); });
+        };
+        check(replay() && follower.calls == std::vector<unsigned>({310, 468, 500, 602, 611}));
+        follower.calls.clear();
+        follower.received[2] = 4U;
+        bool refused = false;
+        try { (void)replay(); } catch (const std::exception&) { refused = true; }
+        check(refused && follower.aborts == 1U && follower.calls == std::vector<unsigned>({310, 468, 500}));
+        follower.calls.clear();
+        c.pflags = ms::kSampleOutput | 1U;  // sampled anchor only
+        check(replay() && follower.calls == std::vector<unsigned>({313, 407}));
+    }
     for (bool open : {false, true}) for (unsigned flags : {0U, 1U, 2U}) {
         Trace trace; trace.open = open;
         Control c; c.command = static_cast<unsigned>(ms::Command::taps); c.pflags = flags;

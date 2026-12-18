@@ -2,9 +2,11 @@
 // Usage: strix-hip-ds41-fast-attn-tests [--no-timing] [--reps N]
 #include "strix/env_arms.hpp"
 #include "strix/hip_ds41_attention.hpp"
+#include "strix/hip_ds41_formats.hpp"
 #include "strix/levers.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -75,7 +77,9 @@ unsigned long long bits_hash(const std::vector<T>& v) {
 }
 // Case options: also compare the A8 output (codes / deltas / sums of o); a NaN code in one window key (both kernels must
 // put NaN in exactly the same outputs).
-bool case_a8 = false, case_nan = false, case_big_key = false;
+// case_zero_keys: every window key and selected entry is zero (o = 0: zero A8 groups, delta 1); case_nan_head: head 0 of
+// every row has a NaN query (16 all-NaN groups of o per row: NaN deltas).
+bool case_a8 = false, case_nan = false, case_big_key = false, case_zero_keys = false, case_nan_head = false;
 // One case: `rows` consecutive positions ending at `last`, `heads` query heads, `nc` selected compressed keys per row
 // (0: window-only layer), q uniform in +-qmax (larger qmax = peakier softmax), window scale bytes from smin .. smax.
 void run_case(const char* name, std::uint64_t last, unsigned rows, unsigned heads, unsigned nc, float qmax, unsigned smin, unsigned smax,
@@ -90,6 +94,10 @@ void run_case(const char* name, std::uint64_t last, unsigned rows, unsigned head
         for (unsigned i = 0; i < 256; ++i) kv[t * 288 + i] = static_cast<std::uint8_t>(rng());
         for (unsigned g2 = 0; g2 < 32; ++g2) kv[t * 288 + 256 + g2] = static_cast<std::uint8_t>(0x30 + rng() % 16);
     }
+    if (case_zero_keys) {  // E4M3 / E2M1 code 0 = +0 in every dimension (the scales stay)
+        for (std::size_t s = 0; s < cap; ++s) std::fill_n(ring.begin() + static_cast<std::ptrdiff_t>(s * 528), 512, std::uint8_t{0});
+        for (std::size_t t = 0; t < ncache; ++t) std::fill_n(kv.begin() + static_cast<std::ptrdiff_t>(t * 288), 256, std::uint8_t{0});
+    }
     std::vector<std::uint64_t> pos(rows);
     for (unsigned r = 0; r < rows; ++r) pos[r] = last - (rows - 1) + r;
     if (case_nan) ring[static_cast<std::size_t>((last - 3U) % cap) * 528 + 77] = 0x7F;   // a window key every row sees
@@ -100,6 +108,8 @@ void run_case(const char* name, std::uint64_t last, unsigned rows, unsigned head
     }
     std::vector<float> q(std::size_t{rows} * heads * 512), sink(heads);
     for (auto& x : q) x = uni(-qmax, qmax);
+    if (case_nan_head)
+        for (unsigned r = 0; r < rows; ++r) std::fill_n(q.begin() + static_cast<std::ptrdiff_t>(std::size_t{r} * heads * 512), 512, std::numeric_limits<float>::quiet_NaN());
     for (auto& x : sink) x = uni(-2.0F, 2.0F);
     std::vector<std::uint32_t> idx(std::size_t{rows} * a::kTopK), cnt(rows, nc);
     for (unsigned r = 0; r < rows; ++r) {
@@ -151,6 +161,48 @@ void run_case(const char* name, std::uint64_t last, unsigned rows, unsigned head
         flash_ms = timing([&] { g::enqueue_attention_flash_prefill(vf, nullptr); });
         const auto gf = dout.get();
         ef = compare(ref, gf);
+        // STRIX_DS41_PREFILL_O_A8_FUSED on flash layers: the flash combine's A8 of o == the separate quantize pass over the
+        // o it stored (codes and sums bitwise; deltas bitwise, or NaN in both for an all-NaN group)
+        if (case_a8) {
+            const auto fc = dcodes.get();
+            const auto fd = ddeltas.get();
+            const auto fs = dsums.get();
+            Dev<std::int8_t> qcodes(dout.n);
+            Dev<float> qdeltas(dout.n / 32U);
+            Dev<std::int32_t> qsums(dout.n / 32U);
+            strix::ds41::enqueue_quantize_a8(dout.p, heads * 512U, rows, qcodes.p, qdeltas.p, qsums.p, nullptr);
+            check(hipDeviceSynchronize());
+            const auto qd = qdeltas.get();
+            bool deltas_same = fd.size() == qd.size();
+            std::size_t nan_groups = 0, zero_groups = 0, tiny_groups = 0;
+            for (std::size_t i = 0; i < fd.size(); ++i) {
+                deltas_same = deltas_same && (std::isnan(fd[i]) ? std::isnan(qd[i]) : std::bit_cast<std::uint32_t>(fd[i]) == std::bit_cast<std::uint32_t>(qd[i]));
+                nan_groups += std::isnan(fd[i]) ? 1U : 0U;
+                float amax = 0.0F;
+                for (unsigned j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(gf[i * 32U + j]));
+                zero_groups += amax == 0.0F ? 1U : 0U;
+                tiny_groups += amax > 0.0F && amax < 0x1p-119F ? 1U : 0U;
+            }
+            const bool same = fc == qcodes.get() && fs == qsums.get() && deltas_same;
+            auto fused = vf;
+            fused.partial = nullptr;
+            fused.o = nullptr;
+            fused.codes = qcodes.p;
+            fused.deltas = qdeltas.p;
+            fused.sums = qsums.p;
+            check(hipMemset(qcodes.p, 0x55, qcodes.n));
+            check(hipMemset(qdeltas.p, 0x55, qdeltas.n * sizeof(float)));
+            check(hipMemset(qsums.p, 0x55, qsums.n * sizeof(std::int32_t)));
+            g::enqueue_attention_flash_prefill(fused, nullptr);
+            const auto post = qdeltas.get();
+            expect(fc == qcodes.get() && fs == qsums.get() && !std::memcmp(fd.data(), post.data(), fd.size() * sizeof(float)),
+                   std::string(name) + " single-fetch flash A8 without FP32 output");
+            std::printf("%-22s flash combine A8 vs quantize_a8 of o bitwise %s (groups %zu: NaN %zu, zero %zu, tiny %zu)\n", name,
+                        same ? "equal" : "DIFFER", fd.size(), nan_groups, zero_groups, tiny_groups);
+            expect(same, std::string(name) + " flash combine A8 == quantize_a8 of the stored o");
+            if (case_nan_head) expect(nan_groups >= std::size_t{rows} * 16U, std::string(name) + " has all-NaN groups");
+            if (case_zero_keys) expect(zero_groups == fd.size(), std::string(name) + " has only zero groups");
+        }
         // STRIX_ATTN_FLASH_PF (pipelined loads, default ON) claims the single-stage loop's bits: both forced arms and the
         // default call must give the same bytes, or the case fails
         {
@@ -164,6 +216,12 @@ void run_case(const char* name, std::uint64_t last, unsigned rows, unsigned head
                 g::enqueue_attention_flash_prefill(vf, nullptr);
                 check(hipDeviceSynchronize());
                 arm[on] = dout.get();
+                auto fused = vf;
+                fused.partial = nullptr;
+                check(hipMemset(dout.p, 0x55, dout.n * sizeof(float)));
+                g::enqueue_attention_flash_prefill(fused, nullptr);
+                expect(!std::memcmp(arm[on].data(), dout.get().data(), dout.n * sizeof(float)),
+                       std::string(name) + " single-fetch flash FP32 output");
             }
             strix::env_arms::set_env("STRIX_ATTN_FLASH_PF", keep);
             strix::env_arms::generation_ref().fetch_add(1, std::memory_order_acq_rel);
@@ -172,6 +230,42 @@ void run_case(const char* name, std::uint64_t last, unsigned rows, unsigned head
                               std::memcmp(arm[1].data(), gf.data(), gf.size() * sizeof(float)) == 0;
             std::printf("%-22s flash pipelined loads (STRIX_ATTN_FLASH_PF 1 vs 0 vs default) bitwise %s\n", name, same ? "equal" : "DIFFER");
             expect(same, std::string(name) + " flash STRIX_ATTN_FLASH_PF 1 / 0 / default bitwise");
+        }
+        // The prefill's flash runs (strix/ds41_flash_runs.hpp): one call over the rows == the same rows as calls of 8-row
+        // windows (each window's view offset by its first row, the partial call-relative), output and A8 bytes
+        {
+            check(hipMemset(dout.p, 0, dout.n * sizeof(float)));
+            g::enqueue_attention_flash_prefill(vf, nullptr);
+            check(hipDeviceSynchronize());
+            const auto run_out = dout.get();
+            const auto run_codes = dcodes.get();
+            check(hipMemset(dout.p, 0, dout.n * sizeof(float)));
+            check(hipMemset(dcodes.p, 0, dcodes.n));
+            const std::size_t row_q = std::size_t{heads} * 512U;
+            for (unsigned w0 = 0; w0 < rows; w0 += 8U) {
+                g::AttentionView wv = vf;
+                wv.rows = std::min(8U, rows - w0);
+                wv.q += w0 * row_q;
+                wv.o += w0 * row_q;
+                wv.pos += w0;
+                wv.rope += w0;
+                wv.idx += std::size_t{w0} * wv.topk;
+                if (wv.idx_count != nullptr) wv.idx_count += w0;
+                if (wv.codes != nullptr) {
+                    wv.codes += w0 * row_q;
+                    wv.deltas += w0 * row_q / 32U;
+                    wv.sums += w0 * row_q / 32U;
+                }
+                g::enqueue_attention_flash_prefill(wv, nullptr);
+            }
+            check(hipDeviceSynchronize());
+            const auto win_out = dout.get();
+            const auto win_codes = dcodes.get();
+            const bool same = win_out.size() == run_out.size() &&
+                              std::memcmp(win_out.data(), run_out.data(), run_out.size() * sizeof(float)) == 0 &&
+                              (!case_a8 || win_codes == run_codes);
+            std::printf("%-22s flash one call vs 8-row windows bitwise %s\n", name, same ? "equal" : "DIFFER");
+            expect(same, std::string(name) + " flash run == per-window calls bitwise");
         }
         std::printf("%-22s flash_ms=%.4f speedup=%.2f rel_l2=%.3g max_abs=%.3g nonfinite=%zu flash_bits=%016llx\n", name, flash_ms,
                     flash_ms > 0.0F ? exact_ms / flash_ms : 0.0F, ef.rel_l2, ef.max_abs, ef.nonfinite, bits_hash(gf));
@@ -290,6 +384,24 @@ int main(int argc, char** argv) {
         run_case("mixed-odd-window", 100, 8, 32, 50, 0.5F, 118, 121, true);
         case_a8 = true;
         run_case("sel-512-a8", 8000, 8, 32, 512, 0.5F, 118, 121, true);
+        // the flash combine's A8 against the quantize pass (unchecked cases: only the bitwise comparisons run): both head
+        // widths, one row, row counts that are not a multiple of the 8-row window, window-only rows, tiny values (window
+        // scale bytes 2..6 and compressed scale codes give |o| < 2^-119), zero o, a NaN key, a NaN head
+        run_case("a8-64-heads", 8000, 8, 64, 512, 0.5F, 118, 121, true, false);
+        run_case("a8-one-row", 8000, 1, 32, 512, 0.5F, 118, 121, true, false);
+        run_case("a8-rows-13", 30000, 13, 64, 512, 0.5F, 118, 121, true, false);
+        run_case("a8-rows-27", 30000, 27, 32, 200, 2.0F, 118, 121, true, false);
+        run_case("a8-window-only", 40, 8, 64, 0, 0.5F, 118, 121, true, false);
+        run_case("a8-tiny-window", 100, 8, 32, 0, 0.5F, 2, 6, true, false);
+        case_zero_keys = true;
+        run_case("a8-zero-o", 8000, 8, 32, 512, 0.5F, 118, 121, true, false);
+        case_zero_keys = false;
+        case_nan = true;
+        run_case("a8-nan-key", 30000, 8, 32, 512, 0.5F, 118, 121, true, false);
+        case_nan = false;
+        case_nan_head = true;
+        run_case("a8-nan-head", 8000, 5, 64, 512, 0.5F, 118, 121, true, false);
+        case_nan_head = false;
         case_a8 = false;
         run_case("win-scale-150", 30000, 8, 32, 512, 0.5F, 140, 150, true);
         run_case("q-large", 30000, 8, 32, 512, 100000.0F, 118, 121, true);

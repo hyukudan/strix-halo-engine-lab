@@ -14,6 +14,8 @@
 #include "strix/session/prefill_session.hpp"
 #include "strix/serve/pair_lane_spec.hpp"
 #include "moe_core/grouped_policy.hpp"
+#include "moe_core/launch_bounds.hpp"
+#include <numeric>
 
 #include <array>
 #include <filesystem>
@@ -64,6 +66,7 @@ std::uint64_t fingerprint(const fs::path& path) {
 // libraries remain under their own gates. Recursive rules fail closed on adds.
 struct ScopeRule { const char* dir; const char* prefix; bool recursive; const char* why; };
 constexpr ScopeRule scope_rules[] = {
+    {"cmake/families", "", true, "shared launch, product and service declarations"},
     {"tests/minimax/dspark", "", true, "MiniMax DSpark qualification"},
     {"tools/minimax/dspark/ref", "", true, "MiniMax DSpark reference tools"},
     {"tools/bench/minimax", "", true, "MiniMax HIP qualification and shared identity fixtures"},
@@ -87,12 +90,23 @@ constexpr ScopeRule scope_rules[] = {
     {"include/strix", "bp_codec.", false, "header of bp_codec.cpp"},
 };
 constexpr const char* exact_scope_files[] = {
+    "include/strix/serve/adaptive_cluster.hpp", "src/serve/adaptive_cluster.cpp",
+    "include/strix/serve/cluster_handoff.hpp", "src/serve/cluster_handoff.cpp",
+    "include/strix/serve/cache_retention.hpp",  // included by the shared engine contract
+    "include/strix/serve/co_forward_policy.hpp",
     "include/strix/serve/decode_route.hpp",
     "include/strix/pair/control_channel.hpp",
+    "include/strix/pair/prefill_group.hpp",
     "include/strix/pair/replicated_state.hpp",
+    "include/strix/pair/state_owners.hpp",
     "include/strix/serve/fixed_kv_cohort.hpp",
     "include/strix/serve/forward_graphs.hpp",
+    "include/strix/serve/logit_transform_selection.hpp",
+    "include/strix/serve/thinking_budget.hpp",
+    "include/strix/token_penalties.hpp",
+    "include/strix/msvc_math_builtins.hpp",
     "include/strix/serve/pair_lane_spec.hpp",
+    "include/strix/serve/pair_sampling.hpp",
     "include/strix/serve/prefill_group.hpp",
     "include/strix/serve/proposal_depth.hpp",
     "include/strix/serve/tail_round_depth.hpp",
@@ -100,14 +114,21 @@ constexpr const char* exact_scope_files[] = {
     "include/strix/serve/replicated_cohort.hpp",
     "include/strix/serve/slot_windows.hpp",
     "src/spec/dspark/device/markov_cand_kernels.hpp",
+    "include/strix/spec/dspark/markov_cand_gate.hpp",  // included by markov_cand_kernels.hpp
+    "include/strix/spec/dspark/output_split.hpp",      // included by src/minimax/dspark/hip_minimax_dspark.hpp
     "src/spec/dspark/markov_wave_dot.hpp",
     "include/strix/qwen35/mtp/mtp_draft_discovery.hpp",
     "include/strix/spec/draft/drafter_discovery.hpp",
+    "include/strix/spec/draft/dual_sam_policy.hpp",
     "include/strix/spec/draft/speculation_default.hpp",
     "include/strix/spec/verify/draft_verify_runner.hpp",
     "include/strix/spec/verify/linear_verify_step.hpp",
+    "include/strix/spec/verify/row_rule.hpp",
+    "src/spec/verify/row_rule.cpp",
     "src/ernie/hip/dspark/ernie_dspark_binding.hpp",
     "src/ernie/hip/dspark/ernie_dspark_device.hpp",
+    "src/spec/dspark/device/markov_cand_hinges.hpp",    // included by ernie_dspark_device.hpp
+    "include/strix/spec/dspark/markov_cand_plan.hpp",   // included by ernie_dspark_device.hpp
     "src/spec/dspark/device/tap_mean_device.hpp",
     "include/strix/spec/lookup/consensus_copy.hpp",
     "src/spec/lookup/consensus_copy.cpp",
@@ -115,6 +136,8 @@ constexpr const char* exact_scope_files[] = {
     "src/spec/lookup/context_proposer.cpp",
     "include/strix/spec/lookup/index.hpp",
     "src/spec/lookup/index.cpp",
+    "include/strix/spec/suffix_automaton.hpp",
+    "src/spec/lookup/suffix_automaton.cpp",
     "include/strix/spec/selector/drafting.hpp",
     "src/spec/selector/drafting.cpp",
     "include/strix/spec/lane/draft_width.hpp",
@@ -124,6 +147,9 @@ constexpr const char* exact_scope_files[] = {
     "include/strix/serve/mixed_prompt_windows.hpp",  // included by cohort_decode.hpp
 
     "src/core/cycle_pack.hip", "src/core/embed_splice.hip",
+    // PackReader exposes the queue interface. Its file-backed implementation
+    // still owns direct I/O and worker/staging defaults in the native build.
+    "src/core/weight_file_source.hpp", "src/core/weight_load_queue.hpp",
     "src/core/trellis_tile_policy.hpp",
     "src/core/trellis_wmma_tile.hpp", "src/core/trellis_wmma_tile_scope.hpp",
     "include/strix/prefill_headless.hpp",
@@ -131,10 +157,20 @@ constexpr const char* exact_scope_files[] = {
     // The MoE input transforms and their local helpers moved out of moe_core.
     "src/hip/weight/trellis_sources.hpp",
     "src/core/fma_rows_chunked.hpp", "src/core/fma_rows_chunked_view.hpp", "src/core/pointwise.hpp",
-    "cmake/StrixSession.cmake", "include/strix/serve/engine.hpp",
+    // Product selection and the service registration moved out of the root
+    // build and session fragment. The rank CLI shares its numeric parser.
+    "cmake/StrixModelFamilies.cmake", "cmake/StrixCli.cmake",
+    "cmake/StrixSession.cmake", "cmake/StrixServeSources.cmake",
+    "include/strix/model_binding.hpp", "src/cli/cli.cpp",
+    "include/strix/option_value.hpp", "include/strix/core/parse_number.hpp", "src/core/dense_linear.hpp",
+    "include/strix/serve/sampling_cli.hpp", "include/strix/token_sampling.hpp",
+    "include/strix/spec/verify/row_rule.hpp", "include/strix/serve/engine.hpp",
     "src/serve/engine.cpp", "src/serve/session_runtime.cpp",
+    "include/strix/serve/skeleton_orchestrator.hpp", "src/serve/skeleton_orchestrator.cpp",
     "include/strix/serve/replicated_cohort.hpp", "src/serve/replicated_cohort.cpp",
     "include/strix/dist/block_partials.hpp", "include/strix/dist/deadline.hpp", "include/strix/weight/shard_integrity.hpp",
+    "include/strix/weight/admission.hpp", "src/weight/model_binding.cpp",
+    "src/weight/adapters/minimax.cpp", "src/weight/adapters/schema.hpp",
     "src/weight/posix_read.hpp", "src/weight/readers/pack_integrity.hpp",
     "src/weight/readers/pack_safetensors.hpp", "src/weight/readers/posix_safetensors.hpp",
     "include/strix/model_data/minimax_m3_1_flash.hpp", "models/minimax-m3.1-flash.toml",
@@ -193,6 +229,52 @@ void compare_tuple(std::string_view id, const Tuple& alone, const Tuple& togethe
             "UNCOVERED route tuple difference");
 }
 struct Row { std::uint32_t slot; std::uint64_t pos; };
+void tight_moe_grids() {
+    namespace mc = strix::moe_core;
+    require(route::moe_grid_mode(nullptr) == 1U && route::moe_grid_mode("1") == 1U &&
+            route::moe_grid_mode("0") == 0U && route::moe_grid_mode("2") == 2U, "grid selector");
+    for (unsigned n = 1; n <= 8U; ++n) {
+        const auto old = mc::decode_grid_rows(n, 4, 32, true, false);
+        const auto skip = mc::decode_grid_rows(n, 4, 32, true, true);
+        require(old.slots == skip.slots && skip.standalone_gate_up == 4U * n, "standalone slot cut");
+        compare_tuple("decode-moe-standalone-grid", {old.standalone_gate_up,old.slots,0,0},
+                      {skip.standalone_gate_up,skip.slots,0,0});
+    }
+    using Planner = mc::GroupedQueueGrids<128, 5, 24, 48>;
+    Planner planner;
+    // Replay the incumbent single-chunk envelope from the actual route policies.
+    const auto adaptive = [](unsigned rows, unsigned, unsigned) {
+        Planner::Grids grid{};
+        for (unsigned n = 1; n <= rows; ++n) {
+            const auto fit = route::mtfit(n);
+            if (!fit.remainder) continue;
+            const auto c = fit.tail_class;
+            for (unsigned bits : {3U,4U,5U,6U,8U}) {
+                grid[c] = std::max(grid[c], 129U * 24U * route::gemm_splits(6144,1536,bits,n));
+                grid[c+8U] = std::max(grid[c+8U], 129U * 48U * route::gemm_splits(1536,6144,bits,n));
+            }
+        }
+        grid[7] += 24U * (5U * rows / 113U);
+        grid[15] += 48U * (5U * rows / 113U);
+        return grid;
+    };
+    constexpr unsigned rows = 4096;
+    const auto plan = [&](auto order, bool trim) { return planner.plan(rows, 1, 1, order, trim, adaptive); };
+    const auto old = plan(mc::kGroupedSingleChainContract, false);
+    const auto tight = plan(mc::kGroupedSingleChainContract, true);
+    require(plan(mc::kGroupedAdaptiveContract, true) == old && plan(mc::kGroupedSingleChainContract, true) == tight,
+            "a load-time decline or rebind at the same shape must rebuild the grids");
+    const auto totals = [](const Planner::Grids& g) -> Tuple {
+        return {std::accumulate(g.begin(), g.begin()+8, 0U), std::accumulate(g.begin()+8, g.end(), 0U), 0U, 0U};
+    };
+    require(totals(old) == Tuple{103416,76800,0,0} && totals(tight) == Tuple{26016,52032,0,0}, "T4096 grids");
+    compare_tuple("prefill-moe-single-chain-grid", totals(old), totals(tight));
+    for (unsigned n = 1U; n <= (1U << 20U); ++n) {
+        const auto fit = route::mtfit(n);
+        require(113U * (fit.main + unsigned(fit.remainder && fit.tail_class == 7U)) <= n &&
+                (!fit.remainder || 16U * fit.tail_class < fit.remainder), "queue class lower bound");
+    }
+}
 void decode_moe_selectors() {
     for (unsigned n : {7U, 8U})
         for (unsigned u : {24U, 25U, 26U, 32U})
@@ -640,10 +722,18 @@ void refreshed_selector_proofs() {
     // their dedicated native/host gates, without claiming host numerical qualification.
     struct Wiring { const char* id; const char* path; const char* required; };
     constexpr Wiring wiring[] = {
+        {"serve-prefill-schedule", "src/minimax/serve/serve_runtime.cpp", "md::serve_pfx_default(cli)"},
+        // The rank binary's module default takes the same baseline rule from the resolver (minimax_defaults_tests).
+        {"serve-prefill-schedule", "apps/minimax_rank_main.cpp", "strix::minimax::defaults::rank_pfx_default(argv[3])"},
+        {"serve-prefill-schedule", "src/minimax/serve/serve_runtime.cpp", "shared.policy.context_rows = long_contexts ? eng.capacity() : 0U"},
+        {"serve-prefill-schedule", "src/minimax/serve/serve_runtime.cpp", "drafter_policy.max_rows = long_contexts ? eng.capacity() : opt.max_rows"},
         {"serve-cycle-pack", "include/strix/session/cycle_pack.hpp", R"("STRIX_SERVE_CYCLE_PACK", lever::Exactness::bitwise, false)"},
         {"prefill-pipe-n16", "src/minimax/moe/mmx_prefill.hip", "mode == 2 && !g_pipe_n16_pair"},
         {"prefill-pipe-n16", "src/minimax/moe/mmx_prefill.hip", R"(env_choice("STRIX_MMX_PREFILL_PIPE_N16", 0, {"0", "1", "auto"}))"},
         {"prefill-pipe-tail", "src/minimax/moe/mmx_prefill.hip", "v == 1U ? 0x7FU : v >> 1U"},
+        {"prefill-lds-input", "src/minimax/moe/mmx_prefill.hip", R"(env_choice("STRIX_MMX_PF_LDS_INPUT", 0, {"0", "1"}))"},
+        {"prefill-lds-input", "src/minimax/moe/mmx_prefill.hip", "if (attrs.localSizeBytes == 0) return true;"},
+        {"prefill-lds-input", "src/moe_core/grouped_core.hpp", "static_assert(!kLds || (MT == 8 && Tiles == 2)"},
         {"serve-conversation", "src/minimax/serve/minimax_lead.hpp", R"(flag("STRIX_MM_SERVE_CONVERSATION", false, strix::EnvFlagMatch::exact))"},
         {"serve-conversation", "src/minimax/serve/serve_runtime.cpp", "eng.set_unaligned_resume(conversation_agreed)"},
         // Default by slot count: one slot keeps the private lead (its lane speculator), two or more take the shared route.
@@ -652,6 +742,10 @@ void refreshed_selector_proofs() {
         {"serve-cohort", "src/minimax/serve/minimax_control.hpp", "(hello.pflags & peer.pflags & kHelloCohortVote) != 0"},
         {"serve-cohort", "src/minimax/serve/serve_runtime.cpp", "cohort_route = refused == nullptr;"},
         {"serve-cohort-prefix", "src/minimax/serve/serve_runtime.cpp", "cohort_route && prefix_agreed ? eng.prefill_reuse_rows() : 0U"},
+        {"serve-cluster-ownership", "include/strix/serve/replicated_cohort.hpp", "std::shared_ptr<ClusterHandoff> handoff{}"},
+        {"serve-cluster-ownership", "src/serve/replicated_cohort.cpp", "op == kOpHandoff && (!options.handoff"},
+        {"serve-cluster-ownership", "src/serve/adaptive_cluster.cpp", "if (!p.memory_fit_single_node) return decide(Mode::sharded_required"},
+        {"serve-cluster-ownership", "src/serve/cohort_session.cpp", "if (owner_.ownership_pending && owner_.ownership_pending())"},
         {"serve-adaptive-draft-depth", "src/serve/cohort_decode.cpp", R"(envcfg::flag("STRIX_SERVE_ADAPTIVE_DRAFT_DEPTH", config_.adaptive_draft_depth))"},
         {"serve-token-memo", "src/minimax/serve/minimax_api.cpp", "TokenMemo::enabled_by_default()"},
         {"serve-token-memo", "src/minimax/serve/minimax_api.cpp", "tokenizer->encode_marked(tail,true,marks)"},
@@ -762,6 +856,7 @@ int main(int argc, char** argv) {
         }
         require(resolve_core_version(0, "3") == 3 && resolve_core_version(31, "3") == 31,
                 "FP32 env rollback and explicit override");
+        tight_moe_grids();
         decode_and_verify();
         prefill_cuts();
         config_receipts();

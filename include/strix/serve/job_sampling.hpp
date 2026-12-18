@@ -2,7 +2,7 @@
 
 // One translation from a served request's sampling fields (GenerationJob::sampling) to the shared sampler
 // (strix/token_sampling.hpp, identity sampling-v1). Every serving engine binds its final logits through this:
-// temperature 0 creates nothing (the engine's greedy route runs unchanged); temperature > 0 creates one sampler per
+// unguarded temperature 0 creates nothing (the engine's greedy route runs unchanged); temperature > 0 creates one sampler per
 // request whose uniforms are keyed by (seed, request identity, policy identity, absolute position), so a seed gives
 // the same tokens however the request is batched.
 
@@ -21,6 +21,10 @@ namespace strix::serve {
 
 [[nodiscard]] inline TokenSamplingPolicy job_sampling_policy(const SamplingParameters& s) noexcept {
     TokenSamplingPolicy policy;
+    // Guarded greedy uses the same target-row machinery with singleton support.
+    if (s.history && s.temperature == 0.0) {
+        return guarded_greedy_policy();
+    }
     policy.temperature = static_cast<float>(s.temperature);
     policy.top_k = s.top_k;
     policy.top_p = static_cast<float>(s.top_p);
@@ -29,19 +33,21 @@ namespace strix::serve {
     return policy;
 }
 
-// Null at temperature 0. Otherwise use the entry point's resolved options.
+// Null for unguarded greedy. Otherwise use the entry point's resolved options.
 [[nodiscard]] inline std::shared_ptr<TokenSampler> make_job_sampler(const SamplingParameters& s,
         const TokenSamplerOptions& options) {
-    if (s.temperature == 0.0) return {};
+    if (s.temperature == 0.0 && !s.history) return {};
     const auto policy = job_sampling_policy(s);
     validate_token_sampling_policy(policy);
     if (!token_sampling_enabled(policy)) throw std::invalid_argument("temperature is too small to sample with");
-    return std::make_shared<TokenSampler>(policy, options);
+    auto sampler = std::make_shared<TokenSampler>(policy, options);
+    sampler->history = s.history;
+    return sampler;
 }
 
 [[nodiscard]] inline std::shared_ptr<TokenSampler> make_job_sampler(const SamplingParameters& s,
         SampledAcceptance acceptance = SampledAcceptance::rejection) {
-    if (s.temperature == 0.0) return {};
+    if (s.temperature == 0.0 && !s.history) return {};
     return make_job_sampler(s, validate_sampling_startup_environment(acceptance));
 }
 

@@ -20,6 +20,10 @@
 # Prefill order item with its own quality gate (6 x 32K units vs L0 nulls, task check; gate32b): STRIX_MMX_PF_ORDER.
 # Explicit-only row-group flash (mode 3) rows item STRIX_MM_PF_MSA_RG_ROWS=auto: inert here (flash modes 0/1/2 never read it);
 # listed so the plain invocation stays fully covered, not a measured receipt of mode 3.
+# Items listed after the receipts were taken, each with its own PAIR device run (EXACT: same drafts / same prefill
+# state bit for bit; a refreshed whole-invocation receipt is pending): STRIX_MM_DSPARK_TP2=all,
+# STRIX_MM_MARKOV_DEVICE_GATE=1 (drafter placement and chain admission, served ids unchanged) and
+# STRIX_MMX_PF_LDS_INPUT=1 (MT8 PIPE input rows staged in LDS).
 receipt rank
 argv $M 0 usb4-auto $OUT --slots 8 --capacity 8256 --max-rows 4096 --gate oracle-A --gate-layers 6 --decode-check prompts/p1k.u32:24 --decode-check prompts/chat-prose.u32:16 --session 1k:prompts/p1k.u32:64 --session 8k:prompts/p8k.u32:16 --batch prompts/p1k.u32:24:1,2,4,8 --session jtb:chat/json-table.u32:256 --session cpy:chat/code-py.u32:256 --session pen:chat/prose-en.u32:256 --dspark-exl3 minimax-drafts/dspark-exl3-K4fc-sh --spec jtb:chat/json-table.u32:256:auto --spec cpy:chat/code-py.u32:256:auto --spec pen:chat/prose-en.u32:256:auto
 plain $M 0 usb4-auto $OUT
@@ -45,10 +49,12 @@ env STRIX_MMX_MOE_PIPE=2
 env STRIX_MM_DSPARK_ATTN=2
 env STRIX_MM_DRAFT_LIN=opt
 env STRIX_MMX_LINEAR_V11=1
+env STRIX_MM_DSPARK_TP2=all
 env STRIX_MM_MARKOV=cand
 env STRIX_MM_MARKOV_C=4096
 env STRIX_MM_MARKOV_H=8192
 env STRIX_MM_MARKOV_TOPC=v2
+env STRIX_MM_MARKOV_DEVICE_GATE=1
 env STRIX_MM_PF_MSA_BATCH=1
 env STRIX_MM_PF_FLASH_KEYS=2
 env STRIX_MM_PF_MSA_RG_ROWS=auto
@@ -66,6 +72,7 @@ env STRIX_MMX_PREFILL_GATHER_TOK=1
 env STRIX_MMX_PREFILL_GATHER_PREFETCH=1
 env STRIX_MMX_PREFILL_TAIL_STREAM=1
 env STRIX_MMX_PREFILL_PIPE_TAIL=1
+env STRIX_MMX_PF_LDS_INPUT=1
 env STRIX_MMX_PREFILL_PIPE_PAIR=auto
 env STRIX_MM_PF_DENSE_QKV=1
 env STRIX_MM_PF_ROUTER_ROWS=32
@@ -104,10 +111,12 @@ env STRIX_MMX_MOE_PIPE=2
 env STRIX_MM_DSPARK_ATTN=2
 env STRIX_MM_DRAFT_LIN=opt
 env STRIX_MMX_LINEAR_V11=1
+env STRIX_MM_DSPARK_TP2=all
 env STRIX_MM_MARKOV=cand
 env STRIX_MM_MARKOV_C=4096
 env STRIX_MM_MARKOV_H=8192
 env STRIX_MM_MARKOV_TOPC=v2
+env STRIX_MM_MARKOV_DEVICE_GATE=1
 env STRIX_MM_PF_MSA_BATCH=1
 env STRIX_MM_PF_FLASH_KEYS=2
 env STRIX_MM_PF_MSA_RG_ROWS=auto
@@ -125,6 +134,7 @@ env STRIX_MMX_PREFILL_GATHER_TOK=1
 env STRIX_MMX_PREFILL_GATHER_PREFETCH=1
 env STRIX_MMX_PREFILL_TAIL_STREAM=1
 env STRIX_MMX_PREFILL_PIPE_TAIL=1
+env STRIX_MMX_PF_LDS_INPUT=1
 env STRIX_MMX_PREFILL_PIPE_PAIR=auto
 env STRIX_MM_PF_DENSE_QKV=1
 env STRIX_MM_PF_ROUTER_ROWS=32

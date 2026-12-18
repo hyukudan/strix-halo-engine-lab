@@ -57,6 +57,14 @@ Run `ds41-pair check` (also `doctor`) on each node after stream setup to see whi
 how many have it enabled. Use the same layout on both ranks. A kernel without `thunderbolt_stream` needs the
 module set or the patched kernel before it can create USB4 stream devices.
 
+If the pair runs its host collectives over `thunderbolt_net` interfaces instead of the stream devices,
+`ds41-pair check` also reports each `thunderbolt*` interface: receive errors above 0.1% of received frames are
+a WARN (a marginal cable or retimer), and a neighbour that resolves over ARP but returns no echo replies is a
+FAIL. That one-way-dead state was reported after a rank crash in #1437; engine restarts, restarting the stream
+service and `ip link down/up` did not recover it there, rebooting both nodes or re-seating both cables did.
+Run `check` on both nodes before a start, because only the node whose replies are lost sees the failure.
+`check --no-peer` skips the echo probe.
+
 Kernel/IOMMU settings belong to the machine owner. Keep USB4 controllers translated; never disable
 IOMMU for speed. Record the running kernel and `amdgpu.iommu_perfopt` in timing receipts and compare
 PerfOpt on/off only on the same kernel.
@@ -70,7 +78,8 @@ PerfOpt on/off only on the same kernel.
 - Transport internals: [two-rank communicator](engine/transport/communicator.md),
   [direct GPU transport over USB4](architecture/16-direct-gpu-transport.md),
   [multi-node and USB4 architecture](architecture/12-multi-node-and-usb4.md),
-  [USB4 controller recovery](engine/transport/usb4-controller-recovery.md).
+  [USB4 controller recovery](engine/transport/usb4-controller-recovery.md),
+  [RoCE v2 RDMA host transport](engine/transport/communicator.md#roce-v2-rdma-host-transport) (`rdma-listen` / `rdma-connect`).
 - DeepSeek transport and prefill exchange defaults: [production defaults](models/deepseek-v4.1/production-defaults.md),
   [long contexts on two nodes](models/deepseek-v4.1/long-context.md).
 

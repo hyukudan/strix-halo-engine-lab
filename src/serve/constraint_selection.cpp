@@ -69,8 +69,12 @@ struct ConstraintMaskAhead {
 
 ConstraintSelection::ConstraintSelection(std::shared_ptr<const ConstraintSpec> spec,
     std::shared_ptr<const TokenByteTrie> trie, std::shared_ptr<const BpeTokenizer> tokenizer)
-    : spec_(std::move(spec)), trie_(std::move(trie)), tokenizer_(std::move(tokenizer)),
-      state_{{}, spec_->starts_in_reasoning, ConstraintCursor(spec_->program ? *spec_->program : compile_json_object())} {}
+    : spec_(std::move(spec)), penalties_(spec_->transform.penalties(), spec_->prompt_ids),
+      trie_(std::move(trie)), tokenizer_(std::move(tokenizer)),
+      state_{{}, {}, ConstraintCursor(spec_->program ? *spec_->program : compile_json_object())} {
+    // Set after construction: a partially braced ThinkingState base trips GCC 15 -O3 maybe-uninitialized.
+    state_.reasoning = spec_->starts_in_reasoning;
+}
 
 ConstraintSelectionPolicy constraint_selection_policy_from_environment() {
     ConstraintSelectionPolicy policy;
@@ -150,28 +154,6 @@ TokenSamplingPolicy token_sampling_policy(const SamplingParameters& p) noexcept 
         static_cast<float>(p.min_p), p.seed};
 }
 
-void apply_logit_transform(std::span<float> row, const LogitTransform& t,
-        std::span<const std::uint32_t> prompt_ids, const ReplyTokenCounts& reply_counts) {
-    // Apply sign-sensitive repetition to prompt and reply tokens once, then presence and frequency over the reply, then bias.
-    const auto at = [&](std::uint32_t id) -> float& {
-        if (id >= row.size()) throw std::out_of_range("logit transform token outside vocabulary");
-        return row[id];
-    };
-    if (t.repetition != 1) {
-        std::vector<bool> seen(row.size(), false);
-        for (auto token : prompt_ids) seen.at(token) = true;
-        for (const auto& [token, count] : reply_counts) { (void)count; seen.at(token) = true; }
-        for (std::size_t i = 0; i < row.size(); ++i) if (seen[i])
-            row[i] = static_cast<float>(row[i] > 0 ? row[i] / t.repetition : row[i] * t.repetition);
-    }
-    for (const auto& [token, count] : reply_counts) {
-        at(token) -= static_cast<float>(t.presence);
-        at(token) -= static_cast<float>(t.frequency * static_cast<double>(count));
-    }
-    for (const auto& [token, bias] : t.bias) at(token) += static_cast<float>(bias);
-    for (auto value : row) if (!std::isfinite(value)) throw ConstraintError("nonfinite transformed logits");
-}
-
 ConstraintSelection::Staged ConstraintSelection::select(std::span<const float> logits, const Prepared& p) const {
     return select_impl(logits, p, nullptr, 0);
 }
@@ -188,12 +170,12 @@ ConstraintSelection::Staged ConstraintSelection::select_impl(std::span<const flo
     std::vector<float> transformed;
     if (spec_->transform.active()) {
         transformed.assign(logits.begin(), logits.end());
-        apply_logit_transform(transformed, spec_->transform, spec_->prompt_ids, p.state.reply_counts);
+        apply_indexed_logit_transform(transformed, penalties_, spec_->transform.bias, p.state.reply_counts);
         logits = transformed;
     }
     std::uint32_t id = 0;
-    const bool force = p.state.reasoning && spec_->thinking &&
-        p.state.reasoning_tokens >= spec_->thinking->reasoning_limit;
+    const auto forced = p.state.forced_token(*spec_);
+    const bool force = forced.has_value();
     if (sampler && !force) {
         // The shared distribution requires finite logits. Pack admitted entries with their original token IDs.
         std::vector<float> admitted_logits;
@@ -228,7 +210,7 @@ ConstraintSelection::Staged ConstraintSelection::select_impl(std::span<const flo
         advance(staged, p.state, false);
         return staged;
     }
-    if (force) id = spec_->thinking->closure_ids.at(p.state.forced_ids.size());
+    if (force) id = *forced;
     else if (p.state.reasoning || !spec_->program) {
         if (logits.empty()) throw ConstraintError("empty target logits");
         for (std::size_t i = 1; i < logits.size(); ++i)
@@ -259,15 +241,9 @@ void ConstraintSelection::advance(Staged& staged, const State& prior, bool force
     const auto id = staged.token;
     if (spec_->transform.active()) ++staged.state.reply_counts[id];
     staged.state.frontier = std::make_shared<Frontier>(Frontier{prior.frontier});
-    const bool eos = std::find(spec_->eos_ids.begin(), spec_->eos_ids.end(), id) != spec_->eos_ids.end();
-    if (eos) staged.state.terminal = true;
-    else if (prior.reasoning) {
-        if (force) {
-            staged.state.forced_ids.push_back(id);
-            if (staged.state.forced_ids.size() == spec_->thinking->closure_ids.size()) staged.state.reasoning = false;
-        } else if (spec_->end_thinking_id == id) staged.state.reasoning = false;
-        else ++staged.state.reasoning_tokens;
-    } else if (spec_->program) staged.state.cursor = advance_token(prior.cursor, tokenizer_->token_bytes(id));
+    staged.state.advance(*spec_, id, force);
+    if (!staged.state.terminal && !prior.reasoning && spec_->program)
+        staged.state.cursor = advance_token(prior.cursor, tokenizer_->token_bytes(id));
 }
 bool ConstraintSelection::admits(const State& state, std::uint32_t id) const {
     // prepare(): the walk admits trie tokens whose bytes all advance the cursor, EOS IDs are then set to
@@ -315,9 +291,10 @@ std::optional<ConstraintSelection::Staged> ConstraintSelection::select_known(con
     // their order stay those of prepare()/select()).
     if (!argmax_first_ || status != 0 || token >= trie_->vocab_size() || state.terminal || spec_->logprobs || spec_->transform.active())
         return std::nullopt;
-    const bool force = state.reasoning && spec_->thinking && state.reasoning_tokens >= spec_->thinking->reasoning_limit;
+    const auto forced = state.forced_token(*spec_);
+    const bool force = forced.has_value();
     std::uint32_t id = token;
-    if (force) id = spec_->thinking->closure_ids.at(state.forced_ids.size());
+    if (force) id = *forced;
     else if (!state.reasoning && spec_->program && !admits(state, token)) return std::nullopt;
     ++profile_.known_rows;
     Staged staged{id, state, force, {id, {}, {}, force}};
@@ -481,18 +458,8 @@ ConstraintVerdict ConstraintSelection::verdict(std::string finish, std::string e
     v.profile_ranked_rows = profile_.ranked_rows;
     v.profile_ahead_rows = profile_.ahead_rows; v.profile_ahead_masks = ahead_totals_->masks.load(std::memory_order_relaxed);
     v.profile_ahead_ms = static_cast<double>(ahead_totals_->ns.load(std::memory_order_relaxed)) / 1e6;
-    v.reasoning_tokens = state_.reasoning_tokens;
-    v.forced_ids = state_.forced_ids;
-    v.closure = state_.forced_ids.empty() ? "natural" : "forced";
     v.execution = std::move(execution);
-    v.phase = state_.reasoning ? "reasoning" : "answer";
-    v.accepting = !state_.reasoning && (!spec_->program || state_.cursor.complete());
-    v.status = "incomplete";
-    if (finish == "constraint_failure" || finish == "execution_failure") { v.status = "failed"; v.reason = finish; }
-    else if (finish == "cancelled" || finish == "context") v.reason = finish;
-    else if (state_.terminal && state_.reasoning) v.reason = "reasoning_eos";
-    else if (state_.terminal && v.accepting) v.status = "complete";
-    else v.reason = "max_output_tokens";
+    state_.describe(v, finish, !spec_->program || (!state_.reasoning && state_.cursor.complete()));
     return v;
 }
 

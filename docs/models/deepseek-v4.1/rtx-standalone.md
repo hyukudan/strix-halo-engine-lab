@@ -21,15 +21,32 @@ per stage. See tierstream's
 [library reproduction guide](https://github.com/hyukudan/tierstream/blob/main/docs/reproduce.md)
 for the library side.
 
+## Experimental prompt sweep
+
+Set `STRIX_DS41_REPLICA_WIDE_PREFILL=1` before startup for 128-row prompt
+tiles in plain chat, speculative chat and session ingestion. The default,
+`0` and `--baseline` keep the existing windows. The census and prompts
+that fit one verify window also use those windows. `--print-config` reports
+`wide_prefill_rows`. Decode and verification retain their configured limits.
+
+The eager sweep borrows existing resident slots and stages the routed union
+in two groups of up to eight experts. Cold slices come from the weight file,
+including experts backed by the pinned decode tier. A capacity refusal on
+a hold leaves that layer on the file path. The combine uses original slot
+indices and the original expert split. Prompt and decode share one attention
+state and Engram history. DSpark receives committed hidden rows in order.
+Full-target logits, exported state, continuation and workload gates remain open.
+
 ## Build on Windows
 
 Use an x64 MSVC developer PowerShell with CMake (3.24 or newer), Ninja, and
 a CUDA toolkit supporting architecture 120. Build tierstream's CUDA static
 library first, using a compatible toolchain.
-This replica is built and tested against tierstream `main` at commit
-`4c823b4` (#14); the three-tier placement, whole-device budgets and file-read
-queue use its device-gated file tier and budget planner. The schedule and
-budget CPU tests link its CPU library (`build-cpu`) when that build exists.
+The replica uses tierstream's device-gated file tier and budget planner.
+The schedule and budget tests use the same archive as the replica.
+Configuration checks ABI 1,
+`SS_MFILE`, linked symbols and native option sizes. Set `STRIX_TIERSTREAM_LIBRARY`
+for an out-of-tree archive. Changing the tree or backend clears a stale override.
 
 From the repository root, with a tierstream checkout at the relative
 placeholder `TIERSTREAM`:
@@ -50,6 +67,19 @@ tree: CMake imports `build-cuda/tierstream.lib` and its `include` directory,
 then links the CUDA runtime/driver and Windows `avrt`/`winmm` libraries.
 Leaving that variable empty omits the replica target. The executable links
 `strix_ds41_cuda_tier`, `strix_ds41_cuda_prefill`, and `strix_ds41_cuda_dspark`.
+
+## Admission and integrity
+
+Full-model startup reads the entire open file for SHA-256 on every admission.
+The receipt must contain matching string fields `sha256` and `admitted_sha256`,
+integer `bytes` and `mtime_ns`, and boolean `match` set to true. Duplicate keys
+are refused. Tierstream must open the same file by volume, file number and size.
+`--weight-verify always` also builds per-expert XXH64 values from the held
+primary and checks initial loads and deferred FILE reads, even on one disk.
+This adds a second pass over expert payloads. With N greater than zero,
+`--verify N` independently rehashes the full admitted file after the run
+and samples N units for cached-copy checks. A FILE-only unit has no cached
+copy to compare.
 
 ## Run and persistent worker
 
@@ -110,6 +140,66 @@ A request containing only `--quit` stops it. This is a file-queue worker.
 The model can also be read from two NVMe drives at once (a verified partial stripe on the second drive):
 [rtx-two-drives.md](rtx-two-drives.md).
 
+## Resident K2 / K1 trellis experts (`--k2-experts`)
+
+`--k2-experts PACK_DIR` (or `STRIX_DS41_K2_EXPERTS=1` with `STRIX_DS41_K2_PACK`) loads every routed expert
+from a K2, K1 or mixed K2+K1 trellis pack into VRAM (`K2Experts::bind`,
+[strix/cuda/ds41_k2_experts.hpp](../../../include/strix/cuda/ds41_k2_experts.hpp)). The pack must fit on the
+card together with the dense part, the attention state and the drafter. The model may be the slim base GGUF,
+whose routed banks are placeholders: the load checks that the pack plans every layer and prints
+`slim-banks=k2:<identity>:<fingerprint>`. The tier site then runs in its external form, so the replica
+creates no tierstream arena, pinned tier or prediction. Decode and DSpark verify steps replay CUDA graphs.
+Prompt tiles of `--prompt-rows` rows (up to 4096) run as routed prompts on the same bank.
+`--k2-pass-rows N` sets the rows per trellis pass (default 256). `--k2-mma` selects the unqualified FP16
+Tensor Core draft arithmetic.
+
+`--k2-prompt-pass-rows N|auto` (default `auto` = `--prompt-rows`; `0` restores the incumbent passes) runs prompt tiles wider than
+`--k2-pass-rows` in wider trellis passes. The replica sizes them once, after every other load-time allocation
+(`K2Experts::admit_prompt_passes`). It admits the widest pass of up to N rows whose route arrays and trellis
+workspace fit the free device memory, minus `--arena-headroom-gib`, the graph reserve and the session capture
+reserve, and within the `--vram-total-gib` cap. It narrows the pass in steps of 8 rows, or keeps
+`--k2-pass-rows` when nothing wider fits, so it does not allocate past the budget. The scalar workspace is
+about 400 KB per routed entry. The `k2_prompt_passes` line on stderr and the second `k2_experts` event record
+the requested and admitted rows. This is an EXACT schedule: every entry's arithmetic is independent of its
+pass, so the tokens and state digests match the narrow passes. Decode and verify windows keep the
+load-time buffers and their captured graphs.
+
+`--k2-mma-min-rows N` (default 0 = off; excludes `--k2-mma`) dispatches per expert group in prompt passes
+(more than `--max-rows` rows). A union group of at least N routed entries takes the Tensor Core draft core,
+and smaller groups take the exact split core. The identity is `cuda-trellis-experts-k21-mixed-v1:N`. Each
+entry's bits depend on its group's population. Decode and verify windows run the exact kernels and launches
+unchanged, so their arithmetic is the incumbent's. The prompt state is not: prompt prefill changes bits,
+and the lever is unqualified like `--k2-mma`.
+`--prompt-timing` prints the `prompt_timing` event (host wall clock of the prompt ingest) without the
+device events of `--timing`.
+
+This route is the FAST lever `decode_k2_experts`. It is off by default, and the gate has not run, so it is
+unqualified. It excludes `--rot-lut-pack`, exact phases against a GGUF-expert reference, census and
+`--verify`. Sessions are off. Fresh chats start at position 0 without `--import-state`.
+`--trust-local-slim` accepts the receipt metadata of a local slim base instead of a full SHA-256 pass.
+
+## Dense NVFP4 onfly (`--dense-nvfp4-onfly`)
+
+`--dense-nvfp4-onfly[=free|keep|off]` converts the dense Q8_0 projections of every layer at load into
+`nvfp4-a8-v1` images with the shared converter `nvfp4-rtn-g16-ts-amax`
+([strix/cuda/core/nvfp4_a8.hpp](../../../include/strix/cuda/core/nvfp4_a8.hpp); binding
+[strix/cuda/ds41_dense_nvfp4.hpp](../../../include/strix/cuda/ds41_dense_nvfp4.hpp)). The converted sites are
+`q_a` + `kv`, `q_b`, `o_a`, `o_b`, and the shared expert gate + up and down. The LM head stays Q8_0 because the
+drafter reads it too. Each source tensor has its own tensor scale. The converter reads the same staged Q8_0
+bytes as the tiled repack, so the load reads nothing extra from the file. The step GEMVs use the A8 activation
+rows that the exact route already produces, so only the weight form changes. An image takes 4.5 bits per weight
+against 8.5 for Q8_0, which is 53 % of the converted bytes. The load prints the exact byte counts in its
+`dense onfly` line, and `--print-config` reports `dense_onfly`.
+
+- `free` (the bare flag): the tiled Q8_0 forms of those sites are never allocated. Every step reads the
+  images, including prompt windows. `CudaPrefill::run()` is refused.
+- `keep`: both forms stay in VRAM. Prompt windows and prompt sweeps read Q8_0, so their bits match the exact
+  route, and decode and DSpark verify steps read the images.
+- `off` (default) or `=0`: the exact route. `--baseline` resets it to `off`.
+
+This is a TURBO-class onfly route: it changes the bits, and the quality gate has not run, so it is unqualified
+and opt-in only.
+
 ## Expert placement: VRAM, pinned RAM, NVMe
 
 The routed experts (40 layers x 384, 9.95 MB each, 142.4 GiB) live in a
@@ -127,6 +217,11 @@ staging buffers):
 | `--ram-inclusive-gib G\|auto\|0` | Pinned blocks that device experts keep as clean copies after a promotion; evicting such an expert is a drop, not a device-to-host copy. Only RAM left after the pinned homes is used (`auto`: up to 16 GiB) | `0` (exclusive, as before) until measured |
 | `--disk-prefetch` | Predictions may also read file-tier experts (a synchronous read on the library's service thread) | off: demand reads only |
 | `--disk-staging N` | Pinned staging buffers of the file reads | 8 |
+| `STRIX_DS41_TIER_HITS_FIRST=1` | Mixed windows compute resident gate/up and down before waiting for transfers. The GPU freezes each distinct expert once. Both passes write the original slots for one ordered combine. Requires the slot acquire helper. | off |
+| `STRIX_DS41_TIER_DISK_QUEUE_ADAPT=1` | Calibrate demand depth between one and the allocated AUTO queue. Requires AUTO. The tier3 record reports disk_depth_adapt (0 off, 1 active, 2 declined for prefetch or a single reader) and active depth. | off |
+| `STRIX_DS41_TIER_BANK_KEEP=1` | Keep bank-served FILE misses in pinned RAM at the head of the recency list. Value 2 inserts at the midpoint on supporting builds. | 0 |
+| `STRIX_DS41_TIER_CLEAN_EVICT=1` | Drop file-backed victims when no pinned block is free, avoiding a write-back. | off |
+| `STRIX_DS41_TIER_REVERT_UNUSED=1` | Return unused predictions to their source at the boundary. Already issued reads still drain. | off |
 | `--disk-queue auto\|N` | File reads in flight at once (at most `--disk-staging`). `auto` = tierstream's clamp(3 x read locations, 4, 8): one drive 4, two 6, three or more 8. Measured at 24+32 on one drive: 4 in flight +20 % plain / +26 % DSpark vs one at a time, 16 = 4 (one drive saturates), same bytes | auto; `STRIX_DS41_DISK_QUEUE=auto\|N`; `--disk-queue 1` / `--baseline` = one at a time |
 
 Which experts go where: the seed priority (the saved residency, then the
@@ -172,6 +267,21 @@ a file tier are shorter (fewer bytes read at load). The replica reports the
 file tier's counters in a `tier3` event at the end of each request (file
 reads and their host time, pinned drops, victim drops, clean copies kept and
 dropped).
+
+### Keeping overflow experts in pinned RAM
+
+For a tiered rot-lut replica, use `--ram-expert-gib auto --no-file-tier`
+to require all nonresident experts to fit in the pinned tier. Set
+`--max-pinned-gib G` to the host's permitted ceiling and keep headroom with
+`--host-margin-gib`. Check the startup `tier_plan` event for `ram_experts`
+and zero `file_experts`. If the budget is insufficient, startup refuses.
+Allowing `--file-tier` keeps the remaining experts on disk. Pinning still
+requires reading the assets at startup.
+
+The standalone prefill driver uses a layer plan instead. Supply
+`--host-gib G` for automatic placement or `--tiers` with one letter per
+layer (`D` device, `H` pinned host, `F` file). An `H` layer is loaded
+once and transferred from host memory when its device slot is needed.
 
 ### Whole-device budgets: `--vram-total-gib` / `--ram-total-gib`
 
@@ -273,7 +383,7 @@ an explicit environment variable (`STRIX_DS41_RTX_BASELINE=1` over the lever's o
 
 | Profile | What runs |
 |---|---|
-| `default` (also no `--profile`) | Today's replica: every exact lever of the table below ON. `--print-config` is byte for byte the configuration without the switch. The layer-major exact prompt path is wanted here too but is pending (not in this build). |
+| `default` (also no `--profile`) | Today's replica: every exact lever of the table below ON. `--print-config` is byte for byte the configuration without the switch. The experimental layer-major prompt path requires explicit opt-in. |
 | `fast` | `default` plus every further exact lever and every bit-changing lever that has passed its quality qualification. None has yet, so `fast` runs the `default` levers and lists the fast-only rows as pending. |
 | `quality` | = `default`. DeepSeek on the RTX has no higher-precision expert pack, so there is nothing to trade for quality. |
 
@@ -295,7 +405,7 @@ an explicit environment variable (`STRIX_DS41_RTX_BASELINE=1` over the lever's o
 | Residency auto seed / save | exact | ON | ON | ON | ready | `--residency-seed none`, `--residency-save none` |
 | Warmup graphs (serve) | exact | ON | ON | ON | ready | `--warmup-graphs none` |
 | Engram RAM cache | exact | ON | ON | ON | ready | `--engram-cache-mb 0` |
-| Layer-major exact prompt path | exact | pending | pending | pending | PRO-qualified exact (about -5 %); pending owner review, not in this build | - |
+| Layer-major exact prompt path | exact | pending | pending | pending | Full-target parity pending. Explicit use is marked unqualified. | `STRIX_DS41_REPLICA_WIDE_PREFILL=1` |
 | Prefill service closed batches (batch-long) | exact | - | pending | - | pending: decision on the first member's TTFT | prefill service `--batch-max` |
 | DS FP16 dense prefill | bit-changing | - | pending | - | pending: quality qualification | prefill service |
 
@@ -335,6 +445,8 @@ this defaults change is checked on CPU and does not establish new GPU results.
 | Residency | Reuse valid prior placement, save on worker exit | Auto | Step 0 332.6 to 156.0 ms; first 16 steps -20% | Bitwise | `--residency-seed none` / `--residency-save none` |
 | Lean state | Decode-only attention state: an allocation ledger and a split at the maximum decode position instead of full prefill buffers | ON | 32K state 2,486 to 59 MiB (+264 expert slots, plain decode +3.0 %); 128K now loads (state 195 MiB; without it the replica does not fit) | Bitwise: prefill states, greedy logits, DSpark windows, chat tokens, worker requests | `--no-lean-state` |
 | Arena sizing | Size the expert arena from free VRAM minus a headroom | Off (fixed arena by drafter) | More expert slots when VRAM is free | Same outputs | opt-in `--arena-gib auto [--arena-headroom-gib G]` |
+| Engram I/O overlap | A decode step's Engram rows of every Engram layer go out as one I/O queue and each layer is released as its own rows land; the greedy-token prefetch is issued when the step's graph ends, before the logits download is waited for | Off | Pending PRO runs (`engram_wait_first_ms`, wait before the second Engram layer) | Same bytes | opt-in `--engram-overlap` |
+| HC / router PDL | The hc partials, the split/norm and the router v2 launch with PDL: the constant fn halves and router rows load before the wait; no kernel triggers early | Off | Pending PRO runs | Bitwise (launch schedule only) | opt-in `--hc-pdl` |
 | Eviction | Public tierstream scored victims after verify windows; plain steps keep LRU | Auto | DSpark misses/token −14 %, median +6.4 % tok/s (7 chats); plain decode neutral | Bitwise (only residency changes) | `--evict lru` |
 | CE pacing | Cap background write-back debt on the single copy engine at about one expert (demand and speculation stay first) | ON | 4 alternating loads: DSpark +2.7 % / plain -0.5 % / wall -1.1 % adjacent, neutral bracketed | Bitwise (only copy timing changes) | `--no-ce-pacing` / `STRIX_DS41_CE_PACING=0` |
 | Write-back stream | Deferred write-backs go out on their own D2H stream (tierstream `dg_wb_stream`) so they overlap the next layer's demand H2D | ON | 4 alternating loads: DSpark plain -2.0 %, controller -6.4 % per commit; copy bench duplex 43.3 to 44.8 GB/s | Bitwise (same copies, order and destinations; only the stream changes) | `--no-wb-stream` / `STRIX_DS41_WB_STREAM=0` |

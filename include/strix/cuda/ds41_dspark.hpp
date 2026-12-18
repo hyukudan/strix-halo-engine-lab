@@ -65,6 +65,10 @@ public:
     // CudaStepIo::draft_hidden). The drafter's stream waits for `producer` (an event, no host synchronisation); the rows
     // are consumed when the call returns (the caller may overwrite them).
     void append_hidden_device(const float* main_hidden, std::uint32_t rows, cudaStream_t producer);
+    // Between graph launches on the same device. The next write must be
+    // ordered on producer. KV completion is ordered on stream() and checked
+    // by the next blocking append, draft or state drain.
+    void enqueue_hidden_device(const float* main_hidden, std::uint32_t rows, cudaStream_t producer);
     // One draft step from `token` at position next(): five drafted tokens and their confidences.
     [[nodiscard]] dspark::Draft draft(std::uint32_t token, bool keep_logits = false, CudaDraftTimes* times = nullptr);
     [[nodiscard]] std::uint64_t next() const noexcept;

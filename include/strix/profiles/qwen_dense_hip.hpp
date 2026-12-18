@@ -4,6 +4,7 @@
 #include "strix/engine_profile.hpp"
 #include "strix/gguf_reader.hpp"
 #include "strix/profile/promotion_scope.hpp"
+#include "strix/qwen35/decode_attn_core.hpp"
 #include "strix/qwen35/prefill_windows.hpp"
 #include "strix/session/kv_precision.hpp"
 
@@ -337,29 +338,35 @@ struct Command {
     }
 };
 
-[[nodiscard]] inline std::string effective_config(App app, const sp::Resolution& resolution) {
+[[nodiscard]] inline std::string effective_config(App app, const sp::Resolution& resolution,
+                                                  const ::strix::session::kv_precision::Resolution* decode_kv = nullptr,
+                                                  std::string_view loop_json = {}) {
     auto json = resolution.json();
     json.pop_back();
     json += ",\"device_probe\":\"skipped for inspection\"";
     const auto* window = resolution.find(window_lever(app));
     if (window && !window->reason.empty()) json += ",\"prefill_route\":" + sp::json_string(window->reason);
+    if (decode_kv) json += ",\"decode_kv\":" + decode_kv->json();
+    if (!loop_json.empty()) {
+        json += ",\"loop\":";
+        json += loop_json;
+    }
     json += '}';
     return json;
 }
 
 // Complete resolution before loading weights or reading cached arithmetic switches.
 inline bool finish(App app, const sp::Resolution& resolution, bool inspect,
-                   const ::strix::session::kv_precision::Resolution* decode_kv = nullptr) {
+                   const ::strix::session::kv_precision::Resolution* decode_kv = nullptr,
+                   std::string_view loop_json = {}) {
     if (inspect) {
-        auto config = effective_config(app, resolution);
-        if (decode_kv != nullptr) {
-            config.pop_back();
-            config += ",\"decode_kv\":" + decode_kv->json() + "}";
-        }
+        const auto config = effective_config(app, resolution, decode_kv, loop_json);
         std::puts(config.c_str());
         return true;
     }
     sp::apply(resolution);
+    if (resolution.contract().reports_quality())
+        std::fprintf(stderr, "%s\n", resolution.contract().receipt_line().c_str());
     for (const auto& entry : resolution.entries) {
         if (entry.status == sp::Status::pending)
             std::fprintf(stderr, "profile %s: %s pending (%s); %s runs\n", resolution.word(),
@@ -372,7 +379,7 @@ inline bool finish(App app, const sp::Resolution& resolution, bool inspect,
 // read by the shared split-K decode (attn_core/split_decode.hpp). `--decode-attn split|exact` = the split-K walk over
 // the BF16 cache (FP32, order-only change) or the exact walk. Tier defaults (data below; receipts: docs/optimizations.json
 // rows "Qwen3.8 27B HIP FAST: decode windows ..." and "... TURBO: ... Int8G16 KV shadow ..."):
-//   exact   the exact walk over BF16; --decode-attn split and --kv int8 are refused.
+//   exact / quality fallback   the exact walk over BF16; --decode-attn split and --kv int8 are refused.
 //   others  the split-K walk over BF16 (off switch --decode-attn exact).
 //   fast    also the Int8G16 shadow with BF16 sink / recent tiles (kFastKv8; gate v2 PASS 2,032 rows, pooled KL 0.00004;
 //           8K -1.1 %, 32K -5.1 % ms/token vs BF16 split); off switch --kv bf16 or --decode-attn split|exact.
@@ -437,17 +444,32 @@ struct DecodeKvResolution {
     kvp::Resolution kv;  // receipt (kvp::emit_receipt)
     std::optional<unsigned> bf16_tail{};
 };
-inline DecodeKvResolution resolve_decode_kv(sp::Name tier, const KvFlags& flags) {
+inline DecodeKvResolution resolve_decode_kv(sp::Name requested, const KvFlags& flags, bool looped = false,
+                                             const sp::Lookup& env = {}) {
+    const auto tier = sp::arithmetic_base(requested);
     DecodeKvResolution r;
+    // Native tier defaults have no qualification at changed depth. Only an explicit FAST
+    // request may select the experimental per-visit split walk or its integer mirrors.
+    if (looped) {
+        const bool fast = tier == sp::Name::fast;
+        if (!fast && flags.walk == DecodeWalk::split)
+            throw kvp::RequestError("qwen35-hip: --loop --decode-attn split requires FAST");
+        if (flags.kv.value && *flags.kv.value != kKvCaps.native &&
+            (!fast || (*flags.kv.value != kvp::Precision::int8 && *flags.kv.value != kvp::Precision::int4)))
+            throw kvp::RequestError("qwen35-hip: --loop incompatible with --kv " + std::string(kvp::word(*flags.kv.value)));
+        if (decode_attn_core::resolve_entry(tier, env).admission.requested)
+            throw kvp::RequestError(std::string("qwen35-hip: --loop incompatible with ") + decode_attn_core::kEnv + "=1");
+    }
     const bool exact_walk = flags.walk == DecodeWalk::exact;
     // An explicit exact walk keeps the native KV unless --kv asks otherwise (then it is a contradiction, refused below).
-    r.kv = kvp::resolve(tier, flags.kv, kKvCaps, exact_walk ? kvp::TierDefault::fp8_if_supported : kTurboKv);
-    if (kFastKv8 && tier == sp::Name::fast && flags.walk == DecodeWalk::tier && !flags.kv.value && !flags.kv.native) {
+    r.kv = kvp::resolve(tier, flags.kv, kKvCaps, looped ? kvp::TierDefault::resolved_by_levers :
+                         exact_walk ? kvp::TierDefault::fp8_if_supported : kTurboKv);
+    if (!looped && kFastKv8 && tier == sp::Name::fast && flags.walk == DecodeWalk::tier && !flags.kv.value && !flags.kv.native) {
         r.kv.precision = kvp::Precision::int8;
         r.kv.source = kvp::Source::fast_tier;
         r.kv.form = std::string(kKvCaps.form(kvp::Precision::int8));
     }
-    if (kTurboKv4 && tier == sp::Name::turbo && flags.walk == DecodeWalk::tier && !flags.kv.value && !flags.kv.native) {
+    if (!looped && kTurboKv4 && tier == sp::Name::turbo && flags.walk == DecodeWalk::tier && !flags.kv.value && !flags.kv.native) {
         r.kv.precision = kvp::Precision::int4;
         r.kv.source = kvp::Source::tier;
         r.kv.form = std::string(kKvCaps.form(kvp::Precision::int4));
@@ -465,9 +487,11 @@ inline DecodeKvResolution resolve_decode_kv(sp::Name tier, const KvFlags& flags)
     if (flags.bf16_tail && !r.shadow())
         throw kvp::RequestError("qwen35-hip: --kv-bf16-tail requires shadow KV on the split-K decode walk");
     r.bf16_tail = flags.bf16_tail;
-    const bool tier_split = kSplitWalkDefault && tier != sp::Name::standard;
+    const bool tier_split = !looped && kSplitWalkDefault && tier != sp::Name::standard;
     r.split = r.shadow() || flags.walk == DecodeWalk::split || (flags.walk == DecodeWalk::tier && tier_split);
-    if (exact_walk && tier == sp::Name::turbo && !flags.kv.value && !flags.kv.native)
+    if (looped)
+        r.kv.note = r.split ? "experimental split-K over per-pass KV" : "loop adapter: exact decode walk over per-pass BF16 KV";
+    else if (exact_walk && tier == sp::Name::turbo && !flags.kv.value && !flags.kv.native)
         r.kv.note = "turbo int4 KV off: --decode-attn exact reads the BF16 cache";
     else if (r.split && r.kv.note.empty())
         r.kv.note = r.kv8 ? "split-K decode over the Int8G16 shadow"

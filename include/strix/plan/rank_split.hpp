@@ -26,7 +26,9 @@ using PairDevices = std::array<RankDevice, 2>;
     if (topology && topology->nodes.size() == ranks.size()) {
         for (std::size_t i = 0; i < ranks.size(); ++i) {
             const auto& node = topology->nodes[i];
-            ranks[i] = {node.memory_bytes, node.memory_gbytes_ps, node.units};
+            ranks[i] = {node.placement_bytes(), node.memory_gbytes_ps, node.units};
+            if (node.observation.free_bytes && !ranks[i].memory_bytes)
+                throw std::invalid_argument("rank split: no available device memory");
         }
     }
     return ranks;

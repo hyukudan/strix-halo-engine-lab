@@ -13,9 +13,12 @@ template <int Bits> using Norm = typename WeightDecode<Bits>::Norm;
 template <int MT> using Accum = strix::moe_core::Accum<MT>;
 using Core = strix::moe_core::GroupedCore<WeightDecode, ExpertLayout, InputTransform, Epilogue>;
 // Tail: the shared kPipeTail policy (partial blocks and tail classes on item_pipe, bitwise); off by default.
-template <bool Packed, bool Tail = false> using PipeCore = strix::moe_core::GroupedCore<WeightDecode, ExpertLayout, InputTransform, Epilogue,
-                                                                  MinimaxPrefillTraits<Packed>,
-                                                                  strix::moe_core::GroupedPrefillPolicy<false, Tail>>;
+// LdsA: the shared kLdsInput policy (MT8 PIPE A rows staged once per CTA in LDS, STRIX_MMX_PF_LDS_INPUT, bitwise).
+template <bool Packed, bool Tail = false, bool LdsA = false>
+using PipeCore = strix::moe_core::GroupedCore<WeightDecode, ExpertLayout, InputTransform, Epilogue, MinimaxPrefillTraits<Packed>,
+                                              strix::moe_core::GroupedPrefillPolicy<false, Tail, LdsA>>;
+// LDS bytes of the LdsA stage (double-buffered A rows of one MT8 K step).
+inline constexpr unsigned kLdsInputBytes = strix::moe_core::PipeInputStage<8>::kBytes;
 
 __device__ __forceinline__ float codebook_mul1(std::uint32_t state) {
     return WeightDecode<3>::codebook_value(state);
@@ -71,11 +74,22 @@ template <int Bits, int MT, int G, bool Simplify, bool Packed = false, bool Tail
 __device__ __forceinline__ void pipe_or_tail(const Item& it, unsigned bx, unsigned by, unsigned bz) {
     return PipeCore<Packed, Tail>::template pipe_or_tail<Bits, MT, G, Simplify, Tiles>(it, bx, by, bz);
 }
+// pipe_or_tail<Bits, 8, 4> with the A rows staged in `stage` (kLdsInputBytes of LDS, 16-byte aligned).
+template <int Bits, bool Simplify, bool Packed, bool Tail>
+__device__ __forceinline__ void pipe_or_tail_lds(const Item& it, unsigned bx, unsigned by, unsigned bz, unsigned char* stage) {
+    return PipeCore<Packed, Tail, true>::template pipe_or_tail<Bits, 8, 4, Simplify, 2>(it, bx, by, bz, stage);
+}
 
 // grouped_pipe_kernel<8, 4>'s loop on one full 128-row tile, K split 1, with the caller's epilogue for the accumulators.
 template <int Bits, bool Simplify, bool Packed, class Epi>
 __device__ __forceinline__ void pipe_run(const Item& it, unsigned bx, unsigned by, Epi epi) {
     PipeCore<Packed>::template item_pipe_run<Bits, 8, 4, Simplify, 2>(it, bx, by, 0, epi);
+}
+// pipe_run with the A rows staged in `stage` (kLdsInputBytes of LDS, 16-byte aligned); every stage read is ordered
+// before the epilogue (the loop ends on a barrier), so the epilogue may reuse that LDS.
+template <int Bits, bool Simplify, bool Packed, class Epi>
+__device__ __forceinline__ void pipe_run_lds(const Item& it, unsigned bx, unsigned by, Epi epi, unsigned char* stage) {
+    PipeCore<Packed, false, true>::template item_pipe_run<Bits, 8, 4, Simplify, 2>(it, bx, by, 0, epi, stage);
 }
 
 // Tail class MT (1..7) on the pipelined loop (STRIX_MMX_PREFILL_PIPE_TAIL); same partials as item_core_v3.
@@ -96,9 +110,9 @@ __device__ __forceinline__ void item_pipe_pair(const Item& it, unsigned bx, unsi
     return Core::item_pipe_pair<Bits, Simplify>(it, bx, by, bz, exchange);
 }
 
-template <int Bits, bool Simplify, bool Packed = false, bool Tail = false>
+template <int Bits, bool Simplify, bool Packed = false, bool Tail = false, bool LdsA = false>
 __device__ __forceinline__ void pipe_pair_or_tail(const Item& it, unsigned bx, unsigned by, unsigned bz, Half16* exchange) {
-    return PipeCore<Packed, Tail>::template pipe_pair_or_tail<Bits, Simplify>(it, bx, by, bz, exchange);
+    return PipeCore<Packed, Tail, LdsA>::template pipe_pair_or_tail<Bits, Simplify>(it, bx, by, bz, exchange);
 }
 
 template <int Bits, int W, bool Simplify, bool Packed = false>

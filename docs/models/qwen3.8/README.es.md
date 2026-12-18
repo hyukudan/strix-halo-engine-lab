@@ -21,7 +21,7 @@ es otra cabeza). Ficheros y revisiones: [reproducir](../../reproduce.md#models-a
 Ejecución recomendada: el comando simple selecciona los valores predeterminados de producción, 256 tokens.
 
 ```sh
-./build/strix-hip-decode-token Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf $(cat prompt.ids) --generate 256
+./build/strix-hip-decode-token Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf --prompt-ids prompt.ids --generate 256
 ```
 
 Añada `--print-effective-config` para inspeccionar antes de la inicialización de HIP. Véase [Valores predeterminados e interruptores de desactivación](../../methodology.es.md#defaults-and-off-switches) para el alcance de la línea base.
@@ -49,6 +49,21 @@ y en [docs/engine/speculative/mtp-native-cli.md](../../engine/speculative/mtp-na
 caché de prefijos están en [docs/engine/serving/serving.md](../../engine/serving/serving.md); varias peticiones en un proceso, en
 [docs/engine/scheduling/multi-request-cohort.md](../../engine/scheduling/multi-request-cohort.md) (política automática por ciclo, activada por defecto: 8 peticiones, 69.3 tok/s agregados; 62.9 tok/s antes); el muestreo, en
 [docs/engine/decode/sampled-decoding.md](../../engine/decode/sampled-decoding.md).
+
+### Arranque del servidor
+
+Prepara el bundle MTP junto al modelo y un prompt de calibración con al menos
+17 IDs del tokenizador del GGUF. Consulta la
+[preparación de IDs](../../getting-started/README.es.md#prepare-token-ids).
+La primera carga prepara el golden de calibración antes de abrir el puerto.
+
+```sh
+strix-serve --model qwen3.8-flash-next --profile fast --asset MODEL.gguf --bind 127.0.0.1 --port 8080 -- \
+  --prompt-ids calibration.ids --generate 64
+```
+
+Envía peticiones desde otra terminal cuando abra el puerto. La
+[guía de arranque](README.md#serving-quick-start) enumera los assets admitidos y el dimensionado.
 
 La [caché de estado de prefijos](../../engine/serving/prefix-state-cache.md) de Qwen restaura el estado completo de atención/GDN
 en los límites admitidos y solo lee el sufijo. Configure `--prefix-cache-host-bytes N` y,
@@ -78,27 +93,20 @@ las copias de checkpoints siguen los límites de bloque existentes.
 
 <a id="qwen-profile"></a>
 
-### `--profile default|fast|quality`
+<a id="--profile-defaultfastquality"></a>
 
-Un solo interruptor selecciona un perfil de producto para Qwen (CLI, `--http-serve` y el ejecutor MTP):
+### Perfiles de ejecución
 
-- `default`: el valor exacto predeterminado descrito arriba; no cambia nada.
-- `fast`: aplica por ahora el almacenamiento BF16 de las rutas MoE (`STRIX_QPF2K_MOE_ROUTE_BF16=1`) donde la ruta lo admite,
-  antes de su recibo de cualificación, sin `--allow-pending`. Cambia bits y modifica los logits; la cualificación está en curso.
-  El recibo indica `qualification in progress: moe_route_bf16` y marca la fila como `provisional`; una línea de
-  stderr informa del cambio de bits y del estado de la cualificación. En las demás rutas, incluidas HTTP y MTP,
-  la fila queda `pending` con el motivo del rechazo, mantiene el almacenamiento FP32 y no se exporta ni se marca como aplicada.
-  El presupuesto de selección de atención (1536) y la recurrencia por fragmentos FP16 (`STRIX_QPF2K_GDN_FP16_CHUNK=1`)
-  también son filas provisionales y se aplican igual; la cabeza de salida FP16 sigue pendiente y mantiene su ruta
-  interna, con un aviso.
-- `quality`: no hay paquete de calidad para este modelo, así que ejecuta `default` y lo indica en el recibo.
+El decodificador HIP nativo, HTTP y el ejecutor MTP eligen FAST si se omite el
+perfil. Usa `--profile exact` para la referencia bit a bit. El binario nativo
+acepta también `--profile default` como alias. FAST y TURBO aplican las opciones
+que admite la ruta. Consulta los [perfiles del modelo](README.md#tier-defaults) y
+los [controles de perfil](../../toggles.es.md#perfiles-y-admisión-automática).
 
-`--allow-pending` (o `STRIX_QWEN_PROFILE_ALLOW_PENDING=1`) ejecuta las opciones realmente pendientes cuyo código está
-en el build, solo para benchmarks, y las marca como `unqualified: <rows>`. Las tres filas pendientes no tienen todavía
-una implementación ejecutable, así que este indicador no cambia la resolución de fast. En YaRN, una fila rechazada
-por la admisión rotatoria queda pendiente con su motivo y no se marca como aplicada. Una variable de entorno u opción
-de CLI explícita siempre tiene prioridad sobre el perfil, incluido el apagado explícito. `--print-effective-config`
-muestra el perfil seleccionado y el estado de cada opción.
+`--print-effective-config` muestra el perfil, las opciones efectivas y los
+motivos de rechazo. `--allow-pending` solicita opciones de diagnóstico ejecutables,
+sujetas a la admisión de la ruta. El binario nativo avisa de que este modelo
+no tiene opciones para `--profile quality`.
 
 <a id="qwen-long-context"></a>
 

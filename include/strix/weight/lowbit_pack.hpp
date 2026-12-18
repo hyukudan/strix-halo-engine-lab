@@ -103,6 +103,7 @@ public:
     static Status open_host(const std::string& path, const Digest256& checkpoint, LowbitPack& out);
     // Standalone inspection, or when the caller has a separately trusted pack identity.
     static Status inspect(const std::string& path, LowbitPack& out);
+    [[nodiscard]] const std::shared_ptr<const Source>& source() const noexcept { return file_; }
     [[nodiscard]] PackVersion version() const { return version_; }
     [[nodiscard]] const LowbitPackEntry* entry(std::string_view tensor) const;
     // Index-only role selection. Map only bindings selected by the active profile.

@@ -53,6 +53,8 @@ struct ModelBytes {
     std::uint32_t layers = 0, experts = 0, top_k = 0;
     std::vector<std::uint64_t> expert_bytes;  // per layer, one expert (gate+up+down)
     std::uint64_t host_tables = 0;            // host-only tables in every mode (e.g. PLE)
+    // Binding limit on usable slots, excluding the zero slot. Full residency has no slot remap.
+    std::uint32_t max_tiered_slots = UINT32_MAX;
 };
 struct CardBytes {
     std::uint64_t total = 0, free = 0;
@@ -127,7 +129,8 @@ struct Move {
 
 struct Receipt {
     std::uint64_t active_bytes = 0, hit_bytes = 0, promoted_bytes = 0, promotions = 0, evictions = 0, steps = 0;
-    double cpu_ms = 0, upload_ms = 0, exchange_ms = 0;  // filled by the adapter
+    double cpu_ms = 0, upload_ms = 0;  // filled by the adapter
+    std::optional<double> exchange_ms;  // absent when the adapter does not time the exchange
     std::uint64_t resident_bytes = 0;
     std::uint32_t context_filled = 0;  // filled by the adapter
     std::optional<std::uint64_t> promotion_budget_bytes;

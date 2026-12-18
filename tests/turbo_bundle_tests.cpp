@@ -115,10 +115,32 @@ void families() {
     require(find(r, "engram_f16wmma") != nullptr && find(r, "engram_f16wmma")->status == p::Status::builtin, "ds41 default unchanged");
 
     const p::Engine mm{"minimax-pair", "", strix::minimax::defaults::profile_table, false, "minimax-turbo-v1", {}, {},
-                       strix::minimax::defaults::ladder_rows};  // the production engine (its incumbent grants)
+                       strix::minimax::defaults::ladder};  // the production engine (grants and the decode-wire startup row)
     generic(mm, p::Name::turbo, none, r);
-    require(strix::minimax::defaults::profile_table.size() == 12,
-            "minimax retains the IU4 rows, the FAST router rows, the TP2 exchange row, the dense tail opt-in and the SP4 decode opt-in");
+    require(strix::minimax::defaults::profile_table.size() == 14,
+            "minimax retains the IU4 rows, the FAST router rows, the TP2 exchange row, the dense tail opt-in, the SP4 decode "
+            "opt-in, the rotated W4A4 opt-in and the decode wire row");
+    // The decode wire defaults on under FAST and TURBO on its measured startup scope (HIP, gfx1151) only; EXACT,
+    // QUALITY and every other scope keep the FP32 join.
+    for (auto tier : {p::Name::standard, p::Name::fast, p::Name::quality, p::Name::turbo}) {
+        const bool lossy = tier == p::Name::fast || tier == p::Name::turbo;
+        const auto at = [&](std::string backend, std::string device) {
+            p::Inputs in;
+            in.profile = tier;
+            in.env = [](const char*) -> const char* { return nullptr; };
+            in.backend = std::move(backend);
+            in.startup_device = std::move(device);
+            return p::resolve(mm, in);
+        };
+        const auto pair = at("hip", "gfx1151");
+        require(pair.find("decode_wire_bf16")->value == (lossy ? "1" : "0") &&
+                    pair.find("decode_wire_bf16")->status == (lossy ? p::Status::set : p::Status::builtin),
+                "MiniMax FAST and TURBO select the qualified BF16 decode wire on the gfx1151 pair; EXACT keeps FP32");
+        require(at("hip", "gfx1150").find("decode_wire_bf16")->value == "0" &&
+                    at("hip", "").find("decode_wire_bf16")->value == "0" &&
+                    at("cuda", "gfx1151").find("decode_wire_bf16")->value == "0",
+                "the BF16 decode wire declines outside its startup scope");
+    }
     require(find(r, "router_wmma")->value == "1" && p::applied(find(r, "router_wmma")->status),
             "minimax turbo runs the fast router member (TURBO nests FAST)");
     for (const char* lever : {"idx_wmma", "idx_wmma_layers", "router_wmma_layers", "pf_dense_tail_fixed"}) {
@@ -210,10 +232,42 @@ void families() {
                 find(pending, "msa_flash_layers")->value != "0-59",
             "allow-pending cannot bypass the missing MiniMax 0-59 adapter");
 
-    generic(strix::glm::rank_defaults::product_profile_engine, p::Name::turbo, none, r);
+    const auto& glm = strix::glm::rank_defaults::product_profile_engine;
+    for (auto tier : {p::Name::standard, p::Name::fast, p::Name::quality, p::Name::turbo}) {
+        generic(glm, tier, none, r);
+        require(find(r, "kda_state16") == nullptr, "the never-executed KDA state16 row is retired");
+        require(find(r, "pf_wire_bf16")->value == "0",
+                "BF16 prefill wire stays OFF where no startup scope is named (and in EXACT always)");
+    }
+    const std::map<std::string, std::string> wire{{"STRIX_GLM_PF_WIRE_BF16", "1"}};
+    generic(glm, p::Name::fast, wire, r);
+    require(find(r, "pf_wire_bf16")->value == "1", "FAST admits the explicit BF16 wire");
+    require(p::explicit_admission(*find(r, "pf_wire_bf16")->lever, p::Name::standard, "1", false) ==
+                p::ExplicitAdmission::exact_refused, "EXACT refuses the bit-changing BF16 wire");
+    // FAST and TURBO default on the measured startup scope (HIP, gfx1151); EXACT and every other scope keep FP32.
+    for (auto tier : {p::Name::standard, p::Name::fast, p::Name::quality, p::Name::turbo}) {
+        const bool lossy = tier == p::Name::fast || tier == p::Name::turbo;
+        const auto at = [&](std::string backend, std::string device) {
+            p::Inputs in;
+            in.profile = tier;
+            in.env = [](const char*) -> const char* { return nullptr; };
+            in.backend = std::move(backend);
+            in.startup_device = std::move(device);
+            return p::resolve(glm, in);
+        };
+        const auto pair = at("hip", "gfx1151");
+        require(pair.find("pf_wire_bf16")->value == (lossy ? "1" : "0") &&
+                    pair.find("pf_wire_bf16")->status == (lossy ? p::Status::set : p::Status::builtin),
+                "GLM FAST and TURBO select the qualified BF16 wire on the gfx1151 pair; EXACT keeps FP32");
+        require(at("hip", "gfx1150").find("pf_wire_bf16")->value == "0" &&
+                    at("hip", "").find("pf_wire_bf16")->value == "0" &&
+                    at("cuda", "gfx1151").find("pf_wire_bf16")->value == "0",
+                "the BF16 wire declines outside its startup scope");
+    }
+    generic(glm, p::Name::turbo, none, r);
     require(find(r, "pf_wmma")->value == "0", "GLM with no known workload keeps the FAST prefill route");
-    require(find(r, "kda_state16")->status == p::Status::pending && find(r, "router_wmma")->status == p::Status::pending &&
-                find(r, "idxproj_wmma")->status == p::Status::pending, "GLM router/indexer and KDA16 pending");
+    require(find(r, "router_wmma")->status == p::Status::pending &&
+                find(r, "idxproj_wmma")->status == p::Status::pending, "GLM router/indexer pending");
 }
 }  // namespace
 

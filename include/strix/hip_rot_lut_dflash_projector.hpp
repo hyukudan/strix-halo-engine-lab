@@ -29,6 +29,7 @@
 #include "strix/weight/pack_source.hpp"
 #include "strix/weight/rot_lut_pack.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -90,9 +91,11 @@ public:
             throw std::invalid_argument("--dflash-rot-lut: " + std::string(refusal));
         std::shared_ptr<const weight::LowbitPack> pack;
         require(weight::rot_lut::open_pack(pack_path.string(), checkpoint, pack, summary_));
+        std::uint32_t widest = 0U;
         for (const auto& entry : pack->entries()) {
             weight::rot_lut::PackMatrix matrix;
             require(weight::rot_lut::bind_matrix(*pack, entry.tensor, matrix));
+            widest = std::max(widest, matrix.columns);
             auto& slot = admit(config, entry.tensor, matrix.rows, matrix.columns);
             if (slot) throw std::invalid_argument("--dflash-rot-lut: " + entry.tensor + " is coded twice");
             slot = std::make_unique<hip_rot_lut::DeviceMatrix>(hip_rot_lut::DeviceMatrix::upload(matrix));
@@ -107,6 +110,10 @@ public:
                                             " is coded in part (a layer is replaced whole)");
         }
         if (replaced_.empty()) throw std::invalid_argument("--dflash-rot-lut: the pack has no entry");
+        // The A8 pack of the widest short-row call, so no short-row call allocates or waits: a drafter pass recorded
+        // into a graph (the padded context tail and the layer rows stay at or under kRotLutIntegerRows) records none.
+        codes_.allocate(hip_rot_lut::a8_code_words(kRotLutIntegerRows, widest) * sizeof(std::uint32_t));
+        scales_.allocate(hip_rot_lut::a8_scales(kRotLutIntegerRows, widest) * sizeof(float));
         std::fprintf(stderr, "strix-dflash-rot-lut/v1 tag=%s matrices=%zu device_bytes=%llu integer_rows_max=%u "
                      "wide_schedule=tile_f16\n", summary_.tag.c_str(), replaced_.size(),
                      static_cast<unsigned long long>(device_bytes_), kRotLutIntegerRows);
@@ -151,6 +158,12 @@ private:
         Words& operator=(const Words&) = delete;
         ~Words() {
             if (data_) (void)hipFree(data_);
+        }
+        // At construction (nothing queued reads the pack yet): no stream wait.
+        void allocate(std::size_t bytes) {
+            if (data_ || bytes == 0U) throw std::logic_error("--dflash-rot-lut: the input pack is already allocated");
+            check(hipMalloc(&data_, bytes), "allocate a rot-lut input pack");
+            bytes_ = bytes;
         }
         [[nodiscard]] void* reserve(std::size_t bytes, hipStream_t stream) {
             if (bytes <= bytes_) return data_;

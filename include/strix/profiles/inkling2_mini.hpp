@@ -786,12 +786,15 @@ inline constexpr profile::switch_set::Set kMiniServePresetCudaTurbo{"STRIX_SERVE
     const bool on = profile::switch_set::requested(env, kMiniServePreset);
     if (on && requested_tier != profile::Name::fast && requested_tier != profile::Name::turbo)
         throw std::invalid_argument("STRIX_SERVE_PRESET=wide requires --profile fast (or turbo)");
+    const char* raw_preset = profile::environment(given, kMiniServePreset.env);
+    const bool preset_unset = raw_preset == nullptr || *raw_preset == '\0';
+    const bool turbo_pipeline = requested_tier == profile::Name::turbo && backend == "cuda" && (on || preset_unset);
     env = profile::switch_set::bind(std::move(env), kMiniServePreset, mini_serve_preset_member_present, receipt,
                                     backend);
     if (on && requested_tier == profile::Name::turbo)
         env = profile::switch_set::bind(std::move(env), kMiniServePresetTurbo, mini_serve_preset_member_present,
                                         receipt, backend);
-    if (on && requested_tier == profile::Name::turbo && backend == "cuda")
+    if (turbo_pipeline)
         env = profile::switch_set::bind(std::move(env), kMiniServeTurboPipeline, mini_serve_preset_member_present,
                                         receipt, backend);
     if (on && requested_tier == profile::Name::turbo && backend == "hip")
@@ -802,7 +805,7 @@ inline constexpr profile::switch_set::Set kMiniServePresetCudaTurbo{"STRIX_SERVE
                                             kMiniServePresetCudaTurbo : kMiniServePresetCuda,
                                         mini_serve_preset_member_present, receipt, backend);
     // Serve-core members are read from the process environment: export the bound ones (an explicit value stays).
-    if (on)
+    if (on || turbo_pipeline)
         (void)serve::export_serve_switches([&env](const char* key) { return profile::environment(env, key); },
                                            [&given](const char* key) { return profile::environment(given, key) != nullptr; });
     return on;

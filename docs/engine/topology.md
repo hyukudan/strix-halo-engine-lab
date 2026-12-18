@@ -62,9 +62,27 @@ argument vector so any binary accepts them, like `--devices`.
 
 ## Discovery
 
-`observe(topology, rank, ObservedNode)` takes what a node measured (arch, usable memory, units), from the local probe
-or a peer's handshake. It fills facts the file left unknown and refuses a declared arch that differs or a declared
-memory above what the node reports.
+`observe(topology, rank, ObservedNode)` validates the vendor, architecture and memory counters
+before changing the rank. A profile can describe more installed UMA than the runtime exposes.
+An explicit `memory_gib` above the visible total is refused.
+
+For each observed rank, placement uses `max(0, limit - (visible - free))`, where the limit is
+the smaller of the visible total and any applicable cap. A zero result means the rank is full.
+The memory budget includes `available_device_bytes` only when the rank reports free memory.
+Without that reading the plan has only a capacity ceiling. `deploy::bind_topology` applies
+the same calculation to a copy of the rank-ordered inventory. Inspection and peer exchange
+keep the existing wire format. Deployment reserves its workload margin after this step.
+
+## Parallel links
+
+The host planners model distinct ports between the same two ranks as one striped hop.
+They sum payload rates, use the longest round trip and retain the largest rate uncertainty.
+An unknown rate or round trip leaves that cost unknown. Partition search takes the slowest
+aggregate hop and accounts for ports shared with other hops. Deployment charges each active
+port for the duration of a striped transfer and lists every participating edge.
+
+The aggregate rate is a prediction. A transport still needs its own support for striping
+and a concurrent measurement before claiming that rate on a running pair.
 
 ## Printing and consumers
 
@@ -133,19 +151,20 @@ N-rank predictions and two-rank compatibility (`strix-pair-partition-tests`).
   layer-owned pipeline (stages keep their layers' state for decode) only accepts plans whose stages fit, so a smaller
   node gets fewer layers instead of a failed start. Bound by the Qwen dense pair route (any number of ranks).
 - Stage balance over N ranks (`include/strix/pair/balance.hpp` `balance_chain`, one cost vector per rank); the
-  two-rank `balance_split` is its N = 2 form with the same cut bit for bit. The Qwen MoE pair cut (measured cost
-  file) scales each rank's costs by the declared speed (`stage_cost_scale`); equal or undeclared nodes scale by 1.0.
+  two-rank `balance_split` is its N = 2 form with the same cut bit for bit. With measured layer costs, the Qwen
+  MoE pair planner applies the declared rank speeds (`stage_cost_scale`) to both pinned and automatic cuts.
+  It prices the single-device alternative with both stages on rank 0. Equal or undeclared nodes scale by 1.0.
 - Host collectives over N ranks (`include/strix/dist/mesh.hpp`: ordered all-gather / all-reduce over pairwise
   exchanges) and the deploy facts exchange over N (`exchange_facts`; `exchange_pair_facts` is its N = 2 form, same
   wire record).
 
 ## Device profiles and rank splits
 
-`strix-halo-128` describes 128 GB installed and records an observed GPU-visible memory
-budget and measured streaming read bandwidth. `gorgon-halo-192` supplies a specified
-192 GiB total-memory budget. Override `memory_gib` per rank when the usable budget
-differs. Supply measured bandwidth to plan an asymmetric bandwidth cut. The Gorgon
-profile's bandwidth and runtime architecture ID are unconfirmed.
+`strix-halo-128` describes 128 GiB installed and records an observed GPU-visible memory
+budget and measured streaming read bandwidth. `gorgon-halo-192` supplies an installed
+capacity of 192 GiB for planning. Use `memory_gib` to cap a rank independently. Supply measured
+bandwidth to plan an asymmetric bandwidth cut. The Gorgon profile's bandwidth and runtime
+architecture ID are unconfirmed.
 [Device profile data](../../data/devices/profiles.toml).
 
 The shared rank splitter first checks legal contiguous cuts against each rank's

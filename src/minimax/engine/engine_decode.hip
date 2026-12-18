@@ -1,8 +1,43 @@
 #include "engine_impl.hpp"
+#include "xport/pair_exchange_adapter_hip.hpp"
 #include "strix/pair/tp_binding.hpp"
 #include "strix/serve/cohort_passes.hpp"
 
 namespace strix::minimax::engine {
+
+void Engine::Impl::DecodeJoinDelete::operator()(strix::xport::hip::PackedPairJoin* join) const noexcept { delete join; }
+
+// f32 binds nothing: the incumbent module path runs and no counter is allocated.
+void Engine::Impl::bind_decode_join(strix::xport::ExchangeFormat format) {
+    decode_fmt = format;
+    decode_join.reset(format == strix::xport::ExchangeFormat::f32 ? nullptr
+                                                                   : new strix::xport::hip::PackedPairJoin("minimax decode", format));
+}
+
+// The verdict of the decode join's invalid counter (shared PackedPairJoin::settle, host-coherent: no readback). Call
+// once the step's exchanges are complete. `agree`: the step has no head (a grouped TP stage that returns its seam), so
+// no argmax of non-finite logits would stop the peer; both ranks then exchange their verdicts and discard together. A
+// head step needs no round trip: a finite value the format cannot carry travels as an infinity, both ranks sum the same
+// operands and both stop at the shared argmax ("non-finite logits") before this backstop.
+void Engine::Impl::settle_decode_join(bool agree) {
+    if (!decode_join) return;
+    if (!agree) {
+        decode_join->settle(calls);
+        return;
+    }
+    std::string failure;
+    try {
+        decode_join->settle(calls);
+    } catch (const std::runtime_error& e) {
+        failure = e.what();
+    }
+    const std::byte local{static_cast<unsigned char>(!failure.empty())};
+    std::byte peer{};
+    const dist::Tag tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x44424631U, controls++};
+    comm.exchange_host({&local, 1U}, {&peer, 1U}, tag);
+    if (!failure.empty()) throw std::runtime_error(failure);
+    if (peer != std::byte{}) throw std::runtime_error("minimax decode exchange bf16: the peer discarded the step");
+}
 
 // Every post-exchange launch of the engine (STRIX_MM_XB_POSTILP selects the loads-first form, same bits).
 // full_rows: the rows of the whole message when `view` is one consumer slab of it (the router form is chosen by the
@@ -17,7 +52,7 @@ void Engine::Impl::enqueue_post(moe::hip::PostExchangeView view, hipStream_t str
         moe::hip::enqueue_post_exchange(view, stream);
         const std::uint16_t* w16 = router_f16(router_w);
         // Tiled scores only on the measured piece sizes (1024..4096 rows); other piece sizes keep the 8-row form.
-        if (w16 != nullptr && router_scratch != nullptr && router_flags != nullptr) {  // FAST mm-pf-router-wmma-v1 layer
+        if (!gemv && w16 != nullptr && router_scratch != nullptr && router_flags != nullptr) {  // FAST mm-pf-router-wmma-v1 layer
             moe::hip::enqueue_router_wmma(view.rows, view.y, router_w, w16, view.bias, view.ids, view.weights, router_scratch,
                                           router_flags.get(), stream);
             strix::route::launched(strix::route::Product::router, strix::route::Family::f16_wmma, view.rows);
@@ -94,6 +129,31 @@ void Engine::Impl::exchange_post(std::size_t n, std::uint32_t layer, std::uint32
         post_view(n, x, norm_w, router_w, bias);
         pf_route.release(pf_post_ticket);
         if (tl) tl->mark(which == 0 ? "attn-post" : "ffn-post", false);
+        lap(prof.post);
+        return;
+    }
+    if (gemv && decode_join) {  // the decode join in the wire format (shared pair adapter); prefill returned above
+        if (!use_xfer()) throw std::invalid_argument("decode BF16 requires active decode exchanger");
+        // The pack kernel reads the FP32 partial and publishes the message (no in-place producer: xb_inplace_now() is
+        // off on a packed wire). Both operands are the wire images, our own one the packed TX slot, in rank order.
+        // Kept from the default exchange-boundary set (same bits): XB_WARM, XB_WAIT (in-kernel RX wait) and POSTILP.
+        const mx::Tag tag{which == 0 ? mx::Kind::attn_sum : mx::Kind::ffn_sum, layer, calls};
+        const auto plan = decode_join->plan(*xf, n, kHidden);
+        const auto warm_pt = xf->producer_target();  // this message's TX flag and sequence (STRIX_MM_XB_WARM gate)
+        decode_join->send(*xf, plan, local, tag, xb_fold);
+        if (xb_warm_mb != 0) xb_warm(layer, which, warm_pt.flag, warm_pt.sequence);
+        const auto o = decode_join->receive(*xf, plan, xb_wait);
+        if (xb_wait) ++xb_count[0];
+        lap(prof.exchange);
+        wts4_d = reinterpret_cast<float*>(route_d + n * kTopE);
+        moe::hip::PostExchangeView pv{static_cast<std::uint32_t>(n), h, static_cast<const float*>(o.rank0),
+                                      static_cast<const float*>(o.rank1), norm_w, hn, router_w, bias, ids_d, wts4_d};
+        pv.rx_flag = o.view.flag;  // nullptr when the stream waited (XB_WAIT off)
+        pv.rx_seq = o.view.sequence;
+        pv.half_parts = o.format == strix::xport::ExchangeFormat::bf16;  // f32: a folded sum or an f32 fallback plan
+        pv.bf16_parts = pv.half_parts;
+        xb_prepped = false;
+        enqueue_post(pv, nullptr);
         lap(prof.post);
         return;
     }
@@ -205,6 +265,11 @@ void Engine::Impl::layers_range(std::size_t n, std::span<const Row> rows, std::u
     xb_prepped = false;
     const bool i4_on = !gemv && model_fast_i4 && task.i4.on && mmoe::prefill_iu4();
     const bool wide_decode = gemv && !decode_tiles.empty();
+    // Wide decode (C16/C64, n > 8): run the router once in exchange_post and dispatch FFN (grouped MoE on pf_ws
+    // and dense prefix layers 0..2) once across all n rows instead of re-reading expert weights per 8-row tile.
+    const bool wide_batched_ffn = wide_decode && moe_opt && pf_ws != nullptr &&
+                                  !strix::moe_core::route_tap_active() &&
+                                  mmoe::prefill_moe_device_plan(static_cast<std::uint32_t>(n));
     const auto run_tiles = [&](float* output, const auto& stage) {
         float* const base = hn;
         struct Restore { float*& dst; float* base; ~Restore() { dst = base; } } restore{hn, base};
@@ -230,7 +295,7 @@ void Engine::Impl::layers_range(std::size_t n, std::span<const Row> rows, std::u
             run_tiles(out, [&](auto count, auto tile, auto* dst) { stage_attn(L, count, tile, slot, pos0, dst); });
         else
             stage_attn(L, n, rows, slot, pos0, out);
-        const bool own_router = moe_opt && gemv;  // enqueue_moe routes itself (same route_row bits)
+        const bool own_router = moe_opt && gemv && !wide_batched_ffn;  // enqueue_moe routes itself (same route_row bits)
         exchange_post(n, L, 0, out, y.w_post, own_router ? nullptr : y.wr, y.wb);
         // FAST gate v2 route tap (shared STRIX_MOE_ROUTES_OUT / _IN / _ROUTE_NULL / _ROUTE_STATS; inactive: no copy)
         if (y.moe && !own_router) strix::moe_core::route_tap(L, static_cast<std::uint32_t>(n), kTopE, kExperts, ids_d, wts4_d, nullptr);
@@ -242,7 +307,7 @@ void Engine::Impl::layers_range(std::size_t n, std::span<const Row> rows, std::u
         const auto* i4 = i4_on && i4_jit_layer(L) ? jit_acquire(L, L1) : nullptr;
         const strix::route::LayerScope route_layer(gemv || L < kFirstMoe ? ~0U : L, route_i4_reason(L, i4 != nullptr));
         if (i4 == nullptr && pf_stats && y.moe) jit_moe_begin(L);  // EXL3 timing does not depend on the row gate
-        if (wide_decode)
+        if (wide_decode && !wide_batched_ffn)
             run_tiles(out, [&](auto count, auto, auto* dst) { stage_ffn(L, count, dst); });
         else
             stage_ffn(L, n, out, i4);
@@ -266,7 +331,7 @@ bool Engine::Impl::stage_attn(unsigned L, std::size_t n, std::span<const Row> ro
         const Layer& y = layers[L];
         const auto index_route = route::index_projection_route({index_attn, index_tiled, index_decode}, n);
         route::require_index_layouts(index_layouts_loaded, route::index_layout_bit(index_route));
-        const bool lin_opt = gemv && linears_opt;  // decode linears on enqueue_linears (strix_gemv bits)
+        const bool lin_opt = gemv && linears_opt && n <= kMaxStepRows;  // decode linears on enqueue_linears (strix_gemv bits)
         const bool conc = index_route == route::IndexLayout::packed && (gemv ? index_conc && !f32 : pf_idx_conc != 0);
         // A fused decode step whose rows all select every block (shared short-context rule) takes the dense attend
         // launch, which reads ik only: the packed decode projection then skips the iq outputs (same ik bits).
@@ -579,7 +644,7 @@ void Engine::Impl::stage_ffn_impl(unsigned L, std::size_t n, float* out, const m
     {
         const bool f32 = fp32_prefill && !gemv;  // FP32 prefill identity
         const Layer& y = layers[L];
-        const bool lin_opt = gemv && linears_opt;
+        const bool lin_opt = gemv && linears_opt && n <= kMaxStepRows;
         // W4A8 layers run the unfused IU4 path (two A4 planes per GEMM); every other layer keeps the prompt's chain.
         const unsigned a8 = prefill_i4 != nullptr && i4_a8_layers.test(L) ? i4_a8 : 0U;
         const bool i4_chain = pf_i4_chain && a8 == 0U;
@@ -602,15 +667,16 @@ void Engine::Impl::stage_ffn_impl(unsigned L, std::size_t n, float* out, const m
                 }
             } else if (const mmoe::PrefillDenseJob gu[2] = {{y.rdense.gate, big1}, {y.rdense.up, big2}},
                        dn[1] = {{y.rdense.down, out}};
-                       !gemv && dense_mlp(n, gu, dn)) {  // STRIX_MM_PF_DENSE_MLP
+                       (!gemv && dense_mlp(n, gu, dn)) ||
+                       (gemv && n > kMaxStepRows && pf_ws != nullptr && dense_available(n, gu) && dense_available(n, dn))) {  // STRIX_MM_PF_DENSE_MLP / wide decode
                 mmoe::enqueue_prefill_dense(gu, 2, hn, static_cast<unsigned>(n), pf_ws, pf_ws_bytes, nullptr);
                 STRIX_HIP_LAUNCH_GGL(Rdna3Layout, swiglu_kernel, dim3(grid(n * kDenseLocal)), dim3(256), 0, nullptr, big1, big2, big1, n * kDenseLocal);
                 mmoe::enqueue_prefill_dense(dn, 1, big1, static_cast<unsigned>(n), pf_ws, pf_ws_bytes, nullptr);
-                if (pf_dense_mlp && n == kDenseORows) ++pf_dense_mlp_calls;
+                if (!gemv && pf_dense_mlp && n == kDenseORows) ++pf_dense_mlp_calls;
             } else {
                 run_mlp(y.dense, hn, n, kDenseLocal, out);
             }
-        } else if (moe_opt && gemv) {  // decode: router + experts + shared + combine, 4 launches, no host sync
+        } else if (moe_opt && gemv && n <= kMaxStepRows) {  // decode <= 8 rows: router + experts + shared + combine, 4 launches, no host sync
             mmoe::MoeView mv;
             mv.rows = static_cast<std::uint32_t>(n);
             mv.y = hn;
@@ -656,26 +722,29 @@ void Engine::Impl::stage_ffn_impl(unsigned L, std::size_t n, float* out, const m
             f32_jobs_used = 0;
             lap(prof.route_host);
             f32_moe(y, n, out);
-        } else if (w4a4 && moe_opt && !f32 && prefill_i4 == nullptr && fakeq_a4 == mmoe::PrefillFakeq::off && n > 8 && w4a4_layer(L)) {
+        } else if (w4a4.runs(L, n) && moe_opt && !gemv && !f32 && prefill_i4 == nullptr &&
+                   fakeq_a4 == mmoe::PrefillFakeq::environment) {
             // STRIX_MOE_EXPERT_GEMM=w4a4: routed + shared experts on the rotated W4A4 body, the model's combine order (ascending id,
             // fma, + shared). The incumbent prefill call cannot run the shared expert alone (its planner always plans the four
             // routed pairs of a row), so the shared expert is a one-expert bank of the same body, as in the FAST_I4 chain.
-            namespace er = strix::moe_core::exl3_rot;
+            // Steps are built at load (setup_w4a4); the codes are encoded once per layer and reused by the next chunk of a
+            // layer-major group (exl3_rot::CodesResidency, same bytes). The timeline records the encode and the pass as
+            // their own spans (before, their GPU time fell between recorded intervals and read as gpu-idle).
             auto& st = w4a4_state;
             if (!st.pass.ready()) hip_ok(st.pass.create(opt.max_rows, kExpertLocal), "w4a4 buffers");
-            const auto w4a4_layer_of = [&](std::map<unsigned, er::Layer>& cached, const mmoe::ExpertSlices* slices, unsigned experts_n) -> const er::Layer& {
-                auto it = cached.find(L);
-                if (it == cached.end()) {
-                    er::Layer l;
-                    hip_ok(er::build_layer(l, slices, experts_n, kHidden, kExpertLocal, w4a4_weight_rule(), nullptr), "w4a4 layer steps");
-                    it = cached.emplace(L, l).first;
-                }
-                return it->second;
-            };
-            hip_ok(st.pass.run(w4a4_layer_of(st.routed, y.experts_raw.data(), kExperts), w4a4_layer_of(st.shared, &y.shared_raw, 1U), route_d,
-                               static_cast<unsigned>(n), strix::moe_core::routed_iu4a4::F32Rows{hn, kHidden}, W4a4Swiglu{}, nullptr, 0U, out,
-                               nullptr),
+            const auto& routed_l = w4a4_layer(st.routed, L, y.experts_raw.data(), kExperts);
+            const auto& shared_l = w4a4_layer(st.shared, L, &y.shared_raw, 1U);
+            if (tl) tl->mark("moe-w4a4-encode", true);
+            bool encoded = false;
+            hip_ok(st.pass.encode(routed_l, shared_l, nullptr, &encoded), "w4a4 layer codes");
+            if (tl) tl->mark("moe-w4a4-encode", false);
+            ++(encoded ? w4a4_encodes : w4a4_reuses);
+            if (tl) tl->mark("moe", true);
+            hip_ok(st.pass.run(routed_l, shared_l, route_d, static_cast<unsigned>(n), strix::moe_core::routed_iu4a4::F32Rows{hn, kHidden},
+                               W4a4Swiglu{}, nullptr, 0U, out, nullptr),
                    "w4a4 routed pass");
+            if (tl) tl->mark("moe", false);
+            strix::route::launched(strix::route::Product::moe, strix::route::Family::iu4, n);
         } else if (moe_opt && !pf_table_stats && (prefill_i4 == nullptr || (i4_scope == fast_i4::Scope::all && i4_chain)) && mmoe::prefill_moe_device_plan(static_cast<std::uint32_t>(n))) {
             // prefill, device plan (default): routes stay on the device, the shared moe_core planner builds the
             // tables on the stream; no host sync per MoE layer. Same bits as the host plan below
@@ -805,6 +874,12 @@ void Engine::Impl::sp4_one(const strix::weight::ResidentMatrixView& m, unsigned 
 void Engine::Impl::enqueue_head_tiles(const float* rows_in, std::size_t n, float* out,
                                       std::size_t tile_rows, hipStream_t stream,
                                       ::strix::weight::hybrid_rot_lut::Pass pass) {
+    // Wide decode (C16/C64, n > 8): execute the LM head once across all n rows instead of re-reading weights per 8-row tile.
+    if (!sp4_head_on && n > kMaxStepRows && tile_rows >= n) {
+        if (hybrid_head_rows(rows_in, n, out, pass, stream)) return;
+        lib.mm(head, rows_in, out, n, false, stream);
+        return;
+    }
     strix::serve::for_each_row_tile(static_cast<unsigned>(n), static_cast<unsigned>(tile_rows),
                                     [&](unsigned first, unsigned count) {
         const auto* x = rows_in + std::size_t{first} * kHidden;
@@ -815,9 +890,10 @@ void Engine::Impl::enqueue_head_tiles(const float* rows_in, std::size_t n, float
     });
 }
 
-void Engine::Impl::head_decode(const float* rows_in, std::size_t n) {
+void Engine::Impl::head_decode(const float* rows_in, std::size_t n, ::strix::weight::hybrid_rot_lut::Pass pass) {
     const auto enqueue = [&](hipStream_t stream) {
-        enqueue_head_tiles(rows_in, n, logits, kMaxStepRows, stream);
+        const std::size_t tile = (!sp4_head_on && n > kMaxStepRows) ? n : kMaxStepRows;
+        enqueue_head_tiles(rows_in, n, logits, tile, stream, pass);
     };
     // One graph per head call of at most one step of rows; a wider call runs its slices eagerly.
     if (gemv && !profiling && !tracing() && !mom_on && n <= kMaxStepRows && ::strix::serve::forward_graphs_enabled()) {
@@ -826,7 +902,7 @@ void Engine::Impl::head_decode(const float* rows_in, std::size_t n) {
             catch (const std::runtime_error&) { (void)hipGetLastError(); }
         }
         if (head_capture_stream) {
-            const HeadBinding key{rows_in, lib.workspace_generation(), n, sp4_head_on};
+            const HeadBinding key{rows_in, lib.workspace_generation(), n, sp4_head_on, pass};
             const auto recording = head_capture_stream->get();
             if (head_graphs.try_launch_on(key, recording, nullptr, [&] { enqueue(recording); })) return;
         }
@@ -841,7 +917,7 @@ void Engine::Impl::head_decode(const float* rows_in, std::size_t n) {
 std::vector<std::uint32_t> Engine::Impl::head_argmax(const float* rows_in, std::size_t n) {
     namespace ha = strix::head_argmax;
     mark();
-    head_decode(rows_in, n);
+    head_decode(rows_in, n, ::strix::weight::hybrid_rot_lut::Pass::decode);
     std::vector<float> lg(n * vn);
     hip_ok(hipMemcpy(lg.data(), logits, lg.size() * 4, hipMemcpyDeviceToHost), "logits");
     std::vector<ha::PairWord> mine(n), theirs(n);
@@ -871,7 +947,7 @@ std::vector<std::uint32_t> Engine::Impl::head_pick_rows(const float* rows_in, st
     if (xf == nullptr || !xfer_on) return head_argmax(rows_in, n);
     if (comm.device_exchange()) comm.release_transport(nullptr);
     mark();
-    head_decode(rows_in, n);
+    head_decode(rows_in, n, ::strix::weight::hybrid_rot_lut::Pass::decode);
     mx::argmax_exchange(*xf, logits, static_cast<unsigned>(n), static_cast<unsigned>(vn), static_cast<unsigned>(vn),
                         opt.rank == 0 ? 0U : static_cast<std::uint32_t>(kVocabPad), calls, out_ids_d);
     std::vector<std::uint32_t> ids(n);
@@ -995,7 +1071,7 @@ std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows, const p
     auto enqueue_layers = [&] { layers_forward(n, rows, 0, 0, kLayers); };
     auto enqueue_head = [&] {
         mark();
-        head_decode(hn, n);
+        head_decode(hn, n, ::strix::weight::hybrid_rot_lut::Pass::decode);
         mx::argmax_exchange(*xf, logits, static_cast<unsigned>(n), static_cast<unsigned>(vn), static_cast<unsigned>(vn),
                             opt.rank == 0 ? 0U : static_cast<std::uint32_t>(kVocabPad), calls, out_ids_d);
     };
@@ -1015,6 +1091,7 @@ std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows, const p
             hip_ok(hipMemcpy(residual.data(), h, residual.size_bytes(), hipMemcpyDeviceToHost), "grouped residual out");
             hip_ok(hipMemcpy(normalized.data(), hn, normalized.size_bytes(), hipMemcpyDeviceToHost), "grouped norm out");
             if (use_xfer()) xf->drain();
+            settle_decode_join(true);  // no head on this stage: agree the verdict explicitly
             ++calls;
             ++prof.calls;
             return {};
@@ -1045,6 +1122,7 @@ std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows, const p
         tmark(tmark_at(kLayers, 0));
     }
     hip_ok(hipDeviceSynchronize(), "step");
+    settle_decode_join(false);  // the shared argmax already stopped both ranks on a non-finite join
     if (tracing()) read_trace(n);
     ++calls;
     ++prof.calls;

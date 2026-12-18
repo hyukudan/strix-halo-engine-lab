@@ -1,6 +1,9 @@
+#include "strix/ds41_fast_profile.hpp"
 #include "strix/deepseek41_prefill.hpp"
 #include "strix/deepseek41_pair_defaults.hpp"
+#include "strix/ds41_checkpoint_revision.hpp"
 #include "strix/ds41_decode_xport.hpp"
+#include "strix/ds41_rot_lut_routes.hpp"
 #include "strix/deepseek41_pair_profile_table.hpp"
 
 #include <algorithm>
@@ -112,6 +115,8 @@ struct World {
     pd::Build build{true};
     std::uint64_t memory = 64ULL << 30U, free_disk = 512ULL << 30U;
     std::uint64_t usable = UINT64_MAX;  // MemAvailable - host floor; UINT64_MAX leaves the probe unset
+    std::map<std::string, std::string> gguf_revisions;
+    std::map<std::string, std::string> trellis_revisions;
 
     pd::Resolved run(pd::App app, const std::vector<std::string>& args,
                      const strix::session::kv_precision::Request& kv_request = {},
@@ -128,6 +133,16 @@ struct World {
                 if (f.rfind(d + "/", 0) == 0 && f.find('/', d.size() + 1) == std::string::npos) out.push_back(f.substr(d.size() + 1));
             return out;
         };
+        if (!gguf_revisions.empty())
+            p.gguf_source_revision = [this](const std::string& f) {
+                const auto it = gguf_revisions.find(f);
+                return it == gguf_revisions.end() ? std::string() : it->second;
+            };
+        if (!trellis_revisions.empty())
+            p.trellis_source_revision = [this](const std::string& d) {
+                const auto it = trellis_revisions.find(d);
+                return it == trellis_revisions.end() ? std::string() : it->second;
+            };
         return pd::resolve(app, args, [this](const char* n) -> const char* {
             const auto it = env.find(n);
             return it == env.end() ? nullptr : it->second.c_str();
@@ -177,6 +192,33 @@ void test_serve_route() {
         args.insert(args.end(), extra);
         return w.run(pd::App::serve, args);
     };
+    {
+        w.env["STRIX_HYBRID_ROT_LUT_ROUTED"] = "auto";
+        const auto indexed = run({"--vision", "checkpoint", "--rot-lut-pack", "mixed.pack", "--profile", "fast"});
+        check(env_of(indexed).at("STRIX_HYBRID_ROT_LUT_PACK") == "mixed.pack" &&
+              !has_arg(indexed, "--rot-lut-pack") && has_arg(indexed, "--vision"), "vision and routed pack CLI binding");
+        w.env.erase("STRIX_HYBRID_ROT_LUT_ROUTED");
+    }
+    for (const auto* decode : {"0", "1"}) {
+        w.env["STRIX_DS41_EXPERT_TP"] = decode;
+        for (const auto* prompt : {"0", "1"}) {
+            w.env["STRIX_DS41_PREFILL_EXPERT_TP"] = prompt;
+            bool refused = false;
+            try { (void)run({"--print-effective-config"}); }
+            catch (const std::invalid_argument& e) {
+                refused = std::string_view(e.what()).find("STRIX_DS41_PREFILL_EXPERT_TP") != std::string_view::npos;
+            }
+            check(refused == (std::string_view(decode) != prompt), "inspect and execute agree on shared expert partition");
+            (void)run({"--prefill-path", "rows"});  // no borrowing on this route
+        }
+    }
+    w.env.clear();
+    for (const auto* option : {"--prefix-cache-dir", "--prefix-cache-disk-mb"}) {
+        bool refused = false;
+        try { (void)run({"--serve-route", "cohort", option, "1"}); }
+        catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "explicit cohort refuses the native disk owner");
+    }
     const auto automatic = run({"--session-cache", "off"});
     check(flags(automatic.args).at("--serve-route") == "auto" &&
           automatic.serve_prefill_group.find("rows 1024, short below 513") != std::string::npos,
@@ -286,16 +328,140 @@ void test_off_switches() {
         check(!has_arg(w.run(pd::App::serve, {MODEL, "--rank", "0", "--transport", "usb4auto", "--no-mtp"}), "--dspark"), "serve: --no-mtp");
         // explicit flags come after the defaults, so the parsers keep the user's value
         const auto s = w.run(pd::App::serve, {MODEL, "--rank", "0", "--transport", "usb4auto", "--slots", "4", "--prefill-path", "rows",
-                                              "--dspark-vocab", "full", "--peer-timeout", "60", "--prefill-rows", "4096"});
+                                              "--dspark-vocab", "full", "--peer-timeout", "60", "--prefill-rows", "4096",
+                                              "--skeleton-planner-tokens", "96"});
         const auto f = flags(s.args);
-        check(f.at("--slots") == "4" && f.at("--prefill-path") == "rows" && f.at("--dspark-vocab") == "full" &&
+        check(f.at("--skeleton-planner-tokens") == "96" && f.at("--slots") == "4" &&
+                  f.at("--prefill-path") == "rows" && f.at("--dspark-vocab") == "full" &&
                   f.at("--peer-timeout") == "60" && f.at("--prefill-rows") == "4096",
               "serve: explicit flags win\n" + pd::describe(pd::App::serve, s));
         check(std::count(s.args.begin(), s.args.end(), "--dspark-vocab") == 1, "serve: an explicit --dspark-vocab is not doubled");
     }
 }
 
+// Value of `key` in a resolved environment, "<unset>" when absent: a missing key is a reported failure, not a throw.
+std::string value_of(const std::map<std::string, std::string>& e, const std::string& key) {
+    const auto it = e.find(key);
+    return it == e.end() ? std::string("<unset>") : it->second;
+}
+// The "packs <kind> ..." line of --print-effective-config.
+std::string packs_line(const pd::Resolved& r, const std::string& kind) {
+    for (const auto& line : r.packs)
+        if (line.rfind(kind + " ", 0) == 0) return line;
+    return "<none>";
+}
+bool contains(const std::string& text, const std::string& part) { return text.find(part) != std::string::npos; }
+void check_mixb(const std::map<std::string, std::string>& e, const std::string& what) {
+    check(value_of(e, "STRIX_DS41_TRELLIS") == PACKS + "/ours-K4", what + ": TRELLIS = ours-K4");
+    check(value_of(e, "STRIX_DS41_TRELLIS_MIX") == "head=" + PACKS + "/ours-K5", what + ": TRELLIS_MIX = head=ours-K5");
+    check(value_of(e, "STRIX_DS41_TRELLIS_SITES") == "all", what + ": TRELLIS_SITES = all");
+    check(value_of(e, "STRIX_DS41_TRELLIS_DENSE_FULL") == "1", what + ": TRELLIS_DENSE_FULL = 1");
+    check(value_of(e, "STRIX_DS41_TRELLIS_HEADOUT") == "1", what + ": TRELLIS_HEADOUT = 1");
+}
+
 void test_fallbacks() {
+    for (const bool overlay : {false, true}) {
+        World w;
+        if (!overlay) w.files.erase(PACKS + "/c-u6.gguf");
+        const std::string arm = overlay ? "with overlay" : "without overlay";
+        for (const auto app : {pd::App::rank, pd::App::batch, pd::App::serve}) {
+            const auto r = w.run(app, {MODEL});
+            const auto e = env_of(r);
+            const auto name = std::string(pd::app_name(app)) + " " + arm;
+            check(e.count("STRIX_DS41_OVERLAY") == static_cast<std::size_t>(overlay), name + ": overlay discovery independent");
+            check_mixb(e, name + ": mixB discovery");
+            check(contains(packs_line(r, "trellis"), "trellis source=discovered k4=" + PACKS + "/ours-K4 k5=" + PACKS + "/ours-K5"),
+                  name + ": trellis provenance\n" + pd::describe(app, r));
+            check(contains(packs_line(r, "overlay"), overlay ? "overlay source=discovered path=" + PACKS + "/c-u6.gguf"
+                                                             : std::string("overlay source=missing reason=c-u6.gguf not found in")),
+                  name + ": overlay provenance\n" + pd::describe(app, r));
+            check(contains(pd::describe(app, r), "packs " + packs_line(r, "trellis") + "\n"), name + ": printed by describe()");
+        }
+        w.env["STRIX_DS41_TRELLIS"] = "0";
+        const auto off = w.run(pd::App::serve, {MODEL});
+        check(!env_of(off).count("STRIX_DS41_TRELLIS_MIX"), arm + ": mixB off without overlay dependency");
+        check(packs_line(off, "trellis") == "trellis source=off reason=STRIX_DS41_TRELLIS=0", arm + ": trellis off provenance");
+        w.env.clear();
+        w.build.trellis_dense_r1 = false;
+        const auto no_lib = w.run(pd::App::serve, {MODEL});
+        check(!env_of(no_lib).count("STRIX_DS41_TRELLIS"), arm + ": mixB requires dense_r1");
+        check(packs_line(no_lib, "trellis") == "trellis source=off reason=build has no dense_r1 trellis library",
+              arm + ": no dense_r1 provenance");
+        w.build.trellis_dense_r1 = true;
+        // Partial packs: either directory alone leaves mix-B off and the overlay as discovered.
+        for (const std::string missing : {"ours-K4", "ours-K5"}) {
+            World p = w;
+            p.dirs.erase(PACKS + "/" + missing);
+            const auto r = p.run(pd::App::serve, {MODEL});
+            const auto e = env_of(r);
+            check(!e.count("STRIX_DS41_TRELLIS") && !e.count("STRIX_DS41_TRELLIS_MIX") && !e.count("STRIX_DS41_TRELLIS_SITES"),
+                  arm + ": mixB needs both packs (missing " + missing + ")");
+            check(e.count("STRIX_DS41_OVERLAY") == static_cast<std::size_t>(overlay),
+                  arm + ": missing " + missing + " leaves overlay independent");
+            check(contains(packs_line(r, "trellis"),
+                           "trellis source=missing reason=mix-B needs both ours-K4/ and ours-K5/: " + missing + "/;"),
+                  arm + ": missing " + missing + " provenance\n" + pd::describe(pd::App::serve, r));
+            bool noticed = false;
+            for (const auto& n : r.notices)
+                noticed = noticed || (contains(n, "optional packs missing (not found:") && contains(n, " " + missing + "/"));
+            check(noticed, arm + ": missing " + missing + " notice");
+        }
+    }
+    {
+        World w;  // explicit STRIX_DS41_TRELLIS_MIX alone: discovery binds K4 and keeps the user's mix
+        w.env["STRIX_DS41_TRELLIS_MIX"] = "head=/elsewhere/K5";
+        const auto r = w.run(pd::App::rank, {MODEL});
+        const auto e = env_of(r);
+        check(value_of(e, "STRIX_DS41_TRELLIS") == PACKS + "/ours-K4", "explicit MIX: K4 discovered");
+        check(!e.count("STRIX_DS41_TRELLIS_MIX"), "explicit MIX: not overwritten (the user's value stays in the environment)");
+        check(contains(packs_line(r, "trellis"), " mix=explicit "), "explicit MIX: provenance names it\n" + pd::describe(pd::App::rank, r));
+    }
+    {
+        World w;  // explicit STRIX_DS41_TRELLIS: no discovery, provenance explicit
+        w.env["STRIX_DS41_TRELLIS"] = "/elsewhere/K4";
+        const auto r = w.run(pd::App::batch, {MODEL});
+        check(!env_of(r).count("STRIX_DS41_TRELLIS_MIX"), "explicit TRELLIS: no discovered mix");
+        check(packs_line(r, "trellis") == "trellis source=explicit path=/elsewhere/K4", "explicit TRELLIS provenance");
+    }
+    {
+        World w;  // prefill app: overlay only, never trellis
+        const auto r = w.run(pd::App::prefill, {MODEL});
+        const auto e = env_of(r);
+        check(value_of(e, "STRIX_DS41_OVERLAY") == PACKS + "/c-u6.gguf" && !e.count("STRIX_DS41_TRELLIS"), "prefill: overlay, no trellis");
+        check(packs_line(r, "trellis") == "trellis source=off reason=prefill app (EP prefill keeps the dense path)",
+              "prefill: trellis provenance");
+    }
+    {
+        // Unreadable overlay: the process probe reports a path it cannot open as no file (here: a directory in its
+        // place). mix-B stays, the overlay is missing.
+        World w;
+        w.files.erase(PACKS + "/c-u6.gguf");
+        w.dirs.insert(PACKS + "/c-u6.gguf");
+        const auto r = w.run(pd::App::serve, {MODEL});
+        const auto e = env_of(r);
+        check(!e.count("STRIX_DS41_OVERLAY") && !e.count("STRIX_DS41_CB4"), "unreadable overlay: not bound");
+        check_mixb(e, "unreadable overlay");
+        check(contains(packs_line(r, "overlay"), "overlay source=missing"), "unreadable overlay provenance");
+    }
+    {
+        World w;  // STRIX_DS41_PACKS=0, STRIX_DS41_BASELINE=1, explicit / zero overlay: provenance off / baseline / explicit
+        w.env["STRIX_DS41_PACKS"] = "0";
+        const auto off = w.run(pd::App::serve, {MODEL});
+        check(packs_line(off, "overlay") == "overlay source=off reason=STRIX_DS41_PACKS=0" &&
+                  packs_line(off, "trellis") == "trellis source=off reason=STRIX_DS41_PACKS=0",
+              "STRIX_DS41_PACKS=0 provenance");
+        w.env = {{"STRIX_DS41_BASELINE", "1"}};
+        const auto base = w.run(pd::App::serve, {MODEL});
+        check(contains(packs_line(base, "overlay"), "overlay source=baseline") &&
+                  contains(packs_line(base, "trellis"), "trellis source=baseline"),
+              "baseline provenance");
+        w.env = {{"STRIX_DS41_OVERLAY", "0"}};
+        check(packs_line(w.run(pd::App::rank, {MODEL}), "overlay") == "overlay source=off reason=STRIX_DS41_OVERLAY=0",
+              "overlay off provenance");
+        w.env = {{"STRIX_DS41_OVERLAY", "/elsewhere/c-u6.gguf"}};
+        check(packs_line(w.run(pd::App::rank, {MODEL}), "overlay") == "overlay source=explicit path=/elsewhere/c-u6.gguf",
+              "overlay explicit provenance");
+    }
     {
         World w;  // no packs: the plain Q2 identity, one notice, nothing fails
         w.dirs = {MD};
@@ -551,6 +717,41 @@ void test_d1_request_profile() {
             };
             const auto hit = resolve(8128, measured);
             const bool expect_d1 = std::string_view(tier) != "exact";
+            const auto draft = strix::ds41::fast_profile::draft_arms().identity();
+            const auto* arms = hit.find("d1_draft_arms");
+            check((arms != nullptr) == (expect_d1 && !draft.empty()), "arm receipt only on active D1");
+            if (arms) {
+                auto plain = hit;
+                plain.entries.pop_back();
+                check(arms->value == draft && hit.json().find(draft) != std::string::npos &&
+                      plain.fingerprint() != hit.fingerprint(), "drafts distinguish rank vote and receipt");
+            }
+            {
+                auto trial = args;
+                trial.push_back("--allow-pending");
+                const auto bench = w.run(app, trial);
+                auto overlay = measured;
+                overlay.max_positions = 16384U;
+                overlay.hybrid_layers.assign(40U, true);
+                for (const auto n : {4095U, 4096U, 8128U, 16384U}) {
+                    const auto regular = resolve(n, overlay);
+                    check(regular.find("d1_prefill")->value == (expect_d1 && n >= 4096U ? "1" : "0"),
+                          "ordinary routed overlay keeps D1 prompt floor and EXACT bypass");
+                }
+                for (const auto n : {2047U, 2048U, 2900U, 6000U, 8127U, 8193U, 11900U, 12288U, 12289U}) {
+                    const bool active = expect_d1 && n >= 2048U && n <= 12288U;
+                    const auto r = pd::resolve_prefill_profile(*bench.profile, overlay, n, 1U, device, true);
+                    check(r && !r->json().empty() && r->find("d1_prefill")->value == (active || (expect_d1 && n >= 4096U) ? "1" : "0") &&
+                              r->find("decoder_replay")->value == (active ? "512" : "0") &&
+                              (!active || r->find("decoder_replay")->status == pr::Status::unqualified),
+                          "pending routed FAST and TURBO can benchmark D1 + R512 outside the band");
+                    check(resolve(n, overlay).find("decoder_replay")->value == "0",
+                          "routed replay outside the band needs explicit opt-in");
+                }
+                const auto plain = pd::resolve_prefill_profile(*bench.profile, measured, 2900U, 1U, device, true);
+                check(plain && plain->find("d1_prefill")->value == "0" && plain->find("decoder_replay")->value == "0",
+                      "pending trial does not extend plain D1");
+            }
             // The R512 timing floor is 8,128 and TURBO nests FAST. D1 runs without replay on either side.
             const auto expect_replay = [&](std::uint64_t prompt) -> std::string_view {
                 return expect_d1 && prompt >= 8128U && prompt <= 8192U ? "512" : "0";
@@ -593,6 +794,15 @@ void test_d1_request_profile() {
                 change(other);
                 check(resolve(8128, other).find("d1_prefill")->value == "0", "D1 requires measured shape and full composition");
             }
+            {
+                // trace only downloads after each layer's arithmetic: the quality runner's traced voted arm keeps D1
+                auto traced = measured;
+                traced.trace = true;
+                check(resolve(8128, traced).find("d1_prefill")->value == (expect_d1 ? "1" : "0") &&
+                          pd::prefill_profile_decline(*startup.profile, traced, 8128, device, true) ==
+                              pd::prefill_profile_decline(*startup.profile, measured, 8128, device, true),
+                      "trace is no term of the measured composition");
+            }
             // ds_pfprof: the served geometry (slot_prefill_options: positions = --context, rows = the auto capacity,
             // DSpark's 128-row seed) resolves the same 8K cells as the CLI; every decline names its term.
             {
@@ -610,6 +820,28 @@ void test_d1_request_profile() {
                           "short served prompts keep the incumbent prefill route pending a versioned D1 promotion");
                 }
                 const auto band = pd::whole_prompt_band(*startup.profile);
+                auto bounded = served;
+                bounded.max_rows = 4096;
+                const bool turbo = startup.profile->is_turbo();
+                const bool voted = resolve(11935, bounded).find("d1_prefill")->value == "1";
+                bounded.max_rows = 2048;
+                check((resolve(11935, bounded).find("d1_prefill")->value == "1") == voted &&
+                      pd::served_d1_piece(band, turbo, 0, 2048, 11935, 2048, false, false, false, 0) == turbo &&
+                      pd::served_d1_piece(band, turbo, 10240, 11935, 11935, 2048, true, false, false, 0) == turbo &&
+                      !pd::served_d1_piece(band, turbo, 0, 1024, 11935, 1024, false, false, false, 0),
+                      "TURBO pieces admit 2048 rows and inherit the full prompt vote through the tail");
+                bool admitted = false;
+                unsigned at = 0;
+                for (const auto end : {4096U, 8192U, 11935U}) {
+                    admitted = pd::served_d1_piece(band, turbo, at, end, 11935, 4096, admitted, false, false, 0) && voted;
+                    check(admitted == turbo, "only TURBO admits all capacity pieces including the 3743-row tail");
+                    at = end;
+                }
+                check(!pd::served_d1_piece(band, turbo, 4096, 8192, 11935, 4096, false, false, false, 0) &&
+                      !pd::served_d1_piece(band, turbo, 0, 4096, 11935, 4096, false, true, false, 0) &&
+                      !pd::served_d1_piece(band, turbo, 0, 4096, 11935, 4096, false, false, true, 0) &&
+                      !pd::served_d1_piece(band, turbo, 0, 4096, 11935, 4096, false, false, false, 1),
+                      "native continuations, images, disk and bounded ticks cannot start D1 pieces");
                 const auto piece = pd::served_piece_rows(2048U, 2048U, 1971U, band, 0U, false, false, false);
                 check(piece == 2048U && pd::served_full_prompt(0U, 1971U, 1971U, false, false),
                       "the 2048-row capacity fallback still serves the short prompt as a whole");
@@ -620,6 +852,14 @@ void test_d1_request_profile() {
                       "ds_pfprof: the served 8K geometry takes the CLI's D1 + R512 cells under FAST and TURBO");
                 check(pd::prefill_profile_decline(*startup.profile, served, 8192, device, true).empty(),
                       "ds_pfprof: the served geometry is inside the measured composition");
+                {
+                    // P1-1: Expert-TP2 is admitted for D1 FAST/TURBO prefill alongside decode Expert-TP2.
+                    auto served_tp = served;
+                    served_tp.expert_tp = true;
+                    check(pd::prefill_profile_decline(*startup.profile, served_tp, 8192, device, true).empty() &&
+                              resolve(8192, served_tp).find("d1_prefill")->value == (expect_d1 ? "1" : "0"),
+                          "P1-1: Expert-TP2 keeps D1 FAST/TURBO prefill without declining on expert-tp");
+                }
                 const auto named = [&](void (*change)(ds::PrefillOptions&), std::uint64_t prompt, std::string_view want) {
                     auto other = served;
                     change(other);
@@ -632,6 +872,32 @@ void test_d1_request_profile() {
                       "ds_pfprof: a declined served geometry names its first failing term");
                 check(pd::prefill_profile_decline(*startup.profile, served, 8192, device, false) == "outside the measured execution route",
                       "ds_pfprof: an unmeasured route is named");
+                ds::PrefillResult result;
+                check(!result.reusable_d1(), "native states cannot seed a D1 continuation");
+                result.d1_admitted = true;
+                check(result.reusable_d1(), "ordinary D1 can seed a D1 continuation");
+                result.decoder_replay_rows = 512U;
+                check(!result.reusable_d1(), "a bounded decoder replay cannot seed ordinary D1");
+                result.decoder_replay_rows = 0U;
+                result.w4a4_mask = 2U;
+                check(!result.reusable_d1(), "mixed expert arithmetic cannot seed ordinary D1");
+                const ds::PrefillPrefix prefix{256U, 4096U};
+                check(prefix.aligned(8192U, 8192U, 8U, std::array{4352U, 7936U}) &&
+                      prefix.aligned(8192U, 8192U, 8U, {}) &&
+                      !prefix.aligned(8192U, 8192U, 8U, std::array{4096U}) &&
+                      !prefix.aligned(8192U, 8192U, 8U, std::array{4352U, 4352U}) &&
+                      !prefix.aligned(8192U, 8192U, 8U, std::array{4360U}) &&
+                      !prefix.aligned(8192U, 8192U, 8U, std::array{8192U}) &&
+                      !prefix.aligned(8192U, 4096U, 8U, {}) &&
+                      !ds::PrefillPrefix{256U, 4104U}.aligned(8192U, 8192U, 8U, {}) &&
+                      !ds::PrefillPrefix{12U, 0U}.aligned(8192U, 8192U, 8U, {}) &&
+                      !ds::PrefillPrefix{}.aligned(8192U, 8192U, 8U, {}),
+                      "D1 prefix: ordered whole blocks inside a single capacity-bounded window-aligned suffix");
+                check(pd::served_full_prompt(4096, 8192, 8192, false, true, true) &&
+                      !pd::served_full_prompt(4096, 6144, 8192, false, true, true) &&
+                      !pd::served_full_prompt(4096, 8192, 8192, true, false, true) &&
+                      !pd::served_full_prompt(8192, 8192, 8192, false, true, true),
+                      "D1 prefix: complete suffix only, never a partial unit, an image or an empty run");
                 check(pd::served_route_decline(0, 8192, 8192, band, false, false, false) == nullptr,
                       "ds_pfprof: a fresh whole served prompt reaches the admission");
                 if (expect_d1) {
@@ -1209,11 +1475,175 @@ void test_unbound_levers() {
     }
 }
 
+void test_checkpoint_1214_guard() {
+    const std::string model1214 = MD + "/DeepSeek-V4.1-Flash-1214-Q2.gguf";
+    const std::string draft1214 = MD + "/DeepSeek-V4.1-Flash-1214-DSpark-MXFP4.gguf";
+    {
+        // P0-1 + P0-3: 1214 sharing a directory with unversioned 1017 packs and 1017 DSpark must decline all three.
+        World w;
+        w.files.insert(model1214);
+        const auto r = w.run(pd::App::serve, {model1214, "--rank", "0", "--transport", "usb4auto"});
+        const auto e = env_of(r);
+        check(!e.count("STRIX_DS41_OVERLAY") && !e.count("STRIX_DS41_CB4"), "1214 declines unversioned 1017 c-u6.gguf");
+        check(!e.count("STRIX_DS41_TRELLIS") && !e.count("STRIX_DS41_TRELLIS_MIX"), "1214 declines unversioned 1017 ours-K4/K5");
+        check(contains(packs_line(r, "overlay"), "overlay source=declined"), "1214 overlay provenance declined");
+        check(contains(packs_line(r, "trellis"), "trellis source=declined"), "1214 trellis provenance declined");
+        check(!has_arg(r, "--dspark"), "1214 does not auto-load 1017-DSpark-MXFP4.gguf");
+    }
+    {
+        // P0-1 + P0-3: when 1214-stamped packs and 1214-DSpark exist alongside 1017-DSpark, 1214 selects its own.
+        World w;
+        w.files.insert({model1214, draft1214});
+        const std::string rev1214(strix::deepseek41::pinned_source_revision_1214);
+        w.gguf_revisions[model1214] = rev1214;
+        w.gguf_revisions[PACKS + "/c-u6.gguf"] = rev1214;
+        w.gguf_revisions[draft1214] = rev1214;
+        w.gguf_revisions[DRAFT] = std::string(strix::deepseek41::pinned_source_revision);
+        w.trellis_revisions[PACKS + "/ours-K4"] = rev1214;
+        w.trellis_revisions[PACKS + "/ours-K5"] = rev1214;
+        const auto r = w.run(pd::App::serve, {model1214, "--rank", "0", "--transport", "usb4auto"});
+        const auto e = env_of(r);
+        check(value_of(e, "STRIX_DS41_OVERLAY") == PACKS + "/c-u6.gguf", "1214 accepts 1214-stamped c-u6.gguf");
+        check_mixb(e, "1214 accepts 1214-stamped ours-K4/K5");
+        check(flags(r.args).at("--dspark") == draft1214, "1214 selects 1214-DSpark-MXFP4.gguf over 1017-DSpark");
+    }
+    {
+        // B1 1214 dense 4.5 bpw overlay discovery: coexists with unversioned 1017 c-u6.gguf in packs/,
+        // explicit only on every tier.
+        const std::string rev1214(strix::deepseek41::pinned_source_revision_1214);
+        const std::string lm4 = PACKS + "/c-lm4-1214.gguf";
+        World w;
+        w.files.insert({model1214, lm4});
+        w.gguf_revisions[model1214] = rev1214;
+        w.gguf_revisions[lm4] = rev1214;
+        {
+            World bundled = w;
+            const auto u6 = PACKS + "/c-u6-1214.gguf";
+            for (const auto& pack : {u6, PACKS + "/c-nl4-1214.gguf", PACKS + "/c-cb4-1214.gguf"}) {
+                bundled.files.insert(pack);
+                bundled.gguf_revisions[pack] = rev1214;
+            }
+            const auto defaults = bundled.run(pd::App::serve, {model1214, "--rank", "0", "--transport", "usb4auto"});
+            check(value_of(env_of(defaults), "STRIX_DS41_OVERLAY") == u6,
+                  "default profile keeps U6 with all three unqualified packs present");
+        }
+        for (const char* prof : {"fast", "turbo"}) {
+            const auto r = w.run(pd::App::serve, {model1214, "--profile", prof, "--rank", "0", "--transport", "usb4auto"});
+            const auto e = env_of(r);
+            check(!e.count("STRIX_DS41_OVERLAY"), "unqualified overlay requires explicit selection");
+            World explicit_pack = w;
+            explicit_pack.env["STRIX_DS41_OVERLAY"] = lm4;
+            const auto chosen = explicit_pack.run(pd::App::serve, {model1214, "--profile", prof, "--rank", "0", "--transport", "usb4auto"});
+            check(contains(packs_line(chosen, "overlay"), "source=explicit path=" + lm4) &&
+                  contains(pd::describe(pd::App::serve, chosen), std::string("tier=") + prof + " unqualified"),
+                  "explicit overlay reports pending gate and tier");
+        }
+        {
+            const auto exact = w.run(pd::App::serve, {model1214, "--profile", "exact", "--rank", "0", "--transport", "usb4auto"});
+            const auto ee = env_of(exact);
+            check(!ee.count("STRIX_DS41_OVERLAY") && !ee.count("STRIX_DS41_CB4"),
+                  "1214 EXACT does not auto-admit 4.5 bpw c-lm4-1214.gguf");
+        }
+        {
+            World wb = w;
+            wb.env["STRIX_DS41_BASELINE"] = "1";
+            const auto base = wb.run(pd::App::serve, {model1214, "--profile", "fast", "--rank", "0", "--transport", "usb4auto"});
+            const auto eb = env_of(base);
+            check(!eb.count("STRIX_DS41_OVERLAY") && !eb.count("STRIX_DS41_CB4"),
+                  "1214 baseline does not auto-admit 4.5 bpw c-lm4-1214.gguf");
+        }
+        {
+            World wbad = w;
+            wbad.gguf_revisions[lm4] = std::string(strix::deepseek41::pinned_source_revision);
+            const auto bad = wbad.run(pd::App::serve, {model1214, "--profile", "fast", "--rank", "0", "--transport", "usb4auto"});
+            const auto ebad = env_of(bad);
+            check(!ebad.count("STRIX_DS41_OVERLAY") && !ebad.count("STRIX_DS41_CB4"),
+                  "1214 fast declines c-lm4-1214.gguf stamped with 1017 revision");
+            check(contains(packs_line(bad, "overlay"), "overlay source=declined"), "1214 bad-revision lm4 reports declined");
+        }
+    }
+    {
+        // P0-4: --hetero-listen defaults --prefill-path rows so TAIL does not load FRONT layers,
+        // and prefill_profile_decline rejects first_layer != 0.
+        World w;
+        const auto r = w.run(pd::App::serve, {MODEL, "--rank", "0", "--transport", "usb4auto",
+                                              "--hetero-listen", "127.0.0.1:7841", "--hetero-token-file", "/tmp/tok"});
+        check(flags(r.args).at("--prefill-path") == "rows", "hetero-listen defaults --prefill-path rows");
+        strix::deepseek41::PrefillOptions o;
+        o.world = 2U;
+        o.first_layer = 22U;
+        o.layers = 40U;
+        const auto fast = w.run(pd::App::serve, {MODEL, "--profile", "fast"});
+        check(pd::prefill_profile_decline(*fast.profile, o, 8192U, "gfx1151|AMD Radeon 8060S Graphics|fixture", true) == "layers",
+              "prefill_profile_decline rejects partial first_layer");
+    }
+}
+
+// use_profile (the prefill quality runner's voted arm): records the tier as the process profile without Effective.
+// Last: it replaces this process's profile.
+void test_use_profile() {
+    namespace pr = strix::profile;
+    const char* before = std::getenv("STRIX_DS41_BASELINE");
+    const auto& fast = pd::use_profile(pr::Name::fast);
+    check(fast.profile == pr::Name::fast && &pd::profile_resolution() == &fast && pd::profile_json() == fast.json(),
+          "use_profile records the FAST tier as the process profile");
+    check(pd::whole_prompt_band(pd::profile_resolution()).max == 32768U, "the recorded FAST tier binds the D1 band to 32,768");
+    check(std::getenv("STRIX_DS41_BASELINE") == before, "use_profile changes no environment");
+}
+
+static void test_rot_lut_routes() {
+    std::uint32_t ids[]{2, 1, 1, 0}, counts[]{3, 2}, experts[]{0, 1, 2}, begins[]{0, 1, 3, 4};
+    std::uint32_t rows[]{1, 0, 1, 0}, slots[]{3, 1, 2, 0}, scratch[5]{};
+    strix::ds41::BuildRoutesView built{};
+    built.ids = ids;
+    built.rows = 2;
+    built.top_k = 2;
+    built.end = 3;
+    built.counts = counts;
+    built.experts = experts;
+    built.begins = begins;
+    built.rows_out = rows;
+    built.slots = slots;
+    const strix::core::rot_lut325::CompactPairsLaunch original{
+        ids, 4, 2, 0, 3, 0, scratch, scratch, scratch, scratch, scratch, nullptr};
+    auto plan = original;
+    check(bind_rot_lut_routes(plan, built) && plan.count == counts && plan.experts == experts &&
+          plan.begins == begins && plan.rows == rows && plan.slots == slots, "borrow complete batch CSR");
+    for (unsigned group = 0; group < *plan.count; ++group)
+        for (auto i = plan.begins[group]; i < plan.begins[group + 1]; ++i)
+            check(ids[plan.slots[i]] == plan.experts[group] && plan.slots[i] / 2 == plan.rows[i], "scatter to original slot");
+    plan = original;
+    plan.tile_rows = 32;
+    check(!bind_rot_lut_routes(plan, built), "32-row walk keeps compact launch");
+    plan.tile_rows = 64;
+    check(!bind_rot_lut_routes(plan, built), "BM64 requires its cold list");
+    unsigned cold[4]{};
+    plan.short_groups = cold;
+    check(bind_rot_lut_routes(plan, built) && plan.count == scratch && plan.experts == scratch &&
+          plan.begins == scratch && plan.short_groups == cold && plan.rows == rows && plan.slots == slots,
+          "BM64 borrows payload with independent descriptors and cold list");
+    plan = original;
+    plan.first = built.first = 1;
+    check(!bind_rot_lut_routes(plan, built), "global expert ids cannot index a local bank");
+    built.base = built.first;
+    for (const unsigned n : {16U, 24U, 32U, 63U}) {
+        built.rows = n;
+        plan.assignments = n * built.top_k;
+        check(bind_rot_lut_routes(plan, built), "untiled verify can borrow rank-local expert IDs");
+    }
+    plan = original;
+    built.rows = 2;
+    built.base = built.first = 0;
+    built.slots = nullptr;
+    check(!bind_rot_lut_routes(plan, built) && plan.count == scratch && plan.slots == scratch, "incomplete CSR leaves fallback intact");
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--print-effective-config") {
         pd::Effective effective(pd::App::serve, argc, argv, {});
         return 1;  // Inspection must exit successfully before returning here.
     }
+    test_rot_lut_routes();
     test_pending_weights_inspection();
     test_unbound_levers();
     test_decode_xport();
@@ -1227,6 +1657,8 @@ int main(int argc, char** argv) {
     test_d1_request_profile();
     test_common_adapter();
     test_prompt_q8_layer_window();
+    test_checkpoint_1214_guard();
+    test_use_profile();
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

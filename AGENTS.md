@@ -197,7 +197,9 @@ The shared N-rank planner takes a model stage declaration, device and link facts
 and regime. It can describe single, replica, layer, rotated, tensor, grouped and row partitions,
 including rank ownership and exchanges. Treat the result as a host prediction until the selected
 route binds that form and passes its device gates. Transports and backends supply channel bodies
-and device-waited primitives. See [topology and partition forms](docs/engine/topology.md).
+and device-waited primitives. See [topology and partition forms](docs/engine/topology.md). The RoCE v2 RDMA
+backend implements both the host transport and the device exchange; the
+[communicator notes](docs/engine/transport/communicator.md#keeping-the-rdma-backend-building) list what it relies on.
 
 ## Route to main
 

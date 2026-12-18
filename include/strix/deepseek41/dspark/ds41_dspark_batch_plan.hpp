@@ -92,8 +92,9 @@ struct Config {
     return c;
 }
 
-// What the schedule needs to know of one request: its context's vocabulary domain. Lanes share head launches only
-// when their domain is the same (non-empty) core prefix of the vocabulary with no extra ids.
+// What the schedule needs to know of one request: its context's vocabulary domain. Lanes with the same non-empty
+// core prefix share core head launches (including shortlist contexts with per-context extra rows, whose extra rows
+// are scored into each context's own buffer).
 struct LaneRequest {
     std::uint32_t sequence = 0;
     std::uint32_t depth = block_size;
@@ -103,25 +104,27 @@ struct LaneRequest {
 
 // What must hold for the batched forward to stand in for the serial loop.
 struct Eligibility {
-    std::uint32_t world = 1;      // the split head exchanges per lane: one rank only
+    std::uint32_t world = 1;      // the split head exchanges per lane unless coop_batch is enabled
     bool device_routes = true;    // STRIX_DS41_DSPARK_GPU_ROUTES=0 builds routes on the host with a sync per lane
     std::uint32_t capacity = 0;   // lanes the device scratch was sized for (0: none allocated)
+    bool coop_batch = false;      // world == 2 cooperative EP2+TP2 batched drafting
 };
 
 struct Lane {
     std::uint32_t request = 0;   // index in the call's requests
     std::uint32_t sequence = 0;
     std::uint32_t depth = 0;
+    std::uint32_t extras = 0;    // this lane's per-context extra vocabulary rows
     std::uint32_t row0 = 0;       // first of its block_size rows in the pass
     std::uint32_t head_row0 = 0;  // first of its depth rows among the pass's head rows
     std::uint32_t group = 0;      // its head group
 };
 
-// Lanes whose head rows are scored by the same launches: rows [row0, row0 + rows) of the pass's head rows, logits at
-// float offset logit_offset as [rows][core].
+// Lanes whose core head rows are scored by the same launches: rows [row0, row0 + rows) of the pass's head rows,
+// logits at float offset logit_offset as [rows][core].
 struct HeadGroup {
     std::uint32_t core = 0;
-    bool own_extras = false;      // a single lane with extra ids: their rows are scored into its context's buffer
+    bool own_extras = false;      // at least one lane in this group has extra ids scored into its context's buffer
     std::uint32_t row0 = 0, rows = 0;
     std::uint64_t logit_offset = 0;
     std::vector<std::uint32_t> lanes;  // indices into Pass::lanes, ascending
@@ -156,7 +159,7 @@ struct Schedule {
     for (std::size_t i = 1; i < requests.size(); ++i)
         for (std::size_t j = 0; j < i; ++j)
             if (requests[i].sequence == requests[j].sequence) { s.reason = "duplicate-sequence"; return s; }
-    if (eligible.world != 1U) { s.reason = "split-head"; return s; }
+    if (eligible.world != 1U && !(eligible.world == 2U && eligible.coop_batch)) { s.reason = "split-head"; return s; }
     if (!eligible.device_routes) { s.reason = "host-routes"; return s; }
     const std::uint32_t per_pass = std::min(config.pass_lanes, eligible.capacity);
     if (per_pass < 2U) { s.reason = "no-batch-scratch"; return s; }
@@ -173,17 +176,18 @@ struct Schedule {
             lane.request = static_cast<std::uint32_t>(first + i);
             lane.sequence = r.sequence;
             lane.depth = r.depth;
+            lane.extras = r.extras;
             lane.row0 = i * block_size;
             std::uint32_t g = 0;
-            if (r.extras == 0U)
-                while (g < p.groups.size() && (p.groups[g].own_extras || p.groups[g].core != r.core)) ++g;  // core != 0 here
+            if (r.core != 0U && (eligible.world == 1U || r.extras == 0U))
+                while (g < p.groups.size() && (p.groups[g].core != r.core || (eligible.world == 2U && p.groups[g].own_extras))) ++g;
             else
                 g = static_cast<std::uint32_t>(p.groups.size());
             if (g == p.groups.size()) {
                 p.groups.emplace_back();
                 p.groups.back().core = r.core;
-                p.groups.back().own_extras = r.extras != 0U;
             }
+            p.groups[g].own_extras = p.groups[g].own_extras || (r.extras != 0U);
             p.groups[g].lanes.push_back(i);
             p.groups[g].rows += r.depth;
             lane.group = g;
@@ -275,7 +279,7 @@ struct WeightReads {
     e1 += M * entry_bytes;                                // block_entries
     e1 += M * q_width;                                    // codes (the widest quantized operand: o in o_groups rows)
     e4 += 2U * (M * q_width / 32U);                       // deltas, sums
-    e4 += M * experts + 2U * M * K;                       // scores, route_weights, ids
+    e4 += M * max_experts + 2U * M * K;                       // scores, route_weights, ids
     e1 += M * K * inter + M * inter;                      // act_codes, shared_codes
     e4 += 2U * (M * K * inter / 32U) + 2U * (M * inter / 32U);
     e4 += M * K * hidden + M * hidden;                    // raw, shared_out
@@ -349,6 +353,70 @@ STRIX_DS41_DSPARK_BATCH_HD inline void build_lane_routes(const std::uint32_t* id
             low += ids[row_slots[k]] < split ? 1U : 0U;
         }
         low_counts[r] = low;
+    }
+}
+
+// Expert-parallel variant of build_lane_routes: routes only experts in [expert_first, expert_first + expert_count),
+// remapping experts_out to local indices [0, expert_count). For each row, stores the local slots in ascending expert
+// order in order[r * k_top ..] and their count in local_counts[r], preserving exact low/high summation order.
+STRIX_DS41_DSPARK_BATCH_HD inline void build_ep_lane_routes(
+    const std::uint32_t* ids, unsigned row0, unsigned rows, unsigned k_top, unsigned expert_first, unsigned expert_count,
+    unsigned slot_rows, unsigned slot0, unsigned max_slots, std::uint32_t* experts_out, std::uint32_t* begins,
+    std::uint32_t* rows_out, std::uint32_t* slots, std::uint32_t* order, std::uint32_t* local_counts) {
+    const unsigned n = rows * k_top, base = row0 * k_top;
+    const unsigned expert_end = expert_first + expert_count;
+    std::uint64_t seen_lo = 0ULL, seen_hi = 0ULL;
+    for (unsigned i = 0; i < n; ++i) {
+        const std::uint32_t e = ids[base + i];
+        if (e >= expert_first && e < expert_end) {
+            const unsigned le = e - expert_first;
+            if (le < 64U) seen_lo |= 1ULL << le;
+            else seen_hi |= 1ULL << (le - 64U);
+        }
+    }
+    unsigned pos = base, slot = slot0;
+    begins[slot0] = base;
+    for (unsigned local_e = 0; local_e < expert_count; ++local_e) {
+        const bool hit = local_e < 64U ? (((seen_lo >> local_e) & 1ULL) != 0ULL)
+                                       : (((seen_hi >> (local_e - 64U)) & 1ULL) != 0ULL);
+        if (!hit) continue;
+        const std::uint32_t target = expert_first + local_e;
+        unsigned in_slot = 0;
+        for (unsigned i = 0; i < n; ++i)
+            if (ids[base + i] == target) {
+                if (in_slot == slot_rows) {
+                    experts_out[slot] = local_e;
+                    begins[++slot] = pos;
+                    in_slot = 0;
+                }
+                rows_out[pos] = row0 + i / k_top;
+                slots[pos] = base + i;
+                ++pos;
+                ++in_slot;
+            }
+        experts_out[slot] = local_e;
+        begins[++slot] = pos;
+    }
+    for (; slot < slot0 + max_slots; ++slot) {
+        experts_out[slot] = 0U;
+        begins[slot + 1U] = pos;
+    }
+    for (unsigned r = row0; r < row0 + rows; ++r) {
+        std::uint32_t row_slots[top_k];
+        unsigned lc = 0;
+        for (unsigned k = 0; k < k_top; ++k) {
+            const std::uint32_t s_id = r * k_top + k;
+            const std::uint32_t e = ids[s_id];
+            if (e >= expert_first && e < expert_end) row_slots[lc++] = s_id;
+        }
+        for (unsigned a = 1; a < lc; ++a)
+            for (unsigned b = a; b > 0U && ids[row_slots[b - 1U]] > ids[row_slots[b]]; --b) {
+                const std::uint32_t t = row_slots[b];
+                row_slots[b] = row_slots[b - 1U];
+                row_slots[b - 1U] = t;
+            }
+        for (unsigned k = 0; k < lc; ++k) order[r * k_top + k] = row_slots[k];
+        local_counts[r] = lc;
     }
 }
 

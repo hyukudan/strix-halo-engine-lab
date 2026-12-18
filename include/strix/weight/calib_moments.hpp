@@ -15,15 +15,21 @@
 // WINDOWS records "window HEX64 TOKENS\n" followed by TOKENS uint32 token ids, SHINGLES uint64 run hashes, then per input the line
 // "input NAME WIDTH ROWS ROWS_W0[,ROWS_W1...]|- CONSUMER[,CONSUMER...]\n" (the per-window row counts, one per window,
 // summing to ROWS; "-" when there are no windows) followed by WIDTH * (WIDTH + 1) / 2 float32 values, the lower
-// triangle of H row by row (row i holds H[i][0..i]). The token ids are the source of the window identities: read()
-// recomputes every window digest and every 32-id run hash from them and refuses a file whose stored digests or run
-// hashes disagree, so a file cannot carry an identity that its ids do not produce. A v1 file (no provenance), a v2 file
-// (rows not attributed to windows) and a v3 file (identities without their ids) are refused.
+// triangle of H row by row (row i holds H[i][0..i]). File "strix-calib-moments/v5" (and "diagonal-v2") extends each
+// input line with an explicit Kish effective-sample-size suffix " kish=HEX16,HEX16" (IEEE-754 little-endian bit patterns
+// of sum_w = sum(g^2) and sum_w2 = sum(g^4), so n_eff = sum_w^2 / sum_w2) or " kish=-" for unweighted inputs in the same
+// file. Unweighted sets continue to serialize as v4 / diagonal-v1 for byte-identical compatibility. The token ids are
+// the source of the window identities: read() recomputes every window digest and every 32-id run hash from them and
+// refuses a file whose stored digests or run hashes disagree, so a file cannot carry an identity that its ids do not
+// produce. A v1 file (no provenance), a v2 file (rows not attributed to windows) and a v3 file (identities without
+// their ids) are refused.
 #include "strix/weight/calib_provenance.hpp"
 #include "strix/weight/host_lowbit_gptq.hpp"
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -42,9 +48,11 @@
 namespace strix::weight::calib {
 
 inline constexpr std::string_view kMomentFileTag = "strix-calib-moments/v4";
+inline constexpr std::string_view kWeightedMomentFileTag = "strix-calib-moments/v5";
 
 inline constexpr std::string_view kDiagonalMomentFileTag = "strix-calib-moments/diagonal-v1";
-enum class MomentLayout { full, diagonal };
+inline constexpr std::string_view kWeightedDiagonalMomentFileTag = "strix-calib-moments/diagonal-v2";
+enum class MomentLayout { full, diagonal, packed_lower };
 
 // Rank-part input names (MomentSet::join_rank_parts): NAME@rRofW.
 inline constexpr std::string_view kRankPartSeparator = "@r";
@@ -57,25 +65,51 @@ struct InputMoments {
     std::vector<std::string> consumers;
     std::uint32_t width = 0;
     std::uint64_t rows = 0;
+    double sum_w = 0.0;   // sum(g^2) when accumulated with router gates; 0 -> unweighted (effective_rows == rows)
+    double sum_w2 = 0.0;  // sum(g^4) when accumulated with router gates
     std::vector<std::uint64_t> window_rows;  // rows per registered window (index = window); sums to rows
-    std::vector<double> h;  // full: width x width with lower triangle filled; diagonal: width entries
+    std::vector<double> h;        // full: width x width with lower triangle filled; diagonal: width entries
+    std::vector<float> h_packed;  // packed_lower: width * (width + 1) / 2 float32 lower triangle (row-major, j <= i)
     MomentLayout layout = MomentLayout::full;
+
+    [[nodiscard]] static constexpr std::size_t packed_count(std::size_t w) noexcept { return w * (w + 1U) / 2U; }
+    [[nodiscard]] bool has_kish_weights() const noexcept { return sum_w > 0.0 && sum_w2 > 0.0; }
+    // Kish effective sample size n_eff = (sum g^2)^2 / (sum g^4) when weighted, else raw row count.
+    [[nodiscard]] double effective_rows() const noexcept {
+        if (rows == 0U) return 0.0;
+        if (has_kish_weights()) return (sum_w * sum_w) / sum_w2;
+        return static_cast<double>(rows);
+    }
     [[nodiscard]] double diagonal(std::size_t column) const {
-        return h[layout == MomentLayout::diagonal ? column : column * width + column];
+        if (layout == MomentLayout::diagonal) return h[column];
+        if (layout == MomentLayout::packed_lower) return static_cast<double>(h_packed[column * (column + 1U) / 2U + column]);
+        return h[column * width + column];
+    }
+    // Full width x width lower-triangle double matrix (copy for full, lossless widening for packed_lower).
+    [[nodiscard]] std::vector<double> expand_full() const {
+        if (layout == MomentLayout::full) return h;
+        if (layout != MomentLayout::packed_lower)
+            throw std::invalid_argument("calibration input " + name + " has diagonal layout, cannot expand to full");
+        std::vector<double> out(std::size_t{width} * width, 0.0);
+        for (std::size_t i = 0; i < width; ++i) {
+            const std::size_t base = i * (i + 1U) / 2U;
+            for (std::size_t j = 0; j <= i; ++j) out[i * width + j] = static_cast<double>(h_packed[base + j]);
+        }
+        return out;
     }
 };
 
 class MomentSet {
 public:
-    // max_moment_bytes bounds the resident moments (values_). accumulate() also holds one input's transient `next`
+    // max_moment_bytes bounds the resident moments (bytes_). accumulate() also holds one input's transient `next`
     // buffer outside that bound while it folds a batch in, so the peak is the bound plus one input's moments.
     explicit MomentSet(unsigned threads = 0U, MomentLayout layout = MomentLayout::full,
                        std::size_t max_moment_bytes = std::numeric_limits<std::size_t>::max())
         : threads_(threads ? threads : std::max(1U, std::thread::hardware_concurrency())),
-          layout_(layout), max_values_(max_moment_bytes / sizeof(double)) {}
+          layout_(layout), max_bytes_(max_moment_bytes) {}
 
     [[nodiscard]] MomentLayout layout() const noexcept { return layout_; }
-    [[nodiscard]] std::size_t moment_bytes() const noexcept { return values_ * sizeof(double); }
+    [[nodiscard]] std::size_t moment_bytes() const noexcept { return bytes_; }
 
     // Publish one layer's moments and release its arrays only after a successful
     // write. Registered windows are reusable when replaying the next layer.
@@ -84,7 +118,7 @@ public:
         write(path);
         inputs_.clear();
         index_.clear();
-        values_ = 0;
+        bytes_ = 0;
     }
 
     // Declares (once) or re-finds an input; a second declaration must agree on width and consumers.
@@ -98,15 +132,18 @@ public:
                 throw std::invalid_argument("calibration input redeclared differently: " + std::string(name));
             return entry;
         }
-        const std::size_t stride = layout_ == MomentLayout::diagonal ? 1U : width;
-        if (stride > (max_values_ - values_) / width)
+        const std::size_t need_bytes = entry_bytes(width, layout_);
+        if (need_bytes > max_bytes_ - bytes_)
             throw std::runtime_error("calibration moment memory limit exceeded declaring " + std::string(name));
         InputMoments entry;
         entry.name = std::string(name);
         entry.consumers.assign(consumers.begin(), consumers.end());
         entry.width = width;
         entry.layout = layout_;
-        entry.h.assign(std::size_t{width} * stride, 0.0);
+        if (layout_ == MomentLayout::packed_lower)
+            entry.h_packed.assign(InputMoments::packed_count(width), 0.0F);
+        else
+            entry.h.assign(std::size_t{width} * (layout_ == MomentLayout::diagonal ? 1U : width), 0.0);
         inputs_.push_back(std::move(entry));
         try {
             index_.emplace(inputs_.back().name, inputs_.size() - 1U);
@@ -114,7 +151,7 @@ public:
             inputs_.pop_back();
             throw;
         }
-        values_ += inputs_.back().h.size();
+        bytes_ += need_bytes;
         return inputs_.back();
     }
 
@@ -128,13 +165,16 @@ public:
     void add(std::size_t window, std::span<InputMoments* const> targets, const float* x, std::size_t rows) {
         if (window >= provenance_.windows().size())
             throw std::invalid_argument("calibration rows added for a window that is not registered");
+        if (layout_ == MomentLayout::packed_lower)
+            throw std::invalid_argument("calibration packed_lower layout is read/export only; accumulate in full or diagonal");
         if (targets.empty() || rows == 0U) return;
         const auto width = targets.front()->width;
         const auto values = targets.front()->h.size();
+        const std::size_t need_bytes = values * sizeof(double);
         for (const auto* t : targets)
             if (t->width != width || t->layout != layout_)
                 throw std::invalid_argument("calibration inputs of different widths or layouts");
-        if (values > max_values_ - values_)
+        if (need_bytes > max_bytes_ - bytes_)
             throw std::runtime_error("calibration moment memory limit exceeded accumulating " + targets.front()->name);
         // Growing counts with zeros changes no serialized byte (write pads the same way).
         for (auto* t : targets)
@@ -159,9 +199,111 @@ public:
                 for (std::size_t i = 0; i < values; ++i) t->h[i] += next[i];
         }
         for (auto* t : targets) {
+            if (t->has_kish_weights()) {
+                t->sum_w += static_cast<double>(rows);
+                t->sum_w2 += static_cast<double>(rows);
+            }
             t->window_rows[window] += rows;
             t->rows += rows;
         }
+    }
+
+    // Adds `rows` routed rows weighted by squared router gates g_r^2 (matching RoutedConeMoments::add_routed),
+    // accumulating both H += sum_r g_r^2 x_r x_r^T and the Kish effective-sample-size sums sum_w = sum g_r^2,
+    // sum_w2 = sum g_r^4. Strong exception guarantee as add().
+    void add_gated(std::size_t window, std::span<InputMoments* const> targets, const float* x, const double* gates,
+                   std::size_t rows) {
+        if (window >= provenance_.windows().size())
+            throw std::invalid_argument("calibration rows added for a window that is not registered");
+        if (layout_ == MomentLayout::packed_lower)
+            throw std::invalid_argument("calibration packed_lower layout is read/export only; accumulate in full or diagonal");
+        if (targets.empty() || rows == 0U) return;
+        const auto width = targets.front()->width;
+        const auto values = targets.front()->h.size();
+        const std::size_t need_bytes = values * sizeof(double);
+        for (const auto* t : targets)
+            if (t->width != width || t->layout != layout_)
+                throw std::invalid_argument("calibration inputs of different widths or layouts");
+        if (need_bytes > max_bytes_ - bytes_)
+            throw std::runtime_error("calibration moment memory limit exceeded accumulating " + targets.front()->name);
+        double batch_w = 0.0, batch_w2 = 0.0;
+        for (std::size_t r = 0; r < rows; ++r) {
+            const double g = gates[r];
+            if (!std::isfinite(g)) throw std::invalid_argument("calibration router gate is not finite");
+            const double w = g * g;
+            batch_w += w;
+            batch_w2 += w * w;
+        }
+        for (auto* t : targets)
+            if (t->window_rows.size() <= window) t->window_rows.resize(window + 1U, 0U);
+        if (prepare_hook_) prepare_hook_(0);
+        std::vector<double> next(values, 0.0);
+        if (targets.size() == 1U) std::ranges::copy(targets.front()->h, next.begin());
+        if (layout_ == MomentLayout::diagonal) {
+            for (std::size_t row = 0; row < rows; ++row) {
+                const double w = gates[row] * gates[row];
+                if (w == 0.0) continue;
+                for (std::size_t col = 0; col < width; ++col) {
+                    const double value = x[row * width + col];
+                    next[col] += w * value * value;
+                }
+            }
+        } else {
+            for (std::size_t row = 0; row < rows; ++row) {
+                const double w = gates[row] * gates[row];
+                if (w == 0.0) continue;
+                const float* xr = x + row * width;
+                for (std::size_t i = 0; i < width; ++i) {
+                    const double a = w * static_cast<double>(xr[i]);
+                    if (a == 0.0) continue;
+                    double* dst = next.data() + i * width;
+                    for (std::size_t j = 0; j <= i; ++j) dst[j] += a * static_cast<double>(xr[j]);
+                }
+            }
+        }
+        if (prepare_hook_) prepare_hook_(1);
+        if (targets.size() == 1U) {
+            targets.front()->h.swap(next);
+        } else {
+            for (auto* t : targets)
+                for (std::size_t i = 0; i < values; ++i) t->h[i] += next[i];
+        }
+        for (auto* t : targets) {
+            if (!t->has_kish_weights() && t->rows != 0U) {
+                t->sum_w = static_cast<double>(t->rows);
+                t->sum_w2 = static_cast<double>(t->rows);
+            }
+            t->sum_w += batch_w;
+            t->sum_w2 += batch_w2;
+            t->window_rows[window] += rows;
+            t->rows += rows;
+        }
+    }
+
+    // Publishes a pre-accumulated packed lower triangle (e.g. from RoutedConeMoments) into a packed_lower input with
+    // explicit window attribution and optional Kish weight sums (sum_w, sum_w2; both 0 for unweighted pooled inputs).
+    void set_packed_moments(InputMoments& target, std::size_t window, std::uint64_t rows, double sum_w, double sum_w2,
+                            std::span<const double> lower_packed) {
+        if (window >= provenance_.windows().size())
+            throw std::invalid_argument("calibration packed moments for a window that is not registered");
+        if (layout_ != MomentLayout::packed_lower || target.layout != MomentLayout::packed_lower)
+            throw std::invalid_argument("calibration set_packed_moments requires packed_lower layout");
+        const std::size_t expected = InputMoments::packed_count(target.width);
+        if (!lower_packed.empty() && lower_packed.size() != expected)
+            throw std::invalid_argument("calibration packed lower triangle size mismatch");
+        if (!std::isfinite(sum_w) || !std::isfinite(sum_w2) || sum_w < 0.0 || sum_w2 < 0.0 ||
+            ((sum_w > 0.0) != (sum_w2 > 0.0)))
+            throw std::invalid_argument("calibration Kish weight sums must be finite and both zero or both positive");
+        if (target.window_rows.size() <= window) target.window_rows.resize(window + 1U, 0U);
+        target.h_packed.assign(expected, 0.0F);
+        if (!lower_packed.empty()) {
+            for (std::size_t i = 0; i < expected; ++i) target.h_packed[i] = static_cast<float>(lower_packed[i]);
+        }
+        target.rows = rows;
+        std::fill(target.window_rows.begin(), target.window_rows.end(), std::uint64_t{0});
+        target.window_rows[window] = rows;
+        target.sum_w = sum_w;
+        target.sum_w2 = sum_w2;
     }
     // Test-only seam: called during add() preparation (stage 0 after the counts are grown, stage 1 after the new sums
     // are computed), before anything is published. A throwing hook simulates an allocation failure. Null in production.
@@ -218,6 +360,8 @@ public:
             if (out.find(name)) throw std::invalid_argument("rank join: duplicate input " + std::string(name));
             auto& d = out.declare(name, width, e.consumers);
             d.rows = e.rows;
+            d.sum_w = e.sum_w;
+            d.sum_w2 = e.sum_w2;
             d.window_rows = e.window_rows;
             return d;
         };
@@ -230,12 +374,16 @@ public:
         for (const auto& e : a.inputs_) {
             const auto base = part(e.name, 0);
             if (base.empty()) {
-                copy(e, e.name, e.width).h = e.h;
+                auto& d = copy(e, e.name, e.width);
+                if (a.layout_ == MomentLayout::packed_lower) d.h_packed = e.h_packed;
+                else d.h = e.h;
                 continue;
             }
             const auto* peer = b.find(rank_part_name(base, 1, 2));
             if (!peer) throw std::invalid_argument("rank join: rank 1 lacks " + std::string(base));
-            if (peer->consumers != e.consumers || peer->rows != e.rows || peer->window_rows != e.window_rows)
+            if (peer->consumers != e.consumers || peer->rows != e.rows || peer->window_rows != e.window_rows ||
+                std::bit_cast<std::uint64_t>(peer->sum_w) != std::bit_cast<std::uint64_t>(e.sum_w) ||
+                std::bit_cast<std::uint64_t>(peer->sum_w2) != std::bit_cast<std::uint64_t>(e.sum_w2))
                 throw std::invalid_argument("rank join: rank parts of " + std::string(base) + " disagree");
             joined_b.push_back(peer);
             const std::size_t w0 = e.width, w1 = peer->width, w = w0 + w1;
@@ -243,6 +391,13 @@ public:
             if (a.layout_ == MomentLayout::diagonal) {
                 std::ranges::copy(e.h, d.h.begin());
                 std::ranges::copy(peer->h, d.h.begin() + static_cast<std::ptrdiff_t>(w0));
+            } else if (a.layout_ == MomentLayout::packed_lower) {
+                for (std::size_t i = 0; i < w0; ++i)
+                    std::copy_n(e.h_packed.begin() + static_cast<std::ptrdiff_t>(i * (i + 1U) / 2U), i + 1U,
+                                d.h_packed.begin() + static_cast<std::ptrdiff_t>(i * (i + 1U) / 2U));
+                for (std::size_t i = 0; i < w1; ++i)
+                    std::copy_n(peer->h_packed.begin() + static_cast<std::ptrdiff_t>(i * (i + 1U) / 2U), i + 1U,
+                                d.h_packed.begin() + static_cast<std::ptrdiff_t>((w0 + i) * (w0 + i + 1U) / 2U + w0));
             } else {
                 for (std::size_t i = 0; i < w0; ++i)
                     std::copy_n(e.h.begin() + static_cast<std::ptrdiff_t>(i * w0), i + 1U, d.h.begin() + static_cast<std::ptrdiff_t>(i * w));
@@ -254,7 +409,9 @@ public:
         for (const auto& e : b.inputs_) {
             if (std::ranges::find(joined_b, &e) != joined_b.end()) continue;
             if (!part(e.name, 1).empty()) throw std::invalid_argument("rank join: rank 0 lacks the part of " + e.name);
-            copy(e, e.name, e.width).h = e.h;
+            auto& d = copy(e, e.name, e.width);
+            if (a.layout_ == MomentLayout::packed_lower) d.h_packed = e.h_packed;
+            else d.h = e.h;
         }
         out.check_attribution("rank join");
         return out;
@@ -296,7 +453,11 @@ public:
         static constexpr char digits[] = "0123456789abcdef";
         const auto windows = provenance_.windows().size();
         const auto inputs = std::ranges::count_if(inputs_, select);
-        out << (layout_ == MomentLayout::diagonal ? kDiagonalMomentFileTag : kMomentFileTag) << ' ' << inputs << ' ' << windows << ' '
+        const bool weighted = std::ranges::any_of(inputs_, [&](const InputMoments& e) { return select(e) && e.has_kish_weights(); });
+        const std::string_view file_tag = layout_ == MomentLayout::diagonal
+            ? (weighted ? kWeightedDiagonalMomentFileTag : kDiagonalMomentFileTag)
+            : (weighted ? kWeightedMomentFileTag : kMomentFileTag);
+        out << file_tag << ' ' << inputs << ' ' << windows << ' '
             << provenance_.shingles().size() << '\n';
         for (const auto& w : provenance_.windows()) {
             out << "window ";
@@ -309,6 +470,10 @@ public:
             for (unsigned i = 0; i < 8U; ++i) le[i] = static_cast<char>((h >> (8U * i)) & 0xffU);
             out.write(le.data(), static_cast<std::streamsize>(le.size()));
         }
+        const auto write_hex64 = [&](double v) {
+            const auto bits = std::bit_cast<std::uint64_t>(v);
+            for (int shift = 60; shift >= 0; shift -= 4) out << digits[(bits >> static_cast<unsigned>(shift)) & 15U];
+        };
         std::vector<float> row;
         for (const auto& e : inputs_) {
             if (!select(e)) continue;
@@ -318,11 +483,26 @@ public:
                 out << (w ? "," : "") << (w < e.window_rows.size() ? e.window_rows[w] : std::uint64_t{0});
             out << ' ';
             for (std::size_t c = 0; c < e.consumers.size(); ++c) out << (c ? "," : "") << e.consumers[c];
+            if (weighted) {
+                out << " kish=";
+                if (e.has_kish_weights()) {
+                    write_hex64(e.sum_w);
+                    out << ',';
+                    write_hex64(e.sum_w2);
+                } else {
+                    out << '-';
+                }
+            }
             out << '\n';
             if (layout_ == MomentLayout::diagonal) {
                 row.resize(e.width);
                 std::ranges::transform(e.h, row.begin(), [](double value) { return static_cast<float>(value); });
                 out.write(reinterpret_cast<const char*>(row.data()), static_cast<std::streamsize>(row.size() * sizeof(float)));
+                continue;
+            }
+            if (layout_ == MomentLayout::packed_lower) {
+                out.write(reinterpret_cast<const char*>(e.h_packed.data()),
+                          static_cast<std::streamsize>(e.h_packed.size() * sizeof(float)));
                 continue;
             }
             for (std::size_t i = 0; i < e.width; ++i) {
@@ -340,10 +520,48 @@ public:
         static_assert(sizeof(float) == 4U);
         std::ifstream in(path, std::ios::binary);
         if (!in) throw std::runtime_error("cannot read calibration moments " + path);
-        return read(in, path, max_moment_bytes);
+        return read_impl(in, path, max_moment_bytes, false);
     }
 
     static MomentSet read(std::istream& in, const std::string& path, std::size_t max_moment_bytes) {
+        return read_impl(in, path, max_moment_bytes, false);
+    }
+
+    // Reads full moment files directly into MomentLayout::packed_lower (float32 lower triangle, 4x less host RAM than
+    // MomentLayout::full); diagonal files keep MomentLayout::diagonal. Supports both v4 and v5 (Kish n_eff).
+    static MomentSet read_packed(const std::string& path,
+                                 std::size_t max_moment_bytes = std::numeric_limits<std::size_t>::max()) {
+        static_assert(sizeof(float) == 4U);
+        std::ifstream in(path, std::ios::binary);
+        if (!in) throw std::runtime_error("cannot read calibration moments " + path);
+        return read_impl(in, path, max_moment_bytes, true);
+    }
+
+    static MomentSet read_packed(std::istream& in, const std::string& path, std::size_t max_moment_bytes) {
+        return read_impl(in, path, max_moment_bytes, true);
+    }
+
+private:
+    static std::size_t entry_bytes(std::uint32_t width, MomentLayout layout) noexcept {
+        if (layout == MomentLayout::diagonal) return std::size_t{width} * sizeof(double);
+        if (layout == MomentLayout::packed_lower) return InputMoments::packed_count(width) * sizeof(float);
+        return std::size_t{width} * width * sizeof(double);
+    }
+
+    static double parse_hex64(std::string_view s, const std::string& path) {
+        if (s.size() != 16U) throw std::runtime_error("malformed calibration Kish weight in " + path);
+        std::uint64_t bits = 0;
+        for (const char c : s) {
+            unsigned nib = 0;
+            if (c >= '0' && c <= '9') nib = static_cast<unsigned>(c - '0');
+            else if (c >= 'a' && c <= 'f') nib = static_cast<unsigned>(c - 'a' + 10);
+            else throw std::runtime_error("malformed calibration Kish weight in " + path);
+            bits = (bits << 4U) | nib;
+        }
+        return std::bit_cast<double>(bits);
+    }
+
+    static MomentSet read_impl(std::istream& in, const std::string& path, std::size_t max_moment_bytes, bool prefer_packed) {
         std::string line;
         std::getline(in, line);
         std::istringstream head(line);
@@ -355,9 +573,14 @@ public:
             throw std::runtime_error("calibration moments with window identities but not their token ids (v3): recapture " + path);
         if (tag == "strix-calib-moments/v2")
             throw std::runtime_error("calibration moments with rows not attributed to windows (v2): recapture " + path);
-        if (!(head >> count >> windows >> shingles) || (tag != kMomentFileTag && tag != kDiagonalMomentFileTag))
+        const bool is_full = tag == kMomentFileTag || tag == kWeightedMomentFileTag;
+        const bool is_diag = tag == kDiagonalMomentFileTag || tag == kWeightedDiagonalMomentFileTag;
+        const bool has_kish_field = tag == kWeightedMomentFileTag || tag == kWeightedDiagonalMomentFileTag;
+        if (!(head >> count >> windows >> shingles) || (!is_full && !is_diag))
             throw std::runtime_error("not a calibration moment file: " + path);
-        MomentSet set(1U, tag == kMomentFileTag ? MomentLayout::full : MomentLayout::diagonal, max_moment_bytes);
+        const MomentLayout target_layout = is_diag ? MomentLayout::diagonal
+                                                   : (prefer_packed ? MomentLayout::packed_lower : MomentLayout::full);
+        MomentSet set(1U, target_layout, max_moment_bytes);
         std::vector<WindowId> ids(windows);
         for (auto& w : ids) {
             std::getline(in, line);
@@ -413,6 +636,22 @@ public:
             std::uint64_t rows = 0;
             if (!(fields >> word >> name >> width >> rows >> counts >> consumers) || word != "input" || width == 0U || width > 65536U)
                 throw std::runtime_error("malformed calibration input header in " + path);
+            double sum_w = 0.0, sum_w2 = 0.0;
+            if (has_kish_field) {
+                std::string kish;
+                if (!(fields >> kish) || !kish.starts_with("kish="))
+                    throw std::runtime_error("malformed calibration Kish weight field in " + path);
+                const std::string_view spec(kish.data() + 5U, kish.size() - 5U);
+                if (spec != "-") {
+                    const auto comma = spec.find(',');
+                    if (comma == std::string_view::npos)
+                        throw std::runtime_error("malformed calibration Kish weight pair in " + path);
+                    sum_w = parse_hex64(spec.substr(0, comma), path);
+                    sum_w2 = parse_hex64(spec.substr(comma + 1U), path);
+                    if (!std::isfinite(sum_w) || !std::isfinite(sum_w2) || !(sum_w > 0.0) || !(sum_w2 > 0.0))
+                        throw std::runtime_error("invalid calibration Kish weight values in " + path);
+                }
+            }
             std::vector<std::string> list;
             for (std::size_t at = 0; at <= consumers.size();) {
                 const auto comma = std::min(consumers.find(',', at), consumers.size());
@@ -422,6 +661,8 @@ public:
             if (set.find(name)) throw std::runtime_error("duplicate calibration input " + name + " in " + path);
             auto& e = set.declare(name, width, list);
             e.rows = rows;
+            e.sum_w = sum_w;
+            e.sum_w2 = sum_w2;
             if (counts != "-") {
                 for (std::size_t at = 0; at <= counts.size();) {
                     const auto comma = std::min(counts.find(',', at), counts.size());
@@ -441,6 +682,12 @@ public:
                 std::ranges::copy(row, e.h.begin());
                 continue;
             }
+            if (set.layout_ == MomentLayout::packed_lower) {
+                in.read(reinterpret_cast<char*>(e.h_packed.data()),
+                        static_cast<std::streamsize>(e.h_packed.size() * sizeof(float)));
+                if (!in) throw std::runtime_error("truncated calibration moments in " + path);
+                continue;
+            }
             for (std::size_t i = 0; i < width; ++i) {
                 row.resize(i + 1U);
                 in.read(reinterpret_cast<char*>(row.data()), static_cast<std::streamsize>(row.size() * sizeof(float)));
@@ -452,10 +699,9 @@ public:
         return set;
     }
 
-private:
     unsigned threads_;
     MomentLayout layout_;
-    std::size_t max_values_, values_ = 0;
+    std::size_t max_bytes_, bytes_ = 0;
     Provenance provenance_;
     std::vector<std::vector<std::uint32_t>> window_ids_;  // token ids of each registered window (index = window)
     void (*prepare_hook_)(int) = nullptr;

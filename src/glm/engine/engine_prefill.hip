@@ -30,6 +30,7 @@ void Engine::Impl::layers_forward_seqpar(std::span<const Row> rows, unsigned n_l
     xch->complete(stream);
     hip_ok(hipStreamSynchronize(stream), "seqpar entry");
     if (!seqpar_xch) throw std::logic_error("glm seqpar: channel must be admitted by set_prefill before execution");
+    seqpar_xch->begin_wire();  // clears any count a failed earlier range left (serving keeps the engine)
     const bool fuse = opt.pf_pipeline == 2 && glm::pf::hc_expand_norm_enabled();
     const bool joint_moe = tiles == 2 && glm::pf::aux::enabled("STRIX_GLM_PF_JOINT_MOE") &&
                            !pf->moe_by_row();
@@ -62,7 +63,7 @@ void Engine::Impl::layers_forward_seqpar(std::span<const Row> rows, unsigned n_l
         normed[i] = false;
         // Restore all rows before KDA recurrence, MLA/KV writes, router or
         // any TP column projection. Absolute positions/cache layouts stay intact.
-        seqpar_xch->start_gather(sp_xn, tile, i, half_stream);
+        seqpar_xch->start_gather(sp_xn, tile, i, half_stream, seqpar_xch->layer_image());
     };
     auto post = [&](unsigned i) {
         const auto half_stream = seqpar_xch->compute(i);
@@ -97,7 +98,17 @@ void Engine::Impl::layers_forward_seqpar(std::span<const Row> rows, unsigned n_l
                 // Attention per slot run (a grouped prompt pass): each run is its member's own call (rows, origin,
                 // R) as in its solo prefill; one run (every solo piece) is the unchanged single call.
                 for_slot_runs(c.rows, [&](unsigned r0, unsigned n) {
-                    const CallCtx cs = n == count ? c : CallCtx{&lib, c.rows.subspan(r0, n), c.slot_d + r0, c.pos_d + r0, flag, half_stream, false, nullptr};
+                    CallCtx cs = n == count ? c : CallCtx{&lib, c.rows.subspan(r0, n), c.slot_d + r0, c.pos_d + r0, flag, half_stream, false, nullptr};
+                    cs.index_rank = opt.rank;
+                    cs.index_lane = i;
+                    cs.index_context = seqpar_xch.get();
+                    cs.index_finish = [](void* context, unsigned lane, hipStream_t consumer) {
+                        static_cast<xfer::SeqparExchange*>(context)->finish(lane, consumer);
+                    };
+                    cs.index_gather = n != count ? nullptr : +[](void* context, unsigned lane, std::uint32_t* tokens, std::uint32_t* counts,
+                                         unsigned nr, unsigned width, unsigned origin, unsigned capacity, hipStream_t producer) {
+                        static_cast<xfer::SeqparExchange*>(context)->gather_index_rows(lane, tokens, counts, nr, width, origin, capacity, producer);
+                    };
                     const auto o = off + std::size_t{r0} * kHidden;
                     if (w.kda) pf->kda(w.kdaw, w.kst, cs, x + std::size_t{r0} * kHidden, part + o);
                     else pf->dsa(w.dsaw, w.dst, cs, x + std::size_t{r0} * kHidden, part + o);
@@ -110,8 +121,8 @@ void Engine::Impl::layers_forward_seqpar(std::span<const Row> rows, unsigned n_l
                 pf_router(x, w.moew, log, count, first, half_stream);
                 D::route(log, w.moew.bias, id, wt, count, half_stream);
                 strix::moe_core::route_tap(w.index, count, kTopE, kExperts, id, wt, half_stream);
-                if (pf->moe_by_row()) {
-                    const unsigned B = std::clamp(pf->moe_row_block(), 1U, 8U);
+                if (moe_rows_by_seam(w)) {
+                    const unsigned B = moe_seam_block(w);
                     for (unsigned r = 0; r < count; r += B) {
                         const CallCtx cr{&lib, c.rows.subspan(r, std::min(B, count - r)), slot_d + first + r,
                                          pos_d + first + r, flag, half_stream, false, nullptr};
@@ -214,6 +225,7 @@ void Engine::Impl::layers_forward_seqpar(std::span<const Row> rows, unsigned n_l
         if (l1 == n_layers) seqpar_xch->materialize_last(X, R);
         seqpar_xch->complete();
         hip_ok(hipStreamSynchronize(stream), "seqpar exit");
+        seqpar_xch->wire_verdict();  // BF16 wire: after the exit sync, no extra side-queue synchronization
     } catch (...) {
         try { seqpar_xch->complete(); } catch (...) {}
         throw;
@@ -322,7 +334,7 @@ std::uint32_t Engine::Impl::prefill_chunked(std::uint32_t slot, std::span<const 
                 const auto own = xfer::seqpar_owner(tile, opt.rank);
                 D::hc_final(X + own.elements(kHc * kHidden), hfin + own.elements(), own.count, stream);
                 D::GlmNorm::run(hfin + own.elements(), final_norm, D::WType::BF16, kHidden, kEps, g + own.elements(), own.count, stream);
-                seqpar_xch->start_gather(g, tile, i, stream);
+                seqpar_xch->start_gather(g, tile, i, stream, pair::NormImage::fp32);  // final hidden: FP32
             }
             for (unsigned i = 0; i < tiles; ++i) seqpar_xch->finish(i, stream);
             seqpar_xch->complete();
@@ -448,7 +460,8 @@ bool Engine::Impl::prefill_mtp_advance(std::uint32_t n, Exchange::MergeCtl& ctl,
                     D::hc_final(X + own.elements(kHc * kHidden), hfin + own.elements(), own.count, stream);
                     D::GlmNorm::run(hfin + own.elements(), final_norm, D::WType::BF16, kHidden, kEps,
                                    gathered + own.elements(), own.count, stream);
-                    seqpar_xch->start_gather(gathered, tile, i, stream);
+                    // Final hidden (MTP prompt cache, LM head, drafter seed): FP32 under every wire policy.
+                    seqpar_xch->start_gather(gathered, tile, i, stream, pair::NormImage::fp32);
                 }
                 for (unsigned i = 0; i < tiles; ++i) seqpar_xch->finish(i, stream);
                 seqpar_xch->complete();
@@ -482,7 +495,9 @@ bool Engine::Impl::prefill_mtp_advance(std::uint32_t n, Exchange::MergeCtl& ctl,
             if (pairs != 0) {
                 // The drafter embeds the NEXT prompt row: its provided rows are the run's, one row later.
                 const strix::session::EmbedSplice next_rows = mtp_pair_splice(units.embeds, c0, pairs);
-                mtp_cache(slot, mtp_hidden, tokens.subspan(c0 + 1, pairs), pos0 + c0, true, &next_rows);
+                // Prompt rows run only the layer-45 cache producers unless STRIX_GLM_PF_MTP_TRIM=0 (glm_mtp_trim.hpp);
+                // the flag readback and synchronization per piece are those of the full pass.
+                mtp_prompt_cache(slot, mtp_hidden, tokens.subspan(c0 + 1, pairs), pos0 + c0, &next_rows);
                 unsigned f = 0;
                 hip_ok(hipGetLastError(), "MTP prefill kernels");
                 hip_ok(hipMemcpyAsync(&f, mtp_flag, 4, hipMemcpyDeviceToHost, stream), "MTP prefill flag");
@@ -555,7 +570,7 @@ void Engine::Impl::final_hidden_rows(unsigned R, bool seqpar_forward) {
             D::hc_final(X + own.elements(kHc * kHidden), hfin + own.elements(), own.count, stream);
             D::GlmNorm::run(hfin + own.elements(), final_norm, D::WType::BF16, kHidden, kEps,
                            gathered + own.elements(), own.count, stream);
-            seqpar_xch->start_gather(gathered, tile, i, stream);
+            seqpar_xch->start_gather(gathered, tile, i, stream, pair::NormImage::fp32);  // final hidden: FP32
         }
         for (unsigned i = 0; i < tiles; ++i) seqpar_xch->finish(i, stream);
         seqpar_xch->complete();
@@ -618,7 +633,8 @@ std::vector<Engine::MtpPrefillOut> Engine::Impl::prefill_mtp_group(std::span<con
             const auto& m = members[r.member];
             const auto pairs = static_cast<unsigned>(std::min<std::size_t>(r.count, m.tokens.size() - r.first - 1U));
             if (pairs != 0) {
-                mtp_cache(m.slot, hidden + std::size_t{o} * kHidden, m.tokens.subspan(r.first + 1U, pairs), r.first, true);
+                mtp_prompt_cache(m.slot, hidden + std::size_t{o} * kHidden, m.tokens.subspan(r.first + 1U, pairs), r.first,
+                                 nullptr);
                 unsigned f = 0;
                 hip_ok(hipGetLastError(), "MTP group kernels");
                 hip_ok(hipMemcpyAsync(&f, mtp_flag, 4, hipMemcpyDeviceToHost, stream), "MTP group flag");

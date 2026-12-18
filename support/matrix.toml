@@ -240,7 +240,18 @@ os = "linux"
 function = "reference-rmsnorm"
 state = "implemented"
 sources = ["src/vulkan/core/backend_vulkan.cpp", "src/vulkan/core/rms_norm.comp"]
-note = "PENDING-HARDWARE: compile-only reference RMSNorm. Subgroup and cooperative-matrix properties are per device. Model binding and a real served model are pending."
+note = "PENDING-HARDWARE. Scalar FP32 RMSNorm has a synchronous reference and reusable batches. CPU Vulkan fixtures cover the operator. Model binding and device qualification are pending."
+
+[[support]]
+family = "qwen"
+format = "gguf-ud-q4-k-xl"
+backend = "vulkan"
+arch = "unspecified"
+os = "windows"
+function = "reference-rmsnorm"
+state = "implemented"
+sources = ["src/vulkan/core/backend_vulkan.cpp", "src/vulkan/core/rms_norm.comp"]
+note = "PENDING-HARDWARE. Scalar FP32 RMSNorm has a synchronous reference and reusable batches. CPU Vulkan fixtures cover the operator. Model binding and device qualification are pending."
 
 [[support]]
 family = "deepseek41"
@@ -444,6 +455,30 @@ entrypoint = "strix-cuda-qwen35-decode --model MODEL.gguf --prompt-ids IDS --n-g
 note = "Opt-in CUDA core build. A full-model qualification receipt is pending."
 
 [[support]]
+family = "qwen35"
+format = "gguf-iu4"
+backend = "hip"
+arch = "gfx1151"
+os = "linux"
+function = "serve"
+state = "connected"
+sources = ["apps/hip_qwen35_serve_main.cpp"]
+entrypoint = "strix-hip-qwen35-serve --model MODEL.gguf --bind 127.0.0.1 --port 8080"
+note = "Dedicated HIP dense cohort server. Opt-in family build (STRIX_FAMILY_QWEN35_HIP=ON)."
+
+[[support]]
+family = "qwen35"
+format = "gguf-q8-0"
+backend = "cuda"
+arch = "120"
+os = "windows"
+function = "serve"
+state = "connected"
+sources = ["apps/cuda_qwen35_serve_main.cpp"]
+entrypoint = "strix-cuda-qwen35-serve --model MODEL.gguf --bind 127.0.0.1 --port 8080"
+note = "Dedicated CUDA dense cohort server. Opt-in CUDA core build."
+
+[[support]]
 family = "hy4_flash"
 format = "gguf-q4-k-m"
 backend = "hip"
@@ -517,6 +552,30 @@ entrypoint = "strix-inkling2-mini-hip MODEL.safetensors --prompt TEXT --generate
 note = "Identity receipts on the integrated build are pending."
 
 [[support]]
+family = "inkling2"
+format = "safetensors-nvfp4"
+backend = "hip"
+arch = "gfx1151"
+os = "linux"
+function = "serve"
+state = "connected"
+sources = ["src/inkling2/inkling2_mini_serve.cpp", "src/serve/run.cpp"]
+entrypoint = "strix-serve --model inkling2-mini --backend hip --asset MODEL_DIR --bind 127.0.0.1 --port 8080"
+note = "Common-shell HIP adapter for Inkling 2 Mini. Build with STRIX_INKLING2_SERVE_BACKEND=hip."
+
+[[support]]
+family = "inkling2"
+format = "safetensors-nvfp4"
+backend = "cuda"
+arch = "120"
+os = "windows"
+function = "serve"
+state = "connected"
+sources = ["src/inkling2/inkling2_mini_serve.cpp", "src/serve/run.cpp"]
+entrypoint = "strix-serve --model inkling2-mini --backend cuda --asset MODEL_DIR --bind 127.0.0.1 --port 8080"
+note = "Common-shell CUDA adapter for Inkling 2 Mini. Build with STRIX_INKLING2_SERVE_BACKEND=cuda."
+
+[[support]]
 family = "ernie"
 format = "safetensors-mxfp4-fp8"
 backend = "cpu"
@@ -537,7 +596,7 @@ function = "pair/multi-node"
 state = "connected"
 sources = ["apps/ernie_rank_main.hip","src/ernie/hip/rank_device.hpp","include/strix/ernie/pair_session.hpp"]
 entrypoint = "strix-ernie-rank --rank R --model RANK_COPY_DIR --generate N --chat PROMPT.u32:EXPECT.u32"
-note = "Device pair, layers [0,22) and [22,43) over the pair link. EXACT. Attention limits until the compressor and indexer land: 127 positions (high-compression cache), 2,176 (MLA cache). See the model page."
+note = "Layer pair with 128-row compression and phase-aware sparse indexing from position 2,176. Native identity checks for the revised decode policy are pending."
 
 [[support]]
 family = "ernie"
@@ -549,7 +608,7 @@ function = "serve"
 state = "connected"
 sources = ["src/ernie/serve/session_service.cpp","src/ernie/serve/hip_session.hip","src/serve/run.cpp"]
 entrypoint = "strix-serve --model ernie-5.5-flash-preview -- --rank R --model RANK_COPY_DIR"
-note = "Common-shell adapter on the Strix pair: rank 0 serves HTTP, rank 1 follows. Same attention limits as the pair row. Served receipt pending."
+note = "The common shell runs HTTP on rank 0. Rank 1 follows. Host transforms require current final scores. Served device qualification is pending."
 
 [[consumer]]
 component = "FP16 tall dense core"

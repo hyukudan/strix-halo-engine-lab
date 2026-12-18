@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -193,10 +194,16 @@ struct RoutePlan {
 [[nodiscard]] RoutePlan plan_route(const RouteRequest& request, const Inventory& inventory, const RouteProvider& provider,
                                    const StageCostTable& costs);
 
+// Project only the links for this pair. Keep every port for the host cost graph.
+// A single link retains the original transport spelling and measured fields.
+[[nodiscard]] std::vector<device::Link> planning_links(Spec&, const device::Declaration&,
+                                                        std::string_view from, std::string_view to);
+
 // Native startup uses rank-ordered observations and the resolved transport.
 // It admits the provider's existing route and carries a transfer envelope.
 // Complete-workload predictions use the measured-cost planner.
-[[nodiscard]] Plan resolve_native_route(const Spec&, const std::vector<DeviceFacts>&, const RouteProvider&);
+[[nodiscard]] Plan resolve_native_route(const Spec&, const std::vector<DeviceFacts>&, const RouteProvider&,
+                                        std::span<const device::Link> pair_links = {});
 
 // Contrast with receipts: prediction vs measurement per option label. A miss beyond the stated uncertainty and above
 // 30 % must be explained before the costs are reused.

@@ -1,6 +1,7 @@
 // deepseek41 routed experts on CUDA: A8, device routes, decode GEMVs (gate/up IQ2_XXS + SwiGLU + A8, down Q2_K),
 // the combine and the layer driver. Declared arithmetic: cuda_ds41_moe.hpp and docs/models/deepseek-v4.1/cuda-numeric-identity.md.
 
+#include "../../core/launch_smem.hpp"
 #include "../../core/reduce.cuh"
 #include "ds41_moe_device.cuh"
 #include "moe_core/compact_route_plan.hpp"
@@ -21,12 +22,18 @@ constexpr int kWarps = kThreads / 32;
 constexpr std::uint32_t kMaxRowWordsPerLane = 8;  // weight row <= 8 words per lane (IQ2 hidden <= 7936)
 
 __constant__ std::uint64_t c_iq2_grid[256];
-bool g_grid_ready = false;
 
 void upload_grid() {
-    if (g_grid_ready) return;
-    STRIX_CUDA_CHECK(cudaMemcpyToSymbol(c_iq2_grid, iq2_xxs_grid.data(), sizeof(std::uint64_t) * 256U));
-    g_grid_ready = true;
+    static constexpr int kGridKey = 0;
+    int ready = 0;
+    STRIX_CUDA_CHECK(::strix::cuda_core::launch_smem::context_value(
+        ::strix::cuda_core::launch_smem::current_context(), &kGridKey,
+        [](int& out) {
+            const cudaError_t status = cudaMemcpyToSymbol(c_iq2_grid, iq2_xxs_grid.data(), sizeof(std::uint64_t) * 256U);
+            if (status == cudaSuccess) out = 1;
+            return status;
+        },
+        ready));
 }
 
 // ------------------------------------------------------------------------------------------------------ routes
@@ -155,6 +162,8 @@ __global__ __launch_bounds__(256) void routes_fill_kernel(RouteArgs a, const std
 struct GateUpParams {
     const std::uint8_t* gate;
     const std::uint8_t* up;
+    const std::uint8_t* const* gate_ptrs;
+    const std::uint8_t* const* up_ptrs;
     std::uint64_t expert_stride, row_bytes;
     std::uint32_t hidden, inter;
     const std::uint32_t *experts, *begins, *rows, *slots, *counts;
@@ -187,8 +196,8 @@ __global__ __launch_bounds__(kThreads) void gate_up_gemv_kernel(GateUpParams p) 
     const std::uint32_t lane = threadIdx.x & 31U, warp = threadIdx.x / 32U;
     const std::uint64_t expert = p.experts[j];
     const std::uint32_t b0 = p.begins[j], b1 = p.begins[j + 1U];
-    const std::uint8_t* gate_base = p.gate + expert * p.expert_stride;
-    const std::uint8_t* up_base = p.up + expert * p.expert_stride;
+    const std::uint8_t* gate_base = p.gate_ptrs ? p.gate_ptrs[expert] : p.gate + expert * p.expert_stride;
+    const std::uint8_t* up_base = p.up_ptrs ? p.up_ptrs[expert] : p.up + expert * p.expert_stride;
     std::uint64_t* buf = rowbuf + warp * 2U * words;
     const auto* bytes = reinterpret_cast<const unsigned char*>(buf);
 
@@ -297,6 +306,7 @@ __global__ __launch_bounds__(kThreads) void gate_up_gemv_kernel(GateUpParams p) 
 // ------------------------------------------------------------------------------------------------- decode down
 struct DownParams {
     const std::uint8_t* down;
+    const std::uint8_t* const* down_ptrs;
     std::uint64_t expert_stride, row_bytes;
     std::uint32_t hidden, inter;
     const std::uint32_t *experts, *begins, *slots, *counts;
@@ -350,7 +360,7 @@ __global__ __launch_bounds__(kThreads) void down_gemv_kernel(DownParams p) {
     const std::uint32_t lane = threadIdx.x & 31U, warp = threadIdx.x / 32U;
     const std::uint64_t expert = p.experts[j];
     const std::uint32_t b0 = p.begins[j], b1 = p.begins[j + 1U];
-    const std::uint8_t* base = p.down + expert * p.expert_stride;
+    const std::uint8_t* base = p.down_ptrs ? p.down_ptrs[expert] : p.down + expert * p.expert_stride;
     std::uint32_t* buf = rowbuf + warp * words;
     const auto* bytes = reinterpret_cast<const unsigned char*>(buf);
 
@@ -539,8 +549,7 @@ __global__ __launch_bounds__(kThreads) void canonical_kernel(const float* shared
 
 template <class Kernel>
 void set_smem(Kernel kernel, std::size_t bytes) {
-    if (bytes > 48U * 1024U)
-        STRIX_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)));
+    STRIX_CUDA_CHECK(::strix::cuda_core::launch_smem::ensure_smem(reinterpret_cast<const void*>(kernel), bytes));
 }
 
 std::uint32_t pick_rows(std::uint32_t max_rows) { return max_rows <= 1U ? 1U : max_rows <= 2U ? 2U : max_rows <= 4U ? 4U : 8U; }
@@ -591,7 +600,8 @@ void enqueue_routed_gate_up(const RoutedGateUpView& v, cudaStream_t stream) {
     const std::uint32_t x_stride = v.x.stride ? v.x.stride : v.shape.hidden;
     if (x_stride != v.shape.hidden || (v.act.stride && v.act.stride != v.shape.inter))
         throw std::invalid_argument("ds41 cuda moe gate/up: A8 strides must equal the widths");
-    const GateUpParams p{v.weights.gate, v.weights.up, v.shape.gate_expert_bytes(), v.shape.gate_row_bytes(), v.shape.hidden, v.shape.inter,
+    const GateUpParams p{v.weights.gate, v.weights.up, v.weights.gate_ptrs, v.weights.up_ptrs,
+                         v.shape.gate_expert_bytes(), v.shape.gate_row_bytes(), v.shape.hidden, v.shape.inter,
                          v.routes.experts, v.routes.begins, v.routes.rows, v.routes.slots, v.routes.counts,
                          v.x.codes, v.x.deltas, v.shape.limit, v.act.codes, v.act.deltas, v.act.sums, v.gate_out, v.up_out};
     const std::uint32_t G = v.shape.hidden / 32U, J = (G + 31U) / 32U, words = static_cast<std::uint32_t>(v.shape.gate_row_bytes() / 8U);
@@ -613,7 +623,7 @@ void enqueue_routed_down(const RoutedDownView& v, cudaStream_t stream) {
     check_shape(v.shape);
     if (!v.max_union) return;
     if (v.act.stride && v.act.stride != v.shape.inter) throw std::invalid_argument("ds41 cuda moe down: A8 stride must equal inter");
-    const DownParams p{v.weights.down, v.shape.down_expert_bytes(), v.shape.down_row_bytes(), v.shape.hidden, v.shape.inter,
+    const DownParams p{v.weights.down, v.weights.down_ptrs, v.shape.down_expert_bytes(), v.shape.down_row_bytes(), v.shape.hidden, v.shape.inter,
                        v.routes.experts, v.routes.begins, v.routes.slots, v.routes.counts, v.act.codes, v.act.deltas, v.raw, v.raw1};
     if (v.raw1 && (v.shape.inter != 2304U || v.shape.down_row_bytes() != 9U * 84U))
         throw std::invalid_argument("ds41 cuda moe down: expert TP is declared for inter 2304 (Q2_K)");

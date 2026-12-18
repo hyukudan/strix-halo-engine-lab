@@ -34,7 +34,12 @@ def body(path, marker):
     extract("src/cuda/core/dense/dense_mma.cu", "bool dense_mma_supported(const MmaCall& c)", "cudaError_t dense_mma_launch("))
 text = (root / "src/cuda/core/dense/nvfp4.cu").read_text()
 parts = []
-for begin, end in [("using WorkspaceKey", "template <"), ("cudaError_t ensure_ws(", "__global__ void amax_kernel_bf16"), ("cudaError_t nvfp4_reserve_workspace(", "namespace {")]:
+for begin, end in [
+    ("using WorkspaceKey", "template <"),
+    ("std::map<WorkspaceKey, UniqueHandle<void*, cudaFree>> norm_counters;", "cudaError_t norm_counters_for("),
+    ("cudaError_t ensure_ws(", "__global__ void amax_kernel_bf16"),
+    ("cudaError_t nvfp4_reserve_workspace(", "bool nvfp4_norm_tail_enabled()"),
+]:
     a = text.index(begin)
     parts.append(text[a:text.index(end, a)])
 (out / "workspace.inc").write_text("\n".join(parts))
@@ -63,7 +68,9 @@ parts = [body(big, "struct Table {") + ";", body(big, "struct BigCtx {") + ";",
          body(big, "Scratch& scratch()"), body(big, "cudaError_t bind_device("),
          body(big, "cudaError_t get_table("), body(big, "void dense_big_release("),
          body(big, "BigCtx::~BigCtx()"), body(big, "BigCtx* dense_big_ctx_create()"),
-         body(big, "void dense_big_ctx_destroy("), body(big, "bool dense_big_fast8_supported()"),
+         body(big, "void dense_big_ctx_destroy("), body(big, "bool launch_cache_enabled()"),
+         body(big, "bool dense_big_fast8_supported()"),
+         body(big, "bool dense_big_fast4_supported()"),
          body(big, "bool dense_big_supported(")]
 (out / "audit_big.inc").write_text("\n".join(parts))
 parts = [body(eng, "struct Slot {") + ";", body(eng, "struct Pf {") + " pf;",
@@ -103,9 +110,10 @@ last_prefill_check = text.index("        if (pf_slots < 1 || pf_slots > 2)", a)
 b = text.index(";", last_prefill_check) + 1
 (out / "audit_cli.inc").write_text("void cli(unsigned pf_repeat, unsigned pf_slots) {" + text[a:b] + "}")
 
-# Keep host attribute initialization verbatim, replacing only the kernel symbol/size.
+# Keep host attribute initialization verbatim, replacing only the kernel symbol/size. The ceiling goes through
+# reserve_smem (verbatim too) and the real per-context table; the fixture supplies the context id and the symbol.
 import re
-parts = []
+parts = ["template <class Kernel>\n" + body(big, "cudaError_t reserve_smem(")]
 big8 = "src/cuda/core/lowprec/bound_fp8.cuh"  # the e4m3 launcher moved to the shared low-precision home
 for name, path, marker, stop, kernel in [("big", big, "cudaError_t launch(", "    BigArgs b = a;", 1),
                                          ("big8", big8, "cudaError_t enqueue_bound_fp8(", "    BigArgs b = a;", 2)]:
@@ -113,14 +121,25 @@ for name, path, marker, stop, kernel in [("big", big, "cudaError_t launch(", "  
     text = text[text.index("{", text.index(marker)) + 1:text.index(stop)]
     text = re.sub(r"    using C = [^;]+;", "", text)
     text = re.sub(r"    if \(!epilogue_alias_ok\([^;]+;", "", text)  # argument contract, not attribute initialisation
-    text = re.sub(r"big_kernel(?:_f8)?<[^>]+>", str(kernel), text).replace("C::SMEM", "1")
+    text = re.sub(r"big_kernel(?:_f8)?<[^>]+>", f"audit_symbol({kernel})", text).replace("C::SMEM", "1")
+    assert "reserve_smem(audit_symbol(" in text, "the launcher reserves its shared memory through reserve_smem"
     parts.append("cudaError_t attr_" + name + "() {" + text + "return cudaSuccess; }")
 text = body("src/cuda/core/attn_flash.cu", "cudaError_t attention_prefill_flash(")
+flash_sms = text[text.index("\n", text.index("if (!can_launch_prefill_flash")):text.index("    const FlashPlan pl")]
+parts.append("cudaError_t flash_sms(int& count, bool tail = true) {" +
+             flash_sms.replace("FlashTail::off", "false") + "count = sms; return cudaSuccess; }")
+shape = body("src/cuda/models/qwen/qwen_qsa.cu", "bool graph_shape(")
+qsa_sms = shape[shape.index("\n", shape.index("if (rows > ws.chunk_rows")):shape.index("    shape.rows = rows;")]
+parts.append("bool qsa_sms(std::uint32_t& result) {" + qsa_sms + "result = sms; return true; }")
 a = text.index("const dim3 grid(pl.jobs);") + len("const dim3 grid(pl.jobs);")
 text = re.sub(r"flash_kernel<\w+><<<.*?\);", "", text[a:text.index("    return cudaGetLastError();", a)], flags=re.S)
 text = re.sub(r"smem_bytes<\w+>\(\)", "1", re.sub(r"flash_kernel<\w+>", "3", text)).replace("FlashPipe::swz3", "1")
 parts.append("cudaError_t attr_flash(int pipe) {" + text + "return cudaSuccess; }")
 (out / "audit_attributes.inc").write_text("\n".join(parts))
+served = "apps/cuda_qwen_serve_main.cu"
+(out / "audit_draft.inc").write_text(
+    body(served, "void plan_draft(") + "\n" +
+    body(served, "void draft(std::span<const std::uint32_t>").replace(" override", ""))
 text = (root / "apps/hip_qwen35_spec_main.hip").read_text()
 a = text.index("    std::size_t bad =")
 b = text.index(";", a) + 1
@@ -143,15 +162,22 @@ parts = [engine_method(decode, "void CudaEngine::Impl::reset() {"),
          engine_method(decode, "void CudaEngine::Impl::window_prologue("),
          engine_method(decode, "RowsOut CudaEngine::Impl::forward("),
          engine_method(verify, "RowsOut CudaEngine::Impl::forward_fed("),
+         engine_method(decode, "RowsOut CudaEngine::Impl::forward_top_fed("),
          engine_method(decode, "RowsOut CudaEngine::Impl::run_rows("),
          engine_method(decode, "void CudaEngine::Impl::commit_rows("),
          body(eng, "[[nodiscard]] bool decode8_on()"), body(eng, "[[nodiscard]] bool q4_on()"),
-         body(eng, "[[nodiscard]] bool shadow_on()"),
+         body(eng, "[[nodiscard]] bool shadow_on()"), body(eng, "[[nodiscard]] std::uint32_t& decode_valid_end()"),
          engine_method(decode, "void CudaEngine::Impl::decode8_catch_up()")]
+# Exercise the same prefix selection and publication as a successful large prefill.
+parts += [body(eng, "[[nodiscard]] bool attn8_on()"),
+          "void prefill_big(std::uint32_t n) {\n" +
+          extract(prefill, "    if (attn8_on()) {\n        pf_shadow_init();", "    const std::uint32_t nslots") +
+          extract(prefill, "    committed += n;", "    RowsOut o;") + "}"]
 code = "\n".join(parts)
-for view in ("Linear", "Tree", "FedRows"):
+# FedRows: forward_fed (MTP feed slots) and forward_top_fed (the previous window's argmax).
+for view, uses in (("Linear", 1), ("Tree", 1), ("FedRows", 2)):
     launch = f"si::enqueue(&d_step->step, si::{view}"
-    assert code.count(launch) == 1, launch
+    assert code.count(launch) == uses, launch
     code = code.replace(launch, f"mock_enqueue(&d_step->step, si::{view}")
 (out / "window.inc").write_text(r'''
     StepUpload step_storage{};

@@ -2,7 +2,7 @@
 
 #include "core/lowprec_hip/iu8_wmma.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
-#include "strix/hip_qwen_dpp_reduce.hpp"
+#include "strix/hip_wave32_dpp.hpp"
 #include "strix/levers.hpp"
 #include "strix/hip_dense_trellis.hpp"
 #include "strix/compact_prefill_storage.hpp"
@@ -49,6 +49,7 @@
 #include "strix/decode_projection_group.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/core/pack_residency.hpp"
+#include "strix/core/q8_grouped_rows.hpp"
 #include "strix/core/q8_lane_policy.hpp"
 #include "strix/projection_role_policy.hpp"
 #include "strix/prompt_tail_plan.hpp"
@@ -159,7 +160,7 @@ __device__ __forceinline__ void group_rows(const Segments& s, std::uint32_t g, s
 
 // Lane ^ D: shared exact exchange for distance 16; retain the existing row-local DPP.
 template <unsigned D> __device__ __forceinline__ float lane_xor(float v) {
-    if constexpr (D == 16U) return strix::qwen_dpp::xor32<16U>(v);
+    if constexpr (D == 16U) return strix::hip_wave32_dpp::xor32<16U>(v);
     else return __int_as_float(STRIX_HIP_MOV_DPP_ROW_SHARE_XMASK(__float_as_int(v), 0x160 | static_cast<int>(D), 0xf, 0xf, false));
 }
 
@@ -514,16 +515,24 @@ __global__ __launch_bounds__(rows_threads_of<Site>()) void project_rows_kernel(S
             }
         } else if constexpr (requires { Site::planes4; }) {
             Format::rows(site.segments, g, site.outputs, width, w, site.packed_segments);
+        } else if constexpr (requires { site.feature_offset(0U); }) {
+            // A subset of whole 256-feature chunks of a wider resident row.
+            static_assert(!Staged && !Q6);
+            Format::rows(site.segments, g, site.outputs, site.resident_width, w);
         } else Format::rows(site.segments, g, site.outputs, width, w);
+        const auto feature = [&](unsigned at) {
+            if constexpr (requires { site.feature_offset(at); }) return site.feature_offset(at);
+            else return at;
+        };
         float v[N]{};
         typename Format::template Fetch<Outs> next[Depth];
 #pragma unroll
-        for (unsigned d = 0; d < Depth; ++d) if (8U * lane + 256U * d < width) next[d].load(w, 8U * lane + 256U * d);
+        for (unsigned d = 0; d < Depth; ++d) if (8U * lane + 256U * d < width) next[d].load(w, feature(8U * lane + 256U * d));
         for (std::uint32_t base = 8U * lane; base < width; base += 256U) {
             const auto current = next[0];
 #pragma unroll
             for (unsigned d = 1; d < Depth; ++d) next[d - 1U] = next[d];
-            if (base + 256U * Depth < width) next[Depth - 1U].load(w, base + 256U * Depth);
+            if (base + 256U * Depth < width) next[Depth - 1U].load(w, feature(base + 256U * Depth));
             float coefficient[Outs][8];
 #pragma unroll
             for (unsigned o = 0; o < Outs; ++o) {
@@ -536,7 +545,7 @@ __global__ __launch_bounds__(rows_threads_of<Site>()) void project_rows_kernel(S
             for (unsigned r = 0; r < Rows; ++r) {
                 float x[8];
                 if constexpr (Staged) load8(reinterpret_cast<const Input*>(q8_rows_lds) + r * width + base, x);
-                else load8(direct_input(site, r, g * Outs) + base, x);
+                else load8(direct_input(site, r, g * Outs) + feature(base), x);
 #pragma unroll
                 for (unsigned o = 0; o < Outs; ++o)
 #pragma unroll
@@ -1437,7 +1446,7 @@ __device__ __forceinline__ void dense_a8_quantize_lane(float x, std::int8_t* cod
     const bool bad = __ballot(!isfinite(x)) != 0;
     float amax = fabsf(x);
 #pragma unroll
-    for (int d = 16; d != 0; d /= 2) amax = fmaxf(amax, strix::qwen_dpp::xor32(amax, d));
+    for (int d = 16; d != 0; d /= 2) amax = fmaxf(amax, strix::hip_wave32_dpp::xor32(amax, d));
     const bool tiny = amax > 0.0F && amax < 0x1p-119F;
     const float scale = bad ? __uint_as_float(kDenseA8CanonicalNan) : amax == 0.0F || tiny ? 1.0F : __fdiv_rn(amax, 127.0F);
     const float rounded = bad || tiny ? 0.0F : rintf(__fdiv_rn(x, scale));
@@ -2333,6 +2342,32 @@ template <class Site> void launch(const Site& site, bool a8, hipStream_t stream,
             if (!stepped) start(project_rows_kernel<Site, Outs, false>, groups_for(Outs, kWaves), kThreads, 0U, site);
         }
     }
+}
+
+// Row groups in one launch (grouped-rows sites: Site::grouped_rows, the site addresses row r of group blockIdx.y
+// itself; plan and admission in strix/core/q8_grouped_rows.hpp). Each group is the window launch() would project
+// with the BF16 VOPD wide kernel for a site of Site::rows rows: the same kernel body, block shape and per-row chains
+// and trees, so every stored value has the bits of the per-group launches; only the launch count changes. Declines
+// (returns false, nothing launched) wherever launch() would pick another form, so the caller keeps its walk.
+template <class Site> constexpr bool grouped_vopd_site() {
+    if constexpr (requires { Site::grouped_rows; })
+        return Site::grouped_rows && Site::rows > 8U && Site::rows % 16U == 0U && sizeof(typename Site::Input) == 2U &&
+            fused_fma_of<Site>() && !paired_store_of<Site>() && !head_input_of<Site>() && !short_k_q8_of<Site>();
+    else return false;
+}
+template <class Site>
+    requires(grouped_vopd_site<Site>())
+bool launch_grouped_rows(const Site& site, std::uint32_t groups, bool a8, hipStream_t stream) {
+    // bound_count() is a std::uint64_t: only "any bound" matters, so no narrowing (-Wshorten-64-to-32).
+    std::uint64_t bound = 0U;
+#if defined(STRIX_Q8_ROWS_ROT_LUT)
+    bound = hip_rot_lut::bound_count();
+#endif
+    if (!::strix::core::q8_grouped_rows::admits(a8, lane_admits(site), wide_kernel(), wide_stage(), bound != 0U ? 1U : 0U, groups))
+        return false;
+    constexpr auto kernel = project_wide_rows_vopd_bf16_kernel<Site>;
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, dim3((site.outputs + 3U) / 4U * (Site::rows / 16U), groups), dim3(128U), 0U, stream, site);
+    return true;
 }
 
 // Prefer the alternate weight view for narrow decode. Other schedules and

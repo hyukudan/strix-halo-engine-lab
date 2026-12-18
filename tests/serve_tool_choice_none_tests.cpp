@@ -147,6 +147,8 @@ int main() try {
     const std::string ds_call = "<" + d + " calls>\n<" + d + " invoke name=\"get_weather\">\n<" + d + " parameter name=\"city\" string=\"true\">Oslo</" + d +
         " parameter>\n</" + d + " invoke>\n</" + d + " calls>";
     withheld("deepseek", parse_deepseek_v41_output("Checking.\n\n" + ds_call, false, Json()), deepseek_v41_tool_marker, true, false);
+    const auto adjacent = parse_deepseek_v41_output("Checking." + ds_call, false, Json());
+    check(adjacent.content == "Checking." && adjacent.tool_calls.size() == 1, "adjacent DSML marker");
     withheld("deepseek bare", parse_deepseek_v41_output(ds_call, false, Json()), deepseek_v41_tool_marker, false, false);
     withheld("deepseek cut", parse_deepseek_v41_output("Checking.\n\n<" + d + " calls>\n<" + d + " invoke name=\"get_w", false, Json()), deepseek_v41_tool_marker, true, false);
 #endif

@@ -10,8 +10,38 @@
 #include "strix/fast_profile.hpp"
 
 #include <cstdlib>
+#include <string>
 
 namespace strix::ds41::fast_profile {
+// The device, rank vote and cache namespace must observe the same startup intent.
+struct DraftArms {
+    bool want_single_ob = strix::envcfg::flag("STRIX_DS41_FAST_SINGLE_OB", false);
+    bool want_dense_a8 = strix::envcfg::flag("STRIX_DS41_FAST_DENSE_A8", false);
+    bool want_shared_a8 = strix::envcfg::flag("STRIX_DS41_FAST_SHARED_A8", false);
+    bool want_hc_bf16 = strix::envcfg::flag("STRIX_DS41_FAST_HC_BF16", false);
+    bool want_full_peer_lead = strix::envcfg::flag("STRIX_DS41_FAST_FULL_PEER_LEAD", false);
+    bool want_half_bf16 = strix::envcfg::flag("STRIX_DS41_FAST_HALF_BF16", false);
+    bool want_proj_wmma = strix::envcfg::flag("STRIX_DS41_FAST_PROJECTION_WMMA", false);
+    bool want_router_wmma = strix::envcfg::flag("STRIX_DS41_FAST_ROUTER_WMMA", false);
+
+    [[nodiscard]] std::string identity() const {
+        std::string id;
+        if (want_single_ob) id += "+single_ob";
+        if (want_dense_a8) id += "+dense_a8";
+        if (want_shared_a8) id += "+shared_a8";
+        if (want_hc_bf16) id += "+hc_bf16";
+        if (want_proj_wmma) id += "+proj_wmma";
+        if (want_router_wmma) id += "+router_wmma";
+        if (want_half_bf16) id += "+half_bf16";
+        if (want_full_peer_lead) id += "+full_peer_lead";
+        return id.empty() ? id : "d1-draft-v1" + id;
+    }
+};
+inline const DraftArms& draft_arms() {
+    static const DraftArms arms;
+    return arms;
+}
+
 inline constexpr strix::fast_profile::Member kMembers[] = {
     {"STRIX_DS41_FAST_ATTN", "2", "ds41-attn-bf16flash-v1", "1 2"},
     {"STRIX_DS41_FAST_MOE", "1", "ds41-moe-relaxed-v1"},
@@ -27,6 +57,11 @@ inline bool dense_on() { const char* v = strix::fast_profile::lever(kBundle, kMe
 // FP16 WMMA core (STRIX_DS41_FAST_ENGRAM=1, policy ds41-engram-f16wmma-v1; src/hip_ds41_layer.hip). Changes logits.
 inline constexpr strix::fast_profile::Member kEngram{"STRIX_DS41_FAST_ENGRAM", "1", "ds41-engram-f16wmma-v1"};
 inline bool engram_on() { return strix::fast_profile::switch_on(strix::envcfg::text(kEngram.env)); }
+// Schedule only. Never select FAST arithmetic or join a profile bundle implicitly.
+inline bool overlap_engram(bool fast_engram) {
+    return fast_engram && strix::envcfg::flag("STRIX_DS41_PREFILL_OVERLAP_ENGRAM", false, strix::EnvFlagMatch::exact);
+}
+
 // Explicit FAST lever, not a bundle member until its qualification receipt: the prefill shared expert on the FAST dense
 // core (STRIX_DS41_FAST_SHARED=1, policy ds41-shared-f16-v1; src/hip_deepseek41_prefill.hip Op::shared_expert). Changes logits.
 inline constexpr strix::fast_profile::Member kShared{"STRIX_DS41_FAST_SHARED", "1", "ds41-shared-f16-v1"};

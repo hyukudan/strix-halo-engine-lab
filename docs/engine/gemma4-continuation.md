@@ -125,6 +125,19 @@ views and arithmetic/reduction order. Slot snapshots also include hidden/taps,
 logits, canonical history, output IDs, pending ID and sampler/policy state.
 These are full rollback copies, with no page-sharing claim.
 
+SessionEngine keeps one pre-write checkpoint per affected lane across all
+chunks of a staged operation. The coordinator owns rollback when called
+directly. Cache pressure can decline optional retention before copying KV.
+A required rollback checkpoint is independent of that decision. The cohort
+cache checks token and hidden metadata plus the minimum physical K/V and
+tag storage against its byte budget before forking. It charges the captured
+copy using the actual payload size.
+
+The device digest starts with the frontier. For an empty stream that is the
+entire input. Otherwise each producer contributes its live tags, keys and
+values in logical position order, including across sliding-ring wrap.
+`STRIX_G4_DIGEST_BATCH=0` selects the scalar reader for comparison.
+
 A scalar input call restores its entire original boundary even if an earlier
 chunk committed before a later evaluation/publication failed. Grouped work
 protects every attempted continuation lane. A failed grouped call returns
@@ -331,7 +344,7 @@ No HTTP fields, global conversation keys or session-string inference are added.
 Model/arithmetic identity comes from the actual backend identity (model/rotary
 assets, arithmetic and effective configuration), plus the complete-turn state
 schema. Missing model/rotary/backend identity declines. This mode supports `host-reference` / `g4-v1` and the bounded exact native
-profile below, without any configured drafter. Native input activation alone
+profile below. A legacy request may have a bound drafter. Native input activation alone
 never enables completed-turn retention. Backend/assets must remain immutable for the Api
 lifetime; a changed backend identity is declined before lookup and sealing.
 Tokens must extend the complete **actually evaluated** stored prefix. Text
@@ -344,8 +357,7 @@ Those two-turn histories miss; no renderer change or thinking-hit claim is made.
 ChatJob freezes terminal admission facts before `take()` moves the result.
 Continuation runs before final admission. The pre-commit hook requires a
 successful final stop/length boundary, with cancellation/disconnect, no-store,
-incomplete thinking, unfinished tool/control content and configured drafters
-all excluded.
+incomplete thinking and unfinished tool or control content all excluded.
 The current parser does not expose an empty open reasoning channel. Therefore
 control-bearing generated content is conservatively declined, except whole
 EOS/turn terminal markers. A successful budget-answer continuation with ordinary
@@ -423,9 +435,10 @@ decode attention, active exact prefill linears, F32 KV and no EXL3 tensors.
 A8, WMMA prefill, changed attention/core order, changed model identities and
 invalid typed options refuse before device allocation. Actual executor stats
 must also confirm exact arithmetic before the capability is exposed. Arbitrary
-identity text cannot override this route check. Any configured drafter factory
-still disables input continuation and terminal commit at SessionEngine admission,
-including when a particular request disables drafting.
+identity text cannot override this route check. A configured drafter factory
+disables input continuation, including when a particular request disables
+drafting. Terminal commit on a completed legacy request retires its drafter
+before sealing. A later request must seed a fresh drafter or start cold.
 
 Input/append/resume and terminal sealing use the same Coordinator and existing
 ForwardPlan/DeviceBackend/DeviceTarget. Teacher forcing consumes every input ID,

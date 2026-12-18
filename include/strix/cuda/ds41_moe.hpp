@@ -13,12 +13,31 @@
 //  - the gate/up epilogue is swiglu_clamped (declared_exp) then quantize_a8 per 32 outputs;
 //  - the combine is y = (shared + low) + high over the row's slots in ascending expert id, low = ids < split.
 
+#include "strix/core/rot_lut225.hpp"
+#include "strix/core/rot_lut275.hpp"
+#include "strix/core/rot_lut325.hpp"
 #include "strix/cuda/ds41_common.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 
 namespace strix::ds41::cuda {
+
+// Separate from the token transaction limit. Prompt holds use physical unions.
+inline constexpr std::uint32_t kMaxTierPromptRows = 4096U;
+
+// Routed expert storage format for CUDA DS41 (TierSite, ExpertSweep, MoeLayer).
+// Default gguf_iq2_q2k keeps incumbent IQ2_XXS/Q2_K bit-identical.
+enum class RoutedFormat : std::uint8_t {
+    gguf_iq2_q2k = 0,    // incumbent: gate/up IQ2_XXS, down Q2_K
+    rot_lut275 = 1,      // gate/up/down rot-lut275 (704 B/tile; 12,165,120 B/expert at DS41 5120x2304)
+    rot_lut325 = 2,      // gate/up/down rot-lut325 (832 B/tile; 14,376,960 B/expert at DS41 5120x2304)
+    rot_lut275_325 = 3,  // intra-layer mixed: gate/up rot-lut275 + down rot-lut325 (12,902,400 B/expert)
+    rot_lut225 = 4,      // gate/up/down rot-lut225 (576 B/tile; 9,953,280 B/expert at DS41 5120x2304)
+    rot_lut225_275 = 5,  // intra-layer mixed: gate/up rot-lut225 + down rot-lut275 (10,690,560 B/expert)
+    rot_lut225_325 = 6,  // intra-layer mixed: gate/up rot-lut225 + down rot-lut325 (11,427,840 B/expert)
+};
 
 // Geometry of the routed experts of one layer. hidden and inter are multiples of 256.
 struct MoeShape {
@@ -27,10 +46,34 @@ struct MoeShape {
     std::uint32_t experts = 384;
     std::uint32_t top_k = 6;
     float limit = 10.0F;  // swiglu_limit
+    RoutedFormat format = RoutedFormat::gguf_iq2_q2k;
+    [[nodiscard]] constexpr bool is_rot_lut() const noexcept { return format != RoutedFormat::gguf_iq2_q2k; }
+    [[nodiscard]] constexpr unsigned gate_up_bits() const noexcept {
+        return format == RoutedFormat::rot_lut325 ? 325U
+             : (format == RoutedFormat::rot_lut275 || format == RoutedFormat::rot_lut275_325) ? 275U
+             : (format == RoutedFormat::rot_lut225 || format == RoutedFormat::rot_lut225_275 ||
+                format == RoutedFormat::rot_lut225_325) ? 225U : 0U;
+    }
+    [[nodiscard]] constexpr unsigned down_bits() const noexcept {
+        return (format == RoutedFormat::rot_lut225) ? 225U
+             : (format == RoutedFormat::rot_lut275 || format == RoutedFormat::rot_lut225_275) ? 275U
+             : (format == RoutedFormat::rot_lut325 || format == RoutedFormat::rot_lut275_325 ||
+                format == RoutedFormat::rot_lut225_325) ? 325U : 0U;
+    }
     [[nodiscard]] std::uint64_t gate_row_bytes() const noexcept { return std::uint64_t{hidden} / 256U * 66U; }  // IQ2_XXS
     [[nodiscard]] std::uint64_t down_row_bytes() const noexcept { return std::uint64_t{inter} / 256U * 84U; }   // Q2_K
-    [[nodiscard]] std::uint64_t gate_expert_bytes() const noexcept { return gate_row_bytes() * inter; }
-    [[nodiscard]] std::uint64_t down_expert_bytes() const noexcept { return down_row_bytes() * hidden; }
+    [[nodiscard]] std::uint64_t gate_expert_bytes() const noexcept {
+        if (gate_up_bits() == 225U) return ::strix::core::rot_lut225::Shape{inter, hidden, 1U}.bytes();
+        if (gate_up_bits() == 275U) return ::strix::core::rot_lut275::Shape{inter, hidden, 1U}.bytes();
+        if (gate_up_bits() == 325U) return ::strix::core::rot_lut325::Shape{inter, hidden, 1U}.bytes();
+        return gate_row_bytes() * inter;
+    }
+    [[nodiscard]] std::uint64_t down_expert_bytes() const noexcept {
+        if (down_bits() == 225U) return ::strix::core::rot_lut225::Shape{hidden, inter, 1U}.bytes();
+        if (down_bits() == 275U) return ::strix::core::rot_lut275::Shape{hidden, inter, 1U}.bytes();
+        if (down_bits() == 325U) return ::strix::core::rot_lut325::Shape{hidden, inter, 1U}.bytes();
+        return down_row_bytes() * hidden;
+    }
     [[nodiscard]] std::uint64_t expert_bytes() const noexcept { return 2U * gate_expert_bytes() + down_expert_bytes(); }
 };
 
@@ -41,6 +84,16 @@ struct ExpertWeights {
     const std::uint8_t* gate = nullptr;
     const std::uint8_t* up = nullptr;
     const std::uint8_t* down = nullptr;
+    // Optional device pointer tables [local_expert] for non-contiguous device-resident experts (C05):
+    // when non-null, expert e reads gate_ptrs[e] / up_ptrs[e] / down_ptrs[e] directly (no D2D staging copy).
+    const std::uint8_t* const* gate_ptrs = nullptr;
+    const std::uint8_t* const* up_ptrs = nullptr;
+    const std::uint8_t* const* down_ptrs = nullptr;
+    // Optional pinned host pointers for RAM-resident experts (C02): when device pointers are null and
+    // host_gate is non-null, ExpertSweep copies directly via H2D instead of reading from the file.
+    const std::uint8_t* host_gate = nullptr;
+    const std::uint8_t* host_up = nullptr;
+    const std::uint8_t* host_down = nullptr;
 };
 
 // Window routes in device memory (build_window_routes / restrict_routes of ds41_moe.hpp): the union experts in
@@ -152,8 +205,27 @@ struct MoeLayerView {
     std::uint32_t capacity = 0;
     std::uint32_t grouped_min_rows = 64;
     float* raw1 = nullptr;                 // expert TP: rank 1's K-half parts [rows * top_k][hidden] (decode GEMVs only)
+    const float* x_f32 = nullptr;          // F32 post-norm MoE input [rows][hidden] (required when shape.is_rot_lut())
 };
 void enqueue_moe_layer(const MoeLayerView& view, cudaStream_t stream);
+
+// Shared CUDA rot-lut275 / rot-lut325 routed workspace and launchers used by TierSite, ExpertSweep and MoeLayer.
+struct RotLutWorkspace {
+    std::int8_t* x_codes = nullptr;
+    float* x_steps = nullptr;
+    float* act = nullptr;
+    std::int8_t* a_codes = nullptr;
+    float* a_steps = nullptr;
+    float* pair_out = nullptr;
+};
+[[nodiscard]] std::size_t rot_lut_workspace_bytes(std::uint32_t capacity, const MoeShape& shape) noexcept;
+[[nodiscard]] RotLutWorkspace rot_lut_workspace_views(void* base, std::uint32_t capacity, const MoeShape& shape) noexcept;
+void enqueue_rot_lut_stage_input(const MoeShape& shape, const float* x_f32, std::uint32_t rows,
+                                 const RotLutWorkspace& ws, cudaStream_t stream);
+void enqueue_rot_lut_range(const MoeShape& shape, const ExpertWeights& weights, std::uint32_t bank_experts,
+                           const MoeRoutes& routes, std::uint32_t max_union, std::uint32_t rows,
+                           const RotLutWorkspace& ws, float* raw, cudaStream_t stream, bool tiled_prompt = false,
+                           bool compact = false);
 // The parts of a layer workspace (routes, the A8 activations of every slot, scratch), for taps and for running the
 // sites one by one.
 struct MoeLayerScratch {
@@ -176,6 +248,7 @@ struct MoeRange {
     // timing (optional, with ready): recorded on the stream just before / after the wait for ready, so their elapsed
     // time is the time the stream sat idle waiting for the range's copy (null: not recorded)
     cudaEvent_t wait_begin = nullptr, wait_end = nullptr;
+    cudaEvent_t consumed = nullptr;  // last down read, before reusing a bounded slot
 };
 struct MoeRangesView {
     MoeLayerView layer;                      // weights unused
@@ -183,6 +256,9 @@ struct MoeRangesView {
     std::uint32_t* mapped_ids = nullptr;     // [capacity][top_k] scratch (with perm)
     const MoeRange* ranges = nullptr;
     std::uint32_t range_count = 0;
+    // Eager streaming: acquire one group after the preceding down was submitted.
+    std::function<MoeRange(std::uint32_t)> acquire;
+    cudaEvent_t shared_join = nullptr;
 };
 void enqueue_moe_layer_ranges(const MoeRangesView& view, cudaStream_t stream);
 

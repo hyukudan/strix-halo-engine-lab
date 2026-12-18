@@ -55,6 +55,27 @@ struct QsaPanelScoreTile {
         const unsigned n = strip_count(blocks), s = strips(blocks);
         return n / s + (n % s != 0U);
     }
+    // Pool-aware plan. The strip count above is the plan of the packed BF16 pool image: `strips` 64-key strips are
+    // the key chunk every CTA of one grid row reads (strips * 64 * 128 values). The FP32 pool container holds the same
+    // keys in twice the bytes, so one strip of it is the key chunk of two packed strips. The plan is a byte budget of
+    // that chunk: an FP32 pool takes half the packed strips (never below one), which keeps its chunk at the bytes
+    // the packed plan has at the same length. From 128 strips (8,129 blocks) the packed plan stages two strips per CTA;
+    // the FP32 pool then keeps the one-strip grid of the short calls up to 255 strips (P16384 of a 32K prompt: 8,192
+    // blocks, 128 chunks of one strip instead of 64 chunks of two) and takes two strips where packed takes four. Only
+    // the grid changes: every 16 x 16 tile, its K16 order and the head order are the same,
+    // so scores and maxima keep their bits for either pool image.
+    static constexpr unsigned key_value_bytes(bool packed) { return packed ? 2U : 4U; }
+    static constexpr unsigned strips(unsigned blocks, bool packed) {
+        return std::max(1U, strips(blocks) * key_value_bytes(true) / key_value_bytes(packed));
+    }
+    static constexpr unsigned chunks(unsigned blocks, bool packed) {
+        const unsigned n = strip_count(blocks), s = strips(blocks, packed);
+        return n / s + (n % s != 0U);
+    }
+    // Key bytes one CTA column re-reads per grid row (kDim values per key).
+    static constexpr unsigned chunk_key_bytes(unsigned blocks, bool packed, unsigned key_dim) {
+        return strips(blocks, packed) * strip_blocks * key_dim * key_value_bytes(packed);
+    }
 };
 
 // One ordered attend tile keeps four 16-column query groups on one KV head.
@@ -67,6 +88,88 @@ struct QsaAttendEightRowTile {
         return eight_heads && ordered_batch && forced_splits <= 1U && cap == 0U;
     }
 };
+
+// Work of the batched eight-head attend (attend_body) for one tile of `rows` prompt rows over one KV head. Every wave pair
+// of the workgroup runs every chunk (four union blocks, the last one padded) of the tile's union, and a row that did not
+// select a block of the chunk still runs it with masked (-inf) scores. A wave pair holds 16 columns = 16 / rows query heads
+// x rows, so a KV head's eight query heads x `rows` rows take rows / 2 wave pairs (TR=4: G=2, TR=8: G=4).
+//   compute (wave-pair chunk steps: QK + softmax + PV WMMA) = rows / 2 x chunks(|union of the rows|)
+//   KV traffic (chunk fetches, 16 K + 16 V slots)          = chunks(|union of the rows|)
+// The eight-row union U8 is the union of its two four-row halves Ua, Ub, so max(|Ua|, |Ub|) <= |U8| <= |Ua| + |Ub|. Against
+// the two four-row tiles of the same rows, TR=8 therefore runs at least as many compute steps (equal only when both
+// halves select the same blocks) and saves at most half of the chunk fetches:
+//   compute ratio = 4 chunks(U8) / (2 (chunks(Ua) + chunks(Ub))) >= 1,   fetch ratio = chunks(U8) / (chunks(Ua) + chunks(Ub)) >= 1/2.
+// So TR=8 wins only while the attend is fetch-bound and the inflation stays below two; on a compute-bound attend (the
+// block-tiled image makes the fetches cheaper still) it loses by the inflation. STRIX_QPF2K_QSA_UNION_STATS=1 reports the
+// inflation of the tile height that ran (half_chunks, tile_inflation). Host and device code.
+struct QsaAttendTileWork {
+    static constexpr unsigned chunks(unsigned union_blocks) { return (union_blocks + 3U) / 4U; }
+    static constexpr unsigned wave_pairs(unsigned rows) { return rows / 2U; }   // eight-head form: 8 heads x rows / 16
+    static constexpr unsigned long long compute_steps(unsigned rows, unsigned union_blocks) {
+        return static_cast<unsigned long long>(wave_pairs(rows)) * chunks(union_blocks);
+    }
+    // Membership bits of a union pair (bit r: row r of the tile selected the block) restricted to the lower / upper half
+    // of a `rows`-row tile: whether the half-height tile of those rows has the block in its own union.
+    static constexpr unsigned half_mask(unsigned rows, bool upper) {
+        const unsigned low = (1U << (rows / 2U)) - 1U;
+        return upper ? low << (rows / 2U) : low;
+    }
+    // The chunks the two half-height tiles of the same rows run (their own unions, each padded to four blocks).
+    static constexpr unsigned half_chunks(unsigned lower_blocks, unsigned upper_blocks) {
+        return chunks(lower_blocks) + chunks(upper_blocks);
+    }
+    // Compute steps of the tile against the two half-height tiles (>= 1: the union inflation of the taller tile).
+    static constexpr double compute_ratio(unsigned rows, unsigned union_blocks, unsigned lower_blocks, unsigned upper_blocks) {
+        const unsigned long long halves = static_cast<unsigned long long>(wave_pairs(rows / 2U)) * half_chunks(lower_blocks, upper_blocks);
+        return halves ? static_cast<double>(compute_steps(rows, union_blocks)) / static_cast<double>(halves) : 1.0;
+    }
+    // Chunk fetches of the tile against the two half-height tiles (in [1/2, 1]).
+    static constexpr double fetch_ratio(unsigned union_blocks, unsigned lower_blocks, unsigned upper_blocks) {
+        const unsigned halves = half_chunks(lower_blocks, upper_blocks);
+        return halves ? static_cast<double>(chunks(union_blocks)) / static_cast<double>(halves) : 1.0;
+    }
+};
+
+// Union and attend phases of one attend batch (the queued 64-row groups of one prefill call). Every group's union is
+// launched once: early, over the groups queued since the last union launch (a capped union ranks indexer scores that
+// live only while its score-ring slice is leased), or with the attend. The attend is launched once, over every queued
+// group, after the last union. `queued` is the number of groups queued so far.
+struct QsaUnionAttendPlan {
+    struct Range { std::uint32_t first = 0, count = 0; };
+    std::uint32_t unioned = 0;
+    // Groups whose union is launched now (count 0: none is pending).
+    Range unions(std::uint32_t queued) {
+        if (queued < unioned) throw std::logic_error("QSA union plan lost queued groups");
+        const Range range{unioned, queued - unioned};
+        unioned = queued;
+        return range;
+    }
+    // Groups of the batch's one attend launch; the batch is empty afterwards.
+    std::uint32_t attend(std::uint32_t queued) {
+        if (queued != unioned) throw std::logic_error("QSA attend launched before the union of every queued group");
+        unioned = 0;
+        return queued;
+    }
+};
+
+// Capped union (qsa_fast::union_cap_body): the candidates are ranked by nine radix bytes, most significant first:
+// rows - memberships (more selecting rows first), the complemented score key (higher score first), the block ID
+// (lower first). Host and device code.
+constexpr unsigned qsa_union_cap_passes = 9U;
+constexpr unsigned qsa_union_cap_rank_byte(unsigned memberships, unsigned block, unsigned score_key, unsigned pass, unsigned rows) {
+    if (!pass) return rows - memberships;
+    if (pass < 5U) return (~score_key >> (8U * (4U - pass))) & 255U;
+    return (block >> (8U * (8U - pass))) & 255U;
+}
+// One radix pass over the candidates' histogram of that pass's byte: candidates below `bucket` are kept, those above
+// are dropped and `remaining` are still to keep among the candidates of `bucket`. `last`: that bucket holds exactly
+// `remaining` candidates (or no byte is left to rank), so they are all kept and no further pass can change the set.
+struct QsaUnionCapCut { unsigned bucket = 0, remaining = 0; bool last = false; };
+constexpr QsaUnionCapCut qsa_union_cap_cut(const unsigned* histogram, unsigned remaining, unsigned pass) {
+    unsigned bucket = 0U;
+    while (bucket < 255U && remaining > histogram[bucket]) remaining -= histogram[bucket++];
+    return {bucket, remaining, pass + 1U == qsa_union_cap_passes || remaining == histogram[bucket]};
+}
 
 inline constexpr unsigned qsa_score_rows_auto = 1U;
 inline unsigned qsa_score_rows_mode(const char* value) {

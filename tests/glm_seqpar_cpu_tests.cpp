@@ -1,5 +1,11 @@
+#include "strix/pair/selected_row_split.hpp"
+#include "strix/sparse_select_policy.hpp"
+#include "glm/prefill/glm_pf_idx_split.hpp"
+#include <algorithm>
+#include <cstdlib>
 #include "glm/xfer/glm_seqpar.hpp"
 #include "xport/wire.hpp"
+#include "xport/exchange_format.hpp"
 #include "strix/session/prefill_session.hpp"
 #include <array>
 #include <bit>
@@ -316,7 +322,111 @@ static void group_pieces_match_solo() {
     rejects([&] { (void)group_pieces(over, 1024, true); });
 }
 
+// BF16 wire oracle (STRIX_GLM_PF_WIRE_BF16=1). RS: the owner rounds its own term in place (xport round_exchange) and
+// widens the peer's packed term; the row sum is rne(rank 0) + rne(rank 1) whichever rank owns the row, so it equals
+// the packed join of both images. An unrounded local term (the FP32 owner) must differ somewhere.
+void bf16_wire_roundtrip() {
+    using namespace strix::xport;
+    const std::array<float, 8> a{1.00390625F, 1.01171875F, -0.0F, 0.0F, -2.01F, 1e-30F, 1000.5F, -1.00390625F};
+    const std::array<float, 8> b{0.003F, -0.004F, -0.0F, 0.0F, 1.0F, -1e-31F, 0.25F, 0.007F};
+    std::array<std::byte, 16> wa{}, wb{};
+    std::array<float, 8> joined{};
+    require(pack_exchange(ExchangeFormat::bf16, a, wa));
+    require(pack_exchange(ExchangeFormat::bf16, b, wb));
+    exchange_peer_sum(ExchangeFormat::bf16, wa, wb, joined);
+    // Owner rank 0 rounds a locally and widens b's image; owner rank 1 widens a's image and rounds b locally.
+    auto a_local = a, b_local = b;
+    std::array<float, 8> a_image{}, b_image{};
+    require(round_exchange(ExchangeFormat::bf16, a_local) && round_exchange(ExchangeFormat::bf16, b_local));
+    widen_exchange(ExchangeFormat::bf16, wa, a_image);
+    widen_exchange(ExchangeFormat::bf16, wb, b_image);
+    require(std::bit_cast<std::uint32_t>(a_local[2]) == 0x80000000U && a_local[0] == 1.0F && a_local[1] == 1.015625F);
+    bool negative_control = false;
+    for (unsigned i = 0; i < a.size(); ++i) {
+        volatile float owner0 = a_local[i], peer0 = b_image[i], owner1 = b_local[i], peer1 = a_image[i];
+        const float sum0 = owner0 + peer0;  // rank 0 owns the row: own term first
+        const float sum1 = peer1 + owner1;  // rank 1 owns the row: rank 0's term first
+        require(std::bit_cast<std::uint32_t>(sum0) == std::bit_cast<std::uint32_t>(joined[i]));
+        require(std::bit_cast<std::uint32_t>(sum1) == std::bit_cast<std::uint32_t>(joined[i]));
+        volatile float raw = a[i];
+        const float unrounded = raw + peer0;
+        negative_control |= std::bit_cast<std::uint32_t>(unrounded) != std::bit_cast<std::uint32_t>(joined[i]);
+    }
+    require(negative_control);
+    for (unsigned rows : {4U, 8192U, 65536U}) {
+        const auto cap = GlmSchedule::row_bytes(rows / 2);
+        require(seqpar_workspace_bytes(rows, 4, cap, true) - seqpar_workspace_bytes(rows, 4, cap, false) ==
+                GlmSchedule::row_bytes(rows) * 3 / 2);
+        for (unsigned lane = 0; lane < 2; ++lane) {
+            const auto tile = seqpar_tile(rows, 2, lane);
+            // Each AG / RS payload is half its FP32 bytes; the peer and owner halves have equal size.
+            require(seqpar_owner(tile, 0).bytes(4096 * sizeof(std::uint16_t)) * 2 == seqpar_owner(tile, 0).bytes());
+            require(seqpar_owner(tile, 0).count == seqpar_owner(tile, 1).count);
+        }
+    }
+}
+
+// Exercise the exact planar wire layout used by the device adapter, with
+// distinctive ordered lists, variable causal counts and poisoned peer rows.
+void selected_lists(unsigned rows) {
+    constexpr unsigned width = 2051;
+    const auto a = strix::pair::selected_row_split(rows, 0, width);
+    const auto b = strix::pair::selected_row_split(rows, 1, width);
+    require(a.first == 0 && a.count == rows / 2 && b.first == rows / 2);
+    require(a.count + b.count == rows && a.peer_first == b.first && a.peer_count == b.count);
+    require(a.wire_elements() == b.wire_elements());
+    require(a.count_offset() == std::size_t{rows - rows / 2} * width);
+    require(b.list_offset() == std::size_t{rows / 2} * width);
+    std::vector<std::uint32_t> reference(std::size_t{rows} * width), counts(rows);
+    for (unsigned r = 0; r < rows; ++r) {
+        counts[r] = 1U + r % width;
+        for (unsigned j = 0; j < width; ++j) reference[std::size_t{r} * width + j] = r * width + width - j;
+    }
+    std::array<std::vector<std::uint32_t>, 2> lists, sizes, wire;
+    for (unsigned rank = 0; rank < 2; ++rank) {
+        const auto plan = strix::pair::selected_row_split(rows, rank, width);
+        lists[rank].assign(reference.size(), ~0U);
+        sizes[rank].assign(rows, ~0U);
+        wire[rank].assign(plan.wire_elements(), 0);
+        std::copy_n(reference.begin() + plan.list_offset(), std::size_t{plan.count} * width,
+                    lists[rank].begin() + plan.list_offset());
+        std::copy_n(counts.begin() + plan.first, plan.count, sizes[rank].begin() + plan.first);
+        std::copy_n(lists[rank].begin() + plan.list_offset(), std::size_t{plan.count} * width, wire[rank].begin());
+        std::copy_n(sizes[rank].begin() + plan.first, plan.count, wire[rank].begin() + plan.count_offset());
+        if (plan.count < plan.wire_rows) require(wire[rank].back() == 0);
+    }
+    for (unsigned rank = 0; rank < 2; ++rank) {
+        const auto plan = strix::pair::selected_row_split(rows, rank, width);
+        const auto& peer = wire[1U-rank];
+        std::copy_n(peer.begin(), std::size_t{plan.peer_count} * width, lists[rank].begin() + plan.peer_list_offset());
+        std::copy_n(peer.begin() + plan.count_offset(), plan.peer_count, sizes[rank].begin() + plan.peer_first);
+        require(lists[rank] == reference && sizes[rank] == counts);
+        // Negative control: row/list order is part of the identity.
+        lists[rank][0] ^= 1U;
+        require(lists[rank] != reference);
+    }
+}
+
 int main() {
+    bf16_wire_roundtrip();
+    constexpr strix::sparse_select::Geometry geometry{4, 512, false};
+    for (unsigned end : {1U, 1024U, 2048U, 2049U, 2051U})
+        require(!strix::pair::selected_row_split_admitted(true, strix::sparse_select::selection_is_identity(geometry, end - 1U), 1));
+    require(strix::pair::selected_row_split_admitted(true, strix::sparse_select::selection_is_identity(geometry, 2051U), 1));
+    static_assert(!strix::glm::pf::index_split_same_selector_schedule(13000, 4096));
+    static_assert(!strix::glm::pf::index_split_same_selector_schedule(29384, 4096));
+    static_assert(strix::glm::pf::index_split_same_selector_schedule(12288, 4096));
+    static_assert(strix::glm::pf::index_split_same_selector_schedule(16384, 4096));
+    // Default ON in every tier; either master baseline switch restores replicated selection when the switch is unset.
+    require(strix::glm::pf::index_split_default(nullptr, nullptr) && strix::glm::pf::index_split_default("0", ""));
+    require(!strix::glm::pf::index_split_default("1", nullptr) && !strix::glm::pf::index_split_default(nullptr, "1"));
+    require(strix::glm::pf::index_split_requested() ==
+            strix::envcfg::parse_flag(std::getenv("STRIX_GLM_PF_IDX_SPLIT"),
+                                      strix::glm::pf::index_split_default(std::getenv("STRIX_GLM_BASELINE"),
+                                                                          std::getenv("STRIX_BASELINE"))));
+    for (unsigned rows : {1U, 2U, 7U, 8U, 4096U}) selected_lists(rows);
+    rejects([] { (void)strix::pair::selected_row_split(7, 2, 2051); });
+    rejects([] { (void)strix::pair::selected_row_split(7, 0, 0); });
     even_pieces();
     group_pieces_match_solo();
     static_assert(seqpar_compute_streams() == 2);

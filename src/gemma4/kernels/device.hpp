@@ -59,6 +59,11 @@ struct DeviceStats {
     double gpu_pass_ms = 0.0;
     std::map<std::string, double> kernel_ms;
 };
+struct ResidentTables {
+    const float* sliding = nullptr;
+    const float* global = nullptr;
+    std::uint32_t positions = 0;
+};
 class DeviceTarget final : public Target {
   public:
     // Copies packed weights and immutable tables once into hipMalloc allocations.
@@ -77,6 +82,7 @@ class DeviceTarget final : public Target {
     // Borrow for a prefill backend accepting device residency. This target
     // owns every view and must outlive that borrower; never read on the host.
     [[nodiscard]] const HostWeights& borrow_device_weights() const;
+    [[nodiscard]] ResidentTables borrow_device_tables() const;
     // No graph/FAST/chunk-streaming/private allocation modes are admitted.
     [[nodiscard]] std::optional<memory::Work> cache_work_bound() const;
 

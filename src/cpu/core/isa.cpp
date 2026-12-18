@@ -11,6 +11,13 @@
 #define STRIX_CPU_X86 1
 #endif
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include "cpu/arch/neon/features.hpp"
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
+#endif
+
 namespace strix::cpu {
 namespace {
 
@@ -61,14 +68,8 @@ Caps detect() noexcept {
     }
     usable = detail::x86_caps(features);
 #endif
-#if defined(__ARM_NEON) || defined(_M_ARM64)
-    usable.neon = true;
-#endif
-#if defined(__ARM_FEATURE_DOTPROD)
-    usable.dotprod = true;
-#endif
-#if defined(__ARM_FEATURE_SVE)
-    usable.sve = true;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    usable = arch::neon::hardware();
 #endif
     return usable;
 }
@@ -76,8 +77,17 @@ Caps detect() noexcept {
 }  // namespace
 
 Caps caps() noexcept {
-    static const Caps usable = detect();
-    return usable;
+    static const Caps hardware = detect();
+#if defined(__linux__) && defined(__aarch64__) && defined(PR_SVE_GET_VL) && defined(PR_SVE_VL_LEN_MASK)
+    // SVE length belongs to the calling thread, even when the CPU facts are cached.
+    if (hardware.sve) {
+        auto usable = hardware;
+        const int vl = prctl(PR_SVE_GET_VL);
+        if (vl >= 0) usable.sve_bits = 8U * static_cast<unsigned>(vl & PR_SVE_VL_LEN_MASK);
+        return usable;
+    }
+#endif
+    return hardware;
 }
 
 std::string cpu_model() {

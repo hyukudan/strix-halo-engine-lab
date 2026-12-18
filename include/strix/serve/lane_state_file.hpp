@@ -16,7 +16,8 @@
 
 namespace strix::serve::lane_state_file {
 
-inline void write(const std::string& file, const std::string& layout, std::span<const std::uint8_t> bytes) {
+// The same framing in memory, for an owner that publishes the bytes itself (a saved turn's attachments).
+[[nodiscard]] inline std::vector<std::byte> encode(const std::string& layout, std::span<const std::uint8_t> bytes) {
     session::state_image::Image image;
     image.layout = layout;
     session::state_image::Region region;
@@ -24,20 +25,27 @@ inline void write(const std::string& file, const std::string& layout, std::span<
     region.bytes.resize(bytes.size());
     if (!bytes.empty()) std::memcpy(region.bytes.data(), bytes.data(), bytes.size());
     image.regions.push_back(std::move(region));
-    const auto encoded = session::state_image::encode(image);
-    session::checkpoint_io::atomic_write(file, encoded);
+    return session::state_image::encode(image);
 }
 
-[[nodiscard]] inline std::vector<std::uint8_t> read(const std::string& file, const std::string& layout) {
-    std::vector<std::uint8_t> raw;
-    session::checkpoint_io::read(file, raw, session::checkpoint_io::DirectIo::buffered, false);
-    const auto image = session::state_image::decode(std::as_bytes(std::span(raw)), layout);
+[[nodiscard]] inline std::vector<std::uint8_t> decode(std::span<const std::byte> raw, const std::string& layout) {
+    const auto image = session::state_image::decode(raw, layout);
     if (image.regions.size() != 1U || image.regions.front().name != "lane")
         throw std::runtime_error("lane state file: not one lane region");
     const auto& region = image.regions.front().bytes;
     std::vector<std::uint8_t> out(region.size());
     if (!region.empty()) std::memcpy(out.data(), region.data(), region.size());
     return out;
+}
+
+inline void write(const std::string& file, const std::string& layout, std::span<const std::uint8_t> bytes) {
+    session::checkpoint_io::atomic_write(file, encode(layout, bytes));
+}
+
+[[nodiscard]] inline std::vector<std::uint8_t> read(const std::string& file, const std::string& layout) {
+    std::vector<std::uint8_t> raw;
+    session::checkpoint_io::read(file, raw, session::checkpoint_io::DirectIo::buffered, false);
+    return decode(std::as_bytes(std::span(raw)), layout);
 }
 
 } // namespace strix::serve::lane_state_file

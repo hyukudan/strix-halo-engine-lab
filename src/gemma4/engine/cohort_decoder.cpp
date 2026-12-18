@@ -159,12 +159,12 @@ void Gemma4CohortDecoder::start(Slot& s) {
     s.state = backend_.create_stream(prompt + s.max_tokens);
     require(s.state && s.state->frontier() == 0U, "backend must provide a fresh stream");
     s.state->bind_request(prompt, 1U);
-    bind_draft(s);
+    select_draft(s);
+    if (s.draft) s.draft->attach(*s.state);
 }
 
-void Gemma4CohortDecoder::bind_draft(Slot& s) {
+void Gemma4CohortDecoder::select_draft(Slot& s) {
     if (device_drafts() && !s.sampled && s.mode != DraftMode::off && dflash::enabled_from_environment()) s.draft = drafts_();
-    if (s.draft) s.draft->attach(*s.state);
 }
 
 void Gemma4CohortDecoder::keep_hidden(Slot& s, std::span<const float> row) {
@@ -218,21 +218,26 @@ std::uint64_t Gemma4CohortDecoder::restore_slot(std::uint32_t index, std::span<c
     const auto rows = retained_[best].tokens.size();
     s.reset();
     const auto request = static_cast<std::uint32_t>(s.prompt.size());
+    select_draft(s);
+    const bool wants_hidden = demand(s.draft.get()) != HiddenDemand::none;
+    const auto& hidden = retained_[best].hidden;
+    if ((s.draft && !s.draft->can_seed_prompt()) || (wants_hidden && hidden.size() != backend_.config().hidden)) {
+        s.reset();
+        ++prefix_stats_.declined;
+        return 0U;
+    }
     auto state = retained_[best].state->fork(request + s.max_tokens);
     if (!state || state->frontier() != rows) {
+        s.reset();
         ++prefix_stats_.declined;
         return 0U;
     }
     s.generation = ++generation_;
     s.state = std::move(state);
     s.state->bind_request(request, 1U);
-    bind_draft(s);
     if (s.draft) {
-        // The drafter must hold exactly the context of the restored rows; one that cannot be seeded starts fresh.
-        const bool wants_hidden = demand(s.draft.get()) != HiddenDemand::none;
-        const auto& hidden = retained_[best].hidden;
-        if ((wants_hidden && hidden.empty()) ||
-            !s.draft->seed(std::span<const std::uint32_t>(s.prompt).first(rows + 1U),
+        s.draft->attach(*s.state);
+        if (!s.draft->seed(std::span<const std::uint32_t>(s.prompt).first(rows + 1U),
                            wants_hidden ? std::span<const float>(hidden) : std::span<const float>{})) {
             s.reset();
             ++prefix_stats_.declined;
@@ -263,16 +268,27 @@ void Gemma4CohortDecoder::capture_slot(std::uint32_t index, std::span<const std:
     if (rows == 0U || committed.size() < rows) return skip();
     const bool wants_hidden = demand(s.draft.get()) != HiddenDemand::none;
     if (wants_hidden && s.last_hidden.empty()) return skip();
-    auto state = s.state->fork(static_cast<std::uint32_t>(rows));
+    // The metadata alone can rule out admission without a fork. The
+    // trimmed state owns its own allocation, so charge its actual bytes.
+    if (!prefix_.max_entries || rows > prefix_.max_bytes / sizeof(std::uint32_t)) return skip();
+    auto metadata = rows * sizeof(std::uint32_t);
+    if (wants_hidden) {
+        if (s.last_hidden.size() > (prefix_.max_bytes - metadata) / sizeof(float)) return skip();
+        metadata += s.last_hidden.size() * sizeof(float);
+    }
+    if (rows > backend_.config().max_positions) return skip();
+    const auto capacity = static_cast<std::uint32_t>(rows);
+    if (backend_.prefix_payload_floor(capacity) > prefix_.max_bytes - metadata) return skip();
+    auto state = s.state->fork(capacity);
     if (!state) return skip();
     // A state that cannot state its bytes is not charged to a budget, so it is not kept.
     const auto payload = state->payload_bytes();
-    if (!payload || *payload > prefix_.max_bytes) return skip();
+    if (!payload || *payload > prefix_.max_bytes - metadata) return skip();
     Retained entry;
     entry.tokens.assign(committed.begin(), committed.begin() + static_cast<std::ptrdiff_t>(rows));
     entry.state = std::move(state);
     if (wants_hidden) entry.hidden = s.last_hidden;
-    entry.bytes = *payload + entry.tokens.size() * sizeof(std::uint32_t) + entry.hidden.size() * sizeof(float);
+    entry.bytes = *payload + metadata;
     std::erase_if(retained_, [&](const Retained& other) { return other.tokens == entry.tokens; });
     retained_.insert(retained_.begin(), std::move(entry));
     ++prefix_stats_.captured;
@@ -310,7 +326,7 @@ void Gemma4CohortDecoder::prompt_rows(Slot& s, std::size_t count) {
         const std::span<const std::uint32_t> rows(s.prompt.data() + s.processed, n);
         ++calls_.prefill;
         calls_.prefill_rows += n;
-        const auto out = backend_.prefill_rows(*tx, rows, demand(s.draft.get()), wants_taps(s.draft.get()));
+        const auto out = backend_.prefill_rows(*tx, rows, demand(s.draft.get()), prompt_taps(s.draft.get()));
         finish_chunk(s, *tx, out, position, n);
     }
     if (s.processed + 1U == s.prompt.size()) {
@@ -323,46 +339,19 @@ void Gemma4CohortDecoder::prompt_rows(Slot& s, std::size_t count) {
 // target commit, publication.
 void Gemma4CohortDecoder::finish_chunk(Slot& s, KvTxn& tx, const PrefillRows& rows, std::uint64_t position,
                                        std::size_t n) {
-    const auto wanted = demand(s.draft.get());
-    const bool hidden = wanted != HiddenDemand::none, taps = wants_taps(s.draft.get());
     const auto width = std::size_t(backend_.config().hidden);
-    const auto tap_rows = rows.tap_rows();
-    const auto returned = rows.hidden_rows();
-    const auto hidden_rows =
-        wanted == HiddenDemand::last_committed && returned.size() == n * width ? returned.last(width) : returned;
-    require(rows.tap_width == 5U * width && (tap_rows.size() == n * rows.tap_width || (!taps && tap_rows.empty())) &&
-                (!hidden || hidden_rows.size() == (wanted == HiddenDemand::last_committed ? width : n * width)),
-            "invalid backend prefill layout");
-    if (!(rows.levers & prefill::lever_device_finite))
-        for (const auto x : tap_rows) require(std::isfinite(x), "nonfinite backend taps");
-    std::size_t staged = 0;
-    const auto stage = [&] {
-        const auto first = staged, count = std::min<std::size_t>(8, n - first);
-        std::vector<std::uint64_t> positions;
-        std::vector<std::uint32_t> next;
-        for (std::size_t r = first; r < first + count; ++r) {
-            positions.push_back(position + r);
-            next.push_back(s.prompt[s.processed + r + 1U]);
-        }
-        const auto group_hidden = !hidden                              ? std::span<const float>{}
-                                  : wanted == HiddenDemand::all_rows ? hidden_rows.subspan(first * width, count * width)
-                                  : first + count == n               ? hidden_rows
-                                                                     : std::span<const float>{};
-        s.draft->stage_rows(tap_rows.empty() ? std::span<const float>{}
-                                             : tap_rows.subspan(first * rows.tap_width, count * rows.tap_width),
-                            group_hidden, next, positions);
-        staged += count;
+    const auto prompt = rows.prompt_rows(n, width, demand(s.draft.get()), prompt_taps(s.draft.get()),
+                                         (rows.levers & prefill::lever_device_finite) != 0U);
+    const auto commit = [&] {
+        if (!prompt.hidden.empty()) keep_hidden(s, prompt.hidden.last(width));
+        tx.commit(n);
     };
-    if (s.draft) stage();
-    if (hidden && hidden_rows.size() >= width) keep_hidden(s, hidden_rows.last(width));
-    tx.commit(n);
     if (s.draft) {
-        s.draft->publish();
-        while (staged < n) {
-            stage();
-            s.draft->publish();
-        }
-    }
+        const auto next = std::span(s.prompt).subspan(s.processed + 1U, n);
+        prompt.append<dflash::block>(position, next,
+            [&](const spec::PromptGroup& group) { s.draft->stage_prompt(group); }, commit,
+            [&] { s.draft->publish(); }, [&] { s.draft->discard(); });
+    } else commit();
     s.processed += n;
 }
 
@@ -701,11 +690,11 @@ void Gemma4CohortDecoder::prefill_slots(std::span<const strix::serve::CohortProm
     }
     if (joined.empty()) return;
     HiddenDemand any_hidden = HiddenDemand::none;
-    bool any_taps = false;
+    auto any_taps = spec::TapRequest::none;
     std::vector<PrefillItem> items;
     for (const auto& item : joined) {
         any_hidden = merge(any_hidden, demand(item.slot->draft.get()));
-        any_taps = any_taps || wants_taps(item.slot->draft.get());
+        any_taps = merge(any_taps, prompt_taps(item.slot->draft.get()));
         items.push_back({item.tx.get(), {item.slot->prompt.data() + item.slot->processed, item.rows}});
     }
     std::vector<PrefillRows> results;
@@ -715,17 +704,20 @@ void Gemma4CohortDecoder::prefill_slots(std::span<const strix::serve::CohortProm
         if (results.size() == joined.size() && group_requested)
             strix::serve::report_prefill_group_dispatch(joined.size(), used);
     }
-    if (results.empty()) {  // one member, or unsupported: the same chunks, one call each
-        for (const auto& item : joined)
-            results.push_back(backend_.prefill_rows(*item.tx, items[results.size()].tokens, demand(item.slot->draft.get()),
-                                                    wants_taps(item.slot->draft.get())));
-    }
-    require(results.size() == joined.size(), "backend batched prefill returned another segment count");
+    require(results.empty() || results.size() == joined.size(), "backend batched prefill returned another segment count");
     for (std::size_t k = 0; k < joined.size(); ++k) {
         auto& item = joined[k];
         ++calls_.prefill;
         calls_.prefill_rows += item.rows;
-        finish_chunk(*item.slot, *item.tx, results[k], item.position, item.rows);
+        if (results.empty()) {
+            // A solo result can borrow the backend's one reusable workspace.
+            // Retire that view before the next solo call overwrites it.
+            const auto one = backend_.prefill_rows(*item.tx, items[k].tokens, demand(item.slot->draft.get()),
+                                                    prompt_taps(item.slot->draft.get()));
+            finish_chunk(*item.slot, *item.tx, one, item.position, item.rows);
+        } else {
+            finish_chunk(*item.slot, *item.tx, results[k], item.position, item.rows);
+        }
         if (item.slot->processed + 1U == item.slot->prompt.size()) {
             item.slot->pending = item.slot->prompt.back();
             item.slot->has_pending = true;

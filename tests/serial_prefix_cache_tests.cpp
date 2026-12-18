@@ -344,7 +344,9 @@ int main() {
             generations,
             transfer);
 
-    expect(cache.prefix().prefix_identity == 2190756156287795900ULL &&
+    // STRIXLI2 lineage identity: the prefix identity folds history_identity; replacing only the legacy
+    // (STRIXLIN) history word in the former golden 2190756156287795900 yields this value exactly.
+    expect(cache.prefix().prefix_identity == 1322277347673672138ULL &&
         cache.prefix().snapshot.plan_identity == 10795530635910758876ULL,
         "native identity bytes retain the pinned pre-rotary golden");
     expect(

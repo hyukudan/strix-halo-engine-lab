@@ -68,6 +68,7 @@ public:
     [[nodiscard]] const Identity& identity() const { return identity_; }
 private:
     struct Prefix { std::unique_ptr<engine::StreamState> state; std::uint32_t admitted = 0; };
+    void validate_backend() const;
     engine::Backend& backend_;
     Identity identity_;
     std::size_t limit_;

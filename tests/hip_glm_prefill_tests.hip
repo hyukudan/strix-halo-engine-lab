@@ -485,10 +485,11 @@ void dsa_case(const DsaFix& fx, const std::string& label, unsigned T, const std:
                     sel2_ok &= std::equal(th.begin() + static_cast<std::size_t>(r) * P::kMaxTokens, th.begin() + static_cast<std::size_t>(r) * P::kMaxTokens + nh[r],
                                           t2.begin() + static_cast<std::size_t>(r) * P::kMaxTokens);
             }
-            for (unsigned sv : {1U, 2U, 3U}) {
+            // Cross-window merge v1 and the wave-scan v2 (STRIX_GLM_PF_MERGE=2): the same lists for every score version.
+            for (const auto [sv, mv] : {std::pair{1U, 1U}, std::pair{2U, 1U}, std::pair{3U, 1U}, std::pair{1U, 2U}, std::pair{3U, 2U}}) {
                 hok(hipMemcpy(pwh, pwh_in, static_cast<std::size_t>(Cq) * kIdxHeads * 4, hipMemcpyDeviceToDevice), "bounded wh restore");
                 P::indexer_select_rows_bounded(ps.s, a, dqI + static_cast<std::size_t>(a) * kIdxHeads * kIdxDim, pwh, bounded_keys,
-                                               ptok2 + static_cast<std::size_t>(qa) * P::kMaxTokens, pn2 + qa, Cq, nullptr, sv);
+                                               ptok2 + static_cast<std::size_t>(qa) * P::kMaxTokens, pn2 + qa, Cq, nullptr, sv, {}, mv);
                 const auto bn = down(pn2 + qa, Cq);
                 const auto bt = down(ptok2 + static_cast<std::size_t>(qa) * P::kMaxTokens, static_cast<std::size_t>(Cq) * P::kMaxTokens);
                 bounded_ok &= bn == nh && bits_eq(whh, down(pwh, whh.size()));

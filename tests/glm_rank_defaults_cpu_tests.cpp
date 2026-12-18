@@ -4,6 +4,7 @@
 //   measured decode configuration: decode 64 + R8 batch, qualification passed
 //   measured prefill configuration: hp host path, exact TTFT 1K/8K
 #include "glm/load/glm_rank_defaults.hpp"
+#include "glm/prefill/glm_pf_idx_split.hpp"
 #include "glm_rank_startup.hpp"
 #include "glm/spec/glm_spec_merge.hpp"
 #include "glm/engine/glm_mem.hpp"
@@ -117,7 +118,7 @@ void test_plain_equals_receipt() {
 }
 
 void test_apply_env_default() {
-    CHECK(rd::env_items().size() == 46);  // one item per environment selector
+    CHECK(rd::env_items().size() == 49);  // one item per environment selector
     const auto normal = resolve({}, {});
     const auto baseline = resolve({"--baseline"}, {});
     for (const auto* key : {"STRIX_GLM_PF_JOINT_MOE", "STRIX_GLM_PF_SHORT_INDEX_QUERY"}) {
@@ -125,8 +126,16 @@ void test_apply_env_default() {
         CHECK(baseline.env.at(key).value == "0");
         CHECK(resolve({}, {{key, "1"}}).env.at(key).value == "1");
     }
+    // Index row split: bitwise default ON (built-in, reported only); explicit =0 and the baseline restore replicated selection.
+    CHECK(normal.env.at("STRIX_GLM_PF_IDX_SPLIT").value == "1");
+    CHECK(resolve({}, {{"STRIX_GLM_PF_IDX_SPLIT", "0"}}).env.at("STRIX_GLM_PF_IDX_SPLIT").value == "0");
+    CHECK(resolve({}, {{"STRIX_GLM_BASELINE", "1"}}).env.at("STRIX_GLM_PF_IDX_SPLIT").value == "0");
+    CHECK(strix::glm::pf::index_split_default(nullptr, nullptr));
+    CHECK(strix::glm::pf::index_split_default("0", "0"));
+    CHECK(!strix::glm::pf::index_split_default("1", nullptr));
+    CHECK(!strix::glm::pf::index_split_default(nullptr, "1"));
     for (const auto& [key, off] : Env{{"STRIX_GLM_PF_SEQPAR", "0"}, {"STRIX_GLM_PF_AUX_COMBINE", "0"},
-                                     {"STRIX_GLM_PF_IN_TOKEN", "0"},
+                                     {"STRIX_GLM_PF_IN_TOKEN", "0"}, {"STRIX_GLM_PF_IDX_SPLIT", "0"},
                                      {"STRIX_GLM_PF_SCRATCH", "full"}, {"STRIX_GLM_PF_ATTN_QWIN", "0"}}) {
         CHECK(baseline.env.at(key).value == off);
         CHECK(baseline.env.at(key).source == "baseline");
@@ -459,7 +468,7 @@ void test_mtp_default() {
     CHECK(on.prefill == "gemv" && on.kmax == 3 && on.adaptive);
     CHECK(rd::print(on).find("effective mtp-bootstrap=chunked") != std::string::npos);
     // pf_wmma per prompt (glm_pair_profile_table.hpp): the FAST band rows 1,024..8,192, the TURBO literal row at
-    // 31,258 and the provisional long band, all for the measured pair execution only (8,192-row chunk, one lane).
+    // 31,258 and the unqualified benchmark arm for long prompts and wider serving shapes.
     {
         struct Work {
             bool pair = true;
@@ -486,6 +495,26 @@ void test_mtp_default() {
         CHECK(band("turbo", prompt(31258)));
         CHECK(!band("turbo", prompt(32768)));
         CHECK(!band("turbo", prompt(16384)));
+        // The BF16 wire is the FAST / TURBO default of this route and enters no recorded pf_wmma key: the literal TURBO
+        // key and the FAST bands above decide with it on. They also decide with it switched off, with an explicit 1,
+        // and after startup exported the tier's own switch (apply_env), which each prompt must not read as explicit.
+        for (const char* wire : {"0", "1"}) {
+            CHECK(band("turbo", prompt(31258), {}, {{"STRIX_GLM_PF_WIRE_BF16", wire}}));
+            CHECK(band("turbo", prompt(8192), {}, {{"STRIX_GLM_PF_WIRE_BF16", wire}}));
+            CHECK(band("fast", prompt(1024), {}, {{"STRIX_GLM_PF_WIRE_BF16", wire}}));
+            CHECK(band("fast", prompt(8192), {}, {{"STRIX_GLM_PF_WIRE_BF16", wire}}));
+            CHECK(!band("fast", prompt(8193), {}, {{"STRIX_GLM_PF_WIRE_BF16", wire}}));
+        }
+        for (const char* tier : {"fast", "turbo"}) {
+            const auto request = rd::scan(cat(cat(kDeploy, kDecodeWork), {"--profile", tier}));
+            const auto startup = rd::resolve(request, getter(Env{}), facts);
+            CHECK(startup.wire_bf16_on && startup.wire_bf16_profile);
+            const Env exported{{"STRIX_GLM_PF_WIRE_BF16", "1"}};
+            const rd::PrefillWork inside{true, 8192, 36864, rd::kTurboPrefillRows, 1, rd::kTurboPrefillGenerated, true};
+            const rd::PrefillWork point{true, 31258, 36864, rd::kTurboPrefillRows, 1, rd::kTurboPrefillGenerated, true};
+            CHECK(rd::select_prefill_wmma(request, startup, getter(exported), inside));
+            CHECK(rd::select_prefill_wmma(request, startup, getter(exported), point) == (std::string_view(tier) == "turbo"));
+        }
         Work w = prompt(8192);
         w.pair = false;  // the pair vote folds device, link and layout: any mismatch declines
         CHECK(!band("fast", w));
@@ -508,6 +537,11 @@ void test_mtp_default() {
             CHECK(!band("fast", wide, {}, {{"STRIX_GLM_PF_WMMA", "0"}}));
             CHECK(!band("fast", wide));  // wider automatic promotion awaits its own sealed evidence
             CHECK(!band("exact", wide));
+            for (const char* tier : {"fast", "turbo"}) {
+                CHECK(band(tier, wide, {"--allow-pending"}));
+                CHECK(!band(tier, wide, {"--allow-pending"}, {{"STRIX_GLM_PF_WMMA", "0"}}));
+                CHECK(!band(tier, wide, {"--allow-pending", "--baseline"}));
+            }
             const auto served = rd::serve_prefill_work(true, true, length, wide.capacity, wide.rows, 64U,
                                                       true, rd::kMeasuredPrefillLayouts[0], {}, wide.lanes);
             CHECK(served.pair_ready && served.promotion_only && served.lanes == wide.lanes);
@@ -559,13 +593,17 @@ void test_mtp_default() {
                 return std::pair{product->find("pf_wmma")->value, product->find("pf_wmma")->status};
             };
             using strix::profile::Status;
-            CHECK(cell(65536, 131072, rd::kTurboPrefillRows, 1) == std::pair{std::string("1"), Status::unqualified});
-            CHECK(cell(8192, 131072, rd::kTurboPrefillRows, 1) == std::pair{std::string("1"), Status::set});
-            // Outside the declared band the benchmark opt-in opens nothing: below it, above it, another chunk or lanes.
-            CHECK(cell(512, 131072, rd::kTurboPrefillRows, 1) == std::pair{std::string("0"), Status::builtin});
-            CHECK(cell(131073, 200000, rd::kTurboPrefillRows, 1) == std::pair{std::string("0"), Status::builtin});
-            CHECK(cell(65536, 131072, 4096, 1) == std::pair{std::string("0"), Status::builtin});
-            CHECK(cell(65536, 131072, rd::kTurboPrefillRows, 2) == std::pair{std::string("0"), Status::builtin});
+            CHECK((cell(65536, 131072, rd::kTurboPrefillRows, 1) == std::pair{std::string("1"), Status::unqualified}));
+            CHECK((cell(8192, 131072, rd::kTurboPrefillRows, 1) == std::pair{std::string("1"), Status::set}));
+            // Prompt limits and structurally empty work are still refused.
+            CHECK((cell(512, 131072, rd::kTurboPrefillRows, 1) == std::pair{std::string("0"), Status::builtin}));
+            CHECK((cell(131073, 200000, rd::kTurboPrefillRows, 1) == std::pair{std::string("0"), Status::builtin}));
+            CHECK((cell(65536, 131072, 0, 1) == std::pair{std::string("0"), Status::builtin}));
+            CHECK((cell(65536, 131072, rd::kTurboPrefillRows, 0) == std::pair{std::string("0"), Status::builtin}));
+            for (const auto length : {8192U,16384U,32768U,65536U}) {
+                CHECK((cell(length, 131072, 4096, 1) == std::pair{std::string("1"), Status::unqualified}));
+                CHECK((cell(length, 131072, rd::kTurboPrefillRows, 2) == std::pair{std::string("1"), Status::unqualified}));
+            }
         }
         Work outside = prompt(1020);
         CHECK(!band("fast", outside, pending));
@@ -575,10 +613,10 @@ void test_mtp_default() {
         outside = prompt(65536);
         outside.capacity = 131072;
         outside.rows = 4096;
-        CHECK(!band("fast", outside, pending));
+        CHECK(band("fast", outside, pending));
         outside.rows = rd::kTurboPrefillRows;
         outside.lanes = 2;
-        CHECK(!band("fast", outside, pending));
+        CHECK(band("fast", outside, pending));
         outside.lanes = 1;
         outside.pair = false;
         CHECK(!band("fast", outside, pending));
@@ -1116,6 +1154,14 @@ void test_pf_variants() {
     CHECK(s7.find("effective env STRIX_GLM_PF_OBAR=4 (explicit, item pf-obar-v10; resolved v4)\n") != std::string::npos);
     const auto sb = rd::print(resolve(cat(cat(kDeploy, kDecodeWork), {"--baseline"}), {}));
     CHECK(sb.find("STRIX_GLM_PF_OBAR=2 (baseline, item pf-obar-v10; resolved v2)\n") != std::string::npos);
+    // Cross-window merge: v1 by default and in the baseline, v2 only when asked, unknown values refused at startup.
+    CHECK(s10.find("STRIX_GLM_PF_MERGE=1 (default, item pf-merge-v2; resolved v1)\n") != std::string::npos);
+    CHECK(sb.find("STRIX_GLM_PF_MERGE=1 (") != std::string::npos);
+    CHECK(rd::print(resolve(cat(kDeploy, kDecodeWork), {{"STRIX_GLM_PF_MERGE", "2"}}))
+              .find("STRIX_GLM_PF_MERGE=2 (explicit, item pf-merge-v2; resolved v2)\n") != std::string::npos);
+    threw = false;
+    try { (void)resolve(cat(kDeploy, kDecodeWork), {{"STRIX_GLM_PF_MERGE", "3"}}); } catch (const std::invalid_argument&) { threw = true; }
+    CHECK(threw);
 }
 
 // Every value --all-on exports for a GLM lever (data/profile/all_on.json, the rows whose engines name glm) must be a

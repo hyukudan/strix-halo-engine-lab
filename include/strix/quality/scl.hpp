@@ -8,15 +8,15 @@
 //     log(plausible) of the head), pick argmax of logp_final - alpha * logp_tap, where the tap logits are the
 //     declared intermediate layer's residual (kept in the shared residual_mix bank) projected by the same head.
 //  3. margin < tau_branch -> lookahead: the top `branches` candidates are each extended `depth` rows by the
-//     engine's existing drafter, and all branches x depth rows are verified in ONE multi-row forward
-//     (FixedKvCohort::stage_slot_rows on scratch slots, state::Txn rollback). The branch with the best mean verified
-//     log-probability gives the committed token; every scratch lane is discarded (keep 0).
-// The LoopCD arm (models with a native loop, e.g. passes = 3) extrapolates the last pass's hidden state:
+//     engine's existing drafter. Each scored window is discarded. The branch with the best mean verified
+//     log-probability gives the committed token.
+// The LoopCD primitive has no decoder binding yet. It extrapolates the last pass's hidden state:
 //     h' = h_T + beta * (h_T - h_{T-1}).
 // Everything here is plain arithmetic shared by the host, HIP and CUDA (one body); engines only declare data
 // (tau, tau_branch, alpha, plausible, tap_layer, branches, depth, beta) in their model specification.
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -54,6 +54,10 @@ struct Params {
     [[nodiscard]] std::uint32_t lookahead_rows() const noexcept { return branches * depth; }
 };
 
+inline void validate_beta(double beta) {
+    if (beta != 0.0) throw std::invalid_argument("scl: LoopCD is unsupported by this decoder, beta must be 0");
+}
+
 inline void validate(const Params& p) {
     if (!(p.tau >= 0.0f) || !(p.tau_branch >= 0.0f) || p.tau_branch > p.tau)
         throw std::invalid_argument("scl: need 0 <= tau_branch <= tau");
@@ -61,7 +65,7 @@ inline void validate(const Params& p) {
         throw std::invalid_argument("scl: need alpha >= 0 and 0 < plausible <= 1");
     if (p.branches < 2 || p.branches > kMaxBranches) throw std::invalid_argument("scl: branches must be 2..4");
     if (p.depth < 1 || p.depth > kMaxDepth) throw std::invalid_argument("scl: depth must be 1..8");
-    if (!std::isfinite(p.loopcd_beta) || p.loopcd_beta < 0.0f) throw std::invalid_argument("scl: beta must be >= 0");
+    validate_beta(p.loopcd_beta);
 }
 
 // Parses "off", "on" or "on:key=value,..." (keys tau, tau_branch, alpha, plausible, tap, b, d, beta) over the
@@ -86,14 +90,18 @@ inline void validate(const Params& p) {
         const std::string key(item.substr(0, eq));
         const std::string value(item.substr(eq + 1));
         char* end = nullptr;
+        errno = 0;
         const double v = std::strtod(value.c_str(), &end);
         if (value.empty() || end != value.c_str() + value.size()) throw std::invalid_argument("scl: bad value " + value);
         if (key == "tau") model.tau = static_cast<float>(v);
         else if (key == "tau_branch") model.tau_branch = static_cast<float>(v);
         else if (key == "alpha") model.alpha = static_cast<float>(v);
         else if (key == "plausible") model.plausible = static_cast<float>(v);
-        else if (key == "beta") model.loopcd_beta = static_cast<float>(v);
-        else if (key == "tap" || key == "b" || key == "d") {
+        else if (key == "beta") {
+            if (errno == ERANGE) throw std::invalid_argument("scl: beta out of range, beta must be 0");
+            validate_beta(v);  // reject before a small nonzero value can round to float zero
+            model.loopcd_beta = 0.0f;
+        } else if (key == "tap" || key == "b" || key == "d") {
             if (v < 0 || v != std::floor(v)) throw std::invalid_argument("scl: " + key + " must be an integer");
             const auto u = static_cast<std::uint32_t>(v);
             (key == "tap" ? model.tap_layer : key == "b" ? model.branches : model.depth) = u;
@@ -205,7 +213,7 @@ struct LookaheadPlan {
 // Branch score: root log-probability (from the current final row) plus the verified log-probabilities of the
 // branch's next tokens (row r scores token r + 1 of the branch), normalised by the scored count. row_logprob holds
 // branches x (depth - 1) entries in plan order; -inf marks a row past the first verifier mismatch, which ends the
-// branch's scored prefix (a lone root is still comparable).
+// branch's scored prefix. Compare verified branches at their common depth. Use roots only if none was verified.
 struct BranchChoice {
     std::uint32_t branch = 0;
     double score = -std::numeric_limits<double>::infinity();
@@ -216,17 +224,21 @@ struct BranchChoice {
     const std::size_t tail = p.depth - 1;
     if (root_logprob.size() != p.branches || row_logprob.size() != p.branches * tail)
         throw std::invalid_argument("scl: choose_branch shape");
+    std::size_t common = 0;
+    for (std::size_t b = 0; b < p.branches; ++b) {
+        if (!std::isfinite(root_logprob[b])) continue;
+        std::size_t count = 0;
+        while (count < tail && std::isfinite(row_logprob[b * tail + count])) ++count;
+        if (count != 0 && (common == 0 || count < common)) common = count;
+    }
     BranchChoice best;
     for (std::uint32_t b = 0; b < p.branches; ++b) {
+        if (!std::isfinite(root_logprob[b])) continue;
+        // EOS and empty drafts supplied no target evidence.
+        if (common && !std::isfinite(row_logprob[b * tail])) continue;
         double sum = root_logprob[b];
-        std::size_t n = 1;
-        for (std::size_t r = 0; r < tail; ++r) {
-            const double v = row_logprob[b * tail + r];
-            if (!std::isfinite(v)) break;
-            sum += v;
-            ++n;
-        }
-        const double score = sum / static_cast<double>(n);
+        for (std::size_t r = 0; r < common; ++r) sum += row_logprob[b * tail + r];
+        const double score = sum / static_cast<double>(1 + common);
         if (score > best.score) best = {b, score};
     }
     return best;

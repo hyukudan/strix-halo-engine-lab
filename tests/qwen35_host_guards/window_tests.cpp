@@ -1,6 +1,6 @@
 // Window entries of the CUDA Qwen main session, extracted from the decode and verify units (prepare.py -> window*.inc)
 // against the mock runtime. Invariant: forward and forward_fed run the same input prologue, so with decode_attn8 the e4m3
-// shadow mirrors the committed prefix (after a big prefill, which advances committed alone, and after reset) before any
+// shadow mirrors the committed prefix (including after a big prefill or a reset) before any
 // window reads it, outside graph capture and before the window's input kernel; run_rows refuses an entry that skipped it.
 #include "strix/qwen35/cuda_engine.hpp"
 #include "strix/serve/forward_graphs.hpp"
@@ -78,6 +78,7 @@ cudaError_t gdn_commit(const G&, const GdnCommitLayer*, std::uint32_t, std::uint
 #include "window_types.inc"
 struct Impl {
     using LogitRows = q::LogitRows;
+    using PrefillArith = q::PrefillArith;
     using RowsOut = q::RowsOut;
     using CudaEngine = q::CudaEngine;
     static constexpr std::uint32_t RM = 32;
@@ -103,7 +104,7 @@ struct Impl {
     std::uint32_t tree_words[si::kTreeWords] = {};
     std::span<std::uint32_t> d_tree{tree_words};
     bool tree_mode = false, last_tree = false;
-    std::uint32_t committed = 0, last_rows = 0, d8_end = 0;
+    std::uint32_t committed = 0, last_rows = 0, e4m3_valid_end = 0, q4_valid_end = 0, top_valid = 0;
     bool graphs_on = true;
     // serve::ForwardGraphs<std::uint32_t, 32> as the window uses it: capture once per key (B..E), then launch (L).
     struct RowGraphs : std::unordered_map<std::uint32_t, std::uint64_t> {
@@ -127,7 +128,7 @@ struct Impl {
         }
     } graphs;
     std::uint64_t last_nodes = 0;
-    struct Pf { std::vector<cc::KvShadowE4m3> sh; } pf;
+    struct Pf { std::vector<cc::KvShadowE4m3> sh; std::uint32_t sh_from = 0, start = 0; } pf;
     std::vector<cc::KvShadowNvfp4> q4;
     void q4_init() {  // engine.cu allocates the NVFP4 shadow per attention layer on first use; tagged like pf.sh
         if (!q4.empty()) return;
@@ -142,9 +143,8 @@ struct Impl {
     }
     void trunk(std::uint32_t, LogitRows) {  // the window's attention reads &pf.sh[l] and shadow positions < committed + row
         calls += 'T';
-        if (shadow_on() && ((q4_on() ? q4.size() : pf.sh.size()) != c.layers || d8_end != committed)) trunk_saw_stale = true;
+        if (shadow_on() && ((q4_on() ? q4.size() : pf.sh.size()) != c.layers || decode_valid_end() != committed)) trunk_saw_stale = true;
     }
-    void prefill_big(std::uint32_t n) { committed += n; }  // engine.cu prefill(): `committed += n;`, the decode shadow is not touched
 #include "window.inc"
 };
 
@@ -178,6 +178,26 @@ static void run() {
     check_linear_descriptor();
     const std::uint32_t ids[4] = {11, 12, 13, 14};
     const std::uint32_t host_slot[3] = {kFeedHostRow, kFeedHostRow, kFeedHostRow};
+    for (int reader = 0; reader != 4; ++reader) {
+        Impl e;
+        e.opt.max_positions = 512;
+        e.opt.prefill_arith = q::PrefillArith::flash;
+        e.opt.prefill_attn8 = true;
+        e.opt.decode_attn8 = reader == 1;
+        e.opt.decode_nvfp4 = reader == 2;
+        e.opt.decode_int4 = reader == 3;
+        e.prefill_big(128);
+        e.reset();
+        e.forward(ids, 4, q::LogitRows::none, nullptr);
+        e.commit_rows(3);
+        e.prefill_big(64);
+        check(e.pf.sh_from == (reader == 1 ? 3U : 0U), "append after reset uses only this sequence's E4M3 prefix");
+        clear();
+        e.forward(ids, 4, q::LogitRows::none, nullptr);
+        e.commit_rows(0);
+        check(shadow_writes == (reader >= 2 ? attn_catch_up(3, 64) : std::vector<ShadowWrite>{}),
+              "FP8 prefill updates only the E4M3 reader, with no second conversion");
+    }
     {  // forward_fed as the very first window: the shadow is allocated before the trunk takes &pf.sh[l]
         Impl e;
         e.opt.max_positions = 512;
@@ -189,16 +209,16 @@ static void run() {
         check(calls == "AFBTEL" && shadow_writes.empty() && !e.trunk_saw_stale, "first fed window allocates the shadow first");
         check(e.ids_words[0] == 11 && e.ids_words[1] == 12 && e.ids_words[2] == 21 && e.pos_word == 0, "fed inputs gathered");
         e.commit_rows(3);
-        check(e.committed == 3 && e.d8_end == 3, "commit keeps the shadow current");
+        check(e.committed == 3 && e.decode_valid_end() == 3, "commit keeps the shadow current");
         clear();  // big prefill, then the first (pre-launched) verify: catch-up before the fed input kernel and the graph
         e.prefill_big(100);
         e.forward_fed(ids, 1, host_slot, ids + 1, 3, q::LogitRows::all);
         check(calls == "QQFBTEL" && shadow_writes == attn_catch_up(3, 100) && !e.trunk_saw_stale, "fed verify after big prefill catches up");
         e.commit_rows(4);
-        check(e.committed == 107 && e.d8_end == 107, "commit after the caught-up fed verify");
+        check(e.committed == 107 && e.decode_valid_end() == 107, "commit after the caught-up fed verify");
         clear();  // reset: a new sequence re-quantises from position 0, no second allocation
         e.reset();
-        check(e.committed == 0 && e.d8_end == 0, "reset rewinds the shadow mirror");
+        check(e.committed == 0 && e.decode_valid_end() == 0, "reset rewinds the shadow mirror");
         e.prefill_big(40);
         e.forward_fed(ids, 1, host_slot, ids + 1, 3, q::LogitRows::all);
         check(calls == "QQFL" && shadow_writes == attn_catch_up(0, 40) && !e.trunk_saw_stale, "fed verify after reset + big prefill");
@@ -245,7 +265,7 @@ static void run() {
         check(calls == "AQQFBTEL" && shadow_writes == attn_catch_up(0, 100) && !e.trunk_saw_stale, "nvfp4 fed verify catches up");
         check(e.q4.size() == 4 && e.pf.sh.empty(), "nvfp4 shadow allocated, e4m3 shadow untouched");
         e.commit_rows(4);
-        check(e.committed == 104 && e.d8_end == 104, "commit keeps the nvfp4 shadow current");
+        check(e.committed == 104 && e.decode_valid_end() == 104, "commit keeps the nvfp4 shadow current");
     }
     {  // decode_attn8 off (default): no shadow, no catch-up, no guard
         Impl e;
@@ -255,7 +275,7 @@ static void run() {
         e.forward_fed(ids, 1, host_slot, ids + 1, 3, q::LogitRows::all);
         e.commit_rows(4);
         e.forward(ids, 4, q::LogitRows::last, nullptr);
-        check(calls == "FBTELIBTEL" && shadow_writes.empty() && e.pf.sh.empty() && e.d8_end == 0, "default path untouched");
+        check(calls == "FBTELIBTEL" && shadow_writes.empty() && e.pf.sh.empty() && e.decode_valid_end() == 0, "default path untouched");
     }
     {  // token-tree window: same prologue, the tree input kernel instead of the linear one, its own graph key
         strix::spec::TreeWindow tw;
@@ -281,9 +301,66 @@ static void run() {
     }
 }
 
+// One-step-ahead greedy feed (forward_top_fed): the device-fed row must give the trunk exactly the inputs of the host-fed
+// row forward(&id, 1) with id = the previous window's argmax: same prologue, every scratch word (ids, padding, position)
+// equal, the same graph key. The mock trunk writes no argmax, so each step stores the "argmax" in d_top by hand.
+static void run_top_fed() {
+    const std::uint32_t ids[4] = {11, 12, 13, 14};
+    const std::uint32_t chain[5] = {7, 40, 3, 63, 0};
+    Impl a, b;  // a: host-fed decode, b: device-fed decode
+    for (Impl* e : {&a, &b}) {
+        e->opt.max_positions = 512;
+        e->prefill_big(30);
+        e->forward(ids, 4, q::LogitRows::all, nullptr);  // stale ids in rows 1..3 of the scratch
+        e->commit_rows(4);
+    }
+    check(b.top_valid == 4, "an all-rows window leaves every row's argmax readable");
+    for (std::uint32_t step = 0; step < 5; ++step) {
+        const std::uint32_t tok = chain[step];
+        clear();
+        a.forward(&tok, 1, q::LogitRows::last, nullptr);
+        const std::string calls_a = calls;
+        clear();
+        b.top_words[step == 0 ? 3 : 0] = tok;  // the previous window's argmax at the fed row
+        b.forward_top_fed(step == 0 ? 3U : 0U, q::LogitRows::last);
+        check(calls_a == (step == 0 ? "IBTEL" : "IL") && calls == (step == 0 ? "FBTEL" : "FL"), "same prologue and graph replay");
+        bool same = a.pos_word == b.pos_word && a.pos_word == 34U + step;
+        for (std::uint32_t i = 0; i < cc::kMaxRows; ++i) same = same && a.ids_words[i] == b.ids_words[i];
+        check(same && b.ids_words[0] == tok && b.ids_words[1] == 0U, "device-fed row inputs byte-identical to the host-fed row");
+        check(a.graphs.size() == b.graphs.size() && b.top_valid == 1U && b.last_rows == 1U, "same graph keys, one-row top");
+        a.commit_rows(1);
+        b.commit_rows(1);
+    }
+    {  // negative control: a stale argmax gives different inputs (the comparison above can fail)
+        const std::uint32_t tok = 9;
+        a.forward(&tok, 1, q::LogitRows::last, nullptr);
+        b.top_words[0] = 10;
+        b.forward_top_fed(0, q::LogitRows::last);
+        check(a.ids_words[0] != b.ids_words[0], "negative control: a different argmax changes the fed id");
+        a.commit_rows(0);
+        b.commit_rows(0);
+    }
+    clear();  // refusals launch nothing: no window yet, a window without argmax, a row past the last window's top
+    Impl e;
+    e.opt.max_positions = 512;
+    check(rejects([&] { (void)e.forward_top_fed(0, q::LogitRows::last); }) && calls.empty(), "no previous window: refused");
+    e.forward(ids, 2, q::LogitRows::none, nullptr);
+    e.commit_rows(2);
+    clear();
+    check(rejects([&] { (void)e.forward_top_fed(0, q::LogitRows::last); }) && calls.empty(), "no argmax in the last window: refused");
+    e.forward(ids, 1, q::LogitRows::last, nullptr);
+    e.commit_rows(1);
+    clear();
+    check(rejects([&] { (void)e.forward_top_fed(1, q::LogitRows::last); }) && calls.empty(), "row past the last top: refused");
+    e.reset();
+    clear();
+    check(rejects([&] { (void)e.forward_top_fed(0, q::LogitRows::last); }) && calls.empty(), "reset forgets the argmax");
+}
+
 int main() {
     try {
         run();
+        run_top_fed();
     } catch (const std::exception& ex) {  // a window refused where the prologue should have run: a failure, not terminate
         ++failures;
         std::fprintf(stderr, "FAIL: unexpected exception: %s (calls %s)\n", ex.what(), calls.c_str());

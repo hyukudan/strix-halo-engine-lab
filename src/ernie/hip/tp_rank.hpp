@@ -100,7 +100,8 @@ public:
     // environment; the default is the checkpoint-order rows. Both ranks agree them (pair::pair_arithmetic).
     TpRank(unsigned rank, const std::string& model, unsigned positions, ::strix::pair::GatherFn gather, hipStream_t stream,
            bool speculate, bool wide_prefill, bool split_head, bool prompt_e4m3_f16 = false,
-           unsigned prefill_rows = kPrefillRows, bool decoded_tile = false, bool index_bf16 = false)
+           unsigned prefill_rows = kPrefillRows, bool decoded_tile = false, bool index_bf16 = false,
+           pair::ExactSchedule schedule = {})
         : rank_(rank), stream_(stream), wide_prefill_(wide_prefill), head_split_(split_head),
           prefill_rows_(pair::tp_prefill_rows(prefill_rows)),
           w_(model, tp_checkpoint_read_policy(rank, speculate), {}, decoded_tile, true, prompt_e4m3_f16,
@@ -125,8 +126,11 @@ public:
         const std::size_t standin = std::size_t{kFfnLatent} * wd::row_bytes(wd::Format::mxfp4_b32, kFfnExpertWidth);
         ffn_.standin = device_alloc<float>(standin / sizeof(float) + 1U);
         check(hipMemset(ffn_.standin, 0, standin), "stand-in");
-        forward_ = std::make_unique<RankForward>(w_, 0U, kLayers, positions, 1U, rows_cap, &ffn_, &join_);
+        forward_ = std::make_unique<RankForward>(w_, 0U, kLayers, positions, 1U, rows_cap, &ffn_, &join_,
+                                                 PrefillIu4{}, schedule.hca_group_sweep);
         head_ = std::make_unique<Head>(w_, kRows, !head_split_);  // replicated head: the screened head
+        if (!head_split_ && schedule.compact_head)
+            readback_ = std::make_unique<core::HeadReadback>(kRows, head_->vocab(), true);
         check(hipDeviceSynchronize(), "load sync");
         host_rows_.resize(std::size_t{rows_cap} * kFlat);
     }
@@ -152,6 +156,7 @@ public:
     [[nodiscard]] std::uint32_t kept_end() const { return ffn_.end; }
     void request_scores(bool sampled) {
         if (sampled && head_split_) throw std::invalid_argument("ERNIE TP sampling requires a complete vocabulary");
+        logits_.clear();
         score_rows_ = sampled;
     }
     void read_scores(std::uint32_t row, std::span<float> output) const {
@@ -162,11 +167,15 @@ public:
         std::ranges::copy(std::span(logits_).subspan(first, width), output.begin());
     }
     void reset() {
+        logits_.clear();
         forward_->reset();
         check(hipDeviceSynchronize(), "reset sync");
     }
     // Speculative verify: drop the rows at and after `position` in every attention cache (both ranks, same position).
-    void rewind(unsigned position) { forward_->rewind(position); }
+    void rewind(unsigned position) {
+        logits_.clear();
+        forward_->rewind(position);
+    }
     // The drafter's taps: called after every layer with the joined residual rows (both ranks hold the one-rank streams).
     void observe_draft(RankForward::Observer observer) { observer_ = std::move(observer); }
     // The whole head (the drafter's lm_head): nullptr when the head is split by vocabulary.
@@ -181,14 +190,14 @@ public:
             throw std::logic_error("ERNIE TP: a verify window is 1.." + std::to_string(kRows) + " rows with one id per row");
         const auto rows = static_cast<unsigned>(ids.size());
         embed_upload(ids);
-        forward_->layers(rows, position, stream_, observer_);
+        forward_->layers(rows, position, exec::Phase::verify, stream_, observer_);
         pick(forward_->streams(), rows, top);
     }
     // Prefill and decode use the same resident layers and append to the same caches. Only the prompt pieces can use
     // the wide path. The last row's head runs after restoring the full-width wire used by ordinary decode.
-    std::uint32_t step(std::span<const std::uint32_t> ids, unsigned position) {
+    std::uint32_t step(std::span<const std::uint32_t> ids, unsigned position, exec::Phase phase) {
         if (ids.empty()) throw std::invalid_argument("ERNIE TP: empty step");
-        const bool prefill = position == 0U;
+        const bool prefill = phase == exec::Phase::prefill;
         const bool wide = prefill && pair::tp_prefill_wide(ids.size(), wide_prefill_);
         const unsigned piece = wide ? prefill_rows_ : kRows;
         const auto joins_before = join_.calls();
@@ -204,7 +213,7 @@ public:
             rows = pair::tp_prefill_piece(ids.size() - at, piece, wide);
             join_.use_bf16(wide && rows > kRows);
             embed_upload(ids.subspan(at, rows));
-            forward_->layers(rows, position + static_cast<unsigned>(at), stream_, observer_);
+            forward_->layers(rows, position + static_cast<unsigned>(at), phase, stream_, observer_);
             if (clock) clock->drain(stream_);
         }
         if (clock) forward_->set_clock(nullptr);
@@ -250,6 +259,10 @@ private:
     void pick(const float* first, unsigned rows, std::span<std::uint32_t> top) {
         if (!head_split_ && !score_rows_ && head_->tokens(first, rows, top, stream_)) return;
         check(head_->rows(first, rows, stream_), "head");
+        if (readback_ && !score_rows_) {
+            readback_->read(head_->logits(), top, stream_);
+            return;
+        }
         const unsigned share = head_->vocab();  // the whole vocabulary, or this rank's half
         logits_.resize(std::size_t{rows} * share);
         check(hipMemcpyAsync(logits_.data(), head_->logits(), logits_.size() * sizeof(float), hipMemcpyDeviceToHost, stream_),
@@ -305,6 +318,7 @@ private:
     FfnTp ffn_{};
     std::unique_ptr<RankForward> forward_;
     std::unique_ptr<Head> head_;
+    std::unique_ptr<core::HeadReadback> readback_;
     std::vector<float> host_rows_, logits_;
     std::vector<float> pick_;   // this rank's (maximum, id) per row
     std::vector<float> picks_;  // rank 0's rows then rank 1's (maximum, id)

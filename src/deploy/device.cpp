@@ -1,6 +1,8 @@
 #include "strix/deploy/device.hpp"
+#include "strix/deploy/binding.hpp"
 #include "strix/levers.hpp"
 
+#include "strix/device/budget.hpp"
 #include "strix/device/process_budget.hpp"
 
 #include <algorithm>
@@ -134,10 +136,27 @@ std::vector<DeviceFacts> probe_devices(const std::string& root, const std::strin
 
 void apply_budget(DeviceFacts& facts, std::uint64_t device_bytes) {
     if (!device_bytes || !facts.mem_total_bytes || device_bytes >= facts.mem_total_bytes) return;
-    const std::uint64_t used = facts.mem_total_bytes - std::min(facts.mem_free_bytes, facts.mem_total_bytes);
-    facts.mem_free_bytes = used < device_bytes ? device_bytes - used : 0;
-    facts.mem_total_bytes = device_bytes;
+    const auto pool = device::capped_pool(facts.mem_total_bytes, facts.mem_free_bytes, device_bytes);
+    facts.mem_total_bytes = pool ? pool->total_bytes : 0;
+    facts.mem_free_bytes = pool ? pool->free_bytes : 0;
     facts.source += "+budget";
+}
+
+RankedInventory bind_topology(const device::Topology& topology, std::vector<DeviceFacts> devices,
+                              std::optional<unsigned> only_rank) {
+    if (only_rank ? (*only_rank >= topology.size() || devices.size() != 1) : devices.size() != topology.size())
+        throw std::invalid_argument("deployment: rank inventory disagrees with topology");
+    RankedInventory result{topology, std::move(devices)};
+    for (std::uint32_t i = 0; i < result.devices.size(); ++i) {
+        const auto rank = only_rank.value_or(i);
+        auto& facts = result.devices[i];
+        if (!facts.mem_total_bytes || facts.mem_free_bytes > facts.mem_total_bytes)
+            throw std::invalid_argument("deployment: missing or inconsistent memory on rank " + std::to_string(rank));
+        device::observe(result.topology, rank, {{}, facts.gfx_target, facts.mem_total_bytes,
+                                                facts.cu_count, facts.mem_free_bytes});
+        apply_budget(facts, result.topology.nodes[rank].memory_bytes);
+    }
+    return result;
 }
 
 DeviceFacts probe_device(const std::string& root, const std::string& override_device) {

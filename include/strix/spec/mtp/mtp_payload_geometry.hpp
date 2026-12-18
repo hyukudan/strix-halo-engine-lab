@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/arithmetic_lineage.hpp"
 #include "strix/execution_buffers.hpp"
 #include "strix/indexed_attention_state.hpp"
 #include "strix/indexed_attention_workspace.hpp"
@@ -59,6 +60,24 @@ inline std::uint64_t runtime_budget(const ModelContract& m,std::uint64_t capacit
     const auto need=runtime(m,capacity).retained;
     return need>declared?need:declared;
 }
+// A window capture lease retains two lineage handles (base and committed session). The history
+// is a shared copy-on-write interval log, so a lease owns at most two private tail chunks
+// regardless of history length; the shared history is charged once per session.
+inline constexpr std::uint64_t window_capture_lineage_lease_bytes=2U*4096U;
+static_assert(sizeof(ArithmeticIntervalLog::Chunk)<=4096U,"lease charge covers one lineage tail chunk");
+// Mirrors runtime_budget(): the automatically selected history bound grows with context, so a
+// valid in-context session (intervals <= next_position < capacity) never exhausts history before
+// context. An explicit --mtp-window-history-intervals stays a hard ceiling. Invalid capacities
+// keep the declared value for the owner's own refusal.
+inline std::uint64_t history_intervals(const ModelContract& m,std::uint64_t capacity,std::uint64_t declared,
+    bool automatic=false) noexcept {
+    if(!automatic || !capacity || capacity>m.effective_max_positions()) return declared;
+    return capacity>declared?capacity:declared;
+}
+// The session's shared interval history at its bound (one charge per session, not per lease).
+inline std::uint64_t session_lineage_spine_bytes(std::uint64_t history) {
+    return mul(history,sizeof(ArithmeticRowInterval));
+}
 inline std::uint64_t target_capture(const ModelContract& m,std::uint64_t rows,
     const SerialSessionStateLayout* deferred) {
     if(!rows) throw std::invalid_argument("MTP target capture rows are zero");
@@ -69,7 +88,7 @@ inline std::uint64_t window_capture(const ModelContract& m,std::uint64_t rows,
     std::uint64_t history,std::uint64_t tensors) {
     if(!rows || rows>8U || !history) throw std::invalid_argument("MTP window capture geometry differs");
     auto bytes=add(add(mul(mul(mul(m.hidden_size,m.hc_count),2U),rows),255U),mul(rows,selector(m.vocab_size)));
-    bytes=add(bytes,mul(history,2U*sizeof(ArithmeticRowInterval)));
+    bytes=add(bytes,window_capture_lineage_lease_bytes);
     // MtpDeviceView consists of three address/size/generation words.
     bytes=add(bytes,mul(rows,2U*sizeof(std::uint32_t)+sizeof(unsigned char)+2U*sizeof(ExecutionBufferAddress)+24U));
     return add(add(bytes,sizeof(MtpTargetWindowLease)),mul(tensors,sizeof(RuntimeTensorBinding)));

@@ -7,6 +7,7 @@
 // Reports: expert ids / weights vs host (rows differing), the MXFP4 image of every touched expert bitwise vs the host
 // decode, output bit mismatches and per-row relative RMS vs host, batch invariance (rows=ROWS vs rows=1) bitwise, and a
 // SiTU kernel check on synthetic BF16 operands (device expf / tanhf vs the host std::exp / std::tanh).
+#include "ffn_witness.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "core/bf16_reference.hpp"
@@ -214,18 +215,18 @@ bool route_check() {
     if (!ok(hipMalloc(&d1, l1.size() * 4), "m") || !ok(hipMalloc(&d2, l1.size() * 4), "m") || !ok(hipMalloc(&db, experts * 4), "m") ||
         !ok(hipMalloc(&dg, experts * 4), "m") || !ok(hipMalloc(&dw, rows * top_k * 4), "m") || !ok(hipMalloc(&di, rows * top_k * 4), "m"))
         return false;
-    (void)ok(hipMemcpy(d1, l1.data(), l1.size() * 4, hipMemcpyHostToDevice), "hipMemcpy");
-    (void)ok(hipMemcpy(d2, l2.data(), l1.size() * 4, hipMemcpyHostToDevice), "hipMemcpy");
-    (void)ok(hipMemcpy(db, bias.data(), experts * 4, hipMemcpyHostToDevice), "hipMemcpy");
-    (void)ok(hipMemcpy(dg, gain.data(), experts * 4, hipMemcpyHostToDevice), "hipMemcpy");
+    if (!ok(hipMemcpy(d1, l1.data(), l1.size() * 4, hipMemcpyHostToDevice), "hipMemcpy")) return false;
+    if (!ok(hipMemcpy(d2, l2.data(), l1.size() * 4, hipMemcpyHostToDevice), "hipMemcpy")) return false;
+    if (!ok(hipMemcpy(db, bias.data(), experts * 4, hipMemcpyHostToDevice), "hipMemcpy")) return false;
+    if (!ok(hipMemcpy(dg, gain.data(), experts * 4, hipMemcpyHostToDevice), "hipMemcpy")) return false;
     if (!ok(strix::moe_core::enqueue_route_wave_split_summed<dev::kFfnRoute, dev::RouteMath, true>(
                 d1, d2, db, dg, nearest_float(m::router_renorm_floor), 1.0F, di, dw, rows, nullptr), "route kernel"))
         return false;
-    (void)ok(hipDeviceSynchronize(), "hipDeviceSynchronize");
+    if (!ok(hipDeviceSynchronize(), "hipDeviceSynchronize")) return false;
     std::vector<std::uint32_t> ids(std::size_t{rows} * top_k);
     std::vector<float> w(ids.size());
-    (void)ok(hipMemcpy(ids.data(), di, ids.size() * 4, hipMemcpyDeviceToHost), "hipMemcpy");
-    (void)ok(hipMemcpy(w.data(), dw, w.size() * 4, hipMemcpyDeviceToHost), "hipMemcpy");
+    if (!ok(hipMemcpy(ids.data(), di, ids.size() * 4, hipMemcpyDeviceToHost), "hipMemcpy")) return false;
+    if (!ok(hipMemcpy(w.data(), dw, w.size() * 4, hipMemcpyDeviceToHost), "hipMemcpy")) return false;
     struct HostMath { static float exp(float v) { return strix::numeric::declared_exp(v); } };
     struct StdMath { static float exp(float v) { return std::exp(v); } };
     auto policy = ernie::checkpoint_reference_shape().route;
@@ -272,7 +273,7 @@ bool route_check() {
     std::printf("ROUTE synthetic rows=%u ids_diff_rows=%zu weights_diff_rows=%zu (host std::exp route: ids %zu weights %zu rows differ) -> %s\n",
                 rows, id_bad, w_bad, std_id_bad, std_w_bad, (id_bad == 0 && w_bad == 0) ? "PASS" : "FAIL");
     (void)hipFree(d1); (void)hipFree(d2); (void)hipFree(db); (void)hipFree(dg); (void)hipFree(dw); (void)hipFree(di);
-    return true;
+    return id_bad == 0 && w_bad == 0;
 }
 
 bool situ_check() {
@@ -290,15 +291,15 @@ bool situ_check() {
     }
     float *dg = nullptr, *du = nullptr, *da = nullptr;
     if (!ok(hipMalloc(&dg, n * 4), "m") || !ok(hipMalloc(&du, n * 4), "m") || !ok(hipMalloc(&da, n * 4), "m")) return false;
-    (void)ok(hipMemcpy(dg, g.data(), n * 4, hipMemcpyHostToDevice), "hipMemcpy");
-    (void)ok(hipMemcpy(du, u.data(), n * 4, hipMemcpyHostToDevice), "hipMemcpy");
+    if (!ok(hipMemcpy(dg, g.data(), n * 4, hipMemcpyHostToDevice), "hipMemcpy")) return false;
+    if (!ok(hipMemcpy(du, u.data(), n * 4, hipMemcpyHostToDevice), "hipMemcpy")) return false;
     strix::ops::glu::launch_softcapped_swiglu<strix::moe::declared_math::DeclaredGluMath, strix::ops::glu::Round::none>(dg, du, n, beta, linear_beta, da, nullptr);
-    (void)ok(hipDeviceSynchronize(), "hipDeviceSynchronize");
-    (void)ok(hipMemcpy(got32.data(), da, n * 4, hipMemcpyDeviceToHost), "hipMemcpy");
+    if (!ok(hipDeviceSynchronize(), "hipDeviceSynchronize")) return false;
+    if (!ok(hipMemcpy(got32.data(), da, n * 4, hipMemcpyDeviceToHost), "hipMemcpy")) return false;
     const std::size_t bad32 = bit_mismatch(got32.data(), host32.data(), n);
     strix::ops::glu::launch_softcapped_swiglu<strix::moe::declared_math::DeclaredGluMath, strix::ops::glu::Round::bf16>(dg, du, n, beta, linear_beta, da, nullptr);
-    (void)ok(hipDeviceSynchronize(), "hipDeviceSynchronize");
-    (void)ok(hipMemcpy(got.data(), da, n * 4, hipMemcpyDeviceToHost), "hipMemcpy");
+    if (!ok(hipDeviceSynchronize(), "hipDeviceSynchronize")) return false;
+    if (!ok(hipMemcpy(got.data(), da, n * 4, hipMemcpyDeviceToHost), "hipMemcpy")) return false;
     const std::size_t bad = bit_mismatch(got.data(), host.data(), n);
     std::size_t ulp1 = 0;
     for (std::size_t i = 0; i < n; ++i) {
@@ -310,10 +311,11 @@ bool situ_check() {
     (void)hipFree(dg);
     (void)hipFree(du);
     (void)hipFree(da);
-    return true;
+    return bad32 == 0 && bad == 0;
 }
 
 bool ffn_case(const std::string& dir, unsigned layer, unsigned rows, unsigned small) {
+    if (!rows) return false;
     ernie::CheckpointReadPolicy policy;
     policy.table_mxfp4 = true;  // the chats' decode policy
     dev::Weights weights(dir, policy);
@@ -337,40 +339,44 @@ bool ffn_case(const std::string& dir, unsigned layer, unsigned rows, unsigned sm
     const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     float *dx = nullptr, *dy = nullptr;
     if (!ok(hipMalloc(&dx, x.size() * 4), "x") || !ok(hipMalloc(&dy, x.size() * 4), "y")) return false;
-    (void)ok(hipMemcpy(dx, x.data(), x.size() * 4, hipMemcpyHostToDevice), "hipMemcpy");
+    if (!ok(hipMemcpy(dx, x.data(), x.size() * 4, hipMemcpyHostToDevice), "hipMemcpy")) return false;
     std::vector<float> batch(x.size()), single(x.size());
+    const auto run = [&](unsigned first, unsigned count, ernie_fixture::Routes& routes) {
+        const auto offset = std::size_t{first} * kHidden;
+        return ok(ffn.rows_observed(dx + offset, count, dy + offset, nullptr, [&](unsigned n) {
+            if (const auto status = ffn.fetch_route(nullptr); status != hipSuccess) return status;
+            const auto entries = ernie::layer_has_moe(layer) ? std::size_t{n} * dev::kFfnTopK : 0U;
+            return routes.append(ffn.last_ids(), ffn.last_weights(), entries) ? hipSuccess : hipErrorInvalidValue;
+        }), "observed FFN rows");
+    };
+    ernie_fixture::Routes routes;
     const auto t1 = std::chrono::steady_clock::now();
-    if (!ok(ffn.rows(dx, rows, dy, nullptr), "rows batch")) return false;
+    if (!run(0U, rows, routes)) return false;
     const double rows_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
-    (void)ok(hipMemcpy(batch.data(), dy, batch.size() * 4, hipMemcpyDeviceToHost), "hipMemcpy");
-    if (!ok(ffn.fetch_route(nullptr), "route batch")) return false;
-    const std::vector<std::uint32_t> batch_ids = ffn.last_ids();
-    const std::vector<float> batch_w = ffn.last_weights();
+    if (!ok(hipMemcpy(batch.data(), dy, batch.size() * 4, hipMemcpyDeviceToHost), "hipMemcpy")) return false;
+    const auto& batch_ids = routes.ids;
+    const auto& batch_w = routes.weights;
     std::size_t single_route_diff = 0;
     for (unsigned r = 0; r < rows; ++r) {
-        (void)ok(hipMemset(dy, 0, x.size() * 4), "hipMemset");
-        if (!ok(ffn.rows(dx + std::size_t{r} * kHidden, 1U, dy + std::size_t{r} * kHidden, nullptr), "rows single")) return false;
-        (void)ok(hipMemcpy(single.data() + std::size_t{r} * kHidden, dy + std::size_t{r} * kHidden, kHidden * 4, hipMemcpyDeviceToHost), "hipMemcpy");
-        if (!ok(ffn.fetch_route(nullptr), "route single")) return false;
-        if (ernie::layer_has_moe(layer) &&
-            (ffn.last_ids() != std::vector<std::uint32_t>(batch_ids.begin() + std::ptrdiff_t{r} * 10, batch_ids.begin() + std::ptrdiff_t{r + 1U} * 10) ||
-             ffn.last_weights() != std::vector<float>(batch_w.begin() + std::ptrdiff_t{r} * 10, batch_w.begin() + std::ptrdiff_t{r + 1U} * 10)))
-            ++single_route_diff;
+        if (!ok(hipMemset(dy, 0, x.size() * 4), "hipMemset")) return false;
+        ernie_fixture::Routes one;
+        if (!run(r, 1U, one)) return false;
+        if (!ok(hipMemcpy(single.data() + std::size_t{r} * kHidden, dy + std::size_t{r} * kHidden, kHidden * 4, hipMemcpyDeviceToHost), "hipMemcpy")) return false;
+        if (ernie::layer_has_moe(layer) && !routes.matches(one, std::size_t{r} * dev::kFfnTopK)) ++single_route_diff;
     }
     std::size_t invariance = bit_mismatch(single.data(), batch.data(), batch.size());
     // The first `small` rows as their own batch (the 5-row case of the same process) equal the rows of the large batch.
     if (small != 0U && small < rows) {
-        (void)ok(hipMemset(dy, 0, x.size() * 4), "hipMemset");
-        if (!ok(ffn.rows(dx, small, dy, nullptr), "rows small")) return false;
+        if (!ok(hipMemset(dy, 0, x.size() * 4), "hipMemset")) return false;
+        ernie_fixture::Routes prefix_routes;
+        if (!run(0U, small, prefix_routes)) return false;
         std::vector<float> part(std::size_t{small} * kHidden);
-        (void)ok(hipMemcpy(part.data(), dy, part.size() * 4, hipMemcpyDeviceToHost), "hipMemcpy");
-        if (!ok(ffn.fetch_route(nullptr), "route small")) return false;
+        if (!ok(hipMemcpy(part.data(), dy, part.size() * 4, hipMemcpyDeviceToHost), "hipMemcpy")) return false;
+        const bool same_route = routes.matches(prefix_routes, 0U);
+        if (!same_route) ++single_route_diff;
         const auto bad = bit_mismatch(part.data(), batch.data(), part.size());
         std::printf("batch %u vs first %u rows of batch %u: output mismatch %zu, route %s\n", small, small, rows, bad,
-                    (!ernie::layer_has_moe(layer) ||
-                     (ffn.last_ids() == std::vector<std::uint32_t>(batch_ids.begin(), batch_ids.begin() + std::ptrdiff_t{small} * 10) &&
-                      ffn.last_weights() == std::vector<float>(batch_w.begin(), batch_w.begin() + std::ptrdiff_t{small} * 10)))
-                        ? "equal" : "DIFFERENT");
+                    same_route ? "equal" : "DIFFERENT");
         invariance += bad;
     }
 
@@ -393,7 +399,9 @@ bool ffn_case(const std::string& dir, unsigned layer, unsigned rows, unsigned sm
         std::uint64_t quick = 1469598103934665603ULL;
         for (const float v : batch) quick = (quick ^ bits(v)) * 1099511628211ULL;
         std::printf("DIGEST ffn layer=%u rows=%u out_fnv=%016llx (timing only)\n", layer, rows, static_cast<unsigned long long>(quick));
-        return true;
+        (void)hipFree(dx);
+        (void)hipFree(dy);
+        return invariance == 0 && single_route_diff == 0;
     }
 
     HostFfn host(weights.host(), layer);
@@ -407,19 +415,21 @@ bool ffn_case(const std::string& dir, unsigned layer, unsigned rows, unsigned sm
         host.row(std::span<const float>(x).subspan(std::size_t{r} * kHidden, kHidden), row_out, host_ids, host_w);
         std::copy(row_out.begin(), row_out.end(), ref.begin() + std::ptrdiff_t{r} * kHidden);
         if (ernie::layer_has_moe(layer)) {
+            if (host_ids.size() != dev::kFfnTopK || host_w.size() != dev::kFfnTopK) return false;
             std::vector<unsigned> order(host_ids.size());
             for (unsigned k = 0; k < order.size(); ++k) order[k] = k;
             std::ranges::sort(order, {}, [&](unsigned k) { return host_ids[k]; });
             bool same = true, wsame = true;
             for (unsigned k = 0; k < order.size(); ++k) {
-                same = same && host_ids[order[k]] == batch_ids[std::size_t{r} * 10 + k];
-                wsame = wsame && bits(host_w[order[k]]) == bits(batch_w[std::size_t{r} * 10 + k]);
+                same = same && host_ids[order[k]] == batch_ids[std::size_t{r} * dev::kFfnTopK + k];
+                wsame = wsame && bits(host_w[order[k]]) == bits(batch_w[std::size_t{r} * dev::kFfnTopK + k]);
                 touched.push_back(host_ids[order[k]]);
             }
             id_row_diff += same ? 0U : 1U;
             w_diff += wsame ? 0U : 1U;
         }
         const double rr = rel_rms(batch.data() + std::size_t{r} * kHidden, ref.data() + std::size_t{r} * kHidden, kHidden);
+        if (!std::isfinite(rr)) return false;
         worst = std::max(worst, rr);
         out_bad += bit_mismatch(batch.data() + std::size_t{r} * kHidden, ref.data() + std::size_t{r} * kHidden, kHidden);
         char buf[32];
@@ -441,7 +451,7 @@ bool ffn_case(const std::string& dir, unsigned layer, unsigned rows, unsigned sm
             hipLaunchKernelGGL(decode_image_kernel, dim3(static_cast<unsigned>((items + 255U) / 256U)), dim3(256), 0, nullptr,
                                mat.view.data, mat.view.row_bytes, mat.view.inputs, mat.view.outputs, decoded);
             std::vector<float> devw(hostw.size());
-            (void)ok(hipMemcpy(devw.data(), decoded, hostw.size() * 4, hipMemcpyDeviceToHost), "hipMemcpy");
+            if (!ok(hipMemcpy(devw.data(), decoded, hostw.size() * 4, hipMemcpyDeviceToHost), "hipMemcpy")) return false;
             (void)hipFree(decoded);
             image_bad += bit_mismatch(devw.data(), hostw.data(), hostw.size());
             image_total += hostw.size();
@@ -450,17 +460,18 @@ bool ffn_case(const std::string& dir, unsigned layer, unsigned rows, unsigned sm
     std::uint64_t digest = 1469598103934665603ULL;
     for (const float v : batch) digest = (digest ^ bits(v)) * 1099511628211ULL;
     std::printf("DIGEST ffn layer=%u rows=%u out_fnv=%016llx\n", layer, rows, static_cast<unsigned long long>(digest));
-    const bool pass = id_row_diff == 0 && w_diff == 0 && image_bad == 0 && worst <= 1e-4 && invariance == 0;
+    const bool pass = ernie_fixture::FfnWitness{
+        id_row_diff, w_diff, single_route_diff, image_bad, out_bad, invariance, worst}.pass();
     std::printf("RESULT ffn layer=%u rows=%u moe=%d ids_diff_rows=%zu weights_diff_rows=%zu single_vs_batch_route_diff=%zu "
                 "mxfp4_image_mismatch=%zu/%zu (experts %zu) out_bit_mismatch=%zu/%zu rel_rms_max=%.3e per_row:%s "
-                "batch_invariance_mismatch=%zu load_s=%.1f scratch_MB=%.1f weights_MB=%.0f rows_ms=%.1f -> %s\n",
+                "batch_invariance_mismatch=%zu load_s=%.1f scratch_MB=%.1f weights_MB=%.0f observed_rows_ms=%.1f bitwise -> %s\n",
                 layer, rows, int(ernie::layer_has_moe(layer)), id_row_diff, w_diff, single_route_diff, image_bad, image_total,
                 touched.size(), out_bad, ref.size(), worst, per_row.c_str(), invariance, load_s,
                 double(ffn.device_bytes() + scratch.bytes()) / 1048576.0, double(weights.device_bytes()) / 1048576.0, rows_ms,
                 pass ? "PASS" : "CHECK");
     (void)hipFree(dx);
     (void)hipFree(dy);
-    return true;
+    return pass;
 }
 
 } // namespace

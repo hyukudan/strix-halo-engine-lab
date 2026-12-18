@@ -8,7 +8,7 @@
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/profile/decline.hpp"
 #include <iostream>
-#include "strix/hip_qwen_dpp_reduce.hpp"
+#include "strix/hip_wave32_dpp.hpp"
 #include "core/ordered_reduce.hpp"
 #include "core/ple_value_norm.hpp"
 #include "strix/hip_launch_context.hpp"
@@ -592,7 +592,7 @@ __global__ __launch_bounds__(256) void project_wave8_q8_bf16_to_fp32_kernel(
     for (unsigned distance = 16; distance > 0; distance /= 2) {
 #pragma unroll
         for (unsigned local = 0; local < 8; ++local) {
-            const auto partner = strix::qwen_dpp::down_tree32(partial[local], distance);
+            const auto partner = strix::hip_wave32_dpp::down_tree32(partial[local], distance);
             if (lane < distance) partial[local] += partner;
         }
     }
@@ -690,7 +690,7 @@ __global__ __launch_bounds__(256) void project_wave8_bf16_to_fp32_rows_kernel(
             for (unsigned distance = 16; distance > 0; distance /= 2) {
 #pragma unroll
                 for (unsigned local = 0; local < 8; ++local) {
-                    const auto partner = strix::qwen_dpp::down_tree32(partial[r][local], distance);
+                    const auto partner = strix::hip_wave32_dpp::down_tree32(partial[r][local], distance);
                     if (lane < distance) partial[r][local] += partner;
                 }
             }
@@ -1694,12 +1694,17 @@ __global__ void graph_ple_gather_kernel(DevicePleHistoryHash h, const void* tabl
     const auto feature = element % h.width;
     if constexpr (TableType == 30U) {
         gathered[element] = static_cast<const std::uint16_t*>(table)[row * h.width + feature];
+    } else if constexpr (TableType == 20U) {
+        const auto* blocks = static_cast<const hip_ggml::IQ4NLBlock*>(table);
+        const auto scale = __half_as_ushort(blocks[row * (h.width / 32U) + feature / 32U].d);
+        if ((scale & 0x7c00U) == 0x7c00U) { atomicOr(status, kGraphPleTableScaleStatus); return; }
+        gathered[element] = float_to_bf16(hip_ggml::iq4_nl_value(table, h.width, row, feature));
     } else if constexpr (TableType == 7U) {
         const auto* block = static_cast<const std::uint8_t*>(table) + (row * (h.width / 32U) + feature / 32U) * 24U;
         if (!weight::ggml_exact::q5_1_finite(block)) { atomicOr(status, kGraphPleTableScaleStatus); return; }
         gathered[element] = float_to_bf16(weight::ggml_exact::q5_1_value(block, feature % 32U));
     } else {
-        static_assert(TableType == 8U, "resident PLE gather admits BF16, Q8_0 and Q5_1 tables");
+        static_assert(TableType == 8U, "unsupported resident PLE gather format");
         const auto* blocks = static_cast<const hip_ggml::Q8Block*>(table);
         const auto scale = __half_as_ushort(blocks[row * (h.width / 32U) + feature / 32U].scale);
         if ((scale & 0x7c00U) == 0x7c00U) { atomicOr(status, kGraphPleTableScaleStatus); return; }
@@ -1745,12 +1750,17 @@ __device__ __forceinline__ void device_ple_cached_hash_gather(const DevicePleHis
     }
     if constexpr (TableType == 30U) {
         gathered[element] = static_cast<const std::uint16_t*>(table)[row * h.width + feature];
+    } else if constexpr (TableType == 20U) {
+        const auto* blocks = static_cast<const hip_ggml::IQ4NLBlock*>(table);
+        const auto scale = __half_as_ushort(blocks[row * (h.width / 32U) + feature / 32U].d);
+        if ((scale & 0x7c00U) == 0x7c00U) { atomicOr(status, kGraphPleTableScaleStatus); return; }
+        gathered[element] = float_to_bf16(hip_ggml::iq4_nl_value(table, h.width, row, feature));
     } else if constexpr (TableType == 7U) {
         const auto* block = static_cast<const std::uint8_t*>(table) + (row * (h.width / 32U) + feature / 32U) * 24U;
         if (!weight::ggml_exact::q5_1_finite(block)) { atomicOr(status, kGraphPleTableScaleStatus); return; }
         gathered[element] = float_to_bf16(weight::ggml_exact::q5_1_value(block, feature % 32U));
     } else {
-        static_assert(TableType == 8U, "resident PLE gather admits BF16, Q8_0 and Q5_1 tables");
+        static_assert(TableType == 8U, "unsupported resident PLE gather format");
         const auto* blocks = static_cast<const hip_ggml::Q8Block*>(table);
         const auto scale = __half_as_ushort(blocks[row * (h.width / 32U) + feature / 32U].scale);
         if ((scale & 0x7c00U) == 0x7c00U) { atomicOr(status, kGraphPleTableScaleStatus); return; }
@@ -2173,12 +2183,13 @@ void enqueue_device_ple_kernels(const DevicePleHistoryHash& h, std::uint32_t tab
     const std::uint32_t* token, const std::uint64_t* position, const std::uint32_t* previous, std::uint16_t* gathered,
     std::uint32_t vocabulary, std::uint64_t context, std::uint32_t* status, const DevicePleHotCache* hot,
     hipStream_t stream) {
-    if (table_type != 30U && table_type != 8U && table_type != 7U)
-        throw std::invalid_argument("device PLE gather admits BF16, Q8_0 and Q5_1 tables");
+    if (table_type != 30U && table_type != 8U && table_type != 7U && table_type != 20U)
+        throw std::invalid_argument("device PLE gather admits BF16, Q8_0, Q5_1 and IQ4_NL tables");
     const dim3 grid((h.heads * h.width + kThreads - 1U) / kThreads), threads(kThreads);
     if (hot) {
         auto* const gather = table_type == 8U ? &device_ple_hash_gather_kernel<8U>
                            : table_type == 7U ? &device_ple_hash_gather_kernel<7U>
+                           : table_type == 20U ? &device_ple_hash_gather_kernel<20U>
                                               : &device_ple_hash_gather_kernel<30U>;
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, gather, grid, threads, 0, stream, h, table, token, position, previous,
             gathered, vocabulary, context, status, *hot);
@@ -2189,6 +2200,7 @@ void enqueue_device_ple_kernels(const DevicePleHistoryHash& h, std::uint32_t tab
     } else {
         auto* const gather = table_type == 8U ? &graph_ple_gather_kernel<8U>
                            : table_type == 7U ? &graph_ple_gather_kernel<7U>
+                           : table_type == 20U ? &graph_ple_gather_kernel<20U>
                                               : &graph_ple_gather_kernel<30U>;
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, gather, grid, threads, 0, stream, h, table, token, position, previous,
             gathered, vocabulary, context, status);
@@ -2326,7 +2338,7 @@ struct HipPleDeviceGather::Impl {
             contract.minimum_table_rows > std::numeric_limits<std::uint64_t>::max() / row_bytes ||
             (r.storage != RuntimeTensorStorage::resident && r.storage != RuntimeTensorStorage::repacked_cache) ||
             !r.address || !r.allocation_generation || r.bytes < contract.minimum_table_rows * row_bytes)
-            throw std::invalid_argument("device PLE gather requires a resident BF16, Q8_0 or Q5_1 n-gram table");
+            throw std::invalid_argument("device PLE gather requires a resident BF16, Q8_0, Q5_1 or IQ4_NL n-gram table");
     }
     // The cache serves the bound table unless its rows already are the gathered bytes (BF16).
     [[nodiscard]] const DevicePleHotCache* hot_cache() const noexcept {
@@ -2500,7 +2512,7 @@ void launch_ple(const ExecutionDispatchContext& context, void* user_data) {
     if (graph && graph->graph_capture) {
         if (!config.enable_resident_graph || config.upload_pool || config.enable_owned_event_upload ||
             !ple_resident_row_bytes(tensors.table.manifest->ggml_type, hash_contract.head_dim))
-            throw std::invalid_argument("captured PLE requires opt-in resident BF16, Q8_0 or Q5_1 table without host upload");
+            throw std::invalid_argument("captured PLE requires opt-in resident BF16, Q8_0, Q5_1 or IQ4_NL table without host upload");
         hash.row_count = hash_contract.head_count;
     } else {
     // STRIX_PLE_GAP_WITNESS: bracket this step's host gather on the stream (diagnostic only).
@@ -2660,6 +2672,7 @@ void launch_ple(const ExecutionDispatchContext& context, void* user_data) {
         const auto table_type = tensors.table.manifest->ggml_type;
         auto* const gather = table_type == 8U ? &graph_ple_gather_kernel<8U>
                            : table_type == 7U ? &graph_ple_gather_kernel<7U>
+                           : table_type == 20U ? &graph_ple_gather_kernel<20U>
                                               : &graph_ple_gather_kernel<30U>;
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, gather, dim3((h.heads * h.width + 255U) / 256U), dim3(256),
             0, graph->stream, h, reinterpret_cast<const void*>(tensors.table.runtime->address),
@@ -3216,6 +3229,23 @@ static bool gather_staged_rows(std::byte* staging, std::uint64_t stride, std::ui
 
 struct HipPleKnownWindow::Impl {
     HipPleLauncherConfig config;
+    std::vector<PreparedPleLaunch> retained;
+    void* retained_device = nullptr;
+
+    void enqueue_rows(std::span<const PreparedPleLaunch> prepared, void* device, bool projected) const {
+        const auto expanded = prepared.front().expanded, hidden = config.model.hidden_size;
+        for (std::size_t r = 0; r < prepared.size(); ++r) {
+            auto* gathered = reinterpret_cast<std::uint16_t*>(static_cast<std::byte*>(device) + r * stride);
+            const bool fuse_value_norm = !prefill && ple_fused_decode_tail();
+            if (projected)
+                enqueue_ple_device(prepared[r], gathered, projections + r * expanded,
+                    projections + max_rows * expanded + r * hidden, fuse_value_norm);
+            else enqueue_ple_device(prepared[r], gathered, nullptr, nullptr, fuse_value_norm);
+            if (prefill) continue;
+            check_hip(hipMemcpyAsync(snapshots + r * conv_bytes, reinterpret_cast<const void*>(prepared[r].conv_state.address),
+                conv_bytes, hipMemcpyDeviceToDevice, hip_execution_stream()), "known-window PLE convolution snapshot");
+        }
+    }
     std::uint32_t max_rows = 0, rows = 0, slot = 0;
     bool prefill = false;
     std::uint64_t stride = 0, conv_bytes = 0;
@@ -3733,8 +3763,35 @@ bool HipPleKnownWindow::stage_serve(std::span<const ExecutionDispatchContext> ro
     return true;
 }
 
-void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
+void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows, std::span<const std::uint32_t> tokens) {
+    launch_impl(rows, tokens, false);
+}
+
+void HipPleKnownWindow::stage_verify(std::span<const ExecutionDispatchContext> rows, std::span<const std::uint32_t> tokens) {
+    if (impl_->prefill || impl_->rows || impl_->stage.active)
+        throw std::logic_error("retained PLE stage requires a retired verify owner");
+    // All four graph phases bind the same buffer. Completion and commit of
+    // the preceding window, including convolution restore, precede reuse.
+    impl_->slot = 1U;
+    launch_impl(rows, tokens, true);
+}
+
+void HipPleKnownWindow::enqueue_staged_verify() const {
+    const auto& w = *impl_;
+    if (!w.retained_device || !w.rows || w.retained.size() != w.rows || w.prefill)
+        throw std::logic_error("retained PLE launch without staged rows");
+    const auto projected = w.project_rows(w.retained.front(),
+        static_cast<const std::uint16_t*>(w.retained_device), w.rows);
+    w.enqueue_rows(w.retained, w.retained_device, projected);
+}
+
+void HipPleKnownWindow::launch_impl(std::span<const ExecutionDispatchContext> rows,
+    std::span<const std::uint32_t> tokens, bool stage_only) {
     auto& w = *impl_;
+    if (!tokens.empty() && (w.prefill || tokens.size() != rows.size()))
+        throw std::invalid_argument("known-window PLE token override requires one token per verify row");
+    // The row's actual input token: the resident window's collected drafts, else the context's own.
+    const auto token_of = [&](std::size_t r) { return tokens.empty() ? rows[r].input_token_id : tokens[r]; };
     const auto launch_start = std::chrono::steady_clock::now();
     const bool timing = prefill_ple_timing_enabled() && w.prefill;
     auto mark = std::chrono::steady_clock::now();
@@ -3744,7 +3801,7 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
         std::fprintf(stderr, "prefill ple %-8s %8.2f ms\n", name, std::chrono::duration<double, std::milli>(now - mark).count());
         mark = now;
     };
-    const auto prepared = w.prepare(rows);
+    auto prepared = w.prepare(rows);
     lap("prepare");
     const auto prepared_at = std::chrono::steady_clock::now();
     const auto& contract = prepared[0].hash_contract;
@@ -3841,10 +3898,10 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
     std::vector<std::size_t> deferred;
     const bool parallel_hash = reclaim && reclaim->rolling() && parallel && !(prefetch && prefetch->active);
     if (parallel_hash) {
-        std::vector<std::uint32_t> tokens;
-        tokens.reserve(rows.size());
-        for (const auto& row : rows) tokens.push_back(row.input_token_id);
-        hash_ple_tokens(contract, tokens, std::span<const std::uint32_t>(previous.data(), context_count),
+        std::vector<std::uint32_t> row_tokens;
+        row_tokens.reserve(rows.size());
+        for (std::size_t r = 0; r < rows.size(); ++r) row_tokens.push_back(token_of(r));
+        hash_ple_tokens(contract, row_tokens, std::span<const std::uint32_t>(previous.data(), context_count),
             std::span<PleHistoryHashResult>(w.hashes.data(), rows.size()));
     }
     bool first_row_consumed = false;
@@ -3852,18 +3909,18 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
         auto* destination = staging + r * w.stride;
         PleHistoryHashResult hash;
         if ((parallel || leased_verify) && !(r == 0 && prefetch && prefetch->active)) {
-            hash = parallel_hash ? w.hashes[r] : hash_ple_token(contract, rows[r].input_token_id,
+            hash = parallel_hash ? w.hashes[r] : hash_ple_token(contract, token_of(r),
                 std::span<const std::uint32_t>(previous.data(), context_count));
             if (static_cast<std::uint64_t>(hash.row_count) * contract.row_bytes > w.stride)
                 throw std::overflow_error("PLE lookup exceeds window staging");
             deferred.push_back(r);
         } else if (r == 0 && prefetch && prefetch->active) {
             if (prefetch->lookup_bytes > w.stride) throw std::overflow_error("PLE prefetched lookup exceeds window staging");
-            hash = finish_ple_embedding_lookup_prefetch(rows[0].input_token_id, rows[0].position, backend, *prefetch,
+            hash = finish_ple_embedding_lookup_prefetch(token_of(0), rows[0].position, backend, *prefetch,
                 std::span<std::byte>(destination, static_cast<std::size_t>(prefetch->lookup_bytes)));
             first_row_consumed = true;
         } else {
-            hash = hash_ple_token(contract, rows[r].input_token_id,
+            hash = hash_ple_token(contract, token_of(r),
                 std::span<const std::uint32_t>(previous.data(), context_count));
             const auto bytes = static_cast<std::uint64_t>(hash.row_count) * contract.row_bytes;
             if (bytes > w.stride) throw std::overflow_error("PLE lookup exceeds window staging");
@@ -4040,6 +4097,16 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
         w.start_rolling_stage(reclaim, rows[0].position + rows.size(), contract.row_bytes, prepared[0].tensors.table, source_turn);
     void* device = nullptr;
     check_hip(hipHostGetDevicePointer(&device, staging, 0), "known-window PLE staging device view");
+    if (stage_only) {
+        if (raw_gpu_heads || w.slot != 0U) throw std::logic_error("unsupported retained PLE staging format");
+        w.rows = static_cast<std::uint32_t>(rows.size());
+        w.conv_address = prepared[0].conv_state.address;
+        w.ngram_address = prepared[0].ngram_state.address;
+        ple_window_warm::register_source(source_turn, *prepared[0].tensors.table.runtime, contract);
+        w.retained = std::move(prepared);
+        w.retained_device = device;
+        return;
+    }
     const auto stream = hip_execution_stream();
     if (raw_gpu_heads) {
         const auto width = static_cast<unsigned>(contract.row_bytes / 2U);
@@ -4168,17 +4235,7 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
             for (std::size_t i = 0; i < rows_values.size(); ++i) differ += rows_values[i] != row_values[i];
             std::fprintf(stderr, "PLE rows check: rows %u values %zu differ %zu\n", n, rows_values.size(), differ);
         }
-    } else for (std::size_t r = 0; r < rows.size(); ++r) {
-        auto* gathered = reinterpret_cast<std::uint16_t*>(static_cast<std::byte*>(device) + r * w.stride);
-        const bool fuse_value_norm = !w.prefill && ple_fused_decode_tail();
-        if (projected)
-            enqueue_ple_device(prepared[r], gathered, w.projections + r * expanded,
-                w.projections + w.max_rows * expanded + r * hidden, fuse_value_norm);
-        else enqueue_ple_device(prepared[r], gathered, nullptr, nullptr, fuse_value_norm);
-        if (w.prefill) continue;
-        check_hip(hipMemcpyAsync(w.snapshots + r * w.conv_bytes, reinterpret_cast<const void*>(prepared[r].conv_state.address),
-            w.conv_bytes, hipMemcpyDeviceToDevice, stream), "known-window PLE convolution snapshot");
-    }
+    } else w.enqueue_rows(prepared, device, projected);
     check_hip(hipEventRecord(w.released[w.slot], stream), "known-window PLE staging release");
     w.recorded[w.slot] = true;
     if (reclaim && !reclaim->rolling() && parallel) {

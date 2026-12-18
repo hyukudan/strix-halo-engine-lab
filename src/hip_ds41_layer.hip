@@ -79,6 +79,11 @@ namespace hcc = strix::core::hc;
 constexpr strix::hc::Spec hc_spec{.streams = hc_copies, .hidden = 0, .site = strix::hc::Site::sublayer,
                                   .comb = strix::hc::Comb::sinkhorn, .sinkhorn_iters = 0, .fn = strix::hc::FnType::f16,
                                   .store = strix::hc::Store::f32, .post_magnitude = 2.0F};
+constexpr auto hc_bf16_spec = [] {
+    auto spec = hc_spec;
+    spec.store = strix::hc::Store::bf16;
+    return spec;
+}();
 static_assert(hc_spec.mix_rows() == hc_mix_count && sizeof(HcMix) == sizeof(hcc::MixRow<hc_spec>) && hc_spec.post_eps == 0.0F);
 constexpr unsigned chunk = dot_chunk;    // elements per wave chunk of the long dots
 constexpr unsigned chunk_k = chunk / 32; // values per lane in a chunk
@@ -115,6 +120,7 @@ __device__ __forceinline__ void site_copies(auto sub, const float* __restrict__ 
 // A8 of one 32-value group held one value per lane (quantize_a8 bitwise): the order-free maximum of
 // |y| (NaN ignored, from 0), delta = amax / 127 (1 for a zero or tiny group), code = rint(y / delta)
 // clamped to +-127 in quantize_a8's max/min form, and the exact integer sum.
+template<bool WriteSum = true>
 __device__ inline void a8_group(float y, unsigned l, std::int8_t* code, float* delta, std::int32_t* sum) {
     float amax = fmaxf(0.0F, fabsf(y));
     for (int d = 16; d; d >>= 1) amax = fmaxf(amax, __shfl_xor(amax, d, wave));
@@ -126,9 +132,13 @@ __device__ inline void a8_group(float y, unsigned l, std::int8_t* code, float* d
     rounded = rounded < 127.0F ? rounded : 127.0F;    // std::min(127, .)
     const int c = static_cast<int>(rounded);
     int s = c;
-    for (int d = 16; d; d >>= 1) s = s + __shfl_xor(s, d, wave);
+    if constexpr (WriteSum)
+        for (int d = 16; d; d >>= 1) s = s + __shfl_xor(s, d, wave);
     *code = static_cast<std::int8_t>(c);
-    if (l == 0) { *delta = dl; *sum = s; }
+    if (l == 0) {
+        *delta = dl;
+        if constexpr (WriteSum) *sum = s;
+    }
 }
 
 // ---- RMSNorm ----------------------------------------------------------------------------------------
@@ -163,7 +173,9 @@ __device__ __forceinline__ void norm_emit_weight(const NormView& v, float* out, 
     if (v.f16) v.f16[static_cast<std::size_t>(r) * v.f16_stride + i] = __half_as_ushort(__float2half_rn(y));
     if (codes) {
         const std::size_t g = static_cast<std::size_t>(r) * (v.a8_stride / 32U) + group;
-        a8_group(y, l, codes + static_cast<std::size_t>(r) * v.a8_stride + i, deltas + g, sums + g);
+        auto* code = codes + static_cast<std::size_t>(r) * v.a8_stride + i;
+        if (sums) a8_group(y, l, code, deltas + g, sums + g);
+        else a8_group<false>(y, l, code, deltas + g, nullptr);
     }
 }
 __device__ __forceinline__ void norm_emit(const NormView& v, float* out, std::int8_t* __restrict__ codes, float* __restrict__ deltas,
@@ -533,11 +545,11 @@ __device__ __forceinline__ void mix_final_fast_wave(const float* __restrict__ pa
 }
 
 // Value e (< chunk) of the stream chunk at c0 of row r: expanded (as copy_value) or read from the stored stream.
-template <bool Expand>
+template <bool Expand, bool Packed = false>
 __device__ __forceinline__ float site_stream_value(auto sub, const float* __restrict__ residual,
                                                    const HcMix* __restrict__ em, const float* __restrict__ srow, unsigned r,
                                                    unsigned kc, unsigned i, unsigned hidden, unsigned e) {
-    if constexpr (Expand) return hcc::copy_value<hc_spec>(sub, residual, em, r, kc, i, hidden);
+    if constexpr (Expand) return hcc::copy_value<hc_spec, Packed>(sub, residual, em, r, kc, i, hidden);
     else return srow[e];
 }
 
@@ -551,13 +563,15 @@ __device__ __forceinline__ float site_stream_value(auto sub, const float* __rest
 // Once (with Collapse): one read of the hc residual copies and sub at the block's hidden offset expands every copy
 // (copy_value's expressions, ascending j, so the same bits) into its own LDS slice before the copies' dots; without
 // it each copy's chunk re-reads all the residual copies and sub (4x the loads, the previous form).
-template <bool Expand, bool Mix, unsigned G, bool Collapse = false, bool Once = false>
+template <bool Expand, bool Mix, unsigned G, bool Collapse = false, bool Once = false, bool Bf16 = false, HcPacked Packed = HcPacked::none>
 __device__ __forceinline__ void site_fast_partial(const HcSiteView& v, auto sub, const float* __restrict__ residual,
                                                   const HcMix* __restrict__ em, float* __restrict__ stream,
                                                   const std::uint16_t* __restrict__ fn, float* __restrict__ partial,
                                                   std::uint32_t* __restrict__ counters, unsigned mix_chunks, float* lds,
                                                   unsigned& last) {
     static_assert(G <= site_waves, "one wave per tile row");
+    static_assert(Packed == HcPacked::none || (Bf16 && Expand && (Collapse || Packed == HcPacked::input)));
+    constexpr auto storage = Packed == HcPacked::output ? hc_bf16_spec : hc_spec;
     static_assert(!Collapse || (Expand && Mix), "the collapse comes with the expansion and the mixes");
     constexpr unsigned pad = site_x_per_thread * site_threads, copies = Collapse ? hc_copies : 1U;
     float (*xs)[pad] = reinterpret_cast<float (*)[pad]>(lds);
@@ -581,19 +595,21 @@ __device__ __forceinline__ void site_fast_partial(const HcSiteView& v, auto sub,
                 const unsigned e = threadIdx.x + u * site_threads, ec = e < chunk ? e : chunk - 1U;
                 float rv[hc_copies];
 #pragma unroll
-                for (unsigned j = 0; j < hc_copies; ++j) rv[j] = res[j * H + i0 + ec];
+                for (unsigned j = 0; j < hc_copies; ++j) rv[j] = Packed == HcPacked::input
+                    ? hcc::stream_load<true>(residual, static_cast<std::size_t>(r) * n + j * H + i0 + ec) : res[j * H + i0 + ec];
                 const float sv = sub[static_cast<std::size_t>(r) * H + i0 + ec];
 #pragma unroll
                 for (unsigned k = 0; k < hc_copies; ++k) {
                     float s = 0.0F;  // copy_value
 #pragma unroll
                     for (unsigned j = 0; j < hc_copies; ++j) s = s + m.comb[j * hc_copies + k] * rv[j];
-                    const float x = m.post[k] * sv + s;
+                    const float expanded = m.post[k] * sv + s;
+                    const float x = Bf16 ? hcc::store_value<hc_bf16_spec>(expanded) : expanded;
                     const float pre = m.pre[k];
                     y[g][u] = y[g][u] + pre * x;
                     xs[k * G + g][e] = x;
                     if (r0 + g < rows && ((u + 1U) * site_threads <= chunk || e < chunk))
-                        stream[static_cast<std::size_t>(r0 + g) * n + k * H + i0 + e] = x;
+                        hcc::stream_store<storage>(stream, static_cast<std::size_t>(r0 + g) * n + k * H + i0 + e, x);
                 }
             }
         }
@@ -610,7 +626,8 @@ __device__ __forceinline__ void site_fast_partial(const HcSiteView& v, auto sub,
 #pragma unroll
             for (unsigned u = 0; u < site_x_per_thread; ++u) {  // past the chunk: a repeat of its last value, not stored (no branch)
                 const unsigned e = threadIdx.x + u * site_threads < chunk ? threadIdx.x + u * site_threads : chunk - 1U;
-                x[g][u] = site_stream_value<Expand>(sub, residual, em, srow, r, kc, i0 + e, H, e);
+                x[g][u] = site_stream_value<Expand, Packed == HcPacked::input>(sub, residual, em, srow, r, kc, i0 + e, H, e);
+                if constexpr (Expand && Bf16) x[g][u] = hcc::store_value<hc_bf16_spec>(x[g][u]);
             }
             if constexpr (Collapse) {
                 const float pre = em[r].pre[kc];
@@ -634,7 +651,11 @@ __device__ __forceinline__ void site_fast_partial(const HcSiteView& v, auto sub,
                 const unsigned e = threadIdx.x + u * site_threads;
                 xs[g][e] = x[g][u];
                 if constexpr (Expand)
-                    if (r0 + g < rows && ((u + 1U) * site_threads <= chunk || e < chunk)) srow[e] = x[g][u];
+                    if (r0 + g < rows && ((u + 1U) * site_threads <= chunk || e < chunk)) {
+                        if constexpr (Packed == HcPacked::output)
+                            hcc::stream_store<storage>(stream, static_cast<std::size_t>(r0 + g) * n + c0 + e, x[g][u]);
+                        else srow[e] = x[g][u];
+                    }
             }
         }
         if constexpr (Mix) {
@@ -760,7 +781,7 @@ __device__ __forceinline__ void site_fast_norm(const HcSiteView& v, auto sub, co
     }
 }
 
-template <bool Expand, bool Mix, unsigned G, bool Terms = false>
+template <bool Expand, bool Mix, unsigned G, bool Terms = false, bool Bf16 = false, HcPacked Packed = HcPacked::none>
 __global__ __launch_bounds__(site_threads) void hc_site_fast_kernel(HcSiteView v, unsigned mix_chunks, unsigned partial_blocks,
                                                                     unsigned norm_chunks, unsigned norm_part) {
     // One LDS buffer for either kind of block: a partial block's tile values, a norm block's own chunks.
@@ -769,18 +790,18 @@ __global__ __launch_bounds__(site_threads) void hc_site_fast_kernel(HcSiteView v
     __shared__ float sq[32];
     __shared__ unsigned last;
     if (blockIdx.x < partial_blocks)
-        site_fast_partial<Expand, Mix, G>(v, hc_site_sub<Terms>(v), v.residual, v.expand_mixes, v.stream, v.fn, v.partial, v.counters, mix_chunks, lds,
+        site_fast_partial<Expand, Mix, G, false, false, Bf16, Packed>(v, hc_site_sub<Terms>(v), v.residual, v.expand_mixes, v.stream, v.fn, v.partial, v.counters, mix_chunks, lds,
                                           last);
     else
         site_fast_norm<Expand>(v, hc_site_sub<Terms>(v), v.residual, v.expand_mixes, v.stream, v.collapse_mixes, v.out, v.codes, v.deltas, v.sums,
                                blockIdx.x - partial_blocks, norm_chunks, norm_part, lds, sq);
 }
 // Expansion + mixes + the collapse with the expansion's pre (HcSiteView::collapse_out): partial blocks only.
-template <unsigned G, bool Once = false>
+template <unsigned G, bool Once = false, bool Bf16 = false, HcPacked Packed = HcPacked::none>
 __global__ __launch_bounds__(site_threads) void hc_site_collapse_kernel(HcSiteView v, unsigned mix_chunks) {
     __shared__ float lds[(Once ? hc_copies : 1U) * G * site_x_per_thread * site_threads];
     __shared__ unsigned last;
-    site_fast_partial<true, true, G, true, Once>(v, hc_sub(v), v.residual, v.expand_mixes, v.stream, v.fn, v.partial, v.counters, mix_chunks,
+    site_fast_partial<true, true, G, true, Once, Bf16, Packed>(v, hc_sub(v), v.residual, v.expand_mixes, v.stream, v.fn, v.partial, v.counters, mix_chunks,
                                                  lds, last);
 }
 using SiteFastKernel = void (*)(HcSiteView, unsigned, unsigned, unsigned, unsigned);
@@ -1638,7 +1659,18 @@ __device__ __forceinline__ void f16_rows_body(const F16RowsView& v, const std::u
         if (l == 0) out[static_cast<std::size_t>(r) * v.out_stride + o] = total;
     }
 }
-__global__ __launch_bounds__(256) void f16_rows_kernel(F16RowsView v) { f16_rows_body(v, v.weight, v.x, v.out); }
+// Flagged projections use the same FP32 activation chain and lane reduction as native rows.
+template <bool Repair>
+__global__ __launch_bounds__(256) void f16_rows_kernel(F16RowsView v, const unsigned* flags) {
+    if constexpr (Repair) {
+        const auto r = blockIdx.y;
+        if (!flags[r]) return;
+        v.x += std::size_t{r} * v.x_stride;
+        v.out += std::size_t{r} * v.out_stride;
+        v.rows = 1U;
+    }
+    f16_rows_body(v, v.weight, v.x, v.out);
+}
 
 // The same products as f16_rows_kernel, bit for bit (lane l sums i = l, l + 32, ... in that order, then the butterfly),
 // with more memory in flight: each wave owns Outputs consecutive outputs, reads their weight rows 16 bytes per lane
@@ -2084,20 +2116,41 @@ static bool sub_terms_clear(const float* sub, const float* low, const float* hig
            !overlap(out, out_bytes, low, sub_bytes) && !overlap(out, out_bytes, high, sub_bytes);
 }
 
-void enqueue_hc_expand(const float* sub, const float* residual, const HcMix* mixes, std::uint32_t rows, std::uint32_t hidden,
+void enqueue_hc_expand_packed_input(const float* sub, const float* residual, const HcMix* mixes, std::uint32_t rows, std::uint32_t hidden,
                        float* out, void* stream, const float* sub_low, const float* sub_high) {
     const std::size_t n = std::size_t{rows} * hc_copies * hidden * 4;
     require(!overlap(out, n, residual, n) && sub && sub_terms_clear(sub, sub_low, sub_high, n / hc_copies, out, n),
             "hc expand output must not alias its inputs");
+    hip_check(hcc::enqueue_expand<hc_bf16_spec, HcMix, HcSub, true>(
+                  HcSub{sub, sub_low, sub_high}, residual, mixes, rows, hidden, out, as_stream(stream)),
+              "hc packed residual expand launch");
+}
+
+void enqueue_hc_expand(const float* sub, const float* residual, const HcMix* mixes, std::uint32_t rows, std::uint32_t hidden,
+                       float* out, void* stream, const float* sub_low, const float* sub_high, bool bf16_store) {
+    const std::size_t n = std::size_t{rows} * hc_copies * hidden * 4;
+    require(!overlap(out, n, residual, n) && sub && sub_terms_clear(sub, sub_low, sub_high, n / hc_copies, out, n),
+            "hc expand output must not alias its inputs");
+    if (bf16_store) {
+        hip_check(hcc::enqueue_expand<hc_bf16_spec>(HcSub{sub, sub_low, sub_high}, residual, mixes, rows, hidden, out, as_stream(stream)),
+                  "hc BF16 expand launch");
+        return;
+    }
     hip_check(hcc::enqueue_expand<hc_spec>(HcSub{sub, sub_low, sub_high}, residual, mixes, rows, hidden, out, as_stream(stream)),
               "hc expand launch");
 }
 
 std::size_t hc_site_counter_count(std::uint32_t rows) { return rows; }
 
-void enqueue_hc_site(const HcSiteView& v, void* stream) {
+void enqueue_hc_site(const HcSiteView& v, void* stream, bool bf16_store) {
+    enqueue_hc_site(v, stream, bf16_store, HcPacked::none);
+}
+
+void enqueue_hc_site(const HcSiteView& v, void* stream, bool bf16_store, HcPacked packed) {
+    require(packed == HcPacked::none || (bf16_store && (packed == HcPacked::input || v.collapse_out)), "hc packed handoff");
     const unsigned H = v.hidden, n = H * hc_copies, mix_chunks = (n + chunk - 1U) / chunk, norm_chunks = (H + chunk - 1U) / chunk;
     const std::size_t stream_bytes = std::size_t{v.rows} * n * 4;
+    require(!bf16_store || (v.sub && v.fn && v.form == 2 && v.launches == 1 && !v.norm_weight), "hc BF16 expansion site");
     require(v.rows && H && H % chunk == 0 && v.stream && norm_chunks <= 32U && (v.fn || v.norm_weight || v.sub) &&
                 (v.tile == 0 || v.tile == 1 || v.tile == 2 || v.tile == 4 || v.tile == 8) && v.norm_part <= site_norm_part_max &&
                 (!v.sub || (v.residual && v.expand_mixes && !overlap(v.stream, stream_bytes, v.residual, stream_bytes) &&
@@ -2127,6 +2180,29 @@ void enqueue_hc_site(const HcSiteView& v, void* stream) {
     const bool once = collapse_route.once;
     const bool one = v.launches == 1 ||
                      (v.launches == 0 && v.rows <= (fast ? hc_site_fast_one_launch_rows : hc_site_one_launch_rows));
+    if (bf16_store) {
+        // Keep the FP32 forms independent. Both forms round before the mix and collapse reads.
+        constexpr unsigned tile = 2U;
+        const unsigned tiles = (v.rows + tile - 1U) / tile;
+        if (v.collapse_out) {
+            const auto select = [once]<HcPacked Mode>() {
+                return once ? hc_site_collapse_kernel<tile, true, true, Mode> : hc_site_collapse_kernel<tile, false, true, Mode>;
+            };
+            const auto kernel = packed == HcPacked::output ? select.operator()<HcPacked::output>()
+                              : packed == HcPacked::input ? select.operator()<HcPacked::input>()
+                                                         : select.operator()<HcPacked::none>();
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, dim3(mix_chunks / hc_copies * tiles), dim3(site_threads), 0, as_stream(stream), v, mix_chunks);
+        } else {
+            const auto kernel = packed == HcPacked::input
+                ? (v.sub_low ? hc_site_fast_kernel<true, true, tile, true, true, HcPacked::input>
+                             : hc_site_fast_kernel<true, true, tile, false, true, HcPacked::input>)
+                : (v.sub_low ? hc_site_fast_kernel<true, true, tile, true, true> : hc_site_fast_kernel<true, true, tile, false, true>);
+            const unsigned blocks = mix_chunks * tiles;
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, dim3(blocks), dim3(site_threads), 0, as_stream(stream), v, mix_chunks, blocks, 0U, 0U);
+        }
+        hip_check(hipGetLastError(), "hc BF16 site");
+        return;
+    }
     if (!one) {
         if (v.sub) enqueue_hc_expand(v.sub, v.residual, v.expand_mixes, v.rows, H, v.stream, stream, v.sub_low, v.sub_high);
         if (v.fn) {
@@ -2185,7 +2261,7 @@ void enqueue_norm(const NormView& v, void* stream) {
     require(v.weight && v.rows && v.n && v.n % 32U == 0 && chunks <= 32U && (v.x || v.hc_stream) && (v.out || v.codes) &&
                 (!v.f16 || v.f16_stride >= v.n) &&
                 (!v.out || v.out_stride >= v.n) && (!v.x || v.x_stride >= v.n) &&
-                (!v.codes || (v.deltas && v.sums && v.a8_stride >= v.n && v.a8_stride % 32U == 0)) &&
+                (!v.codes || (v.deltas && v.a8_stride >= v.n && v.a8_stride % 32U == 0)) &&
                 (!v.pairs || (v.rope_cos && v.rope_sin && v.positions && v.rope_offset % 2U == 0 && v.rope_offset + 2U * v.pairs <= v.n)),
             "norm view");
     // Up to 8 rows the split form spreads each row over `chunks` blocks; it needs the outputs apart from the
@@ -2489,7 +2565,7 @@ void enqueue_q8_0_a8_pair(const Q8A8View& a, const Q8A8View& b, void* stream) {
     hip_check(hipGetLastError(), "Q8_0 x A8 pair launch");
 }
 
-void enqueue_f16_rows(const F16RowsView& v, void* stream) {
+void enqueue_f16_rows(const F16RowsView& v, void* stream, unsigned* projection_flags) {
     require((v.weight || v.weight_f8) && v.x && v.out && v.count && v.width && v.rows >= 1, "F16 rows view");
     if (v.rows > max_rows && v.rows <= 16U && f16_rows_lanes_supported(v)) {
         enqueue_f16_rows_lanes(v, stream);
@@ -2521,8 +2597,21 @@ void enqueue_f16_rows(const F16RowsView& v, void* stream) {
             hip_check(hipGetLastError(), "F16 rows launch");
             return;
         }
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, f16_rows_kernel, dim3((v.count + 7U) / 8U), dim3(256), 0, as_stream(stream), v);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, f16_rows_kernel<false>, dim3((v.count + 7U) / 8U), dim3(256), 0, as_stream(stream), v, nullptr);
         hip_check(hipGetLastError(), "F16 rows launch");
+        return;
+    }
+    if (projection_flags && v.rows >= fast_profile::dense_min_rows() && v.first == 0U &&
+        v.width % 128U == 0U && v.count % 16U == 0U && v.x_stride == v.width && v.out_stride == v.count &&
+        std::uint64_t{v.rows} * v.width < (1ULL << 30U) &&
+        ((reinterpret_cast<std::uintptr_t>(v.x) | reinterpret_cast<std::uintptr_t>(v.weight)) & 15U) == 0U) {
+        namespace tall = strix::core::f16_dense_tall;
+        hip_check(hipMemsetAsync(projection_flags, 0, v.rows * sizeof(unsigned), as_stream(stream)), "projection flags");
+        tall::launch_matrix<true>(tall::MatrixForm::narrow4, v.x, v.rows, reinterpret_cast<const _Float16*>(v.weight),
+                                  v.width, v.count, v.out, v.out_stride, tall::Guarded<tall::RawStore>{{}, projection_flags}, as_stream(stream));
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, f16_rows_kernel<true>, dim3((v.count + 7U) / 8U, v.rows),
+                             dim3(256), 0, as_stream(stream), v, projection_flags);
+        hip_check(hipGetLastError(), "F16 prefill projection WMMA");
         return;
     }
     // prefill rows: the LDS-tiled kernel, else the many-rows kernel (same lane classes, same bits)
@@ -2574,7 +2663,13 @@ static EngramWideFlag& engram_wide_flag(void* stream) {
 }
 
 bool engram_f16_pf_supported(const F16RowsView& v) noexcept {
-    return v.weight && !v.weight_f8 && v.x && v.out && core::dense_sites::engram_prefill_shape(dense_geometry::kGeometry, dense_geometry::kPolicy, v.width, v.count, v.first, v.rows) &&
+    // Lossless packed prefill presents one quarter of the projection at a time.
+    // Keep the full projection's tile and WMMA eligibility for these aligned windows.
+    constexpr auto full = dense_geometry::kGeometry.engram_rows;
+    const bool quarter = v.out_stride == full && v.count == full / 4U && v.count % 256U == 0U;
+    return v.weight && !v.weight_f8 && v.x && v.out &&
+           core::dense_sites::engram_prefill_shape(dense_geometry::kGeometry, dense_geometry::kPolicy, v.width,
+                                                   quarter ? full : v.count, v.first, v.rows) &&
            v.x_stride >= v.width && v.x_stride % 4U == 0U && v.out_stride >= v.count &&
            (reinterpret_cast<std::uintptr_t>(v.x) & 15U) == 0U && (reinterpret_cast<std::uintptr_t>(v.weight) & 15U) == 0U;
 }
@@ -2855,6 +2950,13 @@ void enqueue_combine_argmax(const ArgmaxCandidate* a, const ArgmaxCandidate* b, 
 }
 
 void enqueue_engram_rows_bf16(const std::uint8_t* rows, std::uint32_t row_count, float* out, void* stream) {
+    // One launch: the decode kernel rounds its value before the store (the FP32 it rounds is the one the separate pass
+    // loaded back). STRIX_DS41_ENGRAM_ROWS_FUSED=0: the two launches, for a same-build comparison.
+    static strix::lever_cache<bool> fused_cache{[] { return strix::envcfg::flag("STRIX_DS41_ENGRAM_ROWS_FUSED", true); }};
+    if (fused_cache.get()) {
+        enqueue_decode_engram_rows_bf16(rows, row_count, out, stream);
+        return;
+    }
     enqueue_decode_engram_rows(rows, row_count, out, stream);
     const auto total = static_cast<unsigned long long>(row_count) * engram_row_elements;
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, round_bf16_kernel, dim3(blocks_for(total, 256)), dim3(256), 0, as_stream(stream), out, total);
@@ -3341,6 +3443,23 @@ bool enqueue_q8_0_a8_fast_dense_groups(const Q8A8DensePrefillView& v, unsigned g
         std::uint64_t{v.width} * groups > v.x_stride || std::uint64_t{v.count} * groups > v.out_stride)
         return false;
     return enqueue_fast_dense(v, stream, groups, weight_group_bytes);
+}
+bool enqueue_fast_a8(const Q8A8DensePrefillView& v, unsigned groups, const std::uint8_t* up, float limit, void* stream) {
+    namespace q = strix::core::f16_dense_tall::q8a8;
+    if (!valid_q8_0_a8_dense_prefill_view(v) || !v.a8_codes || v.exact || v.k_parts != 1U || !groups ||
+        v.count % 32U || v.a8_stride % 32U || (up && groups != 1U) || std::uint64_t{v.width} * groups > v.x_stride ||
+        std::uint64_t{v.count} * groups > std::min(v.out_stride, v.a8_stride)) return false;
+    auto d = fast_dense_view(v);
+    d.batch = groups;
+    d.batch_in = v.width;
+    d.batch_out = v.count;
+    d.batch_weight_bytes = std::size_t{v.count} * d.row_bytes;
+    if (!q::supported(d)) return false;
+    const q::A8Output dst{v.a8_codes, v.a8_deltas, v.a8_sums, v.a8_stride};
+    if (up) q::enqueue_a8<true>(d, dst, up, limit, as_stream(stream));
+    else q::enqueue_a8<false>(d, dst, nullptr, limit, as_stream(stream));
+    hip_check(hipGetLastError(), "Q8_0 x A8 fused output");
+    return true;
 }
 bool q8_0_a8_fast_core_supported(const Q8A8DensePrefillView& v) {
     return v.k_parts == 1U && !v.accumulate && v.a8_codes == nullptr && strix::core::f16_dense_tall::q8a8::supported(fast_dense_view(v));

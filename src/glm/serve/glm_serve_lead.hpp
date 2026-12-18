@@ -21,6 +21,7 @@
 #include "strix/spec/selector/drafting.hpp"
 #include "strix/session/prefill_session.hpp"
 #include "strix/session/embed_rows.hpp"
+#include "strix/vision/image_prompt.hpp"
 #include "strix/session/mark_plan.hpp"
 #include "glm/serve/glm_session_owner.hpp"
 #include "strix/serve/glm_chat.hpp"
@@ -378,9 +379,12 @@ private:
         double prefill_ms = 0, restore_ms = 0;
         std::uint64_t hit_tokens = 0;
         strix::serve::KeepKind hit_kind = strix::serve::KeepKind::prompt_end;
+        std::vector<std::uint32_t> image_key;
+        const std::vector<std::uint32_t>& cache_key() const { return image_key.empty() ? request->prompt : image_key; }
         std::vector<std::uint32_t> emitted;  // reply tokens (only with prefix_reply_store)
         std::optional<double> first_token_ms;
         bool mtp_ok = false;  // prefilled with the MTP bootstrap
+        bool wmma_prefill = false;  // separate numerical identity through reply completion
         std::unique_ptr<LaneDrafts> batch_drafts;
         std::optional<strix::TokenSampler> sampler;
         std::uint64_t imported = 0;  // prompt tokens restored from the RTX state (GenerationStats::imported_tokens)
@@ -391,7 +395,6 @@ private:
         std::uint32_t slot = 0;
         std::size_t done = 0;
         unsigned chunk = 0;  // fixed at admission
-        bool turbo = false;  // only a whole, fresh prefill with its own numerical identity
         bool prefill_route_resolved = false;
         std::uint64_t root = 0;  // root row still to store (LeadConfig::prefix_root); 0: none
         Active a;
@@ -540,13 +543,7 @@ private:
                 return reject(400, "invalid_request", "temperature: sessions require greedy selection");
         }
         if (n == 0) return reject(400, "invalid_request", "empty prompt");
-        // An image prompt (virtual ids, GenerationJob::embeds) is prefilled by the pair itself and never enters the
-        // prefix cache: handles are process-local, so a key of virtual ids means nothing on the other rank.
         const bool image = job.embeds != nullptr;
-        if (image) {
-            if (!job.session.empty() || !job.session_id.empty())
-                return reject(400, "invalid_request", "image input does not take sessions");
-        }
         if (n >= cfg_.capacity)
             return reject(400, "context_length_exceeded",
                           "prompt of " + std::to_string(n) + " tokens does not fit the context of " + std::to_string(cfg_.capacity) + " positions");
@@ -577,9 +574,10 @@ private:
         const bool import_route = !image && !p.a.sampler && cfg_.rtx_prefill && route_on_.load() && !imp_ &&
                                   n >= 2 && n >= cfg_.import_min_tokens;
         // A restore that reaches the root leaves nothing to store (prefill_chunk compares it with `done`).
-        p.root = cfg_.prefix_cache_bytes && cfg_.prefix_root && !import_route && !image ? prefix_root_row(request(p.a).stable_prefix, n) : 0;
-        if (cfg_.prefix_cache_bytes && !image) {
-            const auto* e = import_route ? nullptr : prefix_cache_->lookup(request(p.a).prompt, p.a.mtp_ok, cfg_.prefix_identity);
+        p.root = cfg_.prefix_cache_bytes && cfg_.prefix_root && !import_route ? prefix_root_row(request(p.a).stable_prefix, n) : 0;
+        if (cfg_.prefix_cache_bytes) {
+            if (image) p.a.image_key = strix::vision::image_cache_key(request(p.a).prompt, request(p.a).embeds);
+            const auto* e = import_route ? nullptr : prefix_cache_->lookup(p.a.cache_key(), p.a.mtp_ok, cfg_.prefix_identity);
             const std::uint64_t held = e ? e->id : 0;
             if (held) (void)prefix_cache_->acquire(held);  // the entry being restored cannot be a pressure victim
             relieve_pressure();
@@ -643,7 +641,7 @@ private:
             x.cmd = static_cast<std::uint32_t>(Cmd::prefill);
             x.pslot = p->slot;
             x.ppos = p->done;
-            x.pflags = kPrefillMtp | kPrefillUnits;
+            x.pflags = kPrefillMtp | kPrefillUnits | (p->a.wmma_prefill ? kPrefillTurbo : 0U);
             x.budget = 0;
             (void)engine_round(x);
             p->units = false;
@@ -680,7 +678,7 @@ private:
         // the same pacer; grouping is capped at one base-equivalent: a layer unit has no per-call pass to amortize.
         // A prompt that fits one base chunk keeps the token call (one call either way).
         // A root still to store keeps the token calls up to it (a units session runs to the end of the prompt).
-        if (p.units || (p.root <= p.done && cfg_.prefill_units_rows != 0 && p.a.mtp_ok && p.chunk != 0 && lanes != 0 && n - p.done > p.chunk &&
+        if (p.units || (!p.a.wmma_prefill && p.root <= p.done && cfg_.prefill_units_rows != 0 && p.a.mtp_ok && p.chunk != 0 && lanes != 0 && n - p.done > p.chunk &&
                         cfg_.prefill_units_admit && cfg_.prefill_units_admit(n - p.done) &&
                         (!cfg_.pin_admits || cfg_.pin_admits(n, p.done, n)))) {  // the session's max_rows pieces must be admitted calls
             const bool start = !p.units;
@@ -718,15 +716,17 @@ private:
             c.pflags = (p.a.mtp_ok ? kPrefillMtp : 0U) | (last ? kPrefillLast : 0U);
             chunk.assign(prompt.begin() + static_cast<std::ptrdiff_t>(p.done), prompt.begin() + static_cast<std::ptrdiff_t>(p.done + m));
         }
-        // Cached roots/suffixes, interleaving and sampled or image prompts keep the existing route.
-        if constexpr (requires { eng_.select_turbo_prefill(n, request(p.a).max_tokens, false); }) {
+        // Resolve once using the full prompt. Other slots can decode between
+        // chunks without changing this prompt's arithmetic or its lane count.
+        if constexpr (requires { eng_.select_turbo_prefill(n, request(p.a).max_tokens, false, kPromptPrefillLanes, 0U); }) {
             if (!p.prefill_route_resolved) {
                 p.prefill_route_resolved = true;
-                const bool fresh = !p.units && p.done == 0 && last && lanes == 0 && p.a.mtp_ok &&
+                const bool fresh = p.done == 0 && p.root == 0 && p.a.mtp_ok &&
                     !p.a.sampler && !request(p.a).embeds && p.import_id == 0;
-                p.turbo = eng_.select_turbo_prefill(n, request(p.a).max_tokens, fresh);
-                if (p.turbo) c.pflags |= kPrefillTurbo;
+                const auto rows = p.units ? cfg_.prefill_units_rows : last ? 0U : static_cast<unsigned>(m);
+                p.a.wmma_prefill = eng_.select_turbo_prefill(n, request(p.a).max_tokens, fresh, kPromptPrefillLanes, rows);
             }
+            if (p.a.wmma_prefill) c.pflags |= kPrefillTurbo;
         }
         // Image rows: the engine of this rank resolves the chunk's virtual ids against the request's table; the
         // follower gets the rows of the chunk's spans in the embed frame after the tokens (once per image).
@@ -799,7 +799,7 @@ private:
             return;
         }
         // Native FAST snapshots must never restore WMMA state on an unmatched request.
-        if (cfg_.prefix_cache_bytes && !request(p.a).embeds && !p.turbo) store_prefix(p);
+        if (cfg_.prefix_cache_bytes && !p.a.wmma_prefill) store_prefix(p);
         const auto ready = cfg_.prefix_cache_bytes ? Clock::now() : t1;
         const std::uint32_t slot = p.slot;
         Active a = std::move(p.a);
@@ -907,7 +907,7 @@ private:
     // Keying on prompt + y0 missed every chat follow-up: the generation prompt ends inside "<think>" and the next
     // request renders that turn as "<think></think>...", so its token n is "</think>", not y0.
     void store_prefix(Prefilling& p) {
-        auto key = request(p.a).prompt;
+        auto key = p.a.cache_key();
         (void)store_snapshot(p.slot, p.a.mtp_ok, key.size(), false, key);
     }
 
@@ -915,7 +915,7 @@ private:
     // prompt rows [0, root) (the chunk boundary every chunked prefill has; with MTP the drafter row root - 1 is the
     // chunk-boundary case of store_prefix). Key = those ids. Refusal is counted, never an error.
     void store_root(Prefilling& p) {
-        const auto& prompt = request(p.a).prompt;
+        const auto& prompt = p.a.cache_key();
         std::vector<std::uint32_t> key(prompt.begin(), prompt.begin() + static_cast<std::ptrdiff_t>(p.root));
         const bool ok = store_snapshot(p.slot, p.a.mtp_ok, p.root, false, key);
         p.root = 0;
@@ -937,14 +937,13 @@ private:
         const std::string w = why;
         if (w != "stop" && w != "length") return;  // cancelled / context / failed: not a committed reply
         const auto& prompt = request(a).prompt;
-        if (request(a).embeds) return;  // an image prompt has no cache key (admit)
         const bool exact = !a.mtp_ok && a.imported == 0 && a.generated >= 2 && a.emitted.size() == a.generated &&
                            a.pos == prompt.size() + a.emitted.size() - 1 && a.pos < cfg_.capacity;
         if (!exact) {
             if (a.generated >= 2) { std::lock_guard<std::mutex> l(m_); ++stats_.prefix_reply_skipped; }
             return;
         }
-        auto key = prompt;
+        auto key = a.cache_key();
         key.insert(key.end(), a.emitted.begin(), a.emitted.end() - 1);
         (void)store_snapshot(slot, false, a.pos, true, key);
     }
@@ -1013,7 +1012,7 @@ private:
         Active& a = *active_[s];
         a.last = t;
         ++a.generated;
-        if (cfg_.prefix_reply_store && cfg_.prefix_cache_bytes) a.emitted.push_back(t);
+        if (cfg_.prefix_reply_store && cfg_.prefix_cache_bytes && !a.wmma_prefill) a.emitted.push_back(t);
         if (a.generated == 1 && request(a).observed)
             a.first_token_ms = std::chrono::duration<double, std::milli>(Clock::now() - runtime().inspect(a.state).submitted).count();
         trace(ticket_key(a), TraceEvent::token);
@@ -1034,7 +1033,7 @@ private:
             else leave();
         }
         Active& a = *active_[s];
-        if (cfg_.prefix_reply_store && cfg_.prefix_cache_bytes && error.empty() && !failing_) store_reply(s, why);
+        if (cfg_.prefix_reply_store && cfg_.prefix_cache_bytes && !a.wmma_prefill && error.empty() && !failing_) store_reply(s, why);
         trace(ticket_key(a), TraceEvent::finish);
         strix::serve::GenerationStats st;
         st.finish = why;
@@ -1052,6 +1051,7 @@ private:
                 (cfg_.prefix_reply_store ? std::string(",\"kind\":\"") + (a.hit_tokens == 0 ? "none" : a.hit_kind == strix::serve::KeepKind::reply_end ? "reply_end" : "prompt_end") + "\"" : std::string()) + "}");
         }
         if (!a.route.empty()) st.engine_extra.emplace_back("prefill_route", a.route);
+        if (a.wmma_prefill) st.engine_extra.emplace_back("glm_pf_wmma", "true");
         runtime().complete_native(a.state, std::move(st), error);
         active_[s].reset();
         table_.release(s);

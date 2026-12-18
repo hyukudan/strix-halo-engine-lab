@@ -150,6 +150,14 @@ std::string GenerationTicket::error() const {
     const std::lock_guard lock(mutex_);
     return error_;
 }
+std::optional<std::chrono::steady_clock::time_point> GenerationTicket::first_token_at() const {
+    const std::lock_guard lock(mutex_);
+    return first_token_at_;
+}
+std::optional<double> GenerationTicket::measured_first_token_ms() const {
+    const std::lock_guard lock(mutex_);
+    return measured_first_token_ms_;
+}
 
 bool GenerationTicket::publish(std::span<const std::uint32_t> tokens) {
     return publish_impl(tokens, std::nullopt);
@@ -180,7 +188,10 @@ bool GenerationTicket::publish_impl(std::span<const std::uint32_t> tokens, std::
             }
             pending_.insert(pending_.end(), tokens.begin(), tokens.end());
         }
-        if (!tokens.empty()) record_startup_first_token();
+        if (!tokens.empty()) {
+            if (!first_token_at_) first_token_at_ = SteadyClock::now();
+            record_startup_first_token();
+        }
         changed_.notify_all();
     }
     return !cancelled_.load();
@@ -208,6 +219,36 @@ std::shared_ptr<GenerationTicket> GenerationQueue::submit(GenerationJob job) {
     auto ticket = std::make_shared<GenerationTicket>();
     const std::lock_guard lock(mutex_);
     if (stopping_ || draining_ || entries_.size() >= max_queued_) return nullptr;
+    enqueue_locked(std::move(job), ticket);
+    ready_.notify_one();
+    return ticket;
+}
+
+std::vector<std::shared_ptr<GenerationTicket>> GenerationQueue::submit_group(std::vector<GenerationJob> jobs) {
+    std::vector<std::shared_ptr<GenerationTicket>> tickets;
+    tickets.reserve(jobs.size());
+    for (auto& job : jobs) {
+        job.levers = request_levers();
+        tickets.push_back(std::make_shared<GenerationTicket>());
+    }
+    const std::lock_guard lock(mutex_);
+    if (stopping_ || draining_ || entries_.size() >= max_queued_ || jobs.size() > max_queued_ - entries_.size())
+        return {};
+    const auto before = entries_.size();
+    try {
+        for (std::size_t i = 0; i < jobs.size(); ++i) enqueue_locked(std::move(jobs[i]), tickets[i]);
+    } catch (...) {
+        while (entries_.size() > before) {
+            entries_.pop_back();
+            --totals_.queued;
+        }
+        throw;
+    }
+    ready_.notify_all();
+    return tickets;
+}
+
+void GenerationQueue::enqueue_locked(GenerationJob job, const std::shared_ptr<GenerationTicket>& ticket) {
     ticket->output_ = job.output;
     ticket->trace_emissions_ = job.trace_emissions;
     ticket->submitted_queue_position_ = entries_.size();
@@ -225,8 +266,6 @@ std::shared_ptr<GenerationTicket> GenerationQueue::submit(GenerationJob job) {
 #endif
     entries_.push_back({std::move(job), ticket, submitted});
     ++totals_.queued;
-    ready_.notify_one();
-    return ticket;
 }
 
 void GenerationQueue::wake_control() {
@@ -284,11 +323,19 @@ void GenerationQueue::run(GenerationEngine& engine, const std::function<void(con
         stats.exec_end_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(ended.time_since_epoch()).count();
         const auto busy = std::chrono::duration<double>(ended - started).count();
         const bool observed = still_observed(*ticket);
-        ObserveDelta delta;
-        if (observed) {  // computed before the lock, which only adds it
-            if (stats.first_token_ms) *stats.first_token_ms += stats.queue_ms;  // the engine measured from generate()
-            delta = observe_delta(stats, error);
+        if (stats.first_token_ms) *stats.first_token_ms += stats.queue_ms;  // the engine measured from generate()
+        std::optional<double> fallback_ttft_ms = stats.first_token_ms;
+        if (!fallback_ttft_ms) {
+            if (const auto first_at = ticket->first_token_at())
+                fallback_ttft_ms = std::chrono::duration<double, std::milli>(*first_at - entry.submitted).count();
         }
+        if (fallback_ttft_ms) {
+            const std::lock_guard tlock(ticket->mutex_);
+            ticket->measured_first_token_ms_ = fallback_ttft_ms;
+        }
+        const ObserveDelta always_delta = observe_delta(stats, error, fallback_ttft_ms);
+        ObserveDelta delta;
+        if (observed) delta = observe_delta(stats, error);
         {
             const std::lock_guard lock(mutex_);
             --totals_.running;
@@ -299,6 +346,7 @@ void GenerationQueue::run(GenerationEngine& engine, const std::function<void(con
             totals_.cached_tokens += stats.cached_tokens;
             totals_.generated_tokens += stats.generated_tokens;
             totals_.busy_seconds += busy;
+            add_observed(latency_, always_delta);
             if (observed) observe_locked(delta);
         }
         if (observe) observe(stats);
@@ -454,11 +502,19 @@ void GenerationQueue::finish(TakenJob& job, GenerationStats stats, std::string e
     stats.exec_end_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(ended.time_since_epoch()).count();
     const auto busy = std::chrono::duration<double>(ended - job.started).count();
     const bool observed = still_observed(*job.ticket);
-    ObserveDelta delta;
-    if (observed) {
-        if (protocol == QueueCompletion::serial && stats.first_token_ms) *stats.first_token_ms += stats.queue_ms;
-        delta = observe_delta(stats, error); // before the lock, which only adds it
+    if (protocol == QueueCompletion::serial && stats.first_token_ms) *stats.first_token_ms += stats.queue_ms;
+    std::optional<double> fallback_ttft_ms = stats.first_token_ms;
+    if (!fallback_ttft_ms) {
+        if (const auto first_at = job.ticket->first_token_at())
+            fallback_ttft_ms = std::chrono::duration<double, std::milli>(*first_at - job.submitted).count();
     }
+    if (fallback_ttft_ms) {
+        const std::lock_guard tlock(job.ticket->mutex_);
+        job.ticket->measured_first_token_ms_ = fallback_ttft_ms;
+    }
+    const ObserveDelta always_delta = observe_delta(stats, error, fallback_ttft_ms);
+    ObserveDelta delta;
+    if (observed) delta = observe_delta(stats, error); // before the lock, which only adds it
     {
         const std::lock_guard lock(mutex_);
         --totals_.running;
@@ -469,6 +525,7 @@ void GenerationQueue::finish(TakenJob& job, GenerationStats stats, std::string e
         totals_.cached_tokens += stats.cached_tokens;
         totals_.generated_tokens += stats.generated_tokens;
         totals_.busy_seconds += busy;
+        add_observed(latency_, always_delta);
         if (observed) observe_locked(delta);
     }
     if (observe) observe(stats);
@@ -485,7 +542,8 @@ bool GenerationQueue::still_observed(GenerationTicket& ticket) noexcept {
     return false;
 }
 
-ObserveDelta GenerationQueue::observe_delta(const GenerationStats& stats, const std::string& error) noexcept {
+ObserveDelta GenerationQueue::observe_delta(const GenerationStats& stats, const std::string& error,
+    std::optional<double> fallback_first_token_ms) noexcept {
     ObserveDelta d{};  // every member zero, then no histogram observation
     d.ttft_bucket = ttft_seconds_bounds.size() + 1;
     d.decode_bucket = decode_tok_s_bounds.size() + 1;
@@ -498,8 +556,9 @@ ObserveDelta GenerationQueue::observe_delta(const GenerationStats& stats, const 
         const auto restored = stats.cached_tokens + stats.imported_tokens;
         d.computed_tokens = stats.prompt_tokens > restored ? stats.prompt_tokens - restored : 0U;
     }
-    if (stats.first_token_ms) {
-        d.ttft_seconds = *stats.first_token_ms / 1000.0;
+    const auto first_token_ms = stats.first_token_ms ? stats.first_token_ms : fallback_first_token_ms;
+    if (first_token_ms) {
+        d.ttft_seconds = *first_token_ms / 1000.0;
         d.ttft_bucket = decltype(ObserveSnapshot::ttft_seconds)::bucket(d.ttft_seconds, ttft_seconds_bounds);
     }
     if (stats.decode_ms > 0.0 && stats.generated_tokens >= 2U) {
@@ -509,8 +568,7 @@ ObserveDelta GenerationQueue::observe_delta(const GenerationStats& stats, const 
     return d;
 }
 
-void GenerationQueue::observe_locked(const ObserveDelta& d) noexcept {
-    auto& o = observed_;
+void GenerationQueue::add_observed(ObserveSnapshot& o, const ObserveDelta& d) noexcept {
     o.requests += d.requests;
     o.prompt_tokens += d.prompt_tokens;
     o.cached_tokens += d.cached_tokens;
@@ -518,6 +576,10 @@ void GenerationQueue::observe_locked(const ObserveDelta& d) noexcept {
     o.computed_tokens += d.computed_tokens;
     o.ttft_seconds.add(d.ttft_bucket, d.ttft_seconds);
     o.decode_tokens_per_second.add(d.decode_bucket, d.decode_tokens_per_second);
+}
+
+void GenerationQueue::observe_locked(const ObserveDelta& d) noexcept {
+    add_observed(observed_, d);
 }
 
 bool GenerationQueue::begin_drain() {
@@ -612,6 +674,11 @@ QueueSnapshot GenerationQueue::snapshot() const {
 ObserveSnapshot GenerationQueue::observed() const {
     const std::lock_guard lock(mutex_);
     return observed_;
+}
+
+ObserveSnapshot GenerationQueue::latency() const {
+    const std::lock_guard lock(mutex_);
+    return latency_;
 }
 
 }  // namespace strix::serve

@@ -14,17 +14,53 @@
 #include "strix/env_flags.hpp"
 #include "strix/route_receipt.hpp"
 #include "strix/serve/prefill_interleave.hpp"
+#include "glm/engine/glm_mtp_trim.hpp"
 #include "glm/prefill/glm_pf_dense_policy.hpp"
+#include "glm/prefill/glm_pf_idx_split.hpp"
 #include "glm/prefill/glm_pf_attn_wmma.hpp"
 #include "glm/prefill/glm_pf_exact.hpp"
 #include "glm/prefill/glm_pf_wmma.hpp"
 
 namespace strix::glm {
 
+// Facts of the prompt MTP trim's admission the caller knows (glm_mtp_trim.hpp route_plan): the drafter is loaded,
+// and the DSA state is KV-sharded (no cache-only form).
+struct MtpTrimRoute {
+    bool mtp = false;
+    bool kv_shard = false;
+};
+
+// Prompt MTP trim (glm_mtp_trim.hpp): the same cached bits, but no all-reduce in the trimmed pass, so both ranks must
+// run the same schedule; the fingerprint carries what runs (request, MTP, chunked prefill, KV shard) and the detail
+// names the reason. A caller that learns the KV layout at load records it again (the entry is replaced by name).
+// The hybrid head the pair agreed on after the load (Engine::hybrid_identity): a receipt lever, and a numerical one so the
+// serving hello and the prefix identity (derived from its fingerprint) carry the effective head, not the request.
+// Empty (the pack is off): nothing is recorded and the legacy fingerprint is unchanged.
+inline void record_hybrid_head_lever(std::string_view identity) {
+    if (identity.empty()) return;
+    const bool declined = identity.rfind("hybrid-head declined", 0) == 0;
+    strix::route::lever("glm.hybrid_head", "on", identity, declined ? strix::route::Reason::no_match : strix::route::Reason::selected, true,
+                        "STRIX_HYBRID_ROT_LUT_PACK head: pack content, role, arithmetic and routed tag agreed by both ranks before the trellis head was released");
+}
+
+inline void record_mtp_trim_lever(std::string_view prefill_effective, MtpTrimRoute trim_route) {
+    namespace rr = strix::route;
+    const char* raw = strix::envcfg::text(mtp_trim::kEnv);
+    const mtp_trim::Plan trim =
+        mtp_trim::route_plan({mtp_trim::requested(), trim_route.mtp, prefill_effective == "gemv", trim_route.kv_shard});
+    const rr::Reason why = trim.cache_only ? rr::Reason::selected :
+        trim.reason == mtp_trim::Reason::off ? rr::Reason::disabled :
+        trim.reason == mtp_trim::Reason::no_cache_form ? rr::Reason::shape : rr::Reason::wrong_route;
+    rr::lever("glm.pf_mtp_trim", raw != nullptr && *raw != 0 ? raw : "default", trim.cache_only ? "1" : "0", why, true,
+              std::string(mtp_trim::reason_name(trim.reason)) +
+                  ": prompt MTP rows run only the layer-45 cache producers (no output, MoE or all-reduce)");
+}
+
 // Records the levers that decide the prefill arithmetic and returns the numerical-route fingerprint.
 // entry: "cli" or "http" (informative, outside the fingerprint, like the chunk rows).
 inline std::uint64_t record_route_levers(std::string_view entry, unsigned rank, std::string_view prefill_requested,
-                                         std::string_view prefill_effective, std::string_view identity, unsigned max_rows) {
+                                         std::string_view prefill_effective, std::string_view identity, unsigned max_rows,
+                                         MtpTrimRoute trim_route) {
     namespace rr = strix::route;
     rr::set_engine("glm");
     rr::set_rank(static_cast<int>(rank));
@@ -60,6 +96,8 @@ inline std::uint64_t record_route_levers(std::string_view entry, unsigned rank, 
               pf::router_wmma::enabled() ? "1" : "0", rr::Reason::selected, true);
     rr::lever("glm.pf_exact_x", x + ":min_rows=" + asked("STRIX_GLM_PF_EXACT_X_MIN_ROWS"), x_effective, rr::Reason::selected, true,
               "auto takes the X3 route (and the WMMA identity when on) only for calls of at least min_rows rows");
+    record_mtp_trim_lever(prefill_effective, trim_route);
+    rr::lever("glm.pf_idx_split", asked("STRIX_GLM_PF_IDX_SPLIT"), pf::index_split_requested() ? "1:v2" : "0");
     rr::lever("glm.max_rows", std::to_string(max_rows), std::to_string(max_rows), rr::Reason::selected, false);
     return rr::fingerprint();
 }

@@ -239,6 +239,10 @@ ModelManifest build_model_manifest(const gguf::FileInfo& info) {
         architecture != nullptr && architecture->string_value.has_value()) {
         manifest.architecture = *architecture->string_value;
     }
+    if (const auto* revision = info.find_metadata("general.source.revision");
+        revision != nullptr && revision->string_value.has_value()) {
+        manifest.source_revision = *revision->string_value;
+    }
 
     manifest.tensors.reserve(info.tensors.size());
     for (const auto& tensor : info.tensors) {

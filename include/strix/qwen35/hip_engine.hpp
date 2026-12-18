@@ -27,8 +27,9 @@
 namespace strix::serve { struct CohortSampleWindow; }
 
 namespace strix::pair { struct PairHello; }
+namespace strix::pair::tp { struct LoopTraffic; }
 namespace strix::spec { class DraftRows; }
-namespace strix::core { struct LoopPlan; struct LoopAdapterPack; struct ThinkingRows; }
+namespace strix::core { struct LoopSpec; struct LoopPlan; struct LoopAdapterPack; struct ThinkingRows; }
 
 namespace strix::qwen35 {
 
@@ -53,6 +54,11 @@ enum class DecodeKv : std::uint8_t { exact = 0, split = 1, kv8 = 2, kv4 = 3, fp4
     return k == DecodeKv::kv8 || k == DecodeKv::kv4 || k == DecodeKv::fp4 || k == DecodeKv::fp4_rne || k == DecodeKv::k8v4;
 }
 
+// Shared by the state allocator and the replicated loop contract.
+[[nodiscard]] inline unsigned hip_gdn_rollback() {
+    return static_cast<unsigned>(envcfg::choice("STRIX_Q35_GDN_ROLLBACK", {"legacy", "replay", "tape"}, 0));
+}
+
 struct HipEngineOptions {
     std::uint32_t max_positions = 4096;  // KV capacity per full-attention layer
     bool quiet = false;
@@ -71,6 +77,7 @@ struct HipEngineOptions {
     // cache instead of re-streaming it per 8 rows; Q8_0 / BF16 keep 16-row sweeps; exact decode attention, GDN dims rows =
     // window). Every row is bitwise the 16-row result by construction (and by the tickets above).
     bool wide_exact = true;
+    bool loop_adapter = false;  // planned before load, so native-only flash buffers can be omitted
     bool prefill_allocation = false;  // FAST/TURBO CLI opt-in to the packbits projection allowlist
     // Owned layer range [layer_begin, layer_end) of a multi-rank layer split (layer_end 0 = every layer: one rank, today's
     // engine). Only the owned layers' weights, KV cache and recurrent state are loaded; the embedding is loaded when the
@@ -97,6 +104,39 @@ struct HipEngineOptions {
 // taken. Provisional until an identity + timing ticket on a Q8_0 or BF16 27B file. The FAST class is not affected.
 [[nodiscard]] constexpr std::uint32_t resolve_prefill_rows(std::uint32_t requested, bool wide_exact, bool all_large_iu4) noexcept {
     return wide_exact && requested > 16U && !all_large_iu4 ? 16U : requested;
+}
+
+// Rows of a lone prompt window on one slot (HipEngine::slot_prompt_rows). Linear slot K/V runs the session's wide
+// prefill kernels. Paged slot K/V has no such kernel: its wide window is the grouped prompt pass with one member, so
+// it takes prefill_rows where the engine admits that pass (group_rows above the packed width: EXACT wide windows over
+// IU4 dense projections and exact K/V, HipEngineOptions::slot_group_rows) and the packed width everywhere else.
+[[nodiscard]] constexpr std::uint32_t resolve_slot_prompt_rows(std::uint32_t packed_rows, std::uint32_t prefill_rows,
+                                                               std::uint32_t group_rows, bool paged_kv) noexcept {
+    if (!paged_kv) return packed_rows > prefill_rows ? packed_rows : prefill_rows;
+    if (group_rows <= packed_rows || prefill_rows <= packed_rows) return packed_rows;
+    return prefill_rows < group_rows ? prefill_rows : group_rows;
+}
+
+// Route of one forward_slots call. A fully eager pass above the packed width is a prompt pass: one member on linear
+// K/V takes the session prefill (lone); every other one, a lone paged member included, is the grouped pass.
+enum class SlotForward : std::uint8_t { packed, lone, grouped };
+[[nodiscard]] constexpr SlotForward resolve_slot_forward(std::size_t rows, std::uint32_t packed_rows, std::size_t groups,
+                                                         std::size_t eager, bool paged_kv) noexcept {
+    if (rows <= packed_rows || eager != groups) return SlotForward::packed;
+    return groups == 1U && !paged_kv ? SlotForward::lone : SlotForward::grouped;
+}
+
+// Window options a slot server asks the engine for. Linear K/V keeps both requests. Paged K/V with wide_paged keeps
+// prefill_rows and, when no multi-slot group width is requested, asks for a grouped pass of that width so a prompt
+// that runs alone takes it; without wide_paged it is the packed width (the incumbent paged geometry).
+struct SlotPromptWindows {
+    std::uint32_t prefill_rows = 0, group_rows = 0;
+};
+[[nodiscard]] constexpr SlotPromptWindows resolve_slot_prompt_windows(std::uint32_t prefill_rows, std::uint32_t packed_rows,
+    std::uint32_t group_rows, bool paged_kv, bool wide_paged) noexcept {
+    if (!paged_kv) return {prefill_rows, group_rows};
+    if (!wide_paged || prefill_rows <= packed_rows) return {packed_rows, group_rows};
+    return {prefill_rows, group_rows != 0U ? group_rows : prefill_rows};
 }
 
 struct HipRowsOut {
@@ -135,19 +175,17 @@ public:
     }
     [[nodiscard]] std::uint32_t prefill_rows() const;  // widest forward_commit window (options)
     [[nodiscard]] std::uint32_t committed() const;
-    [[nodiscard]] std::uint64_t weight_bytes() const;          // bytes read per pass (all weights but the embedding table)
+    // Logical traffic per full walk includes repeated visits and the adapter when looped.
+    [[nodiscard]] std::uint64_t weight_bytes() const;          // visited weights including the head, excluding embeddings
     [[nodiscard]] std::uint64_t head_weight_bytes() const;     // output head bytes (read by every full-head row pass)
     [[nodiscard]] std::uint64_t mtp_weight_bytes() const;      // MTP layer bytes (0 before load_mtp)
-    [[nodiscard]] std::uint64_t state_bytes_per_pass() const;  // GDN state read + write per pass
+    [[nodiscard]] std::uint64_t state_bytes_per_pass() const;  // GDN matrices read + written, excluding conv
     [[nodiscard]] std::uint32_t kv_bytes_per_position() const;
     void reset();  // committed length 0, recurrent state zero, window discarded
 
-    // Looped depth (strix/core/loop_plan.hpp, adapter strix/core/loop_adapter.hpp): after from_gguf, on a one-rank
-    // whole-model engine with exact decode KV, before load_mtp / enable_tp. Passes 1..T-1 of [plan.first, plan.end) get
-    // their own KV and GDN state; every forward_commit then runs the plan (pass 0 stock, entry + mixer + conditioned LoRA
-    // on later passes, extrapolation after the last pass on thinking rows, coda LoRA). forward_rows (speculation),
-    // slots, layer ranges and tensor parallel refuse while it is on. Returns one receipt line. Without this call the
-    // engine is unchanged (the off path never reads the adapter).
+    // Bind on each full-model rank with exact KV and an empty sequence, before MTP / TP.
+    // Every visit owns its KV, GDN state and rollback operands. A deferred window commits
+    // the same prefix of every visit and of the thinking mask. No packed slots or layer ranges.
     std::string load_loop_adapter(const core::LoopPlan& plan, const core::LoopAdapterPack& pack,
                                   const core::ThinkingRows& thinking);
     [[nodiscard]] bool looped() const;
@@ -192,7 +230,7 @@ public:
     // attention = K then V rows [0, committed) (position-major). export synchronizes; import requires no pending window
     // and the same committed count, overwrites those layers' state and drops the V^T copy (rebuilt from the cache by the
     // next wide window: same bytes). Bytes cross unchanged, so a decoder that imports every other stage's layers holds
-    // exactly the single-rank state.
+    // exactly the single-rank state. All three calls reject looped depth. This layout has no later passes or thinking flag.
     [[nodiscard]] std::size_t state_bytes(std::uint32_t first, std::uint32_t last) const;
     void export_state(std::uint32_t first, std::uint32_t last, void* host) const;
     void import_state(std::uint32_t first, std::uint32_t last, std::uint32_t positions, const void* host);
@@ -230,7 +268,8 @@ public:
     [[nodiscard]] HipRowsOut slot_rows() const;
     // Rows of a lone prompt window on one slot (forward_slots with ONE eager group): up to max(max_rows(), prefill_rows)
     // on linear slot K/V (the session's wide prefill kernels on the slot's state; only the last row is scored: its pick
-    // and read_slot_logits(rows - 1)), max_rows() on paged slot K/V.
+    // and read_slot_logits(rows - 1)). On paged slot K/V: prefill_rows through the grouped pass where slot_group_rows()
+    // admits it (same scoring), the packed width otherwise (resolve_slot_prompt_rows).
     [[nodiscard]] std::uint32_t slot_prompt_rows() const;
     // A fully eager wide pass of multiple slots scores only the last packed row of each group.
     // Zero when the model or precision does not admit the wide grouped route.
@@ -259,6 +298,8 @@ public:
     // Call once after from_gguf; afterwards forward_rows / forward_commit also return hidden_pre / hidden_post (one extra final
     // norm launch per pass; the logits path is unchanged). Without load_mtp nothing changes.
     void load_mtp(const std::string& path);
+    // Changed depth requires the named, calibrated predictor (GGUF or BF16 safetensors).
+    void load_loop_mtp(const std::string& path, const core::LoopSpec& spec);
     [[nodiscard]] bool has_mtp() const;
     // True when the GGUF at `path` carries the next-token-prediction layer itself (blk.<last>.nextn.eh_proj; the IU4 pack
     // keeps it as Q8_0), so load_mtp(path) needs no side file. Header read only.
@@ -269,6 +310,7 @@ public:
     // HipMtpOut::top stays a token id; HipMtpOut::logits then hold the compact rows. nullptr = the full head (default).
     // Requires an IU4 lm_head; the caller keeps `rows` alive while set. Drafts only steer acceptance: verify emits the
     // target's own greedy tokens either way.
+    [[nodiscard]] bool supports_draft_rows() const;
     void set_draft_rows(strix::spec::DraftRows* rows);
     [[nodiscard]] static constexpr std::uint32_t mtp_max_rows() { return 16U; }
     // Row r runs at position pos0 + r with input token next_tokens[r] (the token FOLLOWING the hidden's position) and
@@ -306,9 +348,12 @@ public:
     // one-rank ids bit for bit; logits rows are gathered (and bitwise) only with `full_logits`, otherwise logits stay
     // null and read_top carries the split argmax. The committed state is sliced to this rank's heads (one way).
     using TpGather = strix::pair::GatherFn;
+    [[nodiscard]] pair::tp::LoopTraffic loop_tp_traffic(bool full_logits) const;
     void enable_tp(std::uint32_t rank, const std::vector<double>& rates, TpGather gather, bool full_logits = false);
-    // Reuse the installed TP weights and buffers across independent target-only
-    // requests. Start at an empty replica, then slice its newly committed prompt.
+    // Reuse TP weights across requests, including a looped leader's unsplit drafter.
+    // Start at an empty replica, then slice every visit of the newly committed prompt.
+    void set_tp_score_demand(bool read);
+    void recover_tp_scores(Rows& window, std::uint32_t count);
     void begin_tp_prompt();
     void begin_tp_decode();
     [[nodiscard]] bool tp_on() const;

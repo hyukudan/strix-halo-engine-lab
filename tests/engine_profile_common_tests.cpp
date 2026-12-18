@@ -190,6 +190,21 @@ int main() try {
             const auto native = resolve(consumer, in);
             require(export_environment(kPresetEnv, "1"), "set preset marker");
             const auto preset = resolve(consumer, in);
+            if (tier == Name::quality) {
+                require(native.base_profile() == Name::standard && native.quality_fallback() &&
+                        native.json().find("\"arithmetic_base\":\"exact\"") != std::string::npos &&
+                        native.json().find("\"effective\":false") != std::string::npos, "quality fallback receipt");
+                require(native.describe().find(native.contract().receipt_line()) != std::string::npos &&
+                        native.receipt_lines().at(1) == native.contract().receipt_line(), "line receipt matches inspection");
+                require(export_environment(kPresetEnv, "quality"), "project quality onto a base");
+                auto projected = in;
+                projected.profile = Name::fast;
+                const auto resolved = resolve(consumer, projected);
+                require(resolved.contract().requested == Name::quality && resolved.base_profile() == Name::fast &&
+                        resolved.json().find("native-depth") != std::string::npos, "projected FAST quality receipt");
+                require(export_environment(kPresetEnv, "1"), "restore preset marker");
+                require(resolved.fingerprint() == resolve(consumer, projected).fingerprint(), "receipt leaves base bits alone");
+            }
             const bool lossy_tier = tier == Name::fast || tier == Name::turbo;
             require(preset.find("item")->value == native.find("item")->value, "preset preserves the qualified cell");
             require(preset.find("experiment")->value == "0", "preset filters historical provisional grant");

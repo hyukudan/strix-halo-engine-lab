@@ -8,9 +8,10 @@ Shared primitives that later gained a host emulation are compared through their 
 view: `__host__ ` dropped and only the `__HIP_DEVICE_COMPILE__` branch kept.
 Two entries are pinned as forwards to the single core implementation instead of the
 original body: materialize and hadamard128 (core/hadamard.hpp). The codec primitives
-(hash16, mul1_pair, LaneGeom, the address helpers, TileStates) are the original bodies,
-moved into src/core/trellis_codec.hpp (the codec shared by every engine) and fingerprinted
-there. vector_splits is the shared policy (same body as GLM's).
+(hash16, mul1_pair, LaneGeom, the address helpers, TileStates) are fingerprinted in
+src/core/trellis_codec.hpp. The compute_slot and TileStates pins include the K3/K4
+prefetched reader, checked against the ring definition in trellis_codec_tests.hip.
+vector_splits is the shared policy (same body as GLM's).
 """
 from hashlib import sha256
 from pathlib import Path
@@ -49,13 +50,13 @@ EXPECTED = {'Half2': ('using Half2 =', 'b6555aa71356cdb36d3994f7842cbe84710742e3
  'TileStates': ('template <int Bits> struct TileStates',
                 # state<J>() returns the extracted State16 (integer conversion = the original mask); original
                 # GLM declaration: 798aa9c356d1e7288aa37fbe191906a705d5375287c124ffb21c26b881458607.
-                '0e06b2816fc08eea101a6184e861161bd664193efabf71154d5f0ba16f276cb9'),
+                '78f340a37a2994c35e2c1caaf19bf2f8c5cc47cb676212e621506bd13de16efc'),
  'reduce4': ('__device__ __forceinline__ float reduce4(',
              '4ad51702f5a02a032a7c3729ec84949e8640c0366e58d31324ffb7cf861fd6d5'),
  'Slot': ('template <int Bits, int R> struct Slot',
           '04ef312cc30c03ba24a21f800ab460a76af638be01bd2cbd6605bf4044b651a2'),
- 'compute_slot': ('template <int Bits, int R>\n__device__ __forceinline__ void compute_slot(',
-                  'cd8719287c82d138e57a9c9f63cea026a31c7dcd49ae64708d23ab5bd9989f69'),
+ 'compute_slot': ('template <int Bits, int R, bool UseShort = true>\n__device__ __forceinline__ void compute_slot(',
+                  '2f33f78885ef788c07d87519e5a26925e990f61e558b1fc1f49589a750192e30'),
  'transform_values': ('__device__ __forceinline__ void input_registers(',
                       '6dcf0c390811cc273debc456729a317af305eb8ab02d9142f2dd5b9b392347a2'),
  'vector_splits': ('__host__ __device__ constexpr unsigned vector_splits(',
@@ -64,6 +65,7 @@ EXPECTED = {'Half2': ('using Half2 =', 'b6555aa71356cdb36d3994f7842cbe84710742e3
 # Codec dependencies of the pinned declarations that the adapter does not import by name: TileStates::state<J>()
 # returns State16, whose integer conversion is the 16-bit mask, and the pair overload passes the states unmasked.
 DEPENDENCIES = {
+ 'ShortLane': ('template <int Bits> struct ShortLane', 'fe944242b669216c9624180c6db2bf474af94cac80cd819b772b224e2b140507'),
  'State16': ('struct State16', 'e858841c39378d3d13aebc682092e116bc4806706e4abd7a3c6db25ff64393f9'),
  'mul1_pair(State16)': ('Half2 mul1_pair(State16 first, State16 second)',
                         'd6a3ac5a1cffb1b9d23aa45d974c35644f8fbbe4e4f8068541ac0076f22fd93c')}

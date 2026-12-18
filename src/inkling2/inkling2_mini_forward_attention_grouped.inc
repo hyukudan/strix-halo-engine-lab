@@ -141,6 +141,9 @@
         const auto sp4_split_k = integer_kind_ != MiniAppendKind::prefill
             ? core::Sp4SplitKWorkspace{weights_.sp4_split_k_units(), sp4_split_k_partials_.span()}
             : core::Sp4SplitKWorkspace{};
+        auto* columns = chunk_kind_ == serve::ResidentAppendKind::prefill ? nullptr : attention_columns_;
+        if (columns && (integer_dense || tensor_layer || chunk_a4w4_ || gate_order_null_))
+            throw std::invalid_argument("attention columns require native BF16");
         const detail::MiniResidentGqaBackend<detail::MiniPreparedHipA4w4<detail::MiniPreparedHipImageBackend>> adapter{
             {{{{stream_}, prepared_round_fold_,
                 controller_rows().packed_decode,
@@ -149,8 +152,13 @@
                 operand_image},
                  chunk_a4w4_ ? &a4w4_ : nullptr},
             gate_order_null_ ? &null_applications_ : nullptr, lowbit_arithmetic_, integer_dense,
-            tensor_layer, tensor_workspace, sp4_split_k};
+            tensor_layer, tensor_workspace, sp4_split_k, columns, split_kv_};
         const auto prepare_with = [&](const auto& body) { return body(adapter); };
+        dense::PreparedHeadRange groups_to_read{};
+        if (columns && columns->policy.heads) {
+            const auto part = dist::lockstep::split_heads(kKvHeads, columns->rank());
+            groups_to_read = {part.first, part.count};
+        }
         auto* operand_failure = failure;
         // The one-row step's epilogue (STRIX_HIP_STEP_EPILOGUE, default on): the output gate as the attention output
         // store's epilogue and the split merge inside the flash (no gate and no combine launch); the output stage then
@@ -164,7 +172,8 @@
         // step_query_ / step_relative_ (the raw projections stay) and owns the K/V chain and store. Same bits.
         attn_core::PreparedGqaGlueDeferral glue_deferral{step_query_.data(), step_relative_.data()};
         bool glue_consumed = false;
-        if (step_epilogue && step_prologue_switch_ && !single->kv_pages && !single->state.kv.pages &&
+        if (step_epilogue) step_epilogue->groups = groups_to_read;
+        if (step_epilogue && !groups_to_read.count && step_prologue_switch_ && !single->kv_pages && !single->state.kv.pages &&
             !adapter.null_applications)
             kv_write.glue_deferral = &glue_deferral;
         const auto launch_group = [&](const MiniResidentAttentionGroup& group, std::size_t base) {
@@ -283,7 +292,7 @@
                     kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, packed,
                     {indirect->lanes, indirect->plane(kResidentLaneKeys, kv.keys), indirect->plane(kResidentLaneValues, kv.values),
                      kv.slots, kv.wrapped}, zero_padding_.data(), failure, stream_, attention_partials_.span(), 0U, attention_wmma,
-                    stored));
+                    stored, groups_to_read));
                 return;
             }
             if (!paged.host.empty()) {
@@ -551,7 +560,7 @@
                 const detail::MiniResidentGqaBackend<detail::MiniPreparedHipA4w4<detail::MiniPreparedHipImageProjectedBackend>>
                     projected{{{{{{stream_}, prepared_round_fold_, false, dense_policy_}, operand_image}},
                                 chunk_a4w4_ ? &a4w4_ : nullptr}, nullptr,
-                              lowbit_arithmetic_, integer_dense, tensor_layer, tensor_workspace, sp4_split_k};
+                              lowbit_arithmetic_, integer_dense, tensor_layer, tensor_workspace, sp4_split_k, columns, split_kv_};
                 kv_write.prologue_lanes = {};  // the projected flash stores its own rows
                 check(prepare(projected));
                 if (single) {
@@ -587,7 +596,7 @@
             // preparation of q / k / v, with no second admission.
             const auto* bias_weights =
                 attn_core::detail::bf16_projection(weights.projection(MiniAttentionProjection::relative_bias));
-            bool projected_route = !row_split && attention_projected_bias_ && single && !single->state.kv.pages && !cohort && !window_prologue && !adapter.null_applications &&
+            bool projected_route = !row_split && attention_projected_bias_ && single && !cohort && !window_prologue && !adapter.null_applications &&
                                    route_.attention_rows >= rows &&
                                    mini_cuda_bias_in_attention(rows, device_position, work.relative_features, bias_weights);
             if (projected_route) {

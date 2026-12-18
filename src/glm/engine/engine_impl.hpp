@@ -43,11 +43,14 @@
 
 #include "glm/engine/glm_fast_attn.hpp"
 #include "glm/engine/glm_fast_moe.hpp"
+#include "glm/engine/glm_rot_lut325_moe.hpp"
 #include "glm/engine/glm_fast_i4_defaults.hpp"
 #include "glm/engine/glm_fast_i4_pack.hpp"
 #include "glm/engine/glm_sp4_attn.hpp"
+#include "glm/engine/glm_mtp_trim.hpp"
 #include "glm/load/glm_hybrid_rot_lut.hpp"
 #include "strix/hip_hybrid_rot_lut_overlay.hpp"
+#include "strix/weight/hybrid_rot_lut_agreement.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/weight/lowbit_pack.hpp"
 #include "core/host_free_memory.hpp"
@@ -281,6 +284,11 @@ struct Engine::Impl {
         bool operator==(const HeadGraphBinding&) const = default;
     };
     ::strix::serve::ForwardGraphs<HeadGraphBinding, 4U * decode_rows> head_graphs;
+    // Layer and pair graphs address both the linear workspace and the attention seam's scratch: either changing
+    // (both are monotone counters, so the sum never repeats) retires every graph recorded against the old address.
+    [[nodiscard]] std::uint64_t forward_workspace_generation() const noexcept {
+        return lib.workspace_generation() + (attn ? attn->graph_generation() : 0U);
+    }
     struct LayerGraphBinding {
         const float* residual;
         const float* norm;
@@ -498,15 +506,51 @@ struct Engine::Impl {
     void load_hc(LayerW& w, unsigned l);
     void bind_sp4_decode();
     // STRIX_HYBRID_ROT_LUT_PACK (strix/weight/hybrid_rot_lut_overlay.hpp, glm/load/glm_hybrid_rot_lut.hpp): this rank's
-    // vocabulary slice of a rot-lut head next to the EXL3 image. Off (the default): hybrid_head is empty and run_head is
-    // the trellis head call, unchanged. The routed experts are never in the overlay.
+    // vocabulary slice of a rot-lut head in place of the trellis head (released when the pack head serves every pass;
+    // kept for a drafter-labelled head). Off (the default): hybrid_head is empty and run_head is the trellis head call,
+    // unchanged. The routed experts are never in the overlay.
     ::strix::hip_rot_lut::HybridDevice hybrid;
     ::strix::hip_rot_lut::HybridDevice::HeadWindow hybrid_head{};
+    std::string hybrid_head_id = "none";
     void bind_hybrid_rot_lut();
+    // The effective outcome both ranks agreed on (hybrid_rot_lut_agreement.hpp identity_text), "" when the request is off:
+    // published to the receipts, the pair hello and the prefix identity through Engine::hybrid_identity().
+    std::string hybrid_identity;
+    // Device bytes of the overlay head staged beside the trellis head (0: no overlay head to stage); the ledger's swap peak.
+    std::uint64_t hybrid_swap_peak_bytes() const;
+    [[nodiscard]] std::string hybrid_routed_identity() const;
+    // STRIX_HYBRID_ROT_LUT_ROUTED=rot-lut325 (glm/load/glm_hybrid_rot_lut.hpp): the MoE layers whose 288 x 3 routed
+    // matrices the pack codes as rot-lut325 entries. Decided before the memory plan (open_routed_rot_lut325, host only),
+    // so the plan and the load both skip those layers' EXL3 routed slices and allocate one bank per layer instead
+    // (load_routed_rot_lut325). Off (the default): nothing here is read and every layer loads as before.
+    struct Routed325 {
+        ::strix::weight::hybrid_rot_lut::Overlay overlay;
+        glm::hybrid_rot_lut::RoutedPlan plan;
+        glm::hybrid_rot_lut::RoutedGeometry geometry;
+        ::strix::weight::hybrid_rot_lut::Residency residency;
+        std::uint32_t tag = 0;  // layers and pack, folded into the rank policy handshake (0: no layer replaced)
+        unsigned loaded = 0;
+        double seconds = 0.0;
+    } routed325;
+    void open_routed_rot_lut325();
+    void load_routed_rot_lut325(LayerW& w, const std::string& m);
+    void report_routed_rot_lut325();
+    // A layer on a rot-lut325 bank has no EXL3 routed image for a prefill path's own MoE: its chunk rows take the
+    // engine's MoE seam in grouped wide tiles (up to kRotLutPrefillRows rows per call: one shared-expert GEMM and
+    // expert-major grouped WMMA routed walks instead of B=8 ungrouped Chunk=1 slices).
+    static constexpr unsigned kRotLutPrefillRows = 512U;
+    bool moe_rows_by_seam(const LayerW& w) const { return w.moew.r325.on() || pf->moe_by_row(); }
+    unsigned moe_seam_block(const LayerW& w) const {
+        return w.moew.r325.on() ? kRotLutPrefillRows : std::clamp(pf->moe_row_block(), 1U, 8U);
+    }
     // Head of `count` final-normed rows: [count][kHidden] FP32 -> out [count][vocab_n].
     void run_head(const float* in, float* out, unsigned count, hipStream_t s,
                   ::strix::weight::hybrid_rot_lut::Pass pass = ::strix::weight::hybrid_rot_lut::Pass::decode) {
         if (hybrid_head && hybrid.launch(hybrid_head.view, hybrid_head.role, pass, in, count, out, s)) return;
+        if (head.prepared == nullptr) {  // released for an overlay head that serves every non-empty pass
+            if (count == 0U) return;
+            throw std::logic_error("glm head: the trellis head was released for an overlay head that serves every pass");
+        }
         lib.run(head, in, out, count, s);
     }
     void bind_hc_bank();
@@ -800,6 +844,9 @@ struct Engine::Impl {
 
     void mtp_cache_rows(const float* h, std::span<const std::uint32_t> tokens, bool pfc,
                         const strix::session::EmbedSplice* embeds = nullptr, bool per_row_flags = false);
+    void mtp_input_rows(const float* h, unsigned R, bool pfc, const strix::session::EmbedSplice* embeds, const CallCtx& c);
+    ::strix::glm::mtp_trim::Plan mtp_prompt_cache(std::uint32_t slot, const float* h, std::span<const std::uint32_t> tokens,
+                                                  std::uint64_t pos0, const strix::session::EmbedSplice* embeds);
 
     Engine::MtpOut mtp(std::uint32_t slot, const float* h, std::span<const std::uint32_t> tokens, std::uint64_t pos0,
                        Exchange::MergeCtl& ctl, bool bootstrap = false, unsigned inherited_flag = 0);

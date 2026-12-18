@@ -21,11 +21,11 @@ namespace strix {
 // Stored row bytes of the table formats the resident (device-gathered, graph-captured) PLE path
 // decodes on the device; zero refuses the format there. BF16 rows are copied; Q8_0 rows decode as
 // fp16 scale x int8 and Q5_1 rows as fp16 scale x 5-bit code + fp16 minimum, in FP32 with BF16
-// round-to-nearest-even: the bits the host file lookup produces.
+// round-to-nearest-even. IQ4_NL uses the shared nonlinear codebook and the same rounding.
 // A refused format keeps the file-backed host lookup (eager) and captured execution refuses it.
 [[nodiscard]] constexpr std::uint64_t ple_resident_row_bytes(
     std::uint32_t type, std::uint64_t width) noexcept {
-    return type == 30U || type == 8U || type == 7U ? ple_stored_row_bytes(type, width) : 0;
+    return type == 30U || type == 8U || type == 7U || type == 20U ? ple_stored_row_bytes(type, width) : 0;
 }
 
 }  // namespace strix

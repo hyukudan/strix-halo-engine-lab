@@ -1,14 +1,29 @@
+#include "../../core/gather_indices.cuh"
 #include "strix/cuda/ds41_tier_site.hpp"
+#include "strix/cuda/ds41_prefill.hpp"
 
 #include "strix/cuda/ds41_hot_residency.hpp"
 #include "strix/cuda/ds41_moe_v2.hpp"
 #include "strix/cuda/ds41_parts_host.hpp"
 #include "strix/ds41_rtx_schedule.hpp"
+#include "strix/cuda/core/l2_policy.hpp"
+#include "strix/cuda/core/rot_lut_routed.hpp"
+#include "strix/ds41_hybrid_rot_lut.hpp"
+#include <iostream>
 
 #include "tierstream/ts.h"
+#ifdef STRIX_HAVE_TIERSTREAM_SLOT_READY
+#include "../../core/moe_resident_first.cuh"
+#endif
+
+#include "strix/bp_codec.hpp"
+#include "strix/serve/json.hpp"
 
 #include <algorithm>
+#include <iomanip>
+#include <deque>
 #include <random>
+#include <type_traits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -19,6 +34,31 @@ namespace strix::ds41::cuda {
 
 namespace {
 
+// All acquisitions write directly into their owner, even during construction.
+template<class T, auto Release>
+struct Handle {
+    T value = nullptr;
+    Handle() = default;
+    Handle(const Handle&) = delete;
+    Handle& operator=(const Handle&) = delete;
+    ~Handle() { reset(); }
+    void reset() noexcept {
+        if (value) (void)Release(value);
+        value = nullptr;
+    }
+    operator T() const noexcept { return value; }
+};
+
+#ifdef STRIX_HAVE_TIERSTREAM_SLOT_READY
+struct ReadySlot {
+    ss_dg_device_view view;
+    std::uint32_t layer;
+    __device__ std::int32_t operator()(std::uint32_t id) const {
+        return ss_dg_slot_if_ready(&view, layer, static_cast<std::int32_t>(id));
+    }
+};
+#endif
+
 constexpr std::uint32_t kMaxPred = 64;  // rows * predict
 
 void ts_check(ss_status s, const char* what) {
@@ -26,23 +66,56 @@ void ts_check(ss_status s, const char* what) {
 }
 
 // desc-v1 of the routed experts of layers [0, layers): one moe layer per decoder layer, parts gate / up / down at
-// their GGUF tensors (stride = bytes, so the library's arena stride is the engine's part size).
-std::string descriptor(const GgufExpertReader& r, const std::string& model, std::uint32_t layers) {
-    const MoeShape& s = r.shape();
+// their GGUF tensors or rot-lut slot offsets. Interleaved source strides are independent of dense arena strides.
+std::string descriptor(const GgufExpertReader* r, const MoeShape& s, const std::string& model, std::uint32_t layers,
+                       const std::vector<std::array<std::uint64_t, 3>>& custom_offsets, const std::vector<std::array<std::uint64_t, 3>>& strides, const weight::Source* verify) {
     const std::uint64_t bytes[3] = {s.gate_expert_bytes(), s.gate_expert_bytes(), s.down_expert_bytes()};
     const char* names[3] = {"gate", "up", "down"};
-    const char* formats[3] = {"IQ2_XXS", "IQ2_XXS", "Q2_K"};
-    std::string path = model;
-    std::replace(path.begin(), path.end(), '\\', '/');
+    const char* gu_fmt = s.gate_up_bits() == 325U ? "x-rot-lut325"
+                       : s.gate_up_bits() == 275U ? "x-rot-lut275"
+                       : s.gate_up_bits() == 225U ? "x-rot-lut225" : "IQ2_XXS";
+    const char* dn_fmt = s.down_bits() == 325U ? "x-rot-lut325"
+                       : s.down_bits() == 275U ? "x-rot-lut275"
+                       : s.down_bits() == 225U ? "x-rot-lut225" : "Q2_K";
+    const char* formats[3] = {gu_fmt, gu_fmt, dn_fmt};
+    const bool use_custom = !custom_offsets.empty();
+    if (use_custom && custom_offsets.size() < layers)
+        throw std::invalid_argument("ds41 tier site: rot_lut_layer_offsets has fewer entries than layers");
+    if (!strides.empty() && strides.size() != layers) throw std::invalid_argument("invalid source strides");
+    const auto stride = [&](unsigned l, int p) { return strides.empty() ? bytes[p] : strides[l][static_cast<unsigned>(p)]; };
+    const auto offset_of = [&](std::uint32_t l, int p) -> std::uint64_t {
+        return use_custom ? custom_offsets[l][static_cast<std::size_t>(p)] : r->tensor_offset(l, p);
+    };
     std::ostringstream j;
-    j << R"({"schema":"tierstream/desc-v1","engine":"strix-ds41-replica","unit_align":256,"sources":[{"path":")" << path << R"(","align":4096}],"layers":[)";
+    j << R"({"schema":"tierstream/desc-v1","engine":"strix-ds41-replica","unit_align":256,"sources":[{"path":)"
+      << serve::Json(model).dump() << R"(,"align":4096}],"layers":[)";
+    std::vector<std::uint8_t> unit;
+    if (verify) unit.resize(static_cast<std::size_t>(bytes[0] + bytes[1] + bytes[2]));
     for (std::uint32_t l = 0; l < layers; ++l) {
-        if (!r.has_layer(l)) throw std::runtime_error("ds41 tier site: the model has no routed experts at layer " + std::to_string(l));
+        if (!use_custom && !r->has_layer(l))
+            throw std::runtime_error("ds41 tier site: the model has no routed experts at layer " + std::to_string(l));
         j << (l ? "," : "") << R"({"index":)" << l << R"(,"kind":"moe","n_units":)" << s.experts << R"(,"top_k":)" << s.top_k << R"(,"parts":[)";
         for (int p = 0; p < 3; ++p)
-            j << (p ? "," : "") << R"({"name":")" << names[p] << R"(","format":")" << formats[p] << R"(","offset":)" << r.tensor_offset(l, p) << R"(,"stride":)"
-              << bytes[p] << R"(,"bytes":)" << bytes[p] << "}";
-        j << "]}";
+            j << (p ? "," : "") << R"({"name":")" << names[p] << R"(","format":")" << formats[p] << R"(","offset":)" << offset_of(l, p) << R"(,"stride":)"
+              << stride(l, p) << R"(,"bytes":)" << bytes[p] << "}";
+        j << "]";
+        if (verify) {
+            // Tierstream checks XXH64 over the concatenated part payloads, excluding padding.
+            j << R"(,"hash":[)";
+            for (std::uint32_t e = 0; e < s.experts; ++e) {
+                std::size_t at = 0;
+                for (int p = 0; p < 3; ++p) {
+                    const auto offset = offset_of(l, p) + e * stride(l, p);
+                    auto dst = std::as_writable_bytes(std::span(unit)).subspan(at, static_cast<std::size_t>(bytes[p]));
+                    if (auto status = verify->read({offset, bytes[p]}, dst); !status) throw std::runtime_error(status.detail);
+                    at += dst.size();
+                }
+                j << (e ? "," : "") << '"' << std::hex << std::setw(16) << std::setfill('0')
+                  << bp_codec::xxh64(unit.data(), unit.size()) << std::dec << '"';
+            }
+            j << "]";
+        }
+        j << "}";
     }
     j << "]}";
     return j.str();
@@ -51,20 +124,66 @@ std::string descriptor(const GgufExpertReader& r, const std::string& model, std:
 }  // namespace
 
 struct TierSite::Impl {
+    std::vector<std::unique_ptr<TierSite>> groups;
+    std::vector<std::pair<unsigned, unsigned>> location;
+    // A previous prompt window supplies physical candidates only. The actual
+    // router union is always admitted independently, including on a cold miss.
+    struct PromptLayer {
+        Impl* next = nullptr;
+        unsigned index = 0;
+        // Separate adjacent windows. A collision loses a prediction, never
+        // substitutes the previous tile's expert union for a different one.
+        struct Window {
+            unsigned position = 0, rows = 0;
+            std::vector<std::int32_t> demand;
+        } windows[2];
+
+        Window& window(unsigned position, unsigned rows) {
+            return windows[(position / rows) % 2];
+        }
+    };
+    std::vector<PromptLayer> prompt_layers;
+    std::uint64_t prompt_prefetches = 0, prompt_prefetch_declines = 0;
+    DeviceBuffer<unsigned> physical, exported;
+    DeviceBuffer<int> logical_slots;
     TierSiteOptions o;
+    using Pairs = ::strix::cuda::core::RoutedPairs<DeviceBuffer>;
+    std::unique_ptr<Pairs> pairs;
+    bool external = false;  // RoutedStorage::external: every site goes to o.external_site
+    [[nodiscard]] bool resident() const noexcept { return pairs != nullptr || external; }
+    std::string identity;
     MoeShape s;
     std::uint32_t L = 0, K = 0, predict = 0, residents = 0;
-    ss_desc* desc = nullptr;
-    ss_plan* plan = nullptr;
-    ss_ctx* c = nullptr;
+    Handle<ss_desc*, ts_desc_free> desc;
+    Handle<ss_plan*, ts_plan_free> plan;
+    Handle<ss_ctx*, ts_close> c;
+    cudaStream_t step = nullptr;  // borrowed until end or abort
+    bool fenced = false;
     ss_dg_device_view v{};
     std::vector<std::uint32_t> unit_base;  // host copy of the view's unit_base
     // the predictor runs on a forked branch of the step (captured with it)
-    cudaStream_t side = nullptr;
-    std::vector<cudaEvent_t> ev_fork, ev_join;
+    Stream side;
+    std::unique_ptr<Stream> early_capture;
+    DeviceBuffer<std::int32_t> frozen;
+    using Event = Handle<cudaEvent_t, cudaEventDestroy>;
+    std::deque<Event> ev_fork, ev_join;
+    Handle<unsigned*, cudaFreeHost> prompt_bits;
+    Event prompt_done;
+    int pending_layer = -1;
+
+    // One outstanding hold per arena. The next demand fence normally covers
+    // this event too. Other consumers must drain it before mutating the cache.
+    void release_prompt(bool ordered = false) {
+        if (pending_layer < 0) return;
+        if (!ordered) STRIX_CUDA_CHECK(cudaEventSynchronize(prompt_done));
+        if (s.is_rot_lut()) ::strix::cuda::core::l2::finish_phase();
+        ts_check(ts_dg_keep(c, pending_layer, nullptr, 0), "release routed prompt");
+        pending_layer = -1;
+    }
     DeviceBuffer<std::uint32_t> d_pred;
     DeviceBuffer<float> d_scores, d_pred_w;
-    DeviceBuffer<std::uint8_t> workspace;
+    DeviceBuffer<std::uint8_t> rot_lut_ws_buf;  // allocated only when s.is_rot_lut(); stable across CUDA Graph replays
+    RotLutWorkspace rot_lut_ws;
     std::vector<ss_dg_unit> seed;  // the seed keys as (gated, unit), read by ts_open
     ss_dg_stats before{};
     TierTokenStats last{};
@@ -72,10 +191,59 @@ struct TierSite::Impl {
     bool winpf = false;
     bool three_tier = false, inclusive = false;  // the file tier / the inclusive share are on
 
-    Impl(const GgufExpertReader& r, const TierSiteOptions& opt) : o(opt), s(r.shape()), L(opt.layers), K(r.shape().top_k ? r.shape().top_k : 6) {
+    Impl(const MoeShape& shape, const TierSiteOptions& options) : o(options), s(shape), L(o.layers), K(shape.top_k) {}
+    Impl(const GgufExpertReader* reader, const MoeShape& shape, const TierSiteOptions& opt)
+        : o(opt), s(shape), L(opt.layers), K(shape.top_k ? shape.top_k : 6) {
         s.top_k = K;
-        if (o.max_rows == 0 || o.max_rows * K > SS_DG_MAX_IDS || o.max_rows * o.max_predict > kMaxPred) throw std::invalid_argument("ds41 tier site: rows / top_k / predict");
+        s.format = o.routed_format;
+        if (o.routed_storage == TierSiteOptions::RoutedStorage::external) {
+            if (!o.external_site) throw std::invalid_argument("ds41 tier site: external storage needs an external site");
+            external = true;
+            identity = o.external_identity;
+            residents = L * s.experts;
+            return;
+        }
+        if (o.routed_storage == TierSiteOptions::RoutedStorage::resident_pairs) {
+            if (s.is_rot_lut()) throw std::invalid_argument("ds41 tier site: resident pairs take the pack, not a routed rot-lut format");
+            if (!o.routed_overlay || !o.routed_overlay->on()) throw std::invalid_argument("routed pack admission failed");
+            const auto& overlay = *o.routed_overlay;
+            const auto layout = hybrid_rot_lut::plan_routed(overlay.sites(), L, s.experts, s.hidden, s.inter);
+            pairs = std::make_unique<Pairs>(overlay, layout, L, s.hidden, s.inter, s.experts, K, o.max_rows, o.device_bytes, o.stream_selected);
+            identity = (o.stream_selected ? "ds41-cuda-staged-pair-a8g64-v1:" : "ds41-cuda-routed-pair-a8g64-v1:") + overlay.content_hex();
+            residents = o.stream_selected ? 0U : L * s.experts;
+            return;
+        }
+        if (!reader && o.rot_lut_layer_offsets.empty()) throw std::invalid_argument("tiered storage requires a GGUF expert reader");
+        if (!o.physical_ids.empty()) {
+            if (o.physical_ids.size() != std::size_t{L} * s.experts || o.hits_first)
+                throw std::invalid_argument("invalid pack permutation or early routes");
+            physical.resize(o.physical_ids.size());
+            STRIX_CUDA_CHECK(cudaMemcpy(physical.get(), o.physical_ids.data(), physical.size() * sizeof(unsigned), cudaMemcpyHostToDevice));
+            const unsigned words = s.experts / 32 + 1;
+            exported.resize(std::max(o.max_rows * K, words));
+            if (o.prompt_rows) {
+                STRIX_CUDA_CHECK(cudaMallocHost(&prompt_bits.value, words * sizeof(unsigned)));
+                STRIX_CUDA_CHECK(cudaEventCreateWithFlags(&prompt_done.value, cudaEventDisableTiming));
+            }
+            logical_slots.resize(s.experts);
+        }
+        if (s.is_rot_lut()) {
+            const std::size_t ws_bytes = rot_lut_workspace_bytes(std::max(o.max_rows, o.prompt_rows), s);
+            if (!ws_bytes) throw std::invalid_argument("ds41 tier site: unsupported rot-lut shape");
+            rot_lut_ws_buf.resize(ws_bytes);
+            rot_lut_ws = rot_lut_workspace_views(rot_lut_ws_buf.get(), std::max(o.max_rows, o.prompt_rows), s);
+        }
+        if (o.max_rows == 0 || o.max_rows > SS_DG_MAX_IDS / K || o.max_predict > kMaxPred / o.max_rows) throw std::invalid_argument("ds41 tier site: rows / top_k / predict");
         const std::uint32_t E = s.experts;
+        if (o.hits_first) {
+#ifdef STRIX_HAVE_TIERSTREAM_SLOT_READY
+            if (o.max_rows * K > 64) throw std::invalid_argument("hits-first supports at most 64 routed ids");
+            early_capture = std::make_unique<Stream>();
+            frozen.resize(E);
+#else
+            throw std::invalid_argument("hits-first requires tierstream ss_dg_slot_if_ready");
+#endif
+        }
         const std::uint64_t keys = std::uint64_t{L} * E;
         const std::uint32_t D = o.spare_slots;  // global, as the engine cache (dg_spare_slots)
         if (o.slots <= D || o.slots - D > keys || o.spare_target > D) throw std::invalid_argument("ds41 tier site: slots / spare target");
@@ -85,8 +253,14 @@ struct TierSite::Impl {
         for (const std::uint32_t k : o.seed)
             if (k < keys) seed.push_back(ss_dg_unit{static_cast<std::int32_t>(k / E), static_cast<std::int32_t>(k % E)});
 
-        const std::string json = descriptor(r, o.model, L);
-        ts_check(ts_desc_from_json(json.data(), json.size(), &desc), "descriptor");
+        if (!o.source) {
+            if (auto status = weight::open_source(o.model, o.source); !status) throw std::runtime_error(status.detail);
+        }
+        const auto key = weight::source_file_key(*o.source);
+        if (!key || !o.source->size()) throw std::runtime_error("tierstream needs a nonempty primary file");
+        const ss_file_identity expected{key->device, key->file, o.source->size()};
+        const std::string json = descriptor(reader, s, o.model, L, o.rot_lut_layer_offsets, o.source_strides, o.verify_hash ? o.source.get() : nullptr);
+        ts_check(ts_desc_from_json(json.data(), json.size(), &desc.value), "descriptor");
         // tiers (counts per layer): the first slots - spares distinct keys of the seed resident (then key order)
         std::vector<std::uint8_t> tiers(static_cast<std::size_t>(keys), static_cast<std::uint8_t>(TS_TIER_PINNED));
         std::uint32_t placed = 0;
@@ -137,9 +311,9 @@ struct TierSite::Impl {
         b.margin_fraction = 0;
         b.tier_mode = TS_TIER_MODE_EXCLUSIVE;
         b.dynamic_slots_per_layer = 2;  // the plan's billing only: dg_spare_slots sets the arena's D
-        b.ring_slots = 2U * o.max_rows * K + 1U;
+        b.ring_slots = static_cast<std::uint32_t>(TierSite::bank_slots(o.max_rows, K));
         b.host_spare_units = o.host_spares;  // (+ the inclusive share: the replica adds it)
-        ts_check(ts_plan_from_tiers(desc, &b, tiers.data(), tiers.size(), &plan), "plan");
+        ts_check(ts_plan_from_tiers(desc, &b, tiers.data(), tiers.size(), &plan.value), "plan");
         ss_options so;
         ts_options_defaults(&so);
 #ifdef STRIX_HAVE_TIERSTREAM_MFILE
@@ -159,7 +333,9 @@ struct TierSite::Impl {
 #endif
         so.forward_mode = TS_FORWARD_DEVICE_GATED;
         so.pin_planned = 0;
-        so.verify_hash = 0;
+        so.source_identity_n = 1;
+        so.source_identities = &expected;
+        so.verify_hash = o.verify_hash ? 1 : 0;
         so.dg_max_ids = o.max_rows * K;
         so.dg_prefetch_per_layer = o.prefetch_per_layer;
         so.dg_prefetch_per_token = o.prefetch_per_token;
@@ -179,6 +355,31 @@ struct TierSite::Impl {
             so.dg_disk_tier = 1U;
             so.dg_disk_prefetch = o.disk_prefetch ? 1U : 0U;
             so.dg_disk_staging = o.disk_staging;
+#if defined(SS_DG_DISK_QUEUE_ADAPT) && defined(SS_DG_DISK_QUEUE_AUTO)
+            if (o.disk_queue_adapt && o.disk_queue != kDiskQueueAuto)
+                throw std::invalid_argument("adaptive FILE depth requires --disk-queue auto");
+            so.dg_disk_queue_adapt = o.disk_queue_adapt;
+#else
+            if (o.disk_queue_adapt) throw std::invalid_argument("tierstream lacks adaptive FILE depth");
+#endif
+#ifdef SS_DG_BANK_KEEP
+#ifndef SS_DG_BANK_KEEP_MID
+            if (o.bank_keep > 1) throw std::invalid_argument("tierstream lacks midpoint bank retention");
+#endif
+            so.dg_bank_keep = o.bank_keep;
+#else
+            if (o.bank_keep) throw std::invalid_argument("tierstream lacks bank retention");
+#endif
+#ifdef SS_DG_CLEAN_EVICT
+            so.dg_clean_evict = o.clean_evict;
+#else
+            if (o.clean_evict) throw std::invalid_argument("tierstream lacks clean eviction");
+#endif
+#ifdef SS_DG_PF_REVERT
+            so.dg_pf_revert_unused = o.revert_unused;
+#else
+            if (o.revert_unused) throw std::invalid_argument("tierstream lacks unused prefetch reversion");
+#endif
 #ifdef SS_DG_DISK_QUEUE
 #ifdef SS_DG_DISK_QUEUE_AUTO
             so.dg_disk_queue = o.disk_queue == kDiskQueueAuto ? SS_DG_DISK_QUEUE_AUTO : o.disk_queue;
@@ -194,7 +395,10 @@ struct TierSite::Impl {
             so.dg_wb_layer_bytes = p.layer_bytes;
             so.dg_wb_max_outstanding = p.outstanding_threshold;
         }
-        ts_check(ts_open(desc, &b, plan, &so, &c), "open");
+        so.budget = o.ledger;
+        (void)weight::source_mtime_ns(*o.source);
+        ts_check(ts_open(desc, &b, plan, &so, &c.value), "open");
+        (void)weight::source_mtime_ns(*o.source);
         ts_check(ts_dg_get_device_view(c, &v), "device view");
         if (v.struct_size < sizeof(ss_dg_device_view) || !v.absent_err) throw std::runtime_error("ds41 tier site: the library's view has no absent_err (needs rev 3.4)");
         // the routed GEMVs derive the slot stride from the shape: the library's arena must match it exactly
@@ -209,103 +413,384 @@ struct TierSite::Impl {
         for (std::uint32_t l = 0; l <= L; ++l)
             if (unit_base[l] != l * E) throw std::runtime_error("ds41 tier site: unit_base");
 
-        STRIX_CUDA_CHECK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
         ev_fork.resize(L);
         ev_join.resize(L);
         for (std::uint32_t l = 0; l < L; ++l) {
-            STRIX_CUDA_CHECK(cudaEventCreateWithFlags(&ev_fork[l], cudaEventDisableTiming));
-            STRIX_CUDA_CHECK(cudaEventCreateWithFlags(&ev_join[l], cudaEventDisableTiming));
+            STRIX_CUDA_CHECK(cudaEventCreateWithFlags(&ev_fork[l].value, cudaEventDisableTiming));
+            STRIX_CUDA_CHECK(cudaEventCreateWithFlags(&ev_join[l].value, cudaEventDisableTiming));
         }
         d_pred.resize(std::size_t{L} * kMaxPred);
         d_pred.zero();
         d_scores.resize(std::size_t{o.max_rows} * s.experts);
         d_pred_w.resize(kMaxPred);
-        workspace.resize(moe_layer_workspace_bytes(o.max_rows, s));
         ts_check(ts_stats_dg(c, &before), "stats");
     }
+    void abort() noexcept {
+        if (resident()) { if (in_token) (void)cudaStreamSynchronize(step); in_token = false; return; }
+        if (!c.value) return;
+        // The close path publishes host_abort, joins readers and drains DMA.
+        // It must see a device completion stamp to reclaim the arena. Fence
+        // partial submissions too, without calling host end on missing exports.
+        if (in_token && !fenced) {
+            (void)cudaStreamSynchronize(side.get());
+            (void)ts_dg_enqueue_end(c, step);
+        }
+        c.reset();
+        (void)cudaDeviceSynchronize();
+        in_token = false;
+    }
     ~Impl() {
-        for (auto e : ev_fork)
-            if (e) (void)cudaEventDestroy(e);
-        for (auto e : ev_join)
-            if (e) (void)cudaEventDestroy(e);
-        if (side) (void)cudaStreamDestroy(side);
-        ts_close(c);
-        ts_plan_free(plan);
-        ts_desc_free(desc);
+        if (pending_layer >= 0) (void)cudaEventSynchronize(prompt_done);
+        if (in_token) abort();
     }
 };
 
-TierSite::TierSite(const GgufExpertReader& reader, const TierSiteOptions& options) : impl_(std::make_unique<Impl>(reader, options)) {}
+TierSite::TierSite(const GgufExpertReader& reader, const TierSiteOptions& options) : impl_(std::make_unique<Impl>(&reader, reader.shape(), options)) {}
+TierSite::TierSite(const MoeShape& shape, const TierSiteOptions& options) : impl_(std::make_unique<Impl>(nullptr, shape, options)) {}
 
 TierSite::~TierSite() = default;
 
-void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, const A8Rows& x, const std::uint32_t* ids, const float* weights, float* shared, float* raw, float* y,
+TierPackPlan::TierPackPlan(const weight::hybrid_rot_lut::Overlay& overlay, MoeShape shape, unsigned layers) {
+    const auto layout = hybrid_rot_lut::plan_routed(overlay.sites(), layers, shape.experts, shape.hidden, shape.inter);
+    if (!layers || layout.replaced != layers || !layout.declines.empty() ||
+        overlay.routed_bound() != std::size_t{layers} * shape.experts * 3)
+        throw std::invalid_argument("tiered pack requires complete routed banks");
+    for (unsigned l = 0; l < layers; ++l) {
+        const auto w = layout.layer_widths(l);
+        if (w.gate_up == 275 && w.down == 325) shape.format = RoutedFormat::rot_lut275_325;
+        else if (w.uniform() && w.down == 325) shape.format = RoutedFormat::rot_lut325;
+        else if (w.uniform() && w.down == 275) shape.format = RoutedFormat::rot_lut275;
+        else throw std::invalid_argument("unsupported tiered pack widths");
+        auto it = std::find_if(groups.begin(), groups.end(), [&](const Group& g) { return g.format == shape.format; });
+        if (it == groups.end()) {
+            groups.push_back({shape.format, shape.expert_bytes(), {}});
+            bank_bytes += shape.expert_bytes();
+            it = groups.end() - 1;
+        }
+        it->layers.push_back(l);
+        mean_bytes += shape.expert_bytes();
+    }
+    mean_bytes = (mean_bytes + layers - 1) / layers;
+}
+
+TierSite::TierSite(const MoeShape& shape, const TierSiteOptions& opt, const TierPackPlan& plan)
+    : impl_(std::make_unique<Impl>(shape, opt)) {
+    auto& m = *impl_;
+    if (!opt.routed_overlay || !opt.routed_overlay->on() || plan.groups.empty() || opt.slots <= opt.spare_slots)
+        throw std::invalid_argument("invalid tiered pack or slot budget");
+    ::strix::cuda::core::l2::reserve_persisting_l2();
+    const auto& overlay = *opt.routed_overlay;
+    const auto& pack = overlay.admitted_pack();
+    const unsigned E = shape.experts;
+    const auto layout = hybrid_rot_lut::plan_routed(overlay.sites(), m.L, E, shape.hidden, shape.inter);
+    m.identity = "ds41-cuda-tiered-pair-a8g64-v1:" + overlay.content_hex();
+    m.location.resize(m.L, {UINT32_MAX, 0U});
+    unsigned start = 0;
+    for (const auto& group : plan.groups) {
+        auto child = opt;
+        child.layers = static_cast<unsigned>(group.layers.size());
+        child.routed_format = group.format;
+        child.model = overlay.request().pack;
+        child.source = pack.source();
+        child.seed.clear();
+        child.rot_lut_layer_offsets.clear();
+        child.source_strides.clear();
+        const auto share = [&](unsigned n) {
+            const auto part = [&](unsigned l) { return static_cast<unsigned>(std::uint64_t{n} * l / m.L); };
+            return part(start + child.layers) - part(start);
+        };
+        child.spare_slots = share(opt.spare_slots);
+        child.spare_target = std::min(child.spare_slots, share(opt.spare_target));
+        child.slots = share(opt.slots - opt.spare_slots) + child.spare_slots;
+        child.host_spares = share(opt.host_spares);
+        child.inclusive_units = share(opt.inclusive_units);
+        if (opt.pinned_units != UINT32_MAX) child.pinned_units = share(opt.pinned_units);
+        child.physical_ids.resize(std::size_t{child.layers} * E);
+        auto local = shape;
+        local.format = group.format;
+        for (unsigned i = 0; i < child.layers; ++i) {
+            const unsigned l = group.layers[i];
+            m.location.at(l) = {static_cast<unsigned>(m.groups.size()), i};
+            auto& base = child.rot_lut_layer_offsets.emplace_back();
+            auto& stride = child.source_strides.emplace_back();
+            // The file may interleave w1,w2,w3 and sort names lexicographically.
+            // Every part must use the same physical permutation and an affine stride.
+            for (unsigned p = 0; p < 3; ++p) {
+                std::vector<std::pair<std::uint64_t, unsigned>> offsets;
+                for (unsigned e = 0; e < E; ++e) {
+                    const auto* entry = pack.entry(layout.layers.at(l).at(e * 3 + p)->tensor);
+                    if (!entry || entry->bytes != (p == 2 ? local.down_expert_bytes() : local.gate_expert_bytes()))
+                        throw std::invalid_argument("invalid pack matrix extent");
+                    offsets.emplace_back(entry->offset, e);
+                }
+                std::sort(offsets.begin(), offsets.end());
+                base[p] = offsets.front().first;
+                stride[p] = E > 1 ? offsets[1].first - base[p] : group.unit_bytes;
+                for (unsigned j = 0; j < E; ++j) {
+                    auto& id = child.physical_ids[i * E + offsets[j].second];
+                    if (offsets[j].first != base[p] + j * stride[p] || (p && id != j))
+                        throw std::invalid_argument("non-affine expert layout in routed pack");
+                    id = j;
+                }
+            }
+        }
+        for (auto key : opt.seed) {
+            if (key >= m.L * E) continue;
+            const auto [g, i] = m.location[key / E];
+            if (g == m.groups.size())
+                child.seed.push_back(i * E + child.physical_ids[i * E + key % E]);
+        }
+        start += child.layers;
+        m.groups.push_back(std::make_unique<TierSite>(local, child));
+        m.residents += m.groups.back()->device_experts();
+    }
+    if (opt.prompt_rows > 256 && envcfg::flag("STRIX_CUDA_ROTLUT_PREFETCH", false, EnvFlagMatch::exact)) {
+        for (auto& site : m.groups) site->impl_->prompt_layers.resize(site->impl_->L);
+        for (unsigned l = 1; l < m.L; ++l) {
+            const auto [a, i] = m.location[l - 1];
+            const auto [b, j] = m.location[l];
+            auto& prev = m.groups.at(a)->impl_->prompt_layers.at(i);
+            prev.next = m.groups.at(b)->impl_.get();
+            prev.index = j;
+        }
+    }
+}
+
+void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8_t> workspace, const A8Rows& x, const std::uint32_t* ids, const float* weights, float* shared, float* raw, float* y,
                        const std::function<void(cudaStream_t)>& shared_expert,
                        const std::function<void(std::uint32_t, std::uint32_t, float*, std::uint32_t*, float*, cudaStream_t)>& route_other, cudaStream_t st,
-                       cudaEvent_t shared_join, const float* hc_residual, const float* hc_mixes, float* hc_out, float* hc_pre_carry) {
+                       cudaEvent_t shared_join, const float* hc_residual, const float* hc_mixes, float* hc_out, float* hc_pre_carry,
+                       const float* x_f32, bool prompt, std::uint32_t prompt_position) {
     auto& m = *impl_;
-    if (rows == 0 || rows > m.o.max_rows || l >= m.L) throw std::invalid_argument("ds41 tier site: rows / layer");
-    const auto& s = m.s;
-    const int g = static_cast<int>(l);
-    if (l == 0U) ts_check(ts_dg_enqueue_begin(m.c, st), "enqueue begin");
-    int n_pred = 0;  // > 0: the export promises a prediction for layer l+1 from the side branch
-    const bool fork = m.predict && l + 1U < m.L && route_other;
-    if (fork) {  // layer l+1's router on this layer's input, in parallel with the export / shared expert / routed experts
-        std::uint32_t* pred = m.d_pred.get() + std::size_t{l + 1U} * kMaxPred;
-        STRIX_CUDA_CHECK(cudaEventRecord(m.ev_fork[l], st));
-        STRIX_CUDA_CHECK(cudaStreamWaitEvent(m.side, m.ev_fork[l], 0));
-        route_other(l + 1U, m.predict, m.d_scores.get(), pred, m.d_pred_w.get(), m.side);
-        n_pred = static_cast<int>(rows * m.predict);
-        ts_check(ts_dg_enqueue_predict(m.c, g, reinterpret_cast<const std::int32_t*>(pred), n_pred, m.side), "enqueue predict");
-        STRIX_CUDA_CHECK(cudaEventRecord(m.ev_join[l], m.side));
+    if (m.external) {  // the caller's resident bank: the whole site (routes, experts, shared expert, combine) is its own
+        if (rows == 0 || rows > std::max(m.o.max_rows, m.o.prompt_rows) || l >= m.L) throw std::invalid_argument("ds41 tier site: rows / layer");
+        CudaMoeSite site;
+        site.prompt_position = prompt_position;
+        site.layer = l;
+        site.rows = rows;
+        site.stream = st;
+        site.x = x;
+        site.ids = ids;
+        site.weights = weights;
+        site.shared = shared;
+        site.workspace = workspace;
+        site.raw = raw;
+        site.y = y;
+        site.shared_expert = shared_expert;
+        site.shared_join = shared_join;
+        site.hc_residual = hc_residual;
+        site.hc_mixes = hc_mixes;
+        site.hc_out = hc_out;
+        site.hc_pre_carry = hc_pre_carry;
+        site.x_f32 = x_f32;
+        site.route_other = route_other;
+        m.o.external_site(site);
+        return;
     }
-    ts_check(ts_dg_enqueue_export(m.c, g, reinterpret_cast<const std::int32_t*>(ids), static_cast<int>(rows * m.K), n_pred, st), "enqueue export");
-    // the shared expert (its own scratch) runs while the service reacts to a miss (or on the engine's side branch)
-    if (shared_expert && !shared_join) shared_expert(st);
-    ts_check(ts_dg_enqueue_wait(m.c, g, st), "enqueue wait");
-    // every routed slot is in the library's arena now: the all-resident MoE with id -> slot routes, guarded like
-    // ts_dg_slot (abort -> the zeroed guard slot; an entry < 0 -> the view's absent_err + guard), so a refused or
-    // unauthorized step never reads a live slot; ts_end then fails the token.
-    const MoeLayerScratch scratch = moe_layer_workspace_views(m.workspace.get(), m.o.max_rows, s);
-    ExpertWeights w;
-    w.gate = static_cast<const std::uint8_t*>(m.v.parts[0].base);
-    w.up = static_cast<const std::uint8_t*>(m.v.parts[1].base);
-    w.down = static_cast<const std::uint8_t*>(m.v.parts[2].base);
-    ResidentRoutesView rv;
-    rv.ids = ids;
-    rv.slot_of = m.v.slot_of + m.unit_base[l];
-    rv.rows = rows;
-    rv.top_k = m.K;
-    rv.experts = s.experts;
-    rv.split = m.o.split;
-    rv.out = scratch.routes;
-    rv.abort = m.v.abort;
-    rv.guard_slot = static_cast<std::int32_t>(m.v.guard_slot);
-    rv.absent_err = m.v.absent_err;
-    enqueue_resident_routes(rv, st);
-    const std::uint32_t max_union = std::min(rows * m.K, s.experts);
-    RoutedGateUpView gu;
-    gu.shape = s;
-    gu.weights = w;
-    gu.routes = scratch.routes;
-    gu.max_union = max_union;
-    gu.max_rows = rows;
-    gu.x = x;
-    gu.act = scratch.act;
-    // v1b gate/up from 2 rows (at 1 row v1 is 2 us faster on the PRO), v3 down always; same bits
-    const bool v1b3 = m.o.moe_v1b3 && routed_v3_supported(s, rows);
-    if (v1b3 && rows > 1U) enqueue_routed_gate_up_v1b(gu, st);
-    else enqueue_routed_gate_up(gu, st);
-    RoutedDownView d;
-    d.shape = s;
-    d.weights = w;
-    d.routes = scratch.routes;
-    d.max_union = max_union;
-    d.max_rows = rows;
-    d.act = scratch.act;
-    d.raw = raw;
-    if (v1b3) enqueue_routed_down_v3(d, st);
-    else enqueue_routed_down(d, st);
+    const auto capacity = prompt ? m.o.prompt_rows : m.o.max_rows;
+    if (prompt && (m.in_token || capacity > kMaxTierPromptRows || (m.groups.empty() && !m.physical.size())))
+        throw std::invalid_argument("invalid tiered pack prompt");
+    if (rows == 0 || rows > capacity || l >= m.L) throw std::invalid_argument("ds41 tier site: rows / layer");
+    if (!m.groups.empty()) {
+        const auto [group, index] = m.location[l];
+        // A prediction belongs to the next model layer only if it is also
+        // the next local layer of this service. Translate its ids on the fork.
+        std::remove_cvref_t<decltype(route_other)> next;
+        if (route_other && l + 1U < m.L && m.location[l + 1U].first == group) {
+            next = [&](unsigned, unsigned k, float* scores, unsigned* pred, float* w, cudaStream_t side) {
+                route_other(l + 1U, k, scores, pred, w, side);
+                const auto* map = m.groups[group]->impl_->physical.get() + (index + 1U) * m.s.experts;
+                ::strix::cuda::core::gather_indices<<<1, 64, 0, side>>>(map, pred, pred, rows * k, m.s.experts);
+                STRIX_CUDA_CHECK(cudaGetLastError());
+            };
+        }
+        m.groups[group]->enqueue(index, rows, workspace, x, ids, weights, shared, raw, y, shared_expert, next, st,
+                                 shared_join, hc_residual, hc_mixes, hc_out, hc_pre_carry, x_f32, prompt, prompt_position);
+        return;
+    }
+    const auto& s = m.s;
+    auto scratch_shape = s;
+    // The pair workspace is separately owned by the site.
+    if (m.physical.size()) scratch_shape.format = RoutedFormat::gguf_iq2_q2k;
+    if (workspace.size() < moe_layer_workspace_bytes(capacity, scratch_shape)) throw std::invalid_argument("tier site MoE scratch");
+    const MoeLayerScratch scratch = moe_layer_workspace_views(workspace.data(), capacity, scratch_shape);
+    const bool fork = !prompt && !m.pairs && m.predict && l + 1U < m.L && route_other;
+    if (m.pairs) {
+        if (shared_expert && !shared_join) shared_expert(st);
+        MoeRoutesView routes;
+        routes.ids = ids;
+        routes.rows = rows;
+        routes.top_k = m.K;
+        routes.experts = s.experts;
+        routes.split = m.o.split;
+        routes.out = scratch.routes;
+        enqueue_moe_routes(routes, st);
+        m.pairs->enqueue(l, x_f32, rows, ids, raw, s.limit, st);
+    } else {
+        const int g = static_cast<int>(l);
+        int n_pred = 0;  // > 0: the export promises a prediction for layer l+1 from the side branch
+        if (fork) {  // layer l+1's router on this layer's input, in parallel with the export / shared expert / routed experts
+            std::uint32_t* pred = m.d_pred.get() + std::size_t{l + 1U} * kMaxPred;
+            STRIX_CUDA_CHECK(cudaEventRecord(m.ev_fork[l], st));
+            STRIX_CUDA_CHECK(cudaStreamWaitEvent(m.side.get(), m.ev_fork[l], 0));
+            route_other(l + 1U, m.predict, m.d_scores.get(), pred, m.d_pred_w.get(), m.side.get());
+            n_pred = static_cast<int>(rows * m.predict);
+            ts_check(ts_dg_enqueue_predict(m.c, g, reinterpret_cast<const std::int32_t*>(pred), n_pred, m.side.get()), "enqueue predict");
+            STRIX_CUDA_CHECK(cudaEventRecord(m.ev_join[l], m.side.get()));
+        }
+        const unsigned* permutation = m.physical.size() ? m.physical.get() + l * s.experts : nullptr;
+        if (!prompt && permutation) {
+            ::strix::cuda::core::gather_indices<<<1, 64, 0, st>>>(permutation, ids, m.exported.get(), rows * m.K, s.experts);
+            STRIX_CUDA_CHECK(cudaGetLastError());
+        }
+        // Outside a token the demand ring's 64-ID ceiling does not apply.
+        // Hold the physical union once. Route and combine still use logical IDs.
+        struct PromptHold {
+            Impl& site;
+            cudaStream_t stream;
+            int layer = -1;
+            ~PromptHold() {
+                if (layer >= 0) {
+                    (void)cudaStreamSynchronize(stream);
+                    (void)ts_dg_keep(site.c, layer, nullptr, 0);
+                }
+            }
+        } hold{m, st};
+        auto* history = prompt && rows > 256 && !m.prompt_layers.empty() ? &m.prompt_layers[l] : nullptr;
+        if (prompt) {
+            if (m.pending_layer >= 0) STRIX_CUDA_CHECK(cudaStreamWaitEvent(st, m.prompt_done, 0));
+            ::strix::cuda::core::gather_index_set<<<1, 256, 0, st>>>(permutation, ids, m.exported.get(),
+                                                                    rows * m.K, s.experts);
+            STRIX_CUDA_CHECK(cudaGetLastError());
+            STRIX_CUDA_CHECK(cudaMemcpyAsync(m.prompt_bits.value, m.exported.get(), (s.experts / 32 + 1) * sizeof(unsigned),
+                                             cudaMemcpyDeviceToHost, st));
+            STRIX_CUDA_CHECK(cudaEventRecord(m.ev_fork[l], st));
+            // Neither producer reads slots. Queue both before the CPU needs
+            // the actual union for TierStream's host-only admission API.
+            if (shared_expert && !shared_join) shared_expert(st);
+            enqueue_rot_lut_stage_input(s, x_f32, rows, m.rot_lut_ws, st);
+            STRIX_CUDA_CHECK(cudaEventSynchronize(m.ev_fork[l]));
+            m.release_prompt(true);
+            const auto present = [&](unsigned id) { return m.prompt_bits.value[id / 32] & (1U << (id % 32)); };
+            if (present(s.experts)) throw std::invalid_argument("invalid prompt expert");
+            std::vector<std::int32_t> demand;
+            demand.reserve(s.experts);
+            for (unsigned id = 0; id < s.experts; ++id)
+                if (present(id)) demand.push_back(static_cast<std::int32_t>(id));
+            ts_check(ts_dg_make_resident(m.c, g, demand.data(), static_cast<int>(demand.size())), "hold routed prompt");
+            hold.layer = g;
+            if (history) history->window(prompt_position, rows) = {prompt_position, rows, std::move(demand)};
+        } else {
+            ts_check(ts_dg_enqueue_export(m.c, g, reinterpret_cast<const std::int32_t*>(permutation ? m.exported.get() : ids),
+                                          static_cast<int>(rows * m.K), n_pred, st), "enqueue export");
+        }
+        // the shared expert (its own scratch) runs while the service reacts to a miss (or on the engine's side branch)
+        if (!prompt && shared_expert && !shared_join) shared_expert(st);
+        ExpertWeights w;
+        w.gate = static_cast<const std::uint8_t*>(m.v.parts[0].base);
+        w.up = static_cast<const std::uint8_t*>(m.v.parts[1].base);
+        w.down = static_cast<const std::uint8_t*>(m.v.parts[2].base);
+        ResidentRoutesView rv;
+        rv.ids = ids;
+        rv.slot_of = m.v.slot_of + m.unit_base[l];
+        rv.rows = rows;
+        rv.top_k = m.K;
+        rv.experts = s.experts;
+        rv.split = m.o.split;
+        rv.out = scratch.routes;
+        rv.abort = m.v.abort;
+        rv.guard_slot = static_cast<std::int32_t>(m.v.guard_slot);
+        rv.absent_err = m.v.absent_err;
+        const std::uint32_t max_union = std::min(rows * m.K, s.experts);
+        if (!prompt && s.is_rot_lut()) enqueue_rot_lut_stage_input(s, x_f32, rows, m.rot_lut_ws, st);
+        RoutedGateUpView gu;
+        gu.shape = s;
+        gu.weights = w;
+        gu.routes = scratch.routes;
+        gu.max_union = max_union;
+        gu.max_rows = rows;
+        gu.x = x;
+        gu.act = scratch.act;
+        // v1b gate/up from 2 rows (at 1 row v1 is 2 us faster on the PRO), v3 down always; same bits
+        const bool v1b3 = !s.is_rot_lut() && m.o.moe_v1b3 && routed_v3_supported(s, rows);
+        RoutedDownView d;
+        d.shape = s;
+        d.weights = w;
+        d.routes = scratch.routes;
+        d.max_union = max_union;
+        d.max_rows = rows;
+        d.act = scratch.act;
+        d.raw = raw;
+        // Both passes address act and raw by original contribution slot. Only
+        // the compact route arrays are reused after down has consumed them.
+        const auto routed = [&](cudaStream_t stream) {
+            if (s.is_rot_lut()) {
+                const auto l2_keep = ::strix::cuda::core::l2::ScopedWindow::persisting(
+                    stream, m.rot_lut_ws_buf.get(), m.rot_lut_ws_buf.size());
+                enqueue_rot_lut_range(s, w, m.v.slots, scratch.routes, max_union, rows, m.rot_lut_ws, raw, stream, prompt && rows > 256U);
+                return;
+            }
+            if (v1b3) enqueue_routed_gate_up_v1b(gu, stream);
+            else enqueue_routed_gate_up(gu, stream);
+            if (v1b3) enqueue_routed_down_v3(d, stream);
+            else enqueue_routed_down(d, stream);
+        };
+#ifdef STRIX_HAVE_TIERSTREAM_SLOT_READY
+        if (m.o.hits_first) {
+            ::strix::cuda::core::enqueue_resident_first(rv, ReadySlot{m.v, l}, m.frozen.get(), st, m.early_capture->get(),
+                routed, [](cudaError_t status) { STRIX_CUDA_CHECK(status); });
+        }
+#endif
+        if (!prompt) ts_check(ts_dg_enqueue_wait(m.c, g, st), "enqueue wait");
+        if (permutation) {
+            ::strix::cuda::core::gather_indices<<<1, 256, 0, st>>>(rv.slot_of, permutation, m.logical_slots.get(), s.experts, s.experts);
+            STRIX_CUDA_CHECK(cudaGetLastError());
+            rv.slot_of = m.logical_slots.get();
+        }
+        // All remaining ids must now be present. Preserve the guard slot and
+        // absent_err protocol and the full row order, including early results.
+#ifdef STRIX_HAVE_TIERSTREAM_SLOT_READY
+        if (m.o.hits_first) {
+            const ::strix::cuda::core::RemainingRoutes<ResidentRoutesView> remaining{rv, m.frozen.get()};
+            STRIX_CUDA_CHECK(::strix::cuda::core::launch_resident_routes(remaining, false, st));
+        } else
+#endif
+        {
+            enqueue_resident_routes(rv, st);
+        }
+        auto* next = history ? history->next : nullptr;
+        // L+1 has not seen this window yet. Predict from its preceding full window.
+        const auto* prediction = next && prompt_position >= rows
+            ? &next->prompt_layers[history->index].window(prompt_position - rows, rows) : nullptr;
+        if (!prediction || prediction->position != prompt_position - rows || prediction->rows != rows) next = nullptr;
+        // Freeze the logical slot map before TierStream may republish any
+        // non-held entries in this arena. The walks only use the snapshot.
+        // A whole-layer hold protects every entry against republication.
+        const bool wait_snapshot = next == &m && history->window(prompt_position, rows).demand.size() != s.experts;
+        if (wait_snapshot) STRIX_CUDA_CHECK(cudaEventRecord(m.ev_join[l], st));
+        routed(st);
+        if (next) {
+            if (wait_snapshot) STRIX_CUDA_CHECK(cudaEventSynchronize(m.ev_join[l]));
+            // make_resident drains only the cache transfer streams. L stays
+            // held on the compute stream while L+1 uses other budgeted slots.
+            // Release the speculative keep immediately: residency survives it.
+            const int layer = static_cast<int>(history->index);
+            const auto& ids_next = prediction->demand;
+            if (next != &m) next->release_prompt();
+            const auto status = ts_dg_make_resident(next->c, layer, ids_next.data(), static_cast<int>(ids_next.size()));
+            if (status == TS_OK) {
+                ts_check(ts_dg_keep(next->c, layer, nullptr, 0), "release prompt lookahead");
+                ++m.prompt_prefetches;
+            } else if (status == TS_E_CAPACITY) {
+                ++m.prompt_prefetch_declines;
+            } else ts_check(status, "prefetch routed prompt");
+        }
+        if (prompt) {
+            STRIX_CUDA_CHECK(cudaEventRecord(m.prompt_done, st));
+            m.pending_layer = g;
+            hold.layer = -1;
+        }
+    }
     MoeCombineView c;
     c.raw = raw;
     c.shared = shared;
@@ -323,15 +808,26 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, const A8Rows& x, con
     if (shared_join) STRIX_CUDA_CHECK(cudaStreamWaitEvent(st, shared_join, 0));  // the shared expert's side branch
     enqueue_moe_combine(c, st);
     if (fork) STRIX_CUDA_CHECK(cudaStreamWaitEvent(st, m.ev_join[l], 0));  // join before the next layer's export
-    if (l + 1U == m.L) ts_check(ts_dg_enqueue_end(m.c, st), "enqueue end");
 }
 
+std::string TierSite::routed_identity() const { return impl_->identity; }
+
 void TierSite::set_predict(std::uint32_t k) {
+    if (!impl_->groups.empty()) {
+        for (auto& group : impl_->groups) group->set_predict(k);
+        return;
+    }
+    if (impl_->resident()) return;
     if (impl_->o.max_rows * k > kMaxPred || k > impl_->o.max_predict) throw std::invalid_argument("ds41 tier site: predict");
     impl_->predict = k;
 }
 
 void TierSite::set_winpf(const TierWinpf& w) {
+    if (!impl_->groups.empty()) {
+        for (auto& group : impl_->groups) group->set_winpf(w);
+        return;
+    }
+    if (impl_->resident()) return;
     auto& m = *impl_;
     if (m.in_token) throw std::logic_error("ds41 tier site: set_winpf inside a token");
     ss_dg_winpf_params p;
@@ -348,6 +844,10 @@ void TierSite::set_winpf(const TierWinpf& w) {
 }
 
 void TierSite::hint_window(const std::uint32_t* tokens, std::uint32_t rows) {
+    if (!impl_->groups.empty()) {
+        for (auto& group : impl_->groups) group->hint_window(tokens, rows);
+        return;
+    }
     auto& m = *impl_;
     if (m.in_token) throw std::logic_error("ds41 tier site: hint_window inside a token");
     if (!m.winpf || rows == 0) return;
@@ -357,38 +857,148 @@ void TierSite::hint_window(const std::uint32_t* tokens, std::uint32_t rows) {
     ts_check(ts_dg_window_hint(m.c, sym, nullptr, rows), "window hint");
 }
 
-bool TierSite::winpf() const noexcept { return impl_->winpf; }
+bool TierSite::winpf() const noexcept { return impl_->groups.empty() ? impl_->winpf : impl_->groups.front()->winpf(); }
 
 void TierSite::set_pressure(std::uint32_t free_per_token, std::uint32_t evict_recent) {
+    if (!impl_->groups.empty()) {
+        for (auto& group : impl_->groups) group->set_pressure(free_per_token, evict_recent);
+        return;
+    }
+    if (impl_->resident()) return;
     ts_check(ss_test_dg_pressure(impl_->c, free_per_token, evict_recent), "pressure");
 }
 
 void TierSite::set_budgets(std::uint32_t spare_target, std::uint32_t prefetch_per_layer, std::uint32_t prefetch_per_token) {
+    if (!impl_->groups.empty()) {
+        for (auto& group : impl_->groups) group->set_budgets(std::min(spare_target, group->impl_->o.spare_slots), prefetch_per_layer, prefetch_per_token);
+        return;
+    }
+    if (impl_->resident()) return;
     ts_check(ts_dg_set_budgets(impl_->c, spare_target, prefetch_per_layer, prefetch_per_token), "budgets");
 }
 
-void TierSite::begin_token() {
+void TierSite::begin_token(cudaStream_t stream) {
+    if (!impl_->groups.empty()) {
+        for (auto& group : impl_->groups) group->begin_token(stream);
+        return;
+    }
     auto& m = *impl_;
     if (m.in_token) throw std::logic_error("ds41 tier site: token already open");
-    ts_check(ts_begin(m.c, nullptr, 0), "begin");
+    if (!m.resident() && (!m.c.value || !stream)) throw std::logic_error("ds41 tier site: invalid stream or aborted context");
+    m.release_prompt();
+    if (!m.resident()) ts_check(ts_begin(m.c, nullptr, 0), "begin");
     m.in_token = true;
+    m.step = stream;
+    m.fenced = false;
+    if (!m.resident()) ts_check(ts_dg_enqueue_begin(m.c, stream), "enqueue begin");
 }
 
-void TierSite::end_token(std::uint32_t rows) {
+void TierSite::finish_segments(cudaStream_t stream) {
+    if (!impl_->groups.empty()) {
+        for (auto& group : impl_->groups) group->finish_segments(stream);
+        return;
+    }
     auto& m = *impl_;
-    if (!m.in_token) throw std::logic_error("ds41 tier site: no token open");
-    m.in_token = false;
+    if (!m.in_token || m.fenced || m.step != stream) throw std::logic_error("ds41 tier site: invalid token fence");
+    if (!m.resident()) ts_check(ts_dg_enqueue_end(m.c, stream), "enqueue end");
+    m.fenced = true;
+}
+
+void TierSite::abort_token() noexcept {
+    if (!impl_->groups.empty()) {
+        for (auto& group : impl_->groups) group->abort_token();
+        return;
+    } impl_->abort(); }
+
+void TierSite::end_token(std::uint32_t rows) {
+    if (!impl_->groups.empty()) {
+        for (auto& group : impl_->groups) group->end_token(rows);
+        return;
+    }
+    auto& m = *impl_;
+    if (!m.in_token || !m.fenced) throw std::logic_error("ds41 tier site: incomplete token");
+    if (m.resident()) {
+        m.last.lookups = m.L * rows * m.K;
+        m.in_token = false;
+        return;
+    }
 #ifdef SS_DG_AUTO_EVICT
     ts_check(ts_dg_end_rows(m.c, rows), "token not accepted");
 #else
     (void)rows;
     ts_check(ts_end(m.c), "token not accepted");
 #endif
+    (void)weight::source_mtime_ns(*m.o.source);
+    m.in_token = false;
 }
 
 std::vector<TierLayer> TierSite::collect() {
     auto& m = *impl_;
+    if (!m.groups.empty()) {
+        std::vector<TierLayer> result(m.o.diag ? m.L : 0U);
+        m.last = {};
+        for (unsigned g = 0; g < m.groups.size(); ++g) {
+            const auto layers = m.groups[g]->collect();
+            for (unsigned l = 0; l < result.size(); ++l)
+                if (m.location[l].first == g) result[l] = layers.at(m.location[l].second);
+            const auto& t = m.groups[g]->stats();
+            m.last.lookups += t.lookups;
+            m.last.misses += t.misses;
+            m.last.miss_layers += t.miss_layers;
+            m.last.covered += t.covered;
+            m.last.fetched += t.fetched;
+            m.last.prefetched += t.prefetched;
+            m.last.resurrected += t.resurrected;
+            m.last.ring += t.ring;
+            m.last.stalled += t.stalled;
+            m.last.collected_mid += t.collected_mid;
+            m.last.predicted += t.predicted;
+            m.last.predicted_true += t.predicted_true;
+            m.last.evicted += t.evicted;
+            m.last.writebacks_done += t.writebacks_done;
+            m.last.free_slots += t.free_slots;
+            m.last.prior_issued += t.prior_issued;
+            m.last.prior_used += t.prior_used;
+            m.last.prior_late += t.prior_late;
+            m.last.prior_reverted += t.prior_reverted;
+            m.last.l1_issued += t.l1_issued;
+            m.last.l1_used += t.l1_used;
+            m.last.l1_late += t.l1_late;
+            m.last.l1_reverted += t.l1_reverted;
+            m.last.l1_priced_out += t.l1_priced_out;
+            m.last.l1_skipped_ahead += t.l1_skipped_ahead;
+            m.last.prior_budget_stops += t.prior_budget_stops;
+            m.last.wb_completed_bytes += t.wb_completed_bytes;
+            m.last.wb_cancelled_bytes += t.wb_cancelled_bytes;
+            m.last.wb_boundary_flushed_bytes += t.wb_boundary_flushed_bytes;
+            m.last.wb_outstanding_start_bytes += t.wb_outstanding_start_bytes;
+            m.last.wb_outstanding_bytes += t.wb_outstanding_bytes;
+            m.last.wb_forced_wait_ns += t.wb_forced_wait_ns;
+            m.last.wb_deferred += t.wb_deferred;
+            m.last.wb_cancelled += t.wb_cancelled;
+            m.last.wb_forced += t.wb_forced;
+            m.last.wb_boundary_flushed += t.wb_boundary_flushed;
+            m.last.device_timeouts += t.device_timeouts;
+            m.last.boundary_sync_us += t.boundary_sync_us;
+            m.last.boundary_select_us += t.boundary_select_us;
+            m.last.boundary_upload_us += t.boundary_upload_us;
+            m.last.boundary_issue_us += t.boundary_issue_us;
+            m.last.wb_issued_bytes += t.wb_issued_bytes;
+            m.last.disk_reads += t.disk_reads;
+            m.last.disk_read_bytes += t.disk_read_bytes;
+            m.last.disk_wait_ns += t.disk_wait_ns;
+            m.last.disk_stage_waits += t.disk_stage_waits;
+            m.last.disk_drops += t.disk_drops;
+            m.last.disk_carried += t.disk_carried;
+        }
+        return result;
+    }
     if (m.in_token) throw std::logic_error("ds41 tier site: collect inside a token");
+    if (m.resident()) {
+        std::vector<TierLayer> layers(m.L);
+        for (auto& layer : layers) layer.ids = m.last.lookups / m.L;
+        return layers;
+    }
     ss_dg_stats now{};
     ts_check(ts_stats_dg(m.c, &now), "stats");
     const auto d = [](std::uint64_t a, std::uint64_t b) { return static_cast<std::uint32_t>(a - b); };
@@ -443,38 +1053,41 @@ std::vector<TierLayer> TierSite::collect() {
 #ifdef SS_DG_DISK_RECEIPTS
     t.disk_carried = now.disk_carried - m.before.disk_carried;
 #endif
+    if (now.device_timeouts != m.before.device_timeouts) throw std::runtime_error("ds41 tier site: device wait timeout (token not accepted)");
+    m.before = now;
+    if (!m.o.diag) {
+        m.last = t;
+        return {};
+    }
     ss_dg_boundary_timeline bt{};
     ts_check(ts_dg_boundary_timeline_sized(m.c, &bt, sizeof bt), "boundary timeline");
     t.boundary_sync_us = bt.sync_us;
     t.boundary_select_us = bt.select_us;
     t.boundary_upload_us = bt.upload_us;
     t.boundary_issue_us = bt.issue_us;
-    if (now.device_timeouts != m.before.device_timeouts) throw std::runtime_error("ds41 tier site: device wait timeout (token not accepted)");
-    m.before = now;
     std::vector<TierLayer> layers(m.L);
-    if (m.o.diag)
-        for (std::uint32_t l = 0; l < m.L; ++l) {
-            ss_dg_layer_timeline tl{};
-            ts_check(ts_dg_timeline_sized(m.c, static_cast<int>(l), &tl, sizeof tl), "timeline");
-            auto& o = layers[l];
-            o.ids = tl.ids;
-            o.misses = tl.misses;
-            o.covered = tl.covered;
-            o.fetched = tl.fetched;
-            o.prefetched = tl.prefetched;
-            o.seen_us = tl.seen_us;
-            o.serve_us = tl.serve_us;
-            o.demand_us = tl.demand_us;
-            o.pred_wait_us = tl.pred_wait_us;
-            o.prefetch_us = tl.prefetch_us;
-            o.predicted_true = tl.predicted_true;
-            o.dma_ms = tl.dma_ms;
-            o.covered_waits = tl.covered_waits;
-            o.gpu_demand_wait_us = tl.gpu_wait_us;
-            o.export_to_ready_us = tl.gpu_export_ready_us;
-            o.dma_first_ms = tl.dma_first_ms;
-            o.wb_left_ms = tl.wb_left_ms;
-        }
+    for (std::uint32_t l = 0; l < m.L; ++l) {
+        ss_dg_layer_timeline tl{};
+        ts_check(ts_dg_timeline_sized(m.c, static_cast<int>(l), &tl, sizeof tl), "timeline");
+        auto& o = layers[l];
+        o.ids = tl.ids;
+        o.misses = tl.misses;
+        o.covered = tl.covered;
+        o.fetched = tl.fetched;
+        o.prefetched = tl.prefetched;
+        o.seen_us = tl.seen_us;
+        o.serve_us = tl.serve_us;
+        o.demand_us = tl.demand_us;
+        o.pred_wait_us = tl.pred_wait_us;
+        o.prefetch_us = tl.prefetch_us;
+        o.predicted_true = tl.predicted_true;
+        o.dma_ms = tl.dma_ms;
+        o.covered_waits = tl.covered_waits;
+        o.gpu_demand_wait_us = tl.gpu_wait_us;
+        o.export_to_ready_us = tl.gpu_export_ready_us;
+        o.dma_first_ms = tl.dma_first_ms;
+        o.wb_left_ms = tl.wb_left_ms;
+    }
     m.last = t;
     return layers;
 }
@@ -491,6 +1104,14 @@ bool TierSite::can_disk_tier() noexcept {
 
 std::string TierSite::tier3_json() const {
     const auto& m = *impl_;
+    if (!m.groups.empty()) {
+        std::string out = "\"arenas\":[";
+        for (const auto& group : m.groups) {
+            if (out.back() != '[') out += ",";
+            out += "{" + group->tier3_json() + "}";
+        }
+        return out + "]";
+    }
     if (!m.three_tier && !m.inclusive) return {};
 #ifdef SS_DG_DISK_TIER
     ss_dg_stats s{};
@@ -500,7 +1121,31 @@ std::string TierSite::tier3_json() const {
       << ",\"disk_read_ms\":" << static_cast<double>(s.disk_read_ns) / 1e6 << ",\"disk_stage_waits\":" << s.disk_stage_waits
       << ",\"disk_drops\":" << s.disk_drops << ",\"disk_discards\":" << s.disk_discards << ",\"inclusive_kept\":" << s.inclusive_kept
       << ",\"inclusive_drops\":" << s.inclusive_drops << ",\"disk_units\":" << s.disk_units << ",\"backed_units\":" << s.backed_units
-      << ",\"tokens\":" << s.tokens << ",\"misses\":" << s.misses << ",\"wb_issued_bytes\":" << s.wb_issued_bytes;
+      << ",\"lookups\":" << s.lookups << ",\"tokens\":" << s.tokens << ",\"misses\":" << s.misses << ",\"wb_issued_bytes\":" << s.wb_issued_bytes;
+    if (!m.prompt_layers.empty())
+        j << ",\"prompt_prefetches\":" << m.prompt_prefetches
+          << ",\"prompt_prefetch_declines\":" << m.prompt_prefetch_declines;
+    j << ",\"bank_keep\":" << (m.three_tier ? m.o.bank_keep : 0U);
+#ifdef SS_DG_MKRES_STATS
+    // Held prompt copies are excluded from the token's disk and miss counters.
+    if (m.o.prompt_rows)
+        j << ",\"mkres_file_bytes\":" << s.mkres_file_bytes << ",\"mkres_h2d_bytes\":" << s.mkres_h2d_bytes
+          << ",\"mkres_wb_bytes\":" << s.mkres_wb_bytes << ",\"mkres_read_ns\":" << s.mkres_read_ns
+          << ",\"resident_ns\":" << s.resident_ns;
+#endif
+#ifdef SS_DG_DISK_QUEUE_ADAPT
+    j << ",\"disk_depth_adapt\":" << s.disk_depth_adapt << ",\"disk_depth_active\":" << s.disk_depth_active
+      << ",\"disk_depth_changes\":" << s.disk_depth_changes;
+#endif
+#ifdef SS_DG_BANK_KEEP
+    j << ",\"bank_kept\":" << s.bank_kept;
+#endif
+#ifdef SS_DG_CLEAN_EVICT
+    j << ",\"clean_drops\":" << s.clean_drops;
+#endif
+#ifdef SS_DG_PF_REVERT
+    j << ",\"pf_reverted\":" << s.pf_reverted;
+#endif
     return j.str();
 #else
     return {};
@@ -509,6 +1154,7 @@ std::string TierSite::tier3_json() const {
 
 std::vector<std::uint32_t> TierSite::residency() const {
     std::vector<std::uint32_t> out;
+    if (impl_->resident() || !impl_->groups.empty()) return out;
 #ifdef SS_DG_RESIDENCY
     auto& m = *impl_;
     if (m.in_token) throw std::logic_error("ds41 tier site: residency inside a token");
@@ -521,6 +1167,203 @@ std::vector<std::uint32_t> TierSite::residency() const {
     for (std::uint32_t i = 0; i < total && i < u.size(); ++i) out.push_back(static_cast<std::uint32_t>(u[i].gated) * E + static_cast<std::uint32_t>(u[i].unit));
 #endif
     return out;
+}
+
+void TierSite::with_prompt_experts(const std::function<void(const std::vector<ExpertWeights>&)>& consume) {
+    if (impl_->resident() || !impl_->groups.empty()) throw std::logic_error("pair pack has no GGUF arena");
+    auto& m = *impl_;
+    if (m.in_token) throw std::logic_error("prompt sweep inside a token");
+    m.release_prompt();
+    const auto E = m.s.experts;
+    std::vector<ExpertWeights> weights(std::size_t{m.L} * E);
+#if defined(SS_DG_RESIDENCY) && defined(SS_DG_MAKE_RESIDENT)
+    // Only Device keys appear in residency() (most recent first). Never request a promotion.
+    // The engine is single-owner between token boundaries. No eviction, export or prediction here.
+    // Note (C02): ExpertSweep consumes ExpertWeights::host_{gate,up,down} via direct H2D when populated,
+    // bypassing file reads; tierstream's current C ABI (SS_ABI_VERSION 1) does not yet expose a
+    // pinned host-block borrow API, so non-VRAM keys keep null host_* pointers and fall back to the reader.
+    std::vector<std::vector<std::int32_t>> ids(m.L);
+    for (auto k : residency()) ids.at(k / E).push_back(static_cast<std::int32_t>(k % E));
+    std::vector<int> held;
+    held.reserve(m.L);
+    try {
+        bool capacity_reached = false;
+        for (std::uint32_t l = 0; l < m.L && !capacity_reached; ++l) {
+            if (ids[l].empty()) continue;
+            const auto g = static_cast<int>(l);
+            auto status = ts_dg_make_resident(m.c, g, ids[l].data(), static_cast<int>(ids[l].size()));
+            if (status == TS_E_CAPACITY) {
+                // Hold the largest prefix (most-recent-first) that fits within the remaining spare-target cap
+                // instead of dropping the entire layer's VRAM hits.
+                std::size_t lo = 0, hi = ids[l].size();
+                bool g_held = false;
+                while (lo + 1U < hi) {
+                    const std::size_t mid = lo + (hi - lo) / 2U;
+                    const auto s = ts_dg_make_resident(m.c, g, ids[l].data(), static_cast<int>(mid));
+                    if (s == TS_OK) {
+                        lo = mid;
+                        if (!g_held) {
+                            held.push_back(g);
+                            g_held = true;
+                        }
+                    } else if (s == TS_E_CAPACITY) {
+                        hi = mid;
+                    } else {
+                        ts_check(s, "hold prompt hits");
+                    }
+                }
+                ids[l].resize(lo);
+                capacity_reached = true;
+                continue;
+            }
+            ts_check(status, "hold prompt hits");
+            held.push_back(g);
+        }
+        // Under the holds these entries are immutable. Refuse an aborted or absent
+        // view before issuing any D2D read, even when the prompt uses only a subset.
+        std::uint32_t aborted = 0;
+        std::vector<std::int32_t> slots(weights.size());
+        STRIX_CUDA_CHECK(cudaMemcpy(&aborted, m.v.abort, sizeof(aborted), cudaMemcpyDeviceToHost));
+        STRIX_CUDA_CHECK(cudaMemcpy(slots.data(), m.v.slot_of, slots.size() * sizeof(slots[0]), cudaMemcpyDeviceToHost));
+        if (aborted) throw std::runtime_error("aborted prompt expert view");
+        for (const int g : held) {
+            const auto l = static_cast<std::uint32_t>(g);
+            for (const auto id : ids[l]) {
+                const auto k = l * E + static_cast<std::uint32_t>(id);
+                const auto slot = static_cast<std::uint32_t>(slots[k]);
+                if (slot >= m.v.slots || slot == m.v.guard_slot) throw std::runtime_error("missing held prompt expert");
+                const auto part = [&](int i) {
+                    const auto& p = m.v.parts[i];
+                    return static_cast<const std::uint8_t*>(p.base) + slot * p.stride;
+                };
+                weights[k] = {part(0), part(1), part(2)};
+            }
+        }
+        consume(weights);
+    } catch (...) {
+        (void)cudaDeviceSynchronize();  // exceptional drain before releasing borrowed addresses
+        for (int g : held) (void)ts_dg_keep(m.c, g, nullptr, 0);
+        throw;
+    }
+    for (int g : held) ts_check(ts_dg_keep(m.c, g, nullptr, 0), "release prompt hits");
+#else
+    consume(weights);
+#endif
+}
+
+void TierSite::with_prompt_layer_experts(const std::function<void(const PromptLayerAcquire&)>& consume) {
+    auto& m = *impl_;
+    if (m.resident() || !m.groups.empty()) throw std::logic_error("pair pack has no GGUF arena");
+    if (m.in_token) throw std::logic_error("prompt sweep inside a token");
+    m.release_prompt();
+#if defined(SS_DG_RESIDENCY) && defined(SS_DG_MAKE_RESIDENT)
+    const auto E = m.s.experts;
+    // Pinned host staging for per-layer slot_of (E * 4 B = 1.5 KiB) and abort flag (4 B), avoiding pageable sync copies.
+    struct PinnedSlots {
+        std::int32_t* slots = nullptr;
+        std::uint32_t* abort_flag = nullptr;
+        explicit PinnedSlots(std::size_t n) {
+            STRIX_CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&slots), n * sizeof(std::int32_t), cudaHostAllocDefault));
+            STRIX_CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&abort_flag), sizeof(std::uint32_t), cudaHostAllocDefault));
+        }
+        ~PinnedSlots() {
+            if (slots) (void)cudaFreeHost(slots);
+            if (abort_flag) (void)cudaFreeHost(abort_flag);
+        }
+        PinnedSlots(const PinnedSlots&) = delete;
+        PinnedSlots& operator=(const PinnedSlots&) = delete;
+    } pinned(E);
+
+    int held_layer = -1;
+    cudaStream_t last_stream = nullptr;
+    std::vector<std::int32_t> req;
+    req.reserve(E);
+    std::vector<std::uint8_t> in_vram(E);
+
+    const PromptLayerAcquire acquire = [&](std::uint32_t layer, std::span<const std::uint32_t> unique_ids,
+                                           std::span<ExpertWeights> out_resident, cudaStream_t stream) {
+        if (layer >= m.L || out_resident.size() != E) throw std::invalid_argument("ds41 tier site: invalid prompt layer");
+        last_stream = stream;
+        // ExpertSweep just synchronized on this layer's routed event on `stream`, so the previous held layer's MoE
+        // kernels on `stream` have already completed — release it now with zero extra device synchronization.
+        if (held_layer >= 0) {
+            ts_check(ts_dg_keep(m.c, held_layer, nullptr, 0), "release prompt layer");
+            held_layer = -1;
+        }
+        if (unique_ids.empty()) return;
+        req.clear();
+        for (const auto id : unique_ids) req.push_back(static_cast<std::int32_t>(id));
+        const int g = static_cast<int>(layer);
+        // Per-layer ts_dg_make_resident promotes TS_TIER_PINNED experts directly from DDR5 RAM via DMA (zero NVMe
+        // re-reads) and keeps at most one layer (<= 384 experts) held at a time, eliminating 40-layer TS_E_CAPACITY.
+        auto status = ts_dg_make_resident(m.c, g, req.data(), static_cast<int>(req.size()));
+        if (status == TS_E_CAPACITY) {
+            // Tiny arena fallback: prioritize currently VRAM-resident experts of this layer, then binary-search max prefix.
+            std::fill(in_vram.begin(), in_vram.end(), std::uint8_t{0});
+            for (const auto k : residency())
+                if (k / E == layer) in_vram[k % E] = 1U;
+            std::stable_partition(req.begin(), req.end(), [&](std::int32_t id) { return in_vram[static_cast<std::size_t>(id)] != 0U; });
+            std::size_t lo = 0, hi = req.size();
+            while (lo + 1U < hi) {
+                const std::size_t mid = lo + (hi - lo) / 2U;
+                const auto s = ts_dg_make_resident(m.c, g, req.data(), static_cast<int>(mid));
+                if (s == TS_OK) {
+                    lo = mid;
+                    held_layer = g;
+                } else if (s == TS_E_CAPACITY) {
+                    hi = mid;
+                } else {
+                    ts_check(s, "hold prompt layer");
+                }
+            }
+            if (lo == 0U && !req.empty()) {
+                const auto s = ts_dg_make_resident(m.c, g, req.data(), 1);
+                if (s == TS_OK) {
+                    lo = 1U;
+                    held_layer = g;
+                } else if (s != TS_E_CAPACITY) {
+                    ts_check(s, "hold prompt layer");
+                }
+            }
+            req.resize(lo);
+        } else {
+            ts_check(status, "hold prompt layer");
+            held_layer = g;
+        }
+        if (req.empty()) return;
+        STRIX_CUDA_CHECK(cudaMemcpyAsync(pinned.abort_flag, m.v.abort, sizeof(std::uint32_t), cudaMemcpyDeviceToHost, stream));
+        STRIX_CUDA_CHECK(cudaMemcpyAsync(pinned.slots, m.v.slot_of + m.unit_base[layer],
+                                         std::size_t{E} * sizeof(std::int32_t), cudaMemcpyDeviceToHost, stream));
+        STRIX_CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (*pinned.abort_flag) throw std::runtime_error("aborted prompt expert view");
+        const auto part = [&](std::uint32_t slot, int i) {
+            const auto& p = m.v.parts[i];
+            return static_cast<const std::uint8_t*>(p.base) + std::size_t{slot} * p.stride;
+        };
+        for (const auto id : req) {
+            const auto slot = static_cast<std::uint32_t>(pinned.slots[id]);
+            if (slot >= m.v.slots || slot == m.v.guard_slot) throw std::runtime_error("missing held prompt expert");
+            out_resident[static_cast<std::size_t>(id)] = {part(slot, 0), part(slot, 1), part(slot, 2)};
+        }
+    };
+
+    try {
+        consume(acquire);
+    } catch (...) {
+        (void)cudaDeviceSynchronize();
+        if (held_layer >= 0) (void)ts_dg_keep(m.c, held_layer, nullptr, 0);
+        throw;
+    }
+    if (held_layer >= 0) {
+        if (last_stream) STRIX_CUDA_CHECK(cudaStreamSynchronize(last_stream));
+        else STRIX_CUDA_CHECK(cudaDeviceSynchronize());
+        ts_check(ts_dg_keep(m.c, held_layer, nullptr, 0), "release prompt layer");
+    }
+#else
+    const PromptLayerAcquire empty_acquire = [](std::uint32_t, std::span<const std::uint32_t>,
+                                                std::span<ExpertWeights>, cudaStream_t) {};
+    consume(empty_acquire);
+#endif
 }
 
 bool TierSite::can_set_sched() noexcept {
@@ -548,6 +1391,11 @@ bool TierSite::can_auto_evict() noexcept {
 }
 
 void TierSite::set_policy(std::uint32_t policy) {
+    if (!impl_->groups.empty()) {
+        for (auto& group : impl_->groups) group->set_policy(policy);
+        return;
+    }
+    if (impl_->resident()) return;
     auto& m = *impl_;
     if (m.in_token) throw std::logic_error("ds41 tier site: set_policy inside a token");
 #ifdef SS_DG_SET_POLICY
@@ -560,6 +1408,11 @@ void TierSite::set_policy(std::uint32_t policy) {
 }
 
 void TierSite::set_sched(bool wb_defer, bool flush_ready) {
+    if (!impl_->groups.empty()) {
+        for (auto& group : impl_->groups) group->set_sched(wb_defer, flush_ready);
+        return;
+    }
+    if (impl_->resident()) return;
     auto& m = *impl_;
     if (m.in_token) throw std::logic_error("ds41 tier site: set_sched inside a token");
 #ifdef SS_DG_SET_SCHED
@@ -578,8 +1431,14 @@ bool TierSite::can_reset_cache() noexcept {
 }
 
 void TierSite::reset_cache() {
+    if (!impl_->groups.empty()) {
+        for (auto& group : impl_->groups) group->reset_cache();
+        return;
+    }
+    if (impl_->resident()) return;
     auto& m = *impl_;
     if (m.in_token) throw std::logic_error("ds41 tier site: reset_cache inside a token");
+    m.release_prompt();
 #ifdef SS_DG_RESET_OPEN
     ts_check(ts_dg_reset_open(m.c), "reset_open");
     ts_check(ts_stats_dg(m.c, &m.before), "stats");  // the per-token deltas start from the rebased counters
@@ -590,7 +1449,9 @@ void TierSite::reset_cache() {
 }
 
 std::uint32_t TierSite::verify(std::uint32_t count, std::uint64_t seed) {
+    if (impl_->resident() || !impl_->groups.empty()) throw std::logic_error("pair pack has no GGUF arena");
     auto& m = *impl_;
+    m.release_prompt();
     std::mt19937_64 rng(seed);
     std::uint32_t bad = 0;
     for (std::uint32_t i = 0; i < count; ++i) {
@@ -604,8 +1465,33 @@ std::uint32_t TierSite::verify(std::uint32_t count, std::uint64_t seed) {
 
 std::uint32_t TierSite::device_experts() const noexcept { return impl_->residents; }
 
-std::uint64_t TierSite::device_bytes() const noexcept { return std::uint64_t{impl_->v.slots} * impl_->s.expert_bytes(); }
+std::uint64_t TierSite::predictor_bytes() const noexcept {
+    if (!impl_->groups.empty()) {
+        std::uint64_t total = 0;
+        for (const auto& group : impl_->groups) total += group->predictor_bytes();
+        return total;
+    }
+    const auto& m = *impl_;
+    return m.rot_lut_ws_buf.size() + (m.physical.size() + m.exported.size() + m.logical_slots.size() + m.d_pred.size()) * sizeof(std::uint32_t) + (m.d_scores.size() + m.d_pred_w.size()) * sizeof(float);
+}
+std::uint64_t TierSite::device_bytes() const noexcept {
+    if (!impl_->groups.empty()) {
+        std::uint64_t total = 0;
+        for (const auto& group : impl_->groups) total += group->device_bytes();
+        return total;
+    }
+    if (impl_->external) return impl_->o.external_bytes;
+    return impl_->pairs ? impl_->pairs->bytes() : std::uint64_t{impl_->v.slots} * impl_->s.expert_bytes();
+}
 
-std::uint64_t TierSite::host_bytes() const noexcept { return impl_->before.blocks * impl_->s.expert_bytes(); }
+std::uint64_t TierSite::host_bytes() const noexcept {
+    if (!impl_->groups.empty()) {
+        std::uint64_t total = 0;
+        for (const auto& group : impl_->groups) total += group->host_bytes();
+        return total;
+    }
+    return impl_->before.blocks * impl_->s.expert_bytes() +
+           (impl_->prompt_bits.value ? (impl_->s.experts / 32 + 1) * sizeof(unsigned) : 0U);
+}
 
 }  // namespace strix::ds41::cuda

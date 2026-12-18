@@ -275,7 +275,8 @@ __global__ void prepare_kernel(LinearView w, _Float16* out, unsigned stride, uns
     const auto n = unsigned(i / (16ULL * stride)) * 16 + unsigned(i / 16) % 16;
     const auto k = unsigned(i / 256) % (stride / 16) * 16 + unsigned(i % 16);
     w.format = Format;
-    out[i] = rounded(n < w.outputs && k < w.inputs ? gpu::coefficient(w, n, k) : 0.0F, failure);
+    const auto value = rounded(n < w.outputs && k < w.inputs ? gpu::coefficient(w, n, k) : 0.0F, failure);
+    if (out) out[i] = value;
 }
 // Stage four K16 panels per barrier. Four waves share a 64x64 output tile;
 // each wave owns four accumulators throughout the increasing K16 sequence.
@@ -762,17 +763,19 @@ bool exl3_gemm_enabled() {
     }();
     return enabled;
 }
-PreparedLinear::PreparedLinear(LinearView w, gpu::Queue queue) : weights_(w) {
+static void prepare_panels(LinearView w, gpu::Queue queue, gpu::Buffer* panels) {
     if (!w.data || !w.inputs || w.inputs > 10752 || !w.outputs || w.outputs > vocab ||
         (w.format == WeightFormat::exl3_mul1 ? !exl3::geometry(w) : w.row_bytes < packed_row_bytes(w.format, w.inputs))) throw std::invalid_argument("prepared linear geometry");
     const auto stride = (w.inputs + 15U) / 16U * 16U;
-    panels_.resize(std::size_t((w.outputs + 15U) / 16U) * 16 * stride * sizeof(std::uint16_t));
+    const auto elements = std::size_t((w.outputs + 15U) / 16U) * 16 * stride;
+    if (panels) panels->resize(elements * sizeof(std::uint16_t));
+    auto* out = panels ? panels->as<_Float16>() : nullptr;
     gpu::Buffer failure(sizeof(unsigned)); failure.zero();
     const auto q = static_cast<hipStream_t>(queue);
     switch (w.format) {
 #define G4_PREPARE(F) case WeightFormat::F: \
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (prepare_kernel<WeightFormat::F>), dim3(unsigned((panels_.size() / 2 + 255) / 256)), dim3(256), 0, q, \
-                           w, panels_.as<_Float16>(), stride, failure.as<unsigned>()); break
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (prepare_kernel<WeightFormat::F>), dim3(unsigned((elements + 255) / 256)), dim3(256), 0, q, \
+                           w, out, stride, failure.as<unsigned>()); break
         G4_PREPARE(bf16); G4_PREPARE(f32); G4_PREPARE(q8_0); G4_PREPARE(q4_k); G4_PREPARE(q6_k);
         G4_PREPARE(exl3_mul1);
 #undef G4_PREPARE
@@ -781,6 +784,13 @@ PreparedLinear::PreparedLinear(LinearView w, gpu::Queue queue) : weights_(w) {
     checked(); gpu::synchronize(queue);
     unsigned flag = 0; failure.download(&flag, sizeof(flag));
     if (flag) throw std::runtime_error("prepared linear FP16 overflow/nonfinite coefficient");
+}
+PreparedLinear::PreparedLinear(LinearView w, gpu::Queue queue) : weights_(w) {
+    prepare_panels(w, queue, &panels_);
+}
+void PreparedLinear::validate(LinearView w, gpu::Queue queue) {
+    // Same coefficient decode, FP16 conversion and flag at every index.
+    prepare_panels(w, queue, nullptr);
 }
 bool packed_f16_supported(LinearView w) {
     return w.data && packed_f16::supported(packed_kind(w.format), w.inputs, w.outputs, w.row_bytes);

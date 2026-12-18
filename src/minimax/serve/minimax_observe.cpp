@@ -87,6 +87,25 @@ sv::Json histogram_json(const Histogram& h) {
     return out;
 }
 
+sv::Json canonical_histogram_json(const Histogram& h) {
+    sv::Json buckets = sv::Json::array();
+    for (std::size_t i = 0; i < h.bounds().size(); ++i) {
+        sv::Json b = sv::Json::object();
+        b.set("le", sv::Json(h.bounds()[i]));
+        b.set("count", count(h.cumulative(i)));
+        buckets.push(std::move(b));
+    }
+    sv::Json inf = sv::Json::object();
+    inf.set("le", sv::Json("+Inf"));
+    inf.set("count", count(h.count()));
+    buckets.push(std::move(inf));
+    sv::Json out = sv::Json::object();
+    out.set("buckets", std::move(buckets));
+    out.set("sum", number(h.sum()));
+    out.set("count", count(h.count()));
+    return out;
+}
+
 }  // namespace
 
 bool valid_request_id(std::string_view id) noexcept {
@@ -277,6 +296,16 @@ sv::Json Observer::status(const sv::QueueSnapshot& q, bool stopping, bool detail
         latency.set("ttft_seconds", histogram_json(ttft_));
         latency.set("decode_tok_s", histogram_json(decode_));
         out.set("latency", std::move(latency));
+        sv::Json observed = sv::Json::object();
+        observed.set("since", sv::Json("start"));
+        observed.set("requests", count(q.completed + q.failed + q.cancelled));
+        observed.set("prompt_tokens", count(q.prompt_tokens));
+        observed.set("cached_tokens", count(q.cached_tokens));
+        observed.set("imported_tokens", count(0U));
+        observed.set("computed_tokens", count(q.prompt_tokens > q.cached_tokens ? q.prompt_tokens - q.cached_tokens : 0U));
+        observed.set("ttft_seconds", canonical_histogram_json(ttft_));
+        observed.set("decode_tokens_per_second", canonical_histogram_json(decode_));
+        out.set("observed", std::move(observed));
     }
     return out;
 }

@@ -64,12 +64,10 @@ std::optional<TokenSampler> Sampling::make_sampler() const {
 }
 Sampling sampling_from_request(const strix::serve::SamplingParameters& parameters, std::uint64_t draws) {
     // Validate the request precision before rounding to the shared sampler's policy.
-    require(parameters.temperature >= 0 && parameters.temperature <= 100, "invalid sampling temperature");
-    require(parameters.top_p > 0 && parameters.top_p <= 1, "invalid sampling top_p");
-    require(parameters.min_p >= 0 && parameters.min_p < 1, "invalid sampling min_p");
-    const auto temperature = float(parameters.temperature);
-    require(parameters.temperature == 0 || temperature > 0, "sampling temperature is too small");
-    return {temperature,float(parameters.top_p),parameters.top_k,parameters.seed,draws,float(parameters.min_p)};
+    require(sampling_parameter_valid(parameters.temperature, 0, kMaxSamplingTemperature), "invalid sampling temperature");
+    require(sampling_parameter_valid(parameters.top_p, 0, 1, true), "invalid sampling top_p");
+    require(sampling_parameter_valid(parameters.min_p, 0, 1, false, true), "invalid sampling min_p");
+    return {float(parameters.temperature),float(parameters.top_p),parameters.top_k,parameters.seed,draws,float(parameters.min_p)};
 }
 bool logits_digest_enabled() {
     static const bool enabled = [] {
@@ -360,6 +358,29 @@ std::size_t Coordinator::submit_at(std::size_t slot, Request r, std::shared_ptr<
             !std::equal(prefix->tokens.begin(),prefix->tokens.end(),prompt.begin()) || !prefix->state ||
             prefix->state->frontier() != prefix->tokens.size()))
         prefix.reset();
+    s->dflash_enabled = dflash::enabled_from_environment();
+    const auto create_draft = [&] {
+        if (s->dflash_enabled && s->request.dflash != DraftMode::off && drafts_)
+            s->draft = drafts_();
+        if (s->request.dflash == DraftMode::on && s->dflash_enabled)
+            require(bool(s->draft), "DFlash on requires a drafter");
+    };
+    // A restore forks an existing stream. Check the draft's seed contract before
+    // copying it. Cold factories can depend on the newly bound target stream.
+    const bool restoring = bool(prefix);
+    if (restoring) create_draft();
+    constexpr auto unseedable = "the drafter cannot be seeded at the restored frontier";
+    const bool wants_hidden = s->draft && s->draft->hidden_demand() != HiddenDemand::none;
+    if (prefix && s->draft) {
+        // A complete turn always carries a final hidden row. A prompt
+        // checkpoint carries it only for readers that consume that row.
+        const bool turn = prefix->purpose == PrefixSnapshot::Purpose::complete_turn;
+        if (!s->draft->can_seed_prompt() || (wants_hidden && prefix->hidden.size() != c.hidden) ||
+            (!turn && !wants_hidden && !prefix->hidden.empty())) {
+            s->out.prefix_decline = unseedable;
+            prefix.reset();
+        }
+    }
     if (prefix) s->state = prefix->state->fork(admitted);
     if (!s->state) { prefix.reset(); s->state = backend_.create_stream(admitted); }
     // Requests live besides this one: the lane count the request regime (decode attention band rows) resolves with.
@@ -373,32 +394,22 @@ std::size_t Coordinator::submit_at(std::size_t slot, Request r, std::shared_ptr<
     if (!prefix) s->out.digest = s->state->digest();
     s->workload = measurement_key(backend_,s->request);
     s->out.rng_draws = s->request.sampling.draws;
-    s->dflash_enabled = dflash::enabled_from_environment();
-    if (s->dflash_enabled && s->request.dflash != DraftMode::off && drafts_)
-        s->draft = drafts_();
+    if (!restoring) create_draft();
     if (s->draft) s->draft->attach(*s->state);
     if (s->draft && confidence_.enabled()) s->confidence = s->draft->resolve_confidence(confidence_);
-    if (s->request.dflash == DraftMode::on && s->dflash_enabled)
-        require(bool(s->draft), "DFlash on requires a drafter");
     if (prefix) {
         const auto F = prefix->tokens.size();
-        // The drafter must hold exactly the context of the restored rows; one that cannot be seeded gets a fresh stream.
-        // A complete turn always carries the final hidden row: a drafter that reads none is seeded without it.
-        const bool wants_hidden = s->draft && s->draft->hidden_demand() != HiddenDemand::none;
-        const bool turn = prefix->purpose==PrefixSnapshot::Purpose::complete_turn;
-        if (s->draft && ((turn ? wants_hidden && prefix->hidden.empty() : wants_hidden != !prefix->hidden.empty()) ||
-                !s->draft->seed({prompt.data(),F+1},
-                    wants_hidden ? std::span<const float>(prefix->hidden) : std::span<const float>{}))) {
+        if (s->draft && !s->draft->seed({prompt.data(),F+1},
+                    wants_hidden ? std::span<const float>(prefix->hidden) : std::span<const float>{})) {
             s->draft.reset();
             s->state = backend_.create_stream(admitted);
             s->state->bind_request(std::uint32_t(prompt.size()), lanes);
             s->out.decode_attention = s->state->decode_attention();
-            if (s->dflash_enabled && s->request.dflash != DraftMode::off && drafts_)
-                s->draft = drafts_();
+            create_draft();
             if (s->draft) s->draft->attach(*s->state);
             if (s->draft && confidence_.enabled()) s->confidence = s->draft->resolve_confidence(confidence_);
             s->out.digest = s->state->digest();
-            s->out.prefix_decline = "the drafter cannot be seeded at the restored frontier";
+            s->out.prefix_decline = unseedable;
         } else {
             s->prompt_processed = F;
             s->out.cached_tokens = F;
@@ -598,6 +609,7 @@ std::optional<std::uint64_t> Coordinator::turn_work_bound() const {
     // HostTarget's worker geometry stays host-only. Native implementations
     // supply their own resolved allocation/capacity bound below.
     const auto identity=backend_.identity();
+    if(!backend_.exact_prompt_state(identity)) return {};
     const auto* kind=identity.find("backend");
     if(kind && kind->as_string()!="host-reference") {
         const auto n=backend_.native_turn_work_bound();return n && *n ? n : std::nullopt;
@@ -716,7 +728,8 @@ bool Coordinator::advance_with_depth(std::span<const LaneAdvance> lanes, spec::R
     return progressed;
 }
 
-bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subset, const spec::RoundDepth::Choice* depth) {
+bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subset, const spec::RoundDepth::Choice* depth,
+                                  Rollback owner, std::size_t mixed_pass) {
     std::vector<std::function<bool()>> probes(slots_.size());
     std::vector<bool> seen(slots_.size());
     for(const auto& lane:lanes) {
@@ -744,18 +757,37 @@ bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subse
         auto& policy = draft_depths_.try_emplace(key, cap, 0U).first->second;
         return advance_with_depth(lanes, policy, policy.choose(true, multi_.config().min_gain));
     }
-    if (!depth && multi_.config().shared_rows && lanes.size() >= kDecodePassRows &&
+    // At a wider mixed decode, balance physical passes within the planner's
+    // width and leave at least one potential draft row per anchor. Keep the
+    // normal pass geometry for prefill, plain decode and unmixed traffic.
+    const auto mixed_width = std::min<std::size_t>(multi_.config().max_streams, kDecodePassRows / 2U);
+    bool split_mixed = false;
+    if (!depth && multi_.config().enabled && mixed_width >= 2U && lanes.size() > mixed_width) {
+        bool forced = false, automatic = false;
+        for (const auto& lane : lanes) {
+            const auto& s = *slots_[lane.slot];
+            if (s.out.status != Status::running || s.input_mode || s.prompt_processed+1 < s.request.prompt.size()) {
+                forced = false;
+                break;
+            }
+            forced |= s.request.dflash == DraftMode::on;
+            automatic |= stream_candidate(s).limit != 0U;
+        }
+        split_mixed = forced && automatic;
+    }
+    if (!depth && (split_mixed || (multi_.config().shared_rows && lanes.size() >= kDecodePassRows)) &&
         std::ranges::none_of(lanes, [&](const auto& lane) { return slots_[lane.slot]->input_mode; })) {
         // Balance bounded passes so every live stream keeps an anchor and a
         // drafting pass has spare rows even at a multiple of the native width.
-        const std::size_t width = kDecodePassRows - (multi_.config().enabled ? 1U : 0U);
+        const auto width = split_mixed ? mixed_width : kDecodePassRows - (multi_.config().enabled ? 1U : 0U);
         const std::size_t passes = (lanes.size() + width - 1U) / width;
         if (passes > 1U) {
             std::size_t begin = 0;
             bool progressed = false;
             for (std::size_t pass = 0; pass < passes; ++pass) {
                 const auto count = lanes.size() / passes + (pass < lanes.size() % passes ? 1U : 0U);
-                progressed = advance_bounded(lanes.subspan(begin, count), true, nullptr) || progressed;
+                progressed = advance_bounded(lanes.subspan(begin, count), true, nullptr,
+                                             owner, split_mixed ? pass + 1U : 0U) || progressed;
                 begin += count;
             }
             for (const auto& lane : lanes)
@@ -764,13 +796,13 @@ bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subse
         }
     }
     // Complete copies are rollback protection, never shared-prefix capability.
-    // Reserve/copy every attempted continuation lane before cancellation or writes.
+    // The session owns a complete checkpoint taken before staging. Standalone
+    // callers still need the local copy before any cancellation or writes.
     std::vector<std::unique_ptr<Slot>> rollback;
     const bool continuation = std::any_of(lanes.begin(),lanes.end(),[&](const auto& lane){return slots_[lane.slot]->input_mode;});
-    if (continuation)
-        rollback.resize(slots_.size());
+    if (continuation && owner == Rollback::local) rollback.resize(slots_.size());
     for (const auto& lane:lanes) if (slots_[lane.slot]->input_mode) {
-        rollback[lane.slot]=slots_[lane.slot]->clone();
+        if (owner == Rollback::local) rollback[lane.slot]=slots_[lane.slot]->clone();
         slots_[lane.slot]->out.error.clear();
     }
     const auto observe=[&](std::size_t i) {
@@ -796,19 +828,48 @@ bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subse
     if (!live) return false;
     const auto start = Clock::now();
     ++steps_;
-    // Multi-stream: a whole-batch plan when >1 stream is live, every live stream decodes and none is forced on. Mixed
-    // prefill/forced steps stay plain for auto (as before) and are not batch evidence.
+    // Keep an anchor per live stream. Forced drafts have a fixed reservation so
+    // a forced lane earlier in slot order cannot consume a queued auto offer.
     bool batch = false;
     BatchPlan plan;
-    if ((live > 1 || depth) && multi_.config().enabled &&
+    std::array<std::uint32_t,kDecodePassRows> forced{};
+    std::uint32_t forced_rows = 0;
+    if ((live > 1 || depth) && live <= kDecodePassRows && multi_.config().enabled &&
         std::none_of(lanes.begin(),lanes.end(),[&](const auto& l){return slots_[l.slot]->input_mode;})) {
         batch = true;
         std::vector<StreamCandidate> candidates;
+        std::size_t automatic = 0;
+        std::size_t forced_lanes = 0;
+        bool mixed = false;
         for (std::size_t i=0;i<slots_.size();++i) {
             const auto& s = *slots_[i];
             if (s.out.status != Status::running || !seen[i]) continue;
-            if (s.prompt_processed+1 < s.request.prompt.size() || s.request.dflash == DraftMode::on) { batch = false; break; }
-            candidates.push_back(stream_candidate(s));
+            if (s.prompt_processed+1 < s.request.prompt.size()) { batch = false; break; }
+            const auto candidate = stream_candidate(s);
+            if (s.request.dflash == DraftMode::on) {
+                mixed = true;
+                if (s.draft && candidate.position+7 < backend_.config().max_positions)
+                    forced[candidates.size()] = dflash::admit_window(s.request.draft_k,candidate.position,
+                        s.request.max_tokens-s.out.ids.size(),s.dflash_enabled,false);
+                if (forced[candidates.size()]) ++forced_lanes;
+            } else if (candidate.limit) ++automatic;
+            candidates.push_back(candidate);
+        }
+        if (batch && mixed) {
+            const auto spare = kDecodePassRows - live;
+            // Leave room for one probe per eligible neighbour where possible.
+            // Pure forced batches and widths outside the policy keep their normal allocation.
+            batch = automatic && spare > 1 && live <= multi_.config().max_streams;
+            if (batch) {
+                auto room = spare - std::min(automatic, spare-1);
+                for (auto& k : forced) {
+                    if (!k) continue;
+                    const auto reserved = std::min(room, --forced_lanes);
+                    k = std::min(k,static_cast<std::uint32_t>(room - reserved));
+                    room -= k;
+                    forced_rows += k;
+                }
+            }
         }
         if (batch && depth) {
             plan.probe = depth->probe;
@@ -819,7 +880,7 @@ bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subse
                 plan.extra += plan.k[i];
             }
         } else if (batch) {
-            plan = multi_.choose(candidates);
+            plan = multi_.choose(candidates,forced_rows,mixed_pass);
         }
     }
     try {
@@ -853,6 +914,7 @@ bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subse
                 std::uint64_t position;
                 std::size_t rows;
                 HiddenDemand hidden;
+                bool checkpoint;
             };
             std::vector<std::vector<Chunk>> calls;
             std::size_t cursor = prefill_cursor_, decoding = 0;
@@ -890,9 +952,13 @@ bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subse
                 }
                 auto tx = s.state->begin();
                 require(tx->frontier() == position, "prefill transaction frontier");
+                const bool checkpoint = s.request.retain_prompt_prefix && !prompt_prefill_hook.begin &&
+                    demand(s) == HiddenDemand::last_committed && s.draft->can_seed_prompt() &&
+                    !backend_.prefill_matches_decode() && s.out.prefill_frontier == position &&
+                    session::prompt_windows::last_aligned_checkpoint(position+n, s.request.prompt.size(), chunk);
                 const auto hidden = prefill_liveness::prompt_chunk_hidden_demand(
-                    demand(s),s.request.prompt.size()-s.prompt_processed-n,defer_hidden);
-                calls.back().push_back({i,std::move(tx),position,n,hidden});
+                    demand(s),s.request.prompt.size()-s.prompt_processed-n,defer_hidden && !checkpoint);
+                calls.back().push_back({i,std::move(tx),position,n,hidden,checkpoint});
                 cursor = i+1;
             }
             for (auto& call : calls) {
@@ -905,25 +971,25 @@ bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subse
                 });
                 if(call.empty()) continue;
                 // A shared call narrows its layers only when no member reads its last row: grouped members defer
-                // the final last-committed hidden to the anchor's decode row (prefill_row_liveness.hpp). Such a lane
-                // has no prompt-frontier hidden, so snapshot() declines its prefix candidate (needs_hidden).
+                // the final last-committed hidden to the anchor's decode row (prefill_row_liveness.hpp).
+                // A prefix checkpoint also reads its final hidden, even if a scalar tail follows.
                 // Opt-in until a device receipt measures it: STRIX_G4_PREFILL_DEFER_GROUPED_HIDDEN=1. Unset or 0,
                 // grouped members keep the full stack (the incumbent schedule).
                 static const bool defer_grouped = strix::env_flag_default_off("STRIX_G4_PREFILL_DEFER_GROUPED_HIDDEN");
                 if (defer_grouped && call.size() > 1)
                     for (auto& c : call)
-                        c.hidden = prefill_liveness::grouped_prompt_chunk_hidden_demand(c.hidden,1,defer_hidden,call.size());
+                        if (!c.checkpoint) c.hidden = prefill_liveness::grouped_prompt_chunk_hidden_demand(c.hidden,1,defer_hidden,call.size());
                 const auto begin = Clock::now();
                 std::vector<PrefillRows> results;
                 // One pass serves every segment: the merged demand (all_rows > last_committed > none). A backend whose
                 // plan keeps only the pass's last row keeps every row for a multi-segment last_committed pass itself.
                 HiddenDemand any_hidden = HiddenDemand::none;
-                bool any_taps = false;
+                auto any_taps = spec::TapRequest::none;
                 std::size_t group_rows = 0U;
                 for (const auto& c : call) {
                     group_rows += c.rows;
                     const auto& s = *slots_[c.slot];
-                    any_hidden = merge(any_hidden,c.hidden); any_taps |= s.draft && s.draft->wants_taps();
+                    any_hidden = merge(any_hidden,c.hidden); any_taps = merge(any_taps, prompt_taps(s.draft.get()));
                 }
                 const auto call_start = Clock::now();
                 if (call.size() > 1) {
@@ -943,7 +1009,7 @@ bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subse
                     if (prompt_prefill_hook.begin && call.front().position == 0 && s.prompt_processed == 0)
                         (void)prompt_prefill_hook.begin(s.request.prompt);
                     results.push_back(backend_.prefill_rows(*call.front().tx,{s.request.prompt.data()+s.prompt_processed,call.front().rows},
-                        call.front().hidden,s.draft && s.draft->wants_taps()));
+                        call.front().hidden,any_taps));
                     if (prompt_prefill_hook.chunk) prompt_prefill_hook.chunk();
                 }
                 const auto call_ms = elapsed(call_start);
@@ -955,58 +1021,34 @@ bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subse
                 const auto position = c.position;
                 const auto n = c.rows;
                 const auto wanted = c.hidden;
-                const bool hidden = wanted != HiddenDemand::none, taps = s.draft && s.draft->wants_taps();
+                const bool hidden = wanted != HiddenDemand::none;
                 const bool deferred = defer_hidden && !hidden && demand(s) == HiddenDemand::last_committed;
                 const auto& rows = results[k];
                 const auto width = std::size_t(backend_.config().hidden);
-                const auto tap_rows = rows.tap_rows();
-                // last_committed: the backend returns the last row alone, or every row (a pass it did not narrow).
-                const auto returned = rows.hidden_rows();
-                const auto hidden_rows = wanted == HiddenDemand::last_committed && returned.size() == n*width ? returned.last(width) : returned;
-                // Taps nobody consumes may be omitted. Returned taps are scanned
-                // here unless the backend checked them on the device before its failure fence.
-                require(rows.tap_width == 5*width && (tap_rows.size() == n*rows.tap_width || (!taps && tap_rows.empty())) &&
-                    (!hidden || hidden_rows.size() == (wanted == HiddenDemand::last_committed ? width : n*width)),
-                    "invalid backend prefill layout");
-                if (!(rows.levers & prefill::lever_device_finite))
-                    for (const auto x : tap_rows) require(std::isfinite(x), "nonfinite backend taps");
+                const auto prompt = rows.prompt_rows(n, width, wanted, prompt_taps(s.draft.get()),
+                                                     (rows.levers & prefill::lever_device_finite) != 0U);
                 for (const auto& lever : prefill::lever_names) if (rows.levers & lever.bit) ++s.out.prefill_levers[lever.name];
                 if (deferred) ++s.out.prefill_levers["defer_draft_hidden"];
-                if (rows.levers & prefill::lever_pinned_taps) s.out.prefill_taps = tap_rows.empty() ? "skipped (no consumer)" : "pinned-async";
+                if (rows.device_taps) s.out.prefill_taps = "device-resident";
+                else if (rows.levers & prefill::lever_pinned_taps) s.out.prefill_taps = prompt.taps.empty() ? "skipped (no consumer)" : "pinned-async";
                 if (call.size() > 1) { ++s.out.prefill_batched_calls; s.out.prefill_batch_streams = std::max<std::uint64_t>(s.out.prefill_batch_streams,call.size()); }
-                std::size_t staged = 0;
-                const auto stage = [&] {
-                    const auto first = staged, count = std::min<std::size_t>(8,n-first);
-                    std::vector<std::uint64_t> positions;
-                    std::vector<std::uint32_t> next;
-                    for (std::size_t r = first; r < first+count; ++r) {
-                        positions.push_back(position+r);
-                        next.push_back(s.request.prompt[s.prompt_processed+r+1]);
-                    }
-                    // last_committed: only the group holding the last row carries hidden (that row alone).
-                    const auto group_hidden = !hidden ? std::span<const float>{} :
-                        wanted == HiddenDemand::all_rows ? hidden_rows.subspan(first*width,count*width) :
-                        first+count == n ? hidden_rows : std::span<const float>{};
-                    s.draft->stage_rows(tap_rows.empty() ? std::span<const float>{} : tap_rows.subspan(first*rows.tap_width,count*rows.tap_width),
-                        group_hidden,next,positions);
-                    staged += count;
+                const auto commit = [&] {
+                    const auto commit_start = Clock::now();
+                    tx->commit(n);
+                    tx.reset();
+                    s.out.commit_ms += elapsed(commit_start);
                 };
-                double context_ms = 0;
-                if (s.draft) { const auto t = Clock::now(); stage(); context_ms += elapsed(t); }
-                const auto commit_start = Clock::now();
-                tx->commit(n);
-                tx.reset();
-                s.out.commit_ms += elapsed(commit_start);
                 if (s.draft) {
                     const auto t = Clock::now();
-                    s.draft->publish();
-                    while (staged < n) { stage(); s.draft->publish(); }
-                    if (hidden) s.last_hidden.assign(hidden_rows.end()-std::ptrdiff_t(width),hidden_rows.end());
-                    // A cached frontier must carry the hidden row of its own last position.
+                    const auto old_commit = s.out.commit_ms;
+                    const auto next = std::span(s.request.prompt).subspan(s.prompt_processed + 1U, n);
+                    prompt.append<dflash::block>(position, next,
+                        [&](const spec::PromptGroup& prompt_group) { s.draft->stage_prompt(prompt_group); }, commit,
+                        [&] { s.draft->publish(); }, [&] { s.draft->discard(); });
+                    if (hidden) s.last_hidden.assign(prompt.hidden.end()-std::ptrdiff_t(width),prompt.hidden.end());
                     else if (deferred) s.last_hidden.clear();
-                    context_ms += elapsed(t);
-                }
-                s.out.context_ms += context_ms;
+                    s.out.context_ms += elapsed(t) - (s.out.commit_ms - old_commit);
+                } else commit();
                 ++s.out.target_calls; s.out.target_rows += n;
                 if (s.out.prefill_frontier == position) s.out.prefill_frontier = s.state->frontier();
                 s.out.frontier = s.state->frontier();
@@ -1033,6 +1075,7 @@ bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subse
             if(seen[i] && s.out.status==Status::running && !prefilled[i]) ++rowed;
         }
         if(!rowed) return true;
+        if (rowed != live) batch = false; // a cancellation changed the slot-to-plan mapping
         const auto anchor_of = [](const Slot& s) {
             return s.out.ids.empty() ? s.request.prompt.back() : s.out.ids.back();
         };
@@ -1082,7 +1125,7 @@ bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subse
                     if (depth && batch) {
                         k = std::min(plan.k[index], limit);
                         w.decision = {k, plan.probe, k ? s.policy.expected_tokens(position, k) : 1, plan.cost_ms, plan.gain};
-                    } else if (s.request.dflash == DraftMode::on) k = limit;
+                    } else if (s.request.dflash == DraftMode::on) k = batch ? std::min(limit,forced[index]) : limit;
                     // Drafter-confidence-gated C1 window: k is only the cap; the session picks the window below.
                     else if (live == 1 && s.confidence.enabled() && s.request.dflash == DraftMode::automatic &&
                              s.draft->confidence_capable()) { w.confident = true; k = std::min(limit,s.confidence.max_k); }
@@ -1312,12 +1355,14 @@ bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subse
         }
         // Multi-stream: complete all-decode C>1 steps are whole-batch evidence; drafted streams add acceptance/draft cost.
         if (batch && work.size() == live) {
-            std::uint32_t extra = 0;
+            std::uint32_t extra = 0, actual_forced = 0;
             for (const auto& w : work) {
+                if (slots_[w.slot]->request.dflash == DraftMode::on) { actual_forced += w.k; continue; }
                 extra += w.k;
                 if (w.k) slots_[w.slot]->policy.observe_multi(plans[w.start].position,w.k,w.draft_ms,w.delta);
             }
-            if (!depth) multi_.observe(live,extra,ms,plan.probe);
+            if (!depth && actual_forced == forced_rows)
+                multi_.observe(live,extra,ms,plan.probe,forced_rows,mixed_pass);
         }
         for (const auto& w : work) {
             auto& s = *slots_[w.slot];
@@ -1331,8 +1376,9 @@ bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subse
         for (std::size_t i=0;i<slots_.size();++i) {
             if (!seen[i]) continue;
             auto& s=slots_[i];
-            if (!rollback.empty() && rollback[i]) {
-                s=std::move(rollback[i]); s->out.error=error;
+            if (s->input_mode) {
+                if (owner == Rollback::local) s=std::move(rollback[i]);
+                s->out.error=error;
                 continue;
             }
             if (s->draft) s->draft->discard();

@@ -145,6 +145,30 @@ inline constexpr weight_pack::Decl qwen4_g5_pack{
     "UD+5 with routed gate/up Q5_K in every block; HIP generic families (TURBO: gate v2 52/52)", qwen4_g5_rules};
 // The Qwen4 TURBO pack: models/qwen4-35b-a3b.toml [presets.turbo.hip] model_pack names it.
 inline constexpr std::string_view qwen4_turbo_pack_id = qwen4_g5_pack_id;
+// UD+5 and G5 with the PLE n-gram table re-stored Q8_0 (tools/qwen4/convert.py --repack-ple --ple-type q8_0
+// --ple-source BF16.gguf, or a recipe with "ple_table": "Q8_0"). Every other tensor is the Q5_1-table pack's, so the
+// kernels, the arithmetic and the TURBO class of the routed experts are unchanged; the table is read by the same
+// gathers (strix/ple_table.hpp). Declared so such a file keeps its TURBO-class label instead of running unlabelled.
+// Their own ids: the gate evidence of UD+5 / G5 was taken with the Q5_1 table and does not transfer (gate v2 not run).
+// Explicit-only and disjoint from every earlier rule set (a Q8_0 table matched no Qwen4 pack with routed K-quants).
+inline constexpr std::array<weight_pack::Rule, 9> qwen4_g5_q8ple_rules{{
+    qwen4_g5_rules[0], qwen4_g5_rules[1], qwen4_g5_rules[2], {"PLE table", "per_layer_token_embd", udplus_q8},
+    qwen4_g5_rules[4], qwen4_g5_rules[5], qwen4_g5_rules[6], qwen4_g5_rules[7], qwen4_g5_rules[8]}};
+inline constexpr std::string_view qwen4_g5_q8ple_pack_id = "qwen4-udplus-g5-q8ple-v1";
+inline constexpr weight_pack::Decl qwen4_g5_q8ple_pack{
+    qwen4_g5_q8ple_pack_id, "turbo:qwen4-udplus-native-v1",
+    "G5 with a Q8_0 PLE table; HIP generic families (TURBO class; gate v2 not run on this table)",
+    qwen4_g5_q8ple_rules};
+inline constexpr std::array<weight_pack::Rule, 9> qwen4_udplus_q8ple_rules{{
+    qwen4_udplus_rules[0], qwen4_udplus_rules[1], qwen4_udplus_rules[2],
+    {"PLE table", "per_layer_token_embd", udplus_q8},
+    qwen4_udplus_rules[4], qwen4_udplus_rules[5], qwen4_udplus_rules[6], qwen4_udplus_rules[7],
+    qwen4_udplus_rules[8]}};
+inline constexpr std::string_view qwen4_udplus_q8ple_pack_id = "qwen4-udplus-q8ple-v1";
+inline constexpr weight_pack::Decl qwen4_udplus_q8ple_pack{
+    qwen4_udplus_q8ple_pack_id, "turbo:qwen4-udplus-native-v1",
+    "UD+5 with a Q8_0 PLE table; HIP generic families (TURBO class; gate v2 not run on this table)",
+    qwen4_udplus_q8ple_rules};
 
 // Explicit target file emitted by tools/qwen4/convert.py --pack mixpack. Its on-disk tag selects these
 // rules before legacy detection, and the MTP sidecar uses the existing Q8_0 contract.
@@ -191,7 +215,8 @@ inline constexpr weight_pack::Decl qwen4_q8hc_pack{
     "Q8_0 matrices and PLE with BF16 hyper-connection matrices (FAST gate pending)", qwen4_q8hc_rules};
 
 inline constexpr std::array<std::uint32_t, 1> h32_experts{moe_core::h32::gguf_type};
-inline constexpr std::array<std::uint32_t, 3> h32_ple{t::bf16, t::iq4_nl, t::q5_1};
+// Every table type the PLE gathers read (strix/ple_table.hpp): the H32 basis concerns the routed experts only.
+inline constexpr std::array<std::uint32_t, 4> h32_ple{t::bf16, t::iq4_nl, t::q5_1, t::q8_0};
 inline constexpr std::array<weight_pack::Rule, 7> qwen4_h32_rules{{
     {"routed gate/up", "_gate_exps", h32_experts}, {"routed gate/up", "_up_exps", h32_experts},
     {"routed down", "_down_exps", h32_experts}, {"PLE table", "per_layer_token_embd", h32_ple},
@@ -201,8 +226,10 @@ inline constexpr std::string_view qwen4_h32_pack_id = "qwen4-h32-iq4-nl-v1";
 inline constexpr weight_pack::Decl qwen4_h32_pack{
     qwen4_h32_pack_id, "turbo:h32-iq4-nl-v1",
     "K32 signed Hadamard basis with IQ4_NL routed experts (unqualified TURBO)", qwen4_h32_rules};
-inline constexpr std::array<weight_pack::Decl, 5> qwen4_explicit{
-    {qwen4_ud_pack, qwen4_g5_pack, qwen4_udplus_pack, qwen4_q8hc_pack, qwen4_h32_pack}};
+// Order: each G5 declaration before the UD+5 one of the same table type (G5 is the narrower gate/up rule).
+inline constexpr std::array<weight_pack::Decl, 7> qwen4_explicit{
+    {qwen4_ud_pack, qwen4_g5_pack, qwen4_udplus_pack, qwen4_g5_q8ple_pack, qwen4_udplus_q8ple_pack, qwen4_q8hc_pack,
+     qwen4_h32_pack}};
 inline bool has_h32_experts(const gguf::FileInfo& info) {
     for (const auto& t : info.tensors)
         if (t.ggml_type == moe_core::h32::gguf_type) return true;

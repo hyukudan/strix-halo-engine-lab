@@ -77,8 +77,23 @@ struct BatchSpeculator::Slots {
     std::uint32_t count = 0;
     std::unique_ptr<ds::DeviceTapStaging> taps;
     std::vector<std::vector<std::uint32_t>> context;   // committed tokens not yet in the slot's draft vocabulary
-    // The cooperative callback completes both transfers before the next exchange.
+    // The cooperative callback waits for its D2H before the host exchange; its H2D (from coop_in) is fenced by
+    // coop_event, which the next exchange (or the destructor) waits for before coop_in is rewritten or freed.
     std::vector<std::byte> coop_out, coop_in;
+    hipEvent_t coop_event = nullptr;
+    bool coop_pending = false;
+    void settle_coop() {
+        if (!coop_pending) return;
+        check(hipEventSynchronize(coop_event), "coop candidate fence");
+        coop_pending = false;
+    }
+    Slots() = default;
+    Slots(const Slots&) = delete;
+    Slots& operator=(const Slots&) = delete;
+    ~Slots() {
+        if (coop_pending) (void)hipEventSynchronize(coop_event);
+        if (coop_event) (void)hipEventDestroy(coop_event);
+    }
 };
 
 BatchSpeculator::BatchSpeculator(BatchForward& target, ds::DeviceDrafter* drafter, std::uint32_t slots, BatchSpecOptions options)
@@ -96,6 +111,7 @@ BatchSpeculator::BatchSpeculator(BatchForward& target, ds::DeviceDrafter* drafte
     if (const char* v = ::strix::levers::raw("STRIX_DS41_DSPARK_CALIB"); v != nullptr) calib_ = std::strcmp(v, "0") != 0;
     if (options_.rank == 0U) std::fprintf(stderr, "dspark: cost calibration %s\n", calib_ ? "on" : "off (old estimator)");
     if (const char* v = ::strix::levers::raw("STRIX_DS41_DSPARK_COSTLOG"); v != nullptr && std::strcmp(v, "1") == 0) cost_log_ = true;
+    controller_.set_expert_window(options_.expert_window);
     if (calib_) controller_.seed_serving_prior();
     prompts_.resize(slots);
     positions_.assign(slots, 0U);
@@ -138,7 +154,13 @@ BatchSpeculator::BatchSpeculator(BatchForward& target, ds::DeviceDrafter* drafte
     }
 }
 
-BatchSpeculator::~BatchSpeculator() = default;
+BatchSpeculator::~BatchSpeculator() {
+    const auto& g = draft_routes_.graphs[static_cast<std::size_t>(exec::GraphRoute::draft)];
+    if (g.launches)
+        std::fprintf(stderr, "ds41 native draft rank=%u captures=%llu launches=%llu replays=%llu\n", options_.rank,
+                     static_cast<unsigned long long>(g.captures), static_cast<unsigned long long>(g.launches),
+                     static_cast<unsigned long long>(g.replays));
+}
 
 std::uint64_t BatchSpeculator::staging_bytes(std::uint32_t slots) noexcept {
     return ds::DeviceTapStaging::bytes(slots);
@@ -339,6 +361,7 @@ void BatchSpeculator::follow_stage(std::span<const BatchRow> last_rows, std::spa
 
 bool BatchSpeculator::follow_packet(std::span<const std::byte> packet, std::span<const BatchRow> last_rows, std::span<const std::uint32_t> last_tokens,
                                     std::uint64_t step, std::vector<std::pair<std::uint32_t, std::uint32_t>>* applied) {
+    const exec::RouteCounterScope count_routes(exec::route_counters_enabled() ? &draft_routes_ : nullptr);
     if (options_.world != 2U || options_.rank != 1U) throw std::logic_error("deepseek41 batch dspark: follow_packet is rank 1's");
     DraftRound round;
     if (packet.size() < sizeof round) throw std::invalid_argument("deepseek41 batch dspark: short draft round");
@@ -381,8 +404,10 @@ ds::Draft BatchSpeculator::coop_draft(std::uint32_t slot, std::uint32_t token) {
     // (STRIX_DS41_DSPARK_MARKOV=cand, once per draft) in exchanges of at most 64 KiB (the control channel's limit)
     drafter_->set_rank(options_.rank, 2U, [this](void* stream, const void* local, void* remote, std::size_t bytes) {
         constexpr std::size_t chunk = std::size_t{64} << 10U;
-        auto& o = slots_->coop_out;
-        auto& i = slots_->coop_in;
+        auto& S = *slots_;
+        auto& o = S.coop_out;
+        auto& i = S.coop_in;
+        S.settle_coop();  // the previous exchange's H2D has read i
         o.assign(std::max(bytes, round_bytes), std::byte{});
         i.assign(o.size(), std::byte{});
         check(hipMemcpyAsync(o.data(), local, bytes, hipMemcpyDeviceToHost, static_cast<hipStream_t>(stream)), "coop candidate");
@@ -391,8 +416,17 @@ ds::Draft BatchSpeculator::coop_draft(std::uint32_t slot, std::uint32_t token) {
             const std::size_t n = std::min(chunk, o.size() - off);
             options_.exchange(std::span<const std::byte>(o).subspan(off, n), std::span<std::byte>(i).subspan(off, n));
         }
+        // No host wait: the kernels that read `remote` are later on the same stream, and coop_event keeps i alive and
+        // unchanged until the copy has read it (same bytes, same order: the draft is unchanged).
+        // The fence exists before the copy is submitted; a failed record drains the stream before reporting, so no
+        // error path leaves a submitted copy reading i unfenced.
+        if (!S.coop_event) check(hipEventCreateWithFlags(&S.coop_event, hipEventDisableTiming), "coop candidate fence");
         check(hipMemcpyAsync(remote, i.data(), bytes, hipMemcpyHostToDevice, static_cast<hipStream_t>(stream)), "coop candidate");
-        check(hipStreamSynchronize(static_cast<hipStream_t>(stream)), "coop candidate");  // i is on this frame
+        if (const auto status = hipEventRecord(S.coop_event, static_cast<hipStream_t>(stream)); status != hipSuccess) {
+            (void)hipStreamSynchronize(static_cast<hipStream_t>(stream));
+            check(status, "coop candidate fence");
+        }
+        S.coop_pending = true;
     });
     struct OneRank {  // the drafter scans the whole head again however the draft ends
         ds41::dspark::DeviceDrafter& d;
@@ -473,6 +507,7 @@ void BatchSpeculator::resume(const std::shared_ptr<ParkedPlan>& p) {
 }
 
 const PlannedStep& BatchSpeculator::plan(std::span<BatchSequence* const> seqs, std::span<const std::uint32_t> remaining) {
+    const exec::RouteCounterScope count_routes(exec::route_counters_enabled() ? &draft_routes_ : nullptr);
     const auto t0 = clock_type::now();
     planned_gap_ = last_finish_ok_ ? std::chrono::duration<double>(t0 - last_finish_end_).count() : -1.0;  // calib: loop time since the last decode step
     last_finish_ok_ = false;
@@ -719,7 +754,33 @@ const PlannedStep& BatchSpeculator::plan(std::span<BatchSequence* const> seqs, s
         }
         (void)swap_packets<DraftReply>(options_.exchange, round);
     }
-    for (std::uint32_t k = 0; k < nd; ++k) {
+    // Native single-rank rounds have neither remote nor cooperative lanes.
+    // Preserve the controller's sparse selection and scatter replies in request order.
+    static const bool batch_native = [] {
+        const auto* value = ::strix::levers::raw("STRIX_DS41_DSPARK_BATCH_1PASS");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    if (options_.world == 1U && batch_native && std::count(drafting.begin(), drafting.end(), true) > 1) {
+        const auto td = clock_type::now();
+        std::vector<ds::DeviceDrafter::DraftRequest> requests;
+        for (std::uint32_t k = 0; k < nd; ++k) {
+            if (!drafting[k]) continue;
+            in_step_[slots[k]] = false;
+            flush(slots[k]);
+            requests.push_back({slots[k], seqs[dec[k]]->generated.back(), ds::block_size});
+        }
+        const auto replies = drafter_->draft_batch(requests);
+        const double elapsed = since(td);
+        stats_.draft_seconds += elapsed;
+        if (chunks.empty() && (!calib_ || seen_draft_))
+            accumulate(draft_mean_, draft_n_, elapsed / static_cast<double>(requests.size()));
+        seen_draft_ = true;
+        for (std::uint32_t k = 0; k < nd; ++k) {
+            if (!drafting[k]) continue;
+            drafts_[dec[k]] = drafts[k] = replies[ndraft++];
+            drafted_[dec[k]] = true;
+        }
+    } else for (std::uint32_t k = 0; k < nd; ++k) {
         if (!drafting[k]) continue;
         if (k != coop_k) in_step_[slots[k]] = false;  // drafted (flushed) on one rank only
         if (options_.world == 2U && k != coop_k && owner(slots[k]) == 1U) {

@@ -10,7 +10,7 @@ namespace strix::qwen35 {
 
 HipRowsOut HipEngine::Impl::prefill(const std::uint32_t* tokens, unsigned n, LogitRows want,
                    std::span<const std::uint32_t> taps) {
-    if (!opt.prefill_liveness || tp.on || lp.on || stage_begin != 0U || stage_end != cfg.layers)
+    if (!opt.prefill_liveness || tp.on || stage_begin != 0U || stage_end != cfg.layers)
         return run(tokens, n, want, false);
     const bool final_kv = gdn_index[cfg.layers - 1U] == ~0U;
     const auto plan = plan_prefill_window(cfg.layers, final_kv, want, mtp.ok, taps);
@@ -21,6 +21,7 @@ HipRowsOut HipEngine::Impl::prefill(const std::uint32_t* tokens, unsigned n, Log
 // linear K/V take the session's place for the call (pointers only, the session's own kernels), then go back. Only
 // the last row is scored (its logits and pick).
 void HipEngine::Impl::prefill_slot(const SlotGroup& group, std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top) {
+    core::require_single_pass_state(lp.on, "prefill_slot");
     auto& slot = slots[group.slot];
     const std::size_t kv_stride = std::size_t(opt.max_positions) * KW;
     struct Saved {

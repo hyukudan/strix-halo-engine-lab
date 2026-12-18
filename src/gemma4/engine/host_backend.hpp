@@ -10,8 +10,9 @@ public:
     HostBackend(const ModelManifest& manifest, RopeTables tables, std::uint32_t workers = 16,
                 std::unique_ptr<core::DenseReference> operators = {}, std::string_view name = "host-reference",
                 LinearRecipe projection = {}, bool packed_serve = false);
-    bool input_continuation_supported() const override { return name_ == "host-reference" && manifest_.identity == arithmetic_id; }
+    bool input_continuation_supported() const override;
     [[nodiscard]] bool uses_packed_serve() const override { return packed_serve_; }
+    [[nodiscard]] std::uint64_t prefix_payload_floor(std::uint32_t rows) const override;
     std::unique_ptr<StreamState> create_stream() override;
     ForwardResult forward_rows(std::span<const RowPlan> rows) override;
     [[nodiscard]] const ModelConfig& config() const override { return manifest_.config; }

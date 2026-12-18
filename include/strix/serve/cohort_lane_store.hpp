@@ -5,8 +5,8 @@
 // Storage is the session layer's: one session::KvStore of the cohort's lanes whose hooks reach the backend's
 // lane state (CohortBackend::capture_lane / restore_lane), and one session::PrefixCache (prefix entries, sealed
 // complete-turn entries, protected `keep` names) under the shared host budget (PrefixStateCache). Snapshots are
-// store-issued (sealed), immutable, and never installed into a lane except whole: a declined restore leaves the lane
-// fresh, a throwing one poisons only that lease until the lane retires.
+// store-issued (sealed) and immutable. Restoring a certified prefix is atomic.
+// A decline leaves the lane fresh. An exception poisons only the current lease.
 //
 // What is kept (the same rules as the session runtime's generic owner):
 // - prompt mode (policy.completed_turns false): a progress checkpoint when a lane's prompt rows are all read (before
@@ -20,6 +20,8 @@
 #include "strix/session/kv.hpp"
 #include "strix/session/prefix_cache.hpp"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -46,6 +48,52 @@ struct CohortRetention {
     enum class Resident { disabled, prompt, conversation };
     Resident resident = Resident::disabled;
     bool prefixes_with_turns = false;  // ordinary and named snapshots share the strict turn budget
+    // Opt in for fixed-size positional state. Ordinary checkpoints export aligned
+    // prefill prefixes. A named turn keeps the whole history, but only the
+    // backend-certified leading prefill rows may be restored.
+    std::uint64_t fixed_prefill_row_bytes = 0;
+};
+
+// A positional slot's last prefill. Decode/verify advance the live position
+// independently and can never extend this provenance. The engine supplies the
+// numerical regime of the original request, including on a suffix restart.
+class CohortPrefillPrefix {
+public:
+    void reset(std::uint64_t rows, std::uint32_t regime) {
+        ids_.clear();
+        written_ = rows;
+        regime_ = regime;
+    }
+    void capture(std::span<const std::uint32_t> committed, std::uint64_t alignment) {
+        const auto n = aligned(std::min<std::uint64_t>(written_, committed.size()), alignment);
+        const auto prefix = committed.first(static_cast<std::size_t>(n));
+        ids_.assign(prefix.begin(), prefix.end());
+    }
+    [[nodiscard]] std::uint64_t match(std::span<const std::uint32_t> prompt, std::uint64_t alignment,
+                                      std::uint32_t regime, bool needs_prompt_taps) const noexcept {
+        if (alignment == 0U || needs_prompt_taps || regime != regime_ || prompt.size() < 2U) return 0U;
+        const auto limit = std::min(ids_.size(), prompt.size() - 1U);
+        std::size_t n = 0;
+        while (n < limit && ids_[n] == prompt[n]) ++n;
+        return aligned(n, alignment);
+    }
+    [[nodiscard]] std::uint64_t written() const noexcept { return written_; }
+    [[nodiscard]] std::uint32_t regime() const noexcept { return regime_; }
+    [[nodiscard]] static constexpr std::uint64_t aligned(std::uint64_t rows, std::uint64_t alignment) noexcept {
+        return alignment ? rows - rows % alignment : 0U;
+    }
+
+private:
+    std::vector<std::uint32_t> ids_;
+    std::uint64_t written_ = 0;
+    std::uint32_t regime_ = 0;
+};
+
+// A named byte string saved with a turn and returned by its load (the command line's token history). The name is
+// 1..64 characters of [A-Za-z0-9_-].
+struct CohortTurnAttachment {
+    std::string name;
+    std::vector<std::byte> bytes;
 };
 
 struct CohortLaneStoreStats {
@@ -54,6 +102,7 @@ struct CohortLaneStoreStats {
     std::uint64_t checkpoints = 0, terminal_kept = 0, turn_admitted = 0, turn_refused = 0;
     std::uint64_t capture_failed = 0, restore_declined = 0, restore_failed = 0;
     std::uint64_t resident_hits = 0, resident_reply_hits = 0, resident_reply_rows = 0;
+    std::uint64_t leaf_hits = 0, leaves_kept = 0;
 };
 
 class CohortLaneStore final : public CohortLaneHome {
@@ -66,6 +115,10 @@ public:
     CohortLaneStore& operator=(const CohortLaneStore&) = delete;
 
     std::uint64_t admit(std::uint32_t lane, const CohortRequest& request) override;
+    std::uint64_t admit_with_leaf(std::uint32_t, const CohortRequest&, const session::PromptLeafKey&,
+                                  std::shared_ptr<const session::PromptLeaf>&) override;
+    void prompt_leaf(std::uint32_t, const CohortRequest&, std::span<const std::uint32_t>,
+                     std::shared_ptr<const session::PromptLeaf>) noexcept override;
     [[nodiscard]] std::uint64_t resident_prefix_rows(std::uint32_t lane, const CohortRequest& request) const noexcept override;
     [[nodiscard]] std::uint64_t restored_reply_rows(std::uint32_t lane) const noexcept override;
     void forget_resident(std::uint32_t lane) noexcept override;
@@ -80,20 +133,32 @@ public:
     // The retained complete turn a prompt of this named session would restore (null = none). Read only.
     [[nodiscard]] std::shared_ptr<const session::PrefixSnapshot> named(std::span<const std::uint32_t> prompt,
                                                                        const CohortTurn& turn) const;
-    // Disk tier (the session command line's save / load, one body for every engine): save_turn writes the newest kept
-    // turn of this conversation to `directory` (directory/turn: identity, turn metadata and token history as a
-    // strix-state-image with checksums; directory/lane: the backend's share(s), CohortBackend::save_lane_state).
-    // false = no such turn or the backend writes no lane files. load_turn reads them back, checks the identity and
-    // metadata against this home's and admits the turn as if it had just ended here (false = refused by the budget).
-    // A wrong identity / metadata, a corrupt or short file throws std::runtime_error and admits nothing.
-    bool save_turn(const CohortTurn& turn, const std::string& directory);
-    bool load_turn(const CohortTurn& turn, const std::string& directory);
+    // Disk tier (the session command line's save / load, one body for every engine). A saved turn is one generation:
+    //   directory/gen-<token>/turn          identity, turn metadata, the generation token and the token history
+    //   directory/gen-<token>/lane[.r<N>]   the backend's share(s), CohortBackend::save_lane_state
+    //   directory/gen-<token>/attachment.<name>
+    //   directory/manifest                  the generation token and the size and fnv-64 of every file this rank wrote
+    // save_turn writes a new generation beside the published one, then publishes the manifest atomically: that
+    // replacement is the only step that changes what load_turn sees, so a save that fails or is interrupted leaves
+    // the previous turn, its lane state and its attachments intact. Older generations are removed after the
+    // publication. false = no such turn or the backend writes no lane files.
+    // load_turn reads the manifest, checks the identity and metadata against this home's, checks every file of the
+    // named generation against its recorded size and digest, and admits the turn as if it had just ended here
+    // (false = refused by the budget). A wrong identity / metadata, a file of another generation, a corrupt or short
+    // file, or a directory saved without a manifest throws std::runtime_error and admits nothing. A pair's rank 1
+    // share lives on rank 1's disk under the same generation path; rank 0 publishes only after rank 1 wrote it.
+    bool save_turn(const CohortTurn& turn, const std::string& directory,
+                   std::span<const CohortTurnAttachment> attachments = {});
+    bool load_turn(const CohortTurn& turn, const std::string& directory,
+                   std::vector<CohortTurnAttachment>* attachments = nullptr);
     // Removes the protection of a kept name (the entry stays until evicted). False = no such name.
     bool unpin(const std::string& keep);
     [[nodiscard]] CohortLaneStoreStats stats() const noexcept;
     [[nodiscard]] const session::Identity& identity() const noexcept { return retention_.identity; }
 
 private:
+    std::uint64_t admit_impl(std::uint32_t, const CohortRequest&, const session::PromptLeafKey*,
+                             std::shared_ptr<const session::PromptLeaf>*);
     [[nodiscard]] bool prompt_mode() const noexcept;
     [[nodiscard]] bool turn_mode() const noexcept;
     [[nodiscard]] bool resident_mode(const CohortRequest&) const noexcept;
@@ -114,6 +179,7 @@ private:
         std::uint64_t restored_reply = 0;
     };
     std::vector<ResidentLane> resident_;
+    std::vector<unsigned char> leaf_retained_;
     std::uint64_t capture_rows_ = 0, restore_rows_ = 0;  // rows of the hook call in progress
     session::KvStore store_;
     session::PrefixCache cache_;

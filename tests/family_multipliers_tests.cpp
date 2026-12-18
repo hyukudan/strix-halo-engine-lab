@@ -312,8 +312,9 @@ void test_owner() {
         auto arms = arms_of();
         owner.begin(1U, 0U);
         owner.apply(arms, &block);
+        const auto* wrapped = owner.wrap(&block, true);
         check(!owner.active() && arms[0].chain == &sidecar && arms[1].chain == &block && arms[2].chain == nullptr &&
-                  owner.wrap(&block, true) == &block && log.str().empty() && declines() == before,
+                  wrapped == &block && log.str().empty() && declines() == before,
             "switches off: the arms are untouched and nothing is recorded");
         check(contains(owner.describe(), "burst=off") && contains(owner.describe(), "paged_lookup=off"), "off receipt");
         mul::DraftMultipliers idle;

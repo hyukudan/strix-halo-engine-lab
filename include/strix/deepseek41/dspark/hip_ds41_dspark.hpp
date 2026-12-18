@@ -61,10 +61,27 @@ struct DraftTimes {
     double head_ms = 0.0;
 };
 
+struct DeviceDrafterOptions {
+    bool allow_graphs = true;                          // permits STRIX_DS41_DSPARK_GRAPHS when enabled
+    const std::uint16_t* shared_token_embd = nullptr;  // borrowed FP16 [vocab][hidden] on device (skips upload)
+    std::uint32_t expert_first = 0U;                   // first routed expert owned by this rank
+    std::uint32_t expert_count = max_experts;              // routed experts owned by this rank (max_experts or max_experts/2)
+    // Two ranks (set_rank world 2): both ranks feed every context the same ids in the same order (set_vocabulary,
+    // add_vocabulary, draft anchors), as the EP2 cohort pair does. With an explicit STRIX_DS41_DSPARK_SHORTLIST=1 the
+    // split head then keeps the dynamic shortlist domain (ds41_dspark_shortlist.hpp split_admitted). A pair-level
+    // contract: both ranks pass the same value. set_rank(world 2) then exchanges both ranks' shortlist admission words
+    // once through `exchange` and throws on both ranks when they differ. Default false.
+    bool replicated_history = false;
+};
+
 class DeviceDrafter {
 public:
-    // Uploads every tensor the drafter reads (draft stages, the target's token embedding and output head).
+    using Options = DeviceDrafterOptions;
+    // Uploads every tensor the drafter reads (or borrows shared_token_embd / shards routed experts per options).
     explicit DeviceDrafter(const Weights& weights);
+    // A borrowed target embedding must outlive the drafter and its captured graphs.
+    DeviceDrafter(const Weights& weights, bool allow_graphs, const std::uint16_t* borrowed_token_embd = nullptr);
+    DeviceDrafter(const Weights& weights, Options options);
     ~DeviceDrafter();
     DeviceDrafter(const DeviceDrafter&) = delete;
     DeviceDrafter& operator=(const DeviceDrafter&) = delete;
@@ -78,11 +95,32 @@ public:
     // 37-39, reduced by enqueue_main_hidden); the caller's producer must be complete or ordered on
     // `stream` (nullptr: the drafter waits for the whole device).
     void append_hidden_device(const float* main_hidden, std::uint32_t rows, void* stream = nullptr);
+    // Group preparation of several contexts before one draft batch. begin_group orders the drafter's stream behind
+    // everything already enqueued on `producer` with a device event (no host wait; nullptr waits for the whole
+    // device). Until settle_group, append_hidden_group and add_vocabulary of any selected context are enqueued without
+    // a host wait: the host memory their uploads read is leased and released only after settle_group has waited for
+    // the stream once. reset, append_hidden_device, draft and draft_batch settle an open group first, so a lease
+    // never outlives the next use of the drafter.
+    void begin_group(void* producer);
+    void settle_group();
+    [[nodiscard]] bool group_open() const noexcept;
+    void append_hidden_group(const float* main_hidden, std::uint32_t rows);
     // One draft step from `token` at position next() (as dspark::draft).
     // Keep the full attention block, but score only as many leading tokens as
     // the verifier can buy. Full diagnostic results always score the whole block.
     [[nodiscard]] Draft draft(std::uint32_t token, bool keep_logits, DraftTimes* times = nullptr,
                               std::uint32_t depth = block_size);
+    // Chained windows (STRIX_DS41_DSPARK_CHAIN2, ds41_dspark.hpp ChainContext). set_chain_capture(true): every later
+    // single draft() at offset 0 keeps block 1's own kv entries of every stage (written there directly, no copy); a
+    // tail block 2 then builds each stage's scratch ring = its committed ring with those entries in the slots of
+    // positions next() .. next() + 4 (chain_scratch_bytes, allocated on first use; the committed rings are never
+    // written), so a window without a second block copies nothing. draft_next_block(token, context): block 2 from `token` at positions
+    // next() + 5 .. next() + 9; ring = the committed rings with a gap at next() .. next() + 4, tail = the scratch rings
+    // (needs the capture of the last draft at this next() and context). Nothing is appended; host-reference bits
+    // (draft_block). Off (the default) adds no work to draft().
+    static constexpr std::uint64_t chain_scratch_bytes = std::uint64_t{stages} * (window + block_size) * entry_bytes;
+    void set_chain_capture(bool on);
+    [[nodiscard]] Draft draft_next_block(std::uint32_t token, ChainContext context, DraftTimes* times = nullptr);
     struct DraftRequest {
         std::uint32_t sequence, token, depth;
     };
@@ -124,6 +162,34 @@ public:
     };
     [[nodiscard]] static MarkovConfig markov_config();
     [[nodiscard]] MarkovConfig markov() const noexcept;
+    // Admission of the candidate chain (strix/spec/dspark/markov_cand_gate.hpp), read at construction:
+    // STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE (default 1; 0 = this host form) decides it on the device with one rank (no host wait inside a draft, none
+    // per lane of a batched pass; the counts ride the reply in pinned host words and a refused chain is redone with the
+    // full chain after it); 0 or unset keeps the host form (the counts are downloaded mid-draft). Same drafts bit for bit.
+    // form / reason: the last chain call's resolution; device_chains: candidate chains admitted on the device; refused:
+    // those redone with the full chain.
+    struct MarkovGateStats {
+        std::uint64_t device_chains = 0, refused = 0;
+        const char* form = "host";
+        const char* reason = "off";
+    };
+    [[nodiscard]] MarkovGateStats markov_gate_stats() const noexcept;
+    // Shortlist head (strix/deepseek41/dspark/ds41_dspark_shortlist.hpp, read at construction):
+    // STRIX_DS41_DSPARK_SHORTLIST=1 turns a full-vocabulary set_vocabulary of a one-rank drafter (or a two-rank one with
+    // Options::replicated_history and the switch set to 1 explicitly on both ranks, agreed at set_rank: each rank scores
+    // half of the shortlist domain and both compare a digest of each draft's domain, depth and decision first) into the
+    // shared shortlist domain (strix/spec/dspark/shortlist_domain.hpp): static ids, the control range and gathered rows
+    // of the prompt's and the committed stream's other ids (add_vocabulary feeds it: before the first draft as prompt
+    // context, after it as committed ids), with the full head for the next draft after a miss. Default 0: the incumbent
+    // domain, nothing else changes. on / reason: the last install's admission; the counters are the shared head's.
+    struct ShortlistStats {
+        bool on = false;
+        const char* reason = "off";
+        std::uint32_t domain = 0;  // ids of a shortlist draft's head
+        std::uint64_t shortlist_drafts = 0, full_drafts = 0, fallback_anchor = 0, fallback_window = 0;
+        std::uint64_t committed = 0, shortlist_tokens = 0, shortlist_hits = 0, misses = 0, evictions = 0;
+    };
+    [[nodiscard]] ShortlistStats shortlist_stats() const noexcept;
     // Forgets every appended row (new sequence).
     void reset();
     [[nodiscard]] ContextSnapshot export_context() const;
@@ -148,11 +214,13 @@ public:
         std::uint64_t weights = 0, scratch = 0, contexts = 0;
         [[nodiscard]] std::uint64_t total() const noexcept { return weights + scratch + contexts; }
     };
-    [[nodiscard]] static Footprint footprint(const Weights& weights, std::uint32_t sequences);
+    [[nodiscard]] static Footprint footprint(const Weights& weights, std::uint32_t sequences, Options options = {});
 
 private:
+    // counts: pinned words of a device-admitted candidate chain (nullptr: host form); *gated_out: that form ran.
     [[nodiscard]] Draft draft_impl(std::uint32_t token, bool keep_logits, DraftTimes* times, std::uint32_t depth,
-                                   const std::uint32_t* batch_tokens, const float* batch_rope, void* batch_reply);
+                                   const std::uint32_t* batch_tokens, const float* batch_rope, void* batch_reply, std::uint32_t* counts,
+                                   bool* gated_out, std::uint64_t offset = 0, bool tail = false);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
@@ -175,6 +243,11 @@ public:
     void stage(std::uint32_t slot, std::array<const float*, 3> taps, std::uint32_t first, std::uint32_t count,
                void* stream);
     void flush(std::uint32_t slot);
+    // The staged rows of every listed slot reach its context inside the drafter's preparation group (opened here when
+    // none is open): one device-side dependency on the target stream for all of them and no host wait. The caller
+    // ends the group with DeviceDrafter::settle_group once the group's work is enqueued. The staged rows are not
+    // rewritten before that: stage() settles an open group first.
+    void flush_group(std::span<const std::uint32_t> slots);
 
 private:
     DeviceDrafter& drafter_;
@@ -196,6 +269,11 @@ public:
     }
     Draft draft(std::uint32_t token) override { return drafter_.draft(token, false); }
     void add_context(std::span<const std::uint32_t> ids) override { (void)drafter_.add_vocabulary(ids); }
+    bool enable_chain(ChainContext context) override {
+        drafter_.set_chain_capture(context == ChainContext::tail);
+        return true;
+    }
+    Draft draft_next_block(std::uint32_t token, ChainContext context) override { return drafter_.draft_next_block(token, context); }
 
 private:
     DeviceDrafter& drafter_;

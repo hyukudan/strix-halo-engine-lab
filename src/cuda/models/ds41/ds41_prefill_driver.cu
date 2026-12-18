@@ -8,6 +8,7 @@
 #include "strix/cuda/ds41_replay.hpp"
 #include "strix/cuda/ds41_router_v2.hpp"
 
+#include "ds41_engram_io.hpp"
 #include "ds41_expert_streamer.hpp"
 #include "strix/cuda/ds41_attention.hpp"
 #include "strix/cuda/ds41_core.hpp"
@@ -21,8 +22,10 @@
 #include "strix/cuda/ds41_moe_fast.hpp"
 #include "strix/cuda/ds41_weights.hpp"
 #include "strix/deepseek41_model.hpp"
+#include "strix/weight/hybrid_rot_lut_overlay.hpp"
 #include "strix/ds41_attention.hpp"
 #include "strix/ds41_engram.hpp"
+#include "strix/session/embed_splice_device.hpp"
 #include "strix/ds41_file_reader.hpp"
 #include "strix/ds41_layer.hpp"
 #include "strix/ds41_prefill.hpp"
@@ -466,15 +469,10 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         return epochs_.run().io_seconds;
     }
-    [[nodiscard]] double wait_seconds() const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return wait_seconds_;
-    }
     [[nodiscard]] std::size_t device_bytes() const { return device_bytes_; }
     [[nodiscard]] std::size_t resident_bytes() const { return resident_bytes_; }  // resident layers (device_bytes - slots)
     [[nodiscard]] std::size_t pinned_bytes() const { return pinned_bytes_; }
     [[nodiscard]] std::size_t slot_count() const { return slots_.size(); }
-    [[nodiscard]] std::uint64_t layer_bytes() const { return layer_bytes_; }
 
 private:
     static constexpr std::size_t kStaging = 4, kStagingBytes = std::size_t{64} << 20;
@@ -731,6 +729,26 @@ __global__ void draft_hidden_kernel(const float* __restrict__ stream, std::uint3
     out[std::size_t{r} * out_stride + c] = (((s[c] + s[hidden + c]) + s[2U * hidden + c]) + s[3U * hidden + c]) * 0.25F;
 }
 
+// Only token lookup sees the ordinary placeholder id. The Engram history keeps
+// the dead bit across windows. Token-only snapshots cannot represent image identity.
+struct ImageStage {
+    DeviceBuffer<std::uint8_t> flags;
+    DeviceBuffer<std::uint16_t> rows;
+    void splice(const session::EmbedSplice& e, const std::vector<std::uint8_t>& extras, float* dst, cudaStream_t st) {
+        if (e.empty()) return;
+        if (flags.size() < extras.size()) flags.resize(extras.size());
+        flags.upload_async(extras.data(), extras.size(), st);
+        if (rows.size() < e.rows() * e.width) rows.resize(e.rows() * e.width);
+        std::size_t offset = 0;
+        for (const auto& part : e.segments) {
+            const auto count = std::size_t{part.rows} * e.width;
+            rows.upload_async(part.data, count, st, offset);
+            session::enqueue_embed_splice(dst, 4, rows.get() + offset, e.width, e.format, part.run_row, part.rows, st);
+            offset += count;
+        }
+    }
+};
+
 }  // namespace
 
 // ================================================================================================ Impl
@@ -740,6 +758,8 @@ struct CudaPrefill::Impl {
     deepseek41::Config cfg;
     LayerCoreGeometry g;
     std::unique_ptr<TensorFile> file;
+    // Bound at load. Graph capture must never drain the upload stream.
+    const std::uint16_t* token_embedding = nullptr;
     std::filesystem::path gguf_path;
     // STRIX_DS41_CUDA_ENGRAM_CHECK=1 at construction, set_engram_check() later: re-read every Engram job (diagnostics)
     bool engram_check = strix::envcfg::flag("STRIX_DS41_CUDA_ENGRAM_CHECK", false);
@@ -751,6 +771,7 @@ struct CudaPrefill::Impl {
     std::vector<at::LayerWeights> attn_w;
     std::unique_ptr<ExpertProvider> experts;
     std::unique_ptr<detail::ExpertStreamer> streamer;  // instead of `experts` with the transport / residency options
+    std::unique_ptr<detail::ExpertSweep> sweep;
     DeviceBuffer<std::uint32_t> mapped_ids;            // [moe chunk][top_k] ids mapped to virtual positions
     GpuProfile gpu;
     double dense_gib = 0.0, used_before_experts_gib = 0.0, free_at_plan_gib = 0.0, expert_budget_gib = 0.0;
@@ -775,12 +796,16 @@ struct CudaPrefill::Impl {
     // decode residency (decode_residency()): the run's tiers, whether the run-only buffers are released, last stats
     std::vector<ExpertTier> run_tiers;
     bool decode_mode = false, run_buffers_released = false;
+    bool onfly_prompt = false;  // set_dense_onfly_prompt
     std::size_t run_buffer_bytes = 0;  // the run-only row / chunk buffers (released between a run and the next)
     std::string last_residency;        // JSON of the last decode_residency()
     // CUDA graphs of the layer segments (options.graphs): A and B per layer, captured for one T
+    struct Seq;
     struct Graphs {
         std::uint32_t T = 0;
+        const Seq* context = nullptr;
         const void* engram = nullptr;
+        bool fast_attention = false;
         std::vector<cudaGraphExec_t> a, b;
         std::vector<ExpertWeights> b_weights;
         void clear() {
@@ -790,6 +815,8 @@ struct CudaPrefill::Impl {
             b.clear();
             b_weights.clear();
             T = 0;
+            context = nullptr;
+            engram = nullptr;
         }
         ~Graphs() { clear(); }
     } graphs;
@@ -806,6 +833,7 @@ struct CudaPrefill::Impl {
         std::unique_ptr<EngramHasher> hasher;
         std::uint32_t last_T = 0, last_next = 0, last_row = 0, last_step_rows = 0;
         std::vector<std::uint32_t> last_tokens;
+        bool has_splice = false;
         bool fresh = false;
     };
     std::vector<Sequence> sequences;  // [slot]; the selected slot's entry is empty (moved into the fields above)
@@ -820,6 +848,7 @@ struct CudaPrefill::Impl {
         std::swap(last_row, q.last_row);
         std::swap(last_step_rows, q.last_step_rows);
         std::swap(seq0().last_tokens, q.last_tokens);
+        std::swap(seq0().has_splice, q.has_splice);
         std::swap(fresh, q.fresh);
     }
     std::vector<ExpertExtent> extents;
@@ -833,6 +862,7 @@ struct CudaPrefill::Impl {
     // (options.batch_positions), each sized to its own capacity. Weights, chunk / window scratch and workspaces are
     // shared: a closed batch runs every sequence of a layer one after the other on the one stream.
     struct Seq {
+        ImageStage image;
         std::uint32_t capacity = 0;
         DeviceBuffer<float> stream, mix_attn, mix_ffn, x, qkv, kvrows, qr, y, shared, route_w;
         DeviceBuffer<std::uint32_t> ids;
@@ -842,6 +872,7 @@ struct CudaPrefill::Impl {
         std::size_t row_bytes = 0;  // device bytes of the row buffers above
         std::uint32_t last_T = 0, last_rows = 0;
         std::vector<std::uint32_t> last_tokens;
+        bool has_splice = false;
         std::uint32_t last_next = 0;
     };
     std::vector<std::unique_ptr<Seq>> seqs;
@@ -945,177 +976,6 @@ void CudaPrefill::Impl::alloc_seq(Seq& q, std::uint32_t capacity, at::LayerAtten
 
 namespace {
 
-// The decode's Engram row reads on their own thread: one job = the rows of every Engram layer of a step, read layer
-// by layer (one overlapped read per record, all of a layer in flight at once); the step waits per layer. A job is
-// issued at the start of a step or, for the next token, as soon as a head step knows its greedy token. With a cache
-// (cache_records > 0) a record already read is copied from RAM (the file is immutable): only the misses are read.
-class EngramIoThread {
-public:
-    explicit EngramIoThread(FileReader& reader, std::size_t cache_records = 0)
-        : reader_(reader), cache_(cache_records), th_([this] { loop(); }) {}
-    ~EngramIoThread() {
-        {
-            std::lock_guard<std::mutex> g(mu_);
-            stop_ = true;
-        }
-        cv_.notify_all();
-        th_.join();
-    }
-    EngramIoThread(const EngramIoThread&) = delete;
-    EngramIoThread& operator=(const EngramIoThread&) = delete;
-
-    // offsets[i] of the records of layer i into outs[i] (the previous job must be complete: wait_idle)
-    void submit(std::vector<std::vector<std::uint64_t>> offsets, std::vector<std::uint8_t*> outs) {
-        std::lock_guard<std::mutex> g(mu_);
-        if (busy_) throw std::logic_error("ds41 cuda decode: Engram job submitted while one is in flight");
-        offsets_ = std::move(offsets);
-        outs_ = std::move(outs);
-        error_ = nullptr;
-        layers_done_.store(0U, std::memory_order_release);
-        busy_ = true;
-        ++generation_;
-        cv_.notify_all();
-    }
-    // the job's layer i is in (spin: poll, else block)
-    void wait_layer(std::uint32_t i, bool spin) {
-        if (spin)
-            while (layers_done_.load(std::memory_order_acquire) <= i) std::this_thread::yield();
-        std::unique_lock<std::mutex> lk(mu_);
-        cv_.wait(lk, [&] { return layers_done_.load(std::memory_order_acquire) > i; });
-        if (error_) std::rethrow_exception(error_);
-    }
-    void wait_idle() {
-        std::unique_lock<std::mutex> lk(mu_);
-        cv_.wait(lk, [&] { return !busy_; });
-    }
-    // wall time of the last complete job (its start to the last layer in) and the part spent issuing the reads
-    [[nodiscard]] double last_seconds() {
-        std::lock_guard<std::mutex> g(mu_);
-        return last_seconds_;
-    }
-    [[nodiscard]] double last_issue_seconds() {
-        std::lock_guard<std::mutex> g(mu_);
-        return last_issue_seconds_;
-    }
-
-private:
-    static constexpr std::size_t kRecord = 264U;
-    // Engram records by file offset (clock replacement); used by the I/O thread only.
-    struct RowCache {
-        explicit RowCache(std::size_t n) : cap(n), rows(n * kRecord), key(n), ref(n, 0) { where.reserve(n); }
-        std::size_t cap = 0, used = 0, hand = 0;
-        std::vector<std::uint8_t> rows;
-        std::vector<std::uint64_t> key;
-        std::vector<std::uint8_t> ref;
-        std::unordered_map<std::uint64_t, std::uint32_t> where;
-        void insert(std::uint64_t off, const std::uint8_t* rec) {
-            if (where.count(off)) return;
-            std::size_t slot;
-            if (used < cap) {
-                slot = used++;
-            } else {
-                while (ref[hand]) {
-                    ref[hand] = 0;
-                    hand = (hand + 1U) % cap;
-                }
-                slot = hand;
-                hand = (hand + 1U) % cap;
-                where.erase(key[slot]);
-            }
-            std::memcpy(rows.data() + slot * kRecord, rec, kRecord);
-            key[slot] = off;
-            ref[slot] = 0;
-            where.emplace(off, static_cast<std::uint32_t>(slot));
-        }
-    };
-    // one layer's records: hits from the cache, the misses read in one queued batch (then cached)
-    void read_layer(const std::vector<std::uint64_t>& offs, std::uint8_t* out) {
-        if (cache_.cap == 0U) {
-            reader_.read_records_queued(offs, kRecord, out);
-            return;
-        }
-        miss_at_.clear();
-        miss_off_.clear();
-        for (std::size_t k = 0; k < offs.size(); ++k) {
-            const auto it = cache_.where.find(offs[k]);
-            if (it != cache_.where.end()) {
-                std::memcpy(out + k * kRecord, cache_.rows.data() + std::size_t{it->second} * kRecord, kRecord);
-                cache_.ref[it->second] = 1;
-            } else {
-                miss_at_.push_back(k);
-                miss_off_.push_back(offs[k]);
-            }
-        }
-        if (miss_off_.empty()) return;
-        miss_rows_.resize(miss_off_.size() * kRecord);
-        reader_.read_records_queued(miss_off_, kRecord, miss_rows_.data());
-        for (std::size_t j = 0; j < miss_at_.size(); ++j) {
-            std::memcpy(out + miss_at_[j] * kRecord, miss_rows_.data() + j * kRecord, kRecord);
-            cache_.insert(miss_off_[j], miss_rows_.data() + j * kRecord);
-        }
-    }
-
-    void loop() {
-#ifdef _WIN32
-        // the completions of the reads are delivered to this thread: it must not wait behind normal-priority work
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-#endif
-        std::uint64_t seen = 0;
-        for (;;) {
-            std::vector<std::vector<std::uint64_t>> offsets;
-            std::vector<std::uint8_t*> outs;
-            {
-                std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [&] { return stop_ || generation_ != seen; });
-                if (stop_) return;
-                seen = generation_;
-                offsets = offsets_;
-                outs = outs_;
-            }
-            const auto t0 = std::chrono::steady_clock::now();
-            const double issue0 = reader_.stats().issue_seconds;
-            std::exception_ptr err;
-            for (std::size_t i = 0; i < offsets.size(); ++i) {
-                try {
-                    if (!err && !offsets[i].empty()) read_layer(offsets[i], outs[i]);
-                } catch (...) {
-                    err = std::current_exception();
-                }
-                {
-                    std::lock_guard<std::mutex> g(mu_);
-                    if (err && !error_) error_ = err;
-                    layers_done_.store(static_cast<std::uint32_t>(i + 1U), std::memory_order_release);
-                }
-                cv_.notify_all();
-            }
-            {
-                std::lock_guard<std::mutex> g(mu_);
-                last_seconds_ = seconds_since(t0);
-                last_issue_seconds_ = reader_.stats().issue_seconds - issue0;
-                layers_done_.store(~0U, std::memory_order_release);
-                busy_ = false;
-            }
-            cv_.notify_all();
-        }
-    }
-
-    FileReader& reader_;
-    std::mutex mu_;
-    std::condition_variable cv_;
-    std::vector<std::vector<std::uint64_t>> offsets_;
-    std::vector<std::uint8_t*> outs_;
-    std::exception_ptr error_;
-    std::atomic<std::uint32_t> layers_done_{0U};
-    std::uint64_t generation_ = 0;
-    bool busy_ = false, stop_ = false;
-    double last_seconds_ = 0.0, last_issue_seconds_ = 0.0;
-    RowCache cache_;
-    std::vector<std::size_t> miss_at_;
-    std::vector<std::uint64_t> miss_off_;
-    std::vector<std::uint8_t> miss_rows_;
-    std::thread th_;  // last: starts after the members above exist
-};
-
 // Expert ranking per layer, hottest first: a routes file (whitespace-separated "layer:id,id,..." per token) counts
 // the experts each layer selected; a placement JSON (tensormeld/hot-expert-placement-v1) puts each layer's
 // "rtx-pro" experts first. Ties and unlisted experts by ascending id. Empty path: ascending id.
@@ -1207,7 +1067,9 @@ std::vector<std::uint32_t> plan_streamed(std::uint64_t budget_experts, std::uint
 }  // namespace
 
 struct CudaPrefill::Impl::Decode {
-    static constexpr std::size_t kParamsPos = 0, kParamsTokens = 64, kParamsCand = 128, kParamsBytes = 256;
+    // Separate position, token and candidate planes. Graphs retain their
+    // addresses, so size them once for the largest admitted step.
+    const std::size_t param_rows;
     // Engram reads (o.engram == "file"); a prefetched job for the token `pf_token` at position `pf_position`
     std::unique_ptr<EngramIoThread> engram_io;
     // STRIX_DS41_CUDA_ENGRAM_CHECK=1 (diagnostics): every job's records read again through a plain buffered stream once
@@ -1217,13 +1079,16 @@ struct CudaPrefill::Impl::Decode {
     std::unique_ptr<std::ifstream> check_file;
     bool pf_pending = false;
     std::uint32_t pf_position = 0, pf_token = 0;
-    void drain_engram() {
+    void cancel_pending_engram(Impl& m) {
         if (engram_io) engram_io->wait_idle();
+        // Both R1 lookahead and explicit prefetch push one predicted token.
+        // Retire that push while the selected slot still owns its hasher.
+        if (pf_pending) m.hasher->truncate(m.seq0().last_T);
         pf_pending = false;
         check_offsets.clear();  // a dropped job's records are never re-read against the next job's rows
         check_outs.clear();
     }
-    PinnedBuffer params;         // pos uint64[8], tokens uint32[8], candidates ArgmaxCandidate[8]
+    PinnedBuffer params;         // positions, tokens, candidates for the largest prompt tile
     PinnedBuffer engram;         // [engram layer][row][col][264]
     PinnedBuffer io_in, io_out;  // stream R x 4H then mix R x 24
     PinnedBuffer logits;         // R x vocab
@@ -1249,10 +1114,12 @@ struct CudaPrefill::Impl::Decode {
         const float* draft_hidden = nullptr;  // CudaStepIo::draft_hidden (the captured kernel writes there)
         std::uint32_t draft_first = 0;
         const float* draft_raw = nullptr;     // CudaStepIo::draft_hidden_raw
+        bool onfly = false;                   // dense sites on the NVFP4 images (dense_onfly)
         bool operator<(const Key& k) const {
-            return std::tie(rows, bucket, stop, stream_in, stream_out, timing, sections_cut, sequence, moe_site, moe_epoch, draft_hidden, draft_first, draft_raw) <
+            return std::tie(rows, bucket, stop, stream_in, stream_out, timing, sections_cut, sequence, moe_site, moe_epoch, draft_hidden, draft_first,
+                            draft_raw, onfly) <
                    std::tie(k.rows, k.bucket, k.stop, k.stream_in, k.stream_out, k.timing, k.sections_cut, k.sequence, k.moe_site, k.moe_epoch,
-                            k.draft_hidden, k.draft_first, k.draft_raw);
+                            k.draft_hidden, k.draft_first, k.draft_raw, k.onfly);
         }
     };
     struct Captured {
@@ -1269,18 +1136,19 @@ struct CudaPrefill::Impl::Decode {
         }
     };
     std::map<Key, std::unique_ptr<Captured>> graphs;
-    std::unique_ptr<Event> start, done;
+    std::unique_ptr<Event> start, done, logits_ready;
     // boundary sections (io.sections_cut): staging on the device, the pinned copy the step's last segment fills
     DeviceBuffer<std::uint8_t> sec_dev;
     PinnedBuffer sec_host;
-    Decode() {
-        params.resize(kParamsBytes, true);
-        std::memset(params.get(), 0, kParamsBytes);
-        const auto a = at::decode_allocations({});
+    explicit Decode(const at::DecodeAllocationOptions& options) : param_rows(std::max<std::size_t>(128U, options.rows)) {
+        params.resize(param_rows * 24U, true);
+        std::memset(params.get(), 0, params.size());
+        const auto a = at::decode_allocations(options);
         pos.resize(a.bytes("pos") / sizeof(std::uint64_t));
         kvrows.resize(a.bytes("kvrows") / sizeof(float));
         start = std::make_unique<Event>(true);
         done = std::make_unique<Event>(true);
+        logits_ready = std::make_unique<Event>();
     }
 };
 
@@ -1453,6 +1321,10 @@ CudaPrefill::CudaPrefill(const std::filesystem::path& gguf, const CudaPrefillOpt
     const auto& c = m.cfg;
     require(o.first_layer < o.end_layer && o.end_layer <= c.num_hidden_layers, "layer range [first, end)");
     require(o.decode_rows >= 1U && o.decode_rows <= 8U && o.decode_bucket > 0U, "decode rows 1..8, decode bucket > 0");
+    require(!o.share_step_storage || (o.decode_only && !o.expert_tp && !o.pass_rows),
+            "shared step storage needs serialized decode-only steps");
+    require(!o.prompt_rows || (o.decode_only && !o.pass_rows && o.prompt_rows <= (o.routed_overlay || o.routed_site ? kMaxTierPromptRows : 128U) && !o.expert_tp &&
+            !use_streamer && !o.slots && o.trellis_shexp.empty()), "prompt sweep needs a decode-only external expert site, <=128 rows (tiered pairs / routed site <=4096)");
     require(o.window_rows >= 1U && o.window_rows <= at::kMaxCallRows, "window rows 1..64");
     require(o.chunk_rows > 0U && o.chunk_rows % o.window_rows == 0U && o.moe_chunk_rows > 0U && o.max_positions > 0U,
             "positive chunk rows, a multiple of window rows");
@@ -1463,34 +1335,65 @@ CudaPrefill::CudaPrefill(const std::filesystem::path& gguf, const CudaPrefillOpt
                             o.head_rows, o.draft_rows, o.fast_dense, o.fast_moe);
     m.reader = std::make_unique<FileReader>(gguf, o.engram_direct, o.io_threads, o.weight_read);
     m.engram_reader = std::make_unique<FileReader>(gguf, o.engram_direct, o.engram_threads, o.weight_read);
-    m.model = std::make_unique<deepseek41::TargetModel>(deepseek41::validate_target(m.file->info()));
+    if (o.routed_overlay) {
+        require(o.routed_overlay->on() && o.decode_only && !use_streamer && !o.expert_tp && !o.slots &&
+                    !o.first_layer && o.end_layer == c.num_hidden_layers &&
+                    o.tiers.size() == o.end_layer &&
+                    std::all_of(o.tiers.begin(), o.tiers.end(), [](ExpertTier t) { return t == ExpertTier::file; }),
+                "routed overlay requires a full external expert site");
+    }
+    if (o.routed_site) {
+        require(!o.routed_overlay && !use_streamer && !o.expert_tp && !o.slots && (!o.prompt_rows || o.decode_only) && !o.host_promote &&
+                    o.tiers.size() >= o.end_layer &&
+                    std::all_of(o.tiers.begin() + o.first_layer, o.tiers.begin() + o.end_layer, [](ExpertTier t) { return t == ExpertTier::file; }),
+                "routed_site requires every tier file, no slots, no expert streamer / expert_tp / host promotion / overlay (prompt tiles decode-only)");
+    }
+    // A slim GGUF loads only with a routed binder: the rot-lut overlay, or the routed site's pack (K2Experts::bind).
+    m.model = std::make_unique<deepseek41::TargetModel>(o.routed_overlay
+        ? deepseek41::validate_batch_target(m.file->info(), *o.routed_overlay)
+        : o.routed_site && o.routed_slim_banks
+        ? deepseek41::validate_routed_batch_target(m.file->info(), o.routed_slim_banks)
+        : deepseek41::validate_target(m.file->info()));
+    if (!m.model->slim_banks.empty()) std::fprintf(stderr, "ds41 prefill: slim-banks=%s\n", m.model->slim_banks.c_str());
     m.plan = ds41::attn::plan_from_contract(m.model->layers);
+    require(o.pass_rows != 0U || at::decode_selection_fits(m.plan, o.first_layer, o.end_layer, o.max_positions),
+            "context exceeds the short index selector capacity (512K entries per source); use bounded prefill for long contexts");
     m.split = c.n_routed_experts / 2U;
     m.moe_shape = {c.hidden_size, c.moe_intermediate_size, c.n_routed_experts, c.num_experts_per_tok, static_cast<float>(c.swiglu_limit)};
 
     // dense weights of the range (tensor-core forms), embedding and head
     const std::size_t dense0 = device_buffer_bytes();
-    m.core = std::make_unique<LayerCore>(*m.file, o.first_layer, o.end_layer, m.has_embed(), m.has_head(), std::max({1U, o.head_rows, o.decode_rows}), m.st);
+    m.core = std::make_unique<LayerCore>(*m.file, o.first_layer, o.end_layer, m.has_embed(), m.has_head(), std::max({1U, o.head_rows, o.step_capacity()}), m.st, o.share_step_storage,
+                                         o.dense_onfly);
+    if (o.dense_onfly != DenseOnfly::off) {
+        const auto& os = m.core->onfly_stats();
+        std::fprintf(stderr,
+                     "dense onfly %s: %u Q8_0 tensors (%.3f GB) -> nvfp4-a8-v1 images (%.3f GB, converter nvfp4-rtn-g16-ts-amax) in %.2f s; "
+                     "tiled Q8_0 dense forms %s\n",
+                     dense_onfly_name(o.dense_onfly), os.tensors, double(os.source_bytes) / 1e9, double(os.image_bytes) / 1e9, os.seconds,
+                     o.dense_onfly == DenseOnfly::free ? "not allocated" : "kept for prompt steps");
+    }
     m.attn_w.assign(c.num_hidden_layers, {});
     for (std::uint32_t l = o.first_layer; l < o.end_layer; ++l) {
         const std::string p = "blk." + std::to_string(l) + ".";
         const auto& r = m.plan[l];
         auto& w = m.attn_w[l];
-        w.kv_norm = m.file->device_f32(p + "attn_kv_a_norm.weight");
-        w.sinks = m.file->device_f32(p + "attn_sinks.weight");
+        w.kv_norm = m.file->device_f32_async(p + "attn_kv_a_norm.weight");
+        w.sinks = m.file->device_f32_async(p + "attn_sinks.weight");
         if (r.owns_kv) {
-            w.compressor_kv = m.file->device_f16(p + "attn_compressor_kv.weight");
-            if (r.ratio == 2U) w.compressor_gate = m.file->device_f16(p + "attn_compressor_gate.weight");
-            w.compressor_norm = m.file->device_f32(p + "attn_compressor_norm.weight");
-            w.index_k = m.file->device_f16(p + "indexer.attn_k.weight");
-            w.index_k_norm = m.file->device_f32(p + "indexer.k_norm.weight");
+            w.compressor_kv = m.file->device_f16_async(p + "attn_compressor_kv.weight");
+            if (r.ratio == 2U) w.compressor_gate = m.file->device_f16_async(p + "attn_compressor_gate.weight");
+            w.compressor_norm = m.file->device_f32_async(p + "attn_compressor_norm.weight");
+            w.index_k = m.file->device_f16_async(p + "indexer.attn_k.weight");
+            w.index_k_norm = m.file->device_f32_async(p + "indexer.k_norm.weight");
         }
         if (r.owns_index) {
-            w.index_q_b = m.file->device_f16(p + "indexer.attn_q_b.weight");
-            w.index_proj = m.file->device_f16(p + "indexer.proj.weight");
+            w.index_q_b = m.file->device_f16_async(p + "indexer.attn_q_b.weight");
+            w.index_proj = m.file->device_f16_async(p + "indexer.proj.weight");
         }
     }
-    if (m.has_embed()) (void)m.file->device_f16("token_embd.weight");  // the embedding run() reads (LayerCore holds it)
+    if (m.has_embed()) m.token_embedding = m.file->device_f16_async("token_embd.weight");  // the embedding run() reads (LayerCore holds it)
+    m.file->order_uploads(m.st);
     m.dense_bytes = device_buffer_bytes() - dense0;
     m.dense_gib = double(m.dense_bytes) / double(1ULL << 30);
     // Prefill retains its row capacity; decode-only bounds query rows independently of context history.
@@ -1518,16 +1421,16 @@ CudaPrefill::CudaPrefill(const std::filesystem::path& gguf, const CudaPrefillOpt
     ao.window_rows = o.window_rows;
     ao.hidden = c.hidden_size;
     ao.q_lora_rank = c.q_lora_rank;
-    ao = at::decode_attention_options(ao, o.decode_only, o.lean_state, o.decode_rows);
+    ao = at::decode_attention_options(ao, o.decode_only, o.lean_state, o.step_capacity());
     m.seqs.push_back(std::make_unique<Impl::Seq>());
     m.seq0().capacity = o.max_positions;
     m.seq0().attn = std::make_unique<at::AttentionState>(m.plan, ao);
     m.last_batch_ctx.assign(1, 0U);
     m.attn_options = ao;
 
-    // routed experts
+    // A resident overlay or a slim target's routed site supplies all banks. Slim GGUF entries are manifest placeholders only.
     std::vector<ExpertExtent> extents(c.num_hidden_layers);
-    for (std::uint32_t l = o.first_layer; l < o.end_layer; ++l) {
+    for (std::uint32_t l = o.first_layer; !o.routed_overlay && m.model->slim_banks.empty() && l < o.end_layer; ++l) {
         const std::string p = "blk." + std::to_string(l) + ".";
         const char* names[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
         for (int k = 0; k < 3; ++k) {
@@ -1565,25 +1468,29 @@ CudaPrefill::CudaPrefill(const std::filesystem::path& gguf, const CudaPrefillOpt
     }
 
     // buffers
-    const std::size_t H = c.hidden_size, MC = o.moe_chunk_rows;
+    const std::size_t MC = o.moe_chunk_rows;
     const std::size_t buffers0 = device_buffer_bytes();
     alloc_run_buffers(m);
     // the routed scratch: run()'s chunks, or only the decode rows (decode_only: no run buffers)
-    const std::size_t MR = o.decode_only ? std::size_t{o.decode_rows} : MC;
+    const std::size_t MR = o.decode_only ? std::size_t{o.step_capacity()} : MC;
     auto& da = m.decode_alloc_options;
-    da.rows = o.decode_rows;
+    da.rows = o.step_capacity();
     da.raw_rows = static_cast<std::uint32_t>(MR);
     da.hidden = c.hidden_size;
     da.top_k = c.num_experts_per_tok;
     da.inter = c.moe_intermediate_size;
     da.cand_stride = m.seq0().attn->cand_stride();
     da.expert_tp = o.expert_tp;
-    da.moe_workspace = std::max(moe_layer_workspace_bytes(static_cast<std::uint32_t>(MR), m.moe_shape),
-                               o.fast_moe ? moe_fast_workspace_bytes(static_cast<std::uint32_t>(MR), m.moe_shape) : std::size_t{0});
+    // Bounded runs cannot step or substitute a different site. Keep raw for the external combine.
+    if (!(o.pass_rows && o.routed_site && o.routed_site_owns_workspace))
+        da.moe_workspace = std::max(moe_layer_workspace_bytes(static_cast<std::uint32_t>(MR), m.moe_shape),
+                                    o.fast_moe ? moe_fast_workspace_bytes(static_cast<std::uint32_t>(MR), m.moe_shape) : std::size_t{0});
     const auto decode_alloc = at::decode_allocations(da);
-    m.raw.resize(decode_alloc.bytes("raw") / sizeof(float));
+    if (!m.core->buffers().shared_storage) m.raw.resize(decode_alloc.bytes("raw") / sizeof(float));
     if (o.expert_tp) m.raw1.resize(decode_alloc.bytes("raw1") / sizeof(float));
     m.moe_ws.resize(decode_alloc.bytes("moe_ws"));
+    // A routed site (like the overlay) owns the prompt tile's experts: routed prompt steps, no GGUF expert sweep.
+    if (o.prompt_rows && !o.routed_overlay && !o.routed_site) m.sweep = std::make_unique<detail::ExpertSweep>(m.moe_shape, o.prompt_rows, 8U);
     if (!o.trellis_shexp.empty()) {
 #ifdef STRIX_DS41_CUDA_TRELLIS
         const std::uint32_t I = c.moe_intermediate_size, HS = c.hidden_size;
@@ -1871,6 +1778,8 @@ CudaPrefill::CudaPrefill(const std::filesystem::path& gguf, const CudaPrefillOpt
     m.load_seconds = seconds_since(t0);
 }
 
+const deepseek41::TargetModel& CudaPrefill::target() const { return *impl_->model; }
+
 CudaPrefill::~CudaPrefill() {
     if (!impl_) return;
     impl_->dec.reset();
@@ -1901,9 +1810,18 @@ bool CudaPrefill::set_fast_attention(bool on) {
     return want;
 }
 double CudaPrefill::load_seconds() const noexcept { return impl_->load_seconds; }
-std::size_t CudaPrefill::device_bytes() const noexcept {
+CudaPrefill::StepInventory CudaPrefill::step_inventory() const noexcept {
     const auto& m = *impl_;
-    return m.dense_bytes + m.buffer_bytes + m.state_bytes + m.batch_bytes + (m.streamer ? m.streamer->device_bytes() : m.experts->device_bytes());
+    const auto core = m.core->buffers().working_bytes;
+    const auto sweep = m.sweep ? m.sweep->device_bytes() : 0U;
+    const auto decode = m.dec ? m.dec->pos.size() * sizeof(std::uint64_t) + m.dec->kvrows.size() * sizeof(float) +
+        m.dec->router_counters.size() * sizeof(std::uint32_t) + m.dec->sec_dev.size() : 0U;
+    return {m.dense_bytes - core, core, m.state_bytes, m.buffer_bytes - sweep + decode, sweep, m.batch_bytes,
+            m.streamer ? m.streamer->device_bytes() : m.experts->device_bytes()};
+}
+
+std::size_t CudaPrefill::device_bytes() const noexcept {
+    return step_inventory().total();
 }
 std::shared_ptr<attn::ExportCapture> CudaPrefill::export_capture() const noexcept { return impl_->export_capture; }
 
@@ -1919,7 +1837,7 @@ std::size_t CudaPrefill::pinned_bytes() const noexcept {
         decode = d.params.size() + d.engram.size() + d.io_in.size() + d.io_out.size() + d.logits.size() + d.sec_host.size();
         if (d.staging) decode += d.staging->size();
     }
-    return (m.streamer ? m.streamer->pinned_bytes() : m.experts->pinned_bytes()) + m.engram_pinned_bytes() + decode;
+    return (m.streamer ? m.streamer->pinned_bytes() : m.experts->pinned_bytes()) + m.engram_pinned_bytes() + decode + (m.sweep ? m.sweep->pinned_bytes() : 0U);
 }
 
 double CudaPrefill::decode_residency(std::uint32_t stop, bool release_run_buffers_too) {
@@ -1930,6 +1848,7 @@ double CudaPrefill::decode_residency(std::uint32_t stop, bool release_run_buffer
     // promotes whole layers of the whole-layer provider, so the two are not combined.
     release_idle_preload();  // defer_idle_preload: the provider back in its idle state before the decode adopts its slots
     require(!m.streamer, "decode residency needs the whole-layer expert provider (no expert_residency / xfer_group_experts / xfer_piece_mib)");
+    require(!m.o.routed_site, "decode residency is not used with external routed experts (routed_site)");
     // bounded passes (pass_rows) keep one pass of row buffers and compact decoder rows: not a decode object
     require(m.o.pass_rows == 0U, "decode residency needs pass_rows 0");
     STRIX_CUDA_CHECK(cudaDeviceSynchronize());
@@ -2040,6 +1959,7 @@ std::string CudaPrefill::describe() const {
       << ",\"decode_qakv_s1\":" << (m.o.decode_qakv_s1 ? "true" : "false")
       << ",\"decode_ob_expand\":" << (m.o.decode_ob_expand && m.o.decode_ob_one ? "true" : "false")
       << ",\"decode_moe_expand\":" << (m.o.decode_moe_expand ? "true" : "false")
+      << ",\"dense_onfly\":\"" << dense_onfly_name(m.o.dense_onfly) << "\""
       << ",\"overlay\":\"" << m.file->overlay_description() << "\"";
     s << ",\"host_tier_policy\":\"" << (m.o.host_tier_implicit ? "implicit" : "explicit")
       << "\",\"host_requested_bytes\":" << pins.requested_bytes
@@ -2084,16 +2004,18 @@ std::string CudaPrefill::describe() const {
     s << ",\"budget\":{\"auto\":" << (m.o.auto_budget || m.o.vram_cap_gib > 0.0 ? "true" : "false") << ",\"vram_cap_gib\":" << m.o.vram_cap_gib
       << ",\"dense_gib\":" << m.dense_gib << ",\"used_before_experts_gib\":" << m.used_before_experts_gib << ",\"free_at_plan_gib\":" << m.free_at_plan_gib
       << ",\"device_expert_gib\":" << m.expert_budget_gib << ",\"host_expert_gib\":" << m.o.host_expert_gib << "}";
-    s << ",\"engram_upload\":\"" << m.o.engram_upload << "\",\"engram_cache_mib\":" << m.o.engram_cache_mib;
+    s << ",\"engram_upload\":\"" << m.o.engram_upload << "\",\"engram_cache_mib\":" << m.o.engram_cache_mib
+      << ",\"engram_overlap\":" << (m.o.engram_overlap ? "true" : "false");
     s << weight_io_fields();
     s << ",\"gpu\":" << to_json(m.gpu) << ",\"code\":\"sm_" << m.dev.binary_version << "\",\"load_s\":" << m.load_seconds << "}";
     return s.str();
 }
 
-CudaPrefillResult CudaPrefill::run(std::span<const std::uint32_t> tokens) {
+CudaPrefillResult CudaPrefill::run(std::span<const std::uint32_t> tokens, const session::EmbedSplice& embeds) {
+    require(embeds.empty() || impl_->o.pass_rows == 0U, "image prompts require single-pass run or step windows");
     if (impl_->o.pass_rows != 0U) return run_long(tokens, false);
     auto& m = *impl_;
-    const CudaBatchItem item{tokens, m.o.fast_attention};
+    const CudaBatchItem item{tokens, m.o.fast_attention, embeds};
     // the solo run: context 0, the options' fast-attention flag (set_fast_attention)
     auto r = run_contexts(std::span<const CudaBatchItem>(&item, 1), std::vector<std::size_t>{0U});
     return std::move(r[0]);
@@ -2387,8 +2309,9 @@ std::vector<CudaPrefillResult> CudaPrefill::run_batch(std::span<const CudaBatchI
 std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBatchItem> items, const std::vector<std::size_t>& ctx) {
     auto& m = *impl_;
     require(!m.o.decode_only, "run() on a decode_only object (it has no prefill buffers)");
+    require(m.o.dense_onfly != DenseOnfly::free, "run() with dense_onfly free (no tiled Q8_0 dense forms; use step() windows or keep)");
     require(m.sequence == 0U, "run() on sequence slot 0 only (its prefill graphs read slot 0's attention state)");
-    if (m.dec) m.dec->drain_engram();  // a prefetch of the previous sequence's next token
+    if (m.dec) m.dec->cancel_pending_engram(m);
     if (m.decode_mode) {  // undo decode_residency(): the run's tiers and buffers (the decode graphs held their addresses)
         STRIX_CUDA_CHECK(cudaDeviceSynchronize());
         m.graphs.clear();
@@ -2439,6 +2362,9 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
         std::uint32_t T = 0;
         bool fa = false;
         std::vector<Rows> rows;
+        std::vector<std::uint8_t> extras;
+        std::vector<std::uint32_t> masked;
+        std::span<const std::uint32_t> history() const { return masked.empty() ? tokens : std::span<const std::uint32_t>(masked); }
         std::vector<std::uint64_t> ids_all;
         std::uint32_t attn_input_from = 0;
     };
@@ -2452,6 +2378,15 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
         sr.T = static_cast<std::uint32_t>(sr.tokens.size());
         require(sr.T >= 1U && sr.T <= sr.q->capacity && sr.T <= m.row_capacity, "rows 1..the context and row capacity");
         for (const auto t : sr.tokens) require(t < c.vocab_size, "token outside the vocabulary");
+        const auto& splice = items[i].embeds;
+        if (!splice.empty()) {
+            require(!long_mode && m.has_embed(), "image prefill needs the embedding stage");
+            splice.validate(sr.T, H);
+            sr.extras = splice.extras_rows(sr.T);
+            sr.masked.assign(sr.tokens.begin(), sr.tokens.end());
+            for (unsigned r = 0; r < sr.T; ++r)
+                if (sr.extras[r]) sr.masked[r] = ds41::engram_dead_token(sr.tokens[r]);
+        }
         sr.fa = items[i].fast_attention && m.win16.get() != nullptr;  // its buffers exist only with fast_attention at construction
         sr.attn_input_from = sr.T;
         sr.rows.assign(c.num_hidden_layers, {});
@@ -2486,7 +2421,7 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
     const std::uint32_t ecols = g.engram_cols, elayers = static_cast<std::uint32_t>(c.engram_layer_ids.size());
     if (!long_mode) for (auto& sr : runs) {
         m.hasher->reset();
-        sr.ids_all = m.hasher->hash_sequence(sr.tokens);  // [token][layer][column]
+        sr.ids_all = m.hasher->hash_sequence(sr.history());  // [token][layer][column]
     }
     if (B > 1U) {
         // the hasher keeps the Engram history of context 0, the sequence step() continues: its prompt if it is in the
@@ -2495,7 +2430,7 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
         for (const auto& sr : runs)
             if (sr.q == m.seqs[0].get()) r0 = &sr;
         m.hasher->reset();
-        (void)m.hasher->hash_sequence(r0 ? r0->tokens : std::span<const std::uint32_t>(m.seq0().last_tokens));
+        (void)m.hasher->hash_sequence(r0 ? r0->history() : std::span<const std::uint32_t>(m.seq0().last_tokens));
     }
     std::vector<std::uint32_t> engram_li(c.num_hidden_layers, ~0U);
     for (std::uint32_t li = 0; li < elayers; ++li) engram_li[c.engram_layer_ids[li]] = li;
@@ -2628,15 +2563,19 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
     };
 
     // graph runs: the layer segments after the warm-up runs (captured on the first graph run of a T)
-    const bool use_graphs = o.graphs && m.runs_done >= o.graph_warmup_runs;
+    const bool use_graphs = o.graphs && m.runs_done >= o.graph_warmup_runs &&
+        std::none_of(items.begin(), items.end(), [](const auto& item) { return !item.embeds.empty(); });
     result.graphs = use_graphs;
     auto& G = m.graphs;
     if (use_graphs) {
         const void* ebase = Q->engram_host.get();
-        if (G.T != T || G.engram != ebase) {
+        // A one-item batch chooses its own context and effective attention arithmetic.
+        if (G.T != T || G.context != Q || G.engram != ebase || G.fast_attention != fa) {
             G.clear();
             G.T = T;
+            G.context = Q;
             G.engram = ebase;
+            G.fast_attention = fa;
             G.a.assign(c.num_hidden_layers, nullptr);
             G.b.assign(c.num_hidden_layers, nullptr);
             G.b_weights.assign(c.num_hidden_layers, {});
@@ -2713,8 +2652,9 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
             bind(i);
             DeviceBuffer<std::uint32_t> dtok(T);
             STRIX_CUDA_CHECK(cudaMemcpyAsync(dtok.get(), runs[i].tokens.data(), std::size_t{T} * 4U, cudaMemcpyHostToDevice, st));
-            F16Weights table{m.file->device_f16("token_embd.weight"), c.vocab_size, H};
+            F16Weights table{m.token_embedding, c.vocab_size, H};
             enqueue_embed({table, dtok.get(), T, stream, nullptr}, st);
+            Q->image.splice(items[i].embeds, runs[i].extras, stream, st);
             STRIX_CUDA_CHECK(cudaStreamSynchronize(st));
         }
     bind(0);
@@ -3257,6 +3197,7 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
             rv.weight = {lw.router, g.experts, H};
             rv.bias = lw.bias;
             rv.bias_image = lw.bias_image;
+            if (!runs[cur].extras.empty()) rv.image_rows = Q->image.flags.get() + r0;
             rv.top_k = K;
             rv.route_scale = g.route_scale;
             rv.scores = m.router_scores.get();
@@ -3397,7 +3338,8 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
             m.streamer->release(layer, st);  // after hc_post, as the provider
         } else {
             const auto t_wait = std::chrono::steady_clock::now();
-            const ExpertWeights w = m.experts->acquire(layer, st);
+            const bool external = static_cast<bool>(o.routed_site);  // the caller's routed experts: no expert bytes here
+            const ExpertWeights w = external ? ExpertWeights{} : m.experts->acquire(layer, st);
             result.layers[layer].expert_wait_ms = static_cast<float>(seconds_since(t_wait) * 1e3);
             mk.wait_end = mark();
             for (std::size_t si = 0; si < B; ++si) {
@@ -3416,6 +3358,22 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
             segment(*gb, [&] {
             op("moe");
             chunks(o0, MC, [&](std::uint32_t r0, std::uint32_t n) {
+                if (external) {
+                    CudaMoeSite site;
+                    site.layer = layer;
+                    site.rows = n;
+                    site.stream = st;
+                    site.x = a8_at(Q->xa, r0, n);
+                    site.ids = Q->ids.get() + std::size_t{r0} * K;
+                    site.weights = Q->route_w.get() + std::size_t{r0} * K;
+                    site.shared = Q->shared.get() + std::size_t{r0} * H;
+                    site.raw = m.raw.get();
+                    site.y = Q->y.get() + std::size_t{r0} * H;
+                    site.workspace = {m.moe_ws.get(), m.moe_ws.size()};
+                    site.x_f32 = Q->x.get() + std::size_t{r0} * H;
+                    o.routed_site(site);
+                    return;
+                }
                 if (o.fast_moe && n >= 64U) {
                     MoeFastLayerView f;
                     f.shape = m.moe_shape;
@@ -3470,7 +3428,7 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
             }
             });  // segment B
             }  // prompts (segment B)
-            m.experts->release(layer, st);  // after hc_post (the slot frees one small kernel later than before)
+            if (!external) m.experts->release(layer, st);  // after hc_post (the slot frees one small kernel later than before)
         }
         } else {
             mk.wait_end = mark();
@@ -3610,7 +3568,8 @@ std::vector<CudaPrefillResult> CudaPrefill::run_contexts(std::span<const CudaBat
         q.last_T = base + runs[si].T;
         q.last_rows = runs[si].T;
         if (long_mode) q.last_tokens.assign(m.request_tokens.begin(), m.request_tokens.begin() + q.last_T);
-        else q.last_tokens.assign(runs[si].tokens.begin(), runs[si].tokens.end());
+        else q.last_tokens.assign(runs[si].history().begin(), runs[si].history().end());
+        q.has_splice = !runs[si].extras.empty();
         q.last_next = results[si].next_token;
         if (ctx[si] == 0U) {  // context 0 is the decode sequence: a fresh prefill, no step pending
             m.last_row = runs[si].T - 1U;
@@ -3677,6 +3636,7 @@ void CudaPrefill::capture_state(attn::ExportCapture& out) {
     // export_state()'s sequence: item 0 of the last run / run_batch (context 0 after a run(), a step or an import)
     const std::size_t k = m.last_batch_ctx.empty() ? 0U : m.last_batch_ctx[0];
     const auto& q = *m.seqs[k];
+    require(!q.has_splice, "image state needs a multimodal snapshot");
     if (q.last_T == 0U) throw std::logic_error("ds41 cuda prefill: capture_state before a run");
     try {
         q.attn->capture_state(m.o.first_layer, m.o.end_layer, q.last_T, k == 0U ? m.last_row : q.last_rows - 1U, q.last_tokens, q.last_next, out, m.st);  // as export_state()
@@ -3699,6 +3659,7 @@ deepseek41::AttentionState CudaPrefill::export_state(std::size_t item) const {
     if (item >= m.last_batch_ctx.size()) throw std::logic_error("ds41 cuda prefill: export_state before a run (or no such batch item)");
     const std::size_t k = m.last_batch_ctx[item];
     const auto& q = *m.seqs[k];
+    require(!q.has_splice, "image state needs a multimodal snapshot");
     if (q.last_T == 0U) throw std::logic_error("ds41 cuda prefill: export_state before a run");
     // the last row's selection: a prefill's is the one of its last row (the caches hold one selection per row of the
     // run or pass: q.last_rows); context 0 (the decode sequence) may have continued with steps: last_row
@@ -3714,7 +3675,7 @@ std::uint32_t CudaPrefill::context_positions(std::size_t k) const noexcept {
 }
 
 // ================================================================================================ incremental decode
-// A step of R rows on the LayerCore buffers (R <= decode_rows) and the attention's decode sequence
+// A step of R rows on the LayerCore buffers (R <= step_capacity) and the attention's decode sequence
 // (AttentionState::enqueue_layer): the same kernels, in the same order, as the reference's decode step; the attention
 // caches the prefill (or an import) left are continued in place (ring slots by position, compressed entries by
 // position / ratio, the ratio-2 carry). The step is cut into segments at its Engram layers (one launch each): the host reads
@@ -3739,6 +3700,7 @@ std::uint32_t CudaPrefill::position() const noexcept { return impl_->seq0().last
 std::uint32_t CudaPrefill::next_token() const noexcept { return impl_->seq0().last_next; }
 std::uint32_t CudaPrefill::cand_stride() const noexcept { return impl_->seq0().attn->cand_stride(); }
 void CudaPrefill::set_decode_graphs(bool on) noexcept { impl_->o.decode_graphs = on; }
+void CudaPrefill::set_dense_onfly_prompt(bool prompt) noexcept { impl_->onfly_prompt = prompt; }
 void CudaPrefill::clear_decode_graphs() noexcept {
     (void)cudaDeviceSynchronize();
     if (impl_->dec) impl_->dec->graphs.clear();
@@ -3753,7 +3715,7 @@ void CudaPrefill::set_sequences(std::uint32_t count) {
     require(count >= 1U, "at least one sequence slot");
     require(m.sequence == 0U, "set_sequences with slot 0 selected");
     if (m.dec) {
-        m.dec->drain_engram();
+        m.dec->cancel_pending_engram(m);
         const auto slots = std::max<std::size_t>(1, m.sequences.size());
         if (count != slots) {
             STRIX_CUDA_CHECK(cudaDeviceSynchronize());
@@ -3779,7 +3741,7 @@ void CudaPrefill::select_sequence(std::uint32_t slot) {
     auto& m = *impl_;
     require(slot < std::max<std::size_t>(m.sequences.size(), 1U), "no such sequence slot");
     if (slot == m.sequence) return;
-    if (m.dec) m.dec->drain_engram();                   // a prefetch belongs to the selected sequence's next token
+    if (m.dec) m.dec->cancel_pending_engram(m);
     STRIX_CUDA_CHECK(cudaStreamSynchronize(m.st));      // nothing still reads the selected slot's buffers
     m.swap_sequence(m.sequences[m.sequence]);           // the selected slot back into its entry
     m.swap_sequence(m.sequences[slot]);                 // the new one into the fields
@@ -3790,12 +3752,13 @@ std::uint32_t CudaPrefill::sequence() const noexcept { return impl_->sequence; }
 
 void CudaPrefill::reset_sequence() {
     auto& m = *impl_;
-    if (m.dec) m.dec->drain_engram();
+    if (m.dec) m.dec->cancel_pending_engram(m);
     STRIX_CUDA_CHECK(cudaDeviceSynchronize());
     m.seq0().attn->reset(m.st);
     STRIX_CUDA_CHECK(cudaStreamSynchronize(m.st));
     m.seq0().last_T = 0;
     m.seq0().last_tokens.clear();
+    m.seq0().has_splice = false;
     m.seq0().last_next = 0;
     m.last_row = 0;
     m.last_step_rows = 0;
@@ -3815,13 +3778,14 @@ void import_state_long(CudaPrefill::Impl& m, const deepseek41::AttentionState& s
     for (const auto token : state.tokens) require(token < m.cfg.vocab_size, "import_state token outside vocabulary");
     for (auto l = m.o.first_layer; l < m.o.end_layer; ++l)
         require(!m.plan[l].owns_index || state.layers[l].topk_known, "import_state needs known producer selections");
-    if (m.dec) m.dec->drain_engram();
+    if (m.dec) m.dec->cancel_pending_engram(m);
     STRIX_CUDA_CHECK(cudaDeviceSynchronize());
     if (m.o.cone) q.attn->set_decoder_row0(0U);
     q.attn->import_state(state, m.st);
     q.last_T = state.position;
     q.last_rows = 1U;  // import stores the last known selection at physical row zero
     q.last_tokens = state.tokens;
+    q.has_splice = false;
     q.last_next = state.next_token;
     m.last_batch_ctx = {0U};
     m.last_row = 0;  // the selection row export_state() / capture_state() read for context 0
@@ -3829,18 +3793,21 @@ void import_state_long(CudaPrefill::Impl& m, const deepseek41::AttentionState& s
 }
 }  // namespace
 
-void CudaPrefill::reserve_decode_buffers() {
+cudaStream_t CudaPrefill::step_stream() const noexcept { return impl_->st; }
+
+void CudaPrefill::reserve_decode_buffers(bool sections) {
     auto& m = *impl_;
     require(m.o.pass_rows == 0U, "decode buffers need pass_rows 0");
-    if (!m.dec) m.dec = std::make_unique<Impl::Decode>();
+    if (!m.dec) m.dec = std::make_unique<Impl::Decode>(m.decode_alloc_options);
     auto& d = *m.dec;
     const auto a = at::decode_allocations(m.decode_alloc_options);
     if (!d.router_counters.size()) {
         d.router_counters.resize(a.bytes("router_counters") / sizeof(std::uint32_t));
         d.router_counters.zero();
     }
-    const auto engram_bytes = m.cfg.engram_layer_ids.size() * std::size_t{m.o.decode_rows} * m.g.engram_cols * 264U;
-    if (!d.engram.size() && engram_bytes) d.engram.resize(engram_bytes);
+    const auto engram_bytes = m.cfg.engram_layer_ids.size() * std::size_t{m.o.step_capacity()} * m.g.engram_cols * 264U;
+    if (!d.engram.size() && engram_bytes) d.engram.resize(engram_bytes, m.o.routed_overlay != nullptr);
+    if (!sections) return;
     if (!d.sec_dev.size()) d.sec_dev.resize(a.bytes("sec_dev"));
     if (!d.sec_host.size()) d.sec_host.resize(a.bytes("sec_dev"), true);
 }
@@ -3850,12 +3817,13 @@ void CudaPrefill::import_state(const deepseek41::AttentionState& state) {
     if (m.o.pass_rows != 0U) return import_state_long(m, state);  // a long-context object: continued by extend()
     require(state.position >= 1U && state.position < m.o.max_positions, "imported position 1..max_positions - 1");
     require(state.tokens.size() == state.position, "imported state: tokens of every position");
-    if (m.dec) m.dec->drain_engram();
+    if (m.dec) m.dec->cancel_pending_engram(m);
     STRIX_CUDA_CHECK(cudaDeviceSynchronize());
     m.seq0().attn->import_state(state, m.st);
     // the index sources' last selection is not imported: the next step selects again
     m.seq0().last_T = state.position;
     m.seq0().last_tokens = state.tokens;
+    m.seq0().has_splice = false;
     m.seq0().last_next = state.next_token;
     m.last_row = 0;
     m.last_step_rows = 0;
@@ -3914,9 +3882,18 @@ void CudaPrefill::write_candidates(std::uint32_t rows, const std::uint8_t* in) {
     STRIX_CUDA_CHECK(cudaMemcpy(m.seq0().attn->candidates(), in, std::size_t{rows} * m.seq0().attn->cand_stride(), cudaMemcpyHostToDevice));
 }
 
-CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const CudaStepIo& io) {
+CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const CudaStepIo& step_io) {
     auto& m = *impl_;
     const auto& o = m.o;
+    CudaStepIo routed_io;
+    const bool options_site = o.routed_site && !step_io.moe_site;
+    if (options_site) {
+        routed_io = step_io;
+        routed_io.moe_site = o.routed_site;
+        routed_io.moe_site_graphs = o.routed_site_graphs;
+        routed_io.moe_site_epoch = o.routed_site_epoch;
+    }
+    const CudaStepIo& io = options_site ? routed_io : step_io;
     const auto& c = m.cfg;
     const auto& g = m.g;
     const auto t_step = std::chrono::steady_clock::now();
@@ -3928,11 +3905,17 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     const auto R = static_cast<std::uint32_t>(tokens.size());
     const std::uint32_t P = m.seq0().last_T;
     require(P >= 1U || m.fresh, "step after a run(), an import_state() or a reset_sequence()");
-    require(R >= 1U && R <= o.decode_rows, "step rows 1..decode_rows");
+    const bool sweep = !io.prompt_experts.empty() || static_cast<bool>(io.prompt_layer_acquire);
+    require(!sweep || (m.sweep && !io.moe_site && !io.sections_cut &&
+            (io.prompt_layer_acquire || io.prompt_experts.size() == std::size_t{o.end_layer} * c.n_routed_experts)),
+            "invalid prompt sweep binding");
+    require(!io.routed_prompt || ((o.routed_overlay || o.routed_site) && io.moe_site && !io.moe_site_graphs && !io.sections_cut),
+            "invalid routed prompt binding");
+    require(R >= 1U && R <= (sweep || io.routed_prompt ? o.prompt_rows : o.decode_rows), "step exceeds phase row capacity");
     require(P + R <= o.max_positions, "step positions below max_positions");
     for (const auto t : tokens) require(t < c.vocab_size, "token outside the vocabulary");
     release_idle_preload();  // defer_idle_preload: end the run state the last run() left held (as the next run would)
-    if (!m.dec) m.dec = std::make_unique<Impl::Decode>();
+    if (!m.dec) m.dec = std::make_unique<Impl::Decode>(m.decode_alloc_options);
     auto& D = *m.dec;
     if (D.router_counters.size() == 0U) {
         D.router_counters.resize(at::decode_allocations(m.decode_alloc_options).bytes("router_counters") / sizeof(std::uint32_t));
@@ -3948,7 +3931,14 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     cudaStream_t st = m.st;
     auto& core = *m.core;
     auto& b = core.buffers();
+    float* const raw = b.shared_storage ? b.logits.get() : m.raw.get();
     CudaStepResult result;
+    require(embed || io.embeds.empty(), "image step needs the embedding stage");
+    io.embeds.validate(R, H);
+    const auto extras = io.embeds.empty() ? std::vector<std::uint8_t>{} : io.embeds.extras_rows(R);
+    const auto history_token = [&](unsigned r) {
+        return !extras.empty() && extras[r] ? ds41::engram_dead_token(tokens[r]) : tokens[r];
+    };
     result.position = P;
     result.rows = R;
 
@@ -3957,7 +3947,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     std::vector<std::uint32_t> engram_li(c.num_hidden_layers, ~0U);
     for (std::uint32_t li = 0; li < elayers; ++li) engram_li[c.engram_layer_ids[li]] = li;
     const std::size_t erow_bytes = std::size_t{ecols} * 264U;
-    if (D.engram.size() < std::size_t{elayers} * o.decode_rows * erow_bytes) D.engram.resize(std::size_t{elayers} * o.decode_rows * erow_bytes);
+    if (D.engram.size() < std::size_t{elayers} * o.step_capacity() * erow_bytes) D.engram.resize(std::size_t{elayers} * o.step_capacity() * erow_bytes, o.routed_overlay != nullptr);
 
     bool resident = true;
     for (std::uint32_t l = first; l < stop; ++l) resident = resident && m.tiers[l] == ExpertTier::device;
@@ -3965,17 +3955,17 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     // the caller's routed-expert site combines in the EP order (hot mode); the expert-TP order and the trellis
     // shared expert are not qualified with it
     require(!hooked || !o.expert_tp, "a moe_site hook does not combine with expert_tp");
-    require(resident || hooked || o.decode_sparse_experts, "a step over non-resident expert layers needs decode_sparse_experts");
+    require(sweep || resident || hooked || o.decode_sparse_experts, "a step over non-resident expert layers needs decode_sparse_experts");
 
     // host parameters of the step (read by the step's own copies)
-    auto* hpos = reinterpret_cast<std::uint64_t*>(D.params.get() + Impl::Decode::kParamsPos);
-    auto* htok = reinterpret_cast<std::uint32_t*>(D.params.get() + Impl::Decode::kParamsTokens);
-    auto* hcand = reinterpret_cast<std::uint32_t*>(D.params.get() + Impl::Decode::kParamsCand);
+    auto* hpos = reinterpret_cast<std::uint64_t*>(D.params.get());
+    auto* htok = reinterpret_cast<std::uint32_t*>(D.params.get() + D.param_rows * 8U);
+    auto* hcand = reinterpret_cast<std::uint32_t*>(D.params.get() + D.param_rows * 12U);
     for (std::uint32_t r = 0; r < R; ++r) {
         hpos[r] = P + r;
         htok[r] = tokens[r];
     }
-    const std::size_t io_bytes = std::size_t{o.decode_rows} * (SR + 24U) * 4U;
+    const std::size_t io_bytes = std::size_t{o.step_capacity()} * (SR + 24U) * 4U;
     if (!embed) {
         if (D.io_in.size() < io_bytes) D.io_in.resize(io_bytes);
         std::memcpy(D.io_in.get(), io.stream_in, std::size_t{R} * SR * 4U);
@@ -3983,8 +3973,13 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     }
     const bool want_out = io.stream_out != nullptr || io.mix_out != nullptr || io.stream_view;
     if (want_out && D.io_out.size() < io_bytes) D.io_out.resize(io_bytes, true);
-    const bool want_logits = head && io.logits;
-    if (want_logits && D.logits.size() < std::size_t{o.decode_rows} * V * 4U) D.logits.resize(std::size_t{o.decode_rows} * V * 4U);
+    const bool last_head = io.routed_prompt && !io.logits && !io.prompt_all_tokens;
+    const std::uint32_t head_rows = last_head ? 1U : R;
+    const bool want_all_logits = head && io.logits;
+    const bool want_last_logits = head && !io.logits && io.logits_last_row;
+    const bool want_logits = want_all_logits || want_last_logits;
+    const std::size_t logits_buf_bytes = want_all_logits ? std::size_t{o.step_capacity()} * V * 4U : std::size_t{V} * 4U;
+    if (want_logits && D.logits.size() < logits_buf_bytes) D.logits.resize(logits_buf_bytes, o.routed_overlay != nullptr);
 
     // graphs
     const std::uint32_t bucket = (P + R - 1U) / o.decode_bucket;
@@ -3993,8 +3988,28 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     const std::uint32_t draft_first = io.draft_hidden ? (io.draft_hidden_first != ~0U ? io.draft_hidden_first : c.num_hidden_layers - 3U) : 0U;
     require(!io.draft_hidden_raw || io.draft_hidden, "draft_hidden_raw needs draft_hidden");
     require(!io.draft_hidden || (draft_first >= first && draft_first + 3U <= stop), "draft_hidden layers inside the step's layers");
+    // dense onfly: free -> every step on the images; keep -> decode steps only (prompt steps keep the Q8_0 bits)
+    const bool onfly = o.dense_onfly == DenseOnfly::free ||
+                       (o.dense_onfly == DenseOnfly::keep && !sweep && !io.routed_prompt && !m.onfly_prompt);
     const Impl::Decode::Key key{R, bucket, stop, !embed, want_out, timing, io.sections_cut, m.sequence, hooked, hooked ? io.moe_site_epoch : 0U,
-                                io.draft_hidden, draft_first, io.draft_hidden_raw};
+                                io.draft_hidden, draft_first, io.draft_hidden_raw, onfly};
+    // Prompt tiles (routed prompts and sweeps; eager, never captured, so the graph key needs no field). Decode / verify
+    // steps always keep the decode kernels.
+    //  - prompt_tile_kernels (EXACT, same bits): the router, the Engram projection, the dense Q8_0 x A8 sites and the
+    //    shared expert on the prefill-shape kernels (cuda_ds41_prefill_kernels.hpp, cuda_ds41_prefill_q8.hpp) from
+    //    prefill_kernels_min_rows / prefill_q8_min_rows rows.
+    //  - fast_dense (FAST, not the exact bits; cuda_ds41_dense_fast.hpp): the dense Q8_0 x A8 sites and the shared
+    //    expert on the relaxed int8 GEMM (over prompt_tile_kernels for those sites).
+    namespace fdn = ::strix::ds41::cuda::fast;
+    const bool prompt_tile = !onfly && (sweep || io.routed_prompt);
+    const bool fast_prompt = o.fast_dense && prompt_tile;
+    const bool pk_prompt = o.prompt_tile_kernels && prompt_tile && o.prefill_kernels && R >= o.prefill_kernels_min_rows;
+    const bool pq8_prompt = o.prompt_tile_kernels && prompt_tile && !fast_prompt && o.prefill_q8 && R >= o.prefill_q8_min_rows;
+    const auto q8_site = [&](const Q8A8View& v) {
+        if (fast_prompt) fdn::enqueue_q8_0_a8(v, st);
+        else if (pq8_prompt) pk::enqueue_q8_0_a8_rows(v, st);
+        else enqueue_q8_0_a8(v, st);
+    };
     // ---- boundary sections of the cut: which sources, where they land in the staging / pinned buffers
     struct SecKv {
         std::uint32_t layer, ratio, n;
@@ -4050,7 +4065,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     auto& cap_ptr = D.graphs[key];
     if (!cap_ptr) cap_ptr = std::make_unique<Impl::Decode::Captured>();
     auto& cap = *cap_ptr;
-    const bool use_graphs = o.decode_graphs && (hooked ? io.moe_site_graphs : resident) && !o.stream_hashes && cap.eager_steps >= o.decode_graph_warmup;
+    const bool use_graphs = extras.empty() && !sweep && o.decode_graphs && (hooked ? io.moe_site_graphs : resident) && !o.stream_hashes && cap.eager_steps >= o.decode_graph_warmup;
     result.graphs = use_graphs;
     bool capturing = false;
 
@@ -4106,10 +4121,16 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
         }
         if (engram_li[layer] != ~0U) {
             op("engram");
-            STRIX_CUDA_CHECK(cudaMemcpyAsync(b.engram_rows.get(), D.engram.get() + std::size_t{engram_li[layer]} * o.decode_rows * erow_bytes,
-                                             std::size_t{R} * erow_bytes, cudaMemcpyHostToDevice, st));
+            const auto offset = std::size_t{engram_li[layer]} * o.step_capacity() * erow_bytes;
             EngramView e;
-            e.row_bytes = b.engram_rows.get();
+            // Keep the gated pack's demand queue independent of later segments.
+            // As in the prompt sweep, wait_engram has already published these rows.
+            if (o.routed_overlay && o.decode_graphs) e.row_bytes = D.engram.device() + offset;
+            else {
+                STRIX_CUDA_CHECK(cudaMemcpyAsync(b.engram_rows.get(), D.engram.get() + offset,
+                                                 std::size_t{R} * erow_bytes, cudaMemcpyHostToDevice, st));
+                e.row_bytes = b.engram_rows.get();
+            }
             e.rows = R;
             e.cols = ecols;
             e.hidden = H;
@@ -4118,7 +4139,8 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             e.k_norm = w.engram_k_norm;
             e.stream = b.stream.get();
             e.workspace = b.workspace.get();
-            enqueue_engram(e, st);
+            if (pk_prompt) pk::enqueue_engram(e, st);
+            else enqueue_engram(e, st);
         }
         op(o.decode_fuse_hc ? "hc_norm_attn" : "hc_mix_attn");
         {
@@ -4151,18 +4173,26 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             else enqueue_norm(n, st);
         }
         op("qa_kv");
-        {
+        if (onfly) {
+            Nvfp4A8View v;
+            v.weight = w.qa_kv4.view();
+            v.count = b.qkv_stride;
+            v.x = b.xa.view();
+            v.x.rows = R;
+            v.out = b.qkv.get();
+            enqueue_nvfp4_a8(v, st);
+        } else {
             Q8A8View v;
             v.tiled = w.qa_kv.view();
             v.count = b.qkv_stride;
             v.x = b.xa.view();
             v.x.rows = R;
             v.out = b.qkv.get();
-            v.split_scratch = b.split_scratch.get();
-            v.split_scratch_floats = b.split_scratch.size();
+            v.split_scratch = b.split_storage().get();
+            v.split_scratch_floats = b.split_storage().size();
             if (o.decode_qakv_s1) v.split = 1U;
             v.pdl = o.decode_pdl;
-            enqueue_q8_0_a8(v, st);
+            q8_site(v);
         }
         op("q_norm");
         {
@@ -4206,17 +4236,25 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             STRIX_CUDA_CHECK(cudaEventRecord(D.attn_join[layer]->e, side));
         }
         op("q_b");
-        {
+        if (onfly) {
+            Nvfp4A8View qb;
+            qb.weight = w.q_b4.view();
+            qb.count = g.q_out;
+            qb.x = b.qa.view();
+            qb.x.rows = R;
+            qb.out = b.q.get();
+            enqueue_nvfp4_a8(qb, st);
+        } else {
             Q8A8View qb;
             qb.tiled = w.q_b.view();
             qb.count = g.q_out;
             qb.x = b.qa.view();
             qb.x.rows = R;
             qb.out = b.q.get();
-            qb.split_scratch = b.split_scratch.get();
-            qb.split_scratch_floats = b.split_scratch.size();
+            qb.split_scratch = b.split_storage().get();
+            qb.split_scratch_floats = b.split_storage().size();
             qb.pdl = o.decode_pdl;
-            enqueue_q8_0_a8(qb, st);
+            q8_site(qb);
         }
         op("attention");
         if (o.decode_attn_fork) {
@@ -4231,44 +4269,72 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             auto oa = b.oa.view();
             oa.rows = R;
             enqueue_quantize_a8({b.o.get(), R, g.q_out, 0, oa}, st);
-            Q8A8View a;
-            a.tiled = w.o_a.view();
-            a.count = ol;
-            a.per_group = g.o_lora;
-            a.width = g.q_out / g.o_groups;
-            a.x = oa;
-            a.out = b.o_low.get();
-            a.split_scratch = b.split_scratch.get();
-            a.split_scratch_floats = b.split_scratch.size();
-            a.pdl = o.decode_pdl;
-            enqueue_q8_0_a8(a, st);
-            auto la = b.la.view();
-            la.rows = R;
-            enqueue_quantize_a8({b.o_low.get(), R, ol, 0, la}, st);
-            for (std::uint32_t h = 0; h < (o.decode_ob_one ? 1U : 2U); ++h) {
-                Q8A8View v;
-                v.tiled = w.o_b.view();
+            if (onfly) {  // o_a grouped, A8, o_b over the full K in one launch; hc_expand below
+                Nvfp4A8View a;
+                a.weight = w.o_a4.view();
+                a.count = ol;
+                a.per_group = g.o_lora;
+                a.x = oa;
+                a.out = b.o_low.get();
+                enqueue_nvfp4_a8(a, st);
+                auto la = b.la.view();
+                la.rows = R;
+                enqueue_quantize_a8({b.o_low.get(), R, ol, 0, la}, st);
+                Nvfp4A8View v;
+                v.weight = w.o_b4.view();
                 v.count = H;
-                v.k_offset = h * half;
-                v.width = half;
-                v.x = {la.codes + h * half, la.deltas + h * half / 32U, la.sums + h * half / 32U, R, half, ol};
+                v.x = la;
                 v.out = b.y.get();
-                v.accumulate = h > 0;
-                if (o.decode_ob_one) v.k_halves = 2U;  // both halves, same bits
-                if (o.decode_ob_one && o.decode_ob_expand) {  // the hc_expand below, in the epilogue
-                    v.hc_residual = b.stream.get();
-                    v.hc_mixes = b.mix_attn.get();
-                    v.hc_out = b.stream.get();
-                    v.hc_hidden = H;
+                enqueue_nvfp4_a8(v, st);
+            } else {
+                Q8A8View a;
+                a.tiled = w.o_a.view();
+                a.count = ol;
+                a.per_group = g.o_lora;
+                a.width = g.q_out / g.o_groups;
+                a.x = oa;
+                a.out = b.o_low.get();
+                a.split_scratch = b.split_storage().get();
+                a.split_scratch_floats = b.split_storage().size();
+                a.pdl = o.decode_pdl;
+                q8_site(a);
+                auto la = b.la.view();
+                la.rows = R;
+                enqueue_quantize_a8({b.o_low.get(), R, ol, 0, la}, st);
+                if (fast_prompt) {  // both K halves in one call; hc_expand below
+                    Q8A8View v;
+                    v.tiled = w.o_b.view();
+                    v.count = H;
+                    v.x = la;
+                    v.out = b.y.get();
+                    fdn::enqueue_q8_0_a8(v, st);
                 }
-                v.split_scratch = b.split_scratch.get();
-                v.split_scratch_floats = b.split_scratch.size();
-                v.pdl = o.decode_pdl;
-            enqueue_q8_0_a8(v, st);
+                for (std::uint32_t h = 0; h < (fast_prompt ? 0U : pq8_prompt ? 2U : o.decode_ob_one ? 1U : 2U); ++h) {
+                    Q8A8View v;
+                    v.tiled = w.o_b.view();
+                    v.count = H;
+                    v.k_offset = h * half;
+                    v.width = half;
+                    v.x = {la.codes + h * half, la.deltas + h * half / 32U, la.sums + h * half / 32U, R, half, ol};
+                    v.out = b.y.get();
+                    v.accumulate = h > 0;
+                    if (o.decode_ob_one && !pq8_prompt) v.k_halves = 2U;  // both halves, same bits
+                    if (o.decode_ob_one && o.decode_ob_expand && !pq8_prompt) {  // the hc_expand below, in the epilogue
+                        v.hc_residual = b.stream.get();
+                        v.hc_mixes = b.mix_attn.get();
+                        v.hc_out = b.stream.get();
+                        v.hc_hidden = H;
+                    }
+                    v.split_scratch = b.split_storage().get();
+                    v.split_scratch_floats = b.split_storage().size();
+                    v.pdl = o.decode_pdl;
+                    q8_site(v);
+                }
             }
         }
         op("hc_post");
-        if (!(o.decode_ob_one && o.decode_ob_expand)) enqueue_hc_expand({b.y.get(), 0, b.stream.get(), b.mix_attn.get(), R, H, b.stream.get()}, st);
+        if (onfly || fast_prompt || pq8_prompt || !(o.decode_ob_one && o.decode_ob_expand))
+            enqueue_hc_expand({b.y.get(), 0, b.stream.get(), b.mix_attn.get(), R, H, b.stream.get()}, st);
         mark(layer, 1);
         op(o.decode_fuse_hc ? "hc_norm_ffn" : "hc_mix_ffn");
         {
@@ -4301,7 +4367,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             else enqueue_norm(n, st);
         }
         // decode_shared_fork: the fork point is here, before the router (the shared expert reads only the norm's A8)
-        const bool shared_fork = o.decode_shared_fork && hooked;
+        const bool shared_fork = o.decode_shared_fork && (hooked || sweep);
         if (shared_fork) {
             if (!D.shared_side) D.shared_side = std::make_unique<Stream>();
             while (D.shared_fork.size() <= layer) {
@@ -4318,12 +4384,14 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             rv.weight = {w.router, g.experts, H};
             rv.bias = w.bias;
             rv.bias_image = w.bias_image;
+            if (!extras.empty()) rv.image_rows = m.seq0().image.flags.get();
             rv.top_k = g.top_k;
             rv.route_scale = g.route_scale;
             rv.scores = b.scores.get();
             rv.ids = b.route_ids.get();
             rv.weights = b.route_w.get();
-            if (o.decode_router_v2 && router_v2_supported(rv)) enqueue_router_v2(rv, D.router_counters.get(), st);
+            if (pk_prompt) pk::enqueue_router(rv, st);
+            else if (o.decode_router_v2 && router_v2_supported(rv)) enqueue_router_v2(rv, D.router_counters.get(), st, true);
             else enqueue_router(rv, st);
         }
         const auto shared_expert = [&](cudaStream_t s) {
@@ -4364,7 +4432,10 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
                 linear(ts[2], m.tr_act.get(), b.shared.get());
             } else
 #endif
-            if (o.decode_fuse_shared && R == 1U) enqueue_shared_expert_fused(e, s);
+            if (onfly) enqueue_shared_expert_nvfp4(e, w.gate_up4.view(), w.down4.view(), s);
+            else if (fast_prompt) fdn::enqueue_shared_expert(e, s);
+            else if (pq8_prompt) pk::enqueue_shared_expert(e, s);
+            else if (o.decode_fuse_shared && R <= 8U) enqueue_shared_expert_fused(e, s);
             else enqueue_shared_expert(e, s);
         };
         if (shared_fork) {
@@ -4373,10 +4444,34 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             shared_expert(side);
             STRIX_CUDA_CHECK(cudaEventRecord(D.shared_join[layer]->e, side));
         }
-        if (hooked) {  // the caller's routed-expert site (it enqueues the shared expert, or joins its side branch)
+        if (sweep) {
+            op("prompt_sweep");
+            mark(layer, 2);
+            if (!shared_fork) shared_expert(st);
+            MoeLayerView v;
+            v.shape = m.moe_shape;
+            v.rows = R;
+            v.split = v.shape.experts / 2U;
+            v.x = b.xa.view();
+            v.x.rows = R;
+            v.x_f32 = b.x.get();
+            v.ids = b.route_ids.get();
+            v.route_weights = b.route_w.get();
+            v.shared = b.shared.get();
+            v.raw = raw;
+            v.y = b.y.get();
+            v.workspace = m.moe_ws.get();
+            v.capacity = o.step_capacity();
+            m.sweep->enqueue(v, *m.reader, m.extents[layer].offset,
+                io.prompt_layer_acquire
+                    ? std::span<const ExpertWeights>{}
+                    : io.prompt_experts.subspan(std::size_t{layer} * v.shape.experts, v.shape.experts),
+                shared_fork ? D.shared_join[layer]->e : nullptr, st, layer, io.prompt_layer_acquire);
+        } else if (hooked) {  // the caller's routed-expert site (it enqueues the shared expert, or joins its side branch)
             op("moe_site");
             mark(layer, 2);
             CudaMoeSite site;
+            if (io.routed_prompt) site.prompt_position = P;
             site.layer = layer;
             site.rows = R;
             site.stream = st;
@@ -4385,7 +4480,8 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             site.ids = b.route_ids.get();
             site.weights = b.route_w.get();
             site.shared = b.shared.get();
-            site.raw = m.raw.get();
+            site.workspace = {m.moe_ws.get(), m.moe_ws.size()};
+            site.raw = raw;
             site.y = b.y.get();
             if (shared_fork) site.shared_join = D.shared_join[layer]->e;
             else site.shared_expert = shared_expert;
@@ -4396,7 +4492,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
                 site.hc_pre_carry = o.decode_fuse_hc ? b.pre_carry.get() : nullptr;
             }
             site.x_f32 = b.x.get();
-            site.route_other = [&core, &b, &g, &o, &D, R, H](std::uint32_t ly, std::uint32_t k, float* sc, std::uint32_t* ids, float* wts, cudaStream_t s2) {
+            site.route_other = [&core, &b, &g, &o, &D, &m, &extras, R, H](std::uint32_t ly, std::uint32_t k, float* sc, std::uint32_t* ids, float* wts, cudaStream_t s2) {
                 const auto& w2 = core.weights(ly);
                 RouterView rv;
                 rv.x = b.x.get();
@@ -4404,6 +4500,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
                 rv.weight = {w2.router, g.experts, H};
                 rv.bias = w2.bias;
                 rv.bias_image = w2.bias_image;
+                if (!extras.empty()) rv.image_rows = m.seq0().image.flags.get();
                 rv.top_k = k;
                 rv.route_scale = g.route_scale;
                 rv.scores = sc;
@@ -4464,14 +4561,15 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             v.split = m.split;
             v.x = b.xa.view();
             v.x.rows = R;
+            v.x_f32 = b.x.get();
             v.ids = b.route_ids.get();
             v.route_weights = b.route_w.get();
             v.shared = b.shared.get();
-            v.raw = m.raw.get();
+            v.raw = raw;
             v.raw1 = o.expert_tp ? m.raw1.get() : nullptr;  // ds41-expert-tp2-i1152-v1 sum order (decode steps)
             v.y = b.y.get();
             v.workspace = m.moe_ws.get();
-            v.capacity = o.decode_only ? o.decode_rows : o.moe_chunk_rows;  // the rows moe_ws / raw were sized for
+            v.capacity = o.decode_only ? o.step_capacity() : o.moe_chunk_rows;  // the rows moe_ws / raw were sized for
             enqueue_moe_layer(v, st);
         }
         }  // hooked
@@ -4504,7 +4602,8 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             STRIX_CUDA_CHECK(cudaMemcpyAsync(D.pos.get(), hpos, std::size_t{R} * 8U, cudaMemcpyHostToDevice, st));
             if (embed) {
                 STRIX_CUDA_CHECK(cudaMemcpyAsync(b.tokens.get(), htok, std::size_t{R} * 4U, cudaMemcpyHostToDevice, st));
-                enqueue_embed({{m.file->device_f16("token_embd.weight"), V, H}, b.tokens.get(), R, b.stream.get(), b.pre_carry.get()}, st);
+                enqueue_embed({{m.token_embedding, V, H}, b.tokens.get(), R, b.stream.get(), b.pre_carry.get()}, st);
+                m.seq0().image.splice(io.embeds, extras, b.stream.get(), st);
             } else {
                 STRIX_CUDA_CHECK(cudaMemcpyAsync(b.stream.get(), D.io_in.get(), std::size_t{R} * SR * 4U, cudaMemcpyHostToDevice, st));
                 STRIX_CUDA_CHECK(
@@ -4544,8 +4643,8 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             }
             if (head) {
                 op("head");
-                core.head(st);
-                store_mapped(hcand, b.candidates.get(), std::size_t{R} * 12U, st);
+                core.head(st, last_head);
+                store_mapped(hcand, b.candidates.get(), std::size_t{head_rows} * 12U, st);
                 op("end");
             }
         }
@@ -4599,7 +4698,8 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             if (l < stop) step_li.push_back(engram_li[l]);
         }
     if (file_engram && !D.engram_io)
-        D.engram_io = std::make_unique<EngramIoThread>(*m.engram_reader, std::size_t{o.engram_cache_mb} * (std::size_t{1} << 20) / 264U);
+        D.engram_io = std::make_unique<EngramIoThread>(*m.engram_reader, std::size_t{o.engram_cache_mb} * (std::size_t{1} << 20) / 264U,
+                                                        o.engram_overlap);
     // the job of `nrows` rows `rows` ([row][layer][column]) of the Engram layers `lis` into D.engram from row `r0` on
     // (r0 = 1: row 0 came with a prefetch; its records stay in the re-read check)
     const auto submit_engram = [&](const std::vector<std::uint64_t>& rows, std::uint32_t nrows, const std::vector<std::uint32_t>& lis,
@@ -4608,7 +4708,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
         std::vector<std::uint8_t*> outs(lis.size());
         for (std::size_t i = 0; i < lis.size(); ++i) {
             const std::uint32_t li = lis[i];
-            outs[i] = D.engram.get() + (std::size_t{li} * o.decode_rows + r0) * erow_bytes;
+            outs[i] = D.engram.get() + (std::size_t{li} * o.step_capacity() + r0) * erow_bytes;
             offs[i].resize(std::size_t{nrows} * ecols);
             for (std::uint32_t r = 0; r < nrows; ++r)
                 for (std::uint32_t k = 0; k < ecols; ++k) {
@@ -4631,7 +4731,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     bool prefetched = false, row0 = false;
     if (D.pf_pending) {
         D.pf_pending = false;
-        const bool same = P == D.pf_position && tokens[0] == D.pf_token;
+        const bool same = P == D.pf_position && history_token(0) == D.pf_token;
         prefetched = R == 1U && same;
         row0 = R > 1U && same;  // a window whose row 0 was prefetched: rows 1..R-1 follow
         if (!prefetched && !row0) {
@@ -4649,18 +4749,29 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
         const std::uint32_t r0 = row0 ? 1U : 0U;
         std::vector<std::uint64_t> all(std::size_t{R - r0} * per);
         for (std::uint32_t r = r0; r < R; ++r)
-            m.hasher->push(tokens[r], std::span<std::uint64_t>(all.data() + std::size_t{r - r0} * per, per));
+            m.hasher->push(history_token(r), std::span<std::uint64_t>(all.data() + std::size_t{r - r0} * per, per));
         if (file_engram) {
             if (D.engram_io) {
                 const auto tw = std::chrono::steady_clock::now();
-                D.engram_io->wait_idle();  // the previous job (row 0's prefetch: its rows are complete after this)
+                if (row0) {
+                    // row 0's prefetched records stay in D.engram for this window: its job must have succeeded (the
+                    // next submit forgets its error); a failed prefetch retires the pushed rows and fails the step
+                    try {
+                        D.engram_io->wait_idle_checked();
+                    } catch (...) {
+                        m.hasher->truncate(P);
+                        throw;
+                    }
+                } else {
+                    D.engram_io->wait_idle();  // no previous job's records are used (a dropped one drained above)
+                }
                 const double waited = seconds_since(tw);
                 result.engram_wait_seconds += waited;
                 result.engram_wait_first_seconds += waited;
             }
             submit_engram(all, R - r0, step_li, r0);
         } else {
-            for (const auto li : step_li) std::memset(D.engram.get() + std::size_t{li} * o.decode_rows * erow_bytes, 0, std::size_t{R} * erow_bytes);
+            for (const auto li : step_li) std::memset(D.engram.get() + std::size_t{li} * o.step_capacity() * erow_bytes, 0, std::size_t{R} * erow_bytes);
         }
     }
     // the job's layers (a prefetched job has every Engram layer of the object, in order)
@@ -4679,18 +4790,35 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     if (use_graphs)  // capture + instantiate before anything of the step runs (nothing of the gated step spins yet)
         for (std::size_t j = 0; j < nseg; ++j) capture_segment(j);
     STRIX_CUDA_CHECK(cudaEventRecord(D.start->e, st));
+    if (io.before_segments) io.before_segments(st);
     for (std::size_t j = 0; j < nseg; ++j) {
         wait_engram(cuts[j]);
         run_segment(j);
     }
+    if (io.after_segments) io.after_segments(st);
     STRIX_CUDA_CHECK(cudaEventRecord(D.done->e, st));
+    // Outside capture, so the same graph serves either download policy. Keep
+    // device_ms bounded by done and wait once for the last requested output.
+    if (want_logits) {
+        if (io.transform_last_row)
+            io.transform_last_row(b.logits.get() + std::size_t{head_rows - 1U} * V, V, st);
+        const float* src = want_all_logits ? b.logits.get() : b.logits.get() + std::size_t{head_rows - 1U} * V;
+        const std::size_t copy_bytes = want_all_logits ? std::size_t{R} * V * 4U : std::size_t{V} * 4U;
+        if (o.routed_overlay && o.decode_graphs) store_mapped(D.logits.get(), src, copy_bytes, st);
+        else STRIX_CUDA_CHECK(cudaMemcpyAsync(D.logits.get(), src, copy_bytes, cudaMemcpyDeviceToHost, st));
+        STRIX_CUDA_CHECK(cudaEventRecord(D.logits_ready->e, st));
+    }
     result.enqueue_seconds = seconds_since(t_step);
     if (io.after_launch) io.after_launch();  // the caller's host work while the step runs
-    wait_event(D.done->e, o.decode_spin);
+    // engram_overlap: the job's end and the next token's prefetch as soon as the step's work is done (hcand is stored
+    // before D.done), while the logits download completes; otherwise after the last requested output
+    const bool engram_early = o.engram_overlap && want_logits;
+    wait_event(want_logits && !engram_early ? D.logits_ready->e : D.done->e, o.decode_spin);
     if (!use_graphs) ++cap.eager_steps;
     if (file_engram && job_li.size() == step_li.size()) {
-        // every layer of the job is in already (the segments waited for each)
-        D.engram_io->wait_idle();
+        // every layer of the job is in already (the segments waited for each); an error after the last layer's release
+        // (the staged reader's cache insertion) surfaces here
+        D.engram_io->wait_idle_checked();
         result.engram_seconds = D.engram_io->last_seconds();
         result.engram_issue_seconds = D.engram_io->last_issue_seconds();
         if (!D.check_offsets.empty()) {
@@ -4707,7 +4835,7 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
             D.check_offsets.clear();
         }
     }
-    // prefetch: the rows of the greedy token of a one-row head step, issued before the downloads and the caller's work
+    // Prefetch the greedy row before host result processing and the caller's work.
     if (head && R == 1U && file_engram && o.engram_prefetch && hcand[2] != 0U && P + 1U < o.max_positions) {
         const std::uint32_t next = hcand[1];
         std::vector<std::uint64_t> rows(per);
@@ -4717,20 +4845,24 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
         D.pf_position = P + 1U;
         D.pf_token = next;
     }
+    if (engram_early) wait_event(D.logits_ready->e, o.decode_spin);
 
     // ---- results
     if (head) {
-        result.tokens.resize(R);
-        for (std::uint32_t r = 0; r < R; ++r) {
+        result.tokens.resize(head_rows);
+        for (std::uint32_t r = 0; r < head_rows; ++r) {
             if (hcand[r * 3U + 2U] == 0U) throw std::runtime_error("ds41 cuda decode: non-finite logits");
             result.tokens[r] = hcand[r * 3U + 1U];
         }
-        if (want_logits) {
-            STRIX_CUDA_CHECK(cudaMemcpyAsync(D.logits.get(), b.logits.get(), std::size_t{R} * V * 4U, cudaMemcpyDeviceToHost, st));
-            STRIX_CUDA_CHECK(cudaStreamSynchronize(st));
+        if (want_all_logits) {
             const auto* L = reinterpret_cast<const float*>(D.logits.get());
             result.logits.assign(L, L + std::size_t{R} * V);
+            result.logits_rows = R;
             for (std::uint32_t r = 0; r < R; ++r) result.logits_fnv.push_back(fnv_bytes(L + std::size_t{r} * V, std::size_t{V} * 4U));
+        } else if (want_last_logits) {
+            const auto* L = reinterpret_cast<const float*>(D.logits.get());
+            result.logits.assign(L, L + std::size_t{V});
+            result.logits_rows = 1U;
         }
     }
     if (want_out) {
@@ -4789,7 +4921,11 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     }
     // ---- the sequence advances
     m.seq0().last_T = P + R;
-    m.seq0().last_tokens.insert(m.seq0().last_tokens.end(), tokens.begin(), tokens.end());
+    if (extras.empty()) m.seq0().last_tokens.insert(m.seq0().last_tokens.end(), tokens.begin(), tokens.end());
+    else {
+        for (unsigned r = 0; r < R; ++r) m.seq0().last_tokens.push_back(history_token(r));
+        m.seq0().has_splice = true;
+    }
     if (head) m.seq0().last_next = result.tokens.back();
     m.last_batch_ctx.assign(1, 0U);
     m.last_row = R - 1U;
@@ -4823,7 +4959,7 @@ void CudaPrefill::prefetch_engram(std::uint32_t token) {
     }
     const std::uint32_t ecols = m.g.engram_cols, elayers = static_cast<std::uint32_t>(c.engram_layer_ids.size());
     const std::size_t per = std::size_t{elayers} * ecols, erow_bytes = std::size_t{ecols} * 264U;
-    if (D->engram.size() < std::size_t{elayers} * o.decode_rows * erow_bytes) return;  // no step has sized the buffer
+    if (D->engram.size() < std::size_t{elayers} * o.step_capacity() * erow_bytes) return;  // no step has sized the buffer
     D->engram_io->wait_idle();  // one job at a time
     std::vector<std::uint32_t> lis;  // the object's Engram layers in layer order (as the head step's prefetch)
     for (std::uint32_t l = o.first_layer; l < o.end_layer; ++l)
@@ -4835,7 +4971,7 @@ void CudaPrefill::prefetch_engram(std::uint32_t token) {
     std::vector<std::uint8_t*> outs(lis.size());
     for (std::size_t i = 0; i < lis.size(); ++i) {
         const std::uint32_t li = lis[i];
-        outs[i] = D->engram.get() + std::size_t{li} * o.decode_rows * erow_bytes;
+        outs[i] = D->engram.get() + std::size_t{li} * o.step_capacity() * erow_bytes;
         offs[i].resize(ecols);
         for (std::uint32_t k = 0; k < ecols; ++k) {
             const std::uint64_t row = rows[std::size_t{li} * ecols + k];

@@ -33,29 +33,40 @@ admission and tier defaults. CLI and serving publish the resolved values through
 `strix::levers`. Use `levers::raw()` or governed `envcfg` accessors in consumers and
 inspect `--print-effective-config` to check which values the route applied.
 
+The census misses `STRIX_MTP_RESIDENT_WINDOW` because the runtime passes its name to
+`envcfg::flag` through the `mtp_resident_window_env` constant. See the
+[resident verification control](engine/speculative/decode-defaults.md#resident-verify-windows-on-by-default)
+for route admission, defaults and rollback.
+
 ## Profiles and automatic admission
 
-`--profile exact|fast|turbo` sets the requested tier. EXACT (also spelled `default` where
-supported) preserves the engine's declared reference identity. FAST enables qualified
-arithmetic in the regimes covered by its receipts. TURBO is opt-in and inherits eligible
-FAST rows. A TURBO addition needs evidence of a gain over FAST in that regime. The model's
-omitted-profile preset is separate from the explicit `default` alias. Some backends project
-TURBO onto their FAST column. The model manifests and native profile tables define the
-effective defaults. Select tiers and levers at runtime from one build. Each lever's own
-switch restores its incumbent in the selected tier. See the route notes for switches
-read at process start and the conditions under which a lower-tier choice is used.
+`--profile exact|fast|turbo` sets the requested tier. EXACT preserves the engine's declared reference
+identity (BASE where the engine names a device reference). FAST admits rows in their recorded regimes.
+TURBO is opt-in and inherits eligible FAST rows. Some backends project TURBO onto their FAST column.
+Each lever's own switch restores its incumbent in the selected tier.
 
-| Model | Omitted profile in model data | Tier and backend details |
+With an omitted profile, `strix run` and asset-based `strix-serve` normally apply the TOML preset.
+A backend listed for the selection in `[presets.native_resolution]` resolves it in the native executable.
+The top-level launcher and shell accept `exact`, `fast`, `turbo` and `quality`. On native parsers that
+accept the explicit word `default`, it aliases EXACT. Use the same entry point for inspection and execution.
+
+| Model | TOML `presets.default` | Omission and tier details |
 |---|---|---|
-| Qwen3.8-Flash-Next | FAST | [HIP and CUDA](models/qwen3.8/README.md#tier-defaults) |
+| Qwen4-35B-A3B | EXACT | HIP launch, serve and direct decode with a recognized Qwen4 target resolve EXACT. Explicit EXACT goes through native HIP. See [tier defaults](models/qwen4-35b-a3b.md#tier-defaults). |
+| Qwen3.8-Flash-Next | FAST | Native HIP also resolves FAST. See [HIP and CUDA](models/qwen3.8/README.md#tier-defaults). |
 | Qwen3.8-27B | FAST | [HIP and CUDA](models/qwen3.8-27b/README.md#tier-defaults) |
 | DeepSeek V4.1 Flash | FAST | [HIP pair and CUDA](models/deepseek-v4.1/production-defaults.md#product-profiles) |
 | GLM-5.3 Flash | FAST | [HIP pair and CUDA](models/glm-5.3/README.md#tier-defaults) |
 | MiniMax M3.1 Flash | FAST | [HIP pair](models/minimax-m3.1/README.md#tier-defaults) |
-| Hy4-flash | FAST | [HIP](models/hy4-flash/README.md#tier-defaults) |
-| Inkling 2 Mini | EXACT | [HIP and CUDA](models/inkling2-mini/README.md#tier-defaults) |
-| Nemotron 3.5 Bolt E4B | FAST | [Gemma4-family HIP](models/nemotron-3.5-bolt-e4b/README.md#profiles) |
-| ERNIE 5.5 Flash Preview | EXACT | [Inventory and host binding](models/ernie-5.5-flash-preview/engine-bind.md#tier-defaults) |
+| Hy4-flash | FAST | Native HIP rank and HTTP resolve FAST. See [route admission](models/hy4-flash/README.md#serving-routes). |
+| Inkling 2 Mini | FAST | Native HIP and CUDA generation resolve FAST. See [tier defaults](models/inkling2-mini/README.md#tier-defaults). |
+| Inkling 2 Small | FAST | [Host inspection](models/inkling2-small/README.md). Generation and serving are pending. |
+| Nemotron 3.5 Bolt E4B | FAST | Preset-driven launch uses FAST. Native Gemma4 decode and serve use EXACT. See [profiles](models/nemotron-3.5-bolt-e4b/README.md#profiles). |
+| ERNIE 5.5 Flash Preview | FAST | Native HIP rank and HTTP resolve FAST. See [tier defaults](models/ernie-5.5-flash-preview/engine-bind.md#tier-defaults). |
+
+The [shared resolver](../src/profile/model_preset.cpp) also supports opt-in
+[quality presets with extra depth](engine/loop-and-quality.md) for models that declare them.
+Native family-specific quality modes, such as Nemotron's EXL3 selection, are described in the model guide.
 
 ### Inspect the effective configuration
 
@@ -239,7 +250,7 @@ the shared tiled core (`src/core`) landed, with the same bits.
 | `STRIX_MMX_MODEL_FORMAT=fast_i4` | minimax | `exl3` | Draft lossy prefill: each MoE layer is converted to INT4 during prefill in two reusable buffers (+3.6 GiB); decode stays on EXL3. See [MiniMax grouped prefill](minimax-grouped-prefill.md#draft-fast_i4). |
 | `STRIX_MM_IU4_LAYERS` | minimax | unset | Explicit absolute MoE layers for transient IU4 prefill, for example `38-59`. This selection overrides `STRIX_MMX_FAST_I4_EXL3_LAYERS`. `none` disables IU4. An explicit `STRIX_MMX_MODEL_FORMAT=exl3` takes precedence. |
 | `STRIX_DS41_PREFILL_LEASE=1`, `STRIX_DS41_ENGRAM_DEVICE_READY=1`, `STRIX_DS41_SEED_EARLY=1` | deepseek | off | Prefill structure options (lease-fenced exchange, per-layer Engram readiness, early draft seed). Same bits; no gain measured yet. |
-| `STRIX_DS41_PREFILL_LEASE_PERSIST=1` | deepseek | off | With `STRIX_DS41_PREFILL_LEASE=1`: the lease's Channel stays resident between prefill runs (drained and idle while the communicator owns the transport) instead of one Channel per run; a run that ends without a drain discards it. Each leased run first exchanges one control message in which the ranks pair their Channels (generation, persist flag): a resident Channel is reused only when both ranks offer the same generation on the same transport, stream and rank, otherwise both start a fresh one (a one-sided failure or release never leaves the peer waiting on a stale Channel); `DevicePrefill::release_lease()` drops it. Same payload exchanges and bits; ownership rules in `strix/deepseek41_prefill_lease.hpp` (`strix-deepseek41-prefill-lease-tests`). Not device-qualified. |
+| `STRIX_DS41_PREFILL_LEASE_PERSIST=1` | deepseek | off | Each distributed prefill first exchanges a versioned offer on the communicator. Both ranks must enable `STRIX_DS41_PREFILL_LEASE=1` and be eligible to use a Channel. A veto keeps both on the communicator. Persistent Channels stay idle after draining. Reuse requires two matching generations on unchanged bindings. An unclean end or `DevicePrefill::release_lease()` drops the resident Channel. See `strix/dist/transport_lease.hpp` and `strix-deepseek41-prefill-lease-tests`. Device qualification is pending. |
 
 ### Debug only
 
@@ -357,6 +368,8 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_MMX_PREFILL_TAIL_STREAM` | minimax | 1 | [mm-pf-tail-stream](optimizations.md#mm-pf-tail-stream) |
 | `STRIX_MMX_PREFILL_PIPE_TAIL` | minimax | 1 | [mm-pf-pipe-tail](optimizations.md#mm-pf-pipe-tail) |
 | `STRIX_MM_PFX` | minimax | on | [mm-rank-pfx](optimizations.md#mm-rank-pfx) |
+| `STRIX_MM_W4A4_CACHE_LAYERS=N` / `auto` | minimax | 0 (off) | Opt-in, same bits as the uncached W4A4 pass. With `STRIX_MOE_EXPERT_GEMM=w4a4`, keeps the encoded 4-bit codes of up to N A4 layers resident (routed + shared bank, `exl3_rot::Pass` slots, primed at load in ascending layer order), so those layers never run `moe-w4a4-encode` again on any prompt or turn. MiniMax per rank: about 1.83 GB per layer. `auto` takes as many as fit; N is capped the same way: at most (free device memory - reserve) / bytes per layer. On an allocation failure every slot is freed and the pass keeps the one layer scratch. The load log line `w4a4 code cache` reports requested / resident / reason. Not measured on a device yet. |
+| `STRIX_MM_W4A4_CACHE_RESERVE` | minimax | max(device/8, 4 GiB) | Bytes kept free after the `STRIX_MM_W4A4_CACHE_LAYERS` slots (K/M/G/T suffixes). |
 | `STRIX_MM_PFX_CHUNK` | minimax | 4194304 | [mm-pfx-chunk](optimizations.md#mm-pfx-chunk) |
 | `STRIX_MM_PFX_JOINED` | minimax | 1 | [mm-pfx-joined](optimizations.md#mm-pfx-joined) |
 | `STRIX_MM_PF_ASYNC_START` | minimax | ON | [minimax-grouped-prefill.md](minimax-grouped-prefill.md) |
@@ -369,7 +382,7 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_MM_PF_KV_TILE` | minimax | auto | [mm-pf-kv-tile](optimizations.md#mm-pf-kv-tile) |
 | `STRIX_MM_PF_LATE_SRC_FENCE` | minimax | ON | [minimax-grouped-prefill.md](minimax-grouped-prefill.md) |
 | `STRIX_MM_PF_MSA_BATCH` | minimax | 1 | [mm-pf-msa-batch](optimizations.md#mm-pf-msa-batch) |
-| `STRIX_MM_FAST_PREFILL=1` | minimax | off | Opt-in. Profile `mm-fast-pf-v2` (governed rows `src/minimax/engine/mm_profile_table.hpp`, shared bundle rules `include/strix/fast_profile.hpp`): `STRIX_MM_PF_MSA_FLASH=1` on layers 40-59 = `msa-flash-bf16-l40-v1` plus `STRIX_MM_PF_ROUTER_WMMA=1` on layers 40-59 = `mm-pf-router-wmma-v1` (v2), EXL3 MoE base only (not selected with `STRIX_MMX_MODEL_FORMAT=fast_i4`); a set member wins, `0` beats the bundle. Both ranks must agree; active policies enter the session-cache identity. Changes logits. The following measurements are for `mm-fast-pf-v1` (MSA flash layers 40-59, router WMMA OFF), not v2; v2 complete-bundle qualification is not established here. Device (EXL3 pair, unchanged gate KL <= 0.02, top-1 >= 93 %, dNLL <= 0.01, 256 rows per prompt): 8K PASS (KL 0.0012), 32K PASS (two prompts, KL 0.0029); TTFT with the defaults 8K 12.47 -> 11.92 s, 32K 50.91 -> 48.06 s. `STRIX_MM_PF_MSA_FLASH_LAYERS=30-59` (`msa-flash-bf16-l30-v1`) passes at 8K (KL 0.0076, 11.41 s) but fails at 32K (dNLL +0.012 / +0.016): prompts of at most 8K tokens only, never selected by the bundle. |
+| `STRIX_MM_FAST_PREFILL=1` | minimax | off | Opt-in. Profile `mm-fast-pf-v2` (governed rows `src/minimax/engine/mm_profile_table.hpp`, shared bundle rules `include/strix/fast_profile.hpp`): `STRIX_MM_PF_MSA_FLASH=1` on layers 40-59 = `msa-flash-bf16-l40-v1` plus `STRIX_MM_PF_ROUTER_WMMA=1` on layers 40-59 = `mm-pf-router-wmma-v1` (v2), EXL3 MoE base only (not selected with `STRIX_MMX_MODEL_FORMAT=fast_i4` or `STRIX_MOE_EXPERT_GEMM=w4a4`); a set member wins, `0` beats the bundle; on those I4 bases an explicit `STRIX_MM_PF_MSA_FLASH_LAYERS` is an explicit request for the flash member (admitted, ungated in that combination; the router member stays EXL3-only). Both ranks must agree; active policies enter the session-cache identity. Changes logits. The following measurements are for `mm-fast-pf-v1` (MSA flash layers 40-59, router WMMA OFF), not v2; v2 complete-bundle qualification is not established here. Device (EXL3 pair, unchanged gate KL <= 0.02, top-1 >= 93 %, dNLL <= 0.01, 256 rows per prompt): 8K PASS (KL 0.0012), 32K PASS (two prompts, KL 0.0029); TTFT with the defaults 8K 12.47 -> 11.92 s, 32K 50.91 -> 48.06 s. `STRIX_MM_PF_MSA_FLASH_LAYERS=30-59` (`msa-flash-bf16-l30-v1`) passes at 8K (KL 0.0076, 11.41 s) but fails at 32K (dNLL +0.012 / +0.016): prompts of at most 8K tokens only, never selected by the bundle. |
 | `STRIX_MM_PF_ROUTER_WMMA` | minimax | on in `STRIX_MM_FAST_PREFILL=1` (`mm-fast-pf-v2`); off otherwise | FAST `mm-pf-router-wmma-v1`: the prefill router product (128 x 6144) of the MoE layers in `STRIX_MM_PF_ROUTER_WMMA_LAYERS` (default 40-59) on the shared dense FP16 WMMA core (`src/core/f16_dense_tall.hpp`, guarded store; rows with a non-finite sum get the exact chain); sigmoid, bias and selection unchanged. Gate vs exact (EXL3 pair, 256 rows per prompt): 8K KL 0.0020, top-1 99.0 %; 32K KL 0.0029 / 0.0035. Layers 20-59 (KL 0.084) and 0-59 (KL 0.58) fail. Kernel trace 8K: router -27 ms per rank (exposed). `0` opts out; both ranks must agree. |
 | `STRIX_MM_PF_ROUTER_WMMA_LAYERS` | minimax | 40-59 | Layer set of the FAST router product (read only while it runs; part of the cache identity). |
 | `STRIX_F16_MATRIX_FORM` | glm, minimax | auto | Launch form of the guarded matrix product of the shared dense FP16 core (`plan`, `narrow4`, `wide16`); `auto` = the adapter's choice (MiniMax router: `narrow4` up to 1,536 rows, `wide16` above; GLM router: `narrow4`). Diagnostics only. |
@@ -408,6 +421,7 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_QPF2K_INDEX_BATCH` | qwen | ON | [exact-indexer-projection-batching](optimizations.md#exact-indexer-projection-batching) |
 | `STRIX_QPF2K_MOE_DA16` | qwen | 1 | [qwen-moe](optimizations.md#qwen-moe) |
 | `STRIX_QPF2K_MOE_DIRECT_B` | qwen | OFF; explicit candidate only | [qwen-moe-compressed-planes](optimizations.md#qwen-moe-compressed-planes) |
+| `STRIX_QPF2K_MOE_H_FP16` | qwen | OFF; FAST candidate (FP16 SwiGLU h with tile exponents) | [moe-swiglu-h](engine/prefill/moe-swiglu-h.md) |
 | `STRIX_QPF2K_MOE_HDR` | qwen | 1 | [qwen-moe-header-reuse](optimizations.md#qwen-moe-header-reuse) |
 | `STRIX_QPF2K_MOE_MC` | qwen | 1 (mode 1; mode 2 needs an explicit v... | [qwen-moe-merge-commit](optimizations.md#qwen-moe-merge-commit) |
 | `STRIX_QPF2K_MOE_ROUTE` | qwen | 14 | [qwen-moe](optimizations.md#qwen-moe) |
@@ -497,12 +511,14 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_HTTP_EAGER_SLOTS` | qwen | AUTO capacity; every slot built at start (0);... | [batched-decoding](engine/serving/serving.md#batched-decoding) |
 | `STRIX_MMX_LINEAR_V11` | minimax | 1 | [mm-linear-v11](optimizations.md#mm-linear-v11) |
 | `STRIX_MMX_PREFILL_PIPE_PAIR` | minimax | auto | [mm-pf-pipe-pair](optimizations.md#mm-pf-pipe-pair) |
+| `STRIX_MMX_PF_LDS_INPUT` | minimax | 1 | [mm-pf-lds-input](optimizations.md#mm-pf-lds-input) |
 | `STRIX_MM_XFER` | minimax | XFER on, PFX loaded, interleave on | [mm-routes](optimizations.md#mm-routes) |
-| `STRIX_MTP_JOINT_PLAN` | qwen | calibrated-c3 when STRIX_MTP_BATCH_JO... | [joint-plan-rule](engine/scheduling/joint-serving-windows.md#joint-plan-rule) |
-| `STRIX_MTP_JOINT_RULE_FILE` | qwen | calibrated-c3 when STRIX_MTP_BATCH_JO... | [joint-plan-rule](engine/scheduling/joint-serving-windows.md#joint-plan-rule) |
+| `STRIX_MTP_JOINT_PLAN` | qwen | calibrated-c3 when STRIX_MTP_BATCH_JOINT=1 | [joint-plan-rule](engine/scheduling/joint-serving-windows.md#joint-plan-rule) |
+| `STRIX_MTP_JOINT_RULE_FILE` | qwen | calibrated-c3 when STRIX_MTP_BATCH_JOINT=1 | [joint-plan-rule](engine/scheduling/joint-serving-windows.md#joint-plan-rule) |
 | `STRIX_MTP_PRIME_BATCH` | qwen | 64 rows (clamped to 8..128; 8 restores original batches) | [qwen-mtp-prime-rows](optimizations.md#qwen-mtp-prime-rows) |
 | `STRIX_MTP_PRIME_PROJ_ROWS` | qwen | 4 output rows per wave (1: one row per wave) | [qwen-mtp-prime-rows](optimizations.md#qwen-mtp-prime-rows) |
 | `STRIX_MTP_PRIME_ROWS` | qwen | ON (STRIX_MTP_PRIME_ROWS=0: disable) | [qwen-mtp-prime-rows](optimizations.md#qwen-mtp-prime-rows) |
+| `STRIX_MTP_PRIME_TAIL_STASH` | qwen | 1: a tail unit that finishes while the predictor rows of a single-pass block (the prompt's only block-owner unit) still run defers its own rows behind them (same rows, tokens and order; hides the single-pass T16K priming chain under every tail). A block-owner unit never defers. 2: also behind the last block of a multi-block prompt (no device receipt). 0: wait at the first tail | [qwen-prefill-pipe](optimizations.md#qwen-prefill-pipe) |
 | `STRIX_QSA_MTP_POOL` | qwen | 1 (eligible native MTP CLI, HTTP serv... | [qwen-qsa-mtp-pool](optimizations.md#qwen-qsa-mtp-pool) |
 
 ### Exact vs FAST (10)
@@ -591,8 +607,11 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_GLM_SERVE_SAMPLED_MTP` | glm | off | [glm-serve-sampled-mtp](optimizations.md#glm-serve-sampled-mtp) |
 | `STRIX_GLM_SERVE_PREFILL_UNITS` | glm | 1 | a long prompt admitted under load is cut into layer units, not token chunks; `0` = token chunks; [GLM page](models/glm-5.3/README.md) |
 | `STRIX_GLM_STEP_FLAG` | glm | 1 (engine default) | [glm-step-flag](optimizations.md#glm-step-flag) |
+| `STRIX_GLM_PF_MTP_TRIM` | glm | 1 (engine default) | [glm-pf-mtp-trim](optimizations.md#glm-pf-mtp-trim) |
+| `STRIX_GLM_PF_WIRE_BF16` | glm | on under FAST and TURBO on the two-rank pair | [glm-pf-wire-bf16](optimizations.md#glm-pf-wire-bf16) |
 | `STRIX_GLM_TIERB` | glm | fused | [glm-attn-tierb-fused](optimizations.md#glm-attn-tierb-fused) |
 | `STRIX_IU4_ONE_SWEEP` | qwen (27B HIP) | 1 | [qwen27-hip-decode-step](optimizations.md#qwen27-hip-decode-step) |
+| `STRIX_LOOP_LORA_GROUP` | qwen (27B HIP) | 1 | [qwen27-hip-loop-lora-group](optimizations.md#qwen27-hip-loop-lora-group) |
 | `STRIX_LM_HEAD_COHORT_LEAN` | qwen | 1 | [qwen-lm-head-cohort-lean](optimizations.md#qwen-lm-head-cohort-lean) |
 | `STRIX_LM_HEAD_ROWS_LEAN` | qwen | 2 | [qwen-lm-head-rows-lean](optimizations.md#qwen-lm-head-rows-lean) |
 | `STRIX_MINIMAX_GU4_SCALAR` | minimax | ON (build time) | [mm-gu4](optimizations.md#mm-gu4) |
@@ -646,7 +665,7 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_QSA_WINDOW_ATTN_V2` | qwen | 1 | [qwen-qsa-window-grouped-score](optimizations.md#qwen-qsa-window-grouped-score) |
 | `STRIX_QWEN_ALLON` | qwen | OFF (opt-in: STRIX_QWEN_ALLON=1 / exa... | [qwen-all-on-composition-profile](optimizations.md#qwen-all-on-composition-profile) |
 | `STRIX_QWEN_LEVER_EXT` | qwen | ON (unset = all; STRIX_QWEN_LEVER_EXT=0 restores the incumbent kernels) | [qwen-lever-ext](optimizations.md#qwen-lever-ext) |
-| `STRIX_QWEN_TAIL_LARGE` | qwen | tail-large | [qwen-rtx-tail-large](optimizations.md#qwen-rtx-tail-large) |
+| `STRIX_QWEN_TAIL_LARGE` | Qwen CUDA tests only | `tests/cuda/qwen_prefill_e2e.cu` | [qwen-rtx-tail-large](optimizations.md#qwen-rtx-tail-large) |
 | `STRIX_RELEASE_EVENTS` | qwen | ON | [operations/startup-preflight.md](operations/startup-preflight.md) |
 | `STRIX_ROUTER_STAGE_ACT` | qwen | ON | [qwen-router](optimizations.md#qwen-router) |
 | `STRIX_SERVE_HEALTH_RECORD` | qwen | ON | [operations/service-health.md](operations/service-health.md) |
@@ -664,3 +683,4 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_MOE_ROUTES_OUT` | qwen-rtx (shared MoE route tap) | off | FAST gate: record every router call's expert ids and weights to FILE; [route tap](../include/strix/moe/route_file.hpp) |
 | `STRIX_MOE_ROUTES_IN` | qwen-rtx (shared MoE route tap) | off | FAST gate: replay recorded ids and weights call by call (layer, rows, top-k must match); [route tap](../include/strix/moe/route_file.hpp) |
 | `STRIX_MOE_ROUTE_NULL` | qwen-rtx (shared MoE route tap) | off | FAST gate null control `LAYER[:SEED]`: layer's selected weights move by one FP32 ulp; [route tap](../include/strix/moe/route_file.hpp) |
+| `STRIX_MOE_ROUTE_HIST` | shared MoE route tap | off | Calibration: per (layer, expert) routed rows, sum and sum of squares of the selected weights, written to FILE as `strix-route-hist/v1` JSON when the segment closes; never changes a route; [route tap](../include/strix/moe/route_file.hpp) |

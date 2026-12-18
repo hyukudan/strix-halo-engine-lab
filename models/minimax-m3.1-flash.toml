@@ -1,6 +1,11 @@
 schema = "strix-model/v1"
 name = "minimax-m3.1-flash"
 
+[sampling]
+temperature = 1.0
+top_p = 0.95
+top_k = 40
+
 # Descriptive template for the explicit MiniMax adapter; no runner selection.
 [graph]
 template = "minimax-m3.1-flash"
@@ -93,9 +98,13 @@ levers = "fast"
 [presets.turbo]
 levers = "turbo"
 
-# Explicit experimental placement exposed for inspection pending the native adapter.
+# Native TP2 pair placement + explicit experimental placement.
 [multi_device]
 version = 1
+
+[multi_device.forms.tensor]
+ranks = 2
+wire = "reference"
 
 [multi_device.forms.hybrid_ep_tp]
 ranks = 2
@@ -103,6 +112,10 @@ components = ["moe"]
 expert_partition = "expert_ids"
 expert_schedule = "route-balanced"
 wire = "reference"
+
+[multi_device.regimes.pair]
+ranks = 2
+prefer = ["tensor"]
 
 # Engine-read switches of this model that a [multi_device] key is planned to replace (listed in the effective
 # config when set; they still act inside the engine).

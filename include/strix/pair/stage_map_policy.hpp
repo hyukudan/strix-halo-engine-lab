@@ -333,6 +333,7 @@ public:
     }
     void observe(std::size_t rank, double busy_ms, double work) {
         if (rank >= ms_per_unit_.size()) throw std::out_of_range("rank speed calibration: rank outside the world");
+        if (work == 0.0) return;  // A step without work cannot provide a cost per unit.
         const double sample = busy_ms / work;
         // An idle or unmeasured step is not a sample, nor is one whose speed (1 / sample) is not a finite number.
         if (!std::isfinite(sample) || !(sample > 0.0) || !std::isfinite(1.0 / sample)) return;

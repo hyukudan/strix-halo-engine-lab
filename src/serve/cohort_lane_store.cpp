@@ -4,16 +4,33 @@
 #include "strix/session/state_image.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <random>
 #include <stdexcept>
+#include <string_view>
+#include <system_error>
 #include <utility>
 
 namespace strix::serve {
 namespace {
 
 session::Policy home_policy(session::Policy policy) {
-    // A cohort lane's last prompt token is its first decode row: a restored prefix always leaves it.
+    // Ordinary lookups always leave a suffix. Only a separate, sealed leaf
+    // can supply the last row without another forward.
     policy.leave_one_token = true;
     return policy;
+}
+
+// Fixed positional images charge exactly the rows in the image. Never exceed
+// the declared cap, including for a corrupt on-disk token count.
+std::uint64_t turn_bound(const CohortRetention& retention, const CohortTurn& turn, std::uint64_t rows) {
+    const auto width = retention.fixed_prefill_row_bytes;
+    if (!width) return turn.max_state_bytes;
+    return rows <= turn.max_state_bytes / width ? rows * width : 0U;
 }
 
 CohortRetention checked(CohortBackend& backend, CohortRetention retention) {
@@ -30,7 +47,7 @@ CohortRetention checked(CohortBackend& backend, CohortRetention retention) {
 CohortLaneStore::CohortLaneStore(CohortBackend& backend, CohortRetention retention)
     : backend_(backend), retention_(checked(backend, std::move(retention))),
       lane_handle_(backend.lanes()), slot_lane_(backend.lanes(), UINT32_MAX),
-      resident_(backend.lanes()),
+      resident_(backend.lanes()), leaf_retained_(backend.lanes()),
       store_(backend.lanes(), 1U, hooks()), cache_(home_policy(retention_.policy), retention_.owner) {}
 
 CohortLaneStore::~CohortLaneStore() {
@@ -113,15 +130,50 @@ void CohortLaneStore::release(std::uint32_t lane) noexcept {
 }
 
 std::uint64_t CohortLaneStore::admit(std::uint32_t lane, const CohortRequest& request) {
+    return admit_impl(lane, request, nullptr, nullptr);
+}
+
+std::uint64_t CohortLaneStore::admit_with_leaf(std::uint32_t lane, const CohortRequest& request,
+        const session::PromptLeafKey& key, std::shared_ptr<const session::PromptLeaf>& leaf) {
+    leaf.reset();
+    return admit_impl(lane, request, &key, &leaf);
+}
+
+std::uint64_t CohortLaneStore::admit_impl(std::uint32_t lane, const CohortRequest& request,
+        const session::PromptLeafKey* key, std::shared_ptr<const session::PromptLeaf>* leaf) {
     if (lane >= lane_handle_.size()) throw std::out_of_range("cohort lane store: lane out of range");
     release(lane);  // a lane is fresh at admission: a lease left by an unretired request ends here
     const auto handle = store_.acquire();
     slot_lane_[handle.slot] = lane;
     lane_handle_[lane] = handle;
     const auto& prompt = request.prompt;
+    leaf_retained_[lane] = 0;
     const auto candidate = resident_prefix_rows(lane, request);
     const auto retained_prompt = std::exchange(resident_[lane], {}).prompt_rows;
-    if (!request.reuse || prompt.size() < 2U) return 0;
+    if (!request.reuse || request.prompt_scores || prompt.empty()) return 0;
+    if (key && !request.turn && prompt_mode()) {
+        auto hit = cache_.lookup_leaf(prompt, retention_.identity, *key);
+        if (hit && cache_.leaf_current(hit, prompt, retention_.identity, *key)) {
+            restore_rows_ = prompt.size();
+            try {
+                // restore_prompt checks store provenance and installs every
+                // rank or none. Alias the ledger lease until first selection.
+                if (store_.restore_prompt(handle, hit->state)) {
+                    *leaf = std::shared_ptr<const session::PromptLeaf>(hit, hit->leaf.get());
+                    leaf_retained_[lane] = 1;
+                    ++stats_.leaf_hits;
+                    ++stats_.hits;
+                    stats_.restored_rows += restore_rows_;
+                    return restore_rows_;
+                }
+                ++stats_.restore_declined;
+            } catch (...) {
+                ++stats_.restore_failed;
+                throw;
+            }
+        }
+    }
+    if (prompt.size() < 2U) return 0;
     if (resident_mode(request)) {
         std::uint64_t rows = 0;
         try {
@@ -149,42 +201,30 @@ std::uint64_t CohortLaneStore::admit(std::uint32_t lane, const CohortRequest& re
         return rows;
     }
     std::shared_ptr<const session::PrefixSnapshot> hit;
-    bool turn = false;
-    if (request.turn && turn_mode() && request.turn->metadata.known()) {
-        hit = cache_.lookup_turn(prompt, retention_.identity, request.turn->metadata);
-        turn = static_cast<bool>(hit);
-        const std::uint64_t align = std::max<std::uint64_t>(backend_.lane_restore_alignment(), 1U);
-        if (hit && hit->state.tokens.size() % align != 0U) hit = {};  // an unaligned end: the shared-rows path cuts it
-        if (!hit && backend_.decode_rows_reusable()) {
-            // the follow-up does not extend the whole turn (its template re-rendered the reply), or the turn ends off
-            // the backend's restore alignment: restore the rows it shares with the turn, cut to that alignment
-            // (positional lane state: a leading part of the captured rows; ids equal the cold run)
-            auto [partial, shared] = cache_.lookup_turn_prefix(prompt, retention_.identity, request.turn->metadata);
-            shared -= shared % align;
-            if (partial && shared != 0U) {
-                restore_rows_ = shared;
-                bool restored = false;
-                try {
-                    restored = store_.restore_prompt_prefix(handle, partial->state, shared);
-                } catch (const std::exception& ex) {
-                    ++stats_.restore_failed;
-                    throw std::runtime_error(std::string("cohort lane restore failed: ") + ex.what());
-                }
-                if (restored) {
-                    ++stats_.hits;
-                    ++stats_.turn_hits;
-                    stats_.restored_rows += shared;
-                    return shared;
-                }
-                ++stats_.restore_declined;
-            }
+    const bool turn = static_cast<bool>(request.turn);
+    std::uint64_t rows = 0;
+    if (turn && turn_mode() && request.turn->metadata.known()) {
+        const auto align = std::max<std::uint64_t>(backend_.lane_restore_alignment(), 1U);
+        if (!retention_.fixed_prefill_row_bytes) {
+            hit = cache_.lookup_turn(prompt, retention_.identity, request.turn->metadata);
+            if (hit && hit->state.tokens.size() % align != 0U) hit = {};
+            if (hit) rows = hit->state.tokens.size();
         }
-    } else if (!request.turn && prompt_mode()) {
-        hit = cache_.lookup(prompt, retention_.identity);
+        if (!hit && (retention_.fixed_prefill_row_bytes || backend_.decode_rows_reusable())) {
+            // A re-rendered turn can share only a prefix. A fixed positional
+            // image may include a matching reply that was never prefilled.
+            auto [partial, shared] = cache_.lookup_turn_prefix(prompt, retention_.identity, request.turn->metadata);
+            if (partial && retention_.fixed_prefill_row_bytes)
+                shared = std::min(shared, backend_.lane_prefill_rows(partial->state.ranks.front()));
+            rows = CohortPrefillPrefix::aligned(shared, align);
+            hit = std::move(partial);
+        }
+    } else if (!turn && prompt_mode()) {
+        hit = cache_.lookup(prompt, retention_.identity, key);
+        if (hit) rows = hit->state.tokens.size();
     } else {
-        return 0;  // nothing this request may restore: neither a hit nor a miss
+        return 0;  // neither a hit nor a miss
     }
-    const std::uint64_t rows = hit ? hit->state.tokens.size() : 0U;
     if (!hit || rows == 0U || rows > prompt.size() - 1U) {
         ++stats_.misses;
         return 0;
@@ -192,7 +232,7 @@ std::uint64_t CohortLaneStore::admit(std::uint32_t lane, const CohortRequest& re
     restore_rows_ = rows;
     bool restored = false;
     try {
-        restored = store_.restore_prompt(handle, hit->state);
+        restored = store_.restore_prompt_prefix(handle, hit->state, rows);
     } catch (const std::exception& ex) {
         // the lease is poisoned and the backend lane unusable: the request fails, retire releases both
         ++stats_.restore_failed;
@@ -229,14 +269,39 @@ std::shared_ptr<session::PrefixSnapshot> CohortLaneStore::capture(std::uint32_t 
     auto snap = std::make_shared<session::PrefixSnapshot>();
     snap->identity = retention_.identity;
     snap->state = store_.capture_prompt(handle);
+    if (const auto width = retention_.fixed_prefill_row_bytes; width &&
+        (capture_rows_ > UINT64_MAX / width || snap->state.bytes != capture_rows_ * width))
+        throw std::runtime_error("cohort capture: fixed-size state differs from its declared size");
     snap->attention_frontier = snap->recurrent_frontier = snap->state.consumed;
     return snap;
+}
+
+void CohortLaneStore::prompt_leaf(std::uint32_t lane, const CohortRequest& request,
+        std::span<const std::uint32_t> committed, std::shared_ptr<const session::PromptLeaf> leaf) noexcept {
+    if (!request.retain || request.turn || !prompt_mode() || !retention_.policy.store ||
+        !leaf || !std::ranges::equal(committed, request.prompt)) return;
+    try {
+        auto snapshot = capture(lane, committed);
+        if (cache_.admit_leaf(snapshot, std::move(leaf))) {
+            ++stats_.checkpoints;
+            ++stats_.leaves_kept;
+            leaf_retained_[lane] = 1;
+        }
+    } catch (...) {
+        ++stats_.capture_failed;
+    }
 }
 
 void CohortLaneStore::prompt_read(std::uint32_t lane, const CohortRequest& request,
                                   std::span<const std::uint32_t> committed) noexcept {
     if (!request.retain || request.turn || !prompt_mode() || !retention_.policy.store || committed.empty()) return;
     try {
+        if (const auto width = retention_.fixed_prefill_row_bytes) {
+            const auto rows = CohortPrefillPrefix::aligned(committed.size(), backend_.lane_restore_alignment());
+            if (!rows || rows > UINT64_MAX / width ||
+                !cache_.can_admit_prompt(retention_.identity, rows, rows * width)) return;
+            committed = committed.first(static_cast<std::size_t>(rows));
+        }
         if (cache_.admit(capture(lane, committed))) ++stats_.checkpoints;
     } catch (...) {
         ++stats_.capture_failed;
@@ -248,29 +313,36 @@ void CohortLaneStore::retire(std::uint32_t lane, const CohortRequest& request,
     forget_resident(lane);
     try {
         if (complete && request.retain && retention_.policy.store && !committed.empty()) {
+            const auto limit = backend_.lane_reuse_limit(lane);
+            if (limit < committed.size()) committed = committed.first(static_cast<std::size_t>(limit));
             if (resident_mode(request)) {
                 const auto prompt_rows = std::min(request.prompt.size(), committed.size());
                 const bool keep_reply = retention_.resident == CohortRetention::Resident::conversation &&
                                         request.retain_resident_reply;
-                backend_.capture(lane, keep_reply ? committed : committed.first(prompt_rows));
-                resident_[lane].prompt_rows = prompt_rows;
-                ++stats_.terminal_kept;
-            } else if (backend_.decode_rows_reusable() && request.turn && turn_mode()) {
+                const auto rows = retention_.fixed_prefill_row_bytes
+                    ? CohortPrefillPrefix::aligned(prompt_rows, backend_.lane_restore_alignment())
+                    : (keep_reply ? committed.size() : prompt_rows);
+                if (rows) {
+                    backend_.capture(lane, committed.first(static_cast<std::size_t>(rows)));
+                    resident_[lane].prompt_rows = std::min<std::uint64_t>(prompt_rows, rows);
+                    ++stats_.terminal_kept;
+                }
+            } else if (request.turn && turn_mode() &&
+                       (retention_.fixed_prefill_row_bytes || backend_.decode_rows_reusable())) {
                 const auto& turn = *request.turn;
-                if (!turn.metadata.known() || turn.max_state_bytes == 0U ||
-                    !cache_.can_admit_turn(retention_.identity, turn.metadata, committed.size(), turn.max_state_bytes)) {
-                    ++stats_.turn_refused;
-                } else if (auto credit = cache_.reserve_turn(retention_.identity, turn.metadata, committed.size(),
-                                                             turn.max_state_bytes)) {
+                const auto bound = turn_bound(retention_, turn, committed.size());
+                if (auto credit = bound ? cache_.reserve_turn(retention_.identity, turn.metadata, committed.size(), bound)
+                                        : PrefixStateCache::Reservation{}) {
                     auto snap = capture(lane, committed);
-                    if (snap->state.bytes > turn.max_state_bytes) throw std::runtime_error("turn exceeds its bound");
+                    if (snap->state.bytes > bound) throw std::runtime_error("turn exceeds its bound");
                     snap->turn = turn.metadata;
                     if (cache_.admit(std::move(snap), &credit)) ++stats_.turn_admitted;
                     else ++stats_.turn_refused;
                 } else {
                     ++stats_.turn_refused;
                 }
-            } else if (backend_.decode_rows_reusable() && !request.turn && prompt_mode()) {
+            } else if (!retention_.fixed_prefill_row_bytes && backend_.decode_rows_reusable() && !request.turn && prompt_mode() &&
+                       !(leaf_retained_[lane] && committed.size() == request.prompt.size())) {
                 if (cache_.admit(capture(lane, committed))) ++stats_.terminal_kept;
             }
         }
@@ -293,48 +365,292 @@ std::shared_ptr<const session::PrefixSnapshot> CohortLaneStore::named(std::span<
 }
 
 namespace {
-std::string turn_layout(const session::Identity& id, const session::TurnMetadata& turn) {
-    // every field that decides whether a saved turn may be restored here (identity, then the turn's own metadata)
-    return "cohort-lane-store-turn/v1|" + id.model + "|" + id.profile + "|" + id.state_format + "|" +
-           std::to_string(id.ranks) + "|" + turn.conversation + "|" + turn.template_id + "|" + turn.topology;
+namespace fs = std::filesystem;
+namespace image_io = session::state_image;
+
+constexpr std::string_view kManifestName = "manifest";
+constexpr std::string_view kGenerationPrefix = "gen-";
+constexpr std::string_view kTurnName = "turn";
+constexpr std::string_view kLaneName = "lane";
+constexpr std::string_view kAttachmentPrefix = "attachment.";
+constexpr std::size_t kGenerationChars = 16;
+
+// every field that decides whether a saved turn may be restored here (identity, then the turn's own metadata)
+std::string turn_key(const session::Identity& id, const session::TurnMetadata& turn) {
+    return id.model + "|" + id.profile + "|" + id.state_format + "|" + std::to_string(id.ranks) + "|" +
+           turn.conversation + "|" + turn.template_id + "|" + turn.topology;
+}
+// The turn file names its generation: a turn file moved under another manifest is another layout.
+std::string turn_layout(const session::Identity& id, const session::TurnMetadata& turn, const std::string& generation) {
+    return "cohort-lane-store-turn/v2|" + turn_key(id, turn) + "|" + generation;
+}
+std::string manifest_layout(const session::Identity& id, const session::TurnMetadata& turn) {
+    return "cohort-lane-store-manifest/v1|" + turn_key(id, turn);
+}
+
+struct SavedFile {
+    std::string name;  // within the generation directory
+    std::uint64_t bytes = 0, fnv = 0;
+    bool operator==(const SavedFile&) const = default;
+};
+
+bool plain_name(std::string_view name, std::size_t limit) {
+    if (name.empty() || name.size() > limit || name.front() == '.') return false;
+    return std::ranges::all_of(name, [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+    });
+}
+bool attachment_name(std::string_view name) { return plain_name(name, 64U) && name.find('.') == std::string_view::npos; }
+bool generation_name(std::string_view name) {
+    return name.size() == kGenerationChars &&
+           std::ranges::all_of(name, [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
+}
+
+SavedFile digest_of(std::string name, std::span<const std::byte> bytes) {
+    return {std::move(name), bytes.size(), image_io::fnv64(bytes)};
+}
+// A lane share can be as large as the lane state: digest it in pieces.
+SavedFile digest_file(const std::string& path, std::string name) {
+    std::ifstream in(fs::path(path), std::ios::binary);
+    if (!in) throw std::runtime_error("cohort lane store: cannot read " + name + " of the saved turn");
+    SavedFile out{std::move(name), 0U, image_io::fnv64({})};
+    std::vector<char> piece(std::size_t{1} << 20U);
+    while (in) {
+        in.read(piece.data(), static_cast<std::streamsize>(piece.size()));
+        const auto n = static_cast<std::size_t>(in.gcount());
+        out.fnv = image_io::fnv64(std::as_bytes(std::span(piece.data(), n)), out.fnv);
+        out.bytes += n;
+    }
+    if (in.bad()) throw std::runtime_error("cohort lane store: reading " + out.name + " of the saved turn failed");
+    return out;
+}
+
+struct Manifest {
+    std::string generation;
+    std::uint64_t position = 0;
+    std::vector<SavedFile> files;
+};
+
+std::vector<std::byte> encode_manifest(const Manifest& manifest, const std::string& layout) {
+    image_io::Image image;
+    image.layout = layout;
+    image.position = manifest.position;
+    image_io::Region generation{"generation", {}};
+    image_io::detail::put_raw(generation.bytes, manifest.generation.data(), manifest.generation.size());
+    image_io::Region files{"files", {}};
+    for (const auto& file : manifest.files) {
+        image_io::detail::put_u64(files.bytes, file.name.size());
+        image_io::detail::put_raw(files.bytes, file.name.data(), file.name.size());
+        image_io::detail::put_u64(files.bytes, file.bytes);
+        image_io::detail::put_u64(files.bytes, file.fnv);
+    }
+    image.regions.push_back(std::move(generation));
+    image.regions.push_back(std::move(files));
+    return image_io::encode(image);
+}
+
+Manifest decode_manifest(std::span<const std::byte> raw, const std::string& layout) {
+    const auto image = image_io::decode(raw, layout);
+    if (!image.tokens.empty() || image.regions.size() != 2U || image.regions[0].name != "generation" ||
+        image.regions[1].name != "files")
+        throw std::runtime_error("cohort lane store: the saved turn's manifest has another shape");
+    Manifest out;
+    out.position = image.position;
+    const auto& generation = image.regions[0].bytes;
+    out.generation.assign(reinterpret_cast<const char*>(generation.data()), generation.size());
+    if (!generation_name(out.generation))
+        throw std::runtime_error("cohort lane store: the saved turn's manifest names no generation");
+    image_io::detail::Reader reader(image.regions[1].bytes);
+    while (reader.left() != 0U) {
+        SavedFile file;
+        const auto name = reader.take(reader.u64("manifest file name"), "manifest file name");
+        file.name.assign(reinterpret_cast<const char*>(name.data()), name.size());
+        file.bytes = reader.u64("manifest file size");
+        file.fnv = reader.u64("manifest file digest");
+        // A file name is a plain name inside the generation directory, never a path.
+        if (!plain_name(file.name, 128U) ||
+            std::ranges::any_of(out.files, [&](const SavedFile& seen) { return seen.name == file.name; }))
+            throw std::runtime_error("cohort lane store: the saved turn's manifest names an invalid file");
+        out.files.push_back(std::move(file));
+    }
+    return out;
+}
+
+const SavedFile& recorded(const Manifest& manifest, std::string_view name) {
+    const auto it = std::ranges::find_if(manifest.files, [&](const SavedFile& file) { return file.name == name; });
+    if (it == manifest.files.end())
+        throw std::runtime_error("cohort lane store: the saved turn's manifest does not record " + std::string(name));
+    return *it;
+}
+void require_recorded(const Manifest& manifest, const SavedFile& found) {
+    if (!(recorded(manifest, found.name) == found))
+        throw std::runtime_error("cohort lane store: " + found.name + " is not the file of the saved turn's generation");
+}
+
+std::string new_generation(const std::string& directory) {
+    static std::atomic<std::uint64_t> sequence{0};
+    std::random_device entropy;
+    for (;;) {
+        std::uint64_t value = (std::uint64_t{entropy()} << 32U) ^ std::uint64_t{entropy()};
+        value ^= static_cast<std::uint64_t>(std::chrono::system_clock::now().time_since_epoch().count()) * 0x9E3779B97F4A7C15ULL;
+        value += sequence.fetch_add(1U, std::memory_order_relaxed);
+        char hex[kGenerationChars + 1U];
+        std::snprintf(hex, sizeof hex, "%016llx", static_cast<unsigned long long>(value));
+        std::string generation(hex, kGenerationChars);
+        // A generation directory is written once: never reuse a name that exists, published or abandoned.
+        if (!fs::exists(fs::path(directory) / (std::string(kGenerationPrefix) + generation))) return generation;
+    }
+}
+
+std::string generation_directory(const std::string& directory, const std::string& generation) {
+    return directory + "/" + std::string(kGenerationPrefix) + generation;
+}
+
+// The files of a lane share inside its generation directory, as names.
+std::vector<std::string> lane_file_names(const CohortBackend& backend, const std::string& generation_dir) {
+    const std::string prefix = generation_dir + "/";
+    std::vector<std::string> names;
+    for (const auto& path : backend.lane_state_local_files(prefix + std::string(kLaneName))) {
+        if (path.size() <= prefix.size() || path.compare(0U, prefix.size(), prefix) != 0 ||
+            !plain_name(std::string_view(path).substr(prefix.size()), 128U))
+            throw std::logic_error("cohort lane store: the backend names a lane state file outside its generation");
+        names.push_back(path.substr(prefix.size()));
+    }
+    if (names.empty()) throw std::logic_error("cohort lane store: the backend names no lane state file");
+    return names;
+}
+
+std::optional<Manifest> published(const std::string& directory, const std::string& layout) noexcept {
+    try {
+        std::vector<std::uint8_t> raw;
+        session::checkpoint_io::read(directory + "/" + std::string(kManifestName), raw,
+                                     session::checkpoint_io::DirectIo::buffered, false);
+        return decode_manifest(std::as_bytes(std::span(raw)), layout);
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+void remove_other_generations(const std::string& directory, const std::string& keep) noexcept {
+    std::error_code ec;
+    for (fs::directory_iterator it(fs::path(directory), ec), end; !ec && it != end; it.increment(ec)) {
+        const auto name = it->path().filename().string();
+        if (name.size() != kGenerationPrefix.size() + kGenerationChars || name.compare(0U, kGenerationPrefix.size(), kGenerationPrefix) != 0 ||
+            !generation_name(std::string_view(name).substr(kGenerationPrefix.size())) ||
+            name.compare(kGenerationPrefix.size(), std::string::npos, keep) == 0)
+            continue;
+        std::error_code removed;
+        if (it->is_directory(removed)) fs::remove_all(it->path(), removed);
+    }
 }
 } // namespace
 
-bool CohortLaneStore::save_turn(const CohortTurn& turn, const std::string& directory) {
+bool CohortLaneStore::save_turn(const CohortTurn& turn, const std::string& directory,
+                                std::span<const CohortTurnAttachment> attachments) {
     if (!turn_mode() || !turn.metadata.known() || !backend_.lane_state_files()) return false;
     const auto snap = cache_.latest_turn(retention_.identity, turn.metadata);
     if (!snap || snap->state.ranks.size() != 1U) return false;
-    session::checkpoint_io::create_directories(directory, true);
-    backend_.save_lane_state(snap->state.ranks.front(), directory + "/lane");
-    session::state_image::Image image;
-    image.layout = turn_layout(retention_.identity, turn.metadata);
+    for (std::size_t i = 0; i < attachments.size(); ++i)
+        if (!attachment_name(attachments[i].name) ||
+            std::ranges::any_of(attachments.first(i), [&](const auto& a) { return a.name == attachments[i].name; }))
+            throw std::invalid_argument("cohort lane store: invalid or repeated attachment name");
+    namespace io = session::checkpoint_io;
+    io::create_directories(directory, true);
+    const io::DirectoryLock writer(directory, io::LockMode::blocking);  // one saver per directory
+    Manifest manifest;
+    manifest.generation = new_generation(directory);
+    manifest.position = snap->state.consumed;
+    const auto generation_dir = generation_directory(directory, manifest.generation);
+    const auto layout = manifest_layout(retention_.identity, turn.metadata);
+    // Everything below writes inside the new generation directory. The published manifest and the generation it
+    // names are untouched until the manifest replacement, so a failure here costs only this directory.
+    struct Abandon {
+        const std::string& dir;
+        bool armed = true;
+        ~Abandon() {
+            std::error_code ec;
+            if (armed) fs::remove_all(fs::path(dir), ec);
+        }
+    } abandon{generation_dir};
+    io::create_directories(generation_dir, true);
+    backend_.save_lane_state(snap->state.ranks.front(), generation_dir + "/" + std::string(kLaneName));
+    for (auto& name : lane_file_names(backend_, generation_dir)) {
+        const auto path = generation_dir + "/" + name;
+        manifest.files.push_back(digest_file(path, std::move(name)));
+    }
+    image_io::Image image;
+    image.layout = turn_layout(retention_.identity, turn.metadata, manifest.generation);
     image.position = snap->state.consumed;
     image.tokens = snap->state.tokens;
-    const auto encoded = session::state_image::encode(image);
-    session::checkpoint_io::atomic_write(directory + "/turn", encoded);  // last: a turn file names a complete lane file
+    const auto encoded = image_io::encode(image);
+    io::atomic_write(generation_dir + "/" + std::string(kTurnName), encoded);
+    manifest.files.push_back(digest_of(std::string(kTurnName), encoded));
+    for (const auto& attachment : attachments) {
+        auto name = std::string(kAttachmentPrefix) + attachment.name;
+        io::atomic_write(generation_dir + "/" + name, attachment.bytes);
+        manifest.files.push_back(digest_of(std::move(name), attachment.bytes));
+    }
+    io::sync_directory(generation_dir, true);
+    try {
+        // The one publication: before it a load sees the previous generation, after it this one.
+        io::atomic_write(directory + "/" + std::string(kManifestName), encode_manifest(manifest, layout));
+    } catch (...) {
+        // A failure after the replacement (the parent's sync) leaves this generation published: keep its files.
+        if (const auto now = published(directory, layout); now && now->generation == manifest.generation) abandon.armed = false;
+        throw;
+    }
+    abandon.armed = false;
+    remove_other_generations(directory, manifest.generation);
     return true;
 }
 
-bool CohortLaneStore::load_turn(const CohortTurn& turn, const std::string& directory) {
+bool CohortLaneStore::load_turn(const CohortTurn& turn, const std::string& directory,
+                                std::vector<CohortTurnAttachment>* attachments) {
     if (!turn_mode() || !turn.metadata.known() || !backend_.lane_state_files()) return false;
+    namespace io = session::checkpoint_io;
+    const auto manifest_path = directory + "/" + std::string(kManifestName);
+    if (!fs::exists(fs::path(manifest_path)) && fs::exists(fs::path(directory) / std::string(kTurnName)))
+        throw std::runtime_error("cohort lane store: this session was saved without a generation manifest, so its turn and "
+                                 "lane files cannot be matched; save it again");
     std::vector<std::uint8_t> raw;
-    session::checkpoint_io::read(directory + "/turn", raw, session::checkpoint_io::DirectIo::buffered, false);
-    auto image = session::state_image::decode(std::as_bytes(std::span(raw)), turn_layout(retention_.identity, turn.metadata));
-    if (image.position != image.tokens.size() || image.tokens.empty() || !image.regions.empty())
+    io::read(manifest_path, raw, io::DirectIo::buffered, false);
+    const auto manifest = decode_manifest(std::as_bytes(std::span(raw)), manifest_layout(retention_.identity, turn.metadata));
+    const auto generation_dir = generation_directory(directory, manifest.generation);
+    io::read(generation_dir + "/" + std::string(kTurnName), raw, io::DirectIo::buffered, false);
+    require_recorded(manifest, digest_of(std::string(kTurnName), std::as_bytes(std::span(raw))));
+    auto image = image_io::decode(std::as_bytes(std::span(raw)),
+                                  turn_layout(retention_.identity, turn.metadata, manifest.generation));
+    if (image.position != image.tokens.size() || image.tokens.empty() || !image.regions.empty() ||
+        image.position != manifest.position)
         throw std::runtime_error("cohort lane store: saved turn frontier and tokens disagree");
-    if (turn.max_state_bytes == 0U ||
-        !cache_.can_admit_turn(retention_.identity, turn.metadata, image.tokens.size(), turn.max_state_bytes)) {
+    const auto bound = turn_bound(retention_, turn, image.tokens.size());
+    if (!bound) {
         ++stats_.turn_refused;
         return false;
     }
-    auto credit = cache_.reserve_turn(retention_.identity, turn.metadata, image.tokens.size(), turn.max_state_bytes);
+    auto credit = cache_.reserve_turn(retention_.identity, turn.metadata, image.tokens.size(), bound);
     if (!credit) {
         ++stats_.turn_refused;
         return false;
     }
+    // Every file this rank reads belongs to the manifest's generation, byte for byte, before the backend sees one.
+    std::vector<CohortTurnAttachment> loaded;
+    for (const auto& file : manifest.files) {
+        const auto path = generation_dir + "/" + file.name;
+        if (file.name.compare(0U, kAttachmentPrefix.size(), kAttachmentPrefix) == 0) {
+            io::read(path, raw, io::DirectIo::buffered, false);
+            const auto bytes = std::as_bytes(std::span(raw));
+            require_recorded(manifest, digest_of(file.name, bytes));
+            loaded.push_back({file.name.substr(kAttachmentPrefix.size()), std::vector<std::byte>(bytes.begin(), bytes.end())});
+        } else if (file.name != kTurnName) {
+            require_recorded(manifest, digest_file(path, file.name));
+        }
+    }
+    for (const auto& name : lane_file_names(backend_, generation_dir)) (void)recorded(manifest, name);
     std::vector<session::RankState> ranks;
-    ranks.push_back(backend_.load_lane_state(directory + "/lane"));
-    if (ranks.front().bytes > turn.max_state_bytes) throw std::runtime_error("cohort lane store: saved turn exceeds its bound");
+    ranks.push_back(backend_.load_lane_state(generation_dir + "/" + std::string(kLaneName)));
+    if (ranks.front().bytes > bound || (retention_.fixed_prefill_row_bytes && ranks.front().bytes != bound))
+        throw std::runtime_error("cohort lane store: saved turn exceeds its bound or has the wrong row count");
     auto snap = std::make_shared<session::PrefixSnapshot>();
     snap->identity = retention_.identity;
     snap->state = store_.adopt_prompt(std::move(image.tokens), std::move(ranks));
@@ -344,6 +660,7 @@ bool CohortLaneStore::load_turn(const CohortTurn& turn, const std::string& direc
         ++stats_.turn_refused;
         return false;
     }
+    if (attachments) *attachments = std::move(loaded);
     ++stats_.turn_admitted;
     return true;
 }

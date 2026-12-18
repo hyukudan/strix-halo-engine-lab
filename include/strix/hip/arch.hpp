@@ -73,8 +73,21 @@ constexpr const ArchCaps& caps(Target t) {
     return kUnknown;
 }
 
+// A target ID can qualify its ISA with signed features. Refuse malformed or
+// conflicting qualifiers before using the base ISA to select a kernel.
 constexpr std::string_view base_name(std::string_view name) {
-    return name.substr(0, name.find(':'));
+    const auto base = name.substr(0, name.find(':'));
+    name.remove_prefix(base.size());
+    bool xnack = false, sramecc = false;
+    while (!name.empty()) {
+        name.remove_prefix(1);
+        const auto feature = name.substr(0, name.find(':'));
+        if (!xnack && (feature == "xnack+" || feature == "xnack-")) xnack = true;
+        else if (!sramecc && (feature == "sramecc+" || feature == "sramecc-")) sramecc = true;
+        else return {};
+        name.remove_prefix(feature.size());
+    }
+    return base;
 }
 
 constexpr Target target_from_name(std::string_view name) {
@@ -105,6 +118,29 @@ constexpr unsigned compute_units_from(std::string_view arch, unsigned multiproce
     return 0U;
 }
 
+// hipDeviceProp_t::multiProcessorCount in named units. RDNA reports workgroup processors (WGPs, two CUs each);
+// GCN/CDNA report CUs and have no WGP. A planner states which unit it budgets in: `compute_units` for a per-CU
+// contract, `workgroup_processors` for a per-WGP one. `reported` is the raw count; a binding that budgets in it says
+// so next to the use, because on RDNA it is half the CUs (gfx1151: 20 reported = 20 WGPs = 40 CUs).
+struct ProcessorUnits {
+    unsigned reported = 0U;              // multiProcessorCount as HIP returned it
+    unsigned workgroup_processors = 0U;  // RDNA: reported; 0 on GCN/CDNA and for an unknown architecture
+    unsigned compute_units = 0U;         // RDNA: 2 x reported; GCN/CDNA: reported; 0 for an unknown architecture
+
+    constexpr bool operator==(const ProcessorUnits&) const = default;
+};
+
+constexpr ProcessorUnits processor_units_from(std::string_view arch, unsigned multiprocessors) {
+    const unsigned units = compute_units_from(arch, multiprocessors);
+    const bool wgp_report = units != 0U && units != multiprocessors;
+    return {multiprocessors, wgp_report ? multiprocessors : 0U, units};
+}
+
+// The unit `reported` counts on this device: "wgp", "cu", or "unknown" (no report or not a HIP architecture name).
+constexpr std::string_view reported_unit_name(const ProcessorUnits& units) {
+    return units.workgroup_processors != 0U ? "wgp" : units.compute_units != 0U ? "cu" : "unknown";
+}
+
 enum class LaunchRequirement : std::uint8_t { Wave32, Rdna3Layout };
 
 // An empty reason admits the instruction and layout contract only.
@@ -122,7 +158,7 @@ constexpr std::string_view launch_refusal(std::string_view name, unsigned wave_s
 // Compile-time dispatch: template kernels take a Target parameter and read ArchTraits<T>::caps.
 template <Target T>
 struct ArchTraits {
-    static constexpr const ArchCaps& value = caps(T);
+    static constexpr ArchCaps value = caps(T);
     static constexpr bool wave32 = value.wave_size == 32U;
     static constexpr bool unified = value.memory == Memory::Unified;
 };

@@ -10,11 +10,22 @@ profiles. How the tables are read and what "exact" covers: [methodology](../../m
 [getting started](../../getting-started/README.md), [two nodes over USB4](../../pair.md)
 and [two-node memory admission](../../engine/serve/two-node.md#deepseek-v41-flash).
 
+## Implementation and research
+
+- **Model contract** · [Checkpoint](model-contract.md), [layer](layer.md), [attention](attention.md), [MoE](moe.md), [formats](formats.md) and [prefill](prefill.md).
+- **Placement and serving** · [Expert server](expert-server.md), [expert TP2 identity](expert-tp2-i1152-v1.md), [16-row batching](batch-rows16.md) and [state transfer](state-transfer-v2.md).
+- **Weight decoding** · [Trellis K5](trellis-k5-v1.md) and [Trellis library interface](trellis-library-api.md).
+- **CUDA implementation** · [Numerical identity](cuda-numeric-identity.md), [attention](cuda-attention.md), [fast attention](cuda-fast-attention.md), [decode fusions](cuda-decode-fusions.md) and [bounded-pass prefill](cuda-bounded-pass-prefill.md).
+- **Research** · [CUDA prefill MoE pilot](cuda-prefill-moe-pilot.md).
+
 <a id="deepseek-pair"></a>
 
 ## Run: the pair
 
-**Weights:** [hyukudan/deepseek-v4.1-flash-gguf-mirror](https://huggingface.co/hyukudan/deepseek-v4.1-flash-gguf-mirror) (the GGUF),
+**Weights:**
+- **1214 checkpoint (`rot-lut` S2, `3.0242 bpw` + native Engram + `DSpark-MXFP4`, recommended for 2× Strix Halo):** [hyukudan/DeepSeek-V4.1-Flash-1214-strix-rotlut-S2](https://huggingface.co/hyukudan/DeepSeek-V4.1-Flash-1214-strix-rotlut-S2)
+- **1214 single-GPU / single-node tier (calibrated EXL3 Trellis `K2+K1`, `1.1694 bpw`, `74.00 GiB`, fits 1× Strix Halo 128 GB or 1× RTX PRO 6000 96 GB with `DSpark-MXFP4`):** [hyukudan/DeepSeek-V4.1-Flash-1214-strix-k2k1-74g](https://huggingface.co/hyukudan/DeepSeek-V4.1-Flash-1214-strix-k2k1-74g) — `1,026.5 tok/s` prefill / `46.8` C1 / `60.8` C4 on 1× Strix Halo; `97.4`–`124.4` plain / `160.6`–`186.1` DSpark / `1,510`–`1,605` prefill on 1× RTX PRO 6000.
+- **1017 checkpoint (legacy EXL3/GGUF):** [hyukudan/deepseek-v4.1-flash-gguf-mirror](https://huggingface.co/hyukudan/deepseek-v4.1-flash-gguf-mirror) (the GGUF),
 [hyukudan/DeepSeek-V4.1-Flash-1017-strix-dense-U6](https://huggingface.co/hyukudan/DeepSeek-V4.1-Flash-1017-strix-dense-U6) (dense overlay) and
 [hyukudan/DeepSeek-V4.1-Flash-1017-strix-trellis-EXL3](https://huggingface.co/hyukudan/DeepSeek-V4.1-Flash-1017-strix-trellis-EXL3)
 (trellis packs; production is `ours-K4` plus the `ours-K5` head, as listed in `mixB.txt`). Directory layout:

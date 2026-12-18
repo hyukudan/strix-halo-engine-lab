@@ -112,6 +112,18 @@ struct I4Routed {
     std::uint64_t bytes = 0;
     bool on() const { return wq[0] != nullptr; }
 };
+// The routed replacement (STRIX_HYBRID_ROT_LUT_ROUTED=rot-lut325, glm/load/glm_hybrid_rot_lut.hpp): this rank's routed
+// experts of one layer as three contiguous rot-lut325 banks (strix/core/rot_lut325.hpp) in one device allocation,
+// gate / up [288][inter][4096] and down [288][4096][inter]. The layer then has no EXL3 routed slice (its `experts`
+// are empty) and runs on the rot-lut325 MoE seam.
+struct RotLut325Routed {
+    const std::uint8_t* gate = nullptr;
+    const std::uint8_t* up = nullptr;
+    const std::uint8_t* down = nullptr;
+    std::uint32_t inter = 0;   // the rank slice of the expert width
+    std::uint64_t bytes = 0;
+    bool on() const { return gate != nullptr; }
+};
 struct MoeLayerWeights {
     const std::uint16_t* router = nullptr;  // F16 [288][4096] replicated
     const float* bias = nullptr;            // [288] e_score_correction_bias
@@ -121,6 +133,7 @@ struct MoeLayerWeights {
     const std::uint16_t* router_packed = nullptr;  // optional R1b v5 copy
     I4Routed i4;                                   // fast_i4 only (else empty)
     I4Routed prefill_i4;                           // prefill-only pilot; source EXL3 remains resident
+    RotLut325Routed r325;                          // routed replacement only (else empty)
     std::uint32_t layer = ~0U;                     // layer index (the W4A4 policy's layer set)
 };
 
@@ -215,6 +228,11 @@ struct CallCtx {
     void* split_mid_ctx = nullptr;
     unsigned flag_stride = 0;  // drafter: per-row flags when several slots share DSA
     unsigned graph_stage = ~0U;  // native decode layer, or eager
+    // Prefill-only borrowed index-list collective; absent routes stay replicated.
+    unsigned index_rank = 0, index_lane = 0;
+    void* index_context = nullptr;
+    void (*index_finish)(void*, unsigned, hipStream_t) = nullptr;
+    void (*index_gather)(void*, unsigned, std::uint32_t*, std::uint32_t*, unsigned, unsigned, unsigned, unsigned, hipStream_t) = nullptr;
 };
 
 // ---------------------------------------------------------------- seams
@@ -223,12 +241,16 @@ struct CallCtx {
 class AttnPath {
 public:
     struct PairGraphShape {
-        std::uint64_t generation;
+        std::uint64_t generation;  // launch epoch
+        std::uint64_t scratch;     // graph_generation() of the seam's device scratch the recorded launches address
         unsigned index_route, index_tiles;
         bool query, staged;
         bool operator==(const PairGraphShape&) const = default;
     };
     virtual std::optional<PairGraphShape> pair_graph_shape(std::span<const Row>, bool) const { return std::nullopt; }
+    // Generation of the seam's device scratch addressed by recorded launches: it changes (before the old scratch is freed) whenever
+    // such an address changes, so every graph key that carries it, enclosing graphs included, stops matching. Monotone.
+    virtual std::uint64_t graph_generation() const noexcept { return 0U; }
 
     virtual ~AttnPath() = default;
     virtual void kda(const KdaLayerWeights& w, KdaState& st, const CallCtx& c, const float* x, float* y) = 0;
@@ -256,8 +278,9 @@ public:
         return 0;
     }
     virtual void warm(const MoeLayerWeights& w) { (void)w; }
-    // True when forward() honours CallCtx::publish (the partial is published by the seam's last kernel).
-    virtual bool publishes() const { return false; }
+    // True when forward() of these weights honours CallCtx::publish (the partial is published by the seam's last
+    // kernel). Asked per layer: a wrapping seam may publish on some layers and not on others.
+    virtual bool publishes(const MoeLayerWeights&) const { return false; }
     // True when forward() of these weights honours CallCtx::split_cols (the down projection as two column-half launches).
     virtual bool publishes_split(const MoeLayerWeights&) const { return false; }
 };
@@ -327,6 +350,14 @@ public:
     virtual void dsa(const DsaLayerWeights& w, DsaState& st, const CallCtx& c, const float* x, float* y) = 0;
     virtual void moe(const MoeLayerWeights& w, const CallCtx& c, const float* x, const std::uint32_t* ids,
                      const float* wts, float* y) = 0;
+    // Cache-only DSA form (src/glm/engine/glm_mtp_trim.hpp): only the producers of the slot's DSA state (latent,
+    // index key / gate, pooled keys) for rows whose attention output no caller reads, with the same launches and
+    // bits as those producers inside dsa(). Paths without it keep dsa() (the trimmed plan is then refused).
+    virtual bool supports_dsa_cache(const DsaState& st) const { (void)st; return false; }
+    virtual void dsa_cache(const DsaLayerWeights& w, DsaState& st, const CallCtx& c, const float* x) {
+        (void)w, (void)st, (void)c, (void)x;
+        throw std::logic_error("PrefillPath::dsa_cache not implemented by this seam");
+    }
     // Dense FFN of layers 0-2 over the chunk (rank I-slice): y = down(swiglu(gate(x), up(x))), this rank's partial.
     virtual void dense(const Mlp& m, const CallCtx& c, const float* x, unsigned I, float* y) {
         (void)m, (void)c, (void)x, (void)I, (void)y;
@@ -400,6 +431,12 @@ struct Options {
     std::uint32_t decode_wire_format = 0;
     std::string decode_wire_identity;
     bool pair_run_ahead = false;
+    // The tier admits the FAST sharded KV layout (rank_defaults::Effective::kv_shard_fast: --profile fast or turbo,
+    // baseline off). false: STRIX_GLM_KV_SHARD=1 is refused and `auto` admits only the replicated layouts.
+    bool kv_shard_fast = false;
+    // Qualification of the BF16 prefill wire as the resolver derived it (rank_defaults::Effective::
+    // wire_bf16_qualification); printed by the sequence-parallel exchange when it runs the wire.
+    std::string prefill_wire_qualification = "unresolved";
     bool decode_xfer = true;             // TP2 decode/verify transport, including wide replay.
                                          // STRIX_GLM_DECODE_XCH=comm|xfer overrides this option on both ranks.
                                          // STRIX_GLM_SPEC_XCH=comm keeps Verify/MTP on Comm (default xfer).
@@ -493,7 +530,13 @@ public:
     [[nodiscard]] bool decode_xfer_enabled() const;
     [[nodiscard]] bool model_fast_i4() const;  // STRIX_GLM_MODEL_FORMAT=fast_i4 (lossy glm-fast-i4 identity)
     [[nodiscard]] bool kv_shard_enabled() const;
+    // The hybrid head outcome both ranks agreed on at load (role, arithmetic, pack content digest, routed tag), or
+    // "hybrid-head declined-incumbent ..." when the pair kept the trellis head; empty when STRIX_HYBRID_ROT_LUT_PACK is off.
+    [[nodiscard]] const std::string& hybrid_identity() const;
     [[nodiscard]] unsigned prefill_pipeline() const;
+    // Post-load effective hybrid rot-lut identities (content-addressed, never path-based; "none" when not requested).
+    [[nodiscard]] std::string hybrid_head_identity() const;
+    [[nodiscard]] std::string hybrid_routed_identity() const;
     void set_prefill(std::shared_ptr<PrefillPath> p);
     // Bytes the installed MoE seam would still allocate lazily (sum of warm_bytes over the loaded MoE layers); 0 after
     // a prefill install or a set_moe with a prefill installed (test hook: a prefill must not allocate).

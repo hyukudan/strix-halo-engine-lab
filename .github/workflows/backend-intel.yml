@@ -1,7 +1,6 @@
 name: Intel backend compile check
 
-# A newer push to the same pull request cancels its older run. Non-required (continue-on-error) jobs
-# run on relevant PRs (including shared sources), and on every main push.
+# A newer push to the same pull request cancels its older run.
 concurrency:
   group: backend-intel-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -11,6 +10,69 @@ on:
     branches: [main]
   pull_request:
     paths:
+      - 'src/*.cpp'
+      - 'src/*.hpp'
+      - 'src/cpu/**'
+      - 'src/deploy/**'
+      - 'src/device/**'
+      - 'src/engram/**'
+      - 'src/hip/weight/**'
+      - 'src/pflash/**'
+      - 'src/power/**'
+      - 'src/profile/**'
+      - 'src/residency/**'
+      - 'src/weight/**'
+      - 'src/minimax/engine/deployment.*'
+      - 'data/profile/all_on.json'
+      - 'models/*.toml'
+      - 'support/matrix.toml'
+      - 'packaging/Strix*.cmake'
+      - 'packaging/linux/strix.service.in'
+      - 'tools/bench/cooperative_decode/CMakeLists.txt'
+      - 'tests/*/CMakeLists.txt'
+      - 'tests/cmake/*.cmake'
+      - 'tests/*/extract*.py'
+      - 'tests/*/extract_reference.cmake'
+      - 'tests/qwen35_host_guards/prepare.py'
+      - 'tests/router_wmma_host/host.cpp.in'
+      - 'tests/hip_glm_pf_router_wmma_tests.hip'
+      - 'tests/hip_mm_router_wmma_tests.hip'
+      - 'tests/hip_mmx_moe_bench.hip'
+      - 'tests/minimax_lead_tests.cpp'
+      - 'apps/deepseek41_prefill_main.cpp'
+      - 'apps/deepseek41_serve_main.cpp'
+      - 'apps/hip_http_serve.hpp'
+      - 'apps/hip_session_store.hpp'
+      - 'apps/hip_qwen35_spec_main.hip'
+      - 'apps/minimax_rank_main.cpp'
+      - 'src/hip_deepseek41_prefill.hip'
+      - 'src/hip_ds41_layer.hip'
+      - 'src/hip_ds41_prefill.hip'
+      - 'src/minimax/engine/engine.hip'
+      - 'src/minimax/engine/engine_impl.hpp'
+      - 'src/glm/serve/glm_serve_control.hpp'
+      - 'tools/bench/prompt_terminal_diagnostics.cpp'
+      - 'apps/cuda_qwen35_decode_main.cu'
+      - 'src/cuda/core/attn_flash.cu'
+      - 'src/cuda/core/dense/dense*.cu'
+      - 'src/cuda/core/dense/nvfp4.cu'
+      - 'src/cuda/core/lowprec/bound_fp8.cuh'
+      - 'src/cuda/models/ds41/ds41_prefill_driver.cu'
+      - 'src/qwen35/cuda/engine*.cu'
+      - 'src/qwen35/cuda/engine_impl.cuh'
+      - 'src/qwen35/hip/engine.hip'
+      - 'tests/cuda_core/cuda_core_test.cu'
+      - 'src/attn/**'
+      - 'src/cuda/core/nvfp4_reference.cpp'
+      - 'src/cuda/weight/**'
+      - 'src/hc/**'
+      - 'src/qwen35/mtp/**'
+      - 'apps/bitcalc_measurement.hpp'
+      - 'apps/gemma4_prefill_ab.hpp'
+      - 'apps/gemma4_decode_main.cpp'
+      - 'apps/gemma4_serve_main.cpp'
+      - 'apps/hy4_ref_main.cpp'
+      - 'tests/wfmt/intel_queue.cpp'
       - 'src/core/**'
       - 'src/exec/**'
       - 'src/attn_core/**'
@@ -22,20 +84,36 @@ on:
       - 'src/vision/**'
       - 'include/strix/**'
       - 'data/devices/**'
+      - 'data/catalog/**'
       - 'cmake/**'
       - 'CMakeLists.txt'
       - 'tests/backend_workflow_paths_tests.py'
       - '.github/workflows/backends.yml'
       - '.github/workflows/backend-intel.yml'
       - 'src/intel/**'
+      - 'src/device/**'
+      - 'src/weight/**'
+      - 'apps/hy4_ref_main.cpp'
+      - 'apps/gemma4_*'
       - 'src/vulkan/**'
       - 'src/metal/**'
+      - 'src/device/**'
+      - 'src/weight/**'
+      - 'data/catalog/**'
       - 'src/gemma4/**'
       - 'src/hy4/**'
       - 'tests/intel_*'
+      - 'tests/intel_sycl_stub/**'
+      - 'tests/wfmt/**'
+      - 'tests/gemma4_gpu/fixture.hpp'
+      - 'tests/gemma4_integration/integration.cpp'
+      - 'tests/a8_row_pitch_tests.cpp'
+      - 'tests/mtp_profile_data_tests.cpp'
       - 'tests/gpu_port_host_tests.cpp'
       - 'tests/vulkan*'
+      - 'tests/vulkan/**'
       - 'tests/metal*'
+      - 'tests/metal/**'
 
 permissions:
   contents: read
@@ -47,8 +125,6 @@ defaults:
 jobs:
   intel:
     runs-on: ubuntu-24.04
-    # First compile on this toolchain has yet to be observed in CI.
-    continue-on-error: true
     container:
       image: intel/oneapi-basekit:2025.3.0-0-devel-ubuntu24.04@sha256:f62000b9049c57fc4022d3694360bc8a5c34ffee1e4726b042b1ed701d561d61
       options: --user root
@@ -63,43 +139,105 @@ jobs:
           apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends cmake g++ git ninja-build
       - uses: actions/checkout@v4
+      - name: Test the standalone host build without SYCL
+        run: |
+          CXX=g++ cmake -S src/intel -B build/intel-host -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DSTRIX_WFMT_TESTS=ON -DBUILD_TESTING=ON
+          cmake --build build/intel-host -j2 --target strix-intel-backend-host-tests \
+            strix-intel-sycl-boundary-tests strix-wfmt-intel-tests
+          ctest --test-dir build/intel-host -j2 --output-on-failure --no-tests=error \
+            -R '^(strix-intel-.*|wfmt\.intel-binding)$'
       - name: Compile the Intel backend and host tests
         run: |
           # The image entrypoint may already have set the environment; setvars.sh then returns non-zero.
           if ! command -v icpx >/dev/null; then set +e; source /opt/intel/oneapi/setvars.sh >/dev/null; set -e; fi
           command -v icpx
           CXX=icpx cmake -S . -B build/backend-intel -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DSTRIX_BACKEND_INTEL=ON -DSTRIX_ENABLE_HIP_RUNTIME=OFF -DSTRIX_FAMILY_GEMMA4=ON -DBUILD_TESTING=ON
+            -DSTRIX_BACKEND_INTEL=ON -DSTRIX_ENABLE_HIP_RUNTIME=OFF -DSTRIX_FAMILY_GEMMA4=ON \
+            -DSTRIX_WARNINGS_AS_ERRORS=ON -DBUILD_TESTING=ON
           grep -Fx 'STRIX_INTEL_SYCL_COMPILES:INTERNAL=1' build/backend-intel/CMakeCache.txt
           grep -Fx 'STRIX_INTEL_SYCL_MATRIX_COMPILES:INTERNAL=1' build/backend-intel/CMakeCache.txt
-          cmake --build build/backend-intel --target strix_device_intel strix_intel_core \
+          cmake --build build/backend-intel -j2 --target strix_device_intel strix_intel_core \
+            strix-a8-row-pitch-tests strix-mtp-profile-data-tests \
             strix-intel-backend-host-tests strix-intel-sycl-boundary-tests strix-intel-hy4-host-tests \
-            strix-gemma4-decode strix-gemma4-serve strix_gemma4_session_service strix-hy4-ref
+            strix-gemma4-decode strix-gemma4-serve strix_gemma4_session_service strix-gemma4-integration-tests strix-hy4-ref
+          ctest --test-dir build/backend-intel -j2 --output-on-failure --no-tests=error \
+            -R '^(strix-intel-.*|strix-a8-row-pitch-tests|strix-mtp-profile-data-tests|gemma4-integration-(host|off))$'
+      - name: Rebuild the SYCL reference with matrix support disabled
+        run: |
+          if ! command -v icpx >/dev/null; then set +e; source /opt/intel/oneapi/setvars.sh >/dev/null; set -e; fi
+          cmake -S . -B build/backend-intel -DSTRIX_INTEL_SYCL_MATRIX_COMPILES:BOOL=OFF
+          grep -Fx 'STRIX_INTEL_SYCL_COMPILES:INTERNAL=1' build/backend-intel/CMakeCache.txt
+          grep -Fx 'STRIX_INTEL_SYCL_MATRIX_COMPILES:BOOL=OFF' build/backend-intel/CMakeCache.txt
+          cmake --build build/backend-intel -j2 --target strix_intel_core strix-intel-backend-host-tests
+          ctest --test-dir build/backend-intel -j2 --output-on-failure --no-tests=error \
+            -R '^strix-intel-(linear-plan|reference-admission|backend-host-tests)$'
 
   vulkan:
     runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        compiler: [glslangValidator, glslc, source, offline]
     steps:
       - uses: actions/checkout@v4
-      - name: Install build tools and Vulkan headers
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libvulkan-dev glslang-tools
-      - name: Compile Vulkan reference and host tests
+      - name: Verify the SDK-free build
+        if: matrix.compiler == 'offline'
         run: |
           cmake -S . -B build/backend-vulkan -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DSTRIX_BACKEND_VULKAN=ON -DSTRIX_ENABLE_HIP_RUNTIME=OFF \
+            -DSTRIX_VULKAN_HEADERS:PATH=OFF -DSTRIX_VULKAN_GLSL_COMPILER:FILEPATH=OFF \
             -DSTRIX_WARNINGS_AS_ERRORS=ON -DBUILD_TESTING=ON
-          cmake --build build/backend-vulkan --target strix_vulkan_core strix-gpu-port-host-tests
-          test -s build/backend-vulkan/strix_vulkan_rms.spv
+          cmake --build build/backend-vulkan --parallel 2 --target strix-vulkan-runtime-tests strix-vulkan-rms-tests
+          ctest --test-dir build/backend-vulkan --output-on-failure --no-tests=error -R '^strix-vulkan-'
+      - name: Install Vulkan tools, validation and CPU driver
+        if: matrix.compiler != 'offline'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan-dev glslang-tools glslc spirv-tools \
+            mesa-vulkan-drivers vulkan-validationlayers
+      - name: Build and verify the scalar Vulkan operator
+        if: matrix.compiler != 'offline'
+        env:
+          COMPILER: ${{ matrix.compiler }}
+        run: |
+          icd=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)
+          test -f "$icd"
+          export VK_DRIVER_FILES="$icd" VK_ICD_FILENAMES="$icd"
+          compiler=OFF
+          if [ "$COMPILER" != source ]; then compiler=$(command -v "$COMPILER"); fi
+          cmake -S . -B build/backend-vulkan -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DSTRIX_BACKEND_VULKAN=ON -DSTRIX_ENABLE_HIP_RUNTIME=OFF \
+            -DSTRIX_VULKAN_GLSL_COMPILER:FILEPATH="$compiler" -DSTRIX_VULKAN_SOFTWARE_TESTS=ON \
+            -DSTRIX_VULKAN_TEST_VALIDATION=ON -DSTRIX_WARNINGS_AS_ERRORS=ON -DBUILD_TESTING=ON
+          cmake --build build/backend-vulkan --parallel 2 --target strix-gpu-port-host-tests strix-vulkan-runtime-tests strix-vulkan-rms-tests
+          if [ "$COMPILER" != source ]; then
+            test -s build/backend-vulkan/strix_vulkan_rms.spv
+          fi
+          ctest --test-dir build/backend-vulkan --output-on-failure --no-tests=error \
+            -R '^strix-(gpu-port-|vulkan-)' -E '^strix-vulkan-software$'
+          ctest --test-dir build/backend-vulkan --output-on-failure --no-tests=error -R '^strix-vulkan-software$'
 
   metal:
     runs-on: macos-15
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
     steps:
       - uses: actions/checkout@v4
-      - name: Compile Metal reference and host tests
+      - name: Compile Metal operators, shader library and tests
         run: |
+          sw_vers
+          xcodebuild -version
+          xcrun -sdk macosx --show-sdk-version
           cmake -S . -B build/backend-metal -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DSTRIX_BACKEND_METAL=ON -DSTRIX_ENABLE_HIP_RUNTIME=OFF \
+            -DSTRIX_BACKEND_METAL=ON -DSTRIX_METAL_BUILD_METALLIB=ON -DSTRIX_ENABLE_HIP_RUNTIME=OFF \
             -DSTRIX_WARNINGS_AS_ERRORS=ON -DBUILD_TESTING=ON
-          cmake --build build/backend-metal --target strix_metal_core strix-gpu-port-host-tests
-          xcrun -sdk macosx metal -c src/metal/core/rms_norm.metal -o build/backend-metal/rms_norm.air
+          cmake --build build/backend-metal --target strix_metal_core strix-gpu-port-host-tests \
+            strix-metal-host-tests strix-metal-native-tests
+          cmake --install build/backend-metal --prefix "$RUNNER_TEMP/metal" --component metal
+          cmp build/backend-metal/strix-metal-v1.metallib "$RUNNER_TEMP/metal/share/strix/metal/strix-metal-v1.metallib"
+          (cd "$RUNNER_TEMP/metal/share/strix/metal" && shasum -a 256 -c strix-metal-v1.metallib.sha256)
+      - name: Test portable contracts and native dispatch when a device is available
+        run: |
+          ctest --test-dir build/backend-metal --no-tests=error --output-on-failure \
+            -R '^strix-(gpu-port-|metal-host-|metal-shader-)'
+          ctest --test-dir build/backend-metal --no-tests=error -V -R '^strix-metal-native$'

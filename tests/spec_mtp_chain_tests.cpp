@@ -5,6 +5,7 @@
 #include "strix/spec/mtp/mtp_chain.hpp"
 #include "strix/spec/draft/draft_reference.hpp"
 #include "strix/spec/mtp/mtp_window_schedule.hpp"
+#include "strix/spec/verify/device_window_accept.hpp"
 #include "strix/spec/verify/greedy_prefix.hpp"
 #include "strix/spec/mtp/mtp_chain.hpp"
 #include "strix/spec/draft/draft_reference.hpp"
@@ -451,6 +452,10 @@ struct PosRowsEngine : PosEngine {
     FakeMtpOut mtp_forward(const std::uint32_t* t, const float* hidden, unsigned rows, unsigned pos0,
                            bool want_top, unsigned outputs) {
         MC_CHECK(outputs == static_cast<unsigned>(want_top), "the narrowed MTP pass reads at most one row");
+        if (sp::mtp_row_plan(rows, outputs, true).kv_only == rows) {
+            log(t, hidden, rows, pos0);
+            return {};  // no top or hidden output to read
+        }
         return PosEngine::mtp_forward(t, hidden, rows, pos0, want_top);
     }
 };
@@ -608,9 +613,18 @@ void round_drafts_equal_lane_drafts() {
         const unsigned passes0 = round_e.passes;
         MC_CHECK(Chain::draft_round(round_e, chains, slots, k, out), "the round drafts");
         MC_CHECK(round_e.passes - passes0 <= 1 + 4 + 3, "one pass per chunk and per depth step (%u)", round_e.passes - passes0);
+        // Retry before any verify rows are committed. The depth steps must
+        // never replace the catch-up hidden row in either draft path.
+        auto retry = out;
+        MC_CHECK(Chain::draft_round(round_e, chains, slots, k, retry) && retry == out,
+                 "round %u: a discarded draft retries at the committed hidden row", round);
         for (unsigned i = 0; i < kLanes; ++i) {
-            std::vector<std::uint32_t> ref;
-            if (k[i] != 0) lc[i]->draft({}, k[i], ref);
+            std::vector<std::uint32_t> ref, again;
+            if (k[i] != 0) {
+                lc[i]->draft({}, k[i], ref);
+                lc[i]->draft({}, k[i], again);
+                MC_CHECK(again == ref, "round %u lane %u: host retry changed proposals", round, i);
+            }
             MC_CHECK(out[i] == ref, "round %u lane %u: round drafts == lane drafts", round, i);
             // the verify keeps the first draft and a target id: both chains see the same commit
             if (k[i] == 0) continue;
@@ -626,7 +640,7 @@ void round_drafts_equal_lane_drafts() {
             lc[i]->accept(emitted);
         }
     }
-    MC_CHECK(round_e.round_reads == 4 && round_e.max_rows <= 4, "one id read per round, chunks within rows_max");
+    MC_CHECK(round_e.round_reads == 8 && round_e.max_rows <= 4, "one id read per round, chunks within rows_max");
     std::printf("mtp round: drafts equal per lane over 4 rounds, %u passes\n", round_e.passes);
 }
 namespace {
@@ -717,12 +731,132 @@ void resident_window_schedule() {
         throw std::runtime_error("resident target kept a rejected or stopped suffix");
 }
 
+// Resident windows whose PLE n-gram lookup collects the draft words mid-window, before the target fence.
+// The drafter's mapped words still hold the previous chain until its readiness completes. The device
+// acceptance and the target embeddings read the device draft words; the host batch inputs are the
+// collected words. Cycle 1 accepts no draft, cycle 2 accepts one: the host must then agree with the
+// device continuation packet (STRIX_MTP_CONTINUATION on) and every row the device plan keeps must be an
+// accepted draft of the host inputs (off: HipMtpTargetHidden::accept_verified_prefix).
+struct ResidentDrafter {
+    std::vector<std::uint32_t> mapped;   // host-visible draft words (the draft head reply)
+    std::vector<std::uint32_t> device;   // the chain's words on the drafter stream
+    std::vector<std::uint32_t> host;     // chain_finish's copy (the greedy runtime's candidates)
+    unsigned waits = 0;
+    void submit(std::vector<std::uint32_t> words) { device = std::move(words); }
+    void ready() { ++waits; mapped = device; }
+    std::span<const std::uint32_t> collect() { host = mapped; return host; }
+};
+struct ResidentCycleOutcome {
+    bool continuation_agrees = false;
+    bool prefix_rows_accepted = false;
+    std::uint32_t device_keep = 0;
+};
+ResidentCycleOutcome resident_cycle(ResidentDrafter& drafter, strix::spec::MtpResidentDraftCollection& collection,
+    bool wait, std::uint64_t position, std::uint32_t pending, std::vector<std::uint32_t> drafts,
+    const std::vector<std::uint32_t>& selected, std::uint64_t epoch, strix::GdnRowSpanControl& bank) {
+    using namespace strix::spec;
+    const auto rows = static_cast<std::uint32_t>(selected.size());
+    const std::uint32_t budget = 256U;
+    drafter.submit(std::move(drafts));
+    collection.open();
+    const auto take = [&] {
+        return collection.take(rows - 1U, [&] { if (wait) drafter.ready(); }, [&] { return drafter.collect(); });
+    };
+    // PLE rows step (resident_row_tokens), then the completion hook (set_completed_inputs): one collection.
+    const auto ple = take();
+    if (!wait) drafter.ready(); // the target fence publishes the words only after the window completed
+    const auto inputs = take();
+    if (ple.data() != inputs.data() || !collection.collected())
+        throw std::runtime_error("MTP resident collection is not single-shot");
+    const DeviceWindowStops stops{nullptr, 0U};
+    const auto device = plan_device_window_packet(position, epoch, pending, rows - 1U, rows, budget, bank,
+        [&](std::size_t r) { return std::pair<std::uint32_t, std::uint32_t>{drafter.device[r], selected[r]}; }, stops);
+    const auto verified = static_cast<std::uint32_t>(greedy_verified_rows(inputs, selected, rows));
+    const DeviceWindowAcceptPlan host{position + verified, selected[verified - 1U], verified - 1U,
+        strix::recur::commit_gdn_slot_prefix(bank, verified), verified == budget};
+    ResidentCycleOutcome out;
+    out.continuation_agrees = mtp_continuation_agrees(device, {host, epoch, host.next_position - 1U}, true);
+    out.device_keep = device.plan.commit.pending_rows;
+    out.prefix_rows_accepted = true;
+    for (std::uint32_t r = 1; r < out.device_keep; ++r)
+        out.prefix_rows_accepted = out.prefix_rows_accepted && inputs[r - 1U] == selected[r - 1U];
+    bank = device.plan.commit;
+    return out;
+}
+
+void resident_window_draft_collection() {
+    // Depth 3, rows 4. Cycle 1 at 512: draft 0 rejected. Cycle 2 at 513: draft 0 accepted.
+    const auto run = [](bool wait) {
+        ResidentDrafter drafter;
+        drafter.mapped = {900U, 901U, 902U}; // the previous chain's words
+        strix::spec::MtpResidentDraftCollection collection;
+        strix::GdnRowSpanControl bank{};
+        const auto first = resident_cycle(drafter, collection, wait, 512U, 10U, {11U, 12U, 13U},
+            {20U, 21U, 22U, 23U}, 1U, bank);
+        const auto second = resident_cycle(drafter, collection, wait, 513U, 20U, {30U, 31U, 32U},
+            {30U, 40U, 41U, 42U}, 2U, bank);
+        return std::pair{first, second};
+    };
+    const auto fixed = run(true);
+    if (!fixed.first.continuation_agrees || !fixed.first.prefix_rows_accepted || fixed.first.device_keep != 1U ||
+        !fixed.second.continuation_agrees || !fixed.second.prefix_rows_accepted || fixed.second.device_keep != 2U)
+        throw std::runtime_error("MTP resident window host inputs disagree with the device drafts");
+    // Negative control: a collection that does not wait reads the previous chain. Cycle 1 hides it (no
+    // draft is accepted on either side); cycle 2 reproduces both production failures.
+    const auto stale = run(false);
+    if (!stale.first.continuation_agrees || !stale.first.prefix_rows_accepted || stale.second.device_keep != 2U ||
+        stale.second.continuation_agrees || stale.second.prefix_rows_accepted)
+        throw std::runtime_error("MTP resident stale-collection control did not reproduce the defect");
+    // A changed draft count is refused.
+    strix::spec::MtpResidentDraftCollection collection;
+    collection.open();
+    std::vector<std::uint32_t> short_words{1U};
+    bool refused = false;
+    try {
+        (void)collection.take(3U, [] {}, [&] { return std::span<const std::uint32_t>(short_words); });
+    } catch (const std::logic_error&) { refused = true; }
+    if (!refused) throw std::runtime_error("MTP resident collection admitted a changed draft count");
+}
+
+// The resident verify window defaults ON; OFF under YaRN and under the baseline resolution.
+void resident_window_default() {
+    using strix::spec::mtp_resident_window_default_on;
+    if (!mtp_resident_window_default_on(false, false) || mtp_resident_window_default_on(true, false) ||
+        mtp_resident_window_default_on(false, true) || mtp_resident_window_default_on(true, true))
+        throw std::runtime_error("MTP resident window default differs from on / YaRN off / baseline off");
+    if (strix::spec::MtpBaselineInput::baseline()) throw std::runtime_error("MTP baseline input defaults on");
+    strix::spec::MtpBaselineInput::publish(true);
+    const bool published = strix::spec::MtpBaselineInput::baseline();
+    strix::spec::MtpBaselineInput::publish(false);
+    if (!published || strix::spec::MtpBaselineInput::baseline())
+        throw std::runtime_error("MTP baseline input publication is not read back");
+}
+
 } // namespace
 
 int main() {
+    // The top flag alone is insufficient. A teacher can read just the hidden
+    // output, or it can leave the whole singleton to the cache writer.
+    static_assert(sp::mtp_row_plan(1, 0, true).use_rows && sp::mtp_row_plan(1, 0, true).kv_only == 1);
+    static_assert(!sp::mtp_row_plan(1, 1, true).use_rows && !sp::mtp_row_plan(1, ~0U, true).use_rows);
+    static_assert(!sp::mtp_row_plan(1, 0, false).use_rows && sp::mtp_row_plan(1, 0, false).kv_only == 0);
+    static_assert(sp::mtp_row_plan(8, 1, true).kv_only == 7 && sp::mtp_row_plan(8, ~0U, true).kv_only == 0);
+    static_assert(!sp::mtp_row_plan(8, 0, false).use_rows && sp::mtp_row_plan(8, 0, false).kv_only == 0);
     resident_window_schedule();
+    resident_window_draft_collection();
+    resident_window_default();
     resident_mtp_depth_policy();
     mtp_depth_policy_admission();
+    {
+        // The first eight teacher rows flush one at a time, including the
+        // closing positions of two groups of four. Keep the ninth for output.
+        const auto full = feed<PosEngine>(9U, 4U, false, 1U, 8U);
+        const auto cached = feed<PosRowsEngine>(9U, 4U, false, 1U, 8U);
+        MC_CHECK(cached.rows0 == 8U && !cached.full_calls.empty() && cached.full_calls.front().first == 8U,
+                 "singleton teacher ran an unused output or lost the output row");
+        MC_CHECK(full.writes == cached.writes && full.drafts == cached.drafts,
+                 "singleton teacher changed a cache write or draft");
+    }
     for (const auto rows : {128U, 512U, 1024U, 2048U, 4096U}) {
         const auto full = feed<PosEngine>(rows, 64U, false, 16U, 512U);
         const auto kv = feed<PosKvEngine>(rows, 64U, true, 16U, 512U);
@@ -838,6 +972,11 @@ int main() {
         c2.draft({}, 6, out);
         fed_small = c2.host_reads();
         MC_CHECK(f2.feed_reads == 1 && fed_small == 1, "a fed draft of 6 reads once (%u)", f2.feed_reads);
+        const auto input = f2.calls[f2.calls.size() - 5U];
+        const auto retry_step = f2.calls.size();
+        c2.draft({}, 3, out);
+        MC_CHECK(f2.calls[retry_step].pos0 == input.pos0 && f2.calls[retry_step].tokens == input.tokens &&
+                     f2.calls[retry_step].hidden0 == input.hidden0, "device retry restores both id and hidden row");
         c2.set_device_feed(false);
         const auto before_off = c2.host_reads();
         c2.draft({}, 3, out);

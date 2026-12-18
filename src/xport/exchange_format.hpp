@@ -323,6 +323,25 @@ inline void widen_exchange(ExchangeFormat f, std::span<const std::byte> wire, st
     throw std::invalid_argument("TP2 exchange widen: unknown format");
 }
 
+// Host reference of the in-place local round (hip::enqueue_round): values[i] = widen(pack(values[i])) in a 16-bit
+// format, without a wire image. Returns false when pack would have counted a value (a finite overflow).
+inline bool round_exchange(ExchangeFormat f, std::span<float> values) {
+    if (f != ExchangeFormat::f16 && f != ExchangeFormat::bf16)
+        throw std::invalid_argument("TP2 exchange round: elementwise 16-bit formats only");
+    bool valid = true;
+    for (auto& v : values) {
+        const auto word = dist::block_partials::float_word(v);
+        if (f == ExchangeFormat::bf16) {
+            valid = valid && !exchange_bf16_overflow(word);
+            v = widen_exchange_bf16(round_exchange_bf16(word));
+        } else {
+            valid = valid && !exchange_f16_overflow(word);
+            v = widen_exchange_f16(round_exchange_f16(word));
+        }
+    }
+    return valid;
+}
+
 // Host reference of the join: out[i] = widen(rank0)[i] + widen(rank1)[i], rank 0 first. `out` holds the element count.
 STRIX_EXCHANGE_NO_CONTRACT inline void exchange_peer_sum(ExchangeFormat f, std::span<const std::byte> rank0,
                                                          std::span<const std::byte> rank1, std::span<float> out) {

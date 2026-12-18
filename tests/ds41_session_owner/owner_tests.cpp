@@ -9,18 +9,23 @@
 #include "strix/deepseek41_serve_cache_policy.hpp"
 #include "strix/deploy/binding.hpp"
 #include "strix/model_content_hash.hpp"
+#include "strix/session/cache_identity.hpp"
 #include "strix/pair/failure.hpp"
 #include "strix/pair/lockstep.hpp"
 #include "strix/pair/mode.hpp"
 #if __has_include("strix/deepseek41_serve_control.hpp")
 #include "strix/deepseek41_serve_control.hpp"
+#include "strix/model_data/deepseek_v4_1_flash_1214.hpp"
 #endif
 #include "strix/pair/embed_frame.hpp"
 #include "strix/pair/state_commit.hpp"
 #include "strix/ds41_attention.hpp"
+#include "strix/ds41_engram.hpp"
+#include "strix/vision/image_prompt.hpp"
 #include "strix/deepseek41_attention_host.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/batch_sampling.hpp"
+#include "strix/serve/cache_retention.hpp"
 #include "strix/serve/job_sampling.hpp"
 #include "strix/serve/cycle_receipt.hpp"
 #include "strix/serve/decode_route.hpp"
@@ -210,17 +215,54 @@ public:
     deepseek41::BatchForward& fwd;
 };
 }
-namespace {
+// The captured entry includes helpers for both the legacy and the adopted lead.
+// Each fixture build calls only the helpers used by that revision.
+namespace owner_fixture {
 using strix::deepseek41::BatchForward;
 using strix::deepseek41::BatchRow;
 using strix::deepseek41::BatchSequence;
 namespace serve=strix::serve;
 using Clock=std::chrono::steady_clock;
+// The lead binds Args defaults to the generated Flash 1214 sampling table above the extracted window.
+namespace sampling_defaults=strix::model_data::deepseek_v4_1_flash_1214::sampling;
 #include "reservation.inc"
 #include "args.inc"
 [[noreturn]] void poisoned(unsigned,const std::string& e){throw std::runtime_error(e);}
 #include "control.inc"
 #include "outcome.inc"
+// Test the production scheduler (including the wire and the post-step mask)
+// on a mixture of store and no-store requests reusing the same physical slots.
+struct RetentionProbe {
+    bool active = false;
+    bool correct = true;
+    unsigned allowed = 0, peer = 0, stored = 0, vetoed = 0, snapshots = 0;
+#ifdef DS41_OWNER_ADOPTED
+    using Capture = serve::CacheCapture;
+    void control(const Control& c) {
+        if (!active) return;
+        if (c.command == static_cast<unsigned>(Command::prefill) && c.plen) {
+            const unsigned bit = 1U << c.pslot;
+            peer = (peer & ~bit) | ((c.cache_writes & 1U) ? bit : 0U);
+        }
+        if (c.snaps & ~allowed) correct = false;
+    }
+    void capture(unsigned slot, const std::vector<unsigned>& prompt, Capture decision) {
+        if (!active) return;
+        const unsigned bit = 1U << slot;
+        const bool keep = prompt.front() % 2U != 0U;
+        allowed = (allowed & ~bit) | (keep ? bit : 0U);
+        if (!decision.scheduled || decision.publish != keep || ((peer & bit) != 0U) != keep) correct = false;
+        if (keep) ++stored;
+        else ++vetoed;
+    }
+#else
+    using Capture = bool;  // archived entry ABI
+    void control(const Control&) {}
+    void capture(unsigned, const std::vector<unsigned>&, Capture) {}
+#endif
+};
+RetentionProbe retention;
+
 constexpr std::uint32_t kMinRows=9;
 // Explicit double of the native prefill ABI. No physical resource is adopted.
 std::vector<std::uint32_t> real_prompt(const std::vector<std::uint32_t>& prompt,
@@ -242,8 +284,10 @@ public:
     public:
         Task(unsigned s,std::vector<unsigned> p):slot(s),prompt(std::move(p)),ends{static_cast<unsigned>(prompt.size())}{}
         const std::vector<unsigned>& vocab_prompt()const{return prompt;}
+        const std::vector<unsigned>& cache_prompt()const{return prompt;}  // text prompts: the vocabulary ids
+        bool skip_history()const noexcept{return false;}
         bool image()const noexcept{return false;}
-        bool mid_piece()const{return false;} unsigned piece_end()const{return 0;}
+        bool mid_piece()const{return false;} bool d1_chain()const noexcept{return false;} unsigned piece_end()const{return 0;}
         unsigned rows()const{return at;}const std::vector<unsigned>& default_ends()const{return ends;}
         unsigned units_within(double)const{return 1;}unsigned unit_position()const{return units;}
         double unit_max_ms()const{return 0;}double step_max_ms()const{return 0;}
@@ -253,14 +297,19 @@ public:
         PrefillOutcome finish(){witness::record("prefill finish "+std::to_string(slot));witness::positions[slot]=static_cast<unsigned>(prompt.size());PrefillOutcome o;o.next_token=prompt.back()+1;o.pieces=1;return o;}
         unsigned slot,at=0,units=0;std::vector<unsigned> prompt,ends;
     };
-    bool has_cache()const{return false;}
-    strix::deepseek41::PrefixLookup lookup(const std::vector<unsigned>&,bool=false){return {};}
+    bool has_cache()const{return retention.active;}
+    bool aligned_prefix(unsigned)const{return false;}
+    strix::deepseek41::PrefixLookup lookup(const std::vector<unsigned>&,bool=false,bool=false){return {};}
     bool prepare(const std::vector<unsigned>&,const strix::deepseek41::PrefixLookup&){return true;}
     void forget(const std::vector<unsigned>&,const strix::deepseek41::PrefixLookup&){}
     strix::deepseek41::PrefixLookup settle(const std::vector<unsigned>&,const strix::deepseek41::PrefixLookup& hit,std::uint32_t,std::uint32_t){return hit;}
-    bool admit(unsigned,bool=true){return false;}
-    std::unique_ptr<Task> begin(unsigned s,const std::vector<unsigned>& p,const strix::deepseek41::PrefixLookup&,bool,unsigned=0,std::shared_ptr<const strix::session::EmbedTable> embeds={},bool=false,strix::TokenSampler* =nullptr){witness::check(!embeds,"text fixture prefill begin received image");witness::record("prefill begin "+std::to_string(s));return std::make_unique<Task>(s,p);}
-    PrefillOutcome run(unsigned s,const std::vector<unsigned>& p,const strix::deepseek41::PrefixLookup&,bool,unsigned=0,std::shared_ptr<const strix::session::EmbedTable> embeds={},bool=false,strix::TokenSampler* =nullptr){witness::check(!embeds,"text fixture prefill run received image");Task t(s,p);return t.finish();}
+    bool admit(unsigned,bool=true){return retention.active;}
+    std::unique_ptr<Task> begin(unsigned s,const std::vector<unsigned>& p,const strix::deepseek41::PrefixLookup&,RetentionProbe::Capture insert,unsigned=0,std::shared_ptr<const strix::session::EmbedTable> embeds={},bool=false,strix::TokenSampler* =nullptr,bool=true,const std::vector<unsigned>& =std::vector<unsigned>{}){
+        retention.capture(s,p,insert);
+        witness::check(!embeds,"text fixture prefill begin received image");witness::record("prefill begin "+std::to_string(s));return std::make_unique<Task>(s,p);}
+    PrefillOutcome run(unsigned s,const std::vector<unsigned>& p,const strix::deepseek41::PrefixLookup&,RetentionProbe::Capture insert,unsigned=0,std::shared_ptr<const strix::session::EmbedTable> embeds={},bool=false,strix::TokenSampler* =nullptr,std::vector<float>* =nullptr,const std::vector<unsigned>& =std::vector<unsigned>{}){
+        retention.capture(s,p,insert);
+        witness::check(!embeds,"text fixture prefill run received image");Task t(s,p);return t.finish();}
     std::vector<PrefillOutcome> run_group(const std::vector<GroupMember>& members,const std::vector<bool>& insert){
         witness::check(members.size()>=2 && insert.size()==members.size(),"prefill group members and insert flags");
         std::vector<PrefillOutcome> outcomes;
@@ -268,9 +317,16 @@ public:
         return outcomes;
     }
     void on_prefill(unsigned,const std::vector<unsigned>&,bool image=false){witness::check(!image,"text fixture on_prefill received image");}
-    void on_reset(unsigned){}
-    unsigned on_step(const std::vector<BatchRow>&,const std::vector<unsigned>&){return 0;}
-    void snapshot(unsigned){}
+    void on_reset(unsigned slot){retention.allowed &= ~(1U << slot);}
+    unsigned on_step(const std::vector<BatchRow>& rows,const std::vector<unsigned>&){
+        unsigned candidates = 0;
+        if (retention.active) for (const auto& row : rows) candidates |= 1U << row.slot;
+        return candidates;
+    }
+    void snapshot(unsigned mask){
+        if (mask & ~retention.allowed) retention.correct = false;
+        ++retention.snapshots;
+    }
     std::uint64_t disk_bytes()const{return 0;}double disk_seconds()const{return 0;}
     strix::deepseek41::PrefixCacheStats cache_stats()const{return {};}
 };
@@ -286,7 +342,7 @@ std::string plans_since_ready(){return "host-native-double";}
 struct Server {void stop(){witness::record("server stop");if(!witness::scenario.empty()){auto q=witness::queue->snapshot();witness::record("queue "+std::to_string(q.queued)+" "+std::to_string(q.running)+" "+std::to_string(q.completed)+" "+std::to_string(q.failed)+" "+std::to_string(q.cancelled)+" "+std::to_string(q.prompt_tokens)+" "+std::to_string(q.generated_tokens));}}};
 using Prepare=std::function<void(serve::GenerationQueue&,serve::ApiService&,serve::ApiConfig&,ImportBox&,SessionBox&)>;
 void actual_lead(Args a,const Prepare& prepare) {
-    BatchForward fwd({},{});strix::dist::Communicator comm;Watchdog dog;
+    BatchForward fwd({},{});strix::dist::Communicator pair_comm;strix::dist::Communicator* comm=&pair_comm;Watchdog dog;
     std::unique_ptr<strix::deepseek41::BatchSpeculator> spec;
     strix::ds41::dspark::DeviceDrafter drafter({});
     if(witness::scenario=="spec" || witness::scenario=="hetero-spec")spec=std::make_unique<strix::deepseek41::BatchSpeculator>(fwd,drafter,a.slots,strix::deepseek41::BatchSpecOptions{});
@@ -305,11 +361,20 @@ void actual_lead(Args a,const Prepare& prepare) {
     const auto group_capacity=prefill?prefill->group_capacity():serve::PrefillGroupCapacity{0U};
     serve::GenerationQueue queue(a.max_queue);
     witness::queue=&queue;
-    witness::peer=[](auto out,auto in){if(out.size()!=512)return;Control c;std::memcpy(&c,out.data(),offsetof(Control,extra_rows));
+    witness::peer=[](auto out,auto in){
+        constexpr auto fields=offsetof(Control,extra_rows);
+        if(out.size()!=fields)return;
+        Control c;
+        std::memcpy(std::as_writable_bytes(std::span(&c,1)).data(),out.data(),fields);
+        retention.control(c);
         if(c.command==static_cast<unsigned>(Command::import_state))witness::import_digest=c.pkey;
-        if(c.command==static_cast<unsigned>(Command::heartbeat)){c.pkey=witness::import_digest?witness::import_digest:1;std::memcpy(in.data(),&c,offsetof(Control,extra_rows));}
+        if(c.command==static_cast<unsigned>(Command::heartbeat)){c.pkey=witness::import_digest?witness::import_digest:1;std::memcpy(in.data(),&c,fields);}
         // The echoed frame stands for rank 1: the Lockstep control rejects a peer that reports the same rank.
-        Control r;std::memcpy(&r,in.data(),offsetof(Control,extra_rows));r.rank=r.rank==0U?1U:0U;std::memcpy(in.data(),&r,offsetof(Control,extra_rows));};
+        Control r;
+        std::memcpy(std::as_writable_bytes(std::span(&r,1)).data(),in.data(),fields);
+        r.rank=r.rank==0U?1U:0U;
+        std::memcpy(in.data(),&r,fields);
+    };
     serve::ApiConfig config;config.model_id="host-ds41";config.default_max_tokens=3;
     config.sampling_policy="greedy";config.default_thinking=false;
     std::vector<std::string> words{"a","b","c","d","e","f","g","h","i","j","<eos>"};
@@ -353,7 +418,8 @@ std::string run_case() {
     std::thread observer;
     actual_lead(a,[&](auto& q,auto&,auto&,auto&,auto&){
         for(unsigned n=0;n<4;++n){serve::GenerationJob j;j.prompt={n+1,n+2};j.max_tokens=n+1;
-            if(n==1)j.stop_tokens={5};tickets.push_back(q.submit(std::move(j)));}
+            if(n==1)j.stop_tokens={5};
+            tickets.push_back(q.submit(std::move(j)));}
         observer=std::thread([&]{for(auto& t:tickets){bool done=false;while(!done)(void)t->wait(std::chrono::milliseconds(10),done,false);}stop_requested().store(true);});
     });
     observer.join();
@@ -389,12 +455,15 @@ std::string receipt(const serve::GenerationStats& s){
 std::string extended_case(const std::string& name){
     witness::scenario=name;witness::trace.clear();witness::positions.clear();witness::capacities.clear();
     witness::steps=0;witness::after_step={};witness::import_digest=0;stop_requested().store(false);
-    const bool device=name.starts_with("defer") || name.starts_with("interleave");
+    retention = {};
+    retention.active = name.ends_with("-retention");
+    const bool device=retention.active || name.starts_with("defer") || name.starts_with("interleave");
     set_env("STRIX_DS41_SERVE_SCHED",name.starts_with("defer")?"defer":name.starts_with("interleave")?"interleave":"off");
     set_env("STRIX_DS41_SERVE_SCHED_LOG","0");set_env("STRIX_DS41_SERVE_SCHED_TDEV","100,0");
     set_env("STRIX_DS41_SERVE_SCHED_STARVE_MS","100000");set_env("STRIX_DS41_SERVE_SCHED_MIN_ROWS","9");
     set_env("STRIX_DS41_SERVE_SHORT_FIRST",name=="defer-short"?"1":"0");
     Args a;a.context=64;a.slots=3;a.device_prefill=device;a.pool=name.starts_with("pool")?16:0;
+    if (retention.active) a.prefix_block=8;
     witness::pool=a.pool;witness::context=a.context;
     std::vector<std::shared_ptr<serve::GenerationTicket>> tickets;
     std::vector<std::vector<unsigned>> outputs;
@@ -405,6 +474,9 @@ std::string extended_case(const std::string& name){
         for(unsigned n=0;n<count;++n){
             serve::GenerationJob j;j.prompt={1+n,2+n};j.max_tokens=n==0?7:3;
             if(device && n>0)j.prompt.assign(12+n*3,3+n);
+#ifdef DS41_OWNER_ADOPTED
+            if (retention.active) j.cache_retention=n && n%2==0 ? serve::CacheRetention::retain : serve::CacheRetention::no_store;
+#endif
             if(name=="invalid" && n==2)j.prompt.clear();
             if(name=="invalid" && n==3)j.prompt.assign(63,1);
             if(name=="pool-refuse" && n==2)j.prompt.assign(20,3);
@@ -436,6 +508,11 @@ std::string extended_case(const std::string& name){
         }catch(...){thread_error=std::current_exception();}stop_requested().store(true);});
     });
     observer.join();if(thread_error)std::rethrow_exception(thread_error);
+    if (retention.active) {
+        witness::check(retention.correct && retention.stored == 3 && retention.vetoed == 3 && retention.snapshots,
+                       "mixed native retention must agree at the wire, prefill and decode boundaries");
+        for (const auto& t : tickets) witness::check(t->error().empty(),"mixed retention serving failed");
+    }
     std::ostringstream out;out<<"CASE "<<name<<'\n';for(auto& t:witness::trace)out<<t<<'\n';
     for(unsigned i=0;i<tickets.size();++i){
         const auto stats=tickets[i]->stats();
@@ -481,10 +558,17 @@ void failure_case(bool unknown){
 }
 }
 int main(int argc,char** argv) try {
+    using namespace owner_fixture;
     if(argc==2 && std::string(argv[1])=="--fail-sentinel")throw std::runtime_error("deliberate active-check sentinel");
     if(argc==2 && std::string(argv[1])=="--failure"){failure_case(false);failure_case(true);std::cout<<"DS41 actual lead failure cleanup PASS\n";return 0;}
     const bool extra=argc>1 && (std::string(argv[1])=="--extended" || std::string(argv[1])=="--capture-extended" || std::string(argv[1])=="--compare-extended");
     const auto result=extra?extended():run_case();
+#ifdef DS41_OWNER_ADOPTED
+    if (extra) {
+        (void)extended_case("direct-retention");
+        (void)extended_case("interleave-retention");
+    }
+#endif
     if(argc==3 && std::string(argv[1])=="--capture"){std::ofstream(argv[2],std::ios::binary)<<result;return 0;}
     if(argc==3 && std::string(argv[1])=="--compare"){std::ifstream f(argv[2],std::ios::binary);std::string old((std::istreambuf_iterator<char>(f)),{});witness::check(old==result,"actual lead reference mismatch");}
     if(argc==3 && std::string(argv[1])=="--capture-extended"){std::ofstream(argv[2],std::ios::binary)<<result;return 0;}

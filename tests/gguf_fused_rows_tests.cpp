@@ -343,7 +343,7 @@ int main() {
         check(accept_cuda(cuda_h32.info) && accept_cuda(cuda_h32.info)->id == packs::qwen4_h32_pack_id,
               "CUDA admits the versioned H32 pack");
         check(!packs::admit_file(cuda_h32.info).pack, "the incumbent CUDA/EXACT reader rejects type 201");
-        for (const auto ple_type : {packs::t::bf16, packs::t::iq4_nl, packs::t::q5_1}) {
+        for (const auto ple_type : {packs::t::bf16, packs::t::iq4_nl, packs::t::q5_1, packs::t::q8_0}) {
             auto ple_info = cuda_h32.info;
             ple_info.tensors[3].ggml_type = ple_type;
             check(accept_cuda(ple_info) != nullptr, "H32 keeps an admitted PLE type");
@@ -406,6 +406,40 @@ int main() {
         for (auto& t : ple.info.tensors)
             if (t.name == "per_layer_token_embd.weight") t.ggml_type = iq4_nl;
         check(!strix::qwen_packs::admit_qwen4_pack(ple.info).pack, "UD+5 requires the Q5_1 PLE table");
+        // A Q8_0 PLE table (convert.py --repack-ple --ple-type q8_0): UD+5 and G5 keep the TURBO class under their own
+        // ids, never the Q5_1-table ids; the H32 pack admits it like the other gather types; BF16 stays undeclared.
+        const auto with_table = [&](const auto& base, std::uint32_t type) {
+            auto b = base;
+            for (auto& t : b.info.tensors)
+                if (t.name == "per_layer_token_embd.weight") t.ggml_type = type;
+            return b;
+        };
+        const auto g5_q8 = strix::qwen_packs::admit_qwen4_pack(with_table(g5, q8_0).info);
+        check(g5_q8.pack && g5_q8.pack->id == strix::qwen_packs::qwen4_g5_q8ple_pack_id &&
+                  g5_q8.pack->id != strix::qwen_packs::qwen4_turbo_pack_id &&
+                  g5_q8.pack->arithmetic == g5_pack.pack->arithmetic && strix::qwen_packs::turbo_class(*g5_q8.pack),
+              "G5 + Q8_0 PLE table: its own TURBO-class pack id");
+        const auto udp_q8 = strix::qwen_packs::admit_qwen4_pack(with_table(udp, q8_0).info);
+        check(udp_q8.pack && udp_q8.pack->id == strix::qwen_packs::qwen4_udplus_q8ple_pack_id &&
+                  udp_q8.pack->arithmetic == turbo.pack->arithmetic && strix::qwen_packs::turbo_class(*udp_q8.pack),
+              "UD+5 + Q8_0 PLE table: its own TURBO-class pack id");
+        check(strix::qwen_packs::admit_qwen4_pack(g5.info).pack == g5_pack.pack &&
+                  strix::qwen_packs::admit_qwen4_pack(udp.info).pack == turbo.pack,
+              "the Q5_1-table packs keep their ids");
+        check(!strix::qwen_packs::admit_qwen4_pack(with_table(g5, bf16).info).pack &&
+                  !strix::qwen_packs::admit_qwen4_pack(with_table(g5, iq4_nl).info).pack,
+              "G5 with a BF16 or IQ4_NL table stays undeclared");
+        {
+            auto h32_q8 = with_table(udp, q8_0);
+            for (auto& t : h32_q8.info.tensors)
+                if (t.name.ends_with("_exps.weight")) t.ggml_type = strix::moe_core::h32::gguf_type;
+            const auto pack = strix::qwen_packs::admit_qwen4_pack(h32_q8.info);
+            check(pack.pack && pack.pack->id == strix::qwen_packs::qwen4_h32_pack_id, "H32 experts + Q8_0 PLE table: the H32 pack");
+            bool refused = false;
+            try { strix::qwen_packs::require_qwen4_h32_pack(h32_q8.info, true); }
+            catch (const std::invalid_argument&) { refused = true; }
+            check(!refused, "H32 experts + Q8_0 PLE table load under TURBO");
+        }
         const auto without = [&](std::string_view drop) {
             auto b = udp;
             std::erase_if(b.info.tensors, [&](const auto& t) { return t.name.find(drop) != std::string::npos; });

@@ -1,6 +1,7 @@
 // Host checks of the shared PLE gather fixture (tests/ple_gather_fixture.hpp) for Q5_1 and Q8_0 tables: row sizes and
 // tails, little-endian reads, the BF16 rounding anchors, the scalar oracle against the engine's host decode
-// (ggml_dequant + BF16 RNE) and FileMappedPleEmbeddingLookupBackend, out-of-range and non-finite guards, the converter bytes,
+// (ggml_dequant + BF16 RNE) and FileMappedPleEmbeddingLookupBackend, the one-pass row decode against the two-pass form,
+// out-of-range and non-finite guards, the converter bytes,
 // and the pinned digest of the standard case the CUDA gather test (tests/cuda/qwen_plemtp_tests.cu) runs.
 
 #include "ple_gather_fixture.hpp"
@@ -9,6 +10,8 @@
 #include "strix/ple_embedding_lookup.hpp"
 
 #include <algorithm>
+#include <bit>
+#include <cmath>
 #include <cstdio>
 #include <exception>
 #include <limits>
@@ -195,6 +198,93 @@ void test_converter_bytes() {
     expect(std::equal(e5.begin(), e5.end(), row, row + 64), "engine host decode == converter dequant, Q5_1");
 }
 
+// The one-pass row decode (ggml_dequant::dequantize_row_bf16) against the two-pass form it replaces in the host lookup
+// (dequantize_row, then the finite check and the BF16 rounding): every FP16 scale bit pattern with every code, random
+// rows of several widths, and the same finite / non-finite verdict for every scale and minimum.
+void test_one_pass_row_decode(std::uint32_t type) {
+    const std::string name = type_name(type);
+    const std::size_t block_bytes = type == pg::kTypeQ8_0 ? 34U : 24U;
+    const auto two_pass = [&](const std::vector<std::byte>& row, std::size_t width, std::vector<std::uint16_t>& out) {
+        std::vector<float> values(width);
+        strix::ggml_dequant::dequantize_row(type, row, values);
+        out.resize(width);
+        for (std::size_t i = 0; i < width; ++i) {
+            if (!std::isfinite(values[i])) return false;
+            const auto bits = std::bit_cast<std::uint32_t>(values[i]);
+            out[i] = static_cast<std::uint16_t>((bits + 0x7fffU + ((bits >> 16U) & 1U)) >> 16U);
+        }
+        return true;
+    };
+    const auto put16 = [](std::vector<std::byte>& row, std::size_t at, std::uint32_t v) {
+        row[at] = static_cast<std::byte>(v & 0xffU);
+        row[at + 1U] = static_cast<std::byte>((v >> 8U) & 0xffU);
+    };
+    std::uint64_t state = 0x9e3779b97f4a7c15ULL + type;
+    const auto next = [&state] {
+        state ^= state << 13U; state ^= state >> 7U; state ^= state << 17U;
+        return state;
+    };
+    std::size_t mismatches = 0, verdicts = 0, finite_rows = 0;
+    std::vector<std::uint16_t> want, got;
+    // Every scale bit pattern; one block holds all 32 Q5_1 codes, eight blocks hold all 256 Q8_0 codes.
+    const std::size_t sweep_blocks = type == pg::kTypeQ8_0 ? 8U : 1U, sweep_width = sweep_blocks * 32U;
+    std::vector<std::byte> row(sweep_blocks * block_bytes);
+    got.resize(sweep_width);
+    for (std::uint32_t scale = 0; scale < 0x10000U; ++scale) {
+        const std::uint32_t minimum = static_cast<std::uint32_t>(next() & 0xffffU);
+        for (std::size_t b = 0; b < sweep_blocks; ++b) {
+            const std::size_t at = b * block_bytes;
+            put16(row, at, scale);
+            if (type == pg::kTypeQ8_0) {
+                for (std::size_t j = 0; j < 32U; ++j) row[at + 2U + j] = static_cast<std::byte>(b * 32U + j);
+            } else {
+                put16(row, at + 2U, minimum);
+                // Element e has code e: low nibbles 0..15 twice, high bit set for elements 16..31.
+                row[at + 4U] = row[at + 5U] = std::byte{0};
+                row[at + 6U] = row[at + 7U] = std::byte{0xff};
+                for (std::size_t j = 0; j < 16U; ++j) row[at + 8U + j] = static_cast<std::byte>(j | (j << 4U));
+            }
+        }
+        const bool ok_want = two_pass(row, sweep_width, want);
+        const bool ok_got = strix::ggml_dequant::dequantize_row_bf16(type, row, got);
+        verdicts += ok_want != ok_got;
+        finite_rows += ok_want;
+        if (ok_want && ok_got) mismatches += !std::equal(want.begin(), want.end(), got.begin());
+    }
+    expect(verdicts == 0U, name + " one-pass decode: finite verdict of every scale");
+    expect(mismatches == 0U, name + " one-pass decode: bits of every scale x code");
+    expect(finite_rows > 60000U, name + " one-pass decode: the scale sweep is mostly finite rows");
+    // Random rows of the head widths in use (128, 160) and the block edges.
+    for (const std::size_t width : {32U, 64U, 96U, 128U, 160U, 2048U}) {
+        std::vector<std::byte> random(width / 32U * block_bytes);
+        got.assign(width, 0U);
+        for (int trial = 0; trial < 400; ++trial) {
+            for (auto& byte : random) byte = static_cast<std::byte>(next() >> 56U);
+            if (trial % 2 == 0)  // half the trials: finite headers, so whole rows are compared
+                for (std::size_t b = 0; b < width / 32U; ++b)
+                    for (std::size_t field = 0; field < (type == pg::kTypeQ8_0 ? 1U : 2U); ++field)
+                        random[b * block_bytes + field * 2U + 1U] &= std::byte{0x3f};
+            const bool ok_want = two_pass(random, width, want);
+            const bool ok_got = strix::ggml_dequant::dequantize_row_bf16(type, random, got);
+            verdicts += ok_want != ok_got;
+            if (ok_want && ok_got) mismatches += !std::equal(want.begin(), want.end(), got.begin());
+        }
+    }
+    expect(verdicts == 0U && mismatches == 0U, name + " one-pass decode: random rows");
+    // Refusals of the row contract.
+    std::vector<std::uint16_t> partial(48U);
+    bool threw = false;
+    try { (void)strix::ggml_dequant::dequantize_row_bf16(type, row, partial); } catch (const std::invalid_argument&) { threw = true; }
+    expect(threw, name + " one-pass decode: partial block refused");
+    threw = false;
+    std::vector<std::uint16_t> wide(sweep_width + 32U);
+    try { (void)strix::ggml_dequant::dequantize_row_bf16(type, row, wide); } catch (const std::invalid_argument&) { threw = true; }
+    expect(threw, name + " one-pass decode: short row refused");
+    threw = false;
+    try { (void)strix::ggml_dequant::dequantize_row_bf16(20U, row, got); } catch (const std::invalid_argument&) { threw = true; }
+    expect(threw, name + " one-pass decode: another type refused");
+}
+
 void test_digests() {
     for (const auto type : {pg::kTypeQ8_0, pg::kTypeQ5_1}) {
         const auto c = pg::standard_case(type);
@@ -216,6 +306,7 @@ int main() {
             test_oracle_vs_engine_decode(type);
             test_oracle_vs_backend(type);
             test_tails_and_guards(type);
+            test_one_pass_row_decode(type);
         }
         test_converter_bytes();
         test_digests();

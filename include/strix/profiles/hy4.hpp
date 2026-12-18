@@ -107,6 +107,13 @@ inline constexpr sp::Lever table[] = {
      .kind = sp::Kind::bit_changing, .runnable = {false, true, false, true}, .target = "", .off = "0",
      .source = "Explicit tiled Q8_0 FP16-operand projections in prompt windows (one node, layer pair stages); quality and timing pending",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "q8-prompt-f16-v1"}}}, .omit_builtin_ladder = true},
+    // FAST router-f16-wmma-v1: the prompt windows' MoE router logits (FP32 ffn_gate_inp, 512 x 3072) on the shared dense
+    // FP16 WMMA core (moe_core/router_f16_wmma.hpp) instead of the exact FP32 dense rows chains; overflow rows recompute
+    // on the exact chain form. Selection, bias and weights unchanged. Explicit opt-in until its gate and timing receipt.
+    {.name = "pf_router_wmma", .env = "STRIX_HY4_PF_ROUTER_WMMA", .option = "", .value = {}, .builtin = "0",
+     .kind = sp::Kind::bit_changing, .runnable = {false, true, false, true}, .target = "", .off = "0",
+     .source = "Explicit MoE router logits of prompt windows on the shared FP16 WMMA core; quality and timing pending",
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "router-f16-wmma-v1"}}}, .omit_builtin_ladder = true},
 };
 
 // decode_iu4 data: the pack of a GGUF part is the part's path + this suffix; a tensor's class is the name between
@@ -166,8 +173,7 @@ struct Regime {
     // whose prompt owner is the one-node window path (prompt_q8_f16), the same way on the CLI and the server.
     bool tensor_split = false;
     // Sequences that share this forward (the server's --slots; 1: the lone sequence of the CLI and the one-slot server).
-    // pf_mha's halo rows are one sequence's (Forward::configure_slots refuses it), so above one slot its FAST cell is
-    // declined here and the exact prompt attention runs; an explicit STRIX_HY4_PF_MHA=1 is refused by name.
+    // Expanded prompt attention reads directly from the bound slot's latent ring, so it admits both single-slot and multi-slot runs.
     std::uint32_t slots = 1;
 };
 // Legacy rank callers can describe the shape, but cannot match a timed row without a complete execution key.
@@ -273,11 +279,14 @@ inline constexpr Qualified qualified[] = {
      "gate v2: 5 windows, 1,000 held-out rows, KL 0.00002, top-1 0.999, dNLL +0.00032; decode 57.13 -> 55.79 ms/token"}},
     {Device::gfx1151, Topology::pair, {"head_q8", "1", 0, kNoPromptBound, "same head numerics as one node (the layer split changes no bit)"}},
     // The expanded-MHA prompt attention, gated as the whole FAST composition (prompt_rows 4096 + head_q8 + pf_mha) against
-    // the same BASE references and one-ulp nulls as the long prompt_rows gate. The pair is not gated (pending).
+    // the same BASE references and one-ulp nulls as the long prompt_rows gate. Sliding attention is layer-local, so the
+    // layer split computes the same bits as one node.
     {Device::gfx1151, Topology::one_node, {"pf_mha", "1", 0, 32568,
      "gate v2 (route replay, one-ulp null): 2,000 held-out rows after prompts of 2,048..32,568 tokens, code 6 windows "
      "(py) + prose 4 windows (licence texts), all 10 windows PASS, KL 0.00101, top-1 0.995, dNLL -0.00140 +- 0.00140; "
      "prefill 8K 669.7 -> 693.1 tok/s (rows 2048)"}},
+    {Device::gfx1151, Topology::pair, {"pf_mha", "1", 0, 32568,
+     "same layer-local sliding attention numerics as one node (the layer split changes no bit)"}},
 };
 
 // Incumbent grants: the FAST cells main selected from a quality row before the ladder rule, frozen as data at the prompt
@@ -301,6 +310,8 @@ inline constexpr IncumbentGrant incumbent_grants[] = {
      "frozen incumbent: same head numerics as one node"}}, "v1"},
     {{Device::gfx1151, Topology::one_node, {"pf_mha", "1", 0, 32568,
      "frozen incumbent: gate v2 FAST composition, 10 windows PASS, prompts <= 32,568"}}, "v1"},
+    {{Device::gfx1151, Topology::pair, {"pf_mha", "1", 0, 32568,
+     "frozen incumbent: same layer-local sliding attention numerics as one node, prompts <= 32,568"}}, "v1"},
 };
 
 [[nodiscard]] inline const Qualified* qualification(std::string_view lever, std::string_view value, const Regime& regime,
@@ -376,11 +387,10 @@ struct Resolved {
     for (const auto& lever : table) {
         sp::Lever row = lever;
         const auto nominal = lever.value[fast];
-        const bool one_sequence = lever.name != std::string_view("pf_mha") || regime.slots <= 1U;
-        row.ready[fast] = one_sequence && qualification(lever.name, nominal, regime, rows) != nullptr;
+        row.ready[fast] = qualification(lever.name, nominal, regime, rows) != nullptr;
         if (lever.kind != sp::Kind::exact)
             for (const auto& grant : grants)
-                if (one_sequence && !grant.identity.empty() &&
+                if (!grant.identity.empty() &&
                     sp::declared_identity(lever.identity, nominal) == grant.identity &&
                     qualification(lever.name, nominal, regime, std::span(&grant.qualified, 1)) != nullptr) {
                     out->ladder.push_back(sp::incumbent_cell(lever.name, nominal, sp::Name::fast,
@@ -408,10 +418,6 @@ struct Resolved {
     scoped.regime.promotion_execution = regime.promotion_execution;
     out->resolution = sp::resolve(out->engine, scoped);
     const auto tier = out->resolution.profile;
-    if (regime.slots > 1U && out->resolution.find("pf_mha")->value == "1")
-        throw std::invalid_argument("STRIX_HY4_PF_MHA=1 requires one slot: " + std::to_string(regime.slots) +
-                                    " slots share one forward and its halo rows are one sequence's (unset it or use "
-                                    "STRIX_HY4_PF_MHA=0: the exact prompt attention runs)");
     const auto& prompt_f16 = out->resolution.find("prompt_q8_f16")->value;
     if (prompt_f16 != "0" && prompt_f16 != "1")
         throw std::invalid_argument("STRIX_HY4_PROMPT_Q8_F16 expects 0 or 1");
@@ -448,11 +454,6 @@ struct Resolved {
     out->resolution.entries.pop_back();
     for (auto& entry : out->resolution.entries) {
         if (entry.status != sp::Status::pending && entry.status != sp::Status::unqualified) continue;
-        if (regime.slots > 1U && entry.lever->name == std::string_view("pf_mha")) {
-            entry.reason = "declined: " + std::to_string(regime.slots) + " slots share one forward and the expanded-MHA "
-                           "halo rows are one sequence's; the exact prompt attention runs";
-            continue;
-        }
         std::string where;
         for (const auto& q : rows)
             if (q.gate.lever == entry.lever->name)
@@ -465,21 +466,53 @@ struct Resolved {
     return out;
 }
 
-// Why the FAST pf_mha cell does not run although the tier asked for it: several slots share the forward (Regime::slots).
-// Empty when the cell runs, is off, or is pending for another reason (device, topology, prompt band).
-[[nodiscard]] inline std::string pf_mha_slot_decline(const Resolved& resolved) {
-    const auto* entry = resolved.find("pf_mha");
-    const bool lossy = resolved.resolution.profile == sp::Name::fast || resolved.resolution.profile == sp::Name::turbo;
-    if (entry == nullptr || !lossy || resolved.regime.slots <= 1U || entry->status != sp::Status::pending) return {};
-    return entry->reason;
+// A persistent forward (the one-slot server) serves every prompt up to its context, but the prompt-window cells are
+// qualified per prompt band. Resolving at the longest admitted prompt declined them for EVERY request once the context
+// passed the band (the pack's context_length by default), so a short prompt ran the verify rows the rank never runs for
+// it. The server instead resolves at the band's longest prompt and sends a longer request through the verify rows
+// (the route the rank resolves for that prompt): prompt_window_band is that bound, from the gate rows.
+[[nodiscard]] constexpr std::uint64_t prompt_window_band(Device device, Topology topology,
+                                                         std::span<const Qualified> rows = qualified) noexcept {
+    std::uint64_t band = 0;
+    for (const auto& q : rows)
+        if (q.device == device && q.topology == topology && q.gate.lever == std::string_view("prompt_rows") &&
+            q.gate.max_prompt_tokens != kNoPromptBound && q.gate.max_prompt_tokens > band)
+            band = q.gate.max_prompt_tokens;
+    return band;
+}
+// The cells whose only reader is the prompt-window owner (Forward::prefill): a request that takes the verify rows runs
+// none of them, whatever the forward was built with.
+[[nodiscard]] constexpr bool prompt_window_cell(std::string_view lever) noexcept {
+    return lever == "prompt_rows" || lever == "pf_mha";
+}
+// True when the two resolutions (same inputs, two prompt lengths) agree on every cell outside the prompt windows and
+// differ in at least one prompt-window cell: only then may the band's resolution stand in for the longer prompt's.
+[[nodiscard]] inline bool differs_only_in_prompt_windows(const Resolved& longest, const Resolved& banded) {
+    const auto& a = longest.resolution.entries;
+    const auto& b = banded.resolution.entries;
+    if (a.size() != b.size() || longest.resolution.profile != banded.resolution.profile ||
+        longest.prefill_expert_a8 != banded.prefill_expert_a8 || longest.prefill_moe_w4a4 != banded.prefill_moe_w4a4)
+        return false;
+    bool windows = false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (a[i].lever->name != b[i].lever->name) return false;
+        if (a[i].value == b[i].value) continue;
+        if (!prompt_window_cell(a[i].lever->name)) return false;
+        windows = true;
+    }
+    return windows;
 }
 
-// The served layer pair's prompt route: windows of `rows` over each stage's layer range when the run asked for prompt
-// windows in FAST / TURBO (the tiled Q8 prompt projection, or an explicit --prompt-rows), else 0: the verify rows, whose
-// bits the EXACT tier and the FAST default keep. (strix-hy4-rank's layer pair always runs its prompt in windows.)
-[[nodiscard]] inline std::uint32_t pair_prompt_rows(sp::Name tier, std::uint32_t rows, bool prompt_q8_f16, bool explicit_rows) {
+// Multi-slot forwards now execute pf_mha directly on each bound slot's latent ring, so pf_mha is no longer declined by slot count.
+[[nodiscard]] inline std::string pf_mha_slot_decline(const Resolved&) {
+    return {};
+}
+
+// The served layer pair's prompt route: windows of `rows` over each stage's layer range in FAST / TURBO (EXACT keeps
+// verify rows).
+[[nodiscard]] inline std::uint32_t pair_prompt_rows(sp::Name tier, std::uint32_t rows, bool /*prompt_q8_f16*/, bool /*explicit_rows*/) {
     if (tier != sp::Name::fast && tier != sp::Name::turbo) return 0U;
-    return prompt_q8_f16 || explicit_rows ? rows : 0U;
+    return rows;
 }
 
 // The IU4 contract of decode_iu4 (strix/lowprec/iu4_route.hpp): resident copies of Q8_0 attn_gate rows, 0.50x bytes.

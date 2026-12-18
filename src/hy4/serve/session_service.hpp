@@ -12,11 +12,14 @@
 #include "strix/serve/json.hpp"
 #include "strix/serve/run.hpp"
 #include "strix/session/kv_precision.hpp"
+#include "strix/spec/draft/speculation_default.hpp"
 #include <cstdint>
 #include <optional>
 #include <ostream>
 #include <span>
 #include <string>
+
+namespace strix::gguf { struct FileInfo; }
 
 namespace strix::hy4::serve {
 
@@ -41,7 +44,7 @@ struct Options {
     bool no_mtp = false;                    // --no-mtp: the shared speculation opt-out (as the native rank)
     std::string dfly;                       // --dfly FILE|beside|off (empty: discover beside the pack)
     // --slots N: concurrent requests on one forward (shared slot cohort, every row bitwise its slot alone). 1 = one lane,
-    // requests queue (the drafter selector with DFly2); N > 1 = N lanes, MTP chain per lane (DFly2 is one sequence's).
+    // requests queue. N > 1 keeps the per-lane MTP chain and offers DFly2 when one lane is active.
     std::uint32_t slots = 1;
     bool slots_given = false;
     bool lane_speculation = false;
@@ -52,6 +55,9 @@ struct Options {
     std::string peer, transport;
     bool sessions = false;
     bool tensor_pair = false;               // --tp2: one whole-model lane, collectively decoded
+    // --tp2 only: STRIX_HY4_TP_SERVE_SPEC (default on). 0 = the served tensor lane decodes plain while one node keeps
+    // its speculative default (the tensor pair's own rollback; --no-mtp / STRIX_MTP=0 still turn every route off).
+    bool tp_speculation = true;
 };
 
 // The family argument parser (argument 0 is NOT a program name). Throws std::invalid_argument on an unknown option,
@@ -70,7 +76,27 @@ struct PackFacts {
     std::int64_t card_top_k = -1;
     bool card_from_pack = false;
 };
+[[nodiscard]] PackFacts pack_facts(const Options& options, const gguf::FileInfo& info);
 [[nodiscard]] PackFacts read_pack_facts(const Options& options);
+
+// The served decode route of a whole-model lane (one node, or a --tp2 rank): the native rank's shared speculation
+// decision (--no-mtp / STRIX_MTP=0 opt out), plus the tensor pair's own switch (source "tp-serve-opt-out"). The layer
+// pair holds no whole model and reports the CLI opt-out source. The effective configuration and the loader read this.
+[[nodiscard]] ::strix::session::SpeculationDecision served_speculation(const Options& options, const PackFacts& pack);
+
+// Inspection and the device loader use the same physical capacity and draft
+// policy. Only the HTTP tensor leader runs drafts, even with both ranks verifying.
+struct ServedDecode {
+    ::strix::session::SpeculationDecision speculation;
+    std::uint32_t verify_rows;
+    bool wide_cohort, mtp, drafts_here;
+    [[nodiscard]] bool load_mtp() const { return mtp && drafts_here; }
+    [[nodiscard]] std::uint64_t tensor_contract() const {
+        return (speculation.enabled ? 1ULL : 0ULL) | (mtp ? 2ULL : 0ULL);
+    }
+};
+[[nodiscard]] ServedDecode served_decode(const Options& options, const PackFacts& pack);
+inline constexpr bool kSerialSamples = true;
 
 // The effective values, each with its origin, plus every lever where serving differs from the CLI and why.
 [[nodiscard]] sv::Json effective_config(const Options& options, const PackFacts& pack);

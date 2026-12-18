@@ -104,7 +104,7 @@ hipError_t launch_routed_ahead(const BoundMatrix& bank, const std::uint32_t* rou
 hipError_t launch_routed(const BoundMatrix& bank, const std::uint32_t* routes, unsigned slots, const std::uint32_t* codes,
                          unsigned code_stride, const float* scales, unsigned scale_stride, float* out, std::size_t out_stride,
                          hipStream_t stream) {
-    return valu_ahead_enabled()
+    return valu_ahead_enabled() && (reinterpret_cast<std::uintptr_t>(bank.view.tiles) & 3U) == 0U
         ? launch_routed_ahead<kb::kValuAhead>(bank, routes, slots, codes, code_stride, scales, scale_stride, out, out_stride, stream)
         : launch_routed_ahead<1U>(bank, routes, slots, codes, code_stride, scales, scale_stride, out, out_stride, stream);
 }
@@ -122,15 +122,36 @@ void table_words(const weight::rot_lut::PackMatrix& matrix, std::uint32_t* words
 
 }  // namespace
 
-std::shared_ptr<const BoundMatrix> find_bound(const void* original, std::uint32_t rows, std::uint32_t columns,
-                                              std::uint32_t experts) noexcept {
-    if (bound_count() == 0U || q6p::iu4::suspended() || q6p::iu4::tap_active()) return nullptr;
+namespace {
+// The registered matrix of exactly this shape, whatever the dispatch scope (the callers below decide the scope).
+std::shared_ptr<const BoundMatrix> lookup_bound(const void* original, std::uint32_t rows, std::uint32_t columns,
+                                                std::uint32_t experts) noexcept {
     auto& r = registry();
     const std::lock_guard lock(r.mutex);
     const auto it = r.matrices.find(original);
     if (it == r.matrices.end()) return nullptr;
     const auto& m = *it->second;
     return m.experts == experts && m.expert_rows == rows && m.view.columns == columns ? it->second : nullptr;
+}
+// Suspension depth the innermost PromptWalkScope of this thread declared for its rows (-1: none).
+thread_local int prompt_walk_depth = -1;
+}  // namespace
+
+std::shared_ptr<const BoundMatrix> find_bound(const void* original, std::uint32_t rows, std::uint32_t columns,
+                                              std::uint32_t experts) noexcept {
+    if (bound_count() == 0U || q6p::iu4::suspended() || q6p::iu4::tap_active()) return nullptr;
+    return lookup_bound(original, rows, columns, experts);
+}
+
+PromptWalkScope::PromptWalkScope() noexcept : previous_(prompt_walk_depth) { prompt_walk_depth = q6p::iu4::suspend_depth; }
+PromptWalkScope::~PromptWalkScope() { prompt_walk_depth = previous_; }
+moe_rot_lut_prompt::Scope prompt_scope() noexcept {
+    return {q6p::iu4::suspend_depth, prompt_walk_depth, q6p::iu4::tap_active()};
+}
+std::shared_ptr<const BoundMatrix> find_bound_prompt(const void* original, std::uint32_t rows, std::uint32_t columns,
+                                                     std::uint32_t experts) noexcept {
+    if (bound_count() == 0U || !moe_rot_lut_prompt::lookup_open(prompt_scope())) return nullptr;
+    return lookup_bound(original, rows, columns, experts);
 }
 
 bool registered(const void* original) noexcept {
@@ -306,7 +327,8 @@ hipError_t routed_gate_up_activation(const BoundMatrix& gate, const BoundMatrix&
                                  routes, reinterpret_cast<const ActivationWords*>(ws.codes), ws.scales, status, slot_base,
                                  slot_stride, gate.expert_rows, gate.experts, width};
     const dim3 grid(gate.expert_rows, slots);
-    if (valu_ahead_enabled()) {
+    if (valu_ahead_enabled() && (reinterpret_cast<std::uintptr_t>(gate.view.tiles) & 3U) == 0U &&
+        (reinterpret_cast<std::uintptr_t>(up.view.tiles) & 3U) == 0U) {
         if (gate.view.bits == 4U) STRIX_HIP_LAUNCH_GGL(Wave32, (kb::routed_glu_valu<4U, kb::kValuAhead>), grid, dim3(32U), 0U, stream, args);
         else STRIX_HIP_LAUNCH_GGL(Wave32, (kb::routed_glu_valu<6U, kb::kValuAhead>), grid, dim3(32U), 0U, stream, args);
     } else {
@@ -443,15 +465,17 @@ void Residency::bind(std::span<const void* const> originals) {
 std::string Residency::launch_counts_json() {
     return "\"head\":" + std::to_string(head_launches.load(std::memory_order_relaxed)) + ",\"routed\":" +
            std::to_string(routed_launches.load(std::memory_order_relaxed)) + ",\"rows\":" +
-           std::to_string(rows_launches.load(std::memory_order_relaxed));
+           std::to_string(rows_launches.load(std::memory_order_relaxed)) + ",\"prompt\":" +
+           std::to_string(prompt_launches.load(std::memory_order_relaxed));
 }
 
 Residency::~Residency() {
     if (copies_.empty()) return;
-    std::fprintf(stderr, "rot-lut pack %s dispatch: head=%llu routed=%llu rows=%llu\n", tag_.c_str(),
+    std::fprintf(stderr, "rot-lut pack %s dispatch: head=%llu routed=%llu rows=%llu prompt=%llu\n", tag_.c_str(),
                  static_cast<unsigned long long>(head_launches.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(routed_launches.load(std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(rows_launches.load(std::memory_order_relaxed)));
+                 static_cast<unsigned long long>(rows_launches.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(prompt_launches.load(std::memory_order_relaxed)));
     {
         auto& r = registry();
         const std::lock_guard lock(r.mutex);

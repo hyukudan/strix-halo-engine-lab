@@ -1,15 +1,17 @@
 #include "ernie/serve/session_service.hpp"
+#include "strix/serve/cli_options.hpp"
+#include "strix/serve/model_service.hpp"
 
 #include "strix/serve/serial_session_owner.hpp"
 #include "strix/ernie/rot_lut.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/model_content_hash.hpp"
+#include "strix/profile/decline.hpp"
 #include "strix/serve/deployment.hpp"
 #include "strix/session/kv_form_matrix.hpp"
 #include "strix/weight/rot_lut_family.hpp"
 
 #include <algorithm>
-#include <charconv>
 #include <filesystem>
 #include <iostream>
 #include <cstdio>
@@ -27,15 +29,11 @@ sv::Json entry(sv::Json value, const char* from) {
     return e;
 }
 
-struct Prepared final : sv::ServicePreparation {
+struct Prepared {
     Options options;
 };
 
-const Prepared& prepared(const sv::ServiceSelection& selection) {
-    const auto p = std::dynamic_pointer_cast<const Prepared>(selection.preparation);
-    if (!p) throw std::invalid_argument("ernie service has not passed validation");
-    return *p;
-}
+constexpr sv::ModelServiceBinding<Prepared> binding{kFamily, "--model"};
 
 // Replica router admission (serve::bind_worker_execution_identity): the checkpoint content (persistent digest cache, a
 // warm start reads metadata only), the resolved profile and every value of this route that changes tokens.
@@ -99,10 +97,12 @@ public:
                     job.session_id = id;
                     return assets_.turn ? assets_.turn(job) : nullptr;
                 });
-            const bool equal = options.session_cli->control_output.empty() || result.control_ids == result.suffix_ids;
-            std::printf("ernie session restored %llu rows, identity %s\n",
-                        static_cast<unsigned long long>(result.restored), equal ? "pass" : "fail");
-            startup_ = equal ? 0 : 1;
+            const bool control = !options.session_cli->control_output.empty();
+            const bool equal = result.suffix_matches_after_restore(pair::kPoolRows);
+            const char* verdict = !control ? "NO-REFERENCE" : !result.restored ? "MISS" : equal ? "EQUAL" : "DIFFER";
+            std::printf("ernie session restored %llu rows, suffix ids %s\n",
+                        static_cast<unsigned long long>(result.restored), verdict);
+            startup_ = !control || equal ? 0 : 1;
         }
     }
     std::optional<int> startup() override { return startup_; }
@@ -142,9 +142,12 @@ sv::CohortSessionHooks CohortOwner::hooks(LeaderAssets& assets) {
         if (job.copy_rows) throw std::invalid_argument("ERNIE serving does not support copy_rows");
         if (job.window_rows) throw std::invalid_argument("ERNIE serving does not support window_rows");
     };
-    h.prepare = [ids_only = assets.greedy_id_only](const sv::GenerationJob&, sv::CohortRequest& request) {
-        request.traits = {token_sampling_enabled(request.sampling) ? 2U : ids_only ? 0U : 1U};
+    h.prepare = [](const sv::GenerationJob&, sv::CohortRequest& request) {
         request.sampler_options.acceptance = SampledAcceptance::coupled;
+    };
+    h.finalize_scores = [ids_only = assets.greedy_id_only](sv::CohortOutput output, auto& traits) {
+        traits = {output == sv::CohortOutput::sampled ? 2U :
+                  output == sv::CohortOutput::greedy && ids_only ? 0U : 1U};
     };
     if (assets.abort)
         h.finished = [abort = assets.abort](const sv::GenerationJob&, const sv::CohortResult& result) {
@@ -166,33 +169,29 @@ Options parse_options(std::span<const std::string> arguments) {
     for (std::size_t i = 0; i < args.size(); ++i) {
         if (pair::take_pair_option(args, i, o.pair)) continue;
         const auto& a = args[i];
-        const auto value = [&]() -> const std::string& {
-            if (i + 1 >= args.size()) throw std::invalid_argument(a + " needs a value");
-            return args[++i];
-        };
+        const auto value = cli::value_after(args, i);
         if (session::kv_precision::take(a, value, kv_request)) continue;
+        const auto count = [&a](const std::string& text) {
+            const auto n = core::parse_number<std::uint32_t>(text);
+            if (!n || !*n) throw std::invalid_argument(a + " needs a positive integer, got '" + text + "'");
+            return *n;
+        };
+        const auto max_slots = o.lane_speculation ? pair::kServeSlots : kCohortSlots;
+        if (sv::read_service_option(o, a, value, count, max_slots)) continue;
         if (a == "--world" || a == "--session-cache-mb") {
-            const auto& text = value();
-            std::uint32_t n = 0;
-            const auto* end = text.data() + text.size();
-            const auto [ptr, ec] = std::from_chars(text.data(), end, n);
+            const auto n = core::parse_number<std::uint32_t>(value());
             if (a == "--session-cache-mb") {
-                if (ec != std::errc{} || ptr != end) throw std::invalid_argument(a + " needs a nonnegative integer");
-                o.session_cache_mb = n;
+                if (!n) throw std::invalid_argument(a + " needs a nonnegative integer");
+                o.session_cache_mb = *n;
             } else {
-                if (ec != std::errc{} || ptr != end || n == 0U || n > 2U)
-                    throw std::invalid_argument(a + " needs an integer in 1..2");
-                o.world = n;
+                if (!n || *n == 0U || *n > 2U) throw std::invalid_argument(a + " needs an integer in 1..2");
+                o.world = *n;
             }
         } else if (a == "--prefix-cache") {
-            const auto& mode = value();
-            if (mode != "on" && mode != "off") throw std::invalid_argument("--prefix-cache needs on or off");
-            o.prefix_reuse = mode == "on";
+            o.prefix_reuse = cli::on_off(a, value());
             o.prefix_reuse_given = true;
         } else if (a == "--pair-decode-batch") {
-            const auto& mode = value();
-            if (mode != "on" && mode != "off") throw std::invalid_argument(a + " needs on or off");
-            o.pair_decode_batch = mode == "on";
+            o.pair_decode_batch = cli::on_off(a, value());
             o.pair_decode_batch_given = true;
         } else if (a == "--pair-decode-shape") {
             const auto& mode = value();
@@ -218,34 +217,11 @@ Options parse_options(std::span<const std::string> arguments) {
             else if (a == "--session-load") cli.load = path;
             else if (a == "--session-output") cli.output = path;
             else cli.control_output = path;
-        } else if (a == "--prompt-u32") {
-            o.prompt_u32 = value();
-            if (o.prompt_u32.empty()) throw std::invalid_argument("--prompt-u32 needs a path");
         } else if (a == "--tokenizer") o.tokenizer = value();
-        else if (a == "--max-tokens" || a == "--slots") {
-            const auto& text = value();
-            std::uint32_t n = 0;
-            const auto* end = text.data() + text.size();
-            const auto [ptr, ec] = std::from_chars(text.data(), end, n);
-            if (text.empty() || ec != std::errc{} || ptr != end || n == 0U)
-                throw std::invalid_argument(a + " needs a positive integer, got '" + text + "'");
-            if (a == "--slots") {
-                const auto max_slots = o.lane_speculation ? pair::kServeSlots : kCohortSlots;
-                if (n > max_slots) throw std::invalid_argument("--slots must be 1.." + std::to_string(max_slots));
-                o.slots = n;
-                o.slots_given = true;
-            } else {
-                o.max_tokens = n;
-                o.max_tokens_given = true;
-            }
-        } else if (a == "--model-id") {
-            o.model_id = value();
-            if (o.model_id.empty()) throw std::invalid_argument("--model-id must not be empty");
-        } else if (a == "--print-effective-config") o.print_effective_config = true;
-        else if (a == "--help" || a == "-h") o.help = true;
         else throw std::invalid_argument("unknown ernie option: " + a + " (see --help)");
     }
-    if (!o.slots_given && (o.pair.context > pair::kContextLimit || (o.pair_layout == "tensor" && o.world == 2U))) o.slots = 1U;
+    // Automatic lanes: the default resident row budget at any --ctx (auto_slots); the explicit tensor layout serves one.
+    if (!o.slots_given) o.slots = o.pair_layout == "tensor" && o.world == 2U ? 1U : auto_slots(o.pair.context);
     if (o.mixed_rounds.requested && (o.slots < 2U || o.pair.draft_depth == 0U || pair::draft_mode(o.pair) == "off"))
         o.lane_speculation = false;
     // Packed pair rounds are the default wherever they apply (the layer pair with two or more slots); both ranks
@@ -287,7 +263,24 @@ Options parse_options(std::span<const std::string> arguments) {
     }
     namespace kvf = session::kv_forms;
     o.kv = kvf::resolve(kvf::Engine::ernie, kvf::Backend::hip, o.pair.product.profile, kv_request);
+    // draft_lanes last: it reads the final decoded_tile (one node with exact KV retention may have declined it above).
+    o.draft_lanes = resolve_draft_lanes(o, std::cerr);
     return o;
+}
+
+bool resolve_draft_lanes(const Options& o, std::ostream& declines) {
+    const auto mode = pair::draft_mode(o.pair);
+    if (!o.lane_speculation || o.slots < 2U || o.pair.draft_depth == 0U ||
+        (mode != "auto" && mode != dspark_declaration.id) || !envcfg::flag("STRIX_ERNIE_DSPARK_LANES", true))
+        return false;
+    if (o.pair.decoded_tile) {
+        // Launches of more than 16 rows take the decoded tile: a lane's proposals would leave its one-lane bits.
+        (void)profile::record_decline({"STRIX_ERNIE_DSPARK_LANES", "1", "0", profile::DeclineOrigin::backend,
+                                       profile::decline_regime("decode", o.pair.context, o.slots),
+                                       "decoded-tile-changes-lane-pass-rows"}, declines);
+        return false;
+    }
+    return true;
 }
 
 const char* tensor_pair_refusal(const Options& o) {
@@ -306,12 +299,31 @@ std::string tokenizer_path(const Options& options) {
     return options.pair.model + "/tokenizer.json";
 }
 
+session::Identity local_state_identity(const Options& options, std::string_view rot_lut_tag) {
+    const auto& settings = options.pair;
+    // Process-local residency never crosses a reload. Persisted turns must
+    // distinguish changed content even when the asset paths are unchanged.
+    auto model = settings.model;
+    if (options.session_cache_mb != 0U) {
+        model = model_content_identity_hex(pack_content_identity(settings.model));
+        if (!settings.expert_pack.empty())
+            model += "|experts=" + model_content_identity_hex(pack_content_identity(settings.expert_pack));
+        if (!options.tokenizer.empty())
+            model += "|tokenizer=" + model_content_identity_hex(sha256_file_content(options.tokenizer));
+    }
+    const auto arithmetic = std::string(profile::name(settings.product.profile)) + "|" + pair::kIndexPolicy + "|" +
+                            std::to_string(pair::pair_arithmetic(settings, rot_lut_tag));
+    return {std::move(model), arithmetic,
+            "ernie-kv-v2-local|" + std::to_string(settings.context) + "|" + options.kv.json(), 1U};
+}
+
 PrefixCacheStatus prefix_cache_status(const Options& options) {
     if (!options.prefix_reuse) return {false, false, "off (--prefix-cache off)"};
-    if (options.world != 1U)
-        return {false, true, "off (world 2): the layer pair restarts its attention caches for every request"};
+    if (options.world == 2U && options.tensor_pair)
+        return {false, true, "off (tensor layout): the tensor-parallel pair restarts its attention caches for every request"};
     if (options.pair.approximate_prefill())
         return {false, true, "off (approximate prefill): reuse needs exact KV rows"};
+    if (options.world == 2U) return {true, false, "on (layer pair: both ranks keep each lane's rows, resumed in step)"};
     return {true, false, "on"};
 }
 
@@ -415,6 +427,8 @@ sv::Json effective_config(const Options& options) {
     values.set("draft", entry(sv::Json(draft.enabled ? options.pair.draft : "off"),
                               draft.enabled ? (options.pair.draft_given ? "cli" : "model") : draft.source.data()));
     values.set("http_slots", entry(sv::Json(std::uint64_t{options.slots}), options.slots_given ? "cli" : "builtin"));
+    values.set("http_slots_rule", sv::Json(std::string(options.slots_given ? "--slots" :
+        options.pair_layout == "tensor" && options.world == 2U ? "tensor layout: one lane" : "resident row budget / ctx, 1..8")));
     values.set("pair_decode_batch", sv::Json(options.pair_decode_batch));
     values.set("pair_decode_shape", sv::Json(options.pair_decode_shape));
     values.set("pair_layout", entry(sv::Json(std::string(options.world == 1U ? "one-node" : options.tensor_pair ? "tensor" : "layer-cut")),
@@ -432,6 +446,7 @@ sv::Json effective_config(const Options& options) {
                                   std::to_string(pair::kContextMax) + "): both ranks size their attention caches by it at "
                                   "load; a prompt of this many tokens or more is refused as context"));
     limits.set("rows_per_window", sv::Json(std::uint64_t{pair::kMaxRows}));
+    limits.set("resident_row_budget", sv::Json(std::uint64_t{kResidentRowBudget}));
     limits.set("verify_round_rows", sv::Json(std::uint64_t{options.lane_speculation ? pair::serve_verify_rows(options.slots)
                                                                                   : pair::kVerifyRows}));
 
@@ -457,17 +472,26 @@ sv::Json effective_config(const Options& options) {
         lever("prefix_cache", "the shared lane home can retain aligned prompt and reply inputs in their resident slots");
         lever("schedule", options.lane_speculation ? "shared cost policy for drafts on every live slot" :
               "pair::cohort_config: model draft on slot zero with the same draft limit as the native rank");
+        if (options.draft_lanes)
+            lever("draft_lanes", "the DSpark proposals of a round's lanes in shared drafter passes (same ids per lane)");
     } else {
         lever("http_slots", options.pair_decode_batch ? "shared CohortSession over packed pair decode rounds"
             : "shared CohortSession over resident pair lanes, one physical decode row per pass");
-        lever("per-request reset", "attention caches restart at position 0 for every request; nothing is carried between requests");
+        if (prefix_cache_status(options).active)
+            lever("prefix_cache", "both ranks keep each lane's rows; a request that shares an aligned prefix with the lane's "
+                                  "last prompt and reply resumes there on both ranks (CohortOp::resume) and prefills the suffix");
+        else
+            lever("per-request reset", "attention caches restart at position 0 for every request; nothing is carried between requests");
         lever("schedule", options.lane_speculation ? "negotiated grouped verify with independent prefixes" :
               "pair::cohort_config: whole prompt in one pipeline call and the same draft limit as the native rank");
+        if (options.draft_lanes)
+            lever("draft_lanes", "one propose_round message and shared drafter passes on rank 1 (same ids per lane)");
     }
 
     auto out = sv::Json::object();
     out.set("family", sv::Json(kFamily));
     out.set("lane_speculation", sv::Json(options.lane_speculation));
+    out.set("draft_lanes", sv::Json(options.draft_lanes));
     out.set("product_profile", sv::parse_json(pair::profile_json(options.pair)));
     out.set("kv", sv::parse_json(options.kv.json()));
     out.set("values", std::move(values));
@@ -490,7 +514,8 @@ void bind_api(sv::ApiConfig& config, const Options& options, std::shared_ptr<con
     config.strict_context_limit = true;
     config.capabilities_extra = [batch = options.pair_decode_batch, shape = options.pair_decode_shape,
                                  slots = options.slots, world = options.world,
-                                 lane_spec = options.lane_speculation, kv = sv::parse_json(options.kv.json()),
+                                 lane_spec = options.lane_speculation, draft_lanes = options.draft_lanes,
+                                 kv = sv::parse_json(options.kv.json()),
                                  prefix_cache = prefix_cache_capability(options),
                                  rot_lut = rot_lut_status(options,
                                      ::strix::weight::rot_lut::family::pack_from_environment())](sv::Json& out) {
@@ -499,8 +524,10 @@ void bind_api(sv::ApiConfig& config, const Options& options, std::shared_ptr<con
         out.set("pair_decode_batch", sv::Json(batch));
         out.set("pair_decode_shape", sv::Json(shape));
         out.set("kv", kv);
-        if (lane_spec)
+        if (lane_spec) {
             out.set("verify_round_rows", sv::Json(std::uint64_t{pair::serve_verify_rows(slots)}));
+            out.set("draft_lanes", sv::Json(draft_lanes));
+        }
         out.set("decode_batch_max_lanes", sv::Json(std::uint64_t{world == 1U || batch ? slots : 1U}));
     };
 }
@@ -508,8 +535,8 @@ void bind_api(sv::ApiConfig& config, const Options& options, std::shared_ptr<con
 const char* usage() {
     return "ernie family options (strix-serve --model ernie-5.5-flash-preview --asset RANK_DIR -- OPTIONS):\n"
            "  --world 1|2               one node with the whole model, or the layer pair (default 2)\n"
-           "  --prefix-cache on|off     aligned resident prompt and reply reuse, --world 1 (default on); --world 2\n"
-           "                            keeps nothing between requests and reports prefix_cache off (world 2)\n"
+           "  --prefix-cache on|off     aligned resident prompt and reply reuse (default on); --world 2: both ranks\n"
+           "                            keep each lane's rows (match both ranks; the tensor layout keeps nothing)\n"
            "  --session-cache-mb N      bounded host RAM for named sessions, --world 1 (default 0)\n"
            "  --session-prompt FILE | --session-load DIR  run a named-session CLI test and exit\n"
            "  --session-save DIR       save the first turn of the session CLI\n"
@@ -523,8 +550,11 @@ const char* usage() {
            "  --ctx N                   positions per request = cache size of both ranks (default 16384, at most 1048576)\n"
            "  --max-tokens N            default reply cap (default 64)\n"
            "  --prompt-u32 FILE         run one greedy request using this server's route and exit\n"
-           "  --slots N                 resident pair lanes (1..8, auto: 8 through 16K context, else 1); match both ranks\n"
+           "  --slots N                 resident pair lanes (1..8; auto keeps the 8 x 16K row budget: 8 through\n"
+           "                            16K, 4 at 32K, 2 at 64K, else 1; tensor layout 1); match both ranks\n"
            "  STRIX_ERNIE_LANE_SPEC=1   up to 32 slots with grouped verification on one node or both ranks\n"
+           "  STRIX_ERNIE_DSPARK_LANES=0  one DSpark pass per drafting lane (default: the lanes of a round share\n"
+           "                            the drafter passes; match both ranks)\n"
            "  --pair-decode-batch on|off  pack decode rows into one forward per rank, match both ranks (default on\n"
            "                            with --world 2 and two or more slots; off = one row per pass)\n"
            "  --pair-decode-shape grouped|rotated|auto  rank 0 with packed rounds: one round (default), two cohorts\n"
@@ -537,7 +567,9 @@ const char* usage() {
            "  --prefill-window ROWS     fixed width fallback, 2048 by default\n"
            "  --draft MODE              auto (default), lookup, dspark or off; greedy requests only (also --no-mtp or STRIX_MTP=0)\n"
            "  --draft-depth N           maximum draft tokens (0 disables drafting; default 7)\n"
-           "  --greedy-id-only 0|1      send IDs alone for greedy requests (default 1; 0 = full score rows)\n"
+           "  --greedy-id-only 0|1      send IDs alone for plain greedy requests (default 1, 0 = full score rows)\n"
+           "  --compact-head 0|1        read resident greedy picks and only the requested score rows (default 0)\n"
+           "  --hca-group-sweep 0|1     group independent HCA output projections on the exact sweep (default 0)\n"
            "  --decoded-tile 0|1        shared projection tiles, grouped MXFP4 experts and the flash attend on prompt\n"
            "                            windows; FAST/TURBO only, default 0 until its timing receipt is registered\n"
            "  --prompt-e4m3-f16 0|1     E4M3 projection tiles on prompt windows; FAST/TURBO only, default 0\n"
@@ -559,25 +591,11 @@ void install_session_service(sv::ServiceFactories& factories) {
 }
 
 void install_session_service(sv::ServiceFactories& factories, SessionAssetLoader loader) {
-    sv::ServiceFactory f;
-    f.asset_option = "--model";
-    f.validate = [](const sv::ServiceSelection& s) {
-        auto p = std::make_shared<Prepared>();
-        p->options = parse_options(s.arguments);
-        s.preparation = std::move(p);
-    };
-    f.early_exit = [](const sv::ServiceSelection& s, std::ostream& out) -> std::optional<int> {
-        const auto& p = prepared(s);
-        if (p.options.help) { out << usage(); return 0; }
-        if (p.options.print_effective_config) { out << effective_config(p.options).dump() << '\n'; return 0; }
-        return std::nullopt;
-    };
-    f.inspect = [](const sv::ServiceSelection& s, std::ostream& out) {
-        out << s.model.id << '\t' << s.model.name << '\t' << s.model.description << '\n'
-            << effective_config(prepared(s).options).dump() << '\n';
-    };
+    auto f = binding.factory([](const sv::ServiceSelection& s, Prepared& p) {
+        p.options = parse_options(s.arguments);
+    }, usage, [](const Prepared& p) { return effective_config(p.options); });
     f.create = [loader = std::move(loader)](const sv::ServiceSelection& s) -> std::unique_ptr<sv::SessionService> {
-        const auto& p = prepared(s);
+        const auto& p = binding.prepared(s);
         pair::resolve_settings(p.options.pair);
         if (!loader) throw std::runtime_error("ernie device binding requires a build with the ERNIE HIP rank");
         session::kv_precision::emit_receipt(p.options.kv);

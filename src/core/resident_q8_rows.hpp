@@ -45,7 +45,7 @@ inline bool sp4_wide_block(unsigned live_rows, unsigned panels) {
     if (!sp4_m32_requested() || live_rows > rows::kWideVerifyRows) return false;
     namespace arch = ::strix::hip::arch;
     const auto& device = arch::detail::current_device_caps();
-    return sp4_m32_rows(live_rows, panels, arch::compute_units_from(device.arch, device.compute_units));
+    return sp4_m32_rows(live_rows, panels, device.processors.compute_units);
 }
 
 // Lever "sp4.head-wide" (bitwise; STRIX_HIP_SP4_HEAD_WIDE=0 restores the 16-row head launches): the SP4 head runs a
@@ -58,7 +58,7 @@ inline unsigned sp4_head_tiles(unsigned live_rows, unsigned panels) {
     if (!sp4_head_wide_requested()) return sp4_wide_block(live_rows, panels) ? 2U : 1U;
     namespace arch = ::strix::hip::arch;
     const auto& device = arch::detail::current_device_caps();
-    return sp4_head_row_tiles(live_rows, panels, arch::compute_units_from(device.arch, device.compute_units));
+    return sp4_head_row_tiles(live_rows, panels, device.processors.compute_units);
 }
 // One SP4 small-M launch of a single resident matrix at `row_tiles` 16-row tiles per CTA (bits independent of it).
 inline row_transforms::Status launch_resident_sp4_rows(const weight::ResidentMatrixView& matrix, unsigned live_outputs,

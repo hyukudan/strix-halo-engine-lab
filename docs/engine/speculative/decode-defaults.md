@@ -92,6 +92,21 @@ In `strix-spec-stats`, `depth_proposed` counts proposals sent to verification at
 `depth_accepted[d] / depth_offered[d]` to estimate conditional acceptance. The warm verify cost table uses
 linear windows. Tree observations supply their own surcharge estimate.
 
+## Resident verify windows: on by default
+
+Fixed-depth greedy MTP cycles on a closed HIP target window feed the verify window from the drafter's device words
+(`STRIX_MTP_RESIDENT_WINDOW`, `include/strix/spec/mtp/mtp_window_schedule.hpp`) instead of staging the drafts
+through the host first. The target sees the same input tokens and runs the same launches, so the class is EXACT:
+token IDs and logits match the host-staged window.
+
+- PLE models are admitted when every PLE step is the window's PLE rows entry. The host n-gram lookup of that step
+  reads the window's actual tokens. Those tokens are the drafter's words, collected once per window after the drafter's
+  readiness event (`spec::MtpResidentDraftCollection`). The completion hook reuses the same collection.
+- Default ON. `STRIX_MTP_RESIDENT_WINDOW=0` restores host-staged windows. `--baseline` / `STRIX_BASELINE=1`
+  and YaRN rotary resolve it OFF unless set explicitly. Under YaRN an explicit `1` is refused by the admission.
+- Tails, adaptive depth, transactions, distributed stages, window observers and draft logging keep the host-staged
+  window.
+
 ## Gates
 
 - Options contract (`strix-hip-mtp-decode-options-tests`): min-p by draft identity, profile pins, disagreeing and

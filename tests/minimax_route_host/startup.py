@@ -28,6 +28,28 @@ def main(rank, serve):
     serve = [serve]
     rank_args = ["MODEL_DIR", "0", "usb4-auto", "OUT_DIR"]
     serve_args = ["MODEL_DIR", "--rank", "0", "--transport", "usb4-auto"]
+    for cmd, args in [(rank, rank_args), (serve, serve_args)]:
+        for tier in ["fast", "turbo"]:
+            enabled = run(cmd, args + ["--profile", tier], STRIX_MM_DECODE_WIRE_BF16="1")
+            assert enabled.returncode == 0, enabled.stdout
+            assert "decode.wire_identity=minimax-decode-xjoin-bf16-rne-v1" in enabled.stdout
+            assert "decode.wire_qualification=gate-v2-fast-pass" in enabled.stdout
+            default = run(cmd, args + ["--profile", tier])
+            assert default.returncode == 0 and "decode.wire_format=bf16" in default.stdout, default.stdout
+            assert "decode.wire_identity=minimax-decode-xjoin-bf16-rne-v1" in default.stdout
+            restored = run(cmd, args + ["--profile", tier], STRIX_MM_DECODE_WIRE_BF16="0")
+            assert restored.returncode == 0 and "decode.wire_format=f32" in restored.stdout, restored.stdout
+        exact = run(cmd, args + ["--profile", "exact"], STRIX_MM_DECODE_WIRE_BF16="1")
+        assert exact.returncode == 2 and "STRIX_MM_DECODE_WIRE_BF16" in exact.stdout, exact.stdout
+        off = run(cmd, args + ["--profile", "exact"], STRIX_MM_DECODE_WIRE_BF16="0")
+        assert off.returncode == 0 and "decode.wire_format=f32" in off.stdout, off.stdout
+        implicit = run(cmd, args)  # no --profile: the model's FAST preset selects the BF16 decode wire
+        assert implicit.returncode == 0 and "decode.wire_format=bf16" in implicit.stdout, implicit.stdout
+        exact_default = run(cmd, args + ["--profile", "exact"])
+        assert exact_default.returncode == 0 and "decode.wire_format=f32" in exact_default.stdout, exact_default.stdout
+        for options, env in [(["--baseline"], {}), ([], {"STRIX_BASELINE": "1"}), ([], {"STRIX_MM_BASELINE": "1"})]:
+            base = run(cmd, args + options, **env)
+            assert base.returncode == 0 and "decode.wire_format=f32" in base.stdout, base.stdout
     check(run(rank, rank_args), "invariant")
     check(run(serve, serve_args), "invariant")
     tail_needs_order = "STRIX_MM_PF_DENSE_TAIL_FIXED=1 needs STRIX_MMX_PF_ORDER=invariant"

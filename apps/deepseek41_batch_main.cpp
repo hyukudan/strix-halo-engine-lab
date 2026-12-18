@@ -902,6 +902,9 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
     std::vector<std::vector<std::uint32_t>> prompts(n_max);
     for (std::uint32_t i = 0; i < n_max; ++i) prompts[i] = prompt_list[i % prompt_list.size()];
     strix::deepseek41::BatchForwardOptions o;
+    // A TAIL-only run (--hetero-listen without a whole-model alone baseline) only runs layers [hetero_cut, layers).
+    const bool tail_only = !a.hetero_listen.empty() && (a.mode == "batch" || a.spec_only || a.hetero_alone_split);
+    o.first_layer = tail_only ? a.hetero_cut : 0U;
     o.layers = a.layers;
     o.max_positions = a.max_positions;
     o.slots = n_max + (a.fill != 0U ? 1U : 0U);
@@ -958,9 +961,9 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
         strix::deepseek41::save_attention_state(path, fwd.export_state(slot));
     };
     if (print) {
-        std::printf("rank %u of %u (%s): layers [0, %u), weights %.2f GiB in %.1f s; per step: fixed %.3f GB + %.1f MB per routed expert per layer;"
+        std::printf("rank %u of %u (%s): layers [%u, %u), weights %.2f GiB in %.1f s; per step: fixed %.3f GB + %.1f MB per routed expert per layer;"
                     " state %.1f MiB per request (%u positions), workspace %.1f MiB, %u slots\n",
-                    rank, o.world, comm ? comm->transport_name().c_str() : "one node", a.layers, static_cast<double>(fwd.weight_bytes()) / 1073741824.0,
+                    rank, o.world, comm ? comm->transport_name().c_str() : "one node", o.first_layer, a.layers, static_cast<double>(fwd.weight_bytes()) / 1073741824.0,
                     fwd.load_seconds(), static_cast<double>(fwd.fixed_bytes_per_step()) / 1e9, static_cast<double>(fwd.expert_bytes()) / 1e6,
                     static_cast<double>(fwd.state_bytes_per_slot()) / 1048576.0, a.max_positions, static_cast<double>(fwd.workspace_bytes()) / 1048576.0,
                     o.slots);
@@ -972,11 +975,12 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
             const auto f = BatchForward::footprint(a.model, o);
             const auto [free, total] = fwd.device_memory();
             const double mib = 1048576.0;
-            std::printf("footprint: weights %.1f + state %.1f x %u + workspace %.1f + pool %.1f + trellis %.1f = %.1f MiB; "
+            std::printf("footprint: weights %.1f + state %.1f x %u + workspace %.1f + pool %.1f + trellis %.1f + hybrid %.1f = %.1f MiB; "
                         "device in use %.1f MiB of %.1f (free %.1f)\n",
                         static_cast<double>(f.weights) / mib, static_cast<double>(f.state_per_slot) / mib, o.slots,
                         static_cast<double>(f.workspace) / mib, static_cast<double>(f.pool) / mib, static_cast<double>(f.trellis) / mib,
-                        static_cast<double>(f.weights + f.state_per_slot * o.slots + f.workspace + f.pool + f.trellis) / mib,
+                        static_cast<double>(f.hybrid) / mib,
+                        static_cast<double>(f.weights + f.state_per_slot * o.slots + f.workspace + f.pool + f.trellis + f.hybrid) / mib,
                         static_cast<double>(total - free) / mib, static_cast<double>(total) / mib, static_cast<double>(free) / mib);
         }
         if (o.pool_positions != 0U)

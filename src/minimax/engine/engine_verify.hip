@@ -17,7 +17,7 @@ void Engine::Impl::draft_head_tile(const float* rows_in, std::size_t n, float* o
 const float* Engine::Impl::head_logits(const float* rows_in, std::size_t n) {
     if (n == 0 || n > kMaxStepRows) throw std::invalid_argument("head_logits: 1..8 rows");
     if (dhead_sel >= 0) draft_head_tile(rows_in, n, logits);
-    else head_decode(rows_in, n);
+    else head_decode(rows_in, n, ::strix::weight::hybrid_rot_lut::Pass::draft);
     return logits;
 }
 

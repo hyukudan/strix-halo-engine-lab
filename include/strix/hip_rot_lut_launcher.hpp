@@ -35,7 +35,7 @@ namespace strix::hip_rot_lut {
 // kMaxRowsValu: rows of one row-decode launch. kMaxRowsInteger: rows of one batch-decode launch. kLaneScheduleRows:
 // the default row count up to which `integer` takes the row decode (one identity either way, so the value is a
 // schedule choice: an owner that has timed both on its matrices passes its own).
-inline constexpr unsigned kMaxRowsValu = 4U, kMaxRowsInteger = 65535U, kLaneScheduleRows = 3U;
+inline constexpr unsigned kMaxRowsValu = 8U, kMaxRowsInteger = 65535U, kLaneScheduleRows = 3U;
 
 // What a launch reads. Device pointers; `table` holds the byte-select codebook words of the level table (four words
 // for 4 bits, eight for 6) and `fp16_lut` the 16 << bits FP16 weights of the prefill evaluation.
@@ -47,6 +47,9 @@ struct MatrixView {
     const std::uint16_t* fp16_lut = nullptr;
     std::array<std::uint32_t, 8> table{};
 
+    [[nodiscard]] bool admitted() const noexcept {
+        return (bits == 4U || bits == 6U) && rows != 0U && weight::rot_lut::admits(columns) && tiles && row_scale;
+    }
     [[nodiscard]] std::uint64_t row_bytes() const noexcept {
         return bits == 4U ? weight::rot_lut::Lut4Storage::row_bytes(columns) : weight::rot_lut::Lut6Storage::row_bytes(columns);
     }
@@ -81,6 +84,11 @@ public:
     // Uploads an admitted pack entry (synchronous copies). Throws std::runtime_error on a HIP failure and
     // std::invalid_argument on a matrix the format does not admit.
     [[nodiscard]] static DeviceMatrix upload(const weight::rot_lut::PackMatrix& matrix);
+    // Uploads rows [first, first + count) of an admitted pack entry only, in the same layout as a matrix of `count`
+    // rows (device_bytes() == weight::rot_lut::resident_bytes(bits, columns, count)): row r of the view holds the
+    // bytes of row first + r of the entry, so a launch on it reads exactly what the same launch on
+    // upload(matrix).view().window(first, count) reads. Throws std::invalid_argument for a window outside the entry.
+    [[nodiscard]] static DeviceMatrix upload_rows(const weight::rot_lut::PackMatrix& matrix, std::uint32_t first, std::uint32_t count);
     [[nodiscard]] const MatrixView& view() const noexcept { return view_; }
     [[nodiscard]] std::uint64_t device_bytes() const noexcept { return bytes_; }
 
@@ -99,18 +107,53 @@ private:
 // output: rows x width FP16 bit patterns.
 [[nodiscard]] hipError_t pack_a8(const float* input, unsigned rows, unsigned width, std::uint32_t* codes, float* scales,
                                  hipStream_t stream);
+[[nodiscard]] hipError_t pack_swiglu_a8(const float* gate, const float* up, unsigned rows, unsigned width, float limit,
+                                        std::uint32_t* codes, float* scales, hipStream_t stream);
+[[nodiscard]] hipError_t pack_a8_halves(const float* first, const float* second, unsigned rows, unsigned half_width,
+                                        std::uint32_t* codes, float* scales, hipStream_t stream);
 [[nodiscard]] hipError_t pack_f16(const float* input, unsigned rows, unsigned width, std::uint16_t* output,
                                   hipStream_t stream);
 
 // Integer evaluations of `inputs` packed rows against every row of the view. out[input * view.rows + output].
 [[nodiscard]] hipError_t rows_valu(const MatrixView& matrix, const std::uint32_t* codes, const float* scales,
-                                   unsigned inputs, float* out, hipStream_t stream);  // inputs 1 .. 4
+                                   unsigned inputs, float* out, hipStream_t stream);  // inputs 1 .. kMaxRowsValu
 [[nodiscard]] hipError_t tile_iu8(const MatrixView& matrix, const std::uint32_t* codes, const float* scales,
                                   unsigned inputs, float* out, hipStream_t stream);   // inputs 1 .. kMaxRowsInteger
 // rows_valu up to lane_rows rows (at most kMaxRowsValu), tile_iu8 above: the same bits either way. On a device without
 // the tensor schedules, up to kMaxRowsValu rows take rows_valu whatever lane_rows is.
 [[nodiscard]] hipError_t integer(const MatrixView& matrix, const std::uint32_t* codes, const float* scales,
                                  unsigned inputs, float* out, hipStream_t stream, unsigned lane_rows = kLaneScheduleRows);
+
+// A group reads one FP32 input, with disjoint row-major output planes. Scratch holds at least
+// min(rows, capacity) rows of this width. The caller supplies stable views and destinations,
+// so that slices of a resident head need no temporary allocation or lifetime beyond this call.
+struct IntegerTarget {
+    const MatrixView* view;
+    float* out;
+};
+template <class TargetAt>
+[[nodiscard]] inline hipError_t project_integer_group(const float* input, unsigned rows, unsigned width,
+    std::uint32_t* codes, float* scales, unsigned capacity, std::size_t count, const TargetAt& target_at,
+    hipStream_t stream, unsigned lane_rows = kLaneScheduleRows) {
+    if (!input || !codes || !scales || !rows || !count || !capacity || capacity > kMaxRowsInteger) return hipErrorInvalidValue;
+    // Refuse the whole group before its first pack on a missing target or a mismatched input basis.
+    for (std::size_t i = 0; i < count; ++i) {
+        const IntegerTarget t = target_at(i);
+        if (!t.view || !t.out || !t.view->admitted() || t.view->columns != width) return hipErrorInvalidValue;
+    }
+    for (unsigned first = 0; first < rows;) {
+        const unsigned n = rows - first < capacity ? rows - first : capacity;
+        if (const auto status = pack_a8(input + std::size_t{first} * width, n, width, codes, scales, stream);
+            status != hipSuccess) return status;
+        for (std::size_t i = 0; i < count; ++i) {
+            const IntegerTarget t = target_at(i);
+            if (const auto status = integer(*t.view, codes, scales, n, t.out + std::size_t{first} * t.view->rows, stream, lane_rows);
+                status != hipSuccess) return status;
+        }
+        first += n;  // all consumers precede reuse of scratch on this stream
+    }
+    return hipSuccess;
+}
 
 // FP16 evaluation of `inputs` FP16 rows (pack_f16). waves = 0 picks the workgroup size from the row count; the
 // result does not depend on it.

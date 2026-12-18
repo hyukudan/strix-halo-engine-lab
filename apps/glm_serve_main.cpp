@@ -67,6 +67,7 @@
 #include "glm/prefill/glm_pf_wmma.hpp"
 #include "glm_auto_rows.hpp"
 #include "strix/profile/all_on_engaged.hpp"
+#include "strix/profile/decline.hpp"
 #include "strix/env_flags.hpp"
 #include "glm_rank_startup.hpp"
 #include "glm_pair_hello.hpp"
@@ -507,7 +508,8 @@ struct EngineOps {
             unsigned first_flag = sp::kNoFlag;
             for (std::uint32_t j = 0; j < w.n; ++j)
                 if (v.flag.at(w.row0 + j) != 0 && first_flag == sp::kNoFlag) first_flag = j;
-            const auto acc = sp::accept_greedy(drafts, target, first_flag, sp::Terminal{sp::kNoFlag, budgets[i]});
+            // the lead alone knows the request's stop ids: a flagged row after accepted drafts is held to the next window
+            const auto acc = sp::accept_greedy_held(drafts, target, first_flag, sp::Terminal{sp::kNoFlag, budgets[i]});
             if (acc.abort) throw std::runtime_error("non-finite required row: request aborted (as plain greedy)");
             std::vector<std::uint32_t> emitted(drafts.begin(), drafts.begin() + acc.m);
             if (acc.has_bonus) emitted.push_back(acc.bonus);
@@ -517,7 +519,7 @@ struct EngineOps {
             std::vector<std::uint32_t> cu;
             if (!acc.stop) {
                 cu.assign(drafts.begin(), drafts.begin() + acc.m);
-                cu.push_back(acc.bonus);
+                if (acc.has_bonus) cu.push_back(acc.bonus);  // held: the committed rows' own pairs, no bonus
             }
             if (batch_mtp_catchup) keeps.push_back({w.slot, w.row0, rows[w.row0].pos, acc.rows, std::move(cu)});
             else spec_keep(w.slot, w.row0, rows[w.row0].pos, acc.rows, cu);
@@ -615,14 +617,8 @@ struct EngineOps {
     std::function<bool(std::uint64_t, unsigned, bool, unsigned, unsigned)> turbo_prefill_policy{};
     bool select_turbo_prefill(std::uint64_t tokens, unsigned generated, bool fresh,
                               unsigned lanes = 1U, unsigned rows = 0U) const {
-        return turbo_prefill_policy && turbo_prefill_policy(tokens, generated, fresh, lanes, rows);
-    }
-    std::uint32_t prefill_turbo(std::uint32_t slot, std::span<const std::uint32_t> tokens) {
-        if (!turbo_prefill_pair)
-            throw gs::ProtocolError("control channel: TURBO prefill without pair agreement");
-        const auto& levers = strix::glm::pf::wmma_x::request_levers(true);
-        const strix::levers::RequestScope scope(levers);
-        return prefill_mtp(slot, tokens, 0, true);
+        return tokens >= rd::kPrefillMinPrompt && turbo_prefill_policy &&
+               turbo_prefill_policy(tokens, generated, fresh, lanes, rows);
     }
 
     // The CLI bootstrap: exact chunked prompt + MTP layer (or reference rows), seed for the slot's first cycle. A
@@ -820,7 +816,8 @@ struct EngineOps {
     // Import gate (I0): per component of state_bytes_upto(slot, frontier): fnv64 lo/hi, size lo/hi. Reads only.
     std::vector<std::uint32_t> state_digest(std::uint32_t slot, std::uint64_t frontier) {
         const auto b = eng.state_bytes_upto(slot, frontier);
-        const auto shard = eng.kv_shard_enabled() ? std::optional<unsigned>{control.rank} : std::nullopt;
+        std::optional<unsigned> shard;
+        if (eng.kv_shard_enabled()) shard.emplace(control.rank);
         auto comps = gs::state_digest_components(b.size(), world, frontier, shard, digest_mtp_loaded);
         if (comps.empty()) comps.push_back({"all", b.size(), false});
         std::vector<std::uint32_t> out;
@@ -1127,7 +1124,10 @@ struct EngineOps {
             throw std::logic_error("mtp_run on another slot than the open decoder");
         }
         const std::size_t before = dec->result().tokens.size();
-        for (std::uint32_t i = 0; i < cycles && !dec->done(); ++i) (void)dec->cycle();
+        for (std::uint32_t i = 0; i < cycles && !dec->done(); ++i) {
+            (void)dec->cycle();
+            if (dec->held()) break;  // the lead may end the request at a stop id among the tokens returned now
+        }
         const auto& t = dec->result().tokens;
         return {t.begin() + static_cast<std::ptrdiff_t>(before), t.end()};
     }
@@ -1430,7 +1430,7 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
         // max-rows runs the CLI's load-time admission (rd::admit_auto_rows) and a row merge between the two ranks.
         // No tier word: the model preset (FAST), the same rule as strix-glm5-rank (--baseline keeps the old path).
         rank_args = rd::with_model_preset(std::move(rank_args), rd::process_env());
-        const auto request = rd::scan(rd::serve_request_args(rank_args, serve_mtp));
+        const auto request = rd::with_bound_device(rd::scan(rd::serve_request_args(rank_args, serve_mtp)));
         auto eff = rd::resolve(request, rd::process_env(), rd::probe_model_mtp(argv[1]));
         const auto tier = eff.product ? eff.product->profile : strix::profile::Name::standard;
         kvp::emit_receipt(kvp::resolve(tier, kv_request, rd::kKvCaps));
@@ -1555,8 +1555,8 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
             (void)::setenv("STRIX_DIST_USB4_TIMEOUT_MS", "600000", 0);
             (void)::setenv("STRIX_DIST_WAIT_TIMEOUT_MS", "600000", 0);
             auto opened = strix::dist::open_pair(transport_spec, opt.rank);
-            pair_link = rd::prefill_link(opened.usb4_topology.streams, opened.direct != nullptr);
-            turbo_prefill_device = rd::ordinary_lossy_prefill(request, eff) && rd::measured_prefill_pair(opened.usb4_topology.streams, opened.direct != nullptr);
+            pair_link = rd::prefill_link(opened.link_layout);
+            turbo_prefill_device = rd::ordinary_lossy_prefill(request, eff) && rd::measured_prefill_pair(opened.link_layout);
             auto transport = std::move(opened.host);
             const auto& receipt = opened.receipt;
             if (deployment.provider) {
@@ -1583,6 +1583,8 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
         if (opt.prefill_hc_wmma)
             std::printf("rank %u configured prefill mHC projection %s\n", opt.rank, rd::kHcWmmaIdentity.data());
         opt.prefill_iu4 = rd::prefill_iu4(eff, rd::process_env());
+        opt.kv_shard_fast = eff.kv_shard_fast;
+        opt.prefill_wire_qualification = eff.wire_bf16_qualification;
         if (opt.prefill_iu4 && prefill_mode != "gemv")
             throw std::invalid_argument("STRIX_GLM_PF_IU4=1 requires --prefill gemv with STRIX_GLM_PF_WMMA=1");
         std::future<std::shared_ptr<const sv::BpeTokenizer>> pending_tokenizer;
@@ -1661,14 +1663,22 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
                      (eng.decode_xfer_enabled() ? "1" : "0") + " prefill " + prefill_mode + " pipeline " +
                      std::to_string(eng.prefill_pipeline()) + " mtp " + std::to_string(mtp_on ? 1 : 0) + " g2 " + std::to_string(serve_g2 ? 1 : 0) +
                      " kmax " + std::to_string(eff.kmax) + " adaptive " + std::to_string(eff.adaptive ? 1 : 0) + "\n";
+            // Post-load effective hybrid rot-lut identity (verified SHA-256 content, role, wide route, replaced layers,
+            // or "declined"): path-independent for rank pairing and content-addressed for prefix-cache invalidation.
+            if (const std::string hy_head = eng.hybrid_head_identity(); hy_head != "none")
+                ident += "hybrid_rot_lut_head " + hy_head + "\n";
+            if (const std::string hy_routed = eng.hybrid_routed_identity(); hy_routed != "none")
+                ident += "hybrid_rot_lut_routed " + hy_routed + "\n";
             hello.identity_hash = gs::fnv1a64(ident);
             if (deployment.plan) hello.identity_hash = gs::fnv1a64(deployment.plan->hash(), hello.identity_hash);
         }
         {
             // Shared route receipt: the same lever keys as the rank CLI. The fingerprint rides in the hello, so two
             // ranks on different numerical routes refuse to pair.
+            strix::glm::record_hybrid_head_lever(eng.hybrid_identity());
             const std::uint64_t fp = strix::glm::record_route_levers("http", opt.rank, eff.prefill, prefill_mode,
-                                                                     ge::identity_mode_name(eng.identity_mode()), opt.max_rows);
+                                                                     ge::identity_mode_name(eng.identity_mode()), opt.max_rows,
+                                                                     {opt.mtp, eng.kv_shard_enabled()});
             // One resolver for the interleave chunk: both ranks print the value and what its dense calls take, and a
             // declined route says why here instead of disappearing under load.
             const auto chunk = strix::glm::record_prefill_chunk("http", prefill_chunk_explicit, prefill_chunk, opt.world, opt.max_rows, prefill_mode);
@@ -1744,7 +1754,7 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
         if (rd::ordinary_lossy_prefill(request, eff) && !strix::glm::pf::wmma_x::enabled()) {
             ops.turbo_prefill_policy = [&](std::uint64_t prompt, unsigned generated, bool fresh, unsigned lanes, unsigned rows) {
                 const auto work = rd::serve_prefill_work(ops.turbo_prefill_pair, fresh, prompt, opt.capacity,
-                                                         rows != 0U ? rows : opt.max_rows,
+                                                         rows != 0U ? std::min(rows, opt.max_rows) : opt.max_rows,
                                                          generated, rd::routed_prefill_scratch(), pair_link, promotion, lanes);
                 const bool selected = rd::select_prefill_wmma(request, eff, rd::process_env(), work);
                 rd::report_prefill_wmma(opt.rank, request, eff, rd::process_env(), work, selected);
@@ -1875,7 +1885,15 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
                                                          strix::EnvFlagMatch::exact);
             cc.draft_lookahead = cohort_draft_lookahead;
             cc.prefill_chunk = prefill_chunk;
+            // Solo-prefill parity (strix/serve/solo_prefill.hpp): a prompt read while no other lane decodes runs in the
+            // rank CLI's geometry; STRIX_SERVE_SOLO_WHOLE_PROMPT=0 restores one chunk per call for every prompt. The
+            // follower cuts its calls by the same rule, so the pair hello carries the switch (a mismatch is refused).
+            cc.solo_whole_prompt = strix::envcfg::flag("STRIX_SERVE_SOLO_WHOLE_PROMPT", true, strix::EnvFlagMatch::exact);
             cc.media = !vision_file.empty();
+            if (comm) {
+                const auto solo_whole = static_cast<std::uint8_t>(cc.solo_whole_prompt ? 1U : 0U);
+                hello.identity_hash = gs::fnv1a64(&solo_whole, sizeof solo_whole, hello.identity_hash);
+            }
             if (defer_regime != 0U && comm)
                 hello.identity_hash = gs::fnv1a64(&defer_regime, sizeof defer_regime, hello.identity_hash);
             cc.sampled_windows = ch.hello(hello, sampling_vote && cc.mtp && eff.sampled_mtp.on(),
@@ -1899,6 +1917,16 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
                 sampler_options.acceptance == strix::SampledAcceptance::rejection;
             cc.price_seeded_drafts = price_g2_seed && cc.batch_mtp && cc.draft_context.rows_per_slot == 0U &&
                 !rejection_windows;
+            // Per-request lookup in the cohort (opt-in): the CLI arbiter's context arm, bound to the shared cohort lane
+            // drafter. Rank 0 owns the index; rank 1 replays the verified windows.
+            const bool lookup_asked = strix::envcfg::flag("STRIX_GLM_COHORT_LOOKUP", false, strix::EnvFlagMatch::exact);
+            cc.context_lookup = lookup_asked && eff.spec_arbiter && cc.kmax != 0U && !rejection_windows;
+            if (lookup_asked && cc.context_lookup) std::fprintf(stderr, "glm cohort lookup: on\n");
+            else if (lookup_asked)
+                static_cast<void>(strix::profile::record_decline(
+                    {"STRIX_GLM_COHORT_LOOKUP", "1", "0", strix::profile::DeclineOrigin::conflict, {},
+                     !eff.spec_arbiter ? "STRIX_SPEC_ARBITER=0" : cc.kmax == 0U ? "no drafts" : "rejection-sampled windows"},
+                    std::cerr));
             ops.cohort_channel = &ch;
             if (cc.sampled_windows) {
                 ops.cohort_scores.bind(comm.get(), eng.vocab_slice(), 4096U,
@@ -1921,9 +1949,13 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
             replica.lane_state_budget_bytes = prefix_cache_bytes;
             const bool gpu_direct = comm && comm->device_exchange();
             if (gpu_direct) replica.on_keepalive = [&ops] { ops.quiesce_idle(); };
-            std::printf("rank %u: cohort route (shared decoder) slots %u kmax %u chunk %u mtp %d packed-mtp %s\n",
+            std::printf("rank %u: cohort route (shared decoder) slots %u kmax %u chunk %u mtp %d packed-mtp %s "
+                        "solo-prefill=%s\n",
                         opt.rank, cc.slots, cc.kmax, cc.prefill_chunk, cc.mtp ? 1 : 0,
-                        g2_on && cc.batch_mtp ? "on" : "off");
+                        g2_on && cc.batch_mtp ? "on" : "off",
+                        sv::SoloPrefill{cc.prefill_chunk, cc.capacity, cc.solo_whole_prompt}.binds()
+                            ? "whole (CLI geometry while no other lane decodes; chunk only beside decoding lanes)"
+                            : "chunked (every prompt in chunks)");
             if (cc.sampled_windows)
                 std::printf("rank %u: GLM cohort sampling-v1 %s (%s)\n", opt.rank, eff.sampled_mtp.name(),
                             ops.cohort_device_sampling() ? "device candidate" : "host");
@@ -1948,13 +1980,18 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
             sv::GenerationQueue queue(64);
             sv::CohortSessionHooks hooks;
             hooks.embed_rows = !vision_file.empty();
-            hooks.prepare = [&ops, enabled = cc.sampled_windows, sampler_options, chunk = cc.prefill_chunk]
+            // The call rows a prompt may run in before its regime is known: the solo (CLI) geometry when the
+            // solo-prefill policy binds, which is the geometry that can admit the WMMA identity.
+            const unsigned prepare_rows = sv::SoloPrefill{cc.prefill_chunk, cc.capacity, cc.solo_whole_prompt}.binds()
+                ? 0U : cc.prefill_chunk;
+            hooks.prepare = [&ops, enabled = cc.sampled_windows, sampler_options, prepare_rows]
                 (const sv::GenerationJob& job, sv::CohortRequest& req) {
                 // A profile-owned WMMA prompt and an exact prompt are different state identities. Until a cache
                 // identity binds that per-prompt selection, use cold execution for either side of such a reuse.
                 // The lane count is the decoder's own (one prompt prefilled alone), not the cohort's slot capacity.
                 if (strix::glm::pf::wmma_x::enabled() ||
-                    ops.select_turbo_prefill(job.prompt.size(), job.max_tokens, true, gs::kPromptPrefillLanes, chunk))
+                    ops.select_turbo_prefill(job.prompt.size(), job.max_tokens, true, gs::kPromptPrefillLanes,
+                                             prepare_rows))
                     req.reuse = req.retain = false;
                 if (job.embeds) {
                     req.reuse = req.retain = false;  // virtual handles belong to this media request only
@@ -2511,9 +2548,7 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
             vision_stack = gs::make_vision_stack(vision_file, [&tokenizer](const std::string& text) { return tokenizer->encode(text, true); },
                                                  config.vision.media.limits, vision_tower_request, device_tower);
             config.vision.adapters = {vision_stack->bridge};
-            // Image prompts never enter the prefix cache or a session, so no cached state holds virtual ids of an
-            // earlier interner epoch: nothing to withdraw.
-            config.vision.on_epoch = [](std::uint64_t) {};
+            config.vision.on_epoch = [&lead](std::uint64_t) { lead.clear_prefix_cache(); };
             std::fprintf(stderr, "strix serve: image input on, tower on the %s: %s, arithmetic %s (vision %s)\n",
                          vision_stack->tower.device ? "device" : "host CPU", vision_stack->tower.reason.c_str(),
                          vision_stack->encoder->arithmetic(), vision_stack->adapter->identity().c_str());

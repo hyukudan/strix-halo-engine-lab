@@ -1,6 +1,7 @@
 #include "strix/file_snapshot.hpp"
 #include "strix/ds41_weight_overlay.hpp"
 
+#include "strix/deepseek41_model.hpp"
 #include "strix/gguf_reader.hpp"
 
 #include <cstdio>
@@ -37,6 +38,14 @@ WeightOverlay::WeightOverlay(const std::filesystem::path& path, const ModelManif
         identity_ = *id->string_value;
     else
         throw std::invalid_argument("ds41 weight overlay: missing ds41.requant.identity");
+    if (const auto* rev = info.find_metadata("general.source.revision"); rev != nullptr && rev->string_value)
+        source_revision_ = *rev->string_value;
+    else if (const auto* bre = info.find_metadata("ds41.requant.source_revision"); bre != nullptr && bre->string_value)
+        source_revision_ = *bre->string_value;
+    if (!deepseek41::pack_matches_base_revision(base.source_revision, {}, source_revision_, path.filename().string()))
+        throw std::invalid_argument("ds41 weight overlay: checkpoint source revision mismatch (overlay='" +
+                                    (source_revision_.empty() ? std::string("<unversioned/1017>") : source_revision_) +
+                                    "', base='" + base.source_revision + "')");
 #if defined(_WIN32)
     // read-only view of the whole file; the view keeps the mapping alive once both handles are closed
     const HANDLE file = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,

@@ -20,6 +20,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 #include "strix/levers.hpp"
 #if defined(_MSC_VER)
@@ -157,7 +158,7 @@ void minimax() {
 }
 std::uint64_t glm_fingerprint(unsigned rank = 0) {
     rr::reset();
-    return strix::glm::record_route_levers("cli", rank, "auto", "exact", "r1", 4096);
+    return strix::glm::record_route_levers("cli", rank, "auto", "exact", "r1", 4096, {});
 }
 void glm_equivalent() {
     env("STRIX_GLM_PF_WMMA", "1");
@@ -167,6 +168,28 @@ void glm_equivalent() {
     const auto defaults = glm_fingerprint();
     env("STRIX_GLM_PF_KDA_WMMA", "1");
     rr::require_same_route(defaults, glm_fingerprint(1));
+    {   // Prompt MTP trim (default ON): effective only with MTP, the chunked exact prefill and no KV shard; the reason
+        // rides in the detail and the effective value in the fingerprint (both ranks must agree).
+        const auto trim_of = [](strix::glm::MtpTrimRoute route, std::string_view prefill) {
+            rr::reset();
+            const auto fp = strix::glm::record_route_levers("cli", 0, "auto", prefill, "r1b", 4096, route);
+            std::string effective, detail;
+            for (const auto& lever : rr::levers())
+                if (lever.name == "glm.pf_mtp_trim") { effective = lever.effective; detail = lever.detail; }
+            return std::tuple{fp, effective, detail};
+        };
+        const auto [on_fp, on, on_why] = trim_of({true, false}, "gemv");
+        require(on == "1" && on_why.rfind("trimmed:", 0) == 0, "MTP trim effective by default on the chunked prefill");
+        const auto [no_mtp_fp, no_mtp, no_mtp_why] = trim_of({false, false}, "gemv");
+        require(no_mtp == "0" && no_mtp_why.rfind("no-mtp:", 0) == 0, "--mtp 0 reports MTP trim off");
+        const auto [shard_fp, shard, shard_why] = trim_of({true, true}, "gemv");
+        require(shard == "0" && shard_why.rfind("no-cache-form:", 0) == 0, "KV shard reports MTP trim off");
+        const auto [ref_fp, ref, ref_why] = trim_of({true, false}, "ref");
+        require(ref == "0" && ref_why.rfind("no-chunked-prefill:", 0) == 0, "reference prefill reports MTP trim off");
+        different(on_fp, shard_fp);
+        rr::require_same_route(no_mtp_fp, shard_fp);
+        rr::require_same_route(ref_fp, shard_fp);
+    }
     {  // FAST indexer projections: the value equal to the default resolves to the same route, the other one differs
         constexpr bool with_fast = strix::glm::pf::idxproj_wmma::kWithFast;
         env("STRIX_GLM_PF_IDXPROJ_WMMA", with_fast ? "1" : "0");
@@ -267,10 +290,10 @@ void glm_serve_chunk() {
         env("STRIX_GLM_PF_SEQPAR", nullptr);
         env("STRIX_GLM_PF_PIPELINE", "2");
         rr::reset();
-        const auto cli_fp = strix::glm::record_route_levers("cli", 0, "auto", "gemv", "r1b", 4096);
+        const auto cli_fp = strix::glm::record_route_levers("cli", 0, "auto", "gemv", "r1b", 4096, {true, false});
         const auto cli = strix::glm::record_prefill_chunk("cli", false, 0, 2, 4096, "gemv");
         rr::reset();
-        const auto http_fp = strix::glm::record_route_levers("http", 0, "auto", "gemv", "r1b", 4096);
+        const auto http_fp = strix::glm::record_route_levers("http", 0, "auto", "gemv", "r1b", 4096, {true, false});
         const auto http = strix::glm::record_prefill_chunk("http", false, 0, 2, 4096, "gemv");
         rr::require_same_route(cli_fp, http_fp);
         require(same(cli, http), "server and CLI resolve the same serving chunk");

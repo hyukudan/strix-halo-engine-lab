@@ -70,6 +70,34 @@ void test_sampled() {
     expect(differ, "distinct seeds produce distinct streams");
 }
 
+void test_replica_penalties() {
+    namespace replica = strix::ds41::replica_serve;
+    for (auto args : std::vector<std::vector<std::string>>{
+             {"--presence-penalty", "0.5"}, {"--temperature=0", "--frequency-penalty=0"},
+             {"--temperature=1", "--frequency-penalty=nan"}, {"--temperature=1", "--repetition-penalty=0"}}) {
+        try {
+            (void)replica::take_sampling_args(args);
+            expect(false, "greedy or invalid penalties rejected");
+        } catch (const replica::SamplingReject&) {}
+    }
+    std::vector<std::string> args{"--temperature=1", "--top-k=1", "--presence-penalty", "1",
+                                  "--frequency-penalty=0.5", "--repetition-penalty", "2"};
+    auto request = replica::take_sampling_args(args);
+    expect(request && args.empty(), "penalty flags belong to the spool request");
+    if (!request) return;
+    const auto receipt = replica::sampling_receipt_fields(request->policy(), request->penalties);
+    expect(receipt.find(R"("presence_penalty":1,"frequency_penalty":0.5,"repetition_penalty":2)") !=
+               std::string::npos, "penalty receipt");
+    constexpr std::array<unsigned, 2> prompt{0, 0};
+    constexpr std::array<float, 6> rows{100, 0, 0, 6, 5, 2};
+    for (unsigned chat = 0; chat < 2; ++chat) {
+        request->begin_chat(prompt);
+        expect(replica::sample_final_row(*request, rows, 2, 2) == 1, "prompt repetition applies once");
+        expect(replica::sample_final_row(*request, rows, 2, 3) == 0, "presence and frequency use reply counts");
+        expect(replica::sample_final_row(*request, rows, 2, 4) == 2, "prompt and reply penalties compose");
+    }
+}
+
 void test_replica_sampling() {
     namespace replica = strix::ds41::replica_serve;
     const std::vector<std::string> plain{"--phases", "chats0", "--chat-steps", "1"};
@@ -102,11 +130,13 @@ void test_replica_sampling() {
     std::array<float, logits.size() * 2U> window{100.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
     std::copy(logits.begin(), logits.end(), window.begin() + logits.size());
     strix::TokenSampler reference(policy, strix::TokenSamplerOptions{});
+    strix::TokenSampler single_row(policy, strix::TokenSamplerOptions{});
     bool differ = false;
     for (std::uint64_t pos = prompt_tokens; pos < prompt_tokens + 64U; ++pos) {
         const auto token = replica::sample_final_row(*sampler, window, 2, pos);
         expect(token == reference.decide(logits, pos, nullptr).token, "replica selects on the final row, at the absolute position");
         expect(token == replica::sample_final_row(*repeated, window, 2, pos), "replica replays the same seed");
+        expect(token == replica::sample_final_row(single_row, logits, 1, pos), "C04 final-row-only slice matches full-window sample");
         differ = replica::sample_final_row(*different, window, 2, pos) != token || differ;
     }
     expect(differ, "replica different seeds differ");
@@ -141,5 +171,6 @@ int main() {
     test_greedy();
     test_sampled();
     test_replica_sampling();
+    test_replica_penalties();
     return failures == 0 ? 0 : 1;
 }

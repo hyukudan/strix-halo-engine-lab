@@ -110,14 +110,36 @@ template <class P>
 concept PolicyKeyTail = requires { P::kRope; };
 template <class P>
 concept PolicySink = requires(const typename P::Args& a, float& z) { z = P::sink(a, 0U, 0U); };
+// MLA policies explicitly promise that the first D elements of each key are the value.
+template <class P>
+concept PolicySameKV = requires { requires P::kSameKV; };
+template <class P>
+concept PolicyPostHead = requires(const typename P::Args& a, const float* slot) {
+    P::post_head(a, 0U, 0U, 0U, slot);
+};
 template <class P> constexpr unsigned key_tail() {
     if constexpr (PolicyKeyTail<P>) return P::kRope;
     else return 0U;
 }
 
+// Two cooperating waves per head tile and dimension quarter for post-head.
+// They split the two QK key tiles, then split the output columns for PV.
+// The original eight waves still perform the 32-key softmax.
+template <class P, unsigned T> struct RowGeometry : Geometry<P::kHeads, P::kDim, T> {
+    using Base = Geometry<P::kHeads, P::kDim, T>;
+    static constexpr unsigned partners = PolicyPostHead<P> ? 2U : 1U;
+    static_assert(Base::kNt % partners == 0 && Base::kDt % partners == 0 && Base::kGPass % partners == 0);
+    static constexpr unsigned kWaves = Base::kWaves * partners, kThreads = kWaves * 32U;
+    static constexpr unsigned kDt = Base::kDt / partners, kGPass = Base::kGPass / partners;
+    static constexpr unsigned kDg = Base::kDg * partners;
+};
+
 template <class P, unsigned T, bool Pf = true>
-__global__ __launch_bounds__((Geometry<P::kHeads, P::kDim, T>::kThreads)) void flash_rows_kernel(typename P::Args a) {
-    using G = Geometry<P::kHeads, P::kDim, T>;
+#if defined(__gfx1151__)
+__attribute__((amdgpu_waves_per_eu(PolicyPostHead<P> ? 8 : 0)))
+#endif
+__global__ __launch_bounds__((RowGeometry<P, T>::kThreads)) void flash_rows_kernel(typename P::Args a) {
+    using G = RowGeometry<P, T>;
     using tile::Acc;
     using tile::Frag;
     using tile::U2;
@@ -129,11 +151,13 @@ __global__ __launch_bounds__((Geometry<P::kHeads, P::kDim, T>::kThreads)) void f
     constexpr tile::Operand O = P::kOp;
     __shared__ __attribute__((aligned(16))) unsigned char lds[G::kBytes];
     const unsigned r = blockIdx.x, tid = threadIdx.x, w = tid >> 5U, lane = tid & 31U, ln = lane & 15U, hf = lane >> 4U;
-    const unsigned mt = w % G::kMt, qd = w / G::kMt;
+    const unsigned mt = w % G::kMt;
+    const unsigned partner = PolicyPostHead<P> ? w / G::Base::kWaves : 0U;
+    const unsigned qd = PolicyPostHead<P> ? (w / G::kMt) % G::kQuarters : w / G::kMt;
     const unsigned n = P::count(a, r);
     float* out = nullptr;
     std::uint16_t* out16 = nullptr;
-    if constexpr (PolicyRawState<P>) {
+    if constexpr (PolicyRawState<P> || PolicyPostHead<P>) {
         if (n == 0) return;
     } else if constexpr (PolicyOutOp<P>) {
         out16 = P::out_op(a, r);
@@ -219,12 +243,22 @@ __global__ __launch_bounds__((Geometry<P::kHeads, P::kDim, T>::kThreads)) void f
         const unsigned j0 = b * T;
         // 1. gather loads (Pf: issued one block earlier; else in flight during QK)
         if constexpr (!Pf) gather(j0);
+        // Alias the V transpose buffer until all waves have consumed the original layout.
+        auto* const kv = reinterpret_cast<std::uint16_t*>(lds + G::kVt);
+        if constexpr (PolicySameKV<P>) {
+#pragma unroll
+            for (unsigned p = 0; p < G::kGPass; ++p)
+#pragma unroll
+                for (unsigned i = 0; i < 4; ++i)
+                    *reinterpret_cast<U4*>(kv + (4U * gt + i) * D + 8U * (gd + p * G::kDg)) = gv[p][i];
+            __syncthreads();
+        }
         // 2. QK partials of this wave's quarter
 #pragma unroll
-        for (unsigned tt = 0; tt < G::kNt; ++tt) {
+        for (unsigned tt = partner; tt < partner + G::kNt / G::partners; ++tt) {
             const unsigned j = j0 + 16U * tt + ln;
             const unsigned pos = Pf ? kp[tt] : P::key(a, r, mask::list_clamp(j, n));
-            const std::uint16_t* kr = P::key_row(a, r, pos) + qd * G::kQd;
+            const std::uint16_t* kr = (PolicySameKV<P> ? kv + (16U * tt + ln) * D : P::key_row(a, r, pos)) + qd * G::kQd;
             Acc s = tile::acc_zero();
 #pragma unroll
             for (unsigned k = 0; k < G::kKs; ++k) s = tile::mma<O>(qf[k], tile::frag32(kr + 16U * k), s);
@@ -237,6 +271,7 @@ __global__ __launch_bounds__((Geometry<P::kHeads, P::kDim, T>::kThreads)) void f
 #pragma unroll
             for (unsigned e = 0; e < 8; ++e) spw[2U * e * T] = s[e];
         }
+        if constexpr (PolicySameKV<P>) __syncthreads();
         // V^T stores: dim row 8 (gd + p kDg) + k, keys 4 gt .. 4 gt + 3
 #pragma unroll
         for (unsigned p = 0; p < G::kGPass; ++p) tile::store_vt4x8<G::kPitch>(lds + G::kVt, gv[p], 8U * (gd + p * G::kDg), gt);
@@ -255,7 +290,7 @@ __global__ __launch_bounds__((Geometry<P::kHeads, P::kDim, T>::kThreads)) void f
         }
         __syncthreads();
         // 3. softmax (thread = head sh, keys sg * K ..)
-        {
+        if (partner == 0U) {
             constexpr unsigned K = G::kSoftKeys;
             const float* s0 = sp + sh * T + sg * K;
             float sv[K];
@@ -285,10 +320,34 @@ __global__ __launch_bounds__((Geometry<P::kHeads, P::kDim, T>::kThreads)) void f
                 const Frag pf = tile::frag32(lds + G::kP + (mt * 16U + ln) * G::kPitch + 32U * tt);
 #pragma unroll
                 for (unsigned c = 0; c < G::kDt; ++c)
-                    o[c] = tile::mma<O>(pf, tile::frag32(lds + G::kVt + (qd * G::kQd + 16U * c + ln) * G::kPitch + 32U * tt), o[c]);
+                    o[c] = tile::mma<O>(pf, tile::frag32(lds + G::kVt + (qd * G::kQd + partner * G::kDt * 16U + 16U * c + ln) * G::kPitch + 32U * tt), o[c]);
             }
         }
         __syncthreads();
+    }
+    if constexpr (PolicyPostHead<P>) {
+        // Repartition the WMMA fragments into contiguous heads, one per wave. The
+        // softmax has retired, so its LDS and V storage can hold these slots.
+        constexpr unsigned span = D + 2U;
+        static_assert(G::kWaves * span * sizeof(float) <= G::kBytes);
+        auto* slots = reinterpret_cast<float*>(lds);
+#pragma unroll
+        for (unsigned group = 0; group < 2U; ++group) {
+            if (partner == 0U && sg == 0U && (sh % 16U) / 8U == group) {
+                float* dst = slots + (sh / 16U * 8U + sh % 8U) * span;
+                dst[0] = st.m;
+                dst[1] = st.l;
+            }
+#pragma unroll
+            for (unsigned c = 0; c < G::kDt; ++c)
+#pragma unroll
+                for (unsigned e = 0; e < 4U; ++e)
+                    slots[(mt * 8U + 2U * e + hf) * span + 2U + qd * G::kQd + partner * G::kDt * 16U + 16U * c + ln] = o[c][group * 4U + e];
+            __syncthreads();
+            P::post_head(a, r, w / 8U * 16U + group * 8U + w % 8U, lane, slots + w * span);
+            __syncthreads();
+        }
+        return;
     }
     if constexpr (PolicyRawState<P>) {
         if (sg == 0) P::emit_state(a, r, sh, st.m, st.l);
@@ -331,12 +390,24 @@ inline bool flash_pf_enabled(unsigned max_keys = ~0U, unsigned T = 32U) { return
 inline const char* flash_pf_reason(unsigned max_keys = ~0U, unsigned T = 32U) {
     return flash_pf_reason_text(flash_pf_mode(), T, max_keys);
 }
+template <class Base> struct SameKV : Base {
+    static constexpr bool kSameKV = true;
+};
+
 template <class P, unsigned T> inline void launch_flash_rows(const typename P::Args& a, unsigned grid, hipStream_t s, unsigned max_keys = ~0U) {
-    constexpr unsigned threads = Geometry<P::kHeads, P::kDim, T>::kThreads;
+    constexpr unsigned threads = RowGeometry<P, T>::kThreads;
     static std::atomic<int> shown{-1};  // print the decision (and its reason) whenever it changes
     const bool pf = flash_pf_enabled(max_keys, T);
     if (shown.exchange(pf ? 1 : 0, std::memory_order_relaxed) != (pf ? 1 : 0))
         std::fprintf(stderr, "attn_core flash T %u: pipelined loads %s\n", T, flash_pf_reason(max_keys, T));
+    if constexpr (requires { requires P::kAllowSameKV; }) {
+        static strix::env_arms::Resolved<bool> reuse;
+        if (reuse.get([] { return strix::envcfg::flag("STRIX_ATTN_FLASH_SAME_KV", false); })) {
+            if (pf) STRIX_HIP_LAUNCH(Rdna3Layout, flash_rows_kernel<SameKV<P>, T, true><<<grid, threads, 0, s>>>(a));
+            else STRIX_HIP_LAUNCH(Rdna3Layout, flash_rows_kernel<SameKV<P>, T, false><<<grid, threads, 0, s>>>(a));
+            return;
+        }
+    }
     if (pf) STRIX_HIP_LAUNCH(Rdna3Layout, flash_rows_kernel<P, T, true><<<grid, threads, 0, s>>>(a));
     else STRIX_HIP_LAUNCH(Rdna3Layout, flash_rows_kernel<P, T, false><<<grid, threads, 0, s>>>(a));
 }

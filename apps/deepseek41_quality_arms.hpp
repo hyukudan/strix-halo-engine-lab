@@ -5,6 +5,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace strix::deepseek41::quality {
@@ -18,7 +19,15 @@ namespace strix::deepseek41::quality {
 // Prefix i4_ (any arm, e.g. i4_fast3): routed experts on the TURBO candidate gguf-iu4-direct-v1 (IU4 codes x A4), replacing
 // the relaxed MoE of the arm; the receipt profile is "diagnostic".
 // Prefix eng_ (any arm, e.g. eng_fast3, eng_exact; labels are [a-z0-9_]): adds the FAST lever ds41-engram-f16wmma-v1 (Engram projection on WMMA).
+// m16_sh_eng_fast3_w4a4: D1 through the voted two-rank route (DevicePrefill::run_full_prompt) instead of the explicit
+// options of m16_sh_eng_fast3. Its request is the incumbent (exact) options and the route applies D1 itself; with
+// STRIX_MOE_EXPERT_GEMM=w4a4 both ranks also vote the W4A4 routed experts of the A4 layers (the only way two ranks run
+// W4A4). The runner requires the route "d1+w4a4" with at least one W4A4 layer, and refuses the arm in gate mode.
+inline constexpr std::string_view kVotedD1W4a4Arm = "m16_sh_eng_fast3_w4a4";
+inline bool arm_voted_route(std::string_view label) { return label == kVotedD1W4a4Arm; }
+
 inline PrefillOptions arm_precision(const std::string& label) {
+    if (arm_voted_route(label)) return arm_precision("exact");  // the request: run_full_prompt applies D1
     if (label == "m16_sh_eng_fast3") {
         PrefillOptions o;
         apply_d1_prefill(o);

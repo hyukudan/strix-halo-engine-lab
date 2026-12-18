@@ -26,9 +26,15 @@
 //   reads a draft. Prompt rows a tiled prefill or a known-row window computes are tapped like the speculation arm's.
 //
 // The head of the proposal rows (--dflash-head auto|stored): the rot-lut image the target bound for its own output
-// head when there is one (hip_rot_lut::DraftHead), otherwise the stored head in place; under the fast and turbo
-// profiles the model's shortlist head ([drafter.policy.block_shortlist] default_on) scores the static ids, the control
-// ids and the hot-rare slots of either (STRIX_DFLASH_SHORTLIST_HEAD=0: the full head on every pass). Drafts only.
+// head when there is one (hip_rot_lut::DraftHead), otherwise the stored head in place. The model's shortlist head
+// ([drafter.policy.block_shortlist]) scores the static ids, the control ids and the hot-rare slots of either instead:
+// under the fast and turbo profiles on STRIX_DFLASH_SHORTLIST_HEAD=1, or unset when the model declares default_on
+// (Qwen4-35B-A3B declares it off: the full head on every pass). Drafts only.
+//
+// The drafter runs on a device stream of this binding's own (detail::Held::stream), never on the default stream: the
+// target's taps reach it in event order (PostMixState::order_producers) and its draft pass can be recorded and
+// replayed (default on, STRIX_DFLASH_GRAPH=0 or --no-graph keeps every pass eager; the runtime records no graph on the
+// default stream). --baseline and a YaRN run keep the eager incumbent unless the switch is set (resolve()).
 //
 // Model-specific content of this file: which serial step carries each tap row (the expanded-hidden write of
 // mlp_inject; the hidden write of the next layer's attn_hyper_mix for block-input), the two tensor names, and the
@@ -38,6 +44,7 @@
 #include "qwen_dflash_taps.hpp"
 #include "strix/dispatch_resources.hpp"
 #include "strix/execution_runtime.hpp"
+#include "strix/hip_check.hpp"
 #include "strix/hip_known_prefix_window.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "strix/hip_rot_lut_binding.hpp"
@@ -98,7 +105,17 @@ enum class Arm : std::uint8_t { none, acceptance, speculation };
 // Option settlement before the MTP route is validated and its owners are built: the speculation arm withdraws the
 // default wide copy cycle (its wide forward runs on prompt-block owners outside the verify window, so its rows would
 // reach the target without their drafter taps). An explicit --mtp-copy-wide-rows is refused by validate().
+//
+// The draft graph of the block drafter is on by default (STRIX_DFLASH_GRAPH). --baseline keeps the eager incumbent, and
+// the graph was not audited for YaRN (apps/qwen_yarn_admission.inc admits only its 0): with the switch unset, both
+// publish 0 before the drafter reads it. An explicit value is left as given.
 inline void resolve(decode_cli::Options& o) {
+    if (arm(o) == Arm::none) return;
+    if (o.baseline || o.rotary.mode() == RotaryMode::yarn) {
+        const char* const graph = levers::raw("STRIX_DFLASH_GRAPH");
+        if ((graph == nullptr || graph[0] == 0) && !levers::publish_and_export("STRIX_DFLASH_GRAPH", "0"))
+            throw std::runtime_error("--dflash: cannot publish the draft graph off control");
+    }
     if (arm(o) != Arm::speculation) return;
     if (o.mtp.copy_wide_default || o.mtp.copy_wide_auto)
         decode_cli::withdraw_mtp_copy_wide(o, "--dflash speculation: the block drafter supplies the verify windows");
@@ -138,7 +155,7 @@ inline void validate(const decode_cli::Options& o) {
         throw std::invalid_argument("--dflash-speculate: drop --mtp-copy-wide-rows (wide rows carry no drafter taps)");
     if (!o.mtp.cohort.empty())
         throw std::invalid_argument("--dflash-speculate: --mtp-cohort lanes own their target producers; serve the "
-                                    "cohort over HTTP (slot 0 carries the drafter)");
+                                    "cohort over HTTP with an explicit --http-batch N");
     if (!o.http_serve && o.generate_tokens == 0U) throw std::invalid_argument("--dflash: requires --generate N");
 }
 
@@ -179,8 +196,29 @@ struct Table {
     throw std::invalid_argument("--dflash: the pack has no " + std::string(name));
 }
 
+// The drafter's own device stream (non-blocking). The default stream would serve an eager pass, but the runtime
+// refuses to record a graph on it, so a requested draft graph would never be captured.
+class DrafterStream {
+public:
+    DrafterStream() {
+        hip_check(hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking), "--dflash: create the drafter's stream");
+    }
+    ~DrafterStream() {
+        if (stream_ == nullptr) return;
+        (void)hipStreamSynchronize(stream_);  // nothing of the drafter is in flight when its stream goes
+        (void)hipStreamDestroy(stream_);
+    }
+    DrafterStream(const DrafterStream&) = delete;
+    DrafterStream& operator=(const DrafterStream&) = delete;
+    [[nodiscard]] hipStream_t get() const noexcept { return stream_; }
+
+private:
+    hipStream_t stream_ = nullptr;
+};
+
 // What a drafter reads besides the model's tables; outlives the drafter.
 struct Held {
+    DrafterStream stream;                                   // first: destroyed after everything that ran on it
     std::unique_ptr<dflash_rot_lut::Projector> projector;  // --dflash-rot-lut: images of the drafter's projections
     std::unique_ptr<hip_rot_lut::DraftHead> head;          // the image the target bound for its own output head
     std::string embedding, head_name;                      // for the binding record
@@ -206,15 +244,19 @@ struct Held {
 }
 
 [[nodiscard]] inline spec::dflash::PostMixDrafterBinding binding(const decode_cli::Options& o, const ModelContract& model,
-    const ModelManifest& manifest, const ModelRuntimeBinding& residency, Held& held) {
+    const ModelManifest& manifest, const ModelRuntimeBinding& residency, Held& held,
+    spec::ParallelDrafter* parallel = nullptr, hipStream_t stream = nullptr, bool fixed_width = false) {
     constexpr auto limit = std::numeric_limits<std::uint32_t>::max();
     if (model.hidden_size > limit || model.hc_count > limit || model.hidden_layers > limit ||
         model.vocab_size > limit || o.context_tokens > limit)
         throw std::invalid_argument("--dflash: the model exceeds the drafter's ranges");
     spec::dflash::PostMixDrafterBinding b;
     b.directory = o.dflash_directory;
+    b.stream = stream ? stream : held.stream.get();
+    b.parallel = parallel;
     b.projector = held.projector.get();
     b.tier = o.product_profile.profile;
+    b.schedule = profile::drafter::post_mix_schedule(b.tier, o.baseline);
     b.hidden = static_cast<std::uint32_t>(model.hidden_size);
     b.streams = static_cast<std::uint32_t>(model.hc_count);
     b.target_layers = static_cast<std::uint32_t>(model.hidden_layers);
@@ -279,6 +321,7 @@ struct Held {
     // and the gears; an explicit STRIX_MTP_BURST_DEPTH=0 keeps every pass at one window, as does baseline.
     const bool burst_off = burst_control != nullptr && std::string_view(burst_control) == "0";
     b.pass_carry = b.width_adapt && b.width_planner.has_value() && !burst_off && mtp_external_pass_carry_default();
+    if (fixed_width) b.width_adapt = b.width_cut = b.pass_carry = false;
     return b;
 }
 
@@ -304,11 +347,19 @@ struct TapStore {
             const auto row = resolve_dispatch_write(c, 0);
             const auto element = site->element_bytes(row.bytes);
             if (element == 0U) return "a tap row is neither BF16 nor FP32";
-            drafter->capture(layer, reinterpret_cast<const void*>(row.address), element, c.position,
-                             hip_execution_stream());
+            drafter->capture_step_row({layer, c.position, row.address, row.bytes, element,
+                                       row.allocation_generation, hip_execution_stream()});
             return nullptr;
         } catch (const std::exception&) {
             return "a tap copy failed";
+        }
+    }
+    [[nodiscard]] const char* finish_step() const noexcept {
+        try {
+            drafter->finish_step();
+            return nullptr;
+        } catch (const std::exception&) {
+            return "a tap step failed";
         }
     }
 };
@@ -373,11 +424,12 @@ class Binding {
 public:
     Binding(const decode_cli::Options& o, const ModelContract& model, const ModelManifest& manifest,
             const ModelRuntimeBinding& residency, EagerExecutionDispatcher& next)
-        : prompt_rows_(o.tokens.size()), held_{detail::projector(o), {}, {}, {}},
+        : prompt_rows_(o.tokens.size()), held_{{}, detail::projector(o), {}, {}, {}},
           drafter_(detail::binding(o, model, manifest, residency, held_)),
           stage_(next, drafter_, model.hidden_size, model.hc_count),
           taps_(stage_.site(), TapStore{&drafter_, &stage_.site()}, o.context_tokens, drafter_.context_rows()) {
-        taps_.set_floor(prompt_rows_);
+        if (drafter_.tap_tail()) taps_.begin_prompt(prompt_rows_);
+        else taps_.set_floor(prompt_rows_);
         // The prompt a tiled prefill computes in blocks never passes before_token(): its ids are the shortlist
         // head's context all the same.
         drafter_.context_tokens(o.tokens);
@@ -435,8 +487,10 @@ public:
     using RowContext = PlaneTaps::RowContext;
 
     Speculation(const decode_cli::Options& o, const ModelContract& model, const ModelManifest& manifest,
-                const ModelRuntimeBinding& residency, const CompiledSerialExecution& compiled)
-        : held_{detail::projector(o), {}, {}, {}}, drafter_(detail::binding(o, model, manifest, residency, held_)),
+                const ModelRuntimeBinding& residency, const CompiledSerialExecution& compiled,
+                spec::ParallelDrafter* parallel = nullptr, hipStream_t stream = nullptr, bool fixed_width = false)
+        : held_{{}, detail::projector(o), {}, {}, {}},
+          drafter_(detail::binding(o, model, manifest, residency, held_, parallel, stream, fixed_width)),
           proposer_(drafter_.block_proposer()), site_(tap_site(drafter_, model.hidden_size, model.hc_count)),
           taps_(site_, TapStore{&drafter_, &site_}, o.context_tokens, drafter_.context_rows()),
           tap_steps_(site_.steps(compiled.execution.steps)) {
@@ -446,10 +500,10 @@ public:
                 ? "--dflash: a capture layer has no following layer whose input mix carries its block-input row "
                   "(--dflash-tap stream0 or mean reads the layer's own residual)"
                 : "--dflash: a capture layer has no MLP injection step in the serial plan");
-        // A command line request's prompt is known: its ids are the shortlist head's context, and only its last
-        // context rows are ever read. A served request's prompt is not: every block keeps its last context rows.
+        // The CLI knows its prompt here. A served lane receives the prompt length at admission.
         if (!o.http_serve) {
-            taps_.set_floor(o.tokens.size());
+            if (drafter_.tap_tail()) taps_.begin_prompt(o.tokens.size());
+            else taps_.set_floor(o.tokens.size());
             drafter_.context_tokens(o.tokens);
         }
         detail::record(std::cerr, "speculation", drafter_, site_, held_,
@@ -472,6 +526,8 @@ public:
     template <class Parents>
     void bind(Parents& parents) {
         parents.block_draft.proposer = proposer_;
+        if (drafter_.tap_tail())
+            parents.block_draft.prompt_rows = [this](std::uint64_t rows) { taps_.begin_prompt(rows); };
         // The binding's decision (speculation arm, not --baseline, STRIX_DFLASH_WIDTH_ADAPT) as the proposer holds it.
         parents.block_draft.width_adapt = drafter_.block_stats().adaptive;
         parents.block_draft.serial = [this](const ExecutionDispatchContext& c) { taps_.tap(c); };
@@ -482,6 +538,10 @@ public:
         parents.tiled.tap_rows = [this](std::size_t, const RowContext& row, std::uint32_t rows) {
             taps_.block(row, rows);
         };
+    }
+
+    [[nodiscard]] bool observes(std::size_t step) const {
+        return std::binary_search(tap_steps_.begin(), tap_steps_.end(), step);
     }
 
     // Every owner of a verify-window verifier: each row of a tapped step (a cohort member's rows end where its

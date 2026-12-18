@@ -1,7 +1,7 @@
 // Gate of the DeepSeek V4.1 image tower on the real vision file (not a CTest test: it needs the admitted file and
 // the dumps of tools/vision/ds41_ref.py).
 //
-//   strix-deepseek41-vision-gate --model FILE.gguf --ref DIR [--backend host|hip] [--only a,b]
+//   strix-deepseek41-vision-gate --model FILE.gguf --ref DIR [--backend host|hip|cuda|cuda-tensor] [--only a,b]
 //                                [--host-max-patches N] [--split | --no-split] [--attn-terms 1|2] [--unpinned] [--diagnose a,b]
 //                                [--dump DIR] [--rounding none|linear|attention|both|attention2|both2|attention:QKVP|order1|order2]
 //
@@ -25,6 +25,9 @@
 #include "strix/vision/compare.hpp"
 #include "strix/vision/embed_cache.hpp"
 #include "strix/vision/encoder.hpp"
+#ifdef STRIX_DS41_VISION_GATE_CUDA
+#include "strix/vision/encoder_cuda.hpp"
+#endif
 #include "strix/vision/gguf_weights.hpp"
 #include "strix/vision/image.hpp"
 
@@ -248,7 +251,7 @@ int run(int argc, char** argv) {
     std::string model, ref, backend_name = "host", only, diagnose_names, bench_png, dump_dir, rounding = "none";
     unsigned host_max_patches = 200, bench_reps = 3;
     int bench_prepare = -1;  // -1 none, 0 prepare_backend, 1 prepare_backend + warm-up
-    bool split = false, no_split = false, unpinned = false;
+    bool load_only = false, split = false, no_split = false, unpinned = false;
     std::optional<unsigned> attn_terms;  // omission preserves the governed environment/default selection
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -257,6 +260,7 @@ int run(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--model") model = next();
+        else if (a == "--load-only") load_only = true;
         else if (a == "--ref") ref = next();
         else if (a == "--backend") backend_name = next();
         else if (a == "--only") only = next();
@@ -274,10 +278,11 @@ int run(int argc, char** argv) {
         else if (a == "--rounding") rounding = next();
         else throw std::invalid_argument("unknown option " + a);
     }
-    if (model.empty() || (ref.empty() && bench_png.empty()))
-        throw std::invalid_argument("usage: --model FILE.gguf (--ref DIR | --bench FILE.png [--reps N]) [--backend host|hip]");
-    const bool device = backend_name == "hip";
-    if (!device && backend_name != "host") throw std::invalid_argument("--backend host|hip");
+    if (model.empty() || (ref.empty() && bench_png.empty() && !load_only) || (load_only && (!ref.empty() || !bench_png.empty() || backend_name != "host")))
+        throw std::invalid_argument("usage: --model FILE_OR_DIR (--load-only | --ref DIR | --bench FILE.png [--reps N]) [--backend host|hip|cuda|cuda-tensor]");
+    const bool cuda = backend_name == "cuda" || backend_name == "cuda-tensor";
+    const bool device = backend_name == "hip" || cuda;
+    if (!device && backend_name != "host") throw std::invalid_argument("--backend host|hip|cuda|cuda-tensor");
 #ifdef STRIX_DS41_VISION_GATE_HIP
     constexpr bool hip_build = true;
 #else
@@ -291,30 +296,22 @@ int run(int argc, char** argv) {
     if ((device || !diagnose_names.empty()) && rounding != "none")
         throw std::invalid_argument("--rounding models the device on the host backend");
 
-    // Admission: the pinned byte count and SHA-256, then the strict structural validation.
     auto t0 = Clock::now();
-    // The pinned length is checked on the open file, before a byte of it is read into memory.
-    vision::HostBudget budget;
-    if (!unpinned) budget.exact_bytes = ds::pinned_file(ds::PinnedFileKind::vision_bf16).bytes;
-    vision::GgufWeights source{std::filesystem::path(model), ds::vision_reader_limits(), budget};
-    const double read_ms = ms_since(t0);
-    t0 = Clock::now();
-    const ModelContentIdentity sha = sha256_bytes_fast(std::span<const std::byte>(source.bytes()));
-    // --unpinned: a development tower with the same structure (never a gate result).
-    if (!unpinned) ds::admit_file(ds::PinnedFileKind::vision_bf16, source.bytes().size(), sha);
-    const ds::VisionModel vm = ds::validate_vision(source.info());
-    std::printf("%s %s: %zu bytes, sha256 ok, %zu tensors (read %.0f ms, hash+validate %.0f ms)\n", unpinned ? "UNPINNED" : "admitted",
-                unpinned ? "development file" : std::string(ds::pinned_file(ds::PinnedFileKind::vision_bf16).file_name).c_str(),
-                source.bytes().size(),
-                vm.manifest.tensors.size(), read_ms, ms_since(t0));
-
-    ds::VisionAdapter adapter(vm.config, model_content_identity_hex(sha));
+    auto [source, vm, digest] = ds::load_vision_asset(model, nullptr, unpinned);
+    std::printf("%s revision %s: %zu bytes, %zu tensors, sha256 %s (read and validate %.0f ms)\n",
+                unpinned ? "UNPINNED" : "admitted", vm.config.source_revision.c_str(), source.bytes().size(),
+                vm.manifest.tensors.size(), digest.c_str(), ms_since(t0));
+    ds::VisionAdapter adapter(vm.config, digest);
     vision::EncoderWeights weights;
     adapter.bind(source, weights);
     const vision::EncoderConfig cfg = adapter.config();
     vision::validate(cfg, weights);
     std::printf("identity %s\n", adapter.identity().c_str());
 
+    if (load_only) {
+        std::puts("Host binding validated. No encoder or fidelity gate run.");
+        return 0;
+    }
     std::unique_ptr<vision::EncoderBackend> backend;
 #ifdef STRIX_DS41_VISION_GATE_HIP
     vision::Encoder* gpu = nullptr;
@@ -340,7 +337,18 @@ int run(int argc, char** argv) {
 #else
     (void)split;
     (void)no_split;
-    if (device) throw std::runtime_error("this build has no device backend");
+#ifdef STRIX_DS41_VISION_GATE_CUDA
+    if (cuda) {
+        if (split || no_split) throw std::invalid_argument("CUDA arithmetic is selected by --backend");
+        vision::CudaEncoderOptions opt;
+        opt.tensor_cores = backend_name == "cuda-tensor";
+        auto enc = std::make_unique<vision::CudaEncoder>(cfg, opt);
+        enc->load(weights);
+        std::printf("CUDA device weights %zu bytes\n", enc->device_bytes());
+        backend = std::move(enc);
+    }
+#endif
+    if (device && !backend) throw std::runtime_error("requested backend unavailable");
 #endif
     // --rounding (host backend, diagnostic): the device's FP16 operand roundings placed one site at a time.
     if (rounding != "none") std::printf("rounding model %s (diagnostic, not a gate result)\n", rounding.c_str());
@@ -409,7 +417,7 @@ int run(int argc, char** argv) {
         }
         const vision::PositionInputs pos = adapter.positions(cfg, weights, g);
         t0 = Clock::now();
-        vision::EncoderOutput hidden = backend->encode(g, pos);
+        vision::EncoderOutput hidden = cuda && dump_dir.empty() ? backend->encode_for_projection(g, pos) : backend->encode(g, pos);
         const double encode_ms = ms_since(t0);
         std::vector<float> hidden_copy = hidden.hidden;
         t0 = Clock::now();
@@ -451,6 +459,16 @@ int run(int argc, char** argv) {
                 }
             }
             pass = special && m.cos_mean >= cos_mean_gate && m.cos_min >= cos_min_gate && m.rel_l2 <= rel_gate;
+            if (cuda) {
+                double maximum = 0;
+                for (std::size_t i = 0; i < got.size(); ++i) {
+                    const double delta = std::abs(double(got[i]) - want[i]);
+                    if (!std::isfinite(delta)) throw std::runtime_error("nonfinite projected row");
+                    maximum = std::max(maximum, delta);
+                }
+                std::printf("CUDA max abs %.7g\n", maximum);
+                pass = pass && maximum <= 0.05;
+            }
         }
         ok = ok && pass;
         ++ran;

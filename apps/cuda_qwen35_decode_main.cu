@@ -7,6 +7,7 @@
 #include "../src/device/cuda_cost_identity.hpp"
 #include <algorithm>
 #include <atomic>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -20,6 +21,7 @@
 #include <thread>
 #include <vector>
 
+#include "strix/cli/generation_args.hpp"
 #include "strix/cuda/vram_guard.hpp"
 #include "strix/cuda_core/dense.hpp"
 #include "strix/device/cuda_enumerator.hpp"
@@ -168,6 +170,7 @@ int main(int argc, char** argv) {
         std::string arms_arg;
         bool slots_verify = false, graphs = true, multi = true, bwp = false, pdl = false, print_cfg = false;
         bool step_program = false;
+        bool token_feed_device = true;  // --token-feed device|host: one-step-ahead device token feed (bitwise; default on)
         q::EngineOptions topt;  // TURBO levers (defaults = exact)
         std::string arith_name = "mma3";
         std::string flash_pipe, flash_tail, dump_cont, pf_ocache, pf_ocache_cap;
@@ -180,6 +183,7 @@ int main(int argc, char** argv) {
         std::uint32_t pf_chunk = 2048, pf_repeat = 1, pf_slots = 2, pf_wave_min = 0;
         std::uint32_t pf_inflight = q::EngineOptions{}.prefill_inflight, pf_ramp = 0;  // bounded submission / ramp
         bool joint_workload = true;
+        const strix::cli::GenerationArgs generation{model, ids_arg, n_gen, rows_cap, max_pos, print_cfg, "--n-gen"};
         for (int i = 1; i < argc; ++i) {
             const std::string a = argv[i];
             // Joint receipts describe the plain single-session workload. Other execution forms need their own binding.
@@ -191,16 +195,13 @@ int main(int argc, char** argv) {
                 if (i + 1 >= argc) throw std::runtime_error("missing value for " + a);
                 return argv[++i];
             };
-            if (a == "--model") model = next();
-            else if (a == "--synthetic-full") synth = next();
-            else if (a == "--prompt-ids") ids_arg = next();
+            if (generation.read(a, next)) continue;
+            if (a == "--synthetic-full") synth = next();
             else if (a == "--prompt-len") prompt_len = strix::core::parse_u32(next());
             else if (a == "--ctx-fill") ctx_fill = strix::core::parse_u32(next());
-            else if (a == "--n-gen") n_gen = strix::core::parse_u32(next());
-            else if (a == "--rows") rows_cap = strix::core::parse_u32(next());
             else if (a == "--decode-rows") decode_rows = strix::core::parse_u32(next());
-            else if (a == "--max-pos") max_pos = strix::core::parse_u32(next());
             else if (a == "--profile") profile = strix::qwen35::profile::parse(next());  // one tier word; exact = default
+            else if (a == "--preset-kv") strix::session::kv_precision::set(kv_request, next(), a);
             else if (strix::session::kv_precision::take(argc, argv, i, kv_request)) {}  // --kv X / --kv=X
             else if (a == "--prefill-arith") lever_cli.emplace_back("prefill_arith", next());
             else if (a == "--prefill-gdn") lever_cli.emplace_back("prefill_gdn", next());  // serial|chunk16|chunk16tc (FAST, -gdnc16|-gdnc16t2)
@@ -225,6 +226,11 @@ int main(int argc, char** argv) {
             else if (a == "--layers") layers_override = strix::core::parse_u32(next());
             else if (a == "--graphs") graphs = next() != "0";
             else if (a == "--step-program") step_program = true;
+            else if (a == "--token-feed") {
+                const std::string v = next();
+                if (v != "device" && v != "host") throw std::runtime_error("--token-feed device|host");
+                token_feed_device = v == "device";
+            }
             else if (a == "--slots") slots = strix::core::parse_u32(next());  // multi-session bench: N concurrent sessions
             else if (a == "--slots-verify") slots_verify = true;  // exactness: batched slots == each slot decoded alone (logit hashes)
             else if (a == "--arms") arms_arg = next();
@@ -253,7 +259,6 @@ int main(int argc, char** argv) {
                 if (v != "nvfp4" && v != "bf16") throw std::runtime_error("--turbo-lm-head expects nvfp4|bf16");
                 topt.turbo_lm_head = v == "nvfp4";
             } else if (a == "--turbo-save-pack") save_pack = next();  // write the onfly NVFP4 weights of --model (BF16 gguf) as a converted pack, then exit
-            else if (a == "--print-effective-config") print_cfg = true;
             else if (a == "--qual-null-order") topt.qual_null_order = true;
             else if (a == "--dump-logits") dump = next();
             else if (a == "--dump-cont") dump_cont = next();  // last prompt row (big prefill or windows of --rows) + decode rows only
@@ -290,7 +295,7 @@ int main(int argc, char** argv) {
             throw std::runtime_error(
                 "usage: (--model F.gguf | --synthetic-full bf16|q8_0 [--layers N]) (--prompt-ids 1,2,3 | --prompt-len N) [--ctx-fill N] "
                 "[--dense-arith mma3|mma2|mma1|fp32] [--n-gen N] [--rows 1..32] [--decode-rows 1..32 (timing of an R-row window, committed fully)] [--max-pos N] "
-                "[--graphs 0|1] [--step-program] [--no-mtp] [--dump-logits F]");
+                "[--graphs 0|1] [--step-program] [--token-feed device|host] [--no-mtp] [--dump-logits F]");
         std::vector<std::uint32_t> prompt;
         if (!ids_arg.empty()) {
             if (ids_arg[0] == '@') {  // --prompt-ids @FILE: comma-separated ids in a file (long prompts exceed the command line)
@@ -364,8 +369,11 @@ int main(int argc, char** argv) {
         if (step_program && (opt.dense_arithmetic != strix::cuda_core::DenseArith::mma3 || opt.decode_attn8 || opt.decode_nvfp4 || opt.decode_int4 || opt.dense_activation || opt.qual_null_order ||
                              opt.turbo_weights != q::TurboWeights::off))
             throw std::invalid_argument("--step-program requires MMA3, BF16 KV, and Q8_0 or BF16 weights");
+        const bool speculate = !slots && !no_mtp && !strix::session::speculation_environment_requested_off() && !model.empty() && n_gen > 1 && decode_rows == 1 && !step_program && !opt.qual_null_order &&
+                               dump.empty() && dump_cont.empty() && dump_mtp.empty() && pf_dump.empty() && force_file.empty();
         if (print_cfg) {
             q::print_effective_config(opt, arith_name.c_str(), stdout);
+            std::printf("  route_key=%s\n", q::effective_route_key(opt, speculate ? "pending" : "off").c_str());
             std::fputs(profile_text.c_str(), stdout);
             return 0;
         }
@@ -402,6 +410,7 @@ int main(int argc, char** argv) {
             return static_cast<std::uint32_t>((lcg >> 33) % cfg.vocab);
         };
         if (slots) {
+            std::fprintf(stderr, "  route_key=%s\n", q::effective_route_key(E->options(), "off").c_str());
             // prefill slot 0 with ctx_fill random tokens (rows_cap rows per forward), clone it to the other slots, then ABAB:
             // A = all slots batched, B = slot 0 alone (the sequential-serving rate; N sequential requests aggregate at B).
             E->configure_slots(slots + (slots_verify ? 1 : 0));
@@ -482,10 +491,10 @@ int main(int argc, char** argv) {
             if (prompt.empty()) throw std::runtime_error("give --prompt-ids or --prompt-len");
         }
 
-        const bool speculate = !no_mtp && !strix::session::speculation_environment_requested_off() && !model.empty() && n_gen > 1 && decode_rows == 1 && !step_program && !opt.qual_null_order &&
-                               dump.empty() && dump_cont.empty() && dump_mtp.empty() && pf_dump.empty() && force_file.empty();
         std::optional<q::SpecEngine> spec_engine;
         if (speculate) spec_engine.emplace(*E, mtp_pre);
+        std::fprintf(stderr, "  route_key=%s\n", q::effective_route_key(E->options(),
+                     !spec_engine ? "off" : spec_engine->has_chain() ? "mtp+context" : "context").c_str());
 
         std::FILE* df = dump.empty() ? nullptr : std::fopen(dump.c_str(), "wb");
         if (!dump.empty() && !df) throw std::runtime_error("cannot open " + dump);
@@ -629,7 +638,46 @@ int main(int argc, char** argv) {
             strix::core::validate_token_ids(forced.data(), forced.size(), E->config().vocab);
         }
         const bool step_trace = step_program && strix::envcfg::flag("STRIX_STEP_TRACE", false, strix::EnvFlagMatch::exact);
-        for (std::uint32_t i = 0; i < n_gen; ++i) {
+        // One-step-ahead device token feed (CudaEngine::forward_top_fed): step i + 1 takes token i from the device argmax
+        // and is enqueued before the host waits for token i, so the GPU never idles on the token read-back and relaunch.
+        // Same window inputs and graph as the host-fed step: the generated ids and logits are bitwise equal. Routes that
+        // need host work between steps (forced ids, logit / MTP dumps, R-row windows, the step program) keep the host loop.
+        const bool device_feed = token_feed_device && !step_program && decode_rows == 1 && forced.empty() && dump_mtp.empty() &&
+                                 !df_open && n_gen > 1;
+        std::vector<std::chrono::steady_clock::time_point> token_at;  // host arrival time of each step's token
+        token_at.reserve(n_gen);
+        if (device_feed) {
+            std::array<cudaEvent_t, 2 * q::CudaEngine::kTopStages> ev{};
+            for (auto& event : ev) CK(cudaEventCreate(&event));
+            const auto enqueue = [&](std::uint32_t step) {  // step j (1-based) computes gen[j]; its top goes to stage (j - 1) % 2
+                const std::uint32_t stage = (step - 1U) % q::CudaEngine::kTopStages;
+                CK(cudaEventRecord(ev[2 * stage], E->stream()));
+                const auto o = step == 1U ? E->forward_rows(&next_tok, 1, q::LogitRows::last) : E->forward_top_fed(0, q::LogitRows::last);
+                E->commit(1);
+                CK(cudaEventRecord(ev[2 * stage + 1], E->stream()));
+                E->read_top_async(o, 1, stage);
+            };
+            const auto collect = [&](std::uint32_t step) {
+                const std::uint32_t stage = (step - 1U) % q::CudaEngine::kTopStages;
+                std::uint32_t tok = 0;
+                E->read_top_wait(stage, 1, &tok);
+                gen.push_back(tok);
+                token_at.push_back(std::chrono::steady_clock::now());
+                float ms = 0;
+                CK(cudaEventElapsedTime(&ms, ev[2 * stage], ev[2 * stage + 1]));
+                step_ms.push_back(ms);
+            };
+            gen.push_back(next_tok);
+            enqueue(1);
+            for (std::uint32_t step = 2; step < n_gen; ++step) {
+                enqueue(step);
+                collect(step - 1U);
+            }
+            collect(n_gen - 1U);
+            next_tok = gen.back();
+            for (auto event : ev) CK(cudaEventDestroy(event));
+        }
+        for (std::uint32_t i = 0; i < (device_feed ? 0U : n_gen); ++i) {
             if (i < forced.size()) next_tok = forced[i];
             gen.push_back(next_tok);
             if (i + 1 == n_gen) break;
@@ -660,10 +708,15 @@ int main(int argc, char** argv) {
                 std::fwrite(host_logits.data(), 4, cfg.vocab, df_open);
             }
             next_tok = tp[decode_rows == 1 ? 0 : decode_rows - 1];
+            token_at.push_back(std::chrono::steady_clock::now());
             float ms = 0;
             CK(cudaEventElapsedTime(&ms, e0, e1));
             step_ms.push_back(ms);
         }
+        // Steady-state host wall per step: token arrivals after the first two steps (graph capture), as the GPU stats.
+        const std::size_t warm = token_at.size() > 3 ? 2 : 0;
+        const std::size_t host_steps = token_at.empty() ? 0 : token_at.size() - 1 - warm;
+        const double decode_wall_s = host_steps ? std::chrono::duration<double>(token_at.back() - token_at[warm]).count() : 0.0;
         clk.end();
         if (df_open) std::fclose(df_open);
         if (!dump_mtp.empty()) {
@@ -694,7 +747,7 @@ int main(int argc, char** argv) {
             std::vector<double> s2(step_ms.begin() + (step_ms.size() > 2 ? 2 : 0), step_ms.end());
             double sum = 0;
             for (double m : s2) sum += m;
-            const double mean = sum / s2.size();
+            const double mean = sum / static_cast<double>(s2.size());
             std::sort(s2.begin(), s2.end());
             const double bytes = static_cast<double>(E->weight_bytes()) + static_cast<double>(E->state_bytes_per_pass());
             std::printf("decode: rows %u ctx %u graphs %d nodes %llu: %zu steps, mean %.3f ms (median %.3f min %.3f), %.2f tok/s, "
@@ -702,6 +755,11 @@ int main(int argc, char** argv) {
                         decode_rows, ctx0, graphs ? 1 : 0, static_cast<unsigned long long>(E->launches_last_forward()), s2.size(), mean,
                         s2[s2.size() / 2], s2.front(), 1000.0 * decode_rows / mean, bytes / (mean * 1e-3) / 1e9, bytes / 1e9,
                         100.0 * bytes / (mean * 1e-3) / 1e9 / 1792.0);
+            // Host-timed rate: token-to-token wall, read-back and relaunch included (what a caller sees).
+            std::printf("decode host: %zu steps in %.3f s, %.3f ms/step = %.2f tok/s (token feed %s)\n", host_steps,
+                        decode_wall_s, host_steps ? 1000.0 * decode_wall_s / static_cast<double>(host_steps) : 0.0,
+                        decode_wall_s > 0 ? static_cast<double>(host_steps) * decode_rows / decode_wall_s : 0.0,
+                        device_feed ? "device" : "host");
         }
         if (!clk.mhz.empty()) {
             int lo = 1 << 30, hi = 0;
@@ -711,7 +769,8 @@ int main(int argc, char** argv) {
                 hi = std::max(hi, m);
                 sm += m;
             }
-            std::printf("sm clock MHz: min %d avg %.0f max %d (%zu samples)\n", lo, sm / clk.mhz.size(), hi, clk.mhz.size());
+            std::printf("sm clock MHz: min %d avg %.0f max %d (%zu samples)\n", lo,
+                        sm / static_cast<double>(clk.mhz.size()), hi, clk.mhz.size());
         }
         return 0;
     } catch (const std::exception& e) {

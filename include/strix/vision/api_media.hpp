@@ -69,6 +69,7 @@ private:
     struct Known {  // what a later hit needs without decoding the bytes again
         unsigned grid_h = 0, grid_w = 0;
         SpanLayout layout;
+        std::uint64_t last_use = 0;
     };
     VisionAdapter& adapter_;
     EncoderBackend& backend_;
@@ -81,7 +82,8 @@ private:
     mutable std::mutex mutex_;        // known_, started_, the backend and the interner calls
     mutable std::mutex stats_mutex_;  // stats_ (also counted from the unlocked host stage)
     bool started_ = false;
-    std::map<session::EmbedDigest, Known> known_;  // bounded: cleared when it exceeds kKnownCap entries
+    std::map<session::EmbedDigest, Known> known_;
+    std::uint64_t clock_ = 0;
     Stats stats_;
     static constexpr std::size_t kKnownCap = 4096;
 };

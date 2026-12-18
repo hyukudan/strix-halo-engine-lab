@@ -34,6 +34,11 @@ struct Q8A8View {
     std::uint32_t hc_hidden = 0;
 };
 
+// Single source of truth for automatic split selection and scratch planning.
+[[nodiscard]] constexpr std::uint32_t q8_auto_split(std::uint32_t count) noexcept {
+    const auto tiles = count / 16U;
+    return tiles >= 256U ? 1U : tiles >= 96U ? 2U : 4U;
+}
 void enqueue_q8_0_a8_tiled(const Q8A8View& view, const DensePlan& plan);
 void enqueue_swiglu_a8_down(const float* gate_up, float limit, Q8Tiled down,
                           float* out, std::uint32_t out_stride, A8Rows tap, const DensePlan& plan);

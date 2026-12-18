@@ -2,7 +2,8 @@
 cmake_minimum_required(VERSION 3.20)
 project(dspark_plan_host_tests LANGUAGES CXX)
 enable_testing()
-find_package(Python3 COMPONENTS Interpreter REQUIRED)
+include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/StrixPython.cmake")
+strix_find_python_interpreter(REQUIRED)
 get_filename_component(STRIX_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 # An existing build may still have the default from before the source moved.
 if(PLAN_SOURCE STREQUAL "${STRIX_ROOT}/src/hip_deepseek41_batch_dspark.hip" AND NOT EXISTS "${PLAN_SOURCE}")
@@ -20,6 +21,9 @@ if(TARGET strix_spec)
     target_link_libraries(dspark-plan-host-tests PRIVATE strix_spec)
 else()
     target_sources(dspark-plan-host-tests PRIVATE
+        "${STRIX_ROOT}/src/spec/lookup/suffix_automaton.cpp"
+        "${STRIX_ROOT}/src/spec/lookup/consensus_copy.cpp"
+        "${STRIX_ROOT}/src/spec/lookup/mtp_context_draft.cpp"
         "${STRIX_ROOT}/src/spec/selector/drafting.cpp" "${STRIX_ROOT}/src/spec/selector/arm_selector.cpp" "${STRIX_ROOT}/src/spec/block/block_drafter.cpp" "${STRIX_ROOT}/src/spec/verify/row_rule.cpp" "${STRIX_ROOT}/src/spec/verify/speculation_rng.cpp" "${STRIX_ROOT}/src/spec/verify/speculation_sampling.cpp" "${STRIX_ROOT}/src/spec/selector/speculation_multi_draft.cpp" "${STRIX_ROOT}/src/token_sampling.cpp" "${STRIX_ROOT}/src/spec/lookup/context_proposer.cpp" "${STRIX_ROOT}/src/spec/lookup/index.cpp")
 endif()
 target_include_directories(dspark-plan-host-tests PRIVATE "${STRIX_ROOT}/include")

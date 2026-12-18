@@ -52,4 +52,12 @@ struct KvToolGrammar {
 [[nodiscard]] AssistantOutput parse_kv_tool_output(const std::string& text, bool reasoning_open, const KvToolGrammar& grammar,
                                                    const Json& tools);
 
+// Namespaced XML invoke tool-call grammar:
+//   NS<tool_call> NS<invoke name="fn"> NS<param>val NS</param> ... NS</invoke> NS</tool_call>
+// Nested elements recursively decode into JSON objects, and sequences of NS<item>...</item> into JSON arrays.
+// Leaves are typed against the matching tool parameter schema (JSON-parsed when non-string and valid JSON, else string).
+[[nodiscard]] AssistantOutput parse_namespaced_xml_output(const std::string& text, bool reasoning_open,
+                                                          std::string_view think_begin, std::string_view think_end,
+                                                          std::string_view ns, const Json& tools);
+
 }  // namespace strix::serve::chat_kit

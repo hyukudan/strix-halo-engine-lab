@@ -12,7 +12,7 @@
 #include "core/row_layout.hpp"
 #include "core/ordered_reduce.hpp"
 #include "core/strided_ahead.hpp"
-#include "strix/hip_qwen_dpp_reduce.hpp"
+#include "strix/hip_wave32_dpp.hpp"
 #include "core/hip_q8_c1_gemv.hpp"
 #include "strix/moe_q4k_a8_contract.hpp"
 #include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
@@ -22,6 +22,8 @@
 #include "strix/spec/mtp/hip_mtp_native_validation.hpp"
 #include "strix/spec/mtp/hip_mtp_stage_gate.hpp"
 #include "strix/hip_launch_context.hpp"
+#include "dist/lockstep_capture_hip.hpp"
+#include "strix/dist/lockstep_execution_hip.hpp"
 #include "strix/hip_shared_expert_launcher.hpp"
 #include "hip_q8_rows_gemv.hpp"
 #include "hip_dense_f16_tiled.hpp"
@@ -641,7 +643,7 @@ __device__ __forceinline__ float shared_q8_virtual256_dot(const Input* input,con
 #pragma unroll
     for(unsigned distance=16;distance>0;distance/=2){
 #pragma unroll
-        for(unsigned local=0;local<8;++local){const float partner=strix::qwen_dpp::down_tree32(partial[local],distance);if(lane<distance)partial[local]=shared_q8_legacy_tree_add(partial[local],partner);}
+        for(unsigned local=0;local<8;++local){const float partner=strix::hip_wave32_dpp::down_tree32(partial[local],distance);if(lane<distance)partial[local]=shared_q8_legacy_tree_add(partial[local],partner);}
     }
     if(lane==0){partial[0]=shared_q8_legacy_tree_add(partial[0],partial[4]);partial[1]=shared_q8_legacy_tree_add(partial[1],partial[5]);partial[2]=shared_q8_legacy_tree_add(partial[2],partial[6]);partial[3]=shared_q8_legacy_tree_add(partial[3],partial[7]);partial[0]=shared_q8_legacy_tree_add(partial[0],partial[2]);partial[1]=shared_q8_legacy_tree_add(partial[1],partial[3]);partial[0]=shared_q8_legacy_tree_add(partial[0],partial[1]);}
     return partial[0];
@@ -1278,6 +1280,27 @@ void launch_shared_expert(
         handoff->route_step + 1U == context.step_id && handoff->stream == hip_execution_stream()
         ? reinterpret_cast<const float*>(handoff->gate) : nullptr;
 
+    // A serial capture can borrow the disjoint head staging plane through
+    // the immediately following routed exchange. The dispatcher checks the
+    // read and write lifetimes before advancing past this step.
+    if (auto* pair = dist::lockstep::ExecutionScope::current(); pair && hip_graph_status() &&
+        !routed_gate && config.activation == HipActivationStorage::bf16 && !config.dense_a8_projections &&
+        pair->shared_temporary.size() >= 2ULL * config.intermediate_size * sizeof(float)) {
+        static const bool detach = envcfg::flag("STRIX_SHARED_DETACH", true);
+        if (detach) {
+            if (pair->during_routed || pair->stream != hip_execution_stream())
+                throw std::logic_error("overlapping serial shared expert");
+            auto scratch = temporary;
+            scratch.address = reinterpret_cast<std::uintptr_t>(pair->shared_temporary.data());
+            scratch.bytes = pair->shared_temporary.size();
+            pair->during_routed = [prepared, scratch] {
+                launch_typed<std::uint16_t>(prepared.config, prepared.input, prepared.output, scratch,
+                    prepared.tensors, nullptr);
+            };
+            return;
+        }
+    }
+
     switch (config.activation) {
     case HipActivationStorage::bf16:
         launch_typed<std::uint16_t>(
@@ -1544,7 +1567,7 @@ __device__ __forceinline__ void shared_rows_q8_dot(
         for (unsigned row = 0; row < Rows; ++row) {
 #pragma unroll
             for (unsigned local = 0; local < 8U; ++local) {
-                const float partner = strix::qwen_dpp::down_tree32(partial[row][local], distance);
+                const float partner = strix::hip_wave32_dpp::down_tree32(partial[row][local], distance);
                 if (lane < distance)
                     partial[row][local] = shared_q8_legacy_tree_add(partial[row][local], partner);
             }
@@ -2201,7 +2224,8 @@ hipStream_t known_shared_rows_stream() {
         throw std::invalid_argument("known-window shared rows requires explicit eager owned stream");
     hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
     check_hip(hipStreamIsCapturing(scope->stream, &capture), "known-window shared rows capture query");
-    if (capture != hipStreamCaptureStatusNone)
+    if (capture != hipStreamCaptureStatusNone && !(capture == hipStreamCaptureStatusActive &&
+        dist::lockstep::WindowRecording::owns(scope->stream)))
         throw std::invalid_argument("known-window shared rows cannot run during capture");
     return scope->stream;
 }
@@ -2694,7 +2718,8 @@ void shared_expert_known_window_r2_launch(std::span<const ExecutionDispatchConte
         throw std::invalid_argument("known-window shared R2 requires explicit eager owned stream");
     hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
     check_hip(hipStreamIsCapturing(scope->stream, &capture), "known-window shared R2 capture query");
-    if (capture != hipStreamCaptureStatusNone)
+    if (capture != hipStreamCaptureStatusNone && !(capture == hipStreamCaptureStatusActive &&
+        dist::lockstep::WindowRecording::owns(scope->stream)))
         throw std::invalid_argument("known-window shared R2 cannot run during capture");
     check_hip(hipPeekAtLastError(), "known-window shared R2 stale launch error");
     require_known_shared_a8(2U, config);

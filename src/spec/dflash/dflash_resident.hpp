@@ -29,6 +29,7 @@
 #include "ops/rope/split_half_device.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/spec/draft/draft_runner.hpp"
+#include "strix/spec/block/parallel_drafter.hpp"
 #include "serve/speculative_round.hpp"
 #include "strix/serve/speculative_replay.hpp"
 #include "strix/spec/lane/block_batch.hpp"
@@ -897,7 +898,8 @@ struct BlockSplitQualification {
 //   q6p::Tensor prepare_selector_w6(bool tiled);     optional HIP target-owned, unscaled raw head for the selector.
 //                                                    A supplied image outlives the drafter and its stream work.
 //   unsigned vocab_out();
-//   std::span<const std::uint16_t> committed_taps();  BF16 [position][tap_width], device
+//   std::span<const std::uint16_t> committed_taps();  BF16 [slot][tap_width], device, flat unless the solo target
+//       supplies tap_ring() and serves_taps(position). Batched lanes supply their own flat spans.
 // Optional tap contract: TargetTapContract tap_contract() declares where the committed taps are taken
 // (strix/spec/target_tap.hpp, e.g. TargetTapPoint::post_mix_stream0 at the model's tap layers); the drafter refuses a
 // contract that does not serve its config's tap layers and row width.
@@ -1032,6 +1034,33 @@ private:
     }
 
 public:
+#if defined(__HIPCC__)
+    // Same eight-chain dot and top-k, with proposal rows sharing each weight.
+    // Bind before capture. The existing full head plane covers every indexed pass.
+    void bind_ordered_draft_head() {
+        if (passes_ || !shortlist_ || !shortlist_->table || plan_.top_k != 16U || c_.hidden % 8U ||
+            shortlist_->head.table().geometry().candidates() > vocab_out_)
+            throw std::invalid_argument("ordered draft head requires a native BF16 shortlist with support 16");
+        ordered_head_ = true;
+    }
+
+    // A binding belongs to a single, synchronous greedy lane. The image
+    // and tap plane have to outlive every recorded draft program.
+    void bind_parallel_drafter(ParallelDrafter& executor) {
+        if (passes_ || parallel_ || lane_slots_ != 1U || w6_head_.base || (shortlist_ && !shortlist_->table))
+            throw std::invalid_argument("parallel draft requires a fresh native single lane with a sliceable head");
+        if (executor.trunk() != DraftTrunk::replicated) {
+            if (!executor.graphs() || !graph_enabled_ || weights_.tensor_bound() || weights_.w6_bound())
+                throw std::invalid_argument("split draft trunk requires native BF16 graph projections");
+            if constexpr (requires(Target& t) { { t.draft_projector() } -> std::convertible_to<PackedProjector*>; })
+                if (target_.draft_projector())
+                    throw std::invalid_argument("split draft trunk cannot slice packed projection images");
+        }
+        executor.prepare({executor.trunk(), c_.block, c_.layers, c_.hidden, c_.intermediate,
+                          plan_.query_width, plan_.kv_width});
+        parallel_ = &executor;
+    }
+#endif
     ~Resident() override {
         if (replay_directory_ || (round_drafts_ && (round_drafts_->pending || round_drafts_->foreground))) {
             try { device_ops::gpu::synchronize(stream_); } catch (...) {
@@ -1084,9 +1113,9 @@ public:
     [[nodiscard]] const ResidentWidthPlanner& width_planner() const { return bound_width_planner(); }
     // The solo pass's verify width (and micro-tree) from the selector probabilities of the last submitted draft, for
     // the solo slot. The reply carries p1 only, so the plan is p2-bounded.
-    [[nodiscard]] SoloWidthPlan solo_width_plan() const {
+    [[nodiscard]] SoloWidthPlan solo_width_plan(DraftSurvivalCalibration* feedback = nullptr) const {
         return bound_width_planner().plan_solo(solo_slot_, std::span(solo_confidence_).first(solo_drafts_), {},
-                                               solo_position_);
+                                               solo_position_, feedback);
     }
     // Proposal counts of a cohort's next pass from each lane's gear under the verify row budget, for
     // LaneRequest::count. A pass whose lanes differ in count packs only the live head rows when
@@ -2115,7 +2144,7 @@ private:
 
 public:
     void start(std::uint32_t anchor, std::uint32_t position) {
-        if (target_.committed_taps().size() != std::size_t{position} * c_.tap_width())
+        if (!valid_frontier(target_.committed_taps(), position))
             throw std::logic_error("invalid resident DFlash start frontier");
         draft_runner_.start(anchor, position);
         controller_.start(anchor, position);
@@ -2435,6 +2464,30 @@ private:
             const auto& p = projections[i];
             bf16[i] = {weights_.get(layer_linear_name(layer, p.role)), p.outputs, p.output, true};
         }
+#if defined(__HIPCC__)
+        if (parallel_) {
+            const auto mode = parallel_->trunk();
+            const auto role = projections.front().role;
+            const bool gate = role == LayerLinear::gate;
+            const bool attention = role == LayerLinear::q || role == LayerLinear::o;
+            // Context K/V rows are independent of the live block and use
+            // the replicated rings. Only the block's QKV and O are sliced.
+            if (mode != DraftTrunk::replicated && (gate || role == LayerLinear::down ||
+                (attention && mode == DraftTrunk::all))) {
+                std::array<DraftColumns, Count> columns{};
+                for (std::size_t i = 0; i < Count; ++i) {
+                    auto& p = bf16[i];
+                    const auto slice = draft_slice(p.outputs, parallel_->rank());
+                    p.weights += std::size_t{slice.first} * width;
+                    p.outputs = slice.count;
+                    columns[i] = {p.output, slice.count};
+                }
+                dense(input, width, rows, bf16);
+                if (!gate) parallel_->gather(rows, columns);
+                return;
+            }
+        }
+#endif
         dense(input, width, rows, bf16);
     }
 
@@ -2655,8 +2708,16 @@ private:
         const auto tw = c_.tap_width();
         for (auto first = append.begin; first < append.end;) {
             const auto rows = std::min(context_chunk(), append.end - first);
-            device_ops::transform<true>(std::size_t{rows} * tw, core::row_transforms::WidenRepeatedBf16Row{
-                taps.data() + std::size_t{first} * tw, wide_.data(), rows * tw}, stream_, "widen DFlash taps");
+            // A wrapped chunk widens in two spans into the same scratch. Do not split its dense projection.
+            const auto spans = attn::cache_rows::slot_spans({tw, tap_ring()}, first, first + rows);
+            unsigned offset = 0U;
+            for (unsigned j = 0U; j < spans.count; ++j) {
+                const auto [slot, count] = spans.span[j];
+                const auto elements = static_cast<unsigned>(count) * tw;
+                device_ops::transform<true>(elements, core::row_transforms::WidenRepeatedBf16Row{
+                    taps.data() + slot * tw, wide_.data() + offset, elements}, stream_, "widen DFlash taps");
+                offset += elements;
+            }
             project_context_chunk(first, rows);
             first += rows;
         }
@@ -2764,7 +2825,10 @@ private:
         const std::array gate_up{LayerProjection{LayerLinear::gate, c_.intermediate, gate_.data()},
                                  LayerProjection{LayerLinear::up, c_.intermediate, up_.data()}};
         layer_dense(n_.data(), c_.hidden, R, l, gate_up);
-        device_ops::transform(std::size_t{R} * c_.intermediate, ops::glu::Bf16SwiGluProduct{gate_.data(), up_.data()}, stream_, "DFlash SwiGLU");
+        const bool split_ffn = parallel_ && parallel_->trunk() != DraftTrunk::replicated;
+        const auto gate_width = split_ffn ? c_.intermediate / 2U : c_.intermediate;
+        device_ops::transform(std::size_t{R} * gate_width, ops::glu::Bf16SwiGluProduct{gate_.data(), up_.data()}, stream_, "DFlash SwiGLU");
+        if (split_ffn) parallel_->gather(R, std::array{DraftColumns{gate_.data(), gate_width}});
         const std::array down{LayerProjection{LayerLinear::down, c_.hidden, branch_.data()}};
         layer_dense(gate_.data(), c_.intermediate, R, l, down);
         if (c_.conv_taps) conv(l, "mlp_conv.", 1U, branch_.data(), blocks);
@@ -2777,10 +2841,10 @@ private:
     }
 
     // Top-k of each proposal row's target logits (canonical order) -> cand_ / unary_.
-    void top_k(unsigned k, [[maybe_unused]] bool fuse_tail) {
+    void top_k(unsigned k, [[maybe_unused]] bool fuse_tail, unsigned vocabulary) {
         using namespace device_ops;
         const auto K = plan_.top_k;
-        const TopChunks chunks{logits_.data(), vocab_out_, K, top_values_.data(), top_ids_.data(), failure_.data()};
+        const TopChunks chunks{logits_.data(), vocabulary, K, top_values_.data(), top_ids_.data(), failure_.data()};
 #if !defined(__HIPCC__)
         if (radix_top16_ && cuda::core::dflash_top16::admits(k, chunks))
             device::native::check(cuda::core::dflash_top16::enqueue(k, chunks, stream_), "DFlash radix top-16 chunks");
@@ -2789,7 +2853,7 @@ private:
 #if defined(__HIPCC__)
         if (one_pass_top_k_) {
             check(row_ops::launch_top_k_onepass(K, k,
-                      row_ops::TopOnePass{logits_.data(), vocab_out_, unary_.data(), cand_.data(), failure_.data()},
+                      row_ops::TopOnePass{logits_.data(), vocabulary, unary_.data(), cand_.data(), failure_.data()},
                       stream_), "DFlash one-pass top-k");
             return;
         }
@@ -2835,10 +2899,23 @@ private:
         return on;
     }
 
+    [[nodiscard]] unsigned tap_ring() const noexcept {
+        if constexpr (requires { target_.tap_ring(); }) return target_.tap_ring();
+        return 0U;
+    }
+
+    [[nodiscard]] bool valid_frontier(std::span<const std::uint16_t> taps, std::uint64_t position) const {
+        if constexpr (requires { target_.tap_ring(); target_.serves_taps(position); }) {
+            if (const auto slots = tap_ring())
+                return target_.serves_taps(position) &&
+                       taps.size() == std::min<std::uint64_t>(slots, position) * c_.tap_width();
+        }
+        return taps.size() == position * c_.tap_width();
+    }
+
     [[nodiscard]] auto validated_taps(std::uint64_t position) const {
         const auto taps = target_.committed_taps();
-        const auto tw = c_.tap_width();
-        if (position == 0U || position > UINT32_MAX || taps.size() % tw != 0U || position != taps.size() / tw)
+        if (position == 0U || position > UINT32_MAX || !valid_frontier(taps, position))
             throw std::invalid_argument("invalid resident DFlash tap frontier");
         return taps;
     }
@@ -2916,10 +2993,17 @@ private:
         serve::step_family(serve::StepFamily::drafter_head, stream_);
         // A shortlist pass (submit_draft decided it) scores and ranks in one launch: no logit plane, no top-k pass.
         bool ranked = false;
+        DraftSlice slice{0U, vocab_out_};
 #if defined(__HIPCC__)
         if (shortlist_pass_) {
             // Plane form: the adapter's own head over the candidates, ranked below like a full pass.
             ranked = score_shortlist_rows(rows, k);
+        } else if (parallel_) {
+            slice = draft_slice(vocab_out_, parallel_->rank());
+            if constexpr (requires { target_.head_slice(rows, k, slice.first, slice.count, logits_.data()); })
+                target_.head_slice(rows, k, slice.first, slice.count, logits_.data());
+            else
+                throw std::logic_error("parallel draft target has no vocabulary slice");
         } else if (w6_head_.base) {
             const std::array head{device_ops::w6::Projection{w6_head_, logits_.data(), true}};
             project_w6(rows, k, c_.hidden, head);
@@ -2929,7 +3013,11 @@ private:
             target_.head(rows, k, logits_.data());
         }
         serve::step_family(serve::StepFamily::drafter, stream_);
-        if (!ranked) top_k(k, fuse_tail);
+        if (!ranked) top_k(k, fuse_tail, slice.count);
+#if defined(__HIPCC__)
+        if (parallel_) parallel_->merge({rows, c_.hidden, k, plan_.top_k, vocab_out_, slice.first,
+                                         unary_.data(), cand_.data(), failure_.data(), stream_});
+#endif
         if (!c_.selector_rank) {
             // With one candidate the unary and edge rows have the same layout.
             if (!serve::resident_tail_overlap_enabled())
@@ -3095,11 +3183,28 @@ private:
             }
             prepare_capture_dense();
             const exec::GraphRouteScope route(exec::GraphRoute::draft_lanes);
-            return lane_graphs_.try_launch(stream_, key, input, key.blocks * c_.block, [&](const LaneGraphInputs* device) {
+            const auto refused = lane_graphs_.capture_refusal().count;
+            const bool launched = lane_graphs_.try_launch(stream_, key, input, key.blocks * c_.block,
+                                                          [&](const LaneGraphInputs* device) {
                 forward_lane_blocks(lanes, depth, device->rows);
             });
+            if (!launched)
+                report_capture_refusal("draft_lanes", lane_graphs_.capture_refusal(), refused, key.blocks * c_.block);
+            return launched;
         }
         return false;
+    }
+
+    // A declined recording is not retried for its key and the pass runs eager, so the refusal would be silent: the
+    // first one of a drafter names its cause on stderr, and STRIX_DFLASH_GRAPH_TRACE=1 names every one.
+    void report_capture_refusal(const char* route, const serve::ForwardGraphRefusal& refusal, unsigned before,
+                                unsigned rows) {
+        if (refusal.count == before) return;
+        if (std::exchange(capture_refusal_reported_, true) && !graph_trace_) return;
+        std::fprintf(stderr, "strix-dflash-graph/v1 route=%s effective=0 capture=refused cause=%s detail=\"%s\" "
+                             "stream=%s rows=%u refusals=%u\n",
+                     route, refusal.cause, refusal.detail.c_str(), refusal.null_stream ? "default" : "own", rows,
+                     refusal.count);
     }
 
     [[nodiscard]] bool staged_lane_graph_eligible(std::size_t lanes) const {
@@ -3532,9 +3637,13 @@ private:
     }
 
     void project_captured_context(const exec::DraftGraphInput* input, unsigned rows) {
-        device_ops::transform<true>(std::size_t{rows} * c_.tap_width(),
-            device_ops::WidenGraphTaps{input, wide_.data(), c_.tap_width(), failure_.data()},
-            stream_, "widen captured DFlash taps");
+        const device_ops::WidenGraphTaps widen{input, wide_.data(), c_.tap_width(), failure_.data()};
+        const auto elements = std::size_t{rows} * c_.tap_width();
+        if (const auto slots = tap_ring())
+            device_ops::transform<true>(elements, device_ops::WidenRingGraphTaps{widen, slots - 1U, elements},
+                                        stream_, "widen captured DFlash tap ring");
+        else
+            device_ops::transform<true>(elements, widen, stream_, "widen captured DFlash taps");
         project_context_chunk(0U, rows, input);
     }
 
@@ -3542,7 +3651,7 @@ private:
     // width-specific weight image also keys the actual context tail width.
     bool try_graph(unsigned token, unsigned anchor, unsigned proposals, bool fuse_tail) {
         if constexpr (requires(const Target& target) { target.graph_context_rows(); target.graph_identity(); }) {
-            if (!graph_enabled_ || proposals >= exec::kResidentDraftVerifyRows) return false;
+            if (!graph_enabled_ || (parallel_ && !parallel_->graphs()) || proposals >= exec::kResidentDraftVerifyRows) return false;
             bool exact_width = false;
             std::uint64_t row_weights = 0U;
 #if !defined(__HIPCC__)
@@ -3561,10 +3670,18 @@ private:
                 forward_block(0U, 0U, proposals, fuse_tail, input);
                 enqueue_greedy_path(proposals);
             };
-            const bool launched = solo_graphs(fuse_tail).try_launch(stream_, key, metadata, proposals, capture);
+            if (parallel_) {
+                parallel_->run(key.shape, shortlist_pass_, fuse_tail, metadata, capture);
+                publish_captured_context(metadata);
+                return true;
+            }
+            auto& graphs = solo_graphs(fuse_tail);
+            const auto refused = graphs.capture_refusal().count;
+            const bool launched = graphs.try_launch(stream_, key, metadata, proposals, capture);
             if (launched) {
                 publish_captured_context(metadata);
             } else {
+                report_capture_refusal("draft", graphs.capture_refusal(), refused, proposals);
                 if (metadata.clear_failure) device_ops::gpu::clear(failure_.data(), sizeof(unsigned), stream_);
                 refresh(validated_taps(anchor), {metadata.tap_begin, anchor});
                 forward_block(token, anchor, proposals, fuse_tail);
@@ -3808,10 +3925,16 @@ private:
         const auto K = plan_.top_k;
         const shortlist::Image image{state.head.table().geometry(), state.table, state.tail_rows.data(),
                                      state.tail_ids.data(), c_.hidden};
-        const shortlist::FusedTop top = shortlist::fused_top(image, rows, ShortlistState::segments,
+        auto top = shortlist::fused_top(image, rows, ShortlistState::segments,
                                                              state.part_values.data(), state.part_ids.data(),
                                                              failure_.data());
-        device_ops::check(shortlist::launch_fused_top(K, k, top, stream_), "DFlash shortlist head");
+        if (parallel_) {
+            const auto part = draft_slice(image.geometry.candidates(), parallel_->rank());
+            top.score.begin = part.first;
+            top.score.count = part.count;
+        }
+        device_ops::check(ordered_head_ ? shortlist::launch_ordered_top(K, k, top, logits_.data(), stream_)
+                                       : shortlist::launch_fused_top(K, k, top, stream_), "DFlash shortlist head");
         device_ops::transform<true>(k, top.merge(K, unary_.data(), cand_.data()), stream_,
                                     "DFlash shortlist top-k merge");
         return true;
@@ -3838,16 +3961,16 @@ private:
         if (step.h.rows != c_.block || anchor.token >= c_.vocab || k == 0U || k > max_drafts())
             throw std::invalid_argument("invalid resident DFlash block");
         const bool fuse_tail = fused_top_k_ && device_ops::TopMergeTail::admits(ChainDraftWidthScope::live_lanes(), k);
-        // A shortlist pass is eager: the captured graphs hold the full head only.
+        // A parallel graph distinguishes full and indexed projections.
+        // The ordinary solo cache holds the full head only.
         note_chain_frontier(anchor.position);
-        const bool shortlist_pass = shortlist_solo_pass(anchor.token);
-        if (shortlist_pass || !try_graph(anchor.token, anchor.position, k, fuse_tail)) {
+        struct ShortlistScope {
+            bool& flag;
+            ~ShortlistScope() { flag = false; }
+        } scope{shortlist_pass_};
+        shortlist_pass_ = shortlist_solo_pass(anchor.token);
+        if ((shortlist_pass_ && !parallel_) || !try_graph(anchor.token, anchor.position, k, fuse_tail)) {
             prepare_context(anchor.position);
-            struct ShortlistScope {
-                bool& flag;
-                ~ShortlistScope() { flag = false; }
-            } scope{shortlist_pass_};
-            shortlist_pass_ = shortlist_pass;
             forward_block(anchor.token, anchor.position, k, fuse_tail);
             enqueue_greedy_path(k);
         }
@@ -4009,6 +4132,7 @@ private:
     bool staged_graph_allocation_failed_ = false;
     bool capture_dense_prepared_ = false;
     const bool graph_trace_ = envcfg::flag("STRIX_DFLASH_GRAPH_TRACE", false, EnvFlagMatch::exact);
+    bool capture_refusal_reported_ = false;
     std::uint64_t proposal_digest_ = speculation_rng_detail::offset;
     std::uint64_t passes_ = 0U;
     std::uint64_t pinned_replies_ = 0U;
@@ -4025,6 +4149,8 @@ private:
     // bind_shortlist_head).
     bool split_half_ = false;
     bool ragged_head_ = false;
+    ParallelDrafter* parallel_ = nullptr;
+    bool ordered_head_ = false;
     bool shortlist_pass_ = false;  // the pass being enqueued runs the shortlist head (HIP)
 #if defined(__HIPCC__)
     struct ShortlistState {

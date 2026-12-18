@@ -8,7 +8,7 @@
 #include "strix/model_data/qwen3_8_flash_next.hpp"
 #include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/model_manifest.hpp"
-#include "moe_core/grouped_iu4a4_csr.hpp"
+#include "moe_core/grouped_iu4a4_stream.hpp"
 
 #include <algorithm>
 #include <cstdint>

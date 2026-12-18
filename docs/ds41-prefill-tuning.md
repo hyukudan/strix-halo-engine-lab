@@ -1,6 +1,23 @@
 # Experimental exact prefill schedules
 
-Both experiments are off unless their environment switch is exactly `1`.
+Rotated input staging and packing use the asynchronous gather stream by
+default for row-split pairs with full external expert coverage. Set
+`STRIX_DS41_PREFILL_OVERLAP_INPUT=0` to use the main stream or `1` to
+request overlap on eligible rotated layers with partial coverage. Grouped
+passes, tasks and diagnostic timing retain the main stream.
+
+With separate passes the shared expert can run during input exchange.
+On a staged joint pass with full coverage it runs after the peer half-sum
+send starts and before the receive wait. Both schedules keep the original
+shared input and the canonical summation order.
+
+`STRIX_DS41_PREFILL_SKIP_NORM_SUMS=1` omits the signed A8 group sums
+at prefill RMSNorm sites where consumers use only codes and scales.
+The output buffers remain allocated. The HIP layer fixture compares
+the retained values and the layer prefill bench times both forms.
+
+Set either switch to `0` to restore its original schedule. Both honor
+`STRIX_DS41_BASELINE=1`. Native identity and paired timing remain pending.
 
 `STRIX_DS41_PREFILL_SLABS=1` permits attention calls of up to 256 rows. The
 default call limit stays 64. A prefill without an explicit nondefault window
@@ -29,3 +46,17 @@ timings on the target device. Slab scratch is proportional to the selected rows
 times the context bound and attention lane count; increasing the slab is not a
 free increase in batching. Export/import and continuation gates must retain the
 same live attention state.
+
+### Resumable USB4 half sums
+
+Set `STRIX_DS41_PREFILL_OVERLAP_USB4=1` on both ranks before starting
+resumable row-split prefill. Default off. Each distributed task run votes
+the switch with its peer before the first unit; a mismatch fails the run. This experimental schedule applies
+to two-pass FP32 copy exchanges on USB4 outside baseline, grouped and
+streamed-expert runs. Staged and joint paths keep their existing schedules.
+Each common local expert unit posts at most one chunk before launching
+compute. Finish precedes the next scheduler boundary. A park drains both
+streams and retains the receive rows and cursor in the task. The sum unit
+transfers any tail and joins before the existing rank-ordered combine.
+Transport completion can still block. Native two-rank identity, cancellation,
+decode interleaving and timing checks remain pending.

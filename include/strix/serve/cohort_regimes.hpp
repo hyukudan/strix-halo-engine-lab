@@ -123,12 +123,18 @@ public:
     // The logical window may end inside its physical prefix owner. Budget
     // the owner here so irregular tails still fit in the same pass.
     [[nodiscard]] static constexpr unsigned draft_cap(CohortRegime regime, unsigned width,
-                                                       double acceptance) noexcept {
+                                                       double acceptance, bool explore_wide = false) noexcept {
         if (width == 0U || regime == CohortRegime::incumbent) return 0U;
-        if (regime == CohortRegime::wide) return acceptance >= min_wide_acceptance ? 1U : 0U;
+        if (regime == CohortRegime::wide && !(acceptance >= min_wide_acceptance)) return 0U;
         const auto room = std::bit_floor(row_budget(regime) / width);
-        const auto limit = regime == CohortRegime::speculative ? 7U : 2U;
+        // Existing measured rows qualify only the one-draft wide schedule.
+        const auto limit = regime == CohortRegime::wide ? (explore_wide ? 3U : 1U)
+                         : regime == CohortRegime::speculative ? 7U : 2U;
         return room > 1U ? std::min(room - 1U, limit) : 0U;
+    }
+
+    [[nodiscard]] constexpr unsigned admitted_cap(CohortRegime regime, unsigned width) const noexcept {
+        return draft_cap(regime, width, 1.0, explore_wide_);
     }
 
     [[nodiscard]] static CohortRegimes resolve(std::string_view mode, std::string_view measured,
@@ -137,6 +143,7 @@ public:
         if (mode == "off") return result;
         if (mode == "on") {
             result.forced_ = true;
+            result.explore_wide_ = tier == profile::Name::fast || tier == profile::Name::turbo;
             return result;
         }
         if (!mode.empty() && mode != "auto")
@@ -215,6 +222,7 @@ private:
         return result;
     }
 
+    bool explore_wide_ = false;
     bool forced_ = false;
     bool measured_ = false;
     std::array<Cost, max_wide + 1U> costs_{};
@@ -228,7 +236,11 @@ public:
         switch (regime) {
         case CohortRegime::speculative: return small_[width].depth(cap, width <= 4U ? 3U : 1U);
         case CohortRegime::batched: return medium_[width].depth(cap);
-        case CohortRegime::wide: return cap == 0U ? 0U : wide_[width].depth(acceptance);
+        case CohortRegime::wide:
+            if (cap == 0U || wide_[width].depth(acceptance) == 0U) return 0U;
+            // Recovery probes only test the first proposal.
+            return acceptance >= CohortRegimes::min_wide_acceptance
+                ? wide_prices_[width].depth(std::min(cap, 3U), 1U) : 1U;
         case CohortRegime::incumbent: return cap;
         }
         return cap;
@@ -236,12 +248,14 @@ public:
 
     void observe(CohortRegime regime, std::size_t width, unsigned depth, double ms_per_token) noexcept {
         if (regime == CohortRegime::speculative) small_[width].observe(depth, ms_per_token);
+        if (regime == CohortRegime::wide) wide_prices_[width].observe(depth, ms_per_token);
         if (regime == CohortRegime::batched) medium_[width].observe(depth, ms_per_token);
     }
 
 private:
     std::array<SmallCohortProposalPrice, CohortRegimes::max_speculative + 1U> small_{};
     std::array<BatchedProposalPrice, CohortRegimes::max_batched + 1U> medium_{};
+    std::array<SmallCohortProposalPrice, CohortRegimes::max_wide + 1U> wide_prices_{};
     std::array<WideCohortAcceptance, CohortRegimes::max_wide + 1U> wide_{};
 };
 

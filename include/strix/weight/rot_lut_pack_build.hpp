@@ -22,16 +22,31 @@
 // the hash of the statistics file digest, the input name, the cone (pooled input and tau) when there is one, and every
 // recipe value that reaches the bytes. Its tag names the coder generation: @2 is the coder with the start-scale
 // search, the nearest-level guard, the joint tier refit, the weighted table fit and the bounded iso-var correction.
+//
+// Pair entries (rot-lut325, width word kPairBits; rot-lut275, kPair275Bits; the PairFormat traits below).
+// code_plain_pair_matrix<P>(w, rows, columns) is the plain fixed-table coder (code_pair_matrix: the rot-lut325 one).
+// The overload that takes a factor is the calibrated one (strix/weight/host_rot_lut_pair_calib.hpp): the same bytes
+// layout and decoder, the codes chosen against the output error under the input's moments, with the recipe's
+// feedback, refit and cd_sweeps. Its factor is make_pair_factor (the H64 basis of the pair formats, not the H256 one
+// of make_factor); cone_moments is the same statement for both. calibration_identity covers a pair entry through
+// recipe.bits and the pair coder's generation word. The overload that takes a cuda_pack::PairCalibDevice codes on that
+// device (strix/weight/rot_lut_pack_cuda.hpp) with the same bytes, the same CodedMatrix numbers and the same
+// exceptions; so do the plain CUDA and HIP coders, whose error sums pair_coded_matrix_of_sums (pair_coded_matrix_of_result)
+// takes instead of decoding the image again.
 // Home: shared (host packing).
 #include "core/iu4r.hpp"
 #include "core/sha256.hpp"
+#include "strix/core/rot_lut_pair_fit.hpp"
 #include "strix/weight/host_rot_lut_calib.hpp"
+#include "strix/weight/host_rot_lut_pair_calib.hpp"
 #include "strix/weight/rot_lut_pack.hpp"
+#include "strix/weight/rot_lut_pack_cuda.hpp"
 
 #include <bit>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -47,6 +62,8 @@ struct Recipe {
     double damp = calib::kDefaultDamp;   // relative damping of the moments
     std::optional<double> iso_var{};     // output-variance correction of the row scales (the vocabulary head)
     unsigned threads = 1U;               // never changes the bytes
+    bool act_order = true;               // pair formats: sort 64-col blocks by descending tr(H'_gg) before LDLQ
+    bool cuda_fast = false;              // pair formats: --cuda-fast (GPU FP64 factor + FP32 FFMA coder)
 };
 
 struct CodedMatrix {
@@ -57,6 +74,8 @@ struct CodedMatrix {
     bool calibrated = false;             // moments were given
     double relative_weight_error = 0.0;  // sum |q - w|^2 / sum |w|^2 over the matrix (rotated basis)
     double relative_output_error = std::numeric_limits<double>::quiet_NaN();  // the same under the moments
+    // A calibrated pair entry: the relative output error of the plain coder under the same moments (the control).
+    double plain_output_error = std::numeric_limits<double>::quiet_NaN();
     double factor_identity_error = std::numeric_limits<double>::quiet_NaN();
     double iso_var_mean_factor = 1.0;
     [[nodiscard]] double bits_per_weight() const noexcept {
@@ -124,8 +143,23 @@ inline calib::Factor make_factor(std::vector<double> moments, std::size_t column
 // (empty: an expert that received none takes the pool) shrunk towards the pooled moments of the bank's input with
 // strength tau, unit mean diagonal plus damp. Both full, lower triangle filled, source basis.
 inline std::vector<double> cone_moments(const std::vector<double>& own, std::uint64_t own_rows, const std::vector<double>& pooled,
-                                        std::size_t columns, double tau, double damp) {
-    return calib::shrink_cone_moments(own, own_rows, pooled, columns, tau, damp);
+                                        std::size_t columns, double tau, double damp,
+                                        calib::ConeTarget target = calib::ConeTarget::pooled) {
+    return calib::shrink_cone_moments(own, own_rows, pooled, columns, tau, damp, target);
+}
+
+// The same shrinkage with an explicit Kish effective sample size `effective_rows` = (sum g^2)^2 / (sum g^4).
+inline std::vector<double> cone_moments_effective(const std::vector<double>& own, double effective_rows,
+                                                  const std::vector<double>& pooled, std::size_t columns, double tau, double damp,
+                                                  calib::ConeTarget target = calib::ConeTarget::pooled) {
+    return calib::shrink_cone_moments_effective(own, effective_rows, pooled, columns, tau, damp, target);
+}
+
+// The same shrinkage directly from packed float32 lower-triangle moments (MomentLayout::packed_lower) with Kish n_eff.
+inline std::vector<double> cone_moments_packed(std::span<const float> own_packed, double effective_rows,
+                                               std::span<const float> pooled_packed, std::size_t columns, double tau, double damp,
+                                               calib::ConeTarget target = calib::ConeTarget::pooled) {
+    return calib::shrink_cone_moments_packed(own_packed, effective_rows, pooled_packed, columns, tau, damp, target);
 }
 
 // w: rows x columns in the source basis; rotated in place. factor: null for the plain squared error, or make_factor of
@@ -156,10 +190,12 @@ inline CodedMatrix code_matrix(std::vector<float>& w, std::size_t rows, std::siz
     return code_matrix(w, rows, columns, &factor, recipe);
 }
 
-// The cone of a routed expert's entry: the pooled input its own moments were shrunk towards, and the strength.
+// The cone of a routed expert's entry: the pooled input its own moments were shrunk towards (or empty/self-diag for
+// own-diagonal shrinkage on down_proj/w2), the strength and the target.
 struct Cone {
     std::string_view pooled_input;
     double tau = 0.0;
+    calib::ConeTarget target = calib::ConeTarget::pooled;
 };
 
 // Calibration digest of an entry coded with statistics: `statistics` is the SHA-256 of the statistics file, `input` the
@@ -191,13 +227,286 @@ inline Digest256 calibration_identity(const Digest256& statistics, std::string_v
     number(calib::kTableSampleRows);
     number(std::bit_cast<std::uint64_t>(calib::kIsoVarMin));
     number(std::bit_cast<std::uint64_t>(calib::kIsoVarMax));
+    if (pair_width(recipe.bits)) {
+        // A pair entry: the generation of the calibrated pair coder (block-64 act_order, weighted multi-scale feedback seed,
+        // exact group descent, sweeps).
+        constexpr std::string_view pair_tag = "strix-rot-lut-pair-calibration@2";
+        hash.update(pair_tag.data(), pair_tag.size());
+        number(recipe.act_order ? 1U : 0U);
+        if (recipe.cuda_fast) {
+            constexpr std::string_view fast_tag = "cuda-fast-f32@1";
+            hash.update(fast_tag.data(), fast_tag.size());
+        }
+    }
     number(cone ? 1U : 0U);
     if (cone) {
         number(cone->pooled_input.size());
         hash.update(cone->pooled_input.data(), cone->pooled_input.size());
         number(std::bit_cast<std::uint64_t>(cone->tau));
+        if (cone->target != calib::ConeTarget::pooled) number(static_cast<std::uint64_t>(cone->target));
     }
     return {hash.finish()};
+}
+
+// The pair formats as the coding hooks below and the calibrated coder (pair_calib::code_rows) read them.
+struct PairFormat325 {
+    using Shape = core::rot_lut325::Shape;
+    using Group = core::rot_lut325::Group;
+    static constexpr unsigned kBits = kPairBits, kPairCodes = core::rot_lut325::kPairCodes;
+    static constexpr double kSeedRms = core::rot_lut325::PairCodebook::kSeedRms;
+    static constexpr cuda_pack::PairDeviceFormat kDevice = cuda_pack::PairDeviceFormat::rot_lut325;
+    static constexpr std::string_view kName = "rot-lut325";
+    static constexpr int level_x(unsigned code) { return core::rot_lut325::level_x(code); }
+    static constexpr int level_y(unsigned code) { return core::rot_lut325::level_y(code); }
+    static Group quantize_rotated(std::span<const float, core::rot_lut_pair::kGroup> x) { return core::rot_lut325::quantize_rotated(x); }
+    static Group encode(const core::rot_lut_pair::Pairs& pairs) { return core::rot_lut325::encode(pairs); }
+    static core::rot_lut_pair::Pairs decode(const Group& group) { return core::rot_lut325::decode(group); }
+    static std::vector<std::uint8_t> image(Shape shape, std::span<const Group> groups) {
+        const auto tiles = core::rot_lut325::pack_groups(shape, groups);
+        const auto bytes = core::rot_lut325::bytes(tiles);
+        return {bytes.begin(), bytes.end()};
+    }
+    // The plain fixed-table image of a matrix in the source basis.
+    static std::vector<std::uint8_t> plain(Shape shape, std::span<const float> w) {
+        const auto tiles = core::rot_lut325::pack(shape, w);
+        const auto bytes = core::rot_lut325::bytes(tiles);
+        return {bytes.begin(), bytes.end()};
+    }
+    static void unpack(std::span<const std::uint8_t> payload, std::span<float> out) { core::rot_lut325::View::open(payload).unpack(out); }
+};
+struct PairFormat275 {
+    using Shape = core::rot_lut275::Shape;
+    using Group = core::rot_lut275::Group;
+    static constexpr unsigned kBits = kPair275Bits, kPairCodes = core::rot_lut275::kPairCodes;
+    static constexpr double kSeedRms = core::rot_lut275::PairCodebook::kSeedRms;
+    static constexpr cuda_pack::PairDeviceFormat kDevice = cuda_pack::PairDeviceFormat::rot_lut275;
+    static constexpr std::string_view kName = "rot-lut275";
+    static constexpr int level_x(unsigned code) { return core::rot_lut275::level_x(code); }
+    static constexpr int level_y(unsigned code) { return core::rot_lut275::level_y(code); }
+    static Group quantize_rotated(std::span<const float, core::rot_lut_pair::kGroup> x) { return core::rot_lut275::quantize_rotated(x); }
+    static Group encode(const core::rot_lut_pair::Pairs& pairs) { return core::rot_lut275::encode(pairs); }
+    static core::rot_lut_pair::Pairs decode(const Group& group) { return core::rot_lut275::decode(group); }
+    static std::vector<std::uint8_t> image(Shape shape, std::span<const Group> groups) {
+        const auto tiles = core::rot_lut275::pack_groups(shape, groups);
+        const auto bytes = core::rot_lut275::bytes(tiles);
+        return {bytes.begin(), bytes.end()};
+    }
+    // The plain fixed-table image of a matrix in the source basis.
+    static std::vector<std::uint8_t> plain(Shape shape, std::span<const float> w) {
+        const auto tiles = core::rot_lut275::pack(shape, w);
+        const auto bytes = core::rot_lut275::bytes(tiles);
+        return {bytes.begin(), bytes.end()};
+    }
+    static void unpack(std::span<const std::uint8_t> payload, std::span<float> out) { core::rot_lut275::View::open(payload).unpack(out); }
+};
+struct PairFormat225 {
+    using Shape = core::rot_lut225::Shape;
+    using Group = core::rot_lut225::Group;
+    static constexpr unsigned kBits = kPair225Bits, kPairCodes = core::rot_lut225::kPairCodes;
+    static constexpr double kSeedRms = core::rot_lut225::PairCodebook::kSeedRms;
+    static constexpr cuda_pack::PairDeviceFormat kDevice = cuda_pack::PairDeviceFormat::rot_lut225;
+    static constexpr std::string_view kName = "rot-lut225";
+    static constexpr int level_x(unsigned code) { return core::rot_lut225::level_x(code); }
+    static constexpr int level_y(unsigned code) { return core::rot_lut225::level_y(code); }
+    static Group quantize_rotated(std::span<const float, core::rot_lut_pair::kGroup> x) { return core::rot_lut225::quantize_rotated(x); }
+    static Group encode(const core::rot_lut_pair::Pairs& pairs) { return core::rot_lut225::encode(pairs); }
+    static core::rot_lut_pair::Pairs decode(const Group& group) { return core::rot_lut225::decode(group); }
+    static std::vector<std::uint8_t> image(Shape shape, std::span<const Group> groups) {
+        const auto tiles = core::rot_lut225::pack_groups(shape, groups);
+        const auto bytes = core::rot_lut225::bytes(tiles);
+        return {bytes.begin(), bytes.end()};
+    }
+    static std::vector<std::uint8_t> plain(Shape shape, std::span<const float> w) {
+        const auto tiles = core::rot_lut225::pack(shape, w);
+        const auto bytes = core::rot_lut225::bytes(tiles);
+        return {bytes.begin(), bytes.end()};
+    }
+    static void unpack(std::span<const std::uint8_t> payload, std::span<float> out) { core::rot_lut225::View::open(payload).unpack(out); }
+};
+
+// The CodedMatrix of a finished pair image of w (the format's pack bytes from any coder, e.g. the optional CUDA / HIP
+// coders of strix/weight/rot_lut_pack_cuda.hpp, rot_lut_pack_hip.hpp). relative_weight_error is measured on the
+// decoded weights in the source basis: per group in FP64 (rot_lut_pair::fit::group_error), the groups of a row added
+// in order, then the rows in order, so a device coder that returns those sums reports the same bits without a host
+// decode.
+inline CodedMatrix pair_coded_matrix_of_sums(unsigned bits, std::size_t rows, std::size_t columns,
+                                             std::vector<std::uint8_t> payload, double error, double energy) {
+    CodedMatrix out;
+    out.bits = bits;
+    out.rows = rows;
+    out.columns = columns;
+    out.entry.payload = std::move(payload);
+    out.relative_weight_error = energy > 0.0 ? error / energy : 0.0;
+    return out;
+}
+template <class P>
+inline CodedMatrix pair_coded_matrix_of(std::span<const float> w, std::size_t rows, std::size_t columns,
+                                        std::vector<std::uint8_t> payload) {
+    namespace fit = core::rot_lut_pair::fit;
+    std::vector<float> decoded(w.size());
+    P::unpack(payload, decoded);
+    double error = 0.0, energy = 0.0;
+    for (std::size_t row = 0; row < rows; ++row) {
+        double row_error = 0.0, row_energy = 0.0;
+        for (std::size_t i = row * columns; i < (row + 1U) * columns; i += core::rot_lut_pair::kGroup) {
+            const auto group = fit::group_error(w.data() + i, decoded.data() + i);
+            row_error += group.error;
+            row_energy += group.energy;
+        }
+        error += row_error;
+        energy += row_energy;
+    }
+    return pair_coded_matrix_of_sums(P::kBits, rows, columns, std::move(payload), error, energy);
+}
+inline CodedMatrix pair_coded_matrix(std::span<const float> w, std::size_t rows, std::size_t columns,
+                                     std::vector<std::uint8_t> payload) {
+    return pair_coded_matrix_of<PairFormat325>(w, rows, columns, std::move(payload));
+}
+// The entry of a device coder's result (strix/weight/rot_lut_pack_device.hpp) of width `bits`: its own error sums when
+// it returned them, otherwise the image measured here.
+inline CodedMatrix pair_coded_matrix_of_result(unsigned bits, std::span<const float> w, std::size_t rows, std::size_t columns,
+                                               device_pack::PairCoderResult&& coded) {
+    if (coded.has_error_sums)
+        return pair_coded_matrix_of_sums(bits, rows, columns, std::move(coded.payload), coded.weight_error, coded.weight_energy);
+    return bits == kPair225Bits ? pair_coded_matrix_of<PairFormat225>(w, rows, columns, std::move(coded.payload))
+         : bits == kPair275Bits ? pair_coded_matrix_of<PairFormat275>(w, rows, columns, std::move(coded.payload))
+                                : pair_coded_matrix_of<PairFormat325>(w, rows, columns, std::move(coded.payload));
+}
+
+// A plain pair entry of a [rows, columns] matrix: the fixed-table H64 pair coder of the format, one matrix per entry.
+// The coder is a pure function of the matrix (no statistics, no options, one thread), so many matrices code side by
+// side and the bytes never depend on the job count.
+template <class P>
+inline CodedMatrix code_plain_pair_matrix(std::span<const float> w, std::size_t rows, std::size_t columns) {
+    if (rows == 0U || rows > UINT32_MAX || columns > UINT32_MAX || w.size() != rows * columns)
+        throw std::invalid_argument(std::string(P::kName) + " pack: bad matrix size");
+    const typename P::Shape shape{static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(columns), 1U};
+    if (shape.bytes() == 0U)
+        throw std::invalid_argument(std::string(P::kName) + " pack: a matrix needs complete 64-column groups and tiles (K % 64 == 0, "
+                                    "rows a multiple of the rows one tile spans)");
+    return pair_coded_matrix_of<P>(w, rows, columns, P::plain(shape, w));
+}
+// The rot-lut325 entry (rot_lut_pack.hpp, width word kPairBits).
+inline CodedMatrix code_pair_matrix(std::span<const float> w, std::size_t rows, std::size_t columns) {
+    return code_plain_pair_matrix<PairFormat325>(w, rows, columns);
+}
+
+// The verified inverse factor of an input's moments for a pair entry: the moments (columns x columns, lower triangle
+// filled, source basis) in the H64 basis of the pair formats. damp as make_factor; act_order sorts 64-col blocks by
+// descending tr(H'_gg) before Reverse-Cholesky.
+inline calib::Factor make_pair_factor(std::vector<double> moments, std::size_t columns, double damp, unsigned threads = 1U,
+                                      bool act_order = true) {
+    return pair_calib::make_factor(std::move(moments), columns, damp, threads, act_order);
+}
+
+// A calibrated pair entry of a [rows, columns] matrix in the source basis, coded against `factor` (make_pair_factor).
+// The output error never exceeds the plain coder's under the same moments (CodedMatrix::plain_output_error is that
+// control). recipe.options.feedback, refit and cd_sweeps apply; recipe.threads never changes the bytes.
+namespace detail {
+template <class P>
+typename P::Shape calibrated_pair_shape(std::span<const float> w, std::size_t rows, std::size_t columns, const calib::Factor& factor) {
+    if (rows == 0U || rows > UINT32_MAX || columns > UINT32_MAX || w.size() != rows * columns)
+        throw std::invalid_argument(std::string(P::kName) + " pack: bad matrix size");
+    const typename P::Shape shape{static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(columns), 1U};
+    if (shape.bytes() == 0U)
+        throw std::invalid_argument(std::string(P::kName) + " pack: a matrix needs complete 64-column groups and tiles");
+    if (factor.k != columns) throw std::invalid_argument(std::string(P::kName) + " pack: factor width");
+    return shape;
+}
+}  // namespace detail
+
+template <class P>
+inline CodedMatrix code_pair_matrix(std::span<const float> w, std::size_t rows, std::size_t columns, const calib::Factor& factor,
+                                    const Recipe& recipe) {
+    namespace pair = core::rot_lut_pair;
+    const auto shape = detail::calibrated_pair_shape<P>(w, rows, columns, factor);
+    std::vector<float> rotated(w.begin(), w.end());
+    for (const float v : rotated)
+        if (!std::isfinite(v)) throw std::invalid_argument(std::string(P::kName) + " pack: non-finite source weight");
+    for (std::size_t i = 0; i < rotated.size(); i += pair::kGroup)
+        pair::rotate(std::span<float, pair::kGroup>(rotated.data() + i, pair::kGroup));
+    pair_calib::MatrixResult result;
+    const auto groups = pair_calib::code_rows<P>(rotated.data(), rows, factor, recipe.options, recipe.threads, &result);
+    CodedMatrix out;
+    out.bits = P::kBits;
+    out.rows = rows;
+    out.columns = columns;
+    out.calibrated = true;
+    out.entry.payload = P::image(shape, groups);
+    out.relative_weight_error = result.weight_energy > 0.0 ? result.weight_error / result.weight_energy : 0.0;
+    out.relative_output_error = result.output_energy > 0.0 ? result.output_error / result.output_energy : 0.0;
+    out.plain_output_error = result.output_energy > 0.0 ? result.plain_output_error / result.output_energy : 0.0;
+    out.factor_identity_error = factor.identity_error;
+    return out;
+}
+
+// The same entry coded on a CUDA device (cuda_pack::PairCalibDevice, which keeps `factor` resident for the next matrix
+// that passes it): the bytes and every number of the CodedMatrix above. recipe.threads only computes the factor's
+// block metrics on the host when the factor changes.
+template <class P>
+inline CodedMatrix code_pair_matrix(cuda_pack::PairCalibDevice& device, std::span<const float> w, std::size_t rows, std::size_t columns,
+                                    const std::shared_ptr<const calib::Factor>& factor, const Recipe& recipe) {
+    namespace pair = core::rot_lut_pair;
+    if (!factor) throw std::invalid_argument(std::string(P::kName) + " pack: no factor");
+    const auto shape = detail::calibrated_pair_shape<P>(w, rows, columns, *factor);
+    for (const float v : w)  // the host overload's first refusal, before any device work
+        if (!std::isfinite(v)) throw std::invalid_argument(std::string(P::kName) + " pack: non-finite source weight");
+    cuda_pack::PairCalibRows coded;
+    device.code_rows(P::kDevice, w, rows, factor, recipe.options.feedback, recipe.options.refit, recipe.options.cd_sweeps, coded,
+                     recipe.threads);
+    std::vector<typename P::Group> groups(coded.scales.size());
+    for (std::size_t g = 0; g < groups.size(); ++g) {
+        pair::Pairs pairs;
+        for (unsigned p = 0; p < pair::kPairs; ++p) pairs.code[p] = coded.codes[g * pair::kPairs + p];
+        pairs.scale = coded.scales[g];
+        groups[g] = P::encode(pairs);
+    }
+    CodedMatrix out;
+    out.bits = P::kBits;
+    out.rows = rows;
+    out.columns = columns;
+    out.calibrated = true;
+    out.entry.payload = P::image(shape, groups);
+    out.relative_weight_error = coded.weight_energy > 0.0 ? coded.weight_error / coded.weight_energy : 0.0;
+    out.relative_output_error = coded.output_energy > 0.0 ? coded.output_error / coded.output_energy : 0.0;
+    out.plain_output_error = coded.output_energy > 0.0 ? coded.plain_output_error / coded.output_energy : 0.0;
+    out.factor_identity_error = factor->identity_error;
+    return out;
+}
+
+// Fast CUDA calibrated coder (--cuda-fast): codes against a factor built and resident on the GPU via
+// PairCalibDevice::bind_moments_gpu().
+template <class P>
+inline CodedMatrix code_pair_matrix_resident(cuda_pack::PairCalibDevice& device, std::span<const float> w, std::size_t rows,
+                                             std::size_t columns, double factor_identity_error, const Recipe& recipe) {
+    namespace pair = core::rot_lut_pair;
+    if (rows == 0U || rows > UINT32_MAX || columns > UINT32_MAX || w.size() != rows * columns)
+        throw std::invalid_argument(std::string(P::kName) + " pack: bad matrix size");
+    const typename P::Shape shape{static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(columns), 1U};
+    if (shape.bytes() == 0U)
+        throw std::invalid_argument(std::string(P::kName) + " pack: a matrix needs complete 64-column groups and tiles");
+    for (const float v : w)
+        if (!std::isfinite(v)) throw std::invalid_argument(std::string(P::kName) + " pack: non-finite source weight");
+    cuda_pack::PairCalibRows coded;
+    device.code_rows_resident(P::kDevice, w, rows, columns, recipe.options.feedback, recipe.options.refit, recipe.options.cd_sweeps, coded);
+    std::vector<typename P::Group> groups(coded.scales.size());
+    for (std::size_t g = 0; g < groups.size(); ++g) {
+        pair::Pairs pairs;
+        for (unsigned p = 0; p < pair::kPairs; ++p) pairs.code[p] = coded.codes[g * pair::kPairs + p];
+        pairs.scale = coded.scales[g];
+        groups[g] = P::encode(pairs);
+    }
+    CodedMatrix out;
+    out.bits = P::kBits;
+    out.rows = rows;
+    out.columns = columns;
+    out.calibrated = true;
+    out.entry.payload = P::image(shape, groups);
+    out.relative_weight_error = coded.weight_energy > 0.0 ? coded.weight_error / coded.weight_energy : 0.0;
+    out.relative_output_error = coded.output_energy > 0.0 ? coded.output_error / coded.output_energy : 0.0;
+    out.plain_output_error = coded.output_energy > 0.0 ? coded.plain_output_error / coded.output_energy : 0.0;
+    out.factor_identity_error = factor_identity_error;
+    return out;
 }
 
 // Appends a coded matrix to a streaming checked pack. `source`: the PackMatrixSource digest of the matrix the rows

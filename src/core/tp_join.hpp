@@ -79,4 +79,74 @@ __global__ void tp_pick_join_kernel(const float* picks, unsigned ranks, unsigned
     out[r] = bi;
 }
 
+// Finite-checked split argmax over this rank's vocab share: writes 8 B (best_val, best_idx) to pick[0..1].
+// Any non-finite logit (NaN or Inf) in [0, count) stores (NAN, -1) so tp_pick_join_finite_kernel reports status != 0.
+__global__ __launch_bounds__(1024) void tp_pick_finite_kernel(
+    const float* __restrict__ logits, unsigned count, int index0, float* __restrict__ pick) {
+    __shared__ float bv[1024];
+    __shared__ int bi[1024];
+    __shared__ unsigned bad[1024];
+    float best = -INFINITY;
+    int bidx = 0x7fffffff;
+    unsigned nonfinite = 0U;
+    for (unsigned i = threadIdx.x; i < count; i += 1024U) {
+        const float v = logits[i];
+        if (!isfinite(v)) {
+            nonfinite = 1U;
+        } else if (v > best || (v == best && int(i) + index0 < bidx)) {
+            best = v;
+            bidx = int(i) + index0;
+        }
+    }
+    bv[threadIdx.x] = best;
+    bi[threadIdx.x] = bidx;
+    bad[threadIdx.x] = nonfinite;
+    __syncthreads();
+    for (unsigned s = 512U; s > 0U; s >>= 1U) {
+        if (threadIdx.x < s) {
+            bad[threadIdx.x] |= bad[threadIdx.x + s];
+            const float v = bv[threadIdx.x + s];
+            const int i = bi[threadIdx.x + s];
+            if (v > bv[threadIdx.x] || (v == bv[threadIdx.x] && i < bi[threadIdx.x])) {
+                bv[threadIdx.x] = v;
+                bi[threadIdx.x] = i;
+            }
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0U) {
+        pick[0] = bad[0] ? NAN : bv[0];
+        pick[1] = __int_as_float(bad[0] ? -1 : bi[0]);
+    }
+}
+
+// Fold `ranks` 8 B finite-checked picks (stride = 2 floats per rank) into {token, status} (HipGreedyRowsReply layout).
+__global__ __launch_bounds__(32) void tp_pick_join_finite_kernel(
+    const float* __restrict__ picks, unsigned ranks, unsigned* __restrict__ out_token, unsigned* __restrict__ out_status) {
+    if (threadIdx.x != 0U) return;
+    float bv = -INFINITY;
+    int bi = 0x7fffffff;
+    unsigned status = 0U;
+    for (unsigned q = 0U; q < ranks; ++q) {
+        const float v = picks[2U * q];
+        const int i = __float_as_int(picks[2U * q + 1U]);
+        if (!isfinite(v) || i < 0) {
+            status |= 1U;
+        } else if (v > bv || (v == bv && i < bi)) {
+            bv = v;
+            bi = i;
+        }
+    }
+    if (status != 0U) {
+        *out_token = 0U;
+        *out_status = status;
+    } else if (bi == 0x7fffffff) {
+        *out_token = 0U;
+        *out_status = 2U;
+    } else {
+        *out_token = static_cast<unsigned>(bi);
+        *out_status = 0U;
+    }
+}
+
 }  // namespace strix::core::tp_join

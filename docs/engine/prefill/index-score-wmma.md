@@ -58,6 +58,31 @@ The existing selector and its descending-score/ascending-block tie rule are
 unchanged. Changed FP32 score reductions can change the selected set, including
 ties at the cutoff. Group maxima are produced from the candidate scores.
 
+## Panel grid and the pool image
+
+One CTA stages its 16-row query panel once and scores `strips` consecutive 64-key
+strips (`QsaPanelScoreTile`, `include/strix/qsa_prefill_stage_plan.hpp`). The strip
+count is a byte budget of the key chunk that every CTA of one grid row reads. The
+packed BF16 pool keeps the plan `clamp(strips / 64, 1, 4)`. The FP32 pool container
+holds the same keys in twice the bytes, so it takes half the packed strips, never
+below one: its key chunk never exceeds the packed chunk of the same length.
+
+| scored blocks | packed BF16 pool | FP32 pool |
+|---|---|---|
+| up to 8,128 (P=0 of a 32K prompt: 4,096) | 1 strip, 16 KiB chunk | 1 strip, 32 KiB chunk |
+| 8,129 to 16,320 (P=16384: 8,192) | 2 strips, 32 KiB chunk | 1 strip, 32 KiB chunk |
+| 65,536 (256K) | 4 strips, 64 KiB chunk | 2 strips, 64 KiB chunk |
+
+Before this rule both pool images used the packed plan, so the FP32 pool at
+P=16384 read a 64 KiB key chunk per grid row, twice that of every other measured
+arm (P=0 either image, P=16384 packed). That is the one plan-level difference of
+the arm recorded as the P16384 unpacked regression; the attribution is a host
+analysis and is not device-confirmed. The plan changes only the grid: tiles, the
+K16 order, the head order, scores and maxima keep their bits for either pool
+image, and the packed grid is unchanged. The host fixture pins both plans; the
+device timing of the repaired arm (`score-sparse-index-blocks/device --time`,
+without `--packed`) is pending.
+
 ## Score forms and the mixed threshold band
 
 The scorer's forms are traits (`include/strix/qsa_index_score_form.hpp`); every
@@ -66,7 +91,7 @@ default keeps the `idxscore16` single-panel kernel, byte-identical machine code.
 | Control | Form | Class | Identity |
 |---|---|---|---|
 | `STRIX_QSA_INDEX_PAIRED=1` (default 0) | paired schedule: one CTA owns two 16-row panels of a 32/64-row group and reuses one 64-key strip's B fragments for both (half the pooled-key reads); the chained form also reads head h + 1's A fragments while head h issues | EXACT schedule; off under the baseline, `STRIX_QPF2K_DEFAULTS=0` and GSQ checkpoints; 16-row groups keep one panel per CTA (the startup line prints panels per CTA by group height) | unchanged (same bits as single for either accumulate form) |
-| `STRIX_PREFILL_INDEX_SCORE_WMMA=3` (`4` = with tall) | chained accumulate: each head's running sum is the C operand of the next K16 WMMA | FAST/TURBO candidate (`--profile fast|turbo`) | `idxscore16c-v1` / `idxscore16c-tall-v1` |
+| `STRIX_PREFILL_INDEX_SCORE_WMMA=3` (`4` = with tall) | chained accumulate: each head's running sum is the C operand of the next K16 WMMA | FAST/TURBO candidate (`--profile fast` or `--profile turbo`) | `idxscore16c-v1` / `idxscore16c-tall-v1` |
 | `STRIX_PREFILL_QSA_THRESHOLD=2` | mixed band: a batch whose rows span the 16K-64K threshold band runs the threshold scorer on admitted rows only; short rows report an empty state and are scored by the dense fallback pass | EXACT selection (same IDs as dense + `select_batch`) | `qsa-threshold-mixed-v1` |
 
 The paired schedule keeps per-element products, the K16 order, the per-head

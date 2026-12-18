@@ -127,7 +127,7 @@ inline hipError_t enqueue_bf16_rows_untraced(const float* input, unsigned input_
                                                           EnvFlagMatch::exact);
             namespace arch = ::strix::hip::arch;
             const auto& device = arch::detail::current_device_caps();
-            const auto units = arch::compute_units_from(device.arch, device.compute_units);
+            const auto units = device.processors.compute_units;
             return round_bf16
                 ? dense_linear::enqueue_bf16_verify_rows_group<true>(
                     views, outputs, group.count, input, rows, units, stream, finer_buckets)

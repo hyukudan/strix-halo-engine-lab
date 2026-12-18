@@ -30,11 +30,32 @@ inline constexpr FormatId kSP4TWeightStorage{"strix.sp4t", 1};
 // level table travels in the entry header.
 inline constexpr FormatId kRotLut4G32WeightStorage{"strix.rot_lut4_g32", 1};
 inline constexpr FormatId kRotLut6G32WeightStorage{"strix.rot_lut6_g32", 1};
+// Self-describing H64 pair tiles. Distinct from the G32 row-scale pack ABI.
+inline constexpr FormatId kRotLut325WeightStorage{"strix.rot_lut325_h64", 1};
 [[nodiscard]] inline unsigned rot_lut_bits(FormatId id) noexcept {
     if (id.revision != 1U) return 0U;
     return id.name == kRotLut4G32WeightStorage.name ? 4U : id.name == kRotLut6G32WeightStorage.name ? 6U : 0U;
 }
 [[nodiscard]] inline bool is_rot_lut_storage(FormatId id) noexcept { return rot_lut_bits(id) != 0U; }
+// A pack entry of the H64 pair tiles is one [rows, columns] matrix (one expert of a routed bank): the tiles alone, no
+// tensor header and no row scales. Pack-only like the G32 storages, and admitted through the same loader.
+[[nodiscard]] inline bool is_rot_lut325_storage(FormatId id) noexcept {
+    return id.revision == 1U && id.name == kRotLut325WeightStorage.name;
+}
+// The 2.75-bit member of the H64 pair tiles (strix/core/rot_lut275.hpp): the same entry form, pack-only.
+inline constexpr FormatId kRotLut275WeightStorage{"strix.rot_lut275_h64", 1};
+[[nodiscard]] inline bool is_rot_lut275_storage(FormatId id) noexcept {
+    return id.revision == 1U && id.name == kRotLut275WeightStorage.name;
+}
+// The 2.25-bit member of the H64 pair tiles (strix/core/rot_lut225.hpp): the same entry form, pack-only.
+inline constexpr FormatId kRotLut225WeightStorage{"strix.rot_lut225_h64", 1};
+[[nodiscard]] inline bool is_rot_lut225_storage(FormatId id) noexcept {
+    return id.revision == 1U && id.name == kRotLut225WeightStorage.name;
+}
+// Any H64 pair storage.
+[[nodiscard]] inline bool is_rot_lut_pair_storage(FormatId id) noexcept {
+    return is_rot_lut325_storage(id) || is_rot_lut275_storage(id) || is_rot_lut225_storage(id);
+}
 inline constexpr std::uint64_t plain_linear = 1ull << 0;
 inline constexpr std::uint64_t quantized_linear = 1ull << 1;
 inline constexpr std::uint64_t transformed_linear = 1ull << 2;

@@ -6,7 +6,7 @@
 #include "strix/hip_indexed_attention_launcher.hpp"
 #include "strix/spec/mtp/hip_mtp_head_spec.hpp"
 #include "strix/spec/mtp/mtp_sidecar_binding.hpp"
-#include "strix/hip_generation_output.hpp"
+#include "strix/core/hip_greedy_output.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "strix/hip_setup_quiescence.hpp"
 #include "strix/execution_buffers.hpp"

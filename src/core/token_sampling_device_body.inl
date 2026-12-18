@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 
 namespace strix {
 namespace {
@@ -507,9 +508,12 @@ __global__ __launch_bounds__(kThreads) void sample_small_count_kernel(RowSet row
     thread_range(policy.vocab, blockIdx.x, threadIdx.x, begin, end);
     __shared__ std::uint32_t ranks[kThreads];
     const auto topk = st.topk;
-    const float max = st.max;
     auto rank = equal_rank_base(s, topk, a, begin, end, row, ranks);
+    const float max = st.max;
     std::uint32_t n = 0;
+#if defined(__CUDA_ARCH__)
+#pragma unroll 1
+#endif
     for (auto i = begin; i < end; ++i) {
         const float l = logit_at(a, i);
         n += z_of(l, max, policy.temperature) >= policy.cutoff && selected(topk, order_key(l), rank) ? 1U : 0U;
@@ -1294,6 +1298,12 @@ struct Engine {
                 }
                 quantile();
                 STRIX_SAMPLE_LAUNCH(topp_finish_kernel<RowSet>, dim3(count), dim3(1), 0, stream, r, scratch, results);
+                // A zero-mass rejection reactivates the target quantile.
+                // All other rows are inactive and keep their completed result.
+                if (drafts) {
+                    quantile();
+                    STRIX_SAMPLE_LAUNCH(topp_finish_kernel<RowSet>, dim3(count), dim3(1), 0, stream, r, scratch, results);
+                }
             } else {
                 if (drafts) { STRIX_SAMPLE_LAUNCH(sample_q_out_kernel<RowSet>, grid, dim3(kThreads), 0, stream, r, p, scratch); }
                 STRIX_SAMPLE_LAUNCH(sample_decide_kernel<RowSet>, dim3(count), dim3(kThreads), 0, stream, r, p, scratch, results);
@@ -1590,36 +1600,79 @@ struct STRIX_SAMPLE_DRAFT::Impl {
     std::uint32_t* sorted_ids = nullptr; // device: index -> token id, ascending
     double* q = nullptr;                // device: [max_steps][capacity]
     std::uint32_t* staging = nullptr;   // pinned host: order then ids
+    // Recorded behind the uploads that read `staging`: the next vocabulary waits for those transfers alone before it
+    // rewrites the buffer. Null until the first upload; `staged_pending` while an upload has not been waited for.
+    Event staged = nullptr;
+    bool staged_pending = false;
+    std::vector<std::uint32_t> merge_scratch;  // new entries of an appended vocabulary (update_draft_vocabulary_order)
     std::vector<std::uint64_t> positions;
     std::vector<Event> starts, stops; // STRIX_SAMPLE_TIMING: per step, read after the chain completed
     Impl(std::uint32_t c, std::uint32_t steps)
         : capacity(c), max_steps(steps), engine(c, 1U), results(std::max<std::uint32_t>(steps, 1U)), positions(steps) {
         require(steps > 0U, "device draft sampler needs a step");
-        check(STRIX_SAMPLE_RT(Malloc)(reinterpret_cast<void**>(&order), 4ULL * c), "device draft order");
-        check(STRIX_SAMPLE_RT(Malloc)(reinterpret_cast<void**>(&sorted_ids), 4ULL * c), "device draft ids");
-        check(STRIX_SAMPLE_RT(Malloc)(reinterpret_cast<void**>(&q), 8ULL * c * steps), "device draft distributions");
-        check(STRIX_SAMPLE_HOST_ALLOC(reinterpret_cast<void**>(&staging), 8ULL * c, host_alloc_flags), "device draft staging");
+        // A constructor that throws runs no destructor: an allocation that fails releases the ones before it here.
+        try {
+            check(STRIX_SAMPLE_RT(Malloc)(reinterpret_cast<void**>(&order), 4ULL * c), "device draft order");
+            check(STRIX_SAMPLE_RT(Malloc)(reinterpret_cast<void**>(&sorted_ids), 4ULL * c), "device draft ids");
+            check(STRIX_SAMPLE_RT(Malloc)(reinterpret_cast<void**>(&q), 8ULL * c * steps), "device draft distributions");
+            check(STRIX_SAMPLE_HOST_ALLOC(reinterpret_cast<void**>(&staging), 8ULL * c, host_alloc_flags), "device draft staging");
+            merge_scratch.reserve(c);
+        } catch (...) {
+            release();
+            throw;
+        }
     }
-    ~Impl() {
+    ~Impl() { release(); }
+    Impl(const Impl&) = delete;
+    Impl& operator=(const Impl&) = delete;
+    // Every buffer and event this owns, once: the destructor and the constructor's rollback.
+    void release() noexcept {
+        // A queued upload still reads the pinned staging buffer: let it finish before the buffer is freed.
+        if (staged_pending) (void)STRIX_SAMPLE_RT(EventSynchronize)(staged);
+        staged_pending = false;
+        if (staged) (void)STRIX_SAMPLE_RT(EventDestroy)(staged);
+        staged = nullptr;
         if (staging) (void)STRIX_SAMPLE_HOST_FREE(staging);
+        staging = nullptr;
         for (auto* e : starts) (void)STRIX_SAMPLE_RT(EventDestroy)(e);
         for (auto* e : stops) (void)STRIX_SAMPLE_RT(EventDestroy)(e);
+        starts.clear();
+        stops.clear();
         for (void* p : {static_cast<void*>(order), static_cast<void*>(sorted_ids), static_cast<void*>(q)}) if (p) (void)STRIX_SAMPLE_RT(Free)(p);
+        order = sorted_ids = nullptr;
+        q = nullptr;
     }
     void set_vocabulary(std::span<const std::uint32_t> ids, std::uint32_t n, Stream stream) {
         require(n > 0U && n <= capacity && (ids.empty() || ids.size() == n), "device draft vocabulary is invalid");
         rows = n;
         if (n == uploaded) return;
-        // The staging copy of the previous upload must be complete before it is rewritten.
-        check(STRIX_SAMPLE_RT(StreamSynchronize)(stream), "device draft vocabulary staging");
+        // The staging copy of the previous upload must be complete before it is rewritten. Only that transfer is
+        // waited for (its event), not the rest of the stream; the first upload has nothing to wait for.
+        if (staged_pending) {
+            check(STRIX_SAMPLE_RT(EventSynchronize)(staged), "device draft vocabulary staging");
+            staged_pending = false;
+        }
         std::uint32_t* perm = staging;
         std::uint32_t* sorted = staging + capacity;
-        std::iota(perm, perm + n, 0U);
-        if (!ids.empty()) std::sort(perm, perm + n, [&](std::uint32_t x, std::uint32_t y) { return ids[x] < ids[y]; });
-        for (std::uint32_t i = 0; i < n; ++i) sorted[i] = ids.empty() ? perm[i] : ids[perm[i]];
-        for (std::uint32_t i = 1; i < n; ++i) require(sorted[i - 1U] != sorted[i], "token distribution ids must be distinct");
-        check(STRIX_SAMPLE_RT(MemcpyAsync)(order, perm, 4ULL * n, STRIX_SAMPLE_RT(MemcpyHostToDevice), stream), "device draft order upload");
-        check(STRIX_SAMPLE_RT(MemcpyAsync)(sorted_ids, sorted, 4ULL * n, STRIX_SAMPLE_RT(MemcpyHostToDevice), stream), "device draft ids upload");
+        // The id list is append-only: new entries are merged into the order already staged (same values as a sort
+        // of all entries). A refusal leaves `uploaded` at 0, so the next vocabulary is rebuilt whole.
+        const auto previous = std::exchange(uploaded, 0U);
+        const auto first = update_draft_vocabulary_order(ids, previous, n, perm, sorted, merge_scratch);
+        if (first < n) {
+            // The device arrays already hold the values below `first`.
+            const auto bytes = 4ULL * (n - first);
+            try {
+                check(STRIX_SAMPLE_RT(MemcpyAsync)(order + first, perm + first, bytes, STRIX_SAMPLE_RT(MemcpyHostToDevice), stream), "device draft order upload");
+                check(STRIX_SAMPLE_RT(MemcpyAsync)(sorted_ids + first, sorted + first, bytes, STRIX_SAMPLE_RT(MemcpyHostToDevice), stream), "device draft ids upload");
+                if (!staged) check(STRIX_SAMPLE_RT(EventCreate)(&staged), "device draft vocabulary event");
+                check(STRIX_SAMPLE_RT(EventRecord)(staged, stream), "device draft vocabulary event");
+            } catch (...) {
+                // No event marks a transfer that may be queued: drain the stream so staging is free to rewrite.
+                (void)STRIX_SAMPLE_RT(StreamSynchronize)(stream);
+                throw;
+            }
+            staged_pending = true;
+        }
         uploaded = n;
     }
     void step(const TokenSamplingPolicy& policy, std::uint32_t k, const float* logits, double u, std::uint32_t* slot,

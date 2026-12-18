@@ -148,12 +148,12 @@ void prompt_routes() {
     need(decode.status==200 && sv::parse_json(decode.body).find("text")->as_string()=="hi[e~[","exact detokenizer skip policy");
     Writer tokenize_chat;f.run("/tokenize",body,tokenize_chat);need(sv::parse_json(tokenize_chat.body).find("tokens")->size()==prompt.size(),"chat tokenize once");
     const auto calls=f.target.calls.load();
-    for(const char* field:{R"("stop":"END")",R"("logprobs":true)",R"("thinking_budget":2)",R"("ngram_draft":true)",R"("frequency_penalty":1)",R"("response_format":{"type":"json_object"})"}) {
+    for(const char* field:{R"("stop":"END")",R"("logprobs":true)",R"("ngram_draft":true)",R"("response_format":{"type":"json_object"})"}) {
         Writer refused;f.run("/v1/chat/completions",std::string(R"({"messages":[{"role":"user","content":"hi"}],)")+field+"}",refused);
         need(refused.status==400,"unsupported field refused by name");need(sv::parse_json(refused.body).find("error")->find("param"),"refusal names field");
     }
-    Writer budget;f.run("/v1/messages",R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":20,"thinking":{"type":"enabled","budget_tokens":1}})",budget);
-    need(budget.status==400 && f.target.calls==calls && f.takes==3,"validation performs no owner work and takes no receipts");
+    Writer bad_budget;f.run("/v1/messages",R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":20,"thinking":{"type":"enabled","budget_tokens":0}})",bad_budget);
+    need(bad_budget.status==400 && f.target.calls==calls && f.takes==3,"validation performs no owner work and takes no receipts");
     Writer response_budget;f.run("/v1/responses",R"({"input":"hi","reasoning":{"budget_tokens":1}})",response_budget);
     need(response_budget.status==400 && response_budget.body.find("reasoning.budget_tokens")!=std::string::npos,"unknown Responses reasoning policy refused by name");
     Writer invalid_thinking;f.run("/v1/messages",R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":20,"thinking":{"type":1}})",invalid_thinking);
@@ -231,7 +231,7 @@ void surface_and_validation() {
     need(get("/health")==R"({"status":"ok"})","frozen health bytes");
     need(sv::parse_json(get("/v1/models")).find("data")->as_array()[0].find("context_length")->as_int()==16384,"model context");
     const auto caps=sv::parse_json(get("/v1/capabilities"));
-    need(!caps.find("logprobs")->as_bool() && !caps.find("json_schema")->as_bool() && !caps.find("thinking_budget")->as_bool(),"no advanced policy advertised");
+    need(!caps.find("logprobs")->as_bool() && !caps.find("json_schema")->as_bool() && caps.find("thinking_budget")->as_bool() && caps.find("penalties")->as_bool(),"capabilities match supported policies");
     need(!sv::observe_armed(),"metadata routes do not arm");
     need(!sv::parse_json(get("/api/status","notdetail=true")).find("armed")->as_bool(),"only exact detail query arms");
     need(sv::parse_json(get("/api/status")).find("capacity")->find("slots_total")->as_int()==1,"legacy slot capacity without new generation headers");

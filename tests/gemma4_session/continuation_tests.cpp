@@ -105,7 +105,7 @@ public:
         auto j=host.identity();if(native_accounting)j.set("backend","gfx1151-device");return j;
     }
     std::size_t prefill_chunk_rows()const override{return prefill_chunk;}
-    e::PrefillRows prefill_rows(g::KvTxn&,std::span<const std::uint32_t>,g::HiddenDemand,bool)override {
+    e::PrefillRows prefill_rows(g::KvTxn&,std::span<const std::uint32_t>,g::HiddenDemand,strix::spec::TapRequest) override {
         ++prefill_calls;throw std::runtime_error("unexpected separate prefill in mixed continuation");
     }
     g::ForwardResult forward_rows(std::span<const g::RowPlan> rows)override {
@@ -316,6 +316,15 @@ void equivalent(e::SessionEngine& engine,s::KvHandle h,const Reference& ref) {
     backend.enabled=true;unsigned drafts=0;
     e::SessionEngine drafted(backend,[&]()->std::unique_ptr<e::DraftSession>{++drafts;return nullptr;},{},mutex,1,0,0);
     auto d=drafted.store().acquire();refuses([&]{drafted.prefill(ids,d);});CHECK(drafts==0);CHECK(!drafted.caps().external_append);
+    // A matching arithmetic string alone cannot authorize a different cache
+    // representation or a model carrying changed-order weight views.
+    model.cache_dtype="F16";CHECK(!backend.host.input_continuation_supported());
+    model.cache_dtype="F32";
+    const auto format=model.tensors.back().view.format;
+    model.tensors.back().view.format=g::WeightFormat::exl3_mul1;
+    CHECK(!backend.host.input_continuation_supported());
+    model.tensors.back().view.format=format;
+    CHECK(backend.host.input_continuation_supported());
     model.identity="unqualified-test-identity";CHECK(!backend.host.input_continuation_supported());
     e::SessionEngine identity(backend,{}, {},mutex,1,0,0);auto bad_identity=identity.store().acquire();
     refuses([&]{identity.prefill(ids,bad_identity);});CHECK(!identity.caps().external_append && !identity.caps().lane_resume);
@@ -437,7 +446,9 @@ void equivalent(e::SessionEngine& engine,s::KvHandle h,const Reference& ref) {
     auto suffix=input(3);
     const s::AdvanceItem items[]={{legacy,request.prompt,old,{}},{a,suffix,p,{}},{b,suffix,p,{}}};
     backend.faults->fail_commit=backend.faults->commits+2;
+    const auto forks=backend.faults->forks;
     const auto calls=backend.calls;auto results=engine.advance(items);
+    CHECK(backend.faults->forks==forks+4); // one pre-stage copy and one restore per input lane
     CHECK(backend.calls==calls+1);CHECK(results[0].output.tokens.size()==1); // unrelated committed output remains publishable
     CHECK(!results[1].error.empty() && !results[2].error.empty());CHECK(results[1].output.tokens.empty() && results[2].output.tokens.empty());
     CHECK(engine.store().tokens(a)==before_a.tokens && engine.store().tokens(b)==before_b.tokens);
@@ -449,14 +460,17 @@ void equivalent(e::SessionEngine& engine,s::KvHandle h,const Reference& ref) {
     const auto checkpoint=engine.store().capture(a);const auto checkpoint_digest=digest(engine,a);
     const std::vector<float> logits(engine.retained_logits(a).begin(),engine.retained_logits(a).end());
     backend.faults->fail_commit=backend.faults->commits+2;auto long_suffix=input(17);
+    const auto before_failure=backend.faults->forks;
     refuses([&]{engine.append_external(long_suffix,a);});CHECK(digest(engine,a)==checkpoint_digest);
+    CHECK(backend.faults->forks==before_failure+2); // one checkpoint for the entire multi-pass suffix
     CHECK(engine.store().tokens(a)==checkpoint.tokens);CHECK(bits(engine.retained_logits(a),logits));
     // If complete restoration itself fails, quarantine only that handle. An
     // unrelated committed lane remains usable and keeps its prior output.
     backend.faults->failed=false;backend.faults->fail_restore=true;backend.faults->fail_commit=backend.faults->commits+1;
     refuses([&]{engine.append_external(suffix,a);});refuses([&]{(void)engine.store().tokens(a);});
     backend.faults->fail_restore=false;backend.faults->fail_commit=0;
-    engine.append_external(suffix,b);CHECK(engine.store().tokens(b).size()==15);
+    const auto before_success=backend.faults->forks;
+    engine.append_external(suffix,b);CHECK(backend.faults->forks==before_success+1);CHECK(engine.store().tokens(b).size()==15);
     CHECK(engine.result(legacy).ids==results[0].output.tokens);engine.store().release(a);
     auto reused=engine.store().acquire();engine.prefill(ids,reused);CHECK(engine.store().consumed(reused)==ids.size());
 }

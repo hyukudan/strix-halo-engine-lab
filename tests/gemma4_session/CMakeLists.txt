@@ -55,8 +55,12 @@ if(NOT GEMMA4_SESSION_BASELINE)
     target_sources(gemma4_session_family PRIVATE "${REPO_ROOT}/src/gemma4/exl3/pack.cpp"
         "${REPO_ROOT}/src/spec/eagle/host.cpp" "${REPO_ROOT}/src/spec/mtp/assistant/host.cpp")
     target_sources(gemma4_session_family PRIVATE "${REPO_ROOT}/src/spec/lookup/index.cpp"
-        "${REPO_ROOT}/src/spec/selector/drafting.cpp" "${REPO_ROOT}/src/spec/lookup/context_proposer.cpp" "${REPO_ROOT}/src/gemma4/engine/deployment.cpp"
-        "${REPO_ROOT}/src/deploy/device.cpp" "${REPO_ROOT}/src/deploy/spec.cpp" "${REPO_ROOT}/src/deploy/plan.cpp")
+        "${REPO_ROOT}/src/spec/lookup/suffix_automaton.cpp"
+        "${REPO_ROOT}/src/spec/selector/drafting.cpp" "${REPO_ROOT}/src/spec/lookup/context_proposer.cpp"
+        "${REPO_ROOT}/src/gemma4/engine/deployment.cpp")
+    include("${REPO_ROOT}/cmake/StrixDeploy.cmake")
+    strix_add_deploy_tests()
+    target_link_libraries(gemma4_session_family PRIVATE strix_deploy)
     add_library(strix_gemma4_session_service STATIC "${REPO_ROOT}/src/gemma4/engine/session_service.cpp")
     target_link_libraries(strix_gemma4_session_service PUBLIC gemma4_session_family)
     # CXX-only translation checks: unresolved device symbols are never linked,
@@ -100,6 +104,8 @@ if(NOT GEMMA4_SESSION_BASELINE)
     # Instrument a generated copy of the REAL ApiService two-turn fixture. The
     # family source and frozen fixture remain unchanged; assertions inspect the
     # runtime's actual pooled retention owner after successful production work.
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_LIST_DIR}/turn_cache_integration_tests.cpp")
     file(READ "${CMAKE_CURRENT_LIST_DIR}/turn_cache_integration_tests.cpp" owner_probe)
     string(REPLACE "#include \"continuation_tests.cpp\""
         "#include \"${CMAKE_CURRENT_LIST_DIR}/continuation_tests.cpp\"" owner_probe "${owner_probe}")
@@ -108,7 +114,7 @@ if(NOT GEMMA4_SESSION_BASELINE)
     string(REPLACE "CHECK(api.runtime().cache_entries()==1);"
         "CHECK(api.runtime().cache_entries()==1); CHECK(api.runtime().cache_owner()->counters().session_entries==1); CHECK(api.runtime().cache_owner()->counters().immutable_bytes>0);"
         owner_probe "${owner_probe}")
-    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/gemma_owner_probe.cpp" "${owner_probe}")
+    file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/gemma_owner_probe.cpp" CONTENT "@owner_probe@" @ONLY)
     add_executable(gemma4_cache_owner_tests "${CMAKE_CURRENT_BINARY_DIR}/gemma_owner_probe.cpp")
     target_link_libraries(gemma4_cache_owner_tests PRIVATE gemma4_session_family)
     add_test(NAME gemma4-session-cache-owner COMMAND gemma4_cache_owner_tests "${CMAKE_CURRENT_BINARY_DIR}/owner-fixture")

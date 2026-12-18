@@ -217,7 +217,7 @@ struct ExportCapture::Impl {
     Impl(const Impl&) = delete;
     Impl& operator=(const Impl&) = delete;
     void reserve(std::size_t bytes) {
-        bytes = (bytes + 0xFFFFU) & ~std::size_t{0xFFFFU};
+        bytes = capture_payload_bytes(bytes);
         if (bytes > host_cap) {
             if (host != nullptr) STRIX_CUDA_CHECK(cudaFreeHost(host));
             host = nullptr;
@@ -237,6 +237,9 @@ struct ExportCapture::Impl {
 
 ExportCapture::ExportCapture() : impl_(std::make_unique<Impl>()) {}
 ExportCapture::~ExportCapture() = default;
+std::size_t ExportCapture::reservation_bytes(std::size_t bytes) {
+    return capture_payload_bytes(bytes) + kMaxSegments * sizeof(std::uint32_t);
+}
 void ExportCapture::reserve(std::size_t bytes) { impl_->reserve(bytes); }
 bool ExportCapture::captured() const noexcept { return impl_->captured; }
 bool ExportCapture::sealed() const noexcept { return impl_->sealed; }

@@ -2,6 +2,7 @@
 // segments in steps (1..64 rows), a step's rows in the launches of the capped sites, the sampled-row mask of a wide step
 // and the residency ledger a wide step is admitted against. No device, no model file.
 #include "strix/deepseek41_batch_rows.hpp"
+#include "strix/ds41_shexp_tp.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -193,23 +194,24 @@ void test_sampled_rows() {
         EXPECT(rows::sampled_rows_admitted(0U, r));
         EXPECT(!rows::sampled_rows_admitted(std::uint64_t{1} << r, r));
     }
-    // A wide step: at most 16 sampled rows, all below row 32.
+    // A wide step: at most 32 sampled rows, all below row 32.
     EXPECT(rows::sampled_rows_admitted(0xffffU, 64U));
     EXPECT(rows::sampled_rows_admitted(0xffff0000U, 64U));
-    EXPECT(!rows::sampled_rows_admitted(0x1ffffU, 64U));
+    EXPECT(rows::sampled_rows_admitted(0xffffffffU, 64U));
     EXPECT(!rows::sampled_rows_admitted(std::uint64_t{1} << 32U, 64U));
     EXPECT(!rows::sampled_rows_admitted(std::uint64_t{1} << 63U, 64U));
     EXPECT(!rows::sampled_rows_admitted(std::uint64_t{1} << 40U, 40U));
     EXPECT(!rows::sampled_rows_admitted(1U, 65U));
     EXPECT(rows::sampled_rows_admitted(0U, 64U));
-    // A forward with the sampled head keeps its limit at the qualified rows; a greedy one takes every limit.
+    // A forward with the sampled head keeps its limit within the mask; a greedy one takes every limit.
     for (std::uint32_t limit = rows::segment_rows; limit <= rows::physical_rows; limit += rows::segment_rows) {
         EXPECT(rows::sampling_admitted(limit, false));
-        EXPECT(rows::sampling_admitted(limit, true) == (limit <= rows::qualified_rows));
+        EXPECT(rows::sampling_admitted(limit, true) == (limit <= rows::sampled_mask_rows));
         // what that buys: every step such a forward plans has an admitted mask, whichever rows are sampled
         if (rows::sampling_admitted(limit, true)) EXPECT(rows::sampled_rows_admitted(rows::wire_all_rows(limit), limit));
     }
-    static_assert(rows::sampling_admitted(16U, true) && !rows::sampling_admitted(24U, true) && rows::sampling_admitted(64U, false));
+    static_assert(rows::sampling_admitted(16U, true) && rows::sampling_admitted(24U, true) &&
+                  rows::sampling_admitted(32U, true) && !rows::sampling_admitted(40U, true) && rows::sampling_admitted(64U, false));
 }
 
 constexpr std::uint64_t mib = std::uint64_t{1} << 20U;
@@ -313,12 +315,36 @@ void test_rank_residency() {
     EXPECT(!rows::check_budget(rows::rank_residency(f, 32U, 2U * gib + 1U, pending), at).fits);
     pending.add("one-more-byte", 1U);
     EXPECT(!rows::check_budget(rows::rank_residency(f, 32U, 2U * gib, pending), at).fits);
+
+    // Hybrid rot-lut overlay residency: omitted when 0, charged by name when admitted, and refuses budgets below total.
+    EXPECT(!has(alone, "hybrid-rot-lut", 0U));
+    rows::ForwardBytes with_hybrid = f;
+    with_hybrid.hybrid = 507296768ULL;  // DS41 6-bit G32 head resident matrix
+    const auto hy_ledger = rows::rank_residency(with_hybrid, 32U, 2U * gib, pending);
+    EXPECT(has(hy_ledger, "hybrid-rot-lut", with_hybrid.hybrid));
+    EXPECT(hy_ledger.total() == full.total() + 1U + with_hybrid.hybrid);
+    const auto hy_budget = rows::RankBudget{hy_ledger.total(), "override"};
+    EXPECT(rows::check_budget(hy_ledger, hy_budget).fits);
+    EXPECT(!rows::check_budget(hy_ledger, rows::RankBudget{hy_ledger.total() - 1U, "override"}).fits);
 }
 
 }  // namespace
 
 int main() {
     test_row_limit();
+    // Q8_0 blocks have 32 values and 34 bytes. Both local K windows must
+    // cover exactly one physical down row, with no gaps or duplicate blocks.
+    for (const auto inter : {2304U, 4096U}) {
+        const auto pitch = inter / 32U * 34U;
+        const auto gate = 5120U / 32U * 34U;
+        const auto full = strix::ds41::shared_weight_window(inter, gate, pitch, false, 1U);
+        const auto lo = strix::ds41::shared_weight_window(inter, gate, pitch, true, 0U);
+        const auto hi = strix::ds41::shared_weight_window(inter, gate, pitch, true, 1U);
+        EXPECT(full.inter == inter && full.gate_up_offset == 0U && full.down_offset == 0U);
+        EXPECT(lo.gate_up_offset == 0U && lo.down_offset == 0U && lo.inter + hi.inter == inter);
+        EXPECT(hi.gate_up_offset == gate * lo.inter && hi.gate_up_offset + gate * hi.inter == gate * inter);
+        EXPECT(hi.down_offset == lo.inter / 32U * 34U && hi.down_offset + hi.inter / 32U * 34U == pitch);
+    }
     test_tiling();
     test_site_parts();
     test_sampled_rows();

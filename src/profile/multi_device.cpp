@@ -12,6 +12,7 @@
 #include <charconv>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <set>
 #include <stdexcept>
 #include <string_view>
@@ -386,26 +387,33 @@ std::string form_wire(const Policy& policy, Form form) {
 namespace partition = pair::partition;
 namespace place = pair::place;
 
-partition::Cluster cluster_for(const device::Topology& topology) {
+} // namespace
+
+pair::partition::Cluster partition_cluster(const device::Topology& topology) {
     partition::Cluster cluster;
     for (const auto& node : topology.nodes) {
-        if (!(node.memory_gbytes_ps > 0) || node.memory_bytes == 0)
+        const auto available = node.placement_bytes();
+        if (!(node.memory_gbytes_ps > 0) || !std::isfinite(node.memory_gbytes_ps) || !available)
             refuse("partition needs memory capacity and bandwidth for rank " + std::to_string(node.rank));
         cluster.rates.push_back(node.memory_gbytes_ps * 1.0e6);
-        cluster.memory_bytes.push_back(static_cast<double>(node.memory_bytes));
+        cluster.memory_bytes.push_back(static_cast<double>(available));
     }
     const auto world = topology.size();
-    std::set<std::pair<std::uint32_t, std::uint32_t>> edges;
+    std::map<std::pair<std::uint32_t, std::uint32_t>, device::DirectLinkCost> edges;
     std::set<std::string_view> ports;
     cluster.link.bytes_per_ms = std::numeric_limits<double>::infinity();
     for (const auto& link : topology.links) {
-        if (!edges.emplace(link.a, link.b).second) continue;  // same link selection as the flags
         if (!(link.gbytes_ps > 0) || !(link.rtt_us > 0))
             refuse("partition needs rate and latency for link " + link.name);
-        cluster.link.bytes_per_ms = std::min(cluster.link.bytes_per_ms, link.gbytes_ps * 1.0e6);
-        cluster.link.latency_ms = std::max(cluster.link.latency_ms, link.rtt_us * 1.0e-3);
-        cluster.link_rate_uncertainty = std::max(cluster.link_rate_uncertainty, link.uncertainty);
+        edges[{link.a, link.b}].add(link.gbytes_ps, link.rtt_us, link.uncertainty);
         cluster.concurrent &= ports.insert(link.port).second;
+    }
+    for (const auto& [ranks, cost] : edges) {
+        if (!(cost.bytes_per_ms() > 0))
+            refuse("invalid parallel link cost at rank " + std::to_string(ranks.first));
+        cluster.link.bytes_per_ms = std::min(cluster.link.bytes_per_ms, cost.bytes_per_ms());
+        cluster.link.latency_ms = std::max(cluster.link.latency_ms, cost.latency_ms());
+        cluster.link_rate_uncertainty = std::max(cluster.link_rate_uncertainty, cost.uncertainty);
     }
     if (edges.size() == world * (world - 1U) / 2U) return cluster;
     for (std::uint32_t rank = 1; rank < world; ++rank)
@@ -416,6 +424,7 @@ partition::Cluster cluster_for(const device::Topology& topology) {
     return cluster;
 }
 
+namespace {
 std::int64_t tensor_layer(std::string_view name) {
     if (name.starts_with("blk.")) return place::block_of(name);
     // Checkpoint tables also use dotted layer paths, with or without a parent module.
@@ -487,7 +496,7 @@ void price_partitions(Decision& decision, const model_description::ModelDescript
     if (!declared || !query.topology || query.asset.empty()) return;
     auto model = price_spec(*declared, query.asset, description);
     if (const auto* name = description.find("name")) model.name = text(*name, "name");
-    const auto cluster = cluster_for(*query.topology);
+    const auto cluster = partition_cluster(*query.topology);
     partition::Query pass;
     pass.allow_fast = tier_rank(query.tier) > 0;
     pass.context_rows = query.execution.context;
@@ -769,6 +778,17 @@ std::string_view executed_by(Form form) noexcept {
 void admit(const Decision& d, Executor executor) {
     const auto what = "multi_device form '" + std::string(form_name(d.form)) + "' (" + d.rule + ": " + d.reason + ")";
     if (d.ranks == 0) refuse(what);
+    if (executor == Executor::rank_engine) {
+        if (d.form == Form::single) return;
+        if ((d.form == Form::tensor || d.form == Form::layers) && d.ranks == 2U && exact_wire(d.wire)) return;
+        if (d.form == Form::replica)
+            throw std::invalid_argument(what + " runs behind strix-router, which holds the endpoints; this launch runs "
+                                        "one engine: start each worker with --device-count 1 and strix-router with the "
+                                        "worker endpoints");
+        if (d.form == Form::prefill_decode)
+            throw std::invalid_argument(what + " requires a bound prefill/decode scheduler");
+        throw std::invalid_argument(what + " is not executed by this two-rank engine yet");
+    }
     if (executor == Executor::engine) {
         if (d.form == Form::single) return;
         if (d.form == Form::replica)

@@ -20,6 +20,33 @@
 
 namespace strix::dist::rules {
 
+// Preserve the preferred order within each cable. First take one stream
+// per cable, then a second from each and so on. For Direct, choose the
+// first cable of each controller before siblings on the same controller.
+// The controller is the domain number preceding '-' in a Linux XDomain.
+[[nodiscard]] inline std::vector<std::size_t> spread_cables(std::span<const std::string> cables, bool controllers_first) {
+    std::map<std::string, std::size_t> cable_index;
+    std::map<std::string, std::size_t> per_controller;
+    std::vector<std::vector<std::size_t>> members;
+    std::vector<std::size_t> order, controller_round;
+    for (std::size_t j = 0; j < cables.size(); ++j) {
+        const auto& cable = cables[j];
+        const auto [it, first] = cable_index.emplace(cable, members.size());
+        if (first) {
+            order.push_back(members.size());
+            members.emplace_back();
+            controller_round.push_back(per_controller[cable.substr(0, cable.find('-'))]++);
+        }
+        members[it->second].push_back(j);
+    }
+    if (controllers_first)
+        std::stable_sort(order.begin(), order.end(), [&](auto a, auto b) { return controller_round[a] < controller_round[b]; });
+    std::vector<std::size_t> out;
+    for (std::size_t n = 0; out.size() < cables.size(); ++n)
+        for (auto k : order) if (n < members[k].size()) out.push_back(members[k][n]);
+    return out;
+}
+
 // Fastest cable first: the positions 0..n-1 of the streams, reordered so that the streams of the cable with the higher
 // link rate come first. Stable: streams of one cable, cables of equal rate and cables of unknown rate (0) keep their
 // order. A cable's rate is the highest its streams report.
@@ -135,6 +162,43 @@ struct RouteTableMessage {
     const auto cut = message.find(';');
     if (cut == std::string::npos) return {"auto", message};
     return {message.substr(0, cut), message.substr(cut + 1U)};
+}
+
+
+// The host path carries at most `max_bytes` (the communicator's staging buffers), so a table's host band ends there
+// and every larger message goes to the device exchange (rings 0: the engine's own rule from the size). The explicit
+// host mode and a calibration the host path wins at its largest size share this tail.
+[[nodiscard]] inline std::string host_capped_tail(std::size_t max_bytes) {
+    if (max_bytes == SIZE_MAX) return "inf:host";  // no finite bound to end the band at
+    return std::to_string(max_bytes) + ":host,inf:gpu";
+}
+
+// One point of a route calibration: the fastest candidate at `bytes` (the host path, or the device exchange on
+// `rings` rings).
+struct RoutePick {
+    std::size_t bytes = 0;
+    bool direct = true;
+    unsigned rings = 0;
+};
+// The table of a calibration, one band per point in increasing size and the last one open ended. The host path is
+// only measured up to its capacity, so a host band never reaches past `max_bytes`: when the host path wins the
+// largest point its band ends at the capacity (host_capped_tail), never at `inf`.
+[[nodiscard]] inline std::string calibrated_route_table(std::span<const RoutePick> picks, std::size_t max_bytes) {
+    if (picks.empty()) throw std::invalid_argument("route calibration: no measured point");
+    std::string table;
+    for (std::size_t i = 0; i < picks.size(); ++i) {
+        const auto& pick = picks[i];
+        const bool last = i + 1U == picks.size();
+        if (i != 0U && pick.bytes <= picks[i - 1U].bytes) throw std::invalid_argument("route calibration: sizes must increase");
+        if (!pick.direct && pick.bytes > max_bytes)
+            throw std::invalid_argument("route calibration: the host path was picked at " + std::to_string(pick.bytes) +
+                                        " B, above its capacity of " + std::to_string(max_bytes) + " B");
+        if (i != 0U) table += ',';
+        if (pick.direct) table += (last ? std::string("inf") : std::to_string(pick.bytes)) + ":gpu:" + std::to_string(pick.rings);
+        else if (last) table += host_capped_tail(max_bytes);
+        else table += std::to_string(pick.bytes) + ":host";
+    }
+    return table;
 }
 
 }  // namespace strix::dist::rules

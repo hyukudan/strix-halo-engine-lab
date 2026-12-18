@@ -33,6 +33,9 @@ private:
 
 // Draw a target row only while its preceding proposal matched the serial draw.
 // The verifier consumes only the matching prefix and the correction or bonus row.
+// For a deterministic copy x, q is a point mass. Matching a draw Y from p
+// accepts with probability p(x). On rejection Y already has the residual
+// law p conditioned on Y != x, so no resampling or confidence weight is used.
 template<class Select>
 void select_linear_rows(std::span<const std::uint32_t> proposals, std::span<std::uint32_t> selected,
                         Select&& select, std::span<const std::uint32_t> stops = {}) {

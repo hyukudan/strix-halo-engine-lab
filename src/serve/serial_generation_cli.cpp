@@ -2,7 +2,7 @@
 #include "strix/spec/draft/speculation_default.hpp"
 
 #include "strix/profile/decline.hpp"
-#include "strix/quality/scl_decode.hpp"
+#include "strix/serve/scl_quality_lever.hpp"
 
 #include "core/dense_linear.hpp"
 #include "strix/exec/route_capabilities.hpp"
@@ -14,6 +14,7 @@
 #include "strix/serve/json.hpp"
 #include "strix/serve/media.hpp"
 #include "strix/serve/prefill_chunk_fallback.hpp"
+#include "strix/serve/proposal_depth.hpp"
 #include "strix/session/embed_rows.hpp"
 #include "strix/session/cli_output.hpp"
 #include "strix/spec/selector/block_setup.hpp"
@@ -61,9 +62,10 @@
 namespace strix::serve {
 namespace {
 
-constexpr auto speculation_modes = "off|auto|verify|lookup";
+constexpr auto speculation_modes = "off|auto|verify|lookup|dual-sam|dual-sam-hybrid";
 
-std::string_view speculation_name(CliSpeculation mode) {
+std::string_view speculation_name(CliSpeculation mode, spec::SamMode sam = spec::SamMode::off) {
+    if (sam == spec::SamMode::standalone || sam == spec::SamMode::hybrid) return spec::sam_mode_name(sam);
     switch (mode) {
         case CliSpeculation::off: return "off";
         case CliSpeculation::automatic: return "auto";
@@ -424,6 +426,7 @@ SerialGenerationOptions parse_serial_generation_cli(int argc, char** argv, const
             options.generate_requested = true;
         }
         else if (argument == "--logits") options.logits = value();
+        else if (argument == "--loop-guard") options.loop_guard = repetition_mode(value());
         else if (argument == "--scl") scl_text = value();
         else if (argument == "--qgate") qgate.prompts = value();
         else if (argument == "--qgate-out") qgate.out_dir = value();
@@ -437,11 +440,16 @@ SerialGenerationOptions parse_serial_generation_cli(int argc, char** argv, const
         else if (family.supports_speculation && argument == "--speculation") {
             options.speculation_requested = true;
             const std::string_view mode(value());
+            options.dual_sam.mode = spec::SamMode::off;
             if (mode == "off") options.speculation = CliSpeculation::off;
-            else if (mode == "auto") options.speculation = CliSpeculation::automatic;
-            else if (mode == "verify") options.speculation = CliSpeculation::verify;
+            else if (mode == "auto") {
+                options.speculation = CliSpeculation::automatic;
+                options.dual_sam.mode = spec::SamMode::inherit;
+            } else if (mode == "verify") options.speculation = CliSpeculation::verify;
             else if (mode == "lookup") options.speculation = CliSpeculation::lookup;
-            else throw std::invalid_argument("--speculation must be off, auto, verify or lookup");
+            else if (mode == "dual-sam") options.dual_sam.mode = spec::SamMode::standalone;
+            else if (mode == "dual-sam-hybrid") options.dual_sam.mode = spec::SamMode::hybrid;
+            else throw std::invalid_argument(std::string("--speculation expects ") + speculation_modes);
         }
         else if (sampling.read(argument, value)) {
             options.sampling_requested = true;
@@ -467,6 +475,14 @@ SerialGenerationOptions parse_serial_generation_cli(int argc, char** argv, const
     if (family.supports_speculation && (no_mtp || session::speculation_environment_requested_off())) {
         options.speculation = CliSpeculation::off;
         options.speculation_requested = true;
+        options.dual_sam.mode = spec::SamMode::off;
+    } else if (family.supports_speculation) {
+        options.dual_sam.mode = spec::resolve_sam_mode(options.dual_sam.mode);
+        if (options.dual_sam.enabled()) {
+            options.speculation_requested = true;
+            options.speculation = options.dual_sam.mode == spec::SamMode::standalone
+                ? CliSpeculation::lookup : CliSpeculation::automatic;
+        }
     }
     const unsigned inputs = static_cast<unsigned>(!options.prompt.empty()) +
         static_cast<unsigned>(options.text != nullptr) + static_cast<unsigned>(options.messages != nullptr) +
@@ -480,10 +496,14 @@ SerialGenerationOptions parse_serial_generation_cli(int argc, char** argv, const
     options.sampling = sampling.policy();
     if ((options.speculation == CliSpeculation::verify || options.speculation == CliSpeculation::lookup) &&
         token_sampling_enabled(options.sampling) && !family.sampled_speculation)
-        throw std::invalid_argument("--speculation " + std::string(speculation_name(options.speculation)) +
+        throw std::invalid_argument("--speculation " + std::string(speculation_name(options.speculation, options.dual_sam.mode)) +
                                     " requires greedy decoding");
     options.scl = quality::scl::resolve(scl_text, family.scl_defaults);
     options.qgate = resolve_qgate_options(qgate);
+    // A gate with an SCL candidate needs the same drafter assets even when it uses model defaults.
+    if (options.qgate.on() && family.scl_bound) options.scl.on = true;
+    if (options.loop_guard == RepetitionMode::observe && (options.tokenize_file || options.qgate.on()))
+        throw std::invalid_argument("--loop-guard observe requires generation");
     if (options.qgate.on() && (inputs != 0U || options.logits || options.sampling_requested || options.generate_requested))
         throw std::invalid_argument("--qgate reads its prompts from the file (no prompt, --generate, --logits or sampling)");
     return options;
@@ -553,7 +573,7 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
     // SCL drives a greedy text decode (strix/quality/scl_decode.hpp): the serial path with its probes; the drafter only
     // drafts the lookahead branches (block speculation does not run beside it).
     const bool scl = options.scl.on && family.scl_bound && !token_sampling_enabled(options.sampling) && !embeds &&
-        options.generate > 1U;
+        options.generate != 0U;
     if (options.scl.on && family.scl_bound && embeds)
         std::cerr << "strix-scl/v1 requested on effective off (a prompt with provided rows decodes serially)\n";
     if (scl) options.speculation = CliSpeculation::off;
@@ -562,7 +582,8 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
     const bool greedy = !token_sampling_enabled(options.sampling);
     const bool rows_decidable = greedy || family.sampled_speculation;
     const auto verify_rows = options.speculation != CliSpeculation::off && rows_decidable && options.generate > 1U
-        ? options.generate - 1U : 0U;
+        ? sam_verify_limit(options.generate - 1U, options.dual_sam)
+        : 0U;
     const auto load_start = Clock::now();
     const auto chunk = std::min(options.prefill_chunk, prompt_size);
     const auto fallback = std::min(family.prefill_chunk_fallback, prompt_size);
@@ -575,10 +596,11 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
     const auto load = [&] {
         decoder = load_with_chunk_fallback(chunk, options.prefill_chunk_explicit, fallback, std::cerr,
                                            [&](std::uint32_t rows) {
-            return family.load({checkpoint, positions, rows, options.packed_decode,
-                                scl ? options.scl.depth - 1U : verify_rows,
-                                verify_rows ? options.speculation : CliSpeculation::off,
-                                prefill_tail_rows(prompt_size, rows, family.prefill_tail_divisor), prompt_size, scl});
+            SerialGenerationLoad request{checkpoint, positions, rows, options.packed_decode, verify_rows,
+                                         verify_rows ? options.speculation : CliSpeculation::off,
+                                         prefill_tail_rows(prompt_size, rows, family.prefill_tail_divisor), prompt_size};
+            if (scl) request.enable_scl(options.scl);
+            return family.load(request);
         }, intermediate);
     };
     if (media) media->load_checkpoint(checkpoint, load);  // the model reads the file the image rows came from
@@ -589,10 +611,21 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
     std::optional<TokenSampler> sampler;
     const auto& sampler_options = options.sampler_options;
     if (!greedy) sampler.emplace(options.sampling, sampler_options);
-    std::vector<float> logits((options.logits || sampler) ? family.output_vocabulary : 0U);
+    std::optional<quality::scl::Decoder> scl_decoder;
+    if (scl) {
+        scl_decoder.emplace(make_scl_decoder(*decoder, options.scl, family.output_vocabulary, positions, family.eos));
+        const auto& p = options.scl;
+        std::cerr << "strix-scl/v1 on tau " << p.tau << " tau_branch " << p.tau_branch << " alpha " << p.alpha
+                  << " plausible " << p.plausible << " tap " << p.tap_layer << " branches " << p.branches << " depth "
+                  << p.depth << " beta " << p.loopcd_beta << " lookahead " << (scl_decoder->lookahead_ready() ? "ready" : "off")
+                  << " speculation serial\n";
+    }
+    std::vector<float> logits((options.logits || sampler || scl) ? family.output_vocabulary : 0U);
     const auto prefill_start = Clock::now();
     auto next = embeds ? decoder->prefill_embedded(options.prompt, embeds, logits) : decoder->prefill(options.prompt, logits);
     if (sampler) next = sampler->decide(logits, prompt_size, nullptr).token;
+    if (scl_decoder)
+        next = scl_decoder->choose(logits, next, prompt_size, quality::scl::Decoder::Mode::natural).token;
     const auto prefill_ms = session::cli_milliseconds(Clock::now() - prefill_start);
     if (output) output->write(logits);
     if (!sampler) logits.clear();
@@ -614,8 +647,8 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
     // identity as the serial path below), so the ids equal serial sampled decode.
     const auto row_rule = greedy ? spec::RowRule{} : spec::RowRule(options.sampling, sampler_options.request_identity);
     auto* sample = sampler ? &*sampler : nullptr;
-    const bool resident_speculation = options.speculation == CliSpeculation::automatic && max_rows > 1U &&
-        decoder->admits_resident_speculation(sample);
+    const bool resident_speculation = options.speculation == CliSpeculation::automatic && !options.dual_sam.enabled() &&
+        max_rows > 1U && decoder->admits_resident_speculation(sample);
     if (resident_speculation) verify = nullptr;
     if (verify_rows > 1U && !resident_speculation) {
         const exec::DecodeCapabilities offered{.verifier = verify != nullptr, .sampling = true,
@@ -629,7 +662,8 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
     }
     std::optional<spec::BlockDrafter> drafter;
     // Opened (file read) before the decode clock; stored after it.
-    auto cost_table = verify ? open_verify_cost_table(family, checkpoint, *decoder, options.speculation, !greedy,
+    auto cost_table = verify && !options.dual_sam.enabled()
+                             ? open_verify_cost_table(family, checkpoint, *decoder, options.speculation, !greedy,
                                                       max_rows, prompt_size)
                              : std::nullopt;
     // An untimed bucket seeds the curve shape from the nearest timed bucket of the same key (read only).
@@ -647,32 +681,6 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
     const auto decode_start = Clock::now();
     std::deque<std::optional<spec::BlockDrafter>> arm_drafters;  // several drafters under the shared selector
     std::string selector_receipt;
-    std::optional<quality::scl::Decoder> scl_decoder;
-    if (scl) {
-        quality::scl::Hooks hooks;
-        hooks.decode = [&](std::uint32_t input, std::span<float> scores) { return decoder->decode(input, scores); };
-        if (options.scl.tap_layer != 0U)
-            hooks.tap_scores = [&](std::span<float> scores) {
-                return decoder->scl_tap_scores(options.scl.tap_layer, scores);
-            };
-        auto* target = decoder->verify_target();
-        const bool windows = target && target->supports_scored_windows() &&
-            decoder->max_verify_rows(CliSpeculation::verify) + 1U >= options.scl.depth;
-        if (windows) {
-            hooks.target = target;
-            hooks.draft = [&](std::uint32_t anchor, std::uint64_t position, std::uint32_t k,
-                              std::vector<std::uint32_t>& drafts) {
-                if (auto* chain = decoder->chain_drafter(anchor, static_cast<std::uint32_t>(position)))
-                    chain->draft({}, k, drafts);
-            };
-        }
-        scl_decoder.emplace(options.scl, family.output_vocabulary, positions, family.eos, std::move(hooks));
-        const auto& p = options.scl;
-        std::cerr << "strix-scl/v1 on tau " << p.tau << " tau_branch " << p.tau_branch << " alpha " << p.alpha
-                  << " plausible " << p.plausible << " tap " << p.tap_layer << " branches " << p.branches << " depth "
-                  << p.depth << " lookahead " << (scl_decoder->lookahead_ready() ? "ready" : "off")
-                  << " speculation serial\n";
-    }
     if (scl_decoder) {
         generated = execute_serial_token_continuation(request, [&](std::uint32_t input, std::uint64_t position) {
             return scl_decoder->step(input, position);
@@ -704,6 +712,7 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
         spec::BlockSetup setup;
         setup.max_rows = max_rows;
         setup.probe_loss = family.speculation_probe_loss;
+        setup.dual_sam = options.dual_sam;
         if (options.speculation != CliSpeculation::verify)
             setup.tune = [&](spec::BlockConfig& config) {
                 decoder->tune_speculation(config);
@@ -716,7 +725,7 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
         if (arms.size() < 2U) arms.clear();
         spec::ChainDrafter* arm_chain = nullptr;
         setup.chain = [&](spec::BlockConfig& config) -> spec::ChainDrafter* {
-            config.force_lookup = options.speculation == CliSpeculation::lookup;
+            config.force_lookup = options.speculation == CliSpeculation::lookup && !options.dual_sam.enabled();
             if (!arms.empty()) return arm_chain;
             return options.speculation == CliSpeculation::automatic ? decoder->chain_drafter(next, prompt_size) : nullptr;
         };
@@ -817,7 +826,7 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
             verify_emitted += own.verify_emitted;
         }
         // tokens_per_verify: ids emitted per pass that verified at least one draft (accepted drafts + the target's id).
-        out << "speculation mode " << speculation_name(options.speculation)
+        out << "speculation mode " << speculation_name(options.speculation, options.dual_sam.mode)
             << " acceptance " << accepted << '/' << drafted << " draft_passes " << draft_passes
             << " mean_accepted_length "
             << (draft_passes ? static_cast<double>(accepted) / static_cast<double>(draft_passes) : 0.0)
@@ -833,8 +842,14 @@ void run_serial_generation(const std::string& checkpoint, SerialGenerationOption
                 << (cost_prior ? " prior-bucket " + std::to_string(cost_prior->key().context_bucket) : std::string{})
                 << '\n';
     }
-    if (tokenizer && !generated.generated_tokens.empty())
-        out << "text " << tokenizer->decode(generated.generated_tokens, true) << '\n';
+    if (tokenizer && !generated.generated_tokens.empty()) {
+        const auto text = tokenizer->decode(generated.generated_tokens, true);
+        out << "text " << text << '\n';
+        if (options.loop_guard == RepetitionMode::observe)
+            out << "loop_guard " << observe_repetition(generated.generated_tokens, text).json().dump() << '\n';
+    } else if (options.loop_guard == RepetitionMode::observe) {
+        out << "loop_guard " << observe_repetition(generated.generated_tokens).json().dump() << '\n';
+    }
     if (output) output->publish();  // the run succeeded: the logits dump becomes visible under its name
 }
 
@@ -858,7 +873,7 @@ int run_serial_generation_cli(int argc, char** argv, const SerialGenerationFamil
         if (family.default_prefill_chunk) error << " [--prefill-chunk N]";
         if (family.supports_packed_decode) error << " [--packed-decode]";
         if (family.supports_speculation) error << " [--speculation " << speculation_modes << "]";
-        error << " [--generate N] [--logits FILE] [--temperature T] [--top-k K] [--top-p P] [--min-p P] [--seed N]"
+        error << " [--generate N] [--loop-guard off|observe] [--logits FILE] [--temperature T] [--top-k K] [--top-p P] [--min-p P] [--seed N]"
                  " [--qgate PROMPTS.jsonl --qgate-out DIR --qgate-setup SHA256 [--qgate-seed N] [--qgate-warmup N]"
                  " [--qgate-think-end ID] [--qgate-routes DIR] [--qgate-dry]]\n";
         return 2;

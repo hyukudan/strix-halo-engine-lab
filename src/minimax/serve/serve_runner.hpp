@@ -10,6 +10,7 @@
 #include "strix/pair/lockstep.hpp"
 #include "strix/spec/verify/pair_round.hpp"
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/serve/slot_windows.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include "strix/levers.hpp"
@@ -30,6 +31,10 @@ struct Runner {
     void quiesce() { comm.release_transport(nullptr); }
     ds::DeviceDrafter* dd = nullptr;  // DSpark drafter (both ranks), nullptr = none
     bool grouped_draft = true;
+    // The drafter's Markov chain form (STRIX_MM_MARKOV, agreed by both ranks at startup): cand.markov set = the
+    // candidate chain, one payload exchange per drafted block; nullptr = the full chain. Drafts only.
+    std::unique_ptr<ds::CandMarkov> cand_markov;
+    ms::CandChain cand;
 
     bool prefix_reuse = false;
     bool conversation = false;  // both ranks voted: resident prefills may restart mid-chunk at a reply-end frontier
@@ -189,7 +194,7 @@ struct Runner {
     Drafts draft(std::uint32_t slot, std::uint32_t anchor, std::uint64_t pos) {
         if (slot >= eng.slots() || ((contexts >> slot) & 1U) == 0) throw std::runtime_error("draft: retired drafter context");
         Drafts out;
-        out.tokens = ms::draft_block(eng, *dd, slot, anchor, pos, ds::block);
+        out.tokens = ms::draft_block(eng, *dd, slot, anchor, pos, ds::block, true, &cand);
         return out;
     }
     void draft_owned_slots(std::span<const strix::spec::pair_round::SlotDraft> lanes,
@@ -232,6 +237,27 @@ struct Runner {
                 }
             }
             static_assert(sizeof(ds::Candidate) == 2U * sizeof(std::uint32_t));
+            // Candidate chain: each lane's block in one payload exchange, lanes in slot order on both ranks. A
+            // nonfinite base logit in either half is seen by both ranks at the same lane: both stop there and run the
+            // packed full chain over the whole part (it rewrites every lane's drafts), as before.
+            if (cand.markov != nullptr) {
+                bool done = true;
+                std::uint64_t hash = ms::kChainHashSeed;
+                for (std::size_t i = 0; i < part.size() && done; ++i) {
+                    std::array<std::uint32_t, ds::block> drafted{};
+                    done = ms::cand_block(eng, cand, dd->block_logits_row(i, 0U, width), chain[i].anchor, drafted);
+                    if (!done) break;
+                    hash = ms::chain_hash(hash, drafted);
+                    std::copy_n(drafted.begin(), chain[i].room, results[chain[i].slot].begin());
+                }
+                if (done) {
+                    ms::check_chains(eng, cand, hash);
+                    ++packed_draft_passes;
+                    packed_draft_lanes += part.size();
+                    packed_draft_max = std::max(packed_draft_max, part.size());
+                    continue;
+                }
+            }
             pair::draft_packed_chain<ds::block, kBatch, ds::Candidate>(std::span(chain).first(part.size()), results,
                 [&](std::uint32_t depth, std::span<const std::size_t> active,
                     std::span<const std::uint32_t> prev, std::span<ds::Candidate> out) {
@@ -265,10 +291,36 @@ struct Runner {
                     static_cast<unsigned long long>(packed_draft_lanes), packed_draft_max, packed_round_max,
                     grouped_draft ? 1U : 0U, static_cast<unsigned long long>(packed_pick_fences),
                     static_cast<unsigned long long>(packed_depth_exchanges));
+        const auto markov_stats = cand.markov != nullptr ? cand.markov->stats() : ds::CandMarkov::Stats{};
+        std::printf("rank %u: MiniMax dspark markov %s blocks=%llu fallbacks=%llu checks=%llu gate=%s host-waits=%llu "
+                    "refused=%llu\n", eng.rank(),
+                    cand.markov != nullptr ? "cand" : "full", static_cast<unsigned long long>(cand.blocks),
+                    static_cast<unsigned long long>(cand.fallbacks), static_cast<unsigned long long>(cand.checks),
+                    cand.markov != nullptr && cand.markov->device_gate() ? "device" : "host",
+                    static_cast<unsigned long long>(markov_stats.waits), static_cast<unsigned long long>(markov_stats.refused));
+        if (dd != nullptr)
+            std::printf("rank %u: MiniMax dspark tp2 %s exchanges=%llu\n", eng.rank(),
+                        strix::spec::dspark::output_split::name(dd->split()),
+                        static_cast<unsigned long long>(dd->split_exchanges()));
     }
     std::uint64_t packed_draft_passes = 0, packed_draft_lanes = 0;
     std::uint64_t packed_pick_fences = 0, packed_depth_exchanges = 0;
     std::size_t packed_draft_max = 0, packed_round_max = 0;
+    // Scored passes call this before the next forward can overwrite last_taps().
+    bool commit_taps(std::span<const mm::Row> rows, std::uint64_t append,
+                     std::span<const strix::session::SlotRows> lanes, std::span<const std::uint32_t> keep) {
+        if (!dd || (append & ~contexts)) throw std::logic_error("sampled step: retired drafter context");
+        bool published = false;
+        sv::for_each_kept_slot("minimax sampled step", lanes, keep,
+            [&](std::uint32_t slot, std::size_t offset, std::uint32_t n) {
+                if ((append >> slot) & 1U) {
+                    ms::append_draft_taps(*dd, rows[offset], eng.last_taps() + offset * ds::taps * 6144, n, stage);
+                    published = true;
+                }
+            });
+        return published;
+    }
+
     // One step; then each slot of `append` gets its committed rows appended (its anchor + the drafts the target accepted:
     // the window's contiguous tap rows, before the next call overwrites them). The rows are staged and appended in one
     // batch by the slot's next block pass or after 32 rows (measurement: with the gate mostly shut every 1-row append

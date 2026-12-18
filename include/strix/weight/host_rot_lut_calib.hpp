@@ -57,10 +57,12 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -190,10 +192,11 @@ inline double softmax_uncertainty(const float* probabilities, std::size_t n) noe
 
 struct Factor {
     std::size_t k = 0;
-    std::vector<double> h;           // damped moments, full and symmetric
-    std::vector<double> u;           // upper, h^-1 = u^T u
-    std::vector<std::uint8_t> dead;  // inputs with a zero diagonal before damping (given the live mean diagonal)
-    double identity_error = 0.0;     // max |u^T u h - I|
+    std::vector<double> h;                   // damped moments, full and symmetric (in group_order when non-empty)
+    std::vector<double> u;                   // upper, h^-1 = u^T u
+    std::vector<std::uint8_t> dead;          // inputs with a zero diagonal before damping (given the live mean diagonal)
+    std::vector<std::uint32_t> group_order;  // optional block-64 act_order: solver block g -> original group group_order[g]
+    double identity_error = 0.0;             // max |u^T u h - I|
 };
 
 // Bytes verified_inverse_factor holds at its peak besides the k x k moments it is passed (moved in): three more k x k
@@ -231,26 +234,69 @@ inline Factor verified_inverse_factor(std::vector<double> h, std::size_t k, doub
         h[i * k + i] += damp * mean;
     }
     f.h = h;
-    core::gptq::cholesky_lower(h, k);  // h = L L^T
+    core::gptq::cholesky_lower(h, k, threads);  // h = L L^T
     // Column c of L^-1 (rows >= c), contiguous; then h^-1[i][j] = sum over p >= max(i, j) of Linv[p][i] Linv[p][j].
+    // Both run four sums at a time per task (independent chains in flight), each its own sequential sum in ascending p:
+    // column c of L^-1 is y[i] = -(sum over c <= p < i of L[i][p] y[p]) / L[i][i].
     std::vector<double> li(k * k, 0.0), hinv(k * k, 0.0);
-    parallel_for(k, threads, [&](std::size_t c) {
-        double* y = li.data() + c * k;
-        y[c] = 1.0 / h[c * k + c];
-        for (std::size_t i = c + 1U; i < k; ++i) {
-            double acc = 0.0;
+    parallel_for((k + 3U) / 4U, threads, [&](std::size_t task) {
+        const std::size_t c0 = task * 4U, n = std::min<std::size_t>(4U, k - c0);
+        double* y[4] = {};
+        for (std::size_t m = 0; m < n; ++m) {
+            y[m] = li.data() + (c0 + m) * k;
+            y[m][c0 + m] = 1.0 / h[(c0 + m) * k + c0 + m];
+        }
+        for (std::size_t i = c0 + 1U; i < k; ++i) {
             const double* row = h.data() + i * k;
-            for (std::size_t p = c; p < i; ++p) acc += row[p] * y[p];
-            y[i] = -acc / row[i];
+            const std::size_t above = std::min(n, i - c0);  // columns c0 .. c0 + above - 1 are above row i
+            double acc[4] = {0.0, 0.0, 0.0, 0.0};
+            const std::size_t joint = c0 + above - 1U;  // the first term every column above row i has
+            for (std::size_t p = c0; p < joint; ++p)
+                for (std::size_t m = 0; m <= p - c0; ++m) acc[m] += row[p] * y[m][p];
+            if (above == 4U) {
+                double a0 = acc[0], a1 = acc[1], a2 = acc[2], a3 = acc[3];
+                for (std::size_t p = joint; p < i; ++p) {
+                    const double r = row[p];
+                    a0 += r * y[0][p];
+                    a1 += r * y[1][p];
+                    a2 += r * y[2][p];
+                    a3 += r * y[3][p];
+                }
+                acc[0] = a0;
+                acc[1] = a1;
+                acc[2] = a2;
+                acc[3] = a3;
+            } else {
+                for (std::size_t p = joint; p < i; ++p)
+                    for (std::size_t m = 0; m < above; ++m) acc[m] += row[p] * y[m][p];
+            }
+            for (std::size_t m = 0; m < above; ++m) y[m][i] = -acc[m] / row[i];
         }
     });
+    // h^-1[i][j] for j <= i (row i is written by task i only; the upper half is filled below).
     parallel_for(k, threads, [&](std::size_t i) {
         const double* ci = li.data() + i * k;
-        for (std::size_t j = 0; j <= i; ++j) {
+        std::size_t j = 0;
+        for (; j + 4U <= i + 1U; j += 4U) {
+            const double *c0 = li.data() + j * k, *c1 = c0 + k, *c2 = c1 + k, *c3 = c2 + k;
+            double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+            for (std::size_t p = i; p < k; ++p) {
+                const double x = ci[p];
+                a0 += x * c0[p];
+                a1 += x * c1[p];
+                a2 += x * c2[p];
+                a3 += x * c3[p];
+            }
+            hinv[i * k + j] = a0;
+            hinv[i * k + j + 1U] = a1;
+            hinv[i * k + j + 2U] = a2;
+            hinv[i * k + j + 3U] = a3;
+        }
+        for (; j <= i; ++j) {
             const double* cj = li.data() + j * k;
             double acc = 0.0;
             for (std::size_t p = i; p < k; ++p) acc += ci[p] * cj[p];
-            hinv[i * k + j] = acc;  // row i is written by slice i only; the upper half is filled below
+            hinv[i * k + j] = acc;
         }
     });
     // L and L^-1 are not read again: free them before U and the check allocate (inverse_factor_bytes is this peak).
@@ -258,32 +304,42 @@ inline Factor verified_inverse_factor(std::vector<double> h, std::size_t k, doub
     std::vector<double>().swap(h);
     for (std::size_t i = 0; i < k; ++i)
         for (std::size_t j = 0; j < i; ++j) hinv[j * k + i] = hinv[i * k + j];
-    core::gptq::cholesky_lower(hinv, k);  // h^-1 = M M^T, U = M^T
+    core::gptq::cholesky_lower(hinv, k, threads);  // h^-1 = M M^T, U = M^T
     f.u.assign(k * k, 0.0);
     for (std::size_t i = 0; i < k; ++i)
         for (std::size_t j = i; j < k; ++j) f.u[i * k + j] = hinv[j * k + i];
     std::vector<double>().swap(hinv);
-    // The check: T = U h (row p = sum over q >= p of U[p][q] h[q]), then row i of U^T T = sum over p <= i of U[p][i] T[p].
+    // The check: T = U h (row p = sum over q >= p of U[p][q] h[q]), then row i of U^T T = sum over p <= i of U[p][i] T[p],
+    // each element a sequential sum (ascending q, ascending p). A task takes kRows rows and walks the columns in kRows
+    // chunks of k / kRows, so every row of h or T it reads serves kRows rows while the chunk stays in cache; the terms
+    // of an element and their order are those of one whole-row axpy per term. The maxima are taken chunk by chunk.
+    const std::size_t rows_per_task = k % 16U == 0U ? 16U : 1U, chunk = k / rows_per_task, tasks = k / rows_per_task;
     std::vector<double> t(k * k, 0.0), worst(k, 0.0);
-    parallel_for(k, threads, [&](std::size_t p) {
-        double* tp = t.data() + p * k;
-        for (std::size_t q = p; q < k; ++q) {
-            const double a = f.u[p * k + q];
-            const double* hq = f.h.data() + q * k;
-            detail::axpy(a, hq, tp, k);
-        }
+    parallel_for(tasks, threads, [&](std::size_t task) {
+        const std::size_t p0 = task * rows_per_task, p1 = p0 + rows_per_task;
+        for (std::size_t c0 = 0; c0 < k; c0 += chunk)
+            for (std::size_t q = p0; q < k; ++q) {
+                const double* hq = f.h.data() + q * k + c0;
+                for (std::size_t p = p0; p < p1 && p <= q; ++p) detail::axpy(f.u[p * k + q], hq, t.data() + p * k + c0, chunk);
+            }
     });
-    parallel_for(k, threads, [&](std::size_t i) {
-        std::vector<double> row(k, 0.0);
-        for (std::size_t p = 0; p <= i; ++p) {
-            const double a = f.u[p * k + i];
-            const double* tp = t.data() + p * k;
-            detail::axpy(a, tp, row.data(), k);
+    parallel_for(tasks, threads, [&](std::size_t task) {
+        const std::size_t i0 = task * rows_per_task, i1 = i0 + rows_per_task;
+        std::vector<double> rows(rows_per_task * chunk);  // rows i0..i1 of U^T T, columns c0..c0 + chunk
+        for (std::size_t c0 = 0; c0 < k; c0 += chunk) {
+            std::fill(rows.begin(), rows.end(), 0.0);
+            for (std::size_t p = 0; p < i1; ++p) {
+                const double* tp = t.data() + p * k + c0;
+                for (std::size_t i = std::max(i0, p); i < i1; ++i) detail::axpy(f.u[p * k + i], tp, rows.data() + (i - i0) * chunk, chunk);
+            }
+            for (std::size_t i = i0; i < i1; ++i) {
+                double* row = rows.data() + (i - i0) * chunk;
+                if (i >= c0 && i < c0 + chunk) row[i - c0] -= 1.0;
+                double m = worst[i];
+                for (std::size_t c = 0; c < chunk; ++c) m = std::max(m, std::isfinite(row[c]) ? std::fabs(row[c]) : HUGE_VAL);
+                worst[i] = m;
+            }
         }
-        row[i] -= 1.0;
-        double m = 0.0;
-        for (const double v : row) m = std::max(m, std::isfinite(v) ? std::fabs(v) : HUGE_VAL);
-        worst[i] = m;
     });
     f.identity_error = *std::max_element(worst.begin(), worst.end());
     if (!(f.identity_error < bound))
@@ -292,12 +348,158 @@ inline Factor verified_inverse_factor(std::vector<double> h, std::size_t k, doub
     return f;
 }
 
+// Fast verified inverse factor via Reverse-Cholesky + deterministic 32-probe Rademacher check:
+//   P H P = L~ L~^T  (one lower Cholesky, K^3/6 MACs)
+//   U = P L~^-1 P    (one lower triangular inversion, K^3/6 MACs; U upper, U^T U = H^-1)
+//   max_{r < 32, i < K} |(U^T (U (H z_r)) - z_r)_i| < bound  (O(K^2) Freivalds check, deterministic SplitMix64 probes)
+// Total work is K^3/3 MACs + O(K^2) vs ~5/3 K^3 MACs in verified_inverse_factor (~5x-8x faster at K = 5120).
+// Mathematically identical to verified_inverse_factor (unique SPD Cholesky factor U); differs only by ~1e-13 FP64
+// rounding and stays bitwise deterministic across thread counts and ISAs (contraction off).
+inline Factor verified_inverse_factor_reverse(std::vector<double> h, std::size_t k, double damp = kDefaultDamp, unsigned threads = 1U,
+                                              double bound = kIdentityBound) {
+    if (k == 0U || h.size() != k * k) throw std::invalid_argument("rot-lut calib: moments must be K x K");
+    Factor f;
+    f.k = k;
+    f.dead.assign(k, 0U);
+    double live_sum = 0.0;
+    std::size_t live = 0;
+    for (std::size_t i = 0; i < k; ++i) {
+        if (h[i * k + i] == 0.0) {
+            f.dead[i] = 1U;
+        } else {
+            live_sum += h[i * k + i];
+            ++live;
+        }
+    }
+    parallel_for(k, threads, [&](std::size_t i) {
+        for (std::size_t j = 0; j < i; ++j) h[j * k + i] = h[i * k + j];
+    });
+    const double mean = live != 0U ? live_sum / static_cast<double>(live) : 1.0;
+    for (std::size_t i = 0; i < k; ++i) {
+        if (f.dead[i]) h[i * k + i] = mean;
+        h[i * k + i] += damp * mean;
+    }
+    f.h = std::move(h);
+    // Reverse order: hr(i, j) = H(k - 1 - i, k - 1 - j) for lower triangle j <= i.
+    std::vector<double> hr(k * k, 0.0);
+    parallel_for(k, threads, [&](std::size_t i) {
+        const double* src = f.h.data() + (k - 1U - i) * k;
+        double* dst = hr.data() + i * k;
+        for (std::size_t j = 0; j <= i; ++j) dst[j] = src[k - 1U - j];
+    });
+    core::gptq::cholesky_lower(hr, k, threads);  // P H P = L~ L~^T
+    // Forward substitution: column c of L~^-1 (rows >= c), contiguous, four columns per task.
+    std::vector<double> li(k * k, 0.0);
+    parallel_for((k + 3U) / 4U, threads, [&](std::size_t task) {
+        const std::size_t c0 = task * 4U, n = std::min<std::size_t>(4U, k - c0);
+        double* y[4] = {};
+        for (std::size_t m = 0; m < n; ++m) {
+            y[m] = li.data() + (c0 + m) * k;
+            y[m][c0 + m] = 1.0 / hr[(c0 + m) * k + c0 + m];
+        }
+        for (std::size_t i = c0 + 1U; i < k; ++i) {
+            const double* row = hr.data() + i * k;
+            const std::size_t above = std::min(n, i - c0);
+            double acc[4] = {0.0, 0.0, 0.0, 0.0};
+            const std::size_t joint = c0 + above - 1U;
+            for (std::size_t p = c0; p < joint; ++p)
+                for (std::size_t m = 0; m <= p - c0; ++m) acc[m] += row[p] * y[m][p];
+            if (above == 4U) {
+                double a0 = acc[0], a1 = acc[1], a2 = acc[2], a3 = acc[3];
+                for (std::size_t p = joint; p < i; ++p) {
+                    const double r = row[p];
+                    a0 += r * y[0][p];
+                    a1 += r * y[1][p];
+                    a2 += r * y[2][p];
+                    a3 += r * y[3][p];
+                }
+                acc[0] = a0;
+                acc[1] = a1;
+                acc[2] = a2;
+                acc[3] = a3;
+            } else {
+                for (std::size_t p = joint; p < i; ++p)
+                    for (std::size_t m = 0; m < above; ++m) acc[m] += row[p] * y[m][p];
+            }
+            for (std::size_t m = 0; m < above; ++m) y[m][i] = -acc[m] / row[i];
+        }
+    });
+    std::vector<double>().swap(hr);
+    // U = P L~^-1 P (upper triangular): U[i][j] = L~^-1[k - 1 - i][k - 1 - j] = li[(k - 1 - j) * k + (k - 1 - i)] for j >= i.
+    f.u.assign(k * k, 0.0);
+    parallel_for(k, threads, [&](std::size_t i) {
+        double* ui = f.u.data() + i * k;
+        const std::size_t ri = k - 1U - i;
+        for (std::size_t j = i; j < k; ++j) ui[j] = li[(k - 1U - j) * k + ri];
+    });
+    std::vector<double>().swap(li);
+    // Deterministic 32-probe Rademacher verification of U^T (U (H Z)) - Z in O(K^2):
+    // Z, W, Y, V are k x 32 row-major, so H and U are each streamed once across all 32 probes.
+    constexpr std::size_t kProbes = 32U;
+    std::vector<double> z(k * kProbes), w(k * kProbes, 0.0), y(k * kProbes, 0.0);
+    std::uint64_t state = 0x517cc1b727220a95ULL ^ static_cast<std::uint64_t>(k);
+    for (std::size_t i = 0; i < k; ++i) {
+        std::uint64_t x = (state += 0x9e3779b97f4a7c15ULL);
+        x = (x ^ (x >> 30U)) * 0xbf58476d1ce4e5b9ULL;
+        x = (x ^ (x >> 27U)) * 0x94d049bb133111ebULL;
+        x ^= x >> 31U;
+        for (std::size_t r = 0; r < kProbes; ++r) z[i * kProbes + r] = ((x >> r) & 1ULL) ? 1.0 : -1.0;
+    }
+    // W = H Z
+    parallel_for(k, threads, [&](std::size_t i) {
+        const double* hi = f.h.data() + i * k;
+        double* wi = w.data() + i * kProbes;
+        for (std::size_t j = 0; j < k; ++j) detail::axpy(hi[j], z.data() + j * kProbes, wi, kProbes);
+    });
+    // Y = U W (U upper)
+    parallel_for(k, threads, [&](std::size_t p) {
+        const double* up = f.u.data() + p * k;
+        double* yp = y.data() + p * kProbes;
+        for (std::size_t q = p; q < k; ++q) detail::axpy(up[q], w.data() + q * kProbes, yp, kProbes);
+    });
+    // V = U^T Y and max |V - Z| (V[i] = sum_{p <= i} U[p][i] Y[p]), tiled by 64 columns so U is read sequentially by row.
+    constexpr std::size_t kColChunk = 64U;
+    std::vector<double> worst(k, 0.0);
+    parallel_for((k + kColChunk - 1U) / kColChunk, threads, [&](std::size_t task) {
+        const std::size_t i0 = task * kColChunk, i1 = std::min(k, i0 + kColChunk);
+        std::vector<double> v((i1 - i0) * kProbes, 0.0);
+        for (std::size_t p = 0; p < i1; ++p) {
+            const double* up = f.u.data() + p * k;
+            const double* yp = y.data() + p * kProbes;
+            for (std::size_t i = std::max(i0, p); i < i1; ++i)
+                detail::axpy(up[i], yp, v.data() + (i - i0) * kProbes, kProbes);
+        }
+        for (std::size_t i = i0; i < i1; ++i) {
+            const double* vi = v.data() + (i - i0) * kProbes;
+            const double* zi = z.data() + i * kProbes;
+            double m = 0.0;
+            for (std::size_t r = 0; r < kProbes; ++r) {
+                const double d = vi[r] - zi[r];
+                m = std::max(m, std::isfinite(d) ? std::fabs(d) : HUGE_VAL);
+            }
+            worst[i] = m;
+        }
+    });
+    f.identity_error = *std::max_element(worst.begin(), worst.end());
+    if (!(f.identity_error < bound))
+        throw std::runtime_error("rot-lut calib: inverse factor fails |U^T U H - I| < bound (" +
+                                 std::to_string(f.identity_error) + "); raise damp");
+    return f;
+}
+
+// Shrinkage target for a routed expert's moments:
+//   pooled        shrink toward the bank's pooled input moments (w1/gate and w3/up, which share the residual basis);
+//   own_diagonal  Ledoit-Wolf shrinkage toward the expert's own diagonal diag(H_e) with isotropic fallback for dead
+//                 neurons and unseen experts (w2/down_proj, whose SwiGLU hidden coordinates are unrelated across experts).
+enum class ConeTarget : unsigned { pooled = 0, own_diagonal = 1 };
+
 namespace detail {
 // The shrunk, damped moments of one expert: own(i, j) and pool(i, j) read the lower triangles (j <= i) of the expert's
-// raw squared-gate moments (not read when has_own is false) and of the bank's pooled moments; rows = the expert's row
-// count. Full, symmetric, unit mean diagonal before the damp term. One statement for every layout of the two inputs.
+// raw squared-gate moments (not read when has_own is false) and of the bank's pooled moments; effective_rows is the
+// Kish effective sample size n_eff = (sum g^2)^2 / (sum g^4) (or raw row count when gates are unavailable). Full,
+// symmetric, unit mean diagonal before the damp term. One statement for every layout of the two inputs.
 template <class Own, class Pool>
-inline std::vector<double> shrink_cone(std::size_t k, bool has_own, std::uint64_t rows, const Own& own, const Pool& pool,
+inline std::vector<double> shrink_cone(std::size_t k, bool has_own, double effective_rows, const Own& own, const Pool& pool,
                                        double tau, double damp) {
     if (!(tau >= 0.0) || !(damp >= 0.0)) throw std::invalid_argument("rot-lut calib: tau and damp must be >= 0");
     double pool_sum = 0.0, own_sum = 0.0;
@@ -307,7 +509,7 @@ inline std::vector<double> shrink_cone(std::size_t k, bool has_own, std::uint64_
     if (has_own)
         for (std::size_t i = 0; i < k; ++i) own_sum += own(i, i);
     const double raw_mean = has_own ? own_sum / static_cast<double>(k) : 0.0;
-    const double n = raw_mean > 0.0 ? static_cast<double>(rows) : 0.0;
+    const double n = (raw_mean > 0.0 && effective_rows > 0.0) ? effective_rows : 0.0;
     const double share = n + tau > 0.0 ? n / (n + tau) : 0.0;
     const double a = raw_mean > 0.0 ? share / raw_mean : 0.0, b = (1.0 - share) / pool_mean;
     std::vector<double> h(k * k);
@@ -319,19 +521,89 @@ inline std::vector<double> shrink_cone(std::size_t k, bool has_own, std::uint64_
     for (std::size_t i = 0; i < k; ++i) h[i * k + i] += damp;
     return h;
 }
+
+// Ledoit-Wolf shrinkage of an expert's own moments toward its own diagonal diag(H_e):
+//   H~_e = alpha * (H_e / live_mean) + (1 - alpha) * (diag(H_e) / live_mean) + damp * I,  alpha = n_eff / (n_eff + tau)
+// Dead neurons (zero diagonal) receive 1.0 + damp with zero off-diagonals; an unseen expert receives (1.0 + damp) * I.
+template <class Own>
+inline std::vector<double> shrink_cone_own_diagonal(std::size_t k, bool has_own, double effective_rows, const Own& own,
+                                                    double tau, double damp) {
+    if (!(tau >= 0.0) || !(damp >= 0.0)) throw std::invalid_argument("rot-lut calib: tau and damp must be >= 0");
+    std::vector<double> h(k * k, 0.0);
+    double live_sum = 0.0;
+    std::size_t live = 0;
+    if (has_own) {
+        for (std::size_t i = 0; i < k; ++i) {
+            const double d = own(i, i);
+            if (d > 0.0) {
+                live_sum += d;
+                ++live;
+            }
+        }
+    }
+    if (live == 0U) {
+        for (std::size_t i = 0; i < k; ++i) h[i * k + i] = 1.0 + damp;
+        return h;
+    }
+    const double live_mean = live_sum / static_cast<double>(live);
+    const double n = effective_rows > 0.0 ? effective_rows : 0.0;
+    const double alpha = n + tau > 0.0 ? n / (n + tau) : 0.0;
+    const double off_scale = alpha / live_mean;
+    for (std::size_t i = 0; i < k; ++i) {
+        const double di = own(i, i);
+        h[i * k + i] = (di > 0.0 ? di / live_mean : 1.0) + damp;
+        if (off_scale != 0.0 && di > 0.0) {
+            for (std::size_t j = 0; j < i; ++j) {
+                const double v = own(j, j) > 0.0 ? off_scale * own(i, j) : 0.0;
+                h[i * k + j] = h[j * k + i] = v;
+            }
+        }
+    }
+    return h;
+}
 }  // namespace detail
 
-// The same shrinkage from moments already accumulated as full k x k matrices with the lower triangle filled (the layout
-// of a calibration statistics file): `own` the expert's squared-gate moments over `rows` rows (empty: an expert that
-// got none), `pooled` the moments of every input row of the bank. Pass the result to verified_inverse_factor with
-// damp = 0.
-inline std::vector<double> shrink_cone_moments(const std::vector<double>& own, std::uint64_t rows, const std::vector<double>& pooled,
-                                               std::size_t k, double tau, double damp = kDefaultDamp) {
-    if (k == 0U || pooled.size() != k * k || (!own.empty() && own.size() != k * k))
+// Shrinkage from full k x k moments with an explicit Kish effective sample size `effective_rows` (for ConeTarget::own_diagonal,
+// `pooled` is ignored and may be empty). Pass the result to verified_inverse_factor with damp = 0.
+inline std::vector<double> shrink_cone_moments_effective(const std::vector<double>& own, double effective_rows,
+                                                         const std::vector<double>& pooled, std::size_t k, double tau,
+                                                         double damp = kDefaultDamp, ConeTarget target = ConeTarget::pooled) {
+    if (k == 0U || (!own.empty() && own.size() != k * k) || (target == ConeTarget::pooled && pooled.size() != k * k))
         throw std::invalid_argument("rot-lut calib: cone moments must be K x K");
+    if (target == ConeTarget::own_diagonal)
+        return detail::shrink_cone_own_diagonal(
+            k, !own.empty(), effective_rows, [&own, k](std::size_t i, std::size_t j) { return own[i * k + j]; }, tau, damp);
     return detail::shrink_cone(
-        k, !own.empty(), rows, [&own, k](std::size_t i, std::size_t j) { return own[i * k + j]; },
+        k, !own.empty(), effective_rows, [&own, k](std::size_t i, std::size_t j) { return own[i * k + j]; },
         [&pooled, k](std::size_t i, std::size_t j) { return pooled[i * k + j]; }, tau, damp);
+}
+
+// The same shrinkage from packed float32 lower-triangle moments (width * (width + 1) / 2 elements, row-major j <= i,
+// the layout of calib::MomentLayout::packed_lower) with an explicit Kish effective sample size `effective_rows`.
+// Bit-identical to shrink_cone_moments_effective on widened full K x K double matrices, without allocating them.
+inline std::vector<double> shrink_cone_moments_packed(std::span<const float> own_packed, double effective_rows,
+                                                      std::span<const float> pooled_packed, std::size_t k, double tau,
+                                                      double damp = kDefaultDamp, ConeTarget target = ConeTarget::pooled) {
+    const std::size_t packed = k * (k + 1U) / 2U;
+    if (k == 0U || (!own_packed.empty() && own_packed.size() != packed) ||
+        (target == ConeTarget::pooled && pooled_packed.size() != packed))
+        throw std::invalid_argument("rot-lut calib: packed cone moments must have K*(K+1)/2 elements");
+    const auto read_own = [own_packed](std::size_t i, std::size_t j) {
+        return static_cast<double>(own_packed[i * (i + 1U) / 2U + j]);
+    };
+    if (target == ConeTarget::own_diagonal)
+        return detail::shrink_cone_own_diagonal(k, !own_packed.empty(), effective_rows, read_own, tau, damp);
+    const auto read_pool = [pooled_packed](std::size_t i, std::size_t j) {
+        return static_cast<double>(pooled_packed[i * (i + 1U) / 2U + j]);
+    };
+    return detail::shrink_cone(k, !own_packed.empty(), effective_rows, read_own, read_pool, tau, damp);
+}
+
+// The same shrinkage from moments accumulated as full k x k matrices (the layout of a statistics file) using raw `rows`.
+inline std::vector<double> shrink_cone_moments(const std::vector<double>& own, std::uint64_t rows, const std::vector<double>& pooled,
+                                               std::size_t k, double tau, double damp = kDefaultDamp,
+                                               ConeTarget target = ConeTarget::pooled) {
+    return shrink_cone_moments_effective(own, static_cast<double>(rows), pooled, k, tau, damp, target);
 }
 
 // Per-expert squared-gate moments of one routed bank with shrinkage towards the bank's pooled moments. Raw and pooled
@@ -353,6 +625,28 @@ public:
         if (expert >= experts_) throw std::out_of_range("rot-lut calib: expert");
         return in_window(expert) ? count_[expert - first_] : 0U;
     }
+    // Kish effective sample size n_eff = (sum g^2)^2 / (sum g^4) <= rows for `expert` inside the current window.
+    [[nodiscard]] double effective_rows(std::size_t expert) const {
+        if (expert >= experts_) throw std::out_of_range("rot-lut calib: expert");
+        if (!in_window(expert)) return 0.0;
+        const std::size_t slot = expert - first_;
+        const double s1 = sum_w_[slot], s2 = sum_w2_[slot];
+        return s2 > 0.0 ? (s1 * s1) / s2 : 0.0;
+    }
+    [[nodiscard]] double sum_w(std::size_t expert) const {
+        if (expert >= experts_) throw std::out_of_range("rot-lut calib: expert");
+        return in_window(expert) ? sum_w_[expert - first_] : 0.0;
+    }
+    [[nodiscard]] double sum_w2(std::size_t expert) const {
+        if (expert >= experts_) throw std::out_of_range("rot-lut calib: expert");
+        return in_window(expert) ? sum_w2_[expert - first_] : 0.0;
+    }
+    [[nodiscard]] std::span<const double> raw_packed(std::size_t expert) const {
+        require_window(expert);
+        if (released_[expert - first_]) throw std::logic_error("rot-lut calib: expert already released");
+        return raw_[expert - first_];
+    }
+    [[nodiscard]] std::span<const double> pooled_packed() const noexcept { return pooled_; }
     [[nodiscard]] std::uint64_t pooled_rows() const noexcept { return pooled_rows_; }
     [[nodiscard]] bool pooled_sealed() const noexcept { return sealed_; }
 
@@ -364,6 +658,8 @@ public:
         first_ = first;
         raw_.assign(count, {});
         count_.assign(count, 0U);
+        sum_w_.assign(count, 0.0);
+        sum_w2_.assign(count, 0.0);
         released_.assign(count, 0U);
     }
     // One input row of the bank, whoever it was routed to (the pool every expert borrows from). Ignored once sealed.
@@ -379,8 +675,11 @@ public:
         if (!in_window(expert)) return;
         const std::size_t slot = expert - first_;
         if (released_[slot]) throw std::logic_error("rot-lut calib: expert already released");
-        accumulate_weighted_packed(x, k_, gate * gate, raw_[slot]);
+        const double w = gate * gate;
+        accumulate_weighted_packed(x, k_, w, raw_[slot]);
         ++count_[slot];
+        sum_w_[slot] += w;
+        sum_w2_[slot] += w * w;
     }
     // Frees the raw moments of a coded expert; shrunk(expert) throws afterwards.
     void release(std::size_t expert) {
@@ -388,14 +687,20 @@ public:
         std::vector<double>().swap(raw_[expert - first_]);
         released_[expert - first_] = 1U;
     }
-    // Shrunk, damped moments of one expert in the window: full, symmetric, unit mean diagonal before the damp term.
-    [[nodiscard]] std::vector<double> shrunk(std::size_t expert, double tau, double damp = kDefaultDamp) const {
+    // Shrunk, damped moments of one expert in the window using Kish n_eff: full, symmetric, unit mean diagonal before
+    // the damp term. Use ConeTarget::own_diagonal for down_proj/w2 banks whose hidden coordinates are per-expert.
+    [[nodiscard]] std::vector<double> shrunk(std::size_t expert, double tau, double damp = kDefaultDamp,
+                                             ConeTarget target = ConeTarget::pooled) const {
         require_window(expert);
         if (released_[expert - first_]) throw std::logic_error("rot-lut calib: expert already released");
-        if (pooled_rows_ == 0U) throw std::runtime_error("rot-lut calib: routed bank without pooled rows");
         const auto& raw = raw_[expert - first_];
+        const double neff = effective_rows(expert);
+        if (target == ConeTarget::own_diagonal)
+            return detail::shrink_cone_own_diagonal(
+                k_, !raw.empty(), neff, [&raw](std::size_t i, std::size_t j) { return raw[detail::tri(i) + j]; }, tau, damp);
+        if (pooled_rows_ == 0U) throw std::runtime_error("rot-lut calib: routed bank without pooled rows");
         return detail::shrink_cone(
-            k_, !raw.empty(), count_[expert - first_], [&raw](std::size_t i, std::size_t j) { return raw[detail::tri(i) + j]; },
+            k_, !raw.empty(), neff, [&raw](std::size_t i, std::size_t j) { return raw[detail::tri(i) + j]; },
             [this](std::size_t i, std::size_t j) { return pooled_[detail::tri(i) + j]; }, tau, damp);
     }
 
@@ -408,6 +713,7 @@ private:
     std::size_t k_, experts_, first_ = 0;
     std::vector<std::vector<double>> raw_;  // packed lower triangles of the window, empty until a row arrives
     std::vector<std::uint64_t> count_;
+    std::vector<double> sum_w_, sum_w2_;  // sum(g^2) and sum(g^4) for Kish n_eff
     std::vector<std::uint8_t> released_;
     std::vector<double> pooled_;  // packed
     std::uint64_t pooled_rows_ = 0;
@@ -502,7 +808,8 @@ private:
 // of that pass).
 template <class Replay, class Consume>
 inline BankStreamStats stream_routed_bank(std::size_t experts, std::size_t k, std::uint64_t budget_bytes, Replay&& replay,
-                                          Consume&& consume, double tau, double damp = kDefaultDamp, unsigned factor_threads = 1U) {
+                                          Consume&& consume, double tau, double damp = kDefaultDamp, unsigned factor_threads = 1U,
+                                          ConeTarget target = ConeTarget::pooled) {
     if (experts == 0U || k == 0U) throw std::invalid_argument("rot-lut calib: empty routed bank");
     const BankWindowPlan plan = plan_bank_window(experts, k, budget_bytes, factor_threads);
     if (plan.window == 0U)
@@ -526,7 +833,7 @@ inline BankStreamStats stream_routed_bank(std::size_t experts, std::size_t k, st
                                      " in the first pass; replay must repeat the same stream");
         }
         for (std::size_t e = first; e < first + count; ++e) {
-            consume(e, bank.shrunk(e, tau, damp));
+            consume(e, bank.shrunk(e, tau, damp, target));
             bank.release(e);
         }
     }
@@ -537,6 +844,12 @@ inline BankStreamStats stream_routed_bank(std::size_t experts, std::size_t k, st
 // Levels.
 
 namespace detail {
+
+// c ? a : b by bit masks, so that the choice is never a branch.
+inline double select(bool c, double a, double b) noexcept {
+    const std::uint64_t mask = std::uint64_t{0} - static_cast<std::uint64_t>(c);
+    return std::bit_cast<double>((std::bit_cast<std::uint64_t>(a) & mask) | (std::bit_cast<std::uint64_t>(b) & ~mask));
+}
 
 // The signed levels of a table in ascending order with their codes.
 template <unsigned Bits>
@@ -553,6 +866,12 @@ struct Levels {
             value[S::levels + i] = static_cast<double>(h.table[i]);
             code[S::levels + i] = static_cast<std::uint8_t>(i);
         }
+        for (unsigned c = 0; c < kCells; ++c) {
+            const double centre = (static_cast<double>(c) - 511.5) * 0.5;
+            near_cell[c] = static_cast<std::uint8_t>(nearest(centre));
+            below_cell[c] = static_cast<std::uint8_t>(below(centre));
+        }
+        for (unsigned u = 0; u < kUnits; ++u) below_unit[u] = static_cast<std::uint8_t>(below(static_cast<double>(u) - 256.0));
     }
     // Largest index whose level is <= x, clamped to [0, count - 2]: x lies between it and the next (or outside both).
     [[nodiscard]] unsigned below(double x) const noexcept {
@@ -568,7 +887,50 @@ struct Levels {
         const unsigned lo = below(x);
         return x - value[lo] <= value[lo + 1U] - x ? lo : lo + 1U;
     }
+
+    // Exact fast forms of nearest(x / s), below(y / s) and below(q), equal to those calls for every input (no division
+    // and no search on the common path). Every level is an integer in [-127, 127] (Header), so the answer of below()
+    // changes only where its argument crosses an integer, and that of nearest() only within 2^-44 of a multiple of 1/2
+    // (the midpoints; the rounding of its two differences, both below 2^9, moves the decision by no more than that).
+    // The quotient is formed as x * r with r = 1 / s rounded: within 3 * 2^-53 of x / s relative, under 2^-42 for
+    // |x / s| < 256, far inside the 2^-16 margin kept from every edge of its half-unit cell, whose answer is precomputed
+    // at the cell centre. A quotient inside the margin, or NaN, takes the original division and search; beyond +-255
+    // every level and midpoint lies on one side of it. below_floor reads the unit cell [floor(q), floor(q) + 1).
+    static constexpr unsigned kCells = 1024U, kUnits = 512U;
+    static constexpr double kEdge = 0x1p-16;
+    std::array<std::uint8_t, kCells> near_cell{}, below_cell{};  // cell c: 2 q in [c - 512, c - 511)
+    std::array<std::uint8_t, kUnits> below_unit{};               // unit u: q in [u - 256, u - 255)
+
+    [[nodiscard]] unsigned nearest_quotient(double x, double s, double r) const noexcept {
+        const std::uint32_t c = cell(x * r);
+        return c != kNoCell ? near_cell[c] : nearest(x / s);
+    }
+    [[nodiscard]] unsigned below_quotient(double y, double s, double r) const noexcept {
+        const std::uint32_t c = cell(y * r);
+        return c != kNoCell ? below_cell[c] : below(y / s);
+    }
+    // Half-unit cell of an approximate quotient q, or kNoCell when q is NaN or within the margin of a cell edge. q is
+    // clamped to +-255.75, the centres of the end cells, whose answers are those of every quotient beyond +-255.
+    static constexpr std::uint32_t kNoCell = 0xffffffffU;
+    [[nodiscard]] static std::uint32_t cell(double q) noexcept {
+        constexpr double kClamp = 255.75;
+        if (q != q) return kNoCell;
+        const double low = q > -kClamp ? q : -kClamp;
+        const double t = 2.0 * (low < kClamp ? low : kClamp) + 512.0;
+        const auto c = static_cast<std::uint32_t>(t);
+        const double f = t - static_cast<double>(c);
+        return f > kEdge && f < 1.0 - kEdge ? c : kNoCell;
+    }
+    [[nodiscard]] unsigned below_floor(double q) const noexcept {
+        if (q >= -256.0 && q < 256.0) {
+            int c = static_cast<int>(q);
+            if (static_cast<double>(c) > q) --c;
+            return below_unit[static_cast<unsigned>(c + 256)];
+        }
+        return below(q);
+    }
 };
+static_assert(Storage<6>::levels * 2U <= 255U, "level indices fit the cell tables");
 
 inline double generalised_gaussian_kurtosis(double beta) noexcept {
     return std::exp(std::lgamma(5.0 / beta) + std::lgamma(1.0 / beta) - 2.0 * std::lgamma(3.0 / beta));
@@ -663,9 +1025,11 @@ public:
              const std::vector<std::uint32_t>& order, const Options& options)
         : levels_(header), k_(k), factor_(factor), diagonal_(diagonal), order_(order), options_(options),
           w_(k), work_(k), level_(k), error_(k), g_(k), a_(k), ha_(k), kept_g_(k), start_g_(k), index_(k), tier_(k / kGroup),
-          kept_index_(k), kept_tier_(k / kGroup), start_index_(k), start_tier_(k / kGroup) {
+          kept_index_(k), kept_tier_(k / kGroup), start_index_(k), start_tier_(k / kGroup), hint_(k / kGroup) {
         if (options.scale_points == 0U || options.scale_points > kMaxScalePoints)
             throw std::invalid_argument("rot-lut calib: scale_points must be 1 .. 9");
+        // A tier's sum may stop once it can no longer win only when no term is negative (weights >= 0, not NaN).
+        for (std::size_t j = 0; j < k && prune_; ++j) prune_ = weight(j) >= 0.0;
     }
 
     void run(const float* source, std::uint8_t* tiles, float& row_scale, RowTrace* trace) {
@@ -684,6 +1048,15 @@ public:
             std::fill(tier_.begin(), tier_.end(), std::uint8_t{0});
         } else {
             const bool feedback = options_.feedback && factor_ != nullptr;
+            // First tier tried per group (speed only, never the result): the smallest scale that keeps the group's
+            // peak at or under the top level.
+            for (std::size_t g = 0; g < k_ / kGroup; ++g) {
+                double group_peak = 0.0;
+                for (std::size_t j = g * kGroup; j < (g + 1U) * kGroup; ++j) group_peak = std::max(group_peak, std::fabs(w_[j]));
+                unsigned t = 0;
+                while (t + 1U < kTiers && static_cast<double>(tier_value(t + 1U)) * peak >= group_peak) ++t;
+                hint_[g] = static_cast<std::uint8_t>(t);
+            }
             scale_ = start_scale(full_scale);
             const float start = scale_;
             code_pass(feedback);
@@ -773,30 +1146,74 @@ private:
             y[i] += a * weight(i);
         }
     }
-    // Tier of a group for the given (error-updated) values under row scale `scale`: least diagonal-weighted error of
-    // the nearest levels, ties to the larger scale. error (optional) receives that least error.
-    [[nodiscard]] std::uint8_t choose_tier(const double* values, std::size_t first, double scale, double* error = nullptr) const noexcept {
-        double best = HUGE_VAL;
-        std::uint8_t tier = 0;
+    // sigma_[t] = scale * tier_value(t) (the products sigma() and the tier searches form) and inverse_[t] = 1 / sigma_[t]
+    // for the row scale `scale`; recomputed only when the scale changes.
+    void tier_scales(double scale) noexcept {
+        if (scale == sigma_base_) return;
+        sigma_base_ = scale;
         for (unsigned t = 0; t < kTiers; ++t) {
-            const double s = scale * static_cast<double>(tier_value(t));
-            double e = 0.0;
-            for (std::size_t j = first; j < first + kGroup; ++j) {
-                const double d = values[j] - s * levels_.value[levels_.nearest(values[j] / s)];
-                e += weight(j) * d * d;
+            sigma_[t] = scale * static_cast<double>(tier_value(t));
+            inverse_[t] = 1.0 / sigma_[t];
+        }
+    }
+    // Tier of a group for the given (error-updated) values under row scale `scale`: least diagonal-weighted error of
+    // the nearest levels, ties to the larger scale (the smaller tier). error (optional) receives that least error.
+    // Every tier's error is the sequential sum over the group's 32 elements; the group's hint tier is summed first and
+    // another tier stops once its running sum can no longer win (no term is negative, so a sum never decreases): the
+    // same tier and error as summing all sixteen in ascending order and keeping a strictly lower one.
+    [[nodiscard]] std::uint8_t choose_tier(const double* values, std::size_t first, double scale, double* error = nullptr) noexcept {
+        tier_scales(scale);
+        const std::size_t group = first / kGroup;
+        const unsigned hint = hint_[group];
+        double best = HUGE_VAL;
+        unsigned tier = 0;
+        double e = 0.0;
+        for (std::size_t j = first; j < first + kGroup; ++j) {
+            const double d = values[j] - sigma_[hint] * levels_.value[levels_.nearest_quotient(values[j], sigma_[hint], inverse_[hint])];
+            e += weight(j) * d * d;
+        }
+        if (e < best) {
+            best = e;
+            tier = hint;
+        }
+        // The other fifteen side by side, each its own sum; every four elements a tier that can no longer beat the
+        // hint (its sum above it, or equal with a larger tier) leaves. The rest are complete sums, taken in ascending order.
+        std::array<double, kTiers> sum{};
+        std::array<std::uint8_t, kTiers> live{};
+        unsigned count = 0;
+        for (unsigned t = 0; t < kTiers; ++t)
+            if (t != hint) live[count++] = static_cast<std::uint8_t>(t);
+        for (std::size_t j = first; j < first + kGroup && count != 0U; ++j) {
+            const double x = values[j], wj = weight(j);
+            for (unsigned i = 0; i < count; ++i) {
+                const unsigned t = live[i];
+                const double d = x - sigma_[t] * levels_.value[levels_.nearest_quotient(x, sigma_[t], inverse_[t])];
+                sum[t] += wj * d * d;
             }
-            if (e < best) {
-                best = e;
-                tier = static_cast<std::uint8_t>(t);
+            if (prune_ && (j - first) % 4U == 3U) {
+                unsigned kept = 0;
+                for (unsigned i = 0; i < count; ++i) {
+                    const unsigned t = live[i];
+                    if (!(sum[t] > best || (sum[t] == best && t > tier))) live[kept++] = static_cast<std::uint8_t>(t);
+                }
+                count = kept;
             }
         }
+        for (unsigned i = 0; i < count; ++i) {
+            const unsigned t = live[i];
+            if (sum[t] < best || (sum[t] == best && t < tier)) {
+                best = sum[t];
+                tier = t;
+            }
+        }
+        hint_[group] = static_cast<std::uint8_t>(tier);
         if (error) *error = best;
-        return tier;
+        return static_cast<std::uint8_t>(tier);
     }
     // (S): the start scale. Every candidate is judged by the diagonal-weighted error of nearest-level coding with the
     // best tier per group; the largest scale wins a tie. A scale below peak / top level clips the largest weights to
     // the top level and moves the grid of every group by a fraction of a tier step.
-    [[nodiscard]] float start_scale(float full_scale) const noexcept {
+    [[nodiscard]] float start_scale(float full_scale) noexcept {
         float best_scale = full_scale;
         double best = HUGE_VAL;
         for (unsigned i = 0; i < options_.scale_points; ++i) {
@@ -838,8 +1255,9 @@ private:
         work_ = w_;
         for (std::size_t i = 0; i < k_; ++i) {
             if (i % kGroup == 0U) tier_[i / kGroup] = choose_tier(work_.data(), i, static_cast<double>(scale_));
-            const double s = sigma(i / kGroup);
-            index_[i] = static_cast<std::uint8_t>(levels_.nearest(work_[i] / s));
+            const unsigned t = tier_[i / kGroup];
+            const double s = sigma_[t];  // sigma(i / kGroup): choose_tier set the products for scale_
+            index_[i] = static_cast<std::uint8_t>(levels_.nearest_quotient(work_[i], s, inverse_[t]));
             if (!feedback) continue;
             const double* ui = factor_->u.data() + i * k_;
             const double err = (work_[i] - s * levels_.value[index_[i]]) / ui[i];
@@ -896,6 +1314,11 @@ private:
     void refit_tiers() {
         const double s = static_cast<double>(scale_);
         if (!(s > 0.0)) return;
+        tier_scales(s);
+        if (!factor_) {
+            refit_tiers_diagonal(s);
+            return;
+        }
         std::array<double, kGroup * kGroup> block{};  // H over the group, row a at kGroup a
         std::array<double, kGroup> r{}, q0{}, delta{}, best_delta{};
         std::array<std::uint8_t, kGroup> pick{}, best_pick{};
@@ -911,7 +1334,7 @@ private:
             std::uint8_t best_tier = tier_[g];
             for (unsigned n = 0; n < kTiers; ++n) {
                 const unsigned t = n == 0U ? tier_[g] : n <= tier_[g] ? n - 1U : n;
-                const double sig = s * static_cast<double>(tier_value(t));
+                const double sig = sigma_[t], inverse = inverse_[t];  // s * tier_value(t)
                 for (unsigned a = 0; a < kGroup; ++a) r[a] = g_[first + a];
                 double change = 0.0;
                 for (unsigned a = 0; a < kGroup; ++a) {
@@ -920,7 +1343,9 @@ private:
                     unsigned choice = 0;
                     double step = 0.0, step_change = HUGE_VAL;
                     if (hjj > 0.0) {
-                        const unsigned lo = levels_.below((q0[a] - r[a] / hjj) / sig);
+                        // r / 1 is r exactly: the plain squared error skips the division.
+                        const double target = q0[a] - (hjj == 1.0 ? r[a] : r[a] / hjj);
+                        const unsigned lo = levels_.below_quotient(target, sig, inverse);
                         for (unsigned candidate = lo; candidate <= lo + 1U; ++candidate) {
                             const double d = sig * levels_.value[candidate] - q0[a];
                             const double c = 2.0 * d * r[a] + d * d * hjj;
@@ -931,7 +1356,7 @@ private:
                             }
                         }
                     } else {  // an input without energy: the nearest level of the weight itself
-                        choice = levels_.nearest(w_[j] / sig);
+                        choice = levels_.nearest_quotient(w_[j], sig, inverse);
                         step = sig * levels_.value[choice] - q0[a];
                         step_change = 2.0 * step * r[a];
                     }
@@ -958,6 +1383,73 @@ private:
             energy_ += best;
         }
     }
+    // refit_tiers without moments (H diagonal): a coordinate's step never moves the gradient of another, so the picks
+    // of a tier do not depend on each other and every tier's change is formed side by side, coordinate by coordinate.
+    // Each change is still the sum over the group in ascending K, every pick the same two-candidate choice, and the
+    // tier is chosen in the same order: the codes, tiers and error of refit_tiers' loop.
+    void refit_tiers_diagonal(double s) {
+        std::array<std::array<double, kGroup>, kTiers> delta{};
+        std::array<std::array<std::uint8_t, kGroup>, kTiers> pick{};
+        std::array<double, kTiers> change{};
+        for (std::size_t g = 0; g < k_ / kGroup; ++g) {
+            const std::size_t first = g * kGroup;
+            const double current = s * static_cast<double>(tier_value(tier_[g]));
+            change.fill(0.0);
+            for (unsigned a = 0; a < kGroup; ++a) {
+                const std::size_t j = first + a;
+                const double q0 = current * levels_.value[index_[j]], r = g_[j], hjj = weight(j);
+                if (hjj > 0.0) {
+                    const double target = q0 - (hjj == 1.0 ? r : r / hjj);
+                    for (unsigned t = 0; t < kTiers; ++t) {
+                        const double sig = sigma_[t];
+                        const unsigned lo = levels_.below_quotient(target, sig, inverse_[t]);
+                        const double d0 = sig * levels_.value[lo] - q0, d1 = sig * levels_.value[lo + 1U] - q0;
+                        const double c0 = 2.0 * d0 * r + d0 * d0 * hjj, c1 = 2.0 * d1 * r + d1 * d1 * hjj;
+                        // lo when its change is below HUGE_VAL, then lo + 1 when strictly below that (a select by
+                        // masks: the outcome is data, and a branch on it is mispredicted half the time).
+                        if (c0 < HUGE_VAL) {
+                            const bool hi = c1 < c0;
+                            pick[t][a] = static_cast<std::uint8_t>(lo + static_cast<unsigned>(hi));
+                            delta[t][a] = select(hi, d1, d0);
+                            change[t] += select(hi, c1, c0);
+                        } else {
+                            const bool hi = c1 < HUGE_VAL;
+                            pick[t][a] = static_cast<std::uint8_t>(hi ? lo + 1U : 0U);
+                            delta[t][a] = hi ? d1 : 0.0;
+                            change[t] += hi ? c1 : HUGE_VAL;
+                        }
+                    }
+                } else {  // an input without energy: the nearest level of the weight itself
+                    for (unsigned t = 0; t < kTiers; ++t) {
+                        const double sig = sigma_[t];
+                        const unsigned choice = levels_.nearest_quotient(w_[j], sig, inverse_[t]);
+                        const double step = sig * levels_.value[choice] - q0;
+                        pick[t][a] = static_cast<std::uint8_t>(choice);
+                        delta[t][a] = step;
+                        change[t] += 2.0 * step * r;
+                    }
+                }
+            }
+            double best = 0.0;
+            bool found = false;
+            unsigned best_tier = tier_[g];
+            for (unsigned n = 0; n < kTiers; ++n) {
+                const unsigned t = n == 0U ? tier_[g] : n <= tier_[g] ? n - 1U : n;
+                if (change[t] < best) {
+                    best = change[t];
+                    best_tier = t;
+                    found = true;
+                }
+            }
+            if (!found) continue;
+            for (unsigned a = 0; a < kGroup; ++a) {
+                if (delta[best_tier][a] != 0.0) axpy_row(delta[best_tier][a], first + a, g_);
+                index_[first + a] = pick[best_tier][a];
+            }
+            tier_[g] = static_cast<std::uint8_t>(best_tier);
+            energy_ += best;
+        }
+    }
     // (B) tiers with the codes kept: for one group with levels u, E(alpha) = const + 2 s alpha u^T H r +
     // s^2 alpha^2 u^T H u, r the error without the group. All sixteen tiers are evaluated; the current one stays unless
     // another is strictly lower.
@@ -965,7 +1457,11 @@ private:
         const double s = static_cast<double>(scale_);
         for (std::size_t g = 0; g < k_ / kGroup; ++g) {
             const std::size_t first = g * kGroup;
-            std::fill(ha_.begin(), ha_.end(), 0.0);
+            // Without moments H is diagonal: ha_ is zero outside the group and the update below adds step * +0 there,
+            // which leaves every entry of g_ as it is (g_ never holds -0: it starts at +0 and only ever has values
+            // added to it, and a round-to-nearest sum is -0 only when both terms are). Both stay within the group.
+            const std::size_t span = factor_ ? k_ : kGroup, base = factor_ ? 0U : first;
+            std::fill(ha_.begin() + static_cast<std::ptrdiff_t>(base), ha_.begin() + static_cast<std::ptrdiff_t>(base + span), 0.0);
             for (std::size_t j = first; j < first + kGroup; ++j) axpy_row(levels_.value[index_[j]], j, ha_);
             const double current = static_cast<double>(tier_value(tier_[g]));
             double p = 0.0, c = 0.0;
@@ -986,7 +1482,7 @@ private:
             }
             if (tier == tier_[g]) continue;
             const double step = s * (static_cast<double>(tier_value(tier)) - current);
-            axpy(step, ha_.data(), g_.data(), k_);
+            axpy(step, ha_.data() + base, g_.data() + base, span);
             energy_ += best - cost(current);
             tier_[g] = tier;
         }
@@ -998,7 +1494,7 @@ private:
             const double s = sigma(i / kGroup), hii = weight(i);
             if (!(s > 0.0) || !(hii > 0.0)) continue;
             const double here = levels_.value[index_[i]];
-            const unsigned lo = levels_.below(here - g_[i] / (hii * s));
+            const unsigned lo = levels_.below_floor(here - g_[i] / (hii * s));
             double best = 0.0;
             unsigned pick = index_[i];
             for (unsigned candidate = lo; candidate <= lo + 1U; ++candidate) {
@@ -1023,9 +1519,12 @@ private:
     const std::vector<std::uint32_t>& order_;
     Options options_;
     std::vector<double> w_, work_, level_, error_, g_, a_, ha_, kept_g_, start_g_;
-    std::vector<std::uint8_t> index_, tier_, kept_index_, kept_tier_, start_index_, start_tier_;
+    std::vector<std::uint8_t> index_, tier_, kept_index_, kept_tier_, start_index_, start_tier_, hint_;
+    std::array<double, kTiers> sigma_{}, inverse_{};
+    double sigma_base_ = std::numeric_limits<double>::quiet_NaN();  // the scale of sigma_ (NaN: none yet)
     float scale_ = 0.0F;
     double energy_ = 0.0;
+    bool prune_ = true;
 };
 
 }  // namespace detail
@@ -1128,11 +1627,11 @@ inline Header<Bits> fit_table(const float* w_rot, std::size_t n, std::size_t k, 
     options.feedback = false;
     options.cd_sweeps = 1U;
     options.frozen_guard = false;  // the levels are fitted on the joint coding alone, as before the guard
+    // Each pass overwrites every row. Reuse the scratch and retain the serial merge order.
+    std::vector<std::array<double, S::levels>> row_num(count), row_den(count);
+    std::vector<double> row_error(count), magnitudes(S::levels);
     for (unsigned it = 0; it <= iterations; ++it) {
         const auto image = quantise<Bits>(rows.data(), count, k, header, nullptr, diagonal, options, threads);
-        // Per-row sums, then the rows in order: the same additions for any thread count.
-        std::vector<std::array<double, S::levels>> row_num(count), row_den(count);
-        std::vector<double> row_error(count, 0.0);
         parallel_for(count, threads, [&](std::size_t r) {
             std::array<double, S::levels> num{}, den{};
             double error = 0.0;
@@ -1163,7 +1662,6 @@ inline Header<Bits> fit_table(const float* w_rot, std::size_t n, std::size_t k, 
             best_error = error;
             best = header;
         }
-        std::vector<double> magnitudes(S::levels);
         for (unsigned i = 0; i < S::levels; ++i)
             magnitudes[i] = den[i] > 0.0 ? num[i] / den[i] : static_cast<double>(header.table[i]);
         const auto next = detail::integer_table<Bits>(magnitudes);

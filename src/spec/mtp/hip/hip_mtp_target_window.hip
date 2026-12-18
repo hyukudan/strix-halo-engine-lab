@@ -1,7 +1,7 @@
 #include "strix/hip_check.hpp"
 #include "strix/spec/mtp/hip_mtp_target_window.hpp"
 #include "strix/spec/mtp/mtp_payload_geometry.hpp"
-#include "strix/hip_generation_output.hpp"
+#include "strix/core/hip_greedy_output.hpp"
 #include "strix/hip_token_sampling.hpp"
 #include "strix/hip_setup_quiescence.hpp"
 #include "strix/hip_runtime_allocator.hpp"
@@ -25,14 +25,8 @@ void require(bool v,const char* m){if(!v)throw std::invalid_argument(m);}
 using strix::hip_check;
 std::uint64_t mul(std::uint64_t a,std::uint64_t b){if(b && a>UINT64_MAX/b)throw std::overflow_error("MTP target window payload overflow");return a*b;}
 bool same(ExecutionMemoryBinding a,ExecutionMemoryBinding b){return a.execution_identity==b.execution_identity && a.arena_base==b.arena_base && a.arena_bytes==b.arena_bytes && a.allocation_generation==b.allocation_generation;}
-void copy_session(SerialSessionContext& to,const SerialSessionContext& from){
-    require(to.arithmetic_lineage.intervals.capacity()>=from.arithmetic_lineage.intervals.size(),"MTP capture history exceeds preallocated metadata");
-    to.execution_identity=from.execution_identity;to.state_layout_identity=from.state_layout_identity;to.runtime_compatibility_identity=from.runtime_compatibility_identity;
-    to.next_position=from.next_position;to.committed_tokens=from.committed_tokens;to.health=from.health;to.state=from.state;
-    to.arithmetic_lineage.intervals.resize(from.arithmetic_lineage.intervals.size());
-    std::copy(from.arithmetic_lineage.intervals.begin(),from.arithmetic_lineage.intervals.end(),to.arithmetic_lineage.intervals.begin());
-    to.arithmetic_lineage.history_identity=from.arithmetic_lineage.history_identity;to.arithmetic_lineage.tainted=from.arithmetic_lineage.tainted;
-}
+// Lineage history is a chunked copy-on-write log: assignment shares it in O(1) without allocation.
+void copy_session(SerialSessionContext& to,const SerialSessionContext& from){to=from;}
 }
 struct HipMtpTargetWindowCapture::Impl {
     std::shared_ptr<const void> actual_owner;
@@ -146,8 +140,6 @@ void HipMtpTargetWindowCapture::begin(const void* source,const SerialSessionCont
         "MTP target capture base session, history, input count or capacity differs");
     for(auto token:tokens)require(token<i.vocab,"MTP window input token is outside vocabulary");
     auto lease=std::make_shared<HipMtpTargetWindowBatch::Lease>();lease->tokens.assign(tokens.begin(),tokens.end());lease->predictions.resize(i.rows);lease->recorded.resize(i.rows);
-    lease->base.arithmetic_lineage.intervals.reserve(static_cast<std::size_t>(i.policy.maximum_history_intervals));
-    lease->committed.arithmetic_lineage.intervals.reserve(static_cast<std::size_t>(i.policy.maximum_history_intervals));
     copy_session(lease->base,session);lease->epoch=++i.next_epoch;i.active=std::move(lease);
 }
 void HipMtpTargetWindowCapture::preflight_row(const ExecutionDispatchContext& c)const{
@@ -245,7 +237,16 @@ void HipMtpTargetWindowCapture::completed_before_publish(){
         // The window stream already completed (its synchronize precedes this call).
         for(std::uint32_t row=0;row<i.rows;++row) {
             const auto reply=i.device_greedy[row];
-            require(reply.status==0U && reply.token<i.vocab,"GPU greedy rows logits must all be finite and selection valid");
+            if(reply.status!=0U || reply.token>=i.vocab) {
+                // Keep the stable prefix; name the row and the merged status bits (lockstep: 1 rank0 non-finite,
+                // 2 rank1 non-finite, 4 ticket drift) so padding rows, one-rank NaNs and drift are distinguishable.
+                char detail[192];
+                std::snprintf(detail,sizeof(detail),
+                    "GPU greedy rows logits must all be finite and selection valid (row %u of %u, status 0x%x, token %u, position %llu)",
+                    unsigned(row),unsigned(i.rows),unsigned(reply.status),unsigned(reply.token),
+                    static_cast<unsigned long long>(i.active->base.next_position+row));
+                throw std::invalid_argument(detail);
+            }
             i.active->predictions[row]=reply.token;
         }
     } else {

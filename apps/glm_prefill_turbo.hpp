@@ -18,25 +18,41 @@ inline bool measured_prefill_device_name(std::string_view name) {
     if (name.starts_with("AMD ")) name.remove_prefix(4);
     return name == "Radeon 8060S Graphics";
 }
-// The link layout is shared data (strix::dist::classify_link): only layouts listed in kMeasuredPrefillLayouts admit
+// The link layout is shared data (strix::dist::LinkLayout / OpenedTransport::link_layout): only layouts listed in kMeasuredPrefillLayouts admit
 // the measured execution; prefill_link() spells the run's layout for the execution key.
-inline bool measured_prefill_pair(const strix::device::Visible& device, const auto& streams, bool direct) {
+inline bool measured_prefill_pair(const strix::device::Visible& device, const strix::dist::LinkLayout& layout) {
     if (device.vendor != strix::device::Vendor::amd || !device.integrated || device.arch != "gfx1151" ||
         !measured_prefill_device_name(device.name)) return false;
-    return strix::dist::measured_layout(strix::dist::classify_link(streams, direct), kMeasuredPrefillLayouts);
+    return strix::dist::measured_layout(layout, kMeasuredPrefillLayouts);
+}
+inline bool measured_prefill_pair(const strix::device::Visible& device, const auto& streams, bool direct) {
+    return measured_prefill_pair(device, strix::dist::classify_link(streams, direct));
 }
 // The run's layout key when it is a measured layout, else the first (literal-row) layout: a declined pair never
 // spells an execution, so the key only matters for admitted runs.
-inline std::string_view prefill_link(const auto& streams, bool direct) {
-    const auto key = strix::dist::classify_link(streams, direct).key();
+inline std::string_view prefill_link(const strix::dist::LinkLayout& layout) {
+    const auto key = layout.key();
     for (const auto measured : kMeasuredPrefillLayouts)
         if (measured == key) return measured;
     return kMeasuredPrefillLayouts[0];
 }
+inline std::string_view prefill_link(const auto& streams, bool direct) {
+    return prefill_link(strix::dist::classify_link(streams, direct));
+}
 
-inline bool measured_prefill_pair(const auto& streams, bool direct) {
+// The architecture this process bound names the startup scope of the pair rows (pf_wire_bf16, Request::startup_device).
+// Without a binding the request is left as scanned and resolves for the measured pair device.
+inline Request with_bound_device(Request request) {
+    if (const auto* bound = strix::device::hip_bound()) request.startup_device = bound->visible.arch;
+    return request;
+}
+
+inline bool measured_prefill_pair(const strix::dist::LinkLayout& layout) {
     const auto* bound = strix::device::hip_bound();
-    return bound && measured_prefill_pair(bound->visible, streams, direct);
+    return bound && measured_prefill_pair(bound->visible, layout);
+}
+inline bool measured_prefill_pair(const auto& streams, bool direct) {
+    return measured_prefill_pair(strix::dist::classify_link(streams, direct));
 }
 
 // Pipelined (2-stage), replicated KV, full query chunks. The scratch storage (routed or full arena) is not an
@@ -61,16 +77,16 @@ inline void report_prefill_wmma(unsigned rank, const Request& r, const Effective
     const char* why = selected && row && row->status == strix::profile::Status::explicit_env
         ? "explicit opt-in; wider qualification not implied"
         : selected && row && row->status == strix::profile::Status::unqualified
-        ? "provisional long band: unqualified benchmark opt-in (--allow-pending)"
-        : selected ? "matched 8060S USB4 TP2 ladder row"
+        ? "unqualified benchmark opt-in (--allow-pending)"
+        : selected ? "matched 8060S TP2 ladder row"
         : !work.pair_ready && work.prompt > kPrefillBandMaxPrompt ? "outside measured execution: prompt above the FAST band"
         : !work.pair_ready ? "outside measured execution: pair device / link / layout / prompt route"
         : !ordinary_lossy_prefill(r, e) ? "outside measured execution: not the ordinary pair workload"
         : !measured_prefill_switches(e, env) ? "outside measured execution: prefill composition"
         : work.rows != kTurboPrefillRows ? "outside measured execution: chunk"
         : work.lanes != 1 ? "outside measured execution: lanes" : "no ladder row applies";
-    std::fprintf(stderr, "rank %u glm-pf-wmma-x profile=%s prompt=%llu chunk=%u scratch=%s effective=%s (%s)\n",
-                 rank, profile, static_cast<unsigned long long>(work.prompt), work.rows,
+    std::fprintf(stderr, "rank %u glm-pf-wmma-x profile=%s prompt=%llu chunk=%u lanes=%u scratch=%s effective=%s (%s)\n",
+                 rank, profile, static_cast<unsigned long long>(work.prompt), work.rows, work.lanes,
                  work.routed_scratch ? "routed" : "full", selected ? "wmma" : "exact-cores", why);
     if (!work.pair_ready || !ordinary_lossy_prefill(r, e)) return;
     if (row != nullptr && !row->ladder.empty()) std::fprintf(stderr, "rank %u %s\n", rank, row->ladder.c_str());

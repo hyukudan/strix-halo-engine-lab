@@ -127,6 +127,11 @@ struct WindowReference {
                                                     std::span<const float> raw, std::uint32_t rows, std::uint32_t top_k,
                                                     std::uint32_t hidden, unsigned half);
 
+// One routed expert of one A8 row: gate[o] and up[o] (either may be null) and act[o] = swiglu_clamped(gate, up, limit) in
+// F32 for o < inter: the down projection's input before its A8 (calibration taps read it). reference_window runs it.
+void reference_expert_activation(const ExpertTensors& tensors, const A8Activation& x, std::uint32_t expert, float* gate, float* up,
+                                 float* act);
+
 // Reference of one window: x[row] the A8 MoE inputs, weights[row * top_k + k] the routing weights of
 // the slots, shared[row * hidden + i] the shared-expert output.
 [[nodiscard]] WindowReference reference_window(const ExpertTensors& tensors, const std::vector<A8Activation>& x,

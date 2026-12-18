@@ -54,7 +54,7 @@ std::uint32_t Hasher::compressed(std::uint32_t token) const {
 
 void Hasher::push(std::uint32_t token, std::span<std::uint64_t> rows) {
     require(rows.size() == std::size_t{spec_.layers()} * spec_.columns(), "Engram hash request");
-    history_.push_back(compressed(token));
+    advance(token);
     fill_ngram(history_.size() - 1, [this](std::size_t i) { return history_[i]; }, ngram_);
     hash_position(spec_, offsets_, ngram_, rows);
 }

@@ -25,12 +25,14 @@ inline unsigned prefill_pipeline(unsigned requested, const char* value) {
 // Actual SeqparExchange owners: two depth-sized coherent channel rings,
 // one full-row normalized consumer, and runtime/event reserve. Pipeline 2
 // takes disjoint halves of the existing engine rows; column scratch is shared.
-inline std::size_t seqpar_workspace_bytes(unsigned rows, unsigned depth, std::size_t capacity) {
+// The BF16 wire (STRIX_GLM_PF_WIRE_BF16=1) adds the coherent AG image (2 B per full-row element) and the widened
+// RS peer image (4 B); the rings keep FP32 capacity for the final hidden gathers.
+inline std::size_t seqpar_workspace_bytes(unsigned rows, unsigned depth, std::size_t capacity, bool bf16 = false) {
     if (depth < 2 || depth > 64) throw std::invalid_argument("glm seqpar: channel depth must be 2..64");
     constexpr auto max = std::numeric_limits<std::size_t>::max();
     if (capacity > max-sizeof(Trailer)-4095U) throw std::overflow_error("glm seqpar stride overflow");
     const auto stride = (capacity+sizeof(Trailer)+4095U) & ~std::size_t{4095};
-    const auto side = GlmSchedule::row_bytes(rows) + (8U << 20U);
+    const auto side = GlmSchedule::row_bytes(rows) + (8U << 20U) + (bf16 ? GlmSchedule::row_bytes(rows) * 3 / 2 : 0);
     if (stride > (max-side)/(2U*depth)) throw std::overflow_error("glm seqpar workspace overflow");
     return 2U*depth*stride + side;
 }

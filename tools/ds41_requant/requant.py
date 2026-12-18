@@ -9,12 +9,13 @@ The overlay GGUF written here holds the emulated Q8_0 tensors; the runners read 
 Formats (bits per weight with the f16 scale):
   u3 u4 u5 u6   uniform symmetric codes [-2^(b-1), 2^(b-1)-1]        3.5 / 4.5 / 5.5 / 6.5
   nl3 nl4       non-uniform int8 codebooks (fixed, symmetric-ish)      3.5 / 4.5
+  lm4           per-tensor 16-entry Lloyd-Max int8 codebook (CB4)      4.5
   q8            keep the tensor (no-op; useful in specs)
   bf16          router (F32): values rounded to BF16, still stored as F32 (a BF16 copy computes the same)
   mx8           engram_kv (F16): int8 x power-of-two scale per 32 weights (8.25 bpw), exact in the F16 container
 
 usage: requant.py SRC.gguf OUT.gguf --identity ID --spec CLASS=FMT[,CLASS=FMT...] [--imatrix F] [--jobs N]
-                  [--layers A-B] [--stats F] [--search N]
+                  [--layers A-B] [--stats F] [--search N] [--source-revision REV]
 classes: q_a q_b kv wo_a wo_b sh_gu sh_down head (and the shorthands attn = q_a,q_b,kv,wo_a,wo_b, sh = sh_gu,sh_down)
 """
 import argparse, json, os, re, sys, time
@@ -44,6 +45,33 @@ NL4 = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69,
 NL3 = np.array([-127, -82, -45, -14, 14, 45, 82, 127], np.int8)  # placeholder symmetric grid; see --codebook
 
 
+def lloyd16(x, iters=12):
+    """Fit a deterministic 16-entry int8 Lloyd-Max codebook on block-normalized weights of one tensor (CB4, 4.5 bpw)."""
+    xb = x.reshape(-1, 32)
+    am = np.abs(xb).max(axis=1, keepdims=True)
+    v = (xb / np.where(am > 0, am, 1.0)).ravel()
+    if v.size == 0 or not np.any(v):
+        return NL4.copy()
+    rng = np.random.default_rng(0)
+    if v.size > 2_000_000:
+        v = rng.choice(v, size=2_000_000, replace=False)
+    c = np.quantile(v, (np.arange(16) + 0.5) / 16)
+    for _ in range(iters):
+        k = np.abs(v[:, None] - c[None, :]).argmin(axis=1)
+        for j in range(16):
+            sel = v[k == j]
+            if sel.size:
+                c[j] = sel.mean()
+    cmax = float(np.abs(c).max())
+    if cmax <= 0.0:
+        return NL4.copy()
+    q = np.clip(np.round(c / cmax * 127.0), -127, 127).astype(np.int8)
+    q = np.unique(q)
+    while q.size < 16:
+        q = np.append(q, q[-1])
+    return np.sort(q)
+
+
 def codebook(fmt):
     if fmt.startswith("u"):
         b = int(fmt[1:])
@@ -52,7 +80,22 @@ def codebook(fmt):
         return NL4
     if fmt == "nl3":
         return NL3
+    if fmt == "lm4":
+        return NL4  # validated format token; work() fits a per-tensor 16-entry Lloyd-Max codebook
     raise ValueError(fmt)
+
+
+def read_source_revision(rd):
+    """Extract general.source.revision (or ds41.requant.source_revision) string from a GGUFReader, or ''."""
+    for key in ("general.source.revision", "ds41.requant.source_revision"):
+        field = rd.fields.get(key)
+        if field is None or not field.parts:
+            continue
+        raw = bytes(field.parts[field.data[0]]) if field.data else b""
+        val = raw.decode("utf-8", errors="ignore").strip("\x00").strip()
+        if val:
+            return val
+    return ""
 
 
 def bpw(fmt):
@@ -179,13 +222,15 @@ def work(job):
         if wmode == "imx":
             w = w * np.sqrt(np.mean(x * x) + x * x)
         w = w + 1e-6
-    cb = codebook(fmt)
+    cb = lloyd16(x) if fmt == "lm4" else codebook(fmt)
     xb, wb = x.reshape(-1, 32), np.ascontiguousarray(w).reshape(-1, 32)
     d, k = quantize_blocks(xb, wb, cb, search)
     q = emulate_q8(d, k, cb)
     y = (d.astype(np.float32)[:, None] * cb[k].astype(np.float32)).reshape(rows, cols)
     e = x - y
     stats = {"name": name, "fmt": fmt, "rel_mse": float(np.sum(e * e) / max(np.sum(x * x), 1e-30))}
+    if fmt == "lm4":
+        stats["table"] = cb.tolist()
     if imp is not None:
         wi = np.broadcast_to(imp, x.shape)
         stats["rel_wmse"] = float(np.sum(wi * e * e) / max(np.sum(wi * x * x), 1e-30))
@@ -247,6 +292,7 @@ def main():
     ap.add_argument("--layers", help="A-B inclusive (default all)")
     ap.add_argument("--jobs", type=int, default=16)
     ap.add_argument("--search", type=int, default=6)
+    ap.add_argument("--source-revision", default="", help="Override general.source.revision copied from SRC.gguf")
     ap.add_argument("--stats")
     a = ap.parse_args()
     import gguf
@@ -254,6 +300,7 @@ def main():
     spec = parse_spec(a.spec)
     lo, hi = (int(v) for v in a.layers.split("-")) if a.layers else (0, 10**9)
     rd = gguf.GGUFReader(a.src)
+    source_rev = a.source_revision.strip() or read_source_revision(rd)
     jobs = []
     for t in rd.tensors:
         for cls, rx in CLASSES.items():
@@ -276,6 +323,9 @@ def main():
     w = gguf.GGUFWriter(a.out, "deepseek41")
     w.add_string("ds41.requant.identity", a.identity)
     w.add_string("ds41.requant.spec", a.spec + (f" imatrix={os.path.basename(a.imatrix)} wmode={a.wmode}" if a.imatrix else ""))
+    if source_rev:
+        w.add_string("general.source.revision", source_rev)
+        w.add_string("ds41.requant.source_revision", source_rev)
     results = {}
     stats = []
     with ProcessPoolExecutor(a.jobs) as ex:

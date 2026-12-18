@@ -411,6 +411,30 @@ prefill pieces (`rank R: cohort prompt pieces: ...`; it declines with
 cohort route reads its engine unit (a chunk or a chunk group) in layer slices,
 pieces of a quarter of `--max-rows` (`minimax prompt pieces: ...`).
 
+### Solo-prefill parity (served prompt = CLI geometry)
+
+An engine whose served prefill had one interleave chunk for every prompt binds
+the shared `serve::SoloPrefill` policy (`strix/serve/solo_prefill.hpp`,
+`serve::bind_solo_prefill`). The unbounded slice is then the whole slot, and
+the interleave chunk is used only for pieces beside decoding lanes. The
+decoder picks the geometry once per prompt, from the call that opens it (or
+the first call after a prefix restore):
+
+- **Solo**: the opening call holds every row, which happens only while no
+  other lane decodes. The engine gets the whole prompt and cuts it into its own
+  max-rows calls, as the rank CLI does. Its FAST admission (the ladder regime:
+  prompt, lanes, call rows) gets the CLI's inputs, so the same levers apply.
+- **Interleaved**: the opening call is shorter. The prompt keeps the chunk
+  geometry until it ends, even if the decoders finish in the meantime.
+
+EXACT keeps its bits: on an engine whose EXACT cores give the same bits at any
+call size (GLM X3 vs TM16), only the schedule changes.
+`STRIX_SERVE_SOLO_WHOLE_PROMPT=0` restores the incumbent: every prompt runs in
+chunks. Both ranks of a pair must agree, and the GLM pair hello carries the
+switch. The GLM cohort route binds the policy and prints
+`solo-prefill=whole|chunked` on its `cohort route` line. DeepSeek V4.1 and
+MiniMax already bind the whole slot as their unbounded slice.
+
 Measure a joiner with `scripts/bench/common/joiner_gap.py --port P --incumbents N`
 against a running server: N streaming chats decode, then one long prompt joins.
 It prints the joiner's time to first token, the decoding chats' largest gap and
@@ -478,8 +502,10 @@ own constraints. The server therefore resolves:
 - **the prefill arithmetic**: the automatic FP16 prefill profile of the single-request route
   whenever the decode profile is the dense-A8 profile and no prefill profile is explicit
   (`STRIX_PREFILL_F16=0` declines it). A server whose MTP owner is an explicit sidecar keeps this
-  arithmetic with `hc_output_wmma`, `index_proj_wmma`, `index_score_wmma` and `gdn_fp16_chunk` off, the
-  exclusion verified bundles already take (`STRIX_SERVE_FP16_MTP=0` declines the arithmetic instead);
+  arithmetic with every governed prefill option off (`hc_output_wmma`, `index_proj_wmma`,
+  `index_score_wmma`, `gdn_fp16_chunk`, `qsa_attend_tr8`, `ple_rows_f16`, `gdn_gates_f16`,
+  `prompt_packet`, `qsa_threshold`, `qsa_kv_f16v`): the one exclusion list verified bundles take on
+  the single-request route (`STRIX_SERVE_FP16_MTP=0` declines the arithmetic instead);
 - **the decode profile**: a server that sets no `--numerical-profile` and no low-level
   organization flag takes the single-request decode profile and organization. An explicit
   profile or organization is preserved as before.
@@ -726,6 +752,12 @@ commands above, replace `"${ORG[@]}"` with the same `"${DENSE_A8[@]}"` array.
 Regenerate the golden and use its new SHA. Keep the explicit T8192 flags on
 the dump only. The serving command can use `--http-batch 4` to admit up to
 four concurrent requests, subject to the available KV and workspace budget.
+The dump and the server may report different `qwen.prefill_identity` values: governed
+HTTP MTP keeps `hc_output_wmma`, `gdn_fp16_chunk` and the other
+[governed MTP prefill exclusions](#default-prompt-prefill) off, while the
+CLI dump keeps the prefill options it resolves. A native golden records the calibration
+and decode rows that replay recomputes, not the prompt prefill options, so replay is
+unaffected. Only YaRN goldens also pin the prompt prefill profile identity.
 
 ```bash
 DENSE_A8=(--unqualified-context --optimization-profile auto
@@ -1018,7 +1050,8 @@ window stream shared by all slots. The calibration replay runs once.
   messages `thinking.type` other than `enabled` / `disabled` and non-null `output_config` members. Neutral values are accepted.
   Enabled `thinking.budget_tokens` is accepted and stated in `strix.note` as not enforced, unless the server runs
   with `--http-anthropic-thinking-budget enforce`, which maps it to `thinking-budget-v1` ([thinking budget](#thinking-budget)).
-  `GET /v1/capabilities` lists these features as unavailable. Logprobs and transforms are available only on executing Qwen routes ([below](#logprobs-and-logit-transforms)); other engines refuse them.
+  Check `GET /v1/capabilities` for the executing route's [logprobs and logit transforms](#logprobs-and-logit-transforms).
+  An unsupported active policy returns HTTP 400 with the field name.
 
 Streaming sends `reasoning_content` and `content` deltas as they are decoded (holding back only
 bytes that may belong to a stop string, a `</think>` or `<tool_call>` marker, an incomplete UTF-8
@@ -1032,6 +1065,28 @@ event and close without a final finish reason or `[DONE]`. Messages sends
 `event: error` with `{"type":"error","error":{"type":"api_error","message":"...","status":507,"code":"session_budget"}}`
 and closes without `message_delta` or `message_stop`. These errors affect only the
 request; the server continues serving.
+
+#### Early tool-call delivery
+
+`STRIX_SERVE_TOOL_DELTAS=1` opts direct `POST /v1/chat/completions` streams into earlier
+tool events. Set `0` or omit the switch to keep final delivery. Restart the service between
+settings. The switch changes only the timing and grouping of events. It uses the built-in
+`<tool_call>` parser, a nonempty tool list and the standard chat envelope. Custom parsers,
+family-supplied output, translated requests, selection specifications, disabled tools and
+other API routes retain their usual contracts.
+
+Collect `delta.tool_calls` by `index`. The first part carries `id`, `type` and the function
+name. Concatenate `function.arguments` at that index. If the name arrives first, the argument
+string starts empty. Argument values are sent once the call closes, or from the final parse
+for a cut frame. A later parameter with the same key can replace the earlier value before
+closure. The stream checks delivered names and argument bytes against the final parse. A
+disagreement fails the stream. Wait for successful completion and validate the arguments
+before using a call. A name alone, truncation or a failed response cannot authorize an action.
+
+When requested, `GET /v1/capabilities` reports `chat_tool_deltas.eligible`. A participating
+stream with receipts enabled reports `tool-frame-deltas@1`, `early_names`,
+`closed_before_finish` and `calls` in the final `strix.chat_tool_deltas` object.
+Compare time to first function name and first closed call separately from generation speed.
 
 ### Thinking budget
 
@@ -1055,8 +1110,9 @@ Unknown policies and unavailable execution return 400. Without these fields, gen
 The executing Qwen route uses the shared host selector on its resolved selection route. It resolves
 `</think>` from the loaded tokenizer, then encodes the template's following two newlines. Forced IDs become
 the actual target frontier, pass through target execution, and consume output/context capacity. They carry
-`forced_control` provenance in selection; no model-selected probability is claimed. This policy requires
-effective greedy selection and rejects nonempty stop strings and active tools. It composes with JSON output:
+`forced_control` provenance in selection. Forced IDs enter the penalty history and consume token positions
+without a sampler draw. Positive temperature requires `sampling.sampled_thinking_budget` in
+`/v1/capabilities`. Nonempty stop strings and active tools are refused. On a route that supports JSON output,
 the answer constraint starts only after the entire forced closure. Natural closure before the limit needs no
 injection. EOS during reasoning remains incomplete with reason `reasoning_eos`.
 
@@ -1064,6 +1120,42 @@ Every policy response includes `strix.thinking` with `policy`, requested `max_th
 `answer_room_tokens`, `closure` (`natural` or `forced`), committed `reasoning_tokens`, and `forced_ids`.
 `status` and an optional `reason` distinguish incomplete output. Stream terminal metadata includes these fields
 even with `--http-stream-receipts off`. Reasoning and answer split on the committed end-thinking token ID.
+The DeepSeek V4.1 cohort binds this policy for greedy and sampled requests.
+Its closure consists of the end-thinking control alone. Messages budgets are
+enforced on that route. With the named policy and no explicit cap, the effort
+budget reserves answer space. The template and both budget paths use
+`none` (thinking disabled), `minimal` (25), `low` (50), `medium` (62),
+`high` and `xhigh` (75), `max` (100), or integers 1 through 100.
+Nominal limits are 1536 through level 30, 3072 through 55, 8192 through 80
+and 24576 above 80, bounded by the request's remaining room.
+
+The separate `thinking_loop_guard` capability describes the token-changing
+`think-loop-guard-v2` policy. DeepSeek pair FAST and TURBO apply it during
+thinking, including at temperature zero. EXACT and baseline leave it off.
+Set `STRIX_THINK_LOOP_GUARD_V3=1` before startup to opt into
+`think-loop-guard-v3` on eligible routes (default 0). It matches spans across
+punctuation outside code fences and adds the `paragraph_loop` closure reason.
+After closure it penalizes spans with two prior matching continuations for
+1024 tokens, renewing that window on a hit. Later loops go unchecked after expiry.
+Set `strix.think_loop_guard` to `"off"` to disable the guard for one request.
+Explicit hard budgets remain independent. Penalties and bias precede the
+guard. The terminal `strix.closure_reason` reports `natural`, `budget`,
+`exact_loop`, `ngram_loop`, `recheck_plateau`, or `off` when no closure was observed.
+
+During thinking, line-initial verification phrases start a re-check episode.
+A new number, variable or identifier resets the streak. At three consecutive
+low-novelty episodes the guard boosts only the end-thinking token at sentence
+breaks. The next episode doubles the boost and the fifth forces closure.
+Fenced code suspends this detector. Set `strix.recheck_threshold` to an integer
+from 2 through 100 to change the starting count, or 0 to disable the detector.
+The RTX replica admits FAST chats whose effective prompt ends with the
+opening control. Ordinary guarded chats use the plain target sampler.
+Guarded session turns use single target rows while thinking, maintain
+drafter state, then resume the session's configured window after closure.
+Qualification and raw dump requests keep their reference route.
+This lexical heuristic has host test coverage. Task accuracy and device
+performance remain unqualified.
+
 `GET /v1/capabilities` advertises `thinking_budget` and `thinking_budget_policy` only for an executing route.
 
 For `/v1/messages`, `thinking: {"type":"enabled","budget_tokens":2048}` selects the same policy and default
@@ -1119,10 +1211,8 @@ exactly one of `response.completed`, `response.incomplete`, `response.failed`. T
 
 Qwen chat, completions and Responses execute these greedy-only policies on the same
 resolved host selection route as constrained JSON and thinking budgets. Other slots retain their
-selected routes. Effective temperature greater than zero is refused with 400; the
-capabilities document advertises availability and execution. DeepSeek and MiniMax
-continue to refuse these requests. The two feature switches above default to on;
-disabling a feature refuses requests requiring it.
+selected routes. Effective temperature greater than zero is refused with 400 on these Qwen routes.
+The two Qwen feature switches above default to on. Disabling a feature refuses requests requiring it.
 
 Chat accepts `logprobs:true` and integer `top_logprobs` in [0,20]. Completions accepts
 integer `logprobs` in [0,5], including zero to request the chosen-token score only.
@@ -1160,6 +1250,42 @@ sampling `greedy-logit-transform-v1`, set `unconstrained_greedy_equal:false` and
 untransformed greedy output. Neutral values (0, 0, 1, empty bias) without a scoring
 request retain the ordinary route. JSON constraints compose as transform, mask,
 greedy; scoring uses the resulting eligible row.
+
+The DeepSeek V4.1 pair's text cohort route binds the shared final-logit reader.
+Both ranks gather the requested vocabulary row in the same order. Grouped and
+stepped prompts, resumed prompts, and prompts served alongside decode keep
+their own first-token scores. A plain greedy lane keeps split-head selection.
+The native compatibility route still refuses active penalties and bias.
+Neither pair route exposes HTTP logprobs through this binding.
+
+A cohort session whose backend reads final logits executes penalties and `logit_bias`
+through the shared row selection. Routes that bind thinking budgets can combine
+them with these transforms. JSON programs and scores require their own binding.
+The lowest-ID maximum
+at temperature 0 or the request's `sampling-v1` draw at the absolute token position
+decides each transformed row. A backend exposing every verified score row can
+check MTP and context proposals in order. Each row sees the earlier accepted IDs
+in the window. Selection stops at the first mismatch, stop token or output limit.
+Only a committed prefix updates the reply counts and sampler statistics. The last
+selected ID becomes the next input, including a replacement on rejection.
+
+The session advertises `penalties`, `logit_bias` and sampled transforms in
+`/v1/capabilities`. The terminal verdict reports `execution:"mtp-host"` when
+draft rows were verified and `execution:"serial-host"` otherwise. A backend with
+only final logits runs one row per step. A backend without final logits refuses
+the fields by name. For a prompt with media rows, the transform's prompt history
+holds the real vocabulary token of each row at that row's position, so the
+repetition penalty reads vocabulary IDs only and a sampled draw keeps the absolute
+position of the expanded prompt. The dense HIP server stops on the tokenizer EOS and on the
+chat template's turn-end tokens `<|im_end|>` and `<|endoftext|>` when the
+vocabulary holds them, on every route.
+
+Inkling 2 chat replies keep the model's text and thinking frames in emission
+order, including when a stop string leaves bytes buffered at a frame boundary.
+Generated user, system and tool messages are suppressed. Bare text remains
+assistant content. The reusable parser publishes a tool call only when the
+frame header and JSON body name the same declared tool. The Mini server
+continues to reject tool requests.
 
 CPU tests cover these contracts. Native GPU qualification still needs complete IDs,
 first-token route coverage, logits/state digests, mixed-slot isolation and workload
@@ -1359,8 +1485,9 @@ report cold load time, rings, nested tap banks and peak memory separately from g
 The frozen prior is **structural-v1**: eligible C1 prompts with JSON/code markers
 or at least 6551 tokens enter the legacy automatic controller. Ordinary prose of every
 language stays plain without neural probes. The server defaults to **probe-v1**, which adds
-prose on routes that gate drafts on observed acceptance and keeps contexts for prompts above
-one prefill chunk ([defaults and switches](dspark-auto-qualification.md)). Select `STRIX_MM_DSPARK_PRIOR=unqualified-v1`
+prose on routes that gate drafts on observed acceptance. With one slot, prompts above one
+prefill chunk keep interleaved prefill by default. Set `STRIX_MM_SERVE_DSPARK_LONG=1` to admit
+streamed contexts for them ([defaults and switches](dspark-auto-qualification.md)). Select `STRIX_MM_DSPARK_PRIOR=unqualified-v1`
 or `--dspark-prior unqualified-v1` for conservative plain admission; CLI overrides env.
 The [frozen feature definitions and thresholds](dspark-auto-qualification.md#frozen-structural-v1-features)
 are host-only and evaluated on rank 0. Context-bearing prompts use chunk-serial tap
@@ -1381,19 +1508,34 @@ Target calls, original row shapes and split policies stay fixed. Runtime mode, p
 context count and concurrency eligibility are reported by `/admin/sched`; request timings report
 `dspark_mode`, `dspark_reason`, `dspark_context`. Status snapshots can lag one returned boundary.
 
-MiniMax HTTP loads and enables its prefill exchange module by default on USB4, matching
-the rank route. `STRIX_MM_SERVE_PFX=0` restores the communicator route; `STRIX_MM_PFX`
-retains its explicit on/load/off control. Baseline mode keeps the previous default.
+MiniMax HTTP with one slot uses the communicator for FP32 prefill. USB4 with multiple slots
+or an admitted packed wire defaults to the prefill exchange module (PFX). Outside baseline
+mode, `STRIX_MM_SERVE_PFX=1` requests PFX and `0` requests the communicator. The rank-level
+`STRIX_MM_PFX=on|load|off` override and packed wire requirements still apply.
+`--print-effective-config` reports `serve.pfx_default` before the rank override and
+`serve.dspark_long` before request admission. For multi-chunk prompts the rank log records
+the actual exchange, first unit width and whether a tap sink requires serial execution.
 The cohort route orders tap appends on the target/drafter null stream;
 `STRIX_MM_SERVE_APPEND_SYNC=1` restores the extra device-wide append fence.
 Long-context and append-fence native qualification remains pending.
 
 Rank `--spec ...:auto` uses the same frozen structural admission and the ordinary session as its plain
 oracle. `auto:legacy` preserves the previous automatic controller; `fixed:K` and diagnostics remain
-explicit. The serve-specific environment does not rewrite rank policies. Candidate Markov remains
-applicable to promoted rank auto and explicit neural policies; serve still runs the full Markov chain.
-Passive grouped trailing taps, the net-cost active/probe controller and serve candidate
-Markov integration remain pending. See [DSpark qualification](dspark-auto-qualification.md) before claiming performance qualification.
+explicit. The serve-specific environment does not rewrite rank policies. Candidate Markov applies
+to promoted rank auto and explicit neural policies and to serve's paired-head drafts (`draft` and
+the packed lane-speculation `draft_batch`): one payload exchange per drafted block, with the same
+`STRIX_MM_MARKOV*` resolver as the rank CLI. Both ranks agree the form, C, |H|, exchange and check at
+startup; a nonfinite logit falls back to the full chain on both ranks. Slot-owner drafts
+(`STRIX_MM_SERVE_SLOT_DRAFT`) keep their local chain. `STRIX_MM_MARKOV=full` restores the full chain.
+Drafts only: served tokens remain the target's greedy tokens. Serve native timing is pending.
+Two default placements keep the drafts bit-identical (`STRIX_MM_MARKOV_DEVICE_GATE=0` and `STRIX_MM_DSPARK_TP2=0`
+restore the incumbent forms): `STRIX_MM_MARKOV_DEVICE_GATE=1` makes the chain's admission a device test, so each block has one host wait instead
+of three ([device gate](../../optimizations.md#mm-markov-device-gate)). `STRIX_MM_DSPARK_TP2=all|mlp` (default `all`) splits the drafter's
+dense linears by output rows over the pair and gathers them with device exchanges, so each rank reads and stores
+0.84 / 0.58 GB less per draft ([output split](../../optimizations.md#mm-dspark-tp2)). The split needs lockstep block passes
+(not with slot-owner drafts) and the built-in MXFP8 linears (not with `--dspark-exl3`). Both ranks agree on it at
+startup.
+Passive grouped trailing taps and the net-cost active/probe controller remain pending. See [DSpark qualification](dspark-auto-qualification.md) before claiming performance qualification.
 
 The resolver defaults to `STRIX_MM_SERVE_SCHED=interleave`, `STRIX_MM_SERVE_SERVICE_MS=250`
 and `STRIX_MM_SERVE_SHORT_FIRST=1`. GPU exactness and HTTP load measurements appear below.
@@ -1875,6 +2017,19 @@ token 1.6 s against 1.8 s; one to four concurrent requests run the same order (n
 `STRIX_SERVE_ADMIT_FIRST_MIN_LIVE` moves the crossover and `STRIX_SERVE_ADMIT_FIRST_GAP_MS` the wait bound.
 `STRIX_DS41_SERVE_STEP_TRACE=1` prints one line per decode step, device prefill and held step. The rule is
 `serve::AdmitFirst` in `include/strix/serve/prompt_service.hpp`, engine neutral.
+
+**Due-first decode deadline (opt-in).** `STRIX_SERVE_DUE_FIRST_MS=D` (milliseconds, default 0 = off; interleave
+schedule only) holds a persistent decode deadline: the time since the decoding requests last advanced. The clock
+restarts only when a decode step runs or no request decodes, so a terminal prefill unit, a cancellation or an
+admission never erases the obligation of a decoder that is already waiting. Once that gap reaches `D`, the lead
+runs one decode step before it starts another prefill (task begin, direct short prefill or prefill group) and before
+an admit-first hold; the step restarts the clock, so the yielded prompt work runs on the next tick and cannot starve.
+A unit that is already running is not interrupted (`STRIX_DS41_SERVE_SERVICE_MS` bounds it), so the visible gap is
+about `max(D, unit) + one direct prefill` at worst instead of a terminal unit followed by a new prompt's prefill.
+Every prompt keeps its prefill path, pieces and units, so the generated tokens are the same in either order. The
+startup line `sched: due-first on` and the `due_first_ms` policy field report the value; `STRIX_DS41_SERVE_STEP_TRACE=1`
+prints a `steptrace due` line for every yielded tick. No C4/C8 gap receipt exists yet, so the switch stays opt-in.
+The rule is `serve::DecodeDeadline` in `include/strix/serve/prompt_service.hpp`, engine neutral.
 
 **Prefill chunks grouped by the decode cohort.** A server that prefills a new prompt in chunks between decode rounds
 pays a cost per prefill call on top of the cost per token, so many small chunks cost more per token than a few large

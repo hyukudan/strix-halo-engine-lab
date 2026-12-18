@@ -8,9 +8,10 @@
 #include "strix/levers.hpp"
 #include "moe_core/route.hpp"
 #include "moe_core/shared_router_gate.hpp"
-#include "strix/hip_qwen_dpp_reduce.hpp"
+#include "strix/hip_wave32_dpp.hpp"
 #include "strix/spec/mtp/hip_mtp_native_validation.hpp"
 #include "moe_core/route_validation.hpp"
+#include "moe_core/router_wmma_tiles.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "strix/hip_moe_route_launcher.hpp"
 #include "strix/hip_qwen_router_bf16.hpp"
@@ -46,7 +47,7 @@ namespace {
 
 constexpr std::uint32_t kThreads = 256;
 constexpr std::uint32_t kMaxExperts = 512;
-constexpr std::uint32_t kMaxTopK = 16;
+constexpr std::uint32_t kMaxTopK = moe::kMaxExpandedTopK;
 constexpr std::uint32_t kWaveMaxTopK = 32;
 constexpr std::uint32_t kRouterWave = 32;
 constexpr std::uint32_t kWaveCandidates = kMaxExperts / kRouterWave;
@@ -149,6 +150,10 @@ const char* activation_name(
 
 void validate_config(
     const HipMoeRouteLauncherConfig& config) {
+    if (config.expansion != moe::Expansion{} &&
+        (!config.normalize_selected || config.router_fast_prefill ||
+         moe::execution_top_k(config.expansion, config.expansion.trained_k, config.expert_count) != config.top_k))
+        throw std::invalid_argument("MoE expansion requires matching normalized softmax geometry");
     if (config.staged_logits && !config.parallel_projection)
         throw std::invalid_argument("staged router logits requires parallel projection");
     if (config.wave_topk)
@@ -302,7 +307,7 @@ struct InsertRoutePolicy {
 struct WaveRoutePolicy : InsertRoutePolicy {
     static constexpr std::uint32_t candidates = kWaveCandidates, wave = kRouterWave;
     template <class T>
-    __device__ static T xor32(T value, int mask) { return strix::qwen_dpp::xor32(value, mask); }
+    __device__ static T xor32(T value, int mask) { return strix::hip_wave32_dpp::xor32(value, mask); }
 };
 
 struct BlockWaveRoutePolicy : WaveRoutePolicy {
@@ -325,14 +330,14 @@ struct LaneWaveRoutePolicy : WaveRoutePolicy {
 
 template <
     typename Activation,
-    RouterWeightKind WeightKind>
+    RouterWeightKind WeightKind, class Normalization = bool>
 __global__ void moe_route_kernel(
     const Activation* hidden,
     const void* weights,
     std::uint32_t hidden_size,
     std::uint32_t expert_count,
     std::uint32_t top_k,
-    bool normalize_selected,
+    Normalization normalize_selected,
     std::uint32_t* selected_indices,
     float* selected_weights) {
     const auto row =
@@ -369,7 +374,7 @@ __global__ void moe_route_kernel(
                     expert,
                     feature);
         }
-        logits[expert] = sum;
+        logits[expert] = moe_core::route_input_logit(sum, normalize_selected);
     }
     __syncthreads();
 
@@ -498,32 +503,33 @@ __global__ void staged_moe_route_logits_kernel(const Activation* hidden, const v
     }
 }
 
+template <class Normalization>
 __device__ __forceinline__ void parallel_moe_route_select_row(
     const float* workspace, std::uint32_t expert_count, std::uint32_t top_k,
-    bool normalize_selected, std::uint32_t* selected_indices, float* selected_weights) {
+    Normalization normalize_selected, std::uint32_t* selected_indices, float* selected_weights) {
     constexpr std::uint32_t row = 0; // Callers pass this row's own buffers.
     const auto lane = static_cast<std::uint32_t>(threadIdx.x);
     __shared__ float logits[kMaxExperts];
     __shared__ float scratch[kThreads];
     for (std::uint32_t expert = lane; expert < expert_count; expert += blockDim.x)
-        logits[expert] = workspace[static_cast<std::uint64_t>(row) * expert_count + expert];
+        logits[expert] = moe_core::route_input_logit(workspace[expert], normalize_selected);
     __syncthreads();
 
     moe_core::route_softmax_insert<InsertRoutePolicy>(logits, scratch, row, lane,
         expert_count, top_k, normalize_selected, selected_indices, selected_weights);
 }
 
+template <class Normalization>
 __device__ __forceinline__ void ranked_parallel_moe_route_select_row(
     const float* workspace, std::uint32_t expert_count, std::uint32_t top_k,
-    bool normalize_selected, std::uint32_t* selected_indices, float* selected_weights) {
-    constexpr std::uint32_t row = 0; // Callers pass this row's own buffers.
+    Normalization normalize_selected, std::uint32_t* selected_indices, float* selected_weights) {
     const auto lane = static_cast<std::uint32_t>(threadIdx.x);
     __shared__ float logits[kMaxExperts];
     __shared__ float scratch[kThreads];
     __shared__ float best_values[kMaxTopK];
     __shared__ std::uint32_t best_indices[kMaxTopK];
     for (std::uint32_t expert = lane; expert < expert_count; expert += blockDim.x)
-        logits[expert] = workspace[static_cast<std::uint64_t>(row) * expert_count + expert];
+        logits[expert] = moe_core::route_input_logit(workspace[expert], normalize_selected);
     __syncthreads();
 
     float local_max =
@@ -617,46 +623,22 @@ __device__ __forceinline__ void ranked_parallel_moe_route_select_row(
     }
     __syncthreads();
     if (lane == 0) {
-        float selected_sum = 0.0F;
-        for (std::uint32_t slot = 0;
-             slot < top_k;
-             ++slot) {
-            selected_sum +=
-                best_values[slot];
-        }
-        if (!normalize_selected) {
-            selected_sum = 1.0F;
-        }
-
-        const auto output_base =
-            static_cast<std::uint64_t>(
-                row) *
-            top_k;
-        for (std::uint32_t slot = 0;
-             slot < top_k;
-             ++slot) {
-            selected_indices[
-                output_base + slot] =
-                best_indices[slot];
-            selected_weights[
-                output_base + slot] =
-                best_values[slot] /
-                selected_sum;
-        }
+        moe_core::publish_softmax_selection(normalize_selected, expert_count, top_k, best_indices, best_values,
+                                            selected_indices, selected_weights);
     }
 }
 
+template <class Normalization>
 __device__ __forceinline__ void wave_parallel_moe_route_select_row(
     const float* workspace, std::uint32_t expert_count, std::uint32_t top_k,
-    bool normalize_selected, std::uint32_t* selected_indices, float* selected_weights) {
-    constexpr std::uint32_t row = 0; // Callers pass this row's own buffers.
+    Normalization normalize_selected, std::uint32_t* selected_indices, float* selected_weights) {
     const auto lane = static_cast<std::uint32_t>(threadIdx.x);
     __shared__ float logits[kMaxExperts];
     __shared__ float scratch[kThreads];
     __shared__ float best_values[kWaveMaxTopK];
     __shared__ std::uint32_t best_indices[kWaveMaxTopK];
     for (std::uint32_t expert = lane; expert < expert_count; expert += blockDim.x)
-        logits[expert] = workspace[static_cast<std::uint64_t>(row) * expert_count + expert];
+        logits[expert] = moe_core::route_input_logit(workspace[expert], normalize_selected);
     __syncthreads();
 
     float local_max =
@@ -742,32 +724,8 @@ __device__ __forceinline__ void wave_parallel_moe_route_select_row(
     // All eight waves participate; no early return may bypass this barrier.
     __syncthreads();
     if (lane == 0) {
-        float selected_sum = 0.0F;
-        for (std::uint32_t slot = 0;
-             slot < top_k;
-             ++slot) {
-            selected_sum +=
-                best_values[slot];
-        }
-        if (!normalize_selected) {
-            selected_sum = 1.0F;
-        }
-
-        const auto output_base =
-            static_cast<std::uint64_t>(
-                row) *
-            top_k;
-        for (std::uint32_t slot = 0;
-             slot < top_k;
-             ++slot) {
-            selected_indices[
-                output_base + slot] =
-                best_indices[slot];
-            selected_weights[
-                output_base + slot] =
-                best_values[slot] /
-                selected_sum;
-        }
+        moe_core::publish_softmax_selection(normalize_selected, expert_count, top_k, best_indices, best_values,
+                                            selected_indices, selected_weights);
     }
 }
 
@@ -795,9 +753,9 @@ __global__ void wave_parallel_moe_route_select_kernel(const float* workspace, st
 }
 enum class RouterSelect { sorted, ranked, wave };
 
-template <RouterSelect Mode>
+template <RouterSelect Mode, class Normalization = bool>
 __global__ void select_validated_moe_route_kernel(const float* workspace, std::uint32_t expert_count,
-    std::uint32_t top_k, bool normalize_selected, std::uint32_t* indices, float* weights,
+    std::uint32_t top_k, Normalization normalize_selected, std::uint32_t* indices, float* weights,
     std::uint32_t* local_status, std::uint32_t* graph_status) {
     if constexpr (Mode == RouterSelect::wave)
         wave_parallel_moe_route_select_row(workspace, expert_count, top_k, normalize_selected, indices, weights);
@@ -814,9 +772,9 @@ __global__ void select_validated_moe_route_kernel(const float* workspace, std::u
             atomicOr(graph_status, moe_core::graph_invalid_route);
     }
 }
-template <RouterSelect Mode, class Args = RouterRowsArgs>
+template <RouterSelect Mode, class Args = RouterRowsArgs, class Normalization = bool>
 __global__ void rows_moe_route_select_kernel(Args rows, std::uint32_t expert_count,
-    std::uint32_t top_k, bool normalize_selected) {
+    std::uint32_t top_k, Normalization normalize_selected) {
     // Stage gate: one block per row, so a cut row exits alone (cohort args carry no cut words).
     if constexpr (requires { rows.halt; })
         if (mtp_stage_halted(rows.halt[blockIdx.x])) return;
@@ -827,6 +785,25 @@ __global__ void rows_moe_route_select_kernel(Args rows, std::uint32_t expert_cou
         ranked_parallel_moe_route_select_row(route_tiled(rows.workspace[r], rows.tile_workspace, rows), expert_count, top_k, normalize_selected, route_tiled(rows.indices[r], rows.tile_indices, rows), route_tiled(rows.weights[r], rows.tile_weights, rows));
     else
         parallel_moe_route_select_row(route_tiled(rows.workspace[r], rows.tile_workspace, rows), expert_count, top_k, normalize_selected, route_tiled(rows.indices[r], rows.tile_indices, rows), route_tiled(rows.weights[r], rows.tile_weights, rows));
+    // Expanded rows publish the same aligned validation word as serial decode.
+    // Native windows retain their original layout and validate in the union.
+    if constexpr (std::is_same_v<Normalization, moe::Expansion>) {
+        auto* ids = route_tiled(rows.indices[r], rows.tile_indices, rows);
+        auto* selected = route_tiled(rows.weights[r], rows.tile_weights, rows);
+        if (threadIdx.x == 0U)
+            ids[moe_core::route_status_offset(top_k) / sizeof(*ids)] =
+                moe_core::route_row_status(ids, selected, top_k, expert_count);
+    }
+}
+
+template <RouterSelect Mode, class Args>
+void launch_target_rows_select(dim3 grid, const Args& rows, const HipMoeRouteLauncherConfig& config, hipStream_t stream) {
+    const auto select = [&]<class Normalization>(Normalization normalization) {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_moe_route_select_kernel<Mode, Args, Normalization>),
+            grid, dim3(kThreads), 0, stream, rows, config.expert_count, config.top_k, normalization);
+    };
+    if (config.expansion.active()) select(config.expansion);
+    else select(config.normalize_selected);
 }
 
 // Prefill selection, one wave per row (STRIX_PREFILL_ROUTER_SELECT=1): bit-identical to
@@ -850,7 +827,7 @@ __device__ __forceinline__ void wave_route_select_row(const float* workspace, st
         if (lane + kRouterWave * i < expert_count) maximum = fmaxf(maximum, p[i]);
 #pragma unroll
     for (std::uint32_t mask = kRouterWave / 2U; mask > 0; mask >>= 1U)
-        maximum = fmaxf(maximum, strix::qwen_dpp::xor32(maximum, static_cast<int>(mask)));
+        maximum = fmaxf(maximum, strix::hip_wave32_dpp::xor32(maximum, static_cast<int>(mask)));
 #pragma unroll
     for (std::uint32_t i = 0; i < kWaveCandidates; ++i)
         if (lane + kRouterWave * i < expert_count) p[i] = expf(p[i] - maximum);
@@ -1402,30 +1379,15 @@ void launch_default_typed(
     const RuntimeTensorBinding& weight,
     const ExecutionBufferAddress& indices,
     const ExecutionBufferAddress& weights) {
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout,
-        HIP_KERNEL_NAME(
-            moe_route_kernel<
-                Activation,
-                WeightKind>),
-        dim3(context.logical_rows),
-        dim3(kThreads),
-        0,
-        hip_execution_stream(),
-        reinterpret_cast<
-            const Activation*>(
-                hidden.address),
-        reinterpret_cast<
-            const void*>(
-                weight.address),
-        config.hidden_size,
-        config.expert_count,
-        config.top_k,
-        config.normalize_selected,
-        reinterpret_cast<
-            std::uint32_t*>(
-                indices.address),
-        reinterpret_cast<float*>(
-            weights.address));
+    const auto launch = [&]<class Normalization>(Normalization normalization) {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(moe_route_kernel<Activation, WeightKind, Normalization>),
+            dim3(context.logical_rows), dim3(kThreads), 0, hip_execution_stream(),
+            reinterpret_cast<const Activation*>(hidden.address), reinterpret_cast<const void*>(weight.address),
+            config.hidden_size, config.expert_count, config.top_k, normalization,
+            reinterpret_cast<std::uint32_t*>(indices.address), reinterpret_cast<float*>(weights.address));
+    };
+    if (config.expansion.active()) launch(config.expansion);
+    else launch(config.normalize_selected);
     check_hip(
         hipGetLastError(),
         "HIP MoE route kernel launch");
@@ -1608,20 +1570,24 @@ void launch_typed(
             indices.bytes == status_offset + moe_core::route_status_bytes,
             config.parallel_projection, context.logical_rows, context.request_concurrency) &&
         !moe::RouteTap::instance().active();
-    if (validate_in_select) {
-        const auto select = [&]<RouterSelect Mode>() {
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(select_validated_moe_route_kernel<Mode>),
+    if (validate_in_select || config.expansion.active()) {
+        const auto select = [&]<RouterSelect Mode, class Normalization>(Normalization normalization) {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(select_validated_moe_route_kernel<Mode, Normalization>),
                 dim3(1), dim3(kThreads), 0, hip_execution_stream(),
                 reinterpret_cast<const float*>(workspace.address), config.expert_count, config.top_k,
-                config.normalize_selected, reinterpret_cast<std::uint32_t*>(indices.address),
-                reinterpret_cast<float*>(weights.address),
+                normalization, reinterpret_cast<std::uint32_t*>(indices.address), reinterpret_cast<float*>(weights.address),
                 reinterpret_cast<std::uint32_t*>(indices.address + status_offset), hip_graph_status());
         };
-        if (config.wave_topk) select.template operator()<RouterSelect::wave>();
-        else if (config.ranked_topk) select.template operator()<RouterSelect::ranked>();
-        else select.template operator()<RouterSelect::sorted>();
+        const auto dispatch = [&](auto normalization) {
+            if (config.wave_topk) select.template operator()<RouterSelect::wave>(normalization);
+            else if (config.ranked_topk) select.template operator()<RouterSelect::ranked>(normalization);
+            else select.template operator()<RouterSelect::sorted>(normalization);
+        };
+        if (config.expansion.active()) dispatch(config.expansion);
+        else dispatch(config.normalize_selected);
         check_hip(hipGetLastError(), "HIP MoE route selection and validation launch");
-        *context.route_validation = {indices.address, weights.address, hip_execution_stream(), *context.layer};
+        if (validate_in_select)
+            *context.route_validation = {indices.address, weights.address, hip_execution_stream(), *context.layer};
         return;
     }
     if (config.wave_topk) {
@@ -1730,6 +1696,11 @@ PreparedRouterLaunch prepare_router_launch(const ExecutionDispatchContext& conte
             HipMoeRouteLauncherConfig*>(
                 user_data);
     validate_config(config);
+    if (config.expansion.active() && (context.logical_rows != 1U || context.request_concurrency != 1U ||
+        !context.resources || context.resources->distributed_stage || hip_graph_status() ||
+        (current_hip_launch_context() && current_hip_launch_context()->graph_capture) ||
+        moe::RouteTap::instance().active()))
+        throw std::invalid_argument("MoE expansion requires one eager local target row without route capture or replay");
     if (context.temporaries.size() != (config.parallel_projection ? 1U : 0U))
         throw std::invalid_argument("router temporary IO differs from launcher topology");
     if (config.parallel_projection &&
@@ -1834,6 +1805,9 @@ PreparedRouterLaunch prepare_router_launch(const ExecutionDispatchContext& conte
         config.top_k *
         sizeof(float);
 
+    if (config.expansion.active() && config.parallel_projection &&
+        (indices.address % 16U || indices.bytes != moe_core::route_status_offset(config.top_k) + moe_core::route_status_bytes))
+        throw std::invalid_argument("MoE expansion requires aligned route validation storage");
     if (hidden.bytes <
             hidden_required ||
         indices.bytes <
@@ -1947,7 +1921,7 @@ std::string route_kernel_id(
             config.expert_count) +
         ".k" +
         std::to_string(
-            config.top_k) +
+            config.top_k) + moe::expansion_kernel_tag(config.expansion) +
         ".r" +
         std::to_string(
             request.logical_rows) +
@@ -1964,6 +1938,7 @@ std::uint64_t launcher_identity(
     hash_u64(hash, config.hidden_size);
     hash_u64(hash, config.expert_count);
     hash_u64(hash, config.top_k);
+    if (config.expansion.active()) hash_u64(hash, moe::expansion_identity(config.expansion));
     hash_u64(
         hash,
         static_cast<std::uint64_t>(
@@ -2006,6 +1981,8 @@ PreparedRouterRows prepare_router_rows(std::span<const ExecutionDispatchContext>
     std::array<Range, 3U * kRouterMaxRows> writes{};
     std::array<Range, kRouterMaxRows> reads{};
     const auto& first = rows.front();
+    if (config.expansion.active() && (!first.kernel_id || *first.kernel_id != route_kernel_id({}, config)))
+        throw std::invalid_argument("known-window router and expanded serial kernel differ");
     auto* user = const_cast<HipMoeRouteLauncherConfig*>(&config);
     using GateRows = moe_core::SharedRouterGateRows;
     out.gate_admitted = GateRows::admits_rows(out.rows) && config.activation == HipActivationStorage::bf16;
@@ -2032,7 +2009,7 @@ PreparedRouterRows prepare_router_rows(std::span<const ExecutionDispatchContext>
         out.gate_slots[r] = reinterpret_cast<float*>(prepared.route_weights.address + GateRows::slot_offset(config.top_k));
         reads[r] = {prepared.hidden.address, static_cast<std::uint64_t>(config.hidden_size) *
             (config.activation == HipActivationStorage::bf16 ? 2U : 4U)};
-        writes[3U * r] = {prepared.indices.address, config.top_k * 4ULL};
+        writes[3U * r] = {prepared.indices.address, config.expansion.active() ? prepared.indices.bytes : config.top_k * 4ULL};
         // The opt-in plan's gate slot belongs to the weights' range (the planner sized it so).
         writes[3U * r + 1U] = {prepared.route_weights.address,
             row_gate ? GateRows::slot_offset(config.top_k) + sizeof(float) : config.top_k * 4ULL};
@@ -2187,15 +2164,12 @@ bool launch_router_rows_typed(const PreparedRouterRows& p, const HipMoeRouteLaun
     // STRIX_WINDOW_ROUTER_SELECT=1: the window's rows in one block, one wave per row (wave_rows_route_select_kernel, same bits
     // as the block-per-row wave form).
     static const bool window_wave_rows = strix::envcfg::flag("STRIX_WINDOW_ROUTER_SELECT", false);
-    if (config.wave_topk && window_wave_rows && p.rows <= 8U && config.expert_count <= kMaxExperts && config.top_k <= kRouterWave)
+    if (!config.expansion.active() && config.wave_topk && window_wave_rows && p.rows <= 8U && config.expert_count <= kMaxExperts && config.top_k <= kRouterWave)
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(wave_rows_route_select_kernel<RouterRowsArgs>),
             dim3(p.rows), dim3(kRouterWave), 0, stream, p.args, config.expert_count, config.top_k, config.normalize_selected, p.rows);
-    else if (config.wave_topk) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_moe_route_select_kernel<RouterSelect::wave>),
-        dim3(p.rows), dim3(kThreads), 0, stream, p.args, config.expert_count, config.top_k, config.normalize_selected);
-    else if (config.ranked_topk) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_moe_route_select_kernel<RouterSelect::ranked>),
-        dim3(p.rows), dim3(kThreads), 0, stream, p.args, config.expert_count, config.top_k, config.normalize_selected);
-    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_moe_route_select_kernel<RouterSelect::sorted>),
-        dim3(p.rows), dim3(kThreads), 0, stream, p.args, config.expert_count, config.top_k, config.normalize_selected);
+    else if (config.wave_topk) launch_target_rows_select<RouterSelect::wave>(dim3(p.rows), p.args, config, stream);
+    else if (config.ranked_topk) launch_target_rows_select<RouterSelect::ranked>(dim3(p.rows), p.args, config, stream);
+    else launch_target_rows_select<RouterSelect::sorted>(dim3(p.rows), p.args, config, stream);
     check_hip(hipGetLastError(), "known-window router rows selection launch");
     return gate_written;
 }
@@ -2266,8 +2240,7 @@ void moe_route_known_window_cohort_launch(std::span<const std::span<const Execut
         };
         if(config.activation==HipActivationStorage::bf16) run.template operator()<std::uint16_t>();else run.template operator()<float>();
         check_hip(hipGetLastError(),"wide router cohort logits launch");
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_moe_route_select_kernel<RouterSelect::wave,RouterWideSelectArgs>),
-            dim3(logits.count),dim3(kThreads),0,hip_execution_stream(),select,config.expert_count,config.top_k,config.normalize_selected);
+        launch_target_rows_select<RouterSelect::wave>(dim3(logits.count), select, config, hip_execution_stream());
         check_hip(hipGetLastError(),"wide router cohort select launch");
         tap_routes(segments[0].front().layer.value_or(0xFFFFFFFFU),config.top_k,select.indices,select.weights,logits.count,1U,0U,0U);
         return;
@@ -2287,8 +2260,7 @@ void moe_route_known_window_cohort_launch(std::span<const std::span<const Execut
     };
     if(config.activation==HipActivationStorage::bf16) run.template operator()<std::uint16_t>();else run.template operator()<float>();
     check_hip(hipGetLastError(),"wide router cohort logits launch");
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_moe_route_select_kernel<RouterSelect::wave,RouterCohortRowsArgs>),
-        dim3(args.count),dim3(kThreads),0,hip_execution_stream(),args,config.expert_count,config.top_k,config.normalize_selected);
+    launch_target_rows_select<RouterSelect::wave>(dim3(args.count), args, config, hip_execution_stream());
     check_hip(hipGetLastError(),"wide router cohort select launch");
     tap_routes(segments[0].front().layer.value_or(0xFFFFFFFFU),config.top_k,args.indices,args.weights,args.count,1U,0U,0U);
 }
@@ -2346,7 +2318,8 @@ void route_prefill(std::span<const ExecutionDispatchContext> rows, const HipMoeR
         (config.activation == HipActivationStorage::bf16 ? 2U : 4U);
     const auto in = span(first.args.hidden, args.tile_hidden, hidden_bytes);
     for (const auto& out : {span(first.args.workspace, args.tile_workspace, config.expert_count * 4ULL),
-             span(first.args.indices, args.tile_indices, config.top_k * 4ULL),
+             span(first.args.indices, args.tile_indices, config.expansion.active() ?
+                 moe_core::route_status_offset(config.top_k) + moe_core::route_status_bytes : config.top_k * 4ULL),
              span(first.args.weights, args.tile_weights, config.top_k * 4ULL)})
         if (out.first < in.second && in.first < out.second) throw std::invalid_argument("router prefill outputs alias the input rows");
     if (launch && !together)
@@ -2458,7 +2431,19 @@ void route_prefill(std::span<const ExecutionDispatchContext> rows, const HipMoeR
                 return;
             }
             using router_fast::NoTail;
-            if (presplit_n == 128U && one_term)
+            if (config.router_wmma_raster) {
+                // router-bf16-wmma-v1 (capability prompt route): the same kernels on the (expert blocks, row blocks) grid.
+                const auto cells = moe_core::router_wmma::grid(true, total, experts, presplit_n);
+                const dim3 raster(cells.x, cells.y);
+                const auto run = [&]<unsigned N, bool OneTerm>() {
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(router_fast::logits_presplit_kernel<N, NoTail, OneTerm, true>), raster,
+                        dim3(256U), 0, stream, args, wh, wm, config.hidden_size, total, NoTail{});
+                };
+                if (presplit_n == 128U && one_term) run.template operator()<128U, true>();
+                else if (presplit_n == 128U) run.template operator()<128U, false>();
+                else if (one_term) run.template operator()<64U, true>();
+                else run.template operator()<64U, false>();
+            } else if (presplit_n == 128U && one_term)
                 STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(router_fast::logits_presplit_kernel<128U, NoTail, true>), dim3(grid.x, experts / 128U),
                     dim3(256U), 0, stream, args, wh, wm, config.hidden_size, total, NoTail{});
             else if (presplit_n == 128U)
@@ -2494,12 +2479,11 @@ void route_prefill(std::span<const ExecutionDispatchContext> rows, const HipMoeR
     // STRIX_PREFILL_ROUTER_SELECT=1: one wave per row, 8 rows per block (wave_rows_route_select_kernel, same bits).
     // Default ON (bitwise; =0 restores the block-per-row form).
     static const bool wave_rows_select = strix::envcfg::flag("STRIX_PREFILL_ROUTER_SELECT", true);
-    if (wave_rows_select && config.expert_count <= kMaxExperts && config.top_k <= kRouterWave)
+    if (!config.expansion.active() && wave_rows_select && config.expert_count <= kMaxExperts && config.top_k <= kRouterWave)
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(wave_rows_route_select_kernel<RouterTileRowsArgs>),
             dim3(1U, tiles), dim3(kThreads), 0, stream, args, config.expert_count, config.top_k, config.normalize_selected, 8U);
     else
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_moe_route_select_kernel<RouterSelect::wave, RouterTileRowsArgs>),
-            dim3(8U, tiles), dim3(kThreads), 0, stream, args, config.expert_count, config.top_k, config.normalize_selected);
+        launch_target_rows_select<RouterSelect::wave>(dim3(8U, tiles), args, config, stream);
     check_hip(hipGetLastError(), "router prefill rows selection launch");
 }
 }  // namespace
@@ -2547,8 +2531,10 @@ void register_hip_moe_route_kernel_variant(
             model.hidden_size ||
         config.expert_count !=
             model.num_experts ||
-        config.top_k !=
-            model.num_experts_per_token) {
+        config.expansion != request.moe_expansion ||
+        config.top_k != moe::execution_top_k(config.expansion, model.num_experts_per_token, model.num_experts) ||
+        (config.expansion.active() && (!model.norm_topk_probability || request.logical_rows != 1U ||
+            request.request_concurrency != 1U || request.require_graph_safe || request.device_graph_inputs))) {
         throw std::invalid_argument(
             "HIP MoE route config does not match model contract");
     }
@@ -2600,13 +2586,14 @@ void register_hip_moe_route_kernel_variant(
     variant.numerics.deterministic = true;
     variant.qualification =
         qualification;
-    variant.graph_safe = true;
+    variant.graph_safe = !config.expansion.active();
     variant.input_layout =
         "row-major+ggml-router";
     variant.output_layout =
         "topk-indices+fp32-weights";
     variant.compiler_identity = config.staged_logits ? "hip-gfx1151-moe-route-v7-staged-logits" : config.wave_topk ? "hip-gfx1151-moe-route-v6-wave-parallel" : config.ranked_topk ? "hip-gfx1151-moe-route-v5-ranked-parallel" : config.parallel_projection
         ? "hip-gfx1151-moe-route-v4-parallel" : "hip-gfx1151-moe-route-v2";
+    variant.compiler_identity += moe::expansion_kernel_tag(config.expansion);
     variant.measured_seconds = 0.0;
 
     registry.add(
@@ -2623,6 +2610,8 @@ make_hip_moe_route_launcher(
             "HIP MoE route launcher requires id and config");
     }
     validate_config(*config);
+    if (!moe::expansion_kernel_matches(kernel_id, config->expansion))
+        throw std::invalid_argument("MoE router launcher and expansion kernel ID differ");
     if(config->wave_topk && !config->wave_manifest_admission)
         throw std::invalid_argument("wave router launcher requires owned manifest preflight admission");
     return ExecutionLauncher{
@@ -2704,9 +2693,16 @@ register_for_compiled_execution(
 }
 
 void router_validation_fixture_select(const float* logits, std::uint32_t experts, std::uint32_t top_k,
-    std::uint32_t* ids, float* selected, std::uint32_t* local, std::uint32_t* aggregate, void* raw_stream) {
+    std::uint32_t* ids, float* selected, std::uint32_t* local, std::uint32_t* aggregate, void* raw_stream,
+    moe::Expansion expansion) {
     const auto stream = reinterpret_cast<hipStream_t>(raw_stream);
-    if (local)
+    validate_wave_router_selection_contract(experts, top_k, true, false);
+    if (expansion != moe::Expansion{}) {
+        if (!local || moe::execution_top_k(expansion, expansion.trained_k, experts) != top_k)
+            throw std::invalid_argument("expanded router fixture requires matching slots and status");
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(select_validated_moe_route_kernel<RouterSelect::wave, moe::Expansion>),
+            dim3(1), dim3(kThreads), 0, stream, logits, experts, top_k, expansion, ids, selected, local, aggregate);
+    } else if (local)
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(select_validated_moe_route_kernel<RouterSelect::wave>),
             dim3(1), dim3(kThreads), 0, stream, logits, experts, top_k, true, ids, selected, local, aggregate);
     else

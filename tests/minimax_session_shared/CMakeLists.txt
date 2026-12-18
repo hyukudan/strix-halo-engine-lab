@@ -52,7 +52,7 @@ endif()
 # change a production scheduling or API operation.
 file(READ "${MM_SOURCE_ROOT}/tests/minimax_lead_tests.cpp" lead_test)
 string(REPLACE "return {engine.controls, queue.work};" "minimax_replay_scenario(*this);\n        return {engine.controls, queue.work};" lead_test "${lead_test}")
-file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/lead_fixture.inc" "${lead_test}")
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/lead_fixture.inc" CONTENT "@lead_test@" @ONLY)
 file(READ "${MM_SOURCE_ROOT}/src/serve/engine.cpp" queue_source)
 include("${REPO_ROOT}/cmake/StrixReplayObservation.cmake")
 strix_replay_count("${lead_test}" "minimax_replay_scenario(*this);" scenario_hooks)
@@ -60,7 +60,7 @@ if(NOT scenario_hooks EQUAL 1)
     message(FATAL_ERROR "Replay scenario observation seam changed: ${scenario_hooks}")
 endif()
 strix_replay_observe_queue("${queue_source}" queue_fixture)
-file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/queue_fixture.cpp" "${queue_fixture}")
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/queue_fixture.cpp" CONTENT "@queue_fixture@" @ONLY)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${MM_SOURCE_ROOT}/src/serve/engine.cpp" "${MM_SOURCE_ROOT}/tests/minimax_lead_tests.cpp")
 if(MINIMAX_ORIGINAL_SOURCES)
@@ -116,7 +116,10 @@ target_include_directories(minimax_session_replay PRIVATE "${CMAKE_CURRENT_BINAR
 target_compile_definitions(minimax_session_replay PRIVATE MM_DIAGNOSTICS="${CMAKE_CURRENT_BINARY_DIR}" MM_FIXTURES="${CMAKE_CURRENT_LIST_DIR}/fixtures"
     $<$<BOOL:${MINIMAX_SESSION_BASELINE}>:MM_CAPTURE_BASELINE=1>)
 add_test(NAME minimax-session-replay COMMAND minimax_session_replay)
-set_tests_properties(minimax-session-replay PROPERTIES TIMEOUT 120 LABELS "cpu;session;minimax")
+# Frozen HTTP/SSE bytes: a host with a readable power source (cpufreq on some CI runners) would append the shared
+# power receipt to every reply's timings.
+set_tests_properties(minimax-session-replay PROPERTIES TIMEOUT 120 LABELS "cpu;session;minimax"
+    ENVIRONMENT "STRIX_POWER_SAMPLER=0")
 
 if(NOT MINIMAX_SESSION_BASELINE)
     include("${REPO_ROOT}/cmake/StrixStateCache.cmake")
@@ -127,7 +130,13 @@ if(NOT MINIMAX_SESSION_BASELINE)
     target_sources(minimax_replay_family PRIVATE
         "${REPO_ROOT}/src/spec/lane/lane_speculation.cpp"
         "${REPO_ROOT}/src/spec/cost/cost_table_cache.cpp"
+        "${REPO_ROOT}/src/serve/skeleton_orchestrator.cpp"
         "${REPO_ROOT}/src/serve/api.cpp"
+        "${REPO_ROOT}/src/serve/chat_template_kit.cpp"
+        "${REPO_ROOT}/src/model_description.cpp"
+        "${REPO_ROOT}/src/serve/adaptive_cluster.cpp"
+        "${REPO_ROOT}/src/serve/thinking_loop_guard.cpp"
+        "${REPO_ROOT}/src/serve/repetition_guard.cpp"
         "${REPO_ROOT}/src/serve/token_memo.cpp"
         "${REPO_ROOT}/src/serve/ollama.cpp"
         "${REPO_ROOT}/src/serve/media.cpp"
@@ -143,8 +152,11 @@ endif()
 
 # Compile the archived original source/header closure, including its own queue.
 # Never describe a current-source translation unit as an original comparison.
-file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/capture_noop.cpp"
-    "#include \"strix/serve/engine.hpp\"\nvoid minimax_replay_submitted() {}\nvoid minimax_replay_tokens(strix::serve::GenerationTicket*,std::span<const std::uint32_t>) {}\n")
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/capture_noop.cpp" CONTENT [=[
+#include "strix/serve/engine.hpp"
+void minimax_replay_submitted() {}
+void minimax_replay_tokens(strix::serve::GenerationTicket*,std::span<const std::uint32_t>) {}
+]=] @ONLY)
 if(MINIMAX_ORIGINAL_SOURCES)
 file(READ "${CMAKE_CURRENT_LIST_DIR}/fixtures/baseline.json" baseline)
 string(JSON original_count LENGTH "${baseline}" sha256_raw)
@@ -188,11 +200,15 @@ add_test(NAME minimax-original-lead COMMAND minimax_original_lead_tests)
 endif()
 
 if(NOT MINIMAX_SESSION_BASELINE)
-    add_executable(minimax_paired_state_tests paired_state_tests.cpp "${CMAKE_CURRENT_BINARY_DIR}/capture_noop.cpp")
+    # These current-source tests use one capture stub with the replay family's
+    # flags. The archived lead test above keeps its original header closure.
+    add_library(minimax_capture_noop OBJECT "${CMAKE_CURRENT_BINARY_DIR}/capture_noop.cpp")
+    target_link_libraries(minimax_capture_noop PRIVATE minimax_replay_family)
+    add_executable(minimax_paired_state_tests paired_state_tests.cpp $<TARGET_OBJECTS:minimax_capture_noop>)
     target_link_libraries(minimax_paired_state_tests PRIVATE minimax_replay_family)
     add_test(NAME minimax-paired-state COMMAND minimax_paired_state_tests)
     set_tests_properties(minimax-paired-state PROPERTIES TIMEOUT 90 LABELS "cpu;session;minimax")
-    add_executable(minimax_session_owner session_tests.cpp "${CMAKE_CURRENT_BINARY_DIR}/capture_noop.cpp")
+    add_executable(minimax_session_owner session_tests.cpp $<TARGET_OBJECTS:minimax_capture_noop>)
     target_link_libraries(minimax_session_owner PRIVATE minimax_replay_family)
     add_test(NAME minimax-session-owner COMMAND minimax_session_owner)
     set_tests_properties(minimax-session-owner PROPERTIES TIMEOUT 120 LABELS "cpu;session;minimax")
@@ -200,14 +216,13 @@ if(NOT MINIMAX_SESSION_BASELINE)
         "${REPO_ROOT}/src/minimax/session/session_cache.cpp"
         "${REPO_ROOT}/src/minimax/model_assets.cpp"
         "${REPO_ROOT}/src/minimax/model_description.cpp"
-        "${REPO_ROOT}/src/model_description.cpp"
         )
     target_link_libraries(minimax_owner_cache PUBLIC minimax_replay_family)
     # Reuse the existing model-content SHA provider for state transport checks.
     # No second codec/hash implementation or duplicate production source owner.
     target_link_libraries(minimax_paired_state_tests PRIVATE minimax_owner_cache)
     add_executable(minimax_owner_cache_tests "${REPO_ROOT}/tests/minimax_session_cache_tests.cpp"
-        "${CMAKE_CURRENT_BINARY_DIR}/capture_noop.cpp")
+        $<TARGET_OBJECTS:minimax_capture_noop>)
     target_link_libraries(minimax_owner_cache_tests PRIVATE minimax_owner_cache)
     if(NOT WIN32)
         target_sources(minimax_owner_cache_tests PRIVATE "${REPO_ROOT}/src/minimax/engine/mm_pack.cpp")
@@ -215,7 +230,7 @@ if(NOT MINIMAX_SESSION_BASELINE)
     add_test(NAME minimax-owner-cache COMMAND minimax_owner_cache_tests)
     set_tests_properties(minimax-owner-cache PROPERTIES TIMEOUT 180 LABELS "cpu;session;minimax")
     add_executable(minimax_owner_api_tests "${REPO_ROOT}/tests/minimax_session_api_tests.cpp"
-        "${CMAKE_CURRENT_BINARY_DIR}/capture_noop.cpp")
+        $<TARGET_OBJECTS:minimax_capture_noop>)
     target_link_libraries(minimax_owner_api_tests PRIVATE minimax_replay_family)
     add_test(NAME minimax-owner-api COMMAND minimax_owner_api_tests)
 endif()
@@ -224,7 +239,7 @@ if(NOT MINIMAX_SESSION_BASELINE)
     if(COMMAND strix_session_add_minimax_continuation)
         strix_session_add_minimax_continuation()
     else()
-        add_executable(minimax_continuation_tests continuation_tests.cpp "${CMAKE_CURRENT_BINARY_DIR}/capture_noop.cpp")
+        add_executable(minimax_continuation_tests continuation_tests.cpp $<TARGET_OBJECTS:minimax_capture_noop>)
         target_link_libraries(minimax_continuation_tests PRIVATE minimax_replay_family minimax_owner_cache)
         add_test(NAME minimax-continuation COMMAND minimax_continuation_tests)
         set_tests_properties(minimax-continuation PROPERTIES TIMEOUT 90 LABELS "cpu;session;minimax")
@@ -235,7 +250,7 @@ if(NOT MINIMAX_SESSION_BASELINE)
     if(COMMAND strix_session_add_minimax_prefix_reuse)
         strix_session_add_minimax_prefix_reuse()
     else()
-        add_executable(minimax_prefix_reuse_tests prefix_reuse_tests.cpp "${CMAKE_CURRENT_BINARY_DIR}/capture_noop.cpp")
+        add_executable(minimax_prefix_reuse_tests prefix_reuse_tests.cpp $<TARGET_OBJECTS:minimax_capture_noop>)
         target_link_libraries(minimax_prefix_reuse_tests PRIVATE minimax_replay_family minimax_owner_cache)
         add_test(NAME minimax-prefix-reuse COMMAND minimax_prefix_reuse_tests)
         set_tests_properties(minimax-prefix-reuse PROPERTIES TIMEOUT 90 LABELS "cpu;session;minimax")
@@ -246,14 +261,12 @@ if(NOT MINIMAX_SESSION_BASELINE)
     if(NOT TARGET strix_session)
         include("${REPO_ROOT}/cmake/StrixSession.cmake")
     endif()
-    if(NOT EXISTS "${CMAKE_CURRENT_BINARY_DIR}/generated/strix/build_info.hpp")
-        set(STRIX_BUILD_JSON "{\"format\":\"strix-build\",\"revision\":1,\"status\":\"unavailable\"}")
-        configure_file("${REPO_ROOT}/include/strix/build_info.hpp.in"
-            "${CMAKE_CURRENT_BINARY_DIR}/generated/strix/build_info.hpp" @ONLY)
-    endif()
+    set(STRIX_BUILD_JSON "{\"format\":\"strix-build\",\"revision\":1,\"status\":\"unavailable\"}")
+    configure_file("${REPO_ROOT}/include/strix/build_info.hpp.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/generated/strix/build_info.hpp" @ONLY)
     target_include_directories(minimax_replay_family PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
     if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/shared_api_tests.cpp" AND NOT TARGET minimax_shared_api_tests)
-        add_executable(minimax_shared_api_tests shared_api_tests.cpp "${CMAKE_CURRENT_BINARY_DIR}/capture_noop.cpp")
+        add_executable(minimax_shared_api_tests shared_api_tests.cpp $<TARGET_OBJECTS:minimax_capture_noop>)
         target_link_libraries(minimax_shared_api_tests PRIVATE minimax_replay_family minimax_owner_cache)
         add_test(NAME minimax-shared-api COMMAND minimax_shared_api_tests)
         set_tests_properties(minimax-shared-api PROPERTIES TIMEOUT 120 LABELS "cpu;session;minimax;api")

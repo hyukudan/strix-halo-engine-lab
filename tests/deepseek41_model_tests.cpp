@@ -1,4 +1,9 @@
 #include "strix/deepseek41_model.hpp"
+#include "strix/ds41_hybrid_rot_lut.hpp"
+#include "strix/deepseek41_prefill_target.hpp"
+#include "strix/weight/rot_lut_pack_build.hpp"
+#include "strix/weight/hybrid_rot_lut_agreement.hpp"
+#include "strix/deepseek41_plan.hpp"
 #include "strix/ds41_prepared_load.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/levers.hpp"
@@ -9,6 +14,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -237,6 +243,76 @@ Fixture small_draft() {
     return f;
 }
 
+void test_slim_target(const std::filesystem::path& path) {
+    namespace wei = strix::weight;
+    namespace hy = wei::hybrid_rot_lut;
+    namespace build = wei::rot_lut::build;
+    using namespace strix::deepseek41;
+    auto fixture = small_target();
+    std::vector<std::string> names;
+    for (unsigned l = 0; l < 4; ++l)
+        for (unsigned e = 0; e < 4; ++e)
+            for (unsigned w = 1; w <= 3; ++w)
+                names.push_back("layers." + std::to_string(l) + ".ffn.experts." + std::to_string(e) + ".w" +
+                                std::to_string(w) + ".weight");
+    const std::vector<std::string_view> views(names.begin(), names.end());
+    wei::Digest256 checkpoint{};
+    checkpoint.bytes.fill(17);
+    wei::LowbitPackWriter writer(checkpoint, path.string(), views, wei::PackVersion::checked);
+    std::vector<float> weights(256 * 256, 0.125F);
+    const auto matrix = build::code_plain_pair_matrix<build::PairFormat275>(weights, 256, 256);
+    for (const auto& name : names)
+        build::add_matrix(writer, name, "routed-expert", checkpoint, {}, build::CodedMatrix(matrix));
+    if (const auto status = writer.finish(); !status) throw std::runtime_error(status.detail);
+    hy::Request request;
+    request.pack = path.string();
+    request.checkpoint = checkpoint;
+    request.tier = hy::Tier::turbo;
+    request.routed275 = true;
+    const auto overlay = hy::Overlay::probe(strix::ds41::hybrid_rot_lut::kRoutedFamily, request);
+    fixture.set("deepseek41.slim.pack", overlay.content_hex());
+    fixture.set("deepseek41.slim.checkpoint", std::string(64, '1'));
+    for (auto& t : fixture.tensors)
+        if (t.name.ends_with("_exps.weight")) t.dimensions = {256, 1, 1};
+    const auto info = fixture.info();
+    expect_invalid([&] { (void)validate_target(info); }, "standalone slim target");
+    expect_invalid([&] { (void)validate_batch_target(info, {}); }, "absent overlay");
+    const auto model = validate_batch_target(info, overlay);
+    (void)build_decode_plan(model, 0, model.config.num_hidden_layers, true, true);
+    std::vector<bool> mask(model.config.num_hidden_layers, true);
+    const auto prefill = validate_prefill_target(info, mask, &overlay);
+    (void)build_decode_plan(prefill, 0, prefill.config.num_hidden_layers);
+    expect_invalid([&] { (void)validate_prefill_target(info, mask, nullptr); }, "prefill without overlay");
+    mask.back() = false;
+    expect_invalid([&] { (void)validate_prefill_target(info, mask, &overlay); }, "partial prefill", "full routed bank coverage");
+    mask.pop_back();
+    expect_invalid([&] { (void)validate_prefill_target(info, mask, &overlay); }, "short prefill mask", "full routed bank coverage");
+    // A routed-expert pack outside the GGUF (the K2 trellis pack, ds41_k2_slim.hpp) binds the slim banks instead of the overlay.
+    std::uint32_t bound_layers = 0;
+    const SlimRoutedBinder k2 = [&](const Config& c) {
+        bound_layers = c.num_hidden_layers;
+        return std::string("k2:ds41-expert-k21-v1:single:files:0123456789abcdef");
+    };
+    const auto k2_model = validate_routed_batch_target(info, k2);
+    expect(k2_model.slim_banks == "k2:ds41-expert-k21-v1:single:files:0123456789abcdef" &&
+               bound_layers == k2_model.config.num_hidden_layers, "a K2 pack binds every slim layer and records its receipt");
+    expect(k2_model.manifest.layout_identity == model.manifest.layout_identity, "the K2 binder admits the same slim manifest");
+    expect(model.slim_banks.empty(), "the overlay binder records no pack receipt");
+    (void)build_decode_plan(k2_model, 0, k2_model.config.num_hidden_layers, true, true);
+    expect_invalid([&] { (void)validate_batch_target(info, overlay, k2); }, "overlay and K2 pack", "mutually exclusive");
+    const SlimRoutedBinder refusing = [](const Config&) -> std::string { throw std::invalid_argument("the pack does not bind layer 3"); };
+    expect_invalid([&] { (void)validate_routed_batch_target(info, refusing); }, "K2 pack without every layer", "does not bind layer 3");
+    const SlimRoutedBinder silent = [](const Config&) { return std::string(); };
+    expect_invalid([&] { (void)validate_routed_batch_target(info, silent); }, "K2 pack without a receipt", "no receipt");
+    const auto k2_prefill = validate_prefill_target(info, {}, nullptr, k2);
+    expect(k2_prefill.slim_banks == k2_model.slim_banks, "prefill admits the slim target with the K2 pack and no mask");
+    expect_invalid([&] { (void)validate_prefill_target(info, {}, &overlay, k2); }, "prefill overlay and K2 pack", "mutually exclusive");
+    expect(validate_routed_batch_target(small_target().info(), k2).slim_banks.empty(), "a full target ignores the K2 binder");
+    fixture.set("deepseek41.slim.pack", std::string("wrong"));
+    expect_invalid([&] { (void)validate_batch_target(fixture.info(), overlay); }, "wrong pack identity");
+    expect(!validate_routed_batch_target(fixture.info(), k2).slim_banks.empty(), "the K2 binder does not read the rot-lut pack identity");
+}
+
 void test_prepared_pack() {
     namespace fs = std::filesystem;
     namespace prepared = strix::ds41::prepared;
@@ -247,6 +323,7 @@ void test_prepared_pack() {
         fs::path path;
         ~Cleanup() { std::error_code error; fs::remove_all(path, error); }
     } cleanup{root};
+    test_slim_target(root / "test.rotlut-pack");
     const auto file = root / "target.gguf";
     const auto fixture = small_target();
     const auto target = strix::deepseek41::validate_target(fixture.info());
@@ -274,14 +351,34 @@ void test_prepared_pack() {
             expect(std::string_view(e.what()).find(reason) != std::string_view::npos, "wrong preparation failure: " + std::string(e.what()));
         }
     };
-#if defined(__linux__)
-    // sysfs has zero allocatable bytes. Both paths must refuse before any mkdir.
-    const auto low = fs::path("/sys") / root.filename() / "pack";
+    // A destination without room: the space query is the test's own, so the refusal does not depend on what any host
+    // filesystem reports. Both paths must refuse before any mkdir, and ask about the nearest existing ancestor.
+    const auto low = root / "low" / "pack";
     for (const bool dry_run : {true, false}) {
-        rejects_pack([&] { prepared::prepare(file, {}, low, 1, 2, false, true, 4, dry_run); }, "insufficient disk space");
+        fs::path asked;
+        {
+            const prepared::ScopedSpaceQuery full([&](const fs::path& where) {
+                asked = where;
+                return std::uintmax_t{1U << 20U};  // below the manifest and headroom alone
+            });
+            rejects_pack([&] { prepared::prepare(file, {}, low, 1, 2, false, true, 4, dry_run); }, "insufficient disk space");
+        }
         expect(!fs::exists(low.parent_path()), "low disk leaves an absent pack root untouched");
+        expect(!asked.empty() && fs::equivalent(asked, root), "the space check asks the nearest existing ancestor");
     }
-#endif
+    {
+        // an unreadable answer is refused too, and a nested scope restores the outer query
+        const prepared::ScopedSpaceQuery roomy([](const fs::path&) { return std::numeric_limits<std::uintmax_t>::max() / 2U; });
+        {
+            const prepared::ScopedSpaceQuery unknown([](const fs::path&) { return static_cast<std::uintmax_t>(-1); });
+            rejects_pack([&] { prepared::prepare(file, {}, low, 1, 2, false, true, 4, true); }, "could not read available disk space");
+        }
+        prepared::prepare(file, {}, low, 1, 2, false, true, 4, true);  // dry run with room: admitted, nothing written
+        expect(!fs::exists(low.parent_path()), "an admitted dry run writes nothing");
+    }
+    // the scopes are gone: the filesystem's own answer admits the same dry run
+    prepared::prepare(file, {}, low, 1, 2, false, true, 4, true);
+    expect(!fs::exists(low.parent_path()), "the default space query is restored");
     rejects_pack([&] { prepared::prepare(file, {}, {}, 1, 2, false, true, 1); }, "partial layer packs");
     rejects_pack([&] { prepared::prepare(file, {}, parent / "partial", 1, 2, false, true, 1); }, "partial layer packs");
     prepared::prepare(file, {}, {}, 1, 2, false, true, 4);
@@ -332,8 +429,25 @@ strix::ModelContentIdentity identity_from_hex(std::string_view hex) {
 
 }  // namespace
 
-int main() try {
+int main(int argc, char** argv) try {
     using namespace strix::deepseek41;
+    if (argc == 4 && std::string_view(argv[1]) == "--slim-header") {
+        namespace hy = strix::weight::hybrid_rot_lut;
+        const auto info = read_file(argv[2]);
+        // The entire physical manifest is checked before the mandatory overlay guard.
+        expect_invalid([&] { (void)validate_batch_target(info, {}); }, "slim manifest", "requires a routed overlay");
+        strix::weight::LowbitPack pack;
+        if (const auto status = strix::weight::LowbitPack::inspect(argv[3], pack); !status)
+            throw std::runtime_error(status.detail);
+        const auto matches = [&](const char* key, const auto& digest) {
+            const auto* entry = info.find_metadata(key);
+            expect(entry && entry->string_value == hy::content_hex(digest), key);
+        };
+        matches("deepseek41.slim.pack", pack.identity());
+        matches("deepseek41.slim.checkpoint", pack.checkpoint());
+        std::cout << "header only: " << info.tensors.size() << " tensors, " << pack.entries().size() << " pack entries\n";
+        return failures ? 1 : 0;
+    }
     test_prepared_pack();
 
     // GGUF reader: numeric arrays are retained only on request (the default reader keeps summaries).
@@ -371,6 +485,12 @@ int main() try {
         expect(draft.manifest.tensors.size() == 2U + 25U + 4U && draft.block_size == 3, "small draft inventory");
     }
 
+    {
+        auto f = small_target();
+        f.set("general.source.revision", std::string(pinned_source_revision_1214));
+        expect(validate_target(f.info()).config.source_revision == pinned_source_revision_1214,
+               "target keeps the declared source revision for vision admission");
+    }
     // Inventory and metadata violations are rejected, naming the first one.
     expect_invalid([] { auto f = small_target(); f.erase_tensor("blk.1.attn_compressor_gate.weight"); (void)validate_target(f.info()); },
                    "missing tensor", "tensor count");
@@ -455,6 +575,30 @@ int main() try {
                        "byte count mismatch", "byte count");
         expect_invalid([&] { admit_file(PinnedFileKind::draft_mxfp4, pin.bytes, identity_from_hex(pin.sha256_hex)); },
                        "the target hash does not admit the draft");
+        expect(match_pinned_file(PinnedFileKind::target_q2, pin.bytes, identity_from_hex(pin.sha256_hex)) == &pin,
+               "match_pinned_file recognizes the 1017 target pin");
+        expect(match_pinned_file(PinnedFileKind::target_q2, pin.bytes, other) == nullptr,
+               "match_pinned_file returns nullptr for non-pinned digest");
+        expect(is_pinned_filename(PinnedFileKind::target_q2, pin.file_name), "is_pinned_filename matches 1017 target");
+        expect(!is_pinned_filename(PinnedFileKind::target_q2, "DeepSeek-V4.1-Flash-1214-Q2.gguf"),
+               "is_pinned_filename does not pin 1214 target");
+
+        const auto& vpin = pinned_file(PinnedFileKind::vision_bf16);
+        VisionConfig v1017;
+        v1017.source_revision = std::string(pinned_source_revision);
+        admit_vision_file(v1017, vpin.bytes, identity_from_hex(vpin.sha256_hex));
+        expect_invalid([&] { admit_vision_file(v1017, vpin.bytes - 1U, identity_from_hex(vpin.sha256_hex)); },
+                       "1017 vision enforces pinned byte count", "byte count");
+        expect_invalid([&] { admit_vision_file(v1017, vpin.bytes, other); }, "1017 vision enforces pinned SHA-256", "SHA-256");
+
+        VisionConfig v1214;
+        v1214.source_revision = std::string(pinned_source_revision_1214);
+        admit_vision_file(v1214, vpin.bytes + 4096U, other);
+
+        VisionConfig vbad;
+        vbad.source_revision = "0000";
+        expect_invalid([&] { admit_vision_file(vbad, vpin.bytes, identity_from_hex(vpin.sha256_hex)); },
+                       "unadmitted vision source revision rejected", "source revision");
     }
 
     // Optional: the real files' headers (set the paths on a node).

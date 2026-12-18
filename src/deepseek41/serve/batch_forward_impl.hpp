@@ -21,19 +21,25 @@
 #include "xport/ds41_adapter.hpp"
 #include "hip_deepseek41_prefill_xport.hpp"
 #include "strix/ds41_decode_xport.hpp"
+#include "strix/ds41_stage_state.hpp"
+#include "strix/engram/step_worker.hpp"
 #include "strix/ds41_engram.hpp"
 #include "strix/ds41_expert_tp.hpp"
 #include "strix/ds41_moe.hpp"
 #include "strix/ds41_weight_overlay.hpp"
 #include "strix/ds41_packed.hpp"
+#include "strix/ds41_dense_u6.hpp"
 #include "strix/ds41_shexp_tp.hpp"
 #include "strix/ds41_trellis.hpp"
 #include "strix/ds41_trellis_group.hpp"
+#include "strix/ds41_prefill_trellis.hpp"
 #include "strix/ds41_engram_tp.hpp"
 #include "strix/ds41_touch_batch.hpp"
 #include "strix/ds41_exact_flags.hpp"
 #include "strix/ds41_head_rows.hpp"
 #include "strix/ds41_hybrid_rot_lut.hpp"
+#include "strix/hip_ds41_routed_rot_lut.hpp"
+#include "strix/hip_ds41_k2_experts.hpp"
 #include "strix/hip_hybrid_rot_lut_overlay.hpp"
 #include "strix/hip_ds41_attention.hpp"
 #include "strix/hip_ds41_expert_tp.hpp"
@@ -181,6 +187,7 @@ using batch_forward_detail::seconds_since;
 struct BatchForward::Impl {
     BatchForwardOptions options;
     const std::uint32_t row_capacity = BatchForward::configured_row_limit();
+    bool reuse_rot_lut_routes = false;
     TargetModel model;
     Plan plan;
     std::unique_ptr<Mapped> file;
@@ -194,14 +201,25 @@ struct BatchForward::Impl {
     std::string trellis_announced;          // identity of the prepared sites (TrellisContext::announced_identity)
     std::uint64_t trellis_device = 0;       // weights + staging + HEADOUT rows + o_a group staging (== footprint().trellis)
     std::uint64_t trellis_library = 0;      // the library workspaces (queried at load; not in footprint())
-    // The bound hybrid head's row buffer, inside trellis_device (known only once the pack binds, so not in
-    // footprint().trellis; the residency ledger reserves it for a requested pack).
+    // Head-rows bytes added solely for the bound hybrid head (0 when trellis HEADOUT already owns head_rows).
     std::uint64_t hybrid_head_rows_bytes = 0;
+    Dev<float> hybrid_scratch;
+    std::string hybrid_linear_identity;
+    unsigned hybrid_dense6_max_rows = 0U;
     std::map<std::string, const ds41::TrellisSite*> trellis_sites;
+    // STRIX_DS41_TRELLIS_PREFILL=1 (strix/ds41_prefill_trellis.hpp; default off): tensors with no Q8_0 copy on this rank
+    // (every reader runs their trellis site), the bytes not loaded, and the sites the device prefill binds for them
+    std::set<std::string> trellis_replaced;
+    std::uint64_t trellis_replaced_bytes = 0;
+    std::shared_ptr<const ds41::PrefillTrellis> prefill_trellis;
     Dev<float> tr_gate, tr_up, tr_act;  // trellis shared expert [R][I] (F32)
     // STRIX_DS41_SHEXP_TP=1 (ds41-trellis-k5-v1:shexp-tp, as DeviceForward): per layer the rank slices this process runs;
     // tr_p1 = rank 1's partial when one process runs both
     bool shexp_tp = false;
+    // STRIX_DS41_HALF_SUM_ADD=1 (default off until a same-build pair identity receipt): where the shared expert's
+    // partial joins this rank's MoE half sum (shexp-tp, shared split), one fused launch (enqueue_half_sum_add) in place
+    // of the half sum and an in-place add over the coherent TX rows. Same fp32 sum + partial (EXACT).
+    bool half_sum_add = false;
     std::vector<std::vector<ds41::ShexpTpSlices>> trellis_shexp_tp;
     Dev<float> tr_p1;
     // trellis attention projections (as DeviceForward): per layer, this process's linears in rank-slice order
@@ -214,6 +232,59 @@ struct BatchForward::Impl {
     // STRIX_DS41_TRELLIS_HEADOUT (as DeviceForward): a step of R > 1 rows writes the head to head_rows ([slice k][max_rows]
     // [count], in place, R5..7 as 8 rows; not in the workspace bytes, like the trellis weights), R1 writes logits in place
     bool headout = false, head_rows_valid = false;
+    std::array<std::uint32_t, batch_rows::physical_rows> sampling_inputs{};
+    void patch_sample_rows(TokenSampler& sampler, std::span<const DeviceSampleRow> rows) {
+        if (!sampler.history) return;
+        const auto vocab = model.config.vocab_size;
+        patch_target_rows(sampler.history.get(), rows.size(), [&](std::size_t i) {
+            const auto offset = rows[i].logits.address - reinterpret_cast<std::uintptr_t>(logits.p);
+            return sampling_inputs.at(offset / (sizeof(float) * vocab));
+        }, [&](std::size_t i, const LogitPatch& patch) {
+            patch_hip_logits_row(rows[i].logits, vocab, stream, patch);
+        });
+    }
+    struct SegmentBinding {
+        unsigned rows;
+        bool input_ready;
+        bool operator==(const SegmentBinding&) const = default;
+    };
+    // The host bookkeeping of the step loop that a captured span reads and changes (run_step's enqueue_op). A replay
+    // runs no host code, so it applies the exit state recorded with the graph, and only from the recorded entry state.
+    struct SpanHostState {
+        int cur = 0;
+        bool identity_pre = false, x_a8 = false, q_a8 = false, kv_done = false, routes_ready = false, post_on = false;
+        const float* post_sub = nullptr;
+        const float* post_sub_low = nullptr;
+        const float* post_sub_high = nullptr;
+        const float* post_residual = nullptr;
+        const void* post_mixes = nullptr;
+        const void* site_mix = nullptr;
+        const void* late_mix = nullptr;
+        const void* deferred_shared = nullptr;
+        bool shared_forked = false;  // STRIX_DS41_SHARED_OVERLAP: a shared expert forked and not yet joined
+        std::int64_t pending_layer = -1;
+        const float* pending_shared = nullptr;
+        const float* pending_low = nullptr;
+        const float* pending_high = nullptr;
+        std::int64_t capture_at = -1;
+        std::uint32_t* layer_counts = nullptr;
+        bool operator==(const SpanHostState&) const = default;
+    };
+    struct SpanRecord {
+        bool recorded = false;
+        std::size_t end = 0U;  // one past the span's last step
+        SpanHostState entry, exit;
+    };
+    // Per cohort width: one record per stage (the span's first step); empty until the first span of the width runs.
+    struct SpanRecords {
+        std::vector<SpanRecord> spans;
+    };
+    // Two input states per cohort width. After a cache worth of recaptures, stay eager.
+    static constexpr std::size_t graph_capacity = 64U;
+    using SegmentGraphs = ::strix::serve::ForwardGraphs<SegmentBinding, graph_capacity, SpanRecords>;
+    std::unique_ptr<SegmentGraphs> segment_graphs;
+    bool graph_spans = false;               // STRIX_DS41_BATCH_GRAPH_SPANS with STRIX_DS41_BATCH_GRAPHS
+    std::uint64_t span_entry_mismatches = 0;  // spans run eagerly: the entry state differed from the recorded one
     struct HeadBinding {
         const float* stream_rows;
         const float* residual;
@@ -225,7 +296,7 @@ struct BatchForward::Impl {
         bool fused;
         bool operator==(const HeadBinding&) const = default;
     };
-    ::strix::serve::DecodeOverlapAfterSubmit<::strix::serve::ForwardGraphs<HeadBinding, 16>> head_graphs;
+    ::strix::serve::DecodeOverlapAfterSubmit<::strix::serve::ForwardGraphs<HeadBinding, graph_capacity>> head_graphs;
     // STRIX_HYBRID_ROT_LUT_PACK (strix/weight/hybrid_rot_lut_overlay.hpp, strix/ds41_hybrid_rot_lut.hpp), as
     // DeviceForward: the vocabulary slices this process computes as row windows of a rot-lut head next to the model's
     // own head, through the one shared launch (HybridDevice::launch). Empty (the default): the head step is the
@@ -233,6 +304,14 @@ struct BatchForward::Impl {
     // lane and for a cohort alike. The routed expert banks are never in the overlay.
     ::strix::hip_rot_lut::HybridDevice hybrid;
     std::vector<std::pair<ds41::VocabSlice, ::strix::hip_rot_lut::HybridDevice::HeadWindow>> hybrid_head;
+    // Routed expert replacement on pair banks (rot-lut275 / rot-lut325, uniform or intra-layer mixed gate/up vs down):
+    // replaced layers skip incumbent _exps.weight allocations at plan time and dispatch the shared pair walks.
+    ds41::hip_routed_rot_lut::State routed_rot_lut;
+    // STRIX_DS41_K2_EXPERTS=1 + STRIX_DS41_K2_PACK (lever decode_k2_experts; default off; world 1, or world 2 expert
+    // parallel: this rank's whole experts [expert_first, expert_end)): the routed experts of every layer run the EXL3 trellis
+    // pack (K2, K1 or a per-matrix K2+K1 mix); their _exps.weight banks are never loaded.
+    ds41::k2::Experts k2;
+    std::shared_ptr<const strix::weight::hybrid_rot_lut::Overlay> prefill_overlay;
     // The slices of a head step that went to head_rows.
     [[nodiscard]] std::size_t head_row_slices() const noexcept {
         return hybrid_head.empty() ? trellis_head.size() : hybrid_head.size();
@@ -257,6 +336,7 @@ struct BatchForward::Impl {
     } trace_events;
     hipStream_t stream = nullptr;
     std::array<ds41::attn::LayerAttention, 40> roles{};
+    std::vector<ds41::pipe::LayerStateUse> state_uses;
 
     // ---- per request (slot) ----
     struct LayerState {
@@ -286,8 +366,8 @@ struct BatchForward::Impl {
     };
     std::vector<LayerScratch> scratch;
     std::vector<Dev<float>> ckv, cscore;  // per KV-owning layer: compressor inputs of the last step's rows (commit)
-    Dev<std::uint8_t> candidates;
-    std::size_t cand_bytes = 0, max_count = 1;  // per-row strides of the candidate pool and the index scores
+    Dev<std::uint32_t> candidates;  // candidate bits (strix/attn/candidate_bits.hpp): a step row's words start at row x cand_words
+    std::size_t cand_words = 0, max_count = 1;  // per-row strides of the candidate pool (32-bit words) and the index scores
     Dev<float> index_scores, iq, iw, attn_partial;
     Dev<std::uint32_t> select_keys;
     Dev<std::uint8_t> index_qprep;
@@ -303,6 +383,7 @@ struct BatchForward::Impl {
     Dev<float> head_rows;  // STRIX_DS41_TRELLIS_HEADOUT (see headout)
     Dev<std::uint8_t> erows, image_row;
     Pinned<std::uint8_t> erows_pinned;
+    Pinned<std::uint8_t> front_pinned;  // a FRONT step's packed boundaries (ds41_pipeline_export.hpp), reused
     Pinned<std::uint32_t> token_pinned, pos_pinned;
     Pinned<std::uint64_t> pos64_pinned;
     Pinned<ds41::attn::RopeRow> rope_pinned;
@@ -345,7 +426,8 @@ struct BatchForward::Impl {
     // (ds41-expert-tp2-i1152-v1, ds41_expert_tp.hpp); expert_first/end then cover all experts.
     bool expert_tp = false;
     ds41::VocabSlice head_slice{};
-    std::unique_ptr<ds41::EngramRowReader> engram_reader;
+    std::shared_ptr<ds41::EngramRowReader> engram_reader;
+    engram::StepWorker engram_worker;
     std::vector<std::uint8_t> engram_bytes;
     // STRIX_DS41_ENGRAM_ASYNC=1: the NVMe reads run on a host thread, one batch per Engram layer straight into its
     // pinned staging, while the plan is enqueued; each layer's upload waits only for its own rows (same bytes).
@@ -357,11 +439,12 @@ struct BatchForward::Impl {
     // rank 1 no longer waits for its own storage). The other direction of the exchange carries nothing that is used.
     // half_other is free between combines; startup agreement checks the complete payload fits on both ranks.
     bool engram_from_lead = false;
-    Dev<float> half_own, half_other;  // [R x H half sum][R x H/2 split shared down rows]
-    Dev<std::uint8_t> shx_own, shx_other;  // split shared expert: A8 activation halves [codes R x I/2][deltas]
-    // world 2, the shared expert (same kernels and bits in every form): 0 before the routed experts (default), 1 between
-    // the start and the finish of the half-sum exchange, 2 split by intermediate rows over the ranks (DeviceForward's
-    // split_shared). STRIX_DS41_BATCH_SHARED=overlap|split.
+    Dev<float> half_own, half_other;  // R x H, including the local shared partial in split mode
+    // STRIX_DS41_HALF_SUM_CHUNKS (1..4, default 1): the decode Channel's MoE half sum in this many row chunks, each its
+    // own message (one TX slot each, within the Channel's depth). Both ranks agree at load; a mismatch keeps 1.
+    static constexpr std::uint32_t max_half_sum_chunks = 4U;
+    std::uint32_t half_sum_chunks = 1U;
+    // 0 replicated, 1 replicated with overlap (default), 2 intermediate-axis TP (different reduction order).
     int shared_mode = 0;
     // world 2: while an exchange travels, read ahead the weights of the next steps (at most prefetch_bytes) so they
     // come from the MALL afterwards. STRIX_DS41_BATCH_PREFETCH=MB (0 off, default).
@@ -373,6 +456,16 @@ struct BatchForward::Impl {
     std::uint64_t prefetch_row_bytes = 0;
     hipStream_t prefetch_stream = nullptr;
     hipEvent_t prefetch_ready = nullptr;
+    // STRIX_DS41_SHARED_OVERLAP=1 (exact, default off): the shared expert of each layer on this queue, forked from
+    // `stream` after the A8 of x (shared_fork) and joined back after the routed experts (shared_join), so it runs
+    // alongside the router and the routed experts. It reads x / its A8 and writes only the shared expert's scratch and
+    // `shared`; same kernels, same inputs, same bits. Created at load (and reserved on the trellis context); used only
+    // with the replicated shared expert before the routed experts (shared_mode 0, no shexp-tp): world 1, or world 2
+    // with STRIX_DS41_BATCH_SHARED=off. Both events and the fork/join work inside the batch graphs' capture.
+    hipStream_t shared_stream = nullptr;
+    hipEvent_t shared_fork = nullptr, shared_join = nullptr;
+    bool shared_stream_trellis = false;     // shared_stream holds its own trellis workspace (released with the context)
+    std::uint64_t shared_stream_bytes = 0;  // that workspace (opt-in memory, outside footprint())
     Dev<std::uint32_t> never;
     std::vector<float> logits_host;  // [row][slice or vocab]
     std::uint64_t fixed_bytes = 0, expert_bytes = 0, state_bytes = 0, workspace = 0;
@@ -411,6 +504,7 @@ struct BatchForward::Impl {
     // at every R <= max_rows.
     std::map<std::string, std::array<std::uint32_t, 4>> cb4;  // weights packed to CB4 and their tables
     std::map<std::string, std::uint32_t> uniform;              // weights packed to U5 / U6 (bits)
+    std::string dense_u6_suffix;  // STRIX_DS41_DENSE_U6 (ds41_dense_u6.hpp): weight identity suffix, empty when off
     [[nodiscard]] const std::uint8_t* dev(const std::string& name) const { return weights.at(name).p; }
     void site_weight(ds41::Q8A8View& v, const std::string& name) const {  // Q8_0 rows, or the packed rows of an overlay tensor
         v.weight = dev(name);
@@ -446,12 +540,12 @@ struct BatchForward::Impl {
     }
     void zero_slot(Slot& s) {
         for (auto& L : s.layers) {
-            check(hipMemsetAsync(L.ring.p, 0, L.ring.bytes(), stream), "ring");
+            if (L.ring.p != nullptr) check(hipMemsetAsync(L.ring.p, 0, L.ring.bytes(), stream), "ring");
+            if (L.kv != nullptr) {
+                check(hipMemsetAsync(L.kv, 0, L.kv_bytes, stream), "kv cache");
+                check(hipMemsetAsync(L.idx, 0, L.idx_bytes, stream), "index cache");
+            }
             if (L.carry[0].p != nullptr) {
-                if (L.kv != nullptr) {
-                    check(hipMemsetAsync(L.kv, 0, L.kv_bytes, stream), "kv cache");
-                    check(hipMemsetAsync(L.idx, 0, L.idx_bytes, stream), "index cache");
-                }
                 for (int k = 0; k < 2; ++k) {
                     check(hipMemsetAsync(L.carry[k].p, 0, L.carry[k].bytes(), stream), "carry");
                     check(hipMemsetAsync(L.carry_valid[k].p, 0, L.carry_valid[k].bytes(), stream), "carry");
@@ -463,6 +557,7 @@ struct BatchForward::Impl {
         s.position = 0;
     }
     ~Impl() {
+        segment_graphs.reset();
         head_graphs.clear();
         trellis_oa.reset();
         trellis.reset();

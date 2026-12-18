@@ -23,14 +23,12 @@ void check(weight::Status status) {
 
 std::array<weight::microscaled::Affine4SlabSource, 2> affine_bank(const std::filesystem::path& path, unsigned layer,
                                                                 std::string& revision) {
-    std::shared_ptr<const weight::Source> file;
-    check(weight::open_source(path.string(), file));
     weight::TensorIndex index;
     weight::SafetensorsIndexLimits limits;
     limits.max_header_bytes = 64U * 1024U;
     limits.max_tensors = 8U;
     limits.max_metadata_entries = 16U;
-    check(weight::index_safetensors(std::move(file), index, limits));
+    check(weight::load_safetensors(path, index, limits));
     const auto value = [&](std::string_view key) -> std::string_view {
         if (const auto* item = weight::tensor_metadata(index, key)) return *item;
         return {};

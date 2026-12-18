@@ -47,6 +47,16 @@ struct HalfSumTrailer {
     std::uint32_t prev_crc32c = 0;
 };
 
+// Peer pieces precede local pieces. Both ranks reach their common local
+// suffix at the same scheduler ordinal, even with unequal row ownership.
+// Advance only after finish, so a parked worker retains no transport slot.
+struct HalfSumProgress {
+    std::uint32_t next_row = 0;
+    bool can_post(std::uint32_t local_left, std::uint32_t peer_total, std::uint32_t rows) const {
+        return local_left <= peer_total && next_row < rows;
+    }
+};
+
 // Finish an ordered half-sum on its original stream. A backend can expose a
 // pointer, a device-wait view, or an already staged communicator lease.
 template<class Backend, class Ticket, class Stream, class Consume>

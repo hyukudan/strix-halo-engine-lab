@@ -117,17 +117,17 @@ struct Backend final : e::Backend {
     bool prefill_batch_supported() const override { return grouped_prefill; }
     bool prefill_matches_decode() const override { return same; }
     e::PrefillRows prefill_rows(g::KvTxn& transaction, std::span<const std::uint32_t> tokens, g::HiddenDemand hidden,
-                                bool taps) override {
+                                strix::spec::TapRequest taps) override {
         auto& tx = static_cast<Txn&>(transaction);
         for (std::size_t i = 0; i < tokens.size(); ++i) (void)row_hash(tx, tx.start + tx.tokens.size(), tokens[i] ^ salt);
         e::PrefillRows rows;
         rows.tap_width = 5 * c.hidden;
-        if (taps) rows.taps.assign(tokens.size() * rows.tap_width, 0.5F);
+        if (taps != strix::spec::TapRequest::none) rows.taps.assign(tokens.size() * rows.tap_width, 0.5F);
         if (hidden != g::HiddenDemand::none) rows.hidden.assign(tokens.size() * c.hidden, 0.0F);
         return rows;
     }
     std::vector<e::PrefillRows> prefill_rows_batch(std::span<const e::PrefillItem> items, g::HiddenDemand hidden,
-                                                  bool taps) override {
+                                                  strix::spec::TapRequest taps) override {
         if (items.size() > 1U) ++grouped_prompt_tiles;
         std::vector<e::PrefillRows> results;
         for (const auto& item : items) results.push_back(prefill_rows(*item.transaction, item.tokens, hidden, taps));
@@ -194,8 +194,53 @@ public:
     void append(std::span<const float>, std::span<const std::uint64_t>) override {}
 };
 
+// The family API keeps its own refusal contract even when the underlying
+// packed adapter can export logits. Check both the advertised and actual API.
+void family_selection_fields(e::Api& api, std::uint32_t token) {
+    namespace sv = strix::serve;
+    sv::HttpRequest req;
+    req.method = "GET";
+    req.path = "/v1/capabilities";
+    Writer writer;
+    api.handle(req, writer);
+    CHECK(writer.status == 200);
+    const auto caps = sv::parse_json(writer.body);
+    for (const auto* field : {"penalties", "logit_bias", "logprobs", "json_object", "json_schema"})
+        CHECK(caps.find(field) && !caps.find(field)->as_bool());
+    CHECK(!caps.find("logit_transforms") && caps.find("selection_execution")->size() == 0U);
+    CHECK(!caps.find("sampling")->find("sampled_transforms")->as_bool());
+    CHECK(caps.find("sampling")->find("sample")->as_bool());
+    req.method = "POST";
+    req.path = "/v1/completions";
+    const auto body = Json(Json::Object{{"prompt", Json::Array{Json(std::uint64_t{token}), Json(std::uint64_t{token})}},
+                                        {"max_tokens", 2}});
+    const auto rejected = sv::parse_json(R"({"logit_bias":{"1":2},"presence_penalty":1,"frequency_penalty":1,
+        "repetition_penalty":1.2,"logprobs":true,"top_logprobs":1,"response_format":{"type":"json_object"}})");
+    for (const auto& [key, value] : rejected.as_object()) {
+        auto candidate = Json(body.as_object());
+        candidate.set(key, value);
+        req.body = candidate.dump();
+        Writer reply;
+        api.handle(req, reply);
+        CHECK(reply.status == 400 && reply.body.find(key) != std::string::npos);
+    }
+    auto neutral = Json(body.as_object());
+    neutral.set("presence_penalty", 0);
+    neutral.set("frequency_penalty", 0);
+    neutral.set("repetition_penalty", 1);
+    neutral.set("logit_bias", Json::object());
+    req.body = neutral.dump();
+    Writer reply;
+    api.handle(req, reply);
+    CHECK(reply.status == 200);
+}
+
 void packed_draft_cohort(Backend& backend, const std::shared_ptr<const g::serve::Tokenizer>& tokenizer) {
     namespace sv = strix::serve;
+    {
+        e::Api serial(backend, tokenizer);
+        family_selection_fields(serial, backend.words.front());
+    }
     backend.packed = true;
     backend.chunk_rows = 0U;
     const e::DraftFactory drafts = [] { return std::make_unique<PackedDraft>(); };
@@ -203,6 +248,8 @@ void packed_draft_cohort(Backend& backend, const std::shared_ptr<const g::serve:
     defaults.draft_k = 2U;
     e::Api plain(backend, tokenizer, {}, e::DraftMode::off, "nemotron-bolt-e4b", defaults);
     e::Api drafted(backend, tokenizer, drafts, e::DraftMode::automatic, "nemotron-bolt-e4b", defaults);
+    family_selection_fields(plain, backend.words.front());
+    family_selection_fields(drafted, backend.words.front());
     sv::HttpRequest req;
     req.method = "GET";
     req.path = "/v1/capabilities";
@@ -275,9 +322,23 @@ void shared_cohort(Backend& backend, const std::shared_ptr<const g::serve::Token
     CHECK(caps.status == 200);
     const auto capability = sv::parse_json(caps.body);
     CHECK(capability.find("scheduler") && capability.find("scheduler")->as_string() == "cohort");
+    CHECK(capability.find("penalties")->as_bool() && capability.find("logit_bias")->as_bool());
+    CHECK(capability.find("sampling")->find("sampled_transforms")->as_bool());
     const auto* group = capability.find("prefill_group");
     CHECK(group && group->find("effective") && group->find("effective")->as_bool());
-    std::thread owner([&] { service->runtime().run(); });
+    // The explicit cohort route *does* execute these fields. A high bias
+    // pins every selected row in the presence of a reply penalty.
+    const auto forced = backend.words.front();
+    auto transformed = Json(bodies.front().as_object());
+    transformed.set("logit_bias", Json::Object{{std::to_string(forced), 100}});
+    transformed.set("frequency_penalty", 0.5);
+    transformed.set("temperature", tiled ? 0.5 : 0.0);
+    transformed.set("seed", 42);
+    sv::HttpRequest transform;
+    transform.method = "POST";
+    transform.path = "/v1/completions";
+    transform.body = transformed.dump();
+    Writer scored;
     std::vector<std::thread> clients;
     for (unsigned i = 0; i < requests; ++i)
         clients.emplace_back([&, i] {
@@ -287,9 +348,30 @@ void shared_cohort(Backend& backend, const std::shared_ptr<const g::serve::Token
             req.body = bodies[i].dump();
             service->handle(req, writers[i]);
         });
+    // The test requires grouped work. Start the owner after a full wave
+    // has actually entered the queue, independent of OS thread scheduling.
+    inspect.path = "/api/status";
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (std::chrono::steady_clock::now() < deadline) {
+        Writer status;
+        service->handle(inspect, status);
+        if (status.status != 200) break;
+        const auto report = sv::parse_json(status.body);
+        const auto* queue = report.find("queue");
+        if (queue && queue->find("queued") && queue->find("queued")->as_int() >=
+                static_cast<std::int64_t>(settings.deployment_slots)) break;
+        std::this_thread::yield();
+    }
+    std::thread owner([&] { service->runtime().run(); });
     for (auto& client : clients) client.join();
+    service->handle(transform, scored);
     service->runtime().shutdown();
     owner.join();
+    if (scored.status != 200) throw std::runtime_error(scored.body);
+    const auto receipt = sv::parse_json(scored.body);
+    const auto& forced_ids = receipt.find("strix")->find("token_ids")->as_array();
+    CHECK(forced_ids.size() == 12U);
+    for (const auto& id : forced_ids) CHECK(id.as_int() == forced);
     for (unsigned i = 0; i < requests; ++i) {
         if (writers[i].status != 200) throw std::runtime_error(writers[i].body);
         const auto response = sv::parse_json(writers[i].body);

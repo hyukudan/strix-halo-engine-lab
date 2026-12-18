@@ -972,6 +972,45 @@ void test_promotion_key() {
             "an unknown scope spells no promotion key");
     require(unknown.execution(phase, 2000U, 1U, 1U, 128U, " packed=1") == ordinary,
             "the ordinary execution does not depend on the scope");
+
+    // Served prompt execution preserves the promotion scope for prompt MoE selection (P0-3).
+    {
+        const std::string cuda_product = "sm_120|RTX PRO 6000|cu188|mem97887|clk2617|cuda13000|drv13000";
+        const strix::profile::PromotionScope serve_scope{cuda_product, sha, "serve", 1U};
+        const mini::MiniPromptExecution served = mini::mini_request_prompt_execution(
+            {cuda_product, 16384U, 8192U, "cuda", &serve_scope}, 12288U, 16384U);
+        require(served.promotion == &serve_scope && served.backend == "cuda" && served.context == 16384U &&
+                    served.chunk == 8192U,
+                "served prompt execution preserves backend and promotion scope");
+        const auto exec = mini::mini_promotion_execution(served, mini::mini_prompt_workload(served, 12288U));
+        require(exec.find("pack=" + sha + "|route=serve|ranks=1") != std::string::npos,
+                "served prompt execution spells the serve promotion key");
+    }
+
+    // Explicit STRIX_INKLING_DECODE_SPLIT=1 stays admitted with drafters and outside the automatic band (P1-1).
+    {
+        require(mini::mini_plain_decode_split_admitted(true, false, false), "automatic decode split runs without drafter");
+        require(!mini::mini_plain_decode_split_admitted(true, false, true), "automatic decode split declines with drafter");
+        require(mini::mini_plain_decode_split_admitted(true, true, true), "explicit decode split stays admitted with drafter");
+        require(!mini::mini_plain_decode_split_admitted(false, true, false), "disabled decode split stays off");
+
+        mini::MiniWeightOptions opts;
+        opts.tier = inputs(profile::Name::fast);
+        opts.tier.env = [](const char* key) -> const char* {
+            return std::strcmp(key, "STRIX_INKLING_DECODE_SPLIT") == 0 ? "1" : nullptr;
+        };
+        const mini::MiniPromptExecution cuda_run{"sm_120|product|cu188|mem", 16384U, 8192U, "cuda"};
+        bool is_explicit = false;
+        const bool on = mini::mini_decode_split_in_regime(
+            opts, "sm_120", strix::weight::WeightLoadExtent{16384U, 1U}, cuda_run, true, &is_explicit);
+        require(on && is_explicit, "explicit STRIX_INKLING_DECODE_SPLIT=1 runs above 8473 and sets explicit_out");
+
+        opts.tier.env = nullptr;
+        is_explicit = true;
+        const bool auto_above = mini::mini_decode_split_in_regime(
+            opts, "sm_120", strix::weight::WeightLoadExtent{16384U, 1U}, cuda_run, true, &is_explicit);
+        require(!auto_above && !is_explicit, "automatic decode split stays off above 8473 with explicit_out=false");
+    }
 }
 
 void test_combine_image() {

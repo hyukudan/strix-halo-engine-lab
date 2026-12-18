@@ -1,4 +1,5 @@
 #include "strix/ernie/inventory.hpp"
+#include "strix/weight/tensor_access.hpp"
 
 #include <algorithm>
 #include <array>
@@ -298,7 +299,7 @@ Status add_shard(const weight::TensorIndex& shard, Inventory& inventory) {
         Module module = unclassified;
         if (const auto it = schema.find(raw.name); it != schema.end()) {
             const auto& expected = it->second;
-            if (expected.dtype != raw.wire_dtype || !std::ranges::equal(raw.extents, tensor_shape(expected)))
+            if (!weight::validate_tensor_wire(raw, expected.dtype, tensor_shape(expected)))
                 return {Error::malformed, "wire dtype or shape disagrees for " + raw.name};
             module = expected.module;
         }

@@ -15,6 +15,10 @@ if(TARGET strix_cohort_session AND TARGET strix_inkling2_mini_checkpoint)
             "${CMAKE_SOURCE_DIR}" --conversations)
         set_tests_properties(inkling2-mini-serve inkling2-mini-profile-parity inkling2-mini-conversations
             PROPERTIES LABELS "cpu;inkling2" TIMEOUT 30)
+        if(WIN32)
+            # The full case repeatedly starts and drains a loopback listener.
+            set_tests_properties(inkling2-mini-serve PROPERTIES TIMEOUT 300)
+        endif()
         set(STRIX_INKLING2_SERVE_CHECKPOINT "" CACHE FILEPATH "Inkling checkpoint for real CPU cohort ID parity")
         add_executable(inkling2-mini-serve-cpu-model-test EXCLUDE_FROM_ALL tests/inkling2/mini_serve_cpu_model_test.cpp
             src/inkling2/inkling2_mini_host.cpp src/inkling2/inkling2_mini_dspark_reference.cpp)
@@ -78,8 +82,6 @@ if(TARGET strix_cohort_session AND TARGET strix_inkling2_mini_checkpoint)
         target_compile_definitions(strix_inkling2_mini_serve_engine PRIVATE
             STRIX_INKLING2_SERVE_${_inkling_backend_upper}=1)
         strix_target_warnings(strix_inkling2_mini_serve_engine)
-        strix_serve_register_engine(inkling2_mini strix::inkling2::serve_engine)
-        target_link_libraries(strix_session_shell PRIVATE strix_inkling2_mini_serve_engine)
         if(BUILD_TESTING)
             add_test(NAME inkling2-mini-serve-factory-${_inkling_backend}
                 COMMAND strix-serve --model inkling2-mini --registry-root "${CMAKE_SOURCE_DIR}"

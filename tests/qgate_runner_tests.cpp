@@ -2,6 +2,7 @@
 
 #include "strix/serve/json.hpp"
 #include "strix/serve/qgate_runner.hpp"
+#include "strix/serve/scl_quality_lever.hpp"
 #include "strix/serve/serial_generation_cli.hpp"
 
 #include <algorithm>
@@ -40,6 +41,12 @@ public:
         ++position_;
         return emit(token, row);
     }
+    bool scl_tap_scores(std::uint32_t layer, std::span<float> scores) override {
+        check(layer == 5U && position_ > 0U, "tap uses the declared layer after prefill");
+        std::fill(scores.begin(), scores.end(), 0.0f);
+        scores[plain_] = 10.0f;  // make contrast choose the runner-up
+        return true;
+    }
     bool rewind() override {
         if (!can_rewind) return false;
         ++rewinds;
@@ -57,8 +64,10 @@ private:
             if (!row.empty()) row[v] = value;
             if (value > best_value) { best_value = value; best = v; }
         }
+        plain_ = best;
         return best;
     }
+    std::uint32_t plain_ = 0;
     std::uint32_t position_ = 0;
 };
 
@@ -129,6 +138,57 @@ int run(const std::vector<std::string>& args, const SerialGenerationFamily& f, s
     return rc;
 }
 
+void test_scl_parity() {
+    const auto dir = fs::temp_directory_path() / "strix-qgate-scl";
+    fs::create_directories(dir);
+    const auto prompts = dir / "prompts.jsonl";
+    std::ofstream(prompts) << R"({"case":"one","prompt":[1],"generate":1})" << '\n'
+                           << R"({"case":"many","prompt":[1],"generate":4})" << '\n';
+    auto f = family(false);
+    f.scl_bound = true;
+    bind_scl_quality_lever(f);
+    f.load = [](const SerialGenerationLoad& request) {
+        check(request.speculation == CliSpeculation::off, "SCL loads serially");
+        if (request.scl)
+            check(request.scl_params.on && request.scl_params.tap_layer == 5U && request.verify_rows == 2U &&
+                      request.scl_params.loopcd_beta == 0.0f, "CLI and gate load the same SCL parameters");
+        return std::make_unique<FakeDecoder>();
+    };
+    const std::string policy = "on:tau=4,tau_branch=0,tap=5,d=3,beta=0";
+    const auto gate = [&](const std::string& value, std::string& out) {
+        return run({"--qgate", prompts.string(), "--qgate-out", dir.string(), "--qgate-setup", kSetup,
+                    "--scl", value}, f, &out);
+    };
+    std::string output;
+    check(gate(policy, output) == 0, "SCL gate accepts beta zero");
+    const auto cases = read_rows(dir / "tasks.jsonl");
+    check(cases.size() == 2U, "single and multiple token requests");
+    for (const auto& task : cases) {
+        const auto& arms = *task.find("arms");
+        const auto cand = ids(*arms.find("Cand")->find("ids"));
+        const auto ref = ids(*arms.find("Ref")->find("ids"));
+        check(cand.size() == (task.find("case")->as_string() == "one" ? 1U : 4U) &&
+                  cand.front() == 0U && ref.front() == 5U, "contrast changes token zero");
+        check(ids(*arms.find("Null-Pass0")->find("ids")) == ref, "SCL structural bypass");
+        const auto count = std::to_string(cand.size());
+        const auto compare = [&](const std::string& value, const std::vector<std::uint32_t>& expected) {
+            check(run({"1", "--generate", count, "--scl", value}, f, &output) == 0, "CLI generation succeeds");
+            std::string line = "next_token " + std::to_string(expected.front()) + "\ngenerated";
+            for (const auto id : expected) line += " " + std::to_string(id);
+            check(output.find(line + "\n") != std::string::npos, "CLI first pick and continuation match gate");
+        };
+        compare(policy, cand);
+        check(output.find("strix-scl/v1 tokens " + count + " contrast " + count) != std::string::npos,
+              "SCL counts the prefill row exactly once");
+        compare("off", ref);
+    }
+    check(gate("on:beta=0.25", output) == 1 && output.find("LoopCD") != std::string::npos,
+          "gate refuses nonzero beta");
+    check(run({"1", "--generate", "1", "--scl", "on:beta=0.25"}, f, &output) == 1 &&
+              output.find("LoopCD") != std::string::npos, "CLI refuses nonzero beta");
+    fs::remove_all(dir);
+}
+
 void test_helpers() {
     check(qgate_random_positions("w1", 10, 3, 7) == std::vector<std::uint32_t>{1, 2, 5}, "random_positions = q_gate (w1)");
     check(qgate_random_positions("task-a", 20, 5, 123456789) == std::vector<std::uint32_t>{1, 3, 5, 12, 13},
@@ -169,7 +229,7 @@ void test_run(bool rewind) {
                         "--qgate-seed", "7"}, family(), &output);
     if (rc != 0) std::cerr << output;
     check(rc == 0, "the Q-gate run succeeds");
-    check(output.find("strix-qgate/v1 tasks 2 windows 1 warmup 1") != std::string::npos, "receipt line");
+    check(output.find("strix-qgate/v2 tasks 2 windows 1 warmup 1") != std::string::npos, "receipt line");
     // 4 warm-up + 12 measured arm runs: one load and 15 rewinds, or 16 loads.
     check(rewind ? (loads == 1U && rewinds == 15U) : (loads == 16U && rewinds == 0U), "load once, rewind between runs");
     check(lever_calls_ref == 0U, "Ref never calls the lever");
@@ -205,7 +265,12 @@ void test_run(bool rewind) {
 
     const auto& window = tokens[0];
     check(window.find("warm") == nullptr && window.find("input_sha256")->as_string() ==
-          qgate_ids_sha256(std::vector<std::uint32_t>{1, 2, 3, 4, 5, 6, 0, 1, 2, 3}), "window input = labels digest");
+          "1761ab833d5e798bbc36179a47b41bf2d163cdddcb6854322462ca1fd26f316f" &&
+          window.find("window_input_sha256")->as_string() == window.find("input_sha256")->as_string() &&
+          window.find("context_length")->as_int() == 1 && window.find("labels_length")->as_int() == 10 &&
+          window.find("context_ids_sha256")->as_string() == qgate_ids_sha256(std::vector<std::uint32_t>{4}) &&
+          window.find("labels_sha256")->as_string() == qgate_ids_sha256(std::vector<std::uint32_t>{1, 2, 3, 4, 5, 6, 0, 1, 2, 3}),
+          "window binds context and labels using the evaluator's v2 vector");
     const auto& arms = *window.find("arms");
     const auto field = [&](const char* arm, const char* key) { return arms.find(arm)->find(key); };
     const std::vector<std::uint32_t> cand_triggers = ids(*field("Cand", "triggered"));
@@ -296,6 +361,7 @@ int main() {
         test_helpers();
         test_run(true);
         test_run(false);
+        test_scl_parity();
         test_refusals();
         test_env_resolver();
     } catch (const std::exception& failure) {

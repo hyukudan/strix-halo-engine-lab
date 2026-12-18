@@ -120,6 +120,7 @@ bool CandMarkov::draft(const float* logits, std::uint32_t anchor, const Exchange
     launch_select(logits, st);
     ok(hipMemcpyAsync(hsend_, dpay_own_, payload_, hipMemcpyDeviceToHost, st), "send d2h");
     ok(hipStreamSynchronize(st), "send sync");
+    ++stats_.waits;
     const auto t1 = clk::now();
     std::size_t nx = 0;
     for (std::size_t off = 0; off < payload_; off += kChunk, ++nx) exchange(hsend_ + off, hrecv_ + off, std::min(kChunk, payload_ - off));
@@ -140,6 +141,7 @@ bool CandMarkov::draft(const float* logits, std::uint32_t anchor, const Exchange
     ok(hipGetLastError(), "chain");
     ok(hipMemcpyAsync(hpick_, dpick_, kRows * sizeof(Cand), hipMemcpyDeviceToHost, st), "pick d2h");
     ok(hipStreamSynchronize(st), "chain sync");
+    ++stats_.waits;
     const auto t3 = clk::now();
     for (unsigned k = 0; k < kRows; ++k) out[k] = static_cast<const Cand*>(hpick_)[k].id;
     ++stats_.drafts;
@@ -152,10 +154,12 @@ bool CandMarkov::draft(const float* logits, std::uint32_t anchor, const Exchange
 
 bool CandMarkov::draft(const float* logits, std::uint32_t anchor, const DeviceExchange& exchange,
                        std::array<std::uint32_t, kRows>& out, hipStream_t st) {
+    if (device_gate_) return draft_gated(logits, anchor, exchange, out, st);
     using clk = std::chrono::steady_clock;
     const auto t0 = clk::now();
     launch_select(logits, st);
     ok(hipStreamSynchronize(st), "select sync");  // same attribution point as the host form
+    ++stats_.waits;
     const auto t1 = clk::now();
     exchange(dpay_own_, dpay_peer_, payload_, st);  // one device-to-device exchange; the copy into dpay_peer_ is on st
     // fallback decision from both ranks' counts (identical on both): 2 x 7 words to the host
@@ -163,6 +167,7 @@ bool CandMarkov::draft(const float* logits, std::uint32_t anchor, const DeviceEx
     ok(hipMemcpyAsync(hsend_, dpay_own_ + coff, kRows * 4, hipMemcpyDeviceToHost, st), "counts own");
     ok(hipMemcpyAsync(hrecv_, dpay_peer_ + coff, kRows * 4, hipMemcpyDeviceToHost, st), "counts peer");
     ok(hipStreamSynchronize(st), "counts sync");
+    ++stats_.waits;
     const auto t2 = clk::now();
     const auto* mine = reinterpret_cast<const std::uint32_t*>(hsend_);
     const auto* theirs = reinterpret_cast<const std::uint32_t*>(hrecv_);
@@ -179,6 +184,7 @@ bool CandMarkov::draft(const float* logits, std::uint32_t anchor, const DeviceEx
     ok(hipGetLastError(), "chain");
     ok(hipMemcpyAsync(hpick_, dpick_, kRows * sizeof(Cand), hipMemcpyDeviceToHost, st), "pick d2h");
     ok(hipStreamSynchronize(st), "chain sync");
+    ++stats_.waits;
     const auto t3 = clk::now();
     for (unsigned k = 0; k < kRows; ++k) out[k] = static_cast<const Cand*>(hpick_)[k].id;
     ++stats_.drafts;
@@ -186,6 +192,52 @@ bool CandMarkov::draft(const float* logits, std::uint32_t anchor, const DeviceEx
     stats_.select += std::chrono::duration<double>(t1 - t0).count();
     stats_.exchange += std::chrono::duration<double>(t2 - t1).count();
     stats_.chain += std::chrono::duration<double>(t3 - t2).count();
+    return true;
+}
+
+// Device-admitted form (markov_cand.hpp set_device_gate): the device-exchange draft() without its select and counts
+// waits. The stream carries select -> payload exchange (ordered after the select on `st`; the communicator waits for
+// the source copy itself where its route needs the host) -> anchor H2D from a pinned word -> 7 x (gated chain step,
+// gated pick) -> one D2H of [own counts | peer counts | picks] into pinned words -> ONE wait. The gated kernels run
+// the bodies of cand_kernel / pick_kernel when every row of both payloads holds C candidates, so the picks equal the
+// host form's; a refused chain writes nothing and the same counts tell both ranks to return false (full chain).
+// Pinned staging: the first 22 words of hsend_ (payload-sized, unused by the device exchange): 0 B new memory.
+bool CandMarkov::draft_gated(const float* logits, std::uint32_t anchor, const DeviceExchange& exchange,
+                             std::array<std::uint32_t, kRows>& out, hipStream_t st) {
+    namespace gate = ::strix::spec::dspark::markov_gate;
+    using clk = std::chrono::steady_clock;
+    static_assert(1U + 3U * kRows <= 64U, "gate words fit the pinned staging");
+    const auto t0 = clk::now();
+    auto* words = reinterpret_cast<std::uint32_t*>(hsend_);  // [0] anchor | [1, 8) own counts | [8, 15) peer | [15, 22) picks
+    words[0] = anchor;
+    launch_select(logits, st);
+    exchange(dpay_own_, dpay_peer_, payload_, st);
+    const auto t1 = clk::now();
+    ok(hipMemcpyAsync(dprev_, words, 4, hipMemcpyHostToDevice, st), "anchor");
+    const unsigned nb = (2 * C_ + nh_own_ + nh_peer_ + 7) / 8;
+    for (unsigned k = 0; k < kRows; ++k) {
+        hipLaunchKernelGGL((gated_cand_kernel<Bf16>), dim3(nb), dim3(256), 0, st, w1_, w2_, dprev_ + k, k, kR, kR, dpay_own_, dpay_peer_,
+                           C_, hid_own_, nh_own_, hid_peer_, nh_peer_, hmax_, static_cast<Cand*>(dcand_));
+        hipLaunchKernelGGL(gated_pick_kernel, dim3(1), dim3(256), 0, st, dpay_own_, dpay_peer_, C_, kR, kR,
+                           static_cast<const Cand*>(dcand_), nb, dprev_ + k + 1);
+    }
+    ok(hipGetLastError(), "gated chain");
+    const std::size_t coff = gate::payload_counts_offset(C_, kR);
+    ok(hipMemcpyAsync(words + 1, dpay_own_ + coff, kRows * 4, hipMemcpyDeviceToHost, st), "counts own");
+    ok(hipMemcpyAsync(words + 1 + kRows, dpay_peer_ + coff, kRows * 4, hipMemcpyDeviceToHost, st), "counts peer");
+    ok(hipMemcpyAsync(words + 1 + 2 * kRows, dprev_ + 1, kRows * 4, hipMemcpyDeviceToHost, st), "picks");
+    ok(hipStreamSynchronize(st), "gated chain sync");
+    const auto t2 = clk::now();
+    ++stats_.waits;
+    stats_.exchanges += 1;
+    stats_.exchange += std::chrono::duration<double>(t1 - t0).count();  // enqueue only (no wait in between)
+    stats_.chain += std::chrono::duration<double>(t2 - t1).count();
+    if (!gate::admitted(words + 1, words + 1 + kRows, kRows, C_)) {
+        ++stats_.refused;
+        return false;
+    }
+    for (unsigned k = 0; k < kRows; ++k) out[k] = words[1 + 2 * kRows + k];
+    ++stats_.drafts;
     return true;
 }
 

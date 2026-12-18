@@ -54,4 +54,10 @@ inline int cudaEventDestroy(cudaEvent_t e) {
 }
 struct cudaDeviceProp { int major = 12, minor = 0; };
 inline cudaDeviceProp device_prop;
-inline int cudaGetDeviceProperties(cudaDeviceProp* p, int) { *p = device_prop; return cudaSuccess; }
+inline int property_queries = 0, property_failures = 0;  // queries seen; the next N are refused
+inline int cudaGetDeviceProperties(cudaDeviceProp* p, int) {
+    ++property_queries;
+    if (property_failures > 0) { --property_failures; return cudaErrorInvalidValue; }
+    *p = device_prop;
+    return cudaSuccess;
+}

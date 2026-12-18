@@ -41,10 +41,14 @@ if(STRIX_EMBED_BUILD_INFO)
         endif()
     endif()
     set(_options "")
+    set(_metal_options "")
+    if(TARGET strix_metal_core)
+        list(APPEND _metal_options STRIX_BACKEND_METAL STRIX_METAL_BUILD_METALLIB)
+    endif()
     foreach(_key STRIX_EMBED_BUILD_INFO STRIX_ENABLE_HIP_RUNTIME STRIX_WARNINGS_AS_ERRORS
         STRIX_FAMILY_DEEPSEEK41 STRIX_FAMILY_MINIMAX STRIX_ENABLE_CUDA_DS41 STRIX_ENABLE_CUDA_TRELLIS
         STRIX_USE_OPENSSL_SHA256 STRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME STRIX_BUILD_EXPERIMENTAL_Q4K_A8_PROBE
-        STRIX_ENABLE_EXPERIMENTAL_DENSE_TRELLIS STRIX_CHECK_KERNEL_SCRATCH STRIX_CUDA_DS41_ONLY)
+        STRIX_ENABLE_EXPERIMENTAL_DENSE_TRELLIS STRIX_CHECK_KERNEL_SCRATCH STRIX_CUDA_DS41_ONLY ${_metal_options})
         if(NOT _options STREQUAL "")
             string(APPEND _options ",")
         endif()
@@ -100,7 +104,7 @@ endif()
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated/strix" "${CMAKE_CURRENT_BINARY_DIR}/share/strix")
 configure_file("${CMAKE_CURRENT_SOURCE_DIR}/include/strix/build_info.hpp.in"
     "${CMAKE_CURRENT_BINARY_DIR}/generated/strix/build_info.hpp" @ONLY)
-file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/share/strix/build-info.json" "${STRIX_BUILD_JSON}\n")
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/share/strix/build-info.json" CONTENT "@STRIX_BUILD_JSON@\n" @ONLY)
 if(TARGET strix_core)  # absent in the standalone CUDA configuration, which includes this file for the header only
     target_include_directories(strix_core PUBLIC "${CMAKE_CURRENT_BINARY_DIR}/generated")
 endif()

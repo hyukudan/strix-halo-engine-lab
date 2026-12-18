@@ -22,6 +22,7 @@
 #include <ostream>
 #include <span>
 #include <string>
+#include <string_view>
 
 namespace strix::weight::rot_lut::family { struct Binding; }
 
@@ -33,9 +34,20 @@ inline constexpr const char* kFamily = "ernie";   // registry family and Service
 
 inline constexpr std::uint32_t kCohortSlots = 8U;
 
+// Resident KV rows of the default launch (kCohortSlots lanes of pair::kContextLimit positions): the per-rank cache
+// budget the served default runs with. Without --slots, a longer --ctx keeps this budget with fewer lanes instead of
+// collapsing to one serialized lane: lanes = budget / ctx, clamped to 1..kCohortSlots (32K: 4, 64K: 2, 128K+: 1).
+// Both ranks resolve the same value from the same options (agree_cohort refuses a mismatch). --slots N overrides it.
+inline constexpr std::uint64_t kResidentRowBudget = std::uint64_t{kCohortSlots} * pair::kContextLimit;
+[[nodiscard]] constexpr std::uint32_t auto_slots(std::uint32_t context) noexcept {
+    if (context == 0U) return kCohortSlots;
+    const auto lanes = kResidentRowBudget / context;
+    return lanes == 0U ? 1U : lanes > kCohortSlots ? kCohortSlots : static_cast<std::uint32_t>(lanes);
+}
+
 struct Options {
     std::uint32_t world = 2U;                // --world 1|2: one node (the whole model) or the layer pair
-    bool prefix_reuse = true;                // --prefix-cache on|off (--world 1 only)
+    bool prefix_reuse = true;                // --prefix-cache on|off (one node, and both ranks of the layer pair)
     bool prefix_reuse_given = false;         // --prefix-cache was on the command line
     std::uint32_t session_cache_mb = 0U;
     std::optional<sv::CohortCliOptions> session_cli;
@@ -49,6 +61,10 @@ struct Options {
     std::uint32_t slots = kCohortSlots;
     bool slots_given = false;
     bool lane_speculation = false;
+    // draft_lanes: with lane speculation, the DSpark proposals of a round's lanes run in shared drafter passes (one
+    // multi-lane pass, one pair message on the layer pair). Resolved by resolve_draft_lanes; both ranks agree it in the
+    // cohort hello. STRIX_ERNIE_DSPARK_LANES=0 restores one drafter pass per lane.
+    bool draft_lanes = false;
     sv::ServedMixedRounds mixed_rounds;
     // --pair-decode-batch on|off. Not given: on for the layer pair with two or more slots (packed rounds: one forward
     // per rank for every ready lane), off otherwise. `off` restores one physical decode row per pass.
@@ -71,16 +87,22 @@ struct Options {
 // The family argument parser (argument 0 is NOT a program name). Throws std::invalid_argument on an unknown option,
 // a missing value or a malformed number.
 [[nodiscard]] Options parse_options(std::span<const std::string> args);
+// The draft_lanes value of a launch: lane speculation with two or more slots and the DSpark arm (auto or dspark), the
+// switch STRIX_ERNIE_DSPARK_LANES (default on), and the row sweeps whose per-row bits the lane pass keeps (decoded_tile
+// off; on, the switch is declined by name). Lookup drafting and one-slot launches have no lane pass to share.
+[[nodiscard]] bool resolve_draft_lanes(const Options&, std::ostream& declines);
 // Why this launch cannot serve the tensor-parallel pair (nullptr: it can). Both ranks evaluate it on the same options.
 [[nodiscard]] const char* tensor_pair_refusal(const Options&);
 // The tokenizer file the leader loads.
 [[nodiscard]] std::string tokenizer_path(const Options&);
+[[nodiscard]] session::Identity local_state_identity(const Options&, std::string_view rot_lut_tag);
 // The effective values, each with its origin, plus the context limits (labelled) and the levers where serving differs.
 [[nodiscard]] sv::Json effective_config(const Options&);
-// Whether aligned prompt and reply reuse runs on this route, and why not when it does not. The layer pair (--world 2)
-// carries nothing between requests, so --prefix-cache on (the default) has no effect there: `ignored` says the option
-// asked for reuse the route cannot give. Effective config and /v1/capabilities report it; prefix_cache_notice is the
-// startup line (empty when reuse runs or was switched off by the operator).
+// Whether aligned prompt and reply reuse runs on this route, and why not when it does not. One node and the layer pair
+// (--world 2: both ranks keep each lane's rows and resume in step, negotiated in the cohort hello) reuse exact rows; the
+// tensor-parallel pair and approximate prefill carry nothing, so --prefix-cache on (the default) has no effect there:
+// `ignored` says the option asked for reuse the route cannot give. Effective config and /v1/capabilities report it;
+// prefix_cache_notice is the startup line (empty when reuse runs or was switched off by the operator).
 struct PrefixCacheStatus {
     bool active = false;
     bool ignored = false;

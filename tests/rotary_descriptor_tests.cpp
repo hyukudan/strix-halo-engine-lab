@@ -122,6 +122,24 @@ int main() {
     for(const auto c:{1U,32768U,131072U,262144U,262145U,524288U})
         require(validate_qwen_rotary_request(2,true,c,false)==two,"explicit short/cross-native f2 geometry");
     require(validate_qwen_rotary_request(4,true,1048576,false)==four,"f4 final extent");
+    const auto positions = ModelContract::qwen4_35b_a3b().max_position_embeddings;
+    for (const bool off : {false, true}) {
+        const auto wide = validate_qwen_rotary_request(0, true, positions, off, positions);
+        require(wide == native && wide.canonical_bytes().empty() && !wide.table_bytes() &&
+                wide.position_limit(positions) == positions, "native model extent keeps identity and arithmetic");
+        require(wide.json(positions).find("\"original_max\":1048576,\"effective_max\":1048576") != std::string::npos,
+                "model extent in native inspection");
+        bool rejected = false;
+        try { (void)validate_qwen_rotary_request(0, true, positions + 1U, off, positions); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        require(rejected, "one past model capacity");
+    }
+    require(two.json(positions) == two.json() && two.position_limit(positions) == two.effective_max(),
+            "native capacity cannot extend an existing table");
+    bool wrong_basis = false;
+    try { (void)validate_qwen_rotary_request(4, true, positions, false, positions); }
+    catch (const std::invalid_argument&) { wrong_basis = true; }
+    require(wrong_basis, "YaRN requires its original model geometry");
     rejects({"decoder","model.gguf","1","--rope-yarn","2","--context","300000","--http-serve"},
         "YaRN HTTP serving requires the MTP route");
     rejects({"decoder","model.gguf","1","2","--rope-yarn","2","--context","300000","--teacher-forced-score","--generate","1"},

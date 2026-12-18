@@ -4,9 +4,10 @@
 // (apps/inkling2_mini_cli.hpp) and the server (src/inkling2/inkling2_mini_serve.cpp) both bind through the one
 // dispatcher below, so STRIX_SERVE_PRESET resolves identically in both.
 //
-// turbo-wide: the TURBO profile with the block drafter (discovered beside the checkpoint, TURBO default on HIP) at a
-// fixed depth K = 7 for every live width, its W6 projections and W6 shared head, the replayed speculative round and
-// decode step, and the HIP decode / prefill levers of this configuration. HIP gfx1151 only.
+// turbo-wide: the TURBO profile with the block drafter (discovered beside the checkpoint, TURBO default on HIP) at an
+// adaptive depth (STRIX_SPEC_FIXED_DEPTH=0, cohort rounds keep acceptance trim through STRIX_SERVE_FIXED_DEPTH=1), its
+// W6 projections and W6 shared head, the replayed speculative round and decode step, and the HIP decode levers of this
+// configuration (prefill attention stays on the FAST route). HIP gfx1151 only.
 //
 // turbo-wide is also the low-bit image, one format per role. With its drafter, the attention projections are W6 tiled
 // images (STRIX_INK_W6_TILED_ATTENTION, read by STRIX_INK_W6_REGISTER_B), so SP4 (strix.sp4t) takes only the head
@@ -53,8 +54,11 @@ inline constexpr std::array<sp::Member, 23> kTurboWideMembers{{
     {"draft-topk-onepass", "STRIX_DFLASH_TOPK_ONEPASS", "1"},
     // Drafter attention: split-KV window block attention (shared drafter lever; HIP TURBO only).
     {"draft-splitkv-window", profile::drafter::kSplitKvWindowEnv, "1"},
-    // Depth: K = 7 every round (chain route) and for every live lane (cohort, overrides the depth-by-live table).
-    {"fixed-depth-chain", "STRIX_SPEC_FIXED_DEPTH", "7"},
+    // Depth: STRIX_SPEC_FIXED_DEPTH=0 drops the forced K = 7 everywhere, not only on the C1 chain route (gfx1151 C1
+    // 2.3K: adaptive 57.57 vs fixed K=7 48.90 tok/s, +17.7 %; explicit STRIX_SPEC_FIXED_DEPTH=N still overrides).
+    // Cohort rounds of every width then follow STRIX_SERVE_FIXED_DEPTH=1, which keeps the acceptance trim
+    // (fixed_kv_cohort.hpp), so the cohort depth schedule changes too (C4 / C8 A/B against =7 is still pending).
+    {"fixed-depth-chain", "STRIX_SPEC_FIXED_DEPTH", "0"},
     {"fixed-depth-cohort", "STRIX_SERVE_FIXED_DEPTH", "1"},
     // Full-decode graphs: the replayed speculative round and the replayed decode step (the CUDA fixed round
     // declines on HIP; replay is its HIP form).
@@ -78,8 +82,12 @@ inline constexpr std::array<sp::Member, 23> kTurboWideMembers{{
     // request leaves the unsplit one: the C1 and C8 deltas seen with it bound were round counts of those other
     // streams (C1 122 vs 108 rounds on one prompt, C8 9 rounds fewer in the two-lane tail), not router time.
     {"route-ksplit", "STRIX_HIP_MOE_ROUTE_KSPLIT", "0"},
-    // Prefill: TURBO attention.
-    {"prefill-attn", "STRIX_HIP_TURBO_PREFILL_ATTN", "1"},
+    // Prefill: keep FAST prefill attention off the 64-row BF16 tile route by default (gfx1151 2.3K: 1,800 vs 1,490
+    // tok/s; 35K silicon receipt: 1,090 -> 1,540 tok/s when turning STRIX_HIP_TURBO_PREFILL_ATTN=1 off, i.e. =1 is
+    // -29 %; explicit =1 still selects it). That receipt predates the register schedule of the tile
+    // (attn_core/bf16_relative_bias_prefill.hpp: DPP reductions, no scratch reloads in the key loops), which has no
+    // device timing yet: the pin stays until an interleaved A/B at 2.3K and 35K shows the route ahead.
+    {"prefill-attn", "STRIX_HIP_TURBO_PREFILL_ATTN", "0"},
     // Top-k fused selector of the drafter (HIP default; stated so the receipt names it).
     {"draft-topk-fused", "STRIX_HIP_DFLASH_TOPK_FUSED", "1"},
     // Low-bit image: SP4 head only (the attention roles are the W6 tiled images above: one format per role) ...
@@ -116,14 +124,38 @@ inline constexpr std::string_view kPresetGateArm = "sp4t-attn-gate";
 // native (same binary, --kv native vs fp8). An explicit --kv still selects any admitted form.
 inline constexpr std::string_view kTurboWideKv = {};
 
+// fast-wide: the FAST default execution on HIP gfx1151. Carries only target-bit-exact HIP graph/schedule levers
+// (replayed speculative rounds and decode steps, adaptive chain depth + cohort acceptance trim, prologue/controller/
+// residual/split-fill fusion) and FAST-admitted drafter-only levers (W6 draft weights/head/split-K, tiled Q6P32,
+// one-pass & fused top-k). Leaves target arithmetic to FAST's own qualified startup ladder (BF16 attention, BQ16 decode
+// WMMA window, optimal21 NVFP4 experts, BF16 head) so FAST target bits stay unchanged and TURBO nests FAST.
+inline constexpr std::array<sp::Member, 14> kFastWideMembers{{
+    {"draft-w6", "STRIX_DRAFT_W6", "1"},
+    {"draft-w6-head", "STRIX_INK_W6_DRAFT_HEAD", "1"},
+    {"draft-w6-split-k", "STRIX_INK_W6_DRAFT_SPLIT_K4", "1"},
+    {"w6-tiled-split-k", "STRIX_HIP_Q6P32_TILED", "1"},
+    {"draft-topk-onepass", "STRIX_DFLASH_TOPK_ONEPASS", "1"},
+    {"draft-topk-fused", "STRIX_HIP_DFLASH_TOPK_FUSED", "1"},
+    {"fixed-depth-chain", "STRIX_SPEC_FIXED_DEPTH", "0"},
+    {"fixed-depth-cohort", "STRIX_SERVE_FIXED_DEPTH", "1"},
+    {"spec-replay", "STRIX_SERVE_SPECULATIVE_REPLAY", "1"},
+    {"step-replay", "STRIX_DECODE_STEP_REPLAY", "1"},
+    {"gqa-prologue", "STRIX_SERVE_PREPARED_GQA_PROLOGUE", "1"},
+    {"controller-fusion", "STRIX_RESIDUAL_CONTROLLER_FUSED", "1"},
+    {"residual-fusion", "STRIX_HIP_DECODE_RESIDUAL_FUSION", "1"},
+    {"decode-split-fill", "STRIX_HIP_DECODE_SPLIT_FILL", "1"},
+}};
+
 // Named by the preset, not carried by this build: printed on the receipt as pending, never exported.
 inline constexpr std::array<std::string_view, 1> kTurboWidePending{{
     "STRIX_HIP_DECODE_PANEL_PAIRS",
 }};
 
-inline constexpr std::array<sp::Preset, 1> kPresets{{
+inline constexpr std::array<sp::Preset, 2> kPresets{{
     {.name = "turbo-wide", .tier = profile::Name::turbo, .backend = "hip", .members = kTurboWideMembers,
      .pending = kTurboWidePending, .kv = kTurboWideKv, .plain = kTurboWidePlainMembers, .tier_default = true},
+    {.name = "fast-wide", .tier = profile::Name::fast, .backend = "hip", .members = kFastWideMembers,
+     .pending = {}, .kv = kTurboWideKv, .plain = {}, .tier_default = true},
 }};
 
 
@@ -145,7 +177,7 @@ enum class MiniServePreset { none, wide, turbo_wide };
     for (const auto& preset : mini_serve_preset::kPresets)
         if (preset.name == wanted) return MiniServePreset::turbo_wide;
     throw std::invalid_argument(std::string(profile::serve_preset::kEnv) + "=" + std::string(wanted) +
-                                " is not a preset of this model (wide, turbo-wide)");
+                                " is not a preset of this model (wide, fast-wide, turbo-wide)");
 }
 
 // The tier default refuses nothing (Preset::tier_default): an explicit weight choice that takes a role turbo-wide also
@@ -247,11 +279,18 @@ inline MiniServePresetOptions bind_mini_serve_preset_options(std::string_view ba
     return out;
 }
 
-// Tier stage: returns whether the wide set is on (its K/V paging default); turbo-wide was bound at the option stage.
+// Tier stage: returns whether the wide set is on (its K/V paging default); fast-wide / turbo-wide were bound at the
+// option stage. Under CUDA TURBO with STRIX_SERVE_PRESET unset, kMiniServeTurboPipeline still binds as a pure-schedule
+// tier default (round chaining, lagged commit, window append, prologue PDL; STRIX_SERVE_PRESET=off or
+// STRIX_SERVE_TURBO_WIDE_PIPELINE=0 opts out).
 [[nodiscard]] inline bool bind_mini_serve_preset(profile::Name requested_tier, std::string_view backend,
                                                  profile::Lookup& env, std::ostream* receipt = nullptr) {
-    if (mini_serve_preset_requested(env) != MiniServePreset::wide) return false;
-    return bind_mini_wide_preset(requested_tier, backend, env, receipt);
+    const auto kind = mini_serve_preset_requested(env);
+    if (kind == MiniServePreset::wide) return bind_mini_wide_preset(requested_tier, backend, env, receipt);
+    if (kind == MiniServePreset::none && profile::serve_preset::requested(env).empty() &&
+        requested_tier == profile::Name::turbo && backend == "cuda")
+        return bind_mini_wide_preset(requested_tier, backend, env, receipt);
+    return false;
 }
 
 }  // namespace strix::inkling2

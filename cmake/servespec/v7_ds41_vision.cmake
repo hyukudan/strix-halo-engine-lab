@@ -17,6 +17,9 @@ if(TARGET strix_vision_gguf AND TARGET strix_vision_preprocess AND TARGET strix_
         target_compile_options(strix_deepseek41_vision PRIVATE -ffp-contract=off -fno-fast-math)
     endif()
     strix_target_warnings(strix_deepseek41_vision)
+    if(TARGET strix-cuda-ds41-replica AND TARGET strix_vision_encoder_cuda)
+        target_link_libraries(strix-cuda-ds41-replica PRIVATE strix_deepseek41_vision strix_vision_encoder_cuda)
+    endif()
 endif()
 
 strix_servespec_host_test(NAME deepseek41-vision
@@ -30,7 +33,7 @@ endif()
 
 if(BUILD_TESTING)
     # Resume state of the reference tool (tools/vision/ds41_ref.py): needs numpy, as the tool does.
-    find_package(Python3 COMPONENTS Interpreter QUIET)
+    strix_find_python_interpreter(QUIET)
     if(Python3_Interpreter_FOUND)
         execute_process(COMMAND "${Python3_EXECUTABLE}" -c "import numpy"
             RESULT_VARIABLE strix_ds41_ref_numpy OUTPUT_QUIET ERROR_QUIET)
@@ -46,6 +49,10 @@ if(BUILD_TESTING AND TARGET strix_deepseek41_vision)
     add_executable(strix-deepseek41-vision-gate "${CMAKE_SOURCE_DIR}/tests/deepseek41_vision_gate.cpp")
     target_link_libraries(strix-deepseek41-vision-gate PRIVATE strix_deepseek41_vision)
     strix_target_warnings(strix-deepseek41-vision-gate)
+    if(TARGET strix_vision_encoder_cuda)
+        target_compile_definitions(strix-deepseek41-vision-gate PRIVATE STRIX_DS41_VISION_GATE_CUDA=1)
+        target_link_libraries(strix-deepseek41-vision-gate PRIVATE strix_vision_encoder_cuda)
+    endif()
     if(TARGET strix_vision_encoder_hip)
         add_executable(strix-deepseek41-vision-gate-hip "${CMAKE_SOURCE_DIR}/tests/deepseek41_vision_gate.cpp")
         target_compile_definitions(strix-deepseek41-vision-gate-hip PRIVATE STRIX_DS41_VISION_GATE_HIP=1)

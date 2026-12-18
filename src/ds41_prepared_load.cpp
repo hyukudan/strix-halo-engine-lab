@@ -16,6 +16,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 #if defined(STRIX_PREPARED_OPENSSL)
 #include <openssl/evp.h>
 #endif
@@ -60,16 +61,27 @@ struct PackSpace {
     }
 };
 
+SpaceQuery& space_query() {
+    static SpaceQuery query;  // empty: the filesystem's own answer
+    return query;
+}
+
 PackSpace pack_space(std::filesystem::path parent, const Inventory& inventory) {
     PackSpace space;
     for (const auto& entry : inventory) space.payload += padded(entry.second);
     parent = std::filesystem::absolute(parent.empty() ? std::filesystem::path(".") : parent);
     while (!std::filesystem::exists(parent)) parent = parent.parent_path();
     require(std::filesystem::is_directory(parent), "destination ancestor is not a directory: " + parent.string());
-    space.available = std::filesystem::space(parent).available;
+    space.available = space_query() ? space_query()(parent) : std::filesystem::space(parent).available;
     require(space.available != std::uintmax_t(-1), "could not read available disk space: " + parent.string());
     return space;
 }
+} // namespace
+
+ScopedSpaceQuery::ScopedSpaceQuery(SpaceQuery query) : previous_(std::exchange(space_query(), std::move(query))) {}
+ScopedSpaceQuery::~ScopedSpaceQuery() { space_query() = std::move(previous_); }
+
+namespace {
 struct Input {
 #if !defined(_WIN32)
     int fd = -1;
@@ -169,7 +181,10 @@ DenseBinding dense_from_env() {
 }
 std::string name_space(const std::filesystem::path& model, const std::filesystem::path& overlay,
                        const deepseek41::TargetModel& target, unsigned rank, unsigned world, bool tp, bool packed, DenseBinding dense) {
-    require(world == 2 && rank < world, "prepared experts require world=2 and rank 0/1");
+    // world 1 (one node holds every expert, the serve's --transport single) or the pair's rank 0/1; expert TP
+    // splits each expert's width between two ranks and is a world-2 layout only
+    require((world == 1 || world == 2) && rank < world && (!tp || world == 2),
+            "prepared experts require world=1 (rank 0, EP) or world=2 (rank 0/1)");
     std::ostringstream ns;
     const auto file = [&](const std::filesystem::path& p) {
         const auto before = source_stamp(p);
@@ -450,7 +465,7 @@ void prepare(const std::filesystem::path& model, const std::filesystem::path& ov
     const auto overlay_stamp = overlay_path.empty() ? std::string{} : source_stamp(overlay_path);
     const auto target = deepseek41::validate_target(deepseek41::read_file(model));
     const auto& c = target.config;
-    require(world == 2 && rank < world && layers > 0 && layers <= c.num_hidden_layers &&
+    require((world == 1 || world == 2) && rank < world && (!tp || world == 2) && layers > 0 && layers <= c.num_hidden_layers &&
         (tp ? c.moe_intermediate_size == expert_tp::inter : c.n_routed_experts % world == 0), "unsupported preparation geometry");
     std::unique_ptr<WeightOverlay> overlay;
     if (!overlay_path.empty()) overlay = std::make_unique<WeightOverlay>(overlay_path, target.manifest);

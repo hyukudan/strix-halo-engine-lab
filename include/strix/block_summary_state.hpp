@@ -93,6 +93,30 @@ struct RawRowsChoice {
     return {requested, {}};
 }
 
+// Resident ring of a summarised piece (device residency, not only the wire): a slot keeps only the raw rows a reader
+// can still touch, the open block plus the rows one call appends, in `ring_rows` rows addressed by position modulo the
+// ring. Within one call the window [P - P % block, P + append) is what the consumer reads (rule 1 above), so the ring
+// needs that many rows rounded up to whole blocks (a block never wraps: it stays contiguous for the summary build).
+// A binding adopts it only when every reader of the piece is limited to that window; a reader of an older row
+// (rollback beyond the open block, a recompute, a diagnostic dump) keeps the full residency (resolve_raw_rows).
+[[nodiscard]] constexpr std::uint64_t ring_rows(std::uint32_t block, std::uint64_t max_append) {
+    if (block == 0) return max_append;
+    const std::uint64_t need = (block - 1U) + max_append;  // largest open tail + one call's rows
+    return (need + block - 1U) / block * block;
+}
+[[nodiscard]] constexpr std::uint64_t ring_row(std::uint64_t position, std::uint64_t ring) { return ring ? position % ring : position; }
+// The window a reader may touch in one call appending `append` rows at frontier `rows`.
+[[nodiscard]] constexpr RowWindow ring_live_window(std::uint64_t rows, std::uint32_t block, std::uint64_t append) {
+    const RowWindow t = open_tail(rows, block);
+    return {t.first, t.rows + append};
+}
+// Raw bytes per slot the ring saves against a full-capacity residency of `capacity_rows` (per layer).
+[[nodiscard]] constexpr std::uint64_t ring_saving(const BlockSummaryGeometry& g, std::uint64_t capacity_rows,
+                                                  std::uint64_t max_append) {
+    const std::uint64_t ring = ring_rows(g.block, max_append);
+    return capacity_rows > ring ? (capacity_rows - ring) * g.raw_row_bytes : 0;
+}
+
 inline void require_window_inside(const RowWindow& w, std::uint64_t capacity_rows, const char* what) {
     if (w.end() > capacity_rows || w.end() < w.first)
         throw std::out_of_range(std::string(what) + ": raw row window beyond the slot capacity");

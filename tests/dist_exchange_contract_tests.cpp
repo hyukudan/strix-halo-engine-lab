@@ -19,6 +19,8 @@
 #include "strix/dist/communicator_hip.hpp"
 #include "strix/dist/gpu_direct.hpp"
 #include "strix/dist/host_copy.hpp"
+#include "strix/dist/lockstep_schedule.hpp"
+#include "strix/dist/transport_spec.hpp"
 #include "strix/dist/peer_set.hpp"
 #include "strix/pair/gather_link.hpp"
 #include "strix/pair/segmented_merge.hpp"
@@ -106,7 +108,7 @@ struct DeviceWire {
     std::condition_variable ready;
     std::array<std::deque<std::vector<std::byte>>, 2> to; // to[r]: messages for rank r
 };
-class FakeDirect final : public DeviceExchange {
+class FakeDirect final : public DeviceExchange, public DeviceCancellation {
     std::shared_ptr<DeviceWire> wire_;
     unsigned rank_;
     bool one_way_form_;
@@ -116,6 +118,9 @@ class FakeDirect final : public DeviceExchange {
     DeviceExchangeStats stats_;
 public:
     std::atomic<unsigned> hints{0};
+    bool cancelled = false, retired = false;
+    void signal_cancel(const char*) noexcept override { cancelled = true; }
+    void retire_cancelled() noexcept override { retired = cancelled; }
     FakeDirect(std::shared_ptr<DeviceWire> wire, unsigned rank, bool one_way_form, std::size_t capacity)
         : wire_(std::move(wire)), rank_(rank), one_way_form_(one_way_form), capacity_(capacity) {}
     std::size_t capacity() const noexcept override { return capacity_; }
@@ -125,7 +130,13 @@ public:
         next_ = d;
         return true;
     }
-    void expect_next(std::size_t bytes, unsigned) override { if (bytes) ++hints; }
+    std::vector<std::pair<std::size_t, unsigned>> predictions;
+    unsigned drains = 0;
+    void quiesce(hipStream_t) override { ++drains; }
+    void expect_next(std::size_t bytes, unsigned rings) override {
+        if (bytes) ++hints;
+        predictions.emplace_back(bytes, rings);
+    }
     void start(hipStream_t, const void* local, std::size_t bytes, const ExchangeIdentity&) override {
         if (!bytes || bytes > capacity_) throw std::invalid_argument("fake direct: invalid chunk size");
         current_ = next_;
@@ -170,6 +181,7 @@ struct PairOptions {
     bool raw_host = false;  // the host transport does not verify delivery (a raw USB4 stream)
     std::size_t max_bytes = std::size_t{1} << 20U;
     std::size_t direct_capacity = std::size_t{32} << 20U;
+    Communicator::DeviceRouting routing = Communicator::DeviceRouting::configured;
 };
 std::array<Rank, 2> make_pair(const PairOptions& o) {
     auto p = memory_pair();
@@ -183,13 +195,23 @@ std::array<Rank, 2> make_pair(const PairOptions& o) {
         if (o.direct) {
             auto direct = std::make_unique<FakeDirect>(wire, r, o.one_way_form, o.direct_capacity);
             ranks[r].direct = direct.get();
-            ranks[r].comm = std::make_unique<Communicator>(group, std::move(host), std::move(direct), o.max_bytes);
+            ranks[r].comm = std::make_unique<Communicator>(group, std::move(host), std::move(direct), o.max_bytes, o.routing);
         } else {
             ranks[r].comm = std::make_unique<Communicator>(group, std::move(host), o.max_bytes);
         }
     }
     return ranks;
 }
+// A device exchange without DeviceCancellation: it can be neither signalled nor retired.
+class UncancellableDirect final : public DeviceExchange {
+public:
+    std::size_t capacity() const noexcept override { return std::size_t{1} << 20U; }
+    void start(hipStream_t, const void*, std::size_t, const ExchangeIdentity&) override {}
+    void finish(hipStream_t, void*) override {}
+    std::string name() const override { return "uncancellable-direct"; }
+    DeviceExchangeStats stats() const override { return {}; }
+    std::string failure() const override { return {}; }
+};
 // Runs one body per rank on two threads; returns each rank's error ("" = passed).
 std::array<std::string, 2> run(std::array<Rank, 2>& ranks, const std::function<void(unsigned, Rank&)>& body) {
     std::array<std::string, 2> errors;
@@ -340,6 +362,50 @@ void carry_interop() {
     }
 }
 
+void prefixed_host_pieces() {
+    constexpr auto bytes = (std::size_t{1} << 20U) + 64U;
+    constexpr auto gpu_bytes = std::size_t{1} << 20U;
+    const Tag tag{static_cast<std::uint32_t>(TagKind::raw_slots), 1U, 17U};
+    for (bool corrupt : {false, true}) {
+        auto peers = make_pair({.direct = true, .corrupt_rank1_at = corrupt ? 1L : -1L, .max_bytes = bytes});
+        std::vector<std::byte> source(bytes), target(bytes);
+        for (std::size_t i = 0; i < bytes; ++i) source[i] = pattern(0U, i, 17U);
+        const auto expected = crc32c(source);
+        auto& sender = *peers[0].comm;
+        bool refused = false;
+        try { (void)sender.send_crc_prefixed(nullptr, source.data(), gpu_bytes, tag); }
+        catch (const std::invalid_argument&) { refused = true; }
+        expect(refused && !peers[0].host->sent, "a device route cannot emit a host CRC prefix");
+        std::uint32_t sent = 0, received = 0;
+        const auto errors = run(peers, [&](unsigned rank, Rank& side) {
+            if (rank == 0U) {
+                const auto copies = stub_d2h_copies, releases = stub_system_releases;
+                sent = side.comm->send_crc_prefixed(nullptr, source.data(), bytes, tag);
+                if (stub_d2h_copies != copies + 1U || stub_system_releases != releases + 1U)
+                    throw std::runtime_error("expected one D2H copy with system publication");
+            } else {
+                // Unchanged receiver: the seam word is separate from the
+                // message with the ordinary sequence, tag and CRC trailer.
+                side.host->receive(std::as_writable_bytes(std::span(&received, 1)));
+                if (!side.comm->transfer(nullptr, false, target.data(), bytes, tag))
+                    throw std::runtime_error("host receiver declined");
+            }
+        });
+        expect(errors[0].empty() && sent == expected && received == expected, "seam CRC matches the tagged payload");
+        expect(peers[0].host->sent == sizeof(sent) + bytes + sizeof(Trailer) && !peers[1].host->sent,
+            "one sender, one CRC word and one framed payload");
+        if (corrupt) {
+            expect(errors[1].find("CRC") != std::string::npos, "corruption after the prefix fails the trailer check");
+        } else {
+            expect(errors[1].empty() && target == source, "CRC-prefixed one-way payload arrives intact");
+            const auto follow = run(peers, [&](unsigned rank, Rank& side) {
+                if (!one_way(*side.comm, rank, 1U, 4096U, 18U)) throw std::runtime_error("reverse host transfer declined");
+            });
+            expect(follow[0].empty() && follow[1].empty(), "sequence and direction survive the prefixed transfer");
+        }
+    }
+}
+
 void one_way_routes() {
     const std::size_t sizes[] = {std::size_t{64} << 10U, std::size_t{1} << 20U, (std::size_t{1} << 20U) + 64U,
                                  std::size_t{16} << 20U, (std::size_t{5} << 20U) + 192U};
@@ -434,6 +500,100 @@ void direct_chunk_overlap() {
         }
     }
     unsetenv("STRIX_DIST_GPU_CHUNK_OVERLAP");
+}
+
+// Channel borrows the exact host wire owned by Communicator. Any hidden
+// host/mixed traffic breaks this pairing. The Direct fixture counts every
+// predicted RX, including an explicit stop and all internal chunk boundaries.
+void lockstep_schedule() {
+    using lockstep::Schedule;
+    struct Channel {
+        Transport& wire;
+        void exchange(hipStream_t, const void* tx, void* rx, std::size_t n, Tag) {
+            wire.exchange({static_cast<const std::byte*>(tx), n}, {static_cast<std::byte*>(rx), n});
+        }
+    };
+    constexpr unsigned limit = 65536U, slot = limit + 4U, large = 2U * limit + 76U;
+    constexpr Schedule hybrid{large, slot, limit}, gpu{large, slot, 0}, host{large, 0, 0};
+    constexpr std::array pass{slot, large, limit, 128U, slot, 128U, large, slot};
+    expect(hybrid.has_channel() && !hybrid.direct(limit) && hybrid.direct(limit + 1U),
+           "lockstep threshold includes the payload boundary");
+    expect(!gpu.has_channel() && gpu.direct(1U) && !gpu.direct(0) && host.has_channel() && !host.direct(large),
+           "zero threshold preserves Direct-only and Channel-only links");
+    for (bool repeat : {false, true}) {
+        expect(hybrid.next_direct(pass, 0, repeat) == large && hybrid.next_direct(pass, 6, repeat) == slot &&
+               !hybrid.next_direct(pass, 1, repeat) && !hybrid.next_direct(pass, 4, repeat) &&
+               !hybrid.next_direct(pass, 5, repeat) && !hybrid.next_direct(pass, 7, repeat) &&
+               gpu.next_direct(pass, 4, repeat) == 128U && !gpu.next_direct(pass, 7, repeat) &&
+               !host.next_direct(pass, 1, repeat), "prepost only adjacent Direct calls within a pass");
+    }
+    const auto pair = PairOptions{.direct = true, .max_bytes = large, .direct_capacity = slot,
+                                  .routing = Communicator::DeviceRouting::lockstep};
+    for (const bool overlap : {true, false}) {
+        if (!overlap) setenv("STRIX_DIST_GPU_CHUNK_OVERLAP", "0", 1);
+        auto ranks = make_pair(pair);
+        const auto errors = run(ranks, [&](unsigned r, Rank& rank) {
+            auto& comm = *rank.comm;
+            Channel channel{comm.transport()};
+            Schedule::Policy policy{.rings = 2U, .routes = device_route_identity(comm.route_text()), .crc = 1U};
+            hybrid.agree(channel.wire, r, policy);
+            const auto startup = rank.host->sent.load();
+            std::vector<std::byte> out(large), in(large + 1U);
+            unsigned salt = 0;
+            for (unsigned iter = 0; iter < 2; ++iter) {
+                for (std::size_t j = 0; j < pass.size(); ++j) {
+                    const auto n = pass[j];
+                    ++salt;
+                    for (std::size_t k = 0; k < n; ++k) out[k] = pattern(r, k, salt);
+                    in[n] = std::byte{0xab};
+                    hybrid.exchange(comm, &channel, nullptr, out.data(), in.data(), n,
+                                    hybrid.next_direct(pass, j, iter == 0U), Tag{2U, salt, iter});
+                    for (std::size_t k = 0; k < n; ++k)
+                        if (in[k] != pattern(1U - r, k, salt)) throw std::runtime_error("hybrid payload mismatch");
+                    if (in[n] != std::byte{0xab}) throw std::runtime_error("hybrid changed tail");
+                }
+            }
+            const auto* direct = rank.direct;
+            const std::vector<std::pair<std::size_t, unsigned>> expected{
+                {limit, 2}, {limit, 2}, {76, 1}, {0, 1}, {0, 2}, {limit, 2}, {76, 1}, {slot, 2}, {0, 2},
+                {limit, 2}, {limit, 2}, {76, 1}, {0, 1}, {0, 2}, {limit, 2}, {76, 1}, {slot, 2}, {0, 2}};
+            if (rank.host->sent != startup + 2U * (limit + 2U * 128U) ||
+                direct->stats().bytes_tx != 2U * (2U * large + 3U * slot) ||
+                direct->stats().exchanges != expected.size() || direct->predictions != expected || direct->drains)
+                throw std::runtime_error("wrong hybrid route, hint or unexpected drain");
+            // A caller which knows only the next Channel size must suppress
+            // preposting. No stale zero hint may leak into the next call.
+            hybrid.exchange(comm, &channel, nullptr, out.data(), in.data(), slot, 128U, Tag{2U, 0U, 17U});
+            if (direct->predictions.back().first) throw std::runtime_error("preposted a Channel payload");
+            comm.exchange(nullptr, out.data(), in.data(), slot, Tag{2U, 1U, 17U});
+            if (direct->predictions.back().first != slot) throw std::runtime_error("stale one-shot hint");
+            comm.quiesce(nullptr);
+            if (direct->drains != 1U) throw std::runtime_error("final quiescence skipped");
+        });
+        expect(errors[0].empty() && errors[1].empty(), "lockstep schedule: " + errors[0] + " | " + errors[1]);
+        unsetenv("STRIX_DIST_GPU_CHUNK_OVERLAP");
+    }
+
+    auto ranks = make_pair(pair);
+    for (unsigned fault = 0; fault < 9U; ++fault) {
+        const auto errors = run(ranks, [&](unsigned r, Rank& rank) {
+            auto plan = hybrid;
+            Schedule::Policy policy{.rings = 2U, .routes = 11U, .crc = 1U};
+            if (fault == 8U) plan.direct_capacity = 0;
+            if (r) {
+                if (fault == 0U) plan.channel_bytes = 0;
+                if (fault == 1U) --plan.capacity;
+                if (fault == 2U) --plan.direct_capacity;
+                if (fault == 3U) ++policy.routes;
+                if (fault == 4U) ++policy.rings;
+                if (fault == 5U) policy.deferred = 1;
+                if (fault == 6U) policy.crc = 0;
+                if (fault == 7U) r = 0;
+            }
+            plan.agree(*rank.host, r, policy);
+        });
+        expect(!errors[0].empty() && !errors[1].empty(), "both peers must refuse an invalid lockstep schedule");
+    }
 }
 
 void one_way_carry() {
@@ -843,10 +1003,88 @@ void pipeline_over_links() {
     }
     unsetenv("STRIX_DIST_HOST_CHUNK_BYTES");
 }
+
+// A communicator whose constructor throws releases everything it had acquired: each of its allocations fails in turn,
+// then the steps behind them (the chunk size, the trace file) do, and the stub's live allocations return to the count
+// before the attempt every time.
+void constructor_rollback() {
+    const auto build = [](std::size_t max_bytes) {
+        auto p = memory_pair();
+        const Group group{0U, 2U, 1U, 0x7465737400000001ULL};
+        Communicator made(group, std::make_unique<Counting>(std::move(p.first), -1L, true), max_bytes);
+    };
+    const long before = stub_live_allocations.load();
+    setenv("STRIX_DIST_HOST_CHUNK_BYTES", "65536", 1);  // a pipeline: its allocations fail in turn as well
+    unsigned failed = 0;
+    bool completed = false;
+    for (long nth = 1; nth <= 64 && !completed; ++nth) {
+        stub_fail_allocation_in.store(nth);
+        try {
+            build(std::size_t{1} << 20U);
+            completed = true;
+        } catch (const std::exception&) {
+            ++failed;
+        }
+        stub_fail_allocation_in.store(0);
+        expect(stub_live_allocations.load() == before,
+               "constructor rollback: allocation " + std::to_string(nth) + " failed and " +
+                   std::to_string(stub_live_allocations.load() - before) + " earlier allocation(s) stayed");
+    }
+    expect(completed && failed >= 6U, "constructor rollback: every allocation failed once (" + std::to_string(failed) + "), then none");
+    const auto refused = [&](const char* what) {
+        bool threw = false;
+        try {
+            build(std::size_t{1} << 20U);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        expect(threw && stub_live_allocations.load() == before,
+               std::string("constructor rollback: ") + what + " leaves " + std::to_string(stub_live_allocations.load() - before) +
+                   " allocation(s)");
+    };
+    setenv("STRIX_DIST_HOST_CHUNK_BYTES", "1000", 1);  // refused after the staging buffers exist
+    refused("a refused chunk size");
+    setenv("STRIX_DIST_HOST_CHUNK_BYTES", "65536", 1);
+    setenv("STRIX_DIST_TRACE", "/nonexistent-strix-directory/trace", 1);  // refused after the pipeline exists
+    refused("a trace file that cannot be opened");
+    unsetenv("STRIX_DIST_TRACE");
+    unsetenv("STRIX_DIST_HOST_CHUNK_BYTES");
+}
 } // namespace
 
 int main() {
     setenv("STRIX_HOST_ANON_PIN", "0", 1);
+    constructor_rollback();
+    {
+        PairOptions options;
+        options.direct = true;
+        auto peers = make_pair(options);
+        auto& rank = peers[0];
+        rank.comm->signal_cancel("test Direct wake");
+        expect(rank.direct->cancelled && !rank.direct->retired, "Direct phase one must only signal");
+        expect(!rank.comm->cancel_retired(), "nothing is retired before phase two");
+        rank.comm->retire_cancelled();
+        expect(rank.direct->retired, "Direct phase two did not retire the worker");
+        expect(rank.comm->cancel_retired(), "a cancellable engine that retired lets the communicator report it");
+        FakeDirect cancellable(std::make_shared<DeviceWire>(), 0U, true, 4096U);
+        DeviceExchange& engine = cancellable;
+        expect(engine.signal_cancel("wrapper") && engine.retire_cancelled() && cancellable.retired,
+               "the wrappers report an engine that implements cancellation");
+    }
+    {   // An engine without DeviceCancellation joined no worker: the communicator must not claim the retirement.
+        UncancellableDirect bare;
+        DeviceExchange& engine = bare;
+        expect(!engine.signal_cancel("wrapper") && !engine.retire_cancelled(),
+               "the wrappers report an engine without cancellation");
+        setenv("STRIX_DIST_ROUTE", "gpu", 1);  // no calibration exchange in the constructor
+        auto p = memory_pair();
+        const Group group{0U, 2U, 1U, 0x7465737400000001ULL};
+        Communicator comm(group, std::make_unique<Counting>(std::move(p.first), -1L, true), std::make_unique<UncancellableDirect>(),
+                          std::size_t{1} << 20U);
+        unsetenv("STRIX_DIST_ROUTE");
+        comm.cancel_pending("test uncancellable engine");
+        expect(!comm.cancel_retired(), "an engine without cancellation is not reported as retired");
+    }
     // HIP's pinned allocations must support the alignas(64) staged readiness control lines. A CPU stub
     // based on calloc's max_align_t guarantee is insufficient even when most ordinary tests happen to pass.
     void* coherent = nullptr;
@@ -861,11 +1099,16 @@ int main() {
     std::fputs("[dist-contract] starting carry_interop\n", stderr);
     carry_interop();
     std::fputs("[dist-contract] starting one_way_routes\n", stderr);
+    prefixed_host_pieces();
+    setenv("STRIX_DIST_STAGING", "copy", 1);
+    prefixed_host_pieces();
+    unsetenv("STRIX_DIST_STAGING");
     one_way_routes();
     std::fputs("[dist-contract] starting one_way_carry\n", stderr);
     one_way_carry();
     host_control_routing();
     direct_chunk_overlap();
+    lockstep_schedule();
     const auto legacy_wire = gather_loopback(2U, true);
     expect(legacy_wire == gather_loopback(2U, false), "two-rank mesh and legacy gather have identical wire bytes except timestamps");
     (void)gather_loopback(3U, false);

@@ -1,5 +1,6 @@
 // Device side of ds41_trellis.hpp: the trellis library context, prepared sites, per-stream workspaces and the linear.
 #include "strix/ds41_trellis.hpp"
+#include "strix/ds41_prefill_trellis.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/ds41_exact_flags.hpp"
 
@@ -79,6 +80,11 @@ bool trellis_headout_enabled() noexcept {
 }
 bool trellis_dense_full_enabled() noexcept {
     static const bool on = [] { const auto* e = ::strix::levers::raw("STRIX_DS41_TRELLIS_DENSE_FULL"); return e && e[0] == '1'; }();
+    return on;
+}
+// strix/ds41_prefill_trellis.hpp: the device prefill binds the batch forward's trellis sites (draft, default off)
+bool trellis_prefill_enabled() noexcept {
+    static const bool on = [] { const auto* e = ::strix::levers::raw("STRIX_DS41_TRELLIS_PREFILL"); return e && e[0] == '1'; }();
     return on;
 }
 bool trellis_dense_row_slices_enabled() noexcept {
@@ -584,6 +590,47 @@ void TrellisContext::reserve(void* stream, std::uint32_t max_rows) {
     impl_->workspaces.push_back(w);
 }
 
+void TrellisContext::release(void* stream) noexcept {
+    const auto hs = as_stream(stream);
+    auto& ws = impl_->workspaces;
+    const auto it = std::find_if(ws.begin(), ws.end(), [&](const Impl::Workspace& w) { return w.stream == hs; });
+    if (it == ws.end()) return;
+    (void)hipStreamSynchronize(hs);
+    release_plans(it->lib);  // prepared plans and shared-down plans bound to this workspace
+#if defined(STRIX_DS41_TRELLIS_SPLITK)
+    const auto key = reinterpret_cast<std::uintptr_t>(hs);
+    for (auto p = impl_->pair_plans.begin(); p != impl_->pair_plans.end();) {
+        if (std::get<5>(p->first) == key) {
+            (void)strix_tp_dense_pair_plan_destroy(p->second);
+            p = impl_->pair_plans.erase(p);
+        } else ++p;
+    }
+#if defined(STRIX_DS41_TRELLIS_DENSE_R1)
+    for (auto p = impl_->pair_r1_plans.begin(); p != impl_->pair_r1_plans.end();) {
+        if (std::get<5>(p->first) == key) {
+            (void)strix_tp_dense_plan_destroy(p->second);
+            p = impl_->pair_r1_plans.erase(p);
+        } else ++p;
+    }
+#endif
+#if defined(STRIX_DS41_TRELLIS_DENSE_R1) && defined(STRIX_TP_SWIGLU_CLAMPED_DECLARED)
+    for (auto p = impl_->swiglu_plans.begin(); p != impl_->swiglu_plans.end();) {
+        if (std::get<5>(p->first) == key) {
+            (void)strix_tp_swiglu_plan_destroy(p->second);
+            p = impl_->swiglu_plans.erase(p);
+        } else ++p;
+    }
+    std::erase_if(impl_->swiglu_workspaces, [&](const auto& e) { return std::get<0>(e.first) == key; });
+#endif
+    std::erase_if(impl_->pair_workspaces, [&](const auto& e) { return std::get<0>(e.first) == key; });
+    std::erase_if(impl_->split_workspaces, [&](const auto& e) { return std::get<0>(e.first) == key; });
+#endif
+    (void)hipFree(it->lib);
+    (void)hipFree(it->xs);
+    (void)hipFree(it->ys);
+    ws.erase(it);
+}
+
 std::uint64_t TrellisContext::staging_bytes() const noexcept {
     std::uint64_t b = 0;
     for (const auto& w : impl_->workspaces) b += w.staging;
@@ -630,8 +677,11 @@ std::string TrellisContext::announced_identity(const std::vector<std::string>& s
     return trellis_config_identity(bits, prepared, shexp_tp);
 }
 
-void enqueue_trellis_linear(const TrellisSite& site, const float* x, float* y, std::uint32_t rows, std::size_t x_stride,
-                            std::size_t y_stride, bool accumulate, void* stream) {
+namespace {
+// enqueue_trellis_linear (staged = false: in place where the layout allows) and enqueue_trellis_linear_staged (every
+// chunk through the workspace). staged = false is the incumbent loop unchanged.
+void trellis_linear_chunks(const TrellisSite& site, const float* x, float* y, std::uint32_t rows, std::size_t x_stride,
+                           std::size_t y_stride, bool accumulate, void* stream, bool staged) {
     if (rows == 0U) return;
     if (site.context == nullptr || x_stride < site.columns || y_stride < site.rows)
         throw std::invalid_argument("ds41 trellis: bad linear call for " + site.key);
@@ -640,8 +690,8 @@ void enqueue_trellis_linear(const TrellisSite& site, const float* x, float* y, s
     const auto& w = impl.workspace(hs);
     const std::uint32_t chunk = trellis_chunk_rows(site);
     const std::size_t xb = std::size_t{site.columns} * 4U;
-    const bool headout = trellis_headout_enabled();
-    const bool views = trellis_row_views_enabled() && tp_shape(site);  // strided rows straight to the dense-r1 plan
+    const bool headout = !staged && trellis_headout_enabled();
+    const bool views = !staged && trellis_row_views_enabled() && tp_shape(site);  // strided rows straight to the dense-r1 plan
     for (std::uint32_t begin = 0; begin < rows; begin += chunk) {
         const std::uint32_t n = std::min(chunk, rows - begin);
         const std::uint32_t m = trellis_padded_rows(site, n);  // library rows of this chunk (n real + m - n copies of the last)
@@ -651,14 +701,14 @@ void enqueue_trellis_linear(const TrellisSite& site, const float* x, float* y, s
             site.context->submit(site, xin, x_stride, yrow, y_stride, n, w.lib, std::max<std::uint64_t>(w.lib_bytes, 256U), hs);
             continue;
         }
-        if ((x_stride != site.columns && !(headout && n == 1U)) || m != n) {
+        if (staged || (x_stride != site.columns && !(headout && n == 1U)) || m != n) {
             check(hipMemcpy2DAsync(w.xs, xb, xin, x_stride * 4U, xb, n, hipMemcpyDeviceToDevice, hs), "x staging copy");
             for (std::uint32_t k = n; k < m; ++k)
                 check(hipMemcpyAsync(w.xs + std::size_t{k} * site.columns, xin + std::size_t{n - 1U} * x_stride, xb, hipMemcpyDeviceToDevice, hs),
                       "x padding copy");
             xin = w.xs;
         }
-        const bool direct = !accumulate && (y_stride == site.rows || (headout && n == 1U)) && m == n;
+        const bool direct = !staged && !accumulate && (y_stride == site.rows || (headout && n == 1U)) && m == n;
         float* yout = direct ? yrow : w.ys;
         site.context->submit(site, xin, yout, m, w.lib, std::max<std::uint64_t>(w.lib_bytes, 256U), hs);
         if (direct) continue;
@@ -672,6 +722,16 @@ void enqueue_trellis_linear(const TrellisSite& site, const float* x, float* y, s
                   "y staging copy");
         }
     }
+}
+}  // namespace
+
+void enqueue_trellis_linear(const TrellisSite& site, const float* x, float* y, std::uint32_t rows, std::size_t x_stride,
+                            std::size_t y_stride, bool accumulate, void* stream) {
+    trellis_linear_chunks(site, x, y, rows, x_stride, y_stride, accumulate, stream, false);
+}
+void enqueue_trellis_linear_staged(const TrellisSite& site, const float* x, float* y, std::uint32_t rows, std::size_t x_stride,
+                                   std::size_t y_stride, bool accumulate, void* stream) {
+    trellis_linear_chunks(site, x, y, rows, x_stride, y_stride, accumulate, stream, true);
 }
 
 void enqueue_trellis_linear_rows(const TrellisSite& site, const float* x, float* y, std::uint32_t rows, std::size_t x_stride,
@@ -740,6 +800,10 @@ std::string TrellisContext::announced_identity(const std::vector<std::string>&, 
 void enqueue_trellis_linear(const TrellisSite&, const float*, float*, std::uint32_t, std::size_t, std::size_t, bool, void*) {
     throw std::logic_error("ds41 trellis: no library");
 }
+void enqueue_trellis_linear_staged(const TrellisSite&, const float*, float*, std::uint32_t, std::size_t, std::size_t, bool, void*) {
+    throw std::logic_error("ds41 trellis: no library");
+}
+void TrellisContext::release(void*) noexcept {}
 void enqueue_trellis_linear_rows(const TrellisSite&, const float*, float*, std::uint32_t, std::size_t, std::size_t, std::uint32_t,
                                  std::uint32_t, void*) {
     throw std::logic_error("ds41 trellis: no library");

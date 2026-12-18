@@ -59,4 +59,23 @@ Fixture write_fixture_pack(const std::string& path) {
     return fixture;
 }
 
+weight::Digest256 write_single_pack(const std::string& path, const std::string& tensor, const std::string& role, unsigned bits,
+                                    std::size_t rows, std::size_t columns) {
+    namespace rl = weight::rot_lut;
+    const std::string_view seed = "single-matrix";
+    const weight::Digest256 checkpoint = weight::digest_bytes(std::as_bytes(std::span(seed.data(), seed.size())));
+    const FixtureMatrix matrix = make_matrix(tensor, role, rows, columns, 51U);
+    const std::vector<std::string_view> names{matrix.name};
+    weight::LowbitPackWriter writer(checkpoint, path, names, weight::PackVersion::checked);
+    std::vector<float> values;
+    weight::Digest256 digest{};
+    if (const auto status = matrix.source().decode(values, &digest); !status) throw std::runtime_error(status.detail);
+    rl::build::Recipe recipe;
+    recipe.bits = bits;
+    recipe.threads = 2U;
+    rl::build::add_matrix(writer, matrix.name, matrix.role, digest, {}, rl::build::code_matrix(values, matrix.rows, matrix.columns, {}, recipe));
+    if (const auto status = writer.finish(); !status) throw std::runtime_error(status.detail);
+    return checkpoint;
+}
+
 }  // namespace strix::test::rot_lut_family

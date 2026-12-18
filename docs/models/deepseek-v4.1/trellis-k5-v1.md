@@ -292,6 +292,28 @@ Equivalent spec without a file: `STRIX_DS41_TRELLIS_MIX="default=<K4 dir>,head=<
   K5, +4.7 vs no trellis: the v12 K4 forms of the attention sites are slower at R6 than K5's; e.g. o_a group K4 R6
   29.2 us vs K5 20.7 us (K5 pads R6 to its fast 8-row split-16 form)).
 
+## Device prefill binding (draft): STRIX_DS41_TRELLIS_PREFILL
+
+Without this binding a trellis run keeps both copies of every dense site resident: the trellis sites for the batch
+steps and the Q8_0 tensors for the device prefill. `STRIX_DS41_TRELLIS_PREFILL=1` (default off; read once) binds the
+batch forward's prepared sites in the device prefill as well, and the batch forward then never loads the Q8_0 copy of
+a tensor whose every reader is a trellis site (`strix/ds41_prefill_trellis.hpp`, one rule for the load, the residency
+ledger, the host sizing and the prefill):
+
+- Replaced: q_a / kv (with `STRIX_DS41_TRELLIS_DENSE_FULL=1`), the shared expert (not with `STRIX_DS41_SHEXP_TP=1`),
+  q_b / o_a / o_b (not with tensor-parallel attention: the prefill then needs every head on the rank) and the LM head
+  (not with a hybrid rot-lut request), each only for the classes `STRIX_DS41_TRELLIS_SITES` selects. A weights overlay
+  keeps every Q8_0 copy. The indexer's own q_b is never a site. The load refuses a skipped tensor without its sites.
+- The prefill runs each bound linear on the same sites and row-count classes as the batch steps (per-row products of
+  the site's R class), every chunk staged through its own stream's workspace (`enqueue_trellis_linear_staged`: one
+  library plan per site and row count, whatever the row addresses of a long run). The shared expert runs gate, up, the
+  F32 clamped SwiGLU and down in 256-row passes. The prefill's stream is reserved on the batch forward's context at
+  construction and released before the stream is destroyed (`TrellisContext::release`).
+- Identity: the prefill's numerical identity changes (trellis products instead of Q8_0 x A8 on the bound sites), so
+  the binding is a draft until its compiler, native execution, model fidelity and complete-workload gates pass. Unset
+  or `=0`: every path keeps its bits and its memory. The 8-row GEMV chunks are a correctness binding, not a prefill
+  speed form: a tiled trellis prefill kernel is separate work.
+
 ## Current two-node adapter qualification
 
 The qualified two-node revision `481aeb0f` uses `STRIX_DS41_TRELLIS_API=dense_r1` with all dense sites enabled

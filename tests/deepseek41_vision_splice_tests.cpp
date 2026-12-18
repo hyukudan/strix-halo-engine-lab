@@ -7,6 +7,7 @@
 #include "strix/deepseek41_model.hpp"
 #include "strix/serve/slot_capacity.hpp"
 #include "strix/session/embed_rows.hpp"
+#include "strix/vision/image_prompt.hpp"
 
 #include <cstdint>
 #include <iostream>
@@ -84,6 +85,24 @@ void span_to_splice() {
     CHECK(run.splice.segments[0].extras && run.splice.width == 5120);
     run.splice.validate(run.tokens.size(), 5120);
 
+    const auto key = vision::image_cache_key(prompt.tokens, table);
+    CHECK(key.size() == prompt.tokens.size() && key.front() == 1 && key.back() == 51);
+    // Peer handles differ, and a later turn adds a second image.
+    ss::EmbedInterner peer;
+    auto changed = span;
+    changed.digest[0] ^= 1U;
+    changed.data.back() ^= 1U;
+    const auto other = peer.intern(changed);
+    const auto same = peer.intern(span);
+    const auto remote = std::make_shared<const ss::EmbedTable>(std::vector<ss::EmbedLease>{other, same});
+    auto turn = ss::expand_embed_rows(rendered, 129264, std::vector<std::vector<std::uint32_t>>{same.ids()}).tokens;
+    CHECK(turn != prompt.tokens && vision::image_cache_key(turn, remote) == key);
+    const auto more = other.ids();
+    turn.insert(turn.end(), more.begin(), more.end());
+    const auto next = vision::image_cache_key(turn, remote);
+    CHECK(std::equal(key.begin(), key.end(), next.begin()));
+    CHECK(vision::image_cache_key(ss::expand_embed_rows(rendered, 129264, std::vector<std::vector<std::uint32_t>>{more}).tokens, remote) != key);
+
     vision::ProjectedRows shorter = rows;
     shorter.rows = n - 1;
     bool refused = false;
@@ -105,7 +124,9 @@ void memory_terms() {
     CHECK(m.splice_staging == 4096ULL * 5120U * 2U + 256U);
     CHECK(m.rows_per_image == std::uint64_t{adapter.max_span_rows()} * 5120U * 2U);
     CHECK(m.splice_growth == m.splice_staging);
-    CHECK(m.device_once() == m.tower_weights + m.tower_workspace + m.projector_panels + 2U * m.splice_staging);
+    CHECK(m.projector_workspace == (152ULL << 20U));
+    CHECK(m.pinned_host == 6075ULL * 1048576U / 100U);
+    CHECK(m.device_once() == m.tower_weights + m.tower_workspace + m.projector_panels + m.projector_workspace + 2U * m.splice_staging);
 
     const std::uint64_t GiB = 1ULL << 30U;
     serve::CapacityPool device{"device", 8 * GiB, 1 * GiB, {GiB / 4, 0}};
@@ -114,6 +135,7 @@ void memory_terms() {
     ds::add_vision_capacity(device, host, m, 4);
     const auto after = serve::report_slot_capacity({device, host});
     CHECK(device.headroom_bytes == 1 * GiB + m.device_once());
+    CHECK(host.headroom_bytes == GiB + m.pinned_host);
     CHECK(host.cost.retained_bytes == 1 * GiB + 4 * m.rows_per_image);
     CHECK(before.slots >= 2 && after.slots < before.slots && after.slots >= 1);
     CHECK(after.limiting == before.limiting);

@@ -60,6 +60,12 @@ Status plan_binding(std::span<const LowbitPackEntry> entries, std::span<const Mo
     std::map<std::size_t, Pending> pending;
     for (const auto& e : entries) {
         const unsigned bits = rot_lut_bits(e.storage);
+        if (is_rot_lut_pair_storage(e.storage))
+            return fail(Error::unsupported_arithmetic,
+                        e.tensor + ": a " +
+                            std::string(is_rot_lut225_storage(e.storage) ? "rot-lut225"
+                                        : is_rot_lut275_storage(e.storage) ? "rot-lut275" : "rot-lut325") +
+                            " entry has no site in this binding");
         if (bits == 0U) return fail(Error::unsupported_arithmetic, e.tensor + ": not a rot-lut entry");
         // An exact model name comes first, then the BANK#EXPERT spelling (weight::resolve_pack_matrix order).
         std::size_t index = model.size();
@@ -68,8 +74,8 @@ Status plan_binding(std::span<const LowbitPackEntry> entries, std::span<const Mo
         if (const auto it = by_name.find(e.tensor); it != by_name.end()) {
             index = it->second;
         } else if (const auto split = split_expert_name(e.tensor)) {
-            if (const auto it = by_name.find(split->bank); it != by_name.end()) {
-                index = it->second;
+            if (const auto bank = by_name.find(split->bank); bank != by_name.end()) {
+                index = bank->second;
                 expert = split->expert;
                 banked = true;
             }

@@ -30,6 +30,7 @@ public:
     [[nodiscard]] std::span<const std::uint8_t> bytes(const Entry& e) const;
     [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
     [[nodiscard]] const std::string& identity() const noexcept { return identity_; }
+    [[nodiscard]] const std::string& source_revision() const noexcept { return source_revision_; }
     [[nodiscard]] std::uint64_t content_fnv() const noexcept { return fnv_; }
     [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
     // One line: path, identity, tensor count, overlay bytes and content FNV.
@@ -39,6 +40,7 @@ private:
     std::filesystem::path path_;
     std::map<std::string, Entry> entries_;
     std::string identity_;
+    std::string source_revision_;
     std::uint64_t fnv_ = 0, bytes_ = 0, size_ = 0;
     int fd_ = -1;
     const std::uint8_t* base_ = nullptr;

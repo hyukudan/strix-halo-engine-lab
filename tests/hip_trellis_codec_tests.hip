@@ -48,7 +48,7 @@ template <bool Sink> __device__ __forceinline__ void finish_fragment(const std::
         }
     }
 }
-enum class Lane { pair, pair_masked, half, half16, value, wave, tiled };
+enum class Lane { pair, pair_masked, half, half16, value, wave, tiled, prefetched };
 
 template <int Bits, Lane Mode, bool Sink> __global__ void lane_kernel(const std::uint32_t* trellis, std::uint16_t* out, unsigned tiles) {
     const unsigned lane = threadIdx.x & 31U;
@@ -67,10 +67,14 @@ template <int Bits, Lane Mode, bool Sink> __global__ void lane_kernel(const std:
         st[4] = t.template state<4>(); st[5] = t.template state<5>(); st[6] = t.template state<6>(); st[7] = t.template state<7>();
     }
     std::uint32_t words[4];
-    if constexpr (Mode == Lane::pair) {
+    if constexpr (Mode == Lane::pair || Mode == Lane::prefetched) {
         // States taken as extracted (State16): the production idiom mul1_pair(t.state<A>(), t.state<B>()).
         const LaneGeom<Bits> geom(lane);
-        const TileStates<Bits> t = align_words<Bits>(LaneWords<Bits>::issue(ring, geom), geom.align);
+        const auto raw = LaneWords<Bits>::issue(ring, geom);
+        const auto t = [&] {
+            if constexpr (Mode == Lane::prefetched) return TileStates<Bits>::from_words(raw.a, raw.b, raw.c, geom.align);
+            else return align_words<Bits>(raw, geom.align);
+        }();
         words[0] = __builtin_bit_cast(std::uint32_t, mul1_pair(t.template state<0>(), t.template state<1>()));
         words[1] = __builtin_bit_cast(std::uint32_t, mul1_pair(t.template state<2>(), t.template state<3>()));
         words[2] = __builtin_bit_cast(std::uint32_t, mul1_pair(t.template state<4>(), t.template state<5>()));
@@ -131,7 +135,9 @@ template <int Bits, Frag Mode, bool Sink> __global__ void fragment_kernel(const 
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             if constexpr (Mode == Frag::pair) {
-                frag[i] = __builtin_bit_cast(std::uint32_t, Mul1::pair(st[2 * i], st[2 * i + 1]));
+                const auto a = PairDecode8<Bits>::normalized_state(nrm, 2 * i);
+                const auto b = PairDecode8<Bits>::normalized_state(nrm, 2 * i + 1);
+                frag[i] = __builtin_bit_cast(std::uint32_t, Mul1::pair(a, b));
             } else {
                 std::uint16_t v[2];
 #pragma unroll
@@ -223,21 +229,23 @@ template <int Bits> struct Suite {
         case 9: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (fragment_kernel<Bits, Frag::pipe, Sink>), frag_grid, block, 0, nullptr, in, out, tiles); break;
         case 10: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (fragment_kernel<Bits, Frag::v2, Sink>), frag_grid, block, 0, nullptr, in, out, tiles); break;
         case 11: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (lane_tile_kernel<Bits, Sink>), tile_grid, block, 0, nullptr, in, out, tiles); break;
-        default: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (lane_kernel<Bits, Lane::tiled, Sink>), lane_grid, block, 0, nullptr, in, out, tiles); break;
+        case 12: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (lane_kernel<Bits, Lane::tiled, Sink>), lane_grid, block, 0, nullptr, in, out, tiles); break;
+        default: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (lane_kernel<Bits, Lane::prefetched, Sink>), lane_grid, block, 0, nullptr, in, out, tiles); break;
         }
     }
 };
 // Checksum a bench (Sink) launch leaves at out[tile]: XOR of the halves one lane (or column 0) decodes.
 std::uint16_t sink_sum(int v, const std::uint16_t* tile) {
     std::uint16_t sum = 0;
-    if (v <= 5 || v == 12) { for (unsigned p = 0; p < 8; ++p) sum ^= tile[p]; }
+    if (v <= 5 || v >= 12) { for (unsigned p = 0; p < 8; ++p) sum ^= tile[p]; }
     else if (v <= 10) { for (unsigned k = 0; k < 16; ++k) sum ^= tile[strix::core::trellis::Format::position(k, 0)]; }
     else { for (unsigned p = 0; p < 256; ++p) if (kernels::lane_tile_covers(p)) sum ^= tile[p]; }
     return sum;
 }
 const char* const kNames[] = {"lane.pair", "lane.pair_masked", "lane.half", "lane.half16", "lane.value", "wave.value",
-                              "fragment.scalar", "fragment.pair", "fragment.decode16", "fragment.pipe", "fragment.v2", "lane_tile.half", "tiled.decode_pair"};
-constexpr int kVariants = 13;
+                              "fragment.scalar", "fragment.pair", "fragment.decode16", "fragment.pipe", "fragment.v2", "lane_tile.half", "tiled.decode_pair",
+                              "lane.prefetched"};
+constexpr int kVariants = sizeof(kNames) / sizeof(kNames[0]);
 constexpr int kLaneTile = 11;  // covers a subset of positions
 
 bool codebooks() {

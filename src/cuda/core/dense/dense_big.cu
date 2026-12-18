@@ -30,6 +30,7 @@
 #include "strix/cuda/core/nvfp4_tile_cuda.hpp"
 namespace ftile = ::strix::cuda::core::nvfp4::tile;  // FAST4 operand layouts and kernels (shared CUDA core)
 #include "../common.cuh"
+#include "../launch_smem.hpp"
 #include "../lowprec/fp8_mma.cuh"
 #include "core/tall_k_plan.hpp"
 
@@ -478,9 +479,13 @@ cudaError_t cached_operand(BigCtx& S, const DenseWeight& w, operand_cache::Kind 
     return cudaSuccess;
 }
 
-cudaError_t get_table(BigCtx& ctx, Mode mode, std::uint32_t out, std::uint32_t in, int bkb, const Table*& table) {
+cudaError_t get_table(BigCtx& ctx, Mode mode, std::uint32_t out, std::uint32_t in, int bkb, const Table*& table,
+                      std::uint32_t splits = 0) {
     std::uint32_t key2 = 0;
-    if (mode == kSplit) key2 = nvfp4_split_k(out, in);
+    if (mode == kSplit) {
+        key2 = splits ? splits : nvfp4_split_k(out, in);
+        if (!key2 || key2 > in / 128U) return cudaErrorInvalidValue;
+    }
     const auto key = std::make_tuple(static_cast<int>(mode), in, mode == kSplit ? key2 : 0u, static_cast<std::uint32_t>(bkb));
     if (const auto it = ctx.tables.find(key); it != ctx.tables.end()) {
         table = it->second.get();
@@ -517,12 +522,33 @@ bool epilogue_alias_ok(const BigArgs& a, std::uint32_t out, std::uint32_t rows, 
     return !row_scales || !a.rscale || disjoint(a.rscale, static_cast<std::size_t>(rows) * sizeof(float), a.y, ybytes);
 }
 
+// Launch facts that are one value for the life of a CUDA context are resolved once per (context, key) in the shared
+// table (launch_smem.hpp: shared mutex, context ids, so a second device, a second host thread and a context
+// recreated by a reset each resolve their own). A failed resolution is not recorded and is tried again by the next
+// launch. STRIX_CUDA_DENSE_BIG_LAUNCH_CACHE=0, or a runtime without context ids, resolves on every launch as before.
+bool launch_cache_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_CUDA_DENSE_BIG_LAUNCH_CACHE", true, EnvFlagMatch::exact);
+    return enabled;
+}
+
+// The dynamic shared memory ceiling of one kernel specialization: CUDA applies the attribute to the current
+// context, and a specialization always asks for the same bytes.
+template <class Kernel>
+cudaError_t reserve_smem(Kernel kernel, int bytes) {
+    const auto symbol = reinterpret_cast<const void*>(kernel);
+    if (!launch_cache_enabled()) return launch_smem::set_ceiling(symbol, bytes);
+    int ceiling = 0;
+    return launch_smem::context_value(launch_smem::current_context(), symbol, [symbol, bytes](int& size) {
+        size = bytes;
+        return launch_smem::set_ceiling(symbol, size);
+    }, ceiling);
+}
+
 template <bool F16, int T, int NT, int MODE, int BKB, bool RoundBf16 = false, int MT = 4, int OutWarps = 2>
 cudaError_t launch(const BigArgs& a, std::uint32_t out, std::uint32_t rows, cudaStream_t s) {
     using C = Tall16<F16, T, NT, MODE, BKB, RoundBf16, MT, OutWarps>;
     if (!epilogue_alias_ok(a, out, rows, false)) return cudaErrorInvalidValue;
-    // CUDA applies attributes to the current device; no process-global initialization flag.
-    if (auto e = cudaFuncSetAttribute(big_kernel<F16, T, NT, MODE, BKB, RoundBf16, MT, OutWarps>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM); e != cudaSuccess) return e;
+    if (auto e = reserve_smem(big_kernel<F16, T, NT, MODE, BKB, RoundBf16, MT, OutWarps>, C::SMEM); e != cudaSuccess) return e;
     BigArgs b = a;
     b.tiles_x = (out + C::Outputs - 1) / C::Outputs;
     b.tiles_y = (rows + C::BN - 1) / C::BN;
@@ -536,12 +562,33 @@ cudaError_t launch(const BigArgs& a, std::uint32_t out, std::uint32_t rows, cuda
 }  // namespace
 
 bool dense_big_fast8_supported() {
+#if defined(STRIX_CUDA_FAST8_SM120A) || defined(STRIX_CUDA_FAST8_SM121A)
+    // The properties of the current device against the images of this build. A failed query answers false and is
+    // asked again.
+    const auto probe = [](int& supported) -> cudaError_t {
+        int device = -1;
+        cudaDeviceProp prop{};
+        if (const auto status = cudaGetDevice(&device); status != cudaSuccess) return status;
+        if (const auto status = cudaGetDeviceProperties(&prop, device); status != cudaSuccess) return status;
+        const auto arch = lowprec::device_for_sm(static_cast<unsigned>(prop.major), static_cast<unsigned>(prop.minor));
+        bool image = false;
 #if defined(STRIX_CUDA_FAST8_SM120A)
-    int device = -1;
-    cudaDeviceProp prop{};
-    if (cudaGetDevice(&device) != cudaSuccess || cudaGetDeviceProperties(&prop, device) != cudaSuccess) return false;
-    const auto arch = lowprec::device_for_sm(static_cast<unsigned>(prop.major), static_cast<unsigned>(prop.minor));
-    return prop.minor == 0 && lowprec::has_prefill_gemm(lowprec::PrefillGemm::row_e4m3, lowprec::capabilities(arch));
+        image = prop.minor == 0;
+#endif
+#if defined(STRIX_CUDA_FAST8_SM121A)
+        image = image || prop.minor == 1;
+#endif
+        supported = prop.major == 12 && image &&
+                    lowprec::has_prefill_gemm(lowprec::PrefillGemm::row_e4m3, lowprec::capabilities(arch)) ? 1 : 0;
+        return cudaSuccess;
+    };
+    int supported = 0;
+    // One answer per context (a context is one device), under a key no kernel symbol can equal.
+    static const char admission_key = 0;
+    const auto status = launch_cache_enabled()
+        ? launch_smem::context_value(launch_smem::current_context(), &admission_key, probe, supported)
+        : probe(supported);
+    return status == cudaSuccess && supported != 0;
 #else
     return false;
 #endif
@@ -666,8 +713,7 @@ cudaError_t dense_big_e4m3_rows(const lowprec::Resolution<lowprec::GemmQContract
         }
     }
     if (!dense_big_fast8_supported()) return cudaErrorNotSupported;
-    if (const auto status = cudaFuncSetAttribute(big_kernel_f8_rows<4, 2, 3>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM); status != cudaSuccess) return status;
+    if (const auto status = reserve_smem(big_kernel_f8_rows<4, 2, 3>, C::SMEM); status != cudaSuccess) return status;
     for (const auto& projection : projections) {
         const auto& p = projection.args;
         BigArgs a{};
@@ -865,11 +911,8 @@ cudaError_t dense_big_split(const float* x, std::uint32_t rows, std::uint32_t in
 }
 
 bool dense_big_fast4_supported() {
-#if defined(STRIX_CUDA_FAST8_SM120A)
+    // The independently linked tile object checks its own native images.
     return ftile::supported();
-#else
-    return false;
-#endif
 }
 
 namespace {
@@ -1275,7 +1318,7 @@ static cudaError_t dense_big_gemm_impl(const DenseWeight& w, const BigAct& a, fl
     }
     const int bkb = (w.in % 128 == 0 && a.terms <= 2 && g_bkb2) ? 2 : 1;
     const Table* tb = nullptr;
-    if (const auto status = get_table(S, mode, w.out, w.in, bkb, tb); status != cudaSuccess) return status;
+    if (const auto status = get_table(S, mode, w.out, w.in, bkb, tb, w.nvfp4_splits); status != cudaSuccess) return status;
     ba.kbs = tb->kbs;
     ba.seg_end = tb->seg_end;
     ba.nseg = tb->nseg;

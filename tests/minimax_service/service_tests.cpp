@@ -8,6 +8,13 @@
 using namespace session_fixture;
 namespace ms = strix::minimax::serve;
 namespace {
+void sampling_setting(const char* key, const char* value) {
+#ifdef _WIN32
+    CHECK(_putenv_s(key, value) == 0);
+#else
+    CHECK((*value ? setenv(key, value, 1) : unsetenv(key)) == 0);
+#endif
+}
 struct Counts {unsigned loaded=0,destroyed=0,runtime=0,followed=0,closed=0,failed=0;};
 struct Assets final : ms::ServiceAssets {
     Counts& counts;
@@ -132,7 +139,9 @@ int main(int argc,char** argv) {
         const std::string root = argv[1];
         Counts c;bool setup_fail=false,follow_fail=false,owner_fail=false,invalid_assets=false;
         sv::ServiceFactories factories;
+        strix::TokenSamplerOptions admitted;
         ms::install_session_service(factories,[&](const ms::ServePreparation& p)->std::unique_ptr<ms::ServiceAssets>{
+            admitted = p.sampler_options;
             if(setup_fail)throw std::runtime_error("setup failed");
             auto a=std::make_unique<Assets>(c,p,follow_fail,owner_fail);
             if(invalid_assets)a->tokenizer={};
@@ -157,6 +166,16 @@ int main(int argc,char** argv) {
         CHECK(invoke({"serve","--registry-root",root,"--description","models/minimax-m3.1-flash.toml","--inspect"},factories).code==0);
         CHECK(invoke({"serve","--registry-root",root,"--model","minimax","--","--help"},factories).code==0);
         CHECK(invoke(with(base(root),{"--print-effective-config"}),factories).code==0);
+        // strix-serve --model minimax-m3.1-flash --device-count 2 resolves native TP2 tensor placement and admits launch.
+        {
+            const auto inspect_tp2 = invoke({"serve","--registry-root",root,"--model","minimax-m3.1-flash",
+                                             "--device-count","2","--print-effective-config"},factories);
+            CHECK(inspect_tp2.code == 0);
+            CHECK(inspect_tp2.out.find("\"form\":\"tensor\"") != std::string::npos);
+            CHECK(inspect_tp2.out.find("\"ranks\":2") != std::string::npos);
+            CHECK(inspect_tp2.out.find("\"executed_by\":\"engine\"") != std::string::npos);
+            CHECK(factories.find("minimax")->serves_tensor_pair);
+        }
         CHECK(c.loaded==0);
         auto entries=strix::model_registry::load((std::filesystem::path(root)/"models/registry.toml").string());
         const auto row=std::find_if(entries.begin(),entries.end(),[](const auto& e){return e.family=="minimax";});
@@ -173,6 +192,16 @@ int main(int argc,char** argv) {
             auto a=base(root);a.insert(a.end(),bad.begin(),bad.end());CHECK(invoke(a,factories).code==2);
         }
         CHECK(c.loaded==0);
+        CHECK(factories.find("minimax")->sampling_default == strix::SampledAcceptance::coupled);
+        sampling_setting("STRIX_MTP_SAMPLED_ACCEPT", "rejection");
+        const auto incompatible = invoke(base(root), factories);
+        CHECK(incompatible.code == 2 && incompatible.error.find("STRIX_MTP_SAMPLED_ACCEPT") != std::string::npos);
+        sampling_setting("STRIX_MTP_SAMPLED_ACCEPT", "");
+        sampling_setting("STRIX_MTP_SAMPLED_FORCE_REJECT", "rotate");
+        const auto unsupported = invoke(base(root), factories);
+        CHECK(unsupported.code == 2 && unsupported.error.find("STRIX_MTP_SAMPLED_FORCE_REJECT") != std::string::npos);
+        sampling_setting("STRIX_MTP_SAMPLED_FORCE_REJECT", "");
+        CHECK(c.loaded == 0);
         const auto working_dir=std::filesystem::current_path();
         const auto fixture=working_dir/"service-model";
         std::filesystem::create_directories(fixture);
@@ -219,18 +248,28 @@ int main(int argc,char** argv) {
             } catch(...) {owner.shutdown();t.join();throw;}
             owner.shutdown();t.join();if(failure)std::rethrow_exception(failure);
         };
+        sampling_setting("STRIX_MTP_SAMPLED_ARGMAX_BELOW", "0.125");
         const auto leader_result = invoke(with(base(root),{"--port","0","--model-id","family-id","--admin"}),factories,shell);
+        sampling_setting("STRIX_MTP_SAMPLED_ARGMAX_BELOW", "");
+        CHECK(admitted.acceptance == strix::SampledAcceptance::coupled && admitted.request_identity == 1U &&
+              admitted.argmax_draft_below == 0.125F && admitted.force_reject_row == strix::TokenSamplerOptions::forced_rejection_off);
         if (leader_result.code != 0) throw std::runtime_error("MiniMax leader service: " + leader_result.error);
         CHECK(c.loaded==1 && c.destroyed==1 && c.runtime==1);
+        // Verify --device-count 2 admits native TP2 tensor execution through strix-serve.
+        const auto tp2_result = invoke({"serve","--registry-root",root,"--model","minimax-m3.1-flash",
+                                        "--device-count","2","--","MODEL_DIR","--rank","0","--port","0",
+                                        "--model-id","family-id","--admin"},factories,shell);
+        if (tp2_result.code != 0) throw std::runtime_error("MiniMax TP2 service: " + tp2_result.error);
+        CHECK(c.loaded==2 && c.destroyed==2 && c.runtime==2);
         auto follower=base(root);follower.back()="1";
         sv::ServeShell forbidden;
         forbidden.serve=[](const sv::HttpServerConfig&,sv::HttpHandler,sv::SessionRuntime&){throw std::runtime_error("follower bound listener");};
         CHECK(invoke(follower,factories,forbidden).code==0);
-        CHECK(c.followed==1 && c.runtime==1 && c.destroyed==2);
+        CHECK(c.followed==1 && c.runtime==2 && c.destroyed==3);
         follow_fail=true;CHECK(invoke(follower,factories,forbidden).error.find("follower failed")!=std::string::npos);follow_fail=false;
         CHECK(invoke(with(base(root),{"--resume-check","fixture.u32","--check-only"}),factories,forbidden).code==4);
         CHECK(invoke(with(follower,{"--session-prompt","fixture.u32"}),factories,forbidden).code==4);
-        CHECK(c.runtime==1 && c.followed==2);
+        CHECK(c.runtime==2 && c.followed==2);
         setup_fail=true;CHECK(invoke(base(root),factories).error.find("setup failed")!=std::string::npos);setup_fail=false;
         invalid_assets=true;CHECK(invoke(base(root),factories).error.find("tokenizer")!=std::string::npos);invalid_assets=false;
         // Actual listener failure closes the actual service, without an owner thread.

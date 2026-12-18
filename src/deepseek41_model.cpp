@@ -1,6 +1,8 @@
 #include "strix/deepseek41_model.hpp"
 
 #include "strix/model_content_hash.hpp"
+#include "strix/ds41_hybrid_rot_lut.hpp"
+#include "strix/weight/hybrid_rot_lut_agreement.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -449,6 +451,8 @@ ModelManifest manifest_of(const gguf::FileInfo& info, const std::vector<Expected
             "tensor count " + std::to_string(info.tensors.size()) + " differs from the expected " + std::to_string(expected.size()));
     ModelManifest manifest;
     manifest.architecture = architecture;
+    if (const auto* rev = info.find_metadata("general.source.revision"); rev != nullptr && rev->string_value.has_value())
+        manifest.source_revision = *rev->string_value;
     for (const auto& t : info.tensors) {
         const auto it = by_name.find(t.name);
         require(it != by_name.end(), "unexpected tensor " + t.name);
@@ -686,15 +690,54 @@ std::vector<ExpectedTensor> expected_draft_tensors(const Config& c) {
     return out;
 }
 
-TargetModel validate_target(const gguf::FileInfo& info) {
+static TargetModel target_contract(const gguf::FileInfo& info) {
     require(meta_text(info, "general.architecture") == "deepseek41", "general.architecture must be deepseek41");
     TargetModel model;
     model.config = parse_config_json(meta_text(info, "deepseek41.config"));
+    if (info.find_metadata("general.source.revision"))
+        model.config.source_revision = meta_text(info, "general.source.revision");
     cross_check(info, model.config);
     model.layers = layer_attributes(model.config);
     model.engram = engram_contract(info, model.config);
+    return model;
+}
+
+TargetModel validate_target(const gguf::FileInfo& info) {
+    auto model = target_contract(info);
     model.manifest = manifest_of(info, expected_target_tensors(model.config), "deepseek41");
     return model;
+}
+
+TargetModel validate_batch_target(const gguf::FileInfo& info, const weight::hybrid_rot_lut::Overlay& overlay,
+                                  const SlimRoutedBinder& routed) {
+    if (!info.find_metadata("deepseek41.slim.pack")) return validate_target(info);
+    auto model = target_contract(info);
+    const auto& c = model.config;
+    auto expected = expected_target_tensors(c);
+    for (auto& t : expected)
+        if (t.role == TensorRole::moe_expert) t.dimensions = {256, 1, 1};  // One legal block, never a fallback bank.
+    model.manifest = manifest_of(info, expected, "deepseek41");
+    if (routed) {  // a pack outside the GGUF binds every routed bank: the rot-lut identities of the slim manifest do not apply
+        require(!overlay.on(), "slim target: a routed-expert pack and a rot-lut overlay are mutually exclusive");
+        model.slim_banks = routed(c);
+        require(!model.slim_banks.empty(), "slim target: the routed-expert pack returned no receipt");
+        return model;
+    }
+    require(overlay.on() && overlay.request().checkpoint.has_value(), "slim target requires a routed overlay");
+    namespace hy = weight::hybrid_rot_lut;
+    require(meta_text(info, "deepseek41.slim.pack") == hy::content_hex(overlay.content_identity()), "slim pack identity mismatch");
+    require(meta_text(info, "deepseek41.slim.checkpoint") == hy::content_hex(*overlay.request().checkpoint),
+            "slim checkpoint mismatch");
+    const auto plan = ds41::hybrid_rot_lut::plan_routed(overlay.sites(), c.num_hidden_layers, c.n_routed_experts,
+                                                       c.hidden_size, c.moe_intermediate_size);
+    for (const auto& t : expected)
+        if (t.role == TensorRole::moe_expert)
+            require(ds41::hybrid_rot_lut::routed_plan_skips_gguf_bank(plan, t.name), "unbound slim bank " + t.name);
+    return model;
+}
+
+TargetModel validate_routed_batch_target(const gguf::FileInfo& info, const SlimRoutedBinder& routed) {
+    return validate_batch_target(info, weight::hybrid_rot_lut::Overlay{}, routed);
 }
 
 DraftModel validate_draft(const gguf::FileInfo& info, const Config& c) {
@@ -775,7 +818,7 @@ VisionModel validate_vision(const gguf::FileInfo& info) {
     c.rms_norm_eps = meta_f64(info, a + ".attention.layer_norm_rms_epsilon");
 
     require(c.checkpoint_variant == "v4.1-flash", "vision checkpoint variant must be v4.1-flash");
-    require(c.source_revision == pinned_source_revision, "vision file comes from another source revision");
+    require(admitted_source_revision(c.source_revision), "vision file comes from another source revision");
     require(c.num_hidden_layers > 0 && c.num_hidden_layers <= 256, "vision block_count is out of range");
     require(c.num_attention_heads > 0 && c.hidden_size > 0 && c.hidden_size <= 16384 &&
                 c.hidden_size % c.num_attention_heads == 0,
@@ -796,7 +839,35 @@ VisionModel validate_vision(const gguf::FileInfo& info) {
     return m;
 }
 
+VisionConfig vision_config_1214() {
+    VisionConfig c;
+    c.num_hidden_layers = 32;
+    c.hidden_size = 1024;
+    c.num_attention_heads = 16;
+    c.intermediate_size = 2816;
+    c.patch_size = 14;
+    c.downsample_ratio = 3;
+    c.projection_size = 5120;
+    c.max_image_tokens = 1024;
+    c.min_pixels = 295936;
+    c.image_token_id = 129264;
+    c.language_layers = 40;
+    c.language_experts = 384;
+    c.rope_theta = 10000.0;
+    c.rms_norm_eps = 1e-6;
+    c.checkpoint_variant = "v4.1-flash";
+    c.source_revision = pinned_source_revision_1214;
+    return c;
+}
+
+VisionModel indexed_vision_1214(const gguf::FileInfo& info) {
+    auto c = vision_config_1214();
+    return {c, manifest_of(info, expected_vision_tensors(c), "deepseek4-vision")};
+}
+
 void require_vision_matches_target(const VisionConfig& v, const Config& t) {
+    require(admitted_source_revision(t.source_revision) && v.source_revision == t.source_revision,
+            "vision source revision differs from the language model or is unknown");
     require(v.image_token_id == t.image_token_id, "vision image token id differs from the language model");
     require(v.image_token_id < t.vocab_size, "vision image token id is outside the vocabulary");
     require(v.projection_size == t.hidden_size, "vision projection width differs from the language hidden size");
@@ -810,11 +881,37 @@ const PinnedFile& pinned_file(PinnedFileKind kind) noexcept {
     return pinned_files[0];
 }
 
+const PinnedFile* match_pinned_file(PinnedFileKind kind, std::uint64_t file_bytes,
+                                    const ModelContentIdentity& file_sha256) noexcept {
+    const std::string hex = model_content_identity_hex(file_sha256);
+    for (const auto& file : pinned_files)
+        if (file.kind == kind && file.bytes == file_bytes && hex == file.sha256_hex) return &file;
+    return nullptr;
+}
+
+bool is_pinned_filename(PinnedFileKind kind, std::string_view file_name) noexcept {
+    for (const auto& file : pinned_files)
+        if (file.kind == kind && file.file_name == file_name) return true;
+    return false;
+}
+
+bool admitted_source_revision(std::string_view revision) noexcept {
+    for (const auto admitted : admitted_source_revisions)
+        if (revision == admitted) return true;
+    return false;
+}
+
 void admit_file(PinnedFileKind kind, std::uint64_t file_bytes, const ModelContentIdentity& file_sha256) {
     const auto& pin = pinned_file(kind);
     require(file_bytes == pin.bytes, std::string(pin.file_name) + ": byte count differs from the admitted file");
     require(model_content_identity_hex(file_sha256) == pin.sha256_hex,
             std::string(pin.file_name) + ": SHA-256 differs from the admitted file");
+}
+
+void admit_vision_file(const VisionConfig& vision, std::uint64_t file_bytes, const ModelContentIdentity& file_sha256) {
+    require(admitted_source_revision(vision.source_revision), "vision file comes from another source revision");
+    if (vision.source_revision == pinned_source_revision)
+        admit_file(PinnedFileKind::vision_bf16, file_bytes, file_sha256);
 }
 
 }  // namespace strix::deepseek41

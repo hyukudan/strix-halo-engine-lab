@@ -58,7 +58,8 @@ correctly rounded.
   score = fmaf(fmax(d_h, 0), w_h, score) for h = 0..31 starting from 0.
 - Selection (every count; keys ordered as floats, ties by the smaller position):
   - candidate source: block score = max over its positions, the block holding the newest position pinned to +inf; the
-    best 2048 blocks (those above -inf) become the candidates (one byte per block);
+    best 2048 blocks (those above -inf) become the candidates (one membership flag per block: the HIP pool keeps one
+    bit per block in word-aligned rows, `strix/attn/candidate_bits.hpp`; the pipeline boundary carries one byte per block);
   - candidate users replace non-candidate scores by -inf;
   - top-k: all positions when count <= 512, else the 512 best; written in ascending position order.
   - The device finds the k-th key with a 4-pass radix histogram and compacts in position order with block scans

@@ -40,12 +40,14 @@ carries).
 At the same context and slots, a Qwen4 35B-A3B pack can fit whole on nodes in
 both the 128 GiB and 192 GiB capacity classes. On each host, set `RANK` to
 that host's rank and start its worker. Select a positive `--http-batch` cap
-for batched workers, or `--http-batch 0` for one serial request slot.
+for batched workers, or `--http-batch 0` for one serial request slot. Prepare the
+  [1207 sidecar and calibration IDs](../../models/qwen4-35b-a3b.md#start-http) on each host.
 
 ```sh
 strix-serve --model qwen4-35b-a3b --asset ./qwen4.gguf --profile exact \
     --rank "$RANK" --pair-mode=auto --bind 0.0.0.0 --port 8080 \
-    -- --transport usb4auto --context 8192 --http-batch 0
+    -- --transport usb4auto --context 8192 --http-batch 0 \
+    --prompt-ids calibration.ids --generate 64
 ```
 
 Give the two running workers to the [HTTP router](../../router.md) with `--replica` twice, or

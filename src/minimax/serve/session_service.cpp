@@ -366,7 +366,8 @@ class Service final : public sv::SessionService {
     std::unique_ptr<Observer> observer_;
     std::unique_ptr<MinimaxApi> api_;
 public:
-    Service(const ServePreparation& p, std::unique_ptr<ServiceAssets> assets)
+    Service(const ServePreparation& p, std::unique_ptr<ServiceAssets> assets,
+            std::optional<strix::model_description::ModelDescription> description = {})
         : settings_(p), assets_(std::move(assets)) {
         if (!assets_) throw std::invalid_argument("incomplete MiniMax service assets");
         try {
@@ -381,6 +382,7 @@ public:
             ao.default_max_tokens=p.max_tokens; ao.context_tokens=assets_->info.context_tokens;
             ao.session_enabled=assets_->session_enabled; ao.deployment=assets_->deployment;
             ao.engine_samples=assets_->supports_sampling();
+            ao.model_description=std::move(description);
             ao.deployment.capacity_provider=[this] {
                 const auto q=assets_->queue.snapshot();
                 return sv::ServeCapacity{assets_->info.slots,q.running,std::nullopt,q.queued};
@@ -444,9 +446,19 @@ void install_session_service(sv::ServiceFactories& factories) { install_session_
 void install_session_service(sv::ServiceFactories& factories, SessionAssetLoader loader) {
     if(!loader)loader=load_native_service;
     sv::ServiceFactory f;
+    f.serves_tensor_pair = true;
+    f.sampling_default = SampledAcceptance::coupled;
     f.validate=[](const sv::ServiceSelection& s) {
         description::validate(s.description);
-        s.preparation=std::make_shared<ServePreparation>(prepare_serve(s.arguments));
+        // Keep the shell's validated options. Both native routes decide each
+        // sampled token by its plain draw, without a rejection sampler.
+        if (s.sampler_options.acceptance != SampledAcceptance::coupled)
+            throw std::invalid_argument("MiniMax serving requires STRIX_MTP_SAMPLED_ACCEPT=coupled");
+        if (s.sampler_options.force_reject_row != TokenSamplerOptions::forced_rejection_off)
+            throw std::invalid_argument("MiniMax serving does not support STRIX_MTP_SAMPLED_FORCE_REJECT");
+        auto p = std::make_shared<ServePreparation>(prepare_serve(s.arguments));
+        p->sampler_options = s.sampler_options;
+        s.preparation = std::move(p);
     };
     f.early_exit=[](const sv::ServiceSelection& s,std::ostream& out)->std::optional<int> {
         const auto& p=prepared(s);
@@ -466,9 +478,7 @@ void install_session_service(sv::ServiceFactories& factories, SessionAssetLoader
     f.create=[loader](const sv::ServiceSelection& s) {
         const auto& p=prepared(s);
         strix::session::kv_precision::emit_receipt(p.kv);
-        auto assets=loader(p);
-        if (assets) assets->shared.sampler_options=s.sampler_options;
-        return std::make_unique<Service>(p,std::move(assets));
+        return std::make_unique<Service>(p,loader(p),s.description);
     };
     factories.install("minimax",std::move(f));
 }

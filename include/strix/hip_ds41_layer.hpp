@@ -41,7 +41,7 @@ void enqueue_hc_collapse(const float* hc_stream, const HcMix* mixes, std::uint32
 // out[r][k][i] = post[k] * sub[r][i] + sum_j comb[j][k] * residual[r][j][i] (out may not alias residual).
 // sub_low and sub_high (both or neither): sub[r][i] is (sub + sub_low) + sub_high, as HcSiteView::sub_low.
 void enqueue_hc_expand(const float* sub, const float* residual, const HcMix* mixes, std::uint32_t rows, std::uint32_t hidden,
-                       float* out, void* stream, const float* sub_low = nullptr, const float* sub_high = nullptr);
+                       float* out, void* stream, const float* sub_low = nullptr, const float* sub_high = nullptr, bool bf16_store = false);
 
 // One launch per hyper-connection site boundary (the decode chain between two sublayers), bitwise the
 // composition of the separate calls:
@@ -118,14 +118,21 @@ struct HcCollapseRoute {
 inline constexpr std::uint32_t hc_site_one_launch_rows = 4;  // previous kernel, measured: one launch wins at 1-4 rows, loses at 8
 inline constexpr std::uint32_t hc_site_fast_one_launch_rows = 8;  // fast kernel
 [[nodiscard]] std::size_t hc_site_counter_count(std::uint32_t rows);
-void enqueue_hc_site(const HcSiteView& view, void* stream);
+void enqueue_hc_site(const HcSiteView& view, void* stream, bool bf16_store = false);
+// Internal BF16 handoff only. The producer must supply collapse_out. The matching
+// consumer uses the same base and row range, and returns to a widened FP32 stream.
+enum class HcPacked { none, input, output };
+void enqueue_hc_site(const HcSiteView& view, void* stream, bool bf16_store, HcPacked packed);
+void enqueue_hc_expand_packed_input(const float* sub, const float* residual, const HcMix* mixes, std::uint32_t rows,
+                                    std::uint32_t hidden, float* out, void* stream, const float* sub_low, const float* sub_high);
 // Fused RMSNorm (one wave per dot_chunk of the row, n a multiple of 32, n <= 32 * dot_chunk):
 //  input  x[r * x_stride + i], or the collapse of hc_stream (rows x (hc * n)) with mixes[r].pre
 //         (identity pre when mixes is null);
 //  then   y = weight * (x * r) as rms_norm (chunked declaration);
 //  then   optionally RoPE on the tail [rope_offset, rope_offset + 2 * pairs) of y (as apply_rope);
 //  output y to out[r * out_stride + i] (optional) and its A8 activation (optional: codes/deltas/sums
-//         at r * a8_stride, quantize_a8 bitwise).
+//         at r * a8_stride, quantize_a8 bitwise). Null sums skips the integer
+//         reduction for consumers that only need codes and deltas.
 struct NormView {
     const float* x = nullptr;
     std::uint32_t x_stride = 0;
@@ -310,6 +317,8 @@ bool enqueue_q8_0_a8_fast_dense_groups(const Q8A8DensePrefillView& view, unsigne
 // with q8_0_a8_fast_core_supported first, so an expert is either wholly FAST or wholly exact.
 bool q8_0_a8_fast_core_supported(const Q8A8DensePrefillView& view);
 bool enqueue_q8_0_a8_fast_core(const Q8A8DensePrefillView& view, void* stream);
+// One chain per output. With up, the only output is the A8 of clamped SwiGLU.
+bool enqueue_fast_a8(const Q8A8DensePrefillView& view, unsigned groups, const std::uint8_t* up, float limit, void* stream);
 // FAST flash layers (ds41-attn-bf16flash-v1), q_b only: when the FAST dense form takes `view` (the same rule as above),
 // writes the BF16 image of q after RoPE (rope[r] for output row r; view.out_stride elements per row) into `image`
 // instead of view.out and returns true; the flash core reads it through query_op with the bits of the FP32 path.
@@ -329,7 +338,7 @@ struct F16RowsView {
     // bit. Lanes kernel only (hip_ds41_f16_rows.hpp).
     const std::uint8_t* weight_f8 = nullptr;
 };
-void enqueue_f16_rows(const F16RowsView& view, void* stream);
+void enqueue_f16_rows(const F16RowsView& view, void* stream, unsigned* projection_flags = nullptr);
 // The F16 (or F8) rows of a decode step. Up to site_part_rows rows: enqueue_f16_rows itself. More: the rows in parts
 // of at most site_part_rows, each part the launch enqueue_f16_rows makes for a view of only those rows, so a wide step
 // keeps the decode kernels of a narrower step for every row. (enqueue_f16_rows alone would hand a plain F16 view above
@@ -337,7 +346,8 @@ void enqueue_f16_rows(const F16RowsView& view, void* stream);
 void enqueue_f16_step_rows(const F16RowsView& view, void* stream);
 // The same for two views over the same rows: each part through enqueue_f16_rows_pair.
 void enqueue_f16_step_rows_pair(const F16RowsView& a, const F16RowsView& b, void* stream);
-// Engram prefill projection (F16 6144 -> 25600, first 0, 32..8192 rows (default admission below), 16-byte aligned x / weights, valid strides): a 48 x 64
+// Engram prefill projection (F16 6144 -> 25600 or a 6400-column tile with full output stride,
+// first 0, 32..8192 rows, 16-byte aligned x / weights, valid strides): a 48 x 64
 // LDS tile that prefetches the next slab into registers (the bits of enqueue_f16_rows for finite F16 weights; a NaN weight
 // gives NaN in both, possibly with another payload). Default on; STRIX_DS41_ENGRAM_F16_PF=0
 // (read on every call) restores enqueue_f16_rows, which also serves every other view.
@@ -366,7 +376,9 @@ void enqueue_argmax(const float* logits, std::uint32_t rows, std::uint32_t count
 // out[r] = combine_argmax(a[r], b[r]).
 void enqueue_combine_argmax(const ArgmaxCandidate* a, const ArgmaxCandidate* b, std::uint32_t rows, ArgmaxCandidate* out,
                             void* stream);
-// Engram: raw rows (row_count x 264 B) to bfloat16-rounded FP32 values (row_count x 256).
+// Engram: raw rows (row_count x 264 B) to bfloat16-rounded FP32 values (row_count x 256). One launch (the shared row
+// preparation's decode_bf16 form); STRIX_DS41_ENGRAM_ROWS_FUSED=0 (a cached lever) restores the decode launch followed
+// by the rounding launch over out, the same bits.
 void enqueue_engram_rows_bf16(const std::uint8_t* rows, std::uint32_t row_count, float* out, void* stream);
 // Gated injection: stream rows x (hc * hidden) updated in place from kv rows x (hidden * (hc + 1)).
 // gate_off (device, rows bytes, may be null): nonzero = an image position: gate 0 on every copy (upstream's token_mask).

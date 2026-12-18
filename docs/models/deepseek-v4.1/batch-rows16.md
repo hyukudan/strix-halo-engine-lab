@@ -1,5 +1,16 @@
 # Sixteen-row BatchForward steps
 
+For a routed rot-lut overlay, `STRIX_DS41_ROT_LUT_REUSE_ROUTES=1` lets the
+untiled batch walk borrow the router's expert groups and slot map on the same
+stream. The input IDs, dimensions, expert range and bank base must match.
+BM64 batch walks borrow the matching row and slot arrays. One wave builds
+balanced descriptors of up to 64 rows and indexes groups of up to 16 rows
+for the M16 grid. Gate/up and down share those descriptors and indices.
+Mismatched inputs, 32-row tiles and device prefill keep their own plans.
+Set the switch on both ranks before loading. Unset or `0`
+keeps the original launches. This candidate awaits native identity and timing
+checks against that path with the same pack and profile.
+
 One `BatchForward::step()` can hold up to sixteen real rows over every request: the
 model data `[drafter.policy] forward_rows = 16` in `models/deepseek-v4.1-flash.toml`
 (generated into `strix/model_data/deepseek_v4_1_flash.hpp`). The default step width is
@@ -80,11 +91,13 @@ mixes row classes inside a site (17 = 16 + 1, 24 = 16 + 8, 40 = 16 + 16 + 8).
 A limit above sixteen is admitted at load, before any allocation. The constructor
 refuses it, with the reason, when:
 
-- **Sampling is reserved** (`BatchForwardOptions::sampling`, which ordinary HTTP
-  serving sets). A wide step carries greedy rows only: sampled rows travel in the
-  control frame's 32-bit row mask and one sixteen-row exchange, and the step planners
-  do not place them. Wide steps therefore serve greedy routes (the batch tool, a
-  deployment loaded without sampling); a sampled deployment keeps a limit of sixteen.
+- **Sampling is reserved above 32 rows.** HTTP serving reserves the sampled head.
+  The control frame has a 32-bit mask and each rank allocates packed logits for
+  its configured step capacity. Explicit limits of 24 and 32 admit sampled rows.
+  One request still contributes at most eight rows. With eight live lanes,
+  a draft ceiling of eight lanes and sufficient depth, the scheduler can fit
+  two or three proposals per lane respectively. Actual depth depends on the
+  controller. Wider limits require loading without sampling.
 - **The compact split route builder is off** (`STRIX_DS41_ROUTES_FAST=0` or
   `STRIX_MOE_BATCH_DECODE=0`) or does not take the rank's expert interval.
 - **The rank's residency exceeds its budget.** No memory size is compiled in. The

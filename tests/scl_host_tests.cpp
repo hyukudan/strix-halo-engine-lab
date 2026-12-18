@@ -35,10 +35,16 @@ int main() {
     check(!scl::parse("off", model).on, "off");
     check(!scl::parse("", model).on, "empty is off");
     check(scl::parse("on", model).on, "on");
-    const auto p = scl::parse("on:tau=2,tau_branch=0.5,alpha=0.3,tap=32,b=3,d=5,beta=0.25", model);
+    const auto p = scl::parse("on:tau=2,tau_branch=0.5,alpha=0.3,tap=32,b=3,d=5,beta=0", model);
     check(p.on && p.tau == 2.0f && p.tau_branch == 0.5f && p.alpha == 0.3f && p.tap_layer == 32 && p.branches == 3 &&
-              p.depth == 5 && p.loopcd_beta == 0.25f && p.lookahead_rows() == 15,
+              p.depth == 5 && p.loopcd_beta == 0.0f && p.lookahead_rows() == 15,
           "parse keys");
+    for (const auto text : {"on:beta=0.25", "on:beta=-1", "on:beta=nan", "on:beta=1e-50", "on:beta=1e-500"})
+        check(throws([&] { (void)scl::resolve(text, model); }), "unbound LoopCD refused");
+    auto unsupported = p;
+    unsupported.loopcd_beta = 0.25f;
+    check(throws([&] { scl::validate(unsupported); }), "nonzero model beta refused");
+    check(throws([&] { (void)scl::resolve("on", unsupported); }), "inherited beta refused");
     check(throws([&] { (void)scl::parse("on:b=1", model); }), "b < 2 refused");
     check(throws([&] { (void)scl::parse("on:d=9", model); }), "d > 8 refused");
     check(throws([&] { (void)scl::parse("on:tau=0.1,tau_branch=0.5", model); }), "tau_branch > tau refused");
@@ -88,6 +94,12 @@ int main() {
     const std::vector<double> root{-0.6, -0.8};
     check(scl::choose_branch(root, std::vector<double>{-3.0, -3.0, -0.1, -0.1}, la).branch == 1, "continuation wins");
     check(scl::choose_branch(root, std::vector<double>{ninf, ninf, ninf, ninf}, la).branch == 0, "roots only");
+    check(scl::choose_branch(root, std::vector<double>{ninf, ninf, -3.0, -3.0}, la).branch == 1,
+          "unverified EOS cannot beat a verified continuation");
+    check(scl::choose_branch(root, std::vector<double>{-3.0, -3.0, ninf, ninf}, la).branch == 0,
+          "empty draft cannot win by truncation");
+    const auto common = scl::choose_branch(root, std::vector<double>{-0.4, -9.0, -0.3, ninf}, la);
+    check(common.branch == 0 && common.score == -0.5, "unequal prefixes compare the same verified rows");
     check(throws([&] { (void)scl::plan_lookahead(scratch, cand, std::vector<std::int32_t>{1}, la); }), "plan shape");
 
     // LoopCD.

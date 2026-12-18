@@ -62,6 +62,7 @@ public:
         check_lane(lane);
         if (traits.size() > 1U || (!traits.empty() && traits.front() > 2U))
             throw std::logic_error("ernie tp serve: invalid score policy");
+        if (slot_) throw std::logic_error("ernie tp serve: rebinding an open slot");
         scored_ = traits.empty() || traits.front() != 0U;
         if (scored_ && !scores_) throw std::invalid_argument("ernie tp serve: score rows need the whole head on rank 0");
     }
@@ -97,6 +98,7 @@ public:
     }
     void read_slot_logits(std::uint32_t row, std::span<float> out) const { open().read_slot_logits(row, out); }
     void read_slot_window_logits(std::uint32_t lane, std::uint32_t row, std::span<float> out) const {
+        check_lane(lane);
         open().read_slot_window_logits(lane, row, out);
     }
     void release_slot(std::uint32_t lane) {
@@ -129,7 +131,7 @@ private:
         return *slot_;
     }
     const Slot& open() const {
-        if (!slot_) throw std::logic_error("ernie tp serve: scores before the prompt");
+        if (failed_ || !scored_ || !slot_) throw std::logic_error("ernie tp serve: no current scores");
         return *slot_;
     }
     void close() {  // the end message of the open request: rank 1 checks the position and waits for the next prompt

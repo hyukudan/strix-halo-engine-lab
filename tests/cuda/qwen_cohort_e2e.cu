@@ -1,5 +1,5 @@
 // Multi-session (cohort) decode gate and bench of the CUDA Qwen engine (one model load).
-//   qwen_cohort_e2e <tables dir> <rope table> <max positions> <tokens file[,file2,...]> <prompt N> <generate G> [gate|bench]
+//   qwen_cohort_e2e <tables dir> <rope table> <max positions> <tokens file[,file2,...]> <prompt N> <generate G> [gate|wide|bench]
 //
 // gate (default): session i decodes a different prompt at a different position: the tokens file i % files, its first
 // N - 5 * (i / files) tokens. Reference = each prompt ALONE through the single-session API (session 0): serial greedy
@@ -23,6 +23,7 @@
 // Env: STRIX_QWEN_GGUF, STRIX_QWEN_MTP, STRIX_QWEN_DRAFT_VOCAB, STRIX_QWEN_MIN_P (0.7), STRIX_COHORT_DEPTH (7),
 // STRIX_COHORT_POLICY (fair|max).
 #include "strix/cuda/qwen_cohort.hpp"
+#include "strix/cuda/qwen_exp_shape.hpp"
 #include "strix/cuda/qwen_prefill.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/levers.hpp"
@@ -89,7 +90,7 @@ static Digest chain_step(const Digest& prev, std::uint64_t position, const Diges
     return strix::sha256_bytes(in);
 }
 
-constexpr std::size_t kVocab = 248320;
+constexpr std::size_t kVocab = strix::cuda::qwen_exp::kShape.vocab;
 
 struct Prompt {
     std::vector<std::uint32_t> tokens;  // prompt (n tokens); the decode starts at position n - 1
@@ -110,9 +111,9 @@ static void prefill(qp::Prefill& p, qp::SessionId s, const Prompt& pr, bool chun
     while (at < pr.n - 1) at = p.prefill_chunk(s, pr.tokens, pr.n - 1, at, 256);
 }
 
-int main(int argc, char** argv) {
+int main(int argc, char** argv) try {
     if (argc < 7) {
-        std::fprintf(stderr, "usage: qwen_cohort_e2e tables rope max_positions tokens[,tokens2..] N G [gate|bench]\n");
+        std::fprintf(stderr, "usage: qwen_cohort_e2e tables rope max_positions tokens[,tokens2..] N G [gate|wide|bench]\n");
         return 1;
     }
     const std::string mode = argc > 7 ? argv[7] : "gate";
@@ -448,7 +449,7 @@ int main(int argc, char** argv) {
             ++step_no;
             if (failed) break;
         }
-        if (budget > 8U && widest <= 8U) { std::printf("  %s: NO-WIDE-WINDOW (widest %u rows)\n", arm.c_str(), widest); ++bad; }
+        if (budget > 8U && widest <= (budget > 16U ? 16U : 8U)) { std::printf("  %s: NO-WIDE-WINDOW (widest %u rows)\n", arm.c_str(), widest); ++bad; }
         report(arm, diff, failed, g0, graphs, need_replay, need_evict, std::to_string(windows) + " windows, " + std::to_string(computed) +
                " rows computed, widest " + std::to_string(widest), need_static);
     };
@@ -581,6 +582,19 @@ int main(int argc, char** argv) {
         for (std::uint32_t i = 0; i < S; ++i) ms.push_back({sid[i], i, i % 2 == chunk_parity ? 256U : 0U});
         return ms;
     };
+    if (mode == "wide") {
+        const auto budget = std::min(p.window_capacity(), qc::window_rows_default());
+        if (budget <= 16U || max_sessions < 9U || g < 4U) {
+            std::fprintf(stderr, "wide needs >16 workspace rows, >=9 sessions and >=4 generated tokens\n");
+            return 1;
+        }
+        for (const int graphs : graph_arms) {
+            mixed("wide mixed+rollback", members(max_sessions, 0), graphs != 0, false, false, false, budget);
+            if (mtp) mtp_arm("wide mtp", members(max_sessions, 1), graphs != 0, -1, budget);
+        }
+        std::printf("WIDE COHORT GATE %s\n", bad ? "FAIL" : "PASS");
+        return bad ? 1 : 0;
+    }
     for (const int graphs : graph_arms) {
         for (const auto S : s_list) {
             const auto tag = "S=" + std::to_string(S);
@@ -864,4 +878,7 @@ int main(int argc, char** argv) {
     std::printf("moe_rows %s\n", p.moe_rows_receipt_json().c_str());
     std::printf("%s\n", bad == 0 ? "COHORT GATE PASS" : "COHORT GATE FAIL");
     return bad == 0 ? 0 : 3;
+} catch (const std::exception& e) {
+    std::fprintf(stderr, "qwen_cohort_e2e: %s\n", e.what());
+    return 2;
 }

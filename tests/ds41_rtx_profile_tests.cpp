@@ -70,7 +70,7 @@ int main() {
         const auto r = run({"--profile", name});
         CHECK(r.entries.size() == today.size() + 1);
         for (const auto& l : today) CHECK(status(r, l.c_str()) == "profile" && value(r, l.c_str()) == "on");
-        // the layer-major prompt path: wanted in every profile, not in this build -> pending, the builtin runs
+        // the layer-major prompt path: pending until full-target parity
         CHECK(r.pending() == std::vector<std::string>{"prompt_layer_major"} && r.qualification() == "qualified");
         CHECK(value(r, "prompt_layer_major") == "off" && r.find("prompt_layer_major")->wanted == "on");
     }
@@ -83,7 +83,7 @@ int main() {
     CHECK(value(fast, "prompt_layer_major") == "off" && fast.find("prompt_layer_major")->wanted == "on");
     CHECK(fast.qualification() == "qualified");
     CHECK(fast.json().find("\"pending\":[\"prompt_layer_major\"],\"unqualified\":[]") != std::string::npos);
-    // --allow-pending: the layer-major path is not in this build, so it stays pending and nothing is stamped
+    // --allow-pending alone leaves the experimental sweep off.
     const auto fast_allow = run({"--profile", "fast", "--allow-pending"});
     CHECK(fast_allow.allow_pending && status(fast_allow, "prompt_layer_major") == "pending" && fast_allow.qualification() == "qualified");
     CHECK(fast_allow.json().find("\"allow_pending\":true") != std::string::npos);
@@ -142,7 +142,13 @@ int main() {
     CHECK(status(run({"--baseline"}), "lean_state") == "baseline-cli");
     CHECK(status(run({}, {{"STRIX_DS41_RTX_BASELINE", "1"}, {"STRIX_DS41_WB_STREAM", "1"}}), "wb_stream") == "baseline-env");
     CHECK(status(run({"--wb-stream"}, {{"STRIX_DS41_RTX_BASELINE", "1"}}), "wb_stream") == "explicit-cli");
-    CHECK(status(run({"--profile", "fast", "--baseline"}), "prompt_layer_major") == "pending");  // not a baseline lever
+    CHECK(status(run({"--profile", "fast", "--baseline"}), "prompt_layer_major") == "baseline-cli");
+    const auto sweep = run({}, {{"STRIX_DS41_REPLICA_WIDE_PREFILL", "1"}});
+    CHECK(sweep.on("prompt_layer_major") && status(sweep, "prompt_layer_major") == "explicit-env");
+    CHECK(sweep.qualification() == "unqualified: prompt_layer_major");
+    CHECK(!run({}, {{"STRIX_DS41_REPLICA_WIDE_PREFILL", "0"}}).on("prompt_layer_major"));
+    CHECK(!run({"--baseline"}, {{"STRIX_DS41_REPLICA_WIDE_PREFILL", "1"}}).on("prompt_layer_major"));
+    CHECK(!run({}, {{"STRIX_DS41_RTX_BASELINE", "1"}, {"STRIX_DS41_REPLICA_WIDE_PREFILL", "1"}}).on("prompt_layer_major"));
     // valued options: the argument is the value and never read as an option
     CHECK(value(run({"--evict", "lru"}), "evict_auto") == "lru");
     CHECK(value(run({"--controller-prior", "none"}), "controller") == "none");
@@ -229,6 +235,10 @@ int main() {
     CHECK(j.find("\"wb_stream\":{\"value\":\"on\",\"status\":\"profile\",\"effective\":\"on\",\"switch\":\"--wb-stream --no-wb-stream STRIX_DS41_WB_STREAM\"") !=
           std::string::npos);
     CHECK(j.rfind("{\"profile\":\"default\",\"app\":\"replica\",\"qualification\":\"qualified\",\"allow_pending\":false,\"levers\":{", 0) == 0);
+    // The profile digest includes the exact escaping of effective values.
+    const auto escaped = none.json([](std::string_view) { return std::string("\n\r\t\"\\\x01"); });
+    constexpr std::string_view expected_escape = R"json("effective":"\u000a\u000d\u0009\"\\\u0001")json";
+    CHECK(escaped.find(expected_escape) != std::string::npos);
 
     // Every row, every native option, both apps: baseline is ordered with CLI;
     // own environment booleans and empty values retain the replica's policy.
@@ -247,8 +257,11 @@ int main() {
                 for (const char* v : {"0", "1", "false", ""}) {
                     const auto env = std::map<std::string, std::string>{{std::string(row.env), v}};
                     const auto resolved = get({}, env);
-                    CHECK(resolved.find(key)->value == (std::string_view(v) == "0" ? "off" : "on"));
-                    CHECK(resolved.find(key)->status == (*v ? pf::Status::explicit_env : pf::Status::profile));
+                    const bool experimental = key == "prompt_layer_major";
+                    const bool on = experimental ? std::string_view(v) == "1" : std::string_view(v) != "0";
+                    CHECK(resolved.find(key)->value == (on ? "on" : "off"));
+                    const auto implicit = experimental ? pf::Status::pending : pf::Status::profile;
+                    CHECK(resolved.find(key)->status == (*v ? pf::Status::explicit_env : implicit));
                     auto base_env = env; base_env["STRIX_DS41_RTX_BASELINE"] = "1";
                     if (row.baseline) CHECK(get({}, base_env).find(key)->status == pf::Status::baseline_env);
                 }
@@ -296,7 +309,7 @@ int main() {
         CHECK(r.find("same_builtin")->wanted == (ready ? "" : "off"));
     }
 
-    // Identity pins, captured from the resolver before it was shared with the service: no word, `--profile exact`,
+    // Identity pins including the replica prompt switch and pending source: no word, `--profile exact`,
     // `--profile default` and STRIX_DS41_PROFILE=exact all give today's receipt JSON byte for byte, for both apps.
     {
         const std::string service_json =
@@ -305,12 +318,12 @@ int main() {
             Case{{}, {}}, Case{{"--profile", "exact"}, {}}, Case{{"--profile", "default"}, {}}, Case{{}, {{"STRIX_DS41_PROFILE", "exact"}}}};
         for (const auto& [args, env] : words) {
             const auto rep = pf::resolve(pf::App::replica, in(args, env));
-            CHECK(rep.json().size() == 3501U && strix::host_fnv::text(rep.json()) == 0x31f78efb211de9a0ULL);
+            CHECK(rep.json().size() == 3490U && strix::host_fnv::text(rep.json()) == 0x889cc45a9b2ea687ULL);
             CHECK(pf::resolve(pf::App::prefill_service, in(args, env)).json() == service_json);
             CHECK(rep.qualification() == "qualified" && rep.pending().empty() == false);  // prompt_layer_major pending, as today
         }
         // fast: the replica's receipt is today's; the service lists its fast rows as pending and applies nothing new
-        CHECK(strix::host_fnv::text(run({"--profile", "fast"}).json()) == 0xfc25babb029d49fdULL);
+        CHECK(strix::host_fnv::text(run({"--profile", "fast"}).json()) == 0x4dda1d30593a3d14ULL);
         const auto sf = run({"--profile", "fast"}, {}, pf::App::prefill_service);
         CHECK(sf.on("host_promote") && !sf.on("batch_long") && !sf.on("fp16_dense_prefill"));
         CHECK(status(sf, "batch_long") == "pending" && status(sf, "fp16_dense_prefill") == "pending");

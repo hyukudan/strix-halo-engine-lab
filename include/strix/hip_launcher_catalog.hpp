@@ -114,6 +114,7 @@ struct HipLauncherCatalogConfig {
     bool qsa_decode_pool = false;
     bool qsa_decode_pool_bf16 = false;
     std::shared_ptr<const weight::TensorLaunchPlans> qsa_output_weight_plans{};
+    moe::Expansion moe_expansion{};
 };
 
 void register_complete_hip_kernel_catalog(
@@ -168,6 +169,7 @@ public:
 
 private:
     bool device_graph_inputs_ = false;
+    moe::Expansion moe_expansion_{};
     bool deferred_moe_status_ = false;
     bool splitk_deferred_norm_ = false;
     hc_tile::Geometry hc_geometry_;  // HC tile geometry of the bound model (deferred-norm admission)

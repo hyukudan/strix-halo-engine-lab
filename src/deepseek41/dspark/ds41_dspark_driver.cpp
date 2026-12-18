@@ -6,6 +6,7 @@
 #include "strix/levers.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -29,7 +30,24 @@ void HostDrafter::append(std::span<const float> main_hidden, std::uint32_t rows)
         dspark::append(weights_, state_, main_rows(weights_, part, n), n);
     }
 }
-Draft HostDrafter::draft(std::uint32_t token) { return dspark::draft(weights_, state_, token, false, vocabulary_); }
+Draft HostDrafter::draft(std::uint32_t token) {
+    if (!capture_tail_) return dspark::draft(weights_, state_, token, false, vocabulary_);
+    return draft_block(weights_, state_, token, state_.rings[0].next, nullptr, &tail_, false, vocabulary_);
+}
+bool HostDrafter::enable_chain(ChainContext context) {
+    capture_tail_ = context == ChainContext::tail;
+    tail_.valid = false;
+    return true;
+}
+Draft HostDrafter::draft_next_block(std::uint32_t token, ChainContext context) {
+    const auto next = state_.rings[0].next;
+    if (context == ChainContext::tail) {
+        if (!capture_tail_ || !tail_.valid || tail_.first != next)
+            throw std::logic_error("ds41 dspark chain: the tail context needs block 1 drafted at the ring's next (enable_chain(tail))");
+        return draft_block(weights_, state_, token, next + block_size, &tail_, nullptr, false, vocabulary_);
+    }
+    return draft_block(weights_, state_, token, next + block_size, nullptr, nullptr, false, vocabulary_);
+}
 void HostDrafter::add_context(std::span<const std::uint32_t> ids) {
     if (vocabulary_.core < vocab) (void)dspark::add_context(vocabulary_, ids);
 }
@@ -58,7 +76,25 @@ void SurvivalController::observe(const Draft& d, std::uint32_t verified, std::ui
     }
 }
 
+spec::ExpertWindow expert_window(std::string_view mode) {
+    if (!mode.starts_with("expert:")) return {};
+    mode.remove_prefix(7);
+    unsigned gbps = 0;
+    const auto end = mode.data() + mode.size();
+    const auto parsed = std::from_chars(mode.data(), end, gbps);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || !gbps)
+        throw std::invalid_argument("expert:GBps requires a positive integer bandwidth per rank");
+    // Three projections, S2 nominal mean bits/weight, equal pair partition.
+    return {384U, 6U, 3.0 * 5120 * 2304 * 40 * (3.02 / 8.0) / 2.0, gbps * 1e9};
+}
+
 double WindowController::verify_cost(std::uint32_t rows) const {
+    const double fitted = fitted_verify_cost(rows);
+    if (rows <= 1U || !expert_.bytes_per_second) return fitted;
+    return std::max(fitted, fitted_verify_cost(1U) + expert_.seconds(1U, rows, 0.0));
+}
+
+double WindowController::fitted_verify_cost(std::uint32_t rows) const {
     std::array<double, max_rows + 1U> v{};
     for (std::uint32_t r = 0; r <= max_rows; ++r) v[r] = static_cast<double>(costs_.verify[r]);
     const auto x = static_cast<double>(rows);
@@ -198,12 +234,13 @@ double BatchWindowController::step_cost(std::span<const std::uint32_t> rows, std
     const double plain = plain_cost(n);
     // defaults until measured: a window row ~13 % of a one-request step, a draft ~20 %, append + commit 1.5 ms
     const double row = costs_.row > 0.0F ? costs_.row : 0.13 * plain_cost(1U);
-    if (drafting == 0U) return plain + row * (total - n);
+    const double verify = plain + expert_.seconds(n, total, row * (total - n));
+    if (drafting == 0U) return verify;
     const double draft = costs_.draft > 0.0F ? costs_.draft : 0.2 * plain_cost(1U);
     const double extra = costs_.draft > 0.0F ? costs_.extra : 0.0015;  // measured drafts: `extra` as given (0 = inside the walls)
     const std::uint32_t drafters = std::max(costs_.drafters, 1U);
-    if (drafting == 1U && costs_.coop > 0.0F) return plain + row * (total - n) + costs_.coop + extra * n;
-    return plain + row * (total - n) + draft * ((drafting + drafters - 1U) / drafters) + (drafters > 1U ? costs_.round : 0.0F) + extra * n;
+    if (drafting == 1U && costs_.coop > 0.0F) return verify + costs_.coop + extra * n;
+    return verify + draft * ((drafting + drafters - 1U) / drafters) + (drafters > 1U ? costs_.round : 0.0F) + extra * n;
 }
 
 double BatchWindowController::probability(std::uint32_t depth, float confidence) const {
@@ -462,8 +499,9 @@ WindowPolicy window_policy_from_env() {
     const char* v = ::strix::levers::raw("STRIX_DS41_DSPARK_WINDOW");
     if (!v || !*v) return p;
     const std::string s(v);
-    if (s == "controller") {
+    if (s == "controller" || s.starts_with("expert:")) {
         p.controller = std::make_shared<WindowController>();
+        p.controller->set_expert_window(expert_window(s));
     } else if (s.rfind("fixed:", 0) == 0) {
         p.drafts = static_cast<std::uint32_t>(std::stoul(s.substr(6)));
         if (p.drafts > block_size) throw std::invalid_argument("STRIX_DS41_DSPARK_WINDOW=fixed:N needs N <= 5");
@@ -481,8 +519,58 @@ WindowPolicy window_policy_from_env() {
         }
         if (survival) p.survival = std::make_shared<SurvivalController>(p.cost);
     } else {
-        throw std::invalid_argument("STRIX_DS41_DSPARK_WINDOW must be fixed:N, auto[:c0,..,c5], survival[:c0,..,c5] or controller");
+        throw std::invalid_argument("STRIX_DS41_DSPARK_WINDOW must be fixed:N, auto[:c0,..,c5], survival[:c0,..,c5], controller or expert:GBps");
     }
+    return p;
+}
+
+spec::chain::VerifyCurve default_chain_curve() {
+    spec::chain::VerifyCurve c;
+    c.verify.assign(chain_drafts + 2U, 0.0);
+    for (std::uint32_t R = 1; R <= chain_drafts + 1U; ++R)
+        c.verify[R] = R <= block_size + 1U ? 36.7 + 3.2 * (R - 1U) : 52.7 + 1.5 * (R - block_size - 1U);
+    c.draft = 10.4;
+    return c;
+}
+
+std::array<float, chain_drafts + 1U> chain_costs(const spec::chain::VerifyCurve& curve) {
+    const auto c = curve.window_costs(chain_drafts, block_size);
+    std::array<float, chain_drafts + 1U> out{};
+    for (std::uint32_t k = 0; k <= chain_drafts; ++k) out[k] = static_cast<float>(c[k]);
+    return out;
+}
+
+ChainPolicy chain_policy_from_env() {
+    ChainPolicy p;
+    p.policy.mode = spec::chain::parse_mode(::strix::levers::raw("STRIX_DS41_DSPARK_CHAIN2"), "STRIX_DS41_DSPARK_CHAIN2");
+    p.policy.min_survival = spec::chain::parse_probability(::strix::levers::raw("STRIX_DS41_DSPARK_CHAIN2_MIN_SURV"),
+                                                           "STRIX_DS41_DSPARK_CHAIN2_MIN_SURV", p.policy.min_survival);
+    if (const char* v = ::strix::levers::raw("STRIX_DS41_DSPARK_CHAIN2_CTX"); v && *v) {
+        const std::string s(v);
+        if (s == "ring") p.context = ChainContext::ring;
+        else if (s == "tail") p.context = ChainContext::tail;
+        else throw std::invalid_argument("STRIX_DS41_DSPARK_CHAIN2_CTX must be ring or tail");
+    }
+    auto curve = default_chain_curve();
+    if (const char* v = ::strix::levers::raw("STRIX_DS41_DSPARK_CHAIN2_COSTS"); v && *v) {
+        std::stringstream ss(v);
+        std::string item;
+        std::vector<double> values;
+        while (std::getline(ss, item, ',')) values.push_back(std::stod(item));
+        if (values.size() != chain_drafts + 1U && values.size() != chain_drafts + 2U)
+            throw std::invalid_argument("STRIX_DS41_DSPARK_CHAIN2_COSTS=v1,..,v11[,draft] (ms)");
+        // 0 = not measured (interpolated / extrapolated by the curve; e.g. R9..R11 on an 8-row route), R1 measured
+        for (std::uint32_t R = 1; R <= chain_drafts + 1U; ++R) {
+            if (!(values[R - 1U] >= 0.0) || (R == 1U && !(values[0] > 0.0)))
+                throw std::invalid_argument("STRIX_DS41_DSPARK_CHAIN2_COSTS: costs >= 0 (0 = not measured), v1 > 0");
+            curve.verify[R] = values[R - 1U];
+        }
+        if (values.size() == chain_drafts + 2U) {
+            if (!(values.back() > 0.0)) throw std::invalid_argument("STRIX_DS41_DSPARK_CHAIN2_COSTS: draft > 0");
+            curve.draft = values.back();
+        }
+    }
+    p.cost = chain_costs(curve);
     return p;
 }
 
@@ -499,7 +587,8 @@ std::vector<std::uint32_t> generate_greedy(SpeculativeTarget& target, std::span<
 }
 
 std::vector<std::uint32_t> generate_speculative(SpeculativeTarget& target, Drafter& drafter, std::span<const std::uint32_t> prompt,
-                                                std::uint32_t count, const WindowPolicy& policy, SpeculativeStats* stats) {
+                                                std::uint32_t count, const WindowPolicy& policy, SpeculativeStats* stats,
+                                                const ChainPolicy* chain) {
     if (prompt.empty()) throw std::invalid_argument("generate_speculative needs a prompt");
     SpeculativeStats local;
     auto& st = stats ? *stats : local;
@@ -521,14 +610,29 @@ std::vector<std::uint32_t> generate_speculative(SpeculativeTarget& target, Draft
     drafter.add_context(first);
     st.draft_seconds += since(t0);
     std::vector<std::uint32_t> out{t};
+    const bool chaining = chain != nullptr && chain->on();
+    if (chaining && !drafter.enable_chain(chain->context)) throw std::invalid_argument("STRIX_DS41_DSPARK_CHAIN2: this drafter has no chained block");
     while (out.size() < count) {
         t0 = clock::now();
         const auto d = drafter.draft(t);
         st.draft_seconds += since(t0);
-        const std::uint32_t k = policy.choose(d);
+        std::uint32_t k = policy.choose(d);
+        // Chained window: block 2 from d_5 at p + 5 (never appended); k over both blocks. Off: the incumbent window.
+        ChainDraft proposal = chain_draft(d, nullptr);
+        bool chained = false;
+        if (chaining && spec::chain::draft_second_block(chain->policy, block_survival(d.confidence), k, block_size)) {
+            t0 = clock::now();
+            const auto second = drafter.draft_next_block(d.tokens[block_size], chain->context);
+            st.draft_seconds += since(t0);
+            proposal = chain_draft(d, &second);
+            chained = true;
+            const std::uint32_t cap = std::min(chain->max_drafts, chain_drafts);
+            k = chain->policy.mode == spec::chain::Mode::forced ? cap
+                                                                : choose_chain_drafts(proposal, chain->cost, std::min(k, cap), cap);
+        }
         ++st.windows;
         st.verified += k;
-        for (std::uint32_t j = 0; j < k; ++j) ++st.verified_at_depth[j];
+        for (std::uint32_t j = 0; j < k && j < block_size; ++j) ++st.verified_at_depth[j];
         // Row 0 is t; row j feeds draft j only if draft j equalled the target's greedy token after row j - 1.
         t0 = clock::now();
         rows.clear();
@@ -537,12 +641,12 @@ std::vector<std::uint32_t> generate_speculative(SpeculativeTarget& target, Draft
         target.main_hidden(row);
         rows.insert(rows.end(), row.begin(), row.end());
         std::uint32_t accepted = 0;
-        while (accepted < k && d.tokens[accepted + 1U] == g && out.size() < count) {
+        while (accepted < k && proposal.tokens[accepted + 1U] == g && out.size() < count) {
             out.push_back(g);
-            ++st.accepted_at_depth[accepted];
+            if (accepted < block_size) ++st.accepted_at_depth[accepted];
             ++accepted;
             if (out.size() >= count) break;
-            g = target.step(d.tokens[accepted]);
+            g = target.step(proposal.tokens[accepted]);
             ++st.target_steps;
             target.main_hidden(row);
             rows.insert(rows.end(), row.begin(), row.end());
@@ -550,8 +654,17 @@ std::vector<std::uint32_t> generate_speculative(SpeculativeTarget& target, Draft
         st.target_seconds += since(t0);
         st.accepted += accepted;
         const auto prefix = spec::prefix_acceptance(k, accepted, out.size() >= count);
-        for (std::size_t j = 0; j < prefix.tested; ++j) ++st.reached_at_depth[j];
-        policy.observe(d, static_cast<std::uint32_t>(prefix.tested), accepted);
+        for (std::size_t j = 0; j < prefix.tested && j < block_size; ++j) ++st.reached_at_depth[j];
+        // the window policy learns block 1 only (its depths 1..5); a chained window's block-1 part is a full window
+        policy.observe(d, std::min(static_cast<std::uint32_t>(prefix.tested), block_size), std::min(accepted, block_size));
+        if (chained) {
+            ++st.chain_windows;
+            st.chain_accepted += accepted;
+            for (std::size_t j = 0; j < prefix.tested; ++j) {
+                ++st.chain_reached[j];
+                if (j < accepted) ++st.chain_hit[j];
+            }
+        }
         if (out.size() >= count) break;
         out.push_back(g);
         t0 = clock::now();

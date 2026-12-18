@@ -1,7 +1,6 @@
 # Ratchet of tools/ci/check_layering.py: `rule path count`. Counts may only go down; this list is the
 # to-do list of private families, cross-model includes, raw getenv and unbounded spin waits.
 # Regenerate with tools/ci/check_layering.py --write and check that the diff only shrinks.
-cross-model src/glm/kernels/glm_tier_a.hip 1
 cross-model src/hy4/hip/hy4_hip_forward.hip 2
 cross-model src/hy4/ref/hy4_dfly_ref.cpp 1
 cross-model src/hy4/ref/hy4_host_ref.cpp 2
@@ -22,14 +21,10 @@ model-include src/exec/hip_binders_hy4.hip 4
 model-include src/exec/hip_binders_hy4.hpp 1
 model-include src/hip_known_prefix_window.hip 6
 model-include src/hip_known_prompt_backend.cpp 1
-model-include src/hip_lm_head_launcher.hip 1
-model-include src/hip_moe_q4k_a8_known_rows.hip 3
-model-include src/hip_moe_q4k_a8_probe.hip 1
-model-include src/hip_moe_route_launcher.hip 2
+model-include src/hip_moe_q4k_a8_known_rows.hip 2
+model-include src/hip_moe_route_launcher.hip 1
 model-include src/hip_q6p_pack.cpp 1
-model-include src/hip_q8_rows_gemv.hpp 1
 model-include src/hip_serial_graph.hip 1
-model-include src/hip_shared_expert_launcher.hip 1
 model-include src/known_prefix_prefill_runtime.cpp 2
 model-include src/session/backend_hip.cpp 1
 model-include src/spec/dflash/f32_host.cpp 2
@@ -63,7 +58,7 @@ model-kernel src/cuda/models/glm/dsa.cu 7
 model-kernel src/cuda/models/glm/producer/runtime.cu 8
 model-kernel src/cuda/models/qwen/qwen_dense.cu 2
 model-kernel src/cuda/models/qwen/qwen_hc.cu 6
-model-kernel src/cuda/models/qwen/qwen_moe.cu 4
+model-kernel src/cuda/models/qwen/qwen_moe.cu 2
 model-kernel src/cuda/models/qwen/qwen_mtp_draft.cu 8
 model-kernel src/cuda/models/qwen/qwen_plemtp.cu 21
 model-kernel src/cuda/models/qwen/qwen_prefill_driver.cu 2
@@ -106,11 +101,11 @@ model-kernel src/h3/levers/fbc/fbc.hpp 3
 model-kernel src/h3/levers/lora/bypass.hpp 2
 model-kernel src/h3/levers/sparse/attn_sparse.hip 1
 model-kernel src/h3/levers/sparse/router.hpp 6
-model-kernel src/h3/te/te_gpu.hip 15
+model-kernel src/h3/te/te_gpu.hip 12
 model-kernel src/h3/vae/audio_decoder.hip 4
 model-kernel src/h3/vae/enc_gpu.hip 3
 model-kernel src/h3/vae/fast_decoder.hip 2
-model-kernel src/h3/vae/vae_kernels.hip 8
+model-kernel src/h3/vae/vae_kernels.hip 6
 model-kernel src/hip_deepseek41_batch_forward.hip 2
 model-kernel src/hip_deepseek41_device_forward.hip 2
 model-kernel src/hip_deepseek41_prefill.hip 5
@@ -176,8 +171,7 @@ raw-getenv apps/glm_serve_main.cpp 1
 raw-getenv apps/hip_decode_options.hpp 4
 raw-getenv apps/hip_decode_token_main.cpp 6
 raw-getenv apps/hip_mtp_decode_bridge.hpp 1
-raw-getenv apps/hy4_rank_main.cpp 2
-raw-getenv apps/minimax_rank_main.cpp 5
+raw-getenv apps/minimax_rank_main.cpp 4
 raw-getenv apps/qwen_effective_config.hpp 2
 raw-getenv apps/qwen_mtp_bundle.hpp 2
 raw-getenv apps/qwen_prefill_options.hpp 1
@@ -185,7 +179,6 @@ raw-getenv apps/qwen_prefill_plan.hpp 1
 raw-getenv apps/qwen_yarn_owner_inventory.hpp 1
 raw-getenv include/strix/cohort_step_plan.hpp 1
 raw-getenv include/strix/ctx_exact_memory.hpp 2
-raw-getenv include/strix/cuda/qwen_cohort.hpp 1
 raw-getenv include/strix/deepseek41_serve_sched.hpp 1
 raw-getenv include/strix/dispatch_fuse.hpp 1
 raw-getenv include/strix/dist/host_wait.hpp 1
@@ -212,7 +205,6 @@ raw-getenv src/device/gate.cpp 1
 raw-getenv src/device/hip_gate.cpp 1
 raw-getenv src/device/process_topology.cpp 1
 raw-getenv src/device/topology.cpp 1
-raw-getenv src/dist_communicator.cpp 1
 raw-getenv src/ds41_prepared_load.cpp 1
 raw-getenv src/gemma4/kernels/a8.hip 1
 raw-getenv src/gemma4/kernels/target.hip 1
@@ -239,7 +231,6 @@ raw-getenv src/spec/cost/cost_table_cache.cpp 3
 spin-wait apps/cuda_ds41_prefill_service_main.cu 1
 spin-wait apps/deepseek41_rank_main.cpp 1
 spin-wait src/cpu/core/routed_expert.cpp 1
-spin-wait src/cuda/models/ds41/ds41_prefill_driver.cu 1
 spin-wait src/cuda/models/qwen/qwen_prefill_driver.cu 1
 spin-wait src/dist_communicator.cpp 1
 spin-wait src/glm/serve/glm_serve_lead.hpp 1

@@ -138,6 +138,12 @@ namespace turbo {
 inline constexpr std::string_view levers = "turbo";
 } // namespace turbo
 } // namespace presets
+namespace sampling {
+inline constexpr double repetition_penalty = 0x1.0cccccccccccdp+0 /* 1.05 */;
+inline constexpr double temperature = 0x1.ccccccccccccdp-1 /* 0.9 */;
+inline constexpr std::int64_t top_k = -1;
+inline constexpr double top_p = 0x1p+0 /* 1 */;
+} // namespace sampling
 inline constexpr std::string_view schema = "strix-model/v1";
 namespace weights {
 namespace role {

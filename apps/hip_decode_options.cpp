@@ -6,6 +6,7 @@
 // built with different capabilities do not link.
 
 #include "hip_decode_options.hpp"
+#include "strix/qwen_model_description.hpp"
 
 namespace strix::decode_cli {
 inline namespace STRIX_DECODE_CLI_BUILD {
@@ -52,7 +53,7 @@ Options parse_options(
     if (argc>=2 && bundle_path.empty()) {
         std::string bundle;
         const char* inherited_yarn=::strix::levers::raw("STRIX_QWEN_ROPE_YARN");
-        bool explicit_mtp=false, yarn=inherited_yarn && std::string_view(inherited_yarn)!="off";
+        bool explicit_mtp=false, explicit_history=false, yarn=inherited_yarn && std::string_view(inherited_yarn)!="off";
         const char* inherited_baseline=::strix::levers::raw("STRIX_BASELINE");
         bool baseline=inherited_baseline && std::string_view(inherited_baseline)=="1";
         std::vector<std::string> expanded;
@@ -69,6 +70,14 @@ Options parse_options(
             const bool sample_flag=serve::SamplingCli::matches(flag) || flag=="--mtp-sample-speculation";
             const bool draft_policy_flag=mtp_native_history_option(arg,acceptance) || arg.starts_with("--mtp-confidence-cut=");
             if (strix::session::speculation_opt_out_argument(arg)) {no_mtp=true;continue;}
+            if (i >= 2 && strix::profile::moe_expansion::is_option(arg)) {
+                expanded.push_back(arg);
+                if (eq == std::string::npos) {
+                    if (++i >= argc) throw std::invalid_argument(arg + " requires a value");
+                    expanded.emplace_back(argv[i]);
+                }
+                continue;
+            }
             if (i >= 2 && (flag == "--pair-form" || flag == pair::mode_option)) {
                 expanded.push_back(arg);
                 if (eq == std::string::npos) expanded.emplace_back(argv[++i]);
@@ -111,6 +120,7 @@ Options parse_options(
                 continue;
             }
             explicit_mtp |= !sample_flag && !draft_policy_flag && (arg=="--mtp" || arg.starts_with("--mtp-"));
+            explicit_history |= arg=="--mtp-window-history-intervals" || arg.starts_with("--mtp-window-history-intervals=");
             if (arg=="--baseline") baseline=true;
             if (arg=="--rope-yarn" && i+1<argc) yarn=std::string_view(argv[i+1])!="off";
             if (arg.starts_with("--rope-yarn=")) yarn=arg.substr(12)!="off";
@@ -254,6 +264,8 @@ Options parse_options(
                         result.mtp.spec_min_p=*fast_min_p;synthesized_text+=std::string("--mtp-spec-min-p-fast\n")+text+"\n";
                     }
                 result.mtp.runtime_automatic = !off && decision.source=="default";
+                // Bundle history is context scaled; a command-line --mtp-window-history-intervals is a ceiling.
+                result.mtp.history_automatic = !off && !explicit_history;
                 if (!off) result.mtp_bundle_synthesized=synthesized_text;
                 if (off) {result.mtp_bundle_path.clear();result.yarn_decode_source="env";}
                 else if (assets == DecodeAssets::verify && result.mtp.sidecar_sha256 != mtp_qwen4_draft_profile.sidecar_sha256)
@@ -277,7 +289,7 @@ Options parse_options(
             "usage: strix-hip-decode-token MODEL.gguf [TOKEN_ID ...] "
             "[--mtp-bundle FILE] "
             "[--mtp --mtp-sidecar FILE --mtp-sidecar-sha256 HEX (--mtp-golden FILE --mtp-golden-sha256 HEX | --mtp-golden-dump FILE) [--mtp-window-expert-union --mtp-window-expert-union-bytes N] [--mtp-window-hyper-mix] [--mtp-window-qsa-rows] [--mtp-window-prefix] [--mtp-draft-chain [--mtp-draft-vocab FILE[,FILE...]|auto:DIR] [--mtp-draft-context-vocab N] [--mtp-draft-exact] [--mtp-draft-q4] [--mtp-ngram-draft[=on|off|auto|ctx|copy|wide|first]] [--mtp-confidence-cut=P]] [--mtp-draft-profile base|distill-d|distill-g|qwen4-1207] (explicit source/conversion/cast/budget options required)] "
-            "[--profile exact|fast|turbo] [--allow-pending] [--optimization-profile auto|manual] [--prefill-moe-route-bf16 on|off] [--baseline] [--print-effective-config] [--prefill-exact-fp16] [--prefill-disable NAME[,NAME...]] [--config FILE] [--execution-inventory] [--host-dispatch-telemetry] [--execution-telemetry-trace] [--device-queue-trace] "
+            "[--profile exact|fast|turbo|quality] [--moe-topk off|N] [--moe-norm-scale none|eq4] (Qwen4 target expansion to 10/12/16 with or without MTP) [--allow-pending] [--optimization-profile auto|manual] [--prefill-moe-route-bf16 on|off] [--baseline] [--print-effective-config] [--prefill-exact-fp16] [--prefill-disable NAME[,NAME...]] [--config FILE] [--execution-inventory] [--host-dispatch-telemetry] [--execution-telemetry-trace] [--device-queue-trace] "
             "[--numerical-profile exact-v5|hc-splitk-f32-v1|q51-a8-down-v1|hc-splitk-f32+q51-a8-down-v1|q51-q80-a8-down-v1|hc-splitk-f32+q51-q80-a8-down-v1|hc-splitk-f32+q51-q80-a8-down+q5k-a8-gateup-v1|hc-deferred-norm-f32+q51-q80-a8-down-v1|hc-deferred-norm-f32+q51-q80-a8-down+q5k-a8-gateup-v1|hc-splitk-f32+q51-q80-a8-down+q5k-a8-gateup+dense-a8-v1|hc-deferred-norm-f32+q51-q80-a8-down+q5k-a8-gateup+dense-a8-v1] [--prefill-numerical-profile NAME] "
             "[--teacher-forced-score[=prompt] --generate 1 [--teacher-logits-file PATH [--teacher-logits-rows PATH]]] [--dense-q6p-pack PATH] [--dense-trellis-pack PATH] [--rot-lut-pack PACK [--rot-lut-source CHECKPOINT]] "
             "[--gpu-greedy-token] [--logprob-token ID ...] [--offline-tuning-cache FILE [--offline-compile-provenance FILE]] [--gdn-recurrent-layout baseline|stride32|stride33|transposed] [--gdn-recurrent-storage key-value|value-key] [--kv native|bf16|int8 (= legacy --attention-kv-storage bf16|kv-int8-tok-v1)] [--known-prefix-window --known-prefix-rows 2|4|8 --known-prefix-expert-union] [--known-window-router-rows] [--known-prefix-prefill-rows 16..32768 --known-prefix-workspace-budget-bytes N --known-prefix-host-metadata-budget-bytes N --known-prefix-uma-budget-bytes N --known-prefix-host-headroom-bytes N] [--prompt-lookup [--prompt-lookup-depth 0|1|2 | --prompt-lookup-adaptive] [--prompt-lookup-snapshot occupied-kv-v1 --prompt-lookup-snapshot-bytes N]] [--serve-prefix-u32le FILE ... --serve-concurrency 1|2|4 [--serve-tensor-cohort-rows 2|4 | --serve-prefill-rows 2|4|8|16..2048 --serve-prefill-workspace-budget-bytes N --serve-prefill-host-metadata-budget-bytes N] --serve-memory-budget-bytes N --serve-request-budget-bytes N --serve-headroom-bytes N] [--gdn-islands] [--qsa-hierarchical-selection] [--qsa-gqa-heads-per-block 1|2|4] [--prepared-eager] [--moe-shared-overlap [--moe-token-cost-policy]] [--moe-overlap-arena-budget-bytes N] [--batched-moe-activation] [--validation-final-state DIR] [--validation-final-state-max-bytes N] [--reference FILE] [--max-logit-error X] "
@@ -318,6 +330,10 @@ Options parse_options(
             argv[index];
         if (argument.starts_with("--")) options.supplied_options.emplace(argument.substr(0, argument.find('=')));
         const auto equals = argument.find('=');
+        if (options.moe_request.take(argument, [&]() -> std::string_view {
+            if (++index >= argc) throw std::invalid_argument(std::string(argument) + " requires a value");
+            return argv[index];
+        })) continue;
         if (sampling.read(argument.substr(0, equals), [&]() -> std::string_view {
             if (equals != std::string_view::npos) return argument.substr(equals + 1U);
             if (index + 1 >= argc) throw std::invalid_argument(std::string(argument) + " needs a value");
@@ -354,7 +370,10 @@ Options parse_options(
             continue;
         }
         if (argument == "--baseline") { options.baseline = true; continue; }
-        if (strix::session::speculation_opt_out_argument(argument)) continue;
+        if (strix::session::speculation_opt_out_argument(argument)) {
+            options.target_only_requested = true;
+            continue;
+        }
         if (argument == "--rope-yarn" || argument.starts_with("--rope-yarn=")) {
             if (yarn_cli) throw std::invalid_argument("duplicate --rope-yarn");
             const auto equal = argument.find('=');
@@ -519,6 +538,9 @@ Options parse_options(
             argument != "--teacher-logits-file" && !argument.starts_with("--teacher-logits-file=") &&
             argument != "--teacher-logits-rows" && !argument.starts_with("--teacher-logits-rows=") &&
             !operational_session_option(argument)) {
+            options.graph_budget_only = (!options.route_owned || options.graph_budget_only) &&
+                (argument == "--graph-workspace-bytes" || argument == "--graph-executable-bytes" ||
+                 argument == "--graph-capture-peak-bytes" || argument == "--graph-budget-bytes");
             options.route_owned = true;
             // The documented MTP window organization owns the MTP route itself; any other option owns a route of
             // its own.
@@ -1830,12 +1852,13 @@ Options parse_options(
             if (!levers::publish_and_export(key, "0"))
                 throw std::runtime_error("--no-graph: cannot publish graph off control");
     }
+    options.moe_request.validate();
     validate_release_manifest(options);
 
     // Baseline keeps the same semantic validators as historical argv resolution.
     validate_model_copy_cli(options);
     if (!options.print_model_graph && !options.print_plan && options.tokens.empty() && options.serving_prefix_files.empty() &&
-        !(options.http_serve && serial_pair_http(options)) &&
+        !(options.http_serve && serial_pair_http(options)) && !serial_moe_http(options) &&
         options.reference_path.empty()) {
         throw std::invalid_argument(
             "at least one token id or --reference is required");
@@ -1954,14 +1977,34 @@ Options parse_options(
         } else spec.context = static_cast<std::uint32_t>(options.context_tokens);
         options.deployment_spec = std::make_shared<const strix::deploy::Spec>(std::move(spec));
     }
+    // A native request above the common extent needs the actual checkpoint.
+    // Do this before HTTP and multi-rank storage policies can infer the opt-in.
+    std::optional<strix::session::MtpTargetShape> model_shape;
+    const auto inspect_native_positions = [&] {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(options.model_path, ec)) {
+            const auto header = gguf::read_file(options.model_path);
+            options.native_positions = qwen_description::verified_native_positions(header);
+            model_shape = strix::session::mtp_target_shape(header);
+        }
+    };
     // CLI and server share this refusal. Capacity never opts into experimental arithmetic.
     // Validate a known native prompt's complete extent even when --context was omitted.
-    if (!yarn_factor || options.baseline)
-        (void)strix::validate_qwen_rotary_request(0, options.context_explicit,
-            std::max(options.context_tokens, static_cast<std::uint64_t>(options.tokens.size()) + options.generate_tokens),
-            options.baseline);
+    std::uint64_t extent = options.context_tokens;
+    if (!yarn_factor || options.baseline) {
+        if (options.generate_tokens > UINT64_MAX - options.tokens.size())
+            throw std::invalid_argument("native rotary context overflows prompt plus generation");
+        extent = std::max(extent, static_cast<std::uint64_t>(options.tokens.size()) + options.generate_tokens);
+        if (extent > strix::RotaryDescriptor::original_max) inspect_native_positions();
+        if (options.native_positions > strix::RotaryDescriptor::original_max) {
+            if (!options.context_explicit || !options.unqualified_context)
+                throw std::invalid_argument("native rotary context beyond 262144 requires --context and --unqualified-context");
+            if (extent > options.context_tokens)
+                throw std::invalid_argument("native rotary context requires --context to cover prompt plus generation");
+        }
+    }
     options.rotary = strix::validate_qwen_rotary_request(yarn_factor,
-        options.context_explicit, options.context_tokens, options.baseline);
+        options.context_explicit, extent, options.baseline, options.native_positions);
     if (options.rotary.mode() == strix::RotaryMode::yarn) {
         const auto reason = yarn_route_refusal(options);
         if (!reason.empty()) throw std::invalid_argument(reason);
@@ -2042,6 +2085,20 @@ Options parse_options(
     if (!options.dense_trellis_pack_path.empty())
         throw std::invalid_argument("dense trellis runtime is disabled in this build");
 #endif
+    // Direct HIP invocations have no launcher preset. Match the GGUF target even
+    // with --no-mtp. An unknown target keeps the existing implicit policy.
+    const auto target_shape = [&]() -> const strix::session::MtpTargetShape& {
+        if (!model_shape) model_shape = strix::session::mtp_target_shape(options.model_path);
+        return *model_shape;
+    };
+    if (!options.product_profile_requested) {
+        const auto& shape = target_shape();
+        const auto tier = strix::qwen::profile::implicit_tier(shape.architecture, shape.hidden, shape.layers);
+        if (tier != strix::qwen::profile::kImplicit) {
+            options.product_profile_requested = tier;
+            options.product_profile_inputs.preset = true;
+        }
+    }
     validate_numerical_profile_cli(options);
     if (!options.prefill_profile_deferred || options.route_owned || options.numerical_profile_explicit)
         validate_prefill_numerical_profile_cli(options);
@@ -2066,7 +2123,7 @@ Options parse_options(
     }
     apply_mtp_draft_profile(options.mtp);
     if (options.mtp.enabled && (options.mtp.sidecar_sha256 == mtp_qwen4_draft_profile.sidecar_sha256 ||
-        strix::session::mtp_draft_matches_shape(mtp_qwen4_draft_profile, strix::session::mtp_target_shape(options.model_path)))) {
+        strix::session::mtp_draft_matches_shape(mtp_qwen4_draft_profile, target_shape()))) {
         auto& m=options.mtp;
         auto sha=m.sidecar_sha256;
         for (auto& c:sha) if (c>='A' && c<='F') c=static_cast<char>(c-'A'+'a');
@@ -2136,6 +2193,8 @@ Options parse_options(
     options.mtp.paged_lookup = paged_levers::lookup_mode();
     options.mtp.paged_lookup_oracle = strix::envcfg::flag("STRIX_PAGED_TRIGRAM_LOOKUP_ORACLE", false);
     options.mtp.burst_depth = strix::envcfg::flag("STRIX_MTP_BURST_DEPTH", false);
+    options.mtp.burst_feedback = strix::profile::drafter::mtp_feedback(
+        options.product_profile.profile, options.baseline, options.mtp.burst_depth);
     if (options.mtp.block_drafter.empty())
         if (const char* file = strix::envcfg::text("STRIX_BLOCK_DRAFTER_FILE"); file != nullptr && file[0] != 0)
             options.mtp.block_drafter = file;
@@ -2203,6 +2262,8 @@ Options parse_options(
         strix::envcfg::flag("STRIX_PREFILL_MOE_KQUANT_BF16", false, strix::EnvFlagMatch::exact);
     options.capability_prompt_tail_mask32_request =
         strix::envcfg::flag("STRIX_PREFILL_TAIL_MASK32", false, strix::EnvFlagMatch::exact);
+    options.capability_prompt_router_wmma_request =
+        strix::envcfg::flag("STRIX_QPF2K_ROUTER_WMMA", false, strix::EnvFlagMatch::exact);
     {   // Spellings that turn on a pending bit-changing row without naming it pass that row's shared explicit admission
         // (EXACT refuses; FAST/TURBO need --allow-pending unless the row's cell admits it): the BF16 code schedule
         // switches (moe_bf16_code), the Q8 BF16 epoch (q8_bf16), the HC next-layer inject that implies the Q8 x A8 HC

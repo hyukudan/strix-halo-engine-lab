@@ -1,6 +1,8 @@
 #include "strix/hip_generation_output.hpp"
 #include "strix/hip_generation_output_diagnostic.hpp"
 #include "strix/hip_setup_quiescence.hpp"
+#include "strix/head_argmax.hpp"
+#include "head_argmax_planted_rows.hpp"
 #include <hip/hip_runtime.h>
 #include <algorithm>
 #include <array>
@@ -13,6 +15,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -291,6 +294,46 @@ void queued_rows() {
     require(x.stats().pool_allocations==3 && x.stats().calls==1 && x.stats().completed==1,
         "split selection changed allocation or rejection counters");
 }
+// Optional runner-up reply (SCL top-2): the device kernels over the planted host rows must
+// produce exactly compact_pick2(reference2(row)), all 16 bytes, including subnormal scores,
+// ties across partials and the non-finite rejection word. The logits stay untouched.
+void top2_planted_rows() {
+    namespace ha = strix::head_argmax;
+    auto guard = std::make_shared<strix::HipSetupQuiescenceGuard>();
+    for (const auto& row : strix::head_argmax_test::planted_top2_rows()) {
+        const auto n = row.size();
+        const auto count = (n - 1U) / 256U + 1U;
+        Allocation logits(guard, n * sizeof(float));
+        Allocation partials(guard, count * sizeof(ha::Pick2));
+        Allocation reply(guard, sizeof(ha::CompactPick2));
+        check(hipMemcpy(logits.pointer, row.data(), n * sizeof(float), hipMemcpyHostToDevice), "upload top2 row");
+        const std::span<const float> device_logits(static_cast<const float*>(logits.pointer), n);
+        const std::span<ha::Pick2> device_partials(static_cast<ha::Pick2*>(partials.pointer), count);
+        auto* device_reply = static_cast<ha::CompactPick2*>(reply.pointer);
+        const auto expected = ha::compact_pick2(ha::reference2(row));
+        for (int repeat = 0; repeat < 2; ++repeat) {
+            // A stale or missing reply must not pass: poison it before every call.
+            check(hipMemset(reply.pointer, 0xa5 + repeat, sizeof(ha::CompactPick2)), "poison top2 reply");
+            strix::enqueue_hip_greedy_top2(device_logits, device_partials, device_reply, nullptr);
+            check(hipDeviceSynchronize(), "top2 completion");
+            ha::CompactPick2 actual{};
+            check(hipMemcpy(&actual, device_reply, sizeof(actual), hipMemcpyDeviceToHost), "read top2 reply");
+            require(std::memcmp(&actual, &expected, sizeof(actual)) == 0,
+                    "device top2 reply != compact_pick2(reference2(row)) bitwise");
+        }
+        std::vector<float> after(n);
+        check(hipMemcpy(after.data(), logits.pointer, n * sizeof(float), hipMemcpyDeviceToHost), "read top2 logits");
+        require(std::memcmp(after.data(), row.data(), n * sizeof(float)) == 0, "top2 changed its logits");
+        // Host admission: aliasing or short views reject before any launch.
+        rejected([&] { strix::enqueue_hip_greedy_top2(device_logits, device_partials,
+            reinterpret_cast<ha::CompactPick2*>(logits.pointer), nullptr); });
+        rejected([&] { strix::enqueue_hip_greedy_top2(device_logits, device_partials,
+            reinterpret_cast<ha::CompactPick2*>(partials.pointer), nullptr); });
+        rejected([&] { strix::enqueue_hip_greedy_top2(device_logits, device_partials.first(count - 1U),
+            device_reply, nullptr); });
+        rejected([&] { strix::enqueue_hip_greedy_top2(device_logits, device_partials, nullptr, nullptr); });
+    }
+}
 } // namespace
 int main() try {
     int count = 0;
@@ -310,6 +353,7 @@ int main() try {
         rejected([&] { strix::HipGreedyOutput invalid(1, fixture.scratch, fixture.allocation, {}); });
     }
     repeats(); nonfinite(); host_fault_boundaries(); first_call_stale_reply(); all_nan_and_retained_owner(); queued_rows(); indexed_candidates();
+    top2_planted_rows();
     std::cout << "GPU greedy exact first-max/finite/owners/repeats fixtures passed\n";
     return 0;
 } catch (const std::exception& e) {

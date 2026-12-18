@@ -91,8 +91,9 @@ inline cudaError_t cudaFreeHost(void* pointer) {
     std::free(pointer);
     return cudaSuccess;
 }
+// Pinned host allocation flags (runtime values). Portable is accepted and ignored by the stub.
 // Mapped pinned host memory: the host stub's device alias is the host pointer itself.
-enum : unsigned { cudaHostAllocMapped = 2U };
+enum : unsigned { cudaHostAllocPortable = 1U, cudaHostAllocMapped = 2U };
 template <class T>
 inline cudaError_t cudaHostAlloc(T** pointer, std::size_t bytes, unsigned) {
     void* host = nullptr;
@@ -158,6 +159,8 @@ inline cudaError_t cudaEventSynchronize(cudaEvent_t event) {
     if (*event > cuda_status_stub::upload_done) cuda_status_stub::upload_done = *event;
     return cudaSuccess;
 }
+// A queue edge orders device work only; it never completes an upload for the host.
+inline cudaError_t cudaStreamWaitEvent(cudaStream_t, cudaEvent_t, unsigned) { return cudaSuccess; }
 inline cudaError_t cudaStreamBeginCapture(cudaStream_t, cudaStreamCaptureMode) { return cudaSuccess; }
 inline cudaError_t cudaStreamIsCapturing(cudaStream_t, cudaStreamCaptureStatus* status) {
     *status = cudaStreamCaptureStatusNone;

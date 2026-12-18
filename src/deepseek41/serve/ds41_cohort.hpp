@@ -18,8 +18,8 @@
 //  - slot state (the shared KV home, CohortLaneStore) = Ops::capture (the slot's whole attention state at its position:
 //    rings, compressor carries, caches, Engram history) and Ops::restore (installed into a fresh slot whole or not at
 //    all). A capture is defined only at the slot's position (the compressor carries cannot be cut earlier), which is
-//    what the home asks (rows = the lane's committed rows). Verify rows are bitwise the prefill's rows (one forward
-//    family, batch invariant per row), so decode rows are reusable.
+//    what the home asks (rows = the lane's committed rows). A speculative verification window has no prefill
+//    equality proof. Retain the completed prompt separately and never promote those reply rows to a prompt.
 // Every engine call is collective on the pair (both ranks make it): rank 1 runs the same adapter behind follow_cohort
 // with ReplicaOptions{local_ops = true (commit and release touch only rank-local state: positions and slot room)}.
 #include "strix/deepseek41/dspark/ds41_dspark.hpp"
@@ -46,6 +46,8 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace strix::deepseek41::serve {
@@ -79,16 +81,42 @@ struct CohortDecoderConfig {
     // for Ops that step (prefill_begin / prefill_advance / prefill_cancel).
     std::uint32_t prompt_piece_rows = 0;
     std::uint32_t draft_ranks = 0;  // 0 = lookup only, 1 = rank 0, 2 = each slot's owner
+    bool coop_draft = false;        // world=2 cooperative EP2 DSpark: both ranks draft all lanes in lockstep
     std::uint32_t rank = 0;
     std::uint32_t draft_live = 0;  // 0 = limited only by the row budget
     bool context_draft = true;
     bool price_mixed_rows = false;
+    bool dynamic_draft_gate = false;
     bool local_slot_proposal_rounds = false;
     bool keep_draft_probes = false;
     ::strix::serve::DecodeRoute decode_route = ::strix::serve::DecodeRoute::cohort;
     std::uint32_t native_fixed_rows = 0;
     bool native_calibration = true;
+    spec::ExpertWindow expert_window{};
+    // Batched device sampling (samples_in_round / sample_slot_window below). Both ranks set it alike: the pair makes
+    // the same collective calls. Off = one call per sampled row.
+    bool sample_batch = false;
 };
+
+// A regular DS41 pair owns complementary expert and head slices. Neither
+// --pair-mode replica (two local ranks per worker) nor extra slots proves
+// that either one of these ranks can continue independently.
+[[nodiscard]] inline ::strix::serve::ReplicaOptions ds41_cohort_replica(
+    const CohortDecoderConfig& cfg, std::uint64_t cache_bytes, dist::Transport& link, std::string_view execution,
+    std::optional<::strix::serve::CohortReplicaOwner> owner = std::nullopt) {
+    ::strix::serve::ReplicaOptions options;
+    options.lane_state_budget_bytes = cache_bytes;
+    options.collective_reads = true;  // split head and split-owner proposals
+    options.local_proposals = cfg.draft_ranks != 2U && !cfg.coop_draft;
+    options.local_slot_proposal_rounds = cfg.coop_draft ? false : cfg.local_slot_proposal_rounds;
+    options.collective_window_samples = cfg.sample_batch;  // a window's rows in one collective call
+    if (owner) {
+        const bool drafting = cfg.draft_ranks != 0U || (cfg.context_draft && cfg.max_draft != 0U);
+        ::strix::serve::bind_cohort_ownership(options, link, std::move(*owner), cfg.rank,
+                                              std::min(cfg.slots, cfg.row_limit), drafting, execution);
+    }
+    return options;
+}
 
 template <class Ops>
 class Ds41CohortDecoder {
@@ -103,6 +131,20 @@ public:
         return ops_.sample(row, sampler, position);
     }
 
+    static constexpr bool reads_logits = requires(Ops& ops, std::span<float> out) {
+        { ops.logits.width() } -> std::convertible_to<std::uint32_t>;
+        ops.logits.read(0U, out);
+        ops.logits.read_window(0U, out);
+    };
+    [[nodiscard]] bool final_logits_supported() const noexcept { return reads_logits; }
+    [[nodiscard]] std::uint32_t logit_width() const requires(reads_logits) { return ops_.logits.width(); }
+    void read_slot_logits(std::uint32_t row, std::span<float> out) requires(reads_logits) {
+        ops_.logits.read(row, out);
+    }
+    void read_slot_window_logits(std::uint32_t slot, std::uint32_t offset, std::span<float> out) requires(reads_logits) {
+        ops_.logits.read_window(window_row(slot, offset), out);
+    }
+
     static constexpr bool stage_window_scores = requires(Ops& ops, TokenSampler& sampler) {
         ops.sample_window_row(0U, sampler, 0U);
     };
@@ -111,14 +153,36 @@ public:
     std::uint32_t sample_slot_window_row(std::uint32_t slot, std::uint32_t offset,
                                         TokenSampler& sampler, std::uint64_t position)
         requires(stage_window_scores) {
-        if (!staged_) throw std::logic_error("DeepSeek cohort decoder: no sampled verify pass");
-        const auto first = std::ranges::find(rows_, slot, &CohortRow::slot);
-        const auto at = static_cast<std::size_t>(first - rows_.begin()) + offset;
-        if (at >= rows_.size() || rows_[at].slot != slot)
-            throw std::invalid_argument("DeepSeek cohort decoder: sampled row outside its window");
-        const auto token = ops_.sample_window_row(static_cast<std::uint32_t>(at), sampler, position);
+        const auto at = window_row(slot, offset);
+        const auto token = ops_.sample_window_row(at, sampler, position);
         if (device_drafts()) staged_top_[at] = token;
         return token;
+    }
+
+    // Batched device sampling (CohortDecoderConfig::sample_batch, ds41_cohort_samples.hpp): the round's one-row lanes
+    // in ONE Ops::sample_rows call (ids, draws and counts as sample_slot_row per entry) and one lane's window in ONE
+    // Ops::sample_window_rows call (the ids sample_slot_window_row would return row by row, uncounted: the shared
+    // decoder keeps the coupled prefix and counts the rows it uses). Off: the row-by-row calls above.
+    static constexpr bool batch_samples = stage_whole_round &&
+        requires(Ops& ops, std::span<::strix::serve::CohortSample> rows, TokenSampler& sampler, std::span<std::uint32_t> picks) {
+            ops.sample_rows(rows);
+            ops.sample_window_rows(0U, sampler, std::uint64_t{0}, picks);
+        };
+    [[nodiscard]] bool samples_in_round() const noexcept requires(batch_samples) { return cfg_.sample_batch; }
+    void sample_slot_rows(std::span<::strix::serve::CohortSample> rows) requires(batch_samples) { ops_.sample_rows(rows); }
+    [[nodiscard]] bool samples_slot_windows() const noexcept requires(batch_samples && stage_window_scores) {
+        return cfg_.sample_batch;
+    }
+    bool sample_slot_window(std::uint32_t slot, TokenSampler& sampler, std::uint64_t first, std::span<std::uint32_t> picks)
+        requires(batch_samples && stage_window_scores) {
+        if (!cfg_.sample_batch || picks.empty()) return false;
+        const auto at = window_row(slot, 0U);
+        (void)window_row(slot, static_cast<std::uint32_t>(picks.size() - 1U));  // the whole window is this slot's
+        ops_.sample_window_rows(at, sampler, first, picks);
+        // As sample_slot_window_row records each decided row. Rows past the kept prefix hold ids the caller drops:
+        // commit_slot_rows reads the last kept row only.
+        if (device_drafts()) std::copy(picks.begin(), picks.end(), staged_top_.begin() + at);
+        return true;
     }
 
     Ds41CohortDecoder(Ops& ops, CohortDecoderConfig config) : ops_(ops), cfg_(config) {
@@ -135,6 +199,7 @@ public:
             staged_top_.reserve(cfg_.row_limit);
         }
         usable_.assign(cfg_.slots, false);
+        prompt_only_.assign(cfg_.slots, false);
         stepped_rows_.assign(cfg_.slots, 0U);
     }
 
@@ -163,6 +228,7 @@ public:
         if (end >= cfg_.capacity) throw std::invalid_argument("DeepSeek cohort decoder: prompt exceeds the slot capacity");
         const std::uint32_t next = ops_.prefill(slot, tokens, pos_[slot]);
         pos_[slot] = static_cast<std::uint32_t>(end);
+        if (first) prompt_only_[slot] = true;
         if (device_drafts()) pending_[slot] = next;
         return next;
     }
@@ -187,6 +253,7 @@ public:
         check_slot(slot);
         if (!ops_.prefill_advance(slot, rows, next)) return false;
         pos_[slot] = stepped_rows_[slot];
+        prompt_only_[slot] = true;
         if (device_drafts()) pending_[slot] = next;
         return true;
     }
@@ -228,6 +295,7 @@ public:
         }
         for (std::size_t i = 0; i < slots.size(); ++i) {
             pos_[slots[i]] = static_cast<std::uint32_t>(prompts[i].size());
+            prompt_only_[slots[i]] = true;
             if (device_drafts()) pending_[slots[i]] = firsts[i];
         }
     }
@@ -259,6 +327,7 @@ public:
             top[k] = ids[k];
             keep_rows(rows_[k].slot, static_cast<std::uint32_t>(k), 1U, top[k]);
             ++pos_[rows_[k].slot];
+            prompt_only_[rows_[k].slot] = false;
         }
     }
 
@@ -301,6 +370,7 @@ public:
             if (keep[i] < lanes[i].rows) ops_.commit(slot, keep[i]);
             if (device_drafts()) keep_rows(slot, at, keep[i], staged_top_[at + keep[i] - 1U]);
             pos_[slot] += keep[i];
+            prompt_only_[slot] = false;
         }
     }
 
@@ -357,7 +427,7 @@ public:
             }
             const bool lead_only = cfg_.rank == 0U && cfg_.local_slot_proposal_rounds &&
                                    ::strix::serve::lead_owns_proposal_round(lanes);
-            if (cfg_.draft_ranks == 2U && !lead_only) {
+            if (cfg_.draft_ranks == 2U && !cfg_.coop_draft && !lead_only) {
                 spec::pair_round::draft_from_slot_owners<words_per_lane, batch>(
                     cfg_.rank, std::span(inputs).first(lanes.size()), std::span<Wire>(results).first(lanes.size()), draft,
                     [this](auto out, auto in) { ops_.exchange_drafts(out, in); });
@@ -386,37 +456,59 @@ public:
 
     // ---- slot state (the shared KV home)
     [[nodiscard]] bool slot_state_supported() const { return true; }
-    [[nodiscard]] bool decode_rows_reusable() const { return true; }
+    [[nodiscard]] bool decode_rows_reusable() const { return !device_drafts() && cfg_.max_draft == 0U; }
     [[nodiscard]] session::RankState capture_slot_state(std::uint32_t slot, std::uint64_t rows,
-                                                        ::strix::serve::CohortBackend::LaneStatePurpose /*purpose*/) {
+                                                        ::strix::serve::CohortBackend::LaneStatePurpose purpose) {
         check_slot(slot);
         require_usable(slot);
         if (rows != pos_[slot])
             throw std::invalid_argument("DeepSeek cohort decoder: a slot state is captured at the slot's position only");
+        const bool compatible = decode_rows_reusable() || prompt_only_[slot];
+        if (purpose == ::strix::serve::CohortBackend::LaneStatePurpose::prompt && !compatible)
+            throw std::invalid_argument("DeepSeek cohort decoder: verification state cannot be a prompt checkpoint");
         auto state = ops_.capture(slot);
         if (!state.owner) throw std::runtime_error("DeepSeek cohort decoder: the engine captured no state");
-        return state;
+        const auto bytes = state.bytes + sizeof(SlotImage);
+        return {std::make_shared<const SlotImage>(SlotImage{std::move(state), compatible}), bytes};
     }
     [[nodiscard]] bool restore_slot_state(std::uint32_t slot, const session::RankState& state, std::uint64_t rows) {
         check_slot(slot);
-        if (rows == 0U || rows + 1U >= cfg_.capacity) return false;  // the request still needs its last prompt row
+        if (!state.owner || !rows || rows >= cfg_.capacity - 1U) return false;
+        const auto& image = *static_cast<const SlotImage*>(state.owner.get());
+        if (!image.prompt_compatible) return false;
         ops_.reserve(slot);
         pos_[slot] = 0U;
         usable_[slot] = true;
         bool ok = false;
         try {
-            ok = ops_.restore(slot, state, rows);
+            ok = ops_.restore(slot, image.state, rows);
         } catch (...) {
             usable_[slot] = false;  // unusable until release (the CohortBackend::restore_lane contract)
             throw;
         }
         if (ok) pos_[slot] = static_cast<std::uint32_t>(rows);
+        prompt_only_[slot] = true;  // the home installs prompt checkpoints, or starts a cold prompt
         return ok;  // refused: the slot is fresh (reserved, position 0), the request prefills cold
     }
 
     [[nodiscard]] std::uint32_t position(std::uint32_t slot) const { return pos_.at(slot); }
 
 private:
+    // A view can outlive its originating slot. Keep its provenance on the
+    // immutable image so release and restore cannot turn a reply into a prompt.
+    struct SlotImage {
+        session::RankState state;
+        bool prompt_compatible;
+    };
+    [[nodiscard]] std::uint32_t window_row(std::uint32_t slot, std::uint32_t offset) const {
+        if (!staged_) throw std::logic_error("DeepSeek cohort decoder: no scored verify pass");
+        const auto first = std::ranges::find(rows_, slot, &CohortRow::slot);
+        const auto at = static_cast<std::size_t>(first - rows_.begin()) + offset;
+        if (at >= rows_.size() || rows_[at].slot != slot)
+            throw std::invalid_argument("DeepSeek cohort decoder: scored row outside its window");
+        return static_cast<std::uint32_t>(at);
+    }
+
     static constexpr bool kModelDraft = requires(Ops& ops, std::span<const std::byte> out, std::span<std::byte> in) {
         { ops.draft(0U, 0U, std::uint64_t{0}, 1U) } -> std::same_as<dspark::Draft>;
         ops.keep_rows(0U, 0U, 1U, 0U);
@@ -442,6 +534,7 @@ private:
     Ops& ops_;
     CohortDecoderConfig cfg_;
     std::vector<std::uint32_t> pos_;
+    std::vector<bool> prompt_only_;
     std::vector<bool> usable_;
     std::vector<std::uint32_t> stepped_rows_;  // prefill_slot_begin: the open task's prompt rows
     std::vector<CohortRow> rows_;
@@ -524,6 +617,7 @@ class Ds41NativeDraftPolicy final : public ::strix::serve::NativeLaneDraftPolicy
 public:
     explicit Ds41NativeDraftPolicy(const CohortDecoderConfig& config)
         : controller_(config.slots), orders_(config.slots), fixed_rows_(config.native_fixed_rows) {
+        controller_.set_expert_window(config.expert_window);
         if (config.native_calibration) controller_.seed_serving_prior();
     }
 
@@ -601,6 +695,25 @@ private:
             arms.reprobe_plain_every = dspark::BatchWindowController::explore_every;
             arms.retire_after = 0U;
             arms.probe_drafts = true;
+        }
+        if (c.dynamic_draft_gate) {
+            auto& gate = config.slot_draft_gate;
+            gate.enabled = true;
+            gate.busy_lanes = 5U;
+            gate.busy_rows = 12U;
+            gate.min_lanes = model_data::deepseek_v4_1_flash::drafter::policy::slot_draft_gate::min_lanes;
+            gate.warmup_samples = model_data::deepseek_v4_1_flash::drafter::policy::slot_draft_gate::warmup_samples;
+            gate.ewma_alpha = model_data::deepseek_v4_1_flash::drafter::policy::slot_draft_gate::ewma_alpha;
+            gate.reprobe_interval = model_data::deepseek_v4_1_flash::drafter::policy::slot_draft_gate::reprobe_interval;
+            gate.reprobe_hit_interval = model_data::deepseek_v4_1_flash::drafter::policy::slot_draft_gate::reprobe_hit_interval;
+            gate.margin = model_data::deepseek_v4_1_flash::drafter::policy::slot_draft_gate::margin;
+            gate.routed_experts = static_cast<std::uint32_t>(model_data::deepseek_v4_1_flash::moe::n_routed_experts);
+            gate.active_experts = static_cast<std::uint32_t>(model_data::deepseek_v4_1_flash::moe::num_experts_per_tok);
+            // Architectural weight-byte ratios in units of one TP2 routed expert across all layers
+            // (used only before live measured round costs converge or under exact_schedule; bandwidth cancels).
+            gate.dense_expert_ratio = model_data::deepseek_v4_1_flash::drafter::policy::slot_draft_gate::dense_expert_ratio;
+            gate.draft_fixed_expert_ratio = model_data::deepseek_v4_1_flash::drafter::policy::slot_draft_gate::draft_fixed_expert_ratio;
+            gate.draft_slot_expert_ratio = model_data::deepseek_v4_1_flash::drafter::policy::slot_draft_gate::draft_slot_expert_ratio;
         }
     }
     config.prompt_slice = c.capacity;

@@ -10,18 +10,21 @@
 #include <string>
 
 // Validates a deepseek41 GGUF (and optionally its draft) and prints the derived contract as JSON. With --hash it
-// also hashes the full files (minutes for the target) and applies the SHA-256 admission.
+// also hashes the full files (minutes for the target), enforcing the pinned 1017 SHA-256/size for pinned 1017
+// filenames or when --strict-pin is given, and accepting structurally validated 1214 checkpoints cleanly.
 int main(int argc, char** argv) try {
     std::string target, draft;
     bool hash = false;
+    bool strict_pin = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--hash") hash = true;
+        else if (arg == "--strict-pin") strict_pin = true;
         else if (arg == "--draft" && i + 1 < argc) draft = argv[++i];
         else if (target.empty() && arg.rfind("--", 0) != 0) target = arg;
-        else throw std::invalid_argument("usage: strix-deepseek41-inspect TARGET.gguf [--draft DRAFT.gguf] [--hash]");
+        else throw std::invalid_argument("usage: strix-deepseek41-inspect TARGET.gguf [--draft DRAFT.gguf] [--hash] [--strict-pin]");
     }
-    if (target.empty()) throw std::invalid_argument("usage: strix-deepseek41-inspect TARGET.gguf [--draft DRAFT.gguf] [--hash]");
+    if (target.empty()) throw std::invalid_argument("usage: strix-deepseek41-inspect TARGET.gguf [--draft DRAFT.gguf] [--hash] [--strict-pin]");
 
     using namespace strix::deepseek41;
     register_family();
@@ -63,14 +66,18 @@ int main(int argc, char** argv) try {
                   << ", \"experts\": " << d.n_routed_experts << ", \"top_k\": " << d.num_experts_per_tok << '}';
     }
     if (hash) {
-        const auto admit = [](const std::string& path, PinnedFileKind kind) {
+        bool all_pinned = true;
+        const auto admit = [&](const std::string& path, PinnedFileKind kind) {
             const auto digest = strix::sha256_file_content(path);
-            admit_file(kind, std::filesystem::file_size(path), digest);
+            const auto size = std::filesystem::file_size(path);
+            const bool require_pin = strict_pin || is_pinned_filename(kind, std::filesystem::path(path).filename().string());
+            if (require_pin) admit_file(kind, size, digest);
+            all_pinned = all_pinned && (match_pinned_file(kind, size, digest) != nullptr);
             return strix::model_content_identity_hex(digest);
         };
         std::cout << ",\n  \"admission\": {\"target_sha256\": \"" << admit(target, PinnedFileKind::target_q2) << '"';
         if (!draft.empty()) std::cout << ", \"draft_sha256\": \"" << admit(draft, PinnedFileKind::draft_mxfp4) << '"';
-        std::cout << ", \"admitted\": true}";
+        std::cout << ", \"pinned\": " << (all_pinned ? "true" : "false") << ", \"admitted\": true}";
     }
     std::cout << "\n}\n";
     return 0;

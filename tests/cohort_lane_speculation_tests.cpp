@@ -888,6 +888,39 @@ void test_default_off() {
     check(dec.lane_speculation_steps() == 0 && be.chain_starts[0] == 0, "off: no speculator");
 }
 
+void test_dual_sam_lanes() {
+    for (const auto width : {1U, 2U}) {
+        for (const auto mode : {spec::SamMode::standalone, spec::SamMode::hybrid}) {
+            SpecBackend backend(width, true, true);
+            if (width > 1U) backend.mixed_rows = kRows;
+            auto cfg = spec_config();
+            auto& lane = cfg.lane_speculation;
+            lane.dual_sam.mode = mode;
+            lane.dual_sam.limits = {1025U, 2049U};
+            lane.max_live = width;
+            lane.batch_verify = width > 1U;
+            CohortDecoder decoder(backend, cfg);
+            const auto first = request(1U, kPromptA, 512U);
+            const auto other = request(2U, kPromptB, 169U);
+            decoder.submit(first);
+            if (width > 1U) decoder.submit(other);
+            decoder.run();
+            const auto results = collect(decoder);
+            check(results.at(1).error.empty() && results.at(1).ids == solo(first), "Dual-SAM serial continuation");
+            if (width > 1U)
+                check(results.at(2).error.empty() && results.at(2).ids == solo(other), "Dual-SAM lane isolation");
+            check(results.at(1).accepted > 0U && decoder.lane_speculation_steps() > 0U,
+                  "Dual-SAM accepted copies after warmup");
+            if (mode == spec::SamMode::standalone) {
+                check(backend.chain_starts[0] == 0U && backend.stream_reports == 0U && backend.drafts[0] == 0U,
+                      "standalone must leave the model drafter unopened");
+            } else {
+                check(backend.chain_starts[0] != 0U && backend.drafts[0] != 0U, "hybrid cold start uses the chain");
+            }
+        }
+    }
+}
+
 // Grouped targets prepare each lane, verify the concatenated rows once, then
 // feed each lane its own target selections. Capacity of one row exercises the
 // fallback used when the cohort fills the physical target step.
@@ -1891,6 +1924,18 @@ void test_resident_wide_round() {
         std::optional<unsigned> short_slot;
         bool frontier_miss = false;
         unsigned active_drafted_rounds = 0U, sampled_wide_rounds = 0U, reused_proposals = 0U;
+        // Slots whose request carries a selection policy, and the drafted wide rounds one of them rode as an anchor.
+        std::set<std::uint32_t> selection_slots;
+        unsigned selection_anchor_rounds = 0U;
+        bool bind_selection(std::uint32_t lane, std::uint64_t, const std::shared_ptr<strix::MtpSelectionTransaction>&,
+                            std::span<const std::uint32_t>) override {
+            selection_slots.insert(lane);
+            return false;  // the decoder keeps the selection (no in-pass policy)
+        }
+        void release(std::uint32_t lane) override {
+            selection_slots.erase(lane);
+            SpecBackend::release(lane);
+        }
         unsigned full_context_refreshes = 0U, incremental_context_refreshes = 0U, max_lease_full_refreshes = 0U;
         std::array<std::uint64_t, width> lease_generation{};
         std::array<unsigned, width> lease_full_refreshes{};
@@ -1981,7 +2026,8 @@ void test_resident_wide_round() {
                 }
             }
             const auto bucket = wide_verify_plan().lane_bucket(static_cast<unsigned>(groups.size()));
-            const bool capture = !std::exchange(installed[std::countr_zero(bucket)], true);
+            const auto slot = static_cast<std::size_t>(std::countr_zero(bucket));
+            const bool capture = !std::exchange(installed[slot], true);
             work = {.physical_rows = bucket, .passes = 1U, .captures = unsigned{capture},
                     .replays = unsigned{!capture}, .round_readbacks = 1U, .round_frontier_miss = frontier_miss};
             if (measured_decoder) {
@@ -1991,6 +2037,16 @@ void test_resident_wide_round() {
                     check(std::ranges::all_of(groups, [](const auto& group) {
                         return !group.reads_scores || group.rows == 1U;
                     }) && !reserved.empty(), "sampled anchors share the drafted greedy target");
+                }
+                const auto selects = [&](const CohortGroup& group) {
+                    return selection_slots.contains(group.lane) || group.output == CohortOutput::scores;
+                };
+                if (std::ranges::any_of(groups, selects)) {
+                    ++selection_anchor_rounds;
+                    check(std::ranges::all_of(groups, [&](const auto& group) { return !selects(group) || group.rows == 1U; }) &&
+                          std::ranges::any_of(groups, [](const auto& group) { return group.rows > 1U; }) && !reserved.empty() &&
+                          std::ranges::none_of(reserved, [&](const auto& grant) { return selection_slots.contains(grant.lane); }),
+                          "a selection anchor holds one row and no proposal beside drafted greedy lanes");
                 }
             }
             max_bucket = std::max(max_bucket, bucket);
@@ -2160,6 +2216,88 @@ void test_resident_wide_round() {
         const auto job = churn_request(index);
         check(results.contains(job.id) && results.at(job.id).error.empty() && results.at(job.id).ids == solo(job),
               "C8 churn preserves full IDs, including the sampled anchor neighbours");
+    }
+
+    // One selection lane (a forced token, as a constraint, penalty or thinking-budget closure decides it) among seven
+    // greedy lanes: it rides the wide round as a one-row anchor and the seven keep their drafted wide target. With the
+    // anchor off, the same lane sends every round it is part of to the narrow plan. Both arms emit each request's solo
+    // stream under its policy.
+    struct ForcedToken final : strix::MtpSelectionTransaction {
+        ForcedToken(std::size_t index, std::uint32_t id) : at(index), token(id) {}
+        void reset() override { branch = committed; }
+        void discard() noexcept override { branch = committed; }
+        std::uint32_t select(std::span<const float> row) override {
+            return decide(static_cast<std::uint32_t>(std::ranges::max_element(row) - row.begin()));
+        }
+        std::optional<std::uint32_t> select_known(std::uint32_t greedy, std::uint32_t) override { return decide(greedy); }
+        std::unique_ptr<strix::MtpSelectionReceipt> seal() override {
+            struct Receipt final : strix::MtpSelectionReceipt {
+                Receipt(ForcedToken& transaction, std::size_t end) : owner(transaction), to(end) {}
+                void publish() override { owner.committed = to; }
+                std::size_t size() const noexcept override { return to - owner.committed; }
+                ForcedToken& owner;
+                std::size_t to;
+            };
+            return std::make_unique<Receipt>(*this, branch);
+        }
+        std::uint32_t decide(std::uint32_t greedy) { return branch++ == at ? token : greedy; }
+        std::size_t at, committed = 0U, branch = 0U;
+        std::uint32_t token;
+    };
+    constexpr std::size_t forced_at = 5U;
+    constexpr unsigned selection_index = 0U;
+    const auto anchor_plain = [](unsigned index) {
+        return request(860U + index, {3U, (index + 2U) % kVocab, 1U}, index == selection_index ? 72U : 48U);
+    };
+    for (const bool reads_logits : {false, true}) {
+        const auto forced_token = (solo(anchor_plain(selection_index))[forced_at] + 1U) % kVocab;
+        std::vector<std::uint32_t> forced_stream;
+        {
+            const auto job = anchor_plain(selection_index);
+            auto context = job.prompt;
+            while (forced_stream.size() < job.max_tokens) {
+                const auto id = forced_stream.size() == forced_at ? forced_token : next_id(context);
+                forced_stream.push_back(id);
+                context.push_back(id);
+            }
+        }
+        std::array<unsigned, 2U> anchor_rounds{}, drafted_rounds{};
+        for (const bool anchors : {false, true}) {
+            ResidentBackend backend(8U);
+            auto anchor_config = churn_config;
+            anchor_config.wide_selection_anchors = anchors;
+            CohortDecoder anchor_decoder(backend, anchor_config);
+            backend.measured_decoder = &anchor_decoder;
+            anchor_decoder.set_fake_clock(1.0);
+            std::shared_ptr<ForcedToken> policy;
+            for (unsigned index = 0U; index < 8U; ++index) {
+                auto job = anchor_plain(index);
+                if (index == selection_index) {
+                    job.selection = policy = std::make_shared<ForcedToken>(forced_at, forced_token);
+                    job.selection_reads_logits = reads_logits;
+                }
+                anchor_decoder.submit(std::move(job));
+            }
+            anchor_decoder.run();
+            const auto finished = collect(anchor_decoder);
+            const std::string arm = std::string(reads_logits ? "logit-reading" : "greedy-window") + " selection, anchor " +
+                (anchors ? "on" : "off");
+            for (unsigned index = 0U; index < 8U; ++index) {
+                const auto job = anchor_plain(index);
+                const auto& expected = index == selection_index ? forced_stream : solo(job);
+                check(finished.contains(job.id) && finished.at(job.id).error.empty() && finished.at(job.id).ids == expected,
+                      arm + ": request " + std::to_string(index) + " emits its solo stream under its policy");
+            }
+            check(policy->committed == forced_stream.size(), arm + ": every selected row is published once");
+            anchor_rounds[anchors] = backend.selection_anchor_rounds;
+            drafted_rounds[anchors] = backend.active_drafted_rounds;
+        }
+        const auto counts = " (anchor rounds " + std::to_string(anchor_rounds[1]) + ", drafted rounds on " +
+            std::to_string(drafted_rounds[1]) + ", off " + std::to_string(drafted_rounds[0]) + ")";
+        check(anchor_rounds[0] == 0U && anchor_rounds[1] != 0U,
+              "a selection lane joins drafted wide rounds only as an admitted anchor" + counts);
+        check(drafted_rounds[1] > drafted_rounds[0],
+              "greedy lanes keep the drafted wide target beside a selection lane" + counts);
     }
 
     // Wide route arbiter (rf_refaudit review P2): forced narrow (no wide plan), forced wide (arbiter off) and the
@@ -3286,6 +3424,8 @@ void test_speculation_floor_guard() {
             case Decision::suspended: ++suspended; losing.observe_plain(10.0, 8.0); break;
         }
     }
+    check(plain > 0U && suspended > 0U && floored + plain + suspended == 4000U,
+          "guard: a loss exercises both plain probes and suspension");
     check(!suspension_rounds.empty() &&
           suspension_rounds.front() < 2U + SpeculationFloorGuard::kMinFloorSamples + SpeculationFloorGuard::kLossStreak,
           "guard: a losing width suspends after kMinFloorSamples floored rounds and kLossStreak losing evaluations");
@@ -3793,6 +3933,7 @@ int main(int argc, char** argv) {
         test_adaptive_table_decoder();
         return failures != 0;
     }
+    test_dual_sam_lanes();
     test_speculation_floor_resolver();
     test_speculation_floor_keeps_probe();
     test_speculation_floor_guard();

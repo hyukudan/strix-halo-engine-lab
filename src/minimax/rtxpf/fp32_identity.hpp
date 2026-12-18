@@ -28,6 +28,13 @@ template <class W> F32Job job_of(const W& w, std::uint32_t rows) {
     return {w.trellis, w.suh, w.svh, w.input, w.output, w.bits, rows, 0, 0};
 }
 
+struct DevicePlanCounts {
+    std::uint32_t jobs = 0;
+    std::uint32_t tiles = 0;
+    std::uint32_t tail_jobs = 0;
+    std::uint32_t tail_tiles = 0;
+};
+
 struct GroupedCall {
     const F32Job* jobs_d = nullptr;  // device copy of the job table (laid out by layout_jobs)
     std::uint32_t jobs = 0;
@@ -45,6 +52,10 @@ struct GroupedCall {
     // CUDA: 0 = environment/default (v3.1), 3 = v3, 31 = v3.1 (exact dp4a decode).
     // STRIX_MM_FP32_CORE=3 restores v3. Explicit selection overrides the environment. HIP ignores this field.
     std::uint32_t core_version = 0;
+    // Optional device-side plan (CUDA): when non-null, jobs/tiles/tail_* are read on device without host sync.
+    const DevicePlanCounts* device_counts_d = nullptr;
+    std::uint32_t max_tiles = 0;
+    std::uint32_t max_tail_tiles = 0;
 };
 
 // Pure CUDA selector, also checked without a device. Unrecognized values use v3.1.
@@ -91,5 +102,12 @@ void enqueue_combine(const float* ye, const float* shared, const std::uint32_t* 
 
 // The identity's SwiGLU (portable exp): a[i] = swigluoai(g[i], u[i]) for i < n (a may alias g).
 void enqueue_swiglu(const float* g, const float* u, float* a, std::size_t n, void* stream);
+
+// Device-side MoE route packing and job layout (CUDA, zero host sync, bit-identical FP32 output).
+void enqueue_pack_routes(const std::uint32_t* ids_d, std::uint32_t rows, std::uint32_t experts, std::uint32_t top_e,
+                         std::uint32_t* first_d, std::uint32_t* fill_d, std::uint32_t* maps_d, void* stream);
+void enqueue_plan_moe_jobs(const F32Job* templates_d, const std::uint32_t* first_d, std::uint32_t experts,
+                           std::uint32_t tile_rows, bool split_tail, F32Job* jobs_out_d,
+                           DevicePlanCounts* counts_d, void* stream);
 
 }  // namespace strix::minimax::rtxpf

@@ -13,10 +13,12 @@
 #include "attn_core/banded_flash_prefill.hpp"
 #include "attn_core/index_score_wmma.hpp"
 #include "strix/attn/index_fp4_operands.hpp"
+#include "attn_core/index_scan_tiled.hpp"
 #include "attn_core/select_threshold.hpp"
 #include "attn_core/sparse_flash_wmma.hpp"
 #include "strix/levers.hpp"
 
+#include <atomic>
 #include <cstdlib>
 #include <stdexcept>
 
@@ -104,7 +106,8 @@ __device__ __forceinline__ void rope512(float (&x)[16], const RopeRow& rope, uns
 }
 
 // One wave: the ring entry of one kv row (lane: dims 16 lane .. +15, its 16 code bytes and, even lanes, the scale byte).
-__device__ __forceinline__ void window_entry(const float* kv, const float* norm, const RopeRow& rope, unsigned lane, std::uint8_t* entry) {
+__device__ unsigned short bf_rn(float f);
+__device__ __forceinline__ void window_entry(const float* kv, const float* norm, const RopeRow& rope, unsigned lane, std::uint8_t* entry, std::uint16_t* mirror = nullptr) {
     float x[16];
 #pragma unroll
     for (unsigned i = 0; i < 16; ++i) x[i] = kv[16 * lane + i];
@@ -121,12 +124,25 @@ __device__ __forceinline__ void window_entry(const float* kv, const float* norm,
     for (unsigned i = 0; i < 16; ++i)
         w[i / 4] |= static_cast<std::uint32_t>(e4m3_encode(clampf(x[i] / s, -448.0F, 448.0F))) << (8U * (i % 4));
     *reinterpret_cast<uint4*>(entry + 16 * lane) = make_uint4(w[0], w[1], w[2], w[3]);
-    if ((lane & 1U) == 0U) entry[512 + lane / 2] = static_cast<std::uint8_t>(e + 127);
+    const auto scale = static_cast<std::uint8_t>(e + 127);
+    if ((lane & 1U) == 0U) entry[512 + lane / 2] = scale;
+    if (mirror) {
+        // Decode the stored representation, including its rounded scale.
+        std::uint16_t out[16];
+#pragma unroll
+        for (unsigned i = 0; i < 16; ++i) {
+            const auto code = static_cast<std::uint8_t>(w[i / 4] >> (8U * (i % 4)));
+            out[i] = bf_rn(e4m3_value(code) * e8m0_value(scale));
+        }
+        __builtin_memcpy(mirror + 16U * lane, out, sizeof(out));
+    }
 }
-__device__ __forceinline__ void window_write_body(const WindowView& v, const uint3 bid) {
+__device__ __forceinline__ void window_write_body(const WindowView& v, const uint3 bid, std::uint16_t* mirror = nullptr) {
     DS41_TIMED(0U);
     const unsigned r = bid.x;
-    window_entry(v.kv + r * kHeadDim, v.norm, v.rope[r], threadIdx.x, v.ring + (v.pos[r] % v.capacity) * kWindowEntryBytes);
+    const auto slot = v.pos[r] % v.capacity;
+    window_entry(v.kv + std::size_t{r} * kHeadDim, v.norm, v.rope[r], threadIdx.x, v.ring + slot * kWindowEntryBytes,
+                 mirror ? mirror + slot * kHeadDim : nullptr);
 }
 
 // Ahead (STRIX_DS41_COMPRESS_AHEAD=1, default off): thread tid's index key row of wk is read kAheadSteps steps of 64
@@ -187,8 +203,8 @@ __device__ __forceinline__ void compress_body(const CompressView& v, const uint3
     [[maybe_unused]] uint4 ahead[kAheadSteps][8];
     float x[16];
     if (v.ratio == 2U) {
-        const float* kv = v.kv + r * kHeadDim + 16 * lane;
-        const float* sc = v.score + r * kHeadDim + 16 * lane;
+        const float* kv = v.kv + std::size_t{r} * kHeadDim + 16 * lane;
+        const float* sc = v.score + std::size_t{r} * kHeadDim + 16 * lane;
         if (wave == 0U && r + 1U == v.rows) {  // the pending group after the last row
             const bool pending = (p % 2U) == 0U;
             if constexpr (Fast) {   // both rows read unconditionally, then stored: no load-to-store round trip per element
@@ -210,8 +226,8 @@ __device__ __forceinline__ void compress_body(const CompressView& v, const uint3
         }
         if ((p % 2U) == 0U) return;  // uniform over the block (no barrier passed yet)
         if (wave == 0U) {
-            const float* kv0 = r > 0U ? v.kv + (r - 1U) * kHeadDim + 16 * lane : v.state_in + 16 * lane;
-            const float* sc0 = r > 0U ? v.score + (r - 1U) * kHeadDim + 16 * lane : v.state_in + kHeadDim + 16 * lane;
+            const float* kv0 = r > 0U ? v.kv + std::size_t{r - 1U} * kHeadDim + 16 * lane : v.state_in + 16 * lane;
+            const float* sc0 = r > 0U ? v.score + std::size_t{r - 1U} * kHeadDim + 16 * lane : v.state_in + kHeadDim + 16 * lane;
             float a0[16], b0[16], a1[16], b1[16];
 #pragma unroll
             for (unsigned i = 0; i < 16; ++i) { a0[i] = kv0[i]; b0[i] = sc0[i]; a1[i] = kv[i]; b1[i] = sc[i]; }
@@ -227,7 +243,7 @@ __device__ __forceinline__ void compress_body(const CompressView& v, const uint3
         }
     } else if (wave == 0U) {
 #pragma unroll
-        for (unsigned i = 0; i < 16; ++i) x[i] = v.kv[r * kHeadDim + 16 * lane + i];
+        for (unsigned i = 0; i < 16; ++i) x[i] = v.kv[std::size_t{r} * kHeadDim + 16 * lane + i];
         DS41_CMARK(0U);
     }
     if (wave == 0U) {
@@ -424,15 +440,42 @@ struct Bf16Index {
     }
     __device__ static void init(const Args&, const Ctx&, State&) {}
     __device__ static unsigned tiles(const Args&, const Ctx& c) { return 1U + (c.keys - 1U) / idx::kKeys; }
-    __device__ static bool live(const Args&, const Ctx&, unsigned) { return true; }
-    __device__ static uint4 key_piece(const Args& v, const Ctx& c, unsigned kt, unsigned k, unsigned piece) {
+    __device__ static bool wanted(const Args& v, unsigned row, unsigned key) {
+        if (!v.candidates) return true;
+        namespace bits = ::strix::attn::candidate_bits;
+        const auto stride = bits::row_words(v.max_count, v.block_size);
+        return bits::test(v.candidates + row * stride, key / v.block_size);
+    }
+    __device__ static bool live(const Args& v, const Ctx& c, unsigned kt) {
+        if (!v.candidates) return true;
+        const unsigned first = kt * idx::kKeys;
+        for (unsigned r = c.row; r < c.row + c.rows; ++r) {
+            const unsigned end = min(first + idx::kKeys, keys(v, r));
+            for (unsigned k = first; k < end; k += v.block_size - k % v.block_size)
+                if (wanted(v, r, k)) return true;
+        }
+        return false;
+    }
+    // Eight FP4 codes share one scale. Keep them packed across the WMMA fragment.
+    struct RawKeyPiece { std::uint8_t bytes[5]; };
+    __device__ static RawKeyPiece fetch_key_piece(const Args& v, const Ctx& c, unsigned kt, unsigned k, unsigned piece) {
         const unsigned key = kt * idx::kKeys + k;
-        if (key >= c.keys) return make_uint4(0, 0, 0, 0);
-        const auto* src = v.idx_cache + std::size_t{key} * kIdxEntryBytes;
+        RawKeyPiece raw{};
+        if (key < c.keys) {
+            const auto* src = v.idx_cache + std::size_t{key} * kIdxEntryBytes;
+            __builtin_memcpy(raw.bytes, src + piece * 4U, 4U);
+            raw.bytes[4] = src[kIdxDim / 2U + piece / 4U];
+        }
+        return raw;
+    }
+    __device__ static uint4 pack_key_piece(const Args&, const RawKeyPiece& raw) {
         std::uint16_t b[8];
 #pragma unroll
-        for (unsigned i = 0; i < 8U; ++i) b[i] = ::strix::attn::index_key_bf16(src, piece * 8U + i);
+        for (unsigned i = 0; i < 8U; ++i) b[i] = ::strix::attn::index_key_bf16(raw.bytes, i, 8U);
         return __builtin_bit_cast(uint4, b);
+    }
+    __device__ static uint4 key_piece(const Args& v, const Ctx& c, unsigned kt, unsigned k, unsigned piece) {
+        return pack_key_piece(v, fetch_key_piece(v, c, kt, k, piece));
     }
     __device__ static void tile_begin(const Args&, const Ctx&, State&, unsigned) {}
     __device__ static void fragment(const Args& v, const Ctx& c, State&, unsigned kt, unsigned kf, const idx::Acc (&dots)[2]) {
@@ -447,7 +490,7 @@ struct Bf16Index {
             for (unsigned h = 0; h < 8U; ++h)
                 score = fmaf(fmaxf(dots[f][h], 0.0F), q.w[f * 16U + 2U * h + lane / 16U], score);
         score += __shfl_xor(score, 16, 32);
-        if (lane < 16U && t < keys(v, r)) v.scores[std::size_t{r} * v.max_count + t] = score;
+        if (lane < 16U && t < keys(v, r) && wanted(v, r, t)) v.scores[std::size_t{r} * v.max_count + t] = score;
     }
     __device__ static void tile_end(const Args&, const Ctx&, State&, unsigned) {}
 };
@@ -481,10 +524,8 @@ __device__ __forceinline__ void index_qprep_body(const IndexView& v, const uint3
     if ((part & 1U) == 0U) out.qs[h][part / 2] = s;
     if (tid < kIdxHeads) out.w[tid] = v.w[r * kIdxHeads + tid] * kIdxWeightScale;
 }
-// Scores: thread = position; its key decoded once, then every row in turn (each row's arithmetic unchanged). The
-// rows' quantised queries are wave-uniform and no global store precedes their reads, so they come in with scalar
-// loads (the dot products take them as scalar operands); scores wait in LDS and are stored after every kMaxRows rows
-// (calls of up to kMaxCallRows rows: the key is still decoded once).
+// Each thread decodes one position for its block's group of up to kMaxRows queries.
+// Queries are wave-uniform. Buffer scores in LDS until all scalar query loads finish.
 // With IndexView::candidates (a candidate user) position t is scored for row r only if its block is one of the row's
 // candidates, and its key is read only if some row scores it; every other score stays unwritten (select never reads it).
 __device__ __forceinline__ void index_scores_body(const IndexView& v, const uint3 bid) {
@@ -493,14 +534,18 @@ __device__ __forceinline__ void index_scores_body(const IndexView& v, const uint
     const unsigned tid = threadIdx.x;
     const std::uint64_t t = static_cast<std::uint64_t>(bid.x) * 256U + tid;
     if (t >= v.max_count) return;
-    const std::uint8_t* cand = v.candidates;
-    const std::size_t cand_stride = cand != nullptr ? (v.max_count + v.block_size - 1U) / v.block_size : 0U;
+    namespace bits = ::strix::attn::candidate_bits;
+    const bits::Word* cand = v.candidates;
+    const std::size_t cand_stride = cand != nullptr ? static_cast<std::size_t>(bits::row_words(v.max_count, v.block_size)) : 0U;
     const auto wanted = [&](unsigned r) {
-        return t < (v.pos[r] + 1U) / v.ratio && (cand == nullptr || cand[r * cand_stride + t / v.block_size] != 0U);
+        return t < (v.pos[r] + 1U) / v.ratio &&
+               (cand == nullptr || bits::test(cand + r * cand_stride, static_cast<std::uint32_t>(t / v.block_size)));
     };
+    const unsigned r0 = bid.y * kMaxRows;
+    const unsigned nr = v.rows - r0 < kMaxRows ? v.rows - r0 : kMaxRows;
     if (cand != nullptr) {
         bool any = false;
-        for (unsigned r = 0; r < v.rows && !any; ++r) any = wanted(r);
+        for (unsigned r = r0; r < r0 + nr && !any; ++r) any = wanted(r);
         if (!any) return;
     }
     const QPrep* prep = static_cast<const QPrep*>(v.qprep);
@@ -517,34 +562,89 @@ __device__ __forceinline__ void index_scores_body(const IndexView& v, const uint
 #pragma unroll
     for (unsigned b = 0; b < 4; ++b) ks[b] = e8m0_value(static_cast<std::uint8_t>(sc >> (8U * b)));
 #pragma unroll 1
-    for (unsigned r0 = 0; r0 < v.rows; r0 += kMaxRows) {
-        const unsigned nr = v.rows - r0 < kMaxRows ? v.rows - r0 : kMaxRows;
-#pragma unroll 1
-        for (unsigned rr = 0; rr < nr; ++rr) {
-            if (cand != nullptr && !wanted(r0 + rr)) continue;
-            const QPrep& q = prep[r0 + rr];
-            float score = 0.0F;
+    for (unsigned rr = 0; rr < nr; ++rr) {
+        if (cand != nullptr && !wanted(r0 + rr)) continue;
+        const QPrep& q = prep[r0 + rr];
+        float score = 0.0F;
 #pragma unroll 2
-            for (unsigned h = 0; h < kIdxHeads; ++h) {
+        for (unsigned h = 0; h < kIdxHeads; ++h) {
+            float term[4];
+#pragma unroll
+            for (unsigned b = 0; b < 4; ++b) {
+                int dot = 0;
+#pragma unroll
+                for (unsigned i = 0; i < 8; ++i) dot = STRIX_HIP_SUDOT4(true, q.qv[h][8 * b + i], true, kv8[8 * b + i], dot, false);
+                term[b] = ((static_cast<float>(dot) * q.qs[h][b]) * ks[b]) * 0.25F;
+            }
+            const float d = ((term[0] + term[1]) + term[2]) + term[3];
+            score = fmaf(fmaxf(d, 0.0F), q.w[h], score);
+        }
+        out_s[rr][tid] = score;
+    }
+    for (unsigned rr = 0; rr < nr; ++rr) {
+        const unsigned r = r0 + rr;
+        if (cand != nullptr ? wanted(r) : t < (v.pos[r] + 1U) / v.ratio) v.scores[r * v.max_count + t] = out_s[rr][tid];
+    }
+}
+// STRIX_DS41_IDX_SCAN_TILE (opt-in, EXACT schedule): index_scores_body's scores over the shared cache-aware tile
+// (attn_core/index_scan_tiled.hpp, tile from strix/attn/index_scan_plan.hpp). The adapter supplies the E2M1 key decode
+// and index_scores_body's score expression for one (row, key) pair; the stores are its conditions.
+struct Ds41IndexScan {
+    using View = IndexView;
+    struct Key { int kv8[32]; float ks[4]; };
+#if defined(STRIX_DS41_ATTN_TIMING)
+    struct Scope : BlockTimer { __device__ Scope() : BlockTimer(3U) {} };
+#else
+    struct Scope {};
+#endif
+    __device__ static std::uint64_t max_keys(const View& v) { return v.max_count; }
+    __device__ static unsigned rows(const View& v) { return v.rows; }
+    __device__ static std::uint64_t count(const View& v, unsigned r) { return (v.pos[r] + 1U) / v.ratio; }
+    __device__ static bool filtered(const View& v) { return v.candidates != nullptr; }
+    __device__ static bool wanted(const View& v, unsigned r, std::uint64_t t) {
+        namespace bits = ::strix::attn::candidate_bits;
+        if (t >= count(v, r)) return false;
+        if (v.candidates == nullptr) return true;
+        const auto stride = static_cast<std::size_t>(bits::row_words(v.max_count, v.block_size));
+        return bits::test(v.candidates + r * stride, static_cast<std::uint32_t>(t / v.block_size));
+    }
+    __device__ static void load(const View& v, std::uint64_t t, bool live, Key& k) {
+        // a key that is not live is never stored: zero operands, no read
+        const std::uint32_t* e = reinterpret_cast<const std::uint32_t*>(v.idx_cache + (live ? t : 0U) * kIdxEntryBytes);
+#pragma unroll
+        for (unsigned i = 0; i < 16; ++i) {
+            const std::uint32_t w = live ? e[i] : 0U;
+            k.kv8[2 * i] = static_cast<int>(e2m1x4_to_i8(w & 0xFFFFU));
+            k.kv8[2 * i + 1] = static_cast<int>(e2m1x4_to_i8(w >> 16U));
+        }
+        const std::uint32_t sc = live ? e[16] : 0U;
+#pragma unroll
+        for (unsigned b = 0; b < 4; ++b) k.ks[b] = e8m0_value(static_cast<std::uint8_t>(sc >> (8U * b)));
+    }
+    template <unsigned K>
+    __device__ static void scores(const View& v, unsigned r, const Key (&key)[K], float (&score)[K]) {
+        const QPrep& q = static_cast<const QPrep*>(v.qprep)[r];
+#pragma unroll
+        for (unsigned k = 0; k < K; ++k) score[k] = 0.0F;
+#pragma unroll 2
+        for (unsigned h = 0; h < kIdxHeads; ++h) {
+#pragma unroll
+            for (unsigned k = 0; k < K; ++k) {  // index_scores_body's chain for key k
                 float term[4];
 #pragma unroll
                 for (unsigned b = 0; b < 4; ++b) {
                     int dot = 0;
 #pragma unroll
-                    for (unsigned i = 0; i < 8; ++i) dot = STRIX_HIP_SUDOT4(true, q.qv[h][8 * b + i], true, kv8[8 * b + i], dot, false);
-                    term[b] = ((static_cast<float>(dot) * q.qs[h][b]) * ks[b]) * 0.25F;
+                    for (unsigned i = 0; i < 8; ++i) dot = STRIX_HIP_SUDOT4(true, q.qv[h][8 * b + i], true, key[k].kv8[8 * b + i], dot, false);
+                    term[b] = ((static_cast<float>(dot) * q.qs[h][b]) * key[k].ks[b]) * 0.25F;
                 }
                 const float d = ((term[0] + term[1]) + term[2]) + term[3];
-                score = fmaf(fmaxf(d, 0.0F), q.w[h], score);
+                score[k] = fmaf(fmaxf(d, 0.0F), q.w[h], score[k]);
             }
-            out_s[rr][tid] = score;
-        }
-        for (unsigned rr = 0; rr < nr; ++rr) {
-            const unsigned r = r0 + rr;
-            if (cand != nullptr ? wanted(r) : t < (v.pos[r] + 1U) / v.ratio) v.scores[r * v.max_count + t] = out_s[rr][tid];
         }
     }
-}
+    __device__ static void store(const View& v, unsigned r, std::uint64_t t, float score) { v.scores[r * v.max_count + t] = score; }
+};
 
 // ---- deterministic top-k: the shared Threshold select schedule (src/attn_core/select_threshold.hpp): radix threshold
 // over order keys, ordered compaction, candidate-block pass, two-level slice / merge for long rows (max_count > kSelSlice).
@@ -1007,10 +1107,13 @@ __device__ __forceinline__ void attention_tile(const void* tile, unsigned cnt, u
     if (mark) DS41_CMARK(3U);
 }
 // Combine of one (row, head) in chunk order, sink, 1 / L, inverse RoPE. Sel (STRIX_DS41_ATTN_LEAN 3): exp_f_sel, the same
-// polynomial with the range tests as selects.
-template <bool Sel = false>
-__device__ __forceinline__ void attention_combine_head(const AttentionView& v, unsigned r, unsigned h, unsigned lane, unsigned chunks) {
-    const float* part = v.partial + (static_cast<std::size_t>(r) * v.heads + h) * kMaxChunks * (2 + kHeadDim);
+// polynomial with the range tests as selects. Slots: chunk slots per (row, head) in v.partial (kMaxChunks; the flash
+// form's single partial: 1, a compact R x heads x (2 + 512) scratch).
+template <bool Sel = false, unsigned Slots = kMaxChunks>
+__device__ __forceinline__ void attention_combine_head(const AttentionView& v, unsigned r, unsigned h, unsigned lane, unsigned chunks,
+                                                      const float* local = nullptr) {
+    static_assert(Slots >= 1U && Slots <= kMaxChunks, "chunk slots of the partial");
+    const float* part = local ? local : v.partial + (static_cast<std::size_t>(r) * v.heads + h) * Slots * (2 + kHeadDim);
     // every chunk's (m, l) and the lane's 16 accumulators are loaded at once (one memory round trip), then combined
     // in chunk order
     float mc[kMaxChunks], lc[kMaxChunks], pa[kMaxChunks][16], mm = -__builtin_inff();
@@ -1018,7 +1121,8 @@ __device__ __forceinline__ void attention_combine_head(const AttentionView& v, u
     for (unsigned c = 0; c < kMaxChunks; ++c) {
         if (c < chunks) {
             const float* pc = part + c * (2 + kHeadDim);
-            mc[c] = pc[0]; lc[c] = pc[1];
+            mc[c] = local ? pc[0] * 0.6931471805599453F : pc[0];
+            lc[c] = pc[1];
 #pragma unroll
             for (unsigned i = 0; i < 16; ++i) pa[c][i] = pc[2 + 16 * lane + i];
         }
@@ -1042,9 +1146,10 @@ __device__ __forceinline__ void attention_combine_head(const AttentionView& v, u
     for (unsigned i = 0; i < 16; ++i) acc[i] = acc[i] / lsum;
     rope512(acc, v.rope[r], lane, true);
     const std::size_t at = (static_cast<std::size_t>(r) * v.heads + h) * kHeadDim + 16 * lane;
-    float* out = v.o + at;
+    if (Slots != 1U || v.o) {
 #pragma unroll
-    for (unsigned i = 0; i < 16; ++i) out[i] = acc[i];
+        for (unsigned i = 0; i < 16; ++i) v.o[at + i] = acc[i];
+    }
     if (v.codes == nullptr) return;
     // A8 of the 32-value group held by lanes 2k, 2k + 1 (16 values each), quantize_a8's bits: the order-free maximum
     // of |y|, delta = amax / 127 (1 for a zero or tiny group), code = rint(y / delta) clamped to +-127, exact sum.
@@ -1403,7 +1508,9 @@ __device__ __forceinline__ uint3 segment_block(const SegmentLaunch<View>& s, uns
 }
 __device__ __forceinline__ uint3 own_block() { return make_uint3(blockIdx.x, blockIdx.y, blockIdx.z); }
 
-__global__ __launch_bounds__(32) void window_write_kernel(WindowView v) { window_write_body(v, own_block()); }
+__global__ __launch_bounds__(32) void window_write_kernel(WindowView v, std::uint16_t* mirror) {
+    window_write_body(v, own_block(), mirror);
+}
 __global__ __launch_bounds__(32) void window_write_seg_kernel(SegmentLaunch<WindowView> s) {
     unsigned k;
     const uint3 b = segment_block(s, k);
@@ -1515,10 +1622,20 @@ static void check_window(const WindowView& v) {
     check_rows(v.rows);
     if (v.capacity < kWindow + v.rows) throw std::invalid_argument("ds41 window ring capacity");
 }
+void enqueue_window_slab(const WindowView& v, std::uint16_t* mirror, hipStream_t stream) {
+    if (!v.rows || v.capacity < kWindow || v.rows > v.capacity - kWindow)
+        throw std::invalid_argument("ds41 window slab capacity");
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, window_write_kernel, dim3(v.rows), dim3(32), 0, stream, v, mirror);
+    hip_check(hipGetLastError(), "ds41 window slab");
+}
 void enqueue_window_write(const WindowView& v, hipStream_t stream) {
     check_window(v);
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, window_write_kernel, dim3(v.rows), dim3(32), 0, stream, v);
-    hip_check(hipGetLastError(), "ds41 window write");
+    enqueue_window_slab(v, nullptr, stream);
+}
+void enqueue_window_write_bulk(const WindowView& v, hipStream_t stream, std::uint16_t* mirror) {
+    if (v.rows == 0U || v.capacity < kWindow || v.rows > v.capacity) throw std::invalid_argument("ds41 window write bulk: rows/capacity");
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, window_write_kernel, dim3(v.rows), dim3(32), 0, stream, v, mirror);
+    hip_check(hipGetLastError(), "ds41 window write bulk");
 }
 int compress_ahead_mode = -1;  // set_compress_ahead: 0 / 1; -1 = STRIX_DS41_COMPRESS_AHEAD
 void set_compress_ahead(int mode) { compress_ahead_mode = mode; }
@@ -1544,20 +1661,65 @@ void enqueue_compress(const CompressView& v, hipStream_t stream) {
     else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(compress_kernel<false, false>), dim3(v.rows), dim3(128), 0, stream, v);
     hip_check(hipGetLastError(), "ds41 compress");
 }
+void enqueue_compress_bulk(const CompressView& v, hipStream_t stream) {
+    if (v.rows == 0U || (v.ratio != 1U && v.ratio != 2U)) throw std::invalid_argument("ds41 compress bulk: rows/ratio");
+    const int form = compress_form();
+    if (form == 2) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(compress_kernel<false, true>), dim3(v.rows), dim3(128), 0, stream, v);
+    else if (form == 1) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(compress_kernel<true, false>), dim3(v.rows), dim3(128), 0, stream, v);
+    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(compress_kernel<false, false>), dim3(v.rows), dim3(128), 0, stream, v);
+    hip_check(hipGetLastError(), "ds41 compress bulk");
+}
 static void check_index(const IndexView& v) {
     check_rows(v.rows);
+    if (v.candidates && !v.block_size) throw std::invalid_argument("ds41 index candidate block size");
     if (v.qprep == nullptr) throw std::invalid_argument("ds41 index scores: IndexView::qprep scratch (rows x kIdxPrepBytes) is required");
+}
+// ---- STRIX_DS41_IDX_SCAN_TILE: cache-aware tile of the scalar scores (strix/attn/index_scan_plan.hpp) ----
+namespace {
+int index_scan_tile_mode = -1;
+constexpr ::strix::attn::index_scan::Tile incumbent_scan_tile() { return {kMaxRows, 1U}; }
+// The current device's cache and compute units, read once per device (no device size is compiled in).
+::strix::attn::index_scan::DeviceFacts scan_device_facts() {
+    constexpr int kDevices = 16;
+    static std::atomic<std::uint64_t> cache[kDevices]{};
+    static std::atomic<unsigned> units[kDevices]{};
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= kDevices) return {};
+    const auto d = static_cast<std::size_t>(dev);
+    if (units[d].load(std::memory_order_relaxed) == 0U) {
+        int l2 = 0, cu = 0;
+        if (hipDeviceGetAttribute(&l2, hipDeviceAttributeL2CacheSize, dev) != hipSuccess ||
+            hipDeviceGetAttribute(&cu, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess || l2 <= 0 || cu <= 0)
+            return {};
+        cache[d].store(static_cast<std::uint64_t>(l2), std::memory_order_relaxed);
+        units[d].store(static_cast<unsigned>(cu), std::memory_order_relaxed);
+    }
+    return {cache[d].load(std::memory_order_relaxed), units[d].load(std::memory_order_relaxed)};
+}
+::strix::attn::index_scan::Tile scan_tile_of(const IndexView& v) {
+    if (!index_scan_tile() || v.max_count == 0U) return incumbent_scan_tile();
+    const ::strix::attn::index_scan::ScanShape shape{v.rows, v.max_count, kIdxEntryBytes, static_cast<unsigned>(sizeof(QPrep))};
+    return ::strix::attn::index_scan::plan(shape, scan_device_facts(), kMaxRows, ::strix::attn_core::idx_scan::kScanThreads);
+}
+}  // namespace
+void set_index_scan_tile(int mode) { index_scan_tile_mode = mode; }
+bool index_scan_tile() {
+    static strix::lever_cache<bool> env{[] { return strix::ds41::idx_scan_tile_default(); }};
+    return index_scan_tile_mode < 0 ? env.get() : index_scan_tile_mode != 0;
 }
 void enqueue_index_scores(const IndexView& v, hipStream_t stream) {
     check_rows(v.rows);
     if (v.max_count == 0U) return;
     check_index(v);
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, index_qprep_kernel, dim3(v.rows), dim3(256), 0, stream, v);
-    if (v.tensor_scores && v.candidates == nullptr) {
-        idx::launch<Bf16Index>(v, idx::wmma_split((v.max_count + idx::kKeys - 1U) / idx::kKeys),
-                               (v.rows + idx::kWaves - 1U) / idx::kWaves, stream);
+    if (v.tensor_scores) {
+        const auto split = idx::wmma_split((v.max_count + idx::kKeys - 1U) / idx::kKeys);
+        const auto groups = (v.rows + idx::kWaves - 1U) / idx::kWaves;
+        idx::launch<Bf16Index, true>(v, split, groups, stream);
+    } else if (const auto tile = scan_tile_of(v); tile != incumbent_scan_tile()) {
+        ::strix::attn_core::idx_scan::launch<Ds41IndexScan>(v, tile, v.max_count, v.rows, stream);
     } else {
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, index_scores_kernel, dim3((v.max_count + 255U) / 256U), dim3(256), 0, stream, v);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, index_scores_kernel, dim3((v.max_count + 255U) / 256U, (v.rows + kMaxRows - 1U) / kMaxRows), dim3(256), 0, stream, v);
     }
     hip_check(hipGetLastError(), "ds41 index scores");
 }
@@ -1608,9 +1770,10 @@ bool index_direct() {
 }
 void set_attention_segment_hpw(int mode) { attention_segment_hpw_mode = mode; }
 void set_attention_min_blocks(unsigned blocks) { attention_min_blocks_value = blocks; }
-// the grid size below which a call takes fewer heads per wave (STRIX_DS41_ATTN_MIN_BLOCKS, default 40: one per two CUs)
+// the grid size below which a call takes fewer heads per wave (STRIX_DS41_ATTN_MIN_BLOCKS, default 10: activates
+// hpw=4 VOPD QK ASM on TP2 32-head decode at R=1..3 where 10 chunks x 1 head-group x R = 10..30 blocks; exact bits)
 static unsigned attention_min_blocks() {
-    static strix::lever_cache<unsigned> env{[] { const char* e = ::strix::levers::raw("STRIX_DS41_ATTN_MIN_BLOCKS"); return e != nullptr && e[0] != 0 ? static_cast<unsigned>(std::strtoul(e, nullptr, 10)) : 40U; }};
+    static strix::lever_cache<unsigned> env{[] { const char* e = ::strix::levers::raw("STRIX_DS41_ATTN_MIN_BLOCKS"); return e != nullptr && e[0] != 0 ? static_cast<unsigned>(std::strtoul(e, nullptr, 10)) : 10U; }};
     return attention_min_blocks_value != 0U ? attention_min_blocks_value : env.get();
 }
 static bool attention_segment_hpw() {
@@ -1764,7 +1927,11 @@ void enqueue_attention_flash_mirror(const KeyMirrorView& v, hipStream_t stream) 
     hip_check(hipGetLastError(), "ds41 flash mirror");
 }
 void enqueue_attention_flash_prefill(const AttentionView& v, hipStream_t stream) {
-    (void)attention_hpw(v);  // the incumbent view checks
+    // the incumbent view checks but the call's row limit: a flash work-group reads only its row (one call covers a run of
+    // a chunk's windows, strix/ds41_flash_runs.hpp); the partial is compact (R x heads x (2 + 512))
+    if (v.rows == 0U || v.rows > kFlashMaxCallRows) throw std::invalid_argument("ds41 flash attention: rows 1..kFlashMaxCallRows");
+    if (v.capacity < kWindow + v.rows || (v.idx_count != nullptr && v.topk > kTopK)) throw std::invalid_argument("ds41 attention capacity / topk");
+    if (v.heads == 0U || v.heads > kHeads || v.heads % kAttnMinBlockHeads != 0U) throw std::invalid_argument("ds41 attention heads: multiple of 8, at most 64");
     if (v.heads % 32U != 0U) throw std::invalid_argument("ds41 flash attention: heads must be a multiple of 32");
     if (v.kv != nullptr || v.ring_out != nullptr) throw std::invalid_argument("ds41 flash attention: no window fold");
     if (v.ring16 == nullptr || (v.idx_count != nullptr && v.kv16 == nullptr)) throw std::invalid_argument("ds41 flash attention: key mirrors");
@@ -1772,6 +1939,18 @@ void enqueue_attention_flash_prefill(const AttentionView& v, hipStream_t stream)
     // a floored list (policy ds41-decoder-replay-bounded-v1) is never longer
     const unsigned max_keys = kWindow + (v.idx_count != nullptr ? v.topk : 0U);
     using strix::attn_core::sparse::launch_flash_rows;
+    if (!v.partial) {
+        if (!v.o && !v.codes) throw std::invalid_argument("ds41 flash attention: missing output");
+        const auto launch = [&]<class Policy>() {
+            launch_flash_rows<FlashPostHead<Policy>, 32U>(v, v.rows * (v.heads / 32U), stream, max_keys);
+        };
+        if (v.key_floor != 0U && v.q16) launch.template operator()<FlashAttentionFloorQ16Policy>();
+        else if (v.key_floor != 0U) launch.template operator()<FlashAttentionFloorPolicy>();
+        else if (v.q16) launch.template operator()<FlashAttentionQ16Policy>();
+        else launch.template operator()<FlashAttentionPolicy>();
+        hip_check(hipGetLastError(), "flash attention post head");
+        return;
+    }
     if (v.key_floor != 0U && v.q16 != nullptr)  // bounded replay + q16 query image
         launch_flash_rows<FlashAttentionFloorQ16Policy, 32U>(v, v.rows * (v.heads / 32U), stream, max_keys);
     else if (v.key_floor != 0U)  // policy ds41-decoder-replay-bounded-v1: the floored instantiation
@@ -1854,7 +2033,7 @@ void enqueue_index_scores_segments(std::span<const IndexView> views, hipStream_t
     }, [](const IndexView& v) { return v.max_count == 0U ? dim3(0) : dim3(v.rows); });
     for_segments(views, [&](const SegmentBatch<IndexView>& b) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, index_scores_seg_kernel, dim3(b.blocks()), dim3(256), 0, stream, b.s);
-    }, [](const IndexView& v) { return dim3((v.max_count + 255U) / 256U); });
+    }, [](const IndexView& v) { return dim3((v.max_count + 255U) / 256U, (v.rows + kMaxRows - 1U) / kMaxRows); });
     hip_check(hipGetLastError(), "ds41 index scores (segments)");
 }
 void enqueue_select_direct_segments(std::span<const SelectView> views, hipStream_t stream) {

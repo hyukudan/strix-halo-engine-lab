@@ -3,9 +3,14 @@
 // SSE), tool calls, stop strings, Anthropic messages (plain and events), errors and API keys,
 // two concurrent clients through the FIFO queue, and cancellation when a client disconnects.
 #include "strix/power/sampler.hpp"
+#include "strix/qwen35/serve_policy.hpp"
+#include "strix/levers.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/constraint_selection.hpp"
+#include "strix/serve/serial_target.hpp"
+#include "strix/serve/request_fields.hpp"
 
+#include "strix/serve/reasoning_effort.hpp"
 #include <algorithm>
 #include <array>
 #include <limits>
@@ -136,9 +141,12 @@ public:
         const bool progress = prompt.find("PROGRESS") != std::string::npos;
         if (progress) {
             const auto total = static_cast<std::uint64_t>(job.prompt.size());
-            for (std::uint64_t step = 0; step <= 4; ++step) {
-                if (job.on_progress) job.on_progress({GenerationPhase::prefill, (total - 1) * step / 4, 1, total});
-                std::this_thread::sleep_for(std::chrono::milliseconds(240));
+            // Progress is coalesced without a wakeup. Report faster than the
+            // 200 ms ticket poll, over more than two keepalive intervals.
+            constexpr std::uint64_t steps = 8;
+            for (std::uint64_t step = 0; step <= steps; ++step) {
+                if (job.on_progress) job.on_progress({GenerationPhase::prefill, (total - 1) * step / steps, 1, total});
+                std::this_thread::sleep_for(std::chrono::milliseconds(135));
             }
         }
         if (prompt.find("SLOW") != std::string::npos) std::this_thread::sleep_for(std::chrono::milliseconds(750));
@@ -147,6 +155,10 @@ public:
         if (prompt.find("TOOL") != std::string::npos)
             script = "Need weather.\n</think>\n\nChecking.\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n"
                      "<parameter=days>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>";
+        if (prompt.find("TWO_TOOLS") != std::string::npos)
+            script = "Ignore <tool_call> in reasoning</think>Calls.<tool_call><function=get_weather>"
+                     "<parameter=days>1</parameter><parameter=days>2</parameter></function></tool_call>"
+                     "<tool_call><function=get_weather><parameter=city>Oslo</parameter></function></tool_call><|im_end|>";
         if (prompt.find("LONG") != std::string::npos) { script.clear(); for (int i = 0; i < 400; ++i) script += "word "; }
         // A cancelled stream must remain active well past its first response frame even on a heavily loaded CI runner.
         if (prompt.find("LONG_ABORT") != std::string::npos) { script.clear(); for (int i = 0; i < 4000; ++i) script += "word "; }
@@ -154,6 +166,15 @@ public:
         if (prompt.find("IMITATE") != std::string::npos)  // a history with an earlier call: the model repeats it
             script = "Need weather.\n</think>\n\nChecking.\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n"
                      "</function>\n</tool_call><|im_end|>";
+        if (prompt.find("DSML_TEST") != std::string::npos)
+            script = "Reason</think>Checking.<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"weather\">\n"
+                     "</｜DSML｜ invoke>\n</｜DSML｜ calls><|im_end|>";
+        if (prompt.find("FANOUT") != std::string::npos) {
+            if (!job.fork_frontier && prompt.find("Plan the answer") != std::string::npos)
+                script = "Once</think>1. A\n2. B<|im_end|>";
+            else if (job.fork_frontier)
+                script = prompt.find("section 1 (") != std::string::npos ? "First<|im_end|>" : "Second<|im_end|>";
+        }
         const auto ids = tokenizer_->encode(script, true);
         GenerationStats stats;
         stats.prompt_tokens = job.prompt.size();
@@ -163,6 +184,7 @@ public:
         std::vector<float> logits;
         if (job.sampling.temperature > 0) {
             sampler.emplace(token_sampling_policy(job.sampling), strix::TokenSamplerOptions{});
+            sampler->history = job.sampling.history;
             logits.assign(tokenizer_->vocab_size(), -10000.0F);
             stats.sampling = "sampling-v1";
         }
@@ -329,6 +351,7 @@ struct Reply { int status = 0; std::string headers, body; bool aborted = false; 
 Reply http(std::uint16_t port, const std::string& method, const std::string& path, const std::string& body,
     const std::string& extra = {}, std::size_t abort_after = 0, std::atomic<bool>* headers_seen = nullptr) {
     const TestSocket fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd == invalid_socket) return {};
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_port = htons(port);
@@ -1114,6 +1137,11 @@ void test_ollama_contract(std::uint16_t port, const std::string& auth, ScriptedE
     check(post("/api/embed", R"({"model":"test-model","input":"x"})").status == 501, "ollama embed refused (no embedding engine)");
     check(post("/api/pull", R"({"model":"x"})").status == 501 && http(port, "DELETE", "/api/delete", "{}", auth).status == 501, "ollama management refused");
     check(post("/api/nope", "{}").status == 404, "ollama unknown route");
+    for (const char* path : {"/api/chat", "/api/generate"}) {
+        const auto refused = post(path, R"({"model":"test-model","options":{"moe_norm_scale":"eq4"}})");
+        check(refused.status == 400 && refused.body.find("options.moe_norm_scale") != std::string::npos,
+              "MoE overrides refused before protocol translation");
+    }
     const auto mirostat = post("/api/chat", R"({"model":"test-model","messages":[{"role":"user","content":"hi"}],"options":{"mirostat":2}})");
     check(mirostat.status == 400 && error_of(mirostat).find("mirostat") != std::string::npos, "ollama refuses result-changing options it cannot execute");
     check(post("/api/chat", R"({"model":"test-model","messages":[{"role":"user","content":"hi"}],"options":{"bogus":1}})").status == 400, "ollama unknown option");
@@ -1199,7 +1227,182 @@ void test_ollama_contract(std::uint16_t port, const std::string& auth, ScriptedE
     check(bytes > 0 && us < 200.0, "ollama re-encode cost per token frame");
 }
 
+void test_serial_target_rows() {
+    struct Target final : strix::SerialGreedyStepBackend {
+        std::vector<std::uint32_t> inputs;
+        std::uint64_t state_rows = 0;
+        std::vector<float> execute(std::uint32_t token, std::uint64_t position) override {
+            check(position == inputs.size(), "serial target consumes each row once");
+            inputs.push_back(token);
+            std::vector<float> logits(8, -1.0F);
+            logits.at((token + 1U) % 8U) = 2.0F;
+            return logits;
+        }
+        void execute_state(std::uint32_t token, std::uint64_t position) override {
+            ++state_rows;
+            (void)execute(token, position);
+        }
+        std::optional<strix::GreedyPrefixRestore> try_restore_greedy_prefix(const strix::SerialGreedyRequest&) override {
+            throw std::logic_error("serial target must not attempt a prefix restore");
+        }
+    } target;
+    const std::uint32_t prompt[]{5, 1, 2};
+    const strix::SerialGreedyRequest request{prompt, 8, 8, 5, 5};
+    for (const bool sample : {false, true}) {
+        target.inputs.clear();
+        target.state_rows = 0;
+        strix::TokenSampler sampler({1.0F, 1U, 1.0F, 0.0F, 37U}, {});
+        SerialTargetRows rows(target, sample ? &sampler : nullptr, nullptr);
+        std::vector<std::uint32_t> emitted;
+        std::vector<GenerationProgress> progress;
+        const auto final = run_serial_target(rows, request,
+            [&](std::uint32_t token) { emitted.push_back(token); return true; },
+            [&](const GenerationProgress& update) { progress.push_back(update); });
+        check(final == 5 && target.state_rows == 2 && target.inputs == std::vector<std::uint32_t>({5,1,2,3,4}) &&
+              emitted == std::vector<std::uint32_t>({3,4,5}), "fresh serial target stops at EOS with pending last token");
+        check(progress.size() == 3 && progress.front().phase == GenerationPhase::prefill &&
+              progress.back() == GenerationProgress{GenerationPhase::decode, 3, 0, 3}, "serial prompt progress");
+    }
+    target.inputs.clear();
+    SerialTargetRows rows(target, nullptr, nullptr);
+    const auto cancelled = run_serial_target(rows, request, [](std::uint32_t) { return false; });
+    check(cancelled == 3 && target.inputs.size() == 3, "disconnect stops before the next decode row");
+    target.inputs.clear();
+    auto bounded = request;
+    bounded.context_capacity = 4;
+    check(run_serial_target(rows, bounded, [](std::uint32_t) { return true; }) == 4, "serial context limit");
+    target.inputs.clear();
+    bounded.max_new_tokens = 1;
+    check(run_serial_target(rows, bounded, [](std::uint32_t) { return true; }) == 3, "serial token budget");
+}
+
+void test_dense_routes(const std::shared_ptr<const BpeTokenizer>& tokenizer, GenerationQueue& queue,
+                       ScriptedEngine& engine, const auto& post) {
+    namespace q = strix::qwen35;
+    struct Markers {
+        std::uint32_t turn;
+        std::uint32_t eos_token() const { return 7U; }
+        std::uint32_t find(std::string_view text) const { return text == "<|im_end|>" ? turn : eos_token(); }
+        std::uint32_t vocab_size() const { return 16U; }
+    };
+    using Ids = std::vector<std::uint32_t>;
+    struct Case { GenerationPolicy policy; bool infer, cuda; };
+    for (const auto& [policy, infer, cuda] : std::array{
+            Case{q::hip_packed, true, false}, Case{q::hip_loop, true, false},
+            Case{q::hip_layer_pair, false, false}, Case{q::hip_tensor_pair, false, false},
+            Case{q::cuda_packed, false, true}}) {
+        check(policy.stops(Markers{7U}) == Ids{7U} && policy.stops(Markers{UINT32_MAX}) == Ids{7U},
+              "dense aliased and absent markers");
+        check(policy.stops(Markers{3U}) == (cuda ? Ids{7U} : Ids{3U, 7U}), "dense distinct turn end");
+        const auto accepts = [&](Ids prompt) {
+            GenerationJob job;
+            job.prompt = std::move(prompt);
+            try { policy.validate(job, 16U); } catch (const std::invalid_argument&) { return false; }
+            return true;
+        };
+        check(!accepts({}) && accepts({1U}) == !cuda && accepts({1U, 15U}) && !accepts({1U, 16U}),
+              "dense prompt minimum and vocabulary bound");
+        ApiConfig config;
+        policy.bind(config, *tokenizer);
+        ApiService api(config, tokenizer, queue, engine.context_tokens(), true);
+        for (const auto* filter : {R"("top_p":0.9)", R"("top_k":5)", R"("min_p":0.1)"}) {
+            auto request = parse_json(std::string(R"({"prompt":"Hi","max_tokens":3,"return_token_ids":true,"seed":37,)") +
+                                      filter + "}");
+            std::string first;
+            for (const bool explicit_zero : {false, true}) {
+                if (explicit_zero) request.set("temperature", 0);
+                const auto reply = post("/v1/completions", request, api);
+                check(reply.status == 200, "dense filter request: " + reply.body);
+                const auto response = parse_json(reply.body);
+                const auto& receipt = at(response, "strix");
+                const auto& temperature = at(at(receipt, "filters"), "temperature");
+                const bool sample = infer && !explicit_zero;
+                check(at(temperature, "value").as_double() == (sample ? 1.0 : 0.0) &&
+                      at(temperature, "source").as_string() == (explicit_zero ? "request" : infer ? "builtin" : "server"),
+                      "dense omitted and explicit temperature precedence");
+                check(at(receipt, "sampling_requested").as_string() == (sample ? "sample" : "greedy") &&
+                      at(receipt, "sampling_effective").as_string() == (sample ? "sample" : "greedy"),
+                      "dense requested and effective policy");
+                check(sample ? at(receipt, "seed").as_int() == 37 && !receipt.find("note")
+                             : !receipt.find("seed") && at(receipt, "note").as_string() == "filters ignored at temperature 0 (greedy)",
+                      "dense seed and filter warning");
+                const auto ids = at(receipt, "token_ids").dump();
+                if (!explicit_zero) first = ids;
+                else check(ids == first, "dense scripted rows agree through both policies");
+            }
+        }
+    }
+}
+
+template<class Request>
+void test_tool_delivery(const Request& call, ApiService& on, ApiService& off, ApiService& custom) {
+    const auto caps = [&](ApiService& api) { return parse_json(call(api, "GET", "/v1/capabilities").body); };
+    check(at(at(caps(on), "chat_tool_deltas"), "eligible").as_bool() && !caps(off).find("chat_tool_deltas") &&
+          !at(at(caps(custom), "chat_tool_deltas"), "eligible").as_bool(), "tool delta capability and parser admission");
+    const char* path = "/v1/chat/completions";
+    auto request = parse_json(R"({"model":"test-model","max_tokens":500,"messages":[{"role":"user","content":"TWO_TOOLS"}],
+        "tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{
+        "days":{"type":"integer"},"city":{"type":"string"}}}}}]})");
+    for (const bool cut : {false, true}) {
+        request.set("stream", Json(false));
+        if (cut) request.set("stop", Json("lo</parameter>"));
+        const auto plain = parse_json(call(on, "POST", path, request.dump()).body);
+        const auto& choice = at(plain, "choices").as_array().front();
+        const auto& message = at(choice, "message");
+        const auto& expected = at(message, "tool_calls").as_array();
+        check(expected.size() == 2 && at(at(expected.front(), "function"), "arguments").as_string() == R"({"days":2})",
+              "canonical last value and typed argument");
+        request.set("stream", Json(true));
+        for (auto* api : {&off, &custom, &on}) {
+            const auto response = call(*api, "POST", path, request.dump());
+            const auto events = sse_data(response.body);
+            std::vector<std::string> arguments, names;
+            std::set<std::string> ids;
+            std::string text, thought;
+            std::size_t chunks = 0;
+            for (const auto& event : events) {
+                const auto& delta = at(at(event, "choices").as_array().front(), "delta");
+                if (const auto* c = delta.find("content")) text += c->as_string();
+                if (const auto* c = delta.find("reasoning_content")) thought += c->as_string();
+                const auto* calls = delta.find("tool_calls");
+                if (!calls) continue;
+                ++chunks;
+                for (const auto& part : calls->as_array()) {
+                    const auto i = static_cast<std::size_t>(at(part, "index").as_int());
+                    const auto& function = at(part, "function");
+                    if (const auto* name = function.find("name")) {
+                        check(i == names.size() && at(part, "type").as_string() == "function", "ordered tool headers");
+                        ids.insert(at(part, "id").as_string());
+                        names.push_back(name->as_string());
+                        arguments.emplace_back();
+                    } else check(!part.find("id") && !part.find("type"), "argument continuation without a second ID");
+                    arguments.at(i) += at(function, "arguments").as_string();
+                }
+            }
+            check(names.size() == 2 && ids.size() == 2 && chunks == (api == &on ? 4U : 1U),
+                  "exactly one ID per tool, opted-in names precede arguments");
+            for (std::size_t i = 0; i < expected.size(); ++i) {
+                const auto& f = at(expected[i], "function");
+                check(names.at(i) == at(f, "name").as_string() && arguments.at(i) == at(f, "arguments").as_string(),
+                      "joined tool deltas equal the final parser");
+            }
+            check(text == at(message, "content").as_string() && thought == at(message, "reasoning_content").as_string() &&
+                  at(at(events.back(), "choices").as_array().front(), "finish_reason").dump() == at(choice, "finish_reason").dump(),
+                  "stream keeps content, reasoning and finish");
+            const auto* receipt = at(events.back(), "strix").find("chat_tool_deltas");
+            check((api == &on) == (receipt != nullptr), "only the active route reports streamed tool counts");
+            if (receipt) check(at(*receipt, "calls").as_int() == 2 && at(*receipt, "early_names").as_int() == 2 &&
+                               at(*receipt, "closed_before_finish").as_int() == (cut ? 1 : 2), "tool frame counts");
+        }
+    }
+    request.set("tool_choice", Json("none"));
+    const auto hidden = call(on, "POST", path, request.dump());
+    check(hidden.status == 200 && hidden.body.find("\"tool_calls\":") == std::string::npos &&
+          hidden.body.find("\"chat_tool_deltas\"") == std::string::npos, "withheld calls have no name or argument deltas");
+}
+
 void test_sampled_api(const std::shared_ptr<const BpeTokenizer>& tokenizer) {
+    test_serial_target_rows();
     ScriptedEngine engine(tokenizer);
     GenerationQueue queue;
     ApiConfig config;
@@ -1249,12 +1452,100 @@ void test_sampled_api(const std::shared_ptr<const BpeTokenizer>& tokenizer) {
     const auto post = [&](const char* path, const Json& request, ApiService& api) {
         return call(api, "POST", path, request.dump());
     };
+    {
+        auto ds = config;
+        ds.chat_renderer = render_deepseek_v41_chat;
+        ds.output_parser = parse_deepseek_v41_output;
+        ds.tool_call_marker = deepseek_v41_tool_marker;
+        ds.default_thinking = false;
+        ds.thinking_loop_guard = true;
+        ds.numeric_reasoning_effort = true;
+        ds.reasoning_closure_suffix.clear();
+        ApiService service(ds, tokenizer, queue, engine.context_tokens(), true);
+        auto request = parse_json(R"({"messages":[{"role":"user","content":"<think>DSML_TEST</think>"},{"role":"tool","content":"</think>"}],"stream":true,"max_tokens":160,"reasoning_effort":75,"temperature":0})");
+        const auto streamed = post("/v1/chat/completions", request, service);
+        check(streamed.status == 200 && streamed.body.find("weather") != std::string::npos &&
+              streamed.body.find("DSML") == std::string::npos, "adjacent streaming DSML parsed without markup");
+        const auto prompt = engine.prompts().back().first;
+        check(std::count(prompt.begin(), prompt.end(), tokenizer->find("<think>")) == 1 &&
+              std::count(prompt.begin(), prompt.end(), tokenizer->find("</think>")) == 0 &&
+              tokenizer->decode(prompt).find("<think>DSML_TEST</think>") != std::string::npos, "literal control bytes survive BPE");
+        check(engine.sampling().back().history != nullptr, "greedy guard admitted");
+        const auto caps = parse_json(call(service, "GET", "/v1/capabilities").body);
+        check(at(at(caps, "thinking_loop_guard"), "greedy").as_bool() && at(caps, "thinking_budget").as_bool(),
+              "DS41 guard and budget advertised");
+        check(at(at(caps, "thinking_loop_guard"), "policy").as_string() ==
+                  (thinking_guard_policy().span_dry ? "think-loop-guard-v3" : "think-loop-guard-v2"),
+              "DS41 advertises the resolved guard version");
+        auto capped = parse_json(R"({"messages":[{"role":"user","content":"hi"}],"temperature":0,"max_tokens":64,"reasoning_effort":"minimal","thinking_budget":3})");
+        const auto reply = post("/v1/chat/completions", capped, service);
+        check(reply.status == 200 && at(at(parse_json(reply.body), "strix"), "closure_reason").as_string() == "budget" &&
+              reply.body.find(R"("content":"{)") != std::string::npos, "DS41 single control closure without separator");
+        check(tokenizer->decode(engine.prompts().back().first).find("Reasoning Effort: 25 ") != std::string::npos, "minimal");
+        request.set("temperature", Json(0.6));
+        request.set("stream", Json(false));
+        check(post("/v1/chat/completions", request, service).status == 200 && engine.sampling().back().history, "guard admitted");
+        const auto status = parse_json(call(service, "GET", "/api/status").body);
+        check(at(status, "thinking_tokens").as_int() > 0 && at(status, "answer_tokens").as_int() > 0 &&
+              status.find("uniq4") && status.find("loop_interventions"), "guard status");
+        request.set("strix", parse_json(R"({"recheck_threshold":1})"));
+        check(post("/v1/chat/completions", request, service).status == 400, "single-check threshold refused");
+        request.set("strix", parse_json(R"({"think_loop_guard":"off"})"));
+        check(post("/v1/chat/completions", request, service).status == 200 && !engine.sampling().back().history, "guard off");
+        request.set("reasoning_effort", Json(101.0));
+        check(post("/v1/chat/completions", request, service).status == 400, "effort range");
+        auto anthropic = parse_json(R"({"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"enabled","budget_tokens":4},"temperature":0.6,"max_tokens":64,"output_config":{"effort":75}})");
+        check(post("/v1/messages", anthropic, service).status == 200 && engine.sampling().back().history,
+              "messages effort and sampled thinking budget");
+        auto ollama_body = parse_json(R"({"model":"test-model","messages":[{"role":"user","content":"hi"}],"think":75,"stream":false})");
+        check(post("/api/chat", ollama_body, service).status == 200, "Ollama integer effort");
+        ollama_body.set("think", Json("xhigh"));
+        check(post("/api/chat", ollama_body, service).status == 200 &&
+              tokenizer->decode(engine.prompts().back().first).find("Reasoning Effort: 75 ") != std::string::npos, "Ollama xhigh");
+    }
+    test_dense_routes(tokenizer, queue, engine, post);
+    {
+        const auto service = [&](const char* value, bool custom) {
+            strix::levers::LeverSet startup;
+            startup.set("STRIX_SERVE_TOOL_DELTAS", value);
+            const strix::levers::RequestScope scope(startup, strix::levers::RequestScope::Layer::startup);
+            auto options = config;
+            if (custom) options.output_parser = parse_assistant_output;
+            return std::make_unique<ApiService>(options, tokenizer, queue, engine.context_tokens(), false);
+        };
+        auto on = service("1", false), off = service("0", false), custom = service("1", true);
+        test_tool_delivery(call, *on, *off, *custom);
+    }
     const auto error_is = [](const Reply& reply, std::string_view field, std::string_view message) {
         if (reply.status != 400) return false;
         const auto doc = parse_json(reply.body);
         const auto& error = at(doc, "error");
         return at(error, "param").as_string() == field && at(error, "message").as_string().find(message) != std::string::npos;
     };
+    {
+        const auto before = engine.prompts().size();
+        for (const auto* path : {"/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages"}) {
+            for (const auto* field : {"moe_topk", "moe_top_k", "--moe-topk", "moeNormScale", "moe-norm-scale",
+                                      "moe_norm_scale", "moe_expansion"}) {
+                auto body = Json::object();
+                body.set(field, Json());
+                const auto refused = post(path, body, enabled);
+                check(refused.status == 400 && refused.body.find(field) != std::string::npos &&
+                          refused.body.find("server startup") != std::string::npos,
+                      std::string("request cannot override ") + field + " on " + path);
+            }
+            const auto nested = post(path, parse_json(R"({"extra_body":{"strix":{"moe":{"top_k":12}}}})"), enabled);
+            check(nested.status == 400 && nested.body.find("extra_body.strix.moe.top_k") != std::string::npos,
+                  std::string("nested MoE override refused on ") + path);
+            const auto vendor = post(path, parse_json(R"({"extra_body":{"custom":[{"moeTopK":16}]}})"), enabled);
+            check(vendor.status == 400 && vendor.body.find("extra_body.custom[0].moeTopK") != std::string::npos,
+                  std::string("SDK contains nested MoE override on ") + path);
+        }
+        check(engine.prompts().size() == before, "MoE overrides never acquire the engine");
+        refuse_moe_overrides(parse_json(R"({"tools":[{"parameters":{"moe_topk":{}}}],"extra_body":{"response_format":{"schema":{"moe_norm_scale":{}}}}})"));
+        check(post("/v1/completions", parse_json(R"({"prompt":"moe_topk","max_tokens":1,"temperature":1,"top_k":1})"),
+                   enabled).status == 200, "token sampler top_k remains a request control");
+    }
     {   // request_timings: the plain per-request split under `timings`, absent without the option.
         auto timed_config = config;
         timed_config.request_timings = true;
@@ -1746,7 +2037,7 @@ int main(int argc, char** argv) try {
     };
     config.stop_tokens = {tokenizer->find("<|im_end|>"), tokenizer->find("<|endoftext|>")};
     config.api_key = "secret";
-    config.sse_keepalive_seconds = 0.3;
+    config.sse_keepalive_seconds = 0.5;  // allow two polls, still shorter than the idle SLOW fixture
     config.engine_progress = true;
     config.sse_progress_seconds = 0.15;
     auto mirror=std::make_shared<strix::decode_cli::StateCacheStatsMirror>();
@@ -1855,6 +2146,36 @@ int main(int argc, char** argv) try {
     std::thread engine_thread([&] { queue.run(engine); });
     const std::string auth = "Authorization: Bearer secret\r\n";
     {
+        const auto path_chat = "/v1/chat/completions";
+        const auto body_chat = R"({"messages":[{"role":"user","content":"FANOUT"}],"max_tokens":256,"strix":{"skeleton":"on"}})";
+        const auto fanout = http(port, "POST", path_chat, body_chat, auth);
+        check(fanout.status == 200 && fanout.body.find("FirstSecond") != std::string::npos &&
+              fanout.body.find("skeleton_branches") != std::string::npos &&
+              fanout.body.find("effective_wall_tps") != std::string::npos, "ordered skeleton receipt");
+        check(at(at(at(parse_json(fanout.body), "strix"), "skeleton"), "effective").as_string() == "on",
+              "skeleton effective");
+        const auto decision = [&](const char* body) {
+            const auto reply = http(port, "POST", path_chat, body, auth + "X-Test-Config: constraints-greedy\r\n");
+            check(reply.status == 200, "skeleton bypass status");
+            return at(at(parse_json(reply.body), "strix"), "skeleton");
+        };
+        const auto constrained = decision(
+            R"({"messages":[{"role":"user","content":"FANOUT"}],"max_tokens":256,"presence_penalty":1,"strix":{"skeleton":"on"}})");
+        check(at(constrained, "requested").as_string() == "on" && at(constrained, "effective").as_string() == "off" &&
+              at(constrained, "reason").as_string() == "constraint", "skeleton constraint bypass");
+        const auto automatic = decision(
+            R"({"messages":[{"role":"system","content":"list items"},{"role":"user","content":"FANOUT"}],"max_tokens":256,"strix":{"skeleton":"auto"}})");
+        check(at(automatic, "requested").as_string() == "auto" && at(automatic, "effective").as_string() == "off" &&
+              at(automatic, "reason").as_string() == "classifier", "ignore system list instruction");
+        const auto events = http(port, "POST", path_chat,
+            R"({"messages":[{"role":"user","content":"FANOUT"}],"max_tokens":256,"stream":true})",
+            auth + "X-Strix-Skeleton: on\r\n");
+        check(events.status == 200 && events.body.find("skeleton_branches") != std::string::npos &&
+              events.body.find("[DONE]") != std::string::npos, "stream skeleton header");
+        check(http(port, "POST", path_chat, body_chat, auth + "X-Strix-Skeleton: off\r\n").status == 400,
+              "conflicting skeleton modes");
+        check(http(port, "POST", path_chat, R"({"messages":[{"role":"user","content":"hi"}],"strix":{"skeleton":"bad"}})",
+                   auth).status == 400, "invalid skeleton mode");
         // A terminal receipt parse throws inside ApiService after SSE headers. The API must let the server close
         // the connection, rather than swallowing the exception and answering a pipelined request inside the SSE.
         for (const auto* path : {"/v1/completions", "/v1/chat/completions", "/v1/messages"}) {
@@ -2188,6 +2509,9 @@ int main(int argc, char** argv) try {
         check(as.body.find("forced_ids") != std::string::npos && as.body.find("not enforced") == std::string::npos, "Anthropic stream final policy");
         for (const auto& headers : {auth, mode}) {
             const auto caps = parse_json(http(port, "GET", "/v1/capabilities", "", headers).body);
+            const auto& guard = at(caps, "loop_guard");
+            check(at(guard, "default").as_string() == "off" && !at(guard, "changes_tokens").as_bool() &&
+                  at(guard, "modes").dump() == R"(["off","observe"])", "guard capability is telemetry only");
             check(at(caps, "thinking_budget").as_bool() == (headers == mode), "thinking capability matches execution");
             check(headers == mode ? at(caps, "thinking_budget_policy").as_string() == "thinking-budget-v1" : at(caps, "thinking_budget_policy").is_null(), "capability policy name gated");
         }
@@ -2797,6 +3121,8 @@ int main(int argc, char** argv) try {
             }
             check(saw_prefill && saw_decode, "progress phases " + path);
             check(active.body.find(": keepalive") == std::string::npos, "progress resets keepalive " + path);
+            check(off.body.find(": keepalive") != std::string::npos && disabled.body.find(": keepalive") != std::string::npos,
+                  "the same prefill emits keepalives without progress " + path);
             const auto a = sse_data(active.body), b = sse_data(off.body), c = sse_data(disabled.body);
             const std::function<Json(const Json&)> payload = [&](const Json& value) -> Json {
                 if (value.is_array()) { Json out = Json::array(); for (const auto& v : value.as_array()) out.push(payload(v)); return out; }
@@ -3187,6 +3513,21 @@ int main(int argc, char** argv) try {
         const auto ids = parse_json(http(port, "POST", "/v1/completions", R"({"prompt":[72,101],"max_tokens":5,"return_token_ids":true})", auth).body);
         check(at(at(ids, "usage"), "prompt_tokens").as_int() == 2, "completions with token IDs " + ids.dump());
         check(at(at(ids, "strix"), "token_ids").size() == 5U, "returned token IDs " + ids.dump());
+        check(!at(ids, "strix").find("loop_guard"), "default has no guard receipt");
+        const auto observed = parse_json(http(port, "POST", "/v1/completions",
+            R"({"prompt":[72,101],"max_tokens":5,"return_token_ids":true,"strix":{"loop_guard":"observe"}})", auth).body);
+        const auto& extension = at(observed, "strix");
+        check(at(extension, "token_ids").dump() == at(at(ids, "strix"), "token_ids").dump() &&
+              at(at(extension, "loop_guard"), "tokens").as_int() == 5 &&
+              at(at(extension, "loop_guard"), "interventions").as_int() == 0, "observation preserves committed IDs");
+        check(http(port, "POST", "/v1/completions",
+                   R"({"prompt":"Hello","max_tokens":5,"strix":{"loop_guard":"stop"}})", auth).status == 400,
+              "unsupported loop intervention refused");
+        const auto guard_stream = http(port, "POST", "/v1/completions",
+            R"({"prompt":[72,101],"max_tokens":5,"stream":true,"strix":{"loop_guard":"observe"}})", auth);
+        check(guard_stream.status == 200 &&
+              guard_stream.body.find(at(extension, "loop_guard").dump()) != std::string::npos,
+              "stream terminal receipt matches the same committed IDs");
     }
     {
         const std::string body = R"({"model":"x","max_tokens":100,"system":"Be brief.","thinking":{"type":"enabled","budget_tokens":100},

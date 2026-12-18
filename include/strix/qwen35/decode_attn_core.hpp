@@ -21,14 +21,15 @@
 #include <string_view>
 
 namespace strix::qwen35::decode_attn_core {
+namespace sp = ::strix::profile;
 
 inline constexpr auto kIdentity = "attn.qwen35.decode-prepared-bf16@1";
 inline constexpr auto kEnv = "STRIX_QWEN35_DECODE_ATTN_CORE";
 inline constexpr unsigned kDim = 256U;
 
-inline constexpr profile::Lever kLever{
+inline constexpr sp::Lever kLever{
     .name = kIdentity, .env = kEnv, .option = "",
-    .value = {}, .builtin = "0", .kind = profile::Kind::bit_changing,
+    .value = {}, .builtin = "0", .kind = sp::Kind::bit_changing,
     .runnable = {false, true, false, true}, .target = "1", .off = "0",
     .source = "Qwen full-attention decode (C1 window and packed slot groups) on the shared prepared BF16 core; "
               "gate v2 receipt pending (opt-in)",
@@ -93,9 +94,9 @@ struct Admission {
     bool requested = false;
     const char* refused = nullptr;
 };
-[[nodiscard]] constexpr Admission admit(bool requested, std::optional<profile::Name> tier) noexcept {
+[[nodiscard]] constexpr Admission admit(bool requested, std::optional<sp::Name> tier) noexcept {
     if (!requested) return {};
-    if (tier && *tier != profile::Name::fast && *tier != profile::Name::turbo)
+    if (tier && *tier != sp::Name::fast && *tier != sp::Name::turbo)
         return {false, true, "exact-profile"};
     return {true, true, nullptr};
 }
@@ -106,41 +107,41 @@ struct Admission {
 // environment. No profile (`tier` empty: cohort benchmark, server) resolves the row in the FAST column.
 struct Resolved {
     Admission admission{};
-    profile::Status status = profile::Status::builtin;
+    sp::Status status = sp::Status::builtin;
     std::string value;
 };
-[[nodiscard]] inline Resolved resolve_entry(std::optional<profile::Name> tier, const profile::Lookup& env = {}) {
-    const auto entries = profile::resolve_switches(
-        std::span<const profile::Lever>(&kLever, 1U), tier.value_or(profile::Name::fast), profile::Regime{}, false, {}, {},
-        [](const profile::Lever& lever, unsigned c) {
-            return profile::admit_column(lever.ready[c], lever.runnable[c], false);
+[[nodiscard]] inline Resolved resolve_entry(std::optional<sp::Name> tier, const sp::Lookup& env = {}) {
+    const auto entries = sp::resolve_switches(
+        std::span<const sp::Lever>(&kLever, 1U), tier.value_or(sp::Name::fast), sp::Regime{}, false, {}, {},
+        [](const sp::Lever& lever, unsigned c) {
+            return sp::admit_column(lever.ready[c], lever.runnable[c], false);
         },
-        [&](const profile::Lever& lever) -> std::optional<profile::SwitchSetting> {
-            const char* raw = profile::environment(env, lever.env);
+        [&](const sp::Lever& lever) -> std::optional<sp::SwitchSetting> {
+            const char* raw = sp::environment(env, lever.env);
             if (!raw) return std::nullopt;
             // EnvFlagMatch::exact: only the target spelling turns it on; anything else is the off value.
             const std::string_view v = ::strix::envcfg::parse_flag(raw, false, EnvFlagMatch::exact) ? lever.target : lever.off;
-            return profile::SwitchSetting{v, raw};
+            return sp::SwitchSetting{v, raw};
         });
     Resolved out;
     if (entries.empty()) return out;
     const auto& entry = entries.front();
     out.status = entry.status;
     out.value = entry.value;
-    const bool requested = (entry.status == profile::Status::explicit_env || entry.status == profile::Status::explicit_cli)
+    const bool requested = (entry.status == sp::Status::explicit_env || entry.status == sp::Status::explicit_cli)
                            && entry.value == kLever.target;
     out.admission = admit(requested, tier);
     return out;
 }
 
 // Resolves once and prints one receipt line when the switch is set.
-inline bool resolve(std::optional<profile::Name> tier, const profile::Lookup& env = {}) {
+inline bool resolve(std::optional<sp::Name> tier, const sp::Lookup& env = {}) {
     const auto r = resolve_entry(tier, env);
     const auto& a = r.admission;
-    if (!env) ::strix::envcfg::record(kEnv, profile::environment(env, kEnv), a.on ? "1" : "0");
+    if (!env) ::strix::envcfg::record(kEnv, sp::environment(env, kEnv), a.on ? "1" : "0");
     if (a.requested)
         std::fprintf(stderr, "%s enabled=%u tier=%s status=%s%s%s\n", kIdentity, a.on ? 1U : 0U,
-                     tier ? profile::name(*tier) : "unprofiled", profile::status_name(r.status),
+                     tier ? sp::name(*tier) : "unprofiled", sp::status_name(r.status),
                      a.refused ? " refused=" : "", a.refused ? a.refused : "");
     return a.on;
 }

@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <map>
+#include <stdexcept>
 
 namespace strix::deploy {
 namespace {
@@ -31,6 +33,7 @@ std::string_view rate_source_name(RateSource source) noexcept {
     case RateSource::measured: return "measured";
     case RateSource::nominal: return "nominal";
     case RateSource::integrated: return "integrated";
+    case RateSource::predicted: return "predicted";
     case RateSource::unknown: break;
     }
     return "unknown";
@@ -62,11 +65,38 @@ LinkGraph link_graph(const device::Declaration& declaration) {
         g.edges.push_back(std::move(e));
     }
     const auto present = [&](const std::string& id) { return std::find(g.nodes.begin(), g.nodes.end(), id) != g.nodes.end(); };
+    std::map<std::pair<std::string, std::string>, std::size_t> peers;
     for (const auto& l : declaration.links) {
         if (!present(l.a) || !present(l.b)) continue; // an excluded end takes no traffic
-        auto e = from_class("link:" + l.name, l.a, l.b, l.link, l.port);
+        auto e = from_class("link:" + l.name, l.a, l.b, l.link, l.port.empty() ? "link-" + l.name : l.port);
         measured(e, l.gbps_measured / 8.0, l.rtt_us_measured);
-        g.edges.push_back(std::move(e));
+        if (const auto& cost = l.projected_cost) {
+            e.gbytes_ps = cost->gbytes_ps;
+            e.rtt_us = cost->rtt_us;
+            e.uncertainty = cost->uncertainty;
+            if (!(cost->bytes_per_ms() > 0)) e.source = RateSource::unknown;
+        }
+        // Multiple declarations for the same endpoints describe one striped
+        // hop. Retain the physical resources for concurrent transfer accounting.
+        const auto ends = std::minmax(l.a, l.b);
+        const auto [it, first] = peers.try_emplace({ends.first, ends.second}, g.edges.size());
+        if (first) {
+            g.edges.push_back(std::move(e));
+            continue;
+        }
+        auto& hop = g.edges[it->second];
+        if (e.resource == hop.resource || std::any_of(hop.parallel.begin(), hop.parallel.end(),
+                [&](const auto& rail) { return rail.resource == e.resource; }))
+            throw std::invalid_argument("parallel links share port " + e.resource);
+        device::DirectLinkCost cost;
+        cost.add(hop.gbytes_ps, hop.rtt_us, hop.uncertainty);
+        cost.add(e.gbytes_ps, e.rtt_us, e.uncertainty);
+        hop.gbytes_ps = cost.gbytes_ps;
+        hop.rtt_us = cost.rtt_us;
+        hop.uncertainty = cost.uncertainty;
+        hop.source = cost.bytes_per_ms() > 0 ? RateSource::predicted : RateSource::unknown;
+        if (hop.link != e.link) hop.link.clear();
+        hop.parallel.push_back({std::move(e.name), std::move(e.resource)});
     }
     return g;
 }

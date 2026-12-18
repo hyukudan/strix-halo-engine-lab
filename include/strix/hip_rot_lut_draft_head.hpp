@@ -34,6 +34,18 @@ public:
         if ((matrix.bits != 4U && matrix.bits != 6U) || matrix.rows == 0U || matrix.columns == 0U ||
             matrix.columns % 256U != 0U || matrix.tiles == nullptr || matrix.row_scale == nullptr)
             throw std::invalid_argument("rot-lut draft head: the matrix is not a resident rot-lut image of 256-blocks");
+        // The A8 pack of the widest call (max_rows() rows), so no score allocates or waits: a drafter pass recorded
+        // into a graph records none.
+        try {
+            codes_bytes_ = a8_code_words(max_rows_, matrix.columns) * sizeof(std::uint32_t);
+            check(hipMalloc(&codes_, codes_bytes_), "allocate the head's input pack");
+            scales_bytes_ = a8_scales(max_rows_, matrix.columns) * sizeof(float);
+            check(hipMalloc(&scales_, scales_bytes_), "allocate the head's input pack");
+        } catch (...) {
+            release(codes_);
+            release(scales_);
+            throw;
+        }
     }
     DraftHead(const DraftHead&) = delete;
     DraftHead& operator=(const DraftHead&) = delete;
@@ -95,6 +107,14 @@ public:
         evaluate(tail_, hidden, count, out, static_cast<hipStream_t>(stream));
     }
 
+    void score_shortlist(const float* hidden, unsigned count, std::uint32_t static_rows,
+                         float* fixed, float* tail, void* stream) override {
+        const auto view = matrix_.window(0U, static_rows);
+        if (!view.rows || !tail) throw std::invalid_argument("rot-lut draft head: invalid shortlist planes");
+        if (!tail_.rows) throw std::logic_error("rot-lut draft head: no tail image is reserved");
+        evaluate(view, hidden, count, fixed, static_cast<hipStream_t>(stream), tail);
+    }
+
 private:
     // Hidden rows of one call where the device has the tensor schedules (the batch decode takes them in one launch).
     static constexpr unsigned kWideRows = 16U;
@@ -118,7 +138,8 @@ private:
         return data;
     }
 
-    void evaluate(const MatrixView& view, const float* hidden, unsigned count, float* out, hipStream_t stream) {
+    void evaluate(const MatrixView& view, const float* hidden, unsigned count, float* out, hipStream_t stream,
+                  float* tail_out = nullptr) {
         if (hidden == nullptr || out == nullptr || count == 0U || count > max_rows_)
             throw std::invalid_argument("rot-lut draft head: a call scores 1 .. max_rows() hidden rows");
         const unsigned width = matrix_.columns;
@@ -126,8 +147,9 @@ private:
             reserve(codes_, codes_bytes_, a8_code_words(count, width) * sizeof(std::uint32_t), stream));
         auto* scales = static_cast<float*>(
             reserve(scales_, scales_bytes_, a8_scales(count, width) * sizeof(float), stream));
-        check(pack_a8(hidden, count, width, codes, scales, stream), "pack the A8 input");
-        check(integer(view, codes, scales, count, out, stream), "integer rows");
+        const IntegerTarget targets[] = {{&view, out}, {&tail_, tail_out}};
+        check(project_integer_group(hidden, count, width, codes, scales, count, tail_out ? 2U : 1U,
+            [&](std::size_t i) { return targets[i]; }, stream), "integer rows");
     }
 
     MatrixView matrix_;

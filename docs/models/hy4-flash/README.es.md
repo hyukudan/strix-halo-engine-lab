@@ -2,11 +2,12 @@
 
 [English](README.md)
 
-Estado: **experimental.** El modelo corre en HIP (Strix Halo, gfx1151) en un nodo o repartido por capas entre dos
-nodos, mediante el ejecutor `strix-hy4-rank`. El tokenizador, la plantilla de chat, las opciones de servicio y la
-referencia de host (oráculo en CPU) están enlazados en el host. El servicio (`strix-serve --model hy4_flash`) admite el
-pack y resuelve sus opciones, y después rehúsa crear la sesión: de momento el enlace de dispositivo solo se alcanza con
-`strix-hy4-rank`.
+**Soporte experimental en HIP** sobre Strix Halo (`gfx1151`). `strix-hy4-rank`
+ejecuta el modelo en un nodo o en un par por capas o tensorial (TP2). Con
+`STRIX_FAMILY_HY4=ON`, el servidor HTTP compartido conecta las tres opciones.
+Consulta los [modos de servicio](#modos-de-servicio) para ver los requisitos y el alcance
+de las pruebas. El manifiesto, el ejecutable nativo y el servidor eligen FAST
+si se omite el perfil.
 
 ## Pack
 
@@ -141,14 +142,43 @@ decodificación TP con la caché de cada rango y las entradas del predictor list
 
 Antes de la primera colectiva los dos rangos intercambian su decisión de colocación (la forma y un hash de la
 referencia del recibo medido) y ambos se niegan a arrancar si difieren, por ejemplo cuando solo un rango recibió el
-recibo de despliegue. El servidor HTTP (`strix-serve --model hy4_flash`) sirve en un nodo, en un par por capas
-explícito (`--pair-cut L --rank 0|1`, de 2 a 8 slots, cabeza exacta) o en un par tensorial explícito
-(`--tp2 --rank 0|1`, un slot, decodificación plana); nunca elige la colocación por sí mismo. En el par por capas,
+recibo de despliegue.
+
+### Modos de servicio
+
+| Colocación | Opciones nativas del servidor | Capacidad |
+|---|---|---|
+| Un nodo | `--ctx N` | Un slot por defecto. `--slots N` solicita más. |
+| Par por capas | `--pair-cut L --rank R --transport usb4auto` | `--slots N` de 2 a 8. El rango 0 sirve HTTP. |
+| Par tensorial | `--tp2 --rank R --transport usb4auto` | Un slot. El rango 0 sirve HTTP. |
+
+En `strix-serve --model hy4_flash` indica el primer fragmento con `--asset PART1.gguf`
+y deja el otro junto a él. Las opciones nativas van después del separador `--`.
+Con un slot, el servidor resuelve las celdas FAST de ventanas del prompt (`prompt_rows`, `pf_mha`) en el
+prompt más largo de su banda de puerta (32.568 tokens en gfx1151) y elige la ruta por petición: un prompt
+dentro de la banda usa las ventanas, igual que el binario de rango, y uno más largo (con un `--ctx` mayor)
+usa las filas de verificación. Antes, un contexto mayor que la banda (por defecto, el `context_length` del
+pack) declinaba esas celdas en todas las peticiones. EXACT, un `--prompt-rows` explícito, varios slots, el
+par por capas y el par tensorial conservan su resolución. `STRIX_HY4_SERVE_PROMPT_BAND=0` restaura la
+resolución en el prompt más largo admitido.
+En el par por capas,
 `--profile fast|turbo` con `--prompt-rows R` (o la proyección Q8 FP16 explícita del prompt) ejecuta el prompt en ventanas; EXACT y el
 FAST por defecto conservan las filas de verificación. En el par tensorial, `--profile fast|turbo`, `--prompt-rows R`
-y `--head-q8 0|1` resuelven las celdas de un nodo, igual que `--tp-rank`; MTP y DFly2 siguen en `strix-hy4-rank`.
-La ruta FAST / TURBO del servidor en par tensorial solo tiene comprobaciones de host y compilación `gfx1151`: su
-ejecución en par y sus tiempos están pendientes. Con más de un slot en un nodo, el resolvedor declina `pf_mha`
+y `--head-q8 0|1` resuelven las celdas de un nodo, igual que `--tp-rank`. El rango 0 propone con el bloque
+next-token en su forma de un nodo (la del CLI con el borrador solo en el rango 0), DFly2 si encuentra su fragmento y lookup;
+ambos rangos ejecutan cada pasada de verificación, así que los ids son los del decode greedy plano. `--no-mtp` o
+`STRIX_MTP=0` apagan la especulación en todas las rutas; `STRIX_HY4_TP_SERVE_SPEC=0` (en ambos rangos) solo vuelve al
+carril tensorial plano. Las peticiones muestreadas decodifican una fila por pasada: el muestreador de una petición se
+enlaza solo al carril del rango 0 (el rango 0 decide cada id muestreado, que llega al rango 1 como fila de verificación)
+y termina con su prompt o su liberación, así que una petición greedy tras una muestreada empieza por el primer máximo. Las
+semillas de verificación se tarifican una vez al arrancar en ambos rangos (un paso tensorial plano y la medida del
+enlace acordada, como en `--tp-rank`); ningún prompt ejecuta pasos de tarificación. A menos de dos ventanas de
+verificación del final del contexto el carril verifica una fila por pasada (mismos ids). Un fallo del prefill en el
+rango 0 aborta el enlace del par en lugar de dejar al rango 1 en sus gathers.
+Los [resultados del 11 de diciembre de 2026](../../../README.es.md#resultados) recogen una ejecución FAST
+de HTTP en TP2 sobre USB4 con los mismos IDs que `--no-mtp` en la carga greedy indicada.
+Quedan pendientes la paridad de peticiones con muestreo en el par y la cualificación para cargas más amplias.
+Con más de un slot en un nodo, el resolvedor declina `pf_mha`
 (sus filas de halo son de una sola secuencia) y su activación explícita se rechaza al arrancar.
 `--prefix-cache-mb` y `--sessions` solo existen en el par por capas.
 

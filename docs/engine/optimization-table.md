@@ -15,6 +15,8 @@ environment variable, the shipped value, the value that restores the previous pa
 | deepseek41-pair | attn_tile_f16 | `STRIX_DS41_ATTN_TILE_F16` |  | 0 |  |
 | deepseek41-pair | serve_warm | `STRIX_DS41_SERVE_WARM` |  | 0 |  |
 | deepseek41-pair | dspark_calib | `STRIX_DS41_DSPARK_CALIB` |  | 0 |  |
+| deepseek41-pair | dspark_markov_device_gate | `STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE` |  | 0 |  |
+| deepseek41-pair | dspark_shortlist | `STRIX_DS41_DSPARK_SHORTLIST` |  | 0 |  |
 | deepseek41-pair | window_drain | `STRIX_DS41_PREFILL_WINDOW_DRAIN` |  | 0 |  |
 | deepseek41-pair | moe_pass_window | `STRIX_DS41_PREFILL_MOE_PASS_WINDOW` |  | 0 |  |
 | deepseek41-pair | decode_xport | `STRIX_DS41_DECODE_XPORT` |  | 0 |  |
@@ -26,6 +28,7 @@ environment variable, the shipped value, the value that restores the previous pa
 | glm-pair | hp-chunk-bytes | `STRIX_DIST_HOST_CHUNK_BYTES` | 1048576 | 0 | Measurement: hp host path, exact TTFT 1K -8.5 %, 8K -3.1 %, logits fnv matches reference 16/16 |
 | glm-pair | pf-pipeline-2 | `STRIX_GLM_PF_PIPELINE` | 2 | 1 | Measurement: N=2 whole-layer prefill pipeline + async start, prefill gate bitwise, 8K -4.0 % (needs dist-async-start) |
 | glm-pair | pf-joint-moe | `STRIX_GLM_PF_JOINT_MOE` | 0 | 0 | Candidate: joint grouped MoE across both sequence-parallel tiles on the two-stream pipeline |
+| glm-pair | pf-idx-split | `STRIX_GLM_PF_IDX_SPLIT` | 1 | 0 | Measurement: exact TP2 index row split and ordered list gather, OFF/ON bitwise on 2x gfx1151; prefill +0.76 % EXL3, +1.09 % fast_i4 |
 | glm-pair | pf-short-index-query | `STRIX_GLM_PF_SHORT_INDEX_QUERY` | 0 | 0 | Candidate: skip prefill index query projections when every visible pool is retained |
 | glm-pair | pf-seqpar | `STRIX_GLM_PF_SEQPAR` | auto | 0 | Guard: ordinary TP2 ownership, pipeline-capable prefill and at least two rows; auto declines to legacy |
 | glm-pair | pf-aux-combine | `STRIX_GLM_PF_AUX_COMBINE` | 1 | 0 | Guard: exact MoE epilogue; off restores the separate auxiliary combine |
@@ -43,6 +46,7 @@ environment variable, the shipped value, the value that restores the previous pa
 | glm-pair | spec-xfer | `STRIX_GLM_SPEC_XCH` | xfer | comm | Measurement: verify + MTP drafter on XferExchange, token vectors match --mtp 0, SP1a PASS |
 | glm-pair | hc-norm-fused | `STRIX_GLM_HC_NORM` | 1 | 0 | Measurement: R1b decode hc_fin + RMSNorm fused, tokens and R8 match reference; pair ABA x2 -2.3 % C1 MTP, -3.1 % R8 |
 | glm-pair | hc-site-launch | `STRIX_GLM_HC_SITE` | 1 | 0 | Measurement: one launch per one-row decode mHC site, same bits; pair ABBA C1 -1.45 %, R8 unchanged (G-02) |
+| glm-pair | pf-mtp-trim | `STRIX_GLM_PF_MTP_TRIM` | 1 | 0 | Measurement: prompt MTP rows run only the layer-45 cache producers (no q path, indexer weights, attention, o-proj, all-reduces or MoE), same bits; pair 32.5K + 128 decode exact, logits / state (layer 45 included) / 128-token hashes equal; prefill 37.265 -> 36.098 s (+3.23 %) (=0 restores the full teacher-forced pass) |
 | glm-pair | step-flag-deferred | `STRIX_GLM_STEP_FLAG` | 1 | 0 | Measurement: plain decode checks the layers' checkpoints with the head's (one host sync less per step), same bits (G-02) |
 | glm-pair | spec-kda-tree-2 | `STRIX_GLM_SPEC_KDA_TREE` | 2 | 1 | Measurement: two-barrier KDA verify tree, bitwise == 9-barrier tree, token vectors match --mtp 0, +2.8 % |
 | glm-pair | xfer-boundary-fused | `STRIX_GLM_BOUNDARY` | 1 | 0 | Measurement: Xfer reduce +1.41 -> fused boundary ~+1.10 ms/token over local, bitwise |
@@ -57,6 +61,7 @@ environment variable, the shipped value, the value that restores the previous pa
 | glm-pair | pf-kda-scan-v6 | `STRIX_GLM_PF_KDA_SCAN` | 6 | 1 | Measurement: KDA scan v6 (v5 with the prep fused into the scan through LDS, non-finite test on the final state) bitwise == v5 / v3 / v1 and decode, prep + conv + scan 2.02 -> 1.82 us/row per KDA layer at C=4096 (2.00 -> 1.82 at C=2048; v5 0.83 + 0.00 + 1.19; =5 restores v5, =3 v3) |
 | glm-pair | pf-indexer-v3 | `STRIX_GLM_PF_IDX` | 3 | 1 | Measurement: indexer scores v3 same keys as v2, 5.3 vs 9.6 us/row per DSA layer at t0 28672 (=2 restores v2) |
 | glm-pair | pf-select-v2 | `STRIX_GLM_PF_SELECT` | 2 | 1 | Measurement: indexer select v2 same token lists as v1, 0.38 vs 0.99 us/row at t0 28672, 0.08 vs 0.50 at t0 4096 |
+| glm-pair | pf-merge-v2 | `STRIX_GLM_PF_MERGE` | 1 | 1 | Candidate: wave-scan cross-window indexer merge (select v2 schedule on the retained + window view, same lists as v1 by construction; =2 opt-in pending the device A/B) |
 | glm-pair | pf-dense-rows-v4 | `STRIX_GLM_PF_DENSE_ROWS` | 4 | 1 | Measurement: prefill dense rows v4 runs the exact projections on the shared FMA-rows core, same ascending fmaf chain, bitwise == v3; exact two-node prefill 12.68 / 12.69 s vs 12.81 s at 8,192 tokens, logits / state / token hashes equal (=3 restores v3). Dense rows v3 groups the projections of one input (KDA f_a / g_a / b, DSA wk / gate / weights_proj) in one 128 x 64 launch, same ascending fmaf chain, bitwise == v2; grouped calls 6.77 vs 9.33 ms (KDA) and 6.62 vs 8.98 ms (DSA) at 8192 rows; TTFT 14.34 -> 14.29 s at 8,192 tokens (=2 restores v2, =1 v1) |
 | glm-pair | pf-dense-form-auto | `STRIX_GLM_PF_DENSE_FORM` | 0 | 0 | Guard: physical form of dense rows v4 (shared FMA-rows core), read only with STRIX_GLM_PF_DENSE_ROWS=4: 0 selects the form per shape, 1..7 force one form where the shape admits it (diagnostic; every form gives the same bytes) |
 | glm-pair | spec-arbiter | `STRIX_SPEC_ARBITER` | 1 | 0 | The shared arm selector compares MTP, one-row verify and context lookup using the replicated cost table (=0 keeps the MTP chain alone) |
@@ -93,10 +98,12 @@ environment variable, the shipped value, the value that restores the previous pa
 | minimax-pair | dspark_attn | `STRIX_MM_DSPARK_ATTN` | 2 | 0 | Drafter measurement: bitwise, drafter attention B/A 0.964-0.975 / 0.918-0.924 / 0.815-0.819 at ctx 300/1000/4095 |
 | minimax-pair | draft_lin | `STRIX_MM_DRAFT_LIN` | opt | lib | Optimized draft linears (measurement evidence) |
 | minimax-pair | linear_v11 | `STRIX_MMX_LINEAR_V11` | 1 | 0 | Draft linear measurement: same bits as v10 (bitwise, ids == greedy 36/36), DSpark draft block -11.9 % |
+| minimax-pair | dspark_tp2 | `STRIX_MM_DSPARK_TP2` | all | 0 | Drafter measurement (pair, EXACT): output-split q/o/gate/up/down, drafts bit for bit the replicated drafter's, -840 MB device memory per node; with markov_device_gate decode +2 %. Declines to replicated on one rank, with an EXL3 drafter hook or with slot-owner drafts |
 | minimax-pair | markov_cand | `STRIX_MM_MARKOV` | cand | full | Markov measurement: cand C4096/H8192 + device exchange + top-C v2, verify exact, acceptance unchanged |
 | minimax-pair | markov_cand_c | `STRIX_MM_MARKOV_C` | 4096 | 1024 | Markov measurement: C 4096 (offline approx1-K3: C4096/H8192 0 acceptance changes on 1857 anchors) |
 | minimax-pair | markov_cand_h | `STRIX_MM_MARKOV_H` | 8192 | 2048 | Markov measurement: \|H\| 8192 (offline approx1-K3: C4096/H8192 0 acceptance changes on 1857 anchors) |
 | minimax-pair | markov_topc_v2 | `STRIX_MM_MARKOV_TOPC` | v2 | v1 | Markov measurement: top-C v2 = v1 canonical set / scores / picks (payload gates v1/v2 vs CPU) |
+| minimax-pair | markov_device_gate | `STRIX_MM_MARKOV_DEVICE_GATE` | 1 | 0 | Markov measurement (pair, EXACT): chain admission tested on the device, one host wait per drafted block instead of three, same picks bit for bit; with dspark_tp2 decode +2 %. Host form with the full chain or the host exchange |
 | minimax-pair | pf_msa_batch | `STRIX_MM_PF_MSA_BATCH` | 1 | 0 | Prefill measurement: exact, pfall TTFT 1K -17 %, 8K -20 % |
 | minimax-pair | pf_dense_mlp | `STRIX_MM_PF_DENSE_MLP` | 1 | 0 | Prefers dense MLP v4 for 4096-row pieces (== strix_gemm bitwise, the pf_dense_qkv contract) |
 | minimax-pair | pf_flash_keys | `STRIX_MM_PF_FLASH_KEYS` | 2 | 0 | Prefill: schedule only, same bits (FAST flash output fnv identical); key fragments in two halves around the value loads (attn_core kKsKeysHalves) |
@@ -113,6 +120,7 @@ environment variable, the shipped value, the value that restores the previous pa
 | minimax-pair | pf_moe_pipe_pair | `STRIX_MMX_PREFILL_PIPE_PAIR` | auto | 0 | Prefill MoE measurement: exact (partials/xt/at/output bitwise), paired MT8 bands for calls >= 2048 rows: MoE call -0.6..-1.0 % 2048 / -0.9..-1.5 % 4096 rows, 1024 mixed |
 | minimax-pair | pf_moe_tail_stream | `STRIX_MMX_PREFILL_TAIL_STREAM` | 1 | 0 | Prefill MoE measurement: exact (partials/xt/at/output bitwise), tail classes beside MT8: MoE call -1.9 to -3.0 % real routes |
 | minimax-pair | pf_moe_pipe_tail | `STRIX_MMX_PREFILL_PIPE_TAIL` | 1 | 0 | Prefill MoE measurement: bitwise (pipe-tail fixture 12,480 cells, logits and state fnv of both ranks identical), tail rows (MT 1..7) on the pipelined kernel: PAIR TTFT 8K 12.68 -> 12.47 s, 32K 51.81 -> 50.91 s |
+| minimax-pair | pf_lds_input | `STRIX_MMX_PF_LDS_INPUT` | 1 | 0 | Prefill MoE measurement: exact (same fragments, K chains and stores), MT8 PIPE A rows staged once per CTA in LDS: pair prefill 2 x 32.5K -581 ms; a staged kernel that needs scratch declines to the global-load kernel |
 | minimax-pair | pf_gather_tok | `STRIX_MMX_PREFILL_GATHER_TOK` | 1 | 0 | Prefill MoE measurement: exact (tiled xt/at, partials, output bitwise), gather 6.35 -> 4.14 ms per 4096-row call |
 | minimax-pair | pf_gather_prefetch | `STRIX_MMX_PREFILL_GATHER_PREFETCH` | 1 | 0 | Prefill MoE measurement: exact (tiled xt/at, partials, output bitwise vs the serial per-pair loop, T 1..4096 + crafted), token gather loads the five pairs' metadata and suh up front: gather 3.84 -> 3.66 ms per 4096-row call (3 of 3 pairs, real routes L5) |
 | minimax-pair | pf_router_rows | `STRIX_MM_PF_ROUTER_ROWS` | 32 | 8 | Prefill router measurement: exact (routes/weights bitwise vs fused and 4/8-row forms), post+router 4096 rows 5.40 -> 4.82 ms; TTFT 1K -0.9 %, 8K -0.8 % |
@@ -182,5 +190,5 @@ this section for Qwen, `STRIX_QWEN_ALLON=fast` also the FAST rows. An explicit p
 | qwen | moe_route_bf16 | `STRIX_QPF2K_MOE_ROUTE_BF16` | 1 | fast (qualification in progress) | BF16 routed output storage |
 | qwen | moe_route_i8 | `STRIX_PREFILL_MOE_ROUTE_I8` | 1 | fast (qualification in progress) | one-byte route dot storage with per-group exponent; needs moe_route_bf16 |
 | qwen | index_proj_wmma | `STRIX_PREFILL_INDEX_PROJ_WMMA` | 1 | fast (qualification in progress) | BF16 indexer projections on WMMA |
-| qwen | index_score_wmma | `STRIX_PREFILL_INDEX_SCORE_WMMA` | 1 | fast (qualification in progress) | BF16 index score on WMMA; P16384 unpacked regression recorded, repair pending |
+| qwen | index_score_wmma | `STRIX_PREFILL_INDEX_SCORE_WMMA` | 1 | fast (qualification in progress) | BF16 index score on WMMA; P16384 unpacked (FP32 pool) strip plan repaired on the host (pool-aware key chunk, same bits); device receipt pending |
 | qwen | qsa_budget_1536 | `STRIX_QPF2K_QSA_BUDGET` | 1536 | fast (qualification in progress) | attention budget 1536 (kept at 1536 by decision) |

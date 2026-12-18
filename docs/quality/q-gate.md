@@ -4,7 +4,10 @@ Q-gate qualifies explicitly selected quality policies such as selective contrast
 lookahead and looped depth. Gate v2 governs numerical levers in the performance tiers.
 
 Freeze the held-out inputs and the SHA-256 of the evaluation plan before capture.
-Record task classes, window labels, model and tokenizer identities, resolved arm
+For each v2 window freeze both ordered ID sequences (context and held-out labels)
+by length and SHA-256, plus the runner's `window_input_sha256` binding the two.
+A label-only plan requires a new dry capture. See the [plan format](../../tools/strix-gate/README.md).
+Record task classes, model and tokenizer identities, resolved arm
 configurations, scorer, warm protocol and seeds. Compare four arms on paired prompts
 with deterministic decoding or paired seeds.
 
@@ -29,7 +32,9 @@ with deterministic decoding or paired seeds.
   original tokens or closing reasoning before 60% of its original close position.
 - On held-out teacher-forced windows, capture triggered positions, complete raw
   logit digests, top-1 IDs and reference-label NLL. A bypass in Cand or Null-Rand
-  must match Ref bit for bit. For MoE, capture routes for Ref, Cand and Null-Rand
+  must match Ref bit for bit. Null-Pass0 must bypass every row and match all
+  three reference fields. If either Ref or Null-Pass0 supplies generated task
+  IDs, both must supply identical sequences. For MoE, capture routes for Ref, Cand and Null-Rand
   on the same candidate-triggered prefixes. The per-window ratio of candidate to
   null route flips must be at most 1.5.
 - Keep PASS, FAIL, UNRESOLVED, reference HOLD and invalid evidence distinct. PASS

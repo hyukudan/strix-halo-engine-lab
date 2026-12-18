@@ -60,10 +60,10 @@ Runtime::Runtime(engine::Engine &e, dspark::DeviceDrafter *d,
   // Active FAST prefill policies (and the FAST_I4 MoE format) change the parked state: a cache written under them
   // must not restore into another identity. Absent with every governed row at its builtin; executable and raw
   // environment hashing still govern complete cache compatibility, including bundle versus explicit selection.
-  if (const auto policy = strix::minimax::defaults::prefill_identity(
-          [](const char* key) -> const char* { return std::getenv(key); });
-      !policy.empty())
-    fields["prefill-policies"] = policy;
+  // A packed decode wire adds "decode-wire": the profile word that selects it is not in the hashed environment.
+  for (auto &[key, value] : strix::minimax::defaults::session_cache_identity_fields(
+           [](const char* name) -> const char* { return std::getenv(name); }))
+    fields[key] = std::move(value);
   // Capture architecture + loaded runtime version through the drafter's
   // HIP-free query.
   fields["gpu-runtime"] = dspark::DeviceDrafter::runtime_identity();
@@ -133,12 +133,13 @@ void Runtime::start(std::span<const std::uint32_t> prompt) {
       stderr, "rank %u session cold_prefill_P_s %.6f tokens %zu\n", eng_.rank(),
       std::chrono::duration<double>(Clock::now() - t).count(), prompt.size());
 }
-std::vector<std::uint32_t> Runtime::step(std::span<const engine::Row> rows, std::span<const std::uint32_t> stops) {
+Runtime::StepResult Runtime::step(std::span<const engine::Row> rows, std::span<const std::uint32_t> stops) {
   auto g = eng_.step(rows);
-  auto all = eng_.last_logits(rows.size());
   auto consumed = std::size_t{1};
   if (rows.size() > 1 && rows[1].token == g[0] && std::find(stops.begin(), stops.end(), g[0]) == stops.end())
     ++consumed;
+  // The pending checkpoint row and any output dump share one readback.
+  auto all = eng_.last_logits(consumed);
   if (dd_) {
     dd_->append(slot_, eng_.last_taps(), consumed, frontier_.consumed, nullptr);
     dspark::DeviceDrafter::device_synchronize();
@@ -154,7 +155,7 @@ std::vector<std::uint32_t> Runtime::step(std::span<const engine::Row> rows, std:
                  all.begin() + static_cast<std::ptrdiff_t>(
                                    consumed * eng_.vocab_range().second));
   g.resize(consumed);
-  return g;
+  return {std::move(g), std::move(all)};
 }
 void Runtime::suffix(std::span<const std::uint32_t> input) {
   const auto begin = Clock::now();
@@ -248,8 +249,7 @@ std::vector<std::uint32_t> Runtime::generate(unsigned count,
       ++windows_;
       ++verified_;
     }
-    auto g = step(std::span(rows, n), stops);
-    auto all = eng_.last_logits(n);
+    auto [g, all] = step(std::span(rows, n), stops);
     if (n == 2)
       accepted_ += g.size() - 1;
     for (std::size_t i = 0; i < g.size(); ++i)

@@ -1277,11 +1277,22 @@ public:
         else return false;
     }
 
+    [[nodiscard]] PromptLeafPlan prompt_leaf_plan() const override {
+        if constexpr (kReadsLogits) {
+            // The slot and paged capture contracts own the complete prompt
+            // state. An external draft binding may own additional live taps.
+            if (emits_first_ && !lanes_binding_ && !device_drafts() && supports_final_logits() &&
+                (lane_state_supported() || paged_prefix_budget() != 0U))
+                return {1U, static_cast<std::uint32_t>(decoder_->logit_width())};
+        }
+        return {};
+    }
+
     std::span<const float> read_final_logits(std::uint32_t lane) override {
         if constexpr (kReadsLogits) {
             if constexpr (kPackedPromptPieces || kGenericPhases)
                 if (const auto* reply = phase_prompt_reply(lane); reply && !reply->logits.empty()) return reply->logits;
-            return read_row(final_row(lane));
+            return read_row(lane, final_row(lane));
         } else {
             return CohortBackend::read_final_logits(lane);
         }
@@ -1677,6 +1688,19 @@ public:
         return false;
     }
 
+    bool supports_lane_fork() const override {
+        return kForks;
+    }
+    bool fork_lane_from(std::uint32_t src, std::uint32_t dst, std::uint64_t rows) override {
+        if constexpr (kForks) {
+            before_work();
+            if (!decoder_->fork_slot(src, dst, rows)) return false;
+            if (dst < generations_.size()) generations_[dst] = {};
+            return true;
+        }
+        return false;
+    }
+
     [[nodiscard]] std::uint64_t restore(std::uint32_t lane, std::span<const std::uint32_t> prompt) override {
         if constexpr (kRetains) {
             before_work();
@@ -1688,6 +1712,7 @@ public:
             return CohortBackend::restore(lane, prompt);
         }
     }
+    [[nodiscard]] bool may_restore_prefix() const override { return kRetains; }
     void capture(std::uint32_t lane, std::span<const std::uint32_t> committed) override {
         if constexpr (kRetains) {
             before_work();
@@ -1739,10 +1764,20 @@ public:
         if constexpr (kLaneFiles) return decoder_->decode_slot_state(lane_state_file::read(file, decoder_->slot_state_layout()));
         else return CohortBackend::load_lane_state(file);
     }
+    [[nodiscard]] std::uint64_t lane_prefill_rows(const session::RankState& state) const override {
+        if constexpr (requires(const Decoder& d) { { d.slot_prefill_rows(state) } -> std::same_as<std::uint64_t>; })
+            return std::as_const(*decoder_).slot_prefill_rows(state);
+        else return CohortBackend::lane_prefill_rows(state);
+    }
     [[nodiscard]] std::uint64_t lane_restore_alignment() const override {
         if constexpr (requires(const Decoder& d) { { d.restore_alignment() } -> std::convertible_to<std::uint64_t>; })
             return decoder_->restore_alignment();
         else return CohortBackend::lane_restore_alignment();
+    }
+    [[nodiscard]] std::uint64_t lane_reuse_limit(std::uint32_t lane) const override {
+        if constexpr (requires(const Decoder& d) { d.lane_reuse_limit(lane); })
+            return decoder_->lane_reuse_limit(lane);
+        return CohortBackend::lane_reuse_limit(lane);
     }
     [[nodiscard]] bool decode_rows_reusable() const override {
         if constexpr (kLaneState) return decoder_->decode_rows_reusable();
@@ -1782,7 +1817,7 @@ public:
             if (window == windows_.end() || row >= window->rows || !window->reads_scores)
                 throw std::logic_error("fixed KV cohort: no scored verify row for the lane");
             if constexpr (kReadsLogits) {
-                if (co_forward_scores_) return read_row(*co_forward_scores_ + window->offset + row);
+                if (co_forward_scores_) return read_row(lane, *co_forward_scores_ + window->offset + row);
             }
             if constexpr (kSelectiveWindowLogits) {
                 return decoder_->slot_window_logits(window->slot, row);
@@ -1810,6 +1845,27 @@ public:
         }
         if constexpr (kWindowLogits) return sampler.decide(read_row_logits(lane, row), position, nullptr).token;
         return CohortBackend::sample_row(lane, row, sampler, position);
+    }
+    // A sampled window's rows in one decoder call (CohortBackend::sample_window): the rows sample_row(lane, 0..n-1)
+    // would decide, uncounted. Offered by a decoder with samples_slot_windows() / sample_slot_window(slot, sampler,
+    // first, picks) for a device policy on a staged window whose rows it serves itself; false otherwise (the caller
+    // then decides row by row).
+    bool sample_window(std::uint32_t lane, TokenSampler& sampler, std::uint64_t first,
+                       std::span<std::uint32_t> picks) override {
+        if constexpr (kWindowSamples && requires(const Decoder& view) {
+                          { view.samples_slot_windows() } -> std::convertible_to<bool>;
+                          { decoder_->sample_slot_window(std::uint32_t{}, sampler, first, picks) } -> std::convertible_to<bool>;
+                      }) {
+            if (picks.empty() || !decoder_->samples_slot_windows() || !samples_policy_on_device(sampler.policy())) return false;
+            const auto window = std::ranges::find(windows_, lane, &Window::lane);
+            if (window == windows_.end() || picks.size() > window->rows || !window->reads_scores) return false;
+            if constexpr (kSamples) {
+                if (co_forward_scores_) return false;  // those rows are score rows of the co-forward: sample_row serves them
+            }
+            require_prefill_idle();
+            return decoder_->sample_slot_window(window->slot, sampler, first, picks);
+        }
+        return CohortBackend::sample_window(lane, sampler, first, picks);
     }
     std::uint32_t sample_final(std::uint32_t lane, TokenSampler& sampler, std::uint64_t position) override {
         if constexpr (kSamples) {
@@ -2104,6 +2160,9 @@ private:
     static constexpr bool kSelectsRoute = kEmitsFirst && kPlainPrefill && requires(const Decoder& decoder) {
         { decoder.prefill_emits_first() } -> std::convertible_to<bool>;
     };
+    static constexpr bool kForks = requires(Decoder& decoder) {
+        { decoder.fork_slot(std::uint32_t{}, std::uint32_t{}, std::uint64_t{}) } -> std::convertible_to<bool>;
+    };
     static constexpr bool kReleases = requires(Decoder& decoder) { decoder.release_slot(std::uint32_t{}); };
     static constexpr bool kProposes = requires(Decoder& decoder, std::vector<std::uint32_t>& tokens,
                                                std::vector<double>& probability) {
@@ -2270,7 +2329,7 @@ private:
             replies.push_back({member.lane, pick, {}});
             if constexpr (kReadsLogits) {
                 if (member.reads_scores) {
-                    const auto scores = read_row(score_row);
+                    const auto scores = read_row(member.lane, score_row);
                     replies.back().logits.assign(scores.begin(), scores.end());
                 }
             }
@@ -2957,10 +3016,15 @@ private:
         return at == group_lanes_.end() ? kNoLane : static_cast<std::uint32_t>(at - group_lanes_.begin());
     }
 
-    std::span<const float> read_row(std::uint32_t row) {
+    std::span<const float> read_row(std::uint32_t lane, std::uint32_t row) {
         require_prefill_idle();
         logits_.resize(decoder_->logit_width());
-        decoder_->read_slot_logits(row, logits_);
+        // Retained score buffers can verify their producer against the logical
+        // lane as well as the packed row. Legacy decoders own only a row span.
+        if constexpr (requires { decoder_->read_slot_logits(lane, row, std::span<float>(logits_)); })
+            decoder_->read_slot_logits(lane, row, logits_);
+        else
+            decoder_->read_slot_logits(row, logits_);
         return logits_;
     }
 

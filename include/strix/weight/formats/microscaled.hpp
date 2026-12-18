@@ -61,20 +61,21 @@ struct PackedMatrix {
 // 16-column boundary and stays fully inside the admitted matrix.
 template <MatrixFormat Format>
 struct PackedOperand {
-    static_assert(Format == MatrixFormat::nvfp4 || Format == MatrixFormat::mxfp8);
+    static_assert(Format == MatrixFormat::nvfp4 || Format == MatrixFormat::mxfp8 || Format == MatrixFormat::mxfp4);
     static constexpr bool kNvfp4 = Format == MatrixFormat::nvfp4;
+    static constexpr bool kFourBit = Format != MatrixFormat::mxfp8;
     static constexpr std::size_t kBlockColumns = kNvfp4 ? kNvfp4BlockColumns : kMxfp8BlockColumns;
     static constexpr std::size_t kTileColumns = 16;
-    static constexpr std::size_t kCodes = kNvfp4 ? kTileColumns / 2U : kTileColumns;
+    static constexpr std::size_t kCodes = kFourBit ? kTileColumns / 2U : kTileColumns;
     // Format trait of the grouped expert family (moe_core/microscaled_r1.hpp reads these instead of testing the format):
     // values one lane streams per chunk, values per code byte, code bytes per decoded pair, block scale codes per lane
     // chunk, and the weight bytes of a row of `columns` values (codes plus block scales).
-    static constexpr unsigned kLaneValues = kNvfp4 ? 32U : 16U;
-    static constexpr unsigned kValuesPerCodeByte = kNvfp4 ? 2U : 1U;
-    static constexpr unsigned kCodesPerPair = kNvfp4 ? 1U : 2U;
+    static constexpr unsigned kLaneValues = kFourBit ? 32U : 16U;
+    static constexpr unsigned kValuesPerCodeByte = kFourBit ? 2U : 1U;
+    static constexpr unsigned kCodesPerPair = kFourBit ? 1U : 2U;
     static constexpr unsigned kLaneScales = kNvfp4 ? 2U : 1U;
     STRIX_MICROSCALED_HD static constexpr std::uint64_t row_bytes(unsigned columns) {
-        return kNvfp4 ? columns / 2U + columns / 16U : columns + columns / 32U;
+        return columns / kValuesPerCodeByte + columns / kBlockColumns;
     }
 
     struct Tile16 {
@@ -91,8 +92,8 @@ struct PackedOperand {
 
     STRIX_MICROSCALED_HD Tile16Address tile16_address(std::size_t logical_row, std::size_t k_start) const {
         const auto row = physical_row(matrix.row_order, matrix.rows, logical_row);
-        const auto codes_per_row = kNvfp4 ? matrix.columns / 2U : matrix.columns;
-        const auto code_start = kNvfp4 ? k_start / 2U : k_start;
+        const auto codes_per_row = kFourBit ? matrix.columns / 2U : matrix.columns;
+        const auto code_start = kFourBit ? k_start / 2U : k_start;
         return {matrix.codes + row * codes_per_row + code_start,
                 matrix.block_scales + row * (matrix.columns / kBlockColumns) + k_start / kBlockColumns};
     }
@@ -169,13 +170,13 @@ struct PackedOperand {
         }
     }
 
-    // First byte contains both NVFP4 nibbles. MXFP8 reads two bytes.
+    // First byte contains both FP4 nibbles. MXFP8 reads two bytes.
     STRIX_MICROSCALED_HD std::uint32_t decode_pair(const std::uint8_t* codes, float scale) const {
         float lo, hi;
-        if constexpr (kNvfp4) {
+        if constexpr (kFourBit) {
             const auto byte = codes[0];
-            lo = nvfp4_value(static_cast<std::uint8_t>(byte & 0x0fU), scale, matrix.outer_scale);
-            hi = nvfp4_value(static_cast<std::uint8_t>(byte >> 4U), scale, matrix.outer_scale);
+            lo = nvfp4_value(static_cast<std::uint8_t>(byte & 0x0fU), scale, kNvfp4 ? matrix.outer_scale : 1.0F);
+            hi = nvfp4_value(static_cast<std::uint8_t>(byte >> 4U), scale, kNvfp4 ? matrix.outer_scale : 1.0F);
         } else {
             lo = scalar_float::e4m3(codes[0]) * scale;
             hi = scalar_float::e4m3(codes[1]) * scale;
@@ -192,7 +193,7 @@ struct PackedOperand {
         static_assert(Pairs <= kTileColumns / 2U);
         const float scale = decode_scale(scale_code);
         for (std::size_t pair = 0; pair < Pairs; ++pair) {
-            out[pair] = decode_pair(codes + (kNvfp4 ? pair : 2U * pair), scale);
+            out[pair] = decode_pair(codes + (kFourBit ? pair : 2U * pair), scale);
         }
     }
 
@@ -622,6 +623,7 @@ inline std::uint64_t packed_matrix_bytes(MatrixFormat format, const PackedMatrix
     std::uint64_t row = 0;
     switch (format) {
     case MatrixFormat::nvfp4: row = PackedOperand<MatrixFormat::nvfp4>::row_bytes(columns); break;
+    case MatrixFormat::mxfp4: row = PackedOperand<MatrixFormat::mxfp4>::row_bytes(columns); break;
     case MatrixFormat::mxfp8: row = PackedOperand<MatrixFormat::mxfp8>::row_bytes(columns); break;
     case MatrixFormat::sp3: row = PackedOperand<MatrixFormat::sp3>::row_bytes(columns); break;
     case MatrixFormat::affine4: row = PackedOperand<MatrixFormat::affine4>::row_bytes(columns); break;
@@ -633,6 +635,7 @@ inline std::uint64_t packed_matrix_bytes(MatrixFormat format, const PackedMatrix
 inline const char* matrix_format_name(MatrixFormat format) {
     switch (format) {
     case MatrixFormat::nvfp4: return "nvfp4";
+    case MatrixFormat::mxfp4: return "mxfp4";
     case MatrixFormat::mxfp8: return "mxfp8";
     case MatrixFormat::sp3: return "sp3";
     case MatrixFormat::affine4: return "affine4";

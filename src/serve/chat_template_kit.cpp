@@ -192,4 +192,170 @@ AssistantOutput parse_kv_tool_output(const std::string& text, bool reasoning_ope
     return out;
 }
 
+namespace {
+// Find matching NS</tag> accounting for nested NS<tag> elements.
+std::size_t find_matching_close(std::string_view body, std::size_t from, std::string_view open_tok, std::string_view close_tok) {
+    std::size_t depth = 1;
+    std::size_t pos = from;
+    while (pos < body.size()) {
+        const auto next_open = body.find(open_tok, pos);
+        const auto next_close = body.find(close_tok, pos);
+        if (next_close == std::string_view::npos) return std::string_view::npos;
+        if (next_open != std::string_view::npos && next_open < next_close) {
+            ++depth;
+            pos = next_open + open_tok.size();
+        } else {
+            if (--depth == 0) return next_close;
+            pos = next_close + close_tok.size();
+        }
+    }
+    return std::string_view::npos;
+}
+
+Json parse_xml_value(std::string_view body, std::string_view ns, const Json* schema, unsigned depth = 0) {
+    if (depth >= 32U) return typed_value(std::string(body), schema);
+    const std::string tag_prefix = std::string(ns) + '<';
+    std::vector<std::pair<std::string, std::string_view>> children;
+    std::size_t pos = 0;
+    while (pos < body.size()) {
+        while (pos < body.size() && (body[pos] == ' ' || body[pos] == '\n' || body[pos] == '\r' || body[pos] == '\t')) ++pos;
+        if (pos >= body.size()) break;
+        if (body.compare(pos, tag_prefix.size(), tag_prefix) != 0) {
+            children.clear();
+            break;
+        }
+        const auto name_start = pos + tag_prefix.size();
+        if (name_start >= body.size() || body[name_start] == '/') {
+            children.clear();
+            break;
+        }
+        const auto gt = body.find('>', name_start);
+        if (gt == std::string_view::npos || gt == name_start) {
+            children.clear();
+            break;
+        }
+        const std::string tag(body.substr(name_start, gt - name_start));
+        const std::string open_tok = tag_prefix + tag + '>';
+        const std::string close_tok = tag_prefix + '/' + tag + '>';
+        const auto content_start = gt + 1U;
+        const auto close_at = find_matching_close(body, content_start, open_tok, close_tok);
+        if (close_at == std::string_view::npos) {
+            children.emplace_back(tag, body.substr(content_start));
+            pos = body.size();
+            break;
+        }
+        children.emplace_back(tag, body.substr(content_start, close_at - content_start));
+        pos = close_at + close_tok.size();
+    }
+    if (children.empty()) return typed_value(std::string(body), schema);
+    bool all_items = true;
+    for (const auto& [tag, _] : children) all_items = all_items && tag == "item";
+    if (all_items) {
+        const Json* item_schema = schema ? schema->find("items") : nullptr;
+        Json arr = Json::array();
+        for (const auto& [_, inner] : children) arr.push(parse_xml_value(inner, ns, item_schema, depth + 1U));
+        return arr;
+    }
+    const Json* props = schema ? schema->find("properties") : nullptr;
+    Json obj = Json::object();
+    for (const auto& [tag, inner] : children)
+        obj.set(tag, parse_xml_value(inner, ns, props ? props->find(tag) : nullptr, depth + 1U));
+    return obj;
+}
+}  // namespace
+
+AssistantOutput parse_namespaced_xml_output(const std::string& text, bool reasoning_open,
+                                            std::string_view think_begin, std::string_view think_end,
+                                            std::string_view ns, const Json& tools) {
+    AssistantOutput out;
+    out.tool_calls = Json::array();
+    std::string rest;
+    const auto close = text.find(think_end);
+    if (close != std::string::npos) {
+        const auto open = text.find(think_begin);
+        const auto begin = (open == std::string::npos || open > close) ? 0U : open + think_begin.size();
+        out.reasoning = text.substr(begin, close - begin);
+        out.reasoning_complete = true;
+        rest = text.substr(close + think_end.size());
+        while (!rest.empty() && (rest.front() == '\n' || rest.front() == ' ')) rest.erase(rest.begin());
+    } else if (const auto open = text.find(think_begin); open != std::string::npos) {
+        out.reasoning = text.substr(open + think_begin.size());
+        out.content = strip(text.substr(0, open));
+        return out;
+    } else if (reasoning_open) {
+        out.reasoning = text;
+        return out;
+    } else {
+        rest = text;
+    }
+    const std::string tc_open = std::string(ns) + "<tool_call>";
+    const std::string tc_close = std::string(ns) + "</tool_call>";
+    const std::string inv_open = std::string(ns) + "<invoke ";
+    const std::string inv_close = std::string(ns) + "</invoke>";
+    const auto first_tc = rest.find(tc_open);
+    if (first_tc == std::string::npos) {
+        out.content = std::move(rest);
+        return out;
+    }
+    out.content = rest.substr(0, first_tc);
+    while (!out.content.empty() && (out.content.back() == '\n' || out.content.back() == ' ')) out.content.pop_back();
+    const std::string_view rest_view(rest);
+    for (std::size_t at = first_tc; at != std::string_view::npos; at = rest_view.find(tc_open, at)) {
+        const auto block_start = at + tc_open.size();
+        const auto block_end = rest_view.find(tc_close, block_start);
+        const auto block = rest_view.substr(block_start, block_end == std::string_view::npos ? std::string_view::npos : block_end - block_start);
+        if (block_end == std::string_view::npos) out.unfinished_call = true;
+        at = block_end == std::string_view::npos ? rest_view.size() : block_end + tc_close.size();
+        for (std::size_t p = block.find(inv_open); p != std::string_view::npos; p = block.find(inv_open, p)) {
+            const auto hdr_start = p + inv_open.size();
+            const auto hdr_end = block.find('>', hdr_start);
+            if (hdr_end == std::string_view::npos) {
+                out.unfinished_call = true;
+                break;
+            }
+            const auto hdr = block.substr(hdr_start, hdr_end - hdr_start);
+            std::string name;
+            if (const auto na = hdr.find("name="); na != std::string_view::npos && na + 6U <= hdr.size()) {
+                const char quote = hdr[na + 5U];
+                if (quote == '"' || quote == '\'') {
+                    const auto qend = hdr.find(quote, na + 6U);
+                    if (qend != std::string_view::npos) name = std::string(hdr.substr(na + 6U, qend - (na + 6U)));
+                }
+            }
+            const auto body_start = hdr_end + 1U;
+            const auto inv_end = block.find(inv_close, body_start);
+            const bool closed = inv_end != std::string_view::npos;
+            if (!closed) out.unfinished_call = true;
+            const auto body = block.substr(body_start, closed ? inv_end - body_start : std::string_view::npos);
+            p = closed ? inv_end + inv_close.size() : block.size();
+            if (name.empty()) continue;
+            Json arguments = Json::object();
+            const std::string tag_prefix = std::string(ns) + '<';
+            std::size_t q = 0;
+            while (q < body.size()) {
+                const auto next_tag = body.find(tag_prefix, q);
+                if (next_tag == std::string_view::npos) break;
+                const auto kstart = next_tag + tag_prefix.size();
+                if (kstart >= body.size() || body[kstart] == '/') break;
+                const auto gt = body.find('>', kstart);
+                if (gt == std::string_view::npos || gt == kstart) break;
+                const std::string key(body.substr(kstart, gt - kstart));
+                const std::string open_tok = tag_prefix + key + '>';
+                const std::string close_tok = tag_prefix + '/' + key + '>';
+                const auto vstart = gt + 1U;
+                const auto vend = find_matching_close(body, vstart, open_tok, close_tok);
+                const auto inner = body.substr(vstart, vend == std::string_view::npos ? std::string_view::npos : vend - vstart);
+                arguments.set(key, parse_xml_value(inner, ns, parameter_schema(tools, name, key)));
+                q = vend == std::string_view::npos ? body.size() : vend + close_tok.size();
+            }
+            Json call = Json::object();
+            call.set("name", Json(name));
+            call.set("arguments", std::move(arguments));
+            out.tool_calls.push(std::move(call));
+            out.call_complete.push_back(closed);
+        }
+    }
+    return out;
+}
+
 }  // namespace strix::serve::chat_kit

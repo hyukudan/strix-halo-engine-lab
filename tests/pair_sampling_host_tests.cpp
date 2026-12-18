@@ -17,6 +17,58 @@ void check(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
 }
 
+void test_score_ranges() {
+    constexpr std::size_t rows = 67, width = 4;
+    std::array<float, rows * width> scores{};
+    for (std::size_t i = 0; i < scores.size(); ++i)
+        scores[i] = static_cast<float>((i * 3U) % 17U) * 0.125F;
+    sv::SamplingRowMask mask;
+    mask.set(0).set(2).set(3).set(4).set(63).set(64).set(66);
+    const std::vector<std::pair<std::size_t, std::size_t>> runs{{0,1},{2,3},{63,2},{66,1}};
+    std::vector<std::pair<std::size_t, std::size_t>> fetched;
+    const auto read = [&](std::size_t first, std::size_t n) {
+        fetched.emplace_back(first, n);
+        const auto part = std::span(scores).subspan(first * width, n * width);
+        return std::vector<float>(part.begin(), part.end());
+    };
+    const auto no_wire = [](auto, auto) { throw std::runtime_error("unexpected frame"); };
+    sv::sample_pair_row_ranges({}, rows, width, true, 0, width, {}, {}, read, no_wire);
+    check(fetched.empty(), "empty mask read scores");
+    std::vector<float> wire, expected;
+    sv::sample_pair_row_ranges(mask, rows, width, false, width, 0, {}, {}, read,
+        [&](auto send, auto) { wire.insert(wire.end(), send.begin(), send.end()); });
+    sv::sample_pair_rows(mask, false, width, 0, {}, {},
+        [&](std::size_t row) { return std::span(scores).subspan(row * width, width); },
+        [&](auto send, auto) { expected.insert(expected.end(), send.begin(), send.end()); });
+    check(fetched == runs && wire == expected && wire.size() == mask.count() * width,
+          "ranged read must preserve the follower frames and skip unrequested rows");
+    fetched.clear();
+    strix::TokenSamplingPolicy policy{.temperature = 0.875F, .top_k = 3U, .seed = 33U};
+    strix::TokenSampler sampler(policy), oracle(policy);
+    std::array<sv::PairSamplingRow, rows> choices{};
+    std::array<std::uint32_t, rows> tokens{}, reference{};
+    tokens.fill(99U);
+    reference.fill(99U);
+    for (std::size_t i = 0; i < rows; ++i) {
+        choices[i] = {&sampler, i + 701U};
+        if (mask[i]) reference[i] = oracle.decide(std::span(scores).subspan(i * width, width), i + 701U, nullptr).token;
+    }
+    sv::sample_pair_row_ranges(mask, rows, width, true, 0, width, choices, tokens, read, no_wire);
+    check(fetched == runs && tokens == reference, "ranged read changed a sampled or greedy token");
+    fetched.clear();
+    bool refused = false;
+    try {
+        sv::sample_pair_row_ranges(mask, rows - 1U, width, true, 0, width, choices, tokens, read, no_wire);
+    } catch (const std::invalid_argument&) { refused = true; }
+    check(refused && fetched.empty(), "out-of-range mask read a partial image");
+    refused = false;
+    try {
+        sv::sample_pair_row_ranges(mask, rows, width, true, 0, width, choices, tokens,
+            [](auto, auto) { return std::vector<float>{}; }, no_wire);
+    } catch (const std::logic_error&) { refused = true; }
+    check(refused, "short score image accepted");
+}
+
 void test_selection() {
     sv::GenerationJob job;
     job.sampling = {0.0, 0.98, 4, 0.05, 33, true};
@@ -411,9 +463,200 @@ void test_draft_pick() {
         [](std::span<const std::uint32_t>, std::span<std::uint32_t>) { throw std::runtime_error("one node exchanged words"); });
     check(token == plain.decide(rows.full[0], 9, nullptr).token, "one node: draft drawn locally");
 }
+
+void test_topk_exact_and_fallback() {
+    constexpr std::size_t kWidth = 200;
+    constexpr std::size_t kFollowWidth = 200;
+    constexpr std::size_t kEffectiveVocab = 384;  // 16 padded entries on follower tail (like 200192 -> 200064)
+    constexpr std::size_t kRows = 4;
+
+    std::vector<std::vector<float>> lead_rows(kRows, std::vector<float>(kWidth));
+    std::vector<std::vector<float>> follow_rows(kRows, std::vector<float>(kFollowWidth));
+    std::vector<std::vector<float>> full_rows(kRows, std::vector<float>(kEffectiveVocab));
+
+    for (std::size_t r = 0; r < kRows; ++r) {
+        for (std::size_t i = 0; i < kWidth; ++i) {
+            const float v = std::sin(static_cast<float>(r * 131U + i * 17U)) * 3.0F;
+            lead_rows[r][i] = v;
+            full_rows[r][i] = v;
+        }
+        for (std::size_t i = 0; i < kFollowWidth; ++i) {
+            const float v = std::cos(static_cast<float>(r * 97U + i * 29U)) * 3.0F;
+            follow_rows[r][i] = v;
+            if (kWidth + i < kEffectiveVocab) full_rows[r][kWidth + i] = v;
+        }
+        // Inject exact ties (including -0.0F / +0.0F) spanning rank 0 and rank 1, plus NaN in padded tail!
+        lead_rows[r][10] = 4.5F;
+        lead_rows[r][20] = 4.5F;
+        follow_rows[r][5] = 4.5F;
+        follow_rows[r][15] = -0.0F;
+        lead_rows[r][15] = +0.0F;
+        full_rows[r][10] = 4.5F;
+        full_rows[r][20] = 4.5F;
+        full_rows[r][kWidth + 5] = 4.5F;
+        full_rows[r][kWidth + 15] = -0.0F;
+        full_rows[r][15] = +0.0F;
+        follow_rows[r][kFollowWidth - 1] = std::numeric_limits<float>::quiet_NaN();  // outside kEffectiveVocab!
+    }
+
+    const auto extract_topk = [](const std::vector<std::vector<float>>& slice, std::uint32_t base,
+                                 std::size_t vocab, std::span<const std::size_t> row_indices,
+                                 std::span<const std::uint32_t> ks) {
+        std::vector<sv::PairTopkRow> out(row_indices.size());
+        for (std::size_t idx = 0; idx < row_indices.size(); ++idx) {
+            const auto& row = slice[row_indices[idx]];
+            const std::size_t valid = vocab > base ? std::min<std::size_t>(row.size(), vocab - base) : 0U;
+            std::vector<sv::PairTopkEntry> all;
+            all.reserve(valid);
+            bool bad = false;
+            for (std::size_t i = 0; i < valid; ++i) {
+                if (!std::isfinite(row[i])) { bad = true; break; }
+                all.push_back({row[i], base + static_cast<std::uint32_t>(i)});
+            }
+            if (bad) {
+                out[idx].nonfinite = 1U;
+                continue;
+            }
+            const std::uint32_t take = static_cast<std::uint32_t>(std::min<std::size_t>(ks[idx], all.size()));
+            std::partial_sort(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(take), all.end(),
+                              [](const sv::PairTopkEntry& a, const sv::PairTopkEntry& b) {
+                                  if (a.logit != b.logit) return a.logit > b.logit;
+                                  return a.token < b.token;
+                              });
+            out[idx].count = take;
+            out[idx].entries.assign(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(take));
+        }
+        return out;
+    };
+
+    // Mixed cohort: row 0 top_k=40 (compact), row 1 top_k=0 (fallback), row 2 top_k=1 (compact), row 3 keyed top_k=12 (compact).
+    strix::TokenSamplingPolicy p0{.temperature = 1.0F, .top_k = 40U, .top_p = 0.95F, .min_p = 0.02F, .seed = 77};
+    strix::TokenSamplingPolicy p1{.temperature = 0.8F, .top_k = 0U, .top_p = 0.9F, .min_p = 0.0F, .seed = 88};
+    strix::TokenSamplingPolicy p2{.temperature = 0.7F, .top_k = 1U, .top_p = 1.0F, .min_p = 0.0F, .seed = 99};
+    strix::TokenSamplingPolicy p3{.temperature = 1.0F, .top_k = 12U, .top_p = 0.95F, .min_p = 0.0F, .seed = 101,
+                                  .identity = strix::SamplingPolicyIdentity::keyed_race_v3};
+    strix::TokenSampler s0(p0, window_options(strix::SampledAcceptance::coupled));
+    strix::TokenSampler s1(p1, window_options(strix::SampledAcceptance::coupled));
+    strix::TokenSampler s2(p2, window_options(strix::SampledAcceptance::coupled));
+    strix::TokenSampler s3(p3, window_options(strix::SampledAcceptance::coupled));
+    strix::TokenSampler o0(p0, window_options(strix::SampledAcceptance::coupled));
+    strix::TokenSampler o1(p1, window_options(strix::SampledAcceptance::coupled));
+    strix::TokenSampler o2(p2, window_options(strix::SampledAcceptance::coupled));
+    strix::TokenSampler o3(p3, window_options(strix::SampledAcceptance::coupled));
+
+    std::array<sv::PairSamplingRow, kRows> choices{{
+        {&s0, 10, {}}, {&s1, 20, {}}, {&s2, 30, {}}, {&s3, 40, {}}
+    }};
+    sv::SamplingRowMask mask;
+    for (std::size_t r = 0; r < kRows; ++r) mask.set(r);
+
+    // Lockstep 2-phase barrier duplex
+    struct LockstepBytes {
+        std::mutex m;
+        std::condition_variable cv;
+        std::vector<std::byte> buf[2];
+        std::size_t gen[2]{0, 0};
+        std::size_t done[2]{0, 0};
+        std::size_t total_bytes = 0;
+        void exchange(int rank, const void* send, void* recv, std::size_t bytes) {
+            const auto* s = static_cast<const std::byte*>(send);
+            auto* d = static_cast<std::byte*>(recv);
+            std::unique_lock<std::mutex> lock(m);
+            const std::size_t round = gen[rank] + 1U;
+            buf[rank].assign(s, s + bytes);
+            gen[rank] = round;
+            if (rank == 0) total_bytes += bytes;
+            cv.notify_all();
+            cv.wait(lock, [&] { return gen[1 - rank] >= round; });
+            std::memcpy(d, buf[1 - rank].data(), bytes);
+            done[rank] = round;
+            cv.notify_all();
+            cv.wait(lock, [&] { return done[1 - rank] >= round; });
+        }
+    } link;
+
+    const auto flatten = [](const std::vector<std::vector<float>>& rows, std::size_t first, std::size_t count) {
+        std::vector<float> flat;
+        for (std::size_t i = 0; i < count; ++i)
+            flat.insert(flat.end(), rows[first + i].begin(), rows[first + i].end());
+        return flat;
+    };
+
+    std::array<std::uint32_t, kRows> tokens{};
+    std::exception_ptr follower_err;
+    std::thread follower([&] {
+        try {
+            sv::sample_pair_topk_or_full_rows(mask, kRows, kFollowWidth, false, kFollowWidth, kEffectiveVocab, {}, {},
+                [&](std::span<const std::size_t> rs, std::span<const std::uint32_t> ks) {
+                    return extract_topk(follow_rows, static_cast<std::uint32_t>(kWidth), kEffectiveVocab, rs, ks);
+                },
+                [&](std::size_t f, std::size_t n) { return flatten(follow_rows, f, n); },
+                [&](const void* s, void* r, std::size_t b) { link.exchange(1, s, r, b); });
+        } catch (...) { follower_err = std::current_exception(); }
+    });
+    sv::sample_pair_topk_or_full_rows(mask, kRows, kWidth, true, kFollowWidth, kEffectiveVocab, choices, tokens,
+        [&](std::span<const std::size_t> rs, std::span<const std::uint32_t> ks) {
+            return extract_topk(lead_rows, 0U, kEffectiveVocab, rs, ks);
+        },
+        [&](std::size_t f, std::size_t n) { return flatten(lead_rows, f, n); },
+        [&](const void* s, void* r, std::size_t b) { link.exchange(0, s, r, b); });
+    follower.join();
+    if (follower_err) std::rethrow_exception(follower_err);
+
+    check(tokens[0] == o0.decide(full_rows[0], 10, nullptr).token, "topk=40 pair sample must match full vocab");
+    check(tokens[1] == o1.decide(full_rows[1], 20, nullptr).token, "topk=0 fallback pair sample must match full vocab");
+    check(tokens[2] == o2.decide(full_rows[2], 30, nullptr).token, "topk=1 pair sample must match full vocab");
+    check(tokens[3] == o3.decide(full_rows[3], 40, nullptr).token, "topk=12 keyed pair sample must match full vocab");
+
+    // Verify compact wire size on a single top_k=40 row: 4B header + (2 + 80)*4 = 332 bytes total!
+    LockstepBytes compact_link;
+    sv::SamplingRowMask single_mask;
+    single_mask.set(0);
+    std::array<std::uint32_t, kRows> single_tok{};
+    std::thread f2([&] {
+        sv::sample_pair_topk_or_full_rows(single_mask, kRows, kFollowWidth, false, kFollowWidth, kEffectiveVocab, {}, {},
+            [&](std::span<const std::size_t> rs, std::span<const std::uint32_t> ks) {
+                return extract_topk(follow_rows, static_cast<std::uint32_t>(kWidth), kEffectiveVocab, rs, ks);
+            },
+            [&](std::size_t, std::size_t) -> std::vector<float> { throw std::runtime_error("unexpected full read"); },
+            [&](const void* s, void* r, std::size_t b) { compact_link.exchange(1, s, r, b); });
+    });
+    sv::sample_pair_topk_or_full_rows(single_mask, kRows, kWidth, true, kFollowWidth, kEffectiveVocab, choices, single_tok,
+        [&](std::span<const std::size_t> rs, std::span<const std::uint32_t> ks) {
+            return extract_topk(lead_rows, 0U, kEffectiveVocab, rs, ks);
+        },
+        [&](std::size_t, std::size_t) -> std::vector<float> { throw std::runtime_error("unexpected full read"); },
+        [&](const void* s, void* r, std::size_t b) { compact_link.exchange(0, s, r, b); });
+    f2.join();
+    check(compact_link.total_bytes == 4U + (2U + 2U * 40U) * 4U, "compact top_k=40 exchange must be 332 bytes");
+
+    // Non-finite detection in valid follower slice must throw on lead.
+    follow_rows[0][3] = std::numeric_limits<float>::infinity();
+    LockstepBytes nf_link;
+    bool nf_threw = false;
+    std::thread f3([&] {
+        sv::sample_pair_topk_or_full_rows(single_mask, kRows, kFollowWidth, false, kFollowWidth, kEffectiveVocab, {}, {},
+            [&](std::span<const std::size_t> rs, std::span<const std::uint32_t> ks) {
+                return extract_topk(follow_rows, static_cast<std::uint32_t>(kWidth), kEffectiveVocab, rs, ks);
+            },
+            [&](std::size_t f, std::size_t n) { return flatten(follow_rows, f, n); },
+            [&](const void* s, void* r, std::size_t b) { nf_link.exchange(1, s, r, b); });
+    });
+    try {
+        sv::sample_pair_topk_or_full_rows(single_mask, kRows, kWidth, true, kFollowWidth, kEffectiveVocab, choices, single_tok,
+            [&](std::span<const std::size_t> rs, std::span<const std::uint32_t> ks) {
+                return extract_topk(lead_rows, 0U, kEffectiveVocab, rs, ks);
+            },
+            [&](std::size_t f, std::size_t n) { return flatten(lead_rows, f, n); },
+            [&](const void* s, void* r, std::size_t b) { nf_link.exchange(0, s, r, b); });
+    } catch (const std::invalid_argument&) { nf_threw = true; }
+    f3.join();
+    check(nf_threw, "non-finite logit in follower top-k must throw invalid_argument");
+}
 }  // namespace
 
 int main() try {
+    test_score_ranges();
     test_selection();
     test_window_coupled();
     test_window_cuts();
@@ -422,6 +665,7 @@ int main() try {
     test_window_follower_bound();
     test_window_rejection();
     test_draft_pick();
+    test_topk_exact_and_fallback();
     std::puts("pair draft: both ranks hold the lead's draft, distribution kept, coupled draft == row decision, one node local");
     std::puts("pair window: coupled == plain sampling on both ranks, cuts honored, one node local, rejection == decide_rows");
     std::puts("pair sampling: greedy IDs preserved, policy forwarded, same seeds matched, different seeds diverged");

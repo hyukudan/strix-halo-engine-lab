@@ -23,6 +23,8 @@
 #include "../../ops/norm/norm_device.hpp"
 #include "../../ops/norm/row_reduction.hpp"
 #include "strix/pair/handshake_hip.hpp"
+#include "strix/pair/loop_adapter.hpp"
+#include "strix/qwen35/mtp/dense_weights.hpp"
 #include "strix/owned_layer_ordinals.hpp"
 
 namespace strix::qwen35 {
@@ -94,7 +96,7 @@ public:
         r.row_bytes = std::size_t(r.inputs / g->block_elements) * g->block_bytes;
         HK(hipMalloc(&r.data, r.bytes));
         file_.load(t->absolute_offset, r.bytes, reinterpret_cast<std::uint8_t*>(r.data));
-        total_ += r.bytes;
+        total_ = core::loop_bytes::add(total_, r.bytes);
         return r;
     }
     // Every tensor queued so far is in device memory (rethrows the first read or upload failure); one receipt line.
@@ -145,8 +147,9 @@ void wide_dense(const Tensor& w, float* out, unsigned rows, hipStream_t s, const
     v.row_bytes = std::uint32_t(w.row_bytes); v.k_bytes = 0U; v.in = w.inputs; v.count = w.outputs; v.rows = rows;
     v.x_stride = w.inputs; v.out_stride = w.outputs; v.accumulate = 0U;
     if (!q::supported(v)) throw std::runtime_error("q8a8 view not supported");
-    if (q::waves_for(rows, w.inputs) == 16U) q::launch_form<16>(v, q::form_for(), s);
-    else q::launch_form<8>(v, q::form_for(), s);
+    const unsigned form = q::form_for();
+    if (q::waves_of(v, 0U, form) == 16U) q::launch_form<16>(v, form, s);
+    else q::launch_form<8>(v, form, s);
 }
 void wide_quant(const float* x, unsigned inputs, unsigned rows, hipStream_t s, const WideScratch& wide) {
     STRIX_HIP_LAUNCH(Rdna3Layout, ops::a8::quantize_codes_deltas_kernel<<<dim3((inputs / 32U + 7U) / 8U, rows), 256, 0, s>>>(x, inputs, wide.codes, wide.deltas));
@@ -163,6 +166,24 @@ void linear16(const Tensor& w, const float* x, float* out, unsigned rows, hipStr
         if (core::dense_iu4::reference_flag()) return core::dense_iu4::reference(w.data, w.inputs, w.outputs, x, out, rows, s);
         core::dense_iu4::linear(w.data, w.inputs, w.outputs, x, iu4.xh, out, rows, s);
     } else throw std::runtime_error("dense projection needs bf16, q8_0 or iu4 weights");
+}
+// The adapter B matrices are BF16. Keep the store path's row splits and add only after the wave reduction.
+void linear_add(const Tensor& w, const float* x, float* out, unsigned rows, hipStream_t s) {
+    core::dense_row_sweeps(rows, [&](unsigned r, unsigned count) {
+        dispatch_rows<wd::Format::bf16, dl::Epilogue::accumulate>(
+            count, w, w, x + std::size_t(r) * w.inputs, out + std::size_t(r) * w.outputs, s);
+    });
+}
+// STRIX_LOOP_LORA_GROUP (default on; 0 = one A launch per site): a one-row looped window runs the A projections of the
+// adapter sites that read the layer's input norm as ONE stacked launch (strix/core/loop_lora_group.hpp). Same weights,
+// same per-output sums, same bits; two launches fewer per adapter layer visit.
+bool loop_lora_group(unsigned rows) {
+    // Record the default-on one-row policy in the lever inventory. Wider
+    // windows require a user-supplied 1 even when that policy defaults on.
+    static const bool on = strix::envcfg::flag("STRIX_LOOP_LORA_GROUP", true);
+    // The same value parsed default-off: only an explicit 1 widens grouping past one row.
+    static const bool multi = strix::envcfg::parse_flag(strix::envcfg::lookup_unrecorded("STRIX_LOOP_LORA_GROUP"), false);
+    return rows == 1U ? on : multi;  // multi-row is explicit until device identity is established
 }
 // STRIX_DECODE_FUSE (default on; 0 = the separate launches): decode launch fusion, see run_range.
 bool decode_fuse() {
@@ -526,6 +547,44 @@ void HipEngine::Impl::load_a4(unsigned rows, unsigned maxin,
                  double(bytes) / double(1ULL << 30), ms);
 }
 
+void HipEngine::Impl::allocate_recurrent(unsigned count) {
+    const session::RecurrentStateShape gdn_shape{count, std::uint64_t{GH} * cfg.gdn_key_dim * cfg.gdn_value_dim,
+                                                 GC, cfg.gdn_conv_kernel, GH};
+    const session::RecurrentStateFormat gdn_format{.matrix_spare = true, .conv_bytes = sizeof(std::uint16_t),
+                                                   .conv_backup = true, .replay_rows = opt.packed_rows};
+    const session::RecurrentSlotLayout gdn_layout(gdn_shape, gdn_format, 1U, session::SlotPlacement::slot_major);
+    if (count != 0U && (gdn_layout.layer_bytes(session::RecurrentPiece::matrix) != sb ||
+                        gdn_layout.layer_bytes(session::RecurrentPiece::conv) != cb))
+        throw std::logic_error("GDN state layout differs from the kernels' layer stride");
+    // Build the replacement before changing any live views. A fresh loop binding can
+    // enlarge the committed, shadow and replay planes after the physical trunk was loaded.
+    core::RecurrentSlotStoreHip store(gdn_layout);
+    const auto recurrent = store.lane<float, std::uint16_t, float>(0U);
+    std::uint16_t* samples = nullptr;
+    if (round_mode && count) {
+        const auto bytes = count * qkv_round_stride() * sizeof(std::uint16_t);
+        HK(hipMalloc(&samples, bytes));
+        std::unique_ptr<void, LoopData::DeviceFree> guard(samples);
+        HK(hipMemset(samples, 0, bytes));
+        (void)guard.release();
+    }
+    if (conv_samples) (void)hipFree(conv_samples);
+    if (checkpoints) (void)hipFree(checkpoints);
+    checkpoints = nullptr;
+    checkpoint_rows = 0;
+    conv_samples = samples;
+    lone_state = std::move(store);
+    n_gdn = count;
+    gdn_all = recurrent.matrix;
+    bak_state = recurrent.matrix_spare;
+    conv_all = recurrent.conv;
+    bak_conv = recurrent.conv_backup;
+    raw_qkv = recurrent.replay_qkv;
+    raw_beta = recurrent.replay_beta;
+    raw_gate = recurrent.replay_gate;
+    gdn_buf = core::WindowStateBuffers<float>(gdn_all, bak_state);
+}
+
 void HipEngine::Impl::load(const std::string& path) {
     Loader loader(path);
     cfg = qwen35::validate(loader.info(), opt.max_positions);
@@ -543,41 +602,25 @@ void HipEngine::Impl::load(const std::string& path) {
     if (own_begin == 0U) embd = loader.load("token_embd");
     if (own_end == cfg.layers) { onorm = loader.load("output_norm"); head = loader.load("output"); }
     L.assign(cfg.layers, Layer{});
+    layer_bytes.resize(cfg.layers);
     {  // GDN state only for this rank's layers (strix/owned_layer_ordinals.hpp)
         auto gdn = owned_layer_ordinals(cfg.layers, own_begin, own_end,
                                         [&](std::uint32_t l) { return cfg.kind(l) == LayerKind::gated_delta_net; });
         gdn_index = std::move(gdn.ordinal);
         n_gdn = gdn.count;
     }
-    sb = std::size_t(GH) * cfg.gdn_key_dim * cfg.gdn_value_dim * 4U;
-    cb = std::size_t(GC) * cfg.gdn_conv_kernel * 2U;
-    const session::RecurrentStateShape gdn_shape{n_gdn, std::uint64_t{GH} * cfg.gdn_key_dim * cfg.gdn_value_dim,
-                                                 GC, cfg.gdn_conv_kernel, GH};
-    const session::RecurrentStateFormat gdn_format{.matrix_spare = true, .conv_bytes = sizeof(std::uint16_t),
-                                                   .conv_backup = true, .replay_rows = opt.packed_rows};
-    const session::RecurrentSlotLayout gdn_layout(gdn_shape, gdn_format, 1U, session::SlotPlacement::slot_major);
-    if (n_gdn != 0U && (gdn_layout.layer_bytes(session::RecurrentPiece::matrix) != sb ||
-                        gdn_layout.layer_bytes(session::RecurrentPiece::conv) != cb))
-        throw std::logic_error("GDN state layout differs from the kernels' layer stride");
-    lone_state = core::RecurrentSlotStoreHip(gdn_layout);
-    const auto recurrent = lone_state.lane<float, std::uint16_t, float>(0U);
-    gdn_all = recurrent.matrix;
-    bak_state = recurrent.matrix_spare;
-    conv_all = recurrent.conv;
-    bak_conv = recurrent.conv_backup;
-    raw_qkv = recurrent.replay_qkv;
-    raw_beta = recurrent.replay_beta;
-    raw_gate = recurrent.replay_gate;
-    gdn_buf = core::WindowStateBuffers<float>(gdn_all, bak_state);
-    const auto rollback = strix::envcfg::choice("STRIX_Q35_GDN_ROLLBACK", {"legacy", "replay", "tape"}, 0);
+    using core::loop_bytes::mul;
+    sb = mul(mul(GH, cfg.gdn_key_dim), mul(cfg.gdn_value_dim, sizeof(float)));
+    cb = mul(mul(GC, cfg.gdn_conv_kernel), sizeof(std::uint16_t));
+    const auto rollback = hip_gdn_rollback();
     if (rollback == 1) round_mode = session::RollbackMode::replay;
     if (rollback == 2) round_mode = session::RollbackMode::tape;
-    if (round_mode)
-        alloc0(&conv_samples, n_gdn * qkv_round_stride() * sizeof(std::uint16_t));
+    allocate_recurrent(n_gdn);
     for (unsigned l = 0; l < cfg.layers; ++l) {
         const std::string b = "blk." + std::to_string(l) + ".";
         auto& y = L[l];
         if (l < own_begin || l >= own_end) continue;  // another rank's layer: no weights, KV or state used here
+        const auto before = loader.total();
         y.attn_norm = loader.load(b + "attn_norm");
         y.post_norm = loader.load(b + "post_attention_norm");
         y.gate = loader.load(b + "ffn_gate");
@@ -604,10 +647,10 @@ void HipEngine::Impl::load(const std::string& path) {
             y.o = loader.load(b + "attn_output");
             y.qnorm = loader.load(b + "attn_q_norm");
             y.knorm = loader.load(b + "attn_k_norm");
-            const std::size_t kb = std::size_t(opt.max_positions) * KW * 2U;
+            const auto kb = mul(opt.max_positions, mul(KW, sizeof(std::uint16_t)));
             alloc0(&y.k_cache, kb);
             alloc0(&y.v_cache, kb);
-            kv_pos_bytes += 2U * KW * 2U;
+            kv_pos_bytes = core::loop_bytes::add(kv_pos_bytes, mul(KW, 2U * sizeof(std::uint16_t)));
             if (decode_kv_shadow(opt.decode_kv)) {
                 namespace cs = strix::attn::cache_shadow;
                 const auto form = attn_core::split_decode::shadow_form(decode_read(opt.decode_kv));
@@ -616,10 +659,13 @@ void HipEngine::Impl::load(const std::string& path) {
                 alloc0(&y.v8, rows * cs::code_bytes(cs::plane_form(form, true), KW));
                 alloc0(&y.k8_scale, scales);
                 alloc0(&y.v8_scale, scales);
-                kv_pos_bytes += cs::shadow_bytes(form, 1U, KW);
+                kv_pos_bytes = core::loop_bytes::add(kv_pos_bytes, cs::shadow_bytes(form, 1U, KW));
             }
         }
+        layer_bytes[l] = {loader.total() - before, gdn_index[l] != ~0U};
     }
+    if (kv_pos_bytes > std::numeric_limits<std::uint32_t>::max())
+        throw std::overflow_error("KV bytes per position overflow");
     loader.ready(opt.quiet);
     pass_weight_bytes = loader.total() - embd.bytes;
     if (opt.decode_kv != DecodeKv::exact) {  // the split-K walk is instantiated for Dim 256, GQA group 6
@@ -694,7 +740,7 @@ void HipEngine::Impl::load(const std::string& path) {
             load_a4(RS, unsigned(maxin), std::nullopt);
         }
         // flash attention of the wide windows: geometry the shared adapter is instantiated for (Dim 256, GQA group 6)
-        if (D == 256U && cfg.heads == 6U * cfg.kv_heads) {
+        if (!opt.loop_adapter && D == 256U && cfg.heads == 6U * cfg.kv_heads) {
             vt_stride = (opt.max_positions + 15U) / 16U * 16U;
             for (unsigned l = own_begin; l < own_end; ++l)
                 if (gdn_index[l] == ~0U) alloc0(&L[l].v_t, std::size_t(KW) * vt_stride * 2U);
@@ -730,29 +776,22 @@ void HipEngine::Impl::load(const std::string& path) {
 
 std::string HipEngine::Impl::load_loop_adapter(const core::LoopPlan& plan, const core::LoopAdapterPack& pack, const core::ThinkingRows& think) {
     if (lp.on) throw std::logic_error("load_loop_adapter: already loaded");
-    if (tp.slots || mtp.ok) throw std::logic_error("load_loop_adapter: before load_mtp / enable_tp (the looped depth runs one rank, no MTP)");
+    core::require_loop_start(!slots.empty(), committed, pending);
+    if (tp.slots || mtp.ok) throw std::logic_error("load_loop_adapter: bind before load_mtp / enable_tp");
     if (own_begin != 0U || own_end != cfg.layers) throw std::logic_error("load_loop_adapter: needs the whole model on this rank");
-    if (opt.decode_kv != DecodeKv::exact)
-        throw std::invalid_argument("looped depth: decode KV must be exact (the split / kv8 shadows are per physical layer)");
+    if (opt.decode_kv != DecodeKv::exact && opt.decode_kv != DecodeKv::split &&
+        opt.decode_kv != DecodeKv::kv8 && opt.decode_kv != DecodeKv::kv4)
+        throw std::invalid_argument("looped depth: unsupported KV shadow");
     if (!plan.valid() || !plan.looped() || plan.layers != cfg.layers || plan.first == 0U)
         throw std::invalid_argument("looped depth: the plan must loop a range after layer 0 of this trunk");
-    if (plan.kv != core::LoopKv::per_pass || plan.state != core::LoopState::per_pass || plan.exit != core::LoopExit::fixed)
+    core::require_fixed_loop_exit(plan);
+    think.validate(V);
+    if (plan.kv != core::LoopKv::per_pass || plan.state != core::LoopState::per_pass)
         throw std::invalid_argument("looped depth: this engine executes per-pass KV / state and a fixed exit");
     if (pack.hidden != H || pack.passes != plan.passes || pack.entry.size() + 1U != plan.passes)
         throw std::invalid_argument("looped depth: the adapter pack was folded for another depth or width");
     const unsigned T = plan.passes, RS = std::max(kMaxRows, opt.prefill_rows);
-    lp.plan = plan;
-    lp.omega = pack.omega;
-    lp.think = think;
-    lp.norm_a = loop_gain(pack.norm_a);
-    lp.norm_s = loop_gain(pack.norm_s);
-    lp.entry_as = loop_rows(pack.entry_a_state);
-    lp.entry_aa = loop_rows(pack.entry_a_anchor);
-    lp.entry_b = loop_rows(pack.entry_b);
-    for (const auto& e : pack.entry) {
-        lp.gate_state.push_back(loop_f32(e.gate_state));
-        lp.gate_mix.push_back(loop_f32(e.gate_mix));
-    }
+    using core::loop_bytes::mul;
     // Projection widths (input, output) of each site in this trunk, checked against the pack.
     const auto widths = [&](core::AdapterSite s) -> std::pair<unsigned, unsigned> {
         using S = core::AdapterSite;
@@ -768,94 +807,189 @@ std::string HipEngine::Impl::load_loop_adapter(const core::LoopPlan& plan, const
         default: return {0U, 0U};
         }
     };
-    unsigned rank_max = std::max(pack.entry_b.cols, 1U);
-    lp.layers.assign(cfg.layers, LoopLayer{});
+    const auto matrix = [](const core::AdapterMatrix& m, unsigned inputs, unsigned outputs) {
+        return inputs && outputs && inputs % 16U == 0U && m.cols == inputs && m.rows == outputs &&
+               m.w.size() == core::loop_bytes::mul(inputs, outputs);
+    };
+    const unsigned entry_rank = pack.entry_b.cols;
+    if (pack.norm_a.size() != H || pack.norm_s.size() != H || !matrix(pack.entry_a_state, H, entry_rank) ||
+        !matrix(pack.entry_a_anchor, H, entry_rank) || !matrix(pack.entry_b, entry_rank, H))
+        throw std::invalid_argument("loop adapter: invalid entry projection or norm");
+    for (const auto& e : pack.entry)
+        if (e.gate_state.size() != H || e.gate_mix.size() != H)
+            throw std::invalid_argument("loop adapter: invalid entry gate width");
+    std::vector<bool> seen(cfg.layers);
+    unsigned rank_max = entry_rank;
     for (const auto& lpk : pack.layers) {
-        if (lpk.layer >= cfg.layers) throw std::invalid_argument("loop adapter: layer past the trunk");
-        const bool core_layer = plan.is_core(lpk.layer);
-        if (core_layer != lpk.core)
-            throw std::invalid_argument("loop adapter: layer " + std::to_string(lpk.layer) + " role differs from the plan");
-        auto& dst = lp.layers[lpk.layer];
+        if (lpk.layer >= cfg.layers || seen[lpk.layer] || lpk.layer < plan.first || lpk.core != plan.is_core(lpk.layer))
+            throw std::invalid_argument("loop adapter: invalid or duplicate layer " + std::to_string(lpk.layer));
+        seen[lpk.layer] = true;
         const bool gdn = gdn_index[lpk.layer] != ~0U;
+        using S = core::AdapterSite;
+        std::array<bool, static_cast<unsigned>(S::count)> sites{};
         for (const auto& lo : lpk.lora) {
-            using S = core::AdapterSite;
+            const auto index = static_cast<unsigned>(lo.site);
+            if (index >= sites.size() || sites[index])
+                throw std::invalid_argument("loop adapter: invalid or duplicate projection site");
+            sites[index] = true;
+            const auto [in, out] = widths(lo.site);
             const bool gdn_site = lo.site == S::gdn_qkv || lo.site == S::gdn_a || lo.site == S::gdn_b || lo.site == S::gdn_out;
             const bool attn_site = lo.site == S::attn_q || lo.site == S::attn_k || lo.site == S::attn_v || lo.site == S::attn_o;
-            const auto [in, out] = widths(lo.site);
-            if ((gdn_site && !gdn) || (attn_site && gdn) || lo.a.cols != in || lo.b.empty() || lo.b.front().rows != out ||
-                lo.b.size() != (core_layer ? T - 1U : 1U))
+            if ((gdn_site && !gdn) || (attn_site && gdn) || !matrix(lo.a, in, lo.a.rows) ||
+                lo.b.size() != (lpk.core ? T - 1U : 1U) ||
+                !std::all_of(lo.b.begin(), lo.b.end(), [&](const auto& b) { return matrix(b, lo.a.rows, out); }))
                 throw std::invalid_argument("loop adapter: layer " + std::to_string(lpk.layer) + " site " +
                                             std::string(core::adapter_site_name(lo.site)) + " does not fit this trunk");
-            LoopLora l;
-            l.site = lo.site;
-            l.a = loop_rows(lo.a);
-            for (const auto& b : lo.b) l.b.push_back(loop_rows(b));
             rank_max = std::max(rank_max, lo.a.rows);
-            dst.lora.push_back(std::move(l));
         }
-        if (core_layer) {
-            if (lpk.mixer.size() + 1U != T || lpk.mixer_norm.size() != H)
-                throw std::invalid_argument("loop adapter: core layer " + std::to_string(lpk.layer) + " lacks its mixer");
-            dst.norm = loop_gain(lpk.mixer_norm);
-            dst.mix_a = loop_rows(lpk.mix_a);
-            dst.mix_b = loop_rows(lpk.mix_b);
-            rank_max = std::max(rank_max, lpk.mix_a.rows);
-            for (const auto& m : lpk.mixer) {
-                dst.gamma.push_back(loop_f32(m.gamma));
-                dst.kappa.push_back(loop_f32(m.kappa));
-            }
+        if (lpk.core) {
+            const auto rank = lpk.mix_a.rows;
+            if (lpk.mixer.size() != T - 1U || lpk.mixer_norm.size() != H ||
+                !matrix(lpk.mix_a, H, rank) || !matrix(lpk.mix_b, rank, H))
+                throw std::invalid_argument("loop adapter: invalid core mixer");
+            for (const auto& m : lpk.mixer)
+                if (m.gamma.size() != H || m.kappa.size() != H)
+                    throw std::invalid_argument("loop adapter: invalid mixer gate width");
+            rank_max = std::max(rank_max, rank);
         }
     }
     for (unsigned l = plan.first; l < plan.end; ++l)
-        if (!lp.layers[l].mix_a.data) throw std::invalid_argument("loop adapter: core layer " + std::to_string(l) + " has no mixer");
-    // Per-pass layers: the trunk's weights, their own KV (max_positions rows) and GDN matrix / conv state.
-    lp.pass_layers.assign(T - 1U, {});
-    for (unsigned p = 1; p < T; ++p)
-        for (unsigned l = plan.first; l < plan.end; ++l) {
-            Layer y = L[l];
-            y.v_t = nullptr;
-            y.k8 = y.v8 = nullptr;
-            y.k8_scale = y.v8_scale = nullptr;
-            if (gdn_index[l] != ~0U) {
-                y.gdn_state = loop_alloc<float>(sb, true);
-                y.conv_state = loop_alloc<std::uint16_t>(cb, true);
+        if (!seen[l]) throw std::invalid_argument("loop adapter: core layer " + std::to_string(l) + " has no mixer");
+
+    // Stage all uploads and state locally. A failed allocation or copy leaves the engine retryable.
+    LoopData next;
+    namespace cs = strix::attn::cache_shadow;
+    const auto form = attn_core::split_decode::shadow_form(decode_read(opt.decode_kv));
+    const auto shadow_row = decode_kv_shadow(opt.decode_kv) ? cs::shadow_bytes(form, 1U, KW) : 0U;
+    next.bytes = core::loop_bytes::measure(plan, layer_bytes, core::loop_bytes::add(onorm.bytes, head.bytes),
+                                         opt.max_positions, mul(KW, sizeof(std::uint16_t)), sb, cb, shadow_row);
+    next.plan = plan;
+    next.omega = pack.omega;
+    next.think = think;
+    // The anchor is projected once. State, shared mixers and core LoRA A are read on every later pass.
+    // Each folded gate pair and LoRA B is specific to one pass.
+    next.norm_a = next.loop_gain(pack.norm_a);
+    next.norm_s = next.loop_gain(pack.norm_s, T - 1U);
+    next.entry_as = next.loop_rows(pack.entry_a_state, T - 1U);
+    next.entry_aa = next.loop_rows(pack.entry_a_anchor);
+    next.entry_b = next.loop_rows(pack.entry_b, T - 1U);
+    for (const auto& e : pack.entry) {
+        next.gate_state.push_back(next.loop_f32(e.gate_state));
+        next.gate_mix.push_back(next.loop_f32(e.gate_mix));
+    }
+    next.layers.resize(cfg.layers);
+    for (const auto& lpk : pack.layers) {
+        auto& dst = next.layers[lpk.layer];
+        // The A rows of the sites that read the input norm are uploaded once, stacked: the same bytes and the same
+        // resident / visited accounting as one upload per site (every member is read on the same visits). Off keeps
+        // one allocation per site.
+        if (loop_lora_group()) dst.group = core::plan_lora_input_group(lpk, gdn_index[lpk.layer] != ~0U);
+        if (dst.group.grouped() && loop_lora_group(RS))
+            rank_max = std::max(rank_max, dst.group.rows);
+        if (dst.group.grouped())
+            dst.a_in = next.loop_rows(core::stack_lora_input_a(lpk, dst.group), lpk.core ? T - 1U : 1U);
+        for (const auto& lo : lpk.lora) {
+            LoopLora l;
+            l.site = lo.site;
+            if (const auto* member = dst.group.find(lo.site)) {
+                l.a = dst.a_in;  // a view of the member's rows
+                l.a.data = dst.a_in.data + std::size_t{member->first} * dst.a_in.row_bytes;
+                l.a.outputs = member->rank;
+                l.a.bytes = std::size_t{member->rank} * dst.a_in.row_bytes;
             } else {
-                const std::size_t kb = std::size_t(opt.max_positions) * KW * 2U;
-                y.k_cache = loop_alloc<std::uint16_t>(kb, true);
-                y.v_cache = loop_alloc<std::uint16_t>(kb, true);
+                l.a = next.loop_rows(lo.a, lpk.core ? T - 1U : 1U);
             }
-            lp.pass_layers[p - 1U].push_back(y);
+            for (const auto& b : lo.b) l.b.push_back(next.loop_rows(b));
+            dst.lora.push_back(std::move(l));
         }
-    const auto rows = [&](std::size_t width) { return loop_alloc<float>(width * RS * 4U, false); };
-    lp.anchor = rows(H);
-    lp.m_prev = rows(H);
-    lp.ns = rows(H);
-    lp.na = rows(H);
-    lp.delta = rows(H);
-    lp.ta = rows(rank_max);
-    lp.t = rows(rank_max);
-    lp.site = rows(std::max<std::size_t>({H, GC, 2U * QW, I}));
-    lp.g = rows(I);
-    lp.u = rows(I);
-    lp.think_dev = loop_alloc<std::uint8_t>(RS, false);
-    HK(hipHostMalloc(reinterpret_cast<void**>(&lp.think_host), RS, hipHostMallocDefault));
-    HK(hipStreamSynchronize(stream));
-    lp.on = true;
-    char line[320];
+        if (lpk.core) {
+            dst.norm = next.loop_gain(lpk.mixer_norm, T - 1U);
+            dst.mix_a = next.loop_rows(lpk.mix_a, T - 1U);
+            dst.mix_b = next.loop_rows(lpk.mix_b, T - 1U);
+            for (const auto& m : lpk.mixer) {
+                dst.gamma.push_back(next.loop_f32(m.gamma));
+                dst.kappa.push_back(next.loop_f32(m.kappa));
+            }
+        }
+    }
+    // Per-pass layers: the trunk's weights, their own KV (max_positions rows) and GDN matrix / conv state.
+    auto indices = gdn_index;
+    indices.reserve(plan.visits());
+    unsigned recurrent = n_gdn;
+    next.pass_layers.reserve(plan.visits() - cfg.layers);
+    for (unsigned v = plan.end; v < plan.core_end_visit(); ++v) {
+        const auto visit = plan.visit(v);
+        const auto l = visit.physical_layer;
+        if (plan.trunk_first_slot(visit) != indices.size()) throw std::logic_error("non-contiguous loop state");
+        Layer y = L[l];
+        y.v_t = nullptr;
+        y.k8 = y.v8 = nullptr;
+        y.k8_scale = y.v8_scale = nullptr;
+        if (gdn_index[l] != ~0U) {
+            indices.push_back(recurrent++);
+        } else {
+            indices.push_back(~0U);
+            y.k_cache = next.loop_alloc<std::uint16_t>(next.bytes.kv_plane);
+            y.v_cache = next.loop_alloc<std::uint16_t>(next.bytes.kv_plane);
+            if (shadow_row) {
+                const auto codes = mul(opt.max_positions, cs::code_bytes(form, KW));
+                const auto scales = mul(opt.max_positions, mul(KW / cs::group, sizeof(std::uint16_t)));
+                y.k8 = next.loop_alloc<std::int8_t>(codes);
+                y.v8 = next.loop_alloc<std::int8_t>(codes);
+                y.k8_scale = next.loop_alloc<std::uint16_t>(scales);
+                y.v8_scale = next.loop_alloc<std::uint16_t>(scales);
+            }
+        }
+        next.pass_layers.push_back(y);
+    }
+    const auto rows = [&](std::size_t width) { return next.loop_alloc<float>(mul(mul(width, RS), sizeof(float))); };
+    next.anchor = rows(H);
+    next.m_prev = rows(H);
+    next.ns = rows(H);
+    next.na = rows(H);
+    next.delta = rows(H);
+    next.ta = rows(rank_max);
+    next.t = rows(rank_max);
+    next.t_floats = mul(rank_max, RS);
+    // Adapter and ordinary FFNs are mutually exclusive within a visit on the same stream.
+    next.g = wide.g ? wide.g : rows(I);
+    next.u = wide.u ? wide.u : rows(I);
+    if (RS > core::ThinkingRows::mask_rows) {
+        next.think_dev = next.loop_alloc<std::uint8_t>(RS);
+        void* host = nullptr;
+        HK(hipHostMalloc(&host, RS, hipHostMallocDefault));
+        next.think_host.reset(static_cast<std::uint8_t*>(host));
+    }
+    char line[512];
+    const auto mib = [](std::size_t bytes) { return double(bytes) / double(1U << 20); };
     std::snprintf(line, sizeof line,
-                  "loop: %u passes over layers %u..%u (pass 0 stock, per-pass KV/GDN state %.1f MiB), adapter %.1f MiB "
-                  "(BF16 rows), extrapolation omega %.2f on %s",
-                  T, plan.first, plan.end - 1U, double(lp.state_bytes) / double(1U << 20),
-                  double(lp.adapter_bytes) / double(1U << 20), double(lp.omega),
-                  lp.omega == 0.0F ? "no rows" : think.enabled() ? "thinking rows" : "no rows (no think token ids)");
-    return line;
+                  "loop: %u passes over layers %u..%u (pass 0 stock, committed state %.1f MiB per additional pass, %.1f MiB extra), "
+                  "KV %.1f MiB at %u positions, committed GDN %.1f MiB, adapter %.1f MiB, "
+                  "GDN matrix R+W %.1f MiB and visited weights %.1f MiB per walk, extrapolation omega %.2f on %s",
+                  T, plan.first, plan.end - 1U, mib(next.bytes.extra_per_pass), mib(next.bytes.extra_state),
+                  mib(next.bytes.kv_capacity), opt.max_positions, mib(next.bytes.recurrent), mib(next.bytes.adapter_resident),
+                  mib(next.bytes.matrix_rw), mib(next.bytes.visited_weights), double(next.omega),
+                  next.omega == 0.0F ? "no rows" : think.enabled() ? "thinking rows" : "no rows (no think token ids)");
+    std::string receipt(line);
+    // Start every pass from the same zero state: a prior import_state(..., pass 0, ...) on a fresh engine leaves
+    // committed == 0 but pass 0 seeded, which would pair it with zero passes 1..T-1.
+    reset_state(next);
+    if (recurrent != n_gdn) allocate_recurrent(recurrent);
+    gdn_index = std::move(indices);
+    ffn_graphs.reset();  // transition from physical-layer stages to visit stages
+    next.on = true;
+    lp = std::move(next);
+    point_gdn_layers();
+    return receipt;
 }
 
 void HipEngine::Impl::enable_tp(unsigned rank, const std::vector<double>& rates, HipEngine::TpGather gather, bool full_logits) {
     namespace ptp = strix::pair::tp;
     const unsigned R = unsigned(rates.size());
     if (tp.slots) throw std::logic_error("enable_tp: already configured");
-    if (lp.on) throw std::logic_error("enable_tp: the looped depth runs one rank");
+    if (lp.on && opt.decode_kv != DecodeKv::exact)
+        throw std::invalid_argument("looped TP requires exact attention");
+    if (lp.on && R != 2U) throw std::invalid_argument("enable_tp: looped depth requires a tensor pair");
     if (R < 1U || rank >= R || !gather.fn) throw std::invalid_argument("enable_tp: rank must be < ranks and the gather set");
     if (pending || own_begin != 0U || own_end != cfg.layers) throw std::invalid_argument("enable_tp: whole model on this rank, no pending window");
     if (core::dense_iu4::reference_flag() || !iu4.xh) throw std::invalid_argument("enable_tp: needs IU4 weights on the exact core");
@@ -880,8 +1014,7 @@ void HipEngine::Impl::enable_tp(unsigned rank, const std::vector<double>& rates,
         mlp_s[q] = {{ms[q].begin * 64U, ms[q].size() * 64U}};
     }
     const auto vh = ptp::mod_value_heads(KH, GH, keys[rank]);
-    std::vector<ptp::Segment> qkv_s{{keys[rank].begin * kd, keys[rank].size() * kd}, {KH * kd + keys[rank].begin * kd, keys[rank].size() * kd}};
-    for (const auto& s : ptp::expand(vh, vd, 2U * KH * kd)) qkv_s.push_back(s);
+    auto qkv_s = ptp::gdn_qkv_channels(KH, kd, vd, keys[rank], vh);
     const auto z_s = ptp::expand(vh, vd);
     tp.rank = rank; tp.ranks = R; tp.gather = gather; tp.full_logits = full_logits && tp.head_split;
     tp.kb = keys[rank].begin; tp.nk = keys[rank].size(); tp.kv0 = kvs[rank].begin; tp.nkv = kvs[rank].size();
@@ -898,7 +1031,7 @@ void HipEngine::Impl::enable_tp(unsigned rank, const std::vector<double>& rates,
     static const bool f16_on = strix::envcfg::flag("STRIX_TP_F16_GATHER", true);
     static const bool split_draft_on = strix::envcfg::flag("STRIX_TP_SPLIT_DRAFT", true);
     tp.f16 = f16_on;
-    tp.split_draft = split_draft_on && mtp.ok;
+    tp.split_draft = split_draft_on && mtp.ok && !lp.on;  // the looped leader proposes, both ranks verify
     if (tp.split_draft && mtp.blk.q.fmt != kIu4Fmt && !mtp.blk.q.row_bytes) throw std::runtime_error("enable_tp: MTP weights not splittable");
     if (tp.head_split)  // the rank's local logits (trunk head share) live in its slot; a replicated head uses `logits`
         for (const auto& c : hc.cols) maxw = std::max(maxw, c.count);
@@ -914,7 +1047,7 @@ void HipEngine::Impl::enable_tp(unsigned rank, const std::vector<double>& rates,
     tp.ctx = tp_make_join(ctx_s, QW);
     tp.hid = tp_make_join(hid_s, H);
     tp.mlp = tp_make_join(mlp_s, I);
-    if (tp.full_logits) {  // split head only (full_logits requires it): one segment per rank
+    if (tp.head_split) {  // keep the join map available across changes of score demand
         std::vector<std::vector<ptp::Segment>> head_s;
         for (const auto& c : hc.cols) head_s.push_back({c});
         tp.head = tp_make_join(head_s, V);
@@ -936,6 +1069,34 @@ void HipEngine::Impl::enable_tp(unsigned rank, const std::vector<double>& rates,
             tp_rows(y.ta, y.a.data, vh, 4U);
         }
     }
+    if (lp.on) {
+        // Pass copies own only state. Share the physical layer's repacked weights.
+        for (unsigned v = lp.plan.end; v < lp.plan.core_end_visit(); ++v) {
+            const auto visit = lp.plan.visit(v);
+            auto& dst = state_layer(lp.plan.trunk_first_slot(visit));
+            const auto& src = L[visit.physical_layer];
+            dst.tqkv = src.tqkv; dst.tz = src.tz;
+            dst.tconv = src.tconv; dst.tdt = src.tdt; dst.ta = src.ta;
+        }
+        const ptp::AdapterColumns columns{qkv_s, {2U * D * tp.hq0, 2U * D * tp.nq},
+                                          {D * tp.kv0, D * tp.nkv}, {tp.oc0, tp.ocn}, {tp.gu0, tp.gun}, GH};
+        for (auto& layer : lp.layers) for (auto& lo : layer.lora) {
+            const auto parts = columns.rows(lo.site);
+            for (const auto& b : lo.b) {
+                if (parts.size() == 1U) {
+                    lo.tp_b.push_back(tp_sub(b, parts[0].global, parts[0].count));
+                } else {
+                    // Segmented Q | K | V follows exactly the same head map as the trunk.
+                    Tensor local = b;
+                    local.outputs = ptp::width(parts);
+                    local.bytes = local.outputs * b.row_bytes;
+                    local.data = lp.loop_alloc<std::uint8_t>(local.bytes);
+                    tp_rows(local.data, b.data, parts, b.row_bytes);
+                    lo.tp_b.push_back(local);
+                }
+            }
+        }
+    }
     tp.qkv_channels = std::move(qkv_s);
     tp.value_heads = vh;
     slice_tp_state();
@@ -947,8 +1108,9 @@ void HipEngine::Impl::enable_tp(unsigned rank, const std::vector<double>& rates,
                   "mtp drafter %s",
                   rank, R, tp.kb, tp.nk, tp.gh, tp.kv0, tp.nkv, tp.nq, tp.oc0, tp.ocn, tp.gu0, tp.gun,
                   tp.head_split ? "split" : "replicated", tp.hd0, tp.hdn, tp.full_logits ? " full logits" : "",
-                  4U * cfg.layers + (tp.head_split ? 1U : 0U), tp.head_split ? 1U : 0U, tp.slot_floats, tp.f16 ? "fp16" : "fp32",
-                  !mtp.ok ? "none" : tp.split_draft ? "split (6 gathers/call)" : "replicated");
+                  4U * (lp.on ? lp.plan.visits() : cfg.layers) + (tp.head_split ? 1U : 0U), tp.head_split ? 1U : 0U,
+                  tp.slot_floats, !tp.f16 ? "fp32" : lp.on ? "fp16 (fp32 for adapter inputs)" : "fp16",
+                  !mtp.ok ? "none" : lp.on ? "leader" : tp.split_draft ? "split (6 gathers/call)" : "replicated");
     tp.receipt = buf;
 }
 
@@ -962,8 +1124,8 @@ void HipEngine::Impl::slice_tp_state() {
         for (auto* cache : {mtp.blk.k_cache, mtp.blk.v_cache})
             compact.columns(cache, opt.max_positions, pitch, column, width);
 
-    for (unsigned l = 0; l < cfg.layers; ++l) {
-        auto& y = L[l];
+    for (unsigned l = 0; l < gdn_index.size(); ++l) {
+        auto& y = state_layer(l);
         if (gdn_index[l] != ~0U) {
             tp_rows(y.gdn_state, compact.stage(y.gdn_state, sb), tp.value_heads, sb / GH);
             tp_rows(y.conv_state, compact.stage(y.conv_state, cb), tp.qkv_channels,
@@ -977,39 +1139,62 @@ void HipEngine::Impl::slice_tp_state() {
     vt_valid = kv8_valid = 0;
 }
 
-void HipEngine::Impl::load_mtp(const std::string& path) {
+void HipEngine::Impl::load_mtp(const std::string& path, const core::LoopSpec* spec) {
     if (mtp.ok) throw std::logic_error("load_mtp: already loaded");
     if (!slots.empty()) throw std::logic_error("load_mtp: load the MTP layer before configure_slots (slot caches)");
-    if (lp.on) throw std::logic_error("load_mtp: the looped depth has no MTP chain (its drafter is calibrated per depth)");
+    if (lp.on != (spec != nullptr)) throw std::logic_error("load_mtp: a looped adapter requires load_loop_mtp");
+    if (spec) {
+        const auto plan = spec->plan(lp.plan.passes);
+        if (plan.layers != lp.plan.layers || plan.first != lp.plan.first || plan.end != lp.plan.end ||
+            plan.kv != lp.plan.kv || plan.state != lp.plan.state)
+            throw std::invalid_argument("load_loop_mtp: calibration does not describe the active loop");
+        spec->require_drafter(lp.plan.passes, std::filesystem::path(path).filename().string());
+        core::require_loop_start(false, committed, pending);
+    }
     if (tp.slots) throw std::logic_error("load_mtp: load the MTP layer before enable_tp (its cache is sliced there)");
     if (own_begin != 0U || own_end != cfg.layers) throw std::logic_error("load_mtp: needs the whole model on this rank");
-    Loader loader(path);
-    const std::string b = "blk." + std::to_string(cfg.layers) + ".";
+    const auto roles = dense_mtp_weights(H, I, QW, KW, D);
+    const auto targets = mtp.weights();
+    static_assert(roles.size() == targets.size());
+    if (spec && std::filesystem::path(path).extension() == ".safetensors") {
+        const auto archive = weights::load_safetensors(path);
+        validate_dense_mtp(roles, archive);
+        core::HipRangeWeightLoader file(path);
+        for (std::size_t i = 0; i < roles.size(); ++i) {
+            const auto& role = roles[i];
+            const auto& tensor = archive.at(role.checkpoint);
+            auto& dst = *targets[i];
+            dst.inputs = role.inputs;
+            dst.outputs = role.outputs ? role.outputs : 1U;
+            dst.fmt = role.outputs ? 30U : 0U;
+            dst.row_bytes = std::size_t{role.inputs} * (role.outputs ? 2U : 4U);
+            dst.bytes = dst.row_bytes * dst.outputs;
+            HK(hipMalloc(&dst.data, dst.bytes));
+            if (role.outputs) {
+                file.load(tensor.offset, dst.bytes, dst.data);
+            } else {
+                const auto gain = dense_mtp_gain(tensor);
+                HK(hipMemcpy(dst.data, gain.data(), dst.bytes, hipMemcpyHostToDevice));
+            }
+        }
+        file.ready();
+    } else {
+        Loader loader(path);
+        const std::string b = "blk." + std::to_string(cfg.layers) + ".";
+        for (std::size_t i = 0; i < roles.size(); ++i) {
+            const auto& role = roles[i];
+            auto& dst = *targets[i];
+            dst = loader.load(b + role.gguf);
+            if (dst.inputs != role.inputs || dst.outputs != (role.outputs ? role.outputs : 1U) ||
+                (!role.outputs && dst.fmt != 0U) ||
+                (role.outputs && dst.fmt != 30U && dst.fmt != 8U && dst.fmt != kIu4Fmt))
+                throw std::runtime_error("MTP tensor incompatible with trunk: " + b + role.gguf);
+        }
+        loader.ready(opt.quiet);
+    }
     auto& y = mtp.blk;
-    y.attn_norm = loader.load(b + "attn_norm");
-    y.post_norm = loader.load(b + "post_attention_norm");
-    y.gate = loader.load(b + "ffn_gate");
-    y.up = loader.load(b + "ffn_up");
-    y.down = loader.load(b + "ffn_down");
-    y.q = loader.load(b + "attn_q");
-    y.k = loader.load(b + "attn_k");
-    y.v = loader.load(b + "attn_v");
-    y.o = loader.load(b + "attn_output");
-    y.qnorm = loader.load(b + "attn_q_norm");
-    y.knorm = loader.load(b + "attn_k_norm");
-    mtp.enorm = loader.load(b + "nextn.enorm");
-    mtp.hnorm = loader.load(b + "nextn.hnorm");
-    mtp.shnorm = loader.load(b + "nextn.shared_head_norm");
-    mtp.eh = loader.load(b + "nextn.eh_proj");
-    loader.ready(opt.quiet);
     mtp_bytes = 0;
-    for (const Tensor* t : {&y.attn_norm, &y.post_norm, &y.gate, &y.up, &y.down, &y.q, &y.k, &y.v, &y.o, &y.qnorm, &y.knorm,
-                            &mtp.enorm, &mtp.hnorm, &mtp.shnorm, &mtp.eh})
-        mtp_bytes += t->bytes;
-    for (const Tensor* t : {&y.attn_norm, &y.post_norm, &y.qnorm, &y.knorm, &mtp.enorm, &mtp.hnorm, &mtp.shnorm})
-        if (t->fmt != 0U) throw std::runtime_error("MTP norms must be F32");
-    if (mtp.eh.inputs != 2U * H || mtp.eh.outputs != H || y.q.outputs != 2U * QW || y.k.outputs != KW || y.gate.outputs != I)
-        throw std::runtime_error("MTP tensor shapes do not match the trunk config");
+    for (const auto* t : targets) mtp_bytes += t->bytes;
     const std::size_t kb = std::size_t(opt.max_positions) * KW * 2U;
     alloc0(&y.k_cache, kb);
     alloc0(&y.v_cache, kb);
@@ -1026,7 +1211,7 @@ void HipEngine::Impl::load_mtp(const std::string& path) {
     alloc0(&mtp.feed, HipEngine::kMtpFeedSlots * 4U);
     HK(hipHostMalloc(reinterpret_cast<void**>(&mtp.feed_host), HipEngine::kMtpFeedSlots * 4U, hipHostMallocDefault));
     mtp.ok = true;
-    if (!opt.quiet) std::printf("mtp loaded %.2f GiB (blk.%u)\n", double(loader.total()) / double(1ULL << 30), cfg.layers);
+    if (!opt.quiet) std::printf("mtp loaded %.2f GiB (blk.%u)\n", double(mtp_bytes) / double(1ULL << 30), cfg.layers);
 }
 
 HipEngine::HipEngine() : p_(std::make_unique<Impl>()) {}
@@ -1044,11 +1229,15 @@ const Config& HipEngine::config() const { return p_->cfg; }
 std::uint32_t HipEngine::vocab() const { return p_->V; }
 std::uint32_t HipEngine::prefill_rows() const { return std::max(kMaxRows, p_->opt.prefill_rows); }
 std::uint32_t HipEngine::committed() const { return p_->committed; }
-std::uint64_t HipEngine::weight_bytes() const { return p_->pass_weight_bytes; }
+std::uint64_t HipEngine::weight_bytes() const { return p_->lp.on ? p_->lp.bytes.visited_weights : p_->pass_weight_bytes; }
 std::uint64_t HipEngine::head_weight_bytes() const { return p_->head.bytes; }
 std::uint64_t HipEngine::mtp_weight_bytes() const { return p_->mtp_bytes; }
-std::uint64_t HipEngine::state_bytes_per_pass() const { return 2ULL * p_->sb * p_->n_gdn; }
-std::uint32_t HipEngine::kv_bytes_per_position() const { return std::uint32_t(p_->kv_pos_bytes); }
+std::uint64_t HipEngine::state_bytes_per_pass() const {
+    return p_->lp.on ? p_->lp.bytes.matrix_rw : 2ULL * p_->sb * p_->n_gdn;
+}
+std::uint32_t HipEngine::kv_bytes_per_position() const {
+    return p_->lp.on ? p_->lp.bytes.kv_per_position : std::uint32_t(p_->kv_pos_bytes);
+}
 void HipEngine::reset() {
     p_->reset_state();
     p_->decode_failed = false;
@@ -1227,6 +1416,7 @@ void HipEngine::commit(std::uint32_t k) {
     if (!p.pending) throw std::logic_error("commit without a pending window");
     if (k > p.pending) throw std::invalid_argument("commit(k): k > rows");
     p.commit_gdn_row_span(k);
+    if (p.lp.on) p.lp.think.commit_mask(p.lp.pending_think_mask, k);
     p.committed += k;
     p.pending = 0;
 }
@@ -1248,6 +1438,7 @@ void HipEngine::set_stage(std::uint32_t first, std::uint32_t last) {
 }
 std::size_t HipEngine::state_bytes(std::uint32_t first, std::uint32_t last) const {
     const auto& p = *p_;
+    core::require_single_pass_state(p.lp.on, "state_bytes");
     if (p.tp.on) throw std::logic_error("state_bytes: tensor-parallel decode is on (the caches hold this rank's heads only)");
     if (first >= last || first < p.own_begin || last > p.own_end) throw std::invalid_argument("state_bytes: range outside the owned layers");
     std::size_t total = 0;
@@ -1257,6 +1448,7 @@ std::size_t HipEngine::state_bytes(std::uint32_t first, std::uint32_t last) cons
 }
 void HipEngine::export_state(std::uint32_t first, std::uint32_t last, void* host) const {
     auto& p = *p_;
+    core::require_single_pass_state(p.lp.on, "export_state");
     if (p.tp.on) throw std::logic_error("export_state: tensor-parallel decode is on (the caches hold this rank's heads only)");
     if (p.pending) throw std::logic_error("export_state: a deferred window is pending");
     auto* out = static_cast<std::byte*>(host);
@@ -1272,6 +1464,7 @@ void HipEngine::export_state(std::uint32_t first, std::uint32_t last, void* host
 }
 void HipEngine::import_state(std::uint32_t first, std::uint32_t last, std::uint32_t positions, const void* host) {
     auto& p = *p_;
+    core::require_single_pass_state(p.lp.on, "import_state");
     if (p.tp.on) throw std::logic_error("import_state: tensor-parallel decode is on (the caches hold this rank's heads only)");
     if (p.pending) throw std::logic_error("import_state: a deferred window is pending");
     if (positions != p.committed) throw std::invalid_argument("import_state: positions differ from this rank's committed count");
@@ -1293,12 +1486,53 @@ void HipEngine::bench_seek(std::uint32_t pos) {
     p_->committed = pos;
     p_->pending = 0;
 }
+pair::tp::LoopTraffic HipEngine::loop_tp_traffic(bool full_logits) const {
+    const auto& p = *p_;
+    if (!p.lp.on) throw std::logic_error("loop_tp_traffic requires a loaded adapter");
+    std::vector<pair::tp::LoopLayerTraffic> layers(p.cfg.layers);
+    for (unsigned l = 0; l < p.cfg.layers; ++l) {
+        const auto& y = p.L[l];
+        auto& traffic = layers[l];
+        if (p.gdn_index[l] != ~0U) {
+            traffic.heads = p.cfg.gdn_key_heads;
+            traffic.width = p.GV;
+            traffic.trunk[0] = y.qkv.bytes + y.z.bytes + y.conv.bytes + y.dt.bytes + y.a.bytes + 2U * p.sb;
+            traffic.trunk[1] = y.out.bytes;
+        } else {
+            traffic.heads = p.cfg.kv_heads;
+            traffic.width = p.QW;
+            traffic.trunk[0] = y.q.bytes + y.k.bytes + y.v.bytes +
+                               std::size_t{p.committed} * p.KW * 2U * sizeof(std::uint16_t);
+            traffic.trunk[1] = y.o.bytes;
+        }
+        traffic.trunk[2] = y.gate.bytes + y.up.bytes;
+        traffic.trunk[3] = y.down.bytes;
+        for (const auto& lo : p.lp.layers[l].lora) traffic.add_fold(lo.site, lo.b.front().bytes);
+    }
+    const auto bytes = weight_bytes() + state_bytes_per_pass() + std::uint64_t{p.committed} * kv_bytes_per_position();
+    const unsigned split_vocab = p.head.fmt == kIu4Fmt && p.V % 64U == 0U ? p.V : 0U;
+    return pair::tp::loop_traffic(p.lp.plan, layers, bytes, p.H, p.I, 64U,
+                                   envcfg::flag("STRIX_TP_F16_GATHER", true), p.head.bytes, split_vocab, full_logits);
+}
 void HipEngine::enable_tp(std::uint32_t rank, const std::vector<double>& rates, TpGather gather, bool full_logits) {
     p_->enable_tp(rank, rates, gather, full_logits);
 }
+void HipEngine::set_tp_score_demand(bool read) {
+    p_->tp.full_logits = read && p_->tp.head_split;
+}
+void HipEngine::recover_tp_scores(Rows& window, std::uint32_t count) {
+    auto& p = *p_;
+    if (!p.tp.on || !p.tp.head_split || !count || count > kMaxRows)
+        throw std::logic_error("no split head window to recover");
+    // A score hint may be conservative in either direction. Replay all columns locally
+    // from the still-live trunk rows, without a collective the follower cannot expect.
+    const auto* input = p.head_input(window, 0U, count);
+    p.tp_cols(p.head, input, 0U, p.V, p.logits, p.V, count);
+    window.logits = p.logits;
+}
 void HipEngine::begin_tp_prompt() {
-    if (!p_->tp.slots || p_->mtp.ok || p_->opt.decode_kv != DecodeKv::exact)
-        throw std::logic_error("replicated TP prompt requires configured target-only TP with exact KV");
+    if (!p_->tp.slots || (p_->mtp.ok && !p_->lp.on) || p_->opt.decode_kv != DecodeKv::exact)
+        throw std::logic_error("replicated TP prompt requires exact KV and target-only TP or a looped leader drafter");
     reset();
     p_->tp.on = false;
     p_->vt_valid = p_->kv8_valid = 0;
@@ -1314,6 +1548,10 @@ std::string HipEngine::tp_receipt() const { return p_->tp.receipt; }
 void HipEngine::sync() const { HK(hipStreamSynchronize(p_->stream)); }
 
 void HipEngine::load_mtp(const std::string& path) { p_->load_mtp(path); }
+void HipEngine::load_loop_mtp(const std::string& path, const core::LoopSpec& spec) { p_->load_mtp(path, &spec); }
+bool HipEngine::supports_draft_rows() const {
+    return p_->head.fmt == kIu4Fmt && p_->head.outputs == p_->V && p_->V % 64U == 0U;
+}
 bool HipEngine::has_mtp() const { return p_->mtp.ok; }
 void HipEngine::set_draft_rows(strix::spec::DraftRows* rows) { p_->set_draft_rows(rows); }
 bool HipEngine::has_mtp_layer(const std::string& path) {

@@ -509,7 +509,10 @@ void test_pack(const std::string& dir, const SourceMatrix& a, const SourceMatrix
             const char flip = static_cast<char>(coded6.entry.payload[9] ^ 0x10U);
             f.write(&flip, 1);
         }
-        const auto tampered = rl::open_pack(file, checkpoint, other, ignored);
+        check(static_cast<bool>(rl::open_pack(file, checkpoint, other, ignored, nullptr, true)) &&
+                  !other->verify_identity(), "local open defers whole-file verification");
+        check(!rl::open_pack(file, checkpoint, other, ignored, &pinned, true), "local open still checks a pin");
+        const auto tampered = rl::open_pack(file, checkpoint, other, ignored, nullptr, false);
         check(!tampered && tampered.code == wei::Error::stale_source, "changed payload refused by the pack digest");
         wei::LowbitPack raw;
         rl::PackMatrix m;

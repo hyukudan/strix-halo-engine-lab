@@ -2,6 +2,7 @@
 
 #include "backend.hpp"
 #include "strix/core/dense_reference.hpp"
+#include "strix/intel/reference_options.hpp"
 
 #include <memory>
 #include <string_view>
@@ -28,9 +29,11 @@ struct LinearPlan {
 [[nodiscard]] std::size_t attention_score_elements(const core::DenseAttentionRow&, std::size_t output_elements);
 
 // Both factories use the shared executor and may be called before reading a model.
-// Q8 rows are borrowed until destruction for the device cache.
-[[nodiscard]] std::unique_ptr<core::DenseReference> open_reference();
+// Q8 rows are borrowed and immutable until destruction for the device cache.
+// Operations on one reference are externally serialized.
+[[nodiscard]] std::unique_ptr<core::DenseReference> open_reference(ReferenceOptions = reference_options());
 // Decoded FP32 rows and transformed routing scores are borrowed per call.
-[[nodiscard]] std::unique_ptr<core::RoutedReference> open_routed_reference(LinearPolicy = LinearPolicy::reference);
+[[nodiscard]] std::unique_ptr<core::RoutedReference> open_routed_reference(
+    LinearPolicy = LinearPolicy::reference, ReferenceOptions = reference_options());
 
 } // namespace strix::intel

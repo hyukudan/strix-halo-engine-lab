@@ -84,25 +84,65 @@ above. Model adapters and complete-workload qualification remain pending.
 
 | Backend | Model entry points | Current operator and device scope |
 |---|---|---|
-| Intel SYCL / Level Zero | The Gemma 4 E4B Q8_0 GGUF reference accepts `--backend intel` in `strix-gemma4-decode`, `strix-gemma4-serve` (with `STRIX_LEGACY_MAINS`) and the Gemma family arguments after `--` in `strix-serve`. The route requires RoPE tables, Q8_0 matrices and F32 or BF16 vectors, and runs without a drafter. `strix-hy4-ref` has a hybrid Intel reference for routing and FP32 projections while the host owns the rest of the forward pass. | An opt-in oneAPI SYCL build, a discrete Xe2 Arc card visible at Level Zero ordinal 0 and device USM are required by the reference. The shared operator interface covers Q8_0 gather and linear, FP32 linear, routing, RMSNorm, RoPE and dense attention. Calls synchronously stage operator inputs and outputs. Q8_0 weights can stay resident. The opt-in XMX FP16-input linear policy is a separate operator path. Both model references await native qualification. |
-| Vulkan | RMSNorm operator fixtures only. | Opt-in Linux build with Vulkan headers, a Vulkan 1.1 loader and compute device, and SPIR-V produced from the checked shader. FP32 RMSNorm accepts a per-channel scale or runs unscaled. Dispatch stages buffers and waits for completion. A build without the GLSL compiler refuses dispatch. |
-| Metal | RMSNorm operator fixtures only. | Opt-in macOS build with Metal and Foundation, a compute-capable Metal device and the bundled shader. FP32 RMSNorm accepts a per-channel scale or runs unscaled. Dispatch stages buffers and waits for completion. |
+| Intel SYCL / Level Zero | The Gemma 4 E4B Q8_0 GGUF reference accepts `--backend intel` in `strix-gemma4-decode`, `strix-gemma4-serve` (with `STRIX_LEGACY_MAINS`) and the Gemma family arguments after `--` in `strix-serve`. The route requires RoPE tables, Q8_0 matrices and F32 or BF16 vectors, and runs without a drafter. `strix-hy4-ref` has a hybrid Intel reference for routing and FP32 projections while the host owns the rest of the forward pass. | An opt-in oneAPI SYCL build, a [declared discrete Xe2 Arc card visible to Level Zero](backend-intel.md#device-selection) and device USM are required by the reference. The shared operator interface covers Q8_0 gather and linear, FP32 linear, routing, RMSNorm, RoPE and dense attention. Calls synchronously stage operator inputs and outputs. Q8_0 weights can stay resident. The opt-in XMX FP16-input linear policy is a separate operator path. Both model references await native qualification. |
+| Vulkan | RMSNorm operator fixtures only. | Opt-in Windows and Linux reference. A Vulkan 1.1 compute queue runs the scalar FP32 shader with optional scale. The [resident operator contract](../engine/backends.md#vulkan-rmsnorm) covers pooled buffers, batched dispatch and offline checks. Native dispatch requires headers at build time, compiled SPIR-V and a compatible loader and driver. |
+| Metal | Operator fixtures only. | Opt-in macOS build with Metal and Foundation. The span adapter stages FP32 RMSNorm. [Resident operator batches](#metal-operator-batches) support RMSNorm, gather, dense projection and RoPE. |
 
 The shared shell's own `--backend` accepts `hip` or `cuda`. It rejects `intel`,
 `vulkan` and `metal` with the relevant supported scope before loading the registry.
-Vulkan and Metal throw `UnsupportedOperation` for gather, linear, RoPE, attention
-and family execution plans. The Intel reference refuses unavailable builds,
+The Vulkan and Metal span adapters throw `UnsupportedOperation` for gather, linear,
+RoPE and attention. Both backends refuse unbound family plans. The Intel reference refuses unavailable builds,
 unsupported devices and unsupported model assets without starting a CPU service.
+
+### Metal operator batches
+
+[`strix::metal::open_backend`](../../include/strix/metal/batch.hpp) creates a
+synchronous session backend. Select a device by its current registry ID when
+needed. `require_apple_gpu` requires unified memory and Apple family 7 or later.
+The session reports an allocation ceiling from the configured budget and the
+observed recommended working set. If the recommendation is missing, supply an
+explicit `buffer_budget` in bytes. Before growth the runtime also checks how
+many bytes Metal has already allocated. Physical free memory remains unknown.
+
+Allocate buffers once, use `Matrix::upload` to validate and copy a pitched F32,
+Q8_0, Q4_K or Q6_K image, and keep the owning handles alive. A `Batch` borrows
+its queue and command list through `execute`. Each dispatch requires disjoint
+argument ranges. Consecutive commands can consume earlier results in the same
+buffer. The runtime validates the full list, encodes it in order and waits once
+before returning. On execution failure the queue is poisoned and any tentative
+writes must be discarded. The [operator fixtures](../../tests/metal_operator_cases.hpp)
+show a resident projection followed by normalization.
+
+The standalone **BASE** control sums FP32 squares in column order and rounds
+sqrt and division separately. `packed_rows` groups independent rows and
+`ordered_columns` broadcasts that same ordered inverse for parallel stores.
+The legacy span adapter defaults to `scalar` and completes before returning
+borrowed output. The new batch descriptor defaults to `ordered_columns`.
+`Options::reuse_staging = false` disables the three-slot pool of exact-size buffers. The distinct
+unscaled binding is unconditional. Explicit `wave32` uses strided lanes,
+a fixed butterfly and a single precise reciprocal square root. It targets a
+different arithmetic identity. Dense projection uses 16-element chunks per
+lane and requires a 32-lane pipeline. No model or tier is qualified by these fixtures.
+
+With `BUILD_TESTING=ON`, run `ctest -R '^strix-(gpu-port-|metal-host-|metal-shader-)'`
+on any host for contract, ownership and arithmetic checks. The host evaluator
+cannot establish GPU synchronization or floating-point identity. On macOS,
+enable `STRIX_BACKEND_METAL` to build `strix-metal-native-tests`.
+`STRIX_METAL_BUILD_METALLIB=ON` also builds and embeds the offline library,
+installs it and its checksum with the `metal` component, and exercises both
+library paths. `Options::use_metallib` strictly selects that artifact. The
+`strix-metal-native` CTest may skip when no compute device is present. Use
+`STRIX_METAL_REQUIRE_DEVICE=ON` for a lane that must dispatch.
 
 ### Order to first qualified model
 
 1. Freeze a single-device Gemma 4 E4B Q8_0 GGUF, its RoPE tables, tokenizer,
    prompt IDs and host reference logits as the common bring-up target.
 2. Build and run each native operator fixture on its target platform. On Intel,
-   qualify the existing E4B reference route and bind the selected Level Zero GPU
-   through the shared device gate. On Vulkan and Metal, qualify FP32 RMSNorm and
-   implement the missing Q8_0 gather and dense projections, RoPE and attention
-   through the shared core contracts. Check each against the host oracle.
+   qualify the E4B reference route and verify the shared device gate on machines
+   with multiple Level Zero GPUs. Qualify FP32 RMSNorm on Vulkan and Metal.
+   Verify Metal gather, projection and RoPE against the host oracle and add those
+   operations on Vulkan. Implement attention through the shared core contracts.
 3. Add device-owned weight and KV lifetimes, ordered queue batches and a common
    memory budget. Keep the agreed model arithmetic and qualify transfers, queue
    errors and resource retirement before composing the forward pass.

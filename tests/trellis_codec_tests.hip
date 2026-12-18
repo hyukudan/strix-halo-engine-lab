@@ -160,6 +160,32 @@ std::uint16_t lane_bits(strix::core::trellis::Half2 v, int lane) {
     const auto word = __builtin_bit_cast(std::uint32_t, v);
     return static_cast<std::uint16_t>(lane == 0 ? (word & 65535U) : (word >> 16U));
 }
+// Every single-bit ring is a basis vector for the bit selection. Compare the
+// states before hashing (a codebook collision could hide the wrong window).
+template <int Bits> bool short_lanes() {
+    using namespace strix::core::trellis;
+    constexpr unsigned words = Format::words(Bits);
+    std::uint32_t ring[words] = {};
+    for (unsigned bit = 0; bit < words * 32U; ++bit) {
+        ring[bit / 32U] = 1U << (bit % 32U);
+        for (unsigned lane = 0; lane < 32U; ++lane) {
+            const unsigned start = (8U * lane + 1U) * Bits + 256U * Bits - 16U;
+            const unsigned index = start / 32U;
+            const ShortLane<Bits> t(ring[index % words], ring[(index + 1U) % words], 32U - (start & 31U));
+            const std::uint32_t states[] = {
+                t.template state<0>(), t.template state<1>(), t.template state<2>(), t.template state<3>(),
+                t.template state<4>(), t.template state<5>(), t.template state<6>(), t.template state<7>()};
+            for (unsigned j = 0; j < 8U; ++j) {
+                if (states[j] != Format::state(ring, Bits, 8U * lane + j)) {
+                    std::printf("K%d bit %u lane %u state %u mismatch\n", Bits, bit, lane, j);
+                    return false;
+                }
+            }
+        }
+        ring[bit / 32U] = 0U;
+    }
+    return true;
+}
 enum Impl {
     kReference, kReferenceBytes, kGemmaColumn, kGemmaLaneTile8, kGemmaLaneTile4, kGemmaCoop,
     kCoreWave, kCoreGroup2, kCoreDirect, kCoreAligned, kCoreAlignedFast,
@@ -245,8 +271,16 @@ template <int Bits> bool tensor(unsigned inputs, unsigned outputs, std::uint64_t
                 for (int half = 0; half < 2; ++half) {
                     std::uint32_t s8[8];
                     Half2 packed[4], scalar[4];
-                    for (int i = 0; i < 8; ++i) s8[i] = st[half * 8 + i];
+                    for (int i = 0; i < 8; ++i) {
+                        const int r = half * 8 + i;
+                        s8[i] = PairDecode8<Bits>::normalized_state(nrm, r);
+                        if ((s8[i] & 65535U) != st[r]) {
+                            std::printf("K%d column %u normalized state %d mismatch\n", Bits, c, r);
+                            return false;
+                        }
+                    }
                     PairDecode8<Bits>::decode8(s8, packed);
+                    for (int i = 0; i < 8; ++i) s8[i] = st[half * 8 + i];
                     ScalarDecode8<Bits>::decode8(s8, scalar);
                     for (int i = 0; i < 8; ++i) {
                         const std::size_t o = at(static_cast<unsigned>(half * 8 + i), c);
@@ -335,7 +369,7 @@ template <int Bits> bool bits(Fnv (&total16)[kImpls], Fnv (&total32)[kImpls]) {
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     Fnv total16[kImpls], total32[kImpls];
-    bool ok = codebooks();
+    bool ok = codebooks() && short_lanes<3>() && short_lanes<4>();
     ok = bits<1>(total16, total32) && ok; ok = bits<2>(total16, total32) && ok; ok = bits<3>(total16, total32) && ok;
     ok = bits<4>(total16, total32) && ok; ok = bits<5>(total16, total32) && ok; ok = bits<6>(total16, total32) && ok;
     ok = bits<7>(total16, total32) && ok; ok = bits<8>(total16, total32) && ok;

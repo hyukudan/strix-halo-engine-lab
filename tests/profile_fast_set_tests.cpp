@@ -195,6 +195,22 @@ void decode_kv_resolution() {
         }
         return f;
     };
+    const auto quality = hp::resolve_decode_kv(p::Name::quality, {});
+    require(!quality.split && !quality.shadow() && quality.kv.tier == p::Name::standard,
+            "quality has the exact walk and native KV");
+    for (const auto tier : {p::Name::standard, p::Name::fast, p::Name::quality, p::Name::turbo}) {
+        const auto depth = hp::resolve_decode_kv(tier, {}, true);
+        require(!depth.split && !depth.shadow() && depth.kv.precision == hp::kvp::Precision::bf16,
+                "depth requires the exact walk even on a split-default tier");
+        for (const auto& conflict : {with({"--decode-attn", "split"}), with({"--kv", "int8"}),
+                                     with({"--kv-bf16-tail", "16"})}) {
+            bool refused = false;
+            try { (void)hp::resolve_decode_kv(tier, conflict, true); }
+            catch (const hp::kvp::RequestError&) { refused = true; }
+            require(refused == (tier != p::Name::fast || conflict.bf16_tail.has_value()),
+                    "only FAST admits explicit loop split or integer KV");
+        }
+    }
     const auto ex = hp::resolve_decode_kv(p::Name::standard, {});
     require(!ex.kv8 && !ex.split && ex.kv.precision == hp::kvp::Precision::bf16, "decode kv: exact = exact walk, BF16");
     const auto fast = hp::resolve_decode_kv(p::Name::fast, {});
@@ -503,11 +519,16 @@ int main() {
     check_bundle("deepseek41-pair", strix::deepseek41::pair_defaults::profile_table, strix::ds41::fast_profile::kBundle,
                  strix::deepseek41::pair_defaults::ladder_rows);
     check_table("glm-pair", strix::glm::rank_defaults::product_profile_table, false,
-                strix::glm::rank_defaults::product_ladder_rows,
-                {p::Phase::prefill, 8192, 1, strix::glm::rank_defaults::kTurboPrefillDevice, p::kBandProbeExecution});
+                strix::glm::rank_defaults::product_ladder,
+                {.phase = p::Phase::prefill, .context = 8192, .lanes = 1,
+                 .device = strix::glm::rank_defaults::kTurboPrefillDevice, .execution = p::kBandProbeExecution,
+                 .backend = strix::glm::rank_defaults::kWireStartupBackend,
+                 .startup_device = strix::glm::rank_defaults::kWireStartupDevice});
     check_table("deepseek41-rtx", strix::ds41::rtx::profile::shared_rows());
     minimax_bundle();
-    check_table("minimax-pair", strix::minimax::defaults::profile_table, false, strix::minimax::defaults::ladder_rows);
+    check_table("minimax-pair", strix::minimax::defaults::profile_table, false, strix::minimax::defaults::ladder,
+                {.backend = strix::minimax::defaults::kDecodeWireStartupBackend,
+                 .startup_device = strix::minimax::defaults::kDecodeWireStartupDevice});
     check_bundle("minimax-pair", strix::minimax::defaults::profile_table, strix::minimax::defaults::kFastBundle,
                  strix::minimax::defaults::ladder_rows);
     check_table("qwen-hip", strix::qwen::profile::table, false, strix::qwen::profile::ladder_rows);
@@ -524,7 +545,7 @@ int main() {
         check_gates("deepseek41-pair", dp::profile_table, dp::fast_gates, ds41_rows);
         check_gates("glm-pair", strix::glm::rank_defaults::product_profile_table, strix::glm::rank_defaults::fast_gates);
         check_gates("deepseek41-rtx", strix::ds41::rtx::profile::shared_rows(), {});
-        check_gates("minimax-pair", md::profile_table, {}, mm_rows);
+        check_gates("minimax-pair", md::profile_table, md::fast_gates, mm_rows);
         const auto qwen_sealed = fast_promotion_rows(strix::qwen::profile::ladder_rows);
         check_gates("qwen-hip", strix::qwen::profile::table, {}, qwen_sealed);
         check_gates("qwen-cuda", strix::qwen::cuda_profile::table, {});

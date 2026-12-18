@@ -5,6 +5,7 @@
 // --quick skips the full-layer test (one 36-layer block on ~1.8 K tokens on the CPU).
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -15,9 +16,12 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include "h3/vae/vae_plan.hpp"
 #include "h3/vae/vae_ref.hpp"
+#include "h3/vae/fast_decoder.hpp"
+#include "h3/vae/precision.hpp"
 #include "h3/vae/vae_decoder.hpp"
 #include "h3/vae/vae_shard.hpp"
 #include "h3/vae/vae_threads.hpp"
@@ -80,7 +84,92 @@ void test_checkpoint_bytes() {
     check(copy == payload && refused, "positioned checkpoint reads copy exact bytes and refuse a short buffer");
 }
 
+void test_conversion(bool half) {
+    constexpr unsigned rows = 128, cols = 2048;
+    const auto unique = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto path = std::filesystem::temp_directory_path() / ("strix-vae-pair-" + std::to_string(unique) + ".safetensors");
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup() { std::error_code ignored; std::filesystem::remove(path, ignored); }
+    } cleanup{path};
+    const std::string dtype = half ? "F16" : "F32";
+    const unsigned unit = half ? 2 : 4, offset = rows * cols * unit;
+    const auto header = "{\"x.weight\":{\"dtype\":\"" + dtype + "\",\"shape\":[128,2048],\"data_offsets\":[0," +
+        std::to_string(offset) + "]},\"x.bias\":{\"dtype\":\"" + dtype + "\",\"shape\":[128],\"data_offsets\":[" +
+        std::to_string(offset) + "," + std::to_string(offset + rows * unit) + "]}}";
+    H16 reference(rows * cols + rows);
+    {
+        std::ofstream out(path, std::ios::binary);
+        const std::uint64_t size = header.size();
+        out.write(reinterpret_cast<const char*>(&size), sizeof(size));
+        out.write(header.data(), static_cast<std::streamsize>(size));
+        for (unsigned i = 0; i < reference.size(); ++i) {
+            // Every half payload, signed zeros, subnormals, infinities, NaNs,
+            // arbitrary FP32 bit patterns and FP16 halfway values.
+            constexpr std::uint32_t edge[] = {0, 0x80000000U, 1, 0x7f800000U, 0xff800000U, 0x7fc00001U,
+                                               0x3f801000U, 0x3f803000U, 0x33000000U, 0x33000001U};
+            const auto bits = half ? i : (i < std::size(edge) ? edge[i] : i * 0x9e3779b9U);
+            reference[i] = half ? static_cast<half_bits>(bits) : f2h(std::bit_cast<float>(bits));
+            out.write(reinterpret_cast<const char*>(&bits), unit);
+        }
+        if (!out) throw std::runtime_error("test weight write");
+    }
+    const SafeTensors st(path.string());
+    const auto plain = load_linear(st, "x"), paired = load_linear(st, "x", true);
+    bool exact = plain.in == cols && plain.out == rows && paired.in == cols && paired.out == rows &&
+                 std::equal(plain.w.begin(), plain.w.end(), reference.begin()) &&
+                 std::equal(plain.b.begin(), plain.b.end(), reference.begin() + rows * cols);
+    for (unsigned dst = 0; dst < rows; ++dst) {
+        const auto src = (dst / 16 % 2) * (rows / 2) + (dst / 32) * 16 + dst % 16;
+        exact = exact && paired.b[dst] == plain.b[src] &&
+            std::memcmp(&paired.w[dst * cols], &plain.w[src * cols], cols * sizeof(half_bits)) == 0;
+    }
+    check(exact, dtype + " direct and paired weight and bias conversion matches the scalar bytes");
+}
+
+void test_fast_scratch() {
+    using Layout = fast::ScratchLayout;
+    check(fast::admitted_shape(37, 48, 84) && fast::admitted_shape(19275, 1, 1) &&
+          !fast::admitted_shape(19276, 1, 1) && !fast::admitted_shape(0, 1, 1) &&
+          !fast::admitted_shape(1, -1, 1) && !fast::admitted_shape(1, 4096, 4096) &&
+          !fast::admitted_shape(12, 2048, 2048) &&
+          !fast::admitted_shape(1, std::numeric_limits<int>::max(), std::numeric_limits<int>::max()),
+          "FAST24 rejects frame, pixel and padded rotary launch overflows");
+    for (bool reuse : {false, true}) {
+        const auto m = Layout::make(reuse);
+        const auto disjoint = [m](std::initializer_list<std::pair<unsigned, unsigned>> intervals) {
+            unsigned mask = 0;
+            for (const auto& [start, count] : intervals) {
+                if (start + count > m.planes) return false;
+                const auto bits = ((1U << count) - 1U) << start;
+                if (bits & mask) return false;
+                mask |= bits;
+            }
+            return true;
+        };
+        check(m.planes == (reuse ? 7U : 13U) && m.k == m.q + 1 && m.v == m.q + 2 &&
+              disjoint({{m.x,1},{m.a,1},{m.qkv,3}}) &&
+              disjoint({{m.x,1},{m.qkv,3},{m.q,1},{m.k,1},{m.v,1}}) &&
+              disjoint({{m.x,1},{m.q,3},{m.o,1}}) &&
+              disjoint({{m.x,1},{m.a,1},{m.gb,4}}) &&
+              disjoint({{m.qkv,2},{m.q,3}}), "FAST24 live ranges disjoint at every launch");
+    }
+    bool padded = true;
+    for (unsigned rows : {1U, 63U, 64U, 65U, 1797U, 149224U}) {
+        const auto pitch = Layout::pitch(rows);
+        padded = padded && pitch >= rows * kDim && pitch < (rows + 64) * kDim && pitch % (64 * kDim) == 0;
+    }
+    check(padded, "FAST24 pitch covers the padded RoPE rows without an extra aligned tile");
+}
+
 void test_workers() {
+    bool propagated = false;
+    try { precision::run_tasks(73, [](std::size_t i) { if (i == 42) throw std::runtime_error("worker"); }); }
+    catch (const std::runtime_error&) { propagated = true; }
+    std::vector<unsigned> visits(1031);
+    for (unsigned n = 0; n < 3; ++n) precision::run_tasks(visits.size(), [&](std::size_t i) { ++visits[i]; });
+    check(propagated && std::all_of(visits.begin(), visits.end(), [](unsigned v) { return v == 3; }),
+          "persistent workers propagate errors and recover without losing tasks");
     bool rethrown = false;
     {
         Workers w;
@@ -161,6 +250,101 @@ std::vector<float> gathered(const DecodePlan& p, const std::vector<Pix16>& outs,
 }
 
 // Synthetic (no fixtures): random tiles for a 3-chunk 2 x 2-tile plan; every cut x 4 arrival orders == assemble_video.
+void test_temporal(int T, int H, int W) {
+    const auto full = fast::build_geometry(T, H, W);
+    const auto left = fast::temporal_plan(T, H, W, 0), right = fast::temporal_plan(T, H, W, 1);
+    const auto a = fast::local_geometry(left), b = fast::local_geometry(right);
+    check(a.rows() + b.rows() == full.rows() && left.frames() + right.frames() == 4 * T - 3 * full.nb &&
+          left.state_bytes() == right.state_bytes() && left.attention_bytes() == right.attention_bytes(),
+          "FAST24 row and frame counts T=" + std::to_string(T));
+    if (T == 32 && H == 56 && W == 72)
+        check(left.cut == 15 && left.rows == 60495U && right.rows == 68564U &&
+              left.state_bytes() == 33050624U && right.attention_bytes() == 33030144U,
+              "FAST24 32-latent cut and two directed FP16 messages");
+    for (unsigned si = 0; si < 2; ++si) {
+        const auto& base = full.shift[si];
+        std::vector<const fast::Problem*> by_query(std::size_t(full.rows()), nullptr);
+        std::vector<unsigned> seen(std::size_t(full.rows()), 0);
+        for (const auto& p : base.problems) by_query.at(base.qidx[p.qoff]) = &p;
+        bool match = true;
+        const auto compare = [&](const fast::TemporalPlan& plan, const fast::Geometry& g) {
+            const auto& here = g.shift[si];
+            const auto extra = si && plan.rank ? plan.tokens + kSuffix : 0U;
+            match &= here.ids.size() == std::size_t{plan.rows + extra} * 3U;
+            const auto global = [&](unsigned r) {
+                if (r >= plan.rows + extra) throw std::runtime_error("FAST24 index outside local data");
+                return r < plan.rows ? r + plan.row0 : left.boundary + r - plan.rows;
+            };
+            for (unsigned r = 0; r < plan.rows + extra; ++r)
+                match &= std::memcmp(&here.ids.at(std::size_t{r} * 3U), &base.ids.at(std::size_t{global(r)} * 3U),
+                                     3U * sizeof(float)) == 0;
+            for (const auto& p : here.problems) {
+                const auto* ref = by_query.at(global(here.qidx.at(p.qoff)));
+                if (!ref || p.nq != ref->nq || p.nk != ref->nk) throw std::runtime_error("FAST24 partial problem");
+                for (unsigned i = 0; i < p.nq; ++i) {
+                    const unsigned q = global(here.qidx.at(p.qoff + i));
+                    match &= q == base.qidx.at(ref->qoff + i);
+                    ++seen.at(q);
+                }
+                for (unsigned i = 0; i < p.nk; ++i)
+                    match &= global(here.kidx.at(p.koff + i)) == base.kidx.at(ref->koff + i);
+            }
+        };
+        compare(left, a);
+        compare(right, b);
+        check(match && std::all_of(seen.begin(), seen.end(), [](unsigned n) { return n == 1; }),
+            "FAST24 every query once, original key order, both suffixes and RoPE bits shift=" + std::to_string(si));
+    }
+    if (H * W > 16) return;
+    H16 z(std::size_t(T * H * W) * kLatentC);
+    for (std::size_t i = 0; i < z.size(); ++i) z[i] = half_bits(i * 19U);
+    const auto lz = fast::local_latents(left, z), rz = fast::local_latents(right, z);
+    H16 assembled;
+    for (unsigned c = 0; c < kLatentC; ++c) {
+        const auto split = [&](const H16& part) {
+            const auto n = part.size() / kLatentC;
+            assembled.insert(assembled.end(), part.data() + c * n, part.data() + (c + 1U) * n);
+        };
+        split(lz);
+        split(rz);
+    }
+    check(assembled == z, "FAST24 channel-major latent ranges");
+    H16 proj(std::size_t(full.rows()) * kProj);
+    for (std::size_t i = 0; i < proj.size(); ++i) proj[i] = f2h(float(int(i % 163U) - 81) / 32.0F);
+    const auto fp = fast::finish_frames(full, proj);
+    auto* cut = proj.data() + std::size_t{left.rows} * kProj;
+    const auto lo = fast::finish_frames(a, H16(proj.data(), cut));
+    const auto hi = fast::finish_frames(b, H16(cut, proj.data() + proj.size()));
+    const auto plane = std::size_t(H * W) * 256U;
+    bool same = true;
+    for (unsigned c = 0; c < 3; ++c) {
+        const auto* dst = fp.data() + c * fp.size() / 3U;
+        same &= std::memcmp(dst, lo.data() + c * lo.size() / 3U, lo.size() / 3U * sizeof(float)) == 0;
+        same &= std::memcmp(dst + lo.size() / 3U, hi.data() + c * hi.size() / 3U, hi.size() / 3U * sizeof(float)) == 0;
+    }
+    auto rgb = rgb24(lo, plane);
+    const auto tail = rgb24(hi, plane);
+    rgb.insert(rgb.end(), tail.begin(), tail.end());
+    for (std::size_t i = 0; i < fp.size() / 3U; ++i)
+        for (std::size_t c = 0; c < 3; ++c)
+            same &= rgb.at(i * 3U + c) == std::uint8_t(std::clamp(fp.at(c * fp.size() / 3U + i) * 255.0F, 0.0F, 255.0F));
+    check(same && rgb == rgb24(fp, plane), "FAST24 FP32 frames and RGB bytes identical across the cut");
+}
+
+void test_temporal_shards() {
+    for (int t : {6, 7, 10, 12, 15, 17, 22, 32}) test_temporal(t, 2, 3);
+    test_temporal(27, 17, 31);
+    test_temporal(32, 56, 72);
+    int refused = 0;
+    try { (void)fast::temporal_plan(5, 2, 3, 0); } catch (const std::invalid_argument&) { ++refused; }
+    try { (void)fast::temporal_plan(7, 2, 3, 2); } catch (const std::invalid_argument&) { ++refused; }
+    auto plan = fast::temporal_plan(7, 2, 3, 0);
+    try { (void)fast::local_latents(plan, {}); } catch (const std::invalid_argument&) { ++refused; }
+    ++plan.cut;
+    try { (void)fast::local_geometry(plan); } catch (const std::invalid_argument&) { ++refused; }
+    check(refused == 4, "FAST24 refuses single-block shard, invalid rank, shape and cut mismatch");
+}
+
 void test_gather() {
     const DecodePlan p = make_plan(17, 20, 20);
     const auto calls = decoder_calls(p);
@@ -336,12 +520,16 @@ void test_ops(const std::string& root, const std::string& weights, bool quick) {
         check(d.rel_l2() < 2e-3, "norm_out + proj_out");
         const Diff du = diff_f16(unpatchify(H16(ref_pr.begin(), ref_pr.begin() + std::ptrdiff_t(std::size_t(P) * kProj)), nt, ny, nx),
                                  fx.f16("tap_dec_out"));
-        check(du.bitwise() && du.n == fx.info("tap_dec_out").numel(), "unpatchify bitwise");
+        check(du.bitwise() && std::cmp_equal(du.n, fx.info("tap_dec_out").numel()), "unpatchify bitwise");
     }
 }
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--temporal") {
+        test_temporal_shards();
+        return failures ? 1 : 0;
+    }
     bool quick = false, require = false;  // --require (qualification): a skipped group is a failure
     for (int i = 1; i < argc; ++i) {
         quick |= std::strcmp(argv[i], "--quick") == 0;
@@ -355,8 +543,12 @@ int main(int argc, char** argv) {
     test_blend(root, "odd");
     test_blend(root, "oddtiles");
     test_gather();
+    test_temporal_shards();
     test_metrics();
     test_checkpoint_bytes();
+    test_conversion(false);
+    test_conversion(true);
+    test_fast_scratch();
     test_workers();
     test_ops(root, weights, quick);
     if (require && skipped) {

@@ -48,12 +48,15 @@ inline session::paged_kv::ModePolicy require_paged_kv(profile::Name tier,
     return paged_levers::require_family_kv(policy, tier, false, kPagedKvRoute);
 }
 
-// STRIX_ROT_LUT_PACK has no binding on this engine (strix/family_unbound_levers.hpp): a set pack is refused by name.
+// The single-device loader owns a pack it checked, including auto discovery.
+// Routes without that binding must still refuse an explicit pack by name.
 // The paged KV switch and the draft multipliers are this file's own bindings.
 inline constexpr family_unbound::Route kUnboundLevers{kFamily, "gemma4 forward", true, false, true, true, nullptr};
 inline void require_unbound_levers(profile::Name tier, std::ostream& log,
-    const family_unbound::Lookup& env = family_unbound::process_env()) {
-    family_unbound::require(kUnboundLevers, env, tier, false, log);
+    const family_unbound::Lookup& env = family_unbound::process_env(), bool checked_pack = false) {
+    auto route = kUnboundLevers;
+    route.rot_lut_pack = checked_pack;
+    family_unbound::require(route, env, tier, false, log);
 }
 
 // What a run admitted, resolved once at startup (the declines are recorded there).
@@ -120,11 +123,17 @@ public:
     void attach(StreamState& state) override { inner_->attach(state); }
     [[nodiscard]] HiddenDemand hidden_demand() const override { return inner_->hidden_demand(); }
     [[nodiscard]] bool wants_taps() const override { return inner_->wants_taps(); }
+    [[nodiscard]] spec::TapRequest prompt_taps() const override { return inner_->prompt_taps(); }
+    void stage_prompt(const spec::PromptGroup& group) override {
+        inner_->stage_prompt(group);
+        remember(group.next, group.positions);
+    }
     [[nodiscard]] bool multi_stream_candidate() const override { return inner_->multi_stream_candidate(); }
     [[nodiscard]] bool confidence_capable() const override { return inner_->confidence_capable(); }
     [[nodiscard]] ConfidenceConfig resolve_confidence(const ConfidenceConfig& config) const override {
         return inner_->resolve_confidence(config);
     }
+    [[nodiscard]] bool can_seed_prompt() const override { return inner_->can_seed_prompt(); }
     bool seed(std::span<const std::uint32_t> tokens, std::span<const float> hidden) override {
         if (!inner_->seed(tokens, hidden)) return false;
         if (gear_) gear_->reset();
@@ -140,6 +149,9 @@ public:
     void stage_rows(std::span<const float> taps, std::span<const float> hidden, std::span<const std::uint32_t> next,
                     std::span<const std::uint64_t> positions) override {
         inner_->stage_rows(taps, hidden, next, positions);
+        remember(next, positions);
+    }
+    void remember(std::span<const std::uint32_t> next, std::span<const std::uint64_t> positions) {
         staged_.assign(next.begin(), next.end());
         staged_position_ = positions.empty() ? 0U : positions.front() + 1U;
     }

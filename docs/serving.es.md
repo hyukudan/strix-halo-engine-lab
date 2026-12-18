@@ -2,8 +2,8 @@
 
 [English](serving.md) · [Español](serving.es.md) · [README principal](../README.es.md)
 
-Cada motor incluye un servidor. Esta página es el punto de entrada: qué servidor tiene cada motor, qué hace y cómo
-exponerlo con seguridad. Los resultados medidos del servicio están en las páginas de los modelos; los contratos de
+Esta guía explica cómo elegir un servicio HTTP y exponerlo con seguridad. El [catálogo de modelos](models/README.md)
+recoge las colocaciones admitidas y los requisitos de arranque de cada modelo. Los resultados medidos del servicio están en las páginas de los modelos; los contratos de
 petición, las opciones y las puertas están en [docs/engine/serving/serving.md](engine/serving/serving.md).
 
 Usa `strix-serve --model MODELO` para una familia con una fábrica de servicio
@@ -23,6 +23,8 @@ efectivos de palancas, ambos puntos de entrada deben producir la misma salida.
 | MiniMax M3.1 Flash | `strix-minimax-serve` | decodificación greedy; admisión automática estructural de DSpark; reanudaciones con plazo, admisión de cortas primero y anidada; sesiones con nombre (`context_length_exceeded` al desbordar) | [página de MiniMax](models/minimax-m3.1/README.es.md#how-fast) |
 | Par GLM-5.3 Flash | `strix-glm5-serve` (uno por rank) | rutas de chat y completions con SSE; batching continuo de hasta ocho peticiones, los tokens de cada petición son iguales a los de la misma petición servida sola; MTP exacto con una petición, verificación MTP por lotes desde dos (`STRIX_GLM_SERVE_G2=0` la desactiva); prefill por chunks con prioridad al decode (`--prefill-chunk`, 0 lo desactiva); caché exacta de prefijos de prompt, 4 GiB por rank por defecto (`--prefix-cache-gib 0` la desactiva) (filas medidas: caché de prefijos desactivada; 8 prompts de chat cortos integrados con la plantilla de chat de GLM, 22–59 tokens de prompt (media ~33), hasta 128 tokens greedy cada uno, arranque con barrera) | [página de GLM](models/glm-5.3/README.es.md#glm-serve) |
 | Nemotron 3.5 Bolt E4B | `strix-gemma4-serve` | batching continuo de hasta ocho peticiones de chat (`STRIX_G4_SERVE_SLOTS`), los tokens de cada petición son iguales a los de la misma petición servida sola; drafter MTP y búsqueda en el prompt con una petición; `--profile default\|fast\|quality` | [página de Nemotron](models/nemotron-3.5-bolt-e4b/README.es.md#how-fast) |
+| Qwen4-35B-A3B | `strix-serve --model qwen4-35b-a3b` | HTTP nativo en HIP usa el sidecar 1207 verificado y un prompt de calibración al arrancar. | [Procedimiento de arranque](models/qwen4-35b-a3b.md#start-http) |
+| Hy4-flash | `strix-serve --model hy4_flash` | Disponible en HIP para un nodo, un par por capas o TP2. FAST por defecto. | [Requisitos y pruebas por ruta](models/hy4-flash/README.es.md#modos-de-servicio) |
 
 Qwen en un nodo con un recipe MTP de sidecar explícito (por ejemplo
 `recipes/qwen-distill-g-yarn.mtp-bundle.json`): las ventanas de verificación del recipe necesitan una

@@ -124,6 +124,19 @@ scl::Params on(float tau, float tau_branch, std::uint32_t tap) {
 }  // namespace
 
 int main() {
+    // A caller bypassing the option parser still cannot activate an unbound LoopCD arm.
+    {
+        ToyEngine e;
+        auto p = on(1.0f, 0.25f, 5);
+        p.loopcd_beta = 0.25f;
+        bool refused = false;
+        try {
+            scl::Decoder d(p, kVocab, 64, 7, make_hooks(e, nullptr, true, false));
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        check(refused && e.committed.empty(), "decoder refuses nonzero beta before token zero");
+    }
     // top_k: descending, ties keep the lower index.
     {
         const std::array<float, 5> s{1.0f, 3.0f, 3.0f, 0.5f, 2.0f};
@@ -199,6 +212,9 @@ int main() {
         const auto before = e.committed;
         const auto plain1 = e.decode(1, row);  // 1 -> margin 0.1: lookahead
         const int windows = e.windows;
+        c = d.choose(row, plain1, 3, Mode::natural, 4);
+        check(!c.acted && c.token == plain1 && e.windows == windows,
+              "last token cannot borrow lookahead room from a longer gate request");
         c = d.choose(row, plain1, 3, Mode::structural);
         check(!c.acted && c.token == plain1 && e.windows == windows + 1 && e.discards == windows + 1 && e.staged.empty(),
               "structural lookahead: one branch verified and discarded, plain pick");

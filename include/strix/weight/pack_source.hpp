@@ -3,16 +3,21 @@
 #include "strix/weight/admission.hpp"
 #include "strix/weight/formats/microscaled_matrix.hpp"
 
+#include <filesystem>
+#include <span>
+
 namespace strix::weight {
 
-// One file (safetensors or GGUF), a checkpoint directory, or its safetensors index JSON. Opening
-// indexes headers only; content identity is an explicit full checkpoint read.
+// One file (safetensors or GGUF), a split multi-part GGUF, a checkpoint directory, or its safetensors index JSON.
+// Opening indexes headers only; content identity is an explicit full checkpoint read.
 class PackCheckpoint {
 public:
     static Status open(const std::string& path, PackCheckpoint& out);
+    // Open an explicit ordered list of GGUF parts (or a single file/directory when parts.size() == 1).
+    static Status open_parts(std::span<const std::filesystem::path> parts, PackCheckpoint& out);
     [[nodiscard]] const std::vector<RawTensor>& tensors() const noexcept { return tensors_; }
     [[nodiscard]] const RawTensor* find(std::string_view name) const;
-    Status digest(Digest256& out) const;
+    Status digest(Digest256& out, unsigned threads = 1) const;
 
 private:
     std::shared_ptr<const Source> manifest_;
@@ -23,10 +28,14 @@ private:
 struct PackMatrixSource {
     // q8_0: a GGUF Q8_0 matrix (ggml type 8, rows of K/32 blocks of 34 bytes: FP16 d, 32 int8), codes = the whole
     // payload, no separate scale plane; value = float(d) * q (exact in FP32), the engines' Q8_0 dequantisation.
-    enum class Encoding { bf16, mxfp4, fp8_block, nvfp4, mxfp8, exl3, q8_0, gguf_expert };
+    // fp8_block32: E4M3 codes [rows, columns] with one E8M0 scale per 32 x 32 block ("<module>.scale" of a
+    // "<module>.weight", F8_E8M0 [ceil(rows / 32), ceil(columns / 32)]); value = e4m3(code) * 2^(scale - 127).
+    // mxfp4 (I8 [rows, columns / 2], two E2M1 codes per byte, low nibble first, one E8M0 per 32 columns of a row)
+    // binds its scale plane as "<name>_scale_inv" or as that sibling "<module>.scale".
+    enum class Encoding { bf16, mxfp4, fp8_block, nvfp4, mxfp8, exl3, q8_0, gguf_expert, fp8_block32 };
     Encoding encoding{};
     std::size_t rows{}, columns{};
-    Slice codes, scales;
+    Slice codes{}, scales{};
     Slice amax{}, denominator{};
     microscaled::RowOrder row_order{};
     // Row window of a larger microscaled matrix: `rows` logical rows starting at `first_row`

@@ -50,7 +50,10 @@ struct Backend final : en::Backend {
         last = state.get();
         return state;
     }
-    ForwardResult forward_rows(std::span<const RowPlan> rows) override { return target.forward_rows(rows); }
+    ForwardResult forward_rows(std::span<const RowPlan> rows) override {
+        EAGLE_CHECK(rows.size() <= en::kDecodePassRows, "target verify pass exceeded the physical row budget");
+        return target.forward_rows(rows);
+    }
     const ModelConfig& config() const override { return c; }
     strix::serve::Json identity() const override { return strix::serve::Json::object(); }
 };
@@ -368,6 +371,64 @@ int main() {
                             int(candidate), env ? env : "unset", (unsigned long long)proposals, (unsigned long long)cycles);
             }
         set_env("STRIX_G4_DRAFT_MULTI", nullptr);
+        // A forced window at any slot must leave mixed-batch probe room. Check
+        // while all lanes are still live, before a singleton can hide a veto.
+        struct Mix { unsigned width, forced_mask, off_mask; };
+        const Mix mixes[]{{4,1,8}, {4,2,8}, {4,4,8}, {4,3,0}, {4,2,0}, {5,1,0}, {8,0x11,0}};
+        for (const bool shared : {false,true}) for (const auto [width, forced_mask, off_mask] : mixes) {
+            set_env("STRIX_G4_LANE_SPEC",shared ? "1" : "0");
+            Backend target;
+            RoundOffers offers;
+            en::Coordinator cohort(target,[&]() -> std::unique_ptr<en::DraftSession> {
+                return std::make_unique<MultiCandidate>(
+                    std::make_unique<eg::Session>(std::make_unique<Oracle>(target.target,target.last->s,small_config())),
+                    true,&offers);
+            });
+            std::vector<std::vector<std::uint32_t>> reference;
+            for (unsigned lane = 0; lane < width; ++lane) {
+                en::Request req;
+                req.prompt = {prompts[lane % prompts.size()].front()};
+                req.stop_ids.clear();
+                req.max_tokens = 128;
+                req.dflash = en::DraftMode::off;
+                en::Coordinator solo(off_backend,{});
+                const auto slot = solo.submit(req);
+                solo.run();
+                reference.push_back(solo.result(slot).ids);
+                if (!(off_mask & (1U << lane)))
+                    req.dflash = (forced_mask & (1U << lane)) ? en::DraftMode::on : en::DraftMode::automatic;
+                EAGLE_CHECK(cohort.submit(req) == lane,"mixed batch admission");
+            }
+            for (unsigned step = 0; step < 16; ++step) {
+                const auto before = target.target.rows;
+                EAGLE_CHECK(cohort.step() && target.target.rows-before <= (width > 4U ? 16U : 8U),
+                            "mixed batch exceeded row budget");
+            }
+            for (unsigned lane = 0; lane < width; ++lane) {
+                const auto& result = cohort.result(lane);
+                EAGLE_CHECK(result.status == en::Status::running && result.peak_streams == width,"mixed lane %u",lane);
+                if (forced_mask & (1U << lane))
+                    EAGLE_CHECK(result.acceptance.attempted > 0 && result.multistream_auto_proposals == 0,
+                                "forced lane %u lost its window or entered the automatic round",lane);
+                else if (off_mask & (1U << lane)) EAGLE_CHECK(result.acceptance.attempted == 0,"off lane drafted");
+                else EAGLE_CHECK(result.multistream_auto_proposals > 0,"auto lane %u blocked by mask %u",lane,forced_mask);
+            }
+            EAGLE_CHECK(!shared || (offers.peak >= 2 && !offers.active),"automatic offers dispatched together");
+            EAGLE_CHECK(cohort.receipt(0).dump().find("forced_rows") != std::string::npos,"separate mixed evidence");
+            if (forced_mask == 2U && !off_mask) {
+                // Cancel the automatic lane just before the forced one on
+                // the second poll, after planning and before any proposals.
+                unsigned polls = 0;
+                const auto kept = cohort.result(0).ids.size();
+                const en::Coordinator::LaneAdvance live[]{{0,[&] { return ++polls == 2; }}, {1,{}}, {2,{}}, {3,{}}};
+                EAGLE_CHECK(cohort.advance(live) && polls == 2 && !offers.active &&
+                            cohort.result(0).status == en::Status::cancelled, "late cancellation left a pending offer");
+                reference[0].resize(kept);
+            }
+            cohort.run();
+            for (std::size_t lane = 0; lane < width; ++lane)
+                EAGLE_CHECK(cohort.result(lane).ids == reference[lane],"mixed lane %zu != solo OFF",lane);
+        }
         set_env("STRIX_G4_LANE_SPEC", "1");
         for (const std::size_t width : {1U, 2U, 4U, 8U, 16U, 32U}) {
             Backend target;

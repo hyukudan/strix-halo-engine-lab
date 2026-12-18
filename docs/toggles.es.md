@@ -30,7 +30,8 @@ la declaración que las gobierna y regenera ambos archivos. Las filas de perfil
 gobiernan la cualificación, la admisión y los valores por tier. La CLI y el servidor
 publican los valores resueltos mediante `strix::levers`. Usa `levers::raw()` o los
 accesores de `envcfg` y consulta `--print-effective-config` para ver los valores
-que aplicó la ruta.
+que aplicó la ruta. El censo omite `STRIX_MTP_RESIDENT_WINDOW` porque el código pasa
+su nombre mediante una constante. Consulta el [control de verificación residente](engine/speculative/decode-defaults.md#resident-verify-windows-on-by-default).
 
 <a id="perfiles-exacto-frente-a-fast"></a>
 
@@ -40,7 +41,11 @@ que aplicó la ruta.
 motor. FAST habilita las variantes cualificadas en sus regímenes medidos. TURBO se solicita
 de forma explícita, hereda las filas FAST admisibles y aplica las adicionales donde hay una
 ganancia medida frente a FAST. El perfil que el modelo elige si se omite la opción se
-declara por separado. Consulta la [tabla de perfiles por modelo](toggles.md#profiles-and-automatic-admission).
+declara en TOML. Qwen4 declara EXACT, y el lanzamiento HIP con un modelo delega la omisión al
+resolvedor nativo, que elige FAST. Inkling 2 Mini, ERNIE, Hy4 y Nemotron declaran FAST. Los binarios
+nativos de Gemma4 para Nemotron eligen EXACT si se omite la opción. En los binarios que admiten el
+valor explícito `default`, este es un alias de EXACT. Consulta la
+[tabla de perfiles por modelo](toggles.md#profiles-and-automatic-admission).
 
 `--print-effective-config` muestra la decisión con los datos disponibles antes de cargar el
 motor. Un prompt, una capacidad o un número de peticiones aún desconocidos pueden dejar
@@ -178,7 +183,7 @@ llegar el núcleo en mosaico compartido (`src/core`), con los mismos bits.
 | `STRIX_MMX_MODEL_FORMAT=fast_i4` | minimax | `exl3` | Prefill borrador con pérdida: cada capa MoE se convierte a INT4 durante el prefill en dos buffers reutilizables (+3,6 GiB); el decode sigue en EXL3. Ver [prefill agrupado de MiniMax](minimax-grouped-prefill.md#draft-fast_i4). |
 | `STRIX_MM_IU4_LAYERS` | minimax | sin fijar | Capas MoE absolutas para prefill IU4 temporal, por ejemplo `38-59`. Esta selección prevalece sobre `STRIX_MMX_FAST_I4_EXL3_LAYERS`. `none` desactiva IU4. Un `STRIX_MMX_MODEL_FORMAT=exl3` explícito tiene prioridad. |
 | `STRIX_DS41_PREFILL_LEASE=1`, `STRIX_DS41_ENGRAM_DEVICE_READY=1`, `STRIX_DS41_SEED_EARLY=1` | deepseek | off | Opciones de estructura del prefill (intercambio con lease, Engram listo por capa, semilla temprana del draft). Mismos bits; sin ganancia medida todavía. |
-| `STRIX_DS41_PREFILL_LEASE_PERSIST=1` | deepseek | off | Con `STRIX_DS41_PREFILL_LEASE=1`: el Channel del lease queda residente entre ejecuciones de prefill (drenado e inactivo mientras el comunicador posee el transporte) en lugar de un Channel por ejecución; una ejecución que termina sin drenar lo descarta. Cada ejecución con lease intercambia antes un mensaje de control con el que los rangos emparejan sus Channels (generación, persistencia): el Channel residente solo se reutiliza si ambos ofrecen la misma generación sobre el mismo transporte, stream y rango; si no, ambos crean uno nuevo (un fallo o una liberación en un solo rango nunca deja al otro esperando sobre un Channel obsoleto); `DevicePrefill::release_lease()` lo libera. Mismos intercambios de datos y bits; reglas de propiedad en `strix/deepseek41_prefill_lease.hpp` (`strix-deepseek41-prefill-lease-tests`). Sin cualificar en dispositivo. |
+| `STRIX_DS41_PREFILL_LEASE_PERSIST=1` | deepseek | off | Cada prefill distribuido intercambia primero una oferta con versión por el comunicador. Ambos rangos deben activar `STRIX_DS41_PREFILL_LEASE=1` y poder usar un Channel. Si uno lo rechaza, ambos siguen con el comunicador. Los Channels persistentes quedan inactivos tras el drenaje. Se reutilizan si coinciden las generaciones y se mantienen los vínculos. Un cierre sin drenaje o `DevicePrefill::release_lease()` descarta el Channel. Véanse `strix/dist/transport_lease.hpp` y `strix-deepseek41-prefill-lease-tests`. Pendiente de cualificación en dispositivo. |
 
 ### Solo depuración
 
@@ -346,6 +351,7 @@ Sigue el enlace para ver la ganancia, las precondiciones y el interruptor de apa
 | `STRIX_QPF2K_INDEX_BATCH` | qwen | ON | [exact-indexer-projection-batching](optimizations.md#exact-indexer-projection-batching) |
 | `STRIX_QPF2K_MOE_DA16` | qwen | 1 | [qwen-moe](optimizations.md#qwen-moe) |
 | `STRIX_QPF2K_MOE_DIRECT_B` | qwen | OFF; explicit candidate only | [qwen-moe-compressed-planes](optimizations.md#qwen-moe-compressed-planes) |
+| `STRIX_QPF2K_MOE_H_FP16` | qwen | OFF; candidato FAST (h SwiGLU en FP16 con exponente por tile) | [moe-swiglu-h](engine/prefill/moe-swiglu-h.md) |
 | `STRIX_QPF2K_MOE_HDR` | qwen | 1 | [qwen-moe-header-reuse](optimizations.md#qwen-moe-header-reuse) |
 | `STRIX_QPF2K_MOE_MC` | qwen | 1 (mode 1; mode 2 needs an explicit v... | [qwen-moe-merge-commit](optimizations.md#qwen-moe-merge-commit) |
 | `STRIX_QPF2K_MOE_ROUTE` | qwen | 14 | [qwen-moe](optimizations.md#qwen-moe) |
@@ -430,11 +436,12 @@ Sigue el enlace para ver la ganancia, las precondiciones y el interruptor de apa
 | `STRIX_MMX_LINEAR_V11` | minimax | 1 | [mm-linear-v11](optimizations.md#mm-linear-v11) |
 | `STRIX_MMX_PREFILL_PIPE_PAIR` | minimax | auto | [mm-pf-pipe-pair](optimizations.md#mm-pf-pipe-pair) |
 | `STRIX_MM_XFER` | minimax | XFER on, PFX loaded, interleave on | [mm-routes](optimizations.md#mm-routes) |
-| `STRIX_MTP_JOINT_PLAN` | qwen | calibrated-c3 when STRIX_MTP_BATCH_JO... | [joint-plan-rule](engine/scheduling/joint-serving-windows.md#joint-plan-rule) |
-| `STRIX_MTP_JOINT_RULE_FILE` | qwen | calibrated-c3 when STRIX_MTP_BATCH_JO... | [joint-plan-rule](engine/scheduling/joint-serving-windows.md#joint-plan-rule) |
+| `STRIX_MTP_JOINT_PLAN` | qwen | calibrated-c3 si STRIX_MTP_BATCH_JOINT=1 | [joint-plan-rule](engine/scheduling/joint-serving-windows.md#joint-plan-rule) |
+| `STRIX_MTP_JOINT_RULE_FILE` | qwen | calibrated-c3 si STRIX_MTP_BATCH_JOINT=1 | [joint-plan-rule](engine/scheduling/joint-serving-windows.md#joint-plan-rule) |
 | `STRIX_MTP_PRIME_BATCH` | qwen | 64 filas (limitado a 8..128; 8 restaura los lotes originales) | [qwen-mtp-prime-rows](optimizations.md#qwen-mtp-prime-rows) |
 | `STRIX_MTP_PRIME_PROJ_ROWS` | qwen | 4 filas de salida por wave (1: una fila por wave) | [qwen-mtp-prime-rows](optimizations.md#qwen-mtp-prime-rows) |
 | `STRIX_MTP_PRIME_ROWS` | qwen | ON (STRIX_MTP_PRIME_ROWS=0: desactivar) | [qwen-mtp-prime-rows](optimizations.md#qwen-mtp-prime-rows) |
+| `STRIX_MTP_PRIME_TAIL_STASH` | qwen | 1: una unidad de cola que termina mientras siguen en curso las filas del predictor de un bloque de pasada única (la única unidad del propietario de bloques en el prompt) aplaza las suyas detrás (mismas filas, tokens y orden; oculta la cadena de cebado T16K de pasada única bajo todas las colas). Una unidad del propietario de bloques nunca se aplaza. 2: también detrás del último bloque de un prompt de varios bloques (sin recibo en dispositivo). 0: espera en la primera cola | [qwen-prefill-pipe](optimizations.md#qwen-prefill-pipe) |
 | `STRIX_QSA_MTP_POOL` | qwen | 1 (eligible native MTP CLI, HTTP serv... | [qwen-qsa-mtp-pool](optimizations.md#qwen-qsa-mtp-pool) |
 
 ### Exacto frente a FAST (10)
@@ -522,8 +529,11 @@ Sigue el enlace para ver la ganancia, las precondiciones y el interruptor de apa
 | `STRIX_GLM_SERVE_G2` | glm | on (with MTP) | [glm-serve-g2](optimizations.md#glm-serve-g2) |
 | `STRIX_GLM_SERVE_PREFILL_UNITS` | glm | 1 | un prompt largo admitido bajo carga se corta en unidades de capa, no en chunks de tokens; `0` = chunks de tokens; [página de GLM](models/glm-5.3/README.es.md) |
 | `STRIX_GLM_STEP_FLAG` | glm | 1 (engine default) | [glm-step-flag](optimizations.md#glm-step-flag) |
+| `STRIX_GLM_PF_MTP_TRIM` | glm | 1 (engine default) | [glm-pf-mtp-trim](optimizations.md#glm-pf-mtp-trim) |
+| `STRIX_GLM_PF_WIRE_BF16` | glm | activo en FAST y TURBO en el par de dos ranks | [glm-pf-wire-bf16](optimizations.md#glm-pf-wire-bf16) |
 | `STRIX_GLM_TIERB` | glm | fused | [glm-attn-tierb-fused](optimizations.md#glm-attn-tierb-fused) |
 | `STRIX_IU4_ONE_SWEEP` | qwen (27B HIP) | 1 | [qwen27-hip-decode-step](optimizations.md#qwen27-hip-decode-step) |
+| `STRIX_LOOP_LORA_GROUP` | qwen (27B HIP) | 1 | [qwen27-hip-loop-lora-group](optimizations.md#qwen27-hip-loop-lora-group) |
 | `STRIX_LM_HEAD_COHORT_LEAN` | qwen | 1 | [qwen-lm-head-cohort-lean](optimizations.md#qwen-lm-head-cohort-lean) |
 | `STRIX_LM_HEAD_ROWS_LEAN` | qwen | 2 | [qwen-lm-head-rows-lean](optimizations.md#qwen-lm-head-rows-lean) |
 | `STRIX_MINIMAX_GU4_SCALAR` | minimax | ON (build time) | [mm-gu4](optimizations.md#mm-gu4) |
@@ -577,7 +587,7 @@ Sigue el enlace para ver la ganancia, las precondiciones y el interruptor de apa
 | `STRIX_QSA_WINDOW_ATTN_V2` | qwen | 1 | [qwen-qsa-window-grouped-score](optimizations.md#qwen-qsa-window-grouped-score) |
 | `STRIX_QWEN_ALLON` | qwen | OFF (opt-in: STRIX_QWEN_ALLON=1 / exa... | [qwen-all-on-composition-profile](optimizations.md#qwen-all-on-composition-profile) |
 | `STRIX_QWEN_LEVER_EXT` | qwen | ON (sin definir = all; STRIX_QWEN_LEVER_EXT=0 restaura los kernels anteriores) | [qwen-lever-ext](optimizations.md#qwen-lever-ext) |
-| `STRIX_QWEN_TAIL_LARGE` | qwen | tail-large | [qwen-rtx-tail-large](optimizations.md#qwen-rtx-tail-large) |
+| `STRIX_QWEN_TAIL_LARGE` | Solo pruebas CUDA de Qwen | `tests/cuda/qwen_prefill_e2e.cu` | [qwen-rtx-tail-large](optimizations.md#qwen-rtx-tail-large) |
 | `STRIX_RELEASE_EVENTS` | qwen | ON | [operations/startup-preflight.md](operations/startup-preflight.md) |
 | `STRIX_ROUTER_STAGE_ACT` | qwen | ON | [qwen-router](optimizations.md#qwen-router) |
 | `STRIX_SERVE_HEALTH_RECORD` | qwen | ON | [operations/service-health.md](operations/service-health.md) |
@@ -593,3 +603,4 @@ Sigue el enlace para ver la ganancia, las precondiciones y el interruptor de apa
 | `STRIX_MOE_ROUTES_OUT` | qwen-rtx (tap de rutas MoE compartido) | off | Gate FAST: graba los ids y pesos de expertos de cada llamada al router en FILE; [tap de rutas](../include/strix/moe/route_file.hpp) |
 | `STRIX_MOE_ROUTES_IN` | qwen-rtx (tap de rutas MoE compartido) | off | Gate FAST: reproduce los ids y pesos grabados llamada a llamada (capa, filas y top-k deben coincidir); [tap de rutas](../include/strix/moe/route_file.hpp) |
 | `STRIX_MOE_ROUTE_NULL` | qwen-rtx (tap de rutas MoE compartido) | off | Control nulo del gate FAST `CAPA[:SEMILLA]`: los pesos seleccionados de la capa se mueven un ulp FP32; [tap de rutas](../include/strix/moe/route_file.hpp) |
+| `STRIX_MOE_ROUTE_HIST` | tap de rutas MoE compartido | off | Calibración: por (capa, experto) filas enrutadas, suma y suma de cuadrados de los pesos seleccionados, escritas en FILE como JSON `strix-route-hist/v1` al cerrar el segmento; nunca cambia una ruta; [tap de rutas](../include/strix/moe/route_file.hpp) |

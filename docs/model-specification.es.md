@@ -8,6 +8,8 @@ declaración ejecutable en `models/spec/` usa `strix-model/v2` y las rutas que l
 enlazan la referencian mediante `[exec].spec`. Una descripción `strix-model/v1`
 también puede aportar presets y datos de familia a un enlace compilado. Añadir una
 fila al registro hace que se pueda seleccionar la descripción.
+El [enlace de modelos](thin-model-binding.md) explica cómo conectar una implementación
+existente a esa descripción mediante el catálogo de compilación y el adaptador de servicio.
 
 Asigna cada etapa a una operación compartida. Amplía la forma existente con un
 trait o una política si el modelo necesita otro operando o epílogo. La familia

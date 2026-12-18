@@ -42,6 +42,7 @@ serve::Json inspect_http_options(const decode_cli::Options& options) {
     out.set("session_resume_requested", serve::Json(options.session_management_requested));
     out.set("capabilities_endpoint", serve::Json(options.http_capabilities));
     out.set("max_tokens_default", serve::Json(static_cast<std::uint64_t>(options.http_default_max_tokens)));
+    options.product_profile.moe_expansion.report(out);
     out.set("model_and_device_admission", serve::Json("pending startup"));
     return out;
 }
@@ -85,7 +86,8 @@ void install_session_service(serve::ServiceFactories& factories, NativeHttp laun
     serve::ServiceFactory factory;
     factory.sampling_default = SampledAcceptance::coupled;
     factory.validate = [](const serve::ServiceSelection& selection) {
-        qwen_description::assert_matches(qwen_description::described_contract(selection.description), selection.description);
+        const auto contract = qwen_description::described_contract(selection.description);
+        qwen_description::assert_matches(contract, selection.description);
         auto result = std::make_shared<Prepared>();
         result->arguments = {"strix-serve"};
         result->arguments.insert(result->arguments.end(), selection.arguments.begin(), selection.arguments.end());
@@ -104,7 +106,8 @@ void install_session_service(serve::ServiceFactories& factories, NativeHttp laun
         } else {
             if (argc < 3 || std::string_view(argv[1]).empty() || std::string_view(argv[1]).starts_with("--"))
                 throw std::invalid_argument("Qwen serving requires MODEL.gguf as its first family argument");
-            const auto options = decode_cli::parse_options(argc, argv.data(), true, {}, decode_cli::DecodeAssets::defer);
+            auto options = decode_cli::parse_options(argc, argv.data(), true, {}, decode_cli::DecodeAssets::defer);
+            decode_cli::bind_moe_expansion(options, contract);
             result->inspection = inspect_http_options(options);
             result->inspect_native = options.print_effective_config || options.deploy_check ||
                 options.print_model_graph || options.print_plan || options.print_cache_family;

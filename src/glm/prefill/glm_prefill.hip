@@ -8,6 +8,7 @@
 #include "glm/common/glm_hc.hpp"
 #include "glm/prefill/glm_prefill.hpp"
 #include "attn_core/select.hpp"
+#include "attn_core/select_merge.hpp"
 #include "strix/attn/group_pool.hpp"
 #include "glm/prefill/glm_pf_variants.hpp"
 #include "glm/prefill/glm_pf_workspace.hpp"
@@ -866,7 +867,9 @@ __global__ __launch_bounds__(256) void idx_key_bound_kernel(const float* pooled,
 //   delta = kInvSqrt128 * sum_h |w_h| * f16_dot_error(|q_h|_2, max_p |k_p|_2)
 // and every candidate in [t_lo - 2 delta, t_hi + 2 delta] is rewritten with the dot and head chains of v3 (same keys
 // as idx_score_rows_v3_kernel): a superset of the band of index_score_band.hpp, so the selection that follows is the
-// exact one, in every window (a retained candidate keeps a value within delta of its exact score).
+// exact one, in every window. A retained candidate above the band keeps the WMMA value of the window that scored it,
+// so max_p runs over the pools of every window so far (bound[0] is not reset between the windows of one call, see
+// streaming_bound_resets): one delta then covers the retained and the new candidates.
 // ids == nullptr: the pools of the earlier windows are not addressable any more (pool windows staged per call). Then
 // a row that sees a later window rescores every window pool at or above t_lo - 2 delta, so the keys it retains are
 // exact values, and retained candidates are left alone.
@@ -1138,6 +1141,13 @@ __global__ __launch_bounds__(kSel2Threads) void idx_select_rows_v2_kernel(const 
         keys, P, t, kIdxPools, l, tokens, n_all + row,
         strix::attn_core::select::QuadStorage{hist, ws, sh_digit, sh_rem});
 }
+
+// Merge v2 (STRIX_GLM_PF_MERGE=2, opt-in): the shared windowed merge (attn_core/select_merge.hpp) on the GLM indexer
+// shape: the list of idx_merge_window_kernel with the select v2 schedule.
+struct GlmMergeShape {
+    static constexpr unsigned kPool = kKpool, kRetained = kIdxPools, kWindow = kIndexerPoolWindow, kTokenStride = kMaxTokens;
+    static constexpr unsigned kThreads = kSel2Threads, kWaves = kSel2Waves;
+};
 
 // ---------------------------------------------------------------- MLA (R13), split in four row-parallel stages
 // (a) q-tilde = mla_absorb_kernel per row.
@@ -2629,6 +2639,12 @@ unsigned idx_version() {  // default v3 (bitwise == v2, -35..-44 % at t0 4096..2
     }();
     return v;
 }
+unsigned merge_version() {  // default v1; STRIX_GLM_PF_MERGE=2: wave-scan cross-window merge (same lists; opt-in pending device A/B)
+    static const unsigned v = [] {
+        return pf_variant_from_env(*pf_variant_find("STRIX_GLM_PF_MERGE"));
+    }();
+    return v;
+}
 unsigned select_version() {  // default v2 (same lists as v1, -60..-85 % at t0 4096..28672); STRIX_GLM_PF_SELECT=1: v1
     static const unsigned v = [] {
         return pf_variant_from_env(*pf_variant_find("STRIX_GLM_PF_SELECT"));
@@ -2678,13 +2694,17 @@ unsigned kda_scan_version() {
 }
 }  // namespace
 void set_kda_scan_version(unsigned v) { g_kda_scan_v = v; }
+unsigned kda_scan_active_version() { return g_kda_scan_v ? g_kda_scan_v : kda_scan_version(); }
 
 void kda_prefill(const KdaDev& k, const float* qkv, const float* f, const float* gate, const float* b, float* S,
                  float* conv_state, float* scratch, float* beta, float* o, float* y, unsigned* flag, unsigned C,
                  hipStream_t s) {
     if (C == 0) return;
     const unsigned channels = 3 * k.heads * kKdaDim;
-    const unsigned sv = g_kda_scan_v ? g_kda_scan_v : kda_scan_version();
+    const unsigned sv = kda_scan_active_version();
+    // A path sized for the fused scan owns no prep scratch: refuse the unfused versions before any launch.
+    if (sv != 6 && (scratch == nullptr || beta == nullptr))
+        throw std::logic_error("glm pf kda: scan v" + std::to_string(sv) + " needs the prep scratch and beta, none was passed");
     kda_mark(0, s);
     if (sv == 6) {  // prep fused into the scan (scratch / beta unused); the conv state is committed after the scan read it
         kda_mark(1, s);
@@ -2782,7 +2802,12 @@ void idx_score_wmma(unsigned mode, const float* pooled, unsigned t0, unsigned C,
     ok(hipGetLastError(), "glm pf idx wmma");
     if (rescore) {
         std::uint32_t* b = idx_bound_scratch(s);
-        ok(hipMemsetAsync(b, 0, 4 * sizeof(std::uint32_t), s), "glm idx bound clear");
+        // Retained candidates with addressable pools (ids) are rescored only in the band, so the ones above it keep
+        // WMMA values of earlier windows: the bound word then carries the running maximum of every window of this
+        // call (window 0 has old == 0 and resets it). Without ids every retained key is exact and the window's own
+        // bound suffices. The statistics words are per launch.
+        if (aidx::streaming_bound_resets(old, ids == nullptr)) ok(hipMemsetAsync(b, 0, 4 * sizeof(std::uint32_t), s), "glm idx bound clear");
+        else ok(hipMemsetAsync(b + 2, 0, 2 * sizeof(std::uint32_t), s), "glm idx stats clear");
         STRIX_HIP_LAUNCH(Rdna3Layout, idx_key_bound_kernel<<<(pools + 255) / 256, 256, 0, s>>>(pooled + static_cast<std::size_t>(pool_begin - pool_base) * kIdxDim, pools, b));
         STRIX_HIP_LAUNCH(Rdna3Layout, idx_refine_rows_kernel<<<C, kIrThreads, 0, s>>>(pooled, t0, qI, wh, keys, cap, old, ids, pool_begin, pool_end, pool_base, b,
                                                         audit_on ? b + 2 : nullptr));
@@ -2827,12 +2852,14 @@ void idx_score_wmma(unsigned mode, const float* pooled, unsigned t0, unsigned C,
 
 void indexer_select_rows_bounded(const DsaSlot& slot, unsigned t0, const float* qI, float* wh, std::uint32_t* keys,
                                  std::uint32_t* tokens, std::uint32_t* n, unsigned C, hipStream_t s, unsigned score_v,
-                                 const std::function<const float*(unsigned, unsigned)>& pool_window) {
+                                 const std::function<const float*(unsigned, unsigned)>& pool_window, unsigned merge_v) {
     static_assert(kIdxPools == kIndexerRetainedPools);
     if (C == 0) return;
     const unsigned Pmax = (t0 + C) / kKpool;
     if (score_v == 0) score_v = idx_version();
     if (score_v < 1 || score_v > 3) throw std::invalid_argument("glm pf bounded scores: unsupported version");
+    if (merge_v == 0) merge_v = merge_version();
+    if (merge_v != 1 && merge_v != 2) throw std::invalid_argument("glm pf bounded merge: unsupported version");
     if (Pmax <= kIndexerPoolWindow) {
         // Keep the existing single-window kernels and selector controls; the
         // fixed arena is already large enough for every score of these rows.
@@ -2869,7 +2896,10 @@ void indexer_select_rows_bounded(const DsaSlot& slot, unsigned t0, const float* 
                     pooled, t0, C, qI, wh, out, kIndexerKeyStride, begin, base));
             ok(hipGetLastError(), "glm pf bounded scores");
         }
-        STRIX_HIP_LAUNCH(Rdna3Layout, idx_merge_window_kernel<<<C, 1024, 0, s>>>(keys, kIndexerKeyStride, t0, begin, w + 1 == windows, tokens, n));
+        if (merge_v == 2)
+            STRIX_HIP_LAUNCH(Rdna3Layout, strix::attn_core::select::merge_window_kernel<GlmMergeShape><<<C, kSel2Threads, 0, s>>>(keys, kIndexerKeyStride, t0, begin, w + 1 == windows, tokens, n));
+        else
+            STRIX_HIP_LAUNCH(Rdna3Layout, idx_merge_window_kernel<<<C, 1024, 0, s>>>(keys, kIndexerKeyStride, t0, begin, w + 1 == windows, tokens, n));
         ok(hipGetLastError(), "glm pf bounded merge");
     }
     idx_mark(1, s);
@@ -3244,6 +3274,7 @@ void hc_pre_rows_normed(const float* X, const float* fn, const float* base, cons
 // Same inputs (q-tilde from the absorb GEMM, the row's DSA list, the bf16 latent cache) and the same o-bar output
 // layout [C][32][512] FP32 for the out GEMM; e is not used. Not bitwise: a FAST identity.
 struct GlmMlaFlashPolicy {
+    static constexpr bool kAllowSameKV = true;
     struct Args {
         const std::uint16_t* latent;
         const std::uint32_t* tokens;

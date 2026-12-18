@@ -19,12 +19,22 @@ byte reservation, beyond its normal draft window. The owner rounds the complete
 reservation to the backing page geometry. The default adds zero rows. The
 existing queue and replay rules govern requests waiting for capacity.
 
+Prompt order inside the cohort is short-class first (`STRIX_SERVE_PROMPT_ORDER`) with an
+eight-overtake starvation bound. The bound counts overtaking requests
+(`STRIX_SERVE_OVERTAKE_UNIT=request`, default): a prompt served in several slices passes a
+waiting prompt once, not once per slice, the same unit the admission queue uses. A waiting
+prompt is aged at the first slice of the eighth request that passes it. `=step` restores the
+earlier charge per step, which aged a waiting long prompt after eight slices: three
+512-row prompts in 128-row slices then left the third one behind a 32K-row prefill. The
+choice changes the order of prompt work only, not any lane's token IDs
+(`tests/step_planner_tests.cpp`, `tests/cohort_decode_tests.cpp` `test_hetero_odd_cohorts`).
+
 | Route | Default and runtime controls | Integration status |
 | --- | --- | --- |
 | MiniMax M3.1 Flash HIP pair | Shared cohort when the server has two or more slots and both ranks admit it; a one-slot server keeps the lead route, whose lone lane runs the DSpark block and prompt lookup under the shared arm selector. `STRIX_MM_SERVE_COHORT=1` / `=0` on both ranks forces either route. | READY adds grouped prompt prefill (default on, `STRIX_SERVE_PREFILL_GROUP=0` off), named turns and the shared session disk format. The latest save/load and named-turn receipts match cold token IDs and restore zero rows. The recorded lead route remains available for session reuse. |
 | GLM-5.3 Flash HIP pair | Shared text cohort when G2 MTP admits lane speculation. `STRIX_GLM_SERVE_LANE_SPEC=0` selects the legacy policy, and `--cohort` or `STRIX_GLM_SERVE_COHORT=1` explicitly requests the text cohort. | Greedy verification and drafting use the shared pair contract. The recorded paired 1/2/4/8-client run matches lead token IDs at every width. |
 | DeepSeek V4.1 Flash HIP pair | Native route by default. Use `--serve-route cohort` on both ranks for the shared route. | READY adds shared burst-prefix checkpoints to the cohort binding. A host fixture verifies token IDs and block-aligned reuse. Set `STRIX_SERVE_BURST_PREFIX_ROWS=0` to disable burst reuse. End-to-end two-rank checks are pending. |
-| Qwen3.8-27B HIP | Packed slots with paged KV. Use `--linear-kv` to select linear slots, `--separate-prefill` to schedule prompt forwards separately or `--no-draft` to disable context proposals. | READY adds per-lane MTP when the pack carries the layer and a lone wide prompt pass with linear KV. `--no-mtp` disables MTP on this binding. The same-build capacity and throughput checks for linear slots are pending. |
+| Qwen3.8-27B HIP | Packed slots with paged KV. Use `--linear-kv` to select linear slots, `--separate-prefill` to schedule prompt forwards separately or `--no-draft` to disable context proposals. | READY adds per-lane MTP when the pack carries the layer and a lone wide prompt pass: the session prefill window with linear KV, the grouped prompt pass of one member with paged KV (64 rows where the engine admits EXACT wide windows; `STRIX_QWEN35_PAGED_PREFILL_WIDE=0` or `--prefill-rows 16` in the cohort CLI keeps the packed width). The paged wide window is covered by a host schedule test; its device identity and timing receipt against the 16-row window is pending. `--no-mtp` disables MTP on this binding. The same-build capacity and throughput checks for linear slots are pending. |
 | Qwen3.8-27B CUDA | Packed cohort with per-lane MTP when the assets and policy admit it. | READY moves slot bookkeeping and batched MTP proposals into the shared implementation. |
 | Qwen3.8-Flash-Next HIP | The existing batch runner remains the default. | READY exposes greedy HTTP cohort serving with `--serve-route cohort`. Use `--serve-route private` to select the default explicitly. The latest 1/2/4/8-client trial matched the incumbent and solo token IDs. At 2–8 clients the default had higher aggregate throughput. |
 | ERNIE 5.5 Flash Preview HIP pair | One resident lane. | Multi-lane serving is pending. |
@@ -146,7 +156,13 @@ selects one owner and the server then runs one request at a time.
 | 1–4 | The batched drafter offers 3–7 proposals where the owners and request budget fit. |
 | 5–8 | Compare proposal depths starting at one, within the admitted owner and request budget. A C8 round uses 16 physical rows with one proposal per lane and 32 with two or three. |
 | 9–24 | Compare zero, one and two proposals by observed cost per committed token. The physical owner budget is 48 rows. |
-| 25–64 | Offer one proposal per lane when rolling first-proposal acceptance reaches 0.45. Below that, run one target row per lane and periodically probe to detect recovery. At C64 a complete speculative round submits 128 physical rows. The target-only fallback runs 64 physical rows through the native one-row steps. |
+| 25–64 | Auto offers one proposal per lane at first-proposal acceptance of 0.45 or higher. Forced FAST or TURBO qualification (`STRIX_SERVE_COHORT_REGIMES=on`) also prices depths two and three by time per committed token at widths 25–32 when the lane windows and spare rows admit them. Four physical rows per lane exhaust the 128-row budget at width 32. Below that, run one target row per lane and periodically probe to detect recovery. At C64 a complete speculative round submits 128 physical rows. The target-only fallback runs 64 physical rows through the native one-row steps. |
+
+The HIP MTP cohort reports admission on startup when `STRIX_SPEC_LAGGED_COMMIT=1`.
+FAST and TURBO require the same device-resident continuation as EXACT. The current
+HIP MTP backend reports `resident-continuation-unavailable` for ordinary speculative
+rounds and reads replies synchronously. Packed slot rollback alone cannot supply
+the next round's device inputs. The switch defaults to off.
 
 One wide verifier pass is not one weight sweep: each family streams its weights once per
 launch of its own tile. At 128 physical rows:
@@ -307,6 +323,30 @@ admits multiple lanes. A cap of one uses single-lane speculation and cohort
 rounds at higher concurrency. Host coverage checks solo token identity. Native throughput
 for the new selector remains pending. The target still verifies and commits each
 lane independently.
+
+### Policy and sampled lanes in a shared round
+
+A lane with a selection policy (a JSON constraint, a penalty, a logit bias, logprobs or a thinking
+budget) decides every row on the host, so it takes no resident draft. In a wide round it holds one
+row as an anchor, as a sampled lane does, and the other lanes keep their drafted wide target. A
+policy that reads logits needs the wide score storage. A policy the backend runs inside its own
+forwards, a shaped fixed round and a round made only of such lanes keep the narrow plan. This is a
+schedule choice: the lane's rows are decided by the same policy on the same target rows.
+`STRIX_SERVE_WIDE_SELECTION_ANCHOR=0` restores the round that any selection lane makes narrow.
+EXACT builds no wide round, so the switch has no effect there.
+
+Sampled speculative windows on the resident decoder are admitted by
+`sampled_windows_admission` (`include/strix/serve/device_sampled_windows.hpp`). The startup line
+`strix-sampled-windows/v1` prints the mode and its reason.
+
+| Mode | When | Effect |
+|---|---|---|
+| `off` | EXACT; a backend whose one-row sampled turns use the host CDF (CUDA) with no switch set; `STRIX_SERVE_DEVICE_SAMPLED_WINDOWS=0`; `STRIX_SERVE_DEVICE_SAMPLING=0` | A sampled lane of a shared round holds one row and takes no draft. |
+| `coupled` | FAST or TURBO, no switch set, on a backend whose one-row sampled turns already use the device CDF (HIP) | Lanes with coupled acceptance draft, in the resident round where the backend admits it. Each row is decided as without a draft by the row kernels of the one-row turn, with the same uniforms, so a request keeps its sampled tokens. Rejection lanes keep one row. |
+| `all` | FAST or TURBO with `STRIX_SERVE_DEVICE_SAMPLED_WINDOWS=1` or `STRIX_SERVE_DEVICE_SAMPLING=1` | Rejection windows too. The realised stream of a seed differs from the one-row stream. On a host-CDF backend this also moves the CDF to the device ([boundaries](../../optimizations.md#device-sampling-boundaries)) and needs the FAST gate before it can be a default. |
+
+The `coupled` default is admitted from the shared arithmetic and host tests of the scheduler. Its
+device identity run (sampled ids with the window on and off) and its timing are still to be recorded.
 
 ## Qwen CLI cohort benchmark
 
@@ -505,6 +545,8 @@ tokens are compared with its own single-request run.
 | `STRIX_COHORT_QSA2_MERGED=0\|1` | QSA part 2 of every cohort segment in merged launches (any segment sizes; bitwise equal). Default: automatic, merged with three or more sessions (paired, per cycle: -0.7 ms at three, -2.2 at four, -4.0 at six, -8.0 at eight) and per session with two (merged costs 1.6 ms more there). `1` forces it, `0` turns it off. Off while a QSA pool check switch is set. A/B name `qsa2`. |
 | `STRIX_COHORT_QSA2_VERIFY=0` | Exact QSA cohort tiles (more than 8 rows, no dense A8) run block scores, selection, scores, softmax and value/gate once per stage for every session (merged verify form; each session keeps its own verify window's kernels and bytes) instead of once per session after the merged prelude. Default on; `0` restores the per-session stages. A/B name `qsa2v`. See [joint serving windows](joint-serving-windows.md). |
 | `STRIX_COHORT_GDN_REPLAY_PLAN=1` | Opt-in (EXACT schedule change, off until the same-build cohort ids check passes): the round snapshots each lane's accepted-prefix control on the host once, before the first layer; the fused GDN prepare and recurrence take it by value instead of reading the mapped word per layer. Same values, same launch spans. A/B name `gdnreplay`. |
+| `STRIX_COHORT_SMALL_UNION_TRIM=0` | Default on (EXACT schedule change; the same-build served ids check against the one-request run passed on the device), `0` restores the chunk primary's full-width expert launch: a verify pass of one chunk of at most 8 rows that holds padding rows (plain lanes on padded R2 owners, windows shorter than their owner) runs its routed experts through the round union over the active rows only, as a pass of two or more chunks already does; the chunk primary otherwise reads experts for every physical row (a target-only round of 2 / 4 lanes: 4 / 8 expert rows for 2 / 4 tokens). A chunk without padding keeps its primary. A/B name `smalltrim`. |
+| `STRIX_COHORT_TAIL_REPAIR=1` | Opt-in (EXACT schedule change, off until its own same-build served ids check passes): a budget-tail group whose prefix owners sum to 6 rows (a 3 or 4-row window beside a plain lane, or three plain lanes) grows one greedy lane's owner to the next size that fits so the group shares one 8-row primary; the planner otherwise bins it into lone chunks and every dense family launches once per lane. The added rows are padding outside the lane's active prefix. A/B name `tailrepair`. |
 | `STRIX_COHORT_GDN_ANYSEG=1` | Opt-in: GDN part 2 (prepare and recurrence) fused for segments of 1..8 rows, not only 2, 4 or 8; bitwise equal. A/B name `anyseg`. |
 | `STRIX_COHORT_AUTO=0` | Turns the automatic per-cycle policy off: one 8-row cohort per cycle unless the switches above are set. |
 | `STRIX_COHORT_WIDE_LOG=1` | Per cohort call (first 4, then every 256th): chunks, rows and steps run wide, per chunk and per request; at exit, calls and mean wall ms per row total, chunk count and wide or not. |
@@ -573,3 +615,79 @@ Each lane keeps its own rings and vocabulary. The `/stats` response includes
 `dspark.draft_calls`, `dspark.draft_batches` and `dspark.draft_seconds` for the
 leader. Set `STRIX_DS41_DSPARK_BATCH_REPLY=0` on both ranks to restore
 per-lane transfers.
+
+Before a grouped draft each lane's kept target rows and new vocabulary ids
+reach its drafter context. By default that waits on the host per lane: for the
+target stream, for the RoPE rows of the append, for the append itself, and for
+each vocabulary addition. `STRIX_DS41_DSPARK_GROUP_PREP=1` (rank-local, default
+off) prepares the lanes of one batch as a group: the drafter's stream depends
+on the target stream through one device event, the lanes' appends and id
+uploads are enqueued back to back with their host buffers leased, and one host
+wait settles the group before the draft. Each context receives the same rows
+and the same ids in the same order. A staged row is not rewritten and a leased
+buffer is not released while the group is open; a refused lane, a reset, the
+next stage or the next draft settles it first. The Markov candidate count read
+stays per lane, because it selects that lane's next kernels. The default stays
+off until a same-build device check records identical drafts and the gain.
+
+At wide cohorts (4–8 concurrent lanes), each extra verify row activates
+additional MoE experts, so drafting only improves throughput on slots whose
+acceptance exceeds the marginal verify and draft row cost. Setting
+`STRIX_DS41_COHORT_DYNAMIC_DRAFT_GATE=1` (default off) enables the shared
+per-slot dynamic draft gate (`include/strix/serve/slot_draft_gate.hpp`): each
+lane tracks an EWMA of its first-draft acceptance and, before `propose_round`,
+only the profitable subset of slots is admitted to draft (using live measured
+round costs or, before convergence / under `exact_schedule`, the model's MoE
+geometry prior), with bounded single-lane periodic re-probes to detect
+prose-to-code transitions. Gated lanes decode their anchor row only, so emitted
+token IDs remain bit-identical to plain decode (EXACT).
+
+With this gate enabled and at least five live lanes, verification has a
+12-row budget including anchors, even during warmup, trials and reprobes.
+Eight anchors leave at most four draft rows. A smaller backend limit wins.
+If anchors alone exceed twelve, all anchors progress without draft rows.
+Widths nine through twelve still count as `cohort_wide`.
+
+The same route decides a sampled row of a step with one logit gather, one
+stream wait, one sampler call and one token publish per row. With
+`STRIX_DS41_COHORT_SAMPLE_BATCH=1` on both ranks it uses the forward's batched
+call instead: the one-row sampled lanes of a round share one gather, one
+sampler call over request groups and one publish
+(`CohortBackend::sample_round`), and so do the rows of one sampled verify
+window (`CohortBackend::sample_window`). The ids, draws, positions and sampler
+counts are those of the row-by-row calls; a window's rows are decided
+uncounted and the decoder counts the coupled prefix it keeps. A replicated
+backend offers the window call only when its binding sets
+`ReplicaOptions::collective_window_samples`, so rank 1 makes the same call.
+The default is off (one call per row) until a same-build device check records
+identical tokens and the gain; the pair hello, the worker identity,
+`cohort_sample_batch` in `/v1/capabilities` and `--print-effective-config`
+carry the setting. The first token after a prompt keeps the one-row path.
+
+### Whole-prompt replay
+
+Set `STRIX_SERVE_PROMPT_LEAF=1` to opt in on a cohort backend that certifies
+complete prompt snapshots and raw final logits. The default is off. The state
+and immutable FP32 row share one retention lease. A full hit requires literal
+prompt IDs, a matching conversation and rendering identity, producer route,
+topology, vocabulary and generation, and successful state restore. Change the
+generation or clear the cache before replacing a producer. The current request
+selects its own first token. Prompt scoring, embeddings and private draft state
+require the ordinary path. Device identity and latency qualification are pending.
+
+### Retained graphs and visible-output deadlines
+
+* `STRIX_SERVE_RETAIN_GRAPHS=1` preserves eligible scalar programs across
+  plain prompts and resizes the HIP window cache at prewarm boundaries
+  without flushing hot entries. Installed replay promotes a complete binding.
+  Existing graph controls, physical slot invalidation and launch epochs apply.
+* `STRIX_SERVE_VISIBLE_PREFILL=1` requires unified rolling prefill with a
+  calibrated cost table. Streaming requests report the age of their last
+  successful text or tool delta. Before the first delta the clock runs from
+  the first generated ID. Other consumers use ID publication. The planner
+  reserves the larger of measured and calibrated decode time and packs short
+  prompts within one physical pass, the remaining token budget and deadline.
+  Explicit group limits and aging still apply. An indivisible piece may miss
+  the target after one deferral to ensure progress.
+
+Both settings default off pending device qualification.

@@ -7,6 +7,7 @@
 #include "strix/serve/step_budget.hpp"
 #include "strix/session/checkpoint_io.hpp"
 #include "strix/spec/lane/lane_speculation.hpp"
+#include "../apps/cohort_bench.hpp"
 
 #include <algorithm>
 #include <array>
@@ -16,6 +17,7 @@
 #include <filesystem>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <new>
 #include <span>
@@ -82,6 +84,8 @@ public:
     std::uint32_t rows_per_forward() const override { return pass_rows_; }
     std::uint32_t rows_per_round() const override { return lanes(); }
     std::uint32_t max_positions() const override { return reject_startup ? 4096U : 32U; }
+    sv::PhaseProgram program{};
+    sv::PhaseProgram phase_program() const override { return program; }
     std::uint32_t max_window(std::uint32_t) const override { return reject_startup ? pass_rows_ : 1U; }
     sv::PromptPieceRule prompt_piece_rule() const override { return {1U, 0U}; }
     sv::PrefillGroupCapacity prompt_group_capacity() const override {
@@ -545,6 +549,154 @@ void exercise_sampling() {
           "positive temperature rounded to zero and ran greedy");
     check(refused->stats().error_status == 400, "a sampling refusal did not carry HTTP 400");
 }
+// A request whose only selection policy is its logit transform (penalties, logit_bias) is executed by the session
+// through the shared selection when the backend reads final logits: greedy or sampled, with the terminal verdict.
+void exercise_logit_transforms() {
+    Backend backend;
+    backend.sampled = true;  // final logits {-4, 3, 2}: unpenalized, id 1 repeats forever
+    sv::GenerationQueue queue;
+    sv::CohortConfig config;
+    config.prompt_share = 0.0;
+    config.context_draft = false;
+    std::vector<bool> demand;
+    sv::CohortSessionHooks hooks;
+    hooks.prepare = [&](const sv::GenerationJob& job, sv::CohortRequest& request) {
+        check(!request.selection && request.prompt == job.prompt && request.stop == job.stop_tokens &&
+              request.max_tokens == job.max_tokens, "generation fields unavailable before wire setup");
+        demand.push_back(request.selection_reads_logits);
+        request.traits = {31U};
+    };
+    hooks.finalize_scores = [](sv::CohortOutput output, auto& traits) {
+        traits.push_back(static_cast<std::uint32_t>(output));
+    };
+    sv::CohortSession session(queue, backend, config, hooks);
+    session.set_fake_clock(1.0);
+    auto& runtime = session.runtime();
+    sv::ApiConfig api;
+    api.sampling_policy = "sampling-v1";
+    session.configure_api(api);
+    check(runtime.capabilities().logit_transforms && api.engine_sampled_transforms,
+          "a logits-reading cohort did not advertise the shared logit transforms");
+    check(!runtime.capabilities().thinking_budget && !api.engine_sampled_thinking_budget,
+          "a transform-only owner advertised thinking budgets without a binding");
+
+    const auto penalty = [](double presence, double frequency, double repetition) {
+        sv::LogitTransform transform;
+        transform.presence = presence;
+        transform.frequency = frequency;
+        transform.repetition = repetition;
+        return transform;
+    };
+    const auto transformed = [](std::vector<std::uint32_t> prompt, std::uint32_t count, sv::LogitTransform transform) {
+        auto request = job(std::move(prompt), count);
+        auto spec = std::make_shared<sv::ConstraintSpec>();
+        spec->transform = std::move(transform);
+        spec->prompt_ids = request.prompt;
+        request.constraint = std::move(spec);
+        return request;
+    };
+    const auto run = [&](const sv::GenerationJob& request) {
+        const auto before = backend.bound.size();
+        const auto ticket = queue.submit(request);
+        drain_owner(runtime, queue);
+        const auto expected = request.constraint ? sv::CohortOutput::scores :
+                              request.sampling.temperature > 0 ? sv::CohortOutput::sampled : sv::CohortOutput::greedy;
+        check(backend.bound.size() == before + 1U &&
+                  backend.bound.back() == std::vector<std::uint32_t>{31U, static_cast<std::uint32_t>(expected)},
+              "finalize the effective consumer after prepare and before binding");
+        return ticket;
+    };
+
+    // Neutral fields never reach the engine as a constraint (the API omits it); the plain greedy route is untouched.
+    const auto plain = job({0, 2}, 5);
+    check(drain(run(plain)) == solo(plain), "the unpenalized greedy route changed");
+
+    const auto presence = run(transformed({0, 2}, 5, penalty(1.5, 0.0, 1.0)));
+    check(demand == std::vector<bool>{false, true}, "shared score demand must precede owner preparation");
+    check(drain(presence) == std::vector<std::uint32_t>{1, 2, 1, 1, 1}, "presence 1.5 did not move greedy off the repeated id");
+    const auto verdict = presence->stats().constraint;
+    check(verdict && verdict->status == "incomplete" && verdict->reason == "max_output_tokens" &&
+          verdict->execution == "serial-host" && verdict->profile_rows == 5U && presence->stats().sampling == "greedy",
+          "a transform request omitted its terminal verdict");
+    check(drain(run(transformed({0, 2}, 6, penalty(0.0, 0.6, 1.0)))) == std::vector<std::uint32_t>{1, 1, 2, 1, 2, 1},
+          "frequency 0.6 did not spread the greedy picks");
+    // Repetition counts prompt ids: id 1 in the prompt loses the first pick.
+    check(drain(run(transformed({0, 1}, 4, penalty(0.0, 0.0, 2.0)))) == std::vector<std::uint32_t>{2, 1, 1, 1},
+          "repetition 2.0 ignored the prompt or the reply");
+    sv::LogitTransform biased;
+    biased.bias = {{2U, 1.5}};
+    check(drain(run(transformed({0, 2}, 3, biased))) == std::vector<std::uint32_t>{2, 2, 2}, "logit_bias was not applied");
+
+    // A stop id selected from the transformed row ends the request with a complete verdict.
+    auto stopping = transformed({0, 2}, 5, penalty(1.5, 0.0, 1.0));
+    stopping.stop_tokens = {2U};
+    const auto stopped = run(stopping);
+    const auto stopped_ids = drain(stopped);
+    check(!stopped_ids.empty() && stopped_ids.front() == 1U && stopped_ids.size() <= 2U &&
+          stopped->stats().constraint && stopped->stats().constraint->status == "complete",
+          "a stop id selected under penalties did not end the request");
+
+    // Beside an unpenalized request of the same cohort: each keeps its own tokens.
+    const auto beside = job({9, 7}, 6);
+    const auto greedy = queue.submit(beside);
+    const auto mixed = queue.submit(transformed({0, 2}, 6, penalty(0.0, 0.6, 1.0)));
+    drain_owner(runtime, queue);
+    check(drain(greedy) == solo(beside) && !greedy->stats().constraint &&
+          drain(mixed) == std::vector<std::uint32_t>{1, 1, 2, 1, 2, 1},
+          "a penalized request changed with cohort width or leaked into its neighbour");
+
+    // Sampled: a transform without effect draws the tokens of the plain sampled request (same seed, same absolute
+    // positions); a penalty moves the draws off the repeated id; the seed reproduces them.
+    auto sampled_plain = job({0, 2}, 24);
+    sampled_plain.sampling.temperature = 0.5;
+    sampled_plain.sampling.seed = 77;
+    sampled_plain.sampling.seeded = true;
+    const auto reference = drain(run(sampled_plain));
+    const auto sampled = [&](sv::LogitTransform transform) {
+        auto request = transformed({0, 2}, 24, std::move(transform));
+        request.sampling = sampled_plain.sampling;
+        return request;
+    };
+    sv::LogitTransform inert;
+    inert.bias = {{0U, 0.0}};
+    const auto inert_ticket = run(sampled(inert));
+    check(drain(inert_ticket) == reference && inert_ticket->stats().sampling == "sampling-v1",
+          "an inert transform changed the sampled tokens or lost the sampling policy");
+    const auto penalized = drain(run(sampled(penalty(0.0, 1.0, 1.0))));
+    check(std::ranges::count(penalized, 1U) < std::ranges::count(reference, 1U) && penalized != reference &&
+          penalized == drain(run(sampled(penalty(0.0, 1.0, 1.0)))),
+          "a sampled penalty did not move the draws off the repeated id reproducibly");
+
+    // A row the transform cannot serve fails that request alone.
+    sv::LogitTransform outside;
+    outside.bias = {{50U, 1.0}};
+    const auto refused = run(transformed({0, 2}, 3, outside));
+    bool done = false;
+    check(refused->wait(std::chrono::milliseconds(0), done, false).empty() && done && !refused->error().empty() &&
+          refused->stats().constraint && refused->stats().constraint->status == "failed",
+          "a transform outside the vocabulary did not fail its request");
+    check(drain(run(plain)) == solo(plain), "a failed transform request damaged the lane");
+
+    // A backend without final logits cannot apply a transform: the capability is off and the request is refused.
+    Backend blind;
+    sv::GenerationQueue blind_queue;
+    sv::CohortSessionHooks blind_hooks;
+    blind_hooks.shared_thinking_budget = true;
+    sv::CohortSession blind_session(blind_queue, blind, config, std::move(blind_hooks));
+    sv::ApiConfig blind_api;
+    blind_api.sampling_policy = "sampling-v1";
+    blind_session.configure_api(blind_api);
+    check(!blind_session.runtime().capabilities().logit_transforms && !blind_api.engine_sampled_transforms,
+          "a backend without final logits advertised logit transforms");
+    check(!blind_api.engine_thinking_budget && !blind_api.engine_sampled_thinking_budget,
+          "a backend without final logits advertised host thinking budgets");
+    const auto unserved = blind_queue.submit(transformed({0, 2}, 3, penalty(1.0, 0.0, 1.0)));
+    drain_owner(blind_session.runtime(), blind_queue);
+    done = false;
+    check(unserved->wait(std::chrono::milliseconds(0), done, false).empty() && done &&
+          unserved->error().find("selection policy") != std::string::npos,
+          "a transform request ran on a backend that cannot apply it");
+}
 void exercise_hooks() {
     Backend backend;
     sv::GenerationQueue queue;
@@ -932,6 +1084,31 @@ void exercise_graph_route_accounting() {
     check(window.captures == 1U && window.launches == 2U && window.replays == 1U &&
           counts.fusion[static_cast<std::size_t>(ex::FusionSite::read_norm)] == 7U && counts.windows_admitted == 1U,
           "graph fusion counted recording work or lost a replay");
+    {
+        const ex::GraphRouteScope route(ex::GraphRoute::cohort);
+        graph.launched();
+        check(window.launches == 2U, "shared replay charged to the recording route");
+        const ex::GraphCaptureWatch watch;
+        const ex::BorrowedRouteCounters borrowed;
+        bool restored = false;
+        std::thread worker([&] {
+            borrowed.run([] {
+                ex::GraphRouteCounter segment;
+                {
+                    const ex::GraphRecording recording;
+                    segment.installed(recording);
+                }
+                segment.launched();
+                segment.launched();
+            });
+            restored = ex::current_graph_route() == ex::GraphRoute::untracked;
+        });
+        worker.join();
+        const auto receipt = sv::route_counters_json(counts, 1U);
+        const auto* cohort = receipt.find("graphs")->find("cohort");
+        check(restored && watch.captured() && cohort->find("captures")->as_double() == 1.0 &&
+              cohort->find("replays")->as_double() == 2.0, "worker graph attribution and scope restoration");
+    }
     ex::GraphRouteCounter joined;
     {
         const ex::GraphRouteScope route(ex::GraphRoute::speculative_full_step);
@@ -940,7 +1117,7 @@ void exercise_graph_route_accounting() {
         joined.installed(recording);
     }
     joined.launched();
-    check(window.launches == 2U && counts.fusion[static_cast<std::size_t>(ex::FusionSite::read_norm)] == 9U,
+    check(window.launches == 2U && counts.fusion[static_cast<std::size_t>(ex::FusionSite::read_norm)] == 11U,
           "a graph included in a capture must count its fused work through the containing graph");
 }
 
@@ -1160,6 +1337,23 @@ void exercise_group_capabilities() {
             check(stats && stats->find("counters")->find("grouped_prompts")->as_int() == (grouped ? 2 : 0),
                   "scheduler did not count the executed group members");
             check(drain(a) == solo(first) && drain(b) == solo(second), "grouped session changed per-request ids");
+        }
+    }
+}
+
+void exercise_phase_admission() {
+    for (const bool scheduled : {false, true}) {
+        for (const auto limit : {0U, 17U, 128U}) {
+            Backend backend;
+            backend.program = {.enabled = true, .piece_rows = 4U, .prompt_rows = limit};
+            sv::GenerationQueue queue;
+            sv::CohortConfig config;
+            config.forward_prompts = scheduled;
+            sv::CohortSession session(queue, backend, config, {});
+            sv::ApiConfig api;
+            session.configure_api(api);
+            const auto expected = scheduled ? (limit == 17U ? 17U : backend.max_positions()) : 0U;
+            check(api.deployment.phase_prompt_rows == expected, "phase admission exceeded effective limits");
         }
     }
 }
@@ -1390,6 +1584,56 @@ private:
     std::vector<std::uint32_t> first_picks_;
 };
 
+void exercise_cohort_workload() {
+    namespace cb = strix::apps::cohort_bench;
+    const auto parse = [](std::vector<std::string> args, cb::CapacityArgs caps) {
+        std::vector<char*> argv;
+        for (auto& s : args) argv.push_back(s.data());
+        return cb::parse(static_cast<int>(argv.size()), argv.data(),
+                         [](const auto&, const auto&) { return false; }, caps);
+    };
+    const auto args = parse({"bench", "--workload", "mixed", "--conc", "1,,2", "--max-tokens", "3",
+                             "--draft", "off,pinned-lane", "--lanes", "1", "--prefill-rows", "32",
+                             "--seed", "0", "--top-k", "5"}, cb::CapacityArgs::lanes);
+    const auto requests = cb::requests(args);
+    check(args.lanes == 1 && args.prefill_rows == 32 && args.max_concurrency() == 2 &&
+          args.drafts == std::vector<std::string>{"off", "pinned-lane"} && requests.size() == 2,
+          "packed cohort argument projection");
+    const auto digest = [](const auto& ids) {
+        std::uint64_t value = 14695981039346656037ULL;
+        for (const auto id : ids) value = (value ^ id) * 1099511628211ULL;
+        return value;
+    };
+    check(requests[0].prompt.size() == 177 && requests[0].prompt[160] == 198 &&
+          digest(requests[0].prompt) == 0x0dd2e10d480521a8ULL &&
+          digest(requests[1].prompt) == 0x002e4212007c6875ULL && cb::longest_prompt(requests) == 203 &&
+          requests[1].sampling.top_k == 5 && requests[1].sampling.seed == 0,
+          "cohort mixed prompts and sampling");
+    for (const auto* option : {"--lanes", "--prefill-rows"}) {
+        try { (void)parse({"bench", option, "1"}, cb::CapacityArgs::automatic); }
+        catch (const std::invalid_argument& e) {
+            check(std::string("unknown argument ") + option == e.what(), "wrong capacity diagnostic");
+            continue;
+        }
+        throw std::runtime_error("automatic capacity accepted a packed-only flag");
+    }
+
+    struct Binding {
+        BenchmarkBackend backend{1};
+        bool draft = true, rounds = false;
+        sv::CohortBackend& cohort() { return backend; }
+        Binding& drafts() { return *this; }
+        void set_drafting(bool value) { draft = value; }
+        void set_round_drafts(bool value) { rounds = value; }
+    } backend;
+    unsigned configurations = 0;
+    const cb::ArmPolicy policy{[&] { ++configurations; return sv::CohortConfig{}; }, true};
+    const auto result = cb::run_arm(backend, requests, 1, false, args.prior, policy);
+    check(!backend.draft && backend.rounds && configurations == 1 && result.tokens == 3 &&
+          result.ids.at(0).size() == 3 && result.ids.at(0).front() == (5U * requests[0].prompt.back() + 7U) % 251U,
+          "cohort solo reference uses the configured backend");
+}
+
 void benchmark_steps() {
     using Clock = std::chrono::steady_clock;
     constexpr unsigned steps = 768;
@@ -1545,6 +1789,7 @@ int main(int argc, char** argv) {
             benchmark_steps();
             return 0;
         }
+        exercise_cohort_workload();
         exercise_staged_ticket();
         exercise_output_callback();
         exercise_session();
@@ -1554,14 +1799,27 @@ int main(int argc, char** argv) {
         exercise_receipt_split();
     exercise_live_requests();
         exercise_sampling();
+        exercise_logit_transforms();
         exercise_hooks();
         exercise_idle_and_annotate();
         exercise_completion_allocation_failures();
         exercise_admission_allocation_failures();
         exercise_retirement_drain_allocation_failures();
+        {
+            strix::serve::GenerationTicket ticket;
+            ticket.request_visibility();
+            check(ticket.visible_age_ms() < 0, "non-streaming tickets have no visible deadline");
+            ticket.track_visibility();
+            check(ticket.visible_age_ms() == std::numeric_limits<double>::infinity(),
+                  "buffered output waits for a successful delta");
+            ticket.visible_delta();
+            const auto age = ticket.visible_age_ms();
+            check(age >= 0 && age < std::numeric_limits<double>::infinity(), "streaming delta opens deadline");
+        }
         exercise_graph_route_accounting();
         exercise_scheduler();
         exercise_group_capabilities();
+        exercise_phase_admission();
         exercise_arrival_gather();
         exercise_compatibility();
         exercise_step_budget();

@@ -23,6 +23,10 @@ struct ServiceSelection {
     std::vector<std::string> arguments;
     mutable std::shared_ptr<const ServicePreparation> preparation = {};
     TokenSamplerOptions sampler_options{};
+    // The backend the shell selected: `hip` or `cuda` from --backend before `--` (or the model's local launch
+    // default), empty when none was given. The shell consumes that option, so an adapter that serves more than one
+    // backend in process reads its selection here; a family --backend after `--` must agree with it.
+    std::string backend = {};
 };
 // An adapter owns its assets, engine, store, queue, runtime and production
 // handler. Members must be ordered so assets outlive their users. No main()
@@ -66,6 +70,8 @@ struct ServiceFactory {
     // True when the family serves the CUDA backend in process; otherwise a CUDA preset launch goes to the
     // external backend launcher of the shell.
     bool serves_cuda = false;
+    // True when the family executes a native two-rank tensor/layer pair in process (e.g. MiniMax TP2).
+    bool serves_tensor_pair = false;
     SampledAcceptance sampling_default = SampledAcceptance::rejection;
 };
 class ServiceFactories {
@@ -108,6 +114,7 @@ struct ServeShell {
         profile::multi_device::Query placement;   // --device-count N / --placement FORM (tier set by the resolver)
         std::optional<std::uint64_t> prefix_intermediate_limit = {};
         std::string vision = {};                   // --vision FILE: the engine's image projector file
+        profile::moe_expansion::Request moe_expansion{};
     };
     std::string registry_root = ".";
     std::function<int(const ServiceSelection&, const NativeRequest&, std::ostream&)> launch;

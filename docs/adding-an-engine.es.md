@@ -43,7 +43,7 @@ curl -s localhost:8080/v1/completions -d '{"model":"skeleton","prompt":"hi","max
 | Tokenizador | `serve::BpeTokenizer` o cualquier `serve::ApiTokenizer` (`include/strix/serve/tokenizer.hpp`) | `ByteTokenizer` |
 | Plantilla y analizador | `ApiConfig::chat_renderer`, `output_parser` opcional, `stop_tokens` (`include/strix/serve/api.hpp`); las plantillas compartidas están en `include/strix/serve/chat_template.hpp` | la lambda de `Service` |
 | Servicio | Un `serve::SessionService` dueño del backend, el motor, la cola, `SessionRuntime` y `ApiService` (`include/strix/serve/run.hpp`) | `skeleton::Service` |
-| Registro | `install_session_service(ServiceFactories&)` con el valor `family` del registro, referenciado desde `install_service_factories` en `src/serve/run.cpp` tras la opción de CMake de la familia | `install_session_service` |
+| Registro | Declara el destino y el espacio de nombres en el [catálogo de familias](thin-model-binding.md). Si se compila el destino, `install_session_service(ServiceFactories&)` instala el valor `family` del registro. | `install_session_service` |
 
 ### El contrato Engine
 
@@ -158,10 +158,9 @@ valores efectivos con `--print-effective-config`.
 
 ## Lista de comprobación
 
-1. `models/<modelo>.toml`, fila en el registro, opción de CMake
-   `STRIX_FAMILY_<NOMBRE>`.
-2. Código del modelo en `src/<familia>/`: tensores, numérica y núcleos realmente
-   específicos del modelo. Reutilizar `src/core`, `src/moe_core`, `src/attn_core`.
+1. Completa los [registros del enlace](thin-model-binding.md) y declara las etapas admitidas.
+2. Deja los nombres de tensores, la aritmética exigida y los adaptadores en `src/<familia>/`.
+   Amplía las operaciones compartidas en `src/core`, `src/moe_core`, `src/attn_core` o `src/cuda/core`.
 3. Adaptador `session::Engine` y ganchos de `KvStore`; declarar las capacidades con
    exactitud.
 4. `SessionService` e `install_session_service`; sin `main()` y sin bucle de

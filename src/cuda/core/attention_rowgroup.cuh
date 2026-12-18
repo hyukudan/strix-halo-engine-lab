@@ -11,6 +11,7 @@
 //                          as the M16 rows (padded with zero queries); Q stays in registers as A fragments for the walk.
 //                          16-key union chunks are staged once per CTA by cp.async (K and V, two chunks in the ring) and
 //                          every warp whose row holds a key of the chunk runs QK, the masked online softmax, PV.
+//                          In the paired schedule two warps share the Q image of two rows and partition the PV columns.
 // Policy (device-copyable struct):
 //   static constexpr unsigned D (head dim, multiple of 16), Heads (<= 16 query heads per KV head), Rows (R <= 8),
 //   Cap (max selected keys per row); member rows (query rows of the call);
@@ -124,25 +125,33 @@ template <class P> __device__ __forceinline__ void union_body(const P& p, Union 
     if (tid == 0) u.count[tile] = count;
 }
 
-template <class P> __device__ __forceinline__ void flash_body(const P& p, Union u) {
+template <class P, bool Paired = false> __device__ __forceinline__ void flash_body(const P& p, Union u) {
     using S = Shape<P>;
     namespace cp = strix::cuda::core::ptx;
-    constexpr unsigned D = S::D, R = S::R, Pitch = S::Pitch, Slot = S::Slot, NT = D / 8U, Pieces = D / 8U;  // 16-B pieces per row
+    using Pair = RowPair<P>;
+    static_assert(!Paired || (Pair::supported && Pair::query_bytes <= S::RingBytes));
+    constexpr unsigned D = S::D, R = S::R, Pitch = S::Pitch, Slot = S::Slot, Pieces = D / 8U;
+    constexpr unsigned Width = Paired ? Pair::width : D, NT = Width / 8U;
     extern __shared__ __align__(16) std::uint16_t rg_flash_smem[];
     const unsigned tid = threadIdx.x, warp = tid >> 5U, lane = tid & 31U;
-    const unsigned kvh = blockIdx.x, tile = blockIdx.y, row = tile * R + warp;
+    const unsigned kvh = blockIdx.x, tile = blockIdx.y, row = tile * R + (Paired ? Pair::first(warp) : warp);
+    const unsigned col0 = Paired ? Pair::column(warp) : 0U;
     const bool row_ok = row < p.rows;
-    // Q of this warp's row: staged once (BF16, heads >= Heads zero), then held as A fragments for the whole walk.
-    std::uint16_t* const qs = rg_flash_smem + warp * 16U * Pitch;
-    for (unsigned i = lane; i < 16U * D; i += 32U) {
+    // Each query word has one producer. A missing row still participates in all CTA barriers.
+    std::uint16_t* const qs = rg_flash_smem + (Paired ? warp / 2U : warp) * 16U * Pitch;
+    for (unsigned i = Paired ? Pair::query_start(warp, lane) : lane; i < 16U * D; i += Paired ? 64U : 32U) {
         const unsigned h = i / D, d = i % D;
         float x = 0.0F;
-        if (row_ok && h < P::Heads) x = p.query(row, kvh, h, d);
+        if constexpr (Paired) {
+            const unsigned qrow = row + h / 8U;
+            if (qrow < p.rows) x = p.query(qrow, kvh, h % 8U, d);
+        } else if (row_ok && h < P::Heads) x = p.query(row, kvh, h, d);
         unsigned packed;
         asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(packed) : "f"(0.0F), "f"(x));
         qs[h * Pitch + d] = static_cast<std::uint16_t>(packed & 0xffffU);
     }
-    __syncwarp();
+    if constexpr (Paired) __syncthreads();  // both warps read the whole pair
+    else __syncwarp();
     unsigned qa[D / 16][4];
     attn::load_q_frags<D, Pitch>(qa, qs, lane);
     __syncthreads();  // the ring reuses the Q staging memory
@@ -174,15 +183,20 @@ template <class P> __device__ __forceinline__ void flash_body(const P& p, Union 
         cp::cp_async_wait<1>();
         __syncthreads();
         const unsigned e = c * S::Chunk + (lane & 15U);
-        const unsigned bit = lane < 16U && e < count ? (mask[e] >> warp) & 1U : 0U;
-        const unsigned keys = __ballot_sync(0xffffffffU, bit != 0U) & 0xffffU;
+        unsigned keys;
+        if constexpr (Paired) {
+            keys = __ballot_sync(0xffffffffU, e < count && Pair::selected(mask[e], warp, lane));
+        } else {
+            const unsigned bit = lane < 16U && e < count ? (mask[e] >> warp) & 1U : 0U;
+            keys = __ballot_sync(0xffffffffU, bit != 0U) & 0xffffU;
+        }
         if (keys != 0U && row_ok) {
             const std::uint16_t* const ring = rg_flash_smem + (c & 1U) * 2U * Slot;
             float s[2][4];
             attn::qk_tile16_qreg<D, Pitch>(s, qa, ring, lane);
             unsigned pa[4];
-            attn::online_softmax16_mask<NT>(s, keys, P::kScaleLog2, m, l, o, pa, lane);
-            attn::pv_tile16<D, Pitch>(o, pa, ring + Slot, lane);
+            attn::online_softmax16_mask<NT, Paired>(s, keys, P::kScaleLog2, m, l, o, pa, lane);
+            attn::pv_tile16<Width, Pitch, Paired>(o, pa, ring + Slot + col0, lane, keys);
         }
         __syncthreads();  // chunk c's slots are refilled by issue(c + 2)
     }
@@ -193,9 +207,11 @@ template <class P> __device__ __forceinline__ void flash_body(const P& p, Union 
     const unsigned g = lane >> 2U, t = lane & 3U;
 #pragma unroll
     for (unsigned i = 0; i < NT; ++i) {
-        const unsigned d = i * 8U + 2U * t;
+        const unsigned d = col0 + i * 8U + 2U * t;
         if (g < P::Heads) p.store2(row, kvh, g, d, o[i][0] / l[0], o[i][1] / l[0]);
-        if (g + 8U < P::Heads) p.store2(row, kvh, g + 8U, d, o[i][2] / l[1], o[i][3] / l[1]);
+        if constexpr (Paired) {
+            if (row + 1U < p.rows) p.store2(row + 1U, kvh, g, d, o[i][2] / l[1], o[i][3] / l[1]);
+        } else if (g + 8U < P::Heads) p.store2(row, kvh, g + 8U, d, o[i][2] / l[1], o[i][3] / l[1]);
     }
 }
 

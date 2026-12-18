@@ -27,6 +27,23 @@ int main(int argc, char** argv) try {
         std::cerr << "usage: strix-serve-deepseek-chat-tests CASES.json\n";
         return 2;
     }
+    {
+        ChatTemplateInput input;
+        input.messages = parse_json(R"([{"role":"user","content":"<think></think>"},{"role":"tool","content":"｜DSML｜"}])");
+        std::vector<std::size_t> cuts;
+        input.literal_breaks = &cuts;
+        const auto rendered = render_deepseek_v41_chat(input);
+        check(cuts.size() == 3 && rendered.substr(cuts[0], 6) == "think>" &&
+              rendered.substr(cuts[1], 7) == "/think>" && rendered.substr(cuts[2], 4) == "DSML",
+              "user and tool markers split internally, template controls intact");
+    }
+    for (const auto* effort : {"xhigh", "1", "100"}) {
+        ChatTemplateInput input;
+        input.messages = parse_json(R"([{"role":"user","content":"Hi"}])");
+        input.reasoning_effort = effort;
+        const std::string expected = std::string(effort) == "xhigh" ? "75" : effort;
+        check(render_deepseek_v41_chat(input).find("Reasoning Effort: " + expected + " ") != std::string::npos, "effort");
+    }
     std::ifstream in(argv[1], std::ios::binary);
     const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     const auto cases = parse_json(text);

@@ -225,6 +225,18 @@ public:
     explicit KeyedWidthStepGraphs(GraphRows layout = GraphRows::cohort, std::size_t limit = Capacity)
         : layout_(layout), graphs_(1U, false, limit) {}
 
+    // A transport-aware outer graph owns the program key and launch.
+    // Share this cache's fixed input and the ordinary live-prefix upload.
+    template <class Submit, class Work>
+    void submit_external(Stream stream, const StepBlock& input, Submit&& submit, Work&& work) {
+        validate_graph_rows(input, layout_);
+        this->stage(input);
+        submit([&] {
+            this->enqueue_upload(stream, input);
+            work();
+        });
+    }
+
     template <class Work>
     bool try_launch(Stream stream, bool enabled, bool stable, const StepBlock& input,
                     Work&& work, const Binding& binding, bool allow_capture = true) {
@@ -253,6 +265,7 @@ public:
                 return true;
             })) return false;
         last_program_ = programs;
+        last_epoch_ = key.epoch;
         last_width_ = input.h.rows;
         submissions_.submitted(nodes(input.h.rows), step_active_rows(input));
         return true;
@@ -265,7 +278,7 @@ public:
         return graphs_.nodes([width](const Key& key) { return key.shape.rows == width; });
     }
     void replay_device_descriptor(Stream stream, unsigned rows) {
-        if (!this->external_upload_ || !last_program_)
+        if (!this->external_upload_ || !last_program_ || last_epoch_ != serve::launch_epoch())
             throw std::logic_error("keyed graph has no editable replay descriptor");
         if (!graphs_.try_launch(*last_program_, 0U, stream, [] {}, [] { return true; }))
             throw std::logic_error("keyed graph lost its replay program");
@@ -293,6 +306,10 @@ public:
         last_program_ = nullptr;
         graphs_.reset_limit(limit);
     }
+    void resize_limit(std::size_t limit) noexcept {
+        last_program_ = nullptr;
+        graphs_.resize_limit(limit);
+    }
     // Drop only the programs bound to matching bindings (e.g. one evicted slot's buffers); the rest stay installed.
     template <class Predicate>
     std::size_t invalidate_if(Predicate matches) noexcept {
@@ -304,6 +321,7 @@ private:
     struct Key {
         WidthGraphShape shape;
         Binding binding;
+        std::uint64_t epoch = serve::launch_epoch();
         bool operator==(const Key&) const = default;
     };
 
@@ -311,6 +329,7 @@ private:
     KeyedWidthGraphs<Key, Capacity> graphs_;
     typename KeyedWidthGraphs<Key, Capacity>::Programs* last_program_ = nullptr;
     unsigned last_width_ = 0U;
+    std::uint64_t last_epoch_ = 0;
     StepGraphSubmissions submissions_;
 };
 

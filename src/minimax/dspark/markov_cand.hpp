@@ -1,7 +1,7 @@
 #pragma once
 // DSpark Markov chain over a candidate set (drafter numerics change acceptance only; target verify unchanged).
 //
-// Today (DeviceDrafter::apply_transition_bias_host x 7 + Engine::peer2): each step scans the rank's vocabulary half of W2 (51 MB),
+// The full form (DeviceDrafter::apply_transition_bias_host x 7 + Engine::peer2): each step scans the rank's vocabulary half of W2 (51 MB),
 // syncs the host, and exchanges 8 bytes with the peer. Here, once per draft:
 //   1. each rank selects, per block row k, the canonical SET of the C largest base logits of its half (value descending
 //      with -0 == +0, ties by lower id; exactly C; list order unspecified), packs their ids + values and the values of the H
@@ -46,12 +46,18 @@ public:
     using DeviceExchange = std::function<void(const void* dev_out, void* dev_in, std::size_t bytes, hipStream_t stream)>;
     bool draft(const float* logits, std::uint32_t anchor, const DeviceExchange& exchange,
                std::array<std::uint32_t, kRows>& out, hipStream_t stream);
+    // Device admission of the chain (STRIX_MM_MARKOV_DEVICE_GATE=1, markov_form.hpp markov_gate_form): the device-exchange
+    // draft() above runs the shared gated chain kernels right after the exchange (no select wait, no counts wait) and
+    // reads the counts with the picks in ONE copy and ONE wait. Same picks bit for bit; a refused chain returns false
+    // after that wait (both ranks alike), as the host form does. The host-exchange draft() ignores it.
+    void set_device_gate(bool on) noexcept { device_gate_ = on; }
+    [[nodiscard]] bool device_gate() const noexcept { return device_gate_; }
     [[nodiscard]] std::size_t payload_bytes() const noexcept { return payload_; }
     // Top-C selection kernels. v1: one 1024-thread CTA per row (4-pass radix select over the whole row; ids above the
     // threshold in atomic order, then the ties ascending). v2: many CTAs per row (coarse 11-bit histogram -> candidates of
     // the boundary bin -> exact select over the candidates only -> ordered emit; ids ascending). Same canonical SET, same
     // scores per id, same counts / fallback flag, same hval; the chain is independent of the list order (`better` is a
-    // total order on (score, id)). STRIX_MM_MARKOV_TOPC=v1 (default) | v2, read at construction.
+    // total order on (score, id)). STRIX_MM_MARKOV_TOPC=v2 (default; baseline v1) | v1, read at construction.
     enum class TopC : unsigned char { v1, v2 };
     void set_topc(TopC t) noexcept { topc_ = t; }
     [[nodiscard]] TopC topc() const noexcept { return topc_; }
@@ -61,8 +67,11 @@ public:
     // Host wall time of draft()'s parts, accumulated over successful drafts (clock reads at the existing syncs only, no
     // extra synchronisation): select = top-C + pack + payload D2H + sync; exchange = the payload chunks; chain = payload
     // H2D + 14 chain kernels + pick D2H + sync. Seconds; exchanges = chunk exchanges issued.
+    // Device gate: select and exchange are enqueued without a wait (their time is in `chain`); waits = host stream
+    // waits issued by draft() (host form 3 per block with the device exchange, 2 with the host exchange; device gate 1);
+    // refused = blocks the device gate refused (nonfinite logit; the full chain ran).
     struct Stats {
-        std::size_t drafts = 0, exchanges = 0;
+        std::size_t drafts = 0, exchanges = 0, waits = 0, refused = 0;
         double select = 0, exchange = 0, chain = 0;
     };
     [[nodiscard]] const Stats& stats() const noexcept { return stats_; }
@@ -85,6 +94,9 @@ private:
     void* hpick_ = nullptr;                             // pinned Candidate [7]
     Stats stats_;
     TopC topc_ = TopC::v1;
+    bool device_gate_ = false;
+    bool draft_gated(const float* logits, std::uint32_t anchor, const DeviceExchange& exchange, std::array<std::uint32_t, kRows>& out,
+                     hipStream_t stream);
     unsigned nb_ = 0;      // v2: 4096-logit chunks per row
     void* ws_ = nullptr;   // v2 workspace (markov_cand.hip: Ws)
     void launch_select(const float* logits, hipStream_t stream);

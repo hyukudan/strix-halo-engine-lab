@@ -4,6 +4,8 @@
 #include "strix/fnv.hpp"
 #include "strix/levers.hpp"
 #include "strix/profile/decline.hpp"
+#include "strix/core/profile_defaults.hpp"
+#include "strix/profile/quality.hpp"
 #include "strix/turbo.hpp"
 
 #include <algorithm>
@@ -44,7 +46,6 @@
 // Header-only and host-only (no HIP/CUDA, no JSON library): shared by the two-node engines' apps.
 namespace strix::profile {
 
-enum class Name : unsigned { standard = 0, fast = 1, quality = 2, turbo = 3 };  // `standard` prints as "default"
 inline constexpr std::size_t kProfileColumns = 4;  // default, fast, quality, turbo
 enum class Kind { exact, bit_changing, pack };
 
@@ -590,9 +591,10 @@ struct BandReference {
 }
 
 // Execution-key entries of retired levers (off when the receipt was sealed, so the execution is unchanged). A sealed
-// receipt keeps its recorded key; the comparison skips these entries.
-inline constexpr std::array<std::string_view, 1> kRetiredExecutionEntries{
+// or ordinary recorded key keeps its literal spelling; the comparison skips these entries.
+inline constexpr std::array<std::string_view, 2> kRetiredExecutionEntries{
     ",inkling2-mini-lowbit-turbo@1=0{v1}",  // STRIX_INK_LOWBIT_TURBO, retired 12-05
+    ",kda_state16=0{v1}",                   // STRIX_GLM_PF_KDA_STATE16, never executed (no consumer), retired 12-11
 };
 
 [[nodiscard]] constexpr bool remainder_matches(std::string_view recorded, std::string_view actual) noexcept {
@@ -643,7 +645,7 @@ inline constexpr std::array<std::string_view, 1> kRetiredExecutionEntries{
                 promoted_band_matches(row, key);
         const auto over = row.band_bound && row.over.empty() && !regime.require_measured_receipts
             ? row.compatibility_over : row.over;
-        return !key.reference.empty() && !regime.execution.empty() && over == key.reference;
+        return !key.reference.empty() && !regime.execution.empty() && remainder_matches(over, key.reference);
     }
     return key.joint_scope != nullptr && key.joint_scope->complete() && row.joint_scope == *key.joint_scope;
 }
@@ -797,16 +799,6 @@ inline Name parse(std::string_view value) {
 inline bool is_name(std::string_view value) {
     return value == "default" || value == "exact" || value == "fast" || value == "quality" || value == "turbo";
 }
-inline const char* name(Name value) {
-    switch (value) {
-    case Name::standard: return "default";
-    case Name::fast: return "fast";
-    case Name::quality: return "quality";
-    case Name::turbo: return "turbo";
-    }
-    return "unknown";
-}
-
 enum class Status { set, explicit_env, explicit_cli, builtin, pending, unqualified, off, provisional };
 // Shared column admission; adapters retain asset, route and baseline policies.
 inline Status admit_column(bool ready, bool runnable, bool allow_pending, bool provisional = false) {
@@ -956,6 +948,8 @@ struct Resolution {
     // resolver (load, memory, conflict, backend: decline()). Neither enters the fingerprint.
     std::string decision_regime{};
     std::vector<Decline> adapter_declines{};
+    bool projected_quality = false;  // receipt provenance only, outside the numerical fingerprint
+    ProfileContract::Depth depth = ProfileContract::Depth::none;
     // Every lever this run asked for and does not run, in table order then adapter order (strix/profile/decline.hpp):
     // a ladder row that lowered the column in this regime, a pending column, and each decline() the adapter recorded.
     // The receipt (json "declined", describe, receipt_lines) states exactly these.
@@ -1041,6 +1035,11 @@ struct Resolution {
         for (const auto& entry : entries) if (entry.lever->name == key) return &entry;
         return nullptr;
     }
+    [[nodiscard]] Name base_profile() const { return quality_fallback() ? Name::standard : profile; }
+    [[nodiscard]] ProfileContract contract() const {
+        return {projected_quality ? Name::quality : profile, base_profile(),
+                projected_quality && depth == ProfileContract::Depth::none ? ProfileContract::Depth::native : depth};
+    }
     [[nodiscard]] bool quality_fallback() const { return profile == Name::quality && !engine->quality_rows; }
     // True when the profile column changed at least one lever (set, provisional or unqualified); false when every lever
     // is builtin, pending, off or explicit. Display only: not part of the fingerprint.
@@ -1067,7 +1066,7 @@ struct Resolution {
     [[nodiscard]] std::vector<std::string> notices() const {
         std::vector<std::string> out;
         const std::string head = std::string(engine->tag) + " profile " + name(profile) + ": ";
-        if (quality_fallback()) out.push_back(head + "no quality rows for this model, using default");
+        if (quality_fallback() && depth == ProfileContract::Depth::none) out.push_back(head + "no quality rows for this model, using default");
         if (!weights.honoured()) out.push_back(head + weights.describe().substr(0, weights.describe().size() - 1U));
         for (const auto& entry : entries) if (entry.ladder_lowered) out.push_back(entry.ladder);
         for (const auto& entry : entries) if (entry.status == Status::provisional)
@@ -1117,7 +1116,8 @@ struct Resolution {
                 ",\"weights\":" + json_string(weights.identity()) + ",\"weights_origin\":" + json_string(weights.origin) +
                 ",\"weights_reason\":" + json_string(weights.reason) +
                 ",\"cache_namespace\":" + json_string(cache_namespace()) + "}";
-        if (quality_fallback()) out += ",\"note\":\"quality: no quality rows for this model, using default\"";
+        if (contract().reports_quality()) out += contract().fields();
+        if (quality_fallback() && depth == ProfileContract::Depth::none) out += ",\"note\":\"quality: no quality rows for this model, using default\"";
         if (!variants.empty()) {  // absent for the incumbent identity: legacy JSON unchanged
             out += ",\"identity\":[";
             for (std::size_t i = 0; i < variants.size(); ++i) {
@@ -1194,6 +1194,7 @@ struct Resolution {
     // Receipt lines in print order: summary, then the tier notice when there is one.
     [[nodiscard]] std::vector<std::string> receipt_lines() const {
         std::vector<std::string> out{summary()};
+        if (contract().reports_quality()) out.push_back(contract().receipt_line());
         if (auto notice = tier_notice(); !notice.empty()) out.push_back(std::move(notice));
         if (!incumbent_identity()) out.push_back(identity());  // the incumbent's receipt lines are unchanged
         for (auto& line : decline_lines()) out.push_back(std::move(line));
@@ -1203,7 +1204,8 @@ struct Resolution {
     [[nodiscard]] std::string describe() const {
         const auto& variants = identity_variants();
         std::string out = std::string("profile ") + name(profile) + "\nprofile qualification " + qualification() + "\n";
-        if (quality_fallback()) out += "profile note quality: no quality rows for this model, using default\n";
+        if (contract().reports_quality()) out += contract().receipt_line() + "\n";
+        if (quality_fallback() && depth == ProfileContract::Depth::none) out += "profile note quality: no quality rows for this model, using default\n";
         if (is_turbo())
             out += "profile version " + versioned() + "\n" + weights.describe() + "turbo cache namespace " + cache_namespace() + "\n";
         for (const auto& entry : entries) {
@@ -1291,38 +1293,6 @@ inline void check_peer(const Resolution& resolution, const HostExchange& exchang
     }
 }
 
-using Lookup = std::function<const char*(const char*)>;
-inline const char* environment(const Lookup& env, std::string_view key);
-
-// Shared defaults row; adapters retain application-specific admission and exports.
-enum class DefaultEvidence { unspecified, incumbent, policy, pending };
-struct DefaultItem {
-    const char* name;
-    const char* env;
-    const char* on;
-    const char* off;
-    const char* receipt;
-    bool app_sets = true;
-    bool in_baseline = true;
-    DefaultEvidence evidence = DefaultEvidence::unspecified;
-};
-enum class DefaultSource { on, baseline, env, cli };
-struct DefaultValue {
-    std::string value;
-    DefaultSource source = DefaultSource::on;
-};
-inline DefaultValue resolve_default(const DefaultItem& row, bool baseline, const Lookup& env,
-                                    std::optional<std::string_view> cli = std::nullopt) {
-    if (cli) return {std::string(*cli), DefaultSource::cli};
-    if (const char* value = environment(env, row.env))
-        return {value, DefaultSource::env};
-    if (baseline && row.in_baseline) return {row.off, DefaultSource::baseline};
-    return {row.on, DefaultSource::on};
-}
-template <class Visit>
-void for_each_default(std::span<const DefaultItem> rows, bool baseline, const Lookup& env, Visit&& visit) {
-    for (const auto& row : rows) visit(row, resolve_default(row, baseline, env));
-}
 using Pairs = std::vector<std::pair<std::string, std::string>>;
 // Where an identity-variant request came from (receipt provenance only: every origin is admitted by the same rule).
 enum class VariantOrigin { cli, toml, serve };
@@ -1380,12 +1350,6 @@ inline void request_variant(const Engine& engine, Inputs& inputs, std::string_vi
     inputs.variants.push_back({std::string(match->id), version, origin});
 }
 
-inline const char* environment(const Lookup& env, std::string_view key) {
-    const std::string k(key);
-    if (env) return env(k.c_str());
-    return envcfg::lookup_unrecorded(k.c_str());
-}
-
 inline constexpr char kPresetEnv[] = "STRIX_INTERNAL_MODEL_PRESET";
 inline constexpr char kStrictReceiptsEnv[] = "STRIX_PROFILE_STRICT_RECEIPTS";
 
@@ -1403,9 +1367,14 @@ inline Status admit_profile_column(bool ready, bool runnable, bool allow_pending
     return admit_column(ready, runnable, allow_pending, provisional);
 }
 
+inline bool projected_quality_preset() {
+    const char* value = environment({}, kPresetEnv);
+    return value && std::string_view(value) == "quality";
+}
+
 inline bool model_preset() {
     const char* value = environment({}, kPresetEnv);
-    return value && std::string_view(value) == "1";
+    return value && (std::string_view(value) == "1" || std::string_view(value) == "quality");
 }
 
 // The statuses the profile itself applies (an explicit setting is the app's own).
@@ -2082,8 +2051,8 @@ inline std::vector<const IdentityVariant*> Resolution::resolve_variants(const En
         if (!bit_class_member(variant.backends, inputs.backend))
             throw std::invalid_argument(label + " is not declared for backend " + inputs.backend + " (declared: " +
                                         std::string(variant.backends) + ")");
-        const auto column = static_cast<std::size_t>(out.profile);
-        if (!variant.tiers[column] || (out.profile == Name::standard && !variant.exact_identity)) {
+        const auto column = static_cast<std::size_t>(out.base_profile());
+        if (!variant.tiers[column] || (out.base_profile() == Name::standard && !variant.exact_identity)) {
             std::string admits;
             for (std::size_t c = 0; c < kProfileColumns; ++c)
                 if (variant.tiers[c])
@@ -2122,7 +2091,8 @@ inline Resolution resolve(const Engine& engine, const Inputs& inputs) {
     out.weights = turbo::resolve_weights(out.is_turbo(), inputs.weights,
         [&inputs](const char* key) { return environment(inputs.env, key); }, engine.weight_caps);
     // 'quality' without quality rows is the default column; an empty turbo cell is the fast cell.
-    const auto profile_column = out.quality_fallback() ? Name::standard : out.profile;
+    const auto profile_column = out.base_profile();
+    out.projected_quality = projected_quality_preset();
     const bool preset = model_preset();
     const auto effective_env_value = [](const Lever& lever, const char* raw) -> std::string_view {
         if (!lever.env_flag_match) return raw;

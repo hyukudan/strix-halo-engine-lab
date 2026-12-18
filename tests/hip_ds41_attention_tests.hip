@@ -22,6 +22,7 @@
 
 namespace a = strix::ds41::attn;
 namespace g = strix::ds41::attn::hip;
+namespace cbits = strix::attn::candidate_bits;
 
 namespace {
 int failures = 0;
@@ -86,6 +87,13 @@ void caches(unsigned ratio, unsigned npos, int compress_fast = 0, unsigned call_
         Dev<std::uint64_t> dpos(pos);
         Dev<a::RopeRow> drope(ropes(a::RopeKind::compressed, pos)), dcrope(ropes(a::RopeKind::compressed, pos, ratio));
         g::enqueue_window_write({dkvp.p, dnorm.p, drope.p, dpos.p, rows, cap, dring.p}, nullptr);
+        if (step == 0U) {
+            Dev<std::uint8_t> slab(std::vector<std::uint8_t>(ring.size(), 0));
+            Dev<std::uint16_t> ref(rows * 512U), fused(rows * 512U);
+            g::enqueue_attention_flash_mirror({dring.p, ref.p, dpos.p, rows, cap, true}, nullptr);
+            g::enqueue_window_slab({dkvp.p, dnorm.p, drope.p, dpos.p, rows, cap, slab.p}, fused.p, nullptr);
+            expect(same(ring, slab.get()) && same(ref.get(), fused.get()), "slab ring and BF16 mirror");
+        }
         auto& sin = flip ? dstate_b : dstate_a; auto& sout = flip ? dstate_a : dstate_b;
         auto& vin = flip ? dvalid_b : dvalid_a; auto& vout = flip ? dvalid_a : dvalid_b;
         g::enqueue_compress({ratio, rows, dkvp.p, dsc.p, dcnorm.p, dwk.p, dknorm.p, dcrope.p, dpos.p, sin.p, vin.p, sout.p, vout.p, dkv.p, dix.p}, nullptr);
@@ -242,8 +250,19 @@ void index_and_select(std::uint64_t last, unsigned rows, unsigned ratio, unsigne
     bool ok = true;
     for (unsigned r = 0; r < rows; ++r) ok = ok && std::memcmp(&ds[std::size_t{r} * max_count], scores[r].data(), scores[r].size() * 4) == 0;
     expect(ok, "index scores rows " + std::to_string(rows) + " count " + std::to_string(max_count));
+    if (!bench && rows > a::kMaxRows) {
+        check(hipMemset(dscores.p, 0xff, dscores.n * sizeof(float)));
+        g::enqueue_index_scores_segments(std::span<const g::IndexView>(&iv, 1), nullptr);
+        check(hipDeviceSynchronize());
+        const auto segmented = dscores.get();
+        for (unsigned r = 0; r < rows; ++r)
+            expect(std::memcmp(&segmented[std::size_t{r} * max_count], scores[r].data(), scores[r].size() * sizeof(float)) == 0,
+                   "segmented index scores row " + std::to_string(r));
+    }
     const std::uint32_t nb = (max_count + bs - 1) / bs;
-    Dev<std::uint8_t> dcand(std::size_t{rows} * nb);
+    const std::size_t nw = g::candidate_words(max_count, bs);  // the pool: one bit per block, rows of nw words
+    Dev<std::uint32_t> dcand(std::size_t{rows} * nw);
+    check(hipMemset(dcand.p, 0xA5, dcand.n * 4));  // the source must write every word of a row it owns, tail bits 0
     Dev<std::uint32_t> dkeys(std::size_t{rows} * max_count), didx(std::size_t{rows} * topk), dcnt(rows);
     std::vector<std::vector<std::uint8_t>> cands(rows, std::vector<std::uint8_t>(nb, 0));
     for (const auto pool : {a::Pool::candidate_source, a::Pool::candidate_user, a::Pool::plain}) {
@@ -258,7 +277,11 @@ void index_and_select(std::uint64_t last, unsigned rows, unsigned ratio, unsigne
             sel_ok = sel_ok && dc[r] == mine.size() && std::equal(mine.begin(), mine.end(), &di[std::size_t{r} * topk]);
             if (pool == a::Pool::candidate_source) {
                 const std::uint32_t nbr = (static_cast<std::uint32_t>(scores[r].size()) + bs - 1) / bs;
-                cand_ok = cand_ok && std::equal(cands[r].begin(), cands[r].begin() + nbr, &dm[std::size_t{r} * nb]);
+                const std::uint32_t* row = &dm[std::size_t{r} * nw];
+                for (std::uint32_t blk = 0; blk < nbr; ++blk) cand_ok = cand_ok && cbits::test(row, blk) == (cands[r][blk] != 0U);
+                // the bits of the row's last word above its own blocks are 0; the words after it stay untouched
+                for (std::uint32_t blk = nbr; blk < static_cast<std::uint32_t>(cbits::words(nbr)) * 32U; ++blk) cand_ok = cand_ok && !cbits::test(row, blk);
+                for (std::size_t wd = static_cast<std::size_t>(cbits::words(nbr)); wd < nw; ++wd) cand_ok = cand_ok && row[wd] == 0xA5A5A5A5U;
             }
         }
         const char* name = pool == a::Pool::plain ? "plain" : pool == a::Pool::candidate_source ? "source" : "user";
@@ -303,7 +326,7 @@ void select_ties(std::uint32_t count, unsigned rows, unsigned levels, unsigned t
     Dev<float> dscores(flat);
     Dev<std::uint64_t> dpos(pos);
     const std::uint32_t nb = (count + bs - 1) / bs;
-    Dev<std::uint8_t> dcand(std::size_t{rows} * nb);
+    Dev<std::uint32_t> dcand(std::size_t{rows} * g::candidate_words(count, bs));
     Dev<std::uint32_t> dkeys(std::size_t{rows} * count), didx(std::size_t{rows} * topk), dcnt(rows);
     std::vector<std::vector<std::uint8_t>> cands(rows, std::vector<std::uint8_t>(nb, 0));
     for (const auto pool : {a::Pool::candidate_source, a::Pool::candidate_user, a::Pool::plain}) {
@@ -328,7 +351,10 @@ void index_filter_direct(std::uint64_t last, unsigned rows, unsigned ratio, unsi
     const std::uint32_t max_count = static_cast<std::uint32_t>((last + 1) / ratio), nb = (max_count + bs - 1) / bs;
     const auto cache = random_idx_cache(max_count);
     const auto q = random_f(rows * 32 * 128, -2, 2), w = random_f(rows * 32, -1, 1);
-    Dev<std::uint8_t> dcache(cache), dprep(std::size_t{rows} * g::kIdxPrepBytes), dcand(std::size_t{rows} * nb), dcand2(std::size_t{rows} * nb);
+    const std::size_t nw = g::candidate_words(max_count, bs);  // the pool: one bit per block, rows of nw words
+    Dev<std::uint8_t> dcache(cache), dprep(std::size_t{rows} * g::kIdxPrepBytes);
+    Dev<std::uint32_t> dcand(std::size_t{rows} * nw), dcand2(std::size_t{rows} * nw);
+    (void)nb;
     Dev<float> dq(q), dw(w), dscores(std::size_t{rows} * max_count), dscores2(std::size_t{rows} * max_count);
     Dev<std::uint64_t> dpos(pos);
     Dev<a::RopeRow> drope(ropes(a::RopeKind::compressed, pos));
@@ -336,21 +362,22 @@ void index_filter_direct(std::uint64_t last, unsigned rows, unsigned ratio, unsi
     const auto poison = [&] {
         for (auto* d : {&didx, &dcnt, &didx2, &dcnt2, &dkeys}) check(hipMemset(d->p, 0xA5, d->n * 4));
         check(hipMemset(dscores2.p, 0xFF, dscores2.n * 4));
-        check(hipMemset(dcand2.p, 0xA5, dcand2.n));
+        check(hipMemset(dcand2.p, 0xA5, dcand2.n * 4));
     };
     const g::IndexView iv{rows, ratio, max_count, dq.p, dw.p, drope.p, dpos.p, dcache.p, dscores.p, dprep.p};
-    const auto sel = [&](a::Pool pool, float* scores, std::uint8_t* c, std::uint32_t* idx, std::uint32_t* cnt) {
+    const auto sel = [&](a::Pool pool, float* scores, std::uint32_t* c, std::uint32_t* idx, std::uint32_t* cnt) {
         return g::SelectView{rows, ratio, max_count, topk, cand, bs, pool, dpos.p, scores, c, dkeys.p, idx, cnt};
     };
     poison();
-    check(hipMemset(dcand.p, 0xA5, dcand.n));
+    check(hipMemset(dcand.p, 0xA5, dcand.n * 4));
     g::enqueue_index_scores(iv, nullptr);
     g::enqueue_select(sel(a::Pool::candidate_source, dscores.p, dcand.p, didx.p, dcnt.p), nullptr);   // publishes the pool
     g::enqueue_select(sel(a::Pool::candidate_user, dscores.p, dcand.p, didx.p, dcnt.p), nullptr);
     check(hipDeviceSynchronize());
     const auto ref_idx = didx.get(), ref_cnt = dcnt.get();
     const auto ref_scores = dscores.get();
-    const auto pool_bytes = dcand.get();
+    const auto pool_words = dcand.get();
+    const auto in_pool = [&](unsigned r, std::uint32_t t) { return cbits::test(&pool_words[std::size_t{r} * nw], t / bs); };
     g::IndexView fv = iv;
     fv.scores = dscores2.p;
     fv.candidates = dcand.p;
@@ -364,7 +391,7 @@ void index_filter_direct(std::uint64_t last, unsigned rows, unsigned ratio, unsi
     for (unsigned r = 0; r < rows; ++r) {
         const std::uint32_t n = static_cast<std::uint32_t>((pos[r] + 1) / ratio);
         for (std::uint32_t t = 0; t < n; ++t)
-            if (pool_bytes[std::size_t{r} * nb + t / bs] != 0U) {
+            if (in_pool(r, t)) {
                 ++scored;
                 scores_ok = scores_ok && std::memcmp(&fs[std::size_t{r} * max_count + t], &ref_scores[std::size_t{r} * max_count + t], 4) == 0;
             }
@@ -385,7 +412,7 @@ void index_filter_direct(std::uint64_t last, unsigned rows, unsigned ratio, unsi
     if (max_count > 4096U) {   // a candidate score of -inf: the compact path must fall back to today's selection
         std::vector<float> poked = dscores2.get();
         for (std::uint32_t t = 0; t < max_count; ++t)
-            if (pool_bytes[t / bs] != 0U) { poked[t] = -std::numeric_limits<float>::infinity(); break; }
+            if (in_pool(0U, t)) { poked[t] = -std::numeric_limits<float>::infinity(); break; }
         dscores2.put(poked);
         auto plain_user = compact;
         plain_user.compact = false;
@@ -400,20 +427,35 @@ void index_filter_direct(std::uint64_t last, unsigned rows, unsigned ratio, unsi
     if (max_count <= topk) {
         for (const auto pool : {a::Pool::candidate_source, a::Pool::candidate_user, a::Pool::plain}) {
             poison();
-            check(hipMemset(dcand.p, 0xA5, dcand.n));
+            check(hipMemset(dcand.p, 0xA5, dcand.n * 4));
             g::enqueue_index_scores(iv, nullptr);
             g::enqueue_select(sel(pool, dscores.p, dcand.p, didx.p, dcnt.p), nullptr);
             g::enqueue_select_direct(sel(pool, dscores2.p, dcand2.p, didx2.p, dcnt2.p), nullptr);
             check(hipDeviceSynchronize());
             expect(didx2.get() == didx.get() && dcnt2.get() == dcnt.get() && dcand2.get() == dcand.get(),
                    "direct selection == select, pool " + std::to_string(static_cast<int>(pool)) + " count " + std::to_string(max_count));
-            check(hipMemset(didx2.p, 0xA5, didx2.n * 4)); check(hipMemset(dcnt2.p, 0xA5, dcnt2.n * 4)); check(hipMemset(dcand2.p, 0xA5, dcand2.n));
+            check(hipMemset(didx2.p, 0xA5, didx2.n * 4)); check(hipMemset(dcnt2.p, 0xA5, dcnt2.n * 4)); check(hipMemset(dcand2.p, 0xA5, dcand2.n * 4));
             const std::vector<g::SelectView> one{sel(pool, dscores2.p, dcand2.p, didx2.p, dcnt2.p)};
             g::enqueue_select_direct_segments(one, nullptr);
             check(hipDeviceSynchronize());
             expect(didx2.get() == didx.get() && dcnt2.get() == dcnt.get() && dcand2.get() == dcand.get(),
                    "direct selection (segments) == select, pool " + std::to_string(static_cast<int>(pool)));
         }
+    }
+    if (!bench) {
+        auto dense = iv, masked = fv;
+        dense.tensor_scores = masked.tensor_scores = true;
+        g::enqueue_index_scores(dense, nullptr);
+        check(hipMemset(dscores2.p, 0xA5, dscores2.n * sizeof(float)));
+        g::enqueue_index_scores(masked, nullptr);
+        const auto all = dscores.get(), filtered = dscores2.get();
+        bool equal = true;
+        for (unsigned r = 0; r < rows; ++r)
+            for (unsigned t = 0; t < (pos[r] + 1U) / ratio; ++t) {
+                const auto at = std::size_t{r} * max_count + t;
+                if (in_pool(r, t)) equal &= std::memcmp(&all[at], &filtered[at], sizeof(float)) == 0;
+            }
+        expect(equal, "masked BF16 scores match dense BF16 scores");
     }
     std::printf("index filter / direct: rows %u, count up to %u, topk %u, candidates %u x %u: %zu of %zu row positions scored, == today\n",
                 rows, max_count, topk, cand, bs, scored, std::size_t{rows} * max_count);
@@ -589,8 +631,8 @@ void segments() {
         std::unique_ptr<Dev<std::uint64_t>> dpos;
         std::unique_ptr<Dev<a::RopeRow>> drope, dcrope;
         std::unique_ptr<Dev<float>> kv, sc, sin, sout, q, w, scores, aq, part, out, deltas;
-        std::unique_ptr<Dev<std::uint32_t>> vin, vout, keys, idx, cnt, tick, aidx, acnt;
-        std::unique_ptr<Dev<std::uint8_t>> ring, kvc, ixc, prep, cand, akv, aring;
+        std::unique_ptr<Dev<std::uint32_t>> vin, vout, keys, idx, cnt, tick, aidx, acnt, cand;
+        std::unique_ptr<Dev<std::uint8_t>> ring, kvc, ixc, prep, akv, aring;
         std::unique_ptr<Dev<std::int8_t>> codes;
         std::unique_ptr<Dev<std::int32_t>> sums;
         std::uint32_t max_count = 0;
@@ -618,8 +660,7 @@ void segments() {
         x.w = std::make_unique<Dev<float>>(random_f(std::size_t{s.rows} * 32, -1, 1));
         x.scores = std::make_unique<Dev<float>>(std::size_t{s.rows} * x.max_count);
         x.prep = std::make_unique<Dev<std::uint8_t>>(std::size_t{s.rows} * g::kIdxPrepBytes);
-        const std::uint32_t nb = (x.max_count + a::kCandBlockSize - 1) / a::kCandBlockSize;
-        x.cand = std::make_unique<Dev<std::uint8_t>>(std::size_t{s.rows} * nb);
+        x.cand = std::make_unique<Dev<std::uint32_t>>(std::size_t{s.rows} * g::candidate_words(x.max_count));
         x.keys = std::make_unique<Dev<std::uint32_t>>(std::size_t{s.rows} * x.max_count);
         x.idx = std::make_unique<Dev<std::uint32_t>>(std::size_t{s.rows} * a::kTopK);
         x.cnt = std::make_unique<Dev<std::uint32_t>>(s.rows);
@@ -658,7 +699,8 @@ void segments() {
     Dev<float> dsink(sink);
     const auto reset = [&] {   // every output to the same pattern
         for (auto& x : b) {
-            for (auto* d : {x.ring.get(), x.kvc.get(), x.cand.get()}) check(hipMemset(d->p, 0xA5, d->n));
+            for (auto* d : {x.ring.get(), x.kvc.get()}) check(hipMemset(d->p, 0xA5, d->n));
+            check(hipMemset(x.cand->p, 0xA5, x.cand->n * 4));
             for (auto* d : {x.sout.get(), x.scores.get(), x.out.get(), x.deltas.get(), x.part.get()}) check(hipMemset(d->p, 0xA5, d->n * 4));
             for (auto* d : {x.vout.get(), x.keys.get(), x.idx.get(), x.cnt.get()}) check(hipMemset(d->p, 0xA5, d->n * 4));
             check(hipMemset(x.codes->p, 0xA5, x.codes->n)); check(hipMemset(x.sums->p, 0xA5, x.sums->n * 4));
@@ -670,7 +712,7 @@ void segments() {
     const auto snapshot = [&] {
         std::vector<std::vector<std::uint8_t>> out;
         for (auto& x : b) {
-            out.push_back(x.ring->get()); out.push_back(x.kvc->get()); out.push_back(x.ixc->get()); out.push_back(x.cand->get());
+            out.push_back(x.ring->get()); out.push_back(x.kvc->get()); out.push_back(x.ixc->get()); out.push_back(bytes_of(x.cand->get()));
             out.push_back(bytes_of(x.sout->get())); out.push_back(bytes_of(x.vout->get())); out.push_back(bytes_of(x.scores->get()));
             out.push_back(bytes_of(x.idx->get())); out.push_back(bytes_of(x.cnt->get())); out.push_back(bytes_of(x.out->get()));
             out.push_back(bytes_of(x.codes->get())); out.push_back(bytes_of(x.deltas->get())); out.push_back(bytes_of(x.sums->get()));
@@ -1220,6 +1262,144 @@ void prefill_bench(unsigned rows, unsigned heads, unsigned nwin, std::uint64_t p
     check(hipEventDestroy(e0)); check(hipEventDestroy(e1));
 }
 
+
+// Bulk prefill entry points (enqueue_window_write_bulk, enqueue_compress_bulk) vs repeated 8-row per-window calls:
+// verifies > kMaxCallRows (300/301 rows), ring wrap-around, alternating 8-row split windows, ratio 1 & 2, even/odd
+// counts, carry state_in/state_out, and invalid-argument bounds checks.
+void bulk_window_and_compress() {
+    // 1. Bounds checks
+    {
+        g::WindowView wv{};
+        wv.capacity = 512U;
+        wv.rows = 0U;
+        bool threw = false;
+        try { g::enqueue_window_write_bulk(wv, nullptr); } catch (const std::invalid_argument&) { threw = true; }
+        expect(threw, "window_write_bulk rejects rows==0");
+        wv.rows = 513U;
+        threw = false;
+        try { g::enqueue_window_write_bulk(wv, nullptr); } catch (const std::invalid_argument&) { threw = true; }
+        expect(threw, "window_write_bulk rejects rows>capacity");
+        wv.capacity = a::kWindow - 1U;
+        wv.rows = 8U;
+        threw = false;
+        try { g::enqueue_window_write_bulk(wv, nullptr); } catch (const std::invalid_argument&) { threw = true; }
+        expect(threw, "window_write_bulk rejects capacity<kWindow");
+
+        g::CompressView cv{};
+        cv.ratio = 2U;
+        cv.rows = 0U;
+        threw = false;
+        try { g::enqueue_compress_bulk(cv, nullptr); } catch (const std::invalid_argument&) { threw = true; }
+        expect(threw, "compress_bulk rejects rows==0");
+        cv.rows = 8U;
+        cv.ratio = 3U;
+        threw = false;
+        try { g::enqueue_compress_bulk(cv, nullptr); } catch (const std::invalid_argument&) { threw = true; }
+        expect(threw, "compress_bulk rejects ratio==3");
+    }
+
+    const auto norm = random_f(512, 0.5F, 1.5F), cnorm = random_f(512, 0.5F, 1.5F), knorm = random_f(128, 0.5F, 1.5F);
+    const auto wk = random_f16(128 * 512);
+    Dev<float> dnorm(norm), dcnorm(cnorm), dknorm(knorm);
+    Dev<std::uint16_t> dwk(wk);
+
+    // 2. enqueue_window_write_bulk vs per-window enqueue_window_write (300 rows > kMaxCallRows, alternating 8-row
+    //    split windows starting at pos0 = 750 so ring slots wrap around capacity = 1024).
+    {
+        const unsigned rows = 300U, cap = 1024U;
+        std::vector<std::uint64_t> pos(rows);
+        for (unsigned i = 0; i < rows; ++i) pos[i] = 750ULL + std::uint64_t(i / 8U) * 16ULL + (i % 8U);
+        const auto kv = random_f(std::size_t{rows} * 512U, -3.0F, 3.0F);
+        const auto rp = ropes(a::RopeKind::window, pos);
+        Dev<float> dkv(kv);
+        Dev<std::uint64_t> dpos(pos);
+        Dev<a::RopeRow> drp(rp);
+        Dev<std::uint8_t> ring_ref(std::size_t{cap} * a::kWindowEntryBytes), ring_bulk(std::size_t{cap} * a::kWindowEntryBytes);
+        for (unsigned r0 = 0; r0 < rows; r0 += 8U) {
+            const unsigned n = std::min(8U, rows - r0);
+            g::WindowView v{dkv.p + std::size_t{r0} * 512U, dnorm.p, drp.p + r0, dpos.p + r0, n, cap, ring_ref.p};
+            g::enqueue_window_write(v, nullptr);
+        }
+        g::WindowView vb{dkv.p, dnorm.p, drp.p, dpos.p, rows, cap, ring_bulk.p};
+        g::enqueue_window_write_bulk(vb, nullptr);
+        check(hipDeviceSynchronize());
+        expect(same(ring_ref.get(), ring_bulk.get()), "window_write_bulk == per-window (300 rows, wrap, split)");
+    }
+
+    // 3. enqueue_compress_bulk vs per-window enqueue_compress across ratio 1, ratio 2 even/odd, and odd-pos0 carry.
+    struct CompCase { unsigned ratio, rows; std::uint64_t pos0; bool split_alt; unsigned expect_valid; const char* name; };
+    const CompCase cases[] = {
+        {1U, 300U, 0ULL,  true,  0U, "compress_bulk ratio=1 300 split rows"},
+        {2U, 300U, 0ULL,  true,  0U, "compress_bulk ratio=2 300 split rows (even, no carry)"},
+        {2U, 301U, 0ULL,  true,  1U, "compress_bulk ratio=2 301 split rows (odd, pending carry)"},
+        {2U, 300U, 17ULL, false, 1U, "compress_bulk ratio=2 300 consecutive rows odd pos0 (carry in + out)"},
+    };
+    for (const int fast : {1, 0}) {
+    g::set_compress_fast(fast);
+    for (const auto& tc : cases) {
+        std::vector<std::uint64_t> pos(tc.rows);
+        for (unsigned i = 0; i < tc.rows; ++i)
+            pos[i] = tc.split_alt ? tc.pos0 + std::uint64_t(i / 8U) * 16ULL + (i % 8U) : tc.pos0 + i;
+        const std::size_t max_slot = static_cast<std::size_t>(pos.back() / tc.ratio) + 2U;
+        const auto kv = random_f(std::size_t{tc.rows} * 512U, -3.0F, 3.0F);
+        const auto sc = random_f(std::size_t{tc.rows} * 512U, -4.0F, 4.0F);
+        const auto rp = ropes(a::RopeKind::compressed, pos, tc.ratio);
+        const auto init_state = random_f(1024U, -2.0F, 2.0F);
+        const std::vector<std::uint32_t> init_valid{(tc.pos0 & 1ULL) != 0ULL ? 1U : 0U};
+
+        Dev<float> dkv(kv), dsc(sc);
+        Dev<std::uint64_t> dpos(pos);
+        Dev<a::RopeRow> drp(rp);
+        Dev<std::uint8_t> kvc_ref(max_slot * a::kKvEntryBytes), kvc_bulk(max_slot * a::kKvEntryBytes);
+        Dev<std::uint8_t> ixc_ref(max_slot * a::kIdxEntryBytes), ixc_bulk(max_slot * a::kIdxEntryBytes);
+
+        // Reference: repeated 8-row calls with ping-pong carry buffers.
+        Dev<float> st_a(init_state), st_b(1024U);
+        Dev<std::uint32_t> sv_a(init_valid), sv_b(1U);
+        bool cur = false;
+        for (unsigned r0 = 0; r0 < tc.rows; r0 += 8U) {
+            const unsigned n = std::min(8U, tc.rows - r0);
+            g::CompressView v{};
+            v.ratio = tc.ratio; v.rows = n;
+            v.kv = dkv.p + std::size_t{r0} * 512U;
+            v.score = dsc.p + std::size_t{r0} * 512U;
+            v.norm = dcnorm.p; v.wk = dwk.p; v.knorm = dknorm.p;
+            v.rope = drp.p + r0; v.pos = dpos.p + r0;
+            v.state_in = cur ? st_b.p : st_a.p; v.state_valid_in = cur ? sv_b.p : sv_a.p;
+            v.state_out = cur ? st_a.p : st_b.p; v.state_valid_out = cur ? sv_a.p : sv_b.p;
+            v.kv_cache = kvc_ref.p; v.idx_cache = ixc_ref.p;
+            g::enqueue_compress(v, nullptr);
+            cur = !cur;
+        }
+        // Bulk: one call.
+        Dev<float> bst_in(init_state), bst_out(1024U);
+        Dev<std::uint32_t> bsv_in(init_valid), bsv_out(1U);
+        g::CompressView vb{};
+        vb.ratio = tc.ratio; vb.rows = tc.rows;
+        vb.kv = dkv.p; vb.score = dsc.p;
+        vb.norm = dcnorm.p; vb.wk = dwk.p; vb.knorm = dknorm.p;
+        vb.rope = drp.p; vb.pos = dpos.p;
+        vb.state_in = bst_in.p; vb.state_valid_in = bsv_in.p;
+        vb.state_out = bst_out.p; vb.state_valid_out = bsv_out.p;
+        vb.kv_cache = kvc_bulk.p; vb.idx_cache = ixc_bulk.p;
+        g::enqueue_compress_bulk(vb, nullptr);
+        check(hipDeviceSynchronize());
+
+        expect(same(kvc_ref.get(), kvc_bulk.get()), std::string(tc.name) + ": kv_cache");
+        expect(same(ixc_ref.get(), ixc_bulk.get()), std::string(tc.name) + ": idx_cache");
+        if (tc.ratio == 2U) {
+            const auto ref_st = cur ? st_b.get() : st_a.get();
+            const auto ref_sv = cur ? sv_b.get() : sv_a.get();
+            const auto got_sv = bsv_out.get();
+            expect(same(ref_st, bst_out.get()), std::string(tc.name) + ": state_out");
+            expect(ref_sv == got_sv && got_sv[0] == tc.expect_valid, std::string(tc.name) + ": state_valid_out");
+        }
+    }
+    }
+    g::set_compress_fast(-1);
+    std::printf("bulk window_write and compress == per-window calls (ratio 1 & 2, fast 0 & 1, even/odd, wrap, carry)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1254,7 +1434,8 @@ int main() {
                 for (unsigned heads : {32U, 64U})
                     for (bool fused : {false, true}) slab_attention(rows,heads,fused);
             for (unsigned rows : {65U, 128U, 256U}) { caches(1,519,0,rows); caches(2,519,0,rows); }
-            index_and_select(90,65,1,64,8,8,false);
+            for (unsigned rows : {1U, 8U, 9U, 64U, 65U, 128U, 256U})
+                index_and_select(518, rows, 1, 64, 8, 8, false);
             std::puts(failures==0?"large attention slab checks PASS":"FAILED");
             return failures?1:0;
         }
@@ -1288,6 +1469,15 @@ int main() {
         index_and_select(4000, 2, 1, 64, 8, 8, false);                                          // small pool parameters
         index_and_select(9000, 2, 1, 64, 8, 8, false);                                          // two-level selection, small k
         index_and_select(4600, 3, 1, a::kTopK, a::kCandBlocks, a::kCandBlockSize, false);     // two slices, the last short
+        // candidate bit rows at the word boundaries (32 blocks per word): rows of one call on both sides of a word
+        index_and_select(255, 8, 1, 64, 8, 8, false);                                           // 32 blocks: one full word, threshold pass
+        index_and_select(259, 8, 1, 64, 8, 8, false);                                           // 32 and 33 blocks in one call
+        index_and_select(515, 8, 1, a::kTopK, a::kCandBlocks, a::kCandBlockSize, false);      // 64 / 65 blocks, every block taken
+        index_and_select(1029, 8, 2, 64, 8, 8, false);                                          // ratio 2: 64 / 65 blocks
+        index_and_select(8195, 8, 1, 64, 8, 8, false);                                          // two-level: 1024 / 1025 blocks (merge block 1)
+        index_and_select(16390, 8, 1, a::kTopK, a::kCandBlocks, a::kCandBlockSize, false);    // two-level, 2048 / 2049 blocks: the pool bound
+        index_filter_direct(259, 8, 1, a::kTopK, a::kCandBlocks, a::kCandBlockSize, false);   // direct across a word boundary
+        index_filter_direct(16390, 8, 1, a::kTopK, a::kCandBlocks, a::kCandBlockSize, false); // filter + compact at the pool bound
         index_filter_direct(99, 1, 1, a::kTopK, a::kCandBlocks, a::kCandBlockSize, false);    // direct, one row
         index_filter_direct(1023, 8, 2, a::kTopK, a::kCandBlocks, a::kCandBlockSize, false);  // direct, ratio 2, count 512
         index_filter_direct(511, 8, 1, a::kTopK, a::kCandBlocks, a::kCandBlockSize, false);   // direct at count = topk
@@ -1308,6 +1498,7 @@ int main() {
         attention(20, 2, 37, false);     // partial window and compressed keys in one tile
         attention(5000, 8, a::kTopK, false);
         segments();
+        bulk_window_and_compress();
         g::set_attention_lds_swizzle(1);
         for (const int bf : {0, 1}) {   // the swizzle with either tile choice (it permutes the f32 tiles only)
             g::set_attention_tile_f16(bf);

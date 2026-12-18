@@ -31,8 +31,9 @@ using LinearH = LinearT<half_bits>;
 using LayerH = LayerT<half_bits>;
 using HeadH = HeadT<half_bits>;
 
-LinearH load_linear(const SafeTensors& st, const std::string& prefix);  // prefix.weight / prefix.bias (F16)
-LayerH load_layer(const SafeTensors& st, int layer, const std::string& block_prefix = "decoder.transformer_blocks.");
+// F16 or F32 checkpoint. Paired only for the fused gated linear.
+LinearH load_linear(const SafeTensors& st, const std::string& prefix, bool paired = false);
+LayerH load_layer(const SafeTensors& st, int layer, const std::string& block_prefix = "decoder.transformer_blocks.", bool fused = false);
 HeadH load_head(const SafeTensors& st, const std::string& dec_prefix = "decoder.");
 
 // RoPE table of one call: per token, per pair, fp16 cos and fp16 sin (as the reference's cast table:

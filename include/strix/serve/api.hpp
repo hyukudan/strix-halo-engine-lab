@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 
+namespace strix { struct TokenSamplingPolicy; }
 namespace strix::dist { class Transport; }
 
 namespace strix::serve {
@@ -43,8 +44,8 @@ struct ApiMediaSpan {
 //  - Handles: an EmbedTable is keyed by handle, so every adapter of one service interns in the SAME
 //    session::EmbedInterner (one handle space per process). A request whose items come back with one handle
 //    for two digests is refused (500) instead of resolving rows of the wrong item.
-//  - Threads: one ApiService calls encode() of its adapters one at a time. An adapter shared by two services
-//    (or called by anything else) must synchronise itself.
+//  - Threads: concurrent requests may enter encode() and epoch() together. Each adapter synchronises
+//    its own backend and shared state.
 class ApiMediaAdapter {
 public:
     virtual ~ApiMediaAdapter() = default;
@@ -121,7 +122,11 @@ struct ApiConfig {
     const dist::Transport* pair_transport = nullptr; // outlives ApiService
     std::string model_id = "qwen3.8-flash-next";
     std::uint32_t default_max_tokens = 4096;
+    std::uint32_t planner_max_tokens = 512;
     std::uint32_t http_slots = 0; // resolved capacity; zero leaves engine-specific headers unset
+    bool thinking_loop_guard = false;  // greedy and sampled thinking requests
+    std::string reasoning_closure_suffix = thinking_answer_separator;
+    bool numeric_reasoning_effort = false;
     bool default_thinking = true;            // the template's default (enable_thinking unset)
     // reasoning_effort values the family template renders with the reasoning block already closed (e.g. "no_think"):
     // like "none", they turn thinking off for the output parse; the effort itself still reaches the renderer.
@@ -201,6 +206,12 @@ struct ApiConfig {
     // Engine members added to /api/status (memory, slots, group) and lines added to /metrics.
     std::function<void(Json& status)> status_extra;
     std::function<std::string()> metrics_extra;
+    // Optional canonical status metadata (additive to strix-serve-status-v1).
+    std::string profile_name;     // e.g. "exact", "fast", "turbo", "quality"
+    std::string reference_class;  // e.g. "EXACT", "BASE"
+    std::function<std::optional<DeviceMemoryStatus>()> device_memory_provider;
+    std::function<std::optional<SpeculationStatus>()> speculation_provider;
+    std::function<std::optional<TransportStatus>()> transport_provider;
     // POST /admin/drain (authenticated): stop admitting and finish what runs; /health answers 503 "draining" after it.
     // Optional engine notification; shared admission draining is always installed.
     std::function<void()> on_drain;
@@ -226,6 +237,8 @@ struct ApiConfig {
     // selects false process-wide. An explicit seed (0 included) and temperature 0 are never affected.
     bool random_omitted_seed = true;
     double maximum_temperature = 2.0;
+    std::uint64_t maximum_seed = INT64_MAX;
+    std::uint32_t minimum_prompt_tokens = 0; // zero keeps the engine's own admission check
     bool float_sampling_parameters = false;
     bool strict_context_limit = false;
     bool strict_request_json = false;
@@ -255,8 +268,14 @@ struct ApiConfig {
     std::function<std::optional<Json>(const HttpRequest&)> route_data = {};
     // Media input: see ApiVisionConfig. Default: no adapter, nothing changes.
     ApiVisionConfig vision = {};
-
+    // Must match the family parser, including any suffix supplied by the template.
+    std::string reasoning_end_marker = "</think>";
 };
+
+// Bind the serial CLI sampling contract to a generation service. A temperature
+// inferred from startup filters must be re-evaluated after request overrides.
+[[nodiscard]] std::optional<double> serial_temperature_override(const TokenSamplingPolicy&, bool explicit_temperature);
+void configure_serial_sampling(ApiConfig&, const TokenSamplingPolicy&, bool explicit_temperature);
 
 // OpenAI-compatible (/v1/chat/completions, /v1/completions, /v1/responses, /v1/models) and Anthropic-compatible
 // (/v1/messages) endpoints over one generation queue, plus /health, /metrics (Prometheus text),

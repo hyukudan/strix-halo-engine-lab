@@ -1,28 +1,127 @@
-# Qwen4-35B-A3B weight packs
+<a id="qwen4-35b-a3b-weight-packs"></a>
+
+# Qwen4-35B-A3B
 
 The Qwen4 converter takes a local BF16 release directory and writes a GGUF target.
-Use `--mtp-out FILE` to emit a separate MTP drafter. Keep the matching drafter with
-the selected target and check the effective configuration before comparing CLI and HTTP.
+Use the pinned 1207 sidecar for automatic MTP. The converter's `--mtp-out FILE`
+writes a checkpoint-derived sidecar, while automatic MTP checks the 1207 identity.
 The HIP route admits this model without a switch, and its HTTP server reports the model name `qwen4-35b-a3b`
 (`--http-model-id NAME` overrides it). CUDA builds still require `STRIX_QWEN_DESCRIBED_MODELS=qwen4-35b-a3b`.
 See [two-node inference](../engine/serve/two-node.md#qwen4-replicas-and-paired-prefill)
 for replica admission and paired prefill.
 
+## Prepare a Q4_K target
+
+Use the official BF16 `Qwen/Qwen4-35B-A3B` text checkpoint. Revision `849378c8` is the
+text checkpoint recorded in the [BF16 fixture manifest](../../tools/qwen4/golden-bf16/manifest.json).
+Keep the config, tokenizer metadata, index and safetensors shards together in `HF_DIR`.
+The [converter](../../tools/qwen4/convert.py) needs Python 3 and NumPy.
+
+```sh
+python3 tools/qwen4/convert.py HF_DIR qwen4-35b-a3b-q4_k.gguf --pack q4_k --plan-only
+python3 tools/qwen4/convert.py HF_DIR qwen4-35b-a3b-q4_k.gguf --pack q4_k --receipt qwen4-q4_k.json
+```
+
+The plan prints the output tensor sizes. Leave disk space for the input checkpoint,
+the planned GGUF plus header and padding, and the 1207 sidecar if serving. Conversion
+reads safetensors by tensor and needs host memory for the active tensor and its
+quantization buffers. The receipt records tensor bytes and the output file SHA-256. The
+Q4_K target fits on a 128 GiB Strix Halo node in the documented regime. Context and
+HTTP slots consume additional memory.
+
+### Native context on HIP
+
+The model declares 1,048,576 positions. Above 262,144, request the complete capacity
+with `--context 1048576 --unqualified-context` and verify the
+[native rotary contract](../getting-started/engine-reference.md#command-line) in
+`--print-effective-config`. The CLI and HTTP server check the checkpoint geometry
+before admitting the request. The resulting `longer_context_qualified` value is
+`false`. Host admission alone establishes neither memory fit nor long-context quality.
+Reserve space for generation within the requested capacity.
+
+## Generate from the CLI
+
+[Build the three HIP tools](../getting-started/README.md#build) and
+[tokenize a prompt](../getting-started/README.md#prepare-token-ids) into `prompt.ids`.
+For target-only generation, run:
+
+```sh
+./build/strix-hip-decode-token qwen4-35b-a3b-q4_k.gguf --prompt-ids prompt.ids --generate 64 --no-mtp
+```
+
+For automatic MTP, place the pinned file in `MTP/` beside the target, then run
+with at least 17 prompt IDs and omit `--no-mtp`. If automatic MTP is selected,
+startup refuses a missing or mismatched 1207 file. The published relayout and
+its receipt are available from the [1207 sidecar release](https://huggingface.co/hyukudan/Qwen4-35B-A3B-MTP-Q8_0).
+Check the [runtime pin](../../include/strix/qwen35/mtp/mtp_draft_profiles.hpp) before launching.
+
+```sh
+hf download hyukudan/Qwen4-35B-A3B-MTP-Q8_0 qwen4-35b-a3b-mtp-1207-q8_0.gguf --local-dir MTP
+wc -c MTP/qwen4-35b-a3b-mtp-1207-q8_0.gguf
+sha256sum MTP/qwen4-35b-a3b-mtp-1207-q8_0.gguf
+```
+
+Expected size is 926,117,504 bytes. Expected SHA-256 is
+`ba542b5c2c3e7809faf292d334530c95cfff6e5ebf9cd3eecdea1302df874822`.
+
+## Start HTTP
+
+The ordinary HIP HTTP route needs the pinned sidecar and a startup calibration
+prompt with at least 17 IDs from the target tokenizer. Use representative plain
+text and the [same tokenization procedure](../getting-started/README.md#prepare-token-ids)
+to create `calibration.ids`. On the first launch, model loading and golden
+calibration run before the listener starts. Allow time for both and wait for the
+listener message. The calibration input is local to startup.
+
+In the server terminal, run:
+
+```sh
+./build/strix-serve --model qwen4-35b-a3b --asset qwen4-35b-a3b-q4_k.gguf \
+  --bind 127.0.0.1 --port 8080 -- --prompt-ids calibration.ids --generate 64
+```
+
+In a second terminal, send a request after the listener starts:
+
+```sh
+curl -fsS http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Name two moons of Mars."}],"max_tokens":64,"temperature":0}'
+```
+
+The response contains the generated answer in `choices[0].message.content`.
+If startup refuses the drafter or calibration route, check the sidecar path and
+hash and count the whitespace-separated IDs with `wc -w < calibration.ids`.
+
+## Tier defaults
+
+The [model manifest](../../models/qwen4-35b-a3b.toml) selects EXACT for an
+omitted profile on both launchers. Direct HIP decode selects EXACT when the
+GGUF metadata identifies this target, including target-only generation.
+Unidentified assets retain the native FAST fallback. Use `--profile fast`
+to request FAST explicitly. Add `--print-effective-config`
+to inspect the selected route. See [launcher and native profile rules](../toggles.md#profiles-and-automatic-admission).
+
+## Weight packs
+
 | Pack | Stored weights | Selection |
 | --- | --- | --- |
+| Q4_K | Q4_K routed gate/up, Q5_1 down and the Q8_0 pack defaults for the other roles | Build with `--pack q4_k`. |
 | Q8_0 | Existing Q8_0 pack and its declared PLE storage | Supply the model file for the incumbent EXACT route. |
 | G5 (`qwen4-udplus-g5-q5ple-v1`) | Q5_K routed gate/up, copied Q5_K or Q6_K routed down, and a Q5_1 PLE n-gram table | The HIP TURBO launcher preset selects the adjacent `qwen4fix4-g5.gguf` when present. |
 | UD+5 (`qwen4-udplus-q5ple-v1`) | Q4_K routed gate/up in blocks 0–23. Later gate/up are Q5_K. | Supply the asset explicitly. TURBO qualification remains pending. |
+| G5 with a Q8_0 table (`qwen4-udplus-g5-q8ple-v1`) | The G5 pack with the PLE n-gram table in Q8_0 (136 bytes per row instead of 96) | Supply the asset explicitly. Build it from a G5 file with `--repack-ple`. Qualification is pending. |
+| UD+5 with a Q8_0 table (`qwen4-udplus-q8ple-v1`) | The UD+5 pack with the PLE n-gram table in Q8_0 | Supply the asset explicitly. Qualification is pending. |
 | Q8HC (`qwen4-strix-q8hc-v1`) | Q8_0 experts, dense weights, indexer and PLE. Block and output HC mixers are BF16. Norms, routing and other declared auxiliaries keep FP32. | Build with the recipe-capable converter and supply the asset explicitly. FAST qualification is pending. |
 | H32 (`qwen4-h32-iq4-nl-v1`) | Rotated IQ4_NL for all routed expert roles with a shared signed Hadamard basis | Explicit HIP TURBO candidate when the H32 pack binding is available. |
 
 ## Run the G5 preset
 
 Place `qwen4fix4-g5.gguf` beside the supplied asset and select the HIP preset through
-the launcher.
+the launcher. These commands use target-only generation for the pack comparison.
 
 ```sh
-strix run qwen4-35b-a3b --backend hip --profile turbo --asset MODEL.gguf
+strix run qwen4-35b-a3b --backend hip --profile turbo --asset MODEL.gguf -- \
+  --prompt-ids prompt.ids --generate 64 --no-mtp
 ```
 
 The launcher projects `--turbo-profile-model` and `--turbo-profile-model-pack`. The
@@ -34,12 +133,12 @@ For an explicit TURBO pack comparison, pass the native weight selection after th
 launcher's `--` separator.
 
 ```sh
-strix run qwen4-35b-a3b --backend hip --profile turbo --asset CANDIDATE.gguf -- --turbo-weights native
+strix run qwen4-35b-a3b --backend hip --profile turbo --asset CANDIDATE.gguf -- \
+  --prompt-ids prompt.ids --generate 64 --no-mtp --turbo-weights native
 ```
 
 Explicit `--turbo-weight-bits`, `--turbo-weights-pack` and
-`--turbo-weights-profile-pack` also keep the supplied GGUF. Keep the pack and its
-matching drafter fixed when changing a runtime switch.
+`--turbo-weights-profile-pack` also keep the supplied GGUF. Keep the pack and drafter setting fixed when changing a runtime switch.
 
 ## Build G5 and the Q8HC quality candidate
 
@@ -65,6 +164,25 @@ python3 tools/qwen4/convert.py HF_DIR qwen4fix4-g5.gguf --pack q4_k --ple-type q
   --take-from EXPERTS-1.gguf,EXPERTS-2.gguf --reuse UDPLUS.gguf --expert-raise gate_up:q5_k@0-23
 ```
 
+### Change only the PLE table
+
+`--repack-ple` writes a pack with another storage type for the PLE n-gram table and copies every
+other byte. The table is stored from BF16 values: those of the pack itself when its table is BF16,
+or those of `--ple-source`, a file of the same checkpoint with a BF16 table. Before writing, the
+converter stores sampled source rows in the pack's current table type and compares them with the
+pack's rows, so a table of another checkpoint is refused. `--ple-stats` records the storage error
+of the written table against BF16, for the whole table and for each n-gram head. `--jobs N` sets
+the worker threads. The bytes do not depend on it.
+
+```sh
+python3 tools/qwen4/convert.py --repack-ple qwen4fix4-g5.gguf qwen4fix4-g5-q8ple.gguf   --ple-type q8_0 --ple-source QWEN4_BF16.gguf --ple-stats --jobs 16 --receipt g5-q8ple.json
+```
+
+The result equals the bytes of the [g5-q8ple recipe](../../tools/qwen4/recipes/README.md) and
+admits as `qwen4-udplus-g5-q8ple-v1`. Stored table sizes for the 160,003,086-row table of
+128 elements: BF16 40.96 GB, Q8_0 21.76 GB, Q5_1 15.36 GB, IQ4_NL 11.52 GB (256, 136, 96 and
+72 bytes per row; a token reads 16 rows).
+
 The recipe chooses the formats for the whole target. Its optional
 `--mtp-out` emits the standard Q8_0 sidecar. The HIP Q8HC candidate uses the file-backed
 PLE lookup for its Q8_0 table.
@@ -81,15 +199,21 @@ engine never fetches the drafter. It has two arms.
 
 | Arm | Selected by | Route | Effect |
 |---|---|---|---|
-| speculation | `--dflash-speculate`, or `--dflash` under `--profile fast` / `turbo` (and no `--profile`) on the MTP route | MTP verify window, CLI and HTTP | each target pass commits `1 + accepted` tokens |
+| speculation | `--dflash-speculate`, or `--dflash` under `--profile fast` / `turbo` on the MTP route | MTP verify window, CLI and HTTP | each target pass commits `1 + accepted` tokens |
 | acceptance | `--dflash-score-only`, or `--dflash` under `--profile exact` / `quality` | serial (`--no-mtp`), CLI only | proposals scored, never verified |
 
 ```sh
 # speculation (MTP route, drafter bundle beside the model)
-strix-hip-decode-token MODEL.gguf $(cat prompt.ids) --generate 256 --dflash DIR
+strix-hip-decode-token MODEL.gguf --prompt-ids prompt.ids --generate 256 --profile fast --dflash DIR --dflash-speculate
 # acceptance arm, for an A/B of the same proposals without a verify window
-strix-hip-decode-token MODEL.gguf $(cat prompt.ids) --generate 256 --no-mtp --dflash DIR --dflash-score-only
+strix-hip-decode-token MODEL.gguf --prompt-ids prompt.ids --generate 256 --no-mtp --dflash DIR --dflash-score-only
 ```
+
+For a recognized target, omitting `--profile` selects EXACT. With MTP active, select the
+speculation arm explicitly to keep that tier. Use `--no-mtp` for the scoring arm.
+The [optional post-mix schedules](../engine/speculative/block-drafter-levers.md#post-mix-storage-copies-and-draft-width)
+remain off by default. Check `dflash_schedule_requests` in `--print-effective-config` and the
+live `strix-dflash-head/v1` receipt after shutdown.
 
 Status: implemented, compiled and host-tested. The tap row the checkpoint was trained on is
 **not established** (see [tap point](#tap-point)): no acceptance or speed number is published
@@ -118,8 +242,11 @@ the ids equal those of the same command without `--dflash`.
   accepted tail.
 - The window is sized from the proposals' learned per-row acceptance (external rows of the
   window controller).
-- HTTP: slot 0 (the server's own request state) carries the drafter. The other slots and their
-  cohort windows keep the MTP drafts. A request served from the prefix cache starts without
+- HTTP with `--dflash-speculate --http-batch N` (N > 1) on one device allocates a separate
+  drafter, tap store and width controller per admitted slot, including lazy slots. The second
+  slot probe includes the replica cost. This is a qualification route pending native parity.
+  Automatic capacity, implicit speculation, baseline and split execution keep the drafter on slot 0 only.
+  A request served from the prefix cache starts without
   the taps of the restored rows: its cycles keep the MTP drafts until the rows it computes
   cover the drafter's context, then the drafter proposes again.
 - Refused by name: `--no-mtp` (use `--dflash-score-only`), sampling, `--mtp-copy-wide-rows`,
@@ -150,7 +277,10 @@ the ids equal those of the same command without `--dflash`.
   (`context_rows` in the binding record), so a tiled prompt block stores only its last
   context rows (and the sequence start), and a committed row without taps (a restored
   prefix) delays the drafter until the stored rows cover its context instead of closing the
-  plane. The plane itself is still sized by the context (five BF16 rows of H per position).
+  plane. By default the allocation covers every context position with five BF16 rows
+  of H each. `STRIX_DFLASH_TAP_RING=1` requests bounded storage for a finite window.
+  Check `taps.ring` and `taps.bytes` in the exit receipt. This changes only the
+  drafter's raw feature storage. The target still needs its full state budget.
 - The drafter reads the pack's `token_embd.weight` and `output.weight` in place in their
   checkpoint layout: Q8_0, Q5_1, Q4_K, Q6_K, BF16, F16 or F32 rows. No copy of either
   table is built. The head reads the table once per call (one launch scores every proposal
@@ -162,9 +292,15 @@ the ids equal those of the same command without `--dflash`.
 - The shortlist head scores the static ids, the control ids and the hot-rare slots of
   `[drafter.policy.block_shortlist]` instead of every id, through the same head; a miss
   window returns a pass to the full head. A candidate's logit is the full head's logit of
-  that id. The model file turns it on under the fast and turbo profiles
-  (`default_on`); `STRIX_DFLASH_SHORTLIST_HEAD=0` restores the full head on every pass. The
-  policy values have no device receipt of the gain yet.
+  that id. It is opt-in: `STRIX_DFLASH_SHORTLIST_HEAD=1` under the fast and turbo profiles
+  (the model file declares `default_on = false`); unset or `0`, every pass scores the full
+  head. The lever has no device receipt of a throughput gain yet, it lowered acceptance on
+  the device run of the speculation arm, and a shortlist pass is never replayed from the
+  draft graph.
+- The drafter runs on its own device stream and records and replays its draft pass by
+  default; `STRIX_DFLASH_GRAPH=0` or `--no-graph` keeps every pass eager, as do `--baseline`
+  and a YaRN run while the switch is unset. A refused recording names its cause on stderr
+  ([block drafter levers](../engine/speculative/block-drafter-levers.md)).
 - The speculation arm binds the width planner of `[drafter.policy.burst]`: each round's
   verify width is planned from the pass's own selector probabilities and recorded; the plan
   shortens the proposal automatically with adaptive width after observing a verify cost.
@@ -183,8 +319,10 @@ the ids equal those of the same command without `--dflash`.
   ([pass carry](../engine/speculative/burst-depth-and-block-drafter-contract.md#pass-carry)).
   Both launches are the route's 8-row owner. No device receipt exists yet.
 - Every one of these changes proposals only: generated ids are the target's own.
-- Record at exit: `strix-dflash-head/v1` (the head, shortlist passes, full passes and the
-  reason of each fallback, hit rate, planned and applied width cuts, block rows tapped).
+- The speculation arm writes `strix-dflash-head/v1` at exit. Check the head, shortlist
+  hit rate, fallbacks, tap allocation and copy counts, and planned and applied width cuts.
+  With `STRIX_DFLASH_SURVIVAL_FEEDBACK=1` it also records conditional acceptance and
+  paired forecast errors at each reached depth in `survival_feedback.by_depth`.
 - `--dflash-rot-lut PACK` replaces the drafter's projection matrices with rot-lut images
   coded from `DIR/model.safetensors` (admitted by checkpoint digest; a layer is replaced
   whole). Calls of up to 16 rows use the integer evaluation, wider calls the FP16 tile
@@ -210,7 +348,7 @@ run per value on the same prompt and pack, and compare `tokens_per_round` and th
 accepted-length histogram of `strix-dflash-shadow/v1`:
 
 ```sh
-strix-hip-decode-token MODEL.gguf $(cat prompt.ids) --generate 256 --no-mtp --dflash DIR --dflash-score-only --dflash-tap mean
+strix-hip-decode-token MODEL.gguf --prompt-ids prompt.ids --generate 256 --no-mtp --dflash DIR --dflash-score-only --dflash-tap mean
 ```
 
 `block-input` reads the attention input mix of the next layer. The serial route runs a tapped

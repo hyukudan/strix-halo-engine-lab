@@ -1,4 +1,5 @@
 #include "xport/ds41_adapter.hpp"
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <iostream>
@@ -169,6 +170,28 @@ void run_prefill_case(bool joint_case, unsigned prefill_rank) {
 }
 
 int main() {
+    // At every possible park ordinal both workers have finished the same posts.
+    for (unsigned a = 0; a <= 8; ++a) {
+        for (unsigned b = 0; b <= 8; ++b) {
+            strix::xport::HalfSumProgress left, right;
+            for (unsigned unit = 0; unit < a + b; ++unit) {
+                const auto remaining = a + b - unit;
+                if (unit >= b && left.can_post(remaining, b, 3)) ++left.next_row;
+                if (unit >= a && right.can_post(remaining, a, 3)) ++right.next_row;
+                require(left.next_row == right.next_row);
+            }
+            require(left.next_row == std::min(3U, std::min(a, b)));
+        }
+    }
+    FakeCommunicator failed;
+    Values tx{}, rx{};
+    try {
+        strix::xport::ds41_exchange_half_sum(failed, 7U, tx.data(), rx.data(),
+            sizeof(Values), Tag{3, 11, 29}, [] { throw 42; });
+        require(false);
+    } catch (int error) {
+        require(error == 42 && failed.calls == std::vector<unsigned>{1, 3});
+    }
     for (unsigned prefill_rank = 0; prefill_rank < 2; ++prefill_rank) {
         run_prefill_case(false, prefill_rank);
         run_prefill_case(true, prefill_rank);

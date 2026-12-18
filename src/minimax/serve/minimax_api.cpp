@@ -1,11 +1,14 @@
 #include "minimax/serve/minimax_api.hpp"
 #include "minimax/serve/minimax_chat.hpp"
 #include "minimax/serve/minimax_tokenizer.hpp"
+#include "strix/serve/chat_template_kit.hpp"
+#include "strix/serve/model_sampling.hpp"
 #include "strix/serve/request_fields.hpp"
 #include "strix/serve/resident_plan.hpp"
 #include "strix/serve/token_memo.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -47,7 +50,9 @@ public:
         return tokenizer_.stream_bytes(id);
     }
     std::size_t vocab_size() const override { return metadata().vocab_size(); }
-    std::uint32_t find(std::string_view text) const override { return metadata().find(text); }
+    std::uint32_t find(std::string_view text) const override {
+        return tokenizer_.delegated ? tokenizer_.delegated->find(text) : std::numeric_limits<std::uint32_t>::max();
+    }
     TokenType type(std::uint32_t id) const override { return metadata().type(id); }
     std::uint32_t eos_token() const override { return tokenizer_.eos_id; }
 private:
@@ -57,32 +62,37 @@ private:
     }
     strix::minimax::serve::ApiTokenizer tokenizer_;
 };
-sv::AssistantOutput parse_output(const std::string& text) {
-    sv::AssistantOutput out;
-    out.tool_calls = sv::Json::array();
-    const auto close = text.find("</mm:think>");
-    if (close == std::string::npos) { out.content=text; return out; }
-    const auto open=text.find("<mm:think>");
-    const auto begin=open==std::string::npos || open>close ? 0 : open+10;
-    out.reasoning=text.substr(begin,close-begin);
-    out.content=text.substr(close+11);
-    while (!out.content.empty() && (out.content.front()=='\n' || out.content.front()==' ')) out.content.erase(out.content.begin());
-    return out;
+sv::AssistantOutput parse_output(const std::string& text, bool thinking, const sv::Json& tools) {
+    return sv::chat_kit::parse_namespaced_xml_output(text, thinking, "<mm:think>", "</mm:think>", "]<]minimax[>[", tools);
 }
 void validate(const sv::HttpRequest& request, const sv::Json& body) {
     if (request.path!="/v1/chat/completions" && request.path!="/v1/completions" &&
         request.path!="/v1/messages" && request.path!="/v1/responses") return;
-    sv::refuse_unexecuted(body,false,false);
+    sv::refuse_unexecuted(body,false,true);
     const auto refuse=[](const std::string& key) { throw sv::RequestFieldError(key,key+" is not supported by this server"); };
-    for (const char* key : {"ngram_draft","draft_depth_max","tool_draft","ngram_peers","thinking_budget","thinking_policy","max_thinking_tokens","state_cache"})
+    for (const char* key : {"ngram_draft","draft_depth_max","tool_draft","ngram_peers","state_cache"})
         if (const auto* v=body.find(key); v && !v->is_null()) refuse(key);
+    if (const auto* v=body.find("logit_bias"); v && !v->is_null() && (!v->is_object() || v->size()!=0U)) refuse("logit_bias");
     if (const auto* strix=body.find("strix"); strix && strix->is_object())
-        for (const auto& [key,value]:strix->as_object()) if (!value.is_null()) refuse("strix."+key);
+        for (const auto& [key,value]:strix->as_object()) {
+            if (value.is_null()) continue;
+            if (request.path!="/v1/completions" && (key=="thinking_policy" || key=="max_thinking_tokens" || key=="answer_room_tokens")) continue;
+            refuse("strix."+key);
+        }
     if (const auto* thinking=body.find("thinking"); thinking && !thinking->is_null()) {
-        if (!thinking->is_object()) refuse("thinking");
-        for (const auto& [key,value]:thinking->as_object()) if (key!="type" && !value.is_null()) refuse("thinking."+key);
+        if (request.path=="/v1/completions" || !thinking->is_object()) refuse("thinking");
+        for (const auto& [key,value]:thinking->as_object())
+            if (key!="type" && key!="budget_tokens" && !value.is_null()) refuse("thinking."+key);
         if (const auto* type=thinking->find("type"); type && !type->is_null() &&
             (!type->is_string() || (type->as_string()!="enabled" && type->as_string()!="disabled"))) refuse("thinking.type");
+        if (const auto* bt=thinking->find("budget_tokens"); bt && !bt->is_null()) {
+            if (!bt->is_number() || !sv::exact_integer(bt->number_source()) || *sv::exact_integer(bt->number_source())==0U)
+                throw sv::RequestFieldError("thinking.budget_tokens","thinking.budget_tokens must be a positive integer");
+        }
+    }
+    if (const auto* enable=body.find("enable_thinking"); enable && !enable->is_null()) {
+        if (request.path=="/v1/completions") refuse("enable_thinking");
+        if (!enable->is_bool()) throw sv::RequestFieldError("enable_thinking","enable_thinking must be a boolean");
     }
     if (request.path=="/v1/responses")
         if (const auto* reasoning=body.find("reasoning"); reasoning && reasoning->is_object())
@@ -101,13 +111,11 @@ void validate(const sv::HttpRequest& request, const sv::Json& body) {
     if (request.path=="/v1/completions") {
         const auto* prompt=body.find("prompt");
         if (!prompt || !prompt->is_string()) throw std::invalid_argument("prompt (string) required");
-        for (const char* key : {"messages","tools","tool_choice","chat_template_kwargs","reasoning_effort"})
+        for (const char* key : {"messages","tools","tool_choice","chat_template_kwargs","reasoning_effort","thinking_budget","thinking_policy","max_thinking_tokens"})
             if (const auto* value=body.find(key); value && !value->is_null()) refuse(key);
     }
     if (const auto* kw=body.find("chat_template_kwargs"); kw && kw->is_object())
         for (const auto& [key,value]:kw->as_object()) if (key!="thinking_mode" && key!="reasoning_effort" && !value.is_null()) refuse("chat_template_kwargs."+key);
-    if (const auto* thinking=body.find("thinking"); thinking && !thinking->is_null() && request.path!="/v1/messages") refuse("thinking");
-    if (const auto* enable=body.find("enable_thinking"); enable && !enable->is_null()) refuse("enable_thinking");
 }
 } // namespace
 
@@ -178,8 +186,19 @@ MinimaxApi::MinimaxApi(ApiTokenizer tokenizer, sv::GenerationQueue& queue, Minim
     config.sessions_enabled=shared_options->session_enabled;
     // An absent capability retains the legacy fixed-greedy API contract. Native
     // services supply an explicit capability and refuse unsupported sampling.
+    const bool native_samples = shared_options->engine_samples.value_or(false);
+    const bool has_vocab = static_cast<bool>(tokenizer.delegated);
     config.sampling_policy = !shared_options->engine_samples ? "greedy" :
         *shared_options->engine_samples ? "sampling-v1" : "reject";
+    if (native_samples && shared_options->model_description)
+        sv::apply_model_sampling_defaults(config, *shared_options->model_description);
+    config.engine_logit_transforms = true;
+    config.engine_sampled_transforms = native_samples;
+    config.engine_thinking_budget = has_vocab;
+    config.engine_sampled_thinking_budget = has_vocab && native_samples;
+    config.enforce_anthropic_thinking_budget = has_vocab;
+    config.reasoning_end_marker = "</mm:think>";
+    config.tool_call_marker = "]<]minimax[>[<tool_call>";
     config.compact_chat_envelope=true;
     config.timed_completion_envelope=true;
     config.exact_max_tokens=true;
@@ -193,7 +212,7 @@ MinimaxApi::MinimaxApi(ApiTokenizer tokenizer, sv::GenerationQueue& queue, Minim
     config.sse_progress_seconds=0;
     config.observe_expiry_seconds=0;
     config.stop_tokens.push_back(tokenizer.eos_id);
-    config.chat_extension_fields={"chat_template_kwargs","reasoning_effort","session"};
+    config.chat_extension_fields={"chat_template_kwargs","reasoning_effort","session","enable_thinking","thinking","thinking_budget","max_thinking_tokens","strix"};
     config.validate_request=[tokenizer](const sv::HttpRequest& request,const sv::Json& body) {
         validate(request,body);
         if (request.path=="/detokenize") return; // vocabulary metadata is checked by the shared operation
@@ -213,25 +232,43 @@ MinimaxApi::MinimaxApi(ApiTokenizer tokenizer, sv::GenerationQueue& queue, Minim
             if (const auto* v=kw->find("reasoning_effort"); v && v->is_string()) chat.reasoning_effort=v->as_string();
         }
         if (const auto* v=body.find("reasoning_effort"); v && v->is_string()) chat.reasoning_effort=v->as_string();
+        if (const auto* t=body.find("thinking"); t && t->is_object()) {
+            if (const auto* type=t->find("type"); type && type->is_string()) chat.thinking_mode=type->as_string();
+        }
         if (const auto* t=body.find("enable_thinking"); t && t->is_bool()) chat.thinking_mode=t->as_bool() ? "enabled" : "disabled";
+        const auto has_budget = [&] {
+            if (const auto* v=body.find("thinking_budget"); v && !v->is_null()) return true;
+            if (const auto* v=body.find("max_thinking_tokens"); v && !v->is_null()) return true;
+            if (const auto* s=body.find("strix"); s && s->is_object() && (s->find("thinking_policy") || s->find("max_thinking_tokens"))) return true;
+            if (const auto* t=body.find("thinking"); t && t->is_object() && t->find("budget_tokens") && !t->find("budget_tokens")->is_null()) return true;
+            return false;
+        }();
+        if (has_budget && (!chat.thinking_mode || *chat.thinking_mode == "adaptive")) chat.thinking_mode = "enabled";
         const auto* choice=body.find("tool_choice");
         const auto* type=choice && choice->is_object() ? choice->find("type") : choice;
         const bool off=type && type->is_string() && type->as_string()=="none";
         const auto* tools=body.find("tools");
+        const sv::Json* offered_tools = tools && tools->is_array() && !off ? tools : nullptr;
         sv::ApiChatPrompt prompt;
-        try { prompt.tokens=tokenizer.encode(render_minimax_chat(*messages,tools && tools->is_array() && !off ? tools : nullptr,chat)); }
+        prompt.thinking = chat.thinking_mode && *chat.thinking_mode == "enabled";
+        if (offered_tools) prompt.tools = *offered_tools;
+        try { prompt.tokens=tokenizer.encode(render_minimax_chat(*messages,offered_tools,chat)); }
         catch (const MinimaxChatError& error) { throw std::invalid_argument(error.what()); }
         return prompt;
     };
     config.prepare_job=[shared_options](const sv::HttpRequest&,const sv::Json& body,sv::GenerationJob& job) {
         if (job.sampling.temperature > 0.0) {
             const auto* session = body.find("session");
-            if (session && !session->is_null())
-                throw sv::RequestFieldError("temperature", "sessions require greedy selection");
+            if (session && !session->is_null()) {
+                const auto* explicit_temp = body.find("temperature");
+                if (explicit_temp && !explicit_temp->is_null())
+                    throw sv::RequestFieldError("temperature", "sessions require greedy selection");
+                job.sampling = {};
+            }
         }
         if (!shared_options->engine_samples) job.sampling = {};
     };
-    config.output_parser=[](const std::string& text,bool,const sv::Json&) { return parse_output(text); };
+    config.output_parser=[](const std::string& text,bool thinking,const sv::Json& tools) { return parse_output(text,thinking,tools); };
     config.tools_off_marker="]<]minimax[>[<tool_call>"; // tool_choice "none": a call block is withheld, not sent as text
     config.terminal_data=[shared_options](const sv::GenerationTicket& ticket) {
         const auto extra=shared_options->take_extra ? shared_options->take_extra(ticket) : std::nullopt;

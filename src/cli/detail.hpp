@@ -5,6 +5,8 @@
 
 #include <memory>
 
+namespace strix::device { struct Visible; }
+
 namespace strix::deploy {
 class FootprintProvider;
 class RouteProvider;
@@ -25,6 +27,8 @@ void validate_description(const model_registry::Entry&, const model_description:
 [[nodiscard]] std::string support_row(const support::Row&);
 [[nodiscard]] serve::Json describe(const model_registry::Entry&, const std::filesystem::path& path);
 [[nodiscard]] serve::Json devices();
+[[nodiscard]] std::string init_devices(std::string path);
+[[nodiscard]] std::string devices_toml(const std::vector<device::Visible>& detected);
 [[nodiscard]] serve::Json plan(const model_registry::Entry&, const Request&);
 [[nodiscard]] std::filesystem::path executable_directory();
 [[nodiscard]] bool executable_exists(const std::filesystem::path&);

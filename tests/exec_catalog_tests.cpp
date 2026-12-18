@@ -14,6 +14,11 @@
 #include <iostream>
 #include <stdexcept>
 
+namespace catalog_test {
+strix::cuda::arch::ModuleImages native_images();
+strix::cuda::arch::ModuleImages mixed_images();
+} // namespace catalog_test
+
 namespace {
 
 using namespace strix::exec;
@@ -114,7 +119,10 @@ void check_named_keys() {
     const auto w4a16 = cuda.find(nvfp4, sm120);
     require(w4a16.size() == 1 && w4a16.front()->launcher->symbol == "strix::cuda_core::nvfp4_dense_rows_multi" &&
             !w4a16.front()->capturable, "CUDA NVFP4 W4A16 multi launcher and scratch guard");
-    require(cuda.find(bf16, device::Capabilities{8, 9}).empty(), "unlisted CUDA arch");
+    require(cuda.find(bf16, device::Capabilities{8, 9}).size() == 1, "SM89 dense rows");
+    require(cuda.find(nvfp4, device::Capabilities{12, 1}).size() == 1 &&
+            cuda.find(nvfp4, device::Capabilities{12, 2}).empty() &&
+            cuda.find(nvfp4, device::Capabilities{8, 9}).empty(), "CUDA 12.x exact lookup");
     for (const auto& format : {weight::FormatId{"nvidia.nvfp4", 1},
                                weight::FormatId{"block.mxfp8.e4m3-e8m0.g32", 1}}) {
         const KernelKey tail{graph::Op::combine, "microscaled.packed_down_combine_tail.k8", format, f32_fma, r1};
@@ -148,7 +156,119 @@ void check_named_keys() {
     site.rows = 8;
     require(!gemv.front()->bind(site, arena) && fixture.calls == 1, "wrong row class must decline before binding");
     require(device::arch_mask("sm_120a") == device::ArchMask::sm120 &&
+            device::arch_mask("sm_121a") == device::ArchMask::sm121 &&
+            device::arch_mask("sm_121") == device::ArchMask::sm121 &&
+            device::arch_mask("sm_122") == device::ArchMask::none &&
             device::arch_mask("gfx0000") == device::ArchMask::none, "architecture mapping");
+}
+
+void check_target_images() {
+    using device::ArchMask;
+    using device::Capabilities;
+    using strix::cuda::arch::Feature;
+    using strix::cuda::arch::ModuleImages;
+    const auto& catalog = Catalog::builtin(Backend::cuda);
+    const auto entries = Catalog::builtin_entries(Backend::cuda);
+    const auto feature_only = catalog_test::native_images();
+    const auto linked = catalog_test::mixed_images();
+    require(!feature_only.sm89 && !feature_only.sm120 && !feature_only.sm121 && !feature_only.pdl &&
+            !feature_only.nvfp4.sm120 && feature_only.nvfp4.sm121,
+            "a feature object sees only its own native image");
+    require(linked.sm89 && linked.sm120 && !linked.sm121 && linked.pdl &&
+            !linked.nvfp4.sm120 && linked.nvfp4.sm121,
+            "a module inherits linked native images separately from real portable targets");
+    const ModuleImages all{true, true, true, {true, true}, true};
+    const Capabilities ada{8, 9, false, false, all};
+    const Capabilities sm120{12, 0, true, true, all};
+    const Capabilities sm121{12, 1, true, true, all};
+    require(device::arch_mask("sm_89") == ArchMask::sm89 && device::arch_mask("sm_121") == ArchMask::sm121 &&
+            device::arch_mask("sm_121a") == ArchMask::sm121 && device::arch_mask("sm_122") == ArchMask::none &&
+            device::arch_mask("sm_1200") == ArchMask::none, "exact CUDA target names");
+    const auto declared = [&](const KernelKey& key, Capabilities target) {
+        const auto match = catalog.find(key, target);
+        return match.size() == 1 ? match.front() : nullptr;
+    };
+    std::size_t portable = 0, native = 0, dependent = 0;
+    for (const auto& entry : entries) {
+        const auto& key = entry.key;
+        const auto feature = entry.launcher->feature;
+        const auto incumbent = catalog.find(key, sm120);
+        const auto next = catalog.find(key, sm121);
+        const auto older = catalog.find(key, ada);
+        require(incumbent.size() == 1 && incumbent.front() == &entry &&
+                declared(key, Capabilities{12, 0}) == &entry, "SM120 inventory and callbacks changed");
+        require(next.size() == 1 && next.front()->arch == ArchMask::sm121 &&
+                next.front()->identity.starts_with("cuda-sm121-") && next.front()->launcher == entry.launcher &&
+                next.front()->cost == entry.cost && next.front()->workspace == entry.workspace &&
+                next.front()->bind == entry.bind && next.front()->exact == entry.exact &&
+                declared(key, Capabilities{12, 1}) == next.front(), "SM121 variant metadata");
+        require(catalog.find(key, Capabilities{12, 2, true, true, all}).empty() &&
+                catalog.find(key, Capabilities{8, 6, false, false, all}).empty() &&
+                catalog.find(key, Capabilities{12, 1, true, true, ModuleImages{}}).empty(),
+                "unknown targets and missing module images must decline");
+        require(catalog.find(key, Capabilities{12, 1, true, true, linked}).empty() ==
+                    (feature != Feature::native_nvfp4) &&
+                catalog.find(key, Capabilities{12, 0, true, true, linked}).empty() ==
+                    (feature == Feature::native_nvfp4),
+                "feature-only and portable-only modules must remain distinct");
+        auto build = sm121;
+        build.module = ModuleImages{false, true, false, {true, false}, true};
+        require(catalog.find(key, build).empty(), "SM121 cannot borrow any SM120 image");
+        build = sm120;
+        build.module = ModuleImages{false, false, true, {false, true}, true};
+        require(catalog.find(key, build).empty(), "SM120 cannot borrow any SM121 image");
+        build = sm121;
+        build.module->nvfp4.sm121 = false;
+        require(catalog.find(key, build).empty() == (feature == Feature::native_nvfp4),
+                "only native arithmetic needs the feature-specific image");
+        build = sm121;
+        build.pdl = false;
+        require(catalog.find(key, build).empty() == (feature == Feature::pdl), "runtime PDL availability");
+        build = sm121;
+        build.module->pdl = false;
+        require(catalog.find(key, build).empty() == (feature == Feature::pdl), "module PDL availability");
+        if (feature == Feature::portable) {
+            ++portable;
+            require(older.size() == 1 && older.front()->arch == ArchMask::sm89 &&
+                    older.front()->identity.starts_with("cuda-sm89-") && older.front()->launcher == entry.launcher &&
+                    declared(key, Capabilities{8, 9}) == older.front(), "SM89 portable variant");
+        } else {
+            if (feature == Feature::native_nvfp4) ++native;
+            if (feature == Feature::pdl) ++dependent;
+            require(older.empty() && catalog.find(key, Capabilities{8, 9}).empty(),
+                    "SM89 cannot use PDL or native block scaling");
+        }
+    }
+    require(portable == 148 && dependent == 8 && native == 6, "CUDA launcher feature census");
+
+    const auto& hip = Catalog::builtin(Backend::hip);
+    Capabilities wave{};
+    wave.hip_arch = "gfx1151:xnack-";
+    wave.wave_size = 32;
+    const auto& first = Catalog::builtin_entries(Backend::hip).front();
+    const auto found = hip.find(first.key, wave);
+    require(found.size() == 1 && found.front() == &first, "qualified RDNA 3.5 target with feature suffix");
+    for (const auto invalid : {"gfx1151:xnack+:xnack-", "gfx1151:sramecc-:sramecc+", "gfx1151:gfx1152", "gfx1151:"}) {
+        wave.hip_arch = invalid;
+        require(hip.find(first.key, wave).empty() && device::arch_mask(invalid) == ArchMask::none &&
+                lowprec::device_for_gfx(invalid) == lowprec::Device::unknown,
+                "invalid target qualifiers cannot select an exact or family body");
+    }
+    wave.hip_arch = "gfx1151:sramecc-:xnack-";
+    require(hip.find(first.key, wave).size() == 1, "signed feature pairs retain the target identity");
+    wave.wave_size = 64;
+    require(hip.find(first.key, wave).empty(), "incompatible HIP wave");
+    wave.wave_size = 32;
+    wave.major = 12;
+    require(hip.find(first.key, wave).empty(), "conflicting backend facts");
+    wave.major = 0;
+    for (const auto name : {"gfx1150", "gfx1152", "gfx1153", "gfx1159", "gfx11510"}) {
+        wave.hip_arch = name;
+        require(hip.find(first.key, wave).empty(), "an ISA family cannot select the gfx1151 body");
+    }
+    require(device::arch_mask("gfx1150") == ArchMask::gfx1150 && device::arch_mask("gfx1152") == ArchMask::gfx1152 &&
+            device::arch_mask("gfx1153") == ArchMask::gfx1153 && device::arch_mask("gfx1159") == ArchMask::none,
+            "known and unknown RDNA targets");
 }
 
 void check_launchsite_cost_scratch() {
@@ -186,6 +306,19 @@ void check_operation_capabilities() {
         {graph::Op::linear, DecoderFormat::q8_0, f32_fma, Tier::exact, Device::unknown}).empty(),
         "unknown device must decline");
 
+    for (const auto sibling : {Device::rdna35, Device::gfx1150, Device::gfx1152, Device::gfx1153})
+        require(lowprec::operation_capabilities(
+            {graph::Op::linear, DecoderFormat::q8_0, f32_fma, Tier::exact, sibling}).empty(),
+            "a hardware class alone cannot advertise exact gfx1151 operations");
+    for (const auto target : {Device::sm_89, Device::sm_120, Device::sm_121}) {
+        const auto rows = lowprec::operation_capabilities(
+            {graph::Op::linear, DecoderFormat::q8_0, f32_fma, Tier::exact, target});
+        const auto prefix = target == Device::sm_89 ? "cuda-sm89-" :
+                            target == Device::sm_120 ? "cuda-sm120-" : "cuda-sm121-";
+        require(!rows.empty() && std::all_of(rows.begin(), rows.end(), [&](const auto& row) {
+            return row.identity.starts_with(prefix);
+        }), "exact CUDA operation identity");
+    }
     const auto trellis = lowprec::operation_capabilities(
         {graph::Op::linear, DecoderFormat::exl3_transport, f32_fma, Tier::exact, Device::gfx1151});
     require(trellis.size() == 1 && trellis.front().identity == "g4-exl3-v1" &&
@@ -211,6 +344,31 @@ void check_add() {
     Catalog custom;
     custom.add(entries.first(1));
     const auto prior = custom.find(entry.key, entry.arch);
+    auto other_target = entry;
+    other_target.arch = device::ArchMask::sm121;
+    other_target.identity = "cuda-sm121-test-v1";
+    auto overlap = other_target;
+    overlap.arch = device::ArchMask::sm121 | device::ArchMask::sm89;
+    overlap.identity = "cuda-ambiguous-test-v1";
+    const std::array ambiguous{other_target, overlap};
+    try {
+        custom.add(ambiguous);
+        throw std::runtime_error("overlapping targets accepted");
+    } catch (const std::invalid_argument&) {
+        require(custom.find(entry.key, overlap.arch).empty(), "failed variant addition was partially published");
+    }
+    custom.add(std::span{&other_target, 1U});
+    require(custom.find(entry.key, other_target.arch).front() == &other_target && custom.size() == 1 &&
+            custom.find(entry.key, entry.arch | other_target.arch).front() == &entry && prior.front() == &entry,
+            "disjoint target variants keep original spans, key count and fixed-mask preference");
+    auto reused = other_target;
+    reused.arch = device::ArchMask::sm89;
+    try {
+        custom.add(std::span{&reused, 1U});
+        throw std::runtime_error("duplicate implementation identity accepted");
+    } catch (const std::invalid_argument&) {
+        require(custom.find(entry.key, reused.arch).empty(), "reused identity was published");
+    }
     auto other_math = entry;
     other_math.key.math = Math::ieee_cr;
     auto other_revision = entry;
@@ -245,6 +403,7 @@ int main() {
         check_entries(Backend::cuda, device::ArchMask::sm120, device::ArchMask::gfx1151, 162, 54);
         check_entries(Backend::hip, device::ArchMask::gfx1151, device::ArchMask::sm120, 134, 25);
         check_named_keys();
+        check_target_images();
         const strix::ExecutionLauncher native{.key = "fixture", .implementation_identity = 1U,
             .function = [](const strix::ExecutionDispatchContext&, void*) {}};
         using strix::SerialOp;

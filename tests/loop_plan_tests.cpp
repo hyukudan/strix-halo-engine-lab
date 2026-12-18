@@ -1,5 +1,6 @@
 // LoopPlan, the [loop] model section, the multi-valued lever rule, the quality tier and the --loop resolver.
 //   strix-loop-plan-tests SOURCE_DIR
+#include <algorithm>
 #include "strix/cli/cli.hpp"
 #include "strix/core/loop_spec.hpp"
 #include "strix/lever.hpp"
@@ -80,6 +81,17 @@ void plan() {
         check(runtime.state_slot(old.physical_layer, old.pass) == legacy_slot(old.physical_layer, old.pass),
               "per-pass state slot");
     }
+    for (unsigned passes = 1U; passes <= 8U; ++passes) {
+        const core::LoopPlan trunk{64, 24, 40, passes};
+        std::vector<unsigned> seen(trunk.visits());
+        for (const auto& visit : trunk.schedule()) {
+            const unsigned slot = trunk.trunk_first_slot(visit);
+            check(slot < seen.size() && ++seen[slot] == 1U, "every visit owns distinct storage");
+            if (!visit.pass) check(slot == visit.physical_layer, "the native coda keeps its slot");
+            else check(slot == 64U + (visit.pass - 1U) * 16U + visit.physical_layer - 24U, "extra pass order");
+        }
+        check(std::ranges::all_of(seen, [](unsigned n) { return n == 1U; }), "trunk-first layout has no holes");
+    }
     check(runtime.order() == "0..5, (6..17)*3, 18..23", "order string");
     check(core::LoopPlan::flat(64).order() == "0..63" && core::LoopPlan::flat(64).visits() == 64, "flat plan");
     check(core::LoopPlan{4, 0, 4, 2}.order() == "(0..3)*2", "whole-trunk loop");
@@ -89,6 +101,10 @@ void plan() {
     bool threw = false;
     try { (void)runtime.state_slot(5, 1); } catch (const std::out_of_range&) { threw = true; }
     check(threw, "a prelude layer has one pass");
+    check(shared.trunk_first_slot(shared.visit(40)) == 24U, "shared storage still aliases pass zero");
+    threw = false;
+    try { (void)runtime.trunk_first_slot({6, 2, 6}); } catch (const std::out_of_range&) { threw = true; }
+    check(threw, "an inconsistent visit must not select another pass's state");
 }
 
 md::ModelDescription model(std::string_view tail) {
@@ -170,7 +186,17 @@ void resolver() {
     check(loop::resolve(qwen, Name::fast, "auto", nullptr).passes == 1, "auto outside quality");
     check(loop::resolve(ink, Name::quality, nullptr, nullptr).passes == 3, "Inkling quality keeps native");
     check(loop::resolve(qwen, Name::fast, "3", nullptr).plan.order() == "0..7, (8..15)*3, 16..23", "explicit plan");
-    refuses("launch admission", "no engine executes", [&] { loop::admit(loop::resolve(qwen, Name::fast, "3", nullptr)); });
+    loop::admit(loop::resolve(qwen, Name::fast, "3", nullptr), true);
+    refuses("launch admission", "common launchers", [&] { loop::admit(loop::resolve(qwen, Name::fast, "3", nullptr)); });
+    // The refusal names the launcher gap and the native entry point; it never claims that no engine runs the depth.
+    refuses("launch admission names the native entry point", "strix-hip-qwen35-decode --loop N --loop-spec",
+            [&] { loop::admit(loop::resolve(qwen, Name::fast, "3", nullptr)); });
+    try {
+        loop::admit(loop::resolve(qwen, Name::fast, "3", nullptr));
+    } catch (const std::invalid_argument& e) {
+        check(std::string_view(e.what()).find("no engine executes") == std::string_view::npos,
+              "a run-time depth refusal does not deny the native engine binding");
+    }
     loop::admit(loop::resolve(ink, Name::fast, "3", nullptr));
     check(!loop::resolve(qwen, Name::fast, nullptr, nullptr).reported(), "default decisions are not reported");
     check(loop::resolve(qwen, Name::quality, nullptr, nullptr).reported(), "quality decisions are reported");
@@ -198,6 +224,12 @@ void tiers() {
     std::vector<std::string> args;
     preset.append_options(args);
     check(args.size() >= 2 && args[0] == "--profile" && args[1] == "fast", "engines receive the base tier");
+    auto inspection = preset.config;
+    loop::launch(&description, Name::quality, "2").report(inspection);
+    check(inspection.find("profile_requested")->as_string() == "quality" &&
+          inspection.find("arithmetic_base")->as_string() == "fast" &&
+          inspection.find("quality")->find("reason")->as_string() == "depth-binding-unavailable" &&
+          !inspection.find("quality")->find("effective")->as_bool(), "inspection discloses an unbound plan");
     check(loop::launch(&description, Name::quality, "").passes == 2, "launcher reads presets.quality.loop");
     check(loop::launch(&description, std::nullopt, "").passes == 1, "default tier keeps native depth");
     check(loop::launch(nullptr, std::nullopt, "1").passes == 1, "no description: depth 1");

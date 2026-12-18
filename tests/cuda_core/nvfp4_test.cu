@@ -1,6 +1,8 @@
 // NVFP4 (TURBO weights): converter vs host RTN reference, GEMV vs host dequant reference, rows 1..32 bitwise row
 // invariance, and a bandwidth microbench on the 27B shapes. Run: cuda_core_nvfp4_test [--bench-only|--test-only].
 // Cross-kernel weight read-ahead (bitwise + cold chain timing): cuda_core_nvfp4_test --readahead [rows] [window us] [reps].
+// Split-K finish with the RMSNorm tail (bitwise vs the two launches, eager and graph replays): --norm-tail.
+// NVFP4 -> f16 prefill operand expansion (bitwise vs the host dequant in k-fragment order): --expand.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -559,6 +561,27 @@ static void clone_weight(const cc::DenseWeight& src, cc::DenseWeight& dst, std::
     dst.data = p;
 }
 
+// Sinks of a graph (nodes nothing depends on): the read-ahead lane keeps them at main chain + one side branch.
+static std::size_t graph_sinks(cudaGraph_t g) {
+    std::size_t n = 0, ne = 0;
+    CK(cudaGraphGetNodes(g, nullptr, &n));
+    std::vector<cudaGraphNode_t> nodes(n);
+    CK(cudaGraphGetNodes(g, nodes.data(), &n));
+#if CUDART_VERSION >= 13000
+    CK(cudaGraphGetEdges(g, nullptr, nullptr, nullptr, &ne));
+    std::vector<cudaGraphNode_t> from(ne), to(ne);
+    std::vector<cudaGraphEdgeData> data(ne);  // PDL edges carry edge data: reading them without it is refused
+    CK(cudaGraphGetEdges(g, from.data(), to.data(), data.data(), &ne));
+#else
+    CK(cudaGraphGetEdges(g, nullptr, nullptr, &ne));
+    std::vector<cudaGraphNode_t> from(ne), to(ne);
+    CK(cudaGraphGetEdges(g, from.data(), to.data(), &ne));
+#endif
+    std::size_t sinks = 0;
+    for (cudaGraphNode_t v : nodes) sinks += std::find(from.begin(), from.end(), v) == from.end() ? 1 : 0;
+    return sinks;
+}
+
 static void test_readahead(std::uint32_t rows, unsigned long long win_ns, int reps, bool pdl) {
     constexpr int S = 3;
     std::mt19937 rng(777);
@@ -611,7 +634,7 @@ static void test_readahead(std::uint32_t rows, unsigned long long win_ns, int re
     chain();
     CK(cudaStreamSynchronize(s));
     struct Arm {
-        std::size_t nodes = 0;
+        std::size_t nodes = 0, sinks = 0;
         std::uint64_t bytes = 0;
         double us = 0;
         std::vector<float> out;
@@ -625,6 +648,7 @@ static void test_readahead(std::uint32_t rows, unsigned long long win_ns, int re
         CK(cudaStreamEndCapture(s, &g));
         arm[m].bytes = cc::nvfp4_take_readahead_bytes();
         CK(cudaGraphGetNodes(g, nullptr, &arm[m].nodes));
+        arm[m].sinks = graph_sinks(g);
         cudaGraphExec_t ge;
         CK(cudaGraphInstantiate(&ge, g, 0));
         for (const Set& t : sets)
@@ -683,8 +707,12 @@ static void test_readahead(std::uint32_t rows, unsigned long long win_ns, int re
     const bool added = eligible ? arm[0].bytes == 0 && arm[1].bytes > 0 && arm[1].nodes == arm[0].nodes + (3 * S - 1)
                                 : arm[0].bytes == 0 && arm[1].bytes == 0 && arm[1].nodes == arm[0].nodes;
     expect(same, "read-ahead: graph outputs bitwise equal off vs on");
+    // STRIX_CUDA_READAHEAD_LANE (default on): the side nodes form one chain, so the graph ends in 2 sinks, not 1 + nodes.
+    if (eligible)
+        expect(arm[0].sinks == 1 && arm[1].sinks == 2, "read-ahead lane: one side branch (2 graph sinks with read-ahead, 1 without)");
     expect(added, eligible ? "read-ahead: one side node per GEMV after the first (on), none (off)"
                            : "read-ahead: no side node for consumers above the stream-bound rows");
+    std::printf("RA sinks off %zu on %zu\n", arm[0].sinks, arm[1].sinks);
     std::printf("RA rows %u win %llu us pdl %d: nodes off %zu on %zu, last head %.1f MB | bitwise %s | off %.2f us on %.2f us "
                 "per chain (%+.1f %%)\n",
                 rows, win_ns / 1000, pdl ? 1 : 0, arm[0].nodes, arm[1].nodes, arm[1].bytes / 1048576.0, same ? "yes" : "NO",
@@ -696,12 +724,202 @@ static void test_readahead(std::uint32_t rows, unsigned long long win_ns, int re
     for (void* q : owned) CK(cudaFree(q));
 }
 
+// nvfp4_dense_rows_norm vs nvfp4_dense_rows + rmsnorm on the serving shapes that carry a tail (o / GDN out 5120 x 6144,
+// down 5120 x 17408) plus a padded NREG bucket (768: 3 -> 4) and a small grid (256): y and the normalised rows must be
+// bitwise equal for every row count, with and without residual, eagerly (counters reset by each launch) and over graph
+// replays (several tail launches in one graph share the counters). Negative control: a different gain must differ.
+// Refusals (lever off, out % 256 != 0, no split) launch nothing and leave the outputs untouched.
+static void test_norm_tail() {
+    std::printf("-- norm tail (split-K finish + rmsnorm)\n");
+    std::mt19937 rng(97);
+    std::vector<void*> owned;
+    cudaStream_t s;
+    CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    CK(cc::nvfp4_reserve_workspace(64u << 20, s));  // as the engine at load: workspace and tail counters before capture
+    constexpr std::uint32_t R = 32;
+    const float eps = 1e-6f;
+    std::normal_distribution<float> nd(0.f, 1.f);
+    const auto upload = [&](std::size_t n, float scale, float offset) {
+        std::vector<float> h(n);
+        for (auto& v : h) v = offset + scale * nd(rng);
+        float* d = nullptr;
+        CK(cudaMalloc(&d, n * 4));
+        CK(cudaMemcpy(d, h.data(), n * 4, cudaMemcpyHostToDevice));
+        owned.push_back(d);
+        return d;
+    };
+    const auto zeros = [&](std::size_t n) {
+        float* d = nullptr;
+        CK(cudaMalloc(&d, n * 4));
+        CK(cudaMemset(d, 0, n * 4));
+        owned.push_back(d);
+        return d;
+    };
+    const auto host = [&](const float* d, std::size_t n) {
+        std::vector<float> h(n);
+        CK(cudaStreamSynchronize(s));
+        CK(cudaMemcpy(h.data(), d, n * 4, cudaMemcpyDeviceToHost));
+        return h;
+    };
+    const auto same_bits = [](const std::vector<float>& a, const std::vector<float>& b) {
+        return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * 4) == 0;
+    };
+    struct Shape { std::uint32_t out, in; };
+    for (const Shape sh : {Shape{5120, 6144}, Shape{5120, 17408}, Shape{768, 4096}, Shape{256, 8192}}) {
+        const cc::DenseWeight W = make_weight(sh.out, sh.in, rng, owned);
+        const std::uint32_t ks = cc::nvfp4_split_k(sh.out, sh.in);
+        float* x = upload(std::size_t(R) * sh.in, 1.f, 0.f);
+        float* res = upload(std::size_t(R) * sh.out, 1.f, 0.f);
+        float* gain = upload(sh.out, 0.1f, 1.f);
+        float* gain2 = upload(sh.out, 0.1f, 1.f);
+        float *ya = zeros(std::size_t(R) * sh.out), *na = zeros(std::size_t(R) * sh.out);
+        float *yb = zeros(std::size_t(R) * sh.out), *nb = zeros(std::size_t(R) * sh.out);
+        const std::size_t all = std::size_t(R) * sh.out;
+        bool eager = ks > 1, graph = ks > 1;
+        for (std::uint32_t rows : {1u, 2u, 7u, 8u, 17u, 24u, 32u}) {
+            const cc::GroupedView hv{rows, 1, sh.out, sh.out, sh.out};
+            for (const float* r : {static_cast<const float*>(nullptr), static_cast<const float*>(res)}) {
+                if (r) {  // in-place residual (the trunk's x += o form): seed both outputs with the residual
+                    CK(cudaMemcpyAsync(ya, res, all * 4, cudaMemcpyDeviceToDevice, s));
+                    CK(cudaMemcpyAsync(yb, res, all * 4, cudaMemcpyDeviceToDevice, s));
+                }
+                CK(cc::nvfp4_dense_rows(W, x, ya, rows, r ? ya : nullptr, s));
+                CK(cc::rmsnorm(ya, hv, gain, na, hv, eps, s));
+                for (int rep = 0; rep < 3; ++rep) {  // repeated launches: the counters must come back to zero each time
+                    if (r) CK(cudaMemcpyAsync(yb, res, all * 4, cudaMemcpyDeviceToDevice, s));
+                    CK(cc::nvfp4_dense_rows_norm(W, x, yb, rows, r ? yb : nullptr, gain, nb, eps, s));
+                }
+                eager = eager && same_bits(host(ya, all), host(yb, all)) && same_bits(host(na, all), host(nb, all));
+            }
+            // Graph: two tail launches in one capture, replayed 4 times (rows of the 2nd read the 1st's output).
+            cudaGraph_t g = nullptr;
+            cudaGraphExec_t ge = nullptr;
+            CK(cudaMemsetAsync(na, 0, all * 4, s));
+            CK(cudaMemsetAsync(nb, 0, all * 4, s));
+            CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+            CK(cc::nvfp4_dense_rows_norm(W, x, yb, rows, nullptr, gain, nb, eps, s));
+            CK(cc::nvfp4_dense_rows_norm(W, x, yb, rows, nullptr, gain, nb, eps, s));
+            CK(cudaStreamEndCapture(s, &g));
+            CK(cudaGraphInstantiate(&ge, g, 0));
+            CK(cc::nvfp4_dense_rows(W, x, ya, rows, nullptr, s));
+            CK(cc::rmsnorm(ya, hv, gain, na, hv, eps, s));
+            for (int rep = 0; rep < 4; ++rep) {
+                CK(cudaGraphLaunch(ge, s));
+                graph = graph && same_bits(host(ya, all), host(yb, all)) && same_bits(host(na, all), host(nb, all));
+            }
+            CK(cudaGraphExecDestroy(ge));
+            CK(cudaGraphDestroy(g));
+        }
+        char b[160];
+        std::snprintf(b, sizeof b, "norm tail %u x %u (ks %u): y and norm bitwise == dense_rows + rmsnorm, eager, rows 1..32", sh.out,
+                      sh.in, ks);
+        expect(ks > 1 && eager, b);
+        std::snprintf(b, sizeof b, "norm tail %u x %u: bitwise over 4 graph replays (2 tails per graph)", sh.out, sh.in);
+        expect(ks > 1 && graph, b);
+        // negative control: the comparison sees a wrong norm
+        const cc::GroupedView hv{8, 1, sh.out, sh.out, sh.out};
+        CK(cc::nvfp4_dense_rows(W, x, ya, 8, nullptr, s));
+        CK(cc::rmsnorm(ya, hv, gain, na, hv, eps, s));
+        CK(cc::nvfp4_dense_rows_norm(W, x, yb, 8, nullptr, gain2, nb, eps, s));
+        expect(!same_bits(host(na, all), host(nb, all)), "norm tail negative control: another gain differs");
+        // lever off: refused, nothing launched
+        CK(cudaMemsetAsync(nb, 0, all * 4, s));
+        cc::nvfp4_set_norm_tail(0);
+        const auto off = cc::nvfp4_dense_rows_norm(W, x, yb, 8, nullptr, gain, nb, eps, s);
+        cc::nvfp4_set_norm_tail(-1);
+        expect(off == cudaErrorNotSupported && same_bits(host(nb, all), std::vector<float>(all, 0.f)),
+               "norm tail lever off: refused, nothing written");
+    }
+    {   // out % 256 != 0 and a single split are refused before any launch
+        const cc::DenseWeight W48 = make_weight(48, 5120, rng, owned);
+        float* x = upload(std::size_t(8) * 5120, 1.f, 0.f);
+        float* gain = upload(48, 0.1f, 1.f);
+        float *y = zeros(8 * 48), *n = zeros(8 * 48);
+        expect(cc::nvfp4_dense_rows_norm(W48, x, y, 8, nullptr, gain, n, eps, s) == cudaErrorNotSupported &&
+                   same_bits(host(y, 8 * 48), std::vector<float>(8 * 48, 0.f)),
+               "norm tail out % 256 != 0: refused, nothing launched");
+        cc::DenseWeight W1 = make_weight(256, 512, rng, owned);
+        W1.nvfp4_splits = 1;
+        float* gain1 = upload(256, 0.1f, 1.f);
+        float *y1 = zeros(8 * 256), *n1 = zeros(8 * 256);
+        expect(cc::nvfp4_dense_rows_norm(W1, x, y1, 8, nullptr, gain1, n1, eps, s) == cudaErrorNotSupported &&
+                   same_bits(host(y1, 8 * 256), std::vector<float>(8 * 256, 0.f)),
+               "norm tail without split-K: refused, nothing launched");
+    }
+    CK(cudaStreamSynchronize(s));
+    cc::nvfp4_release_workspace(s);
+    CK(cudaStreamDestroy(s));
+    for (void* q : owned) CK(cudaFree(q));
+}
+
+// nvfp4_expand_f16 (prefill GEMM operand, k-fragment order) vs the host dequant: element (row, 128 c + pos) of the f16 plane
+// must hold dequant(row, 128 c + k) with pos = 32 i + 8 t + 2 b + e for k = 16 j + 8 p + 2 t + e, j = 2 i + (b >> 1),
+// p = b & 1 (the order dense_big's f16 operand loads expect). Bitwise: e2m1 x e4m3 is exact in f16. Negative control: a
+// plane with one flipped element must fail the same comparison.
+static void test_expand() {
+    std::printf("-- nvfp4 -> f16 expansion (prefill operand)\n");
+    std::mt19937 rng(4242);
+    std::vector<void*> owned;
+    bool ok = true, neg = false;
+    struct Shape { std::uint32_t out, in; };
+    for (const Shape sh : {Shape{16, 128}, Shape{256, 512}, Shape{1024, 6144}, Shape{5120, 17408}}) {
+        const cc::DenseWeight W = make_weight(sh.out, sh.in, rng, owned);
+        std::vector<unsigned char> tiles(cc::nvfp4_bytes(sh.out, sh.in));
+        CK(cudaMemcpy(tiles.data(), W.data, tiles.size(), cudaMemcpyDeviceToHost));
+        __half* d = nullptr;
+        const std::size_t n = std::size_t(sh.out) * sh.in;
+        CK(cudaMalloc(&d, n * 2));
+        CK(cudaMemset(d, 0xFF, n * 2));
+        CK(cc::nvfp4_expand_f16(W, d, 0));
+        CK(cudaDeviceSynchronize());
+        std::vector<__half> h(n);
+        CK(cudaMemcpy(h.data(), d, n * 2, cudaMemcpyDeviceToHost));
+        CK(cudaFree(d));
+        std::size_t bad = 0;
+        const auto check = [&](const std::vector<__half>& plane) {
+            std::size_t mism = 0;
+            for (std::uint32_t r = 0; r < sh.out; ++r)
+                for (std::uint32_t c = 0; c < sh.in / 128; ++c)
+                    for (std::uint32_t k = 0; k < 128; ++k) {
+                        const std::uint32_t j = k >> 4, p = (k >> 3) & 1, t = (k >> 1) & 3, e = k & 1;
+                        const std::uint32_t i = j >> 1, b = 2 * (j & 1) + p, pos = 32 * i + 8 * t + 2 * b + e;
+                        const __half want = __float2half_rn(cc::nvfp4_host_dequant(tiles.data(), sh.in, r, 128 * c + k));
+                        const __half got = plane[std::size_t(r) * sh.in + 128 * c + pos];
+                        mism += std::memcmp(&want, &got, 2) != 0 ? 1 : 0;
+                    }
+            return mism;
+        };
+        bad = check(h);
+        std::printf("   %u x %u: %zu of %zu elements differ\n", sh.out, sh.in, bad, n);
+        ok = ok && bad == 0;
+        if (sh.out == 256) {
+            h[777] = __float2half_rn(__half2float(h[777]) + 1.0f);
+            neg = check(h) == 1;
+        }
+    }
+    expect(ok, "expand_f16: f16 plane bitwise == host dequant in k-fragment order");
+    expect(neg, "expand_f16 negative control: one flipped element is caught");
+    for (void* q : owned) CK(cudaFree(q));
+}
+
 int main(int argc, char** argv) {
     const std::string a = argc > 1 ? argv[1] : "";
     if (a == "--ncu-probe") {
         CK(cudaSetDevice(0));
         ncu_probe(argc > 2 ? static_cast<std::uint32_t>(std::atoi(argv[2])) : 8u);
         return 0;
+    }
+    if (a == "--expand") {
+        CK(cudaSetDevice(0));
+        test_expand();
+        std::printf("%s (%d failures)\n", g_fail ? "FAIL" : "ALL PASS", g_fail);
+        return g_fail ? 1 : 0;
+    }
+    if (a == "--norm-tail") {
+        CK(cudaSetDevice(0));
+        test_norm_tail();
+        std::printf("%s (%d failures)\n", g_fail ? "FAIL" : "ALL PASS", g_fail);
+        return g_fail ? 1 : 0;
     }
     if (a == "--readahead") {  // [rows] [window us] [reps]: both PDL forms, bitwise + timing
         CK(cudaSetDevice(0));
@@ -738,6 +956,8 @@ int main(int argc, char** argv) {
             test_pdl_chain(1000, rng2);
             test_pdl_chain(1, rng2);
             test_readahead(8, 20000ull, 3, false);
+            test_norm_tail();
+            test_expand();
         }
         std::printf("%s (%d failures)\n", g_fail ? "FAIL" : "ALL PASS", g_fail);
     }

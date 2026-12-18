@@ -48,6 +48,17 @@ iu4::ChainPolicy i4_chain_policy() {
     const int t = i4_chain_test_policy.load(std::memory_order_relaxed);
     return t < 0 ? process : iu4::ChainPolicy{(t & 1) != 0, (t & 2) != 0};
 }
+// Gate/up input pre-pass of the IU4 calls. With the device plan's ids (a.ids) and STRIX_GLM_PF_IN_TOKEN (default on) it
+// runs token-ordered: one block per token row and 1024 channels reads x once and writes the token's 16 routed rows and 2
+// shared rows. The tile-ordered form re-read each x row from DRAM for every slot and matrix (18 times; 4096-row chunk:
+// 1.2 GB per call). aq == nullptr: FP16 rows only (the FUSEQ=0 control). Same rows and bits in both orders.
+void launch_i4_input(const Args& a,unsigned grid_tiles,uint8_t* aq,float* as,hipStream_t stream) {
+    namespace st=strix::core;
+    if(a.ids && input_token_enabled()) {
+        if(aq) st::moe_i4::reference_input_kernel<<<dim3(H/1024,a.rows),256,0,stream>>>(I4TokenQuantSchedule{{{a.x,a.out,a}},aq,as});
+        else st::moe_i4::reference_input_kernel<<<dim3(H/1024,a.rows),256,0,stream>>>(I4TokenReferenceSchedule{{a.x,a.out,a}});
+    } else st::moe_i4::reference_input_kernel<<<dim3(H/1024,grid_tiles,2),256,0,stream>>>(I4ReferenceSchedule{{a.x,a.out,a},aq,as});
+}
 std::atomic<std::uint32_t> i4_chain_last{0};  // bit 31 valid, bit 8 gsave, bits 4..7 down, bits 0..3 paired
 void launch_i4_chain(Args a,unsigned grid_tiles,const moe::ExpertSlices& shared,const iu4::Layer& q,
     const iu4::Scratch& s,hipStream_t stream) {
@@ -74,7 +85,7 @@ void launch_i4_chain(Args a,unsigned grid_tiles,const moe::ExpertSlices& shared,
     const auto* groups=reinterpret_cast<const st::IU4Group*>(a.groups);
     // The control's own pre-pass: routed rows -> gate/up A4 image (row 2*pair+m), shared rows -> FP16
     // input rows. Quantised once per row instead of once per N tile inside the paired K-loop.
-    st::moe_i4::reference_input_kernel<<<dim3(H/1024,grid_tiles,2),256,0,stream>>>(I4ReferenceSchedule{{a.x,a.out,a},s.aq_gu,s.as_gu});
+    launch_i4_input(a,grid_tiles,s.aq_gu,s.as_gu,stream);
     ok(hipGetLastError(),"chain gate/up input transform + quantiser");
     const auto run=st::moe_i4::launch_chain(cp,b,w,groups,E,tiles,s.ntiles,size_t(a.rows)*8,s.aq_gu,s.as_gu,s.aq_down,s.as_down,a.gu,stream);
     iu4_ok(run.status,run.stage);
@@ -116,7 +127,7 @@ void launch_i4_gate_up(Args a,unsigned grid_tiles,const moe::ExpertSlices& share
         w.q_stride[m]=size_t(H)*I/2; w.s_stride[m]=size_t(I)*(H/64);
     }
     I4Binding b{a.x,a.out,a};
-    st::moe_i4::reference_input_kernel<<<dim3(H/1024,grid_tiles,2),256,0,stream>>>(I4ReferenceSchedule{{a.x,a.out,a},s.aq_gu,s.as_gu});
+    launch_i4_input(a,grid_tiles,s.aq_gu,s.as_gu,stream);
     ok(hipGetLastError(),"iu4 gate/up input transform + quantiser");
     iu4_ok(st::build_iu4_grouped_tiles(reinterpret_cast<const st::IU4Group*>(a.groups),E,plan,tiles,s.ntiles,max_tiles,stream),"iu4 tile list");
     // gsave rows (pair * I floats) lie inside a.gu (2 * I floats per pair); the shared gate/up below overwrites it after.
@@ -152,10 +163,10 @@ void launch_iu4(Args a, unsigned grid_tiles, const moe::ExpertSlices& shared, co
                   offsetof(Tile, count) == offsetof(st::IU4Group, count), "plan groups are the library's IU4Group");
     const bool fuse = iu4_fuse_quant();
     if (fuse) {
-        st::moe_i4::reference_input_kernel<<<dim3(H/1024,grid_tiles,2),256,0,stream>>>(I4ReferenceSchedule{{a.x,a.out,a},s.aq_gu,s.as_gu});
+        launch_i4_input(a, grid_tiles, s.aq_gu, s.as_gu, stream);
         ok(hipGetLastError(), "iu4 gate/up input transform + quantiser");
     } else {
-        st::moe_i4::reference_input_kernel<<<dim3(H / 1024, grid_tiles, 2), 256, 0, stream>>>(I4ReferenceSchedule{{a.x,a.out,a},nullptr,nullptr});
+        launch_i4_input(a, grid_tiles, nullptr, nullptr, stream);
         ok(hipGetLastError(), "iu4 gate/up input transform");
         iu4_ok(st::quantise_wmma_iu4_activations(a.input, s.aq_gu, s.as_gu, static_cast<int>(H), static_cast<int>(pairs * 2U), stream, 64),
                "iu4 gate/up activation quantiser");

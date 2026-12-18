@@ -1100,3 +1100,14 @@ _ZN5strix6vision12_GLOBAL__N_116gemm_form_kernelILj4ELb1EEEvNS1_8GemmArgsE 480 #
 _ZN5strix6vision12_GLOBAL__N_111pair_kernelILj4ELb1EEEvNS1_8PairArgsE 496 # 496/259/0, hi/lo pair store: 4 high + 4 low chains
 _ZN5strix6vision12_GLOBAL__N_116gemm_form_kernelILj2ELb1EEEvNS1_8GemmArgsE 120 # 120/57/0, hi/lo: 2 high + 2 low chains
 _ZN5strix6vision12_GLOBAL__N_111pair_kernelILj2ELb1EEEvNS1_8PairArgsE 128 # 128/59/0, hi/lo pair store: 2 high + 2 low chains
+# MiniMax MT8 PIPE LDS input stage (STRIX_MMX_PF_LDS_INPUT, resolver default ON; dq_pipe / dq_pipe_pair LdsA = 1).
+# CI image ROCm 7.2.4 only: the LdsA forms keep the incumbent's spill (shared/scalar-fallback region; pair 48 B / 28
+# spills = the incumbent record, single 60 B / 30 spills vs the incumbent's 56 B / 31). clang 23 (TheRock 7.14) builds
+# them with 0 B scratch / 0 spills (pair 233 VGPR, single 224 VGPR, occupancy 6). A build whose LdsA kernel needs
+# scratch is declined at its first launch (strix-decline/v1, origin backend) and the incumbent kernel runs. Values = CI.
+_ZN5strix7minimax3moe3opt12_GLOBAL__N_119dq_pipe_pair_kernelILb0ELb0ELb0ELb1EEEvNS_8moe_core11device_plan9ItemQueueINS5_4ItemEEE 48 # 48/28/0 = the incumbent record
+_ZN5strix7minimax3moe3opt12_GLOBAL__N_119dq_pipe_pair_kernelILb0ELb1ELb0ELb1EEEvNS_8moe_core11device_plan9ItemQueueINS5_4ItemEEE 48 # 48/28/0 = the incumbent record
+_ZN5strix7minimax3moe3opt12_GLOBAL__N_119dq_pipe_pair_kernelILb1ELb0ELb0ELb1EEEvNS_8moe_core11device_plan9ItemQueueINS5_4ItemEEE 48 # 48/28/0 = the incumbent record
+_ZN5strix7minimax3moe3opt12_GLOBAL__N_114dq_pipe_kernelILb0ELb0ELb0ELb1EEEvNS_8moe_core11device_plan9ItemQueueINS5_4ItemEEE 60 # 60/30/0 (incumbent 56/31/0)
+_ZN5strix7minimax3moe3opt12_GLOBAL__N_114dq_pipe_kernelILb0ELb1ELb0ELb1EEEvNS_8moe_core11device_plan9ItemQueueINS5_4ItemEEE 60 # 60/30/0 (incumbent 56/31/0)
+_ZN5strix7minimax3moe3opt12_GLOBAL__N_114dq_pipe_kernelILb1ELb0ELb0ELb1EEEvNS_8moe_core11device_plan9ItemQueueINS5_4ItemEEE 60 # 60/30/0 (incumbent 56/31/0)

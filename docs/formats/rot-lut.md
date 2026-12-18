@@ -9,14 +9,14 @@ table and scaled per 32 weights in quarter-octave steps. Packs are bound to the 
 | Item | State |
 | --- | --- |
 | Format contract, host reference, calibrated coder | Implemented, host tests pass |
-| Pack tool `strix-rot-lut-pack-build` | Implemented |
+| Pack tool `strix-rot-lut-pack-build` | Implemented (`--auto 4+6` and custom plans) |
 | HIP launcher and kernels (`rows_valu`, `tile_iu8`, `tile_f16`) | Implemented, bitwise parity with the host reference on `gfx1151` |
 | Device bench `strix-hip-rot-lut-pack-bench` | Implemented, no model |
-| Engine binding (loader, profile row, default) | **Not bound.** No engine, profile or default loads a rot-lut pack yet |
-| Model quality (gate v2) and end-to-end tok/s | **Pending.** Neither is measured. No tier claim is made |
+| Engine binding (loader, opt-in switches) | **Opt-in bindings implemented (default OFF).** Qwen HIP binds `--rot-lut-pack` / `STRIX_ROT_LUT_PACK` ([rot-lut pack binding](../engine/rot-lut-pack-binding.md)); Inkling 2 Mini, Hy4 and ERNIE bind `STRIX_ROT_LUT_PACK` ([family multipliers](../engine/family-multipliers.md)); DeepSeek V4.1, GLM-5.3 and MiniMax M3.1 bind `STRIX_HYBRID_ROT_LUT_PACK` ([hybrid rot-lut overlay](../engine/hybrid-rot-lut-overlay.md)) |
+| Model quality (gate v2) and end-to-end tok/s | Opt-in TURBO measurements exist for Qwen4-35B-A3B `rot_lut4+6` ([results](../results.md)); full gate v2 verdicts and promotion to tier defaults remain pending per route |
 
-The pack format, tools and kernels can be used today to build, inspect and time packs. A model does not run on them
-until its route binds the loader and the pack passes the quality gate named in the pack summary.
+The pack format, tools, kernels and opt-in family bindings can be used today to build, inspect, time and test packs.
+No profile enables a rot-lut pack by default until its route passes the required quality gate.
 
 - [What it is and why it exists](#what-it-is-and-why-it-exists)
 - [How a weight is stored](#how-a-weight-is-stored)
@@ -224,7 +224,8 @@ rot-lut4+6.
 - Memory arithmetic, not a measurement: each 100B routed-expert weights take about 14 GB less at 3.0 bits than at
   rot-lut4's 4.14 bits (`1e11 × 1.14 / 8` bytes), or about 55 GB for 385B expert weights. The trellis format's own
   per-row and per-column scales add a little to its side.
-- No route binds this combination yet.
+- Opt-in hybrid overlay bindings exist for DeepSeek V4.1, GLM-5.3 and MiniMax M3.1 (`STRIX_HYBRID_ROT_LUT_PACK`,
+  [hybrid rot-lut overlay](../engine/hybrid-rot-lut-overlay.md)); default remains OFF pending full quality gates.
 
 **Drafters (DFlash2, MTP):** use `rot-lut4-g32`. With exact target verification, the target checks every drafted
 token, so the output tokens are the target's own whatever the drafter's precision. The drafter's precision can
@@ -259,7 +260,9 @@ strix-rot-lut-pack-build --weights MODEL.gguf --auto 4+6 [--family generic|hy4|i
 
 `--auto` writes the plan from a tensor naming map (`strix/weight/rot_lut_auto_plan.hpp`) and builds the
 pack in the same run. `4+6` codes routed expert banks 4-bit and dense projections and the vocabulary head
-6-bit (`rot-lut4+6-g32-v1`); `6` or `4` code every matrix at that width. `--family` selects the family's
+6-bit (`rot-lut4+6-g32-v1`); `6` or `4` code every matrix at that width. `325+6` and `275+6` code the routed
+expert banks as [H64 pair entries](../engine/rot-lut325.md#pack-entries) at 3.25 or 2.75 bits per weight and keep
+dense projections and the head 6-bit; a plan may mix both pair widths line by line. `--family` selects the family's
 own naming map, so the pack names exactly what that family's binding admits; `generic` (the default)
 classes the common GGUF and safetensors layer names. A rank-3 GGUF bank is planned as its `BANK#EXPERT`
 entries. Any container the pack reader accepts works (safetensors, GGUF, a checkpoint directory or its
@@ -273,8 +276,25 @@ the block drafter's checkpoint (`fc.weight` and every layer whose seven linears 
 
 Progress goes to stderr (plan summary, checkpoint SHA-256, one line per coded matrix, then the
 verification of the published file: whole-file and payload SHA-256 digests and the checkpoint binding);
-stdout carries the JSON lines only. An auto plan is plain coding (no `--moments`): it is a starting
-point for the gate, not a qualified placement.
+stdout carries the JSON lines only. Auto plans still require qualification.
+
+`--auto s2` (alias `s2+6`) selects 6 bits for dense, shared and head matrices. Routed down
+uses 325 throughout. Routed gate/up uses 325 in the first two and last six layers and 275
+in between. Layer count is the largest indexed checkpoint layer plus one. Overlapping
+boundary ranges leave no middle layers.
+
+```sh
+strix-rot-lut-pack-build --weights MODEL.gguf --family deepseek41 --auto s2 --moments FIT.bin --heldout GATE.manifest --print-plan PLAN.txt
+```
+
+Without `--moments`, coding is plain. With one or more files, the first matching file supplies
+each matrix's input by consumer name (including `BANK#EXPERT`). A same-file bank pool or
+`L<N>.ffn_pool` / `L<N>.act_pool` enables cone shrinkage. Down uses its own diagonal.
+Unmatched matrices remain plain and the tool reports their count. A completely unmatched
+build fails. Replay the printed plan with the same moments files and held-out manifest.
+Calibrated pair coding defaults to relative damping 0.005, activation ordering, block feedback,
+scale refit and three descent sweeps. `--cuda` dispatches calibrated pairs to the device
+and keeps 6-bit coding on the host.
 
 ### 1. Write the plan
 
@@ -327,6 +347,13 @@ codes. It refuses to overwrite an existing `--out` or `--report`. It prints one 
 the pack. The per-matrix lines include `identity`, `bits_per_weight`, `payload_bytes`, the fitted `table` and
 `relative_weight_error` (`Σ|q−w|² / Σ|w|²` in the rotated basis). The pack line is the same as the
 [inspect](#3-inspect-and-verify) line.
+
+`--threads N` (default: the hardware threads) is the work of one matrix. `--jobs N` (default: `--threads`) codes up
+to N plain matrices (no `INPUT`) of at most 16 Mi weights at once, one thread each: a checkpoint of many small
+matrices, such as the `BANK#EXPERT` entries of routed banks, keeps every thread busy instead of starting a thread team
+per matrix. A larger matrix waits for those and runs alone on `--threads`. Entries, JSON lines and report rows keep the
+plan order, and the pack bytes are the same for every `--threads` and `--jobs` value. `--jobs 1` codes one matrix at a
+time.
 
 ### 2b. Build a calibrated pack
 

@@ -130,8 +130,8 @@ timing receipt are pending.
 
 ## Tier defaults
 
-The model data selects EXACT. The profile registry is empty. The routed expert
-pack is data (`[weights.expert_pack]`): EXACT and FAST read the checkpoint, and
+The manifest selects FAST. The shared HIP settings resolver applies that preset when
+the rank CLI or HTTP server omits the tier. EXACT and FAST read the checkpoint, and
 TURBO admits the SP2 rank option. The decoded tile, the E4M3 prompt tiles and the
 BF16 index scores are provisional FAST / TURBO cells: off under EXACT, each with
 its own off switch, and held at the incumbent value until a timing receipt covers
@@ -147,6 +147,41 @@ and can retire it for the request. Device-resident activation taps are the defau
 `STRIX_ERNIE_DSPARK_HOST_TAPS=1` selects the host diagnostic. On the pair each
 rank verifies a window in one forward. The incoming server uses a single resident
 cohort lane and publishes final-row logits for sampled requests.
+
+With grouped lane speculation (`STRIX_ERNIE_LANE_SPEC=1`, two or more slots,
+`--draft auto` or `dspark`), the DSpark proposals of a round's lanes run in
+shared drafter passes (`draft_lanes`). One pass stacks up to 18 lane blocks of
+7 rows. Each lane attends only its own draft rings at its own anchor position.
+The Markov readout picks one row of every lane per sync. On the layer pair
+the round travels as one `propose_round` message, and both ranks agree on the
+setting in the cohort hello. A lane's proposals are the bits of its one-lane
+pass: the projection and MoE sweeps keep per-row bits at any row count. The
+decoded tile does not keep them, so it declines `draft_lanes` by name. Every
+multi-lane round counts one launch of the `draft_lanes` route in
+`strix-route-counters/v1`. `STRIX_ERNIE_DSPARK_LANES=0` restores one drafter
+pass per lane; set it the same on both ranks. The device check of equal
+proposals and the C2 / C4 / C8 timing receipt are pending.
+
+The Markov readout reads each row separately and has a device fence for every row.
+Each row projects the whole vocabulary through `markov_w2` (98 MiB of BF16 per row,
+seven rows per pass). The opt-in candidate chain replaces that readout
+(`STRIX_ERNIE_DSPARK_MARKOV_CAND=1`, read at load; default 0). It runs the whole
+readout of a pass on the device with the shared candidate Markov kernels
+(`src/spec/dspark/device/markov_cand_kernels.hpp`) and their device admission
+(`include/strix/spec/dspark/markov_cand_gate.hpp`). Each chained row scores only
+each vocabulary half's top-C base logits plus H, the ids with the largest
+`markov_w2` rows. The score is `hinges(z + B(w2 . w1[:, prev]))`, through the
+shared hinge epilogue `src/spec/dspark/device/markov_cand_hinges.hpp`. Each pick
+feeds the next row on the device, and the pass has one fence for all its lanes.
+A lane whose chain is refused because a logit is nonfinite is read row by row
+with the full readout. The binding needs BF16 Markov matrices and a BF16-exact
+`markov_w1`. It keeps a 98 MiB BF16 copy of the transposed `markov_w1` on the
+device. `STRIX_ERNIE_DSPARK_MARKOV_C` and `STRIX_ERNIE_DSPARK_MARKOV_H` set C and |H| (defaults 4096 and
+8192). The chain is a draft identity (`cand`): a full winner outside the
+candidates, or the dot order at a near tie, can change a proposal. The target
+verifies every row, so served ids are unchanged. Prediction from bytes alone:
+about 3 ms less per pass. Acceptance and timing receipts are pending. Host tests:
+`strix-dspark-markov-cand-plan-tests` and `strix-ernie-dspark-tests`.
 
 On 2026-11-28, the FAST 8K prefill measurement on one Strix Halo rank rose from
 749.5 to 852.2 tok/s for its 22-layer slice. The measured path uses the shared

@@ -372,7 +372,7 @@ std::string shipped_row_defect(const p::Engine& engine, const p::LadderRow& row)
         // A sealed key may carry retired off entries (kRetiredExecutionEntries); the execution is unchanged.
         if (!p::remainder_matches(expected, entry->promotion_reference))
             return "promotion key " + entry->promotion_reference + ", not the row's key at its corner";
-    } else if (!row.over.empty() && entry->ladder_reference != row.over)
+    } else if (!row.over.empty() && !p::remainder_matches(row.over, entry->ladder_reference))
         return "judged over " + entry->ladder_reference + ", not the row's reference";
     if (entry->ladder.find(std::string(row.receipt)) == std::string::npos) return "the row did not decide: " + entry->ladder;
     return {};
@@ -2680,3 +2680,6 @@ int main(int argc, char** argv) try {
 // A sealed receipt keeps the off entry of a retired lever in its recorded key; the live key no longer has it.
 static_assert(strix::profile::remainder_matches("x;a{v1},inkling2-mini-lowbit-turbo@1=0{v1},b{v1};t", "x;a{v1},b{v1};t"));
 static_assert(!strix::profile::remainder_matches("x;a{v1},inkling2-mini-lowbit-turbo@1=0{v1},b{v1};t", "x;a{v1},c{v1};t"));
+static_assert(strix::profile::remainder_matches("x;a{v1},kda_state16=0{v1},b{v1};t", "x;a{v1},b{v1};t"));
+static_assert(!strix::profile::remainder_matches("x;a{v1},kda_state16=1{v1},b{v1};t", "x;a{v1},b{v1};t"));
+static_assert(!strix::profile::remainder_matches("x;a{v1},b{v1};t", "x;a{v1},kda_state16=0{v1},b{v1};t"));

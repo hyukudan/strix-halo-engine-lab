@@ -61,6 +61,105 @@ sv::SessionHooks mixed_hooks() {
 int main() {
     try {
         {
+            // Embedding-row prevalidation across the steps of a lane (session::EmbedPrevalidation): a step scans only
+            // the prompt ids added since the last one, with the outcome of a scan of the whole prompt.
+            ss::EmbedInterner interner;
+            const auto span_of = [&](std::uint8_t digest, std::uint32_t count) {
+                ss::EmbedRows rows; rows.digest[0] = digest; rows.rows = count; rows.width = 2;
+                rows.data.assign(static_cast<std::size_t>(count) * 2U, 0x3f80);
+                return interner.intern(rows);
+            };
+            const auto first = span_of(1, 3), second = span_of(2, 2);
+            const auto table = std::make_shared<const ss::EmbedTable>(std::vector<ss::EmbedLease>{first});
+            const auto wider = std::make_shared<const ss::EmbedTable>(std::vector<ss::EmbedLease>{first, second});
+            const std::shared_ptr<const ss::EmbedTable> none;
+            // Outcome of the incumbent whole-prompt scan: empty when admitted, else the refusal text.
+            const auto full = [](const std::vector<std::uint32_t>& ids, const std::shared_ptr<const ss::EmbedTable>& t) {
+                try { if (t) t->validate(ids); else ss::reject_embed_ids(ids); }
+                catch (const std::invalid_argument& error) { return std::string(error.what()); }
+                return std::string();
+            };
+            const auto step = [](ss::EmbedPrevalidation& seen, const std::vector<std::uint32_t>& ids,
+                                 const std::shared_ptr<const ss::EmbedTable>& t) {
+                try { seen.admit(ids, t); }
+                catch (const std::invalid_argument& error) { return std::string(error.what()); }
+                return std::string();
+            };
+            ss::EmbedPrevalidation seen;
+            std::vector<std::uint32_t> prompt{10, ss::embed_id(first.handle(), 0), ss::embed_id(first.handle(), 1), 11};
+            // First step: the whole prompt. An unchanged prompt is not scanned again.
+            CHECK(step(seen, prompt, table).empty() && seen.validated() == 4 && seen.scanned() == 4);
+            for (int repeat = 0; repeat < 100; ++repeat) CHECK(step(seen, prompt, table).empty());
+            CHECK(seen.validated() == 4 && seen.scanned() == 4);
+            // Append: only the new ids are scanned.
+            prompt.insert(prompt.end(), {12, ss::embed_id(first.handle(), 2), 13});
+            CHECK(step(seen, prompt, table).empty() && seen.validated() == 7 && seen.scanned() == 7);
+            // An invalid id in the suffix is refused with the whole-scan text, validates nothing and is refused again.
+            auto bad_row = prompt; bad_row.push_back(ss::embed_id(first.handle(), 3));   // row outside the 3-row span
+            CHECK(!full(bad_row, table).empty() && step(seen, bad_row, table) == full(bad_row, table));
+            CHECK(seen.validated() == 7 && seen.scanned() == 8);
+            CHECK(step(seen, bad_row, table) == full(bad_row, table) && seen.validated() == 7 && seen.scanned() == 9);
+            auto bad_handle = prompt; bad_handle.push_back(ss::embed_id(second.handle(), 0));  // not in this table
+            CHECK(!full(bad_handle, table).empty() && step(seen, bad_handle, table) == full(bad_handle, table));
+            CHECK(full(bad_handle, table) != full(bad_row, table) && seen.validated() == 7);
+            // The refused suffix does not hide the valid prompt: it is still admitted without a new scan.
+            const auto scanned = seen.scanned();
+            CHECK(step(seen, prompt, table).empty() && seen.scanned() == scanned);
+            // Table change: everything is checked against the new table, and that table's result is the answer.
+            CHECK(step(seen, bad_handle, wider).empty() && seen.validated() == 8 && seen.scanned() == scanned + 8);
+            CHECK(step(seen, bad_handle, table) == full(bad_handle, table));           // back: the old table refuses it
+            CHECK(step(seen, bad_handle, none) == full(bad_handle, none) && !full(bad_handle, none).empty());
+            CHECK(seen.validated() == 8);                                               // still the wider table's rows
+            CHECK(step(seen, bad_handle, wider).empty());
+            // Reset (the lane replaced its prompt): the next step scans from the first id, even at the same length.
+            auto replaced = bad_handle; replaced[0] = ss::embed_id(second.handle(), 1);
+            const auto before_reset = seen.scanned();
+            seen.reset();
+            CHECK(seen.validated() == 0 && step(seen, replaced, wider).empty() && seen.scanned() == before_reset + 8);
+            seen.reset();
+            replaced[0] = ss::embed_id(second.handle(), 2);                             // outside the 2-row span
+            CHECK(step(seen, replaced, wider) == full(replaced, wider) && !full(replaced, wider).empty() &&
+                  seen.validated() == 0);
+            // A shorter prompt is not a suffix of what was checked: it is scanned whole.
+            ss::EmbedPrevalidation shrink;
+            CHECK(step(shrink, prompt, table).empty() && shrink.scanned() == 7);
+            const std::vector<std::uint32_t> shorter{ss::embed_id(second.handle(), 0), 5};
+            CHECK(step(shrink, shorter, table) == full(shorter, table) && !full(shorter, table).empty());
+            CHECK(shrink.scanned() == 9 && shrink.validated() == 7);
+            // No table: text is admitted, a virtual id in the suffix is refused as by reject_embed_ids.
+            ss::EmbedPrevalidation text;
+            std::vector<std::uint32_t> words{1, 2, 3};
+            CHECK(step(text, words, none).empty() && text.scanned() == 3);
+            words.push_back(4);
+            CHECK(step(text, words, none).empty() && text.scanned() == 4);
+            words.push_back(ss::embed_id(first.handle(), 0));
+            CHECK(step(text, words, none) == full(words, none) && !full(words, none).empty() && text.validated() == 4);
+            // Every step of a growing prompt agrees with the whole scan, for valid and invalid growth alike.
+            std::uint32_t state = 12345;
+            const auto next = [&] { state = state * 1664525U + 1013904223U; return state >> 8; };
+            for (int trial = 0; trial < 200; ++trial) {
+                ss::EmbedPrevalidation lane;
+                std::vector<std::uint32_t> ids;
+                const auto& bound = trial % 3 == 0 ? none : trial % 3 == 1 ? table : wider;
+                std::size_t offered = 0;
+                for (int grow = 0; grow < 12; ++grow) {
+                    auto candidate = ids;
+                    for (std::uint32_t n = next() % 4U; n != 0; --n) {
+                        const auto roll = next() % 16U;
+                        candidate.push_back(roll == 0 ? ss::embed_id(second.handle(), next() % 3U)
+                                            : roll < 4 ? ss::embed_id(first.handle(), next() % 4U) : next() % 1000U);
+                    }
+                    offered += candidate.size() - ids.size();
+                    const auto expected = full(candidate, bound);
+                    CHECK(step(lane, candidate, bound) == expected);
+                    if (expected.empty()) ids = std::move(candidate);  // a refused step leaves the lane's prompt as it was
+                    CHECK(lane.validated() == ids.size());
+                }
+                // Each step paid for its own suffix only, never for the prompt behind it.
+                CHECK(lane.scanned() == offered);
+            }
+        }
+        {
             // Open prompt (GenerationJob::prompt_tail): prefill starts on the ids that are final, the runtime never
             // treats the prompt as complete before its tail is, and chunks and output equal the complete prompt's.
             struct ScriptedTail final : sv::PromptTail {
@@ -474,12 +573,32 @@ int main() {
             FakeEngine e; sv::GenerationQueue q;
             auto level = strix::host_memory::Pressure::critical;
             auto h = runtime_hooks(e); h.memory_pressure = [&level] { return level; };
+            unsigned attempts = 0;
+            h.checkpoint = [&](const sv::SessionView&) { ++attempts; return true; };
             sv::SessionRuntime r(q, e, e.store, {}, h);
             const auto hot = execute(r, q, job());
             CHECK(hot.error.empty() && hot.ids == std::vector<std::uint32_t>({65, 66, 0}));
-            CHECK(r.cache_entries() == 0 && e.captures == 0 && r.cache_stats().pressure_refused == 1);
+            CHECK(r.cache_entries() == 0 && e.captures == 0 && r.cache_stats().pressure_refused == 1 && attempts == 0);
             level = strix::host_memory::Pressure::warning;
             CHECK(execute(r, q, job()).ids == hot.ids && r.cache_entries() == 1 && r.cache_stats().pressure_refused == 1);
+            CHECK(attempts == 1);
+        }
+        {
+            // A prompt predicate may already fork a complete device stream.
+            // Critical pressure must win before that work or its exceptions.
+            FakeEngine e; sv::GenerationQueue q;
+            auto h = runtime_hooks(e);
+            h.memory_pressure = [] { return strix::host_memory::Pressure::critical; };
+            h.prompt_restart_cache = true;
+            unsigned attempts = 0;
+            h.prompt_checkpoint = [&](const sv::SessionView&, sv::SessionCheckpoint) -> bool {
+                ++attempts;
+                throw std::runtime_error("unexpected physical prefix fork");
+            };
+            sv::SessionRuntime r(q, e, e.store, {}, h);
+            const auto response = execute(r, q, job());
+            CHECK(response.error.empty() && response.ids == std::vector<std::uint32_t>({65, 66, 0}));
+            CHECK(attempts == 0U && e.captures == 0 && r.cache_entries() == 0 && r.cache_stats().pressure_refused > 0);
         }
         {
             // Non-finite logits on a lane purge every cached state on its prompt path (the entry it restored from and

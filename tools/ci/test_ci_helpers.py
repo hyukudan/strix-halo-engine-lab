@@ -1,14 +1,27 @@
-"""Tests of the CI helpers: change classification (ci_changes.py) and unittest sharding (unittest_shard.py)."""
+"""Coverage, change classification, build dependencies and cache isolation in CI."""
+import contextlib
+import hashlib
+import io
+import json
+import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import check_msvc_deps  # noqa: E402
 import ci_changes  # noqa: E402
+import ctest_partition  # noqa: E402
 import unittest_shard  # noqa: E402
+
+# These projects use no compiler. Lint hosts without Ninja can exercise
+# the same configure and automatic regeneration checks with CMake's default.
+GENERATOR_ARGS = ['-G', 'Ninja'] if shutil.which('ninja') else []
 
 
 def never(_path):
@@ -42,7 +55,11 @@ class Classify(unittest.TestCase):
         for path in ('src/core/x.cpp', 'include/strix/a.hpp', 'CMakeLists.txt', 'cmake/StrixDevice.cmake',
                      'src/hip_shared_expert_launcher.hip', 'tests/hip_launcher_tests.cpp',
                      'lab/uma_residency/hip_residency.hip', '.github/workflows/ci.yml', 'apps/x.cpp',
-                     'data/devices/profiles.toml'):
+                     'data/devices/profiles.toml', 'data/profile/all_on.json', 'tools/build/hip_ccache.py',
+                     'tools/ci/ccache_report.sh', 'tools/hip_dense_iu4_cols_probe.hip',
+                     'src/cuda/core/nvfp4_reference.cpp', 'src/cuda/weight/runtime.cpp',
+                     'tests/qwen35_host_guards/prepare.py',
+                     'src/cuda/core/dense/dense.cu', 'src/qwen35/cuda/engine_prefill.cu'):
             self.check([path], True, True)
 
     def test_non_hip_paths(self):
@@ -57,6 +74,82 @@ class Classify(unittest.TestCase):
                      'tools/kernel_scratch_known.txt', 'tools/kernel_scratch_known_models.txt',
                      'tools/kernel_scratch_targets.txt'):
             self.check([path], True, True)
+
+
+class CompilerDependencies(unittest.TestCase):
+    def test_msvc_header_must_be_recorded_for_both_objects(self):
+        def deps(obj):
+            return (f'CMakeFiles\\test.dir\\{obj}: #deps 1, deps mtime 1234 (VALID)\n'
+                    '    D:\\project\\src\\cpu\\core\\backend.hpp\n')
+
+        first, second = check_msvc_deps.CONSUMERS
+        report = deps(first) + deps(second)
+        self.assertEqual(check_msvc_deps.missing_deps(report), [])
+        for bad in ('', deps(first).replace('VALID', 'STALE'), deps(first).replace('#deps 1', '#deps 0'),
+                    deps(first).replace('backend.hpp', 'other.hpp')):
+            self.assertEqual(check_msvc_deps.missing_deps(bad + deps(second)), [first])
+
+    def test_hip_cache_preserves_device_options_and_bypasses_response_files(self):
+        launcher = pathlib.Path(__file__).resolve().parents[1] / 'build' / 'hip_ccache.py'
+        probe = ('import json,os,sys; print(json.dumps([os.environ["CCACHE_NAMESPACE"],'
+                 'os.environ.get("CCACHE_DISABLE"),sys.argv[1:]]))')
+        env = os.environ.copy()
+        env.pop('CCACHE_DISABLE', None)
+
+        def launch(*options):
+            result = subprocess.check_output([sys.executable, '-B', launcher, sys.executable, '-c', probe,
+                                              *options], text=True, env=env)
+            namespace, disabled, forwarded = json.loads(result)
+            self.assertEqual(forwarded, list(options))
+            return namespace, disabled
+
+        base = launch('-DTEST=1', '-UTEST', '--offload-arch=gfx1151')
+        self.assertIsNone(base[1])
+        self.assertEqual(base, launch('-D', 'TEST=1', '-U', 'TEST', '--offload-arch=gfx1151'))
+        self.assertNotEqual(base, launch('-UTEST', '-DTEST=1', '--offload-arch=gfx1151'))
+        self.assertNotEqual(base, launch('-DTEST=0', '-UTEST', '--offload-arch=gfx1151'))
+        self.assertNotEqual(base, launch('-DTEST=1', '-UTEST', '--offload-arch=gfx1100'))
+        self.assertEqual(launch('@options.rsp')[1], '1')
+
+
+class Configure(unittest.TestCase):
+    def test_interpreter_reuse_is_local_to_a_successful_search(self):
+        helper = pathlib.Path(__file__).resolve().parents[2] / 'cmake/StrixPython.cmake'
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp)
+            # Count real module loads, including from a fresh configure of the same tree.
+            (src / 'FindPython3.cmake').write_text(
+                'file(APPEND "${CMAKE_BINARY_DIR}/loads" "x")\n'
+                'include("${CMAKE_ROOT}/Modules/FindPython3.cmake")\n')
+            (src / 'CMakeLists.txt').write_text('''\
+cmake_minimum_required(VERSION 3.20)
+project(interpreter NONE)
+list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}")
+include("${HELPER}")
+strix_find_python_interpreter(QUIET)
+strix_find_python_interpreter(REQUIRED)
+function(child)
+    strix_find_python_interpreter(QUIET)
+endfunction()
+child()
+set(Python3_ROOT_DIR "${CMAKE_CURRENT_BINARY_DIR}")
+strix_find_python_interpreter(REQUIRED)
+set(Python3_Interpreter_FOUND FALSE)
+strix_find_python_interpreter(REQUIRED)
+if(NOT Python3_Interpreter_FOUND OR NOT TARGET Python3::Interpreter)
+    message(FATAL_ERROR "Interpreter results did not reach the caller")
+endif()
+''')
+            command = ['cmake', '-S', tmp, '-B', str(src / 'build'), *GENERATOR_ARGS,
+                       f'-DHELPER={helper.as_posix()}', f'-DPython3_EXECUTABLE={pathlib.Path(sys.executable).as_posix()}']
+            for attempt in (1, 2):
+                result = subprocess.run(command, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual((src / 'build/loads').read_text(), 'xxx' * attempt)
+            disabled = subprocess.run([*command, '-DCMAKE_DISABLE_FIND_PACKAGE_Python3=ON'],
+                                      capture_output=True, text=True)
+            self.assertNotEqual(disabled.returncode, 0)
+            self.assertIn('CMAKE_DISABLE_FIND_PACKAGE_Python3', disabled.stderr)
 
 
 class Shard(unittest.TestCase):
@@ -82,6 +175,30 @@ class Shard(unittest.TestCase):
     def test_bad_arguments(self):
         self.assertEqual(unittest_shard.main(['x', 'm', '2', '2']), 2)
         self.assertEqual(unittest_shard.main(['x', 'm']), 2)
+
+    def test_skip_fails_even_if_unittest_succeeds(self):
+        class Case(unittest.TestCase):
+            @unittest.skip('missing oracle')
+            def test_missing(self):
+                pass
+
+        with mock.patch.object(unittest_shard, 'discover', return_value=[Case('test_missing')]), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(unittest_shard.main(['x', 'm', '0', '1']), 1)
+
+    def test_method_receipts_cover_the_discovered_ids_once(self):
+        tests = [self.Fake(k) for k in ('c', 'a', 'b')]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp)
+            (path / '0.json').write_text(json.dumps({'module': 'm', 'count': 2, 'passed': ['a', 'c']}))
+            with self.assertRaises(ValueError):
+                unittest_shard.verify('m', tests, path)
+            for bad in ([], ['a'], ['b', 'b'], ['other']):
+                (path / '1.json').write_text(json.dumps({'module': 'm', 'count': 2, 'passed': bad}))
+                with self.assertRaises(ValueError):
+                    unittest_shard.verify('m', tests, path)
+            (path / '1.json').write_text(json.dumps({'module': 'm', 'count': 2, 'passed': ['b']}))
+            unittest_shard.verify('m', tests, path)
 
 
 class Scratch(unittest.TestCase):
@@ -186,6 +303,95 @@ class Scratch(unittest.TestCase):
         self.assertEqual(len(scratch.known_growth(grown, renamed)), 1)
         moved = scratch.parse_known(['k_new private=16 vgpr_spill=2 sgpr_spill=0 from=k_gone'])
         self.assertEqual(len(scratch.known_growth(moved, renamed)), 1)
+
+
+class GeneratedFixture(unittest.TestCase):
+    def test_extract_keeps_equal_outputs_and_tracks_the_generator(self):
+        helper = pathlib.Path(__file__).resolve().parents[2] / 'tests/cmake/ExtractFixture.cmake'
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp)
+            build = src / 'build'
+            (src / 'CMakeLists.txt').write_text('''\
+cmake_minimum_required(VERSION 3.20)
+project(extract NONE)
+include("${HELPER}")
+strix_extract_fixture("${CMAKE_BINARY_DIR}/generated" "${CMAKE_SOURCE_DIR}/extract.py")
+add_custom_target(check_slice DEPENDS "${CMAKE_BINARY_DIR}/generated/slice.inc")
+''')
+            script = src / 'extract.py'
+            script.write_text('from pathlib import Path\nimport sys\n'
+                              '(Path(sys.argv[1]) / "slice.inc").write_bytes(b"first")\n')
+            command = ['cmake', '-S', tmp, '-B', str(build), *GENERATOR_ARGS,
+                       f'-DHELPER={helper.as_posix()}', f'-DPython3_EXECUTABLE={pathlib.Path(sys.executable).as_posix()}']
+            subprocess.run(command, check=True, stdout=subprocess.PIPE)
+            output = build / 'generated/slice.inc'
+            self.assertEqual(output.read_bytes(), b'first')
+            # Make a rewrite detectable even on coarse timestamp filesystems.
+            os.utime(output, (1000000000, 1000000000))
+            stamp = output.stat().st_mtime_ns
+            subprocess.run(command, check=True, stdout=subprocess.PIPE)
+            self.assertEqual(output.stat().st_mtime_ns, stamp)
+            script.write_text(script.read_text().replace('first', 'second'))
+            subprocess.run(['cmake', '--build', build, '-j2', '--target', 'check_slice'],
+                           check=True, stdout=subprocess.PIPE)
+            self.assertEqual(output.read_bytes(), b'second')
+
+
+class CtestPartition(unittest.TestCase):
+    NAMES = ['a-tests', 'opt-e2e-0', 'b-tests', 'opt-e2e-1', 'opt-e2e-10x']
+    RE = r'opt-e2e-[0-9]+'
+
+    def test_split_is_a_full_match_partition_in_registration_order(self):
+        kept, moved = ctest_partition.split(self.NAMES, self.RE)
+        self.assertEqual(moved, ['opt-e2e-0', 'opt-e2e-1'])
+        self.assertEqual(kept, ['a-tests', 'b-tests', 'opt-e2e-10x'])
+
+    def write(self, d, name, obj):
+        path = pathlib.Path(d) / name
+        path.write_text(json.dumps(obj) + '\n', encoding='utf-8')
+        return str(path)
+
+    def run_cli(self, *argv):
+        return ctest_partition.main(list(argv))
+
+    def receipt(self, part_path, n, ok=True):
+        sha = hashlib.sha256(pathlib.Path(part_path).read_bytes()).hexdigest()
+        return {'inputs': {'expected_names': {'sha256': sha}}, 'expected_tests': n,
+                'complete_coverage': ok, 'all_requested_tests_passed': ok}
+
+    def test_split_then_union_with_receipts(self):
+        with tempfile.TemporaryDirectory() as d:
+            reg = self.write(d, 'reg.json', {'tests': [{'name': n} for n in self.NAMES]})
+            kept, moved = str(pathlib.Path(d) / 'k.json'), str(pathlib.Path(d) / 'm.json')
+            self.assertEqual(self.run_cli('split', '--registered', reg, '--moved-regex', self.RE,
+                                          '--kept-out', kept, '--moved-out', moved), 0)
+            ek = self.write(d, 'ek.json', self.receipt(kept, 3))
+            em = self.write(d, 'em.json', self.receipt(moved, 2))
+            self.assertEqual(self.run_cli('union', '--registered', reg, '--part', kept, '--part', moved,
+                                          '--evidence', ek, '--evidence', em), 0)
+            # A receipt that did not pass, a receipt for neither part, or a missing receipt fails.
+            bad = self.write(d, 'bad.json', self.receipt(moved, 2, ok=False))
+            self.assertEqual(self.run_cli('union', '--registered', reg, '--part', kept, '--part', moved,
+                                          '--evidence', ek, '--evidence', bad), 1)
+            other = self.write(d, 'other.json', {'inputs': {'expected_names': {'sha256': '0' * 64}}})
+            self.assertEqual(self.run_cli('union', '--registered', reg, '--part', kept, '--part', moved,
+                                          '--evidence', ek, '--evidence', other), 1)
+            self.assertEqual(self.run_cli('union', '--registered', reg, '--part', kept, '--part', moved,
+                                          '--evidence', ek), 1)
+
+    def test_union_rejects_gaps_overlaps_and_unknown_names(self):
+        reg = ['x', 'y', 'z']
+        self.assertEqual(ctest_partition.check_union(reg, [('k', ['x', 'y'], 'a'), ('m', ['z'], 'b')], []), [])
+        self.assertTrue(ctest_partition.check_union(reg, [('k', ['x'], 'a'), ('m', ['z'], 'b')], []))
+        self.assertTrue(ctest_partition.check_union(reg, [('k', ['x', 'y'], 'a'), ('m', ['y', 'z'], 'b')], []))
+        self.assertTrue(ctest_partition.check_union(reg, [('k', ['x', 'y'], 'a'), ('m', ['z', 'w'], 'b')], []))
+
+    def test_split_refuses_an_empty_part(self):
+        with tempfile.TemporaryDirectory() as d:
+            reg = self.write(d, 'reg.json', {'tests': [{'name': 'a-tests'}]})
+            out = [str(pathlib.Path(d) / 'k.json'), str(pathlib.Path(d) / 'm.json')]
+            self.assertEqual(self.run_cli('split', '--registered', reg, '--moved-regex', self.RE,
+                                          '--kept-out', out[0], '--moved-out', out[1]), 1)
 
 
 if __name__ == '__main__':

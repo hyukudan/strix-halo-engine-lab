@@ -308,7 +308,7 @@ int main(int argc, char** argv) {
         }
         if (mtp_prefill != "ref" && mtp_prefill != "chunked")
             throw std::invalid_argument("--mtp-prefill must be ref or chunked");
-        const auto request = rd::scan(launch_args);
+        const auto request = rd::with_bound_device(rd::scan(launch_args));
         auto eff = rd::resolve(request, rd::process_env(), rd::probe_model_mtp(argv[1]));
         const auto tier = eff.product ? eff.product->profile : strix::profile::Name::standard;
         kvp::emit_receipt(kvp::resolve(tier, kv_request, rd::kKvCaps));
@@ -481,9 +481,9 @@ int main(int argc, char** argv) {
             // the DS/MiniMax 'hp' host path (STRIX_DIST_CRC_PARALLEL / HOST_CRC_OVERLAP / HOST_CHUNK_BYTES) is set by rank_defaults
             (void)::setenv("STRIX_DIST_WAIT_TIMEOUT_MS", "600000", 0);
             auto opened = strix::dist::open_pair(transport_spec, opt.rank);
-            pair_link = rd::prefill_link(opened.usb4_topology.streams, opened.direct != nullptr);
+            pair_link = rd::prefill_link(opened.link_layout);
             measured_prefill_pair = rd::ordinary_lossy_prefill(request, eff) &&
-                rd::measured_prefill_pair(opened.usb4_topology.streams, opened.direct != nullptr) && !deployment.plan;
+                rd::measured_prefill_pair(opened.link_layout) && !deployment.plan;
             auto probe = rd::single_lane_prefill(measured_prefill_pair,
                     rd::kPrefillProbePrompt, opt.capacity, opt.max_rows, decode_n, true, pair_link);
             rd::apply_promotion_scope(probe, promotion);
@@ -559,12 +559,14 @@ int main(int argc, char** argv) {
         opt.prefill_hc_wmma = eff.prefill_hc_wmma;
         opt.prefill_hc_bank = eff.prefill_hc_bank;
         opt.prefill_iu4 = rd::prefill_iu4(eff, rd::process_env());
+        opt.kv_shard_fast = eff.kv_shard_fast;
+        opt.prefill_wire_qualification = eff.wire_bf16_qualification;
         if (opt.prefill_iu4 && prefill_mode != "gemv")
             throw std::invalid_argument("STRIX_GLM_PF_IU4=1 requires --prefill gemv with STRIX_GLM_PF_WMMA=1");
         ge::Engine eng(opt, comm.get());
         // Shared route receipt: the same lever keys as the server (apps/glm_route_levers.hpp).
         (void)strix::glm::record_route_levers("cli", opt.rank, prefill_requested, prefill_mode, ge::identity_mode_name(eng.identity_mode()),
-                                              opt.max_rows);
+                                              opt.max_rows, {opt.mtp, eff.kv_shard});
         // The same resolver as the server: what a served prompt would be chunked to while another request decodes.
         (void)strix::glm::record_prefill_chunk("cli", false, 0, opt.world, opt.max_rows, prefill_mode);
         // STRIX_GLM_MODEL_FORMAT=fast_i4 (glm-fast-i4, lossy): the routed EXL3 weights are replaced, so the exact /
@@ -606,6 +608,9 @@ int main(int argc, char** argv) {
             return opt.max_rows;
         });
         eff.kv_shard = eng.kv_shard_enabled();
+        strix::glm::record_hybrid_head_lever(eng.hybrid_identity());
+        if (!eng.hybrid_identity().empty()) std::printf("rank %u effective %s\n", opt.rank, eng.hybrid_identity().c_str());
+        strix::glm::record_mtp_trim_lever(prefill_mode, {opt.mtp, eff.kv_shard});  // the admitted KV layout (auto)
         const auto admitted_layout = strix::glm::pf::capacity_layout();
         std::printf("rank %u effective capacity-layout=%s/%s/qwin=%u (capacity_layout_reason=%s)\n", opt.rank,
                     admitted_layout.sharded ? "sharded" : "replicated", admitted_layout.routed ? "routed" : "full",
@@ -1265,10 +1270,12 @@ int main(int argc, char** argv) {
                 const auto wd = W::dense_calls.exchange(0), wmo = W::moe_calls.exchange(0), wq = W::iu4_moe_calls.exchange(0);
                 const auto whc = strix::glm::pf::hc_wmma::calls.exchange(0);
                 const auto whb = strix::glm::pf::hc_wmma::bank_calls.exchange(0);
-                std::printf("rank %u prefill identity %s (STRIX_GLM_PF_WMMA=%s, prefill %s, wmma calls dense %llu moe %llu)",
+                // The wire policy composes with the arithmetic identity (it never replaces it).
+                std::printf("rank %u prefill identity %s%s (STRIX_GLM_PF_WMMA=%s, prefill %s, wmma calls dense %llu moe %llu)",
                             opt.rank, eng.model_fast_i4() ? "glm-fast-i4 FAST (routed W4A4 g64)" :
                             wd + wmo ? (turbo && request.product.profile == strix::profile::Name::turbo ? "glm-pf-wmma-x TURBO" : wq ? "glm-pf-wmma-x+iu4 FAST" : "glm-pf-wmma-x FAST") :
                             whc ? rd::kHcWmmaIdentity.data() : prefill_mode == "wmma" ? "prefill-wmma route" : "exact",
+                            eff.wire_bf16_on ? " + glm-pf-wire-bf16-v1 FAST (BF16 layer AG/RS wire)" : "",
                             wm ? wm : "unset", prefill_mode.c_str(), static_cast<unsigned long long>(wd), static_cast<unsigned long long>(wmo));
                 if (wq) std::printf(" iu4 moe %llu", static_cast<unsigned long long>(wq));  // STRIX_GLM_PF_IU4=1 only
                 if (whc) std::printf(" mHC WMMA calls %llu", static_cast<unsigned long long>(whc));

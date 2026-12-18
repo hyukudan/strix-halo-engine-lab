@@ -123,6 +123,7 @@ void rotate(const EncoderConfig& c, float* v, const float* angle) {
 }  // namespace
 
 float Tensor::at(std::size_t i) const {
+    if (!data) throw std::logic_error("vision: tensor has no host payload");
     switch (type) {
     case Type::f32: return static_cast<const float*>(data)[i];
     case Type::bf16: return from_bf16(static_cast<const std::uint16_t*>(data)[i]);
@@ -296,6 +297,7 @@ EncoderPlan plan(const EncoderConfig& c, unsigned rows, unsigned tiles, const En
     p.head_pad = g.dp;
     p.mlp_chunk_rows = g.chunk;
     p.weight_bytes = layout::weight_bytes(c);
+    p.pinned_host_bytes = g.patches + g.pos + 2U * g.trig;  // workspace prefix before x
     p.fixed_bytes = g.fixed();
     p.mlp_bytes = g.mlp();
     return p;
@@ -312,15 +314,22 @@ EncoderForms EncoderForms::from_env() {
     // Read once: the forms of a process do not change under a running server (cache identity, receipts).
     static const EncoderForms forms = [] {
         EncoderForms f;
-        f.hilo = envcfg::flag("STRIX_VISION_HILO", false);
-        f.mlp_pair = envcfg::flag("STRIX_VISION_MLP_PAIR", false);
-        f.norm_wave = envcfg::flag("STRIX_VISION_NORM_WAVE", false);
-        f.column_fast = envcfg::flag("STRIX_VISION_COLUMN_FAST", false);
+        f.hilo = envcfg::flag("STRIX_VISION_HILO", true);
+        f.mlp_pair = envcfg::flag("STRIX_VISION_MLP_PAIR", true);
+        f.norm_wave = envcfg::flag("STRIX_VISION_NORM_WAVE", true);
+        f.column_fast = envcfg::flag("STRIX_VISION_COLUMN_FAST", true);
         f.key_range = envcfg::flag("STRIX_VISION_KEY_RANGE", false);
         f.packed_project = envcfg::flag("STRIX_VISION_PROJECT_PACKED", false);
+        f.pack_tiled = envcfg::flag("STRIX_VISION_PACK_TILED", true);
+        f.stage_f16 = envcfg::flag("STRIX_VISION_STAGE_F16", false);
         return f;
     }();
     return forms;
+}
+
+bool layout::fused_epilogue() {
+    static const bool on = envcfg::flag("STRIX_VISION_GEMM_EPILOGUE", true);
+    return on;
 }
 
 bool resident_from_env() {

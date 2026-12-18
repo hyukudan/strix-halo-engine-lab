@@ -3,6 +3,10 @@ from pathlib import Path
 import re
 
 root = Path(__file__).resolve().parents[2]
+served = (root / "apps/cuda_qwen_serve_main.cu").read_text()
+assert "model_id{qx::kShape.name}" in served and "bind_declared_arms(qx::kDrafterArms" in served
+assert "step_lone(*live.front(), streams.front(), opt.depth, opt.min_p)" in served
+assert "s.lane->plan_draft(depth, min_p)" in served and "step.drafted = s.lane->drafted()" in served
 hip_root = root / "src/qwen35/hip"
 hip = "\n".join((hip_root / f"engine{suffix}").read_text()
                 for suffix in (".hip", "_impl.hpp", "_decode.hip", "_prefill.hip", "_verify.hip"))

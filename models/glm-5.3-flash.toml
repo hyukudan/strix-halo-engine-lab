@@ -189,7 +189,9 @@ experts = 288
 top_k = 8
 vocab_units = 154880
 join_bytes_per_row = 16384
-seam_bytes_per_row = 8192
+# A layer cut carries the residual of every hyper-connection stream: FP32 [hyper_connections.rank = 4][width] per
+# row (Engine::step_group seam, 4 x 4096 x 4 B). src/glm/rtxpf/import/glm_dims.hpp asserts this product.
+seam_bytes_per_row = 65536
 join = "reduce"
 expert_join = "reduce"
 reduce_reference_world = 2

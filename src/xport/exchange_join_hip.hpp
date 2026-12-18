@@ -137,6 +137,51 @@ inline hipError_t enqueue_pack(ExchangeFormat f, hipStream_t stream, const PackA
     return hipGetLastError();
 }
 
+// A single packed image, widened without summing a synthetic zero (preserves signed zero).
+// Reuses the existing decoder kernel; folded peer sums keep their FP32-only admission.
+template<ExchangeFormat Format>
+inline hipError_t enqueue_widen(hipStream_t stream, const void* wire, float* out, std::size_t elems) {
+    if (!wire || !out || !exchange_elems_admitted(Format, elems))
+        throw std::invalid_argument("xport exchange widen: invalid image");
+    const PeerSumArgs a{wire, nullptr, out, nullptr, elems};
+    const dim3 grid(join_blocks((elems + kExchangePacket - 1U) / kExchangePacket)), block(kJoinThreads);
+    hipLaunchKernelGGL((exchange_peer_sum_kernel<Format>), grid, block, 0, stream, a);
+    return hipGetLastError();
+}
+
+// The local term of a packed join, rounded in place to the value the peer would widen: data[i] = widen(pack(data[i]))
+// through the same packet store and load as pack / join, held in a register instead of a wire image (host reference:
+// round_exchange). A binding whose own rows never travel still sums the same two images as a layout where they do.
+// Counts the inputs pack would count. 16-bit formats only (elementwise codec, no scale group).
+template<ExchangeFormat Format>
+__global__ __launch_bounds__(kJoinThreads) void exchange_round_kernel(float* data, std::size_t elems, unsigned* invalid) {
+    static_assert(Format == ExchangeFormat::bf16 || Format == ExchangeFormat::f16);
+    const std::size_t packets = elems / kExchangePacket;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * kJoinThreads;
+    bool bad = false;
+    for (std::size_t p = static_cast<std::size_t>(blockIdx.x) * kJoinThreads + threadIdx.x; p < packets; p += stride) {
+        const float4 v = reinterpret_cast<const float4*>(data)[p];
+        float values[kExchangePacket] = {v.x, v.y, v.z, v.w};
+        std::uint64_t image;
+        bad |= ProducerPackWriter<Format>::store(&image, 0, values);
+        widen_packet<Format>(&image, 0, values);
+        reinterpret_cast<float4*>(data)[p] = make_float4(values[0], values[1], values[2], values[3]);
+    }
+    if (bad) __hip_atomic_fetch_add(invalid, 1U, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+template<ExchangeFormat Format>
+inline hipError_t enqueue_round(hipStream_t stream, float* data, std::size_t elems, unsigned* invalid) {
+    static_assert(Format == ExchangeFormat::bf16 || Format == ExchangeFormat::f16,
+                  "xport exchange round: elementwise 16-bit formats only");
+    if (!data || !invalid || !exchange_elems_admitted(Format, elems) ||
+        reinterpret_cast<std::uintptr_t>(data) % sizeof(float4) != 0U)
+        throw std::invalid_argument("xport exchange round: invalid local term");
+    const dim3 grid(join_blocks(elems / kExchangePacket)), block(kJoinThreads);
+    hipLaunchKernelGGL((exchange_round_kernel<Format>), grid, block, 0, stream, data, elems, invalid);
+    return hipGetLastError();
+}
+
 inline hipError_t enqueue_peer_sum(ExchangeFormat f, hipStream_t stream, const PeerSumArgs& a) {
     if (a.rank1 == nullptr) {  // the folded FP32 slot: its wire format was admitted by the caller (join_packed)
         if (f != ExchangeFormat::f32 || a.elems == 0 || a.head_elems != 0 || a.head_bytes != 0)

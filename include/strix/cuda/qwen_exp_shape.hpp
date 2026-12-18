@@ -25,8 +25,10 @@ inline constexpr const auto& kShapes = ::strix::qwen::kGeometries;
 
 #if STRIX_QWEN_EXP_SHAPE == 0
 inline constexpr const Shape& kShape = kFlashNext;
+inline constexpr auto& kDrafterArms = ::strix::model_data::qwen3_8_flash_next::drafter::arms;
 #elif STRIX_QWEN_EXP_SHAPE == 1
 inline constexpr const Shape& kShape = kQwen4_35b;
+inline constexpr auto& kDrafterArms = ::strix::model_data::qwen4_35b_a3b::drafter::arms;
 #else
 #error "STRIX_QWEN_EXP_SHAPE: 0 (Flash Next) or 1 (Qwen4-35B-A3B)"
 #endif

@@ -56,7 +56,27 @@ public:
     }
 
     [[nodiscard]] bool step_graphs() const noexcept { return step_graphs_; }
-    void invalidate_step_graph() noexcept { graph_.invalidate(); }
+    void invalidate_step_graph() noexcept { graph_.invalidate(); invalidate_pair(); }
+    [[nodiscard]] bool pair_graphs() const noexcept { return bool(pair_); }
+#if defined(__HIPCC__)
+    // A dedicated serial owner. The wire is external and must outlive the
+    // binding. Uploads retire at the ordinary decode or verify reply.
+    template <class Graph>
+    void bind_pair_graph(Graph& graph, std::size_t messages) {
+        if (pair_ || !step_graphs_ || !messages || !admits_resident_window() || prewarmed_windows_only_)
+            throw std::invalid_argument("pair replay requires a stable serial forward");
+        abandon_capture();
+        pair_ = std::make_unique<PairPrograms>();
+        pair_->submit = [&graph, messages](std::uint64_t key, unsigned rows, const std::function<void()>& work) {
+            graph.run(key, rows, messages, work);
+        };
+        pair_->clear = [&graph] { graph.clear(); };
+    }
+    void unbind_pair_graph() noexcept {
+        invalidate_pair();
+        pair_.reset();
+    }
+#endif
     [[nodiscard]] const auto& active_cohort_lanes() const noexcept { return cohort_lanes_; }
     [[nodiscard]] const auto* active_window_lanes() const noexcept { return window_lanes_; }
 #if !defined(__HIPCC__)
@@ -142,7 +162,7 @@ public:
 
     void invalidate_width_graphs() noexcept;
 
-    void invalidate_window_graphs() noexcept { window_graphs_.invalidate(); }
+    void invalidate_window_graphs() noexcept { window_graphs_.invalidate(); invalidate_pair(); }
     // Cohort-width programs only (cohort, wide, mixed): window programs stay installed.
     void invalidate_cohort_width_graphs() noexcept;
     // Window programs of the matching bindings only (one evicted lane's history/tape/taps); the other slots keep their
@@ -150,6 +170,7 @@ public:
     template <class Predicate>
     std::size_t invalidate_window_graphs_if([[maybe_unused]] Predicate matches) noexcept {
 #if defined(__HIPCC__)
+        invalidate_pair();
         return window_graphs_.invalidate_if(matches);
 #else
         window_graphs_.invalidate();
@@ -165,8 +186,13 @@ public:
     // Keep the command-line cache at its original limit. A budgeted server
     // may use a second set of entries for physical bindings outside slot 0.
     void configure_window_prewarm(bool extra_slots) noexcept {
-        window_graphs_.reset_limit(extra_slots ? 2U * exec::kWidthGraphCacheEntries : exec::kWidthGraphCacheEntries);
-        window_graphs_.release_input();
+        const auto limit = (extra_slots ? 2U : 1U) * exec::kWidthGraphCacheEntries;
+        if (retain_ && model_.stable_weights() && model_.host_taps_off()) {
+            window_graphs_.resize_limit(limit);  // the retained programs bind the existing descriptor
+        } else {
+            window_graphs_.reset_limit(limit);
+            window_graphs_.release_input();
+        }
         prewarmed_windows_only_ = false;
     }
 #endif
@@ -243,6 +269,12 @@ public:
     bool try_bound_cohort_graph(Graphs& graphs, bool enabled, const Submission& block, MakeLanes make_lanes,
                                 Work& work, const exec::CohortProgramKey& key,
                                 bool full_step = false, bool scored = false) {
+        // No retained binding may cross a launch-policy change, including
+        // scored and table programs indexed by width on other backends.
+        if (retain_ && cohort_epoch_ != launch_epoch()) {
+            invalidate_cohort_width_graphs();
+            cohort_epoch_ = launch_epoch();
+        }
         const exec::GraphRouteScope route(full_step ? exec::GraphRoute::decode_full_step :
             key.step == exec::CohortStepClass::mixed ? exec::GraphRoute::mixed :
             std::is_same_v<typename Graphs::DeviceRow, exec::CohortTableRow>
@@ -303,13 +335,14 @@ public:
     }
 
     [[nodiscard]] const session::StepDescriptor* capture_descriptor() const noexcept {
+        if (pair_ && pair_->recording) return pair_->recording;
         return graph_.capture_descriptor();
     }
 
     // Device position of the first row of the chunk being captured (the one-row step's descriptor, or the first row of a
     // captured verify window); null when the chunk runs eagerly. Row r of the chunk is at *position + r.
     [[nodiscard]] const std::uint32_t* capture_position() const noexcept {
-        if (const auto* step = graph_.capture_descriptor()) return &step->position;
+        if (const auto* step = capture_descriptor()) return &step->position;
         if (window_lanes_) return window_position_;
         return prefill_capture_position();
     }
@@ -452,8 +485,19 @@ public:
         binding.compact = model_.compact_weight_format();
         if (binding.compact != ResidentCompactWeights::incumbent)
             binding.arithmetic = model_.lowbit_arithmetic();
-        const bool ran = window_graphs_.try_launch(stream_, true, true, program.block, enqueue, binding,
-                                                  !prewarmed_windows_only_);
+        bool ran = true;
+        if (pair_) {
+            auto& bindings = pair_->windows;
+            const auto it = std::find(bindings.begin(), bindings.end(), binding);
+            const auto key = 1U + static_cast<std::uint64_t>(it - bindings.begin());
+            if (it == bindings.end()) bindings.push_back(binding);
+            window_graphs_.submit_external(stream_, program.block, [&](const auto& record) {
+                pair_->submit(key, chunk.rows, record);
+            }, enqueue);
+        } else {
+            ran = window_graphs_.try_launch(stream_, true, true, program.block, enqueue, binding,
+                                            !prewarmed_windows_only_);
+        }
 #else
         const bool ran = window_graphs_.try_launch(stream_, true, true, program.block, enqueue, binding);
 #endif
@@ -477,6 +521,10 @@ public:
             model_.clear_flags();
             return false;
         }
+        if (retain_ && scalar_epoch_ != launch_epoch()) {
+            graph_.invalidate();
+            scalar_epoch_ = launch_epoch();
+        }
         model_.prepare_route(chunk.rows, ResidentAppendKind::decode);
         // The scalar append body starts the chunk and clears status before
         // embedding. Replay that prologue once per token.
@@ -495,6 +543,23 @@ public:
         constexpr bool full_step = false;
 #endif
         const exec::GraphRouteScope route(full_step ? exec::GraphRoute::decode_full_step : exec::GraphRoute::plain);
+        if (pair_) {
+            if (chunk.rows != 1U || step_advance_ || !admits_resident_window())
+                throw std::logic_error("invalid paired scalar replay");
+            const auto* descriptor = pair_->step.device_data();
+            *pair_->step.staging() = {chunk.first_position, *step_token_};
+            pair_->submit(0U, chunk.rows, [&] {
+                struct Leave {
+                    const session::StepDescriptor*& active;
+                    ~Leave() { active = nullptr; }
+                } leave{pair_->recording};
+                pair_->recording = descriptor;
+                pair_->step.enqueue(stream_, 1U);
+                work();
+            });
+            step_replayed_ = true;
+            return true;
+        }
         if (graph_.try_launch(stream_, step_graphs_, chunk.rows, true, model_.host_taps_off(),
                               {chunk.first_position, *step_token_}, work, capture_upload)) {
 #if defined(__HIPCC__)
@@ -516,11 +581,19 @@ public:
     }
 
     bool abandon_capture() noexcept;
-    // A prompt drops the one-row step program only. The verify window programs are position-free like the cohort
+    // Only a plain prompt may preserve the scalar program. Head, slot,
+    // arithmetic and workspace changes still invalidate unconditionally.
+    void begin_prompt() {
+        if (!retain_ || !model_.stable_weights() || !model_.host_taps_off() || scalar_epoch_ != launch_epoch())
+            graph_.invalidate();
+    }
+    // The verify window programs are position-free like the cohort
     // programs (row positions and the slot come from the step block, every other address is fixed for this backend's
     // lifetime), so they stay captured across requests; a change of levers, head form or low-bit arithmetic still drops
     // them through abandon_capture / reset_step_graph.
     bool abandon_step_capture() noexcept {
+        // The paired step, like the verify programs, reads a live descriptor.
+        // Its external binding remains fixed until explicitly invalidated.
         graph_.invalidate();
         return false;
     }
@@ -628,9 +701,26 @@ public:
 private:
     void reset_decode_graphs() noexcept;
 
+    struct PairPrograms {
+        ForwardGraphInput<session::StepDescriptor> step;
+        const session::StepDescriptor* recording = nullptr;
+        std::vector<WindowBinding> windows;
+        std::function<void(std::uint64_t, unsigned, const std::function<void()>&)> submit;
+        std::function<void()> clear;
+    };
+    void invalidate_pair() noexcept {
+        if (!pair_) return;
+        pair_->clear();
+        pair_->windows.clear();
+    }
+
+    std::unique_ptr<PairPrograms> pair_;
     Model& model_;
     device::native::Stream stream_;
     bool step_graphs_;
+    bool retain_ = retain_forward_graphs();
+    std::uint64_t scalar_epoch_ = launch_epoch();
+    std::uint64_t cohort_epoch_ = launch_epoch();
     bool cohort_step_graphs_ = false;
     bool alternate_experts_ = false;
     std::optional<unsigned> step_token_;

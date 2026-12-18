@@ -173,6 +173,7 @@ struct HipMtpGreedyRuntime::Impl {
         std::uint32_t depth=0,pending=0;bool cost_model=false,survival=false,full_chain=false,open=false,copy_first=false;
         bool history_first=false,cohort_lookup_hit=false,paged_first=false;
         bool block_first=false; // the block proposer supplied the candidates (set_block_proposer)
+        std::size_t burst_predictor_rows=0; // predictor prefix still present after the solo cost cut and chain copy
         std::uint64_t position=0; // the session frontier at draft_begin (the pending id's position)
         // Candidate rows this cycle could hold whatever the drafted depth (window, budget, context and retained
         // rows): the room of a cohort cycle's context extension (extend_cohort_drafts).
@@ -334,12 +335,16 @@ std::optional<lookup::paged_engine::Lane> HipMtpGreedyRuntime::paged_lookup_lane
         lookup::paged_engine::lane_room(rows,lookup::paged::kMaxHistory,budget),eos};
 }
 bool HipMtpGreedyRuntime::enable_burst_depth(const spec::dflash::BurstDepthPolicy& policy) {
+    return enable_burst_depth(policy,false);
+}
+bool HipMtpGreedyRuntime::enable_burst_depth(const spec::dflash::BurstDepthPolicy& policy,bool survival_feedback) {
     auto& i=*impl_;
     require(!i.busy && !i.cycled && !i.burst,"MTP burst depth must bind before the first cycle");
     if (!i.window || i.window->survival_controller() || hip_mtp_full_chain_diagnostic() ||
         i.target->token_sampler() || !i.mtp->draft_head() || i.cycle_depth_policy().fixed()) return false;
     spec::dflash::BurstDepthRoute route;
     route.lanes=1U; // one selector per request: its own lane gear and its own solo cost table
+    route.survival_feedback=survival_feedback;
     route.verify_widths.push_back(1U);
     for(const auto& owner:i.window->window_owners())
         if(owner && owner->logical_rows()>route.verify_widths.back() && owner->logical_rows()<=i.window->max_admitted_rows())
@@ -645,6 +650,7 @@ void HipMtpGreedyRuntime::draft_end() {
                 const std::size_t kept=i.burst->verify_drafts(0U,i.probabilities,
                     i.runner_ups.size()==i.probabilities.size()?std::span<const float>(i.runner_ups):std::span<const float>{},
                     i.burst_position);
+                i.ds.burst_predictor_rows=kept;
                 if(kept<i.candidates.size()) {
                     i.candidates.resize(kept);i.probabilities.resize(kept);
                     if(i.runner_ups.size()>kept) i.runner_ups.resize(kept);
@@ -733,6 +739,8 @@ void HipMtpGreedyRuntime::draft_end() {
                     i.ngram_acceptance);
                 if(!copy.empty()) {
                     chained=true;
+                    // This solo extension installs its rows directly on the verifier, outside the cohort seam.
+                    i.ds.burst_predictor_rows=std::min(i.ds.burst_predictor_rows,confident);
                     i.candidates.resize(confident);i.probabilities.resize(confident);
                     if(i.runner_ups.size()>confident) i.runner_ups.resize(confident);
                     for(std::size_t r=0;r<copy.size();++r) {
@@ -996,7 +1004,9 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::finish_cycle(const HipMtpTargetHidd
             i.burst->observe_round(0U,static_cast<std::uint32_t>(out.emitted_tokens.size()),
                 priced?out.target_window_rows:0U,i.burst_position,
                 priced?std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-i.burst_verify_start).count():-1.0,
-                priced?i.burst_draft_ms:-1.0);
+                priced?i.burst_draft_ms:-1.0,
+                {verified.verified_candidates,out.accepted_candidates,
+                 verified.discarded_slot?0U:std::min(i.ds.burst_predictor_rows,i.external_first)});
         }
         if(i.block) i.block->committed({initial.predicted_token(),i.ds.position,
             verified.discarded_slot?std::span<const std::uint32_t>{}:std::span<const std::uint32_t>(out.emitted_tokens),
@@ -1037,6 +1047,15 @@ std::vector<std::uint32_t> HipMtpGreedyRuntime::propose_wide(const HipMtpTargetH
     } catch(...) {fail_cycle();throw;}
     return tokens;
 }
+HipMtpTargetHiddenTicket HipMtpGreedyRuntime::replay_wide_row(std::uint32_t token) {
+    auto& i=*impl_;
+    require(i.busy && !i.failed && i.wide_open && !i.target->token_sampler() &&
+            i.session->next_position>=i.wide_frontier &&
+            i.session->next_position-i.wide_frontier<=i.candidates.size(),
+            "MTP wide row requires a restored open greedy proposal");
+    return i.target->execute_serial(*i.session,i.resources,*i.dispatcher,token);
+}
+
 HipMtpGreedyCycleResult HipMtpGreedyRuntime::finish_wide_cycle(const HipMtpTargetHiddenTicket& initial,
     HipMtpTargetHiddenTicket final_target,std::span<const MtpDeviceView> hidden,std::span<const std::uint32_t> inputs,
     std::vector<std::uint32_t> emitted,std::uint32_t verified,std::uint32_t rows,std::uint32_t budget,
@@ -1065,7 +1084,8 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::finish_wide_cycle(const HipMtpTarge
         out.final_target=std::move(final_target);
         out.proposed_candidates=static_cast<std::uint32_t>(i.candidates.size());
         out.accepted_candidates=accepted;out.consumed_target_rows=n;
-        out.attempted_target_window=true;out.accepted_target_window=n==rows;out.target_checkpoint_restored=false;
+        out.attempted_target_window=true;out.accepted_target_window=n==rows;out.target_checkpoint_restored=n<rows;
+        if(n<rows) i.wide_resume=i.session->next_position;
         out.target_window_rows=rows;
         out.emitted_tokens=std::move(emitted);
         out.eos=std::find(eos.begin(),eos.end(),out.emitted_tokens.back())!=eos.end();
@@ -1120,6 +1140,7 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::cycle(const HipMtpTargetHiddenTicke
                 resident->collect=[&]() -> std::span<const std::uint32_t> {
                     i.candidates=i.mtp->propose_chain_finish_joined();
                     i.ds.open=false;
+                    finish_draft_proposal(i.draft);
                     return i.candidates;
                 };
             } catch(...) { fail_cycle();throw; }

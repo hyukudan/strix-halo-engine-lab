@@ -1,18 +1,19 @@
 #pragma once
 
 // Tensors of a deepseek41 GGUF (the full model or a subset with the same names) by name: host bytes of a tensor or of
-// part of it (portable stream reads, no mapping), and a device copy on first use (uploaded in 256 MB pieces).
+// part of it (portable positioned reads, no mapping), and a device copy on first use uploaded through a bounded pinned
+// staging ring (multi-threaded positioned/direct reads overlapped with async H2D on a dedicated non-blocking copy stream).
 // Optional requantization overlay (strix/ds41_weight_overlay.hpp semantics): a small GGUF whose tensors replace tensors
 // of the model by name, each with the model's shape, storage type and byte size (only the bytes differ), so every
 // kernel and declared order is unchanged. Routed-expert tensors may not be overlaid (the expert readers use the model
 // file's offsets).
 
+#include "strix/cuda/core/staged_upload.hpp"
 #include "strix/cuda/ds41_common.hpp"
 
 #include "strix/deepseek41_model.hpp"
 
 #include <algorithm>
-#include <fstream>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -22,11 +23,13 @@ namespace strix::ds41::cuda {
 
 class TensorFile {
 public:
-    explicit TensorFile(std::string path, std::string overlay = {}) : path_(std::move(path)), info_(deepseek41::read_file(path_)) {
+    explicit TensorFile(std::string path, std::string overlay = {})
+        : path_(std::move(path)), info_(deepseek41::read_file(path_)), file_(path_) {
         for (const auto& t : info_.tensors) index_[t.name] = &t;
         if (overlay.empty()) return;
         overlay_path_ = std::move(overlay);
         overlay_info_ = gguf::read_file(overlay_path_);
+        overlay_file_.open(overlay_path_);
         for (const auto& t : overlay_info_.tensors) {
             const auto it = index_.find(t.name);
             if (it == index_.end()) throw std::runtime_error("weights overlay: " + t.name + " is not a model tensor");
@@ -62,15 +65,12 @@ public:
     // bytes [offset, offset + size) of a tensor (size 0 = to its end)
     [[nodiscard]] std::vector<std::uint8_t> host(const std::string& name, std::uint64_t offset = 0, std::uint64_t size = 0) const {
         const auto& t = tensor(name);
+        if (offset > t.byte_size) throw std::runtime_error("read outside tensor " + name);
         if (size == 0) size = t.byte_size - offset;
-        if (offset + size > t.byte_size) throw std::runtime_error("read outside tensor " + name);
+        if (size > t.byte_size - offset) throw std::runtime_error("read outside tensor " + name);
         std::vector<std::uint8_t> out(size);
-        const auto o = overlay_index_.find(name);
-        const bool over = o != overlay_index_.end();
-        std::ifstream in(over ? overlay_path_ : path_, std::ios::binary);
-        in.seekg(static_cast<std::streamoff>((over ? o->second->absolute_offset : t.absolute_offset) + offset));
-        in.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(size));
-        if (!in) throw std::runtime_error("cannot read tensor " + name);
+        const auto src = locate(name, t);
+        src.first->read_exact(src.second + offset, size, out.data());
         return out;
     }
     template <class T>
@@ -80,30 +80,74 @@ public:
         std::copy_n(b.data(), out.size() * sizeof(T), reinterpret_cast<std::uint8_t*>(out.data()));
         return out;
     }
-    const std::uint8_t* device(const std::string& name) {
+    // Queues a pipelined pinned H2D upload without stalling the host; call order_uploads(stream) or drain_uploads()
+    // before reading the returned pointer on another stream.
+    const std::uint8_t* device_async(const std::string& name) {
         auto it = device_.find(name);
         if (it != device_.end()) return it->second.get();
         const auto& t = tensor(name);
         DeviceBuffer<std::uint8_t> buf(t.byte_size);
-        constexpr std::uint64_t piece = 256ULL << 20;
-        for (std::uint64_t done = 0; done < t.byte_size; done += piece) {
-            const auto part = host(name, done, std::min(piece, t.byte_size - done));
-            buf.upload(part.data(), part.size(), done);
-        }
+        const auto src = locate(name, t);
+        const ::strix::cuda::core::PinnedUploadRing::FileRange range{src.first, src.second, buf.get(), t.byte_size};
+        uploader_.upload_file_ranges({&range, 1U});
         return device_.emplace(name, std::move(buf)).first->second.get();
+    }
+    const float* device_f32_async(const std::string& name) { return reinterpret_cast<const float*>(device_async(name)); }
+    const std::uint16_t* device_f16_async(const std::string& name) { return reinterpret_cast<const std::uint16_t*>(device_async(name)); }
+    const std::uint8_t* device(const std::string& name) {
+        const auto it = device_.find(name);
+        if (it != device_.end()) {
+            uploader_.drain();
+            return it->second.get();
+        }
+        const auto* ptr = device_async(name);
+        uploader_.drain();
+        return ptr;
     }
     const float* device_f32(const std::string& name) { return reinterpret_cast<const float*>(device(name)); }
     const std::uint16_t* device_f16(const std::string& name) { return reinterpret_cast<const std::uint16_t*>(device(name)); }
+    // Streams concatenated tensors directly from disk into `dst` (caller ensures `dst` has room for their combined
+    // bytes) and orders `consumer_stream` after the H2D transfer without stalling the host.
+    std::size_t upload_concat(const std::vector<std::string>& names, std::uint8_t* dst, cudaStream_t consumer_stream) {
+        std::vector<::strix::cuda::core::PinnedUploadRing::FileRange> ranges;
+        ranges.reserve(names.size());
+        std::size_t at = 0;
+        for (const auto& n : names) {
+            const auto& t = tensor(n);
+            const auto src = locate(n, t);
+            ranges.push_back({src.first, src.second, dst + at, t.byte_size});
+            at += t.byte_size;
+        }
+        uploader_.upload_file_ranges(ranges);
+        uploader_.order_after(consumer_stream);
+        return at;
+    }
+    void wait_for_consumer(cudaEvent_t ready) {
+        STRIX_CUDA_CHECK(cudaStreamWaitEvent(uploader_.stream(), ready, 0U));
+    }
+    void order_uploads(cudaStream_t consumer_stream) { uploader_.order_after(consumer_stream); }
+    void drain_uploads() { uploader_.drain(); }
+    void release_staging() noexcept { uploader_.release(); }
     void release(const std::string& name) { device_.erase(name); }
 
 private:
+    [[nodiscard]] std::pair<const ::strix::cuda::core::PositionedFile*, std::uint64_t> locate(
+        const std::string& name, const gguf::TensorInfo& t) const noexcept {
+        const auto o = overlay_index_.find(name);
+        if (o != overlay_index_.end()) return {&overlay_file_, o->second->absolute_offset};
+        return {&file_, t.absolute_offset};
+    }
+
     std::string path_;
     gguf::FileInfo info_;
+    ::strix::cuda::core::PositionedFile file_;
     std::map<std::string, const gguf::TensorInfo*> index_;
     std::string overlay_path_, overlay_identity_;
     gguf::FileInfo overlay_info_;
+    ::strix::cuda::core::PositionedFile overlay_file_;
     std::map<std::string, const gguf::TensorInfo*> overlay_index_;
     std::uint64_t overlay_bytes_ = 0;
+    ::strix::cuda::core::PinnedUploadRing uploader_;
     std::map<std::string, DeviceBuffer<std::uint8_t>> device_;
 };
 

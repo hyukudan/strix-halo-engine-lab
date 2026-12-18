@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/deepseek41_attention_state.hpp"
+#include "strix/weight/borrowed_shard.hpp"
 #include "strix/session/embed_splice.hpp"
 #include "strix/serve/prefill_group.hpp"
 #include "strix/serve/prefill_snapshot_policy.hpp"
@@ -9,6 +10,7 @@
 #include "strix/lever_cache.hpp"
 #include "strix/profile/promotion_scope.hpp"
 #include "strix/levers.hpp"
+#include "strix/ds41_prefill_trellis.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -35,6 +37,12 @@
 namespace strix::dist {
 class Communicator;
 }
+
+namespace strix::weight::hybrid_rot_lut { class Overlay; }
+namespace strix::ds41 { class EngramRowReader; }
+namespace strix::ds41::hip_routed_rot_lut { class State; }
+namespace strix::ds41::k2 { class Experts; }
+namespace strix::hip_rot_lut { struct MatrixView; }
 
 namespace strix::deepseek41 {
 
@@ -80,7 +88,8 @@ struct PrefillOptions {
     std::uint32_t null_seed = 0;      // with null_ulp_layer, != 0: each value moves one ulp up or down by a hash of (seed, index)
     bool trace = false;               // per-layer router ids, indexer selections and stream row hashes (PrefillResult::trace)
     std::uint32_t quality_head_rows = 1; // >1: last N teacher-forced positions, no cone/row split
-    std::uint32_t layers = 40;           // target layers [0, layers)
+    std::uint32_t first_layer = 0;       // target layers [first_layer, layers)
+    std::uint32_t layers = 40;           // target layers [first_layer, layers)
     std::uint32_t max_positions = 16384; // prompt rows the state and the buffers are sized for
     // Rows of one run (0: max_positions). With extend() a long prompt runs in pieces of at most max_rows rows: the row
     // buffers hold max_rows rows, the attention caches max_positions positions.
@@ -131,6 +140,9 @@ struct PrefillOptions {
     // rows of the drafter's seed (0: none): the last draft_rows rows of a run; the cone also covers them, and the run
     // keeps their inputs of the last three layers (both ranks hold every seed row; draft_seed())
     std::uint32_t draft_rows = 0;
+    // Enqueue all member seed reads before the next run_group, on this
+    // borrowed stream when set. Standalone callers default to a device join.
+    void* group_seed_consumer_stream = nullptr;
     bool routing_loads = false;          // record the routed experts' entry counts per layer (load-balance study)
     // world 2 with row_split: a run of fewer rows takes the tensor-parallel attention form instead (same bits; short
     // prompts: fewer exchanges per layer). Default 9: runs of one window (<= 8 rows) take the TP form (pair: 8 rows 115
@@ -149,10 +161,26 @@ struct PrefillOptions {
     // loaded in its stored Q8_0 form: the overlay's bits, the base kernels. Empty: STRIX_DS41_OVERLAY, else none.
     std::filesystem::path weights_overlay;
     // Device tensors of another forward in this process (BatchForward::file_form_weights), by name: a tensor found here
-    // with the bytes this prefill would load (its expert range, its vocabulary slice) is read in place, not loaded nor
+    // with the same rank, partition, storage order and byte count is read in place, never loaded or
     // owned; the others are loaded as usual. Serving keeps one copy of the weights per node this way. The owner must
     // outlive the prefill.
-    std::map<std::string, std::pair<const void*, std::uint64_t>> shared_weights;
+    weight::BorrowedShards shared_weights;
+    // Only losslessly converted tensors from the same batch owner. Same lifetime as shared_weights.
+    std::map<std::string, const std::uint16_t*> shared_router_bf16;
+    std::map<std::string, const std::uint8_t*> shared_engram_f8;
+    std::shared_ptr<ds41::EngramRowReader> shared_engram_reader;
+    // Same lifetime as shared_weights. Sizing can supply the layer mask without a device owner.
+    std::vector<bool> hybrid_layers;
+    // Keep the admitted pack with the mask. Reopening it would hash the whole pack again.
+    std::shared_ptr<const weight::hybrid_rot_lut::Overlay> hybrid_overlay;
+    const ds41::hip_routed_rot_lut::State* hybrid_banks = nullptr;
+    // STRIX_DS41_K2_EXPERTS=1 (BatchForward::share_prefill_weights; same lifetime as shared_weights): the batch forward's
+    // trellis routed bank, run on this prefill's own workspace; no _exps.weight tensor is loaded. nullptr: as before.
+    const ds41::k2::Experts* k2_experts = nullptr;
+    const hip_rot_lut::MatrixView* hybrid_head = nullptr;  // rank-local HybridDevice window
+    // STRIX_DS41_TRELLIS_PREFILL=1 (strix/ds41_prefill_trellis.hpp; default off): the batch forward's prepared trellis
+    // sites, bound in place of the Q8_0 tensors they replace (same lifetime as shared_weights). nullptr: Q8_0 as before.
+    std::shared_ptr<const ds41::PrefillTrellis> trellis;
     // Group pass (run_group): sequence states for up to group_members fresh short sequences of at most group_rows rows
     // each, beside the full-size one of run / extend. 0 = none (run_group throws; no memory). Serving sets them from its
     // prefill group policy (serve::PrefillGroupPolicy max_members / short_rows); the CLI never groups (one prompt).
@@ -208,6 +236,24 @@ inline void apply_d1_prefill(PrefillOptions& o) {
     o.decoder_replay_override = true;
 }
 
+// A nonzero block pins the served D1 cache contract. Every saved position is absolute,
+// aligned to both a complete cache block and a device attention window. A zero resume
+// starts cold. The prefix of a positive resume must already have been imported.
+struct PrefillPrefix {
+    std::uint32_t block = 0, resume = 0;
+    [[nodiscard]] constexpr bool aligned(std::uint64_t total, std::uint32_t capacity, std::uint32_t window,
+        std::span<const std::uint32_t> points) const noexcept {
+        if (block == 0U || window == 0U || block % window != 0U || resume % block != 0U ||
+            resume >= total || total > capacity) return false;
+        auto previous = resume;
+        for (const auto p : points) {
+            if (p <= previous || p >= total || p % block != 0U) return false;
+            previous = p;
+        }
+        return true;
+    }
+};
+
 struct PrefillResult {
     std::vector<float> teacher_logits; // quality_head_rows x vocabulary; empty in normal operation
     std::vector<PrefillLayerTrace> trace; // options.trace
@@ -218,10 +264,16 @@ struct PrefillResult {
     // run_full_prompt only: the band route this request took ("d1", "d1+r<R>") or "previous: <first failing term>";
     // empty for run / extend (no band admission was asked). The served receipt prints it.
     std::string profile_route;
+    bool d1_admitted = false;  // run_full_prompt only, after both ranks voted
+    [[nodiscard]] bool reusable_d1() const noexcept {
+        return d1_admitted && decoder_replay_rows == 0U && w4a4_mask == 0U;
+    }
     std::size_t deferred_snapshots = 0;  // queued captures yielded to the admitted whole-prompt route
     bool decoder_deferred = false;     // set_decoder_deferral admitted: no logits / next token / seed, decode state completed by the next run
     std::vector<std::uint64_t> stream_hashes;  // last row, after each layer (stream_hashes)
     std::uint64_t null_nudged = 0;             // null_ulp_layer: stream elements enqueued for the one-ulp null by this run on this rank
+    std::uint32_t w4a4_layers = 0;             // layers of this run on the W4A4 routed-expert body (STRIX_MOE_EXPERT_GEMM=w4a4)
+    std::uint64_t w4a4_mask = 0;               // effective layer set, bit l = layer l, including policy and row exclusions
     bool embed_dead_hash_checked = false, embed_image_router_checked = false; // verify_embed_extras evidence
     // Local sampled evidence only: every observed image residual stays bitwise unchanged,
     // and a text residual in the same run changes in at least one Engram layer.
@@ -368,8 +420,15 @@ public:
     void apply_levers();
     // The whole prompt from position 0 (a fresh sequence).
     PrefillResult run(std::span<const std::uint32_t> tokens);
-    // A fresh, complete request on both ranks, with no subsequent extend or cache reuse.
-    PrefillResult run_full_prompt(std::span<const std::uint32_t> tokens, serve::PrefillSnapshotPolicy snapshots = {});
+    // Local eligibility for looking up a D1 prefix, without allocating or contacting the peer.
+    enum class PrefixRoute { previous, d1, fresh_only };
+    [[nodiscard]] PrefixRoute prefix_route(std::uint32_t prompt_rows) const;
+    // Both ranks resolve on the complete prompt. Only an admitted D1 prefix may skip cached rows.
+    // A failed vote restarts from position zero on the previous route.
+    PrefillResult run_full_prompt(std::span<const std::uint32_t> tokens, ::strix::serve::PrefillSnapshotPolicy snapshots = {},
+                                  PrefillPrefix prefix = {}, std::uint32_t first_rows = 0);
+    // Continue a paired TURBO vote on the same cold text sequence, with no cache publication.
+    PrefillResult extend_d1_piece(std::span<const std::uint32_t> tokens, std::uint32_t start);
     // The next piece of the same sequence: tokens at positions [rows so far, + tokens.size()), reading the attention
     // state (rings, compressed KV and index keys, ratio-2 carries) and the Engram history the earlier runs left. The rows
     // so far must be a multiple of window_rows. Every row and the final state equal those of one run of the whole prompt.
@@ -418,7 +477,8 @@ public:
     // at p is copied out of the run's ring before the next layer reuses it. After the run, export_state_at(p) gives the
     // state a run ending at p exports, bitwise (rings, the caches' first p / ratio entries, a ratio-2 carry: empty at an
     // even p), with topk_known false; tokens and next_token are the caller's. The points apply to one run only.
-    void set_snapshot_points(std::vector<std::uint32_t> positions);
+    // A write veto preserves the cone and scheduling boundaries but never materializes a snapshot.
+    void set_snapshot_points(std::vector<std::uint32_t> positions, bool capture = true);
     // The tokens of the sequence's next run (the piece after the next run / extend / begin; copied, one run only). Once
     // that run's own Engram rows are read, a thread reads this rank's Engram rows of `next` into the reader's payload
     // cache, so the next run's read is served from host memory (the same bytes; nothing else changes). A next run with
@@ -462,7 +522,7 @@ public:
     // descriptor of the group pass and the bounded decoder replay (strix/ds41_dense_plan.hpp).
     // Throws std::invalid_argument when rows exceeds a nonzero chunk_rows; multi-chunk runs are not represented.
     [[nodiscard]] prefill_plan::DensePlan dense_plan(std::uint32_t rows) const;
-    [[nodiscard]] serve::PrefillGroupCapacity group_capacity() const noexcept;
+    [[nodiscard]] ::strix::serve::PrefillGroupCapacity group_capacity() const noexcept;
     // Why options keep every prompt solo (nullptr: a group pass is supported). The FAST levers group (GRPFAST): flash
     // attention runs on per-member BF16 mirrors, FAST dense keeps each member's solo route per site (the route plan,
     // strix/ds41_dense_plan.hpp: a call's bits depend on its route and K split, never on its rows), the relaxed MoE's
@@ -543,10 +603,16 @@ public:
     // adds them to the prefill's scratch estimate (serve::sched::prefill_piece_bytes covers the one-sequence buffers only).
     [[nodiscard]] static std::uint64_t group_state_bytes(const PrefillOptions& options);
     [[nodiscard]] std::uint64_t weight_bytes() const noexcept;         // loaded (owned) by this prefill
+    [[nodiscard]] bool expert_tp() const noexcept;
     [[nodiscard]] std::uint64_t shared_weight_bytes() const noexcept;  // read in place from shared_weights
     // The bytes of weights a prefill with these options would load itself (not found in options.shared_weights; streamed
     // experts: both layer slots), from the model's tensor inventory, before constructing it (memory admission).
-    [[nodiscard]] static std::uint64_t owned_weight_bytes(const std::filesystem::path& gguf, const PrefillOptions& options);
+    // Optional separate charge for the hybrid prompt workspace and its lazy slot arena.
+    [[nodiscard]] static std::uint64_t owned_weight_bytes(const std::filesystem::path& gguf, const PrefillOptions& options,
+                                                          std::uint64_t* hybrid_scratch = nullptr);
+    // Conservative scratch reduction for the default-window whole-prompt serve candidate.
+    // Groups retain the split credit with full external MoE coverage. Charge group_state_bytes separately.
+    [[nodiscard]] static std::uint64_t whole_prompt_row_savings(const PrefillOptions& options);
     [[nodiscard]] double load_seconds() const noexcept;
 
     struct Impl;
@@ -554,7 +620,7 @@ public:
 private:
     friend class PrefillTask;
     friend struct PrefillTask::State;
-    PrefillResult run_from(std::span<const std::uint32_t> tokens, std::uint32_t start);
+    PrefillResult run_from(std::span<const std::uint32_t> tokens, std::uint32_t start, bool d1_resume = false);
     std::unique_ptr<PrefillTask> begin_from(std::span<const std::uint32_t> tokens, bool extend, const PrefillTaskOptions& task);
     std::unique_ptr<Impl> impl_;
 };

@@ -74,10 +74,10 @@ struct ImagePromptPlan {
 // outside the vocabulary (bit 31 set) mixed from the plan's digest (rows, spans, positions), the row index and the
 // token. Text-only keys never meet an image key; two prompts share a cached prefix only with the same images at the
 // same positions. An empty plan returns the tokens unchanged.
-[[nodiscard]] inline std::uint64_t image_plan_digest(const ImagePromptPlan& plan) noexcept {
+[[nodiscard]] inline std::uint64_t image_plan_digest(const ImagePromptPlan& plan, std::span<const std::uint16_t> rows) noexcept {
     // One step per 64-bit word (xor, rotate, odd multiply: a bijection of the state, so two plans that differ in one
     // word never meet), and the BF16 rows go in four samples per word: one step per four samples, where a byte-wise
-    // hash took eight steps per sample on every image request. The key is process state, never stored.
+    // hash took eight steps per sample on every image request.
     std::uint64_t h = 14695981039346656037ULL;
     const auto mix = [&h](std::uint64_t v) {
         h ^= v;
@@ -86,9 +86,9 @@ struct ImagePromptPlan {
     };
     mix(plan.width); mix(plan.token); mix(static_cast<std::uint64_t>(plan.delta)); mix(plan.spans.size());
     for (const auto& s : plan.spans) { mix(s.first); mix(s.count); mix(s.row); }
-    mix(plan.rows.size());
-    const std::uint16_t* const r = plan.rows.data();
-    const std::size_t n = plan.rows.size();
+    mix(rows.size());
+    const std::uint16_t* const r = rows.data();
+    const std::size_t n = rows.size();
     std::size_t i = 0;
     for (; i + 4U <= n; i += 4U)
         mix(std::uint64_t{r[i]} | (std::uint64_t{r[i + 1U]} << 16U) | (std::uint64_t{r[i + 2U]} << 32U) | (std::uint64_t{r[i + 3U]} << 48U));
@@ -97,15 +97,48 @@ struct ImagePromptPlan {
     for (std::uint64_t p = 0; p < k; ++p) for (const auto v : plan.positions[p]) mix(static_cast<std::uint64_t>(v));
     return h;
 }
+[[nodiscard]] inline std::uint64_t image_plan_digest(const ImagePromptPlan& plan) noexcept {
+    return image_plan_digest(plan, plan.rows);
+}
+[[nodiscard]] inline std::uint32_t image_key_row(std::uint64_t digest, std::uint64_t p, std::uint32_t token) noexcept {
+    std::uint64_t h = digest ^ (p * 0x9e3779b97f4a7c15ULL) ^ (std::uint64_t{token} << 32U);
+    h ^= h >> 33U; h *= 0xff51afd7ed558ccdULL; h ^= h >> 33U; h *= 0xc4ceb9fe1a85ec53ULL; h ^= h >> 33U;
+    return 0x80000000U | static_cast<std::uint32_t>(h & 0x7fffffffU);
+}
 [[nodiscard]] inline std::vector<std::uint32_t> image_cache_key(const ImagePromptPlan& plan) {
     std::vector<std::uint32_t> key = plan.tokens;
     if (plan.empty()) return key;
     const std::uint64_t digest = image_plan_digest(plan);
     const auto k = std::min<std::uint64_t>(plan.native_from(), key.size());
     for (std::uint64_t p = 0; p < k; ++p) {
-        std::uint64_t h = digest ^ (p * 0x9e3779b97f4a7c15ULL) ^ (std::uint64_t{key[p]} << 32U);
-        h ^= h >> 33U; h *= 0xff51afd7ed558ccdULL; h ^= h >> 33U; h *= 0xc4ceb9fe1a85ec53ULL; h ^= h >> 33U;
-        key[p] = 0x80000000U | static_cast<std::uint32_t>(h & 0x7fffffffU);
+        key[p] = image_key_row(digest, p, key[p]);
+    }
+    return key;
+}
+
+// Single-axis serving: each image depends only on its own projected rows. A later
+// image must not change the key of a previous turn. Handles are local to an epoch
+// and never enter the key. Keep text intact, including text between images.
+[[nodiscard]] inline std::vector<std::uint32_t> image_cache_key(
+    std::span<const std::uint32_t> ids, const std::shared_ptr<const session::EmbedTable>& table) {
+    std::vector<std::uint32_t> key(ids.begin(), ids.end());
+    for (std::size_t i = 0; i < ids.size();) {
+        const auto id = ids[i];
+        if (!session::is_embed_id(id)) { ++i; continue; }
+        const auto* item = table ? table->find(session::embed_handle(id)) : nullptr;
+        if (!item || session::embed_row(id) >= item->rows || item->axes > 1 || !item->deep.empty())
+            throw std::invalid_argument("image cache: invalid single-axis span");
+        ImagePromptPlan plan;
+        plan.width = item->width;
+        plan.token = item->real_token_id;
+        plan.spans.push_back({0, item->rows, 0});
+        const auto digest = image_plan_digest(plan, item->data);
+        do {
+            const auto row = session::embed_row(ids[i]);
+            if (row >= item->rows) throw std::invalid_argument("image cache: invalid row");
+            key[i] = image_key_row(digest, row, plan.token);
+            ++i;
+        } while (i < ids.size() && session::is_embed_id(ids[i]) && session::embed_handle(ids[i]) == session::embed_handle(id));
     }
     return key;
 }

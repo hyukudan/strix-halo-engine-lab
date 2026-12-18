@@ -54,12 +54,25 @@ def keyed_rows(path):
     return rows
 
 
+def window_digest(context_length, context_ids_sha256, labels_length, labels_sha256):
+    text = f"strix-qgate-window/v2\n{context_length}:{context_ids_sha256}\n{labels_length}:{labels_sha256}"
+    return hashlib.sha256(text.encode("ascii")).hexdigest()
+
+
+def valid_window(win):
+    return (isinstance(win, dict)
+            and all(type(win.get(k)) is int and 0 < win[k] < 2**32 for k in ("context_length", "labels_length"))
+            and digest(win.get("context_ids_sha256")) and digest(win.get("labels_sha256"))
+            and win.get("window_input_sha256") == window_digest(
+                win["context_length"], win["context_ids_sha256"], win["labels_length"], win["labels_sha256"]))
+
+
 def read_plan(path, expected, classes_path):
     raw = path.read_bytes()
     require(digest(expected) and hashlib.sha256(raw).hexdigest() == expected,
             "qualification plan differs from the expected SHA-256")
     plan = decode(raw)
-    require(isinstance(plan, dict) and plan.get("schema") == "strix-q-gate-plan/v1",
+    require(isinstance(plan, dict) and plan.get("schema") == "strix-q-gate-plan/v2",
             "invalid qualification plan schema")
     require(type(plan.get("moe")) is bool and type(plan.get("seed")) is int
             and 0 <= plan["seed"] < 2**32, "plan needs moe and a uint32 seed")
@@ -75,11 +88,15 @@ def read_plan(path, expected, classes_path):
             and not (items.keys() & windows.keys()), "plan needs disjoint item and token window IDs")
     require(all(case and isinstance(row, dict) and digest(row.get("prompt_sha256"))
                 for case, row in items.items()), "invalid item or prompt SHA-256")
-    require(all(re.fullmatch(r"[A-Za-z0-9_-]+", name) and digest(sha)
-                for name, sha in windows.items()), "invalid token window name or IDs SHA-256")
+    require(all(re.fullmatch(r"[A-Za-z0-9_-]+", name) and valid_window(win)
+                for name, win in windows.items()), "invalid token window name or IDs SHA-256")
     require(isinstance(dev, list) and dev and all(digest(sha) for sha in dev),
             "plan needs development input hashes")
-    heldout = [row["prompt_sha256"] for row in items.values()] + list(windows.values())
+    heldout = [row["prompt_sha256"] for row in items.values()] + [
+        win["labels_sha256"] for win in windows.values()]
+    heldout.extend(win["window_input_sha256"] for win in windows.values())
+    require(not {win["context_ids_sha256"] for win in windows.values()}.intersection(dev),
+            "held-out contexts must be disjoint from development")
     require(len(set(heldout)) == len(heldout) and not set(heldout).intersection(dev),
             "held-out input hashes must be unique and disjoint from development")
     classes_raw = classes_path.read_bytes()
@@ -130,6 +147,16 @@ def task_groups(rows, plan, classes):
                     and number(wall) and wall > 0
                     and (close is None or (type(close) is int and 0 <= close <= tokens)),
                     f"{case}.{arm}: invalid correctness, length, reasoning close or wall-time receipt")
+        # Free-running captures may omit IDs after scoring. When captured,
+        # the structural pass must reproduce the reference trajectory.
+        ref, control = arms[REF], arms[PASS0]
+        if "ids" in ref or "ids" in control:
+            for record in (ref, control):
+                ids = record.get("ids")
+                require(isinstance(ids, list) and len(ids) == record["tokens"]
+                        and all(type(t) is int and 0 <= t < 2**32 for t in ids),
+                        f"{case}: invalid structural control IDs")
+            require(ref["ids"] == control["ids"], f"{case}: Null-Pass0 changed generated IDs")
         groups[window_class(case, classes, None)].append((arms, item.get("hard", False)))
     return groups
 
@@ -154,7 +181,10 @@ def nll_stats(values):
 
 
 def token_window(case, row, labels, plan, routes_dir):
-    arms = bound_arms(row, plan, ids_digest(labels), case)
+    frozen = plan["windows"][case]
+    require(valid_window(row) and row["window_input_sha256"] == frozen["window_input_sha256"],
+            f"{case}: window context or labels differ from the frozen plan")
+    arms = bound_arms(row, plan, frozen["window_input_sha256"], case)
     size = len(labels)
     masks, nll = {}, {}
     for arm, record in arms.items():
@@ -172,7 +202,7 @@ def token_window(case, row, labels, plan, routes_dir):
     require(not masks[REF] and not masks[PASS0], f"{case}: Ref and Null-Pass0 must bypass the lever")
     require(masks[RAND] == random_positions(case, size, len(masks[CAND]), plan["seed"]),
             f"{case}: Null-Rand must use the seeded sample at Cand's exact trigger rate")
-    for arm in (CAND, RAND):
+    for arm in (PASS0, CAND, RAND):
         activated = set(masks[arm])
         for i in range(size):
             if i not in activated and any(
@@ -218,7 +248,8 @@ def token_checks(rows, manifest, plan, routes_dir):
     windows = []
     for case, labels in sorted(manifest.items()):
         require(len(labels) and np.all((0 <= labels) & (labels < 2**32))
-                and ids_digest(labels) == plan["windows"][case],
+                and len(labels) == plan["windows"][case]["labels_length"]
+                and ids_digest(labels) == plan["windows"][case]["labels_sha256"],
                 f"{case}: token labels differ from the frozen plan")
         if case in rows:
             windows.append(token_window(case, rows[case], labels, plan, routes_dir))
@@ -336,7 +367,7 @@ def evaluate(args):
     results = {cls: class_result(cls, groups[cls], sum(value == cls for value in classes.values()), plan["seed"])
                for cls in CLASSES}
     states = {evidence["state"], *(row["state"] for row in results.values())}
-    return {"schema": "strix-q-gate/v1", "plan_sha256": args.plan_sha256,
+    return {"schema": "strix-q-gate/v2", "plan_sha256": args.plan_sha256,
             "state": next(state for state in ("FAIL", "HOLD", "UNRESOLVED", "PASS") if state in states),
             "min_rows_per_class": MIN_ROWS, "classes": results, "token_integrity": evidence}
 

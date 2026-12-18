@@ -274,8 +274,19 @@ densas y la cabeza de vocabulario a 6 bits (`rot-lut4+6-g32-v1`); `6` o `4` codi
 GGUF y safetensors. Una matriz que el codificador no admite se lista como omitida con su motivo. Sin `--out` el
 pack se escribe como `<raíz del checkpoint>.rotlut-pack` junto al checkpoint, el primer nombre que busca el
 descubrimiento de packs hermanos (`STRIX_ROT_LUT_PACK=auto`). `--dflash` codifica también el checkpoint del
-borrador por bloques en su propio pack, para `--dflash-rot-lut`. Un plan automático es codificación simple
-(sin `--moments`): un punto de partida para la puerta de calidad, no una colocación cualificada.
+borrador por bloques en su propio pack, para `--dflash-rot-lut`. Sin `--moments` la codificación es simple.
+Con `--moments FIT.bin --heldout GATE.manifest` se usa la primera entrada cuyo consumidor coincide
+con la matriz, incluidos los expertos `BANK#EXPERT`. Si el archivo contiene las estadísticas
+agrupadas del banco, se activa `cone=`. La proyección de bajada usa su propia diagonal.
+Las matrices sin coincidencia conservan la codificación simple y se informa de su número.
+Si ninguna coincide, la construcción falla. El plan aún requiere validación.
+
+`--auto s2` (alias `s2+6`) usa 6 bits para las matrices densas, los expertos compartidos y la
+cabeza. Para los expertos enrutados usa 325 en w2 y en las dos primeras y seis últimas capas
+de w1/w3, y 275 en las capas intermedias de w1/w3.
+`325+6` y `275+6` codifican los bancos de
+expertos enrutados como [entradas de pares H64](../engine/rot-lut325.md#pack-entries) a 3,25 o 2,75 bits por peso y
+mantienen las proyecciones densas y la cabeza a 6 bits; un plan puede mezclar ambas anchuras de pares línea a línea.
 
 ### 1. Escribir el plan
 
@@ -326,6 +337,13 @@ del checkpoint y por último codifica. No sobrescribe un `--out` ni un `--report
 JSON por matriz y otra final para el pack. Las líneas de cada matriz incluyen `identity`, `bits_per_weight`,
 `payload_bytes`, la `table` ajustada y `relative_weight_error` (`Σ|q−w|² / Σ|w|²` en la base rotada). La línea del
 pack es la misma que la de [inspección](#3-inspeccionar-y-verificar).
+
+`--threads N` (por defecto, los hilos del hardware) es el trabajo de una matriz. `--jobs N` (por defecto, `--threads`)
+codifica a la vez hasta N matrices simples (sin `INPUT`) de como máximo 16 Mi pesos, un hilo cada una: un checkpoint
+con muchas matrices pequeñas, como las entradas `BANK#EXPERT` de los bancos enrutados, mantiene ocupados todos los
+hilos en lugar de arrancar un equipo de hilos por matriz. Una matriz mayor espera a esas y se codifica sola con
+`--threads`. Las entradas, las líneas JSON y las filas del informe conservan el orden del plan, y los bytes del pack
+son los mismos para cualquier valor de `--threads` y `--jobs`. `--jobs 1` codifica una matriz cada vez.
 
 ### 2b. Construir un pack calibrado
 

@@ -38,7 +38,7 @@ struct TensorId {
     const void* data = nullptr;
     Tensor::Type type = Tensor::Type::f32;
     std::size_t rows = 0, cols = 0;
-    static TensorId of(const Tensor& t) { return {t.data, t.type, t.rows, t.cols}; }
+    static TensorId of(const Tensor& t) { return {t.panel_id ? t.panel_id : t.data, t.type, t.rows, t.cols}; }
     bool operator==(const TensorId& o) const { return data == o.data && type == o.type && rows == o.rows && cols == o.cols; }
 };
 struct PanelKey {
@@ -66,7 +66,10 @@ public:
     const Panel& get(const Tensor& w, const Tensor& bias, Make&& make) {
         const PanelKey key{TensorId::of(w), TensorId::of(bias)};
         auto it = map_.find(key);
-        if (it == map_.end()) it = map_.emplace(key, make()).first;
+        if (it == map_.end()) {
+            if (!w.data || (bias && !bias.data)) throw std::logic_error("vision: resident panel missing");
+            it = map_.emplace(key, make()).first;
+        }
         return it->second;
     }
     // Drops the panel of (w, bias); true when one was cached.

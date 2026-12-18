@@ -1,5 +1,6 @@
 // CPU tests of the replica worker's spool protocol and request checks (apps/cuda_ds41_replica_serve.hpp).
 #include "../apps/cuda_ds41_replica_serve.hpp"
+#include "../apps/cuda_ds41_replica_rows.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -63,6 +64,10 @@ int main() {
     CHECK(rejects({"--pressure-spares", "8"}));  // load-time (spare slots)
     CHECK(rejects({"--draft", "x.gguf"}));
     CHECK(rejects({"--serve", "d"}));
+    CHECK(!rejects({"--image", "sample.png"}));
+    CHECK(rejects({"--vision", "tower.gguf"}));
+    CHECK(rejects({"--rot-lut-pack", "expert.pack"}));
+    CHECK(rejects({"--vision-tensor"}));
     CHECK(rejects({"--positions", "300"}));
     CHECK(rejects({"--phases"}));                 // missing value
     CHECK(rejects({"exact0"}));                   // not an option
@@ -74,6 +79,33 @@ int main() {
     const fs::path root = fs::temp_directory_path() / ("ds41-serve-test-" + std::to_string(std::rand()));
     fs::remove_all(root);
     fs::create_directories(root);
+    {
+        struct Transaction {
+            bool refused = true;
+            void end(std::uint32_t) const { if (refused) throw std::runtime_error("absent"); }
+        } transaction;
+        struct Result { std::vector<float> logits; std::vector<std::uint32_t> tokens; };
+        Result result{std::vector<float>(2 * 129280), {3, 5}};
+        const auto base = (root / "rows").string();
+        rs::QualificationRows dump;
+        dump.open(base);
+        for (int fault = 0; fault < 4; ++fault) {
+            transaction.refused = fault == 0;
+            if (fault == 2) result.tokens.pop_back();
+            if (fault == 3) result.tokens.push_back(5);
+            try {
+                dump.accept(transaction, {1, 2}, result, [&](const Result&) {
+                    if (fault == 1) throw std::runtime_error("Engram");
+                });
+                CHECK(fault == 3);
+            } catch (const std::runtime_error&) { CHECK(fault != 3); }
+            const auto count = fault == 3 ? 2U : 0U;
+            CHECK(fs::file_size(base + ".logits.f32") == count * 129280 * sizeof(float));
+            CHECK(fs::file_size(base + ".tokens.u32") == count * sizeof(std::uint32_t));
+            CHECK(fs::file_size(base + ".greedy.u32") == count * sizeof(std::uint32_t));
+        }
+        dump.close();
+    }
     put(root / "a.req", "--phases\r\nexact0\r\n\r\n# comment\r\n--json\r\nC:\\dir with space\\o.jsonl\r\n");
     const auto args = rs::read_args_file(root / "a.req");
     CHECK(args.size() == 4U);
@@ -117,6 +149,24 @@ int main() {
         CHECK(n2.has_value() && *n2 == "002-b");
         s.finish("002-b", "{\"rc\":0}");
         CHECK(!s.take().has_value());
+        // C17: event-driven wait wakes promptly when a request arrives (no 50 ms polling sleep) and respects timeouts.
+        CHECK(!s.take_wait(std::chrono::milliseconds(15)).has_value());
+        {
+            std::chrono::steady_clock::time_point published{};
+            std::thread producer([&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                put(sp / "queue" / "003-ev.tmp", "--ping\n");
+                published = std::chrono::steady_clock::now();
+                fs::rename(sp / "queue" / "003-ev.tmp", sp / "queue" / "003-ev.req");
+            });
+            const auto n3 = s.take_wait(std::chrono::seconds(2));
+            const auto taken = std::chrono::steady_clock::now();
+            producer.join();
+            CHECK(n3.has_value() && *n3 == "003-ev");
+            const auto wakeup_ms = std::chrono::duration<double, std::milli>(taken - published).count();
+            CHECK(wakeup_ms < 200.0);
+            s.finish("003-ev", "{\"rc\":0}");
+        }
         s.ready("{\"event\":\"ready\"}");
         CHECK(get(sp / "ready.json") == "{\"event\":\"ready\"}\n");
     }

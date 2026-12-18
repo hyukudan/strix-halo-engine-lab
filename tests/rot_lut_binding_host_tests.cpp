@@ -281,11 +281,13 @@ void test_qwen_sites() {
 struct SourceMatrix {
     std::size_t rows = 0, columns = 0;
     std::vector<std::uint8_t> bf16;
-    wei::PackMatrixSource source;
+    wei::PackMatrixSource source{};
     wei::Digest256 digest{};
     std::vector<float> values;
 };
 SourceMatrix make_source(std::size_t rows, std::size_t columns, std::uint32_t seed) {
+    const wei::PackMatrixSource empty;
+    check(empty.codes.range.bytes == 0 && empty.scales.range.bytes == 0, "absent matrix planes have empty ranges");
     SourceMatrix m;
     m.rows = rows;
     m.columns = columns;
@@ -304,7 +306,8 @@ SourceMatrix make_source(std::size_t rows, std::size_t columns, std::uint32_t se
     m.source.rows = rows;
     m.source.columns = columns;
     m.source.codes = {wei::memory_source(std::as_bytes(std::span(m.bf16))), {0, m.bf16.size()}};
-    check(static_cast<bool>(m.source.decode(m.values, &m.digest)), "source decode");
+    const auto status = m.source.decode(m.values, &m.digest);
+    if (!status) throw std::runtime_error("BF16 source decode: " + status.detail);
     return m;
 }
 rl::build::CodedMatrix code(const SourceMatrix& m, unsigned bits) {

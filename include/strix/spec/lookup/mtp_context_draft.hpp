@@ -10,6 +10,7 @@
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace strix {
@@ -65,6 +66,9 @@ struct MtpContextDraftStats {
     // rows delivered and accepted.
     std::uint64_t chain_cycles = 0, chain_first_cycles = 0, chain_rows = 0, chain_accepted_rows = 0;
     std::uint64_t chain_established = 0; // cycles after which the output tail matched the history by >= chain_fresh
+    // Chain copy rows the verifier compared with the target (accepted, or the first rejected one). Rows after a
+    // rejected kept draft, a budget stop or an EOS were never compared and are not counted.
+    std::uint64_t chain_observed_rows = 0;
 };
 class MtpContextDraft {
 public:
@@ -75,6 +79,9 @@ public:
     // `mtp_expected` (< 0 = no comparison) is the accepted rows an MTP cycle delivers on this request: the span
     // skips the predictor only when its expected accepted rows are higher, otherwise MTP drafts as usual.
     std::vector<std::uint32_t> begin_copy_cycle(std::uint32_t pending, std::size_t room,
+        std::vector<double>& acceptance, double min_probability, double mtp_expected = -1.0);
+    // Borrow the selected copy-first rows until the next drafter mutation (zero allocation).
+    std::span<const std::uint32_t> begin_copy_cycle_view(std::uint32_t pending, std::size_t room,
         std::vector<double>& acceptance, double min_probability, double mtp_expected = -1.0);
     // room is the total bounded candidate capacity, including any kept MTP prefix.
     // Also probes from pending alone, so a rejected MTP prefix cannot prevent learning.
@@ -110,6 +117,19 @@ public:
     // Observe-only use: the proposal begin_cycle just built is not delivered; its shadows still learn at
     // finish_cycle, and no delivery counters are kept for it.
     void discard_selection() noexcept { selected_rows_ = 0; }
+    // Roll back a copy-first selection (from begin_copy_cycle_view) when a cohort round falls back to a resident
+    // device round instead of verifying the lookup copy.
+    void discard_copy_selection() noexcept {
+        if (selected_rows_ != 0) {
+            if (stats_.copy_first_cycles != 0) --stats_.copy_first_cycles;
+            if (stats_.selected_cycles != 0) --stats_.selected_cycles;
+            if (stats_.selected_rows >= selected_rows_) stats_.selected_rows -= selected_rows_;
+            if (stats_.cycles != 0) --stats_.cycles;
+            selected_rows_ = 0;
+        }
+        shadow_.clear();
+        pending_probe_.clear();
+    }
     // Chain copy (config.chain_fresh > 0). chain_extend: up to `rows` copy rows after `kept` (the drafts that stay
     // in the window), or empty; chain_first: when the previous cycle accepted every copy row it was given, the
     // next `rows` copy rows before any predictor forward (resume threshold), or empty. acceptance_out receives the
@@ -118,6 +138,9 @@ public:
         std::vector<double>& acceptance_out);
     std::vector<std::uint32_t> chain_first(std::uint32_t pending, std::size_t rows, std::vector<double>& acceptance_out);
     [[nodiscard]] bool chain_enabled() const noexcept { return config_.chain_fresh != 0; }
+    // Learned chain row acceptance (prior 0.9 with weight 1): right / tried over the copy rows the verifier reached.
+    // finish_cycle reads the reached rows from `emitted`: emitted[k] is the target's selection at candidate k.
+    [[nodiscard]] double chain_acceptance() const noexcept { return chain_right_ / chain_tried_; }
     // Counts come from completed verification, never from proposal construction.
     void finish_cycle(std::span<const std::uint32_t> emitted, std::size_t verified_candidates = 0,
         std::size_t accepted_candidates = 0);
@@ -127,6 +150,12 @@ public:
     // Longest exact suffix, then token-wise majority continuation of matching historical spans.
     // Only committed context supplies continuation tokens; hash matches are checked exactly.
     std::vector<std::uint32_t> lookup(std::span<const std::uint32_t> extra, std::size_t length,
+        std::uint32_t& suffix, std::uint32_t& support, std::uint32_t* occurrences = nullptr) const;
+    // The same lookup into the caller's vector (cleared first): no allocation once the vector and the drafter's
+    // scratch have grown. The suffix search of the committed context alone (empty `extra`) is kept until the context
+    // changes, so the eligibility row of begin_copy_cycle and the cycle that follows search once. The scratch makes
+    // lookups non-reentrant: one drafter serves one request thread.
+    void lookup_into(std::span<const std::uint32_t> extra, std::size_t length, std::vector<std::uint32_t>& out,
         std::uint32_t& suffix, std::uint32_t& support, std::uint32_t* occurrences = nullptr) const;
 private:
     void push(std::uint32_t token);
@@ -155,11 +184,23 @@ private:
     std::vector<std::uint32_t> chain_copy(std::span<const std::uint32_t> extra, std::size_t rows, bool resume_only);
     // Longest exact history match (up to 64) of the last 3 tokens of history ++ extra; returns its source position.
     std::size_t chain_match(std::span<const std::uint32_t> extra, std::size_t& source) const;
-    void chain_finish(std::size_t accepted_candidates);
+    void chain_finish(std::size_t emitted_rows, std::size_t accepted_candidates);
     struct Shadow {
         std::vector<std::uint32_t> prefix, tokens;
         std::uint32_t suffix = 0; bool unanimous = false;
+        // An empty shadow that keeps its storage for the next cycle.
+        void clear() noexcept { prefix.clear(); tokens.clear(); suffix = 0; unanimous = false; }
     } shadow_, pending_probe_;
+    // Lookup scratch (lookup_into, chain_match), reused by every call.
+    mutable std::vector<std::uint32_t> key_scratch_, anchor_row_scratch_;
+    mutable std::vector<std::pair<std::size_t, std::uint32_t>> found_scratch_;  // (end, exact common suffix)
+    mutable std::vector<std::size_t> positions_scratch_;
+    mutable std::vector<std::pair<std::uint32_t, std::size_t>> vote_scratch_;   // (token, position)
+    // Suffix search of the committed context alone: continuation positions (ascending) and suffix length.
+    // Invalidated by every context change (push, reset).
+    mutable std::vector<std::size_t> anchor_positions_;
+    mutable std::uint32_t anchor_suffix_ = 0;
+    mutable bool anchor_valid_ = false;
     // Learns from the leading proposal rows against emitted truth (until the first wrong row).
     void score(const Shadow& s, std::span<const std::uint32_t> emitted, bool primary);
     MtpContextDraftStats stats_;

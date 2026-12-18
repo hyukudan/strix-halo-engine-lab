@@ -3,6 +3,7 @@
 // confidence, logits, every stage's streams), appends from device memory after a verify, restricted and real draft
 // vocabularies (STRIX_DS41_DSPARK_VOCAB_DIR), then a smoke timing. STRIX_DS41_DSPARK_BENCH=1: timing only.
 #include "strix/cuda/ds41_dspark.hpp"
+#include "strix/cuda/ds41_common.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_vocab.hpp"
 #include "../ds41_dspark_model.hpp"
 #include "strix/levers.hpp"
@@ -79,7 +80,13 @@ void test_real(const Files& f) {
     const auto t0 = std::chrono::steady_clock::now();
     const auto model = load_model(f);
     const auto& w = model->w;
+    const auto before = strix::ds41::cuda::device_buffer_bytes().load();
     CudaDrafter device(w, drafter_options());
+    const auto check_device_bytes = [&] {
+        if (device.device_bytes() != strix::ds41::cuda::device_buffer_bytes().load() - before)
+            throw std::runtime_error("draft device byte receipt differs from live allocations");
+    };
+    check_device_bytes();
     std::cout << "head: " << (drafter_options().tile_head ? "tiled" : "rows") << std::endl;
     std::cout << "real weights loaded and uploaded in " << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()
               << " s, drafter device bytes " << device.device_bytes() << std::endl;
@@ -107,6 +114,23 @@ void test_real(const Files& f) {
     for (std::uint32_t s = 0; s < stages; ++s) ring_bad += mismatches(device.ring(s), host_ring(state, s));
     report("ring seeding, 130 positions over 128 slots, 3 stages", ring_bad);
 
+    // The target hands off the same three hidden layers in both prompt schedules.
+    for (const std::uint32_t width : {6U, 128U}) {
+        device.reset(0);
+        strix::ds41::cuda::DeviceBuffer<float> source(hidden_rows.size());
+        source.upload(hidden_rows);
+        strix::ds41::cuda::Stream producer;
+        for (std::uint32_t at = 0; at < seed_rows; at += width) {
+            const auto* src = source.get() + std::size_t{at} * main_width;
+            const auto n = std::min(width, seed_rows - at);
+            if (at + n < seed_rows) device.enqueue_hidden_device(src, n, producer.get());
+            else device.append_hidden_device(src, n, producer.get());
+        }
+        std::size_t bad = 0;
+        for (std::uint32_t s = 0; s < stages; ++s) bad += mismatches(device.ring(s), host_ring(state, s));
+        report("hidden append ring width " + std::to_string(width), bad);
+    }
+
     const auto host1 = draft(w, state, 1000U, true);
     CudaDraftTimes times;
     const auto dev1 = device.draft(1000U, true, &times);
@@ -119,10 +143,10 @@ void test_real(const Files& f) {
     compare_graph(device, 1000U, host1, "draft at position 130, route stats on, graph reused");
     {
         const auto rs = device.route_stats();
-        std::size_t bad = rs.size() != std::size_t{stages} * experts ? 1U : 0U;
+        std::size_t bad = rs.size() != std::size_t{stages} * max_experts ? 1U : 0U;
         for (std::uint32_t s = 0; s < stages && bad == 0U; ++s) {
             std::uint64_t sum = 0;
-            for (std::uint32_t e = 0; e < experts; ++e) sum += rs[std::size_t{s} * experts + e];
+            for (std::uint32_t e = 0; e < max_experts; ++e) sum += rs[std::size_t{s} * max_experts + e];
             bad += sum == 2ULL * block_size * top_k ? 0U : 1U;  // two drafts
         }
         report("route stats: each stage counts 2 drafts x block rows x top_k", bad);
@@ -163,6 +187,9 @@ void test_real(const Files& f) {
     }
     Vocab v;
     v.core = 32768;
+    for (unsigned id = 0; id < 8193; ++id) v.extra.push_back(v.core + id);
+    device.set_vocabulary(v);
+    check_device_bytes();
     v.extra = {40000U, 100000U, 128000U};
     device.set_vocabulary(v);
     {
@@ -225,6 +252,29 @@ void test_real(const Files& f) {
         std::size_t rb = 0;
         for (std::uint32_t s = 0; s < stages; ++s) rb += mismatches(device.ring(s), host_ring(sb, s));
         report("two appends from one device buffer rewritten in between", rb);
+
+        // A graph on a nonblocking producer immediately overwrites the same
+        // input after each enqueue. No host fence until the final append.
+        device.reset(0);
+        strix::ds41::cuda::Stream producer;
+        strix::ds41::cuda::DeviceBuffer<float> rewrite(b_rows.size());
+        rewrite.upload(b_rows);
+        src.upload(a_rows);
+        auto st = producer.get();
+        cudaGraph_t graph{};
+        cudaGraphExec_t exec{};
+        STRIX_CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+        STRIX_CUDA_CHECK(cudaMemcpyAsync(src.get(), rewrite.get(), b_rows.size() * sizeof(float), cudaMemcpyDeviceToDevice, st));
+        STRIX_CUDA_CHECK(cudaStreamEndCapture(st, &graph));
+        STRIX_CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));
+        device.enqueue_hidden_device(src.get(), 3, st);
+        STRIX_CUDA_CHECK(cudaGraphLaunch(exec, st));
+        device.append_hidden_device(src.get(), 3, st);
+        STRIX_CUDA_CHECK(cudaGraphExecDestroy(exec));
+        STRIX_CUDA_CHECK(cudaGraphDestroy(graph));
+        rb = 0;
+        for (std::uint32_t s = 0; s < stages; ++s) rb += mismatches(device.ring(s), host_ring(sb, s));
+        report("event-ordered producer graph overwrite", rb);
     }
     for (int i = 0; i < 3; ++i) {
         CudaDraftTimes t;

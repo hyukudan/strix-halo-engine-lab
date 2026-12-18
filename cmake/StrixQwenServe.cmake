@@ -10,7 +10,7 @@
 function(strix_add_qwen_cli_options target)
     add_library(${target} STATIC EXCLUDE_FROM_ALL "${PROJECT_SOURCE_DIR}/apps/hip_decode_options.cpp")
     target_compile_definitions(${target} PRIVATE ${ARGN})
-    target_link_libraries(${target} PRIVATE strix_core)
+    target_link_libraries(${target} PRIVATE strix_core strix_qwen_model_description)
     strix_target_warnings(${target})
 endfunction()
 
@@ -59,11 +59,21 @@ function(strix_link_qwen_serve)
             target_link_libraries(${t} PRIVATE strix_qwen_cli_options)
         endif()
     endforeach()
-    foreach(t strix-decode-optimization-profile-a8-cli-tests strix-qwen-effective-config-tests)
+    foreach(t strix-decode-optimization-profile-a8-cli-tests strix-qwen-effective-config-tests
+            strix-qwen-prompt-capability-tests)
         if(TARGET ${t})
             target_link_libraries(${t} PRIVATE strix_qwen_cli_options_a8)
         endif()
     endforeach()
+    if(TARGET strix-qwen-prompt-capability-tests)
+        if(TARGET strix-hip-decode-token AND STRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME)
+            # Compile prompt and graph plans from metadata, without initializing a device.
+            target_compile_definitions(strix-qwen-prompt-capability-tests PRIVATE STRIX_TEST_QWEN_HIP_CATALOG=1)
+            target_link_libraries(strix-qwen-prompt-capability-tests PRIVATE strix_hip_runtime strix_qwen_cli_options_hip)
+        else()
+            target_link_libraries(strix-qwen-prompt-capability-tests PRIVATE strix_qwen_cli_options_a8)
+        endif()
+    endif()
     if(TARGET strix_qwen_serve_options AND NOT TARGET strix-hip-decode-token)
         target_link_libraries(strix_qwen_serve_options PRIVATE strix_qwen_cli_options)  # session_service.cpp parses
     endif()
@@ -78,7 +88,7 @@ function(strix_link_qwen_serve)
         # Compile the native setup once with the decoder's existing runtime and flags.
         add_library(strix_qwen_hip_decode STATIC apps/hip_decode_token_main.cpp)
         target_include_directories(strix_qwen_hip_decode PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
-        target_link_libraries(strix_qwen_hip_decode PRIVATE strix_hip_runtime strix_serve strix_serve_json
+        target_link_libraries(strix_qwen_hip_decode PRIVATE strix_hip_runtime strix_lockstep strix_serve strix_serve_json
             strix_assets strix_qwen_model_description strix_device_profile strix_native_batch_owner
             strix_qwen_serve_options strix_cohort_session)
         target_compile_options(strix_qwen_hip_decode PRIVATE
@@ -92,8 +102,6 @@ function(strix_link_qwen_serve)
         strix_heavy_compile_targets(strix_qwen_hip_decode)  # created after the deferred heavy list ran
         target_link_libraries(strix_qwen_serve_options PRIVATE strix_hip_runtime)
         target_link_libraries(strix-hip-decode-token PRIVATE strix_qwen_hip_decode)
-        target_link_libraries(strix_session_shell PRIVATE strix_qwen_hip_decode)
-        strix_serve_register_engine(qwen strix::qwen)
         if(TARGET strix-qwen-serve-factory-tests)
             target_link_libraries(strix-qwen-serve-factory-tests PRIVATE strix_hip_runtime)
             target_compile_definitions(strix-qwen-serve-factory-tests PRIVATE STRIX_EXPECT_QWEN_SERVICE=1)
@@ -102,7 +110,7 @@ function(strix_link_qwen_serve)
         # detected default).
         if(DEFINED STRIX_HIP_ARCHS)
             foreach(t strix_qwen_serve_options strix_qwen_hip_decode strix-qwen-serve-adapter-link-tests
-                    strix-qwen-serve-factory-tests strix_qwen_cli_options_hip)
+                    strix-qwen-serve-factory-tests strix_qwen_cli_options_hip strix-qwen-prompt-capability-tests)
                 if(TARGET ${t})
                     set_target_properties(${t} PROPERTIES HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
                 endif()

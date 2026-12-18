@@ -3,6 +3,8 @@
 #include "strix/file_snapshot.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/deepseek41_device_forward.hpp"
+#include "strix/ds41_pipeline_export.hpp"
+#include "strix/ds41_stage_state.hpp"
 #include "strix/ds41_dense_geometry.hpp"
 
 #include "strix/deepseek41_attention_host.hpp"
@@ -16,12 +18,15 @@
 #include "strix/ds41_moe.hpp"
 #include "strix/ds41_native_fp8.hpp"
 #include "strix/ds41_packed.hpp"
+#include "strix/ds41_dense_u6.hpp"
 #include "strix/ds41_shexp_tp.hpp"
+#include "strix/ds41_a8_readers.hpp"
 #include "strix/ds41_trellis.hpp"
 #include "strix/ds41_trellis_group.hpp"
 #include "strix/ds41_weight_overlay.hpp"
 #include "strix/ds41_head_rows.hpp"
 #include "strix/ds41_hybrid_rot_lut.hpp"
+#include "strix/hip_ds41_routed_rot_lut.hpp"
 #include "strix/hip_hybrid_rot_lut_overlay.hpp"
 #include "strix/ds41_engram_tp.hpp"
 #include "strix/ds41_touch_batch.hpp"
@@ -81,6 +86,9 @@ std::uint64_t fnv(const std::vector<float>& v) {
     return h;
 }
 
+// While non-null, every Dev allocation adds its bytes here (DeviceForward::step_scratch_bytes: the window-sized buffers).
+std::uint64_t* dev_tally = nullptr;
+
 template <typename T>
 struct Dev {
     T* p = nullptr;
@@ -88,6 +96,7 @@ struct Dev {
     Dev() = default;
     explicit Dev(std::size_t count) : n(count) {
         check(hipMalloc(reinterpret_cast<void**>(&p), std::max<std::size_t>(count, 1) * sizeof(T)), "hipMalloc");
+        if (dev_tally != nullptr) *dev_tally += std::max<std::size_t>(count, 1) * sizeof(T);
     }
     ~Dev() {
         if (p != nullptr) (void)hipFree(p);
@@ -229,12 +238,12 @@ struct DirectLoader : strix::core::HipRangeWeightLoader {
 
 // FNV of the live window of a ring (slot = position % capacity): positions max(0, T - window) .. T - 1 in order (older
 // slots are never read again, and a prefill on the exact cone does not write them).
-std::uint64_t ring_window_hash(const std::uint8_t* ring, std::uint32_t positions) {
+std::uint64_t ring_window_hash(const std::uint8_t* ring, std::uint32_t capacity, std::uint32_t positions) {
     namespace attn = ds41::attn;
     std::uint64_t h = 14695981039346656037ULL;
     const std::uint32_t first = positions > attn::kWindow ? positions - attn::kWindow : 0U;
     for (std::uint32_t p = first; p < positions; ++p) {
-        const std::uint8_t* e = ring + std::size_t{p % AttentionHost::ring_capacity} * attn::kWindowEntryBytes;
+        const std::uint8_t* e = ring + std::size_t{p % capacity} * attn::kWindowEntryBytes;
         for (std::uint32_t i = 0; i < attn::kWindowEntryBytes; ++i) h = (h ^ e[i]) * 1099511628211ULL;
     }
     return h;
@@ -250,6 +259,7 @@ struct DeviceForward::Impl {
     std::unique_ptr<ds41::WeightOverlay> overlay;
     std::map<std::string, std::array<std::uint32_t, 4>> cb4;  // weights packed to CB4 and their tables
     std::map<std::string, std::uint32_t> uniform;              // weights packed to U5 / U6 (bits)
+    std::string dense_u6_suffix;  // STRIX_DS41_DENSE_U6 (ds41_dense_u6.hpp): weight identity suffix, empty when off
     std::set<std::string> router_bf16;                         // routers held as their exact BF16 copy
     std::set<std::string> f8;                                  // F16 tensors held as their exact F8 rows
     std::set<std::string> planar;                              // packed site weights in the planar layout
@@ -266,6 +276,10 @@ struct DeviceForward::Impl {
     // trellis shared expert split over the ranks (options.trellis_shexp_tp, ds41-trellis-k5-v1:shexp-tp): per layer the
     // rank slices this process runs (world 2: its own; one process: both, rank order); tr_p1 = rank 1's partial (one process)
     bool shexp_tp = false;
+    // STRIX_DS41_HALF_SUM_ADD=1 (default off until a same-build pair identity receipt): where the shared expert's
+    // partial joins this rank's MoE half sum (shexp-tp, shared split), one fused launch (enqueue_half_sum_add) in place
+    // of the half sum and an in-place add over the coherent TX rows. Same fp32 sum + partial (EXACT).
+    bool half_sum_add = false;
     std::vector<std::vector<ds41::ShexpTpSlices>> trellis_shexp_tp;
     Dev<float> tr_p1;
     // trellis attention projections (ds41-trellis-k5-v1, q_b / o_a / o_b): per layer, the linears this process runs in
@@ -277,7 +291,7 @@ struct DeviceForward::Impl {
     // trellis LM head (ds41-trellis-k5-v1:head): the vocabulary slices this process computes (world 2: its own; world 1:
     // both, so one process gives the two ranks' bits) and their prepared row slices of the pack's head
     std::vector<std::pair<ds41::VocabSlice, const ds41::TrellisSite*>> trellis_head;
-    // STRIX_DS41_TRELLIS_HEADOUT: a step of R > 1 rows writes the head to head_rows ([slice k][max_window_rows][count],
+    // STRIX_DS41_TRELLIS_HEADOUT: a step of R > 1 rows writes the head to head_rows ([slice k][W][count],
     // contiguous rows, so the library writes in place and R5..7 go as 8 rows) instead of logits; R1 writes logits in place.
     // head_rows_valid: the last head step went to head_rows (argmax and device_logits_rows read it from there).
     bool headout = false, head_rows_valid = false;
@@ -287,6 +301,7 @@ struct DeviceForward::Impl {
     // head_rows). The routed expert banks are never in the overlay.
     strix::hip_rot_lut::HybridDevice hybrid;
     std::vector<std::pair<ds41::VocabSlice, strix::hip_rot_lut::HybridDevice::HeadWindow>> hybrid_head;
+    ds41::hip_routed_rot_lut::State routed_rot_lut;
     // The slices of a head step that went to head_rows.
     [[nodiscard]] std::size_t head_row_slices() const noexcept { return hybrid_head.empty() ? trellis_head.size() : hybrid_head.size(); }
     [[nodiscard]] const ds41::VocabSlice& head_row_slice(std::size_t k) const noexcept {
@@ -304,6 +319,11 @@ struct DeviceForward::Impl {
     std::vector<std::uint32_t> history;  // tokens of positions [0, position) (export_state)
     hipStream_t stream = nullptr;
     std::uint32_t position = 0;
+    // The widest window (DeviceForwardOptions::window_rows; every window-sized buffer's row count) and the entries of
+    // every window ring (kWindow + W: a window's writes never reach a slot one of its rows still reads).
+    std::uint32_t W = DeviceForward::max_window_rows;
+    std::uint32_t ring_capacity = AttentionHost::ring_capacity;
+    std::uint64_t scratch_bytes = 0;  // DeviceForward::step_scratch_bytes
     // attention piece state (device): per-layer rings, the KV sources' caches and ratio-2 carries (ping-pong),
     // the candidate pool and each index source's selection
     std::array<ds41::attn::LayerAttention, 40> roles{};
@@ -316,7 +336,7 @@ struct DeviceForward::Impl {
         Dev<float> ckv, cscore;  // compressor inputs of the last step's rows (the ratio-2 carry of a rolled-back window)
     };
     std::vector<LayerState> attn;
-    Dev<std::uint8_t> candidates;
+    Dev<std::uint32_t> candidates;  // candidate bits (strix/attn/candidate_bits.hpp): W rows of the longest row's words
     std::vector<hipEvent_t> op_events;  // op_timing: one per plan step + 1
     std::unique_ptr<ds41::StepTrace> trace;  // STRIX_DS41_STEP_TRACE (hip_ds41_step_trace.hpp), null when unset
     Dev<std::uint32_t> op_ids;           // op_timing: every layer's route ids of the step (copied on the stream)
@@ -326,6 +346,8 @@ struct DeviceForward::Impl {
     Dev<std::uint8_t> slot_gate, slot_up, slot_down;
     std::uint8_t* slot_pinned = nullptr;
     std::uint8_t* receive_pinned = nullptr;  // receive_buffer(): a pipeline TAIL's message payloads
+    std::uint8_t* export_pinned = nullptr;   // export_boundary(): a FRONT's packed step (ds41_pipeline_export.hpp), reused
+    std::size_t export_bytes = 0;
     std::size_t receive_bytes = 0;
     double stream_seconds = 0.0;  // last step: host time copying expert bytes (file -> pinned)
     Dev<std::uint8_t> index_qprep;       // index scores scratch: R x kIdxPrepBytes
@@ -399,6 +421,7 @@ struct DeviceForward::Impl {
     ds41::pipe::BoundaryGeometry geo;
     std::uint32_t last_position = 0;  // position of row 0 of the last step (export_boundary)
     std::vector<std::vector<std::uint32_t>> boundary_topk;  // host staging of the boundary's top-k sections
+    std::vector<std::uint32_t> boundary_cand;               // the same for its candidate rows (the wire bytes as bit rows)
     Dev<std::uint8_t> control;        // exchange_host staging: [send | receive] x control_chunk
     static constexpr std::size_t control_chunk = 1U << 20U;  // a whole verify window's STEP frame in one exchange
     [[nodiscard]] bool distributed() const noexcept { return options.world == ds41::dense_geometry::kTpWorld; }
@@ -512,6 +535,14 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
     const auto t_load = std::chrono::steady_clock::now();
     auto& m = *impl_;
     m.options = options;
+    if (options.window_rows != 0U && (options.window_rows < max_window_rows || options.window_rows > max_verify_rows))
+        throw std::invalid_argument("deepseek41 device forward: window_rows 0 (= " + std::to_string(max_window_rows) + ") or " +
+                                    std::to_string(max_window_rows) + ".." + std::to_string(max_verify_rows));
+    m.W = options.window_rows == 0U ? max_window_rows : options.window_rows;
+    static_assert(AttentionHost::ring_capacity == ds41::attn::kWindow + max_window_rows, "the default ring is the 8-row window's");
+    m.ring_capacity = ds41::attn::kWindow + m.W;
+    if (m.W != max_window_rows && options.first_layer != 0U)
+        throw std::invalid_argument("deepseek41 device forward: a pipeline TAIL keeps window_rows 0 (its boundary carries at most 8 rows)");
     if (options.world != 1U && !m.distributed())
         throw std::invalid_argument("deepseek41 device forward: world must be 1 or the declared TP width");
     if (m.distributed() && (!options.communicator || options.rank >= options.world ||
@@ -554,6 +585,23 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
         }
         m.head_slice = m.distributed() ? ds41::vocab_slice(cfg.vocab_size, options.world, options.rank) : ds41::VocabSlice{0U, cfg.vocab_size};
     }
+    // Open any requested hybrid rot-lut overlay BEFORE loading weights so replaced routed expert layers skip their
+    // incumbent _exps.weight allocations at plan time (0 B double residency).
+    strix::weight::hybrid_rot_lut::Overlay hybrid_overlay;
+    strix::weight::hybrid_rot_lut::RoutedPlan routed_plan;
+    const std::string hybrid_regime = strix::profile::decline_regime("load", 0U, 0U, {}, options.rank);
+    if (strix::weight::hybrid_rot_lut::process_request().on()) {
+        namespace hy = strix::weight::hybrid_rot_lut;
+        const auto& cfg = m.model.config;
+        hybrid_overlay = hy::Overlay::open(ds41::hybrid_rot_lut::kRoutedFamily, hy::process_request(), hybrid_regime, std::cerr);
+        if (hybrid_overlay.on()) {
+            routed_plan = ds41::hybrid_rot_lut::plan_routed(hybrid_overlay.sites(), cfg.num_hidden_layers,
+                                                            cfg.n_routed_experts, cfg.hidden_size, cfg.moe_intermediate_size);
+            if (routed_plan.replaced != 0U && options.stream_experts)
+                throw std::invalid_argument(std::string("deepseek41 device forward: ") + hy::kRoutedEnv +
+                                            " cannot be combined with stream_experts");
+        }
+    }
     std::set<std::string> names;
     for (const auto& s : m.plan.steps)
         for (const auto& w : s.weights)
@@ -569,7 +617,13 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
         checkpoint = std::make_unique<ds41::SafetensorsCheckpoint>(options.native_fp8);
         fp8_classes = ds41::parse_fp8_site_classes(options.native_fp8_sites);
     }
+    // Opt-in onfly U6 dense weights (default off: no tensor below takes the branch, every load unchanged)
+    const auto dense_u6 = ds41::dense_u6::mode_from_env();
+    ds41::RequantU6Stats u6_stats;
+    std::size_t u6_tensors = 0;
+    std::uint64_t u6_q8_bytes = 0, u6_bytes = 0;
     for (const auto& n : names) {
+        if (ds41::hybrid_rot_lut::routed_plan_skips_gguf_bank(routed_plan, n)) continue;  // plan-time skip: replaced by rot-lut routed bank
         const auto* t = m.tensors.at(n);
         if (checkpoint) {  // native FP8 site weight: the checkpoint's codes and block exponents instead of the Q8_0 tensor
             const auto cls = ds41::fp8_site_class(n);
@@ -674,11 +728,25 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
                 continue;
             }
         }
+        if (over == nullptr && t->ggml_type == 8U && ds41::dense_u6::site(n, dense_u6)) {
+            // onfly U6 (STRIX_DS41_DENSE_U6): this rank's Q8_0 range requantized and packed, read as packed = 6 rows
+            const auto packed = ds41::dense_u6::convert(m.host_tensor(n).subspan(offset - t->absolute_offset, bytes), t->dimensions[0], u6_stats);
+            Dev<std::uint8_t> d(packed.size());
+            check(hipMemcpy(d.p, packed.data(), packed.size(), hipMemcpyHostToDevice), "onfly U6 weight upload");
+            m.uniform.emplace(n, static_cast<std::uint32_t>(ds41::PackedKind::u6));
+            ++u6_tensors;
+            u6_q8_bytes += bytes;
+            u6_bytes += packed.size();
+            m.weights.emplace(n, std::move(d));
+            continue;
+        }
         Dev<std::uint8_t> d(bytes);
         (over != nullptr ? *overlay_loader : loader).load(offset, bytes, d.p);
         m.weights.emplace(n, std::move(d));
     }
     loaded();  // end-of-load publication: the one wait for every tensor queued above
+    ds41::dense_u6::report("deepseek41 device forward", dense_u6, u6_tensors, u6_q8_bytes, u6_bytes, u6_stats);
+    if (u6_tensors != 0U) m.dense_u6_suffix = ds41::dense_u6::identity_suffix(dense_u6);
     prepared.report();
     ds41::prepared::device_hashes(m.weights, options.rank, m.stream);
     // The declared identities of the steps on native FP8 weights (the shared expert only with all three tensors).
@@ -696,6 +764,7 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
     // slice) from the pack; the Q8_0 / packed copies above stay loaded. Site groups add their prepares here.
     if (!options.trellis.empty()) {
         m.trellis_pack = std::make_unique<ds41::TrellisPack>(options.trellis);
+        m.trellis_pack->require_source_revision(m.model.manifest.source_revision);
         m.trellis = std::make_unique<ds41::TrellisContext>();
         m.trellis_classes = ds41::parse_trellis_site_classes(options.trellis_sites);
         if (m.trellis_classes.empty())
@@ -803,7 +872,7 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
                 }
             }
         }
-        m.trellis->reserve(m.stream, max_window_rows);
+        m.trellis->reserve(m.stream, m.W);
         if (const int mode = ds41::trellis_oa_group_mode(); mode != 0)  // default on (=0: the per-group calls below)
             for (const auto& ta : m.trellis_attn)
                 if (!ta.o_a.empty()) {
@@ -813,6 +882,7 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
                 }
     }
     m.shexp_tp = !m.trellis_shexp_tp.empty();
+    m.half_sum_add = ::strix::envcfg::flag("STRIX_DS41_HALF_SUM_ADD", false, EnvFlagMatch::exact);
     ds41::trellis_shared_grouped_admit(m.shexp_tp, !m.trellis_shared_halves.empty());
     {  // STRIX_DS41_SHARED_DOWN_FUSED: inventory of every shared down site + startup probe, before any capture
         std::vector<const ds41::TrellisSite*> downs;
@@ -822,13 +892,13 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
             ++shared_layers;
             if (const auto* d = m.trellis_site(s.weights[2])) downs.push_back(d);
         }
-        ds41::trellis_shared_down_fused_admit(downs, shared_layers, m.shexp_tp, 8U);
+        ds41::trellis_shared_down_fused_admit(downs, shared_layers, m.shexp_tp, m.W);
     }
     if (options.trellis_shexp_tp && !m.shexp_tp)
         throw std::invalid_argument("deepseek41 device forward: STRIX_DS41_SHEXP_TP=1 needs STRIX_DS41_TRELLIS with the shexp class");
-    if (m.shexp_tp && m.expert_tp)  // two per-rank partial folds into the half sums: no declared identity for the pair yet
-        throw std::invalid_argument("deepseek41 device forward: STRIX_DS41_SHEXP_TP=1 with expert TP (STRIX_DS41_EXPERT_TP, default on "
-                                    "since P16) is not a declared identity; set STRIX_DS41_EXPERT_TP=0 or leave SHEXP_TP unset");
+    // P1-1: shexp_tp + expert_tp is supported simultaneously: each rank folds its routed K-half
+    // partials P_r, adds S_r in place, exchanges (S_r + P_r) with 0 extra wire bytes, and sums
+    // (S_0 + P_0) + (S_1 + P_1).
     m.hasher = std::make_unique<ds41::EngramHasher>(m.model.engram);
     m.engram_rows.assign(std::size_t{m.hasher->layers()} * m.hasher->columns(), 0U);
     if (options.engram_direct_io) {
@@ -844,19 +914,38 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
     namespace attn = ds41::attn;
     m.roles = attn::released_plan();  // the host forward's AttentionHost checks these roles against the model
     std::uint32_t max_count = 1, source_ratio = 0;
-    constexpr std::size_t W = max_window_rows;  // every activation buffer holds a verify window
+    const std::size_t W = m.W;  // every activation buffer holds a verify window
+    dev_tally = &m.scratch_bytes;  // the window-sized buffers from here to the shared routes (the caches are not)
+    struct TallyOff {
+        TallyOff() = default;
+        TallyOff(const TallyOff&) = delete;
+        TallyOff& operator=(const TallyOff&) = delete;
+        ~TallyOff() { dev_tally = nullptr; }
+    } tally_off;
+    // A pipeline TAIL holds its own layers' state and, of the layers before first_layer, only the live-in state of its
+    // cut: the caches of the KV sources its layers read (mirrors) and the selections the boundary carries
+    // (strix/ds41_stage_state.hpp). The table keeps the absolute layer index; the rest stays unallocated (null).
+    const auto uses = ds41::pipe::layer_state_uses(m.roles, m.first, options.layers, m.cut);
     for (std::uint32_t l = 0; l < options.layers; ++l) {
         const auto& r = m.roles[l];
+        const auto& use = uses[l];
         Impl::LayerState L;
-        L.ring = Dev<std::uint8_t>(std::size_t{AttentionHost::ring_capacity} * attn::kWindowEntryBytes);
-        check(hipMemsetAsync(L.ring.p, 0, L.ring.n, m.stream), "ring");
-        if (r.owns_kv) {
-            const std::size_t entries = options.max_positions / r.ratio + 1U;
-            max_count = std::max<std::uint32_t>(max_count, static_cast<std::uint32_t>(entries));
+        if (use.ring) {
+            L.ring = Dev<std::uint8_t>(std::size_t{m.ring_capacity} * attn::kWindowEntryBytes);
+            check(hipMemsetAsync(L.ring.p, 0, L.ring.n, m.stream), "ring");
+        }
+        if (r.owns_kv)  // the scratch below is sized by the longest source of the plan, held here or not (as before)
+            max_count = std::max<std::uint32_t>(max_count, static_cast<std::uint32_t>(ds41::pipe::kv_cache_entries(options.max_positions, r.ratio)));
+        if (use.kv) {
+            const std::size_t entries = ds41::pipe::kv_cache_entries(options.max_positions, r.ratio);
+            dev_tally = nullptr;
             L.kv_cache = Dev<std::uint8_t>(entries * attn::kKvEntryBytes);
             L.idx_cache = Dev<std::uint8_t>(entries * attn::kIdxEntryBytes);
+            dev_tally = &m.scratch_bytes;
             check(hipMemsetAsync(L.kv_cache.p, 0, L.kv_cache.n, m.stream), "kv cache");
             check(hipMemsetAsync(L.idx_cache.p, 0, L.idx_cache.n, m.stream), "index cache");
+        }
+        if (use.compressor) {
             L.ckv = Dev<float>(W * attn::kHeadDim);
             L.cscore = Dev<float>(W * attn::kHeadDim);
             for (int k = 0; k < 2; ++k) {
@@ -866,7 +955,7 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
                 check(hipMemsetAsync(L.carry_valid[k].p, 0, 4U, m.stream), "carry");
             }
         }
-        if (r.owns_index) {
+        if (use.topk) {
             L.idx = Dev<std::uint32_t>(W * attn::kTopK);
             L.idx_count = Dev<std::uint32_t>(W);
             check(hipMemsetAsync(L.idx.p, 0, W * attn::kTopK * 4U, m.stream), "top-k");
@@ -877,8 +966,8 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
     }
     const std::size_t cand_bytes = source_ratio != 0U ? (options.max_positions / source_ratio + attn::kCandBlockSize) / attn::kCandBlockSize
                                                       : (max_count + attn::kCandBlockSize) / attn::kCandBlockSize;
-    m.candidates = Dev<std::uint8_t>(W * cand_bytes);
-    check(hipMemsetAsync(m.candidates.p, 0, W * cand_bytes, m.stream), "candidates");
+    m.candidates = Dev<std::uint32_t>(W * attn::hip::candidate_words(cand_bytes, 1U));  // cand_bytes: blocks of the longest row, one bit each
+    check(hipMemsetAsync(m.candidates.p, 0, m.candidates.n * 4U, m.stream), "candidates");
     m.index_scores = Dev<float>(W * max_count);
     m.select_keys = Dev<std::uint32_t>(W * max_count);
     m.iq = Dev<float>(W * attn::kIdxHeads * attn::kIdxDim);
@@ -888,9 +977,11 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
         const std::uint64_t gs = row_bytes(ds41::WeightFormat::iq2_xxs, c.hidden_size) * c.moe_intermediate_size;
         const std::uint64_t ds = row_bytes(ds41::WeightFormat::q2_k, c.moe_intermediate_size) * c.hidden_size;
         const std::uint64_t k = c.num_experts_per_tok;
+        dev_tally = nullptr;  // expert slots: not window-sized
         m.slot_gate = Dev<std::uint8_t>(k * gs);
         m.slot_up = Dev<std::uint8_t>(k * gs);
         m.slot_down = Dev<std::uint8_t>(k * ds);
+        dev_tally = &m.scratch_bytes;
         check(strix::host_pin::allocate(reinterpret_cast<void**>(&m.slot_pinned), k * (2U * gs + ds), hipHostMallocDefault), "expert staging");
     }
     m.index_qprep = Dev<std::uint8_t>(std::size_t{W} * attn::hip::kIdxPrepBytes);
@@ -921,28 +1012,46 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
     m.high = Dev<float>(W * H);
     m.h = Dev<float>(W * H);
     m.logits = Dev<float>(W * c.vocab_size);  // [row][vocab]
-    if (options.head && strix::weight::hybrid_rot_lut::process_request().on()) {
-        namespace hy = strix::weight::hybrid_rot_lut;
-        // Every refusal is a strix-decline/v1 record of the shared contract; the incumbent head then serves the step.
-        const std::string regime = strix::profile::decline_regime("load", 0U, 0U, {}, options.rank);
-        m.hybrid = strix::hip_rot_lut::HybridDevice::open(ds41::hybrid_rot_lut::kFamily, hy::process_request(), regime,
-                                                          static_cast<unsigned>(W), std::cerr);
-        for (std::uint32_t r = 0; r < 2U && m.hybrid.on(); ++r) {
-            if (m.distributed() && r != options.rank) continue;
-            const auto sl = ds41::vocab_slice(c.vocab_size, 2U, r);
-            const auto window = m.hybrid.head_window(c.vocab_size, H, sl.first, sl.count, std::cerr);
-            if (!window) {  // nothing is half bound
-                m.hybrid_head.clear();
-                break;
+    if (hybrid_overlay.on()) {
+        m.routed_rot_lut.load(hybrid_overlay, routed_plan, 0U, options.layers, c.hidden_size, c.moe_intermediate_size,
+                              c.n_routed_experts, m.expert_first, m.expert_end, options.world, options.rank, m.expert_tp,
+                              static_cast<unsigned>(W), c.num_experts_per_tok, hybrid_regime, std::cerr);
+        if (m.routed_rot_lut.active()) {
+            for (auto& s : m.plan.steps) {
+                if (s.op == Op::routed_experts && s.layer >= 0 && m.routed_rot_lut.replaces(static_cast<unsigned>(s.layer))) {
+                    for (const auto& w : s.weights)
+                        if (m.weights.contains(w))
+                            throw std::logic_error("deepseek41 device forward: double residency on replaced routed tensor " + w);
+                    s.identity = std::string(
+                        ds41::hybrid_rot_lut::routed_identity(m.routed_rot_lut.layer_widths(static_cast<unsigned>(s.layer))));
+                }
             }
-            m.hybrid_head.emplace_back(sl, window);
+            std::fprintf(stderr, "deepseek41 device forward: routed rot-lut on (%s, %u/%u layers replaced, %s, %.3f GiB banks + %.2f MiB ws; incumbent banks skipped)\n",
+                         hybrid_overlay.summary().tag.c_str(), m.routed_rot_lut.loaded_layers(), options.layers,
+                         m.expert_tp ? "expert-tp" : "expert-parallel",
+                         static_cast<double>(m.routed_rot_lut.bank_bytes()) / 1073741824.0,
+                         static_cast<double>(m.routed_rot_lut.workspace_bytes()) / 1048576.0);
         }
-        if (!m.hybrid_head.empty()) {
-            for (auto& s : m.plan.steps)
-                if (s.op == Op::head) s.identity = "hybrid:" + m.hybrid.tag() + ":head";
-            std::fprintf(stderr, "deepseek41 device forward: hybrid rot-lut head on (%s, %zu vocabulary slice(s), +%.3f GiB "
-                                 "resident next to the model's head; routed experts unchanged)\n",
-                         m.hybrid.tag().c_str(), m.hybrid_head.size(), static_cast<double>(m.hybrid.device_bytes()) / 1073741824.0);
+        if (options.head) {
+            m.hybrid = strix::hip_rot_lut::HybridDevice::load(hybrid_overlay, static_cast<unsigned>(W), std::cerr);
+            for (std::uint32_t r = 0; r < 2U && m.hybrid.on(); ++r) {
+                if (m.distributed() && r != options.rank) continue;
+                const auto sl = ds41::vocab_slice(c.vocab_size, 2U, r);
+                const auto window = m.hybrid.head_window(c.vocab_size, H, sl.first, sl.count, std::cerr);
+                if (!window) {  // nothing is half bound
+                    m.hybrid_head.clear();
+                    m.hybrid = {};
+                    break;
+                }
+                m.hybrid_head.emplace_back(sl, window);
+            }
+            if (!m.hybrid_head.empty()) {
+                for (auto& s : m.plan.steps)
+                    if (s.op == Op::head) s.identity = "hybrid:" + m.hybrid.tag() + ":head";
+                std::fprintf(stderr, "deepseek41 device forward: hybrid rot-lut head on (%s, %zu vocabulary slice(s), +%.3f GiB "
+                                     "resident next to the model's head)\n",
+                             m.hybrid.tag().c_str(), m.hybrid_head.size(), static_cast<double>(m.hybrid.device_bytes()) / 1073741824.0);
+            }
         }
     }
     if (!m.hybrid_head.empty()) m.head_rows = Dev<float>(m.hybrid_head.size() * W * m.hybrid_head.front().first.count);
@@ -960,7 +1069,7 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
     m.route_w = Dev<float>(W * K);
     m.ids = Dev<std::uint32_t>(W * K);
     if (options.op_timing) {
-        m.op_ids = Dev<std::uint32_t>(std::size_t{options.layers} * max_window_rows * K);
+        m.op_ids = Dev<std::uint32_t>(std::size_t{options.layers} * W * K);
         check(hipMemset(m.op_ids.p, 0xff, m.op_ids.n * 4U), "op timing ids");
     }
     if (const int level = ds41::StepTrace::env_level(); level != 0) m.trace = std::make_unique<ds41::StepTrace>(level, options.rank);
@@ -1045,7 +1154,21 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
     }
     for (std::uint32_t r = 1; r <= W; ++r)  // the shared expert as expert 0 of a one-expert window of r rows
         m.shared_routes.emplace(r, std::make_unique<DeviceRoutes>(ds41::build_window_routes(std::vector<std::uint32_t>(r, 0U), r, 1U, 1U), m.stream));
+    dev_tally = nullptr;
+    if (m.W != max_window_rows)
+        std::fprintf(stderr, "deepseek41 device forward: window rows %u, ring %u entries, window-sized buffers %.2f MiB\n", m.W, m.ring_capacity,
+                     static_cast<double>(m.scratch_bytes) / 1048576.0);
     check(hipStreamSynchronize(m.stream), "setup");
+    if (m.distributed()) {
+        // Both ranks agree on the post-load effective head before any cross-slice argmax or logits exchange:
+        // a local decline (memory, shape, pin) or mismatched pack content refuses the pair.
+        strix::weight::hybrid_rot_lut::agree_head_identity(
+            "deepseek41 device forward", options.rank, hybrid_head_identity(),
+            [&](std::span<const std::byte> out, std::span<std::byte> in) {
+                options.communicator->exchange_host(
+                    out, in, dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x6879686dU, 0U});
+            });
+    }
     load_seconds_ = seconds_since(t_load);
 }
 
@@ -1056,6 +1179,7 @@ DeviceForward::~DeviceForward() {
     }
     if (impl_ && impl_->slot_pinned != nullptr) (void)strix::host_pin::release(impl_->slot_pinned);
     if (impl_ && impl_->receive_pinned != nullptr) (void)strix::host_pin::release(impl_->receive_pinned);
+    if (impl_ && impl_->export_pinned != nullptr) (void)strix::host_pin::release(impl_->export_pinned);
     if (impl_ && impl_->erows_pinned != nullptr) (void)strix::host_pin::release(impl_->erows_pinned);
     if (impl_)
         for (auto e : impl_->op_events) (void)hipEventDestroy(e);
@@ -1068,10 +1192,13 @@ DeviceForward::~DeviceForward() {
 }
 
 const float* DeviceForward::device_logits() const noexcept { return impl_->logits.p; }
+std::uint32_t DeviceForward::window_rows() const noexcept { return impl_->W; }
+std::uint32_t DeviceForward::ring_capacity() const noexcept { return impl_->ring_capacity; }
+std::uint64_t DeviceForward::step_scratch_bytes() const noexcept { return impl_->scratch_bytes; }
 std::pair<const float*, std::size_t> DeviceForward::Impl::logits_rows(std::uint32_t slice_first, std::uint32_t vocab) const {
     // strix/ds41_head_rows.hpp: the one placement rule of both forwards.
     const auto at = ds41::head_rows_at(head_row_slices(), [this](std::size_t k) { return head_row_slice(k); },
-                                       head_rows_valid, slice_first, vocab, max_window_rows);
+                                       head_rows_valid, slice_first, vocab, W);
     return {(at.in_head_rows ? head_rows.p : logits.p) + at.offset, at.pitch};
 }
 DeviceForward::LogitsRows DeviceForward::device_logits_rows(std::uint32_t first) const {
@@ -1098,6 +1225,12 @@ std::size_t DeviceForward::cb4_tensors() const noexcept {
 }
 
 std::string DeviceForward::overlay_description() const { return impl_->overlay ? impl_->overlay->describe() : std::string{}; }
+std::string DeviceForward::hybrid_head_identity() const {
+    return impl_->hybrid.effective_head_identity(
+               impl_->options.head && strix::weight::hybrid_rot_lut::process_request().on(),
+               impl_->hybrid_head.empty() ? strix::hip_rot_lut::HybridDevice::HeadWindow{} : impl_->hybrid_head.front().second) +
+           impl_->routed_rot_lut.identity_suffix() + impl_->dense_u6_suffix;
+}
 
 std::string DeviceForward::storage_description() const {
     const auto& m = *impl_;
@@ -1127,7 +1260,7 @@ std::vector<std::pair<std::string, std::uint64_t>> DeviceForward::state_hashes()
         const auto& L = m.attn[l];
         const std::string at = "@" + std::to_string(l);
         const auto ring = download(L.ring.p, L.ring.n, m.stream);
-        out.emplace_back("ring" + at, ring_window_hash(ring.data(), m.position));
+        out.emplace_back("ring" + at, ring_window_hash(ring.data(), m.ring_capacity, m.position));
         if (r.owns_kv) {
             const std::size_t entries = m.position / r.ratio;
             const auto kv = download(L.kv_cache.p, entries * attn::kKvEntryBytes, m.stream);
@@ -1175,6 +1308,7 @@ AttentionState DeviceForward::export_state() const {
         S.owns_index = r.owns_index;
         S.ratio = r.ratio;
         S.ring = download(L.ring.p, L.ring.n, m.stream);
+        if (m.ring_capacity != AttentionHost::ring_capacity) S.ring = reslot_window_ring(S.ring, m.ring_capacity, AttentionHost::ring_capacity, m.position);
         if (r.owns_kv) {
             const std::size_t entries = m.position / r.ratio;
             S.kv = download(L.kv_cache.p, entries * attn::kKvEntryBytes, m.stream);
@@ -1207,6 +1341,7 @@ void DeviceForward::import_state(const AttentionState& s) {
     if (s.position == 0U) fail("an empty state (start a fresh forward instead)");
     hipStream_t st = m.stream;
     std::vector<std::uint32_t> counts(m.options.layers, 0U);  // host sources of the top-k counts, alive until the sync
+    std::vector<std::vector<std::uint8_t>> rings(m.options.layers);  // re-slotted rings (window_rows above the default), alive until the sync
     for (const auto& src : m.cut.kv_sources) {  // TAIL: the mirrored caches of the KV sources before first
         if (m.first == 0U) break;
         const auto& r = m.roles[src.layer];
@@ -1225,8 +1360,11 @@ void DeviceForward::import_state(const AttentionState& s) {
         auto& L = m.attn[l];
         const auto& S = s.layers[l];
         if (S.owns_kv != r.owns_kv || S.owns_index != r.owns_index || (r.owns_kv && S.ratio != r.ratio)) fail("layer " + std::to_string(l) + " roles differ");
-        if (S.ring.size() != L.ring.n) fail("ring size of layer " + std::to_string(l));
-        check(hipMemcpyAsync(L.ring.p, S.ring.data(), L.ring.n, hipMemcpyHostToDevice, st), "import ring");
+        if (S.ring.size() != std::size_t{AttentionHost::ring_capacity} * attn::kWindowEntryBytes) fail("ring size of layer " + std::to_string(l));
+        if (m.ring_capacity != AttentionHost::ring_capacity) {  // the state's slots (position % ring_capacity) into this forward's
+            rings[l] = reslot_window_ring(S.ring, AttentionHost::ring_capacity, m.ring_capacity, s.position);
+            check(hipMemcpyAsync(L.ring.p, rings[l].data(), L.ring.n, hipMemcpyHostToDevice, st), "import ring");
+        } else check(hipMemcpyAsync(L.ring.p, S.ring.data(), L.ring.n, hipMemcpyHostToDevice, st), "import ring");
         if (r.owns_kv) {
             const std::size_t entries = s.position / r.ratio;
             if (S.kv.size() != entries * attn::kKvEntryBytes || S.idx_keys.size() != entries * attn::kIdxEntryBytes) fail("cache size of layer " + std::to_string(l));
@@ -1271,57 +1409,44 @@ const ds41::pipe::BoundaryPlan& DeviceForward::boundary_plan() const {
 }
 
 ds41::pipe::Boundary DeviceForward::export_boundary() const {
-    const auto& m = *impl_;
+    auto& m = *impl_;  // the packed staging buffer is the forward's scratch (one caller: the forward is not concurrent)
     namespace pipe = ds41::pipe;
     namespace attn = ds41::attn;
     if (m.first != 0U || m.options.head || m.cut.cut != m.options.layers) throw std::logic_error("deepseek41 device forward: export_boundary needs a FRONT (layers < the model's, head off)");
     const std::uint32_t R = m.rows, p = m.last_position;
     if (m.position != p + R || m.history.size() < m.position) throw std::logic_error("deepseek41 device forward: export_boundary before a step");
-    const std::uint32_t H = m.model.config.hidden_size, hc = m.model.config.hc_mult;
-    pipe::Boundary b;
-    b.position = p;
-    b.rows = R;
-    b.tokens.assign(m.history.end() - static_cast<std::ptrdiff_t>(R), m.history.end());
-    b.stream = download(m.streams[m.cur].p, std::size_t{R} * hc * H, m.stream);
-    const auto mixes = download(m.mix_ffn.p, R, m.stream);
-    pipe::Section mix{pipe::SectionKind::mix_ffn, m.cut.cut - 1U, 0U, R, {}};
-    mix.bytes.resize(std::size_t{R} * sizeof(ds41::HcMix));
-    std::memcpy(mix.bytes.data(), mixes.data(), mix.bytes.size());
-    b.sections.push_back(std::move(mix));
-    for (const auto& src : m.cut.kv_sources) {
-        const auto& L = m.attn[src.layer];
-        const std::uint32_t first = p / src.ratio, end = (p + R) / src.ratio, n = end - first;
-        pipe::Section k{pipe::SectionKind::kv_entries, src.layer, first, n, {}};
-        if (n != 0U) {
-            const auto kv = download(L.kv_cache.p + std::size_t{first} * attn::kKvEntryBytes, std::size_t{n} * attn::kKvEntryBytes, m.stream);
-            const auto ix = download(L.idx_cache.p + std::size_t{first} * attn::kIdxEntryBytes, std::size_t{n} * attn::kIdxEntryBytes, m.stream);
-            k.bytes = kv;
-            k.bytes.insert(k.bytes.end(), ix.begin(), ix.end());
+    if (m.geo.mix_floats() * 4U != sizeof(ds41::HcMix) || m.geo.kv_entry_bytes != attn::kKvEntryBytes || m.geo.idx_entry_bytes != attn::kIdxEntryBytes ||
+        m.geo.topk != attn::kTopK)
+        throw std::logic_error("deepseek41 device forward: the boundary geometry is not the device state's");
+    // Every piece of the cut into ONE reusable pinned buffer, one copy each on the model stream, and one wait for all
+    // of them (a wait per piece cost 2 to 7 round trips to the device per step). The boundary copies out of the
+    // buffer, so it owns its bytes and the buffer is free for the next step.
+    const auto layout = pipe::export_layout(m.cut, m.geo, p, R);
+    if (layout.bytes > m.export_bytes) {
+        if (m.export_pinned != nullptr) (void)strix::host_pin::release(m.export_pinned);  // no copy is queued into it
+        m.export_pinned = nullptr;
+        m.export_bytes = 0;
+        const std::size_t n = std::max<std::size_t>(static_cast<std::size_t>(layout.bytes), std::size_t{1} << 20U);
+        check(strix::host_pin::allocate(reinterpret_cast<void**>(&m.export_pinned), n, hipHostMallocDefault), "export buffer");
+        m.export_bytes = n;
+    }
+    for (const auto& piece : layout.pieces) {
+        if (piece.bytes == 0U) continue;
+        const void* src = nullptr;
+        switch (piece.kind) {
+        case pipe::ExportKind::stream: src = m.streams[m.cur].p; break;
+        case pipe::ExportKind::mix: src = m.mix_ffn.p; break;
+        case pipe::ExportKind::kv: src = m.attn[piece.layer].kv_cache.p + std::size_t{piece.first} * attn::kKvEntryBytes; break;
+        case pipe::ExportKind::idx_keys: src = m.attn[piece.layer].idx_cache.p + std::size_t{piece.first} * attn::kIdxEntryBytes; break;
+        case pipe::ExportKind::topk_counts: src = m.attn[piece.layer].idx_count.p; break;
+        case pipe::ExportKind::topk_ids: src = m.attn[piece.layer].idx.p; break;
+        case pipe::ExportKind::candidates: src = m.candidates.p; break;
         }
-        b.sections.push_back(std::move(k));
+        check(hipMemcpyAsync(m.export_pinned + piece.offset, src, static_cast<std::size_t>(piece.bytes), hipMemcpyDeviceToHost, m.stream), "export boundary");
     }
-    for (const auto& src : m.cut.topk_sources) {
-        const auto& L = m.attn[src.layer];
-        const auto counts = download(L.idx_count.p, R, m.stream);
-        const auto ids = download(L.idx.p, std::size_t{R} * attn::kTopK, m.stream);
-        pipe::Section k{pipe::SectionKind::topk, src.layer, 0U, R, {}};
-        const auto put = [&](std::uint32_t v) {
-            for (int i = 0; i < 4; ++i) k.bytes.push_back(static_cast<std::uint8_t>(v >> (8 * i)));
-        };
-        for (std::uint32_t r = 0; r < R; ++r) {
-            put(counts[r]);
-            for (std::uint32_t j = 0; j < counts[r]; ++j) put(ids[std::size_t{r} * attn::kTopK + j]);
-        }
-        b.sections.push_back(std::move(k));
-    }
-    if (m.cut.candidate_source >= 0) {
-        const std::uint32_t count = (p + R) / m.cut.candidate_ratio;
-        const std::uint32_t stride = (count + m.geo.candidate_block - 1U) / m.geo.candidate_block;
-        pipe::Section k{pipe::SectionKind::candidates, static_cast<std::uint32_t>(m.cut.candidate_source), stride, R, {}};
-        if (stride != 0U) k.bytes = download(m.candidates.p, std::size_t{R} * stride, m.stream);
-        b.sections.push_back(std::move(k));
-    }
-    return b;
+    check(hipStreamSynchronize(m.stream), "export boundary");
+    const std::span<const std::uint32_t> tokens(m.history.data() + (m.history.size() - R), R);
+    return pipe::unpack_export(layout, m.cut, m.geo, tokens, {m.export_pinned, static_cast<std::size_t>(layout.bytes)});
 }
 
 void DeviceForward::exchange_host(std::span<const std::byte> out, std::span<std::byte> in) {
@@ -1362,7 +1487,7 @@ std::vector<float> DeviceForward::window_logits() {
     if (m.head_rows_valid)  // trellis head with HEADOUT at R > 1: this process's slices are in head_rows ([slice][row][count])
         for (std::size_t k = 0; k < m.head_row_slices(); ++k) {
             const auto& sl = m.head_row_slice(k);
-            const auto rows = download(m.head_rows.p + k * max_window_rows * sl.count, std::size_t{R} * sl.count, m.stream);
+            const auto rows = download(m.head_rows.p + k * m.W * sl.count, std::size_t{R} * sl.count, m.stream);
             for (std::uint32_t r = 0; r < R; ++r)
                 std::copy_n(rows.data() + std::size_t{r} * sl.count, sl.count, all.data() + std::size_t{r} * V + sl.first);
         }
@@ -1379,6 +1504,7 @@ std::vector<float> DeviceForward::window_logits() {
     return all;
 }
 
+bool DeviceForward::expert_tp() const noexcept { return impl_->expert_tp; }
 std::uint64_t DeviceForward::weight_bytes() const noexcept {
     std::uint64_t n = 0;
     for (const auto& [name, d] : impl_->weights) n += d.n;
@@ -1415,7 +1541,7 @@ void DeviceForward::reset() {
         zero(L.idx.p, L.idx.n * 4U);
         zero(L.idx_count.p, L.idx_count.n * 4U);
     }
-    check(hipMemsetAsync(m.candidates.p, 0, m.candidates.n, m.stream), "reset");
+    check(hipMemsetAsync(m.candidates.p, 0, m.candidates.n * 4U, m.stream), "reset");
     check(hipStreamSynchronize(m.stream), "reset");
     m.hasher->reset();
     m.history.clear();
@@ -1480,7 +1606,7 @@ void DeviceForward::collect_op_timing(const std::vector<double>& exchange) {
     auto& m = *impl_;
     const auto& c = m.model.config;
     const std::uint32_t R = m.rows, K = c.num_experts_per_tok;
-    const auto ids = download(m.op_ids.p, std::size_t{m.options.layers} * max_window_rows * K, m.stream);
+    const auto ids = download(m.op_ids.p, std::size_t{m.options.layers} * m.W * K, m.stream);
     const bool tp = m.distributed() && m.options.tp_attention;
     const std::uint32_t per_rank = m.expert_end - m.expert_first;
     op_timing_.assign(exchange.size(), OpTiming{});
@@ -1498,12 +1624,15 @@ void DeviceForward::collect_op_timing(const std::vector<double>& exchange) {
         if (s.op == Op::routed_experts && s.layer >= 0) {
             std::vector<bool> seen(per_rank, false);
             for (std::uint32_t k = 0; k < R * K; ++k) {
-                const auto e = ids[(std::size_t{static_cast<std::uint32_t>(s.layer)} * max_window_rows * K) + k];
+                const auto e = ids[(std::size_t{static_cast<std::uint32_t>(s.layer)} * m.W * K) + k];
                 if (e >= m.expert_first && e < m.expert_end && !seen[e - m.expert_first]) {
                     seen[e - m.expert_first] = true;
                     ++used;
                 }
             }
+        }
+        if (s.op == Op::routed_experts && s.layer >= 0 && m.routed_rot_lut.replaces(static_cast<unsigned>(s.layer))) {
+            o.weight_bytes += m.routed_rot_lut.layer_expert_bytes(static_cast<unsigned>(s.layer)) * used;
         }
         for (const auto& w : s.weights) {
             if (const auto t = m.trellis_bytes.find(w); t != m.trellis_bytes.end()) {  // trellis site: this rank's prepared bytes
@@ -1543,12 +1672,12 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
     auto& m = *impl_;
     const auto& c = m.model.config;
     const auto R = static_cast<std::uint32_t>(window.size());
-    if (R == 0U || R > max_window_rows) throw std::invalid_argument("deepseek41 device forward: a step has 1..8 rows");
+    if (R == 0U || R > m.W) throw std::invalid_argument("deepseek41 device forward: a step has 1.." + std::to_string(m.W) + " rows");
     for (const auto t : window)
         if (t >= c.vocab_size) throw std::invalid_argument("deepseek41 device forward: token outside the vocabulary");
     if (m.position + R > m.options.max_positions) throw std::out_of_range("deepseek41 device forward: context full");
     const std::uint32_t H = c.hidden_size, hc = c.hc_mult, K = c.num_experts_per_tok, I = c.moe_intermediate_size;
-    const std::uint32_t V = c.vocab_size, W = max_window_rows;
+    const std::uint32_t V = c.vocab_size, W = m.W;
     const std::uint32_t position = m.position;  // of row 0
     const bool hashing = m.options.op_hashes && R == 1U;
     m.rows = R;
@@ -1703,9 +1832,16 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
         }
         if (m.cut.candidate_source >= 0) {
             const auto* k = b.find(pipe::SectionKind::candidates, static_cast<std::uint32_t>(m.cut.candidate_source));
-            if (k->bytes.size() > m.candidates.n) throw std::out_of_range("deepseek41 device forward: boundary candidates past the pool");
-            if (!k->bytes.empty())
-                check(hipMemcpyAsync(m.candidates.p, k->bytes.data(), k->bytes.size(), hipMemcpyHostToDevice, st), "boundary candidates");
+            // the wire carries one byte per block (k->first per row); the pool holds the same membership as bit rows
+            namespace bits = ::strix::attn::candidate_bits;
+            const std::size_t row_words = static_cast<std::size_t>(bits::words(k->first));
+            if (std::size_t{R} * row_words > m.candidates.n) throw std::out_of_range("deepseek41 device forward: boundary candidates past the pool");
+            m.boundary_cand.assign(std::size_t{R} * row_words, 0U);  // alive until the sync below
+            if (!k->bytes.empty()) {
+                bits::pack_rows(k->bytes.data(), R, k->first, m.boundary_cand.data());
+                check(hipMemcpyAsync(m.candidates.p, m.boundary_cand.data(), m.boundary_cand.size() * sizeof(bits::Word), hipMemcpyHostToDevice, st),
+                      "boundary candidates");
+            }
         }
     }
     check(hipStreamSynchronize(st), "step inputs");  // the uploads above read host temporaries (and the pinned staging)
@@ -1898,8 +2034,18 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
         return bv;
     };
     bool x_a8 = false;  // codes/deltas/sums hold the A8 of the current x
+    // A8 operands are written only for a reader that takes them (strix/ds41_a8_readers.hpp): a site this process runs
+    // from the trellis pack (trellis_site / trellis_attn hold exactly those, after the pack's class selection and
+    // preparation) reads the F32 rows. Same F32 outputs, same bits.
+    const auto a8_routes = [&](std::uint32_t l, const std::string& prefix) {
+        ds41::A8SiteRoutes r;
+        r.q_a_trellis = m.trellis_site(prefix + "attn_q_a.weight") != nullptr;
+        r.kv_trellis = m.trellis_site(prefix + "attn_kv.weight") != nullptr;
+        r.o_a_trellis = !m.trellis_attn.empty() && !m.trellis_attn[l].o_a.empty();
+        r.o_b_trellis = !m.trellis_attn.empty() && !m.trellis_attn[l].o_b.empty();
+        return r;
+    };
     bool kv_done = false;
-    bool o_a_trellis = false;  // this layer's o_a ran from the trellis pack (no A8 of o_low for a Q8 o_b)
     const auto stored_post = [&] {  // the pending expansion is in stream_now() (or enqueued before anything after it)
         post.on = false;
         if (capture_at >= 0) {
@@ -2136,11 +2282,13 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
                 const bool at = s.site == "attn";
                 const ds41::HcMix* collapse = at ? (m.identity_pre ? nullptr : m.mix_ffn.p) : m.mix_attn.p;
                 const bool late = at && site_mix && m.distributed() && m.options.tp_attention && late_hc_layer(layer);
-                enqueue_site(late ? nullptr : site_mix, at ? m.mix_attn.p : m.mix_ffn.p, collapse, m.devf(s.weights[0]), m.x.p, m.codes.p,
-                             m.deltas.p, m.sums.p);
+                // the ffn input's A8 always has a reader (the routed experts); the attention input's only a Q8 q_a / kv
+                const bool site_a8 = !at || ds41::a8_edges(a8_routes(layer, p)).attn_input;
+                enqueue_site(late ? nullptr : site_mix, at ? m.mix_attn.p : m.mix_ffn.p, collapse, m.devf(s.weights[0]), m.x.p,
+                             site_a8 ? m.codes.p : nullptr, site_a8 ? m.deltas.p : nullptr, site_a8 ? m.sums.p : nullptr);
                 if (late) late_mix = site_mix;
                 site_mix = nullptr;
-                x_a8 = true;
+                x_a8 = site_a8;
                 break;
             }
             float* v = s.site == "q" ? m.qr.p : s.site == "kv" ? m.kv.p : m.x.p;
@@ -2193,7 +2341,6 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
                         for (std::size_t g = 0; g < ta.o_a.size(); ++g)
                             ds41::enqueue_trellis_linear(*ta.o_a[g], m.o.p + g * o_width, m.o_low.p + g * c.o_lora_rank, R, in_width, out_width, false,
                                                          st);
-                    o_a_trellis = true;
                     break;
                 }
                 if (s.op == Op::o_b && !ta.o_b.empty()) {
@@ -2272,7 +2419,10 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
                 const std::uint32_t full = c.o_groups * c.o_lora_rank, half = full / 2U;
                 in = m.o_low.p;
                 in_width = tp ? half : full;
-                if (!attn_a8 || o_a_trellis) ds41::enqueue_quantize_a8(in, in_width, R, m.site_codes.p, m.site_deltas.p, m.site_sums.p, st);
+                // o_low's A8 for this Q8 o_b: from o_a's epilogue, else quantized here (THIS layer's o_a on the trellis
+                // pack, or the combine's A8 off)
+                if (ds41::o_b_quantizes(a8_routes(layer, p), attn_a8))
+                    ds41::enqueue_quantize_a8(in, in_width, R, m.site_codes.p, m.site_deltas.p, m.site_sums.p, st);
                 v.width = half;
                 v.row_width = full;
                 v.count = H;
@@ -2408,9 +2558,11 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
             if (attn_a8 && s.op == Op::o_a) {  // its input's A8 from the attention combine; its output's A8 for o_b
                 v.codes = m.o_codes.p;
                 v.deltas = m.o_deltas.p;
-                v.a8_codes = m.site_codes.p;
-                v.a8_deltas = m.site_deltas.p;
-                v.a8_sums = m.site_sums.p;
+                if (ds41::a8_edges(a8_routes(layer, p)).o_low) {  // a trellis o_b reads the F32 o_low
+                    v.a8_codes = m.site_codes.p;
+                    v.a8_deltas = m.site_deltas.p;
+                    v.a8_sums = m.site_sums.p;
+                }
                 ds41::enqueue_q8_0_a8(v, st);
                 break;
             }
@@ -2432,7 +2584,7 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
             v.rope = r.rope == attn::RopeKind::window ? rope_window : rope_compressed;
             v.pos = m.pos64.p;
             v.rows = R;
-            v.capacity = AttentionHost::ring_capacity;
+            v.capacity = m.ring_capacity;
             v.ring = m.attn[layer].ring.p;
             attn::hip::enqueue_window_write(v, st);
             break;
@@ -2552,7 +2704,7 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
             const auto& r = m.roles[layer];
             attn::hip::AttentionView v{};
             v.rows = R;
-            v.capacity = AttentionHost::ring_capacity;
+            v.capacity = m.ring_capacity;
             v.topk = attn::kTopK;
             v.q = m.q.p;
             v.sink = m.devf(s.weights[0]);
@@ -2582,7 +2734,7 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
             v.partial = m.attn_partial.p;
             v.o = m.o.p;
             v.tickets = m.attn_tickets.p;
-            if (attn_a8) {
+            if (attn_a8 && ds41::a8_edges(a8_routes(layer, p)).attn_output) {  // a trellis o_a reads the F32 o
                 v.codes = m.o_codes.p;
                 v.deltas = m.o_deltas.p;
                 v.sums = m.o_sums.p;
@@ -2591,7 +2743,43 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
                 v.heads = c.num_attention_heads / 2U;
                 v.sink = m.devf(s.weights[0]) + m.options.rank * v.heads;
             }
-            attn::hip::enqueue_attention(v, st);
+            if (R <= attn::kMaxRows) {
+                attn::hip::enqueue_attention(v, st);
+                break;
+            }
+            // A window above kMaxRows rows (DeviceForwardOptions::window_rows): parts of at most kMaxRows consecutive rows,
+            // in order, each the call a narrower step makes for those rows (the window fold inserts only its own rows, so a
+            // later part reads the earlier parts' keys from the ring; the ring holds kWindow + W entries).
+            const std::size_t hd = std::size_t{v.heads} * attn::kHeadDim;
+            for (std::uint32_t first = 0; first < R; first += attn::kMaxRows) {
+                attn::hip::AttentionView part = v;
+                part.rows = std::min<std::uint32_t>(attn::kMaxRows, R - first);
+                part.q = v.q + first * hd;
+                part.rope = v.rope + first;
+                part.pos = v.pos + first;
+                if (v.idx != nullptr) part.idx = v.idx + std::size_t{first} * attn::kTopK;
+                if (v.idx_count != nullptr) part.idx_count = v.idx_count + first;
+                part.partial = v.partial + std::size_t{first} * attn::kHeads * attn::kMaxChunks * (2U + attn::kHeadDim);
+                part.o = v.o + first * hd;
+                part.tickets = v.tickets + std::size_t{first} * attn::hip::kAttnGroupCount;
+                if (v.codes != nullptr) {
+                    part.codes = v.codes + first * hd;
+                    part.deltas = v.deltas + first * hd / 32U;
+                    part.sums = v.sums + first * hd / 32U;
+                }
+                if (v.kv != nullptr) part.kv = v.kv + std::size_t{first} * attn::kHeadDim;
+                if (part.max_visible != 0U) {  // this part's last row
+                    const std::uint64_t last = std::uint64_t{position} + first + part.rows;
+                    const std::uint64_t win = last < attn::kWindow ? last : attn::kWindow;
+                    std::uint64_t sel = 0;
+                    if (r.ratio != 0U) {
+                        sel = last / m.roles[static_cast<std::size_t>(r.kv_source)].ratio;
+                        if (sel > attn::kTopK) sel = attn::kTopK;
+                    }
+                    part.max_visible = static_cast<std::uint32_t>(win + sel);
+                }
+                attn::hip::enqueue_attention(part, st);
+            }
             break;
         }
         case Op::hc_post: {
@@ -2656,7 +2844,7 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
             if (hashing) m.route_ids = download(m.ids.p, K, st);  // host copy only for the hash
             if (m.options.record_routes) routes_[layer] = download(m.ids.p, std::size_t{R} * K, st);
             if (m.options.op_timing)
-                check(hipMemcpyAsync(m.op_ids.p + std::size_t{layer} * max_window_rows * K, m.ids.p, std::size_t{R} * K * 4U,
+                check(hipMemcpyAsync(m.op_ids.p + std::size_t{layer} * W * K, m.ids.p, std::size_t{R} * K * 4U,
                                      hipMemcpyDeviceToDevice, st),
                       "op timing ids");
             break;
@@ -2798,6 +2986,10 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
             // routes of this rank's experts [expert_first, expert_end) from the router's device ids
             const auto bv = route_view();
             if (!routes_ready) ds41::enqueue_build_routes(bv, st);
+            if (m.routed_rot_lut.replaces(layer)) {
+                m.routed_rot_lut.enqueue(layer, m.x.p, m.ids.p, m.raw.p, R, static_cast<float>(c.swiglu_limit), st);
+                break;
+            }
             const ds41::RoutesView gate_routes{m.built.experts.p, m.built.begins.p, m.built.rows.p, m.built.slots.p, R * K, R, m.built.counts.p};
             const ds41::RoutesView down_routes{m.built.experts.p, m.built.begins.p, m.built.slots.p, m.built.slots.p, R * K, R, m.built.counts.p};
             // expert TP: this rank's 1152 intermediate rows of every expert and its 5-block down rows (ds41_expert_tp.hpp)
@@ -2838,6 +3030,13 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
             break;
         }
         case Op::combine: {
+            // The half sum, plus the shared expert's partial when one joins it (addend rows as out's): one fused
+            // launch under STRIX_DS41_HALF_SUM_ADD=1, else the half sum then the in-place add (same fp32 bits).
+            const auto half_sum_plus = [&](const ds41::HalfSumView& hv, const float* addend) {
+                if (addend && m.half_sum_add) return ds41::enqueue_half_sum_add(hv, addend, st);
+                ds41::enqueue_half_sum(hv, st);
+                if (addend) ds41::enqueue_add_inplace_f32(hv.out, addend, std::size_t{hv.rows} * hv.hidden, st);
+            };
             if (m.split_shared) {
                 // the peer's activation half, the full activation, this rank's down rows [H/2 r, H/2 r + H/2) after its
                 // half sum in the same exchange, then (shared + low) + high on both ranks
@@ -2928,9 +3127,8 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
                         break;
                     }
                 v.out = m.half_own.p;
-                ds41::enqueue_half_sum(v, st);
                 if (m.shexp_tp) {  // shexp-tp: S_r + P_r travels, y = (S0 + P0) + (S1 + P1)
-                    ds41::enqueue_add_inplace_f32(m.half_own.p, m.shared.p, std::size_t{R} * H, st);
+                    half_sum_plus(v, m.shared.p);
                     xport::ds41_exchange_half_sum(*m.options.communicator, st, m.half_own.p, m.half_other.p, std::size_t{R} * H * 4U,
                                                  dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, position}, [] {});
                     const float* low = m.options.rank == 0U ? m.half_own.p : m.half_other.p;
@@ -2938,6 +3136,7 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
                     ds41::enqueue_add_f32(low, high, std::size_t{R} * H, m.y.p, st);
                     break;
                 }
+                enqueue_half_sum(v, st);
                 xport::ds41_exchange_half_sum(*m.options.communicator, st, m.half_own.p, m.half_other.p, std::size_t{R} * H * 4U,
                     dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, position},
                     [&] {
@@ -2963,11 +3162,15 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
                 v.hidden = H;
                 v.half = half;
                 v.out = half == 0U ? m.low.p : m.high.p;
-                ds41::enqueue_half_sum(v, st);
+                // shexp-tp, both ranks here: each half takes its rank's partial (S0 + P0, S1 + P1)
+                if (m.shexp_tp && m.half_sum_add) ds41::enqueue_half_sum_add(v, half == 0U ? m.shared.p : m.tr_p1.p, st);
+                else ds41::enqueue_half_sum(v, st);
             }
             if (m.shexp_tp) {  // shexp-tp, both ranks here: y = (S0 + P0) + (S1 + P1)
-                ds41::enqueue_add_inplace_f32(m.low.p, m.shared.p, std::size_t{R} * H, st);
-                ds41::enqueue_add_inplace_f32(m.high.p, m.tr_p1.p, std::size_t{R} * H, st);
+                if (!m.half_sum_add) {
+                    ds41::enqueue_add_inplace_f32(m.low.p, m.shared.p, std::size_t{R} * H, st);
+                    ds41::enqueue_add_inplace_f32(m.high.p, m.tr_p1.p, std::size_t{R} * H, st);
+                }
                 ds41::enqueue_add_f32(m.low.p, m.high.p, std::size_t{R} * H, m.y.p, st);
                 break;
             }
@@ -2975,29 +3178,35 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
             break;
         }
         case Op::head: {
+            const bool hybrid_head = !m.hybrid_head.empty();
+            // the final norm's A8 only for the Q8 head (the overlay's and the trellis head read the F32 rows)
+            const bool head_a8 = ds41::head_reads_a8(hybrid_head, !m.trellis_head.empty());
             if (fuse_hc) {
-                enqueue_site(nullptr, nullptr, m.identity_pre ? nullptr : m.mix_ffn.p, m.devf("output_norm.weight"), m.h.p, m.site_codes.p,
-                             m.site_deltas.p, m.site_sums.p);
+                enqueue_site(nullptr, nullptr, m.identity_pre ? nullptr : m.mix_ffn.p, m.devf("output_norm.weight"), m.h.p,
+                             head_a8 ? m.site_codes.p : nullptr, head_a8 ? m.site_deltas.p : nullptr,
+                             head_a8 ? m.site_sums.p : nullptr);
             } else {
                 ds41::enqueue_hc_collapse(stream_now(), m.identity_pre ? nullptr : m.mix_ffn.p, R, H, m.h.p, st);
                 ds41::enqueue_rms_norm(m.h.p, m.devf("output_norm.weight"), R, H, H, 1e-20F, m.h.p, st);
-                ds41::enqueue_quantize_a8(m.h.p, H, R, m.site_codes.p, m.site_deltas.p, m.site_sums.p, st);
+                if (head_a8)
+                    ds41::enqueue_quantize_a8(m.h.p, H, R, m.site_codes.p, m.site_deltas.p, m.site_sums.p, st);
             }
-            if (!m.hybrid_head.empty()) {  // the overlay's head: integer evaluation of the final-normed FP32 rows
+            if (hybrid_head) {  // the overlay's head: integer evaluation of the final-normed FP32 rows
                 m.head_rows_valid = ds41::head_rows_form(true, false, R);
-                for (std::size_t k = 0; k < m.hybrid_head.size(); ++k) {
+                const auto target = [&](std::size_t k) {
                     const auto& [sl, slice_head] = m.hybrid_head[k];
-                    float* y = m.head_rows_valid ? m.head_rows.p + ds41::head_rows_offset(k, max_window_rows, sl.count)
+                    float* y = m.head_rows_valid ? m.head_rows.p + ds41::head_rows_offset(k, W, sl.count)
                                                  : m.logits.p + sl.first;
-                    if (!m.hybrid.launch(slice_head.view, slice_head.role, strix::weight::hybrid_rot_lut::Pass::decode, m.h.p, R, y, st))
-                        throw std::logic_error("deepseek41 device forward: the bound hybrid head declined a target pass");
-                }
+                    return ::strix::hip_rot_lut::IntegerTarget{&slice_head.view, y};
+                };
+                if (!m.hybrid.launch_head_rows(m.hybrid_head.front().second, m.h.p, R, m.hybrid_head.size(), target, st))
+                    throw std::logic_error("deepseek41 device forward: the bound hybrid head declined a target pass");
             } else if (!m.trellis_head.empty() && m.headout) {  // same rows and bits, no staging (R1 in place, R > 1 to head_rows)
                 m.head_rows_valid = R > 1U;
                 for (std::size_t k = 0; k < m.trellis_head.size(); ++k) {
                     const auto& [sl, site] = m.trellis_head[k];
-                    float* y = m.head_rows_valid ? m.head_rows.p + k * max_window_rows * sl.count : m.logits.p + sl.first;
-                    ds41::enqueue_trellis_linear_rows(*site, m.h.p, y, R, H, m.head_rows_valid ? sl.count : V, max_window_rows, 5U, st);
+                    float* y = m.head_rows_valid ? m.head_rows.p + std::size_t{k} * W * sl.count : m.logits.p + sl.first;
+                    ds41::enqueue_trellis_linear_rows(*site, m.h.p, y, R, H, m.head_rows_valid ? sl.count : V, W, 5U, st);
                 }
             } else if (!m.trellis_head.empty()) {  // trellis head (ds41-trellis-k5-v1:head): logits[row][slice] from F32 h
                 for (const auto& [sl, site] : m.trellis_head) ds41::enqueue_trellis_linear(*site, m.h.p, m.logits.p + sl.first, R, H, V, false, st);
@@ -3082,6 +3291,8 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
                     m.options.buffer_tap(std::string(to_string(s.op)) + (s.layer >= 0 ? "@" + std::to_string(s.layer) : "") +
                                              (s.site.empty() ? "" : "/" + s.site) + ":" + std::string(to_string(b)),
                                          v);
+                if (m.options.route_tap && s.op == Op::router && b == Buffer::route_w)
+                    m.options.route_tap(s.layer, m.route_ids, v);
             }
             if (s.op == Op::hc_post && s.site == "ffn" && b == Buffer::stream) stream_hashes_.push_back(h);
             hashes_.emplace_back(std::string(to_string(s.op)) + (s.layer >= 0 ? "@" + std::to_string(s.layer) : "") +

@@ -34,6 +34,16 @@ inline bool spec_lagged_commit_enabled() {
     return enabled;
 }
 
+// Startup admission is profile independent. Round-specific rollback, budget
+// and membership checks still belong to decide() after admission.
+[[nodiscard]] constexpr const char* lagged_commit_decline(bool drafts, bool lane_spec,
+                                                           bool resident_greedy) noexcept {
+    if (!drafts) return "drafts-disabled";
+    if (lane_spec) return "lane-speculation";
+    if (!resident_greedy) return "resident-continuation-unavailable";
+    return nullptr;
+}
+
 enum class LagBlock : unsigned { none, lag_bound, stop_window, max_tokens, membership, error, uncovered, band_edge };
 inline constexpr unsigned kLagBlockCount = static_cast<unsigned>(LagBlock::band_edge) + 1U;
 

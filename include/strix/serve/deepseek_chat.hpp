@@ -4,8 +4,8 @@
 
 #include <string>
 
-// DeepSeek V4.1 chat encoding (the model ships no Jinja template; this is its reference encoder, encoding.py of the
-// model release, for text conversations): <｜begin▁of▁sentence｜>, <｜System｜>/<｜User｜>/<｜Assistant｜> turns, chat
+// DeepSeek V4.1 chat encoding (canonical behavior from the model release's encoding.py; the shipped Jinja template is
+// reference-only): <｜begin▁of▁sentence｜>, <｜System｜>/<｜User｜>/<｜Assistant｜> turns, chat
 // mode ("</think>" after the assistant header) or thinking mode ("<think>", numeric reasoning effort, earlier
 // reasoning dropped unless preserve_thinking or tools), tools in the system prompt, tool calls as DSML blocks and tool
 // results merged into user turns as <tool_result> blocks.

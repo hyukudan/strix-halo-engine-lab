@@ -72,10 +72,21 @@ struct ImageConfig {
         return p;
     }
     static ForwardPlanConfig plan_policy() { return {1.0F, 1.0F, kVisualCondT, kAudioCondT}; }
-    static std::uint64_t conservative_bytes(std::uint32_t packed_rows) {
+    static std::uint64_t conservative_bytes(std::uint32_t packed_rows, std::uint64_t vae_alongside = 0) {
         // Resident BF16 projections, refiner, finite adaLN, host mirrors, reserve,
         // full driver workspace, split-attention partials and final projections.
-        return (52ULL << 30) + std::uint64_t(packed_rows) * 320000ULL;
+        const std::uint64_t dit = (52ULL << 30) + std::uint64_t(packed_rows) * 320000ULL;
+        if (vae_alongside > std::numeric_limits<std::uint64_t>::max() - dit)
+            throw std::overflow_error("image: VAE memory calculation overflow");
+        return dit + vae_alongside;
+    }
+    static bool admit_overlap(std::uint32_t rows, std::uint64_t free_bytes, std::uint64_t latents,
+                              std::uint64_t vae_load, bool requested) {
+        if (rows > (1U << 20) || free_bytes < latents ||
+            free_bytes - latents < std::max(conservative_bytes(rows), vae_load))
+            throw std::runtime_error("image: packed sequence or VAE exceeds conservative memory admission");
+        // Serialized preparation starts after releasing DiT residency.
+        return requested && vae_load && conservative_bytes(rows, vae_load) <= free_bytes - latents;
     }
     static PackedLayout layout(std::uint32_t text, std::uint32_t width, std::uint32_t height,
                                const std::vector<RefBlock>& refs = {}) {

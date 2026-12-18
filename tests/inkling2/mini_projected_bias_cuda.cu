@@ -238,6 +238,124 @@ void transition() {
                 "output, cache and flag; limit lowered after the preparation: the admitted projected value still runs, same "
                 "bytes)\n", ok ? "PASS" : "FAIL");
 }
+
+struct PagedResult {
+    std::vector<std::uint8_t> storage;
+    std::vector<float> output;
+    unsigned flag = 0;
+};
+
+PagedResult run_paged_route(const Fixture& f, strix::kv::Form form, Route route, mini::MiniCudaAttentionRoute* ran = nullptr,
+                            void (*between)() = nullptr) {
+    namespace grouped = strix::attn::kv_grouped_rows;
+    const auto& c = f.c;
+    const unsigned block_rows = grouped::page_rows_for(form);
+    const unsigned pages_count = (c.slots + block_rows - 1U) / block_rows;
+    const std::size_t row_bytes = grouped::dispatch(form, [&]<strix::kv::Form F>() {
+        return grouped::Row<F>{kKv, kDim}.bytes();
+    }, std::size_t{0});
+    const std::size_t plane_bytes = std::size_t{block_rows} * row_bytes;
+    const std::size_t block_bytes = 2U * plane_bytes;
+    // Scramble physical page order so the test exercises real page-table indirection, not affine linear offsets.
+    std::vector<std::uint8_t> host_storage(std::size_t{pages_count} * block_bytes, 0U);
+    if (form == strix::kv::Form::bf16) {
+        const auto* src = reinterpret_cast<const std::uint8_t*>(f.cache.data());
+        for (unsigned slot = 0; slot < c.slots; ++slot) {
+            const unsigned logical_page = slot / block_rows;
+            const unsigned phys_page = pages_count - 1U - logical_page;
+            const unsigned row_in_page = slot % block_rows;
+            const std::size_t src_off = std::size_t{slot} * row_bytes;
+            const std::size_t dst_base = std::size_t{phys_page} * block_bytes + std::size_t{row_in_page} * row_bytes;
+            std::memcpy(host_storage.data() + dst_base, src + src_off, row_bytes);
+            std::memcpy(host_storage.data() + dst_base + plane_bytes, src + src_off, row_bytes);
+        }
+    }
+    Device<std::uint8_t> dstorage(host_storage);
+    std::vector<std::uintptr_t> table(pages_count);
+    for (unsigned p = 0; p < pages_count; ++p) {
+        const unsigned phys = pages_count - 1U - p;
+        table[p] = reinterpret_cast<std::uintptr_t>(dstorage.data() + std::size_t{phys} * block_bytes);
+    }
+    Device<std::uintptr_t> dtable(table);
+    Device<float> dq(f.q), dk(f.k), dv(f.v), ds(f.sinks), df(f.features);
+    Device<std::uint16_t> dw(f.weights);
+    Device<float> image(std::size_t{c.rows} * kHeads * kExtent), out(f.q.size());
+    Device<unsigned> flag(1);
+    check(cudaMemset(flag.data(), 0, sizeof(unsigned)), "paged flag");
+    mini::MiniCudaAttentionRows rows{dq.data(), dk.data(), dv.data(), nullptr, ds.data(), out.data(), c.first, c.rows};
+    mini::MiniVisitKvCache cache{};
+    cache.slots = c.slots;
+    cache.wrapped = c.wrapped;
+    cache.form = form;
+    cache.pages = grouped::Pages{dtable.data(), 0U, plane_bytes, {}, block_rows};
+    if (route == Route::image) {
+        check(image_route(f, rows, cache, df.data(), dw.data(), image.data(), flag.data()), "paged image route");
+    } else {
+        auto taken = mini::MiniCudaAttentionRoute::image;
+        check(mini::dispatch_mini_cuda_attention(
+                  f.visit, rows, cache, df.data(), dw.data(), flag.data(), cudaStream_t{},
+                  [between] {
+                      if (between) between();
+                      return cudaSuccess;
+                  },
+                  [&] { return image_route(f, rows, cache, df.data(), dw.data(), image.data(), flag.data()); }, taken),
+              "paged dispatched route");
+        if (ran) *ran = taken;
+    }
+    check(cudaDeviceSynchronize(), "paged sync");
+    return {dstorage.download(), out.download(), flag.download()[0]};
+}
+
+void run_paged(const Case& c, strix::kv::Form form, const char* label) {
+    const Fixture f(c);
+    const auto image = run_paged_route(f, form, Route::image);
+    auto ran = mini::MiniCudaAttentionRoute::image;
+    const auto projected = run_paged_route(f, form, Route::projected, &ran);
+    const bool flagged = c.poison != Poison::none;
+    bool ok = image.flag == projected.flag;
+    if (ran != mini::MiniCudaAttentionRoute::projected) {
+        std::fprintf(stderr, "FAIL %s-%s: the admitted paged arm did not dispatch the projected route\n", c.name, label);
+        ok = false;
+    }
+    if (image.flag != (flagged ? 1U : 0U)) {
+        std::fprintf(stderr, "FAIL %s-%s: paged image route flag %u, expected %u\n", c.name, label, image.flag,
+                     flagged ? 1U : 0U);
+        ok = false;
+    }
+    ok = same_bytes(c.name, "paged KV storage", image.storage, projected.storage) && ok;
+    if (c.poison != Poison::nan_feature) ok = same_bytes(c.name, "paged output", image.output, projected.output) && ok;
+    if (form == strix::kv::Form::bf16 && c.poison == Poison::none) {
+        const auto contiguous = run_route(f, Route::projected);
+        ok = same_bytes(c.name, "paged vs contiguous output", contiguous.output, projected.output) && ok;
+    }
+    if (!ok) ++failures;
+    std::printf("%s %s-%s rows %u first %u %s slots %u%s flag %u\n", ok ? "PASS" : "FAIL", c.name, label, c.rows,
+                c.first, c.full_attention ? "full" : "sliding", c.slots, c.wrapped ? " wrapped" : "", projected.flag);
+}
+
+void paged_transition() {
+    const Case c{"paged-transition", true, 130, 300, 4096, false, Poison::none};
+    const Fixture f(c);
+    auto real = mini::MiniCudaAttentionRoute::image;
+    const auto projected = run_paged_route(f, strix::kv::Form::bf16, Route::projected, &real);
+    cc::set_projected_optin_limit_for_test(48 * 1024);
+    auto limited = mini::MiniCudaAttentionRoute::projected;
+    const auto declined = run_paged_route(f, strix::kv::Form::bf16, Route::projected, &limited);
+    cc::set_projected_optin_limit_for_test(0);
+    auto late = mini::MiniCudaAttentionRoute::image;
+    const auto lowered = run_paged_route(f, strix::kv::Form::bf16, Route::projected, &late, &lower_limit);
+    cc::set_projected_optin_limit_for_test(0);
+    bool ok = real == mini::MiniCudaAttentionRoute::projected && limited == mini::MiniCudaAttentionRoute::image &&
+              late == mini::MiniCudaAttentionRoute::projected && declined.flag == projected.flag &&
+              lowered.flag == projected.flag;
+    ok = same_bytes(c.name, "paged KV (declined)", declined.storage, projected.storage) && ok;
+    ok = same_bytes(c.name, "paged output (declined)", declined.output, projected.output) && ok;
+    ok = same_bytes(c.name, "paged KV (lowered after preparation)", lowered.storage, projected.storage) && ok;
+    ok = same_bytes(c.name, "paged output (lowered after preparation)", lowered.output, projected.output) && ok;
+    if (!ok) ++failures;
+    std::printf("%s paged-transition (real limit: projected; 48 KiB opt-in: declined to image; late lower: projected, "
+                "same bytes)\n", ok ? "PASS" : "FAIL");
+}
 }  // namespace
 
 int main() {
@@ -253,6 +371,10 @@ int main() {
     };
     for (const auto& c : cases) run(c);
     transition();
+    for (const auto& c : cases) run_paged(c, strix::kv::Form::bf16, "paged-bf16");
+    run_paged({"partial-tile-130-fp8", true, 130, 0, 4096, false, Poison::none},
+              strix::kv::Form::e4m3_e8m0_g32, "paged-fp8");
+    paged_transition();
     std::printf("%s mini projected bias (%d failures)\n", failures == 0 ? "PASS" : "FAIL", failures);
     return failures == 0 ? 0 : 1;
 }

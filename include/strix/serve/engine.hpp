@@ -1,13 +1,16 @@
 #pragma once
+#include "strix/serve/cache_retention.hpp"
 
 #include "strix/profile/decline.hpp"
 #include "strix/serve/chat_template.hpp"
 
 #include "strix/serve/short_first.hpp"
+#include "strix/token_penalties.hpp"
 
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <limits>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -30,6 +33,7 @@ namespace strix::levers {
 struct LeverSet;
 }
 
+namespace strix { struct SamplingHistory; }
 namespace strix::serve {
 
 class ConstraintProgram;
@@ -40,7 +44,9 @@ struct ThinkingPolicy {
 struct LogitTransform {
     double presence = 0, frequency = 0, repetition = 1;
     std::vector<std::pair<std::uint32_t, double>> bias;
-    bool active() const { return presence != 0 || frequency != 0 || repetition != 1 || !bias.empty(); }
+    // The penalty part: the shared definition every entry point applies (strix/token_penalties.hpp).
+    [[nodiscard]] TokenPenalties penalties() const noexcept { return {presence, frequency, repetition}; }
+    bool active() const { return penalties().active() || !bias.empty(); }
 };
 struct TokenScore {
     std::uint32_t id = 0;
@@ -121,6 +127,7 @@ struct SamplingParameters {
     double min_p = 0.0;
     std::uint64_t seed = 0;
     bool seeded = false;
+    std::shared_ptr<SamplingHistory> history{};
 };
 
 // A coalesced host snapshot: computed prefill and restored cache counts are separate.
@@ -133,7 +140,6 @@ struct GenerationProgress {
 
 // One generation on the engine. on_tokens runs on the engine thread after each completed decode
 // step with the newly verified tokens (stop tokens included); returning false stops generation.
-enum class CacheRetention : std::uint8_t { server_policy, retain, no_store };
 
 // Internal typed family data, never populated from a public session identifier.
 // Admission must validate the concrete type before acquiring model state.
@@ -167,6 +173,30 @@ private:
     std::vector<Delta> deltas_;
 };
 
+// Bind a byte-stream parser to the execution owner and HTTP drain. The drain
+// finishes the same parser after the last token. Neither callback owns its
+// presentation, and parser errors never fall back to raw control bytes.
+template<class Parser, class TokenBytes, class Delta, class Output>
+std::shared_ptr<GenerationOutput> parsed_generation_output(std::shared_ptr<Parser> parser, TokenBytes bytes,
+                                                           Delta delta, Output result) {
+    auto output = std::make_shared<GenerationOutput>();
+    output->tool_frames_parsed = true;
+    const std::weak_ptr<GenerationOutput> weak = output;
+    output->consume_tokens = [weak, parser, bytes, delta](std::span<const std::uint32_t> ids) {
+        const auto sink = weak.lock();
+        if (!sink) return false;
+        for (auto id : ids) sink->publish(delta(parser->push(bytes(id))));
+        return true;
+    };
+    output->finish_tokens = [weak, parser, delta, result] {
+        if (const auto sink = weak.lock()) {
+            sink->publish(delta(parser->finish()));
+            sink->parsed = result(parser->output());
+        }
+    };
+    return output;
+}
+
 // The rest of a prompt that is still being tokenized (GenerationJob::prompt_tail). `prompt` must hold exactly the
 // first prompt.size() ids; take() appends every further id that is final and returns true once the prompt is complete.
 // wait: block until at least one more id is final or the prompt is complete. Ids never change once appended.
@@ -174,6 +204,15 @@ class PromptTail {
 public:
     virtual ~PromptTail() = default;
     virtual bool take(std::vector<std::uint32_t>& prompt, bool wait) = 0;
+};
+
+// A reservation is usable only under the committed ownership epoch. The
+// erasure keeps the queue independent of the transport and handoff binding.
+struct ClusterLease {
+    std::shared_ptr<void> guard;
+    std::uint64_t epoch = 0;
+    bool (*valid)(const void*, std::uint64_t) noexcept = nullptr;
+    explicit operator bool() const noexcept { return guard && (!valid || valid(guard.get(), epoch)); }
 };
 
 struct GenerationJob {
@@ -241,6 +280,11 @@ struct GenerationJob {
     // Installed by the owner queue at admission. All lanes on this loaded engine
     // share its resolved startup values. Prompt-specific decisions are scoped at submission.
     std::shared_ptr<const levers::LeverSet> levers = {};
+    // Keep rank ownership through queued, running and cancelled work, even
+    // when the HTTP client disconnects before the backend releases the lane.
+    ClusterLease cluster_lease{};
+    // Unique per validated parallel job. Only siblings may fork this frontier.
+    std::shared_ptr<const std::size_t> fork_frontier = {};
 };
 
 struct TokenEmission {
@@ -299,7 +343,10 @@ public:
     // The sampling modes this engine executes; others are rejected or downgraded by the API.
     [[nodiscard]] virtual bool supports_sampling() const { return false; }
     [[nodiscard]] virtual bool supports_constraints() const { return false; }
+    [[nodiscard]] virtual bool supports_logit_transforms() const { return false; }
+    [[nodiscard]] virtual bool supports_sampled_transforms() const { return false; }
     [[nodiscard]] virtual bool supports_thinking_budget() const { return false; }
+    [[nodiscard]] virtual bool supports_sampled_thinking_budget() const { return false; }
     // GenerationJob::embeds (prompts with provided rows, e.g. images): the serial owner admits them only when true.
     [[nodiscard]] virtual bool supports_embed_rows() const { return false; }
     [[nodiscard]] virtual std::vector<std::string> constraint_execution_routes() const { return {}; }
@@ -308,6 +355,20 @@ public:
 // A request in flight: the engine thread publishes tokens into it and the HTTP thread drains them.
 class GenerationTicket {
 public:
+    // Streaming drains opt in after binding their callbacks. Negative means
+    // no streaming consumer. Zero means no complete visible delta yet.
+    void track_visibility() noexcept { visible_at_.store(0); }
+    void request_visibility() noexcept { visibility_requested_.store(true); }
+    void visible_delta() noexcept {
+        if (visibility_requested_.load()) visible_at_.store(visible_clock());
+    }
+    [[nodiscard]] double visible_age_ms() const noexcept {
+        const auto stamp = visible_at_.load();
+        if (stamp < 0) return -1.0;
+        if (stamp == 0) return std::numeric_limits<double>::infinity();
+        return static_cast<double>(visible_clock() - stamp) / 1000.0;
+    }
+
     // HTTP side.
     void cancel() noexcept { cancelled_.store(true); notify(); }
     [[nodiscard]] bool cancelled() const noexcept { return cancelled_.load(); }
@@ -337,6 +398,8 @@ public:
     // The job was submitted after the instrumentation armed (GenerationJob::observed; fixed before the job is queued) and
     // its armed period did not expire before it finished (the queue clears it then, before finishing the ticket).
     [[nodiscard]] bool observed() const noexcept { return observed_; }
+    [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> first_token_at() const;
+    [[nodiscard]] std::optional<double> measured_first_token_ms() const;
     std::atomic<std::uint64_t> queue_position_{0};
 private:
     void notify();
@@ -357,8 +420,16 @@ private:
     bool admitted_ = false;
     bool done_ = false;
     bool woken_ = false;
+    static std::int64_t visible_clock() noexcept {
+        return std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    std::atomic<std::int64_t> visible_at_{-1};
+    std::atomic<bool> visibility_requested_{false};
     std::atomic<bool> cancelled_{false};
     bool observed_ = false;
+    std::optional<std::chrono::steady_clock::time_point> first_token_at_;
+    std::optional<double> measured_first_token_ms_;
     std::uint64_t submitted_queue_position_ = 0;
     std::uint64_t period_ = 0;  // observe_period() at submit
     friend class GenerationQueue;
@@ -462,6 +533,9 @@ public:
     }
     // nullptr when the queue is full or shut down.
     std::shared_ptr<GenerationTicket> submit(GenerationJob job);
+    // Atomic queue admission, without waiting for any execution slot.
+    // Empty result means no child was admitted.
+    std::vector<std::shared_ptr<GenerationTicket>> submit_group(std::vector<GenerationJob> jobs);
     // Runs jobs until shutdown(); `observe` (optional) sees every finished job's stats.
     void run(GenerationEngine& engine, const std::function<void(const GenerationStats&)>& observe = {});
     // One FIFO entry, including cancelled work, with run()'s idle-control wake
@@ -523,7 +597,9 @@ public:
     void shutdown();
     [[nodiscard]] QueueSnapshot snapshot() const;
     [[nodiscard]] ObserveSnapshot observed() const;
+    [[nodiscard]] ObserveSnapshot latency() const;
 private:
+    void enqueue_locked(GenerationJob job, const std::shared_ptr<GenerationTicket>& ticket);
     std::optional<TakenJob> take_selected(bool wait, QueueSelection selection, bool cancel_first, bool finite,
         const std::function<bool(const GenerationJob&)>& eligible = {},
         const std::function<bool(std::chrono::steady_clock::time_point)>& reorder = {},
@@ -531,7 +607,9 @@ private:
         const std::function<void()>& overtake_blocked = {},
         bool* blocked = nullptr);
     static bool still_observed(GenerationTicket& ticket) noexcept;
-    static ObserveDelta observe_delta(const GenerationStats& stats, const std::string& error) noexcept;
+    static ObserveDelta observe_delta(const GenerationStats& stats, const std::string& error,
+        std::optional<double> fallback_first_token_ms = std::nullopt) noexcept;
+    static void add_observed(ObserveSnapshot& target, const ObserveDelta& d) noexcept;
     void observe_locked(const ObserveDelta& d) noexcept;
     struct Entry { GenerationJob job; std::shared_ptr<GenerationTicket> ticket; std::chrono::steady_clock::time_point submitted; std::uint32_t overtakes = 0; };
     mutable std::mutex mutex_;
@@ -547,6 +625,7 @@ private:
     std::function<void()> idle_control_;
     QueueSnapshot totals_;
     ObserveSnapshot observed_;
+    ObserveSnapshot latency_;
 };
 
 }  // namespace strix::serve

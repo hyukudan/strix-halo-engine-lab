@@ -36,10 +36,15 @@ struct TensorSchemaSummary {
 
 // Header-only validation. Summary and bound lookup are published on success.
 [[nodiscard]] const std::string* tensor_metadata(const TensorIndex&, std::string_view key);
+// Check the original file order, including ranks that cannot be a WeightView.
+[[nodiscard]] Status validate_tensor_wire(const RawTensor&, std::string_view dtype,
+                                          std::span<const std::uint64_t> extents);
 Status validate_tensor_schema(const TensorIndex&, const TensorSchema&, TensorSchemaSummary&);
 
 class TensorLookup {
 public:
+    // Select a tower from a validated multi-shard checkpoint, retaining only its source slices.
+    Status open_safetensors_index(const std::string& path, const TensorSchema&, std::span<const std::string_view> prefixes);
     Status open_safetensors(const std::string& path, const TensorSchema&);
     Status open_safetensors(std::shared_ptr<const Source>, const TensorSchema&);
     Status bind(TensorIndex index, const TensorSchema&);

@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 
@@ -59,10 +60,32 @@ inline unsigned moe_width_from_env(const char* value, const char* name) {
     return static_cast<unsigned>(w);
 }
 // Sub-group width for a unit of `chunks` chunks.
-inline unsigned moe_width(unsigned requested, unsigned chunks) {
+inline constexpr unsigned moe_width(unsigned requested, unsigned chunks) {
     if (chunks == 0) return 1;
     const unsigned w = requested == kMoeAuto ? (chunks >= kMoeAutoChunks ? chunks / 2 : 1U) : std::min(requested, chunks);
     return std::max(1U, w);
+}
+
+// One long prompt can use several chunks of a single slot. The separate
+// multi-slot workspace is reachable only with at least two distinct slots.
+// Keep its original aggregate row limit even when slots < group width.
+struct MoeWorkspaces {
+    unsigned prompt_width = 1U;
+    std::uint32_t slot_rows = 0U;
+    [[nodiscard]] constexpr bool separate_routes() const { return prompt_width > 1U || slot_rows != 0U; }
+};
+
+[[nodiscard]] inline constexpr MoeWorkspaces moe_workspaces(bool optimized, unsigned slots, unsigned width,
+                                                            unsigned requested, std::uint32_t member_rows,
+                                                            std::uint32_t chunk_rows) {
+    if (!optimized) return {};
+    MoeWorkspaces plan{moe_width(requested, width), 0U};
+    if (slots >= 2U && width >= kMin) {
+        const auto rows = std::uint64_t{width} * std::min(member_rows, chunk_rows);
+        if (rows > UINT32_MAX) throw std::overflow_error("multi-slot MoE workspace row count");
+        plan.slot_rows = static_cast<std::uint32_t>(rows);
+    }
+    return plan;
 }
 
 }  // namespace strix::pair::prefill_group

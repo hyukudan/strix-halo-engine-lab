@@ -44,9 +44,11 @@ struct ForwardOptions {
     std::uint32_t first = 0, last = 0;         // trunk layers of this rank; last 0 = depth
     std::uint32_t context = 4096;              // positions this forward may hold
     std::uint32_t prompt_rows = 0;             // batched prompt window (rows per launch, multiple of 8, >= 16); 0 = none
+    std::uint64_t prompt_window_band = 0;      // max prompt length admitted to prompt_rows windows (0 = unbounded)
     bool prefill_expert_a8 = false;           // Explicit FAST/TURBO routed gate/up on the shared IU8 tile
     bool prefill_moe_w4a4 = false;            // FAST/TURBO + STRIX_MOE_EXPERT_GEMM=w4a4: routed prefill experts on the shared integer W4A4 rot body (streamed image)
     bool prompt_q8_f16 = false;              // Explicit FAST/TURBO Q8_0 projections with FP16 operands
+    bool pf_router_wmma = false;             // Explicit FAST/TURBO router-f16-wmma-v1: prompt-window router logits on FP16 WMMA
     bool head_q8 = false;                      // FAST weights.head.q8_0@1: Q8_0 copy of the BF16 head for the decode head
     // STRIX_ROT_LUT_PACK binding of this run (hy4/hy4_rot_lut.hpp bind_rot_lut_pack; null or off: nothing is read and the
     // forward is the incumbent one). The head stage class is the form this forward binds: the decode head of a rank that
@@ -181,6 +183,9 @@ public:
     bool sample_verify_rows(std::uint32_t row, TokenSampler& sampler, std::uint64_t first,
                             std::span<std::uint32_t> ids);
     void commit_rows(std::uint32_t k);
+    // Drops an uncommitted verify pass (commit_rows(0)); no-op when none is pending. A failed decision or a released lane
+    // calls it so the next pass or prompt does not meet the previous window.
+    void discard_rows();
     void set_rows_expert_union(bool on) noexcept;  // routed experts of a window read once (bitwise); A/B aid of the bench
     // Device [R][hidden] rows of output_norm(hidden) (the head's input) of the last forward_rows pass; valid until the next
     // pass or the next nextn_rows call (its rows form uses the verify workspace). The MTP teacher input of the committed rows.
@@ -193,8 +198,8 @@ public:
     // forward_slot_prompt (prompt_rows > 0). Slot 0 is the forward's own
     // sequence; slots 1 .. n-1 get their own cross-position caches (latent rows, indexer token / group keys, the next-token
     // block's), position and token history. The lone-sequence API (step, prefill, forward_rows, nextn_rows, ...) acts on the
-    // BOUND slot: slot 0 until bind_slot / a slot call binds another (binding swaps host pointers only). Refused under TP,
-    // with the DFly2 drafter (its rows alias slot 0's caches) and with STRIX_HY4_PF_MHA (its halo is one sequence's).
+    // BOUND slot: slot 0 until bind_slot / a slot call binds another (binding swaps host pointers only). DFly2 shares
+    // the bound slot's KV and keeps a predecessor per slot. Refused under TP and with STRIX_HY4_PF_MHA.
     // forward_slots: groups (slot, rows) in order, tokens host [sum rows]; group g row i at position slot_committed + i.
     //   A lone eager group is a prompt piece (<= prefill_cap rows): prefill() on the slot (prompt_rows windows;
     //   rows passes without them). Else one rows pass of <= verify_rows rows: a lone group is forward_rows on its slot;
@@ -294,7 +299,7 @@ public:
         std::uint32_t* top_out = nullptr;
     };
     static constexpr std::uint32_t kMtpPassRows = 16U;  // shared compact draft head result slots
-    static constexpr std::uint32_t kMtpRoundFeed = 32U * 8U;
+    static constexpr std::uint32_t kMtpRoundFeed = 64U * 8U;
     [[nodiscard]] bool supports_mtp_round() const;
     void mtp_slot_rows(std::span<const MtpSlotRow> rows, bool post);
     std::uint32_t* mtp_round_feed();

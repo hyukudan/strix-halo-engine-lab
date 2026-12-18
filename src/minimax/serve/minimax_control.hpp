@@ -189,7 +189,14 @@ bool session_hello(Engine& eng, bool requested, bool prefix = false, bool* prefi
                    (prefix && conversation ? kHelloConversationVote : 0U) | (sampling_agreed ? kHelloSamplingVote : 0U) |
                    (cohort ? kHelloCohortVote : 0U);
     hello.dpos[0] = prefix ? prefix_rows : 0U;  // OFF keeps the legacy frame; ON agrees group alignment too
+    // The aligned state image and sampled tap decision both change the
+    // collective sequence. Reject older peers before the first such call.
+    if (cohort || sampling_agreed) hello.dpos[1] = 2U;
     const auto peer = exchange(eng, hello);
+    if ((hello.pflags & peer.pflags & (kHelloCohortVote | kHelloSamplingVote)) && hello.dpos[1] != peer.dpos[1]) {
+        eng.abort("control channel: cohort state or sampled commit version mismatch");
+        throw strix::pair::ProtocolError("control channel: cohort state or sampled commit version mismatch");
+    }
     if (prefix_agreed != nullptr) *prefix_agreed = (hello.pflags & peer.pflags & kHelloPrefixVote) != 0 &&
         hello.dpos[0] != 0 && hello.dpos[0] == peer.dpos[0];
     if (conversation_agreed != nullptr)

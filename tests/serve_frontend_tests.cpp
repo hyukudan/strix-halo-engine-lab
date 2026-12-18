@@ -4,6 +4,7 @@
 #include "strix/serve/bpe_tokenizer.hpp"
 #include "strix/serve/chat_template.hpp"
 #include "strix/serve/json.hpp"
+#include "strix/serve/tool_call_stream.hpp"
 
 #include <fstream>
 #include <iostream>
@@ -104,6 +105,72 @@ void output_tests() {
     check(!partial.reasoning_complete && partial.reasoning == "still thinking" && partial.content.empty(), "unterminated reasoning");
 }
 
+void tool_stream_tests() {
+    const auto tools = parse_json(R"([{"function":{"name":"f","parameters":{"properties":{"n":{"type":"number"}}}}}])");
+    const std::string header = "<tool_call><function= f >";
+    const std::string first = header + "<parameter=n>1</parameter><parameter=s>\ncaf\xc3\xa9\n\"x\\\n</parameter>"
+        "<parameter=n>2</parameter></function></tool_call>";
+    const std::string second = "<tool_call><function=g></function></tool_call>";
+    const std::string broken = "<tool_call><function=missing</tool_call><tool_call>no function</tool_call>";
+    const std::string partial = "<tool_call><function=h><parameter=z>\nopen";
+    const auto text = first + broken + second + partial;
+    const auto expected = parse_assistant_output(text, false, tools);
+    check(expected.tool_calls.size() == 3 && expected.unfinished_call, "mixed tool frame fixture");
+    // Test every transport split, then a byte at a time (including a split UTF-8 character).
+    for (std::size_t split = 0; split <= text.size(); ++split) {
+        ToolCallStream stream;
+        std::string buffer;
+        std::vector<std::string> names, args;
+        const auto append = [&](std::span<const ToolCallStream::Part> parts) {
+            for (const auto& part : parts) {
+                if (part.name) {
+                    check(part.index == names.size(), "one tool header per index");
+                    names.push_back(*part.name);
+                    args.emplace_back();
+                }
+                check(part.index < args.size(), "arguments follow their own name");
+                args.at(part.index) += part.arguments;
+            }
+        };
+        const auto feed = [&](std::size_t n) {
+            buffer = text.substr(0, n);
+            append(stream.push(buffer, tools));
+            check(stream.push(buffer, tools).empty(), "an empty delta emits nothing");
+        };
+        if (split) feed(split);
+        else for (std::size_t n = 0; n < text.size(); ++n) feed(n);
+        feed(text.size());
+        check(stream.completed() == 2 && names.size() == 3 && args.back().empty(), "closed calls before finish");
+        const auto tail = stream.finish(expected.tool_calls);
+        check(tail.has_value(), "stream reconciles with the final parse");
+        if (tail) append(*tail);
+        for (std::size_t i = 0; i < expected.tool_calls.size(); ++i) {
+            const auto& call = expected.tool_calls.as_array()[i];
+            check(names.at(i) == call.find("name")->as_string() && args.at(i) == call.find("arguments")->dump(),
+                  "tool fragments reproduce the typed, escaped arguments");
+        }
+        check(!stream.finish(expected.tool_calls), "no duplicate final arguments");
+    }
+    ToolCallStream early;
+    check(early.push(header.substr(0, header.size() - 1U), tools).empty(), "no partial function name");
+    const auto name = early.push(header, tools);
+    check(name.size() == 1 && name[0].name == "f" && name[0].arguments.empty(), "early stable function name");
+    check(early.push(header + "<parameter=n>1</parameter>", tools).empty(), "parameter still replaceable");
+    const auto done = early.push(first, tools);
+    check(done.size() == 1 && !done[0].name && parse_json(done[0].arguments).find("n")->as_int() == 2,
+          "only canonical argument values are sent");
+    check(!early.finish(parse_assistant_output(header + "</tool_call>", false, tools).tool_calls),
+          "refuse a different final argument object");
+    ToolCallStream truncated;
+    (void)truncated.push(header, tools);
+    check(!truncated.finish(Json::array()), "refuse a missing pending call");
+    ToolCallStream renamed;
+    (void)renamed.push(header, tools);
+    check(!renamed.finish(parse_assistant_output(second, false, tools).tool_calls), "refuse a renamed call");
+    ToolCallStream malformed;
+    check(!malformed.finish(parse_json("[{}]")), "malformed final output fails closed");
+}
+
 void tokenizer_tests(const char* model) {
     const auto pieces = BpeTokenizer::pre_tokenize("Hello world's 123  \n\n x\tdon'T 😀!!\n");
     const std::vector<std::string> expected{"Hello", " world", "'s", " ", "1", "2", "3", "  \n\n", " x", "\tdon", "'T", " 😀!!\n"};
@@ -147,6 +214,7 @@ int main(int argc, char** argv) try {
     json_tests();
     template_tests(argv[1]);
     output_tests();
+    tool_stream_tests();
     tokenizer_tests(argc > 2 ? argv[2] : nullptr);
     std::cout << "serve front-end tests: failures=" << failures << '\n';
     return failures ? 1 : 0;

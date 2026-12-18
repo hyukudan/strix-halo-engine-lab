@@ -1,3 +1,4 @@
+#include "strix/option_value.hpp"
 #include "strix/serve/resident_arithmetic.hpp"
 #include "inkling2_mini_serve.hpp"
 #include "inkling2_mini_drafters.hpp"
@@ -26,7 +27,6 @@
 #include "strix/spec/verify/resident_block_policy.hpp"
 
 #include <algorithm>
-#include <charconv>
 #include <cmath>
 #include <filesystem>
 #include <iostream>
@@ -39,26 +39,24 @@
 namespace strix::inkling2 {
 namespace {
 
-std::uint64_t number(std::string_view name, std::string_view input, std::uint64_t max) {
-    std::uint64_t parsed = 0;
-    const auto [end, error] = std::from_chars(input.data(), input.data() + input.size(), parsed);
-    if (error != std::errc{} || end != input.data() + input.size() || parsed == 0 || parsed > max)
-        throw std::invalid_argument("invalid " + std::string(name));
-    return parsed;
-}
-
 double nonnegative(std::string_view name, std::string_view input) {
-    double value = 0.0;
-    const auto [end, error] = std::from_chars(input.data(), input.data() + input.size(), value);
-    if (error != std::errc{} || end != input.data() + input.size() || !std::isfinite(value) || value < 0.0)
+    const auto value = core::parse_number<double>(input);
+    if (!value || !std::isfinite(*value) || *value < 0.0)
         throw std::invalid_argument("Inkling " + std::string(name) + " requires a finite nonnegative number");
-    return value;
+    return *value;
 }
 
 struct ResolvedService {
     MiniServeOptions options;
     std::string_view backend;
 };
+
+// The static spelling of a backend word, so ResolvedService::backend never views a request string.
+std::string_view mini_serve_backend_word(std::string_view value) {
+    if (value == "hip") return "hip";
+    if (value == "cuda") return "cuda";
+    throw std::invalid_argument("Inkling --backend requires hip or cuda");
+}
 
 ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServeBackends& backends) {
     if (selection.model.name == model_data::inkling2_small::name)
@@ -74,10 +72,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     std::string scl_text;                      // --scl off|on|on:key=value,...
     for (std::size_t i = 0; i < args.size(); ++i) {
         const std::string_view name = args[i];
-        const auto next = [&]() -> const std::string& {
-            if (++i == args.size()) throw std::invalid_argument("missing value for " + std::string(name));
-            return args[i];
-        };
+        const auto next = cli::value_after(args, i, cli::MissingValue::missing);
         if (session::kv_precision::take(name, next, kv_request)) continue;
         if (parse_mini_weight_option(out.weight_options, name, next, true)) continue;
         if (session::speculation_opt_out_argument(name)) {
@@ -105,34 +100,36 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         if (name == "--checkpoint") out.checkpoint = value;
         else if (name == "--tokenizer") out.tokenizer = value;
         else if (name == "--backend") {
-            if (value == "hip") resolved.backend = "hip";
-            else if (value == "cuda") resolved.backend = "cuda";
-            else throw std::invalid_argument("Inkling --backend requires hip or cuda");
+            const auto chosen = mini_serve_backend_word(value);
+            if (!resolved.backend.empty() && resolved.backend != chosen)
+                throw std::invalid_argument("Inkling --backend " + std::string(resolved.backend) +
+                                            " contradicts --backend " + std::string(chosen));
+            resolved.backend = chosen;
         } else if (name == "--devices") out.devices_path = value;
         else if (name == "--device-id") out.device_id = value;
         else if (name == "--device-profile") out.device_profile = value;
-        else if (name == "--context") out.context = static_cast<unsigned>(number(name, value, kMaxContext));
+        else if (name == "--context") out.context = cli::positive_option<unsigned>(name, value, kMaxContext);
         else if (name == "--prefill-rows" || name == "--prefill-chunk")
-            explicit_rows = static_cast<unsigned>(number(name, value, 65535U));
+            explicit_rows = cli::positive_option<unsigned>(name, value, 65535U);
         else if (name == "--prefill-rows-decoding")
-            out.prefill_rows_decoding = static_cast<unsigned>(number(name, value, 65535U));
+            out.prefill_rows_decoding = cli::positive_option<unsigned>(name, value, 65535U);
         else if (name == "--prefill-gap-ms") out.prefill_gap_ms = nonnegative(name, value);
         else if (name == "--prompt-share") out.prompt_share = nonnegative(name, value);
         else if (name == "--slots" || name == "--parallel")
-            out.slots = static_cast<unsigned>(number(name, value, 65535U));
+            out.slots = cli::positive_option<unsigned>(name, value, 65535U);
         else if (name == "--conversation-cache-bytes")
-            out.conversation_cache_bytes = value == "0" ? 0U : number(name, value, UINT64_MAX);
-        else if (name == "--queue-depth") out.queue_depth = static_cast<unsigned>(number(name, value, 65535U));
+            out.conversation_cache_bytes = value == "0" ? 0U : cli::positive_option<std::uint64_t>(name, value);
+        else if (name == "--queue-depth") out.queue_depth = cli::positive_option<unsigned>(name, value, 65535U);
         else if (name == "--admission") {
             if (value == "fifo") out.admission = serve::QueueSelection::fifo;
             else if (value == "shortest") out.admission = serve::QueueSelection::short_first;
             else if (value == "longest") out.admission = serve::QueueSelection::long_first;
             else throw std::invalid_argument("Inkling --admission requires fifo, shortest or longest");
         } else if (name == "--admission-max-wait-ms") {
-            out.admission_max_wait_ms = static_cast<double>(number(name, value, UINT32_MAX));
-        } else if (name == "--kv-bytes") out.kv_bytes = number(name, value, UINT64_MAX);
+            out.admission_max_wait_ms = static_cast<double>(cli::positive_option(name, value));
+        } else if (name == "--kv-bytes") out.kv_bytes = cli::positive_option<std::uint64_t>(name, value);
         else if (name == "--kv-host-tail")
-            out.kv_host_tail_rows = value == "0" ? 0U : static_cast<unsigned>(number(name, value, kMaxContext));
+            out.kv_host_tail_rows = value == "0" ? 0U : cli::positive_option<unsigned>(name, value, kMaxContext);
         else if (name == "--dflash") {
             out.dflash_off = spec::drafter_option_off(name, value);
             out.dflash = out.dflash_off ? std::string{} : value;
@@ -147,18 +144,38 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         } else if (name == "--scl") scl_text = value;
         else throw std::invalid_argument("unknown Inkling argument " + std::string(name));
     }
+    // The shell's --backend (strix-serve consumes it before `--`) arrives typed in the selection. It selects exactly
+    // as the family option does and must agree with one given after `--`.
+    if (!selection.backend.empty()) {
+        const auto shell = mini_serve_backend_word(selection.backend);
+        if (!resolved.backend.empty() && resolved.backend != shell)
+            throw std::invalid_argument("Inkling --backend " + std::string(resolved.backend) +
+                                        " contradicts the server's --backend " + std::string(shell));
+        resolved.backend = shell;
+    }
     if (resolved.backend.empty()) resolved.backend = backends.hip ? "hip" : "cuda";
+    // A requested backend this build does not contain is refused here, before any preset, checkpoint or weight work:
+    // it never falls back to the other one.
+    if (!(resolved.backend == "hip" ? backends.hip : backends.cuda))
+        throw std::invalid_argument("Inkling backend " + std::string(resolved.backend) + " is not built");
     out.weight_options.tier.backend = resolved.backend;
     // STRIX_SERVE_PRESET: the one dispatcher (same calls as the command line). Option stage, before anything reads
-    // the switches: turbo-wide binds here (and its tier when none was requested); an unknown value is refused here.
-    out.weight_options.preset_gate = bind_mini_serve_preset_options(resolved.backend, out.weight_options.tier.profile,
-        out.dflash_off,
-        no_mtp || explicit_speculation == std::optional<bool>(false) || session::speculation_environment_requested_off(),
-        &std::cerr,
-        out.weight_options.tier.env, mini_serve_preset::export_preset_switch, &kv_request,
-        mini_explicit_weight_arm(out.weight_options)).preset_gate;
-    if (!out.weight_options.tier.profile)
+    // the switches: fast-wide / turbo-wide bind here (and their tier when none was requested); unknown names refuse here.
+    const bool preset_spec_off =
+        no_mtp || explicit_speculation == std::optional<bool>(false) || session::speculation_environment_requested_off();
+    const auto preset_options = bind_mini_serve_preset_options(resolved.backend, out.weight_options.tier.profile,
+        out.dflash_off, preset_spec_off, &std::cerr, out.weight_options.tier.env,
+        mini_serve_preset::export_preset_switch, &kv_request, mini_explicit_weight_arm(out.weight_options));
+    out.weight_options.preset_gate = preset_options.preset_gate;
+    if (!out.weight_options.tier.profile) {
         out.weight_options.tier.profile = profile::parse(model_data::inkling2_mini::presets::default_);
+        if (preset_options.kind == MiniServePreset::none &&
+            profile::serve_preset::requested(out.weight_options.tier.env).empty())
+            out.weight_options.preset_gate |= bind_mini_serve_preset_options(resolved.backend,
+                out.weight_options.tier.profile, out.dflash_off, preset_spec_off, &std::cerr,
+                out.weight_options.tier.env, mini_serve_preset::export_preset_switch, &kv_request,
+                mini_explicit_weight_arm(out.weight_options)).preset_gate;
+    }
     // The configured lanes (--slots, else the lane rows): a startup fact, the ceiling the cohort may reach.
     const unsigned configured_lanes =
         out.slots != 0U ? out.slots : std::min(explicit_rows.value_or(kMiniServeLaneRows), out.context);
@@ -293,8 +310,6 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     if (out.tokenizer.empty())
         out.tokenizer = (std::filesystem::path(out.checkpoint).parent_path() / "tokenizer.json").string();
     if (out.context < 3U) throw std::invalid_argument("Inkling context must hold a prompt and a reply");
-    if (!(resolved.backend == "hip" ? backends.hip : backends.cuda))
-        throw std::invalid_argument("Inkling backend " + std::string(resolved.backend) + " is not built");
     if (out.weight_options.qualify_decode_only && resolved.backend != "hip")
         throw std::invalid_argument("STRIX_INK_LOWBIT_HEAD: the SP4 decode arms are qualified on HIP only");
     // One speculation rule for the command line and the server (mini_speculation_policy: an explicit --speculation
@@ -534,7 +549,7 @@ private:
                 model_content_identity_hex(pack_content_identity(opt.checkpoint)), mini_profile_name(opt.tier),
                 "cfg=" + model_content_identity_hex(sha256_bytes_fast(std::as_bytes(std::span(text)))));
         }
-        config.infer_filter_temperature = true;
+        serve::apply_filter_temperature(config, serve::FilterTemperature::infer);
         config.capabilities_extra = [cohort = std::move(config.capabilities_extra), tier = opt.tier,
                                      requested = opt.served_route_requested, admitted = device_.served_route,
                                      co_forward = device_.backend->forward_prompt_rows().co_forward_rows,
@@ -578,8 +593,8 @@ private:
         config.default_thinking = false;
         config.default_max_tokens = 256;
         config.stop_tokens = {kMiniEosToken};
-        config.responses = false;
-        config.ollama_api = false;
+        config.responses = true;
+        config.ollama_api = true;
         const std::string image_refusal = !opt.vision ? "Inkling image input is disabled (--no-vision)"
             : !device_.backend->supports_embed_rows() ? "Inkling backend does not support image embedding rows"
             : !device_.media ? "Inkling image input requires loaded vision weights and projector" : "";
@@ -610,19 +625,18 @@ private:
                 if ((role && role->is_string() && role->as_string() == "tool") || (calls && calls->size()))
                     throw serve::ChatTemplateError("Inkling serving supports text messages");
             }
-            // The command line's resolver (request field, else the model's chat default); served: "none" only.
+            // The command line's resolver (request field, else the model's chat default); served: level 0 only
+            // ("none", 0, 0.0: the template's own alias table and numeric rule; an invalid effort throws its error).
             const auto effort = serve::inkling2_reasoning_effort(body.find("reasoning_effort"));
-            if (!effort.is_string() || effort.as_string() != "none")
+            if (!serve::inkling2_effort_is_none(effort))
                 throw serve::ChatTemplateError("Inkling serving supports reasoning_effort none");
             serve::ApiChatPrompt prompt;
             prompt.tokens = tokenizer->encode(render(*messages, {}, effort), true);
             return prompt;
         };
-        config.output_parser = [](const std::string& text, bool, const serve::Json&) {
-            serve::AssistantOutput out;
-            out.content = text;
-            return out;
-        };
+        // The model frames its own reply (thinking frame, text frame, stop): split it on token ids for streaming and
+        // non-streaming chat; /v1/completions keeps raw token decoding.
+        serve::bind_inkling2_chat(config, tokenizer_, {kMiniEosToken});
         return config;
     }
 

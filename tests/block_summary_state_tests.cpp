@@ -65,6 +65,36 @@ int main() {
     bool threw = false;
     try { st::require_window_inside(st::RowWindow{8, 4}, 10, "test"); } catch (const std::out_of_range&) { threw = true; }
     check(threw, "a window beyond the capacity is refused");
+    // Resident ring: the live window of every call maps to distinct ring rows (no alias), blocks never wrap, and the
+    // ring is the smallest whole-block size that does so.
+    for (std::uint32_t block : {1U, 4U, 64U}) {
+        for (std::uint64_t append : {1ULL, 3ULL, 4ULL, 8ULL, 4096ULL, 8192ULL}) {
+            const std::uint64_t ring = st::ring_rows(block, append);
+            check(ring % block == 0 && ring >= append + block - 1 && ring < append + 2ULL * block, "ring = whole blocks >= tail + append");
+            bool distinct = true, contiguous = true;
+            for (std::uint64_t p : {0ULL, 1ULL, 3ULL, 4ULL, 5ULL, 63ULL, 4097ULL, 131071ULL, 131072ULL}) {
+                const auto w = st::ring_live_window(p, block, append);
+                check(w.first == p - p % block && w.end() == p + append, "live window = open tail + appended rows");
+                check(w.rows <= ring, "live window fits the ring");
+                // rows of the window are distinct modulo the ring: the window is shorter than the ring
+                distinct &= w.rows == 0 || st::ring_row(w.first, ring) + w.rows <= ring ||
+                            st::ring_row(w.end() - 1, ring) < st::ring_row(w.first, ring);
+                for (std::uint64_t b = w.first; b < w.end(); b += block)  // each block's rows are consecutive ring rows
+                    contiguous &= st::ring_row(b, ring) + block <= ring && st::ring_row(b, ring) % block == 0;
+            }
+            check(distinct && contiguous, "ring rows of a live window are distinct, blocks contiguous");
+        }
+    }
+    // The ring for the largest tail plus one more row would not fit: ring_rows is minimal.
+    check(st::ring_rows(4, 4) == 8 && st::ring_rows(4, 1) == 4 && st::ring_rows(4, 5) == 8 && st::ring_rows(4, 6) == 12,
+          "ring sizes for block 4");
+    // GLM raw index keys + gates (2 x 128 BF16 per row = 512 B), 128K slot, decode append 8 rows: per layer per slot.
+    constexpr st::BlockSummaryGeometry glm_raw{4, 512, 512, st::SummaryDtype::fp32};
+    check(st::ring_rows(4, 8) == 12 && st::ring_saving(glm_raw, 131072, 8) == (131072ULL - 12) * 512,
+          "GLM decode ring 12 rows; saving (131,072 - 12) x 512 B per layer per slot");
+    check(st::ring_rows(4, 8192) == 8196 && st::ring_saving(glm_raw, 131072, 8192) == (131072ULL - 8196) * 512,
+          "GLM with an 8,192-row prefill chunk: ring 8,196 rows");
+    check(st::ring_saving(glm_raw, 8, 8) == 0, "no saving when the ring exceeds the capacity");
     std::printf("block_summary_state: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

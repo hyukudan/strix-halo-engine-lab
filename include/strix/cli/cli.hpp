@@ -1,6 +1,6 @@
 #pragma once
 
-#include "strix/model_registry.hpp"
+#include "strix/model_binding.hpp"
 #include "strix/profile/model_preset.hpp"
 #include "strix/session/kv_precision.hpp"
 #include "strix/support/matrix.hpp"
@@ -20,6 +20,7 @@ struct Request {
     Verb verb = Verb::help;
     std::string model, host, port, devices;
     std::uint32_t context = 0;
+    bool devices_init = false;
     bool json = false, dry_run = false;
     std::vector<std::string> args;
     support::Filter support_filter;
@@ -33,7 +34,7 @@ struct Request {
     bool print_effective_config = false;
     std::string backend;
     std::string asset, topology, rank;
-    std::string pair_mode;
+    std::string pair_mode, rot_lut;
     // run/serve: whole-model devices available (--device-count N; --devices stays the device-file option of strix plan and of engines) and an explicit multi-device form (--placement).
     std::uint32_t device_count = 0;
     std::uint32_t concurrency = 0;      // --concurrency N: requests expected in flight (0: one)
@@ -47,6 +48,7 @@ struct Request {
     // run/serve --vision FILE: the model's image projector file. Forwarded to the selected engine as its own
     // `--vision FILE` option (to strix-serve as the shell option); an engine without image input refuses it by name.
     std::string vision = {};
+    profile::moe_expansion::Request moe_expansion{};
 };
 
 enum class Platform { linux_host, windows_host, macos_host, other };
@@ -76,6 +78,7 @@ struct Command {
     // --pair-mode the launcher resolved for a family whose engine does not read the option (strix-pair-mode/v1,
     // the receipt strix-serve writes for the same request). Unset when the engine or strix-serve resolves it.
     std::optional<serve::Json> pair_mode = {};
+    model::LaunchKind launch_kind = model::LaunchKind::native;
 };
 using ExecutableExists = std::function<bool(const std::filesystem::path&)>;
 

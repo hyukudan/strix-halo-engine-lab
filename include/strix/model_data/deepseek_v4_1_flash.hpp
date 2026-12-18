@@ -57,9 +57,29 @@ inline constexpr std::string_view file_suffix = "-DSpark-MXFP4.gguf";
 inline constexpr std::string_view kind = "block";
 inline constexpr std::int64_t lookup_tokens = 65536;
 namespace policy {
+namespace block_shortlist {
+inline constexpr std::int64_t control_begin = 128000;
+inline constexpr std::int64_t control_end = 129280;
+inline constexpr bool default_on = true;
+inline constexpr std::int64_t dynamic_rows = 8192;
+inline constexpr std::int64_t miss_trigger = 4;
+inline constexpr std::int64_t miss_window = 32;
+inline constexpr std::int64_t static_rows = 32768;
+} // namespace block_shortlist
 inline constexpr std::int64_t default_rows = 8;
 inline constexpr std::int64_t forward_rows = 16;
 inline constexpr std::int64_t physical_rows = 64;
+namespace slot_draft_gate {
+inline constexpr double dense_expert_ratio = 0x1.1666666666666p+4 /* 17.4 */;
+inline constexpr double draft_fixed_expert_ratio = 0x1.8p+0 /* 1.5 */;
+inline constexpr double draft_slot_expert_ratio = 0x1p-1 /* 0.5 */;
+inline constexpr double ewma_alpha = 0x1.999999999999ap-3 /* 0.2 */;
+inline constexpr double margin = 0x1.47ae147ae147bp-6 /* 0.02 */;
+inline constexpr std::int64_t min_lanes = 4;
+inline constexpr std::int64_t reprobe_hit_interval = 4;
+inline constexpr std::int64_t reprobe_interval = 32;
+inline constexpr std::int64_t warmup_samples = 3;
+} // namespace slot_draft_gate
 inline constexpr std::int64_t window_rows = 8;
 } // namespace policy
 } // namespace drafter
@@ -141,7 +161,20 @@ inline constexpr std::int64_t join_bytes_per_row = 20480;
 inline constexpr std::int64_t layers = 40;
 inline constexpr std::int64_t mixer_units = 64;
 inline constexpr std::int64_t reduce_reference_world = 2;
-inline constexpr std::int64_t seam_bytes_per_row = 10240;
+inline constexpr std::int64_t seam_bytes_per_row = 82020;
+inline constexpr std::int64_t seam_fixed_bytes = 72;
+inline constexpr double seam_state_bytes_per_context_row[] = {0x0p+0 /* 0 */, 0x0p+0 /* 0 */, 0x0p+0 /* 0 */,
+    0x0p+0 /* 0 */, 0x0p+0 /* 0 */, 0x0p+0 /* 0 */, 0x0p+0 /* 0 */, 0x0p+0 /* 0 */, 0x0p+0 /* 0 */, 0x0p+0 /* 0 */,
+    0x0p+0 /* 0 */, 0x0p+0 /* 0 */, 0x1p-3 /* 0.125 */};
+inline constexpr double seam_state_bytes_per_row[] = {0x1.64p+7 /* 178 */, 0x1.64p+7 /* 178 */,
+    0x1.64p+7 /* 178 */, 0x1.64p+8 /* 356 */, 0x1.008p+11 /* 2052 */, 0x1.008p+11 /* 2052 */,
+    0x1.008p+11 /* 2052 */, 0x1.008p+11 /* 2052 */, 0x1.008p+11 /* 2052 */, 0x1.008p+11 /* 2052 */,
+    0x1.008p+11 /* 2052 */, 0x1.008p+11 /* 2052 */, 0x0p+0 /* 0 */};
+inline constexpr double seam_state_fixed_bytes[] = {0x1p+4 /* 16 */, 0x1p+4 /* 16 */, 0x1p+4 /* 16 */,
+    0x1p+4 /* 16 */, 0x1p+4 /* 16 */, 0x1p+4 /* 16 */, 0x1p+4 /* 16 */, 0x1p+4 /* 16 */, 0x1p+4 /* 16 */,
+    0x1p+4 /* 16 */, 0x1p+4 /* 16 */, 0x1p+4 /* 16 */, 0x1p+4 /* 16 */};
+inline constexpr std::int64_t seam_state_last_reader[] = {7, 13, 19, 39, 7, 13, 19, 23, 27, 31, 35, 39, 36};
+inline constexpr std::int64_t seam_state_producer[] = {2, 8, 14, 20, 2, 8, 14, 20, 24, 28, 32, 36, 20};
 inline constexpr std::int64_t top_k = 6;
 inline constexpr std::int64_t vocab_units = 129280;
 inline constexpr std::int64_t width = 5120;

@@ -32,6 +32,15 @@ They record the sampling identity and receipt fields, plus the successful
 successful HTTP cases and all mixed Coordinator lanes retain their original IDs.
 The baseline capture continues to use the original fixture files.
 
+The replay derives current receipt expectations from those frozen files in
+memory. It checks the verification mode, the draft admission reason for sampled
+requests and the temperature and draw count inferred for the filter-only
+request. Timing counts come from the frozen usage and per-phase cache counters,
+including the final SSE usage event. Clock values and measured rates are
+normalized. The comparison still covers the full ordered wire representation,
+generated IDs, grouped rows, frontiers and state digests. The replay cannot
+write the frozen files.
+
 The HTTP group uses a condition-variable gate in its first Backend call. The
 remaining handlers are enqueued in a checked order before that call is released.
 No sleep-based ordering selects which jobs join the next tick. Draft speculation

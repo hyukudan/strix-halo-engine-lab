@@ -260,6 +260,53 @@ void kernel() {
     check(ok, "dispatched axpy equals the plain loop bit for bit (lengths, alignments, zeros, denormals, overflow)");
 }
 
+void packed_f32_shrink_and_kish_accessors() {
+    constexpr std::size_t k = 64, experts = 3;
+    const Stream s = make_stream(k, 48U, 19U);
+    calib::RoutedConeMoments bank(experts, k);
+    for (std::size_t r = 0; r < s.rows; ++r) {
+        const float* x = s.x.data() + r * k;
+        bank.add_pooled(x);
+        // Expert 0 gets heavily skewed gates so Kish n_eff << rows.
+        const double g0 = (r == 0U) ? 0.95 : 0.05;
+        bank.add_routed(0U, g0, x);
+        // Expert 1 gets uniform gates so Kish n_eff == rows.
+        bank.add_routed(1U, 0.5, x);
+    }
+    check(bank.rows(0U) == s.rows && bank.effective_rows(0U) < 2.0 && bank.effective_rows(0U) > 1.0,
+          "skewed gates yield Kish n_eff << rows");
+    check(std::abs(bank.effective_rows(1U) - static_cast<double>(s.rows)) < 1e-12, "uniform gates yield Kish n_eff == rows");
+    check(bank.sum_w(0U) > 0.0 && bank.sum_w2(0U) > 0.0 &&
+              std::abs((bank.sum_w(0U) * bank.sum_w(0U)) / bank.sum_w2(0U) - bank.effective_rows(0U)) < 1e-12,
+          "sum_w and sum_w2 accessors match effective_rows");
+
+    const std::size_t packed_len = k * (k + 1U) / 2U;
+    std::vector<float> own_f32(packed_len), pool_f32(packed_len);
+    std::vector<double> own_full(k * k, 0.0), pool_full(k * k, 0.0);
+    const auto raw0 = bank.raw_packed(0U);
+    const auto pool = bank.pooled_packed();
+    check(raw0.size() == packed_len && pool.size() == packed_len, "packed spans have K*(K+1)/2 entries");
+    for (std::size_t i = 0; i < k; ++i) {
+        const std::size_t base = i * (i + 1U) / 2U;
+        for (std::size_t j = 0; j <= i; ++j) {
+            own_f32[base + j] = static_cast<float>(raw0[base + j]);
+            pool_f32[base + j] = static_cast<float>(pool[base + j]);
+            own_full[i * k + j] = static_cast<double>(own_f32[base + j]);
+            pool_full[i * k + j] = static_cast<double>(pool_f32[base + j]);
+        }
+    }
+    const double tau = calib::cone_tau(k);
+    for (const auto target : {calib::ConeTarget::pooled, calib::ConeTarget::own_diagonal}) {
+        const auto h_packed = calib::shrink_cone_moments_packed(own_f32, bank.effective_rows(0U), pool_f32, k, tau,
+                                                                calib::kDefaultDamp, target);
+        const auto h_full = calib::shrink_cone_moments_effective(own_full, bank.effective_rows(0U), pool_full, k, tau,
+                                                                 calib::kDefaultDamp, target);
+        const auto h_raw_rows = calib::shrink_cone_moments(own_full, bank.rows(0U), pool_full, k, tau, calib::kDefaultDamp, target);
+        check(same_bits(h_packed, h_full), "shrink_cone_moments_packed == shrink_cone_moments_effective bit for bit");
+        check(!same_bits(h_packed, h_raw_rows), "Kish n_eff shrinkage differs from raw-row shrinkage under skewed gates");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -268,6 +315,7 @@ int main() {
         window_semantics();
         packed_accumulation();
         kernel();
+        packed_f32_shrink_and_kish_accessors();
     } catch (const std::exception& e) {
         std::printf("FAIL exception: %s\n", e.what());
         return 1;

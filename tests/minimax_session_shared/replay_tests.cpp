@@ -109,8 +109,8 @@ void compare_or_capture(const char* file,const Json& actual) {
     need(bytes==read(path),file);
 }
 #ifndef MM_CAPTURE_BASELINE
-// The archive predates the shared selector, queue lookahead removal and nine
-// replacement/additional scenarios. Control/timing/work traces are different schedules;
+// The archive predates the shared selector, queue lookahead removal and
+// additional scenarios. Control/timing/work traces are different schedules;
 // preserve the archive and require the complete observable result of every old
 // input instead. The live policy suite above checks today's control protocol.
 Json observable_trace(const Json& trace) {
@@ -133,13 +133,15 @@ Json observable_trace(const Json& trace) {
 void compare_frozen_results() {
     const auto frozen=sv::parse_json(read(std::string(MM_FIXTURES)+"/legacy_trace.json"));
     // Explicit correspondence, never a search for a matching result. The two
-    // removed concurrency inputs are replayed below at 64/65; new cases occupy
-    // 39, 49/50 and 54..59. A scenario insertion must update this declaration.
+    // removed concurrency inputs are replayed below at 69/70; new cases occupy
+    // 39, 49/50, 54..59, 64..66 (the one-slot long-prompt lead cases) and 67/68
+    // (sampled serial and drafted); HTTP replies follow at 71..75. A scenario
+    // insertion must update this declaration.
     static constexpr unsigned current[]={
         0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,
         20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,
-        64,65,40,41,42,43,44,45,46,47,48,51,52,53,60,61,62,63,66,67,68,69,70};
-    need(frozen.size()==std::size(current) && traces.size()==71,"frozen scenario correspondence changed");
+        69,70,40,41,42,43,44,45,46,47,48,51,52,53,60,61,62,63,71,72,73,74,75};
+    need(frozen.size()==std::size(current) && traces.size()==76,"frozen scenario correspondence changed");
     for(std::size_t i=0;i<std::size(current);++i) {
         if(observable_trace(frozen.as_array()[i]).dump()!=observable_trace(traces.as_array()[current[i]]).dump()) {
 #ifdef MM_DIAGNOSTICS

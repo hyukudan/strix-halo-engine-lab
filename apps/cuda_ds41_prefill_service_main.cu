@@ -7,6 +7,11 @@
 //       [--expert-rank FILE] [--xfer-group N] [--xfer-piece-mib N] [--host-gib G | --host-gib-auto G (opportunistic, e.g. 32)] [--overlay OVERLAY.gguf] [--host-pin-order auto (default: interleave when the layer order streams >= 10 GB from the file, else layer)|interleave|layer|deadline|early] [--file-ring-mib N (0 = auto: 4096 out of --host-gib under interleave, else 256)]
 //       [--host-commit-floor-gib F (20 with --host-gib-auto)] [--host-pin-wait-s S] [--slots S] [--chunk C] [--moe-chunk M]
 //       [--no-host-promote | --host-promote] [--host-promote-max-gib G] [--baseline]
+//       [--k2-experts PACK_DIR [--k2-pass-rows N] [--k2-mma]]
+// --k2-experts PACK_DIR (or STRIX_DS41_K2_EXPERTS=1 with STRIX_DS41_K2_PACK; FAST lever decode_k2_experts, default off):
+//   the routed experts of every prefill from the K2 / K1 / mixed trellis pack on the device
+//   (strix/cuda/ds41_k2_experts.hpp): no GGUF routed-expert bytes are read or kept (every tier file, no slots, no
+//   expert streamer, no host promotion). Not with --pass-rows. --k2-pass-rows: rows per expert pass (default 256).
 //       [--window W] [--io-threads N] [--engram-threads N] [--buffered] [--engram-upload mapped|stream]
 //       [--engram-cache-mib N] [--no-gpu-probe] [--device D] [--layers L]
 //       [--exact | --no-fast-dense | --no-fast-moe | --no-fast-attention] [--fast-attention-min-rows N] [--fast-moe-signed-lut] [--fast-moe-wide-tiles]
@@ -73,6 +78,7 @@
 // Events on stdout (one JSON line each): {"event":"loaded",...}, {"event":"READY",...}, {"event":"request",...},
 // {"event":"STOPPED"}. SIGINT / SIGTERM stop accepting, finish the running prefill and exit.
 #include "strix/device/cuda_enumerator.hpp"
+#include "strix/cuda/ds41_k2_experts.hpp"
 #include "strix/cuda/ds41_prefill.hpp"
 #include "strix/cuda/ds41_replay.hpp"
 #include "strix/deepseek41_attention_state.hpp"
@@ -1429,6 +1435,9 @@ int main(int argc, char** argv) {
     double host_gib_auto = 0.0;
     Config c;
     std::string tiers;
+    std::string k2_arg;
+    bool k2_mma = false;
+    std::uint32_t k2_pass_rows = 256;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         const auto next = [&]() -> std::string {
@@ -1473,6 +1482,9 @@ int main(int argc, char** argv) {
         else if (a == "--host-promote-max-gib") o.host_promote_max_gib = std::stod(next());
         else if (a == "--tiers") tiers = next();
         else if (a == "--slots") o.slots = static_cast<std::uint32_t>(std::stoul(next()));
+        else if (a == "--k2-experts") k2_arg = next();
+        else if (a == "--k2-mma") k2_mma = true;
+        else if (a == "--k2-pass-rows") k2_pass_rows = static_cast<std::uint32_t>(std::stoul(next()));
         else if (a == "--chunk") o.chunk_rows = static_cast<std::uint32_t>(std::stoul(next()));
         else if (a == "--moe-chunk") o.moe_chunk_rows = static_cast<std::uint32_t>(std::stoul(next()));
         else if (a == "--window") o.window_rows = static_cast<std::uint32_t>(std::stoul(next()));
@@ -1588,6 +1600,13 @@ int main(int argc, char** argv) {
         if (c.pipeline || c.fast_export || c.export_check) usage("--pass-rows cannot be combined with --pipeline / --fast-export (yet)");
         if (c.timing) usage("--pass-rows cannot be combined with --timing (yet)");
     }
+    std::filesystem::path k2_pack;
+    try { k2_pack = strix::ds41::cuda::k2_pack_from(k2_arg, model); } catch (const std::exception& e) { usage(e.what()); }
+    if (k2_mma && k2_pack.empty()) usage("--k2-mma requires a K2 expert pack");
+    if (!k2_pack.empty()) {
+        if (o.pass_rows != 0U || !tiers.empty() || o.expert_tp) usage("--k2-experts is not available with --pass-rows, --tiers or --expert-tp");
+        c.fast_moe = false;  // the pack's routed experts replace the GGUF MoE arms
+    }
     o.fast_moe = c.fast_moe;
     o.fast_attention = c.fast_attention && o.max_positions >= c.fast_attention_min_rows;  // its buffers only when reachable
     if (c.handoff_v2 && (c.state_identity.empty() || (!o.pass_rows && c.handoff_only.empty())))
@@ -1665,6 +1684,22 @@ int main(int argc, char** argv) {
         }
         freeaddrinfo(res);
 
+        // routed experts from a K2 / K1 trellis pack (declared before the object that calls it)
+        std::unique_ptr<strix::ds41::cuda::K2Experts> k2;
+        if (!k2_pack.empty()) {
+            strix::ds41::cuda::K2Experts::Options ko;
+            ko.pack = k2_pack;
+            ko.mma = k2_mma;
+            ko.first_layer = o.first_layer;
+            ko.end_layer = o.end_layer;
+            ko.capacity_rows = std::max(o.moe_chunk_rows, o.step_capacity());
+            ko.pass_rows = std::min(std::max(k2_pass_rows, 1U), std::min(ko.capacity_rows, 4096U / ko.top_k));
+            k2 = std::make_unique<strix::ds41::cuda::K2Experts>();
+            k2->load(ko);
+            k2->bind(o);
+            std::printf("%s\n", k2->describe().c_str());
+            std::fflush(stdout);
+        }
         CudaPrefill p(model, o);
         o = p.effective_options();  // one resolver: the service reports the host order / budget / ring the engine chose
         std::printf("{\"event\":\"loaded\",\"describe\":%s}\n", p.describe().c_str());

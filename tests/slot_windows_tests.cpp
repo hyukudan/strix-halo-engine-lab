@@ -2,6 +2,7 @@
 // (DeepSeek, GLM, MiniMax) used to repeat on its own.
 #include "strix/serve/slot_windows.hpp"
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -56,6 +57,24 @@ void windows() {
           "an empty pass is refused");
 }
 
+void test_kept_slot_offsets() {
+    const strix::session::SlotRows windows[] = {{2, 4}, {0, 3}, {1, 2}};
+    std::uint32_t keep[] = {2, 0, 3};
+    std::vector<std::array<std::size_t, 3>> published;
+    const auto commit = [&] {
+        sv::for_each_kept_slot("fixture", windows, keep, [&](auto slot, auto offset, auto count) {
+            published.push_back({slot, offset, count});
+        });
+    };
+    bool refused = false;
+    try { commit(); } catch (const std::invalid_argument&) { refused = true; }
+    check(refused && published.empty(), "invalid last keep partially published earlier taps");
+    keep[2] = 2;
+    commit();
+    check(published == std::vector<std::array<std::size_t, 3>>{{2,0,2},{1,7,2}},
+          "publication must skip cancellations and respect physical offsets after short keeps");
+}
+
 void decode_and_keeps() {
     const sv::SlotWindowLimits limits{4U, 1U, 3U};
     const std::vector<std::uint32_t> slots{3U, 0U, 1U};
@@ -82,6 +101,7 @@ void decode_and_keeps() {
 int main() {
     windows();
     decode_and_keeps();
+    test_kept_slot_offsets();
     if (failures != 0) return EXIT_FAILURE;
     std::puts("slot windows tests passed");
     return EXIT_SUCCESS;

@@ -1,3 +1,5 @@
+#include "glm_pf_idx_split.hpp"
+#include "strix/pair/selected_row_split.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "glm/prefill/glm_pf_aux.hpp"
@@ -20,10 +22,12 @@
 #include "glm/prefill/glm_pf_moe.hpp"
 #include "glm/prefill/glm_pf_exact.hpp"
 #include "glm/prefill/glm_pf_exact_moe.hpp"
+#include "glm/prefill/glm_pf_kda_scratch.hpp"
 #include "glm/prefill/glm_pf_kda_wmma.hpp"
 #include "glm/prefill/glm_pf_wmma.hpp"
 #include "glm/prefill/glm_prefill.hpp"
 #include "glm/engine/glm_kvshard.hpp"
+#include "glm/engine/glm_mtp_trim.hpp"
 #include "glm/xfer/glm_xfer_exchange.hpp"
 
 #include <strix_trellis.h>
@@ -113,6 +117,12 @@ constexpr bool a4_layer(std::uint32_t layer) {
     return layer != ~0U && kA4Policy.act_class(layer, ::strix::lowprec::a4::Projection::gate_up) == ::strix::lowprec::a4::ActClass::a4 &&
            kA4Policy.act_class(layer, ::strix::lowprec::a4::Projection::down) == ::strix::lowprec::a4::ActClass::a4;
 }
+constexpr unsigned kA4LayerCount = [] {
+    unsigned n = 0U;
+    for (std::uint32_t l = kFirstMoe; l < kLayers; ++l)
+        if (a4_layer(l)) ++n;
+    return n;
+}();
 struct A4Swiglu {  // glm_pf_exact_moe.hip I4Binding::activation: silu(min(g, 10)) * clamp(u, +-10)
     __device__ __forceinline__ float operator()(float g, float u) const {
         const float gg = g > kClamp ? kClamp : g, uu = u > kClamp ? kClamp : (u < -kClamp ? -kClamp : u);
@@ -148,25 +158,28 @@ class GlmPfPath final : public PrefillPath {
 public:
     GlmPfPath(unsigned kda_heads, unsigned mla_heads, std::uint64_t cap, unsigned max_rows, TierB tb, bool prefill_iu4)
         : Hk_(kda_heads), Hm_(mla_heads), I_(kExpertI * kda_heads / kKdaHeads), cap_(cap), Rmax_(max_rows),
-          Qmax_(attention_scratch_rows(max_rows)), tb_(tb),
+          Qmax_(attention_scratch_rows(max_rows)), tb_(tb), kda_plan_(kda_scratch_plan(max_rows, kda_heads, kda_scan_active_version())),
           moe_route_(prefill_moe_route(tb, I_ == kMoeInter, exact_moe_enabled(), capacity_layout().routed)),
-          path_bytes_(device_bytes(kda_heads, mla_heads, cap, max_rows, moe_route_, Qmax_, prefill_iu4)),
+          path_bytes_(device_bytes(kda_heads, mla_heads, cap, max_rows, moe_route_, Qmax_, prefill_iu4, kda_plan_)),
           attention_window_(Qmax_ < max_rows ? Qmax_ : 0), xmoe_plan_(max_rows) {
         check_geometry(kda_heads, mla_heads, cap, max_rows);
         const std::size_t R = Rmax_, C = static_cast<std::size_t>(Hk_) * kKdaDim;
-        tq_ = own_.alloc<float>(R * C);
-        tk_ = own_.alloc<float>(R * C);
-        tv_ = own_.alloc<float>(R * C);
         qkv_ = own_.alloc<float>(R * 3 * C);
         f_ = own_.alloc<float>(R * C);
         g_ = own_.alloc<float>(R * C);
         b_ = own_.alloc<float>(R * Hk_);
         ta_ = own_.alloc<float>(R * kKdaDim);
         tb128_ = own_.alloc<float>(R * kKdaDim);
-        scr_ = own_.alloc<float>(R * Hk_ * 4 * kKdaDim);
-        beta_ = own_.alloc<float>(R * Hk_);
+        if (kda_plan_.prep_scratch()) {  // scan v1 / v3 / v5 only: v6 fuses the prep and reads neither
+            scr_ = own_.alloc<float>(kda_plan_.prep_floats);
+            beta_ = own_.alloc<float>(kda_plan_.beta_floats);
+        }
         o_ = own_.alloc<float>(R * std::max<std::size_t>(C, static_cast<std::size_t>(Hm_) * kMlaDim));
         y1_ = own_.alloc<float>(R * C);
+        // Contiguous KDA projection staging (pack form) borrows f / g / y1 of the same call (glm_pf_kda_scratch.hpp).
+        tq_ = f_;
+        tk_ = g_;
+        tv_ = y1_;
         qa_ = own_.alloc<float>(R * kQLora);
         qr_ = own_.alloc<float>(R * kQLora);
         q_ = own_.alloc<float>(R * Hm_ * kMlaDim);
@@ -245,12 +258,16 @@ public:
     }
     // Exact bytes the constructor allocates, also used by both admission checks.
     static std::uint64_t device_bytes(unsigned Hk, unsigned Hm, std::uint64_t /*cap*/, unsigned Rmax, PrefillMoeRoute route,
-                                      unsigned attention_rows, bool prefill_iu4) {
+                                      unsigned attention_rows, bool prefill_iu4, const KdaScratchPlan& kda) {
         const std::uint64_t R = Rmax, C = std::uint64_t{Hk} * kKdaDim, I = std::uint64_t{kExpertI} * Hk / kKdaHeads;
-        const std::uint64_t f = 3 * C + 3 * C + 2 * C + Hk + 2 * kKdaDim + std::uint64_t{Hk} * 4 * kKdaDim + Hk +
+        if (kda.prep_floats != (kda.prep_scratch() ? R * Hk * 4 * kKdaDim : 0) || kda.beta_floats != (kda.prep_scratch() ? R * Hk : 0))
+            throw std::logic_error("glm pf path: KDA scratch plan of another geometry");
+        // qkv 3C, f / g 2C, b, ta / tb128; the prep scratch + beta come from the KDA plan (none under scan v6) and the
+        // contiguous q / k / v staging borrows f / g / y1 (no bytes).
+        const std::uint64_t f = 3 * C + 2 * C + Hk + 2 * kKdaDim +
                                 std::max<std::uint64_t>(C, std::uint64_t{Hm} * kMlaDim) + C + 2 * kQLora + std::uint64_t{Hm} * kMlaDim +
                                 2 * kKvLora + std::uint64_t{kIdxHeads} * kIdxDim + 2 * kIdxDim + kIdxHeads + kHidden;
-        std::uint64_t b = R * f * 4 + indexer_workspace_bytes(Rmax) + R * kMaxTokens * 4 + R * 4;
+        std::uint64_t b = R * f * 4 + kda.bytes() + indexer_workspace_bytes(Rmax) + R * kMaxTokens * 4 + R * 4;
         b += R * kHidden * 2;  // xt_ (x16 tiles)
         b += std::uint64_t{attention_rows} * Hm * (2 * kKvLora + kEStride) * 4;
         if (route.legacy_arena) b += prefill_moe_workspace_bound(Rmax);
@@ -340,61 +357,72 @@ public:
         const D::KdaDev kd{H, w.conv, w.A_log, w.dt_bias, w.o_norm};
         float* S = st.S + static_cast<std::size_t>(slot) * H * kKdaDim * kKdaDim;
         float* cv = st.conv + static_cast<std::size_t>(slot) * 3 * C * 3;
+        check_kda_scratch(kda_plan_, kda_scan_active_version());  // a late scan switch on a v6-sized path is refused
         kda_prefill(kd, qkv_, f_, g_, b_, S, cv, scr_, beta_, o_, y1_, c.flag, R, c.stream);
         linear(c, w.o, y1_, y, R, C, kHidden);
     }
 
     void dsa(const DsaLayerWeights& w, DsaState& st, const CallCtx& c, const float* x, float* y) override {
-        const unsigned R = rows(c), H = w.heads;
-        if (H != Hm_) throw std::invalid_argument("glm pf path: MLA heads");
-        if (st.cap != cap_) throw std::invalid_argument("glm pf path: DSA capacity differs from the path's");
+        const unsigned R = dsa_rows(w, st, c), H = w.heads;
         const std::uint32_t slot = c.rows[0].slot;
         const auto t0 = static_cast<unsigned>(c.rows[0].pos);
-        if (static_cast<std::uint64_t>(t0) + R > st.cap) throw std::out_of_range("glm pf path: DSA positions beyond the slot capacity");
         linear(c, w.q_a, x, qa_, R, kHidden, kQLora);
         D::rmsnorm(qa_, w.q_a_norm, D::WType::BF16, kQLora, kEps, qr_, R, c.stream);
         linear(c, w.q_b, qr_, q_, R, kQLora, H * kMlaDim);
-        {
-            const int config = R > 8 ? tile::select(R, kv_tile_mode_) : tile::kOff;
-            const tile::WmmaTileScope scope(config);
-            linear(c, w.kv_a, x, kva_, R, kHidden, kKvLora);
-            if (config >= 0 && kv_tile_receipts_.insert(R).second)
-                std::printf("glm pfkvtile rows=%u requested=%d used=%d\n", R, config, scope.applied());
-        }
-        const bool fused_latent = !st.shard && w.kv_a_norm && aux::enabled("STRIX_GLM_PF_AUX_NORM");
-        if (!fused_latent) D::rmsnorm(kva_, w.kv_a_norm, D::WType::BF16, kKvLora, kEps, lat_, R, c.stream);
-        static const bool skip_identity_query = aux::enabled("STRIX_GLM_PF_SHORT_INDEX_QUERY");
-        constexpr strix::sparse_select::Geometry selection{kKpool, kIdxPools, false};
-        const bool query = !skip_identity_query || st.shard || idxproj_wmma_ ||
-            !strix::sparse_select::selection_is_identity(selection, std::uint64_t{t0} + R - 1U);
+        const bool fused_latent = dsa_latent(w, st, c, x, R);
+        const bool query = index_query(st, t0, R);
         if (query) linear(c, w.wq_b, qr_, qI_, R, kQLora, kIdxHeads * kIdxDim);
-        const D::IndexerDev iw{w.wk, w.gate, w.weights_proj, w.k_norm_w, w.k_norm_b, w.ape};
-        const D::DsaSlot sl{st.latent + static_cast<std::size_t>(slot) * st.cap * kKvLora, st.ikey + static_cast<std::size_t>(slot) * st.cap * kIdxDim,
-                            st.igate + static_cast<std::size_t>(slot) * st.cap * kIdxDim,
-                            st.pooled + static_cast<std::size_t>(slot) * (st.cap / kKpool) * kIdxDim, static_cast<unsigned>(st.cap)};
-        {  // wk, gate and weights_proj of x in one dense v3 launch (wh_ is read only by the indexer below); same bits
-            const DenseProj px[3] = {{w.wk, 0, kIdxDim, key_}, {w.gate, 0, kIdxDim, gate_}, {w.weights_proj, 0, kIdxHeads, wh_}};
-            // Keep both cache producers, including their arithmetic under the indexer WMMA lever.
-            const unsigned jobs = query ? 3U : 2U;
-            if (idxproj_wmma_ && kda_wmma::supported(D::WType::F16, kHidden, px, 3, R)) {
-                kda_wmma::dense_group(x, kHidden, px, 3, R, c.stream, x16_ ? xt_ : nullptr, idxproj_wmma::calls);  // FAST glm-pf-idxproj-wmma-v1
-            } else {
-                dense_rows_group(x, D::WType::F16, kHidden, px, jobs, R, c.stream);
-            }
-        }
+        dsa_index_projections(w, c, x, R, query);
+        const D::DsaSlot sl = dsa_slot(st, slot);
         if (st.shard) {
             st.shard->prefill_rows(w, st, c,
                 {lat_, key_, gate_, qI_, q_, wh_, qt_, e_, ob_, o_, keys_, tok_, ntok_, path_bytes_, attention_window_}, margin_);
         } else {
-            dsa_append_rows(sl, t0, fused_latent ? kva_ : lat_, key_, gate_, iw, c.flag, R, c.stream, false, 0,
-                            fused_latent ? w.kv_a_norm : nullptr);
-            indexer_select_rows_bounded(sl, t0, qI_, wh_, keys_, tok_, ntok_, R, c.stream);
-            // Window 0 = one window of R rows (attention_scratch_rows), the same launches as the unwindowed entry.
-            // Rows t0 .. t0 + R - 1 select distinct causal keys, at most kMaxTokens: the flash core's Pf bound.
+            dsa_append(w, sl, c, t0, R, fused_latent);
+            constexpr strix::sparse_select::Geometry selection{kKpool, kIdxPools, false};
+            const bool split_on = strix::pair::selected_row_split_admitted(index_split_requested(),
+                strix::sparse_select::selection_is_identity(selection, std::uint64_t{t0} + R - 1U),
+                c.index_gather != nullptr && c.index_finish != nullptr ? 1U : 0U) &&
+                index_split_same_selector_schedule(t0, R);
             const unsigned max_keys = strix::attn_core::sparse::causal_list_bound(std::uint64_t{t0} + R, kMaxTokens);
-            mla_attention_rows(sl, tok_, ntok_, q_, w.kv_b, H, qt_, e_, ob_, o_, R, c.stream, attention_window_, max_keys);
+            if (split_on) {
+                const auto split = strix::pair::selected_row_split(R, c.index_rank, kMaxTokens);
+                const auto first = std::size_t{split.first};
+                indexer_select_rows_bounded(sl, t0 + split.first, qI_ + first * kIdxHeads * kIdxDim,
+                    wh_ + first * kIdxHeads, keys_ + first * kIndexerKeyStride,
+                    tok_ + split.list_offset(), ntok_ + first, split.count, c.stream);
+                c.index_gather(c.index_context, c.index_lane, tok_, ntok_, R, kMaxTokens, t0, sl.cap, c.stream);
+                // qt/e/ob are window scratch; only persistent q/o and list origins move.
+                // Queue local attention before the RX wait: transport progresses independently.
+                const auto attention = [&](unsigned begin, unsigned count) {
+                    const auto offset = std::size_t{begin} * H * kMlaDim;
+                    mla_attention_rows(sl, tok_ + std::size_t{begin} * kMaxTokens, ntok_ + begin,
+                        q_ + offset, w.kv_b, H, qt_, e_, ob_, o_ + offset, count, c.stream, attention_window_, max_keys);
+                };
+                attention(split.first, split.count);
+                c.index_finish(c.index_context, c.index_lane, c.stream);
+                attention(split.peer_first, split.peer_count);
+            } else {
+                indexer_select_rows_bounded(sl, t0, qI_, wh_, keys_, tok_, ntok_, R, c.stream);
+                mla_attention_rows(sl, tok_, ntok_, q_, w.kv_b, H, qt_, e_, ob_, o_, R, c.stream, attention_window_, max_keys);
+            }
         }
         linear(c, w.o, o_, y, R, H * kMlaDim, kHidden);
+    }
+
+    // The cache producers of dsa() alone (glm_mtp_trim.hpp): the same kv_a / latent norm launches, the wk / gate jobs of
+    // the indexer projection group without weights_proj (wh_ feeds only the selection; each job is its own chain, so
+    // key_ / gate_ keep their bits), and the same append. The q path, indexer weights, selection, attention and o-proj
+    // are skipped; no output row is written.
+    bool supports_dsa_cache(const DsaState& st) const override { return st.shard == nullptr; }
+    void dsa_cache(const DsaLayerWeights& w, DsaState& st, const CallCtx& c, const float* x) override {
+        if (st.shard) throw std::logic_error("glm pf path: the cache-only DSA form keeps the unsharded layout");
+        const unsigned R = dsa_rows(w, st, c);
+        const std::uint32_t slot = c.rows[0].slot;
+        const auto t0 = static_cast<unsigned>(c.rows[0].pos);
+        const bool fused_latent = dsa_latent(w, st, c, x, R);
+        dsa_index_projections(w, c, x, R, mtp_trim::kCacheIndexQuery);
+        dsa_append(w, dsa_slot(st, slot), c, t0, R, fused_latent);
     }
 
     void moe(const MoeLayerWeights& w, const CallCtx& c, const float* x, const std::uint32_t* ids, const float* wts, float* y) override {
@@ -557,6 +585,58 @@ private:
         if (c.spec) throw std::logic_error("glm pf path: prefill chunks are plain rows");
         return R;
     }
+    // Shared stages of dsa() and dsa_cache(): one definition of every launch that writes the slot's DSA state.
+    unsigned dsa_rows(const DsaLayerWeights& w, const DsaState& st, const CallCtx& c) const {
+        const unsigned R = rows(c);
+        if (w.heads != Hm_) throw std::invalid_argument("glm pf path: MLA heads");
+        if (st.cap != cap_) throw std::invalid_argument("glm pf path: DSA capacity differs from the path's");
+        if (static_cast<std::uint64_t>(c.rows[0].pos) + R > st.cap) throw std::out_of_range("glm pf path: DSA positions beyond the slot capacity");
+        return R;
+    }
+    // kv_a under the KV tile scope, then the latent norm unless the append fuses it; true: fused (kva_ is the input).
+    bool dsa_latent(const DsaLayerWeights& w, const DsaState& st, const CallCtx& c, const float* x, unsigned R) {
+        {
+            const int config = R > 8 ? tile::select(R, kv_tile_mode_) : tile::kOff;
+            const tile::WmmaTileScope scope(config);
+            linear(c, w.kv_a, x, kva_, R, kHidden, kKvLora);
+            if (config >= 0 && kv_tile_receipts_.insert(R).second)
+                std::printf("glm pfkvtile rows=%u requested=%d used=%d\n", R, config, scope.applied());
+        }
+        const bool fused_latent = !st.shard && w.kv_a_norm && aux::enabled("STRIX_GLM_PF_AUX_NORM");
+        if (!fused_latent) D::rmsnorm(kva_, w.kv_a_norm, D::WType::BF16, kKvLora, kEps, lat_, R, c.stream);
+        return fused_latent;
+    }
+    // Whether dsa() computes the indexer query (and so the third projection of the group below).
+    bool index_query(const DsaState& st, unsigned t0, unsigned R) const {
+        static const bool skip_identity_query = aux::enabled("STRIX_GLM_PF_SHORT_INDEX_QUERY");
+        constexpr strix::sparse_select::Geometry selection{kKpool, kIdxPools, false};
+        return !skip_identity_query || st.shard || idxproj_wmma_ ||
+            !strix::sparse_select::selection_is_identity(selection, std::uint64_t{t0} + R - 1U);
+    }
+    void dsa_index_projections(const DsaLayerWeights& w, const CallCtx& c, const float* x, unsigned R, bool query) {
+        // wk, gate and weights_proj of x in one dense v3 launch (wh_ is read only by the indexer); same bits
+        const DenseProj px[3] = {{w.wk, 0, kIdxDim, key_}, {w.gate, 0, kIdxDim, gate_}, {w.weights_proj, 0, kIdxHeads, wh_}};
+        // Keep both cache producers, including their arithmetic under the indexer WMMA lever: the route is chosen on
+        // the full group (the same choice with or without the query), then only `jobs` projections run. Each one is
+        // its own chain (one WMMA chain per row tile and column tile, k ascending; or the ascending FMA chain), so
+        // wk / gate give the same bits with or without weights_proj beside them.
+        const unsigned jobs = mtp_trim::index_projection_jobs(query);
+        if (idxproj_wmma_ && kda_wmma::supported(D::WType::F16, kHidden, px, 3, R)) {
+            kda_wmma::dense_group(x, kHidden, px, jobs, R, c.stream, x16_ ? xt_ : nullptr, idxproj_wmma::calls);  // FAST glm-pf-idxproj-wmma-v1
+        } else {
+            dense_rows_group(x, D::WType::F16, kHidden, px, jobs, R, c.stream);
+        }
+    }
+    static D::DsaSlot dsa_slot(const DsaState& st, std::uint32_t slot) {
+        return D::DsaSlot{st.latent + static_cast<std::size_t>(slot) * st.cap * kKvLora, st.ikey + static_cast<std::size_t>(slot) * st.cap * kIdxDim,
+                          st.igate + static_cast<std::size_t>(slot) * st.cap * kIdxDim,
+                          st.pooled + static_cast<std::size_t>(slot) * (st.cap / kKpool) * kIdxDim, static_cast<unsigned>(st.cap)};
+    }
+    void dsa_append(const DsaLayerWeights& w, const D::DsaSlot& sl, const CallCtx& c, unsigned t0, unsigned R, bool fused_latent) const {
+        const D::IndexerDev iw{w.wk, w.gate, w.weights_proj, w.k_norm_w, w.k_norm_b, w.ape};
+        dsa_append_rows(sl, t0, fused_latent ? kva_ : lat_, key_, gate_, iw, c.flag, R, c.stream, false, 0,
+                        fused_latent ? w.kv_a_norm : nullptr);
+    }
     // Tier B by identity: pinned WMMA over the chunk, or strix_gemv R = 1 per row.
     void linear(const CallCtx& c, const Linear& l, const float* in, float* out, unsigned R, unsigned K, unsigned N) const {
         if (tb_ == TierB::wmma) {
@@ -678,6 +758,7 @@ private:
     unsigned Rmax_;
     const unsigned Qmax_;
     TierB tb_;
+    const KdaScratchPlan kda_plan_;  // sized before path_bytes_ (same description as prefill_budget)
     int kv_tile_mode_ = tile::kOff;
     std::set<unsigned> kv_tile_receipts_;
     const PrefillMoeRoute moe_route_;
@@ -707,7 +788,15 @@ private:
                "w4a4 layer steps");
             it = a4_layers_.emplace(&w, l).first;
         }
-        if (a4_pass_.base == nullptr) ok(a4_pass_.create(Rmax_, kHidden, kMoeInter), "w4a4 buffers");
+        if (a4_pass_.base == nullptr) {
+            ok(a4_pass_.create(Rmax_, kHidden, kMoeInter), "w4a4 buffers");
+            std::size_t free_b = 0, total_b = 0;
+            if (kA4LayerCount != 0U && hipMemGetInfo(&free_b, &total_b) == hipSuccess) {
+                const std::uint64_t reserve = er::cache_reserve_default(total_b);
+                const unsigned slots = er::cache_slots(er::kCacheAuto, kA4LayerCount, a4_pass_.codes_bytes(), free_b, reserve);
+                if (slots != 0U) (void)a4_pass_.reserve_slots(slots);  // fail closed: keeps single-layer scratch
+            }
+        }
         ok(a4_pass_.run(it->second, ids, R, strix::moe_core::routed_iu4a4::F32Rows{x, kHidden}, A4Swiglu{}, c.flag, 1U, c.stream),
            "w4a4 routed pass");
         D::moe_combine(wts, a4_pass_.eo(), sh_, y, R, c.stream);
@@ -716,7 +805,7 @@ private:
     exact_moe::iu4::Scratch iu4_scratch_{};
     std::vector<std::uint32_t> route_ids_;
     std::vector<float> route_weights_;
-    float *tq_, *tk_, *tv_, *qkv_, *f_, *g_, *b_, *ta_, *tb128_, *scr_, *beta_, *o_, *y1_;
+    float *tq_ = nullptr, *tk_ = nullptr, *tv_ = nullptr, *qkv_, *f_, *g_, *b_, *ta_, *tb128_, *scr_ = nullptr, *beta_ = nullptr, *o_, *y1_;
     float *qa_, *qr_, *q_, *kva_, *lat_, *qI_, *key_, *gate_, *wh_, *qt_, *e_, *ob_, *sh_;
     std::uint32_t *keys_, *tok_, *ntok_;
     void* exact_ws_ = nullptr;
@@ -763,7 +852,8 @@ PrefillBudget prefill_budget(unsigned kda_heads, unsigned mla_heads, std::uint64
     PrefillBudget b;
     b.moe_route = prefill_moe_route(tierb, kExpertI * kda_heads / kKdaHeads == kMoeInter, exact_moe_enabled(), capacity_layout().routed);
     b.attention_rows = attention_scratch_rows(max_rows);
-    b.path = GlmPfPath::device_bytes(kda_heads, mla_heads, capacity, max_rows, b.moe_route, b.attention_rows, prefill_iu4);
+    b.path = GlmPfPath::device_bytes(kda_heads, mla_heads, capacity, max_rows, b.moe_route, b.attention_rows, prefill_iu4,
+                                     kda_scratch_plan(max_rows, kda_heads, kda_scan_active_version()));
     b.workspace = tierb == TierB::wmma ? GlmPfPath::workspace_bytes(kda_heads, mla_heads, max_rows) : 0;
     if (kv_shard) b.workspace += kKvShardPrefillTemporaryBytes;
     // Covers both explicit/default pipeline 2, including seqpar auto admission.

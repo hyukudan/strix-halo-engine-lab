@@ -96,6 +96,8 @@ struct Spec {
     split::Join join = split::Join::gather;   // join of the divided mixer / dense stages
     std::uint32_t reduce_reference_world = 0; // reduce joins are this model's reference at this world size (0: never)
     double seam_bytes_per_row = 0.0;          // residual row(s) crossing a layer cut
+    double seam_fixed_bytes = 0.0;            // per pass and cut (message framing)
+    std::vector<split::SeamState> seam_state{}; // live-in state the cuts between a producer and its last reader also carry
     double state_bytes_per_row = 0.0;         // sequence state one prompt row leaves, all layers (hand-off, row stream)
     // Compute bound work (prefill windows): per row and layer on the reference rank, divided with the axis.
     double mixer_ms_per_row = 0.0, ffn_ms_per_row = 0.0;
@@ -172,6 +174,9 @@ namespace detail {
                      q.allow_fast || price_reduce};
     out.join_rounds = join_rounds(n, c);
     out.join_relay = n > 2U && c.graph != Graph::mesh;
+    out.hop_fixed_bytes = spec.seam_fixed_bytes;
+    out.context_rows = static_cast<double>(q.context_rows);
+    out.seam_state = spec.seam_state;
     return out;
 }
 // Bytes of one pass on the link (the estimate's link time covers `windows` passes, its trips one).
@@ -395,7 +400,11 @@ namespace detail {
                 const double slowest = two.compute_ms - one.compute_ms;   // the flow shop's bottleneck stage
                 // A cohort returns to stage 0 after every stage and k hops (the ids travel back); the round is the
                 // longer of that cycle and k visits of the slowest stage.
-                const double hop = c.link.ms(m.seam_bytes_per_row * double(cohort.rows));
+                // the widest of the round's cuts (a cut that carries live-in state; else the residual rows)
+                double hop_bytes = m.seam_bytes_per_row * double(cohort.rows);
+                if (cst.cut_aware())
+                    for (const auto cut : one.cuts) hop_bytes = std::max(hop_bytes, cst.hop_bytes(cut, cohort.rows));
+                const double hop = c.link.ms(hop_bytes);
                 const double cycle = one.compute_ms + double(k) * hop;
                 line_groups(rot, one.cuts);
                 rot.state = StateOwner::layer_owner;
@@ -406,7 +415,7 @@ namespace detail {
                 rot.link_ms = std::min(double(k) * hop, rot.ms - draft);
                 rot.compute_ms = rot.ms - rot.link_ms;
                 rot.trips = k * k;
-                rot.link_bytes = m.seam_bytes_per_row * double(cohort.rows);
+                rot.link_bytes = hop_bytes;
                 rot.rows_per_s = 1000.0 * out_rows / rot.ms;
             }
         }

@@ -21,6 +21,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -83,6 +84,24 @@ private:
     std::size_t n_ = 0;
 };
 
+// A prompt borrows resident weights read-only. Only the routed union gets staged,
+// in two alternating groups, independent of the decode bank and its policy.
+class ExpertSweep {
+public:
+    using LayerAcquire = std::function<void(std::uint32_t, std::span<const std::uint32_t>,
+                                            std::span<ExpertWeights>, cudaStream_t)>;
+    ExpertSweep(const MoeShape& shape, std::uint32_t rows, std::uint32_t group);
+    ~ExpertSweep();
+    void enqueue(MoeLayerView layer, FileReader& file, const std::uint64_t* offsets,
+                 std::span<const ExpertWeights> resident, cudaEvent_t shared_join, cudaStream_t stream,
+                 std::uint32_t layer_index = 0U, const LayerAcquire& acquire_layer = {});
+    std::size_t pinned_bytes() const noexcept;
+    std::size_t device_bytes() const noexcept;
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 class ExpertStreamer {
 public:
     ExpertStreamer(FileReader& file, StreamerPlan plan);
@@ -139,6 +158,7 @@ public:
     [[nodiscard]] const StreamerPlan& plan() const noexcept { return p_; }
 
 private:
+    friend class ExpertSweep;
     struct Event;
     struct Slot {
         std::unique_ptr<DeviceBuffer<std::uint8_t>> buf;
@@ -186,7 +206,13 @@ private:
     std::deque<Slot> slots_;
     std::vector<Staging> staging_;
     std::size_t next_staging_ = 0;
-    cudaStream_t copy_ = nullptr;
+    // Declared after staging and resident storage: drain partial construction
+    // before either side of an asynchronous copy is released.
+    struct CopyStream {
+        Stream stream;
+        ~CopyStream() { (void)cudaStreamSynchronize(stream.get()); }
+    } copy_owner_;
+    cudaStream_t copy_ = copy_owner_.stream.get();
     std::thread worker_;
     mutable std::mutex mutex_;
     std::condition_variable wake_, done_;

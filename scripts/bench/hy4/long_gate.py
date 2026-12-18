@@ -13,8 +13,9 @@ shared route tap's local flips (the arm's own ids vs the replayed ones) of the c
   long_gate.py routes-pos OUT.npz FILE.rte:START [...]          reference route files -> per (layer, position) table
   long_gate.py replay-arm POS.npz OUT.rte N ROWS STEPS           candidate's call schedule (shared window rule)
   long_gate.py replay-chunks POS.npz OUT.rte P0 P1 R             reference-form schedule [P0, P1) in R-row chunks
-  long_gate.py gate DIR MANIFEST [--gate-v2 PATH] [--json F]     verdict; MANIFEST lines: NAME CLASS DOC N
-Files under DIR: DOC.ids (document), ref-DOC-*.f32 + .pos (reference rows), arm-DOC-N.f32 / .err, null-DOC-N.f32 / .err.
+  long_gate.py gate DIR MANIFEST [--rows W] [--vocab V] [--gate-v2 PATH] [--json F]
+MANIFEST lines: NAME CLASS DOC N. Keep the long_gate.sh captures together, including .log, .err, .pos and in-*.rte.
+W selects arm (2048) or armrW. A replay verdict is a diagnostic with a shorter null, not a free-running qualification.
 """
 import argparse
 import importlib.util
@@ -26,7 +27,6 @@ import sys
 import numpy as np
 
 MAGIC = b"STXROUT1"
-RECEIPT = re.compile(rb"^strix-route-file/v1 (\{.*\})\s*$", re.M)
 ALIGN, MIN_ROWS = 8, 16   # src/hy4/hip/hy4_hip_plan.hpp kPromptRule (strix/session/prompt_windows.hpp)
 
 
@@ -48,16 +48,18 @@ def read_routes(path):
 def routes_pos(a):
     """Per layer, rows are appended in position order by any causal schedule (each call of a layer covers the next rows)."""
     per = {}
-    starts = []
     for spec in a.files:
         path, start = spec.rsplit(":", 1)
         start = int(start)
-        starts.append(start)
         cursor = {}
         for layer, ids, w in read_routes(path):
             c = cursor.get(layer, start)
             d = per.setdefault(layer, {})
             for r in range(ids.shape[0]):
+                if c + r in d:
+                    prior = d[c + r]
+                    if not np.array_equal(prior[0], ids[r]) or prior[1].tobytes() != w[r].tobytes():
+                        raise SystemExit(f"{path}: conflicting routes for layer {layer} at position {c + r}")
                 d[c + r] = (ids[r], w[r])
             cursor[layer] = c + ids.shape[0]
         ends = set(cursor.values())
@@ -133,22 +135,6 @@ def load_gate_v2(path):
     return mod
 
 
-def rows_of(path, positions=None):
-    data = np.fromfile(path, np.float32)
-    pos = None
-    pp = pathlib.Path(str(path) + ".pos")
-    if pp.exists():
-        pos = np.loadtxt(pp, dtype=np.int64, ndmin=1)
-    if positions is not None and pos is None:
-        pos = np.asarray(positions, np.int64)
-    n = pos.size
-    if n == 0:
-        return pos, data.reshape(0, 0)
-    if data.size % n:
-        raise SystemExit(f"{path}: {data.size} floats is not {n} rows")
-    return pos, data.reshape(n, data.size // n)
-
-
 def compare(ref, cand, label):
     r = ref.astype(np.float64)
     c = cand.astype(np.float64)
@@ -158,37 +144,74 @@ def compare(ref, cand, label):
     return kl, int(ref.argmax()) == int(cand.argmax()), -lr[label], -lc[label], int(ref.argmax()) == label, int(cand.argmax()) == label
 
 
-def receipt(path):
-    m = RECEIPT.findall(pathlib.Path(path).read_bytes())
-    if not m:
-        raise SystemExit(f"{path}: no strix-route-file/v1 receipt")
-    j = json.loads(m[-1])
-    if not j.get("in", {}).get("complete"):
-        raise SystemExit(f"{path}: replay incomplete {j.get('in')}")
-    return j["local_flips"]
+def receipt(g, path, length, null=False):
+    replay = path.with_name(f"in-{path.stem}.rte")
+    j = g.route_receipt(path.read_bytes(), str(path))
+    calls = g.read_routes(replay)
+    rows, slots = {}, 0
+    for layer, ids, _ in calls:
+        rows[layer] = rows.get(layer, 0) + len(ids)
+        slots += ids.size
+    if not rows or set(rows.values()) != {length}:
+        raise g.GateError(f"{path}: replay has the wrong cut")
+    schedule = {"out": {"records": len(calls), "rows": sum(rows.values())}}
+    g.check_replay(schedule, j, replay, str(path), null=null, allow_rechunk=False)
+    control = j.get("null", {})
+    if (null and (control.get("layer"), control.get("seed")) != (1, 1)) or (not null and "null" in j):
+        raise g.GateError(f"{path}: unexpected null policy")
+    flips = j["local_flips"]
+    if (type(flips["slots"]) is not int or type(flips["ids"]) is not int or
+            flips["slots"] != slots or not 0 <= flips["ids"] <= slots):
+        raise g.GateError(f"{path}: local flips disagree with the replay")
+    return flips
 
 
 def gate(a):
     g = load_gate_v2(a.gate_v2)
+    try:
+        return score_windows(a, g)
+    except (g.GateError, OSError, ValueError, KeyError, TypeError) as e:
+        print(f"no verdict: {e}", file=sys.stderr)
+        return 2
+
+
+def score_windows(a, g):
     d = pathlib.Path(a.dir)
+    if a.rows < MIN_ROWS or a.rows % ALIGN:
+        raise g.GateError("invalid prompt width")
+    policy = "arm" if a.rows == 2048 else f"armr{a.rows}"
     ref_rows = {}
     for f in sorted(d.glob("ref-*.f32")):
-        doc = f.name.split("-")[1]
-        pos, x = rows_of(f)
+        doc = f.stem[4:].rsplit("-", 1)[0]
+        pos, x = g.positioned_logits(f, a.vocab)
         for p, row in zip(pos.tolist(), x):
+            if (doc, p) in ref_rows and ref_rows[doc, p].tobytes() != row.tobytes():
+                raise g.GateError(f"{f}: conflicting reference logits at {p}")
             ref_rows[(doc, p)] = row
     windows, flips, lines = [], [], []
+    seen = set()
     for line in pathlib.Path(a.manifest).read_text().split("\n"):
         if not line.strip() or line.startswith("#"):
             continue
         name, cls, doc, n = line.split()[:4]
         n = int(n)
-        ids = np.loadtxt(d / f"{doc}.ids", dtype=np.int64, ndmin=1)
+        ids = g.unsigned_trace(d / f"{doc}.ids")
+        if n < 1024 or len(ids) < n + 200 or (ids[:n + 200] >= a.vocab).any():
+            raise g.GateError(f"{name}: invalid cut or held-out labels")
         want = list(range(n - 1, n + 199))
-        _, arm = rows_of(d / f"arm-{doc}-{n}.f32", want)
-        npos, null = rows_of(d / f"null-{doc}-{n}.f32")
-        if npos.tolist() != want or arm.shape[0] != len(want):
-            raise SystemExit(f"{name}: arm / null rows are not positions {want[0]}..{want[-1]}")
+        if any((doc, p) in seen or (doc, p) not in ref_rows for p in want):
+            raise g.GateError(f"{name}: overlapping or missing reference rows")
+        seen.update((doc, p) for p in want)
+        arm_id, null_id = f"{policy}-{doc}-{n}", f"null-{doc}-{n}"
+        log = (d / f"{arm_id}.log").read_text()
+        trace = [(int(p), int(t)) for p, t in re.findall(r"^pos (\d+) in (\d+) ", log, re.M)]
+        if (re.findall(r"^prefill tokens=(\d+) rows=(\d+) ", log, re.M) != [(str(n), str(a.rows))] or
+                trace != [(p, int(ids[p])) for p in want]):
+            raise g.GateError(f"{name}: candidate width, cut or teacher inputs differ from the document")
+        _, arm = g.positioned_logits(d / f"{arm_id}.f32", a.vocab, want)
+        npos, null = g.positioned_logits(d / f"{null_id}.f32", a.vocab)
+        if npos.tolist() != want:
+            raise g.GateError(f"{name}: null positions differ from the document cut")
         st = {k: [] for k in ("kl", "agree", "nr", "nc", "hr", "hc", "nkl", "nagree", "nn")}
         for i, p in enumerate(want):
             ref = ref_rows[(doc, p)]
@@ -197,16 +220,23 @@ def gate(a):
             nkl, nag, _, nn, _, _ = compare(ref, null[i], lab)
             for k, v in zip(st, (kl, ag, nr, nc, hr, hc, nkl, nag, nn)):
                 st[k].append(v)
-        w = g.window_stats(name, st["kl"], st["agree"], st["nr"], st["nc"], [float(np.mean(st["nkl"]))],
+        null_kls = [float(np.mean(st["nkl"]))]
+        g.null_moved(name, null_kls)
+        w = g.window_stats(name, st["kl"], st["agree"], st["nr"], st["nc"], null_kls,
                            np.asarray(st["hr"], bool), np.asarray(st["hc"], bool), null_top1s=[float(np.mean(st["nagree"]))],
                            null_nlls=[np.asarray(st["nn"])], cls=cls)
-        fa, fn = receipt(d / f"arm-{doc}-{n}.err"), receipt(d / f"null-{doc}-{n}.err")
+        fa = receipt(g, d / f"{arm_id}.err", n + 199)
+        fn = receipt(g, d / f"{null_id}.err", 1024 + 199, null=True)
+        w["capture"] = {"doc": doc, "cut": n, "prompt_rows": a.rows, "vocab": a.vocab,
+                        "policy": "replay", "candidate_receipt": f"{arm_id}.err", "null_receipt": f"{null_id}.err"}
         f = {"cand": {"slots": fa["slots"], "ids": fa["ids"], "rate": fa["ids"] / fa["slots"]},
              "null": {"slots": fn["slots"], "ids": fn["ids"], "rate": fn["ids"] / fn["slots"]}}
         w["flips"] = f
         windows.append(w)
         flips.append(f)
-        lines.append(g.window_line(w, f))
+        lines.append(g.window_line(w, f, flip_scope="local replay"))
+    if not windows:
+        raise g.GateError("empty manifest")
     for x in lines:
         print(x)
     # R1: the shared flip-ratio check is defined on FREE-running arms against a null of the same length. Here both arms
@@ -216,12 +246,8 @@ def gate(a):
     print("local flips (arm / null, rate): " + "; ".join(
         f"{w['name']} {f['cand']['rate']:.4f}/{f['null']['rate']:.4f}={f['cand']['rate'] / max(f['null']['rate'], 1e-12):.2f}"
         for w, f in zip(windows, flips)))
-    try:
-        pooled = g.verdict(windows, flips if a.r1 else None)
-    except g.GateError as e:
-        print(f"no verdict: {e}")
-        return 2
-    print(g.pooled_line(pooled))
+    pooled = g.verdict(windows, flips if a.r1 else None)
+    print(g.pooled_line(pooled, flip_scope="local replay"))
     if a.json:
         pathlib.Path(a.json).write_text(json.dumps({"pooled": {k: v for k, v in pooled.items()},
                                                     "windows": [{k: v for k, v in w.items() if k != "_rows"} for w in windows]},
@@ -250,6 +276,8 @@ def main(argv=None):
     s = sub.add_parser("gate")
     s.add_argument("dir")
     s.add_argument("manifest")
+    s.add_argument("--rows", type=int, default=2048, help="candidate prompt width from long_gate.sh arm")
+    s.add_argument("--vocab", type=int, default=120832, help="declared vocabulary width of each FP32 row")
     s.add_argument("--gate-v2", default=str(pathlib.Path(__file__).resolve().parents[3] / "tools/strix-gate/gate_v2.py"))
     s.add_argument("--json")
     s.add_argument("--r1", action="store_true", help="apply the shared flip-ratio limit to the local flips")

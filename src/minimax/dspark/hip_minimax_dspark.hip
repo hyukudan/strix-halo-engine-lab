@@ -678,6 +678,8 @@ struct DeviceDrafter::PackedReply {
 };
 
 DeviceDrafter::DeviceDrafter(const Weights& host, Options options) : opt_(options) {
+    namespace osplit = ::strix::spec::dspark::output_split;
+    if (opt_.split != osplit::Set::none && opt_.split_rank >= kSplitWorld) throw std::invalid_argument("dspark: split rank must be 0 or 1");
     int dev = 0, warp = 0;
     hip_ok(hipGetDevice(&dev), "device");
     hip_ok(hipDeviceGetAttribute(&warp, hipDeviceAttributeWarpSize, dev), "warp size");
@@ -699,6 +701,15 @@ DeviceDrafter::DeviceDrafter(const Weights& host, Options options) : opt_(option
         const std::size_t n = static_cast<std::size_t>(m.outputs) * m.width;
         return Mxfp8Matrix{up8(m.codes, n), up8(m.scales, n / 32U), m.outputs, m.width};
     };
+    // Split placement: only this rank's output rows of a split kind (rows of codes [outputs][width], scales
+    // [outputs][width / 32]); the per-output arithmetic is unchanged, so the gathered outputs are the replicated ones.
+    const auto upmx_kind = [&](const Mxfp8Matrix& m, std::uint32_t kind) {
+        if (m.codes == nullptr || !osplit::splits(opt_.split, kind)) return upmx(m);
+        if (m.outputs % kSplitWorld != 0U) throw std::invalid_argument("dspark: a split linear needs an even output count");
+        const osplit::Range r = osplit::owned(m.outputs, opt_.split_rank, kSplitWorld);
+        const std::size_t w = m.width;
+        return upmx(Mxfp8Matrix{m.codes + r.first * w, m.scales + r.first * (w / 32U), r.count, m.width});
+    };
     dev_.fc = {up16(host.fc.bits, static_cast<std::size_t>(host.fc.outputs) * host.fc.width), host.fc.outputs, host.fc.width};
     dev_.hidden_norm = up16(host.hidden_norm, hidden);
     dev_.final_norm = up16(host.final_norm, hidden);
@@ -709,13 +720,13 @@ DeviceDrafter::DeviceDrafter(const Weights& host, Options options) : opt_(option
         d.post_norm = up16(s.post_norm, hidden);
         d.q_norm = up16(s.q_norm, head_dim);
         d.k_norm = up16(s.k_norm, head_dim);
-        d.q = upmx(s.q);
-        d.k = upmx(s.k);
-        d.v = upmx(s.v);
-        d.o = upmx(s.o);
-        d.gate = upmx(s.gate);
-        d.up = upmx(s.up);
-        d.down = upmx(s.down);
+        d.q = upmx_kind(s.q, osplit::q);
+        d.k = upmx_kind(s.k, osplit::k);
+        d.v = upmx_kind(s.v, osplit::v);
+        d.o = upmx_kind(s.o, osplit::o);
+        d.gate = upmx_kind(s.gate, osplit::gate);
+        d.up = upmx_kind(s.up, osplit::up);
+        d.down = upmx_kind(s.down, osplit::down);
     }
     dev_.markov_w1 = up16(host.markov_w1, static_cast<std::size_t>(vocab) * markov_rank);
     dev_.markov_w2 = up16(host.markov_w2, static_cast<std::size_t>(vocab) * markov_rank);
@@ -778,6 +789,41 @@ DeviceDrafter::~DeviceDrafter() {
 }
 
 void DeviceDrafter::device_synchronize() { hip_ok(hipDeviceSynchronize(), "device synchronize"); }
+
+void DeviceDrafter::set_linear_hook(LinearHook hook) {
+    if (hook && opt_.split != ::strix::spec::dspark::output_split::Set::none)
+        throw std::invalid_argument("dspark: a linear hook needs the replicated drafter (STRIX_MM_DSPARK_TP2=0)");
+    hook_ = std::move(hook);
+}
+
+void DeviceDrafter::set_linear_group_hook(LinearGroupHook hook) {
+    if (hook && opt_.split != ::strix::spec::dspark::output_split::Set::none)
+        throw std::invalid_argument("dspark: a linear hook needs the replicated drafter (STRIX_MM_DSPARK_TP2=0)");
+    group_hook_ = std::move(hook);
+}
+
+// Split placement (output_split.hpp): one exchange of the two [rows][n] halves, then each half into its owner's columns
+// of `full` [rows][2n] (two strided device copies; copies only, no arithmetic). `remote` is written on `st` by the
+// exchange, so the copies after it see the peer's half.
+void DeviceDrafter::gather_halves(float* local, float* remote, float* full, std::size_t rows, std::uint32_t n, hipStream_t st) {
+    if (!gather_) throw std::logic_error("dspark: split drafter without an output exchange");
+    const std::size_t half = static_cast<std::size_t>(n) * sizeof(float);
+    gather_(local, remote, rows * half, st);
+    ++split_exchanges_;
+    const std::uint32_t mine = opt_.split_rank, peer = 1U - opt_.split_rank;
+    hip_ok(hipMemcpy2DAsync(full + static_cast<std::size_t>(mine) * n, 2U * half, local, half, half, rows, hipMemcpyDeviceToDevice, st),
+           "split own half");
+    hip_ok(hipMemcpy2DAsync(full + static_cast<std::size_t>(peer) * n, 2U * half, remote, half, half, rows, hipMemcpyDeviceToDevice, st),
+           "split peer half");
+}
+
+void DeviceDrafter::split_linear(std::uint32_t layer, std::uint32_t kind, const float* x, std::size_t rows, float* local, float* remote,
+                                 float* full, hipStream_t st) {
+    const LayerWeights& w = dev_.layer[layer];
+    const Mxfp8Matrix* m[7] = {&w.q, &w.k, &w.v, &w.o, &w.gate, &w.up, &w.down};
+    linear(layer, kind, x, rows, local, st);  // this rank's outputs only: the matrix holds n rows
+    gather_halves(local, remote, full, rows, m[kind]->outputs, st);
+}
 
 void DeviceDrafter::mxfp8_linear(const Mxfp8Matrix& w, const float* x, std::size_t rows, float* out, hipStream_t st) const {
     const dim3 grid(blocks_of(w.outputs, 8)), threads(256);
@@ -1019,10 +1065,21 @@ void DeviceDrafter::forward_blocks(std::span<const BlockInput> lanes, const std:
     if (rows > live_rows)
         hip_ok(hipMemsetAsync(r_ + live_rows * hidden, 0, (rows - live_rows) * hidden * sizeof(float), st), "block padding");
     const std::size_t nr = rows * hidden;
+    namespace osplit = ::strix::spec::dspark::output_split;
+    // Split placement: q and o (set all) and gate / up / down (sets all, mlp) as this rank's output halves, gathered.
+    // Scratch for the halves (no new memory): q -> att_ (before attention writes it), o -> gate_ (before the MLP),
+    // gate | up -> up_, down -> x_ (after gate / up read it). Every gathered activation equals the replicated one.
+    const bool split_q = osplit::splits(opt_.split, osplit::q), split_mlp = osplit::splits(opt_.split, osplit::gate);
+    if (opt_.split != osplit::Set::none && !gather_) throw std::logic_error("dspark: split drafter without an output exchange");
     for (std::uint32_t L = 0; L < layers; ++L) {
         const LayerWeights& w = dev_.layer[L];
         rms_norm(r_, w.input_norm, rows, x_, st);
-        linear_group(L, {lin_q, lin_k, lin_v}, x_, rows, {q_, kb_, vb_}, st);
+        if (split_q) {
+            split_linear(L, lin_q, x_, rows, att_, att_ + rows * (q_width / 2U), q_, st);
+            linear_group(L, {lin_k, lin_v}, x_, rows, {kb_, vb_}, st);
+        } else {
+            linear_group(L, {lin_q, lin_k, lin_v}, x_, rows, {q_, kb_, vb_}, st);
+        }
         for (std::size_t i = 0; i < lanes.size(); ++i) {
             const auto slot = lanes[i].slot;
             const auto position = lanes[i].position;
@@ -1076,14 +1133,27 @@ void DeviceDrafter::forward_blocks(std::span<const BlockInput> lanes, const std:
         if (rows > live_rows)
             hip_ok(hipMemsetAsync(att_ + live_rows * q_width, 0, (rows - live_rows) * q_width * sizeof(float), st),
                    "block attention padding");
-        linear(L, lin_o, att_, rows, o_, st);
+        if (split_q) split_linear(L, lin_o, att_, rows, gate_, gate_ + rows * (hidden / 2U), o_, st);
+        else linear(L, lin_o, att_, rows, o_, st);
         hipLaunchKernelGGL(core::pointwise::contiguous_kernel<256>, dim3(blocks_of(nr, 256)), dim3(256), 0, st,
                            nr, core::pointwise::NativeAdd{r_, o_, r_});
         rms_norm(r_, w.post_norm, rows, x_, st);
-        linear_group(L, {lin_gate, lin_up}, x_, rows, {gate_, up_}, st);
-        hipLaunchKernelGGL(swiglu_kernel, dim3(blocks_of(rows * inter, 256)), dim3(256), 0, st, gate_, up_,
-                           rows * inter);
-        linear(L, lin_down, gate_, rows, o_, st);
+        if (split_mlp) {
+            // SwiGLU is elementwise: the gate / up halves give this rank's half of the activation, gathered into gate_.
+            constexpr std::uint32_t n = inter / 2U;
+            float* const gh = up_;
+            float* const uh = up_ + rows * n;
+            linear(L, lin_gate, x_, rows, gh, st);
+            linear(L, lin_up, x_, rows, uh, st);
+            hipLaunchKernelGGL(swiglu_kernel, dim3(blocks_of(rows * n, 256)), dim3(256), 0, st, gh, uh, rows * n);
+            gather_halves(gh, uh, gate_, rows, n, st);
+            split_linear(L, lin_down, gate_, rows, x_, x_ + rows * (hidden / 2U), o_, st);
+        } else {
+            linear_group(L, {lin_gate, lin_up}, x_, rows, {gate_, up_}, st);
+            hipLaunchKernelGGL(swiglu_kernel, dim3(blocks_of(rows * inter, 256)), dim3(256), 0, st, gate_, up_,
+                               rows * inter);
+            linear(L, lin_down, gate_, rows, o_, st);
+        }
         hipLaunchKernelGGL(core::pointwise::contiguous_kernel<256>, dim3(blocks_of(nr, 256)), dim3(256), 0, st,
                            nr, core::pointwise::NativeAdd{r_, o_, r_});
     }

@@ -2,8 +2,9 @@
 // Resident step table of a streamed rot layer (grouped_iu4a4_csr.hpp, stream_image) built from stored GGUF expert banks, for
 // a model whose recipe has no calibrated smoothing fold (the loader of the Qwen images does the same with its folds in
 // hip_moe_w4a4_images.cpp). Host, setup only: each expert's rows are dequantised by the format's reference arithmetic
-// (strix::ggml_dequant), requantised by build_matrix under the policy's weight rule, and only the steps are kept; the codes
-// of that build are discarded (the pass encodes them again from the stored experts at these steps, bitwise the same).
+// (strix::ggml_dequant) and rotated, and only the steps of build_matrix under the policy's weight rule are computed
+// (build_steps: no codes; the pass encodes them from the stored experts at these steps, bitwise the resident build). The
+// device form of the same table is grouped_iu4a4_csr::hip::enqueue_stream_gguf_steps (no host copy of the experts).
 #include "moe_core/grouped_iu4a4_csr.hpp"
 #include "strix/ggml_dequant.hpp"
 
@@ -36,7 +37,6 @@ template <class Fetch>
         try {
             std::vector<std::byte> raw;
             std::vector<float> w[3];
-            std::vector<std::uint8_t> sink;
             const auto dequant = [&](unsigned m, unsigned e, unsigned k, unsigned n, std::size_t row_bytes, std::uint32_t type) {
                 raw.resize(std::size_t{n} * row_bytes);
                 fetch(m, e, std::span<std::byte>(raw.data(), raw.size()));
@@ -48,16 +48,14 @@ template <class Fetch>
             for (unsigned e = next.fetch_add(1U); e < experts; e = next.fetch_add(1U)) {
                 dequant(0U, e, hidden, inter, gu_row, gate_up_type);
                 dequant(1U, e, hidden, inter, gu_row, gate_up_type);
-                sink.assign(grouped_iu4_g64::code_bytes(hidden, 2U * inter), 0U);
-                build_matrix([&](unsigned r, float* out) {
+                build_steps([&](unsigned r, float* out) {
                     const float* from = (r < inter ? w[0].data() : w[1].data()) + std::size_t{r < inter ? r : r - inter} * hidden;
                     std::copy_n(from, hidden, out);
-                }, hidden, 2U * inter, inter, rule, sink.data(), steps.data() + std::size_t{e} * gu_steps);
+                }, hidden, 2U * inter, inter, rule, steps.data() + std::size_t{e} * gu_steps);
                 if (!down) continue;
                 dequant(2U, e, inter, hidden, dn_row, down_type);
-                sink.assign(grouped_iu4_g64::code_bytes(inter, hidden), 0U);
-                build_matrix([&](unsigned r, float* out) { std::copy_n(w[2].data() + std::size_t{r} * inter, inter, out); }, inter, hidden,
-                             0U, rule, sink.data(), steps.data() + std::size_t{experts} * gu_steps + std::size_t{e} * dn_steps);
+                build_steps([&](unsigned r, float* out) { std::copy_n(w[2].data() + std::size_t{r} * inter, inter, out); }, inter, hidden,
+                            0U, rule, steps.data() + std::size_t{experts} * gu_steps + std::size_t{e} * dn_steps);
             }
         } catch (...) {
             const std::lock_guard lock(failure_mutex);

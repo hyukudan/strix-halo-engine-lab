@@ -1,4 +1,5 @@
 #include "runtime.hpp"
+#include "cohort_decoder.hpp"
 #include "strix/device/hip_gate.hpp"
 #ifdef STRIX_GEMMA4_INTEL_BACKEND
 #include "intel/core/reference.hpp"
@@ -13,12 +14,14 @@
 #include "strix/spec/draft/speculation_default.hpp"
 #include "strix/model_data/nemotron_3_5_bolt_e4b.hpp"
 #include "strix/spec/draft/drafter_source.hpp"
+#include "strix/option_value.hpp"
 #include "strix/serve/sampling_cli.hpp"
 
-#include <charconv>
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <string_view>
+#include <vector>
 #include "strix/env_flags.hpp"
 #ifdef STRIX_GEMMA4_DEVICE_BACKEND
 #include "device/hip_cost_identity.hpp"
@@ -31,36 +34,42 @@ LinearRecipe cuda_projection();
 void bind_cuda_cli(int&, char**);
 #endif
 
-// Both executable shells share the backend selection at the device gate.
-void bind_main_device(int& argc, char** argv) {
-    bool cuda = false, inspect = false;
+namespace {
+struct MainSelection {
+    std::string_view backend;
+    bool inspect = false;
+};
+MainSelection main_selection(int argc, char** argv) {
+    MainSelection selection;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
-        if (arg == "--backend" && i + 1 < argc) cuda = std::string_view(argv[++i]) == "cuda";
-        inspect |= arg == "--help" || arg == "--print-effective-config" || arg == "--deploy-check";
+        if (arg == "--backend" && i + 1 < argc) selection.backend = argv[++i];
+        selection.inspect |= arg == "--help" || arg == "--print-effective-config" || arg == "--deploy-check";
     }
-    if (!cuda) {
+    return selection;
+}
+} // namespace
+
+// Both executable shells share the backend selection at the device gate.
+void bind_main_device(int& argc, char** argv) {
+    const auto selection = main_selection(argc, argv);
+    // The Intel reference binds the selected physical device when opened.
+    // Leave its flags for parse_options, including on inspection-only paths.
+    if (selection.backend == "intel") return;
+    if (selection.backend != "cuda") {
         device::bind_hip_main(argc, argv);
         return;
     }
 #ifdef STRIX_GEMMA4_CUDA_BACKEND
-    if (!inspect) {
+    if (!selection.inspect) {
         bind_cuda_cli(argc, argv);
         return;
     }
-#else
-    (void)inspect;
 #endif
     (void)device::take_command_line(argc, argv);
 }
 namespace {
 namespace draft_data = model_data::nemotron_3_5_bolt_e4b::drafter::policy;
-std::uint64_t unsigned_number(const std::string& value) {
-    std::uint64_t n = 0;
-    const auto [end,error] = std::from_chars(value.data(),value.data()+value.size(),n);
-    if (error != std::errc{} || end != value.data()+value.size()) throw std::invalid_argument("invalid unsigned option value");
-    return n;
-}
 class MetadataBackend final : public Backend {
 public:
     MetadataBackend(std::unique_ptr<Backend> backend, strix::serve::Json metadata)
@@ -80,14 +89,14 @@ public:
     std::size_t prefill_chunk_rows() const override { return backend_->prefill_chunk_rows(); }
     bool prefill_matches_decode() const override { return backend_->prefill_matches_decode(); }
     bool defer_prefill_draft_hidden() const override { return backend_->defer_prefill_draft_hidden(); }
-    PrefillRows prefill_rows(KvTxn& transaction, std::span<const std::uint32_t> tokens, HiddenDemand hidden, bool taps) override {
+    PrefillRows prefill_rows(KvTxn& transaction, std::span<const std::uint32_t> tokens, HiddenDemand hidden, spec::TapRequest taps) override {
         return backend_->prefill_rows(transaction,tokens,hidden,taps);
     }
     bool prefill_batch_supported() const override { return backend_->prefill_batch_supported(); }
     std::uint32_t prefill_batch_class(std::size_t rows, HiddenDemand hidden) const override {
         return backend_->prefill_batch_class(rows, hidden);
     }
-    std::vector<PrefillRows> prefill_rows_batch(std::span<const PrefillItem> items, HiddenDemand hidden, bool taps) override {
+    std::vector<PrefillRows> prefill_rows_batch(std::span<const PrefillItem> items, HiddenDemand hidden, spec::TapRequest taps) override {
         return backend_->prefill_rows_batch(items,hidden,taps);
     }
     bool head_logits(std::span<const float> hidden, std::vector<float>& logits) override {
@@ -206,16 +215,28 @@ DecodeAttentionBands server_decode_bands(const Options& o, DecodeRegimeProvider 
         return chosen && chosen->value == profile::dattn_form_value ? 2 : 0;
     };
 }
-Options parse_options(int argc, char** argv) {
+Options parse_options(int argc, char** argv, bool cohort) {
     Options o;
+    std::vector<char*> arguments;
+    if (main_selection(argc, argv).backend == "intel") {
+        // prepare_serve still inspects the original argument list after parsing.
+        arguments.assign(argv, argv + argc);
+        o.device_selection = device::take_command_line(argc, arguments.data());
+        argv = arguments.data();
+    }
     strix::serve::SamplingCli sampling;
     auto selected = profile::Name::standard;
     session::kv_precision::Request kv_request;
     bool dflash_given = false, draft_off = false, allow_pending = false, no_mtp = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
-        const auto value = [&]() -> std::string { if (++i == argc) throw std::invalid_argument("missing value for "+arg); return argv[i]; };
-        const auto number = [&](std::uint64_t maximum) { const auto n = unsigned_number(value()); if (n > maximum) throw std::invalid_argument("option outside range: "+arg); return n; };
+        const auto value = cli::value_after(argc, argv, i, cli::MissingValue::missing);
+        const auto number = [&](std::uint64_t maximum) {
+            const auto n = core::parse_number<std::uint64_t>(value());
+            if (!n) throw std::invalid_argument("invalid unsigned option value");
+            if (*n > maximum) throw std::invalid_argument("option outside range: " + arg);
+            return *n;
+        };
         if (session::kv_precision::take(argc, argv, i, kv_request)) continue;
         if (arg == "--model") o.model = value();
         else if (arg == "--deploy") o.deploy = value();
@@ -238,7 +259,7 @@ Options parse_options(int argc, char** argv) {
         else if (arg == "--bind") o.bind = value();
         else if (arg == "--port") o.port = std::uint16_t(number(65535));
         else if (arg == "--threads") o.threads = std::uint32_t(number(16));
-        else if (arg == "--streams" || arg == "--slots") o.streams = std::uint32_t(number(coordinator_slots())); // --slots: the name every server takes
+        else if (arg == "--streams" || arg == "--slots") o.streams = std::uint32_t(number(cohort ? Gemma4CohortDecoder::kPassRows : coordinator_slots())); // --slots: the name every server takes
         else if (arg == "--context") {
             // The shared serving name for the context capacity: positions of KV one request may hold (the native limit when absent).
             o.deployment_context = std::uint32_t(number(UINT32_MAX));
@@ -378,7 +399,7 @@ Runtime::Runtime(const Options& o) {
             throw std::invalid_argument("Intel reference requires the Gemma E4B Q8_0 GGUF contract");
         if (!o.draft.empty() || !o.draft_eagle.empty() || !o.draft_mtp.empty() || o.request.dflash == DraftMode::on)
             throw std::invalid_argument("Intel reference runs without a drafter");
-        if (!o.inspect) reference = intel::open_reference();
+        if (!o.inspect) reference = intel::open_reference(intel::reference_options(o.device_selection));
 #else
         throw std::invalid_argument("Intel reference backend is not built");
 #endif
@@ -391,7 +412,7 @@ Runtime::Runtime(const Options& o) {
     rope = load_rope_tables(o.rope); manifest.rope_hash = rope.view.hash;
     // The CLI and HTTP share admission and device residency. Inspection never opens a pack or initializes HIP.
     std::shared_ptr<const weight::rot_lut::family::Binding> rot_lut;
-    if (!rot_lut_family::pack_from_environment().empty()) {
+    if (rot_lut_requested(rot_lut_family::pack_from_environment())) {
         if (o.backend != "device" || pair_route_selected())
             throw std::invalid_argument("STRIX_ROT_LUT_PACK: Gemma4 requires the single-device HIP backend");
         if (!o.inspect)
@@ -435,7 +456,7 @@ Runtime::Runtime(const Options& o) {
 #endif
     }
     auto metadata = strix::serve::Json::object();
-    if (o.inspect && !rot_lut_family::pack_from_environment().empty())
+    if (o.inspect && rot_lut_requested(rot_lut_family::pack_from_environment()))
         metadata.set("rot_lut_admission","pending-inspection; pack unopened, no device work");
     if (!o.exl3_arm.empty()) {
         metadata.set("exl3_identity", exl3::active_identity());
@@ -550,7 +571,8 @@ Runtime::Runtime(const Options& o) {
     // or recorded. STRIX_PAGED_KV_MODE is refused by name (no decode attention launcher reads the shared pages);
     // STRIX_BLOCK_DRAFT_BURST / STRIX_PAGED_TRIGRAM_LOOKUP wrap each loaded draft arm's bounded seven-token proposal.
     if (!o.inspect) static_cast<void>(multipliers::require_paged_kv(o.profile.name));
-    if (!o.inspect) multipliers::require_unbound_levers(o.profile.name, std::cerr);  // STRIX_ROT_LUT_PACK: refused by name
+    if (!o.inspect) multipliers::require_unbound_levers(o.profile.name, std::cerr,
+        family_unbound::process_env(), bool(rot_lut));
     if (auto asked = multipliers::request(o.profile.name, o.backend);
         asked.burst != strix::spec::multipliers::BurstMode::off || asked.lookup != strix::lookup::PagedLookupMode::off) {
         if (!drafts && !block) asked.drafter_block = 0U;
@@ -592,15 +614,22 @@ Runtime::Runtime(const Options& o) {
     }
     metadata.set("profile",strix::serve::parse_json_unique(o.profile.json()));
     metadata.set("qualification",intel_selected ? "PENDING-HARDWARE" : o.profile.qualification());
-    metadata.set("feature_identity",features::freeze(manifest,
-        o.tokenizer.empty() ? std::string{} : metadata.find("tokenizer_hash")->as_string()).json());
+    if (backend->exact_prompt_state(backend->identity()))
+        metadata.set("feature_identity",features::freeze(manifest,
+            o.tokenizer.empty() ? std::string{} : metadata.find("tokenizer_hash")->as_string()).json());
     backend = std::make_unique<MetadataBackend>(std::move(backend),std::move(metadata));
 }
-ServePreparation prepare_serve(int argc,char** argv) {
+ServePreparation prepare_serve(int argc,char** argv,bool cohort) {
         ServePreparation prepared;
-        auto& options=prepared.options; options=parse_options(argc,argv);
+        auto& options=prepared.options; options=parse_options(argc,argv,cohort);
         options.decode_bands=server_decode_bands(options);
-        if (options.decode_bands) {
+        // Cohort lanes (including restored ones) use fixed startup arithmetic.
+        // Never install a one-lane resolver merely because the route came from the environment.
+        if (cohort && options.decode_bands) {
+            options.decode_bands={};
+            prepared.notices.emplace_back("cohort declines decode_bands; using fixed decode attention");
+            std::cerr << prepared.notices.back() << '\n';
+        } else if (options.decode_bands) {
             options.kv.note += "; global decode mirror resolved per request";
             auto line=std::string("g4-dattn-f2: resolved per request with the CLI band rows (")+std::string(profile::dattn_band_text)+")";
             std::cerr<<line<<'\n';
@@ -618,7 +647,11 @@ ServePreparation prepare_serve(int argc,char** argv) {
         if (streams_given) prepared.deployment_slots = options.streams;
         else if (options.backend == "cuda" && !strix::envcfg::lookup_unrecorded("STRIX_G4_SERVE_SLOTS"))
             prepared.deployment_slots = 1;  // explicit opt-in for unmeasured packed widths
-        if (options.backend == "cuda") options.streams = static_cast<std::uint32_t>(serve_slots(prepared.deployment_slots, true));
+        if (cohort && !options.help) {
+            const auto width=cohort_serve_slots(prepared.deployment_slots);
+            prepared.deployment_slots=static_cast<std::uint32_t>(width);
+            if (options.backend=="cuda" || !options.exl3_arm.empty()) options.streams=prepared.deployment_slots;
+        } else if (options.backend == "cuda") options.streams = static_cast<std::uint32_t>(serve_slots(prepared.deployment_slots, true));
         if (options.help) {
             report << "strix-gemma4-serve MODEL --rope-tables TABLE_DIR --tokenizer tokenizer.json [--backend host|device|intel|cuda] [--bind 127.0.0.1 --port 8080] [--dflash on|off|auto] [--draft-mtp DIR | --draft DRAFT.gguf --draft-rope TABLE.g4dr | --draft-eagle FILE] [--threads 1..16]\n"
                 "drafters: --draft-mtp DIR (Gemma-4-E4B-it MTP assistant: a drafter-mtp/ package or a model dir containing one; recommended),\n"
@@ -667,7 +700,11 @@ ServePreparation prepare_serve(int argc,char** argv) {
             for (const auto& entry : options.profile.entries)
                 if (entry.status == strix::gemma4::profile::Status::unqualified)
                     throw std::invalid_argument("deployment pending profile execution is not admitted");
-            if (!strix::deploy::pinned(spec,"slots") && streams_given) spec.slots = options.streams;
+            if (!strix::deploy::pinned(spec,"slots")) {
+                if (cohort && (streams_given || strix::envcfg::lookup_unrecorded("STRIX_G4_SERVE_SLOTS")))
+                    spec.slots = prepared.deployment_slots;
+                else if (streams_given) spec.slots = options.streams;
+            }
             const auto model = deployment_model(options.model);
             // --context (options.deployment_context before the plan replaces it) pins the context like --streams pins the slots.
             if (!strix::deploy::pinned(spec,"context")) spec.context = options.deployment_context ? options.deployment_context : model.max_context;

@@ -22,10 +22,11 @@ using chat_kit::truthy;
 
 // The template's special-token texts for one HYTK suffix.
 struct Spell {
-    explicit Spell(const std::string& suffix)
+    explicit Spell(const Hy4ChatDialect& dialect) : Spell(dialect.suffix, dialect.reasoning_end()) {}
+    Spell(const std::string& suffix, const std::string& close)
         : start(kBar + "hy_start" + suffix + kBarClose), middle(kBar + "hy_middle" + suffix + kBarClose),
           end(kBar + "hy_end" + suffix + kBarClose), think_begin("<think" + suffix + ">"),
-          think_end("</think" + suffix + ">"), calls_begin("<tool_calls" + suffix + ">"), calls_end("</tool_calls" + suffix + ">"),
+          think_end(close), calls_begin("<tool_calls" + suffix + ">"), calls_end("</tool_calls" + suffix + ">"),
           call_begin("<tool_call" + suffix + ">"), call_end("</tool_call" + suffix + ">"), key_begin("<arg_key" + suffix + ">"),
           key_end("</arg_key" + suffix + ">"), value_begin("<arg_value" + suffix + ">"), value_end("</arg_value" + suffix + ">"),
           response_begin("<tool_response" + suffix + ">"), response_end("</tool_response" + suffix + ">"),
@@ -186,7 +187,7 @@ std::string assistant_turn(const Json& message, bool keep_reasoning, std::vector
 }  // namespace
 
 std::string render_hy4_chat(const ChatTemplateInput& input, const Hy4ChatDialect& dialect) {
-    const Spell k(dialect.suffix);
+    const Spell k(dialect);
     std::string effort = "high";
     if (input.reasoning_effort) {
         effort = *input.reasoning_effort;
@@ -254,7 +255,7 @@ std::string render_hy4_chat(const ChatTemplateInput& input, const Hy4ChatDialect
 }
 
 AssistantOutput parse_hy4_output(const std::string& text, bool thinking, const Json& tools, const Hy4ChatDialect& dialect) {
-    const Spell k(dialect.suffix);
+    const Spell k(dialect);
     const chat_kit::KvToolGrammar grammar{k.think_end, k.calls_begin, k.call_begin, k.call_end,
                                           k.key_begin, k.key_end, k.value_begin, k.value_end};
     return chat_kit::parse_kv_tool_output(text, thinking, grammar, tools);

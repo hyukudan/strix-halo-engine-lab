@@ -1,4 +1,5 @@
 #include "strix/profiles/ds41_rtx.hpp"
+#include "strix/profile/multi_option.hpp"
 
 #include <cstdlib>
 #include <deque>
@@ -66,10 +67,10 @@ constexpr Lever kTable[] = {
     {.name = "engram_cache", .options = {{{"--engram-cache-mb", "*"}}},
      .value = {"on", "on", "on"}, .builtin = "on", .ready = all, .runnable = all, .kind = Kind::exact, .apps = replica,
      .source = "daf741e7: decode Engram rows from RAM after the first read (512 MB)", .identity = {{{"on", "v1"}, {"off", "v1"}}}},
-    // exact and PRO-qualified (about -5 % prompt time), wanted in every profile, but not on this branch yet: pending
-    {.name = "prompt_layer_major", .value = {"on", "on", "on"}, .builtin = "off", .ready = none, .runnable = none,
-     .kind = Kind::exact, .apps = replica, .baseline = false,
-     .source = "pending: owner review (layer-major exact prompt path, PRO-qualified exact, -5 %); not in this build", .identity = {{{"off", "v1"}, {"on", "v1"}}}},
+    // Environment only until full-target parity. --allow-pending alone must not enable it.
+    {.name = "prompt_layer_major", .env = "STRIX_DS41_REPLICA_WIDE_PREFILL", .value = {"on", "on", "on"}, .builtin = "off",
+     .ready = none, .runnable = none, .kind = Kind::exact, .apps = replica,
+     .source = "pending: grouped prompt sweep requires full-target parity", .identity = {{{"off", "v1"}, {"on", "sweep128-v1"}}}},
     // prefill service, exact (the same file bytes from pinned memory): file-tier layers stay pinned between requests
     {.name = "host_promote", .env = "STRIX_DS41_HOST_PROMOTE", .options = {{{"--host-promote", "on"}, {"--no-host-promote", "off"}}},
      .value = {"on", "on", "on"}, .builtin = "on", .ready = all, .runnable = all, .kind = Kind::exact, .apps = service,
@@ -85,35 +86,7 @@ constexpr Lever kTable[] = {
 
 using strix::profile::environment;
 
-void escape(std::string& out, std::string_view text) {
-    out += '"';
-    for (const char c : text) {
-        if (c == '"' || c == '\\') { out += '\\'; out += c; }
-        else if (static_cast<unsigned char>(c) < 0x20) {
-            constexpr char digits[] = "0123456789abcdef";
-            out += "\\u00"; out += digits[(c >> 4) & 15]; out += digits[c & 15];
-        } else out += c;
-    }
-    out += '"';
-}
-
-bool takes_value(std::string_view flag, std::span<const Lever> table) {
-    for (const auto& l : table)
-        for (const auto& o : l.options)
-            if (!o.flag.empty() && o.flag == flag) return o.value == "*";
-    return false;
-}
-
-std::string switches(const Lever& l) {
-    std::string s;
-    for (const auto& o : l.options) {
-        if (o.flag.empty()) continue;
-        if (!s.empty()) s += ' ';
-        s += o.flag;
-    }
-    if (!l.env.empty()) s += (s.empty() ? "" : " ") + std::string(l.env);
-    return s;
-}
+using strix::profile::multi_option::takes_value;
 }  // namespace
 
 std::span<const Lever> levers() { return kTable; }
@@ -177,55 +150,7 @@ std::vector<std::string> Resolution::pending() const {
     return out;
 }
 std::string Resolution::json(const std::function<std::string(std::string_view)>& effective) const {
-    std::string out = "{\"profile\":";
-    escape(out, profile::name(name));
-    out += ",\"app\":";
-    escape(out, app_name(app));
-    out += ",\"qualification\":";
-    escape(out, qualification());
-    out += allow_pending ? ",\"allow_pending\":true" : ",\"allow_pending\":false";
-    out += ",\"levers\":{";
-    std::string pend, unq;
-    bool first = true;
-    for (const auto& e : entries) {
-        if (!first) out += ',';
-        first = false;
-        escape(out, e.lever->name);
-        out += ":{\"value\":";
-        escape(out, e.value);
-        out += ",\"status\":";
-        escape(out, status_name(e.status));
-        if (!e.wanted.empty()) {
-            out += ",\"wanted\":";
-            escape(out, e.wanted);
-        }
-        if (effective) {
-            const auto v = effective(e.lever->name);
-            if (!v.empty()) {
-                out += ",\"effective\":";
-                escape(out, v);
-            }
-        }
-        out += ",\"switch\":";
-        escape(out, switches(*e.lever));
-        out += ",\"kind\":";
-        escape(out, kind_name(e.lever->kind));
-        out += ",\"source\":";
-        escape(out, e.lever->source);
-        if (!e.ladder.empty()) {
-            out += ",\"ladder\":";
-            escape(out, e.ladder);
-        }
-        out += '}';
-        std::string& list = e.status == Status::pending ? pend : unq;
-        if (e.status == Status::pending ||
-            strix::profile::qualification_status(e, "off") == strix::profile::Status::unqualified) {
-            if (!list.empty()) list += ',';
-            escape(list, e.lever->name);
-        }
-    }
-    out += "},\"pending\":[" + pend + "],\"unqualified\":[" + unq + "]}";
-    return out;
+    return strix::profile::multi_option::json(*this, effective);
 }
 
 strix::profile::ExecutionReceipt Resolution::host_receipt(strix::profile::NumericalIdentity identity) const {
@@ -318,6 +243,7 @@ Resolution resolve(Name profile, bool allow_pending, App app, const Inputs& inpu
                                               true, lever.baseline};
         const Lookup own_env = [&](const char*) -> const char* {
             if ((env_baseline && lever.baseline) || !own || !*own) return nullptr;
+            if (lever.name == "prompt_layer_major") return strix::envcfg::parse_flag(own, false) ? "on" : "off";
             return std::string_view(own) == "0" ? "off" : "on";
         };
         return Selected{strix::profile::resolve_default(row, env_baseline, own_env,
@@ -349,6 +275,9 @@ Resolution resolve(Name profile, bool allow_pending, App app, const Inputs& inpu
                 entry.status = Status::baseline_env;
             } else if (selected.source == strix::profile::DefaultSource::env) {
                 entry.status = Status::explicit_env;
+                // The exact schedule is a candidate until its first qualified column.
+                entry.explicit_outside_startup_scope = lever.name == "prompt_layer_major" &&
+                    entry.value != lever.builtin && !lever.ready[selected_column];
             } else if (wanted.empty()) {
                 return;  // the profile leaves it alone
             } else {

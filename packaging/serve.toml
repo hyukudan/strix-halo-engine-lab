@@ -1,6 +1,8 @@
-# Reserved configuration example. The packaged binaries do not currently read this file.
-# Configure Linux through STRIX_MODEL / STRIX_SERVE_ARGS in strix.env and Windows through serve.args.
-# strix-start.ps1 will use this file only if a future binary advertises --serve-config in --help.
+# Server configuration example.
+# - strix-hip-decode-token --serve-config FILE reads the nested [http] table below.
+# - strix-serve --serve-config FILE reads flat root keys (e.g. model, asset, bind, port, profile, backend);
+#   run `strix-serve --print-serve-config --serve-config FILE` to inspect expanded options.
+# - Linux systemd defaults read STRIX_MODEL / STRIX_SERVE_ARGS from strix.env; Windows uses serve.args.
 
 [http]
 serve = true

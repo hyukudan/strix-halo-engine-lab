@@ -7,6 +7,7 @@
 #include "strix/exec/descriptor.hpp"
 #include "strix/exec/route_counters.hpp"
 #include "strix/spec/lookup/mtp_context_draft.hpp"
+#include "strix/spec/draft/dual_sam_policy.hpp"
 #include "strix/spec/verify/mtp_selection_transaction.hpp"
 #include "strix/serve/cycle_receipt.hpp"
 #include "strix/serve/prefill_group.hpp"
@@ -14,7 +15,10 @@
 #include "strix/serve/prompt_piece.hpp"
 #include "strix/serve/row_budget.hpp"
 #include "strix/serve/short_first.hpp"
+#include "strix/serve/slot_draft_gate.hpp"
+#include "strix/serve/solo_prefill.hpp"
 #include "strix/session/slot_rows.hpp"
+#include "strix/session/prompt_leaf.hpp"
 #include "strix/session/embed_rows.hpp"
 #include "strix/serve/spec_lagged_commit.hpp"
 #include "strix/serve/step_planner.hpp"
@@ -292,6 +296,16 @@ struct CohortSampleWindow {
     return a;
 }
 
+// The rows of a greedy window kept by a rank that cannot see the request's stop ids: `keep` (greedy_window_keep) cut
+// at the first non-finite flag. A flagged row aborts the request only if plain greedy processes it, which a stop id
+// before it prevents, so the rows before the first flag are the part a rank may commit eagerly; a decoder keep inside
+// them is clean, and one that reaches the flagged row is the request abort. `flags` holds one word per window row.
+[[nodiscard]] inline std::uint32_t finite_window_keep(std::uint32_t keep, std::span<const std::uint32_t> flags) {
+    std::uint32_t n = 0;
+    while (n < keep && n < flags.size() && flags[n] == 0U) ++n;
+    return n;
+}
+
 // Model proposals selected by the lanes' arbiters. Each job has its own
 // speculative state and outputs. A backend may execute the jobs together.
 struct CohortChainDraft {
@@ -368,6 +382,16 @@ public:
     // Completed target round, including any independently verified lanes.
     virtual void trace_decode_round(std::uint64_t, const CohortVerifyWork&, std::size_t, unsigned) const {}
     [[nodiscard]] virtual bool supports_final_logits() const { return false; }
+    // A nonzero plan certifies complete, synchronous pre-policy FP32 scores
+    // and a restorable prompt image including every continuation and draft
+    // plane. The cache belongs to one backend instance. Change generation
+    // before replacing assets, topology, layout, arithmetic or replay state.
+    struct PromptLeafPlan {
+        std::uint64_t generation = 0;
+        std::uint32_t vocabulary = 0;
+        const char* topology = "single";
+    };
+    [[nodiscard]] virtual PromptLeafPlan prompt_leaf_plan() const { return {}; }
     // Between verify and commit, reads the final row of a sampled lane from the pending window.
     // The returned span is valid until the next backend call.
     virtual std::span<const float> read_final_logits(std::uint32_t lane);
@@ -569,6 +593,9 @@ public:
     // them was kept. Default false: never called.
     [[nodiscard]] virtual bool reads_window_rows() const { return false; }
     [[nodiscard]] virtual bool reads_mixed_window_rows() const { return reads_window_rows(); }
+    // A device sampler may decide a whole window without exposing its logits. Host policies require
+    // read_row_logits for every reachable row, with the same FP32 scores as a one-row verify.
+    [[nodiscard]] virtual bool reads_host_window_rows() const { return false; }
     // Zero means the route retains every scored row in its ordinary round.
     // A nonzero limit permits sampled windows when the round fits one score image.
     [[nodiscard]] virtual std::uint32_t max_scored_verify_rows() const { return 0U; }
@@ -578,12 +605,20 @@ public:
     virtual std::span<const float> read_row_logits(std::uint32_t lane, std::uint32_t row);
     virtual std::uint32_t sample_row(std::uint32_t lane, std::uint32_t row, TokenSampler& sampler,
                                      std::uint64_t position);
+    // Opt in only for exact, isolated forks including recurrent and draft
+    // state. False leaves the fresh destination ready for ordinary prefill.
+    virtual bool supports_lane_fork() const { return false; }
+    virtual bool fork_lane_from(std::uint32_t /*src*/, std::uint32_t /*dst*/, std::uint64_t /*rows*/) {
+        return false;
+    }
+
     // Retained prefixes (the backend's own prefix store). Before a lane's first prompt rows: restores the longest
     // retained prefix of `prompt` into the lane and returns its rows, at most prompt.size() - 1 (0 = none: the lane then
     // starts with prefill(first = true)). The lane's state after restore(n) equals prefill(prompt[0, n), first = true).
     // When prefill_emits_first() is true it may return prompt.size(): the whole prompt is restored, no prefill runs, and
     // prefill_top / read_final_logits then serve the prompt's last row as if prefill had just read it.
     [[nodiscard]] virtual std::uint64_t restore(std::uint32_t lane, std::span<const std::uint32_t> prompt);
+    [[nodiscard]] virtual bool may_restore_prefix() const { return false; }
     // A finished request's committed tokens (its prompt, then its emitted ids but the last), before release(lane); the
     // backend may retain them for a later restore. Not called for refused or cancelled requests.
     virtual void capture(std::uint32_t lane, std::span<const std::uint32_t> committed);
@@ -732,6 +767,10 @@ public:
     // sample_row with the ids it decided and does not count them again: the decision is recorded exactly once and the
     // sampler's stats and receipt stay the decoder's. Default: no-op (sampling stays sample_final / read logits).
     virtual void bind_sampler(std::uint32_t lane, const std::shared_ptr<TokenSampler>& sampler);
+    // A host selector may own sampling itself. Retain the final prompt scores for its first
+    // decision even when there is no separate sampler. Like bind_sampler, this is local to
+    // the deciding rank, before restore / prefill, and ends at release.
+    virtual void bind_score_selection(std::uint32_t /*lane*/) {}
     // The lane's output selection (requests with a selection that does not read logits). At admission, after
     // bind_sampler and before restore / prefill. Returning true: the backend selects inside its own forwards, as its
     // single-request route does (the prompt's final row through the engine's row selector, each verify window through
@@ -739,9 +778,12 @@ public:
     // publish once the rows are committed). The decoder then neither resets, selects nor seals that selection: the
     // first id is prefill_top, a window's kept rows are the first pass_selection(lane).rows ids of the group's top, and
     // a window that decided no row ends the request with pass_selection(lane).refusal. Default false: the decoder
-    // selects (select_greedy_window over the rows' greedy ids).
+    // selects (select_greedy_window over the rows' greedy ids). `stop` is the request's stop ids (CohortRequest::stop;
+    // a backend copies what it keeps): a backend's window selection stops at the first selected stop id, as the engine's
+    // single-request route does, so a selection never decides a row after its terminal id.
     virtual bool bind_selection(std::uint32_t lane, std::uint64_t request_id,
-                                const std::shared_ptr<MtpSelectionTransaction>& selection);
+                                const std::shared_ptr<MtpSelectionTransaction>& selection,
+                                std::span<const std::uint32_t> stop);
     // Between verify and commit, for a lane whose selection the backend runs (bind_selection true): the rows its
     // selection decided (a prefix of the group; rows after a corrected draft are not decided) and, when it stopped on
     // a policy refusal, the refusal's text.
@@ -821,18 +863,24 @@ public:
     // capture_lane freezes the lane's committed rows [0, rows) and every recurrent / conv / draft piece the next row
     // reads, as an immutable owner that outlives the lane (a later restore into ANY lane of this backend). `purpose`
     // view = a borrowed read of the live lane (no copy required); resume / prompt = a frozen copy. The decoder calls
-    // it only at a step boundary (no window in flight), where the lane holds exactly `rows` committed rows.
+    // it only at a step boundary (no window in flight). Fixed-size positional backends can also capture an
+    // aligned leading prefix of the committed rows.
     // restore_lane installs such a state into a FRESH lane (released or never used) as one transaction: true = the
     // lane now equals prefill(tokens[0, rows), first = true); false = declined, the lane is untouched; a throw leaves
     // the lane unusable until release(lane). decode_rows_reusable: whether rows that decode / verify windows committed
-    // equal the rows a prefill of the same tokens writes (bitwise); false = only prompt-boundary checkpoints are kept,
-    // never a state holding reply rows (complete-turn snapshots need true).
+    // equal the rows a prefill of the same tokens writes (bitwise). A fixed-size positional backend may keep a
+    // complete turn with non-reusable reply rows only if it certifies the leading prefill rows separately.
     enum class LaneStatePurpose : std::uint32_t { view = 0, resume = 1, prompt = 2 };
     [[nodiscard]] virtual bool lane_state_supported() const { return false; }
     [[nodiscard]] virtual session::RankState capture_lane(std::uint32_t lane, std::uint64_t rows,
                                                           LaneStatePurpose purpose);
     [[nodiscard]] virtual bool restore_lane(std::uint32_t lane, const session::RankState& state, std::uint64_t rows);
     [[nodiscard]] virtual bool decode_rows_reusable() const { return false; }
+    // A read-only upper bound for fixed_prefill_row_bytes. Unknown provenance is a miss.
+    [[nodiscard]] virtual std::uint64_t lane_prefill_rows(const session::RankState&) const { return 0U; }
+    // A phase-sensitive decoder may reuse only a leading part of a turn as
+    // prompt input. Bound both the token index and the captured lane image.
+    [[nodiscard]] virtual std::uint64_t lane_reuse_limit(std::uint32_t) const { return UINT64_MAX; }
     // Rows a lane-state restore may end at so the lane's next prefill tiles like the cold one (ids equal the cold
     // run): the home cuts a restored prefix to a multiple of it. 1 = any row.
     [[nodiscard]] virtual std::uint64_t lane_restore_alignment() const { return 1U; }
@@ -843,6 +891,9 @@ public:
     [[nodiscard]] virtual bool lane_state_files() const { return false; }
     virtual void save_lane_state(const session::RankState& state, const std::string& file);
     [[nodiscard]] virtual session::RankState load_lane_state(const std::string& file);
+    // The files save_lane_state(state, file) has completed on this rank when it returns (a pair names its own rank's
+    // share). The home digests them into the saved turn's manifest and checks them again before load_lane_state.
+    [[nodiscard]] virtual std::vector<std::string> lane_state_local_files(const std::string& file) const { return {file}; }
     // Read-only score for a free physical lane. Report only rows restore() can safely reuse for these traits.
     // Zero opts out. The query must neither bind the lane nor trigger a backend operation.
     [[nodiscard]] virtual std::uint64_t resident_prefix_rows(std::uint32_t, std::span<const std::uint32_t>,
@@ -885,6 +936,16 @@ public:
     // Before the lane's first prompt row (after bind_lane): rows of `request.prompt` restored into `lane`, at most
     // prompt.size() - 1 (0 = none: the lane prefills from row 0). Throws = the request fails at admission.
     virtual std::uint64_t admit(std::uint32_t lane, const CohortRequest& request) = 0;
+    // The full-prompt exception returns the leased row together with P. A
+    // miss follows the ordinary admission path with its P-1 ceiling.
+    virtual std::uint64_t admit_with_leaf(std::uint32_t lane, const CohortRequest& request,
+            const session::PromptLeafKey&, std::shared_ptr<const session::PromptLeaf>&) {
+        return admit(lane, request);
+    }
+    virtual void prompt_leaf(std::uint32_t lane, const CohortRequest& request,
+            std::span<const std::uint32_t> committed, std::shared_ptr<const session::PromptLeaf>) noexcept {
+        prompt_read(lane, request, committed);
+    }
     // The lane's prompt rows were all read and no decode row is committed yet: `committed` = prompt[0, rows) the lane
     // holds. A progress checkpoint may capture it. Never throws (a failed checkpoint is the home's own accounting).
     virtual void prompt_read(std::uint32_t lane, const CohortRequest& request,
@@ -906,6 +967,7 @@ struct CohortRequest {
     // The sampler's options for a sampled request (request identity, acceptance). An engine that replaces its own
     // job sampler passes the options that sampler would have had, so a seeded request keeps its draws.
     TokenSamplerOptions sampler_options{};
+    std::shared_ptr<SamplingHistory> sampling_history{};
     std::function<bool()> cancelled = {};
     std::function<void(std::uint64_t)> prefilled = {}; // completed prompt rows before the anchor
     // Called after the backend commits, with the emitted prefix through stop.
@@ -914,13 +976,18 @@ struct CohortRequest {
     // Retained prefixes: reuse = may start from the backend's retained prefix (restore); retain = the finished
     // request's committed tokens are offered to the backend (capture).
     bool reuse = true, retain = true;
-    // Output selection (JSON constraint, thinking budget): a shared selection transaction (null = plain greedy or
-    // sampling). selection_reads_logits = false: the policy is decided from the rows' greedy ids
-    // (select_greedy_window), the lane keeps its drafts. true: it reads the lane's final logits, so the lane runs one
-    // row per step and the backend must read final logits. Greedy requests only. A policy refusal
-    // (MtpSelectionError) ends the request with that error.
+    // Output selection (JSON constraint, thinking budget, logit transform). The transaction owns any sampling.
+    // With selection_reads_logits the policy reads each reached row's scores on a reads_host_window_rows
+    // backend, or runs one row per step with read_final_logits. Otherwise it selects from greedy ids.
+    // A policy refusal (MtpSelectionError) ends the request with that error.
     std::shared_ptr<MtpSelectionTransaction> selection = {};
     bool selection_reads_logits = false;
+    // Resolve only after the policy has taken ownership of any sampler. A
+    // serial selection consumes one final row, including at temperature zero.
+    [[nodiscard]] CohortOutput resolved_output() const noexcept {
+        if (selection) return selection_reads_logits ? CohortOutput::scores : CohortOutput::greedy;
+        return token_sampling_enabled(sampling) ? CohortOutput::sampled : CohortOutput::greedy;
+    }
     // (Appended last, so positional initialisers of the leading fields stay valid.)
     // The engine's context ceiling: the most ids the lane can emit before its context is full (0 = none: a request
     // with prompt + max_tokens > max_positions is refused). When set, the request runs to min(max_tokens,
@@ -935,6 +1002,11 @@ struct CohortRequest {
     bool retain_resident_reply = true;
     std::string cache_conversation = {}; // label for backend prefix retention of a full-history request
     std::shared_ptr<const session::EmbedTable> embeds = {};
+    std::string cache_template = "rendered-ids-v1";
+    bool prompt_scores = false;  // a final row cannot satisfy prompt logprobs
+    std::function<double()> visible_age_ms{};  // negative for non-streaming consumers
+    // Unique per validated parallel job. Only siblings may fork this frontier.
+    std::shared_ptr<const std::size_t> fork_frontier = {};
 };
 
 struct CohortResult {
@@ -964,6 +1036,7 @@ struct CohortResult {
     // memory. The owner ends such a request with the failure reserved at its admission, never as a success without
     // its receipt (CohortSession: serve::deliver_completion).
     bool receipt_incomplete = false;
+    bool leaf_replayed = false;
 };
 
 struct CohortTimelineEvent {
@@ -1132,6 +1205,10 @@ struct CohortConfig {
     std::uint32_t burst_prefix_align = 0;
     std::uint64_t short_first_rows = 2048;
     PromptOrder prompt_order = PromptOrder::short_class;
+    // Unit of the eight-overtake starvation bound (short_first.hpp OvertakeUnit): one charge per overtaking request,
+    // so a prompt served in pieces ages a waiting prompt once, not once per piece. STRIX_SERVE_OVERTAKE_UNIT=step
+    // restores the incumbent charge per step. Scheduling only: no lane's ids change.
+    OvertakeUnit overtake_unit = OvertakeUnit::request;
     // Grouped prompts share the backend's admitted capacity. Beside decode
     // the ordinary policy uses one prompt slice. Rolling prefill can use the
     // certified one-pass arena when the prompt backlog exceeds that slice.
@@ -1212,6 +1289,8 @@ struct CohortConfig {
         LaneCostPolicy cost_policy = LaneCostPolicy::legacy;
         // A shared round proposer can span multiple physical target passes.
         bool round_proposer = false;
+        // Explicit host-only copy source with an optional model fallback.
+        spec::SamConfig dual_sam{};
     } lane_speculation;
     // Round drafting chosen per regime from measured cost (default on; enabled = false is the off switch). The verify
     // of a drafted round costs more than its plain step, and how much depends on the decoding lanes: a dense target
@@ -1281,6 +1360,11 @@ struct CohortConfig {
     // arithmetic (deterministic_mixed_rounds as bound, before its env override) on a backend whose mixed arithmetic
     // does not follow the row count: only then are the ids of both routes the same.
     bool wide_route_arbiter = false;
+    // A selection lane (constraint, penalty, bias, logprobs) rides a wide round as a one-row anchor next to at least
+    // one drafted greedy lane, as a sampled lane does, instead of sending every lane of the round to the narrow plan.
+    // Schedule only: the lane's rows are decided by the same host policy. STRIX_SERVE_WIDE_SELECTION_ANCHOR=0/1
+    // overrides at construction; false restores the round that any selection lane makes narrow.
+    bool wide_selection_anchors = true;
     // Let a mixed greedy verify decide each lane's prefix on the device.
     // STRIX_SERVE_DEVICE_GREEDY_PREFIX=0/1 overrides the engine's setting.
     bool device_greedy_prefix = false;
@@ -1323,6 +1407,12 @@ struct CohortConfig {
     // resident device at startup. Zero leaves the clock-free default.
     std::uint32_t round_calibration_vocabulary = 0U;
     std::shared_ptr<const LaneDepthCalibration> wide_verify_calibration{};
+    bool visible_prefill = false;
+    bool prompt_leaf_replay = false;  // STRIX_SERVE_PROMPT_LEAF, explicit pending device qualification
+    // Per-slot dynamic draft gate (strix/serve/slot_draft_gate.hpp): default off. When enabled, wide multi-lane
+    // rounds (>= min_lanes) admit drafts only for lanes whose EWMA first-draft acceptance beats the marginal
+    // verify + draft cost of an extra row. Scheduling only: emitted IDs are unchanged (EXACT holds).
+    SlotDraftGateConfig slot_draft_gate{};
 };
 
 // Resolve the shared startup override for the largest live cohort that may speculate lane by lane.
@@ -1381,6 +1471,11 @@ void bind_lane_spec_regime(CohortConfig& config, std::uint32_t measured_max_live
 // (a number >= 0) replaces the share (the off switch of a policy's share), STRIX_SERVE_STEP_TRACE=1 sets trace_steps.
 // STRIX_SERVE_PROMPT_PIECES=0 binds no pieces (whole prompt calls beside decoding lanes, the off switch of every binder).
 void bind_mixed_service(CohortConfig& config, MixedServicePieces pieces, PromptPieceRule rule, std::uint64_t chunk);
+// Solo-prefill parity (strix/serve/solo_prefill.hpp): while the policy binds, the unbounded slice is the whole slot (a
+// prompt read with no other lane decoding runs in the CLI geometry) and a prompt read beside decoding lanes runs in
+// pieces of policy.interleave_rows (bind_mixed_service, its STRIX_SERVE_PROMPT_PIECES=0 off switch included); else the
+// incumbent: every slice is policy.interleave_rows rows (the whole slot when 0). Sets prompt_slice and the pieces.
+void bind_solo_prefill(CohortConfig& config, const SoloPrefill& policy);
 
 // Rows of the next prompt slice of a lane with `left` prompt rows unread. `want` is the planner's grant, `unit` the
 // configured slice. A full grant on the final slice absorbs a remainder of up to `tail` rows (the backend's
@@ -1436,6 +1531,12 @@ public:
     // Drops the last drained batch (its ids and receipts); the reserved capacity stays.
     void release_drained() noexcept { drained_.clear(); }
     [[nodiscard]] bool has_finished() const noexcept { return !finished_.empty(); }
+    // Device owner only. A change of physical ownership cannot carry an
+    // unread verify across the boundary, even with stable lane membership.
+    void fence_ownership();
+    // Static upper bound for a prompt beside active decode, after schedule
+    // admission. The individual lane still has to pass the runtime checks.
+    [[nodiscard]] std::uint32_t phase_prompt_limit() const;
 
     [[nodiscard]] CycleCost cost() const;      // the cost the next plan uses (fit or prior)
     // The cost of a step of `lanes` decoding lanes from a set of observed steps. At a steady cohort size the lane count
@@ -1488,6 +1589,11 @@ public:
     [[nodiscard]] std::uint64_t burst_retries() const noexcept { return burst_retries_; }
     // Gap-bounded pieces whose predicted pass + decode round exceeded prompt_gap_ms (the floor or an indivisible piece
     // was the only choice), and the largest predicted excess (ms).
+    [[nodiscard]] bool visible_prefill() const noexcept { return config_.visible_prefill; }
+    [[nodiscard]] bool host_selection_windows() const {
+        return config_.max_draft != 0U && backend_.rows_per_round() > 1U &&
+            backend_.reads_host_window_rows() && (config_.context_draft || backend_.device_drafts());
+    }
     [[nodiscard]] std::uint64_t gap_overshoots() const noexcept { return gap_overshoots_; }
     [[nodiscard]] double gap_overshoot_ms() const noexcept { return gap_overshoot_ms_; }
     // Lone-lane speculation (CohortConfig::lane_speculation): speculator steps run, hand-overs to the round
@@ -1514,6 +1620,9 @@ public:
     // regime, and the receipt of the regime of `lanes` decoding lanes (empty when that regime never chose).
     // Rounds whose draft rows did not pay for the measured drafted-round premium (RoundRegime draft premium gate).
     [[nodiscard]] std::uint64_t premium_stripped_rounds() const noexcept { return premium_stripped_rounds_; }
+    [[nodiscard]] std::uint64_t slot_draft_gate_admitted_lanes() const noexcept { return slot_gate_admitted_; }
+    [[nodiscard]] std::uint64_t slot_draft_gate_gated_lanes() const noexcept { return slot_gate_gated_; }
+    [[nodiscard]] std::uint64_t slot_draft_gate_reprobes() const noexcept { return slot_gate_reprobes_; }
     [[nodiscard]] std::uint64_t round_arm_rounds(std::size_t arm) const noexcept { return arm < 3 ? round_arm_rounds_[arm] : 0U; }
     [[nodiscard]] std::string round_arms_receipt(std::uint32_t lanes) const;
     // Decode time (ms) still owed to decoding lanes for prompt time (CohortConfig::prompt_share).
@@ -1693,6 +1802,7 @@ private:
     std::uint64_t lane_select_steps_[2] = {0, 0};
     std::vector<std::unique_ptr<RoundRegime>> round_regimes_;  // index = decoding lanes of the round
     std::uint64_t premium_stripped_rounds_ = 0;  // rounds whose draft rows the draft premium gate dropped
+    std::uint64_t slot_gate_admitted_ = 0, slot_gate_gated_ = 0, slot_gate_reprobes_ = 0;
     std::uint64_t round_arm_rounds_[3] = {};
     CycleLedger::FitSums sums_{};  // observed decode steps: y = ms, r = physical rows, l = lanes (CycleLedger::fit)
 };

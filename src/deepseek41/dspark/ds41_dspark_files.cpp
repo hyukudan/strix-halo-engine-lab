@@ -1,9 +1,11 @@
 #include "strix/model_input.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_files.hpp"
 
+#include "strix/deepseek41_model.hpp"
 #include "strix/gguf_reader.hpp"
 
 #include <algorithm>
+#include <filesystem>
 #include <fstream>
 #include <span>
 #include <stdexcept>
@@ -20,13 +22,17 @@ std::vector<std::uint8_t> read_range(const std::string& path, std::uint64_t offs
     if (!file) throw std::runtime_error("short read in " + path);
     return out;
 }
-void load(LoadedWeights& m, const std::string& path, const std::vector<std::string>& names) {
-    const auto file = gguf::read_file(path);
+void load(LoadedWeights& m, const std::string& path, const gguf::FileInfo& file, const std::vector<std::string>& names) {
     for (const auto& name : names) {
         const auto it = std::find_if(file.tensors.begin(), file.tensors.end(), [&](const auto& t) { return t.name == name; });
         if (it == file.tensors.end()) throw std::runtime_error("missing tensor " + name);
         m.bytes[name] = read_range(path, it->absolute_offset, it->byte_size);
     }
+}
+std::string source_revision_of(const gguf::FileInfo& file) {
+    if (const auto* rev = file.find_metadata("general.source.revision"); rev != nullptr && rev->string_value)
+        return *rev->string_value;
+    return {};
 }
 std::span<const float> f32(const LoadedWeights& m, const std::string& name) {
     const auto& b = m.bytes.at(name);
@@ -45,7 +51,7 @@ Q8WeightGrid q8(const LoadedWeights& m, const std::string& name, std::uint32_t w
 
 } // namespace
 
-std::unique_ptr<LoadedWeights> load_weights(const std::string& target, const std::string& draft) {
+std::unique_ptr<LoadedWeights> load_weights(const std::string& target, const std::string& draft, bool borrow_target_embed) {
     auto m = std::make_unique<LoadedWeights>();
     const char* stage_names[] = {"hc_attn_fn.weight", "hc_attn_base.weight", "hc_attn_scale.weight", "attn_norm.weight", "hc_ffn_fn.weight",
                                  "hc_ffn_base.weight", "hc_ffn_scale.weight", "ffn_norm.weight", "attn_sinks.weight", "attn_q_a.weight",
@@ -57,8 +63,24 @@ std::unique_ptr<LoadedWeights> load_weights(const std::string& target, const std
                                    "mtp.2.markov_head.head.weight", "mtp.2.confidence_head.proj.weight"};
     for (int s = 0; s < 3; ++s)
         for (const char* n : stage_names) names.push_back("mtp." + std::to_string(s) + "." + n);
-    load(*m, draft, names);
-    load(*m, target, {"token_embd.weight", "output.weight"});
+    const auto target_file = gguf::read_file(target);
+    const auto draft_file = gguf::read_file(draft);
+    const std::string target_rev = source_revision_of(target_file);
+    const std::string draft_rev = source_revision_of(draft_file);
+    if (!deepseek41::pack_matches_base_revision(target_rev, target, draft_rev, draft))
+        throw std::invalid_argument("ds41 dspark: checkpoint source revision mismatch (target='" +
+                                    (target_rev.empty() ? std::filesystem::path(target).filename().string() : target_rev) +
+                                    "', draft='" +
+                                    (draft_rev.empty() ? std::filesystem::path(draft).filename().string() : draft_rev) + "')");
+    load(*m, draft, draft_file, names);
+    load(*m, target, target_file, {"output.weight"});
+    if (borrow_target_embed) {
+        const auto& tensors = target_file.tensors;
+        const auto it = std::find_if(tensors.begin(), tensors.end(), [](const auto& t) { return t.name == "token_embd.weight"; });
+        if (it == tensors.end() || it->ggml_type != 1U || it->dimensions != std::vector<std::uint64_t>{hidden, vocab} ||
+            it->byte_size != std::uint64_t{hidden} * vocab * sizeof(std::uint16_t))
+            throw std::runtime_error("DSpark requires the target F16 token embedding");
+    } else load(*m, target, target_file, {"token_embd.weight"});
     auto& w = m->weights;
     const auto& L = *m;
     w.main_proj = q8(L, "mtp.0.main_proj.weight", main_width);
@@ -67,7 +89,7 @@ std::unique_ptr<LoadedWeights> load_weights(const std::string& target, const std
     w.transition_token_embedding = f16(L, "mtp.2.markov_head.embed.weight", markov_rank);
     w.markov_head = f16(L, "mtp.2.markov_head.head.weight", markov_rank);
     w.confidence = f32(L, "mtp.2.confidence_head.proj.weight");
-    w.token_embd = f16(L, "token_embd.weight", hidden);
+    w.token_embd = borrow_target_embed ? F16Matrix{{}, hidden, vocab} : f16(L, "token_embd.weight", hidden);
     w.output = q8(L, "output.weight", hidden);
     for (std::uint32_t s = 0; s < stages; ++s) {
         const std::string p = "mtp." + std::to_string(s) + ".";
@@ -87,8 +109,14 @@ std::unique_ptr<LoadedWeights> load_weights(const std::string& target, const std
         st.shared.gate = L.bytes.at(p + "ffn_gate_shexp.weight"); st.shared.up = L.bytes.at(p + "ffn_up_shexp.weight");
         st.shared.down = L.bytes.at(p + "ffn_down_shexp.weight"); st.shared.hidden = hidden; st.shared.inter = inter;
         if (st.q_a.outputs != q_rank || st.q_b.outputs != q_width || st.kv.outputs != head_dim || st.out_a.outputs != o_width ||
-            st.out_b.outputs != hidden || st.router.size() != static_cast<std::size_t>(experts) * hidden)
+            st.out_b.outputs != hidden || st.router.size() % hidden != 0U)
             throw std::runtime_error("unexpected draft stage geometry");
+        // 128 experts, or a pruned sidecar stage: top_k .. 128 router rows with bias and routed tensors of that count
+        const std::size_t e = stage_experts(st);
+        const std::size_t gate_bytes = st.routed.gate_row_bytes() * inter, down_bytes = st.routed.down_row_bytes() * hidden;
+        if (e < top_k || e > max_experts || st.bias.size() != e || st.bias_image.size() != e || st.routed.gate.size() != e * gate_bytes ||
+            st.routed.up.size() != e * gate_bytes || st.routed.down.size() != e * down_bytes)
+            throw std::runtime_error("unexpected draft stage expert count");
     }
     if (w.main_proj.outputs != hidden || w.output.outputs != vocab || w.token_embd.outputs != vocab || w.markov_head.outputs != vocab ||
         w.confidence.size() != confidence_width)

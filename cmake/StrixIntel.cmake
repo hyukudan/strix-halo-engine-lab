@@ -79,12 +79,26 @@ if(BUILD_TESTING)
     add_test(NAME strix-intel-backend-host-tests COMMAND strix-intel-backend-host-tests)
     add_test(NAME strix-intel-dense-boundaries COMMAND strix-intel-backend-host-tests dense)
     add_test(NAME strix-intel-memory-boundaries COMMAND strix-intel-backend-host-tests memory)
+    add_test(NAME strix-intel-discovery COMMAND strix-intel-backend-host-tests discovery)
     add_test(NAME strix-intel-reference-admission COMMAND strix-intel-backend-host-tests reference)
     add_test(NAME strix-intel-linear-plan COMMAND strix-intel-backend-host-tests linear-plan)
+    foreach(_mode on off)
+        if(_mode STREQUAL "on")
+            set(_enable 1)
+            set(_bytes 65536)
+        else()
+            set(_enable 0)
+            set(_bytes 0)
+        endif()
+        add_test(NAME strix-intel-schedule-${_mode} COMMAND strix-intel-backend-host-tests schedule-${_mode})
+        set_tests_properties(strix-intel-schedule-${_mode} PROPERTIES ENVIRONMENT
+            "STRIX_INTEL_REFERENCE_BATCH=${_enable};STRIX_INTEL_REFERENCE_REUSE=${_enable};STRIX_INTEL_GATHER_IMAGE_BYTES=${_bytes};STRIX_INTEL_REFERENCE_STATS=${_enable}")
+    endforeach()
 
     # Compile the real exception boundary with a host-only SYCL fault double, never -fsycl.
     add_executable(strix-intel-sycl-boundary-tests
         ${_strix_intel_root}/tests/intel_backend_sycl_failures.cpp
+        ${_strix_intel_root}/tests/intel_reference_submission_tests.cpp
         ${_strix_intel_root}/tests/wfmt/intel_queue.cpp
         ${_strix_intel_root}/src/intel/core/reference.cpp
         ${_strix_intel_root}/src/intel/core/reference_sycl.cpp
@@ -103,8 +117,12 @@ if(BUILD_TESTING)
     if(COMMAND strix_target_warnings)
         strix_target_warnings(strix-intel-sycl-boundary-tests)
     endif()
-    foreach(_case async sync open queues)
+    foreach(_case async sync open queues completion)
         add_test(NAME strix-intel-sycl-${_case}-failures COMMAND strix-intel-sycl-boundary-tests ${_case})
     endforeach()
     add_test(NAME strix-intel-sycl-no-device COMMAND strix-intel-sycl-boundary-tests reference)
+    add_test(NAME strix-intel-sycl-selection COMMAND strix-intel-sycl-boundary-tests selection)
+    add_test(NAME strix-intel-reference-submission COMMAND strix-intel-sycl-boundary-tests submission)
+    add_test(NAME strix-intel-reference-drain COMMAND strix-intel-sycl-boundary-tests drain)
+    add_test(NAME strix-intel-reference-scratch COMMAND strix-intel-sycl-boundary-tests scratch)
 endif()

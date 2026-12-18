@@ -12,6 +12,7 @@
 //               A group's FP16 scale is chosen when its first column is reached, from the error-updated weights.
 // Invariants (tests/weight_lowbit_gptq_tests.cpp): with neither technique the bytes equal lowbit::encode_block; with a
 // diagonal H the feedback moves nothing; the result never depends on the thread count.
+#include "core/iu4_gptq.hpp"
 #include "strix/weight/host_lowbit.hpp"
 
 #include <algorithm>
@@ -89,25 +90,10 @@ inline void accumulate_second_moments(const float* x, std::size_t rows, std::siz
     }
 }
 
-// Lower Cholesky in place (row-major k x k, lower triangle read, upper zeroed); throws if not positive definite.
+// Lower Cholesky in place (row-major k x k, lower triangle read, upper zeroed); throws if not positive definite. The
+// shared blocked form (core/iu4_gptq.hpp): bitwise the column-by-column loop for every thread count.
 inline void cholesky_lower(std::vector<double>& a, std::size_t k, unsigned threads = 1U) {
-    for (std::size_t j = 0; j < k; ++j) {
-        double d = a[j * k + j];
-        for (std::size_t p = 0; p < j; ++p) d -= a[j * k + p] * a[j * k + p];
-        if (!(d > 0.0)) throw std::runtime_error("lowbit gptq: second moments not positive definite (raise damp)");
-        const double l = std::sqrt(d);
-        a[j * k + j] = l;
-        const std::size_t below = k - j - 1U;
-        detail::parallel_for(below, below >= 256U ? threads : 1U, [&](std::size_t t) {
-            const std::size_t i = j + 1U + t;
-            double s = a[i * k + j];
-            const double* ai = a.data() + i * k;
-            const double* aj = a.data() + j * k;
-            for (std::size_t p = 0; p < j; ++p) s -= ai[p] * aj[p];
-            a[i * k + j] = s / l;
-        });
-        for (std::size_t p = j + 1U; p < k; ++p) a[j * k + p] = 0.0;
-    }
+    core::gptq::cholesky_lower(a, k, threads);
 }
 
 // From H (lower triangle as accumulate_second_moments leaves it): U upper (row-major float) with H^-1 = U^T U after

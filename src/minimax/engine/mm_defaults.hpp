@@ -66,6 +66,7 @@ using Lookup = profile::Lookup;
 // The decode exchange can be absent, loaded for later use, or active at startup.
 enum class DecodeExchange { off, loaded, active };
 DecodeExchange decode_exchange(const Lookup& env);
+xport::ExchangeFormat decode_wire_format(const Lookup& env);  // decode_wire(env).format
 std::string_view decode_exchange_name(DecodeExchange mode);
 
 bool baseline(const Lookup& env);                 // STRIX_MM_BASELINE set and not 0
@@ -77,6 +78,7 @@ std::vector<Resolved> resolve(const Lookup& env);  // pure: same order as items(
 struct PrefillPolicy {
     std::map<std::string, std::string> canonical;  // expanded bundle switch and members (strix/fast_profile.hpp)
     bool fast_i4 = false;
+    bool rotated_w4a4 = false;  // streamed g32 expert images, separate from transient g64 fast_i4
     strix::core::LayerSet iu4_layers;
     unsigned msa_flash = 0;                        // 0 exact in-block kernel, 1 one-term BF16, 2 two-term operands
     unsigned msa_flash_requested = 0;              // selected before static execution guards
@@ -108,6 +110,18 @@ struct PrefillPolicy {
 // --profile fast or turbo, the block formats turbo; a baseline refuses both.
 inline constexpr strix::xport::PairWireBinding kPrefillWire{
     .engine = "minimax", .env = "STRIX_MINIMAX_XPORT_FMT", .formats = strix::xport::kPairJoinFormats};
+// STRIX_MM_DECODE_WIRE_BF16 = 0 | 1 (unset: 1 under --profile fast / turbo with the baseline off, else 0): the wire format of the TP2 decode joins (the attention and the MoE
+// half-sum of every layer through the decode exchanger), bound to the shared pair adapter (xport/pair_exchange_adapter
+// .hpp): 1 selects its bf16 row (FAST class, the same RNE operands as the prefill joins), admitted by resolve_pair_wire
+// (FAST / TURBO, baseline off). The identity prefix differs from kPrefillWire: the decode join is a separate numerical
+// choice with its own identity, "minimax-decode-xjoin-bf16-rne-v1".
+inline constexpr strix::xport::PairWireBinding kDecodeWire{
+    .engine = "minimax-decode", .env = "STRIX_MM_DECODE_WIRE_BF16",
+    .formats = std::span<const strix::xport::PairWireCapability>(strix::xport::kPairJoinFormats, 1)};
+inline constexpr std::string_view kDecodeWireIdentity = "minimax-decode-xjoin-bf16-rne-v1";
+// The one resolution of the decode wire (startup check, engine binding, effective config). Throws
+// std::invalid_argument for a value other than 0 / 1 and for an explicit 1 outside FAST / TURBO or under a baseline.
+strix::xport::PairWire decode_wire(const Lookup& env);
 // The one request for the prefill wire format: the engine switch when it is set, else STRIX_TP2_EXCHANGE_FMT (nullptr:
 // neither is set). Throws std::invalid_argument for a value the binding does not run, a tier or a baseline that does
 // not admit it, and when the two switches name different formats.
@@ -143,6 +157,9 @@ bool product_option(const std::string& a, const std::function<std::string()>& ne
 // Cache / receipt identity of the active prefill policies; empty with every governed row at its builtin and the EXL3
 // MoE format. This field's omission alone does not establish complete cache compatibility.
 std::string prefill_identity(const Lookup& env);
+// Numerical fields of the session-cache compatibility record: "prefill-policies" (prefill_identity, when non-empty) and
+// "decode-wire" (decode_wire identity, when packed). Empty on the EXACT / FP32 path, so its records are unchanged.
+std::map<std::string, std::string> session_cache_identity_fields(const Lookup& env);
 inline constexpr char kInvariantOrderId[] = "mmx-pf-linear-s1-v1";
 // STRIX_MM_PF_DENSE_TAIL_FIXED=1 (opt-in row of profile_table, read the same way by rank and serve; unset or 0 =
 // library tails, other values throw): with the invariant order the dense MLP tails also take the fixed order. Throws
@@ -210,6 +227,12 @@ struct SessionConfig {
     std::uint64_t ram_bytes = 0, disk_bytes = 0, max_parked = 8;
     std::string directory, reason, disk_reason, route;
 };
+// Cohort state is per-rank and shares the session RAM control. The caller
+// binds these producer fields to the verified loader snapshot and executable.
+std::map<std::string, std::string> cohort_cache_fields(const Cli&, const Lookup&, std::string pack_digest,
+                                                       std::uint64_t route, std::uint64_t alignment, std::uint32_t step_rows);
+std::uint64_t cohort_state_budget(const Lookup&, std::uint64_t cli_budget, std::uint64_t available = UINT64_MAX);
+
 // Resolve the startup vote without measuring resources or touching storage.
 // Runtime callers must set Cli::transport from the negotiated device exchange.
 SessionConfig session_policy(const Cli&, const Lookup&, bool explicit_cli = false);
@@ -223,6 +246,12 @@ Cli parse_cli(const std::string& app, const std::vector<std::string>& args);  //
 
 // Explicit organization options carried by the USB4 startup negotiation.
 std::uint16_t transport_capabilities(const std::string& transport, const Lookup& env);
+// HTTP startup default before STRIX_MM_PFX=on|load|off is applied by pfx::open.
+// Inspection supplies a lookup. Startup records the resolved flag in the process registry.
+bool serve_pfx_default(const Cli& cli, const Lookup& inspection = {});
+// The rank binary's default for the same module: on over USB4 outside baseline mode. One baseline rule with the
+// server (STRIX_MM_BASELINE set and not 0, or STRIX_BASELINE=1), so a baseline arm never keeps the module loaded.
+bool rank_pfx_default(std::string_view transport, const Lookup& inspection = {});
 
 // Canonical text, one key=value per line: CLI shape, route/build switches, every item and resolved serve policy.
 // Serve configuration validates scheduler and DSpark policy, independently of process environment export.
@@ -254,5 +283,10 @@ inline constexpr const char* kImplicitProductProfile = "fast";
 // names none (no '--profile' token, no inherited STRIX_MM_PRODUCT_PROFILE) and asks for no exact reference
 // (--baseline, STRIX_MM_BASELINE, STRIX_BASELINE, STRIX_MM_PREFILL_IDENTITY=fp32). Returns whether it exported.
 bool apply_implicit_profile(const std::string& app, int argc, char** argv);
+// App entry, before ANY resolver reads the environment (rank: before the layer-cut arguments, whose pair identity runs
+// prefill_policy()): exports the CLI words every resolver reads, '--profile NAME' / '--profile=NAME' (the CLI value
+// wins over an inherited STRIX_MM_PRODUCT_PROFILE) and '--baseline'. print_or_apply() calls it too (idempotent), so the
+// words reach the same values on every path. Returns whether it exported a product profile word.
+bool export_cli_words(int argc, char** argv);
 
 }  // namespace strix::minimax::defaults

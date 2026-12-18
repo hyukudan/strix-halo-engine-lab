@@ -225,7 +225,7 @@ N-row forward of the N-row tiled tail owner instead of the 8-row window; listed 
 span too short or cut by an edit for 32 may still fill 16). Every listed size needs a tail owner (all-rows heads and
 the multi-row head; `--known-prefix-tail-rows` must include each, the default tail set adds them); the sizes share
 one state snapshot. Rows are selected by the target's finite first-max rule; a full acceptance keeps the N committed
-rows and adopts the last as the pending row. A rejection (or an EOS before the last row) abandons the wide cycle: the
+rows and adopts the last as the pending row. By default a rejection or early EOS abandons the wide cycle. The
 snapshotted recurrent/convolution state and the session are restored, nothing is committed, the predictor is
 untouched, the drafter scores the proposal as a shadow (its rejected row lowers the long-unanimous cells), and the
 ordinary cycle runs instead (copy-first windows re-cover the accepted prefix); no wide cycle of any size is proposed
@@ -236,6 +236,15 @@ again until the committed frontier passes the rejected row. The receipt adds `wi
 size and, with a second size, one full and one abandoned cycle of it (the pre-cycle state exactly, the cooldown of
 every size) and the ordinary cycles after them against a 176-row serial oracle (tokens, full logits of every wide
 row, committed state).
+
+Set `STRIX_MTP_WIDE_PREFIX_COMMIT=1` to opt into partial commits on that
+greedy route. On divergence the owner restores the mutable checkpoint and
+replays only the pending input and the accepted proposal inputs through the
+serial target. The last decision remains pending. The predictor receives the
+replayed teacher rows once. A disagreement restores the checkpoint again
+before ordinary fallback. The receipt includes `wide_partial_commits` and
+`wide_replayed_rows`. With this switch the same gate checks partial commits
+and the following ordinary cycles. Native qualification is pending.
 
 ### Explicit YaRN MTP CLI
 
@@ -315,18 +324,20 @@ Copy [the distill-g recipe](../../../recipes/qwen-distill-g-yarn.mtp-bundle.json
 `MODEL.gguf.mtp-bundle.json`; the same file serves the native and the YaRN route. `--mtp-bundle FILE` names
 another bundle. The distill-g sidecar is published at [hyukudan/Qwen3.8-Flash-Next-MTP-distillG-Q8_0](https://huggingface.co/hyukudan/Qwen3.8-Flash-Next-MTP-distillG-Q8_0) and the Qwen fetch recipe downloads and verifies it. It is the distilled draft registered in
 `include/strix/qwen35/mtp/mtp_draft_profiles.hpp` (round 2 of the draft distillation, see
-[draft profiles](decode-defaults.md#draft-profiles-includestrixmtp_draft_profileshpp)); the base draft published with
+[draft profiles](decode-defaults.md#draft-profiles-includestrixqwen35mtpmtp_draft_profileshpp)); the base draft published with
 the model is a different file and must not be renamed.
 
 Selection is the shared default resolution in `include/strix/spec/draft/speculation_default.hpp`; the engine only
 declares that its path is exact, faster and needs assets:
 
 - The command must be the plain one: model, at least 17 prompt tokens, `--generate N` with N >= 2, and
-  optionally `--context`, `--unqualified-context`, `--print-effective-config`. Any other option owns its route
-  and keeps the previous behaviour.
-- The automatic prompt route is unchanged (same tiling, same automatic prefill profile, same context). MTP
-  replaces only the serial decode rows, and its windows are verified against the target, so the tokens equal the
-  plain command's.
+  optionally `--context`, `--unqualified-context`, `--print-effective-config`. On Qwen4 HIP the
+  [MoE width and scaling controls](../moe-topk-expansion.md) also preserve drafter discovery.
+  Options that own a different route keep their existing behaviour.
+- At native width the automatic prompt route keeps the same tiling, prefill profile and context.
+  An expanded Qwen4 target can tile its prompt with exact grouped experts and the serial attention budget.
+  The drafter keeps its trained width. Verification uses the requested target width and scaling on every row,
+  with greedy token equality against `--no-mtp` at the same settings as the acceptance criterion.
 - `--no-mtp` or `STRIX_MTP=0` selects plain decode. `--baseline` / `STRIX_BASELINE=1` also does.
 - For targets with optional MTP assets, discovery without a bundle or sidecar selects plain decode and prints one line,
   `MTP default (qwen) unavailable; using plain decode: no drafter bundle at ...`.

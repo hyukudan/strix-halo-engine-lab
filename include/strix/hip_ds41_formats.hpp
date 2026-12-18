@@ -52,6 +52,9 @@ MoeKernelTuning& moe_kernel_tuning();
 void enqueue_decode_blocks(WeightFormat format, const void* blocks, std::size_t block_count, float* out, void* stream);
 // Decode row_count Engram rows (256 values each).
 void enqueue_decode_engram_rows(const void* rows, std::size_t row_count, float* out, void* stream);
+// The same rows, each value rounded to BF16 in its FP32 container (numeric::round_to_bf16), in that one launch: the
+// bits of enqueue_decode_engram_rows followed by a rounding pass over out (engram::RowPrepForm::decode_bf16).
+void enqueue_decode_engram_rows_bf16(const void* rows, std::size_t row_count, float* out, void* stream);
 // All 256 codes of E4M3, E8M0 and E8M0/2, then the 16 E2M1 nibbles: 784 floats.
 void enqueue_decode_scalar_tables(float* out, void* stream);
 // A8 quantization of rows x width values (width a multiple of 32), as quantize_a8 per row.
@@ -205,6 +208,9 @@ struct HalfSumView {
     float* out = nullptr;
 };
 void enqueue_half_sum(const HalfSumView& view, void* stream);
+// out[row] = the half sum + addend[row] (rows x hidden, same row indexing as out) in one launch: the bits of
+// enqueue_half_sum followed by an elementwise in-place add of addend (one fp32 rounding of sum + addend).
+void enqueue_half_sum_add(const HalfSumView& view, const float* addend, void* stream);
 // out = (shared + low) + high elementwise: the combine from the two half sums.
 void enqueue_canonical_sum(const float* shared, const float* low, const float* high, std::size_t count, float* out, void* stream);
 // Ready forms of the MoE half-sum exchange (STRIX_DS41_MOE_READY=1, staged_ready.hpp lean releases): the half sum

@@ -37,6 +37,13 @@ int main() {
     static_assert(sp::launch_width(1152U, 40U, 0U) == 1152U);
     static_assert(sp::launch_width(1152U, 40U, 2U) == 80U);
     static_assert(sp::launch_width(36U, 40U, 2U) == 36U);
+    // gfx1151 reports 20 WGPs = 40 CUs (strix/hip/arch.hpp, processor_units_from; fma_rows_policy_tests checks the
+    // bridge). The HIP binding budgets in the reported count (short_persistent_budget_units): a knob of 2 launches
+    // 40 CTAs there, two per WGP; the per-CU reading of the same knob would launch 80.
+    constexpr unsigned kStrixHaloReported = 20U, kStrixHaloComputeUnits = 40U;
+    static_assert(sp::launch_width(1152U, kStrixHaloReported, 2U) == 40U);
+    static_assert(sp::launch_width(1152U, kStrixHaloComputeUnits, 2U) == 80U);
+    static_assert(sp::launch_width(1152U, kStrixHaloReported, sp::kMaxCtasPerCu) == 320U);  // 64 waves per WGP
     static_assert(sp::balanced_width(252U, 80U) == 63U);  // r2 ~14 tiles x 18 panels: 4 rounds of 63
     static_assert(sp::balanced_width(0U, 80U) == 0U);
 

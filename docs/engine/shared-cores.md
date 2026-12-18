@@ -73,7 +73,49 @@ ascending k. Named policies sit on top of it. The policy `dense-q8a8-f16-v1`
 Q8_0 weights x A8 activations as one FP16 chain per output instead of the exact integer products; DeepSeek V4.1
 binds it (worked example below).
 Its stagers decode two weights per packed FP16 operation (`kWPacked`, `STRIX_F16_Q8A8_WPACK`, default on, same bits;
-the kit `ds41/dense-forms` times both forms and gates the bits). The optional `kColumnFast` trait puts the column blocks on `grid.x`, so the CTAs
+the kit `ds41/dense-forms` times both forms and gates the bits). The core's `kWaveRowTiles = 2` trait gives each wave
+two 16-row tiles and half of the CTA's column tiles, so one B fragment read from LDS feeds two WMMAs (half the
+`ds_load_b128` per WMMA; every (row tile, column tile) keeps its one chain from +0 in ascending k, so the bits do not
+change). The Q8_0 x A8 policy binds it as `kRows2` on its 16-tile CTA columns behind `STRIX_F16_Q8A8_ROWS2` (EXACT
+schedule switch, default off until its same-build device receipt; remainder launches keep their form). The 2 x 8 form
+decodes the next stage on every thread (the stager's `nb` and the A halves are no longer kept live across the WMMAs as
+the value of an untaken branch): 221 VGPRs instead of the 256 cap, the one-row-tile form's occupancy. The core's
+`kStageA` trait stages the CTA's A fragments once per stage in LDS (the policy's own `fragment_half` values, pitch 36
+dwords: conflict-free reads), so no A row is loaded or decoded by two waves; with it `kWaveRowTiles = 4` (four row
+tiles x 4 column tiles per wave: one LDS fragment feeds four WMMAs) becomes possible. The Q8_0 x A8 policy binds them
+as `kStageA` (`STRIX_F16_Q8A8_STAGE_A`), `kStageA | kRows2` and `kRows4` (`STRIX_F16_Q8A8_ROWS4`, implies the A
+stage) on 128-row CTAs (55,296 bytes of LDS, 208-228 VGPRs, no scratch), and `kColFast`
+(`STRIX_F16_Q8A8_COLFAST`, with the A stage) for the column-fast grid: all EXACT schedule switches
+(`strix-hip-q8a8-rows2-tests` gates every form bitwise against the one-row-tile form and times the Hy4 shapes). The
+default rule is `kRows4` with `kHold` on the auto grid (column-fast by default, rows-fast on small-row wide
+single-product launches; `STRIX_F16_Q8A8_ROWS4`, `STRIX_F16_Q8A8_STAGE_HOLD` and `STRIX_F16_Q8A8_COLFAST` default on,
+each at `0` drops its bit and all three at `0` restore the one-row-tile form);
+`STRIX_F16_Q8A8_COLFAST_AUTO` defaults on unless `STRIX_F16_Q8A8_COLFAST` is explicitly set;
+`STRIX_F16_Q8A8_ROWS2`, `STRIX_F16_Q8A8_STAGE_A` alone and `STRIX_F16_Q8A8_STAGE32` stay opt-in. The A-stage forms are LDS-bound at two CTAs per work group; the core's 32-k stage
+(`StorageA<TC, rows, 32>`, a `ColsStageHalf` policy) holds two k units per stage instead of four, so each thread stages
+one weight block and one A fragment and the CTA takes 30,720 bytes. The policy binds it as `kStage32`
+(`STRIX_F16_Q8A8_STAGE32=1`, with `kRows4`: 215 VGPRs, three CTAs per work group) and with the core's `kStageLate`
+trait as `kLate` (`STRIX_F16_Q8A8_STAGE32=2`: the next stage's loads are issued after the WMMAs; 181-189 VGPRs, four
+CTAs per work group; the `kStageA | kRows2` geometry runs this form only). The core's `kStageHold` trait issues the
+next stage's weight and A loads with no branch around them (the last stage re-issues its own, never stored): with the
+loads under `stager && more` the compiler moves the first decode step of the weight words into the load branch, and
+every stager waits for its weight load ahead of the stage's WMMAs (gfx1151 ISA: `s_waitcnt vmcnt` directly after the
+load clause, 0 WMMAs between issue and wait). The 32-k stages without `kLate` always run it; the 64-k `kRows4` form
+binds it as `kHold` (`STRIX_F16_Q8A8_STAGE_HOLD`, default on, 223 VGPRs, a kernel of its own so the `kRows4` kernel is
+unchanged). A full two-buffer 32-k stage (one barrier per stage) takes 61,440 bytes and does not fit three CTAs per
+work group; the 64-k stage is that layout at 55,296. `STRIX_F16_Q8A8_COLFAST_AUTO` (default on unless `STRIX_F16_Q8A8_COLFAST` is explicitly set) chooses the grid per
+launch: column-fast when `count > 256` and `rows > 128`, except single-product small-row wide launches (`batch <= 1`,
+`rows <= 1024`, `count > rows`) where activations fit in L2/MALL and rows-fast reuses each weight column tile across all
+row blocks (gfx1151 DS41 32.5K W4A4 ABBA: -588 ms / +4.06%, bitwise identical). `STRIX_F16_Q8A8_STAGE32` stays default
+off. On that run the 32-k forms passed bitwise and
+did not beat `kRows4 | kColFast` consistently (the late form on no shape), so no default changes. The split stage of
+the one-row-tile forms, the BF16 rows policy and the low-bit tile staging keep the next stage's loaded words across the
+stage's WMMAs only when built with clang 23 or later
+([`src/core/register_schedule.hpp`](../../src/core/register_schedule.hpp)); clang 22 keeps the previous schedule,
+with the same loads, decodes and chains (same bits). The same header builds the in-register `kRows2` form (no A stage)
+only under clang 23 or later: clang 22 spills it, so `STRIX_F16_Q8A8_ROWS2` without the A stage runs the one-row-tile
+form there (same bits). The shared FP16 WMMA router (`src/moe_core/hip_router_f16_wmma.hpp`) builds only its
+`narrow4` matrix form, so `STRIX_F16_MATRIX_FORM` does not apply to it. The optional `kColumnFast` trait puts the column blocks on `grid.x`, so the CTAs
 of one row block share x in L2 (same bits). MiniMax's FAST index projection `minimax-index-proj-wmma-v1`
 ([`src/minimax/attn/index_proj.hpp`](../../src/minimax/attn/index_proj.hpp)) binds the core with `stage()` reading its
 packed weights and, from 2,048 rows, x pre-rounded into k-tile-major FP16 tiles. That x16 tile form is shared

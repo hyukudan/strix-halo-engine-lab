@@ -32,8 +32,13 @@ ordered(
 ordered(
     "src/minimax/serve/session_service.cpp",
     "if(!loader)loader=load_native_service;",
+    "f.sampling_default = SampledAcceptance::coupled;",
+    "f.validate=[]",
+    "if (s.sampler_options.acceptance != SampledAcceptance::coupled)",
+    "p->sampler_options = s.sampler_options;",
     "f.create=[loader]",
-    "auto assets=loader(p);",
+    "const auto& p=prepared(s);",
+    "return std::make_unique<Service>(p,loader(p),s.description);",
     'factories.install("minimax",',
 )
 ordered(

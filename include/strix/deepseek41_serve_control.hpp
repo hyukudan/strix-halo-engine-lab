@@ -27,8 +27,8 @@ struct Control {
     std::uint32_t reserved_pool = 0, ops = 0;
     std::uint32_t op[63]{};  // 63: the block keeps 512 bytes with the scheduler fields
     // prefill: slot, prompt tokens (they follow in exchanges of kTokensPerMessage), the cache's resume boundary, shared
-    // boundary and key as rank 0 found them, flags (bit 0: insert the boundaries)
-    std::uint32_t pslot = 0, plen = 0, presume = 0, pshared = 0, pflags = 0;  // step: pflags is the sampled row mask
+    // boundary and key as rank 0 found them, flags (bit 0: plan the capture boundaries)
+    std::uint32_t pslot = 0, plen = 0, presume = 0, pshared = 0, pflags = 0;  // step: plen tags speculative verification, pflags is the sampled row mask
     std::uint32_t commits = 0;  // DSpark windows: the count of commit[] below
     std::uint32_t pbudget = 0;  // STRIX_DS41_SERVE_SCHED=interleave: the prefill_unit budget
     std::uint64_t pkey = 0;
@@ -37,7 +37,7 @@ struct Control {
     std::uint64_t prefix_bytes = 0;  // prefill_group: sampled members by index
     // Session snapshots (step/prefill/heartbeat: snaps = slots whose state at a
     // block boundary rank 0 inserted after the last step, inserted by rank 1 before anything else)
-    std::uint64_t reserved_disk = 0;
+    std::uint64_t cache_writes = 0;  // prefill or session: bit 0; prefill_group: one bit per member
     std::uint32_t reserved_prefix_flags = 0, snaps = 0;
     std::uint64_t reserved_prefix_ns = 0;
     // import_state: the slot in pslot, the state's byte count in prefix_bytes, its digest in pkey (the bytes follow in

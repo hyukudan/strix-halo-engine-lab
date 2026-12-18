@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/ds41_checkpoint_revision.hpp"
 #include "strix/gguf_reader.hpp"
 #include "strix/model_manifest.hpp"
 #include "strix/model_runtime_binding.hpp"
@@ -7,6 +8,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -14,6 +16,8 @@
 // DeepSeek V4.1 Flash (GGUF architecture "deepseek41") and its speculative draft ("deepseek41-dspark"):
 // configuration, Engram hash contract, per-layer attention attributes, the exact tensor inventory derived
 // from the configuration, the manifest and file admission by SHA-256. Host only; nothing here executes.
+namespace strix::weight::hybrid_rot_lut { class Overlay; }
+
 namespace strix::deepseek41 {
 
 // Retain the numeric metadata arrays this model needs (the compressed-token map has one entry per token).
@@ -29,6 +33,7 @@ struct RopeScaling {
 
 // `text_config` of the `deepseek41.config` JSON (the full upstream configuration embedded in the file).
 struct Config {
+    std::string source_revision;
     std::uint32_t vocab_size = 0, hidden_size = 0, moe_intermediate_size = 0, num_hidden_layers = 0;
     std::uint32_t num_attention_heads = 0, num_key_value_heads = 0, head_dim = 0, qk_rope_head_dim = 0;
     std::uint32_t q_lora_rank = 0, o_lora_rank = 0, o_groups = 0;
@@ -92,7 +97,15 @@ struct TargetModel {
     EngramContract engram;
     std::vector<LayerAttributes> layers;
     ModelManifest manifest;
+    // A slim target whose routed banks a pack outside the GGUF binds (SlimRoutedBinder): that binder's receipt,
+    // e.g. "k2:ds41-expert-k21-v1:single:sha256-manifest:0123456789abcdef"; empty otherwise.
+    std::string slim_banks;
 };
+
+// A routed-expert source outside the GGUF that binds every routed bank of a slim target (the EXL3 trellis pack,
+// ds41_k2_slim.hpp). Called with the target's config, it checks that it binds every layer [0, num_hidden_layers) and
+// returns its receipt; it throws otherwise. An empty function binds nothing.
+using SlimRoutedBinder = std::function<std::string(const Config&)>;
 
 struct DraftModel {
     std::uint32_t stages = 0, block_size = 0, markov_rank = 0, noise_token_id = 0;
@@ -118,6 +131,13 @@ struct ExpectedTensor {
 // Full structural validation (metadata cross-checks, Engram contract, inventory: no missing, extra or
 // mismatched tensor). Throws std::invalid_argument naming the first violation.
 [[nodiscard]] TargetModel validate_target(const gguf::FileInfo& info);
+// Only for consumers that skip every routed bank in both the residency plan and the upload loop. A slim target needs
+// exactly one routed binder: the rot-lut overlay (its pack and checkpoint identities must match the slim manifest) or
+// `routed` (a pack outside the GGUF, recorded in TargetModel::slim_banks); the two are mutually exclusive.
+[[nodiscard]] TargetModel validate_batch_target(const gguf::FileInfo& info, const weight::hybrid_rot_lut::Overlay& overlay,
+                                                const SlimRoutedBinder& routed = {});
+// The same without a rot-lut overlay: a slim target needs `routed`.
+[[nodiscard]] TargetModel validate_routed_batch_target(const gguf::FileInfo& info, const SlimRoutedBinder& routed);
 [[nodiscard]] DraftModel validate_draft(const gguf::FileInfo& info, const Config& target);
 
 // The image tower file (`general.architecture = deepseek4-vision`): a pre-norm ViT (RMSNorm, fused qkv with bias,
@@ -146,6 +166,8 @@ struct VisionModel {
 // Strict: architecture, every metadata key with its type, value ranges, the pinned source revision and the exact
 // BF16 tensor inventory. Throws std::invalid_argument naming the first violation.
 [[nodiscard]] VisionModel validate_vision(const gguf::FileInfo& info);
+[[nodiscard]] VisionModel indexed_vision_1214(const gguf::FileInfo& info);
+[[nodiscard]] VisionConfig vision_config_1214();
 // The tower must belong to the admitted language model: image token id, width, layer and expert counts.
 void require_vision_matches_target(const VisionConfig& vision, const Config& target);
 
@@ -158,8 +180,6 @@ struct PinnedFile {
     std::string_view sha256_hex;
 };
 
-// The 1017 release (general.source.revision 1bae0e1088993b9b82de08f59de5be5a34e42170) as converted to GGUF.
-inline constexpr std::string_view pinned_source_revision = "1bae0e1088993b9b82de08f59de5be5a34e42170";
 inline constexpr std::array<PinnedFile, 3> pinned_files{{
     {PinnedFileKind::target_q2, "DeepSeek-V4.1-Flash-1017-Q2.gguf", 365'713'686'528ULL,
      "5365629079214ff28becbbab7c0900ef9865b79c0f0c64d951924bb362ae5b67"},
@@ -170,7 +190,14 @@ inline constexpr std::array<PinnedFile, 3> pinned_files{{
 }};
 
 [[nodiscard]] const PinnedFile& pinned_file(PinnedFileKind kind) noexcept;
-// Admission is by the raw file's SHA-256 and byte count only; throws std::invalid_argument on mismatch.
+[[nodiscard]] const PinnedFile* match_pinned_file(PinnedFileKind kind, std::uint64_t file_bytes,
+                                                  const ModelContentIdentity& file_sha256) noexcept;
+[[nodiscard]] bool is_pinned_filename(PinnedFileKind kind, std::string_view file_name) noexcept;
+[[nodiscard]] bool admitted_source_revision(std::string_view revision) noexcept;
+// Strict pinned-artifact admission by raw file SHA-256 and byte count (1017 release pins); throws std::invalid_argument on mismatch.
 void admit_file(PinnedFileKind kind, std::uint64_t file_bytes, const ModelContentIdentity& file_sha256);
+// Vision file admission: enforces strict pinned SHA-256 and byte count for the pinned 1017 source revision, while
+// admitting structurally validated 1214 vision checkpoints (checked by validate_vision + admitted_source_revision).
+void admit_vision_file(const VisionConfig& vision, std::uint64_t file_bytes, const ModelContentIdentity& file_sha256);
 
 }  // namespace strix::deepseek41

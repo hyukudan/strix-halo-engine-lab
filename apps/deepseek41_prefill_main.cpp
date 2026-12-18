@@ -1,3 +1,5 @@
+#include "strix/deepseek41_handoff.hpp"
+#include <array>
 #include "device/hip_cost_identity.hpp"
 #include "strix/profile/promotion_scope.hpp"
 #include "strix/device/hip_gate.hpp"
@@ -55,6 +57,8 @@
 // request (slot 0: the prompt's first --bg-rows rows, default 16, one per step, then G greedy tokens) alone first, then again with one
 // of its steps after every step() of each task: its tokens must equal the alone run's. Prints the unit table (device ms
 // per unit, by kind and by layer) and the step() wall times.
+// --import-state FILE --asset-id SHA256 [--suffix-replay R] [--ttft-decode G]: offline routed rot-lut
+// continuation from FILE and FILE.meta. --prompt is the entire original CSV, including the held-back R IDs.
 // --ttft-timing: one "ttft" line per stage from the process start to the first token (exec to main, prompt read, transport,
 // communicator, weights, barrier, each run's wall time on the host); --plan FILE: instead of the --repeat runs, the resident
 // runner's plan (arms = environment sets, ABAB, repeats, warm-ups; apps/deepseek41_prefill_resident.hpp) on the one load,
@@ -79,6 +83,8 @@ void barrier(strix::dist::Communicator& comm, std::uint32_t round) {
 }
 
 struct Args {
+    std::string import_state, asset_id;
+    std::uint32_t suffix_replay = 0;
     std::string model, prompt_path, transport, loads_out, hashes_out, seed_out;
     std::uint32_t rank = 0, world = 1, layers = 40, rows = 0, chunk = 1024, window = 8, lanes = 4, moe_chunk = 0, repeat = 1, warmup = 0,
                   split_min_rows = strix::deepseek41::PrefillOptions{}.split_min_rows,
@@ -790,8 +796,72 @@ int embed_identity_gate(const Args& a, strix::deepseek41::DevicePrefill& pre, co
     return bad == 0 ? 0 : 1;
 }
 
+// Offline target-only experiment. Both ranks restore the same real prefix before
+// any suffix rows run. The resident forward owns the routed banks for both stages.
+void decode_handoff(const Args& a, const std::vector<std::uint32_t>& prompt,
+                    strix::deepseek41::PrefillOptions o, bool print) {
+    namespace ds = strix::deepseek41;
+    ds::AttentionState state;
+    std::array<char, 512> request{}, peer{};
+    std::exception_ptr failure;
+    try {
+        (void)ds::handoff::cut(prompt, a.suffix_replay, o.window_rows);
+        const auto identity = ds::handoff::identify(a.asset_id, a.model, "file");
+        state = ds::handoff::load(a.import_state, prompt, a.suffix_replay, identity);
+        const auto key = ds::handoff::metadata(state, prompt, a.suffix_replay, identity) + " " + std::to_string(a.ttft_decode);
+        if (key.size() >= request.size()) throw std::invalid_argument("oversized handoff identity");
+        std::copy(key.begin(), key.end(), request.begin());
+    } catch (...) { failure = std::current_exception(); }
+    if (o.communicator) {
+        o.communicator->exchange_host(std::as_bytes(std::span(request)), std::as_writable_bytes(std::span(peer)),
+            strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 0x484f4646U, 0U});
+        if (!failure && peer != request) throw std::invalid_argument("peer rejected handoff or supplied a different request");
+    }
+    if (failure) std::rethrow_exception(failure);
+    ds::BatchForwardOptions bo;
+    bo.max_positions = o.max_positions + a.ttft_decode + 8U;
+    bo.slots = 1;
+    bo.rank = o.rank;
+    bo.world = o.world;
+    bo.communicator = o.communicator;
+    bo.tp_attention = o.world == 2U && o.tp_attention;
+    bo.gather_logits = true;
+    ds::BatchForward fwd(a.model, bo);
+    fwd.share_prefill_weights(o);
+    if (!o.hybrid_banks || o.hybrid_layers.size() != o.layers ||
+        !std::all_of(o.hybrid_layers.begin(), o.hybrid_layers.end(), [](bool on) { return on; }))
+        throw std::invalid_argument("handoff needs a routed rot-lut overlay covering all layers");
+    if (a.suffix_replay) {
+        o.max_rows = a.suffix_replay;
+        o.row_split = o.world == 2U && o.row_split;
+        o.cone = false;
+        ds::DevicePrefill pre(a.model, o);
+        pre.import_state(state);
+        const auto result = pre.extend(std::span<const std::uint32_t>(prompt).subspan(state.position));
+        if (pre.positions() != prompt.size() || result.logits.size() != 129280U)
+            throw std::runtime_error("incomplete handoff continuation");
+        state = pre.export_state();
+        state.tokens = prompt;
+        state.next_token = result.next_token;
+        if (print) std::printf("suffix rows %u logits_fnv %016llx\n", a.suffix_replay,
+                               static_cast<unsigned long long>(fnv(result.logits)));
+    }
+    fwd.import_state(0U, state);
+    auto next = state.next_token;
+    if (print) std::printf("handoff position %u next %u head %s\n", state.position, next, a.suffix_replay ? "target" : "producer");
+    for (std::uint32_t i = 0; i < a.ttft_decode; ++i) {
+        const ds::BatchRow row{0U, next};
+        next = fwd.step(std::span<const ds::BatchRow>(&row, 1U)).at(0);
+        if (print) std::printf("decode pos %zu fed %u next %u\n", prompt.size() + i, row.token, next);
+    }
+}
+
 int run_world1(const Args& a, const std::vector<std::uint32_t>& prompt) {
     auto o = options(a, prompt.size());
+    if (!a.import_state.empty()) {
+        decode_handoff(a, prompt, o, true);
+        return 0;
+    }
     if (a.ttft) {
         strix::deepseek41::AttentionState state;
         std::uint32_t next = 0;
@@ -887,6 +957,10 @@ void run_rank(const Args& a, const std::vector<std::uint32_t>& prompt, std::uint
     o.rank = rank;
     o.world = 2;
     o.communicator = &comm;
+    if (!a.import_state.empty()) {
+        decode_handoff(a, prompt, o, print);
+        return;
+    }
     const bool decode_reference = a.reference && (a.transport != "emulate" || a.decode_reference);
     o.stream_hashes = decode_reference || out_state != nullptr || a.embed_identity || !a.hashes_out.empty();
     o.verify_embed_extras = a.embed_identity;
@@ -936,7 +1010,7 @@ void run_rank(const Args& a, const std::vector<std::uint32_t>& prompt, std::uint
         bo.tp_attention = true;
         bo.engram_direct_io = true;
         bfwd = std::make_unique<strix::deepseek41::BatchForward>(a.model, bo);
-        o.shared_weights = bfwd->file_form_weights();
+        bfwd->share_prefill_weights(o);
         mem_line(rank, "batch forward loaded");
     }
     {
@@ -1074,6 +1148,9 @@ int main(int argc, char** argv) try {
             return std::string(argv[++i]);
         };
         if (s == "--prompt") a.prompt_path = next();
+        else if (s == "--import-state") a.import_state = next();
+        else if (s == "--asset-id") a.asset_id = next();
+        else if (s == "--suffix-replay") a.suffix_replay = strix::deepseek41::handoff::number(next());
         else if (s == "--rows") a.rows = static_cast<std::uint32_t>(std::stoul(next()));
         else if (s == "--layers") a.layers = static_cast<std::uint32_t>(std::stoul(next()));
         else if (s == "--world") a.world = static_cast<std::uint32_t>(std::stoul(next()));
@@ -1142,6 +1219,13 @@ int main(int argc, char** argv) try {
     validate_embed_identity_args(a);
     if (!a.task_levels.empty() && a.mem_guard_gib > 0.0 && ::strix::levers::raw("STRIX_DS41_PREFILL_MEM_GUARD_GIB") == nullptr)  // the prefill checks its exact bytes too
         ::setenv("STRIX_DS41_PREFILL_MEM_GUARD_GIB", std::to_string(a.mem_guard_gib).c_str(), 1);
+    if (!a.import_state.empty()) {
+        if ((a.world != 1U && a.world != 2U) || a.rank >= a.world || a.layers != 40U || a.reference || a.stream_experts || a.embed_identity || !a.plan_path.empty() ||
+            !a.task_levels.empty() || a.ttft_warmup || a.extend_check || a.repeat != 1U || a.ttft_decode > 2097152U ||
+            (a.world == 2U && a.transport == "emulate"))
+            throw std::invalid_argument("handoff needs one full resident run on one device or a real pair");
+        a.ttft = true;
+    } else if (a.suffix_replay || !a.asset_id.empty()) throw std::invalid_argument("handoff options need --import-state");
     ttft_clock.on = a.ttft;
     ttft_clock.exec_to_main();
     ttft_clock.line("arguments");

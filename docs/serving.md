@@ -2,8 +2,8 @@
 
 [English](serving.md) · [Español](serving.es.md) · [Main README](../README.md)
 
-Every engine ships a server. This page is the entry point: which server each engine has, what it does, and how to
-expose it safely. The measured serving results stay on the model pages; the request contracts, options and gates are
+Use this guide to choose an HTTP entry point and expose it safely. Check the [model catalog](models/README.md)
+for supported placements and model-specific startup requirements. The measured serving results stay on the model pages; the request contracts, options and gates are
 in [docs/engine/serving/serving.md](engine/serving/serving.md).
 
 Use `strix-serve --model MODEL` for a family with a linked service factory.
@@ -23,6 +23,8 @@ backend, tier and effective lever values, both entry points must produce the sam
 | MiniMax M3.1 Flash | `strix-minimax-serve` | greedy decoding; structural DSpark auto admission; deadline resumes, short-first and nested admission; named sessions (`context_length_exceeded` on overflow) | [MiniMax page](models/minimax-m3.1/README.md#how-fast) |
 | GLM-5.3 Flash pair | `strix-glm5-serve` (one per rank) | chat and completions routes with SSE; continuous batching of up to eight requests, every request's tokens equal the same request served alone; exact MTP at one request, batched MTP verify from two (`STRIX_GLM_SERVE_G2=0` off); decode-first chunked prefill (`--prefill-chunk`, 0 off); exact prompt-prefix cache, 4 GiB per rank by default (`--prefix-cache-gib 0` off) (measured rows: prefix cache off; 8 built-in short chat prompts in the GLM chat template, 22–59 prompt tokens (mean ~33), up to 128 greedy tokens each, barrier start) | [GLM page](models/glm-5.3/README.md#glm-serve) |
 | Nemotron 3.5 Bolt E4B | `strix-gemma4-serve` | continuous batching of up to eight chat requests (`STRIX_G4_SERVE_SLOTS`), every request's tokens equal the same request served alone; MTP drafter and prompt lookup at one request; `--profile default\|fast\|quality` | [Nemotron page](models/nemotron-3.5-bolt-e4b/README.md#how-fast) |
+| Qwen4-35B-A3B | `strix-serve --model qwen4-35b-a3b` | Native HIP HTTP uses the pinned 1207 sidecar and a startup calibration prompt. | [Startup procedure](models/qwen4-35b-a3b.md#start-http) |
+| Hy4-flash | `strix-serve --model hy4_flash` | Connected on HIP for one node, a layer pair or TP2. FAST by default. | [Route requirements and device evidence](models/hy4-flash/README.md#serving-routes) |
 
 Qwen on one node with an explicit MTP sidecar recipe (for example
 `recipes/qwen-distill-g-yarn.mtp-bundle.json`): the recipe's target windows need a fixed target

@@ -15,11 +15,17 @@ NATIVE_HEADERS = {
     "include/strix/device/hip_dispatch_keepalive.hpp",  # HIP tick (empty dispatch) of the dispatch keepalive.
     "include/strix/spec/mtp/hip_mtp_target_window.hpp",  # HIP event of the native MTP target window.
     "src/moe_core/hip_h32.hpp",  # HIP body of the H32 IQ4_NL expert operand.
+    "src/moe_core/hip_router_f16_wmma.hpp",  # HIP body of router-f16-wmma-v1 (contract: router_f16_wmma.hpp).
     "src/attn_core/sparse_block_indexer_wmma.hpp",  # HIP WMMA body of the sparse-block indexer score (QSA prefill).
     "src/attn_core/qsa_threshold_select.hpp",  # HIP threshold cut, candidate select and launch of the QSA panel score.
+    "src/core/bf16_lm_head_ordered_hip.hpp",  # Native ordered head projection onto a vocabulary slice.
     "src/core/bf16_rows_f16.hpp",  # HIP launch of the BF16 rows on the shared FP16 dense tall body (PLE prefill).
+    "src/core/hip_pair_gather.hpp",  # HIP row gather along an inverse pair map (MoE slot-order restore).
+    "src/core/hip_pair_topk.hpp",  # HIP bodies and stream binding of the pair-sampling device top-K.
     "src/core/hip_q8_c1_gemv.hpp",  # HIP body of the shared C1 Q8 GEMV load and row-schedule traits.
-    "src/core/hip_rows_pair.hpp",  # HIP body of the shared two-matrix rows launch (row trait per caller).
+    "src/core/hip_rot_lut325_kernels.hpp",  # HIP bodies and runtime binding (grid, stream, error) of the rot-lut325 walk.
+    "src/core/hip_rows_pair.hpp",
+    "src/core/hip_topk_candidates.hpp",  # HIP zero-sync status fold and device top-K candidate select.  # HIP body of the shared two-matrix rows launch (row trait per caller).
     "src/moe_core/grouped_iu4a4_csr.hpp",  # HIP CSR binding of the rotated integer W4A4 expert class.
     "src/moe_core/hip_grouped_iu4_g64.hpp",  # HIP body of the grouped integer W4A4 g64 expert GEMM.
     "src/moe_core/exl3_rot_source.hpp",  # HIP rotated W4A4 code source streamed from the stored EXL3 experts.
@@ -45,9 +51,20 @@ NATIVE_HEADERS = {
     "include/strix/serve/step_family_timer_device.hpp",  # CUDA/HIP stamp kernel of the step family timer.
     "include/strix/device/width_graphs.hpp",
     "include/strix/dist/communicator_hip.hpp",
+    "include/strix/dist/lockstep_witness_hip.hpp",  # Post-run HIP logit qualification.
+    "include/strix/dist/lockstep_execution_hip.hpp",  # Scoped stream binding.
+    "include/strix/dist/lockstep_target_hip.hpp",  # Native routed target.
+    "include/strix/dist/lockstep_hybrid_hip.hpp",  # Stream-ordered HIP row and column joins.
+    "include/strix/dist/lockstep_link_hip.hpp",  # Stream-ordered HIP exchange.
+    "include/strix/dist/lockstep_head_hip.hpp",  # HIP split greedy projection.
+    "src/moe_core/expert_window_scan_hip.hpp",  # Shared HIP expert mask scan.
+    "src/dist/lockstep_slots_hip.hpp",  # HIP launch binding for cooperative expert slots.
+    "src/moe_core/lockstep_ep_hip.hpp",  # HIP partition, wire packing and combine.
+    "include/strix/dist/cooperative_channel_hip.hpp",  # HIP async cooperative channel and device frame publish helper.
     "include/strix/dist/gpu_direct.hpp",
     "include/strix/dist/gpu_direct_copy.hpp",
     "include/strix/dist/host_copy.hpp",
+    "include/strix/dist/lockstep_link_hip.hpp",  # Native HIP stream and transport binding.
     "include/strix/dist/staged_ready_hip.hpp",
     "include/strix/dist/staged_ready_kernels.hpp",
     "include/strix/gdn_recurrent_layout_diagnostic.hpp",
@@ -70,6 +87,7 @@ NATIVE_HEADERS = {
     "src/attn_core/chunk_exact_combine.hpp",
     "src/attn_core/decode_qkv_post_hip.hpp",
     "src/core/bf16_fixed_trace_hip.hpp",  # HIP body of the BF16 fixed WMMA determinism trace (rf_candet7).  # HIP body of the fused decode QKV post kernels.
+    "src/core/bf16_lm_head_greedy_hip.hpp",  # HIP fused BF16 softcap greedy LM-head slice launcher.
     "src/core/lds_barrier.hpp",  # HIP LDS-only workgroup barrier body (sdense3).
     "src/core/packed_f16_prefill.hpp",  # HIP launch of the packed FP16 prefill panels (kernel body included by HIP TUs).
     "src/attn_core/select_mark_radix_hip.hpp",  # HIP radix selection body.
@@ -112,7 +130,9 @@ NATIVE_HEADERS = {
     "src/attn_core/cohort_form_kernel_hip.hpp",  # HIP entry point of the shared cohort attention forms.
     "src/core/row_weight_activations.hpp",  # CUDA/HIP body of the W8A8 per-row activation quantizer.
     "src/moe_core/hip_microscaled_wmma.hpp",  # HIP register-fed wave32 WMMA body of grouped microscaled MoE.
+    "src/moe_core/cooperative_ep_plan_hip.hpp",  # HIP single-CTA cooperative EP2 expert partitioner and join kernels.
     "src/attn_core/select.hpp",
+    "src/attn_core/select_merge.hpp",  # HIP windowed indexer merge kernel on the shared select policies.
     "src/attn_core/select_radix3.hpp",
     "src/attn_core/select_threshold.hpp",
     "src/attn_core/selected_exact_mla.hpp",
@@ -154,6 +174,9 @@ NATIVE_HEADERS = {
     "src/core/hip_host_ready.hpp",
     "src/core/hip_row_compaction.hpp",  # HIP staging copies of the tensor-parallel state compaction.
     "src/core/hip_screened_head.hpp",
+    "src/core/hip_tiered_head.hpp",  # HIP entry point of the tiered screened-head trait.
+    "src/core/tiered_head_device.hpp",  # Wave32 and warp kernels, instantiated by the two launchers.
+    "src/core/tiered_head_resident.hpp",  # Device buffer owner and native stream binding.
     "src/core/hip_weight_uploader.hpp",
     "src/core/integer_projection_device.hpp",  # CUDA/HIP bodies of the signed integer projection images.
     "src/core/i4_shadow.hpp",
@@ -194,6 +217,7 @@ NATIVE_HEADERS = {
     "src/moe_core/grouped_iu4a4.hpp",  # Native launch binding; grouped_iu4a4_contract.hpp and plan remain checked.
     "src/moe_core/grouped_microscaled.hpp",
     "src/moe_core/grouped_row_iu4.hpp",  # HIP launch of the grouped rotated IU4 expert rows.
+    "src/moe_core/grouped_rot_lut_f16.hpp",  # HIP fetch / convert body of the rot-lut decoder of the grouped FP16 tile.
     "src/moe_core/grouped_rows.hpp",
     "src/moe_core/grouped_row_image.hpp",  # HIP launch of the grouped row-image expert tile.
     "src/moe_core/microscaled_r1.hpp",
@@ -218,7 +242,9 @@ NATIVE_HEADERS = {
     "src/xport/kvshard_channel_hip.hpp",
     "src/xport/pair_device_link.hpp",
     "src/xport/stream_retirement.hpp",  # HIP stream query of the channel retirement.
+    "src/xport/selected_row_split_hip.hpp",  # HIP pack / unpack kernels of the selected-row split wire.
     "src/xport/tp_gather_hip.hpp",
+    "src/core/staged_tp_gather_hip.hpp",  # HIP staged link probe of the tensor-pair gather.
     "src/xport/tp_join_bf16_hip.hpp",
     "src/xport/tp_join_exec_hip.hpp",
     "src/xport/tp_join_map_hip.hpp",

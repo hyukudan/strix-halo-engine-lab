@@ -13,6 +13,7 @@
 
 #include "glm_model_facts.hpp"
 #include "glm_hybrid_rot_lut.hpp"
+#include "strix/weight/hybrid_rot_lut_agreement.hpp"
 #include <iostream>
 #include "glm/engine/glm_kvshard_layout.hpp"
 #include "glm/prefill/glm_pf_variants.hpp"
@@ -75,6 +76,8 @@ inline const std::vector<EnvItem>& env_items() {
          "Measurement: N=2 whole-layer prefill pipeline + async start, prefill gate bitwise, 8K -4.0 % (needs dist-async-start)", true, true},
         {"pf-joint-moe", "STRIX_GLM_PF_JOINT_MOE", "0", "0",
          "Candidate: joint grouped MoE across both sequence-parallel tiles on the two-stream pipeline", false, false},
+        {"pf-idx-split", "STRIX_GLM_PF_IDX_SPLIT", "1", "0",
+         "Measurement: exact TP2 index row split and ordered list gather, OFF/ON bitwise on 2x gfx1151; prefill +0.76 % EXL3, +1.09 % fast_i4", false, true},
         {"pf-short-index-query", "STRIX_GLM_PF_SHORT_INDEX_QUERY", "0", "0",
          "Candidate: skip prefill index query projections when every visible pool is retained", false, false},
         kOwnerNorm,
@@ -108,6 +111,8 @@ inline const std::vector<EnvItem>& env_items() {
          "Measurement: R1b decode hc_fin + RMSNorm fused, tokens and R8 match reference; pair ABA x2 -2.3 % C1 MTP, -3.1 % R8", true, true},
         {"hc-site-launch", "STRIX_GLM_HC_SITE", "1", "0",
          "Measurement: one launch per one-row decode mHC site, same bits; pair ABBA C1 -1.45 %, R8 unchanged (G-02)", false, true},
+        {"pf-mtp-trim", "STRIX_GLM_PF_MTP_TRIM", "1", "0",
+         "Measurement: prompt MTP rows run only the layer-45 cache producers (no q path, indexer weights, attention, o-proj, all-reduces or MoE), same bits; pair 32.5K + 128 decode exact, logits / state (layer 45 included) / 128-token hashes equal; prefill 37.265 -> 36.098 s (+3.23 %) (=0 restores the full teacher-forced pass)", false, true},
         {"step-flag-deferred", "STRIX_GLM_STEP_FLAG", "1", "0",
          "Measurement: plain decode checks the layers' checkpoints with the head's (one host sync less per step), same bits (G-02)", false, true},
         {"spec-kda-tree-2", "STRIX_GLM_SPEC_KDA_TREE", "2", "1",
@@ -138,6 +143,8 @@ inline const std::vector<EnvItem>& env_items() {
          "Measurement: indexer scores v3 same keys as v2, 5.3 vs 9.6 us/row per DSA layer at t0 28672 (=2 restores v2)", false, true},
         {"pf-select-v2", "STRIX_GLM_PF_SELECT", "2", "1",
          "Measurement: indexer select v2 same token lists as v1, 0.38 vs 0.99 us/row at t0 28672, 0.08 vs 0.50 at t0 4096", false, true},
+        {"pf-merge-v2", "STRIX_GLM_PF_MERGE", "1", "1",
+         "Candidate: wave-scan cross-window indexer merge (select v2 schedule on the retained + window view, same lists as v1 by construction; =2 opt-in pending the device A/B)", false, false},
         {"pf-dense-rows-v4", "STRIX_GLM_PF_DENSE_ROWS", "4", "1",
          "Measurement: prefill dense rows v4 runs the exact projections on the shared FMA-rows core, same ascending fmaf chain, bitwise == v3; exact two-node prefill 12.68 / 12.69 s vs 12.81 s at 8,192 tokens, logits / state / token hashes equal (=3 restores v3). Dense rows v3 groups the projections of one input (KDA f_a / g_a / b, DSA wk / gate / weights_proj) in one 128 x 64 launch, same ascending fmaf chain, bitwise == v2; grouped calls 6.77 vs 9.33 ms (KDA) and 6.62 vs 8.98 ms (DSA) at 8192 rows; TTFT 14.34 -> 14.29 s at 8,192 tokens (=2 restores v2, =1 v1)", false, true},
         {"pf-dense-form-auto", "STRIX_GLM_PF_DENSE_FORM", "0", "0",
@@ -190,6 +197,10 @@ struct Request {
     unsigned idcheck = 0;
     std::string xch = "comm";
     bool baseline_flag = false, print = false, no_mtp = false;  // no_mtp: shared speculation opt-out
+    // Architecture of the device this process bound ("gfx1151"), named by the app from the device binding: the startup
+    // scope of the pair rows (pf_wire_bf16). Empty (no device bound: inspection, host checks): the adapter resolves
+    // for the measured pair device.
+    std::string startup_device{};
 };
 
 inline Request scan(std::vector<std::string> args) {
@@ -315,8 +326,22 @@ inline constexpr std::string_view kHcWmmaIdentity = "glm-pf-hc-proj-f16-v1";
 struct Effective {
     std::optional<strix::profile::Resolution> product;
     bool baseline = false;
+    // BF16 prefill wire (glm-pf-wire-bf16-v1): the FAST / TURBO default of the pair, or an explicit
+    // STRIX_GLM_PF_WIRE_BF16=1 on the same route. wire_bf16_profile: the tier selected it (apply_env then exports
+    // the switch for the exchange). wire_bf16_source is the
+    // receipt source of the effective value: default, profile, explicit, baseline or route-declined.
+    bool wire_bf16_on = false, wire_bf16_profile = false;
+    std::string wire_bf16_source = "default";
+    // Qualification of the effective wire, derived from the pair table (glm_pair_profile_table.hpp kFastGatePfWireBf16
+    // and its startup row): "none" with FP32 messages, "fast-gate-v2-pass" on the measured pair (two ranks of the
+    // row's device), "unmeasured-device" for an explicit 1 elsewhere. Receipts and the engine's wire line print it.
+    std::string wire_bf16_qualification = "none";
     std::uint32_t world = 2;
     bool kv_shard = false, kv_shard_auto = false;
+    // The sharded KV layout is a FAST identity (kvshard::numerical_identity: the rank merge changes the reduction
+    // order). kv_shard_fast: the request's tier admits it (--profile fast or turbo, baseline off). Under EXACT and
+    // QUALITY an explicit 1 is refused and `auto` only chooses among the replicated (contract-preserving) layouts.
+    bool kv_shard_fast = false;
     Value identity, prefill_requested, mtp, mtp_spec, spec, decode_xch, max_rows;
     Value prefill_units;  // STRIX_GLM_SERVE_PREFILL_UNITS (serving-only)
     // Split-producer chunk frames of the decode exchanges (xport/split_frame.hpp; STRIX_XPORT_SPLIT_ROWS = 0 | 1 | unset).
@@ -451,13 +476,12 @@ inline std::string prefill_promotion_execution(const PrefillWork& work, std::str
         strix::profile::PromotionCapacity::request_sized);
 }
 
-// The declared provisional long band of pf_wmma (glm_pair_profile_table.hpp): one prompt of the band on the measured
-// chunk and lane count of a voted pair, under --allow-pending of a lossy profile (the benchmark arm is the FAST cell;
-// TURBO nests it). The capacity is not a coordinate.
+// The pair has already admitted its layout and storage. Keep the actual chunk
+// and lane count in the key even when benchmarking an unsealed shape.
 inline bool provisional_prefill_band(const Request& r, const PrefillWork& work) {
     return r.product.allow_pending &&
         (r.product.profile == strix::profile::Name::fast || r.product.profile == strix::profile::Name::turbo) &&
-        work.pair_ready && work.lanes == 1U && work.rows == kTurboPrefillRows && long_prefill_band(work.prompt);
+        work.pair_ready && prefill_benchmark_shape(work.prompt, work.rows, work.lanes);
 }
 
 inline std::optional<strix::profile::Resolution> resolve_product(const Request& r, const EnvGet& env, bool baseline,
@@ -473,6 +497,11 @@ inline std::optional<strix::profile::Resolution> resolve_product(const Request& 
         return std::nullopt;
     auto inputs = r.product;
     inputs.env = profile_env;
+    // Startup scope of the pair rows (pf_wire_bf16): this adapter runs on HIP; the device is the one the app bound
+    // (Request::startup_device), and a two-rank run is the pair the row was measured on.
+    if (inputs.backend.empty()) inputs.backend = std::string(kWireStartupBackend);
+    if (inputs.startup_device.empty() && r.world == 2)
+        inputs.startup_device = r.startup_device.empty() ? std::string(kWireStartupDevice) : r.startup_device;
     const auto settings = prefill_settings(work.link, work.routed_scratch);
     const auto workload = prefill_workload(work);
     // Historical band receipts bind a compatibility key for this execution. Only supply that key for the measured
@@ -485,7 +514,22 @@ inline std::optional<strix::profile::Resolution> resolve_product(const Request& 
     inputs.regime = {p::Phase::prefill, work.prompt, work.lanes,
                      execution.empty() && promotion.empty() ? std::string_view{} : kTurboPrefillDevice, execution};
     inputs.regime.promotion_execution = promotion;
-    auto product = p::resolve(product_profile_engine, inputs);
+    // The BF16 wire (pf_wire_bf16) is additive and startup-scoped: its own row decides it once per process, on the
+    // backend and device, with no execution key. The request-band receipts of the other rows (pf_wmma: the FAST bands,
+    // the recorded TURBO execution, sealed promotions) were captured without it and are keyed as recorded: those cells
+    // resolve with the wire at its builtin, which ladder keys omit, and the wire's own cell is resolved beside them.
+    // The switch the tier exports at startup (apply_env) therefore never enters a key either.
+    constexpr std::string_view kWireRow = "pf_wire_bf16";
+    auto keyed = inputs;
+    keyed.env = [&profile_env](const char* key) -> const char* {
+        return std::string_view(key) == "STRIX_GLM_PF_WIRE_BF16" ? "0" : profile_env(key);
+    };
+    auto product = p::resolve(product_profile_engine, keyed);
+    {
+        const auto wire = p::resolve(product_profile_engine, inputs);
+        for (auto& entry : product.entries)
+            if (entry.lever->name == kWireRow) entry = *wire.find(kWireRow);
+    }
     // Baseline vetoes profile additions; explicit environment values still win.
     if (baseline) for (auto& entry : product.entries) {
         if (strix::profile::applied(entry.status) ||
@@ -506,7 +550,7 @@ inline std::optional<strix::profile::Resolution> resolve_product(const Request& 
         if (entry.lever->name != "pf_wmma" || entry.status != strix::profile::Status::unqualified || provisional) continue;
         entry.value = std::string(entry.lever->builtin);
         entry.status = strix::profile::Status::builtin;
-        entry.reason = "per-prompt cell: the benchmark opt-in opens it only in the provisional long band";
+        entry.reason = "per-prompt cell: outside the admitted benchmark shapes";
         entry.ladder.clear();
         entry.ladder_lowered = false;
     }
@@ -582,7 +626,7 @@ inline bool measured_prefill_switches(const Effective& e, const EnvGet& env) {
 // Called for a whole prompt, after pair agreement and the final chunk/layout admission. The composition, the chunk and
 // the lane count are part of the receipt key. Structural admission does not impose the old 8K/single-lane ceiling;
 // automatic selection still needs a matching receipt. Explicit 1 can exercise unqualified regimes, and so can
-// --allow-pending of a lossy profile inside the provisional long band (stamped unqualified); 0 always wins.
+// --allow-pending of a lossy profile inside the benchmark band (stamped unqualified). 0 always wins.
 inline bool select_prefill_wmma(const Request& r, const Effective& e, const EnvGet& env, const PrefillWork& work) {
     if (!work.pair_ready || !ordinary_lossy_prefill(r, e) || !measured_prefill_switches(e, env) ||
         work.prompt < kPrefillMinPrompt || work.rows == 0U || work.lanes == 0U)
@@ -595,6 +639,29 @@ inline bool select_prefill_wmma(const Request& r, const Effective& e, const EnvG
     return admitted && wmma->value == "1" &&
         product->find("mla_wmma")->value == "1" && product->find("kda_wmma")->value == "1" &&
         product->find("attn_wmma")->value == "1";
+}
+
+// The one eligibility rule of the TP2 sequence-parallel prefill exchange (Engine::Impl seqpar_eligible + install_prefill
+// -> xfer::SeqparExchange): nullptr when the route can install it, else the reason it cannot. The BF16 prefill wire
+// rides on that exchange only, so its resolver (explicit refusal, tier decline) and the pf-seqpar receipt use this
+// predicate, and the engine refuses STRIX_GLM_PF_WIRE_BF16=1 when it does not install the exchange.
+[[nodiscard]] inline const char* prefill_seqpar_decline(std::uint32_t world, std::string_view xch, bool kv_shard_any,
+                                                        std::string_view prefill, unsigned max_rows,
+                                                        std::string_view seqpar) noexcept {
+    if (seqpar == "0") return "disabled (STRIX_GLM_PF_SEQPAR=0)";
+    if (world != 2) return "requires TP2";
+    if (xch != "comm") return "external exchange";
+    if (kv_shard_any) return "kv-shard policy";
+    if (prefill != "gemv") return "prefill path does not support pipeline";
+    if (max_rows < 2) return "max_rows < 2";
+    return nullptr;
+}
+
+// Numerical tier rule of the sharded KV layout (a FAST identity): only a lossy tier of a non-baseline run admits it.
+// EXACT (no tier word or --profile exact), QUALITY (its arithmetic base is EXACT) and --baseline do not.
+[[nodiscard]] inline bool kv_shard_tier_admits(const Effective& e) noexcept {
+    if (e.baseline || !e.product) return false;
+    return e.product->profile == strix::profile::Name::fast || e.product->profile == strix::profile::Name::turbo;
 }
 
 inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& facts = {}, const PrefillWork& work = {}) {
@@ -742,6 +809,10 @@ inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& 
         throw std::invalid_argument("STRIX_GLM_KV_SHARD must be 0, 1 or auto");
     e.kv_shard = shard_policy == "1";
     e.kv_shard_auto = shard_policy == "auto";
+    e.kv_shard_fast = kv_shard_tier_admits(e);
+    if (e.kv_shard && !e.kv_shard_fast)
+        throw std::invalid_argument(std::string("STRIX_GLM_KV_SHARD=1 selects the FAST identity ") + kvshard::numerical_identity +
+                                    ": requires --profile fast or turbo and baseline off (auto keeps the replicated layouts)");
     if (e.kv_shard || e.kv_shard_auto) {
         if (e.mtp.value != "0" || e.spec.value != "0" || e.prefill == "ref" || r.xch == "xfer")
             throw std::invalid_argument("STRIX_GLM_KV_SHARD: draft requires --mtp 0 --mtp-spec 0 --spec 0, chunked prefill and internal transport");
@@ -757,6 +828,56 @@ inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& 
     e.world = r.world;
     resolve_sampled_mtp(e, env);
     if (select_prefill_wmma(r, e, env, work)) e.product = resolve_product(r, env, e.baseline, work);
+    // BF16 prefill wire (docs/engine/prefill/glm-wire-bf16.md). FAST and TURBO select it through the startup row of the
+    // ladder (resolve_product names the backend and the pair device). Its route is the unsharded TP2 sequence-parallel
+    // gemv prefill: elsewhere the tier default declines to the FP32 messages, and an explicit 1 is refused. EXACT, 0
+    // and --baseline keep FP32.
+    const char* seqpar_decline = prefill_seqpar_decline(r.world, e.xch, e.kv_shard || e.kv_shard_auto, e.prefill,
+        static_cast<unsigned>(std::stoul(e.max_rows.value)), e.env.at("STRIX_GLM_PF_SEQPAR").value);
+    const bool wire_route = !e.baseline && seqpar_decline == nullptr;
+    const std::string wire_device = r.startup_device.empty() ? std::string(kWireStartupDevice) : r.startup_device;
+    const char* wire_qualification = r.world == 2 && wire_device == kWireStartupDevice ? "fast-gate-v2-pass" : "unmeasured-device";
+    if (const char* raw = env("STRIX_GLM_PF_WIRE_BF16"); raw != nullptr && *raw != '\0') {
+        const std::string_view value(raw);
+        if (value != "0" && value != "1") throw std::invalid_argument("STRIX_GLM_PF_WIRE_BF16 must be 0 or 1");
+        e.wire_bf16_source = "explicit";
+        if (value == "1") {
+            if (!wire_route)
+                throw std::invalid_argument(
+                    std::string("STRIX_GLM_PF_WIRE_BF16=1 requires unsharded TP2 sequence-parallel gemv prefill and baseline off (") +
+                    (e.baseline ? "baseline" : seqpar_decline) + ")");
+            if (!e.product || (e.product->profile != strix::profile::Name::fast && e.product->profile != strix::profile::Name::turbo))
+                throw std::invalid_argument("STRIX_GLM_PF_WIRE_BF16=1 changes bits: requires --profile fast or turbo");
+            e.wire_bf16_on = true;
+            e.wire_bf16_qualification = wire_qualification;
+        }
+    } else if (e.baseline) {
+        e.wire_bf16_source = "baseline";
+    } else if (e.product) {
+        for (auto& entry : e.product->entries) {
+            using strix::profile::Status;
+            if (entry.lever->name != "pf_wire_bf16") continue;
+            const bool selected = strix::profile::applied(entry.status) && entry.value == "1";
+            if (selected && wire_route) {
+                e.wire_bf16_on = e.wire_bf16_profile = true;
+                e.wire_bf16_source = "profile";
+                e.wire_bf16_qualification = wire_qualification;
+                continue;
+            }
+            // Off this route the tier's cell declines to the builtin with the route as its reason (a recorded decline),
+            // whether the startup row selected it or left it unmeasured (one rank). On the route, a device the row
+            // does not name keeps the resolver's own unmeasured decline.
+            if (!selected && (entry.status != Status::pending || wire_route)) continue;
+            entry.value = std::string(entry.lever->builtin);
+            entry.status = Status::builtin;
+            entry.target.clear();
+            entry.reason = std::string("route: the BF16 wire needs the unsharded TP2 sequence-parallel gemv prefill (") +
+                           (seqpar_decline != nullptr ? seqpar_decline : "unmeasured on this route") + ")";
+            entry.ladder.clear();
+            entry.ladder_lowered = false;
+            e.wire_bf16_source = "route-declined";
+        }
+    }
     return e;
 }
 
@@ -871,9 +992,15 @@ inline std::string print(const Effective& e, bool include_asset_receipt = true) 
                                                          : "exl3 (default)") + "\n";
         s += "effective " + lowprec::iu4::describe(kIu4StoredI4) + (i4 ? " (selected)" : " (not selected)") + "\n";
     }
-    if (e.kv_shard_auto) s += "effective kv-shard-policy=auto (pending calibrated load + unified prefill admission and rank vote)\n";
+    if (e.kv_shard_auto)
+        s += std::string("effective kv-shard-policy=auto (") +
+             (e.kv_shard_fast ? "pending calibrated load + unified prefill admission and rank vote"
+                              : "replicated layouts only: the sharded layout is FAST and this tier is not; refused when none fits") +
+             ")\n";
     if (e.kv_shard) s += std::string("effective kv-shard=") + kvshard::numerical_identity + " (draft; owned pools; bounded temporary prefill)\n";
     if (prefill_iu4(e, process_env())) s += "effective prefill-iu4=glm-pf-iu4-g64-gate-up-l44-v1 (explicit)\n";
+    line("prefill-wire", {e.wire_bf16_on ? "glm-pf-wire-bf16-v1 (layer AG/RS BF16, final hidden FP32; qualification " +
+                                               e.wire_bf16_qualification + ")" : "fp32", e.wire_bf16_source});
     if (e.prefill_hc_wmma) line("prefill-hc-proj", {std::string(kHcWmmaIdentity), "explicit"});
     if (e.prefill_hc_bank)
         line("prefill-hc-bank", {std::string(strix::hc::coeff_bank::kResidencyIdentity) + " (resident fp16 fn; same bits)", "explicit"});
@@ -888,9 +1015,9 @@ inline std::string print(const Effective& e, bool include_asset_receipt = true) 
     s += "effective mtp-bootstrap=" + std::string(e.mtp_spec.value == "1" ? (e.prefill == "gemv" ? "chunked" : "ref") : "plain") + "\n";
     s += "effective prefill=" + e.prefill + " (requested " + e.prefill_requested.value + ", " + e.prefill_requested.source + ")\n";
     const auto& seqpar = e.env.at("STRIX_GLM_PF_SEQPAR").value;
-    const std::string seqpar_reason = e.world != 2 ? "requires TP2" : e.xch != "comm" ? "external exchange" :
-        e.kv_shard || e.kv_shard_auto ? "kv-shard policy" : e.prefill != "gemv" ? "prefill path does not support pipeline" :
-        std::stoul(e.max_rows.value) < 2 ? "max_rows < 2" : "eligible; channel admission and rank vote pending";
+    const char* seqpar_decline = prefill_seqpar_decline(e.world, e.xch, e.kv_shard || e.kv_shard_auto, e.prefill,
+        static_cast<unsigned>(std::stoul(e.max_rows.value)), "auto");
+    const std::string seqpar_reason = seqpar_decline != nullptr ? seqpar_decline : "eligible; channel admission and rank vote pending";
     s += "effective pf-seqpar=" + std::string(seqpar == "0" ? "off" : seqpar == "1" ? "on" :
         seqpar_reason == "eligible; channel admission and rank vote pending" ? "on" : "declined") +
         " (requested " + seqpar + "; " + (seqpar == "0" ? "disabled" : seqpar_reason) + ")\n";
@@ -913,7 +1040,11 @@ inline std::string print(const Effective& e, bool include_asset_receipt = true) 
          (e.decode_wire.packed() ? "; identity " + e.decode_wire.identity : std::string()) + ")\n";
     s += std::string("effective pair-run-ahead=") + (e.pair_run_ahead.on ? "1" : "0") + " (" + e.pair_run_ahead.reason + ")\n";
     if (e.hybrid_rot_lut.request.on() || e.hybrid_rot_lut.decline)  // unset: the effective text is unchanged
-        s += "effective " + strix::weight::hybrid_rot_lut::describe(hybrid_rot_lut::kFamily, e.hybrid_rot_lut) + "\n";
+        // The pair identity (include_asset_receipt false) carries the request without its path: device peers may mount the
+        // same pack elsewhere, and the loaded pack's content is agreed by the post-load head vote and the hybrid lever.
+        s += include_asset_receipt || !e.hybrid_rot_lut.request.on()
+                 ? "effective " + strix::weight::hybrid_rot_lut::describe(hybrid_rot_lut::kFamily, e.hybrid_rot_lut, include_asset_receipt) + "\n"
+                 : "effective " + strix::weight::hybrid_rot_lut::request_identity(e.hybrid_rot_lut.request) + "\n";
     for (const auto& decline : e.unbound_levers.declines)  // unset: the effective text is unchanged
         s += "effective " + strix::profile::decline_line(decline) + "\n";
     line("max-rows", e.max_rows);

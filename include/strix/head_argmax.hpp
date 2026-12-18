@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <span>
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
@@ -68,22 +69,76 @@ struct Pick2 {
     std::uint32_t index2 = kNone;  // runner-up global index; kNone: fewer than two finite logits
 };
 static_assert(sizeof(Pick2) == 20, "Pick2 is five 32-bit words");
+// Only the final reply is compact. A rejected row carries kNone and the
+// non-finite count in place of its two ids. Never rank a partial reply.
+struct CompactPick2 {
+    std::uint32_t first, second;
+    float z1, z2;
+};
+static_assert(sizeof(CompactPick2) == 16);
+inline constexpr float kMissingScore = -std::numeric_limits<float>::infinity();
+STRIX_HEAD_ARGMAX_HD inline CompactPick2 compact_pick2(const Pick2& p) {
+    if (p.first.nonfinite || p.first.index == kNone) return {kNone, p.first.nonfinite, 0.0F, 0.0F};
+    // A one-token vocabulary has the same empty second slot as the host scan.
+    if (p.index2 == kNone) return {p.first.index, 0U, p.first.value, kMissingScore};
+    return {p.first.index, p.index2, p.first.value, p.value2};
+}
+
+// HIP supplies its integer key comparison to preserve subnormals even in
+// denormal-flushing mode. The selection and merge stay common to both bodies.
+struct PickOrder {
+    STRIX_HEAD_ARGMAX_HD bool operator()(float v, std::uint32_t i, float bv, std::uint32_t bi) const {
+        return better(v, i, bv, bi);
+    }
+};
+// Integer order key of a finite logit, the same map as strix::argmax::key
+// (hip_argmax_core.hpp): both zeros share one key, and subnormals keep their
+// order whatever the device denormal mode. Host-visible so the host tests
+// check the exact comparator the HIP top-2 kernels use.
+STRIX_HEAD_ARGMAX_HD constexpr std::uint32_t order_key(std::uint32_t bits) {
+    if ((bits & 0x7fffffffU) == 0U) bits = 0U;
+    return (bits & 0x80000000U) ? ~bits : (bits ^ 0x80000000U);
+}
+STRIX_HEAD_ARGMAX_HD inline std::uint32_t float_bits(float v) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_bit_cast(std::uint32_t, v);  // needs no HIP header before this one
+#elif defined(__CUDA_ARCH__)
+    return __float_as_uint(v);
+#else
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    return bits;
+#endif
+}
+// HIP top-2 order: (v, i) beats (bv, bi) when its key is larger, or keys are
+// equal and its index is lower. An empty slot (bi == kNone) always loses.
+// Callers pass finite candidates only (merge2 / push2 never rank kNone).
+struct KeyOrder {
+    STRIX_HEAD_ARGMAX_HD bool operator()(float v, std::uint32_t i, float bv, std::uint32_t bi) const {
+        if (bi == kNone) return true;
+        const std::uint32_t k = order_key(float_bits(v));
+        const std::uint32_t bk = order_key(float_bits(bv));
+        return k > bk || (k == bk && i < bi);
+    }
+};
 // Fold one finite candidate (v, i) into a top-2 pick.
-STRIX_HEAD_ARGMAX_HD inline void push2(Pick2& p, float v, std::uint32_t i) {
-    if (better(v, i, p.first.value, p.first.index)) {
+template <class Order = PickOrder>
+STRIX_HEAD_ARGMAX_HD inline void push2(Pick2& p, float v, std::uint32_t i, Order order = {}) {
+    if (order(v, i, p.first.value, p.first.index)) {
         p.value2 = p.first.value;
         p.index2 = p.first.index;
         p.first.value = v;
         p.first.index = i;
-    } else if (better(v, i, p.value2, p.index2)) {
+    } else if (order(v, i, p.value2, p.index2)) {
         p.value2 = v;
         p.index2 = i;
     }
 }
-STRIX_HEAD_ARGMAX_HD inline Pick2 merge2(Pick2 a, const Pick2& b) {
+template <class Order = PickOrder>
+STRIX_HEAD_ARGMAX_HD inline Pick2 merge2(Pick2 a, const Pick2& b, Order order = {}) {
     const std::uint32_t skipped = a.first.nonfinite + b.first.nonfinite;
-    if (b.first.index != kNone) push2(a, b.first.value, b.first.index);
-    if (b.index2 != kNone) push2(a, b.value2, b.index2);
+    if (b.first.index != kNone) push2(a, b.first.value, b.first.index, order);
+    if (b.index2 != kNone) push2(a, b.value2, b.index2, order);
     a.first.nonfinite = skipped;
     return a;
 }

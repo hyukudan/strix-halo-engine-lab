@@ -1,4 +1,4 @@
-// strix-hip-qwen35-decode: Qwen3.8-27B (qwen35 dense) decode on one HIP device over strix::qwen35::HipEngine.
+// strix-hip-qwen35-decode: Qwen3.8-27B (qwen35 dense) decode on one HIP device or a tensor pair over strix::qwen35::HipEngine.
 // Prompt goes through the engine's resolved forward_commit windows (shared plan: strix/qwen35/prefill_windows.hpp; logits
 // on the last window only; --rows / --dump-logits / --tf-rows keep their diagnostic row paths), then greedy decode:
 // exact MTP speculation (shared BlockDrafter + MtpChain, verify windows bitwise equal to one row per step) when the
@@ -35,21 +35,28 @@
 #include "strix/dist/open_transport.hpp"
 #include "strix/device/set.hpp"
 #include "strix/pair/layer_pipeline.hpp"
+#include "strix/pair/link.hpp"
 #include "strix/pair/planner.hpp"
 #include "strix/pair/split_plan.hpp"
+#include "strix/pair/loop_adapter.hpp"
 #include "strix/pair/tp_inputs.hpp"
 #include "strix/qwen35/hip_engine.hpp"
 #include "strix/qwen35/pair_plan.hpp"
-#include "strix/core/loop_adapter_file.hpp"
-#include "strix/core/loop_spec.hpp"
-#include "strix/profile/loop.hpp"
+#include "strix/qwen35/hip_loop_cli.hpp"
+#include "../tools/bench/pair_clock.hpp"
+#include "strix/cli/generation_args.hpp"
+#include "strix/qwen35/hip_loop_pair.hpp"
 #include "strix/serial_request.hpp"
+#include "strix/serve/bpe_tokenizer.hpp"
 #include "strix/serve/sampling_cli.hpp"
+#include "strix/serve/serial_selection.hpp"
+#include "strix/serve/stop_tokens.hpp"
 #include "strix/qwen35/prefill_windows.hpp"
 #include "strix/profiles/qwen_dense_hip.hpp"
 #include "strix/qwen35/hip_spec_defaults.hpp"
 #include "strix/session/state_image.hpp"
 #include "strix/spec/verify/engine_target.hpp"
+#include "strix/spec/verify/pair_round.hpp"
 #include "strix/spec/selector/declared_arms.hpp"
 #include "strix/model_data/qwen3_8_27b.hpp"
 #include "../src/core/dense_linear.hpp"
@@ -61,16 +68,7 @@
 #include "device/hip_cost_identity.hpp"
 
 namespace {
-std::string sysfs_clock() {
-    for (int c = 0; c < 4; ++c) {
-        std::ifstream f("/sys/class/drm/card" + std::to_string(c) + "/device/pp_dpm_sclk");
-        std::string line, best;
-        while (std::getline(f, line))
-            if (line.find('*') != std::string::npos) best = line;
-        if (!best.empty()) return best;
-    }
-    return "0: 0Mhz *";
-}
+using strix::bench::sysfs_clock;
 int sysfs_busy() {
     for (int c = 0; c < 4; ++c) {
         std::ifstream f("/sys/class/drm/card" + std::to_string(c) + "/device/gpu_busy_percent");
@@ -94,7 +92,23 @@ std::vector<int> parse_ids(const std::string& s) {
 }  // namespace
 
 int main(int argc, char** argv) try {
-    const auto topo_cli = strix::device::take_topology_command_line(argc, argv);  // --topology FILE --node ID (TP rates)
+    // --tp-pair accepts the server link spelling. The existing --tp-rank /
+    // --tp-transport route remains available, including its topology rates.
+    constexpr auto pair_prefix = "STRIX_QWEN35_DECODE";
+    const auto has_flag = [&](std::string_view key) {
+        return std::ranges::any_of(std::span(argv + 1, std::size_t(argc - 1)), [&](const char* a) { return key == a; });
+    };
+    const bool pair_cli = has_flag("--tp-pair");
+    const bool explicit_link = has_flag("--tp-transport");
+    if (pair_cli && explicit_link && (has_flag("--transport") || has_flag("--peer") || has_flag("--pair-port")))
+        throw std::invalid_argument("choose --tp-transport or the --transport/--peer/--pair-port spelling");
+    char rank_flag[] = "--rank";
+    if (pair_cli)
+        for (int i = 1; i < argc; ++i)
+            if (std::string_view(argv[i]) == "--tp-rank") argv[i] = rank_flag;
+    const auto kept = pair_cli ? strix::pair::strip_flags(argc, argv, pair_prefix) : std::vector<char*>{};
+    const auto topo_cli = pair_cli ? strix::device::kept_topology_command_line()
+                                   : strix::device::take_topology_command_line(argc, argv);
     using namespace strix::qwen35;
     const hip_profile::Command command(hip_profile::App::decode, argc, argv);
     const auto& args = command.args;
@@ -103,9 +117,14 @@ int main(int argc, char** argv) try {
     HipDenseSpecArgs spec_args;  // the family's shared speculation flags (hip_dense_spec_costs.hpp)
     PrefillFlags pf;  // prompt windows: engine defaults unless a width / row path is asked (prefill_windows.hpp)
     unsigned gen = 16, maxpos = 0, repeat = 1;
+    // Stop ids (one sorted set): --stop-token ID[,ID...] (may repeat) or --stop-on-eos (the tokenizer EOS plus the
+    // ChatML turn-end markers of the model's vocabulary; explicit ids take precedence). Neither: a fixed token budget
+    // (benchmarks never stop early).
+    strix::serve::StopTokenCli stop_options;
     std::string deploy;         // --deploy FILE|auto: shared tp2 admission before any device owner
     bool deploy_check = false;  // --deploy-check: print the plan only
-    int tp_rank = -1;
+    int tp_rank = pair_cli ? static_cast<int>(strix::pair::env_rank(pair_prefix)) : -1;
+    std::uint16_t pair_port = 29650U;
     std::string tp_spec = "usb4auto";
     std::vector<double> tp_rates;  // --tp-rates override, GB/s per rank; default: the topology declaration (shares follow the ratio)
     strix::plan::PairDevices tp_devices{};
@@ -113,49 +132,47 @@ int main(int argc, char** argv) try {
     double tp_gap_us = -1.0;       // --tp-gap-us: measured host gap per join of the staged route (a receipt value); < 0 = unknown
     bool tp_force = false;
     std::string state_in, state_out;  // --state-in / --state-out: prompt state image (strix/session/state_image.hpp)
-    // Looped depth: --loop off|N|auto (env STRIX_LOOP) over the [loop] section of --loop-spec MODEL.toml, the adapter
-    // sidecar --loop-adapter FILE (default: the [loop.adapter] file beside the GGUF), --loop-think OPEN,CLOSE token ids
-    // of the thinking block (the extrapolation runs on its rows; none without them).
-    std::string loop_text, loop_spec_path, loop_adapter_path, loop_think;
+    // Looped depth: --loop, --loop-spec, --loop-adapter, --loop-think (strix/serve/loop_cli.hpp, shared with the server).
+    strix::serve::LoopCliArgs loop_args;
     hip_profile::KvFlags kv_flags;  // --kv / --decode-attn (hip_profile::resolve_decode_kv)
-    strix::serve::SamplingCli sampling;
+    strix::serve::SamplingCli sampling{strix::serve::SamplingCli::Penalties::executed};
+    const strix::cli::GenerationArgs generation{model, ids_arg, gen, pf.rows, maxpos, inspect, "--gen"};
     for (std::size_t i = 0; i < args.size(); ++i) {
         const auto& a = args[i];
-        auto next = [&]() -> std::string {
-            if (i + 1 >= args.size()) throw std::invalid_argument("missing value for " + a);
-            return args[++i];
-        };
-        if (a == "--print-effective-config") inspect = true;
-        else if (a == "--model") model = next();
-        else if (a == "--prompt-ids") ids_arg = next();
-        else if (a == "--gen") gen = strix::core::parse_u32(next());
-        else if (sampling.read(a, next)) {}
-        else if (a == "--rows") pf.rows = strix::core::parse_u32(next());  // diagnostic: prompt on the decode row path, windows of N rows
-        else if (hip_profile::take_window_flag(hip_profile::App::decode, a, [&] { return strix::core::parse_u32(next()); }, pf)) {}
+        const auto next = strix::cli::value_after(args, i, strix::cli::MissingValue::missing);
+        if (generation.read(a, next) || stop_options.read(a, next) || sampling.read(a, next)) continue;
+        if (hip_profile::take_window_flag(hip_profile::App::decode, a, [&] { return strix::core::parse_u32(next()); }, pf)) {}
         else if (hip_profile::take_kv_flag(a, next, kv_flags)) {}
         else if (a == "--dump-logits") { dump = next(); pf.dump = true; }
         else if (a == "--dump-window") pf.dump_window = true;  // wide path with --dump-logits: every row of the last wide window
         else if (a == "--tf-rows") pf.tf_rows = strix::core::parse_u32(next());  // wide path: the last N prompt tokens as <= 16-row windows (row path)
         else if (a == "--iu4-reference") strix::core::dense_iu4::set_reference(true);  // exactness gate: dequantised-pack reference form
-        else if (a == "--max-pos") maxpos = strix::core::parse_u32(next());
         else if (a == "--repeat") repeat = std::max(1U, strix::core::parse_u32(next()));  // prefills per process (reset between): first = cold, last = warm
         else if (parse_hip_dense_spec_arg(a, next, spec_args)) {}  // --mtp, --draft-rows, --draft-pack, --spec-costs
         // Exact tensor-parallel decode over 2 ranks (HipEngine::enable_tp): each rank loads the model and prefills alone
         // (replicated, same bits), then decodes its column / head shares; ids == the one-rank ids. Rates = measured
-        // per-rank read speed (column shares); spec needs fixed costs (both ranks must choose the same windows).
-        else if (a == "--tp-rank") tp_rank = int(strix::core::parse_u32(next()));
+        // per-rank read speed (column shares). Native TP selects on both ranks. A looped pair selects on rank 0.
+        else if (a == "--tp-pair") {}
+        else if (a == "--tp-rank") {
+            const auto rank = strix::core::parse_u32(next());
+            if (rank > 1U || tp_rank >= 0) throw std::invalid_argument("expected one --tp-rank 0|1");
+            tp_rank = static_cast<int>(rank);
+        } else if (a == "--pair-port" && pair_cli) {
+            const auto port = strix::core::parse_u32(next());
+            if (!port || port > 65535U) throw std::invalid_argument("--pair-port expects 1..65535");
+            pair_port = static_cast<std::uint16_t>(port);
+        }
         else if (a == "--deploy") deploy = next();
         else if (a == "--deploy-check") deploy_check = true;
         else if (a == "--tp-transport") tp_spec = next();  // usb4auto (default) | tcp-listen:PORT | tcp-connect:HOST:PORT
-        else if (a == "--tp-rates") {
-            tp_rates.clear();
-            std::stringstream ss(next());
-            for (std::string f; std::getline(ss, f, ',');) tp_rates.push_back(std::stod(f));
-        }
+        else if (a == "--tp-rates") tp_rates = strix::pair::tp::parse_pair_rates(next());
         // Placement: the shared split plan (strix/pair/split_plan.hpp) of the group step (bytes / declared read rate x
         // share + trips x the trip cost measured at start-up over the gather form, strix/pair/tp_inputs.hpp) against the
         // best single rank; decode stays on one node when the group does not win, unless --tp-force.
-        else if (a == "--tp-trip-us") tp_trip_us = std::stod(next());
+        else if (a == "--tp-trip-us") {
+            tp_trip_us = std::stod(next());
+            if (!std::isfinite(tp_trip_us) || tp_trip_us < 0.0) throw std::invalid_argument("--tp-trip-us must be finite and >= 0");
+        }
         // The staged route returns to the host inside every gather: its host gap per join (wake-up + relaunch) is priced
         // only when measured (e.g. a previous run's in-step link counters); unknown refuses the split (planner rule).
         else if (a == "--tp-gap-us") {
@@ -168,10 +185,7 @@ int main(int argc, char** argv) try {
         // windows are batch-invariant in EXACT, so the continued run is the uninterrupted one. One rank, no MTP, one pass.
         else if (a == "--state-in") state_in = next();
         else if (a == "--state-out") state_out = next();
-        else if (a == "--loop") { loop_text = next(); (void)strix::profile::loop::parse_value_text(loop_text); }
-        else if (a == "--loop-spec") loop_spec_path = next();
-        else if (a == "--loop-adapter") loop_adapter_path = next();
-        else if (a == "--loop-think") loop_think = next();
+        else if (loop_args.read(a, next)) {}
         else throw std::invalid_argument("unknown flag " + a);
     }
     // The profile resolves for this run (before load): prompt length, device class and product, the IU4 pack, one rank.
@@ -181,14 +195,65 @@ int main(int argc, char** argv) try {
         ids_arg.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
         while (!ids_arg.empty() && std::isspace(static_cast<unsigned char>(ids_arg.back()))) ids_arg.pop_back();
     }
-    const auto sampling_policy = sampling.policy();
-    const bool samples = strix::token_sampling_enabled(sampling_policy);
-    const strix::spec::RowRule row_rule(sampling_policy, strix::next_token_sampling_request_identity());
+    const auto row_rule = sampling.row_rule();
+    const bool samples = row_rule.sampled();
     const auto prompt = parse_ids(ids_arg);
+    // Looped depth: one resolver with the launchers (strix/profile/loop.hpp); this engine executes a depth != native
+    // only with the adapter loaded on each rank. Native state images cannot describe the extra visits.
+    // --profile, else STRIX_PROFILE: the one reader of both entry points (strix/serve/loop_cli.hpp).
+    auto profile_inputs = command.inputs;
+    profile_inputs.profile = strix::serve::loop_cli_tier(profile_inputs.profile);
+    // Load the tokenizer only for automatic thinking markers.
+    std::shared_ptr<const strix::serve::BpeTokenizer> tokenizer;
+    const auto vocabulary = [&]() -> const strix::serve::BpeTokenizer& {
+        if (model.empty()) throw std::invalid_argument("the model's vocabulary requires --model GGUF");
+        if (!tokenizer) tokenizer = strix::serve::BpeTokenizer::load_gguf(model);
+        return *tokenizer;
+    };
+    const auto loop_setup = strix::serve::resolve_loop_cli(loop_args, profile_inputs.profile, [&](std::string_view text) {
+        try {
+            return vocabulary().find(text);
+        } catch (const std::exception&) {
+            return UINT32_MAX;  // no readable vocabulary (an inspection without the model): the ids stay unbound
+        }
+    });
+    const auto& loop = loop_setup.decision;
+    const bool looped = loop_setup.looped();
+    const bool report_loop = loop_setup.reported();
+    if (tp_rank > 1) throw std::invalid_argument("tensor pair requires rank 0 or 1");
+    const bool loop_pair = looped && tp_rank >= 0;
+    if (loop_pair && strix::core::dense_iu4::reference_flag())
+        throw std::invalid_argument("--loop --tp-pair requires the IU4 column kernels, incompatible with --iu4-reference");
+    if (looped && (!state_in.empty() || !state_out.empty()))
+        throw std::invalid_argument("--loop: no --state-in / --state-out (the state image holds the stock layers)");
+    if (looped && (!deploy.empty() || deploy_check))
+        throw std::invalid_argument("--loop: --deploy inventories only native state");
+    // Explicit IDs take precedence over the tokenizer's end markers. Resolve the set before device setup.
+    const auto stop_tokens = stop_options.resolve([&] {
+        if (model.empty()) throw std::invalid_argument("--stop-on-eos requires --model GGUF");
+        // Embedding rows define the vocabulary even when the GGUF has no BPE encoder.
+        const auto vocab = strix::qwen35::config_from_gguf(strix::gguf::read_file(model)).vocab;
+        return strix::serve::gguf_chatml_stop_tokens(model, vocab);
+    });
+    const auto stops = [&](std::uint32_t id) { return strix::serve::is_stop_token(stop_tokens, id); };
+    // Token penalties (strix/token_penalties.hpp): the penalized row is decided on the host from the target logits,
+    // one row per step (no drafts: a draft verified against the unpenalized target would not be the request's token).
+    const auto penalties = sampling.penalties();
+    const bool penalized = penalties.active();
+    const bool host_rows = samples || penalized;
+    const bool full_logits = host_rows || !dump.empty();
+    // Bound a full verify window even with uneven vocabulary shares. Use the same
+    // capacity for deployment admission and the live gather.
+    const auto gather_capacity = [full_logits](unsigned vocab) {
+        return full_logits ? std::size_t{HipEngine::max_rows()} * vocab * sizeof(float) : (2U << 20);
+    };
+    if (penalized && repeat > 1U) throw std::invalid_argument("--repeat: token penalties follow one reply (use one pass)");
     // The prefill regime (shared with the speculative app, hip_profile::run_regime): device product, prompt, capacity and
     // settings; unreadable GGUF header: no IU4 pack, no FAST cell (the load below reports it).
     const std::string device_product = inspect ? std::string{} : strix::device::hip_cost_device_identity();
     const bool iu4_pack = !inspect && hip_profile::iu4_pack(model);
+    const auto loop_spec = looped ? resolve_hip_loop_spec(loop_setup, model, spec_args, !dump.empty() || penalized, iu4_pack)
+                                  : HipDenseSpecPlan{};
     const std::uint64_t capacity = maxpos ? std::uint64_t{maxpos} : prompt.size() + gen + HipEngine::max_rows();
     const std::string settings = "mtp=" + std::string(spec_args.no_mtp || strix::session::speculation_environment_requested_off() ? "off" : spec_args.mtp) + "|tp=" + (tp_rank < 0 ? "off" : "on");
     // The promotion scope (pack content identity, route, ranks): read once, only when this run spells the promotion key.
@@ -196,44 +261,31 @@ int main(int argc, char** argv) try {
     const bool promotion_wanted = !inspect && hip_profile::promotion_key_wanted(hip_profile::App::decode);
     const auto promotion = strix::profile::promotion_scope(promotion_wanted, device_product, model, "cli", tp_rank < 0 ? 1U : 2U);
     const auto prefill_run = hip_profile::run_regime(device_product, prompt.size(), capacity, gen, settings, promotion);
-    auto profile_inputs = command.inputs;
     profile_inputs.regime = prefill_run.regime(prompt.size());
-    // --tp-rank splits only the decode: every rank prefills the whole prompt alone first (enable_tp after the prompt).
-    const auto profile = hip_profile::resolve_prefill(hip_profile::App::decode, profile_inputs, pf, HipEngine::max_rows(),
-                                                      {true, iu4_pack});
     if (tp_rank >= 0 && (kv_flags.bf16_tail || kv_flags.kv.value == strix::session::kv_precision::Precision::k8v4))
         throw std::invalid_argument("--kv-bf16-tail and --kv k8v4 require single-device split-K decode");
-    const auto decode_kv = hip_profile::resolve_decode_kv(profile.profile, kv_flags);
-    const bool inspect_kv = kv_flags.kv.given() || kv_flags.bf16_tail || kv_flags.walk != hip_profile::DecodeWalk::tier;
-    if (hip_profile::finish(hip_profile::App::decode, profile, inspect, inspect_kv ? &decode_kv.kv : nullptr)) return 0;
+    // --tp-rank splits only the decode: every rank prefills the whole prompt alone first (enable_tp after the prompt).
+    // The tier, the prompt windows and the decode KV / walk resolve through the one resolver of both entry points
+    // (strix/qwen35/hip_loop_cli.hpp): a looped depth admits and refuses here exactly what the server does.
+    auto arithmetic = strix::qwen35::resolve_hip_loop_arithmetic(loop_setup, profile_inputs, pf, kv_flags, {true, iu4_pack});
+    auto& profile = arithmetic.prefill;
+    const auto& decode_kv = arithmetic.decode_kv;
+    const auto loop_json = report_loop ? hip_loop_receipt(loop_setup, arithmetic, loop_spec, loop_pair).dump() : std::string{};
+    const bool inspect_kv = report_loop || profile.quality_fallback() || kv_flags.kv.given() || kv_flags.bf16_tail ||
+                            kv_flags.walk != hip_profile::DecodeWalk::tier;
+    if (hip_profile::finish(hip_profile::App::decode, profile, inspect, inspect_kv ? &decode_kv.kv : nullptr, loop_json))
+        return 0;
+    if (report_loop) std::printf("loop-plan %s\n", loop_json.c_str());
     hip_profile::apply_window(hip_profile::App::decode, profile, pf);  // the window the profile applied runs
     strix::session::kv_precision::emit_receipt(decode_kv.kv, stdout);
-    // Looped depth: one resolver with the launchers (strix/profile/loop.hpp); this engine executes a depth != native
-    // only with the adapter loaded (HipEngine::load_loop_adapter below), one rank, no MTP, no state image.
-    std::optional<strix::profile::loop::Decision> loop;
-    strix::core::LoopSpec loop_spec;
-    if (!loop_spec_path.empty()) {
-        loop_spec = strix::core::loop_spec(strix::model_description::load(loop_spec_path));
-        loop = loop_text.empty() ? strix::profile::loop::from_environment(loop_spec, profile.profile)
-                                 : strix::profile::loop::resolve(loop_spec, profile.profile, loop_text.c_str(), nullptr);
-    } else if (!loop_text.empty() && loop_text != "off" && loop_text != "1") {
-        throw std::invalid_argument("--loop " + loop_text + " needs --loop-spec MODEL.toml (its [loop] section)");
-    }
-    const bool looped = loop && loop->changes_schedule();
-    if (looped) {
-        if (tp_rank >= 0 || !state_in.empty() || !state_out.empty())
-            throw std::invalid_argument("--loop: one rank, no --state-in / --state-out (the state image holds the stock layers)");
-        if (loop_spec.adapter.empty()) throw std::invalid_argument("--loop: the [loop] section declares no adapter");
-        spec_args.mtp = "off";  // the drafter is calibrated per depth; the spec line below reports it
-    }
-    if (tp_rank > 1) throw std::invalid_argument("--tp-rank 0|1");
-    // Tensor-parallel decode: every rank must pick the same verify windows, so the speculation costs are the compiled
+    // Looped TP uses the leader's windows. Native TP independently selects the
+    // same verify windows on both ranks, so its speculation costs are the compiled
     // table (identical bits on every rank; calibrated or learned walls are per rank and could differ). An explicit
     // calibrated / learned request contradicts that and is refused; the default resolves to the table and says so.
-    if (tp_rank >= 0 && spec_args.costs_explicit && spec_args.costs != HipDenseCostMode::table)
+    if (!loop_pair && tp_rank >= 0 && spec_args.costs_explicit && spec_args.costs != HipDenseCostMode::table)
         throw std::invalid_argument("--spec-costs calibrated|learned with --tp-rank: the ranks must agree on windows (use --spec-costs table)");
     if (tp_rank >= 0) {
-        spec_args.costs = HipDenseCostMode::table;
+        if (!loop_pair) spec_args.costs = HipDenseCostMode::table;
         // Read rate per rank: --tp-rates, else the topology declaration (memory_gbytes_ps of both nodes), else refused.
         std::vector<double> declared;
         if (!topo_cli.path.empty() || !strix::device::read_topology_environment().path.empty()) {
@@ -248,7 +300,12 @@ int main(int argc, char** argv) try {
         std::printf("tp rates: %.1f, %.1f GB/s (%s)\n", tp_rates[0], tp_rates[1], rr.source.c_str());
     }
     if (model.empty() || pf.rows > HipEngine::max_rows())
-        throw std::invalid_argument("usage: --model GGUF [--prompt-ids 1,2,3] [--gen N] [--rows 1..16 (row-path diagnostic)] [--dump-logits FILE] [--iu4-reference] [--mtp auto|off|F] [--draft-rows on|off] [--draft-pack F1,F2] [--spec-costs calibrated|table|learned] [--wide N | --wide-exact N] [--tf-rows N] [--dump-window] [--kv native|bf16|int8|int4|nvfp4|k8v4] [--kv-bf16-tail N] [--max-pos N] [--repeat N]; --prompt-ids @FILE reads the list from FILE");
+        throw std::invalid_argument("usage: --model GGUF [--prompt-ids 1,2,3] [--gen N] [--stop-token ID[,ID...]] [--stop-on-eos] "
+                                    "[--temperature T] [--top-p P] [--top-k K] [--min-p P] [--seed N] "
+                                    "[--presence-penalty X] [--frequency-penalty X] [--repetition-penalty X] "
+                                    "[--loop off|N|auto] [--loop-spec MODEL.toml] [--loop-adapter FILE] [--loop-think OPEN,CLOSE|off] "
+                                    "[--tp-pair --rank 0|1 --tp-rates G0,G1 [--transport usb4auto|tcp --peer HOST --pair-port N]] "
+                                    "[--rows 1..16 (row-path diagnostic)] [--dump-logits FILE] [--iu4-reference] [--mtp auto|off|F] [--draft-rows on|off] [--draft-pack F1,F2] [--spec-costs calibrated|table|learned] [--wide N | --wide-exact N] [--tf-rows N] [--dump-window] [--kv native|bf16|int8|int4|nvfp4|k8v4] [--kv-bf16-tail N] [--max-pos N] [--repeat N]; --prompt-ids @FILE reads the list from FILE");
     if (prompt.empty()) throw std::invalid_argument("empty prompt");
     strix::core::require_capacity(prompt.size(), gen, 0xFFFFFFFFULL);
     const auto required = prompt.size() + gen;
@@ -266,7 +323,7 @@ int main(int argc, char** argv) try {
         auto inv = strix::qwen35::pair_plan::deploy_inventory(dcfg,
             strix::qwen35::pair_plan::layer_table(dinfo.tensors, dcfg.layers), HipEngine::max_rows(), {"tp2"},
             tp_spec.rfind("tcp", 0) == 0 ? "tcp" : tp_spec);
-        inv.tp_gather_bytes = 2U * (dump.empty() ? (std::uint64_t{2} << 20) : (std::uint64_t{16} << 20));
+        inv.tp_gather_bytes = 2U * gather_capacity(dcfg.vocab);
         const auto plan = strix::deploy::resolve_layer_pair(dspec,
             strix::deploy::inspection_devices(dspec, tp_rank > 0 ? 1U : 0U, strix::deploy::probe_device()), inv);
         std::printf("%s\n", plan.to_json().c_str());
@@ -275,8 +332,9 @@ int main(int argc, char** argv) try {
     }
 
     HipEngineOptions opt;
-    opt.prefill_allocation = strix::weight::PrefillAllocation::eligible(profile.profile);
-    opt.decode_attn_core = strix::qwen35::decode_attn_core::resolve(profile.profile);
+    opt.loop_adapter = looped;
+    if (!looped) opt.prefill_allocation = strix::weight::PrefillAllocation::eligible(profile.base_profile());
+    opt.decode_attn_core = !looped && strix::qwen35::decode_attn_core::resolve(profile.base_profile());
     opt.max_positions = maxpos;
     opt.kv_bf16_tail = decode_kv.bf16_tail;
     opt.decode_kv = decode_kv.k8v4 ? strix::qwen35::DecodeKv::k8v4
@@ -287,75 +345,97 @@ int main(int argc, char** argv) try {
     apply_prefill_flags(pf, HipEngine::max_rows(), opt);
     const auto t_load0 = std::chrono::steady_clock::now();
     auto E = HipEngine::from_gguf(model, opt);
+    const unsigned V = E->vocab();
+    if (!stop_tokens.empty() && stop_tokens.back() >= V) throw std::invalid_argument("stop token ID outside vocabulary");
     const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
     std::printf("load time %.1f s\n", load_s);
+    HipLoopLoad loaded;
     if (looped) {
-        const auto& lc = E->config();
-        // The engine's GDN kernels read value heads in tiled order (value head j -> key head j % key heads).
-        const strix::core::ValueHeadOrder order{lc.gdn_key_heads, lc.gdn_value_heads, lc.gdn_key_dim, lc.gdn_value_dim, true};
-        const std::string adapter = !loop_adapter_path.empty()
-                                        ? loop_adapter_path
-                                        : (std::filesystem::path(model).parent_path() / loop_spec.adapter).string();
-        strix::core::ThinkingRows think;
-        if (!loop_think.empty()) {
-            const auto ids = parse_ids(loop_think);
-            if (ids.size() != 2U) throw std::invalid_argument("--loop-think OPEN,CLOSE (two token ids)");
-            think.open = std::uint32_t(ids[0]);
-            think.close = std::uint32_t(ids[1]);
-        }
-        const auto t_ad0 = std::chrono::steady_clock::now();
-        const auto pack = strix::core::load_loop_adapter_pack(adapter, loop->plan, loop_spec, lc.hidden, order);
-        std::printf("%s\n", E->load_loop_adapter(loop->plan, pack, think).c_str());
-        std::printf("loop: --loop %s -> %u passes (%s), schedule %s, adapter %s (%.1f s)\n", loop->value.word.c_str(),
-                    loop->passes, loop->reason.c_str(), loop->plan.order().c_str(), adapter.c_str(),
-                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t_ad0).count());
-    } else if (loop) {
-        std::printf("loop: --loop %s -> native depth %u (%s)\n", loop->value.word.c_str(), loop->passes, loop->reason.c_str());
+        loaded = strix::qwen35::load_hip_loop(*E, loop_setup, loop_args, model);
+        std::printf("%s\n", loaded.engine_line.c_str());
+        std::printf("loop: --loop %s -> %u passes (%s), schedule %s, adapter %s (%.1f s), thinking rows %s\n",
+                    loop.value.word.c_str(), loop.passes, loop.reason.c_str(), loop.plan.order().c_str(),
+                    loaded.adapter.c_str(), loaded.seconds, loop_setup.think_source.c_str());
+        if (const auto warning = loop_setup.startup_warning(); !warning.empty()) std::fprintf(stderr, "%s\n", warning.c_str());
+    } else if (report_loop) {
+        std::printf("loop: --loop %s -> native depth %u (%s)\n", loop.value.word.c_str(), loop.passes, loop.reason.c_str());
     }
+    std::vector<std::uint32_t> uprompt(prompt.begin(), prompt.end());
     std::unique_ptr<strix::xport::tp_gather::HipPairGather> tpg;
-    // The pair link opens after the load (the peer may load slower; open_pair waits up to its timeout). The gather owns
-    // it from make_tpg() on; before that the host transport is free for the layer-split prefill below (one reader).
     std::optional<strix::dist::OpenedTransport> tp_opened;
+    std::optional<strix::dist::PairAbortOnUnwind> tp_abort;
+    const bool channel = tp_rank >= 0 && strix::envcfg::flag("STRIX_TP_CHANNEL", true);
     if (tp_rank >= 0) {
-        tp_opened.emplace(strix::dist::open_pair(tp_spec, std::uint32_t(tp_rank)));
+        const auto rank = static_cast<std::uint32_t>(tp_rank);
+        tp_opened.emplace(pair_cli && !explicit_link ? strix::pair::open_device_link(rank, pair_prefix, pair_port)
+                                                    : strix::dist::open_pair(tp_spec, rank));
         if (!tp_opened->receipt.empty()) std::printf("tp transport: %s\n", tp_opened->receipt.c_str());
+        // Both protocols start with a hello. A native peer must never start its layer
+        // pipeline while the other rank is executing a replicated looped prompt.
+        auto& link = *tp_opened->host;
+        const strix::dist::PairAbortOnUnwind abort(&link, rank);
+        auto hello = E->pair_hello(looped ? 0x51334C44U : 0x51335444U, rank);
+        hello.context = maxpos;
+        if (looped) {
+            hello.model_sha256 = hip_loop_assets(model, loaded, loop_spec).bytes;
+            bind_hip_loop_pair(hello, loop_setup, arithmetic,
+                               {tp_rates, E->prefill_rows(), opt.wide_exact, channel, full_logits, !loop_spec.speculation_off});
+            const auto sampling_policy = sampling.policy();
+            bind_hip_loop_request(hello, {uprompt, stop_tokens, sampling_policy, penalties, pf, gen, repeat,
+                                          tp_force, tp_trip_us, tp_gap_us, loop_spec.costs});
+        } else {
+            hello.profile = profile.fingerprint();
+            hello.model_sha256 = strix::sha256_file_content(model).bytes;
+        }
+        (void)strix::pair::exchange_hello(hello, [&](auto out, auto in) { link.exchange(out, in); });
     }
     const auto make_tpg = [&] {
-        // largest gather: 16 rows x the widest share (mlp ~I/2), or whole logits rows for --dump-logits
-        const std::size_t cap = dump.empty() ? (2U << 20) : (16U << 20);
+        const std::size_t cap = gather_capacity(V);
         tpg = std::make_unique<strix::xport::tp_gather::HipPairGather>(std::move(*tp_opened), std::uint32_t(tp_rank), cap,
-                                                                       static_cast<hipStream_t>(E->stream_handle()),
-                                                                       strix::envcfg::flag("STRIX_TP_CHANNEL", true));
+                                                                       static_cast<hipStream_t>(E->stream_handle()), channel);
         tp_opened.reset();
+        if (loop_pair) tp_abort.emplace(&tpg->host_transport(), static_cast<unsigned>(tp_rank));
     };
-    const unsigned V = E->vocab();
+    // Cover a leader-only predictor load failure with the same peer abort as
+    // the verify loop. Looped prompts never use the native layer pipeline.
+    if (loop_pair) make_tpg();
+    std::uint64_t control_step = 0;
+    const auto agree = [&](std::uint32_t mine, const char* field) {
+        if (!loop_pair) return;
+        std::uint32_t peer = 0;
+        tpg->exchange_control(&mine, &peer, sizeof(mine), control_step++);
+        if (mine != peer) throw strix::pair::ProtocolError(std::string("looped TP disagrees on ") + field);
+    };
     // Speculation: one shared resolver (hip_spec_defaults.hpp). --dump-logits needs every position's logits: one row per step.
-    auto plan = resolve_hip_dense_spec(model, spec_args, !dump.empty());
+    auto plan = looped ? loop_spec : resolve_hip_dense_spec(model, spec_args, !dump.empty() || penalized);
     std::unique_ptr<HipMtpChain> chain;
     std::unique_ptr<strix::spec::DraftRows> drows;
-    if (!plan.mtp_source.empty()) {
-        E->load_mtp(plan.mtp_source);
+    if (!plan.mtp_source.empty() && (!loop_pair || tp_rank == 0)) {
+        if (looped) E->load_loop_mtp(plan.mtp_source, loop_setup.spec);
+        else E->load_mtp(plan.mtp_source);
         chain = std::make_unique<HipMtpChain>(*E, false, HipEngine::mtp_max_rows());
-        if (tp_rank < 0)
+        if (tp_rank < 0 || loop_pair)
             chain->set_kv_catchup(strix::envcfg::flag("STRIX_QWEN35_MTP_KV_CATCHUP", true));
         chain->set_device_feed(plan.device_feed);  // --chain-feed (shared spec flags)
-        if (plan.draft_rows) drows = std::make_unique<strix::spec::DraftRows>(hip_dense_draft_rows_config(V, plan));
+        if (plan.draft_rows && (!looped || E->supports_draft_rows()))
+            drows = std::make_unique<strix::spec::DraftRows>(hip_dense_draft_rows_config(V, plan));
     }
     std::printf("spec: %s (mtp %s%s%s), draft rows %s, chain feed %s\n", chain ? "mtp" : "off", plan.mtp_reason.c_str(),
                 plan.mtp_source.empty() ? "" : " ", plan.mtp_source.c_str(), drows ? "subset" : "full",
                 chain && chain->device_feed() ? "device" : "host");
-    std::vector<std::uint32_t> uprompt(prompt.begin(), prompt.end());
     std::vector<float> dumped;
-    std::vector<float> sample_logits(samples ? V : 0U);
-    std::optional<strix::TokenSampler> token_sampler;
-    if (samples) token_sampler.emplace(sampling_policy, strix::TokenSamplerOptions{.acceptance = strix::SampledAcceptance::coupled});
+    strix::serve::SerialRowSelection selection(row_rule, penalties, uprompt, V);
+    if (penalized)
+        std::printf("token penalties: presence %g frequency %g repetition %g (logit-transform-v1; host rows, speculation off)\n",
+                    penalties.presence, penalties.frequency, penalties.repetition);
     const auto sample_row = [&](HipRowsOut row, unsigned index, std::uint64_t position) {
-        if (!row.logits) throw std::logic_error("sampled decode requires target logits");
+        if (!row.logits) throw std::logic_error("host-selected decode requires target logits");
         row.logits += std::size_t(index) * V;
-        std::uint32_t id{};
-        if (E->sample_logits_rows(row, *token_sampler, position, std::span(&id, 1))) return id;
-        E->read_logits(row, 1U, sample_logits.data());
-        return row_rule.row_token(sample_logits, position);
+        return selection.select(position,
+            [&](strix::TokenSampler& sampler, std::uint64_t pos, std::uint32_t& id) {
+                return E->sample_logits_rows(row, sampler, pos, std::span(&id, 1));
+            },
+            [&](std::span<float> logits) { E->read_logits(row, 1U, logits.data()); });
     };
     std::uint32_t top[HipEngine::max_rows()];
     auto forward = [&](unsigned n, const int* ids) {
@@ -414,7 +494,7 @@ int main(int argc, char** argv) try {
     // times instead of W), then every layer's state is handed to the other rank and the head stage returns the final
     // trunk rows the MTP chain reads. Each layer range runs the same launches as the whole range, so the state, the first
     // token and the drafter feed are the replicated prefill's, bit for bit. STRIX_TP_PREFILL_SPLIT=0 keeps the replicated one.
-    const bool split_prefill = tp_opened && strix::envcfg::flag("STRIX_TP_PREFILL_SPLIT", true) && repeat == 1U && resumed == 0U &&
+    const bool split_prefill = !looped && tp_opened && strix::envcfg::flag("STRIX_TP_PREFILL_SPLIT", true) && repeat == 1U && resumed == 0U &&
                                state_out.empty() && dump.empty() && !pplan.row_path && pf.tf_rows == 0U && E->config().layers >= 2U &&
                                strix::pair::layers::pipeline_prefill_wins(pplan.windows.size()) &&
                                pplan.windows.size() == strix::pair::layers::windows(uprompt.size(), E->prefill_rows()).size();
@@ -454,7 +534,7 @@ int main(int argc, char** argv) try {
             o = E->forward_range(place.first(), place.last(), tok.data(), w.rows, head ? LogitRows::last : LogitRows::none);
             if (!place.head()) return;
             if (head) {
-                if (samples) first_top = sample_row(o, 0U, uprompt.size());
+                if (host_rows) first_top = sample_row(o, 0U, uprompt.size());
                 else E->read_top(o, 1, &first_top);
             }
             if (!chain) return;
@@ -544,7 +624,7 @@ int main(int argc, char** argv) try {
             // A window of more rows than the decode window returns every row's logits but only the last row's argmax
             // (engine: the all-rows head of a wide window); read what it returns.
             const unsigned tops = m > HipEngine::max_rows() ? 1U : m;
-            if (samples && last) first_top = sample_row(o, m - 1U, uprompt.size());
+            if (host_rows && last) first_top = sample_row(o, m - 1U, uprompt.size());
             else {
                 E->read_top(o, tops, ptop.data());
                 first_top = ptop[tops - 1U];
@@ -563,6 +643,10 @@ int main(int argc, char** argv) try {
         std::printf("prefill %u/%u (%s): %zu tokens %.1f ms = %.1f tok/s\n", pass + 1U, repeat,
                     pass == 0U ? "cold" : pass + 1U == repeat ? "warm" : "mid", prompt.size(), pf_ms, double(prompt.size()) * 1000.0 / pf_ms);
     }
+    // The first reply token enters the penalty history once, after every prefill route: a layer-split rank that received
+    // it from the head rank records the same token as the rank that selected it.
+    agree(first_top, "the prompt selection");
+    selection.accept(first_top);
     if (opt.prefill_liveness)
         std::printf("prefill liveness: trunk K/V-only windows %llu\n",
                     static_cast<unsigned long long>(E->prefill_kv_only_windows()));
@@ -580,19 +664,6 @@ int main(int argc, char** argv) try {
         std::printf("state out: %s, %zu positions, %zu bytes\n", state_out.c_str(), prompt.size(), image.regions[0].bytes.size());
     }
     std::vector<std::uint32_t> generated;
-    // Speculation costs of this device (hip_spec_defaults.hpp hip_dense_measure_costs): after the prompt, before the decode
-    // clock starts; discarded windows, the committed state is untouched.
-    const bool scalar_x = strix::core::dense_iu4::scalar_x();
-    HipDenseCosts costs = hip_dense_table_costs(scalar_x);
-    if (chain) {
-        const auto tc = std::chrono::steady_clock::now();
-        costs = hip_dense_measure_costs(*E, plan.costs, scalar_x, first_top);
-        std::printf("spec costs: %s (%s), %.0f ms\n", hip_dense_cost_mode_name(plan.costs),
-                    costs.source == HipDenseCostSource::calibrated ? "measured on this device"
-                    : tp_rank >= 0                                    ? "table (forced: ranks must agree)"
-                                                                      : "compiled table, FALLBACK",
-                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count());
-    }
     // TP placement, decided once from measurements by the shared planner (strix/pair/planner.hpp): the one-node pass is
     // measured now on both ranks (each holds the whole pack; timed windows, discarded), agreed max; the stage model's
     // residual over it (launches, host gaps) is priced as fixed work on every rank (split::with_measured_single); the trip
@@ -605,12 +676,17 @@ int main(int argc, char** argv) try {
         namespace ppl = strix::pair::planner;
         // One decode pass as split stages (strix/pair/split_plan.hpp): weights + recurrent state + KV read once, every
         // projection split by column shares, 4 all-gathers per layer + the argmax pick (exact joins).
-        const std::uint32_t layers = E->config().layers;
-        const double pass_bytes = double(E->weight_bytes()) + double(E->state_bytes_per_pass()) + double(E->kv_bytes_per_position()) * double(E->committed());
-        // Joined row bytes of the 4 gathers per layer (FP16 core|ctx and mlp, FP32 hid twice), averaged per gather.
-        const auto& cf = E->config();
-        const double gather_row = (8.0 * cf.hidden + 2.0 * (double(cf.heads) * cf.head_dim + cf.intermediate)) / 4.0;
-        auto stages = psp::uniform_layers(layers, pass_bytes / double(layers), 1024U, 4U, gather_row, 1U);
+        strix::pair::tp::LoopTraffic traffic;
+        if (looped) {
+            traffic = E->loop_tp_traffic(full_logits);
+        } else {
+            const auto& cf = E->config();
+            const double pass_bytes = double(E->weight_bytes()) + double(E->state_bytes_per_pass()) +
+                                      double(E->kv_bytes_per_position()) * double(E->committed());
+            traffic.gather_row = (8.0 * cf.hidden + 2.0 * (double(cf.heads) * cf.head_dim + cf.intermediate)) / 4.0;
+            traffic.stages = psp::uniform_layers(cf.layers, pass_bytes / double(cf.layers), 1024U, 4U, traffic.gather_row, 1U);
+        }
+        auto& [stages, gather_row] = traffic;
         std::vector<double> bpms;
         for (const double g : tp_rates) bpms.push_back(g * 1e6);  // GB/s -> bytes/ms
         const double one_ms = tpg->agree_max(hip_dense_measure_pass(*E, first_top));
@@ -641,15 +717,31 @@ int main(int argc, char** argv) try {
         std::printf("%s\n", tp_plan.line.c_str());
         for (const auto& l : ppl::refusal_lines(tp_plan)) std::printf("%s\n", l.c_str());
         tp_on = tp_plan.chosen.form == ppl::Form::tensor;
+        agree(tp_on, "decode placement");
         tp_pred_ms = tp_plan.all[static_cast<std::size_t>(ppl::Form::tensor)].ms;
         std::printf("tp placement: one rank %.1f ms/pass, %zu ranks %.1f ms/pass -> %s\n", tp_plan.single_ms, tp_rates.size(), tp_pred_ms,
                     tp_on ? (tp_force ? "decode on all ranks (forced)" : "decode on all ranks") : "decode stays on one node (both ranks)");
         if (tp_on) {
             E->enable_tp(std::uint32_t(tp_rank), tp_rates,
                          HipEngine::TpGather{&tpg->link(), &strix::xport::tp_gather::HipPairGather::Link::fn},
-                         samples || !dump.empty());
+                         full_logits);
             std::printf("%s\n", E->tp_receipt().c_str());
         }
+    }
+
+    // Speculation costs of this device (hip_spec_defaults.hpp hip_dense_measure_costs): after the prompt, before the decode
+    // clock starts; discarded windows, the committed state is untouched.
+    const bool scalar_x = strix::core::dense_iu4::scalar_x();
+    HipDenseCosts costs = hip_dense_table_costs(scalar_x);
+    if (chain || (loop_pair && !plan.speculation_off)) {
+        const auto tc = std::chrono::steady_clock::now();
+        if (maxpos - E->committed() >= HipEngine::max_rows())
+            costs = hip_dense_measure_costs(*E, plan.costs, scalar_x, first_top);
+        std::printf("spec costs: %s (%s), %.0f ms\n", hip_dense_cost_mode_name(plan.costs),
+                    costs.source == HipDenseCostSource::calibrated ? "measured on this device"
+                    : tp_rank >= 0 && !loop_pair                      ? "table (forced: ranks must agree)"
+                                                                      : "compiled table, FALLBACK",
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count());
     }
 
     std::atomic<bool> run{true};
@@ -677,11 +769,23 @@ int main(int argc, char** argv) try {
     std::uint64_t steps = 0, accepted = 0;
     std::string spec_lines;  // k histogram + strix-spec-stats (per-depth offered / accepted, verify walls per rows)
     const bool speculative = !plan.speculation_off && state_in.empty() && state_out.empty();
-    const bool pipelined = gen > 1U && !speculative && !samples && dump.empty() && state_in.empty() && state_out.empty() && !pplan.row_path &&
+    const auto start_committed = E->committed();
+    const bool pipelined = gen > 1U && stop_tokens.empty() && !speculative && !host_rows && dump.empty() && state_in.empty() && state_out.empty() && !pplan.row_path &&
         E->supports_pipelined_decode() && strix::envcfg::flag("STRIX_RESIDENT_DECODE", false);
     const auto t0 = std::chrono::steady_clock::now();
-    if (speculative) {  // every proposed token is verified against the target
-        namespace sp = strix::spec;
+    namespace sp = strix::spec;
+    const auto round_exchange = [&](const std::uint8_t* mine, std::uint8_t* peer) {
+        tpg->exchange_control(mine, peer, sp::pair_round::kMessageBytes, control_step++);
+    };
+    const auto position_of_target = [&] { return std::uint64_t{E->committed()}; };
+    if (speculative && loop_pair && tp_rank == 1) {
+        // Only the leader selects windows and runs the calibrated sidecar. The peer
+        // receives the exact same inputs and prefix commits, including stop truncation.
+        sp::EngineVerifyTarget<HipEngine> target(*E);
+        const auto follow = sp::pair_round::pair_follow(target, round_exchange, position_of_target, nullptr, &generated);
+        steps = follow.passes;
+        accepted = follow.committed - steps;
+    } else if (speculative) {  // every proposed token is verified against the target
         std::vector<std::uint32_t> out;
         out.reserve(std::max(gen, 1U));
         out.push_back(first_top);
@@ -690,7 +794,11 @@ int main(int argc, char** argv) try {
             drows->admit(std::span<const std::uint32_t>(out.data(), 1));
         }
         const double head_fraction = drows ? double(drows->rows()) / double(V) : 1.0;
-        const auto bc = hip_dense_block_config(plan, head_fraction, costs);
+        auto bc = hip_dense_block_config(plan, head_fraction, costs);
+        if (loop_pair) {
+            bc.max_block = std::min(bc.max_block, sp::pair_round::kMaxRows);
+            bc.chain_max_k = std::min(bc.chain_max_k, bc.max_block - 1U);
+        }
         sp::BlockSetup setup;
         setup.max_rows = bc.max_block;
         setup.tune = [&](sp::BlockConfig& config) { config = bc; };
@@ -710,15 +818,19 @@ int main(int argc, char** argv) try {
         std::uint64_t k_hist[HipEngine::max_rows()] = {};  // drafts verified per step
         E->set_draft_rows(drows.get());
         sp::EngineVerifyTarget<HipEngine> target(*E);
-        if (token_sampler) target.bind_device_sampler(&*token_sampler);
+        if (auto* device_sampler = selection.device_sampler()) target.bind_device_sampler(device_sampler);
         if (chain) target.set_observer([&](const HipRowsOut& o, std::uint32_t r) { chain->observe_verify(o, r); });
-        sp::BlockSpeculator spec(selector, target, row_rule);
+        std::optional<sp::pair_round::PairVerifyLeader> leader;
+        if (loop_pair) leader.emplace(target, round_exchange, position_of_target);
+        sp::VerifyTarget& verifier = leader ? static_cast<sp::VerifyTarget&>(*leader) : target;
+        sp::BlockSpeculator spec(selector, verifier, row_rule);
         spec.start(out[0]);
-        while (out.size() < gen) {
+        while (out.size() < gen && !stops(out.back())) {
             sp::StepParams p;
             p.remaining = gen - std::uint32_t(out.size());
-            p.max_rows = HipEngine::max_rows();
+            p.max_rows = bc.max_block;
             p.context = E->committed();
+            p.stop_tokens = stop_tokens;  // truncate accepted drafts at a stop, before target commit
             const auto r = spec.step(out, p);
             if (r.emitted == 0) break;
             ++steps;
@@ -726,6 +838,7 @@ int main(int argc, char** argv) try {
             ++k_hist[std::min<std::uint32_t>(r.proposed, HipEngine::max_rows() - 1U)];
             if (drows) drows->admit(std::span<const std::uint32_t>(out.data() + out.size() - r.emitted, r.emitted));
         }
+        if (leader) leader->finish(out);
         E->set_draft_rows(nullptr);
         generated = std::move(out);
         std::string hist;
@@ -737,13 +850,17 @@ int main(int argc, char** argv) try {
     } else if (pipelined) {
         generated = E->decode_pipelined(first_top, std::max(gen, 1U));
     } else {
+        const std::span<const std::uint32_t> stop_set(stop_tokens);
         const strix::SerialTokenContinuationRequest request{
-            first_top, E->committed(), V, maxpos, std::max(gen, 1U), 0U, false};
+            first_top, start_committed, V, maxpos, std::max(gen, 1U), stop_set.empty() ? 0U : stop_set.front(),
+            !stop_set.empty(), stop_set.subspan(std::min<std::size_t>(1U, stop_set.size()))};
         generated = strix::execute_serial_token_continuation(request, [&](std::uint32_t input, std::uint64_t position) {
             const auto id = static_cast<int>(input);
             const auto row = forward(1, &id);
-            if (samples) return sample_row(row, 0U, position + 1U);
-            return top[0];
+            const auto selected = host_rows ? sample_row(row, 0U, position + 1U) : top[0];
+            agree(selected, "a decode selection");
+            selection.accept(selected);
+            return selected;
         }).generated_tokens;
     }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -752,6 +869,16 @@ int main(int argc, char** argv) try {
     if (tpg) tpg->finish();  // the channel's last gathers are checked before any result is printed
     std::printf("decode host loop: %s\n", speculative ? "speculative" : pipelined ? "resident" : "scalar");
     if (samples) std::puts("sampling-v1: target rows use position-keyed coupled draws");
+    if (looped) {
+        // The rows the extrapolation ran on: a prompt that closes its thinking block leaves none during decode.
+        const auto account = loop_setup.account(uprompt, generated);
+        std::printf("loop thinking rows: prompt %llu, generated %llu of %zu fed (inside after prompt %d, omega %g, ids %s)\n",
+                    static_cast<unsigned long long>(account.prompt), static_cast<unsigned long long>(account.generated),
+                    generated.empty() ? std::size_t{0} : generated.size() - 1U, int(account.inside_after_prompt),
+                    loop_setup.omega, loop_setup.think_source.c_str());
+        if (const auto warning = loop_setup.account_warning(account); !warning.empty())
+            std::fprintf(stderr, "%s\n", warning.c_str());
+    }
     if (chain)
         std::printf("mtp catch-up: K/V-only chunks %llu\n", static_cast<unsigned long long>(chain->kv_calls()));
     std::printf("generated:");
@@ -763,11 +890,14 @@ int main(int argc, char** argv) try {
                     ms / double(steps), drows ? (", " + drows->describe()).c_str() : "");
     std::fputs(spec_lines.c_str(), stdout);
     if (generated.size() > 1U) {
-        const double per = ms / double(generated.size() - 1U);
-        const double bytes = double(E->weight_bytes()) + double(E->state_bytes_per_pass()) + double(E->kv_bytes_per_position()) * double(E->committed());
+        const auto emitted_steps = generated.size() - 1U;  // the first selection came from prefill
+        const double per = ms / double(emitted_steps);
+        const double mean_context = double(start_committed) + 0.5 * double(emitted_steps - 1U);
+        const double bytes = double(E->weight_bytes()) + double(E->state_bytes_per_pass()) +
+                             double(E->kv_bytes_per_position()) * mean_context;
         const double pass = steps ? ms / double(steps) : per;  // trunk passes: one per token, or one verify window per step
-        std::printf("decode: %.2f ms/token, %.2f tok/s, %.1f GB/s (%.0f %% of 243), bytes/pass %.2f GB\n", per, 1000.0 / per,
-                    bytes / pass / 1e6, bytes / pass / 1e6 / 243.0 * 100.0, bytes / 1e9);
+        std::printf("decode: %.2f ms/token, %.2f tok/s, %.1f GB/s, bytes/pass %.2f GB\n", per, 1000.0 / per,
+                    bytes / pass / 1e6, bytes / 1e9);
         std::printf("gpu: sclk avg %ld MHz (last: %s), busy avg %ld %%\n", clk_n ? clk_sum / clk_n : 0L, last_clk.c_str(),
                     clk_n ? busy_sum / clk_n : 0L);
         if (tp_on) {

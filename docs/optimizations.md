@@ -111,7 +111,7 @@ An eligible, fresh, whole text prompt takes the existing FAST band of 2,049 to
 8,192 rows with one actual lane, an admitted 8,192-row workspace, and the measured
 route. Slot reservation is independent of that lane count. `STRIX_GLM_PF_WMMA=0`
 turns the bundle off. Server timing and same-identity native checks are pending.
-[Band receipt](#glm-pf-wmma-x) · [Resolver](../apps/glm_rank_defaults.hpp).
+[Band receipt](#glm-pf-wmma-x) · [Resolver](../src/glm/load/glm_rank_defaults.hpp).
 <a id="minimax-pair-transport-capabilities"></a>
 ### MiniMax pair transport capability parity
 `STRIX_MM_USB4_CAPS` accepts `streams,joint,ready,deferred-crc,chunks,crc-overlap,gpu-lean`
@@ -130,14 +130,29 @@ Switches on the shared pair transport. On by default since their two-node USB4 d
 host pipeline, sealed per collective), `STRIX_DIST_HOST_CHUNK_BYTES=4194304`,
 `STRIX_DIST_USB4_SMALL_RESEND=0` and `STRIX_DIST_USB4_EAGER_OWN=1` (small messages without a
 copy, links owned by the eager loop), `STRIX_DIST_USB4_FAST_CABLE_FIRST=1`,
-`STRIX_DIST_GPU_WEIGHTED=1`, `STRIX_DIST_GPU_SCATTER_FENCE=release` and, only with it,
-`STRIX_DIST_GPU_EVENT_WITNESS=0`. Each one has its off switch (`=0`, `SMALL_RESEND=1`,
-`HOST_CHUNK_BYTES=1048576`, `SCATTER_FENCE=seq_cst`). Still explicit opt-ins:
+`STRIX_DIST_GPU_WEIGHTED=1` (per ring on mixed layouts) and `STRIX_DIST_GPU_SCATTER_FENCE=release`. Their controls include
+`=0`, `SMALL_RESEND=1`, `HOST_CHUNK_BYTES=1048576` and `SCATTER_FENCE=seq_cst`.
+Cached DMA-BUF sends require `STRIX_DIST_GPU_EVENT_WITNESS=1` under either scatter form.
+An explicit `0` is refused.
+Preparing the next receive during compute is opt-in with `STRIX_DIST_GPU_GAP_PREPOST=1`.
+Other explicit options include
 `STRIX_DIST_USB4_CALIBRATE=joint`, `STRIX_DIST_USB4_CABLE_CEILING=N` (per mille) and
 `STRIX_DIST_ROUTE=auto_loaded` with `STRIX_DIST_ROUTE_LOAD`.
 Both ranks set the same values. Delivered bytes are unchanged; a frame lost in any pipelined
 chunk is repaired (host fixtures).
 [Switch table](engine/transport/communicator.md#host-transport-integrity-single-crc-and-pipelined-chunks) · [Fixtures](../tests/dist_exchange_contract_tests.cpp).
+
+<a id="usb4-direct-cable-options"></a>
+### USB4 Direct cable scheduling options
+Mixed layouts keep rank 0's name order and per-ring weighting. All-Direct keeps
+latency order and equal parts. Set `STRIX_DIST_GPU_WEIGHTED=1` for per-ring weighting
+on all-Direct. Two independent options are off by default on both layouts.
+`STRIX_DIST_GPU_SPREAD_CABLES=1` spreads the order before the stream limit.
+`STRIX_DIST_GPU_CABLE_SHARES=1` divides a cable's weight among its active rings
+and enables weighting unless `STRIX_DIST_GPU_WEIGHTED=0` forces equal parts.
+Set both options to `0` and unset `STRIX_DIST_GPU_WEIGHTED` to restore the layout defaults.
+Both ranks agree on the policy before opening the rings. Two-rank device qualification
+is pending for these options. [Setup and split rules](engine/transport/communicator.md#host-transport-integrity-single-crc-and-pipelined-chunks).
 
 <a id="pair-exchange-adapter"></a>
 ### Pair exchange adapter: join wire format and late round retirement
@@ -650,7 +665,9 @@ explicit switch of the [profile table](../include/strix/qwen_profile_table.hpp) 
 `--prefill-numerical-profile` recipe: EXACT admits `exact-v5`, and the dense-A8 recipe only on the routes that run it
 as their reference (automatic tiled prompt route, MTP windows, known-prefix full-row windows; refused on plain serial
 decode). The QSA union cap draft (`STRIX_QPF2K_QSA_UNION_CAP=N`, N > 0) has a profile row of its own: EXACT refuses it
-and FAST / TURBO run it only with `--allow-pending`; 0 keeps the exact selection.
+and FAST / TURBO run it only with `--allow-pending`; 0 keeps the exact selection. The capped union ranks the indexer
+scores of its score-ring slice, so it is launched once per slice; the call keeps the uncapped schedule's single attend
+launch over all its groups (`STRIX_QSA_FAST_STATS=1` reports `batch_unions` and `batch_launches`).
 
 Use `--prefill-exact-fp16`, `prefill_exact_fp16 = true`, or `STRIX_PREFILL_EXACT_FP16=1`
 to switch all arithmetic options in this registry off. `--prefill-disable` accepts comma-separated names and can be repeated;
@@ -958,6 +975,8 @@ gather itself is unchanged and finds the pages ready or joins them in flight.
 
 <a id="qwen-defaults"></a>
 
+<a id="exact-compact-indexed-key-attention-output"></a>
+
 ### Exact compact QSA attention output
 
 **Engine:** `qwen`. **Control:** `STRIX_QPF2K_COMPACT_IMAGES`. **Default:** ON for eligible full-T score-ring owners.
@@ -1070,6 +1089,33 @@ without its host fence; that next block runs its completion checks before it pub
 - **Off switch:** STRIX_QPF2K_SCHED=0
 - **Measured gain:** -
 - **Public evidence:** [Qwen results](performance.md#qwen-prefill-and-defaults), [chunk cursor](../src/known_prompt_chunks.cpp)
+
+#### Router overlap
+
+`STRIX_QPF2K_ROUTER_OVERLAP=1` (default 0; tiled prefill only; EXACT schedule) enqueues a routed layer's full-row router
+step on the block owner's side stream and the layer's shared-expert step on the owner's stream, so the two run at the
+same time; the routed experts, the first reader of the routes, wait for the router's join event. The router's kernels,
+launch arguments and buffers are the serial schedule's (only the stream of its launches differs), so routes, logits and
+state are the serial bytes. Host policy in `include/strix/prefill_router_overlap.hpp` keeps the serial order whenever
+the step observer reads that router step or the route tap reads the router's output, a router handoff record (shared
+gate, validated routes) is live, the step touches persistent state, the block has fewer than 16 rows, or the two steps'
+buffers are not proven disjoint as strided row families; every other step, and the end of the block, joins the router
+first. The observer rule is per step: the MTP tap observer of the default route names the tap step alone and does not
+decline a router, while an observer without a step predicate (step dumps) declines every router. The first device run
+(gfx1151, default MTP route) declined all 40 routers of every block because the rule then was per block; the per-step
+rule has host checks only. With `STRIX_QPF2K_SCHED` bits 1 / 64 the shared expert is detached after the router's join
+instead (no overlap with the router). Each block prints
+`qpf2k router overlap block rows=R forked=F overlapped=O serial=S declined=D` followed by the declines by reason
+(for example ` step-observer=40`). Host checks: `tests/prefill_router_overlap_tests.cpp`. No device receipt of an
+engaged run yet: the lever stays off until an identity run (tokens, logits and state digests against `=0`) and an
+interleaved timing exist. YaRN refuses the variable by name until its classification is recorded.
+
+| Item | Detail |
+|---|---|
+| Default | Off |
+| Off switch | `STRIX_QPF2K_ROUTER_OVERLAP=0` (or unset); `--baseline` |
+| Measured gain | - (device timing pending) |
+| Exactness | Same kernels, operands and buffers; stream ordering only. Device identity receipt pending. |
 
 #### SCHED bit 2: deferred block completion
 
@@ -1207,7 +1253,9 @@ Produces the FP16 down operand image once; reduces CSR/prologue work and moves t
 
 On the K-quant grouped prefill envelope, the opt-in `STRIX_PREFILL_MOE_BF16_CODE=1` operand writes the DA16 image directly from the gate/up epilogue in BF16. Down reads the CSR-ordered image and can write compact BF16 slots for the ordered merge. FAST and TURBO can select this operand. With DA16 off or unavailable, the code operand reads the per-row activation buffer and `STRIX_PREFILL_MOE_BF16_CODE_ACTIVATION` selects its storage precision.
 
-On the HIP K-quant grouped prompt route, `--prefill-moe-kquant-bf16-activation 1` or `STRIX_PREFILL_MOE_KQUANT_BF16_ACTIVATION=1` selects the TURBO candidate `moe-kquant-bf16-activation-v1`. FP16 gate/up stores SwiGLU in packed BF16 by token, route slot and feature. The BF16 code-scale down consumes it directly, bypassing the slot maximum and DA16 conversion. The candidate uses the loaded Q4_K or Q5_K gate/up and Q4_K, Q5_K or Q6_K down tensors. The switch defaults to 0 after Qwen4 TURBO prefill took 3.7% longer at 8K and 4.1% longer at 32K on gfx1151. Gate v2 is pending. While it is pending the request resolves only with `--allow-pending` (`STRIX_QWEN_PROFILE_ALLOW_PENDING=1`); otherwise the lever is reported pending and the route keeps its incumbent arithmetic.
+On the HIP K-quant grouped prompt route, `--prefill-moe-kquant-bf16-activation 1` or `STRIX_PREFILL_MOE_KQUANT_BF16_ACTIVATION=1` selects the TURBO candidate `moe-kquant-bf16-activation-v1`. FP16 gate/up stores SwiGLU in packed BF16 by token, route slot and feature. The BF16 code-scale down consumes it directly, bypassing the slot maximum and DA16 conversion. The candidate uses the loaded Q4_K or Q5_K gate/up and Q4_K, Q5_K or Q6_K down tensors. The switch defaults to 0 after Qwen4 TURBO prefill took 3.7% longer at 8K and 4.1% longer at 32K on gfx1151. The generated gfx1151 code shows why: the code-scale down issues 48 BF16 WMMA per wave and 64-column K step where the incumbent FP16 product down issues 32 (the affine-bias products of the code-scale form), decodes its weight codes with more scalar work per step, and gathers the packed rows again in every column tile instead of staging them from the DA16 image; the bytes it saves are 2 of the 4 written once per SwiGLU value. Value `2` selects `moe-kquant-bf16-activation-da16-v2` instead: the same packed BF16 SwiGLU rows and the slot maximum of the stored values, converted by the last gate/up tile of each batch into the incumbent's DA16 FP16 image (one 16-byte load per image word instead of two), with the incumbent FP16 product down unchanged. It differs from the incumbent by one BF16 rounding of the SwiGLU value, halves the bytes written and read back for it, and adds no WMMA, LDS or register use (the gate/up epilogue gains the BF16 rounding, outside its K loop); the plan and its host checks are `include/strix/moe_kquant_activation_plan.hpp` and `tests/moe_kquant_activation_plan_tests.cpp`. A call whose passes cannot all take the DA16 schedule (`STRIX_QPF2K_MOE_DA16=0`, no reserved image, an H32 or W4A4 layer, the calibration tap) runs the incumbent envelope and records one `strix-decline/v1 lever=moe_kquant_bf16_activation requested=2 effective=0` line. Value `2` has no device timing or gate receipt yet and also defaults off. Gate v2 is pending. While it is pending the request resolves only with `--allow-pending` (`STRIX_QWEN_PROFILE_ALLOW_PENDING=1`); otherwise the lever is reported pending and the route keeps its incumbent arithmetic.
+
+The compact BF16 slot dots of the same envelope (`STRIX_PREFILL_MOE_KQUANT_BF16=1` / `STRIX_QWEN_PROMPT_MOE_WMMA_BF16=1`, identity `moe-kquant-bf16-v1`, pending) are a separate lever from the BF16 activation above: the 3.7% / 4.1% figures belong to the activation candidate. Their writers (f16x K-quant down, GSQ and rot-lut FP16 downs) store one packed BF16 pair per lane after an `l ^ 1` lane exchange (`strix::moe_route_bf16_store_pair`): one 64-byte row segment per store instruction instead of two 16-bit stores per lane, and the ordered merges read each column pair with one 32-bit load (`moe_route_bf16_load_pair`). The slot image bits are unchanged (`tests/moe_route_bf16_pair_tests.cpp`); the FP32 default is untouched. Device timing is pending. On a Q4_K gate/up + Q5_1 down file (Qwen4) the envelope runs the qpf2k/moe-mi DA16 schedule, whose down had no writer for this image, so the resolver used to clear the request there (receipt `moe_wmma_rawdots=declined-no-wmma`) and the fused combine / inject kept `FP32 slots`. The mi DA16 down now stores the same packed pairs without the certificate sidecar (`down_prefill_f16x_da16_bf16`, receipt `moe_wmma_rawdots=bf16-q51-da16-unqualified`, witness `qpf2k-moe-mi da16 BF16 slots active`), admitted by `strix/moe_q51_prompt_plan.hpp` (tunes 80 / 82 / 88, DA16 on, no core2 / SMALL / route I8) plus a one-time resource check against the FP32 down; a call outside that schedule keeps FP32 slots with a decline row (`tests/moe_q51_prompt_plan_tests.cpp`).
 
 - **Preconditions:** Production Q4_K/Q5_K gate/up, supported down type and fast FP16 prefill tunes 80/82; DA16 uses the admitted gate/up output image.
 - **Automatic selection:** Injected defaults are filtered per GSQ owner for all controlled readers, including DA16/ROUTE; explicit environment values are preserved. Explicit ROUTE is rejected until separately qualified; explicit `STRIX_QPF2K_MOE_DA16=1` runs the GSQ form on the GSQ FP16 prefill (the last gate/up tile writes the same FP16 halves the down would convert, the down stages them as a copy: same bytes; diagnostic tunes 256/512/1024 keep the base down).
@@ -1400,8 +1448,8 @@ Use two logits per wave with fused greedy partials.
 
 Combine eligible verification/row dispatch work.
 
-- **Preconditions:** Admitted single-session tiled decoder, or the single-session MTP route (the documented MTP command: the group 3-4 --mtp* options, the window kernel organization and known-prefix window options, and no other route, low-level or --mtp* option, golden dump, metadata-only diagnostic, sampling, explicit n-gram mode, session or state import, recording, final-state validation or diagnostic control; qualified target and checkpoint), supported fused steps; HTTP, cohort and serving-prefix routes are excluded from injection.
-- **Automatic selection:** Unspecified value becomes 1 after decoder admission or on the single-session MTP route (the startup notice then reports `Qwen MTP route: STRIX_DISPATCH_FUSE=1 (automatic; ...)`); explicit values win.
+- **Preconditions:** Admitted single-session tiled decoder, or the single-session MTP route (the documented MTP command: the group 3-4 --mtp* options, the window kernel organization and known-prefix window options, and no other route, low-level or --mtp* option, golden dump, metadata-only diagnostic, sampling, explicit n-gram mode, session or state import, recording, final-state validation or diagnostic control; qualified target and checkpoint), supported fused steps. The admitted resident server (HTTP and serving-prefix owners, outside the YaRN rotary route) takes it with its prefill organisation, together with `STRIX_LM_HEAD_ROWS_LEAN=2` and `STRIX_LM_HEAD_COHORT_LEAN=1`; a policy (JSON-constrained, penalized or logprobs) request keeps its MTP window under the folds the fuse selects (inject + norm, commit + combine). The explicit `STRIX_WINDOW_COMBINE_INJECT=1` fold still sends a policy request to its fallback.
+- **Automatic selection:** Unspecified value becomes 1 after decoder admission, on the single-session MTP route (the startup notice then reports `Qwen MTP route: STRIX_DISPATCH_FUSE=1 (automatic; ...)`) or with the admitted serving organisation (`STRIX_SERVE_PREFILL_ORG=0` declines the whole organisation); explicit values win.
 - **Fallback notice:** Unsupported operator shapes retain the prior launcher without a general decline notice. Declined routes do not receive this wrapper default.
 - **Exactness evidence:** Qualified profile-pair token IDs and terminal FP32 logits digests match; hold T, capacity and arithmetic fixed for operator comparisons.
 - **Off switch:** STRIX_DISPATCH_FUSE=0
@@ -1684,7 +1732,7 @@ Four exact changes to the one-row (plain, non-MTP) decode step, each with its ow
 - **Exactness evidence:** Byte-identical by construction and fixture: `strix-hip-qsa-window-attn-v2-tests` (score, probabilities and value/gate output vs `attention_score_kernel` + `attention_softmax_kernel` + `attention_output_kernel`, NaN keys and queries), `strix-hip-qsa-decode-pool-bf16-tests` (scores and group maxima vs the scorer plus `row_maxima_kernel`, 1..262,144 blocks, non-finite keys, canaries), `strix-hip-q4k-a8-probe-tests` (serial prologue vs clear + route checks + quantizer for every error class) and `strix-hip-moe-r1-glue-tail-tests` (tail vs merge, finite scan, commit and publication: sticky status, +-inf, NaN payloads, BF16 overflow, invalid route, preset record). Full model: a 2,304-token prompt (576 complete blocks, above the 512-block selection) and a 32,768-token prompt (64 steps) give byte-identical full FP32 logits for every decode step ON vs OFF vs ON, tokens identical at 1K and 32K.
 - **Off switch:** STRIX_QSA_DECODE_ATTN_V2=0, STRIX_QSA_DECODE_VALUE_V2=0, STRIX_QSA_DECODE_FUSED_MAXIMA=0, STRIX_MOE_R1_GLUE_FUSE=0, STRIX_MOE_R1_TAIL_FOLD=0 (the two-launch glue)
 - **Measured gain:** plain decode, prose prompt, 256 tokens, ON vs all four switches off, interleaved ABAB on one node: 1K 43.95 -> 41.59 ms/step (-5.4 %), 32K 46.75 -> 43.92 ms/step (-6.1 %), 262K (explicit YaRN factor 2, default prefill, 128 tokens) 49.46 -> 45.91 ms/step (-7.2 %, 20.2 -> 21.8 tok/s); tokens identical in every pair
-- **Implementation / evidence:** [QSA launcher](../src/hip_indexed_attention_launcher.hip), [pooled scorer](../src/hip_qsa_pooled_score.inc), [MoE experts launcher](../src/hip_moe_experts_launcher.hip), [A8 probe](../tools/bench/hip/hip_moe_q4k_a8_probe.hip)
+- **Implementation / evidence:** [QSA launcher](../src/hip_indexed_attention_launcher.hip), [pooled scorer](../src/hip_qsa_pooled_score.inc), [MoE experts launcher](../src/hip_moe_experts_launcher.hip), [A8 probe](../src/hip_moe_q4k_a8_probe.hip)
 
 <a id="moe-r1-one-row-ahead"></a>
 ### Shared R1 MoE: one-row tail chunk ahead
@@ -1730,6 +1778,32 @@ the decode app keeps 16-row windows unless `--wide-exact N`, the pair app keeps 
   the lower clock); plain decode 128 tokens 71.47 vs 70.26 ms/token (one pair per ticket).
 - **Implementation / evidence:** [engine](../src/qwen35/hip/engine.hip), [IU4 dense core](../src/core/dense_linear_iu4.hpp),
   [row-block grid](../src/core/dense_iu4_rows.hpp), [options](../include/strix/qwen35/hip_engine.hpp)
+
+<a id="qwen27-hip-loop-lora-group"></a>
+
+### Qwen 27B HIP looped decode: grouped LoRA A projections
+
+**Engine:** `qwen` (27B dense, HIP, `--loop N` with a depth adapter). **Control:** `STRIX_LOOP_LORA_GROUP`.
+**Default:** 1.
+
+Three adapter sites of a layer read the same rows, the layer's input norm: the GDN projections qkv, b and a, or the
+attention projections q, k and v. Each site adds `B (A x)` to its own output. A one-row window (a decode step) runs the
+three A matrices as one stacked projection of that input and each B on its slice of the result, so the layer visit
+issues one A launch instead of three. The plan, the stacked matrix and the admission rule are shared host code
+(`include/strix/core/loop_lora_group.hpp`); the engine uploads the stacked rows once and binds its dense family.
+
+- **Preconditions:** A changed loop depth and at least two adapter sites with the same input norm and width.
+  One-row windows group by default. Wider windows require explicit `STRIX_LOOP_LORA_GROUP=1` and space
+  for the stacked projection and a contiguous member slice. Each B reads its own packed rows.
+- **Fallback notice:** None. The site-by-site form computes the same values.
+- **Exactness evidence:** The dense family computes each output row from that row's weights and the shared input, so a
+  stacked row holds the value of the single projection. `strix-loop-lora-group-tests` compares both forms bit for bit
+  in the family's summation order on the host. Device identity against `STRIX_LOOP_LORA_GROUP=0` (ids, logits and
+  per-pass state) is pending.
+- **Off switch:** STRIX_LOOP_LORA_GROUP=0 (one allocation and one A launch per site, as before).
+- **Measured gain:** None measured. The launch count drops by two per adapter layer visit.
+- **Implementation / evidence:** [plan](../include/strix/core/loop_lora_group.hpp),
+  [engine](../src/qwen35/hip/engine_decode.hip), [test](../tests/loop_lora_group_tests.cpp)
 
 <a id="qwen27-hip-fast-window"></a>
 
@@ -2727,10 +2801,10 @@ The prefill router's scores kernel takes 32 rows x 32 experts per block (a wave 
 
 The exact attention combine already forms the A8 operands of o (int8 codes, deltas and sums per 32 values, enqueue_quantize_a8's arithmetic) from the values it stores; the prefill passes its o operand buffers to the attention calls and skips the separate quantization pass before o_a.
 
-- **Preconditions:** Exact attention (not the BF16 or FP16 WMMA attention) and A8 o_a operands (not the FP16 fast o_a).
+- **Preconditions:** Exact attention or the BF16 flash attention (ds41-attn-bf16flash-v1, the same combine code; not the BF16 hi/lo or FP16 WMMA attention) and A8 o_a operands (not the FP16 fast o_a).
 - **Automatic selection:** On for every prefill chunk that meets the preconditions.
 - **Fallback notice:** None; other chunks keep the separate pass.
-- **Exactness evidence:** Bitwise: device attention tests compare the combine's A8 codes, deltas and sums with enqueue_quantize_a8 of the stored o (and a host model), also with an all-NaN head (deltas NaN in both); two-node serve logits and generated ids identical with the switch on and off.
+- **Exactness evidence:** Bitwise: device attention tests compare the combine's A8 codes, deltas and sums with enqueue_quantize_a8 of the stored o (and a host model), also with an all-NaN head (deltas NaN in both), and the flash combine's the same way (both head widths, row tails, zero and tiny o, NaN key and head; device fixture compiled, not yet run on a device); a host model of the two wave topologies on adversarial groups; two-node serve (exact attention) logits and generated ids identical with the switch on and off.
 - **Off switch:** STRIX_DS41_PREFILL_O_A8_FUSED=0
 - **Measured gain:** Two-node serve TTFT at 8,399 / 32,499 tokens (one binary, cache off, one load per arm, default first): 8.883 / 31.251 s with STRIX_DS41_PREFILL_O_A8_FUSED=0 vs 8.767 / 30.886 s default (-1.3 / -1.2 %); logits and generated ids identical.
 - **Public evidence:** [Prefill attention site](../src/hip_deepseek41_prefill.hip)
@@ -3620,8 +3694,9 @@ of at least 6551 tokens into the legacy automatic controller. Other prose stays 
 neural probes. The server's default prior is `probe-v1`: the same structural cells, and prose also
 gets a context on a route whose rounds are chosen from observed acceptance (the shared lane
 speculation regime, the default where the pair can draft); elsewhere it equals `structural-v1`.
-Prompts above one prefill chunk keep a context (the prefill streams each chunk's taps;
-`STRIX_MM_SERVE_DSPARK_LONG=0` restores the one-chunk limit). `STRIX_MM_DSPARK_PRIOR=structural-v1`
+With one slot, prompts above one prefill chunk default to interleaved prefill without a drafter
+context. `STRIX_MM_SERVE_DSPARK_LONG=1` allows chunk-serial tap streaming, the multi-slot
+default outside baseline mode. `0` sets the one-chunk limit. `STRIX_MM_DSPARK_PRIOR=structural-v1`
 restores the frozen prior. `STRIX_MM_DSPARK_PRIOR=unqualified-v1` or `--dspark-prior unqualified-v1`
 restores conservative plain admission. Thresholds and route reasons are documented in the
 qualification contract. Serve node qualification under the pre-registered not-slower rule
@@ -3698,13 +3773,80 @@ per draft instead of a full-vocabulary scan and host exchange per step.
 - **Exactness evidence:** Target verify is unchanged, so committed tokens equal plain greedy (ids == greedy on every gated session); top-C v2 payloads == v1 == CPU, including ties, +/-0 and NaN.
 - **Off switch:** STRIX_MM_MARKOV=full (C/H/TOPC: 1024/2048/v1)
 - **Measured gain:** ~1.7 ms saved per draft; DSpark median tok/s +1.1 to +1.6 % across json/code/English/Spanish prompts, acceptance unchanged
-- **Implementation / evidence:** [38-item resolver](../src/minimax/engine/mm_defaults.cpp), [rank gates](../apps/minimax_rank_main.cpp)
+- **Implementation / evidence:** [38-item resolver](../src/minimax/engine/mm_defaults.cpp), [rank gates](../apps/minimax_rank_main.cpp), [shared form resolver](../src/minimax/dspark/markov_form.hpp), [serve drafts](../src/minimax/serve/minimax_device_draft.hpp)
+- **Serve:** the pair server binds the same form for paired-head drafts (startup rank agreement of form, C, |H|, exchange and check; `rank R: MiniMax dspark markov ... blocks= fallbacks= checks=` at shutdown). The measured gain above is the rank CLI's; serve native timing is pending.
+
+<a id="mm-markov-device-gate"></a>
+
+### DSpark Markov device gate
+
+**Engine:** `minimax`. **Control:** `STRIX_MM_MARKOV_DEVICE_GATE`. **Default:** 1 (EXACT schedule; resolver item
+`markov_device_gate`, `STRIX_MM_BASELINE=1` resolves 0).
+
+With the candidate form and the device payload exchange, each drafted block waits on the host three times: after the
+top-C selection, for the two count arrays, and for the picks. With `=1` the shared gated chain kernels
+(`gated_cand_kernel` / `gated_pick_kernel`, [admission predicate](../include/strix/spec/dspark/markov_cand_gate.hpp))
+test both payloads' counts on the device. The counts then return with the picks, so the block has one copy and one
+wait.
+
+- **Preconditions:** `STRIX_MM_MARKOV=cand` (or `ab` sessions running cand) and `STRIX_MM_MARKOV_XCHG=device`. With the
+  host exchange the payload is already on the host, so the form stays `host` (reason `host-exchange`). The full chain
+  reports `full-chain`.
+- **Fallback notice:** A nonfinite base logit refuses the chain on both ranks at the same block (the gated kernels write
+  nothing). Both ranks return false after the single wait and run the full chain, as the host form does. Shutdown line:
+  `gate=device host-waits= refused=`.
+- **Exactness evidence:** The admitted chain uses the same kernel bodies, payload and order as the host form, so it
+  proposes the same drafts bit for bit. The target verifies every token. Host tests: the predicate equals the
+  incumbent decision on all 3^14 count patterns at three values of C, plus a two-rank protocol model. ISA: all 9
+  pre-existing candidate-chain kernels are identical. The two gated kernels have 0 scratch and 0 spills.
+- **Off switch:** `STRIX_MM_MARKOV_DEVICE_GATE=0` restores the host form. Any value other than 0 or 1 is refused.
+- **Measured gain:** pair decode +2 % together with the output-split drafter (EXACT, gfx1151 pair, same drafts).
+- **Implementation:** [form resolver](../src/minimax/dspark/markov_form.hpp), [CandMarkov::draft_gated](../src/minimax/dspark/markov_cand.hip).
+
+<a id="mm-dspark-tp2"></a>
+
+### DSpark output-split drafter (TP2)
+
+**Engine:** `minimax`. **Control:** `STRIX_MM_DSPARK_TP2` (`0`/`none`, `mlp`, `1`/`all`). **Default:** `all` (EXACT
+schedule; resolver item `dspark_tp2`, `STRIX_MM_BASELINE=1` resolves `none`).
+
+The 5-layer MXFP8 drafter body (1.72 GB) is replicated, so each rank reads all of it for every drafted block. With the
+split, rank r stores and reads only its half of the output rows of the split linears. One device exchange of the two
+`[rows][n]` halves, followed by two strided copies, rebuilds the full activation on both ranks
+([plan](../include/strix/spec/dspark/output_split.hpp)).
+
+| Set | Split kinds | Exchanges per layer | Weights read per rank and draft | Saved per rank |
+|---|---|---|---|---|
+| none | — | 0 | 1.72 GB | — |
+| mlp | gate, up, down | 2 (252 KiB sent at 7 rows) | 1.14 GB | 0.58 GB (−2.7 ms at 215 GB/s, floor) |
+| all | q, o, gate, up, down | 4 (448 KiB sent at 7 rows) | 0.88 GB | 0.84 GB (−3.9 ms at 215 GB/s, floor) |
+
+The saving also applies to device memory, per node.
+
+- **Preconditions:** Two ranks, the drafter's built-in MXFP8 linears (no `--dspark-exl3`; its hook carries whole
+  matrices), and block passes in lockstep (no `STRIX_MM_SERVE_SLOT_DRAFT` slot-owner drafts). `STRIX_MM_BASELINE=1`
+  resolves off. Both ranks agree the placement with one `peer2` before the upload. A mismatch aborts both ranks.
+- **Exactness evidence:** Every output element is still one rank's complete dot product of its own weight row, in the
+  kernel's own order. The gathered activations equal the replicated ones bit for bit, so the drafts are unchanged and
+  the target verifies every token. Host test: a replica of the kernels' lane order (chunk-16, xor butterfly), split vs
+  replicated, bitwise at 1, 7 and 32 rows on both ranks, with a negative control. ISA: all 89 drafter kernels are
+  identical, with no new kernel and no new device buffer (the halves use the pass's existing activation buffers).
+- **Cost:** 20 (all) or 10 (mlp) device exchanges per drafted block, plus 2 strided copies each. Whether they cost
+  less than the bytes they save depends on the link's small-message latency.
+- **Measured gain:** `all` on the gfx1151 pair: 840 MB less device memory per node and, with the Markov device gate,
+  pair decode +2 % (EXACT, same drafts). A configuration that does not meet the preconditions resolves `none` and
+  prints its reason (`world`, `linear-hook`, `rank-local-drafts`, `baseline`).
+- **Off switch:** `STRIX_MM_DSPARK_TP2=0` restores the replicated drafter. Any value other than those listed is refused.
+- **Implementation:** [drafter](../src/minimax/dspark/hip_minimax_dspark.hip) (`gather_halves`, `split_linear`), serve
+  startup ([serve_runtime.cpp](../src/minimax/serve/serve_runtime.cpp)), rank CLI spec sessions.
 
 <a id="mm-pf-core-v4"></a>
 
 ### v4 MoE prefill core
 
 The v4 core path is the only MiniMax MoE prefill path.
+
+<a id="mm-pf-msa-batch"></a>
 
 ### MSA prefill batching
 
@@ -3848,6 +3990,43 @@ LDS stage, one barrier per k tile. Rows beyond the last full band keep the PIPE 
 - **Off switch:** `STRIX_MMX_PREFILL_DENSE_BAND=0` (default)
 - **Measured gain:** None that clears noise, so it stays opt-in. Kernel bench at T4096 (band vs PIPE, interleaved): band 4 q -0.9 %, o -3.9 %, q+k+v -1.3 %, k+v +5.7 %; band 8 is slower (+2.3 to +13.6 %). TP2 32K TTFT, band 4 vs PIPE: -1.05 % (band first) and -0.57 % (PIPE first), mean -0.8 %, below the ±3 % single-run spread; band 8 +0.6 % (one pair). Default flip needs more pairs.
 - **Implementation / evidence:** [kernel](../src/moe_core/grouped_core.hpp), [dispatch](../src/minimax/moe/mmx_prefill.hip), [bench tests](../tests/hip_mmx_moe_bench.hip)
+
+<a id="mm-pf-lds-input"></a>
+
+### Prefill MT8 PIPE input rows staged in LDS
+
+**Engine:** `minimax`. **Control:** `STRIX_MMX_PF_LDS_INPUT`. **Default:** 1 (resolver item `pf_lds_input`;
+`STRIX_MM_BASELINE=1` resolves 0, and the kernel library's own default without the resolver stays 0).
+
+The four waves of an MT8 PIPE CTA cover different output columns of the same 128 rows, so without the stage each
+wave loads the same eight A row tiles of every K step from global memory. With the switch on, the CTA loads them once:
+each of the 128 threads loads one 32-byte row of the next K step and stores it into an 8 KiB LDS double buffer; the
+waves read their fragments from LDS (bank 0 before the weight decode, bank 1 after bank 0's WMMAs). There is one
+LDS-only barrier per K step, so global prefetches stay in flight across it. The two 16-byte halves of a row are kept in
+two planes, so every LDS access of a wave touches consecutive 16-byte slots (no bank conflicts; lanes 16-31 read the
+same slots as lanes 0-15). Applies to the unpaired CTAs of `dq_pipe_pair_kernel` and `dq_pipe_kernel` (device plan)
+and to `dense_pipe_fused_kernel<8>`. The paired bands, N16, the PIPE_TAIL instantiations and the host-plan kernels keep
+the global loads.
+
+- **Preconditions:** v4 prefill core with PIPE (the default) and the device plan; values 0 or 1; restart both ranks.
+- **Resources (gfx1151):** LDS 8 KiB per CTA (the pair kernel's exchange grows from 4 to 8 KiB and also holds the
+  stage; the dense kernel reuses its 8 KiB drain). VGPRs with clang 23: pair kernel 233 (incumbent 239-247), unpaired
+  kernel 224 (239-247), dense kernel 213-221 (239-247); no scratch and no spills, occupancy 6 (Packed dense: 7). The CI
+  image's ROCm 7.2.4 compiler builds the staged dense kernel without scratch (212-229 VGPRs). There, the staged pair and
+  unpaired kernels keep the incumbent's spill (48 B / 28 spills; 60 B / 30 spills against the incumbent's 56 B / 31). Their
+  allowance lines carry these values. A staged kernel that needs scratch is declined at its first launch
+  (`strix-decline/v1`, origin backend), and the incumbent kernel runs.
+- **Exactness evidence:** Pure data movement: same fragments, WMMA chain and stores. Host test
+  `strix-moe-pipe-input-stage-tests` checks that the copy covers every byte once and that fragments equal the global
+  loads byte for byte. It also checks that the schedule never reads a buffer in the barrier phase that writes it, and
+  that the LDS accesses are free of bank conflicts (a row-major negative control is caught). With the switch off, the
+  kernels are ISA-identical per function to the incumbent build. Native device-bench arms: `test_prefill_device` `*.lds`
+  and `test_prefill_dense` `lds` (both arms bitwise equal).
+- **Off switch:** `STRIX_MMX_PF_LDS_INPUT=0` restores the global loads.
+- **Measured gain:** EXACT, gfx1151 pair prefill of 2 x 32.5K tokens: -581 ms.
+- **Implementation / evidence:** [stage map](../src/moe_core/pipe_input_stage.hpp), [kernel](../src/moe_core/grouped_core.hpp),
+  [dispatch](../src/minimax/moe/mmx_prefill.hip), [host test](../tests/moe_pipe_input_stage_tests.cpp),
+  [bench tests](../tests/hip_mmx_moe_bench.hip)
 
 <a id="core-iu4-wscale-defer"></a>
 
@@ -4497,6 +4676,11 @@ the tile-ordered kernel); rows the device plan rejects get only their shared-exp
 operations in the same order, so the operand rows and every downstream output are bitwise equal (test:
 `strix-hip-glm5-pf-exact-moe-tests`, device-plan arm). OFF: `STRIX_GLM_PF_IN_TOKEN=0` restores the tile-ordered
 kernel; baseline sets `0`. The switch accepts only `0` or `1`.
+The same switch covers the `fast_i4` routed layers (`glm_pf_iu4.inc`, `launch_i4_input`): their pre-pass writes the
+routed rows as the gate/up A4 image (`I4TokenQuantSchedule`, the tile-ordered kernel's quantiser and rows) and the
+shared rows as FP16. Before, those layers always took the tile-ordered kernel (rocprofv3, 32.5K FAST_I4 TP2:
+`I4ReferenceSchedule` 1,570 ms over 136 calls, 11.5 ms per 4096-row call, versus the FP16 token-ordered form at
+3.8 ms per call on the EXL3 layers). Row-set equality, drop rule and destination kind: `strix-glm-pf-input-rows-host-tests`.
 - **Measured gain (TP2, GLM-5.3-Flash EXL3 4.05 bpw, one binary, unprofiled):** FAST identity 8K warm prefill ABAB,
   4 pairs in both orders: 10.55 -> 10.21 s (pair deltas -0.32, -0.31, -0.20 s and one -1.46 s outlier pair; median
   -0.31 s). Exact identity 8K: 13.195 -> 12.868 s with identical full logits files on both ranks. FAST 32K:
@@ -4536,6 +4720,8 @@ keys, and merges the FP32 attention partials in fixed rank order. Because this c
 order, its declared numerical identity differs from the default bitwise exact replicated profile.
 Sharding is off by default (`STRIX_GLM_KV_SHARD` unset = `0`). With `STRIX_GLM_KV_SHARD=auto` startup selects sharding only when replicated-state
 admission fails and sharded admission succeeds. `=1` forces sharding; `=0` forces replication.
+Only `--profile fast` or `turbo` admit the sharded (FAST) layout: under EXACT, QUALITY or `--baseline`, `=1` is
+refused and `auto` chooses among the replicated layouts only.
 The current scope requires `STRIX_GLM_PF_PIPELINE=1`, one request, chunked prefill and no MTP
 or speculation. See the [KV storage and GLM token sharding guide](engine/kv-sharding.md) for
 engine layout comparisons, measured capacity and timing, startup verification and limits.
@@ -5336,6 +5522,48 @@ their checks.
 - **Measured gain:** Pair, fresh process per arm, --mtp 0: C1 -0.2 % (39.07 / 39.12 -> 39.00 / 39.03 ms/token); R8 within noise
 - **Implementation / evidence:** [resolver](../src/glm/load/glm_rank_defaults.hpp), [engine](../src/glm/engine/engine.hip)
 
+<a id="glm-pf-mtp-trim"></a>
+
+### Prompt MTP trim (layer-45 cache producers only)
+
+**Engine:** `glm`. **Control:** `STRIX_GLM_PF_MTP_TRIM`. **Default:** 1 (engine default).
+
+Prompt rows of the MTP layer are teacher-forced only to fill its DSA cache; no caller reads their output (the terminal
+row is recomputed by the drafter seed). They run only the cache producers (`eh_proj`, `in_norm`, `kv_a`, latent norm,
+index key and gate, append) with the same kernels on the same inputs; the indexer `weights_proj`, query path, sparse
+attention, o-proj, both all-reduces, router and MoE are skipped. The per-piece flag readback and synchronization are
+unchanged.
+
+- **Preconditions:** MTP on, chunked exact prefill (gemv), replicated DSA state; the same value on both ranks.
+- **Automatic selection:** none; the KV-sharded DSA state, `--mtp 0` and the reference prefill keep the full pass
+  (route receipt `glm.pf_mtp_trim` reports the effective value and reason).
+- **Fallback notice:** None.
+- **Exactness evidence:** Same kernels on the same inputs for every cache producer; pair 32.5K prompt + 128 decode: logits, state (layer 45 included) and 128-token hashes equal to STRIX_GLM_PF_MTP_TRIM=0.
+- **Off switch:** STRIX_GLM_PF_MTP_TRIM=0, or --baseline
+- **Measured gain:** Pair 32.5K prompt + 128 decode, exact: prefill 37.27 -> 36.10 s (+3.2 %, 872 -> 900 tok/s)
+- **Implementation / evidence:** [resolver](../src/glm/load/glm_rank_defaults.hpp), [host contract](../src/glm/engine/glm_mtp_trim.hpp)
+
+<a id="glm-pf-wire-bf16"></a>
+
+### BF16 prefill wire for the sequence-parallel exchanges (glm-pf-wire-bf16-v1)
+
+**Engine:** `glm`. **Control:** `STRIX_GLM_PF_WIRE_BF16`. **Default:** on under `--profile fast` and `--profile turbo`
+on the two-rank HIP pair (gfx1151); off under `--profile exact` and `--baseline`.
+
+The per-layer all-gather and reduce-scatter of the TP2 sequence-parallel prefill travel as BF16 images, rounded to
+nearest even by the shared xport codec. Every row sum is `rne(rank 0) + rne(rank 1)` whichever rank owns it. The final
+hidden gathers (LM head, MTP prompt cache, drafter seed) stay FP32. Each AG/RS payload is half its FP32 bytes.
+
+- **Preconditions:** two ranks, unsharded sequence-parallel `gemv` prefill, the same value on both ranks (the wire
+  plan refuses an FP32 peer).
+- **Automatic selection:** a startup-scope ladder row (backend `hip`, device `gfx1151`; TURBO nests the FAST cell); one rank, the reference
+  prefill, `STRIX_GLM_PF_SEQPAR=0` and the KV shard decline to FP32 (`effective prefill-wire` reports it).
+- **Fallback notice:** None.
+- **Exactness evidence:** FAST identity (BF16 rounding of the layer exchanges). FAST gate v2 PASS on two gfx1151 ranks, absolute bars, no null floor: 10 held-out windows, 2,295 scored rows, MoE route replay and free-running; pooled KL 0.00421, top-1 0.9795, dNLL -0.00166 (se 0.00215); class prompt <= 4K (1,275 rows) PASS; class prompt <= 16K (1,020 rows) KL 0.00379, top-1 0.9814, dNLL +0.00093, PASS. OFF and EXACT keep the FP32 messages.
+- **Off switch:** STRIX_GLM_PF_WIRE_BF16=0, --profile exact, or --baseline
+- **Measured gain:** FAST, pair, 32.5K-token prompt, wire on vs off: EXL3 prefill -1.44 s, 935.9 tok/s (x1.04); stored fast_i4 pack 952.5 tok/s; MTP acceptance 97 % at depth 1, 88 % at depth 2
+- **Implementation / evidence:** [design and qualification](engine/prefill/glm-wire-bf16.md), [profile row](../include/strix/glm_pair_profile_table.hpp), [resolver](../src/glm/load/glm_rank_defaults.hpp)
+
 <a id="glm-pf-wmma-x"></a>
 
 ### FAST WMMA prefill bundle (glm-pf-wmma-x)
@@ -5363,35 +5591,33 @@ inherit it).
   R1b identity, chunked prefill with the 2-stage pipeline (routed or full scratch arena), 8,192-row chunks (`max-rows` auto admits
   them at about 112 GiB available memory; with 4,096-row chunks the exact cores run), one lane, a fresh whole prompt
   (served: greedy text request without a cached prefix), both ranks voting the same device class and link.
-  Measured link layouts (`kMeasuredPrefillLayouts`): usb4-host 2x2x40, 2x1x40 and 2x1x20 (both cables negotiated at
-  20 Gb/s, host route). 2x1x20 edge ABBA, pair CLI, ordinary FAST execution (capacity 36,864, decode 64), exact cores
-  vs the bundle, one arm per process, prefill seconds A/B/B/A: 1,024 2.25/1.69/1.69/2.18 (x1.31); 2,048
-  3.76/2.81/2.80/3.68 (x1.33); 2,049 3.95/2.82/2.84/3.89 (x1.39); 4,096 6.91/4.79/4.79/6.71 (x1.42); 8,192
-  13.21/8.81/8.80/12.70 (x1.47). Every ratio is at or above its row's (x1.31, x1.37); outside the list the pair
-  declines and runs the exact cores.
+  Measured link layouts (`kMeasuredPrefillLayouts`): usb4-host 2x2x40, 2x1x40, 2x1x20 (both cables negotiated at
+  20 Gb/s, host route) and `rdma-host-25+direct` (25 Gb/s RoCE v2 RDMA with GPU-direct). 2x1x20 edge ABBA, pair CLI,
+  ordinary FAST execution (capacity 36,864, decode 64), exact cores vs the bundle, one arm per process, prefill seconds
+  A/B/B/A: 1,024 2.25/1.69/1.69/2.18 (x1.31); 2,048 3.76/2.81/2.80/3.68 (x1.33); 2,049 3.95/2.82/2.84/3.89 (x1.39);
+  4,096 6.91/4.79/4.79/6.71 (x1.42); 8,192 13.21/8.81/8.80/12.70 (x1.47) — every 2x1x20 ratio is at or above its
+  row's (x1.31, x1.37). `rdma-host-25+direct` edge ABBA, same pair CLI procedure (capacity 36,864, decode 64, one arm
+  per process, prefill seconds A/B/B/A): 1,024 2.03/1.56/1.58/2.06 (x1.30); 2,048 3.42/2.45/2.45/3.51 (x1.41); 2,049
+  3.58/2.61/2.61/3.60 (x1.38); 4,096 6.41/4.36/4.34/6.43 (x1.48); 8,192 12.51/8.22/8.39/12.55 (x1.51), with A1==A2 and
+  B1==B2 bit-identical logits/state hashes and 5/5 argmax first-token match (1,024 is x1.30 vs the x1.31 short-row
+  receipt, within the 0.10 noise margin; all other edges exceed their row); outside the list the pair declines and runs
+  the exact cores.
 - **Automatic selection:** one shared resolver for the command line and the server. The FAST cell is qualified by its
   gate (below) and timed by a band receipt bound to the run's own execution (`profile::bind_band_receipts`): device
   gfx1151/Radeon-8060S, prefill, one lane, 2,049..8,192 tokens, x1.37 noise 0.10 (gated at 8,192 tokens; timed at
   8,192 (x1.50) and at the lower edge, pair CLI ABBA cold: 2,049 EXACT 3.83 / 3.82 s vs FAST 2.79 / 2.79 s x1.37,
   4,096 6.70 / 6.67 s vs 4.57 / 4.55 s x1.47; the row takes the lower ratio). A second band row covers 1,024..2,048 tokens with its own gate and timing: pair CLI, one load per arm, product route, 1,024 tokens EXACT 2.17 / 2.17 s vs FAST 1.66 / 1.67 s (x1.31), 2,048 tokens 3.52 / 3.54 s vs 2.62 / 2.64 s (x1.34), same argmax ids; the row takes x1.31. TURBO runs the FAST cell inside that
   band and its own literal receipt at 31,258 tokens. Each prompt prints
-  `glm-pf-wmma-x profile=<p> prompt=<n> chunk=<rows> scratch=<routed|full> effective=wmma|exact-cores (reason)` and the `strix-ladder/v1 pf_wmma`
+  `glm-pf-wmma-x profile=<p> prompt=<n> chunk=<rows> lanes=<n> scratch=<routed|full> effective=wmma|exact-cores (reason)` and the `strix-ladder/v1 pf_wmma`
   route that decided it.
-- **Fallback notice:** prompts of fewer than 1,024 tokens, above 8,192 tokens (32K is TURBO only, and only on the rank CLI: the server prefills in chunks of at most 8,192 rows), other devices, links,
-  chunks or compositions, and two-rank native modes without configuration agreement keep the exact cores. Two-rank
-  execution still requires configuration agreement for an explicit arithmetic switch.
-- **Provisional long band:** prompts of 8,193..131,072 tokens on the same pair execution (8,192-row chunk, one lane)
-  are declared in `include/strix/glm_pair_profile_table.hpp` (`kLongPrefill*`) and are not qualified: no gate v2
-  replay windows and no band timing exist above 8,192 tokens (the TURBO receipt is one timed prompt of 31,258 tokens
-  in a 36,864-position slot, and its literal key decides that execution only). `--allow-pending` under
-  `--profile fast` (or `--profile turbo`, which nests the FAST cell) runs
-  the bundle there per prompt as the shared benchmark arm, on the CLI and for a fresh served prompt; the receipt says
-  `provisional long band: unqualified benchmark opt-in` and the profile line lists `pf_wmma` as unqualified. Plain
-  `--profile fast` and `--profile turbo` keep the exact cores in that band, `--profile exact`, `--baseline` and
-  `STRIX_GLM_PF_WMMA=0` always do. The slot capacity is not a coordinate of the band: the FAST band
-  rows never read it, and the promotion key of the long band spells it `context=request`, so the row sealed as
-  `glm-pair-pf-wmma-long-fast` decides every `--capacity` that holds the prompt. Seal it from the key a plain
-  `--profile fast` capture reports; TURBO then nests the sealed FAST row.
+- **Automatic fallback** keeps the exact prefill cores outside matching pair, prompt, chunk and lane
+  receipts. The 31,258-token TURBO point covers only its recorded CLI execution.
+- **Benchmark coverage** includes fresh 1,024..131,072-token prompts on the admitted pair.
+  `--allow-pending` under FAST or TURBO opens the bundle for long prompts, smaller chunks and
+  multiple workload lanes. Unsealed shapes report `unqualified benchmark opt-in`. Both ranks
+  must agree. EXACT, baseline and `STRIX_GLM_PF_WMMA=0` exclude this benchmark arm.
+  The promotion key retains the chunk and lanes and spells capacity as `context=request`.
+  The long band requires its own gate and timing before sealing `glm-pair-pf-wmma-long-fast`.
 - **Exactness evidence (1,024..2,048 band):** gate v2 with MoE route replay, pair, 8 windows (six of 2,048 and two of 1,024 tokens: prose, JSON, two 32K-document slices), 2,040 held-out rows: pooled KL 0.00001 (one-ulp null 0.00001), top-1 0.9995, dNLL -0.00038 (se 0.00016), free route-flip ratio 1.07; every window passes; TURBO limits pass too.
 - **Exactness evidence:** FAST identity (new FP32 summation order). FAST gate v2 with MoE route replay, pair, 5 windows
   of 8,192 tokens (prose, JSON, two 32K-document slices), 1,275 held-out rows: pooled KL 0.00018 (one-ulp null
@@ -5628,7 +5854,7 @@ Startup exports the previous prefill route. Each request resolves the profile ag
 - **Exactness evidence:** Bit-changing. Held-out gate v2 re-score (window set `tools/strix-gate/heldout/v1`: prose en / es, code, chat; reference-only pre-filter dropped 2 of 15 windows at 8,128 and 2 at 32,768; no null floor; 13 windows / 819 rows per class): D1 final PASS at 8,128 (KL 0.0105, top-1 0.961, dNLL +0.0003 se 0.0064, route flips 1.07 x null) and 32,768 (KL 0.0142, top-1 0.965, dNLL -0.0024 se 0.0090, flips 1.06 x null); pooled 1,638 rows PASS. R=256 (explicit only): FAST FAIL at 8,128 (KL 0.0122, top-1 0.961, dNLL +0.0122 se 0.0080 > +0.01) and 32,768 (KL 0.0200, top-1 0.961, dNLL +0.0225 se 0.0111; windows en32-a +0.117 and chat32-b +0.126 fail); Original TURBO bar: PASS at 8,128, FAIL at 32,768 (the same two windows). The former 28-window receipt (D1 KL 0.0093, D1R KL 0.0101, both PASS) is superseded: 7 of its windows were greedy (rule R3). D1 + R=512 (ds_replay 2026-11-27, same windows, binary and gate; exact / null hashes equal to gate_r's): FAST PASS at 8,128 (KL 0.0104, top-1 0.970, dNLL +0.0010 se 0.0067, flips 0.42 x null); 32,768 not yet scored (11 of 13 windows: mean dNLL +0.0104, null +0.0026), so no replay row there. R=256 fails by design, not by a bug: the key floor truncates the window of the first 127 rows above the cut in each of the 20 decoder layers and the error grows layer by layer (pieces, pair seam, drafter seed and the tail start were checked; bad windows en32-a / chat32-b: R256 +0.117 / +0.126, R512 +0.067 / +0.043, R1024 +0.0085 / +0.032, damage on rows the null also moves: not detectable before the pass). R=1,024 passes at 8,128 (dNLL -0.0043) but its speed over D1 is within the ladder noise (20,480 flat decoder row-layers against the 24,150-row exact cone); R=2,048 flat is slower than D1. The bounded run computes every decoder row from the cut: the exact cone clamped to the cut is not bit-equal under the FAST set (last head rows differ, KL 5e-5). Deferred serve pieces, snapshot points and group passes take the exact plan.
 - **Off switch:** `--profile exact`, or any explicit `STRIX_DS41_FAST_PREFILL` / `STRIX_DS41_DECODER_REPLAY` value.
 - **Measured gain:** Pair CLI, 8,192 tokens: EXACT 1,128.5, D1 1,614 / 1,647, D1 + R512 (FAST) 1,773.4 tok/s (warm run; D1 + R256 the same hour 1,832.9, earlier 1,855). 32,768 tokens: EXACT 1,257.2, D1 (FAST, TURBO) 1,808.6, D1 + R256 (explicit only) 1,981 tok/s. FAST keeps x1.077 over D1 at 8K and gives up 4.4 % against R256's receipt (8.7 % at 32K until a replay row binds there). Measured before integration; the integrated build needs its device check.
-- **Served scope:** the HTTP server and `strix run` (the same binary) enter the same admission (`DevicePrefill::run_full_prompt`) for a fresh whole text prompt run as one piece, at any slot count (`served_full_prompt`), and resolve the CLI's cells: the idle group-pass storage of a multi-slot server is not a lane, a DSpark seed of at most R rows rides on the replay (`plan_bounded_replay` computes the same rows for any seed <= R; without the replay the seed declines, so a seeded request above 8,192, where no replay row binds, keeps the previous prefill route while the CLI runs D1), and in FAST / TURBO `--prefill-rows auto` holds the band's 32,768 rows when they fit under the same memory rule (`whole_prompt_band`, `served_piece_rows`; the default pieces stay 16,384, EXACT is unchanged). Serving-only routes keep the previous route and the decline line names the condition: in-run prefix-cache capture (the default `--cache-profile agent`; the bounded replay cannot write mid-run states), continuations, image rows, phase-B units while another request decodes, and servers with a disk tier. The receipts are pair-CLI runs; timed points are 8,128 / 8,192 and 32,768 tokens, the lower band edges (4,096, 8,193) are covered by the gate classes but untimed.
+- The HTTP server and `strix run` use the same paired admission as the pair CLI. Automatic capacity tries the full band when memory permits. With a single live text prompt, ordinary D1 can capture aligned checkpoints and restore a matching D1 prefix from RAM or disk. The complete prompt length selects the band. The DSpark seed widens the decoder cone when replay is absent. Bounded replay is restricted to fresh runs without retained interior checkpoints. See [production defaults](models/deepseek-v4.1/production-defaults.md) for exclusions, restore semantics and the pending serving checks. The existing timing receipts cover the pair CLI.
 - **Band edges:** the receipts are pair-CLI runs; timed points are 8,128 / 8,192 and 32,768 tokens. D1 alone at the lower edges (quality runner, no row split, no cone, head 64, two runs with equal hashes): 4,096 EXACT 9.84 / 9.01 s, D1 7.55 / 7.56 s (x1.19-1.30); 8,193 EXACT 17.81 / 17.68 s, D1 14.61 / 14.58 s (x1.21); D1 + R=256 at 4,096: 4.24 / 4.23 s. D1 + R=512 was timed at 8,128 (quality runner) and 8,192 (pair CLI). Its nominal 4,096 edge is untimed (EDGE-TIMING PENDING), so the default starts at 8,128. Earlier pair-CLI ABBA of D1 + R=256 vs EXACT: 4,096 x1.60 (4,089 -> 2,557 ms), 6,000 x1.57, 8,193 x1.58 (7,172 -> 4,537 ms), 16,384 x1.55.
 - **Engines:** DeepSeek V4.1 Flash bound. Qwen3.8 Flash Next, Qwen3.8-27B and Hy4 Flash use the same band mechanism for their own rows. Inkling 2 Mini, GLM-5.3 Flash, MiniMax M3.1 Flash and Nemotron 3.5 Bolt E4B have no DeepSeek prefill composition. Same class of serve-vs-CLI gap (a serve-only option or piece plan that leaves the CLI's measured route), to check per engine: Qwen HIP serve (1024-row cache checkpoints and T8192 pieces against the CLI's whole-prompt FAST rows), Hy4 Flash (served `prompt_rows` against the FAST row qualified at <= 4K), GLM-5.3 Flash pair (band rows that need MemAvailable for auto max-rows 8192; a server holding more memory can fall out of them), MiniMax M3.1 Flash pair (serve default transport usb4gpu vs CLI usb4-auto, a parity exception never measured on the same transport), Gemma 4 (server sizes the EXL3 core for 8 streams, CLI for 1). Inkling 2 Mini served chunks were aligned with the CLI earlier (shared served chunk ladder).
 - **Implementation / evidence:** [rows](../include/strix/deepseek41_pair_profile_table.hpp), [execution key](../src/deepseek41_pair_defaults.cpp), [paired admission](../src/hip_deepseek41_prefill.hip), [tests](../tests/deepseek41_pair_defaults_tests.cpp)
@@ -6035,7 +6261,7 @@ chunk, kv head, block of 128 (row, q-head) pairs), each K/V tile read once per k
 cores (`mma m16n8k32`) with FP32 accumulation and FP32 online softmax, then a per-row combine over the chunks. The shadow
 rows of a step are written from device positions (graph-safe); the BF16 cache stays the source of truth. A trait of the
 shared per-layer entry `attention_decode_kv` (null shadow = the exact BF16 row-shared walk) in the CUDA e4m3 attention family
-(`src/cuda_core/attention/attention_flash8.cu`), no separate family. Slot batches and the MTP block keep the BF16 form.
+(`src/cuda/core/attn_flash8.cu`), no separate family. Slot batches and the MTP block keep the BF16 form.
 
 - **Preconditions:** CUDA Qwen dense 27B, main session; on the spec CLI it also covers the prefill windows.
 - **Automatic selection:** none (no `qualified` regime in `include/strix/profiles/qwen_dense_cuda.hpp`).
@@ -6045,7 +6271,7 @@ shared per-layer entry `attention_decode_kv` (null shadow = the exact BF16 row-s
   code without this trait. Quality gate (8K / 28K / 64K): not run yet.
 - **Off switch:** `--decode-attn8 off` (the default), or `--profile exact`.
 - **Measured gain:** not yet measured.
-- **Implementation / evidence:** [e4m3 attention family](../src/cuda_core/attention/attention_flash8.cu), [entry](../include/strix/cuda_core/attention.hpp), [device test](../tests/cuda_core/cuda_core_test.cu), [profile test](../tests/qwen35_dense_profile_host_tests.cpp)
+- **Implementation / evidence:** [e4m3 attention family](../src/cuda/core/attn_flash8.cu), [entry](../include/strix/cuda_core/attention.hpp), [device test](../tests/cuda_core/cuda_core_test.cu), [profile test](../tests/qwen35_dense_profile_host_tests.cpp)
 
 <a id="qwen-rtx-commit-async"></a>
 
@@ -6080,7 +6306,7 @@ A device without a row runs the EXACT targets.
 - **Exactness evidence:** FAST identity `-skf1`. Gate EXACT -> FAST, 4 windows x 512 rows (converted pack): pooled KL 0.00000 (q99 9.5e-06), top-1 0.9990, dNLL -0.00000 (bar KL <= 0.02, top-1 >= 0.93, dNLL <= 0.01). Spec ids == FAST serial x1200 on code, think, English and Japanese prose; `--split-k exact` ids == the EXACT serial x1200.
 - **Off switch:** `--split-k exact` (also under `--profile fast`), or `--profile exact`.
 - **Measured gain:** RTX PRO 6000 at 600 W, converted NVFP4 pack, greedy spec decode (sub15d), 1,200 tokens, two strict A/B pairs of 3 runs each: think 262.02 / 261.66 -> 263.83 / 263.90 tok/s (+0.7 / +0.9 %), verify 14.07 / 14.08 -> 13.99 / 13.98 ms per step (-0.5 / -0.7 %); FAST also changes the accepted drafts on think (263 -> 262 steps, E 4.56 -> 4.58), so its tok/s is not a pure per-step figure: per step 17.399 -> 17.346 ms (-0.3 %); code 334.32 / 333.94 -> 335.53 / 336.18 tok/s (+0.4 / +0.7 %, within 3x the run spread), verify 14.94 / 14.94 -> 14.85 / 14.81 ms per step. GPU clocks 2,550-2,750 MHz across the four runs.
-- **Implementation / evidence:** [policy](../include/strix/split_k_policy.hpp), [GEMV](../src/cuda_core/dense/nvfp4.cu), [policy test](../tests/split_k_policy_host_tests.cpp), [profile test](../tests/qwen35_dense_profile_host_tests.cpp)
+- **Implementation / evidence:** [policy](../include/strix/split_k_policy.hpp), [GEMV](../src/cuda/core/dense/nvfp4.cu), [policy test](../tests/split_k_policy_host_tests.cpp), [profile test](../tests/qwen35_dense_profile_host_tests.cpp)
 
 <a id="qwen-dense-cuda-verify-prelaunch"></a>
 
@@ -6116,7 +6342,7 @@ warp for their stage. The stage holds the same bytes at the same offsets and eve
 - **Exactness evidence:** Scheduling only, no identity suffix: device fixture `nvfp4_tile_device` bulk output equal to lsu bit for bit in 9 checks (store, residual, silu_mul and GLU forms, partial weight and activation tiles); host oracle `nvfp4_tile_host` checks that the bulk records write exactly the bytes of the lsu chunks; host tests pin the default and that the option never changes the engine identity.
 - **Off switch:** `--prefill-tile-feed lsu` (also the default; preserves the incumbent launch path).
 - **Measured gain:** Operator bench reported for RTX PRO 6000, 4,096 rows, no model, strict ABAB in one process: bulk / lsu = 0.934 gate/up GLU, 0.921 down, 0.929 down (residual), 0.850 o, 0.858 o (residual), 0.846 k/v, 0.977 q/k/v. The lsu form is reported as neutral versus main within noise on 7 shapes. These are operator-level results, not an end-to-end prefill qualification; retain lsu by default until that is measured.
-- **Implementation / evidence:** [tile contract](../include/strix/cuda/core/nvfp4_tile.hpp), [sm_120 kernel](../src/cuda/core/arch/sm120/nvfp4_tile.cuh), [dense_big binding](../src/cuda_core/dense/dense_big.cu), [fixture](../tests/nvfp4_tile/tile_device.cu)
+- **Implementation / evidence:** [tile contract](../include/strix/cuda/core/nvfp4_tile.hpp), [sm_120 kernel](../src/cuda/core/arch/sm120/nvfp4_tile.cuh), [dense_big binding](../src/cuda/core/dense/dense_big.cu), [fixture](../tests/nvfp4_tile/tile_device.cu)
 
 <a id="qwen-dense-cuda-pf-tf32-h16"></a>
 
@@ -6127,7 +6353,7 @@ warp for their stage. The stage holds the same bytes at the same offsets and eve
 Two traits of shared kernel families, no new family:
 
 - `chunk16tc` (`gdn-chunk16-tf32-v2`, identity `-gdnc16t2`): the K2 scan of the chunked GDN prefill
-  (`src/cuda_core/gdn/gdn_chunk.cu`) runs its products on `mma.m16n8k8.tf32` with FP32 accumulation; the FP32 state stays in
+  (`src/cuda/core/recur_chunk.cu`) runs its products on `mma.m16n8k8.tf32` with FP32 accumulation; the FP32 state stays in
   accumulator fragments for the whole launch (a key permutation inside each 8-key block makes the C fragment of one product
   the A fragment of the next). Every product runs in split TF32 (each operand = TF32 hi + TF32 lo, three mma per product,
   lo * lo dropped); sums, decays and the state stay FP32, so the error is FP32-class (the host emulation of the kernel loop
@@ -6151,7 +6377,7 @@ Two traits of shared kernel families, no new family:
 - **Measured gain:** RTX PRO 6000 at 600 W, 8K, one smoke run (not an ABAB series): `fast4` + `chunk16tc` 14,382 tok/s
   warm, against 13,437-13,714 for `fast4` + `chunk16` in earlier receipts; no-model GDN K1+K2 per 4,096-row launch f32
   1.399 ms -> split TF32 1.171 ms. `bf16`: not yet measured end to end.
-- **Implementation / evidence:** [GDN chunk family](../src/cuda_core/gdn/gdn_chunk.cu), [tile family](../src/cuda/core/arch/sm120/nvfp4_tile.cuh), [GDN host test](../tests/gdn_chunk/gdn_chunk_host.cpp), [tile host test](../tests/nvfp4_tile/tile_host.cpp), [profile test](../tests/qwen35_dense_profile_host_tests.cpp)
+- **Implementation / evidence:** [GDN chunk family](../src/cuda/core/recur_chunk.cu), [tile family](../src/cuda/core/arch/sm120/nvfp4_tile.cuh), [GDN host test](../tests/gdn_chunk/gdn_chunk_host.cpp), [tile host test](../tests/nvfp4_tile/tile_host.cpp), [profile test](../tests/qwen35_dense_profile_host_tests.cpp)
 
 ## Platform (kernel)
 
@@ -6280,8 +6506,9 @@ unchanged: every written byte is equal, and the logits are identical at 8K and 3
 
 Three parts make the route faster than the image:
 
-- **Full-width projection** (`STRIX_QPF2K_HC_PROJ_TILE`, default 64 rows per block; 32 and 16 selectable, 0 selects
-  the five-column-block form). One block owns 64 rows and all 320 low outputs, so each normalized value is formed
+- **Full-width projection** (`STRIX_QPF2K_HC_PROJ_TILE`, default 128 rows per block on rank 256 (Qwen4; EXACT,
+  32K -17 ms 1x / -65 ms 2x, same logits and state hash) and 64 on rank 320, under the baseline,
+  `STRIX_QPF2K_DEFAULTS=0` and GSQ; `=64` is the rollback; 32 and 16 selectable, 0 selects the five-column-block form). One block owns 64 rows and all 320 low outputs, so each normalized value is formed
   once instead of once per column block.
 - **No unread FP32 low tail** (`STRIX_QPF2K_HC_LOW32`, default 0). The out16 output reads the FP16 low image only, so
   the projection no longer writes the 1,280-byte FP32 low values of each row (1.02 GB per 8192-row block over 97 HC
@@ -6629,7 +6856,7 @@ another with the single-row instruction sequence.
 - **Measured gain:** One node, verify window, 10-rep alternated medians: R2 73.7 -> 68.7 ms, R4 111.1 -> 91.6 ms, R8
   187.3 -> 137.5 ms. Speculative decode with the shared copy proposer, 300 ids, code prompt: plain 16.65 -> 20.16 tok/s
   (E 1.37 tokens per pass); prose: no proposals, 17.06 -> 17.06 tok/s.
-- **Implementation / evidence:** [union form](../tools/bench/hip/hip_moe_q4k_a8_probe.hip), [plan](../include/strix/moe/expert_union.hpp), [binding](../src/hy4/hip/hy4_hip_rows.inc)
+- **Implementation / evidence:** [union form](../src/hip_moe_q4k_a8_probe.hip), [plan](../include/strix/moe/expert_union.hpp), [binding](../src/hy4/hip/hy4_hip_rows.inc)
 
 <a id="hy4-pf-store-epilogue"></a>
 
@@ -8203,7 +8430,7 @@ selection steps are in the [Qwen4 model guide](models/qwen4-35b-a3b.md).
 | <a id="hip-bf16-verify-fine-buckets"></a> **Fine HIP BF16 verify buckets**. Uses the smallest covering row bucket. The off arm restores the larger launch bucket. | `STRIX_HIP_BF16_VERIFY_FINE_BUCKETS=0\|1`<br>`STRIX_HIP_BF16_VERIFY_FINE_BUCKETS=0`. | **EXACT schedule.** On for supported HIP BF16 verify projections. | allin50 base | pending integrated run |
 | <a id="hip-sp4-verify-head-wide"></a> **Wide SP4 verify head**. Reads the SP4 head once per wide verify pass using a 32-row or 64-row tile where admitted. | `STRIX_HIP_SP4_HEAD_WIDE=0\|1`<br>`STRIX_HIP_SP4_HEAD_WIDE=0`. | **EXACT schedule within the selected SP4 identity.** On for eligible gfx1151 SP4 head forms. | later integration | pending integrated run |
 | <a id="hip-grouped-moe-fp16-weighting"></a> **Grouped FP16 MoE weighting mode**. Mode 1 folds router weights before down. Mode 2 applies router weighting after down. Both use the shared grouped FP16 projections. | `STRIX_HIP_MOE_FP16=0\|1\|2`<br>`STRIX_HIP_MOE_FP16=1` restores the preset weighting mode. Use 0 to disable the FP16 form. | **TURBO.** The HIP turbo-wide preset binds 1. Explicit 2 selects the alternate arithmetic. | allin50 base | pending integrated run |
-| <a id="hip-moe-router-ksplit"></a> **HIP MoE K-split router**. Splits the router dot product over waves. The verify calibration remeasures a contradictory curve before it is used or cached. | `STRIX_HIP_MOE_ROUTE_KSPLIT=0\|1`<br>`STRIX_HIP_MOE_ROUTE_KSPLIT=0`. | **TURBO.** The allin51 preset left it off. The later HIP turbo-wide preset binds 1 after the calibration fix. Outside that preset the normal resolver applies. | later integration | pending integrated run |
+| <a id="hip-moe-router-ksplit"></a> **HIP MoE K-split router**. Splits the router dot product over waves. The verify calibration remeasures a contradictory curve before it is used or cached. | `STRIX_HIP_MOE_ROUTE_KSPLIT=0\|1`<br>`STRIX_HIP_MOE_ROUTE_KSPLIT=0`. | **TURBO.** The HIP turbo-wide preset binds 0: it runs only on fused-router visits of at most 8 rows, with no measured cost effect there, and it changes router weight bits. Explicit 1 selects it. Outside that preset the normal resolver applies. | later integration | pending integrated run |
 | <a id="hip-turbo-wide-plain-sp4"></a> **SP4 gate on plain HIP turbo-wide decode**. Selects the calibrated low-bit image by tensor role. Explicit member settings are honored and the asset and band guards still apply. | `STRIX_INK_LOWBIT_HEAD=sp4t-attn-gate` / `STRIX_INK_W6_TILED_ATTENTION=0` / `STRIX_INK_W6_REGISTER_B=0`<br>Use `STRIX_SERVE_PRESET` unset or override the preset members for an A/B. | **TURBO preset.** Plain HIP turbo-wide binds the SP4 attention, gate and head. Speculative turbo-wide uses W6 attention and the SP4 head. | later integration | pending integrated run |
 | <a id="adaptive-draft-policy"></a> **Adaptive model drafter**. Uses request context to choose the model drafter and caps adaptive depth from observed acceptance. A forced fixed depth keeps its grant. | `STRIX_SPEC_ADAPTIVE_DRAFT=auto\|off`<br>`STRIX_SPEC_ADAPTIVE_DRAFT=off`. | **FAST/TURBO.** Auto for the eligible Inkling FAST/TURBO binding. EXACT keeps its existing policy. | allin50 base | pending integrated run |
 | <a id="adaptive-draft-measured-arms"></a> **Measured lookup and plain arms**. The context rule selects between model drafters. The measured selector still probes and can choose lookup or plain decode. | `STRIX_SPEC_ADAPTIVE_DRAFT_MEASURED=0\|1`<br>`STRIX_SPEC_ADAPTIVE_DRAFT_MEASURED=0`. | **FAST/TURBO.** On when adaptive draft selection is in use. | allin50 base | pending integrated run |
@@ -8242,7 +8469,7 @@ selection steps are in the [Qwen4 model guide](models/qwen4-35b-a3b.md).
 | <a id="qwen4-udplus-pack"></a> **Qwen4 UD+5 comparison pack**. The format keeps Q4_K routed gate/up in blocks 0–23. Admission uses tensor types. | `Supply a GGUF admitted as qwen4-udplus-q5ple-v1`<br>Supply the Q8_0 pack. | **TURBO-class comparison pack, unqualified.** Explicit asset. An explicit weight selection bypasses G5 substitution under the HIP launcher preset. | allin50 base | pending integrated run |
 | <a id="qwen4-g5-conversion"></a> **Qwen4 G5 conversion recipe**. Quantizes earlier routed gate/up from BF16 and copies later gate/up and all down from the checked source pack. | `--recipe tools/qwen4/recipes/g5.json --recipe-source GGUF` / `or --expert-raise gate_up:q5_k@0-23 with --reuse GGUF`<br>Omit `--recipe` or `--expert-raise` when building the incumbent pack. | **TURBO pack tooling.** Explicit build option. The G5 recipe is available with the recipe-capable converter. | allin50 plus recipe candidate | pending integrated run |
 | <a id="qwen4-q8hc-recipe"></a> **Qwen4 Q8HC quality recipe**. Creates qwen4-strix-q8hc-v1 with Q8_0 dense weights, experts, indexer and PLE, BF16 HC mixers, and F32 auxiliaries. | `--recipe tools/qwen4/recipes/q8hc.json`<br>Choose the existing pack instead. | **FAST quality candidate.** Explicit converter recipe and explicit asset selection. | candidate bundle | pending integrated run |
-| <a id="qwen4-ple-table-storage"></a> **Qwen4 Q8_0 PLE table**. Stores the PLE n-gram lookup table in Q8_0. Repack converts the BF16 table in an existing GGUF and keeps the remaining tensors. | `--ple-type q8_0` / `--repack-ple PACK`<br>Omit the PLE table override. | **Pack construction and qualification.** Explicit pack construction. Legacy pack formats stay selected by their pack recipe. | candidate bundle | pending integrated run |
+| <a id="qwen4-ple-table-storage"></a> **Qwen4 Q8_0 PLE table**. Stores the PLE n-gram lookup table in Q8_0. Repack stores the table from BF16 values, those of the pack or of `--ple-source`, a file of the same checkpoint, and keeps the remaining tensors. Tensor types admit the G5 and UD+5 packs with this table as qwen4-udplus-g5-q8ple-v1 and qwen4-udplus-q8ple-v1. | `--ple-type q8_0` / `--repack-ple PACK [--ple-source BF16_FILE]`<br>Omit the PLE table override. | **Pack construction and qualification.** Explicit pack construction. Legacy pack formats stay selected by their pack recipe. | candidate bundle | pending integrated run |
 | <a id="qwen4-ple-projection-storage"></a> **Qwen4 Q8_0 PLE projections**. Stores the PLE key and value projection weights as Q8_0 on an opt-in TURBO candidate. The PLE table has its own setting. | `--ple-proj-q8`<br>Omit `--ple-proj-q`8. | **Pack construction and qualification.** Off. The legacy Q8_0 and Q4_K packs use BF16 PLE projections by default. | candidate bundle | pending integrated run |
 | <a id="qwen4-dense-bf16-storage"></a> **Qwen4 dense BF16 weights**. Keeps eligible dense matrices in BF16 while the routed experts keep the selected quantized types. | `--dense-bf16`<br>Omit `--dense-bf`16. | **Pack construction and qualification.** Off on legacy packs that otherwise quantize the dense weights. | candidate bundle | pending integrated run |
 | <a id="qwen4-expert-storage-overrides"></a> **Qwen4 expert role overrides**. Quantizes routed gate/up or down from the release as Q5_K, Q6_K or Q8_0 in the selected blocks. The converter rejects overlapping overrides. | `--expert-raise ROLE:TYPE[@LO-HI]`<br>Omit `--expert-raise`. | **Pack construction and qualification.** Explicit. Omitted roles and blocks follow the selected pack and source. | allin50 base | pending integrated run |
@@ -8253,3 +8480,43 @@ selection steps are in the [Qwen4 model guide](models/qwen4-35b-a3b.md).
 | Lever | Control and comparison arm | Tier and default | Availability | Evidence |
 | --- | --- | --- | --- | --- |
 | <a id="gate-v2-class-rule"></a> **Gate v2 FAST class rule**. Uses class and total evidence and a per-window catastrophe guard. See the [gate methodology](methodology.md#tiers-and-gate-v2). | `gate_v2.py qual, default FAST` / `--tier turbo selects the window rule`<br>Select `--tier` turbo for TURBO qualification only. | **FAST qualification.** Class and pooled-total verdicts in the later gate revision. | later integration | pending integrated run |
+
+### MiniMax decode wire BF16
+
+`STRIX_MM_DECODE_WIRE_BF16` selects `minimax-decode-xjoin-bf16-rne-v1`
+for decode half-sums, including C1, DSpark verify windows and C8 cohorts.
+FAST class: ON by default under `--profile fast` and `--profile turbo`
+(also the implicit FAST preset when no `--profile` is given). `--profile exact`,
+`--baseline`, `STRIX_MM_BASELINE=1` and `STRIX_BASELINE=1` keep the FP32 join;
+an explicit `=1` is refused there. `STRIX_MM_DECODE_WIRE_BF16=0` restores the
+incumbent FP32 path in every tier. Restart both ranks with matching settings
+and an active decode exchanger; the rank agreement refuses a mismatched pair.
+It binds the shared pair exchange adapter (`PackedPairJoin`): the shared
+BF16 RNE packer halves payload bytes and both ranks sum both rounded operands
+in rank order. The exchange-boundary schedule keeps its in-kernel RX wait,
+weight warming and loads-first post kernel. The pack kernel replaces the FP32
+in-place producer and split frame. The invalid-value counter is host-coherent,
+with no per-step reset or readback. Only steps without a head exchange its
+verdict. Prefill wire policy is independent.
+
+Quality (FAST, `gate_v2.py qual`, 2x gfx1151, EXL3 3.06 bpw, four held-out
+windows, K=256 decode dump = 1,020 scored rows, MoE layer-3 one-ulp nulls x3):
+
+| Arm | KL | top-1 | dNLL | Route flip ratio | Verdict |
+| --- | --- | --- | --- | --- | --- |
+| Replay (routes of the reference) | 0.00420 | 0.9971 (null 0.9938) | -0.00351 (se 0.00380; null +0.00500) | 0.21 | PASS FAST and TURBO |
+| Free-running | 0.42181 (null 0.67666) | 0.8324 (null 0.7863) | -0.09583 (null +0.04284) | - | PASS under the null floor |
+
+Throughput (FAST, 2x gfx1151, EXL3 3.06 bpw, HTTP serve `--profile fast`,
+interleaved ABAB, FP32 wire vs BF16 wire):
+
+| Workload | FP32 wire | BF16 wire | Change |
+| --- | --- | --- | --- |
+| C1 prose, 128 tokens end to end | 17.16 tok/s | 19.73 tok/s | +15.0 % |
+| C8 concurrent, 8 x 128 tokens | 46.94 tok/s | 48.48 tok/s | +3.3 % |
+
+The profile resolver admits the FAST cell through a startup-scope ladder row
+(`kDecodeWireStartupLadder`: backend `hip`, device `gfx1151`, decode, x1.15,
+noise 0.01): the join format is fixed when the exchanger is built, so the row
+holds no context band or execution key. TURBO nests the FAST cell. The MiniMax
+pair adapter resolves on the measured pair scope (HIP, gfx1151).

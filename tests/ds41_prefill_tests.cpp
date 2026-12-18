@@ -1,4 +1,6 @@
 #include "strix/ds41_prefill.hpp"
+#include "strix/ds41_engram_overlap.hpp"
+#include "strix/core/rot_lut325_launch.hpp"
 #include "strix/cuda/ds41_replay.hpp"
 #include "strix/ds41_memory_budget.hpp"
 #include "strix/ds41_state_transfer.hpp"
@@ -280,7 +282,58 @@ void test_moe_growth() {
 
 void test_moe_schedule() {
     using strix::ds41::moe_joint_layer;
+    using strix::ds41::kAutoJointRows;
+    using strix::ds41::joint_bank_limit;
+    expect(moe_joint_layer(2048, 2048, joint_bank_limit(4096)) &&
+           !moe_joint_layer(2048, 2049, joint_bank_limit(4096)) &&
+           !moe_joint_layer(2048, 2048, joint_bank_limit(2048)), "wide bank joint pass");
+    using strix::ds41::joint_wire_offer;
+    constexpr auto bf = joint_wire_offer(true, true, true, true);
+    static_assert(bf == 7U && (bf & joint_wire_offer(false, true, true, true)) == 0U);
+    static_assert((bf & joint_wire_offer(true, false, true, true)) == 1U);
+    static_assert((bf & joint_wire_offer(true, true, false, true)) == 5U);
+    static_assert((bf & joint_wire_offer(true, true, true, false)) == 5U);
+    constexpr auto full = joint_wire_offer(true, true, true, true, true);
+    static_assert(full == 15U && (full & bf) == bf);
+    static_assert(joint_wire_offer(true, false, true, true, true) == 1U);
+    static_assert(joint_wire_offer(true, true, false, true, true) == 5U);
+    static_assert(joint_wire_offer(true, true, true, false, true) == 5U);
+    using strix::ds41::joint_lead_rows;
+    static_assert(joint_lead_rows(true, 2048, 2048, true, true, true) == 2048U);
+    static_assert(joint_lead_rows(true, 1691, 1690, true, true, true) == 1690U);
+    static_assert(joint_lead_rows(true, 1690, 1691, true, true, true) == 1690U);
+    static_assert(joint_lead_rows(true, 1691, 1691, true, true, true) == 1691U);
+    static_assert(joint_lead_rows(true, 512, 512, true, true, true) == 512U);
+    static_assert(joint_lead_rows(true, 512, 512, false, true, true) == 128U);
+    static_assert(joint_lead_rows(true, 2048, 2048, true, false, true) == 1024U);
+    static_assert(joint_lead_rows(true, 2048, 2048) == 512);
+    constexpr auto lead = joint_lead_rows(true, 2048, 2048, true);
+    static_assert(lead == 1280U && 2048U - lead == 768U);
+    static_assert(joint_lead_rows(true, 1691, 1690, true) == 1024U);
+    static_assert(joint_lead_rows(true, 1690, 1691, true) == 1024U);
+    static_assert(joint_lead_rows(true, 512, 512, true) == 320U);
+    static_assert(joint_lead_rows(true, 512, 512) == 128U);
+    static_assert(!joint_lead_rows(true, 256, 256, true));
+    static_assert(!joint_lead_rows(true, 512, 511));
+    static_assert(!joint_lead_rows(false, 2048, 2048, true));
+    static_assert(joint_lead_rows(true, 2048, 2048, true, false) == 1024U);
+    static_assert(!joint_lead_rows(true, 2040, 2056, false, false));
+    for (unsigned rows = 512; rows <= 2048; ++rows) {
+        for (bool narrow : {false, true}) {
+            const unsigned prefix = joint_lead_rows(true, rows, rows + 1U, narrow);
+            expect(prefix && prefix < rows && prefix % 64U == 0U &&
+                   prefix == joint_lead_rows(true, rows + 1U, rows, narrow), "symmetric joint prefix");
+        }
+    }
+    using strix::ds41::joint_input_fits;
+    expect(moe_joint_layer(511, 513, kAutoJointRows) && !moe_joint_layer(512, 513, kAutoJointRows) &&
+           !moe_joint_layer(1024, 1024, kAutoJointRows), "automatic joint crossover");
+    expect(joint_input_fits(511, 513, 1024) && !joint_input_fits(513, 511, 1024) &&
+           joint_input_fits(513, 511, 1026) && joint_input_fits(0, 512, 512), "joint padded send bounds");
     using strix::ds41::moe_window_rows;
+    constexpr auto window = strix::core::rot_lut325::prefill_window_rows(4096U, 2048U);
+    expect(!moe_joint_layer(2048, 2048, kAutoJointRows) && 2048U <= window && 4096U > window,
+           "rot-lut: peer and own each fit one window, with a separate peer half-sum");
     // 11,594 rows split 5,795 / 5,800: one window of 6,144 rows instead of two of 4,096; never below the configured window
     expect(moe_window_rows(4096, 1024, 5800, 8192) == 6144U, "moe window: the pass rows in whole chunks");
     expect(moe_window_rows(4096, 1024, 1476, 8192) == 4096U, "moe window: at least the configured window");
@@ -345,6 +398,50 @@ void test_bounded_plan() {
 }
 
 int main() {
+    {
+        using Plan = strix::ds41::EngramOverlap;
+        Plan plan{512, 512, 512, 5 * Plan::slice, {21, 22}};
+        expect(plan.prefix(0, 0) == 512 && plan.prefix(0, 1) == 128 &&
+               !plan.prefix(0, 2) && !plan.prefix(1, 0), "Engram partial quarter");
+        struct Row { unsigned table, row; };
+        const std::vector<Row> ids{{0, 1}, {1, 2}};
+        auto actual = ids;
+        expect(plan.matches(512, plan.tokens, ids, actual), "Engram continuation");
+        const std::vector<std::uint32_t> changed{21, 23};
+        expect(!plan.matches(512, changed, ids, actual) && !plan.matches(0, plan.tokens, ids, actual) &&
+               !plan.matches(513, plan.tokens, ids, actual), "Engram new sequence or position");
+        actual[1].row++;
+        expect(!plan.matches(512, plan.tokens, ids, actual), "Engram changed history");
+        plan.done = 4 * plan.piece + Plan::slice;
+        expect(plan.prefix(0, 3) == 512 && plan.prefix(1, 0) == 128, "Engram second layer");
+        for (plan.done = 0; plan.done < 2 * Plan::quarters * plan.piece; plan.done += Plan::slice) {
+            const auto [layer, quarter, row] = plan.next();
+            expect(layer < 2 && quarter < 4 && row + Plan::slice <= plan.piece &&
+                   plan.prefix(layer, quarter) == row, "Engram bounded next slice");
+        }
+        expect(plan.next().layer == 2, "Engram stops after both layers");
+        plan.done = 0;
+        expect(!plan.matches(512, plan.tokens, ids, ids), "Engram invalidated");
+        std::vector<std::uint8_t> payload(528, 0);
+        payload.back() = 134;
+        expect(Plan::safe(payload), "Engram finite range");
+        payload.back()++;
+        expect(!Plan::safe(payload), "Engram late overflow risk");
+        payload.back() = 100;
+        payload[265] = 255;
+        expect(!Plan::safe(payload), "Engram negative NaN");
+    }
+    constexpr auto spare = 2064U * 4U * 5120U;
+    constexpr auto offset = strix::ds41::prefill_slot_offset(spare, 2080, 1024, 6, 5120);
+    constexpr auto fp32 = strix::ds41::prefill_slot_offset(spare, 2080, 1024, 6, 5120, true);
+    static_assert(fp32 == 2080U * 5120U && fp32 + 1024U * 6U * 5120U <= spare);
+    static_assert(strix::ds41::prefill_slot_offset(spare, 2080, 1030, 6, 5120, true) == 0U);
+    static_assert(offset * 4U >= 2080U * 5120U * 17U / 16U && offset + 1024U * 6U * 5120U <= spare);
+    static_assert(strix::ds41::prefill_slot_offset(spare, 2080, 2048, 6, 5120) == 0U);
+    constexpr auto external = strix::ds41::prefill_external_layout(256U, 6U, 5120U);
+    static_assert(external.o_order == 0U && external.o_low == 6144U && external.o_raw == 7168U);
+    static_assert(external.bytes == 31464448U);
+    static_assert(strix::ds41::prefill_external_layout(1U, 6U, 5120U).o_raw == 512U);
     test_routes();
     test_plan();
     test_moe_schedule();

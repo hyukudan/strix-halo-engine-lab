@@ -1,9 +1,11 @@
 #pragma once
 
 #include "strix/deepseek41_attention_state.hpp"
+#include "strix/weight/borrowed_shard.hpp"
 #include "strix/deepseek41_batch_rows.hpp"
 #include "strix/deepseek41_model.hpp"
 #include "strix/ds41_pipeline_wire.hpp"
+#include "strix/execution_memory.hpp"
 #include "strix/logprob_partials.hpp"
 #include "strix/model_data/deepseek_v4_1_flash.hpp"
 #include "strix/levers.hpp"
@@ -14,8 +16,10 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <set>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -46,6 +50,7 @@ class Communicator;
 namespace strix { class TokenSampler; }
 
 namespace strix::deepseek41 {
+struct PrefillOptions;
 // The shared arena's position units map to compressed KV + index entries in
 // every KV-source layer. Both startup sizing and the scheduler use this rule.
 template<class Roles>
@@ -54,6 +59,15 @@ std::uint64_t batch_pool_storage_bytes(std::uint64_t units, const Roles& roles, 
     std::uint64_t bytes = 0;
     for (unsigned l = 0; l < layers; ++l)
         if (roles[l].owns_kv) bytes += units / roles[l].ratio * entry_bytes;
+    return bytes;
+}
+template<class Roles, class Uses>
+    requires (!std::is_integral_v<Uses>)
+std::uint64_t batch_pool_storage_bytes(std::uint64_t units, const Roles& roles, const Uses& uses,
+                                       std::uint64_t entry_bytes) {
+    std::uint64_t bytes = 0;
+    for (std::size_t l = 0; l < uses.size(); ++l)
+        if (uses[l].kv && roles[l].owns_kv) bytes += units / roles[l].ratio * entry_bytes;
     return bytes;
 }
 template<class Ranges, class Roles>
@@ -66,9 +80,25 @@ std::uint64_t batch_pool_free_bytes(const Ranges& ranges, const Roles& roles, un
     }
     return bytes;
 }
+template<class Ranges, class Roles, class Uses>
+    requires (!std::is_integral_v<Uses>)
+std::uint64_t batch_pool_free_bytes(const Ranges& ranges, const Roles& roles, const Uses& uses,
+                                    std::uint64_t entry_bytes) {
+    std::uint64_t bytes = 0;
+    for (const auto& [begin, units] : ranges) {
+        (void)begin;
+        bytes += batch_pool_storage_bytes(units, roles, uses, entry_bytes);
+    }
+    return bytes;
+}
 
 
 struct BatchForwardOptions {
+    bool allow_graphs = true;
+    bool cohort_graphs = false;  // receipt owner for the shared decoder
+    // Pipeline TAIL (strix/ds41-pipeline-multi-v1): first_layer > 0 loads only layers [first_layer, layers) and the
+    // head, and allocates only the live-in attention state of the cut before first_layer (strix/ds41_stage_state.hpp).
+    std::uint32_t first_layer = 0;
     std::uint32_t layers = 40;
     std::uint32_t max_positions = 4096;  // per request
     std::uint32_t slots = 8;             // requests that can hold state at once
@@ -134,8 +164,8 @@ public:
     // agree (the serve hello checks it). A limit above qualified_max_rows is opt-in and admitted by the constructor,
     // which refuses it when: the rank's residency (the forward's bytes, the device bytes held at load, the caller's
     // resident_pending) exceeds the budget (the device's total bytes as reported at load, or
-    // STRIX_DS41_RANK_BUDGET_MIB, 0 = no budget; other text throws); BatchForwardOptions::sampling is set (a wide step
-    // carries greedy rows only, batch_rows::sampling_admitted); or the route builder that takes more than
+    // STRIX_DS41_RANK_BUDGET_MIB, 0 = no budget; other text throws); BatchForwardOptions::sampling is set above the
+    // 32-bit mask capacity (batch_rows::sampling_admitted); or the route builder that takes more than
     // qualified_max_rows rows is switched off. Such a step is one pass over the weights and one exchange per join.
     static constexpr std::uint32_t default_row_limit =
         static_cast<std::uint32_t>(model_data::deepseek_v4_1_flash::drafter::policy::default_rows);
@@ -162,10 +192,11 @@ public:
     [[nodiscard]] std::uint64_t trellis_bytes() const noexcept;
     [[nodiscard]] std::uint64_t trellis_library_bytes() const noexcept;
     // STRIX_HYBRID_ROT_LUT_PACK: what this forward's head step runs after load. "none" (no pack requested),
-    // "declined" (requested, the model's own head serves) or the bound pack's tag (its arithmetic identity '@' the
-    // first 16 hex digits of the pack content identity). The two ranks of a pair compare it at load and refuse a
-    // disagreement; a worker publishes it in its execution identity. trellis_bytes() includes the bound head's rows.
+    // "declined" (requested, the model's own head serves) or the bound pack's content-addressed head identity. The two
+    // ranks of a pair compare it at load and refuse a disagreement; a worker publishes it in its execution identity.
+    // hybrid_bytes() reports HybridDevice::device_bytes() plus any head_rows allocated solely for the hybrid head.
     [[nodiscard]] std::string hybrid_head_identity() const;
+    [[nodiscard]] std::uint64_t hybrid_bytes() const noexcept;
     BatchForward(const BatchForward&) = delete;
     BatchForward& operator=(const BatchForward&) = delete;
 
@@ -195,10 +226,19 @@ public:
     const std::vector<std::uint32_t>& step(std::span<const BatchRow> rows);
     const std::vector<std::uint32_t>& step(std::span<const BatchRow> rows, std::uint32_t sampled_rows,
                                           std::span<TokenSampler* const> samplers = {});
+    // Collective FP32 read with no token selection or sampler updates. A nonempty prompt
+    // supplies the local vocabulary slice. Otherwise index selects a resident decode row.
+    void read_target_logits(std::uint32_t index, std::span<const float> prompt, std::span<float> out);
     // Both ranks call after prefill with their local slice in vocabulary order. Only rank 0 owns the sampler.
     std::uint32_t sample_prefill_token(std::span<const float> logits, std::uint64_t position, TokenSampler* sampler);
     // Both ranks sample the named row of the latest step. The leader owns the sampler.
     std::uint32_t sample_decode_token(std::uint32_t row, std::uint64_t position, TokenSampler* sampler);
+    // Both ranks sample the named rows of the latest step (distinct, at most the sampled rows of one step) in ONE
+    // gather exchange, ONE decision call (the device sampler's request groups: consecutive entries of one sampler; a
+    // host-path policy decides alone) and ONE publish. Each id and draw equals sample_decode_token for that entry.
+    // count: record each decision in its sampler as sample_decode_token does; false leaves the count to the caller
+    // (a window whose kept prefix is known only afterwards, like the sampled rows of step()).
+    void sample_decode_rows(std::span<const batch_rows::SampledRow> rows, std::span<std::uint32_t> tokens, bool count);
     // Pipeline TAIL of several requests (strix/ds41-pipeline-v1, ds41_pipeline_wire.hpp): a step whose layers
     // [0, first_layer) ran elsewhere (a FRONT stage). boundaries[i] is the cut after layer first_layer - 1 of the step's
     // i-th segment (the runs of equal slots of `rows`, in order): its position, rows, tokens, the stream after that
@@ -255,18 +295,27 @@ public:
     // The device tensors held in the model file's form (this rank's expert range and vocabulary slice), by name: a
     // device prefill in the same process reads them instead of loading a second copy (PrefillOptions::shared_weights).
     // Tensors held in another form (the F8 Engram KV, the BF16 routers, packed overlay sites) are left out.
-    [[nodiscard]] std::map<std::string, std::pair<const void*, std::uint64_t>> file_form_weights() const;
+    [[nodiscard]] weight::BorrowedShards file_form_weights() const;
+    // Borrow the unmodified target F16 table. Null on later stages and embedding overlays.
+    [[nodiscard]] const std::uint16_t* token_embd_device() const noexcept;
+    void share_prefill_weights(PrefillOptions&) const;
     // Host-only, before load: names and bytes file_form_weights() can return for these options (tensors a load
-    // may convert are left out). A deployment sizes the device prefill's own weights against it.
+    // may convert are left out). A deployment sizes the device prefill's own weights against it. trellis_replaced:
+    // the tensors with no Q8_0 copy at all under STRIX_DS41_TRELLIS_PREFILL=1 (strix/ds41_prefill_trellis.hpp; the
+    // prefill binds their trellis sites and loads nothing for them); empty when the binding is off.
     [[nodiscard]] static std::map<std::string, std::uint64_t> file_form_weight_sizes(const std::filesystem::path& gguf,
-                                                                                    const BatchForwardOptions& options);
+                                                                                    const BatchForwardOptions& options,
+                                                                                    std::vector<bool>* hybrid_layers = nullptr,
+                                                                                    std::shared_ptr<const weight::hybrid_rot_lut::Overlay>* prefill_overlay = nullptr,
+                                                                                    std::set<std::string>* trellis_replaced = nullptr);
     [[nodiscard]] const TargetModel& model() const noexcept;
     // The decode identity: true when the routed experts run expert TP (ds41-expert-tp2-i1152-v1), false expert parallel.
     [[nodiscard]] bool expert_tp() const noexcept;
     // Device memory now: free and total bytes (hipMemGetInfo).
     [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> device_memory() const;
     // World 2: `out` to the peer and the peer's message into `in` (same size on both ranks, <= 64 KiB) through the
-    // communicator, on this forward's stream (the serving control channel between steps).
+    // communicator, on this forward's stream (the serving control channel between steps). World 1 (one rank is the
+    // whole group, the serve's --transport single): `in` receives `out` after the stream is drained.
     void exchange_host(std::span<const std::byte> out, std::span<std::byte> in);
     // GPU-direct: no receive left posted early for a guessed next exchange (Communicator::quiesce on this forward's
     // stream, waited). Both ranks at the same point between exchanges, e.g. a server going idle; nothing on the host path.
@@ -278,13 +327,16 @@ public:
     struct Footprint {
         std::uint64_t weights = 0, state_per_slot = 0, workspace = 0, pool = 0;
         std::uint64_t trellis = 0;  // trellis sites on top of the dense weights (they stay loaded), as trellis_bytes()
+        std::uint64_t hybrid = 0;   // hybrid rot-lut overlay (HybridDevice::device_bytes() + any non-HEADOUT head_rows)
     };
     [[nodiscard]] static Footprint footprint(const std::filesystem::path& gguf, const BatchForwardOptions& options);
 
     struct Impl;
 
 private:
-    std::uint32_t sample_resident_token(std::uint32_t row, std::uint64_t position, TokenSampler* sampler);
+    [[nodiscard]] ExecutionBufferAddress gather_target_row(std::uint32_t index, std::span<const float> prompt);
+    std::uint32_t sample_resident_token(std::uint32_t index, std::span<const float> prompt,
+                                        std::uint64_t position, TokenSampler* sampler);
     const std::vector<std::uint32_t>& run_step(std::span<const BatchRow> rows, std::uint32_t first_layer,
                                                std::span<const ds41::pipe::Boundary> boundaries, std::uint32_t front_cut,
                                                std::vector<ds41::pipe::Boundary>* front_out, std::uint32_t sampled_rows = 0,

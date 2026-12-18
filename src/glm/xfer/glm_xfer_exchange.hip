@@ -1,3 +1,6 @@
+#include "xport/selected_row_split_hip.hpp"
+#include "glm/prefill/glm_pf_idx_split.hpp"
+#include "strix/pair/selected_row_split.hpp"
 #include "xport/transport_backend.hpp"
 #include "strix/pinned_host.hpp"
 // The GLM exchange module behind the engine's Exchange seam (see glm_xfer_exchange.hpp).
@@ -21,6 +24,7 @@
 
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace strix::glm::xfer {
 
@@ -69,17 +73,24 @@ namespace {
 strix::xport::ChannelOptions<GlmSeqparTraits> seqpar_options(unsigned rank, unsigned rows, hipStream_t stream) {
     strix::xport::ChannelOptions<GlmSeqparTraits> o;
     o.rank = rank;
+    if (prefill_wire_bf16()) o.plan ^= 0x4246313600000000ULL;  // distinct BF16 wire ABI: an FP32 peer is refused
+    // FP32 capacity in both settings: final hidden gathers and materialize_last stay FP32.
     o.capacity = std::max(GlmSchedule::row_bytes((rows + 1U) / 2U), std::size_t{4} * kRowF32);
     o.stream = stream;
     o.from_env();
+    if (pf::index_split_requested()) o.plan ^= 0x49445853504C0002ULL;
     return o;
 }
 }
 
 SeqparExchange::SeqparExchange(dist::Transport& transport, unsigned rank, unsigned max_rows, hipStream_t stream,
-                             unsigned compute_streams)
+                             unsigned compute_streams, const std::string& qualification)
     : side_(max_rows, compute_streams), rank_(rank), max_rows_(max_rows), stream_(stream),
-      channel_(transport, seqpar_options(rank, max_rows, side_.stream)) {}
+      channel_(transport, seqpar_options(rank, max_rows, side_.stream)) {
+    if (side_.bf16)
+        std::printf("rank %u: glm prefill wire=bf16 identity=glm-pf-wire-bf16-v1 (layer AG/RS; final hidden fp32) "
+                    "qualification=%s workspace=%zu\n", rank_, qualification.c_str(), workspace_bytes(max_rows_));
+}
 
 SeqparExchange::~SeqparExchange() {
     // Retire device users BEFORE Channel frees its RX slots, including after
@@ -109,7 +120,15 @@ SeqparExchange::Side::Side(unsigned max_rows, unsigned compute_streams) : stream
         ok(strix::host_pin::allocate(reinterpret_cast<void**>(&normalized_host), GlmSchedule::row_bytes(max_rows),
                          hipHostMallocMapped | hipHostMallocCoherent), "seqpar normalized buffer");
         ok(hipHostGetDevicePointer(reinterpret_cast<void**>(&normalized_dev), normalized_host, 0), "seqpar normalized alias");
+        if (bf16) {
+            ok(strix::host_pin::allocate(reinterpret_cast<void**>(&wire_host), GlmSchedule::row_bytes(max_rows) / 2,
+                                        hipHostMallocMapped | hipHostMallocCoherent), "seqpar BF16 AG images");
+            ok(hipHostGetDevicePointer(reinterpret_cast<void**>(&wire_dev), wire_host, 0), "seqpar BF16 AG alias");
+            ok(hipMalloc(reinterpret_cast<void**>(&peer_dev), GlmSchedule::row_bytes(max_rows)), "seqpar widened RS peer");
+        }
     } catch (...) {
+        if (wire_host) (void)strix::host_pin::release(wire_host);
+        if (peer_dev) (void)hipFree(peer_dev);
         if (normalized_host) (void)strix::host_pin::release(normalized_host);
         if (column) (void)hipEventDestroy(column);
         for (auto e : consumed) if (e) (void)hipEventDestroy(e);
@@ -126,6 +145,8 @@ SeqparExchange::Side::~Side() {
     // normal execution joins and synchronizes the compute queues before exit.
     for (auto s : compute) if (s) (void)hipStreamSynchronize(s);
     if (stream) (void)hipStreamSynchronize(stream);
+    if (wire_host && retired) (void)strix::host_pin::release(wire_host);
+    if (peer_dev && retired) (void)hipFree(peer_dev);
     if (normalized_host && retired) (void)strix::host_pin::release(normalized_host);
     if (column) (void)hipEventDestroy(column);
     for (auto e : consumed) if (e) (void)hipEventDestroy(e);
@@ -141,6 +162,22 @@ void SeqparExchange::column_begin(unsigned lane) {
 void SeqparExchange::column_end(unsigned lane) {
     ok(hipEventRecord(side_.column, compute(lane)), "seqpar column complete");
     column_recorded_ = true;
+}
+void SeqparExchange::begin_wire() {
+    if (!side_.bf16) return;
+    // Normally idle here (the previous range ended with its exit sync); a range that threw may still have side work.
+    if (hipStreamQuery(side_.stream) != hipSuccess) ok(hipStreamSynchronize(side_.stream), "seqpar BF16 wire entry");
+    *side_.invalid.host() = 0U;
+}
+void SeqparExchange::wire_verdict() {
+    if (!side_.bf16) return;
+    // Every side-queue pack / round precedes a done event the engine stream joined, so after the caller's exit sync
+    // the query succeeds and no extra synchronization is paid.
+    if (hipStreamQuery(side_.stream) != hipSuccess) ok(hipStreamSynchronize(side_.stream), "seqpar BF16 verdict");
+    const auto invalid = std::exchange(*side_.invalid.host(), 0U);
+    if (invalid != 0U)
+        throw std::runtime_error("glm seqpar: BF16 wire carried a finite overflow (" + std::to_string(invalid) +
+                                 " lanes); this prefill is discarded");
 }
 void SeqparExchange::join() {
     for (unsigned lane = 0; lane < 2; ++lane) {
@@ -186,33 +223,91 @@ void SeqparExchange::release_reduce_scatter(unsigned lane, hipStream_t consumer)
 
 std::size_t SeqparExchange::workspace_bytes(unsigned max_rows) {
     const auto o = seqpar_options(0, max_rows, nullptr);
-    return seqpar_workspace_bytes(max_rows, o.depth, o.capacity);
+    return seqpar_workspace_bytes(max_rows, o.depth, o.capacity, prefill_wire_bf16());
 }
 
 void SeqparExchange::start_reduce_scatter(float* partial, SeqparRows tile, unsigned lane, hipStream_t producer) {
     if (tile.first > max_rows_ || tile.count > max_rows_ - tile.first) throw std::invalid_argument("glm seqpar: capacity");
     const auto peer_rows = seqpar_owner(tile, 1U - rank_);
     produce(lane, producer);
-    channel_.send_copy(partial + peer_rows.elements(), peer_rows.bytes(),
-                       Tag{Kind::shard_partial, static_cast<std::uint32_t>(site_ % 90U), site_ / 90U});
-    // Only the low-priority transfer queue waits. The owner mHC will add the
-    // rank partials on load; no polling or standalone reduction kernel here.
-    peer_[lane] = static_cast<const float*>(channel_.recv());
+    const Tag tag{Kind::shard_partial, static_cast<std::uint32_t>(site_ % 90U), site_ / 90U};
+    if (side_.bf16) {
+        using namespace strix::xport;
+        const auto own = seqpar_owner(tile, rank_);
+        // Peer rows: packed from the partial straight into the TX slot (the pack's last block publishes).
+        hip::send_packed(channel_, ExchangeFormat::bf16, partial + peer_rows.elements(),
+                         std::size_t{peer_rows.count} * kHidden, tag, side_.invalid.device());
+        // Own rows never travel. Each row is summed only by its owner; rounding the local term in place makes that
+        // sum independent of which rank owns the row (and of the tile layout): always rne(rank 0) + rne(rank 1).
+        // Peer rows of `partial` are never read again locally, so only the owner half is touched.
+        ok(hip::enqueue_round<ExchangeFormat::bf16>(side_.stream, partial + own.elements(), std::size_t{own.count} * kHidden,
+                                                    side_.invalid.device()), "seqpar RS local round");
+        auto* out = side_.peer_dev + own.elements();
+        ok(hip::enqueue_widen<ExchangeFormat::bf16>(side_.stream, channel_.recv(), out, std::size_t{own.count} * kHidden),
+           "seqpar RS peer widen");
+        peer_[lane] = out;
+    } else {
+        channel_.send_copy(partial + peer_rows.elements(), peer_rows.bytes(), tag);
+        // Only the low-priority transfer queue waits. The owner mHC will add the
+        // rank partials on load; no polling or standalone reduction kernel here.
+        peer_[lane] = static_cast<const float*>(channel_.recv());
+    }
     reduction_[lane] = slot_live_[slot_[lane]] = true;
     produced(lane);
     ++site_;
 }
 
-void SeqparExchange::start_gather(float* normalized, SeqparRows tile, unsigned lane, hipStream_t producer) {
+void SeqparExchange::start_gather(float* normalized, SeqparRows tile, unsigned lane, hipStream_t producer,
+                                  pair::NormImage image) {
     if (tile.first > max_rows_ || tile.count > max_rows_ - tile.first) throw std::invalid_argument("glm seqpar: capacity");
     if (normalized != side_.normalized_dev) throw std::invalid_argument("glm seqpar: AG needs coherent consumer buffer");
+    if (image == pair::NormImage::bf16 && !side_.bf16) throw std::logic_error("glm seqpar: BF16 gather without the BF16 wire");
     const auto own = seqpar_owner(tile, rank_), peer_rows = seqpar_owner(tile, 1U - rank_);
+    const Tag tag{Kind::gather, static_cast<std::uint32_t>(site_ % 90U), site_ / 90U};
     produce(lane, producer);
-    channel_.exchange_host(side_.normalized_host + own.elements(), side_.normalized_host + peer_rows.elements(), own.bytes(),
-                           Tag{Kind::gather, static_cast<std::uint32_t>(site_ % 90U), site_ / 90U},
-                           SeqparChannel::HostOrdering::stream);
+    if (image == pair::NormImage::bf16) {
+        using namespace strix::xport;
+        ok(hip::enqueue_pack(ExchangeFormat::bf16, side_.stream,
+                             {side_.wire_dev + own.elements(), normalized + own.elements(), std::size_t{own.count} * kHidden,
+                              side_.invalid.device(), {}}), "seqpar AG pack");
+        channel_.exchange_host(side_.wire_host + own.elements(), side_.wire_host + peer_rows.elements(),
+                               own.bytes(kHidden * sizeof(std::uint16_t)), tag, SeqparChannel::HostOrdering::stream);
+        // Owner and peer rows both widen from their BF16 images: both ranks project the same full-row image.
+        ok(hip::enqueue_widen<ExchangeFormat::bf16>(side_.stream, side_.wire_dev + tile.elements(), normalized + tile.elements(),
+                                                    std::size_t{tile.count} * kHidden), "seqpar AG widen");
+    } else {
+        channel_.exchange_host(side_.normalized_host + own.elements(), side_.normalized_host + peer_rows.elements(), own.bytes(),
+                               tag, SeqparChannel::HostOrdering::stream);
+    }
     produced(lane);
     ++site_;
+}
+
+void SeqparExchange::gather_index_rows(unsigned lane, std::uint32_t* tokens, std::uint32_t* counts,
+                                      unsigned rows, unsigned width, unsigned origin, unsigned capacity, hipStream_t producer) {
+    if (rows > max_rows_) throw std::invalid_argument("glm index split: capacity");
+    const auto columns = static_cast<unsigned>(strix::pair::selected_row_wire_width(width, std::uint64_t{origin} + rows));
+    const auto plan = strix::pair::selected_row_split(rows, rank_, columns);
+    const auto exchange = [&]<class Wire>() {
+        const auto bytes = plan.wire_elements() * sizeof(Wire);
+        if (bytes > channel_.options().capacity) throw std::invalid_argument("glm index split: wire capacity");
+        produce(lane, producer);
+        auto* tx = static_cast<Wire*>(channel_.tx());
+        strix::pair::selected_rows_pack_kernel<Wire><<<static_cast<unsigned>((plan.wire_elements() + 255U) / 256U), 256, 0, side_.stream>>>(
+            tx, tokens, counts, plan.first, plan.count, plan.wire_rows, columns, width);
+        ok(hipGetLastError(), "index split pack");
+        channel_.send(bytes, Tag{Kind::gather, 0xFFFFFFFEU, site_++}, Publish::kernel);
+        const auto* peer = static_cast<const Wire*>(channel_.recv());
+        if (plan.peer_count != 0) {
+            strix::pair::selected_rows_unpack_kernel<Wire><<<static_cast<unsigned>((std::size_t{plan.peer_count} * columns + 255U) / 256U), 256, 0, side_.stream>>>(
+                peer, tokens, counts, plan.peer_first, plan.peer_count, plan.wire_rows, columns, width, origin, capacity);
+            ok(hipGetLastError(), "index split unpack");
+        }
+        produced(lane);
+        // Caller queues independent local attention before finish() inserts the RX dependency.
+    };
+    if (strix::pair::selected_row_wire_u16(capacity)) exchange.template operator()<std::uint16_t>();
+    else exchange.template operator()<std::uint32_t>();
 }
 
 void SeqparExchange::materialize_last(float* residual, unsigned rows) {

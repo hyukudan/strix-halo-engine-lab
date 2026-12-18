@@ -72,6 +72,12 @@ struct Staging {
     using B = Block<F>;
     static constexpr unsigned kGroupK = B::group;
     static constexpr unsigned kScaleWord = 16U;  // dwords 0..15 hold the stage's 32 FP16 values, 16..19 are pad
+    // scale is the block's scale as loaded (e4m3_b128: the FP32 bits; mxfp4_b32: the E8M0 byte). load() reads no
+    // loaded word: the multiplier is formed in publish(), so the wait for the scale load (which, the memory counter
+    // being in issue order, also covers the A rows issued before it) stands after the stage's WMMAs. Same bits.
+    // A dead column keeps the zero multiplier word it always had: scale 0 is +0 * 256 for e4m3_b128, and mxfp4_b32
+    // marks it with kDeadScale (no byte load gives it) because the E8M0 value of byte 0 is not zero.
+    static constexpr std::uint32_t kDeadScale = 0x100U;
     struct Raw {
         std::uint32_t c[F == wd::Format::e4m3_b128 ? 4U : 2U];
         std::uint32_t scale, half;
@@ -80,18 +86,18 @@ struct Staging {
     __device__ __forceinline__ static Raw load(const std::uint8_t* row, unsigned k0, unsigned half) {
         Raw raw{};
         raw.half = half;
+        if constexpr (F != wd::Format::e4m3_b128) raw.scale = kDeadScale;
         if (!row) return raw;  // dead column: zero operands, never stored
         const unsigned k = k0 + 16U * half;
         const std::uint8_t* block = row + std::size_t{k / B::elements} * B::bytes;
         if constexpr (F == wd::Format::e4m3_b128) {
             using W = lowbit_f16::WordsG;  // the 132-byte stride keeps scale and payload 4-byte aligned
-            const float s = __builtin_bit_cast(float, *(W*)block);
-            raw.scale = __builtin_bit_cast(std::uint32_t, s * 256.0F);
+            raw.scale = *(W*)block;
             const std::uint8_t* q = block + B::payload + k % B::elements;
 #pragma unroll
             for (unsigned i = 0; i < 4U; ++i) raw.c[i] = *(W*)(q + 4U * i);
         } else {
-            raw.scale = __builtin_bit_cast(std::uint32_t, weight::scalar_float::e8m0(block[0]));
+            raw.scale = block[0];
             const std::uint8_t* q = block + B::payload + (k % B::elements) / 2U;  // byte aligned only
             __builtin_memcpy(&raw.c[0], q, 4U);
             __builtin_memcpy(&raw.c[1], q + 4U, 4U);
@@ -112,7 +118,13 @@ struct Staging {
         }
         *reinterpret_cast<U4*>(dst) = U4{words[0], words[1], words[2], words[3]};
         *reinterpret_cast<U4*>(dst + 4U) = U4{words[4], words[5], words[6], words[7]};
-        if (raw.half == 0U) dst[kScaleWord] = raw.scale;
+        if (raw.half == 0U) {
+            if constexpr (F == wd::Format::e4m3_b128)
+                dst[kScaleWord] = __builtin_bit_cast(std::uint32_t, __builtin_bit_cast(float, raw.scale) * 256.0F);
+            else
+                dst[kScaleWord] = raw.scale == kDeadScale
+                    ? 0U : __builtin_bit_cast(std::uint32_t, weight::scalar_float::e8m0(static_cast<std::uint8_t>(raw.scale)));
+        }
     }
 
     __device__ __forceinline__ static float scale(const std::uint32_t* row) { return __builtin_bit_cast(float, row[kScaleWord]); }

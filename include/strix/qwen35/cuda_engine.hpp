@@ -154,8 +154,7 @@ struct EngineOptions {
     std::uint32_t prefill_operand_cache_cap_mib = 0;
     // NVFP4 GEMV split-K policy (strix/split_k_policy.hpp; resolved by the profile resolver strix/profiles/qwen_dense_cuda.hpp, lever split_k): exact = target
     // 1000 (today's bits); fast = FAST nvfp4-splitk-fast-v1 (per-shape targets for the device, identity suffix "-skf1").
-    // Process-wide: the policy is core state (nvfp4_set_split_profile), so every live CudaEngine of a process shares one
-    // split policy and the last init() wins. The "-skf1" suffix names the request; on a device without FAST rows the bits
+    // Per-engine plan bound to the weights at init. The "-skf1" suffix names the request; on a device without FAST rows the bits
     // are EXACT (print_split_policy reports the effective policy and the device key).
     split_k::Profile nvfp4_split = split_k::Profile::exact;
 };
@@ -184,6 +183,14 @@ struct EngineOptions {
     if (o.turbo_weights == TurboWeights::native) return "qwen35-turbo-native-" + a + "-v1" + pf + sk;
     // converted packs hold the onfly bytes: same arithmetic identity as onfly (prefix caches may be shared)
     return "qwen35-turbo-nvfp4-onfly-rtn16-v2-retained-" + a + (o.turbo_lm_head ? "" : "-lmhead-bf16") + pf + sk;
+}
+// Diagnostic route key. The numerical cache identity remains independent of draft and graph scheduling.
+[[nodiscard]] inline std::string effective_route_key(const EngineOptions& o, std::string_view draft) {
+    const char* decode = o.decode_int4 ? "int4" : o.decode_nvfp4 ? (o.nvfp4_rne ? "nvfp4-rne" : "nvfp4")
+                       : o.decode_attn8 ? "fp8" : "bf16";
+    return engine_identity(o) + "/prefill_kv=" +
+           (o.prefill_attn8 && o.prefill_arith != PrefillArith::exact ? "fp8" : "bf16") +
+           "/decode_kv=" + decode + "/draft=" + std::string(draft) + "/graphs=" + (o.use_graphs ? "on" : "off");
 }
 // Writes the onfly NVFP4 weights of the BF16 gguf `src` as a converted pack at `out` (use with TurboWeights::converted). Returns bytes.
 std::uint64_t save_converted_pack(const std::string& src, const std::string& out, const EngineOptions& opt);
@@ -236,6 +243,17 @@ public:
 
     // rows 1..32 (cuda_core::kMaxShortRows). tokens: host array. Async on stream(); read outputs after synchronizing.
     RowsOut forward_rows(const std::uint32_t* tokens, std::uint32_t rows, LogitRows want = LogitRows::all);
+    // One-step-ahead greedy feed: forward_rows of ONE row whose token id is the argmax the previous main-session window
+    // left in its top[src_row] (src_row < that window's top rows: rows for LogitRows::all, 1 for last), read on the device
+    // by the same FedRows input scatter as forward_rows_fed. The window's device inputs (ids, position, padding) and graph
+    // key are byte-identical to forward_rows(&id, 1, want), so its outputs are bitwise those of the host-fed window. The
+    // host enqueues step i + 1 (after commit(1) of step i) before it waits for token i (read_top_async / read_top_wait).
+    RowsOut forward_top_fed(std::uint32_t src_row = 0, LogitRows want = LogitRows::last);
+    // Async top read-back: read_top_async queues the copy of o.top[0..rows) to pinned staging `stage` (< kTopStages) and
+    // returns; read_top_wait(stage, rows, host) waits for THAT copy only (not for work queued after it) and fills host.
+    static constexpr std::uint32_t kTopStages = 2;
+    void read_top_async(const RowsOut& o, std::uint32_t rows, std::uint32_t stage);
+    void read_top_wait(std::uint32_t stage, std::uint32_t rows, std::uint32_t* host);
     // Opt-in fixed-key CUDA Program for one linear MMA3/BF16-KV decode row.
     void prepare_step_program();
     RowsOut forward_step_program(std::uint32_t token);
@@ -340,7 +358,7 @@ public:
 
     // Host copies (synchronize the stream).
     void read_logits(const RowsOut& o, std::uint32_t row, float* host_vocab) const;
-    void read_top(const RowsOut& o, std::uint32_t rows, std::uint32_t* host) const;
+    void read_top(const RowsOut& o, std::uint32_t rows, std::uint32_t* host, std::uint32_t row0 = 0) const;
     void read_hidden(const float* dev, std::uint32_t rows, float* host) const;
     void sync() const;
 
@@ -357,9 +375,10 @@ public:
     void copy_slot(std::uint32_t dst, std::uint32_t src);  // dst becomes a copy of src (KV prefix, GDN state, length)
     // tokens: host [sum rows] in group order; group g row i runs at position slot_committed(slot)+i. want: none/all (last == all for
     // 1-row groups; for wider groups it also returns all rows). auto_commit: every row is accepted (state committed inside the graph);
-    // false keeps the window until commit_slots. Logits / top / hidden are indexed by batch row.
+    // false keeps the window until commit_slots. score_row0: first batch row needing logits/argmax (0..rows; prompt rows before it keep
+    // hidden_post / hidden_pre without running lm_head or argmax). Logits / top / hidden are indexed by batch row.
     RowsOut forward_slots(const SlotRows* groups, std::uint32_t n, const std::uint32_t* tokens, LogitRows want = LogitRows::all,
-                          bool auto_commit = true, std::uint32_t eager_groups = 0);
+                          bool auto_commit = true, std::uint32_t eager_groups = 0, std::uint32_t score_row0 = 0);
     // On a staged pass, eager_groups commits that many leading groups in full during forward_slots.
     // commit_slots then takes one count for each of the remaining groups.
     // After forward_slots(..., auto_commit=false): accept[g] rows of group g (0..rows) are committed, the rest discarded.

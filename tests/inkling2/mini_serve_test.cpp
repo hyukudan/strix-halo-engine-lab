@@ -38,6 +38,20 @@ namespace {
 namespace sv = strix::serve;
 namespace mini = strix::inkling2;
 
+// Letter tokens a.. plus the reply-grammar markers the served chat parser resolves from the tokenizer (appended, so the
+// letters keep their ids); the stop token is the model's, outside this small vocabulary.
+std::shared_ptr<const sv::BpeTokenizer> letter_tokenizer(std::size_t letters) {
+    std::vector<std::string> tokens;
+    for (std::size_t i = 0; i < letters; ++i) tokens.push_back(std::string(1, static_cast<char>('a' + i)));
+    std::vector<std::int32_t> types(tokens.size(), 1);
+    for (const char* marker : {"<|message_model|>", "<|content_thinking|>", "<|content_text|>",
+                               "<|content_invoke_tool_json|>", "<|end_message|>", "<|content_model_end_sampling|>"}) {
+        tokens.emplace_back(marker);
+        types.push_back(3);
+    }
+    return sv::BpeTokenizer::from_parts(std::move(tokens), std::move(types), {}, "o200k");
+}
+
 // A TURBO resolution on HIP (CLI parse or served run) binds turbo-wide as its tier default (Preset::tier_default) and
 // exports its members to the process once, as a real process does. This test resolves many tiers and backends in one
 // process, so each such call restores the members' previous values when it returns.
@@ -46,6 +60,8 @@ public:
     PresetEnvRestore() {
         for (const auto& member : mini::mini_serve_preset::kTurboWideMembers) keep(member.env);
         for (const auto& member : mini::mini_serve_preset::kTurboWidePlainMembers) keep(member.env);
+        for (const auto& member : mini::mini_serve_preset::kFastWideMembers) keep(member.env);
+        for (const auto& member : mini::kMiniServeTurboPipelineMembers) keep(member.env);
     }
     PresetEnvRestore(const PresetEnvRestore&) = delete;
     PresetEnvRestore& operator=(const PresetEnvRestore&) = delete;
@@ -447,7 +463,7 @@ void http_media() {
         };
         sv::ServiceFactories factories;
         mini::install_mini_service(factories, {create, create}, [](const std::string&) {
-            return sv::BpeTokenizer::from_parts({"a", "b", "c", "d"}, {1, 1, 1, 1}, {}, "o200k");
+            return letter_tokenizer(4);
         }, [](const sv::Json& messages, const sv::Json&, const sv::Json&) {
             std::string out = "a";
             const auto& content = *messages.as_array().back().find("content");
@@ -584,8 +600,7 @@ void conversations(const char* root) {
             return mini::MiniServeCohort{std::make_unique<Backend>(
                 std::make_unique<ConversationFixture>(restores), options.context, 2U, options.slots), {}, {}};
         }}, [](const std::string&) {
-            return sv::BpeTokenizer::from_parts({"a", "b", "c", "d", "e", "f", "g", "h"},
-                                               {1, 1, 1, 1, 1, 1, 1, 1}, {}, "o200k");
+            return letter_tokenizer(8);
         }, [](const sv::Json& messages, const sv::Json&, const sv::Json&) {
             return messages.as_array().back().find("content")->as_string();
         });
@@ -733,9 +748,42 @@ void socket_startup(const sv::ServiceFactory& factory, const char* backend, bool
         }
         const auto replica = sv::replica_state_from_status(body);
         require(replica && replica->healthy && replica->capacity.slots_total == 2, "ready replica advertised wrong capacity");
+        for (const auto* target : {"/api/version", "/api/tags"}) {
+            request.method = "GET";
+            request.target = target;
+            request.headers.clear();
+            request.body = {};
+            const auto res = sv::http_fetch(request, body);
+            if (!res.ok) throw std::runtime_error(request.target + ": " + res.error);
+            require(res.head.status == 200, "Inkling Ollama discovery route did not return 200");
+        }
         request.method = "POST";
-        request.target = "/v1/chat/completions";
         request.headers = {{"Content-Type", "application/json"}};
+        request.target = "/v1/responses";
+        request.body = R"({"model":"inkling2-mini","input":"ab","max_output_tokens":4})";
+        {
+            const auto res = sv::http_fetch(request, body);
+            if (!res.ok) throw std::runtime_error(request.target + ": " + res.error);
+            require(res.head.status == 200 && body.find("\"output\"") != std::string::npos,
+                    "Inkling /v1/responses did not return 200 with output");
+        }
+        request.target = "/api/chat";
+        request.body = R"({"model":"inkling2-mini","messages":[{"role":"user","content":"ab"}],"stream":false,"options":{"num_predict":4}})";
+        {
+            const auto res = sv::http_fetch(request, body);
+            if (!res.ok) throw std::runtime_error(request.target + ": " + res.error);
+            require(res.head.status == 200 && body.find("\"message\"") != std::string::npos,
+                    "Inkling /api/chat did not return 200 with message");
+        }
+        request.target = "/api/generate";
+        request.body = R"({"model":"inkling2-mini","prompt":"ab","stream":false,"options":{"num_predict":4}})";
+        {
+            const auto res = sv::http_fetch(request, body);
+            if (!res.ok) throw std::runtime_error(request.target + ": " + res.error);
+            require(res.head.status == 200 && body.find("\"response\"") != std::string::npos,
+                    "Inkling /api/generate did not return 200 with response");
+        }
+        request.target = "/v1/chat/completions";
         request.body = sample_request;
         const auto sample = sv::http_fetch(request, body);
         if (!sample.ok) throw std::runtime_error(request.target + ": " + sample.error);
@@ -1144,7 +1192,7 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
     sv::ServiceFactories factories;
     mini::install_mini_service(factories, {create, create},
         [](const std::string&) {
-            return sv::BpeTokenizer::from_parts({"a", "b", "c", "d"}, {1, 1, 1, 1}, {}, "o200k");
+            return letter_tokenizer(4);
         }, {});
     const auto* factory = factories.find("inkling2");
     require(factory != nullptr, "Inkling service factory was not registered");
@@ -1175,7 +1223,7 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
             (std::string_view(backend) == "hip" ? native.hip : native.cuda) = create;
             mini::install_mini_service(native_factories, std::move(native),
                 [](const std::string&) {
-                    return sv::BpeTokenizer::from_parts({"a", "b", "c", "d"}, {1, 1, 1, 1}, {}, "o200k");
+                    return letter_tokenizer(4);
                 }, {});
             for (const auto* tier : {"fast", "turbo"}) {
                 const PresetEnvRestore restore_tier;  // a TURBO case's tier-default exports end with it
@@ -1285,9 +1333,10 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
                             mini::mini_experts_nvfp4(server_startup) == (value ? narrow : hip && !exact),
                         "the bound architecture decides the same coda default for CLI and server");
                 const auto expected_draft = exact ? strix::lowprec::TensorWeight::bf16 : strix::lowprec::TensorWeight::int8_row;
-                // HIP TURBO binds turbo-wide by default (Preset::tier_default): its W6 drafter member decides the
-                // image there; CLI and server still select the same one.
-                const bool tier_preset = hip && std::string_view(tier) == "turbo";
+                // HIP FAST (fast-wide) and HIP TURBO (turbo-wide) bind by default (Preset::tier_default): their W6
+                // drafter member decides the image there; CLI and server still select the same one.
+                const bool tier_preset = hip && !exact;
+                const bool turbo_preset = hip && std::string_view(tier) == "turbo";
                 const auto cli_draft = mini::mini_tensor_weights(cli_startup, hip).drafter;
                 const auto server_draft = mini::mini_tensor_weights(server_startup, hip).drafter;
                 require(cli_draft == server_draft && (tier_preset ? cli_draft != strix::lowprec::TensorWeight::bf16
@@ -1309,7 +1358,7 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
                 require(loaded->checkpoint == "MODEL.safetensors" &&
                         loaded->tier == cli.tier.profile &&
                         // unset on HIP TURBO: the turbo-wide tier default binds the narrow experts (CLI == server)
-                        (loaded->experts_nvfp4 == narrow || (tier_preset && !value)) &&
+                        (loaded->experts_nvfp4 == narrow || (turbo_preset && !value)) &&
                         loaded->experts_nvfp4 == mini::mini_experts_nvfp4(cli.tier) &&
                         loaded->moe_w4a4 == cli.moe_w4a4 &&
                         loaded->combine_image == mini::mini_combine_image(cli.tier) &&
@@ -1323,6 +1372,7 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
     set_expert_env(nullptr);
     set_w4a4_env(nullptr);
     for (const auto* backend : {"hip", "cuda"}) {
+        const PresetEnvRestore restore_default;
         auto implicit = selection;
         implicit.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", backend};
         const auto cli = parse_cli(nullptr, backend);
@@ -1604,9 +1654,19 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
             require(refused, "native KV does not make request-dependent arithmetic safe for conversation checkpoints");
             selection.arguments.back() = "0";
             factory->validate(selection);
+            for (const auto* invalid : {"00", "-1", "18446744073709551616"}) {
+                selection.arguments.back() = invalid;
+                bool rejected = false;
+                try { factory->validate(selection); }
+                catch (const std::invalid_argument& error) {
+                    rejected = std::string_view(error.what()) == "invalid --conversation-cache-bytes";
+                }
+                require(rejected, "only literal zero or a positive byte count is valid");
+            }
         }
     }
     for (const auto* directory : {"", "DRAFTER_DIR"}) {
+        const PresetEnvRestore restore_tier;  // HIP FAST binds fast-wide as its tier default: its exports end here
         selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", "fast"};
         if (*directory) selection.arguments.insert(selection.arguments.end(), {"--dflash", directory});
         loaded.reset();
@@ -1950,6 +2010,13 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
             {{lo - 1U, 1U}, "sm_120", false}, {{hi + 1U, 1U}, "sm_120", false}, {{lo, 8U}, "sm_120", false},
             {{lo, 1U}, "gfx1151", false},     {{lo, 1U}, "", false},
         };
+        // The band is sealed on the CUDA execution without any HIP tier-default preset member: start from a clean
+        // preset environment (earlier HIP FAST / TURBO resolutions in this process export fast-wide / turbo-wide).
+        const PresetEnvRestore restore_band;
+        for (const auto& member : mini::mini_serve_preset::kTurboWideMembers) set_env(std::string(member.env).c_str(), nullptr);
+        for (const auto& member : mini::mini_serve_preset::kTurboWidePlainMembers) set_env(std::string(member.env).c_str(), nullptr);
+        for (const auto& member : mini::mini_serve_preset::kFastWideMembers) set_env(std::string(member.env).c_str(), nullptr);
+        for (const auto& member : mini::kMiniServeTurboPipelineMembers) set_env(std::string(member.env).c_str(), nullptr);
         for (const auto* tier : {"exact", "fast", "turbo"}) {
             const PresetEnvRestore restore_tier;  // a TURBO case's tier-default exports end with it
             selection.arguments.back() = tier;
@@ -2093,6 +2160,7 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
             W4a4 w4a4 = W4a4::bf16, std::string_view tier_name = "fast", bool image = false, bool round_fold = false,
             bool cli_route = false, ServedShape shape = {}, bool controller_one_plane = false,
             bool projected_bias = true, bool screened_head = true) {
+    const PresetEnvRestore restore_wiring;
     sv::ServiceFactories factories;
     bool created = false;
     // The fixture's projected-bias submissions: set only once the served requests have run, so a report taken before
@@ -2276,8 +2344,7 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
     else backends.cuda = create;
     mini::install_mini_service(factories, std::move(backends),
         [](const std::string&) {
-            return sv::BpeTokenizer::from_parts({"a", "b", "c", "d", "e", "f", "g", "h"},
-                                                 {1, 1, 1, 1, 1, 1, 1, 1}, {}, "o200k");
+            return letter_tokenizer(8);
         },
         [](const sv::Json& messages, const sv::Json&, const sv::Json& effort) {
             require(effort.as_string() == "none", "wrong chat effort");
@@ -2580,7 +2647,7 @@ void hip_refuses(const char* root, W4a4 selected) {
     };
     mini::install_mini_service(factories, std::move(backends),
         [](const std::string&) {
-            return sv::BpeTokenizer::from_parts({"a", "b"}, {1, 1}, {}, "o200k");
+            return letter_tokenizer(2);
         },
         [](const sv::Json&, const sv::Json&, const sv::Json&) { return std::string("a"); });
     const char* args[]{"strix-serve", "--model", "inkling2-mini", "--registry-root", root,
@@ -2629,7 +2696,7 @@ void served_zero_flag_grouped_moe(const char* root) {
             throw std::runtime_error("zero-flag served options captured");
         };
         mini::install_mini_service(factories, std::move(backends),
-            [](const std::string&) { return sv::BpeTokenizer::from_parts({"a", "b"}, {1, 1}, {}, "o200k"); },
+            [](const std::string&) { return letter_tokenizer(2); },
             [](const sv::Json&, const sv::Json&, const sv::Json&) { return std::string("a"); });
         std::vector<std::string> strings{"strix-serve", "--model", "inkling2-mini", "--registry-root", root,
                                          "--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", tier};
@@ -2947,6 +3014,79 @@ void preset_members_admitted(bool plain) {
     }
 }
 
+// strix-serve --backend reaches the adapter wherever it is written. Matrix: backends built (HIP, CUDA, both) x
+// the shell's --backend before `--` x the family's --backend after `--`. The selected backend is the one named; a
+// contradiction and a backend this build lacks are refused during validation (inspection: no device, no weights).
+void backend_selection(const std::string& root) {
+    const auto unreachable = [](const mini::MiniServeOptions&) -> mini::MiniServeCohort {
+        throw std::logic_error("backend inspection constructed a cohort");
+    };
+    struct Built { const char* name; bool hip, cuda; };
+    for (const Built built : {Built{"hip", true, false}, Built{"cuda", false, true}, Built{"both", true, true}}) {
+        sv::ServiceFactories factories;
+        mini::MiniServeBackends backends;
+        if (built.hip) backends.hip = unreachable;
+        if (built.cuda) backends.cuda = unreachable;
+        mini::install_mini_service(factories, std::move(backends));
+        for (const std::string shell : {"", "hip", "cuda"}) {
+            for (const std::string family : {"", "hip", "cuda"}) {
+                std::vector<std::string> args{"strix-serve", "--registry-root", root, "--model", "inkling2-mini"};
+                if (!shell.empty()) args.insert(args.end(), {"--backend", shell});
+                args.insert(args.end(), {"--family-inspect", "--", "--checkpoint", "MODEL.safetensors", "--speculation", "off"});
+                if (!family.empty()) args.insert(args.end(), {"--backend", family});
+                std::vector<char*> argv;
+                for (auto& arg : args) argv.push_back(arg.data());
+                std::ostringstream out, error;
+                const int rc = isolated_run(static_cast<int>(argv.size()), argv.data(), factories, out, error);
+                const std::string what = std::string("built=") + built.name + " shell=" + (shell.empty() ? "-" : shell) +
+                                         " family=" + (family.empty() ? "-" : family) + ": ";
+                const auto fail = [&](const std::string& why) {
+                    std::cerr << what << why << " (rc " << rc << ", error: " << error.str() << ")\n";
+                    require(false, "strix-serve --backend selection matrix");
+                };
+                if (!shell.empty() && !family.empty() && shell != family) {
+                    if (rc != 2 || error.str().find("contradicts") == std::string::npos) fail("a contradiction is refused");
+                    continue;
+                }
+                const std::string requested = !shell.empty() ? shell : family;
+                const std::string selected = !requested.empty() ? requested : built.hip ? "hip" : "cuda";
+                if (!(selected == "hip" ? built.hip : built.cuda)) {
+                    // Never the other backend: the shell has no CUDA launcher here, the adapter has no such cohort.
+                    if (rc != 2 || (error.str().find("Inkling backend " + selected + " is not built") == std::string::npos &&
+                                    error.str().find("no CUDA launcher in this build") == std::string::npos))
+                        fail("a backend this build lacks is refused");
+                    continue;
+                }
+                if (rc != 0) fail("the selected backend is admitted");
+                else if (out.str().find("backend " + selected + " context ") == std::string::npos)
+                    fail("the adapter resolves backend " + selected);
+            }
+        }
+    }
+    // The adapter's own duplicate is held to the same rule as the shell's.
+    const auto refuses = [](const auto& action, std::string_view diagnostic) {
+        try { action(); }
+        catch (const std::invalid_argument& error) {
+            return std::string_view(error.what()).find(diagnostic) != std::string_view::npos;
+        }
+        return false;
+    };
+    sv::ServiceFactories factories;
+    mini::MiniServeBackends backends;
+    backends.hip = unreachable;
+    backends.cuda = unreachable;
+    mini::install_mini_service(factories, std::move(backends));
+    sv::ServiceSelection selection;
+    selection.model.name = "inkling2-mini";
+    selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--backend", "cuda"};
+    require(refuses([&] { factories.find("inkling2")->validate(selection); }, "contradicts --backend cuda"),
+            "two family --backend values that differ are refused");
+    selection.arguments = {"--checkpoint", "MODEL.safetensors"};
+    selection.backend = "vulkan";
+    require(refuses([&] { factories.find("inkling2")->validate(selection); }, "Inkling --backend requires hip or cuda"),
+            "an unknown typed backend is refused");
+}
+
 void small_specification_does_not_bind_mini(const std::string& root) {
     sv::ServiceFactories factories;
     mini::install_mini_service(factories, {});
@@ -2993,6 +3133,7 @@ int main(int argc, char** argv) try {
     }
     require(argc == 2, "expected repository root");
     small_specification_does_not_bind_mini(argv[1]);
+    backend_selection(argv[1]);
     set_image_env(nullptr);
     // The wiring matrix pins the round fold off (its own switch); its default (on) is checked below.
     set_round_fold_env("0");

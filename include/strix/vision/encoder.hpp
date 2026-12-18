@@ -58,7 +58,9 @@ struct Tensor {
     Type type = Type::f32;
     std::size_t rows = 0, cols = 0;
 
-    explicit operator bool() const { return data != nullptr; }
+    // Stable key owned by a resident adapter. After upload only the panel cache may resolve this view.
+    const void* panel_id = nullptr;
+    explicit operator bool() const { return data != nullptr || panel_id != nullptr; }
     std::size_t size() const { return rows * cols; }
     float at(std::size_t i) const;  // element i of the flattened matrix as FP32
 };
@@ -229,12 +231,9 @@ void splice_rows_host(float* dst, std::size_t dst_stride, const ProjectedRows& s
 // 2 = hi + lo (opt-in: closer to FP32, 3x the attention WMMA, other bits). STRIX_VISION_ATTN_TERMS=1|2, strict; the one
 // resolver of the default (every EncoderOptions starts from it: server, CLI, gate, memory plan).
 unsigned attention_terms_from_env();
-// Forms of the HIP runner next to the incumbent ones. Every default is off (the incumbent form) and comes from one
-// governed switch read once per process; a caller may also set a field per Encoder (tests, gates). The first three
-// and column_fast keep every bit of the incumbent form by construction (same operands, same chains, same order); two are
-// other arithmetic and carry their own suffix in Encoder::effective_arithmetic(). None of them has a device receipt
-// yet: each stays opt-in until the device self-test (tests/vision_encoder_hip_tests.cpp, which compares every form
-// with the incumbent) has run on a node.
+// EncoderForms{} selects the incumbent for comparisons. EncoderOptions uses from_env(),
+// enabling hilo, mlp_pair, norm_wave, column_fast and pack_tiled unless individually
+// disabled with 0. Arithmetic-changing key_range and packed_project remain opt-in.
 struct EncoderForms {
     // STRIX_VISION_HILO: split activations in ONE GEMM pass (f16_dense_tall ColsHiLo: a hi and a lo chain per column
     // tile, merged h + l in the store) instead of two passes and a separate remainder kernel. Same bits.
@@ -257,6 +256,11 @@ struct EncoderForms {
     // device chain of the raster one (cells, linear1, activation kernel, linear2, one download) and reads resident
     // hidden rows. The activation is then the device's FP64 evaluation, not the host's: identity suffix "-packed-v1".
     bool packed_project = false;
+    // STRIX_VISION_PACK_TILED: transpose V in LDS and write eight consecutive slots at a time. Both key orders.
+    bool pack_tiled = false;
+    // STRIX_VISION_STAGE_F16: produce the tall core's FP16 input tiles at the norm, compaction and GELU-tanh
+    // stores. Only non-split GELU-tanh towers with the fused linear epilogue. Hidden rows stay FP32.
+    bool stage_f16 = false;
     static EncoderForms from_env();
 };
 struct EncoderOptions {
@@ -280,6 +284,7 @@ struct EncoderPlan {
     unsigned head_pad = 0;        // head dim as the attention core sees it (64 or 80)
     unsigned mlp_chunk_rows = 0;  // rows per MLP chunk
     std::size_t weight_bytes = 0, fixed_bytes = 0, mlp_bytes = 0;
+    std::size_t pinned_host_bytes = 0;
     std::size_t workspace_bytes() const { return fixed_bytes + mlp_bytes; }
 };
 bool hip_supported(const EncoderConfig&, std::string* why = nullptr);  // shapes the shared cores take

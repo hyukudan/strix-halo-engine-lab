@@ -3,16 +3,26 @@
 // src/vision/encoder_plan.hpp). Launch glue only; the step order and buffer sizes live in the plan.
 // Arithmetic: FP32 operands and FP32 accumulation in a fixed k order (no atomics, deterministic), explicit fmaf.
 #include <cuda_runtime.h>
+#include <cublas_v2.h>
 
 #include <cstddef>
 
 namespace strix::cuda_core::vision {
 
+// Draft mixed precision route. Scratch sizes in bytes: 4*m*k + 4*m*n and
+// 12*n*heads*d + 8*heads*n*min(n,256), respectively.
+void tensor_linear(cublasHandle_t, cudaStream_t, const float*, const void*, cudaDataType, const float*,
+                   float*, unsigned m, unsigned n, unsigned k, bool add, void* scratch);
+void tensor_attention(cublasHandle_t, cudaStream_t, const float*, float*, unsigned n, unsigned heads, unsigned d, void* scratch);
+void unshuffle(const float*, float*, unsigned h, unsigned w, unsigned width, unsigned ratio, bool row_major,
+               unsigned mw, std::size_t count, cudaStream_t);
+void project_activation(float*, std::size_t, unsigned kind, cudaStream_t);
+
 enum class Norm : unsigned { layernorm = 0, rmsnorm = 1 };
 enum class Act : unsigned { gelu = 0, gelu_tanh = 1, swiglu = 2 };
 
 // y[m][ldy] (+)= x[m][k] * w[n][k]^T + bias[n]; `accumulate` adds into y (the residual form). bias may be null.
-cudaError_t gemm_nt(const float* x, const float* w, const float* bias, float* y, unsigned m, unsigned n, unsigned k, unsigned ldy,
+cudaError_t gemm_nt(const float* x, const void* w, cudaDataType type, const float* bias, float* y, unsigned m, unsigned n, unsigned k, unsigned ldy,
                     bool accumulate, cudaStream_t s);
 // y = norm(x) rows of `width` floats (x == y allowed). w required; b null for RMSNorm.
 cudaError_t norm_rows(const float* x, float* y, unsigned rows, unsigned width, const float* w, const float* b, float eps, Norm kind,

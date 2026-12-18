@@ -12,6 +12,7 @@ typedef __bf16 bf16x16 __attribute__((ext_vector_type(16)));
 typedef float f32x8 __attribute__((ext_vector_type(8)));
 typedef unsigned u32x4 __attribute__((ext_vector_type(4)));
 constexpr unsigned kM = 128U, kN = 64U, kK = 32U, kPitch = kK + 8U;
+static_assert(kM == ::strix::moe_core::router_wmma::kRowBlock && ::strix::moe_core::router_wmma::kTileRows == 8U);
 
 __device__ __forceinline__ u32x4 load16(const void* p) {
     return *reinterpret_cast<const __attribute__((address_space(1))) u32x4*>(reinterpret_cast<std::uintptr_t>(p));
@@ -128,17 +129,24 @@ constexpr unsigned kK2 = 64U, kPitch2 = kK2 + 8U;
 // non-finite logit either way (Inf * 0 = NaN in the m term). B staging, LDS and WMMAs per K step are halved.
 // Tail: runs after the block's logits are stored (no-op by default). The launcher's select tail (STRIX_PREFILL_ROUTER_FUSE=1)
 // lets the last of the gridDim.y expert blocks of a 128-row tile select those rows' top-k from the fresh logits.
+// Raster (router-bf16-wmma-v1, HipMoeRouteLauncherConfig::router_wmma_raster): the grid is (expert blocks, row blocks), so
+// the expert blocks of one 128-row block are dispatched back to back and its activations come from DRAM once (the
+// second read hits L2); the default grid runs all row blocks of expert block 0 first (64 MB of activations at 16K rows
+// before expert block 1 rereads them). Each workgroup computes the same logits with the same WMMA sequence: same bits.
+// The fused select tail counts expert blocks per blockIdx.x, so it keeps the default grid.
 struct NoTail { __device__ void operator()(const RouterTileRowsArgs&, unsigned, unsigned) const {} };
-template <unsigned N, class Tail = NoTail, bool OneTerm = false>
+template <unsigned N, class Tail = NoTail, bool OneTerm = false, bool Raster = false>
 __global__ __launch_bounds__(256) void logits_presplit_kernel(RouterTileRowsArgs rows, const std::uint16_t* wh, const std::uint16_t* wm_,
     std::uint32_t hidden, std::uint32_t total_rows, Tail tail = Tail{}) {
     static_assert(N == 64U || N == 128U);
+    static_assert(!Raster || std::is_same_v<Tail, NoTail>, "the select tail needs the row-block-major grid");
     constexpr unsigned NT = N / 32U, BJ = N / 16U; // B tiles of 16 per wave; B staging tasks per thread (both terms)
     constexpr unsigned S = OneTerm ? 1U : 2U, BL = OneTerm ? BJ / 2U : BJ; // terms; staging tasks loaded
     __shared__ __align__(16) std::uint16_t a_lds[kM][kPitch2];
     __shared__ __align__(16) std::uint16_t b_lds[S][N][kPitch2];
     const unsigned t = threadIdx.x, lane = t % 32U, w = t / 32U, col = lane % 16U;
-    const unsigned m0 = blockIdx.x * kM, n0 = blockIdx.y * N, wm = (w % 4U) * 32U, wn = (w / 4U) * (N / 2U);
+    const auto block = ::strix::moe_core::router_wmma::block(Raster, blockIdx.x, blockIdx.y);
+    const unsigned m0 = block.row_block * kM, n0 = block.expert_block * N, wm = (w % 4U) * 32U, wn = (w / 4U) * (N / 2U);
     // Staging: A task j = (row t / 8 + 32 j, 8 activations 8 (t % 8)), j < 4; B task j = (term j / (BJ / 2), expert t / 8 +
     // 32 (j % (BJ / 2)), 8 weights 8 (t % 8)).
     const std::uint8_t* a_src[4];

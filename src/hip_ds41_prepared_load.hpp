@@ -19,7 +19,7 @@ public:
               const deepseek41::TargetModel& target, unsigned rank, unsigned world, bool tp,
               const std::filesystem::path* trellis = nullptr, const std::string* sites = nullptr) : rank_(rank) {
         const char* directory = ::strix::levers::raw("STRIX_DS41_PREPARED_LOAD");
-        if ((directory && std::strcmp(directory, "0") == 0) || world != 2) return;
+        if ((directory && std::strcmp(directory, "0") == 0) || (world != 1 && world != 2) || (world == 1 && tp)) return;
         const bool automatic = !directory || !*directory;
         try {
             const auto root = automatic ? default_root() : std::filesystem::path{};

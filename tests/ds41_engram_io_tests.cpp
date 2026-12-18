@@ -1,0 +1,181 @@
+// Host checks of the DeepSeek V4.1 CUDA decode's Engram reader thread (src/cuda/models/ds41/ds41_engram_io.hpp):
+// a failed job is never lost when its records are used. The driver's protocol is replayed on a real file: a head
+// step prefetches row 0 of the next token (one record batch per Engram layer), then the next window either reuses
+// that row (matching token, rows 1..R-1 follow in a new job) or drops it (another token, the whole window is read).
+// One layer of the prefetch reads past the end of the file. Matrix: failing layer first / intermediate / final,
+// per-layer and staged (issue_all) jobs, row cache off / on, buffered / unbuffered reader, blocking / spin waits.
+#include "../src/cuda/models/ds41/ds41_engram_io.hpp"
+
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+using strix::ds41::FileReader;
+using strix::ds41::cuda::EngramIoThread;
+
+namespace {
+constexpr std::size_t kRecord = 264, kLayers = 3, kCols = 2, kRows = 4;
+constexpr std::uint8_t kStale = 0xFF;
+
+void check(bool ok, const std::string& message) {
+    if (!ok) throw std::runtime_error(message);
+}
+
+struct Temp {
+    fs::path path = fs::current_path() / ("engram-io-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    Temp() { fs::create_directories(path); }
+    ~Temp() {
+        std::error_code ec;
+        fs::remove_all(path, ec);
+    }
+};
+
+struct Case {
+    std::size_t fail_layer;
+    bool staged, cache, direct, spin;
+    [[nodiscard]] std::string name() const {
+        return "fail layer " + std::to_string(fail_layer) + (staged ? " staged" : " per-layer") + (cache ? " cache" : " no-cache") +
+               (direct ? " direct" : " buffered") + (spin ? " spin" : " block");
+    }
+};
+
+// D.engram as the driver lays it out: layer li's rows [0, kRows) of kCols records each
+struct Buffers {
+    std::vector<std::uint8_t> bytes = std::vector<std::uint8_t>(kLayers * kRows * kCols * kRecord, kStale);
+    std::uint8_t* row(std::size_t li, std::size_t r) { return bytes.data() + (li * kRows + r) * kCols * kRecord; }
+};
+
+// the record offset of (token, row r, layer li, column k): distinct records spread over the file
+std::uint64_t record_offset(std::uint64_t token, std::size_t r, std::size_t li, std::size_t k, std::uint64_t file_size) {
+    const std::uint64_t slots = file_size / kRecord;
+    return ((token * 131U + r * 17U + li * 7U + k * 3U) % slots) * kRecord;
+}
+
+// one job: rows [r0, r1) of every layer into their rows of `buf`; `bad_layer` (< kLayers) reads beyond the end
+void submit(EngramIoThread& io, Buffers& buf, std::uint64_t token, std::size_t r0, std::size_t r1, std::uint64_t file_size,
+            std::size_t bad_layer = kLayers) {
+    std::vector<std::vector<std::uint64_t>> offs(kLayers);
+    std::vector<std::uint8_t*> outs(kLayers);
+    for (std::size_t li = 0; li < kLayers; ++li) {
+        outs[li] = buf.row(li, r0);
+        for (std::size_t r = r0; r < r1; ++r)
+            for (std::size_t k = 0; k < kCols; ++k)
+                offs[li].push_back(li == bad_layer && r == r0 && k == kCols - 1U ? file_size + 4096U
+                                                                                   : record_offset(token, r, li, k, file_size));
+    }
+    io.submit(std::move(offs), std::move(outs));
+}
+
+// every layer's rows [r0, r1) hold the records of `token`
+bool rows_match(Buffers& buf, const std::vector<std::uint8_t>& data, std::uint64_t token, std::size_t r0, std::size_t r1) {
+    for (std::size_t li = 0; li < kLayers; ++li)
+        for (std::size_t r = r0; r < r1; ++r)
+            for (std::size_t k = 0; k < kCols; ++k)
+                if (std::memcmp(buf.row(li, r) + k * kRecord, data.data() + record_offset(token, r, li, k, data.size()), kRecord) != 0)
+                    return false;
+    return true;
+}
+
+template <class F>
+bool throws(F&& f) {
+    try {
+        f();
+    } catch (const std::exception&) {
+        return true;
+    }
+    return false;
+}
+
+// a good job consumed as the step consumes it: every layer waited for in order, then the checked completion
+void consume(EngramIoThread& io, bool spin) {
+    for (std::uint32_t li = 0; li < kLayers; ++li) io.wait_layer(li, spin);
+    io.wait_idle_checked();
+}
+
+void run(const Case& c, const fs::path& path, const std::vector<std::uint8_t>& data) {
+    const std::string n = c.name();
+    const std::uint64_t size = data.size();
+    FileReader reader(path, c.direct, 2);
+    EngramIoThread io(reader, c.cache ? 64U : 0U, c.staged);
+    constexpr std::uint64_t kWarm = 5, kPredicted = 11, kOther = 12;
+    constexpr std::size_t R = 3;  // the verify window's rows
+    {   // a good job first (fills the cache when on): the failure below is not the thread's first job
+        Buffers buf;
+        submit(io, buf, kWarm, 0, R, size);
+        consume(io, c.spin);
+        check(rows_match(buf, data, kWarm, 0, R), n + ": warm-up rows");
+    }
+    {   // matching multi-row verify after a failed prefetch: the reuse of row 0 must fail, never read stale bytes
+        Buffers buf;
+        submit(io, buf, kPredicted, 0, 1, size, c.fail_layer);  // the head step's prefetch of row 0
+        check(throws([&] { io.wait_idle_checked(); }), n + ": failed prefetch reported where row 0 is reused");
+        check(throws([&] { io.wait_idle_checked(); }), n + ": the error stays until the next submit");
+        // the old drain hid it: the plain drain is for discarded jobs only and stays non-throwing
+        io.wait_idle();
+        // after the failure the thread serves the retried window (no prefetch: every row read again)
+        submit(io, buf, kPredicted, 0, R, size);
+        consume(io, c.spin);
+        check(rows_match(buf, data, kPredicted, 0, R), n + ": retried window rows");
+    }
+    {   // the R == 1 step that consumes the failed prefetch layer by layer fails, at the latest at its checked end
+        Buffers buf;
+        submit(io, buf, kPredicted, 0, 1, size, c.fail_layer);
+        bool failed = false;
+        for (std::uint32_t li = 0; li < kLayers && !failed; ++li) failed = throws([&] { io.wait_layer(li, c.spin); });
+        check(failed, n + ": a layer wait of the failed prefetch reports it");
+        check(throws([&] { io.wait_idle_checked(); }), n + ": checked end of the failed prefetch");
+        submit(io, buf, kPredicted, 0, 1, size);
+        consume(io, c.spin);
+        check(rows_match(buf, data, kPredicted, 0, 1), n + ": next single row");
+    }
+    {   // mismatching token after a failed prefetch: the prefetch is dropped (plain drain) and the window reads every row
+        Buffers buf;
+        submit(io, buf, kPredicted, 0, 1, size, c.fail_layer);
+        io.wait_idle();  // discarded job: its error is not the window's
+        submit(io, buf, kOther, 0, R, size);
+        consume(io, c.spin);
+        check(rows_match(buf, data, kOther, 0, R), n + ": mismatch window rows");
+    }
+    {   // a good prefetch reused by a matching window: row 0 kept, rows 1..R-1 from the next job
+        Buffers buf;
+        submit(io, buf, kPredicted, 0, 1, size);
+        io.wait_idle_checked();
+        submit(io, buf, kPredicted, 1, R, size);
+        consume(io, c.spin);
+        check(rows_match(buf, data, kPredicted, 0, R), n + ": reused row 0 and rows 1..R-1");
+    }
+}
+}  // namespace
+
+int main() try {
+    Temp temp;
+    std::vector<std::uint8_t> data((1U << 20) + 123);
+    for (std::size_t i = 0; i < data.size(); ++i) data[i] = static_cast<std::uint8_t>((i * 73 + i / 4096) ^ (i >> 11));
+    const auto path = temp.path / "engram.bin";
+    {
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+        check(static_cast<bool>(out), "write the test file");
+    }
+    std::size_t cases = 0;
+    for (std::size_t fail_layer = 0; fail_layer < kLayers; ++fail_layer)
+        for (bool staged : {false, true})
+            for (bool cache : {false, true})
+                for (bool direct : {false, true})
+                    for (bool spin : {false, true}) {
+                        run(Case{fail_layer, staged, cache, direct, spin}, path, data);
+                        ++cases;
+                    }
+    std::cout << "EngramIoThread checks passed (" << cases << " cases)\n";
+    return 0;
+} catch (const std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+}

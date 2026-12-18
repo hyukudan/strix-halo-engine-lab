@@ -140,6 +140,8 @@ public:
     const g::ModelConfig& config()const override{return target().config();}
     Json identity()const override{auto j=target().identity();if(unknown_identity){j.set("model_hash","");}
         if(memory_wrapper){j.set("backend","host-memory-wrapper-evidence");}
+        if(non_exact_prefill) j.set("prefill_identity","g4-wmma-pf-v1");
+        if(non_fp32) j.set("cache_dtype","F16");
         return j;}
     std::optional<std::uint64_t> native_turn_work_bound()const override {
         return memory_wrapper?reported_work:target().native_turn_work_bound();
@@ -162,7 +164,7 @@ public:
     std::function<void()> on_call;
     // Exercises the family native-bound seam with real HostTarget execution.
     // This wrapper is host evidence, never native execution/measurement.
-    bool memory_wrapper=false;
+    bool memory_wrapper=false,non_exact_prefill=false,non_fp32=false;
     std::optional<std::uint64_t> reported_work=65536;
 };
 struct Writer final:srv::HttpResponseWriter {
@@ -312,7 +314,7 @@ void causal(const g::ModelManifest& m,g::RopeTables t,const g::serve::Adapter& a
 }
 [[maybe_unused]] void refusals(const g::ModelManifest& m,g::RopeTables t,std::shared_ptr<const g::serve::Tokenizer> tok) {
     g::serve::Adapter adapter(tok);
-    for(int mode=0;mode<20;++mode) {
+    for(int mode=0;mode<24;++mode) {
         Settings settings;RealBackend backend(m,t);auto config=configuration(settings);
         if(mode==0)settings.no_store=true;
         if(mode==1)settings.unknown=true;
@@ -334,6 +336,10 @@ void causal(const g::ModelManifest& m,g::RopeTables t,const g::serve::Adapter& a
         if(mode==17)config.max_transient_bytes=65536+5*config.max_state_bytes-1;
         if(mode==18)config.max_state_bytes=0;
         if(mode==19)backend.log.unknown_bytes=true;
+        if(mode==20)config.policy.max_bytes=UINT64_MAX;
+        if(mode==21)config.max_transient_bytes=UINT64_MAX;
+        if(mode==22)backend.non_exact_prefill=true;
+        if(mode==23)backend.non_fp32=true;
         e::DraftFactory drafts;if(mode==13)drafts=[] {return std::unique_ptr<e::DraftSession>{};};
         e::Api api(backend,tok,drafts,e::DraftMode::off,"model",{}, {},e::Api::Owner::standalone,config);
         // A configured drafter (mode 13) is not a refusal: the finished request lane commits and its turn is kept.
@@ -418,7 +424,7 @@ void ordinary_seed(Json& b,const g::ModelManifest& m,g::RopeTables t,const g::se
 }
 [[maybe_unused]] void stops_and_capacity(const g::ModelManifest& m,g::RopeTables t,std::shared_ptr<const g::serve::Tokenizer> tok) {
     const g::serve::Adapter adapter(tok);
-    for(const auto stop:{1U,106U}) {
+    for(const auto stop:{1U,106U,110U}) {
         auto b=body();const auto ids=prompt(b,adapter);Reference ref(m,t,{});ref.append(ids);
         e::Sampling sampling;sampling.temperature=1;
         std::uint64_t seed=0;for(;seed<10000;++seed){sampling.seed=seed;std::uint64_t draws=0;
@@ -427,7 +433,9 @@ void ordinary_seed(Json& b,const g::ModelManifest& m,g::RopeTables t,const g::se
         e::Api api(backend,tok,{},e::DraftMode::off,"model",{}, {},e::Api::Owner::standalone,configuration(settings));
         auto j=response(http(api,b));CHECK(generated(j)==std::vector<std::uint32_t>{stop});
         CHECK(j.find("choices")->as_array()[0].find("finish_reason")->as_string()=="stop");
-        CHECK(api.runtime().cache_stats().turn_admitted==1);causal(m,t,adapter,b,j,backend.log,0,0,true);
+        const bool kept = stop != tok->find("<|tool_response>");
+        CHECK(api.runtime().cache_stats().turn_admitted==std::uint64_t(kept));
+        causal(m,t,adapter,b,j,backend.log,0,0,kept);
     }
     Settings settings;RealBackend backend(m,t);e::Api api(backend,tok,{},e::DraftMode::off,"model",{}, {},e::Api::Owner::standalone,configuration(settings));
     auto b=body();b.set("temperature",0.0);b.set("max_tokens",std::uint64_t(m.config.max_positions-prompt(b,adapter).size()));

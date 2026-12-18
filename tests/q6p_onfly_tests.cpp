@@ -4,11 +4,13 @@
 #include "strix/hip_onfly_q6p.hpp"
 #include "strix/q6p_registry.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <span>
 #include <vector>
 
 namespace {
@@ -48,6 +50,46 @@ float block_d(const std::uint8_t* b) {
     return co::f16_bits_to_f32(bits);
 }
 float block_w(const std::uint8_t* b, unsigned e) { return block_d(b) * static_cast<float>(static_cast<std::int8_t>(b[2U + e])); }
+
+void chunked_layout_matches_two_pass() {
+    namespace q8 = strix::q8_decode;
+    // Exercise every possible final chunk, including a partial four-row input tile.
+    for (std::uint32_t tail = 0; tail < 8; ++tail) {
+        const auto matrix = q8::Matrix::from_shape((8U + tail) * 32U, 5U + tail % 4U);
+        const auto cols = matrix.blocks * 32U;
+        std::vector<std::uint8_t> source(matrix.bytes()), coded(matrix.bytes());
+        std::vector<std::uint8_t> staged(matrix.staging_bytes());
+        Lcg rng{123U + tail};
+        for (std::size_t offset = 0; offset < source.size(); offset += co::kQ8Block) {
+            float values[32];
+            for (float& x : values) x = rng.normal();
+            q8_block(values, source.data() + offset);
+            if ((offset / co::kQ8Block) % 3U == 0) {
+                for (std::size_t j = 2; j < co::kQ8Block; ++j)
+                    source[offset + j] = static_cast<std::uint8_t>((source[offset + j] & 63U) - 32U);
+            }
+        }
+        auto planes = source;
+        q8::repack_in_place(matrix, planes, staged, q8::Layout::planes4);
+        for (const auto rule : {co::Q6Weight::magnitude2, co::Q6Weight::uniform}) {
+            const auto count = co::requantize_q8_0_rows_q6(source.data(), cols, 0, matrix.rows, coded.data(), rule);
+            std::vector<std::uint8_t> expected(strix::q6p::q6p32_bytes(matrix.rows, cols));
+            check(strix::q6p::to_q6p32(coded.data(), matrix.rows, cols, expected.data()), "control pack failed");
+            for (auto layout : {q8::Layout::native, q8::Layout::planes4}) {
+                const auto& input = layout == q8::Layout::native ? source : planes;
+                std::vector<std::uint8_t> guarded(expected.size() + 2U, 0xcc);
+                auto out = std::span(guarded).subspan(1, expected.size());
+                std::uint64_t left = 0, right = 0;
+                check(co::pack_q6p32_rows(matrix, layout, input, out, 3, matrix.rows, rule, right) &&
+                      co::pack_q6p32_rows(matrix, layout, input, out, 0, 3, rule, left), "chunked pack failed");
+                check(left + right == count && std::equal(expected.begin(), expected.end(), out.begin()) &&
+                      guarded.front() == 0xcc && guarded.back() == 0xcc, "split conversion bytes or verbatim count differ");
+                check(!co::pack_q6p32_rows(matrix, layout, input, out.first(out.size() - 1), 0, 1, rule, left),
+                      "short output accepted");
+            }
+        }
+    }
+}
 
 void verbatim_blocks_are_identical() {
     // An emulated checkpoint: every code already in [-32, 31] (zero block and all-zero codes included).
@@ -264,6 +306,7 @@ int main() {
     lossy_copies_hidden_from_exact_golden();
     q8_copy_count_ignores_bf16_router_copies();
     verbatim_blocks_are_identical();
+    chunked_layout_matches_two_pass();
     exhaustive_pack_layout();
     requantised_blocks();
     qwen_selection_and_census();

@@ -5,7 +5,8 @@ class Ds41FootprintProvider final : public strix::deploy::FootprintProvider {
 public:
     explicit Ds41FootprintProvider(const Args& a) : a_(a) {}
     std::string model() const override { return a_.model_id; }
-    std::vector<std::string> topologies() const override { return {"tp2"}; }
+    // --transport single (world 1): one node holds every expert; otherwise the pair's tensor-parallel split
+    std::vector<std::string> topologies() const override { return {a_.single() ? "single" : "tp2"}; }
     std::vector<strix::deploy::Format> formats(const std::string&) const override { return {{"native", "native"}}; }
     std::uint32_t max_slots() const override { return max_serve_slots(a_); }
     BatchForward::Footprint native_footprint(std::uint32_t context, std::uint32_t slots, std::uint32_t rank,
@@ -20,7 +21,7 @@ public:
     strix::deploy::Footprint footprint(const strix::deploy::Spec& spec, const strix::deploy::Candidate& c,
                                      std::uint32_t rank) const override {
         require_admissible(spec);
-        return footprint_for(c.context, c.slots, rank, 2);
+        return footprint_for(c.context, c.slots, rank, c.topology == "single" ? 1U : 2U);
     }
     // The manifest's refusals (profile pin, routes without a header-only census): every mode the pair selector sizes
     // passes them too, so inspection and execution refuse the same manifests.
@@ -44,23 +45,25 @@ public:
         const auto f = native_footprint(context, slots, rank, world);
         if (f.trellis) throw std::invalid_argument("trellis: pre-load library workspace sizing unavailable");
         strix::deploy::Footprint out;
-        out.weights = f.weights;
+        out.weights = strix::deploy::checked_add(f.weights, f.hybrid);
         // BatchForward's state includes KV rings/carries. Charge the complete state to
         // KV first (never a linear extrapolation across compressed-cache boundaries).
         out.kv_total = strix::deploy::checked_add(strix::deploy::checked_mul(f.state_per_slot, slots), f.pool);
         out.workspace = f.workspace;
         if (a_.device_prefill) {
             namespace sc = strix::deepseek41::sched;
-            if (!sc::auto_wide_pieces(context, [](const char* key) {
+            if (!sc::auto_wide_pieces([](const char* key) {
                     const char* value = std::getenv(key); return value ? std::string(value) : std::string();
-                })) throw std::invalid_argument("prefill workspace estimate unqualified for this context/options; use --prefill-path rows");
+                })) throw std::invalid_argument("prefill workspace estimate unqualified for these prefill options; use --prefill-path rows");
             strix::deepseek41::PrefillOptions po;
             po.layers = a_.layers; po.max_positions = context; po.rank = rank; po.world = world;
             po.engram_direct_io = a_.engram_direct;
             po.expert_tp = world == 2 && strix::ds41::expert_tp::enabled_from_env();
             po.max_rows = a_.prefill_rows_auto ? std::min(sc::kAutoPrefillRows[0], context) : std::min(a_.prefill_rows, context);
             if (po.max_rows > sc::kAutoPrefillRows[0]) throw std::invalid_argument("prefill rows exceed measured workspace estimate range");
-            const auto scratch = sc::prefill_piece_bytes(po.max_rows, context);
+            if (a_.vision_peak) out.extra.emplace_back("vision", a_.vision_peak(rank, po.max_rows));
+            po.row_split = world == 2;  // world 1: every row's residual streams on this rank
+            const auto scratch = sc::prefill_piece_bytes(po.max_rows, context, po.row_split);
             out.workspace = strix::deploy::checked_add(out.workspace, scratch);
             // The live serve passes BatchForward::file_form_weights() as shared_weights: the
             // prefill reads those in place and loads only the rest (the same rule, host-side).
@@ -69,9 +72,19 @@ public:
             auto options = forward_options(selected, nullptr, rank);
             options.world = world;
             if (world == 1) options.tp_attention = false;
-            for (const auto& [name, bytes] : BatchForward::file_form_weight_sizes(a_.model, options))
-                po.shared_weights.emplace(name, std::make_pair(static_cast<const void*>(nullptr), bytes));
-            out.extra.emplace_back("prefill_own_weights", strix::deepseek41::DevicePrefill::owned_weight_bytes(a_.model, po));
+            std::set<std::string> trellis_replaced;  // STRIX_DS41_TRELLIS_PREFILL=1: no Q8_0 copy, nothing for the prefill to load
+            for (const auto& [name, bytes] : BatchForward::file_form_weight_sizes(a_.model, options, &po.hybrid_layers, &po.hybrid_overlay,
+                                                                                  &trellis_replaced))
+                po.shared_weights.emplace(name, strix::weight::BorrowedShard{nullptr, bytes,
+                    strix::ds41::expert_tp::shard_layout(name, world, rank, po.expert_tp, false)});
+            if (!trellis_replaced.empty()) {
+                auto statement = std::make_shared<strix::ds41::PrefillTrellis>();
+                statement->replaced = std::move(trellis_replaced);
+                po.trellis = std::move(statement);
+            }
+            std::uint64_t hybrid_scratch = 0;
+            const auto weights = strix::deepseek41::DevicePrefill::owned_weight_bytes(a_.model, po, &hybrid_scratch);
+            out.extra.emplace_back("prefill_own_weights", strix::deploy::checked_add(weights, hybrid_scratch));
         }
         return out;
     }
@@ -114,7 +127,8 @@ void prepare_deployment(Args& a) {
     auto spec = strix::deploy::load_spec(a.deploy);
     if (!strix::deploy::pinned(spec, "context")) spec.context = a.context;
     if (!strix::deploy::pinned(spec, "slots")) spec.slots = a.slots;
-    if (!spec.nodes) spec.nodes = 2;
+    if (!spec.nodes) spec.nodes = a.single() ? 1U : 2U;
+    if (a.single() && spec.nodes != 1U) throw std::invalid_argument("deployment: --transport single is one node");
     if (spec.link == "auto") spec.link = deployment_link(a.transport);
     else if (spec.link != deployment_link(a.transport))
         throw std::invalid_argument("deployment link pin differs from --transport");
@@ -123,16 +137,19 @@ void prepare_deployment(Args& a) {
     a.deploy_spec = std::make_shared<const strix::deploy::Spec>(std::move(spec));
 }
 
-void resolve_live_deployment(Args& a, std::uint32_t rank, strix::dist::Transport& transport) {
+void resolve_live_deployment(Args& a, std::uint32_t rank, strix::dist::Transport* transport) {
     // Host transport exchange before Communicator/BatchForward construction. Both ranks
     // resolve the same rank-ordered, freshly measured inventory, including mixed memory sizes.
-    auto plan = strix::deploy::resolve_pair(*a.deploy_spec, Ds41FootprintProvider(a), rank, strix::deploy::probe_device(),
-        [&](auto out, auto in) { transport.exchange(out, in); });
+    // world 1 (--transport single): this node's measured facts alone, topology "single".
+    auto plan = a.single() || transport == nullptr
+        ? strix::deploy::resolve(*a.deploy_spec, {strix::deploy::probe_device()}, Ds41FootprintProvider(a))
+        : strix::deploy::resolve_pair(*a.deploy_spec, Ds41FootprintProvider(a), rank, strix::deploy::probe_device(),
+                                      [&](auto out, auto in) { transport->exchange(out, in); });
     strix::deploy::require_plan(plan);
     const auto id = plan.hash();
     a.context = plan.chosen.context; a.slots = plan.chosen.slots;
     a.deployment_plan = std::make_shared<const strix::deploy::Plan>(std::move(plan));
-    std::fprintf(stderr, "deploy: id=%s topology=tp2 context=%u slots=%u\n", id.c_str(), a.context, a.slots);
+    std::fprintf(stderr, "deploy: id=%s topology=%s context=%u slots=%u\n", id.c_str(), a.single() ? "single" : "tp2", a.context, a.slots);
 }
 
 // The worker status a replica router admits on, one binding for every serve route (legacy lead/follow and the shared

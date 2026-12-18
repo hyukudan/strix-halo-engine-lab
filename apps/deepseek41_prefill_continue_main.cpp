@@ -60,6 +60,7 @@ int main(int argc, char** argv) try {
                                    std::size_t(32) << 20);
     // as the serve: the decode keeps the expert-parallel tensors and the prefill reads every weight in place
     strix::ds41::expert_tp::set_decode_default(false);
+    if (strix::ds41::expert_tp::enabled_from_env()) strix::ds41::expert_tp::set_packed(0);
     strix::deepseek41::BatchForwardOptions bo;
     bo.layers = 40;
     bo.max_positions = static_cast<std::uint32_t>(longest + gen + 16U);
@@ -75,7 +76,7 @@ int main(int argc, char** argv) try {
     o.world = 2;
     o.communicator = &comm;
     o.max_positions = static_cast<std::uint32_t>(longest);
-    o.shared_weights = fwd.file_form_weights();
+    fwd.share_prefill_weights(o);
     strix::deepseek41::DevicePrefill pre(argv[1], o);
     std::printf("loaded rank=%u overlay=%s seconds=%.1f\n", rank, pre.overlay_description().c_str(),
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());

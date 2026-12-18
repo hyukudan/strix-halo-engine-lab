@@ -51,8 +51,8 @@ BF16 pack ~51.2 GB per decode pass; Q8_0 pack ~27.2 GB (34/32 bytes per weight).
 ## Tier defaults
 
 Compatible MTP weights are used automatically on eligible HIP and CUDA CLI routes,
-including HIP tensor-parallel decode. CUDA cohort serving can combine in-model MTP
-with context proposals. The dense HIP cohort runs context proposals by default.
+including HIP tensor-parallel decode. CUDA and single-device dense HIP cohort
+serving can combine in-model MTP with context proposals.
 Use `--no-mtp` on the CLI or `--no-draft` on the HIP cohort server to disable drafting.
 EXACT keeps the route's reference arithmetic. FAST (the model preset) adds the
 admitted 512-row single-node HIP prefill window on the IU4 pack. HIP TURBO inherits
@@ -68,6 +68,15 @@ The FAST Int8G16 policy passed gate v2 on eight held-out teacher-forced plain-de
 The speculative CLI resolves the same preset. Its verify-window quality check is pending.
 Set `--kv bf16` for BF16 split-K or `--decode-attn exact` without a conflicting KV request for
 the exact walk. [BF16 sink and recent tile controls](../../architecture/07-state-kv-and-recurrence.md#shared-kv-and-tier-policy).
+
+For `strix-hip-qwen35-decode --loop-spec models/qwen3.8-27b.toml`, a change from native
+depth selects the exact attention walk with per-pass BF16 KV and recurrent state.
+`--print-effective-config` reports the loop plan and KV decision before adapter loading.
+Split-K, shadow KV, `--kv-bf16-tail` and `STRIX_QWEN35_DECODE_ATTN_CORE=1` conflict with
+this route. `--loop off` preserves the usual tier defaults. When the depth extrapolates
+and `--loop-think` is omitted, the thinking delimiters are the vocabulary's `<think>` and
+`</think>` tokens. `strix-hip-qwen35-serve` accepts the same loop options on a
+one-request serial route. [Loop options, stop tokens and penalties](../../engine/loop-and-quality.md).
 
 The incoming HIP Int4G16 identity (`kv-shadow-i4g16-v1`) passed TURBO on that 8K window
 set (pooled KL 0.00927, top-1 0.9887, dNLL +0.00176). Two windows exceeded the FAST
@@ -91,6 +100,16 @@ to admit a 16-request cohort with room for verification rows. For a layer split,
 drafts and honours `--no-mtp`, `--mtp off`, and `STRIX_MTP=0`. Single-device serving can use the MTP weights
 in the model. To run the same route without a listener, add `--prompt-u32 FILE --max-tokens N`
 on rank 0 (or on the single device). It prints a JSON receipt with the full generated IDs.
+
+The packed cohort can verify proposals with `presence_penalty`, `frequency_penalty`
+and `repetition_penalty` enabled. Each decision uses only earlier selected IDs.
+The dense HIP server also accepts [thinking budgets](../../engine/serving/serving.md#thinking-budget)
+with greedy or sampled selection and penalties when the tokenizer has a usable
+`</think>` control. For example, with thinking enabled and `max_tokens` set to 4096,
+`"strix":{"thinking_policy":"thinking-budget-v1","max_thinking_tokens":2048,"answer_room_tokens":1024}`
+reserves at least 1024 output positions for the answer. Check `strix.thinking` for the
+committed reasoning count and closure IDs, and `strix.selection_execution` for
+`mtp-host` or `serial-host`. Native-depth `--tp-pair` serving still requires `--no-draft`.
 
 ## Performance measurements
 

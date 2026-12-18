@@ -5,6 +5,14 @@
 using namespace strix::gemma4;
 namespace pf = strix::gemma4::prefill;
 int main() try {
+    // Cache and rank agreement consume the same identity as the split plan.
+    const std::string base="g4-wmma-pf-v1";
+    for(auto mode : {pf::AttentionMode::canonical,pf::AttentionMode::wmma,pf::AttentionMode::flash}) {
+        CHECK(pf::split_identity(base,mode,false)==base);
+        const auto absolute=pf::split_identity(base,mode,true);
+        if(mode==pf::AttentionMode::flash) CHECK(absolute==base+"+dense-flash-absseg-v1/s512");
+        else CHECK(absolute==base);
+    }
     CHECK(pf::resolve_attention("") == pf::AttentionMode::canonical);
     CHECK(pf::resolve_attention("auto") == pf::AttentionMode::canonical);
     CHECK(pf::resolve_attention("canonical") == pf::AttentionMode::canonical);

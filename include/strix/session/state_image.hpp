@@ -14,6 +14,7 @@
 // image.
 #include "strix/session/checkpoint_io.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -50,6 +51,7 @@ inline std::uint64_t fnv64(std::span<const std::byte> bytes, std::uint64_t h = 0
 
 namespace detail {
 inline void put_raw(std::vector<std::byte>& out, const void* p, std::size_t n) {
+    if (!n) return;
     const auto* b = static_cast<const std::byte*>(p);
     out.insert(out.end(), b, b + n);
 }
@@ -108,14 +110,25 @@ inline std::vector<std::byte> encode(const Image& image) {
     detail::put_u64(out, image.tokens.size());
     for (const std::uint32_t t : image.tokens) detail::put_u32(out, t);
     detail::put_u64(out, image.regions.size());
+    // Extend the root as each section is written, in canonical file order.
+    // Avoid a second cold scan of a large image after the last copy.
+    auto root = fnv64(out);
     for (const auto& r : image.regions) {
+        const auto header = out.size();
         detail::put_u64(out, r.name.size());
         detail::put_raw(out, r.name.data(), r.name.size());
         detail::put_u64(out, r.bytes.size());
         detail::put_u64(out, fnv64(r.bytes));
-        detail::put_raw(out, r.bytes.data(), r.bytes.size());
+        root = fnv64(std::span(out).subspan(header), root);
+        std::span<const std::byte> bytes(r.bytes);
+        while (!bytes.empty()) {
+            const auto part = bytes.first(std::min<std::size_t>(bytes.size(), 64U * 1024U));
+            detail::put_raw(out, part.data(), part.size());
+            root = fnv64(part, root);
+            bytes = bytes.subspan(part.size());
+        }
     }
-    detail::put_u64(out, fnv64(out));
+    detail::put_u64(out, root);
     return out;
 }
 

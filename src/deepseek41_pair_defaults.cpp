@@ -1,5 +1,6 @@
 #include "strix/env_flags.hpp"
 #include "strix/ds41_fast_profile.hpp"
+#include "strix/ds41_expert_tp.hpp"
 #include "strix/ds41_decode_xport.hpp"
 #include "strix/ds41_hybrid_rot_lut.hpp"
 #include "strix/family_unbound_levers.hpp"
@@ -9,6 +10,7 @@
 #include "strix/deepseek41_prefill.hpp"
 #include "strix/deepseek41_serve_cache_policy.hpp"
 #include "strix/deepseek41_serve_sched.hpp"
+#include "strix/ds41_checkpoint_revision.hpp"
 #include "strix/ds41_prefill.hpp"
 #include "strix/device/profiles.hpp"
 #include "strix/host_memory.hpp"
@@ -250,6 +252,15 @@ const strix::profile::Resolution& profile_resolution() {
     return *r;
 }
 
+const strix::profile::Resolution& use_profile(strix::profile::Name tier) {
+    strix::profile::Inputs inputs;
+    inputs.profile = tier;
+    auto& r = profile_storage();
+    r = strix::profile::resolve(profile_engine(), inputs);
+    profile_json_storage() = r->json();
+    return *r;
+}
+
 namespace {
 // A startup entry switched off or set explicitly leaves the band rows (their receipts measured the resolved tier alone).
 bool startup_explicit(const strix::profile::Resolution& startup) {
@@ -304,12 +315,14 @@ std::string prefill_profile_decline(const strix::profile::Resolution& startup, c
     // Both measured executions bind the band receipts: the pair CLI / serve request (row split, exact cone, head1) and
     // the quality arms (no row split, no cone, head64). The execution key spells which one ran. The capacity geometry
     // (max_positions >= prompt, max_rows, the drafter seed) is not a term: the band rows bind the prompt, the lanes
-    // and the device, and the seed is decided against the resolved replay bound below.
+    // and the device, and the seed is decided against the resolved replay bound below. options.trace is not a term
+    // either: it only downloads router ids, index sets, row hashes and tail rows after each layer's arithmetic (the
+    // same bits), so the quality runner's traced voted arm keeps the route it scores.
     const std::pair<bool, const char*> terms[] = {
         {!measured_reference, "outside the measured execution route"},
         {!device::hip_receipt_profile_matches("strix-halo-128", device_product), "device product"},
-        {o.world != 2U, "world"}, {!o.tp_attention, "tp-attention off"}, {o.expert_tp, "expert-tp"},
-        {o.stream_experts, "stream-experts"}, {o.layers != 40U, "layers"},
+        {o.world != 2U, "world"}, {!o.tp_attention, "tp-attention off"},
+        {o.stream_experts, "stream-experts"}, {o.first_layer != 0U || o.layers != 40U, "layers"},
         {prompt_tokens > o.max_positions, "prompt above max_positions"},
         {o.chunk_rows != 1024U, "chunk_rows != 1024"}, {o.window_rows != 8U, "window_rows != 8"},
         {o.attention_lanes != 4U, "attention_lanes != 4"},
@@ -321,7 +334,7 @@ std::string prefill_profile_decline(const strix::profile::Resolution& startup, c
         {o.fast_shared, "explicit fast shared"}, {o.fast_moe_f16, "explicit fast moe f16"}, {o.fast_i4 > 0, "explicit fast i4"},
         {o.null_ulp_layer >= 0, "null-ulp diagnostic"},
         {o.approx_layer_first != 0U || o.approx_layer_end != PrefillOptions{}.approx_layer_end, "approx layer range"},
-        {o.decoder_replay_rows != 0U, "explicit decoder replay"}, {o.trace, "trace"},
+        {o.decoder_replay_rows != 0U, "explicit decoder replay"},
         {startup_explicit(startup), "explicit or switched-off startup profile entry"}};
     for (const auto& [fail, name] : terms)
         if (fail) return name;
@@ -343,7 +356,25 @@ std::optional<strix::profile::Resolution> resolve_prefill_profile(const strix::p
     inputs.allow_pending = startup.allow_pending;
     inputs.regime = {p::Phase::prefill, prompt_tokens, lanes, "gfx1151", execution};
     inputs.regime.promotion_execution = promotion;
-    auto out = p::resolve(profile_engine(), inputs);
+    // Only the routed overlay benchmark may run these FAST cells outside
+    // their receipts. Keep entries alive for the lifetime of the resolution.
+    static constexpr auto routed_trial = [] {
+        auto table = profile_table;
+        for (auto& row : table)
+            if (row.name == std::string_view("d1_prefill") || row.name == std::string_view("decoder_replay"))
+                row.runnable[static_cast<unsigned>(p::Name::fast)] = true;
+        return table;
+    }();
+    // Resolution::json retains a pointer to the engine as well as its rows.
+    static const auto trial_engine = [] {
+        auto engine = profile_engine();
+        engine.table = routed_trial;
+        return engine;
+    }();
+    const bool trial = startup.allow_pending && (startup.profile == p::Name::fast || startup.is_turbo()) && prompt_tokens >= 2048U &&
+        prompt_tokens <= 12288U && lanes == 1U &&
+        std::any_of(o.hybrid_layers.begin(), o.hybrid_layers.end(), [](bool on) { return on; });
+    auto out = p::resolve(trial ? trial_engine : profile_engine(), inputs);
     // A drafter seed rides on the bounded replay when the band sets one (its rows above the cut, seed <= R). Without a
     // replay row the seed widens the exact cone by its rows in the captured last layers: D1 keeps its composition and
     // the request keeps D1 (declining it ran the whole prompt on the exact route, served FAST = EXACT at 32K).
@@ -364,6 +395,13 @@ std::optional<strix::profile::Resolution> resolve_prefill_profile(const strix::p
                     entry.ladder_reference.clear();
                     entry.promotion_reference.clear();
                 }
+    }
+    if (const auto* d1 = out.find("d1_prefill"); d1 && d1->value == "1") {
+        // Explicit drafts participate in the receipt and paired fingerprint only on D1.
+        static constexpr p::Lever arms{"d1_draft_arms", {}, {}, {}, "", p::Kind::bit_changing,
+                                       {}, {}, {}, "", "unqualified draft"};
+        if (auto id = strix::ds41::fast_profile::draft_arms().identity(); !id.empty())
+            out.entries.push_back({&arms, std::move(id), p::Status::unqualified, {}, false, "explicit draft arms"});
     }
     return out;
 }
@@ -410,6 +448,10 @@ std::span<const strix::profile::DefaultItem> default_items() {
         {"attn_tile_f16", "STRIX_DS41_ATTN_TILE_F16", "", "0", ""},
         {"serve_warm", "STRIX_DS41_SERVE_WARM", "", "0", ""},
         {"dspark_calib", "STRIX_DS41_DSPARK_CALIB", "", "0", ""},
+        // 2026-12-14 DSpark drafter (served ids unchanged, the target verifies every drafted row): candidate-chain
+        // admission on the device and the shortlist draft head, both on by default with one rank.
+        {"dspark_markov_device_gate", "STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE", "", "0", ""},
+        {"dspark_shortlist", "STRIX_DS41_DSPARK_SHORTLIST", "", "0", ""},
         // 2026-11-14 DS41 prefill schedule (bitwise): window drain arm 1 (ABAB -239 ms at 11,594, -85 at 2,952)
         {"window_drain", "STRIX_DS41_PREFILL_WINDOW_DRAIN", "", "0", ""},
         // 2026-11-14 DS41 prefill schedule (bitwise): one MoE window per pass, cap 8192 (ABAB -218 ms at 11,594, hashes equal)
@@ -442,13 +484,24 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
     Resolved r;
     // The preset-enabled serving boundary consumes this switch; legacy measurement callers keep it for their parser.
     const bool baseline_cli = implicit_profile && has(in, "--baseline");
+    std::string pack;
+    const auto* pack_env = strix::weight::hybrid_rot_lut::kPackEnv;
     const Getenv raw_env = [&](const char* name) -> const char* {
+        if (!pack.empty() && std::string_view(name) == pack_env) return pack.c_str();
         if (baseline_cli && std::string_view(name) == "STRIX_DS41_BASELINE") return "1";
         return inherited_env(name);
     };
     std::vector<std::string> user;
-    for (const auto& a : in) {
-        if (a == "--print-effective-config") r.print_only = true;
+    for (std::size_t i = 0; i < in.size(); ++i) {
+        const auto& a = in[i];
+        if (app == App::serve && a == "--rot-lut-pack") {
+            if (!pack.empty() || ++i == in.size() || in[i].empty() || in[i].starts_with("--"))
+                throw std::invalid_argument("--rot-lut-pack requires one pack path");
+            pack = in[i];
+            if (const auto* prior = inherited_env(pack_env); set(prior) && prior != pack)
+                throw std::invalid_argument("--rot-lut-pack conflicts with STRIX_HYBRID_ROT_LUT_PACK");
+        }
+        else if (a == "--print-effective-config") r.print_only = true;
         else if (baseline_cli && a == "--baseline") {}
         else user.push_back(a);
     }
@@ -492,6 +545,7 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
     r.kv = strix::session::kv_precision::resolve(r.profile->profile, kv_request, kKvCaps);
     const auto profile_env = strix::profile::exports(*r.profile, fast_env);
     r.set_env = profile_env;
+    if (!pack.empty()) r.set_env.emplace_back(pack_env, pack);
     if (baseline_cli) r.set_env.emplace_back("STRIX_DS41_BASELINE", "1");
     if (auto extra = strix::profile::profile_args(*r.profile); !extra.empty())
         user.insert(user.begin() + (!user.empty() && !user[0].empty() && user[0][0] != '-' ? 1 : 0), extra.begin(), extra.end());
@@ -513,9 +567,15 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
         // unset. The shared resolver with this run's tier, for one rank and for the pair alike; the device forward opens
         // the pack and gates it with the tier exported here (its load writes the decline record of a refused tier).
         namespace hy = strix::weight::hybrid_rot_lut;
-        const hy::Resolution hybrid = hy::resolve(strix::ds41::hybrid_rot_lut::kFamily, env, r.profile->profile, baseline);
+        const hy::Resolution hybrid = hy::resolve(strix::ds41::hybrid_rot_lut::kRoutedFamily, env, r.profile->profile, baseline);
         if (!hybrid.tier_export.empty()) put(hy::kTierEnv, hybrid.tier_export);
-        if (hybrid.request.on() || hybrid.decline) notice(hy::describe(strix::ds41::hybrid_rot_lut::kFamily, hybrid));
+        if (hybrid.request.on() || hybrid.decline) {
+            const char* dense6 = env("STRIX_DS41_ROT_LUT_DENSE6");
+            const auto family = strix::ds41::hybrid_rot_lut::batch_family(
+                app == App::serve && dense6 && std::string_view(dense6) == "1" &&
+                !set(env("STRIX_DS41_TRELLIS")) && !set(env("STRIX_DS41_TRELLIS_MIX")), hybrid.request.tier);
+            notice(hy::describe(family, hybrid));
+        }
     }
     {   // The shared family multipliers this engine does not bind (strix/family_unbound_levers.hpp): a set
         // STRIX_PAGED_KV_MODE or STRIX_ROT_LUT_PACK is refused by name here, for the rank and the server alike; a set
@@ -527,6 +587,16 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
     bool automatic_cohort = false;
     if (app == App::serve) {
         const auto route = last_value(user, "--serve-route");
+        if (last_value(user, "--prefill-path") != "rows") {
+            const auto* decode = env("STRIX_DS41_EXPERT_TP");
+            const auto* prompt = env("STRIX_DS41_PREFILL_EXPERT_TP");
+            const bool default_tp = !baseline && r.profile &&
+                (r.profile->profile == strix::profile::Name::fast || r.profile->is_turbo());
+            const bool decode_tp = set(decode) ? (*decode == '1') : default_tp;
+            (void)ds41::expert_tp::prefill_mode(decode_tp, prompt ? prompt : "", true, false);
+        }
+        if ((route == "cohort" || route == "auto") && (has(user, "--prefix-cache-dir") || has(user, "--prefix-cache-disk-mb")))
+            throw std::invalid_argument("--prefix-cache-dir and --prefix-cache-disk-mb require --serve-route native");
         const bool cache_special = last_value(user, "--cache-profile") == "agent" ||
             has(user, "--prefix-cache-dir") || has(user, "--prefix-cache-disk-mb") ||
             has(user, "--prefix-before-tail") || has(user, "--prefix-inrun-snapshots") ||
@@ -557,13 +627,14 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
         strix::profile::for_each_default(default_items(), true, env, [&](const auto& row, const auto& value) {
             if (value.source == strix::profile::DefaultSource::baseline) put(row.env, value.value);
         });
+        r.packs = {"overlay source=baseline reason=STRIX_DS41_BASELINE skips pack discovery",
+                   "trellis source=baseline reason=STRIX_DS41_BASELINE skips pack discovery"};
         r.args = std::move(user);
         resolve_sessions(app, r, env, probe, true);
         return r;
     }
 
-    // Production identity: c-u6 dense overlay (CB4) and, outside the EP prefill, the trellis mix-B packs at every
-    // dense site. All or nothing: a partial identity was never measured.
+    // Discover the optional CB4 overlay independently of the paired trellis mix-B packs.
     const auto model = model_path(user);
     const char* packs_env = env("STRIX_DS41_PACKS");
     std::vector<std::string> roots;
@@ -582,35 +653,104 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
     if (zero(trellis_env)) r.unset_env.emplace_back("STRIX_DS41_TRELLIS");
     if (zero(env("STRIX_DS41_TRELLIS_MIX"))) r.unset_env.emplace_back("STRIX_DS41_TRELLIS_MIX");
     const bool want_trellis = app != App::prefill;
+    const std::string model_rev = (!model.empty() && probe.gguf_source_revision) ? probe.gguf_source_revision(model) : std::string();
+    const std::string eff_model_rev = !model_rev.empty() ? model_rev : infer_source_revision_from_filename(model);
+    const bool model_is_1214 = eff_model_rev == strix::deepseek41::pinned_source_revision_1214;
+    if (set(overlay_env) && !zero(overlay_env)) {
+        const auto file = std::filesystem::path(overlay_env).filename().string();
+        if (file == "c-lm4-1214.gguf" || file == "c-nl4-1214.gguf" || file == "c-cb4-1214.gguf")
+            notice("explicit 4.5 bpw overlay " + file + " tier=" + std::string(strix::profile::name(r.profile->profile)) +
+                   " unqualified (gate_v2 pending)");
+    }
     if (!zero(packs_env)) {
         const bool overlay_auto = !set(overlay_env);
         const bool trellis_auto = want_trellis && !set(trellis_env) && build.trellis_dense_r1;
-        const auto overlay = overlay_auto ? find("c-u6.gguf", false) : std::string();
-        const auto k4 = trellis_auto ? find("ours-K4", true) : std::string();
-        const auto k5 = trellis_auto ? find("ours-K5", true) : std::string();
+        std::string overlay, overlay_name, overlay_declined, trellis_declined;
+        if (overlay_auto) {
+            std::vector<const char*> overlay_candidates;
+            if (model_is_1214) {
+                overlay_candidates.push_back("c-u6-1214.gguf");
+            }
+            overlay_candidates.push_back("c-u6.gguf");
+            for (const char* cand : overlay_candidates) {
+                const auto path = find(cand, false);
+                if (path.empty()) continue;
+                if (!model.empty()) {
+                    const std::string ov_rev = probe.gguf_source_revision ? probe.gguf_source_revision(path) : std::string();
+                    if (!pack_matches_base_revision(model_rev, model, ov_rev, path)) {
+                        if (overlay_declined.empty()) overlay_declined = path;
+                        continue;
+                    }
+                }
+                overlay = path;
+                overlay_name = cand;
+                overlay_declined.clear();
+                break;
+            }
+            if (overlay.empty() && !overlay_declined.empty())
+                notice("optional overlay pack declined (" + overlay_declined + " does not match model checkpoint revision)");
+        }
+        auto k4 = trellis_auto ? find("ours-K4", true) : std::string();
+        auto k5 = trellis_auto ? find("ours-K5", true) : std::string();
+        if (!k4.empty() && !k5.empty() && !model.empty()) {
+            const std::string k4_rev = probe.trellis_source_revision ? probe.trellis_source_revision(k4) : std::string();
+            const std::string k5_rev = probe.trellis_source_revision ? probe.trellis_source_revision(k5) : std::string();
+            if (!pack_matches_base_revision(model_rev, model, k4_rev, k4) ||
+                !pack_matches_base_revision(model_rev, model, k5_rev, k5)) {
+                trellis_declined = k4 + "," + k5;
+                k4.clear();
+                k5.clear();
+                notice("optional trellis packs declined (" + trellis_declined + " do not match model checkpoint revision)");
+            }
+        }
         std::string missing;
-        if (overlay_auto && overlay.empty()) missing += " c-u6.gguf";
-        if (trellis_auto && k4.empty()) missing += " ours-K4/";
-        if (trellis_auto && k5.empty()) missing += " ours-K5/";
+        if (overlay_auto && overlay.empty() && overlay_declined.empty()) missing += " c-u6.gguf";
+        if (trellis_auto && k4.empty() && trellis_declined.empty()) missing += " ours-K4/";
+        if (trellis_auto && k5.empty() && trellis_declined.empty()) missing += " ours-K5/";
         if (want_trellis && !set(trellis_env) && !zero(trellis_env) && !build.trellis_dense_r1)
             notice("trellis packs off (this build has no dense_r1 trellis library: CMake STRIX_DS41_TRELLIS_API=dense_r1)");
         if (!missing.empty()) {
             if (roots.empty()) notice("production packs off (no MODEL.gguf in the arguments)");
-            else notice("production packs off (not found:" + missing + " in " + roots.front() + (roots.size() > 1 ? " or " + roots[1] : "") +
+            else notice("optional packs missing (not found:" + missing + " in " + roots.front() + (roots.size() > 1 ? " or " + roots[1] : "") +
                         "; set STRIX_DS41_PACKS=DIR)");
-        } else {
-            if (!overlay.empty()) {
-                put("STRIX_DS41_OVERLAY", overlay);
-                put("STRIX_DS41_CB4", "1");
-            }
-            if (!k4.empty()) {
-                put("STRIX_DS41_TRELLIS", k4);
-                put("STRIX_DS41_TRELLIS_MIX", "head=" + k5);
-                put("STRIX_DS41_TRELLIS_SITES", "all");
-                put("STRIX_DS41_TRELLIS_DENSE_FULL", "1");
-                put("STRIX_DS41_TRELLIS_HEADOUT", "1");
-            }
         }
+        if (!overlay.empty()) {
+            put("STRIX_DS41_OVERLAY", overlay);
+            put("STRIX_DS41_CB4", "1");
+        }
+        if (!k4.empty() && !k5.empty()) {
+            put("STRIX_DS41_TRELLIS", k4);
+            put("STRIX_DS41_TRELLIS_MIX", "head=" + k5);
+            put("STRIX_DS41_TRELLIS_SITES", "all");
+            put("STRIX_DS41_TRELLIS_DENSE_FULL", "1");
+            put("STRIX_DS41_TRELLIS_HEADOUT", "1");
+        }
+        const std::string where = roots.empty() ? std::string("no MODEL.gguf in the arguments")
+                                                : "not found in " + roots.front() + (roots.size() > 1 ? " or " + roots[1] : "");
+        if (zero(overlay_env)) r.packs.emplace_back("overlay source=off reason=STRIX_DS41_OVERLAY=0");
+        else if (!overlay_auto) r.packs.emplace_back(std::string("overlay source=explicit path=") + overlay_env);
+        else if (!overlay_declined.empty())
+            r.packs.emplace_back("overlay source=declined path=" + overlay_declined + " reason=checkpoint revision mismatch");
+        else if (!overlay.empty())
+            r.packs.emplace_back("overlay source=discovered path=" + overlay + " reason=" +
+                                 (overlay_name.empty() ? std::string("c-u6.gguf") : overlay_name) + " found");
+        else r.packs.emplace_back("overlay source=missing reason=c-u6.gguf " + where);
+        const char* mix_env = env("STRIX_DS41_TRELLIS_MIX");
+        if (!want_trellis) r.packs.emplace_back("trellis source=off reason=prefill app (EP prefill keeps the dense path)");
+        else if (zero(trellis_env)) r.packs.emplace_back("trellis source=off reason=STRIX_DS41_TRELLIS=0");
+        else if (set(trellis_env)) r.packs.emplace_back(std::string("trellis source=explicit path=") + trellis_env);
+        else if (!build.trellis_dense_r1) r.packs.emplace_back("trellis source=off reason=build has no dense_r1 trellis library");
+        else if (!trellis_declined.empty())
+            r.packs.emplace_back("trellis source=declined paths=" + trellis_declined + " reason=checkpoint revision mismatch");
+        else if (!k4.empty() && !k5.empty())
+            r.packs.emplace_back("trellis source=discovered k4=" + k4 + " k5=" + k5 +
+                                 (set(mix_env) && !zero(mix_env) ? std::string(" mix=explicit") : std::string()) +
+                                 " reason=ours-K4/ and ours-K5/ found (independent of the overlay)");
+        else
+            r.packs.emplace_back(std::string("trellis source=missing reason=mix-B needs both ours-K4/ and ours-K5/:") +
+                                 (k4.empty() ? " ours-K4/" : "") + (k5.empty() ? " ours-K5/" : "") + "; " + where);
+    } else {
+        r.packs = {"overlay source=off reason=STRIX_DS41_PACKS=0", "trellis source=off reason=STRIX_DS41_PACKS=0"};
     }
     if (app == App::prefill) put("STRIX_DS41_EXPERT_TP", "0");
 
@@ -630,13 +770,8 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
         std::string draft;
         for (const auto& root : std::vector<std::string>{parent_dir(model), roots.empty() ? std::string() : roots.front()}) {
             if (root.empty() || !draft.empty()) continue;
-            auto names = probe.list(root);
-            std::sort(names.begin(), names.end());
-            for (const auto& n : names)
-                if (n.ends_with(drafter_suffix)) {
-                    draft = root + "/" + n;
-                    break;
-                }
+            draft = select_matching_drafter(root, model, drafter_suffix, probe.list(root), model_rev,
+                                            {}, probe.gguf_source_revision);
         }
         return draft;
     };
@@ -663,8 +798,9 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
         // --vision: its peak footprint is not in the automatic sizing's admission (the app refuses an explicit
         // --prefill-rows auto beside it), so use a conservative explicit piece by default.
         const bool vision_rows = has(user, "--vision") && !has(user, "--prefill-rows");
-        def.insert(def.end(), {"--peer-timeout", "120", "--prefill-path", "device", "--slots", "8", "--prefill-rows",
-                               vision_rows ? "512" : "auto"});
+        const bool hetero_tail = has(user, "--hetero-listen");
+        def.insert(def.end(), {"--peer-timeout", "120", "--prefill-path", hetero_tail ? "rows" : "device", "--slots", "8",
+                               "--prefill-rows", vision_rows ? "512" : "auto"});
         if (vision_rows)
             notice("--vision: --prefill-rows 512 instead of auto (the vision peak footprint is outside the automatic "
                    "sizing; an explicit --prefill-rows N on both ranks chooses another piece)");
@@ -722,6 +858,7 @@ std::string describe(App app, const Resolved& r) {
     for (const auto& [k, v] : r.set_env) o << "env " << k << '=' << v << '\n';
     for (const auto& k : r.unset_env) o << "unset " << k << '\n';
     for (const auto& a : r.args) o << "arg " << a << '\n';
+    for (const auto& p : r.packs) o << "packs " << p << '\n';
     o << "decode_xport " << r.decode_xport << '\n';
     o << r.serve_prefill_group;
     o << "session cache " << (r.session.enabled ? "on" : "off") << "\n"
@@ -778,7 +915,11 @@ Effective::Effective(App app, int& argc, char**& argv, const Build& build) {
         const auto space = std::filesystem::space(p, ec);
         return ec ? 0 : space.available;
     };
-    probe.file = [](const std::string& p) { std::error_code ec; return std::filesystem::is_regular_file(p, ec); };
+    // A pack the loader could not open is not discovered (same as missing) instead of failing later at load.
+    probe.file = [](const std::string& p) {
+        std::error_code ec;
+        return std::filesystem::is_regular_file(p, ec) && std::ifstream(p, std::ios::binary).good();
+    };
     probe.dir = [](const std::string& p) { std::error_code ec; return std::filesystem::is_directory(p, ec); };
     probe.list = [](const std::string& d) {
         std::vector<std::string> out;
@@ -786,6 +927,8 @@ Effective::Effective(App app, int& argc, char**& argv, const Build& build) {
         for (std::filesystem::directory_iterator it(d, ec), end; !ec && it != end; it.increment(ec)) out.push_back(it->path().filename().string());
         return out;
     };
+    probe.gguf_source_revision = [](const std::string& p) { return read_gguf_source_revision(p); };
+    probe.trellis_source_revision = [](const std::string& d) { return read_trellis_dir_source_revision(d); };
     auto r = resolve(app, in, [](const char* n) { return static_cast<const char*>(std::getenv(n)); }, probe, build, kv_request,
                      app == App::serve ? std::optional<strix::profile::Name>(kImplicitServeProfile) : std::nullopt);
     kvp::emit_receipt(r.kv);
@@ -796,7 +939,7 @@ Effective::Effective(App app, int& argc, char**& argv, const Build& build) {
 #else
         const bool governed = std::any_of(profile_table.begin(), profile_table.end(),
             [&](const auto& row) { return row.env == k; });
-        ::setenv(k.c_str(), v.c_str(), (governed || k == "STRIX_DS41_BASELINE") ? 1 : 0);
+        ::setenv(k.c_str(), v.c_str(), (governed || k == "STRIX_DS41_BASELINE" || k == strix::weight::hybrid_rot_lut::kPackEnv) ? 1 : 0);
 #endif
     }
     for (const auto& k : r.unset_env) {

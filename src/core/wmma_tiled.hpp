@@ -58,6 +58,10 @@ hipError_t convert_q8_0_iu4(const uint8_t* q8, int inputs, int outputs, uint8_t*
 // (core/iu4_onfly.hpp quantise_q8_0_block). Device pointers; stream-ordered. Load-time transcode of a BF16 weight that a
 // FAST lever reads through the Q8_0 decode forms.
 hipError_t convert_bf16_q8_0(const uint16_t* w, int inputs, int outputs, uint8_t* q8, hipStream_t stream);
+// BF16 rows (N x K, K % 32 == 0) -> Q4_0 rows (N x K/32 blocks of 18 bytes) by ggml's quantize_row_q4_0_ref rule
+// (low nibble = [0..15], high nibble = [16..31], offset -8, FP16 scale). Device pointers; stream-ordered.
+// Used for load-time compaction of drafter-only BF16 expert banks (e.g. blk.42 MTP).
+hipError_t convert_bf16_q4_0(const uint16_t* w, int inputs, int outputs, uint8_t* q4, hipStream_t stream);
 // EXL3 -> IU4 g64 pack of one matrix per expert (the engines' iu4_convert_kernel, moved here
 // with shared load-time rounding). trellis[e] = expert e's tiles (nullptr =
 // skip). Both nibbles and scales are built at load time; source widths are 2..8.

@@ -71,6 +71,7 @@ public:
     Backend(bool device, bool emits_first) : device_(device), emits_first_(emits_first), ctx_(4), window_(4), final_(4) {}
     std::uint32_t lanes() const override { return 4; }
     std::uint32_t rows_per_forward() const override { return 8; }
+    std::uint32_t max_batch_verify_rows() const override { return mixed_ ? rows_per_forward() : 0U; }
     std::uint32_t max_positions() const override { return 4096; }
     bool prefill_emits_first() const override { return emits_first_; }
     bool supports_final_logits() const override { return !device_; }
@@ -233,7 +234,7 @@ public:
 
     std::vector<std::string> trace, samples;
     unsigned unread_groups = 0, round_calls = 0, binds = 0;
-    bool round_ = false, drafts_ = false, in_pass_ = false, batch_samples_ = false;
+    bool round_ = false, drafts_ = false, in_pass_ = false, batch_samples_ = false, mixed_ = false;
     unsigned sampled_windows = 0;
 
 private:
@@ -436,6 +437,42 @@ void sampled_drafts(bool device, bool emits_first) {
           n + ": rejection verifies round drafts on scored host windows");
 }
 
+void dual_sam_sampling(bool emits_first, bool batch, bool coupled) {
+    Backend serial(false, emits_first), backend(false, emits_first);
+    serial.drafts_ = backend.drafts_ = true;
+    backend.mixed_ = batch;
+    CohortConfig cfg;
+    cfg.max_draft = 3U;
+    auto& lanes = cfg.lane_speculation;
+    lanes.enabled = true;
+    lanes.max_live = 2U;
+    lanes.batch_verify = batch;
+    lanes.max_rows = 4U;
+    lanes.dual_sam.mode = strix::spec::SamMode::standalone;
+    lanes.dual_sam.min_match = 2U;
+    lanes.dual_sam.limits = {513U, 1025U};
+    CohortDecoder decoder(backend, cfg);
+    auto reqs = drafted_requests(coupled);
+    reqs.resize(batch ? 2U : 1U);
+    for (auto& r : reqs) {
+        r.max_tokens = 333U;
+        if (!coupled) r.sampling.top_k = 1U;
+        decoder.submit(r);
+    }
+    decoder.run();
+    const auto expected = run(serial, reqs, false);
+    auto actual = decoder.take_finished();
+    std::ranges::sort(actual, {}, &CohortResult::id);
+    check(actual.size() == reqs.size(), "Dual-SAM sampled requests finished");
+    for (std::size_t i = 0; i < actual.size(); ++i)
+        check(actual[i].error.empty() && actual[i].ids == expected.at(i).ids,
+              "Dual-SAM coupled or top-k-one rejection equals serial sampling");
+    check(sum_of(actual, &CohortResult::accepted) > 0U && decoder.lane_speculation_steps() > 0U,
+          "Dual-SAM sampled windows accepted proposals");
+    check(std::ranges::none_of(backend.trace, [](const auto& event) { return event.starts_with("D"); }),
+          "standalone sampled verification bypassed the device drafter");
+}
+
 void batched_window_sampling() {
     auto requests = drafted_requests(true);
     Backend plain(true, true), batched(true, true), traced(true, true);
@@ -577,6 +614,8 @@ int main() {
             replicated(false, emits_first, true);
             sampled_drafts(true, emits_first);
             sampled_drafts(false, emits_first);
+            for (const bool batch : {false, true})
+                for (const bool coupled : {false, true}) dual_sam_sampling(emits_first, batch, coupled);
             replicated(true, emits_first, false, true);
             replicated(false, emits_first, false, true);
         }

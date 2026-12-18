@@ -121,7 +121,7 @@ int main(int argc, char** argv) {
             }
         } else if (mode == "fingerprint") {
             require(argc == 4, "entry and rank required");
-            const auto fp = strix::glm::record_route_levers(argv[2], static_cast<unsigned>(std::stoul(argv[3])), "auto", "exact", "r1", 4096);
+            const auto fp = strix::glm::record_route_levers(argv[2], static_cast<unsigned>(std::stoul(argv[3])), "auto", "exact", "r1", 4096, {});
             std::printf("%u\n", static_cast<std::uint32_t>(fp ^ (fp >> 32U)));
         } else if (mode == "hello") {
             require(argc == 4, "two fingerprints required");

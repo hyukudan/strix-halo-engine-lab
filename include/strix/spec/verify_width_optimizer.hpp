@@ -2,8 +2,7 @@
 // Backend-neutral verify-width policy for up to 15 draft slots (VerifyWidthOptimizer).
 //
 // Proposal and scheduling policy only: the target verifier decides every emitted token, so no
-// choice made here can change an output bit. The class is a library; no route binds it yet. A
-// binding adds its lever (default off, individual off switch) in the same change.
+// choice made here can change an output bit. A binding supplies the route's admitted widths.
 //
 // One source for the survival model: strix::spec::MtpDraftSchedule (mtp_draft_cut.hpp) owns the
 // logistic coefficients and the clamp / logit / sigmoid / margin helpers. LogisticSurvivalModel
@@ -398,6 +397,122 @@ struct LaneDraftCandidates {
     std::uint32_t max_admitted = kVerifyOptMaxDepth;  // per-lane cap from the route's admission
 };
 
+// Request-local calibration for one proposal source. The selector scores are conditional on the path through
+// the proposal. Only the leading matches and the first observed mismatch are trials. Predictions at a given
+// depth are corrected by the odds of recent matches divided by the odds the unadjusted logistic model predicted
+// on those *same* rows. One success and one failure of prior mass on both sides shrink the correction to one.
+// This retains the current pass's confidence instead of replacing it by a rate independent of the input.
+class DraftSurvivalCalibration {
+public:
+    static constexpr double default_keep = 0.75;
+
+    explicit DraftSurvivalCalibration(double keep) : keep_(keep) {
+        if (!(keep > 0.0 && keep <= 1.0)) throw std::invalid_argument("invalid survival retention");
+    }
+
+    // Lifetime evidence uses raw counts. The decayed bins below govern only the next prediction.
+    // A round that verifies a short prefix provides no denominator for depths it never reaches.
+    struct Depth {
+        std::uint64_t reached = 0U, accepted = 0U, adjusted = 0U;
+        double prior_sum = 0.0, forecast_sum = 0.0, prior_squared_error = 0.0, squared_error = 0.0;
+    };
+    struct Stats {
+        std::uint64_t passes = 0U, reached = 0U, accepted = 0U;
+        double prior_squared_error = 0.0, squared_error = 0.0;
+        std::array<Depth, kVerifyOptMaxDepth> by_depth{};
+    };
+    [[nodiscard]] const Stats& stats() const noexcept { return stats_; }
+    // Lifetime counters remain available for the receipt. No predictive state survives the request.
+    void reset() noexcept {
+        bins_ = {};
+        count_ = next_ = 0U;
+    }
+
+    // Save all predictions, including the part of a pass a narrower verify window may carry forward.
+    [[nodiscard]] std::span<const double> begin_pass(const LogisticSurvivalModel& model,
+                                                     const LaneDraftCandidates& candidates,
+                                                     std::uint64_t position) {
+        ++stats_.passes;
+        position_ = position;
+        next_ = 0U;
+        count_ = std::min(candidates.count, kVerifyOptMaxDepth);
+        for (std::uint32_t j = 0U; j < count_; ++j) {
+            prior_[j] = model.step_survival(j, candidates.p1[j], candidates.p2[j]);
+            forecast_[j] = bins_[j].adjust(prior_[j]);
+        }
+        return std::span(forecast_).first(count_);
+    }
+
+    // The owner of a verify launch uses the very same conditional probabilities as the pass's width cut.
+    // Keep its incumbent estimate if there is no corresponding prediction (e.g. beyond the supported depth).
+    void apply(std::uint64_t position, std::uint32_t first, std::span<double> acceptance) const noexcept {
+        if (!matches(position) || first != next_) return;
+        std::copy_n(forecast_.data() + first, std::min<std::size_t>(acceptance.size(), count_ - first),
+                    acceptance.data());
+    }
+
+    void observe(std::uint64_t position, std::uint32_t verified, std::uint32_t accepted,
+                 std::size_t emitted) noexcept {
+        if (!matches(position) || !emitted || !verified || accepted > verified) {
+            count_ = 0U;
+            return;
+        }
+        const auto n = std::min<std::size_t>({count_ - next_, verified, emitted, std::uint64_t{accepted} + 1U});
+        for (auto& b : bins_) {
+            b.total *= keep_;
+            b.hits *= keep_;
+            b.expected *= keep_;
+        }
+        for (std::uint32_t k = 0U; k < n; ++k) {
+            const auto j = next_ + k;
+            const double hit = k < accepted ? 1.0 : 0.0;
+            auto& bin = bins_[j];
+            bin.total += 1.0;
+            bin.hits += hit;
+            bin.expected += prior_[j];
+            ++stats_.reached;
+            stats_.accepted += k < accepted ? 1U : 0U;
+            const auto prior_error = (prior_[j] - hit) * (prior_[j] - hit);
+            const auto error = (forecast_[j] - hit) * (forecast_[j] - hit);
+            stats_.prior_squared_error += prior_error;
+            stats_.squared_error += error;
+            auto& depth = stats_.by_depth[j];
+            ++depth.reached;
+            depth.accepted += k < accepted ? 1U : 0U;
+            depth.adjusted += forecast_[j] != prior_[j] ? 1U : 0U;
+            depth.prior_sum += prior_[j];
+            depth.forecast_sum += forecast_[j];
+            depth.prior_squared_error += prior_error;
+            depth.squared_error += error;
+        }
+        // A carried pass skips its newly committed anchor. It was never tested as a draft row.
+        if (accepted == verified && verified < count_ - next_ && emitted == std::size_t{verified} + 1U)
+            next_ += verified + 1U;
+        else
+            count_ = 0U;
+    }
+
+private:
+    struct Bin {
+        double total = 0.0, hits = 0.0, expected = 0.0;
+        [[nodiscard]] double adjust(double p) const noexcept {
+            if (hits == expected) return p;
+            const double yes = p * (1.0 + hits) * (1.0 + total - expected);
+            const double no = (1.0 - p) * (1.0 + expected) * (1.0 + total - hits);
+            return yes / (yes + no);
+        }
+    };
+    [[nodiscard]] bool matches(std::uint64_t position) const noexcept {
+        return next_ < count_ && position >= position_ && position - position_ == next_;
+    }
+    double keep_;
+    std::array<Bin, kVerifyOptMaxDepth> bins_{};
+    std::array<double, kVerifyOptMaxDepth> prior_{}, forecast_{};
+    std::uint64_t position_ = 0U;
+    std::uint32_t count_ = 0U, next_ = 0U;
+    Stats stats_;
+};
+
 // Solo-span width decision.
 struct SoloWidthDecision {
     std::uint32_t draft_count = 0U;      // chosen drafts d in 0..15
@@ -463,8 +578,11 @@ public:
     // 1. Solo span (C = 1): the draft count d in 0..limit with the largest E(d) / T_round(1 + d).
     //    Ties keep the smaller d.
     [[nodiscard]] SoloWidthDecision optimize_solo(const LaneDraftCandidates& cand, std::uint32_t ctx_blocks,
-                                                  double extra_draft_ms = -1.0) const {
+                                                  double extra_draft_ms = -1.0,
+                                                  std::span<const double> conditional = {}) const {
         const std::uint32_t limit = std::min({cand.count, cand.max_admitted, kVerifyOptMaxDepth});
+        if (!conditional.empty() && conditional.size() < limit)
+            throw std::invalid_argument("verify width optimizer: missing conditional probabilities");
         SoloWidthDecision out;
 
         double expected = 1.0;
@@ -472,7 +590,9 @@ public:
         out.predicted_round_ms = cost_.predict_round_ms(1U, ctx_blocks, extra_draft_ms);
         out.tokens_per_ms = expected / out.predicted_round_ms;
         for (std::uint32_t j = 0; j < limit; ++j) {
-            const double p_s = survival_.step_survival(j, cand.p1[j], cand.p2[j]);
+            const double p_s = conditional.empty() ? survival_.step_survival(j, cand.p1[j], cand.p2[j]) : conditional[j];
+            if (!(p_s >= 0.0 && p_s <= 1.0))
+                throw std::invalid_argument("verify width optimizer: invalid conditional probability");
             cum *= p_s;
             out.step_survival[j] = p_s;
             out.cumulative_survival[j] = cum;

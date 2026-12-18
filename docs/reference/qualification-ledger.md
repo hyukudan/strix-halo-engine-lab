@@ -1,8 +1,11 @@
-# Current qualification ledger
+<a id="current-qualification-ledger"></a>
 
-Updated: 2026-10-16. Earlier slices in `docs/reference/implementation-status.md` record historical
-implementation steps. This table summarizes current gates without promoting
-portable fixtures, declarations or offline compilation to native qualification.
+# Historical qualification ledger
+
+Snapshot dated 2026-10-16. The table records the gates and gaps as of that revision.
+For current route status and scoped qualification evidence, see the [support matrix](../support-matrix.md)
+and [model guides](../models/README.md). The [implementation history](implementation-status.md)
+records the development steps around this snapshot.
 
 | Area | Available implementation and checks | Required target evidence |
 | --- | --- | --- |

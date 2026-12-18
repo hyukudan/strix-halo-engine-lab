@@ -11,6 +11,7 @@
 #include "attn_core/paged_prepared_kv.hpp"
 #include "strix/attn/kv_grouped_rows.hpp"
 #include "strix/session/kv_pages.hpp"
+#include "strix/lever.hpp"
 
 #include <atomic>
 #include <limits>
@@ -18,6 +19,7 @@
 #include <string>
 
 #include "common.cuh"
+#include "norms/row_math.cuh"
 #include "resident_tail.cuh"
 #include "prepared_kv_write.cuh"
 #include "attn_core/masks.hpp"
@@ -512,7 +514,7 @@ __global__ void __launch_bounds__(256, 2) attn_values_kernel(AttentionDims d, co
     constexpr std::uint32_t WR = kValueWalk<GT>;
     __shared__ std::uint32_t s_len[kMaxShortRows], s_walk[kMaxShortRows + 1];
     __shared__ float mg[kValuePairs];
-    __shared__ float red[kValuePairs][8];
+    __shared__ float red[kValuePairs][9];  // odd stride for conflict-free column reads
     __shared__ std::uint32_t lim[WR];
     __shared__ __align__(16) float es[CH][kValuePairs];
     __shared__ __nv_bfloat16 vst[kValueBatch][CH];
@@ -566,7 +568,16 @@ __global__ void __launch_bounds__(256, 2) attn_values_kernel(AttentionDims d, co
 #pragma unroll
             for (int g = 0; g < GT; ++g) {
                 if (static_cast<std::uint32_t>(g) < G && p < len) e[g] = cc_expf(__fsub_rn(e[g], mg[j * GT + static_cast<std::uint32_t>(g)]));
-                es[t][j * GT + static_cast<std::uint32_t>(g)] = e[g];
+            }
+            if constexpr (GT % 4 == 0) {
+                static_assert(kValuePairs % 4 == 0);
+#pragma unroll
+                for (int g = 0; g < GT; g += 4)
+                    *reinterpret_cast<float4*>(&es[t][j * GT + static_cast<std::uint32_t>(g)]) =
+                        make_float4(e[g], e[g + 1], e[g + 2], e[g + 3]);
+            } else {
+#pragma unroll
+                for (int g = 0; g < GT; ++g) es[t][j * GT + static_cast<std::uint32_t>(g)] = e[g];
             }
 #pragma unroll
             for (int off = 16; off > 0; off >>= 1)
@@ -775,6 +786,121 @@ cudaError_t kv_store(const AttentionDims& d, const float* k, const float* v, __n
     if (rows == 0) return cudaErrorInvalidValue;
     const device::LaunchGeometry geometry = device::decode_geometry::row_groups(d.kv_heads, rows);
     return launch_pdl(rm.self ? kv_store_kernel<true> : kv_store_kernel<false>, geometry.grid<dim3>(), geometry.block<dim3>(), stream, d, k, v, k_cache, v_cache, pos0, rm);
+}
+
+namespace {
+
+// STRIX_CUDA_QK_ROPE_STORE: bitwise (q, k and both caches equal those of rmsnorm x2, rope_apply x2 and kv_store;
+// tests/cuda_core/qk_rope_store_test.cu); default ON. =0 restores the five launches.
+inline constexpr ::strix::lever::Decl qk_rope_store_lever{
+    .name = "cuda_qk_rope_store", .env = "STRIX_CUDA_QK_ROPE_STORE", .exactness = ::strix::lever::Exactness::bitwise,
+    .default_on = true, .source = "tests/cuda_core/qk_rope_store_test.cu (bitwise vs rmsnorm + rope_apply + kv_store)"};
+int g_qk_rope_store_mode = -1;
+
+struct QkRopeStore {
+    AttentionDims d;
+    const float* q_src;
+    GroupedView q_src_view;
+    const float* q_gain;
+    float* q;
+    GroupedView q_view;
+    float* k;
+    const float* k_gain;
+    const float* v;
+    std::uint32_t half;
+    const float* cos_t;
+    const float* sin_t;
+    float eps;
+    __nv_bfloat16* kc;
+    __nv_bfloat16* vc;
+    const std::uint32_t* pos0;
+};
+
+// Block (h, r), 256 threads, thread t = element t of one head (head_dim <= 256). h < q_heads: q head h; else k head
+// h - q_heads, followed by its K/V cache row. Norm: norm_body.inc at NREG = 1 (p = 0 + x*x, padding lanes add +0, the
+// block_sum256 tree, the RN inverse, (x * inv) * gain). Rope: rope_kernel's rotate_pair of (i, i + half) for i < half on
+// the normalised values. Store: kv_store_kernel's RNE rounding of the roped k and of v.
+template <bool SELF>
+__global__ void __launch_bounds__(256) qk_rope_store_kernel(const QkRopeStore a, std::uint32_t q_heads, RowMap rm) {
+    __shared__ float red[8];
+    __shared__ float vals[256];
+    pdl_trigger();
+    pdl_wait();
+    const std::uint32_t r = blockIdx.y, n = a.d.head_dim, t = threadIdx.x;
+    const bool is_q = blockIdx.x < q_heads;
+    const std::uint32_t h = is_q ? blockIdx.x : blockIdx.x - q_heads;
+    const float* xp;
+    float* yp;
+    const float* gain;
+    if (is_q) {
+        xp = a.q_src + static_cast<std::size_t>(r) * a.q_src_view.rs() + static_cast<std::size_t>(h) * a.q_src_view.gs();
+        yp = a.q + static_cast<std::size_t>(r) * a.q_view.rs() + static_cast<std::size_t>(h) * a.q_view.gs();
+        gain = a.q_gain;
+    } else {
+        yp = a.k + (static_cast<std::size_t>(r) * a.d.kv_heads + h) * n;
+        xp = yp;
+        gain = a.k_gain;
+    }
+    const float x = t < n ? xp[t] : 0.0f;
+    const float g = (gain != nullptr && t < n) ? gain[t] : 1.0f;
+    const float p = __fadd_rn(0.0f, __fmul_rn(x, x));
+    const float ss = block_sum256<false>(p, red);
+    const float inv = STRIX_CUDA_RMS_INVERSE_RN(ss, static_cast<float>(n), a.eps);
+    float y = __fmul_rn(x, inv);
+    if (gain != nullptr) y = __fmul_rn(y, g);
+    vals[t] = y;
+    __syncthreads();
+    const std::uint32_t pos = rm.pos ? rm.pos[r] : *a.pos0 + r;
+    if (t < a.half) {
+        const std::size_t tb = static_cast<std::size_t>(pos) * a.half + t;
+        y = cuda::core::row_math::rotate_half(y, vals[t + a.half], a.cos_t[tb], a.sin_t[tb], false);
+    } else if (t < 2 * a.half) {
+        const std::size_t tb = static_cast<std::size_t>(pos) * a.half + (t - a.half);
+        y = cuda::core::row_math::rotate_half(y, vals[t - a.half], a.cos_t[tb], a.sin_t[tb], true);
+    }
+    if (t < n) yp[t] = y;
+    if (is_q) return;
+    const std::size_t so = rm.slot ? rm.slot[r] * rm.slot_stride : 0;
+    const std::uint32_t at = SELF ? rm.self[r] : pos;
+    const std::size_t dst = so + (static_cast<std::size_t>(h) * a.d.max_positions + at) * n;
+    if (t < n) {
+        a.kc[dst + t] = __float2bfloat16_rn(y);
+        a.vc[dst + t] = __float2bfloat16_rn(a.v[(static_cast<std::size_t>(r) * a.d.kv_heads + h) * n + t]);
+    }
+}
+
+}  // namespace
+
+bool qk_rope_store_enabled() {
+    if (g_qk_rope_store_mode >= 0) return g_qk_rope_store_mode == 1;
+    static const bool on = ::strix::lever::select(qk_rope_store_lever, {}).on;
+    return on;
+}
+void qk_rope_store_set(int mode) { g_qk_rope_store_mode = mode < 0 ? -1 : (mode ? 1 : 0); }
+
+cudaError_t qk_norm_rope_kv_store(const AttentionDims& d, const float* q_src, const GroupedView& q_src_view,
+                                  const float* q_gain, float* q, const GroupedView& q_view, float* k, const float* k_gain,
+                                  const float* v, std::uint32_t rotary_dim, const float* cos_table, const float* sin_table,
+                                  float eps, __nv_bfloat16* k_cache, __nv_bfloat16* v_cache, const std::uint32_t* pos0,
+                                  std::uint32_t rows, cudaStream_t stream, const RowMap& rm) {
+    if (!qk_rope_store_enabled() || d.head_dim == 0 || d.head_dim > device::decode_geometry::row_threads)
+        return cudaErrorNotSupported;
+    if (rows == 0 || rows > 65535U || d.kv_heads == 0 || !k || !v || !k_cache || !v_cache || !cos_table || !sin_table ||
+        rotary_dim == 0 || rotary_dim % 2 != 0 || rotary_dim > d.head_dim || (!rm.pos && !pos0))
+        return cudaErrorInvalidValue;
+    std::uint32_t q_heads = 0;
+    if (q_src != nullptr) {
+        // the views rmsnorm / rope_apply accept for q: same shape, head width = head_dim, rows = rows
+        if (!q || q_src_view.rows != rows || q_view.rows != rows || q_src_view.groups != q_view.groups ||
+            q_src_view.n != d.head_dim || q_view.n != d.head_dim)
+            return cudaErrorInvalidValue;
+        q_heads = q_view.groups;
+    }
+    const QkRopeStore a{d, q_src, q_src_view, q_gain, q, q_view, k, k_gain, v, rotary_dim / 2, cos_table, sin_table, eps,
+                        k_cache, v_cache, pos0};
+    const auto geometry = device::decode_geometry::row_groups(q_heads + d.kv_heads, rows);
+    return launch_pdl(rm.self ? qk_rope_store_kernel<true> : qk_rope_store_kernel<false>, geometry.grid<dim3>(),
+                      geometry.block<dim3>(), stream, a, q_heads, rm);
 }
 
 namespace {
@@ -1228,11 +1354,61 @@ cudaError_t prepare_append_prepared_bf16(const AttentionDims& d, const PreparedB
     return cudaSuccess;
 }
 
+cudaError_t prepare_append_prepared_bf16(const AttentionDims& d, const PreparedBf16Flash& prepared,
+                                         const PreparedBf16Projection& projection, const float* q, const float* k,
+                                         const float* v, attn::kv_grouped_rows::Pages pages, kv::Form form,
+                                         kv::Writer writer, std::uint32_t pos0, std::uint32_t rows, float* out,
+                                         FlashPipe pipe, unsigned* failure, PreparedProjectedAppend& append,
+                                         bool& declined) {
+    namespace pk = attn_core::paged_kv;
+    append = {};
+    declined = true;
+    const pk::Append pk_append{pages, k, v, pos0, rows, d.kv_heads, d.head_dim, d.max_positions, prepared.wrapped,
+                               failure, writer};
+    if (!pk::valid(pk_append)) return cudaSuccess;
+    if (auto status = prepare_prepared_bf16_projected(d, prepared, projection, q, pages, form, pos0, rows, out, pipe,
+                                                      failure, append.launch_, declined);
+        status != cudaSuccess || declined) return status;
+    const std::size_t kv_bytes = std::size_t{rows} * d.kv_heads * d.head_dim * sizeof(float);
+    if (!core::reads_disjoint_from_writes({{k, kv_bytes}, {v, kv_bytes}}, {{failure, sizeof(unsigned)}})) {
+        append = {};
+        declined = true;
+        return cudaSuccess;
+    }
+    append.dims_ = d;
+    append.q_ = q;
+    append.k_ = k;
+    append.v_ = v;
+    append.sinks_ = prepared.sinks;
+    append.pages_ = pages;
+    append.kv_form_ = form;
+    append.kv_writer_ = writer;
+    append.pos0_ = pos0;
+    append.rows_ = rows;
+    append.wrapped_ = prepared.wrapped;
+    append.out_ = out;
+    append.failure_ = failure;
+    return cudaSuccess;
+}
+
 cudaError_t submit_append_prepared_bf16(const PreparedProjectedAppend& append, cudaStream_t stream, bool kv_written) {
     if (!append.admitted()) return cudaErrorInvalidValue;  // never prepared, or the preparation was refused
     const auto hook = append_boundary_hook.load(std::memory_order_relaxed);  // read once per submission
-    auto status = kv_written ? cudaSuccess : kv_store_prepared_bf16(append.dims_, append.k_, append.v_, append.k_cache_, append.v_cache_, append.pos0_,
-                                         append.rows_, append.wrapped_, stream);
+    cudaError_t status = cudaSuccess;
+    if (!kv_written) {
+        if (append.pages_) {
+            namespace pk = attn_core::paged_kv;
+            const pk::Append pk_append{append.pages_, append.k_, append.v_, append.pos0_, append.rows_,
+                                       append.dims_.kv_heads, append.dims_.head_dim, append.dims_.max_positions,
+                                       append.wrapped_, append.failure_, append.kv_writer_};
+            status = attn::kv_grouped_rows::dispatch(append.kv_form_, [&]<kv::Form F>() {
+                return pk::enqueue<F>(pk_append, stream, nullptr);
+            }, cudaErrorNotSupported);
+        } else {
+            status = kv_store_prepared_bf16(append.dims_, append.k_, append.v_, append.k_cache_, append.v_cache_,
+                                            append.pos0_, append.rows_, append.wrapped_, stream);
+        }
+    }
     if (status != cudaSuccess) return status;
     if (hook) hook();  // test seam: null in production
     status = launch_prepared_bf16_projected(append.launch_, stream);

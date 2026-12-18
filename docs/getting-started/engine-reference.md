@@ -100,7 +100,12 @@ ninja -C build strix-hip-decode-token
 
 ## Command line
 
-FAST is the default profile. EXACT is bit-exact to the engine reference.
+For the optional Qwen4 HIP routed-width experiment, see
+[MoE top-k expansion and Eq. 4 scaling](../engine/moe-topk-expansion.md).
+The default width comes from the model.
+
+EXACT is bit-exact to the engine reference. The omitted profile depends on the
+model, backend and launcher. See [profile defaults by model](../toggles.md#profiles-and-automatic-admission).
 Under `--profile turbo`, qualified TURBO levers turn on automatically in
 regimes where they beat FAST. Qwen, DS41 pair, GLM pair and MiniMax pair use
 the [shared resolver](../../include/strix/turbo.hpp) with versioned names
@@ -171,22 +176,13 @@ rows: the regime (`--profile turbo`, default rows) KL 0.00906, top-1 0.9844, dNL
 (`--expert-turbo-rows off`) KL 0.00948, top-1 0.9785, dNLL +0.00543. The reported bundle needs qualification
 for automatic selection via the model preset.
 
-Qwen accepts `--profile default|fast|quality|turbo` for CLI decode, `--http-serve`,
-MTP and the MTP qualification runner. Omission means `default`: it exports no
-profile switches and preserves the existing exact bundle, output WMMA and
-automatic prefill pair, including their existing admission guards.
-`fast` applies ready rows and explicitly provisional runnable rows in the
-[profile table](../../include/strix/qwen_profile_table.hpp). It currently exports
-`STRIX_QPF2K_MOE_ROUTE_BF16=1` for BF16 MoE route storage without `--allow-pending`.
-This row is selected ahead of its qualification receipt: it is bit-changing,
-changes logits, and its qualification is in progress. The receipt reports status
-`provisional` and stamps `qualification in progress: moe_route_bf16`; one stderr
-line states the bit change and qualification status. Attention budget, FP16
-recurrent chunks and output head remain pending because their implementations
-are absent. Each keeps the builtin running, appears with its target in
-`profile.pending`, and prints one stderr notice. Pending rows never cause a
-refusal. `quality` currently runs default settings and prints
-`quality: no quality rows for this model, using default`.
+The native Qwen HIP parser accepts `exact` (alias `default`), `fast`, `quality` and
+`turbo`. With the profile omitted it resolves FAST, including Qwen4 on the native HIP
+handoff. Explicit EXACT selects the reference and disables the tier's FP16 WMMA prefill
+and HC output WMMA. FAST and TURBO apply the rows admitted by the
+[profile table](../../include/strix/qwen_profile_table.hpp) for the loaded pack and route.
+The native `quality` column issues a notice that there are no quality rows. The
+launcher's [quality preset](../engine/loop-and-quality.md) requires a model declaration.
 
 Explicit environment and lever options take precedence and are recorded as
 explicit or off; explicit off prevents profile application. An explicit request
@@ -209,9 +205,9 @@ before switch readers; provenance markers preserve resolution across a future
 re-exec. Cache identity changes only through the applied arithmetic switches.
 Profile controls are server-level and require a restart.
 
-The governed HC output option is independent of the product profile table.
-`default`, `fast` and `quality` all retain default `hc_output_wmma`;
-`--prefill-disable hc_output_wmma` or `--prefill-exact-fp16` restricts that
+The governed HC output option honors the explicit EXACT tier.
+FAST and TURBO admit `hc_output_wmma` where eligible.
+Use `--prefill-disable hc_output_wmma` or `--prefill-exact-fp16` to restrict that
 registry without changing the product profile or its BF16 MoE route storage
 selection. To restore FP32 route storage with `fast`, also use
 `--prefill-moe-route-bf16 off`. The declared `prefill_identity` names the
@@ -228,7 +224,7 @@ the MTP options are documented in [mtp-native-cli.md](../engine/speculative/mtp-
 The recommended single-request CLI command is:
 
 ```sh
-strix-hip-decode-token MODEL.gguf $(cat prompt.ids) --generate 256
+strix-hip-decode-token MODEL.gguf --prompt-ids prompt.ids --generate 256
 ```
 
 Add `--print-effective-config` to print deterministic resolution JSON and exit **before HIP initialization**.
@@ -291,15 +287,23 @@ organization flags, and target-input export/diagnostic routes. **MTP decode and 
 fast prefill automatically yet.** GSQ manifests decline the new auto route; default-injected settings are
 filtered per GSQ owner, so GSQ runs without the former requirement to disable the whole default set.
 
-Long prompts run with the default command up to the model maximum of 262,144 tokens (prompt plus generation):
-the automatic context is clamped to that maximum, the admission estimate credits the PLE pages that reclaim will
-free, and the tile falls back from T16384 (when eligible) to T8192, T4096 and then T2048 before the route declines,
-reporting each failed tile and its reason. A prompt plus generation above the native 262,144 positions, or an
-explicit `--context` above it, is refused unless experimental YaRN is explicitly requested. The diagnostic
-recommends `--rope-yarn 2` up to 524,288 or `--rope-yarn 4` up to 1,048,576, together with an explicit
-`--context`; prompts above 524,288 ids need `--prompt-ids FILE`. These are supported extents, not qualified
-model-fidelity or complete-workload bands. HTTP uses the same opt-in rule and still refuses YaRN execution.
-Every request native RoPE admits keeps it. Automatically discovered MTP bundle runtime budgets grow to the
+The automatic prompt route accepts up to 262,144 positions including generation. Its memory estimate
+credits reclaimable PLE pages and tries T16384 when eligible, then T8192, T4096 and T2048. It reports
+each failed tile and the reason. Use `--prompt-ids FILE` for large prompts.
+
+On HIP, **Qwen4-35B-A3B** can request its longer native extent explicitly. For example, use
+`--context 1048576 --unqualified-context` on the CLI or HTTP server. The checkpoint must declare the
+architecture, width, block count, context length, rotary dimensions and frequency base that the model
+specifies. Both preflight and execution check the header. The prompt plus generation must fit.
+The positions use native RoPE with no coefficient table. `--print-effective-config` reports the
+admitted rotary extent and `longer_context_qualified: false`. This opt-in establishes host admission
+only. Device memory, model fidelity, drafter and serving gates still apply independently.
+
+**Flash Next** retains its native 262,144-position limit. Experimental YaRN requires explicit
+`--context` and `--rope-yarn 2` up to 524,288 or `--rope-yarn 4` up to 1,048,576. The
+[serving restrictions](../engine/serving/serving.md) apply. Capacity never selects YaRN.
+
+Automatically discovered MTP bundle runtime budgets grow to the
 predictor's need at the admitted context (2,304 bytes per position plus workspace). Explicit CLI or bundle
 budgets remain ceilings and refuse insufficient capacity on CLI and serving paths alike. Startup and
 `--print-effective-config` report requested/effective runtime bytes and their source on stderr. A
@@ -353,7 +357,11 @@ except that the single-session MTP route also takes `STRIX_DISPATCH_FUSE=1` for 
 MTP command below (groups 1-4, plus the known-prefix window options), with no other route, low-level or `--mtp-*`
 option, cohort, HTTP or diagnostic control, on a qualified target and checkpoint. A `--mtp-golden-dump` run (which
 writes the reference from an unfused run), `--mtp-metadata-only`, sampling, an explicit `--mtp-ngram-draft` mode
-and session or state import keep the historical environment.
+and session or state import keep the historical environment. The admitted resident server (HTTP and the serving
+prefix) takes `STRIX_DISPATCH_FUSE=1`, `STRIX_LM_HEAD_ROWS_LEAN=2` and `STRIX_LM_HEAD_COHORT_LEAN=1` with its prefill
+organisation, outside the YaRN rotary route; each keeps its `=0` switch and `STRIX_SERVE_PREFILL_ORG=0` declines the
+organisation. A JSON-constrained, penalized or logprobs request keeps its MTP window under the fuse. Host tests cover
+the resolution and the admission rule; the HTTP policy gate with the folds on has not been run on the device yet.
 Pre-main initialization retains the historical tiled settings and route-gated PLE reclaim for other clients.
 See the [full catalog](../optimizations.md#qwen-defaults) for every value and guard.
 
@@ -381,7 +389,7 @@ A speculative run has four groups of options.
 **1. Target model and generation for the explicit MTP route**
 
 ```sh
-strix-hip-decode-token MODEL.gguf $(cat prompt.ids) --generate 256 \
+strix-hip-decode-token MODEL.gguf --prompt-ids prompt.ids --generate 256 \
   --context 8192 --execution-mode eager --residency register \
   --optimization-profile auto \
   --numerical-profile hc-splitk-f32+q51-q80-a8-down+q5k-a8-gateup+dense-a8-v1

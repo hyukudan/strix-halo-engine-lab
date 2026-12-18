@@ -1,6 +1,7 @@
 // Compile the actual serve binding against host sizing/transport doubles. No HIP headers or model weights.
 #include "strix/deploy/binding.hpp"
 #include "strix/deepseek41_prefill.hpp"
+#include "strix/ds41_expert_tp.hpp"
 #include "strix/deepseek41_serve_sched.hpp"
 #include "strix/dist/transport.hpp"
 #include "strix/engine_profile.hpp"
@@ -22,10 +23,11 @@ const profile::Resolution& profile_resolution() { static const profile::Resoluti
 }
 namespace strix::ds41::expert_tp { bool enabled_from_env() { return false; } }
 namespace strix::deepseek41 {
-std::uint64_t DevicePrefill::owned_weight_bytes(const std::filesystem::path&, const PrefillOptions&) { return 2ULL << 30; }
+std::uint64_t DevicePrefill::owned_weight_bytes(const std::filesystem::path&, const PrefillOptions&, std::uint64_t*) { return 2ULL << 30; }
 }
 namespace {
 struct Args {
+    std::uint64_t (*vision_peak)(std::uint32_t, std::uint32_t) = nullptr;
     std::string model = "fixture.gguf", model_id = "deepseek-v4.1-flash", deploy = "auto", transport = "usb4auto";
     std::string dspark, hetero_listen;
     std::uint32_t context = 4096, slots = 4, layers = 40, prefill_rows = 4096;
@@ -34,30 +36,36 @@ struct Args {
     std::optional<strix::pair::StartupMode> pair_mode;
     std::shared_ptr<const strix::deploy::Spec> deploy_spec;
     std::shared_ptr<const strix::deploy::Plan> deployment_plan;
+    std::uint32_t world = 2;  // 1: --transport single
+    [[nodiscard]] bool single() const noexcept { return world == 1U; }
 };
 struct NativeOptions { std::uint32_t context, slots, world = 2; bool tp_attention = true; };
 NativeOptions forward_options(const Args& a, void*, std::uint32_t) { return {a.context, a.slots}; }
 struct BatchForward {
-    struct Footprint { std::uint64_t weights, state_per_slot, workspace, pool, trellis; };
+    struct Footprint { std::uint64_t weights, state_per_slot, workspace, pool, trellis, hybrid = 0; };
     static std::uint32_t configured_row_limit() { return 8; }
     static Footprint footprint(const std::string&, const NativeOptions& o) {
         return {40ULL << 30, std::uint64_t{o.context} * 1024, 1ULL << 30, 0, 0};
     }
-    static std::map<std::string, std::uint64_t> file_form_weight_sizes(const std::string&, const NativeOptions&) { return {}; }
+    static std::map<std::string, std::uint64_t> file_form_weight_sizes(const std::string&, const NativeOptions&,
+                                                                       std::vector<bool>* = nullptr,
+                                                                       std::shared_ptr<const strix::weight::hybrid_rot_lut::Overlay>* = nullptr,
+                                                                       std::set<std::string>* = nullptr) { return {}; }
 };
 // Host stand-in for the serve binary's slot ceiling (the fixture has no cohort route: the row limit).
 std::uint32_t max_serve_slots(const Args&) { return BatchForward::configured_row_limit(); }
 #include "../apps/deepseek41_deploy.inc"
 
 void require(bool value, const char* message) { if (!value) throw std::runtime_error(message); }
-void fake_memory(const char* value) {
+void set_env(const char* name, const char* value) {  // "": unset
 #ifdef _WIN32
-    _putenv_s("STRIX_DEPLOY_FAKE_MEM_GIB", value);
+    _putenv_s(name, value);
 #else
-    if (*value) setenv("STRIX_DEPLOY_FAKE_MEM_GIB", value, 1);
-    else unsetenv("STRIX_DEPLOY_FAKE_MEM_GIB");
+    if (*value) setenv(name, value, 1);
+    else unsetenv(name);
 #endif
 }
+void fake_memory(const char* value) { set_env("STRIX_DEPLOY_FAKE_MEM_GIB", value); }
 class Peer final : public strix::dist::Transport {
 public:
     bool mismatch = false;
@@ -86,23 +94,68 @@ int main() try {
     auto plan = strix::deploy::resolve(*a.deploy_spec, {d, d}, Ds41FootprintProvider(a));
     require(!plan.refused && plan.ranks.size() == 2 && plan.chosen.topology == "tp2", "DS41 target admission");
     require(plan.ranks[0].footprint.weights == 40ULL << 30 && plan.ranks[0].kv_bytes == 16ULL << 20, "native describe accounting");
+    a.vision_peak = [](std::uint32_t rank, std::uint32_t rows) -> std::uint64_t { return rows + rank; };
+    a.prefill_rows_auto = true;
+    plan = strix::deploy::resolve(*a.deploy_spec, {d, d}, Ds41FootprintProvider(a));
+    require(!plan.refused, "vision with automatic rows");
+    for (unsigned rank = 0; rank < 2; ++rank) {
+        const auto& extra = plan.ranks[rank].footprint.extra;
+        require(std::any_of(extra.begin(), extra.end(), [&](const auto& entry) {
+            return entry.first == "vision" && entry.second == a.context + rank;
+        }), "rank-specific vision budget");
+    }
+    a.vision_peak = nullptr;
+    a.prefill_rows_auto = false;
     a.prefix_cache_mb = 512;
     plan = strix::deploy::resolve(*a.deploy_spec, {d, d}, Ds41FootprintProvider(a));
     require(plan.refused && plan.reasons[0].find("prefix/session cache") != std::string::npos, "unknown peak refuses");
     a.prefix_cache_mb = 0;
     a.context = 131072;
     prepare_deployment(a);
-    require(strix::deploy::resolve(*a.deploy_spec, {d, d}, Ds41FootprintProvider(a)).refused, "unmeasured prefill estimate refused");
+    // Above 65,536 positions the prefill workspace is the itemised budget of the route's buffers (capacity and context
+    // terms), admitted where it fits; a prefill form whose buffers are outside that statement is still refused.
+    plan = strix::deploy::resolve(*a.deploy_spec, {d, d}, Ds41FootprintProvider(a));
+    require(!plan.refused, "itemised prefill estimate admitted at 131072 positions");
+    require(plan.ranks[0].footprint.workspace == (1ULL << 30) + strix::deepseek41::sched::prefill_piece_bytes(4096U, 131072U),
+            "prefill workspace = the piece budget at the context");
+    strix::deploy::DeviceFacts tight = d;
+    tight.mem_total_bytes = tight.mem_free_bytes = 44ULL << 30;
+    require(strix::deploy::resolve(*a.deploy_spec, {tight, tight}, Ds41FootprintProvider(a)).refused, "a budget that does not fit is refused");
+    set_env("STRIX_DS41_PREFILL_SLABS", "1");
+    require(strix::deploy::resolve(*a.deploy_spec, {d, d}, Ds41FootprintProvider(a)).refused, "a prefill form outside the itemised estimate is refused");
+    set_env("STRIX_DS41_PREFILL_SLABS", "");
     a.device_prefill = false;
     require(!strix::deploy::resolve(*a.deploy_spec, {d, d}, Ds41FootprintProvider(a)).refused, "rows route header-only footprint");
     fake_memory("128");
     Peer peer;
-    resolve_live_deployment(a, 0, peer);
+    resolve_live_deployment(a, 0, &peer);
     require(a.deployment_plan && !a.deployment_plan->refused && a.deployment_plan->devices.size() == 2, "live measured agreement");
     peer.mismatch = true;
     bool refused = false;
-    try { resolve_live_deployment(a, 0, peer); } catch (const std::exception&) { refused = true; }
+    try { resolve_live_deployment(a, 0, &peer); } catch (const std::exception&) { refused = true; }
     require(refused, "peer hash mismatch refused");
+    {
+        // world 1 (--transport single): one node, topology "single", no peer exchange; the prefill workspace is the
+        // unsplit piece budget (every row's residual streams on this rank: 352 KiB per row)
+        Args one;
+        one.transport = "single";
+        one.world = 1;
+        one.context = 131072;
+        prepare_deployment(one);
+        require(one.deploy_spec->nodes == 1, "single: one node");
+        const auto p1 = strix::deploy::resolve(*one.deploy_spec, {d}, Ds41FootprintProvider(one));
+        require(!p1.refused && p1.ranks.size() == 1 && p1.chosen.topology == "single", "single: one-node admission");
+        require(p1.ranks[0].footprint.workspace == (1ULL << 30) + strix::deepseek41::sched::prefill_piece_bytes(4096U, 131072U, false),
+                "single: unsplit prefill workspace");
+        require(strix::deepseek41::sched::prefill_piece_bytes(4096U, 131072U, false) >
+                    strix::deepseek41::sched::prefill_piece_bytes(4096U, 131072U),
+                "single: the unsplit rows cost more than the pair's split rows");
+        resolve_live_deployment(one, 0, nullptr);
+        require(one.deployment_plan && !one.deployment_plan->refused && one.deployment_plan->devices.size() == 1,
+                "single: live resolution without a peer");
+        require(Ds41FootprintProvider(one).topologies() == std::vector<std::string>{"single"}, "single: provider topology");
+        require(Ds41FootprintProvider(a).topologies() == std::vector<std::string>{"tp2"}, "pair: provider topology unchanged");
+    }
     fake_memory("");
     // The pair-mode class of the binding: replica charges both EP2 ranks co-resident on each node (the in-process
     // pair), split charges one rank per node, and a refused deployment plan refuses every mode.

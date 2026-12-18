@@ -20,6 +20,7 @@ struct ServeOptions {
 struct ServePreparation final : strix::serve::ServicePreparation {
     strix::session::kv_precision::Resolution kv;
     ServeOptions opt;
+    TokenSamplerOptions sampler_options{SampledAcceptance::coupled};
     // The host route by default (defaults::parse_cli): GPU-direct is an explicit --transport usb4gpu.
     std::string transport_spec = "usb4-auto", bind = "127.0.0.1", model_id = "minimax-m3.1-flash";
     std::string dspark_dir, dspark_exl3, check, check_nested;

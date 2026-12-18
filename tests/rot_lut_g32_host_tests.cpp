@@ -8,13 +8,16 @@
 #include "strix/weight/formats/rot_lut_g32.hpp"
 #include "strix/weight/formats/rot_lut_tile_plan.hpp"
 #include "strix/weight/host_rot_lut_calib.hpp"
+#include "rot_lut_coder_golden.hpp"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -350,7 +353,56 @@ template <unsigned Bits> void schedule_identity(std::mt19937& rng) {
 // Weight error against uniform IU4 g64 (one FP16 scale per 64, 4.25 bit / weight) in the same rotated basis.
 // The stage maps of the tensor schedule: every stored word and every activation fragment of a phase is staged exactly
 // once, a lane reads back the two K8 words of its own K16 step, and the exact group float is the conversion.
+// One 128-byte transaction per 16 low pairs, 32 high words or eight activation fragments.
+// Also check the producer writes and the inverse permutation on every logical slot.
+void tile_plan_banks() {
+    bool padding = true;
+    for (unsigned count : {1U, 15U, 16U, 31U, 65U, 65535U, 65535U * 16U}) {
+        for (unsigned row = 0; row < count + plan::kOutputs; ++row)
+            padding &= plan::row_or_zero(row, count) == (row < count ? row : 0U);
+    }
+    check(padding, "tile padding selects row zero and preserves every live row");
+    const auto full = [](unsigned n, unsigned words, auto address) {
+        std::uint32_t banks = 0;
+        for (unsigned lane = 0; lane < n; ++lane) {
+            const unsigned start = address(lane);
+            if (start % words != 0U) return false;
+            for (unsigned w = 0; w < words; ++w) banks |= 1U << ((start + w) % 32U);
+        }
+        return banks == 0xffffffffU;
+    };
+    bool writes = true, reads = true;
+    for (unsigned i = 0; i < plan::kLowLoads; ++i)
+        writes &= full(32U, 1U, [i](unsigned lane) {
+            const auto [row, word] = plan::low_load(lane, i);
+            return row * plan::kPhaseLowWords + plan::low_slot(row, word);
+        });
+    for (unsigned i = 0; i < plan::kHighLoads; ++i)
+        writes &= full(32U, 1U, [i](unsigned lane) {
+            const auto [row, word] = plan::high_load(lane, i);
+            return row * plan::kPhaseHighWords + plan::high_slot(row, word);
+        });
+    for (unsigned g = 0; g < plan::kPhaseGroups; ++g) {
+        for (unsigned half : {0U, 16U})
+            reads &= full(16U, 2U, [=](unsigned row) {
+                return row * plan::kPhaseLowWords + plan::low_slot(row, plan::lane_low_word(row + half, g));
+            });
+        reads &= full(32U, 1U, [g](unsigned lane) {
+            const unsigned row = lane % 16U;
+            return row * plan::kPhaseHighWords + plan::high_slot(row, plan::lane_high_word(lane, g));
+        });
+    }
+    for (unsigned row = 0; row < 16U * plan::kMaxInputTiles; ++row) {
+        writes &= full(8U, 4U, [row](unsigned f) { return 4U * plan::fragment_slot(row, f); });
+        if (row % 8U == 0U)
+            for (unsigned f = 0; f < plan::kPhaseFragments; ++f)
+                reads &= full(8U, 4U, [=](unsigned i) { return 4U * plan::fragment_slot(row + i, f); });
+    }
+    check(writes && reads, "tile plan: all 32 banks used exactly once per stage transaction");
+}
+
 void tile_plan_maps() {
+    tile_plan_banks();
     bool low = true, high = true;
     std::array<unsigned, 16U * plan::kPhaseLowWords> low_hits{};
     std::array<unsigned, 16U * plan::kPhaseHighWords> high_hits{};
@@ -358,12 +410,17 @@ void tile_plan_maps() {
         for (unsigned i = 0; i < plan::kLowLoads; ++i) {
             const auto at = plan::low_load(lane, i);
             low = low && at.row < 16U && at.word < plan::kPhaseLowWords;
-            if (low) ++low_hits[at.row * plan::kPhaseLowWords + at.word];
+            const unsigned slot = plan::low_slot(at.row, at.word);
+            low = low && slot < plan::kPhaseLowWords && plan::low_slot(at.row, slot) == at.word &&
+                  (slot % 2U == at.word % 2U) && plan::low_slot(at.row, at.word ^ 1U) == (slot ^ 1U);
+            if (low) ++low_hits[at.row * plan::kPhaseLowWords + slot];
         }
         for (unsigned i = 0; i < plan::kHighLoads; ++i) {
             const auto at = plan::high_load(lane, i);
             high = high && at.row < 16U && at.word < plan::kPhaseHighWords;
-            if (high) ++high_hits[at.row * plan::kPhaseHighWords + at.word];
+            const unsigned slot = plan::high_slot(at.row, at.word);
+            high = high && slot < plan::kPhaseHighWords && plan::high_slot(at.row, slot) == at.word;
+            if (high) ++high_hits[at.row * plan::kPhaseHighWords + slot];
         }
     }
     for (const unsigned n : low_hits) low = low && n == 1U;
@@ -385,7 +442,9 @@ void tile_plan_maps() {
             for (unsigned i = 0; i < tm; ++i) {
                 const auto at = plan::fragment_load(thread, i);
                 ok = ok && at.row < 16U * tm && at.fragment < plan::kPhaseFragments;
-                if (ok) ++hits[at.row * plan::kPhaseFragments + at.fragment];
+                const unsigned slot = plan::fragment_slot(at.row, at.fragment);
+                ok = ok && slot < plan::kPhaseFragments && plan::fragment_slot(at.row, slot) == at.fragment;
+                if (ok) ++hits[at.row * plan::kPhaseFragments + slot];
             }
         for (const unsigned n : hits) ok = ok && n == 1U;
         check(ok, "tile plan: the group stages every activation fragment once per phase");
@@ -400,7 +459,9 @@ void tile_plan_maps() {
     check(read, "tile plan: lanes 0..15 read K16 step 0 of a group and lanes 16..31 step 1");
     bool exact = true;
     for (int d = -plan::kGroupDotBound; d <= plan::kGroupDotBound; ++d) {
-        const float magic = plan::group_dot_float(d), converted = static_cast<float>(d);
+        // Frozen previous conversion over all 1,032,257 reachable signed sums, including zero.
+        const float magic = std::bit_cast<float>(0x4b400000U + static_cast<std::uint32_t>(d)) - 12582912.0F;
+        const float converted = plan::group_dot_float(d);
         exact = exact && std::memcmp(&magic, &converted, sizeof(float)) == 0;
     }
     const float zero = plan::group_dot_float(0);
@@ -410,12 +471,14 @@ void tile_plan_maps() {
 
 // tile_iu8_multi's schedule (the host statement that fills and reads the stages through the plan maps) is the integer
 // identity for every number of input tiles per workgroup, ragged rows and outputs, and two workgroups along the rows.
-template <unsigned Bits> void tile_plan_identity(std::mt19937& rng) {
+template <unsigned Bits> void tile_plan_identity(std::mt19937& shared) {
+    std::mt19937 odd_k(0x2563U);  // Keep the calibration fixtures' stream independent of the odd-tile case.
     struct Shape {
         std::size_t outputs, k;
     };
     // 77 = one full workgroup and one with a 13-row wave and three waves outside the matrix; 19 = one ragged group.
-    for (const Shape shape : {Shape{77U, 512U}, Shape{19U, 256U}, Shape{64U, 256U}}) {
+    for (const Shape shape : {Shape{77U, 512U}, Shape{19U, 256U}, Shape{64U, 256U}, Shape{17U, 768U}}) {
+        auto& rng = shape.k == 768U ? odd_k : shared;
         constexpr std::size_t kMost = 96;
         rl::Image<Bits> image(ramp_header<Bits>(), shape.outputs, shape.k);
         std::uniform_real_distribution<float> scale(0.5e-3F, 4.0e-3F);
@@ -530,6 +593,25 @@ void inverse_identity(std::mt19937& rng) {
     for (std::size_t i = 0; i < k; ++i)
         for (std::size_t j = 0; j <= i; ++j) singular[i * k + j] = 1.0;  // rank one
     check(throws([&] { (void)calib::verified_inverse_factor(singular, k, 0.0); }), "a singular matrix without damp throws");
+    // Reverse-Cholesky + 32-probe Rademacher check: agrees with verified_inverse_factor to FP64 rounding and keeps
+    // thread independence and refusals.
+    const auto rev = calib::verified_inverse_factor_reverse(h, k, calib::kDefaultDamp, 3U);
+    const auto rev1 = calib::verified_inverse_factor_reverse(h, k, calib::kDefaultDamp, 1U);
+    check(rev.identity_error < calib::kIdentityBound, "reverse factor: |U^T U H z - z| < 1e-5");
+    check(rev.u == rev1.u && rev.identity_error == rev1.identity_error, "reverse factor independent of thread count");
+    check(rev.dead == factor.dead && rev.h == factor.h, "reverse factor keeps damped H and dead mask");
+    double max_u_diff = 0.0, max_u_norm = 0.0;
+    for (std::size_t idx = 0; idx < k * k; ++idx) {
+        max_u_diff = std::max(max_u_diff, std::fabs(rev.u[idx] - factor.u[idx]));
+        max_u_norm = std::max(max_u_norm, std::fabs(factor.u[idx]));
+    }
+    check(max_u_diff <= 1e-11 * max_u_norm, "reverse factor U matches verified_inverse_factor to 1e-11 relative");
+    std::printf("reverse factor: reported identity error %.3g, max |U_rev - U| / |U| = %.3g\n",
+                rev.identity_error, max_u_diff / std::max(max_u_norm, 1e-30));
+    check(throws([&] { (void)calib::verified_inverse_factor_reverse(h, k, calib::kDefaultDamp, 1U, 1e-30); }),
+          "reverse factor: a missed bound throws");
+    check(throws([&] { (void)calib::verified_inverse_factor_reverse(singular, k, 0.0); }),
+          "reverse factor: a singular matrix without damp throws");
 }
 
 // An input that never fired takes the mean diagonal of the inputs that did: the damping of the live inputs follows
@@ -673,30 +755,97 @@ void coder_stages(std::mt19937& rng) {
           "a start-scale count outside 1 .. 9 is refused");
 }
 
+// A comparison between two fitting trajectories is specific to the input. Standard-library
+// normal distributions need not generate the same matrix. Use the specified mt19937 words,
+// twelve centered 10-bit uniforms, binary scales and sparse outliers for the 1% regression.
+std::vector<float> table_fixture(std::size_t n, std::size_t k) {
+    std::mt19937 words(20261209U);
+    std::vector<float> w(n * k);
+    for (std::size_t r = 0; r < n; ++r) {
+        const float spread = static_cast<float>(256U + words() % 768U) / 512.0F;
+        for (std::size_t j = 0; j < k; ++j) {
+            int sum = -6138;
+            for (int i = 0; i < 12; ++i) sum += static_cast<int>(words() >> 22U);
+            const float scale = words() % 100U == 0 ? 6.0F : 1.0F;
+            w[r * k + j] = static_cast<float>(sum) * (1.0F / 65536.0F) * spread * scale;
+        }
+    }
+    iu4r::rotate_rows(w.data(), n, k);
+    return w;
+}
+
+template <class Header>
+double final_error(const Header& h, const std::vector<float>& w, std::size_t n, std::size_t k, const double* diagonal) {
+    const auto q = dequantise(calib::quantise(w.data(), n, k, h, nullptr, diagonal, {}, 2U));
+    double sum = 0.0;
+    for (std::size_t i = 0; i < w.size(); ++i) {
+        const double diff = static_cast<double>(q[i]) - w[i];
+        sum += diagonal[i % k] * diff * diff;
+    }
+    return sum;
+}
+
+// For the variable input, check what the fitter guarantees. On its sampled rows and
+// one-sweep objective the winning candidate must be at least as good as the initial grid.
+template <unsigned Bits>
+void check_fit_objective(const std::vector<float>& w, std::size_t n, std::size_t k, const double* diagonal) {
+    constexpr auto count = calib::kTableSampleRows;
+    std::vector<std::size_t> order(n);
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    std::vector<double> norm(n);
+    for (std::size_t i = 0; i < w.size(); ++i) norm[i / k] += static_cast<double>(w[i]) * w[i];
+    std::stable_sort(order.begin(), order.end(), [&](auto a, auto b) { return norm[a] < norm[b]; });
+    std::vector<bool> sampled(n);
+    for (std::size_t i = 0; i < count; ++i) sampled[order[(2U * i + 1U) * n / (2U * count)]] = true;
+    const auto weighted = calib::fit_table<Bits>(w.data(), n, k, 6U, count, diagonal);
+    const auto cost = [&](const auto& h) {
+        calib::Options opt;
+        opt.feedback = false;
+        opt.cd_sweeps = 1U;
+        opt.frozen_guard = false;
+        const auto image = calib::quantise(w.data(), n, k, h, nullptr, diagonal, opt, 2U);
+        double total = 0.0;
+        for (std::size_t r = 0; r < n; ++r) {
+            if (!sampled[r]) continue;
+            double error = 0.0;
+            for (std::size_t j = 0; j < k; ++j) {
+                const double scale = static_cast<double>(image.row_scale[r]) * rl::tier_value(image.tier(r, j));
+                const double diff = scale * h.level(image.code(r, j)) - w[r * k + j];
+                error += diagonal[j] * diff * diff;
+            }
+            total += error;
+        }
+        return total;
+    };
+    check(cost(weighted) <= cost(calib::fit_table<Bits>(w.data(), n, k, 0U, count, diagonal)),
+          "table fit retains the best sampled weighted objective");
+
+    // Keep the original all-row comparison visible. Neither the plain trajectory nor
+    // the final multi-sweep coder participates in the weighted candidate selection.
+    const double plain_error = final_error(calib::fit_table<Bits>(w.data(), n, k), w, n, k, diagonal);
+    const double weighted_error = final_error(weighted, w, n, k, diagonal);
+    check(std::isfinite(plain_error) && std::isfinite(weighted_error), "table fit: finite all-row errors");
+    std::printf("rot-lut%u variable matrix, plain %.12f, weighted %.12f\n", Bits, plain_error, weighted_error);
+}
+
 // The table fit: sampled rows by norm, weighted by the input energies, independent of the thread count.
 void table_fit(std::mt19937& rng) {
     constexpr std::size_t k = 256, n = 700;  // more rows than the sample
-    const auto w = rotated_weights(n, k, rng, true);
+    const auto variable = rotated_weights(n, k, rng, true);
+    const auto w = table_fixture(n, k);
     std::vector<double> diagonal(k);
     for (std::size_t j = 0; j < k; ++j) diagonal[j] = j % 32U < 8U ? 40.0 : 0.25;  // a few inputs carry the output energy
+    check_fit_objective<4>(variable, n, k, diagonal.data());
+    check_fit_objective<6>(variable, n, k, diagonal.data());
     const std::vector<double> ones(k, 1.0);
     for (const unsigned bits : {4U, 6U}) {
-        const auto weighted_error = [&](const auto& header) {
-            const auto image = calib::quantise(w.data(), n, k, header, nullptr, diagonal.data(), {}, 2U);
-            const auto q = dequantise(image);
-            double sum = 0.0;
-            for (std::size_t i = 0; i < n * k; ++i) {
-                const double d = static_cast<double>(q[i]) - static_cast<double>(w[i]);
-                sum += diagonal[i % k] * d * d;
-            }
-            return sum;
-        };
         const auto run = [&](auto plain, auto same, auto unit, auto weighted, auto threaded, auto small, auto all) {
             check(*weighted.invalid() == '\0' && *plain.invalid() == '\0', "table fit: valid tables");
             check(plain.table == unit.table, "table fit: unit input energies are the plain squared error");
             check(weighted.table == threaded.table && plain.table == same.table, "table fit independent of the thread count");
             check(small.table == all.table, "table fit: a matrix within the sample uses every row");
-            const double e_plain = weighted_error(plain), e_weighted = weighted_error(weighted);
+            const double e_plain = final_error(plain, w, n, k, diagonal.data());
+            const double e_weighted = final_error(weighted, w, n, k, diagonal.data());
             std::printf("rot-lut%u table fit, energy-weighted coding error: plain table %.4e, weighted table %.4e\n", bits, e_plain, e_weighted);
             check(e_weighted <= e_plain * 1.01, "table fitted under the input energies codes no worse under them");
         };
@@ -859,8 +1008,41 @@ void cone_from_full_moments(std::mt19937& rng) {
         }
     }
     const double tau = calib::cone_tau(k);
-    check(calib::shrink_cone_moments(own, routed, pooled, k, tau) == bank.shrunk(1U, tau), "cone from full moments == accumulator, an expert with rows");
+    check(bank.effective_rows(1U) > 0.0 && bank.effective_rows(1U) < static_cast<double>(routed),
+          "Kish n_eff is strictly below raw row count for unequal router gates");
+    check(calib::shrink_cone_moments_effective(own, bank.effective_rows(1U), pooled, k, tau) == bank.shrunk(1U, tau),
+          "cone from full moments with Kish n_eff == accumulator, an expert with rows");
     check(calib::shrink_cone_moments({}, 0U, pooled, k, tau) == bank.shrunk(2U, tau), "cone from full moments == accumulator, an expert without rows");
+    // Kish n_eff exact check: equal gates -> n_eff == rows; 500 tiny gates (0.02) + 5 dominant gates (0.60) -> n_eff ~ 5.01.
+    {
+        calib::RoutedConeMoments kish(2U, k);
+        for (std::size_t r = 0; r < 20U; ++r) kish.add_routed(0U, 0.35, x.data() + (r % rows) * k);
+        check(std::fabs(kish.effective_rows(0U) - 20.0) < 1e-12, "Kish n_eff equals raw rows for uniform gates");
+        for (std::size_t r = 0; r < 500U; ++r) kish.add_routed(1U, 0.02, x.data() + (r % rows) * k);
+        for (std::size_t r = 0; r < 5U; ++r) kish.add_routed(1U, 0.60, x.data() + (r % rows) * k);
+        check(kish.rows(1U) == 505U && kish.effective_rows(1U) > 5.0 && kish.effective_rows(1U) < 6.5,
+              "Kish n_eff catches skewed router gates (505 rows -> ~5.6 effective)");
+    }
+    // Own-diagonal shrinkage (w2 / down_proj): preserves expert diagonal energy ratios, shrinks off-diagonals by
+    // n_eff / (n_eff + tau), gives dead neurons 1 + damp, unseen experts (1 + damp) I, and ignores pooled moments.
+    {
+        auto x_dead = x;
+        for (std::size_t r = 0; r < rows; ++r) x_dead[r * k + 7U] = 0.0F;
+        calib::RoutedConeMoments down(2U, k);
+        for (std::size_t r = 0; r < 40U; ++r) down.add_routed(0U, 0.4, x_dead.data() + r * k);
+        const auto h_down = down.shrunk(0U, tau, calib::kDefaultDamp, calib::ConeTarget::own_diagonal);
+        const auto h_unseen = down.shrunk(1U, tau, calib::kDefaultDamp, calib::ConeTarget::own_diagonal);
+        const auto factor_down = calib::verified_inverse_factor_reverse(h_down, k, 0.0);
+        check(factor_down.identity_error < calib::kIdentityBound, "own-diagonal shrunk moments pass factor identity");
+        check(std::fabs(h_down[7U * k + 7U] - (1.0 + calib::kDefaultDamp)) < 1e-12 && h_down[7U * k + 0U] == 0.0,
+              "own-diagonal: dead SwiGLU neuron gets 1 + damp and zero off-diagonals");
+        check(std::fabs(h_unseen[0] - (1.0 + calib::kDefaultDamp)) < 1e-15 && h_unseen[1] == 0.0,
+              "own-diagonal: unseen expert gets isotropic (1 + damp) I without pooled moments");
+        const auto h_full_diag = calib::shrink_cone_moments_effective(own, bank.effective_rows(1U), {}, k, tau, calib::kDefaultDamp,
+                                                                      calib::ConeTarget::own_diagonal);
+        check(h_full_diag == bank.shrunk(1U, tau, calib::kDefaultDamp, calib::ConeTarget::own_diagonal),
+              "own-diagonal from full moments (empty pool) == accumulator");
+    }
     check(throws([&] { (void)calib::shrink_cone_moments(own, routed, std::vector<double>(k * k, 0.0), k, tau); }) &&
               throws([&] { (void)calib::shrink_cone_moments(own, routed, pooled, k + 1U, tau); }) &&
               throws([&] { (void)calib::shrink_cone_moments(own, routed, pooled, k, -1.0); }),
@@ -918,6 +1100,76 @@ void iso_var(std::mt19937& rng) {
     check(std::fabs(calib::softmax_uncertainty(p, 4U) - 0.625) < 1e-12, "head row weight 1 - sum p^2");
 }
 
+// The coder's bytes, pinned (tests/rot_lut_coder_golden.hpp): digests written by the coder before its exact fast
+// paths (the cell tables of the quotient searches, the hinted and pruned tier search, the side-by-side tier refit
+// without moments), equal on GCC and MSVC builds. Threads 1 .. 3 in turn: the bytes never depend on them.
+constexpr std::uint64_t kCoderGolden[] = {
+    0x4620aec992a60094ULL, 0xfee4495c07fa3a44ULL, 0xef41bcd9f88d28fbULL, 0x4bcfa4515c32872dULL,
+    0xe931de5c4c77d766ULL, 0xfae1e5125a71138aULL, 0x7f02babedbbcf2c3ULL, 0xfa5fea2b16c8d2dfULL,
+    0x2204727fdee0e58bULL, 0xe604e8993751ff2aULL, 0x27aa0fbcb2158b99ULL, 0x4781a16650b2731dULL,
+    0x9c09b74c17eceb2fULL, 0x5488eb696533e5d0ULL, 0x082f57f74058a52bULL, 0xdfd27d770966c20eULL,
+    0x834faca187b8dbf5ULL, 0xa496708b5051678fULL, 0x8278520e28a77582ULL, 0x4ca15be6864dbba8ULL,
+    0xf988b938330183a5ULL, 0x32b9db3622381486ULL, 0x6c6dd1beabe9718cULL, 0x621cbf3aceb2be34ULL,
+    0x6f833a47e4453d59ULL, 0xac0af89f0fa1c3efULL, 0x9da6bcb2d2c3c453ULL, 0x993798456ed4ad71ULL,
+    0x01d3f611db3dcd61ULL, 0xe45c244a34bb5b93ULL, 0x704e2b817a6dcdbcULL, 0xcb32810c91cf3707ULL,
+    0xca6dcd51aaa4030cULL, 0xf87fc8898f376c5bULL, 0x27dd49970ca1d8e7ULL, 0x04207eb87d20bf2dULL,
+    0x3ff22afac0d1b23bULL, 0x46d72b6e1ace17f8ULL, 0xa4f0d98b075a72deULL, 0xedbaa50611e14581ULL,
+    0xa84c3a1313bdcb3cULL, 0xf1a6bb9df0729f69ULL, 0x91d337857c93bc8fULL, 0x03f600faf0767737ULL,
+    0x99636e996caaa99eULL, 0xf5eaaa4cb1be08afULL, 0xd76747ac45ef16a5ULL, 0x76fa1d924ed6e38aULL,
+    0x088a6e3749e72864ULL, 0xa5a43ac76d94b9b6ULL, 0x2bd5035d65b79f59ULL, 0x28f5f919d5eb31b0ULL,
+    0xf4c1e73c0a0d84d8ULL, 0xc484133e5c620e0bULL, 0x979410982fe2e48eULL, 0x8f4a13020d809a23ULL,
+    0x883d9858600aeb9eULL, 0x1d276b99d00a0d7eULL, 0xdd71a7a548fa3e74ULL, 0x1f09b840e8c0a3a8ULL,
+    0xeff760f853b64510ULL, 0xd8be6ecf592c83afULL, 0x2095b804bb9ebfa9ULL, 0x1af4e2feadb954ccULL,
+    0xbe9fe8fca019351bULL, 0x95e13fc450538f5eULL, 0xb94080c5c4a35045ULL, 0x052a30da1297de90ULL,
+    0xf889a1f80e0c6581ULL, 0x7cc9de7d82bd6e5dULL, 0x62293cc83c1c0079ULL, 0x5c6f10becd6a02eeULL,
+    0x6a64fcec6b29048bULL, 0xe9a01cf98b21ffeeULL, 0xb1220bdc072a352bULL, 0x6c0e5a6967aa22ccULL,
+    0xe281d9b38fdb074eULL, 0xc09c3041166ea68dULL, 0x7fc0b393f9eda5afULL, 0xf7a35e91c6461c5aULL,
+    0xb04e210cbdafa193ULL, 0x8c999c5476ab86c2ULL, 0xdec2cca374b5a8cbULL, 0x581cdd7145e9b999ULL,
+    0x744d83282a9dd4f6ULL, 0x9f28ae5c1f7e7192ULL, 0x7d95fd69172adb55ULL, 0x010bb58de652e91eULL,
+    0x174446ee2b60d1f9ULL, 0xcc9653c52128f4f7ULL, 0x28b7613f093db087ULL, 0x8b4a75c61ef6d6c8ULL,
+    0x4ebccc538af7826cULL, 0x616dcdce6b9533d8ULL, 0xf37b4bd44eec58cdULL, 0x0461804fc223c8ceULL,
+    0x5a1d320e4e22f052ULL, 0x2b9e2811f1380e1eULL, 0xfee8a9e37a14215eULL, 0xa1a4094c4a1c5a2dULL,
+    0x5cc5746fd811071bULL, 0x47471de38bb6c3aeULL, 0x2bd7e37b5b4753ceULL, 0xa3c52a1fd3b79fabULL,
+    0x04075fb1f0fb5794ULL, 0xfb7f320bc5b833d0ULL, 0x076139d9b743d908ULL, 0xee611caf15cb9fd5ULL,
+    0xf20881f213ec0e5dULL, 0x76abaf8190d8ee4bULL, 0xd5bc731fa5189a08ULL, 0x2fce234e08a95fd6ULL,
+    0x2e5b8737dc9001c7ULL, 0xb5eaab56be206e68ULL, 0xae9378892df6bebbULL, 0x980d3a65c32d4861ULL,
+    0x54d4bada2cd0c6acULL, 0x880e029a9fa2eec1ULL, 0xb595aca96b5eace1ULL, 0xa564a2c3d2db85ddULL,
+    0x435283506d346ee6ULL, 0x8a79e54fa53ef149ULL, 0x0f25c4c6972c3332ULL, 0x49ef4bff2b6b266bULL,
+    0xa2ac1eb3eefa58b0ULL, 0xbbdbeb31d3afeb22ULL, 0x19b09db9e28151e4ULL, 0x104fc7e041f6efe6ULL,
+    0x7949bd015729efe0ULL, 0x3fc671ab55928130ULL, 0xd248a14cb7abc518ULL, 0x8ac86e7ef589c60aULL,
+    0x3732398e2f18fc3aULL, 0xa9e74551ba40dfbbULL, 0x83031366ff124747ULL, 0xf2f33ca6ccf02427ULL,
+    0x34ecffd7231cb778ULL, 0xa41a5f6dc35b901fULL, 0xbb078a6a74832bf6ULL, 0xa691d7e17ad2000bULL,
+    0xae4244e7984ae3e5ULL, 0x11dbae7946589dc8ULL, 0x76c3a7d8c1d11e1bULL, 0xc3d91dc677b12143ULL,
+    0xa85ce61283e7201bULL, 0x7ca7de1da36cc2a6ULL, 0x6bec2f0c5f2c0756ULL, 0x914f53ad2cab2067ULL,
+    0x558d2aa58c8ca7b8ULL, 0x4029f9a683d25576ULL, 0x0acb397cba847cc6ULL, 0x4deca9dc5f4bf30bULL,
+    0x1daa03e8ea99988bULL, 0x6d371e716d606ad2ULL, 0x88d9813dd558623cULL, 0xd8e1616bfafeb3ecULL,
+    0x703743c2c30640ccULL, 0x63c38bab1c6dcd83ULL, 0xf2f59d2d243202b7ULL, 0xbac600c5cf39c971ULL,
+    0xc33f55c25fa50fd0ULL, 0x232b3086721c28a7ULL, 0xa657f3bb2db123f9ULL, 0x626e1a11e3930493ULL,
+    0x6fcd1c40147c498fULL, 0x188c051f160b8044ULL, 0x6106fbd3595a436cULL, 0x5513f7eb40bb3215ULL,
+    0x0bcfe44506010c07ULL, 0xd8061bc51d2fe5f1ULL, 0x9cb6f15b3dcf9213ULL, 0xe0bfa76c5da811f9ULL,
+    0xca5dc47944db6b7dULL, 0x918c87a6d57a9e8cULL, 0x4b953a021ac7d71bULL, 0x558c048c771310c0ULL,
+    0xcf0f4e18a7293bafULL, 0x8709babf91b34d78ULL, 0x8dee073b414c7281ULL, 0x5190f641b2528fb1ULL,
+    0x89fdcf56dff49e23ULL, 0x7c330bb2862b6ec9ULL, 0xe4415476d8f9b72cULL, 0x79b13ddc717e8553ULL,
+    0x3959045cd5a3abf1ULL, 0x2a419423c98d0bf4ULL, 0x3a578a225950f5daULL, 0x81954fcc0db00d8bULL,
+    0x376a879a90ca95ccULL, 0x2e6cca77264fc2c0ULL, 0x5b7eac46a6890ed0ULL, 0x099898f638813c01ULL,
+    0x82f12dc7d715d177ULL, 0xa0d7db10a3b7b0dcULL,
+};
+
+void coder_golden() {
+    const auto cases = rot_lut_golden::cases();
+    check(cases.size() == std::size(kCoderGolden), "golden coder cases match the pinned table");
+    unsigned wrong = 0;
+    for (std::size_t i = 0; i < cases.size() && i < std::size(kCoderGolden); ++i) {
+        const auto& c = cases[i];
+        const std::uint64_t h = rot_lut_golden::run(c, 1U + static_cast<unsigned>(i % 3U));
+        if (h == kCoderGolden[i]) continue;
+        ++wrong;
+        std::printf("golden case %zu (bits %u kind %u %u x %u mode %u variant %u): %016llx, pinned %016llx\n", i, c.bits, c.kind,
+                    c.n, c.k, c.mode, c.variant, static_cast<unsigned long long>(h), static_cast<unsigned long long>(kCoderGolden[i]));
+    }
+    check(wrong == 0U, "the coder writes the pinned bytes for every golden case");
+}
+
 }  // namespace
 
 int main() {
@@ -943,6 +1195,7 @@ int main() {
     routed_cone(rng);
     cone_from_full_moments(rng);
     iso_var(rng);
+    coder_golden();
     if (failures == 0) std::printf("rot_lut_g32_host_tests: all passed\n");
     return failures == 0 ? 0 : 1;
 }

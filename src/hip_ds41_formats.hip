@@ -15,6 +15,7 @@
 #include <hip/hip_runtime.h>
 #include "strix/levers.hpp"
 #include "moe_core/compact_route_plan.hpp"
+#include "moe_core/half_sum.hpp"
 #include "moe_core/route_block_scores.hpp"
 #include "moe_core/router_logit_projection_kernel.hpp"
 
@@ -1546,28 +1547,14 @@ void launch_router_fast(const RouterView& v, hipStream_t s) {
     if (v.tickets == nullptr) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_select_waves_kernel, dim3(1), dim3(32U * v.rows), 0, s, v);
 }
 
-// One half of every row's weighted raw slot vectors, in ascending id from 0 (as in the combine).
-__device__ __forceinline__ void half_sum_body(const float* __restrict__ raw, const float* __restrict__ weights,
-                                              const std::uint32_t* __restrict__ order, const std::uint32_t* __restrict__ low_counts,
-                                              unsigned top_k, unsigned hidden, unsigned half, float* __restrict__ out) {
-    const unsigned o = blockIdx.x * 256U + threadIdx.x, r = blockIdx.y;
-    if (o >= hidden) return;
-    const unsigned low = low_counts[r];
-    const unsigned first = half == 0U ? 0U : low, end = half == 0U ? low : top_k;
-    float sum = 0.0F;
-    for (unsigned k = first; k < end; ++k) {
-        const unsigned long long slot = order[r * top_k + k];
-        sum = sum + weights[slot] * raw[slot * hidden + o];
-    }
-    out[static_cast<unsigned long long>(r) * hidden + o] = sum;
-}
+// One half of every row's weighted raw slot vectors, in ascending id from 0 (as in the combine): moe_core::half_sum_body.
 __global__ __launch_bounds__(256) void half_sum_kernel(HalfSumView view) {
-    half_sum_body(view.raw, view.weights, view.order, view.low_counts, view.top_k, view.hidden, view.half, view.out);
+    moe_core::half_sum_body(view.raw, view.weights, view.order, view.low_counts, view.top_k, view.hidden, view.half, view.out);
 }
 // Lanes past hidden skip the body but still take part in the release (padding included).
 __global__ __launch_bounds__(256) void half_sum_ready_kernel(HalfSumView view, dist::ProducerStage stage) {
     if (blockIdx.x * 256U + threadIdx.x < view.hidden)
-        half_sum_body(view.raw, view.weights, view.order, view.low_counts, view.top_k, view.hidden, view.half, view.out);
+        moe_core::half_sum_body(view.raw, view.weights, view.order, view.low_counts, view.top_k, view.hidden, view.half, view.out);
     dist::publish_staged_block_lean(stage.flag, stage.counter, stage.token, gridDim.x * gridDim.y);
 }
 __global__ __launch_bounds__(256) void canonical_sum_ready_kernel(const float* __restrict__ shared, const float* low, const float* high,
@@ -2047,6 +2034,16 @@ void enqueue_decode_engram_rows(const void* rows, std::size_t row_count, float* 
     engram::hip::enqueue_row_prep<engram::RowPrepForm::decode, engram::RowScale::e8m0_per32, 256U>(v, static_cast<hipStream_t>(stream));
     check(hipGetLastError(), "engram decode launch");
 }
+void enqueue_decode_engram_rows_bf16(const void* rows, std::size_t row_count, float* out, void* stream) {
+    engram::RowPrepView v;
+    v.form = engram::RowPrepForm::decode_bf16;
+    v.fmt = engram::RowFormat{256U, engram::RowScale::e8m0_per32};
+    v.rows = static_cast<const std::uint8_t*>(rows);
+    v.row_count = row_count;
+    v.out = out;
+    engram::hip::enqueue_row_prep<engram::RowPrepForm::decode_bf16, engram::RowScale::e8m0_per32, 256U>(v, static_cast<hipStream_t>(stream));
+    check(hipGetLastError(), "engram decode bf16 launch");
+}
 void enqueue_decode_scalar_tables(float* out, void* stream) {
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, scalar_tables_kernel, dim3(1), dim3(256), 0, static_cast<hipStream_t>(stream), out);
     check(hipGetLastError(), "scalar tables launch");
@@ -2090,7 +2087,10 @@ void enqueue_routes_product(WeightFormat format, const RoutesProductView& view, 
     if (!view.weights || !view.routes.experts || !view.routes.begins || !view.routes.inputs || !view.routes.outputs ||
         !view.codes || !view.deltas || !view.out || view.routes.expert_count == 0U || view.routes.max_rows == 0U ||
         view.routes.max_rows > route_entry_max_rows || view.width == 0U || view.width % elements != 0U || view.outputs == 0U ||
-        view.row_bytes != view.width / elements * block_bytes(format) || reinterpret_cast<std::uintptr_t>(view.codes) % 16U != 0U)
+        // A shared TP down view can point at either block-aligned half of each physical row.
+        (view.row_bytes != view.width / elements * block_bytes(format) &&
+         (elements != 32U || view.row_bytes != 2ULL * (view.width / elements) * block_bytes(format))) ||
+        reinterpret_cast<std::uintptr_t>(view.codes) % 16U != 0U)
         throw std::invalid_argument("ds41 routes product view is inconsistent");
     if (down_rows(format, view, static_cast<hipStream_t>(stream))) {
         check(hipGetLastError(), "routes product launch");
@@ -2236,6 +2236,15 @@ void enqueue_half_sum(const HalfSumView& view, void* stream) {
         throw std::invalid_argument("ds41 half sum view is inconsistent");
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, half_sum_kernel, dim3((view.hidden + 255U) / 256U, view.rows), dim3(256), 0, static_cast<hipStream_t>(stream), view);
     check(hipGetLastError(), "half sum launch");
+}
+void enqueue_half_sum_add(const HalfSumView& view, const float* addend, void* stream) {
+    if (!view.raw || !view.weights || !view.order || !view.low_counts || !view.out || !addend || view.rows == 0U ||
+        view.top_k == 0U || view.hidden == 0U || view.half > 1U)
+        throw std::invalid_argument("ds41 half sum add view is inconsistent");
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(moe_core::half_sum_add_kernel<>), dim3((view.hidden + 255U) / 256U, view.rows),
+                         dim3(256), 0, static_cast<hipStream_t>(stream), view.raw, view.weights, view.order, view.low_counts,
+                         view.top_k, view.hidden, view.half, view.out, addend);
+    check(hipGetLastError(), "half sum add launch");
 }
 void enqueue_canonical_sum(const float* shared, const float* low, const float* high, std::size_t count, float* out, void* stream) {
     if (!shared || !low || !high || !out || count == 0U) throw std::invalid_argument("ds41 canonical sum view is inconsistent");

@@ -79,6 +79,7 @@ struct Entry {
     std::string wanted;  // pending / unqualified: the profile's value
     std::string ladder{};
     std::string ladder_reference{};  // the reference its timing rows must name (LadderRow::over)
+    bool explicit_outside_startup_scope = false;  // draft selection without a qualified profile column
 };
 
 struct Resolution {

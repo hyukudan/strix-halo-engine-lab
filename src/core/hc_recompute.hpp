@@ -7,10 +7,15 @@ namespace strix::core::hc {
 // The full-width projection reads the same K32-major, 64-column weight pack
 // as the split-column projection. The CTA reloads each stream value once per
 // row tile and distributes its staged FP16 operand to every output column.
+//
+// RowTiles 8 (STRIX_QPF2K_HC_PROJ_TILE=128) is the 64-row CTA twice over: 16 waves, 512 threads, and each wave keeps
+// the 64-row CTA's accumulators (the same row tile height, column tiles and rows per lane) while one staged weight
+// K step serves 128 rows, so the weight pack is streamed once per 128 rows instead of once per 64. It needs an even
+// split of the stage's weight vectors over 512 threads (rank % 128 == 0: Qwen4's 256, not FlashNext's 320).
 template <class Geometry, unsigned RowTiles>
 struct RecomputeProjectionTile {
-    static_assert(RowTiles == 1U || RowTiles == 2U || RowTiles == 4U);
-    static constexpr unsigned threads = RowTiles == 1U ? 128U : 256U;
+    static_assert(RowTiles == 1U || RowTiles == 2U || RowTiles == 4U || RowTiles == 8U);
+    static constexpr unsigned threads = RowTiles == 1U ? 128U : RowTiles == 8U ? 512U : 256U;
     static constexpr unsigned waves = threads / 32U;
     static constexpr unsigned rows = 16U * RowTiles;
     static constexpr unsigned waves_per_row_tile = waves / RowTiles;
@@ -23,6 +28,12 @@ struct RecomputeProjectionTile {
                   weight_vectors_per_thread * threads == Geometry::rank * 4U);
     static_assert(Geometry::streams == 4U && Geometry::hidden % 256U == 0U &&
                   rows * Geometry::streams <= threads);
+    // Shared memory of qpf2k_hc_projection_tile_kernel: double-buffered weight and row stages (FP16, stage_pitch
+    // halves per row) and the per-row stream inverses. Qwen4: 16, 32, 64, 128 rows = 43,776, 46,592, 52,224 and
+    // 63,488 B: two CTAs per 128 KiB WGP at every tile, under the 64 KiB per-CTA limit.
+    static constexpr unsigned lds_bytes =
+        2U * (Geometry::rank + rows) * Geometry::stage_pitch * 2U + rows * Geometry::streams * 4U;
+    static_assert(lds_bytes <= 65536U, "one CTA's shared memory");
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
     __host__ __device__
@@ -32,6 +43,36 @@ struct RecomputeProjectionTile {
                    weight_vectors_per_block + vector % weight_vectors_per_block;
     }
 };
+
+// Row tiles of the full-width projection for STRIX_QPF2K_HC_PROJ_TILE rows (16, 32, 64, 128). 128 rows runs on a
+// geometry whose weight stage splits evenly over 512 threads, else the 64-row CTA.
+template <class Geometry>
+constexpr bool recompute_projection_admits_wide() noexcept {
+    return Geometry::rank * 4U % 512U == 0U && Geometry::rank / 16U % 2U == 0U;
+}
+template <class Geometry>
+constexpr unsigned recompute_projection_row_tiles(unsigned tile_rows) noexcept {
+    if (tile_rows <= 16U) return 1U;
+    if (tile_rows == 32U) return 2U;
+    if (tile_rows == 128U && recompute_projection_admits_wide<Geometry>()) return 8U;
+    return 4U;
+}
+// Rows requested by STRIX_QPF2K_HC_PROJ_TILE. Unset: 128 (kRecomputeProjectionTileDefault) while the exact
+// long-context defaults are on, 64 under the baseline, STRIX_QPF2K_DEFAULTS=0 and a GSQ owner. A set value is
+// honoured as written (16, 32, 64, 128; =64 is the rollback to the incumbent CTA; anything else, 0 included, selects
+// the five-column-block form). A geometry that does not admit the 128-row CTA (rank 320) runs 64
+// (recompute_projection_row_tiles), so the default only changes Qwen4's rank 256. EXACT: the 128-row CTA keeps each
+// accumulator's operands and K chain (Qwen4 32K, 5/5 mod32 checkpoints, same logits and state hash).
+inline constexpr unsigned kRecomputeProjectionTileDefault = 128U;
+inline constexpr unsigned kRecomputeProjectionTileIncumbent = 64U;
+constexpr unsigned recompute_projection_tile_rows(bool set, int value, bool defaults_on) noexcept {
+    if (!set) return defaults_on ? kRecomputeProjectionTileDefault : kRecomputeProjectionTileIncumbent;
+    return value == 16 || value == 32 || value == 64 || value == 128 ? static_cast<unsigned>(value) : 0U;
+}
+// Blocks of the launch: from the row tiles that run, not the rows requested (128 falls back to 64 on rank 320).
+constexpr unsigned recompute_projection_blocks(unsigned count, unsigned row_tiles) noexcept {
+    return (count + 16U * row_tiles - 1U) / (16U * row_tiles);
+}
 
 constexpr bool recompute_page_pitch(std::uint64_t stride) noexcept {
     return stride % 4096U == 0U;

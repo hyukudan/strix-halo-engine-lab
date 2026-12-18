@@ -3,6 +3,9 @@
 // the route-table message. No stream and no device are needed.
 #include "dist_pairing_rules.hpp"
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -151,13 +154,86 @@ void test_route_table_message() {
     expect(other.mode != parsed.mode && other.table == parsed.table, "two regimes differ even when their tables agree");
     expect(message.size() < 1024U, "the message fits the fixed-size exchange");
 }
+
+// A calibrated table as (upper bound, host) bands, the way the communicator reads it: the last band is open ended.
+struct Band {
+    std::size_t up_to = 0;
+    bool host = false;
+    std::string text;
+};
+std::vector<Band> bands_of(const std::string& table) {
+    std::vector<Band> bands;
+    for (std::size_t at = 0; at <= table.size();) {
+        const auto comma = std::min(table.find(',', at), table.size());
+        Band band;
+        band.text = table.substr(at, comma - at);
+        const auto colon = band.text.find(':');
+        const auto bound = band.text.substr(0, colon);
+        band.up_to = bound == "inf" ? SIZE_MAX : static_cast<std::size_t>(std::stoull(bound));
+        band.host = band.text.compare(colon + 1U, 4U, "host") == 0;
+        bands.push_back(band);
+        at = comma + 1U;
+    }
+    return bands;
+}
+// The communicator's own validation of a calibrated table: sizes increase, the table is open ended, and no host band
+// reaches past the host capacity.
+bool admitted(const std::string& table, std::size_t max_bytes) {
+    const auto bands = bands_of(table);
+    if (bands.empty() || bands.back().up_to != SIZE_MAX) return false;
+    for (std::size_t i = 0; i < bands.size(); ++i) {
+        if (i != 0U && bands[i].up_to <= bands[i - 1U].up_to) return false;
+        if (bands[i].host && bands[i].up_to > max_bytes) return false;
+    }
+    return true;
+}
+
+void test_calibrated_route_table() {
+    constexpr std::size_t mib = std::size_t{1} << 20U;
+    // The calibration grid's tail: 524288, 2 MiB and 8 MiB (the last point is the open band).
+    const auto picks = [&](bool host_at_2, bool host_at_8) {
+        return std::vector<rules::RoutePick>{{65536U, false, 0U}, {524288U, true, 2U}, {2U * mib, !host_at_2, 1U}, {8U * mib, !host_at_8, 2U}};
+    };
+    // The host path wins the largest point and its capacity is exactly that point: a finite host band, a device tail.
+    auto table = rules::calibrated_route_table(picks(false, true), 8U * mib);
+    expect(table == "65536:host,524288:gpu:2,2097152:gpu:1,8388608:host,inf:gpu", "host wins at 8 MiB, capacity 8 MiB: " + table);
+    expect(admitted(table, 8U * mib), "that table passes the host-capacity validation");
+    // A larger capacity: the host band runs to the capacity, not to infinity.
+    table = rules::calibrated_route_table(picks(true, true), 64U * mib);
+    expect(table == "65536:host,524288:gpu:2,2097152:host,67108864:host,inf:gpu", "host wins at 8 MiB, capacity 64 MiB: " + table);
+    expect(admitted(table, 64U * mib) && bands_of(table).back().text == "inf:gpu", "the open band is the device exchange");
+    // A capacity below the largest point: the host path is no candidate there, so the device exchange holds the tail.
+    table = rules::calibrated_route_table(picks(true, false), 4U * mib);
+    expect(table == "65536:host,524288:gpu:2,2097152:host,inf:gpu:2", "capacity 4 MiB: " + table);
+    expect(admitted(table, 4U * mib), "a host band below the capacity is admitted");
+    expect(refuses([&] { (void)rules::calibrated_route_table(picks(true, true), 4U * mib); }, "above its capacity"),
+           "a host pick above the capacity is refused by the builder, not emitted");
+    // The device exchange wins the largest point: the table as before.
+    table = rules::calibrated_route_table(picks(false, false), 8U * mib);
+    expect(table == "65536:host,524288:gpu:2,2097152:gpu:1,inf:gpu:2", "the device exchange wins at 8 MiB: " + table);
+    expect(admitted(table, 8U * mib), "a device tail is admitted at any capacity");
+    // The explicit host mode is the same tail; the old open host band is what the validation refuses.
+    expect(rules::host_capped_tail(mib) == "1048576:host,inf:gpu" && admitted(rules::host_capped_tail(mib), mib), "the host mode's table");
+    expect(!admitted("65536:host,inf:host", 8U * mib), "an open host band fails the host-capacity validation");
+    expect(rules::host_capped_tail(SIZE_MAX) == "inf:host", "an unbounded host capacity has no finite band to end at");
+    expect(refuses([] { (void)rules::calibrated_route_table({}, 1U); }, "no measured point"), "an empty calibration is refused");
+    const std::vector<rules::RoutePick> unordered{{4096U, true, 1U}, {4096U, true, 1U}};
+    expect(refuses([&] { (void)rules::calibrated_route_table(unordered, 1U); }, "sizes must increase"), "repeated sizes are refused");
+}
 }  // namespace
 
 int main() {
+    const std::vector<std::string> cables{"0-1", "0-1", "0-2", "1-1", "1-1", "0-1"};
+    expect(rules::spread_cables(cables, true) == std::vector<std::size_t>{0, 3, 2, 1, 4, 5},
+           "Direct spreads over controllers before sibling cables and before the next ring of any cable");
+    expect(rules::spread_cables(cables, false) == std::vector<std::size_t>{0, 2, 3, 1, 4, 5},
+           "host cable order remains stable");
+    expect(rules::spread_cables({}, true).empty(), "empty selection");
     test_cable_order();
     test_cable_ceiling();
     test_route_load();
     test_route_table_message();
+    test_calibrated_route_table();
     if (failures) {
         std::fprintf(stderr, "dist pairing rules: %d failure(s)\n", failures);
         return 1;

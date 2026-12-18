@@ -50,19 +50,25 @@ private:
     class Reader final : public WeightSource {
     public:
         Reader(std::shared_ptr<const weight::Source> source, bool positioned)
-            : source_(std::move(source)), positioned_(positioned) {}
+            : source_(std::move(source)),
+              positioned_(positioned),
+              alignment_(positioned ? weight::resident_source_alignment(*source_) : 1U) {}
         [[nodiscard]] const weight::Source* get() const { return source_.get(); }
-        [[nodiscard]] std::uint64_t alignment() const override { return 1; }
+        [[nodiscard]] std::uint64_t alignment() const override { return alignment_; }
         std::uint64_t read(std::uint64_t offset, std::uint64_t bytes, std::uint8_t* destination) const override {
-            const weight::ByteRange range{offset, bytes};
-            const std::span<std::byte> out{reinterpret_cast<std::byte*>(destination), static_cast<std::size_t>(bytes)};
+            const std::uint64_t total = source_->size();
+            if (offset >= total || bytes == 0U) return 0U;
+            const std::uint64_t take = std::min<std::uint64_t>(bytes, total - offset);
+            const weight::ByteRange range{offset, take};
+            const std::span<std::byte> out{reinterpret_cast<std::byte*>(destination), static_cast<std::size_t>(take)};
             const auto status = positioned_ ? weight::read_for_resident_load(*source_, range, out) : source_->read(range, out);
             if (!status) throw std::runtime_error("weight load: " + status.detail);
-            return bytes;
+            return take;
         }
     private:
         std::shared_ptr<const weight::Source> source_;
         bool positioned_;
+        std::uint64_t alignment_ = 1U;
     };
 
     bool positioned_;

@@ -152,7 +152,7 @@ accepts the same file or directory as its first argument.
 
 ## Tier defaults
 
-The model preset is FAST. FAST and TURBO enable automatic speculation on
+The manifest and native HIP/CUDA generation default to FAST. FAST and TURBO enable automatic speculation on
 both backends. At one live request, CUDA uses resident DFlash verification
 and HIP uses the shared chain selector with DFlash, the DSpark sidecar when
 available, and context lookup. Eligible sampled requests use resident
@@ -475,10 +475,15 @@ endpoint is refused, and so is the same `host:port` given twice: one worker
 is not two replicas). Only the router executes the replica form: each
 worker is a one-device launch, and `strix-serve --model inkling2-mini
 --device-count 2 --placement replica -- --checkpoint MODEL.safetensors` is refused, since one
-process would start one worker. Inkling has no native route in the `strix`
-CLI (`strix run|serve inkling2-mini` with model arguments is not a
-supported entry point; `strix inspect inkling2-mini` prints metadata
-only), so the standalone entry point is `strix-serve`.
+process would start one worker. In the `strix` CLI, `strix run
+inkling2-mini --backend hip|cuda --asset MODEL.safetensors -- --prompt TEXT
+--generate N` is a registered route: it starts the native generation CLI of
+the selected backend (`strix-inkling2-mini-hip` or
+`strix-inkling2-mini-cuda`, the `cli-generate` rows of the support matrix)
+with the tier word and the caller's arguments. `strix serve inkling2-mini`
+has no registered worker route and is refused, and `strix inspect
+inkling2-mini` prints metadata only, so the standalone serving entry point
+is `strix-serve`.
 `strix-serve --model inkling2-mini --device-count 2 --placement replica
 --print-effective-config` prints the same placement as the router. To roll
 back, start the router without `--description`, or serve from one node.
@@ -701,8 +706,9 @@ arithmetic. Image requests use target-only decode and do not retain virtual IDs 
 or prefix caches. While an image lane is live, grouped and mixed prompt passes are declined;
 text-only execution keeps its existing path. The image placeholder `<|unused_200054|>` is reserved:
 a prompt that still holds it after media expansion (literal text of a text-only request) is refused
-with HTTP 400 and is never rendered as an image frame without rows. The host fixtures exercise this wiring; their execution
-and native CLI/HTTP image token and state checks await the unified build. Device qualification is pending.
+with HTTP 400 and is never rendered as an image frame without rows. Host fixtures cover the wiring.
+The [2026-12-11 results](../../../README.md#results) include one end-to-end HTTP image timing.
+Native CLI/HTTP token and state parity and broader image qualification remain pending.
 
 HIP resolves `STRIX_INK_VERIFY_ROWS=2` under EXACT, FAST and TURBO using the existing exact
 screened-head schedule and its recorded gfx1151 identity evidence. Explicit `0` restores the

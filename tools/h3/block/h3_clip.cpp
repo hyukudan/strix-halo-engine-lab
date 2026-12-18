@@ -25,7 +25,8 @@
 // the outputs; rank 1 holds the DiT weights and serves the requests of rank 0 in lockstep (BEGIN: layout + refined
 // text; STEP: sigma + stream inputs, then both ranks run the forward; VAE: normalized latent, rank 1 decodes the calls
 // [n/2 + shift, n) of the canonical order and streams each piece (chunk canvas or a cut chunk's tiles) to rank 0's frame
-// assembler as soon as it is ready; END). Rank 1 keeps no state across invocations, so the
+// assembler as soon as it is ready. FAST24 can instead partition whole temporal blocks,
+// exchange the shifted boundary on odd layers and gather RGB frames. Rank 1 keeps no state across invocations, so the
 // resume is rank 0's alone.
 #include <algorithm>
 #include <array>
@@ -49,6 +50,7 @@
 #include <vector>
 
 #include "h3/common/alongside.hpp"
+#include "h3/dist/pair_options.hpp"
 #include "h3/block/device_forward.hpp"
 #include "h3/block/turbo_accel.hpp"
 #include "h3/levers/lora/lora_file.hpp"
@@ -66,8 +68,7 @@
 #include "h3/dist/accel.hpp"
 #include "h3/dist/device_dist.hpp"
 #include "h3/dist/host_dist.hpp"
-#include "h3/dist/pair_link.hpp"
-#include "strix/dist/communicator.hpp"
+#include "h3/dist/pair_link_hip.hpp"
 #endif
 
 namespace blk = strix::h3::block;
@@ -96,9 +97,11 @@ struct Args {
     std::string tok, te_pack, ckpt, vae_video, vae_audio;
     std::string dit = "single";   // single | dist
     int world = 1, rank = 0;
-    std::string transport = "usb4auto";  // world 2: usb4auto | emulate
+    std::string transport = "usb4auto";  // clip default: host, usb4gpu explicitly tries direct
+    strix::h3::dist::PairOptions pair;
     int vae_shift = 1;            // world 2: decoder calls moved from rank 1 to rank 0 (split at n / 2 + shift)
     bool fast_vae = false;        // h3-vae-fast24-v1 (FAST-class): the distilled 24-layer decoder, whole clip in one pass
+    bool fast_shard = false;      // two ranks, whole temporal blocks
     std::string fast_vae_weights;
     std::string decode_only;      // dir with latent_video_f32.bin + latent_audio_f32.bin: VAE + outputs only (1 node)
     // accelerated forms (FAST-class, default off = dense): h3-turbo-v4-bypass and h3-fbc-v1
@@ -115,6 +118,7 @@ struct Args {
     bool sampler_set = false;
     bool dump_velocity = false;   // write every step's model output (bf16) + sigma to <out>/velocity/
     bool sparse = false;
+    bool prune_sparse_kv = false;
     float sparse_tau = 0.75F;
     std::uint32_t sparse_dense_calls = 3;
     std::string sparse_dense_layers;  // extra dense DiT layers, e.g. "39-42"
@@ -138,10 +142,12 @@ void usage() {
         "              [--lora h3-lora-fasth3-6step-v1|h3-lora-turbo-v12-v1 [--lora-strength x] [--lora-file F]] (step LoRAs,\n"
         "               FAST-class: preset strength / steps from the identity, Euler simple; file from H3_MODELS by default)\n"
         "              [--fbc 0.08 | --fbc-observe]\n"
-        "              [--sparse 0.75 [--sparse-dense-layers 39-42] [--sparse-dense-calls 3]]\n"
-        "              [--fast-vae [--fast-vae-weights F]] (h3-vae-fast24-v1, FAST-class) [--decode-only LATENT_DIR (1 node)]\n"
+        "              [--sparse 0.75 [--sparse-dense-layers 39-42] [--sparse-dense-calls 3] [--sparse-kv full|pruned]]\n"
+        "              [--fast-vae [--fast-vae-weights F] [--fast-vae-shard off|temporal]] (h3-vae-fast24-v1, FAST-class)\n"
+        "              [--decode-only LATENT_DIR (1 node)]\n"
         "              [--dump-velocity] (per step: <out>/velocity/step_NN_{video,audio}_neg_v_bf16.bin + index.txt)\n"
-        "              [--dit single|dist] [--world 1|2 --rank R --transport usb4auto|emulate] [--vae-shift 1]\n"
+        "              [--dit single|dist] [--world 1|2 --rank R --transport usb4auto|usb4gpu|usb4-host|emulate] [--vae-shift 1]\n"
+        "              [--pair-staging copy|coherent] [--pair-crc inline|deferred]\n"
         "              [--serial-te] [--serial-vae] [--prepare auto|eager|lazy] (preparation overlaps; same bits)\n"
         "asset paths: flags, or env H3_TOKENIZER_DIR, H3_TE_PACK, H3_CKPT, H3_VAE_WEIGHTS, H3_AUDIO_VAE_WEIGHTS, H3_TURBO_LORA,\n"
         "H3_TURBO_MERGED_FC2, H3_TURBO_EGRID, or H3_MODELS (a directory holding the default file names); no built-in location.\n"
@@ -198,6 +204,11 @@ Args parse(int argc, char** argv) {
         else if (k == "--ckpt") a.ckpt = val();
         else if (k == "--vae") a.vae_video = val();
         else if (k == "--fast-vae") a.fast_vae = true;
+        else if (k == "--fast-vae-shard") {
+            const auto v = val();
+            if (v != "off" && v != "temporal") throw std::invalid_argument("--fast-vae-shard must be off or temporal");
+            a.fast_shard = v == "temporal";
+        }
         else if (k == "--fast-vae-weights") a.fast_vae_weights = val();
         else if (k == "--decode-only") a.decode_only = val();
         else if (k == "--dump-velocity") a.dump_velocity = true;
@@ -206,6 +217,8 @@ Args parse(int argc, char** argv) {
         else if (k == "--world") a.world = std::stoi(val());
         else if (k == "--rank") a.rank = std::stoi(val());
         else if (k == "--transport") a.transport = val();
+        else if (k == "--pair-staging") a.pair.staging(val());
+        else if (k == "--pair-crc") a.pair.crc(val());
         else if (k == "--vae-shift") a.vae_shift = std::stoi(val());
         else if (k == "--turbo") a.turbo = true;
         else if (k == "--strength") a.strength = std::stof(val());
@@ -220,6 +233,10 @@ Args parse(int argc, char** argv) {
         else if (k == "--sparse") {
             a.sparse = true;
             a.sparse_tau = std::stof(val());
+        } else if (k == "--sparse-kv") {
+            const auto v = val();
+            if (v != "full" && v != "pruned") throw std::invalid_argument("--sparse-kv must be full or pruned");
+            a.prune_sparse_kv = v == "pruned";
         } else if (k == "--sparse-dense-layers") a.sparse_dense_layers = val();
         else if (k == "--sparse-dense-calls") a.sparse_dense_calls = static_cast<std::uint32_t>(std::stoul(val()));
         else if (k == "--fbc") {
@@ -276,7 +293,13 @@ Args parse(int argc, char** argv) {
 #ifndef H3_CLIP_DIST
     if (a.dit == "dist") throw std::runtime_error("built without the two-node schedule (dist package)");
 #endif
-    if (a.transport != "usb4auto" && a.transport != "emulate") throw std::runtime_error("--transport usb4auto | emulate");
+    if (a.transport != "usb4auto" && a.transport != "usb4gpu" && a.transport != "usb4-host" && a.transport != "emulate")
+        throw std::runtime_error("--transport usb4auto | usb4gpu | usb4-host | emulate");
+    if (a.pair.coherent && a.world != 2) throw std::invalid_argument("coherent K/V requires --world 2");
+    if (a.prune_sparse_kv && (!a.sparse || a.world != 2))
+        throw std::invalid_argument("--sparse-kv pruned requires --sparse and --world 2");
+    if (a.fast_shard && (!a.fast_vae || a.world != 2))
+        throw std::invalid_argument("--fast-vae-shard temporal requires --fast-vae and --world 2");
     if (!a.decode_only.empty() && a.world != 1) throw std::runtime_error("--decode-only: one node");
     const bool needs_prompt = a.decode_only.empty() && (a.rank == 0 || (a.world == 2 && a.transport == "emulate"));
     if (needs_prompt && a.tok.empty()) throw std::runtime_error("tokenizer dir required (--tok or H3_TOKENIZER_DIR)");
@@ -486,6 +509,8 @@ std::string shared_assets(const Args& a) {
         o << "step_lora=" << a.step_lora << " " << content_id(a.step_lora_file) << " strength=" << hexf(a.lora_strength) << "\n";
     o << "accel turbo=" << a.turbo << " strength=" << hexf(a.strength) << " fbc=" << a.fbc << " observe=" << a.fbc_observe
       << " threshold=" << hexf(a.fbc_threshold) << "\n";
+    o << "pair staging=" << a.pair.coherent << " defer=" << a.pair.defer_crc << " prune=" << a.prune_sparse_kv << "\n";
+    if (a.fast_shard) o << "temporal=" << vae::fast::kIdentity << " " << content_id(a.fast_vae_weights) << "\n";
     if (a.sparse) o << "sparse tau=" << hexf(a.sparse_tau) << " dense_calls=" << a.sparse_dense_calls << " dense_layers=" << a.sparse_dense_layers << "\n";
     return o.str();
 }
@@ -520,6 +545,29 @@ double model_step_s(std::uint32_t S, int world) {
 constexpr double kEagerStepMaxS = 10.0;
 
 using strix::h3::io::write_png;
+
+// Both clip entry points retain the planar rollback. Device finalization can
+// produce the writer's exact RGB24 bytes without a projected or FP32 host copy.
+struct DecodedFrames {
+    std::vector<float> planar;
+    std::vector<std::uint8_t> rgb;
+
+    void fast(vae::fast::GpuDecoder& decoder, const vae::H16& z, int t, int h, int w, double* seconds) {
+        if (decoder.device_finalize()) rgb = decoder.decode_rgb(z, t, h, w, seconds);
+        else planar = decoder.decode(z, t, h, w, seconds);
+    }
+    std::size_t count(std::size_t plane) const {
+        const auto n = rgb.empty() ? planar.size() : rgb.size();
+        if (!plane || !n || n % (3 * plane)) throw std::runtime_error("decoder frame count");
+        return n / (3 * plane);
+    }
+    const std::vector<std::uint8_t>& bytes(std::size_t plane) {
+        if (!rgb.empty()) return rgb;
+        count(plane);
+        rgb = vae::rgb24(planar, plane);
+        return rgb;
+    }
+};
 
 // Preview: frames 0, F/3, 2F/3, F-1 as full-size PNGs plus one strip of them box-downscaled to <= 448 px wide each.
 void write_previews(const std::filesystem::path& dir, const std::vector<std::uint8_t>& rgb, std::size_t F, int w, int h) {
@@ -566,6 +614,21 @@ std::uint64_t fnv64(const void* data, std::size_t n, std::uint64_t h = 0xcbf29ce
 template <class T>
 std::uint64_t fnv_vec(const std::vector<T>& v) {
     return fnv64(v.data(), v.size() * sizeof(T));
+}
+
+// One digest per FP32 frame before conversion to RGB. The same sequence
+// is emitted by the whole decoder and by the two temporal ranges.
+void report_frames(const std::vector<float>& frames, std::size_t plane, unsigned first) {
+    const auto count = frames.size() / (3U * plane);
+    std::ostringstream line;
+    line << "[vae-fp32] first=" << first << " hashes=" << std::hex;
+    for (std::size_t f = 0; f < count; ++f) {
+        auto h = std::uint64_t{0xcbf29ce484222325ULL};
+        for (std::size_t c = 0; c < 3; ++c)
+            h = fnv64(frames.data() + (c * count + f) * plane, plane * sizeof(float), h);
+        line << h << '/';
+    }
+    std::printf("%s\n", line.str().c_str());
 }
 
 std::uint32_t f2bits(float f) {
@@ -648,7 +711,9 @@ private:
 
 #ifdef H3_CLIP_DIST
 // ---- two-node control protocol over the communicator's symmetric host exchange (both ranks call in lockstep)
-enum Cmd : std::uint32_t { kReady = 1, kBegin = 2, kStep = 3, kVae = 4, kEnd = 5, kHello = 6 };
+enum Cmd : std::uint32_t {
+    kReady = 1, kBegin = 2, kStep = 3, kVae = 4, kEnd = 5, kHello = 6, kPrepareFast = 7, kFastVae = 8
+};
 constexpr std::uint64_t kCtlMagic = 0x48334c4950ULL;  // "H3CLIP"
 struct Ctl {
     std::uint64_t magic = kCtlMagic;
@@ -666,6 +731,33 @@ class Link {
 public:
     explicit Link(sd::Communicator& c) : c_(c) {}
     sd::Communicator& comm() { return c_; }
+    vae::fast::TemporalShard temporal(const vae::fast::TemporalPlan& plan) {
+        return {plan, [this, rank = plan.rank](unsigned layer, vae::fast::Boundary direction,
+                                  void* device, void* scratch, std::size_t bytes, void* stream) {
+            const bool returning = direction == vae::fast::Boundary::attention;
+            const bool sending = returning ? rank == 1 : rank == 0;
+            const auto s = static_cast<hipStream_t>(stream);
+            try {
+                for (std::size_t off = 0; off < bytes;) {
+                    const auto n = std::min(bytes - off, c_.max_bytes());
+                    const auto identity = tag(sd::TagKind::raw_slots, 0xD000U + layer * 2U + unsigned(returning));
+                    auto* data = static_cast<std::byte*>(device) + off;
+                    if (!c_.transfer(s, sending, data, n, identity)) {
+                        // A direct engine without one-way support gets a
+                        // symmetric exchange. QKV is dead on both edges.
+                        if (!sending && hipMemsetAsync(scratch, 0, n, s) != hipSuccess)
+                            throw std::runtime_error("h3 clip: temporal padding");
+                        c_.exchange(s, sending ? data : scratch, sending ? scratch : data, n, identity);
+                    }
+                    off += n;
+                }
+            } catch (...) {
+                c_.cancel_pending("h3 clip: temporal transfer failed");
+                static_cast<void>(hipStreamSynchronize(s));
+                throw;
+            }
+        }};
+    }
     Ctl ctl(const Ctl& mine) {
         Ctl peer;
         c_.exchange_host(std::as_bytes(std::span<const Ctl>(&mine, 1)), std::as_writable_bytes(std::span<Ctl>(&peer, 1)),
@@ -702,9 +794,36 @@ private:
     std::uint64_t req_ = 1;
 };
 
+std::vector<std::uint8_t> temporal_decode(Link& link, vae::fast::GpuDecoder& decoder,
+    const vae::fast::TemporalPlan& plan, const vae::H16& z, bool dump, double& seconds, double& gather) {
+    const auto shard = link.temporal(plan);
+    const auto plane = std::size_t(plan.h) * std::size_t(plan.w) * 256U;
+    auto frames = decoder.decode(z, plan.count, plan.h, plan.w, &seconds, &shard);
+    link.comm().check_exchanges();
+    if (frames.size() != 3U * std::size_t(plan.frames()) * plane)
+        throw std::runtime_error("h3 clip: temporal frame count");
+    const auto t0 = now_s();
+    if (dump) report_frames(frames, plane, unsigned(decoder.frames(plan.first)));
+    auto rgb = vae::rgb24(frames, plane);
+    if (plan.rank) {
+        link.bcast(rgb.data(), rgb.size(), true);
+    } else {
+        const auto count = std::size_t(decoder.frames(plan.total_t)) * 3U * plane;
+        const auto own = rgb.size();
+        rgb.resize(count);
+        link.bcast(rgb.data() + own, count - own, false);
+    }
+    gather = now_s() - t0;
+    std::printf("[vae] FAST24 rank %d latents [%d,%d) rows %u, even layers local, odd layers %zu B state + %zu B attention, "
+                "decode %.3f s, RGB gather %.3f s\n", plan.rank, plan.first, plan.first + plan.count, plan.rows,
+                plan.state_bytes(), plan.attention_bytes(), seconds, gather);
+    return rgb;
+}
+
 std::uint64_t accel_flags(const Args& a) {
     return (a.turbo ? 1ULL : 0ULL) | (a.fbc ? 2ULL : 0ULL) | (a.fbc_observe ? 4ULL : 0ULL) | (a.sparse ? 8ULL : 0ULL) |
-           (a.step_lora.empty() ? 0ULL : 16ULL) | (static_cast<std::uint64_t>(f2bits(a.step_lora.empty() ? a.strength : a.lora_strength)) << 32);
+           (a.step_lora.empty() ? 0ULL : 16ULL) | (a.prune_sparse_kv ? 32ULL : 0ULL) |
+           (static_cast<std::uint64_t>(f2bits(a.step_lora.empty() ? a.strength : a.lora_strength)) << 32);
 }
 // The LoRA bypass holder of a run: Turbo v4 (E-grid adaLN + merged fc2) or a step-LoRA identity (run-time fc2).
 bool lora_bypass(const Args& a) { return a.turbo || !a.step_lora.empty(); }
@@ -781,11 +900,28 @@ struct ModelSlot {
 // The two-node schedule (dist DeviceDistRank). world 1: comm == nullptr, both key blocks local. world 2 on rank 0:
 // sends STEP (sigma + stream inputs) to rank 1, both run the forward, then the per-step telemetry is exchanged and
 // checked (rank 1's attention contract rows, and the gathered velocity must hash the same on both ranks).
+// Capture the whole block and router identity for a later same-build
+// comparison. The distributed digest already exists on every forward.
+void report_wire(const Args& a, unsigned rank, unsigned step, const dst::DeviceRunResult& result, const dst::DistAccel* acc) {
+    if (!result.pruned_visits && !a.dump_velocity) return;
+    std::ostringstream line;
+    line << "[wire] rank=" << rank << " step=" << step << " visits=" << result.pruned_visits
+         << " tiles_tx=" << result.sparse_tiles_tx << " tiles_rx=" << result.sparse_tiles_rx
+         << " bytes=" << result.sparse_wire_bytes << " full_bytes=" << result.sparse_full_bytes;
+    if (a.dump_velocity) {
+        line << std::hex << " residual=";
+        for (const auto& d : result.digest) line << d[0] << ',' << d[1] << '/';
+        line << " lut=";
+        if (acc) for (const auto d : acc->last().lut_digest) line << d << '/';
+    }
+    std::printf("%s\n", line.str().c_str());
+}
+
 class DistBackend final : public DitBackend {
 public:
     DistBackend(const blk::GlobalWeights& g, std::shared_ptr<dst::DeviceModel> m, const blk::PackedLayout& L, const dst::Split& sp, Link* link,
-        dst::DistAccel* accel = nullptr)
-        : g_(g), m_(std::move(m)), L_(L), sp_(sp), link_(link), accel_(accel),
+        const Args& args, dst::DistAccel* accel = nullptr)
+        : g_(g), m_(std::move(m)), L_(L), sp_(sp), link_(link), args_(args), accel_(accel),
           R_(*m_, sp, dst::Role{0, link ? 2U : 1U, false}, link ? &link->comm() : nullptr) {}
     blk::StreamOutputs forward(float sigma, const blk::ForwardPlan& p, const blk::StreamInputs& in, StepInfo& si) override {
         if (link_) {
@@ -801,11 +937,14 @@ public:
             link_->bcast(buf.data(), buf.size() * 2, true);
         }
         ++step_;
-        const dst::ForwardTables t = dst::ForwardTables::build(g_, L_, p);
+        tables_.update(g_, L_, p);
         dst::DeviceRunOptions opt;
+        opt.coherent_kv = args_.pair.coherent;
+        opt.prune_sparse_kv = args_.prune_sparse_kv;
         opt.hashes = false;
         opt.timing = false;
-        auto f = R_.forward(L_, p, in, t, m_->num_blocks(), opt, accel_);
+        auto f = R_.forward(L_, p, in, tables_, m_->num_blocks(), opt, accel_);
+        report_wire(args_, 0, step_, f.run, accel_);
         si.flushed = f.run.flushed_groups;
         si.bound_rows = f.run.attn_bound_rows;
         si.score = f.run.admission_bound;
@@ -814,6 +953,7 @@ public:
         char b[256];
         std::snprintf(b, sizeof b, "embed %.2f + blocks %.2f + final %.2f + gather %.3f s", f.embed_s, f.blocks_s, f.final_s, f.gather_s);
         si.extra = b;
+        if (link_) si.extra += std::string(f.run.coherent_kv ? ", coherent K/V, " : ", buffered K/V, ") + f.run.comm_stats;
         const std::string ai = accel_info(accel_);
         if (!ai.empty()) si.extra += "; " + ai;
         PeerStep mine;
@@ -874,7 +1014,9 @@ private:
     const blk::PackedLayout& L_;
     dst::Split sp_;
     Link* link_;
+    const Args& args_;
     dst::DistAccel* accel_;
+    dst::ForwardTables tables_;
     dst::DeviceDistRank R_;
     std::uint32_t step_ = 0;
 };
@@ -885,7 +1027,8 @@ private:
 int serve_rank1(const Args& a, const std::function<sd::Communicator&()>& connect, ModelSlot* shared) {
     auto say = [](const char* fmt, auto... v) {
         std::printf("[rank1] ");
-        std::printf(fmt, v...);
+        if constexpr (sizeof...(v)) std::printf(fmt, v...);
+        else std::fputs(fmt, stdout);
         std::printf("\n");
         std::fflush(stdout);
     };
@@ -916,7 +1059,7 @@ int serve_rank1(const Args& a, const std::function<sd::Communicator&()>& connect
                 blk::FileBlockSource src(st, g.basis, false);
                 m = std::make_shared<dst::DeviceModel>(g, src, blk::count_blocks(st));
             }
-            say("DiT weights resident: %.1f GB in %.1f s", m->resident_bytes() / 1e9, now_s() - t0);
+            say("DiT weights resident: %.1f GB in %.1f s", static_cast<double>(m->resident_bytes()) / 1e9, now_s() - t0);
             return m;
         });
     sd::Communicator& comm = connect();
@@ -926,11 +1069,14 @@ int serve_rank1(const Args& a, const std::function<sd::Communicator&()>& connect
     std::unique_ptr<blk::PackedLayout> lay;
     std::unique_ptr<blk::TurboV4> turbo;
     std::unique_ptr<dst::DistAccel> acc;
+    dst::ForwardTables tables;
     std::unique_ptr<dst::DeviceDistRank> R;
     dst::Split r1_split{};
     blk::ForwardPlanConfig pcfg;
     std::vector<std::uint16_t> text;
     Ctl reply;
+    std::future<strix::h3::Timed<std::unique_ptr<vae::fast::GpuDecoder>>> fast_job;
+    auto load_fast = [&] { return std::make_unique<vae::fast::GpuDecoder>(a.fast_vae_weights); };
     bool hello = false;
     for (;;) {
         const Ctl c = link.ctl(reply);
@@ -1002,11 +1148,14 @@ int serve_rank1(const Args& a, const std::function<sd::Communicator&()>& connect
             in.video_x.assign(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(nv));
             in.audio_x.assign(buf.begin() + static_cast<std::ptrdiff_t>(nv), buf.end());
             in.text = text;
-            const dst::ForwardTables t = dst::ForwardTables::build(g, *lay, p);
+            tables.update(g, *lay, p);
             dst::DeviceRunOptions opt;
+            opt.coherent_kv = a.pair.coherent;
+            opt.prune_sparse_kv = a.prune_sparse_kv;
             opt.hashes = false;
             opt.timing = false;
-            const auto f = R->forward(*lay, p, in, t, model->num_blocks(), opt, acc.get());
+            const auto f = R->forward(*lay, p, in, tables, model->num_blocks(), opt, acc.get());
+            report_wire(a, 1, c.step + 1U, f.run, acc.get());
             PeerStep mine;
             mine.flushed = f.run.flushed_groups;
             mine.bound_rows = f.run.attn_bound_rows;
@@ -1035,6 +1184,25 @@ int serve_rank1(const Args& a, const std::function<sd::Communicator&()>& connect
                 comm.cancel_pending("h3 clip rank 1: sparse call / layers differ");
                 throw std::runtime_error("h3 clip rank 1: the sparse model call / layer count differs between the ranks");
             }
+        } else if (c.cmd == kPrepareFast) {
+            if (!a.fast_shard || fast_job.valid()) throw std::runtime_error("h3 clip: unexpected FAST24 preload");
+            fast_job = strix::h3::start_alongside(load_fast);
+        } else if (c.cmd == kFastVae) {
+            if (!a.fast_shard || c.a[0] > 4096 || c.a[1] > 256 || c.a[2] > 256)
+                throw std::runtime_error("h3 clip: unexpected FAST24 geometry");
+            R.reset();
+            acc.reset();
+            turbo.reset();
+            model.reset();
+            if (pre.valid()) pre.get().reset();
+            const auto plan = vae::fast::temporal_plan(int(c.a[0]), int(c.a[1]), int(c.a[2]), 1);
+            if (c.a[3] != unsigned(plan.cut) || c.a[4] != plan.latent_size())
+                throw std::runtime_error("h3 clip: FAST24 plan mismatch");
+            vae::H16 z(plan.latent_size());
+            link.bcast(z.data(), z.size() * 2U, false);
+            auto decoder = fast_job.valid() ? fast_job.get().value : load_fast();
+            double seconds = 0, gather = 0;
+            static_cast<void>(temporal_decode(link, *decoder, plan, z, c.a[5] != 0, seconds, gather));
         } else if (c.cmd == kVae) {
             R.reset();
             acc.reset();
@@ -1065,7 +1233,7 @@ int serve_rank1(const Args& a, const std::function<sd::Communicator&()>& connect
                     ++pieces;
                 });
                 say("VAE calls [%d, %d): load %.1f s, decode %.1f s; %zu pieces %.1f MB streamed (%.2f s in the sink)", first, last, tl,
-                    now_s() - t0 - tl, pieces, sent / 1e6, send_s);
+                    now_s() - t0 - tl, pieces, static_cast<double>(sent) / 1e6, send_s);
             }
             static_cast<void>(link.swap(std::uint64_t{0}));  // end of the piece stream
         } else {
@@ -1137,13 +1305,13 @@ int run_decode_only(const Args& a) {
     for (std::size_t i = 0; i < nv; ++i) z[i] = vae::f2h(lv[i]);
     const double t0 = now_s();
     double vdec_s = 0, adec_ms = 0;
-    std::vector<float> frames;
+    DecodedFrames decoded;
     if (a.fast_vae) {
         vae::fast::GpuDecoder vd(a.fast_vae_weights);
-        frames = vd.decode(z, tm.latent_t, lh, lw, &vdec_s);
+        decoded.fast(vd, z, tm.latent_t, lh, lw, &vdec_s);
     } else {
         vae::GpuDecoder vd(a.vae_video);
-        frames = vd.decode(z, tm.latent_t, lh, lw, &vdec_s);
+        decoded.planar = vd.decode(z, tm.latent_t, lh, lw, &vdec_s);
     }
     const double vtot = now_s() - t0;
     std::vector<float> wave;
@@ -1152,13 +1320,9 @@ int run_decode_only(const Args& a) {
         wave = ad.decode(la, tm.audio_t, &adec_ms);
     }
     const std::size_t plane = static_cast<std::size_t>(a.height) * a.width;
-    const std::size_t F = frames.size() / (3 * plane);
-    if (F * 3 * plane != frames.size() || F == 0) throw std::runtime_error("decode-only: decoder frame count");
-    std::vector<std::uint8_t> rgb(F * plane * 3);
-    for (std::size_t f = 0; f < F; ++f)
-        for (std::size_t i = 0; i < plane; ++i)
-            for (std::size_t c = 0; c < 3; ++c)
-                rgb[(f * plane + i) * 3 + c] = static_cast<std::uint8_t>(std::clamp(frames[(c * F + f) * plane + i] * 255.0F, 0.0F, 255.0F));
+    const std::size_t F = decoded.count(plane);
+    if (a.dump_velocity && a.fast_vae && decoded.rgb.empty()) report_frames(decoded.planar, plane, 0);
+    const auto& rgb = decoded.bytes(plane);
     write_bin(od / "frames_rgb24.raw", rgb.data(), rgb.size());
     write_wav(od / "audio.wav", wave, 2, 32000);
     write_previews(od, rgb, F, a.width, a.height);
@@ -1240,6 +1404,7 @@ int run_rank0(const Args& a, RankCtx& ctx) {
             if (a.fast_vae) id << "accel=" << vae::fast::kIdentity << " weights=" << content_id(a.fast_vae_weights) << "\n";
             if (a.dump_velocity) id << "dump_velocity=1 (every step's model output in velocity/)\n";
             id << "tokenizer=" << content_id(a.tok) << "\nte_pack_manifest=" << content_id(a.te_pack + "/te-pack.json")
+               << "\nte_identity=" << te::TextEncoder::requested_identity()
                << "\nvae_audio=" << content_id(a.vae_audio) << "\n" << assets;
             std::error_code ec;
             const bool have_id = std::filesystem::exists(od / "run_identity.txt", ec);
@@ -1386,8 +1551,8 @@ int run_rank0(const Args& a, RankCtx& ctx) {
             vload_bg = t.seconds;
             return std::move(t.value);
         };
-        // the VAE stage's measured (else modelled) time of THIS route (36L: calls split over the ranks; fast 24L: the
-        // whole clip on rank 0 alone)
+        // Keep the whole-clip estimate for FAST24 until a sharded run
+        // supplies a local timing. Do not assume a speedup for admission.
         auto vae_estimate = [&]() {
             const int calls = vae::make_plan(tm.latent_t, lh, lw).calls();
             const double rec_vae = read_timings(od / "timing.txt").vae_s;
@@ -1414,10 +1579,10 @@ int run_rank0(const Args& a, RankCtx& ctx) {
                     turbo = make_bypass(a, std::max(S, L), blk::count_blocks(st), static_cast<std::uint32_t>(g.refiner.size()));
                     if (a.turbo)
                         std::printf("[turbo] %s strength %.2f: LoRA branches %.2f GB resident, merged fc2 %s, E-grid loaded (%.1f s)\n",
-                            blk::TurboV4::kIdentity, a.strength, turbo->device_bytes() / 1e9, a.merged_fc2.c_str(), now_s() - tt);
+                            blk::TurboV4::kIdentity, a.strength, static_cast<double>(turbo->device_bytes()) / 1e9, a.merged_fc2.c_str(), now_s() - tt);
                     else
                         std::printf("[lora] %s strength %.3f: branches %.2f GB resident (max rank %u, run-time fc2 %s), %s (%.1f s)\n",
-                            turbo->identity().c_str(), static_cast<double>(a.lora_strength), turbo->device_bytes() / 1e9, turbo->max_rank(),
+                            turbo->identity().c_str(), static_cast<double>(a.lora_strength), static_cast<double>(turbo->device_bytes()) / 1e9, turbo->max_rank(),
                             turbo->has_fc2() ? "yes" : "no", a.step_lora_file.c_str(), now_s() - tt);
                     ao.turbo = turbo.get();
                 }
@@ -1458,7 +1623,7 @@ int run_rank0(const Args& a, RankCtx& ctx) {
 #ifdef H3_CLIP_DIST
                     dist_model = std::make_shared<dst::DeviceModel>(g, blocks, blk::count_blocks(st), lora_bypass(a));
                     dit_res_s = now_s() - tr;
-                    std::printf("[dit] dist model: %u blocks, %.1f GB resident in %.1f s%s\n", dist_model->num_blocks(), dist_model->resident_bytes() / 1e9,
+                    std::printf("[dit] dist model: %u blocks, %.1f GB resident in %.1f s%s\n", dist_model->num_blocks(), static_cast<double>(dist_model->resident_bytes()) / 1e9,
                         dit_res_s, te_alongside ? " (alongside the text encoder)" : "");
 #endif
                 }
@@ -1519,7 +1684,7 @@ int run_rank0(const Args& a, RankCtx& ctx) {
                 dacc = make_dist_accel(a, turbo.get());
                 const dst::Split split = clip_split(a, S);
                 if (a.sparse) std::printf("[sparse] %s on the two-node schedule: split cut %u of S=%u (both worlds)\n", blk::SparseAccel::kIdentity, split.cut, S);
-                backend = std::make_unique<DistBackend>(g, std::move(dist_model), lay, split, ctx.peer(), dacc.get());
+                backend = std::make_unique<DistBackend>(g, std::move(dist_model), lay, split, ctx.peer(), a, dacc.get());
 #endif
             }
             std::fflush(stdout);
@@ -1602,8 +1767,16 @@ int run_rank0(const Args& a, RankCtx& ctx) {
             const std::size_t nsteps = sig.size() - 1;
             // The video VAE loads on a thread during sampling; decoding waits for it. Only when the remaining steps and
             // the VAE stage are predicted to fit the budget (a budget stop waits for the load before it returns).
-            if (!a.serial_vae && left() > static_cast<double>(nsteps - carry.next) * step_est * 1.15 + vae_estimate())
+            if (!a.serial_vae && left() > static_cast<double>(nsteps - carry.next) * step_est * 1.15 + vae_estimate()) {
                 vae_job = strix::h3::start_alongside(load_video_vae);
+#ifdef H3_CLIP_DIST
+                if (a.fast_shard && tm.latent_t > 5) {
+                    Ctl c;
+                    c.cmd = kPrepareFast;
+                    peer_link()->ctl(c);
+                }
+#endif
+            }
             const double setup_s = now_s() - t_all;
             while (carry.next < nsteps) {
                 // one step at a time; checkpoint after each; stop when the next step would not fit (every step, also
@@ -1665,7 +1838,7 @@ int run_rank0(const Args& a, RankCtx& ctx) {
         // finishes all canvases in canonical order: the same bits as one node)
         t0 = now_s();
         const double t_vae0 = t0;
-        std::vector<float> frames;
+        DecodedFrames decoded;
         double vdec_s = 0, vload_s = 0, vgather_s = 0;
         std::vector<float> wave;
         double adec_ms = 0, aload_s = 0;
@@ -1679,7 +1852,25 @@ int run_rank0(const Args& a, RankCtx& ctx) {
             vae::H16 z(final_video.size());
             for (std::size_t i = 0; i < z.size(); ++i) z[i] = vae::f2h(final_video[i]);  // the VAE's fp16 input
 #ifdef H3_CLIP_DIST
-            if (ctx.world2() && !a.fast_vae) {
+            if (a.fast_shard && tm.latent_t > 5) {
+                Link* link = peer_link();
+                const auto own = vae::fast::temporal_plan(tm.latent_t, lh, lw, 0);
+                const auto peer = vae::fast::temporal_plan(tm.latent_t, lh, lw, 1);
+                auto tail = vae::fast::local_latents(peer, z);
+                Ctl c;
+                c.cmd = kFastVae;
+                c.a[0] = unsigned(tm.latent_t);
+                c.a[1] = unsigned(lh);
+                c.a[2] = unsigned(lw);
+                c.a[3] = unsigned(own.cut);
+                c.a[4] = tail.size();
+                c.a[5] = a.dump_velocity;
+                link->ctl(c);
+                link->bcast(tail.data(), tail.size() * 2U, true);
+                VideoVae pre = take_vae();
+                vload_s = now_s() - t0;
+                decoded.rgb = temporal_decode(*link, *pre.fast, own, vae::fast::local_latents(own, z), a.dump_velocity, vdec_s, vgather_s);
+            } else if (ctx.world2() && !a.fast_vae) {
                 Link* link = peer_link();
                 // calls split at n/2 + shift (shift = calls moved to rank 0; rank 0 also runs the audio VAE); rank 1
                 // streams its pieces (chunk canvases / the cut chunk's tiles) while it decodes, a receive thread here
@@ -1740,28 +1931,30 @@ int run_rank0(const Args& a, RankCtx& ctx) {
                 rx.join();
                 if (rx_err) std::rethrow_exception(rx_err);
                 const double tj = now_s();
-                frames = fa.take();
+                decoded.planar = fa.take();
                 vgather_s = now_s() - ta0 - ta;
                 vdec_s = now_s() - t0 - vload_s - ta;
                 std::printf("[vae] two nodes: %d calls, rank 0 [%d, %d) %.1f s (+ audio %.2f s), rank 1 [%d, %d): %zu pieces %.1f MB, last "
                             "piece in %.1f s after the start, wait after own decode + audio %.2f s, take %.2f s\n",
-                    plan.calls(), r0.first, r0.last, own_s, ta, r1.first, r1.last, rx_pieces, rx_bytes / 1e6, rx_pieces ? rx_last - t0 : 0.0, vgather_s,
+                    plan.calls(), r0.first, r0.last, own_s, ta, r1.first, r1.last, rx_pieces, static_cast<double>(rx_bytes) / 1e6, rx_pieces ? rx_last - t0 : 0.0, vgather_s,
                     now_s() - tj);
             } else
 #endif
-            if (a.fast_vae) {  // h3-vae-fast24-v1: the whole clip in one pass on rank 0 (world 2: rank 1 only gets END)
+            if (a.fast_vae) {
+                if (a.fast_shard) std::printf("[vae] FAST24 one temporal block, decoding locally\n");
                 VideoVae pre = take_vae();
                 vload_s = now_s() - t0;
-                frames = pre.fast->decode(z, tm.latent_t, lh, lw, &vdec_s);
+                decoded.fast(*pre.fast, z, tm.latent_t, lh, lw, &vdec_s);
                 std::printf("[vae] fast 24L decoder (%s, FAST-class)\n", vae::fast::kIdentity);
             } else {
                 VideoVae pre = take_vae();
                 vload_s = now_s() - t0;
-                frames = pre.full->decode(z, tm.latent_t, lh, lw, &vdec_s);
+                decoded.planar = pre.full->decode(z, tm.latent_t, lh, lw, &vdec_s);
             }
         }
         const std::size_t plane = static_cast<std::size_t>(a.height) * a.width;
-        const std::size_t F = frames.size() / (3 * plane);
+        const std::size_t F = decoded.count(plane);
+        if (a.dump_velocity && a.fast_vae && decoded.rgb.empty()) report_frames(decoded.planar, plane, 0);
         std::printf("[vae] video: load %.1f s, decode %.1f s -> %zu frames %dx%d\n", vload_s, vdec_s, F, a.width, a.height);
         if (vload_bg >= 0) std::printf("[vae] video decoder loaded during sampling in %.1f s (load above = the wait for it)\n", vload_bg);
         std::fflush(stdout);
@@ -1772,13 +1965,7 @@ int run_rank0(const Args& a, RankCtx& ctx) {
 
         // ---- 4. dump: uint8 RGB as the reference's video save ((x * 255).clamp(0, 255).byte(): truncation)
         t0 = now_s();
-        std::vector<std::uint8_t> rgb(F * plane * 3);
-        for (std::size_t f = 0; f < F; ++f)
-            for (std::size_t i = 0; i < plane; ++i)
-                for (std::size_t c = 0; c < 3; ++c) {
-                    const float v = std::clamp(frames[(c * F + f) * plane + i] * 255.0F, 0.0F, 255.0F);
-                    rgb[(f * plane + i) * 3 + c] = static_cast<std::uint8_t>(v);
-                }
+        const auto& rgb = decoded.bytes(plane);
         write_bin(std::filesystem::path(a.out) / "frames_rgb24.raw", rgb.data(), rgb.size());
         write_wav(std::filesystem::path(a.out) / "audio.wav", wave, 2, 32000);
         write_previews(od, rgb, F, a.width, a.height);
@@ -1877,15 +2064,18 @@ int main(int argc, char** argv) {
         }
         // The pairing runs on its own thread from here; each rank waits for it at its first message (rank 0: BEGIN, after
         // the text encoder and the DiT residency; rank 1: after its checkpoint is open and the DiT load has started).
-        dst::PairLinkJob pairing = dst::start_pair_link(dst::pair_link_options(static_cast<std::uint32_t>(a.rank)));
+        const auto link_opt = dst::pair_link_options(static_cast<std::uint32_t>(a.rank));
+        dst::PairLinkJob pairing = dst::start_pair_link(link_opt);
         std::unique_ptr<sd::Communicator> comm;
         auto connect = [&]() -> sd::Communicator& {
             const double tw = now_s();
             auto paired = pairing.get();
+            std::string receipt;
+            comm = dst::open_pair(paired.value, link_opt, a.rank ? group1 : group0, initial_bytes, a.transport == "usb4gpu",
+                a.pair, std::array<std::uint64_t, 1>{kCtlMagic}, receipt);
             std::printf("[rank%d] transport %s (%.1f s; on its own thread from start, waited %.1f s)\n%s\n", a.rank,
-                paired.value.transport->name().c_str(), paired.seconds, now_s() - tw, paired.value.topology.receipt().c_str());
+                comm->transport_name().c_str(), paired.seconds, now_s() - tw, receipt.c_str());
             std::fflush(stdout);
-            comm = std::make_unique<sd::Communicator>(a.rank ? group1 : group0, std::move(paired.value.transport), initial_bytes);
             return *comm;
         };
         std::unique_ptr<Link> link;

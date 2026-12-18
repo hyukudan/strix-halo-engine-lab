@@ -2,6 +2,7 @@
 #include "strix/known_window_cohort.hpp"
 #include "strix/serve/cohort_regimes.hpp"
 #include "strix/serve/cohort_budget_tail.hpp"
+#include "strix/cohort_small_plan.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdlib>
@@ -16,6 +17,7 @@
 #include <vector>
 #include <iostream>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 #include "strix/levers.hpp"
 
@@ -577,6 +579,24 @@ static void check_priced_budget() {
     static_assert(CohortRegimes::draft_cap(CohortRegime::speculative, 8U, 1.0) == 3U);
     static_assert(CohortRegimes::draft_cap(CohortRegime::batched, 12U, 1.0) == 2U);
     static_assert(CohortRegimes::draft_cap(CohortRegime::batched, 24U, 1.0) == 1U);
+    const auto trial = CohortRegimes::resolve("on", "", strix::profile::Name::fast);
+    require(CohortRegimes::resolve("on", "").admitted_cap(CohortRegime::wide, 32U) == 1U);
+    require(CohortRegimes::resolve("on", "", strix::profile::Name::turbo)
+                .admitted_cap(CohortRegime::wide, 32U) == 3U);
+    const auto measured = CohortRegimes::resolve("auto", "32:2:1");
+    require(measured.admitted_cap(measured.select(32U), 32U) == 1U);
+    for (unsigned w = 25U; w <= 64U; ++w)
+        require(trial.admitted_cap(trial.select(w), w) == (w <= 32U ? 3U : 1U));
+    strix::serve::CohortRegimePlanner planner;
+    const auto next = [&] { return planner.depth(CohortRegime::wide, 32U, 3U, 0.45); };
+    for (unsigned d = 1U; d <= 3U; ++d) {
+        require(next() == d);
+        for (unsigned i = 0; i < 10U; ++i)
+            planner.observe(CohortRegime::wide, 32U, d, d == 2U ? 1.0 : 2.0);
+    }
+    require(next() == 2U);
+    require(planner.depth(CohortRegime::wide, 32U, 1U, 0.9) == 1U);
+    require(planner.depth(CohortRegime::wide, 32U, 3U, 0.2) == 0U);
     static_assert(CohortRegimes::draft_cap(CohortRegime::wide, 64U, 0.45) == 1U);
     static_assert(CohortRegimes::draft_cap(CohortRegime::wide, 64U, 0.449) == 0U);
 }
@@ -643,6 +663,67 @@ static void check_budget_tail() {
 
     for (auto& group : groups) group.rows = 2U;
     require(!cohort_budget_tail_fits(groups, 8U, 32U, any_owner));
+}
+
+// A C4 thinking-budget / temperature > 0 budget tail (HipMtpCohortBackend::forward_round): uneven windows of plain,
+// constrained (selection) and sampled lanes on serial-equivalent owners run as one wide pass. A sampled group arrives
+// as a score-reading sampled output; the HIP MTP backend decides its rows in its own window and serves no final
+// scores, so its view of the group is a greedy row reader (cohort_window_sampled_as_greedy).
+static void check_budget_tail_policy_lanes() {
+    using strix::serve::CohortGroup;
+    using strix::serve::CohortOutput;
+    using strix::serve::cohort_budget_tail_fits;
+    enum class Kind { plain, selection, sampler };
+    struct Lane { std::uint32_t rows; Kind kind; bool serial_equivalent; bool image_bound; };
+    const auto tail_round = [](const std::vector<Lane>& lanes, std::uint32_t physical) {
+        std::vector<CohortGroup> groups(lanes.size());
+        for (std::size_t k = 0; k < lanes.size(); ++k) {
+            groups[k].lane = static_cast<std::uint32_t>(k);
+            groups[k].rows = lanes[k].rows;
+            groups[k].reads_scores = lanes[k].kind == Kind::sampler;
+            groups[k].output = lanes[k].kind == Kind::sampler ? CohortOutput::sampled : CohortOutput::greedy;
+        }
+        const auto policy = [&](std::uint32_t lane) { return lanes[lane].kind != Kind::plain; };
+        const auto admit = [&](const CohortGroup& group, std::uint32_t) {
+            const auto& lane = lanes[group.lane];
+            return strix::cohort_budget_tail_lane_admitted(group.rows, policy(group.lane), lane.image_bound,
+                                                           [&] { return lane.serial_equivalent; });
+        };
+        const bool raw = cohort_budget_tail_fits(std::span<const CohortGroup>(groups), 8U, physical, admit);
+        strix::cohort_window_sampled_as_greedy(std::span(groups),
+                                               [&](std::uint32_t lane) { return lanes[lane].kind == Kind::sampler; });
+        for (const auto& group : groups) require(group.output == CohortOutput::greedy && !group.reads_scores);
+        return std::pair{raw, cohort_budget_tail_fits(std::span<const CohortGroup>(groups), 8U, physical, admit)};
+    };
+    // 4 lanes of 5/3/8/2 rows: owners 8 + 4 + 8 + 2 = 22 rows <= 48, one pass.
+    const std::vector<Lane> mixed{{5U, Kind::selection, true, false}, {3U, Kind::sampler, true, false},
+                                  {8U, Kind::plain, true, false}, {2U, Kind::sampler, true, false}};
+    auto [raw, view] = tail_round(mixed, 48U);
+    require(!raw && view);  // the sampled groups alone decline the generic tail
+    require(!tail_round(mixed, 21U).second);  // physical budget still binds
+    // Constrained-only round: no sampled group, admitted as is.
+    std::tie(raw, view) = tail_round({{3U, Kind::selection, true, false}, {5U, Kind::selection, true, false},
+                                 {2U, Kind::plain, true, false}}, 48U);
+    require(raw && view);
+    // A lone sampled / constrained pending row is never lent a padded owner: the round stays incumbent.
+    for (const auto kind : {Kind::selection, Kind::sampler})
+        require(!tail_round({{1U, kind, true, false}, {4U, Kind::plain, true, false}}, 48U).second);
+    require(tail_round({{1U, Kind::plain, true, false}, {4U, Kind::sampler, true, false}}, 48U).second);
+    // A non-serial-equivalent owner or an image lane below its boundary declines the tail.
+    require(!tail_round({{3U, Kind::sampler, false, false}, {5U, Kind::plain, true, false}}, 48U).second);
+    require(!tail_round({{3U, Kind::selection, true, true}, {5U, Kind::plain, true, false}}, 48U).second);
+    // A group outside the window's sampling (a sampled output of a lane the backend does not sample) stays declined.
+    std::vector<CohortGroup> foreign(2U);
+    foreign[0].rows = 3U;
+    foreign[0].output = CohortOutput::sampled;
+    foreign[1].lane = 1U;
+    foreign[1].rows = 5U;
+    foreign[1].reads_scores = false;
+    foreign[1].output = CohortOutput::greedy;
+    strix::cohort_window_sampled_as_greedy(std::span(foreign), [](std::uint32_t) { return false; });
+    require(foreign[0].output == CohortOutput::sampled && foreign[0].reads_scores);
+    require(!cohort_budget_tail_fits(std::span<const CohortGroup>(foreign), 8U, 48U,
+                                     [](const CohortGroup&, std::uint32_t) { return true; }));
 }
 
 // k-agyserve3 finding 1: the padding rows of a padded cohort launch (34 rows -> one 64-row launch: 30 padding rows)
@@ -738,9 +819,101 @@ static void check_member_selection_forms() {
     require(strix::known_window_cohort_greedy_members(mixed, has) == std::vector<std::size_t>{1U});
 }
 
+// One chunk of at most eight rows hands its routed experts to the round union only when it holds padding rows.
+static void check_small_union_trim() {
+    using strix::cohort_small_union_refused;
+    // C2 / C4 target-only rounds: 2 / 4 plain lanes on padded R2 owners in one R4 / R8 chunk.
+    static_assert(!cohort_small_union_refused(false, 4U, 1U, 2U, true));
+    static_assert(!cohort_small_union_refused(false, 8U, 1U, 4U, true));
+    // A 3-row window on an R4 owner beside a plain lane (6 rows repaired to 8, 4 active).
+    static_assert(!cohort_small_union_refused(false, 8U, 1U, 4U, true));
+    // No padding: the primary keeps its window form, as before.
+    static_assert(cohort_small_union_refused(false, 4U, 1U, 4U, true));
+    static_assert(cohort_small_union_refused(false, 8U, 1U, 8U, true));
+    // Off switch: the incumbent rule for every active count.
+    for (const std::uint32_t total : {4U, 6U, 8U})
+        for (std::size_t active = 1; active <= total; ++active)
+            require(cohort_small_union_refused(false, total, 1U, active, false));
+    // Unchanged by the trim: the exact rows profile, two or more chunks, rounds above eight rows.
+    for (const bool trim : {false, true}) {
+        for (std::size_t active = 1; active <= 8U; ++active) {
+            require(!cohort_small_union_refused(true, 8U, 1U, active, trim));
+            require(!cohort_small_union_refused(false, 8U, 2U, active, trim));
+            require(!cohort_small_union_refused(false, 6U, 2U, std::min<std::size_t>(active, 6U), trim));
+        }
+        require(!cohort_small_union_refused(false, 9U, 1U, 9U, trim));
+        require(!cohort_small_union_refused(false, 16U, 1U, 8U, trim));
+    }
+}
+// A budget-tail group of six owner rows grows one lane's owner so the group shares one 8-row primary.
+static void check_tail_repair() {
+    const auto all = [](std::size_t, std::uint32_t) { return true; };
+    const auto none = [](std::size_t, std::uint32_t) { return false; };
+    const auto bins = [](const std::vector<std::uint32_t>& rows) { return strix::cohort_step_plan(rows, 8U).size(); };
+    {
+        // A drafting lane on R4 beside a plain lane on a padded R2: two lone chunks before, one chunk after.
+        std::vector<std::uint32_t> rows{4U, 2U};
+        require(bins(rows) == 2U);
+        require(strix::cohort_tail_repair(std::span(rows), all) == 8U);
+        require(rows == std::vector<std::uint32_t>{4U, 4U} && bins(rows) == 1U);
+    }
+    {
+        // Three plain lanes: a chunk of two and a lone lane before, one chunk after; the last lane grows.
+        std::vector<std::uint32_t> rows{2U, 2U, 2U};
+        require(bins(rows) == 2U);
+        require(strix::cohort_tail_repair(std::span(rows), all) == 8U);
+        require(rows == std::vector<std::uint32_t>{2U, 2U, 4U} && bins(rows) == 1U);
+    }
+    {
+        // The smallest lane is asked first; a lane that cannot grow leaves the next one. [4, 2]: lane 1 to 4 only.
+        std::vector<std::pair<std::size_t, std::uint32_t>> asked;
+        std::vector<std::uint32_t> rows{2U, 2U, 2U};
+        const auto total = strix::cohort_tail_repair(std::span(rows), [&](std::size_t k, std::uint32_t grown) {
+            asked.push_back({k, grown});
+            return k == 0U;
+        });
+        require(total == 8U && rows == std::vector<std::uint32_t>{4U, 2U, 2U});
+        require(asked == std::vector<std::pair<std::size_t, std::uint32_t>>{{2U, 4U}, {1U, 4U}, {0U, 4U}});
+    }
+    {
+        // No owner fits: the group is unchanged (the planner's lone chunks).
+        std::vector<std::uint32_t> rows{4U, 2U};
+        require(strix::cohort_tail_repair(std::span(rows), none) == 6U);
+        require(rows == std::vector<std::uint32_t>{4U, 2U});
+    }
+    // Groups that already share a primary, a lone lane and groups above eight rows are never touched or asked.
+    for (const auto& fixed : std::initializer_list<std::vector<std::uint32_t>>{
+             {2U, 2U}, {4U, 4U}, {4U, 2U, 2U}, {2U, 2U, 2U, 2U}, {2U}, {4U}, {8U}, {8U, 2U}, {4U, 4U, 2U}, {8U, 4U, 2U}}) {
+        auto rows = fixed;
+        std::uint32_t sum = 0;
+        for (const auto r : fixed) sum += r;
+        const auto total = strix::cohort_tail_repair(std::span(rows), [](std::size_t, std::uint32_t) -> bool {
+            throw std::logic_error("a settled group asked for an owner");
+        });
+        require(total == sum && rows == fixed);
+    }
+    // Every repaired group sums to 4 or 8 with owner rows only, and exactly one lane changed.
+    for (const auto& open : std::initializer_list<std::vector<std::uint32_t>>{{4U, 2U}, {2U, 2U, 2U}}) {
+        auto rows = open;
+        const auto total = strix::cohort_tail_repair(std::span(rows), all);
+        std::uint32_t sum = 0;
+        std::size_t changed = 0;
+        for (std::size_t k = 0; k < rows.size(); ++k) {
+            sum += rows[k];
+            changed += rows[k] != open[k];
+            require(rows[k] == 2U || rows[k] == 4U || rows[k] == 8U);
+            require(rows[k] >= open[k]);
+        }
+        require(total == sum && sum == 8U && changed == 1U);
+    }
+}
+
 int main(int argc, char* argv[]) {
+    check_small_union_trim();
+    check_tail_repair();
     check_member_selection_forms();
     check_budget_tail();
+    check_budget_tail_policy_lanes();
     check_pad_layout();
     check_ab_rounds();
     check_priced_budget();

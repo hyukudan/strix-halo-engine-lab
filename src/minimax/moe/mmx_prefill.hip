@@ -21,9 +21,11 @@
 #include "moe_core/device_plan.hpp"
 #include "moe_core/pair_gather.hpp"
 #include "moe_core/grouped_policy.hpp"
+#include "moe_core/launch_bounds.hpp"
 #include "core/linear_plan.hpp"  // fixed_linear_contract: rows-free dense K chain (invariant order)
 #include "strix/env_flags.hpp"
 #include "strix/route_receipt.hpp"
+#include "strix/profile/decline.hpp"
 
 
 #include <algorithm>
@@ -31,6 +33,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iostream>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -553,11 +556,15 @@ __global__ __launch_bounds__(256) void dense_finish_kernel(DenseArgs a) {
 // and dense_store_block. No FP32 partials for these rows; dense_finish_kernel takes the rows from finish_row0.
 // MT 1..7: the mtfit remainder block on grouped_pipe_tail_kernel<MT>'s loop (pipe_tail_run, production PIPE tail),
 // the same drain for its MT slices; rows past a.rows (padded A rows) are skipped like PipePartialStore's guard.
-template <int MT, bool Simplify, bool Packed>
+// LdsA (MT 8, STRIX_MMX_PF_LDS_INPUT): the K loop stages its A rows in `drain` (pfk::kLdsInputBytes); the loop ends on
+// a barrier after its last stage read, so the drain below reuses the same LDS.
+template <int MT, bool Simplify, bool Packed, bool LdsA = false>
 __global__ __launch_bounds__(128) __attribute__((flatten)) void dense_pipe_fused_kernel(const pfk::Item* items, unsigned count,
                                                                                          DenseArgs a) {
     static_assert(MT >= 1 && MT <= 8);
-    __shared__ float drain[16 * 128];  // 8 KiB, reused for every sixteen-row slice
+    static_assert(!LdsA || MT == 8, "the LDS input stage is the MT8 core");
+    __shared__ alignas(LdsA ? 16 : alignof(float)) float drain[16 * 128];  // 8 KiB, reused for every sixteen-row slice
+    static_assert(!LdsA || sizeof(drain) >= pfk::kLdsInputBytes);
     unsigned lo = 0, hi = count;
     while (hi - lo > 1) {
         const unsigned mid = (lo + hi) / 2;
@@ -574,7 +581,16 @@ __global__ __launch_bounds__(128) __attribute__((flatten)) void dense_pipe_fused
 #pragma unroll
         for (int s = 0; s < MT; ++s) acc.acc0[s] = acc0[s], acc.acc1[s] = acc1[s];
     };
-    if constexpr (MT == 8) {
+    if constexpr (MT == 8 && LdsA) {
+        auto* const stage = reinterpret_cast<unsigned char*>(drain);
+        switch (it.bits) {
+            case 3: pfk::pipe_run_lds<3, Simplify, Packed>(it, bx, by, keep, stage); break;
+            case 4: pfk::pipe_run_lds<4, Simplify, Packed>(it, bx, by, keep, stage); break;
+            case 5: pfk::pipe_run_lds<5, Simplify, Packed>(it, bx, by, keep, stage); break;
+            case 6: pfk::pipe_run_lds<6, Simplify, Packed>(it, bx, by, keep, stage); break;
+            default: pfk::pipe_run_lds<8, Simplify, Packed>(it, bx, by, keep, stage); break;
+        }
+    } else if constexpr (MT == 8) {
         switch (it.bits) {
             case 3: pfk::pipe_run<3, Simplify, Packed>(it, bx, by, keep); break;
             case 4: pfk::pipe_run<4, Simplify, Packed>(it, bx, by, keep); break;
@@ -805,6 +821,7 @@ int g_pipe_override = -1;
 int g_pipe_pair_override = -1;
 int g_pipe_n16_override = -1;
 int g_dense_band_override = -1;
+int g_lds_input_override = -1;
 int g_tail_stream_override = -1;
 int g_gufuse_override = -1;
 int g_gather_tok_override = -1;
@@ -895,6 +912,34 @@ int prefill_dense_band_default() {
 unsigned prefill_dense_band() {
     if (prefill_pipe() == 0) return 0;
     return static_cast<unsigned>(g_dense_band_override < 0 ? prefill_dense_band_default() : g_dense_band_override);
+}
+// STRIX_MMX_PF_LDS_INPUT (under PIPE; raw default 0, the MiniMax resolver item pf_lds_input exports 1): 0 = every wave of an MT8 PIPE CTA loads the K step's A rows
+// from global memory (four waves, four loads of the same 4 KiB); 1 = the CTA loads them once into an LDS double buffer
+// (moe_core/pipe_input_stage.hpp, 8 KiB, one LDS-only barrier per K step) for the unpaired CTAs of dq_pipe_pair_kernel
+// and dq_pipe_kernel and for dense_pipe_fused_kernel<8>. Same fragments, K chains and stores: bitwise. The paired bands,
+// N16, the PIPE_TAIL instantiations and the host-plan kernels keep the global loads. A staged kernel that needs scratch
+// is declined at its first launch (a strix-decline/v1 record) and the global-load kernel runs instead.
+int prefill_lds_input_default() {
+    static const int value = static_cast<int>(strix::env_choice("STRIX_MMX_PF_LDS_INPUT", 0, {"0", "1"}));
+    return value;
+}
+bool prefill_lds_input() {
+    if (prefill_pipe() == 0) return false;
+    return (g_lds_input_override < 0 ? prefill_lds_input_default() : g_lds_input_override) != 0;
+}
+// One resource check per staged kernel (its first launch): no scratch, so no spills.
+template <auto Kernel> bool lds_input_admitted(const char* name) {
+    static const bool admitted = [name] {
+        hipFuncAttributes attrs{};
+        ok(hipFuncGetAttributes(&attrs, reinterpret_cast<const void*>(Kernel)), "lds input resources");
+        if (attrs.localSizeBytes == 0) return true;
+        ::strix::profile::record_decline({"STRIX_MMX_PF_LDS_INPUT", "1", "0", ::strix::profile::DeclineOrigin::backend, {},
+                                          std::string(name) + " needs " + std::to_string(attrs.localSizeBytes) +
+                                              " B scratch per lane; the global-load kernel runs"},
+                                         std::cerr);
+        return false;
+    }();
+    return admitted;
 }
 
 // STRIX_MMX_PREFILL_PIPE_TAIL (v4 + mtfit items; lever pf_moe_pipe_tail): 0 (default) = tail classes on item_core_v3;
@@ -1628,12 +1673,22 @@ template <int MT, bool Simplify, bool Packed> __global__ __launch_bounds__(128) 
 #undef STRIX_MMX_CALL
     });
 }
-template <bool Simplify, bool Packed, bool Tail = false> __global__ __launch_bounds__(128) void dq_pipe_kernel(Queue q) {
-    dp::run_items(q, [](const pfk::Item& it, unsigned bx, unsigned by, unsigned bz) {
-#define STRIX_MMX_CALL(B) pfk::pipe_or_tail<B, 8, 4, Simplify, Packed, Tail>(it, bx, by, bz)
-        STRIX_MMX_BITS_SWITCH(STRIX_MMX_CALL)
+// LdsA: the MT8 A rows staged once per CTA (STRIX_MMX_PF_LDS_INPUT; scalar fallback and its LDS-free form unchanged).
+template <bool Simplify, bool Packed, bool Tail = false, bool LdsA = false> __global__ __launch_bounds__(128) void dq_pipe_kernel(Queue q) {
+    if constexpr (LdsA) {
+        __shared__ alignas(16) unsigned char stage[pfk::kLdsInputBytes];
+        dp::run_items(q, [&](const pfk::Item& it, unsigned bx, unsigned by, unsigned bz) {
+#define STRIX_MMX_CALL(B) pfk::pipe_or_tail_lds<B, Simplify, Packed, Tail>(it, bx, by, bz, stage)
+            STRIX_MMX_BITS_SWITCH(STRIX_MMX_CALL)
 #undef STRIX_MMX_CALL
-    });
+        });
+    } else {
+        dp::run_items(q, [](const pfk::Item& it, unsigned bx, unsigned by, unsigned bz) {
+#define STRIX_MMX_CALL(B) pfk::pipe_or_tail<B, 8, 4, Simplify, Packed, Tail>(it, bx, by, bz)
+            STRIX_MMX_BITS_SWITCH(STRIX_MMX_CALL)
+#undef STRIX_MMX_CALL
+        });
+    }
 }
 template <bool Simplify, bool Packed, bool Tail = false> __global__ __launch_bounds__(256) void dq_pipe_n16_kernel(Queue q) {
     dp::run_items(q, [](const pfk::Item& it, unsigned bx, unsigned by, unsigned bz) {
@@ -1642,10 +1697,12 @@ template <bool Simplify, bool Packed, bool Tail = false> __global__ __launch_bou
 #undef STRIX_MMX_CALL
     });
 }
-template <bool Simplify, bool Packed, bool Tail = false> __global__ __launch_bounds__(128) void dq_pipe_pair_kernel(Queue q) {
-    __shared__ pfk::Half16 exchange[128];  // as grouped_pipe_pair_kernel
+// LdsA: the unpaired CTAs stage their MT8 A rows in `exchange` (grown to pfk::kLdsInputBytes; a CTA runs one item, so
+// it uses the buffer either as the pair exchange or as the stage). The paired bands keep their loads.
+template <bool Simplify, bool Packed, bool Tail = false, bool LdsA = false> __global__ __launch_bounds__(128) void dq_pipe_pair_kernel(Queue q) {
+    __shared__ pfk::Half16 exchange[LdsA ? pfk::kLdsInputBytes / sizeof(pfk::Half16) : 128];  // as grouped_pipe_pair_kernel
     dp::run_items(q, [&](const pfk::Item& it, unsigned bx, unsigned by, unsigned bz) {
-#define STRIX_MMX_CALL(B) pfk::pipe_pair_or_tail<B, Simplify, Packed, Tail>(it, bx, by, bz, exchange)
+#define STRIX_MMX_CALL(B) pfk::pipe_pair_or_tail<B, Simplify, Packed, Tail, LdsA>(it, bx, by, bz, exchange)
         STRIX_MMX_BITS_SWITCH(STRIX_MMX_CALL)
 #undef STRIX_MMX_CALL
     });
@@ -1665,9 +1722,26 @@ template <int MT> void launch_dq_pipe_tail(const Queue& q, const dim3& g, hipStr
     else if (prefill_p1_packed()) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (dq_pipe_tail_kernel<MT, false, true>), g, dim3(128), 0, stream, q);
     else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (dq_pipe_tail_kernel<MT, false, false>), g, dim3(128), 0, stream, q);
 }
+template <auto Kernel> bool launch_dq_lds(const Queue& q, const dim3& g, hipStream_t stream, const char* name) {
+    if (!lds_input_admitted<Kernel>(name)) return false;
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, Kernel, g, dim3(128), 0, stream, q);
+    return true;
+}
+// STRIX_MMX_PF_LDS_INPUT forms of launch_dq_pipe<false>'s column-pair launches; false = declined (nothing launched).
+bool launch_dq_pipe_lds(const Queue& q, const dim3& g, hipStream_t stream, bool pair, bool simplify, bool packed) {
+    if (pair && simplify) return launch_dq_lds<&dq_pipe_pair_kernel<true, false, false, true>>(q, g, stream, "dq_pipe_pair_kernel");
+    if (pair && packed) return launch_dq_lds<&dq_pipe_pair_kernel<false, true, false, true>>(q, g, stream, "dq_pipe_pair_kernel");
+    if (pair) return launch_dq_lds<&dq_pipe_pair_kernel<false, false, false, true>>(q, g, stream, "dq_pipe_pair_kernel");
+    if (simplify) return launch_dq_lds<&dq_pipe_kernel<true, false, false, true>>(q, g, stream, "dq_pipe_kernel");
+    if (packed) return launch_dq_lds<&dq_pipe_kernel<false, true, false, true>>(q, g, stream, "dq_pipe_kernel");
+    return launch_dq_lds<&dq_pipe_kernel<false, false, false, true>>(q, g, stream, "dq_pipe_kernel");
+}
 template <bool Tail> void launch_dq_pipe(const Queue& q, const dim3& g, hipStream_t stream, bool pair) {
     const bool simplify = prefill_pipe() == 2, packed = prefill_p1_packed();
     g_pipe_n16_pair = pair;
+    if constexpr (!Tail) {
+        if (!prefill_pipe_n16() && prefill_lds_input() && launch_dq_pipe_lds(q, g, stream, pair, simplify, packed)) return;
+    }
     // N16: the device plan is always mtfit, so the partial blocks take the guarded tail (166 VGPR instead of 222).
     if (prefill_pipe_n16() && simplify) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (dq_pipe_n16_kernel<true, false, true>), g, dim3(256), 0, stream, q);
     else if (prefill_pipe_n16() && packed) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (dq_pipe_n16_kernel<false, true, true>), g, dim3(256), 0, stream, q);
@@ -1721,10 +1795,7 @@ void launch_dq_class(const Queue& q, unsigned cls, unsigned grid, hipStream_t st
 // gx x matrices x the largest split count of a group size whose remainder falls in class c.
 // Group-wide plan (classes > 1, `segs` chunks): a group (expert, class k) holds at most segs x (the class's largest
 // chunk count) rows and runs with the class's splits; class 0 and the shared expert keep the bound above.
-std::array<unsigned, 16> class_grids(unsigned T, unsigned classes = 1, unsigned segs = 1) {
-    static unsigned cached_t = 0, cached_classes = 0, cached_segs = 0;
-    static std::array<unsigned, 16> cached{};
-    if (cached_t == T && cached_classes == classes && cached_segs == segs) return cached;
+std::array<unsigned, 16> adaptive_class_grids(unsigned T, unsigned classes, unsigned segs) {
     std::array<unsigned, 16> g{};
     const unsigned tiles = std::max(1U, 5U * T / 113U);
     if (classes == 1) {
@@ -1760,11 +1831,21 @@ std::array<unsigned, 16> class_grids(unsigned T, unsigned classes = 1, unsigned 
         }
     }
     for (auto& v : g) v = std::max(v, 1U);
-    cached = g;
-    cached_t = T;
-    cached_classes = classes;
-    cached_segs = segs;
-    return cached;
+    return g;
+}
+
+// Bind the launch and the device planner to the same admitted order. A load
+// can decline invariant order even when the requested setting is unchanged.
+std::array<unsigned, 16> class_grids(DevOut& out, unsigned rows, unsigned classes = 1, unsigned segments = 1) {
+    static thread_local ::strix::moe_core::GroupedQueueGrids<kExperts, kTopE + 1U, 2U * (kInter / 128U),
+                                                             kHidden / 128U> cache;
+    const auto& order = prefill_moe_order();
+    out.bound_gu = order.gate.splits;
+    out.bound_dn = order.down.splits;
+    const auto mode = route::moe_grid_mode(::strix::levers::raw("STRIX_MMX_MOE_TIGHT_GRID"));
+    const auto grids = cache.plan(rows, classes, segments, order, mode == 2U && !out.i4, adaptive_class_grids);
+    std::copy(grids.begin(), grids.end(), out.grid);
+    return grids;
 }
 
 #if STRIX_MMX_IU4_LIB
@@ -1843,10 +1924,7 @@ void enqueue_device_moe(const PrefillMoeDeviceView& v, void* workspace, std::siz
     a.out.at = reinterpret_cast<_Float16*>(ws + l.at);
     a.out.part = reinterpret_cast<float*>(ws + l.part);
     a.out.tpairs = l.tpairs;
-    a.out.bound_gu = prefill_moe_order().gate.splits;
-    a.out.bound_dn = prefill_moe_order().down.splits;
-    const auto grids = class_grids(T);
-    for (unsigned c = 0; c < 16; ++c) a.out.grid[c] = grids[c];
+    const auto grids = class_grids(a.out, T);
     mark("start", stream);
     ok(dp::enqueue(a, stream), "device plan");
     Tables t{};
@@ -1906,14 +1984,11 @@ void enqueue_group_moe(const PrefillMoeGroupView& v, void* workspace, std::size_
     a.out.at = reinterpret_cast<_Float16*>(ws + l.at);
     a.out.part = reinterpret_cast<float*>(ws + l.part);
     a.out.tpairs = l.tpairs;
-    a.out.bound_gu = prefill_moe_order().gate.splits;
-    a.out.bound_dn = prefill_moe_order().down.splits;
     a.out.seg_count = reinterpret_cast<unsigned*>(ws + l.seg_count);
     a.out.segments = S;
     for (unsigned c = 0; c <= S; ++c) a.out.seg_row0[c] = v.row0[c];
     for (unsigned c = 0; c < S; ++c) a.out.seg_routes[c] = v.routes[c];
-    const auto grids = class_grids(T, kGwClasses, S);
-    for (unsigned c = 0; c < 16; ++c) a.out.grid[c] = grids[c];
+    const auto grids = class_grids(a.out, T, kGwClasses, S);
     mark("start", stream);
     ok(hipMemsetAsync(a.out.seg_count, 0, std::size_t{kPrefillMoeSegments} * kExperts * sizeof(unsigned), stream), "group counts");
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, seg_count_kernel, dim3((T + 255U) / 256U), dim3(256), 0, stream, a);
@@ -1978,6 +2053,11 @@ void set_prefill_pipe_n16(int value) {
     if (value < -1 || value > 2) throw std::invalid_argument("set_prefill_pipe_n16: value must be -1, 0, 1 or 2 (auto)");
     (void)prefill_pipe_n16_default();  // capture once, including at Engine startup
     g_pipe_n16_override = value;
+}
+void set_prefill_lds_input(int value) {
+    if (value < -1 || value > 1) throw std::invalid_argument("set_prefill_lds_input: value must be -1, 0 or 1");
+    (void)prefill_lds_input_default();  // capture once, including at Engine startup
+    g_lds_input_override = value;
 }
 void set_prefill_dense_band(int value) {
     if (value != -1 && value != 0 && value != 4 && value != 8)
@@ -2328,8 +2408,23 @@ DenseSlot& next_dense_slot() {
 }
 // dense_pipe_fused_kernel<MT> with the decode form of the class's PIPE launch (launch_class's MT8 choice with pair false
 // and no tail items; launch_pipe_tail_class<MT> for MT 1..7).
+template <auto Kernel>
+bool launch_dense_lds(const pfk::Item* items_d, unsigned n, unsigned ctas, const DenseArgs& a, hipStream_t stream) {
+    if (!lds_input_admitted<Kernel>("dense_pipe_fused_kernel<8>")) return false;
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, Kernel, dim3(ctas), dim3(128), 0, stream, items_d, n, a);
+    return true;
+}
 template <int MT>
 void launch_dense_fused(const pfk::Item* items_d, unsigned n, unsigned ctas, const DenseArgs& a, hipStream_t stream) {
+    if constexpr (MT == 8) {
+        if (prefill_lds_input()) {
+            bool launched_lds = false;
+            if (prefill_pipe() == 2) launched_lds = launch_dense_lds<&dense_pipe_fused_kernel<8, true, false, true>>(items_d, n, ctas, a, stream);
+            else if (prefill_p1_packed()) launched_lds = launch_dense_lds<&dense_pipe_fused_kernel<8, false, true, true>>(items_d, n, ctas, a, stream);
+            else launched_lds = launch_dense_lds<&dense_pipe_fused_kernel<8, false, false, true>>(items_d, n, ctas, a, stream);
+            if (launched_lds) return;
+        }
+    }
     if (prefill_pipe() == 2)
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (dense_pipe_fused_kernel<MT, true, false>), dim3(ctas), dim3(128), 0, stream, items_d, n, a);
     else if (prefill_p1_packed())

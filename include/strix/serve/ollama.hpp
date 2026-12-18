@@ -37,6 +37,8 @@ struct Served {
     bool images = false;    // an image media adapter is loaded
     bool thinking = false;  // the template has a thinking mode
     bool embeddings = false; // the engine executes an embedding route (none today)
+    std::uint64_t size_bytes = 0;       // resident model weight bytes (0: unknown)
+    std::uint64_t size_vram_bytes = 0;  // resident device memory bytes (0: unknown)
 };
 
 enum class Route { chat, generate };

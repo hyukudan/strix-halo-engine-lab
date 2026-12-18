@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 namespace strix::session {
@@ -194,6 +195,47 @@ public:
 private:
     std::vector<EmbedLease> leases_; // sorted by handle, unique
 };
+
+// Prevalidation of one request's prompt across the steps of its lane. A lane's prompt only grows between resets
+// (streamed tokenization, appended continuations), and both checks are per id (EmbedTable::validate,
+// reject_embed_ids), so the ids already checked against the same table are not scanned again: a step checks the
+// suffix it added, with the same exceptions a scan of the whole prompt throws. The owner calls reset() when it
+// replaces the prompt; a different table (or none) and a shorter prompt start over from the first id on their own.
+class EmbedPrevalidation {
+public:
+    // `table` null: the request has no table (or the engine takes no rows), every virtual id is refused. Throws
+    // std::invalid_argument exactly as table->validate(ids) / reject_embed_ids(ids) would; a refusal validates
+    // nothing, so the next call checks the same suffix again.
+    void admit(std::span<const std::uint32_t> ids, const std::shared_ptr<const EmbedTable>& table);
+    void reset() noexcept;
+    // Leading ids already checked against the current table.
+    [[nodiscard]] std::size_t validated() const noexcept { return rows_; }
+    // Ids scanned over the life of the object (what the steps paid).
+    [[nodiscard]] std::uint64_t scanned() const noexcept { return scanned_; }
+
+private:
+    std::shared_ptr<const EmbedTable> table_;  // held, so a new table can never be mistaken for the validated one
+    std::size_t rows_ = 0;
+    std::uint64_t scanned_ = 0;
+    bool valid_ = false;
+};
+
+// The vocabulary history of ids: every virtual id replaced by the real token of its span (EmbedRows::real_token_id),
+// every other id kept. Same length and order, so an index is still the absolute prompt position. For readers that
+// index a vocabulary row by prompt id (token penalties, usage listings). Throws std::invalid_argument for a virtual
+// id that table does not hold: an unknown handle, or a row past the rows of its handle.
+[[nodiscard]] inline std::vector<std::uint32_t> real_token_ids(std::span<const std::uint32_t> ids,
+                                                               const EmbedTable* table) {
+    std::vector<std::uint32_t> out(ids.begin(), ids.end());
+    for (auto& id : out) {
+        if (!is_embed_id(id)) continue;
+        const EmbedRows* rows = table ? table->find(embed_handle(id)) : nullptr;
+        if (rows == nullptr || embed_row(id) >= rows->rows)
+            throw std::invalid_argument("embed rows: a virtual id outside the bound table");
+        id = rows->real_token_id;
+    }
+    return out;
+}
 
 // Rewrites virtual ids made in another process (described by its manifest) to the
 // handles of local, which must hold the same digests with the same shape.

@@ -6,8 +6,11 @@
 #include "strix/env_flags.hpp"
 #include "strix/exec/route_counters.hpp"
 #include "strix/serve/async_decode.hpp"
+#include "strix/serve/bpe_tokenizer.hpp"
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/serve/constraint_selection.hpp"
 #include "strix/spec/lane/lane_speculation.hpp"
+#include "strix/spec/verify/mtp_selection_transaction.hpp"
 #include "strix/levers.hpp"
 
 #include <algorithm>
@@ -155,12 +158,16 @@ public:
         return logits_;
     }
     // In-pass selection (in_pass): the backend runs the lane's selection inside its verify, as the HIP cohort backend
-    // does through the window verifier: reset, expect the drafts, select row by row on the row's scores, a draft row
-    // only after the draft before it was selected; a refusal decides no row. Sealed and published after the commit.
-    bool bind_selection(std::uint32_t lane, std::uint64_t, const std::shared_ptr<strix::MtpSelectionTransaction>& s) override {
+    // does through the window verifier (walk_mtp_selection over the drafts, the request's stop ids as the window's
+    // terminal ids): reset, expect the drafts, select row by row on the row's scores, a draft row only after the draft
+    // before it was selected, never a row after a selected stop id; a refusal decides no row. Sealed and published
+    // after the commit.
+    bool bind_selection(std::uint32_t lane, std::uint64_t, const std::shared_ptr<strix::MtpSelectionTransaction>& s,
+                        std::span<const std::uint32_t> stop) override {
         if (!in_pass) return false;
         check(!decoded_.at(lane) && s != nullptr, "bind_selection at admission, with the selection");
         selections_[lane] = s;
+        stops_[lane].assign(stop.begin(), stop.end());
         ++bound_selections;
         return true;
     }
@@ -169,11 +176,21 @@ public:
         check(accept.size() == window_.size(), "one keep count per group");
         for (std::size_t g = 0; g < window_.size(); ++g) {
             if (const auto it = selections_.find(window_[g].first); it != selections_.end()) {
-                const auto& pass = passes_.at(window_[g].first);
+                const auto lane = window_[g].first;
+                const auto& pass = passes_.at(lane);
                 check(accept[g] == std::max<std::uint32_t>(1U, pass.rows), "a pass-selected lane keeps its decided rows");
-                auto& c = ctx_.at(window_[g].first);
+                // The HIP engine's finish (HipMtpGreedyRuntime::finish_cycle): a window whose selection failed keeps
+                // the lane's old pending row; otherwise the pending row predicts the last kept id. The HIP cohort
+                // backend's publish requires the pending row to predict the kept selection's last id.
+                if (pass.rows != 0U) {
+                    const auto last = selected_.at(lane).back();
+                    const auto pending = pass.refusal.empty() ? last : window_[g].second.front();
+                    if (pending != last)
+                        throw std::logic_error("cohort backend: the published pending row differs from the kept selection");
+                }
+                auto& c = ctx_.at(lane);
                 c.insert(c.end(), window_[g].second.begin(), window_[g].second.begin() + pass.rows);
-                decoded_.at(window_[g].first) = true;
+                decoded_.at(lane) = true;
                 if (auto receipt = it->second->seal()) receipt->publish();  // after the rows are committed
                 continue;
             }
@@ -190,29 +207,33 @@ public:
         ctx_.at(lane).clear();
         decoded_.at(lane) = false;
         selections_.erase(lane);
+        stops_.erase(lane);
+        selected_.erase(lane);
         passes_.erase(lane);
     }
     void select_in_pass(strix::MtpSelectionTransaction& s, const CohortGroup& g, std::span<const std::uint32_t> tokens,
                         std::span<std::uint32_t> top, std::size_t base) {
         auto& pass = passes_[g.lane];
         pass = {};
+        const auto drafts = tokens.subspan(base + 1U, g.rows - 1U);
         s.reset();
-        s.expect(tokens.subspan(base + 1U, g.rows - 1U));
+        s.expect(drafts);
         std::vector<std::uint32_t> c = ctx_.at(g.lane);
         std::vector<float> scores(kVocab);
-        try {
-            for (std::uint32_t i = 0; i < g.rows; ++i) {
-                if (i > 0U && tokens[base + i] != top[base + i - 1U]) break;  // the draft before was corrected
-                c.push_back(tokens[base + i]);
-                std::fill(scores.begin(), scores.end(), 0.0F);
-                scores.at(next_id(c)) = 1.0F;
-                top[base + i] = s.select(scores);
-                ++pass.rows;
-            }
-        } catch (const strix::MtpSelectionError& e) {
-            pass.refusal = e.what();
-            if (pass.rows == 0U) s.discard();
-        }
+        // ignore_stop: the window's terminal ids before the fix (the HIP cohort request's eos was empty).
+        const auto& stop = ignore_stop ? std::vector<std::uint32_t>{} : stops_[g.lane];
+        const auto plan = strix::walk_mtp_selection(drafts, g.rows, g.rows, stop, [&](std::size_t row) {
+            c.push_back(tokens[base + row]);
+            std::fill(scores.begin(), scores.end(), 0.0F);
+            scores.at(next_id(c)) = 1.0F;
+            return s.select(scores);
+        });
+        std::copy(plan.selected_ids.begin(), plan.selected_ids.end(), top.begin() + static_cast<std::ptrdiff_t>(base));
+        pass.rows = static_cast<std::uint32_t>(plan.decided_rows);
+        if (plan.selection_failure) pass.refusal = *plan.selection_failure;
+        if (plan.stop == strix::MtpSelectionStop::eos && plan.decided_rows < g.rows) ++stops_inside_window;
+        selected_[g.lane] = plan.selected_ids;
+        if (pass.rows == 0U) s.discard();
     }
 
     // Device drafts: the true continuation of the lane's committed context, with row `wrong` corrupted.
@@ -327,7 +348,10 @@ public:
     bool record_advance = false;
     std::vector<bool> advance;
     unsigned bound_selections = 0;
+    bool ignore_stop = false;          // the in-pass walk without the request's stop ids (the pre-fix HIP window)
+    unsigned stops_inside_window = 0;  // windows whose selection ended on a stop id before their last row
     std::map<std::uint32_t, std::shared_ptr<strix::MtpSelectionTransaction>> selections_;
+    std::map<std::uint32_t, std::vector<std::uint32_t>> stops_, selected_;
     std::map<std::uint32_t, PassSelection> passes_;
     std::size_t restores = 0;
     std::vector<std::uint64_t> request_extents;
@@ -1420,6 +1444,106 @@ void test_selection_in_pass() {
     check(refused[91].error.find("needs a full mask") != std::string::npos, name + ": the refusal's text ends the request");
 }
 
+// thinking-budget-v1 run by the backend inside its forwards (the HIP cohort route), on the real ConstraintSelection, four
+// lanes at once. A lane's drafts are the model's own continuation, so a window can select EOS before its last row with
+// the drafted EOS as the next row's input. Past a selected EOS the policy is terminal and refuses the next row; the
+// engine then keeps the lane's old pending row while the decoder keeps the decided rows, and the HIP backend aborts
+// with "the published pending row differs from the kept selection". The window's selection therefore stops at the
+// request's stop ids (bind_selection), as the single-request route's does: every request's ids equal the one-row
+// (no draft) run of the same policy, which never decides past a stop id.
+// Control tokens of the budget vocabulary, placed where next_id's chain reaches EOS after the forced closure.
+constexpr std::uint32_t kThinkEnd = 27, kEos = 7;
+
+std::shared_ptr<const strix::serve::BpeTokenizer> budget_tokenizer() {
+    std::vector<std::string> tokens;
+    std::vector<std::int32_t> types;
+    for (std::uint32_t t = 0; t < kVocab; ++t) {
+        tokens.push_back(t == kThinkEnd ? "</think>" : t == kEos ? "<eos>" : "t" + std::to_string(t));
+        types.push_back(t == kThinkEnd || t == kEos ? 3 : 1);
+    }
+    return strix::serve::BpeTokenizer::from_parts(tokens, types, {}, "qwen35");
+}
+
+struct BudgetRun {
+    std::map<std::uint64_t, CohortResult> results;
+    std::vector<std::shared_ptr<strix::serve::ConstraintSelection>> selections;
+    std::string fatal;
+    unsigned stops_inside_window = 0;
+};
+
+BudgetRun run_budget(std::span<const std::uint32_t> seeds, bool drafts, bool ignore_stop) {
+    strix::serve::ArgmaxConstraintRequests requests(budget_tokenizer());
+    HookBackend be(static_cast<std::uint32_t>(seeds.size()), 32);
+    be.drafts_on = drafts;
+    be.wrong = 9;  // drafts are the model's own continuation (through EOS)
+    be.in_pass = true;
+    be.ignore_stop = ignore_stop;
+    CohortDecoder dec(be, CohortConfig{});
+    BudgetRun run;
+    for (const auto seed : seeds) {
+        auto spec = std::make_shared<strix::serve::ConstraintSpec>();
+        spec->eos_ids = {kEos};
+        spec->end_thinking_id = kThinkEnd;
+        spec->starts_in_reasoning = true;
+        spec->thinking = strix::serve::ThinkingPolicy{4, 8, 4, {kThinkEnd, 5}};
+        auto selection = requests.make(spec);
+        auto r = request(200U + seed, 6, 64, seed);
+        r.stop = {kEos};
+        r.selection = std::shared_ptr<strix::MtpSelectionTransaction>(selection->window_transaction());
+        run.selections.push_back(std::move(selection));
+        dec.submit(r);
+    }
+    try {
+        run.results = run_all(dec);
+    } catch (const std::logic_error& e) {
+        run.fatal = e.what();
+    }
+    check(be.bound_selections == seeds.size(), "thinking budget (in pass): one bind per request");
+    run.stops_inside_window = be.stops_inside_window;
+    return run;
+}
+
+void test_selection_in_pass_thinking_budget_stop() {
+    const std::string name = "thinking budget (in pass)";
+    // Requests whose budgeted run (forced closure after 4 reasoning tokens) ends on EOS within its 64 tokens.
+    std::vector<std::uint32_t> seeds;
+    for (std::uint32_t seed = 0; seed < 64 && seeds.size() < 4; ++seed) {
+        const std::uint32_t one[1] = {seed};
+        const auto alone = run_budget(one, false, false);
+        const auto& r = alone.results.at(200U + seed);
+        if (alone.fatal.empty() && r.error.empty() && !r.ids.empty() && r.ids.back() == kEos && r.ids.size() > 8U) seeds.push_back(seed);
+    }
+    check(seeds.size() == 4U, name + ": four requests that end on EOS after the forced closure");
+    if (seeds.size() != 4U) return;
+    const auto serial = run_budget(seeds, false, false);
+    check(serial.fatal.empty(), name + ": the one-row run completes");
+    // Before the fix: the window walks past the selected EOS and the backend's publish invariant fails.
+    const auto before = run_budget(seeds, true, true);
+    check(before.fatal == "cohort backend: the published pending row differs from the kept selection",
+          name + ": without the stop ids the pass reproduces the pending-row mismatch (got '" + before.fatal + "')");
+    // The fix: the window's selection stops at the request's stop ids.
+    const auto fixed = run_budget(seeds, true, false);
+    check(fixed.fatal.empty(), name + ": no pending-row mismatch (got '" + fixed.fatal + "')");
+    check(fixed.stops_inside_window > 0U, name + ": a window selected EOS before its last row");
+    for (std::size_t i = 0; i < seeds.size(); ++i) {
+        const auto id = 200U + seeds[i];
+        if (!fixed.results.contains(id) || !serial.results.contains(id)) {
+            check(false, name + ": every request finished");
+            continue;
+        }
+        const auto& got = fixed.results.at(id);
+        const auto& want = serial.results.at(id);
+        check(got.error.empty(), name + ": no error for " + std::to_string(id));
+        check(got.ids == want.ids, name + ": ids == the one-row run for " + std::to_string(id));
+        check(got.finish == "stop" && got.ids.back() == kEos, name + ": the request ends on its EOS");
+        const auto verdict = fixed.selections[i]->verdict(std::string(got.finish), "mtp-host");
+        const auto reference = serial.selections[i]->verdict(std::string(want.finish), "mtp-host");
+        check(verdict.closure == "forced" && verdict.reasoning_tokens == 4U, name + ": the budget forced the closure");
+        check(verdict.forced_ids == reference.forced_ids && verdict.status == reference.status,
+              name + ": the published selection state equals the one-row run");
+    }
+}
+
 void test_selection_refusal() {
     HookBackend be(2, 16);
     CohortDecoder dec(be, CohortConfig{});
@@ -1466,6 +1590,7 @@ int main() {
     test_selection(true);
     test_selection_refusal();
     test_selection_in_pass();
+    test_selection_in_pass_thinking_budget_stop();
     if (failures != 0) {
         std::cerr << failures << " failure(s)\n";
         return 1;

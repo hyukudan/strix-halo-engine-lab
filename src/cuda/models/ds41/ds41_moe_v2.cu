@@ -4,6 +4,7 @@
 // outputs, 32 down outputs per block) so every SM keeps tens of KB in flight. The A8 of the SwiGLU output moves from
 // the gate/up epilogue to the down kernel's prologue (the same a8_group on the same values: the same codes).
 
+#include "../../core/launch_smem.hpp"
 #include "../../core/ptx.cuh"
 #include "ds41_moe_device.cuh"
 
@@ -12,6 +13,9 @@
 #include "strix/cuda/ds41_moe_v2.hpp"
 #include "strix/ds41_formats.hpp"
 
+#include <map>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <vector>
 
@@ -30,7 +34,19 @@ constexpr std::uint32_t kDownOutputs = kWarps * kDownPerWarp;  // down outputs p
 __constant__ std::uint64_t c_grid_v2[256];
 __constant__ int c_v2_mode;  // diagnostics only (0 = the exact kernel)
 __constant__ unsigned long long* c_v3_stamps;  // diagnostics only: [block][8 items][4] clock64, nullptr = off
-bool g_grid_v2 = false;
+
+void upload_v2_grid() {
+    static constexpr int kV2GridKey = 0;
+    int ready = 0;
+    STRIX_CUDA_CHECK(::strix::cuda_core::launch_smem::context_value(
+        ::strix::cuda_core::launch_smem::current_context(), &kV2GridKey,
+        [](int& out) {
+            const cudaError_t status = cudaMemcpyToSymbol(c_grid_v2, iq2_xxs_grid.data(), sizeof(std::uint64_t) * 256U);
+            if (status == cudaSuccess) out = 1;
+            return status;
+        },
+        ready));
+}
 
 using ::strix::cuda::core::ptx_mem::cp_async16;
 __device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.wait_all;\n" ::: "memory"); }
@@ -256,8 +272,7 @@ __global__ __launch_bounds__(kThreads) void down_v2_kernel(DownV2Params p) {
 
 template <class Kernel>
 void set_smem(Kernel kernel, std::size_t bytes) {
-    if (bytes > 48U * 1024U)
-        STRIX_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)));
+    STRIX_CUDA_CHECK(::strix::cuda_core::launch_smem::ensure_smem(reinterpret_cast<const void*>(kernel), bytes));
 }
 std::uint32_t pick_rows(std::uint32_t max_rows) { return max_rows <= 1U ? 1U : max_rows <= 2U ? 2U : max_rows <= 4U ? 4U : 8U; }
 
@@ -756,10 +771,7 @@ std::size_t routed_v2_y_floats(std::uint32_t slots, const MoeShape& shape) noexc
 void enqueue_routed_gate_up_v2(const RoutedGateUpView& v, float* y, cudaStream_t stream) {
     check_v2(v.shape);
     if (!v.max_union) return;
-    if (!g_grid_v2) {
-        STRIX_CUDA_CHECK(cudaMemcpyToSymbol(c_grid_v2, iq2_xxs_grid.data(), sizeof(std::uint64_t) * 256U));
-        g_grid_v2 = true;
-    }
+    upload_v2_grid();
     const std::uint32_t x_stride = v.x.stride ? v.x.stride : v.shape.hidden;
     if (x_stride != v.shape.hidden || !y) throw std::invalid_argument("ds41 cuda moe v2 gate/up: A8 stride must equal hidden, y required");
     const GateUpV2Params p{v.weights.gate, v.weights.up, v.shape.gate_expert_bytes(), v.shape.gate_row_bytes(), v.shape.hidden, v.shape.inter,
@@ -804,10 +816,22 @@ void enqueue_routed_down_v2(const RoutedDownView& v, const float* y, cudaStream_
 }
 
 namespace {
-DeviceBuffer<std::uint32_t>& v3_ntab() {
-    static DeviceBuffer<std::uint32_t> t;
-    if (t.size() == 0U) {
-        std::vector<std::uint32_t> h(256);
+struct V3ContextTables {
+    DeviceBuffer<std::uint32_t> ntab;
+    DeviceBuffer<std::uint64_t> stab;
+};
+const V3ContextTables& v3_tables() {
+    static std::mutex mu;
+    static std::map<std::uint64_t, std::unique_ptr<V3ContextTables>> by_ctx;
+    const auto ctx = ::strix::cuda_core::launch_smem::current_context();
+    int dev = 0;
+    STRIX_CUDA_CHECK(cudaGetDevice(&dev));
+    const std::uint64_t key = ctx ? *ctx : (0x8000000000000000ULL | static_cast<std::uint64_t>(static_cast<std::uint32_t>(dev)));
+    const std::lock_guard<std::mutex> lock(mu);
+    auto& slot = by_ctx[key];
+    if (!slot) {
+        auto tbl = std::make_unique<V3ContextTables>();
+        std::vector<std::uint32_t> hn(256);
         for (std::size_t i = 0; i < 256U; ++i) {
             std::uint32_t e = 0;
             for (int b = 0; b < 8; ++b) {
@@ -816,36 +840,29 @@ DeviceBuffer<std::uint32_t>& v3_ntab() {
                 if (c == 15U) throw std::runtime_error("ds41 cuda moe v3: IQ2_XXS grid magnitude outside {8, 25, 43}");
                 e |= c << (4 * b);
             }
-            h[i] = e;
+            hn[i] = e;
         }
-        t.resize(256);
-        t.upload(h);
-    }
-    return t;
-}
-DeviceBuffer<std::uint64_t>& v3_stab() {
-    static DeviceBuffer<std::uint64_t> t;
-    if (t.size() == 0U) {
-        std::vector<std::uint64_t> h(128);
+        tbl->ntab.resize(256);
+        tbl->ntab.upload(hn);
+        std::vector<std::uint64_t> hs(128);
         for (std::uint32_t i = 0; i < 128U; ++i) {
             const std::uint32_t sb = iq2_xxs_sign_byte(i);
             std::uint64_t m = 0;
             for (int b = 0; b < 8; ++b)
                 if ((sb >> b) & 1U) m |= std::uint64_t{0xffU} << (8 * b);
-            h[i] = m;
+            hs[i] = m;
         }
-        t.resize(128);
-        t.upload(h);
+        tbl->stab.resize(128);
+        tbl->stab.upload(hs);
+        slot = std::move(tbl);
     }
-    return t;
+    return *slot;
 }
+const DeviceBuffer<std::uint32_t>& v3_ntab() { return v3_tables().ntab; }
+const DeviceBuffer<std::uint64_t>& v3_stab() { return v3_tables().stab; }
 int v3_sms() {
-    static int sms = 0;
-    if (!sms) {
-        int dev = 0;
-        STRIX_CUDA_CHECK(cudaGetDevice(&dev));
-        STRIX_CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-    }
+    int sms = 0;
+    STRIX_CUDA_CHECK(::strix::cuda_core::launch_smem::current_sm_count(sms));
     return sms;
 }
 }  // namespace
@@ -869,9 +886,8 @@ void enqueue_routed_gate_up_v3(const RoutedGateUpView& v, float* y, std::uint32_
     const bool one_item = g_v3_one_item;  // diagnostics: every block one item (ordinary scheduling)
     auto go = [&](auto kernel, std::uint32_t T, std::uint32_t RR) {
         const std::size_t smem = 4U * (T * v3::kRowU + 16U) + std::size_t{RR} * v3::kJu * 256U * 4U + std::size_t{RR} * v3::kGu * 4U + 256U * 4U + 128U * 8U;
-        STRIX_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
         int per_sm = 0;
-        STRIX_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, static_cast<int>(T * 32U), smem));
+        STRIX_CUDA_CHECK(::strix::cuda_core::launch_smem::cached_occupancy(reinterpret_cast<const void*>(kernel), static_cast<int>(T * 32U), smem, per_sm));
         const std::uint32_t items = v3::kI / T * v.max_union;
         const auto blocks = one_item ? items : std::min<std::uint32_t>(items, static_cast<std::uint32_t>(std::max(per_sm, 1) * v3_sms()));
         kernel<<<blocks, T * 32U, smem, stream>>>(a);
@@ -893,9 +909,8 @@ void enqueue_routed_down_v3(const RoutedDownView& v, cudaStream_t stream) {
                          v.act.codes, v.act.deltas, R * v.shape.top_k, v.raw};
     auto go = [&](auto kernel, std::uint32_t cap) {
         const std::size_t smem = 2U * v3::kDownTile * v3::kRowD + std::size_t{cap} * (v3::kJd * 256U * 4U + v3::kGd * 4U + 2U * v3::kGd * 4U);
-        STRIX_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
         int per_sm = 0;
-        STRIX_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, 512, smem));
+        STRIX_CUDA_CHECK(::strix::cuda_core::launch_smem::cached_occupancy(reinterpret_cast<const void*>(kernel), 512, smem, per_sm));
         const std::uint32_t items = v3::kH / v3::kDownTile * v.max_union;
         const auto blocks = std::min<std::uint32_t>(items, static_cast<std::uint32_t>(std::max(per_sm, 1) * v3_sms()));
         kernel<<<blocks, 512, smem, stream>>>(a);
@@ -924,10 +939,10 @@ void enqueue_routed_gate_up_v1b(const RoutedGateUpView& v, cudaStream_t stream) 
     auto go = [&](auto kernel) {
         const std::size_t smem = std::size_t{R} * v3::kJu * 256U * 4U + std::size_t{R} * v3::kGu * 4U + 8U * (2U * (v3::kRowU / 8U) + 1U) * 8U +
                                  std::size_t{R} * 64U * 4U + 256U * 4U + 128U * 8U;
-        if (smem > 48U * 1024U) STRIX_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
+        STRIX_CUDA_CHECK(::strix::cuda_core::launch_smem::ensure_smem(reinterpret_cast<const void*>(kernel), smem));
         // the largest shared-memory carveout, so the register-bound occupancy (3 blocks at R = 1) is not cut by smem
         if (R != 1U || g_v1b_r1_form == 0)
-            STRIX_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
+            STRIX_CUDA_CHECK(::strix::cuda_core::launch_smem::ensure_max_carveout(reinterpret_cast<const void*>(kernel)));
         kernel<<<dim3(v3::kI / 32U, v.max_union), 256, smem, stream>>>(a);
     };
     if (R == 1U && g_v1b_r1_form == 2) go(v3::gate_up_v1b_kernel<1, 1>);

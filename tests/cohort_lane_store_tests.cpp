@@ -61,7 +61,26 @@ public:
     explicit LaneBackend(std::uint32_t lanes) : ctx_(lanes) {}
     std::uint32_t lanes() const override { return static_cast<std::uint32_t>(ctx_.size()); }
     std::uint32_t rows_per_forward() const override { return 16; }
-    std::uint32_t max_positions() const override { return 4096; }
+    std::uint32_t max_positions() const override { return 300000; }
+    bool prefill_emits_first() const override { return whole; }
+    bool supports_final_logits() const override { return whole; }
+    PromptLeafPlan prompt_leaf_plan() const override { return {generation, kVocab}; }
+    std::uint32_t prefill_top(std::uint32_t lane) override {
+        ++top_reads;
+        return next_id(ctx_.at(lane));
+    }
+    std::span<const float> read_final_logits(std::uint32_t lane) override {
+        ++score_reads;
+        Rows state = ctx_.at(lane);
+        for (const auto& [slot, rows] : window_)
+            if (slot == lane) state.insert(state.end(), rows.begin(), rows.end());
+        scores_.assign(kVocab, -0.5F);
+        scores_[next_id(state)] = 0.125F;
+        return scores_;
+    }
+    bool whole = false;
+    std::uint64_t generation = 1U, top_reads = 0, score_reads = 0;
+    std::vector<float> scores_;
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
         check(window_.empty(), "prefill with an open window");
         if (first) check(ctx_.at(lane).empty(), "a first prefill into a used lane");
@@ -102,9 +121,13 @@ public:
     bool lane_state_supported() const override { return true; }
     session::RankState capture_lane(std::uint32_t lane, std::uint64_t rows, LaneStatePurpose purpose) override {
         check(window_.empty(), "lane capture with an open window");
-        check(rows == ctx_.at(lane).size(), "lane capture rows == the lane's committed rows");
+        const auto limit = purpose == LaneStatePurpose::prompt ? reuse_limit : UINT64_MAX;
+        const auto expected = std::min<std::uint64_t>(ctx_.at(lane).size(), limit);
+        check(rows == expected || (alignment > 1U && rows < expected),
+              "capture covers the compatible committed rows or a certified positional prefix");
         ++captures[static_cast<std::uint32_t>(purpose)];
-        auto copy = std::make_shared<const Rows>(ctx_[lane]);
+        auto copy = std::make_shared<const Rows>(ctx_[lane].begin(),
+                                                  ctx_[lane].begin() + static_cast<std::ptrdiff_t>(rows));
         return {copy, copy->size() * sizeof(std::uint32_t)};
     }
     bool restore_lane(std::uint32_t lane, const session::RankState& state, std::uint64_t rows) override {
@@ -118,6 +141,11 @@ public:
         return true;
     }
     bool decode_rows_reusable() const override { return reusable; }
+    std::uint64_t alignment = 1U, prefilled = 0U;
+    std::uint64_t lane_restore_alignment() const override { return alignment; }
+    std::uint64_t lane_prefill_rows(const session::RankState&) const override { return prefilled; }
+    std::uint64_t lane_reuse_limit(std::uint32_t) const override { return reuse_limit; }
+    std::uint64_t reuse_limit = UINT64_MAX;
     // lane state files: the rows as little-endian words in the shared file body
     bool lane_state_files() const override { return true; }
     void save_lane_state(const session::RankState& state, const std::string& file) override {
@@ -126,6 +154,7 @@ public:
         if (!rows.empty()) std::memcpy(bytes.data(), rows.data(), bytes.size());
         lane_state_file::write(file, "fake-lane-rows-v1", bytes);
         ++saves;
+        if (fail_save) throw std::runtime_error("device read-back failed");  // after the share reached the disk
     }
     session::RankState load_lane_state(const std::string& file) override {
         const auto bytes = lane_state_file::read(file, "fake-lane-rows-v1");
@@ -135,6 +164,7 @@ public:
         return {std::shared_ptr<const Rows>(std::move(rows)), bytes.size()};
     }
     int saves = 0, loads = 0;
+    bool fail_save = false;
 
     bool reusable = false, decline = false, fail = false;
     std::uint64_t prompt_rows = 0, own_restores = 0, own_captures = 0, restores = 0;
@@ -185,6 +215,152 @@ CohortConfig config(CohortLaneHome* home) {
     return cfg;
 }
 
+void test_positional_prefix() {
+    CohortPrefillPrefix prefix;
+    Rows tokens(8193U, 17U);
+    prefix.reset(8192U, 3U);
+    prefix.capture(tokens, 4096U);
+    for (unsigned n : {1U, 4095U, 4096U, 4097U, 8192U, 8193U}) {
+        const auto prompt = std::span(tokens).first(n);
+        check(prefix.match(prompt, 4096U, 3U, false) == (n - 1U) / 4096U * 4096U, "leave a prompt anchor");
+    }
+    check(!prefix.match(tokens, 4096U, 4U, false) && !prefix.match(tokens, 4096U, 3U, true) &&
+          !prefix.match(tokens, 0U, 3U, false), "different regime, required taps and disabled reuse all miss");
+    tokens[5120] = 4U;
+    check(prefix.match(tokens, 4096U, 3U, false) == 4096U, "divergent suffix cuts at the last complete chunk");
+    prefix.reset(4095U, 3U);
+    check(!prefix.match(tokens, 4096U, 3U, false), "new occupant invalidates resident ids");
+    prefix.capture(tokens, 4096U);
+    check(!prefix.match(tokens, 4096U, 3U, false), "decode cannot finish an aligned prefill chunk");
+}
+
+void test_fixed_prefill_budget() {
+    const auto p = prompt_of(11U, 3U);
+    // Eight aligned rows, four bytes of state and four of token index per row.
+    for (const auto budget : {63U, 64U}) {
+        LaneBackend be(1);
+        be.alignment = 8U;
+        auto ret = retention(false);
+        ret.fixed_prefill_row_bytes = sizeof(std::uint32_t);
+        ret.policy.max_bytes = budget;
+        CohortLaneStore home(be, ret);
+        auto first = request(1U, p, 2U);
+        check(home.admit(0U, first) == 0U, "fresh positional lane");
+        be.prefill(0U, p, true);
+        home.prompt_read(0U, first, std::span(p).first(7U));
+        check(be.captures.empty(), "no host export below the restore alignment");
+        home.prompt_read(0U, first, p);
+        home.retire(0U, first, p, true);
+        be.release(0U);
+        check(be.captures.empty() == (budget < 64U), "oversize prompt refused before exporting any state");
+        check(home.stats().bytes == (budget == 64U ? 64U : 0U), "charge only the aligned prefix and its ids");
+        check(home.admit(0U, request(2U, p, 2U)) == (budget == 64U ? 8U : 0U), "aligned prefix replay");
+    }
+    // A turn with a very large declared capacity and a small actual payload.
+    // Even a full token match may include rows written by decode.
+    LaneBackend be(1);
+    be.alignment = 4U;
+    be.prefilled = 7U;
+    auto ret = retention(true);
+    ret.fixed_prefill_row_bytes = sizeof(std::uint32_t);
+    CohortLaneStore home(be, ret);
+    auto turn = std::make_shared<CohortTurn>();
+    turn->metadata = {"bounded", "chat", "one-node", ""};
+    turn->max_state_bytes = 1ULL << 32U;
+    auto first = request(1U, Rows(p.begin(), p.begin() + 7), 2U);
+    first.turn = turn;
+    check(!home.admit(0U, first), "first named request is cold");
+    be.prefill(0U, std::span(p).first(8U), true);
+    home.retire(0U, first, std::span(p).first(8U), true);
+    be.release(0U);
+    check(home.stats().turn_admitted == 1U, "named turn charged for occupied rows");
+    auto next = request(2U, p, 2U);
+    next.turn = turn;
+    check(home.admit(0U, next) == 4U, "matching decoded tail cannot hide an earlier legal prefill");
+}
+
+void test_prompt_leaf_replay() {
+    LaneBackend backend(2);
+    backend.whole = true;
+    auto policy = retention(false);
+    policy.policy.max_bytes = 16U << 20;
+    CohortLaneStore home(backend, policy);
+    auto cfg = config(&home);
+    cfg.prompt_leaf_replay = true;
+    cfg.prompt_slice = 8192;
+    CohortDecoder decoder(backend, cfg);
+    auto r = request(1, prompt_of(262144, 9), 4);
+    r.cache_conversation = "tenant";
+    const auto cold = run_one(decoder, r);
+    check(cold.ids == solo(r.prompt, 4) && !cold.restored && home.stats().leaves_kept == 1,
+          "whole: cold state and row published together");
+    const auto reads = backend.score_reads;
+    const auto tops = backend.top_reads;
+    backend.scores_.assign(kVocab, 1000.0F);
+    r.id++;
+    const auto warm = run_one(decoder, r);
+    check(warm.ids == cold.ids && warm.restored == r.prompt.size() && warm.leaf_replayed &&
+          backend.prompt_rows == r.prompt.size(), "whole: no redundant forward or final prompt token");
+    check(backend.score_reads == reads && backend.top_reads == tops, "whole: no stale backend scratch reads");
+    r.retain = false;
+    r.id++;
+    r.sampling.temperature = 2.0F;
+    r.sampling.seed = 123U;
+    const auto sampled = run_one(decoder, r);
+    r.reuse = false;
+    r.id++;
+    const auto control = run_one(decoder, r);
+    check(sampled.leaf_replayed && !control.restored && sampled.ids == control.ids &&
+          sampled.ids != cold.ids, "whole: current seeded decision and continuation match cold");
+    r.reuse = true;
+    r.sampling = {};
+    auto miss = [&](CohortRequest changed, const char* label) {
+        changed.id = ++r.id;
+        const auto result = run_one(decoder, changed);
+        check(!result.restored && !result.leaf_replayed && result.ids == solo(changed.prompt, 4), label);
+    };
+    auto changed = r;
+    changed.prompt[12345] ^= 1U;
+    miss(changed, "whole: literal middle token mismatch");
+    changed = r;
+    changed.prompt.back() ^= 1U;
+    miss(changed, "whole: last token mismatch");
+    changed = r;
+    changed.cache_conversation = "other";
+    miss(changed, "whole: scope mismatch");
+    changed = r;
+    changed.cache_template += "2";
+    miss(changed, "whole: rendering mismatch");
+    changed = r;
+    changed.prompt_scores = true;
+    miss(changed, "whole: prompt scoring needs fresh rows");
+    backend.decline = true;
+    miss(r, "whole: backend refusal starts cold");
+    backend.decline = false;
+    ++backend.generation;
+    miss(r, "whole: changed plan epoch");
+    --backend.generation;
+    r.stop = {cold.ids.front()};
+    r.id++;
+    const auto stopped = run_one(decoder, r);
+    check(stopped.leaf_replayed && stopped.ids.size() == 1 && stopped.finish == "stop",
+          "whole: current stop policy applies on the cached first row");
+    r.stop.clear();
+    r.max_tokens = 1;
+    auto other = request(++r.id, prompt_of(8192, 1), 1);
+    const auto expected = run_one(decoder, other);
+    other.id = ++r.id;
+    ++r.id;
+    decoder.submit(other);
+    decoder.submit(r);
+    decoder.run();
+    const auto both = decoder.take_finished();
+    check(both.size() == 2, "whole: simultaneous hits");
+    for (const auto& result : both)
+        check(result.leaf_replayed && result.ids.front() ==
+              (result.id == other.id ? expected.ids.front() : cold.ids.front()),
+              "whole: independent rows over slot turnover");
+}
 void test_no_home_is_round_one() {
     LaneBackend be(2);
     CohortDecoder dec(be, config(nullptr));
@@ -227,6 +403,23 @@ void test_prompt_checkpoint(bool reusable) {
     auto cr = run_one(dec, c);
     check(cr.restored == 0 && cr.ids == solo(next, 7), name + ": reuse off is cold, ids == solo");
     check(home.stats().entries == entries && home.stats().checkpoints == checkpoints, name + ": retain off keeps nothing");
+}
+
+void test_phase_bound() {
+    LaneBackend backend(1);
+    backend.reusable = true;
+    backend.reuse_limit = 22U;
+    CohortLaneStore home(backend, retention(false));
+    CohortDecoder decoder(backend, config(&home));
+    auto prompt = prompt_of(20, 2);
+    const auto first = run_one(decoder, request(1U, prompt, 7U));
+    check(first.error.empty() && first.ids == solo(prompt, 7), "cold run before phase-limited capture");
+    prompt.insert(prompt.end(), first.ids.begin(), first.ids.end());
+    prompt.push_back(4U);
+    backend.reuse_limit = UINT64_MAX;
+    const auto next = run_one(decoder, request(2U, prompt, 5U));
+    check(next.error.empty() && next.restored == 22U && next.ids == solo(prompt, 5),
+          "the token index and lane image end at the same phase-compatible row");
 }
 
 void test_prefixes_with_named_turns() {
@@ -429,6 +622,19 @@ void test_session_named() {
     check(refused_ids.empty() && !error.empty(), "session: a named job is refused without a turn hook");
 }
 
+// The one generation directory of a saved session (a save removes the generations it replaced).
+std::filesystem::path generation_of(const std::string& dir) {
+    std::filesystem::path found;
+    unsigned count = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(dir))
+        if (entry.is_directory() && entry.path().filename().string().rfind("gen-", 0) == 0U) {
+            found = entry.path();
+            ++count;
+        }
+    check(count == 1U, "files: one generation directory beside the manifest (" + std::to_string(count) + ")");
+    return found;
+}
+
 // Disk tier: a turn kept by one home is saved, a fresh home (a new process) loads it, and the follow-up restores it:
 // ids == solo, and a corrupt turn file or another conversation is refused.
 void test_turn_files() {
@@ -499,10 +705,11 @@ void test_turn_files() {
     check(error.empty() && b_ids == solo(second.prompt, 5), "files: the follow-up of a loaded turn == solo");
     check(sess.lane_store()->stats().turn_hits == 1, "files: the follow-up restored the loaded turn");
     {   // a corrupt lane file: the load throws and admits nothing
+        const auto lane = (generation_of(dir) / "lane").string();
         std::vector<std::uint8_t> raw;
-        session::checkpoint_io::read(dir + "/lane", raw, session::checkpoint_io::DirectIo::buffered, false);
+        session::checkpoint_io::read(lane, raw, session::checkpoint_io::DirectIo::buffered, false);
         raw[raw.size() / 2U] ^= 0x5AU;
-        session::checkpoint_io::atomic_write(dir + "/lane", std::as_bytes(std::span(raw)));
+        session::checkpoint_io::atomic_write(lane, std::as_bytes(std::span(raw)));
         LaneBackend be2(2);
         be2.reusable = true;
         GenerationQueue q2;
@@ -516,6 +723,212 @@ void test_turn_files() {
         check(corrupt && s2.lane_store()->stats().entries == 0U, "files: a corrupt share is refused, nothing admitted");
     }
     std::filesystem::remove_all(dir);
+}
+
+// A saved turn is one generation: its tokens, its lane state and its attachments are published together by one
+// manifest replacement. Turn B saved over turn A either fails and leaves A whole, or succeeds and leaves B whole; a
+// lane state, a turn file or an attachment of another generation under the published manifest is refused.
+void test_turn_generations() {
+    namespace fs = std::filesystem;
+    namespace io = session::checkpoint_io;
+    const auto dir = (fs::temp_directory_path() / "strix-cohort-lane-generation-test").string();
+    const auto aside = fs::temp_directory_path() / "strix-cohort-lane-generation-aside";
+    fs::remove_all(dir);
+    fs::remove_all(aside);
+    auto turn_of = [](const GenerationJob& job) -> std::shared_ptr<const CohortTurn> {
+        if (job.session_id.empty()) return {};
+        auto t = std::make_shared<CohortTurn>();
+        t->metadata = {job.session_id, "chat-v1", "one-node", ""};
+        t->max_state_bytes = 1U << 16;
+        return t;
+    };
+    CohortConfig cfg = config(nullptr);
+    cfg.prompt_share = 0.0;
+    CohortSessionHooks hooks;
+    hooks.retention = retention(true);
+    hooks.turn = turn_of;
+    CohortTurn turn;
+    turn.metadata = {"gen", "chat-v1", "one-node", ""};
+    turn.max_state_bytes = 1U << 16;
+    // What a home keeps for the conversation: the turn's tokens, the lane rows saved with them and the attachment.
+    struct Kept {
+        Rows tokens, lane;
+        std::string note;
+        bool operator==(const Kept&) const = default;
+    };
+    const auto kept_of = [&](const CohortLaneStore& home, const Rows& probe) {
+        Kept kept;
+        if (const auto snap = home.named(probe, turn)) {
+            kept.tokens = snap->state.tokens;
+            kept.lane = *static_cast<const Rows*>(snap->state.ranks.front().owner.get());
+        }
+        return kept;
+    };
+    const auto note = [](const std::string& text) {
+        CohortTurnAttachment attachment{"note", {}};
+        for (const char c : text) attachment.bytes.push_back(static_cast<std::byte>(c));
+        return attachment;
+    };
+    struct Process {  // one home with its backend, as a process holds them
+        LaneBackend be{2};
+        GenerationQueue queue;
+        std::unique_ptr<CohortSession> sess;
+        Process(const CohortConfig& c, const CohortSessionHooks& h) {
+            be.reusable = true;
+            sess = std::make_unique<CohortSession>(queue, be, c, h);
+        }
+    };
+    GenerationJob first;
+    first.prompt = prompt_of(14, 5);
+    first.max_tokens = 5;
+    first.session_id = "gen";
+    std::string error;
+    Process only_a(cfg, hooks), both(cfg, hooks);
+    Rows a_ids;
+    for (auto* process : {&only_a, &both}) {
+        auto ticket = process->queue.submit(first);
+        drain_owner(process->sess->runtime(), process->queue);
+        a_ids = finished(ticket, error);
+    }
+    GenerationJob second = first;
+    second.prompt.insert(second.prompt.end(), a_ids.begin(), a_ids.end());
+    second.prompt.push_back(4);
+    second.prompt.push_back(8);
+    Rows probe = second.prompt;  // the conversation past both turns: it finds whichever turn a home holds
+    {
+        auto ticket = both.queue.submit(second);
+        drain_owner(both.sess->runtime(), both.queue);
+        const auto b_ids = finished(ticket, error);
+        probe.insert(probe.end(), b_ids.begin(), b_ids.end());
+        probe.push_back(9);
+    }
+    Kept a = kept_of(*only_a.sess->lane_store(), probe), b = kept_of(*both.sess->lane_store(), probe);
+    a.note = "turn A";
+    b.note = "turn B";
+    check(!a.tokens.empty() && !a.lane.empty() && b.tokens.size() > a.tokens.size() && b.lane.size() > a.lane.size(),
+          "generations: two different kept turns of one conversation");
+    const auto save_a = [&] {
+        const auto attachment = note(a.note);
+        return only_a.sess->lane_store()->save_turn(turn, dir, std::span(&attachment, 1U));
+    };
+    const auto save_b = [&] {
+        const auto attachment = note(b.note);
+        return both.sess->lane_store()->save_turn(turn, dir, std::span(&attachment, 1U));
+    };
+    // A new process loads the directory: what it holds afterwards, or nothing and `refused` when the load throws.
+    const auto load = [&](bool& refused) {
+        Process fresh(cfg, hooks);
+        std::vector<CohortTurnAttachment> attachments;
+        refused = false;
+        try {
+            if (!fresh.sess->lane_store()->load_turn(turn, dir, &attachments)) return Kept{};
+        } catch (const std::runtime_error&) {
+            refused = true;
+            check(fresh.sess->lane_store()->stats().entries == 0U, "generations: a refused load admits nothing");
+            return Kept{};
+        }
+        Kept kept = kept_of(*fresh.sess->lane_store(), probe);
+        if (attachments.size() == 1U && attachments.front().name == "note")
+            for (const auto byte : attachments.front().bytes) kept.note.push_back(static_cast<char>(byte));
+        return kept;
+    };
+    bool refused = false;
+    check(save_a() && load(refused) == a && !refused, "generations: turn A saved and loaded with its lane state and attachment");
+
+    // The backend fails after its share of B reached the disk: A is still the published turn.
+    both.be.fail_save = true;
+    bool threw = false;
+    try {
+        (void)save_b();
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    both.be.fail_save = false;
+    check(threw && load(refused) == a && !refused, "generations: a backend failure while saving B leaves A whole");
+    (void)generation_of(dir);  // and the abandoned generation is gone
+
+    // Every filesystem step of saving B fails once, at each of its occurrences: a new process then loads A whole or B
+    // whole, never one turn's tokens with the other's lane state, and B only when its manifest was published.
+    unsigned kept_a = 0, kept_b = 0, completed = 0;
+    for (const auto op : {io::Operation::create, io::Operation::write, io::Operation::sync, io::Operation::replace,
+                          io::Operation::directory_sync}) {
+        for (unsigned skip = 0; skip < 64U; ++skip) {
+            check(save_a(), "generations: A published again");
+            io::faults() = {};
+            io::faults().fail = op;
+            io::faults().skip = skip;
+            threw = false;
+            try {
+                (void)save_b();
+            } catch (const std::exception&) {
+                threw = true;
+            }
+            io::faults() = {};
+            const Kept got = load(refused);
+            const std::string at = " (operation " + std::to_string(static_cast<int>(op)) + ", occurrence " + std::to_string(skip) + ")";
+            check(!refused && (got == a || got == b), "generations: an interrupted save leaves one whole turn" + at);
+            if (!threw) {
+                check(got == b, "generations: a completed save publishes B" + at);
+                ++completed;
+                break;
+            }
+            // Only a failure after the manifest replacement (the directory sync behind it) may leave B published.
+            if (op != io::Operation::directory_sync) check(got == a, "generations: a failed save of B leaves A" + at);
+            ++(got == a ? kept_a : kept_b);
+        }
+    }
+    check(completed == 5U && kept_a >= 5U, "generations: every operation failed at least once and then completed (" +
+                                              std::to_string(kept_a) + " kept A, " + std::to_string(kept_b) + " kept B)");
+
+    // Files of generation A under the manifest of generation B: each one is refused, and B loads again once its own
+    // file is back.
+    check(save_a(), "generations: A published for the exchange");
+    fs::create_directories(aside);
+    for (const char* name : {"lane", "turn", "attachment.note"}) fs::copy_file(generation_of(dir) / name, aside / name);
+    check(save_b() && load(refused) == b && !refused, "generations: B replaces A");
+    const auto published = generation_of(dir);  // A's generation was removed with the publication
+    for (const char* name : {"lane", "turn", "attachment.note"}) {
+        const auto own = aside / (std::string("b-") + name);
+        fs::copy_file(published / name, own);
+        fs::copy_file(aside / name, published / name, fs::copy_options::overwrite_existing);
+        check(load(refused) == Kept{} && refused, std::string("generations: A's ") + name + " under B's manifest is refused");
+        fs::copy_file(own, published / name, fs::copy_options::overwrite_existing);
+    }
+    check(load(refused) == b && !refused, "generations: B loads again with its own files");
+    {   // a file the manifest records is missing
+        fs::rename(published / "attachment.note", aside / "moved");
+        check(load(refused) == Kept{} && refused, "generations: a missing file of the generation is refused");
+        fs::rename(aside / "moved", published / "attachment.note");
+    }
+    {   // a directory saved before generations (turn and lane side by side, no manifest) cannot be matched
+        const auto legacy = (fs::temp_directory_path() / "strix-cohort-lane-generation-legacy").string();
+        fs::remove_all(legacy);
+        fs::create_directories(legacy);
+        fs::copy_file(aside / "lane", fs::path(legacy) / "lane");
+        fs::copy_file(aside / "turn", fs::path(legacy) / "turn");
+        Process fresh(cfg, hooks);
+        std::string why;
+        try {
+            (void)fresh.sess->lane_store()->load_turn(turn, legacy);
+        } catch (const std::runtime_error& ex) {
+            why = ex.what();
+        }
+        check(why.find("manifest") != std::string::npos && fresh.sess->lane_store()->stats().entries == 0U,
+              "generations: a session saved without a manifest is refused by name (" + why + ")");
+        fs::remove_all(legacy);
+    }
+    {   // an attachment name is a plain name: nothing is written for a bad one, B stays published
+        const CohortTurnAttachment bad{"../note", {}};
+        bool invalid = false;
+        try {
+            (void)both.sess->lane_store()->save_turn(turn, dir, std::span(&bad, 1U));
+        } catch (const std::invalid_argument&) {
+            invalid = true;
+        }
+        check(invalid && load(refused) == b && !refused, "generations: an attachment path is refused, B untouched");
+    }
+    fs::remove_all(dir);
+    fs::remove_all(aside);
 }
 
 // The session command line on the shared trunk: prompt -> generate -> save (process 1); load -> suffix -> generate
@@ -589,6 +1002,52 @@ void test_session_cli() {
     check(r.restored == history.size() - 1U, "cli: the continuation restored the saved turn (" + std::to_string(r.restored) + ")");
     check(read_token_file((base / "out.u32").string()) == r.suffix_ids && fs::exists(base / "out.fnv64"),
           "cli: the output files hold the continuation");
+    {   // Another session saved into the same directory. Interrupted, it leaves the first session whole: its history
+        // with its own turn and lane state. Completed, the first session's id no longer loads from there.
+        const auto other_prompt = prompt_of(11, 9);
+        write_u32(base / "other.u32", other_prompt);
+        auto other = o;
+        other.id = "cli-other";
+        other.prompt = (base / "other.u32").string();
+        other.save = (base / "saved").string();
+        const auto reload = [&](std::string& why) {
+            LaneBackend be3(2);
+            be3.reusable = true;
+            GenerationQueue q3;
+            CohortSession s3(q3, be3, cfg, hooks);
+            auto again = o;
+            again.load = (base / "saved").string();
+            why.clear();
+            try {
+                return run_cohort_cli(s3, q3, again, turn_of).history;
+            } catch (const std::runtime_error& ex) {
+                why = ex.what();
+                return std::vector<std::uint32_t>{};
+            }
+        };
+        const auto save_other = [&] {
+            LaneBackend be3(2);
+            be3.reusable = true;
+            GenerationQueue q3;
+            CohortSession s3(q3, be3, cfg, hooks);
+            (void)run_cohort_cli(s3, q3, other, turn_of);
+        };
+        session::checkpoint_io::faults() = {};
+        session::checkpoint_io::faults().fail = session::checkpoint_io::Operation::replace;
+        session::checkpoint_io::faults().skip = 2;  // the lane share and the turn are written, the history is not
+        bool interrupted = false;
+        try {
+            save_other();
+        } catch (const std::exception&) {
+            interrupted = true;
+        }
+        session::checkpoint_io::faults() = {};
+        std::string why;
+        check(interrupted && reload(why) == history && why.empty(),
+              "cli: a save of another session that fails leaves the saved session and its history whole (" + why + ")");
+        save_other();
+        check(reload(why).empty() && !why.empty(), "cli: a session replaced by another one is refused under its old id");
+    }
     auto control = o;
     control.prompt = (base / "prompt.u32").string();
     control.suffix = (base / "suffix.u32").string();
@@ -602,15 +1061,20 @@ void test_session_cli() {
 
 int main() {
     try {
+        test_positional_prefix();
+        test_fixed_prefill_budget();
+        test_prompt_leaf_replay();
         test_no_home_is_round_one();
         test_prompt_checkpoint(false);
         test_prompt_checkpoint(true);
+        test_phase_bound();
         test_named_turns();
     test_prefixes_with_named_turns();
         test_restore_declined_and_failed();
         test_home_refuses_backend_without_state();
         test_session_named();
         test_turn_files();
+        test_turn_generations();
         test_session_cli();
     } catch (const std::exception& ex) {
         std::cerr << "FAIL: unexpected exception: " << ex.what() << '\n';

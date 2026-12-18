@@ -43,6 +43,7 @@ struct DenseWeight {
     std::uint32_t out = 0;
     std::uint32_t in = 0;
     float gscale = 1.0f;  // nvfp4 only: per-tensor FP32 global scale
+    std::uint32_t nvfp4_splits = 0;  // owner-resolved K ranges. Zero selects the standalone tuning policy.
 };
 
 // Rows x groups x n view of an FP32 tensor: element (r, g, i) at base[r * row_stride + g * group_stride + i].

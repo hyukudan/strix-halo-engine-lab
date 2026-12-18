@@ -31,6 +31,7 @@ struct BlockSetup {
     RowRule row_rule{};
     // The engine's (or the caller's) cost seeds after construction and the row rule. Null: none.
     std::function<void(BlockDrafter&)> seed;
+    std::optional<SamConfig> dual_sam{};  // request policy takes precedence over arm-specific tuning
 };
 
 // Builds the drafter into `drafter` and returns it. Throws std::invalid_argument when the window exceeds the arbiter's.
@@ -45,6 +46,7 @@ inline BlockDrafter& make_block_drafter(std::optional<BlockDrafter>& drafter, co
     ChainDrafter* const chain = setup.chain ? setup.chain(config) : nullptr;
     if (!chain) config.hybrid = false;
     if (setup.prices) setup.prices(config, chain);
+    if (setup.dual_sam) config.proposer.dual_sam = *setup.dual_sam;
     // Learned walls: the first pass of a width can carry its one-time work (graph capture), never a price.
     if (!config.fixed_costs) config.arbiter.cold_walls = 1;
     drafter.emplace(std::move(config), chain);

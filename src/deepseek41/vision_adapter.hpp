@@ -5,6 +5,7 @@
 // (strix/vision/encoder.hpp) and the shared preprocessing (strix/vision/preprocess.hpp).
 #include "strix/deepseek41_model.hpp"
 #include "strix/vision/adapter.hpp"
+#include "strix/vision/gguf_weights.hpp"
 #include "strix/vision/preprocess.hpp"
 
 #include <array>
@@ -12,6 +13,13 @@
 #include <string>
 
 namespace strix::deepseek41 {
+
+struct VisionAsset {
+    vision::GgufWeights source;
+    VisionModel model;
+    std::string digest;
+};
+VisionAsset load_vision_asset(const std::filesystem::path&, const Config* target, bool unpinned = false);
 
 // What the checkpoint does not state. Each field is part of the adapter identity, so a correction after a comparison
 // with the upstream processor invalidates cached rows and prefix entries by construction.
@@ -39,6 +47,9 @@ public:
     vision::ResizeRule resize() const override;
     vision::PatchGrid patches(const vision::Image& image) const override;
     void bind(vision::WeightSource& source, vision::EncoderWeights& weights) override;
+    // Call on the final adapter instance, before preparing both resident panels.
+    void pin_projector_keys();
+    void detach_uploaded_weights();
     void project(vision::EncoderOutput& hidden, const vision::PatchGrid& grid, vision::DenseOps& dense,
                  vision::ProjectedRows& out) override;
     vision::SpanLayout layout(const vision::PatchGrid& grid) const override;
@@ -67,6 +78,7 @@ private:
     VisionConfig config_;
     std::string sha_;
     VisionRecipe recipe_;
+    std::vector<std::uint16_t> delimiters_;
     vision::Tensor aligner_w1_, aligner_b1_, aligner_w2_, aligner_b2_, image_start_, image_newline_, image_end_;
 };
 

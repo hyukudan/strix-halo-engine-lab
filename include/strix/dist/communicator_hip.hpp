@@ -7,6 +7,8 @@
 
 namespace strix::dist {
 
+class DeviceReplay;
+
 // One per link. Both endpoints make exchange calls in the same order.
 class Communicator {
 public:
@@ -15,6 +17,11 @@ public:
     // host copy and no CPU wait on the caller's thread; larger ones (and the host-side collectives of the setup)
     // use `transport`. The same calls, in the same order on both ranks.
     Communicator(Group group, std::unique_ptr<Transport> transport, std::unique_ptr<DeviceExchange> direct, std::size_t max_bytes);
+    // Lockstep owns its host wire through Channel. Install only GPU routes
+    // before startup, without first running any host/mixed calibration.
+    enum class DeviceRouting { configured, lockstep };
+    Communicator(Group group, std::unique_ptr<Transport> transport, std::unique_ptr<DeviceExchange> direct,
+                 std::size_t max_bytes, DeviceRouting routing);
     ~Communicator();
     Communicator(const Communicator&) = delete;
     Communicator& operator=(const Communicator&) = delete;
@@ -48,6 +55,11 @@ public:
     // nothing sent, only when the route uses a device engine without a one-way form (the caller then uses exchange()).
     // Both ranks get the same answer (same route table and engine).
     [[nodiscard]] bool transfer(hipStream_t stream, bool sending, void* device, std::size_t bytes, const Tag& tag);
+    // One-way host route only. Emit the CRC32C control word immediately
+    // before the usual tagged message and return it for the frame checksum.
+    // The peer receives the word separately, then calls transfer() as usual.
+    [[nodiscard]] std::uint32_t send_crc_prefixed(hipStream_t stream, const void* device,
+        std::size_t bytes, const Tag& tag);
     // The same exchange in two halves, so that work enqueued in between overlaps the transfer. start()
     // enqueues the copy of `local` on `stream` and returns; the progress thread waits on the CPU for that
     // copy, then sends and receives. finish() waits for the peer's message, checks it, and enqueues its
@@ -85,6 +97,8 @@ public:
     // the progress worker and retires its storage, and only runs after that thread was joined.
     void signal_cancel(const std::string& reason) noexcept;
     void retire_cancelled() noexcept;
+    // True once retire_cancelled() joined every worker. It stays false over a device exchange that has no
+    // cancellation (DeviceExchange::retire_cancelled): that engine's worker was not joined.
     [[nodiscard]] bool cancel_retired() const noexcept { return retired_.load(std::memory_order_acquire); }
     // STRIX_DIST_ASYNC_START=1 or enable_async_start(): full-host chunked path only. Publish remote at start;
     // destination_last_use must already be recorded after its last reader. Records
@@ -156,6 +170,7 @@ public:
     // The transport, for a module that borrows it between this communicator's exchanges (both ranks at the same point,
     // nothing in flight here: e.g. an in-process A/B of XferExchange against CommExchange).
     [[nodiscard]] Transport& transport() noexcept { return *transport_; }
+    [[nodiscard]] DeviceReplay* device_replay(hipStream_t stream);
     [[nodiscard]] const DeviceExchange* device_exchange() const noexcept { return direct_.get(); }
     // Whether exchange() of `bytes` takes the host path (no device exchange, or the route table puts this size on the
     // host transport): then exchange_host() moves the same message with no device copy. Both ranks the same answer.
@@ -170,6 +185,8 @@ public:
     // all-GPU-direct mode).
     [[nodiscard]] const std::vector<Route>& routes() const noexcept { return routes_; }
     [[nodiscard]] std::string route_text() const;
+    // One-shot hint for a symmetric direct exchange. Zero ends a prepost chain.
+    void set_next_direct_hint(std::size_t next_bytes) noexcept;
     // Replaces the route table (same syntax as an explicit STRIX_DIST_ROUTE). Both ranks, same table, between exchanges.
     void set_routes(const std::string& table);
     // Throws if a device exchange has failed or was refused by the receiving GPU. A failed exchange already stopped
@@ -185,6 +202,9 @@ private:
     std::size_t max_bytes_;
     std::byte* send_host_ = nullptr;
     std::byte* receive_host_ = nullptr;
+    int direct_id_ = -1;         // Transport::register_direct of send_host_/receive_host_; -1 = not registered
+    bool direct_staging_ = false;  // send_host_/receive_host_ from host_pin::allocate_io (a zero-copy transport)
+    bool direct_tried_ = false;  // registration attempted (collectively, at the first host-path exchange)
     void* send_device_alias_ = nullptr;
     std::size_t d2h_kernel_bytes_ = 0; // STRIX_DIST_HOST_D2H_KERNEL_BYTES, default off; at most 1 MiB
     std::size_t staged_ready_bytes_ = 0, staged_prepared_bytes_ = 0;
@@ -209,6 +229,7 @@ private:
     std::uint64_t sequence_ = 0;
     hipEvent_t receive_done_ = nullptr;
     hipEvent_t send_ready_ = nullptr;
+    hipEvent_t crc_prefix_ready_ = nullptr;
     bool receive_pending_ = false;
     std::atomic<bool> started_{false};  // read by in-flight callers while a cancellation retires
     std::size_t bytes_ = 0;
@@ -273,6 +294,9 @@ public:
     [[nodiscard]] std::string diagnose() const;
 private:
     static bool check_on_caller();
+    // The constructor's rollback: every buffer, the pipeline and the trace file it had acquired when a later step threw
+    // (a constructor that throws runs no destructor). Nothing was handed to a stream yet.
+    void release_construction() noexcept;
     class Progress;
     std::unique_ptr<Progress> progress_;
     class Pipeline;
@@ -287,12 +311,16 @@ private:
     bool direct_chunk_overlap_ = false;
     std::vector<Route> routes_;
     void configure_routes();
+    void enable_lockstep_gpu_routes();
     [[nodiscard]] const Route& route(std::size_t bytes) const;
-    void start_host(hipStream_t stream, const void* local, std::size_t bytes);
+    void start_message(hipStream_t stream, const void* local, std::size_t bytes, const Tag& tag, bool crc_prefix);
+    void start_host(hipStream_t stream, const void* local, std::size_t bytes, bool crc_prefix = false);
     void finish_host(hipStream_t stream, void* remote);
     bool staged_ = false;  // the exchange in flight is a fused-staging one (start_staged)
     bool fused_ = true;    // fused staging (STRIX_DIST_STAGING=copy: off): staging buffers coherent, send_staging() available
     const void* direct_local_ = nullptr;
+    std::size_t next_hint_ = 0;
+    bool hinted_ = false;
     // The device exchange's part: bytes, offset in the message (non-zero when a mixed route sent the head over the
     // host path), and the mixed route's rings.
     std::size_t direct_bytes_ = 0, direct_offset_ = 0;

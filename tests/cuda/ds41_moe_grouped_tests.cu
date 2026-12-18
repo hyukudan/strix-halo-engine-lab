@@ -7,6 +7,7 @@
 // at the smaller row counts. With STRIX_DS41_EXPERTS_GGUF: the real layers (STRIX_DS41_LAYERS, default "2,20"),
 // all 384 experts resident (~4 GB), routed by STRIX_DS41_ROUTES (p8-routes format) where given.
 
+#include "ds41_expert_streamer.hpp"
 #include "strix/cuda/ds41_common.hpp"
 #include "strix/cuda/ds41_core.hpp"
 #include "strix/cuda/ds41_moe.hpp"
@@ -268,6 +269,57 @@ void run_case(const dc::MoeShape& shape, const Experts& w, const std::vector<std
     ok &= same_bits(gemv.raw, grouped.raw, label + " raw");
     ok &= same_bits(gemv.y, grouped.y, label + " y");
 
+    // C03: verify half_sums_kernel touches ONLY active slots of a restricted expert range (leaves poisoned inactive slots untouched).
+    if (rows == 128U) {
+        dc::MoeRoutesView rb;
+        rb.ids = did.get(); rb.rows = rows; rb.top_k = K; rb.experts = shape.experts; rb.split = split;
+        rb.first = 0; rb.end = 8; rb.base = 0; rb.scratch = parts.routes_scratch; rb.out = parts.routes;
+        dc::enqueue_moe_routes(rb, nullptr);
+        STRIX_CUDA_CHECK(cudaMemset(ac.get(), 0x55, ac.size()));
+        STRIX_CUDA_CHECK(cudaMemset(gscratch.get(), 0x5A, gscratch.size()));
+        STRIX_CUDA_CHECK(cudaMemset(raw.get(), 0x7f, raw.size() * 4U));
+        dc::RoutedGateUpView gu;
+        gu.shape = shape; gu.weights = {w.gate, w.up, w.down}; gu.routes = parts.routes; gu.max_union = 8;
+        gu.max_rows = 8; gu.x = xa8; gu.act = {ac.get(), ad.get(), as.get(), slots, I, I};
+        dc::RoutedDownView dn;
+        dn.shape = shape; dn.weights = gu.weights; dn.routes = parts.routes; dn.max_union = 8; dn.max_rows = 8;
+        dn.act = gu.act; dn.raw = raw.get();
+        dc::enqueue_routed_gate_up_grouped(gu, rows, gscratch.get(), nullptr);
+        dc::enqueue_routed_down_grouped(dn, rows, gscratch.get(), nullptr);
+        STRIX_CUDA_CHECK(cudaDeviceSynchronize());
+        const auto got_raw = raw.download();
+        const auto got_scratch = gscratch.download();
+        const std::size_t hs_bytes = 2U * std::size_t{slots} * (I / 16U);
+        const std::size_t hs_off = gscratch.size() - ((hs_bytes + 255U) & ~std::size_t{255U});
+        std::size_t active_slots = 0, inactive_slots = 0;
+        for (std::uint32_t s = 0; s < slots; ++s) {
+            const bool active = ids[s] < 8U;
+            if (active) {
+                ++active_slots;
+                for (std::uint32_t i = 0; i < H; ++i) {
+                    const std::size_t idx = std::size_t{s} * H + i;
+                    if (std::memcmp(&got_raw[idx], &gemv.raw[idx], sizeof(float)) != 0) {
+                        ok = false;
+                        expect(false, label + " C03 active slot raw mismatch");
+                        break;
+                    }
+                }
+            } else {
+                ++inactive_slots;
+                const std::size_t base = hs_off + std::size_t{s} * (I / 16U) * 2U;
+                bool untouched = true;
+                for (std::size_t b = 0; b < (I / 16U) * 2U; ++b)
+                    if (got_scratch[base + b] != 0x5AU) { untouched = false; break; }
+                if (!untouched) {
+                    ok = false;
+                    expect(false, label + " C03 inactive slot half_sums overwritten");
+                    break;
+                }
+            }
+        }
+        expect(active_slots > 0 && inactive_slots > 0, label + " C03 range had both active and inactive slots");
+    }
+
     // the layer driver (its own workspace carve): grouped from 64 rows vs GEMVs only
     std::vector<float> layer_y[2], layer_raw[2];
     for (int gi = 0; gi < 2; ++gi) {
@@ -286,6 +338,100 @@ void run_case(const dc::MoeShape& shape, const Experts& w, const std::vector<std
     ok &= same_bits(gemv.y, layer_y[0], label + " layer gemv y");
     ok &= same_bits(gemv.raw, layer_raw[1], label + " layer grouped raw");
     ok &= same_bits(gemv.y, layer_y[1], label + " layer grouped y");
+
+    if (host && rows == 128U) {
+        // The actual file + resident sweep, including repeated reuse of both slots.
+        // Compare original assignment positions as well as the final split fold.
+        dc::MoeLayerView l;
+        l.shape = shape; l.weights = {w.gate, w.up, w.down}; l.split = split;
+        l.workspace = ws.get(); l.capacity = rows;
+        dc::Stream compute;
+        for (unsigned r = 0; r < rows; r += 6U) {
+            l.rows = std::min(6U, rows - r);
+            l.x = {xc.get() + r * H, xd.get() + r * H / 32U, xs.get() + r * H / 32U, l.rows, H, H};
+            l.ids = did.get() + r * K;
+            l.route_weights = dw.get() + r * K;
+            l.shared = dsh.get() + r * H;
+            l.raw = raw.get() + r * K * H;
+            l.y = y.get() + r * H;
+            dc::enqueue_moe_layer(l, compute.get());
+        }
+        compute.sync();
+        const auto ref_raw = raw.download(), ref_y = y.download();
+        const auto path = std::filesystem::temp_directory_path() /
+            ("ds41-sweep-" + std::to_string(std::random_device{}()) + ".bin");
+        struct Cleanup {
+            std::filesystem::path file;
+            ~Cleanup() { std::error_code ec; std::filesystem::remove(file, ec); }
+        } cleanup{path};
+        std::ofstream out(path, std::ios::binary);
+        out.put('x');  // intentionally unaligned tensor offsets
+        for (const auto* data : {host->gate, host->up, host->down})
+            out.write(reinterpret_cast<const char*>(data->data()), static_cast<std::streamsize>(data->size()));
+        out.close();
+        if (!out) throw std::runtime_error("sweep fixture write failed");
+        ds::FileReader reader(path, true, 2);
+        dc::detail::ExpertSweep sweep(shape, rows, 8);
+        const std::uint64_t offsets[] = {1, 1 + host->gate->size(), 1 + 2 * host->gate->size()};
+        l.rows = rows; l.x = xa8; l.ids = did.get(); l.route_weights = dw.get(); l.shared = dsh.get();
+        l.raw = raw.get(); l.y = y.get();
+        // Pinned host copies for C02 (TS_TIER_PINNED -> direct H2D without file reads).
+        dc::detail::PinnedBytes pin_gate(host->gate->size()), pin_up(host->up->size()), pin_down(host->down->size());
+        std::memcpy(pin_gate.get(), host->gate->data(), host->gate->size());
+        std::memcpy(pin_up.get(), host->up->data(), host->up->size());
+        std::memcpy(pin_down.get(), host->down->data(), host->down->size());
+        std::vector<dc::ExpertWeights> hits(shape.experts);
+        // modes: 0=all file, 1=mixed VRAM+pinned+file, 2=all VRAM (zero D2D), 3=all pinned RAM (0 file reads), 4=VRAM+pinned (0 file reads)
+        for (unsigned mode : {0U, 1U, 2U, 3U, 4U}) {
+            hits.assign(shape.experts, dc::ExpertWeights{});
+            for (unsigned e = 0; e < shape.experts; ++e) {
+                const auto gb = shape.gate_expert_bytes(), db = shape.down_expert_bytes();
+                const bool use_vram = (mode == 2U) || (mode == 1U && e % 3U == 0U) || (mode == 4U && e % 2U == 0U);
+                const bool use_pinned = (mode == 3U) || (mode == 1U && e % 3U == 1U) || (mode == 4U && e % 2U == 1U);
+                if (use_vram) {
+                    hits[e].gate = w.gate + e * gb;
+                    hits[e].up = w.up + e * gb;
+                    hits[e].down = w.down + e * db;
+                } else if (use_pinned) {
+                    hits[e].host_gate = pin_gate.get() + e * gb;
+                    hits[e].host_up = pin_up.get() + e * gb;
+                    hits[e].host_down = pin_down.get() + e * db;
+                }
+            }
+            const auto prior = reader.stats().bytes;
+            raw.zero(); y.zero();
+            sweep.enqueue(l, reader, offsets, hits, nullptr, compute.get());
+            compute.sync();
+            ok &= same_bits(ref_raw, raw.download(), "six-row vs sweep raw mode " + std::to_string(mode));
+            ok &= same_bits(ref_y, y.download(), "six-row vs sweep combine mode " + std::to_string(mode));
+            const bool expect_file = (mode == 0U || mode == 1U);
+            expect((reader.stats().bytes > prior) == expect_file, "file traffic only for file-backed experts mode " + std::to_string(mode));
+        }
+        // Also verify short-row decode GEMV path (< grouped_min_rows) with VRAM zero-copy pointer tables (C05).
+        {
+            l.rows = 8U;
+            l.x = {xc.get(), xd.get(), xs.get(), 8U, H, H};
+            hits.assign(shape.experts, dc::ExpertWeights{});
+            for (unsigned e = 0; e < shape.experts; ++e) {
+                hits[e].gate = w.gate + e * shape.gate_expert_bytes();
+                hits[e].up = w.up + e * shape.gate_expert_bytes();
+                hits[e].down = w.down + e * shape.down_expert_bytes();
+            }
+            const auto prior = reader.stats().bytes;
+            raw.zero(); y.zero();
+            sweep.enqueue(l, reader, offsets, hits, nullptr, compute.get());
+            compute.sync();
+            const auto got_raw = raw.download(), got_y = y.download();
+            ok &= same_bits(std::vector<float>(ref_raw.begin(), ref_raw.begin() + 8U * K * H),
+                            std::vector<float>(got_raw.begin(), got_raw.begin() + 8U * K * H), "short sweep VRAM direct raw");
+            ok &= same_bits(std::vector<float>(ref_y.begin(), ref_y.begin() + 8U * H),
+                            std::vector<float>(got_y.begin(), got_y.begin() + 8U * H), "short sweep VRAM direct combine");
+            expect(reader.stats().bytes == prior, "short sweep VRAM direct zero file reads");
+            l.rows = rows;
+            l.x = xa8;
+        }
+        std::printf("six-row vs 128-row sweep, cold/mixed/VRAM-direct/pinned-H2D/short: %s\n", ok ? "PASS" : "FAIL");
+    }
 
     // the layer by ranges (enqueue_moe_layer_ranges): a random half of the experts "resident" in one buffer, the rest
     // in groups of 37 in a "slot" buffer, both in virtual order (resident ascending id, then the rest ascending id)
@@ -393,7 +539,7 @@ int main() {
             dg.upload(gate); du.upload(up); dd.upload(down);
             const Experts w{dg.get(), du.get(), dd.get()};
             const HostExperts h{&gate, &up, &down};
-            for (const std::uint32_t rows : {64U, 65U, 200U})
+            for (const std::uint32_t rows : {64U, 65U, 128U, 200U})
                 run_case(s, w, uniform_ids(rows, s.top_k, s.experts, rng), rows, rng, "synthetic uniform", &h);
             run_case(s, w, designed_ids(256, s.top_k, s.experts, rng), 256, rng, "synthetic designed counts", &h);
             for (const std::uint32_t rows : {1024U, 4096U}) {

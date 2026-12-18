@@ -1,7 +1,9 @@
 // Host tests of the [multi_device] model data and its one resolver (strix/profile/multi_device.hpp):
 // defaults equal today's single-device behaviour, regime selection, tier rules for the wire, explicit placement,
 // legacy environment reports, and the registered model descriptions.
+#include "fixtures/halo_topology.hpp"
 #include "strix/model_registry.hpp"
+#include "strix/pair/chain_topology.hpp"
 #include "strix/pair/link_flags.hpp"
 #include "strix/pair/placement_inputs.hpp"
 #include "strix/pair/partition_spec.hpp"
@@ -516,6 +518,20 @@ void registered_models(const std::filesystem::path& root) {
         const auto description = strix::model_description::load((root / entry.description).string());
         const auto p = md::parse_policy(description);
         require(strix::pair::partition::declared_spec(description).has_value(), entry.name + ": partition specification");
+        if (entry.name == "glm-5.3-flash") {
+            // The layer-cut seam the planner prices is the one Engine::step_group moves: FP32 [hc rank][width] per row
+            // (4 x 4096 x 4 = 65,536 B), not one FP16 hidden row. The TOML is read here, the generated header by
+            // glm_dims.hpp's static_assert; either drifting fails.
+            const auto integer = [&](const char* key) {
+                const auto* value = description.find(key);
+                const auto* n = value != nullptr ? std::get_if<std::int64_t>(&value->data) : nullptr;
+                require(n != nullptr, std::string("glm-5.3-flash: ") + key);
+                return n != nullptr ? static_cast<double>(*n) : 0.0;
+            };
+            const double seam = integer("extras.hyper_connections.rank") * integer("multi_device.partition.width") * 4.0;
+            require(seam == 65536.0 && strix::pair::partition::declared_spec(description)->seam_bytes_per_row == seam,
+                    "glm-5.3-flash: seam_bytes_per_row is the step_group seam (hc rank x width x FP32)");
+        }
         // Today's behaviour: one device always resolves single, whatever the model declares.
         for (Name tier : {Name::standard, Name::fast, Name::turbo}) {
             const auto d = md::select(p, query(tier, 1, md::Phase::prefill, 65536, 16));
@@ -654,6 +670,61 @@ void placement_agreement() {
     require(!two_ranks(tensor, garbage)[0].empty() &&
                 two_ranks(tensor, garbage)[0].find("no placement vote") != std::string::npos,
             "a peer that sends no vote is refused");
+}
+
+void observed_pair_costs() {
+    namespace device = strix::device;
+    namespace chain = strix::pair::chain;
+    constexpr std::uint64_t gib = 1ULL << 30;
+    auto t = device::parse_topology(halo_fixture::pair);
+    device::observe(t, 0, {"amd", "gfx1151", 120 * gib, 40, 116 * gib});
+    device::observe(t, 1, {"amd", "gfx1152", 176 * gib, 0, 156 * gib});
+    const auto inputs = md::partition_cluster(t);
+    const auto ranks = chain::ranks(t, 1);
+    const auto hops = chain::line_hops(t);
+    require(inputs.memory_bytes == std::vector<double>{116.0 * gib, 140.0 * gib} &&
+            ranks[0].capacity_bytes == inputs.memory_bytes[0] && ranks[1].capacity_bytes == inputs.memory_bytes[1] &&
+            inputs.rates[0] == ranks[0].read_bytes_per_ms && inputs.rates[1] == 486e6,
+            "partition and chain consume the same rank budgets and rates");
+    require(inputs.concurrent && inputs.link.bytes_per_ms == 5e6 && inputs.link.latency_ms == 0.06 &&
+            inputs.link_rate_uncertainty == 0.10 && hops.size() == 1 &&
+            hops[0].bytes_per_ms == inputs.link.bytes_per_ms && hops[0].latency_ms == inputs.link.latency_ms,
+            "partition and chain cost every rail once including the slowest round trip");
+    std::swap(t.links.front(), t.links.back());
+    const auto reverse = md::partition_cluster(t);
+    require(reverse.link.bytes_per_ms == inputs.link.bytes_per_ms && reverse.link.latency_ms == inputs.link.latency_ms,
+            "port order cannot change cost");
+    auto unavailable = t;
+    unavailable.nodes[1].memory_gbytes_ps = 0;
+    refuses([&] { (void)md::partition_cluster(unavailable); }, "bandwidth for rank 1");
+    unavailable = t;
+    unavailable.links[1].gbytes_ps = 0;
+    refuses([&] { (void)md::partition_cluster(unavailable); }, "rate and latency");
+    unavailable = t;
+    unavailable.links[1].rtt_us = 0;
+    refuses([&] { (void)md::partition_cluster(unavailable); }, "rate and latency");
+    require(chain::line_hops(unavailable).front().bytes_per_ms == 0,
+            "an unknown latency cannot produce a free round trip in the chain planner");
+    device::observe(t, 1, {"amd", "gfx1152", 176 * gib, 0, 16 * gib});
+    refuses([&] { (void)md::partition_cluster(t); }, "rank 1");
+    refuses([&] { (void)chain::ranks(t, 1); }, "no available memory");
+
+    // A secondary port can also contend with a different logical hop.
+    const auto line = device::parse_topology(std::string(halo_fixture::pair) + R"(
+[nodes.third]
+rank = 2
+profile = "strix-halo-128"
+[links.bc]
+between = ["gorgon", "third"]
+class = "usb4"
+port = "b"
+gbps_measured = 32
+rtt_us_measured = 45
+)");
+    const auto bottleneck = md::partition_cluster(line);
+    require(!bottleneck.concurrent && bottleneck.graph == strix::pair::partition::Graph::line &&
+            bottleneck.link.bytes_per_ms == 4e6 && bottleneck.link.latency_ms == 0.06,
+            "minimum over aggregated hops, maximum RTT, and every port checked for contention");
 }
 
 void n_rank_topology() {
@@ -869,6 +940,7 @@ int main(int argc, char** argv) {
     measured_expert_schedule();
     registered_models(argv[1]);
     placement_agreement();
+    observed_pair_costs();
     n_rank_topology();
     n_rank_placement();
     partition_tensor_sizes();

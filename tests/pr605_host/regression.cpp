@@ -167,11 +167,31 @@ static void manifest_positions() {
             "the null record spells layer, seed, nudged");
 }
 
+// m16_sh_eng_fast3_w4a4 requests the incumbent options; run_full_prompt's D1 then runs m16_sh_eng_fast3's arithmetic.
+static void voted_route_arm() {
+    require(quality::arm_voted_route("m16_sh_eng_fast3_w4a4"), "the W4A4 arm takes the voted route");
+    for (const char* other : {"exact", "n_l0_s1", "m16_sh_eng_fast3", "fast3", "i4_m16_sh_eng_fast3"})
+        require(!quality::arm_voted_route(other), "explicit arms keep their direct run");
+    auto request = quality::arm_precision("m16_sh_eng_fast3_w4a4");
+    const auto exact = quality::arm_precision("exact");
+    require(quality::arm_profile(request) == "exact" && request.fast_i4 == exact.fast_i4 &&
+                request.decoder_replay_override == exact.decoder_replay_override && !request.fast_moe && !request.trace,
+            "the voted arm requests the incumbent options (the route's decline terms see no explicit lever)");
+    strix::deepseek41::apply_d1_prefill(request);
+    const auto d1 = quality::arm_precision("m16_sh_eng_fast3");
+    require(request.fast_attention == d1.fast_attention && request.fast_attention_flash == d1.fast_attention_flash &&
+                request.fast_dense == d1.fast_dense && request.fast_moe == d1.fast_moe && request.fast_engram == d1.fast_engram &&
+                request.fast_shared == d1.fast_shared && request.fast_moe_f16 == d1.fast_moe_f16 && request.fast_i4 == d1.fast_i4 &&
+                request.decoder_replay_rows == d1.decoder_replay_rows && request.decoder_replay_override == d1.decoder_replay_override &&
+                request.null_ulp_layer == d1.null_ulp_layer && request.fp16_dense == d1.fp16_dense && request.bf16_attention == d1.bf16_attention,
+            "D1 applied to the voted request is m16_sh_eng_fast3 (the arms differ only in the W4A4 routed experts)");
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc != 2) throw std::runtime_error("expected replay, iu4 or model");
         if (std::string_view(argv[1]) == "replay") { replay_reference(); manifest_positions(); }
-        else if (std::string_view(argv[1]) == "iu4") { resident_iu4_arms(); resident_iu4_scope(); }
+        else if (std::string_view(argv[1]) == "iu4") { resident_iu4_arms(); resident_iu4_scope(); voted_route_arm(); }
         else if (std::string_view(argv[1]) == "model") model_content();
         else throw std::runtime_error("unknown test");
         return 0;

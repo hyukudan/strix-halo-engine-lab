@@ -18,8 +18,8 @@ namespace cb = strix::apps::cohort_bench;
 int main(int argc, char** argv) {
     try {
         std::string model, mtp = "on";
-        std::uint32_t prompt_rows = 2048;  // the one-node FAST row of strix/profiles/hy4.hpp (what serve resolves)
-        bool head_q8 = false;
+        std::uint32_t prompt_rows = 4096;  // the one-node FAST row of strix/profiles/hy4.hpp (what serve resolves)
+        bool head_q8 = true;
         const auto o = cb::parse(argc, argv, [&](const std::string& a, const std::function<std::string()>& next) {
             if (a == "--model") model = next();
             else if (a == "--mtp") mtp = next();
@@ -41,11 +41,13 @@ int main(int argc, char** argv) {
         opt.context = static_cast<std::uint32_t>(std::max<std::uint64_t>(o.max_pos, cb::longest_prompt(reqs) + o.max_tokens + 64U));
         opt.prompt_rows = prompt_rows;
         opt.head_q8 = head_q8;
-        opt.verify_rows = hb::rows::kMaxVerifyRows;
+        const bool wide = o.lanes > hb::rows::kMaxVerifyRows;
+        opt.verify_rows = wide ? hb::rows::serve_verify_rows(o.lanes) : hb::rows::kMaxVerifyRows;
+        opt.wide_cohort = wide;
         opt.nextn = mtp == "on";
         hb::Forward forward(opt);
         const std::uint32_t prefill_rows = o.prefill_rows ? o.prefill_rows : opt.context;  // whole prompts (the served piece)
-        hb::HipCohortBackend be(forward, o.lanes, prefill_rows);
+        hb::HipCohortBackend be(forward, o.lanes, prefill_rows, false, wide);
         const double load_s = std::chrono::duration<double>(cb::Clock::now() - t_load).count();
         std::printf("cohort load %.1f s mtp %s prompt_rows %u head_q8 %d prefill_rows %u lanes %u max_pos %u slot_bytes %llu workload %s "
                     "requests %u max_tokens %u\n",

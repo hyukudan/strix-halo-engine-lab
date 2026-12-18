@@ -8,6 +8,12 @@ name = "hy4-flash"
 [weights.role]
 experts = "q4_k"
 
+[sampling]
+temperature = 0.9
+top_p = 1.0
+top_k = -1
+repetition_penalty = 1.05
+
 # Launchers project these columns into the engine's native, gated registry.
 [presets]
 default = "fast"

@@ -303,4 +303,47 @@ void dequantize_row(std::uint32_t t, std::span<const std::byte> row, std::span<f
     for (std::size_t b = 0; b < blocks; ++b) e->fn(x + b * e->g.block_bytes, out.data() + b * e->g.block_elements);
 }
 
+namespace {
+// Round-to-nearest-even of an FP32 value to its BF16 bits (the rounding of the PLE row contract).
+inline std::uint16_t bf16_rne(float value) noexcept {
+    const auto bits = std::bit_cast<std::uint32_t>(value);
+    return static_cast<std::uint16_t>((bits + 0x7fffU + ((bits >> 16U) & 1U)) >> 16U);
+}
+inline bool fp16_finite(std::uint16_t bits) noexcept { return (bits & 0x7c00U) != 0x7c00U; }
+}  // namespace
+
+bool dequantize_row_bf16(std::uint32_t t, std::span<const std::byte> row, std::span<std::uint16_t> out) {
+    const auto type = static_cast<Type>(t);
+    if (type != Type::q5_1 && type != Type::q8_0)
+        throw std::invalid_argument("ggml_dequant: BF16 row decode takes Q5_1 or Q8_0 rows");
+    const std::size_t bytes = row_bytes(t, out.size());
+    if (row.size() < bytes) throw std::invalid_argument("ggml_dequant: short row");
+    const auto* x = reinterpret_cast<const std::uint8_t*>(row.data());
+    std::uint16_t* y = out.data();
+    const std::size_t blocks = out.size() / 32U;
+    if (type == Type::q8_0) {
+        for (std::size_t b = 0; b < blocks; ++b, x += 34, y += 32) {
+            const std::uint16_t scale = u16(x);
+            if (!fp16_finite(scale)) return false;
+            const float d = fp16(scale);
+            for (int j = 0; j < 32; ++j) y[j] = bf16_rne(static_cast<std::int8_t>(x[2 + j]) * d);
+        }
+        return true;
+    }
+    for (std::size_t b = 0; b < blocks; ++b, x += 24, y += 32) {
+        const std::uint16_t scale = u16(x), minimum = u16(x + 2);
+        if (!fp16_finite(scale) || !fp16_finite(minimum)) return false;
+        const float d = fp16(scale), m = fp16(minimum);
+        const std::uint32_t qh = u32(x + 4);
+        const std::uint8_t* qs = x + 8;
+        for (int j = 0; j < 16; ++j) {
+            const std::uint8_t xh_0 = ((qh >> (j + 0)) << 4) & 0x10, xh_1 = ((qh >> (j + 12))) & 0x10;
+            const int x0 = (qs[j] & 0x0F) | xh_0, x1 = (qs[j] >> 4) | xh_1;
+            y[j] = bf16_rne(x0 * d + m);
+            y[j + 16] = bf16_rne(x1 * d + m);
+        }
+    }
+    return true;
+}
+
 }  // namespace strix::ggml_dequant

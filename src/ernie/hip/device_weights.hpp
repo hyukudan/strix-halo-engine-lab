@@ -21,6 +21,7 @@
 #include "core/decoded_f16_staging.hpp"
 #include "core/dense_linear.hpp"
 #include "core/weight_decode.hpp"
+#include "ernie/weight_slabs.hpp"
 #include "moe_core/packed_expert_rows.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/ernie/checkpoint.hpp"
@@ -159,6 +160,7 @@ public:
         raw.wire_dtype = s.wire_dtype;
         raw.payload = s.payload;
         if (!weight::read_float_slice(raw, scales)) throw std::runtime_error("ERNIE device: scale plane of " + name);
+        release_pages(s.payload);
         const Fp8 fp8(codes, scales, rows, columns);
         const auto row_bytes = wd::row_bytes(wd::Format::e4m3_b128, columns);
         std::vector<std::uint8_t> image(window.second * row_bytes);
@@ -221,9 +223,13 @@ public:
         if (it == inventory().tensors.end()) throw std::runtime_error("ERNIE device: missing tensor " + name);
         return it->second;
     }
+    // Reads the stored bytes, then drops the whole file pages of the tensor from the page cache: on a unified-memory
+    // node a cached checkpoint and its device image would otherwise both hold host memory (a page the tensor shares
+    // with a neighbour stays; a later read of the tensor reads the file again, the bytes are unchanged).
     void read_raw(const Tensor& t, std::span<std::uint8_t> out, const std::string& name) const {
         if (t.payload.range.bytes != out.size() || !weight::read_slice(t.payload, std::as_writable_bytes(out)))
             throw std::runtime_error("ERNIE device: read " + name);
+        release_pages(t.payload);
     }
 
     [[nodiscard]] bool decoded_tile() const { return decoded_tile_; }
@@ -231,15 +237,25 @@ public:
     // BF16 tensor scores of the MLA sparse index (index_bf16): only launches that take the flash attend read it.
     [[nodiscard]] bool index_bf16() const { return decoded_tile_ && index_bf16_; }
 
+    // Device memory kept with the weights: images of up to 32 MiB share 64 MiB slabs at 256-byte alignment, larger
+    // ones get their own allocation (ernie/weight_slabs.hpp). device_bytes() counts the requested bytes.
     void* allocate(std::size_t bytes) {
-        void* p = nullptr;
-        check(hipMalloc(&p, bytes == 0 ? 1 : bytes), "allocate");
-        owned_.push_back(p);
+        const auto at = slabs_.place(bytes, [this](std::uint64_t n) {
+            void* p = nullptr;
+            check(hipMalloc(&p, static_cast<std::size_t>(n)), "allocate");
+            owned_.push_back(p);
+            return reinterpret_cast<std::uintptr_t>(p);
+        });
         bytes_ += bytes;
-        return p;
+        return reinterpret_cast<void*>(at);
     }
+    // Device bytes held for the images (slabs and direct allocations).
+    [[nodiscard]] std::size_t held_bytes() const { return static_cast<std::size_t>(slabs_.held_bytes()); }
 
 private:
+    static void release_pages(const weight::Slice& slice) {
+        if (slice.source) (void)slice.source->release(slice.range);
+    }
     static bool is_target_expert(const Tensor& t) {
         return t.module == Module::routed_expert && !t.drafter && t.wire_dtype == "I8";
     }
@@ -257,7 +273,8 @@ private:
     }
     bool decoded_tile_, expert_grouping_, prompt_e4m3_f16_, index_bf16_;
     std::map<std::string, const float*> vectors_;
-    std::vector<void*> owned_;
+    WeightSlabs slabs_;
+    std::vector<void*> owned_;  // every slab and direct allocation
     std::size_t bytes_ = 0;
 };
 

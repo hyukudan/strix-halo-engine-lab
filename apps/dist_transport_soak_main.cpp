@@ -108,6 +108,7 @@ void gpu_load(std::atomic<bool>& stop, std::atomic<std::uint64_t>& copies) {
     const std::size_t bytes = std::size_t{512} << 20U;
     if (hipMalloc(&a, bytes) != hipSuccess || hipMalloc(&b, bytes) != hipSuccess) {
         std::fprintf(stderr, "gpu load: hipMalloc failed\n");
+        if (a) (void)hipFree(a);
         return;
     }
     while (!stop.load()) {
@@ -157,8 +158,6 @@ int main(int argc, char** argv) try {
         if (n == 0U || n > (std::size_t{1} << 30U)) throw std::invalid_argument("--sizes: 1 .. 1 GiB");
     std::atomic<bool> stop{false};
     std::atomic<std::uint64_t> copies{0};
-    std::thread loader;
-    if (load) loader = std::thread([&] { gpu_load(stop, copies); });
     auto t = strix::dist::open_pair(transport, rank, {std::chrono::seconds(60)}).host;
     std::printf("rank %u transport %s\n", rank, t->name().c_str());
     std::fflush(stdout);
@@ -168,6 +167,11 @@ int main(int argc, char** argv) try {
     const auto start = std::chrono::steady_clock::now();
     std::uint64_t message = 0;
     std::vector<std::byte> out, in;
+    std::jthread loader;
+    if (load) loader = std::jthread([&](std::stop_token token) {
+        std::stop_callback stopped(token, [&] { stop = true; });
+        gpu_load(stop, copies);
+    });
     // Both ranks run the same schedule; rank 0 decides when to stop (a 1-byte go/stop word each round).
     try {
         for (std::uint64_t round = 0;; ++round) {

@@ -3,6 +3,7 @@
 // unit is built without contraction like the others).
 
 #include "../../weight/arch/sm120_sources.cuh"
+#include "../../core/launch_smem.hpp"
 #include "../../core/ptx.cuh"
 #include "../../core/reduce.cuh"
 #include "ds41_cuda_common.cuh"
@@ -169,23 +170,15 @@ template <int BT, int BN, int WM, int WN, int KG, int STAGES>
 void launch(const Args& a, cudaStream_t stream) {
     using S = Shape<BT, BN, WM, WN, KG, STAGES>;
     const auto kernel = q8_fast_kernel<BT, BN, WM, WN, KG, STAGES>;
-    static const bool configured = [&] {
-        STRIX_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(S::smem)));
-        return true;
-    }();
-    (void)configured;
+    STRIX_CUDA_CHECK(::strix::cuda_core::launch_smem::ensure_smem(reinterpret_cast<const void*>(kernel), S::smem));
     const dim3 grid((a.rows + BN - 1U) / BN, (a.tiles + BT - 1U) / BT);
     kernel<<<grid, S::threads, S::smem, stream>>>(a);
     STRIX_CUDA_CHECK(cudaGetLastError());
 }
 
 int sm_count() {
-    static const int n = [] {
-        int dev = 0, v = 0;
-        STRIX_CUDA_CHECK(cudaGetDevice(&dev));
-        STRIX_CUDA_CHECK(cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev));
-        return v;
-    }();
+    int n = 0;
+    STRIX_CUDA_CHECK(::strix::cuda_core::launch_smem::current_sm_count(n));
     return n;
 }
 

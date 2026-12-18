@@ -4,8 +4,10 @@
 #elif defined(__CUDACC__)
 #include <cuda_runtime.h>
 #endif
+#include "strix/moe/expansion.hpp"
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 
 namespace strix::moe_core {
 
@@ -40,12 +42,50 @@ __device__ __forceinline__ void route_topk(const Policy& policy) {
     }
 }
 
+// Keep the incumbent softmax, comparison and selected-sum order on bypass.
+// The expanded trait poisons the entire softmax on a nonfinite input (including
+// -inf, which would otherwise silently become a zero-probability expert).
+__device__ __forceinline__ float route_input_logit(float z, bool) { return z; }
+__device__ __forceinline__ float route_input_logit(float z, moe::Expansion) {
+#if defined(_MSC_VER) && defined(__CUDACC__) && !defined(__HIPCC__)
+    return isfinite(z) ? z : __builtin_bit_cast(float, std::uint32_t{0x7fc00000U});
+#else
+    return __builtin_isfinite(z) ? z : __builtin_bit_cast(float, std::uint32_t{0x7fc00000U});
+#endif
+}
+
+__device__ __forceinline__ void publish_softmax_selection(bool normalize, std::uint32_t,
+    std::uint32_t top_k, const std::uint32_t* ids, const float* ranked,
+    std::uint32_t* selected_indices, float* selected_weights) {
+    float sum = 0.0F;
+    for (std::uint32_t slot = 0; slot < top_k; ++slot) sum += ranked[slot];
+    if (!normalize) sum = 1.0F;
+    for (std::uint32_t slot = 0; slot < top_k; ++slot) {
+        selected_indices[slot] = ids[slot];
+        selected_weights[slot] = ranked[slot] / sum;
+    }
+}
+
+__device__ __forceinline__ void publish_softmax_selection(moe::Expansion plan, std::uint32_t experts,
+    std::uint32_t top_k, const std::uint32_t* ids, const float* ranked,
+    std::uint32_t* selected_indices, float* selected_weights) {
+    moe::RouteMass mass;
+    const bool valid = plan.executed_k == top_k &&
+        moe::finalize_expanded_route(plan, experts, ids, ranked, selected_weights, mass);
+    // The existing status producer (or expert prologue) rejects the sentinel
+    // before any gather. Never publish a partial row or touch the shared gate.
+    for (std::uint32_t slot = 0; slot < top_k; ++slot) {
+        selected_indices[slot] = valid ? ids[slot] : experts;
+        if (!valid) selected_weights[slot] = 0.0F;
+    }
+}
+
 // Block softmax followed by serial insertion selection. Two callers retain
 // their original logits production and shared-array declarations.
-template <class Policy>
+template <class Policy, class Normalization>
 __device__ __forceinline__ void route_softmax_insert(
     float* logits, float* scratch, std::uint32_t row, std::uint32_t lane,
-    std::uint32_t expert_count, std::uint32_t top_k, bool normalize_selected,
+    std::uint32_t expert_count, std::uint32_t top_k, Normalization normalize_selected,
     std::uint32_t* selected_indices, float* selected_weights) {
     float local_max =
         kRouteNegativeInfinity;
@@ -165,31 +205,21 @@ __device__ __forceinline__ void route_softmax_insert(
             }
         }
 
-        float selected_sum = 0.0F;
-        for (std::uint32_t slot = 0;
-             slot < top_k;
-             ++slot) {
-            selected_sum +=
-                best_values[slot];
-        }
-        if (!normalize_selected) {
-            selected_sum = 1.0F;
-        }
-
-        const auto output_base =
-            static_cast<std::uint64_t>(
-                row) *
-            top_k;
-        for (std::uint32_t slot = 0;
-             slot < top_k;
-             ++slot) {
-            selected_indices[
-                output_base + slot] =
-                best_indices[slot];
-            selected_weights[
-                output_base + slot] =
-                best_values[slot] /
-                selected_sum;
+        if constexpr (std::is_same_v<Normalization, bool>) {
+            // Preserve the native insertion epilogue and its output address arithmetic.
+            float selected_sum = 0.0F;
+            for (std::uint32_t slot = 0; slot < top_k; ++slot)
+                selected_sum += best_values[slot];
+            if (!normalize_selected) selected_sum = 1.0F;
+            const auto output_base = static_cast<std::uint64_t>(row) * top_k;
+            for (std::uint32_t slot = 0; slot < top_k; ++slot) {
+                selected_indices[output_base + slot] = best_indices[slot];
+                selected_weights[output_base + slot] = best_values[slot] / selected_sum;
+            }
+        } else {
+            const auto base = static_cast<std::uint64_t>(row) * top_k;
+            publish_softmax_selection(normalize_selected, expert_count, top_k, best_indices, best_values,
+                                      selected_indices + base, selected_weights + base);
         }
     }
 }

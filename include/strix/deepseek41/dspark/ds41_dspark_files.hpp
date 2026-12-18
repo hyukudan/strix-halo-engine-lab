@@ -22,6 +22,7 @@ struct LoadedWeights {
     Weights weights;
 };
 // target: the deepseek41 model file (token_embd, output); draft: the deepseek41-dspark file.
-[[nodiscard]] std::unique_ptr<LoadedWeights> load_weights(const std::string& target, const std::string& draft);
+// Borrowing validates the embedding shape and leaves bits empty. Supply the device table to DeviceDrafter.
+[[nodiscard]] std::unique_ptr<LoadedWeights> load_weights(const std::string& target, const std::string& draft, bool borrow_target_embed = false);
 
 } // namespace strix::ds41::dspark

@@ -1,10 +1,12 @@
 # strix-router: un motor por nodo, una sola dirección para los clientes
 
 Cuando un modelo cabe en la memoria de un solo nodo, ejecuta un motor completo en cada nodo y pon `strix-router`
-delante. Cada nodo conserva su ancho de banda de memoria y su capacidad de prefill; el enlace entre nodos solo
-transporta HTTP. Los modelos que necesitan las dos memorias (colocaciones solo en pareja) no pueden usarlo.
+delante. Cada réplica independiente conserva su ancho de banda de memoria y su capacidad de prefill.
+El enlace solo transporta HTTP. Para modelos que necesitan las dos memorias, registra únicamente el líder.
 
-El router es un binario aparte. Los motores no cambian y responden exactamente igual que al llamarlos directamente.
+El router es un binario aparte. El [enrutamiento adaptativo](engine/serving/adaptive-cluster.md) es opcional.
+Usa una calibración para dos réplicas completas o para un único líder con el modelo repartido. La ejecución
+conjunta requiere que ambos procesos implementen el protocolo de cambio de modo.
 
 ## Arranque
 

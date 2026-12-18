@@ -224,7 +224,7 @@ template <class Source> struct DownLayout {
 
 template <class Source, class Binding, bool RouteBF16 = false>
 __global__ __launch_bounds__(kDownThreads) void down_kernel(const std::uint8_t* weights, typename Binding::Rows v) {
-    constexpr unsigned hidden=Binding::hidden, ffn=Binding::ffn, projection_nonfinite=Binding::projection_nonfinite;
+    constexpr unsigned hidden=Binding::hidden, ffn=Binding::ffn;
     using Csr=typename Binding::Csr;
     using L = DownLayout<Source>;
     const Csr& csr = v.csr;
@@ -525,7 +525,7 @@ template <class Source, unsigned MT, unsigned NW> struct FastDownLayout {
 
 template <class Source, class Binding, bool RouteBF16, unsigned MT, unsigned NW>
 __global__ __launch_bounds__(FastDownLayout<Source, MT, NW>::THREADS) void down_fast_kernel(const std::uint8_t* weights, typename Binding::Rows v) {
-    constexpr unsigned hidden=Binding::hidden, ffn=Binding::ffn, projection_nonfinite=Binding::projection_nonfinite;
+    constexpr unsigned hidden=Binding::hidden, ffn=Binding::ffn;
     using Csr=typename Binding::Csr;
     using L = FastDownLayout<Source, MT, NW>;
     constexpr unsigned OUTS = L::OUTS, THREADS = L::THREADS, WR = L::WR;
@@ -742,7 +742,7 @@ __global__ __launch_bounds__(1024) void project_rows_kernel(const std::uint8_t* 
 // combined, acc_j += contribution; then (acc0 + acc1) + (acc2 + acc3) into rawdots.
 template <class Source, class Binding, bool RouteBF16 = false>
 __global__ __launch_bounds__(256) void down_rows_kernel(const std::uint8_t* weights, typename Binding::Rows v) {
-    constexpr unsigned hidden=Binding::hidden, ffn=Binding::ffn, projection_nonfinite=Binding::projection_nonfinite;
+    constexpr unsigned hidden=Binding::hidden, ffn=Binding::ffn;
     using Csr=typename Binding::Csr;
     using L = DownLayout<Source>;
     const Csr& csr = v.csr;
@@ -858,7 +858,7 @@ __device__ __forceinline__ float4 native_h32(float4 x, unsigned fragment) {
 
 // grid (tiles, ffn / 32), 256 threads. Writes h = native_activation(gate, up) into intermediates[row][slot * 2 * ffn + o].
 template <class Source, class Binding>
-__global__ __launch_bounds__(kNativeThreads, 2) void native_project_kernel(const std::uint8_t* gate, const std::uint8_t* up,
+__global__ __launch_bounds__(kNativeThreads, 1) void native_project_kernel(const std::uint8_t* gate, const std::uint8_t* up,
                                                                            std::uint32_t type, typename Binding::Rows v) {
     namespace nr = native_reuse;
     using MT = NativeProjectTile;
@@ -933,8 +933,8 @@ __global__ __launch_bounds__(kNativeThreads, 2) void native_project_kernel(const
     };
     load_x(0U, 0U); store_x(0U, 0U); decode_w(0U, 0U);  // stage 0 = group tree_position(0) = 0
     __syncthreads();
-    // Item n = 4 i + 2 k + mat: row r0 + i, output o0 + 16 k, matrix mat (0 gate, 1 up). Tree levels 2..4 in local memory.
-    nr::TreeCounter<16, volatile float, volatile float> tree;
+    // Item n = 4 i + 2 k + mat: row r0 + i, output o0 + 16 k, matrix mat (0 gate, 1 up). Let the compiler scalarize all five levels.
+    nr::TreeCounter<16> tree;
     unsigned s = 0;
     float leaf[16];  // zero-seeded lane leaf ((+0 + p_l) + p_{l+32}) + p_{l+64}; after push(31) the butterfly roots
     for (unsigned m = 0; m < 32U; ++m) {
@@ -990,7 +990,7 @@ __global__ __launch_bounds__(kNativeThreads, 2) void native_project_kernel(const
 // grid (tiles, hidden / 64), 256 threads. Writes rawdots[row][slot * hidden + o]. Lane leaves are direct (p_l for l < 20 of
 // the 20 groups of ffn 640, the literal +0 otherwise).
 template <class Source, class Binding>
-__global__ __launch_bounds__(kNativeThreads, 2) void native_down_kernel(const std::uint8_t* down, std::uint32_t type, typename Binding::Rows v) {
+__global__ __launch_bounds__(kNativeThreads, 1) void native_down_kernel(const std::uint8_t* down, std::uint32_t type, typename Binding::Rows v) {
     namespace nr = native_reuse;
     using MT = NativeDownTile;
     constexpr unsigned hidden=Binding::hidden, ffn=Binding::ffn;
@@ -1054,7 +1054,7 @@ __global__ __launch_bounds__(kNativeThreads, 2) void native_down_kernel(const st
     load_x(0U, 0U); store_x(0U); decode_w(0U, 0U);
     __syncthreads();
     // Item n = 4 i + k: row r0 + i, output o0 + 16 k.
-    nr::TreeCounter<16, volatile float> tree;
+    nr::TreeCounter<16> tree;
     unsigned s = 0;
     float leaf[16];  // direct lane leaf p_l (nt == 0: the literal +0 lane value); after push(31) the butterfly roots
     for (unsigned m = 0; m < 32U; ++m) {

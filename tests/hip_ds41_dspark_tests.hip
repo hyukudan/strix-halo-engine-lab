@@ -5,6 +5,7 @@
 // STRIX_DS41_DSPARK_DUMP=<dir> writes the inputs and outputs of the real draft steps as raw files.
 
 #include "strix/gguf_reader.hpp"
+#include "strix/exec/route_counters.hpp"
 #include "strix/deepseek41/dspark/hip_ds41_dspark.hpp"
 #include "ds41_dspark_model.hpp"
 #include "strix/dist/communicator_hip.hpp"
@@ -279,6 +280,32 @@ void test_real(const Files& f) {
     DraftTimes times;
     const auto dev1 = device.draft(1000U, true, &times);
     compare_drafts(dev1, host1, "draft at position 130");
+    // Chained windows (STRIX_DS41_DSPARK_CHAIN2): block 2 from d_5 at positions 135 .. 139, with the ring gap and with
+    // the scratch tail of block 1's entries; device = host reference bit for bit, the committed rings never written.
+    {
+        BlockTail tail;
+        const auto host_cap = draft_block(w, state, 1000U, state.rings[0].next, nullptr, &tail, false);
+        device.set_chain_capture(true);
+        const auto dev_cap = device.draft(1000U, false);
+        report("chain capture: block 1 tokens unchanged", dev_cap.tokens == host1.tokens && host_cap.tokens == host1.tokens ? 0U : 1U);
+        for (const auto ctx : {ChainContext::ring, ChainContext::tail}) {
+            const auto next = state.rings[0].next;
+            const auto host2 = draft_block(w, state, host1.tokens[block_size], next + block_size, ctx == ChainContext::tail ? &tail : nullptr,
+                                           nullptr, false);
+            const auto dev2 = device.draft_next_block(host1.tokens[block_size], ctx);
+            const std::vector<std::uint32_t> dt(dev2.tokens.begin(), dev2.tokens.end()), ht(host2.tokens.begin(), host2.tokens.end());
+            const std::vector<float> dc(dev2.confidence.begin(), dev2.confidence.end()), hc_(host2.confidence.begin(), host2.confidence.end());
+            const std::string label = ctx == ChainContext::tail ? "tail" : "ring";
+            report("chained block 2 (" + label + "): tokens and confidence equal the host reference", mismatches(dt, ht) + mismatches(dc, hc_));
+            std::size_t rings_bad = 0;
+            for (std::uint32_t s = 0; s < stages; ++s) rings_bad += mismatches(device.ring(s), state.rings[s].entries);
+            report("chained block 2 (" + label + "): committed rings untouched", rings_bad + (device.next() == next ? 0U : 1U));
+            std::cout << "chained block 2 (" << label << "):";
+            for (const auto t : dev2.tokens) std::cout << ' ' << t;
+            std::cout << "\n";
+        }
+        device.set_chain_capture(false);
+    }
     dump(dir, "draft1_logits.f32", host1.logits.data(), host1.logits.size() * 4U);
     dump(dir, "draft1_tokens.u32", host1.tokens.data(), host1.tokens.size() * 4U);
     dump(dir, "draft1_stage0.f32", host1.stage_out[0].data(), host1.stage_out[0].size() * 4U);
@@ -385,10 +412,20 @@ void test_two_ranks(const Files& f) {
                 strix::dist::Communicator comm({r, 2U, 1U, 88U}, std::move(transports[r]), 64U);
                 std::uint64_t request = 0;
                 DeviceDrafter d(w);
+                d.set_sequences(2U);
+                d.select(1U);
+                d.set_vocabulary(Vocab{});
+                if (r == 1U) {
+                    const std::uint32_t rare[] = {90001U, 90003U};
+                    (void)d.add_vocabulary(rare);
+                }
+                d.select(0U);
                 d.set_rank(r, 2U, [&](void* stream, const void* local, void* remote, std::size_t bytes) {
                     comm.exchange(static_cast<hipStream_t>(stream), local, remote, bytes,
                                   strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::argmax), 0U, request++});
                 });
+                d.select(1U);
+                if (d.shortlist_stats().on) throw std::logic_error("split-head retained owner-local shortlist");
                 d.append_hidden(std::span<const float>(seed).first(static_cast<std::size_t>(128) * main_width), 128);
                 d.append_hidden(std::span<const float>(seed).subspan(static_cast<std::size_t>(128) * main_width), 2);
                 DraftTimes t;
@@ -593,6 +630,128 @@ void test_batch_one_pass(const Files& f) {
     setenv("STRIX_DS41_DSPARK_MARKOV", "full", 1);
 }
 
+// STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE: the candidate chain admitted on the device against the host form (the counts
+// downloaded mid-draft), the same build and weights. Single drafts (full vocabulary at depths 5 and 3, an extras-only
+// vocabulary) and batched drafts (one draft per context and one pass over mixed domains) must give the same tokens and
+// confidence bits; the device form must have run with no refusal (finite logits).
+void test_markov_gate(const Files& f) {
+    const auto model = load_model(f);
+    const std::uint32_t lanes = 9U;
+    const auto hidden_rows = normal_values(static_cast<std::size_t>(136) * main_width, 1.0F, 93);
+    Vocab restricted;
+    restricted.core = 0;
+    for (std::uint32_t id = 0; id < 40000U; id += 2U) restricted.extra.push_back(id);
+    std::vector<DeviceDrafter::DraftRequest> requests;
+    for (std::uint32_t i = 0; i < lanes; ++i) requests.push_back({i, 2000U + 29U * i, 1U + i % block_size});
+    setenv("STRIX_DS41_DSPARK_MARKOV", "cand", 1);
+    struct Out { std::vector<Draft> single, serial, one_pass; DeviceDrafter::MarkovGateStats stats; };
+    const auto run = [&](const char* gate_value) {
+        setenv("STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE", gate_value, 1);
+        Out out;
+        {
+            DeviceDrafter d(model->w);
+            d.append_hidden(std::span<const float>(hidden_rows).first(static_cast<std::size_t>(130) * main_width), 130);
+            out.single.push_back(d.draft(1000U, false));
+            out.single.push_back(d.draft(out.single[0].tokens[2], false, nullptr, 3U));
+            d.set_vocabulary(restricted);
+            out.single.push_back(d.draft(1001U, false));
+            out.stats = d.markov_gate_stats();
+        }
+        for (const char* one_pass : {"0", "1"}) {
+            setenv("STRIX_DS41_DSPARK_BATCH_1PASS", one_pass, 1);
+            DeviceDrafter d(model->w);
+            build_batch_contexts(d, lanes, hidden_rows, true);
+            auto drafts = d.draft_batch(requests);
+            const auto st = d.markov_gate_stats();
+            out.stats.device_chains += st.device_chains;
+            out.stats.refused += st.refused;
+            (one_pass[0] == '1' ? out.one_pass : out.serial) = std::move(drafts);
+        }
+        unsetenv("STRIX_DS41_DSPARK_BATCH_1PASS");
+        return out;
+    };
+    const auto host = run("0"), dev = run("1");
+    unsetenv("STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE");
+    const auto bits = [](const std::vector<Draft>& a, const std::vector<Draft>& b, const std::vector<std::uint32_t>& depth) {
+        std::size_t bad = a.size() != b.size() ? 1U : 0U;
+        for (std::size_t i = 0; i < std::min(a.size(), b.size()); ++i) {
+            bad += a[i].tokens[0] != b[i].tokens[0] ? 1U : 0U;
+            for (std::uint32_t j = 0; j < depth[i]; ++j) {
+                bad += a[i].tokens[j + 1U] != b[i].tokens[j + 1U] ? 1U : 0U;
+                bad += std::memcmp(&a[i].confidence[j], &b[i].confidence[j], sizeof(float)) != 0 ? 1U : 0U;
+            }
+        }
+        return bad;
+    };
+    std::vector<std::uint32_t> lane_depth;
+    for (const auto& r : requests) lane_depth.push_back(r.depth);
+    report("markov device gate: single drafts (full, depth 3, restricted) = host form", bits(dev.single, host.single, {block_size, 3U, block_size}));
+    report("markov device gate: batched one draft per context = host form", bits(dev.serial, host.serial, lane_depth));
+    report("markov device gate: batched one pass = host form", bits(dev.one_pass, host.one_pass, lane_depth));
+    report("markov device gate: form device, chains admitted on the device (" + std::to_string(dev.stats.device_chains) + "), none refused",
+           std::string(dev.stats.form) == "device" && dev.stats.device_chains > 0U && dev.stats.refused == 0U &&
+                   std::string(host.stats.form) == "host" && host.stats.device_chains == 0U
+               ? 0U
+               : 1U);
+    setenv("STRIX_DS41_DSPARK_MARKOV", "full", 1);
+}
+
+// Two serial allocations keep the peak at one drafter. Vary position, token,
+// lane order and domain under the same captured launch geometry.
+void test_draft_graphs(const Files& f) {
+    namespace ex = strix::exec;
+    const auto model = load_model(f);
+    const auto input = normal_values(136U * main_width, 1.0F, 91);
+    setenv("STRIX_DS41_DSPARK_GRAPHS", "1", 1);
+    setenv("STRIX_DS41_DSPARK_MARKOV", "cand", 1);
+    setenv("STRIX_DS41_DSPARK_BATCH_1PASS", "1", 1);
+    const auto run = [&](bool allow) {
+        ex::RouteCounters counts;
+        const ex::RouteCounterScope owner(&counts);
+        DeviceDrafter d(model->w, allow);
+        build_batch_contexts(d, 3U, input, true);
+        std::vector<Draft> out;
+        for (auto token : {1000U, 1001U}) {
+            out.push_back(d.draft(token, true));
+            d.append_hidden(std::span(input).first(main_width), 1U);
+        }
+        std::array<DeviceDrafter::DraftRequest, 3> requests{{{0U, 1000U, 5U}, {1U, 2000U, 3U}, {2U, 3000U, 4U}}};
+        for (unsigned pass = 0; pass < 2; ++pass) {
+            for (auto& result : d.draft_batch(requests)) out.push_back(std::move(result));
+            // Exercise GROUP_PREP (begin_group + add_vocabulary + settle_group) alongside BATCH_1PASS + GRAPHS.
+            d.begin_group(nullptr);
+            for (const auto& req : requests) {
+                d.select(req.sequence);
+                const std::uint32_t rare = 50000U + pass * 17U + req.sequence;
+                (void)d.add_vocabulary(std::span<const std::uint32_t>(&rare, 1U));
+            }
+            d.settle_group();
+            std::swap(requests.front(), requests.back());
+            ++requests[1].token;
+        }
+        for (auto route : {ex::GraphRoute::draft, ex::GraphRoute::draft_lanes}) {
+            const auto& g = counts.graphs[static_cast<std::size_t>(route)];
+            expect(allow ? g.captures && g.replays && g.launches == g.captures + g.replays
+                         : !g.captures && !g.launches && !g.replays, "draft graph counters");
+        }
+        return out;
+    };
+    const auto eager = run(false), replay = run(true);
+    const auto equal = [](const auto& a, const auto& b) {
+        return a.size() == b.size() && (a.empty() || !std::memcmp(a.data(), b.data(), a.size() * sizeof(float)));
+    };
+    for (std::size_t i = 0; i < eager.size(); ++i) {
+        const auto& a = eager[i];
+        const auto& b = replay.at(i);
+        expect(a.tokens == b.tokens && a.candidates == b.candidates && equal(a.confidence, b.confidence), "draft graph reply");
+        expect(equal(a.logits, b.logits) && equal(a.markov, b.markov) && equal(a.head_in, b.head_in), "draft graph head");
+        for (unsigned j = 0; j < stages; ++j) expect(equal(a.stage_out[j], b.stage_out[j]), "draft graph stage");
+    }
+    unsetenv("STRIX_DS41_DSPARK_GRAPHS");
+    unsetenv("STRIX_DS41_DSPARK_BATCH_1PASS");
+    setenv("STRIX_DS41_DSPARK_MARKOV", "full", 1);
+}
+
 // Bench mode STRIX_DS41_DSPARK_BENCH=batch: draft_batch over STRIX_DS41_DSPARK_BENCH_LANES contexts (default 8) at depth
 // STRIX_DS41_DSPARK_BENCH_DEPTH (default 1), with the process's STRIX_DS41_DSPARK_BATCH_* settings (one arm per run; an
 // A/B alternates runs). Prints the call's wall times and an FNV-1a of every lane's tokens and confidence bits, which
@@ -680,12 +839,17 @@ int main() try {
         return 0;
     }
     setenv("STRIX_DS41_DSPARK_MARKOV", "full", 1);  // the host reference drafts with the full chain (test_cand sets cand)
+    setenv("STRIX_DS41_DSPARK_SHORTLIST", "0", 1);  // and over the full head (the shortlist is a draft identity of its own)
     test_synthetic();
     if (!f.q2.empty() && !f.dspark.empty()) {
         test_real(f);
+        setenv("STRIX_DS41_DSPARK_SHORTLIST", "1", 1);
         test_two_ranks(f);
+        setenv("STRIX_DS41_DSPARK_SHORTLIST", "0", 1);
         test_cand(f);
         test_batch_one_pass(f);
+        test_markov_gate(f);
+        test_draft_graphs(f);
     }
     else std::cout << "real drafter checks skipped (set STRIX_DS41_Q2_GGUF and STRIX_DS41_DSPARK_GGUF)\n";
     if (failures) {

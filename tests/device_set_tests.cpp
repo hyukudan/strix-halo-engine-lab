@@ -129,6 +129,38 @@ void test_rank_set() {
     check(threw, "rank_set: negative rate refused");
 }
 
+void test_parallel_pair() {
+    constexpr std::uint64_t gib = 1ULL << 30;
+    auto t = usb4_pair();
+    t.nodes[0].memory_bytes = 120 * gib;
+    t.nodes[0].observation = {120 * gib, 116 * gib};
+    t.nodes[1].memory_bytes = 160 * gib;
+    t.nodes[1].observation = {176 * gib, 156 * gib};
+    t.links = {tlink("second", 0, 1, "usb4", 3, true, 0.1), tlink("first", 0, 1, "usb4", 2, true, 0.1)};
+    t.links[0].rtt_us = 60;
+    t.links[1].rtt_us = 20;
+    auto s = resolve_set(t);
+    const auto* hop = s.link(1, 0);
+    check(s.units[0].memory_bytes == 116 * gib && s.units[1].memory_bytes == 140 * gib,
+          "rank inventory retains free bytes after each independent cap");
+    check(s.links.size() == 2 && hop && hop->name == "first+second" && hop->bytes_per_ms == 5e6 &&
+          hop->rtt_us == 60 && hop->src == RateSource::predicted && !hop->cost_measured[1],
+          "pair lookup predicts a striped hop without claiming a trip measurement");
+    const auto before = digest(s);
+    set_measured(s, 1, 0, GapClass::in_token, {50, 0.001, 0});
+    check(hop && hop->cost_measured[1] && !s.links[0].cost_measured[1] && !s.links[1].cost_measured[1] &&
+          digest(s) != before, "the agreed trip belongs to the whole hop");
+    auto missing = t;
+    missing.links[0].gbytes_ps = 0;
+    const auto unknown = resolve_set(missing);
+    check(unknown.link(0, 1) && unknown.link(0, 1)->src == RateSource::unknown, "unknown rail cannot be priced");
+    t.nodes[1].observation.free_bytes = 16 * gib;
+    check(throws([&] { (void)resolve_set(t); }), "exhausted rank cannot become unconstrained");
+    t.nodes[1].observation.free_bytes = 156 * gib;
+    t.links[0].port = t.links[1].port = "same";
+    check(throws([&] { (void)resolve_set(t); }), "shared port cannot raise bandwidth");
+}
+
 void test_one_node() {
     Topology t;
     t.source = "single";
@@ -143,6 +175,7 @@ int main() {
     test_measured_costs_and_digest();
     test_same_box_and_unknown();
     test_one_node();
+    test_parallel_pair();
     test_rank_set();
     if (failures != 0) {
         std::fprintf(stderr, "device set tests: %d failure(s)\n", failures);

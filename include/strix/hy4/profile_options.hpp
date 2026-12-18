@@ -81,6 +81,7 @@ struct ForwardProfile {
     std::string decode_iu4;  // TURBO decode_iu4 classes: calibrated packs beside the parts
     bool moe_route_bf16 = false;
     bool prompt_q8_f16 = false;
+    bool pf_router_wmma = false;  // FAST router-f16-wmma-v1 prompt router logits (explicit FAST/TURBO only)
     std::string decode_q6;   // FAST decode_q6 classes: lossy 6-bit copies made at load
 };
 
@@ -102,6 +103,8 @@ inline ForwardProfile forward_profile(const ::strix::profile::Resolution& resolv
     out.moe_route_bf16 = (resolved.profile == sp::Name::fast || resolved.profile == sp::Name::turbo) &&
         copy_classes("moe_route_bf16") == "1";
     out.prompt_q8_f16 = copy_classes("prompt_q8_f16") == "1";
+    out.pf_router_wmma = (resolved.profile == sp::Name::fast || resolved.profile == sp::Name::turbo) &&
+        copy_classes("pf_router_wmma") == "1";
     if (const auto* e = resolved.find("prompt_rows");
         e && (sp::applied(e->status) || (out.prompt_q8_f16 && e->status == sp::Status::explicit_cli)))
         out.prompt_rows = static_cast<std::uint32_t>(std::stoul(e->value));

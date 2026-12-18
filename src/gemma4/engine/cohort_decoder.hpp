@@ -129,7 +129,7 @@ private:
     struct Slot;
     struct Retained;
     Slot& slot(std::uint32_t index);
-    void bind_draft(Slot& s);
+    void select_draft(Slot& s);
     void keep_hidden(Slot& s, std::span<const float> row);
     void evict_prefixes();
     [[nodiscard]] std::uint32_t proposal_room(const Slot& slot, std::uint32_t room) const;

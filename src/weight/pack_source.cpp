@@ -1,13 +1,16 @@
+#include "strix/weight/pack_parallel.hpp"
 #include "strix/weight/pack_source.hpp"
 
 #include "core/iu4_onfly.hpp"
 #include "core/sha256.hpp"
+#include "cpu/core/widen.hpp"
 #include "strix/ggml_dequant.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/weight/confined_file.hpp"
 #include "strix/weight/formats/exl3_dense.hpp"
 #include "strix/weight/formats/fp8_block.hpp"
 #include "strix/weight/formats/microscaled.hpp"
+#include "strix/weight_pack.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -30,7 +33,7 @@ Digest256 matrix_digest(PackMatrixSource::Encoding encoding, const Digest256& co
     constexpr std::string_view tag = "strix-pack-source/v1";
     core::Sha256 hash;
     hash.update(tag.data(), tag.size());
-    constexpr char kinds[] = "-mfnxeqg";
+    constexpr char kinds[] = "-mfnxeqgb";
     const char kind = kinds[static_cast<std::size_t>(encoding)];
     hash.update(&kind, 1);
     append(hash, codes);
@@ -174,6 +177,17 @@ Status PackCheckpoint::open(const std::string& path, PackCheckpoint& out) {
                 entries.push_back({tensor.name, owners[i], tensor.payload.range.bytes});
             }
             if (const auto s = validate_safetensors_manifest(entries, json); !s) return s;
+        } else if (gguf) {
+            const auto split = weight_pack::gguf_parts(input.string());
+            if (split.size() > 1U) {
+                std::vector<fs::path> parts;
+                parts.reserve(split.size());
+                for (const auto& p : split) parts.emplace_back(p);
+                return open_parts(parts, out);
+            }
+            std::shared_ptr<const Source> source;
+            if (const auto s = open_source(input.string(), source, input.filename().string()); !s) return s;
+            if (const auto s = add_shard(std::move(source)); !s) return s;
         } else {
             std::shared_ptr<const Source> source;
             if (const auto s = open_source(input.string(), source, input.filename().string()); !s) return s;
@@ -187,27 +201,58 @@ Status PackCheckpoint::open(const std::string& path, PackCheckpoint& out) {
     }
 }
 
+Status PackCheckpoint::open_parts(std::span<const std::filesystem::path> parts, PackCheckpoint& out) {
+    if (parts.empty()) return {Error::malformed, "checkpoint has no parts"};
+    if (parts.size() == 1U) return open(parts.front().string(), out);
+    try {
+        PackCheckpoint result;
+        for (const auto& part : parts) {
+            if (part.extension() != ".gguf")
+                return {Error::unknown_format, part.string() + ": multi-part checkpoints must be GGUF shards"};
+            std::shared_ptr<const Source> source;
+            if (const auto s = open_source(part.string(), source, part.filename().string()); !s) return s;
+            TensorIndex index;
+            if (const auto s = index_gguf(source, index); !s)
+                return {s.code, source->shard_name() + ": " + s.detail};
+            result.tensors_.insert(result.tensors_.end(), std::make_move_iterator(index.tensors.begin()),
+                                   std::make_move_iterator(index.tensors.end()));
+            result.shards_.push_back(std::move(source));
+        }
+        std::ranges::sort(result.tensors_, {}, &RawTensor::name);
+        for (std::size_t i = 1; i < result.tensors_.size(); ++i)
+            if (result.tensors_[i].name == result.tensors_[i - 1U].name)
+                return {Error::malformed, "duplicate tensor across GGUF parts: " + result.tensors_[i].name};
+        out = std::move(result);
+        return ok;
+    } catch (const std::exception& error) {
+        return {Error::malformed, error.what()};
+    }
+}
+
 const RawTensor* PackCheckpoint::find(std::string_view name) const {
     const auto it = std::ranges::lower_bound(tensors_, name, {}, &RawTensor::name);
     return it != tensors_.end() && it->name == name ? &*it : nullptr;
 }
 
-Status PackCheckpoint::digest(Digest256& out) const {
+Status PackCheckpoint::digest(Digest256& out, unsigned threads) const {
     if (shards_.empty()) return {Error::stale_source, "checkpoint is not open"};
     const auto fingerprint = [](const auto& source, auto& value) {
         return digest_slice({source, {0, source->size()}}, value);
     };
-    if (!manifest_) return fingerprint(shards_.front(), out);
-    constexpr std::string_view tag = "strix-pack-sharded-checkpoint/v1";
+    if (!manifest_ && shards_.size() == 1U) return fingerprint(shards_.front(), out);
+    const std::size_t first = manifest_ ? 1U : 0U;
+    std::vector<Digest256> digests(first + shards_.size());
+    std::vector<Status> results(digests.size(), ok);
+    detail::parallel_pack_entries(digests.size(), threads, [&](std::size_t i) {
+        results[i] = fingerprint(i < first ? manifest_ : shards_[i - first], digests[i]);
+    });
+    // Preserve the original domain separator, optional manifest and lexicographic shard order.
+    const std::string_view tag = manifest_ ? "strix-pack-sharded-checkpoint/v1" : "strix-pack-sharded-gguf/v1";
     core::Sha256 hash;
     hash.update(tag.data(), tag.size());
-    Digest256 digest{};
-    if (const auto s = fingerprint(manifest_, digest); !s) return s;
-    append(hash, digest);
-    // The manifest names every shard. Digest order is lexicographic by name.
-    for (const auto& shard : shards_) {
-        if (const auto s = fingerprint(shard, digest); !s) return s;
-        append(hash, digest);
+    for (std::size_t i = 0; i < digests.size(); ++i) {
+        if (!results[i]) return results[i];
+        append(hash, digests[i]);
     }
     out = {hash.finish()};
     return ok;
@@ -243,13 +288,26 @@ Status PackMatrixSource::bind(const PackCheckpoint& checkpoint, const RawTensor&
     }
     if (mxfp4 || fp8) {
         using Block = BlockScaledE4M3<128, 128, float>;
+        using Block32 = BlockScaledE4M3<32, 32, std::uint8_t>;
+        // The scale plane is "<name>_scale_inv", or the sibling "<module>.scale" of a "<module>.weight" (the released
+        // DeepSeek-V4.1-Flash layout: FP4 experts with one E8M0 per 32 columns of a row, FP8 linears with one E8M0
+        // per 32 x 32 block). Both multiply the codes.
+        constexpr std::string_view weight = ".weight";
         const auto* scale = checkpoint.find(tensor.name + "_scale_inv");
-        if (!scale || scale->shape.rank != 2 || scale->wire_dtype != (mxfp4 ? "F8_E8M0" : "F32") ||
-            scale->shape.dims[0] != (mxfp4 ? logical_rows : Block::scale_rows(result.rows)) ||
-            scale->shape.dims[1] != (mxfp4 ? logical_columns / 32U : Block::scale_columns(result.columns)) ||
+        if (!scale && tensor.name.ends_with(weight))
+            scale = checkpoint.find(tensor.name.substr(0, tensor.name.size() - weight.size()) + ".scale");
+        const bool e8m0_blocks = fp8 && scale && scale->wire_dtype == "F8_E8M0";
+        const auto scale_rows = mxfp4 ? logical_rows : e8m0_blocks ? Block32::scale_rows(result.rows) : Block::scale_rows(result.rows);
+        const auto scale_columns = mxfp4 ? logical_columns / 32U
+                                 : e8m0_blocks ? Block32::scale_columns(result.columns) : Block::scale_columns(result.columns);
+        if (!scale || scale->shape.rank != 2 || scale->wire_dtype != (mxfp4 || e8m0_blocks ? "F8_E8M0" : "F32") ||
+            scale->shape.dims[0] != scale_rows || scale->shape.dims[1] != scale_columns ||
+            scale->payload.range.bytes != scale_rows * scale_columns * (mxfp4 || e8m0_blocks ? 1U : 4U) ||
             (mxfp4 && logical_columns % 32U != 0U))
-            return {Error::malformed, tensor.name + ": incompatible or missing _scale_inv tensor"};
-        result.encoding = mxfp4 ? Encoding::mxfp4 : Encoding::fp8_block;
+            return {Error::malformed, tensor.name + ": incompatible or missing scale tensor (_scale_inv or .scale)"};
+        if (tensor.payload.range.bytes != (mxfp4 ? logical_rows * (logical_columns / 2U) : logical_rows * logical_columns))
+            return {Error::malformed, tensor.name + ": code payload disagrees with its shape"};
+        result.encoding = mxfp4 ? Encoding::mxfp4 : e8m0_blocks ? Encoding::fp8_block32 : Encoding::fp8_block;
         result.scales = scale->payload;
     } else if (tensor.wire_dtype != "BF16" && !(tensor.wire_dtype.empty() && tensor.wire_type == kGgmlBf16)) {
         // GGUF BF16 (index_gguf leaves wire_dtype empty) is the same little-endian payload as a safetensors BF16 matrix.
@@ -417,12 +475,15 @@ Status PackMatrixSource::decode(std::vector<float>& out, Digest256* digest_out) 
         return ok;
     }
     using Block = BlockScaledE4M3<128, 128, float>;
+    using Block32 = BlockScaledE4M3<32, 32, std::uint8_t>;
     if ((encoding == Encoding::bf16 && (codes.range.bytes != 2U * count || scales.range.bytes)) ||
         (encoding == Encoding::q8_0 && (columns % 32U || codes.range.bytes != count / 32U * 34U || scales.range.bytes)) ||
         (encoding == Encoding::mxfp4 && (columns % 32U || codes.range.bytes != count / 2U ||
                                          scales.range.bytes != count / 32U)) ||
         (encoding == Encoding::fp8_block && (codes.range.bytes != count ||
                  scales.range.bytes != 4U * Block::scale_rows(rows) * Block::scale_columns(columns))) ||
+        (encoding == Encoding::fp8_block32 && (codes.range.bytes != count ||
+                 scales.range.bytes != Block32::scale_rows(rows) * Block32::scale_columns(columns))) ||
         (encoding == Encoding::nvfp4 && (columns % microscaled::kNvfp4BlockColumns || codes.range.bytes != stored / 2U ||
                                          scales.range.bytes != stored / microscaled::kNvfp4BlockColumns)) ||
         (encoding == Encoding::mxfp8 && (columns % microscaled::kMxfp8BlockColumns || codes.range.bytes != stored ||
@@ -435,9 +496,7 @@ Status PackMatrixSource::decode(std::vector<float>& out, Digest256* digest_out) 
         if (const auto s = read_slice(scales, std::as_writable_bytes(std::span(scale))); !s) return s;
     std::vector<float> matrix(count);
     if (encoding == Encoding::bf16) {
-        for (std::size_t i = 0; i < matrix.size(); ++i)
-            matrix[i] = scalar_float::u2f((std::uint32_t{raw[2U * i]} << 16U) |
-                                         (std::uint32_t{raw[2U * i + 1U]} << 24U));
+        ::strix::cpu::widen_bf16(raw.data(), matrix.data(), matrix.size());
     } else if (encoding == Encoding::q8_0) {
         for (std::size_t b = 0; b < count / 32U; ++b) {
             const auto* block = raw.data() + b * 34U;
@@ -481,6 +540,15 @@ Status PackMatrixSource::decode(std::vector<float>& out, Digest256* digest_out) 
                                      nv ? std::span<const Byte>(divisor) : std::span<const Byte>{}));
         out = std::move(matrix);
         return ok;
+    } else if (encoding == Encoding::fp8_block32) {
+        // A NaN scale (E8M0 255) or code (S.1111.111) is not a weight: refuse it instead of coding it.
+        for (const auto code : scale)
+            if (code == 0xffU) return {Error::malformed, "FP8 block scale must be finite E8M0"};
+        for (const auto code : raw)
+            if (scalar_float::e4m3_is_nan(code)) return {Error::malformed, "FP8 block code must be finite E4M3"};
+        const Block32 fp8(raw, scale, rows, columns);
+        for (std::size_t row = 0; row < rows; ++row)
+            fp8.decode_row(row, std::span(matrix).subspan(row * columns, columns));
     } else {
         std::vector<float> scales_f32(scale.size() / 4U);
         for (std::size_t i = 0; i < scales_f32.size(); ++i)

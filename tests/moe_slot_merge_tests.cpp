@@ -2,6 +2,7 @@
 // (row tile, slot) blocks, the ticket protocol yields bit-for-bit the incumbent one-CTA serial tail (merged
 // accumulation, committed output, status and first-error record), and the ticket words fit the status pad.
 #include "strix/moe_slot_merge.hpp"
+#include "strix/moe/ordered_commit.hpp"
 #include "strix/numeric/bf16_bits.hpp"
 
 #include <algorithm>
@@ -10,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <random>
 #include <vector>
@@ -158,6 +160,99 @@ void run_case(std::mt19937& rng, std::uint32_t hidden, std::uint32_t top_k, int 
     }
 }
 
+// Ordered prefill commit followed by a BF16 shared add and four stream
+// injections. The oracle materializes each intermediate, including the old
+// routed image a global failure leaves untouched.
+std::uint16_t hc_reference(float x) {
+    const auto bits = std::bit_cast<std::uint32_t>(x);
+    if ((bits & 0x7fffffffU) > 0x7f800000U) return 0x7fc0U;
+    return static_cast<std::uint16_t>((bits + 0x7fffU + ((bits >> 16U) & 1U)) >> 16U);
+}
+
+float widen(std::uint16_t bits) { return std::bit_cast<float>(std::uint32_t{bits} << 16U); }
+
+template<unsigned Hidden, unsigned K>
+void ordered_prefill(std::mt19937& rng) {
+    constexpr unsigned rows = 3U, streams = 4U, n = rows * Hidden;
+    std::vector<float> weights(rows * K), dots(n * K), sums(n), expected(n), injection(rows * streams);
+    std::vector<std::uint16_t> compact(n * K), shared(n), routed(n), combined(n), hyper(n * streams);
+    std::vector<std::uint16_t> output(n * streams, 0xdeadU), reference(n * streams);
+    std::uniform_real_distribution<float> input(-9.0F, 9.0F);
+    for (auto& f : weights) f = input(rng);
+    for (auto& f : dots) f = input(rng);
+    for (auto& f : injection) f = input(rng);
+    for (auto& f : shared) f = hc_reference(input(rng));
+    for (auto& f : hyper) f = hc_reference(input(rng));
+    for (auto& f : routed) f = hc_reference(input(rng));
+
+    // Cancellation, two distinct contributions from the same expert, then
+    // rounding ties. A tree or a reversed fold changes the first result.
+    std::fill_n(weights.begin(), K, 1.0F);
+    for (unsigned k = 0; k < K; ++k) std::fill_n(dots.begin() + k * Hidden, 5U, 0.0F);
+    dots[0] = 0x1p60F; dots[Hidden] = -dots[0]; dots[2U * Hidden] = 1.0F;
+    dots[1] = dots[Hidden + 1U] = 0.375F;
+    dots[2] = std::bit_cast<float>(0x3f808000U);
+    dots[3] = std::bit_cast<float>(0x3f818000U);
+    dots[4] = -0.0F;
+    shared[2] = 0xbf80U; shared[3] = 0x3b80U; shared[4] = 0x8000U;
+    shared[5] = 0xff80U; hyper[5] = 0x7fc5U;
+    for (unsigned i = 0; i < n * K; ++i) compact[i] = hc_reference(dots[i]);
+    for (bool bf16 : {true, false}) {
+        for (unsigned r = 0; r < rows; ++r) {
+            const unsigned start = r * Hidden * K;
+            for (unsigned c = 0; c < Hidden; ++c) {
+                float sum = 0.0F;
+                for (unsigned k = 0; k < K; ++k) {
+                    const unsigned i = start + k * Hidden + c;
+                    sum = std::fma(weights[r * K + k], bf16 ? widen(compact[i]) : dots[i], sum);
+                }
+                expected[r * Hidden + c] = sum;
+                const auto* w = weights.data() + r * K;
+                sums[r * Hidden + c] = bf16 ? sm::ordered_sum<K, Hidden>(w, compact.data() + start, c)
+                                             : sm::ordered_sum<K, Hidden>(w, dots.data() + start, c);
+            }
+        }
+        expect(sums[0] == 1.0F && sums[1] == 0.75F, "slot order or duplicate contribution");
+        expect(std::memcmp(expected.data(), sums.data(), n * sizeof(float)) == 0, "FP32 slot accumulation bits");
+    }
+
+    auto saved = routed;
+    const sm::CommitInjection post{shared.data(), hyper.data(), injection.data(), output.data()};
+    for (bool fail : {false, true}) {
+        if (fail) {
+            // A late failure must withhold every other feature of every row.
+            std::fill(sums.begin(), sums.end(), 0.125F);
+            sums.back() = std::bit_cast<float>(0x7f7f8000U);
+        }
+        const bool failed = std::any_of(sums.begin(), sums.end(), [](float x) {
+            return sm::fails_commit(std::bit_cast<std::uint32_t>(x), true);
+        });
+        expect(failed == fail, "global BF16 overflow check");
+        if (!fail) for (unsigned i = 0; i < n; ++i) saved[i] = hc_reference(expected[i]);
+        for (unsigned i = 0; i < n; ++i) combined[i] = hc_reference(widen(shared[i]) + widen(saved[i]));
+        for (unsigned i = 0; i < n * streams; ++i) {
+            const auto v = combined[i / (streams * Hidden) * Hidden + i % Hidden];
+            reference[i] = hc_reference(std::fma(widen(v), injection[i / Hidden], widen(hyper[i])));
+        }
+        std::fill(output.begin(), output.end(), std::uint16_t{0xdeadU});
+        for (unsigned i = 0; i < n; ++i) {
+            const auto word = sm::commit_word(failed, sums.data() + i, routed[i]);
+            post.inject<Hidden, streams>(i / Hidden, i % Hidden, word);
+        }
+        expect(saved == routed, "commit or rollback changed routed bytes");
+        expect(reference == output, "fused HC changed stream bytes");
+    }
+}
+
+void injection_admission() {
+    using Post = sm::CommitInjection;
+    expect(Post::admits(16, 16, false, false, false, false), "complete clean block");
+    expect(!Post::admits(0, 0, false, false, false, false) && !Post::admits(9, 16, false, false, false, false) &&
+           !Post::admits(16, 16, true, false, false, false) && !Post::admits(16, 16, false, true, false, false) &&
+           !Post::admits(16, 16, false, false, true, false) && !Post::admits(16, 16, false, false, false, true),
+           "empty, short, window, tiered, compact and observed blocks must decline");
+}
+
 } // namespace
 
 int main() {
@@ -221,6 +316,9 @@ int main() {
                 "entry status -> no merge", "bf16 overflow fails commit", "invalid route", "invalid route, clean status"};
             run_case(rng, shape[0], shape[1], mode, names[mode]);
         }
+    ordered_prefill<2048U, 8U>(rng);
+    ordered_prefill<2560U, 10U>(rng);
+    injection_admission();
     if (failures != 0) {
         std::fprintf(stderr, "moe_slot_merge_tests: %d failures\n", failures);
         return EXIT_FAILURE;

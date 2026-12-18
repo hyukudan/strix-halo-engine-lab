@@ -75,6 +75,16 @@ struct Nvfp4Job {
     const float* residual;
 };
 cudaError_t nvfp4_dense_rows_multi(const Nvfp4Job* jobs, std::uint32_t n, const float* x, std::uint32_t rows, cudaStream_t stream);
+// nvfp4_dense_rows(w, x, y, rows, residual) followed by rmsnorm(y -> yn, gain, eps) (one group of w.out per row), with the
+// norm carried by the split-K finish: the last block of each row normalises it with the rmsnorm schedule (same thread
+// mapping, square-sum order and block tree), so y and yn are bitwise those of the two calls with one launch fewer.
+// cudaErrorNotSupported, nothing launched: not admitted (lever STRIX_CUDA_NVFP4_NORM_TAIL=0, no split, out % 256 != 0,
+// out > 8192, yn aliasing y, or a capture before nvfp4_reserve_workspace on this stream); run the two calls instead.
+cudaError_t nvfp4_dense_rows_norm(const DenseWeight& w, const float* x, float* y, std::uint32_t rows, const float* residual,
+                                  const float* gain, float* yn, float eps, cudaStream_t stream);
+// Lever state of the norm tail; test hook: -1 = follow the lever (default on), 0 = off, 1 = on.
+bool nvfp4_norm_tail_enabled();
+void nvfp4_set_norm_tail(int mode);
 // y = silu(gate x) * (up x), same format/shape.
 cudaError_t nvfp4_gate_up_silu_rows(const DenseWeight& gate, const DenseWeight& up, const float* x, float* y,
                                     std::uint32_t rows, cudaStream_t stream);
@@ -83,9 +93,8 @@ cudaError_t nvfp4_reserve_workspace(std::size_t bytes, cudaStream_t stream = nul
 void nvfp4_release_workspace(cudaStream_t stream);
 // Tuning/test hook: target number of blocks used to pick the split-K factor (default 1000; 0 = default).
 void nvfp4_set_split_target(std::uint32_t warps);
-// Split-K policy of the process (strix/split_k_policy.hpp): false = EXACT (target 1000 for every shape, today's bits),
-// true = FAST nvfp4-splitk-fast-v1 (per-shape targets keyed by the current device's SM count + compute capability; shapes
-// or devices without a row keep 1000). Process-wide like the target; set before workspaces, graphs and prefill tables.
+// Standalone tuning hooks are thread-local. Engine weights carry their own immutable split count,
+// independent of these hooks even when several engines share a host thread.
 cudaError_t nvfp4_set_split_profile(bool fast);
 // Identity of the effective policy on the device last set (nvfp4-splitk-exact-v1 | nvfp4-splitk-fast-v1).
 const char* nvfp4_split_identity();

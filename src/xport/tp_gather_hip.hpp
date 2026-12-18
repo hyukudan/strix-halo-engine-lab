@@ -55,6 +55,50 @@ using Exchange = Channel<Traits>;
 using Runtime = HipChannelRuntime<Traits>;
 using ChannelComm = ChannelCommunicator<Exchange, dist::Communicator, Runtime>;
 
+inline constexpr unsigned kGatherProbeChain = 16U;
+// This rank's fit of the gather form on the engine stream at the start-up sizes that fit the capacity: latency + bytes /
+// rate, not yet agreed with the peer (dist::agree). Both ranks call it at the same point (every probe is a gather).
+// One sample = kGatherProbeChain gathers enqueued back to back and ONE stream wait, divided by kGatherProbeChain: the decode step never waits on the stream after a gather (the next
+// work is stream-ordered behind it), so a stream wait per probed gather would price a host wake + an empty-queue
+// relaunch that the step does not run (Hy4 TP2 staged: 237 us probed vs ~80-128 us effective per in-step trip).
+// step_bytes: the step's gather size. On a device-direct route whose size table splits host / rings, the probe stays
+// in the regime of step_bytes (dist::regime_sizes), so one line never spans the two paths; other routes probe the
+// default sizes that fit.
+template <class Link>
+[[nodiscard]] dist::LinkCost probe_gather_link(Link& link, hipStream_t stream, std::size_t capacity,
+                                               std::uint64_t step_bytes = 0U) {
+    std::vector<std::uint64_t> sizes;
+    const std::uint64_t split = link.host_max_bytes();
+    if (split != 0U)
+        sizes = step_bytes <= split ? dist::regime_sizes(0U, split, capacity)
+                                    : dist::regime_sizes(split, ~std::uint64_t{0}, capacity);
+    else
+        for (const auto b : dist::default_link_sizes) if (b <= capacity) sizes.push_back(b);
+    if (sizes.empty()) throw std::invalid_argument("tp gather: capacity below the smallest link probe size");
+    const std::size_t slot = std::size_t(sizes.back());
+    void* buf = nullptr;
+    ::strix::hip_check_message(hipMalloc(&buf, 2U * slot), "tp gather: probe buffer");
+    dist::LinkCost mine;
+    try {
+        ::strix::hip_check_message(hipMemsetAsync(buf, 0, 2U * slot, stream), "tp gather: probe buffer");
+        auto samples = dist::measure([&](std::uint64_t bytes) {
+            for (unsigned k = 0; k < kGatherProbeChain; ++k) link.gather(stream, buf, slot, std::size_t(bytes));
+            HipOps::sync(stream);
+        }, sizes, 2U, 35U);
+        for (auto& x : samples) {
+            x.p50_us /= double(kGatherProbeChain);
+            x.p90_us /= double(kGatherProbeChain);
+        }
+        mine = dist::fit(samples);
+    } catch (...) {
+        (void)hipStreamSynchronize(stream);
+        (void)hipFree(buf);
+        throw;
+    }
+    ::strix::hip_check_message(hipFree(buf), "tp gather: probe buffer");
+    return mine;
+}
+
 class HipPairGather {
 public:
     using Link = pair::GatherLink<HipOps, dist::Communicator, ChannelComm>;
@@ -89,45 +133,11 @@ public:
 
     [[nodiscard]] Link& link() noexcept { return link_; }
 
-    // Times the gather form on the engine stream at the start-up sizes that fit the capacity, fits latency + bytes / rate,
-    // and agrees field-wise with the peer. Restarts the counters. One sample = kProbeChain gathers enqueued back to back
-    // and ONE stream wait, divided by kProbeChain: the decode step never waits on the stream after a gather (the next
-    // work is stream-ordered behind it), so a stream wait per probed gather would price a host wake + an empty-queue
-    // relaunch that the step does not run (Hy4 TP2 staged: 237 us probed vs ~80-128 us effective per in-step trip).
-    // step_bytes: the step's gather size. On a device-direct route whose size table splits host / rings, the probe stays
-    // in the regime of step_bytes (dist::regime_sizes), so one line never spans the two paths; other routes probe the
-    // default sizes that fit.
-    static constexpr unsigned kProbeChain = 16U;
+    // Times the gather form on the engine stream at the start-up sizes that fit the capacity (probe_gather_link) and
+    // agrees field-wise with the peer. Restarts the counters.
+    static constexpr unsigned kProbeChain = kGatherProbeChain;
     [[nodiscard]] dist::LinkCost measure_link(std::uint64_t step_bytes = 0U) {
-        hipStream_t stream = stream_;
-        std::vector<std::uint64_t> sizes;
-        const std::uint64_t split = link_.host_max_bytes();
-        if (split != 0U)
-            sizes = step_bytes <= split ? dist::regime_sizes(0U, split, capacity_) : dist::regime_sizes(split, ~std::uint64_t{0}, capacity_);
-        else
-            for (const auto b : dist::default_link_sizes) if (b <= capacity_) sizes.push_back(b);
-        if (sizes.empty()) throw std::invalid_argument("tp gather: capacity below the smallest link probe size");
-        const std::size_t slot = std::size_t(sizes.back());
-        void* buf = nullptr;
-        ::strix::hip_check_message(hipMalloc(&buf, 2U * slot), "tp gather: probe buffer");
-        dist::LinkCost mine;
-        try {
-            ::strix::hip_check_message(hipMemsetAsync(buf, 0, 2U * slot, stream), "tp gather: probe buffer");
-            auto samples = dist::measure([&](std::uint64_t bytes) {
-                for (unsigned k = 0; k < kProbeChain; ++k) link_.gather(stream, buf, slot, std::size_t(bytes));
-                HipOps::sync(stream);
-            }, sizes, 2U, 35U);
-            for (auto& x : samples) {
-                x.p50_us /= double(kProbeChain);
-                x.p90_us /= double(kProbeChain);
-            }
-            mine = dist::fit(samples);
-        } catch (...) {
-            (void)hipStreamSynchronize(stream);
-            (void)hipFree(buf);
-            throw;
-        }
-        ::strix::hip_check_message(hipFree(buf), "tp gather: probe buffer");
+        const auto mine = probe_gather_link(link_, stream_, capacity_, step_bytes);
         link_.reset_counters();
         if (fast_) fast_->drain();  // the channel's progress work is complete before the transport carries the agreement
         return dist::agree(comm_->transport(), mine);

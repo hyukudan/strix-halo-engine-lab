@@ -1,0 +1,42 @@
+#pragma once
+
+#include "strix/serve/engine.hpp"
+#include "strix/serve/tokenizer.hpp"
+
+namespace strix::serve {
+
+enum class SkeletonMode { off, automatic, on };
+
+// Single consumer of multiple independently produced ticket streams.
+class OrderedBranchStreamer {
+public:
+    using Sink = std::function<bool(std::span<const std::uint32_t>)>;
+    OrderedBranchStreamer(std::size_t branches, Sink sink);
+    bool push(std::size_t branch, std::span<const std::uint32_t> ids, bool finished);
+private:
+    struct Branch {
+        std::vector<std::uint32_t> pending;
+        bool done = false;
+    };
+    std::vector<Branch> branches_;
+    Sink sink_;
+    std::size_t current_ = 0;
+    bool cancelled_ = false;
+};
+
+struct SkeletonOrchestrator {
+    GenerationQueue& queue;
+    const ApiTokenizer& tokenizer;
+    std::uint64_t context;
+    std::uint32_t slots;
+    std::string reasoning_end; // empty for non-thinking prompts
+    // Written by the worker before parent.finish(). The caller reads only after draining.
+    std::shared_ptr<SamplingHistory>* published_history = nullptr;
+    std::uint32_t planner_max_tokens = 512;
+    static bool should_parallelize(SkeletonMode mode, std::string_view prompt, std::uint32_t budget);
+    static std::vector<std::string> parse_outline(std::string_view text);
+    // Runs outside the engine owner thread. The caller owns and drains the parent ticket.
+    void run(const GenerationJob& request, GenerationTicket& parent, std::string request_id) const;
+};
+
+} // namespace strix::serve

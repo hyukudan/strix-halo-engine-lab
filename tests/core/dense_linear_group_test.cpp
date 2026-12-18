@@ -57,9 +57,49 @@ void check_group(const std::vector<unsigned>& outputs, unsigned block_outputs) {
         for (unsigned b = 0; b < seen[p].size(); ++b) expect(seen[p][b] == 1U, "own block run exactly once", p, b);
 }
 
+void check_group_sweeps() {
+    namespace dl = strix::core::dense_linear;
+    constexpr std::uintptr_t x = 0x10000U, y = 0x40000000U;
+    for (unsigned count : {4U, 8U}) {
+        for (unsigned rows : {17U, 18U, 19U, 20U, 21U, 24U, 25U, 31U, 32U, 33U, 127U, 128U, 129U, 2048U, 2053U}) {
+            const dl::TightGroupSweep plan{count, rows, 4096U, 1024U};
+            expect(plan.eligible(true, x, y), "independent wide views", rows, count);
+            expect(!plan.eligible(false, x, y), "narrow views retain their chunk grid", rows, count);
+            expect(!plan.eligible(true, x, x + 4U) && !plan.eligible(true, x + 4U, x),
+                   "overlapping buffers", rows, count);
+            std::vector<unsigned> seen(count * rows);
+            unsigned launches = 0;
+            for (unsigned first = 0; first < rows;) {
+                const auto n = plan.chunk(first);
+                if (n == 0U || n > 16U || n > rows - first) {
+                    expect(false, "bad row range", first, n);
+                    return;
+                }
+                const auto block = 4U * dl::tight_output_tile(n, true);
+                check_group<dl::kWideTightGroupMax>(std::vector<unsigned>(count, plan.outputs), block);
+                for (unsigned g = 0; g < count; ++g)
+                    for (unsigned i = 0; i < n; ++i) {
+                        const auto offset = plan.offset(g, first) + i;
+                        expect(offset == std::size_t{g} * rows + first + i, "single-view row index", g, first);
+                        ++seen.at(offset);
+                    }
+                ++launches;
+                first += n;
+            }
+            for (const auto visits : seen) expect(visits == 1U, "single row write", rows, count);
+            expect(launches == (rows + 15U) / 16U, "one launch per sweep", rows, launches);
+        }
+    }
+    for (const auto plan : {dl::TightGroupSweep{1U, 32U, 4096U, 1024U}, {9U, 32U, 4096U, 1024U},
+                            {4U, 16U, 4096U, 1024U}, {4U, 32U, 4096U, 512U}, {4U, 32U, 0U, 1024U},
+                            {8U, UINT32_MAX, UINT32_MAX, 1024U}})
+        expect(!plan.eligible(true, x, y), "ineligible wide sweep", plan.count, plan.rows);
+}
+
 }  // namespace
 
 int main() {
+    check_group_sweeps();
     // Decode tight-row block widths: 4 waves x tile 2 (rows <= 8) or 4 (rows 16).
     const unsigned widths[] = {8U, 16U};
     const std::vector<std::vector<unsigned>> groups = {

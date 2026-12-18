@@ -480,7 +480,10 @@ Scope begin(const model_description::ModelDescription* description, std::optiona
     Scope scope;
     if (env_set(kAppliedEnv)) return scope;
     Name resolved = tier.value_or(Name::standard);
-    if (description != nullptr) resolved = resolve_model_preset(*description, tier, backend).requested;
+    if (description != nullptr) {
+        const auto preset = resolve_model_preset(*description, tier, backend);
+        resolved = preset.requested == Name::quality ? preset.levers : preset.requested;
+    }
     Query query;
     query.tier = tier_of(resolved);
     query.backend = backend.empty() ? "hip" : std::string(backend);
