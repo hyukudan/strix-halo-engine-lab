@@ -296,13 +296,18 @@ cudaError_t enqueue_mxfp4_stage(Mxfp4Routes v, cudaStream_t st, bool fast, bool 
     return cudaGetLastError();
 }
 
-cudaError_t enqueue_mxfp4_squared_row(Mxfp4Routes v, cudaStream_t st) {
+cudaError_t enqueue_mxfp4_squared_stage(Mxfp4Routes v, cudaStream_t st, bool first) {
     if (!v.hidden || !v.inter || v.hidden % 64 || v.inter % 64 || v.hidden > UINT32_MAX / v.inter ||
-        !v.arena || !v.input || !v.act || !v.raw || !(v.limit >= 0)) return cudaErrorInvalidValue;
-    two_matrix_row<true><<<v.inter/4,128,0,st>>>(v);
-    if (auto status = cudaGetLastError(); status != cudaSuccess) return status;
-    two_matrix_row<false><<<v.hidden/4,128,0,st>>>(v);
+        !v.arena || !v.input || !v.act || (!first && !v.raw) || !(v.limit >= 0)) return cudaErrorInvalidValue;
+    if (first) two_matrix_row<true><<<v.inter/4,128,0,st>>>(v);
+    else two_matrix_row<false><<<v.hidden/4,128,0,st>>>(v);
     return cudaGetLastError();
+}
+
+cudaError_t enqueue_mxfp4_squared_row(Mxfp4Routes v, cudaStream_t st) {
+    if (!v.raw) return cudaErrorInvalidValue;
+    if (auto status = enqueue_mxfp4_squared_stage(v, st, true); status != cudaSuccess) return status;
+    return enqueue_mxfp4_squared_stage(v, st, false);
 }
 
 cudaError_t enqueue_mxfp4(Mxfp4Routes v, cudaStream_t st, bool fast) {
