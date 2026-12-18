@@ -140,6 +140,27 @@ template <int K, int V, int R, int T> struct Recurrent {
             <<<heads, 256>>>(memory.p, history.p, a.p, b.p, c.p, d.p, e.p, f.p, g.p, l.p, o.p, floor, eps, qk_eps);
         return o.get();
     }
+    // Speculative rows keep one snapshot each. A restore discards every later row.
+    std::vector<std::unique_ptr<Buffer<>>> saved;
+    void save(unsigned slot) {
+        if (saved.size() <= slot)
+            saved.resize(slot + 1);
+        if (!saved[slot])
+            saved[slot] = std::make_unique<Buffer<>>(memory.n + history.n);
+        copy(saved[slot]->p, memory.p, memory.n);
+        copy(saved[slot]->p + memory.n, history.p, history.n);
+    }
+    void restore(unsigned slot) {
+        if (slot >= saved.size() || !saved[slot])
+            throw std::out_of_range("recurrent snapshot");
+        copy(memory.p, saved[slot]->p, memory.n);
+        copy(history.p, saved[slot]->p + memory.n, history.n);
+    }
+
+  private:
+    static void copy(float *dst, const float *src, size_t n) {
+        check(STRIX_ROWS_API(Memcpy)(dst, src, n * sizeof(float), STRIX_ROWS_API(MemcpyDeviceToDevice)));
+    }
 };
 
 // Scale each 128-element E4M3 group independently. The reference runner
@@ -489,6 +510,30 @@ static __global__ void route(float *logits, const float *bias, unsigned n, unsig
     for (unsigned j = 0; j < k; j++)
         weights[j] /= sum;
 }
+struct Routing {
+    std::vector<unsigned> ids;
+    Vec weights;
+};
+inline Routing routes(Row logits, Row bias, unsigned k) {
+    if (!k || k > logits.size() || bias.size() != logits.size())
+        throw std::invalid_argument("routing");
+    Buffer<> l(logits), b(bias), w(k);
+    Buffer<unsigned> ids(k);
+    route<<<1, 1>>>(l.p, b.p, logits.size(), k, ids.p, w.p);
+    return {ids.get(), w.get()};
+}
+// Charge an absent expert to the first row that routes it.
+template <class Present>
+void first_use_cold(std::span<const Routing> rows, Present present, std::span<unsigned> cold) {
+    std::vector<unsigned> seen;
+    for (size_t r = 0; r < rows.size() && r < cold.size(); ++r)
+        for (auto id : rows[r].ids) {
+            if (std::find(seen.begin(), seen.end(), id) != seen.end())
+                continue;
+            seen.push_back(id);
+            cold[r] += !present(id);
+        }
+}
 template <class Fetch>
 Vec mixture(Row logits, Row bias, unsigned k, float scale, Row z, unsigned hidden, float clamp, Layout layout,
             Fetch &&fetch) {
@@ -525,6 +570,64 @@ Vec mixture(Row logits, Row bias, unsigned k, float scale, Row z, unsigned hidde
     if constexpr (gated)
         fetch.end();
     return result.get();
+}
+// Several rows of one routed layer. Visit the sorted expert union once and
+// fetch each expert once. Each row sums its experts in its own route order,
+// so every row equals mixture() on that row.
+template <class Bank>
+std::vector<Vec> mixture_sweep(std::span<const Routing> rows, std::span<const Vec> z, float scale,
+                               unsigned hidden, float clamp, Layout layout, Bank &&bank) {
+    if (rows.empty() || rows.size() != z.size() || (layout != Layout::planar && layout != Layout::b17))
+        throw std::invalid_argument("routing");
+    const size_t k = rows[0].ids.size(), width = z[0].size();
+    std::vector<unsigned> order;
+    for (size_t r = 0; r < rows.size(); ++r) {
+        if (!k || rows[r].ids.size() != k || rows[r].weights.size() != k || z[r].size() != width)
+            throw std::invalid_argument("routing");
+        order.insert(order.end(), rows[r].ids.begin(), rows[r].ids.end());
+    }
+    std::sort(order.begin(), order.end());
+    order.erase(std::unique(order.begin(), order.end()), order.end());
+    std::vector<Vec> part(rows.size() * k);
+    Buffer<> y(width);
+    auto run = [&](unsigned id, std::span<const Byte> bytes) {
+        for (size_t r = 0; r < rows.size(); ++r)
+            for (size_t i = 0; i < k; ++i) {
+                if (rows[r].ids[i] != id)
+                    continue;
+                if (layout == Layout::planar)
+                    device_expert<Layout::planar>(bytes, z[r], hidden, clamp, y);
+                else
+                    device_expert<Layout::b17>(bytes, z[r], hidden, clamp, y);
+                part[r * k + i] = y.get();
+            }
+    };
+    if constexpr (requires { bank.hold(std::span<const unsigned>(order)); }) {
+        for (size_t at = 0; at < order.size();) {
+            size_t n = bank.hold(std::span<const unsigned>(order).subspan(at));
+            if (!n || n > order.size() - at)
+                throw std::runtime_error("expert group");
+            for (size_t j = at; j < at + n; ++j)
+                run(order[j], bank.device(order[j]));
+            bank.release();
+            at += n;
+        }
+    } else
+        for (auto id : order) {
+            Buffer<Byte> staged(bank(id));
+            run(id, {staged.p, staged.n});
+        }
+    std::vector<Vec> result;
+    for (size_t r = 0; r < rows.size(); ++r) {
+        Buffer<> sum(width), w(rows[r].weights);
+        sum.zero();
+        for (size_t i = 0; i < k; ++i) {
+            y.put(part[r * k + i]);
+            accumulate<<<(width + 255) / 256, 256>>>(sum.p, y.p, width, scale, w.p, i);
+        }
+        result.push_back(sum.get());
+    }
+    return result;
 }
 static __global__ void accept(const unsigned *drafts, unsigned n, const unsigned *target,
                               const unsigned *stop, spec::DeviceAcceptSlot *slot) {
@@ -584,6 +687,72 @@ Ids greedy(Vec hidden, unsigned limit, unsigned stop, unsigned depth, Target tar
         result.insert(result.end(), guesses.begin(), guesses.begin() + slot.accepted);
         if (result.size() < limit)
             result.push_back(slot.bonus);
+    }
+    return result;
+}
+
+struct Picked {
+    unsigned id;
+    double confidence;
+};
+// Verify the pending row and its drafts as one layer-major window. rows()
+// evaluates every input, including rows a mismatch later discards. commit()
+// receives the accepted prefix and restores recurrent state and caches to it.
+// budget.extend() asks before each draft step and budget.keep() after it,
+// once the confidence of the new row's input is known.
+template <class RowsFn, class Commit, class Draft, class Pick, class Budget>
+Ids greedy_window(Vec hidden, unsigned limit, unsigned stop, RowsFn rows, Commit commit, Draft draft,
+                  Pick pick, Budget &budget, unsigned &draft_used) {
+    Ids result;
+    if (!limit)
+        return result;
+    result.push_back(pick(hidden).id);
+    while (result.size() < limit && result.back() != stop) {
+        const unsigned pending = result.back(), start = draft_used;
+        const size_t room = limit - result.size();
+        Ids inputs{pending};
+        auto h = hidden;
+        double chain = 1;
+        while (inputs.size() <= room && budget.extend(unsigned(inputs.size() - 1), chain)) {
+            auto next = draft(h, inputs.back());
+            auto guess = pick(next);
+            chain *= guess.confidence;
+            if (!budget.keep(unsigned(inputs.size()), chain)) {
+                draft_used = start + unsigned(inputs.size() - 1);
+                break;
+            }
+            h = std::move(next);
+            inputs.push_back(guess.id);
+            if (guess.id == stop)
+                break;
+        }
+        const std::span<const unsigned> guesses(inputs.data() + 1, inputs.size() - 1);
+        auto hiddens = rows(std::span<const unsigned>(inputs));
+        if (hiddens.size() != inputs.size())
+            throw std::runtime_error("verify window");
+        Ids truth;
+        for (size_t i = 0; i < inputs.size(); i++) {
+            truth.push_back(pick(hiddens[i]).id);
+            if (truth.back() == stop || i == guesses.size() || truth.back() != guesses[i])
+                break;
+        }
+        unsigned accepted = 0, bonus = truth[0];
+        if (!guesses.empty()) {
+            truth.resize(inputs.size(), stop);
+            auto slot = verify(guesses, truth, stop);
+            accepted = slot.accepted;
+            bonus = slot.bonus;
+        }
+        commit(accepted + 1, unsigned(inputs.size()));
+        hidden = std::move(hiddens[accepted]);
+        if (!guesses.empty()) {
+            if (accepted == guesses.size())
+                draft(h, guesses.back());
+            draft_used = start + accepted + 1;
+        }
+        result.insert(result.end(), guesses.begin(), guesses.begin() + accepted);
+        if (result.size() < limit)
+            result.push_back(bonus);
     }
     return result;
 }
