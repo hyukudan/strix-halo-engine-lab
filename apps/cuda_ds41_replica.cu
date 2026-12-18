@@ -3628,6 +3628,8 @@ int main(int argc, char** argv) {
             std::vector<unsigned> rows;
             std::vector<DecodeSlice> layout;
             bool capture = false;
+            std::vector<CudaDrafter::DraftRequest> draft_reqs;
+            std::vector<std::uint32_t> anchors;
             for (unsigned i = 0; i < jobs.size(); ++i) {
                 if (!jobs[i]) continue;
                 auto& job = *jobs[i];
@@ -3635,12 +3637,18 @@ int main(int argc, char** argv) {
                 if (!left || (serving && job.output.back() == guard_tokenizer->eos_token())) continue;
                 const auto n = job.spec ? std::min({4U, batch_rows / active, left}) : 1U;
                 layout.push_back({i + 1, n});
-                rows.push_back(job.output.back());
+                anchors.push_back(job.output.back());
                 capture |= job.spec;
-                if (n > 1) {
-                    drafter->load_slot(i);
-                    const auto draft = drafter->draft(rows.back(), false, nullptr, n - 1);
-                    for (unsigned j = 1; j < n; ++j) rows.push_back(draft.tokens[j]);
+                if (n > 1) draft_reqs.push_back({i, job.output.back(), n - 1U});
+            }
+            const auto drafts = draft_reqs.empty() ? std::vector<strix::ds41::dspark::Draft>{}
+                                                   : drafter->draft_batch(draft_reqs);
+            std::size_t draft_idx = 0;
+            for (std::size_t k = 0; k < layout.size(); ++k) {
+                rows.push_back(anchors[k]);
+                if (layout[k].rows > 1) {
+                    const auto& draft = drafts[draft_idx++];
+                    for (unsigned j = 1; j < layout[k].rows; ++j) rows.push_back(draft.tokens[j]);
                 }
             }
             if (rows.empty()) return;
