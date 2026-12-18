@@ -21,6 +21,14 @@ public:
     void copy_history(std::vector<Token>& out) const;
     [[nodiscard]] bool begin(unsigned limit);
     [[nodiscard]] Tokens finish(Tokens neural);
+    // Compare complete proposals after neural admission. Seconds include all
+    // shared overheads. Entry k prices the anchor plus k drafts.
+    struct Prices {
+        std::array<double, 8> seconds{};
+        double neural_tokens = 1.;
+    };
+    void prepare(unsigned limit);
+    [[nodiscard]] Tokens select(Tokens neural, const Prices& prices);
     void observe(unsigned accepted);
     unsigned neural_count() const { return neural_; }
 
@@ -40,6 +48,11 @@ private:
     Position end_{};
     std::array<Token, 7> output_{};
     unsigned size_{}, limit_{}, neural_{}, rejects_{}, cooldown_{};
+    struct Evidence { double seen{}, hits{}; };
+    std::array<std::array<Evidence, 7>, 5> evidence_{};
+    std::array<Token, 7> candidate_{};
+    unsigned bucket_{}, available_{}, pause_{};
+    bool priced_{};
     double survival_ = 1.;
     bool launch_{};
     Token token(Position p) const { return ring_[p % capacity].token; }
