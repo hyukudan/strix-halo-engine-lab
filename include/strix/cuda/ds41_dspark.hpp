@@ -81,6 +81,10 @@ public:
     // Forgets every appended row (new sequence); the next row is at `position` (a sequence continued from an imported
     // state starts with an empty ring there: draft steps attend only to the rows appended since).
     void reset(std::uint64_t position = 0);
+    // Same vocabulary across slots. Device copies preserve captured ring addresses.
+    void reserve_slots(unsigned count);
+    void save_slot(unsigned slot);
+    void load_slot(unsigned slot);
     // Quiescent committed boundary only. Restore validates all shapes before device writes.
     [[nodiscard]] CudaDrafterState export_state() const;
     void import_state(const CudaDrafterState& state);

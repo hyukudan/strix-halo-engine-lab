@@ -8,6 +8,10 @@
 //       [--host-spares N] [--predict K] [--prefetch-layer N] [--prefetch-token N] [--pressure-spares N]
 //       [--vision TOWER [--vision-tensor] --image IMAGE] [--rot-lut-pack PACK [--rot-lut-stream] [--trust-local-slim]]
 //       [--phases exact0,pressure,exact8,chats8,chats0] [--routes ROUTES [--seqmod M:K]] [--chats I,J,..
+//       --slots N (1..16, default 1): native greedy chats0 / schats0. Slot zero is reserved internally for
+//       prompt ingestion. --max-rows budgets the packed batch (default min(4N,32), at least one row per slot).
+//       In packed --serve mode each request selects one TSV chat and one of these phases, with optional
+//       --chat-prompt and --chat-steps. The done record contains the greedy ids, including the prompt prediction.
 //       --chat-prompt P --chat-steps N --seqs-file SEQS] [--timing] [--json OUT] [--timeline OUT] [--verify N]
 //       [--engram MODE] [--host-margin-gib G] [--fuse-hc] [--fuse-shared] [--no-lean-state]
 //       [--k2-experts PACK_DIR [--k2-pass-rows N] [--k2-prompt-pass-rows N|auto] [--k2-mma | --k2-mma-min-rows N]]
@@ -145,6 +149,13 @@
 #include "strix/weight/file_receipt.hpp"
 
 #include "cuda_ds41_replica_serve.hpp"
+#include "strix/serve/continuous_slots.hpp"
+#ifdef STRIX_DS41_HTTP
+#include "deepseek41/serve/cuda_batch_bind.cuh"
+constexpr bool common_http = true;
+#else
+constexpr bool common_http = false;
+#endif
 #include "cuda/core/token_sampling_patch.cuh"
 #include "serve/thinking_loop_guard.hpp"
 #include "strix/model_data/deepseek_v4_1_flash_1214.hpp"
@@ -471,6 +482,12 @@ int main(int argc, char** argv) {
     std::uint32_t controller_explore = 0;
     bool controller_learn = false, learn_given = false;
     int draft_device = -1;
+#ifdef STRIX_DS41_HTTP
+    std::string http_host = "127.0.0.1", http_model = "deepseek-v4.1";
+    unsigned http_port = 8080, prefix_mb = 0;
+#endif
+    std::uint32_t user_slots = 1, batch_rows = 0;
+    bool row_limit_given = false;
     std::uint32_t max_rows = 6;
     std::uint32_t attn_warps = 0;  // 0: the attention default (--attn1 / --attn-h1 / replica default)
     bool records_inline = false;   // --records-inline: no deferred step records (the earlier order of host work)
@@ -579,6 +596,14 @@ int main(int argc, char** argv) {
                 usage(("bad value of " + a + ": " + v).c_str());
             }
         };
+#ifdef STRIX_DS41_HTTP
+        if (a == "--no-spec") { drafter_mode = strix::ds41::rtx::DrafterMode::off; continue; }
+        if (a == "--port") { http_port = u32(); continue; }
+        if (a == "--host") { http_host = next(); continue; }
+        if (a == "--model-id") { http_model = next(); continue; }
+        if (a == "--context") { max_positions_arg = u32(); continue; }
+        if (a == "--prefix-cache-mb") { prefix_mb = u32(); continue; }
+#endif
         if (a == "--chat-ids") { chat_ids = true; continue; }
         if (a == "--fast-attention") { o.fast_attention = true; continue; }
         if (a == "--no-fast-attention") { o.fast_attention = false; continue; }
@@ -794,7 +819,8 @@ int main(int argc, char** argv) {
             controller_learn = a == "--controller-learn";
         }
         else if (a == "--probe-phase") probe_phase = next();
-        else if (a == "--max-rows") max_rows = u32();
+        else if (a == "--slots") user_slots = u32();
+        else if (a == "--max-rows") { max_rows = u32(); row_limit_given = true; }
         else if (a == "--stream-hashes") o.stream_hashes = true;  // eager steps: FNV of the last row's stream after each layer (csmoke)
         else if (a == "--cache") cache_kind = next();  // tierstream (the only cache)
         else if (a == "--flush-ready") { flush_ready = true; flush_ready_explicit = true; }
@@ -951,6 +977,14 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "profile %s: %s (benchmarks only)\n", rprof::name(prof.name), prof.qualification().c_str());
     }
     parse_args(launch_args);
+    if (common_http) {
+        if (!serve_dir.empty() || !state_file.empty() || !image_file.empty() || native_path.empty())
+            usage("HTTP requires --native-experts without spool, image or imported state");
+        if (!max_positions_arg) max_positions_arg = 4096;
+        if (user_slots == 0 || user_slots > 16) usage("--slots 1..16");
+        if (!row_limit_given) max_rows = std::min(32U, 4U * user_slots);
+        phases_arg = "chats0";
+    }
     const bool turbo = prof.name == rprof::Name::turbo;
     if (o.fast_index && !o.fast_attention) usage("--fast-index requires --fast-attention");
     if (o.fast_attention && !turbo) usage("--fast-attention requires --profile turbo (unqualified)");
@@ -1142,6 +1176,7 @@ int main(int argc, char** argv) {
     const bool drafter_off = !draft_file.empty() && !drafter_sel.on;
     std::string drafter_plain;  // the request's speculative phases run plain ("schats0->chats0,..."); "" = none
     if (drafter_off) draft_file.clear();
+    if (common_http) phases_arg = draft_file.empty() ? "chats0" : "schats0";
     if (arena_gib < 0) arena_gib = draft_file.empty() ? 80.0 : baseline_arena ? 71.5 : draft_keep == 64 ? 74.8 : draft_keep == 32 ? 76.5 : 71.5;
     if (draft_vocab == "auto") {
         const char* dir = ::strix::levers::raw("STRIX_DS41_DRAFT_VOCAB");
@@ -1190,8 +1225,9 @@ int main(int argc, char** argv) {
         }
     }
     const bool residency_save_auto = residency_save == "auto", warmup_graphs_auto = warmup_graphs == "auto";
-    if (residency_save == "auto") residency_save = serve_dir.empty() ? "" : auto_path;
-    if (warmup_graphs == "auto") warmup_graphs = serve_dir.empty() ? "" : "0,8";
+    if (residency_save == "auto") residency_save = !common_http && (serve_dir.empty() || user_slots > 1) ? "" : auto_path;
+    // Single-sequence graphs cannot be replayed against packed slot pointers.
+    if (warmup_graphs == "auto") warmup_graphs = serve_dir.empty() || user_slots > 1 ? "" : "0,8";
     if (residency_seed == "none") residency_seed.clear();
     if (!residency_auto && !residency_seed.empty()) {
         try { strix::tier::read_seed(residency_seed, seed_units, target_sha256); }
@@ -1445,7 +1481,15 @@ int main(int argc, char** argv) {
         field("winpf_l1_cap", winpf_knobs.l1_cap); field("winpf_pmin", winpf_knobs.l1_pmin);
         field("winpf_prior_cap", winpf_knobs.prior_cap); field("winpf_prior_pmin", winpf_knobs.prior_pmin);
         field("winpf_revert", winpf_knobs.revert_unused);
-        field("serve", !serve_dir.empty()); field("serve_idle", serve_idle_s); field("serve_max", serve_max);
+#ifdef STRIX_DS41_HTTP
+        str("http_host", http_host);
+        field("http_port", http_port);
+        field("slots", user_slots);
+        field("prefix_cache_mb", prefix_mb);
+        field("screened_lm_head", screened_lm_head);
+        field("expert_read_locations_configured", strix::ds41::read_location_count(o.weight_read.weight_dirs));
+#endif
+        field("serve", common_http || !serve_dir.empty()); field("serve_idle", serve_idle_s); field("serve_max", serve_max);
         field("profile", profile_json());
         if (session_policy) {
         field("session_cache",session_config.enabled);field("session_disk",session_config.enabled&&session_config.disk);
@@ -1635,10 +1679,18 @@ int main(int argc, char** argv) {
         else usage(("unknown phase " + ph).c_str());
     }
     if (max_rows == 0) max_rows = any_window ? 6U : 1U;
+    if (!user_slots || user_slots > 16) usage("--slots 1..16");
+    if (common_http || user_slots > 1) {
+        if (!native || !o.prompt_rows || max_rows > 32 || !image_file.empty())
+            usage("packed chats need native text prompts and up to 32 rows");
+        if (!batch_rows)
+            batch_rows = row_limit_given ? std::max(user_slots, max_rows) : std::min(32U, 4U * user_slots);
+        max_rows = 8;  // TierStream demand bank, larger unions use native span dispatch
+    }
     if (max_rows > 8U) usage("--max-rows 1..8");
     if (any_window && max_rows < 2U) usage("window phases need --max-rows >= 2");
     if (any_draft && draft_file.empty()) usage("spec / schats phases need --draft");
-    if (any_draft && !hybrid_on && max_rows > dspark_rows()) usage("--max-rows above the drafter's window (6)");
+    if (!common_http && user_slots == 1 && any_draft && !hybrid_on && max_rows > dspark_rows()) usage("--max-rows above the drafter's window (6)");
     if (pairs && (verify_n || any_exact || !any_chats || layers_arg != 40U || census))
         usage("--rot-lut-pack requires full chat phases without GGUF arena verification or census");
     if (k2_on && (verify_n || any_exact || census))
@@ -1646,7 +1698,7 @@ int main(int argc, char** argv) {
     if (any_exact && ref_file.empty()) usage("exact phases need --ref");
     if (layers_arg < 40 && (any_exact || any_chats)) usage("--layers < 40 runs smoke phases only");
     if (layers_arg < 40 && ref_file.empty()) usage("smoke phases need --ref (its fed tokens)");
-    if (any_chats && (chats_arg.empty() || seqs_file.empty())) usage("chats phases need --chats and --seqs-file");
+    if (!common_http && any_chats && (chats_arg.empty() || seqs_file.empty())) usage("chats phases need --chats and --seqs-file");
     // fixtures before any load: the reference covers every compared position, the chats exist
     if (fresh_chat && (!state_file.empty() || !std::ranges::all_of(phases, [](const auto& ph) {
             return ph.starts_with("chats") || ph.starts_with("schats");
@@ -1663,7 +1715,7 @@ int main(int argc, char** argv) {
             if (!ref.count(static_cast<std::uint32_t>(imported0.position) + i)) usage("the reference log does not cover every step position");
     if (any_exact && steps < kQualifySteps) usage("exact phases need --steps >= 64 (qualification)");
     seqs.clear();
-    if (any_chats) {
+    if (!common_http && any_chats) {
         std::ifstream sf(seqs_file);
         if (!sf) usage("cannot read --seqs-file");
         std::string line;
@@ -1716,7 +1768,7 @@ int main(int argc, char** argv) {
             prepare_request();
         }
     };
-    if (serving) prepare_request();
+    if (serving || common_http) prepare_request();
     else prepare_chat_request();
     if (!drafter_plain.empty())
         std::fprintf(stderr, "drafter: not loaded (%s); running the plain phases %s\n", drafter_sel.reason.c_str(), drafter_plain.c_str());
@@ -1780,7 +1832,7 @@ int main(int argc, char** argv) {
         // capacity: --max-positions N (absolute; required with --serve: every request and its fresh-process reference
         // share it - it sizes the attention state and bounds the decode scan, part of the launch geometry), else what
         // the phases need above the imported position (as before)
-        const auto required_positions = std::uint64_t{imported.position} + needed_extra();
+        const auto required_positions = common_http ? max_positions_arg : std::uint64_t{imported.position} + needed_extra();
         if (required_positions >= 0xffffffffULL) usage("request context capacity overflows positions");
         if (max_positions_arg != 0 && max_positions_arg < required_positions)
             usage("--max-positions below what the phases need (imported position + steps + 16 / chat prompt + steps + 16)");
@@ -1788,7 +1840,11 @@ int main(int argc, char** argv) {
         o.end_layer = layers_arg;
         o.tiers.assign(40, ExpertTier::file);
         o.slots = 0;  // no expert bytes of its own (and no background expert loader): the MoE sites are TierSite's
-        o.decode_rows = 8;
+        o.decode_rows = std::max(8U, batch_rows);
+        if (common_http || user_slots > 1) {
+            o.engram_prefetch = false;
+            o.decode_attn_fork = false;
+        }
         o.share_step_storage = true;
         o.compact_span = layer_span_prefill && !qual && !chat_logits && serve_dir.empty();
         o.external_prompt_stream = o.compact_span && max_rows >= 6U && o.prompt_rows >= 8192U;
@@ -1896,6 +1952,11 @@ int main(int argc, char** argv) {
             }
         }
         CudaPrefill p(model, o);
+        if (common_http || user_slots > 1) {
+            const auto before = p.device_bytes();
+            p.set_sequences(user_slots + 1, true);  // zero is the reusable prefill context
+            emit(R"({"event":"slot_allocation","bytes":)" + std::to_string(p.device_bytes() - before) + "}");
+        }
         std::unique_ptr<rs::VisionTower> vision;
         if (!vision_path.empty()) {
             const auto& target = p.target();
@@ -1930,6 +1991,7 @@ int main(int argc, char** argv) {
             {
                 DeviceScope ds(ddev);
                 drafter = std::make_unique<CudaDrafter>(lw->weights, dopt);
+                if (common_http || user_slots > 1) drafter->reserve_slots(user_slots);
             }
             if (route_stats) {
                 DeviceScope ds(ddev);
@@ -2254,7 +2316,7 @@ int main(int argc, char** argv) {
             to.hits_first = hits_first;
             to.ooo_subset = ooo_subset;
             to.marginal_shadow = (census || incremental_stop) && native && !baseline_arena;
-            to.diag = !timeline_out.empty() || census;
+            to.diag = !timeline_out.empty() || census || ((common_http || user_slots > 1) && timing);
             to.disk_queue_adapt = disk_queue_adapt;
             to.bank_keep = bank_keep;
             to.clean_evict = clean_evict;
@@ -2283,6 +2345,7 @@ int main(int argc, char** argv) {
                 to.seed = strix::tier::order(to.seed, seed_units, {}, slots - spare_reserve, 0, fixed_keys);
             to.split = E / 2U;
             to.native_mxfp4_fast = native_fast;
+            to.packed_decode = common_http || user_slots > 1;
             // This replica routes prompts through the external site. The
             // driver's internal file slots are deliberately disabled.
             to.prompt_probe = layer_span_prefill;
@@ -2787,6 +2850,7 @@ int main(int argc, char** argv) {
         // (commit_window(kept, next)). Returns the step result; the stats / times of the window in `wt`.
         struct WindowTimes {
             double step_ms = 0, finish_ms = 0, boundary_ms = 0;
+            double dma_ms = 0, resident_ms = 0;
             double copy_ms = -1;  // the least device time of a layer that fetched exactly one unit (copy + ready)
             TierTokenStats st;
             std::size_t census_id = std::size_t(-1);
@@ -2798,7 +2862,7 @@ int main(int argc, char** argv) {
             tier->hint_window(t, n);
             hinted_rows += n;
         };
-        const auto run_window = [&](const std::vector<std::uint32_t>& rows, WindowTimes& wt, const strix::session::EmbedSplice* splice = nullptr) {
+        const auto run_window = [&](std::span<const std::uint32_t> rows, WindowTimes& wt, const strix::session::EmbedSplice* splice = nullptr) {
             const auto t0 = std::chrono::steady_clock::now();
             const auto window_pos = static_cast<std::uint32_t>(p.position());
             if (census && census_used && census_phases[census_used - 1] == census_phase && census_last_t0 != std::chrono::steady_clock::time_point{})
@@ -2818,6 +2882,8 @@ int main(int argc, char** argv) {
             const auto t1 = std::chrono::steady_clock::now();
             const auto t2 = ordinary_rows.accept(transaction, rows, s, engram_gate);
             const std::vector<TierLayer> layers = tier->collect();  // the window's stats, outside the timed boundary (as do_step)
+            if ((common_http || user_slots > 1) && timing)
+                for (const auto& l : layers) if (l.dma_ms > 0) wt.dma_ms += l.dma_ms;
             for (const auto& l : layers)
                 if (l.fetched == 1U && l.dma_ms > 0 && (wt.copy_ms < 0 || l.dma_ms < wt.copy_ms)) wt.copy_ms = l.dma_ms;
             wt.step_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -2887,7 +2953,7 @@ int main(int argc, char** argv) {
             if (qual) emit("{\"event\":\"prompt_window\",\"phase\":\"" + name + "\",\"pos\":" + std::to_string(pos) + qual_rows(rows, s) + "}");
         };
         // All prompt producers share the same commit, sampling and drafter handoff.
-        const auto ingest_prompt = [&](const std::vector<std::uint32_t>& tokens, std::uint32_t count,
+        const auto ingest_prompt = [&](std::span<const std::uint32_t> tokens, std::uint32_t count,
                                        bool draft, const std::string& phase, auto&& progress, rs::RequestSampler* sampler = nullptr) {
             std::uint32_t next = 0, windows = 0;
             strix::session::EmbedSplice splice;
@@ -2904,7 +2970,7 @@ int main(int argc, char** argv) {
             if (prompt_op_timing) p.set_timing(true, true);
             progress(0U, count, windows);
             const auto ingest = [&](const TierSite::PromptLayerAcquire& acquire_layer) {
-                const bool packed = (native || pack_plan || k2) && o.prompt_rows && count > max_rows;
+                const bool packed = (native || pack_plan || k2) && o.prompt_rows && (common_http || user_slots > 1 || count > max_rows);
                 const bool wide = packed || static_cast<bool>(acquire_layer);
                 CudaStepIo prompt = io;
                 prompt.routed_prompt = packed;
@@ -3506,6 +3572,134 @@ int main(int argc, char** argv) {
             seen_phase.clear();
             failures = 0;
         };
+        const auto packed_forward = [&](const std::vector<DecodeSlice>& layout,
+                                        std::span<const unsigned> rows, bool capture, WindowTimes& wt) {
+            io.draft_hidden = capture ? hidden_cap : nullptr;
+            io.slices = layout;
+            auto result = [&]() {
+                if (rows.size() <= max_rows && o.decode_graphs) return run_window(rows, wt);
+                // Beyond the demand bank use the native layer-wide union.
+                auto wide = io;
+                wide.moe_site = [&](const CudaMoeSite& site) { route_site(site, true); };
+                wide.moe_site_graphs = false;
+                wide.before_segments = {};
+                wide.after_segments = {};
+                const auto before = tier->span_stats();
+                auto output = p.step(rows, wide);
+                const auto after = tier->span_stats();
+                wt.st.lookups = static_cast<unsigned>(after.lookups - before.lookups);
+                wt.st.fetched = static_cast<unsigned>((after.upload_bytes - before.upload_bytes) / shape.expert_bytes());
+                wt.st.disk_reads = (after.file_bytes - before.file_bytes) / shape.expert_bytes();
+                wt.st.disk_wait_ns = after.read_ns - before.read_ns;
+                wt.resident_ms = (after.resident_ns - before.resident_ns) / 1e6;
+                return output;
+            }();
+            io.slices = {};
+            return result;
+        };
+        struct BatchChat {
+            std::string name;
+            unsigned steps = 0;
+            bool spec = false;
+            std::vector<unsigned> output;
+        };
+        const auto batch_admit = [&](unsigned index, const std::string& name, unsigned chat, bool spec) {
+            const auto& tokens = seqs.at(chat).second;
+            const auto n = std::min(chat_prompt, static_cast<unsigned>(tokens.size()));
+            if (!n || request_sampler || !image_file.empty() || (spec && (!drafter || ddev != target_device)))
+                throw rs::RequestReject("packed chats require greedy text and same-device draft");
+            BatchChat job{name, chat_steps, spec, {}};
+            io.logits = false;
+            import_request_state();
+            io.draft_hidden = spec ? hidden_cap : nullptr;
+            if (spec) {
+                drafter->reset(p.position());
+                drafter->set_vocabulary(strix::ds41::dspark::Vocab{});
+            }
+            job.output.push_back(ingest_prompt(tokens, n, spec, name, no_progress));
+            p.seed_slot(index + 1);
+            if (spec) drafter->save_slot(index);
+            emit(R"({"event":"admit","name":)" + rs::json_str(name) + R"(,"slot":)" + std::to_string(index) + "}");
+            return job;
+        };
+        const auto batch_step = [&](std::vector<std::optional<BatchChat>>& jobs, unsigned active) {
+            using Clock = std::chrono::steady_clock;
+            const auto start = Clock::now();
+            std::vector<unsigned> rows;
+            std::vector<DecodeSlice> layout;
+            bool capture = false;
+            for (unsigned i = 0; i < jobs.size(); ++i) {
+                if (!jobs[i]) continue;
+                auto& job = *jobs[i];
+                const auto left = job.steps + 1U - static_cast<unsigned>(job.output.size());
+                if (!left || (serving && job.output.back() == guard_tokenizer->eos_token())) continue;
+                const auto n = job.spec ? std::min({4U, batch_rows / active, left}) : 1U;
+                layout.push_back({i + 1, n});
+                rows.push_back(job.output.back());
+                capture |= job.spec;
+                if (n > 1) {
+                    drafter->load_slot(i);
+                    const auto draft = drafter->draft(rows.back(), false, nullptr, n - 1);
+                    for (unsigned j = 1; j < n; ++j) rows.push_back(draft.tokens[j]);
+                }
+            }
+            if (rows.empty()) return;
+            const auto verify = Clock::now();
+            WindowTimes wt;
+            const auto result = packed_forward(layout, rows, capture, wt);
+            const auto commit = Clock::now();
+            unsigned base = 0, committed = 0;
+            for (auto slice : layout) {
+                auto& job = *jobs[slice.slot - 1];
+                unsigned kept = 0;
+                do {
+                    const auto token = result.tokens.at(base + kept);
+                    job.output.push_back(token);
+                    ++kept;
+                    if (serving && token == guard_tokenizer->eos_token()) break;
+                } while (kept < slice.rows && job.output.back() == rows[base + kept]);
+                p.commit_slice(slice, base, kept, job.output.back());
+                if (job.spec && job.output.size() <= job.steps) {
+                    drafter->load_slot(slice.slot - 1);
+                    drafter->append_hidden_device(hidden_cap + std::size_t{base} * 3U * shape.hidden, kept,
+                                                  hidden_map.p ? nullptr : p.step_stream());
+                    drafter->save_slot(slice.slot - 1);
+                }
+                base += slice.rows;
+                committed += kept;
+            }
+            const auto end = Clock::now();
+            using Ms = std::chrono::duration<double, std::milli>;
+            double attn = 0, moe = 0, layers_ms = 0;
+            for (const auto& layer : result.layers) {
+                attn += layer.attention_ms;
+                moe += layer.moe_ms;
+                layers_ms += layer.total_ms;
+            }
+            std::ostringstream line;
+            line << R"({"event":"batch","active":)" << active << R"(,"rows":)" << rows.size()
+                 << R"(,"spec":)" << capture << R"(,"committed":)" << committed
+                 << R"(,"ms":)" << Ms(end - start).count() << R"(,"draft_ms":)" << Ms(verify - start).count()
+                 << R"(,"commit_ms":)" << Ms(end - commit).count() << R"(,"attn_ms":)" << attn
+                 << R"(,"moe_ms":)" << moe << R"(,"other_layer_ms":)" << layers_ms - attn - moe
+                 << R"(,"device_ms":)" << result.device_ms << R"(,"graphs":)" << result.graph_captures
+                 << R"(,"lookups":)" << wt.st.lookups << R"(,"fetched":)" << wt.st.fetched
+                 << R"(,"disk_reads":)" << wt.st.disk_reads << R"(,"disk_wait_ms":)" << wt.st.disk_wait_ns / 1e6
+                 << R"(,"dma_ms":)" << wt.dma_ms << R"(,"resident_ms":)" << wt.resident_ms
+                 << R"(,"stage_waits":)" << wt.st.disk_stage_waits << "}";
+            emit(line.str());
+        };
+        const auto batch_finish = [&](const BatchChat& job, rs::Spool* spool) {
+            if (job.output.size() <= job.steps && !(spool && job.output.back() == guard_tokenizer->eos_token())) return false;
+            std::ostringstream line;
+            line << R"({"event":"retire","name":)" << rs::json_str(job.name) << R"(,"rc":0,"tokens":[)";
+            if (chat_ids || spool)
+                for (unsigned j = 0; j < job.output.size(); ++j) line << (j ? "," : "") << job.output[j];
+            line << "]}";
+            if (spool) spool->finish(job.name, line.str());
+            else emit(line.str());
+            return true;
+        };
         const auto run_request = [&]() {
         tier->set_policy(evict == "auto" ? 2U : evict == "scored" ? 1U : 0U);
         ++census_request;
@@ -3579,6 +3773,22 @@ int main(int argc, char** argv) {
                     set_pressure(spares, 0, 0);
                 }
             };
+            if (common_http || user_slots > 1) {
+                if (ph != "chats0" && ph != "schats0") usage("packed phases: chats0 or schats0");
+                set_predict(0);
+                const auto queue = split(chats_arg, ',');
+                std::size_t cursor = 0;
+                strix::serve::continuous_slots<BatchChat>(user_slots,
+                    [&](unsigned i, unsigned) -> std::optional<BatchChat> {
+                        if (cursor == queue.size()) return {};
+                        const auto id = queue[cursor++];
+                        return batch_admit(i, ph + "-" + id, static_cast<unsigned>(std::stoul(id)), ph == "schats0");
+                    }, batch_step, [&](unsigned, const BatchChat& job) { return batch_finish(job, nullptr); });
+                io.draft_hidden = nullptr;
+                const auto counters = tier->tier3_json();
+                if (!counters.empty()) emit(R"({"event":"batch_tier",)" + counters + "}");
+                continue;
+            }
             if (ph.rfind("gsmoke", 0) == 0) {
                 // the capture inside graphs: pass 1 eager (capture always on, into A) records every window's captured rows;
                 // pass 2 with graphs replays the same windows with the capture off / into A / into B, each (rows,
@@ -4240,6 +4450,22 @@ int main(int argc, char** argv) {
             } else sc::require(s.drafter.empty(),"unexpected drafter section");
         };
 
+#ifdef STRIX_DS41_HTTP
+        if (drafter && ddev != target_device) usage("packed HTTP requires same-device DSpark");
+        configure_request();
+        strix::deepseek41::serve::serve_cuda(p, drafter.get(), io, user_slots, o.max_positions, batch_rows,
+            o.prompt_rows, prefix_mb, hidden_cap, shape.hidden, hidden_map.p != nullptr,
+            [&](std::span<const unsigned> piece) {
+                return ingest_prompt(piece, static_cast<unsigned>(piece.size()), bool(drafter), "http", no_progress);
+            },
+            [&](const auto& layout, std::span<const unsigned> tokens) {
+                WindowTimes wt;
+                return packed_forward(layout, tokens, bool(drafter), wt);
+            },
+            [&](auto& bridge) {
+                bridge.listen(strix::serve::BpeTokenizer::load_gguf(model), http_host, http_port, http_model, serve_max);
+            });
+#else
         if (!serving) {
             configure_request();
             run_request();
@@ -4353,7 +4579,44 @@ int main(int argc, char** argv) {
             g_serving = true;
             auto idle_from = std::chrono::steady_clock::now();
             std::uint32_t served = 0;
-            for (;;) {
+            if (common_http || user_slots > 1) {
+                if (!guard_tokenizer) guard_tokenizer = strix::serve::BpeTokenizer::load_gguf(model);
+                set_predict(0);
+                bool closed = false;
+                const auto admit = [&](unsigned i, unsigned active) -> std::optional<BatchChat> {
+                    while (!closed && (!serve_max || served < serve_max)) {
+                        const auto name = active ? spool.take() : spool.take_wait(
+                            std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(serve_idle_s)));
+                        if (!name) return {};
+                        try {
+                            const auto args = rs::read_args_file(spool.running(*name));
+                            if (args.size() == 1 && (args[0] == "--quit" || args[0] == "--ping")) {
+                                closed = args[0] == "--quit";
+                                spool.finish(*name, R"({"rc":0})");
+                                continue;
+                            }
+                            rs::check_request_args(args);
+                            for (std::size_t j = 0; j < args.size(); j += 2)
+                                if (args[j] != "--phases" && args[j] != "--chats" && args[j] != "--seqs-file" &&
+                                    args[j] != "--chat-prompt" && args[j] != "--chat-steps")
+                                    throw rs::RequestReject("unsupported packed option " + args[j]);
+                            std::tie(PERSIST_RUNTIME_VARS) = launch_runtime;
+                            parse_args(args);
+                            prepare_request();
+                            if (phases.size() != 1 || (phases.front() != "chats0" && phases.front() != "schats0") ||
+                                chats_arg.find(',') != std::string::npos || imported.position + needed_extra64() > o.max_positions)
+                                throw rs::RequestReject("one greedy chat per packed request within context capacity");
+                            ++served;
+                            return batch_admit(i, *name, static_cast<unsigned>(std::stoul(chats_arg)), phases[0] == "schats0");
+                        } catch (const rs::RequestReject& e) {
+                            spool.finish(*name, R"({"rc":2,"error":)" + rs::json_str(e.what()) + "}");
+                        }
+                    }
+                    return {};
+                };
+                strix::serve::continuous_slots<BatchChat>(user_slots, admit, batch_step,
+                    [&](unsigned, const BatchChat& job) { return batch_finish(job, &spool); });
+            } else for (;;) {
                 const double idle_left_s = serve_idle_s - std::chrono::duration<double>(std::chrono::steady_clock::now() - idle_from).count();
                 const auto wait_for = idle_left_s > 0.0
                     ? std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(std::min(idle_left_s, 1.0)))
@@ -5020,6 +5283,7 @@ int main(int argc, char** argv) {
             spool.release();
             failures = 0;
         }
+#endif
         if (!residency_save.empty()) {  // after the terminal drain
             const auto keys = tier->residency(/*for_seed=*/true);
             rs::write_atomic(residency_save, strix::tier::encode_seed(keys, seed_units, target_sha256, tier->residency_heat()));

@@ -98,6 +98,61 @@ AttentionState::AttentionState(std::vector<ds41::attn::LayerAttention> plan, con
         throw std::logic_error("ds41 cuda attention: allocation ledger mismatch");
 }
 
+std::unique_ptr<AttentionState> AttentionState::make_slot() const {
+    return std::unique_ptr<AttentionState>(new AttentionState(this));
+}
+
+AttentionState::AttentionState(const AttentionState* owner)
+    : impl_(std::make_unique<Impl>(*owner->impl_)), ring_capacity_(std::min(owner->ring_capacity_, kWindow + 32U)),
+      cand_stride_(owner->cand_stride_), candidates_(owner->candidates_), rope_(std::make_unique<RopeFrequencies>()) {
+    // Indices, candidate masks and rollback rows are indexed by packed row.
+    // Only the persistent caches need independent storage.
+    auto& state = *impl_;
+    state.allocations.clear();
+    state.bytes = 0;
+    const auto ledger = attention_allocations(state.plan, state.options);
+    for (int l = 0; l < static_cast<int>(state.caches.size()); ++l) {
+        auto& c = state.caches[l];
+        if (c.ring) c.ring = state.alloc<std::uint8_t>(std::size_t{ring_capacity_} * kWindowEntryBytes);
+        if (c.kv_cache) c.kv_cache = state.alloc<std::uint8_t>(ledger.bytes("kv_cache", l));
+        if (c.idx_cache) c.idx_cache = state.alloc<std::uint8_t>(ledger.bytes("idx_cache", l));
+        if (c.carry) {
+            c.carry = state.alloc<float>(2U * kHeadDim);
+            c.carry_valid = state.alloc<std::uint32_t>(1);
+        }
+    }
+    bytes_ = state.bytes + ledger.bytes("rope_window") + ledger.bytes("rope_compressed");
+}
+
+void AttentionState::seed_slot(const AttentionState& prompt, unsigned length, cudaStream_t stream) {
+    if (prompt.candidates_ != candidates_ || length > impl_->options.max_positions)
+        throw std::invalid_argument("attention slot source");
+    const auto copy = [stream](void* dst, const void* src, std::size_t bytes) {
+        STRIX_CUDA_CHECK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream));
+    };
+    for (unsigned l = 0; l < impl_->caches.size(); ++l) {
+        const auto& src = prompt.caches(l);
+        const auto& dst = caches(l);
+        if (dst.ring) {
+            for (unsigned at = length - std::min(length, kWindow); at < length;) {
+                const auto from = at % prompt.ring_capacity_, to = at % ring_capacity_;
+                const auto n = std::min({length - at, prompt.ring_capacity_ - from, ring_capacity_ - to});
+                copy(dst.ring + to * kWindowEntryBytes, src.ring + from * kWindowEntryBytes, n * kWindowEntryBytes);
+                at += n;
+            }
+        }
+        if (dst.kv_cache) {
+            const std::size_t n = length / impl_->plan[l].ratio + 1U;
+            copy(dst.kv_cache, src.kv_cache, n * kKvEntryBytes);
+            copy(dst.idx_cache, src.idx_cache, n * kIdxEntryBytes);
+        }
+        if (dst.carry) {
+            copy(dst.carry, src.carry, 2U * kHeadDim * sizeof(float));
+            copy(dst.carry_valid, src.carry_valid, sizeof(std::uint32_t));
+        }
+    }
+}
+
 AttentionState::~AttentionState() {
     if (impl_)
         for (void* p : impl_->allocations) cudaFree(p);
@@ -168,10 +223,14 @@ void AttentionState::enqueue_layer(std::uint32_t layer, const LayerWeights& w, c
     // never the position of the first replay. Compression and index K stay live.
     const auto index_ratio = prep && r.owns_index ? I.plan[static_cast<std::size_t>(r.kv_source)].ratio : 0U;
     const auto needs_scores = [&](std::uint64_t count) { return r.candidate_source || count > kTopK; };
-    // the attention's own F16 projections, one launch
-    if (prep) {
+    const unsigned projection_base = io.packed_rows ? io.row_offset : 0U;
+    if (io.packed_rows && (io.row_offset + io.rows > io.packed_rows ||
+        io.packed_rows > (o.projection_rows ? o.projection_rows : o.max_rows)))
+        throw std::invalid_argument("attention projection extent");
+    // All slices share the first launch's F16 outputs until the layer ends.
+    if (prep && !projection_base) {
         F16RowsView v{};
-        v.rows = io.rows;
+        v.rows = io.packed_rows ? io.packed_rows : io.rows;
         const auto job = [&](const std::uint16_t* wt, const std::uint8_t* band, std::uint32_t width, std::uint32_t count, const float* x, float* out, bool active = true) {
             if (!wt && !band) throw std::invalid_argument("ds41 cuda attention: missing F16 weight");
             if (!active) {
@@ -197,8 +256,8 @@ void AttentionState::enqueue_layer(std::uint32_t layer, const LayerWeights& w, c
         CompressView v{};
         v.ratio = r.ratio;
         v.rows = io.rows;
-        v.kv = I.ckv;
-        v.score = I.cscore;
+        v.kv = I.ckv + projection_base * kHeadDim;
+        v.score = I.cscore + projection_base * kHeadDim;
         v.norm = w.compressor_norm;
         v.wk = w.index_k;
         v.wk_band = w.index_k_band;
@@ -228,8 +287,8 @@ void AttentionState::enqueue_layer(std::uint32_t layer, const LayerWeights& w, c
             iv.rows = n;
             iv.ratio = index_ratio;
             iv.max_count = max_count;
-            iv.q = I.iq + std::size_t{w0} * kIdxHeads * kIdxDim;
-            iv.w = I.iw + std::size_t{w0} * kIdxHeads;
+            iv.q = I.iq + std::size_t{projection_base + w0} * kIdxHeads * kIdxDim;
+            iv.w = I.iw + std::size_t{projection_base + w0} * kIdxHeads;
             iv.rope = rope;
             iv.pos = io.pos + w0;
             iv.idx_cache = sc.idx_cache;

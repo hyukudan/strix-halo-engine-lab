@@ -466,6 +466,9 @@ struct CudaDrafter::Impl {
     DeviceBuffer<std::uint16_t> transition_token_embedding, markov_head, token_embd_own;
     const std::uint16_t* token_embd = nullptr;
     DeviceStage stage[stages];
+    DeviceBuffer<std::uint8_t> saved_rings;
+    struct Frontier { std::uint64_t start, next; };
+    std::vector<Frontier> frontiers;
     std::uint64_t next = 0, start = 0;  // ring positions [max(start, next - 128), next) hold appended rows
     // A8 scratch (the largest: max_rows x main_width).
     A8Buffer a8;
@@ -541,6 +544,7 @@ struct CudaDrafter::Impl {
                                  act.codes, act.deltas, act.sums, raw, shared_out, shared_ws, extra_ids, extra_rows,
                                  logits, logits_extra, markov, best_values, best_ids, confidence_out, params_dev, route_counts);
         for (const auto& layer : stage) bytes += layer.device_bytes();
+        bytes += saved_rings.size();
         return bytes;
     }
 
@@ -967,6 +971,32 @@ void CudaDrafter::reset(std::uint64_t position) {
     STRIX_CUDA_CHECK(cudaStreamSynchronize(impl_->st));
     impl_->next = position;
     impl_->start = position;
+}
+
+void CudaDrafter::reserve_slots(unsigned count) {
+    auto& m = *impl_;
+    m.frontiers.resize(count);
+    m.saved_rings.resize(count * stages * m.stage[0].ring.size());
+}
+
+void CudaDrafter::save_slot(unsigned slot) {
+    auto& m = *impl_;
+    m.frontiers.at(slot) = {m.start, m.next};
+    const auto bytes = m.stage[0].ring.size();
+    for (unsigned i = 0; i < stages; ++i)
+        STRIX_CUDA_CHECK(cudaMemcpyAsync(m.saved_rings.get() + (slot * stages + i) * bytes,
+            m.stage[i].ring.get(), bytes, cudaMemcpyDeviceToDevice, m.st));
+}
+
+void CudaDrafter::load_slot(unsigned slot) {
+    auto& m = *impl_;
+    const auto f = m.frontiers.at(slot);
+    m.start = f.start;
+    m.next = f.next;
+    const auto bytes = m.stage[0].ring.size();
+    for (unsigned i = 0; i < stages; ++i)
+        STRIX_CUDA_CHECK(cudaMemcpyAsync(m.stage[i].ring.get(),
+            m.saved_rings.get() + (slot * stages + i) * bytes, bytes, cudaMemcpyDeviceToDevice, m.st));
 }
 
 CudaDrafterState CudaDrafter::export_state() const {
