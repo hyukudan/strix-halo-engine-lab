@@ -3496,8 +3496,21 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         const auto first = std::ranges::lower_bound(step_lanes, round.next_decode_lane, {}, &StepLane::lane);
         std::rotate(step_lanes.begin(), first, step_lanes.end());
     }
+    // Whole-prompt burst admission: while burst_admission is on and every ready lane still holds only its prefill's
+    // first id (no decode pass ran yet), co-arrived prompts waiting to join — including >burst_rows / >piece_rows
+    // prompts — prefill with the full slice before the first decode round starts.
+    const bool whole_burst_admission = !rolling && config_.burst_admission && !chunked_step &&
+        config_.prompt_share == 0.0 && config_.prompt_gap_ms == 0.0 &&
+        std::ranges::any_of(step_lanes, [](const StepLane& s) { return !s.prompt; }) &&
+        std::ranges::all_of(step_lanes, [&](const StepLane& s) {
+            return s.prompt || !lanes_[s.lane]->decoded;
+        }) &&
+        std::ranges::any_of(step_lanes, [&](const StepLane& s) {
+            return s.prompt && (!cold_burst || !round.grouped_burst_through ||
+                                lanes_[s.lane]->order <= *round.grouped_burst_through);
+        });
     // Regime: with a decoding lane the prompt grant is the decoding slice (prompt_slice_decoding), else the full slice.
-    const bool bounded_regime = config_.prompt_slice_decoding != 0U &&
+    const bool bounded_regime = config_.prompt_slice_decoding != 0U && !whole_burst_admission &&
         std::any_of(step_lanes.begin(), step_lanes.end(), [](const StepLane& s) { return !s.prompt; });
     std::uint32_t busy = config_.prompt_slice_decoding;
     const bool gap_bounded = bounded_regime && config_.prompt_gap_ms > 0.0;
@@ -3632,7 +3645,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     };
     bool injected = false;
     if (!rolling && !chunked_step && !decode_due && burst_follow && (cold_burst_follow || plan.prompt.empty()) &&
-        (capacity.passes > 1U || (burst_window && config_.burst_admission))) {
+        (capacity.passes > 1U || (burst_window && config_.burst_admission) || whole_burst_admission)) {
         // The cold row window keeps admission order independently of decode
         // debt. Only lanes admitted when its first group ran may extend it.
         std::optional<std::uint32_t> oldest;
@@ -3641,6 +3654,13 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             if (entry.prompt && in_burst(lane) && lane.prompt_start == 0U && lane.prompt_read == 0U &&
                 (!oldest || lane.order < lanes_[*oldest]->order))
                 oldest = entry.lane;
+        }
+        if (!oldest && whole_burst_admission) {
+            for (const auto& entry : step_lanes) {
+                const auto& lane = *lanes_[entry.lane];
+                if (entry.prompt && in_burst(lane) && (!oldest || lane.order < lanes_[*oldest]->order))
+                    oldest = entry.lane;
+            }
         }
         if (cold_burst_follow) {
             plan.prompt.clear();
@@ -3879,7 +3899,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             report_prefill_group_refusal(head_refusal);
         }
     }
-    if (injected && group.size() <= 1U && !burst_tail) plan.prompt.clear();
+    if (injected && !whole_burst_admission && group.size() <= 1U && !burst_tail) plan.prompt.clear();
     // A backend failure of a prompt pass fails the lanes of that pass, as a failed verify does, and ends this step (no
     // first id is pending yet); a contract violation (std::logic_error) stays fatal after the cleanup.
     const auto fail_prompt = [&](auto indices, const std::exception& ex) {
@@ -4085,7 +4105,9 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         bool hold = group.size() > 1U || (head != nullptr && head->prompt_left() == 0U);
         for (std::size_t i = 0; i < lanes_.size() && !hold; ++i) {
             const auto& c = lanes_[i];
-            hold = c && ride[i] == 0 && c->prompt_read == 0 && c->prompt_left() > 0;
+            hold = c && ride[i] == 0 && in_burst(*c) &&
+                (whole_burst_admission ? prompt_rows != 0U && c->prompt_left() > 0U
+                                       : c->prompt_read == 0U && c->prompt_left() > 0U);
         }
         if (hold) plan.decode_lanes.clear();
     }
