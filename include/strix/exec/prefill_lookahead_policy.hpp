@@ -16,6 +16,12 @@ constexpr unsigned native_prompt_bank(unsigned spares) {
     return std::max(1U, spares / 2U);
 }
 
+// Dense sweeps can borrow the idle end of the consumer bank. Preserve
+// the measured reserve fraction on the smaller decode-retaining pool.
+constexpr unsigned prompt_consumer_reserve(unsigned capacity) {
+    return capacity == 256U || capacity == 80U ? capacity * 5U / 16U : 0U;
+}
+
 struct PrefillLookahead {
     unsigned capacity, consumer_misses;
     constexpr unsigned budget(unsigned target, unsigned reserve) const {
@@ -40,7 +46,7 @@ struct PrefillLookahead {
 // A hit needs a map entry but no new slot. Stop before the first
 // miss that would borrow from the consumer's bank.
 template<class Resident>
-unsigned native_prompt_width(std::span<const unsigned> ids, unsigned bank, Resident resident) {
+constexpr unsigned native_prompt_width(const auto& ids, unsigned bank, Resident resident) {
     unsigned width = 0;
     for (auto id : ids) {
         if (!resident(id)) {

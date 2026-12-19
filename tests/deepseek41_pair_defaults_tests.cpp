@@ -226,6 +226,9 @@ void test_serve_route() {
     const auto file = run({"--native-experts", "desc.json"});
     check(!has_arg(file, "--serve-route") && has_arg(file, "--layer-span-prefill"),
           "native experts select native device spans");
+    check(!has_arg(file, "--prefill-rows"), "native admission owns implicit sizing");
+    check(flags(run({"--native-experts", "desc.json", "--prefill-rows", "auto"}).args).at("--prefill-rows") == "auto",
+          "explicit late native sizing survives defaults");
     check(!has_arg(run({"--native-experts", "desc.json", "--no-layer-span-prefill"}), "--layer-span-prefill"),
           "native span override");
     check(!has_arg(run({"--hybrid-proposer"}), "--serve-route"), "hybrid uses the native batch verifier");
