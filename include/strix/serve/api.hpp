@@ -85,6 +85,10 @@ struct ApiVisionConfig {
     // The callback must synchronize with the cache owner and finish withdrawal before returning;
     // the service media mutex does not protect runtime caches.
     std::function<void(std::uint64_t epoch)> on_epoch;
+    // When true, chat_media_text keeps each canonical media part as {"type":<kind>,"media":k} instead of
+    // rewriting it to a {"type":"text"} part (for chat templates that escape "<|" inside text parts while
+    // rendering media part types directly to their unescaped placeholder tokens).
+    bool chat_keep_media_part = false;
 };
 struct ApiChatPrompt {
     std::vector<std::uint32_t> tokens;

@@ -170,6 +170,8 @@ void validate(const EncoderConfig& c) {
     if (!c.patch || !c.temporal || !c.channels) bad("patch geometry");
     if (!(c.eps > 0.0F)) bad("eps");
     if (c.swiglu_limit < 0.0F) bad("swiglu_limit");
+    if (!c.full_attention_layers.empty() && c.full_attention_layers.size() != c.layers)
+        bad("full_attention_layers length differs from layers");
     for (std::size_t i = 0; i < c.deepstack_taps.size(); ++i) {
         if (c.deepstack_taps[i] >= c.layers) bad("deepstack tap beyond the last block");
         if (i && c.deepstack_taps[i] <= c.deepstack_taps[i - 1U]) bad("deepstack taps must ascend");
@@ -281,6 +283,7 @@ bool hip_supported(const EncoderConfig& c, std::string* why) {
     }
     if (!layout::head_pad(c.head_dim())) return no("head dimension must be 64, 72 or 80");
     if (c.heads > 64U) return no("more than 64 heads");
+    if (!c.full_attention_layers.empty()) return no("mixed window/full attention layers not supported on HIP runner");
     return true;  // per-head q/k norm included (encoder.hip qk_norm_kernel)
 }
 
@@ -407,7 +410,10 @@ EncoderOutput reference_encode(const EncoderConfig& c, const EncoderWeights& w, 
         std::vector<attn_core::model::Terms> qkv_terms(m.attn_order ? qkv.size() : 0U);
         for (std::size_t i = 0; i < qkv_terms.size(); ++i) qkv_terms[i] = attn_core::model::split(qkv[i], attn_core::model::Format::f16, m.attn_q);
         std::size_t begin = 0;
-        for (const unsigned end : tiles) {
+        const bool layer_full = !c.full_attention_layers.empty() && c.full_attention_layers[l];
+        const std::vector<unsigned> full_tiles{g.rows};
+        const auto& active_tiles = layer_full ? full_tiles : tiles;
+        for (const unsigned end : active_tiles) {
             const std::size_t nk = end - begin;
             parallel_for(nk, nk * W, [&](std::size_t r0, std::size_t r1) {
                 std::vector<double> s(nk), acc(D);

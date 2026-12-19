@@ -8,6 +8,7 @@
 #include "muse_cohort.hpp"
 #include "reference.hpp"
 #include "strix/models/muse_glimmer/plan.hpp"
+#include "strix/models/muse_glimmer/vision.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/http_server.hpp"
@@ -23,10 +24,16 @@ class Renderer {
     PyThreadState* state_;
     PyObject* render_;
 public:
-    explicit Renderer(const std::filesystem::path& dir) {
+    explicit Renderer(const std::filesystem::path& dir, bool frame_image_tokens = false) {
         std::ifstream in(dir/"chat_template.jinja",std::ios::binary);
         if (!in) throw std::runtime_error("missing chat template");
         std::string source(std::istreambuf_iterator<char>{in},{});
+        if (frame_image_tokens) {
+            const std::string needle = "{{- '<|patch|>' -}}";
+            const std::string repl = "{{- '<|image_start|><|patch|><|image_end|>' -}}";
+            if (auto p = source.find(needle); p != std::string::npos)
+                source.replace(p, needle.size(), repl);
+        }
         Py_Initialize();
         auto* globals = PyModule_GetDict(PyImport_AddModule("__main__"));
 #ifdef MUSE_PYTHONPATH
@@ -83,7 +90,7 @@ def render(payload):
 int main(int argc, char** argv) try {
     std::filesystem::path model,draft;
     serve::HttpServerConfig http;
-    bool check = false, plain = false;
+    bool check = false, plain = false, no_vision = false;
     unsigned slots = 1, rank = 0, context = 16384;
     bool ranked = false, device_target = false, adaptive = false, wide = false, tensor = false;
     std::optional<WindowPrices> prices;
@@ -104,6 +111,7 @@ int main(int argc, char** argv) try {
         if (arg=="--wide-prefill") { wide=true; continue; }
         if (arg=="--device-target") { device_target=true; continue; }
         if (arg=="--no-drafter") { plain = true; continue; }
+        if (arg=="--no-vision") { no_vision = true; continue; }
         if (arg=="--check-template") { check = true; continue; }
         if (++i==argc) throw std::invalid_argument("missing value for "+arg);
         const std::string value = argv[i];
@@ -173,7 +181,13 @@ int main(int argc, char** argv) try {
         throw std::invalid_argument("TP2 requires strix_dist");
 #endif
     }
-    Renderer render(model);
+    const bool want_vision = !no_vision && !ranked && device_target && slots == 1;
+    std::unique_ptr<MuseVisionStack> vision_stack;
+    if (want_vision) {
+        vision_stack = make_muse_vision_stack(model, /*use_cuda=*/true);
+        if (vision_stack) std::cerr << "Muse vision enabled (lazy load on first image)\n";
+    }
+    Renderer render(model, vision_stack != nullptr);
     auto bpe = tokenizer(model);
     if (check) {
         serve::ChatTemplateInput request;
@@ -226,6 +240,10 @@ int main(int argc, char** argv) try {
     config.output_parser = [](const std::string& text,bool,const serve::Json& tools) {
         return parse_turn(text,tools);
     };
+    if (vision_stack && vision_stack->bridge) {
+        config.vision.adapters.push_back(vision_stack->bridge);
+        config.vision.chat_keep_media_part = true;
+    }
     using CohortBackendPtr = std::unique_ptr<serve::FixedKvCohort<MuseCohortDecoder<BatchOps>>>;
     CohortBackendPtr cohort_backend;
     std::unique_ptr<serve::CohortSession> cohort_session;

@@ -136,7 +136,7 @@ endif()
 
 # CUDA device tower (vision::CudaEncoder): FP32 kernels in the shared CUDA core, the shared plan in src/vision. Device
 # self-test needs a GPU, so it is not a CTest test; run strix-vision-encoder-cuda-tests explicitly.
-if(TARGET strix_cuda_core_kernels OR TARGET strix_ds41_cuda_prefill)
+if(TARGET strix_cuda_core_kernels OR TARGET strix_ds41_cuda_prefill OR STRIX_ENABLE_CUDA)
     if(NOT TARGET CUDA::cublas)
         find_package(CUDAToolkit REQUIRED)
     endif()
