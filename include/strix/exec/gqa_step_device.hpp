@@ -93,7 +93,10 @@ __global__ void causal_gate(float* q, const float* gate, const __half* cache,
     __shared__ __half staged[tile][256];
     const unsigned base=blockIdx.y*Queries*Waves;
     const unsigned row=base+threadIdx.x/32*Queries;
-    unsigned h=blockIdx.x, t=threadIdx.x%32, pos=*start+row;
+    unsigned h=blockIdx.x, t=threadIdx.x%32;
+#if defined(__HIPCC__)
+    const unsigned pos=*start+row;
+#endif
     unsigned i=(row*heads+h)*128+t;
     unsigned begin=*start+base;
     unsigned first=window && begin>=window ? begin+1-window : 0;
@@ -129,12 +132,36 @@ __global__ void causal_gate(float* q, const float* gate, const __half* cache,
         } else {
             pair=cache+((p%capacity)*kv+h/(heads/kv))*256+t;
         }
+#if defined(__HIPCC__)
+        // Widen once for every query before masking. Moving conversions
+        // inside the recurrence changes contraction on the tiled HIP path.
+        float key[4],value[4];
+#pragma unroll
+        for (int d=0; d<4; ++d) {
+            key[d]=__half2float(pair[32*d]);
+            value[d]=__half2float(pair[128+32*d]);
+        }
 #pragma unroll
         for (unsigned r=0; r<Queries; ++r) {
             if constexpr (Queries*Waves>1)
                 if ((!noncausal && p>pos+r) || (window && p+window<=pos+r)) continue;
-            accumulate_kv(a[r],pair,acc[r],peak[r],denom[r]);
+            float dot=0;
+#pragma unroll
+            for (int d=0; d<4; ++d) dot+=a[r][d]*key[d];
+            for (unsigned d=16; d; d/=2) dot+=shuffle(dot,d);
+            float score=dot*0.08838834764831844F;
+            float next=fmaxf(peak[r],score);
+            float old=expf(peak[r]-next), add=expf(score-next);
+            denom[r]=denom[r]*old+add;
+#pragma unroll
+            for (int d=0; d<4; ++d)
+                acc[r][d]=acc[r][d]*old+add*value[d];
+            peak[r]=next;
         }
+#else
+        static_assert(Queries==1 && Waves==1);
+        accumulate_kv(a[0],pair,acc[0],peak[0],denom[0]);
+#endif
     }
 #pragma unroll
     for (unsigned r=0; r<Queries; ++r) {
