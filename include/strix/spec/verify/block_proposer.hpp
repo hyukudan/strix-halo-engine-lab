@@ -97,6 +97,9 @@ struct BlockCycle {
 class BlockProposer {
 public:
     virtual ~BlockProposer() = default;
+    // Marginal verify cost divided by the fixed round cost. A negative
+    // value restores the drafter's own prior on a reused request lane.
+    virtual void set_relative_row_cost(double) noexcept {}
     // At most `depth` ids; `out` arrives cleared. Must not change target state.
     // Bind the counter key for this pass. Zero temperature restores greedy selection.
     virtual bool sampling(double temperature, std::uint64_t, bool = false) { return temperature == 0; }
