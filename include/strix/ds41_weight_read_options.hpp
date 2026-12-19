@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include "strix/levers.hpp"
 
 namespace strix::ds41 {
@@ -89,6 +90,15 @@ struct WeightReadOptions {
             begin = end + 1;
         }
         return false;
+    }
+
+    [[nodiscard]] bool has_secondary_utf8(std::string_view primary_utf8) const {
+#if defined(__cpp_char8_t)
+        const std::filesystem::path primary(std::u8string(primary_utf8.begin(), primary_utf8.end()));
+#else
+        const std::filesystem::path primary = std::filesystem::u8path(std::string(primary_utf8));
+#endif
+        return has_secondary(primary);
     }
 
     void require_supported(const std::filesystem::path& primary) const {

@@ -10,13 +10,18 @@ struct CePacing {
     std::uint64_t background_limit;
 };
 // tierstream tests outstanding < threshold BEFORE submitting a whole part.
-// Subtract the largest part so its one-part overshoot stays <= one expert.
-// Keep enough room to finish an expert: a threshold of one part would strand
+// For 3-part GGUF experts, subtract the largest part so its one-part overshoot
+// stays <= one expert and keep enough room to finish an expert without stranding
 // partial victims (completion events are recorded only after the last part).
-constexpr CePacing ce_pacing(std::uint32_t gate, std::uint32_t down) {
+// For 1-part native experts (unit = 2*gate + down), allow 2 experts/layer and
+// up to 4 experts outstanding so D2H writeback stays saturated on full-duplex PCIe.
+constexpr CePacing ce_pacing(std::uint32_t gate, std::uint32_t down, bool native = false) {
     const std::uint64_t unit = 2ULL * gate + down;
     const std::uint32_t largest = gate > down ? gate : down;
-    return {gate, static_cast<std::uint32_t>(unit - largest + 1), unit};
+    if (native) {
+        return {static_cast<std::uint32_t>(2ULL * unit), static_cast<std::uint32_t>(4ULL * unit), 4ULL * unit};
+    }
+    return {largest, static_cast<std::uint32_t>(unit - largest + 1), unit};
 }
 
 // Three-tier expert placement (VRAM arena, pinned RAM, NVMe file tier): how many routed experts each tier holds. Pure

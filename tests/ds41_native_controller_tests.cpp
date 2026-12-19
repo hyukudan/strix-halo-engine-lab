@@ -6,8 +6,8 @@
 int main() {
     using namespace strix::ds41::dspark;
     using strix::ds41::default_landing_readers;
-    static_assert(default_landing_readers(1) == 1 && default_landing_readers(3) == 3 &&
-                  default_landing_readers(6) == 3);
+    static_assert(default_landing_readers(0) == 4 && default_landing_readers(1) == 4 &&
+                  default_landing_readers(3) == 12 && default_landing_readers(6) == 16);
     if (strix::ds41::read_location_count("dir1;;dir2;") != 3) throw std::runtime_error("stripe count");
     WindowController c;
     WindowController::Table table{};
