@@ -1,12 +1,14 @@
+#include "strix/env_flags.hpp"
 #if defined(__HIPCC__)
 #include "strix/weight/formats/fractional_wmma.hpp"
-#include "strix/env_flags.hpp"
 #include "strix/dist/mapped_reduction_hip.hpp"
 #endif
 #ifdef STRIX_PACKED_ROWS_SM120
 #include "cuda/core/arch/sm120/four_prefill.cuh"
 #include "cuda/core/arch/sm120/four_lt.cuh"
+#include "cuda/core/arch/sm120/four_lt_fp8.cuh"
 #include "cuda/core/arch/sm120/gqa_rows.cuh"
+#include "cuda/core/arch/sm120/gqa_fa_wide.cuh"
 #include "strix/exec/cuda_prompt_graph.hpp"
 #include <cstdio>
 #endif
@@ -377,14 +379,23 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
 #ifdef STRIX_PACKED_ROWS_SM120
     using PackedPlan=strix::cuda::core::nvfp4::sm120::FourLtRows;
     using FractionalPlan=strix::cuda::core::nvfp4::sm120::FractionalLtRows;
+    using Fp8Int4Plan=strix::cuda::core::nvfp4::sm120::FourLtFp8Rows;
     std::unique_ptr<PackedPlan> lt_;
     std::unique_ptr<FractionalPlan> fractional_;
+    std::unique_ptr<Fp8Int4Plan> fp8_int4_;
+    bool int4_fp8_prefill_ = false;
     void prepare_prompt() {
         if (!device_target_ || !wide_ || !tensor_) return;
+        gpu::check(strix::cuda::core::sm120::prepare_gqa_fa_wide(), "prepare gqa_fa_wide");
         const std::initializer_list<std::pair<unsigned,unsigned>> shapes{
             {4096,hidden},{256,hidden},{hidden,4096},{19968,hidden},{hidden,19968},{hidden,5*hidden},{1024,hidden}};
         if (!plan_.nvfp4) {
-            fractional_.reset(new FractionalPlan(prompt_tile,shapes));
+            int4_fp8_prefill_ = envcfg::flag("STRIX_INT4_FP8_PREFILL", false, EnvFlagMatch::exact);
+            if (int4_fp8_prefill_) {
+                fp8_int4_.reset(new Fp8Int4Plan(prompt_tile,shapes));
+            } else {
+                fractional_.reset(new FractionalPlan(prompt_tile,shapes));
+            }
             return;
         }
         lt_.reset(new PackedPlan(prompt_tile,shapes));
@@ -486,6 +497,10 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             const void* scale = scale_ptr;
 #ifdef STRIX_PACKED_ROWS_SM120
             if (tensor_ && !nv && n%64==0 && width%(split?512:256)==0) {
+                if (fp8_int4_ && fp8_int4_->project(reinterpret_cast<const unsigned*>(codes),
+                    reinterpret_cast<const __half*>(scale),
+                    reinterpret_cast<const __half*>(offset_ptr),
+                    src,dst,n,width,count,split?2U:1U,stream)) return;
                 if (fractional_ && fractional_->project(reinterpret_cast<const unsigned*>(codes),scale,
                     reinterpret_cast<const __half*>(offset_ptr),
                     src,dst,n,width,count,split?2:1,stream)) return;
@@ -788,6 +803,10 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                 if (tensor_ && rows<=block)
                     strix::cuda::core::sm120::split_attention(w.q.data(),w.gate.data(),cache,w.command.data(),
                         capacity,layer.window,heads,kv,rows,0,w.partial.data(),stream);
+                else if (tensor_ && wide_ && rows>=256)
+                    gpu::check(strix::cuda::core::sm120::launch_gqa_fa_wide(
+                        w.q.data(),w.gate.data(),cache,w.command.data(),
+                        capacity,layer.window,heads,kv,rows,stream), "gqa_fa_wide");
                 else if (tensor_ && wide_ && rows>=64)
                     strix::cuda::core::sm120::tensor_attention<<<dim3(heads,(rows+63)/64),128,0,stream>>>(
                         w.q.data(),w.gate.data(),cache,w.command.data(),capacity,layer.window,heads,kv,rows);
@@ -1330,7 +1349,7 @@ public:
             auto blocks = packed + std::size_t{count} * width / 2;
             strix::cuda::core::nvfp4::sm120::pack_groups<<<(count*width/2+127)/128,128,0,stream>>>(
                 src, packed, blocks, count*width/2, global);
-            if (w.lt && w.lt->project(matrix.tensor(name+".weight").data(),
+            if (lt_ && lt_->project(matrix.tensor(name+".weight").data(),
                 matrix.tensor(name+".weight_scale").data(), packed, blocks, dst, n, width, count,
                 global * globals.at(name+".weight_scale_2"), stream)) return;
             strix::cuda::core::nvfp4::sm120::project_four<true>(
@@ -1352,6 +1371,13 @@ public:
         auto codes = reinterpret_cast<const uint4*>(codes_ptr);
 #ifdef STRIX_PACKED_ROWS_SM120
         if (tensor_ && !nv && n % 64 == 0 && width % (split ? 512 : 256) == 0) {
+            if (fp8_int4_ && fp8_int4_->project(reinterpret_cast<const unsigned*>(codes),
+                reinterpret_cast<const __half*>(scale_ptr),
+                reinterpret_cast<const __half*>(offset_ptr),
+                src, dst, n, width, count, split ? 2U : 1U, stream)) return;
+            if (fractional_ && fractional_->project(reinterpret_cast<const unsigned*>(codes), scale_ptr,
+                reinterpret_cast<const __half*>(offset_ptr),
+                src, dst, n, width, count, split ? 2 : 1, stream)) return;
             strix::cuda::core::nvfp4::sm120::project_four<false>(
                 reinterpret_cast<const unsigned*>(codes), scale_ptr,
                 reinterpret_cast<const __half*>(offset_ptr),
@@ -1462,7 +1488,11 @@ public:
             else
 #endif
 #ifdef STRIX_PACKED_ROWS_SM120
-            if (solo_slot && tensor_ && wide_ && total_rows >= 64)
+            if (solo_slot && tensor_ && wide_ && total_rows >= 256)
+                gpu::check(strix::cuda::core::sm120::launch_gqa_fa_wide(
+                    w.q.data(), w.gate.data(), cache + std::size_t{*solo_slot} * w.slot_kv_stride,
+                    w.command.data(), capacity, layer.window, heads, kv, total_rows, stream), "gqa_fa_wide");
+            else if (solo_slot && tensor_ && wide_ && total_rows >= 64)
                 strix::cuda::core::sm120::tensor_attention<<<dim3(heads, (total_rows+63)/64), 128, 0, stream>>>(
                     w.q.data(), w.gate.data(), cache + std::size_t{*solo_slot} * w.slot_kv_stride,
                     w.command.data(), capacity, layer.window, heads, kv, total_rows);
@@ -1501,11 +1531,7 @@ public:
             throw std::invalid_argument("Muse batched cohort: invalid slots or context");
         work_ = std::make_unique<Workspace>(std::max(4096U, context), bool(packed_draft_), wmma_, tensor_, false, slots);
 #ifdef STRIX_PACKED_ROWS_SM120
-        if (wide_ && tensor_ && plan_.nvfp4 && !work_->lt) {
-            using Plans = strix::cuda::core::nvfp4::sm120::FourLtRows;
-            work_->lt.reset(new Plans(prompt_tile, {{4096,hidden},{256,hidden},{hidden,4096},
-                {19968,hidden},{hidden,19968},{hidden,5*hidden},{1024,hidden}}));
-        }
+        if (wide_ && tensor_ && !lt_ && !fractional_ && !fp8_int4_) prepare_prompt();
 #endif
     }
 
