@@ -308,7 +308,7 @@ int main() try {
         // Compare both part layouts on exactly representable operands,
         // including a partial row tile and an unrounded TP output.
         constexpr unsigned cols=64, width=512;
-        for (unsigned rows : {1U, 2U, 13U, 16U, 65U}) {
+        for (unsigned rows : {1U,2U,3U,4U,5U,6U,7U,8U,9U,10U,11U,12U,13U,14U,15U,16U,65U}) {
             auto* dots=buffer<float>(rows*cols*2);
             auto* packed=buffer<float>(rows*width);
             auto* rounded=buffer<float>(rows*cols+1);

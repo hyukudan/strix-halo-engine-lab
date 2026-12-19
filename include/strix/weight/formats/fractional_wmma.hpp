@@ -23,13 +23,17 @@ __global__ void fractional_fragments(const float* x, float* packed, unsigned wid
 
 // Each wave owns 16 columns and reuses a decoded B fragment across
 // all M panels. Adjacent row blocks share the same column range in cache.
-template<unsigned Panels=1, unsigned Waves=1>
+template<unsigned Panels=1, unsigned Waves=1, bool Single=false>
 __global__ void fractional_wmma(const unsigned* codes, const __half* scales,
                                 const __half* offsets, const float* input, float* output,
                                 unsigned width, unsigned rows, unsigned parts, bool round) {
 #if defined(__gfx1151__)
     using Fragment = short __attribute__((ext_vector_type(16)));
     using Acc = float __attribute__((ext_vector_type(8)));
+    // A single row broadcasts the same activation fragment to every lane.
+    // Expose uniform addresses to the compiler while preserving both WMMA
+    // reductions and the independent shard sums used by verification.
+    if constexpr (Single) rows=1;
     const unsigned lane=threadIdx.x%32, half_id=lane/16;
     const unsigned col=(blockIdx.x*Waves+threadIdx.x/32)*16+lane%16;
     const unsigned n=gridDim.x*Waves*16, k=width/parts;
@@ -131,7 +135,10 @@ inline void launch_fractional_wmma(const unsigned* codes, const __half* scales,
         fractional_wmma<M,4><<<dim3(n/64,(rows+16*M-1)/(16*M)),128,0,stream>>>(
             codes,scales,offsets,input,output,width,rows,parts,round);
     };
-    if (rows>=32) launch.template operator()<4>();
+    if (rows==1)
+        fractional_wmma<1,4,true><<<n/64,128,0,stream>>>(
+            codes,scales,offsets,input,output,width,rows,parts,round);
+    else if (rows>=32) launch.template operator()<4>();
     else launch.template operator()<1>();
 }
 } // namespace strix::weight
