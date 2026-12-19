@@ -291,16 +291,18 @@ class Engine final : public serve::GenerationEngine, public df::Target {
         gpu::Buffer<float> filtered{scratch*hidden}, delta{block*1664}, selector{block*256}, unary{block*16};
         gpu::Buffer<unsigned> candidates{block*16}, failure{1};
         gpu::Buffer<float> edges{15*16*16};
+        // K-major fragment packing cannot alias the quantized input.
+        gpu::Buffer<float> fragments;
         gpu::Buffer<__half> draft_cache;
         unsigned capacity;
         gpu::Buffer<__half> kv;
 #if defined(__HIPCC__)
-        dist::MappedReduction::Graph direct_single, direct_verify, direct_speculative;
+        dist::MappedReduction::Graph direct_plain, direct_single, direct_verify, direct_speculative;
 #endif
-        gpu::BasicStepGraph<> single, verify, speculative, propose;
+        gpu::BasicStepGraph<> plain, single, verify, speculative, propose;
         gpu::BasicStepGraph<> verify_four, selector_graph, prompt_graph;
-        explicit Workspace(unsigned length, bool draft)
-            : draft_cache(draft?5*(2048+scratch)*2048:0), capacity(length), kv((39ULL*(2048+scratch)+13ULL*length)*512) {}
+        explicit Workspace(unsigned length, bool draft, bool wmma)
+            : fragments(wmma?scratch*hidden*5:0), draft_cache(draft?5*(2048+scratch)*2048:0), capacity(length), kv((39ULL*(2048+scratch)+13ULL*length)*512) {}
     };
     std::shared_ptr<Resident> packed_draft_;
     df::Config draft_config_;
@@ -314,7 +316,7 @@ class Engine final : public serve::GenerationEngine, public df::Target {
     std::unique_ptr<Workspace> work_;
 
     Tokens resident_forward(std::span<const unsigned> ids, unsigned start, bool proposals=false,
-                            PackedSelector* selector=nullptr) {
+                            PackedSelector* selector=nullptr, bool plain=false) {
         namespace op = strix::exec::dense_step;
         auto& w = *work_;
         const auto stream = stream_.get();
@@ -386,11 +388,11 @@ class Engine final : public serve::GenerationEngine, public df::Target {
 #if defined(__HIPCC__)
                 const unsigned parts=split && !peer_ ? 2 : 1;
                 if (wmma_ && count>=4 && n%64==0 && width%(256*parts)==0) {
-                    weight::fractional_fragments<<<count*width/256,16,0,stream>>>(src,input_.data());
-                    weight::fractional_wmma<<<dim3(n/16,(count+15)/16),256,0,stream>>>(
+                    weight::fractional_fragments<<<count*width/256,16,0,stream>>>(src,w.fragments.data(),width);
+                    weight::launch_fractional_wmma(
                         reinterpret_cast<const unsigned*>(codes),reinterpret_cast<const __half*>(scale),
                         reinterpret_cast<const __half*>(matrix.tensor(name+".weight_offset").data()),
-                        input_.data(),partial,width,count,parts,!distributed);
+                        w.fragments.data(),partial,width,count,parts,!distributed,n,stream);
                 } else
 #endif
                 {
@@ -544,8 +546,8 @@ class Engine final : public serve::GenerationEngine, public df::Target {
                 op::store_heads<<<dim3(heads+kv,rows),64,0,stream>>>(w.q.data(),w.k.data(),w.v.data(),
                     cache,w.command.data(),capacity,heads,kv,layer.theta,!nv && !layer.window);
 #if defined(__HIPCC__)
-                if (wide_ && rows>=16 && rows%4==0)
-                    op::causal_gate<4><<<dim3(heads,rows/4),32,0,stream>>>(w.q.data(),w.gate.data(),
+                if (wide_ && rows>=16 && rows%16==0)
+                    op::causal_gate<4,4><<<dim3(heads,rows/16),128,0,stream>>>(w.q.data(),w.gate.data(),
                         cache,w.command.data(),capacity,layer.window,heads,kv);
                 else
 #endif
@@ -560,10 +562,9 @@ class Engine final : public serve::GenerationEngine, public df::Target {
                 op::swiglu<<<rows*ff/256,256,0,stream>>>(w.gate.data(),w.up.data());
                 linear(prefix+"mlp.down_proj",w.gate.data(),y,ff,hidden,true);
                 norm(prefix+"post_feedforward_layernorm",true);
-                if (packed_draft_ && l%12==1)
-                    for (unsigned r=0; r<rows; ++r)
-                        gpu::copy(w.taps.data()+(5*r+l/12)*hidden,x+r*hidden,
-                                  hidden*sizeof(float),gpu::device_to_device,stream);
+                if (!plain && packed_draft_ && l%12==1)
+                    op::store_tap<<<dim3((hidden+255)/256,rows),256,0,stream>>>(
+                        w.taps.data()+(l/12)*hidden,x,hidden,5*hidden);
             }
             if (rank_) return;
             norm(std::string(root)+"norm",false,false);
@@ -573,18 +574,18 @@ class Engine final : public serve::GenerationEngine, public df::Target {
             op::capped_argmax<<<heads_out,256,0,stream>>>(output_.data(),vocab,plan_.multiplier,plan_.cap,w.result.data());
             if (proposals) df::packed::verify_prefix<<<1,1,0,stream>>>(
                 w.command.data()+2,w.result.data(),rows,w.stops.data());
-            if (packed_draft_) assistant_step(true);
+            if (!plain && packed_draft_) assistant_step(true);
         };
         bool launched=false;
         if (rows==1 || rows==block) {
 #if defined(__HIPCC__)
             if (direct_)
-                launched=mapped_->launch(proposals?w.direct_speculative:rows==1?w.direct_single:w.direct_verify,
+                launched=mapped_->launch(plain?w.direct_plain:proposals?w.direct_speculative:rows==1?w.direct_single:w.direct_verify,
                                          stream,52*4,step);
             else
 #endif
             if (!peer_)
-                launched=(proposals?w.speculative:rows==1?w.single:w.verify).try_launch_resident(stream,rows,step,block);
+                launched=(plain?w.plain:proposals?w.speculative:rows==1?w.single:w.verify).try_launch_resident(stream,rows,step,block);
         }
         if (!peer_ && !proposals && (rows==4 || rows==prompt_tile))
             launched=(rows==4?w.verify_four:w.prompt_graph).try_launch_resident(stream,rows,step,rows);
@@ -778,7 +779,7 @@ public:
                     (cmd.start && (!work_ || work_->capacity!=cmd.capacity)))
                     throw std::runtime_error("invalid peer cache capacity");
                 if (!work_ || work_->capacity!=cmd.capacity)
-                    work_=std::make_unique<Workspace>(cmd.capacity,false);
+                    work_=std::make_unique<Workspace>(cmd.capacity,false,wmma_);
             } else if (cmd.capacity) throw std::runtime_error("mismatched TP2 modes");
             if (!device_target_ && cmd.start && cmd.start<start+rows)
                 for (unsigned i=0; i<52; ++i) cache_[i].rollback(plan_.layers[i].window,start,cmd.start-start,rows);
@@ -798,7 +799,7 @@ public:
             throw std::invalid_argument("Muse requires a complete prompt within context");
         if (device_target_) {
             unsigned need=static_cast<unsigned>(job.prompt.size()+job.max_tokens);
-            if (!work_ || work_->capacity<need) work_=std::make_unique<Workspace>(std::max(4096U,need),bool(packed_draft_));
+            if (!work_ || work_->capacity<need) work_=std::make_unique<Workspace>(std::max(4096U,need),bool(packed_draft_),wmma_);
         }
         if (packed_draft_) {
             if (job.stop_tokens.size()>vocab) throw std::invalid_argument("too many stop tokens");
@@ -858,7 +859,9 @@ public:
         Tokens emit{pending};
         // Greedy confidence is a softmax forecast, not an observed hit
         // rate. Allow exploration until it costs one extra full round.
-        double draft_debt=0;
+        double draft_debt=0, selector_ms=0;
+        unsigned selector_calls=0;
+        bool plain=false;
         const bool explore=wmma_ && !sampled && planned;
         while (stats.generated_tokens<job.max_tokens) {
             stats.generated_tokens += emit.size();
@@ -880,9 +883,12 @@ public:
             // beat the no-proposal round at the supplied prices.
             const auto upper=planned ? spec::best_window_rate<double>(
                 std::span(prices).subspan(1,limit),0,limit-1,0,0.,[](unsigned) { return 1.; }) : 0U;
-            if (upper && (!explore || draft_debt<prices[block])) {
+            if (upper && !plain) {
                 PackedSelector selector;
+                const auto started=Clock::now();
                 resident_forward(inputs,pos,true,&selector);
+                selector_ms+=std::chrono::duration<double,std::milli>(Clock::now()-started).count();
+                ++selector_calls;
                 selector.forecast(std::span(forecasts).first(limit-1),policy);
                 neural=spec::calibrated_window_rate(calibration,temperature,
                     std::span(forecasts).first(limit-1),std::span(prices).subspan(1,limit));
@@ -907,7 +913,8 @@ public:
             }
             bool propose=packed_draft_ && !planned && remaining>1;
             if (propose) inputs.resize(std::min(block,remaining));
-            auto predictions = propose ? resident_forward(inputs,pos,true) : forward(inputs,pos);
+            auto predictions = plain ? resident_forward(inputs,pos,false,nullptr,true)
+                                     : propose ? resident_forward(inputs,pos,true) : forward(inputs,pos);
             const unsigned rows = static_cast<unsigned>(inputs.size());
             if (sampled) {
                 predictions.clear();
@@ -924,7 +931,11 @@ public:
             const auto kept = (propose || sampled) ? static_cast<unsigned>(predictions.size()) : static_cast<unsigned>(spec::greedy_verified_rows(
                 std::span<const unsigned>(inputs).subspan(1),predictions,remaining,job.stop_tokens));
             if (neural) {
-                if (explore) draft_debt+=prices[rows]-kept*prices[1];
+                if (explore) {
+                    // Stop maintaining draft KV once speculation is retired.
+                    draft_debt=std::max(0.,draft_debt+prices[rows]-kept*prices[1]);
+                    plain=draft_debt>=prices[block] || (selector_calls==2 && stats.accepted==0 && kept==1);
+                }
                 const auto reached=std::min(neural,kept-unsigned(stop(predictions[kept-1])));
                 calibration.observe(temperature,std::span(forecasts).first(reached),std::min(reached,kept-1));
             }
@@ -938,7 +949,12 @@ public:
             emit.assign(predictions.begin(),predictions.begin()+kept);
         }
         stats.decode_ms = std::chrono::duration<double,std::milli>(Clock::now()-decode).count();
-        if (wmma_) stats.engine_extra.emplace_back("fractional_wmma_v1","1");
+        if (selector_calls) {
+            stats.engine_extra.emplace_back("selector_ms",std::to_string(selector_ms));
+            stats.engine_extra.emplace_back("selector_calls",std::to_string(selector_calls));
+            stats.engine_extra.emplace_back("draft_bailout",plain?"1":"0");
+        }
+        if (wmma_) stats.engine_extra.emplace_back("fractional_wmma_v2","1");
         if (planned) stats.engine_extra.emplace_back("suffix_proposed",std::to_string(suffix_rows));
         stats.engine_extra.emplace_back(device_target_?"target_graph_launches":"projection_graph_launches",std::to_string(graph_launches_));
         return stats;

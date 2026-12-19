@@ -21,6 +21,12 @@ __device__ inline float fractional_round(float x) {
     return (fminf(15.F,fmaxf(0.F,nearbyintf(x/s-o)))+o)*s;
 }
 
+// Gather a layer into the interleaved per-token context in one launch.
+__global__ void store_tap(float* dst, const float* src, unsigned width, unsigned stride) {
+    unsigned i=blockDim.x*blockIdx.x+threadIdx.x;
+    if (i<width) dst[blockIdx.y*stride+i]=src[blockIdx.y*width+i];
+}
+
 // Split-half rotation. One CTA per head, packed KV rows follow Q heads.
 __global__ void store_heads(float* q, const float* k, const float* v, __half* cache,
                             const unsigned* start, unsigned capacity, unsigned heads,
@@ -62,13 +68,18 @@ __global__ void store_heads(float* q, const float* k, const float* v, __half* ca
 // the accepted prefix is sufficient to roll back, even across ring wrap.
 // Keep each query's original online reduction order. A wave loads
 // one K,V pair for all Queries, masking each sliding window separately.
-template<unsigned Queries=1>
+template<unsigned Queries=1, unsigned Waves=1>
 __global__ void causal_gate(float* q, const float* gate, const __half* cache,
                             const unsigned* start, unsigned capacity, unsigned window,
                             unsigned heads, unsigned kv, unsigned noncausal=0) {
-    unsigned h=blockIdx.x, t=threadIdx.x, pos=*start+blockIdx.y*Queries;
-    unsigned i=(blockIdx.y*Queries*heads+h)*128+t;
-    unsigned first=window && pos>=window ? pos+1-window : 0;
+    constexpr unsigned tile=Waves==1 ? 1 : 16;
+    __shared__ __half staged[tile][256];
+    const unsigned base=blockIdx.y*Queries*Waves;
+    const unsigned row=base+threadIdx.x/32*Queries;
+    unsigned h=blockIdx.x, t=threadIdx.x%32, pos=*start+row;
+    unsigned i=(row*heads+h)*128+t;
+    unsigned begin=*start+base;
+    unsigned first=window && begin>=window ? begin+1-window : 0;
     float a[Queries][4], acc[Queries][4]{}, peak[Queries], denom[Queries]{};
 #pragma unroll
     for (unsigned r=0; r<Queries; ++r) {
@@ -76,18 +87,34 @@ __global__ void causal_gate(float* q, const float* gate, const __half* cache,
 #pragma unroll
         for (int d=0; d<4; ++d) a[r][d]=q[i+r*heads*128+32*d];
     }
-    unsigned last=noncausal ? *start+noncausal-1 : pos+Queries-1;
+    unsigned last=noncausal ? *start+noncausal-1 : begin+Waves*Queries-1;
     for (unsigned p=first; p<=last; ++p) {
-        unsigned j=((p%capacity)*kv+h/(heads/kv))*256+t;
+        const unsigned slot=(p-first)%tile;
+        const __half* pair;
+        if constexpr (Waves>1) {
+            // All waves traverse the union of their windows in lockstep.
+            if (!slot) {
+                __syncthreads();
+                for (unsigned u=threadIdx.x; u<tile*256; u+=32*Waves) {
+                    unsigned index=p+u/256;
+                    if (index<=last)
+                        staged[u/256][u%256]=cache[((index%capacity)*kv+h/(heads/kv))*256+u%256];
+                }
+                __syncthreads();
+            }
+            pair=staged[slot]+t;
+        } else {
+            pair=cache+((p%capacity)*kv+h/(heads/kv))*256+t;
+        }
         float key[4],value[4];
 #pragma unroll
         for (int d=0; d<4; ++d) {
-            key[d]=__half2float(cache[j+32*d]);
-            value[d]=__half2float(cache[j+128+32*d]);
+            key[d]=__half2float(pair[32*d]);
+            value[d]=__half2float(pair[128+32*d]);
         }
 #pragma unroll
         for (unsigned r=0; r<Queries; ++r) {
-            if constexpr (Queries>1)
+            if constexpr (Queries*Waves>1)
                 if ((!noncausal && p>pos+r) || (window && p+window<=pos+r)) continue;
             float dot=0;
 #pragma unroll

@@ -75,9 +75,9 @@ void run() {
 #endif
 #if defined(__HIPCC__)
         if constexpr (Wmma) {
-            strix::weight::fractional_fragments<<<Rows*k/256,16>>>(x,fragments);
-            strix::weight::fractional_wmma<<<dim3(n/16,(Rows+15)/16),256>>>(
-                codes,static_cast<const __half*>(scales),offsets,fragments,y,k,Rows,1,true);
+            strix::weight::fractional_fragments<<<Rows*k/256,16>>>(x,fragments,k);
+            strix::weight::launch_fractional_wmma(
+                codes,static_cast<const __half*>(scales),offsets,fragments,y,k,Rows,1,true,n,nullptr);
             return;
         }
 #endif

@@ -137,7 +137,7 @@ int main() try {
             gate[i]=float(int(i%7)-3)/4.F;
         }
         op::causal_gate<<<dim3(1,tokens),32,0,stream>>>(query,gate,cache,pos,20,window,1,1);
-        op::causal_gate<4><<<dim3(1,tokens/4),32,0,stream>>>(key,gate,cache,pos,20,window,1,1);
+        op::causal_gate<4,4><<<dim3(1,tokens/16),128,0,stream>>>(key,gate,cache,pos,20,window,1,1);
         check(hipStreamSynchronize(stream));
         for (unsigned i=0; i<tokens*128; ++i)
             if (query[i]!=key[i]) throw std::runtime_error("tiled causal attention mismatch");
@@ -149,33 +149,37 @@ int main() try {
     if (std::string_view(prop.gcnArchName).starts_with("gfx1151")) {
         // Compare both part layouts on exactly representable operands,
         // including a partial row tile and an unrounded TP output.
-        constexpr unsigned cols=16, width=512, rows=13;
-        auto* packed=buffer<float>(rows*width);
-        auto* rounded=buffer<float>(rows*cols+1);
-        rounded[rows*cols]=123.F;
-        for (unsigned j=0; j<cols*width/8; ++j) codes[j]=j*1664525U+1013904223U;
-        for (unsigned j=0; j<rows*width; ++j) x[j]=float(int(j%17)-8)*.125F;
-        for (unsigned parts : {1U,2U}) {
-            strix::weight::packed_four_tile<false,1><<<dim3(cols/4,rows),128,0,stream>>>(
-                reinterpret_cast<uint4*>(codes),scales,offsets,1,x,y,width,parts,false);
-            strix::weight::fractional_fragments<<<rows*width/256,16,0,stream>>>(x,packed);
-            strix::weight::fractional_wmma<<<1,256,0,stream>>>(
-                codes,scales,offsets,packed,y+rows*cols,width,rows,parts,false);
-            strix::weight::fractional_wmma<<<1,256,0,stream>>>(
-                codes,scales,offsets,packed,rounded,width,rows,parts,true);
-            check(hipStreamSynchronize(stream));
-            if (rounded[rows*cols]!=123.F) throw std::runtime_error("fractional WMMA row tail");
-            for (unsigned j=0; j<rows*cols; ++j) {
-                // A tiny FP32 difference can cross a BF16 midpoint. Bound
-                // the raw dot error and check the epilogue independently.
-                float raw=y[j+rows*cols];
-                if (!(std::abs(y[j]-raw)<=0x1p-14F) ||
-                    rounded[j]!=strix::weight::scalar_float::bf16_round(raw))
-                    throw std::runtime_error("fractional WMMA mismatch");
+        constexpr unsigned cols=64, width=512;
+        for (unsigned rows : {13U, 65U}) {
+            auto* dots=buffer<float>(rows*cols*2);
+            auto* packed=buffer<float>(rows*width);
+            auto* rounded=buffer<float>(rows*cols+1);
+            rounded[rows*cols]=123.F;
+            for (unsigned j=0; j<cols*width/8; ++j) codes[j]=j*1664525U+1013904223U;
+            for (unsigned j=0; j<rows*width; ++j) x[j]=float(int(j%17)-8)*.125F;
+            for (unsigned parts : {1U,2U}) {
+                strix::weight::packed_four_tile<false,1><<<dim3(cols/4,rows),128,0,stream>>>(
+                    reinterpret_cast<uint4*>(codes),scales,offsets,1,x,dots,width,parts,false);
+                strix::weight::fractional_fragments<<<rows*width/256,16,0,stream>>>(x,packed,width);
+                strix::weight::launch_fractional_wmma(
+                    codes,scales,offsets,packed,dots+rows*cols,width,rows,parts,false,cols,stream);
+                strix::weight::launch_fractional_wmma(
+                    codes,scales,offsets,packed,rounded,width,rows,parts,true,cols,stream);
+                check(hipStreamSynchronize(stream));
+                if (rounded[rows*cols]!=123.F) throw std::runtime_error("fractional WMMA row tail");
+                for (unsigned j=0; j<rows*cols; ++j) {
+                    // A tiny FP32 difference can cross a BF16 midpoint. Bound
+                    // the raw dot error and check the epilogue independently.
+                    float raw=dots[j+rows*cols];
+                    if (!(std::abs(dots[j]-raw)<=0x1p-14F) ||
+                        rounded[j]!=strix::weight::scalar_float::bf16_round(raw))
+                        throw std::runtime_error("fractional WMMA mismatch");
+                }
             }
+            check(hipFree(rounded));
+            check(hipFree(packed));
+            check(hipFree(dots));
         }
-        check(hipFree(rounded));
-        check(hipFree(packed));
     }
 #endif
     check(GPU(GraphExecDestroy)(exec));
