@@ -186,7 +186,27 @@ Selected measured results on Strix Halo (HIP, factory power limits, USB4 pairs) 
 NVIDIA RTX PRO 6000 (CUDA, 522 W power limit) from the 2026-11-30 campaign. Rates are workload-specific. C1 is one
 client, C8 is eight concurrent clients.
 
-### Strix Halo (HIP) — Single request
+### Latest verified highlights (2026-12-19, `main` @ `472409c5cf` + `TierStream` @ `c7c3c24`)
+
+All rows below are measured on real hardware with exact parity checks and clean USB4 integrity (zero weight changes).
+
+| Model | Hardware | Profile / workload | Decode (tok/s) | Prefill (tok/s) | Key notes |
+| --- | --- | --- | ---: | ---: | --- |
+| **DeepSeek-V4.1-Flash-1214** (`550.7B` `b17`) | **RTX PRO 6000** (`3× NVMe`) | `T=0.6` (`wp`) / `C=1` warm spec / `C=2` warm spec / `C=8` warm plain | **37.57 / 73.72 / 88.38 / 79.90** | **40.62 / 532.49 / 551.40 / 535.11** *(8K; `C=8` spec `573.08`)* | `8,448/8,448` exact; `dg_load` `8.04–8.95 GB/s` (`2.6–3.5×` vs `1× NVMe`); `94.7%` landings promoted |
+| **DeepSeek-V4.1-Flash-1214** (`550.7B` `b17`) | **RTX PRO 6000** (`1× NVMe`) | `T=0.6` (`wp`) / `C=1` warm spec / `C=2` warm spec / `C=8` warm plain | 20.93 / 68.07 / 80.54 / 49.52 | 15.86 / 227.63 / 249.27 / 217.81 *(8K)* | `8,448/8,448` exact; `dg_load` `2.55–3.16 GB/s`; `deferred` beats `base` across `C=1/2/8` |
+| **DeepSeek-V4.1-Flash-1214** (`550.7B` `b17`) | **1× Strix Halo** | `8K` warm `--no-dspark` / `--dspark` (`exact` / `turbo`) | **14.23** / 7.87 / 7.99 | **259.30** / **246.97** / 246.80 | `128/128` exact; `+32.6%` warm pf vs prior `1× DSpark`; `33` misses plain |
+| **DeepSeek-V4.1-Flash-1214** (`550.7B` `b17`) | **2× Strix Halo EP2** | `8K` cold/warm `C=1 exact` / `C=2 exact` / `C=8 exact` | **26.02 / 12.87 / 10.08** *(warm agg)* | **640.78 / 626.48 / 643.66** *(cold)* | `128/128` exact; `clean` USB4; `−3.20 GiB/rank` deferred reserve (`5,535–5,568` res); `turbo+SH0` `−29%` USB4 |
+| **Muse-Glimmer-1.5-30B** (`NVFP4`) | **RTX PRO 6000** | Plain / Pooled / `C=8` plain (`6.32×`) / `C=8` adaptive | 64.1 / 211.0 / **414.9** / **410.0** | **13.7K / 13.2K / 11.9K** | `100%` parity (`16/16`); native GPU vision (CUDA + HIP) |
+| **Muse-Glimmer-1.5-30B** (`INT4`) | **RTX PRO 6000** | Plain / Pooled / Peak / `C=8` plain / `C=8` adaptive / `C=2` adaptive | 80.1 / 248.1 / **539.9** / **472.1** / **450.8** / **602.0** | **8.1K / 7.7K / 7.1K** *(FP8=1)* | Shared Blackwell `W4A8` INT8 Tensor Core; `32/32` exact parity |
+| **Muse-Glimmer-1.5-30B** (`INT4`) | **2× Strix Halo TP2** | `C=1` / `C=8` plain (`5.90×`) / `C=8` turbo adaptive (`t=64`) | — / **101.8** / **385.88** | **1,013.5–1,032.8** *(turbo)* / **873.6–887.7** *(BF16 exact)* | `2.45×` `C=8` adaptive; `128/128` exact BF16; native GPU vision (`cos min 1.000000`) |
+| **GLM-5.3-Flash** (`EXL3 4.05bpw`) | **2× Strix Halo TP2** | HTTP `2K/8K` `exact` / `fast` (`bf16`) / `turbo` (`i8b64` fused) | 30.87–32.69 / 33.21–32.46 / **32.05–33.75** | 568–657 / **825–992.6** / **820–986.9** | `post_expand_packed` bitwise exact (`64M` pairs); `−54.2%` USB4; `--selftest 8`: `36.9/47.8/56.0/61.5/68.2` |
+| **MiniMax-M3.1-Flash** (`EXL3 3.06bpw`) | **2× Strix Halo TP2** | Plain `2K/8K` `exact` / `fast` / `turbo` (`i8b64`); `DSpark turbo` JSON | 23.4 / 23.5 / **27.8** (`2K`); **38.81** (`DSpark`) | 686.8 / **775.5** / **776.0** (`8K`, `640.4` `2K`) | `clean` USB4; `−57.3%` USB4 (`turbo` plain); native GPU vision wired |
+| **Qwen3.8-Flash-Next** (`Q4_K_XL`) | **1× Strix Halo** | `2K/8K` `exact` / `fast` / `turbo` (`T2048`/`T8192`) | **24.41–24.70** | `1,023–1,029` / **1,794–2,065** / **1,805–2,176.6** | Auto-prefill qualification fixed with `ROCR_VISIBLE_DEVICES=0`; `+13.7%` `8K` pf, `+11–19%` dec |
+| **Qwen4-35B-A3B** (`Q4_K`) | **1× / 2× Strix Halo** | `1×` `C=1` DFlash2 / `C=8` prose / `32K` pf; `2×` `32K` pf | **157.5 / 156.4 / 67.5** / **214.5** | **3,680.2** (`1×` turbo) / **5,249.6** (`2×` turbo) | `64/64` & `256/256` exact parity; `clean` USB4 |
+| **Qwen3.8-27B** | **1× / 2× Strix Halo** | `1×` `8K` FAST / `2× TP2` `2K/8K` FAST (`INT8_G256`) | **36.24** (`1×`) / **53.79 / 50.39** (`2×`) | **629.7** (`1×`) / **882.8 / 1,022.5** (`2×`) | `128/128` exact; native GPU vision wired |
+| **Hy4-flash** | **1× / 2× Strix Halo** | `1×` `32.5K` / `2×` TP2 ring `4K/8K` / `8K` layer-split | **28.40** (`1×`) / **43.25** (`2× q8_0`) | **812.8** (`1×`) / **1,032–1,044** (`1.85×`) / **1,364.4** (LS) | Exact `logits_fnv64` & `ids_md5`; zero `LinkMux` race; native GPU vision wired |
+
+### Strix Halo (HIP) — Single request (2026-12-11 baseline)
 
 | Model | Hardware | Profile / workload | Decode (tok/s) | Prefill 32K (tok/s) |
 | --- | --- | --- | ---: | ---: |
