@@ -130,6 +130,13 @@ int main(int argc, char** argv) try {
     if (model.empty()) throw std::invalid_argument("--model DIRECTORY required");
     if (!slots || (ranked && slots!=1) || ranked!=!address.empty())
         throw std::invalid_argument("use positive slots and both --rank and --peer for single-slot TP2");
+    if (plain && !draft.empty()) throw std::invalid_argument("choose --drafter or --no-drafter");
+    if (!plain && draft.empty()) {
+        auto sibling = model.lexically_normal();
+        if (sibling.filename().empty()) sibling = sibling.parent_path();
+        sibling += "-assistant";
+        if (std::filesystem::is_regular_file(sibling/"model.safetensors")) draft = sibling;
+    }
     std::unique_ptr<dist::Transport> peer;
     dist::DeviceExchange* direct=nullptr;
 #ifdef MUSE_DIST
@@ -155,7 +162,7 @@ int main(int argc, char** argv) try {
             peer = rank ? dist::tcp_connect(address.substr(0,colon),port,timeout) : dist::tcp_listen(port,timeout);
         }
         if (rank) {
-            auto follower = reference_engine(model,{},peer.get(),rank,device_target,direct,false,wide);
+            auto follower = reference_engine(model,draft,peer.get(),rank,device_target,direct,false,wide);
             run_peer(*follower);
             return 0;
         }
@@ -173,13 +180,6 @@ int main(int argc, char** argv) try {
         if (!text.ends_with("<|start|>assistant") || text.find("Reasoning strength: 8.")==text.npos ||
             bpe->decode(bpe->encode(text))!=text) throw std::runtime_error("template mismatch");
         return 0;
-    }
-    if (plain && !draft.empty()) throw std::invalid_argument("choose --drafter or --no-drafter");
-    if (!plain && draft.empty()) {
-        auto sibling = model.lexically_normal();
-        if (sibling.filename().empty()) sibling = sibling.parent_path();
-        sibling += "-assistant";
-        if (std::filesystem::is_regular_file(sibling/"model.safetensors")) draft = sibling;
     }
     if (prices && !(*prices)[1] && draft.empty())
         throw std::invalid_argument("--window-ms auto requires a drafter");

@@ -102,11 +102,12 @@ public:
         }
         return true;
     }
-    void begin_step(hipStream_t stream) {
+    void begin_step(hipStream_t stream, unsigned max_message = 0) {
         check();
         if (!direct_) return;
         auto replay=direct_->replay(stream);
-        unsigned available=replay && direct_->capacity()>=capacity_*sizeof(float), peer=0;
+        const std::size_t need=(max_message ? std::size_t{max_message} : std::size_t{capacity_})*sizeof(float);
+        unsigned available=replay && direct_->capacity()>=need, peer=0;
         link_.exchange(std::as_bytes(std::span(&available,1)),std::as_writable_bytes(std::span(&peer,1)));
         replay_=available && peer ? replay : nullptr;
         auto out=order_.header();
@@ -122,6 +123,7 @@ public:
         if (direct_) {
             if (recording_) {
                 auto bytes=(count*sizeof(float)+63U)&~std::size_t{63};
+                if (bytes>direct_->capacity()) throw std::runtime_error("USB4 replay message exceeds slot");
                 replay_->record_exchange(*recording_,local(),remote(),bytes,direct_->rings(),
                     {capacity_,0,count,static_cast<unsigned>(recording_->shapes->size())},{});
                 return;
@@ -150,6 +152,38 @@ public:
 __global__ void sum_mapped(const float* local, const float* remote, float* dst) {
     unsigned i=blockIdx.x*256+threadIdx.x;
     dst[i]=weight::scalar_float::bf16_round(local[i]+remote[i]);
+}
+
+__global__ void concat_halves(const float* local, const float* remote, float* dst,
+                              unsigned half_width, unsigned rank) {
+    unsigned i=blockIdx.x*256+threadIdx.x;
+    unsigned row=i/half_width, col=i%half_width;
+    const float* left=rank ? remote : local;
+    const float* right=rank ? local : remote;
+    dst[row*(half_width*2)+col]=left[i];
+    dst[row*(half_width*2)+half_width+col]=right[i];
+}
+
+__global__ void pack_shortlist(const float* scores, const unsigned* ids, float* dst, unsigned count) {
+    unsigned i=blockIdx.x*256+threadIdx.x;
+    if (i<count) {
+        dst[i]=scores[i];
+        reinterpret_cast<unsigned*>(dst+count)[i]=ids[i];
+    }
+}
+
+__global__ void unpack_shortlist(const float* local, const float* remote,
+                                 float* scores, unsigned* ids, unsigned rows, unsigned k) {
+    unsigned i=blockIdx.x*256+threadIdx.x;
+    unsigned total=rows*k;
+    if (i<total) {
+        unsigned r=i/k, c=i%k;
+        unsigned base=r*(k*2);
+        scores[base+c]=local[i];
+        ids[base+c]=reinterpret_cast<const unsigned*>(local+total)[i];
+        scores[base+k+c]=remote[i];
+        ids[base+k+c]=reinterpret_cast<const unsigned*>(remote+total)[i];
+    }
 }
 
 __global__ void row_peak(const float* x, unsigned width, float* peaks) {

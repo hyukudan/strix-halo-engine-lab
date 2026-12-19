@@ -44,7 +44,8 @@ inline constexpr unsigned chunks=64;
 // Each CTA owns a row or chunk. Break score ties by original token id.
 template<bool Merge=false>
 __global__ void shortlist(float* logits, unsigned n, float multiplier, float cap,
-                          unsigned* ids, float* unary, const unsigned* source=nullptr, unsigned* failure=nullptr) {
+                          unsigned* ids, float* unary, const unsigned* source=nullptr, unsigned* failure=nullptr,
+                          unsigned id_offset=0) {
     if (failure && !blockIdx.x && !blockIdx.y && !threadIdx.x) *failure=0;
     unsigned t=threadIdx.x;
     __shared__ float scores[256];
@@ -58,7 +59,7 @@ __global__ void shortlist(float* logits, unsigned n, float multiplier, float cap
         logits+=(blockIdx.x+1)*n+base;
         n=n*(blockIdx.y+1)/gridDim.y-base;
     }
-    auto token=[&](unsigned j) { return Merge ? source[j] : base+j; };
+    auto token=[&](unsigned j) { return Merge ? source[j] : id_offset+base+j; };
     if constexpr (!Merge) {
         if (cap > 0.F || multiplier != 1.F) {
             for (unsigned j=t; j<n; j+=256) {
