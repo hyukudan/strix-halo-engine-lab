@@ -1288,7 +1288,7 @@ static int run_decode_entry(
             "  --pair-mode auto|replica|split|disaggregate (server config: pair_mode)\n"
             "  --pair-form auto|single|replica|layer-pair-serve|tp2-resident (server config: pair_form)\n"
             "  --profile exact|fast|turbo|quality (default EXACT for identified Qwen4-35B-A3B, FAST otherwise)\n"
-            "  --dflash DIR [--dflash-speculate | --dflash-score-only] (greedy MTP verification or serial scoring)\n"
+            "  --dflash DIR [--dflash-speculate | --dflash-score-only] (MTP window verification or serial scoring)\n"
             "  --allow-pending (benchmark runnable pending profile rows; unqualified)\n"
             "  --optimization-profile auto|manual (default auto, qualified checkpoint only)\n"
             "  --baseline / STRIX_BASELINE=1 (historical resolution, controlled defaults off)\n"

@@ -330,7 +330,10 @@ class GreedyArmSelector {
 public:
     enum Arm : std::size_t { mtp, block, plain };
     enum class Pricing { measured, deterministic };
-    explicit GreedyArmSelector(Pricing pricing) : pricing_(pricing), selector_(policy()) {
+    using Costs = std::array<double, 3>;
+    static constexpr Costs default_costs{2.0, 3.0, 1.0};
+    explicit GreedyArmSelector(Pricing pricing, Costs costs = default_costs)
+        : pricing_(pricing), costs_(costs), selector_(policy()) {
         selector_.add("mtp");
         selector_.add("block");
         selector_.add("plain");
@@ -342,8 +345,7 @@ public:
     void finish(Arm arm, std::span<const std::uint32_t> emitted, double wall_ms) {
         // Frozen relative work units: one target pass plus a short predictor
         // chain or a wider block pass. No device timings enter this prior.
-        constexpr std::array<double, 3> work{2.0, 3.0, 1.0};
-        const double price = pricing_ == Pricing::deterministic ? work[arm] : 0.0;
+        const double price = pricing_ == Pricing::deterministic ? costs_[arm] : 0.0;
         selector_.end_pass(arm, emitted, std::max(wall_ms, 1e-9), {}, arm != plain, price);
     }
     [[nodiscard]] const ArmSelector& selector() const noexcept { return selector_; }
@@ -365,6 +367,7 @@ private:
         return c;
     }
     Pricing pricing_;
+    Costs costs_;
     ArmSelector selector_;
 };
 

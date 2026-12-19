@@ -478,6 +478,17 @@ public:
     // Ids of the last pass that wait for the next cycle (0: none; the next cycle drafts).
     [[nodiscard]] std::size_t carry_waiting() const noexcept { return tail_armed_ ? tail_.size() : 0U; }
 
+    bool sampling(double temperature, std::uint64_t key, bool selected = false) override {
+        // The outer selector already owns competition. Rejection sampling must
+        // never change its proposal source in response to wall-clock jitter.
+        external_choice_ = selected || temperature > 0;
+        if constexpr (requires { ops_.sampling(temperature, key); }) {
+            if (temperature > 0) drop_carry();
+            return ops_.sampling(temperature, key);
+        }
+        return temperature == 0;
+    }
+
     void propose(std::uint32_t pending, std::uint64_t position, std::uint32_t depth,
                  spec::BlockProposal& out) override {
         out.clear();
@@ -492,7 +503,7 @@ public:
         if (adaptation_.enabled && timed_ && position != last_end_) restart_adaptation();
         bool gear_limited = false;
         // The owner's arm holds the cycles (or is being probed): its own drafts run this one.
-        if (arbiter_ && !arbiter_->block_turn()) {
+        if (!external_choice_ && arbiter_ && !arbiter_->block_turn()) {
             drop_carry();
             ++stats_.yielded;
             return decline({});
@@ -539,12 +550,19 @@ public:
                 // A sampled pass owns its laws and calibrated prices. Never put its
                 // suffix into the id-only greedy carry.
                 const auto limit = std::min(depth, count);
-                out = ops_.draft_exact(limit, position + 1U);
-                if (out.tokens.size() > limit || out.q.size() != out.tokens.size() ||
-                    out.acceptance.size() != out.tokens.size())
-                    return fail("unaligned sampled block", out);
-                for (std::size_t j = 0; j < out.tokens.size(); ++j)
-                    if (!out.q[j].mass(out.tokens[j])) return fail("invalid sampled token", out);
+                bool exact = true;
+                if constexpr (requires { ops_.sampled(); }) {
+                    exact = ops_.sampled();
+                    if (!exact) ops_.draft(count, out.tokens, feedback_ ? &*feedback_ : nullptr);
+                }
+                if (exact) {
+                    out = ops_.draft_exact(limit, position + 1U);
+                    if (out.tokens.size() > limit || out.q.size() != out.tokens.size() ||
+                        out.acceptance.size() != out.tokens.size())
+                        return fail("unaligned sampled block", out);
+                    for (std::size_t j = 0; j < out.tokens.size(); ++j)
+                        if (!out.q[j].mass(out.tokens[j])) return fail("invalid sampled token", out);
+                }
             } else if constexpr (requires { ops_.draft(count, out.tokens, static_cast<DraftSurvivalCalibration*>(nullptr)); })
                 ops_.draft(count, out.tokens, feedback_ ? &*feedback_ : nullptr);
             else
@@ -704,7 +722,7 @@ private:
         if (adaptation_.enabled && followed && !continued) restart_adaptation();
         timed_ = !cycle.emitted.empty();
         last_end_ = cycle.position + cycle.emitted.size();
-        if (!arbiter_) return;
+        if (external_choice_ || !arbiter_) return;
         double now = 0.0;
         try {
             now = now_ms_ ? now_ms_()
@@ -768,6 +786,7 @@ private:
     RowAcceptance rows_;
     std::optional<DraftSurvivalCalibration> feedback_;
     std::optional<AsymmetricBurstController> gear_;
+    bool external_choice_ = false;
     std::optional<SourceArbiter> arbiter_;
     std::function<double()> now_ms_;
     bool timed_ = false;

@@ -1333,9 +1333,49 @@ void adaptive_sequence_reset() {
           "sequence: without the adaptive width the incumbent acceptance is kept");
 }
 
+void sampling_transition() {
+    struct Source {
+        double temperature = 0;
+        std::uint64_t key = 0;
+        bool sampling(double t, std::uint64_t seed) { temperature = t; key = seed; return true; }
+        bool sampled() const { return temperature > 0; }
+        unsigned max_depth() const { return 7; }
+        bool commit_through(std::uint64_t) { return true; }
+        std::string closed() const { return {}; }
+        void restart(unsigned, std::uint64_t) {}
+        void accept(std::span<const unsigned>) {}
+        void draft(unsigned count, std::vector<unsigned>& ids, strix::spec::DraftSurvivalCalibration*) {
+            ids.assign(count, 7U);
+        }
+        BlockProposal draft_exact(unsigned count, std::uint64_t first) {
+            BlockProposal out;
+            for (unsigned r = 0; r < count; ++r) {
+                out.tokens.push_back(static_cast<unsigned>((key >> 32) + first + r));
+                out.acceptance.push_back(0.75);
+                out.q.emplace_back(out.tokens.back());
+            }
+            return out;
+        }
+    };
+    BlockProposalController controller(Source{});
+    strix::spec::BlockProposer& binding = controller;
+    BlockProposal out;
+    for (double t : {0.0, 0.6, 1.0, 0.0}) {
+        binding.begin_sequence();
+        check(binding.sampling(t, 3ULL << 32), "sampling mode admitted");
+        binding.propose(1, 16, 7, out);
+        check(out.tokens.size() == 7 && out.acceptance.size() == 7, "full width transition");
+        if (t > 0)
+            check(out.q.size() == 7 && out.tokens.back() == 26 && out.q.back().mass(26) &&
+                  out.acceptance.front() == 0.75, "counter key, anchor and aligned laws");
+        else check(out.q.empty() && out.tokens.front() == 7, "greedy restored without laws");
+    }
+}
+
 }  // namespace
 
 int main() {
+    sampling_transition();
     ledger_rules();
     ledger_window_rules();
     producer_fence_rules();

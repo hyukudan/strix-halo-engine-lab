@@ -1,3 +1,4 @@
+#include "strix/spec/device_accept.hpp"
 #include "strix/serve/slot_windows.hpp"
 #include "../../../device/hip_cost_identity.hpp"
 #include "strix/env_flags.hpp"
@@ -162,6 +163,7 @@ struct HipMtpWindowVerifier::Impl {
     std::size_t external_first=SIZE_MAX;
     std::vector<double> external;
     bool timing_independent=false;
+    bool block_bound=false;
     HipMtpWindowVerificationPolicy::WindowAgreement agree_window;
     std::vector<float> sampled_logits;
     struct DeviceAccept {
@@ -260,9 +262,22 @@ struct HipMtpWindowVerifier::Impl {
                 if(!device_sampler) device_sampler=std::make_unique<HipTokenSamplerDevice>(static_cast<std::uint32_t>(vocabulary),8U);
                 std::vector<DeviceSampleRow> device_rows(n);
                 for(std::uint32_t r=0;r<n;++r) device_rows[r]={logits[r],first+r,r<drafts.size()?&drafts[r]:nullptr};
-                auto all=device_sampler->decide(*sampler,device_rows,stream);
+                std::vector<TokenDecision> all;
+                if(n>1U && n<=spec::sampled_window_max_rows && drafts.size()==n-1U &&
+                   eos.size()<=spec::sampled_window_max_stops && !sampler->coupled() &&
+                   !sampler->rng_digest() && spec::deferred_bonus_enabled()) {
+                    const DeviceSampleWindow batch{{sampler.get(),device_rows},eos};
+                    spec::SampledWindowResult result{};
+                    device_sampler->decide_windows({&batch,1U},{&result,1U},stream);
+                    if(result.keep) {
+                        for(std::uint32_t r=0;r+1U<result.keep;++r)
+                            all.push_back({drafts[r].token,true,true,false});
+                        all.push_back(result.last);
+                    }
+                }
+                if(all.empty()) all=device_sampler->decide(*sampler,device_rows,stream);
                 sampler->begin_window();
-                for(std::uint32_t r=0;r<n;++r) {
+                for(std::uint32_t r=0;r<all.size();++r) {
                     sampler->force_rejection(all[r],r); // test-only switch; a no-op by default
                     decisions.push_back(all[r]);sampler->count(all[r]);
                     if(!device_rows[r].draft || !all[r].accepted || std::find(eos.begin(),eos.end(),all[r].token)!=eos.end()) break;
@@ -1305,6 +1320,7 @@ void HipMtpWindowVerifier::clear_external_rows() noexcept {
     if(i.depth)i.depth->clear_external_rows();
 }
 void HipMtpWindowVerifier::set_external_width_adapt(bool enabled) noexcept {
+    impl_->block_bound=true;
     if(impl_->minp)impl_->minp->set_external_adaptive(enabled);
 }
 bool HipMtpWindowVerifier::worth_drafting(std::span<const float> probabilities,std::span<const float> runner_ups,
@@ -1422,13 +1438,23 @@ HipMtpVerifiedTargetRows HipMtpWindowVerifier::verify(SerialSessionContext& sess
     const bool pad=i.prefix && (i.min_probability>0.0F || i.survival);
     const auto room=capacity-session.next_position;
     const bool history=session.arithmetic_lineage.intervals.size()<i.maximum_history_intervals;
-    const bool survival=i.survival && probabilities.size()==candidates.size();
+    const bool fixed_sample=i.block_bound && sampler && !sampler->coupled() && i.prefix;
+    const bool survival=i.survival && !fixed_sample && probabilities.size()==candidates.size();
     Impl::Option* option=nullptr;Impl::Owner* owner=nullptr;
     if(resident) {
         require(!transaction && candidates.empty() && resident->position==session.next_position,
             "MTP resident verify requires the fixed greedy frontier");
         owner=i.owner_of(resident_rows(session,resident->count,budget));
         require(owner,"MTP resident window lost admission");
+    } else if(fixed_sample && !candidates.empty()) {
+        // The conditional-law planner already admitted the prefix. Cover it without
+        // a second timing-based cut or a choice based on the sampled suffix.
+        for(auto& o:i.owners) {
+            if(!history || !i.width_admitted(o.rows) || o.rows>room || o.rows>budget ||
+               (!pad && o.rows>candidates.size()+1U)) continue;
+            owner=&o;
+            if(o.rows>=candidates.size()+1U) break;
+        }
     } else if(survival) {
         option=i.survival_choose(probabilities,runner_ups,candidates.size(),[&](const Impl::Option& o){
             return i.width_admitted(o.owner->rows) && budget>=o.active && room>=o.owner->rows && history && !candidates.empty();});
@@ -1498,7 +1524,8 @@ HipMtpVerifiedTargetRows HipMtpWindowVerifier::verify(SerialSessionContext& sess
         // Sampled rows: decided in order from row 0 (the token at next_position + 1) until the first
         // row without a draft, a rejection, EOS or the budget; later rows are never accepted.
         if(sampler) capture->set_row_selection(i.sampled_selection(sampler,session.next_position+1U,capture->source_stream(),
-            active,std::min(active,budget),drafts,eos)); // padding rows are never decided
+            active,fixed_sample?std::min({active,budget,static_cast<std::uint32_t>(drafts.size()+1U)}):std::min(active,budget),
+            fixed_sample?drafts.first(std::min<std::size_t>(active-1U,drafts.size())):drafts,eos)); // padding rows are never decided
         else capture->set_row_selection({});
         if(transaction) capture->set_transaction_selection(i.transaction_selection(*transaction,capture->source_stream(),
             candidates,diagnostic?1U:active,budget,eos));

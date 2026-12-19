@@ -98,6 +98,8 @@ class BlockProposer {
 public:
     virtual ~BlockProposer() = default;
     // At most `depth` ids; `out` arrives cleared. Must not change target state.
+    // Bind the counter key for this pass. Zero temperature restores greedy selection.
+    virtual bool sampling(double temperature, std::uint64_t, bool = false) { return temperature == 0; }
     virtual void propose(std::uint32_t pending, std::uint64_t position, std::uint32_t depth, BlockProposal& out) = 0;
     virtual void committed(const BlockCycle& cycle) = 0;
     virtual void abandoned() noexcept = 0;
