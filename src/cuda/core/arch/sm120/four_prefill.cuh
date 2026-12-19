@@ -127,12 +127,16 @@ inline void project_four(const unsigned* codes, const void* scales, const __half
         else if (rows>8) launch.template operator()<2>();
         else launch.template operator()<1>();
     } else {
-        auto launch=[&]<unsigned F>() {
-            fractional_rows<F><<<dim3(n/64,(rows+8*F-1)/(8*F)),128,0,stream>>>(
+        // The transposed warp exposes twice as many independent warps
+        // for small grids. Wider projections benefit from weight reuse.
+        auto launch=[&]<unsigned F,bool Transpose=false>() {
+            constexpr unsigned channels=Transpose?32:64;
+            fractional_rows<F,Transpose><<<dim3(n/channels,(rows+8*F-1)/(8*F)),128,0,stream>>>(
                 reinterpret_cast<const unsigned char*>(codes),static_cast<const __half*>(scales),
                 offsets,static_cast<const float*>(input),output,width,rows,parts);
         };
         if (rows<=8) launch.template operator()<1>();
+        else if (n<=8192) launch.template operator()<2,true>();
         else launch.template operator()<2>();
     }
 }

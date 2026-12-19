@@ -109,10 +109,12 @@ void check_prefill() {
         sm::project_four<false>(w,scales,offsets,x,nullptr,y,n,k,rows,parts,1.F,nullptr);
         check(cudaDeviceSynchronize());
         if (std::memcmp(y,ref,rows*n*sizeof(float))) throw std::runtime_error("INT4 prefill mismatch");
-        check(cudaMemset(y,0,8*n*sizeof(float)));
-        sm::project_four<false>(w,scales,offsets,x,nullptr,y,n,k,8,parts,1.F,nullptr);
-        check(cudaDeviceSynchronize());
-        if (std::memcmp(y,ref,8*n*sizeof(float))) throw std::runtime_error("INT4 verify mismatch");
+        for (unsigned count : {1U,4U,8U,13U,16U}) {
+            check(cudaMemset(y,0,count*n*sizeof(float)));
+            sm::project_four<false>(w,scales,offsets,x,nullptr,y,n,k,count,parts,1.F,nullptr);
+            check(cudaDeviceSynchronize());
+            if (std::memcmp(y,ref,count*n*sizeof(float))) throw std::runtime_error("INT4 verify mismatch");
+        }
     }
     for (void* p : std::initializer_list<void*>{w,a,ws,as,scales,offsets,x,y,ref}) check(cudaFree(p));
 }
