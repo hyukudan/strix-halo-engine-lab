@@ -506,6 +506,9 @@ struct CudaDrafter::Impl {
     std::vector<std::uint8_t> member = std::vector<std::uint8_t>(vocab, 0U);
     DeviceBuffer<std::uint32_t> extra_ids{8192};
     DeviceBuffer<std::uint8_t> extra_rows;
+    // Allocating or freeing during sampled decode can fence a tier stream
+    // waiting for this host thread. One score row serves every Markov step.
+    DeviceBuffer<float> sampled_scores{vocab};
     DeviceBuffer<float> logits{static_cast<std::size_t>(block_size) * vocab}, logits_extra{static_cast<std::size_t>(block_size) * 8192};
     DeviceBuffer<float> markov{static_cast<std::size_t>(block_size) * markov_rank};
     DeviceBuffer<float> best_values{markov_blocks};
@@ -553,7 +556,7 @@ struct CudaDrafter::Impl {
                                  x, xn, qa, qan, q, o, low, y, block_entries, key_scratch, scores, route_weights,
                                  ids, r_experts, r_begins, r_rows, r_slots, r_order, r_low, r_counts, gate_out, up_out,
                                  act.codes, act.deltas, act.sums, raw, shared_out, shared_ws, extra_ids, extra_rows,
-                                 logits, logits_extra, markov, best_values, best_ids, confidence_out, params_dev, route_counts);
+                                 sampled_scores, logits, logits_extra, markov, best_values, best_ids, confidence_out, params_dev, route_counts);
         for (const auto& layer : stage) bytes += layer.device_bytes();
         bytes += saved_rings.size();
         return bytes;
@@ -1254,7 +1257,7 @@ void CudaDrafter::sample_markov(unsigned anchor, unsigned depth, CudaDraftTimes*
     const auto vocabulary_rows = vocabulary();
     std::vector<unsigned> ids(vocabulary_rows.size());
     for (unsigned j = 0; j < ids.size(); ++j) ids[j] = vocabulary_rows.id(j);
-    DeviceBuffer<float> scores(ids.size());
+    auto& scores = m.sampled_scores;
     std::vector<float> host(ids.size());
     HeadView h{m.logits.get(), m.core, 0U, m.logits_extra.get(), m.extra_capacity, m.params_dev.get(),
                0U, m.extra_ids.get(), m.transition_token_embedding.get(), m.markov_head.get(),
