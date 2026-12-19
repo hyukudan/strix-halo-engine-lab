@@ -61,7 +61,7 @@ __global__ void fractional_wmma(const unsigned* codes, const __half* scales,
 #pragma unroll
                 for (unsigned j=0; j<2; ++j) {
                     unsigned own=table[h][j];
-                    unsigned peer=__builtin_amdgcn_permlanex16(own,own,0x76543210U,0xfedcba98U,false,false);
+                    unsigned peer=__builtin_amdgcn_permlanex16(0,own,0x76543210U,0xfedcba98U,false,false);
                     table[h][j]=half_id ? peer : own;
                     table[h][j+2]=half_id ? own : peer;
                 }
@@ -71,8 +71,20 @@ __global__ void fractional_wmma(const unsigned* codes, const __half* scales,
                 using Words = unsigned __attribute__((ext_vector_type(4)));
                 Words words;
                 __builtin_memcpy(&words,codes+(base+chunk+tile)/8+half_id*4,sizeof(words));
-                // Keep all four word indices constant within each half-wave.
-                // This also exposes independent activation loads across K steps.
+                // Issue all four activation pairs before decoding the first
+                // word. For prefill keep the live set bounded to one K step.
+                Fragment primary[4], residual[4];
+                if constexpr (Panels==1) {
+                    const unsigned row=first+lane%16;
+                    const float* x=input+(p*k+chunk+tile)*rows+(row<rows ? row : 0)*16;
+#pragma unroll
+                    for (unsigned u=0; u<4; ++u) {
+                        __builtin_memcpy(&primary[u],x+16*u*rows,sizeof(Fragment));
+                        __builtin_memcpy(&residual[u],x+16*u*rows+8,sizeof(Fragment));
+                    }
+                    // Compiler scheduling fence only. No wave synchronization.
+                    __builtin_amdgcn_sched_barrier(0);
+                }
 #pragma unroll
                 for (unsigned u=0; u<4; ++u) {
                     unsigned c=chunk+tile+16*u;
@@ -97,7 +109,7 @@ __global__ void fractional_wmma(const unsigned* codes, const __half* scales,
 #pragma unroll
                         for (unsigned v=0; v<2; ++v) {
                             unsigned own=__builtin_amdgcn_perm(plane[1],plane[0],v ? 0x07030602U : 0x05010400U);
-                            unsigned other=__builtin_amdgcn_permlanex16(own,own,0x76543210U,0xfedcba98U,false,false);
+                            unsigned other=__builtin_amdgcn_permlanex16(0,own,0x76543210U,0xfedcba98U,false,false);
                             unsigned low=half_id ? other : own, high=half_id ? own : other;
                             __builtin_memcpy(reinterpret_cast<short*>(&b)+pair*4+v*2,&low,4);
                             __builtin_memcpy(reinterpret_cast<short*>(&b)+8+pair*4+v*2,&high,4);
@@ -105,10 +117,15 @@ __global__ void fractional_wmma(const unsigned* codes, const __half* scales,
                     }
 #pragma unroll
                     for (unsigned m=0; m<Panels; ++m) {
-                        unsigned row=first+m*16+lane%16;
-                        const float* x=input+(p*k+c)*rows+(row<rows ? row : 0)*16;
-                        __builtin_memcpy(&a,x,sizeof(a));
-                        __builtin_memcpy(&lo,x+8,sizeof(lo));
+                        if constexpr (Panels==1) {
+                            a=primary[u];
+                            lo=residual[u];
+                        } else {
+                            unsigned row=first+m*16+lane%16;
+                            const float* x=input+(p*k+c)*rows+(row<rows ? row : 0)*16;
+                            __builtin_memcpy(&a,x,sizeof(a));
+                            __builtin_memcpy(&lo,x+8,sizeof(lo));
+                        }
                         sum[m]=__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a,b,sum[m]);
                         sum[m]=__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(lo,b,sum[m]);
                     }
