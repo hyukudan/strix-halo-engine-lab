@@ -611,7 +611,17 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         m.rope_pinned.p[2U * W + r] = attn::rope_row(attn::RopeKind::compressed, row_pos[r] / 2U * 2U);
     }
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
-    if (m.native) m.native->hint_window({m.token_pinned.p, R});
+    if (m.native) {
+        if (!m.last_segments.empty()) {
+            std::uint64_t accepted_mask = 0ULL;
+            for (const auto& g : m.last_segments) {
+                for (std::uint32_t k = 0; k < g.count && g.first + k < 64U; ++k)
+                    accepted_mask |= std::uint64_t{1} << (g.first + k);
+            }
+            m.native->commit_deferred_admit_mask(accepted_mask);
+        }
+        m.native->hint_window({m.token_pinned.p, R});
+    }
     std::unique_lock<std::mutex> pass_lock;
     if (m.native && m.options.allow_graphs && !tail && !front_cut && !tr && !m.options.layer_timing && !run_ahead_step)
         pass_lock = m.native->prepare_pass(R);

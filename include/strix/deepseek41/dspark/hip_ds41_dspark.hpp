@@ -75,6 +75,8 @@ struct DeviceDrafterOptions {
     bool replicated_history = false;
     // Immutable device Q8_0 rows from the same base checkpoint, owned by the target.
     std::span<const std::uint8_t> shared_output{};
+    // Default for STRIX_DS41_DSPARK_BATCH_1PASS when unset in the environment.
+    bool default_batch_one_pass = false;
 };
 
 class DeviceDrafter {

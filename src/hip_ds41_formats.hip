@@ -1918,29 +1918,43 @@ void enqueue_short_b17(const GateUpView& gate, const RoutesProductView& down, vo
 static __global__ void route_probe_kernel(ResidentRoutesView view, unsigned width, const unsigned* ids,
                                           unsigned routes, const unsigned* counts, unsigned* exported,
                                           int* slots, tier::BailoutMailbox* mailbox, bool refresh) {
-    const unsigned i = threadIdx.x;
+    const unsigned tid = threadIdx.x;
     const unsigned layer = view.layer;
     if (refresh && !mailbox->misses[layer]) return;
     const unsigned n = counts[0];
-    const unsigned id = i < n ? ids[i] : n ? ids[0] : 0U;
-    // The export ABI takes a static nonzero length. Pad EP unions by
-    // repeating a local id. An empty union has no projection consumers.
-    if (!refresh && i < routes && exported) exported[i] = id;
-    bool missing = false;
-    if (i < n && i < routes && id < width) {
-        const auto key = view.unit_base[layer] + id;
-        const int slot = __hip_atomic_load(view.slot_of + key, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
-        slots[key] = slot;
-        missing = slot < 0;
+    const unsigned pad_id = n ? ids[0] : 0U;
+    unsigned local_misses = 0U;
+    bool any_missing = false;
+    for (unsigned i = tid; i < routes; i += blockDim.x) {
+        const unsigned id = i < n ? ids[i] : pad_id;
+        // The export ABI takes a static nonzero length. Pad EP unions by
+        // repeating a local id. An empty union has no projection consumers.
+        if (!refresh && exported) exported[i] = id;
+        if (i < n && id < width) {
+            const auto key = view.unit_base[layer] + id;
+            const int slot = __hip_atomic_load(view.slot_of + key, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+            slots[key] = slot;
+            if (slot < 0) {
+                ++local_misses;
+                any_missing = true;
+            }
+        }
     }
     if (refresh) return;
+    __shared__ unsigned wave_counts[2];
     __shared__ unsigned masks[2];
-    const auto mask = static_cast<unsigned>(__ballot(missing));
-    if ((i & 31U) == 0) masks[i >> 5U] = mask;
+    const auto mask = static_cast<unsigned>(__ballot(any_missing));
+    for (int offset = 16; offset > 0; offset /= 2)
+        local_misses += __shfl_xor(local_misses, offset, 32);
+    if ((tid & 31U) == 0U) {
+        masks[tid >> 5U] = mask;
+        wave_counts[tid >> 5U] = local_misses;
+    }
     __syncthreads();
-    if (i == 0) {
+    if (tid == 0U) {
+        const unsigned total_misses = wave_counts[0] + wave_counts[1];
         const auto bits = (static_cast<unsigned long long>(masks[1]) << 32U) | masks[0];
-        mailbox->misses[layer] = static_cast<std::uint8_t>(__popcll(bits));
+        mailbox->misses[layer] = static_cast<std::uint8_t>(total_misses > 255U ? 255U : total_misses);
         if (bits && !mailbox->miss_mask) {
             mailbox->layer = layer;
             mailbox->miss_mask = bits;

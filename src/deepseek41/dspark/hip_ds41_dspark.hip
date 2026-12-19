@@ -1854,6 +1854,10 @@ DeviceDrafter::DeviceDrafter(const Weights& weights, bool allow_graphs, const st
     : DeviceDrafter(weights, Options{.allow_graphs = allow_graphs, .shared_token_embd = borrowed_token_embd}) {}
 DeviceDrafter::DeviceDrafter(const Weights& weights, Options options) : impl_(std::make_unique<Impl>(weights, options)) {
     impl_->graphs &= options.allow_graphs;
+    impl_->bcfg = batch::parse_config(::strix::levers::raw("STRIX_DS41_DSPARK_BATCH_1PASS"),
+                                      ::strix::levers::raw("STRIX_DS41_DSPARK_BATCH_LANES"),
+                                      ::strix::levers::raw("STRIX_DS41_DSPARK_BATCH_WIDE"),
+                                      options.default_batch_one_pass);
 }
 DeviceDrafter::~DeviceDrafter() = default;
 std::uint64_t DeviceDrafter::next() const noexcept { return impl_->next; }
@@ -2087,7 +2091,8 @@ DeviceDrafter::Footprint DeviceDrafter::footprint(const Weights& w, std::uint32_
     // Impl::reserve_batch: the batched forward's scratch, sized by set_sequences
     if (const auto bc = batch::parse_config(::strix::levers::raw("STRIX_DS41_DSPARK_BATCH_1PASS"),
                                             ::strix::levers::raw("STRIX_DS41_DSPARK_BATCH_LANES"),
-                                            ::strix::levers::raw("STRIX_DS41_DSPARK_BATCH_WIDE"));
+                                            ::strix::levers::raw("STRIX_DS41_DSPARK_BATCH_WIDE"),
+                                            options.default_batch_one_pass);
         bc.one_pass && std::min(sequences, bc.pass_lanes) >= 2U) {
         const auto lanes = std::min(sequences, bc.pass_lanes);
         f.scratch += batch::scratch_bytes(lanes);

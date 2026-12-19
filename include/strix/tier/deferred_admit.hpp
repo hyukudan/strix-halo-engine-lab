@@ -148,6 +148,29 @@ public:
         }
     }
 
+    // Collect deduplicated, sorted cold units touched by rows where bit `r` of `row_mask` is set.
+    // If `max_units > 0`, truncates the sorted list to at most `max_units`.
+    [[nodiscard]] std::vector<DeferredUnit> collect_accepted_mask(std::uint64_t row_mask,
+                                                                  std::uint32_t max_units = 0) const {
+        std::vector<DeferredUnit> out;
+        if (!active_) return out;
+        const std::uint32_t limit = std::min<std::uint32_t>(rows_, 64U);
+        std::size_t total = 0;
+        for (std::uint32_t r = 0; r < limit; ++r) {
+            if ((row_mask & (std::uint64_t{1} << r)) != 0ULL) total += row_misses_[r].size();
+        }
+        out.reserve(total);
+        for (std::uint32_t r = 0; r < limit; ++r) {
+            if ((row_mask & (std::uint64_t{1} << r)) != 0ULL) {
+                out.insert(out.end(), row_misses_[r].begin(), row_misses_[r].end());
+            }
+        }
+        std::sort(out.begin(), out.end());
+        out.erase(std::unique(out.begin(), out.end()), out.end());
+        if (max_units > 0U && out.size() > max_units) out.resize(max_units);
+        return out;
+    }
+
     // Collect deduplicated, sorted cold units touched by rows [0, accepted_rows).
     // If `max_units > 0`, truncates the sorted list to at most `max_units`.
     [[nodiscard]] std::vector<DeferredUnit> collect_accepted(std::uint32_t accepted_rows,
@@ -165,6 +188,53 @@ public:
         out.erase(std::unique(out.begin(), out.end()), out.end());
         if (max_units > 0U && out.size() > max_units) out.resize(max_units);
         return out;
+    }
+
+    // Call between tokens (after ts_end / ts_dg_end_rows and verification).
+    // Commits only unique cold units touched by rows selected by `row_mask`
+    // and discards any cold units touched only by unselected rows.
+    template <class Context, class Unit = DefaultDeferredUnit>
+    bool commit_accepted_mask(Context* ctx, std::uint64_t row_mask, std::uint32_t max_units = 0) {
+        if (!active_ || !ctx) {
+            active_ = false;
+            rows_ = 0;
+            clear_rows();
+            return false;
+        }
+        if constexpr (!detail::has_ts_deferred_admit_commit<Context, Unit>()) {
+            (void)row_mask;
+            (void)max_units;
+            active_ = false;
+            rows_ = 0;
+            clear_rows();
+            return false;
+        } else {
+            const auto accepted = collect_accepted_mask(row_mask, max_units);
+            const auto all_unique = collect_accepted(rows_, 0U);
+            const std::uint64_t rejected_only =
+                all_unique.size() > accepted.size() ? static_cast<std::uint64_t>(all_unique.size() - accepted.size()) : 0ULL;
+
+            std::vector<Unit> payload;
+            payload.reserve(accepted.size());
+            for (const auto& u : accepted) {
+                Unit item{};
+                item.gated = u.gated;
+                item.unit = u.unit;
+                payload.push_back(item);
+            }
+            const bool ok = static_cast<int>(ts_dg_commit_admit(
+                                ctx, payload.empty() ? nullptr : payload.data(),
+                                static_cast<unsigned>(payload.size()))) == 0;
+            active_ = false;
+            rows_ = 0;
+            clear_rows();
+            if (ok) {
+                ++stats_.passes_committed;
+                stats_.units_committed += static_cast<std::uint64_t>(payload.size());
+                stats_.units_rejected_only += rejected_only;
+            }
+            return ok;
+        }
     }
 
     // Call between tokens (after ts_end / ts_dg_end_rows and verification).

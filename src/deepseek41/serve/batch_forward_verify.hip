@@ -9,6 +9,10 @@ void BatchForward::commit(std::uint32_t slot, std::uint32_t kept) {
     if (it == m.last_segments.end()) throw std::invalid_argument("deepseek41 batch forward: the slot had no rows in the last step");
     const auto g = *it;
     if (kept == 0U || kept > g.count) throw std::invalid_argument("deepseek41 batch forward: commit keeps 1..R rows of the slot");
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    if (m.native && m.last_segments.size() == 1U)
+        m.native->commit_deferred_admit(kept);
+#endif
     if (kept == g.count) return;
     auto& S = m.slots[slot];
     const std::uint32_t last = g.position + kept - 1U;

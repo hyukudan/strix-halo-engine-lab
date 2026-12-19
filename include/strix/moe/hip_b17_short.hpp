@@ -4,7 +4,7 @@
 #include "strix/hip_ds41_formats.hpp"
 
 namespace strix::moe_core {
-inline constexpr unsigned short_b17_rows = 8;
+inline constexpr unsigned short_b17_rows = 16;
 
 inline bool admits_short_b17(const hipDeviceProp_t& props) {
     using namespace strix::hip::arch;

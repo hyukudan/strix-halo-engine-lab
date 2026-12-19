@@ -198,6 +198,7 @@ public:
     void enqueue_end(void* stream);
     void retire_pass(unsigned rows, bool graphed);
     bool commit_deferred_admit(unsigned accepted_rows);
+    bool commit_deferred_admit_mask(std::uint64_t accepted_mask);
     void discard_deferred_admit();
     void decode(unsigned layer, const std::uint32_t* ids, unsigned rows,
                 ds41::GateUpView gate, ds41::RoutesProductView down, void* stream, bool pass = false, bool hits_only = false, bool misses_only = false);

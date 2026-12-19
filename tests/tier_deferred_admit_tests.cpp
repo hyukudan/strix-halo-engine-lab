@@ -216,6 +216,30 @@ void test_single_row_and_capacity_refusal_and_discard() {
     require(ctx.commit_calls == commits_before, "zero commit calls after capacity refusal");
 }
 
+void test_multi_slot_mask_and_r16() {
+    mock_new_ts::Ctx ctx;
+    strix::tier::DeferredAdmitTracker tracker(true);
+
+    // 16-row multi-slot pass: slot 0 owns rows [0..8), keeps [0..3); slot 1 owns rows [8..16), keeps [8..12).
+    require(tracker.begin_pass<mock_new_ts::Ctx, strix::tier::DeferredUnit>(&ctx, 16U), "begin R=16");
+    tracker.record_miss(0U, 0, 10);
+    tracker.record_miss(2U, 0, 11);
+    tracker.record_miss(4U, 0, 12);   // rejected in slot 0
+    tracker.record_miss(8U, 1, 20);
+    tracker.record_miss(11U, 1, 21);
+    tracker.record_miss(15U, 1, 22);  // rejected in slot 1
+
+    const std::uint64_t mask = ((1ULL << 3U) - 1ULL) | (((1ULL << 4U) - 1ULL) << 8U);
+    require(tracker.commit_accepted_mask<mock_new_ts::Ctx, strix::tier::DeferredUnit>(&ctx, mask), "commit mask R=16");
+    require(ctx.last_committed.size() == 4U, "only 4 accepted units committed");
+    require(ctx.last_committed[0] == (strix::tier::DeferredUnit{0, 10}), "slot0 row0");
+    require(ctx.last_committed[1] == (strix::tier::DeferredUnit{0, 11}), "slot0 row2");
+    require(ctx.last_committed[2] == (strix::tier::DeferredUnit{1, 20}), "slot1 row8");
+    require(ctx.last_committed[3] == (strix::tier::DeferredUnit{1, 21}), "slot1 row11");
+    require(tracker.stats().units_committed == 4U, "stats units_committed == 4");
+    require(tracker.stats().units_rejected_only == 2U, "stats units_rejected_only == 2");
+}
+
 void test_env_flag_gating() {
     set_env_var("STRIX_SPEC_DEFERRED_ADMIT", nullptr);
     require(!strix::tier::spec_deferred_admit_enabled(), "unset env must default OFF");
@@ -244,6 +268,7 @@ int main() {
     test_disabled_flag_makes_zero_calls();
     test_legacy_tierstream_noop();
     test_single_row_and_capacity_refusal_and_discard();
+    test_multi_slot_mask_and_r16();
     test_env_flag_gating();
 #if __has_include(<tierstream/ts.h>)
     test_real_tierstream_header_detection();
