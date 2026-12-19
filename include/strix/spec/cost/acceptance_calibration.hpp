@@ -30,6 +30,8 @@ class AcceptanceCalibration {
         std::array<Counts, bins> evidence{};
         std::array<double, bins> fitted{};
 
+        double observations = 0;
+
         Curve() {
             for (std::size_t i = 0; i < bins; ++i) {
                 fitted[i] = (static_cast<double>(i) + 0.5) / bins;
@@ -40,6 +42,7 @@ class AcceptanceCalibration {
         void observe(std::size_t bin, bool hit) {
             evidence[bin].hits += hit ? 1 : 0;
             ++evidence[bin].total;
+            ++observations;
             // Weighted pool-adjacent-violators, in increasing confidence order.
             struct Pool {
                 Counts counts;
@@ -74,6 +77,10 @@ class AcceptanceCalibration {
 
     using Positions = std::vector<Curve>;
     std::array<std::array<Positions, entropy_bins>, 4> curves_;
+    // A greedy match is a comparison of two modes. The draft probability
+    // of its mode can be small even when the target picks the same token.
+    // Share verified outcomes across positions to inform sparse bins.
+    Counts greedy_{1, 2};
     bool frozen_ = false;
 
 public:
@@ -87,8 +94,13 @@ public:
     [[nodiscard]] double predict(double temperature, std::size_t position, DraftFeatures q) const {
         const auto& positions = curves_[band(temperature)][bucket(q.entropy, entropy_bins)];
         const auto bin = bucket(q.confidence, bins);
-        if (position >= positions.size()) return (static_cast<double>(bin) + 0.5) / bins;
-        return positions[position].fitted[bin];
+        const double local = position < positions.size() ? positions[position].fitted[bin]
+                                                         : (static_cast<double>(bin) + 0.5) / bins;
+        if (temperature != 0) return local;
+        // Treat pooled accuracy as two extra observations while a position
+        // is sparse. Use one weight per curve to retain monotonicity.
+        const double seen = position < positions.size() ? positions[position].observations : 0;
+        return local + 2 / (4 + seen) * (greedy_.mean() - local);
     }
 
     // Pass exactly the verified window after the round. The suffix beyond the
@@ -101,6 +113,10 @@ public:
         for (const auto q : verified.first(seen)) {
             bucket(q.entropy, entropy_bins);
             bucket(q.confidence, bins);
+        }
+        if (temperature == 0) {
+            greedy_.hits += static_cast<double>(accepted);
+            greedy_.total += static_cast<double>(seen);
         }
         for (std::size_t j = 0; j < seen; ++j) {
             const auto q = verified[j];

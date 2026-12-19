@@ -59,8 +59,14 @@ __global__ void shortlist(float* logits, unsigned n, float multiplier, float cap
         n=n*(blockIdx.y+1)/gridDim.y-base;
     }
     auto token=[&](unsigned j) { return Merge ? source[j] : base+j; };
-    if constexpr (!Merge)
-        for (unsigned j=t; j<n; j+=256) logits[j]=cap*tanhf(logits[j]*multiplier/cap);
+    if constexpr (!Merge) {
+        if (cap > 0.F || multiplier != 1.F) {
+            for (unsigned j=t; j<n; j+=256) {
+                const float scaled=logits[j]*multiplier;
+                logits[j]=cap > 0.F ? cap*tanhf(scaled/cap) : scaled;
+            }
+        }
+    }
     __syncthreads();
     for (unsigned k=0; k<16; ++k) {
         float best=-1e30F;

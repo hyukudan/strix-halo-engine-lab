@@ -281,14 +281,13 @@ class Engine final : public serve::GenerationEngine, public df::Target {
     void embed(std::uint32_t token, std::span<float> row) override {
         if (token >= vocab || row.size()!=hidden) throw std::invalid_argument("Muse token");
         unpack(model_,plan_.nvfp4,std::string(root)+"embed_tokens",token*hidden,row);
-        rms(row,1e-5F);
     }
     std::uint32_t vocab_out() const override { return vocab; }
     void head(std::span<const float> x, std::uint32_t rows, std::span<float> logits) override {
         if (!rows || rows>block || x.size()!=rows*hidden || logits.size()!=rows*vocab)
             throw std::invalid_argument("Muse head dimensions");
         const auto raw = project("lm_head",Vec(x.begin(),x.end()),rows);
-        for (std::size_t i=0; i<raw.size(); ++i) logits[i] = plan_.logit(raw[i]);
+        std::copy(raw.begin(),raw.end(),logits.begin());
     }
 
     struct Workspace {
@@ -452,12 +451,12 @@ class Engine final : public serve::GenerationEngine, public df::Target {
             op::norm<<<rows,256,0,stream>>>(post?y:x,post?x:y,weights,hidden,
                 post?1e-8F:1e-5F,centered,post,1);
         };
-        auto embed_device = [&](unsigned count) {
+        auto embed_device = [&](unsigned count, bool target) {
             auto embed_name=std::string(root)+"embed_tokens";
             op::embedding<<<dim3(hidden/256,count),256,0,stream>>>(w.command.data()+1,
                 ptr(embed_name+(nv?".weight":".weight_packed")),ptr(embed_name+".weight_scale"),
                 offsets(embed_name),outer(embed_name),x,hidden);
-            op::norm<<<count,256,0,stream>>>(x,x,nullptr,hidden,1e-5F,false,false,1);
+            if (target) op::norm<<<count,256,0,stream>>>(x,x,nullptr,hidden,1e-5F,false,false,1);
         };
         auto assistant_step = [&](bool context) {
             const unsigned count=context?rows:block;
@@ -480,7 +479,7 @@ class Engine final : public serve::GenerationEngine, public df::Target {
                 project_draft("fc",w.taps.data(),x,5*hidden,hidden);
                 normalize_draft("hidden_norm",x,y);
             } else {
-                embed_device(block);
+                embed_device(block,false);
             }
             constexpr unsigned slots=2048+scratch;
             for (unsigned l=0; l<5; ++l) {
@@ -536,13 +535,14 @@ class Engine final : public serve::GenerationEngine, public df::Target {
             normalize_draft("norm",x,y);
             linear("lm_head",y,output_.data(),hidden,vocab,false,false,block);
             dense("candidate_selector.hidden_projection.weight",y,w.selector.data(),256);
+            // The assistant scores raw head logits before adding the selector correction.
             if (wmma_) {
                 df::packed::shortlist<<<dim3(block-1,df::packed::chunks),256,0,stream>>>(
-                    output_.data(),vocab,plan_.multiplier,plan_.cap,w.chunk_ids.data(),w.chunk_scores.data());
+                    output_.data(),vocab,1.F,0.F,w.chunk_ids.data(),w.chunk_scores.data());
                 df::packed::shortlist<true><<<block-1,256,0,stream>>>(w.chunk_scores.data(),
                     df::packed::chunks*16,1,1,w.candidates.data(),w.unary.data(),w.chunk_ids.data(),w.failure.data());
-            } else df::packed::shortlist<<<block-1,256,0,stream>>>(output_.data(),vocab,plan_.multiplier,
-                plan_.cap,w.candidates.data(),w.unary.data(),nullptr,w.failure.data());
+            } else df::packed::shortlist<<<block-1,256,0,stream>>>(output_.data(),vocab,1.F,
+                0.F,w.candidates.data(),w.unary.data(),nullptr,w.failure.data());
             if (!selector) df::packed::select_path<<<1,512,0,stream>>>(w.candidates.data(),w.unary.data(),w.selector.data(),
                 bits("candidate_selector.predecessor_codebook"),bits("candidate_selector.successor_codebook"),
                 w.command.data()+1);
@@ -588,7 +588,7 @@ class Engine final : public serve::GenerationEngine, public df::Target {
         auto step = [&] {
             if (proposals && !peer_) assistant_step(false);
             unsigned heads=peer_?16:32, kv=peer_?1:2, ff=peer_?9984:19968;
-            embed_device(rows);
+            embed_device(rows,true);
 
             auto cache=w.kv.data();
             for (unsigned l=0; l<52; ++l) {
@@ -715,7 +715,11 @@ class Engine final : public serve::GenerationEngine, public df::Target {
         }
         const unsigned qw = peer_ ? 2048 : 4096, kw = peer_ ? 128 : 256;
         Vec x(rows*hidden);
-        for (unsigned r=0; r<rows; ++r) embed(ids[r],std::span<float>(x).subspan(r*hidden,hidden));
+        for (unsigned r=0; r<rows; ++r) {
+            auto row=std::span<float>(x).subspan(r*hidden,hidden);
+            embed(ids[r],row);
+            rms(row,1e-5F);
+        }
         if (draft_) taps_.resize(rows*5*hidden);
         for (unsigned l=0; l<52; ++l) {
             const auto& layer = plan_.layers[l];
@@ -770,6 +774,7 @@ class Engine final : public serve::GenerationEngine, public df::Target {
         normalize(x,std::string(root)+"norm",false,false);
         Vec logits(rows*vocab);
         head(x,rows,logits);
+        for (auto& value : logits) value=plan_.logit(value);
         Tokens selected;
         for (unsigned r=0; r<rows; ++r) {
             auto begin = logits.begin()+r*vocab;
