@@ -175,6 +175,7 @@ inline Prime prime_stages(Forward& f, const std::vector<std::uint32_t>& prompt, 
     ops.seam = [&f](strix::pair::PipeFrame& fr, bool save, std::size_t bytes) { fr.staging->copy(save, 0, f.range_seam(), bytes); };
     ops.fence = [&f] { f.sync(); };
     {
+        const bool delivery_verified = strix::pair::agreed_delivery_verified(t);  // negotiate raw before LinkMux starts its reader
         strix::pair::LinkMux mux([&t](std::span<const std::byte> d) { t.send(d); }, [&t](std::span<std::byte> d) { t.receive(d); },
                                  [&t](const std::string& why) { t.abort(why); }, 2U, std::size_t{16} << 20U);
         const auto channel = [&mux](std::uint32_t ch) {
@@ -185,7 +186,7 @@ inline Prime prime_stages(Forward& f, const std::vector<std::uint32_t>& prompt, 
         strix::pair::PipeOptions po;
         po.validate = layers::stage_validator(identity, map, W, row_bytes);
         po.profile_label = "hy4-stage-prime";
-        po.delivery_verified = strix::pair::agreed_delivery_verified(t);  // negotiated, both ranks the same
+        po.delivery_verified = delivery_verified;  // negotiated, both ranks the same
         auto pipes = std::make_unique<strix::pair::StagePipes>(
             rank, map, chunks.size(), channel(0U), channel(1U), std::move(po), [stream, W, row_bytes] {
                 return strix::pair::make_hip_pipe_staging(std::size_t{W} * row_bytes, [stream] { return stream; });
