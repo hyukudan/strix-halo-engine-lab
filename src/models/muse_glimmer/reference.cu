@@ -3,6 +3,7 @@
 #endif
 #ifdef STRIX_PACKED_ROWS_SM120
 #include "cuda/core/arch/sm120/four_prefill.cuh"
+#include "cuda/core/arch/sm120/four_lt.cuh"
 #include "cuda/core/arch/sm120/gqa_rows.cuh"
 #include <cstdio>
 #endif
@@ -144,6 +145,7 @@ class Engine final : public serve::GenerationEngine, public df::Target {
     bool poisoned_ = false;
     std::map<std::pair<std::string,unsigned>,gpu::BasicStepGraph<>> graphs_;
     std::uint64_t graph_launches_ = 0;
+    std::uint64_t selector_launches_ = 0, prompt_launches_ = 0;
     std::unique_ptr<df::Drafter> draft_;
     std::array<ReferenceCache,52> cache_;
     Vec taps_;
@@ -297,15 +299,23 @@ class Engine final : public serve::GenerationEngine, public df::Target {
 #if defined(__HIPCC__)
         dist::MappedReduction::Graph direct_single, direct_verify, direct_speculative;
 #endif
+#ifdef STRIX_PACKED_ROWS_SM120
+        std::unique_ptr<strix::cuda::core::nvfp4::sm120::FourLtRows> lt;
+#endif
         gpu::BasicStepGraph<> single, verify, speculative, propose;
         gpu::BasicStepGraph<> verify_four, selector_graph, prompt_graph;
 #ifdef STRIX_PACKED_ROWS_SM120
+        gpu::Buffer<strix::cuda::core::sm120::PartialAttention> partial;
         // The combined graph writes draft IDs into the command buffer. Keep
         // it distinct from a target-only replay at the same width.
         std::array<gpu::BasicStepGraph<>,block> partial_verify, partial_speculative;
 #endif
-        explicit Workspace(unsigned length, bool draft)
-            : draft_cache(draft?5*(2048+scratch)*2048:0), capacity(length), kv((39ULL*(2048+scratch)+13ULL*length)*512) {}
+        explicit Workspace(unsigned length, bool draft, bool tensor=false)
+            : draft_cache(draft?5*(2048+scratch)*2048:0), capacity(length), kv((39ULL*(2048+scratch)+13ULL*length)*512)
+#ifdef STRIX_PACKED_ROWS_SM120
+            , partial(tensor ? 32*block*strix::cuda::core::sm120::kv_splits : 0)
+#endif
+            { (void)tensor; }
     };
     std::shared_ptr<Resident> packed_draft_;
     df::Config draft_config_;
@@ -351,7 +361,11 @@ class Engine final : public serve::GenerationEngine, public df::Target {
             if (global>0 && n%64==0 && width%64==0) {
                 auto packed=reinterpret_cast<unsigned char*>(input_.data());
                 auto blocks=packed+count*width/2;
-                op::quantize<<<count*width/16,16,0,stream>>>(src,nullptr,16,global,packed,blocks);
+                strix::cuda::core::nvfp4::sm120::pack_groups<<<(count*width/2+127)/128,128,0,stream>>>(
+                    src,packed,blocks,count*width/2,global);
+                if (w.lt && w.lt->project(matrix.tensor(name+".weight").data(),
+                    matrix.tensor(name+".weight_scale").data(),packed,blocks,dst,n,width,count,
+                    global*globals.at(name+".weight_scale_2"),stream)) return;
                 strix::cuda::core::nvfp4::sm120::project_four<true>(
                     reinterpret_cast<const unsigned*>(matrix.tensor(name+".weight").data()),
                     matrix.tensor(name+".weight_scale").data(),nullptr,packed,
@@ -470,6 +484,12 @@ class Engine final : public serve::GenerationEngine, public df::Target {
                 op::store_heads<<<dim3(heads+8,count),64,0,stream>>>(w.q.data(),w.k.data(),w.v.data(),
                     cache,w.command.data(),slots,heads,8,draft_config_.rope_theta,false);
                 if (context) continue;
+#ifdef STRIX_PACKED_ROWS_SM120
+                if (tensor_)
+                    strix::cuda::core::sm120::split_attention(w.q.data(),nullptr,cache,w.command.data(),
+                        slots,2048,32,8,block,block,w.partial.data(),stream);
+                else
+#endif
                 op::causal_gate<<<dim3(32,block),32,0,stream>>>(w.q.data(),nullptr,cache,
                     w.command.data(),slots,2048,32,8,block);
                 project_draft(att+"o_proj",w.q.data(),y,4096,hidden);
@@ -496,7 +516,8 @@ class Engine final : public serve::GenerationEngine, public df::Target {
             // Export all predecessor-conditioned scores before drawing the first candidate.
             // A greedy predecessor path cannot supply q after a sampled branch.
             auto prepare=[&] { assistant_step(false); };
-            if (!w.selector_graph.try_launch_resident(stream,block,prepare,block)) prepare();
+            if (w.selector_graph.try_launch_resident(stream,block,prepare,block)) ++selector_launches_;
+            else prepare();
             auto bits = [&](const char* key) {
                 return reinterpret_cast<const unsigned short*>(packed_draft_->tensor(key).data());
             };
@@ -548,7 +569,13 @@ class Engine final : public serve::GenerationEngine, public df::Target {
                 op::store_heads<<<dim3(heads+kv,rows),64,0,stream>>>(w.q.data(),w.k.data(),w.v.data(),
                     cache,w.command.data(),capacity,heads,kv,layer.theta,!nv && !layer.window);
 #ifdef STRIX_PACKED_ROWS_SM120
-                if (wide_ && rows>=64)
+                if (tensor_ && rows<=block)
+                    strix::cuda::core::sm120::split_attention(w.q.data(),w.gate.data(),cache,w.command.data(),
+                        capacity,layer.window,heads,kv,rows,0,w.partial.data(),stream);
+                else if (tensor_ && wide_ && rows>=64)
+                    strix::cuda::core::sm120::tensor_attention<<<dim3(heads,(rows+63)/64),128,0,stream>>>(
+                        w.q.data(),w.gate.data(),cache,w.command.data(),capacity,layer.window,heads,kv,rows);
+                else if (wide_ && rows>=64)
                     strix::cuda::core::sm120::causal_rows<<<dim3(heads,(rows+15)/16),256,0,stream>>>(
                         w.q.data(),w.gate.data(),cache,w.command.data(),capacity,layer.window,heads,kv,rows);
                 else
@@ -564,10 +591,17 @@ class Engine final : public serve::GenerationEngine, public df::Target {
                 op::swiglu<<<rows*ff/256,256,0,stream>>>(w.gate.data(),w.up.data());
                 linear(prefix+"mlp.down_proj",w.gate.data(),y,ff,hidden,true);
                 norm(prefix+"post_feedforward_layernorm",true);
-                if (packed_draft_ && l%12==1)
+                if (packed_draft_ && l%12==1) {
+#ifdef STRIX_PACKED_ROWS_SM120
+                    constexpr auto bytes=hidden*sizeof(float);
+                    gpu::check(cudaMemcpy2DAsync(w.taps.data()+(l/12)*hidden,5*bytes,x,bytes,
+                        bytes,rows,cudaMemcpyDeviceToDevice,stream),"draft tap rows");
+#else
                     for (unsigned r=0; r<rows; ++r)
                         gpu::copy(w.taps.data()+(5*r+l/12)*hidden,x+r*hidden,
                                   hidden*sizeof(float),gpu::device_to_device,stream);
+#endif
+                }
             }
             if (rank_) return;
             norm(std::string(root)+"norm",false,false);
@@ -598,6 +632,7 @@ class Engine final : public serve::GenerationEngine, public df::Target {
             launched=graph.try_launch_resident(stream,rows,step,block);
         }
 #endif
+        if (launched && rows==prompt_tile) ++prompt_launches_;
         if (launched) ++graph_launches_;
         else step();
         if (!rank_) gpu::copy(result.data(),w.result.data(),result.size()*sizeof(unsigned),gpu::device_to_host,stream);
@@ -791,8 +826,15 @@ public:
 #ifdef STRIX_PACKED_ROWS_SM120
             if (!prices_[1]) need=std::max(need,static_cast<unsigned>(job.prompt.size())+block);
 #endif
-            if (!work_ || work_->capacity<need) work_=std::make_unique<Workspace>(std::max(4096U,need),bool(packed_draft_));
+            if (!work_ || work_->capacity<need) work_=std::make_unique<Workspace>(std::max(4096U,need),bool(packed_draft_),tensor_);
         }
+#ifdef STRIX_PACKED_ROWS_SM120
+        if (device_target_ && wide_ && tensor_ && plan_.nvfp4 && job.prompt.size()>=prompt_tile && !work_->lt) {
+            using Plans=strix::cuda::core::nvfp4::sm120::FourLtRows;
+            work_->lt.reset(new Plans(prompt_tile,{{4096,hidden},{256,hidden},{hidden,4096},
+                {19968,hidden},{hidden,19968},{hidden,5*hidden},{1024,hidden}}));
+        }
+#endif
         if (packed_draft_) {
             if (job.stop_tokens.size()>vocab) throw std::invalid_argument("too many stop tokens");
             Tokens stops{static_cast<unsigned>(job.stop_tokens.size())};
@@ -801,7 +843,7 @@ public:
         }
         if (job.on_admitted) job.on_admitted();
         serve::GenerationStats stats;
-        graph_launches_ = 0;
+        graph_launches_ = selector_launches_ = prompt_launches_ = 0;
         const auto begin = Clock::now();
         if (draft_) draft_->truncate(0);
         const auto prompt = std::span<const std::uint32_t>(job.prompt);
@@ -949,6 +991,8 @@ public:
             emit.assign(predictions.begin(),predictions.begin()+kept);
         }
         stats.decode_ms = std::chrono::duration<double,std::milli>(Clock::now()-decode).count();
+        if (planned) stats.engine_extra.emplace_back("selector_graph_launches",std::to_string(selector_launches_));
+        if (wide_) stats.engine_extra.emplace_back("prompt_graph_launches",std::to_string(prompt_launches_));
         if (planned) stats.engine_extra.emplace_back("suffix_proposed",std::to_string(suffix_rows));
         stats.engine_extra.emplace_back(device_target_?"target_graph_launches":"projection_graph_launches",std::to_string(graph_launches_));
         return stats;

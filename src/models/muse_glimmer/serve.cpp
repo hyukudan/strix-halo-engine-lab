@@ -190,7 +190,7 @@ int main(int argc, char** argv) try {
     }
     if (!prices[1] && draft.empty())
         throw std::invalid_argument("--window-ms auto requires a drafter");
-    std::cerr << (tensor?"Muse experimental tensor v1, ":"Muse BASE, ") << slots << " slot(s), draft "
+    std::cerr << (tensor?"Muse experimental tensor v2, ":"Muse BASE, ") << slots << " slot(s), draft "
               << (draft.empty() ? "off" : draft.string()) << '\n';
     if ((adaptive || wide) && !device_target) throw std::invalid_argument("device options require --device-target");
     if (tensor && (!device_target || tier!="turbo"))
@@ -210,8 +210,8 @@ int main(int argc, char** argv) try {
     config.reasoning_closure_suffix = "<|start|>assistant";
     if (tensor) {
         config.reference_class = "TURBO";
-        config.engine_description += " (experimental CUDA tensor v1, unqualified)";
-        std::cerr << "experimental CUDA tensor v1, quality gate pending\n";
+        config.engine_description += " (experimental CUDA tensor v2, unqualified)";
+        std::cerr << "experimental CUDA tensor v2, quality gate pending\n";
     } else if (tier!="exact") {
         config.engine_description += " (no qualified speed levers, using BASE arithmetic)";
         std::cerr << tier << ": no qualified speed levers, using BASE arithmetic\n";

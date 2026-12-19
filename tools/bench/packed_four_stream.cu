@@ -4,6 +4,7 @@
 #include "cuda/core/arch/sm120/four_prefill.cuh"
 #ifdef STRIX_BENCH_CUBLASLT
 #include "cuda/core/arch/sm120/four_lt.cuh"
+#include <optional>
 #endif
 #define BENCH_NATIVE_FP4
 #endif
@@ -32,7 +33,7 @@ T* upload(const std::vector<T>& data) {
 
 // Logical bytes count a matrix once per launch, even when a smaller
 // physical tile reads it several times. Use different inputs for every row.
-template<bool Nv, unsigned Rows, bool Native=false, bool Lt=false>
+template<bool Nv, unsigned Rows, bool Native=false, unsigned Lt=0>
 void run() {
     constexpr unsigned k=6656, n=65536, groups=n*k/256;
     int device=0;
@@ -44,7 +45,7 @@ void run() {
 #endif
     check(GPU(GetDeviceProperties)(&prop,device));
     std::printf("%s K=%u N=%u R=%u %s\n",prop.name,k,n,Rows,
-        Lt?"NVFP4 Lt BF16 output":Native?(Nv?"NVFP4 W4A4":"fractional INT4 MMA"):Nv?"NVFP4 W4A16":"fractional INT4");
+        Lt==2?"NVFP4 Lt staged":Lt?"NVFP4 Lt BF16 output":Native?(Nv?"NVFP4 W4A4":"fractional INT4 MMA"):Nv?"NVFP4 W4A16":"fractional INT4");
     std::vector<unsigned> data(n*k/8);
     unsigned seed=42;
     for (auto& word:data) word=seed=1664525U*seed+1013904223U;
@@ -68,8 +69,13 @@ void run() {
     auto y=upload(std::vector<float>(n*Rows));
 #ifdef STRIX_BENCH_CUBLASLT
     strix::cuda::core::nvfp4::sm120::FourLt plan;
+    std::optional<strix::cuda::core::nvfp4::sm120::FourLtRows> staged;
     void* workspace=nullptr;
-    if constexpr (Lt) {
+    if constexpr (Lt==2) {
+        using Shape=std::pair<unsigned,unsigned>;
+        staged.emplace(Rows,std::initializer_list<Shape>{{n,k}});
+    }
+    if constexpr (Lt==1) {
         constexpr size_t bytes=64U<<20;
         check(cudaMalloc(&workspace,bytes));
         plan.prepare(n,k,Rows,scales,blocks,bytes);
@@ -77,7 +83,12 @@ void run() {
 #endif
     auto launch=[&] {
 #ifdef STRIX_BENCH_CUBLASLT
-        if constexpr (Lt) {
+        if constexpr (Lt==2) {
+            if (!staged->project(codes,scales,a,blocks,y,n,k,Rows,1.F,nullptr))
+                throw std::runtime_error("unplanned FP4 shape");
+            return;
+        }
+        if constexpr (Lt==1) {
             plan.run(codes,a,y,workspace,nullptr);
             return;
         }
@@ -97,7 +108,7 @@ void run() {
     std::vector<float> result(n*Rows);
     check(GPU(Memcpy)(result.data(),y,result.size()*sizeof(float),GPU(MemcpyDeviceToHost)));
 #ifdef STRIX_BENCH_CUBLASLT
-    if constexpr (Lt) {
+    if constexpr (Lt==1) {
         std::vector<__nv_bfloat16> bf(n*Rows);
         check(cudaMemcpy(bf.data(),y,bf.size()*sizeof(bf[0]),cudaMemcpyDeviceToHost));
         for (unsigned i=0;i<n*Rows;++i) result[i]=__bfloat162float(bf[i]);
@@ -129,7 +140,7 @@ void run() {
                     ms/50,bytes*50.0/ms/1e6,100.0*n*k*Rows/ms/1e9);
     }
 #ifdef STRIX_BENCH_CUBLASLT
-    if constexpr (Lt) check(cudaFree(workspace));
+    if constexpr (Lt==1) check(cudaFree(workspace));
 #endif
     check(GPU(EventDestroy)(begin));
     check(GPU(EventDestroy)(end));
@@ -140,9 +151,12 @@ int main(int argc,char** argv) try {
     if (argc==1) run<false,1>();
 #if defined(BENCH_NATIVE_FP4) && defined(STRIX_BENCH_CUBLASLT)
     else if (argc==2 && std::string_view(argv[1])=="--lt") {
-        run<true,256,true,true>();
-        run<true,512,true,true>();
-        run<true,1024,true,true>();
+        run<true,256,true,1>();
+        run<true,512,true,1>();
+        run<true,1024,true,1>();
+        run<true,256,true,2>();
+        run<true,512,true,2>();
+        run<true,1024,true,2>();
     }
 #endif
     else if (argc==2 && std::string_view(argv[1])=="--matrix") {

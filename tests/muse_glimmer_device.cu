@@ -1,5 +1,6 @@
 #ifdef STRIX_PACKED_ROWS_SM120
 #include "cuda/core/arch/sm120/four_prefill.cuh"
+#include "cuda/core/arch/sm120/four_lt.cuh"
 #include <cstring>
 #include "cuda/core/arch/sm120/gqa_rows.cuh"
 #endif
@@ -43,13 +44,29 @@ void check_attention() {
         strix::cuda::core::sm120::causal_rows<<<dim3(heads,(rows+15)/16),256>>>(q,gate,cache,start,slots,window,heads,kv,rows);
         check(cudaDeviceSynchronize());
         if (std::memcmp(q,ref,rows*heads*128*sizeof(float))) throw std::runtime_error("GQA prefill mismatch");
+        for (unsigned i=0;i<rows*heads*128;++i) q[i]=float(int(i%31)-15)*.0625F;
+        strix::cuda::core::sm120::tensor_attention<<<dim3(heads,(rows+63)/64),128>>>(
+            q,gate,cache,start,slots,window,heads,kv,rows);
+        check(cudaDeviceSynchronize());
+        for (unsigned i=0;i<rows*heads*128;++i)
+            if (!(fabsf(q[i]-ref[i])<=.002F)) throw std::runtime_error("tensor GQA mismatch");
     }
+    namespace sm=strix::cuda::core::sm120;
+    auto partial=buffer<sm::PartialAttention>(heads*16*sm::kv_splits);
+    for (unsigned count : {1U,4U,8U,16U}) {
+        for (unsigned i=0;i<count*heads*128;++i) q[i]=float(int(i%31)-15)*.0625F;
+        sm::split_attention(q,gate,cache,start,slots,37,heads,kv,count,0,partial,nullptr);
+        check(cudaDeviceSynchronize());
+        for (unsigned i=0;i<count*heads*128;++i)
+            if (!(fabsf(q[i]-ref[i])<=.001F)) throw std::runtime_error("split GQA mismatch");
+    }
+    check(cudaFree(partial));
     for (void* p : std::initializer_list<void*>{start,cache,q,ref,gate}) check(cudaFree(p));
 }
 
 void check_prefill() {
     namespace sm = strix::cuda::core::nvfp4::sm120;
-    constexpr unsigned n=128, rows=64, k=1024;
+    constexpr unsigned n=128, rows=128, k=1024;
     auto w=buffer<unsigned>(n*k/8), a=buffer<unsigned>(rows*k/8);
     auto ws=buffer<unsigned>(n*k/64), as=buffer<unsigned>(rows*k/64);
     auto scales=buffer<__half>(n*k/256), offsets=buffer<__half>(n*k/256);
@@ -65,12 +82,30 @@ void check_prefill() {
         offsets[i]=__float2half(float(next()>>24)*.01F-8.F);
     }
     for (unsigned i=0;i<rows*k;++i) x[i]=float(next()>>16)*.0001F-3.F;
-    sm::packed_rows<4><<<dim3(2,2),128>>>(w,ws,a,as,ref,k,rows,.25F);
+    sm::packed_rows<4><<<dim3(2,rows/32),128>>>(w,ws,a,as,ref,k,rows,.25F);
     sm::project_four<true>(w,ws,nullptr,a,as,y,n,k,rows,1,.25F,nullptr);
     check(cudaDeviceSynchronize());
     if (std::memcmp(y,ref,rows*n*sizeof(float))) throw std::runtime_error("FP4 prefill mismatch");
+    for (unsigned count : {1U,4U,8U,16U}) {
+        check(cudaMemset(y,0,count*n*sizeof(float)));
+        sm::project_four<true>(w,ws,nullptr,a,as,y,n,k,count,1,.25F,nullptr);
+        check(cudaDeviceSynchronize());
+        if (std::memcmp(y,ref,count*n*sizeof(float))) throw std::runtime_error("FP4 streaming mismatch");
+    }
+    sm::FourLtRows lt(rows,{{n,k}});
+    if (!lt.project(w,ws,a,as,y,n,k,rows,.25F,nullptr)) throw std::runtime_error("missing FP4 plan");
+    check(cudaDeviceSynchronize());
+    if (std::memcmp(y,ref,rows*n*sizeof(float))) throw std::runtime_error("FP4 scale layout mismatch");
+    auto tmp=buffer<unsigned char>(rows*k/2+rows*k/16);
+    strix::exec::dense_step::quantize<<<rows*k/16,16>>>(x,nullptr,16,.00390625F,tmp,tmp+rows*k/2);
+    sm::pack_groups<<<rows*k/256,128>>>(x,reinterpret_cast<unsigned char*>(a),
+        reinterpret_cast<unsigned char*>(as),rows*k/2,.00390625F);
+    check(cudaDeviceSynchronize());
+    if (std::memcmp(tmp,a,rows*k/2) || std::memcmp(tmp+rows*k/2,as,rows*k/16))
+        throw std::runtime_error("activation packing mismatch");
+    check(cudaFree(tmp));
     for (unsigned parts : {1U,2U}) {
-        sm::fractional_rows<<<dim3(2,4),128>>>(reinterpret_cast<unsigned char*>(w),scales,offsets,x,ref,k,rows,parts);
+        sm::fractional_rows<<<dim3(2,rows/16),128>>>(reinterpret_cast<unsigned char*>(w),scales,offsets,x,ref,k,rows,parts);
         sm::project_four<false>(w,scales,offsets,x,nullptr,y,n,k,rows,parts,1.F,nullptr);
         check(cudaDeviceSynchronize());
         if (std::memcmp(y,ref,rows*n*sizeof(float))) throw std::runtime_error("INT4 prefill mismatch");

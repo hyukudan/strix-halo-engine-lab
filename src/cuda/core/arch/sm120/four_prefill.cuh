@@ -4,10 +4,26 @@
 #include "../../ptx.cuh"
 
 namespace strix::cuda::core::nvfp4::sm120 {
+// Eight lanes per scale group, with two adjacent values per lane. Keep
+// the scalar quantizer's thresholds, ties and lower scale bound.
+static __global__ void pack_groups(const float* input, unsigned char* packed, unsigned char* blocks,
+                                   unsigned pairs, float global) {
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=pairs) return;
+    float2 v=reinterpret_cast<const float2*>(input)[i];
+    float peak=fmaxf(fabsf(v.x),fabsf(v.y));
+    for (unsigned d=4;d;d/=2) peak=fmaxf(peak,__shfl_xor_sync(0xffffffffU,peak,d,8));
+    namespace fp=weight::scalar_float;
+    auto code=fp::e4m3_encode(fminf(448.F,fmaxf(peak/(6*global),0x1p-9F)));
+    float scale=global*fp::e4m3(code);
+    if (i%8==0) blocks[i/8]=code;
+    packed[i]=fp::e2m1_encode_scaled(v.x,scale)|(fp::e2m1_encode_scaled(v.y,scale)<<4);
+}
+
 // 128 channels x 64 rows. Each warp retains eight m16n8 accumulators.
 // Pad the packed rows by 16 bytes so eight quad loads span all banks.
 template<bool Nv>
-struct FourStage {
+struct alignas(16) FourStage {
     unsigned w[128][12];
     unsigned x[64][Nv ? 12 : 68];
     unsigned ws[Nv ? 128 : 1], xs[Nv ? 64 : 1];
@@ -100,12 +116,14 @@ inline void project_four(const unsigned* codes, const void* scales, const __half
         four_prefill<Nv><<<dim3(n/128,rows/64),256,0,stream>>>(
             codes,scales,offsets,input,blocks,output,width,width/parts,global);
     } else if constexpr (Nv) {
-        auto launch=[&]<unsigned F>() {
-            packed_rows<F><<<dim3(n/64,(rows+8*F-1)/(8*F)),128,0,stream>>>(
+        auto launch=[&]<unsigned F,bool Stream=false>() {
+            packed_rows<F,Stream><<<dim3(n/64,(rows+8*F-1)/(8*F)),128,0,stream>>>(
                 codes,static_cast<const unsigned*>(scales),static_cast<const unsigned*>(input),
                 blocks,output,width,rows,global);
         };
         if (rows>16) launch.template operator()<4>();
+        else if (width%256==0 && rows>8) launch.template operator()<2,true>();
+        else if (width%256==0) launch.template operator()<1,true>();
         else if (rows>8) launch.template operator()<2>();
         else launch.template operator()<1>();
     } else {
