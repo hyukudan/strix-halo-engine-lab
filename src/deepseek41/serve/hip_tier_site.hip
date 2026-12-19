@@ -446,6 +446,8 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     // reader pool against that same aperture. Keep the original cap and
     // remove those slots from the end of the weighted resident prefix.
     // The single-rank recipe already reserves reset and reader buffers.
+    const bool decode_lru = slice.world == 1 && transient && totals.n_disk &&
+                            ::strix::env_flag_default_off("STRIX_DS41_DECODE_LRU");
     if (totals.n_disk) {
         constexpr std::uint64_t stride = (3 * matrix + 4095) / 4096 * 4096;
         const auto reserve = native_buffer_slots(slice.world, stride, o.dg_landing_blocks, o.dg_disk_queue);
@@ -454,7 +456,7 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
             o.dg_spare_slots = std::min<unsigned>(layers * b.dynamic_slots_per_layer,
                                                   static_cast<unsigned>(totals.n_disk + reserve));
         const auto budget = native_prompt_pool(native_slot_budget(totals.n_resident, reserve, transient,
-                                                                 o.dg_spare_slots), slice.world, !fixed.empty());
+                                                                 o.dg_spare_slots), slice.world, !fixed.empty(), decode_lru);
         if (transient) o.dg_spare_slots = budget.prompt_experts;
         s.prompt_experts = budget.prompt_experts;
         if (transient && !s.prompt_experts) throw std::runtime_error("native experts: insufficient transient slots");
@@ -484,7 +486,7 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     for (auto k : hot) initial.push_back({static_cast<int>(k/slice.count), static_cast<int>(k%slice.count)});
     // Transient prompt holds leave the decode working set intact. Admit
     // first touches immediately when optimizing for a repeated turn.
-    if (slice.world == 1 && transient && totals.n_disk && ::strix::env_flag_default_off("STRIX_DS41_DECODE_LRU")) {
+    if (decode_lru) {
         o.policy = TS_POLICY_LRU;
         o.score_hysteresis = 0;
         s.budget_drafts = true;

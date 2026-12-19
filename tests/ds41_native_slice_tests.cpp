@@ -26,6 +26,8 @@ int main() {
     static_assert(native_prompt_bank(1) == 1);
     using strix::deepseek41::native_prefix_budget;
     using strix::deepseek41::native_prompt_pool;
+    constexpr auto repeated = native_prompt_pool({5400, 80}, 1, false, true);
+    static_assert(repeated.residents == 5400 && repeated.prompt_experts == 80);
     constexpr auto wide = native_prompt_pool({5400, 80}, 1, false);
     static_assert(wide.residents + wide.prompt_experts == 5480 && wide.prompt_experts == 256);
     static_assert(native_prompt_pool({5400, 80}, 2, false).residents == 5400);
