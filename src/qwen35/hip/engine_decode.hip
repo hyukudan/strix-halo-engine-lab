@@ -2,6 +2,7 @@
 
 #include "strix/qwen35/iu4_draft_head.hpp"
 #include "strix/spec/draft/draft_rows.hpp"
+#include "strix/vision/image_prompt.hpp"
 
 #include "../../attn_core/dense_decode.hpp"
 #include "../../attn_core/dense_decode_flash.hpp"
@@ -377,8 +378,110 @@ void HipEngine::Impl::extend_slot(Slot& slot, unsigned length) {
                          (count - before) * sizeof(std::uint16_t*), hipMemcpyHostToDevice, stream));
 }
 
+namespace {
+struct MropeAxisTable {
+    std::uint8_t axis[32];
+};
+
+__global__ void __launch_bounds__(256) image_embed_splice_kernel(const std::uint16_t* rows, unsigned hidden,
+                                                                  unsigned win_row0, unsigned count,
+                                                                  std::uint64_t src_row0, float* x) {
+    const unsigned local = blockIdx.x;
+    if (local >= count) return;
+    const std::uint16_t* src = rows + (src_row0 + local) * std::size_t(hidden);
+    float* dst = x + std::size_t(win_row0 + local) * hidden;
+    for (unsigned i = threadIdx.x; i < hidden; i += blockDim.x)
+        dst[i] = core::weight_decode::bf16_to_float(src[i]);
+}
+
+__global__ void __launch_bounds__(256) mrope_table_kernel(attn_core::dense_decode::Params p,
+                                                           const std::int64_t* positions,
+                                                           std::uint32_t pos_extent,
+                                                           MropeAxisTable map, float* rope) {
+    const unsigned half = p.rot_dim / 2U;
+    const unsigned idx = blockIdx.x * 256U + threadIdx.x;
+    if (idx >= p.rows * half) return;
+    const unsigned row = idx / half, pair = idx % half;
+    const unsigned kv_pos = p.pos0 + row;
+    const std::int64_t axis_pos = kv_pos < pos_extent ? positions[std::size_t(kv_pos) * 3U + map.axis[pair]] : kv_pos;
+    float c, s;
+    attn_core::dense_decode::rope_cs(p, static_cast<unsigned>(axis_pos), pair, c, s);
+    rope[2U * idx] = c;
+    rope[2U * idx + 1U] = s;
+}
+}  // namespace
+
+const float* HipEngine::Impl::prepare_mrope(const attn_core::dense_decode::Params& p, const SlotImage& img) {
+    const unsigned half = p.rot_dim / 2U;
+    const std::size_t need = std::size_t(p.rows) * half * 2U;
+    if (need > mrope_floats) {
+        if (mrope_buf) { HK(hipStreamSynchronize(stream)); HK(hipFree(mrope_buf)); mrope_buf = nullptr; mrope_floats = 0; }
+        HK(hipMalloc(&mrope_buf, need * sizeof(float)));
+        mrope_floats = need;
+    }
+    MropeAxisTable map{};
+    for (unsigned j = 0; j < 32U; ++j) map.axis[j] = img.axis[j];
+    const unsigned blocks = (p.rows * half + 255U) / 256U;
+    STRIX_HIP_LAUNCH(Rdna3Layout, mrope_table_kernel<<<blocks, 256, 0, stream>>>(p, img.positions, img.pos_extent, map, mrope_buf));
+    return mrope_buf;
+}
+
+void HipEngine::Impl::clear_slot_image(unsigned index) {
+    auto& slot = slots.at(index);
+    if (!slot.image) return;
+    HK(hipStreamSynchronize(stream));
+    slot.image.reset();
+}
+
+void HipEngine::Impl::bind_slot_image(unsigned index, const vision::ImagePromptPlan& plan,
+                                      const std::array<std::uint8_t, 32>& axis) {
+    auto& slot = slots.at(index);
+    clear_slot_image(index);
+    if (plan.empty()) return;
+    if (plan.width != H || plan.token >= cfg.vocab)
+        throw std::invalid_argument("bind_slot_image: image plan width or token disagrees with model");
+    if (cfg.rotary_dim != 64U)
+        throw std::invalid_argument("bind_slot_image: M-RoPE binding expects rotary_dim 64");
+    for (unsigned j = 0; j < 32U; ++j)
+        if (axis[j] > 2U) throw std::invalid_argument("bind_slot_image: rotary axis out of range");
+    const std::uint64_t until = plan.override_until(1U);
+    if (until > opt.max_positions)
+        throw std::invalid_argument("bind_slot_image: image prompt exceeds slot context");
+    if (plan.positions.size() < until)
+        throw std::invalid_argument("bind_slot_image: image plan lacks KV-aligned positions");
+    const std::size_t total_rows = plan.rows.size() / plan.width;
+    if (total_rows == 0U || plan.rows.size() != total_rows * plan.width)
+        throw std::invalid_argument("bind_slot_image: invalid image row buffer");
+    for (const auto& s : plan.spans)
+        if (s.first + s.count > until || s.row + s.count > total_rows)
+            throw std::invalid_argument("bind_slot_image: image span out of bounds");
+    for (std::uint64_t p = 0; p < until; ++p)
+        for (const auto v : plan.positions[static_cast<std::size_t>(p)])
+            if (v < 0 || v > (std::int64_t{1} << 24))
+                throw std::invalid_argument("bind_slot_image: M-RoPE position out of range");
+    auto img = std::make_shared<SlotImage>();
+    img->override_until = until;
+    img->token = plan.token;
+    img->pos_extent = static_cast<std::uint32_t>(until);
+    img->axis = axis;
+    img->spans.reserve(plan.spans.size());
+    for (const auto& s : plan.spans) img->spans.push_back({s.first, s.count, s.row});
+    const std::size_t row_bytes = plan.rows.size() * sizeof(std::uint16_t);
+    const std::size_t pos_bytes = std::size_t(img->pos_extent) * 3U * sizeof(std::int64_t);
+    HK(hipMalloc(&img->rows, row_bytes));
+    HK(hipMalloc(&img->positions, pos_bytes));
+    HK(hipMemcpyAsync(img->rows, plan.rows.data(), row_bytes, hipMemcpyHostToDevice, stream));
+    HK(hipMemcpyAsync(img->positions, plan.positions.data(), pos_bytes, hipMemcpyHostToDevice, stream));
+    HK(hipStreamSynchronize(stream));
+    slot.image = std::move(img);
+}
+
 void HipEngine::Impl::release_slot(unsigned index) {
     auto& slot = slots.at(index);
+    if (slot.image) {
+        HK(hipStreamSynchronize(stream));
+        slot.image.reset();
+    }
     trim_slot(slot, 0);
     book.set_committed(index, 0);
 }
@@ -566,6 +669,36 @@ void HipEngine::Impl::attention_slots_core(const Layer& y, unsigned layer, std::
 }
 
 void HipEngine::Impl::attention_slots(const Layer& y, unsigned layer, std::span<const SlotGroup> packed) {
+    if (active_image != nullptr) {
+        const auto kv_rows = opt.packed_paged_kv ? kKvBlockRows : opt.max_positions;
+        const std::size_t kv_stride = std::size_t(kv_rows) * KW;
+        for (const auto& item : packed) {
+            const auto& slot = slots[item.slot];
+            const std::size_t plane = 2U * layer * kv_stride;
+            const std::size_t row = item.row0;
+            const attn_core::dense_decode::Params p{item.rows, cfg.heads, cfg.kv_heads, 2U * D, cfg.rotary_dim,
+                                                   item.pos0, cfg.rms_eps, 1.0F / std::sqrt(float(D)),
+                                                   cfg.rope_theta, true};
+            const float* rope = prepare_mrope(p, *active_image);
+            const auto* qg = reinterpret_cast<const float*>(y.qnorm.data);
+            const auto* kg = reinterpret_cast<const float*>(y.knorm.data);
+            const dim3 pg(p.rows, p.heads + 2U * p.kv_heads);
+            if (opt.packed_paged_kv) {
+                using Cache = attn_core::dense_decode::PagedCache<std::uint16_t, kKvBlockRows>;
+                Cache kc{slot.kv_table, plane}, vc{slot.kv_table, plane + kv_stride};
+                STRIX_HIP_LAUNCH(Rdna3Layout, (attn_core::dense_decode::prep_kernel<256, true><<<pg, 256, 0, stream>>>(
+                    p, q_in + row * 2U * QW, kk + row * KW, vv + row * KW, qg, kg, qn + row * QW, kc, vc, rope)));
+                attn_core::dense_decode::attend<256>(p, qn + row * QW, q_in + row * 2U * QW, kc, vc, ctx + row * QW, stream);
+            } else {
+                std::uint16_t* kc = slot.linear_kv + plane;
+                std::uint16_t* vc = kc + kv_stride;
+                STRIX_HIP_LAUNCH(Rdna3Layout, (attn_core::dense_decode::prep_kernel<256, true><<<pg, 256, 0, stream>>>(
+                    p, q_in + row * 2U * QW, kk + row * KW, vv + row * KW, qg, kg, qn + row * QW, kc, vc, rope)));
+                attn_core::dense_decode::attend<256, const std::uint16_t*>(p, qn + row * QW, q_in + row * 2U * QW, kc, vc, ctx + row * QW, stream);
+            }
+        }
+        return;
+    }
     bool core_groups = core_on() != 0U;
     for (const auto& item : packed)
         core_groups = core_groups && decode_attn_core::slot_group(core_on(), item.rows) == decode_attn_core::Attend::core;
@@ -915,9 +1048,24 @@ HipRowsOut HipEngine::Impl::run_range(unsigned first, unsigned last, const std::
         if (!resident) HK(hipMemcpyAsync(d_ids, tokens, n * 4U, hipMemcpyHostToDevice, stream));
         const auto* ids = resident ? reinterpret_cast<const int*>(resident->input) : d_ids;
         STRIX_HIP_LAUNCH(Rdna3Layout, core::embedding::embedding_rows_kernel<<<n, 256, 0, stream>>>(embd.data, embd.fmt, embd.row_bytes, H, ids, x));
+        if (active_image != nullptr) {
+            const unsigned win_base = packed.empty() ? pos : packed.front().pos0;
+            for (const auto& s : active_image->spans) {
+                const std::uint64_t s_end = s.first + s.count;
+                const std::uint64_t w_end = std::uint64_t(win_base) + n;
+                const std::uint64_t lo = std::max<std::uint64_t>(s.first, win_base);
+                const std::uint64_t hi = std::min<std::uint64_t>(s_end, w_end);
+                if (lo >= hi) continue;
+                const unsigned cnt = static_cast<unsigned>(hi - lo);
+                const unsigned win_row0 = static_cast<unsigned>(lo - win_base);
+                const std::uint64_t src_row0 = s.row + (lo - s.first);
+                STRIX_HIP_LAUNCH(Rdna3Layout, image_embed_splice_kernel<<<cnt, 256, 0, stream>>>(
+                    active_image->rows, H, win_row0, cnt, src_row0, x));
+            }
+        }
     }
     const unsigned nb = (n * H + 255U) / 256U;
-    const bool flash = packed.empty() && wide_flash(n);
+    const bool flash = packed.empty() && !active_image && wide_flash(n);
     if (packed.empty() && first == stage_begin) {  // once per window: a later range of the same window (one-process cut) reuses it
         win_vt_from = std::min(vt_valid, pos);
         vt_valid = flash ? pos + n : win_vt_from;
@@ -933,7 +1081,7 @@ HipRowsOut HipEngine::Impl::run_range(unsigned first, unsigned last, const std::
     _Float16* const xh_pre = pre ? iu4.xh : nullptr;
     const float* carry = nullptr;  // the previous MLP output, not yet added to x
     const core::NullSite* null_site = packed.empty() ? dense_null_site(cfg.layers, H) : nullptr;
-    const bool use_programs = ::strix::serve::capture_eligible({
+    const bool use_programs = !active_image && ::strix::serve::capture_eligible({
         .route_supported = n <= kMaxRows && !last_kv_only && (!packed.empty() || defer || n == 1U),
         .null_site = null_site != nullptr});
     if (use_programs && !ffn_graphs) ffn_graphs.emplace(cfg.layers);
@@ -984,8 +1132,8 @@ HipRowsOut HipEngine::Impl::run_range(unsigned first, unsigned last, const std::
             const auto* kg = reinterpret_cast<const float*>(y.knorm.data);
             // Packed slots attend over their paged KV; the single-session cache, its shadow and the split walk are not touched.
             const bool packed_slots = !packed.empty();
-            const bool split = !packed_slots && !flash && split_on();
-            const bool core_attend = !packed_slots && decode_attn_core::single_session(core_on(), n, cache_only, flash, split) ==
+            const bool split = !packed_slots && !flash && !active_image && split_on();
+            const bool core_attend = !packed_slots && !active_image && decode_attn_core::single_session(core_on(), n, cache_only, flash, split) ==
                                                    decode_attn_core::Attend::core;
             if (cache_only && flash)
                 attn_core::dense_decode_flash::launch_kv<256>(p, kk, vv, kg, y.k_cache, y.v_cache,
@@ -994,6 +1142,13 @@ HipRowsOut HipEngine::Impl::run_range(unsigned first, unsigned last, const std::
                 attn_core::dense_decode::launch_kv<256>(p, kk, vv, kg, y.k_cache, y.v_cache, stream);
             else if (packed_slots)
                 attention_slots(y, attn_layer++, packed);
+            else if (active_image != nullptr) {
+                const float* rope = prepare_mrope(p, *active_image);
+                const dim3 pg(p.rows, p.heads + 2U * p.kv_heads);
+                STRIX_HIP_LAUNCH(Rdna3Layout, (attn_core::dense_decode::prep_kernel<256, true><<<pg, 256, 0, stream>>>(
+                    p, q_in, kk, vv, qg, kg, qn, y.k_cache, y.v_cache, rope)));
+                attn_core::dense_decode::attend<256, const std::uint16_t*>(p, qn, q_in, y.k_cache, y.v_cache, ctx, stream);
+            }
             else if (flash)
                 attn_core::dense_decode_flash::launch<256, 6>(p, q_in, kk, vv, qg, kg, qn, y.k_cache, y.v_cache,
                                                               y.v_t, vt_stride, vt_from, ffail, fws, fws_floats, ctx, stream);

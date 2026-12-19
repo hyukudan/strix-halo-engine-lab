@@ -7,6 +7,7 @@
 #include "../../core/row_copy_device.hpp"
 #include "../../core/pointwise.hpp"
 #include "strix/qwen35/iu4_draft_head.hpp"
+#include "strix/session/embed_rows.hpp"
 #include "strix/spec/draft/draft_rows.hpp"
 
 namespace strix::qwen35 {
@@ -35,7 +36,39 @@ void HipEngine::Impl::forward_slots(std::span<const session::SlotRows> groups, s
     const auto packed = std::span<const SlotGroup>(book.plan(groups, limit));
     const unsigned rows = book.planned_rows();
     if (rows != tokens.size()) throw std::invalid_argument("packed Qwen groups do not cover the tokens");
-    core::validate_token_ids(tokens.data(), rows, cfg.vocab);
+    const SlotImage* img = nullptr;
+    for (const auto& group : packed) {
+        const auto& candidate = slots[group.slot].image;
+        if (candidate && group.pos0 < candidate->override_until) {
+            if (packed.size() != 1U)
+                throw std::logic_error("packed Qwen: image prefix rows must execute alone");
+            img = candidate.get();
+        }
+    }
+    std::vector<std::uint32_t> resolved_tokens;
+    std::span<const std::uint32_t> run_tokens = tokens;
+    if (img != nullptr) {
+        resolved_tokens.assign(tokens.begin(), tokens.end());
+        const unsigned base = packed.front().pos0;
+        for (const auto& s : img->spans) {
+            const std::uint64_t lo = std::max<std::uint64_t>(s.first, base);
+            const std::uint64_t hi = std::min<std::uint64_t>(s.first + s.count, std::uint64_t(base) + rows);
+            for (std::uint64_t p = lo; p < hi; ++p) {
+                auto& id = resolved_tokens[static_cast<std::size_t>(p - base)];
+                if (session::is_embed_id(id)) id = img->token;
+                else if (id != img->token)
+                    throw std::invalid_argument("packed Qwen: image span token disagrees with image binding");
+            }
+        }
+        run_tokens = resolved_tokens;
+    }
+    core::validate_token_ids(run_tokens.data(), rows, cfg.vocab);
+    struct ActiveImageScope {
+        const SlotImage*& slot;
+        const SlotImage* prev;
+        ActiveImageScope(const SlotImage*& s, const SlotImage* next) : slot(s), prev(s) { slot = next; }
+        ~ActiveImageScope() { slot = prev; }
+    } img_scope(active_image, img);
     clear_staged();
     // STRIX_Q35_GDN_ROLLBACK=replay|tape: a packed window that stages slots keeps its prepared operands and coded
     // convolution samples in the round banks, so commit_slots publishes a partial prefix with one shared launch.
@@ -43,7 +76,7 @@ void HipEngine::Impl::forward_slots(std::span<const session::SlotRows> groups, s
     score_rows = 0;
     score_prompt_count = 0;
     if (lone) {
-        prefill_slot(packed.front(), tokens, top);
+        prefill_slot(packed.front(), run_tokens, top);
     } else {
         // The grouped prompt pass stages every lane's state and publishes it only after scoring succeeds.
         const unsigned in_place = grouped ? 0U : eager;
@@ -52,7 +85,7 @@ void HipEngine::Impl::forward_slots(std::span<const session::SlotRows> groups, s
         try {
             stage_slots(packed, in_place);
             backed = true;
-            slot_out = run_range(own_begin, own_end, tokens.data(), rows,
+            slot_out = run_range(own_begin, own_end, run_tokens.data(), rows,
                                  scores ? LogitRows::all : LogitRows::none, false, packed, eager);
             if (scores)
                 HK(hipMemcpyAsync(grouped ? group_top.data() : top.data(), slot_out.top,

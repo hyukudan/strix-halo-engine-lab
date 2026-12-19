@@ -57,6 +57,7 @@
 
 namespace strix::core { struct NullSite; }
 namespace strix::attn_core::split_decode { enum class Read : std::uint32_t; }
+namespace strix::attn_core::dense_decode { struct Params; }
 
 namespace strix::qwen35 {
 
@@ -197,6 +198,26 @@ struct HipEngine::Impl {
     };
     static constexpr unsigned kKvBlockRows = 64;
     using SlotStorage = std::unique_ptr<std::byte, SlotAllocation>;
+    struct SlotImage {
+        struct Span {
+            std::uint64_t first = 0;
+            std::uint32_t count = 0;
+            std::uint64_t row = 0;
+        };
+        std::uint64_t override_until = 0;
+        std::uint32_t token = 0, pos_extent = 0;
+        std::array<std::uint8_t, 32> axis{};
+        std::vector<Span> spans;
+        std::uint16_t* rows = nullptr;      // device BF16 [image_rows][H]
+        std::int64_t* positions = nullptr;  // device [pos_extent][3] KV-aligned
+        SlotImage() = default;
+        SlotImage(const SlotImage&) = delete;
+        SlotImage& operator=(const SlotImage&) = delete;
+        ~SlotImage() {
+            if (rows) (void)hipFree(rows);
+            if (positions) (void)hipFree(positions);
+        }
+    };
     struct Slot {
         SlotStorage storage;
         std::vector<std::size_t> blocks;
@@ -208,7 +229,11 @@ struct HipEngine::Impl {
         std::uint16_t** kv_table = nullptr;
         std::uint16_t* linear_kv = nullptr;
         SlotStorage mtp_kv;  // MTP K then V, max_positions each (with load_mtp; allocated at the slot's first reset)
+        std::shared_ptr<SlotImage> image;  // opt-in image prompt override; null on text-only slots
     };
+    const SlotImage* active_image = nullptr;  // non-null only during a solo image prefix forward
+    float* mrope_buf = nullptr;               // lazily allocated [rows * rot_dim] M-RoPE (cos, sin) table
+    std::size_t mrope_floats = 0;
     // Lengths, batch layout (row offset, first position), the staged window and its per-group commit: the shared book.
     using SlotGroup = session::SlotBook::Group;
     // Attention run of an MTP pass: rows [row0, row0 + rows) at positions pos .. pos + rows - 1 of one MTP cache.
@@ -412,6 +437,7 @@ struct HipEngine::Impl {
                               &y.a, &y.snorm, &y.out, &y.q, &y.k, &y.v, &y.o, &y.qnorm, &y.knorm}) fn(*t);
         for (auto& y : L) { fr(y.k_cache); fr(y.v_cache); fr(y.v_t); fr(y.k8); fr(y.v8); fr(y.k8_scale); fr(y.v8_scale); }
         fr(fws); fr(ffail); fr(split_ws); fr(kv8_fail); fr(core_ws); fr(core_fail); fr(core_zero);
+        fr(mrope_buf);
         fr(checkpoints); fr(conv_samples);
         for (auto* p : {core_r, x, xn, qkv, z, beta, gate, core, proj, q_in, kk, vv,
                         qn, ctx, gu, logits, wide_logits}) fr(p);
@@ -625,6 +651,9 @@ struct HipEngine::Impl {
     void extend_slot(Slot& slot, unsigned length);
 
     void release_slot(unsigned index);
+    void bind_slot_image(unsigned index, const vision::ImagePromptPlan& plan, const std::array<std::uint8_t, 32>& axis);
+    void clear_slot_image(unsigned index);
+    const float* prepare_mrope(const attn_core::dense_decode::Params& p, const SlotImage& img);
 
     void restore_staged(const SlotGroup& work);
 

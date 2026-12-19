@@ -23,6 +23,7 @@
 #include "../../ops/norm/norm_device.hpp"
 #include "../../ops/norm/row_reduction.hpp"
 #include "strix/pair/handshake_hip.hpp"
+#include "strix/vision/image_prompt.hpp"
 #include "strix/pair/loop_adapter.hpp"
 #include "strix/qwen35/mtp/dense_weights.hpp"
 #include "strix/owned_layer_ordinals.hpp"
@@ -1287,6 +1288,11 @@ void HipEngine::import_packed_slot(std::uint32_t lane, std::uint32_t rows, std::
 void HipEngine::configure_slots(std::uint32_t slots) { p_->configure_slots(slots); }
 void HipEngine::reset_slot(std::uint32_t slot) { p_->reset_slot(slot); }
 void HipEngine::release_slot(std::uint32_t slot) { p_->release_slot(slot); }
+void HipEngine::bind_slot_image(std::uint32_t slot, const vision::ImagePromptPlan& plan,
+                                const std::array<std::uint8_t, 32>& rotary_axis) {
+    p_->bind_slot_image(slot, plan, rotary_axis);
+}
+void HipEngine::clear_slot_image(std::uint32_t slot) { p_->clear_slot_image(slot); }
 void HipEngine::forward_slots(std::span<const session::SlotRows> groups, std::span<const std::uint32_t> tokens,
                               std::uint32_t eager, std::span<std::uint32_t> top) {
     p_->forward_slots(groups, tokens, eager, top);

@@ -17,11 +17,13 @@
 // copied.
 #include "strix/gguf_reader.hpp"
 #include "strix/vision/adapter.hpp"
+#include "strix/vision/gguf_weights.hpp"
 #include "strix/vision/mrope.hpp"
 #include "strix/vision/preprocess.hpp"
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <utility>
 #include <vector>
@@ -54,12 +56,26 @@ struct LanguageBinding {
     vision::MropeSections mrope{};
 };
 [[nodiscard]] LanguageBinding qwen4_35b_a3b_binding();
+[[nodiscard]] LanguageBinding qwen3_8_27b_binding();
+[[nodiscard]] VisionConfig qwen3_8_27b_tower_config();
 // Projection width equals the hidden width, token ids inside the vocabulary, tower geometry inside the binding's
 // [vision] spec when given. Throws std::invalid_argument.
 void require_vision_matches_language(const VisionConfig& vision, const LanguageBinding& lm);
 // The tower geometry the Qwen4 35B-A3B checkpoint states (config.json vision_config): a projector file of another
 // tower is refused before any weight is read.
 void require_qwen4_35b_a3b_tower(const VisionConfig& vision);
+// The tower geometry the Qwen3.8-27B checkpoint states (config.json vision_config): same ViT as Qwen4 with
+// out_hidden_size = 5120.
+void require_qwen3_8_27b_tower(const VisionConfig& vision);
+
+// Loads a single BF16 `model.visual.*` safetensors file (e.g. qwen38-27b-visual-bf16.safetensors) through the shared
+// weight::TensorLookup loader into the exact clip/qwen3vl_merger GgufWeights representation validated by
+// validate_vision(). Splits `model.visual.patch_embed.proj.weight` [W, 3, 2, P, P] along its temporal axis into
+// `v.patch_embd.weight` and `v.patch_embd.weight.1` so VisionAdapter::bind reuses the exact same path as GGUF.
+[[nodiscard]] vision::GgufWeights load_qwen_vision_safetensors(const std::filesystem::path& path,
+                                                               const VisionConfig& expected);
+[[nodiscard]] vision::GgufWeights load_qwen_vision_safetensors(std::shared_ptr<const weight::Source> source,
+                                                               const VisionConfig& expected);
 
 // What the file does not state (the processor's rules). Each field is part of the adapter identity.
 struct VisionRecipe {
