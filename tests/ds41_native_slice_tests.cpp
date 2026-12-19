@@ -2,11 +2,20 @@
 #include "deepseek41/serve/ds41_strix.hpp"
 #include "strix/ds41_prefill.hpp"
 #include <vector>
+#include "strix/tier/shadow_probe.hpp"
 
 using strix::deepseek41::NativeExpertSlice;
 using strix::serve::Json;
 
 int main() {
+    using Probe = strix::tier::ShadowProbePolicy;
+    constexpr unsigned probe_ids[]{3, 3, 7, 4, 7, 9};
+    constexpr float weights[]{1, 3, 3};
+    static_assert(!Probe::confident(probe_ids, weights, 2, 3, 0));
+    static_assert(Probe::confident(probe_ids, weights, 2, 3, 2));
+    static_assert(!Probe::confident(probe_ids, weights, 2, 3, 4));
+    static_assert(Probe::confident(probe_ids, weights, 1, 3, 1));
+    static_assert(!Probe::confident(probe_ids, weights, 1, 3, 2));
     using strix::deepseek41::native_exposed_gbps;
     if (native_exposed_gbps(8000, 2000) != 4.0 || native_exposed_gbps(8000, 0) != 0.0) return 25;
     using strix::deepseek41::native_buffer_slots;
@@ -17,6 +26,8 @@ int main() {
     static_assert(native_prompt_bank(1) == 1);
     using strix::deepseek41::native_prefix_budget;
     using strix::deepseek41::native_prompt_pool;
+    constexpr auto repeated = native_prompt_pool({5400, 80}, 1, false, true);
+    static_assert(repeated.residents == 5400 && repeated.prompt_experts == 80);
     constexpr auto wide = native_prompt_pool({5400, 80}, 1, false);
     static_assert(wide.residents + wide.prompt_experts == 5480 && wide.prompt_experts == 256);
     static_assert(native_prompt_pool({5400, 80}, 2, false).residents == 5400);

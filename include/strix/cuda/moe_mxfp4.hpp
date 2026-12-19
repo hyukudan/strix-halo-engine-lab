@@ -36,6 +36,13 @@ constexpr std::size_t mxfp4_prompt_bytes(std::size_t rows, unsigned hidden,
     return (rows * hidden + entries * inter) / 32 * 33;
 }
 cudaError_t pack_mxfp4_decode_input(Mxfp4Routes view, cudaStream_t stream);
+// A subset of a sorted union, carried in launch parameters to avoid a
+// separate upload. Indices address begins/experts, never contribution slots.
+struct Mxfp4Subset : Mxfp4Routes {
+    static constexpr unsigned capacity = 192;
+    unsigned char index[capacity];
+};
+cudaError_t enqueue_mxfp4_subset(const Mxfp4Subset& view, cudaStream_t stream);
 // Single union group, arena points directly at its slot.
 cudaError_t enqueue_mxfp4_stage(Mxfp4Routes view, cudaStream_t stream, bool fast, bool gate);
 // One preselected expert. Arena order is w1 codes/scales then w2 codes/scales.

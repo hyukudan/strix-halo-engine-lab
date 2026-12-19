@@ -141,6 +141,8 @@ STRIX_SPEC_ACCEPT_HD inline DeviceAcceptSlot device_accept_round(const std::uint
     return slot;
 }
 
+// Host bindings are also parsed during device compilation.
+bool deferred_bonus_enabled();
 #if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
 // Lagged host view of the pinned mailbox the device writes (one slot per lane). No event wait: the host
 // polls `round` and reads the slot once it has been posted; a round not yet posted returns false.

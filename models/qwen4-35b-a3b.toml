@@ -150,8 +150,12 @@ served_speculation_floor = true
 # causal block rows. Bound by --dflash DIR (apps/qwen_dflash_binding.hpp) as the external block proposal source of
 # the MTP route's greedy verify windows (speculation arm: --dflash-speculate, the default under the fast and turbo
 # profiles), or as the acceptance arm of the serial route (--dflash-score-only). It is not one of `arms`: the MTP
-# predictor stays the route's drafter and drafts every cycle the block drafter does not serve. Never fetched by the
-# engine.
+# predictor owns the route and maintains KV from committed teacher rows on every pass.
+# STRIX_ARM_SELECTOR=off (default) keeps block priority. Solo adaptive greedy windows
+# opt into mtp/block/plain competition with measured (wall) or deterministic (1,
+# frozen relative prices for reproducible runs). Sampled requests bypass this policy.
+# Set STRIX_DFLASH_WIDTH_ADAPT=0 to disable the proposer's internal timed arbitration
+# when the three-arm selector owns source choice, especially for deterministic runs.
 block_drafter = "dflash2"
 block_drafter_repo = "RadixArk/Qwen4-35B-A3B-Dflash2"
 block_drafter_tap = "block-input"

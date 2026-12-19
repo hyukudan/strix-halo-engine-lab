@@ -40,6 +40,7 @@
 //   again (e.g. past a drafter's ring positions), or by retire(). A retired arm is never run or probed again; its
 //   `retired` callback fires once (the engine stops feeding that drafter: taps, observers, rings).
 
+#include "strix/spec/cost/miss_budget_controller.hpp"
 #include "strix/spec/block/block_drafter.hpp"
 #include "strix/spec/selector/chain_arm.hpp"
 
@@ -225,6 +226,11 @@ public:
     void end_pass(std::size_t arm, std::span<const std::uint32_t> emitted, double pass_ms,
                   std::span<const std::uint32_t> path = {}, bool proposed = true, double modeled_ms = 0.0);
     // Externally scheduled arms have no drafter to follow the stream.
+    // For a compute-only estimate add the exposed file service once.
+    // Measured end_pass_count walls already include synchronous waits.
+    void end_compute_pass(std::size_t arm, std::size_t emitted, double compute_ms, MissSample io) {
+        end_pass_count(arm, emitted, std::max(0.0, compute_ms) + io.cost_ms());
+    }
     void end_pass_count(std::size_t arm, std::size_t emitted, double pass_ms);
     void end_timed_pass(std::size_t arm, std::span<const std::uint32_t> emitted, double started_ms,
                         std::span<const std::uint32_t> path, bool proposed, double modeled_ms = 0.0);
@@ -322,6 +328,53 @@ private:
         steady_plain_floor_reached_ = true;
         steady_plain_floor_context_ = context;
     }
+};
+
+// Adapter for a verifier that owns all three proposal sources and publishes
+// committed rows itself. Only call begin on rounds where all arms have room.
+class GreedyArmSelector {
+public:
+    enum Arm : std::size_t { mtp, block, plain };
+    enum class Pricing { measured, deterministic };
+    using Costs = std::array<double, 3>;
+    static constexpr Costs default_costs{2.0, 3.0, 1.0};
+    explicit GreedyArmSelector(Pricing pricing, Costs costs = default_costs)
+        : pricing_(pricing), costs_(costs), selector_(policy()) {
+        selector_.add("mtp");
+        selector_.add("block");
+        selector_.add("plain");
+        selector_.set_base(plain);
+    }
+    [[nodiscard]] Arm begin() {
+        return static_cast<Arm>(selector_.begin_pass());
+    }
+    void finish(Arm arm, std::span<const std::uint32_t> emitted, double wall_ms) {
+        // Frozen relative work units: one target pass plus a short predictor
+        // chain or a wider block pass. No device timings enter this prior.
+        const double price = pricing_ == Pricing::deterministic ? costs_[arm] : 0.0;
+        selector_.end_pass(arm, emitted, std::max(wall_ms, 1e-9), {}, arm != plain, price);
+    }
+    [[nodiscard]] const ArmSelector& selector() const noexcept { return selector_; }
+
+private:
+    static ArmSelectorConfig policy() {
+        ArmSelectorConfig c;
+        c.decay = 0.65;
+        c.switch_in = 1.06;
+        c.first_probe = 3;
+        c.probe_passes = c.probe_passes_max = 2;
+        c.probe_every = 16;
+        c.probe_max = 32;
+        // Bound exploration by cadence alone. A loss ledger, retirement or
+        // repeated immediate drop probes can starve the last registered arm.
+        c.probe_loss = 1.0;
+        c.drop = std::numeric_limits<double>::min();
+        c.exit_after = c.retire_after = 0;
+        return c;
+    }
+    Pricing pricing_;
+    Costs costs_;
+    ArmSelector selector_;
 };
 
 // "strix-speculation-selector/v1 arms N | NAME passes P tokens T probes Q ms M ...[ | active NAME]": the selector's

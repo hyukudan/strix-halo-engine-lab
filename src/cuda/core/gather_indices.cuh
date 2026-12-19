@@ -49,6 +49,15 @@ __global__ void snapshot_slots(Lookup lookup, const unsigned* ids, int* slots, u
         slots[ids[i]] = lookup(ids[i]);
 }
 
+// Snapshot selected union groups only, using the provider's guarded lookup.
+template<class Lookup, class Selection>
+__global__ void snapshot_subset(Lookup lookup, const __grid_constant__ Selection selection, int* slots) {
+    for (unsigned i = threadIdx.x; i < selection.groups; i += blockDim.x) {
+        const unsigned id = selection.experts[selection.index[i]];
+        slots[id] = lookup(id);
+    }
+}
+
 // One block builds the physical union. Bit limit is the invalid-ID sentinel.
 __global__ void gather_index_set(const unsigned* table, const unsigned* ids, unsigned* bits,
                                  unsigned count, unsigned limit) {

@@ -149,7 +149,7 @@ std::unique_ptr<serve::GenerationEngine> reference_engine(const std::filesystem:
                                                          const std::filesystem::path& draft,
                                                          dist::Transport* peer = nullptr, unsigned rank = 0, bool device_target = false,
                                                          dist::DeviceExchange* direct = nullptr, bool adaptive = false, bool wide = false,
-                                                         WindowPrices prices = packed_prices());
+                                                         WindowPrices prices = packed_prices(), bool tensor = false);
 std::unique_ptr<serve::GenerationEngine> reference_slot(serve::GenerationEngine& engine);
 void run_peer(serve::GenerationEngine& engine);
 }

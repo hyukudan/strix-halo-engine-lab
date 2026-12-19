@@ -2175,6 +2175,12 @@ public:
         }
     }
 
+    // Consume the immediately preceding solo pass before any subsequent launch reuses its edge plane.
+    template<class Select>
+    void select_solo(Select select) {
+        select(path_scores(), cand_.data(), plan_.top_k, vocab_out_, stream_);
+    }
+
     void draft(std::span<const std::uint32_t> prefix, std::uint32_t count, std::vector<std::uint32_t>& out) override {
         if (failed_) throw std::logic_error("invalid resident DFlash session");
         try {

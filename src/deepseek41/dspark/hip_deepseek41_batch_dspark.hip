@@ -1,3 +1,4 @@
+#include "strix/tier/draft_admission.hpp"
 #include "strix/deepseek41/dspark/deepseek41_batch_dspark.hpp"
 #include "strix/spec/verify/pair_round.hpp"
 
@@ -74,6 +75,8 @@ void accumulate(double& mean, std::uint32_t& n, double sample) {
 }  // namespace
 
 struct BatchSpeculator::Slots {
+    spec::MissBudgetController budget;
+    bool budgeting = false;
     std::uint32_t count = 0;
     std::unique_ptr<ds::DeviceTapStaging> taps;
     std::vector<std::vector<std::uint32_t>> context;   // committed tokens not yet in the slot's draft vocabulary
@@ -289,6 +292,7 @@ void BatchSpeculator::start(std::uint32_t slot, std::span<const std::uint32_t> p
     if (S.taps) S.taps->reset(slot);
     S.context[slot].clear();
     controller_.reset(slot);
+    if (S.count == 1U) S.budget = {};
     if (++epoch_.at(slot) == 0U) epoch_.at(slot) = 1U;  // a new request (1..255): the cost fits of the steps it joins restart
     last_finish_ok_ = false;  // its prefill / import ran in the loop since the last step: that gap is no per-step cost
     prompts_[slot].assign(prompt.begin(), prompt.end());
@@ -566,6 +570,13 @@ const PlannedStep& BatchSpeculator::plan(std::span<BatchSequence* const> seqs, s
         limit[k] = std::max(1U, std::min({ds::block_size + 1U, remaining[dec[k]], room, budget - (nd - 1U)}));
         if (options_.align != 0U) limit[k] = std::max(1U, std::min(limit[k], options_.align - s.position % options_.align));
     }
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    const auto price = target_.native_price();
+    auto& state = *slots_;
+    state.budgeting = ::strix::tier::guard_drafts(state.count, nd, !chunks.empty(), options_.fixed_rows != 0U,
+                                                   price.budget_drafts);
+    if (state.budgeting) limit.front() = state.budget.limit(limit.front());
+#endif
     planned_probe_ = false;
     if (calib_ && nd != 0U && chunks.empty() && ++probe_plans_ % 32U == 0U) probe_due_ = true;  // every 32 decode plans
     // a lone drafting request is drafted cooperatively only when its context is in step: the controller prices it so
@@ -689,7 +700,7 @@ const PlannedStep& BatchSpeculator::plan(std::span<BatchSequence* const> seqs, s
         stats_.lookup_seconds += since(t_lookup);
     }
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
-    if (const auto price = target_.native_price(); price.bytes_per_second > 0.0)
+    if (price.bytes_per_second > 0.0)
         controller_.set_expert_window(price);
 #endif
     // stage 1: who drafts (the first decode step of every request count is plain: its cost is measured first)
@@ -995,6 +1006,10 @@ std::vector<std::pair<std::uint32_t, std::uint32_t>> BatchSpeculator::finish(std
                     stats_.lookup_accepted += accepted - std::min(accepted, neural);
                 }
             }
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+            if (S.budgeting)
+                S.budget.observe(target_.native_price().retired, count, accepted, controller_.plain_cost(1U) * 1000.0);
+#endif
             const std::uint32_t kept = accepted + 1U;
             if (kept < count) {
                 target_.commit(slot, kept);

@@ -1,3 +1,4 @@
+#include "strix/spec/cost/miss_budget_controller.hpp"
 // strix-cuda-ds41-replica: the deepseek41 R1 decode as an independent replica on one CUDA device with streamed routed
 // experts (design notes): every layer's dense part here (CudaPrefill::step, graphs), the routed experts
 // in tierstream's device-gated arena of `--arena-gib` (least recently used out at token boundaries) and every other
@@ -118,6 +119,7 @@
 #include "strix/ds41_tier_order.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/cuda/ds41_dspark.hpp"
+#include "strix/deepseek41/dspark/ds41_sampled.hpp"
 #include "strix/cuda/ds41_attention.hpp"
 #include "strix/cuda/ds41_core.hpp"
 #include "strix/cuda/ds41_hot_residency.hpp"
@@ -1639,12 +1641,15 @@ int main(int argc, char** argv) {
     }
     drafter_plain.clear();
     if (request_sampler) {
-        // The speculative chat verifier has only greedy acceptance. Keep the phase's plain prefetch policy.
+        const bool sampled_spec = strix::ds41::dspark::sampled_enabled() && !draft_file.empty() &&
+            request_sampler->policy().temperature > 0 &&
+            user_slots == 1 && max_rows > 1 && window_arg != "probe" && probe_phase.empty();
         if (qual || !qual_dump.empty()) throw rs::SamplingReject(std::string(qual ? "--qual" : "--qual-dump") + " requires greedy decoding");
         if (!draft_trace.empty()) throw rs::SamplingReject("--draft-trace is unavailable with --temperature above zero");
         if (chat_prompt == 0) throw rs::SamplingReject("--chat-prompt must supply a row for sampling");
         if (phases.empty()) throw rs::SamplingReject("--phases must include a chat phase for sampling");
         for (auto& ph : phases) {
+            if (sampled_spec && ph.starts_with("schats")) continue;
             const auto plain = rs::sampled_chat_phase(ph);
             if (plain != ph) drafter_plain += (drafter_plain.empty() ? "" : ",") + ph + "->" + plain;
             ph = plain;
@@ -3201,7 +3206,9 @@ int main(int argc, char** argv) {
                                   strix::spec::CohortDraftArms* arms = nullptr,
                                   std::span<const std::uint32_t> prompt = {}) {
             std::optional<strix::spec::HybridArbiter> hybrid;
-            if (hybrid_on && drafter && !fixed_drafts) {
+            std::optional<strix::ds41::dspark::SampledWindow> sampled;
+            if (request_sampler) sampled.emplace(prompt, next);
+            if (!sampled && hybrid_on && drafter && !fixed_drafts) {
                 hybrid.emplace().commit(imported.tokens);
                 hybrid->commit(prompt);
                 hybrid->commit(std::span(&next, 1));
@@ -3215,6 +3222,8 @@ int main(int argc, char** argv) {
             stop.enabled = incremental_stop && tier->marginal_shadow();
             std::vector<double> hits_by_layer(layers_arg);
             const bool learn_costs = controller_learn || (!seeded && !learn_given);
+            strix::spec::MissBudgetController miss_budget;
+            double plain_verify_ms = 0;
             double wait_per_row_ms = 0;
             double prev_draft = 0, prev_verify = 0, prev_append = 0, prev_misses = 0, prev_fetched = 0, prev_pref = 0, prev_cov = 0, prev_lookups = 0;
             std::uint32_t prev_k = 0, prev_a = 0;
@@ -3263,13 +3272,25 @@ int main(int argc, char** argv) {
                 const auto head_rows = stop.enabled && !fixed_drafts && !probe_here
                     ? controller.incremental_limit(stop, std::min(max_rows, remaining) - 1U)
                     : strix::ds41::dspark::block_size;
-                const bool want = head_rows && drafter && !(active && hybrid->skip_neural_draft()) &&
+                const bool budgeting = native && tplan.three_tier && suffix_truncate && !baseline_arena &&
+                                       !sampled && !active && !fixed_drafts && !probe_here && !arms;
+                const auto row_limit = budgeting ? miss_budget.limit(max_rows) : max_rows;
+                const bool want = row_limit > 1U && head_rows && drafter && !(active && hybrid->skip_neural_draft()) &&
                                   (fixed_drafts || probe_here || controller.draft_next());
                 const auto choice = arms && !fixed_drafts && !probe_here
                     ? arms->choose(1U, pos, std::min(max_rows, remaining), want, strix::ds41::dspark::block_size)
                     : strix::spec::CohortDraftArms::Choice{};
                 bool drafted = false;
-                if (want && remaining > 1U && (choice.arm == strix::spec::ArmSelector::kNone ||
+                if (sampled) sampled->reset(controller, std::min(max_rows, remaining));
+                if (sampled && remaining > 1U) {
+                    DeviceScope ds(ddev);
+                    const auto td = std::chrono::steady_clock::now();
+                    k = sampled->generate(*drafter, request_sampler->target, next, pos,
+                        std::min(max_rows, remaining) - 1U, fixed_drafts, &dtimes);
+                    d = sampled->chain.draft;
+                    draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td).count();
+                    drafted = true;
+                } else if (want && remaining > 1U && (choice.arm == strix::spec::ArmSelector::kNone ||
                                                choice.source == strix::spec::Source::model)) {
                     DeviceScope ds(ddev);
                     const auto td = std::chrono::steady_clock::now();
@@ -3277,10 +3298,10 @@ int main(int argc, char** argv) {
                     draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td).count();
                     drafted = true;
                     k = probe_here ? 0U : fixed_drafts ? fixed_drafts : controller.choose(d, head_rows);
-                    k = std::min({k, max_rows - 1U, remaining - 1U, head_rows});
+                    k = std::min({k, row_limit - 1U, remaining - 1U, head_rows});
                 }
                 const auto proposed = k;
-                if (drafted && native && tplan.three_tier && suffix_truncate && !baseline_arena)
+                if (!sampled && drafted && native && tplan.three_tier && suffix_truncate && !baseline_arena)
                     k = controller.safe_drafts(d, k, prev_verify * 1e-3, wait_per_row_ms * 1e-3);
                 std::vector<std::uint32_t> rows{next};
                 const auto suffix_dropped = proposed - k;
@@ -3293,7 +3314,8 @@ int main(int argc, char** argv) {
                 }
                 const auto neural = active ? hybrid->neural_count() : k;
                 rows.insert(rows.end(), candidates.begin(), candidates.end());
-                k = static_cast<unsigned>(candidates.size());
+                if (sampled && !fixed_drafts) sampled->extend(rows, std::min(max_rows, remaining));
+                k = static_cast<unsigned>(rows.size() - 1);
                 if (choice.source == strix::spec::Source::lookup) {
                     const auto copy = arms->copy();
                     rows.insert(rows.end(), copy.begin(), copy.end());
@@ -3306,9 +3328,11 @@ int main(int argc, char** argv) {
                 auto* shadow = tier->marginal_shadow();
                 if (shadow) shadow->prices = cutter.prices();
                 const auto s = run_window(rows, wt);
-                const auto a = static_cast<std::uint32_t>(strix::spec::greedy_matching_prefix(
+                unsigned replacement = 0;
+                const auto a = sampled ? sampled->verify(*request_sampler, s.logits, rows, pos, replacement)
+                    : static_cast<std::uint32_t>(strix::spec::greedy_matching_prefix(
                     std::span<const std::uint32_t>(rows).subspan(1), s.tokens));
-                const std::uint32_t kept = a + 1U, after = s.tokens[a];
+                const std::uint32_t kept = a + 1U, after = sampled ? replacement : s.tokens[a];
                 if (trace_out && drafted && (probe_here || fixed_drafts || compare || qual)) {  // acceptance record (host logging only; never a timed controller arm)
                     std::ostringstream ts;
                     ts << "{\"phase\":\"" << phase << "\",\"pos\":" << pos << ",\"t\":" << next << ",\"k\":" << k << ",\"rows\":" << rows.size()
@@ -3389,7 +3413,7 @@ int main(int argc, char** argv) {
                 if (stop.enabled && shadow && shadow->rows == rows.size())
                     stop.observe(shadow->rows, shadow->cold, (win_ms - draft_ms) * 1e-3,
                                  static_cast<double>(wt.st.disk_wait_ns) * 1e-9);
-                if (drafted && neural) controller.observe(d, neural, std::min(neural, a));
+                if (!sampled && drafted && neural) controller.observe(d, neural, std::min(neural, a));
                 // costs: draft = every draft step run (also when it chose no draft); verify[R] = the window's full cycle (start
                 // to the next start: target, commit, append, vocabulary, controller, JSON) minus its draft step, set when the
                 // next window starts (credit); extra = 0, so the no-draft alternative carries the same per-window work
@@ -3447,6 +3471,13 @@ int main(int argc, char** argv) {
                     // ExpertWindow only sums cold fractions. Uniform rates give
                     // the same sum for equal top-k without per-layer timelines.
                     const auto reads = wt.st.disk_reads + wt.st.landing_promoted;
+                    if (budgeting) {
+                        // This backend reports serviced reads including promoted landings.
+                        const double wait_ms = static_cast<double>(wt.st.disk_wait_ns + wt.st.landing_wait_ns) * 1e-6;
+                        if (rows.size() == 1) plain_verify_ms = wt.step_ms + wt.finish_ms + wt.boundary_ms;
+                        miss_budget.observe({reads, wt.st.lookups, reads ? wait_ms / static_cast<double>(reads) : 0.0},
+                                            static_cast<unsigned>(rows.size()), a, plain_verify_ms);
+                    }
                     const double hit = std::max(0., 1. - static_cast<double>(reads) / wt.st.lookups);
                     std::fill(hits_by_layer.begin(), hits_by_layer.end(), hit);
                     controller.observe_native_io(hits_by_layer, wt.st.disk_read_bytes, wt.st.landing_promoted,
@@ -4195,7 +4226,18 @@ int main(int argc, char** argv) {
                             drafter->set_vocabulary(strix::ds41::dspark::Vocab{});
                         }
                     }
-                    const auto next = ingest_prompt(sq.second, P, drafter != nullptr, name, no_progress);
+                    if (request_sampler) {
+                        request_sampler->begin_chat(std::span(sq.second).first(P));
+                        request_sampler->target.history.reset();
+                        if (guard_requested && starts_thinking(sq.second))
+                            request_sampler->target.history = fresh_guard(chat_steps);
+                    }
+                    const auto next = ingest_prompt(sq.second, P, drafter != nullptr, name, no_progress,
+                                                    request_sampler ? &*request_sampler : nullptr);
+                    if (request_sampler) {
+                        io.logits = true;
+                        io.logits_last_row = false;
+                    }
                     if (controller_scope == "chat") {  // every chat from a fresh controller (an R6 -> R2 sweep each)
                         fresh_controller(!controller_prior_alt || occurrence % 4U == 1U || occurrence % 4U == 2U);  // --controller-prior-alt: A B B A
                         costs = seeded ? *seed_costs : strix::ds41::dspark::WindowController::Costs{};
@@ -4211,7 +4253,7 @@ int main(int argc, char** argv) {
                     outv.assign(1, next);  // the prompt's greedy token, then one output per committed row
                     spec_out = &outv;
                     std::optional<strix::spec::CohortDraftArms> arms;
-                    if (phases_arg == "auto" && !(hybrid_on && drafter && !fixed_drafts)) {
+                    if (!request_sampler && phases_arg == "auto" && !(hybrid_on && drafter && !fixed_drafts)) {
                         constexpr auto capacity = strix::ds41::dspark::lookup_capacity;
                         arms.emplace(drafter != nullptr, capacity);
                         const auto history = std::span<const std::uint32_t>(imported.tokens);
@@ -4222,8 +4264,13 @@ int main(int argc, char** argv) {
                     (void)speculate(next, chat_steps, name, false, tot, arms ? &*arms : nullptr,
                                     std::span<const std::uint32_t>(sq.second).first(P));
                     spec_out = nullptr;
+                    if (request_sampler && guard_requested) {
+                        const auto* guard = static_cast<const strix::serve::ThinkingLoopGuard*>(request_sampler->target.history.get());
+                        emit("{\"event\":\"thinking\",\"closure_reason\":" +
+                             rs::json_str(guard ? guard->closure_reason() : "off") + "}");
+                    }
                     // fail fast: this speculative chat against its plain arm when that ran already
-                    if (const auto* b = canonical_chat(c); b && !same_tokens(*b, outv)) {
+                    if (const auto* b = canonical_chat(c); !request_sampler && b && !same_tokens(*b, outv)) {
                         emit("{\"event\":\"chat_tokens_early\",\"chat\":\"" + c + "\",\"pass\":false}");
                         ++failures;
                         break;
@@ -4335,7 +4382,7 @@ int main(int argc, char** argv) {
         std::map<std::string, const std::vector<std::uint32_t>*> arms;
         for (const auto& [key, sp] : chat_spec) arms["spec:" + key] = &sp;
         for (const auto& [key, pl] : chat_plain) arms["plain:" + key] = &pl;
-        if (!chat_spec.empty())
+        if (!request_sampler && !chat_spec.empty())
             for (const auto& [key, spp] : arms) {
                 const auto& sp = *spp;
                 const auto* ref = canonical_chat(key.substr(key.rfind('-') + 1));

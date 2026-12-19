@@ -32,7 +32,11 @@ constexpr NativeSlotBudget native_slot_budget(std::uint64_t planned, std::uint64
 
 // Only resize a full single-rank transient pool. Both banks are charged
 // to the same aperture, keeping fixed keys and reader reserves intact.
-constexpr NativeSlotBudget native_prompt_pool(NativeSlotBudget budget, unsigned world, bool fixed) {
+// Decode LRU relies on keeping the repeated turn resident. Widening
+// the prompt banks would take 176 slots from that working set.
+constexpr NativeSlotBudget native_prompt_pool(NativeSlotBudget budget, unsigned world, bool fixed,
+                                               bool decode_lru = false) {
+    if (decode_lru) return budget;
     constexpr unsigned target = 2U * 128U;
     if (world == 1 && !fixed && budget.prompt_experts == 80U && budget.residents >= 4096U + target - 80U) {
         budget.residents -= target - budget.prompt_experts;
@@ -189,7 +193,8 @@ public:
     void enqueue_begin(void* stream);
     unsigned last_misses(unsigned layer) const;
     void export_routes(unsigned layer, const ds41::BuildRoutesView& routes, void* stream, bool predict);
-    void predict(unsigned layer, const unsigned* ids, unsigned count, void* stream);
+    unsigned live_probe(unsigned layer, unsigned planned, void* stream);
+    void predict(unsigned layer, unsigned* ids, const float* weights, unsigned count, void* stream);
     void enqueue_end(void* stream);
     void retire_pass(unsigned rows, bool graphed);
     void decode(unsigned layer, const std::uint32_t* ids, unsigned rows,

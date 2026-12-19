@@ -2,10 +2,15 @@
 #include "strix/ds41_landing.hpp"
 #include "strix/ds41_prefill.hpp"
 #include <hip/hip_runtime.h>
+#if __has_include(<tierstream/dg_matrix.h>)
+#include "../../hip/core/early_gate_up.hpp"
+#include "strix/tier/early_row.hpp"
+#endif
 #include <strix/env_flags.hpp>
 #include "ds41_strix.hpp"
 #include "strix/tier/route_heat.cuh"
 #include "../../hip/core/subset_streamer.hpp"
+#include "../../hip/core/shadow_advice.hpp"
 #include "../../hip/core/prefill_banks.hpp"
 #if __has_include(<tierstream/transient_arena_lease.hpp>)
 #include <tierstream/transient_arena_lease.hpp>
@@ -86,9 +91,19 @@ std::string HipTierSite::slim_identity(const std::filesystem::path& path) {
     return identity;
 }
 struct HipTierSite::State {
+#if __has_include(<tierstream/dg_matrix.h>)
+    using Early = tier::EarlyGateUpDispatcher<tier::HipEarlySlot>;
+    std::unique_ptr<Early> early; // must outlive ctx
+#endif
     std::unique_ptr<ts_desc, decltype(&ts_desc_free)> desc{nullptr, ts_desc_free};
     std::unique_ptr<ts_ctx, decltype(&ts_close)> ctx{nullptr, ts_close};
     ts_dg_device_view view{};
+    const unsigned char* file_tiers = nullptr;
+    const unsigned* file_counts = nullptr;
+    spec::MissSample retired{};
+    bool budget_drafts = false;
+    unsigned* retired_files = nullptr;
+    unsigned long long skipped = 0, files = 0, windows = 0, replays = 0;
     std::unique_ptr<::strix::hip::core::SubsetStreamer> subsets;
     std::vector<::strix::moe::SubsetSource> sources;
     std::unique_ptr<::strix::hip::core::PrefillBanks> banks;
@@ -157,6 +172,9 @@ struct HipTierSite::State {
     unsigned long long demand = 0, missed = 0;
     void report_demand() {
         if (demand) std::fprintf(stderr, "native demand: lookups=%llu misses=%llu\n", demand, missed);
+        if (windows) std::fprintf(stderr, "native decode: windows=%llu graphs=%llu file_misses=%llu\n",
+                                  windows, replays, files);
+        windows = replays = files = 0;
         demand = missed = 0;
     }
     std::array<double, layers> wait_per_row{};
@@ -224,7 +242,9 @@ struct HipTierSite::State {
                              static_cast<unsigned long long>(totals.resident_units));
         }
         if (passes) std::fprintf(stderr, "native passes=%llu graph_launches=%llu cold=%llu probes=%llu\n", passes, launches, cold, probes);
+        if (file_counts) std::fprintf(stderr, "native shadow skipped=%llu\n", skipped);
         if (mailbox) (void)hipFree(mailbox);
+        if (retired_files) (void)hipHostFree(retired_files);
         if (reply) (void)hipHostFree(reply);
         if (directory) (void)hipFree(directory);
         if (local_ids) (void)hipFree(local_ids);
@@ -434,6 +454,8 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     // reader pool against that same aperture. Keep the original cap and
     // remove those slots from the end of the weighted resident prefix.
     // The single-rank recipe already reserves reset and reader buffers.
+    const bool decode_lru = slice.world == 1 && transient && totals.n_disk &&
+                            ::strix::env_flag_default_off("STRIX_DS41_DECODE_LRU");
     if (totals.n_disk) {
         constexpr std::uint64_t stride = (3 * matrix + 4095) / 4096 * 4096;
         const auto reserve = native_buffer_slots(slice.world, stride, o.dg_landing_blocks, o.dg_disk_queue);
@@ -442,7 +464,7 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
             o.dg_spare_slots = std::min<unsigned>(layers * b.dynamic_slots_per_layer,
                                                   static_cast<unsigned>(totals.n_disk + reserve));
         const auto budget = native_prompt_pool(native_slot_budget(totals.n_resident, reserve, transient,
-                                                                 o.dg_spare_slots), slice.world, !fixed.empty());
+                                                                 o.dg_spare_slots), slice.world, !fixed.empty(), decode_lru);
         if (transient) o.dg_spare_slots = budget.prompt_experts;
         s.prompt_experts = budget.prompt_experts;
         if (transient && !s.prompt_experts) throw std::runtime_error("native experts: insufficient transient slots");
@@ -470,6 +492,14 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     }
     std::vector<ts_dg_unit> initial;
     for (auto k : hot) initial.push_back({static_cast<int>(k/slice.count), static_cast<int>(k%slice.count)});
+    // Transient prompt holds leave the decode working set intact. Admit
+    // first touches immediately when optimizing for a repeated turn.
+    if (decode_lru) {
+        o.policy = TS_POLICY_LRU;
+        o.score_hysteresis = 0;
+        s.budget_drafts = true;
+        std::fprintf(stderr, "native experts: decode LRU admission\n");
+    }
     o.dg_seed = initial.data();
     o.dg_seed_n = static_cast<unsigned>(initial.size());
     const unsigned holds = s.prompt_experts ? 0U : 2U * slice.count;
@@ -484,6 +514,11 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     ts_ctx* ctx = nullptr;
     require_ts(ts_open(d, &b, plan.get(), &o, &ctx));
     s.ctx.reset(ctx);
+#if __has_include(<tierstream/dg_matrix.h>)
+    if (o.dg_landing_blocks && slice.count == experts)
+        s.early = State::Early::open(ctx, {0, matrix, 2*matrix, matrix, matrix, matrix},
+                                     top_k, 256 + 2304*5/4);
+#endif
     s.protection.assign(fixed, slice.count);
     for (unsigned l = 0; l < s.protection.rows.size(); ++l)
         if (!s.protection.rows[l].empty())
@@ -509,6 +544,14 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
         throw std::runtime_error("native slot geometry mismatch");
     for (int i = 0; i < static_cast<int>(layers); ++i)
         if (ts_dg_gated_index(ctx, i) != i) throw std::runtime_error("native layer mapping mismatch");
+    if (slice.world == 1 && ::strix::env_flag_default_off("STRIX_DS41_SHADOW_FILE")) {
+        [&]<class View>(const View& v) {
+            if constexpr (requires { v.tier_of; v.file_misses; }) {
+                s.file_tiers = v.tier_of;
+                s.file_counts = v.file_misses;
+            }
+        }(s.view);
+    }
     s.resident_slots = totals.n_resident;
     hipPointerAttribute_t attr{};
     require_hip(hipPointerGetAttributes(&attr, s.view.slot_of));
@@ -517,6 +560,8 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     if (!s.subsets && std::string_view(props.gcnArchName).starts_with("gfx1151")) {
         require_hip(hipExtMallocWithFlags(reinterpret_cast<void**>(&s.mailbox), sizeof(*s.mailbox), hipDeviceMallocUncached));
         require_hip(hipHostMalloc(&s.reply, sizeof(*s.reply)));
+        if (s.file_counts && s.file_tiers)
+            require_hip(hipHostMalloc(&s.retired_files, layers * sizeof(unsigned)));
 #ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
         if (s.rolling && s.mapped_slots && slice.world == 1)
             require_hip(hipHostMalloc(&s.early_ids, 2 * top_k * sizeof(unsigned)));
@@ -992,6 +1037,8 @@ spec::ExpertWindow HipTierSite::price() const {
     // Under the uniform routing model each rank sees top_k / world selections per row.
     const unsigned active = top_k * state_->local_count / experts;
     auto price = spec::ExpertWindow::streamed(state_->local_count, active, 3 * matrix, state_->hits, state_->bandwidth);
+    price.retired = state_->retired;
+    price.budget_drafts = state_->budget_drafts && state_->retired_files;
     if (state_->min_rows) {
         price.min_verify_rows = state_->min_rows;
         price.cold_wait_per_row = std::accumulate(state_->wait_per_row.begin(), state_->wait_per_row.end(), 0.0);
@@ -1038,14 +1085,36 @@ void HipTierSite::enqueue_begin(void* stream) {
 
 unsigned HipTierSite::last_misses(unsigned layer) const {
     const auto& s = *state_;
-    return s.passes ? s.reply->misses[layer] : 0U;
+    if (!s.passes) return 0;
+    return s.retired_files ? s.retired_files[layer] : s.reply->misses[layer];
 }
 
-void HipTierSite::predict(unsigned layer, const unsigned* ids, unsigned count, void* stream) {
+unsigned HipTierSite::live_probe(unsigned layer, unsigned planned, void* stream) {
     auto& s = *state_;
+    if (!s.file_counts || !s.file_tiers) return planned;
+    // Only the uncaptured split pass gets here. The export and hit work
+    // precede this read, while the service continues demand independently.
+    unsigned files = 0;
+    const auto queue = static_cast<hipStream_t>(stream);
+    require_hip(hipMemcpyAsync(&files, s.file_counts + layer, sizeof(files), hipMemcpyDeviceToHost, queue));
+    require_hip(hipStreamSynchronize(queue));
+    return std::min(planned, ::strix::tier::ShadowProbePolicy::tier(files));
+}
+
+void HipTierSite::predict(unsigned layer, unsigned* ids, const float* weights, unsigned count, void* stream) {
+    auto& s = *state_;
+    const auto queue = static_cast<hipStream_t>(stream);
+    if (!weights) {
+        ++s.skipped;
+        require_hip(hipMemsetAsync(ids, 0xff, count * sizeof(*ids), queue));
+    } else if (s.file_counts && s.file_tiers) {
+        ::strix::hip::core::shadow_advice<<<1, count, 0, queue>>>(
+            ids, weights, count / top_k, top_k, s.file_tiers + (layer + 1) * s.local_count, s.local_count);
+        require_hip(hipGetLastError());
+    }
     require_ts(ts_dg_enqueue_predict(s.ctx.get(), static_cast<int>(layer),
                                      reinterpret_cast<const int*>(ids), static_cast<int>(count), stream));
-    ++s.probes;
+    if (weights) ++s.probes;
 }
 
 void HipTierSite::export_routes(unsigned layer, const ds41::BuildRoutesView& routes, void* stream, bool predict) {
@@ -1066,6 +1135,9 @@ void HipTierSite::export_routes(unsigned layer, const ds41::BuildRoutesView& rou
 
 void HipTierSite::enqueue_end(void* stream) {
     auto& s = *state_;
+    if (s.retired_files)
+        require_hip(hipMemcpyAsync(s.retired_files, s.file_counts, layers * sizeof(unsigned),
+                                   hipMemcpyDeviceToHost, static_cast<hipStream_t>(stream)));
     require_hip(hipMemcpyAsync(s.reply, s.mailbox, sizeof(*s.reply), hipMemcpyDeviceToHost, static_cast<hipStream_t>(stream)));
     require_ts(ts_dg_enqueue_end(s.ctx.get(), stream));
 }
@@ -1082,6 +1154,12 @@ void HipTierSite::retire_pass(unsigned rows, bool graphed) {
         }
     }
 #endif
+    if (s.retired_files) {
+        ++s.windows;
+        s.replays += graphed;
+        s.retired.files = std::accumulate(s.retired_files, s.retired_files + layers, std::uint64_t{0});
+        s.files += s.retired.files;
+    }
     ++s.passes;
     s.launches += graphed;
     s.cold += s.reply->miss_mask != 0;
@@ -1092,6 +1170,10 @@ void HipTierSite::retire_pass(unsigned rows, bool graphed) {
     const auto exposed = after.disk_wait_ns + after.landing_wait_ns;
     const auto delta = exposed - s.before.disk_wait_ns - s.before.landing_wait_ns;
     s.bandwidth = native_exposed_gbps(after.disk_read_bytes + after.landing_promoted * (3 * matrix), exposed);
+    if (s.retired_files) {
+        s.retired.lookups = after.lookups - s.before.lookups;
+        s.retired.miss_ms = s.retired.files ? static_cast<double>(delta) * 1e-6 / static_cast<double>(s.retired.files) : 0.0;
+    }
     s.wait_per_row.fill(0);
     if (s.reply->miss_mask) s.wait_per_row[s.reply->layer] = static_cast<double>(delta) * 1e-9 / rows;
     for (unsigned l = 0; l < layers; ++l)
@@ -1242,6 +1324,25 @@ void HipTierSite::decode(unsigned layer, const std::uint32_t* ids, unsigned rows
     const int parts = static_cast<int>((count + ids_per_part - 1) / ids_per_part);
     ts_dg_stats before{}, after{};
     require_ts(ts_stats_dg(ctx, &before));
+#if __has_include(<tierstream/dg_matrix.h>)
+    tier::EarlyRow<tier::HipEarlySlot> early;
+    if (s.early && rows == 1 && gate.routes.max_rows == 1 && gate.routes.counts && gate.routes.outputs &&
+        !gate.gate_out && !gate.up_out && gate.inter == 2304) {
+        early.begin(*s.early, g, queue, ids, top_k, [gate, format = w.gate_up_format](auto& slot) {
+            auto v = gate;
+            auto* one = slot.single_route();
+            v.routes = {one, one, one, one, 1, 1, one + 1};
+            v.resident = {};
+            v.expert_stride_bytes = 0;
+            v.gate = slot.weights;
+            v.up = static_cast<unsigned char*>(slot.weights) + 2*matrix;
+            v.act_codes = reinterpret_cast<int8_t*>(slot.payload());
+            v.act_deltas = reinterpret_cast<float*>(slot.payload() + v.inter);
+            v.act_sums = reinterpret_cast<int32_t*>(slot.payload() + v.inter + v.inter/8);
+            ds41::enqueue_gate_up(format, v, slot.stream);
+        });
+    }
+#endif
     require_ts(ts_dg_begin_layer(ctx, g, parts));
 #ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
     // begin_layer clears queued hints. Submit nearest first on the owner
@@ -1273,6 +1374,23 @@ void HipTierSite::decode(unsigned layer, const std::uint32_t* ids, unsigned rows
     for (int p = 0; p < parts; ++p) require_ts(ts_dg_enqueue_wait_part(ctx, g, p, stream));
     if (!complete) {
         gate.resident.hits = down.resident.hits = false;
+#if __has_include(<tierstream/dg_matrix.h>)
+        const bool split = early.project(gate.routes.counts, gate.routes.outputs,
+            [&](unsigned j, unsigned output, auto* slot) {
+                if (slot) {
+                    early.publish_a8(*slot, output, gate.inter, gate.act_codes, gate.act_deltas, gate.act_sums);
+                    return;
+                }
+                auto v = gate;
+                v.routes.experts += j;
+                v.routes.begins += j;
+                v.routes.expert_count = 1;
+                v.routes.counts = nullptr;
+                ds41::enqueue_gate_up(w.gate_up_format, v, stream);
+            });
+        if (split) ds41::enqueue_routes_product(w.down_format, down, stream);
+        else
+#endif
         project();
     }
 #ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT

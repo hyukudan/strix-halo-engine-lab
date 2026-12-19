@@ -145,8 +145,25 @@ const char* post_mix_table_name(std::uint32_t ggml_type) noexcept {
 }
 
 // The drafter operations of the speculation arm (spec::dflash::BlockProposalController).
+struct ExactPath {
+    const float* edges;
+    const unsigned* ids;
+    unsigned rows, k, vocabulary;
+    double temperature;
+    std::uint64_t key, first;
+    ExactSelectorRow* reply;
+
+    __device__ void operator()(std::size_t) const {
+        if (!sample_selector_path(edges, ids, rows, k, vocabulary, temperature, key, first, reply))
+            reply[0].count = 0;
+    }
+};
+
 struct SpeculationOps {
     PostMixDrafter::Impl* self = nullptr;
+    bool sampling(double temperature, std::uint64_t key);
+    bool sampled() const;
+    BlockProposal draft_exact(unsigned count, std::uint64_t first);
     void begin_sequence() noexcept;
     [[nodiscard]] bool commit_through(std::uint64_t end);
     [[nodiscard]] std::string closed() const;
@@ -222,11 +239,16 @@ struct PostMixDrafter::Impl {
     WidthStats width;
     std::string head_name;
     std::vector<std::uint32_t> none;
+    std::optional<device_ops::gpu::Buffer<ExactSelectorRow>> exact_reply;
+    std::optional<ExactBlockWindow> exact_window;
+    double temperature = 0;
+    std::uint64_t key = 0;
     std::shared_ptr<BlockProposalController<SpeculationOps>> speculation;
 };
 
 void SpeculationOps::begin_sequence() noexcept {
     self->state->begin_sequence();
+    self->exact_window.reset();
     self->started = false;
     self->fed = false;
     if (self->adaptation.survival_feedback && self->drafter.width_planner_bound())
@@ -257,6 +279,35 @@ void SpeculationOps::restart(std::uint32_t anchor, std::uint64_t position) {
         self->fed_end = position;
     }
 }
+bool SpeculationOps::sampling(double temperature, std::uint64_t key) {
+    if (self->temperature != temperature || self->key != key) self->exact_window.reset();
+    self->temperature = temperature;
+    self->key = key;
+    return true;
+}
+
+bool SpeculationOps::sampled() const { return self->temperature > 0; }
+
+BlockProposal SpeculationOps::draft_exact(unsigned count, std::uint64_t first) {
+    std::vector<unsigned> picks;
+    self->drafter.draft(self->none, count, picks);
+    if (picks.empty()) return {};
+    if (picks.size() > count) throw std::logic_error("oversized solo draft");
+    if (!self->exact_reply) self->exact_reply.emplace(max_depth());
+    std::vector<ExactSelectorRow> rows(picks.size());
+    self->drafter.select_solo([&](const float* edges, const unsigned* ids, unsigned k, unsigned vocab, Stream stream) {
+        auto* reply = self->exact_reply->data();
+        device_ops::transform<true>(1U, ExactPath{edges, ids, static_cast<unsigned>(rows.size()), k, vocab,
+            self->temperature, self->key, first, reply}, stream, "exact solo proposal");
+        device_ops::gpu::copy(rows.data(), reply, rows.size() * sizeof(ExactSelectorRow),
+                              device_ops::gpu::device_to_host, stream);
+        device_ops::gpu::synchronize(stream);
+    });
+    if (!self->exact_window) self->exact_window.emplace(self->temperature);
+    // Relative prices independent of launch timing. One full block adds one pass of work.
+    return self->exact_window->plan(rows, first, 1.0, 1.0 / self->config.block);
+}
+
 void SpeculationOps::draft(std::uint32_t depth, std::vector<std::uint32_t>& out, DraftSurvivalCalibration* feedback) {
     const auto begin = std::chrono::steady_clock::now();
     self->drafter.draft(self->none, depth, out);
@@ -296,6 +347,10 @@ void SpeculationOps::committed_ids(std::uint64_t position, std::span<const std::
     self->fed_end = position + ids.size();
 }
 void SpeculationOps::round(const spec::BlockCycle& cycle, double cycle_ms) {
+    if (sampled() && self->exact_window) {
+        self->exact_window->observe(cycle.verified, cycle.accepted);
+        return;
+    }
     if (!self->drafter.width_planner_bound()) return;
     auto& planner = self->drafter.width_planner();
     const auto position = static_cast<std::uint32_t>(std::min<std::uint64_t>(cycle.position, UINT32_MAX));

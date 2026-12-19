@@ -55,7 +55,9 @@
 // EXACT: a proposal only sets how many rows a verify window commits; the emitted ids are the target's selections.
 // Home: shared (strix::spec::dflash).
 #include "strix/spec/dflash/survival_receipt.hpp"
-#include "strix/spec/verify/block_proposer.hpp"
+#include "strix/spec/verify/predictable_depth.hpp"
+#include "strix/spec/window_rate.hpp"
+#include "strix/token_sampling_device.hpp"
 #include "strix/spec/verify_width_optimizer.hpp"
 
 #include <algorithm>
@@ -75,6 +77,103 @@
 #include <vector>
 
 namespace strix::spec::dflash {
+
+// One compact reply per row. The selector edge plane is [row][predecessor][candidate].
+// Store the same integer intervals used for the draw, in increasing token order.
+struct ExactSelectorRow {
+    ExactDistribution::Entry entries[16];
+    unsigned count, token;
+
+    [[nodiscard]] ExactDistribution law() const {
+        if (!count || count > 16) throw std::invalid_argument("invalid selector support");
+        return ExactDistribution(std::vector<ExactDistribution::Entry>(entries, entries + count));
+    }
+};
+
+#if defined(__HIPCC__)
+__host__ __device__
+#endif
+inline bool sample_selector_path(const float* edges, const unsigned* ids, unsigned rows, unsigned k,
+                                 unsigned vocabulary, double temperature, std::uint64_t key,
+                                 std::uint64_t first, ExactSelectorRow* out) {
+    if (!rows || !k || k > 16 || first > UINT64_MAX - (rows - 1U)) return false;
+    constexpr auto scale = ExactDistribution::denominator;
+    unsigned previous = 0;
+    for (unsigned i = 0; i < rows; ++i) {
+        const auto offset = std::size_t{i} * k;
+        unsigned sorted[16];
+        double probabilities[16];
+        ResidentTokenDraft scratch{};
+        // Use the shared stable normalization and id validation. Only the integer draw below
+        // selects the predecessor for the next row.
+        if (sample_compact_draft_row(edges + (offset + previous) * k, ids + offset, k, vocabulary,
+                                     temperature, false, 0.0, first + i, sorted, probabilities, scratch) == k)
+            return false;
+        const auto ticket = speculation_rng_detail::draw_bits(key, first + i,
+            SpeculationRandomDrawClass::draft_proposal) % scale;
+        auto& row = out[i];
+        row.count = 0;
+        unsigned low = 0;
+        double cdf = 0;
+        for (unsigned j = 0; j < k; ++j) {
+            cdf += scratch.distribution.probabilities[j];
+            const unsigned high = j + 1 == k ? scale : static_cast<unsigned>(cdf * scale + 0.5);
+            if (high == low) continue;
+            row.entries[row.count++] = {scratch.distribution.tokens[j], high - low};
+            if (low <= ticket && ticket < high) row.token = scratch.distribution.tokens[j];
+            low = high;
+        }
+        previous = 0;
+        while (previous < k && ids[offset + previous] != row.token) ++previous;
+        if (previous == k) return false;
+    }
+    return true;
+}
+
+// The device may compute a longer suffix. Admit each row from its conditional law
+// before consulting that row's draw. Never recycle sampled suffixes across passes.
+class ExactBlockWindow {
+    AcceptanceCalibration calibration_;
+    std::vector<DraftFeatures> features_;
+    double temperature_;
+
+public:
+    explicit ExactBlockWindow(double temperature) : temperature_(temperature) {}
+
+    BlockProposal plan(std::span<const ExactSelectorRow> rows, std::uint64_t first,
+                       double base_ms, double slope_ms) {
+        features_.clear();
+        LinearWindow window(base_ms, slope_ms, temperature_);
+        std::vector<ExactDistribution> laws;
+        for (const auto& row : rows) {
+            auto law = row.law();
+            DraftFeatures f{};
+            for (const auto entry : law.support()) {
+                const double p = double(entry.mass) / ExactDistribution::denominator;
+                f.confidence = std::max(f.confidence, p);
+                f.entropy -= p * std::log2(p) / 4.0;
+            }
+            f.entropy = std::min(1.0, f.entropy);
+            if (!window.admit(calibration_, f)) break;
+            if (!law.mass(row.token)) throw std::invalid_argument("selector token outside support");
+            features_.push_back(f);
+            laws.push_back(std::move(law));
+        }
+        auto proposal = PredictableDepthPolicy(laws.size()).propose(first,
+            [&](auto prefix) { return std::move(laws[prefix.size()]); },
+            [&](auto pos, auto, auto, auto) { return rows[pos - first].token; });
+        for (std::size_t i = 0; i < features_.size(); ++i)
+            proposal.acceptance[i] = calibration_.predict(temperature_, i, features_[i]);
+        return proposal;
+    }
+
+    void observe(std::size_t verified, std::size_t accepted) {
+        if (verified > features_.size()) throw std::invalid_argument("unplanned verify rows");
+        calibration_.observe(temperature_, std::span(features_).first(verified), accepted);
+        features_.clear();
+    }
+};
+
 
 struct BlockProposalStats {
     std::uint64_t rounds = 0U;        // cycles this source drafted and the target committed
@@ -379,6 +478,17 @@ public:
     // Ids of the last pass that wait for the next cycle (0: none; the next cycle drafts).
     [[nodiscard]] std::size_t carry_waiting() const noexcept { return tail_armed_ ? tail_.size() : 0U; }
 
+    bool sampling(double temperature, std::uint64_t key, bool selected = false) override {
+        // The outer selector already owns competition. Rejection sampling must
+        // never change its proposal source in response to wall-clock jitter.
+        external_choice_ = selected || temperature > 0;
+        if constexpr (requires { ops_.sampling(temperature, key); }) {
+            if (temperature > 0) drop_carry();
+            return ops_.sampling(temperature, key);
+        }
+        return temperature == 0;
+    }
+
     void propose(std::uint32_t pending, std::uint64_t position, std::uint32_t depth,
                  spec::BlockProposal& out) override {
         out.clear();
@@ -393,7 +503,7 @@ public:
         if (adaptation_.enabled && timed_ && position != last_end_) restart_adaptation();
         bool gear_limited = false;
         // The owner's arm holds the cycles (or is being probed): its own drafts run this one.
-        if (arbiter_ && !arbiter_->block_turn()) {
+        if (!external_choice_ && arbiter_ && !arbiter_->block_turn()) {
             drop_carry();
             ++stats_.yielded;
             return decline({});
@@ -436,7 +546,24 @@ public:
                 anchor_ = position;
             }
             const auto count = std::min(pass, ops_.max_depth());
-            if constexpr (requires { ops_.draft(count, out.tokens, static_cast<DraftSurvivalCalibration*>(nullptr)); })
+            if constexpr (requires { ops_.draft_exact(count, position + 1U); }) {
+                // A sampled pass owns its laws and calibrated prices. Never put its
+                // suffix into the id-only greedy carry.
+                const auto limit = std::min(depth, count);
+                bool exact = true;
+                if constexpr (requires { ops_.sampled(); }) {
+                    exact = ops_.sampled();
+                    if (!exact) ops_.draft(count, out.tokens, feedback_ ? &*feedback_ : nullptr);
+                }
+                if (exact) {
+                    out = ops_.draft_exact(limit, position + 1U);
+                    if (out.tokens.size() > limit || out.q.size() != out.tokens.size() ||
+                        out.acceptance.size() != out.tokens.size())
+                        return fail("unaligned sampled block", out);
+                    for (std::size_t j = 0; j < out.tokens.size(); ++j)
+                        if (!out.q[j].mass(out.tokens[j])) return fail("invalid sampled token", out);
+                }
+            } else if constexpr (requires { ops_.draft(count, out.tokens, static_cast<DraftSurvivalCalibration*>(nullptr)); })
                 ops_.draft(count, out.tokens, feedback_ ? &*feedback_ : nullptr);
             else
                 ops_.draft(count, out.tokens);
@@ -457,7 +584,7 @@ public:
             ++stats_.gear_rounds[gear_->gear() == BurstGear::b4 ? 0U : drafted >= 15U ? 2U : 1U];
             if (gear_limited) ++stats_.gear_limited;
         }
-        price(position, out);
+        if (out.q.empty()) price(position, out);
         drafted_ = true;
         drafted_rows_ = static_cast<std::uint32_t>(out.tokens.size());
         proposed_at_ = std::chrono::steady_clock::now();
@@ -595,7 +722,7 @@ private:
         if (adaptation_.enabled && followed && !continued) restart_adaptation();
         timed_ = !cycle.emitted.empty();
         last_end_ = cycle.position + cycle.emitted.size();
-        if (!arbiter_) return;
+        if (external_choice_ || !arbiter_) return;
         double now = 0.0;
         try {
             now = now_ms_ ? now_ms_()
@@ -659,6 +786,7 @@ private:
     RowAcceptance rows_;
     std::optional<DraftSurvivalCalibration> feedback_;
     std::optional<AsymmetricBurstController> gear_;
+    bool external_choice_ = false;
     std::optional<SourceArbiter> arbiter_;
     std::function<double()> now_ms_;
     bool timed_ = false;

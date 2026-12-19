@@ -83,7 +83,7 @@ int main(int argc, char** argv) try {
     serve::HttpServerConfig http;
     bool check = false, plain = false;
     unsigned slots = 1, rank = 0;
-    bool ranked = false, device_target = false, adaptive = false, wide = false;
+    bool ranked = false, device_target = false, adaptive = false, wide = false, tensor = false;
     WindowPrices prices{};
     std::string address, tier = "exact";
     auto number = [](std::string_view text, unsigned limit) {
@@ -96,6 +96,9 @@ int main(int argc, char** argv) try {
     for (int i=1; i<argc; ++i) {
         const std::string arg = argv[i];
         if (arg=="--adaptive-draft") { adaptive=true; continue; }
+#ifdef STRIX_PACKED_ROWS_SM120
+        if (arg=="--experimental-tensor") { tensor=true; continue; }
+#endif
         if (arg=="--wide-prefill") { wide=true; continue; }
         if (arg=="--device-target") { device_target=true; continue; }
         if (arg=="--no-drafter") { plain = true; continue; }
@@ -104,6 +107,13 @@ int main(int argc, char** argv) try {
         const std::string value = argv[i];
         if (arg=="--model") model = value;
         else if (arg=="--window-ms") {
+#ifdef STRIX_PACKED_ROWS_SM120
+            if (value=="auto") {
+                prices[0]=1;
+                adaptive=true;
+                continue;
+            }
+#endif
             prices=read_window_prices(value);
             adaptive=true;
         }
@@ -173,10 +183,14 @@ int main(int argc, char** argv) try {
         sibling += "-assistant";
         if (std::filesystem::is_regular_file(sibling/"model.safetensors")) draft = sibling;
     }
-    std::cerr << "Muse BASE, " << slots << " slot(s), draft "
+    if (prices[0] && draft.empty())
+        throw std::invalid_argument("--window-ms auto requires a drafter");
+    std::cerr << (tensor?"Muse experimental tensor v2, ":"Muse BASE, ") << slots << " slot(s), draft "
               << (draft.empty() ? "off" : draft.string()) << '\n';
     if ((adaptive || wide) && !device_target) throw std::invalid_argument("device options require --device-target");
-    auto engine = reference_engine(model,draft,peer.get(),rank,device_target,direct,adaptive,wide,prices);
+    if (tensor && (!device_target || tier!="turbo"))
+        throw std::invalid_argument("--experimental-tensor requires --device-target --profile turbo");
+    auto engine = reference_engine(model,draft,peer.get(),rank,device_target,direct,adaptive,wide,prices,tensor);
     std::vector<std::unique_ptr<serve::GenerationEngine>> extra;
     for (unsigned i=1; i<slots; ++i) extra.push_back(reference_slot(*engine));
     serve::GenerationQueue queue;
@@ -189,7 +203,11 @@ int main(int argc, char** argv) try {
     config.reference_class = "BASE";
     config.reasoning_end_marker = "<|eom|>";
     config.reasoning_closure_suffix = "<|start|>assistant";
-    if (tier!="exact") {
+    if (tensor) {
+        config.reference_class = "TURBO";
+        config.engine_description += " (experimental CUDA tensor v2, unqualified)";
+        std::cerr << "experimental CUDA tensor v2, quality gate pending\n";
+    } else if (tier!="exact") {
         config.engine_description += " (no qualified speed levers, using BASE arithmetic)";
         std::cerr << tier << ": no qualified speed levers, using BASE arithmetic\n";
     }

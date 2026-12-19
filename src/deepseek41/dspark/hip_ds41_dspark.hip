@@ -383,8 +383,15 @@ struct DeviceQ8 {
     Buffer<std::uint8_t> bytes;
     std::uint32_t width = 0, outputs = 0;
     std::uint64_t row_bytes = 0;
+    const std::uint8_t* borrowed = nullptr;
+    [[nodiscard]] const std::uint8_t* data() const noexcept { return borrowed ? borrowed : bytes.data; }
     DeviceQ8() = default;
-    explicit DeviceQ8(const Q8WeightGrid& m) : bytes(upload_span(m.bytes)), width(m.width), outputs(m.outputs), row_bytes(m.row_bytes()) {}
+    explicit DeviceQ8(const Q8WeightGrid& m, std::span<const std::uint8_t> shared = {})
+        : width(m.width), outputs(m.outputs), row_bytes(m.row_bytes()) {
+        if (shared.empty()) bytes = upload_span(m.bytes);
+        else if (shared.size() == m.bytes.size()) borrowed = shared.data();
+        else throw std::invalid_argument("DSpark shared Q8 matrix size mismatch");
+    }
 };
 struct DeviceExperts {
     ExpertTensors host;
@@ -734,7 +741,7 @@ struct DeviceDrafter::Impl {
                 for (std::size_t i = 0; i < rewrites.size(); ++i) {
                     check(hipMemcpyAsync(extra_ids.data + rewrites[i].index, leased.data() + i, 4U, hipMemcpyHostToDevice, stream),
                           "shortlist extra id");
-                    STRIX_HIP_LAUNCH_GGL(Wave32, gather_rows_kernel, dim3(8, 1), dim3(256), 0, stream, output.bytes.data,
+                    STRIX_HIP_LAUNCH_GGL(Wave32, gather_rows_kernel, dim3(8, 1), dim3(256), 0, stream, output.data(),
                                          static_cast<unsigned long long>(output.row_bytes), extra_ids.data, rewrites[i].index, extra_rows.data);
                 }
                 check(hipGetLastError(), "shortlist gather launch");
@@ -749,7 +756,7 @@ struct DeviceDrafter::Impl {
                 for (std::size_t i = 0; i < rewrites.size(); ++i) {
                     check(hipMemcpyAsync(extra_ids.data + rewrites[i].index, extra_ids_host_stage.data() + i, 4U, hipMemcpyHostToDevice, stream),
                           "shortlist extra id");
-                    STRIX_HIP_LAUNCH_GGL(Wave32, gather_rows_kernel, dim3(8, 1), dim3(256), 0, stream, output.bytes.data,
+                    STRIX_HIP_LAUNCH_GGL(Wave32, gather_rows_kernel, dim3(8, 1), dim3(256), 0, stream, output.data(),
                                          static_cast<unsigned long long>(output.row_bytes), extra_ids.data, rewrites[i].index, extra_rows.data);
                 }
                 check(hipGetLastError(), "shortlist gather launch");
@@ -846,7 +853,7 @@ struct DeviceDrafter::Impl {
     }
 
     Impl(const Weights& w, DeviceDrafter::Options opts)
-        : main_proj(w.main_proj), output(w.output), main_norm(upload_span(w.main_norm)), final_norm(upload_span(w.final_norm)),
+        : main_proj(w.main_proj), output(w.output, opts.shared_output), main_norm(upload_span(w.main_norm)), final_norm(upload_span(w.final_norm)),
           confidence(upload_span(w.confidence)), transition_token_embedding(upload_span(w.transition_token_embedding.bits)), markov_head(upload_span(w.markov_head.bits)),
           owned_embedding(w.token_embd.bits.empty() ? Buffer<std::uint16_t>{} : upload_span(w.token_embd.bits)),
           token_embd(w.token_embd.bits.empty() ? opts.shared_token_embd : owned_embedding.data),
@@ -1016,9 +1023,9 @@ struct DeviceDrafter::Impl {
     void q8_linear_staged(const DeviceQ8& w, std::uint32_t rows, float* out) {
         const auto chunk = row_chunk(w.width);
         if ((chunk < rows && wide_rows == 1U) || (rows > 1U && wide_rows == 2U))
-            return q8_rows<8>(w.bytes.data, w, w.outputs, codes.data, deltas.data, rows, out);
+            return q8_rows<8>(w.data(), w, w.outputs, codes.data, deltas.data, rows, out);
         for (std::uint32_t r0 = 0; r0 < rows; r0 += chunk)
-            q8_product(w.bytes.data, w, w.outputs, codes.data, deltas.data, r0, std::min(chunk, rows - r0), out);
+            q8_product(w.data(), w, w.outputs, codes.data, deltas.data, r0, std::min(chunk, rows - r0), out);
     }
     // y[rows][outputs] = Q8_0 linear of x (A8 per row), launched in row chunks whose staged rows fit in LDS.
     void q8_linear(const DeviceQ8& w, const float* xin, std::uint32_t rows, float* out) {
@@ -1246,14 +1253,14 @@ struct DeviceDrafter::Impl {
         if (group_open) {  // leased ids, no wait: the gather is ordered behind the copy on the stream
             const auto& leased = leased_ids.emplace_back(fresh);
             check(hipMemcpyAsync(extra_ids.data + first, leased.data(), leased.size() * 4U, hipMemcpyHostToDevice, stream), "extra ids");
-            STRIX_HIP_LAUNCH_GGL(Wave32, gather_rows_kernel, dim3(8, static_cast<unsigned>(leased.size())), dim3(256), 0, stream, output.bytes.data,
+            STRIX_HIP_LAUNCH_GGL(Wave32, gather_rows_kernel, dim3(8, static_cast<unsigned>(leased.size())), dim3(256), 0, stream, output.data(),
                                static_cast<unsigned long long>(output.row_bytes), extra_ids.data, first, extra_rows.data);
             check(hipGetLastError(), "gather launch");
             return;
         }
         extra_ids_host_stage = fresh;
         check(hipMemcpyAsync(extra_ids.data + first, extra_ids_host_stage.data(), fresh.size() * 4U, hipMemcpyHostToDevice, stream), "extra ids");
-        STRIX_HIP_LAUNCH_GGL(Wave32, gather_rows_kernel, dim3(8, static_cast<unsigned>(fresh.size())), dim3(256), 0, stream, output.bytes.data,
+        STRIX_HIP_LAUNCH_GGL(Wave32, gather_rows_kernel, dim3(8, static_cast<unsigned>(fresh.size())), dim3(256), 0, stream, output.data(),
                            static_cast<unsigned long long>(output.row_bytes), extra_ids.data, first, extra_rows.data);
         check(hipGetLastError(), "gather launch");
         check(hipStreamSynchronize(stream), "extra rows");
@@ -1282,7 +1289,7 @@ struct DeviceDrafter::Impl {
             enqueue_rms_norm(x.data, rows, hidden, final_norm.data, xn.data, stream);
             enqueue_quantize_a8(xn.data, hidden, rows, codes.data, deltas.data, sums.data, stream);
             if (cc != 0U) {
-                v.weights = output.bytes.data + static_cast<std::size_t>(cb) * output.row_bytes; v.outputs = cc; v.out = logits.data;
+                v.weights = output.data() + static_cast<std::size_t>(cb) * output.row_bytes; v.outputs = cc; v.out = logits.data;
                 enqueue_product(WeightFormat::q8_0, v, stream);
             }
         };
@@ -1568,18 +1575,18 @@ struct DeviceDrafter::Impl {
     // y[rows][outputs] = Q8_0 linear of the rows of a pass from already-quantized A8 activations in b.codes/b.deltas.
     void batch_q8_linear_staged(const DeviceQ8& w, std::uint32_t rows, float* out) {
         auto& b = *bs;
-        if (bcfg.wide_rows == 32U) return q8_rows<32>(w.bytes.data, w, w.outputs, b.codes.data, b.deltas.data, rows, out);
-        if (bcfg.wide_rows == 16U) return q8_rows<16>(w.bytes.data, w, w.outputs, b.codes.data, b.deltas.data, rows, out);
+        if (bcfg.wide_rows == 32U) return q8_rows<32>(w.data(), w, w.outputs, b.codes.data, b.deltas.data, rows, out);
+        if (bcfg.wide_rows == 16U) return q8_rows<16>(w.data(), w, w.outputs, b.codes.data, b.deltas.data, rows, out);
         const auto chunk = row_chunk(w.width);
         if ((chunk < block_size && wide_rows == 1U) || wide_rows == 2U)  // the single draft's wide-row kernel
-            return q8_rows<8>(w.bytes.data, w, w.outputs, b.codes.data, b.deltas.data, rows, out);
+            return q8_rows<8>(w.data(), w, w.outputs, b.codes.data, b.deltas.data, rows, out);
         if (chunk >= block_size) {  // one staged launch per block in the single draft: parts in the same row class
-            for (const auto& part : batch::same_bucket_parts(rows)) q8_product(w.bytes.data, w, w.outputs, b.codes.data, b.deltas.data, part.first, part.rows, out);
+            for (const auto& part : batch::same_bucket_parts(rows)) q8_product(w.data(), w, w.outputs, b.codes.data, b.deltas.data, part.first, part.rows, out);
             return;
         }
         for (std::uint32_t lane0 = 0; lane0 < rows; lane0 += block_size)  // the single draft's row chunks, lane by lane
             for (std::uint32_t r0 = 0; r0 < block_size; r0 += chunk)
-                q8_product(w.bytes.data, w, w.outputs, b.codes.data, b.deltas.data, lane0 + r0, std::min(chunk, block_size - r0), out);
+                q8_product(w.data(), w, w.outputs, b.codes.data, b.deltas.data, lane0 + r0, std::min(chunk, block_size - r0), out);
     }
     // y[rows][outputs] = Q8_0 linear of the rows of a pass (whole blocks): the kernel q8_linear launches for one
     // block, over parts of the pass's rows.
@@ -1761,7 +1768,7 @@ struct DeviceDrafter::Impl {
                     cc = rank == 0U ? half : g.core - half;
                 }
             }
-            const std::uint8_t* w_core = output.bytes.data + static_cast<std::size_t>(cb) * output.row_bytes;
+            const std::uint8_t* w_core = output.data() + static_cast<std::size_t>(cb) * output.row_bytes;
             if (cc != 0U && bcfg.wide_rows == 32U) q8_rows<32>(w_core, output, cc, in_codes, in_deltas, g.rows, out);
             else if (cc != 0U && bcfg.wide_rows == 16U) q8_rows<16>(w_core, output, cc, in_codes, in_deltas, g.rows, out);
             else if (cc != 0U)
@@ -2046,7 +2053,7 @@ DeviceDrafter::Footprint DeviceDrafter::footprint(const Weights& w, std::uint32_
     const auto q8 = [](const Q8WeightGrid& m) { return static_cast<std::uint64_t>(m.bytes.size()); };
     const auto f32 = [](std::span<const float> v) { return static_cast<std::uint64_t>(v.size()) * 4U; };
     const auto f16 = [](const F16Matrix& m) { return static_cast<std::uint64_t>(m.bits.size()) * 2U; };
-    f.weights = q8(w.main_proj) + q8(w.output) + f32(w.main_norm) + f32(w.final_norm) + f32(w.confidence) + f16(w.transition_token_embedding) +
+    f.weights = q8(w.main_proj) + (options.shared_output.empty() ? q8(w.output) : 0U) + f32(w.main_norm) + f32(w.final_norm) + f32(w.confidence) + f16(w.transition_token_embedding) +
                 f16(w.markov_head) + f16(w.token_embd);
     const std::uint64_t ec = std::min<std::uint64_t>(options.expert_count, max_experts);
     for (const auto& h : w.stage)

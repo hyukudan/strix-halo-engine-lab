@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <functional>
 #include <span>
 #include <vector>
 
@@ -73,6 +74,9 @@ public:
     // One draft step from `token` at position next(): five drafted tokens and their confidences.
     [[nodiscard]] dspark::Draft draft(std::uint32_t token, bool keep_logits = false, CudaDraftTimes* times = nullptr,
                                      std::uint32_t heads = dspark::block_size);
+    // A missing selection ends the chain before drawing that position.
+    using SampleRow = std::function<unsigned(std::span<const float>, std::span<const unsigned>)>;
+    void sample_markov(unsigned anchor, unsigned depth, CudaDraftTimes* times, const SampleRow& select);
     [[nodiscard]] std::uint64_t next() const noexcept;
     // Draft vocabulary (default: all ids); extra ids gather their head rows from the output tensor.
     void set_vocabulary(const dspark::Vocab& vocabulary);
