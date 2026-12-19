@@ -1456,9 +1456,12 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
         const auto sampler_options = strix::validate_sampling_startup_environment(eff.sampled_mtp.acceptance());
         const bool mtp_on = eff.mtp_spec.value == "1" && (eff.prefill == "gemv" || eff.prefill == "ref");
         // Lane speculation follows the shared regime (on while the cohort is at most kLaneSpecRegimeMaxLive wide) when
-        // served G2 MTP can draft; STRIX_GLM_SERVE_LANE_SPEC=0 / plain / 1 stay explicit.
+        // served G2 MTP can draft; STRIX_GLM_SERVE_LANE_SPEC=0 / plain / 1 stay explicit. When unset, keep modes that
+        // --cohort rejects (--selftest, --serial, --import-listen, --import-gate) on the legacy route.
         const bool lane_spec_explicit = !sv::lane_spec_by_regime("STRIX_GLM_SERVE_LANE_SPEC");
-        const auto lane_spec = sv::pair_lane_spec_default("STRIX_GLM_SERVE_LANE_SPEC", mtp_on && serve_g2);
+        const bool legacy_only_mode = !import_listen.empty() || selftest > 0 || import_gate_on || serial;
+        const auto lane_spec = gs::resolve_glm_lane_spec(
+            strix::envcfg::text("STRIX_GLM_SERVE_LANE_SPEC"), mtp_on, serve_g2, legacy_only_mode);
         const bool wide_cohort = lane_spec != sv::PairLaneSpec::legacy;
         if (wide_cohort) cohort_route = true;
         const bool batch_mtp_catchup = lane_spec == sv::PairLaneSpec::speculate ||
@@ -1881,7 +1884,7 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
             cc.lane_spec_regime = !lane_spec_explicit;
             cc.sparse_drafts = sparse_g2;
             cc.batch_mtp = batch_mtp_catchup;
-            const bool price_g2_seed = strix::envcfg::flag("STRIX_GLM_SERVE_G2_PRICE_SEED", false,
+            const bool price_g2_seed = strix::envcfg::flag("STRIX_GLM_SERVE_G2_PRICE_SEED", true,
                                                          strix::EnvFlagMatch::exact);
             cc.draft_lookahead = cohort_draft_lookahead;
             cc.prefill_chunk = prefill_chunk;
@@ -1917,15 +1920,22 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
                 sampler_options.acceptance == strix::SampledAcceptance::rejection;
             cc.price_seeded_drafts = price_g2_seed && cc.batch_mtp && cc.draft_context.rows_per_slot == 0U &&
                 !rejection_windows;
-            // Per-request lookup in the cohort (opt-in): the CLI arbiter's context arm, bound to the shared cohort lane
+            // Per-request lookup in the cohort (default ON when spec_arbiter && adaptive, matching Lead; set
+            // STRIX_GLM_COHORT_LOOKUP=0 to disable): the CLI arbiter's context arm, bound to the shared cohort lane
             // drafter. Rank 0 owns the index; rank 1 replays the verified windows.
-            const bool lookup_asked = strix::envcfg::flag("STRIX_GLM_COHORT_LOOKUP", false, strix::EnvFlagMatch::exact);
-            cc.context_lookup = lookup_asked && eff.spec_arbiter && cc.kmax != 0U && !rejection_windows;
-            if (lookup_asked && cc.context_lookup) std::fprintf(stderr, "glm cohort lookup: on\n");
-            else if (lookup_asked)
+            const auto lookup_raw = strix::envcfg::text("STRIX_GLM_COHORT_LOOKUP");
+            const auto lookup = gs::resolve_glm_cohort_lookup(
+                lookup_raw, eff.spec_arbiter, eff.adaptive, cc.kmax, rejection_windows);
+            strix::envcfg::record("STRIX_GLM_COHORT_LOOKUP", lookup_raw, lookup.enabled ? "1" : "0");
+            cc.context_lookup = lookup.enabled;
+            if (cc.context_lookup) std::fprintf(stderr, "glm cohort lookup: on\n");
+            else if (lookup.asked && lookup.explicit_env)
                 static_cast<void>(strix::profile::record_decline(
                     {"STRIX_GLM_COHORT_LOOKUP", "1", "0", strix::profile::DeclineOrigin::conflict, {},
-                     !eff.spec_arbiter ? "STRIX_SPEC_ARBITER=0" : cc.kmax == 0U ? "no drafts" : "rejection-sampled windows"},
+                     !eff.spec_arbiter ? "STRIX_SPEC_ARBITER=0"
+                     : !eff.adaptive ? "adaptive off"
+                     : cc.kmax == 0U ? "no drafts"
+                     : "rejection-sampled windows"},
                     std::cerr));
             ops.cohort_channel = &ch;
             if (cc.sampled_windows) {

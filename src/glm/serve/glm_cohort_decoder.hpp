@@ -49,8 +49,10 @@
 #include "strix/spec/lookup/suffix_tail.hpp"
 #include "strix/spec/verify/chained_verify.hpp"
 
+#include "strix/model_data/glm_5_3_flash.hpp"
 #include "glm_serve_control.hpp"
 #include "glm/prefill/glm_pf_wmma.hpp"
+#include "glm/spec/glm_spec_host.hpp"
 
 #include <algorithm>
 #include <array>
@@ -71,6 +73,8 @@ using ::strix::serve::SlotRows;
 // Prompts below this many rows may share one grouped prompt pass: up to ~256 rows a lone short prompt reads most routed
 // experts once anyway (union of 8-of-288 routes), so grouping such prompts reads them once for all members.
 inline constexpr std::uint32_t kGroupShortRows = 257U;
+inline constexpr std::uint32_t kMaxLookupDrafts =
+    static_cast<std::uint32_t>(model_data::glm_5_3_flash::drafter::policy::hip::max_lookup_drafts);
 
 // Verify rows of one spec_stage call: per row the merged greedy id and the non-finite flag (0 = finite).
 struct SpecStageOut {
@@ -94,13 +98,13 @@ struct CohortDecoderConfig {
     ::strix::serve::PairLaneSpec lane_spec = ::strix::serve::PairLaneSpec::legacy;
     std::uint32_t step_rows = kMaxRows;  // physical target capacity agreed by the pair
     std::uint32_t mtp_rows = kMaxRows;   // native packed drafter workspace
-    bool price_seeded_drafts = false;  // G2 catch-up already produced the first draft
+    bool price_seeded_drafts = true;   // G2 catch-up already produced the first draft
     bool lane_spec_regime = false;  // speculate by the shared regime default (serve::apply_lane_spec_regime)
     bool sampled_windows = false;
     // Per-request prompt lookup in the shared cohort (CohortConfig::context_draft): each lane's own context index
     // (reset at admission, never another request's tokens) continues or replaces the MTP chain's proposal; the window is
-    // verified by the target as any draft (greedy keep / coupled sampling). Opt-in: STRIX_GLM_COHORT_LOOKUP=1 with
-    // STRIX_SPEC_ARBITER on, declined for rejection-sampled windows (lookup drafts carry no proposal distribution).
+    // verified by the target as any draft (greedy keep / coupled sampling). Defaults ON when STRIX_SPEC_ARBITER and
+    // adaptive are on (STRIX_GLM_COHORT_LOOKUP=0 disables); declined for rejection-sampled windows (no proposal dist).
     bool context_lookup = false;
     // WP-5 suffix-tail extension (STRIX_SPEC_SUFFIX_TAIL=1, default off) and
     // miss-budget width gating (STRIX_SPEC_MISS_BUDGET=1, default off).
@@ -111,6 +115,35 @@ struct CohortDecoderConfig {
     bool wide_scores = ::strix::serve::wide_cohort_rows_enabled();
     bool media = false;  // image chunks use the pair embed-frame seam, one prompt at a time
 };
+
+// Effective draft cap when per-request prompt context lookup is enabled: lookup copy drafts can fill up to
+// kMaxLookupDrafts (within step_rows - 1) on C1 without inflating MTP drafting beyond kmax.
+[[nodiscard]] inline std::uint32_t cohort_lookup_draft_cap(const CohortDecoderConfig& c) noexcept {
+    if (!c.context_lookup || c.kmax == 0U || c.step_rows <= 1U) return c.kmax;
+    return std::min(std::max(c.kmax, kMaxLookupDrafts), c.step_rows - 1U);
+}
+
+// Keep STRIX_GLM_SERVE_LANE_SPEC unset on the legacy route for modes that --cohort rejects.
+// Explicit values (1, plain, 0) are preserved so the caller can still reject explicit incompatible requests.
+[[nodiscard]] inline ::strix::serve::PairLaneSpec resolve_glm_lane_spec(
+    const char* value, bool mtp_on, bool serve_g2, bool legacy_only_mode) {
+    return ::strix::serve::pair_lane_spec_default(
+        "STRIX_GLM_SERVE_LANE_SPEC", value, mtp_on && serve_g2 && !legacy_only_mode);
+}
+
+struct GlmCohortLookupSelection {
+    bool asked = false;
+    bool explicit_env = false;
+    bool enabled = false;
+};
+
+[[nodiscard]] inline GlmCohortLookupSelection resolve_glm_cohort_lookup(
+    const char* env_value, bool spec_arbiter, bool adaptive, std::uint32_t kmax, bool rejection_windows) {
+    const bool lookup_default = spec_arbiter && adaptive;
+    const bool explicit_env = env_value != nullptr && *env_value != '\0';
+    const bool asked = ::strix::envcfg::parse_flag(env_value, lookup_default, ::strix::EnvFlagMatch::exact);
+    return {asked, explicit_env, asked && spec_arbiter && adaptive && kmax != 0U && !rejection_windows};
+}
 
 // Draft depth for `live` lanes = the lane's fair share of the step's spare rows, ceil((kMaxRows - live) / live), 0 once
 // all anchors fill the forward, or the policy requires one draft per lane and that would exceed the budget.
@@ -486,7 +519,9 @@ public:
     }
 
     // ---- verify windows (the mixed pass)
-    [[nodiscard]] std::uint32_t max_slot_window() const { return drafts_on() ? cfg_.kmax + 1U : 1U; }
+    [[nodiscard]] std::uint32_t max_slot_window() const {
+        return drafts_on() ? cohort_lookup_draft_cap(cfg_) + 1U : 1U;
+    }
     [[nodiscard]] std::uint32_t max_mixed_rows() const { return cfg_.step_rows; }
     [[nodiscard]] std::uint32_t max_mixed_round_rows() const {
         return ::strix::serve::pair_round_rows(cfg_.lane_spec, cfg_.slots, cfg_.step_rows);
@@ -941,8 +976,14 @@ private:
         config.burst_admission = true;
         if (c.lane_spec == ::strix::serve::PairLaneSpec::speculate) {
             ::strix::serve::configure_pair_lane_spec(config, c.slots, c.step_rows, c.mtp_rows, 0.0,
-                                                      config.prior.row_ms, c.price_seeded_drafts && c.batch_mtp);
+                                                      static_cast<double>(spec::kSeededMtpStepMs),
+                                                      c.price_seeded_drafts && c.batch_mtp);
             if (c.lane_spec_regime) ::strix::serve::apply_lane_spec_regime(config);
+            if (c.context_lookup && !config.max_draft_by_live.empty()) {
+                const auto lookup_cap = cohort_lookup_draft_cap(c);
+                config.max_draft = std::max(config.max_draft, lookup_cap);
+                config.max_draft_by_live[0] = std::max(config.max_draft_by_live[0], lookup_cap);
+            }
         }
         return config;
     }
@@ -953,6 +994,11 @@ private:
     config.max_draft_by_live.resize(c.slots);
     for (std::uint32_t live = 1; live <= c.slots; ++live)
         config.max_draft_by_live[live - 1U] = draft_depth(c.kmax, live, c.sparse_drafts, c.step_rows);
+    if (c.context_lookup && !config.max_draft_by_live.empty()) {
+        const auto lookup_cap = cohort_lookup_draft_cap(c);
+        config.max_draft = std::max(config.max_draft, lookup_cap);
+        config.max_draft_by_live[0] = std::max(config.max_draft_by_live[0], lookup_cap);
+    }
     return config;
 }
 

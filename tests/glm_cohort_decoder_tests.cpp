@@ -1338,6 +1338,96 @@ void seeded_draft_pricing() {
     check(plan.max_draft_by_live[7] == 1U, "G2 uses supplied width cost and admits any positive gain");
 }
 
+void cohort_mtp_lookup_and_legacy_modes() {
+    // Bug 1: GLM C1 served MTP depth reaches 3 (R=4) with the 2.4 ms MTP step prior and default catch-up seed pricing.
+    {
+        check(strix::glm::spec::kSeededMtpStepMs == 2.4F, "GLM MTP step prior constant matches 2.4 ms");
+        auto cc = config(3U, 512U);
+        cc.lane_spec = sv::PairLaneSpec::speculate;
+        cc.batch_mtp = true;
+        cc.lane_spec_regime = true;
+        check(cc.price_seeded_drafts, "CohortDecoderConfig defaults price_seeded_drafts ON");
+        const auto sched = gs::glm_cohort_scheduling(cc);
+        check(sched.max_draft == 3U && sched.max_draft_by_live[0] == 3U,
+              "GLM C1 served MTP depth is 3 (R=4), not capped at 2");
+        check(sched.max_draft_by_live == std::vector<std::uint32_t>{3U, 2U, 1U, 1U, 0U},
+              "GLM regime depth table matches 2.4 ms step + catch-up seed pricing");
+        cc.price_seeded_drafts = false;
+        const auto unseeded = gs::glm_cohort_scheduling(cc);
+        check(unseeded.max_draft_by_live[0] == 3U,
+              "GLM C1 reaches depth 3 with 2.4 ms MTP step prior even when catch-up seed pricing is off");
+    }
+
+    // Bug 2: context lookup defaults ON when spec_arbiter && adaptive, with explicit off switch and C1 cap up to 7
+    // without inflating MTP drafting beyond kmax.
+    {
+        const auto def_on = gs::resolve_glm_cohort_lookup(nullptr, true, true, 3U, false);
+        check(def_on.asked && !def_on.explicit_env && def_on.enabled, "lookup defaults ON with arbiter + adaptive");
+        const auto empty_on = gs::resolve_glm_cohort_lookup("", true, true, 3U, false);
+        check(empty_on.asked && !empty_on.explicit_env && empty_on.enabled, "lookup empty env uses default ON");
+        const auto exp_off = gs::resolve_glm_cohort_lookup("0", true, true, 3U, false);
+        check(!exp_off.asked && exp_off.explicit_env && !exp_off.enabled, "lookup=0 explicitly disables");
+        const auto no_arb = gs::resolve_glm_cohort_lookup(nullptr, false, true, 3U, false);
+        check(!no_arb.asked && !no_arb.enabled, "lookup defaults OFF when spec_arbiter is off");
+        const auto no_adp = gs::resolve_glm_cohort_lookup(nullptr, true, false, 3U, false);
+        check(!no_adp.asked && !no_adp.enabled, "lookup defaults OFF when adaptive is off");
+        const auto rej = gs::resolve_glm_cohort_lookup(nullptr, true, true, 3U, true);
+        check(rej.asked && !rej.explicit_env && !rej.enabled, "lookup declined for rejection-sampled windows");
+        const auto exp_rej = gs::resolve_glm_cohort_lookup("1", true, true, 3U, true);
+        check(exp_rej.asked && exp_rej.explicit_env && !exp_rej.enabled, "explicit lookup=1 reports decline on rejection");
+        const auto no_draft = gs::resolve_glm_cohort_lookup(nullptr, true, true, 0U, false);
+        check(!no_draft.enabled, "lookup disabled when kmax == 0");
+
+        auto cc = config(3U, 512U);
+        cc.lane_spec = sv::PairLaneSpec::speculate;
+        cc.batch_mtp = true;
+        cc.lane_spec_regime = true;
+        cc.context_lookup = true;
+        check(gs::kMaxLookupDrafts == 7U, "GLM HIP max_lookup_drafts == 7");
+        check(gs::cohort_lookup_draft_cap(cc) == 7U, "C1 lookup cap reaches 7 within 8-row verify_multi");
+        const auto lk_sched = gs::glm_cohort_scheduling(cc);
+        check(lk_sched.context_draft && lk_sched.max_draft == 7U && lk_sched.max_draft_by_live[0] == 7U,
+              "GLM cohort lookup opens C1 copy-draft window to 7");
+        check(lk_sched.max_draft_by_live == std::vector<std::uint32_t>{7U, 2U, 1U, 1U, 0U},
+              "lookup widens only C1 without changing C2..C8");
+
+        Engine eng(8U, 4U);
+        cc.prefill_chunk = 4U;
+        auto dec = gs::GlmCohortDecoder<Engine>(eng, cc);
+        check(dec.max_slot_window() == 8U, "decoder max_slot_window accepts 8 rows (1 + 7 lookup drafts)");
+        const std::vector<std::uint32_t> prompt{1U, 2U, 3U, 4U};
+        (void)dec.prefill_slot_first(0U, prompt, true);
+        std::vector<std::uint32_t> mtp_tokens;
+        std::vector<double> mtp_probs;
+        dec.propose_slot(0U, 7U, mtp_tokens, mtp_probs);
+        check(mtp_tokens.size() == 3U, "propose_slot still caps MTP speculation at kmax=3 even with room=7");
+
+        auto narrow = cc;
+        narrow.step_rows = 4U;
+        check(gs::cohort_lookup_draft_cap(narrow) == 3U, "lookup cap respects step_rows - 1");
+        auto off_drafts = cc;
+        off_drafts.kmax = 0U;
+        check(gs::cohort_lookup_draft_cap(off_drafts) == 0U, "lookup cap is 0 when kmax == 0");
+    }
+
+    // Bug 3: unset STRIX_GLM_SERVE_LANE_SPEC stays legacy for --selftest / --serial / --import-listen / --import-gate,
+    // while explicit 1 / plain stay explicit so the caller still rejects them.
+    {
+        check(gs::resolve_glm_lane_spec(nullptr, true, true, false) == sv::PairLaneSpec::speculate,
+              "default env serves lane_spec=speculate in normal mode");
+        check(gs::resolve_glm_lane_spec(nullptr, true, true, true) == sv::PairLaneSpec::legacy,
+              "default env stays legacy for selftest/serial/import-listen/import-gate");
+        check(gs::resolve_glm_lane_spec("", true, true, true) == sv::PairLaneSpec::legacy,
+              "empty env stays legacy for legacy-only modes");
+        check(gs::resolve_glm_lane_spec("1", true, true, true) == sv::PairLaneSpec::speculate,
+              "explicit STRIX_GLM_SERVE_LANE_SPEC=1 stays speculate for rejection");
+        check(gs::resolve_glm_lane_spec("plain", true, true, true) == sv::PairLaneSpec::plain,
+              "explicit STRIX_GLM_SERVE_LANE_SPEC=plain stays plain for rejection");
+        check(gs::resolve_glm_lane_spec("0", true, true, true) == sv::PairLaneSpec::legacy,
+              "explicit STRIX_GLM_SERVE_LANE_SPEC=0 stays legacy");
+    }
+}
+
 struct RetentionEngine : GroupEngine {
     using GroupEngine::GroupEngine;
     bool allow_store = true;
@@ -1713,6 +1803,7 @@ int main() {
         prefill_arithmetic_by_slot();
         prompt_retention_and_media_binding();
         seeded_draft_pricing();
+        cohort_mtp_lookup_and_legacy_modes();
         (void)run_pair(4U, 3U, true, true, true, sv::PairLaneSpec::speculate, false, true);
         deferred_draft_context();
         group_short_boundary();

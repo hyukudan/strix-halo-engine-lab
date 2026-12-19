@@ -91,6 +91,7 @@ bool window_gate_open(const CostTable& t, float conf1);
 // Extend when S_next * (C_k / E_k) exceeds 1.03 times the incremental verify + extension cost.
 struct WindowEstimate { unsigned k = 0; float survival = 1, expected = 1, cycle_ms = 0; };
 bool window_extend(const CostTable&, const WindowEstimate&, float p_next, unsigned kmax);
+inline constexpr float kSeededMtpStepMs = 2.4F;  // TP2 Xfer MTP extension step prior (ms)
 bool valid_cost_table(const CostTable&);
 CostTable seeded_cost_table();
 void store_cost_table(const CostTable&, std::span<float, 11>);
