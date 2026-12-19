@@ -7,6 +7,7 @@
 #include "strix/tier/early_row.hpp"
 #endif
 #include <strix/env_flags.hpp>
+#include "strix/tier/deferred_admit.hpp"
 #include "ds41_strix.hpp"
 #include "strix/tier/route_heat.cuh"
 #include "../../hip/core/subset_streamer.hpp"
@@ -118,6 +119,10 @@ struct HipTierSite::State {
     ::strix::tier::BailoutMailbox* reply = nullptr;
     int* directory = nullptr;
     unsigned* local_ids = nullptr;
+    ::strix::tier::DeferredAdmitTracker deferred_admit{::strix::tier::spec_deferred_admit_enabled()};
+    unsigned* deferred_ids = nullptr;
+    std::vector<std::uint8_t> deferred_resident;
+    unsigned pass_rows = 1;
     ts_dg_stats before{};
     unsigned long long passes = 0, launches = 0, cold = 0, probes = 0;
     ::strix::tier::Protection protection;
@@ -242,15 +247,39 @@ struct HipTierSite::State {
                              static_cast<unsigned long long>(totals.resident_units));
         }
         if (passes) std::fprintf(stderr, "native passes=%llu graph_launches=%llu cold=%llu probes=%llu\n", passes, launches, cold, probes);
+        if (deferred_admit.stats().passes_committed || deferred_admit.stats().passes_discarded)
+            std::fprintf(stderr, "native deferred admit: committed_passes=%llu discarded_passes=%llu committed_units=%llu rejected_only_units=%llu\n",
+                         static_cast<unsigned long long>(deferred_admit.stats().passes_committed),
+                         static_cast<unsigned long long>(deferred_admit.stats().passes_discarded),
+                         static_cast<unsigned long long>(deferred_admit.stats().units_committed),
+                         static_cast<unsigned long long>(deferred_admit.stats().units_rejected_only));
         if (file_counts) std::fprintf(stderr, "native shadow skipped=%llu\n", skipped);
         if (mailbox) (void)hipFree(mailbox);
         if (retired_files) (void)hipHostFree(retired_files);
         if (reply) (void)hipHostFree(reply);
+        if (deferred_ids) (void)hipHostFree(deferred_ids);
         if (directory) (void)hipFree(directory);
         if (local_ids) (void)hipFree(local_ids);
         if (heat) (void)hipFree(heat);
         graphs.reset();
         if (ready) (void)hipFree(ready);
+    }
+    void snapshot_residents(std::vector<std::uint8_t>& out) const {
+        out.assign(std::size_t{layers} * local_count, 0U);
+        if (mapped_slots) {
+            const ::strix::tier::RouteDirectory directory_view{mapped_slots};
+            for (std::size_t i = 0; i < out.size(); ++i)
+                out[i] = directory_view.lookup(static_cast<unsigned>(i)) >= 0 ? 1U : 0U;
+            return;
+        }
+        std::vector<ts_dg_unit> units(out.size());
+        unsigned total = 0;
+        require_ts(ts_dg_residency(ctx.get(), units.data(), static_cast<unsigned>(units.size()), &total));
+        for (unsigned i = 0; i < total && i < units.size(); ++i) {
+            const auto g = static_cast<unsigned>(units[i].gated);
+            const auto u = static_cast<unsigned>(units[i].unit);
+            if (g < layers && u < local_count) out[std::size_t{g} * local_count + u] = 1U;
+        }
     }
     std::array<bool, experts> prompt_residents(unsigned layer) const {
         std::array<bool, experts> present{};
@@ -568,6 +597,8 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
 #endif
         require_hip(hipMalloc(&s.directory, layers * slice.count * sizeof(int)));
         if (slice.world == 2) require_hip(hipMalloc(&s.local_ids, TS_DG_MAX_IDS * sizeof(unsigned)));
+        if (s.deferred_admit.enabled())
+            require_hip(hipHostMalloc(&s.deferred_ids, std::size_t{layers} * 8U * top_k * sizeof(unsigned)));
     }
     s.hits.fill(1.0);
     s.sha = sha;
@@ -1051,12 +1082,15 @@ std::unique_lock<std::mutex> HipTierSite::prepare_pass(unsigned rows) {
     std::unique_lock lock(s.boundary);
     if (s.held != layers || s.staged != layers || s.prompt_pending != layers || s.loading.valid()) return {};
     for (unsigned l = 0; l < layers; ++l) s.release_warm(l);
+    s.pass_rows = rows;
     return lock;
 }
 
 void HipTierSite::begin_pass() {
     auto& s = *state_;
     require_ts(ts_stats_dg(s.ctx.get(), &s.before));
+    if (s.deferred_admit.enabled() && s.deferred_admit.begin_pass(s.ctx.get(), s.pass_rows))
+        s.snapshot_residents(s.deferred_resident);
     require_ts(ts_begin(s.ctx.get(), nullptr, 0));
     s.hint_pending = false;
 #ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
@@ -1124,6 +1158,12 @@ void HipTierSite::export_routes(unsigned layer, const ds41::BuildRoutesView& rou
     ds41::enqueue_route_probe(view, s.local_count, routes.experts, n, routes.counts,
                               s.local_ids, s.directory, s.mailbox, false, stream);
     const auto* ids = s.local_ids ? s.local_ids : routes.ids;
+    if (s.deferred_ids) {
+        const unsigned copy_n = std::min(n, 8U * top_k);
+        require_hip(hipMemcpyAsync(s.deferred_ids + std::size_t{layer} * 8U * top_k, ids,
+                                   copy_n * sizeof(unsigned), hipMemcpyDeviceToHost,
+                                   static_cast<hipStream_t>(stream)));
+    }
 #ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
     if (s.early_ids && layer >= 1 && layer <= 2)
         require_hip(hipMemcpyAsync(s.early_ids + (layer - 1) * top_k, ids, top_k * sizeof(unsigned),
@@ -1145,6 +1185,16 @@ void HipTierSite::enqueue_end(void* stream) {
 void HipTierSite::retire_pass(unsigned rows, bool graphed) {
     auto& s = *state_;
     require_ts(ts_dg_end_rows(s.ctx.get(), rows));
+    if (s.deferred_admit.active() && s.deferred_ids) {
+        for (unsigned l = 0; l < layers; ++l) {
+            const std::size_t res_base = std::size_t{l} * s.local_count;
+            s.deferred_admit.record_layer_routes(
+                static_cast<std::int32_t>(l),
+                s.deferred_ids + std::size_t{l} * 8U * top_k,
+                rows, top_k, 0U, s.local_count,
+                [&](std::uint32_t u) { return s.deferred_resident[res_base + u] != 0U; });
+        }
+    }
 #ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
     if (s.early_ids) {
         for (unsigned l = 1; l <= 2; ++l) {
@@ -1180,11 +1230,26 @@ void HipTierSite::retire_pass(unsigned rows, bool graphed) {
         s.hits[l] = 1.0 - static_cast<double>(s.reply->misses[l]) / (rows * top_k);
 }
 
+bool HipTierSite::commit_deferred_admit(unsigned accepted_rows) {
+    auto& s = *state_;
+    std::lock_guard lock(s.boundary);
+    return s.deferred_admit.commit_accepted(s.ctx.get(), accepted_rows);
+}
+
+void HipTierSite::discard_deferred_admit() {
+    auto& s = *state_;
+    std::lock_guard lock(s.boundary);
+    s.deferred_admit.discard(s.ctx.get());
+}
+
 void HipTierSite::decode(unsigned layer, const std::uint32_t* ids, unsigned rows,
                          ds41::GateUpView gate, ds41::RoutesProductView down, void* stream, bool pass, bool hits_only, bool misses_only) {
     auto& s = *state_;
     std::unique_lock lock(s.boundary, std::defer_lock);
-    if (!pass) lock.lock();
+    if (!pass) {
+        lock.lock();
+        if (s.deferred_admit.is_context_deferred()) s.deferred_admit.disable(s.ctx.get());
+    }
     auto* ctx = s.ctx.get();
     const auto queue = static_cast<hipStream_t>(stream);
     const int g = static_cast<int>(layer);

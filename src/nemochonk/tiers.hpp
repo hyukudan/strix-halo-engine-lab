@@ -1,5 +1,6 @@
 #pragma once
 #include "strix/exec/tierstream_rows.cuh"
+#include "strix/tier/deferred_admit.hpp"
 #ifdef __HIPCC__
 #include <recipes/nemochonk_strix.hpp>
 #include <recipes/nemochonk_strix_ep2.hpp>
@@ -75,6 +76,58 @@ struct EarlyExpert {
     }
 };
 #endif
+
+// Accepted-only speculative admission adapter for NemoChonk-422B (top-k routed
+// experts across rank-local GatedBank slices). Enabled only when
+// STRIX_SPEC_DEFERRED_ADMIT=1 and TierStream exposes deferred admission.
+struct SpecDeferredAdmit {
+    tier::DeferredAdmitTracker tracker;
+    unsigned first_expert = 0;
+    unsigned local_count = recipe::experts;
+    std::vector<std::uint8_t> resident;
+
+    explicit SpecDeferredAdmit(unsigned first = 0, unsigned count = recipe::experts,
+                               bool enable = tier::spec_deferred_admit_enabled())
+        : tracker(enable), first_expert(first), local_count(count) {}
+
+    [[nodiscard]] bool enabled() const noexcept { return tracker.enabled(); }
+    [[nodiscard]] bool active() const noexcept { return tracker.active(); }
+    [[nodiscard]] const tier::DeferredAdmitTracker::Stats& stats() const noexcept { return tracker.stats(); }
+
+    template <class Context>
+    bool begin(Context* ctx, unsigned rows, const std::vector<std::uint8_t>& on_device_flags) {
+        if (!tracker.begin_pass(ctx, rows)) return false;
+        resident = on_device_flags;
+        return true;
+    }
+
+    void record_layer(int gated_layer, unsigned layer, const std::uint32_t* global_ids,
+                      unsigned rows, unsigned top_k) {
+        if (!tracker.active()) return;
+        const std::size_t base = std::size_t{layer} * local_count;
+        tracker.record_layer_routes(
+            gated_layer, global_ids, rows, top_k, first_expert, local_count,
+            [&](std::uint32_t local_u) {
+                const std::size_t idx = base + local_u;
+                return idx < resident.size() && resident[idx] != 0U;
+            });
+    }
+
+    template <class Context>
+    bool commit(Context* ctx, unsigned accepted_rows) {
+        return tracker.commit_accepted(ctx, accepted_rows);
+    }
+
+    template <class Context>
+    void discard(Context* ctx) {
+        tracker.discard(ctx);
+    }
+
+    template <class Context>
+    void disable(Context* ctx) {
+        tracker.disable(ctx);
+    }
+};
 
 // A split keeps one residency file per rank, named as on the pair engines.
 inline std::string rank_file(const std::string &path, unsigned rank, unsigned world) {
