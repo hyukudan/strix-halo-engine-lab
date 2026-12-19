@@ -270,7 +270,9 @@ public:
         tag.kind = static_cast<std::uint32_t>(dist::TagKind::half_sum);
         tag.request = seq_++;
         const std::size_t n = static_cast<std::size_t>(rows) * kHidden;
-        comm_.exchange(s, p, remote_, n * sizeof(float), tag);
+        const std::size_t bytes = n * sizeof(float);
+        comm_.set_next_direct_hint(bytes);
+        comm_.exchange(s, p, remote_, bytes, tag);
         const float* p0 = rank_ == 0 ? p : remote_;
         const float* p1 = rank_ == 0 ? remote_ : p;
         STRIX_HIP_LAUNCH(Rdna3Layout, core::pointwise::contiguous_kernel<256><<<static_cast<unsigned>((n + 255) / 256), 256, 0, s>>>(n, core::pointwise::NativeAdd{p0, p1, p}));
@@ -372,6 +374,7 @@ public:
         dist::Tag tag;
         tag.kind = static_cast<std::uint32_t>(dist::TagKind::argmax);
         tag.request = seq_++;
+        comm_.set_next_direct_hint(0);
         comm_.exchange(s, am_l_, am_r_, rows * 8, tag);
         hip_ok(hipMemcpyAsync(peer.data(), am_r_, rows * 8, hipMemcpyDeviceToHost, s), "am down");
         hip_ok(hipStreamSynchronize(s), "am sync2");
@@ -399,6 +402,7 @@ public:
                 dist::Tag tag;
                 tag.kind = static_cast<std::uint32_t>(dist::TagKind::argmax);
                 tag.request = seq_++;
+                comm_.set_next_direct_hint(0);
                 comm_.exchange(s, merge_l_, merge_r_, mine.size(), tag);
                 hip_ok(hipMemcpyAsync(peer.data(), merge_r_, peer.size(), hipMemcpyDeviceToHost, s), "merge down");
                 hip_ok(hipStreamSynchronize(s), "merge sync");
@@ -511,11 +515,12 @@ Engine::Impl::Impl(Options o, dist::Communicator* c, const pair::TpBinding* stag
                 std::string(::strix::levers::raw("STRIX_GLM_LOAD_TEST")) == "1";
     if (opt.world == 2 && comm == nullptr && !load_test && !opt.external_exchange)
         throw std::invalid_argument("world 2 needs a communicator (or Options::external_exchange + set_exchange)");
-    // The BF16 prefill wire exists only inside the sequence-parallel exchange: a process that can never install it
-    // refuses the switch instead of running FP32 under a BF16 receipt (rank_defaults::prefill_seqpar_decline is the
+    // The packed prefill wire exists only inside the sequence-parallel exchange: a process that can never install it
+    // refuses the switch instead of running FP32 under a packed receipt (rank_defaults::prefill_seqpar_decline is the
     // resolver's form of the same rule; a single prefill path without the pipeline declines per install, logged).
-    if (prefill_wire_bf16() && !load_test && (!(pf_seqpar || pf_seqpar_auto_eligible) || opt.max_rows < 2))
-        throw std::invalid_argument(std::string("STRIX_GLM_PF_WIRE_BF16=1 needs the TP2 sequence-parallel prefill exchange (") +
+    if ((prefill_wire_bf16() || prefill_wire_int8()) && !load_test && (!(pf_seqpar || pf_seqpar_auto_eligible) || opt.max_rows < 2))
+        throw std::invalid_argument(std::string(prefill_wire_int8() ? "STRIX_TP2_WIRE_INT8=1" : "STRIX_GLM_PF_WIRE_BF16=1") +
+            " needs the TP2 sequence-parallel prefill exchange (" +
             (opt.max_rows < 2 ? "max_rows < 2" : opt.world != 2 ? "requires TP2" : opt.external_exchange ? "external exchange" :
              kv_shard || kv_shard_auto ? "kv-shard policy" : c == nullptr ? "no TP2 communicator" : "STRIX_GLM_PF_SEQPAR=0") + ")");
     if (opt.capacity % kKpool != 0) throw std::invalid_argument("capacity must be a multiple of 4");
@@ -1737,7 +1742,7 @@ void Engine::Impl::install_prefill(PrefillPath& p) {
             static_cast<void>(::strix::profile::record_decline(
                 {"STRIX_GLM_PF_SEQPAR", "auto", "0", ::strix::profile::DeclineOrigin::load, {},
                  std::string(!p.supports_pipeline() ? "prefill path does not support pipeline" : "max_rows < 2") +
-                     "; legacy path" + (prefill_wire_bf16() ? " (prefill wire fp32 on this path)" : "")},
+                     "; legacy path" + ((prefill_wire_bf16() || prefill_wire_int8()) ? " (prefill wire fp32 on this path)" : "")},
                 std::cerr));
     }
     const auto need = prefill_install_bytes(p.needs_prepared_shared());

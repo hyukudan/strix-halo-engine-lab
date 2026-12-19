@@ -150,8 +150,9 @@ void Engine::Impl::exchange_post(std::size_t n, std::uint32_t layer, std::uint32
                                       static_cast<const float*>(o.rank1), norm_w, hn, router_w, bias, ids_d, wts4_d};
         pv.rx_flag = o.view.flag;  // nullptr when the stream waited (XB_WAIT off)
         pv.rx_seq = o.view.sequence;
-        pv.half_parts = o.format == strix::xport::ExchangeFormat::bf16;  // f32: a folded sum or an f32 fallback plan
-        pv.bf16_parts = pv.half_parts;
+        pv.block_bits = strix::xport::exchange_block_bits(o.format);
+        pv.half_parts = o.format == strix::xport::ExchangeFormat::bf16 || o.format == strix::xport::ExchangeFormat::f16;
+        pv.bf16_parts = o.format == strix::xport::ExchangeFormat::bf16;
         xb_prepped = false;
         enqueue_post(pv, nullptr);
         lap(prof.post);
@@ -313,6 +314,7 @@ void Engine::Impl::layers_range(std::size_t n, std::span<const Row> rows, std::u
             stage_ffn(L, n, out, i4);
         if (y.moe && pf_stats) jit_count(L, i4 != nullptr);
         if (i4 != nullptr) jit_release(L); else jit_moe_end(L);
+        if (L + 1 == L1 && !use_xfer()) comm.set_next_direct_hint(0);
         exchange_post(n, L, 1, out, y.w_next, nullptr, nullptr);
         tmark(tmark_at(L, 5));
         if (taps_on) capture_tap(L, n);
@@ -929,6 +931,7 @@ std::vector<std::uint32_t> Engine::Impl::head_argmax(const float* rows_in, std::
     tag.kind = static_cast<std::uint32_t>(dist::TagKind::argmax);
     tag.layer = kLayers;
     tag.request = calls;
+    comm.set_next_direct_hint(0);
     comm.exchange(nullptr, am_local, am_remote, n * sizeof(ha::PairWord), tag);
     hip_ok(hipMemcpy(theirs.data(), am_remote, n * sizeof(ha::PairWord), hipMemcpyDeviceToHost), "am r");
     std::vector<std::uint32_t> out(n);

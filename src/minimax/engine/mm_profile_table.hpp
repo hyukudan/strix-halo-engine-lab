@@ -111,7 +111,8 @@ inline constexpr std::array<strix::profile::Lever, 14> profile_table{{
      {true, false, true, false}, {true, true, true, false}, "", "0", "minimax-index-proj-wmma-v1 (opt-in; FAST gate e3wire)", false, {}, true, {}, {{{"0", "v1"}, {"1", kIdxWmmaPolicy}}}},
     {"idx_wmma_layers", "STRIX_MM_PF_IDX_WMMA_LAYERS", "", {"", "", "", ""}, kIdxWmmaLayers, strix::profile::Kind::bit_changing,
      {true, false, true, false}, {true, true, true, false}, "", "", "FAST index projection layer set (read only while idx_wmma is on)", false, {}, true, {}, {{{kIdxWmmaLayers, "v1"}}}},
-    // Explicit only: 32K quality gate failed; no profile selects f16.
+    // Shared TP2 prefill exchange format: FAST defaults to bf16, TURBO (and STRIX_TP2_WIRE_INT8=1) defaults to i8b64;
+    // EXACT, QUALITY, standard and baseline keep f32. Explicit STRIX_TP2_EXCHANGE_FMT / STRIX_MINIMAX_XPORT_FMT win.
     strix::xport::exchange_format_lever(),
     // Prefill only: router product of the listed MoE layers on the FP16 WMMA core; sigmoid, bias and selection unchanged.
     // fast: member of mm-fast-pf-v2 (see msa_flash); TURBO nests FAST (empty cell).

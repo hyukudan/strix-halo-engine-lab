@@ -331,6 +331,7 @@ struct Effective {
     // the switch for the exchange). wire_bf16_source is the
     // receipt source of the effective value: default, profile, explicit, baseline or route-declined.
     bool wire_bf16_on = false, wire_bf16_profile = false;
+    bool wire_int8_on = false, wire_int8_profile = false;
     std::string wire_bf16_source = "default";
     // Qualification of the effective wire, derived from the pair table (glm_pair_profile_table.hpp kFastGatePfWireBf16
     // and its startup row): "none" with FP32 messages, "fast-gate-v2-pass" on the measured pair (two ranks of the
@@ -733,15 +734,32 @@ inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& 
         if (e.baseline && !explicit_switch) e.split_policy.mode = strix::xport::SplitFramePolicy::Mode::off;
         e.split_frame = {e.split_policy.describe(), explicit_switch ? "explicit" : e.baseline ? "baseline" : "default"};
     }
-    {   // Decode joins: a packed wire is an explicit FAST / TURBO opt-in on the Xfer decode exchange of a pair.
+    {   // Decode joins: explicit STRIX_GLM_XPORT_FMT takes precedence over STRIX_TP2_WIRE_INT8; under TURBO (baseline
+        // off, Xfer pair route) i8b64 is the default, keeping exact f32 everywhere outside FAST/TURBO.
         static constexpr strix::xport::PairWireBinding kDecodeWire{
             .engine = "glm", .env = "STRIX_GLM_XPORT_FMT", .formats = strix::xport::kPairJoinFormats};
         static constexpr strix::xport::PairRunAheadBinding kRunAhead{.env = "STRIX_GLM_PAIR_RUN_AHEAD"};
         const auto tier = e.product ? e.product->profile : strix::profile::Name::standard;
-        e.decode_wire = strix::xport::resolve_pair_wire(kDecodeWire, env(kDecodeWire.env.data()), tier, e.baseline);
+        const char* const raw_fmt = env(kDecodeWire.env.data());
+        const bool fmt_set = raw_fmt != nullptr && *raw_fmt != '\0';
+        const char* const raw_i8 = env(strix::xport::kInt8WireEnv);
+        const bool i8_set = raw_i8 != nullptr && *raw_i8 != '\0';
+        if (i8_set && std::string_view(raw_i8) != "0" && std::string_view(raw_i8) != "1")
+            throw std::invalid_argument(std::string(strix::xport::kInt8WireEnv) + " must be 0 or 1");
+        const bool i8_on = i8_set && std::string_view(raw_i8) == "1";
+        const bool i8_off = i8_set && std::string_view(raw_i8) == "0";
+        const bool turbo_default = !fmt_set && !i8_off && !e.baseline && tier == strix::profile::Name::turbo &&
+                                   r.world == 2 && e.decode_xch.value == "xfer";
+        const char* const request = fmt_set ? raw_fmt : (i8_on || turbo_default) ? "i8b64" : nullptr;
+        e.decode_wire = strix::xport::resolve_pair_wire(kDecodeWire, request, tier, e.baseline);
+        if (!fmt_set && turbo_default && !i8_on)
+            e.decode_wire.reason = "profile turbo default (i8b64; STRIX_GLM_XPORT_FMT=f32 or STRIX_TP2_WIRE_INT8=0 restores FP32)";
+        else if (!fmt_set && i8_on)
+            e.decode_wire.reason = "explicit STRIX_TP2_WIRE_INT8=1 under " + std::string(strix::profile::name(tier)) + " (bit-changing)";
         if (e.decode_wire.packed() && (r.world != 2 || e.decode_xch.value != "xfer"))
-            throw std::invalid_argument(std::string("STRIX_GLM_XPORT_FMT=") + e.decode_wire.name() +
-                                        " needs the Xfer decode exchange of a two-rank run (--world 2, decode-xch xfer)");
+            throw std::invalid_argument(std::string(fmt_set ? "STRIX_GLM_XPORT_FMT=" : "STRIX_TP2_WIRE_INT8=1 (") +
+                                        e.decode_wire.name() +
+                                        ") needs the Xfer decode exchange of a two-rank run (--world 2, decode-xch xfer)");
         strix::xport::PairRunAheadRoute route;
         route.recorded_rounds = r.world == 2 && e.decode_xch.value == "xfer" && !env_is(env, "STRIX_SERVE_PAIR_FORWARD_GRAPH", "0");
         route.replicated_check = env_is(env, strix::pair::kReplicatedStateEnv, "1");
@@ -837,7 +855,21 @@ inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& 
     const bool wire_route = !e.baseline && seqpar_decline == nullptr;
     const std::string wire_device = r.startup_device.empty() ? std::string(kWireStartupDevice) : r.startup_device;
     const char* wire_qualification = r.world == 2 && wire_device == kWireStartupDevice ? "fast-gate-v2-pass" : "unmeasured-device";
-    if (const char* raw = env("STRIX_GLM_PF_WIRE_BF16"); raw != nullptr && *raw != '\0') {
+    const char* const raw_i8_pf = env(strix::xport::kInt8WireEnv);
+    const bool i8_pf_set = raw_i8_pf != nullptr && *raw_i8_pf != '\0';
+    const bool i8_pf_on = i8_pf_set && std::string_view(raw_i8_pf) == "1";
+    const bool i8_pf_off = i8_pf_set && std::string_view(raw_i8_pf) == "0";
+    if (i8_pf_on) {
+        if (!wire_route)
+            throw std::invalid_argument(
+                std::string("STRIX_TP2_WIRE_INT8=1 requires unsharded TP2 sequence-parallel gemv prefill and baseline off (") +
+                (e.baseline ? "baseline" : seqpar_decline) + ")");
+        if (!e.product || e.product->profile != strix::profile::Name::turbo)
+            throw std::invalid_argument("STRIX_TP2_WIRE_INT8=1 changes bits: requires --profile turbo");
+        e.wire_int8_on = true;
+        e.wire_bf16_source = "explicit";
+        e.wire_bf16_qualification = "unmeasured-int8";
+    } else if (const char* raw = env("STRIX_GLM_PF_WIRE_BF16"); raw != nullptr && *raw != '\0') {
         const std::string_view value(raw);
         if (value != "0" && value != "1") throw std::invalid_argument("STRIX_GLM_PF_WIRE_BF16 must be 0 or 1");
         e.wire_bf16_source = "explicit";
@@ -853,6 +885,11 @@ inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& 
         }
     } else if (e.baseline) {
         e.wire_bf16_source = "baseline";
+    } else if (e.product && e.product->profile == strix::profile::Name::turbo && !i8_pf_off && wire_route &&
+               e.decode_xch.value == "xfer") {
+        e.wire_int8_on = e.wire_int8_profile = true;
+        e.wire_bf16_source = "profile";
+        e.wire_bf16_qualification = "turbo-default-int8";
     } else if (e.product) {
         for (auto& entry : e.product->entries) {
             using strix::profile::Status;
@@ -963,6 +1000,7 @@ inline void apply_env(const Effective& e, const std::function<void(const char*, 
         setenv_if_unset(strix::weight::hybrid_rot_lut::kTierEnv, e.hybrid_rot_lut.tier_export.c_str());
     if (e.hybrid_rot_lut.decline) (void)strix::profile::record_decline(*e.hybrid_rot_lut.decline, std::cerr);
     strix::family_unbound::record(e.unbound_levers, std::cerr);
+    if (e.wire_int8_profile) setenv_if_unset(strix::xport::kInt8WireEnv, "1");
     if (e.product) strix::profile::apply(*e.product, [&](const char* key, const char* value) {
         // Profile-owned WMMA lives on the request's submission thread only.
         if (std::string_view(key) != "STRIX_GLM_PF_WMMA") setenv_if_unset(key, value);
@@ -999,8 +1037,14 @@ inline std::string print(const Effective& e, bool include_asset_receipt = true) 
              ")\n";
     if (e.kv_shard) s += std::string("effective kv-shard=") + kvshard::numerical_identity + " (draft; owned pools; bounded temporary prefill)\n";
     if (prefill_iu4(e, process_env())) s += "effective prefill-iu4=glm-pf-iu4-g64-gate-up-l44-v1 (explicit)\n";
-    line("prefill-wire", {e.wire_bf16_on ? "glm-pf-wire-bf16-v1 (layer AG/RS BF16, final hidden FP32; qualification " +
-                                               e.wire_bf16_qualification + ")" : "fp32", e.wire_bf16_source});
+    line("prefill-wire", {e.wire_int8_on
+                              ? "glm-pf-wire-i8b64-maxabs-v1 (layer AG/RS i8b64, final hidden FP32; qualification " +
+                                    e.wire_bf16_qualification + ")"
+                          : e.wire_bf16_on
+                              ? "glm-pf-wire-bf16-v1 (layer AG/RS BF16, final hidden FP32; qualification " +
+                                    e.wire_bf16_qualification + ")"
+                              : "fp32",
+                          e.wire_bf16_source});
     if (e.prefill_hc_wmma) line("prefill-hc-proj", {std::string(kHcWmmaIdentity), "explicit"});
     if (e.prefill_hc_bank)
         line("prefill-hc-bank", {std::string(strix::hc::coeff_bank::kResidencyIdentity) + " (resident fp16 fn; same bits)", "explicit"});

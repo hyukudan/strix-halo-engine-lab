@@ -818,11 +818,18 @@ void test_prefill_wire_admission() {
     const Env off{{"STRIX_GLM_PF_WIRE_BF16", "0"}};
     using strix::profile::Status;
     for (const char* tier : {"fast", "turbo"}) {
+        const bool is_turbo = std::string_view(tier) == "turbo";
         const auto on = rd::resolve(rd::scan({"--profile", tier, "--prefill", "gemv"}), lookup(Env{}));
-        CHECK(on.wire_bf16_on && on.wire_bf16_profile && on.product);
+        if (is_turbo) {
+            CHECK(on.wire_int8_on && on.wire_int8_profile && !on.wire_bf16_on && on.product);
+            CHECK(rd::print(on).find("effective prefill-wire=glm-pf-wire-i8b64-maxabs-v1 (layer AG/RS i8b64, final hidden FP32; qualification turbo-default-int8) (profile)") !=
+                  std::string::npos);
+        } else {
+            CHECK(on.wire_bf16_on && on.wire_bf16_profile && on.product);
+            CHECK(rd::print(on).find("effective prefill-wire=glm-pf-wire-bf16-v1 (layer AG/RS BF16, final hidden FP32; qualification fast-gate-v2-pass) (profile)") !=
+                  std::string::npos);
+        }
         CHECK(on.product->find("pf_wire_bf16")->value == "1" && on.product->find("pf_wire_bf16")->status == Status::set);
-        CHECK(rd::print(on).find("effective prefill-wire=glm-pf-wire-bf16-v1 (layer AG/RS BF16, final hidden FP32; qualification fast-gate-v2-pass) (profile)") !=
-              std::string::npos);
         // The tier's switch is what apply_env exports for the exchange.
         std::map<std::string, std::string> exported;
         rd::apply_env(on, [&](const char* key, const char* value) { exported[key] = value; });
@@ -872,12 +879,18 @@ void test_prefill_wire_admission() {
         // receipt, so the resolver leaves the cell unmeasured (FP32) and reports it. An explicit 1 stays possible.
         auto bound = rd::scan({"--profile", tier, "--prefill", "gemv"});
         bound.startup_device = "gfx1151";
-        CHECK(rd::resolve(bound, lookup(Env{})).wire_bf16_profile);
+        if (is_turbo) CHECK(rd::resolve(bound, lookup(Env{})).wire_int8_profile);
+        else CHECK(rd::resolve(bound, lookup(Env{})).wire_bf16_profile);
         bound.startup_device = "gfx1150";
         const auto other = rd::resolve(bound, lookup(Env{}));
-        CHECK(!other.wire_bf16_on && !other.wire_bf16_profile && other.product->find("pf_wire_bf16")->value == "0");
-        CHECK(other.product->find("pf_wire_bf16")->status == Status::pending);
-        CHECK(rd::print(other).find("effective prefill-wire=fp32 (default)") != std::string::npos);
+        if (is_turbo) {
+            CHECK(other.wire_int8_on && other.wire_int8_profile);
+            CHECK(rd::print(other).find("effective prefill-wire=glm-pf-wire-i8b64-maxabs-v1") != std::string::npos);
+        } else {
+            CHECK(!other.wire_bf16_on && !other.wire_bf16_profile && other.product->find("pf_wire_bf16")->value == "0");
+            CHECK(other.product->find("pf_wire_bf16")->status == Status::pending);
+            CHECK(rd::print(other).find("effective prefill-wire=fp32 (default)") != std::string::npos);
+        }
         exported.clear();
         rd::apply_env(other, [&](const char* key, const char* value) { exported[key] = value; });
         CHECK(!exported.contains("STRIX_GLM_PF_WIRE_BF16"));

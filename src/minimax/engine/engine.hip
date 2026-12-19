@@ -618,9 +618,13 @@ void Engine::Impl::route_levers() const {
     rr::lever("minimax.prefill_identity", fp32_prefill ? "fp32" : "default", fp32_prefill ? "fp32" : "default");
     {  // requested 0 | 1 (validated at startup by defaults::decode_wire); effective: the bound join format
         const int wire_asked = strix::envcfg::choice("STRIX_MM_DECODE_WIRE_BF16", {"0", "1"}, -1);
+        const std::string wire_id = decode_fmt == strix::xport::ExchangeFormat::f32
+                                        ? std::string("f32")
+                                        : decode_fmt == strix::xport::ExchangeFormat::i8b64
+                                              ? std::string(defaults::kDecodeWireInt8Identity)
+                                              : std::string(defaults::kDecodeWireIdentity);
         rr::numerical_variant("minimax.decode_wire_bf16", wire_asked < 0 ? "default" : wire_asked == 0 ? "0" : "1",
-                              decode_fmt != strix::xport::ExchangeFormat::f32 ? std::string(defaults::kDecodeWireIdentity) : std::string("f32"),
-                              "f32");
+                              wire_id, "f32");
     }
     {  // shared TP2 exchange format (one resolver: defaults::prefill_policy)
         const char* xfmt = defaults::prefill_wire_request(strix::envcfg::text);  // either switch, as resolved
@@ -1283,7 +1287,8 @@ void Engine::agree_pair(const ModelContentIdentity& model, bool serving, std::ui
             throw std::invalid_argument(std::string("STRIX_TP2_EXCHANGE_FMT=") + strix::xport::exchange_format_name(m.pf_fmt) +
                                         " requires active PFX prefill on both ranks");
         if (m.decode_fmt != strix::xport::ExchangeFormat::f32 && !m.xfer_on)
-            throw std::invalid_argument("STRIX_MM_DECODE_WIRE_BF16=1 requires active decode exchanger on both ranks");
+            throw std::invalid_argument(std::string("decode wire ") + strix::xport::exchange_format_name(m.decode_fmt) +
+                                        " requires active decode exchanger on both ranks");
         std::printf("rank %u: route fingerprint %016llx agreed with the peer\n", m.opt.rank, static_cast<unsigned long long>(hello.route));
     } catch (...) {
         m.comm.cancel_pending("MiniMax pair hello failed");
