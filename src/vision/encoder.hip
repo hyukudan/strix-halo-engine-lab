@@ -427,7 +427,7 @@ __global__ __launch_bounds__(256) void norm_wave_kernel(const float* x, unsigned
 // EncoderConfig::qk_norm: every head's q and k vector of a row is normed over head_dim, in place, before the rotary
 // step (the tower's norm kind and eps; w, b of head_dim shared by the heads). One wave per vector: grid (rows,
 // ceil(2 heads / 8)), vector v = 8 blockIdx.y + wave: q of head v for v < heads, k of head v - heads after. A lane
-// holds elements lane, lane + 32, lane + 64 (d <= 80); the sums are wave reductions, the formula is norm_kernel's.
+// holds elements lane, lane + 32, lane + 64 (d <= 96); the sums are wave reductions, the formula is norm_kernel's.
 __global__ __launch_bounds__(256) void qk_norm_kernel(float* qkv, unsigned qstride, unsigned heads, unsigned d, unsigned w,
                                                       const float* qw, const float* qb, const float* kw, const float* kb, float eps,
                                                       unsigned layer) {
@@ -690,12 +690,13 @@ struct BidirPolicy {
     // budget here: the generic eight-wave occupancy target spills the low terms.
     // The encoder never splits K. Each wave still owns the same 16 consecutive
     // queries with the same first and last active 16-key tiles in ascending order.
-    static constexpr bool wide_pair = Terms == 2 && DP == 80;
+    static constexpr bool wide_pair = Terms == 2 && DP >= 80;
     using Shape = attn_core::dense::Shape<DP, 1, 1, wide_pair ? 128U : 64U>;
     static_assert(!wide_pair || Shape::per_thread == 1);
     static constexpr unsigned kWavesPerEu = wide_pair ? 5U :
         attn_core::dense::occupancy_target(Shape::frags, Shape::per_thread, Terms, Shape::waves);
-    static constexpr float kInvSqrt = D == 64U ? 0.125F : D == 72U ? 0.11785113019775792F : 0.11180339887498948F;
+    static constexpr float kInvSqrt =
+        D == 64U ? 0.125F : D == 72U ? 0.11785113019775792F : D == 80U ? 0.11180339887498948F : 0.10206207261596577F;
     static constexpr float kScaleLog2 = kInvSqrt * 1.44269504088896341F;
     static constexpr attn_core::tile::Operand kOp = attn_core::tile::Operand::f16;
     __device__ static bool valid(const Args& a) { return a.n != 0U && a.n <= 0x3FFFFFFFU; }
@@ -1104,6 +1105,7 @@ struct Encoder::Impl {
         case 64: attn_core::dense::launch<Policy<64, 64, Terms>>(a, a.heads, stream); break;
         case 72: attn_core::dense::launch<Policy<72, 80, Terms>>(a, a.heads, stream); break;
         case 80: attn_core::dense::launch<Policy<80, 80, Terms>>(a, a.heads, stream); break;
+        case 96: attn_core::dense::launch<Policy<96, 96, Terms>>(a, a.heads, stream); break;
         default: throw std::invalid_argument("vision encoder: head dimension");
         }
     }
@@ -1269,9 +1271,14 @@ EncoderOutput Encoder::run(const PatchGrid& grid, const PositionInputs& pos, Enc
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<unsigned> tiles = grid.tile_end;
     if (tiles.empty()) tiles.push_back(grid.rows);
+    const bool any_full = std::any_of(c.full_attention_layers.begin(), c.full_attention_layers.end(), [](bool v) { return v; });
+    const bool any_window = c.full_attention_layers.empty() ||
+                            std::any_of(c.full_attention_layers.begin(), c.full_attention_layers.end(), [](bool v) { return !v; });
     std::uint64_t slots64 = 0;
     const bool storage_keys = im.opt.forms.key_range;
-    for (std::size_t t = 0; t < tiles.size(); ++t) slots64 += layout::key_slots(tiles[t] - (t ? tiles[t - 1U] : 0U), storage_keys);
+    if (any_window)
+        for (std::size_t t = 0; t < tiles.size(); ++t) slots64 += layout::key_slots(tiles[t] - (t ? tiles[t - 1U] : 0U), storage_keys);
+    if (any_full) slots64 = std::max(slots64, std::uint64_t{layout::key_slots(grid.rows, storage_keys)});
     if (slots64 > 0x7FFFFFF0ULL) throw std::invalid_argument("vision encoder: too many rows");
     const unsigned N = grid.rows, slots = static_cast<unsigned>(slots64);
     const auto g = layout::geometry(c, N, slots, im.opt);

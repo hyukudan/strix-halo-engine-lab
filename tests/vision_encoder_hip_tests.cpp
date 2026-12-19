@@ -529,6 +529,13 @@ int main(int argc, char** argv) {
     clamp.cfg.swiglu_gate_first = false;
     clamp.cfg.rope_pairing = C::RopePairing::adjacent;
     cases.push_back(clamp);
+    Case mixed{"d96-ln-gelu-mixed-fullattn", tower(192, 2, 512, C::Norm::layernorm, C::Mlp::gelu, C::Pos::rope2d_plus_learned, 14), 10, 12, 3, false};
+    mixed.cfg.embed_norm = true;
+    mixed.cfg.final_norm = true;
+    mixed.cfg.patch_bias = false;
+    mixed.cfg.rope_pairing = C::RopePairing::half;
+    mixed.cfg.full_attention_layers = {false, true, false};
+    cases.push_back(mixed);
     if (forms) {
         try {
             // The split operand on every shape of the store (remainder tiles, tiled attention, clamp, gate order).
