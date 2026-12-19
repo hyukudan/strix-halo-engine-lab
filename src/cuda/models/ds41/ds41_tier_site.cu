@@ -477,6 +477,60 @@ struct TierSite::Impl {
             view.packed_x = native_fp8.get();
             view.input_rows = rows;
             view.entries = rows * K;
+            using Subset = ::strix::cuda::core::Mxfp4Subset;
+            if (span && o.native_mxfp4_fast && rows <= 32 && n <= Subset::capacity &&
+                !(s.hidden%256) && !(s.inter%256)) {
+                // The scan and SpanJob both enumerate the union in expert order.
+                // Keep activation and output addresses in original route order.
+                Subset batch{};
+                static_cast<::strix::cuda::core::Mxfp4Routes&>(batch) = view;
+                batch.groups = 0;
+                Ids requests;
+                for (unsigned i = 0; i < n; ++i) {
+                    const auto e = demand[i];
+                    if (std::binary_search(misses.begin(), misses.end(), unsigned(e))) requests.push_back(e);
+                    else batch.index[batch.groups++] = static_cast<unsigned char>(i);
+                }
+                STRIX_CUDA_CHECK(::strix::cuda::core::pack_mxfp4_decode_input(view, stream));
+                batch.decode_input_ready = true;
+                bool issued = false;
+                const auto submit = [&] {
+                    // Protect the snapshot only. The previous hold stays live
+                    // through make_resident, and consumers use the frozen table.
+                    ::strix::cuda::core::snapshot_subset<<<1,64,0,stream>>>(
+                        HeldSlot{v, layer}, batch, logical_slots.get());
+                    STRIX_CUDA_CHECK(cudaGetLastError());
+                    STRIX_CUDA_CHECK(cudaEventRecord(ev_fork[layer], stream));
+                    STRIX_CUDA_CHECK(::strix::cuda::core::enqueue_mxfp4_subset(batch, stream));
+                    STRIX_CUDA_CHECK(cudaEventRecord(prompt_done, stream));
+                    issued = true;
+                    batch.groups = 0;
+                };
+                if (batch.groups) submit();
+                Ids retained = base;
+                // Submit a mixed demand batch. TierStream launches file reads
+                // asynchronously and sends pinned copies before draining them.
+                for (unsigned first = 0; first < requests.size(); first += width) {
+                    const unsigned size = std::min(width, unsigned(requests.size())-first);
+                    const auto* load = requests.data()+first;
+                    Ids group = retained;
+                    for (unsigned j = 0; j < size; ++j) {
+                        const auto e = load[j];
+                        group.push_back(e);
+                        if (std::find(hot.begin(), hot.end(), e) != hot.end()) retained.push_back(e);
+                        batch.index[batch.groups++] = static_cast<unsigned char>(
+                            std::lower_bound(demand.begin(), demand.end(), e)-demand.begin());
+                    }
+                    if (issued) STRIX_CUDA_CHECK(cudaEventSynchronize(ev_fork[layer]));
+                    ts_check(protection.apply(ts_dg_make_resident, c.value, g, load, int(size)), "wide upload");
+                    if (issued) STRIX_CUDA_CHECK(cudaEventSynchronize(prompt_done));
+                    ts_check(protection.apply(ts_dg_keep, c.value, g, group.data(), int(group.size())), "wide hold");
+                    submit();
+                }
+                pending_hot = std::move(hot);
+                pending_layer = g;
+                return;
+            }
             // routes_scan emits experts in increasing ID order. Count the
             // already copied routes without another device-to-host fence.
             std::vector<unsigned> counts;
