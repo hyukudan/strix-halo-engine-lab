@@ -99,10 +99,11 @@ public:
     // (more than 16 rows), so decode and verify rows keep the row sweep. Both ranks agree it (pair::prompt_program).
     // decoded_tile / index_bf16: the caller's resolved cells (pair::Settings after any decline), never the raw
     // environment; the default is the checkpoint-order rows. Both ranks agree them (pair::pair_arithmetic).
+    // turbo: enables INT8_G256 TP2 join wire compression by default when STRIX_TP2_WIRE_INT8 is unset/empty.
     TpRank(unsigned rank, const std::string& model, unsigned positions, ::strix::pair::GatherFn gather, hipStream_t stream,
            bool speculate, bool wide_prefill, bool split_head, bool prompt_e4m3_f16 = false,
            unsigned prefill_rows = kPrefillRows, bool decoded_tile = false, bool index_bf16 = false,
-           pair::ExactSchedule schedule = {})
+           pair::ExactSchedule schedule = {}, bool turbo = false)
         : rank_(rank), stream_(stream), wide_prefill_(wide_prefill), head_split_(split_head),
           prefill_rows_(pair::tp_prefill_rows(prefill_rows)),
           w_(model, tp_checkpoint_read_policy(rank, speculate), {}, decoded_tile, true, prompt_e4m3_f16,
@@ -118,7 +119,7 @@ public:
             wire_error_ = device_alloc<unsigned>(1U);
             join_.bind_bf16(wire_bf16_, slot, wire_error_);
         }
-        int8_wire_ = ::strix::pair::int8_g256_wire::int8_wire_enabled(false);
+        int8_wire_ = ::strix::pair::int8_g256_wire::int8_wire_enabled(turbo);
         if (int8_wire_) {
             const std::size_t i8_slot = ::strix::pair::int8_g256_wire::wire_words(slot);
             wire_i8_ = device_alloc<std::uint32_t>(4U * i8_slot);

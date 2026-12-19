@@ -60,6 +60,40 @@ template <class T = float> struct Buffer {
         return x;
     }
 };
+// Reusable single-owner device buffer that grows on demand to avoid per-op
+// Malloc/Free churn. Setting amortized=true doubles capacity for monotonically
+// growing sequences (e.g. KV attention scores).
+template <class T = float> struct Scratch {
+    std::unique_ptr<Buffer<T>> buf;
+    T *ensure(size_t count, bool amortized = false) {
+        if (!count || count > SIZE_MAX / sizeof(T))
+            throw std::length_error("device scratch");
+        if (!buf || buf->n < count) {
+            size_t alloc = count;
+            if (amortized && buf && buf->n <= SIZE_MAX / 2)
+                alloc = std::max(count, buf->n * 2);
+            buf = std::make_unique<Buffer<T>>(alloc);
+        }
+        return buf->p;
+    }
+    T *put(std::span<const T> x, bool amortized = false) {
+        T *p = ensure(x.size(), amortized);
+        check(STRIX_ROWS_API(Memcpy)(p, x.data(), x.size_bytes(), STRIX_ROWS_API(MemcpyHostToDevice)));
+        return p;
+    }
+    void zero(size_t count) {
+        T *p = ensure(count);
+        check(STRIX_ROWS_API(Memset)(p, 0, count * sizeof(T)));
+    }
+    std::vector<T> get(size_t count) const {
+        if (!buf || count > buf->n)
+            throw std::out_of_range("scratch read");
+        std::vector<T> x(count);
+        check(STRIX_ROWS_API(GetLastError)());
+        check(STRIX_ROWS_API(Memcpy)(x.data(), buf->p, count * sizeof(T), STRIX_ROWS_API(MemcpyDeviceToHost)));
+        return x;
+    }
+};
 
 // Head-major multi-reflection recurrence. One CTA owns all state for a head.
 // Consecutive launches on the same stream advance a causal prefill or decode.
@@ -126,6 +160,7 @@ template <int K, int V, int R, int T> struct Recurrent {
     static constexpr unsigned W = K + (K + V) * R;
     unsigned heads;
     Buffer<> memory, history;
+    Scratch<> a_buf, b_buf, c_buf, d_buf, e_buf, f_buf, g_buf, l_buf, o_buf;
     explicit Recurrent(unsigned h) : heads(h), memory(size_t(h) * K * V), history(size_t(h) * W * T) {
         memory.zero();
         history.zero();
@@ -136,10 +171,12 @@ template <int K, int V, int R, int T> struct Recurrent {
             decay.size() != heads || log_a.size() != heads || bias.size() != heads ||
             gate.size() != heads * V || gain.size() != gate.size())
             throw std::invalid_argument("recurrence");
-        Buffer<> a(x), b(taps), c(beta), d(decay), e(log_a), f(bias), g(gate), l(gain), o(gate.size());
+        float *a = a_buf.put(x), *b = b_buf.put(taps), *c = c_buf.put(beta), *d = d_buf.put(decay);
+        float *e = e_buf.put(log_a), *f = f_buf.put(bias), *g = g_buf.put(gate), *l = l_buf.put(gain);
+        float *o = o_buf.ensure(gate.size());
         recurrence<K, V, R, T>
-            <<<heads, 256>>>(memory.p, history.p, a.p, b.p, c.p, d.p, e.p, f.p, g.p, l.p, o.p, floor, eps, qk_eps);
-        return o.get();
+            <<<heads, 256>>>(memory.p, history.p, a, b, c, d, e, f, g, l, o, floor, eps, qk_eps);
+        return o_buf.get(gate.size());
     }
     // Speculative rows keep one snapshot each. A restore discards every later row.
     std::vector<std::unique_ptr<Buffer<>>> saved;
@@ -235,6 +272,8 @@ struct Cache {
     unsigned capacity, d, m, top, used = 0;
     Buffer<Byte> kv, index;
     Buffer<> kv_scales, index_scales, plain;
+    Scratch<> query_buf, out_buf, iq_buf, w_buf, score_buf;
+    Scratch<unsigned> ranked_buf, rows_buf;
     Cache(unsigned cap, unsigned dim, unsigned idx, unsigned k, bool fp8 = true)
         : capacity(cap), d(dim), m(idx), top(k), kv(fp8 ? size_t(cap) * 2 * d : 1),
           index(m ? size_t(cap) * m : 1), kv_scales(fp8 ? size_t(cap) * 2 * ((d + 127) / 128) : 1),
@@ -247,7 +286,8 @@ struct Cache {
             key.size() != m || (m && (weights.empty() || iq.size() != m * weights.size())))
             throw std::invalid_argument("cache append");
         unsigned n = used + 1;
-        Buffer<> query(q), out(q.size());
+        float *query_p = query_buf.put(q);
+        float *out_p = out_buf.ensure(q.size());
         if (plain.n > 1) {
             Vec pair(k.begin(), k.end());
             pair.insert(pair.end(), v.begin(), v.end());
@@ -270,20 +310,22 @@ struct Cache {
                     for (size_t j = i; j < i + m; ++j)
                         rounded[j] = scale * sf::e4m3(sf::e4m3_encode(iq[j] / scale));
                 }
-                Buffer<> a(rounded), b(weights), s(n);
-                index_scores<<<(n + 255) / 256, 256>>>(index.p, index_scales.p, a.p, b.p, s.p, n, m,
+                float *a_p = iq_buf.put(rounded);
+                float *b_p = w_buf.put(weights);
+                float *s_p = score_buf.ensure(n, true);
+                index_scores<<<(n + 255) / 256, 256>>>(index.p, index_scales.p, a_p, b_p, s_p, n, m,
                                                        weights.size());
-                Buffer<unsigned> ranked(ids);
-                thrust::stable_sort_by_key(thrust::device, s.p, s.p + n, ranked.p, thrust::greater<float>());
-                ids = ranked.get(top);
+                unsigned *ranked_p = ranked_buf.put(ids, true);
+                thrust::stable_sort_by_key(thrust::device, s_p, s_p + n, ranked_p, thrust::greater<float>());
+                ids = ranked_buf.get(top);
             }
         }
         if (ids.size() != std::min(n, top) || *std::max_element(ids.begin(), ids.end()) >= n)
             throw std::invalid_argument("selection");
-        Buffer<unsigned> rows(ids);
+        unsigned *rows_p = rows_buf.put(ids, true);
         selected<<<q.size() / d, 256, ids.size() * sizeof(float)>>>(
-            kv.p, kv_scales.p, plain.n > 1 ? plain.p : nullptr, rows.p, query.p, out.p, ids.size(), d);
-        auto y = out.get();
+            kv.p, kv_scales.p, plain.n > 1 ? plain.p : nullptr, rows_p, query_p, out_p, ids.size(), d);
+        auto y = out_buf.get(q.size());
         used = n;
         return y;
     }
@@ -321,14 +363,21 @@ static __global__ void normalize(float *x, const float *gain, const float *bias,
     for (unsigned j = threadIdx.x; j < n; j += 256)
         x[j] = (x[j] - mean) * gain[j] / rms + (bias ? bias[j] : 0.f);
 }
-inline Vec norm(Row x, Row gain, Row bias, float eps) {
+struct NormWork {
+    Scratch<> row, gain, bias;
+};
+inline Vec norm(Row x, Row gain, Row bias, float eps, NormWork &work) {
     if (x.size() != gain.size() || (!bias.empty() && bias.size() != x.size()) || !(eps > 0))
         throw std::invalid_argument("normalization");
-    Buffer<> row(x), g(gain), b(bias.empty() ? 1 : bias.size());
-    if (!bias.empty())
-        b.put(bias);
-    normalize<<<1, 256>>>(row.p, g.p, bias.empty() ? nullptr : b.p, x.size(), eps);
-    return row.get();
+    float *row_p = work.row.put(x);
+    float *g_p = work.gain.put(gain);
+    float *b_p = bias.empty() ? nullptr : work.bias.put(bias);
+    normalize<<<1, 256>>>(row_p, g_p, b_p, x.size(), eps);
+    return work.row.get(x.size());
+}
+inline Vec norm(Row x, Row gain, Row bias, float eps) {
+    NormWork work;
+    return norm(x, gain, bias, eps, work);
 }
 
 enum class Layout { dense, bf16, planar, b17 };
@@ -347,6 +396,8 @@ class ProjectionStore {
     std::map<Key, Buffer<Word>> device;
     std::map<Key, Host> host;
     size_t device_left, host_left;
+    Scratch<> input_buf, output_buf;
+    Scratch<Word> matrix_buf;
 
   public:
     ProjectionStore(size_t device_bytes, size_t host_bytes)
@@ -358,17 +409,18 @@ class ProjectionStore {
             throw std::invalid_argument("projection slice");
         const size_t count = size_t(rows) * x.size(), bytes = count * 2;
         Key key{name, first_row};
-        auto run = [&](const Buffer<Word> &matrix) {
-            if (matrix.n != count)
+        auto run = [&](const Word *mat_p, size_t mat_n) {
+            if (mat_n != count)
                 throw std::invalid_argument("projection key");
-            Buffer<> input(x), output(rows);
-            matvec<Layout::bf16><<<rows, 256>>>(matrix.p, input.p, output.p, x.size(), rows, clamp);
-            return output.get();
+            float *input_p = input_buf.put(x);
+            float *output_p = output_buf.ensure(rows);
+            matvec<Layout::bf16><<<rows, 256>>>(mat_p, input_p, output_p, x.size(), rows, clamp);
+            return output_buf.get(rows);
         };
         if (auto it = device.find(key); it != device.end())
-            return run(it->second);
+            return run(it->second.p, it->second.n);
         if (auto it = host.find(key); it != host.end())
-            return run(Buffer<Word>(it->second));
+            return run(matrix_buf.put(it->second), it->second.size());
         weight::Slice tile;
         auto status = weight::subslice(source, {first_row * x.size() * 2, bytes}, tile);
         if (!status)
@@ -380,14 +432,14 @@ class ProjectionStore {
         if (bytes <= device_left) {
             auto it = device.try_emplace(key, std::span<const Word>(raw)).first;
             device_left -= bytes;
-            return run(it->second);
+            return run(it->second.p, it->second.n);
         }
-        Buffer<Word> matrix(raw);
+        const Word *mat_p = matrix_buf.put(raw);
         if (bytes <= host_left) {
             host.emplace(key, std::move(raw));
             host_left -= bytes;
         }
-        return run(matrix);
+        return run(mat_p, count);
     }
 };
 
@@ -582,6 +634,10 @@ Vec mixture(Row logits, Row bias, unsigned k, float scale, Row z, unsigned hidde
     route<<<1, 1>>>(w.logits.p, w.bias.p, logits.size(), k, w.ids.p, w.weights.p);
     std::vector<unsigned> order;
     constexpr bool gated = requires { fetch.begin(w.ids); };
+    if constexpr (gated && requires(const ExpertCall &c) { fetch.prepare(c); }) {
+        ExpertCall template_call{w.input.p, w.act.p, nullptr, n, hidden, clamp, layout};
+        fetch.prepare(template_call);
+    }
     if constexpr (gated)
         fetch.begin(w.ids);
     else
@@ -648,20 +704,26 @@ std::vector<Vec> mixture_sweep(std::span<const Routing> rows, std::span<const Ve
             bank.release();
             at += n;
         }
-    } else
+    } else {
+        Scratch<Byte> staged;
         for (auto id : order) {
-            Buffer<Byte> staged(bank(id));
-            run(id, {staged.p, staged.n});
+            auto src = bank(id);
+            Byte *p = staged.put(src);
+            run(id, {p, src.size()});
         }
+    }
     std::vector<Vec> result;
+    result.reserve(rows.size());
+    Scratch<> sum_buf, w_buf;
     for (size_t r = 0; r < rows.size(); ++r) {
-        Buffer<> sum(width), w(rows[r].weights);
-        sum.zero();
+        sum_buf.zero(width);
+        float *sum_p = sum_buf.buf->p;
+        float *w_p = w_buf.put(rows[r].weights);
         for (size_t i = 0; i < k; ++i) {
             y.put(part[r * k + i]);
-            accumulate<<<(width + 255) / 256, 256>>>(sum.p, y.p, width, scale, w.p, i);
+            accumulate<<<(width + 255) / 256, 256>>>(sum_p, y.p, width, scale, w_p, i);
         }
-        result.push_back(sum.get());
+        result.push_back(sum_buf.get(width));
     }
     return result;
 }

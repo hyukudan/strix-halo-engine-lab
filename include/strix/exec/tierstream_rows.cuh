@@ -266,6 +266,11 @@ class GatedBank {
         bool operator==(const Lease &) const = default;
     };
     Lease lease() const { return {view.slot_of, view.parts[0].base, view.parts[0].stride, g, first, units}; }
+    ts_ctx *context() const noexcept { return ctx.get(); }
+    unsigned first_unit() const noexcept { return first; }
+    unsigned unit_count() const noexcept { return units; }
+    int gated_layer(unsigned layer) const { return gated(layer); }
+    void sync_rows() { gate.join_rows(); }
     bool owns(unsigned id) const { return id - first < units; }
     // ids holds count rows of routes. One export serves their union.
     void begin(unsigned layer, const Buffer<unsigned> &ids, std::span<const unsigned> global,
@@ -419,10 +424,18 @@ struct GatedSite {
     static constexpr unsigned max_banks = 2;
     // Fills the slots of routes this site does not own, in route order.
     using Join = std::function<void(std::span<const unsigned> ids, std::span<float> slots)>;
+    // Optional early gate-up dispatch hooks (e.g. EarlyExpert). Null when off.
+    struct EarlyHooks {
+        std::function<bool(size_t bank, int gated_layer, const ExpertCall &call)> begin;
+        std::function<bool(size_t bank, int local_unit, const ExpertCall &call,
+                           std::span<const Byte> resident, Queue queue)> down;
+        std::function<void(size_t bank)> finish;
+    };
     std::vector<std::unique_ptr<GatedBank>> banks;
     Buffer<Byte> scratch;
     unsigned experts;
     Join join;
+    std::unique_ptr<EarlyHooks> early;
     uint64_t captured = 0, replayed = 0;
     GatedSite(size_t unit_bytes, unsigned total) : scratch(unit_bytes), experts(total) {}
     unsigned held() const {
@@ -460,12 +473,50 @@ struct GatedRow {
     unsigned layer;
     const unsigned *ids = nullptr;
     std::vector<unsigned> global;
+    ExpertCall early_call{};
+    bool has_call = false;
+    unsigned early_mask = 0;
+    GatedRow(GatedSite &s, unsigned l) : site(s), layer(l) {}
+    GatedRow(const GatedRow &) = delete;
+    GatedRow &operator=(const GatedRow &) = delete;
+    GatedRow(GatedRow &&o) noexcept
+        : site(o.site), layer(o.layer), ids(o.ids), global(std::move(o.global)),
+          early_call(o.early_call), has_call(o.has_call), early_mask(std::exchange(o.early_mask, 0)) {}
+    ~GatedRow() {
+        if (early_mask) {
+            try {
+                finish_early();
+            } catch (...) {
+            }
+        }
+    }
+    void prepare(const ExpertCall &call) {
+        early_call = call;
+        has_call = true;
+    }
+    void finish_early() {
+        if (!early_mask)
+            return;
+        if (!site.banks.empty())
+            site.banks[0]->sync_rows();
+        for (size_t b = 0; b < site.banks.size(); ++b)
+            if (early_mask & (1U << b))
+                site.early->finish(b);
+        early_mask = 0;
+    }
     void begin(const Buffer<unsigned> &routes) {
         ids = routes.p;
         bool split = site.held() != site.experts;
         if (split && !site.join)
             throw std::logic_error("a rank-local expert site needs its peer");
-        global = site.banks.size() > 1 || split ? routes.get() : std::vector<unsigned>{};
+        const bool want_early = site.early && has_call;
+        global = site.banks.size() > 1 || split || want_early ? routes.get() : std::vector<unsigned>{};
+        if (want_early && !site.banks.empty()) {
+            site.banks[0]->sync_rows();
+            for (size_t b = 0; b < site.banks.size(); ++b)
+                if (site.early->begin(b, site.banks[b]->gated_layer(layer), early_call))
+                    early_mask |= (1U << b);
+        }
         for (auto &bank : site.banks)
             bank->begin(layer, routes, global);
     }
@@ -479,6 +530,16 @@ struct GatedRow {
         return {site.scratch.p, site.scratch.n};
     }
     template<class Submit> void launch(unsigned i, const ExpertCall &call, Submit submit) {
+        if (early_mask && i < global.size()) {
+            for (size_t b = 0; b < site.banks.size(); ++b) {
+                if (!(early_mask & (1U << b)) || !site.banks[b]->owns(global[i]))
+                    continue;
+                auto bytes = device(i, Queue{});
+                if (!site.early->down(b, int(global[i] - site.banks[b]->first_unit()), call, bytes, Queue{}))
+                    device_expert(bytes, call, Queue{});
+                return;
+            }
+        }
 #ifdef __HIPCC__
         if (site.replay) {
             GatedSite::Segment key{call, {}, ids + i, site.scratch.p};
@@ -497,6 +558,7 @@ struct GatedRow {
         if (site.replay)
             site.replay->join();
 #endif
+        finish_early();
         for (auto &bank : site.banks)
             bank->end();
     }
