@@ -191,18 +191,22 @@ __global__ void select_path(const unsigned* ids, const float* unary, const float
                             unsigned* tokens) {
     unsigned c=threadIdx.x/32, lane=threadIdx.x%32;
     __shared__ float scores[16];
+    __shared__ unsigned cur_tok;
+    if (!threadIdx.x) cur_tok=tokens[0];
+    __syncthreads();
     for (unsigned r=0; r<15; ++r) {
         unsigned i=r*16+c;
         float sum=0;
         for (unsigned j=lane; j<256; j+=32)
-            sum+=decode_bf16(pred[tokens[r]*256+j])*hidden[(r+1)*256+j]*decode_bf16(succ[ids[i]*256+j]);
+            sum+=decode_bf16(pred[cur_tok*256+j])*hidden[(r+1)*256+j]*decode_bf16(succ[ids[i]*256+j]);
         for (unsigned d=16; d; d/=2) sum+=exec::dense_step::shuffle(sum,d);
         if (!lane) scores[c]=sum+unary[i];
         __syncthreads();
         if (!threadIdx.x) {
             unsigned best=0;
             for (unsigned j=1; j<16; ++j) if (scores[j]>scores[best]) best=j;
-            tokens[r+1]=ids[r*16+best];
+            cur_tok=ids[r*16+best];
+            tokens[r+1]=cur_tok;
         }
         __syncthreads();
     }
@@ -218,18 +222,22 @@ __global__ void select_path_batched(const unsigned* ids, const float* unary, con
     tokens+=std::size_t{b}*16;
     unsigned c=threadIdx.x/32, lane=threadIdx.x%32;
     __shared__ float scores[16];
+    __shared__ unsigned cur_tok;
+    if (!threadIdx.x) cur_tok=tokens[0];
+    __syncthreads();
     for (unsigned r=0; r<steps; ++r) {
         unsigned i=r*16+c;
         float sum=0;
         for (unsigned j=lane; j<256; j+=32)
-            sum+=decode_bf16(pred[tokens[r]*256+j])*hidden[(r+1)*256+j]*decode_bf16(succ[ids[i]*256+j]);
+            sum+=decode_bf16(pred[cur_tok*256+j])*hidden[(r+1)*256+j]*decode_bf16(succ[ids[i]*256+j]);
         for (unsigned d=16; d; d/=2) sum+=exec::dense_step::shuffle(sum,d);
         if (!lane) scores[c]=sum+unary[i];
         __syncthreads();
         if (!threadIdx.x) {
             unsigned best=0;
             for (unsigned j=1; j<16; ++j) if (scores[j]>scores[best]) best=j;
-            tokens[r+1]=ids[r*16+best];
+            cur_tok=ids[r*16+best];
+            tokens[r+1]=cur_tok;
         }
         __syncthreads();
     }

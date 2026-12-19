@@ -30,6 +30,7 @@ struct MuseCohortConfig {
     std::uint32_t block_rows = 16;
     bool use_drafter = false;
     std::uint32_t prompt_tile = 0;
+    std::uint32_t target_tile_rows = 32U;
     std::vector<std::uint32_t> max_draft_by_live{};
 };
 
@@ -294,7 +295,7 @@ muse_draft_caps_for_tile(std::uint32_t slots, std::uint32_t max_draft, std::uint
     out.max_draft = (cfg.use_drafter && has_drafter && cfg.block_rows > 1U) ? (cfg.block_rows - 1U) : 0U;
     out.max_draft_by_live = !cfg.max_draft_by_live.empty()
         ? cfg.max_draft_by_live
-        : muse_draft_caps_for_tile(cfg.slots, out.max_draft);
+        : muse_draft_caps_for_tile(cfg.slots, out.max_draft, cfg.target_tile_rows);
     out.context_draft = false;
     if (prompt_tile != 0U) out.prompt_slice = prompt_tile;
     else if (cfg.prompt_tile != 0U) out.prompt_slice = cfg.prompt_tile;

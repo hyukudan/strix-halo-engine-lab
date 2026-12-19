@@ -182,6 +182,7 @@ public:
     virtual unsigned vocab_size() const = 0;
     virtual unsigned context_limit() const = 0;
     virtual unsigned prompt_tile_rows() const { return 256U; }
+    virtual unsigned cohort_tile_rows() const { return 32U; }
     virtual std::uint32_t prefill_slot(unsigned slot, unsigned pos,
                                        std::span<const std::uint32_t> tokens) = 0;
     virtual std::vector<std::uint32_t> batch_step(std::span<const SlotSegment> segments) = 0;
