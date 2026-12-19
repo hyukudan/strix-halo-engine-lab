@@ -154,6 +154,25 @@ __global__ void sum_mapped(const float* local, const float* remote, float* dst) 
     dst[i]=weight::scalar_float::bf16_round(local[i]+remote[i]);
 }
 
+__global__ void pack_bf16(const float* src, float* dst) {
+    unsigned i=blockIdx.x*256+threadIdx.x;
+    unsigned a=weight::scalar_float::f2u(weight::scalar_float::bf16_round(src[2*i]))>>16;
+    unsigned b=weight::scalar_float::f2u(weight::scalar_float::bf16_round(src[2*i+1]))>>16;
+    reinterpret_cast<unsigned*>(dst)[i]=a | (b<<16);
+}
+
+__global__ void sum_mapped_bf16(const float* local, const float* remote, float* dst) {
+    unsigned i=blockIdx.x*256+threadIdx.x;
+    unsigned la=reinterpret_cast<const unsigned*>(local)[i];
+    unsigned ra=reinterpret_cast<const unsigned*>(remote)[i];
+    float l0=weight::scalar_float::u2f(la<<16);
+    float r0=weight::scalar_float::u2f(ra<<16);
+    float l1=weight::scalar_float::u2f(la & 0xFFFF0000U);
+    float r1=weight::scalar_float::u2f(ra & 0xFFFF0000U);
+    dst[2*i]=weight::scalar_float::bf16_round(l0+r0);
+    dst[2*i+1]=weight::scalar_float::bf16_round(l1+r1);
+}
+
 __global__ void concat_halves(const float* local, const float* remote, float* dst,
                               unsigned half_width, unsigned rank) {
     unsigned i=blockIdx.x*256+threadIdx.x;

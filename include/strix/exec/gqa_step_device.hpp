@@ -290,6 +290,179 @@ __global__ void causal_gate_batched(float* q, const float* gate, const __half* c
     }
 }
 #if defined(__HIPCC__)
+// WMMA FP16 FlashAttention-2 prefill kernel for gfx1151 (head_dim = 128).
+// 4 waves/CTA (128 threads), BQ = 64 queries/CTA (16 queries/wave), BK = 32 keys/tile.
+// S = K * Q^T and O^T += V^T * P map lane l to a single query row (l % 16), so
+// online softmax max/sum and P-fragment packing need only a single lane^16 shuffle.
+__global__ void causal_gate_wmma(float* q, const float* gate, const __half* cache,
+                                 const unsigned* start, unsigned capacity, unsigned window,
+                                 unsigned heads, unsigned kv, unsigned rows, unsigned noncausal=0) {
+#if defined(__gfx1151__)
+    using Fragment = _Float16 __attribute__((ext_vector_type(16)));
+    using Acc = float __attribute__((ext_vector_type(8)));
+    __shared__ _Float16 k_lds[32][136];
+    __shared__ _Float16 v_lds[128][36];
+
+    const unsigned tid = threadIdx.x;
+    const unsigned wave = tid / 32;
+    const unsigned lane = tid % 32;
+    const unsigned q_local = lane % 16;
+    const unsigned half_id = lane / 16;
+
+    const unsigned h = blockIdx.x;
+    const unsigned kh = h / (heads / kv);
+    const unsigned q_base = blockIdx.y * 64;
+    const unsigned q_row_base = q_base + wave * 16;
+    const unsigned q_idx = q_row_base + q_local;
+    const unsigned start_pos = *start;
+    const unsigned q_pos = start_pos + q_idx;
+
+    Fragment q_frag[8];
+    if (q_idx < rows) {
+        const float* q_ptr = q + (std::size_t{q_idx} * heads + h) * 128;
+#pragma unroll
+        for (unsigned d = 0; d < 8; ++d) {
+#pragma unroll
+            for (unsigned j = 0; j < 16; ++j)
+                q_frag[d][j] = static_cast<_Float16>(q_ptr[d * 16 + j]);
+        }
+    } else {
+#pragma unroll
+        for (unsigned d = 0; d < 8; ++d)
+            q_frag[d] = Fragment{};
+    }
+
+    Acc o_acc[8]{};
+    float peak = -1e30F;
+    float denom = 0.0F;
+
+    const unsigned begin = start_pos + q_base;
+    const unsigned first = (window && begin >= window) ? (begin + 1 - window) : 0U;
+    const unsigned q_end = (q_base + 63 < rows) ? (q_base + 63) : (rows - 1);
+    const unsigned last_all = noncausal ? (start_pos + noncausal - 1) : (start_pos + q_end);
+    const unsigned wave_q_end = (q_row_base + 15 < rows) ? (q_row_base + 15) : (rows - 1);
+    const unsigned wave_last = noncausal ? last_all : (start_pos + wave_q_end);
+    const unsigned wave_first = (window && (start_pos + q_row_base) >= window)
+                                    ? (start_pos + q_row_base + 1 - window) : 0U;
+
+    for (unsigned tile_p = first; tile_p <= last_all; tile_p += 32) {
+        // Cooperatively load 32 K and V vectors (32 * 128 = 4096 halves; 128 threads -> 32 halves/thread).
+        for (unsigned idx = tid; idx < 32 * 16; idx += 128) {
+            const unsigned k_row = idx / 16;
+            const unsigned d_blk = (idx % 16) * 8;
+            const unsigned p = tile_p + k_row;
+            if (p <= last_all) {
+                const __half* entry = cache + (std::size_t{p % capacity} * kv + kh) * 256;
+                uint4 kv_k = *reinterpret_cast<const uint4*>(entry + d_blk);
+                uint4 kv_v = *reinterpret_cast<const uint4*>(entry + 128 + d_blk);
+                __builtin_memcpy(&k_lds[k_row][d_blk], &kv_k, 16);
+                _Float16 vh[8];
+                __builtin_memcpy(vh, &kv_v, 16);
+#pragma unroll
+                for (unsigned j = 0; j < 8; ++j)
+                    v_lds[d_blk + j][k_row] = vh[j];
+            } else {
+                uint4 zero{0, 0, 0, 0};
+                __builtin_memcpy(&k_lds[k_row][d_blk], &zero, 16);
+#pragma unroll
+                for (unsigned j = 0; j < 8; ++j)
+                    v_lds[d_blk + j][k_row] = static_cast<_Float16>(0.0F);
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (unsigned kb = 0; kb < 32; kb += 16) {
+            const unsigned p0 = tile_p + kb;
+            if (p0 > wave_last) break;
+            if (p0 + 15 < wave_first) continue;
+
+            Acc s_acc{};
+#pragma unroll
+            for (unsigned d = 0; d < 8; ++d) {
+                Fragment k_frag;
+                __builtin_memcpy(&k_frag, &k_lds[kb + q_local][d * 16], sizeof(k_frag));
+                s_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(k_frag, q_frag[d], s_acc);
+            }
+
+            float m_tile = peak;
+#pragma unroll
+            for (unsigned i = 0; i < 8; ++i) {
+                const unsigned p = p0 + 2 * i + half_id;
+                const bool valid = (p <= last_all) && (noncausal || p <= q_pos) &&
+                                   (!window || p + window > q_pos);
+                const float sc = valid ? (s_acc[i] * 0.08838834764831844F) : -1e30F;
+                s_acc[i] = sc;
+                m_tile = fmaxf(m_tile, sc);
+            }
+            m_tile = fmaxf(m_tile, __shfl_xor(m_tile, 16, 32));
+
+            const float old_scale = expf(peak - m_tile);
+            denom *= old_scale;
+#pragma unroll
+            for (unsigned d = 0; d < 8; ++d) {
+#pragma unroll
+                for (unsigned i = 0; i < 8; ++i)
+                    o_acc[d][i] *= old_scale;
+            }
+            peak = m_tile;
+
+            _Float16 my_p[8];
+            float l_sum = 0.0F;
+#pragma unroll
+            for (unsigned i = 0; i < 8; ++i) {
+                const float pv = (s_acc[i] > -1e29F) ? expf(s_acc[i] - m_tile) : 0.0F;
+                my_p[i] = static_cast<_Float16>(pv);
+                l_sum += pv;
+            }
+            denom += l_sum + __shfl_xor(l_sum, 16, 32);
+
+            unsigned my_u[4];
+            __builtin_memcpy(my_u, my_p, sizeof(my_u));
+            unsigned peer_u[4];
+#pragma unroll
+            for (unsigned i = 0; i < 4; ++i)
+                peer_u[i] = __shfl_xor(my_u[i], 16, 32);
+            _Float16 peer_p[8];
+            __builtin_memcpy(peer_p, peer_u, sizeof(peer_p));
+
+            Fragment p_frag;
+#pragma unroll
+            for (unsigned i = 0; i < 8; ++i) {
+                p_frag[2 * i] = half_id ? peer_p[i] : my_p[i];
+                p_frag[2 * i + 1] = half_id ? my_p[i] : peer_p[i];
+            }
+
+#pragma unroll
+            for (unsigned d = 0; d < 8; ++d) {
+                Fragment v_frag;
+                __builtin_memcpy(&v_frag, &v_lds[d * 16 + q_local][kb], sizeof(v_frag));
+                o_acc[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(v_frag, p_frag, o_acc[d]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (q_idx < rows) {
+        const float inv_denom = 1.0F / denom;
+        const std::size_t base_col = (std::size_t{q_idx} * heads + h) * 128;
+#pragma unroll
+        for (unsigned d = 0; d < 8; ++d) {
+#pragma unroll
+            for (unsigned i = 0; i < 8; ++i) {
+                const std::size_t col = base_col + d * 16 + 2 * i + half_id;
+                float val = o_acc[d][i] * inv_denom;
+                if (gate) val /= (1.0F + expf(-gate[col]));
+                q[col] = weight::scalar_float::bf16_round(val);
+            }
+        }
+    }
+#else
+    (void)q; (void)gate; (void)cache; (void)start; (void)capacity;
+    (void)window; (void)heads; (void)kv; (void)rows; (void)noncausal;
+#endif
+}
+
 // One wave merges up to 32 contiguous partitions. Empty tails have
 // zero mass. Broadcast the rescaled masses in fixed sequence order.
 inline constexpr unsigned gate_parts=32;

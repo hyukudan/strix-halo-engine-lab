@@ -460,13 +460,14 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             const float* remote=nullptr;
             float* partial=dst;
 #if defined(__HIPCC__)
+            const bool compact_wire=distributed && count>block && (count*n)%512==0;
             if (distributed) {
                 if (!assistant_matrix) {
                     dist::row_peak<<<count,256,0,stream>>>(src,width,mapped_->local());
                     mapped_->submit(stream,count);
                 }
                 remote=mapped_->remote();
-                partial=mapped_->local();
+                if (!compact_wire) partial=mapped_->local();
             }
 #endif
             if (!assistant_matrix && (!nv || global>0)) {
@@ -511,7 +512,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
 #if defined(__HIPCC__)
                 const unsigned parts=split && !peer_ ? 2 : 1;
                 if (wmma_ && count>0 && n%64==0 && width%(256*parts)==0) {
-                    weight::fractional_fragments<<<count*width/256,16,0,stream>>>(src,w.fragments.data(),width);
+                    if (!reuse) weight::launch_fractional_fragments(src,w.fragments.data(),width,count,stream);
                     weight::launch_fractional_wmma(
                         reinterpret_cast<const unsigned*>(codes),reinterpret_cast<const __half*>(scale),
                         reinterpret_cast<const __half*>(offset_ptr),
@@ -525,8 +526,14 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             }
 #if defined(__HIPCC__)
             if (distributed) {
-                mapped_->submit(stream,count*n);
-                dist::sum_mapped<<<count*n/256,256,0,stream>>>(partial,remote,dst);
+                if (compact_wire) {
+                    dist::pack_bf16<<<(count*n/2)/256,256,0,stream>>>(dst,mapped_->local());
+                    mapped_->submit(stream,count*n/2);
+                    dist::sum_mapped_bf16<<<(count*n/2)/256,256,0,stream>>>(mapped_->local(),remote,dst);
+                } else {
+                    mapped_->submit(stream,count*n);
+                    dist::sum_mapped<<<count*n/256,256,0,stream>>>(partial,remote,dst);
+                }
             }
 #endif
         };
@@ -556,8 +563,8 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                 return reinterpret_cast<const unsigned short*>(packed_draft_->tensor(key).data());
             };
             auto project_draft = [&](const std::string& name, float* src, float* dst, unsigned width,
-                                     unsigned n, bool split=false) {
-                linear(name,src,dst,width,n,split,true,count);
+                                     unsigned n, bool split=false, bool reuse=false) {
+                linear(name,src,dst,width,n,split,true,count,0,reuse);
             };
             auto dense = [&](const std::string& key, float* src, float* dst, unsigned n) {
                 if (wmma_ && count%8==0)
@@ -600,8 +607,8 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                     project_draft(att+"q_proj",src,w.q.data(),hidden,d_heads*128);
                     normalize_draft(att+"q_norm",w.q.data(),w.q.data(),d_heads);
                 }
-                project_draft(att+"k_proj",src,w.k.data(),hidden,d_kv*128);
-                project_draft(att+"v_proj",src,w.v.data(),hidden,d_kv*128);
+                project_draft(att+"k_proj",src,w.k.data(),hidden,d_kv*128,false,!context && wmma_ && !nv);
+                project_draft(att+"v_proj",src,w.v.data(),hidden,d_kv*128,false,wmma_ && !nv);
                 normalize_draft(att+"k_norm",w.k.data(),w.k.data(),d_kv);
                 auto cache=w.draft_cache.data()+l*slots*(d_kv*256);
                 unsigned heads=context?0:d_heads;
@@ -627,7 +634,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                 normalize_draft(prefix+"post_attention_layernorm",x,y);
                 conv(prefix+"mlp_conv.",false);
                 project_draft(prefix+"mlp.gate_proj",src,w.gate.data(),hidden,d_ff);
-                project_draft(prefix+"mlp.up_proj",src,w.up.data(),hidden,d_ff);
+                project_draft(prefix+"mlp.up_proj",src,w.up.data(),hidden,d_ff,false,wmma_ && !nv);
                 op::swiglu<<<block*d_ff/256,256,0,stream>>>(w.gate.data(),w.up.data());
                 project_draft(prefix+"mlp.down_proj",w.gate.data(),y,d_ff,hidden,shard);
                 conv(prefix+"mlp_conv.",true);
@@ -765,7 +772,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                 linear(att+"q_proj",y,w.q.data(),hidden,heads*128);
                 // All four projections consume the same normalized rows.
                 // Tensor FP4 uses the same dynamic unit outside the MLP.
-                const bool reuse=tensor_ && !peer_;
+                const bool reuse=(tensor_ && !peer_) || (wmma_ && !nv);
                 linear(att+"k_proj",y,w.k.data(),hidden,kv*128,false,false,0,0,reuse);
                 linear(att+"v_proj",y,w.v.data(),hidden,kv*128,false,false,0,0,reuse);
                 linear(att+"gate_proj",y,w.gate.data(),hidden,heads*128,false,false,0,0,reuse);
@@ -779,6 +786,9 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                 if (wmma_ && rows<=block)
                     op::split_gate(w.q.data(),w.gate.data(),cache,w.command.data(),capacity,
                         layer.window,heads,kv,rows,w.fragments.data(),stream);
+                else if (wmma_ && wide_ && rows>=16)
+                    op::causal_gate_wmma<<<dim3(heads,(rows+63)/64),128,0,stream>>>(w.q.data(),w.gate.data(),
+                        cache,w.command.data(),capacity,layer.window,heads,kv,rows);
                 else if (wide_ && rows>=16 && rows%16==0)
                     op::causal_gate<4,4><<<dim3(heads,rows/16),128,0,stream>>>(w.q.data(),w.gate.data(),
                         cache,w.command.data(),capacity,layer.window,heads,kv);
@@ -1374,7 +1384,7 @@ public:
 #if defined(__HIPCC__)
             const unsigned parts = split ? 2 : 1;
             if (wmma_ && count > 0 && n % 64 == 0 && width % (256 * parts) == 0) {
-                weight::fractional_fragments<<<count*width/256, 16, 0, stream>>>(src, w.fragments.data(), width);
+                weight::launch_fractional_fragments(src, w.fragments.data(), width, count, stream);
                 weight::launch_fractional_wmma(
                     reinterpret_cast<const unsigned*>(codes), reinterpret_cast<const __half*>(scale_ptr),
                     reinterpret_cast<const __half*>(offset_ptr),
@@ -1452,7 +1462,11 @@ public:
                 w.q.data(), w.k.data(), w.v.data(), cache, w.row_pos.data(), w.slot_kv_stride,
                 capacity, heads, kv, layer.theta, !nv && !layer.window);
 #if defined(__HIPCC__)
-            if (solo_slot && wide_ && total_rows >= 16 && total_rows % 16 == 0)
+            if (solo_slot && wmma_ && wide_ && total_rows >= 16)
+                op::causal_gate_wmma<<<dim3(heads, (total_rows+63)/64), 128, 0, stream>>>(
+                    w.q.data(), w.gate.data(), cache + std::size_t{*solo_slot} * w.slot_kv_stride,
+                    w.command.data(), capacity, layer.window, heads, kv, total_rows);
+            else if (solo_slot && wide_ && total_rows >= 16 && total_rows % 16 == 0)
                 op::causal_gate<4, 4><<<dim3(heads, total_rows/16), 128, 0, stream>>>(
                     w.q.data(), w.gate.data(), cache + std::size_t{*solo_slot} * w.slot_kv_stride,
                     w.command.data(), capacity, layer.window, heads, kv);
