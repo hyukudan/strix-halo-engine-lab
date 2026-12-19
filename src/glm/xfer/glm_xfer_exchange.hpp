@@ -119,9 +119,11 @@ public:
     // off, are the paths above with nothing added.
     //
     // A packed wire (STRIX_GLM_XPORT_FMT, FAST / TURBO): reduce() packs the partial into the TX slot and the shared
-    // peer-sum kernel writes widen(rank 0) + widen(rank 1) back; the fused boundary and the producer slots answer
-    // "not provided", so the engine runs reduce + hc_expand on its own partial buffer. complete() reads the
-    // invalid-value counter of the step's pack kernels and throws when a value could not be carried.
+    // peer-sum kernel writes widen(rank 0) + widen(rank 1) back; fused_boundary / fused_boundary_rows pack the partial
+    // into the TX slot and fuse widen(rank 0) + widen(rank 1) + hc_expand into post_expand_packed (or its bracket form),
+    // eliminating the peer-sum kernel and intermediate FP32 partial round-trip. Producer slots still answer "not provided"
+    // because producers emit FP32 partials for the pack kernel. complete() reads the invalid-value counter of the step's
+    // pack kernels and throws when a value could not be carried.
     void bind_wire(const strix::xport::PairWire& wire);
     [[nodiscard]] strix::xport::ExchangeFormat wire_format() const noexcept { return join_.format(); }
     // Late retirement (STRIX_GLM_PAIR_RUN_AHEAD=1, an EXACT schedule): a recorded round is launched with
@@ -182,7 +184,6 @@ public:
     // The engine seam's hook (Exchange::fused_boundary, added by the integrator): always the fused form here.
     bool fused_boundary(const float* part, const float* X, const float* mix, float* Xout, unsigned* flag, unsigned rows,
                         hipStream_t s) override {
-        if (join_.packed()) return false;  // a packed wire: the engine runs reduce (packed join) + hc_expand
         boundary(part, X, mix, Xout, flag, rows, s);
         return true;
     }
