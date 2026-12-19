@@ -217,6 +217,7 @@ struct HipMtpGreedyRuntime::Impl {
     std::shared_ptr<lookup::paged_engine::PagedLookupDraft> paged;
     std::optional<std::uint32_t> paged_slot;
     std::unique_ptr<spec::dflash::BurstDepthSelector> burst;
+    std::optional<spec::MissBudgetController> miss_budget;
     std::uint32_t burst_position=0;double burst_draft_ms=-1.0; // the open cycle's anchor position / draft wall
     std::chrono::steady_clock::time_point burst_verify_start{}; // end of the open cycle's draft phase
     // Lanes of the cohort round that prefetched this slot's row (hip_mtp_paged_lookup_prefetch); 1: none.
@@ -417,6 +418,19 @@ bool HipMtpGreedyRuntime::enable_burst_depth(const spec::dflash::BurstDepthPolic
     return true;
 }
 const spec::dflash::BurstDepthSelector* HipMtpGreedyRuntime::burst_depth() const noexcept {return impl_->burst.get();}
+void HipMtpGreedyRuntime::enable_miss_budget(bool enabled) noexcept {
+    if(enabled) {
+        if(!impl_->miss_budget) impl_->miss_budget.emplace();
+    } else {
+        impl_->miss_budget.reset();
+    }
+}
+void HipMtpGreedyRuntime::observe_miss_budget(spec::MissSample sample,unsigned rows,unsigned accepted,double plain_ms) noexcept {
+    if(impl_->miss_budget) impl_->miss_budget->observe(sample,rows,accepted,plain_ms);
+}
+const spec::MissBudgetController* HipMtpGreedyRuntime::miss_budget() const noexcept {
+    return impl_->miss_budget?&*impl_->miss_budget:nullptr;
+}
 void HipMtpGreedyRuntime::note_paged_lookup_round(std::uint32_t lanes) noexcept {
     impl_->paged_round_lanes=std::max(lanes,1U);
 }
@@ -536,6 +550,8 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
     // Burst depth (opt-in): the lane's gear bounds the predictor drafts of this cycle; an ending cycle drafts nothing.
     if(i.burst && std::find(eos.begin(),eos.end(),initial.predicted_token())==eos.end())
         limit=i.burst->draft_limit(0U,limit);
+    // Miss budget (opt-in): cache-miss telemetry bounds speculative drafts; disabled by default.
+    if(i.miss_budget) limit=i.miss_budget->draft_limit(limit);
     const auto sampler=i.target->token_sampler();
     const auto confidence_depth=sampler?spec::MtpConfidenceDepth{}:i.confidence_depth;
     const auto depth=confidence_depth.limit(static_cast<std::uint32_t>(std::min<std::uint64_t>(

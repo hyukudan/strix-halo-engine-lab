@@ -22,10 +22,14 @@ constexpr int transitions() {
     strix::spec::MissBudgetController b;
     for (unsigned i = 0; i < 16; ++i) b.observe({20, 240, 3}, 1, 0, 70);
     if (b.limit(6) != 1) return 1;
+    if (b.draft_limit(0) != 0 || b.draft_limit(6) != 0 ||
+        b.draft_limit(std::numeric_limits<unsigned>::max()) != 0) return 8;
     for (unsigned rows = 1; rows <= 3; ++rows) {
         for (unsigned i = 0; i < (rows == 1 ? 4U : 8U); ++i)
             b.observe({0, 240, 0}, rows, rows - 1, 70);
         if (b.limit(6) != rows + 1 || b.limit(1) != 1) return 2;
+        if (b.draft_limit(6) != rows || b.draft_limit(0) != 0 ||
+            b.draft_limit(std::numeric_limits<unsigned>::max()) != rows) return 9;
     }
     b.observe({4, 500, 20}, 4, 2, 70);
     if (b.limit(6) != 4) return 3;
