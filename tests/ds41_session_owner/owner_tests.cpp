@@ -32,6 +32,8 @@
 #include "strix/serve/deepseek_chat.hpp"
 #include "strix/serve/prefill_admission.hpp"
 #include "strix/serve/prefill_group.hpp"
+#include "strix/serve/cohort_burst_scheduler.hpp"
+#include "strix/device/linux_dpm_boost_guard.hpp"
 #include "strix/serve/step_gap.hpp"
 #include "strix/ds41_dense_plan.hpp"
 #include "strix/serve/session_api.hpp"
@@ -77,6 +79,9 @@ namespace strix::deepseek41 {
 struct BatchForward::Impl {};
 BatchForward::BatchForward(const std::filesystem::path&, const BatchForwardOptions&) : impl_(std::make_unique<Impl>()) {}
 BatchForward::~BatchForward() = default;
+void BatchForward::read_target_logits(std::uint32_t, std::span<const float>, std::span<float>) {
+    throw std::logic_error("owner fixture has no device logits");
+}
 std::uint32_t BatchForward::row_limit() const noexcept {return max_rows;}
 const TargetModel& BatchForward::model() const noexcept {static const TargetModel m{};return m;}  // text fixture: only config.hidden_size is read
 void BatchForward::reset(std::uint32_t s) { witness::record("reset physical="+std::to_string(101+s*17)); witness::positions[s]=0; }
@@ -218,6 +223,10 @@ public:
 // The captured entry includes helpers for both the legacy and the adopted lead.
 // Each fixture build calls only the helpers used by that revision.
 namespace owner_fixture {
+strix::device::LinuxDpmBoostGuard& decode_power() {
+    static strix::device::LinuxDpmBoostGuard guard("");
+    return guard;
+}
 using strix::deepseek41::BatchForward;
 using strix::deepseek41::BatchRow;
 using strix::deepseek41::BatchSequence;
@@ -227,6 +236,7 @@ using Clock=std::chrono::steady_clock;
 namespace sampling_defaults=strix::model_data::deepseek_v4_1_flash_1214::sampling;
 #include "reservation.inc"
 #include "args.inc"
+#include "logit_hash.inc"
 [[noreturn]] void poisoned(unsigned,const std::string& e){throw std::runtime_error(e);}
 #include "control.inc"
 #include "outcome.inc"

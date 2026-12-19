@@ -247,6 +247,8 @@ struct Rank {
     hipStream_t stream = nullptr;
     std::array<std::uint8_t, 40> labels{};
     Dev<float> sh_gate, sh_up, streams[2];
+    void* moe_tail = nullptr;
+    std::uint64_t moe_tail_bytes = 0;
     std::unique_ptr<ds41::PrefillMoe> moe;
     std::unique_ptr<w4a4::Routed> w4a4_routed;
     static unsigned prefill_moe_window_cap() { return 16384U; }

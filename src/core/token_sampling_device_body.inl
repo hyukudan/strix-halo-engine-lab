@@ -73,6 +73,19 @@ struct RowState {
     Quant quant;
 };
 struct Candidate { std::uint32_t key, id; double w; };
+struct CompactBonusFallback {
+    const Candidate* entries;
+    unsigned count;
+    __host__ __device__ std::uint32_t operator()(unsigned, double draw) const {
+        double cumulative = 0;
+        for (unsigned j = 0; j < count; ++j) {
+            cumulative += entries[j].w;
+            if (draw < cumulative) return entries[j].id;
+        }
+        return entries[count - 1U].id;
+    }
+};
+
 struct Scratch {
     float* block_max;
     std::uint32_t *block_count, *block_eq, *hist;
@@ -115,14 +128,7 @@ __global__ void finish_sample_windows_kernel(SampleWindows batch, const Result* 
             spec::BonusSummary<8> summary{};
             for (unsigned j = 0; j < count; ++j) summary.observe(entries[j].id, entries[j].w);
             result.token = spec::deferred_bonus(&summary, 0, {true, true}, window.bonus_draw,
-                [&](unsigned, double draw) {
-                    double cumulative = 0;
-                    for (unsigned j = 0; j < count; ++j) {
-                        cumulative += entries[j].w;
-                        if (draw < cumulative) return entries[j].id;
-                    }
-                    return entries[count - 1U].id;
-                });
+                CompactBonusFallback{entries, count});
             result.flags = flag_done;
         }
         if ((result.flags & (flag_nonfinite | flag_host | flag_bad_draft | flag_done)) != flag_done) break;

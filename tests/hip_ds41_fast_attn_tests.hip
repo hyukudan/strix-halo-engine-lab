@@ -248,7 +248,7 @@ void run_case(const char* name, std::uint64_t last, unsigned rows, unsigned head
                 wv.q += w0 * row_q;
                 wv.o += w0 * row_q;
                 wv.pos += w0;
-                wv.rope += w0;
+                wv.rope = vf.rope + w0;
                 wv.idx += std::size_t{w0} * wv.topk;
                 if (wv.idx_count != nullptr) wv.idx_count += w0;
                 if (wv.codes != nullptr) {

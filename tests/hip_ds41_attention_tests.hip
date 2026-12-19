@@ -443,6 +443,9 @@ void index_filter_direct(std::uint64_t last, unsigned rows, unsigned ratio, unsi
         }
     }
     if (!bench) {
+        // Direct selection poisons the device mask. Restore the exact
+        // candidate pool captured by in_pool before comparing BF16 rows.
+        dcand.put(pool_words);
         auto dense = iv, masked = fv;
         dense.tensor_scores = masked.tensor_scores = true;
         g::enqueue_index_scores(dense, nullptr);
