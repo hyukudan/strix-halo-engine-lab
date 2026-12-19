@@ -3327,12 +3327,14 @@ int main(int argc, char** argv) {
                 census_phase = phase;
                 auto* shadow = tier->marginal_shadow();
                 if (shadow) shadow->prices = cutter.prices();
+                if (rows.size() > 1U) tier->set_spec_pass(static_cast<std::uint32_t>(rows.size()));
                 const auto s = run_window(rows, wt);
                 unsigned replacement = 0;
                 const auto a = sampled ? sampled->verify(*request_sampler, s.logits, rows, pos, replacement)
                     : static_cast<std::uint32_t>(strix::spec::greedy_matching_prefix(
                     std::span<const std::uint32_t>(rows).subspan(1), s.tokens));
                 const std::uint32_t kept = a + 1U, after = sampled ? replacement : s.tokens[a];
+                if (rows.size() > 1U) tier->commit_spec_pass(kept);
                 if (trace_out && drafted && (probe_here || fixed_drafts || compare || qual)) {  // acceptance record (host logging only; never a timed controller arm)
                     std::ostringstream ts;
                     ts << "{\"phase\":\"" << phase << "\",\"pos\":" << pos << ",\"t\":" << next << ",\"k\":" << k << ",\"rows\":" << rows.size()
@@ -3685,8 +3687,12 @@ int main(int argc, char** argv) {
             if (rows.empty()) return;
             const auto verify = Clock::now();
             WindowTimes wt;
+            const bool spec_pass = capture && rows.size() > layout.size();
+            if (spec_pass) tier->set_spec_pass(static_cast<std::uint32_t>(rows.size()));
             const auto result = packed_forward(layout, rows, capture, wt);
             const auto commit = Clock::now();
+            std::vector<std::uint8_t> accepted_mask;
+            if (spec_pass) accepted_mask.assign(rows.size(), 0U);
             unsigned base = 0, committed = 0;
             for (auto slice : layout) {
                 auto& job = *jobs[slice.slot - 1];
@@ -3697,6 +3703,8 @@ int main(int argc, char** argv) {
                     ++kept;
                     if (serving && token == guard_tokenizer->eos_token()) break;
                 } while (kept < slice.rows && job.output.back() == rows[base + kept]);
+                if (spec_pass)
+                    for (unsigned r = 0; r < kept; ++r) accepted_mask[base + r] = 1U;
                 p.commit_slice(slice, base, kept, job.output.back());
                 if (job.spec && job.output.size() <= job.steps) {
                     drafter->load_slot(slice.slot - 1);
@@ -3707,6 +3715,7 @@ int main(int argc, char** argv) {
                 base += slice.rows;
                 committed += kept;
             }
+            if (spec_pass) tier->commit_spec_pass(static_cast<std::uint32_t>(rows.size()), accepted_mask.data());
             const auto end = Clock::now();
             using Ms = std::chrono::duration<double, std::milli>;
             double attn = 0, moe = 0, layers_ms = 0;
@@ -4131,7 +4140,9 @@ int main(int argc, char** argv) {
                             rows.push_back(j < kept ? it->second.fed : (it->second.fed + 1U) % 129280U);
                         }
                         WindowTimes wt;
+                        if (R > 1U) tier->set_spec_pass(R);
                         const auto s = run_window(rows, wt);
+                        if (R > 1U) tier->commit_spec_pass(kept);
                         std::ostringstream os;
                         os << "{\"event\":\"" << ph << "\",\"pos\":" << pos << ",\"rows\":" << R << ",\"kept\":" << kept << ",\"match\":[";
                         bool all = true;
@@ -5085,10 +5096,13 @@ int main(int argc, char** argv) {
                                     k = static_cast<unsigned>(copy.size());
                                 }
                                 if (k && window_engram_prefetch) p.prefetch_engram(rows);
-                                WindowTimes wt;const auto result=run_window(rows,wt);
+                                WindowTimes wt;
+                                if (rows.size() > 1U) tier->set_spec_pass(static_cast<std::uint32_t>(rows.size()));
+                                const auto result=run_window(rows,wt);
                                 const auto accepted = static_cast<std::uint32_t>(strix::spec::greedy_matching_prefix(
                                     std::span<const std::uint32_t>(rows).subspan(1), result.tokens));
                                 const auto kept=accepted+1;next=result.tokens[accepted];
+                                if (rows.size() > 1U) tier->commit_spec_pass(kept);
                                 if (io.transform_last_row) {
                                     next = strix::serve::select_greedy_row(
                                         static_cast<std::uint32_t>(guard_tokenizer->vocab_size()), result.logits);

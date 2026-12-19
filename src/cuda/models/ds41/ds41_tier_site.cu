@@ -621,8 +621,10 @@ struct TierSite::Impl {
     Shadow* device_shadow = nullptr;
     ::strix::tier::DeferredAdmitTracker deferred_admit{::strix::tier::spec_deferred_admit_enabled()};
     Handle<std::uint32_t*, cudaFreeHost> deferred_ids;
-    std::vector<std::uint8_t> deferred_resident;
-    std::vector<std::uint32_t> deferred_layer_rows;
+    std::uint32_t spec_pass_rows = 0;
+    std::uint32_t active_spec_rows = 0;
+    std::uint64_t deferred_before = 0;
+    std::vector<ss_dg_unit> deferred_payload;
     unsigned next_hint = 2;
     std::uint64_t hint_ids = 0;
     DeviceBuffer<float> d_scores, d_pred_w;
@@ -1025,7 +1027,6 @@ struct TierSite::Impl {
         if (!subsets && o.max_rows > 1U && deferred_admit.enabled()) {
             STRIX_CUDA_CHECK(cudaMallocHost(&deferred_ids.value,
                                             std::size_t{L} * o.max_rows * K * sizeof(std::uint32_t)));
-            deferred_layer_rows.assign(L, 0U);
         }
 #if __has_include(<tierstream/dg_matrix.h>)
         if (so.dg_landing_blocks && !s.is_rot_lut() && !o.native_mxfp4_fast && !o.hits_first &&
@@ -1432,9 +1433,8 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
 #endif
             ts_check(ts_dg_enqueue_export(m.c, g, reinterpret_cast<const std::int32_t*>(permutation ? m.exported.get() : ids),
                                           static_cast<int>(rows * m.K), n_pred, st), "enqueue export");
-            if (m.deferred_ids.value && m.deferred_admit.active() && rows > 0U) {
+            if (m.deferred_ids.value && rows > 1U) {
                 const std::uint32_t rec_rows = std::min(rows, m.o.max_rows);
-                m.deferred_layer_rows[l] = rec_rows;
                 STRIX_CUDA_CHECK(cudaMemcpyAsync(
                     m.deferred_ids.value + std::size_t{l} * m.o.max_rows * m.K,
                     permutation ? m.exported.get() : ids,
@@ -1718,6 +1718,67 @@ void TierSite::set_budgets(std::uint32_t spare_target, std::uint32_t prefetch_pe
     return impl_->shadow.value;
 }
 
+void TierSite::set_spec_pass(std::uint32_t spec_rows) {
+    if (!impl_->groups.empty()) {
+        for (auto& group : impl_->groups) group->set_spec_pass(spec_rows);
+        return;
+    }
+    auto& m = *impl_;
+    if (!m.deferred_admit.enabled()) return;
+    m.spec_pass_rows = spec_rows > 1U ? std::min(spec_rows, m.o.max_rows) : 0U;
+}
+
+void TierSite::commit_spec_pass(std::uint32_t accepted_rows, const std::uint8_t* accepted_mask) {
+    if (!impl_->groups.empty()) {
+        for (auto& group : impl_->groups) group->commit_spec_pass(accepted_rows, accepted_mask);
+        return;
+    }
+    auto& m = *impl_;
+    if (!m.deferred_admit.active() || !m.deferred_ids.value || m.resident() || m.subsets) return;
+    const std::uint32_t pass_rows = m.active_spec_rows;
+    m.active_spec_rows = 0U;
+    bool had_misses = true;
+    if constexpr (requires(ts_ctx* ctx, ts_dg_admit_stats* out) { ts_dg_get_admit_stats(ctx, out); }) {
+        ts_dg_admit_stats after{};
+        if (ts_dg_get_admit_stats(m.c, &after) == TS_OK && after.deferred == m.deferred_before)
+            had_misses = false;
+    }
+    if (!had_misses) {
+        m.deferred_admit.discard(m.c.value);
+        return;
+    }
+    m.deferred_payload.clear();
+    const std::uint32_t limit = accepted_mask ? pass_rows : std::min(accepted_rows, pass_rows);
+    for (std::uint32_t l = 0; l < m.L; ++l) {
+        const std::uint32_t* layer_ids = m.deferred_ids.value + std::size_t{l} * m.o.max_rows * m.K;
+        const std::size_t layer_start = m.deferred_payload.size();
+        for (std::uint32_t r = 0; r < limit; ++r) {
+            if (accepted_mask && !accepted_mask[r]) continue;
+            const std::uint32_t* row_ids = layer_ids + std::size_t{r} * m.K;
+            for (std::uint32_t k = 0; k < m.K; ++k) {
+                const std::uint32_t u = row_ids[k];
+                if (u < m.s.experts)
+                    m.deferred_payload.push_back(ss_dg_unit{static_cast<std::int32_t>(l), static_cast<std::int32_t>(u)});
+            }
+        }
+        auto begin_it = m.deferred_payload.begin() + static_cast<std::ptrdiff_t>(layer_start);
+        std::sort(begin_it, m.deferred_payload.end(), [](const ss_dg_unit& a, const ss_dg_unit& b) {
+            return a.unit < b.unit;
+        });
+        m.deferred_payload.erase(
+            std::unique(begin_it, m.deferred_payload.end(), [](const ss_dg_unit& a, const ss_dg_unit& b) {
+                return a.unit == b.unit;
+            }),
+            m.deferred_payload.end());
+    }
+    if constexpr (requires(ts_ctx* ctx, const ts_dg_unit* u, unsigned n) { ts_dg_commit_admit(ctx, u, n); }) {
+        (void)ts_dg_commit_admit(m.c.value,
+                                 m.deferred_payload.empty() ? nullptr : m.deferred_payload.data(),
+                                 static_cast<unsigned>(m.deferred_payload.size()));
+    }
+    m.deferred_admit.finish_pass();
+}
+
 void TierSite::begin_token(cudaStream_t stream) {
     if (!impl_->groups.empty()) {
         for (auto& group : impl_->groups) group->begin_token(stream);
@@ -1745,17 +1806,19 @@ void TierSite::begin_token(cudaStream_t stream) {
     }
     if (m.subsets) { m.last = {}; m.subset_layers.assign(m.L, {}); }
     if (!m.resident() && !m.subsets) {
-        if (m.deferred_ids.value && m.deferred_admit.begin_pass(m.c.value, m.o.max_rows)) {
-            m.deferred_resident.assign(std::size_t{m.L} * m.s.experts, 0U);
-            std::vector<ss_dg_unit> res(m.deferred_resident.size());
-            std::uint32_t total = 0U;
-            ts_check(ts_dg_residency(m.c, res.data(), static_cast<std::uint32_t>(res.size()), &total), "deferred residency");
-            for (std::uint32_t i = 0; i < total && i < res.size(); ++i) {
-                const auto rl = static_cast<std::uint32_t>(res[i].gated);
-                const auto ru = static_cast<std::uint32_t>(res[i].unit);
-                if (rl < m.L && ru < m.s.experts) m.deferred_resident[std::size_t{rl} * m.s.experts + ru] = 1U;
+        if (m.deferred_ids.value) {
+            if (m.deferred_admit.active()) m.deferred_admit.discard(m.c.value);
+            m.active_spec_rows = 0U;
+            const std::uint32_t pass_rows = m.spec_pass_rows;
+            m.spec_pass_rows = 0U;
+            if (m.deferred_admit.begin_pass(m.c.value, pass_rows)) {
+                m.active_spec_rows = pass_rows;
+                m.deferred_before = 0U;
+                if constexpr (requires(ts_ctx* ctx, ts_dg_admit_stats* out) { ts_dg_get_admit_stats(ctx, out); }) {
+                    ts_dg_admit_stats st{};
+                    if (ts_dg_get_admit_stats(m.c, &st) == TS_OK) m.deferred_before = st.deferred;
+                }
             }
-            std::fill(m.deferred_layer_rows.begin(), m.deferred_layer_rows.end(), 0U);
         }
         ts_check(ts_begin(m.c, nullptr, 0), "begin");
     }
@@ -1822,19 +1885,6 @@ void TierSite::end_token(std::uint32_t rows) {
     (void)rows;
     ts_check(ts_end(m.c), "token not accepted");
 #endif
-    if (m.deferred_admit.active() && m.deferred_ids.value) {
-        for (std::uint32_t l = 0; l < m.L; ++l) {
-            const std::uint32_t rec_rows = m.deferred_layer_rows[l];
-            if (!rec_rows) continue;
-            const std::size_t res_base = std::size_t{l} * m.s.experts;
-            m.deferred_admit.record_layer_routes(
-                static_cast<std::int32_t>(l),
-                m.deferred_ids.value + std::size_t{l} * m.o.max_rows * m.K,
-                rec_rows, m.K, 0U, m.s.experts,
-                [&](std::uint32_t u) { return m.deferred_resident[res_base + u] != 0U; });
-        }
-        (void)m.deferred_admit.commit_accepted(m.c.value, rows);
-    }
     if (m.s.format != RoutedFormat::native_mxfp4) (void)weight::source_mtime_ns(*m.o.source);
     m.in_token = false;
 }

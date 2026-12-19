@@ -229,6 +229,13 @@ public:
         clear_rows();
     }
 
+    // Mark an externally-committed pass inactive without issuing a second commit.
+    void finish_pass() noexcept {
+        active_ = false;
+        rows_ = 0;
+        clear_rows();
+    }
+
     // Restore TierStream's open-time admission mode between tokens.
     template <class Context>
     void disable(Context* ctx) {

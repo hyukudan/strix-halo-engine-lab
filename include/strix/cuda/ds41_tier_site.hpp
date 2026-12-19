@@ -189,6 +189,10 @@ public:
 
     // Mapped census data, host access only between completed windows.
     [[nodiscard]] ::strix::spec::MarginalMissCutter::Shadow* marginal_shadow() noexcept;
+    // Between tokens: declare an upcoming speculative verification pass (spec_rows > 1)
+    // and commit only accepted rows after verification. Plain decode / prefill leave this at 0.
+    void set_spec_pass(std::uint32_t spec_rows);
+    void commit_spec_pass(std::uint32_t accepted_rows, const std::uint8_t* accepted_mask = nullptr);
     void begin_token(cudaStream_t stream);
     void poll_landings();
     void finish_segments(cudaStream_t stream);
