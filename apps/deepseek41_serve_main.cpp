@@ -5292,6 +5292,7 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
         // EP2 cohort: both ranks own every slot and make the same collective calls with the same histories, so an
         // explicit STRIX_DS41_DSPARK_SHORTLIST=1 may keep the shortlist domain on the split head (checked per draft).
         dopts.replicated_history = ep_dspark;
+        dopts.default_batch_one_pass = contexts >= 2U;
         const auto weights = cohort_dspark::load_weights(a.model, a.dspark, shared_embd != nullptr, !a.native_experts.empty());
         const auto free_before = fwd.device_memory().first;
         const auto owned = ep_dspark ? CohortDspark::Owned(a.slots, 1U, 0U) : CohortDspark::Owned(a.slots, draft_ranks, rank);

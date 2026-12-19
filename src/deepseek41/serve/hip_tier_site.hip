@@ -122,6 +122,7 @@ struct HipTierSite::State {
     ::strix::tier::DeferredAdmitTracker deferred_admit{::strix::tier::spec_deferred_admit_enabled()};
     unsigned* deferred_ids = nullptr;
     std::vector<std::uint8_t> deferred_resident;
+    unsigned pass_row_capacity = 0;
     unsigned pass_rows = 1;
     ts_dg_stats before{};
     unsigned long long passes = 0, launches = 0, cold = 0, probes = 0;
@@ -328,6 +329,7 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     // use multipart exports. Prefill holds use a separate resident API.
     const auto rows_per_part = std::min<unsigned>(row_capacity, TS_DG_MAX_IDS / top_k);
     if (!rows_per_part) throw std::invalid_argument("empty native batch");
+    s.pass_row_capacity = rows_per_part;
     s.ids_per_part = rows_per_part * top_k;
     s.local_count = slice.count;
     s.first_expert = slice.first;
@@ -435,7 +437,7 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
         limits.world = slice.world;
         limits.rank = slice.rank;
         if (slice.world == 2) limits.unit_bytes = ::ds41::strix_ep2::unit_bytes;
-        limits.skew_aware = slice.world == 1 && !ranked.empty();
+        limits.skew_aware = !ranked.empty();
         limits.weights.clear(); // hot is already apportioned, including fixed slots
         require_ts(::ds41::plan_strix(d, free, hot, b, o, &raw, rows_per_part, limits));
     }
@@ -483,7 +485,7 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
     // reader pool against that same aperture. Keep the original cap and
     // remove those slots from the end of the weighted resident prefix.
     // The single-rank recipe already reserves reset and reader buffers.
-    const bool decode_lru = slice.world == 1 && transient && totals.n_disk &&
+    const bool decode_lru = transient && totals.n_disk &&
                             ::strix::env_flag_default_off("STRIX_DS41_DECODE_LRU");
     if (totals.n_disk) {
         constexpr std::uint64_t stride = (3 * matrix + 4095) / 4096 * 4096;
@@ -598,7 +600,7 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
         require_hip(hipMalloc(&s.directory, layers * slice.count * sizeof(int)));
         if (slice.world == 2) require_hip(hipMalloc(&s.local_ids, TS_DG_MAX_IDS * sizeof(unsigned)));
         if (s.deferred_admit.enabled())
-            require_hip(hipHostMalloc(&s.deferred_ids, std::size_t{layers} * 8U * top_k * sizeof(unsigned)));
+            require_hip(hipHostMalloc(&s.deferred_ids, std::size_t{layers} * s.pass_row_capacity * top_k * sizeof(unsigned)));
     }
     s.hits.fill(1.0);
     s.sha = sha;
@@ -1078,7 +1080,7 @@ spec::ExpertWindow HipTierSite::price() const {
 }
 std::unique_lock<std::mutex> HipTierSite::prepare_pass(unsigned rows) {
     auto& s = *state_;
-    if (!s.mailbox || rows > 8 || rows * top_k > s.ids_per_part) return {};
+    if (!s.mailbox || !rows || rows > s.pass_row_capacity || rows * top_k > s.ids_per_part) return {};
     std::unique_lock lock(s.boundary);
     if (s.held != layers || s.staged != layers || s.prompt_pending != layers || s.loading.valid()) return {};
     for (unsigned l = 0; l < layers; ++l) s.release_warm(l);
@@ -1159,8 +1161,8 @@ void HipTierSite::export_routes(unsigned layer, const ds41::BuildRoutesView& rou
                               s.local_ids, s.directory, s.mailbox, false, stream);
     const auto* ids = s.local_ids ? s.local_ids : routes.ids;
     if (s.deferred_ids) {
-        const unsigned copy_n = std::min(n, 8U * top_k);
-        require_hip(hipMemcpyAsync(s.deferred_ids + std::size_t{layer} * 8U * top_k, ids,
+        const unsigned copy_n = std::min(n, s.pass_row_capacity * top_k);
+        require_hip(hipMemcpyAsync(s.deferred_ids + std::size_t{layer} * s.pass_row_capacity * top_k, routes.ids,
                                    copy_n * sizeof(unsigned), hipMemcpyDeviceToHost,
                                    static_cast<hipStream_t>(stream)));
     }
@@ -1190,8 +1192,8 @@ void HipTierSite::retire_pass(unsigned rows, bool graphed) {
             const std::size_t res_base = std::size_t{l} * s.local_count;
             s.deferred_admit.record_layer_routes(
                 static_cast<std::int32_t>(l),
-                s.deferred_ids + std::size_t{l} * 8U * top_k,
-                rows, top_k, 0U, s.local_count,
+                s.deferred_ids + std::size_t{l} * s.pass_row_capacity * top_k,
+                rows, top_k, s.first_expert, s.local_count,
                 [&](std::uint32_t u) { return s.deferred_resident[res_base + u] != 0U; });
         }
     }
@@ -1232,8 +1234,16 @@ void HipTierSite::retire_pass(unsigned rows, bool graphed) {
 
 bool HipTierSite::commit_deferred_admit(unsigned accepted_rows) {
     auto& s = *state_;
+    if (!s.deferred_admit.enabled()) return false;
     std::lock_guard lock(s.boundary);
     return s.deferred_admit.commit_accepted(s.ctx.get(), accepted_rows);
+}
+
+bool HipTierSite::commit_deferred_admit_mask(std::uint64_t accepted_mask) {
+    auto& s = *state_;
+    if (!s.deferred_admit.enabled()) return false;
+    std::lock_guard lock(s.boundary);
+    return s.deferred_admit.commit_accepted_mask(s.ctx.get(), accepted_mask);
 }
 
 void HipTierSite::discard_deferred_admit() {

@@ -67,8 +67,10 @@ struct Config {
     [[nodiscard]] bool operator==(const Config&) const = default;
 };
 
-[[nodiscard]] inline Config parse_config(const char* one_pass, const char* lanes, const char* wide) {
+[[nodiscard]] inline Config parse_config(const char* one_pass, const char* lanes, const char* wide,
+                                       bool default_one_pass = false) {
     Config c;
+    c.one_pass = default_one_pass;
     const auto text = [](const char* v) { return v != nullptr && *v != '\0'; };
     if (text(one_pass)) {
         const std::string v = one_pass;
