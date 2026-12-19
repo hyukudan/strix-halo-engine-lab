@@ -158,3 +158,12 @@ int main(int argc, char** argv) {
     GPU(cudaFreeHost(host));
 #endif
 }
+
+// Defined after main() so older TierStream headers without ts_dg_set_matrix_spans
+// keep the `requires` branch false (and ts_dg_matrix_span incomplete), while newer
+// headers resolve the standalone link cleanly without linking tierstream.lib.
+extern "C" ss_status ts_dg_set_matrix_spans(ss_ctx*, const ts_dg_matrix_span*, unsigned,
+                                            const ts_dg_matrix_span*, unsigned,
+                                            ts_dg_matrix_callback, void*) {
+    return SS_E_UNSUPPORTED;
+}
