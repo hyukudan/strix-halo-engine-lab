@@ -1326,11 +1326,14 @@ public:
             }
         }
         if (peer_ && device_target_) {
-            unsigned want = ((!draft.empty() && !plan_.nvfp4) ? 1U : 0U) | (int8_wire_ ? 2U : 0U), peer_want = 0;
+            unsigned want = (!draft.empty() && !plan_.nvfp4) ? 1U : 0U, peer_want = 0;
+#if defined(__HIPCC__)
+            if (int8_wire_) want |= 2U;
+#endif
             peer_->exchange(std::as_bytes(std::span(&want,1)),std::as_writable_bytes(std::span(&peer_want,1)));
             sharded_draft_ = (want & 1U) && (peer_want & 1U);
-            int8_wire_ = (want & 2U) && (peer_want & 2U);
 #if defined(__HIPCC__)
+            int8_wire_ = (want & 2U) && (peer_want & 2U);
             ar_chunks_ = static_cast<unsigned>(envcfg::number<int>("STRIX_TP2_AR_CHUNKS", int8_wire_ ? 3 : 4, 1, 5));
 #endif
         }
