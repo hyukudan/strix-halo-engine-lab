@@ -38,7 +38,7 @@ struct RoutedWindowBatch {
 
 [[nodiscard]] constexpr bool routed_window_single_read_supported(std::uint32_t rows, bool float_down,
     bool wmma) noexcept {
-    return float_down && !wmma && (rows == 16U || rows == 32U);
+    return float_down && !wmma && (rows == 8U || rows == 16U || rows == 32U);
 }
 
 // A single-read batch of one assignment (an expert routed by one row of the round) needs no staged copy: every

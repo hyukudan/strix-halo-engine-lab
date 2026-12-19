@@ -2227,6 +2227,7 @@ void enqueue_window(const Request& request,std::span<const Bindings> rows,const 
                 else split_width.template operator()<4U>();
             }
         }
+        else if(!a8 && half_chunk)project.template operator()<false,false,5U>();
         else if(!a8)project.template operator()<false,false,full_chunk>();
         else if(!q5k && half_chunk)project.template operator()<false,true,5U>();
         else if(!q5k)project.template operator()<false,true,full_chunk>();
