@@ -1,6 +1,7 @@
 #include "strix/spec/verify/block_proposer.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/spec/mtp/resident_causal.hpp"
+#include "strix/spec/verify/chained_verify.hpp"
 #include "strix/spec/mtp/selector_exchange.hpp"
 #include "strix/spec/mtp/mtp_draft_projections.hpp"
 #include "strix/hip_check.hpp"
@@ -1710,7 +1711,9 @@ void HipMtpRuntime::settle_deferred() {
 }
 std::array<std::uint64_t,3> HipMtpRuntime::deferred_completion_counts() const noexcept {return impl_->owner->deferred_counts();}
 void HipMtpRuntime::set_reconciliation_rows(std::span<const HipMtpReplayRow> rows,const HipMtpTargetHiddenTicket& final_target) {
-    auto& p=*impl_;require(p.checkpoint.live() && !p.active && rows.size()<=p.owner->budget().maximum_candidate_depth+1U,
+    auto& p=*impl_;
+    const auto max_reconcile=std::max<std::size_t>(p.owner->budget().maximum_candidate_depth+1U,spec::kSpecMaxVerifyRows);
+    require(p.checkpoint.live() && !p.active && rows.size()<=max_reconcile,
         "MTP reconciliation requires its bounded completed proposal");p.validate_ticket(final_target);
     require(final_target.same_producer(*p.checkpoint.anchor) &&
         final_target.source_position()+1U==final_target.committed_session().next_position &&
@@ -1733,9 +1736,10 @@ void HipMtpRuntime::reconcile_after_target(const QualifiedMtpDraftPlan& plan,con
     validate_mtp_draft_proposal_phase(binding,proposal,target,DraftProposalStatePhase::reconciliation_required);
     validate_mtp_draft_runtime_binding(p.owner->manifest(),p.owner->runtime_binding(),binding);
     validate_mtp_draft_state_memory_binding(plan_mtp_draft_state_memory(plan.base.proposal_identity,plan.base.state),state);
+    const auto max_reconcile=std::max<std::size_t>(p.owner->budget().maximum_candidate_depth+1U,spec::kSpecMaxVerifyRows);
     require(p.checkpoint.live() && !p.active && p.checkpoint.final_target && same_session(target,p.checkpoint.final_target->committed_session()) &&
         state.device_base==p.owner->state_memory().device_base && state.allocation_generation==p.owner->state_memory().allocation_generation &&
-        emitted.size()<=p.owner->budget().maximum_candidate_depth+1U,"MTP reconciliation requires actual committed target rows and owner state");
+        emitted.size()<=max_reconcile,"MTP reconciliation requires actual committed target rows and owner state");
     // Output tokens do not attest draft-cache correctness; real committed
     // tickets and complete teacher-pair coverage above are the authority.
     host_phase_mark("9a reconcile validation");

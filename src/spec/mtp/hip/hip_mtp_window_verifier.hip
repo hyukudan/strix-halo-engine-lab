@@ -1,4 +1,5 @@
 #include "strix/spec/device_accept.hpp"
+#include "strix/spec/verify/chained_verify.hpp"
 #include "strix/serve/slot_windows.hpp"
 #include "../../../device/hip_cost_identity.hpp"
 #include "strix/env_flags.hpp"
@@ -162,6 +163,7 @@ struct HipMtpWindowVerifier::Impl {
     // their own learned acceptance: used to size the next window, never fed to the draft calibration.
     std::size_t external_first=SIZE_MAX;
     std::vector<double> external;
+    bool external_block_pass=false;
     bool timing_independent=false;
     bool block_bound=false;
     HipMtpWindowVerificationPolicy::WindowAgreement agree_window;
@@ -259,7 +261,7 @@ struct HipMtpWindowVerifier::Impl {
             std::vector<TokenDecision> decisions;
             if(device_token_sampling_enabled(sampler->policy())) {
                 // Every row on the device at once; the stopping rule of TokenSampler::decide_rows on the results.
-                if(!device_sampler) device_sampler=std::make_unique<HipTokenSamplerDevice>(static_cast<std::uint32_t>(vocabulary),8U);
+                if(!device_sampler) device_sampler=std::make_unique<HipTokenSamplerDevice>(static_cast<std::uint32_t>(vocabulary),spec::sampled_window_max_rows);
                 std::vector<DeviceSampleRow> device_rows(n);
                 for(std::uint32_t r=0;r<n;++r) device_rows[r]={logits[r],first+r,r<drafts.size()?&drafts[r]:nullptr};
                 std::vector<TokenDecision> all;
@@ -760,6 +762,9 @@ std::uint32_t HipMtpWindowVerifier::max_admitted_rows() const noexcept {
     for(auto o=impl_->owners.rbegin();o!=impl_->owners.rend();++o)
         if(impl_->width_admitted(o->rows)) return o->rows;
     return 1U;
+}
+bool HipMtpWindowVerifier::supports_chained_verify() const noexcept {
+    return impl_->prefix && !impl_->window->requires_window_verification();
 }
 std::string_view HipMtpWindowVerifier::verify_width_identity(std::uint32_t rows) const noexcept {
     return impl_->width_identity(rows);
@@ -1305,10 +1310,9 @@ std::uint64_t HipMtpWindowVerifier::retained_payload_bytes() const noexcept {ret
 void HipMtpWindowVerifier::set_external_rows(std::size_t first,std::span<const double> acceptance,bool block_pass) {
     auto& i=*impl_;
     require(!i.busy && i.minp,"MTP window verifier external rows are set between prefix cycles");
-    if (i.survival) {
-        i.external_first=first;
-        i.external.assign(acceptance.begin(),acceptance.end());
-    }
+    i.external_first=first;
+    i.external.assign(acceptance.begin(),acceptance.end());
+    i.external_block_pass=block_pass;
     i.minp->set_external_rows(first,acceptance,block_pass);
     if(i.depth)i.depth->set_external_rows(first,acceptance);
 }
@@ -1316,6 +1320,7 @@ void HipMtpWindowVerifier::clear_external_rows() noexcept {
     auto& i=*impl_;
     i.external_first=SIZE_MAX;
     i.external.clear();
+    i.external_block_pass=false;
     if(i.minp)i.minp->clear_external_rows();
     if(i.depth)i.depth->clear_external_rows();
 }
@@ -1426,8 +1431,73 @@ HipMtpVerifiedTargetRows HipMtpWindowVerifier::verify(SerialSessionContext& sess
     for(auto token:candidates)require(token<vocabulary,"MTP target candidate outside vocabulary");
     for(auto token:eos)require(token<vocabulary,"MTP target EOS outside vocabulary");
     auto is_eos=[&](std::uint32_t token){return std::find(eos.begin(),eos.end(),token)!=eos.end();};
-    require(candidates.size()<i.window->logical_rows(),"MTP verifier admits only one closed window per cycle");
+    const bool chained_candidate = candidates.size() >= i.window->logical_rows();
+    require(!chained_candidate || (supports_chained_verify() && !resident && !diagnostic && !transaction &&
+        candidates.size() <= spec::kSpecMaxDrafts),
+        "MTP verifier admits only one closed window per cycle");
     auto pending=initial.predicted_token();
+    if(chained_candidate) {
+        HipMtpVerifiedTargetRows empty;
+        if(is_eos(pending)) return empty;
+        const auto capacity=std::min(i.resources.session_state_layout->context_tokens,i.target->model().effective_max_positions());
+        require(session.next_position<capacity,"MTP verifier target context is full");
+        const auto saved_ext_first=i.external_first;
+        const auto saved_ext=i.external;
+        const bool saved_ext_pass=i.external_block_pass;
+        const std::size_t first_limit=static_cast<std::size_t>(i.window->logical_rows()-1U);
+        const auto first_cands=candidates.first(first_limit);
+        const auto first_probs=probabilities.size()==candidates.size()?probabilities.first(first_limit):std::span<const float>{};
+        const auto first_drafts=drafts.empty()?std::span<const TokenDraft>{}:drafts.first(first_limit);
+        const auto first_rups=runner_ups.size()==candidates.size()?runner_ups.first(first_limit):std::span<const float>{};
+        if(saved_ext_first<first_limit && !saved_ext.empty()) {
+            const auto take=std::min(saved_ext.size(),first_limit-saved_ext_first);
+            set_external_rows(saved_ext_first,std::span<const double>(saved_ext).first(take),saved_ext_pass);
+        } else {
+            clear_external_rows();
+        }
+        auto out=verify(session,dispatcher,initial,first_cands,budget,eos,first_probs,first_drafts,first_rups,nullptr,nullptr);
+        if(out.emitted_tokens.empty() || out.accepted_candidates!=first_limit ||
+           out.emitted_tokens.size()>=budget || is_eos(out.emitted_tokens.back()) ||
+           session.next_position>=capacity)
+            return out;
+        // Window 1's bonus token evaluates candidates[first_limit].
+        ++out.verified_candidates;
+        if(out.emitted_tokens.back()!=candidates[first_limit]) return out;
+        ++out.accepted_candidates;
+        std::exchange(out.device_seed,{}).collect_feedback();
+        const std::size_t next_off=first_limit+1U;
+        const auto tail_cands=candidates.subspan(next_off);
+        const auto tail_probs=probabilities.size()==candidates.size()?probabilities.subspan(next_off):std::span<const float>{};
+        const auto tail_drafts=drafts.empty()?std::span<const TokenDraft>{}:drafts.subspan(next_off);
+        const auto tail_rups=runner_ups.size()==candidates.size()?runner_ups.subspan(next_off):std::span<const float>{};
+        const auto tail_budget=budget-static_cast<std::uint32_t>(out.emitted_tokens.size());
+        if(saved_ext_first!=SIZE_MAX && !saved_ext.empty()) {
+            if(saved_ext_first<=next_off) {
+                const auto skip=next_off-saved_ext_first;
+                if(skip<saved_ext.size())
+                    set_external_rows(0U,std::span<const double>(saved_ext).subspan(skip),saved_ext_pass);
+            } else {
+                set_external_rows(saved_ext_first-next_off,saved_ext,saved_ext_pass);
+            }
+        }
+        auto tail=verify(session,dispatcher,out.committed_rows.back(),tail_cands,tail_budget,eos,
+            tail_probs,tail_drafts,tail_rups,nullptr,nullptr);
+        out.committed_rows.reserve(out.committed_rows.size()+tail.committed_rows.size());
+        for(auto& ticket:tail.committed_rows) out.committed_rows.push_back(std::move(ticket));
+        out.emitted_tokens.insert(out.emitted_tokens.end(),tail.emitted_tokens.begin(),tail.emitted_tokens.end());
+        out.accepted_candidates+=tail.accepted_candidates;
+        out.verified_candidates+=tail.verified_candidates;
+        out.target_forwards+=tail.target_forwards;
+        out.r2_dispatches+=tail.r2_dispatches;
+        out.projection_launches_saved+=tail.projection_launches_saved;
+        out.physical_rows+=tail.physical_rows;
+        out.chosen_rows+=tail.chosen_rows;
+        out.accepted_window=out.accepted_window && tail.accepted_window;
+        out.restored_checkpoint=out.restored_checkpoint || tail.restored_checkpoint;
+        out.device_seed=std::move(tail.device_seed);
+        out.target_completion=std::move(tail.target_completion);
+        return out;
+    }
     HipMtpVerifiedTargetRows out;out.committed_rows.reserve(candidates.size()+1);out.emitted_tokens.reserve(candidates.size()+1);
     if(is_eos(pending))return out;
     const auto capacity=std::min(i.resources.session_state_layout->context_tokens,i.target->model().effective_max_positions());
@@ -1548,7 +1618,7 @@ HipMtpVerifiedTargetRows HipMtpWindowVerifier::verify(SerialSessionContext& sess
                 ? i.arm_device_accept(*owner,*capture,previous.next_position,pending,candidates,active,budget,eos,resident) : Impl::DeviceAccept{};
             host_phase_mark("4 verify prologue");
             ++out.target_forwards;
-            std::array<std::uint32_t,8> completed_inputs{};
+            std::array<std::uint32_t,spec::kSpecMaxVerifyRows> completed_inputs{};
             auto native=[&] {
                 if(resident) return owner->window->execute_mtp_resident(session,pending,*resident,capture);
                 std::vector<std::uint32_t> inputs;inputs.reserve(rows);inputs.push_back(pending);

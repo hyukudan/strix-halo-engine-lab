@@ -117,6 +117,7 @@ public:
     [[nodiscard]] std::vector<HipMtpWindowOwnerStats> owner_stats() const;
     [[nodiscard]] std::uint32_t logical_rows() const noexcept;
     [[nodiscard]] std::uint32_t max_admitted_rows() const noexcept;
+    [[nodiscard]] bool supports_chained_verify() const noexcept;
     [[nodiscard]] std::string_view verify_width_identity(std::uint32_t rows) const noexcept;
     [[nodiscard]] bool failed() const noexcept;
     [[nodiscard]] std::uint64_t retained_payload_bytes() const noexcept;
