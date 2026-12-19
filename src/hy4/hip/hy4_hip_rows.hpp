@@ -18,6 +18,9 @@
 #include "strix/spec/selector/arm_selector.hpp"
 #include "strix/spec/selector/chain_arm.hpp"
 #include "strix/spec/block_parallel.hpp"
+#include "strix/spec/cost/miss_budget_controller.hpp"
+#include "strix/spec/lookup/suffix_tail.hpp"
+#include "strix/spec/verify/chained_verify.hpp"
 #include "strix/spec/verify/greedy_continuation.hpp"
 #include "strix/spec/mtp/mtp_chain.hpp"
 #include "strix/spec/verify/pair_round.hpp"
@@ -71,6 +74,68 @@ inline constexpr std::array<double, 7> kDflySurvival{0.80, 0.80, 0.80, 0.80, 0.8
 inline bool expert_union_enabled() {
     return strix::envcfg::flag("STRIX_HY4_ROWS_EXPERT_UNION", true);
 }
+
+// WP-5 suffix-tail extension (default off, opt-in via STRIX_SPEC_SUFFIX_TAIL=1).
+inline bool suffix_tail_enabled() noexcept {
+    return strix::envcfg::flag("STRIX_SPEC_SUFFIX_TAIL", false);
+}
+
+// Miss-budget width gating hook (default off, opt-in via STRIX_SPEC_MISS_BUDGET=1).
+inline bool miss_budget_enabled() noexcept {
+    return strix::envcfg::flag("STRIX_SPEC_MISS_BUDGET", false);
+}
+
+// Default-safe WP-5 suffix-tail adapter for Hy4 draft chains.
+// Returns 0 when the chain is empty, on non-matching text, or when
+// `max_total_rows` leaves no room beyond the anchor + existing chain.
+[[nodiscard]] inline unsigned extend_hy4_suffix_tail(
+    const spec::DualSam& sam, std::vector<std::uint32_t>& chain, unsigned max_total_rows,
+    std::span<const double> verify_ms = {}, double survival = 1.0, double expected = 1.0, double prior = 1.0,
+    unsigned min_match = 4U, unsigned wide_match = 8U, unsigned max_tail = spec::kSamMaxDraft) {
+    const unsigned cap = std::min(max_total_rows, spec::kSpecMaxVerifyRows);
+    if (chain.empty() || cap <= chain.size() + 1U || max_tail == 0U) return 0U;
+    std::vector<double> costs;
+    std::span<const double> cost_span;
+    if (verify_ms.size() >= cap) {
+        costs.resize(std::size_t{cap} + 1U, 0.0);
+        for (unsigned r = 1U; r <= cap; ++r) costs[r] = verify_ms[r - 1U];
+        cost_span = costs;
+    } else {
+        costs.resize(std::size_t{cap} + 1U, 0.0);
+        const double denom = static_cast<double>(std::max(1U, cap - 1U));
+        for (std::size_t r = 1U; r < costs.size(); ++r)
+            costs[r] = 1.0 + static_cast<double>(r - 1U) / denom;
+        cost_span = costs;
+    }
+    spec::SuffixTailPolicy policy{cost_span};
+    policy.survival = survival;
+    policy.expected = expected;
+    policy.prior = prior;
+    policy.max_total_rows = cap;
+    policy.min_match = min_match;
+    policy.wide_match = wide_match;
+    policy.max_tail = max_tail;
+    return spec::append_suffix_tail(sam, chain, policy);
+}
+
+// Default-safe wrapper around spec::MissBudgetController for Hy4's draft/verify path.
+// When disabled, limit() returns `room` untouched and observe() is a no-op.
+class Hy4MissBudgetHook {
+public:
+    explicit Hy4MissBudgetHook(bool enabled = false) noexcept : enabled_(enabled) {}
+    [[nodiscard]] bool enabled() const noexcept { return enabled_; }
+    [[nodiscard]] unsigned limit(unsigned room) const noexcept {
+        return enabled_ ? controller_.limit(room) : room;
+    }
+    void observe(spec::MissSample sample, unsigned rows, unsigned accepted, double plain_ms) noexcept {
+        if (!enabled_) return;
+        controller_.observe(sample, rows, accepted, plain_ms);
+    }
+
+private:
+    bool enabled_ = false;
+    spec::MissBudgetController controller_{};
+};
 
 // The decode step's device position words of a row at position p: {position, rope slot of its group, closing group, 0}.
 [[nodiscard]] constexpr std::array<std::uint32_t, 4> position_words(std::uint32_t p, std::uint32_t ratio) {
@@ -606,6 +671,10 @@ struct SpecOptions {
     // tensor-parallel pair: the next-token block runs on both ranks with their shares (Forward::set_nextn_tp; rank 1 replays
     // the draft rounds on its own chain); false = the one-node block on rank 0 while rank 1 waits. Both ranks must agree.
     bool draft_tp = true;
+    // WP-5 suffix-tail extension (STRIX_SPEC_SUFFIX_TAIL=1, default off) and
+    // miss-budget width gating (STRIX_SPEC_MISS_BUDGET=1, default off).
+    bool suffix_tail = suffix_tail_enabled();
+    bool miss_budget = miss_budget_enabled();
 };
 // Exact prompt rows are a Hy4 adapter over the same target used by both launchers.
 template <class Fwd>
