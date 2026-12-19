@@ -1,5 +1,6 @@
 #include <fstream>
 #include "strix/spec/lookup/suffix_tail.hpp"
+#include "strix/spec/verify/chained_verify.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/spec/selector/arm_selector.hpp"
 #include "strix/spec/mtp/resident_causal.hpp"
@@ -611,7 +612,10 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
                     for(std::size_t r=0;r<n;++r)
                         i.lookup_drafts.push_back(i.mtp->block_draft(i.ds.position+1U+r,b.tokens[r],b.q[r]));
                 }
-                i.extend_block(depth,static_cast<bool>(sampler));
+                const auto suffix_limit=(i.window && i.window->supports_chained_verify())
+                    ? spec::compute_suffix_tail_draft_limit(depth,spec::spec_suffix_max_rows(),budget,remaining)
+                    : depth;
+                i.extend_block(suffix_limit,static_cast<bool>(sampler));
                 // Block and suffix proposals bypass TokenSampler::draft().
                 if(sampler) for(std::size_t r=0;r<i.lookup_drafts.size();++r) sampler->count_draft();
                 i.ds.block_first=i.ds.history_first=i.ds.copy_first=true;

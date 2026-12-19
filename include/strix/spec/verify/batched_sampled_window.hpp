@@ -6,7 +6,7 @@
 
 namespace strix::spec {
 
-inline constexpr std::uint32_t sampled_window_max_rows = 8U;
+inline constexpr std::uint32_t sampled_window_max_rows = 16U;
 inline constexpr std::uint32_t sampled_window_max_stops = 32U;
 inline constexpr std::uint32_t sampled_window_batch_max_rows = 512U;
 
