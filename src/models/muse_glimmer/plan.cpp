@@ -2,6 +2,7 @@
 #include "strix/serve/json.hpp"
 #include "attn_core/causal_gqa_reference.hpp"
 #include "attn_core/rotary_reference.hpp"
+#include <algorithm>
 #include <fstream>
 #include <stdexcept>
 
@@ -124,7 +125,22 @@ Plan inspect(const Path& directory) {
 }
 
 spec::dflash::Config assistant(const Path& directory, bool nvfp4) {
-    auto c = spec::dflash::Config::from_json_text(read(directory / "config.json"));
+    const auto text = read(directory / "config.json");
+    auto c = spec::dflash::Config::from_json_text(text);
+    // The assistant shares the embedding and head matrices. Its selector
+    // consumes unscaled projections, independent of the target logit cap.
+    const auto root = serve::parse_json(text);
+    const auto& draft = field(root, "dflash_config");
+    for (const auto* config : {&root, &draft}) {
+        for (auto key : {"input_embedding_scale", "output_multiplier"})
+            if (const auto* x = config->find(key); x && !x->is_null()) check(x->as_double() == 1, key);
+        if (const auto* cap = config->find("final_logit_softcapping"); cap && !cap->is_null())
+            check(cap->as_double() == 0, "draft logit cap");
+    }
+    const auto& layers = field(root, "layer_types").as_array();
+    check(layers.size() == c.layers && std::ranges::all_of(layers, [](const auto& layer) {
+        return layer.as_string() == "sliding_attention";
+    }), "draft attention layers");
     check(c.hidden == 6656 && c.layers == 5 && c.intermediate == 19968 && c.heads == 32 &&
           c.kv_heads == 8 && c.head_dim == 128 && c.vocab == 202048 && c.window == 2048 &&
           !c.causal_block && c.block == 16 && c.mask_token == 201818 && c.conv_taps == 2 &&
