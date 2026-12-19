@@ -170,9 +170,18 @@ private:
   std::uint64_t scope_;
 };
 
+class PageLockedHostPool;
+
 // No slab is allocated from a legacy unlimited sentinel. Host payload extents
 // are adopted on demand, with physical credits held through the common ledger.
 std::shared_ptr<PrefixStateCache> make_cache_owner(std::uint64_t budget);
+
+// Opt-in page-locked host allocator for parked session / prefix state buffers.
+// Falls back gracefully to ordinary pageable memory when `pool` is null,
+// disabled, at its lock byte cap, or refused by the OS (strictly lossless).
+PrefixCacheAllocator make_page_locked_allocator(std::shared_ptr<PageLockedHostPool> pool);
+std::shared_ptr<PrefixStateCache> make_cache_owner(std::uint64_t budget,
+    std::shared_ptr<PageLockedHostPool> pin_pool);
 
 // Named, opaque, immutable checkpoints. Physical codecs, paired
 // agreement and durable manifests stay with the family. This owner supplies

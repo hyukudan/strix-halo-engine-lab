@@ -1,4 +1,5 @@
 #include "strix/session/prefix_cache.hpp"
+#include "strix/session/page_locked_host_pool.hpp"
 #include "strix/model_content_hash.hpp"
 #include <array>
 #include <cstring>
@@ -246,9 +247,45 @@ void policies_and_failure() {
     check(legacy->counters().immutable_bytes==64 && legacy->counters().encoded_host_bytes==3, "legacy mode keeps typed and encoded accounting");
     auto unlimited=ss::make_cache_owner(UINT64_MAX); check(unlimited->counters().service_bytes==0, "legacy sentinel allocates no slab");
 }
+void page_locked_parked_session() {
+    const std::uint64_t page = ss::PageLockedHostPool::os_page_size();
+    auto pin_pool = std::make_shared<ss::PageLockedHostPool>(ss::PageLockedHostPool::Config{true, page});
+    auto core = ss::make_cache_owner(4U * page, pin_pool);
+
+    auto make_envelope = [&](std::uint8_t fill) {
+        auto env = core->allocate(page);
+        std::memset(env.data.get(), fill, static_cast<std::size_t>(env.bytes));
+        return env;
+    };
+    const auto memlock_limit = ss::PageLockedHostPool::os_memlock_limit_bytes();
+    const bool expect_real_lock = !memlock_limit || *memlock_limit >= page;
+
+    check(core->park_session("conv_a", make_envelope(0xA5), 4), "park first session");
+    if (expect_real_lock) {
+        check(pin_pool->stats().locked_bytes == page && pin_pool->stats().fallback_bytes == 0U,
+              "first parked session holds page-locked buffer");
+    }
+    // Second parked session exceeds the 1-page pin cap and falls back cleanly to pageable memory.
+    check(core->park_session("conv_b", make_envelope(0x3C), 4), "park second session with pageable fallback");
+    check(pin_pool->stats().locked_bytes <= page && pin_pool->stats().fallback_bytes >= page,
+          "second parked session respects pin budget cap");
+
+    auto resumed_a = core->resume_session("conv_a");
+    auto resumed_b = core->resume_session("conv_b");
+    check(resumed_a.bytes == page && resumed_b.bytes == page, "resumed session lengths match");
+    for (std::size_t i = 0; i < page; ++i) {
+        check(resumed_a.span()[i] == std::byte{0xA5}, "resumed page-locked session bytes intact");
+        check(resumed_b.span()[i] == std::byte{0x3C}, "resumed fallback session bytes intact");
+    }
+    resumed_a = {};
+    resumed_b = {};
+    check(core->delete_session("conv_a") && core->delete_session("conv_b"), "delete parked sessions");
+    check(pin_pool->stats().locked_bytes == 0U && pin_pool->stats().fallback_bytes == 0U,
+          "deleting parked sessions releases all page locks and fallback bytes");
+}
 }
 int main() try {
-    mixed_pressure(); attached_pool_commitment(); mixed_completed_turns(); named_churn(); legacy_oversize_leases(); capture_aliases(); oversize_overflow(); policies_and_failure();
+    mixed_pressure(); attached_pool_commitment(); mixed_completed_turns(); named_churn(); legacy_oversize_leases(); capture_aliases(); oversize_overflow(); policies_and_failure(); page_locked_parked_session();
     std::cout<<"PASS shared retention ownership, pressure, leases and failures\n";
     return 0;
 } catch(const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; }

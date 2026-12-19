@@ -1,4 +1,5 @@
 #include "strix/session/prefix_cache.hpp"
+#include "strix/session/page_locked_host_pool.hpp"
 #include "strix/model_content_hash.hpp"
 #include "../core/byte_budget.hpp"
 
@@ -81,15 +82,33 @@ bool PrefixCache::turns_enabled() const noexcept {
       policy_.max_bytes && policy_.max_bytes != UINT64_MAX && policy_.eviction == EvictionPolicy::lru;
 }
 
+PrefixCacheAllocator make_page_locked_allocator(std::shared_ptr<PageLockedHostPool> pool) {
+  return [pool = std::move(pool)](std::uint64_t n) -> PrefixCacheBuffer {
+    if (n > SIZE_MAX) throw PrefixCacheAllocationFailure();
+    if (!pool || n == 0U) {
+      return PrefixCacheBuffer{
+          std::shared_ptr<std::byte>(new std::byte[static_cast<std::size_t>(n ? n : 1)],
+              std::default_delete<std::byte[]>()),
+          n};
+    }
+    try {
+      auto buf = pool->allocate(n);
+      if (!buf.data || buf.bytes < n) throw PrefixCacheAllocationFailure();
+      return PrefixCacheBuffer{std::move(buf.data), buf.bytes};
+    } catch (const std::bad_alloc&) {
+      throw PrefixCacheAllocationFailure();
+    }
+  };
+}
 std::shared_ptr<PrefixStateCache> make_cache_owner(std::uint64_t budget) {
+  return make_cache_owner(budget, nullptr);
+}
+std::shared_ptr<PrefixStateCache> make_cache_owner(std::uint64_t budget,
+    std::shared_ptr<PageLockedHostPool> pin_pool) {
   PrefixStateCachePolicy p;
   p.host_byte_budget = std::max<std::uint64_t>(1, budget);
   p.retention = PrefixCacheRetention::lru;
-  return std::make_shared<PrefixStateCache>(p, [](std::uint64_t n) {
-    if (n > SIZE_MAX) throw PrefixCacheAllocationFailure();
-    return PrefixCacheBuffer{std::shared_ptr<std::byte>(new std::byte[static_cast<std::size_t>(n ? n : 1)],
-        std::default_delete<std::byte[]>()), n};
-  });
+  return std::make_shared<PrefixStateCache>(p, make_page_locked_allocator(std::move(pin_pool)));
 }
 PrefixCache::PrefixCache(Policy policy, std::shared_ptr<PrefixStateCache> owner)
     : policy_(policy), owner_(owner ? std::move(owner) : make_cache_owner(policy.max_bytes)), scope_(owner_->new_scope()) {}
