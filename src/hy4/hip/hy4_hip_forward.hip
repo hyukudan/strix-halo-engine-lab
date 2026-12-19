@@ -3492,11 +3492,11 @@ struct Forward::Impl {
         if (p0 > p1 || p1 > context) throw std::invalid_argument("hy4 hip forward: cache rows beyond the context");
         const auto lc = layer_caches(c, l, context, rows::cache_rows(rmax, vr.max));
         std::array<RowPiece, 3> pieces{};
-        pieces[0] = {latent[l], lc.latent, p0, p1};
+        pieces[0] = {latent[l], latent_rows[l], p0, p1};
         if (c.indexed[l] != 0U) {
             if (p0 % c.index_ratio != 0U || p1 % c.index_ratio != 0U)
                 throw std::invalid_argument("hy4 hip forward: cache rows of an indexed layer start and end on a group");
-            pieces[1] = {tkeys[l], lc.token_keys, p0, p1};
+            pieces[1] = {tkeys[l], tk_rows[l], p0, p1};
             pieces[2] = {gkeys[l], lc.group_keys, p0 / c.index_ratio, p1 / c.index_ratio};
         }
         return pieces;
@@ -3544,10 +3544,11 @@ struct Forward::Impl {
         if (positions > context) throw std::invalid_argument("hy4 hip forward: cache positions beyond the context");
         const auto lc = layer_caches(c, l, context, rows::cache_rows(rmax, vr.max));
         const auto rows_of = [positions](std::uint64_t n) { return static_cast<std::size_t>(std::min<std::uint64_t>(positions, n)); };
+        const std::uint64_t lat_cap = latent_rows[l].ring == 0U ? std::uint64_t{context} : std::uint64_t{latent_rows[l].ring};
         std::array<CachePiece, 3> pieces{};
-        pieces[0] = {latent[l], rows_of(lc.latent_rows) * lc.latent.width};
+        pieces[0] = {latent[l], rows_of(lat_cap) * latent_rows[l].width};
         if (c.indexed[l] != 0U) {
-            pieces[1] = {tkeys[l], rows_of(lc.token_rows) * lc.token_keys.width};
+            pieces[1] = {tkeys[l], rows_of(tk_rows[l].ring) * tk_rows[l].width};
             const std::uint64_t groups = (std::uint64_t{positions} + (sealed ? 0U : c.index_ratio - 1U)) / c.index_ratio;
             pieces[2] = {gkeys[l], static_cast<std::size_t>(std::min<std::uint64_t>(groups, lc.group_rows)) * lc.group_keys.width};
         }

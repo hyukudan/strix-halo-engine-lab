@@ -532,6 +532,7 @@ int run_pair_stages(strix::hy4::hipbind::ForwardOptions o, const std::vector<std
             w.ms = 0;
         }
         barrier();  // before the pipes: their progress threads read the same transport
+        const bool delivery_verified = strix::pair::agreed_delivery_verified(*t);  // negotiate raw before LinkMux starts its reader
         strix::pair::LinkMux mux([t](std::span<const std::byte> d) { t->send(d); }, [t](std::span<std::byte> d) { t->receive(d); },
                                  [t](const std::string& why) { t->abort(why); }, 2U, std::size_t{16} << 20U);
         const auto channel = [&mux](std::uint32_t ch) {
@@ -542,7 +543,7 @@ int run_pair_stages(strix::hy4::hipbind::ForwardOptions o, const std::vector<std
         strix::pair::PipeOptions po;
         po.validate = layers::stage_validator(identity, map, W, row_bytes);
         po.profile_label = "hy4-stage-profile";
-        po.delivery_verified = strix::pair::agreed_delivery_verified(*t);  // negotiated, both ranks the same
+        po.delivery_verified = delivery_verified;  // negotiated, both ranks the same
         auto pipes = std::make_unique<strix::pair::StagePipes>(
             rank, map, chunks, channel(0U), channel(1U), std::move(po), [&cur, W, row_bytes] {
                 return strix::pair::make_hip_pipe_staging(std::size_t{W} * row_bytes,
