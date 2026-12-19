@@ -128,7 +128,9 @@
 #include "strix/deepseek41_pair_defaults.hpp"
 #include "strix/spec/draft/speculation_default.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_files.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_shortlist.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_vocab.hpp"
+#include "strix/tier/draft_admission.hpp"
 #include "strix/deepseek41/dspark/hip_ds41_dspark.hpp"
 #include "strix/serve/async_decode.hpp"
 #include "strix/serve/step_gap.hpp"
@@ -534,6 +536,26 @@ strix::deepseek41::sched::DsparkCoop dspark_coop(const Args& a) {
 }
 bool cohort_dspark_ep(const Args& a) { return a.cohort() && dspark_coop(a).effective; }
 
+// Whether an EP2 cohort drafter runs the full split head (no shortlist or restricted
+// vocabulary), so it can borrow BatchForward's TP2 output.weight slice on each rank.
+bool can_borrow_split_output(const Args& a) {
+    if (!cohort_dspark_ep(a) || a.dspark_vocab != "full") return false;
+    const auto sl = strix::ds41::dspark::shortlist::settings(
+        ::strix::levers::raw("STRIX_DS41_DSPARK_SHORTLIST"),
+        ::strix::levers::raw("STRIX_DS41_DSPARK_SHORTLIST_ROWS"),
+        ::strix::levers::raw("STRIX_DS41_DSPARK_SHORTLIST_SLOTS"));
+    return !strix::ds41::dspark::shortlist::split_admitted(sl, true);
+}
+// Mirror BatchForward::base_output_device() before the forward exists so pending
+// residency excludes output.weight whenever the drafter will borrow it.
+bool plans_borrowed_output(const Args& a) {
+    if (!a.hetero_listen.empty()) return false;
+    if (const auto* path = strix::envcfg::lookup_unrecorded("STRIX_DS41_OVERLAY"); path && *path) return false;
+    if (strix::weight::hybrid_rot_lut::process_request().on()) return false;
+    if (!strix::ds41::trellis_weights_namespace().empty()) return false;
+    return a.single() || can_borrow_split_output(a);
+}
+
 // Use the same expert slice for admission, allocation and effective configuration.
 // The loaded embedding span determines residency even before a device pointer exists.
 strix::ds41::dspark::DeviceDrafter::Options dspark_options(const Args& a, std::uint32_t rank) {
@@ -575,14 +597,24 @@ strix::deepseek41::batch_rows::Residency pending_residency(const Args& a, std::u
     strix::deepseek41::batch_rows::Residency pending;
     if (a.vision_peak) pending.add("vision", a.vision_peak(rank, a.prefill_rows_auto ? a.context : std::min(a.context, a.prefill_rows)));
     if (dspark_context_slots(a, rank) != 0U) {
-        const auto dopts = dspark_options(a, rank);
-        pending.add("drafter",
-                    dspark_footprint_bytes(
-                        strix::ds41::dspark::load_weights(a.model, a.dspark, plans_borrowed_embedding(a))->weights,
-                        a, rank, nullptr, dopts));
+        auto dopts = dspark_options(a, rank);
+        const auto w = strix::ds41::dspark::load_weights(a.model, a.dspark, plans_borrowed_embedding(a), !a.native_experts.empty());
+        if (plans_borrowed_output(a)) dopts.shared_output = w->weights.output.bytes;
+        pending.add("drafter", dspark_footprint_bytes(w->weights, a, rank, nullptr, dopts));
     }
-    if (a.device_prefill && !a.prefill_rows_auto)
-        pending.add("device-prefill-scratch", strix::deepseek41::sched::prefill_piece_bytes(a.prefill_rows, a.context, !a.single()));
+    if (a.device_prefill && !a.prefill_rows_auto) {
+        const auto budget = strix::deepseek41::sched::prefill_piece_budget(a.prefill_rows, a.context, !a.single());
+        bool transient_prefill_lease = false;
+#if defined(STRIX_HAVE_TIERSTREAM_HIP) && __has_include(<tierstream/transient_arena_lease.hpp>)
+        {
+            const char* mp = ::strix::levers::raw("STRIX_DS41_PREFILL_MOE_PERSIST");
+            const bool moe_persist = !(mp != nullptr && mp[0] == '0');
+            transient_prefill_lease = !a.native_experts.empty() && moe_persist;
+        }
+#endif
+        pending.add("device-prefill-scratch",
+                    strix::tier::prefill_pending_bytes(budget.total(), budget.rows, transient_prefill_lease));
+    }
     return pending;
 }
 // The same drop once the host copy of the drafter's weights is freed (just before READY): what the drafter keeps.
@@ -2863,9 +2895,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
             dspark_free_before = fwd.device_memory().first;
             draft_options.allow_graphs = a.allow_graphs;
             draft_options.shared_token_embd = fwd.token_embd_device();
-            if (!a.native_experts.empty() && ::strix::env_flag_default_off("STRIX_DS41_DECODE_LRU")) {
-                draft_options.shared_output = fwd.base_output_device(w->weights.output.bytes.size());
-            }
+            draft_options.shared_output = fwd.base_output_device(w->weights.output.bytes.size());
             drafter = std::make_unique<strix::ds41::dspark::DeviceDrafter>(w->weights, draft_options);
         }
         const auto free_before = dspark_free_before;
@@ -5294,14 +5324,20 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
         dopts.replicated_history = ep_dspark;
         dopts.default_batch_one_pass = contexts >= 2U;
         const auto weights = cohort_dspark::load_weights(a.model, a.dspark, shared_embd != nullptr, !a.native_experts.empty());
+        if (can_borrow_split_output(a)) {
+            dopts.shared_output = fwd.base_output_device(weights->weights.output.bytes.size(), /*split_head=*/true,
+                                                         &dopts.shared_output_first, &dopts.shared_output_count);
+        } else if (a.single()) {
+            dopts.shared_output = fwd.base_output_device(weights->weights.output.bytes.size());
+        }
         const auto free_before = fwd.device_memory().first;
         const auto owned = ep_dspark ? CohortDspark::Owned(a.slots, 1U, 0U) : CohortDspark::Owned(a.slots, draft_ranks, rank);
         drafter = std::make_unique<CohortDspark>(fwd, weights->weights, owned, a.dspark_vocab, dopts, &comm, rank, ep_dspark ? 2U : 1U);
         log_dspark_memory(rank, weights->weights, a, free_before, fwd.device_memory().first, dopts);
         if (ep_dspark)
-            std::fprintf(stderr, "rank %u: cohort DSpark EP2 (%u experts [%u..%u), shared token_embd=%u, %u of %u slots)\n",
+            std::fprintf(stderr, "rank %u: cohort DSpark EP2 (%u experts [%u..%u), shared token_embd=%u, shared output=%u, %u of %u slots)\n",
                          rank, dopts.expert_count, dopts.expert_first, dopts.expert_first + dopts.expert_count,
-                         shared_embd != nullptr ? 1U : 0U, contexts, a.slots);
+                         shared_embd != nullptr ? 1U : 0U, !dopts.shared_output.empty() ? 1U : 0U, contexts, a.slots);
         else
             std::fprintf(stderr, "rank %u: cohort DSpark contexts %u of %u slots (owner-local, drafter ranks %u, shared token_embd=%u)\n",
                          rank, contexts, a.slots, draft_ranks, shared_embd != nullptr ? 1U : 0U);
@@ -5665,7 +5701,7 @@ void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport
     auto fwd_options = forward_options(a, comm, rank);
     bool price_pending = BatchForward::resolved_row_limit().wide();
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
-    price_pending |= !a.native_experts.empty() && a.dspark.empty() && !a.prefill_rows_auto && a.device_prefill;
+    price_pending |= !a.native_experts.empty() && !a.prefill_rows_auto && a.device_prefill;
 #endif
     if (price_pending) fwd_options.resident_pending = pending_residency(a, rank);
     BatchForward fwd(a.model, fwd_options);

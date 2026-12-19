@@ -206,6 +206,7 @@ public:
     void hold(unsigned layer, unsigned end, bool lookahead);
     unsigned prompt_experts() const;
     bool begin_prefill_banks();
+    bool can_borrow_prompt_bytes() const noexcept;
     void* borrow_prompt_bytes(std::uint64_t bytes);
     void return_prompt_bytes() noexcept;
     using BankPass = std::function<void(const ds41::PrefillMoeWeights&, std::span<const unsigned>,
