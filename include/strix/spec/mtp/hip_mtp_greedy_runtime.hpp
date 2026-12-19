@@ -9,6 +9,7 @@
 #include "strix/spec/lookup/history_copy.hpp"
 #include "strix/spec/lookup/paged_lookup_draft.hpp"
 #include "strix/spec/dflash/burst_depth.hpp"
+#include "strix/spec/cost/miss_budget_controller.hpp"
 namespace strix {
 class HipMtpWindowVerifier;
 class HipKnownPrefixWindow;
@@ -110,6 +111,11 @@ public:
     // Score reached predictor rows on the solo route. A lookup or other external suffix supplies no labels.
     [[nodiscard]] bool enable_burst_depth(const spec::dflash::BurstDepthPolicy& policy, bool survival_feedback);
     [[nodiscard]] const spec::dflash::BurstDepthSelector* burst_depth() const noexcept;
+    // Opt-in cache-miss row budget controller (strix/spec/cost/miss_budget_controller.hpp).
+    // Disabled by default so existing Qwen3.8/Qwen4 routes and defaults remain unchanged.
+    void enable_miss_budget(bool enabled) noexcept;
+    void observe_miss_budget(spec::MissSample sample, unsigned rows, unsigned accepted, double plain_ms) noexcept;
+    [[nodiscard]] const spec::MissBudgetController* miss_budget() const noexcept;
     // Prime source positions in order with actual next prompt tokens. The last
     // prompt row is reserved for begin/cycle with its actual target prediction.
     void prime_prompt(std::span<const HipMtpReplayRow>);

@@ -24,6 +24,14 @@ public:
         return std::min(room, rows_);
     }
 
+    // Maximum speculative draft tokens (excluding the anchor row) given max_drafts room.
+    [[nodiscard]] constexpr unsigned draft_limit(unsigned max_drafts) const noexcept {
+        const unsigned total_room = max_drafts == std::numeric_limits<unsigned>::max()
+            ? max_drafts : max_drafts + 1U;
+        const unsigned capped = limit(total_room);
+        return capped > 1U ? capped - 1U : 0U;
+    }
+
     constexpr void observe(MissSample sample, unsigned rows, unsigned accepted, double plain_ms) noexcept {
         if (!sample.lookups || !rows || accepted >= rows) return;
         const double misses = static_cast<double>(sample.files);
