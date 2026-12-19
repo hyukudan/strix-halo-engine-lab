@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <vector>
 #if defined(__HIPCC__)
+#include "strix/weight/formats/fractional_wmma.hpp"
 #define GPU(name) hip##name
 #else
 #define GPU(name) cuda##name
@@ -33,7 +34,7 @@ T* upload(const std::vector<T>& data) {
 
 // Logical bytes count a matrix once per launch, even when a smaller
 // physical tile reads it several times. Use different inputs for every row.
-template<bool Nv, unsigned Rows, bool Native=false, unsigned Lt=0>
+template<bool Nv, unsigned Rows, bool Native=false, unsigned Lt=0, bool Wmma=false>
 void run() {
     constexpr unsigned k=6656, n=65536, groups=n*k/256;
     int device=0;
@@ -67,6 +68,7 @@ void run() {
     auto a=upload(packed);
     auto blocks=upload(std::vector<unsigned>(k*Rows/64,0x38383838U));
     auto y=upload(std::vector<float>(n*Rows));
+    float* fragments=Wmma ? upload(input) : nullptr;
 #ifdef STRIX_BENCH_CUBLASLT
     strix::cuda::core::nvfp4::sm120::FourLt plan;
     std::optional<strix::cuda::core::nvfp4::sm120::FourLtRows> staged;
@@ -97,6 +99,14 @@ void run() {
         if constexpr (Native) {
             strix::cuda::core::nvfp4::sm120::project_four<Nv>(
                 codes,scales,offsets,Nv?static_cast<const void*>(a):x,blocks,y,n,k,Rows,1,1.F,nullptr);
+            return;
+        }
+#endif
+#if defined(__HIPCC__)
+        if constexpr (Wmma) {
+            strix::weight::fractional_fragments<<<Rows*k/256,16>>>(x,fragments,k);
+            strix::weight::launch_fractional_wmma(
+                codes,static_cast<const __half*>(scales),offsets,fragments,y,k,Rows,1,true,n,nullptr);
             return;
         }
 #endif
@@ -144,11 +154,21 @@ void run() {
 #endif
     check(GPU(EventDestroy)(begin));
     check(GPU(EventDestroy)(end));
-    for (void* p:std::initializer_list<void*>{codes,scales,offsets,x,y,a,blocks}) if (p) check(GPU(Free)(p));
+    for (void* p:std::initializer_list<void*>{codes,scales,offsets,x,y,a,blocks,fragments}) if (p) check(GPU(Free)(p));
 }
 
 int main(int argc,char** argv) try {
     if (argc==1) run<false,1>();
+#if defined(__HIPCC__)
+    else if (argc==2 && std::string_view(argv[1])=="--wmma") {
+        run<false,1,false,0,true>();
+        run<false,4,false,0,true>();
+        run<false,8,false,0,true>();
+        run<false,16,false,0,true>();
+        run<false,64,false,0,true>();
+        run<false,256,false,0,true>();
+    }
+#endif
 #if defined(BENCH_NATIVE_FP4) && defined(STRIX_BENCH_CUBLASLT)
     else if (argc==2 && std::string_view(argv[1])=="--lt") {
         run<true,256,true,1>();

@@ -84,7 +84,7 @@ int main(int argc, char** argv) try {
     bool check = false, plain = false;
     unsigned slots = 1, rank = 0;
     bool ranked = false, device_target = false, adaptive = false, wide = false, tensor = false;
-    auto prices=packed_prices();
+    std::optional<WindowPrices> prices;
     std::string address, tier = "exact";
     auto number = [](std::string_view text, unsigned limit) {
         unsigned n = 0;
@@ -107,19 +107,12 @@ int main(int argc, char** argv) try {
         const std::string value = argv[i];
         if (arg=="--model") model = value;
         else if (arg=="--window-ms") {
-#ifdef STRIX_PACKED_ROWS_SM120
             if (value=="auto") {
-                prices={};
+                prices=WindowPrices{};
                 adaptive=true;
                 continue;
             }
-#endif
-            std::ifstream in(value);
-            for (unsigned r=1;r<=16;++r)
-                if (!(in>>prices[r]) || !(prices[r]>0 && std::isfinite(prices[r])))
-                    throw std::invalid_argument("--window-ms expects 16 positive complete round times");
-            std::string extra;
-            if (in>>extra) throw std::invalid_argument("extra --window-ms entries");
+            prices=read_window_prices(value);
             adaptive=true;
         }
         else if (arg=="--drafter") draft = value;
@@ -188,7 +181,7 @@ int main(int argc, char** argv) try {
         sibling += "-assistant";
         if (std::filesystem::is_regular_file(sibling/"model.safetensors")) draft = sibling;
     }
-    if (!prices[1] && draft.empty())
+    if (prices && !(*prices)[1] && draft.empty())
         throw std::invalid_argument("--window-ms auto requires a drafter");
     std::cerr << (tensor?"Muse experimental tensor v2, ":"Muse BASE, ") << slots << " slot(s), draft "
               << (draft.empty() ? "off" : draft.string()) << '\n';

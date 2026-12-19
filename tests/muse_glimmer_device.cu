@@ -7,10 +7,14 @@
 #include "strix/exec/dense_step_device.hpp"
 #include "strix/exec/gqa_step_device.hpp"
 #include "strix/weight/formats/packed_four_device.hpp"
+#include <cmath>
+#include <string_view>
 #include <cstdio>
 #include <stdexcept>
 
 #if defined(__HIPCC__)
+#include "strix/weight/formats/fractional_wmma.hpp"
+#include "spec/dflash/packed_step.hpp"
 #define GPU(name) hip##name
 #else
 #define GPU(name) cuda##name
@@ -242,6 +246,121 @@ int main() try {
             if (mma[64*r+i]!=expected) throw std::runtime_error("native FP4 projection mismatch");
         }
     for (void* p : std::initializer_list<void*>{a,sa,b,sb,mma,tiled,fractional}) check(GPU(Free)(p));
+#endif
+#if defined(__HIPCC__)
+    {
+        namespace draft=strix::spec::dflash::packed;
+        // Tied maxima across uneven chunk boundaries must resolve to
+        // the same ordered token ids as a single vocabulary scan.
+        constexpr unsigned size=202048, choices=draft::chunks*16;
+        auto* logits=buffer<float>(3*size);
+        auto* scores=buffer<float>(choices+32);
+        auto* ids=buffer<unsigned>(choices+32);
+        for (unsigned j=0; j<size; ++j)
+            logits[j+size]=logits[j+size*2]=float((j*37)%509);
+        draft::shortlist<<<1,256,0,stream>>>(logits,size,.01F,8,ids,scores);
+        draft::shortlist<<<dim3(1,draft::chunks),256,0,stream>>>(
+            logits+size,size,.01F,8,ids+32,scores+32);
+        draft::shortlist<true><<<1,256,0,stream>>>(
+            scores+32,choices,1,1,ids+16,scores+16,ids+32);
+        check(hipStreamSynchronize(stream));
+        for (unsigned j=0; j<16; ++j)
+            if (ids[j]!=ids[j+16] || scores[j]!=scores[j+16] || (j && ids[j]<=ids[j-1]))
+                throw std::runtime_error("partitioned shortlist mismatch");
+        check(hipFree(logits));
+        check(hipFree(scores));
+        check(hipFree(ids));
+    }
+    // Reuse key as a second query buffer after replay. Exercise nonzero
+    // scores, gates, a full prefix, and a sliding window across ring wrap.
+    for (unsigned i=0; i<20*256; ++i)
+        cache[i]=__float2half(float(int((i*37)%101)-50)/32.F);
+    auto* partial=buffer<float>(tokens*op::gate_workspace);
+    auto* starts=buffer<unsigned>(tokens);
+    for (unsigned window : {0U,4U}) {
+        *pos=window ? 18 : 4;
+        for (unsigned i=0; i<tokens*128; ++i) {
+            key[i]=query[i]=float(int((i*13)%31)-15)/16.F;
+            gate[i]=float(int(i%7)-3)/4.F;
+        }
+        op::causal_gate<<<dim3(1,tokens),32,0,stream>>>(query,gate,cache,pos,20,window,1,1);
+        op::causal_gate<4,4><<<dim3(1,tokens/16),128,0,stream>>>(key,gate,cache,pos,20,window,1,1);
+        check(hipStreamSynchronize(stream));
+        for (unsigned i=0; i<tokens*128; ++i)
+            if (query[i]!=key[i]) throw std::runtime_error("tiled causal attention mismatch");
+        // Each committed row must see the same window and partition
+        // boundaries as the corresponding row of a speculative block.
+        for (unsigned r=0; r<tokens; ++r) starts[r]=*pos+r;
+        op::split_gate(query,gate,cache,pos,20,window,1,1,tokens,partial,stream);
+        for (unsigned r=0; r<tokens; ++r)
+            op::split_gate(key+r*128,gate+r*128,cache,starts+r,20,window,1,1,1,partial,stream);
+        check(hipStreamSynchronize(stream));
+        for (unsigned i=0; i<tokens*128; ++i)
+            if (query[i]!=key[i]) throw std::runtime_error("partitioned causal attention mismatch");
+    }
+    check(hipFree(starts));
+    check(hipFree(partial));
+    int device;
+    hipDeviceProp_t prop{};
+    check(hipGetDevice(&device));
+    check(hipGetDeviceProperties(&prop,device));
+    if (std::string_view(prop.gcnArchName).starts_with("gfx1151")) {
+        // Compare both part layouts on exactly representable operands,
+        // including a partial row tile and an unrounded TP output.
+        constexpr unsigned cols=64, width=512;
+        for (unsigned rows : {1U,2U,3U,4U,5U,6U,7U,8U,9U,10U,11U,12U,13U,14U,15U,16U,65U}) {
+            auto* dots=buffer<float>(rows*cols*2);
+            auto* packed=buffer<float>(rows*width);
+            auto* rounded=buffer<float>(rows*cols+1);
+            rounded[rows*cols]=123.F;
+            for (unsigned j=0; j<cols*width/8; ++j) codes[j]=j*1664525U+1013904223U;
+            for (unsigned j=0; j<rows*width; ++j) x[j]=float(int(j%17)-8)*.125F;
+            for (unsigned parts : {1U,2U}) {
+                strix::weight::packed_four_tile<false,1><<<dim3(cols/4,rows),128,0,stream>>>(
+                    reinterpret_cast<uint4*>(codes),scales,offsets,1,x,dots,width,parts,false);
+                strix::weight::fractional_fragments<<<rows*width/256,16,0,stream>>>(x,packed,width);
+                strix::weight::launch_fractional_wmma(
+                    codes,scales,offsets,packed,dots+rows*cols,width,rows,parts,false,cols,stream);
+                strix::weight::launch_fractional_wmma(
+                    codes,scales,offsets,packed,rounded,width,rows,parts,true,cols,stream);
+                check(hipStreamSynchronize(stream));
+                if (rounded[rows*cols]!=123.F) throw std::runtime_error("fractional WMMA row tail");
+                for (unsigned j=0; j<rows*cols; ++j) {
+                    // A tiny FP32 difference can cross a BF16 midpoint. Bound
+                    // the raw dot error and check the epilogue independently.
+                    float raw=dots[j+rows*cols];
+                    if (!(std::abs(dots[j]-raw)<=0x1p-14F) ||
+                        rounded[j]!=strix::weight::scalar_float::bf16_round(raw))
+                        throw std::runtime_error("fractional WMMA mismatch");
+                }
+            }
+            // Exercise the residual and compare a two-part projection
+            // against independent one-row, one-shard launches before rounding.
+            for (unsigned j=0; j<rows*width; ++j) x[j]=float(int(j%89)-44)/43.F;
+            strix::weight::fractional_fragments<<<rows*width/256,16,0,stream>>>(x,packed,width);
+            strix::weight::launch_fractional_wmma(
+                codes,scales,offsets,packed,rounded,width,rows,2,false,cols,stream);
+            for (unsigned r=0; r<rows; ++r) {
+                for (unsigned p=0; p<2; ++p) {
+                    unsigned base=p*cols*(width/2);
+                    strix::weight::fractional_fragments<<<1,16,0,stream>>>(
+                        x+r*width+p*(width/2),packed,width/2);
+                    strix::weight::launch_fractional_wmma(codes+base/8,scales+base/256,
+                        offsets+base/256,packed,dots+(2*r+p)*cols,width/2,1,1,false,cols,stream);
+                }
+            }
+            check(hipStreamSynchronize(stream));
+            for (unsigned r=0; r<rows; ++r)
+                for (unsigned c=0; c<cols; ++c) {
+                    auto parts=dots+2*r*cols+c;
+                    if (rounded[r*cols+c]!=parts[0]+parts[cols])
+                        throw std::runtime_error("fractional WMMA shard sum mismatch");
+                }
+            check(hipFree(rounded));
+            check(hipFree(packed));
+            check(hipFree(dots));
+        }
+    }
 #endif
     check(GPU(GraphExecDestroy)(exec));
     check(GPU(GraphDestroy)(graph));

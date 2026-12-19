@@ -1,5 +1,5 @@
 #pragma once
-#include "spec/dflash/dflash_math.hpp"
+#include "spec/dflash/dflash_rows.hpp"
 #include "strix/spec/verify/greedy_prefix.hpp"
 #include "strix/exec/gqa_step_device.hpp"
 
@@ -14,13 +14,21 @@ __global__ void verify_prefix(const unsigned* candidates, unsigned* result,
         spec::detail::GreedyRowSelections{candidates,result},DeviceWindowStops{stops+1,stops[0]}));
 }
 
+template<unsigned Rows=1>
 __global__ void linear(const std::uint16_t* matrix, const float* x, float* out, unsigned width) {
     unsigned lane=threadIdx.x%32, row=blockIdx.x*4+threadIdx.x/32;
-    float sum=0;
-    for (unsigned j=lane; j<width; j+=32)
-        sum+=decode_bf16(matrix[row*width+j])*x[blockIdx.y*width+j];
-    for (unsigned d=16; d; d/=2) sum+=exec::dense_step::shuffle(sum,d);
-    if (!lane) out[blockIdx.y*gridDim.x*4+row]=sum;
+    float sum[Rows]{};
+    for (unsigned j=lane; j<width; j+=32) {
+        float w=decode_bf16(matrix[row*width+j]);
+#pragma unroll
+        for (unsigned r=0; r<Rows; ++r)
+            sum[r]+=w*x[(blockIdx.y*Rows+r)*width+j];
+    }
+#pragma unroll
+    for (unsigned r=0; r<Rows; ++r) {
+        for (unsigned d=16; d; d/=2) sum[r]+=exec::dense_step::shuffle(sum[r],d);
+        if (!lane) out[(blockIdx.y*Rows+r)*gridDim.x*4+row]=sum[r];
+    }
 }
 
 __global__ void filter(row_ops::GroupedDeltaConvolution<std::uint16_t,true> conv, float* residual) {
@@ -30,40 +38,66 @@ __global__ void filter(row_ops::GroupedDeltaConvolution<std::uint16_t,true> conv
     else conv.output[i]=y;
 }
 
-// Greedy selector. Each CTA owns a proposal row. Remove each winner from
-// the temporary logits before the next reduction, breaking ties by token id.
+// Contiguous chunks keep local winner indices ordered by vocabulary
+// range. Merge the 16 winners per chunk with the same tie rule.
+inline constexpr unsigned chunks=64;
+// Each CTA owns a row or chunk. Break score ties by original token id.
+template<bool Merge=false>
 __global__ void shortlist(float* logits, unsigned n, float multiplier, float cap,
-                          unsigned* ids, float* unary) {
+                          unsigned* ids, float* unary, const unsigned* source=nullptr, unsigned* failure=nullptr) {
+    if (failure && !blockIdx.x && !blockIdx.y && !threadIdx.x) *failure=0;
     unsigned t=threadIdx.x;
     __shared__ float scores[256];
     __shared__ unsigned index[256];
-    logits+=(blockIdx.x+1)*n;
-    for (unsigned j=t; j<n; j+=256) logits[j]=cap*tanhf(logits[j]*multiplier/cap);
+    unsigned base=0;
+    if constexpr (Merge) {
+        logits+=blockIdx.x*n;
+        source+=blockIdx.x*n;
+    } else {
+        base=n*blockIdx.y/gridDim.y;
+        logits+=(blockIdx.x+1)*n+base;
+        n=n*(blockIdx.y+1)/gridDim.y-base;
+    }
+    auto token=[&](unsigned j) { return Merge ? source[j] : base+j; };
+    if constexpr (!Merge)
+        for (unsigned j=t; j<n; j+=256) logits[j]=cap*tanhf(logits[j]*multiplier/cap);
     __syncthreads();
     for (unsigned k=0; k<16; ++k) {
         float best=-1e30F;
         unsigned id=0;
         for (unsigned j=t; j<n; j+=256)
-            if (logits[j]>best) { best=logits[j]; id=j; }
+            if (logits[j]>best || (Merge && logits[j]==best && token(j)<token(id))) { best=logits[j]; id=j; }
         scores[t]=best;
         index[t]=id;
         __syncthreads();
         for (unsigned d=128; d; d/=2) {
             if (t<d && (scores[t+d]>scores[t] ||
-                (scores[t+d]==scores[t] && index[t+d]<index[t]))) {
+                (scores[t+d]==scores[t] && token(index[t+d])<token(index[t])))) {
                 scores[t]=scores[t+d];
                 index[t]=index[t+d];
             }
             __syncthreads();
         }
         if (!t) {
-            ids[blockIdx.x*16+k]=index[0];
-            unary[blockIdx.x*16+k]=scores[0];
+            unsigned dst=(blockIdx.x*gridDim.y+blockIdx.y)*16+k;
+            ids[dst]=token(index[0]);
+            unary[dst]=scores[0];
             logits[index[0]]=-1e30F;
         }
         __syncthreads();
     }
 }
+
+// Only the address of the anchor is stable across graph replays.
+struct ResidentEdges {
+    row_ops::EdgeScores edges;
+    const unsigned* anchor;
+    __host__ __device__ void operator()(std::size_t i) const {
+        auto current=edges;
+        current.anchor=*anchor;
+        current(i);
+    }
+};
 
 __global__ void select_path(const unsigned* ids, const float* unary, const float* hidden,
                             const std::uint16_t* pred, const std::uint16_t* succ,
