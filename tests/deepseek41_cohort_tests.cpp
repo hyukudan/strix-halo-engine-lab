@@ -390,6 +390,35 @@ void test_stepped_joiner(bool pieces) {
     }
 }
 
+// Co-arrived long prompts (> burst_rows and > prompt_piece_rows) under ds41_cohort_scheduling finish prefill back to
+// back before the first decode round (no stepped-task interleaving or mid-decode stalls); IDs == solo.
+void test_long_burst_admission() {
+    SteppingOps ops(4, 48U);
+    auto cfg = config(4, 7);
+    cfg.prompt_piece_rows = 64U;
+    cfg.group = {.members = 4U, .rows = 128U, .member_rows = 128U, .passes = 1U,
+                 .burst_rows = 128U, .burst_requires_admission = true};
+    cfg.group_policy.max_rows = 128U;
+    cfg.group_policy.short_rows = 128U;
+    auto backend = ds::make_ds41_cohort(ops, cfg);
+    const auto sched = ds::ds41_cohort_scheduling(cfg);
+    check(sched.burst_admission && sched.prompt_slice_decoding == 64U, "long burst: burst_admission and pieces bound");
+    CohortDecoder dec(*backend, sched);
+    std::vector<CohortRequest> reqs;
+    for (std::uint32_t i = 0; i < 4U; ++i) reqs.push_back(request(60U + i, prompt_of(300U + i * 5U, i + 1U), 8U));
+    for (const auto& r : reqs) dec.submit(r);
+    dec.run();
+    const auto res = dec.take_finished();
+    check(res.size() == reqs.size(), "long burst: every request finished");
+    for (const auto& r : res) {
+        const auto& q = reqs.at(r.id - 60U);
+        check(r.error.empty() && r.ids == solo(q.prompt, static_cast<std::uint32_t>(q.max_tokens)),
+              "long burst: ids == solo for " + std::to_string(r.id));
+    }
+    check(ops.begins == 0U && ops.steps_inside == 0U,
+          "long burst: co-arrived >burst_rows prompts prefill whole before decode starts");
+}
+
 // Burst prefix sharing beside bounded pieces: the producer runs the unbounded schedule's call up to its checkpoint (a
 // whole call, the slot holds the state there), the followers restore it; ids == solo.
 void test_burst_prefix_pieces() {
@@ -2632,6 +2661,7 @@ int main() {
     test_opt_in_prefill_burst();
     test_stepped_joiner(true);
     test_stepped_joiner(false);
+    test_long_burst_admission();
     test_burst_prefix_pieces();
     test_burst_prefix_beyond_first_piece();
     test_concurrent(7);

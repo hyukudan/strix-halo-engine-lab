@@ -3238,6 +3238,112 @@ void test_grouped_burst_before_decode() {
     }
 }
 
+void test_whole_burst_admission_long_prompts() {
+    class LongBurstBackend final : public GroupCountBackend {
+    public:
+        using GroupCountBackend::GroupCountBackend;
+        bool requires_admission = true;
+        bool prefill_emits_first() const override { return true; }
+        std::uint32_t prefill_top(std::uint32_t lane) override { return next_id(ctx_[lane], vocab_); }
+        PrefillGroupCapacity prompt_group_capacity() const override {
+            return {.members = lanes_, .rows = 1024U, .member_rows = 1024U, .passes = 1U,
+                    .burst_rows = 1024U, .burst_requires_admission = requires_admission};
+        }
+        PromptPieceRule prompt_piece_rule() const override { return {1U, 0U}; }
+        void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
+            prefill_calls.push_back({lane, tokens.size(), widths.size()});
+            FakeBackend::prefill(lane, tokens, first);
+        }
+        struct Call {
+            std::uint32_t lane;
+            std::size_t rows;
+            std::size_t decode_rounds_before;
+        };
+        std::vector<Call> prefill_calls;
+    };
+
+    constexpr std::uint32_t kVocab = 37U;
+    for (const std::uint32_t width : {2U, 8U}) {
+        for (const bool requires_admission : {false, true}) {
+            for (const std::uint32_t slice : {4096U, 1024U}) {
+                LongBurstBackend backend(width, width, kVocab, 4096U);
+                backend.requires_admission = requires_admission;
+                CohortConfig cfg;
+                cfg.context_draft = false;
+                cfg.burst_admission = true;
+                cfg.prompt_share = 0.0;
+                cfg.prompt_slice = slice;
+                cfg.prompt_slice_decoding = 512U;
+                cfg.prompt_group.max_rows = 1024U;
+                cfg.prompt_group.short_rows = 1024U;
+                CohortDecoder decoder(backend, cfg);
+                std::vector<CohortRequest> requests;
+                for (std::uint32_t i = 0; i < width; ++i) {
+                    std::vector<std::uint32_t> prompt(2048U + i * 7U);
+                    for (std::size_t k = 0; k < prompt.size(); ++k)
+                        prompt[k] = static_cast<std::uint32_t>((i * 17U + k * 5U + 1U) % kVocab);
+                    requests.push_back({i + 1U, std::move(prompt), 6U, {}});
+                    decoder.submit(requests.back());
+                }
+                decoder.run();
+                const auto results = decoder.take_finished();
+                check(results.size() == width && !backend.widths.empty(),
+                      "whole burst (>1024): every long prompt finishes and decodes");
+                for (const auto& result : results)
+                    check(result.error.empty() && result.ids == solo(requests.at(result.id - 1U), kVocab),
+                          "whole burst (>1024): IDs are bit-exact with solo");
+                check(std::ranges::all_of(backend.widths, [width](auto w) { return w == width; }),
+                      "whole burst (>1024): every decode round holds all lanes (no mid-decode stalls)");
+                check(std::ranges::all_of(backend.prefill_calls,
+                                          [](const auto& call) { return call.decode_rounds_before == 0U; }),
+                      "whole burst (>1024): all co-arrived prompts finish prefill before the first decode round");
+                if (slice == 4096U) {
+                    check(backend.prefill_calls.size() == width,
+                          "whole burst (>1024): each co-arrived prompt runs in one full_slice pass, not prompt_slice_decoding");
+                }
+            }
+        }
+    }
+
+    // Late mid-decode arrival still steps in bounded prompt_slice_decoding pieces once decode has started.
+    LongBurstBackend backend(3U, 3U, kVocab, 4096U);
+    CohortConfig cfg;
+    cfg.context_draft = false;
+    cfg.burst_admission = true;
+    cfg.prompt_share = 0.0;
+    cfg.prompt_slice = 4096U;
+    cfg.prompt_slice_decoding = 512U;
+    cfg.prompt_group.max_rows = 1024U;
+    cfg.prompt_group.short_rows = 1024U;
+    CohortDecoder decoder(backend, cfg);
+    std::vector<CohortRequest> initial;
+    for (std::uint32_t i = 0; i < 2U; ++i) {
+        std::vector<std::uint32_t> prompt(2048U, (i + 1U) % kVocab);
+        initial.push_back({i + 1U, std::move(prompt), 12U, {}});
+        decoder.submit(initial.back());
+    }
+    while (backend.widths.empty()) decoder.step();
+    check(backend.widths.front() == 2U, "whole burst late-joiner: initial pair starts decode together");
+    CohortRequest late{3U, std::vector<std::uint32_t>(2048U, 5U), 4U, {}};
+    decoder.submit(late);
+    decoder.run();
+    const auto results = decoder.take_finished();
+    check(results.size() == 3U, "whole burst late-joiner: all 3 requests finish");
+    for (const auto& result : results) {
+        const auto& req = result.id == 3U ? late : initial.at(result.id - 1U);
+        check(result.error.empty() && result.ids == solo(req, kVocab),
+              "whole burst late-joiner: IDs are bit-exact with solo");
+    }
+    std::size_t late_calls = 0U;
+    for (const auto& call : backend.prefill_calls) {
+        if (call.decode_rounds_before > 0U) {
+            ++late_calls;
+            check(call.rows <= 512U, "whole burst late-joiner: mid-decode arrival is bounded by prompt_slice_decoding");
+        }
+    }
+    check(late_calls == 4U, "whole burst late-joiner: 2048-row late arrival steps in 4 x 512-row pieces");
+}
+
 
 class RollingPrefillBackend final : public GroupCountBackend {
 public:
@@ -5118,6 +5224,7 @@ int main(int argc, char** argv) {
     test_sibling_fork();
     test_burst_admission();
     test_grouped_burst_before_decode();
+    test_whole_burst_admission_long_prompts();
     test_rolling_prefill();
     test_rolling_prefill_deadline();
     test_rolling_prefill_defaults_and_tail();
