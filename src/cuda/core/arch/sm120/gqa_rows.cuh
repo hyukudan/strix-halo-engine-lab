@@ -202,4 +202,39 @@ inline void split_attention(float* q, const float* gate, const __half* cache, co
         q,cache,start,capacity,window,kv,noncausal,partial);
     merge_keys<<<heads*rows,128,0,stream>>>(q,gate,partial);
 }
+
+__global__ void split_keys_batched(const float* q, const __half* cache,
+                                   const exec::dense_step::RowPos* rows, std::size_t slot_stride,
+                                   unsigned capacity, unsigned window, unsigned kv,
+                                   PartialAttention* partial) {
+    unsigned h=blockIdx.x, r=blockIdx.y, t=threadIdx.x%32, split=4*blockIdx.z+threadIdx.x/32;
+    const auto rp=rows[r];
+    unsigned pos=rp.pos, last=rp.end ? rp.end-1 : pos;
+    unsigned first=window && pos>=window ? pos+1-window : 0;
+    const __half* slot_cache=cache+std::size_t{rp.slot}*slot_stride;
+    unsigned head=r*gridDim.x+h;
+    float a[4], acc[4]{}, peak=-1e30F, denom=0;
+#pragma unroll
+    for (unsigned d=0;d<4;++d) a[d]=q[head*128+t+32*d];
+    for (unsigned key=first+split;key<=last;key+=kv_splits) {
+        std::size_t j=std::size_t{((key%capacity)*kv+h/(gridDim.x/kv))*256+t};
+        exec::dense_step::accumulate_kv(a,slot_cache+j,acc,peak,denom);
+    }
+    auto& out=partial[head*kv_splits+split];
+#pragma unroll
+    for (unsigned d=0;d<4;++d) out.value[t+32*d]=acc[d];
+    if (!t) {
+        out.peak=peak;
+        out.denom=denom;
+    }
+}
+
+inline void split_attention_batched(float* q, const float* gate, const __half* cache,
+                                    const exec::dense_step::RowPos* rows, std::size_t slot_stride,
+                                    unsigned capacity, unsigned window, unsigned heads, unsigned kv,
+                                    unsigned total_rows, PartialAttention* partial, cudaStream_t stream) {
+    split_keys_batched<<<dim3(heads,total_rows,kv_splits/4),128,0,stream>>>(
+        q,cache,rows,slot_stride,capacity,window,kv,partial);
+    merge_keys<<<heads*total_rows,128,0,stream>>>(q,gate,partial);
+}
 } // namespace strix::cuda::core::sm120

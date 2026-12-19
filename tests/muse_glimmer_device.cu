@@ -6,11 +6,14 @@
 #endif
 #include "strix/exec/dense_step_device.hpp"
 #include "strix/exec/gqa_step_device.hpp"
+#include "spec/dflash/packed_step.hpp"
 #include "strix/weight/formats/packed_four_device.hpp"
 #include <cmath>
+#include <cstring>
 #include <string_view>
 #include <cstdio>
 #include <stdexcept>
+#include <vector>
 
 #if defined(__HIPCC__)
 #include "strix/weight/formats/fractional_wmma.hpp"
@@ -124,6 +127,274 @@ void check_prefill() {
     for (void* p : std::initializer_list<void*>{w,a,ws,as,scales,offsets,x,y,ref}) check(cudaFree(p));
 }
 #endif
+
+void check_batched_gqa_and_dflash() {
+    namespace op = strix::exec::dense_step;
+    namespace draft = strix::spec::dflash::packed;
+    GPU(Stream_t) stream{};
+    check(GPU(StreamCreate)(&stream));
+
+    // 1. Batched GQA (store_heads_batched, causal_gate_batched, split_attention_batched / split_gate_batched)
+    //    vs solo single-slot store_heads + causal_gate for C=2 and C=4, including ring wrap & noncausal draft block.
+    constexpr unsigned heads = 4, kv = 2, capacity = 97;
+    constexpr std::size_t slot_stride = std::size_t{capacity} * kv * 256;
+    for (unsigned C : {2U, 4U}) {
+        const std::vector<unsigned> seg_lens = (C == 2) ? std::vector<unsigned>{3, 7} : std::vector<unsigned>{1, 5, 16, 3};
+        const std::vector<unsigned> starts = (C == 2) ? std::vector<unsigned>{12, 93} : std::vector<unsigned>{4, 91, 40, 95};
+        unsigned total_rows = 0;
+        for (unsigned n : seg_lens) total_rows += n;
+        auto* cache_batch = buffer<__half>(static_cast<unsigned>(C * slot_stride));
+        auto* cache_solo = buffer<__half>(static_cast<unsigned>(C * slot_stride));
+        auto* q_batch = buffer<float>(total_rows * heads * 128);
+        auto* q_solo = buffer<float>(total_rows * heads * 128);
+        auto* k_in = buffer<float>(total_rows * kv * 128);
+        auto* v_in = buffer<float>(total_rows * kv * 128);
+        auto* gate = buffer<float>(total_rows * heads * 128);
+        auto* rpos = buffer<op::RowPos>(total_rows);
+        auto* solo_start = buffer<unsigned>(1);
+        for (unsigned window : {0U, 37U}) {
+            for (unsigned mode = 0; mode < 2; ++mode) { // 0 = causal, 1 = noncausal block
+                for (std::size_t i = 0; i < C * slot_stride; ++i)
+                    cache_batch[i] = cache_solo[i] = __float2half(float(int((i * 29) % 61) - 30) * .03125F);
+                for (unsigned i = 0; i < total_rows * heads * 128; ++i) {
+                    q_batch[i] = q_solo[i] = float(int((i * 17) % 37) - 18) * .0625F;
+                    gate[i] = float(int((i * 11) % 23) - 11) * .125F;
+                }
+                for (unsigned i = 0; i < total_rows * kv * 128; ++i) {
+                    k_in[i] = float(int((i * 13) % 29) - 14) * .0625F;
+                    v_in[i] = float(int((i * 7) % 19) - 9) * .0625F;
+                }
+                unsigned off = 0;
+                for (unsigned s = 0; s < C; ++s) {
+                    unsigned base = window ? starts[s] : (starts[s] % 40);
+                    for (unsigned r = 0; r < seg_lens[s]; ++r)
+                        rpos[off + r] = op::RowPos{s, base + r, mode ? (base + seg_lens[s]) : 0U};
+                    off += seg_lens[s];
+                }
+                op::store_heads_batched<<<dim3(heads + kv, total_rows), 64, 0, stream>>>(
+                    q_batch, k_in, v_in, cache_batch, rpos, slot_stride, capacity, heads, kv,
+                    window ? 500000.F : 0.F, !window);
+                op::causal_gate_batched<<<dim3(heads, total_rows), 32, 0, stream>>>(
+                    q_batch, mode ? nullptr : gate, cache_batch, rpos, slot_stride, capacity, window, heads, kv);
+                check(GPU(StreamSynchronize)(stream));
+
+                off = 0;
+                for (unsigned s = 0; s < C; ++s) {
+                    unsigned base = window ? starts[s] : (starts[s] % 40);
+                    *solo_start = base;
+                    op::store_heads<<<dim3(heads + kv, seg_lens[s]), 64, 0, stream>>>(
+                        q_solo + off * heads * 128, k_in + off * kv * 128, v_in + off * kv * 128,
+                        cache_solo + s * slot_stride, solo_start, capacity, heads, kv,
+                        window ? 500000.F : 0.F, !window);
+                    op::causal_gate<<<dim3(heads, seg_lens[s]), 32, 0, stream>>>(
+                        q_solo + off * heads * 128, mode ? nullptr : (gate + off * heads * 128),
+                        cache_solo + s * slot_stride, solo_start, capacity, window, heads, kv,
+                        mode ? seg_lens[s] : 0U);
+                    check(GPU(StreamSynchronize)(stream));
+                    off += seg_lens[s];
+                }
+                if (std::memcmp(cache_batch, cache_solo, C * slot_stride * sizeof(__half)) != 0)
+                    throw std::runtime_error("batched GQA KV slab mismatch / cross-slot contamination");
+                if (std::memcmp(q_batch, q_solo, total_rows * heads * 128 * sizeof(float)) != 0)
+                    throw std::runtime_error("batched GQA attention output mismatch vs solo");
+#ifdef STRIX_PACKED_ROWS_SM120
+                namespace sm = strix::cuda::core::sm120;
+                auto* partial = buffer<sm::PartialAttention>(heads * total_rows * sm::kv_splits);
+                for (unsigned i = 0; i < total_rows * heads * 128; ++i)
+                    q_batch[i] = q_solo[i] = float(int((i * 17) % 37) - 18) * .0625F;
+                sm::split_attention_batched(q_batch, mode ? nullptr : gate, cache_batch, rpos, slot_stride,
+                    capacity, window, heads, kv, total_rows, partial, stream);
+                check(GPU(StreamSynchronize)(stream));
+                off = 0;
+                for (unsigned s = 0; s < C; ++s) {
+                    unsigned base = window ? starts[s] : (starts[s] % 40);
+                    *solo_start = base;
+                    sm::split_attention(q_solo + off * heads * 128, mode ? nullptr : (gate + off * heads * 128),
+                        cache_solo + s * slot_stride, solo_start, capacity, window, heads, kv,
+                        seg_lens[s], mode ? seg_lens[s] : 0U, partial, stream);
+                    check(GPU(StreamSynchronize)(stream));
+                    off += seg_lens[s];
+                }
+                if (std::memcmp(q_batch, q_solo, total_rows * heads * 128 * sizeof(float)) != 0)
+                    throw std::runtime_error("SM120 split_attention_batched mismatch vs solo");
+                check(GPU(Free)(partial));
+#endif
+            }
+        }
+        for (void* p : std::initializer_list<void*>{cache_batch, cache_solo, q_batch, q_solo, k_in, v_in, gate, rpos, solo_start})
+            check(GPU(Free)(p));
+    }
+
+    // 2. 128-step autoregressive GPU decode loop: C=2 & C=4 batched vs C=1 solo = 128/128 exact IDs per slot!
+    constexpr unsigned kVocab = 512, kHeads = 4, kKv = 2, kCap = 160, kWin = 48, kSteps = 128;
+    constexpr std::size_t kSlab = std::size_t{kCap} * kKv * 256;
+    auto* w_codes = buffer<unsigned>(kVocab * 512 / 8);
+    auto* w_scales = buffer<__half>(kVocab * 512 / 256);
+    auto* w_offsets = buffer<__half>(kVocab * 512 / 256);
+    unsigned rng = 42;
+    auto lcg = [&] { return rng = rng * 1664525U + 1013904223U; };
+    for (unsigned i = 0; i < kVocab * 512 / 8; ++i) w_codes[i] = lcg();
+    for (unsigned i = 0; i < kVocab * 512 / 256; ++i) {
+        w_scales[i] = __float2half(0.0625F + float(lcg() & 7U) * 0.015625F);
+        w_offsets[i] = __float2half(-7.5F + float(lcg() & 3U) * 0.25F);
+    }
+    auto run_solo_128 = [&](unsigned seed_tok, unsigned init_pos) {
+        auto* cache = buffer<__half>(static_cast<unsigned>(kSlab));
+        auto* q = buffer<float>(kHeads * 128);
+        auto* k = buffer<float>(kKv * 128);
+        auto* v = buffer<float>(kKv * 128);
+        auto* g = buffer<float>(kHeads * 128);
+        auto* logits = buffer<float>(kVocab);
+        auto* start_buf = buffer<unsigned>(1);
+        auto* argmax_buf = buffer<unsigned>(1);
+        for (std::size_t i = 0; i < kSlab; ++i) cache[i] = __float2half(0.F);
+        std::vector<unsigned> ids;
+        ids.reserve(kSteps);
+        unsigned tok = seed_tok;
+        for (unsigned step = 0; step < kSteps; ++step) {
+            *start_buf = init_pos + step;
+            for (unsigned i = 0; i < kHeads * 128; ++i) {
+                q[i] = float(int((tok * 31 + i * 7) % 41) - 20) * 0.03125F;
+                g[i] = float(int((tok * 13 + i * 5) % 17) - 8) * 0.125F;
+            }
+            for (unsigned i = 0; i < kKv * 128; ++i) {
+                k[i] = float(int((tok * 19 + i * 3) % 37) - 18) * 0.03125F;
+                v[i] = float(int((tok * 23 + i * 11) % 29) - 14) * 0.03125F;
+            }
+            op::store_heads<<<dim3(kHeads + kKv, 1), 64, 0, stream>>>(q, k, v, cache, start_buf, kCap, kHeads, kKv, 500000.F, false);
+            op::causal_gate<<<dim3(kHeads, 1), 32, 0, stream>>>(q, g, cache, start_buf, kCap, kWin, kHeads, kKv);
+            strix::weight::packed_four_tile<false, 1><<<dim3(kVocab / 4, 1), 128, 0, stream>>>(
+                reinterpret_cast<uint4*>(w_codes), w_scales, w_offsets, 1.F, q, logits, 512, 1, true);
+            op::capped_argmax<<<1, 256, 0, stream>>>(logits, kVocab, 0.19611614F, 20.F, argmax_buf);
+            check(GPU(StreamSynchronize)(stream));
+            tok = *argmax_buf;
+            ids.push_back(tok);
+        }
+        for (void* p : std::initializer_list<void*>{cache, q, k, v, g, logits, start_buf, argmax_buf})
+            check(GPU(Free)(p));
+        return ids;
+    };
+    for (unsigned C : {2U, 4U}) {
+        std::vector<unsigned> seed_toks(C), init_pos(C);
+        std::vector<std::vector<unsigned>> solo_ids(C);
+        for (unsigned s = 0; s < C; ++s) {
+            seed_toks[s] = 17 + s * 73;
+            init_pos[s] = 5 + s * 11;
+            solo_ids[s] = run_solo_128(seed_toks[s], init_pos[s]);
+        }
+        auto* cache = buffer<__half>(static_cast<unsigned>(C * kSlab));
+        auto* q = buffer<float>(C * kHeads * 128);
+        auto* k = buffer<float>(C * kKv * 128);
+        auto* v = buffer<float>(C * kKv * 128);
+        auto* g = buffer<float>(C * kHeads * 128);
+        auto* logits = buffer<float>(C * kVocab);
+        auto* rpos = buffer<op::RowPos>(C);
+        auto* argmax_buf = buffer<unsigned>(C);
+        for (std::size_t i = 0; i < C * kSlab; ++i) cache[i] = __float2half(0.F);
+        std::vector<unsigned> cur = seed_toks;
+        for (unsigned step = 0; step < kSteps; ++step) {
+            for (unsigned s = 0; s < C; ++s) {
+                rpos[s] = op::RowPos{s, init_pos[s] + step, 0U};
+                for (unsigned i = 0; i < kHeads * 128; ++i) {
+                    q[s * kHeads * 128 + i] = float(int((cur[s] * 31 + i * 7) % 41) - 20) * 0.03125F;
+                    g[s * kHeads * 128 + i] = float(int((cur[s] * 13 + i * 5) % 17) - 8) * 0.125F;
+                }
+                for (unsigned i = 0; i < kKv * 128; ++i) {
+                    k[s * kKv * 128 + i] = float(int((cur[s] * 19 + i * 3) % 37) - 18) * 0.03125F;
+                    v[s * kKv * 128 + i] = float(int((cur[s] * 23 + i * 11) % 29) - 14) * 0.03125F;
+                }
+            }
+            op::store_heads_batched<<<dim3(kHeads + kKv, C), 64, 0, stream>>>(
+                q, k, v, cache, rpos, kSlab, kCap, kHeads, kKv, 500000.F, false);
+            op::causal_gate_batched<<<dim3(kHeads, C), 32, 0, stream>>>(
+                q, g, cache, rpos, kSlab, kCap, kWin, kHeads, kKv);
+            if (C == 4) {
+                strix::weight::packed_four_tile<false, 4><<<dim3(kVocab / 4, 1), 128, 0, stream>>>(
+                    reinterpret_cast<uint4*>(w_codes), w_scales, w_offsets, 1.F, q, logits, 512, 1, true);
+            } else {
+                strix::weight::packed_four_tile<false, 1><<<dim3(kVocab / 4, C), 128, 0, stream>>>(
+                    reinterpret_cast<uint4*>(w_codes), w_scales, w_offsets, 1.F, q, logits, 512, 1, true);
+            }
+            op::capped_argmax<<<C, 256, 0, stream>>>(logits, kVocab, 0.19611614F, 20.F, argmax_buf);
+            check(GPU(StreamSynchronize)(stream));
+            for (unsigned s = 0; s < C; ++s) {
+                cur[s] = argmax_buf[s];
+                if (cur[s] != solo_ids[s][step])
+                    throw std::runtime_error("128-step batched GPU decode diverged from C=1 solo");
+            }
+        }
+        for (void* p : std::initializer_list<void*>{cache, q, k, v, g, logits, rpos, argmax_buf})
+            check(GPU(Free)(p));
+    }
+    for (void* p : std::initializer_list<void*>{w_codes, w_scales, w_offsets}) check(GPU(Free)(p));
+
+    // 3. Batched DFlash-2 shortlist_batched + select_path_batched + verify_prefix_batched at C=4 vs solo.
+    constexpr unsigned C = 4, blk = 16, small_v = 256;
+    auto* d_logits_b = buffer<float>(C * blk * small_v);
+    auto* d_logits_s = buffer<float>(C * blk * small_v);
+    auto* ids_b = buffer<unsigned>(C * 15 * 16);
+    auto* ids_s = buffer<unsigned>(C * 15 * 16);
+    auto* unary_b = buffer<float>(C * 15 * 16);
+    auto* unary_s = buffer<float>(C * 15 * 16);
+    auto* hidden = buffer<float>(C * blk * 256);
+    auto* pred = buffer<std::uint16_t>(small_v * 256);
+    auto* succ = buffer<std::uint16_t>(small_v * 256);
+    auto* toks_b = buffer<unsigned>(C * blk);
+    auto* toks_s = buffer<unsigned>(C * blk);
+    for (unsigned i = 0; i < C * blk * small_v; ++i)
+        d_logits_b[i] = d_logits_s[i] = float(int((i * 43) % 211) - 105) * 0.0625F;
+    for (unsigned i = 0; i < C * blk * 256; ++i)
+        hidden[i] = float(int((i * 19) % 31) - 15) * 0.03125F;
+    for (unsigned i = 0; i < small_v * 256; ++i) {
+        pred[i] = static_cast<std::uint16_t>(0x3c00U + ((i * 7) & 0x3ffU));
+        succ[i] = static_cast<std::uint16_t>(0x3c00U + ((i * 11) & 0x3ffU));
+    }
+    for (unsigned b = 0; b < C; ++b) {
+        toks_b[b * blk] = toks_s[b * blk] = (b * 37 + 5) % small_v;
+        for (unsigned r = 1; r < blk; ++r) toks_b[b * blk + r] = toks_s[b * blk + r] = 0;
+    }
+    draft::shortlist_batched<<<dim3(C * 15, 1), 256, 0, stream>>>(
+        d_logits_b, small_v, 1.F, 0.F, ids_b, unary_b, blk);
+    draft::select_path_batched<<<C, 512, 0, stream>>>(ids_b, unary_b, hidden, pred, succ, toks_b);
+    for (unsigned b = 0; b < C; ++b) {
+        draft::shortlist<<<15, 256, 0, stream>>>(
+            d_logits_s + b * blk * small_v, small_v, 1.F, 0.F,
+            ids_s + b * 15 * 16, unary_s + b * 15 * 16);
+        draft::select_path<<<1, 512, 0, stream>>>(
+            ids_s + b * 15 * 16, unary_s + b * 15 * 16, hidden + b * blk * 256,
+            pred, succ, toks_s + b * blk);
+    }
+    check(GPU(StreamSynchronize)(stream));
+    if (std::memcmp(toks_b, toks_s, C * blk * sizeof(unsigned)) != 0)
+        throw std::runtime_error("batched DFlash select_path mismatch vs solo");
+
+    auto* res_b = buffer<unsigned>(C * blk);
+    auto* res_s = buffer<unsigned>(blk + 1);
+    auto* offsets = buffer<unsigned>(C);
+    auto* counts = buffer<unsigned>(C);
+    auto* kept_b = buffer<unsigned>(C);
+    auto* stops = buffer<unsigned>(2);
+    stops[0] = 1; stops[1] = 250;
+    for (unsigned b = 0; b < C; ++b) {
+        offsets[b] = b * blk;
+        counts[b] = blk;
+        for (unsigned r = 0; r < blk; ++r)
+            res_b[b * blk + r] = (r < b * 3 + 2) ? toks_b[b * blk + r + 1] : 99;
+    }
+    draft::verify_prefix_batched<<<C, 1, 0, stream>>>(toks_b, res_b, offsets, counts, kept_b, stops);
+    check(GPU(StreamSynchronize)(stream));
+    for (unsigned b = 0; b < C; ++b) {
+        std::memcpy(res_s, res_b + b * blk, blk * sizeof(unsigned));
+        draft::verify_prefix<<<1, 1, 0, stream>>>(toks_b + b * blk + 1, res_s, blk, stops);
+        check(GPU(StreamSynchronize)(stream));
+        if (kept_b[b] != res_s[blk])
+            throw std::runtime_error("batched DFlash verify_prefix mismatch vs solo");
+    }
+    for (void* p : std::initializer_list<void*>{d_logits_b, d_logits_s, ids_b, ids_s, unary_b, unary_s,
+            hidden, pred, succ, toks_b, toks_s, res_b, res_s, offsets, counts, kept_b, stops})
+        check(GPU(Free)(p));
+    check(GPU(StreamDestroy)(stream));
+}
 } // namespace
 
 int main() try {
@@ -131,6 +402,7 @@ int main() try {
     check_prefill();
     check_attention();
 #endif
+    check_batched_gqa_and_dflash();
     constexpr unsigned k = 6656, n = 8, tokens = 16;
     auto* codes = buffer<unsigned>(k*n/8);
     auto* scales = buffer<__half>(k*n/256);

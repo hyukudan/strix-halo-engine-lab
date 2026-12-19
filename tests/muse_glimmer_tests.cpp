@@ -1,6 +1,8 @@
+#include "models/muse_glimmer/muse_cohort.hpp"
 #include "models/muse_glimmer/reference.hpp"
 #include "muse_glimmer_fixture.hpp"
 #include "strix/models/muse_glimmer/plan.hpp"
+#include "strix/serve/cohort_decode.hpp"
 #include "strix/spec/verify/greedy_prefix.hpp"
 #include "strix/weight/formats/packed_four.hpp"
 #include "strix/models/muse_glimmer/tp.hpp"
@@ -67,6 +69,123 @@ void loopback() {
     };
     std::jthread worker(rank, std::ref(*links.second), 1U);
     rank(*links.first, 0U);
+}
+
+// Stateful mock BatchOps proving MuseCohortDecoder + FixedKvCohort + CohortDecoder
+// matches C=1 solo 128/128 exact IDs per slot at C=2 and C=4 (plain & speculative)
+// with zero cross-slot KV contamination.
+void check_muse_cohort_exactness() {
+    using namespace strix;
+    using namespace models::muse_glimmer;
+    struct FakeOps final : BatchOps {
+        enum : unsigned { kVocab = 1024 };
+        bool draft_enabled = false;
+        unsigned max_slots_in_step = 0;
+        std::vector<std::vector<std::uint32_t>> kv;
+        std::vector<std::uint32_t> last_picks;
+
+        static std::uint32_t next_token(std::uint32_t hash, std::uint32_t pos) {
+            return ((hash * 2654435761U) ^ (pos * 40503U + 17U)) % kVocab;
+        }
+        std::uint32_t eval_row(unsigned slot, unsigned pos, std::uint32_t tok) {
+            auto& slab = kv.at(slot);
+            if (pos >= slab.size()) slab.resize(pos + 1U, 0U);
+            slab[pos] = tok;
+            std::uint32_t h = 2166136261U;
+            for (unsigned p = 0; p <= pos; ++p) h = (h ^ slab[p]) * 16777619U;
+            return next_token(h, pos);
+        }
+        void prepare_slots(unsigned slots, unsigned) override { kv.assign(slots, {}); }
+        bool has_drafter() const override { return draft_enabled; }
+        unsigned vocab_size() const override { return kVocab; }
+        unsigned context_limit() const override { return 4096U; }
+        std::uint32_t prefill_slot(unsigned slot, unsigned pos, std::span<const std::uint32_t> tokens) override {
+            std::uint32_t pick = 0;
+            for (unsigned i = 0; i < tokens.size(); ++i) pick = eval_row(slot, pos + i, tokens[i]);
+            last_picks = {pick};
+            return pick;
+        }
+        std::vector<std::uint32_t> batch_step(std::span<const SlotSegment> segments) override {
+            max_slots_in_step = std::max<unsigned>(max_slots_in_step, static_cast<unsigned>(segments.size()));
+            std::vector<std::uint32_t> out;
+            for (const auto& seg : segments)
+                for (unsigned j = 0; j < seg.tokens.size(); ++j)
+                    out.push_back(eval_row(seg.slot, seg.pos + j, seg.tokens[j]));
+            last_picks = out;
+            return out;
+        }
+        std::vector<std::uint32_t> propose_batch(std::span<const SlotProposalInput> slots) override {
+            std::vector<std::uint32_t> out;
+            out.reserve(slots.size() * 15U);
+            for (const auto& s : slots) {
+                // Deliberately match the first 3 tokens and diverge on the 4th to exercise partial accept + rollback!
+                auto saved = kv.at(s.slot);
+                std::uint32_t cur = s.anchor;
+                for (unsigned r = 0; r < 15U; ++r) {
+                    std::uint32_t pred = eval_row(s.slot, s.pos + r, cur);
+                    if (r == 3U) pred = (pred + 1U) % kVocab;
+                    out.push_back(pred);
+                    cur = pred;
+                }
+                kv.at(s.slot) = std::move(saved);
+            }
+            return out;
+        }
+        void read_logits(unsigned row, std::span<float> out) override {
+            std::fill(out.begin(), out.end(), -10.F);
+            out[last_picks.at(row)] = 10.F;
+        }
+    };
+
+    auto run = [](unsigned C, bool draft, const std::vector<std::vector<std::uint32_t>>& prompts,
+                  unsigned& max_batch_out) {
+        FakeOps ops;
+        ops.draft_enabled = draft;
+        MuseCohortConfig mcfg{C, 4096U, 16U, draft};
+        auto backend = make_muse_cohort(ops, mcfg);
+        auto cfg = muse_cohort_config(mcfg, draft);
+        serve::CohortDecoder decoder(*backend, cfg);
+        std::vector<std::vector<std::uint32_t>> outputs(prompts.size());
+        for (std::size_t i = 0; i < prompts.size(); ++i) {
+            serve::CohortRequest req;
+            req.id = i + 1U;
+            req.prompt = prompts[i];
+            req.max_tokens = 128U;
+            decoder.submit(std::move(req));
+        }
+        while (!decoder.idle()) {
+            decoder.step();
+            for (auto& res : decoder.take_finished()) {
+                require(res.error.empty(), "cohort request failed");
+                require(res.ids.size() == 128U, "cohort generated 128 tokens");
+                outputs[res.id - 1U] = std::move(res.ids);
+            }
+        }
+        max_batch_out = ops.max_slots_in_step;
+        return outputs;
+    };
+
+    const std::vector<std::vector<std::uint32_t>> prompts4 = {
+        {11, 22, 33, 44, 55},
+        {101, 202, 303, 404, 505, 606, 707},
+        {7, 8, 9},
+        {900, 800, 700, 600, 500, 400, 300, 200, 100},
+    };
+    std::vector<std::vector<std::uint32_t>> solo_ref(4);
+    for (std::size_t i = 0; i < 4; ++i) {
+        unsigned mb = 0;
+        solo_ref[i] = run(1U, false, {prompts4[i]}, mb)[0];
+    }
+    for (bool draft : {false, true}) {
+        for (unsigned C : {2U, 4U}) {
+            std::vector<std::vector<std::uint32_t>> sub(prompts4.begin(), prompts4.begin() + C);
+            unsigned max_batch = 0;
+            auto got = run(C, draft, sub, max_batch);
+            require(max_batch == C, "shared-weight batch_step must group all C active slots");
+            for (unsigned i = 0; i < C; ++i)
+                require(got[i] == solo_ref[i], "C=2/C=4 cohort tokens must match C=1 solo 128/128");
+        }
+    }
 }
 } // namespace
 
@@ -210,6 +329,7 @@ int main(int argc, char** argv) try {
     }
     require(gated(4,0) == 2,"gate");
     loopback();
+    check_muse_cohort_exactness();
     std::array<float,32> group{};
     auto kv = weight::FractionalKV::encode(group);
     require(kv.scale == 1 && kv.decode(31) == 0,"zero group");

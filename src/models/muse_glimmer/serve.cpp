@@ -5,9 +5,11 @@
 #include "strix/dist/open_transport.hpp"
 #endif
 #include <charconv>
+#include "muse_cohort.hpp"
 #include "reference.hpp"
 #include "strix/models/muse_glimmer/plan.hpp"
 #include "strix/serve/api.hpp"
+#include "strix/serve/cohort_session.hpp"
 #include "strix/serve/http_server.hpp"
 #include <fstream>
 #include <iostream>
@@ -82,7 +84,7 @@ int main(int argc, char** argv) try {
     std::filesystem::path model,draft;
     serve::HttpServerConfig http;
     bool check = false, plain = false;
-    unsigned slots = 1, rank = 0;
+    unsigned slots = 1, rank = 0, context = 16384;
     bool ranked = false, device_target = false, adaptive = false, wide = false, tensor = false;
     std::optional<WindowPrices> prices;
     std::string address, tier = "exact";
@@ -118,6 +120,7 @@ int main(int argc, char** argv) try {
         else if (arg=="--drafter") draft = value;
         else if (arg=="--port") http.port = static_cast<std::uint16_t>(number(value,65535));
         else if (arg=="--slots") slots = number(value,65535);
+        else if (arg=="--context") context = number(value,1048576);
         else if (arg=="--rank") { rank = number(value,1); ranked = true; }
         else if (arg=="--peer") address = value;
         else if (arg=="--profile") {
@@ -189,12 +192,15 @@ int main(int argc, char** argv) try {
     if (tensor && (!device_target || tier!="turbo"))
         throw std::invalid_argument("--experimental-tensor requires --device-target --profile turbo");
     auto engine = reference_engine(model,draft,peer.get(),rank,device_target,direct,adaptive,wide,prices,tensor);
+    const bool use_cohort = device_target && slots > 1 && !ranked;
     std::vector<std::unique_ptr<serve::GenerationEngine>> extra;
-    for (unsigned i=1; i<slots; ++i) extra.push_back(reference_slot(*engine));
+    if (!use_cohort)
+        for (unsigned i=1; i<slots; ++i) extra.push_back(reference_slot(*engine));
     serve::GenerationQueue queue;
     serve::ApiConfig config;
     config.model_id = "Muse-Glimmer-1.5-30B";
-    config.engine_description = device_target ? "Muse experimental GPU target" : "Muse reference, host attention and GPU projections";
+    config.engine_description = use_cohort ? "Muse GPU shared-weight cohort"
+        : device_target ? "Muse experimental GPU target" : "Muse reference, host attention and GPU projections";
     config.default_temperature = 0;
     config.http_slots = slots;
     config.profile_name = tier;
@@ -215,14 +221,35 @@ int main(int argc, char** argv) try {
     config.output_parser = [](const std::string& text,bool,const serve::Json& tools) {
         return parse_turn(text,tools);
     };
-    serve::ApiService api(config,bpe,queue,engine->context_tokens(),engine->supports_sampling());
+    using CohortBackendPtr = std::unique_ptr<serve::FixedKvCohort<MuseCohortDecoder<BatchOps>>>;
+    CohortBackendPtr cohort_backend;
+    std::unique_ptr<serve::CohortSession> cohort_session;
+    std::uint64_t api_context = engine->context_tokens();
+    if (use_cohort) {
+        auto* ops = batch_ops(*engine);
+        if (!ops) throw std::logic_error("Muse engine missing BatchOps");
+        MuseCohortConfig mcfg{slots, context, 16U, !draft.empty()};
+        cohort_backend = make_muse_cohort(*ops, mcfg);
+        auto cohort_cfg = muse_cohort_config(mcfg, ops->has_drafter());
+        cohort_session = std::make_unique<serve::CohortSession>(queue, *cohort_backend, std::move(cohort_cfg));
+        cohort_session->configure_api(config);
+        api_context = context;
+    }
+    serve::ApiService api(config,bpe,queue,api_context,engine->supports_sampling());
     serve::HttpServer server(http,[&](const auto& req,auto& res) { api.handle(req,res); });
     server.listen();
     std::cout << config.engine_description << " listening on " << server.port() << std::endl;
     std::vector<std::jthread> workers;
     try {
-        workers.emplace_back([&] { queue.run(*engine); });
-        for (auto& slot : extra) workers.emplace_back([&,ptr=slot.get()] { queue.run(*ptr); });
+        if (cohort_session) {
+            workers.emplace_back([&] {
+                try { cohort_session->runtime().run(); }
+                catch (...) { queue.shutdown(); }
+            });
+        } else {
+            workers.emplace_back([&] { queue.run(*engine); });
+            for (auto& slot : extra) workers.emplace_back([&,ptr=slot.get()] { queue.run(*ptr); });
+        }
         server.serve();
     }
     catch (...) { queue.shutdown(); throw; }

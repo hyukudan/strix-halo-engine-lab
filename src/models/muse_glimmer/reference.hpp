@@ -162,11 +162,38 @@ struct ReferenceCache {
     }
 };
 
+struct SlotSegment {
+    unsigned slot = 0;
+    unsigned pos = 0;
+    std::span<const std::uint32_t> tokens;
+};
+
+struct SlotProposalInput {
+    unsigned slot = 0;
+    unsigned pos = 0;
+    std::uint32_t anchor = 0;
+};
+
+class BatchOps {
+public:
+    virtual ~BatchOps() = default;
+    virtual void prepare_slots(unsigned slots, unsigned context) = 0;
+    virtual bool has_drafter() const = 0;
+    virtual unsigned vocab_size() const = 0;
+    virtual unsigned context_limit() const = 0;
+    virtual std::uint32_t prefill_slot(unsigned slot, unsigned pos,
+                                       std::span<const std::uint32_t> tokens) = 0;
+    virtual std::vector<std::uint32_t> batch_step(std::span<const SlotSegment> segments) = 0;
+    virtual std::vector<std::uint32_t> propose_batch(std::span<const SlotProposalInput> slots) = 0;
+    virtual void read_logits(unsigned row, std::span<float> out) = 0;
+};
+
 std::unique_ptr<serve::GenerationEngine> reference_engine(const std::filesystem::path& target,
                                                          const std::filesystem::path& draft,
                                                          dist::Transport* peer = nullptr, unsigned rank = 0, bool device_target = false,
                                                          dist::DeviceExchange* direct = nullptr, bool adaptive = false, bool wide = false,
                                                          std::optional<WindowPrices> prices = std::nullopt, bool tensor = false);
 std::unique_ptr<serve::GenerationEngine> reference_slot(serve::GenerationEngine& engine);
+BatchOps* batch_ops(serve::GenerationEngine& engine);
 void run_peer(serve::GenerationEngine& engine);
 }

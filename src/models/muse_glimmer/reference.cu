@@ -125,7 +125,7 @@ void activation(std::span<float> row, bool nv, float global) {
     }
 }
 
-class Engine final : public serve::GenerationEngine, public df::Target {
+class Engine final : public serve::GenerationEngine, public df::Target, public BatchOps {
     // Mark probes in the row count so the ordinary wire layout is unchanged.
     // Older followers reject the oversized width instead of advancing KV.
     static constexpr unsigned probe_flag=1U<<31, plain_flag=1U<<30, selector_flag=1U<<29;
@@ -291,18 +291,23 @@ class Engine final : public serve::GenerationEngine, public df::Target {
     }
 
     struct Workspace {
-        gpu::Buffer<unsigned> command{scratch+1}, result{scratch+1}, stops{vocab+1};
-        gpu::Buffer<float> x{scratch*hidden}, y{scratch*hidden}, q{scratch*4096}, k{scratch*1024},
-            v{scratch*1024}, gate{scratch*19968}, up{scratch*19968}, taps{scratch*hidden*5};
-        gpu::Buffer<float> filtered{scratch*hidden}, delta{block*1664}, selector{block*256}, unary{block*16};
-        gpu::Buffer<unsigned> candidates{block*16}, failure{1};
-        gpu::Buffer<float> chunk_scores{15*df::packed::chunks*16};
-        gpu::Buffer<unsigned> chunk_ids{15*df::packed::chunks*16};
-        gpu::Buffer<float> edges{15*16*16};
+        unsigned num_slots;
+        unsigned max_rows;
+        unsigned capacity;
+        std::size_t slot_kv_stride;
+        std::size_t slot_draft_stride;
+        gpu::Buffer<unsigned> command, result, stops;
+        gpu::Buffer<strix::exec::dense_step::RowPos> row_pos;
+        gpu::Buffer<float> x, y, q, k, v, gate, up, taps;
+        gpu::Buffer<float> filtered, delta, selector, unary;
+        gpu::Buffer<unsigned> candidates, failure;
+        gpu::Buffer<float> chunk_scores;
+        gpu::Buffer<unsigned> chunk_ids;
+        gpu::Buffer<float> edges;
+        gpu::Buffer<float> batch_input, batch_output;
         // K-major fragment packing cannot alias the quantized input.
         gpu::Buffer<float> fragments;
         gpu::Buffer<__half> draft_cache;
-        unsigned capacity;
         gpu::Buffer<__half> kv;
 #if defined(__HIPCC__)
         dist::MappedReduction::Graph direct_plain, direct_single, direct_four, direct_verify, direct_speculative, direct_spec_four;
@@ -319,10 +324,41 @@ class Engine final : public serve::GenerationEngine, public df::Target {
         // it distinct from a target-only replay at the same width.
         std::array<gpu::BasicStepGraph<>,block> partial_verify, partial_speculative;
 #endif
-        explicit Workspace(unsigned length, bool draft, bool wmma, bool tensor=false, bool sharded_draft=false)
-            : fragments(wmma?scratch*hidden*5:0), draft_cache(draft?5*(2048+scratch)*(sharded_draft?1024U:2048U):0), capacity(length), kv((39ULL*(2048+scratch)+13ULL*length)*512)
+        static std::size_t fragment_floats(unsigned rows, unsigned slots, bool wmma) {
+            if (!wmma) return 0;
+            std::size_t need = std::size_t{rows} * hidden * 5;
+#if defined(__HIPCC__)
+            need = std::max(need, std::size_t{32} * slots * block * strix::exec::dense_step::gate_workspace);
+#else
+            (void)slots;
+#endif
+            return need;
+        }
+        explicit Workspace(unsigned length, bool draft, bool wmma, bool tensor=false, bool sharded_draft=false, unsigned slots=1)
+            : num_slots(slots),
+              max_rows(std::max(scratch, slots*block)),
+              capacity(length),
+              slot_kv_stride((39ULL*(2048+scratch)+13ULL*length)*512ULL),
+              slot_draft_stride(draft ? 5ULL*(2048+scratch)*(sharded_draft?1024ULL:2048ULL) : 0ULL),
+              command(max_rows+1), result(max_rows+1), stops(vocab+1),
+              row_pos(slots>1 ? max_rows : 0),
+              x(std::size_t{max_rows}*hidden), y(std::size_t{max_rows}*hidden),
+              q(std::size_t{max_rows}*4096), k(std::size_t{max_rows}*1024),
+              v(std::size_t{max_rows}*1024), gate(std::size_t{max_rows}*19968),
+              up(std::size_t{max_rows}*19968), taps(std::size_t{max_rows}*hidden*5),
+              filtered(std::size_t{max_rows}*hidden), delta(std::size_t{slots}*block*1664),
+              selector(std::size_t{slots}*block*256), unary(std::size_t{slots}*block*16),
+              candidates(std::size_t{slots}*block*16), failure(1),
+              chunk_scores(std::size_t{slots}*15*df::packed::chunks*16),
+              chunk_ids(std::size_t{slots}*15*df::packed::chunks*16),
+              edges(15*16*16),
+              batch_input(slots>1 && max_rows>scratch ? std::size_t{max_rows}*33280 : 0ULL),
+              batch_output(slots>1 ? std::size_t{slots}*block*vocab : 0ULL),
+              fragments(fragment_floats(max_rows,slots,wmma)),
+              draft_cache(draft ? std::size_t{slots}*slot_draft_stride : 0ULL),
+              kv(std::size_t{slots}*slot_kv_stride)
 #ifdef STRIX_PACKED_ROWS_SM120
-            , partial(tensor ? 32*block*strix::cuda::core::sm120::kv_splits : 0)
+            , partial(tensor ? 32ULL*slots*block*strix::cuda::core::sm120::kv_splits : 0ULL)
 #endif
             { (void)tensor; }
     };
@@ -1228,6 +1264,420 @@ public:
         stats.engine_extra.emplace_back(device_target_?"target_graph_launches":"projection_graph_launches",std::to_string(graph_launches_));
         return stats;
     }
+
+    // ---- Shared-weight multi-slot BatchOps (slots > 1 on --device-target, !ranked) ----
+    void linear_batched(const std::string& name, float* src, float* dst, unsigned width,
+                        unsigned n, unsigned count, bool split=false, bool assistant_matrix=false) {
+        namespace op = strix::exec::dense_step;
+        auto& w = *work_;
+        const auto stream = stream_.get();
+        const bool nv = plan_.nvfp4;
+        auto& matrix = assistant_matrix ? *packed_draft_ : model_;
+        auto& globals = assistant_matrix ? draft_scales_ : scales_;
+        float global = !assistant_matrix && nv && name.find(".mlp.") != name.npos ? scales_.at(name+".input_scale") : 0.F;
+        float* scratch_in = w.batch_input.data() ? w.batch_input.data() : input_.data();
+#ifdef STRIX_PACKED_ROWS_SM120
+        if (tensor_ && nv && !global) global = 0x1p-8F;
+        if (global > 0 && n % 64 == 0 && width % 64 == 0) {
+            auto packed = reinterpret_cast<unsigned char*>(scratch_in);
+            auto blocks = packed + std::size_t{count} * width / 2;
+            strix::cuda::core::nvfp4::sm120::pack_groups<<<(count*width/2+127)/128,128,0,stream>>>(
+                src, packed, blocks, count*width/2, global);
+            if (w.lt && w.lt->project(matrix.tensor(name+".weight").data(),
+                matrix.tensor(name+".weight_scale").data(), packed, blocks, dst, n, width, count,
+                global * globals.at(name+".weight_scale_2"), stream)) return;
+            strix::cuda::core::nvfp4::sm120::project_four<true>(
+                reinterpret_cast<const unsigned*>(matrix.tensor(name+".weight").data()),
+                matrix.tensor(name+".weight_scale").data(), nullptr, packed,
+                reinterpret_cast<const unsigned*>(blocks), dst, n, width, count, 1,
+                global * globals.at(name+".weight_scale_2"), stream);
+            return;
+        }
+#endif
+        if (!assistant_matrix && (!nv || global > 0)) {
+            unsigned group = nv ? 16 : width;
+            op::quantize<<<count*width/group, nv ? 16 : 256, 0, stream>>>(src, scratch_in, group, global);
+            src = scratch_in;
+        }
+        const auto* codes_ptr = matrix.tensor(name + (nv ? ".weight" : ".weight_packed")).data();
+        const auto* scale_ptr = matrix.tensor(name + ".weight_scale").data();
+        const auto* offset_ptr = nv ? nullptr : matrix.tensor(name + ".weight_offset").data();
+        auto codes = reinterpret_cast<const uint4*>(codes_ptr);
+#ifdef STRIX_PACKED_ROWS_SM120
+        if (tensor_ && !nv && n % 64 == 0 && width % (split ? 512 : 256) == 0) {
+            strix::cuda::core::nvfp4::sm120::project_four<false>(
+                reinterpret_cast<const unsigned*>(codes), scale_ptr,
+                reinterpret_cast<const __half*>(offset_ptr),
+                src, nullptr, dst, n, width, count, split ? 2 : 1, 1.F, stream);
+            return;
+        }
+#endif
+        auto launch = [&]<bool Nv, int R>(unsigned begin, unsigned take) {
+            weight::packed_four_tile<Nv, R><<<dim3(n/4, take/R), 128, 0, stream>>>(
+                codes, scale_ptr, Nv ? nullptr : reinterpret_cast<const __half*>(offset_ptr),
+                Nv ? globals.at(name+".weight_scale_2") : 1.F,
+                src + std::size_t{begin} * width, dst + std::size_t{begin} * n,
+                width, split && !Nv ? 2 : 1, true);
+        };
+        const unsigned full = count - count % 4;
+        if (nv) {
+            if (full) launch.template operator()<true, 4>(0, full);
+            if (count > full) launch.template operator()<true, 1>(full, count - full);
+        } else {
+#if defined(__HIPCC__)
+            const unsigned parts = split ? 2 : 1;
+            if (wmma_ && count > 0 && n % 64 == 0 && width % (256 * parts) == 0) {
+                weight::fractional_fragments<<<count*width/256, 16, 0, stream>>>(src, w.fragments.data(), width);
+                weight::launch_fractional_wmma(
+                    reinterpret_cast<const unsigned*>(codes), reinterpret_cast<const __half*>(scale_ptr),
+                    reinterpret_cast<const __half*>(offset_ptr),
+                    w.fragments.data(), dst, width, count, parts, true, n, stream);
+            } else
+#endif
+            {
+                if (full) launch.template operator()<false, 4>(0, full);
+                if (count > full) launch.template operator()<false, 1>(full, count - full);
+            }
+        }
+    }
+
+    void assistant_context_batched(unsigned count) {
+        namespace op = strix::exec::dense_step;
+        auto& w = *work_;
+        const auto stream = stream_.get();
+        auto bits = [&](const std::string& key) {
+            return reinterpret_cast<const unsigned short*>(packed_draft_->tensor(key).data());
+        };
+        constexpr unsigned d_kv = 8U;
+        constexpr unsigned slots_cap = 2048 + scratch;
+        linear_batched("fc", w.taps.data(), w.x.data(), 5*hidden, hidden, count, false, true);
+        op::norm<<<count, 256, 0, stream>>>(w.x.data(), w.y.data(), bits("hidden_norm.weight"),
+            hidden, draft_config_.eps, false, false, 1);
+        for (unsigned l = 0; l < 5; ++l) {
+            auto att = "layers." + std::to_string(l) + ".self_attn.";
+            linear_batched(att+"k_proj", w.y.data(), w.k.data(), hidden, d_kv*128, count, false, true);
+            linear_batched(att+"v_proj", w.y.data(), w.v.data(), hidden, d_kv*128, count, false, true);
+            op::norm<<<count*d_kv, 128, 0, stream>>>(w.k.data(), w.k.data(), bits(att+"k_norm.weight"),
+                128, draft_config_.eps, false, false, 1);
+            auto cache = w.draft_cache.data() + std::size_t{l} * slots_cap * (d_kv * 256);
+            op::store_heads_batched<<<dim3(d_kv, count), 64, 0, stream>>>(
+                w.q.data(), w.k.data(), w.v.data(), cache, w.row_pos.data(), w.slot_draft_stride,
+                slots_cap, 0, d_kv, draft_config_.rope_theta, false);
+        }
+    }
+
+    void target_layers_batched(unsigned total_rows, std::optional<unsigned> solo_slot = std::nullopt) {
+        namespace op = strix::exec::dense_step;
+        auto& w = *work_;
+        const auto stream = stream_.get();
+        const bool nv = plan_.nvfp4;
+        auto ptr = [&](const std::string& name) { return model_.tensor(name).data(); };
+        auto offsets = [&](const std::string& name) {
+            return nv ? nullptr : reinterpret_cast<const __half*>(ptr(name+".weight_offset"));
+        };
+        auto outer = [&](const std::string& name) { return nv ? scales_.at(name+".weight_scale_2") : 1.F; };
+        auto norm = [&](const std::string& name, bool post = false, bool centered = true) {
+            auto weights = reinterpret_cast<const unsigned short*>(ptr(name+".weight"));
+            op::norm<<<total_rows, 256, 0, stream>>>(post ? w.y.data() : w.x.data(),
+                post ? w.x.data() : w.y.data(), weights, hidden, post ? 1e-8F : 1e-5F, centered, post, 1);
+        };
+        auto embed_name = std::string(root) + "embed_tokens";
+        op::embedding<<<dim3(hidden/256, total_rows), 256, 0, stream>>>(
+            w.command.data() + 1, ptr(embed_name + (nv ? ".weight" : ".weight_packed")),
+            ptr(embed_name + ".weight_scale"), offsets(embed_name), outer(embed_name), w.x.data(), hidden);
+        op::norm<<<total_rows, 256, 0, stream>>>(w.x.data(), w.x.data(), nullptr, hidden, 1e-5F, false, false, 1);
+
+        constexpr unsigned heads = 32, kv = 2, ff = 19968;
+        auto cache = w.kv.data();
+        for (unsigned l = 0; l < 52; ++l) {
+            const auto& layer = plan_.layers[l];
+            const auto prefix = std::string(root) + "layers." + std::to_string(l) + ".";
+            const auto att = prefix + "self_attn.";
+            norm(prefix + "input_layernorm");
+            linear_batched(att + "q_proj", w.y.data(), w.q.data(), hidden, heads*128, total_rows);
+            linear_batched(att + "k_proj", w.y.data(), w.k.data(), hidden, kv*128, total_rows);
+            linear_batched(att + "v_proj", w.y.data(), w.v.data(), hidden, kv*128, total_rows);
+            linear_batched(att + "gate_proj", w.y.data(), w.gate.data(), hidden, heads*128, total_rows);
+            op::norm<<<total_rows*heads, 128, 0, stream>>>(w.q.data(), w.q.data(), nullptr, 128, 1e-5F, false, false, 3.87F);
+            op::norm<<<total_rows*kv, 128, 0, stream>>>(w.k.data(), w.k.data(), nullptr, 128, 1e-5F, false, false, 1);
+            unsigned capacity = layer.window ? layer.window + scratch : w.capacity;
+            op::store_heads_batched<<<dim3(heads+kv, total_rows), 64, 0, stream>>>(
+                w.q.data(), w.k.data(), w.v.data(), cache, w.row_pos.data(), w.slot_kv_stride,
+                capacity, heads, kv, layer.theta, !nv && !layer.window);
+#if defined(__HIPCC__)
+            if (solo_slot && wide_ && total_rows >= 16 && total_rows % 16 == 0)
+                op::causal_gate<4, 4><<<dim3(heads, total_rows/16), 128, 0, stream>>>(
+                    w.q.data(), w.gate.data(), cache + std::size_t{*solo_slot} * w.slot_kv_stride,
+                    w.command.data(), capacity, layer.window, heads, kv);
+            else if (wmma_ && total_rows <= w.num_slots * block)
+                op::split_gate_batched(w.q.data(), w.gate.data(), cache, w.row_pos.data(), w.slot_kv_stride,
+                    capacity, layer.window, heads, kv, total_rows, w.fragments.data(), stream);
+            else
+#endif
+#ifdef STRIX_PACKED_ROWS_SM120
+            if (solo_slot && tensor_ && wide_ && total_rows >= 64)
+                strix::cuda::core::sm120::tensor_attention<<<dim3(heads, (total_rows+63)/64), 128, 0, stream>>>(
+                    w.q.data(), w.gate.data(), cache + std::size_t{*solo_slot} * w.slot_kv_stride,
+                    w.command.data(), capacity, layer.window, heads, kv, total_rows);
+            else if (solo_slot && wide_ && total_rows >= 64)
+                strix::cuda::core::sm120::causal_rows<<<dim3(heads, (total_rows+15)/16), 256, 0, stream>>>(
+                    w.q.data(), w.gate.data(), cache + std::size_t{*solo_slot} * w.slot_kv_stride,
+                    w.command.data(), capacity, layer.window, heads, kv, total_rows);
+            else if (tensor_ && total_rows <= w.num_slots * block)
+                strix::cuda::core::sm120::split_attention_batched(
+                    w.q.data(), w.gate.data(), cache, w.row_pos.data(), w.slot_kv_stride,
+                    capacity, layer.window, heads, kv, total_rows, w.partial.data(), stream);
+            else
+#endif
+            op::causal_gate_batched<<<dim3(heads, total_rows), 32, 0, stream>>>(
+                w.q.data(), w.gate.data(), cache, w.row_pos.data(), w.slot_kv_stride,
+                capacity, layer.window, heads, kv);
+            cache += std::size_t{capacity} * 512;
+            linear_batched(att + "o_proj", w.q.data(), w.y.data(), heads*128, hidden, total_rows, true);
+            norm(prefix + "post_attention_layernorm", true);
+            norm(prefix + "pre_feedforward_layernorm");
+            linear_batched(prefix + "mlp.gate_proj", w.y.data(), w.gate.data(), hidden, ff, total_rows);
+            linear_batched(prefix + "mlp.up_proj", w.y.data(), w.up.data(), hidden, ff, total_rows);
+            op::swiglu<<<total_rows*ff/256, 256, 0, stream>>>(w.gate.data(), w.up.data());
+            linear_batched(prefix + "mlp.down_proj", w.gate.data(), w.y.data(), ff, hidden, total_rows, true);
+            norm(prefix + "post_feedforward_layernorm", true);
+            if (packed_draft_ && l % 12 == 1)
+                op::store_tap<<<dim3((hidden+255)/256, total_rows), 256, 0, stream>>>(
+                    w.taps.data() + (l/12)*hidden, w.x.data(), hidden, 5*hidden);
+        }
+    }
+
+    void prepare_slots(unsigned slots, unsigned context) override {
+        if (!device_target_ || peer_)
+            throw std::invalid_argument("Muse batched cohort requires single-rank --device-target");
+        if (slots == 0 || context == 0 || context > context_tokens())
+            throw std::invalid_argument("Muse batched cohort: invalid slots or context");
+        work_ = std::make_unique<Workspace>(std::max(4096U, context), bool(packed_draft_), wmma_, tensor_, false, slots);
+#ifdef STRIX_PACKED_ROWS_SM120
+        if (wide_ && tensor_ && plan_.nvfp4 && !work_->lt) {
+            using Plans = strix::cuda::core::nvfp4::sm120::FourLtRows;
+            work_->lt.reset(new Plans(prompt_tile, {{4096,hidden},{256,hidden},{hidden,4096},
+                {19968,hidden},{hidden,19968},{hidden,5*hidden},{1024,hidden}}));
+        }
+#endif
+    }
+
+    bool has_drafter() const override { return bool(packed_draft_); }
+    unsigned vocab_size() const override { return vocab; }
+    unsigned context_limit() const override { return work_ ? work_->capacity : 16384U; }
+
+    std::uint32_t prefill_slot(unsigned slot, unsigned pos,
+                               std::span<const std::uint32_t> tokens) override {
+        namespace op = strix::exec::dense_step;
+        if (poisoned_) throw std::runtime_error("Muse device stream failed");
+        if (!work_ || slot >= work_->num_slots) throw std::invalid_argument("Muse prefill_slot: invalid slot");
+        if (tokens.empty() || pos + tokens.size() > work_->capacity)
+            throw std::invalid_argument("Muse prefill_slot: prompt out of bounds");
+        auto& w = *work_;
+        const auto stream = stream_.get();
+        gpu::StreamDrainOnError drain(stream, poisoned_);
+        std::vector<unsigned> cmd;
+        std::vector<op::RowPos> rpos;
+        std::uint32_t next_id = 0;
+        unsigned done = 0;
+        while (done < tokens.size()) {
+            const unsigned left = static_cast<unsigned>(tokens.size()) - done;
+            const unsigned count = wide_ ? moe_prompt_pass::next_pass(left, prompt_tile)
+                                         : std::min(block, left);
+            const unsigned cur = pos + done;
+            cmd.resize(count + 1);
+            cmd[0] = cur;
+            rpos.resize(count);
+            for (unsigned r = 0; r < count; ++r) {
+                const unsigned tok = tokens[done + r];
+                if (tok >= vocab) throw std::invalid_argument("Muse token");
+                cmd[r + 1] = tok;
+                rpos[r] = op::RowPos{slot, cur + r, 0};
+            }
+            gpu::copy(w.command.data(), cmd.data(), cmd.size() * sizeof(unsigned), gpu::host_to_device, stream);
+            gpu::copy(w.row_pos.data(), rpos.data(), rpos.size() * sizeof(op::RowPos), gpu::host_to_device, stream);
+            target_layers_batched(count, slot);
+            if (done + count == tokens.size()) {
+                float* logits_out = w.batch_output.data() ? w.batch_output.data() : output_.data();
+                auto weights = reinterpret_cast<const unsigned short*>(model_.tensor(std::string(root)+"norm.weight").data());
+                op::norm<<<count, 256, 0, stream>>>(w.x.data(), w.y.data(), weights, hidden, 1e-5F, false, false, 1);
+                linear_batched("lm_head", w.y.data() + std::size_t{count - 1} * hidden,
+                    logits_out, hidden, vocab, 1);
+                op::capped_argmax<<<1, 256, 0, stream>>>(logits_out, vocab, plan_.multiplier, plan_.cap, w.result.data());
+            }
+            if (packed_draft_) assistant_context_batched(count);
+            done += count;
+        }
+        gpu::copy(&next_id, w.result.data(), sizeof(next_id), gpu::device_to_host, stream);
+        gpu::synchronize(stream);
+        return next_id;
+    }
+
+    std::vector<std::uint32_t> batch_step(std::span<const SlotSegment> segments) override {
+        namespace op = strix::exec::dense_step;
+        if (poisoned_) throw std::runtime_error("Muse device stream failed");
+        if (!work_ || segments.empty()) throw std::invalid_argument("Muse batch_step: empty segments");
+        auto& w = *work_;
+        std::vector<unsigned> toks;
+        std::vector<op::RowPos> rpos;
+        for (const auto& seg : segments) {
+            if (seg.slot >= w.num_slots || seg.tokens.empty() || seg.pos + seg.tokens.size() > w.capacity)
+                throw std::invalid_argument("Muse batch_step: invalid segment bounds");
+            for (unsigned j = 0; j < seg.tokens.size(); ++j) {
+                if (seg.tokens[j] >= vocab) throw std::invalid_argument("Muse token");
+                toks.push_back(seg.tokens[j]);
+                rpos.push_back(op::RowPos{seg.slot, seg.pos + j, 0});
+            }
+        }
+        const unsigned total_rows = static_cast<unsigned>(toks.size());
+        if (total_rows > w.max_rows) throw std::invalid_argument("Muse batch_step: rows exceed workspace");
+        const auto stream = stream_.get();
+        gpu::StreamDrainOnError drain(stream, poisoned_);
+        gpu::copy(w.command.data() + 1, toks.data(), toks.size() * sizeof(unsigned), gpu::host_to_device, stream);
+        gpu::copy(w.row_pos.data(), rpos.data(), rpos.size() * sizeof(op::RowPos), gpu::host_to_device, stream);
+        target_layers_batched(total_rows);
+        float* logits_out = w.batch_output.data() ? w.batch_output.data() : output_.data();
+        auto weights = reinterpret_cast<const unsigned short*>(model_.tensor(std::string(root)+"norm.weight").data());
+        op::norm<<<total_rows, 256, 0, stream>>>(w.x.data(), w.y.data(), weights, hidden, 1e-5F, false, false, 1);
+        linear_batched("lm_head", w.y.data(), logits_out, hidden, vocab, total_rows);
+        op::capped_argmax<<<total_rows, 256, 0, stream>>>(logits_out, vocab, plan_.multiplier, plan_.cap, w.result.data());
+        if (packed_draft_) assistant_context_batched(total_rows);
+        std::vector<std::uint32_t> out(total_rows);
+        gpu::copy(out.data(), w.result.data(), out.size() * sizeof(unsigned), gpu::device_to_host, stream);
+        gpu::synchronize(stream);
+        return out;
+    }
+
+    std::vector<std::uint32_t> propose_batch(std::span<const SlotProposalInput> slots) override {
+        namespace op = strix::exec::dense_step;
+        if (poisoned_) throw std::runtime_error("Muse device stream failed");
+        if (!work_ || !packed_draft_) throw std::invalid_argument("Muse propose_batch: drafter unavailable");
+        auto& w = *work_;
+        const unsigned batch = static_cast<unsigned>(slots.size());
+        if (batch == 0 || batch > w.num_slots) throw std::invalid_argument("Muse propose_batch: invalid batch size");
+        const unsigned total_rows = batch * block;
+        std::vector<unsigned> toks(total_rows, draft_config_.mask_token);
+        std::vector<op::RowPos> rpos(total_rows);
+        for (unsigned b = 0; b < batch; ++b) {
+            if (slots[b].slot >= w.num_slots || slots[b].anchor >= vocab)
+                throw std::invalid_argument("Muse propose_batch: invalid slot or anchor");
+            toks[b * block] = slots[b].anchor;
+            const unsigned end_pos = slots[b].pos + block;
+            for (unsigned r = 0; r < block; ++r)
+                rpos[b * block + r] = op::RowPos{slots[b].slot, slots[b].pos + r, end_pos};
+        }
+        const auto stream = stream_.get();
+        const bool nv = plan_.nvfp4;
+        gpu::StreamDrainOnError drain(stream, poisoned_);
+        gpu::copy(w.command.data() + 1, toks.data(), toks.size() * sizeof(unsigned), gpu::host_to_device, stream);
+        gpu::copy(w.row_pos.data(), rpos.data(), rpos.size() * sizeof(op::RowPos), gpu::host_to_device, stream);
+        auto ptr = [&](const std::string& name) { return model_.tensor(name).data(); };
+        auto offsets = [&](const std::string& name) {
+            return nv ? nullptr : reinterpret_cast<const __half*>(ptr(name+".weight_offset"));
+        };
+        auto outer = [&](const std::string& name) { return nv ? scales_.at(name+".weight_scale_2") : 1.F; };
+        auto bits = [&](const std::string& key) {
+            return reinterpret_cast<const unsigned short*>(packed_draft_->tensor(key).data());
+        };
+        auto dense = [&](const std::string& key, float* src, float* dst, unsigned n) {
+            if (wmma_ && total_rows % 8 == 0)
+                df::packed::linear<8><<<dim3(n/4, total_rows/8), 128, 0, stream>>>(bits(key), src, dst, hidden);
+            else
+                df::packed::linear<<<dim3(n/4, total_rows), 128, 0, stream>>>(bits(key), src, dst, hidden);
+        };
+        auto normalize_draft = [&](const std::string& key, float* src, float* dst, unsigned heads = 1) {
+            op::norm<<<total_rows*heads, heads == 1 ? 256 : 128, 0, stream>>>(src, dst, bits(key+".weight"),
+                heads == 1 ? hidden : 128, draft_config_.eps, false, false, 1);
+        };
+        auto embed_name = std::string(root) + "embed_tokens";
+        op::embedding<<<dim3(hidden/256, total_rows), 256, 0, stream>>>(
+            w.command.data() + 1, ptr(embed_name + (nv ? ".weight" : ".weight_packed")),
+            ptr(embed_name + ".weight_scale"), offsets(embed_name), outer(embed_name), w.x.data(), hidden);
+        constexpr unsigned d_heads = 32U, d_kv = 8U, d_ff = 19968U;
+        constexpr unsigned slots_cap = 2048 + scratch;
+        for (unsigned l = 0; l < 5; ++l) {
+            auto prefix = "layers." + std::to_string(l) + ".";
+            auto att = prefix + "self_attn.";
+            auto conv = [&](const std::string& key, bool post) {
+                if (!post) dense(key + "kernel_projection.weight", w.y.data(), w.delta.data(), 1664);
+                df::packed::filter_batched<<<dim3(block*hidden/256, batch), 256, 0, stream>>>(
+                    {w.y.data(), bits(key + "base_kernel"), w.delta.data(), w.filtered.data(), hidden, 2, 16, unsigned(post)},
+                    block, 1664, post ? w.x.data() : nullptr);
+            };
+            normalize_draft(prefix + "input_layernorm", w.x.data(), w.y.data());
+            conv(prefix + "attention_conv.", false);
+            float* src = w.filtered.data();
+            linear_batched(att + "q_proj", src, w.q.data(), hidden, d_heads*128, total_rows, false, true);
+            normalize_draft(att + "q_norm", w.q.data(), w.q.data(), d_heads);
+            linear_batched(att + "k_proj", src, w.k.data(), hidden, d_kv*128, total_rows, false, true);
+            linear_batched(att + "v_proj", src, w.v.data(), hidden, d_kv*128, total_rows, false, true);
+            normalize_draft(att + "k_norm", w.k.data(), w.k.data(), d_kv);
+            auto cache = w.draft_cache.data() + std::size_t{l} * slots_cap * (d_kv * 256);
+            op::store_heads_batched<<<dim3(d_heads+d_kv, total_rows), 64, 0, stream>>>(
+                w.q.data(), w.k.data(), w.v.data(), cache, w.row_pos.data(), w.slot_draft_stride,
+                slots_cap, d_heads, d_kv, draft_config_.rope_theta, false);
+#if defined(__HIPCC__)
+            if (wmma_)
+                op::split_gate_batched(w.q.data(), nullptr, cache, w.row_pos.data(), w.slot_draft_stride,
+                    slots_cap, 2048, d_heads, d_kv, total_rows, w.fragments.data(), stream);
+            else
+#endif
+#ifdef STRIX_PACKED_ROWS_SM120
+            if (tensor_)
+                strix::cuda::core::sm120::split_attention_batched(
+                    w.q.data(), nullptr, cache, w.row_pos.data(), w.slot_draft_stride,
+                    slots_cap, 2048, d_heads, d_kv, total_rows, w.partial.data(), stream);
+            else
+#endif
+            op::causal_gate_batched<<<dim3(d_heads, total_rows), 32, 0, stream>>>(
+                w.q.data(), nullptr, cache, w.row_pos.data(), w.slot_draft_stride,
+                slots_cap, 2048, d_heads, d_kv);
+            linear_batched(att + "o_proj", w.q.data(), w.y.data(), d_heads*128, hidden, total_rows, false, true);
+            conv(prefix + "attention_conv.", true);
+            normalize_draft(prefix + "post_attention_layernorm", w.x.data(), w.y.data());
+            conv(prefix + "mlp_conv.", false);
+            linear_batched(prefix + "mlp.gate_proj", src, w.gate.data(), hidden, d_ff, total_rows, false, true);
+            linear_batched(prefix + "mlp.up_proj", src, w.up.data(), hidden, d_ff, total_rows, false, true);
+            op::swiglu<<<total_rows*d_ff/256, 256, 0, stream>>>(w.gate.data(), w.up.data());
+            linear_batched(prefix + "mlp.down_proj", w.gate.data(), w.y.data(), d_ff, hidden, total_rows, false, true);
+            conv(prefix + "mlp_conv.", true);
+        }
+        normalize_draft("norm", w.x.data(), w.y.data());
+        float* logits_out = w.batch_output.data() ? w.batch_output.data() : output_.data();
+        linear_batched("lm_head", w.y.data(), logits_out, hidden, vocab, total_rows);
+        dense("candidate_selector.hidden_projection.weight", w.y.data(), w.selector.data(), 256);
+        const unsigned draft_rows = batch * (block - 1);
+        if (wmma_) {
+            df::packed::shortlist_batched<<<dim3(draft_rows, df::packed::chunks), 256, 0, stream>>>(
+                logits_out, vocab, 1.F, 0.F, w.chunk_ids.data(), w.chunk_scores.data(), block);
+            df::packed::shortlist<true><<<draft_rows, 256, 0, stream>>>(
+                w.chunk_scores.data(), df::packed::chunks*16, 1, 1,
+                w.candidates.data(), w.unary.data(), w.chunk_ids.data(), w.failure.data());
+        } else {
+            df::packed::shortlist_batched<<<dim3(draft_rows, 1), 256, 0, stream>>>(
+                logits_out, vocab, 1.F, 0.F, w.candidates.data(), w.unary.data(), block, w.failure.data());
+        }
+        df::packed::select_path_batched<<<batch, 512, 0, stream>>>(
+            w.candidates.data(), w.unary.data(), w.selector.data(),
+            bits("candidate_selector.predecessor_codebook"),
+            bits("candidate_selector.successor_codebook"),
+            w.command.data() + 1);
+        gpu::copy(toks.data(), w.command.data() + 1, toks.size() * sizeof(unsigned), gpu::device_to_host, stream);
+        gpu::synchronize(stream);
+        std::vector<std::uint32_t> proposals;
+        proposals.reserve(draft_rows);
+        for (unsigned b = 0; b < batch; ++b)
+            for (unsigned r = 1; r < block; ++r)
+                proposals.push_back(toks[b * block + r]);
+        return proposals;
+    }
+
+    void read_logits(unsigned row, std::span<float> out) override {
+        if (out.size() != vocab) throw std::invalid_argument("Muse read_logits: wrong vocab size");
+        const float* logits_src = (work_ && work_->batch_output.data()) ? work_->batch_output.data() : output_.data();
+        transfer(out.data(), logits_src + std::size_t{row} * vocab, vocab * sizeof(float), gpu::device_to_host);
+        for (float& x : out) x = plan_.logit(x);
+    }
 };
 } // namespace
 
@@ -1238,6 +1688,9 @@ std::unique_ptr<serve::GenerationEngine> reference_engine(const std::filesystem:
 }
 std::unique_ptr<serve::GenerationEngine> reference_slot(serve::GenerationEngine& engine) {
     return std::make_unique<Engine>(dynamic_cast<Engine&>(engine));
+}
+BatchOps* batch_ops(serve::GenerationEngine& engine) {
+    return dynamic_cast<BatchOps*>(&engine);
 }
 void run_peer(serve::GenerationEngine& engine) { dynamic_cast<Engine&>(engine).follow(); }
 } // namespace strix::models::muse_glimmer
