@@ -142,6 +142,7 @@ inline void project_four(const unsigned* codes, const void* scales, const __half
                 offsets,static_cast<const float*>(input),output,width,rows,parts);
         };
         if (rows<=8 && n>8192) launch.template operator()<1,false,true>();
+        else if (rows==1) launch.template operator()<1,true,true>();
         else if (rows<=8) launch.template operator()<1>();
         else if (n<=8192) launch.template operator()<2,true>();
         else launch.template operator()<2>();

@@ -146,26 +146,43 @@ struct alignas(16) PartialAttention {
     float value[128], peak, denom;
 };
 
+// Consecutive heads in a GQA group visit exactly the same KV entries.
+// Keep their independent online sums while sharing the loads and ring index.
+template<unsigned Heads>
 __global__ void split_keys(const float* q, const __half* cache, const unsigned* start,
                            unsigned capacity, unsigned window, unsigned kv, unsigned noncausal,
                            PartialAttention* partial) {
-    unsigned h=blockIdx.x, r=blockIdx.y, t=threadIdx.x%32, split=4*blockIdx.z+threadIdx.x/32;
+    unsigned h=blockIdx.x*Heads, r=blockIdx.y, t=threadIdx.x%32, split=4*blockIdx.z+threadIdx.x/32;
     unsigned pos=*start+r, last=noncausal ? *start+noncausal-1 : pos;
     unsigned first=window && pos>=window ? pos+1-window : 0;
-    unsigned head=r*gridDim.x+h;
-    float a[4], acc[4]{}, peak=-1e30F, denom=0;
+    unsigned head=r*gridDim.x*Heads+h;
+    float a[Heads][4], acc[Heads][4]{}, peak[Heads], denom[Heads]{};
 #pragma unroll
-    for (unsigned d=0;d<4;++d) a[d]=q[head*128+t+32*d];
-    for (unsigned key=first+split;key<=last;key+=kv_splits) {
-        unsigned j=((key%capacity)*kv+h/(gridDim.x/kv))*256+t;
-        exec::dense_step::accumulate_kv(a,cache+j,acc,peak,denom);
+    for (unsigned u=0;u<Heads;++u) {
+        peak[u]=-1e30F;
+#pragma unroll
+        for (unsigned d=0;d<4;++d) a[u][d]=q[(head+u)*128+t+32*d];
     }
-    auto& out=partial[head*kv_splits+split];
+    unsigned slot=(first+split)%capacity;
+    unsigned group=h/(gridDim.x*Heads/kv);
+    for (unsigned key=first+split;key<=last;key+=kv_splits) {
+        unsigned j=(slot*kv+group)*256+t;
 #pragma unroll
-    for (unsigned d=0;d<4;++d) out.value[t+32*d]=acc[d];
-    if (!t) {
-        out.peak=peak;
-        out.denom=denom;
+        for (unsigned u=0;u<Heads;++u)
+            exec::dense_step::accumulate_kv(a[u],cache+j,acc[u],peak[u],denom[u]);
+        slot+=kv_splits;
+        if (slot>=capacity) slot-=capacity;
+        if (capacity<kv_splits) slot=(key+kv_splits)%capacity;
+    }
+#pragma unroll
+    for (unsigned u=0;u<Heads;++u) {
+        auto& out=partial[(head+u)*kv_splits+split];
+#pragma unroll
+        for (unsigned d=0;d<4;++d) out.value[t+32*d]=acc[u][d];
+        if (!t) {
+            out.peak=peak[u];
+            out.denom=denom[u];
+        }
     }
 }
 
@@ -198,7 +215,10 @@ __global__ void merge_keys(float* q, const float* gate, const PartialAttention* 
 inline void split_attention(float* q, const float* gate, const __half* cache, const unsigned* start,
                             unsigned capacity, unsigned window, unsigned heads, unsigned kv,
                             unsigned rows, unsigned noncausal, PartialAttention* partial, cudaStream_t stream) {
-    split_keys<<<dim3(heads,rows,kv_splits/4),128,0,stream>>>(
+    if (rows>=8 && heads%(4*kv)==0)
+        split_keys<4><<<dim3(heads/4,rows,kv_splits/4),128,0,stream>>>(
+            q,cache,start,capacity,window,kv,noncausal,partial);
+    else split_keys<1><<<dim3(heads,rows,kv_splits/4),128,0,stream>>>(
         q,cache,start,capacity,window,kv,noncausal,partial);
     merge_keys<<<heads*rows,128,0,stream>>>(q,gate,partial);
 }
