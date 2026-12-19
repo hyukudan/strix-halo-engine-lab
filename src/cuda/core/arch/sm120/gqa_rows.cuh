@@ -72,13 +72,20 @@ __global__ void tensor_attention(float* q, const float* gate, const __half* cach
         }
     }
     float o[16][4]{}, peak[2]{-1e30F,-1e30F}, den[2]{};
+    // Increment the physical ring slot once per panel. For capacities
+    // of at least one tile, each wrap takes at most one subtraction.
+    unsigned slot=begin%capacity;
+    unsigned kv_head=h/(heads/kv);
     for (unsigned p=begin;p<end;p+=64) {
 #pragma unroll 2
         for (unsigned j=threadIdx.x;j<64*32;j+=128) {
             unsigned key=p+j/32, d=j%32*8;
             uint4 data{};
             if (key<end) {
-                unsigned i=((key%capacity)*kv+h/(heads/kv))*256+d;
+                unsigned r=slot+j/32;
+                if (r>=capacity) r-=capacity;
+                if (capacity<64) r=key%capacity;
+                unsigned i=(r*kv+kv_head)*256+d;
                 data=*reinterpret_cast<const uint4*>(cache+i);
             }
             unsigned words[]={data.x,data.y,data.z,data.w};
@@ -91,6 +98,8 @@ __global__ void tensor_attention(float* q, const float* gate, const __half* cach
             auto dst=d<128?k[j/32]:v[j/32];
             *reinterpret_cast<uint4*>(dst+d%128)=make_uint4(words[0],words[1],words[2],words[3]);
         }
+        slot+=64;
+        if (slot>=capacity) slot-=capacity;
         __syncthreads();
 #pragma unroll 1
         for (unsigned j=0;j<64 && p+j<end;j+=16) {
