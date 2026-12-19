@@ -104,6 +104,15 @@ public:
         link_ms_ += ms(t, Clock::now());
         ++calls_;
     }
+    void hint_next(std::size_t next_bytes) noexcept {
+        if (route_ != GatherRoute::device_direct || legacy_ == nullptr) return;
+        if constexpr (requires(Legacy& l, std::size_t b) { l.set_next_direct_hint(b); }) {
+            legacy_->set_next_direct_hint(next_bytes);
+        }
+    }
+    static void hint(void* ctx, std::size_t next_bytes) noexcept {
+        static_cast<GatherLink*>(ctx)->hint_next(next_bytes);
+    }
     // Engine binding (a plain function pointer + context, e.g. qwen35 HipEngine::TpGather).
     static void fn(void* ctx, void* stream, void* slots, std::size_t slot_bytes, std::size_t bytes) {
         static_cast<GatherLink*>(ctx)->gather(Ops::stream(stream), slots, slot_bytes, bytes);

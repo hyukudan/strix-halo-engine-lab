@@ -240,7 +240,9 @@ NATIVE_HEADERS = {
     "src/moe_core/route_wave_kernel.hpp",
     "src/moe_core/route_wave_split.hpp",
     "src/moe_core/split_trellis_kernels.hpp",  # HIP split-K expert bodies shared from the DeepSeek K2 adapter.
+    "include/strix/dist/int8_g256_wire_hip.hpp",
     "src/xport/bf16_wire_hip.hpp",
+    "src/xport/int8_g256_wire_hip.hpp",
     "src/xport/channel_device.hpp",
     "src/xport/channel_hip.hpp",
     "src/xport/device_crc32c.hpp",

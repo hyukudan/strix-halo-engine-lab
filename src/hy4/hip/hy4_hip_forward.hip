@@ -324,6 +324,10 @@ struct Forward::Impl {
         bool bf16 = true;
         strix::pair::WireRing<std::uint16_t> wire;
         std::uint16_t* rows_wire = nullptr;  // the wire of the last tp_rows_swap (its tp_rows_place reads it)
+        // opt-in INT8_G256 wire (strix/pair/int8_g256_wire.hpp; STRIX_TP2_WIRE_INT8=1; default off to keep exact BF16 wire)
+        bool int8_wire = false;
+        strix::pair::WireRing<std::uint32_t> wire_i8;
+        std::uint32_t* rows_wire_i8 = nullptr;
     } tp;
     // The one-node form inside a TP rank for a scope: prefill (each rank runs the whole prompt) and the next-token block
     // (the drafter, rank 0 only). Both ranks hold the whole pack; no gather runs in the scope.
@@ -1677,14 +1681,32 @@ struct Forward::Impl {
     std::uint16_t* tp_wire(std::size_t per_rank) {
         return tp.wire.next(per_rank);
     }
-    // The join of a step share: `base` = [2][per_rank] FP32 (slot q = rank q's BF16-rounded share). Over the bfloat16 wire:
-    // this rank's slot packed (a word that is not a bfloat16 raises the flag: the pass refuses), the halves swapped, both
-    // slots widened back into `base` = the words of the FP32 gather. tp.bf16 off: the FP32 gather itself.
-    void tp_join(float* base, std::size_t per_rank) {
-        if (!tp.bf16) return tp_gather(base, per_rank * 4U);
+    std::uint32_t* tp_wire_i8(std::size_t per_rank) {
+        return tp.wire_i8.next(strix::pair::int8_g256_wire::wire_words(per_rank));
+    }
+    [[nodiscard]] std::size_t tp_join_bytes(std::size_t per_rank) const noexcept {
+        if (tp.int8_wire) return strix::pair::int8_g256_wire::wire_bytes(per_rank);
+        if (tp.bf16) return strix::pair::bf16_wire::wire_bytes(per_rank);
+        return per_rank * 4U;
+    }
+    // The join of a step share: `base` = [2][per_rank] FP32 (slot q = rank q's share).
+    // With STRIX_TP2_WIRE_INT8=1: lossy INT8_G256 wire. With tp.bf16 (default): exact BF16 wire. Otherwise FP32 gather.
+    void tp_join(float* base, std::size_t per_rank, std::size_t next_per_rank = 0U) {
+        const std::size_t next_bytes = next_per_rank ? tp_join_bytes(next_per_rank) : 0U;
+        if (tp.int8_wire) {
+            std::uint32_t* const wbuf = tp_wire_i8(per_rank);
+            strix::xport::tp_join_exec::join_int8_g256_wire(tp.gather, s, base, wbuf, per_rank, tp.rank, tp.calls,
+                                                            [](hipError_t e, const char* what) { check(e, what); },
+                                                            next_bytes);
+            return;
+        }
+        if (!tp.bf16) {
+            strix::xport::tp_join_exec::swap(tp.gather, s, base, per_rank * 4U, per_rank * 4U, tp.calls, next_bytes);
+            return;
+        }
         std::uint16_t* const wbuf = tp_wire(per_rank);
         strix::xport::tp_join_exec::join_bf16_wire(tp.gather, s, base, wbuf, per_rank, tp.rank, flag, tp.calls,
-                                            [](hipError_t e, const char* what) { check(e, what); });
+                                            [](hipError_t e, const char* what) { check(e, what); }, next_bytes);
     }
     void allocate_tp() {
         const std::size_t m = htp::moe(0U, c.top_k, c.latent, c.shared_ff).slot;
@@ -1696,9 +1718,13 @@ struct Forward::Impl {
             tp.rows = alloc<float>(4U * tp.rows_slot);
             tp.tids = alloc<std::uint32_t>(std::size_t{vr.max} * c.top_k);
         }
+        const std::size_t wire_slot = std::max({tp.rows_slot, std::size_t{32U} * c.v_head, std::size_t{c.hidden} / 2U, std::size_t{c.dense_ff} / 2U, m});
         if (tp.wire.base() == nullptr) {  // the largest bf16 join: a verify pass's (rows_slot) or a step's (o, f, dense act, MoE)
-            const std::size_t wire_slot = std::max({tp.rows_slot, std::size_t{32U} * c.v_head, std::size_t{c.hidden} / 2U, std::size_t{c.dense_ff} / 2U, m});
             tp.wire.bind(alloc<std::uint16_t>(4U * wire_slot), wire_slot);
+        }
+        if (tp.int8_wire && tp.wire_i8.base() == nullptr) {
+            const std::size_t i8_slot = strix::pair::int8_g256_wire::wire_words(wire_slot);
+            tp.wire_i8.bind(alloc<std::uint32_t>(4U * i8_slot), i8_slot);
         }
     }
 
@@ -1913,8 +1939,8 @@ struct Forward::Impl {
             linear_groups(vb.p + h0 * vb_head, vb.type, vb_head, Hs, nullptr, Hs, olat + l0, kl, kl, vd, o + v0, vd);
         glu::launch_epilogue<glu::Round::bf16>(o + v0, nullptr, Hs * vd, std::size_t{Hs} * vd, o + v0, s);
         glu::launch_sigmoid_gate<glu::DeclaredExp, glu::Round::bf16>(o + v0, gate + v0, std::size_t{Hs} * vd, o + v0, s);
-        if (par) tp_join(o, std::size_t{Hs} * vd);  // o = [rank 0 heads | rank 1 heads]: the one-node o
         const auto fr = share(c.hidden);
+        if (par) tp_join(o, std::size_t{Hs} * vd, fr.count);  // o = [rank 0 heads | rank 1 heads]: the one-node o
         linear_rows(blk(l, "attn_output.weight"), o, H * vd, c.hidden, fr, f);
         if (par) tp_join(f, fr.count);
         norm(f, t(blk(l, "post_attention_norm.weight")).f(), c.hidden, c.rms_eps, f);
@@ -1990,7 +2016,7 @@ struct Forward::Impl {
                 linear_rows(blk(l, "ffn_up.weight"), xn, h, c.dense_ff, fr, up);
                 glu::launch_swiglu<glu::DeclaredExp, glu::Round::bf16>(g + fr.first, up + fr.first, fr.count, glu::no_clamp, act + fr.first, s);
             }
-            if (par) tp_join(act, fr.count);
+            if (par) tp_join(act, fr.count, hr.count);
             linear_rows(blk(l, "ffn_down.weight"), act, c.dense_ff, h, hr, f);
             if (par) tp_join(f, hr.count);
         } else {
@@ -2047,7 +2073,7 @@ struct Forward::Impl {
             // under tensor parallelism the peer's slots arrive unrounded and are rounded on the same read) or stored here.
             // The exact bfloat16 TP-join wire carries only bfloat16 words: a TP rank rounds its slots before the join
             // (the combine's rounding of a bfloat16 value is the identity: same bits as one node).
-            if (!decode_fuse || (par && tp.bf16)) glu::launch_epilogue<glu::Round::bf16>(raw, nullptr, L, K * L, raw, s);
+            if (!decode_fuse || (par && tp.bf16 && !tp.int8_wire)) glu::launch_epilogue<glu::Round::bf16>(raw, nullptr, L, K * L, raw, s);
             if (par) {  // shared gate/up rows of this rank into its slot, one join, the activation halves into act
                 const auto sr = share(c.shared_ff);
                 linear_rows(blk(l, "ffn_gate_shexp.weight"), xn, h, c.shared_ff, sr, g);
@@ -3736,6 +3762,7 @@ void Forward::enable_tp(std::uint32_t rank, TpGather gather) {
     (void)htp::half(c.vocab, rank);
     (void)htp::half(c.dense_ff, rank);
     (void)htp::moe(rank, c.top_k, c.latent, c.shared_ff);
+    im.tp.int8_wire = strix::pair::int8_g256_wire::int8_wire_enabled(false);
     im.allocate_tp();
     im.tp.rank = rank;
     im.tp.world = 2U;
@@ -3751,10 +3778,12 @@ std::string Forward::tp_receipt() const {
     if (impl_->tp.world != 2U) return "hy4 tp: off (one node)";
     const auto n = htp::step_count(htp::dims_of(impl_->c));
     const std::uint64_t logits = 4U * std::uint64_t{impl_->c.vocab / 2U};  // the FP32 logits join (not BF16-rounded)
-    const std::uint64_t sent = impl_->tp.bf16 ? (n.bytes - logits) / 2U + logits : n.bytes;
+    const std::uint64_t sent = impl_->tp.int8_wire ? (n.bytes - logits) / 4U + logits
+                             : impl_->tp.bf16      ? (n.bytes - logits) / 2U + logits
+                                                   : n.bytes;
     return "hy4 tp: rank " + std::to_string(impl_->tp.rank) + " of 2 (heads, o_proj / FFN / shared rows, routed slots 8 + 8, vocab halves); " +
            std::to_string(n.gathers) + " gathers per step, " + std::to_string(sent / 1024U) + " KiB sent per rank per step (joins " +
-           (impl_->tp.bf16 ? "bf16 exact wire" : "f32") + "); " + std::to_string(impl_->tp.calls) + " gathers so far";
+           (impl_->tp.int8_wire ? "int8_g256 wire" : impl_->tp.bf16 ? "bf16 exact wire" : "f32") + "); " + std::to_string(impl_->tp.calls) + " gathers so far";
 }
 const std::vector<float>& Forward::prefill(const std::vector<std::uint32_t>& prompt) {
     const Impl::TpOneNode one(impl_->tp);  // each TP rank runs the whole prompt

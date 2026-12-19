@@ -723,7 +723,8 @@ int main(int argc, char** argv) try {
                     tp_on ? (tp_force ? "decode on all ranks (forced)" : "decode on all ranks") : "decode stays on one node (both ranks)");
         if (tp_on) {
             E->enable_tp(std::uint32_t(tp_rank), tp_rates,
-                         HipEngine::TpGather{&tpg->link(), &strix::xport::tp_gather::HipPairGather::Link::fn},
+                         HipEngine::TpGather{&tpg->link(), &strix::xport::tp_gather::HipPairGather::Link::fn,
+                                             &strix::xport::tp_gather::HipPairGather::Link::hint},
                          full_logits);
             std::printf("%s\n", E->tp_receipt().c_str());
         }

@@ -429,7 +429,8 @@ int main(int argc, char** argv) {
                                                                            strix::envcfg::flag("STRIX_TP_CHANNEL", true));
             // trip cost measured over the gather form the passes run, agreed by both ranks (prices the verify seeds, as the rank)
             tp_trip_ms = strix::pair::tp::trip_cost(tpg->measure_link()).latency_ms;
-            f.enable_tp(rank, {&tpg->link(), &strix::xport::tp_gather::HipPairGather::Link::fn});
+            f.enable_tp(rank, {&tpg->link(), &strix::xport::tp_gather::HipPairGather::Link::fn,
+                               &strix::xport::tp_gather::HipPairGather::Link::hint});
             std::printf("%s\n", f.tp_receipt().c_str());
             // the round message rides the same gather: [2][kSlot] bytes on the device, stream-ordered after the last pass
             constexpr std::size_t kSlot = 128;

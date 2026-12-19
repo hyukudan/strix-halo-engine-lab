@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "strix/env_flags.hpp"
+#include "strix/pair/int8_g256_wire.hpp"
 #include "strix/core/loop_adapter.hpp"
 #include "strix/core/loop_lora_group.hpp"
 #include "strix/numeric/bf16_bits.hpp"
@@ -421,7 +422,7 @@ struct HipEngine::Impl {
         fr(iu4.xh); fr(iu4.g); fr(iu4.u);
         for (auto& y : L) { fr(y.tqkv.data); fr(y.tz.data); fr(y.tconv); fr(y.tdt); fr(y.ta); }
         for (auto* j : {&tp.core, &tp.ctx, &tp.hid, &tp.mlp, &tp.head}) { fr(j->base); fr(j->stride); }
-        fr(tp.sel_vh); fr(tp.slots); fr(tp.picks); fr(tp.bfull); fr(tp.afull); fr(tp.hslots); fr(tp.didx);
+        fr(tp.sel_vh); fr(tp.slots); fr(tp.picks); fr(tp.bfull); fr(tp.afull); fr(tp.hslots); fr(tp.wslots); fr(tp.didx);
         if (stream) (void)hipStreamDestroy(stream);
     }
 
@@ -523,6 +524,9 @@ struct HipEngine::Impl {
         // FP16 conversion; each rank converts its share, the join writes the GEMV's activation rows (bitwise the same).
         bool f16 = false;
         _Float16* hslots = nullptr;  // ranks x slot_floats halves
+        // INT8_G256 wire gathers (STRIX_TP2_WIRE_INT8=1, TP2 only; default off to keep exact FP32/FP16 parity).
+        bool int8_wire = false;
+        std::uint32_t* wslots = nullptr;  // ranks x wire_words(slot_floats) words
         // Split MTP drafter (STRIX_TP_SPLIT_DRAFT): the MTP layer and the draft head by the trunk's shares + split argmax.
         bool split_draft = false;
         int* didx = nullptr;  // kMaxRows: joined subset argmax (compact column) before the id map
@@ -538,9 +542,10 @@ struct HipEngine::Impl {
     }
     float* tp_slot() const { return tp.slots + std::size_t(tp.rank) * tp.slot_floats; }
     void tp_gather(float* rank_slots, unsigned slot_floats, std::size_t bytes);
-    void tp_join(const TpJoin& j, unsigned rows, float* out);
+    void tp_join(const TpJoin& j, unsigned rows, float* out, std::size_t next_bytes = 0U, bool allow_int8 = true);
     void tp_cols(const Tensor& w, const float* xin, unsigned first, unsigned count, float* out, unsigned out_stride, unsigned rows);
-    bool tp_join_x(const TpJoin& j, unsigned rows, float* out, bool need_float = false);
+    bool tp_join_x(const TpJoin& j, unsigned rows, float* out, bool need_float = false, std::size_t next_bytes = 0U);
+    [[nodiscard]] std::size_t tp_join_bytes(const TpJoin& j, unsigned rows, bool f16_path = false) const noexcept;
     void tp_cols_x(const Tensor& w, const float* xin, bool xh_ready, unsigned first, unsigned count, float* out, unsigned out_stride,
                    unsigned rows);
     void tp_gate_up(const Tensor& g, const Tensor& u, const float* xin, float* out, unsigned rows, bool xh_ready = false,

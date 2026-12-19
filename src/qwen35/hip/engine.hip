@@ -1030,7 +1030,9 @@ void HipEngine::Impl::enable_tp(unsigned rank, const std::vector<double>& rates,
     // contents and plain); =0 restores the FP32 gathers / the replicated drafter.
     static const bool f16_on = strix::envcfg::flag("STRIX_TP_F16_GATHER", true);
     static const bool split_draft_on = strix::envcfg::flag("STRIX_TP_SPLIT_DRAFT", true);
+    static const bool int8_wire_on = strix::pair::int8_g256_wire::int8_wire_enabled(false);
     tp.f16 = f16_on;
+    tp.int8_wire = (R == 2U) && int8_wire_on;
     tp.split_draft = split_draft_on && mtp.ok && !lp.on;  // the looped leader proposes, both ranks verify
     if (tp.split_draft && mtp.blk.q.fmt != kIu4Fmt && !mtp.blk.q.row_bytes) throw std::runtime_error("enable_tp: MTP weights not splittable");
     if (tp.head_split)  // the rank's local logits (trunk head share) live in its slot; a replicated head uses `logits`
@@ -1041,6 +1043,7 @@ void HipEngine::Impl::enable_tp(unsigned rank, const std::vector<double>& rates,
     alloc0(&tp.slots, std::size_t(R) * tp.slot_floats * 4U);
     alloc0(&tp.picks, std::size_t(R) * tp.pick_floats * 4U);
     if (tp.f16) alloc0(&tp.hslots, std::size_t(R) * tp.slot_floats * 2U);
+    if (tp.int8_wire) alloc0(&tp.wslots, std::size_t(R) * strix::pair::int8_g256_wire::wire_bytes(tp.slot_floats));
     if (tp.split_draft) alloc0(&tp.didx, kMaxRows * 4U);
     tp.rates = rates;
     if (n_gdn) tp.core = tp_make_join(core_s, GV);
@@ -1109,7 +1112,9 @@ void HipEngine::Impl::enable_tp(unsigned rank, const std::vector<double>& rates,
                   rank, R, tp.kb, tp.nk, tp.gh, tp.kv0, tp.nkv, tp.nq, tp.oc0, tp.ocn, tp.gu0, tp.gun,
                   tp.head_split ? "split" : "replicated", tp.hd0, tp.hdn, tp.full_logits ? " full logits" : "",
                   4U * (lp.on ? lp.plan.visits() : cfg.layers) + (tp.head_split ? 1U : 0U), tp.head_split ? 1U : 0U,
-                  tp.slot_floats, !tp.f16 ? "fp32" : lp.on ? "fp16 (fp32 for adapter inputs)" : "fp16",
+                  tp.slot_floats,
+                  tp.int8_wire ? (tp.f16 ? "int8_g256 (fp16 dst)" : "int8_g256")
+                               : !tp.f16 ? "fp32" : lp.on ? "fp16 (fp32 for adapter inputs)" : "fp16",
                   !mtp.ok ? "none" : lp.on ? "leader" : tp.split_draft ? "split (6 gathers/call)" : "replicated");
     tp.receipt = buf;
 }

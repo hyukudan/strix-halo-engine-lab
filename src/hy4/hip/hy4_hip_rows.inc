@@ -715,18 +715,41 @@ float* tp_rows_mine(std::size_t slot_floats) const {
 // The swap of a join. Every verify join carries BF16-rounded shares (rounded Linear rows, the BF16 gate / GLU / expert
 // epilogues), so with tp.bf16 this rank's slot crosses as high halves (tp_join's wire; a word that is not a bfloat16
 // raises the flag and the pass refuses) and the place widens them back: the FP32 words of the FP32 swap.
-void tp_rows_swap(std::size_t slot_floats) {
+void tp_rows_swap(std::size_t slot_floats, std::size_t next_slot_floats = 0U) {
     if (slot_floats > tp.rows_slot) throw std::logic_error("hy4 hip forward: tp verify rows join larger than its slot");
     float* const base = tp.rows + std::size_t{tp.flip} * 2U * tp.rows_slot;
-    if (!tp.bf16) return tp_gather(base, slot_floats * 4U);
+    const std::size_t next_bytes = next_slot_floats ? tp_join_bytes(next_slot_floats) : 0U;
+    if (tp.int8_wire) {
+        namespace xiw = strix::xport::int8_g256_wire;
+        tp.rows_wire_i8 = tp_wire_i8(slot_floats);
+        const std::size_t w_words = xiw::contract::wire_words(slot_floats);
+        const std::size_t w_bytes = xiw::contract::wire_bytes(slot_floats);
+        const std::size_t mine = std::size_t{tp.rank} * slot_floats;
+        check(xiw::enqueue_pack(base + mine, tp.rows_wire_i8 + std::size_t{tp.rank} * w_words, slot_floats, s),
+              "tp verify rows join int8 pack");
+        strix::xport::tp_join_exec::swap(tp.gather, s, tp.rows_wire_i8, w_bytes, w_bytes, tp.calls, next_bytes);
+        return;
+    }
+    if (!tp.bf16) {
+        strix::xport::tp_join_exec::swap(tp.gather, s, base, slot_floats * 4U, slot_floats * 4U, tp.calls, next_bytes);
+        return;
+    }
     tp.rows_wire = tp_wire(slot_floats);
     const std::size_t mine = std::size_t{tp.rank} * slot_floats;
     check(xbw::enqueue_pack(base + mine, tp.rows_wire + mine, slot_floats, flag, s), "tp verify rows join pack");
-    tp_gather(tp.rows_wire, bf16_wire::wire_bytes(slot_floats));
+    strix::xport::tp_join_exec::swap(tp.gather, s, tp.rows_wire, bf16_wire::wire_bytes(slot_floats),
+                                     bf16_wire::wire_bytes(slot_floats), tp.calls, next_bytes);
 }
 // slot q's rows [R][count] at element `at` (row pitch `pitch`) of the swapped buffer -> full[R][n] columns q count ..
 void tp_rows_place(float* full, std::size_t cols, std::uint32_t R, std::size_t count, std::size_t slot_floats, std::size_t at,
                    std::size_t pitch) {
+    if (tp.int8_wire) {
+        namespace xiw = strix::xport::int8_g256_wire;
+        check(xiw::enqueue_place({tp.rows_wire_i8, xiw::contract::wire_words(slot_floats), xiw::contract::groups(slot_floats),
+                                  at, pitch, count, R, full, cols}, s),
+              "tp verify rows join int8 widen");
+        return;
+    }
     if (tp.bf16) {
         check(xbw::enqueue_place({tp.rows_wire, slot_floats, at, pitch, count, R, full, cols}, s), "tp verify rows join widen");
         return;
@@ -870,7 +893,7 @@ void ffn_vrows_tp(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f, this ra
         }
         else
             for (std::uint32_t r = 0; r < R; ++r) expert_row(l, vr.z + r * L, tp.tids + r * Ks, mine + std::size_t{r} * Ks * L, Ks);
-        const bool fuse_tp_combine = !tp.bf16 && verify_combine_fuse;
+        const bool fuse_tp_combine = !tp.bf16 && !tp.int8_wire && verify_combine_fuse;
         if (!fuse_tp_combine)
             glu::launch_epilogue<glu::Round::bf16>(mine, nullptr, L, raw_n, mine, s);  // each expert's down output
         if (!q8_vrows_glu(l, "ffn_gate_shexp.weight", "ffn_up_shexp.weight", c.shared_ff, sr.first, sr.count, R, mine + raw_n)) {

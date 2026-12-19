@@ -34,6 +34,7 @@
 #include "strix/pair/layer_pipeline.hpp"
 #include "strix/pair/handshake_hip.hpp"
 #include "strix/pair/tp_inputs.hpp"
+#include "strix/pair/int8_g256_wire.hpp"
 #include "xport/tp_gather_hip.hpp"
 #include "strix/pair/link.hpp"
 #include "strix/pair/link_flags.hpp"
@@ -1033,6 +1034,7 @@ int run(int argc, char** argv) {
         const bool channel = strix::envcfg::flag("STRIX_TP_CHANNEL", true);
         const std::uint64_t flags = (spec_on ? 4U : 0U) | (channel ? 8U : 0U) |
             (strix::envcfg::flag("STRIX_HY4_TP_JOIN_BF16", true) ? 16U : 0U) |
+            (strix::pair::int8_g256_wire::int8_wire_enabled(false) ? 2048U : 0U) |
             (strix::envcfg::flag("STRIX_HY4_TP_DRAFT", true) ? 32U : 0U) |
             (hr::expert_union_enabled() ? 64U : 0U) |
             (tp_force ? 128U : 0U) | (opened.direct ? 256U : 0U) | (!dump_path.empty() ? 512U : 0U) |
@@ -1166,7 +1168,8 @@ int run(int argc, char** argv) {
     double tp_ms = 0.0;
     std::size_t tp_steps = 0;
     if (measured_phase_admitted && !spec_on) {
-        fwd.enable_tp(static_cast<std::uint32_t>(tp_rank), {&tpg->link(), &strix::xport::tp_gather::HipPairGather::Link::fn});
+        fwd.enable_tp(static_cast<std::uint32_t>(tp_rank), {&tpg->link(), &strix::xport::tp_gather::HipPairGather::Link::fn,
+                                                            &strix::xport::tp_gather::HipPairGather::Link::hint});
         tp_placed = tp_on = true;
         std::cout << fwd.tp_receipt() << "\n" << std::flush;
     }
@@ -1191,7 +1194,8 @@ int run(int argc, char** argv) {
                   << plan.tensor.compute_ms << " + " << plan.tensor.trips << " trips " << plan.tensor.link_ms << ") -> "
                   << (wins ? "decode on all ranks" : tp_force ? "group loses, forced" : "decode stays on one node (both ranks)") << "\n";
         if (!wins && !tp_force) return;
-        fwd.enable_tp(static_cast<std::uint32_t>(tp_rank), {&tpg->link(), &strix::xport::tp_gather::HipPairGather::Link::fn});
+        fwd.enable_tp(static_cast<std::uint32_t>(tp_rank), {&tpg->link(), &strix::xport::tp_gather::HipPairGather::Link::fn,
+                                                            &strix::xport::tp_gather::HipPairGather::Link::hint});
         if (plan.tensor.trips != fwd.tp_gathers_per_step())
             throw std::logic_error("tp: planner trips differ from the step's gathers");
         tpg->link().reset_counters();
@@ -1218,7 +1222,8 @@ int run(int argc, char** argv) {
             // trip cost measured over the gather form the passes run, agreed by both ranks (prices the seeds below)
             const auto lc = tpg->measure_link();
             trip_ms = strix::pair::tp::trip_cost(lc, tp_trip_us).latency_ms;
-            fwd.enable_tp(rank, {&tpg->link(), &strix::xport::tp_gather::HipPairGather::Link::fn});
+            fwd.enable_tp(rank, {&tpg->link(), &strix::xport::tp_gather::HipPairGather::Link::fn,
+                                 &strix::xport::tp_gather::HipPairGather::Link::hint});
             std::cout << fwd.tp_receipt() << "\ntp link cost: " << lc.describe() << "\n";
             // the round message is host control on the pair link, after the last pass (no device copy, shared form)
             auto* gather = tpg.get();
