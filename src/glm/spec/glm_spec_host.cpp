@@ -89,7 +89,7 @@ CostTable seeded_cost_table() {
     t.verify_ms[3] = 64.0F;
     t.verify_ms[4] = 73.7F;
     for (unsigned r = 5; r <= 8; ++r) t.verify_ms[r] = t.verify_ms[r - 1] + 10.0F;
-    t.step_ms = 2.4F;
+    t.step_ms = kSeededMtpStepMs;
     t.catchup_ms = 3.1F;
     return t;
 }
