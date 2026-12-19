@@ -41,7 +41,12 @@ Json load(const std::string &path) {
 struct Runner : Reference {
     std::string pattern;
 #ifdef STRIX_ROW_TIERSTREAM
+#if __has_include(<tierstream/dg_matrix.h>)
+    // Declared before `site` so dispatchers outlive ts_close().
+    std::vector<std::unique_ptr<EarlyExpert::Dispatcher>> early_dispatchers;
+#endif
     std::unique_ptr<gpu::GatedSite> site;
+    std::vector<SpecDeferredAdmit> deferred_admits;
     // The banks this process holds. Empty without a site.
     std::span<const std::unique_ptr<gpu::GatedBank>> tiers() const {
         return site ? std::span<const std::unique_ptr<gpu::GatedBank>>(site->banks)
@@ -50,6 +55,7 @@ struct Runner : Reference {
 #else
     std::string dir;
 #endif
+    mutable gpu::NormWork norm_work;
     gpu::RouteWork work{contract.experts, contract.top_k, contract.latent, contract.hidden};
     attn::IndexerSharing ledger;
     std::map<unsigned, gpu::Recurrent<128, 64, 3, 4>> recurrent;
@@ -132,6 +138,22 @@ struct Runner : Reference {
     unsigned banks = 0;
     void finish() {
 #ifdef STRIX_ROW_TIERSTREAM
+        {
+            auto ts_banks = tiers();
+            for (size_t b = 0; b < ts_banks.size() && b < deferred_admits.size(); ++b) {
+                deferred_admits[b].discard(ts_banks[b]->context());
+                deferred_admits[b].disable(ts_banks[b]->context());
+                if (stats) {
+                    const auto &ds = deferred_admits[b].stats();
+                    if (ds.passes_committed || ds.passes_discarded)
+                        std::cerr << "TierStream deferred admit bank " << b
+                                  << " committed_passes " << ds.passes_committed
+                                  << " discarded_passes " << ds.passes_discarded
+                                  << " committed_units " << ds.units_committed
+                                  << " rejected_only_units " << ds.units_rejected_only << "\n";
+                }
+            }
+        }
         for (auto &bank : tiers()) {
             if (stats) {
                 auto c = bank->counts();
@@ -155,7 +177,7 @@ struct Runner : Reference {
     Vec norm(const std::string &key, Row x, bool centered = false) const {
         auto gain = w.dense(key + ".weight", {x.size()});
         auto bias = centered ? w.dense(key + ".bias", {x.size()}) : Vec{};
-        return gpu::norm(x, gain, bias, centered ? 1e-6f : 1e-5f);
+        return gpu::norm(x, gain, bias, centered ? 1e-6f : 1e-5f, norm_work);
     }
     Vec mat(const std::string &key, Row x, unsigned n, float clamp = -1) {
         auto &t = w.require(key + ".weight", {n, x.size()});
@@ -341,8 +363,9 @@ struct Runner : Reference {
 #ifdef STRIX_ROW_TIERSTREAM
         if (site) {
             gpu::GatedUnion bank{*site, slot};
+            gpu::Ids ids;
             if (!hold) {
-                gpu::Ids ids;
+                ids.reserve(routing.size() * contract.top_k);
                 for (auto &row : routing)
                     ids.insert(ids.end(), row.ids.begin(), row.ids.end());
                 bank.begin(ids, unsigned(routing.size()));
@@ -350,6 +373,14 @@ struct Runner : Reference {
             auto mixed = run(bank);
             if (bank.exported)
                 bank.end();
+            if (!hold) {
+                auto ts_banks = tiers();
+                for (size_t b = 0; b < ts_banks.size() && b < deferred_admits.size(); ++b) {
+                    if (deferred_admits[b].active())
+                        deferred_admits[b].record_layer(ts_banks[b]->gated_layer(slot), slot, ids.data(),
+                                                        unsigned(routing.size()), contract.top_k);
+                }
+            }
             return mixed;
         }
 #else
@@ -397,6 +428,23 @@ struct Runner : Reference {
             lanes.push_back(initial(id));
         const size_t n = lanes.size();
         cold.assign(n, 0);
+#ifdef STRIX_ROW_TIERSTREAM
+        if (site && !hold) {
+            auto ts_banks = tiers();
+            for (size_t b = 0; b < ts_banks.size() && b < deferred_admits.size(); ++b) {
+                if (!deferred_admits[b].enabled())
+                    continue;
+                if (speculative && n > 1) {
+                    if (count_cold && b < flags.size())
+                        deferred_admits[b].begin(ts_banks[b]->context(), unsigned(n), flags[b]);
+                    else
+                        deferred_admits[b].begin(ts_banks[b]->context(), unsigned(n), ts_banks[b]->on_device());
+                } else {
+                    deferred_admits[b].disable(ts_banks[b]->context());
+                }
+            }
+        }
+#endif
         unsigned slot = 0;
         for (unsigned l = 0; l < 92; l++) {
             if (pattern[l] == 'E')
@@ -418,6 +466,15 @@ struct Runner : Reference {
     }
     // Keep the first rows of the last speculative window.
     void rollback(unsigned kept, unsigned total) {
+#ifdef STRIX_ROW_TIERSTREAM
+        if (site) {
+            auto ts_banks = tiers();
+            for (size_t b = 0; b < ts_banks.size() && b < deferred_admits.size(); ++b) {
+                if (deferred_admits[b].active())
+                    deferred_admits[b].commit(ts_banks[b]->context(), kept);
+            }
+        }
+#endif
         if (!kept || kept >= total)
             return;
         for (auto &entry : recurrent)
@@ -757,6 +814,46 @@ int main(int argc, char **argv) try {
         model.site->banks.push_back(open_bank(paths[i], options, model.banks, split.device_per_rank,
                                               split.host_per_rank, paired ? unsigned(pair_rank) : i, world,
                                               unsigned(paths.size())));
+    }
+    if (model.site) {
+        model.deferred_admits.clear();
+        for (auto &bank : model.site->banks) {
+            auto lease = bank->lease();
+            model.deferred_admits.emplace_back(lease.first, lease.units);
+        }
+#if __has_include(<tierstream/dg_matrix.h>)
+        model.early_dispatchers.clear();
+        bool any_early = false;
+        for (auto &bank : model.site->banks) {
+            auto d = EarlyExpert::open(bank->context());
+            any_early = any_early || (d != nullptr);
+            model.early_dispatchers.push_back(std::move(d));
+        }
+        if (any_early) {
+            if (hit_graphs)
+                std::cerr << "warning: STRIX_EARLY_GATE_UP=1 bypasses HIP hit graphs for early-dispatched rows\n";
+            auto *dispatchers = &model.early_dispatchers;
+            model.site->early = std::make_unique<gpu::GatedSite::EarlyHooks>(gpu::GatedSite::EarlyHooks{
+                [dispatchers](size_t b, int gated_layer, const gpu::ExpertCall &call) -> bool {
+                    if (b >= dispatchers->size() || !(*dispatchers)[b])
+                        return false;
+                    if (call.width != contract.latent || call.hidden != contract.hidden)
+                        return false;
+                    EarlyExpert::begin(*(*dispatchers)[b], gated_layer, call);
+                    return true;
+                },
+                [dispatchers](size_t b, int local_unit, const gpu::ExpertCall &call,
+                              std::span<const gpu::Byte> resident, gpu::Queue queue) -> bool {
+                    if (b >= dispatchers->size() || !(*dispatchers)[b])
+                        return false;
+                    return EarlyExpert::down(*(*dispatchers)[b], local_unit, call, resident.data(), queue);
+                },
+                [dispatchers](size_t b) {
+                    if (b < dispatchers->size() && (*dispatchers)[b])
+                        (*dispatchers)[b]->finish();
+                }});
+        }
+#endif
     }
 #ifdef __HIPCC__
     if (hit_graphs)
