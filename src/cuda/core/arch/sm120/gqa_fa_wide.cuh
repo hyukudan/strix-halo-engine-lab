@@ -359,17 +359,11 @@ __global__ void gqa_fa_wide_kernel(float* __restrict__ q,
     }
 }
 
-// Helper to configure dynamic shared memory (>48 KiB for Bc=64) and launch.
+// Helper to configure dynamic shared memory (>48 KiB for Bc=64) before graph capture.
 template <unsigned GroupH, unsigned QRows, unsigned Bc>
-inline cudaError_t launch_gqa_fa_wide_cfg(float* q, const float* gate, const __half* cache,
-                                          const unsigned* start, unsigned capacity, unsigned window,
-                                          unsigned heads, unsigned kv, unsigned rows,
-                                          cudaStream_t stream) {
-    constexpr unsigned Warps = GroupH * (QRows / 16U);
-    constexpr unsigned Threads = Warps * 32U;
+inline cudaError_t prepare_gqa_fa_wide_cfg() {
     constexpr unsigned Stride = 136U;
     constexpr std::size_t SmemBytes = 2ULL * 2ULL * Bc * Stride * sizeof(__half);
-
     if constexpr (SmemBytes > 48ULL * 1024ULL) {
         static bool configured = false;
         if (!configured) {
@@ -381,6 +375,26 @@ inline cudaError_t launch_gqa_fa_wide_cfg(float* q, const float* gate, const __h
             configured = true;
         }
     }
+    return cudaSuccess;
+}
+
+inline cudaError_t prepare_gqa_fa_wide() {
+    return prepare_gqa_fa_wide_cfg<8U, 16U, 64U>();
+}
+
+// Helper to configure dynamic shared memory (>48 KiB for Bc=64) and launch.
+template <unsigned GroupH, unsigned QRows, unsigned Bc>
+inline cudaError_t launch_gqa_fa_wide_cfg(float* q, const float* gate, const __half* cache,
+                                          const unsigned* start, unsigned capacity, unsigned window,
+                                          unsigned heads, unsigned kv, unsigned rows,
+                                          cudaStream_t stream) {
+    constexpr unsigned Warps = GroupH * (QRows / 16U);
+    constexpr unsigned Threads = Warps * 32U;
+    constexpr unsigned Stride = 136U;
+    constexpr std::size_t SmemBytes = 2ULL * 2ULL * Bc * Stride * sizeof(__half);
+
+    cudaError_t err = prepare_gqa_fa_wide_cfg<GroupH, QRows, Bc>();
+    if (err != cudaSuccess) return err;
     const dim3 grid(heads / GroupH, (rows + QRows - 1U) / QRows);
     gqa_fa_wide_kernel<GroupH, QRows, Bc><<<grid, Threads, SmemBytes, stream>>>(
         q, gate, cache, start, capacity, window, heads, kv, rows);
