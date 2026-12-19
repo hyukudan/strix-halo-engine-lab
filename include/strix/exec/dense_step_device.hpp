@@ -31,13 +31,24 @@ __device__ inline void visit_row(unsigned width, Read read, Apply apply) {
 #pragma unroll
         for (unsigned i=0;i<batch;++i) apply(j+i*blockDim.x,values[i]);
     }
+#elif defined(__HIPCC__)
+    constexpr unsigned batch=4;
+    for (; j+(batch-1)*blockDim.x<width; j+=batch*blockDim.x) {
+        decltype(read(j)) values[batch];
+#pragma unroll
+        for (unsigned i=0;i<batch;++i) values[i]=read(j+i*blockDim.x);
+#pragma unroll
+        for (unsigned i=0;i<batch;++i) apply(j+i*blockDim.x,values[i]);
+    }
 #endif
     for (; j<width; j+=blockDim.x) apply(j,read(j));
 }
 
 // One CTA per row. With a residual, accumulate into the output in place.
+// Optional peaks buffer records per-row max(|out|) in the same pass.
 __global__ void norm(const float* x, float* out, const unsigned short* weights,
-                     unsigned width, float eps, bool centered, bool residual, float factor) {
+                     unsigned width, float eps, bool centered, bool residual, float factor,
+                     float* peaks = nullptr) {
     __shared__ float sum[256];
     unsigned t = threadIdx.x, base = blockIdx.x*width;
     float s = 0;
@@ -50,14 +61,87 @@ __global__ void norm(const float* x, float* out, const unsigned short* weights,
         __syncthreads();
     }
     float inv = 1.F/sqrtf(sum[0]/width+eps);
+    float peak = 0.F;
     struct Inputs { float x, w, skip; };
     visit_row(width,[&](unsigned j) {
         float w = weights ? fp::u2f(unsigned(weights[j])<<16)+float(centered) : 1.F;
         return Inputs{x[base+j],w,residual?out[base+j]:0.F};
     },[&](unsigned j, Inputs a) {
         float y = bf16_round(a.x*inv*a.w);
-        out[base+j] = residual ? bf16_round(a.skip+y) : bf16_round(y*factor);
+        float v = residual ? bf16_round(a.skip+y) : bf16_round(y*factor);
+        out[base+j] = v;
+        if (peaks) peak = fmaxf(peak, fabsf(v));
     });
+    if (peaks) {
+        __syncthreads();
+        sum[t] = peak;
+        __syncthreads();
+        for (unsigned d=blockDim.x/2; d; d/=2) {
+            if (t<d) sum[t] = fmaxf(sum[t], sum[t+d]);
+            __syncthreads();
+        }
+        if (!t) peaks[blockIdx.x] = sum[0];
+    }
+}
+
+// Fused post-norm residual update + next pre-norm + per-row peak:
+//   x[r] = bf16_round(x[r] + bf16_round(y[r] * inv1 * (w1 + 1)))
+//   y[r] = bf16_round(x[r] * inv2 * (w2 + 1))
+//   peaks[r] = max(|y[r]|)
+// Bitwise identical to norm(post=true) + norm(post=false) + row_peaks.
+__global__ void norm_residual_prenorm(float* y, float* x,
+                                      const unsigned short* w_post,
+                                      const unsigned short* w_pre,
+                                      unsigned width, float eps_post, float eps_pre,
+                                      float* peaks = nullptr) {
+    __shared__ float smem[256];
+    const unsigned t = threadIdx.x, base = blockIdx.x * width;
+    float s1 = 0.F;
+    visit_row(width, [&](unsigned j) { return y[base + j]; },
+              [&](unsigned, float a) { s1 += a * a; });
+    smem[t] = s1;
+    __syncthreads();
+    for (unsigned d = blockDim.x / 2; d; d /= 2) {
+        if (t < d) smem[t] += smem[t + d];
+        __syncthreads();
+    }
+    const float inv1 = 1.F / sqrtf(smem[0] / width + eps_post);
+    float s2 = 0.F;
+    struct PostIn { float y, w, skip; };
+    visit_row(width, [&](unsigned j) {
+        return PostIn{y[base + j], fp::u2f(unsigned(w_post[j]) << 16) + 1.F, x[base + j]};
+    }, [&](unsigned j, PostIn a) {
+        float xn = bf16_round(a.skip + bf16_round(a.y * inv1 * a.w));
+        x[base + j] = xn;
+        s2 += xn * xn;
+    });
+    __syncthreads();
+    smem[t] = s2;
+    __syncthreads();
+    for (unsigned d = blockDim.x / 2; d; d /= 2) {
+        if (t < d) smem[t] += smem[t + d];
+        __syncthreads();
+    }
+    const float inv2 = 1.F / sqrtf(smem[0] / width + eps_pre);
+    float peak = 0.F;
+    struct PreIn { float x, w; };
+    visit_row(width, [&](unsigned j) {
+        return PreIn{x[base + j], fp::u2f(unsigned(w_pre[j]) << 16) + 1.F};
+    }, [&](unsigned j, PreIn a) {
+        float yn = bf16_round(a.x * inv2 * a.w);
+        y[base + j] = yn;
+        if (peaks) peak = fmaxf(peak, fabsf(yn));
+    });
+    if (peaks) {
+        __syncthreads();
+        smem[t] = peak;
+        __syncthreads();
+        for (unsigned d = blockDim.x / 2; d; d /= 2) {
+            if (t < d) smem[t] = fmaxf(smem[t], smem[t + d]);
+            __syncthreads();
+        }
+        if (!t) peaks[blockIdx.x] = smem[0];
+    }
 }
 
 __global__ void quantize(const float* x, float* out, unsigned width, float global,
@@ -94,6 +178,33 @@ __global__ void quantize(const float* x, float* out, unsigned width, float globa
 __global__ void swiglu(float* gate, const float* up) {
     unsigned i = blockIdx.x*256+threadIdx.x;
     gate[i] = bf16_round(gate[i]/(1.F+expf(-gate[i]))*up[i]);
+}
+
+// Fused SwiGLU + per-row peak (1 CTA per row, float4 vectorized). Bitwise identical to swiglu + row_peak.
+__global__ void swiglu_peak(float* gate, const float* up, float* peaks, unsigned width) {
+    __shared__ float vals[256];
+    const unsigned t = threadIdx.x;
+    const unsigned vec_w = width / 4U;
+    float4* gv = reinterpret_cast<float4*>(gate) + std::size_t{blockIdx.x} * vec_w;
+    const float4* uv = reinterpret_cast<const float4*>(up) + std::size_t{blockIdx.x} * vec_w;
+    float peak = 0.F;
+    auto act = [](float g, float u) -> float {
+        return bf16_round(g / (1.F + expf(-g)) * u);
+    };
+    for (unsigned j = t; j < vec_w; j += 256U) {
+        const float4 g = gv[j], u = uv[j];
+        const float4 out{act(g.x, u.x), act(g.y, u.y), act(g.z, u.z), act(g.w, u.w)};
+        gv[j] = out;
+        peak = fmaxf(peak, fmaxf(fmaxf(fabsf(out.x), fabsf(out.y)), fmaxf(fabsf(out.z), fabsf(out.w))));
+    }
+    vals[t] = peak;
+    __syncthreads();
+    for (unsigned d = 128U; d; d >>= 1) {
+        if (t < d) vals[t] = fmaxf(vals[t], vals[t + d]);
+        __syncthreads();
+    }
+    if (!t) peaks[blockIdx.x] = vals[0];
+    if (!blockIdx.x && t >= gridDim.x && t < 16U) peaks[t] = 0.F;
 }
 
 __global__ void capped_argmax(const float* logits, unsigned n, float multiplier,
