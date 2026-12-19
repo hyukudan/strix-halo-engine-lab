@@ -58,10 +58,45 @@ class MappedReduction {
         } catch (...) { self.error_=std::current_exception(); }
     }
     unsigned capacity_;
+    static constexpr unsigned kMaxOverlapChunks = 5;
+    hipStream_t comm_stream_{};
+    hipEvent_t ev_pack_[kMaxOverlapChunks]{};
+    hipEvent_t ev_rx_{};
+    void ensure_comm() {
+        if (!comm_stream_) {
+            device::native::check(hipStreamCreateWithFlags(&comm_stream_, hipStreamNonBlocking), "allocate comm stream");
+            for (auto& e : ev_pack_)
+                device::native::check(hipEventCreateWithFlags(&e, hipEventDisableTiming), "allocate pack event");
+            device::native::check(hipEventCreateWithFlags(&ev_rx_, hipEventDisableTiming), "allocate rx event");
+        }
+    }
 public:
     MappedReduction(Transport& link, unsigned rank, unsigned capacity, DeviceExchange* direct)
         : link_(link), order_(rank), direct_(direct), local_(direct?capacity:0), remote_(direct?capacity:0),
           tx_(direct?0:capacity), rx_(direct?0:capacity), capacity_(capacity) {}
+    ~MappedReduction() {
+        if (ev_rx_) (void)hipEventDestroy(ev_rx_);
+        for (auto& e : ev_pack_) if (e) (void)hipEventDestroy(e);
+        if (comm_stream_) (void)hipStreamDestroy(comm_stream_);
+    }
+    bool has_direct() const noexcept { return direct_ != nullptr; }
+    bool is_recording() const noexcept { return recording_ != nullptr; }
+    void record_chunk_ready(hipStream_t compute, unsigned idx) {
+        if (idx >= kMaxOverlapChunks) throw std::invalid_argument("overlap chunk index out of range");
+        ensure_comm();
+        device::native::check(hipEventRecord(ev_pack_[idx], compute), "record pack event");
+    }
+    void submit_chunk_async(unsigned idx, unsigned offset, unsigned count, unsigned next_hint = 0) {
+        if (idx >= kMaxOverlapChunks) throw std::invalid_argument("overlap chunk index out of range");
+        ensure_comm();
+        device::native::check(hipStreamWaitEvent(comm_stream_, ev_pack_[idx], 0), "wait pack event");
+        submit_slice(comm_stream_, offset, count, next_hint);
+    }
+    void wait_chunks(hipStream_t compute) {
+        if (!comm_stream_) return;
+        device::native::check(hipEventRecord(ev_rx_, comm_stream_), "record rx event");
+        device::native::check(hipStreamWaitEvent(compute, ev_rx_, 0), "wait rx event");
+    }
     struct Graph {
         DeviceReplay::Round round;
         hipGraphExec_t executable{};
@@ -283,9 +318,20 @@ __global__ void sum_mapped_int8_norm_residual_prenorm(
     };
 
     float s1 = 0.F;
-    for (unsigned j = t; j < vec_w; j += 256U) {
-        const float4 yv = decode4(j);
-        s1 += yv.x * yv.x + yv.y * yv.y + yv.z * yv.z + yv.w * yv.w;
+    float4 cached[7];
+    const bool use_cache = vec_w <= 256U * 7U;
+    if (use_cache) {
+        unsigned idx = 0U;
+        for (unsigned j = t; j < vec_w; j += 256U, ++idx) {
+            const float4 yv = decode4(j);
+            cached[idx] = yv;
+            s1 += yv.x * yv.x + yv.y * yv.y + yv.z * yv.z + yv.w * yv.w;
+        }
+    } else {
+        for (unsigned j = t; j < vec_w; j += 256U) {
+            const float4 yv = decode4(j);
+            s1 += yv.x * yv.x + yv.y * yv.y + yv.z * yv.z + yv.w * yv.w;
+        }
     }
     smem[t] = s1;
     __syncthreads();
@@ -296,17 +342,34 @@ __global__ void sum_mapped_int8_norm_residual_prenorm(
     const float inv1 = 1.F / sqrtf(smem[0] / static_cast<float>(width) + eps_post);
 
     float s2 = 0.F;
-    for (unsigned j = t; j < vec_w; j += 256U) {
-        const float4 yv = decode4(j);
-        const ushort4 w1 = w1_vec[j];
-        const float4 xv = x_vec[j];
-        float4 xn;
-        xn.x = weight::scalar_float::bf16_round(xv.x + weight::scalar_float::bf16_round(yv.x * inv1 * (weight::scalar_float::u2f(unsigned(w1.x) << 16) + 1.F)));
-        xn.y = weight::scalar_float::bf16_round(xv.y + weight::scalar_float::bf16_round(yv.y * inv1 * (weight::scalar_float::u2f(unsigned(w1.y) << 16) + 1.F)));
-        xn.z = weight::scalar_float::bf16_round(xv.z + weight::scalar_float::bf16_round(yv.z * inv1 * (weight::scalar_float::u2f(unsigned(w1.z) << 16) + 1.F)));
-        xn.w = weight::scalar_float::bf16_round(xv.w + weight::scalar_float::bf16_round(yv.w * inv1 * (weight::scalar_float::u2f(unsigned(w1.w) << 16) + 1.F)));
-        x_vec[j] = xn;
-        if (w_pre) s2 += xn.x * xn.x + xn.y * xn.y + xn.z * xn.z + xn.w * xn.w;
+    if (use_cache) {
+        unsigned idx = 0U;
+        for (unsigned j = t; j < vec_w; j += 256U, ++idx) {
+            const float4 yv = cached[idx];
+            const ushort4 w1 = w1_vec[j];
+            const float4 xv = x_vec[j];
+            float4 xn;
+            xn.x = weight::scalar_float::bf16_round(xv.x + weight::scalar_float::bf16_round(yv.x * inv1 * (weight::scalar_float::u2f(unsigned(w1.x) << 16) + 1.F)));
+            xn.y = weight::scalar_float::bf16_round(xv.y + weight::scalar_float::bf16_round(yv.y * inv1 * (weight::scalar_float::u2f(unsigned(w1.y) << 16) + 1.F)));
+            xn.z = weight::scalar_float::bf16_round(xv.z + weight::scalar_float::bf16_round(yv.z * inv1 * (weight::scalar_float::u2f(unsigned(w1.z) << 16) + 1.F)));
+            xn.w = weight::scalar_float::bf16_round(xv.w + weight::scalar_float::bf16_round(yv.w * inv1 * (weight::scalar_float::u2f(unsigned(w1.w) << 16) + 1.F)));
+            x_vec[j] = xn;
+            cached[idx] = xn;
+            if (w_pre) s2 += xn.x * xn.x + xn.y * xn.y + xn.z * xn.z + xn.w * xn.w;
+        }
+    } else {
+        for (unsigned j = t; j < vec_w; j += 256U) {
+            const float4 yv = decode4(j);
+            const ushort4 w1 = w1_vec[j];
+            const float4 xv = x_vec[j];
+            float4 xn;
+            xn.x = weight::scalar_float::bf16_round(xv.x + weight::scalar_float::bf16_round(yv.x * inv1 * (weight::scalar_float::u2f(unsigned(w1.x) << 16) + 1.F)));
+            xn.y = weight::scalar_float::bf16_round(xv.y + weight::scalar_float::bf16_round(yv.y * inv1 * (weight::scalar_float::u2f(unsigned(w1.y) << 16) + 1.F)));
+            xn.z = weight::scalar_float::bf16_round(xv.z + weight::scalar_float::bf16_round(yv.z * inv1 * (weight::scalar_float::u2f(unsigned(w1.z) << 16) + 1.F)));
+            xn.w = weight::scalar_float::bf16_round(xv.w + weight::scalar_float::bf16_round(yv.w * inv1 * (weight::scalar_float::u2f(unsigned(w1.w) << 16) + 1.F)));
+            x_vec[j] = xn;
+            if (w_pre) s2 += xn.x * xn.x + xn.y * xn.y + xn.z * xn.z + xn.w * xn.w;
+        }
     }
     if (!w_pre) return;
 
@@ -321,16 +384,302 @@ __global__ void sum_mapped_int8_norm_residual_prenorm(
     float4* y_vec = reinterpret_cast<float4*>(y_next) + std::size_t{row} * vec_w;
     const ushort4* w2_vec = reinterpret_cast<const ushort4*>(w_pre);
     float peak = 0.F;
-    for (unsigned j = t; j < vec_w; j += 256U) {
-        const float4 xv = x_vec[j];
-        const ushort4 w2 = w2_vec[j];
-        float4 yn;
-        yn.x = weight::scalar_float::bf16_round(xv.x * inv2 * (weight::scalar_float::u2f(unsigned(w2.x) << 16) + 1.F));
-        yn.y = weight::scalar_float::bf16_round(xv.y * inv2 * (weight::scalar_float::u2f(unsigned(w2.y) << 16) + 1.F));
-        yn.z = weight::scalar_float::bf16_round(xv.z * inv2 * (weight::scalar_float::u2f(unsigned(w2.z) << 16) + 1.F));
-        yn.w = weight::scalar_float::bf16_round(xv.w * inv2 * (weight::scalar_float::u2f(unsigned(w2.w) << 16) + 1.F));
-        y_vec[j] = yn;
-        if (peaks) peak = fmaxf(peak, fmaxf(fmaxf(fabsf(yn.x), fabsf(yn.y)), fmaxf(fabsf(yn.z), fabsf(yn.w))));
+    if (use_cache) {
+        unsigned idx = 0U;
+        for (unsigned j = t; j < vec_w; j += 256U, ++idx) {
+            const float4 xv = cached[idx];
+            const ushort4 w2 = w2_vec[j];
+            float4 yn;
+            yn.x = weight::scalar_float::bf16_round(xv.x * inv2 * (weight::scalar_float::u2f(unsigned(w2.x) << 16) + 1.F));
+            yn.y = weight::scalar_float::bf16_round(xv.y * inv2 * (weight::scalar_float::u2f(unsigned(w2.y) << 16) + 1.F));
+            yn.z = weight::scalar_float::bf16_round(xv.z * inv2 * (weight::scalar_float::u2f(unsigned(w2.z) << 16) + 1.F));
+            yn.w = weight::scalar_float::bf16_round(xv.w * inv2 * (weight::scalar_float::u2f(unsigned(w2.w) << 16) + 1.F));
+            y_vec[j] = yn;
+            if (peaks) peak = fmaxf(peak, fmaxf(fmaxf(fabsf(yn.x), fabsf(yn.y)), fmaxf(fabsf(yn.z), fabsf(yn.w))));
+        }
+    } else {
+        for (unsigned j = t; j < vec_w; j += 256U) {
+            const float4 xv = x_vec[j];
+            const ushort4 w2 = w2_vec[j];
+            float4 yn;
+            yn.x = weight::scalar_float::bf16_round(xv.x * inv2 * (weight::scalar_float::u2f(unsigned(w2.x) << 16) + 1.F));
+            yn.y = weight::scalar_float::bf16_round(xv.y * inv2 * (weight::scalar_float::u2f(unsigned(w2.y) << 16) + 1.F));
+            yn.z = weight::scalar_float::bf16_round(xv.z * inv2 * (weight::scalar_float::u2f(unsigned(w2.z) << 16) + 1.F));
+            yn.w = weight::scalar_float::bf16_round(xv.w * inv2 * (weight::scalar_float::u2f(unsigned(w2.w) << 16) + 1.F));
+            y_vec[j] = yn;
+            if (peaks) peak = fmaxf(peak, fmaxf(fmaxf(fabsf(yn.x), fabsf(yn.y)), fmaxf(fabsf(yn.z), fabsf(yn.w))));
+        }
+    }
+    if (peaks) {
+        __syncthreads();
+        smem[t] = peak;
+        __syncthreads();
+        for (unsigned d = 128U; d; d >>= 1) {
+            if (t < d) smem[t] = fmaxf(smem[t], smem[t + d]);
+            __syncthreads();
+        }
+        if (!t) peaks[row] = smem[0];
+    }
+}
+
+struct ColChunks {
+    unsigned count = 0;
+    unsigned floats_off[5]{};
+    unsigned vec_off[5]{};
+    unsigned vec_end[5]{};
+    unsigned chunk_grps[5]{};
+};
+
+// Fused column-split INT8_G256 mapped sum + post-norm residual + optional next pre-norm + row peak.
+__global__ void sum_mapped_int8_cols_norm_residual_prenorm(
+    const float* local, const float* remote, ColChunks chunks,
+    float* x, float* y_next,
+    const unsigned short* w_post, const unsigned short* w_pre,
+    unsigned width, float eps_post, float eps_pre, float* peaks) {
+    __shared__ float smem[256];
+    const unsigned t = threadIdx.x;
+    const unsigned row = blockIdx.x;
+    const unsigned vec_w = width / 4U;
+    float4* x_vec = reinterpret_cast<float4*>(x) + std::size_t{row} * vec_w;
+    const ushort4* w1_vec = reinterpret_cast<const ushort4*>(w_post);
+
+    auto decode4 = [&](unsigned j) -> float4 {
+        unsigned c = 0U;
+        if (chunks.count > 1U && j >= chunks.vec_end[0]) c = 1U;
+        if (chunks.count > 2U && j >= chunks.vec_end[1]) c = 2U;
+        if (chunks.count > 3U && j >= chunks.vec_end[2]) c = 3U;
+        if (chunks.count > 4U && j >= chunks.vec_end[3]) c = 4U;
+        const unsigned c_vec_w = chunks.vec_end[c] - chunks.vec_off[c];
+        const unsigned c_grp_w = c_vec_w >> 6;
+        const unsigned lj = j - chunks.vec_off[c];
+        const unsigned g = lj >> 6;
+        const float* l_base = local + chunks.floats_off[c];
+        const float* r_base = remote + chunks.floats_off[c];
+        const unsigned lw = reinterpret_cast<const unsigned*>(l_base)[std::size_t{row} * c_vec_w + lj];
+        const unsigned rw = reinterpret_cast<const unsigned*>(r_base)[std::size_t{row} * c_vec_w + lj];
+        const float ls = __half2float(reinterpret_cast<const __half*>(l_base + std::size_t{chunks.chunk_grps[c]} * 64U)[std::size_t{row} * c_grp_w + g]);
+        const float rs = __half2float(reinterpret_cast<const __half*>(r_base + std::size_t{chunks.chunk_grps[c]} * 64U)[std::size_t{row} * c_grp_w + g]);
+        auto lane = [&](unsigned s) -> float {
+            const float lv = static_cast<float>(static_cast<signed char>((lw >> s) & 0xFFU));
+            const float rv = static_cast<float>(static_cast<signed char>((rw >> s) & 0xFFU));
+            return weight::scalar_float::bf16_round(ls * lv + rs * rv);
+        };
+        return float4{lane(0U), lane(8U), lane(16U), lane(24U)};
+    };
+
+    float s1 = 0.F;
+    float4 cached[7];
+    const bool use_cache = vec_w <= 256U * 7U;
+    if (use_cache) {
+        unsigned idx = 0U;
+        for (unsigned j = t; j < vec_w; j += 256U, ++idx) {
+            const float4 yv = decode4(j);
+            cached[idx] = yv;
+            s1 += yv.x * yv.x + yv.y * yv.y + yv.z * yv.z + yv.w * yv.w;
+        }
+    } else {
+        for (unsigned j = t; j < vec_w; j += 256U) {
+            const float4 yv = decode4(j);
+            s1 += yv.x * yv.x + yv.y * yv.y + yv.z * yv.z + yv.w * yv.w;
+        }
+    }
+    smem[t] = s1;
+    __syncthreads();
+    for (unsigned d = 128U; d; d >>= 1) {
+        if (t < d) smem[t] += smem[t + d];
+        __syncthreads();
+    }
+    const float inv1 = 1.F / sqrtf(smem[0] / static_cast<float>(width) + eps_post);
+
+    float s2 = 0.F;
+    if (use_cache) {
+        unsigned idx = 0U;
+        for (unsigned j = t; j < vec_w; j += 256U, ++idx) {
+            const float4 yv = cached[idx];
+            const ushort4 w1 = w1_vec[j];
+            const float4 xv = x_vec[j];
+            float4 xn;
+            xn.x = weight::scalar_float::bf16_round(xv.x + weight::scalar_float::bf16_round(yv.x * inv1 * (weight::scalar_float::u2f(unsigned(w1.x) << 16) + 1.F)));
+            xn.y = weight::scalar_float::bf16_round(xv.y + weight::scalar_float::bf16_round(yv.y * inv1 * (weight::scalar_float::u2f(unsigned(w1.y) << 16) + 1.F)));
+            xn.z = weight::scalar_float::bf16_round(xv.z + weight::scalar_float::bf16_round(yv.z * inv1 * (weight::scalar_float::u2f(unsigned(w1.z) << 16) + 1.F)));
+            xn.w = weight::scalar_float::bf16_round(xv.w + weight::scalar_float::bf16_round(yv.w * inv1 * (weight::scalar_float::u2f(unsigned(w1.w) << 16) + 1.F)));
+            x_vec[j] = xn;
+            cached[idx] = xn;
+            if (w_pre) s2 += xn.x * xn.x + xn.y * xn.y + xn.z * xn.z + xn.w * xn.w;
+        }
+    } else {
+        for (unsigned j = t; j < vec_w; j += 256U) {
+            const float4 yv = decode4(j);
+            const ushort4 w1 = w1_vec[j];
+            const float4 xv = x_vec[j];
+            float4 xn;
+            xn.x = weight::scalar_float::bf16_round(xv.x + weight::scalar_float::bf16_round(yv.x * inv1 * (weight::scalar_float::u2f(unsigned(w1.x) << 16) + 1.F)));
+            xn.y = weight::scalar_float::bf16_round(xv.y + weight::scalar_float::bf16_round(yv.y * inv1 * (weight::scalar_float::u2f(unsigned(w1.y) << 16) + 1.F)));
+            xn.z = weight::scalar_float::bf16_round(xv.z + weight::scalar_float::bf16_round(yv.z * inv1 * (weight::scalar_float::u2f(unsigned(w1.z) << 16) + 1.F)));
+            xn.w = weight::scalar_float::bf16_round(xv.w + weight::scalar_float::bf16_round(yv.w * inv1 * (weight::scalar_float::u2f(unsigned(w1.w) << 16) + 1.F)));
+            x_vec[j] = xn;
+            if (w_pre) s2 += xn.x * xn.x + xn.y * xn.y + xn.z * xn.z + xn.w * xn.w;
+        }
+    }
+    if (!w_pre) return;
+
+    __syncthreads();
+    smem[t] = s2;
+    __syncthreads();
+    for (unsigned d = 128U; d; d >>= 1) {
+        if (t < d) smem[t] += smem[t + d];
+        __syncthreads();
+    }
+    const float inv2 = 1.F / sqrtf(smem[0] / static_cast<float>(width) + eps_pre);
+    float4* y_vec = reinterpret_cast<float4*>(y_next) + std::size_t{row} * vec_w;
+    const ushort4* w2_vec = reinterpret_cast<const ushort4*>(w_pre);
+    float peak = 0.F;
+    if (use_cache) {
+        unsigned idx = 0U;
+        for (unsigned j = t; j < vec_w; j += 256U, ++idx) {
+            const float4 xv = cached[idx];
+            const ushort4 w2 = w2_vec[j];
+            float4 yn;
+            yn.x = weight::scalar_float::bf16_round(xv.x * inv2 * (weight::scalar_float::u2f(unsigned(w2.x) << 16) + 1.F));
+            yn.y = weight::scalar_float::bf16_round(xv.y * inv2 * (weight::scalar_float::u2f(unsigned(w2.y) << 16) + 1.F));
+            yn.z = weight::scalar_float::bf16_round(xv.z * inv2 * (weight::scalar_float::u2f(unsigned(w2.z) << 16) + 1.F));
+            yn.w = weight::scalar_float::bf16_round(xv.w * inv2 * (weight::scalar_float::u2f(unsigned(w2.w) << 16) + 1.F));
+            y_vec[j] = yn;
+            if (peaks) peak = fmaxf(peak, fmaxf(fmaxf(fabsf(yn.x), fabsf(yn.y)), fmaxf(fabsf(yn.z), fabsf(yn.w))));
+        }
+    } else {
+        for (unsigned j = t; j < vec_w; j += 256U) {
+            const float4 xv = x_vec[j];
+            const ushort4 w2 = w2_vec[j];
+            float4 yn;
+            yn.x = weight::scalar_float::bf16_round(xv.x * inv2 * (weight::scalar_float::u2f(unsigned(w2.x) << 16) + 1.F));
+            yn.y = weight::scalar_float::bf16_round(xv.y * inv2 * (weight::scalar_float::u2f(unsigned(w2.y) << 16) + 1.F));
+            yn.z = weight::scalar_float::bf16_round(xv.z * inv2 * (weight::scalar_float::u2f(unsigned(w2.z) << 16) + 1.F));
+            yn.w = weight::scalar_float::bf16_round(xv.w * inv2 * (weight::scalar_float::u2f(unsigned(w2.w) << 16) + 1.F));
+            y_vec[j] = yn;
+            if (peaks) peak = fmaxf(peak, fmaxf(fmaxf(fabsf(yn.x), fabsf(yn.y)), fmaxf(fabsf(yn.z), fabsf(yn.w))));
+        }
+    }
+    if (peaks) {
+        __syncthreads();
+        smem[t] = peak;
+        __syncthreads();
+        for (unsigned d = 128U; d; d >>= 1) {
+            if (t < d) smem[t] = fmaxf(smem[t], smem[t + d]);
+            __syncthreads();
+        }
+        if (!t) peaks[row] = smem[0];
+    }
+}
+
+// Bitwise-exact fused BF16 mapped sum (contiguous when chunks.count==0, or column-split 2..5)
+// + post-norm residual + optional next pre-norm + row peak.
+// Preserves op::visit_row scalar iteration order (j = t + k*256) for exact 0-ULP FP32 parity.
+__global__ void sum_mapped_bf16_cols_norm_residual_prenorm(
+    const float* local, const float* remote, ColChunks chunks,
+    float* x, float* y_next,
+    const unsigned short* w_post, const unsigned short* w_pre,
+    unsigned width, float eps_post, float eps_pre, float* peaks) {
+    __shared__ float smem[256];
+    const unsigned t = threadIdx.x;
+    const unsigned row = blockIdx.x;
+    const unsigned base = row * width;
+
+    auto decode1 = [&](unsigned j) -> float {
+        unsigned c = 0U;
+        unsigned c_w = width;
+        unsigned lj = j;
+        unsigned f_off = 0U;
+        if (chunks.count) {
+            const unsigned vj = j >> 2;
+            if (chunks.count > 1U && vj >= chunks.vec_end[0]) c = 1U;
+            if (chunks.count > 2U && vj >= chunks.vec_end[1]) c = 2U;
+            if (chunks.count > 3U && vj >= chunks.vec_end[2]) c = 3U;
+            if (chunks.count > 4U && vj >= chunks.vec_end[3]) c = 4U;
+            c_w = (chunks.vec_end[c] - chunks.vec_off[c]) << 2;
+            lj = j - (chunks.vec_off[c] << 2);
+            f_off = chunks.floats_off[c];
+        }
+        const std::size_t idx = std::size_t{row} * (c_w >> 1) + (lj >> 1);
+        const unsigned la = reinterpret_cast<const unsigned*>(local + f_off)[idx];
+        const unsigned ra = reinterpret_cast<const unsigned*>(remote + f_off)[idx];
+        const unsigned l_bits = (lj & 1U) ? (la & 0xFFFF0000U) : (la << 16);
+        const unsigned r_bits = (lj & 1U) ? (ra & 0xFFFF0000U) : (ra << 16);
+        return weight::scalar_float::bf16_round(weight::scalar_float::u2f(l_bits) + weight::scalar_float::u2f(r_bits));
+    };
+
+    float s1 = 0.F;
+    float cached[26];
+    const bool use_cache = width <= 256U * 26U;
+    if (use_cache) {
+        unsigned idx = 0U;
+        for (unsigned j = t; j < width; j += 256U, ++idx) {
+            const float yv = decode1(j);
+            cached[idx] = yv;
+            s1 += yv * yv;
+        }
+    } else {
+        for (unsigned j = t; j < width; j += 256U) {
+            const float yv = decode1(j);
+            s1 += yv * yv;
+        }
+    }
+    smem[t] = s1;
+    __syncthreads();
+    for (unsigned d = 128U; d; d >>= 1) {
+        if (t < d) smem[t] += smem[t + d];
+        __syncthreads();
+    }
+    const float inv1 = 1.F / sqrtf(smem[0] / static_cast<float>(width) + eps_post);
+
+    float s2 = 0.F;
+    if (use_cache) {
+        unsigned idx = 0U;
+        for (unsigned j = t; j < width; j += 256U, ++idx) {
+            const float yv = cached[idx];
+            const float w1 = weight::scalar_float::u2f(unsigned(w_post[j]) << 16) + 1.F;
+            const float xn = weight::scalar_float::bf16_round(x[base + j] + weight::scalar_float::bf16_round(yv * inv1 * w1));
+            x[base + j] = xn;
+            cached[idx] = xn;
+            if (w_pre) s2 += xn * xn;
+        }
+    } else {
+        for (unsigned j = t; j < width; j += 256U) {
+            const float yv = decode1(j);
+            const float w1 = weight::scalar_float::u2f(unsigned(w_post[j]) << 16) + 1.F;
+            const float xn = weight::scalar_float::bf16_round(x[base + j] + weight::scalar_float::bf16_round(yv * inv1 * w1));
+            x[base + j] = xn;
+            if (w_pre) s2 += xn * xn;
+        }
+    }
+    if (!w_pre) return;
+
+    __syncthreads();
+    smem[t] = s2;
+    __syncthreads();
+    for (unsigned d = 128U; d; d >>= 1) {
+        if (t < d) smem[t] += smem[t + d];
+        __syncthreads();
+    }
+    const float inv2 = 1.F / sqrtf(smem[0] / static_cast<float>(width) + eps_pre);
+    float peak = 0.F;
+    if (use_cache) {
+        unsigned idx = 0U;
+        for (unsigned j = t; j < width; j += 256U, ++idx) {
+            const float xv = cached[idx];
+            const float w2 = weight::scalar_float::u2f(unsigned(w_pre[j]) << 16) + 1.F;
+            const float yn = weight::scalar_float::bf16_round(xv * inv2 * w2);
+            y_next[base + j] = yn;
+            if (peaks) peak = fmaxf(peak, fabsf(yn));
+        }
+    } else {
+        for (unsigned j = t; j < width; j += 256U) {
+            const float xv = x[base + j];
+            const float w2 = weight::scalar_float::u2f(unsigned(w_pre[j]) << 16) + 1.F;
+            const float yn = weight::scalar_float::bf16_round(xv * inv2 * w2);
+            y_next[base + j] = yn;
+            if (peaks) peak = fmaxf(peak, fabsf(yn));
+        }
     }
     if (peaks) {
         __syncthreads();

@@ -192,7 +192,8 @@ std::unique_ptr<serve::GenerationEngine> reference_engine(const std::filesystem:
                                                          const std::filesystem::path& draft,
                                                          dist::Transport* peer = nullptr, unsigned rank = 0, bool device_target = false,
                                                          dist::DeviceExchange* direct = nullptr, bool adaptive = false, bool wide = false,
-                                                         std::optional<WindowPrices> prices = std::nullopt, bool tensor = false);
+                                                         std::optional<WindowPrices> prices = std::nullopt, bool tensor = false,
+                                                         bool turbo = false);
 std::unique_ptr<serve::GenerationEngine> reference_slot(serve::GenerationEngine& engine);
 BatchOps* batch_ops(serve::GenerationEngine& engine);
 void run_peer(serve::GenerationEngine& engine);

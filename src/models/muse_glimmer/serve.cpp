@@ -165,7 +165,7 @@ int main(int argc, char** argv) try {
             peer = rank ? dist::tcp_connect(address.substr(0,colon),port,timeout) : dist::tcp_listen(port,timeout);
         }
         if (rank) {
-            auto follower = reference_engine(model,draft,peer.get(),rank,device_target,direct,false,wide);
+            auto follower = reference_engine(model,draft,peer.get(),rank,device_target,direct,false,wide,std::nullopt,false,tier=="turbo");
             run_peer(*follower);
             return 0;
         }
@@ -191,7 +191,7 @@ int main(int argc, char** argv) try {
     if ((adaptive || wide) && !device_target) throw std::invalid_argument("device options require --device-target");
     if (tensor && (!device_target || tier!="turbo"))
         throw std::invalid_argument("--experimental-tensor requires --device-target --profile turbo");
-    auto engine = reference_engine(model,draft,peer.get(),rank,device_target,direct,adaptive,wide,prices,tensor);
+    auto engine = reference_engine(model,draft,peer.get(),rank,device_target,direct,adaptive,wide,prices,tensor,tier=="turbo");
     const bool use_cohort = device_target && slots > 1 && !ranked;
     std::vector<std::unique_ptr<serve::GenerationEngine>> extra;
     if (!use_cohort)
@@ -212,8 +212,13 @@ int main(int argc, char** argv) try {
         config.engine_description += " (experimental CUDA tensor v2, unqualified)";
         std::cerr << "experimental CUDA tensor v2, quality gate pending\n";
     } else if (tier!="exact") {
-        config.engine_description += " (no qualified speed levers, using BASE arithmetic)";
-        std::cerr << tier << ": no qualified speed levers, using BASE arithmetic\n";
+        if (tier=="turbo" && ranked && device_target) {
+            config.reference_class = "TURBO";
+            config.engine_description += " (turbo TP2 prefill wire)";
+        } else {
+            config.engine_description += " (no qualified speed levers, using BASE arithmetic)";
+            std::cerr << tier << ": no qualified speed levers, using BASE arithmetic\n";
+        }
     }
     config.stop_tokens = {200001,200008};
     config.chat_renderer = std::cref(render);

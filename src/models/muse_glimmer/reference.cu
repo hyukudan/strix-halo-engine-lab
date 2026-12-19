@@ -375,6 +375,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
 #if defined(__HIPCC__)
     unsigned prefill_tile_ = 256U;
     bool int8_wire_ = false;
+    unsigned ar_chunks_ = 3U;
 #endif
     WindowPrices prices_{};
 #if defined(__HIPCC__)
@@ -447,7 +448,11 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
         auto linear = [&](const std::string& name, float* src, float* dst, unsigned width,
                           unsigned n, bool split=false, bool assistant_matrix=false, unsigned count=0,
                           unsigned row_offset=0, bool reuse=false, const float* precomputed_peaks=nullptr,
-                          bool defer_int8_sum=false) {
+                          bool defer_sum=false
+#if defined(__HIPCC__)
+                          , const dist::ColChunks* col_chunks=nullptr, unsigned next_exchange_hint=0
+#endif
+                          ) {
             if (!count) count=rows;
             auto& matrix=assistant_matrix?*packed_draft_:model_;
             auto& globals=assistant_matrix?draft_scales_:scales_;
@@ -483,11 +488,17 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             const unsigned wire_floats=int8_wire ? dist::int8_g256_floats(count*n)
                                      : compact_wire ? (count*n/2U) : (count*n);
             const bool fused_frag=use_wmma && !assistant_matrix && count>=16 && (count%16)==0;
+            const bool use_col_overlap=distributed && !assistant_matrix && !nv && use_wmma && compact_wire &&
+                mapped_->has_direct() && !mapped_->is_recording() && col_chunks && col_chunks->count>=2U;
             if (distributed) {
                 if (!assistant_matrix) {
                     if (!precomputed_peaks)
                         dist::row_peak<<<count,256,0,stream>>>(src,width,mapped_->local());
-                    mapped_->submit(stream,count,wire_floats);
+                    const unsigned first_wire = use_col_overlap
+                        ? (int8_wire ? dist::int8_g256_floats(count*(col_chunks->vec_end[0]-col_chunks->vec_off[0])*4U)
+                                     : (count*(col_chunks->vec_end[0]-col_chunks->vec_off[0])*2U))
+                        : wire_floats;
+                    mapped_->submit(stream,count,first_wire);
                 }
                 remote=mapped_->remote();
                 if (!compact_wire) partial=mapped_->local();
@@ -539,6 +550,49 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                 if (count>full) launch.template operator()<true,1>(full,count-full);
             } else {
 #if defined(__HIPCC__)
+                if (use_col_overlap) {
+                    if (!reuse) {
+                        if (fused_frag) {
+                            weight::launch_quantized_fractional_fragments(
+                                src,w.fragments.data(),input_.data(),
+                                mapped_->local(),remote,width,count,stream);
+                        } else {
+                            weight::launch_fractional_fragments(src,w.fragments.data(),width,count,stream);
+                        }
+                    }
+                    const unsigned n_chunks=col_chunks->count;
+                    for (unsigned c=0; c<n_chunks; ++c) {
+                        const unsigned c_col_off=col_chunks->vec_off[c]*4U;
+                        const unsigned c_n=(col_chunks->vec_end[c]-col_chunks->vec_off[c])*4U;
+                        const auto* c_codes=codes_ptr+std::size_t{c_col_off}*(width/2);
+                        const auto* c_scale=scale_ptr+std::size_t{c_col_off}*(width/256)*sizeof(__half);
+                        const auto* c_offset=offset_ptr+std::size_t{c_col_off}*(width/256)*sizeof(__half);
+                        float* c_dst=dst+std::size_t{count}*c_col_off;
+                        const unsigned c_wire_off=col_chunks->floats_off[c];
+                        const unsigned c_wire=int8_wire ? dist::int8_g256_floats(count*c_n) : (count*c_n/2U);
+                        unsigned c_next=next_exchange_hint;
+                        if (c+1U<n_chunks) {
+                            const unsigned next_n=(col_chunks->vec_end[c+1U]-col_chunks->vec_off[c+1U])*4U;
+                            c_next=int8_wire ? dist::int8_g256_floats(count*next_n) : (count*next_n/2U);
+                        }
+                        weight::launch_fractional_wmma(
+                            reinterpret_cast<const unsigned*>(c_codes),
+                            reinterpret_cast<const __half*>(c_scale),
+                            reinterpret_cast<const __half*>(c_offset),
+                            w.fragments.data(),c_dst,width,count,1,false,c_n,stream);
+                        if (int8_wire) {
+                            dist::pack_int8_g256<<<col_chunks->chunk_grps[c],64,0,stream>>>(
+                                c_dst,mapped_->local()+c_wire_off,col_chunks->chunk_grps[c]);
+                        } else {
+                            dist::pack_bf16<<<(count*c_n/2U)/256U,256,0,stream>>>(
+                                c_dst,mapped_->local()+c_wire_off);
+                        }
+                        mapped_->record_chunk_ready(stream,c);
+                        mapped_->submit_chunk_async(c,c_wire_off,c_wire,c_next);
+                    }
+                    mapped_->wait_chunks(stream);
+                    return;
+                }
                 if (use_wmma) {
                     if (!reuse) {
                         if (fused_frag) {
@@ -566,15 +620,16 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                 if (int8_wire) {
                     const unsigned groups=(count*n)/256U;
                     dist::pack_int8_g256<<<groups,64,0,stream>>>(dst,mapped_->local(),groups);
-                    mapped_->submit(stream,wire_floats);
-                    if (!defer_int8_sum)
+                    mapped_->submit(stream,wire_floats,next_exchange_hint);
+                    if (!defer_sum)
                         dist::sum_mapped_int8_g256<<<groups,64,0,stream>>>(mapped_->local(),remote,dst,groups);
                 } else if (compact_wire) {
                     dist::pack_bf16<<<(count*n/2)/256,256,0,stream>>>(dst,mapped_->local());
-                    mapped_->submit(stream,count*n/2);
-                    dist::sum_mapped_bf16<<<(count*n/2)/256,256,0,stream>>>(mapped_->local(),remote,dst);
+                    mapped_->submit(stream,count*n/2,next_exchange_hint);
+                    if (!defer_sum)
+                        dist::sum_mapped_bf16<<<(count*n/2)/256,256,0,stream>>>(mapped_->local(),remote,dst);
                 } else {
-                    mapped_->submit(stream,count*n);
+                    mapped_->submit(stream,count*n,next_exchange_hint);
                     dist::sum_mapped<<<count*n/256,256,0,stream>>>(partial,remote,dst);
                 }
             }
@@ -819,10 +874,37 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
 #if defined(__HIPCC__)
             const bool fuse_norms = wmma_ && !nv && rows >= 16 && (rows % 16) == 0;
             const bool fuse_int8_norm = fuse_norms && peer_ && rows > block && int8_wire_ && (rows * hidden) % 256 == 0;
+            const bool fuse_bf16_norm = fuse_norms && peer_ && rows > block && !int8_wire_ && (rows * hidden) % 512 == 0;
+            dist::ColChunks col_chunks{};
+            if ((fuse_int8_norm || fuse_bf16_norm) && direct_ && !mapped_->is_recording() &&
+                rows >= 128U && (rows % 128U) == 0U && ar_chunks_ >= 2U && hidden == 6656U) {
+                const unsigned k = ar_chunks_;
+                unsigned widths[5]{};
+                if (k == 2U) { widths[0]=3328U; widths[1]=3328U; }
+                else if (k == 3U) { widths[0]=2304U; widths[1]=2304U; widths[2]=2048U; }
+                else if (k == 4U) {
+                    if (fuse_bf16_norm) { widths[0]=1280U; widths[1]=1792U; widths[2]=1792U; widths[3]=1792U; }
+                    else { widths[0]=1792U; widths[1]=1792U; widths[2]=1536U; widths[3]=1536U; }
+                } else { widths[0]=1536U; widths[1]=1280U; widths[2]=1280U; widths[3]=1280U; widths[4]=1280U; }
+                col_chunks.count = k;
+                unsigned col_off = 0U, f_off = 0U;
+                for (unsigned c = 0U; c < k; ++c) {
+                    const unsigned cw = widths[c];
+                    col_chunks.floats_off[c] = f_off;
+                    col_chunks.vec_off[c] = col_off / 4U;
+                    col_chunks.vec_end[c] = (col_off + cw) / 4U;
+                    col_chunks.chunk_grps[c] = (rows * cw) / 256U;
+                    const unsigned wf = fuse_int8_norm ? dist::int8_g256_floats(rows * cw) : (rows * cw / 2U);
+                    f_off += (wf + 15U) & ~15U;
+                    col_off += cw;
+                }
+            }
+            const dist::ColChunks* col_ptr = col_chunks.count ? &col_chunks : nullptr;
             if (fuse_norms) norm(std::string(root)+"layers.0.input_layernorm",false,true,input_.data());
 #else
             constexpr bool fuse_norms = false;
             constexpr bool fuse_int8_norm = false;
+            constexpr bool fuse_bf16_norm = false;
 #endif
             for (unsigned l=0; l<52; ++l) {
                 const auto& layer=plan_.layers[l];
@@ -873,16 +955,35 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                 op::causal_gate<<<dim3(heads,rows),32,0,stream>>>(w.q.data(),w.gate.data(),
                     cache,w.command.data(),capacity,layer.window,heads,kv);
                 cache+=capacity*512;
-                linear(att+"o_proj",w.q.data(),y,heads*128,hidden,true,false,0,0,false,nullptr,fuse_int8_norm);
 #if defined(__HIPCC__)
+                linear(att+"o_proj",w.q.data(),y,heads*128,hidden,true,false,0,0,false,nullptr,
+                       fuse_int8_norm || fuse_bf16_norm, col_ptr, rows);
                 if (fuse_int8_norm) {
-                    dist::sum_mapped_int8_norm_residual_prenorm<<<rows,256,0,stream>>>(
-                        mapped_->local(),mapped_->remote(),(rows*hidden)/256U,
+                    if (col_ptr) {
+                        dist::sum_mapped_int8_cols_norm_residual_prenorm<<<rows,256,0,stream>>>(
+                            mapped_->local(),mapped_->remote(),col_chunks,
+                            x,y,
+                            reinterpret_cast<const unsigned short*>(ptr(prefix+"post_attention_layernorm.weight")),
+                            reinterpret_cast<const unsigned short*>(ptr(prefix+"pre_feedforward_layernorm.weight")),
+                            hidden,1e-8F,1e-5F,input_.data());
+                    } else {
+                        dist::sum_mapped_int8_norm_residual_prenorm<<<rows,256,0,stream>>>(
+                            mapped_->local(),mapped_->remote(),(rows*hidden)/256U,
+                            x,y,
+                            reinterpret_cast<const unsigned short*>(ptr(prefix+"post_attention_layernorm.weight")),
+                            reinterpret_cast<const unsigned short*>(ptr(prefix+"pre_feedforward_layernorm.weight")),
+                            hidden,1e-8F,1e-5F,input_.data());
+                    }
+                } else if (fuse_bf16_norm) {
+                    dist::sum_mapped_bf16_cols_norm_residual_prenorm<<<rows,256,0,stream>>>(
+                        mapped_->local(),mapped_->remote(),col_chunks,
                         x,y,
                         reinterpret_cast<const unsigned short*>(ptr(prefix+"post_attention_layernorm.weight")),
                         reinterpret_cast<const unsigned short*>(ptr(prefix+"pre_feedforward_layernorm.weight")),
                         hidden,1e-8F,1e-5F,input_.data());
                 } else
+#else
+                linear(att+"o_proj",w.q.data(),y,heads*128,hidden,true,false,0,0,false,nullptr,false);
 #endif
                 if (fuse_norms) {
                     op::norm_residual_prenorm<<<rows,256,0,stream>>>(
@@ -900,7 +1001,8 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                 if (fuse_norms) {
                     float* peak_dst = peer_ ? mapped_->local() : input_.data();
                     op::swiglu_peak<<<rows,256,0,stream>>>(w.gate.data(),w.up.data(),peak_dst,ff);
-                    linear(prefix+"mlp.down_proj",w.gate.data(),y,ff,hidden,true,false,0,0,false,peak_dst,fuse_int8_norm);
+                    linear(prefix+"mlp.down_proj",w.gate.data(),y,ff,hidden,true,false,0,0,false,peak_dst,
+                           fuse_int8_norm || fuse_bf16_norm, col_ptr, (l + 1U < 52U) ? rows : 0U);
                 } else
 #endif
                 {
@@ -912,8 +1014,27 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                     const unsigned short* w_next = (l + 1U < 52U)
                         ? reinterpret_cast<const unsigned short*>(ptr(std::string(root)+"layers."+std::to_string(l+1U)+".input_layernorm.weight"))
                         : nullptr;
-                    dist::sum_mapped_int8_norm_residual_prenorm<<<rows,256,0,stream>>>(
-                        mapped_->local(),mapped_->remote(),(rows*hidden)/256U,
+                    if (col_ptr) {
+                        dist::sum_mapped_int8_cols_norm_residual_prenorm<<<rows,256,0,stream>>>(
+                            mapped_->local(),mapped_->remote(),col_chunks,
+                            x,y,
+                            reinterpret_cast<const unsigned short*>(ptr(prefix+"post_feedforward_layernorm.weight")),
+                            w_next,
+                            hidden,1e-8F,1e-5F,w_next?input_.data():nullptr);
+                    } else {
+                        dist::sum_mapped_int8_norm_residual_prenorm<<<rows,256,0,stream>>>(
+                            mapped_->local(),mapped_->remote(),(rows*hidden)/256U,
+                            x,y,
+                            reinterpret_cast<const unsigned short*>(ptr(prefix+"post_feedforward_layernorm.weight")),
+                            w_next,
+                            hidden,1e-8F,1e-5F,w_next?input_.data():nullptr);
+                    }
+                } else if (fuse_bf16_norm) {
+                    const unsigned short* w_next = (l + 1U < 52U)
+                        ? reinterpret_cast<const unsigned short*>(ptr(std::string(root)+"layers."+std::to_string(l+1U)+".input_layernorm.weight"))
+                        : nullptr;
+                    dist::sum_mapped_bf16_cols_norm_residual_prenorm<<<rows,256,0,stream>>>(
+                        mapped_->local(),mapped_->remote(),col_chunks,
                         x,y,
                         reinterpret_cast<const unsigned short*>(ptr(prefix+"post_feedforward_layernorm.weight")),
                         w_next,
@@ -1089,7 +1210,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
 
 public:
     Engine(const std::filesystem::path& target, const std::filesystem::path& draft,
-           dist::Transport* peer, unsigned rank, bool device_target, dist::DeviceExchange* direct, bool adaptive, bool wide, std::optional<WindowPrices> prices, bool tensor)
+           dist::Transport* peer, unsigned rank, bool device_target, dist::DeviceExchange* direct, bool adaptive, bool wide, std::optional<WindowPrices> prices, bool tensor, bool turbo = false)
         : peer_(peer), rank_(rank), plan_(inspect(target)),
           owner_(std::make_shared<Resident>(target_checkpoint(target,plan_),peer ? std::optional<unsigned>{rank} : std::nullopt)), model_(*owner_) {
         device_target_=device_target;
@@ -1110,10 +1231,11 @@ public:
                 const unsigned v = static_cast<unsigned>(std::strtoul(env, nullptr, 10));
                 if (v == 256U || v == 512U || v == 1024U) prefill_tile_ = v;
             }
-            int8_wire_ = envcfg::flag("STRIX_TP2_WIRE_INT8", false, EnvFlagMatch::exact);
+            int8_wire_ = envcfg::flag("STRIX_TP2_WIRE_INT8", turbo, EnvFlagMatch::exact);
         }
 #endif
         tensor_=tensor;
+        (void)turbo;
         direct_=direct!=nullptr;
 #if defined(__HIPCC__) && defined(__linux__)
         // Keep measured rounds local to the deployment. Explicit --window-ms
@@ -1147,9 +1269,13 @@ public:
             }
         }
         if (peer_ && device_target_) {
-            unsigned want = (!draft.empty() && !plan_.nvfp4) ? 1U : 0U, peer_want = 0;
+            unsigned want = ((!draft.empty() && !plan_.nvfp4) ? 1U : 0U) | (int8_wire_ ? 2U : 0U), peer_want = 0;
             peer_->exchange(std::as_bytes(std::span(&want,1)),std::as_writable_bytes(std::span(&peer_want,1)));
-            sharded_draft_ = want && peer_want;
+            sharded_draft_ = (want & 1U) && (peer_want & 1U);
+            int8_wire_ = (want & 2U) && (peer_want & 2U);
+#if defined(__HIPCC__)
+            ar_chunks_ = static_cast<unsigned>(envcfg::number<int>("STRIX_TP2_AR_CHUNKS", int8_wire_ ? 3 : 4, 1, 5));
+#endif
         }
         if ((!rank_ && !draft.empty()) || sharded_draft_) {
             const auto config = assistant(draft,plan_.nvfp4);
@@ -1191,6 +1317,7 @@ public:
 #if defined(__HIPCC__)
         prefill_tile_=first.prefill_tile_;
         int8_wire_=first.int8_wire_;
+        ar_chunks_=first.ar_chunks_;
 #endif
         tensor_=first.tensor_;
         packed_draft_=first.packed_draft_;
@@ -1887,8 +2014,8 @@ public:
 
 std::unique_ptr<serve::GenerationEngine> reference_engine(const std::filesystem::path& target,
                                                          const std::filesystem::path& draft,
-                                                         dist::Transport* peer, unsigned rank, bool device_target, dist::DeviceExchange* direct, bool adaptive, bool wide, std::optional<WindowPrices> prices, bool tensor) {
-    return std::make_unique<Engine>(target,draft,peer,rank,device_target,direct,adaptive,wide,prices,tensor);
+                                                         dist::Transport* peer, unsigned rank, bool device_target, dist::DeviceExchange* direct, bool adaptive, bool wide, std::optional<WindowPrices> prices, bool tensor, bool turbo) {
+    return std::make_unique<Engine>(target,draft,peer,rank,device_target,direct,adaptive,wide,prices,tensor,turbo);
 }
 std::unique_ptr<serve::GenerationEngine> reference_slot(serve::GenerationEngine& engine) {
     return std::make_unique<Engine>(dynamic_cast<Engine&>(engine));
