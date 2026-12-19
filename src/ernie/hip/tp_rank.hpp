@@ -17,6 +17,7 @@
 #include "strix/ernie/tp_prefill_plan.hpp"
 #include "strix/pair/expert_residency.hpp"
 #include "strix/pair/gather_fn.hpp"
+#include "strix/pair/int8_g256_wire.hpp"
 #include "xport/tp_rows_join_hip.hpp"
 
 #include <hip/hip_runtime.h>
@@ -117,6 +118,12 @@ public:
             wire_error_ = device_alloc<unsigned>(1U);
             join_.bind_bf16(wire_bf16_, slot, wire_error_);
         }
+        int8_wire_ = pair::int8_g256_wire::int8_wire_enabled(false);
+        if (int8_wire_) {
+            const std::size_t i8_slot = pair::int8_g256_wire::wire_words(slot);
+            wire_i8_ = device_alloc<std::uint32_t>(4U * i8_slot);
+            join_.bind_int8_g256(wire_i8_, i8_slot);
+        }
         ffn_.join = &join_;
         ffn_.first = residency.first(rank);
         ffn_.end = residency.end(rank);
@@ -139,8 +146,8 @@ public:
     ~TpRank() {
         forward_.reset();
         head_.reset();
-        for (void* p : {static_cast<void*>(wire_), static_cast<void*>(wire_bf16_), static_cast<void*>(wire_error_),
-                        static_cast<void*>(ffn_.local_ids), static_cast<void*>(ffn_.eo),
+        for (void* p : {static_cast<void*>(wire_), static_cast<void*>(wire_bf16_), static_cast<void*>(wire_i8_),
+                        static_cast<void*>(wire_error_), static_cast<void*>(ffn_.local_ids), static_cast<void*>(ffn_.eo),
                         static_cast<void*>(ffn_.act), static_cast<void*>(ffn_.standin)})
             (void)hipFree(p);
     }
@@ -190,7 +197,9 @@ public:
             throw std::logic_error("ERNIE TP: a verify window is 1.." + std::to_string(kRows) + " rows with one id per row");
         const auto rows = static_cast<unsigned>(ids.size());
         embed_upload(ids);
+        if (int8_wire_) join_.use_int8_g256(true);
         forward_->layers(rows, position, exec::Phase::verify, stream_, observer_);
+        if (int8_wire_) join_.use_int8_g256(false);
         pick(forward_->streams(), rows, top);
     }
     // Prefill and decode use the same resident layers and append to the same caches. Only the prompt pieces can use
@@ -211,12 +220,14 @@ public:
         unsigned rows = 0;
         for (std::size_t at = 0; at < ids.size(); at += rows) {
             rows = pair::tp_prefill_piece(ids.size() - at, piece, wide);
-            join_.use_bf16(wide && rows > kRows);
+            join_.use_int8_g256(int8_wire_);
+            join_.use_bf16(!int8_wire_ && wide && rows > kRows);
             embed_upload(ids.subspan(at, rows));
             forward_->layers(rows, position + static_cast<unsigned>(at), phase, stream_, observer_);
             if (clock) clock->drain(stream_);
         }
         if (clock) forward_->set_clock(nullptr);
+        join_.use_int8_g256(false);
         join_.use_bf16(false);
         unsigned wire_error = 0;
         if (wide) check(hipMemcpyAsync(&wire_error, wire_error_, sizeof(wire_error), hipMemcpyDeviceToHost, stream_),
@@ -310,7 +321,9 @@ private:
     Weights w_;
     float* wire_ = nullptr;
     std::uint16_t* wire_bf16_ = nullptr;
+    std::uint32_t* wire_i8_ = nullptr;
     unsigned* wire_error_ = nullptr;
+    bool int8_wire_ = false;
     PrefillStats prefill_;
     StepClock* prefill_clock_ = nullptr;
     unsigned last_prompt_row_ = 0;

@@ -489,7 +489,8 @@ int tp_run(const pr::Settings& settings, const std::vector<Chat>& chats, unsigne
     if (witness && pair_rounds) throw std::invalid_argument("TP prefill witness requires greedy decode with --draft off");
     const auto t_load = clock_type::now();
     const unsigned prefill_rows = dev::TpRank::prefill_rows_from_env();
-    dev::TpRank device(rank, settings.model, settings.context, strix::pair::GatherFn{&late, &LateGather::fn}, stream,
+    dev::TpRank device(rank, settings.model, settings.context,
+                       strix::pair::GatherFn{&late, &LateGather::fn, &LateGather::hint}, stream,
                        speculate, plan.wide_prefill, plan.split_head, settings.prompt_e4m3_f16, prefill_rows,
                        settings.decoded_tile, settings.index_bf16, settings.schedule);
     dev::StepClock prefill_clock;

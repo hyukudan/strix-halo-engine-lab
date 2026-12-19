@@ -18,7 +18,7 @@ HipTpGather::HipTpGather(dist::OpenedTransport opened, std::uint32_t rank, std::
 HipTpGather::~HipTpGather() = default;
 
 pair::GatherFn HipTpGather::callback() noexcept {
-    return {&impl_->link(), &Impl::Link::fn};
+    return {&impl_->link(), &Impl::Link::fn, &Impl::Link::hint};
 }
 
 dist::Transport& HipTpGather::host_transport() { return impl_->host_transport(); }

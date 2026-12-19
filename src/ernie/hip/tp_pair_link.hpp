@@ -29,6 +29,10 @@ struct LateGather {
         if (self->gather == nullptr) throw std::logic_error("ernie tp: gather before the pair transport opened");
         xport::tp_gather::HipPairGather::Link::fn(&self->gather->link(), stream, slots, slot_bytes, bytes);
     }
+    static void hint(void* ctx, std::size_t next_bytes) noexcept {
+        auto* self = static_cast<LateGather*>(ctx);
+        if (self->gather != nullptr) self->gather->set_next_direct_hint(next_bytes);
+    }
 };
 
 // Both ranks size their join buffers and prompt steps by the same row bound (TpRank::prefill_rows_from_env): one control
@@ -62,7 +66,7 @@ public:
             receipt_ = opened.receipt;
             const unsigned prefill_rows = TpRank::prefill_rows_from_env();
             rank_ = std::make_unique<TpRank>(settings.rank, settings.model, settings.context,
-                                             ::strix::pair::GatherFn{&late_, &LateGather::fn}, stream_, drafter,
+                                             ::strix::pair::GatherFn{&late_, &LateGather::fn, &LateGather::hint}, stream_, drafter,
                                              plan_.wide_prefill, plan_.split_head, settings.prompt_e4m3_f16, prefill_rows,
                                              settings.decoded_tile, settings.index_bf16, settings.schedule);
             gather_ = std::make_unique<xport::tp_gather::HipPairGather>(

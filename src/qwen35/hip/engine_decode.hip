@@ -42,9 +42,21 @@ void HipEngine::Impl::tp_gather(float* rank_slots, unsigned slot_floats, std::si
     strix::xport::tp_join_exec::swap(tp.gather, stream, rank_slots, std::size_t(slot_floats) * 4U, bytes, tp.gathers);
 }
 
+std::size_t HipEngine::Impl::tp_join_bytes(const TpJoin& j, unsigned rows, bool f16_path) const noexcept {
+    const std::size_t words = std::size_t(rows) * j.maxw;
+    if (tp.int8_wire) return strix::pair::int8_g256_wire::wire_bytes(words);
+    if (f16_path && tp.f16) return words * 2U;
+    return words * 4U;
+}
+
 // All-gather of the slots' first rows x maxw words, then out[rows][cols] = the joined rows.
-void HipEngine::Impl::tp_join(const TpJoin& j, unsigned rows, float* out) {
-    strix::xport::tp_join_exec::join_map(tp.gather, stream, tp.slots, tp.slot_floats, j.base, j.stride, j.maxw, j.cols, rows, out, tp.gathers);
+void HipEngine::Impl::tp_join(const TpJoin& j, unsigned rows, float* out, std::size_t next_bytes, bool allow_int8) {
+    if (tp.int8_wire && allow_int8) {
+        strix::xport::tp_join_exec::join_map_int8_g256(tp.gather, stream, tp_slot(), tp.wslots, tp.rank, tp.slot_floats,
+                                                       j.base, j.stride, j.maxw, j.cols, rows, out, tp.gathers, next_bytes);
+        return;
+    }
+    strix::xport::tp_join_exec::join_map(tp.gather, stream, tp.slots, tp.slot_floats, j.base, j.stride, j.maxw, j.cols, rows, out, tp.gathers, next_bytes);
 }
 
 // Columns [first, first + count) of IU4 w with the one-rank row sweeps and FP16 conversion (as linear16).
@@ -59,14 +71,19 @@ void HipEngine::Impl::tp_cols(const Tensor& w, const float* xin, unsigned first,
 // Join that feeds an IU4 GEMV only. FP16 mode: convert this rank's slot with prepare's elementwise kernel, gather
 // halves (half the bytes), join into iu4.xh in prepare's placement; returns true (xh holds the rows, `out` untouched).
 // Otherwise the FP32 join into `out`; returns false.
-bool HipEngine::Impl::tp_join_x(const TpJoin& j, unsigned rows, float* out, bool need_float) {
+bool HipEngine::Impl::tp_join_x(const TpJoin& j, unsigned rows, float* out, bool need_float, std::size_t next_bytes) {
     // LoRA A reads the original FP32 values. An IU4-only consumer may gather prepared halves.
     if (!tp.f16 || need_float) {
-        tp_join(j, rows, out);
+        tp_join(j, rows, out, next_bytes, true);
         return false;
     }
+    if (tp.int8_wire) {
+        strix::xport::tp_join_exec::join_map_f16_int8_g256(tp.gather, stream, tp_slot(), tp.wslots, tp.rank, tp.slot_floats,
+                                                           j.base, j.stride, j.maxw, j.cols, rows, iu4.xh, tp.gathers, next_bytes);
+        return true;
+    }
     strix::xport::tp_join_exec::join_map_f16(tp.gather, stream, tp_slot(), tp.hslots, tp.rank, tp.slot_floats, j.base, j.stride, j.maxw, j.cols, rows, iu4.xh,
-                                      tp.gathers);
+                                      tp.gathers, next_bytes);
     return true;
 }
 
@@ -224,7 +241,7 @@ void HipEngine::Impl::tp_layer(Layer& y, unsigned gi, unsigned n, unsigned pos, 
         tp_dims(y, g);
         if (defer) bind_gdn_row_span(g, gi);
         hip_gdn_decode_step_dims(g, stream);
-        const bool xh = tp_join_x(tp.core, n, core, ad && ad->find(S::gdn_out));
+        const bool xh = tp_join_x(tp.core, n, core, ad && ad->find(S::gdn_out), tp_join_bytes(tp.hid, n));
         tp_cols_x(y.out, core, xh, tp.oc0, tp.ocn, slot, tp.ocn, n);
         if (ad) loop_lora(ad, S::gdn_out, fold, core, slot, n);
     } else {
@@ -236,11 +253,11 @@ void HipEngine::Impl::tp_layer(Layer& y, unsigned gi, unsigned n, unsigned pos, 
                                           1.0F / std::sqrt(float(D)), cfg.rope_theta, true};
         attn_core::dense_decode::launch<256>(p, q_in, kk, vv, reinterpret_cast<const float*>(y.qnorm.data),
                                              reinterpret_cast<const float*>(y.knorm.data), qn, y.k_cache, y.v_cache, slot, stream);
-        const bool xh = tp_join_x(tp.ctx, n, ctx, ad && ad->find(S::attn_o));
+        const bool xh = tp_join_x(tp.ctx, n, ctx, ad && ad->find(S::attn_o), tp_join_bytes(tp.hid, n));
         tp_cols_x(y.o, ctx, xh, tp.oc0, tp.ocn, slot, tp.ocn, n);
         if (ad) loop_lora(ad, S::attn_o, fold, ctx, slot, n);
     }
-    tp_join(tp.hid, n, proj);
+    tp_join(tp.hid, n, proj, tp_join_bytes(tp.mlp, n, !(ad && ad->find(S::mlp_down))));
     if (fuse) {
         rmsnorm_fused(x, proj, y.post_norm, H, cfg.rms_eps, xn, n, xh_pre, stream);
     } else {
@@ -248,7 +265,7 @@ void HipEngine::Impl::tp_layer(Layer& y, unsigned gi, unsigned n, unsigned pos, 
         rmsnorm(x, y.post_norm, H, cfg.rms_eps, xn, n, stream);
     }
     tp_gate_up(y.gate, y.up, xn, slot, n, pre, ad, fold);
-    const bool xh = tp_join_x(tp.mlp, n, gu, ad && ad->find(S::mlp_down));
+    const bool xh = tp_join_x(tp.mlp, n, gu, ad && ad->find(S::mlp_down), tp_join_bytes(tp.hid, n));
     tp_cols_x(y.down, gu, xh, tp.oc0, tp.ocn, slot, tp.ocn, n);
     if (ad) loop_lora(ad, S::mlp_down, fold, gu, slot, n);
     tp_join(tp.hid, n, proj);
@@ -287,7 +304,7 @@ HipRowsOut HipEngine::Impl::tp_head(unsigned n, LogitRows want) {
         } else {
             tp_cols(head, normalized, tp.hd0, tp.hdn, slot, tp.hdn, m);
             if (tp.full_logits) {
-                tp_join(tp.head, m, logits);
+                tp_join(tp.head, m, logits, 0U, false);  // keep vocabulary logits exact FP32
                 STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<m, 1024, 0, stream>>>(logits, V, d_arg, pick.dev));
                 out.logits = logits;
             } else {
@@ -1075,13 +1092,13 @@ HipMtpOut HipEngine::Impl::mtp_run_tp(const int* ids, const float* hidden_dev, u
                                       1.0F / std::sqrt(float(D)), cfg.rope_theta, true};
     attn_core::dense_decode::launch<256>(p, q_in, kk, vv, reinterpret_cast<const float*>(y.qnorm.data),
                                          reinterpret_cast<const float*>(y.knorm.data), qn, y.k_cache, y.v_cache, slot, stream);
-    tp_join(tp.ctx, n, ctx);
+    tp_join(tp.ctx, n, ctx, tp_join_bytes(tp.hid, n));
     tp_part(y.o, ctx, tp.oc0, tp.ocn, slot, n);
-    tp_join(tp.hid, n, proj);
+    tp_join(tp.hid, n, proj, tp_join_bytes(tp.mlp, n));
     STRIX_HIP_LAUNCH(Rdna3Layout, core::pointwise::elements_kernel<false><<<nb, 256, 0, stream>>>(n * H, core::pointwise::Add{mtp.mx, proj, mtp.mx}));
     rmsnorm(mtp.mx, y.post_norm, H, cfg.rms_eps, mtp.mxn, n, stream);
     tp_part_gate_up(y.gate, y.up, mtp.mxn, slot, n);
-    tp_join(tp.mlp, n, gu);
+    tp_join(tp.mlp, n, gu, tp_join_bytes(tp.hid, n));
     tp_part(y.down, gu, tp.oc0, tp.ocn, slot, n);
     tp_join(tp.hid, n, proj);
     STRIX_HIP_LAUNCH(Rdna3Layout, core::pointwise::elements_kernel<false><<<nb, 256, 0, stream>>>(n * H, core::pointwise::Add{mtp.mx, proj, mtp.mx}));
