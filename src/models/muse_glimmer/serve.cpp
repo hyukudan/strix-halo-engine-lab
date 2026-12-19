@@ -131,8 +131,8 @@ int main(int argc, char** argv) try {
         else throw std::invalid_argument("unsupported reference option "+arg+" "+value);
     }
     if (model.empty()) throw std::invalid_argument("--model DIRECTORY required");
-    if (!slots || (ranked && slots!=1) || ranked!=!address.empty())
-        throw std::invalid_argument("use positive slots and both --rank and --peer for single-slot TP2");
+    if (!slots || ranked != !address.empty() || (ranked && !device_target && slots != 1))
+        throw std::invalid_argument("use positive slots and both --rank and --peer for TP2 (multi-slot TP2 requires --device-target)");
     if (plain && !draft.empty()) throw std::invalid_argument("choose --drafter or --no-drafter");
     if (!plain && draft.empty()) {
         auto sibling = model.lexically_normal();
@@ -192,7 +192,7 @@ int main(int argc, char** argv) try {
     if (tensor && (!device_target || tier!="turbo"))
         throw std::invalid_argument("--experimental-tensor requires --device-target --profile turbo");
     auto engine = reference_engine(model,draft,peer.get(),rank,device_target,direct,adaptive,wide,prices,tensor,tier=="turbo");
-    const bool use_cohort = device_target && slots > 1 && !ranked;
+    const bool use_cohort = device_target && slots > 1;
     std::vector<std::unique_ptr<serve::GenerationEngine>> extra;
     if (!use_cohort)
         for (unsigned i=1; i<slots; ++i) extra.push_back(reference_slot(*engine));
@@ -233,7 +233,7 @@ int main(int argc, char** argv) try {
     if (use_cohort) {
         auto* ops = batch_ops(*engine);
         if (!ops) throw std::logic_error("Muse engine missing BatchOps");
-        MuseCohortConfig mcfg{slots, context, 16U, !draft.empty()};
+        MuseCohortConfig mcfg{slots, context, 16U, !draft.empty(), 0U, ops->cohort_tile_rows()};
         cohort_backend = make_muse_cohort(*ops, mcfg);
         auto cohort_cfg = muse_cohort_config(mcfg, ops->has_drafter(), ops->prompt_tile_rows());
         cohort_session = std::make_unique<serve::CohortSession>(queue, *cohort_backend, std::move(cohort_cfg));

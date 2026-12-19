@@ -137,6 +137,13 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
     // Mark probes in the row count so the ordinary wire layout is unchanged.
     // Older followers reject the oversized width instead of advancing KV.
     static constexpr unsigned probe_flag=1U<<31, plain_flag=1U<<30, selector_flag=1U<<29;
+    static constexpr unsigned cohort_flag=1U<<28, cohort_prepare_flag=1U<<27,
+                              cohort_prefill_flag=1U<<26, cohort_step_flag=1U<<25,
+                              cohort_propose_flag=1U<<24;
+    static constexpr unsigned all_flags = probe_flag | plain_flag | selector_flag |
+                                          cohort_flag | cohort_prepare_flag |
+                                          cohort_prefill_flag | cohort_step_flag |
+                                          cohort_propose_flag;
     struct Command {
         unsigned start, rows, capacity;
         std::array<unsigned,scratch> tokens;
@@ -320,6 +327,8 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
 #if defined(__HIPCC__)
         dist::MappedReduction::Graph direct_plain, direct_single, direct_four, direct_verify, direct_speculative, direct_spec_four;
         dist::MappedReduction::Graph direct_selector, direct_propose;
+        std::map<unsigned, dist::MappedReduction::Graph> direct_batch_step_graphs;
+        std::map<std::pair<unsigned, unsigned>, dist::MappedReduction::Graph> direct_propose_batch_graphs;
 #endif
         gpu::BasicStepGraph<> plain, single, verify, speculative, propose;
         gpu::BasicStepGraph<> verify_four, selector_graph, prompt_graph;
@@ -1399,6 +1408,46 @@ public:
         for (;;) {
             Command cmd{};
             peer_->receive(std::as_writable_bytes(std::span(&cmd,1)));
+            if ((cmd.rows & cohort_flag)!=0) {
+                const bool is_prepare=(cmd.rows & cohort_prepare_flag)!=0;
+                const bool is_prefill=(cmd.rows & cohort_prefill_flag)!=0;
+                const bool is_step=(cmd.rows & cohort_step_flag)!=0;
+                const bool is_propose=(cmd.rows & cohort_propose_flag)!=0;
+                const bool is_last=(cmd.rows & plain_flag)!=0;
+                const unsigned n=cmd.rows & ~all_flags;
+                if (!device_target_) throw std::runtime_error("mismatched Muse TP2 cohort mode");
+                if (is_prepare) {
+                    prepare_slots_impl(cmd.start, cmd.capacity);
+                } else if (is_prefill) {
+                    if (!work_ || cmd.start>=work_->num_slots || !n || n>scratch || cmd.capacity+n>work_->capacity)
+                        throw std::runtime_error("invalid Muse TP2 cohort prefill");
+                    std::vector<unsigned> pcmd(n+1);
+                    std::vector<strix::exec::dense_step::RowPos> rpos(n);
+                    pcmd[0]=cmd.capacity;
+                    for (unsigned r=0; r<n; ++r) {
+                        pcmd[r+1]=cmd.tokens[r];
+                        rpos[r]=strix::exec::dense_step::RowPos{cmd.start, cmd.capacity+r, 0};
+                    }
+                    prefill_tile_impl(cmd.start, n, is_last, pcmd, rpos);
+                } else if (is_step) {
+                    if (!work_ || !n || n>work_->max_rows || n>scratch)
+                        throw std::runtime_error("invalid Muse TP2 cohort step");
+                    std::vector<unsigned> toks(cmd.tokens.begin(), cmd.tokens.begin()+n);
+                    std::vector<strix::exec::dense_step::RowPos> rpos(n);
+                    peer_->receive(std::as_writable_bytes(std::span(rpos)));
+                    batch_step_impl(n, toks, rpos, false);
+                } else if (is_propose) {
+                    if (!work_ || !sharded_draft_ || !n || n>work_->max_rows || n>scratch)
+                        throw std::runtime_error("invalid Muse TP2 cohort propose");
+                    std::vector<unsigned> toks(cmd.tokens.begin(), cmd.tokens.begin()+n);
+                    std::vector<strix::exec::dense_step::RowPos> rpos(n);
+                    peer_->receive(std::as_writable_bytes(std::span(rpos)));
+                    propose_batch_impl(cmd.start, cmd.capacity, n, toks, rpos);
+                } else {
+                    throw std::runtime_error("unknown Muse TP2 cohort command");
+                }
+                continue;
+            }
             const bool probe=(cmd.rows & probe_flag)!=0;
             const bool plain=(cmd.rows & plain_flag)!=0;
             const bool sel=(cmd.rows & selector_flag)!=0;
@@ -1647,10 +1696,53 @@ public:
         return stats;
     }
 
-    // ---- Shared-weight multi-slot BatchOps (slots > 1 on --device-target, !ranked) ----
+    // ---- Shared-weight multi-slot BatchOps (single-rank or HIP TP2 on --device-target) ----
+#if defined(__HIPCC__)
+    static dist::ColChunks build_col_chunks(unsigned rows, unsigned k, bool int8_wire) {
+        dist::ColChunks col_chunks{};
+        unsigned widths[5]{};
+        if (k == 2U) { widths[0]=3328U; widths[1]=3328U; }
+        else if (k == 3U) { widths[0]=2304U; widths[1]=2304U; widths[2]=2048U; }
+        else if (k == 4U) {
+            if (!int8_wire) { widths[0]=1280U; widths[1]=1792U; widths[2]=1792U; widths[3]=1792U; }
+            else { widths[0]=1792U; widths[1]=1792U; widths[2]=1536U; widths[3]=1536U; }
+        } else { widths[0]=1536U; widths[1]=1280U; widths[2]=1280U; widths[3]=1280U; widths[4]=1280U; }
+        col_chunks.count = k;
+        unsigned col_off = 0U, f_off = 0U;
+        for (unsigned c = 0U; c < k; ++c) {
+            const unsigned cw = widths[c];
+            col_chunks.floats_off[c] = f_off;
+            col_chunks.vec_off[c] = col_off / 4U;
+            col_chunks.vec_end[c] = (col_off + cw) / 4U;
+            col_chunks.chunk_grps[c] = (rows * cw) / 256U;
+            const unsigned wf = int8_wire ? dist::int8_g256_floats(rows * cw) : (rows * cw / 2U);
+            f_off += (wf + 15U) & ~15U;
+            col_off += cw;
+        }
+        return col_chunks;
+    }
+    unsigned cohort_max_wire_floats(unsigned count, bool allow_wire_compress) const {
+        if (allow_wire_compress && count > block) {
+            if (int8_wire_ && (count * hidden) % 256U == 0U)
+                return std::max(count, dist::int8_g256_floats(count * hidden));
+            if ((count * hidden) % 512U == 0U)
+                return std::max(count, count * hidden / 2U);
+        }
+        return count * hidden;
+    }
+#endif
+
     void linear_batched(const std::string& name, float* src, float* dst, unsigned width,
                         unsigned n, unsigned count, bool split=false, bool assistant_matrix=false,
-                        bool reuse=false) {
+                        bool reuse=false, unsigned row_offset=0,
+                        const float* precomputed_peaks=nullptr, bool defer_sum=false,
+#if defined(__HIPCC__)
+                        const dist::ColChunks* col_chunks=nullptr,
+#else
+                        const void* col_chunks=nullptr,
+#endif
+                        unsigned next_exchange_hint=0,
+                        bool allow_wire_compress=true) {
         namespace op = strix::exec::dense_step;
         auto& w = *work_;
         const auto stream = stream_.get();
@@ -1697,14 +1789,49 @@ public:
             return;
         }
 #endif
-        if (!assistant_matrix && (!nv || global > 0)) {
+        const bool distributed = split && peer_;
+        const float* remote = nullptr;
+        float* partial = dst;
+#if defined(__HIPCC__)
+        const unsigned parts = split && !peer_ ? 2 : 1;
+        const bool int8_wire = distributed && allow_wire_compress && count > block && int8_wire_ && (count * n) % 256U == 0U;
+        const bool compact_wire = int8_wire || (distributed && allow_wire_compress && count > block && (count * n) % 512U == 0U);
+        const bool use_wmma = !nv && wmma_ && count > 0 && n % 64 == 0 && width % (256 * parts) == 0;
+        const unsigned wire_floats = int8_wire ? dist::int8_g256_floats(count * n)
+                                 : compact_wire ? (count * n / 2U) : (count * n);
+        const bool fused_frag = use_wmma && !assistant_matrix && count >= 16 && (count % 16) == 0;
+        const bool use_col_overlap = distributed && !assistant_matrix && !nv && use_wmma && compact_wire &&
+            mapped_->has_direct() && !mapped_->is_recording() && col_chunks && col_chunks->count >= 2U;
+        if (distributed) {
+            if (!assistant_matrix) {
+                if (!precomputed_peaks)
+                    dist::row_peak<<<count, 256, 0, stream>>>(src, width, mapped_->local());
+                const unsigned first_wire = use_col_overlap
+                    ? (int8_wire ? dist::int8_g256_floats(count * (col_chunks->vec_end[0] - col_chunks->vec_off[0]) * 4U)
+                                 : (count * (col_chunks->vec_end[0] - col_chunks->vec_off[0]) * 2U))
+                    : wire_floats;
+                mapped_->submit(stream, count, first_wire);
+            }
+            remote = mapped_->remote();
+            if (!compact_wire) partial = mapped_->local();
+        }
+#else
+        constexpr bool fused_frag = false;
+        (void)precomputed_peaks; (void)defer_sum; (void)col_chunks; (void)next_exchange_hint; (void)allow_wire_compress;
+#endif
+        if (!assistant_matrix && (!nv || global > 0) && !fused_frag) {
             unsigned group = nv ? 16 : width;
-            if (!reuse) op::quantize<<<count*width/group, nv ? 16 : 256, 0, stream>>>(src, scratch_in, group, global);
+            if (!reuse) op::quantize<<<count*width/group, nv ? 16 : 256, 0, stream>>>(src, scratch_in, group, global, nullptr, nullptr, remote);
             src = scratch_in;
         }
         const auto* codes_ptr = matrix.tensor(name + (nv ? ".weight" : ".weight_packed")).data();
         const auto* scale_ptr = matrix.tensor(name + ".weight_scale").data();
         const auto* offset_ptr = nv ? nullptr : matrix.tensor(name + ".weight_offset").data();
+        if (row_offset && !nv) {
+            codes_ptr += std::size_t{row_offset} * (width / 2);
+            scale_ptr += std::size_t{row_offset} * (width / 256) * sizeof(__half);
+            offset_ptr += std::size_t{row_offset} * (width / 256) * sizeof(__half);
+        }
         auto codes = reinterpret_cast<const uint4*>(codes_ptr);
 #ifdef STRIX_PACKED_ROWS_SM120
         if (tensor_ && !nv && n % 64 == 0 && width % (split ? 512 : 256) == 0) {
@@ -1726,8 +1853,8 @@ public:
             weight::packed_four_tile<Nv, R><<<dim3(n/4, take/R), 128, 0, stream>>>(
                 codes, scale_ptr, Nv ? nullptr : reinterpret_cast<const __half*>(offset_ptr),
                 Nv ? globals.at(name+".weight_scale_2") : 1.F,
-                src + std::size_t{begin} * width, dst + std::size_t{begin} * n,
-                width, split && !Nv ? 2 : 1, true);
+                src + std::size_t{begin} * width, partial + std::size_t{begin} * n,
+                width, split && !Nv && !peer_ ? 2 : 1, !distributed);
         };
         const unsigned full = count - count % 4;
         if (nv) {
@@ -1735,13 +1862,64 @@ public:
             if (count > full) launch.template operator()<true, 1>(full, count - full);
         } else {
 #if defined(__HIPCC__)
-            const unsigned parts = split ? 2 : 1;
-            if (wmma_ && count > 0 && n % 64 == 0 && width % (256 * parts) == 0) {
-                weight::launch_fractional_fragments(src, w.fragments.data(), width, count, stream);
+            if (use_col_overlap) {
+                if (!reuse) {
+                    if (fused_frag) {
+                        weight::launch_quantized_fractional_fragments(
+                            src, w.fragments.data(), scratch_in,
+                            mapped_->local(), remote, width, count, stream);
+                    } else {
+                        weight::launch_fractional_fragments(src, w.fragments.data(), width, count, stream);
+                    }
+                }
+                const unsigned n_chunks = col_chunks->count;
+                for (unsigned c = 0; c < n_chunks; ++c) {
+                    const unsigned c_col_off = col_chunks->vec_off[c] * 4U;
+                    const unsigned c_n = (col_chunks->vec_end[c] - col_chunks->vec_off[c]) * 4U;
+                    const auto* c_codes = codes_ptr + std::size_t{c_col_off} * (width / 2);
+                    const auto* c_scale = scale_ptr + std::size_t{c_col_off} * (width / 256) * sizeof(__half);
+                    const auto* c_offset = offset_ptr + std::size_t{c_col_off} * (width / 256) * sizeof(__half);
+                    float* c_dst = dst + std::size_t{count} * c_col_off;
+                    const unsigned c_wire_off = col_chunks->floats_off[c];
+                    const unsigned c_wire = int8_wire ? dist::int8_g256_floats(count * c_n) : (count * c_n / 2U);
+                    unsigned c_next = next_exchange_hint;
+                    if (c + 1U < n_chunks) {
+                        const unsigned next_n = (col_chunks->vec_end[c + 1U] - col_chunks->vec_off[c + 1U]) * 4U;
+                        c_next = int8_wire ? dist::int8_g256_floats(count * next_n) : (count * next_n / 2U);
+                    }
+                    weight::launch_fractional_wmma(
+                        reinterpret_cast<const unsigned*>(c_codes),
+                        reinterpret_cast<const __half*>(c_scale),
+                        reinterpret_cast<const __half*>(c_offset),
+                        w.fragments.data(), c_dst, width, count, 1, false, c_n, stream);
+                    if (int8_wire) {
+                        dist::pack_int8_g256<<<col_chunks->chunk_grps[c], 64, 0, stream>>>(
+                            c_dst, mapped_->local() + c_wire_off, col_chunks->chunk_grps[c]);
+                    } else {
+                        dist::pack_bf16<<<(count * c_n / 2U) / 256U, 256, 0, stream>>>(
+                            c_dst, mapped_->local() + c_wire_off);
+                    }
+                    mapped_->record_chunk_ready(stream, c);
+                    mapped_->submit_chunk_async(c, c_wire_off, c_wire, c_next);
+                }
+                mapped_->wait_chunks(stream);
+                return;
+            }
+            if (use_wmma) {
+                if (!reuse) {
+                    if (fused_frag) {
+                        weight::launch_quantized_fractional_fragments(
+                            src, w.fragments.data(), scratch_in,
+                            distributed ? mapped_->local() : precomputed_peaks,
+                            remote, width, count, stream);
+                    } else {
+                        weight::launch_fractional_fragments(src, w.fragments.data(), width, count, stream);
+                    }
+                }
                 weight::launch_fractional_wmma(
                     reinterpret_cast<const unsigned*>(codes), reinterpret_cast<const __half*>(scale_ptr),
                     reinterpret_cast<const __half*>(offset_ptr),
-                    w.fragments.data(), dst, width, count, parts, true, n, stream);
+                    w.fragments.data(), partial, width, count, parts, !distributed, n, stream);
             } else
 #endif
             {
@@ -1749,6 +1927,25 @@ public:
                 if (count > full) launch.template operator()<false, 1>(full, count - full);
             }
         }
+#if defined(__HIPCC__)
+        if (distributed) {
+            if (int8_wire) {
+                const unsigned groups = (count * n) / 256U;
+                dist::pack_int8_g256<<<groups, 64, 0, stream>>>(dst, mapped_->local(), groups);
+                mapped_->submit(stream, wire_floats, next_exchange_hint);
+                if (!defer_sum)
+                    dist::sum_mapped_int8_g256<<<groups, 64, 0, stream>>>(mapped_->local(), remote, dst, groups);
+            } else if (compact_wire) {
+                dist::pack_bf16<<<(count * n / 2U) / 256U, 256, 0, stream>>>(dst, mapped_->local());
+                mapped_->submit(stream, count * n / 2U, next_exchange_hint);
+                if (!defer_sum)
+                    dist::sum_mapped_bf16<<<(count * n / 2U) / 256U, 256, 0, stream>>>(mapped_->local(), remote, dst);
+            } else {
+                mapped_->submit(stream, count * n, next_exchange_hint);
+                dist::sum_mapped<<<count * n / 256U, 256, 0, stream>>>(partial, remote, dst);
+            }
+        }
+#endif
     }
 
     void assistant_context_batched(unsigned count) {
@@ -1758,8 +1955,30 @@ public:
         auto bits = [&](const std::string& key) {
             return reinterpret_cast<const unsigned short*>(packed_draft_->tensor(key).data());
         };
-        constexpr unsigned d_kv = 8U;
+#if defined(__HIPCC__)
+        const bool shard = sharded_draft_;
+#else
+        constexpr bool shard = false;
+#endif
+        const unsigned d_kv = shard ? 4U : 8U;
         constexpr unsigned slots_cap = 2048 + scratch;
+#if defined(__HIPCC__)
+        if (shard) {
+            const bool fc_bf16 = count > block && (count * (hidden / 2U)) % 512U == 0U;
+            if (fc_bf16) {
+                linear_batched("fc", w.taps.data(), w.y.data(), 5*hidden, hidden/2, count, false, true);
+                dist::pack_bf16<<<(count*(hidden/4U))/256U, 256, 0, stream>>>(w.y.data(), mapped_->local());
+                mapped_->submit(stream, count*(hidden/4U));
+                dist::concat_halves_bf16<<<(count*(hidden/4U))/256U, 256, 0, stream>>>(
+                    mapped_->local(), mapped_->remote(), w.x.data(), hidden/2, rank_);
+            } else {
+                linear_batched("fc", w.taps.data(), mapped_->local(), 5*hidden, hidden/2, count, false, true);
+                mapped_->submit(stream, count*(hidden/2U));
+                dist::concat_halves<<<count*(hidden/2U)/256U, 256, 0, stream>>>(
+                    mapped_->local(), mapped_->remote(), w.x.data(), hidden/2, rank_);
+            }
+        } else
+#endif
         linear_batched("fc", w.taps.data(), w.x.data(), 5*hidden, hidden, count, false, true);
         op::norm<<<count, 256, 0, stream>>>(w.x.data(), w.y.data(), bits("hidden_norm.weight"),
             hidden, draft_config_.eps, false, false, 1);
@@ -1787,15 +2006,16 @@ public:
         auto& w = *work_;
         const auto stream = stream_.get();
         const bool nv = plan_.nvfp4;
+        float* scratch_in = w.batch_input.data() ? w.batch_input.data() : input_.data();
         auto ptr = [&](const std::string& name) { return model_.tensor(name).data(); };
         auto offsets = [&](const std::string& name) {
             return nv ? nullptr : reinterpret_cast<const __half*>(ptr(name+".weight_offset"));
         };
         auto outer = [&](const std::string& name) { return nv ? scales_.at(name+".weight_scale_2") : 1.F; };
-        auto norm = [&](const std::string& name, bool post = false, bool centered = true) {
+        auto norm = [&](const std::string& name, bool post = false, bool centered = true, float* peaks = nullptr) {
             auto weights = reinterpret_cast<const unsigned short*>(ptr(name+".weight"));
             op::norm<<<total_rows, 256, 0, stream>>>(post ? w.y.data() : w.x.data(),
-                post ? w.x.data() : w.y.data(), weights, hidden, post ? 1e-8F : 1e-5F, centered, post, 1);
+                post ? w.x.data() : w.y.data(), weights, hidden, post ? 1e-8F : 1e-5F, centered, post, 1, peaks);
         };
         auto embed_name = std::string(root) + "embed_tokens";
         op::embedding<<<dim3(hidden/256, total_rows), 256, 0, stream>>>(
@@ -1803,21 +2023,38 @@ public:
             ptr(embed_name + ".weight_scale"), offsets(embed_name), outer(embed_name), w.x.data(), hidden);
         op::norm<<<total_rows, 256, 0, stream>>>(w.x.data(), w.x.data(), nullptr, hidden, 1e-5F, false, false, 1);
 
-        constexpr unsigned heads = 32, kv = 2, ff = 19968;
+        const unsigned heads = peer_ ? 16U : 32U, kv = peer_ ? 1U : 2U, ff = peer_ ? 9984U : 19968U;
+        const bool allow_wire = solo_slot.has_value() || total_rows > 32U;
         auto cache = w.kv.data();
+#if defined(__HIPCC__)
+        const bool fuse_norms = wmma_ && !nv && total_rows >= 16 && (total_rows % 16) == 0;
+        const bool fuse_int8_norm = fuse_norms && peer_ && allow_wire && total_rows > block && int8_wire_ && (total_rows * hidden) % 256U == 0U;
+        const bool fuse_bf16_norm = fuse_norms && peer_ && allow_wire && total_rows > block && !int8_wire_ && (total_rows * hidden) % 512U == 0U;
+        dist::ColChunks col_chunks{};
+        if ((fuse_int8_norm || fuse_bf16_norm) && direct_ && !mapped_->is_recording() &&
+            total_rows >= 128U && (total_rows % 128U) == 0U && ar_chunks_ >= 2U && hidden == 6656U) {
+            col_chunks = build_col_chunks(total_rows, ar_chunks_, fuse_int8_norm);
+        }
+        const dist::ColChunks* col_ptr = col_chunks.count ? &col_chunks : nullptr;
+        if (fuse_norms) norm(std::string(root)+"layers.0.input_layernorm", false, true, scratch_in);
+#else
+        constexpr bool fuse_norms = false;
+        constexpr bool fuse_int8_norm = false;
+        constexpr bool fuse_bf16_norm = false;
+#endif
         for (unsigned l = 0; l < 52; ++l) {
             const auto& layer = plan_.layers[l];
             const auto prefix = std::string(root) + "layers." + std::to_string(l) + ".";
             const auto att = prefix + "self_attn.";
-            norm(prefix + "input_layernorm");
+            if (!fuse_norms) norm(prefix + "input_layernorm");
             const bool reuse_a8 =
 #ifdef STRIX_PACKED_ROWS_SM120
                 tensor_ && !nv && !peer_ && total_rows <= w.a8_max_rows;
 #else
                 false;
 #endif
-            const bool reuse_qkv = (tensor_ && nv) || reuse_a8;
-            linear_batched(att + "q_proj", w.y.data(), w.q.data(), hidden, heads*128, total_rows);
+            const bool reuse_qkv = (tensor_ && nv) || reuse_a8 || (wmma_ && !nv);
+            linear_batched(att + "q_proj", w.y.data(), w.q.data(), hidden, heads*128, total_rows, false, false, false, 0, fuse_norms ? scratch_in : nullptr);
             linear_batched(att + "k_proj", w.y.data(), w.k.data(), hidden, kv*128, total_rows, false, false, reuse_qkv);
             linear_batched(att + "v_proj", w.y.data(), w.v.data(), hidden, kv*128, total_rows, false, false, reuse_qkv);
             linear_batched(att + "gate_proj", w.y.data(), w.gate.data(), hidden, heads*128, total_rows, false, false, reuse_qkv);
@@ -1864,36 +2101,185 @@ public:
                 w.q.data(), w.gate.data(), cache, w.row_pos.data(), w.slot_kv_stride,
                 capacity, layer.window, heads, kv);
             cache += std::size_t{capacity} * 512;
+#if defined(__HIPCC__)
+            linear_batched(att + "o_proj", w.q.data(), w.y.data(), heads*128, hidden, total_rows, true, false, false, 0,
+                           nullptr, fuse_int8_norm || fuse_bf16_norm, col_ptr, total_rows, allow_wire);
+            if (fuse_int8_norm) {
+                if (col_ptr) {
+                    dist::sum_mapped_int8_cols_norm_residual_prenorm<<<total_rows, 256, 0, stream>>>(
+                        mapped_->local(), mapped_->remote(), col_chunks,
+                        w.x.data(), w.y.data(),
+                        reinterpret_cast<const unsigned short*>(ptr(prefix+"post_attention_layernorm.weight")),
+                        reinterpret_cast<const unsigned short*>(ptr(prefix+"pre_feedforward_layernorm.weight")),
+                        hidden, 1e-8F, 1e-5F, scratch_in);
+                } else {
+                    dist::sum_mapped_int8_norm_residual_prenorm<<<total_rows, 256, 0, stream>>>(
+                        mapped_->local(), mapped_->remote(), (total_rows*hidden)/256U,
+                        w.x.data(), w.y.data(),
+                        reinterpret_cast<const unsigned short*>(ptr(prefix+"post_attention_layernorm.weight")),
+                        reinterpret_cast<const unsigned short*>(ptr(prefix+"pre_feedforward_layernorm.weight")),
+                        hidden, 1e-8F, 1e-5F, scratch_in);
+                }
+            } else if (fuse_bf16_norm) {
+                dist::sum_mapped_bf16_cols_norm_residual_prenorm<<<total_rows, 256, 0, stream>>>(
+                    mapped_->local(), mapped_->remote(), col_chunks,
+                    w.x.data(), w.y.data(),
+                    reinterpret_cast<const unsigned short*>(ptr(prefix+"post_attention_layernorm.weight")),
+                    reinterpret_cast<const unsigned short*>(ptr(prefix+"pre_feedforward_layernorm.weight")),
+                    hidden, 1e-8F, 1e-5F, scratch_in);
+            } else
+#else
             linear_batched(att + "o_proj", w.q.data(), w.y.data(), heads*128, hidden, total_rows, true);
-            norm(prefix + "post_attention_layernorm", true);
-            norm(prefix + "pre_feedforward_layernorm");
-            linear_batched(prefix + "mlp.gate_proj", w.y.data(), w.gate.data(), hidden, ff, total_rows);
-            linear_batched(prefix + "mlp.up_proj", w.y.data(), w.up.data(), hidden, ff, total_rows, false, false, reuse_a8);
-            op::swiglu<<<total_rows*ff/256, 256, 0, stream>>>(w.gate.data(), w.up.data());
-            linear_batched(prefix + "mlp.down_proj", w.gate.data(), w.y.data(), ff, hidden, total_rows, true);
-            norm(prefix + "post_feedforward_layernorm", true);
+#endif
+            if (fuse_norms) {
+                op::norm_residual_prenorm<<<total_rows, 256, 0, stream>>>(
+                    w.y.data(), w.x.data(),
+                    reinterpret_cast<const unsigned short*>(ptr(prefix+"post_attention_layernorm.weight")),
+                    reinterpret_cast<const unsigned short*>(ptr(prefix+"pre_feedforward_layernorm.weight")),
+                    hidden, 1e-8F, 1e-5F, scratch_in);
+            } else {
+                norm(prefix + "post_attention_layernorm", true);
+                norm(prefix + "pre_feedforward_layernorm");
+            }
+            linear_batched(prefix + "mlp.gate_proj", w.y.data(), w.gate.data(), hidden, ff, total_rows, false, false, false, 0, fuse_norms ? scratch_in : nullptr);
+            linear_batched(prefix + "mlp.up_proj", w.y.data(), w.up.data(), hidden, ff, total_rows, false, false, (reuse_qkv && !nv) || reuse_a8);
+#if defined(__HIPCC__)
+            if (fuse_norms) {
+                float* peak_dst = peer_ ? mapped_->local() : scratch_in;
+                op::swiglu_peak<<<total_rows, 256, 0, stream>>>(w.gate.data(), w.up.data(), peak_dst, ff);
+                linear_batched(prefix + "mlp.down_proj", w.gate.data(), w.y.data(), ff, hidden, total_rows, true, false, false, 0,
+                               peak_dst, fuse_int8_norm || fuse_bf16_norm, col_ptr, (l + 1U < 52U) ? total_rows : 0U, allow_wire);
+            } else
+#endif
+            {
+                op::swiglu<<<total_rows*ff/256, 256, 0, stream>>>(w.gate.data(), w.up.data());
+                linear_batched(prefix + "mlp.down_proj", w.gate.data(), w.y.data(), ff, hidden, total_rows, true, false, false, 0,
+                               nullptr, false, nullptr, 0, allow_wire);
+            }
+#if defined(__HIPCC__)
+            if (fuse_int8_norm) {
+                const unsigned short* w_next = (l + 1U < 52U)
+                    ? reinterpret_cast<const unsigned short*>(ptr(std::string(root)+"layers."+std::to_string(l+1U)+".input_layernorm.weight"))
+                    : nullptr;
+                if (col_ptr) {
+                    dist::sum_mapped_int8_cols_norm_residual_prenorm<<<total_rows, 256, 0, stream>>>(
+                        mapped_->local(), mapped_->remote(), col_chunks,
+                        w.x.data(), w.y.data(),
+                        reinterpret_cast<const unsigned short*>(ptr(prefix+"post_feedforward_layernorm.weight")),
+                        w_next, hidden, 1e-8F, 1e-5F, w_next ? scratch_in : nullptr);
+                } else {
+                    dist::sum_mapped_int8_norm_residual_prenorm<<<total_rows, 256, 0, stream>>>(
+                        mapped_->local(), mapped_->remote(), (total_rows*hidden)/256U,
+                        w.x.data(), w.y.data(),
+                        reinterpret_cast<const unsigned short*>(ptr(prefix+"post_feedforward_layernorm.weight")),
+                        w_next, hidden, 1e-8F, 1e-5F, w_next ? scratch_in : nullptr);
+                }
+            } else if (fuse_bf16_norm) {
+                const unsigned short* w_next = (l + 1U < 52U)
+                    ? reinterpret_cast<const unsigned short*>(ptr(std::string(root)+"layers."+std::to_string(l+1U)+".input_layernorm.weight"))
+                    : nullptr;
+                dist::sum_mapped_bf16_cols_norm_residual_prenorm<<<total_rows, 256, 0, stream>>>(
+                    mapped_->local(), mapped_->remote(), col_chunks,
+                    w.x.data(), w.y.data(),
+                    reinterpret_cast<const unsigned short*>(ptr(prefix+"post_feedforward_layernorm.weight")),
+                    w_next, hidden, 1e-8F, 1e-5F, w_next ? scratch_in : nullptr);
+            } else
+#endif
+            if (fuse_norms && l + 1U < 52U) {
+                const auto next_in = std::string(root)+"layers."+std::to_string(l+1U)+".input_layernorm.weight";
+                op::norm_residual_prenorm<<<total_rows, 256, 0, stream>>>(
+                    w.y.data(), w.x.data(),
+                    reinterpret_cast<const unsigned short*>(ptr(prefix+"post_feedforward_layernorm.weight")),
+                    reinterpret_cast<const unsigned short*>(ptr(next_in)),
+                    hidden, 1e-8F, 1e-5F, scratch_in);
+            } else {
+                norm(prefix + "post_feedforward_layernorm", true);
+            }
             if (packed_draft_ && l % 12 == 1)
                 op::store_tap<<<dim3((hidden+255)/256, total_rows), 256, 0, stream>>>(
                     w.taps.data() + (l/12)*hidden, w.x.data(), hidden, 5*hidden);
         }
     }
 
-    void prepare_slots(unsigned slots, unsigned context) override {
-        if (!device_target_ || peer_)
-            throw std::invalid_argument("Muse batched cohort requires single-rank --device-target");
+    void prepare_slots_impl(unsigned slots, unsigned context) {
+        if (!device_target_)
+            throw std::invalid_argument("Muse batched cohort requires --device-target");
         if (slots == 0 || context == 0 || context > context_tokens())
             throw std::invalid_argument("Muse batched cohort: invalid slots or context");
-        work_ = std::make_unique<Workspace>(std::max(4096U, context), bool(packed_draft_), wmma_, tensor_, false, slots);
+        work_ = std::make_unique<Workspace>(std::max(4096U, context), bool(packed_draft_), wmma_, tensor_, sharded_draft_, slots);
 #ifdef STRIX_PACKED_ROWS_SM120
         if (wide_ && tensor_ && !lt_ && !fractional_ && !fp8_int4_) prepare_prompt();
 #endif
+    }
+
+    void prepare_slots(unsigned slots, unsigned context) override {
+        prepare_slots_impl(slots, context);
+        if (peer_ && !rank_) {
+            Command command{slots, cohort_flag | cohort_prepare_flag, context, {}};
+            peer_->send(std::as_bytes(std::span(&command, 1)));
+        }
     }
 
     bool has_drafter() const override { return bool(packed_draft_); }
     unsigned vocab_size() const override { return vocab; }
     unsigned context_limit() const override { return work_ ? work_->capacity : 16384U; }
     unsigned prompt_tile_rows() const override {
+#if defined(__HIPCC__)
+        if (device_target_ && wide_ && wmma_) return prefill_tile_;
+#endif
         return (device_target_ && wide_ && tensor_) ? prompt_tile : 256U;
+    }
+    unsigned cohort_tile_rows() const override {
+#if defined(__HIPCC__)
+        if (wmma_) {
+            if (const char* env = std::getenv("STRIX_MUSE_COHORT_TILE_ROWS")) {
+                const unsigned v = static_cast<unsigned>(std::strtoul(env, nullptr, 10));
+                if (v > 0U && v <= 256U) return v;
+            }
+            return 64U;
+        }
+#endif
+        return 32U;
+    }
+
+    void prefill_tile_impl(unsigned slot, unsigned count, bool is_last,
+                           const std::vector<unsigned>& cmd,
+                           const std::vector<strix::exec::dense_step::RowPos>& rpos) {
+        namespace op = strix::exec::dense_step;
+        auto& w = *work_;
+        const auto stream = stream_.get();
+        gpu::StreamDrainOnError drain(stream, poisoned_);
+        gpu::copy(w.command.data(), cmd.data(), cmd.size() * sizeof(unsigned), gpu::host_to_device, stream);
+        gpu::copy(w.row_pos.data(), rpos.data(), rpos.size() * sizeof(op::RowPos), gpu::host_to_device, stream);
+#if defined(__HIPCC__)
+        if (mapped_) mapped_->begin_step(stream, cohort_max_wire_floats(count, true));
+#endif
+        auto step_prefill = [&] {
+            target_layers_batched(count, slot);
+            if (is_last && !rank_) {
+                float* logits_out = w.batch_output.data() ? w.batch_output.data() : output_.data();
+                auto weights = reinterpret_cast<const unsigned short*>(model_.tensor(std::string(root)+"norm.weight").data());
+                op::norm<<<count, 256, 0, stream>>>(w.x.data(), w.y.data(), weights, hidden, 1e-5F, false, false, 1);
+                linear_batched("lm_head", w.y.data() + std::size_t{count - 1} * hidden,
+                    logits_out, hidden, vocab, 1);
+                op::capped_argmax<<<1, 256, 0, stream>>>(logits_out, vocab, plan_.multiplier, plan_.cap, w.result.data());
+            }
+            if (packed_draft_) assistant_context_batched(count);
+        };
+        bool launched = false;
+#ifdef STRIX_PACKED_ROWS_SM120
+        if (!peer_ && tensor_ && wide_ && count == prompt_tile) {
+            const exec::GraphRouteScope route(exec::GraphRoute::cohort);
+            launched = w.slot_prompt_graphs[{(slot << 1U) | unsigned(is_last), count}].try_launch(stream, step_prefill);
+        }
+#endif
+        if (!launched) step_prefill();
+#if defined(__HIPCC__)
+        if (rank_ && mapped_) {
+            gpu::synchronize(stream);
+            mapped_->check();
+        }
+#endif
     }
 
     std::uint32_t prefill_slot(unsigned slot, unsigned pos,
@@ -1909,10 +2295,11 @@ public:
         std::vector<unsigned> cmd;
         std::vector<op::RowPos> rpos;
         std::uint32_t next_id = 0;
+        const unsigned tile = prompt_tile_rows();
         unsigned done = 0;
         while (done < tokens.size()) {
             const unsigned left = static_cast<unsigned>(tokens.size()) - done;
-            const unsigned count = wide_ ? moe_prompt_pass::next_pass(left, prompt_tile)
+            const unsigned count = wide_ ? moe_prompt_pass::next_pass(left, tile)
                                          : std::min(block, left);
             const unsigned cur = pos + done;
             const bool is_last = (done + count == tokens.size());
@@ -1925,33 +2312,73 @@ public:
                 cmd[r + 1] = tok;
                 rpos[r] = op::RowPos{slot, cur + r, 0};
             }
-            gpu::copy(w.command.data(), cmd.data(), cmd.size() * sizeof(unsigned), gpu::host_to_device, stream);
-            gpu::copy(w.row_pos.data(), rpos.data(), rpos.size() * sizeof(op::RowPos), gpu::host_to_device, stream);
-            auto step_prefill = [&] {
-                target_layers_batched(count, slot);
-                if (is_last) {
-                    float* logits_out = w.batch_output.data() ? w.batch_output.data() : output_.data();
-                    auto weights = reinterpret_cast<const unsigned short*>(model_.tensor(std::string(root)+"norm.weight").data());
-                    op::norm<<<count, 256, 0, stream>>>(w.x.data(), w.y.data(), weights, hidden, 1e-5F, false, false, 1);
-                    linear_batched("lm_head", w.y.data() + std::size_t{count - 1} * hidden,
-                        logits_out, hidden, vocab, 1);
-                    op::capped_argmax<<<1, 256, 0, stream>>>(logits_out, vocab, plan_.multiplier, plan_.cap, w.result.data());
-                }
-                if (packed_draft_) assistant_context_batched(count);
-            };
-            bool launched = false;
-#ifdef STRIX_PACKED_ROWS_SM120
-            if (tensor_ && wide_ && count == prompt_tile) {
-                const exec::GraphRouteScope route(exec::GraphRoute::cohort);
-                launched = w.slot_prompt_graphs[{(slot << 1U) | unsigned(is_last), count}].try_launch(stream, step_prefill);
+            if (peer_ && !rank_) {
+                Command command{slot, cohort_flag | cohort_prefill_flag | count | (is_last ? plain_flag : 0U), cur, {}};
+                std::copy_n(cmd.data() + 1, count, command.tokens.data());
+                peer_->send(std::as_bytes(std::span(&command, 1)));
             }
-#endif
-            if (!launched) step_prefill();
+            prefill_tile_impl(slot, count, is_last, cmd, rpos);
             done += count;
         }
         gpu::copy(&next_id, w.result.data(), sizeof(next_id), gpu::device_to_host, stream);
         gpu::synchronize(stream);
+#if defined(__HIPCC__)
+        if (mapped_) mapped_->check();
+#endif
         return next_id;
+    }
+
+    std::vector<std::uint32_t> batch_step_impl(unsigned total_rows,
+                                               const std::vector<unsigned>& toks,
+                                               const std::vector<strix::exec::dense_step::RowPos>& rpos,
+                                               bool plain_batch) {
+        namespace op = strix::exec::dense_step;
+        auto& w = *work_;
+        const auto stream = stream_.get();
+        gpu::StreamDrainOnError drain(stream, poisoned_);
+        gpu::copy(w.command.data() + 1, toks.data(), toks.size() * sizeof(unsigned), gpu::host_to_device, stream);
+        gpu::copy(w.row_pos.data(), rpos.data(), rpos.size() * sizeof(op::RowPos), gpu::host_to_device, stream);
+#if defined(__HIPCC__)
+        if (mapped_) mapped_->begin_step(stream, cohort_max_wire_floats(total_rows, total_rows > 32U));
+#endif
+        auto step_batch = [&] {
+            target_layers_batched(total_rows);
+            if (!rank_) {
+                float* logits_out = w.batch_output.data() ? w.batch_output.data() : output_.data();
+                auto weights = reinterpret_cast<const unsigned short*>(model_.tensor(std::string(root)+"norm.weight").data());
+                op::norm<<<total_rows, 256, 0, stream>>>(w.x.data(), w.y.data(), weights, hidden, 1e-5F, false, false, 1);
+                linear_batched("lm_head", w.y.data(), logits_out, hidden, vocab, total_rows);
+                op::capped_argmax<<<total_rows, 256, 0, stream>>>(logits_out, vocab, plan_.multiplier, plan_.cap, w.result.data());
+            }
+            if (packed_draft_) assistant_context_batched(total_rows);
+        };
+        bool launched = false;
+        const bool use_lt =
+#ifdef STRIX_PACKED_ROWS_SM120
+            tensor_ && (plan_.nvfp4 ? (lt_ && total_rows == prompt_tile)
+                                    : ((fp8_int4_ || fractional_) && total_rows == prompt_tile));
+#else
+            false;
+#endif
+        constexpr std::size_t kMaxBatchGraphs = 64U;
+#if defined(__HIPCC__)
+        if (direct_ && (w.direct_batch_step_graphs.contains(total_rows) || w.direct_batch_step_graphs.size() < kMaxBatchGraphs)) {
+            const unsigned messages = 52U * 4U + (packed_draft_ && sharded_draft_ ? 1U : 0U);
+            launched = mapped_->launch(w.direct_batch_step_graphs[total_rows], stream, messages, step_batch);
+        } else
+#endif
+        if (!peer_ && !use_lt && (w.batch_step_graphs.contains(total_rows) || w.batch_step_graphs.size() < kMaxBatchGraphs)) {
+            const exec::GraphRouteScope route(plain_batch ? exec::GraphRoute::cohort : exec::GraphRoute::cohort_wide);
+            launched = w.batch_step_graphs[total_rows].try_launch_resident(stream, total_rows, step_batch, w.num_slots * block);
+        }
+        if (!launched) step_batch();
+        std::vector<std::uint32_t> out(rank_ ? 0U : total_rows);
+        if (!rank_) gpu::copy(out.data(), w.result.data(), out.size() * sizeof(unsigned), gpu::device_to_host, stream);
+        gpu::synchronize(stream);
+#if defined(__HIPCC__)
+        if (mapped_) mapped_->check();
+#endif
+        return out;
     }
 
     std::vector<std::uint32_t> batch_step(std::span<const SlotSegment> segments) override {
@@ -1972,65 +2399,23 @@ public:
         }
         const unsigned total_rows = static_cast<unsigned>(toks.size());
         if (total_rows > w.max_rows) throw std::invalid_argument("Muse batch_step: rows exceed workspace");
-        const auto stream = stream_.get();
-        gpu::StreamDrainOnError drain(stream, poisoned_);
-        gpu::copy(w.command.data() + 1, toks.data(), toks.size() * sizeof(unsigned), gpu::host_to_device, stream);
-        gpu::copy(w.row_pos.data(), rpos.data(), rpos.size() * sizeof(op::RowPos), gpu::host_to_device, stream);
+        if (peer_ && !rank_) {
+            if (total_rows > scratch) throw std::invalid_argument("Muse batch_step: TP2 rows exceed command buffer");
+            Command command{0U, cohort_flag | cohort_step_flag | total_rows, 0U, {}};
+            std::copy_n(toks.data(), total_rows, command.tokens.data());
+            peer_->send(std::as_bytes(std::span(&command, 1)));
+            peer_->send(std::as_bytes(std::span(rpos)));
+        }
         const bool plain_batch = (total_rows == segments.size());
-        auto step_batch = [&] {
-            target_layers_batched(total_rows);
-            float* logits_out = w.batch_output.data() ? w.batch_output.data() : output_.data();
-            auto weights = reinterpret_cast<const unsigned short*>(model_.tensor(std::string(root)+"norm.weight").data());
-            op::norm<<<total_rows, 256, 0, stream>>>(w.x.data(), w.y.data(), weights, hidden, 1e-5F, false, false, 1);
-            linear_batched("lm_head", w.y.data(), logits_out, hidden, vocab, total_rows);
-            op::capped_argmax<<<total_rows, 256, 0, stream>>>(logits_out, vocab, plan_.multiplier, plan_.cap, w.result.data());
-            if (packed_draft_) assistant_context_batched(total_rows);
-        };
-        bool launched = false;
-        const bool use_lt =
-#ifdef STRIX_PACKED_ROWS_SM120
-            tensor_ && (plan_.nvfp4 ? (lt_ && total_rows == prompt_tile)
-                                    : ((fp8_int4_ || fractional_) && total_rows == prompt_tile));
-#else
-            false;
-#endif
-        constexpr std::size_t kMaxBatchGraphs = 64U;
-        if (!use_lt && (w.batch_step_graphs.contains(total_rows) || w.batch_step_graphs.size() < kMaxBatchGraphs)) {
-            const exec::GraphRouteScope route(plain_batch ? exec::GraphRoute::cohort : exec::GraphRoute::cohort_wide);
-            launched = w.batch_step_graphs[total_rows].try_launch_resident(stream, total_rows, step_batch, w.num_slots * block);
-        }
-        if (!launched) step_batch();
-        std::vector<std::uint32_t> out(total_rows);
-        gpu::copy(out.data(), w.result.data(), out.size() * sizeof(unsigned), gpu::device_to_host, stream);
-        gpu::synchronize(stream);
-        return out;
+        return batch_step_impl(total_rows, toks, rpos, plain_batch);
     }
 
-    std::vector<std::uint32_t> propose_batch(std::span<const SlotProposalInput> slots) override {
-        return propose_batch(slots, block - 1U);
-    }
-
-    std::vector<std::uint32_t> propose_batch(std::span<const SlotProposalInput> slots,
-                                             unsigned max_draft_rows) override {
+    std::vector<std::uint32_t> propose_batch_impl(unsigned batch, unsigned depth, unsigned total_rows,
+                                                  std::vector<unsigned>& toks,
+                                                  const std::vector<strix::exec::dense_step::RowPos>& rpos) {
         namespace op = strix::exec::dense_step;
-        if (poisoned_) throw std::runtime_error("Muse device stream failed");
-        if (!work_ || !packed_draft_) throw std::invalid_argument("Muse propose_batch: drafter unavailable");
         auto& w = *work_;
-        const unsigned batch = static_cast<unsigned>(slots.size());
-        if (batch == 0 || batch > w.num_slots) throw std::invalid_argument("Muse propose_batch: invalid batch size");
-        const unsigned depth = std::clamp(max_draft_rows, 1U, block - 1U);
-        const unsigned total_rows = batch * block;
         const unsigned draft_rows = batch * depth;
-        std::vector<unsigned> toks(total_rows, draft_config_.mask_token);
-        std::vector<op::RowPos> rpos(total_rows);
-        for (unsigned b = 0; b < batch; ++b) {
-            if (slots[b].slot >= w.num_slots || slots[b].anchor >= vocab)
-                throw std::invalid_argument("Muse propose_batch: invalid slot or anchor");
-            toks[b * block] = slots[b].anchor;
-            const unsigned end_pos = slots[b].pos + block;
-            for (unsigned r = 0; r < block; ++r)
-                rpos[b * block + r] = op::RowPos{slots[b].slot, slots[b].pos + r, end_pos};
-        }
         const auto stream = stream_.get();
         const bool nv = plan_.nvfp4;
         const bool reuse_draft = (tensor_ && nv) ||
@@ -2039,9 +2424,19 @@ public:
 #else
             false;
 #endif
+        const bool allow_wire = total_rows > 32U;
+#if defined(__HIPCC__)
+        const bool shard = sharded_draft_;
+#else
+        constexpr bool shard = false;
+#endif
         gpu::StreamDrainOnError drain(stream, poisoned_);
         gpu::copy(w.command.data() + 1, toks.data(), toks.size() * sizeof(unsigned), gpu::host_to_device, stream);
         gpu::copy(w.row_pos.data(), rpos.data(), rpos.size() * sizeof(op::RowPos), gpu::host_to_device, stream);
+#if defined(__HIPCC__)
+        if (mapped_ && shard)
+            mapped_->begin_step(stream, std::max(cohort_max_wire_floats(total_rows, allow_wire), draft_rows * 32U));
+#endif
         auto step_propose = [&] {
             auto ptr = [&](const std::string& name) { return model_.tensor(name).data(); };
             auto offsets = [&](const std::string& name) {
@@ -2065,7 +2460,7 @@ public:
             op::embedding<<<dim3(hidden/256, total_rows), 256, 0, stream>>>(
                 w.command.data() + 1, ptr(embed_name + (nv ? ".weight" : ".weight_packed")),
                 ptr(embed_name + ".weight_scale"), offsets(embed_name), outer(embed_name), w.x.data(), hidden);
-            constexpr unsigned d_heads = 32U, d_kv = 8U, d_ff = 19968U;
+            const unsigned d_heads = shard ? 16U : 32U, d_kv = shard ? 4U : 8U, d_ff = shard ? 9984U : 19968U;
             constexpr unsigned slots_cap = 2048 + scratch;
             for (unsigned l = 0; l < 5; ++l) {
                 auto prefix = "layers." + std::to_string(l) + ".";
@@ -2104,21 +2499,23 @@ public:
                 op::causal_gate_batched<<<dim3(d_heads, total_rows), 32, 0, stream>>>(
                     w.q.data(), nullptr, cache, w.row_pos.data(), w.slot_draft_stride,
                     slots_cap, 2048, d_heads, d_kv);
-                linear_batched(att + "o_proj", w.q.data(), w.y.data(), d_heads*128, hidden, total_rows, false, true);
+                linear_batched(att + "o_proj", w.q.data(), w.y.data(), d_heads*128, hidden, total_rows, shard, true,
+                               false, 0, nullptr, false, nullptr, 0, allow_wire);
                 conv(prefix + "attention_conv.", true);
                 normalize_draft(prefix + "post_attention_layernorm", w.x.data(), w.y.data());
                 conv(prefix + "mlp_conv.", false);
                 linear_batched(prefix + "mlp.gate_proj", src, w.gate.data(), hidden, d_ff, total_rows, false, true);
                 linear_batched(prefix + "mlp.up_proj", src, w.up.data(), hidden, d_ff, total_rows, false, true, reuse_draft);
                 op::swiglu<<<total_rows*d_ff/256, 256, 0, stream>>>(w.gate.data(), w.up.data());
-                linear_batched(prefix + "mlp.down_proj", w.gate.data(), w.y.data(), d_ff, hidden, total_rows, false, true);
+                linear_batched(prefix + "mlp.down_proj", w.gate.data(), w.y.data(), d_ff, hidden, total_rows, shard, true,
+                               false, 0, nullptr, false, nullptr, 0, allow_wire);
                 conv(prefix + "mlp_conv.", true);
             }
             normalize_draft("norm", w.x.data(), w.y.data());
             float* logits_out = w.batch_output.data() ? w.batch_output.data() : output_.data();
-            // Compact only the requested draft rows [1..depth] per block so lm_head
-            // and shortlist skip anchor rows and unused tail rows at high C.
             const bool compact_head = (depth < block - 1U) || !wmma_;
+            float* head_src = w.y.data();
+            unsigned head_rows = total_rows;
             if (compact_head) {
                 const std::size_t row_bytes = std::size_t{hidden} * sizeof(float);
 #if defined(__HIPCC__)
@@ -2132,25 +2529,60 @@ public:
                     std::size_t{depth} * row_bytes, batch, cudaMemcpyDeviceToDevice, stream),
                     "compact draft rows");
 #endif
-                linear_batched("lm_head", w.taps.data(), logits_out, hidden, vocab, draft_rows);
-            } else {
-                linear_batched("lm_head", w.y.data(), logits_out, hidden, vocab, total_rows);
+                head_src = w.taps.data();
+                head_rows = draft_rows;
             }
-            dense("candidate_selector.hidden_projection.weight", w.y.data(), w.selector.data(), 256);
-            if (wmma_) {
-                if (compact_head) {
-                    df::packed::shortlist_batched<true><<<dim3(draft_rows, df::packed::chunks), 256, 0, stream>>>(
-                        logits_out, vocab, 1.F, 0.F, w.chunk_ids.data(), w.chunk_scores.data(), depth);
+#if defined(__HIPCC__)
+            if (shard) {
+                constexpr unsigned vocab_split = 101056U;
+                const unsigned vocab_base = rank_ ? vocab_split : 0U;
+                const unsigned vocab_n = rank_ ? (vocab - vocab_split) : vocab_split;
+                linear_batched("lm_head", head_src, logits_out, hidden, vocab_n, head_rows, false, false, false, vocab_base);
+                if (!rank_) dense("candidate_selector.hidden_projection.weight", w.y.data(), w.selector.data(), 256);
+                if (wmma_) {
+                    if (compact_head) {
+                        df::packed::shortlist_batched<true><<<dim3(draft_rows, df::packed::chunks), 256, 0, stream>>>(
+                            logits_out, vocab_n, 1.F, 0.F, w.chunk_ids.data(), w.chunk_scores.data(), depth, nullptr, vocab_base);
+                    } else {
+                        df::packed::shortlist_batched<false><<<dim3(draft_rows, df::packed::chunks), 256, 0, stream>>>(
+                            logits_out, vocab_n, 1.F, 0.F, w.chunk_ids.data(), w.chunk_scores.data(), block, nullptr, vocab_base);
+                    }
+                    df::packed::shortlist<true><<<draft_rows, 256, 0, stream>>>(
+                        w.chunk_scores.data(), df::packed::chunks*16, 1, 1,
+                        w.candidates.data(), w.unary.data(), w.chunk_ids.data(), w.failure.data());
                 } else {
-                    df::packed::shortlist_batched<false><<<dim3(draft_rows, df::packed::chunks), 256, 0, stream>>>(
-                        logits_out, vocab, 1.F, 0.F, w.chunk_ids.data(), w.chunk_scores.data(), block);
+                    df::packed::shortlist_batched<true><<<dim3(draft_rows, 1), 256, 0, stream>>>(
+                        logits_out, vocab_n, 1.F, 0.F, w.candidates.data(), w.unary.data(), depth, w.failure.data(), vocab_base);
                 }
+                const unsigned sl_count = draft_rows * 16U;
+                const unsigned sl_blocks = (sl_count + 255U) / 256U;
+                dist::pack_shortlist<<<sl_blocks, 256, 0, stream>>>(w.unary.data(), w.candidates.data(), mapped_->local(), sl_count);
+                mapped_->submit(stream, sl_count * 2U);
+                if (rank_) return;
+                dist::unpack_shortlist<<<sl_blocks, 256, 0, stream>>>(
+                    mapped_->local(), mapped_->remote(), w.chunk_scores.data(), w.chunk_ids.data(), draft_rows, 16U);
                 df::packed::shortlist<true><<<draft_rows, 256, 0, stream>>>(
-                    w.chunk_scores.data(), df::packed::chunks*16, 1, 1,
-                    w.candidates.data(), w.unary.data(), w.chunk_ids.data(), w.failure.data());
-            } else {
-                df::packed::shortlist_batched<true><<<dim3(draft_rows, 1), 256, 0, stream>>>(
-                    logits_out, vocab, 1.F, 0.F, w.candidates.data(), w.unary.data(), depth, w.failure.data());
+                    w.chunk_scores.data(), 32U, 1, 1, w.candidates.data(), w.unary.data(), w.chunk_ids.data(), w.failure.data());
+            } else
+#endif
+            {
+                linear_batched("lm_head", head_src, logits_out, hidden, vocab, head_rows);
+                dense("candidate_selector.hidden_projection.weight", w.y.data(), w.selector.data(), 256);
+                if (wmma_) {
+                    if (compact_head) {
+                        df::packed::shortlist_batched<true><<<dim3(draft_rows, df::packed::chunks), 256, 0, stream>>>(
+                            logits_out, vocab, 1.F, 0.F, w.chunk_ids.data(), w.chunk_scores.data(), depth);
+                    } else {
+                        df::packed::shortlist_batched<false><<<dim3(draft_rows, df::packed::chunks), 256, 0, stream>>>(
+                            logits_out, vocab, 1.F, 0.F, w.chunk_ids.data(), w.chunk_scores.data(), block);
+                    }
+                    df::packed::shortlist<true><<<draft_rows, 256, 0, stream>>>(
+                        w.chunk_scores.data(), df::packed::chunks*16, 1, 1,
+                        w.candidates.data(), w.unary.data(), w.chunk_ids.data(), w.failure.data());
+                } else {
+                    df::packed::shortlist_batched<true><<<dim3(draft_rows, 1), 256, 0, stream>>>(
+                        logits_out, vocab, 1.F, 0.F, w.candidates.data(), w.unary.data(), depth, w.failure.data());
+                }
             }
             df::packed::select_path_batched<<<batch, 512, 0, stream>>>(
                 w.candidates.data(), w.unary.data(), w.selector.data(),
@@ -2166,19 +2598,63 @@ public:
 #else
             false;
 #endif
-        if (!use_lt) {
+#if defined(__HIPCC__)
+        if (direct_ && shard && (w.direct_propose_batch_graphs.contains({batch, depth}) || w.direct_propose_batch_graphs.size() < 64U)) {
+            constexpr unsigned messages = 5U * 2U + 1U;
+            launched = mapped_->launch(w.direct_propose_batch_graphs[{batch, depth}], stream, messages, step_propose);
+        } else
+#endif
+        if (!use_lt && !(peer_ && shard)) {
             const exec::GraphRouteScope route(exec::GraphRoute::draft_lanes);
             launched = w.propose_batch_graphs[{batch, depth}].try_launch_resident(
                 stream, total_rows, step_propose, w.num_slots * block);
         }
         if (!launched) step_propose();
-        gpu::copy(toks.data(), w.command.data() + 1, toks.size() * sizeof(unsigned), gpu::device_to_host, stream);
+        if (!rank_) gpu::copy(toks.data(), w.command.data() + 1, toks.size() * sizeof(unsigned), gpu::device_to_host, stream);
         gpu::synchronize(stream);
+#if defined(__HIPCC__)
+        if (mapped_ && shard) mapped_->check();
+#endif
+        if (rank_) return {};
         std::vector<std::uint32_t> proposals(batch * (block - 1), 0U);
         for (unsigned b = 0; b < batch; ++b)
             for (unsigned r = 1; r <= depth; ++r)
                 proposals[b * (block - 1) + (r - 1)] = toks[b * block + r];
         return proposals;
+    }
+
+    std::vector<std::uint32_t> propose_batch(std::span<const SlotProposalInput> slots) override {
+        return propose_batch(slots, block - 1U);
+    }
+
+    std::vector<std::uint32_t> propose_batch(std::span<const SlotProposalInput> slots,
+                                             unsigned max_draft_rows) override {
+        namespace op = strix::exec::dense_step;
+        if (poisoned_) throw std::runtime_error("Muse device stream failed");
+        if (!work_ || !packed_draft_) throw std::invalid_argument("Muse propose_batch: drafter unavailable");
+        auto& w = *work_;
+        const unsigned batch = static_cast<unsigned>(slots.size());
+        if (batch == 0 || batch > w.num_slots) throw std::invalid_argument("Muse propose_batch: invalid batch size");
+        const unsigned depth = std::clamp(max_draft_rows, 1U, block - 1U);
+        const unsigned total_rows = batch * block;
+        std::vector<unsigned> toks(total_rows, draft_config_.mask_token);
+        std::vector<op::RowPos> rpos(total_rows);
+        for (unsigned b = 0; b < batch; ++b) {
+            if (slots[b].slot >= w.num_slots || slots[b].anchor >= vocab)
+                throw std::invalid_argument("Muse propose_batch: invalid slot or anchor");
+            toks[b * block] = slots[b].anchor;
+            const unsigned end_pos = slots[b].pos + block;
+            for (unsigned r = 0; r < block; ++r)
+                rpos[b * block + r] = op::RowPos{slots[b].slot, slots[b].pos + r, end_pos};
+        }
+        if (peer_ && !rank_ && sharded_draft_) {
+            if (total_rows > scratch) throw std::invalid_argument("Muse propose_batch: TP2 rows exceed command buffer");
+            Command command{batch, cohort_flag | cohort_propose_flag | total_rows, depth, {}};
+            std::copy_n(toks.data(), total_rows, command.tokens.data());
+            peer_->send(std::as_bytes(std::span(&command, 1)));
+            peer_->send(std::as_bytes(std::span(rpos)));
+        }
+        return propose_batch_impl(batch, depth, total_rows, toks, rpos);
     }
 
     void read_logits(unsigned row, std::span<float> out) override {
