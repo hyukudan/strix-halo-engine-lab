@@ -21,7 +21,7 @@ __device__ inline unsigned fractional_pair(unsigned word, unsigned source, unsig
 // Reuse each weight fragment across one or two sets of eight activation rows.
 // Each panel width is a multiple of the 256-element scale group.
 // Split output/down matrices are stored as consecutive [N,K/parts] panels.
-template<unsigned Fragments=2, bool Transpose=false>
+template<unsigned Fragments=2, bool Transpose=false, bool Prefetch=false>
 __global__ void fractional_rows(const unsigned char* codes, const __half* scales,
                                 const __half* offsets, const float* input, float* output,
                                 unsigned width, unsigned rows, unsigned parts) {
@@ -32,14 +32,40 @@ __global__ void fractional_rows(const unsigned char* codes, const __half* scales
     static_assert(Fragments==1 || Fragments==2);
     float d[Transpose?1:Fragments][4]{};
     for (unsigned p=0; p<parts; ++p) {
-        for (unsigned base=0; base<k; base+=256) {
+        // Issue the next group's vector and metadata loads before consuming
+        // the current one. The final group never reads beyond its panel.
+        struct Group {
+            uint4 lo[2],hi[2];
+            __half s0,o0,s1,o1;
+        };
+        auto load_group=[&](unsigned base) {
             unsigned i=(p*n+a)*k+base;
-            float s0=__half2float(scales[i/256]), o0=__half2float(offsets[i/256]);
+            auto panel=reinterpret_cast<const uint4*>(codes+i/2)+t;
+            auto upper=panel+(Transpose?0:k/4);
             unsigned other=(i+(Transpose?0:8*k))/256;
-            float s1=__half2float(scales[other]), o1=__half2float(offsets[other]);
+            return Group{{panel[0],panel[4]},{upper[0],upper[4]},
+                         scales[i/256],offsets[i/256],scales[other],offsets[other]};
+        };
+        Group next{};
+        if constexpr (Prefetch) next=load_group(0);
+        for (unsigned base=0; base<k; base+=256) {
+            Group current=next;
+            unsigned i=(p*n+a)*k+base;
+            if constexpr (Prefetch) {
+                if (base+256<k) next=load_group(base+256);
+            } else {
+                unsigned other=(i+(Transpose?0:8*k))/256;
+                current.s0=scales[i/256];
+                current.o0=offsets[i/256];
+                current.s1=scales[other];
+                current.o1=offsets[other];
+            }
+            float s0=__half2float(current.s0), o0=__half2float(current.o0);
+            float s1=__half2float(current.s1), o1=__half2float(current.o1);
             for (unsigned half_k=0; half_k<256; half_k+=128) {
                 auto panel=reinterpret_cast<const uint4*>(codes+(i+half_k)/2);
-                uint4 lo=panel[t], hi=panel[t+(Transpose?0:k/4)];
+                uint4 lo=Prefetch?current.lo[half_k/128]:panel[t];
+                uint4 hi=Prefetch?current.hi[half_k/128]:panel[t+(Transpose?0:k/4)];
                 unsigned low[]={lo.x,lo.y,lo.z,lo.w}, high[]={hi.x,hi.y,hi.z,hi.w};
 #pragma unroll
                 for (unsigned j=0; j<8; ++j) {

@@ -17,16 +17,32 @@ __global__ void embedding(const unsigned* ids, const unsigned char* codes,
         bf16_round(weight::nvfp4_weight(q,static_cast<const unsigned char*>(scales)[i/16],global));
 }
 
+// Load a strip before consuming it. This exposes independent memory
+// requests even for in-place operations. Preserve each thread's visit order.
+template<class Read, class Apply>
+__device__ inline void visit_row(unsigned width, Read read, Apply apply) {
+    unsigned j=threadIdx.x;
+#if defined(STRIX_PACKED_ROWS_SM120)
+    constexpr unsigned batch=8;
+    for (; j+(batch-1)*blockDim.x<width; j+=batch*blockDim.x) {
+        decltype(read(j)) values[batch];
+#pragma unroll
+        for (unsigned i=0;i<batch;++i) values[i]=read(j+i*blockDim.x);
+#pragma unroll
+        for (unsigned i=0;i<batch;++i) apply(j+i*blockDim.x,values[i]);
+    }
+#endif
+    for (; j<width; j+=blockDim.x) apply(j,read(j));
+}
+
 // One CTA per row. With a residual, accumulate into the output in place.
 __global__ void norm(const float* x, float* out, const unsigned short* weights,
                      unsigned width, float eps, bool centered, bool residual, float factor) {
     __shared__ float sum[256];
     unsigned t = threadIdx.x, base = blockIdx.x*width;
     float s = 0;
-    for (unsigned j=t; j<width; j+=blockDim.x) {
-        float a = x[base+j];
-        s += a*a;
-    }
+    visit_row(width,[&](unsigned j) { return x[base+j]; },
+              [&](unsigned, float a) { s += a*a; });
     sum[t] = s;
     __syncthreads();
     for (unsigned d=blockDim.x/2; d; d/=2) {
@@ -34,11 +50,14 @@ __global__ void norm(const float* x, float* out, const unsigned short* weights,
         __syncthreads();
     }
     float inv = 1.F/sqrtf(sum[0]/width+eps);
-    for (unsigned j=t; j<width; j+=blockDim.x) {
+    struct Inputs { float x, w, skip; };
+    visit_row(width,[&](unsigned j) {
         float w = weights ? fp::u2f(unsigned(weights[j])<<16)+float(centered) : 1.F;
-        float y = bf16_round(x[base+j]*inv*w);
-        out[base+j] = residual ? bf16_round(out[base+j]+y) : bf16_round(y*factor);
-    }
+        return Inputs{x[base+j],w,residual?out[base+j]:0.F};
+    },[&](unsigned j, Inputs a) {
+        float y = bf16_round(a.x*inv*a.w);
+        out[base+j] = residual ? bf16_round(a.skip+y) : bf16_round(y*factor);
+    });
 }
 
 __global__ void quantize(const float* x, float* out, unsigned width, float global,
@@ -47,7 +66,8 @@ __global__ void quantize(const float* x, float* out, unsigned width, float globa
     __shared__ float peaks[256];
     unsigned t = threadIdx.x, base = blockIdx.x*width;
     float peak = 0;
-    for (unsigned j=t; j<width; j+=blockDim.x) peak = fmaxf(peak,fabsf(x[base+j]));
+    auto read=[&](unsigned j) { return x[base+j]; };
+    visit_row(width,read,[&](unsigned, float v) { peak = fmaxf(peak,fabsf(v)); });
     peaks[t] = peak;
     __syncthreads();
     for (unsigned d=blockDim.x/2; d; d/=2) {
@@ -65,8 +85,9 @@ __global__ void quantize(const float* x, float* out, unsigned width, float globa
     } else {
         float maximum=remote?fmaxf(peaks[0],remote[blockIdx.x]):peaks[0];
         float scale = __half2float(__float2half(fmaxf(maximum/127.F,0x1p-24F)));
-        for (unsigned j=t; j<width; j+=blockDim.x)
-            out[base+j] = scale*fminf(127.F,fmaxf(-127.F,nearbyintf(x[base+j]/scale)));
+        visit_row(width,read,[&](unsigned j, float v) {
+            out[base+j] = scale*fminf(127.F,fmaxf(-127.F,nearbyintf(v/scale)));
+        });
     }
 }
 

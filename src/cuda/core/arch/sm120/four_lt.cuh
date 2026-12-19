@@ -51,6 +51,9 @@ public:
         check(cublasLtMatmulAlgoGetHeuristic(handle,op,w,x,y,y,pref,1,&choice,&found));
         if (!found) throw std::runtime_error("No FP4 TN algorithm");
     }
+    void bind_weight_scales(const void* ptr) {
+        check(cublasLtMatmulDescSetAttribute(op,CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,&ptr,sizeof(ptr)));
+    }
     void run(const void* weights,const void* input,void* output,void* workspace,cudaStream_t stream,float alpha=1.F) {
         float beta=0.F;
         check(cublasLtMatmul(handle,op,&alpha,weights,w,input,x,&beta,output,y,output,y,
@@ -76,6 +79,9 @@ static __global__ void widen_output(const __nv_bfloat16* src,float* dst) {
 class FourLtRows {
     using Shape=std::pair<unsigned,unsigned>;
     std::map<Shape,FourLt> plans;
+    // Checkpoint scale arrays are immutable for this stream owner's lifetime.
+    // Key by shape too, since the permutation depends on the panel stride.
+    std::map<Shape,std::map<const void*,unsigned*>> tiled;
     unsigned rows;
     unsigned *ws=nullptr,*xs=nullptr;
     __nv_bfloat16* bf=nullptr;
@@ -106,13 +112,41 @@ public:
             throw;
         }
     }
-    ~FourLtRows() { cudaFree(work); }
+    ~FourLtRows() {
+        for (auto& shape:tiled)
+            for (auto& entry:shape.second) cudaFree(entry.second);
+        cudaFree(work);
+    }
     bool project(const void* weights,const void* scales,const void* act,const void* blocks,float* out,
                  unsigned n,unsigned k,unsigned count,float global,cudaStream_t stream) {
         if (count!=rows) return false;
         auto it=plans.find({n,k});
         if (it==plans.end()) return false;
-        tile_scales<<<n/128*(k/64),128,0,stream>>>(static_cast<const unsigned*>(scales),ws,k/64);
+        auto& cache=tiled[{n,k}];
+        auto found=cache.find(scales);
+        unsigned* view=ws;
+        if (found!=cache.end()) {
+            view=found->second;
+        } else {
+            // A cold capture must remain self-contained. Only publish a
+            // persistent view on eager execution, ordered before its first use.
+            cudaStreamCaptureStatus state{};
+            auto status=cudaStreamIsCapturing(stream,&state);
+            if (status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+            if (state==cudaStreamCaptureStatusNone) {
+                auto& slot=cache[scales];
+                status=cudaMallocAsync(&slot,size_t(n)*k/16,stream);
+                if (status==cudaSuccess) view=slot;
+                else {
+                    cache.erase(scales);
+                    if (status!=cudaErrorMemoryAllocation && status!=cudaErrorNotSupported)
+                        throw std::runtime_error(cudaGetErrorString(status));
+                    cudaGetLastError();
+                }
+            }
+            tile_scales<<<n/128*(k/64),128,0,stream>>>(static_cast<const unsigned*>(scales),view,k/64);
+        }
+        it->second.bind_weight_scales(view);
         tile_scales<<<rows/128*(k/64),128,0,stream>>>(static_cast<const unsigned*>(blocks),xs,k/64);
         it->second.run(weights,act,bf,work,stream,global);
         widen_output<<<rows*n/256,256,0,stream>>>(bf,out);

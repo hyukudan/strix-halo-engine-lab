@@ -25,7 +25,7 @@ static __global__ void pack_groups(const float* input, unsigned char* packed, un
 template<bool Nv>
 struct alignas(16) FourStage {
     unsigned w[128][12];
-    unsigned x[64][Nv ? 12 : 68];
+    unsigned x[64][Nv ? 12 : 36];
     unsigned ws[Nv ? 128 : 1], xs[Nv ? 64 : 1];
 };
 
@@ -54,9 +54,13 @@ __global__ void four_prefill(const unsigned* codes, const void* scales, const __
             if (id<64) ptx::cp_async4(s.xs+id,blocks+(row+id)*(width/64)+j);
         } else {
 #pragma unroll
-            for (unsigned r=0;r<64;r+=16)
-                ptx::cp_async16(s.x[r+id/16]+4*(id%16),static_cast<const float*>(input)
-                                +(row+r+id/16)*width+64*j+4*(id%16));
+            for (unsigned r=0;r<64;r+=16) {
+                auto src=static_cast<const float*>(input)+(row+r+id/16)*width+64*j;
+                float4 v=reinterpret_cast<const float4*>(src)[id%16];
+                auto dst=s.x[r+id/16]+2*(id%16);
+                dst[0]=bf_pair(v.x,v.y);
+                dst[1]=bf_pair(v.z,v.w);
+            }
         }
         ptx::cp_async_commit();
     };
@@ -88,12 +92,11 @@ __global__ void four_prefill(const unsigned* codes, const void* scales, const __
                 unsigned w0=pair(0,k),w1=pair(8,k),w2=pair(0,k+1),w3=pair(8,k+1);
 #pragma unroll
                 for (unsigned u=0;u<8;++u) {
-                    auto x=s.x[8*u+g]+8*k+2*t;
-                    auto b=[&](unsigned i){return bf_pair(__uint_as_float(x[i]),__uint_as_float(x[i+1]));};
+                    auto x=s.x[8*u+g]+4*k+t;
                     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                                  : "+f"(d[u][0]), "+f"(d[u][1]), "+f"(d[u][2]), "+f"(d[u][3])
-                                 : "r"(w0),"r"(w1),"r"(w2),"r"(w3),"r"(b(0)),"r"(b(8)));
+                                 : "r"(w0),"r"(w1),"r"(w2),"r"(w3),"r"(x[0]),"r"(x[4]));
                 }
             }
         }
@@ -116,26 +119,30 @@ inline void project_four(const unsigned* codes, const void* scales, const __half
         four_prefill<Nv><<<dim3(n/128,rows/64),256,0,stream>>>(
             codes,scales,offsets,input,blocks,output,width,width/parts,global);
     } else if constexpr (Nv) {
-        auto launch=[&]<unsigned F,bool Stream=false>() {
-            packed_rows<F,Stream><<<dim3(n/64,(rows+8*F-1)/(8*F)),128,0,stream>>>(
+        auto launch=[&]<unsigned F,bool Stream=false,unsigned Warps=4>() {
+            packed_rows<F,Stream,Warps><<<dim3(n/(16*Warps),(rows+8*F-1)/(8*F)),32*Warps,0,stream>>>(
                 codes,static_cast<const unsigned*>(scales),static_cast<const unsigned*>(input),
                 blocks,output,width,rows,global);
         };
         if (rows>16) launch.template operator()<4>();
-        else if (width%256==0 && rows>8) launch.template operator()<2,true>();
+        else if (width%256==0 && n<=1024) {
+            if (rows>8) launch.template operator()<2,true,1>();
+            else launch.template operator()<1,true,1>();
+        } else if (width%256==0 && rows>8) launch.template operator()<2,true>();
         else if (width%256==0) launch.template operator()<1,true>();
         else if (rows>8) launch.template operator()<2>();
         else launch.template operator()<1>();
     } else {
         // The transposed warp exposes twice as many independent warps
         // for small grids. Wider projections benefit from weight reuse.
-        auto launch=[&]<unsigned F,bool Transpose=false>() {
+        auto launch=[&]<unsigned F,bool Transpose=false,bool Prefetch=false>() {
             constexpr unsigned channels=Transpose?32:64;
-            fractional_rows<F,Transpose><<<dim3(n/channels,(rows+8*F-1)/(8*F)),128,0,stream>>>(
+            fractional_rows<F,Transpose,Prefetch><<<dim3(n/channels,(rows+8*F-1)/(8*F)),128,0,stream>>>(
                 reinterpret_cast<const unsigned char*>(codes),static_cast<const __half*>(scales),
                 offsets,static_cast<const float*>(input),output,width,rows,parts);
         };
-        if (rows<=8) launch.template operator()<1>();
+        if (rows<=8 && n>8192) launch.template operator()<1,false,true>();
+        else if (rows<=8) launch.template operator()<1>();
         else if (n<=8192) launch.template operator()<2,true>();
         else launch.template operator()<2>();
     }
