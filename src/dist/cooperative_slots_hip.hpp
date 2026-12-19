@@ -97,6 +97,7 @@ class CooperativeSlots final : public SlotHook {
     SlotBuffer<gd::ExpertWeights> matrices_{Config::layers * experts};
     std::array<gd::SparsePretile, Config::layers> images_{};
     Work local_, helper_;
+    SlotBuffer<float> partial_;
     WireMode mode_;
     unsigned extra_;
     WidthAdmission policy_;
@@ -104,7 +105,7 @@ class CooperativeSlots final : public SlotHook {
 
     void respond(Frame frame, const void* input, ProducerStage tx, hipStream_t stream) {
         const auto n = frame.rows, slots = frame.slots;
-        const unsigned reply = slots == 0U ? 4U : mode_ == WireMode::exact_slots ? slots * width * 4U : n * token_bytes;
+        const unsigned reply = reply_bytes_for(mode_, n, slots, width);
         if (frame.tag >= Config::layers || n > max_rows || slots > n * k || frame.mode != static_cast<unsigned>(mode_) ||
             frame.bytes != n * token_bytes + slots * record_bytes || frame.reply_bytes != reply)
             throw std::runtime_error("invalid cooperative expert frame");
@@ -112,6 +113,17 @@ class CooperativeSlots final : public SlotHook {
         ep::install_window<<<1, 256, 0, stream>>>(a, static_cast<const std::uint16_t*>(input), slots, tx);
         hip_check(hipGetLastError());
         if (slots) helper_.project(frame.tag, a, images_[frame.tag], stream);
+        if (slots && mode_ == WireMode::fast_int8_g256_reduce) {
+            const unsigned elements = n * width;
+            ep::reduce_partial_fp32_window<<<std::max(1U, (elements + 255U) / 256U), 256, 0, stream>>>(
+                a, slots, partial_.data());
+            hip_check(hipGetLastError());
+            hip_check(xport::int8_g256_wire::enqueue_pack(
+                partial_.data(), static_cast<std::uint32_t*>(tx.data), elements, stream));
+            ep::publish_stage_window<<<1, 1, 0, stream>>>(tx);
+            hip_check(hipGetLastError());
+            return;
+        }
         const unsigned elements = mode_ == WireMode::exact_slots ? slots * width : n * width;
         ep::return_window<<<std::max(1U, (elements + 255U) / 256U), 256, 0, stream>>>(a, slots, mode_, tx);
         hip_check(hipGetLastError());
@@ -163,9 +175,11 @@ public:
 
     CooperativeSlots(OpenedTransport& link, unsigned rank, Bank bank, WidthAdmission policy,
                      WireMode mode = WireMode::exact_slots, SlotBalance balance = {}, Pretile pretile = {})
-        : mode_(mode), extra_(balance.extra()), policy_(policy),
+        : partial_(mode == WireMode::fast_int8_g256_reduce ? max_rows * width : 0U),
+          mode_(mode), extra_(balance.extra()), policy_(policy),
           channel_(link, rank, std::max(max_rows * token_bytes + assignments * record_bytes, assignments * width * 4U)) {
-        if (mode != WireMode::exact_slots && mode != WireMode::fast_bf16_reduce)
+        if (mode != WireMode::exact_slots && mode != WireMode::fast_bf16_reduce &&
+            mode != WireMode::fast_int8_g256_reduce)
             throw std::invalid_argument("unknown cooperative wire mode");
         using Projection = typename Config::Projection;
         for (unsigned layer = 0; layer < Config::layers; ++layer) {
@@ -196,7 +210,7 @@ public:
         if (!rows || rows > max_rows || !channel_.connected()) return false;
         const unsigned peer = rows * (k - local_experts(k, extra_));
         return policy_.admits_rows(rows, rows * token_bytes + peer * record_bytes,
-                                   mode_ == WireMode::exact_slots ? peer * width * 4U : rows * token_bytes);
+                                   reply_bytes_for(mode_, rows, peer, width));
     }
     bool dispatch(unsigned layer, unsigned rows, const float* input, const unsigned* ids, const float* weights,
                   const unsigned* status, unsigned* failure, float* output, void* queue) override {

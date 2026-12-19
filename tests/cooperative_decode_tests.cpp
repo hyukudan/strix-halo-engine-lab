@@ -4,6 +4,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <functional>
 #include <limits>
@@ -218,6 +219,14 @@ void slots() {
     require(slot_plan(12, 8, ids, Peer::busy)[1].compute.empty());
 }
 void admission() {
+    auto set_env = [](const char* name, const char* value) {
+#if defined(_WIN32)
+        _putenv_s(name, value ? value : "");
+#else
+        if (value) setenv(name, value, 1);
+        else unsetenv(name);
+#endif
+    };
     WidthAdmission policy;
     policy.link = {40, 0.0001, 4};
     for (unsigned r = 1; r <= max_rows; ++r) {
@@ -232,6 +241,39 @@ void admission() {
     require(!policy.admits_rows(16, 1, 1));
     require(strix::pair::split::exact(join(WireMode{})));
     require(!strix::pair::split::exact(join(WireMode::fast_bf16_reduce)));
+    require(!strix::pair::split::exact(join(WireMode::fast_int8_g256_reduce)));
+    require(std::string_view(wire_mode_name(WireMode::exact_slots)) == "exact_slots");
+    require(std::string_view(wire_mode_name(WireMode::fast_bf16_reduce)) == "fast_bf16_reduce");
+    require(std::string_view(wire_mode_name(WireMode::fast_int8_g256_reduce)) == "int8_g256");
+    require(reply_bytes_for(WireMode::exact_slots, 2U, 0U, 256U) == 4U);
+    require(reply_bytes_for(WireMode::fast_bf16_reduce, 2U, 0U, 256U) == 4U);
+    require(reply_bytes_for(WireMode::fast_int8_g256_reduce, 2U, 0U, 256U) == 4U);
+    require(reply_bytes_for(WireMode::exact_slots, 2U, 4U, 256U) == 4096U);
+    require(reply_bytes_for(WireMode::fast_bf16_reduce, 2U, 4U, 256U) == 1024U);
+    require(reply_bytes_for(WireMode::fast_int8_g256_reduce, 2U, 4U, 256U) ==
+            strix::pair::int8_g256_wire::wire_bytes(512U));
+    require(resolve_wire_mode("exact_slots") == WireMode::exact_slots);
+    require(resolve_wire_mode("fast_bf16_reduce") == WireMode::fast_bf16_reduce);
+    require(resolve_wire_mode("int8_g256") == WireMode::fast_int8_g256_reduce);
+    require(resolve_wire_mode("fast_int8_g256_reduce") == WireMode::fast_int8_g256_reduce);
+    set_env("STRIX_TP2_WIRE_INT8", nullptr);
+    require(default_wire_mode(false) == WireMode::exact_slots);
+    require(default_wire_mode(true) == WireMode::fast_int8_g256_reduce);
+    require(resolve_wire_mode("auto", false) == WireMode::fast_bf16_reduce);
+    require(resolve_wire_mode("auto", true) == WireMode::fast_int8_g256_reduce);
+    set_env("STRIX_TP2_WIRE_INT8", "1");
+    require(default_wire_mode(false) == WireMode::fast_int8_g256_reduce);
+    require(resolve_wire_mode("auto", false) == WireMode::fast_int8_g256_reduce);
+    set_env("STRIX_TP2_WIRE_INT8", "0");
+    require(default_wire_mode(true) == WireMode::exact_slots);
+    require(resolve_wire_mode("auto", true) == WireMode::fast_bf16_reduce);
+    set_env("STRIX_TP2_WIRE_INT8", nullptr);
+    {
+        bool rejected = false;
+        try { (void)resolve_wire_mode("bogus"); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        require(rejected);
+    }
     constexpr std::array rates{1.0, 1.0};
     for (unsigned rows : {8U, 16U}) {
         std::vector<unsigned> ids(rows * 8U);
