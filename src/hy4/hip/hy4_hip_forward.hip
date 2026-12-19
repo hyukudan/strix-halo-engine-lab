@@ -1158,7 +1158,7 @@ struct Forward::Impl {
     void compact_nextn_experts() {
         if (!nx.on) return;
         const char* raw = strix::envcfg::text("STRIX_HY4_MTP_COMPACT");
-        const std::string_view mode = (raw != nullptr && *raw != '\0') ? std::string_view(raw) : std::string_view("q4_0");
+        const std::string_view mode = (raw != nullptr && *raw != '\0') ? std::string_view(raw) : std::string_view("q8_0");
         if (mode == "off" || mode == "0" || mode == "bf16") return;
         const std::uint32_t dst_type = (mode == "q8_0" || mode == "q8") ? 8U
                                      : (mode == "q4_0" || mode == "q4" || mode == "1") ? 2U : 0U;
