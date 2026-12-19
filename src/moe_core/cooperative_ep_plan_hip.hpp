@@ -5,6 +5,7 @@
 #include "moe_core/grouped_rows.hpp"
 #include "strix/dist/cooperative_channel_hip.hpp"
 #include "strix/dist/cooperative_slots.hpp"
+#include "xport/int8_g256_wire_hip.hpp"
 
 namespace strix::moe_core::cooperative_ep {
 namespace coop = dist::coop;
@@ -57,8 +58,7 @@ __global__ __launch_bounds__(256) void partition_window_experts_kernel(
         *local_count = local;
         const unsigned peer = invalid ? 0U : n - local;
         const unsigned bytes = a.rows * a.workspace.hidden * 2U + peer * static_cast<unsigned>(sizeof(Assignment));
-        const unsigned reply = invalid ? 4U : mode == coop::WireMode::exact_slots
-            ? peer * a.workspace.hidden * 4U : a.rows * a.workspace.hidden * 2U;
+        const unsigned reply = invalid ? 4U : coop::reply_bytes_for(mode, a.rows, peer, a.workspace.hidden);
         *job.header = {job.tx.token, layer, a.rows, bytes, reply, peer, static_cast<unsigned>(mode)};
     }
     __syncthreads();
@@ -146,6 +146,25 @@ static __global__ void return_window(dg::Args a, unsigned slots, coop::WireMode 
     dist::publish_staged_block_lean(tx.flag, tx.counter, tx.token, gridDim.x);
 }
 
+static __global__ void reduce_partial_fp32_window(dg::Args a, unsigned slots, float* partial) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x, width = a.workspace.hidden;
+    // A malformed frame must not turn stale workspace contents into a valid reply.
+    if (*a.out.failure) __builtin_trap();
+    if (!slots || i >= a.rows * width) return;
+    const unsigned row = i / width;
+    float sum = 0.0F;
+    for (unsigned j = 0; j < a.csr.begins[row]; ++j) {
+        const unsigned at = a.out.combine_rows[row * a.top_k + j];
+        sum = __fadd_rn(sum, grouped_rows::detail::weighted_bf16<true>(
+            a.out.assignment_weights[at], a.workspace.fp32[at * width + i % width]));
+    }
+    partial[i] = sum;
+}
+
+static __global__ void publish_stage_window(dist::ProducerStage tx) {
+    dist::publish_staged_block_lean(tx.flag, tx.counter, tx.token, 1U);
+}
+
 // The native combine still owns the ordered FP32 arithmetic. Only the
 // source of a down element changes, including the original NaN bits.
 struct SplitOperand {
@@ -181,8 +200,17 @@ static __global__ void join_window(grouped_rows::CombineArgs a, const unsigned* 
                 a.assignment_weights[slot], a.grouped[slot * a.grouped_stride + col]));
         }
         const unsigned at = row * a.width + col;
-        const auto peer = static_cast<const std::uint16_t*>(rx.data)[at];
-        a.output[at] = scalar::bf16_round(__fadd_rn(sum, scalar::u2f(unsigned{peer} << 16U)));
+        if (mode == coop::WireMode::fast_int8_g256_reduce) {
+            float peer = 0.0F;
+            if (local < a.rows * a.top_k) {
+                const std::size_t g_count = coop::int8_g256_groups(std::size_t{a.rows} * a.width);
+                peer = xport::int8_g256_wire::decode_at(static_cast<const std::uint32_t*>(rx.data), g_count, at);
+            }
+            a.output[at] = scalar::bf16_round(__fadd_rn(sum, peer));
+        } else {
+            const auto peer = static_cast<const std::uint16_t*>(rx.data)[at];
+            a.output[at] = scalar::bf16_round(__fadd_rn(sum, scalar::u2f(unsigned{peer} << 16U)));
+        }
     }
 }
 } // namespace strix::moe_core::cooperative_ep

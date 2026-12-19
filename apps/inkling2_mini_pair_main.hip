@@ -118,6 +118,7 @@ struct Args : strix::cli::PairArgs {
     std::string dflash;
     strix::dflash_rot_lut::PackRequest rot_lut;
     strix::dist::coop::WireMode wire = strix::dist::coop::WireMode::exact_slots;
+    bool coop_wire_set = false;
 };
 
 // The prefill windows of the one-node decoder (the same chunks as MiniResidentDecoder::prefill).
@@ -558,7 +559,7 @@ int cooperative_run(MiniResidentDecoder& d, const strix::device::Topology& topo,
             policy, a.wire, coop::SlotBalance{},
             [&](unsigned layer) { return d.step_program_backend().cooperative_pretile(layer); });
         std::fprintf(stderr, "cooperative EP2 prediction %s wire=%s admits_r1=%u\n", policy.link.describe().c_str(),
-                     a.wire == coop::WireMode::exact_slots ? "exact_slots" : "fast_bf16_reduce",
+                     coop::wire_mode_name(a.wire),
                      slots->admits_rows(1) ? 1U : 0U);
         if (rank == 1U) { slots->serve(stream); return 0; }
     }
@@ -648,10 +649,8 @@ int main(int argc, char** argv) try {
             strix::dflash_rot_lut::take_pack_option(a.rot_lut, next());
         else if (s == "--coop-ep2-slots") a.coop_slots = true;
         else if (s == "--coop-wire") {
-            const auto value = next();
-            if (value == "exact_slots") a.wire = strix::dist::coop::WireMode::exact_slots;
-            else if (value == "fast_bf16_reduce") a.wire = strix::dist::coop::WireMode::fast_bf16_reduce;
-            else throw std::invalid_argument("--coop-wire expects exact_slots or fast_bf16_reduce");
+            a.wire = strix::dist::coop::resolve_wire_mode(next(), draft_tier == strix::profile::Name::turbo);
+            a.coop_wire_set = true;
         }
         else if (s == "--pipe-profile") a.pipe_profile = true;   // per-window seam transfer ms (stderr)
         else throw std::invalid_argument("unknown flag " + s);
@@ -661,7 +660,7 @@ int main(int argc, char** argv) try {
                                     "[--positions N] [--repeat 2] [--placement auto|pair|single] [--cut K] "
                                     "[--packed-decode] [--pair-graph] [--lockstep-pulse-us N] [--dflash DIR [--ordered-draft]] [--lockstep-ep2 [--lockstep-head] [--lockstep-rounded-slots] [--lockstep-balance] [--lockstep-row-cuts] [--attention-tp q|qkv|heads|sum [--attention-output] [--attention-rounded]] [--parallel-draft] [--lockstep-draft-tp off|ffn|all] "
                                     "[--lockstep-wire exact_slots|fast_fp32_reduce|fast_bf16_reduce]] "
-                                    "[--topology FILE --node ID | --rank R] [--transport usb4auto|usb4gpu|tcp] [--peer HOST] [--coop-head|--coop-ep2-slots [--coop-wire exact_slots|fast_bf16_reduce]] | --self-cut K1[,K2..]");
+                                    "[--topology FILE --node ID | --rank R] [--transport usb4auto|usb4gpu|tcp] [--peer HOST] [--coop-head|--coop-ep2-slots [--coop-wire exact_slots|fast_bf16_reduce|int8_g256|auto]] | --self-cut K1[,K2..]");
     if (a.row_cuts && (!a.lockstep || a.lockstep_wire.empty() || a.lockstep_wire == "exact_slots"))
         throw std::invalid_argument("--lockstep-row-cuts requires a reduced lockstep wire");
     if (a.balance_tiles && (!a.lockstep || (!a.lockstep_wire.empty() && a.lockstep_wire != "exact_slots")))
@@ -702,8 +701,10 @@ int main(int argc, char** argv) try {
     } else if (a.rot_lut.off || a.rot_lut.named()) throw std::invalid_argument("--dflash-rot-lut requires --dflash");
     if (a.packed && (a.coop_head || a.coop_slots || !a.self_cut.empty()))
         throw std::invalid_argument("--packed-decode requires a single target or --lockstep-ep2");
-    if (!a.coop_slots && a.wire != strix::dist::coop::WireMode::exact_slots)
+    if (!a.coop_slots && a.coop_wire_set && a.wire != strix::dist::coop::WireMode::exact_slots)
         throw std::invalid_argument("reduced wire needs --coop-ep2-slots");
+    if (a.coop_slots && !a.coop_wire_set)
+        a.wire = strix::dist::coop::default_wire_mode(draft_tier == strix::profile::Name::turbo);
     if ((a.coop_head || a.coop_slots) && (a.coop_head == a.coop_slots || !a.self_cut.empty() ||
         (a.transport != "usb4auto" && a.transport != "usb4gpu") || a.repeat != 1U || a.cut || a.pipe_profile || a.placement == "single"))
         throw std::invalid_argument("choose --coop-head or --coop-ep2-slots, usb4auto or usb4gpu, one fresh pair run");
