@@ -74,6 +74,18 @@ int main(int argc, char** argv) try {
     using namespace strix;
     using namespace models::muse_glimmer;
     {
+        WindowPrices prices{};
+        prices.fill(130.);
+        prices[1]=100.;
+        DraftBudget noise, productive;
+        require(!noise.retire(prices,6,1) && noise.retire(prices,6,1),"empty draft guard");
+        require(!productive.retire(prices,6,5),"initial savings");
+        for (unsigned i=0;i<5;++i)
+            require(!productive.retire(prices,6,1),"lost draft savings");
+        prices[6]=600.;
+        require(productive.retire(prices,6,1),"unprofitable drafting");
+    }
+    {
         muse_fixture::Fixture fixture;
         auto& checkpoint = fixture.checkpoint;
         require(!checkpoint.open().find("vision"),"vision exclusion");

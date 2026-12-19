@@ -126,6 +126,9 @@ void activation(std::span<float> row, bool nv, float global) {
 }
 
 class Engine final : public serve::GenerationEngine, public df::Target {
+    // Mark probes in the row count so the ordinary wire layout is unchanged.
+    // Older followers reject the oversized width instead of advancing KV.
+    static constexpr unsigned probe_flag=1U<<31;
     struct Command {
         unsigned start, rows, capacity;
         std::array<unsigned,scratch> tokens;
@@ -335,7 +338,7 @@ class Engine final : public serve::GenerationEngine, public df::Target {
     std::unique_ptr<Workspace> work_;
 
     Tokens resident_forward(std::span<const unsigned> ids, unsigned start, bool proposals=false,
-                            PackedSelector* selector=nullptr, bool plain=false) {
+                            PackedSelector* selector=nullptr, bool plain=false, bool calibrating=false) {
         namespace op = strix::exec::dense_step;
         auto& w = *work_;
         const auto stream = stream_.get();
@@ -575,7 +578,7 @@ class Engine final : public serve::GenerationEngine, public df::Target {
                 gpu::copy(cmd.data()+1,w.command.data()+1,rows*sizeof(unsigned),gpu::device_to_host,stream);
                 gpu::synchronize(stream);
             }
-            Command command{start,rows,w.capacity,{}};
+            Command command{start,rows | (calibrating ? probe_flag : 0U),w.capacity,{}};
             std::copy_n(cmd.data()+1,rows,command.tokens.data());
             peer_->send(std::as_bytes(std::span(&command,1)));
         }
@@ -777,12 +780,12 @@ class Engine final : public serve::GenerationEngine, public df::Target {
 
 public:
     Engine(const std::filesystem::path& target, const std::filesystem::path& draft,
-           dist::Transport* peer, unsigned rank, bool device_target, dist::DeviceExchange* direct, bool adaptive, bool wide, WindowPrices prices, bool tensor)
+           dist::Transport* peer, unsigned rank, bool device_target, dist::DeviceExchange* direct, bool adaptive, bool wide, std::optional<WindowPrices> prices, bool tensor)
         : peer_(peer), rank_(rank), plan_(inspect(target)),
           owner_(std::make_shared<Resident>(target_checkpoint(target,plan_),peer ? std::optional<unsigned>{rank} : std::nullopt)), model_(*owner_) {
         device_target_=device_target;
         adaptive_=adaptive;
-        prices_=prices[0] || prices[1]>0 ? prices : packed_prices();
+        prices_=prices.value_or(packed_prices());
         wide_=wide;
 #if defined(__HIPCC__)
         if (device_target && !plan_.nvfp4 && envcfg::flag("STRIX_FRACTIONAL_WMMA",false,EnvFlagMatch::exact) &&
@@ -798,7 +801,7 @@ public:
 #if defined(__HIPCC__) && defined(__linux__)
         // Keep measured rounds local to the deployment. Explicit --window-ms
         // takes precedence, and other transports retain the fallback.
-        if (wmma_ && adaptive_ && !prices[0] && !prices[1] && (!peer_ || direct_)) {
+        if (wmma_ && adaptive_ && !prices && (!peer_ || direct_)) {
             std::error_code ec;
             auto exe=std::filesystem::read_symlink("/proc/self/exe",ec);
             if (!ec) {
@@ -871,6 +874,10 @@ public:
         for (;;) {
             Command cmd{};
             peer_->receive(std::as_writable_bytes(std::span(&cmd,1)));
+            const bool probe=(cmd.rows & probe_flag)!=0;
+            cmd.rows &= ~probe_flag;
+            if (probe && (!device_target_ || !rows || cmd.start!=start+rows || cmd.rows>block))
+                throw std::runtime_error("invalid Muse TP2 calibration probe");
             if (!cmd.rows || cmd.rows>(device_target_ && wide_?scratch:block) || cmd.start>context_tokens()-cmd.rows ||
                 (cmd.start && (cmd.start<=start || cmd.start>start+rows)))
                 throw std::runtime_error("invalid Muse TP2 frontier");
@@ -883,9 +890,13 @@ public:
             } else if (cmd.capacity) throw std::runtime_error("mismatched TP2 modes");
             if (!device_target_ && cmd.start && cmd.start<start+rows)
                 for (unsigned i=0; i<52; ++i) cache_[i].rollback(plan_.layers[i].window,start,cmd.start-start,rows);
-            rows = cmd.rows;
-            start = cmd.start;
-            forward(std::span<const unsigned>(cmd.tokens).first(rows),start);
+            forward(std::span<const unsigned>(cmd.tokens).first(cmd.rows),cmd.start);
+            // Probes overwrite only the suffix beyond the prompt. Leave the
+            // committed frontier in place for the next probe or real round.
+            if (!probe) {
+                rows = cmd.rows;
+                start = cmd.start;
+            }
         }
     }
 
@@ -899,9 +910,7 @@ public:
             throw std::invalid_argument("Muse requires a complete prompt within context");
         if (device_target_) {
             unsigned need=static_cast<unsigned>(job.prompt.size()+job.max_tokens);
-#ifdef STRIX_PACKED_ROWS_SM120
             if (!prices_[1]) need=std::max(need,static_cast<unsigned>(job.prompt.size())+block);
-#endif
             if (!work_ || work_->capacity<need) work_=std::make_unique<Workspace>(std::max(4096U,need),bool(packed_draft_),wmma_,tensor_);
         }
 #ifdef STRIX_PACKED_ROWS_SM120
@@ -962,7 +971,6 @@ public:
             pos += count;
             if (sampled && pos==prompt.size()) pending=bonus(count>block?0:count-1,pos);
         }
-#ifdef STRIX_PACKED_ROWS_SM120
         // Explicit calibration uses the uncommitted suffix. Every probe
         // restarts at pos, just like replay after a rejected draft. Only
         // the prompt prefix is visible to the next selector. Charge the
@@ -981,7 +989,7 @@ public:
                         auto proposal=selector.propose(pos+1,r-1,policy,choose);
                         probe.insert(probe.end(),proposal.tokens.begin(),proposal.tokens.end());
                     }
-                    forward(probe,pos);
+                    resident_forward(probe,pos,false,nullptr,false,true);
                     if (trial) samples[trial-1]=std::chrono::duration<double,std::milli>(Clock::now()-tick).count();
                 }
                 std::ranges::sort(samples);
@@ -992,7 +1000,6 @@ public:
             for (unsigned r=1; r<=block; ++r) receipt+=" "+std::to_string(prices_[r]);
             std::fprintf(stderr,"%s\n",receipt.c_str());
         }
-#endif
         stats.prompt_tokens = pos;
         const auto decode = Clock::now();
         stats.prefill_ms = std::chrono::duration<double,std::milli>(decode-begin).count();
@@ -1000,7 +1007,8 @@ public:
         Tokens emit{pending};
         // Greedy confidence is a softmax forecast, not an observed hit
         // rate. Allow exploration until it costs one extra full round.
-        double draft_debt=0, selector_ms=0;
+        DraftBudget budget;
+        double selector_ms=0;
         unsigned selector_calls=0;
         bool plain=false;
         const bool explore=wmma_ && !sampled && planned;
@@ -1074,8 +1082,7 @@ public:
             if (neural) {
                 if (explore) {
                     // Stop maintaining draft KV once speculation is retired.
-                    draft_debt=std::max(0.,draft_debt+prices[rows]-kept*prices[1]);
-                    plain=draft_debt>=prices[block] || (selector_calls==2 && stats.accepted==0 && kept==1);
+                    plain=budget.retire(prices,rows,kept);
                 }
                 const auto reached=std::min(neural,kept-unsigned(stop(predictions[kept-1])));
                 calibration.observe(temperature,std::span(forecasts).first(reached),std::min(reached,kept-1));
@@ -1107,7 +1114,7 @@ public:
 
 std::unique_ptr<serve::GenerationEngine> reference_engine(const std::filesystem::path& target,
                                                          const std::filesystem::path& draft,
-                                                         dist::Transport* peer, unsigned rank, bool device_target, dist::DeviceExchange* direct, bool adaptive, bool wide, WindowPrices prices, bool tensor) {
+                                                         dist::Transport* peer, unsigned rank, bool device_target, dist::DeviceExchange* direct, bool adaptive, bool wide, std::optional<WindowPrices> prices, bool tensor) {
     return std::make_unique<Engine>(target,draft,peer,rank,device_target,direct,adaptive,wide,prices,tensor);
 }
 std::unique_ptr<serve::GenerationEngine> reference_slot(serve::GenerationEngine& engine) {
