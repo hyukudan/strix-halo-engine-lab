@@ -308,7 +308,7 @@ struct TierSite::Impl {
         ts_check(ts_dg_residency(c, units.data(), o.slots, &total), "span residency");
         for (unsigned i = 0; i < std::min(total, residents); ++i)
             protected_ids.at(units[i].gated).push_back(units[i].unit);
-        ring_width = std::min(s.experts, o.spare_slots * 3U / 4U);
+        ring_width = std::min(s.experts, o.spare_slots / 4U);
         ts_check(ts_dg_set_budgets(c, 0, o.prefetch_per_layer, o.prefetch_per_token), "borrow prompt slots");
         for (unsigned l = 0; l < L; ++l) {
             const auto& ids = protected_ids[l];
