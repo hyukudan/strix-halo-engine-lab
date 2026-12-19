@@ -24,7 +24,7 @@ __device__ __forceinline__ float decode_at(const std::uint32_t* wire, std::size_
     return __half2float(scales[g]) * q;
 }
 
-__global__ __launch_bounds__(64) void pack_tail_kernel(const float* __restrict__ src, std::uint32_t* __restrict__ dst,
+static __global__ __launch_bounds__(64) void pack_tail_kernel(const float* __restrict__ src, std::uint32_t* __restrict__ dst,
                                                        std::size_t n, std::size_t groups) {
     const std::size_t g = blockIdx.x;
     const unsigned t = threadIdx.x;

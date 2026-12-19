@@ -692,6 +692,7 @@ void HipTierSite::hold(unsigned layer, unsigned end, bool lookahead) {
 }
 bool HipTierSite::can_borrow_prompt_bytes() const noexcept {
 #ifdef STRIX_TS_PROMPT_TAIL
+    if (::strix::env_flag_default_off("DG_PREFILL_TRANSIENT")) return false;
     return std::none_of(state_->protection.rows.begin(), state_->protection.rows.end(),
                         [](const auto& row) { return !row.empty(); });
 #else

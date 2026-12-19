@@ -16,7 +16,7 @@ inline constexpr unsigned int8_g256_floats(unsigned elems) noexcept {
     return elems / 4U + (elems / 256U + 1U) / 2U;
 }
 
-__global__ void pack_int8_g256(const float* src, float* dst, unsigned groups) {
+static __global__ void pack_int8_g256(const float* src, float* dst, unsigned groups) {
     const unsigned g = blockIdx.x;
     const unsigned t = threadIdx.x;
     const float4 v = reinterpret_cast<const float4*>(src)[std::size_t{g} * 64U + t];
@@ -53,7 +53,7 @@ __global__ void pack_int8_g256(const float* src, float* dst, unsigned groups) {
     }
 }
 
-__global__ void sum_mapped_int8_g256(const float* local, const float* remote, float* dst, unsigned groups) {
+static __global__ void sum_mapped_int8_g256(const float* local, const float* remote, float* dst, unsigned groups) {
     const unsigned g = blockIdx.x;
     const unsigned t = threadIdx.x;
     const float l_scale = __half2float(reinterpret_cast<const __half*>(local + std::size_t{groups} * 64U)[g]);
