@@ -6082,6 +6082,12 @@ static int run_decode_entry(
                         dump_options.mtp_bundle_path.clear();
                         dump_options.mtp.golden.clear();dump_options.mtp.golden_sha256.clear();
                         dump_options.mtp.golden_dump=temp.string();
+                        // Calibration replays the prompt without generating tokens. Keep the
+                        // request sampler on request_options only, including on a cold cache.
+                        dump_options.mtp.sample_options=false;
+                        dump_options.mtp.sample_temperature=0;
+                        dump_options.mtp.sample_repeats=1;
+                        dump_options.mtp.sample_timing_schedule=false;
                         strix::decode_cli::withdraw_mtp_copy_wide(dump_options, "calibration golden dump runs no wide copy cycle");
                         std::ostringstream ignored;
                         strix::decode_cli::run_mtp_decode_bridge(dump_options,model,compiled,parents,session,direct_dispatcher,

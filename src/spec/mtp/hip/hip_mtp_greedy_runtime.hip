@@ -592,6 +592,8 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
                         i.lookup_drafts.push_back(i.mtp->block_draft(i.ds.position+1U+r,b.tokens[r],b.q[r]));
                 }
                 i.extend_block(depth,static_cast<bool>(sampler));
+                // Block and suffix proposals bypass TokenSampler::draft().
+                if(sampler) for(std::size_t r=0;r<i.lookup_drafts.size();++r) sampler->count_draft();
                 i.ds.block_first=i.ds.history_first=i.ds.copy_first=true;
             }
         }
