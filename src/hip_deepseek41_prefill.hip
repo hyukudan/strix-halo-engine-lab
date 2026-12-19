@@ -1893,8 +1893,18 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     }
     // a run's rows plus the window before it (restored from the layer's ring by extend) never share a slot
     m.prefill_capacity = static_cast<std::uint32_t>(T + W + attn::kWindow);
-    m.prefill_ring = Dev<std::uint8_t>(std::size_t{m.prefill_capacity} * attn::kWindowEntryBytes);
-    m.prefill_ring.zero(m.stream);
+    bool transient_native = false;
+    bool defer_prompt_scratch = false;
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
+    transient_native = options.native && options.native->prompt_experts();
+    defer_prompt_scratch = options.native && options.native->can_borrow_prompt_bytes() && m.moe_persist && !m.external_moe_only;
+#endif
+    if (defer_prompt_scratch) {
+        m.prefill_ring.n = std::size_t{m.prefill_capacity} * attn::kWindowEntryBytes;
+    } else {
+        m.prefill_ring = Dev<std::uint8_t>(std::size_t{m.prefill_capacity} * attn::kWindowEntryBytes);
+        m.prefill_ring.zero(m.stream);
+    }
     check(hipEventCreateWithFlags(&m.chunk_ready, hipEventDisableTiming), "event");
     check(hipEventCreateWithFlags(&m.index_ready, hipEventDisableTiming), "event");
     check(hipStreamCreateWithFlags(&m.comm_stream, hipStreamNonBlocking), "comm stream");
@@ -1902,12 +1912,8 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     check(hipEventCreateWithFlags(&m.half_received, hipEventDisableTiming), "event");
     check(hipEventCreateWithFlags(&m.gather_ready, hipEventDisableTiming), "event");
     check(hipEventCreateWithFlags(&m.gathered, hipEventDisableTiming), "event");
-    bool transient_native = false;
-#ifdef STRIX_HAVE_TIERSTREAM_HIP
-    transient_native = options.native && options.native->prompt_experts();
-#endif
     const bool flash_mirrors = m.options.fast_attention && m.options.fast_attention_flash;
-    if (flash_mirrors && !transient_native) m.prepare_flash_mirrors();
+    if (flash_mirrors && !transient_native && !defer_prompt_scratch) m.prepare_flash_mirrors();
     m.lanes.resize(options.attention_lanes);
     for (auto& ln : m.lanes) {
         check(hipStreamCreateWithFlags(&ln.stream, hipStreamNonBlocking), "lane stream");
@@ -1945,9 +1951,24 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     m.projection_rows = T;
     m.router_rows = stream_rows;
     m.router_stride = std::size_t{H} * c.n_routed_experts;
-    m.streams[0] = Dev<float>(stream_rows * hc * H);
-    m.streams[1] = Dev<float>(stream_rows * hc * H);
-    if (flash_mirrors && transient_native) m.prepare_flash_mirrors();
+    if (defer_prompt_scratch) {
+        m.streams[0].n = stream_rows * hc * H;
+        m.streams[1].n = stream_rows * hc * H;
+        if (flash_mirrors) {
+            const std::uint32_t ratio = m.min_ratio();
+            const std::size_t rows = std::max(std::size_t{options.max_positions},
+                                              std::size_t{m.prefill_capacity} - options.window_rows - attn::kWindow);
+            m.ring16.n = std::size_t{m.prefill_capacity} * attn::kHeadDim;
+            m.kv16.n = ratio != 0U ? (rows / ratio + 1U) * attn::kHeadDim : 0U;
+            const auto flash_partial_elems = std::size_t{options.chunk_rows} * attn::kHeads * (2U + attn::kHeadDim);
+            if (!m.flash_partial.p && (!transient_native || flash_partial_elems > std::min(m.streams[0].n, m.streams[1].n)))
+                m.flash_partial = Dev<float>(flash_partial_elems);
+        }
+    } else {
+        m.streams[0] = Dev<float>(stream_rows * hc * H);
+        m.streams[1] = Dev<float>(stream_rows * hc * H);
+        if (flash_mirrors && transient_native) m.prepare_flash_mirrors();
+    }
     if (options.draft_rows != 0U) {
         if (options.layers < 4U) throw std::invalid_argument("deepseek41 prefill: draft_rows needs at least 4 layers");
         for (int j = 0; j < 3; ++j) {
@@ -1984,7 +2005,8 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     const auto raw_elements = m.external_moe_only && !m.slot_offset ? bank_rows * K * H : 0U;
     // Native A8 has the same phase joins as the compact split path.
     // Keep full row extents, sharing only disjoint layer lifetimes.
-    m.allocate_layer_temps(m.model, options, storage, m.q_banks, options.world == 1U || R < T || transient_native, raw_elements);
+    if (!defer_prompt_scratch)
+        m.allocate_layer_temps(m.model, options, storage, m.q_banks, options.world == 1U || R < T || transient_native, raw_elements);
     if (bank_rows) {
         const auto raw_bytes = bank_rows * K * H * sizeof(float);
         const auto saved = (m.slot_offset || m.external_raw.p) && raw_bytes > m.raw_growth ? raw_bytes - m.raw_growth : 0U;
@@ -2974,11 +2996,15 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             owner.options.native->return_prompt_bytes();
         }
     } prompt_scratch{m};
-    if ((gu_first || whole_prompt) && m.moe_persist) {
+    const bool lease_scratch = m.options.native && m.options.native->can_borrow_prompt_bytes() &&
+                               m.moe_persist && !m.external_moe_only && !m.task && !grp && !m.defer_next;
+    if (lease_scratch) {
         const auto capacity = std::size_t{max_rows} + 4U * m.options.window_rows;
         const auto storage = prefill_row_storage(m.options, capacity, m.split_min_rows);
+        const bool compact = m.options.world == 1U || storage.exchange < capacity || gu_first || whole_prompt ||
+                             m.options.native->prompt_experts();
         LayerTemps temps;
-        const auto plan = temps.allocate_layer_temps(m.model, m.options, storage, m.q_banks, true, 0, true);
+        const auto plan = temps.allocate_layer_temps(m.model, m.options, storage, m.q_banks, compact, 0, true);
         const auto moe_bytes = ds41::prefill_moe_layout(m.options.moe_chunk_rows, c.num_experts_per_tok,
             c.n_routed_experts / m.options.world, c.hidden_size, c.moe_intermediate_size, 0).bytes;
         const auto padded = [](std::uint64_t n) { return (n + 511U) & ~std::uint64_t{255}; };
@@ -2999,7 +3025,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             m.moe.reset();
             m.moe_tail = ptr;
             m.moe_tail_bytes = moe_bytes;
-            temps.allocate_layer_temps(m.model, m.options, storage, m.q_banks, true, 0, false, ptr + padded(moe_bytes));
+            temps.allocate_layer_temps(m.model, m.options, storage, m.q_banks, compact, 0, false, ptr + padded(moe_bytes));
             static_cast<LayerTemps&>(m) = std::move(temps);
             m.prefill_ring.zero(m.stream);
             if (m.ring16.p) m.ring16.zero(m.stream);
@@ -3016,7 +3042,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         const auto capacity = std::size_t{max_rows} + 4U * m.options.window_rows;
         const auto storage = prefill_row_storage(m.options, capacity, m.split_min_rows);
         LayerTemps temps;
-        temps.allocate_layer_temps(m.model, m.options, storage, m.q_banks, m.options.world == 1U || storage.exchange < capacity);
+        temps.allocate_layer_temps(m.model, m.options, storage, m.q_banks,
+                                   m.options.world == 1U || storage.exchange < capacity || m.options.native->prompt_experts());
         static_cast<LayerTemps&>(m) = std::move(temps);
     }
 #endif

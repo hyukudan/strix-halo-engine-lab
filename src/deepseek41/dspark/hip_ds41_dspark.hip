@@ -384,13 +384,30 @@ struct DeviceQ8 {
     std::uint32_t width = 0, outputs = 0;
     std::uint64_t row_bytes = 0;
     const std::uint8_t* borrowed = nullptr;
+    std::uint32_t row_first = 0, row_count = 0;
     [[nodiscard]] const std::uint8_t* data() const noexcept { return borrowed ? borrowed : bytes.data; }
+    [[nodiscard]] const std::uint8_t* row_ptr(std::uint32_t first, std::uint32_t count) const {
+        if (first < row_first || count > row_count || first - row_first > row_count - count)
+            throw std::logic_error("DSpark borrowed Q8 matrix row range outside slice");
+        return data() + static_cast<std::size_t>(first - row_first) * row_bytes;
+    }
     DeviceQ8() = default;
-    explicit DeviceQ8(const Q8WeightGrid& m, std::span<const std::uint8_t> shared = {})
+    explicit DeviceQ8(const Q8WeightGrid& m, std::span<const std::uint8_t> shared = {},
+                      std::uint32_t first = 0U, std::uint32_t count = 0U)
         : width(m.width), outputs(m.outputs), row_bytes(m.row_bytes()) {
-        if (shared.empty()) bytes = upload_span(m.bytes);
-        else if (shared.size() == m.bytes.size()) borrowed = shared.data();
-        else throw std::invalid_argument("DSpark shared Q8 matrix size mismatch");
+        if (shared.empty()) {
+            bytes = upload_span(m.bytes);
+            row_first = 0U;
+            row_count = m.outputs;
+            return;
+        }
+        const std::uint32_t expected_count = count != 0U ? count : m.outputs;
+        if (first > m.outputs || expected_count > m.outputs - first ||
+            shared.size() != static_cast<std::size_t>(expected_count) * row_bytes)
+            throw std::invalid_argument("DSpark shared Q8 matrix size mismatch");
+        borrowed = shared.data();
+        row_first = first;
+        row_count = expected_count;
     }
 };
 struct DeviceExperts {
@@ -581,14 +598,14 @@ struct DeviceDrafter::Impl {
     static constexpr std::uint32_t route_slot_rows = 4, route_slots = block_size * top_k + 3U;
     Buffer<std::uint32_t> r_experts{route_slots}, r_begins{route_slots + 1U}, r_rows{block_size * top_k},
         r_slots{block_size * top_k}, r_order{block_size * top_k}, r_low{block_size};
-    // Head and draft vocabulary.
-    std::uint32_t extra_capacity = 8192;
+    // Head and draft vocabulary (extra_ids / extra_rows / logits_extra allocated lazily on first extra token).
+    std::uint32_t extra_capacity = 0;
     std::uint32_t core = vocab;
     std::vector<std::uint32_t> extra_host;
     std::vector<std::uint8_t> member = std::vector<std::uint8_t>(vocab, 0U); // extra ids
-    Buffer<std::uint32_t> extra_ids{8192};
+    Buffer<std::uint32_t> extra_ids;
     Buffer<std::uint8_t> extra_rows;
-    Buffer<float> logits{static_cast<std::size_t>(block_size) * vocab}, logits_extra{static_cast<std::size_t>(block_size) * 8192};
+    Buffer<float> logits{static_cast<std::size_t>(block_size) * vocab}, logits_extra;
     // Two ranks: this rank evaluates its half of the vocabulary rows and exchanges its candidate.
     std::uint32_t rank = 0, world = 1;
     RankExchange exchange;
@@ -729,6 +746,8 @@ struct DeviceDrafter::Impl {
             else throw std::logic_error("ds41 dspark shortlist: edits out of order");
         }
         if (!rewrites.empty()) {
+            if (output.row_first != 0U || output.row_count != vocab)
+                throw std::logic_error("DSpark extra vocabulary rows require full output.weight");
             if (group_open) {  // leased ids, no wait: copies and gathers are ordered on the stream until settle_group()
                 auto& leased = leased_ids.emplace_back();
                 leased.reserve(rewrites.size());
@@ -844,16 +863,13 @@ struct DeviceDrafter::Impl {
             r = Buffer<std::uint8_t>(static_cast<std::size_t>(window) * entry_bytes);
             check(hipMemsetAsync(r.data, 0, r.count, stream), "clear ring");
         }
-        ctx.extra_capacity = 8192;
+        ctx.extra_capacity = 0;
         ctx.member.assign(vocab, 0U);
-        ctx.extra_ids = Buffer<std::uint32_t>(8192);
-        ctx.extra_rows = Buffer<std::uint8_t>(static_cast<std::size_t>(8192) * output.row_bytes);
-        ctx.logits_extra = Buffer<float>(static_cast<std::size_t>(block_size) * 8192);
         return ctx;
     }
 
     Impl(const Weights& w, DeviceDrafter::Options opts)
-        : main_proj(w.main_proj), output(w.output, opts.shared_output), main_norm(upload_span(w.main_norm)), final_norm(upload_span(w.final_norm)),
+        : main_proj(w.main_proj), output(w.output, opts.shared_output, opts.shared_output_first, opts.shared_output_count), main_norm(upload_span(w.main_norm)), final_norm(upload_span(w.final_norm)),
           confidence(upload_span(w.confidence)), transition_token_embedding(upload_span(w.transition_token_embedding.bits)), markov_head(upload_span(w.markov_head.bits)),
           owned_embedding(w.token_embd.bits.empty() ? Buffer<std::uint16_t>{} : upload_span(w.token_embd.bits)),
           token_embd(w.token_embd.bits.empty() ? opts.shared_token_embd : owned_embedding.data),
@@ -920,7 +936,6 @@ struct DeviceDrafter::Impl {
         shared_experts = Buffer<std::uint32_t>(&z, 1);
         shared_begins = Buffer<std::uint32_t>(sb.data(), sb.size());
         shared_rows = Buffer<std::uint32_t>(rows_list.data(), rows_list.size());
-        extra_rows = Buffer<std::uint8_t>(static_cast<std::size_t>(extra_capacity) * output.row_bytes);
         const auto flag = [](const char* name) {
             const char* v = std::getenv(name);
             return !(v && v[0] == '0');
@@ -933,7 +948,7 @@ struct DeviceDrafter::Impl {
             draft_reply.emplace();
             ::strix::session::record_pinned_reply(*draft_reply, std::cerr);
         }
-        memlog("route tables + extra rows", gtt_mark, std::uint64_t{extra_capacity} * output.row_bytes);
+        memlog("route tables + extra rows", gtt_mark, 0U);
     }
     std::uint64_t memlog_stages_expected = 0;
     // Geometry belongs to this binding. StepGraph owns capture, eager fallback and
@@ -1229,7 +1244,7 @@ struct DeviceDrafter::Impl {
     // Grows the packed extra rows (keeping the gathered ones) to hold `needed` ids.
     void reserve_extra(std::uint32_t needed) {
         if (needed <= extra_capacity) return;
-        const std::uint32_t cap = needed + 16384U;
+        const std::uint32_t cap = extra_capacity == 0U ? std::max<std::uint32_t>(8192U, needed) : needed + 16384U;
         Buffer<std::uint32_t> ids_new(cap);
         Buffer<std::uint8_t> rows_new(static_cast<std::size_t>(cap) * output.row_bytes);
         const auto have = static_cast<std::size_t>(extra_host.size());
@@ -1246,6 +1261,8 @@ struct DeviceDrafter::Impl {
     // Appends extra ids (already checked and deduplicated) and gathers their head rows.
     void push_extra(const std::vector<std::uint32_t>& fresh) {
         if (fresh.empty()) return;
+        if (output.row_first != 0U || output.row_count != vocab)
+            throw std::logic_error("DSpark extra vocabulary rows require full output.weight");
         reserve_extra(static_cast<std::uint32_t>(extra_host.size() + fresh.size()));
         const auto first = static_cast<std::uint32_t>(extra_host.size());
         extra_host.insert(extra_host.end(), fresh.begin(), fresh.end());
@@ -1289,7 +1306,7 @@ struct DeviceDrafter::Impl {
             enqueue_rms_norm(x.data, rows, hidden, final_norm.data, xn.data, stream);
             enqueue_quantize_a8(xn.data, hidden, rows, codes.data, deltas.data, sums.data, stream);
             if (cc != 0U) {
-                v.weights = output.data() + static_cast<std::size_t>(cb) * output.row_bytes; v.outputs = cc; v.out = logits.data;
+                v.weights = output.row_ptr(cb, cc); v.outputs = cc; v.out = logits.data;
                 enqueue_product(WeightFormat::q8_0, v, stream);
             }
         };
@@ -1768,7 +1785,7 @@ struct DeviceDrafter::Impl {
                     cc = rank == 0U ? half : g.core - half;
                 }
             }
-            const std::uint8_t* w_core = output.data() + static_cast<std::size_t>(cb) * output.row_bytes;
+            const std::uint8_t* w_core = cc != 0U ? output.row_ptr(cb, cc) : nullptr;
             if (cc != 0U && bcfg.wide_rows == 32U) q8_rows<32>(w_core, output, cc, in_codes, in_deltas, g.rows, out);
             else if (cc != 0U && bcfg.wide_rows == 16U) q8_rows<16>(w_core, output, cc, in_codes, in_deltas, g.rows, out);
             else if (cc != 0U)
@@ -2043,7 +2060,7 @@ void DeviceDrafter::set_sequences(std::uint32_t count) {
     check(hipStreamSynchronize(m.stream), "sequences");
     m.reserve_batch(count);
     if (memlog_on()) {
-        const auto one = std::uint64_t{stages} * window * entry_bytes + 8192U * 4U + 8192U * m.output.row_bytes + std::uint64_t{block_size} * 8192U * 4U;
+        const auto one = std::uint64_t{stages} * window * entry_bytes;
         memlog("sequence contexts", m.gtt_mark, one * (count - 1U));
     }
 }
@@ -2093,8 +2110,8 @@ DeviceDrafter::Footprint DeviceDrafter::footprint(const Weights& w, std::uint32_
         f.scratch += batch::scratch_bytes(lanes);
         if (options.expert_count < max_experts) f.scratch += 2U * static_cast<u64>(lanes) * B * hidden * 4U;
     }
-    // a context: the stage rings, the extra vocabulary ids / head rows and their logits (the active one lives in Impl)
-    const u64 context = u64{stages} * window * entry_bytes + 8192U * 4U + 8192U * w.output.row_bytes() + B * 8192U * 4U;
+    // a context: the stage rings (extra vocabulary ids / head rows / logits are allocated lazily on first extra token)
+    const u64 context = u64{stages} * window * entry_bytes;
     f.contexts = context * std::max<std::uint32_t>(sequences, 1U);
     return f;
 }
@@ -2519,7 +2536,7 @@ Draft DeviceDrafter::draft_impl(std::uint32_t token, bool keep_logits, DraftTime
         // This rank's rows (all rows with one rank), core part then extras.
         const auto cc = local.core_count, ec = local.extra_count, size = cc + ec;
         const auto core_logits = m.logits.download(m.stream, static_cast<std::size_t>(rows) * cc);
-        const auto extra_logits = m.logits_extra.download(m.stream, static_cast<std::size_t>(rows) * ec);
+        const auto extra_logits = ec != 0U ? m.logits_extra.download(m.stream, static_cast<std::size_t>(rows) * ec) : std::vector<float>{};
         out.logits.resize(static_cast<std::size_t>(rows) * size);
         for (std::uint32_t r = 0; r < rows; ++r) {
             std::copy_n(core_logits.begin() + static_cast<std::ptrdiff_t>(r) * cc, cc, out.logits.begin() + static_cast<std::ptrdiff_t>(r) * size);

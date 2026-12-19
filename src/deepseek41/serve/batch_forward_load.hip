@@ -1362,13 +1362,17 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         if (c.hidden_size != 5120 || c.moe_intermediate_size != 2304 ||
             c.n_routed_experts != 384 || c.num_experts_per_tok != 6)
             throw std::invalid_argument("native b17 requires DS41 Flash geometry");
-        // A priced plain forward owes prefill scratch and headroom, but
-        // no drafter. Keep the full floor for unpriced and drafting ranks.
+        // Replace the conservative floor whenever every live deferred owner
+        // (prefill scratch, and drafter when drafting) has been priced.
         const auto& pending = options.resident_pending;
-        const bool prefill_only = pending.entries.size() == 1 &&
-                                  pending.entries.front().owner == "device-prefill-scratch";
-        const auto reserve_bytes = ::strix::tier::deferred_reserve(options.capture_main_hidden, prefill_only,
-            prefill_only ? pending.total() : 0U, std::uint64_t{3} << 30, uma_floor);
+        bool prefill_priced = false, drafter_priced = false;
+        for (const auto& e : pending.entries) {
+            if (e.owner == "device-prefill-scratch") prefill_priced = true;
+            else if (e.owner == "drafter") drafter_priced = true;
+        }
+        const auto reserve_bytes = ::strix::tier::deferred_reserve(
+            options.capture_main_hidden, prefill_priced, drafter_priced,
+            pending.total(), std::uint64_t{3} << 30, uma_floor);
         m.native = std::make_unique<HipTierSite>(options.native_experts,
             NativeExpertSlice{options.world, options.rank, m.expert_first, m.expert_end - m.expert_first},
             m.row_capacity, options.tier_options, options.tier_sha256, options.ooo_subset, options.hip_hit_graphs, reserve_bytes);

@@ -74,7 +74,11 @@ struct DeviceDrafterOptions {
     // once through `exchange` and throws on both ranks when they differ. Default false.
     bool replicated_history = false;
     // Immutable device Q8_0 rows from the same base checkpoint, owned by the target.
+    // When shared_output_count != 0 && shared_output_count < vocab (TP2 split head),
+    // shared_output covers rows [shared_output_first, shared_output_first + shared_output_count).
     std::span<const std::uint8_t> shared_output{};
+    std::uint32_t shared_output_first = 0U;
+    std::uint32_t shared_output_count = 0U;
 };
 
 class DeviceDrafter {

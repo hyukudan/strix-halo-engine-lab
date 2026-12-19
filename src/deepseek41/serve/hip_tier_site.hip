@@ -688,6 +688,14 @@ void HipTierSite::hold(unsigned layer, unsigned end, bool lookahead) {
         s.staged = next;
     });
 }
+bool HipTierSite::can_borrow_prompt_bytes() const noexcept {
+#ifdef STRIX_TS_PROMPT_TAIL
+    return std::none_of(state_->protection.rows.begin(), state_->protection.rows.end(),
+                        [](const auto& row) { return !row.empty(); });
+#else
+    return false;
+#endif
+}
 void* HipTierSite::borrow_prompt_bytes(std::uint64_t bytes) {
 #ifdef STRIX_TS_PROMPT_TAIL
     std::lock_guard lock(state_->boundary);
