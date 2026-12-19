@@ -7,6 +7,7 @@
 #include "cuda/core/arch/sm120/four_prefill.cuh"
 #include "cuda/core/arch/sm120/four_lt.cuh"
 #include "cuda/core/arch/sm120/four_lt_fp8.cuh"
+#include "cuda/core/arch/sm120/fractional_a8.cuh"
 #include "cuda/core/arch/sm120/gqa_rows.cuh"
 #include "cuda/core/arch/sm120/gqa_fa_wide.cuh"
 #include "strix/exec/cuda_prompt_graph.hpp"
@@ -325,6 +326,9 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
 #ifdef STRIX_PACKED_ROWS_SM120
         exec::CudaPromptGraph library_prompt;
         gpu::Buffer<strix::cuda::core::sm120::PartialAttention> partial;
+        gpu::Buffer<std::int8_t> a8_q8;
+        gpu::Buffer<float> a8_scales;
+        gpu::Buffer<int> a8_grp_sums;
         // The combined graph writes draft IDs into the command buffer. Keep
         // it distinct from a target-only replay at the same width.
         std::array<gpu::BasicStepGraph<>,block> partial_verify, partial_speculative;
@@ -364,6 +368,9 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
               kv(std::size_t{slots}*slot_kv_stride)
 #ifdef STRIX_PACKED_ROWS_SM120
             , partial(tensor ? 32ULL*slots*block*strix::cuda::core::sm120::kv_splits : 0ULL)
+            , a8_q8(tensor ? std::size_t{block}*19968ULL : 0ULL)
+            , a8_scales(tensor ? std::size_t{block} : 0ULL)
+            , a8_grp_sums(tensor ? std::size_t{block}*(19968ULL/256ULL) : 0ULL)
 #endif
             { (void)tensor; }
     };
@@ -397,6 +404,21 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             int4_fp8_prefill_ = envcfg::flag("STRIX_INT4_FP8_PREFILL", false, EnvFlagMatch::exact);
             if (int4_fp8_prefill_) {
                 fp8_int4_.reset(new Fp8Int4Plan(prompt_tile,shapes));
+                for (const auto& [name,file]:plan_.tensors) {
+                    if (!name.ends_with("_proj.weight_scale") || !name.starts_with(root)) continue;
+                    const auto base = name.substr(0, name.size() - std::string_view(".weight_scale").size());
+                    const bool is_o = base.ends_with(".o_proj");
+                    const bool is_down = base.ends_with(".down_proj");
+                    const unsigned k = is_o ? 4096U : is_down ? 19968U : hidden;
+                    const unsigned parts = (is_o || is_down) ? 2U : 1U;
+                    const auto sc_view = model_.tensor(name);
+                    const unsigned n = static_cast<unsigned>(sc_view.size() / sizeof(__half)) * 256U / k;
+                    fp8_int4_->prepare_weight_scales(
+                        model_.tensor(base + ".weight_packed").data(),
+                        reinterpret_cast<const __half*>(sc_view.data()),
+                        reinterpret_cast<const __half*>(model_.tensor(base + ".weight_offset").data()),
+                        n, k, parts, stream_.get());
+                }
             } else {
                 fractional_.reset(new FractionalPlan(prompt_tile,shapes));
             }
@@ -495,6 +517,38 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
 #else
             constexpr bool fused_frag=false;
 #endif
+#ifdef STRIX_PACKED_ROWS_SM120
+            if (tensor_ && !nv && !peer_ && count <= block &&
+                n % 64U == 0U && width % (split ? 512U : 256U) == 0U && width <= 19968U) {
+                const auto* codes_u32 = reinterpret_cast<const unsigned*>(
+                    matrix.tensor(name + ".weight_packed").data() + std::size_t{row_offset} * (width / 2));
+                const auto* scale_h = reinterpret_cast<const __half*>(
+                    matrix.tensor(name + ".weight_scale").data() + std::size_t{row_offset} * (width / 256) * sizeof(__half));
+                const auto* offset_h = reinterpret_cast<const __half*>(
+                    matrix.tensor(name + ".weight_offset").data() + std::size_t{row_offset} * (width / 256) * sizeof(__half));
+                if (!reuse)
+                    strix::cuda::core::nvfp4::sm120::quantize_a8_rows(
+                        src, w.a8_q8.data(), w.a8_scales.data(), w.a8_grp_sums.data(), width, count, stream);
+                strix::cuda::core::nvfp4::sm120::project_fractional_a8(
+                    codes_u32, scale_h, offset_h,
+                    w.a8_q8.data(), w.a8_scales.data(), w.a8_grp_sums.data(),
+                    dst, n, width, count, split ? 2U : 1U, stream);
+                return;
+            }
+            // Skip redundant FP32->INT8 op::quantize when FourLtFp8Rows quantizes directly to FP8 E4M3.
+            if (tensor_ && !nv && !assistant_matrix && fp8_int4_ && count == prompt_tile &&
+                n % 64U == 0U && width % (split ? 512U : 256U) == 0U) {
+                const auto* codes_u32 = reinterpret_cast<const unsigned*>(
+                    matrix.tensor(name + ".weight_packed").data() + std::size_t{row_offset} * (width / 2));
+                const auto* scale_h = reinterpret_cast<const __half*>(
+                    matrix.tensor(name + ".weight_scale").data() + std::size_t{row_offset} * (width / 256) * sizeof(__half));
+                const auto* offset_h = reinterpret_cast<const __half*>(
+                    matrix.tensor(name + ".weight_offset").data() + std::size_t{row_offset} * (width / 256) * sizeof(__half));
+                if (fp8_int4_->project(codes_u32, scale_h, offset_h, src, dst,
+                                      n, width, count, split ? 2U : 1U, stream, 1.0f, reuse))
+                    return;
+            }
+#endif
             if (!assistant_matrix && (!nv || global>0) && !fused_frag) {
                 unsigned group = nv ? 16 : width;
                 if (!reuse) op::quantize<<<count*width/group,nv?16:256,0,stream>>>(src,input_.data(),group,global,nullptr,nullptr,remote);
@@ -515,7 +569,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                 if (fp8_int4_ && fp8_int4_->project(reinterpret_cast<const unsigned*>(codes),
                     reinterpret_cast<const __half*>(scale),
                     reinterpret_cast<const __half*>(offset_ptr),
-                    src,dst,n,width,count,split?2U:1U,stream)) return;
+                    src,dst,n,width,count,split?2U:1U,stream,1.0f,reuse)) return;
                 if (fractional_ && fractional_->project(reinterpret_cast<const unsigned*>(codes),scale,
                     reinterpret_cast<const __half*>(offset_ptr),
                     src,dst,n,width,count,split?2:1,stream)) return;
@@ -659,8 +713,8 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                     project_draft(att+"q_proj",src,w.q.data(),hidden,d_heads*128);
                     normalize_draft(att+"q_norm",w.q.data(),w.q.data(),d_heads);
                 }
-                project_draft(att+"k_proj",src,w.k.data(),hidden,d_kv*128,false,!context && wmma_ && !nv);
-                project_draft(att+"v_proj",src,w.v.data(),hidden,d_kv*128,false,wmma_ && !nv);
+                project_draft(att+"k_proj",src,w.k.data(),hidden,d_kv*128,false,!context && (wmma_ || tensor_) && !nv);
+                project_draft(att+"v_proj",src,w.v.data(),hidden,d_kv*128,false,(wmma_ || tensor_) && !nv);
                 normalize_draft(att+"k_norm",w.k.data(),w.k.data(),d_kv);
                 auto cache=w.draft_cache.data()+l*slots*(d_kv*256);
                 unsigned heads=context?0:d_heads;
@@ -686,7 +740,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                 normalize_draft(prefix+"post_attention_layernorm",x,y);
                 conv(prefix+"mlp_conv.",false);
                 project_draft(prefix+"mlp.gate_proj",src,w.gate.data(),hidden,d_ff);
-                project_draft(prefix+"mlp.up_proj",src,w.up.data(),hidden,d_ff,false,wmma_ && !nv);
+                project_draft(prefix+"mlp.up_proj",src,w.up.data(),hidden,d_ff,false,(wmma_ || tensor_) && !nv);
                 op::swiglu<<<block*d_ff/256,256,0,stream>>>(w.gate.data(),w.up.data());
                 project_draft(prefix+"mlp.down_proj",w.gate.data(),y,d_ff,hidden,shard);
                 conv(prefix+"mlp_conv.",true);
