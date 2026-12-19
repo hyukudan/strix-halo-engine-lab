@@ -29,6 +29,8 @@ struct MuseCohortConfig {
     std::uint32_t context = 16384;
     std::uint32_t block_rows = 16;
     bool use_drafter = false;
+    std::uint32_t prompt_tile = 0;
+    std::vector<std::uint32_t> max_draft_by_live{};
 };
 
 template <class Ops = BatchOps>
@@ -188,14 +190,21 @@ public:
         if (!device_drafts() || lanes.empty()) return;
         std::vector<SlotProposalInput> batch;
         batch.reserve(lanes.size());
+        std::uint32_t max_room = 0U;
         for (const auto& lane : lanes) {
             check_slot(lane.lane);
             require_usable(lane.lane);
             if (lane.room == 0U) continue;
+            max_room = std::max(max_room, std::min(lane.room, max_draft_));
             batch.push_back(SlotProposalInput{lane.lane, pos_[lane.lane], pending_[lane.lane]});
         }
-        if (batch.empty()) return;
-        const auto drafts = ops_.propose_batch(batch);
+        if (batch.empty() || max_room == 0U) return;
+        const auto drafts = [&] {
+            if constexpr (requires { ops_.propose_batch(batch, max_room); })
+                return ops_.propose_batch(batch, max_room);
+            else
+                return ops_.propose_batch(batch);
+        }();
         const std::uint32_t stride = cfg_.block_rows - 1U;
         if (drafts.size() != batch.size() * stride)
             throw std::runtime_error("Muse cohort decoder: propose_batch returned wrong token count");
@@ -264,10 +273,31 @@ make_muse_cohort(Ops& ops, MuseCohortConfig cfg) {
         std::max(row_limit, cfg.slots));
 }
 
-[[nodiscard]] inline strix::serve::CohortConfig muse_cohort_config(const MuseCohortConfig& cfg, bool has_drafter) {
+// Keep total verified rows per round C * (1 + D) <= target_tile_rows (32 for sm_120a
+// packed_rows<4, true>) so speculative rounds stay within a single weight-pass tile
+// instead of spilling to a second tile at high concurrency.
+[[nodiscard]] inline std::vector<std::uint32_t>
+muse_draft_caps_for_tile(std::uint32_t slots, std::uint32_t max_draft, std::uint32_t target_tile_rows = 32U) {
+    std::vector<std::uint32_t> caps;
+    if (slots == 0U || max_draft == 0U || target_tile_rows == 0U) return caps;
+    caps.reserve(slots);
+    for (std::uint32_t live = 1U; live <= slots; ++live) {
+        const std::uint32_t budget = target_tile_rows / live;
+        caps.push_back(budget > 1U ? std::min(max_draft, budget - 1U) : 0U);
+    }
+    return caps;
+}
+
+[[nodiscard]] inline strix::serve::CohortConfig muse_cohort_config(const MuseCohortConfig& cfg, bool has_drafter,
+                                                                   std::uint32_t prompt_tile = 0U) {
     strix::serve::CohortConfig out;
     out.max_draft = (cfg.use_drafter && has_drafter && cfg.block_rows > 1U) ? (cfg.block_rows - 1U) : 0U;
+    out.max_draft_by_live = !cfg.max_draft_by_live.empty()
+        ? cfg.max_draft_by_live
+        : muse_draft_caps_for_tile(cfg.slots, out.max_draft);
     out.context_draft = false;
+    if (prompt_tile != 0U) out.prompt_slice = prompt_tile;
+    else if (cfg.prompt_tile != 0U) out.prompt_slice = cfg.prompt_tile;
     return out;
 }
 

@@ -181,10 +181,15 @@ public:
     virtual bool has_drafter() const = 0;
     virtual unsigned vocab_size() const = 0;
     virtual unsigned context_limit() const = 0;
+    virtual unsigned prompt_tile_rows() const { return 256U; }
     virtual std::uint32_t prefill_slot(unsigned slot, unsigned pos,
                                        std::span<const std::uint32_t> tokens) = 0;
     virtual std::vector<std::uint32_t> batch_step(std::span<const SlotSegment> segments) = 0;
     virtual std::vector<std::uint32_t> propose_batch(std::span<const SlotProposalInput> slots) = 0;
+    virtual std::vector<std::uint32_t> propose_batch(std::span<const SlotProposalInput> slots,
+                                                     unsigned /*max_draft_rows*/) {
+        return propose_batch(slots);
+    }
     virtual void read_logits(unsigned row, std::span<float> out) = 0;
 };
 

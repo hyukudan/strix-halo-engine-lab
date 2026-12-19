@@ -13,6 +13,7 @@ namespace strix::exec {
 class CudaPromptGraph {
     cudaGraphExec_t executable{};
     bool attempted=false;
+    GraphRouteCounter route_counter_{};
 
     static bool inspect(cudaGraph_t graph) noexcept {
         void* entry=nullptr;
@@ -55,14 +56,17 @@ public:
             auto graph=device::native::record_step_graph(stream,capturing,work);
             if (graph) {
                 cudaGraphExec_t candidate{};
-                if (inspect(graph) && cudaGraphInstantiate(&candidate,graph,0)==cudaSuccess)
+                if (inspect(graph) && cudaGraphInstantiate(&candidate,graph,0)==cudaSuccess) {
                     executable=candidate;
+                    route_counter_.installed(recording);
+                }
                 cudaGraphDestroy(graph);
             }
             if (!executable) cudaGetLastError();
         }
         if (!executable) return false;
         device::native::check(cudaGraphLaunch(executable,stream),"launch prompt graph");
+        route_counter_.launched();
         return true;
     }
 };

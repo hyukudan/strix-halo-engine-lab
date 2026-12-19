@@ -119,17 +119,22 @@ __global__ void shortlist(float* logits, unsigned n, float multiplier, float cap
     }
 }
 
-// Batched first-stage shortlist over C blocks of block_rows (16) rows each,
-// skipping row 0 (the anchor) of every block. blockIdx.x runs over [0, C*15).
+// Batched first-stage shortlist over C blocks of block_rows rows each.
+// When Compact=false (default), skips row 0 (anchor) of every block.
+// When Compact=true, logits holds only the C * block_rows draft rows contiguously.
 // Merge stage reuses shortlist<true> directly.
+template<bool Compact=false>
 __global__ void shortlist_batched(float* logits, unsigned n, float multiplier, float cap,
                                   unsigned* ids, float* unary, unsigned block_rows,
                                   unsigned* failure=nullptr, unsigned id_offset=0) {
     if (failure && !blockIdx.x && !blockIdx.y && !threadIdx.x) *failure=0;
-    const unsigned draft_rows=block_rows-1;
-    const unsigned b=blockIdx.x/draft_rows;
-    const unsigned r=blockIdx.x%draft_rows;
-    const std::size_t logit_row=std::size_t{b}*block_rows+r+1;
+    std::size_t logit_row=blockIdx.x;
+    if constexpr (!Compact) {
+        const unsigned draft_rows=block_rows-1;
+        const unsigned b=blockIdx.x/draft_rows;
+        const unsigned r=blockIdx.x%draft_rows;
+        logit_row=std::size_t{b}*block_rows+r+1;
+    }
     unsigned t=threadIdx.x;
     __shared__ float scores[256];
     __shared__ unsigned index[256];
@@ -205,15 +210,15 @@ __global__ void select_path(const unsigned* ids, const float* unary, const float
 
 __global__ void select_path_batched(const unsigned* ids, const float* unary, const float* hidden,
                                     const std::uint16_t* pred, const std::uint16_t* succ,
-                                    unsigned* tokens) {
+                                    unsigned* tokens, unsigned steps=15) {
     const unsigned b=blockIdx.x;
-    ids+=std::size_t{b}*15*16;
-    unary+=std::size_t{b}*15*16;
+    ids+=std::size_t{b}*steps*16;
+    unary+=std::size_t{b}*steps*16;
     hidden+=std::size_t{b}*16*256;
     tokens+=std::size_t{b}*16;
     unsigned c=threadIdx.x/32, lane=threadIdx.x%32;
     __shared__ float scores[16];
-    for (unsigned r=0; r<15; ++r) {
+    for (unsigned r=0; r<steps; ++r) {
         unsigned i=r*16+c;
         float sum=0;
         for (unsigned j=lane; j<256; j+=32)
