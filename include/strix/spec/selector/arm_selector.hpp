@@ -40,6 +40,7 @@
 //   again (e.g. past a drafter's ring positions), or by retire(). A retired arm is never run or probed again; its
 //   `retired` callback fires once (the engine stops feeding that drafter: taps, observers, rings).
 
+#include "strix/spec/cost/miss_budget_controller.hpp"
 #include "strix/spec/block/block_drafter.hpp"
 #include "strix/spec/selector/chain_arm.hpp"
 
@@ -225,6 +226,11 @@ public:
     void end_pass(std::size_t arm, std::span<const std::uint32_t> emitted, double pass_ms,
                   std::span<const std::uint32_t> path = {}, bool proposed = true, double modeled_ms = 0.0);
     // Externally scheduled arms have no drafter to follow the stream.
+    // For a compute-only estimate add the exposed file service once.
+    // Measured end_pass_count walls already include synchronous waits.
+    void end_compute_pass(std::size_t arm, std::size_t emitted, double compute_ms, MissSample io) {
+        end_pass_count(arm, emitted, std::max(0.0, compute_ms) + io.cost_ms());
+    }
     void end_pass_count(std::size_t arm, std::size_t emitted, double pass_ms);
     void end_timed_pass(std::size_t arm, std::span<const std::uint32_t> emitted, double started_ms,
                         std::span<const std::uint32_t> path, bool proposed, double modeled_ms = 0.0);

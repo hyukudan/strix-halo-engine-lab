@@ -309,6 +309,8 @@ public:
     // Tensors held in another form (the F8 Engram KV, the BF16 routers, packed overlay sites) are left out.
     [[nodiscard]] weight::BorrowedShards file_form_weights() const;
     // Borrow the unmodified target F16 table. Null on later stages and embedding overlays.
+    // Full unmodified base head only. The forward owns it through drafter teardown.
+    [[nodiscard]] std::span<const std::uint8_t> base_output_device(std::size_t required) const;
     [[nodiscard]] const std::uint16_t* token_embd_device() const noexcept;
     void share_prefill_weights(PrefillOptions&) const;
     // Host-only, before load: names and bytes file_form_weights() can return for these options (tensors a load

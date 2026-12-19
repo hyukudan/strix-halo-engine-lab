@@ -1,4 +1,6 @@
 #pragma once
+#include "strix/spec/cost/miss_budget_controller.hpp"
+
 
 #include <algorithm>
 #include <cmath>
@@ -52,6 +54,9 @@ struct ExpertWindow {
     // already priced by seconds(). Zero disables predictive suffix cuts.
     double cold_wait_per_row = 0.0;
     std::uint32_t min_verify_rows = 3;
+
+    MissSample retired{};
+    bool budget_drafts = false;
 
     // Aggregate the expected cold bytes of one additional expert per
     // layer. Unmeasured layers contribute no speculative I/O penalty.

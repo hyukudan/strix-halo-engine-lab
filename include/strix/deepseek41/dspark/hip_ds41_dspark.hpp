@@ -73,6 +73,8 @@ struct DeviceDrafterOptions {
     // contract: both ranks pass the same value. set_rank(world 2) then exchanges both ranks' shortlist admission words
     // once through `exchange` and throws on both ranks when they differ. Default false.
     bool replicated_history = false;
+    // Immutable device Q8_0 rows from the same base checkpoint, owned by the target.
+    std::span<const std::uint8_t> shared_output{};
 };
 
 class DeviceDrafter {

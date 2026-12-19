@@ -1382,6 +1382,13 @@ static void test_greedy_arm_competition() {
 }
 
 int main() {
+    {
+        sp::ArmSelector selector;
+        selector.add("plain");
+        selector.end_compute_pass(selector.begin_pass(), 1, 5.0, {3, 100, 2.0});
+        selector.end_pass_count(selector.begin_pass(), 1, 11.0);
+        AS_CHECK(selector.stats(0).ms == 22.0, "charge exposed waits exactly once");
+    }
     test_greedy_arm_competition();
     test_adaptive_draft();
     test_calibrated_arm_selection();

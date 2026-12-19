@@ -32,7 +32,11 @@ constexpr NativeSlotBudget native_slot_budget(std::uint64_t planned, std::uint64
 
 // Only resize a full single-rank transient pool. Both banks are charged
 // to the same aperture, keeping fixed keys and reader reserves intact.
-constexpr NativeSlotBudget native_prompt_pool(NativeSlotBudget budget, unsigned world, bool fixed) {
+// Decode LRU relies on keeping the repeated turn resident. Widening
+// the prompt banks would take 176 slots from that working set.
+constexpr NativeSlotBudget native_prompt_pool(NativeSlotBudget budget, unsigned world, bool fixed,
+                                               bool decode_lru = false) {
+    if (decode_lru) return budget;
     constexpr unsigned target = 2U * 128U;
     if (world == 1 && !fixed && budget.prompt_experts == 80U && budget.residents >= 4096U + target - 80U) {
         budget.residents -= target - budget.prompt_experts;

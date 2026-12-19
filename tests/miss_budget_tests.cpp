@@ -1,0 +1,44 @@
+#include "strix/spec/cost/miss_budget_controller.hpp"
+#include "strix/tier/draft_admission.hpp"
+
+using strix::tier::deferred_reserve;
+using strix::tier::guard_drafts;
+using strix::tier::borrow_base_rows;
+static_assert(borrow_base_rows(1, false, 703283200, 703283200));
+static_assert(!borrow_base_rows(2, false, 100, 100));
+static_assert(!borrow_base_rows(1, true, 100, 100));
+static_assert(!borrow_base_rows(1, false, 50, 100));
+static_assert(!borrow_base_rows(1, false, 0, 0));
+static_assert(deferred_reserve(true, true, 4071, 3072, 11776) == 11776);
+static_assert(deferred_reserve(false, true, 4071, 3072, 11776) == 7143);
+static_assert(deferred_reserve(false, false, 0, 3072, 11776) == 11776);
+static_assert(guard_drafts(1, 1, false, false, true));
+static_assert(!guard_drafts(1, 1, false, true, true));
+static_assert(!guard_drafts(2, 1, false, false, true));
+static_assert(!guard_drafts(1, 1, true, false, true));
+static_assert(!guard_drafts(1, 1, false, false, false));
+
+constexpr int transitions() {
+    strix::spec::MissBudgetController b;
+    for (unsigned i = 0; i < 16; ++i) b.observe({20, 240, 3}, 1, 0, 70);
+    if (b.limit(6) != 1) return 1;
+    for (unsigned rows = 1; rows <= 3; ++rows) {
+        for (unsigned i = 0; i < (rows == 1 ? 4U : 8U); ++i)
+            b.observe({0, 240, 0}, rows, rows - 1, 70);
+        if (b.limit(6) != rows + 1 || b.limit(1) != 1) return 2;
+    }
+    b.observe({4, 500, 20}, 4, 2, 70);
+    if (b.limit(6) != 4) return 3;
+    b.observe({4, 500, 20}, 4, 1, 70);
+    if (b.limit(6) != 3) return 4;
+    b.observe({40, 500, 2}, 3, 2, 70);
+    if (b.limit(6) != 2) return 5;
+    b.observe({}, 2, 0, 70);
+    b.observe({0, 400, 0}, 2, 0, 70);
+    if (b.limit(6) != 2) return 6;
+    b.observe({0, 400, 0}, 2, 0, 70);
+    return b.limit(6) == 1 ? 0 : 7;
+}
+
+static_assert(transitions() == 0);
+int main() { return transitions(); }

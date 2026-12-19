@@ -2857,10 +2857,16 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
     double hetero_step_seconds = 0.0;  // split decode: the wall of the last batch step
     if (!a.dspark.empty() || a.copy_windows) {
         std::unique_ptr<strix::ds41::dspark::LoadedWeights> w;
+        strix::ds41::dspark::DeviceDrafter::Options draft_options;
         if (!a.dspark.empty()) {
             w = strix::ds41::dspark::load_weights(a.model, a.dspark, fwd.token_embd_device() != nullptr, !a.native_experts.empty());
             dspark_free_before = fwd.device_memory().first;
-            drafter = std::make_unique<strix::ds41::dspark::DeviceDrafter>(w->weights, a.allow_graphs, fwd.token_embd_device());
+            draft_options.allow_graphs = a.allow_graphs;
+            draft_options.shared_token_embd = fwd.token_embd_device();
+            if (!a.native_experts.empty() && ::strix::env_flag_default_off("STRIX_DS41_DECODE_LRU")) {
+                draft_options.shared_output = fwd.base_output_device(w->weights.output.bytes.size());
+            }
+            drafter = std::make_unique<strix::ds41::dspark::DeviceDrafter>(w->weights, draft_options);
         }
         const auto free_before = dspark_free_before;
         strix::deepseek41::BatchSpecOptions so;
@@ -2885,7 +2891,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         if (stage) so.step_seconds = [&] { return hetero_step_seconds; };  // the split step's wall (FRONT wait, forward, TAIL)
         so.calib = serve_warm_on() && stage == nullptr;  // with the warm-up (split decode skips it)
         spec = std::make_unique<strix::deepseek41::BatchSpeculator>(fwd, drafter.get(), a.slots, so);
-        if (w) log_dspark_memory(0U, w->weights, a, free_before, fwd.device_memory().first);
+        if (w) log_dspark_memory(0U, w->weights, a, free_before, fwd.device_memory().first, draft_options);
         std::cerr << "strix serve: DSpark windows in the batch steps (drafter " << (w ? a.dspark : std::string("copy")) << ", window " << a.dspark_window << ", ranks "
                   << (drafter ? a.dspark_ranks : 1U) << ", drafting while <= " << a.dspark_max_inflight << " participating sequences (0: always))" << std::endl;
     }
