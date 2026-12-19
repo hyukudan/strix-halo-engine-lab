@@ -118,9 +118,9 @@ public:
             wire_error_ = device_alloc<unsigned>(1U);
             join_.bind_bf16(wire_bf16_, slot, wire_error_);
         }
-        int8_wire_ = pair::int8_g256_wire::int8_wire_enabled(false);
+        int8_wire_ = ::strix::pair::int8_g256_wire::int8_wire_enabled(false);
         if (int8_wire_) {
-            const std::size_t i8_slot = pair::int8_g256_wire::wire_words(slot);
+            const std::size_t i8_slot = ::strix::pair::int8_g256_wire::wire_words(slot);
             wire_i8_ = device_alloc<std::uint32_t>(4U * i8_slot);
             join_.bind_int8_g256(wire_i8_, i8_slot);
         }
