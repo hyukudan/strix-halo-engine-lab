@@ -281,10 +281,9 @@ bool hip_supported(const EncoderConfig& c, std::string* why) {
     } catch (const std::invalid_argument& e) {
         return no(e.what());
     }
-    if (!layout::head_pad(c.head_dim())) return no("head dimension must be 64, 72 or 80");
+    if (!layout::head_pad(c.head_dim())) return no("head dimension must be 64, 72, 80 or 96");
     if (c.heads > 64U) return no("more than 64 heads");
-    if (!c.full_attention_layers.empty()) return no("mixed window/full attention layers not supported on HIP runner");
-    return true;  // per-head q/k norm included (encoder.hip qk_norm_kernel)
+    return true;  // per-head q/k norm and mixed window/full attention layers included (encoder.hip)
 }
 
 EncoderPlan plan(const EncoderConfig& c, unsigned rows, unsigned tiles, const EncoderOptions& opt) {

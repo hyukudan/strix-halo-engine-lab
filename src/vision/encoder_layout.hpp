@@ -45,7 +45,7 @@ STRIX_VISION_LAYOUT_HD constexpr std::size_t operand_index(unsigned row, unsigne
 constexpr unsigned round_up(unsigned v, unsigned m) { return (v + m - 1U) / m * m; }
 constexpr std::size_t aligned(std::size_t bytes) { return (bytes + kAlign - 1U) / kAlign * kAlign; }
 // Head dim the dense attention core runs (0 = unsupported): 72 pads to 80 with zero components.
-constexpr unsigned head_pad(unsigned d) { return d == 64U ? 64U : d == 72U || d == 80U ? 80U : 0U; }
+constexpr unsigned head_pad(unsigned d) { return d == 64U ? 64U : d == 72U || d == 80U ? 80U : d == 96U ? 96U : 0U; }
 // Logical key positions backed for one tile of n rows (mask::bidir_capacity).
 constexpr unsigned key_slots(unsigned n) { return (2U * n + 15U) & ~15U; }
 // Key slots of one tile: the rotated window backs 2 n logical positions, keys in storage order (EncoderForms::key_range)

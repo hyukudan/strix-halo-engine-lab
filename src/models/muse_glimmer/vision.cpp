@@ -893,10 +893,25 @@ std::unique_ptr<MuseVisionStack> make_muse_vision_stack(
 
     const vision::EncoderConfig enc_cfg = st->adapter->config();
 #ifdef MUSE_VISION_CUDA
-    if (use_cuda) {
+    const bool cuda_active = use_cuda;
+#else
+    const bool cuda_active = false;
+#endif
+#ifdef MUSE_VISION_HIP
+    const bool hip_active = use_cuda && vision::hip_supported(enc_cfg);
+#else
+    const bool hip_active = false;
+#endif
+#ifdef MUSE_VISION_CUDA
+    if (cuda_active) {
         vision::CudaEncoderOptions opt;
         opt.tensor_cores = true;
         st->encoder = std::make_unique<vision::CudaEncoder>(enc_cfg, opt);
+    } else
+#endif
+#ifdef MUSE_VISION_HIP
+    if (hip_active) {
+        st->encoder = std::make_unique<vision::Encoder>(enc_cfg);
     } else
 #endif
     {
@@ -914,12 +929,7 @@ std::unique_ptr<MuseVisionStack> make_muse_vision_stack(
     mo.limits.max_pixels = limits.max_pixels;
 
     MuseVisionStack* raw = st.get();
-#ifdef MUSE_VISION_CUDA
-    const bool cuda_active = use_cuda;
-#else
-    const bool cuda_active = false;
-#endif
-    mo.on_first_encode = [raw, cuda_active] {
+    mo.on_first_encode = [raw, cuda_active, hip_active] {
         std::cerr << "Muse vision: loading vision tower from " << raw->directory.string() << "...\n";
         raw->source.load_from_checkpoint(raw->directory, raw->cfg);
         raw->adapter->bind(raw->source, raw->weights);
@@ -934,14 +944,30 @@ std::unique_ptr<MuseVisionStack> make_muse_vision_stack(
             raw->source.clear_bulk_keep_pos_embed();
         }
 #endif
+#ifdef MUSE_VISION_HIP
+        if (hip_active) {
+            auto& hip = static_cast<vision::Encoder&>(*raw->encoder);
+            hip.load(raw->weights);
+            for (const auto& [w, b] : raw->adapter->projector_linears()) hip.prepare_linear(w, b);
+            std::cerr << "Muse vision: loaded HIP tower ("
+                      << (hip.device_bytes() / (1024.0 * 1024.0)) << " MiB VRAM)\n";
+            // Release bulk CPU BF16 copies after GPU upload (keep 3 MiB pos_embed for positions()).
+            raw->source.clear_bulk_keep_pos_embed();
+        }
+#endif
         (void)cuda_active;
+        (void)hip_active;
     };
-    mo.on_first_encode_failure = [raw, cuda_active] {
+    mo.on_first_encode_failure = [raw, cuda_active, hip_active] {
         raw->source.clear();
 #ifdef MUSE_VISION_CUDA
         if (cuda_active) static_cast<vision::CudaEncoder&>(*raw->encoder).unload();
 #endif
+#ifdef MUSE_VISION_HIP
+        if (hip_active) static_cast<vision::Encoder&>(*raw->encoder).unload();
+#endif
         (void)cuda_active;
+        (void)hip_active;
     };
 
     st->bridge = std::make_shared<vision::ApiMediaBridge>(

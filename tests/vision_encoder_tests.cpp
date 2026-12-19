@@ -857,7 +857,16 @@ void test_plan() {
     CHECK(throws([&] { (void)plan(c, 16, 1); }));
     using namespace strix::vision::layout;
     CHECK(key_slots(1) == 16 && key_slots(8) == 16 && key_slots(9) == 32 && key_slots(1521) == 3056);
-    CHECK(head_pad(64) == 64 && head_pad(72) == 80 && head_pad(80) == 80 && head_pad(48) == 0);
+    CHECK(head_pad(64) == 64 && head_pad(72) == 80 && head_pad(80) == 80 && head_pad(96) == 96 && head_pad(48) == 0);
+    {
+        EncoderConfig mixed = base_config();
+        mixed.width = 1536;
+        mixed.heads = 16;  // head dim 96
+        mixed.full_attention_layers = {false, true, false};
+        mixed.layers = 3;
+        std::string mwhy;
+        CHECK(hip_supported(mixed, &mwhy));
+    }
     EncoderConfig odd = base_config();
     odd.width = 576;  // 8 x 72: heads * 80 == round_up(576, 128), still compacted
     odd.heads = 8;
