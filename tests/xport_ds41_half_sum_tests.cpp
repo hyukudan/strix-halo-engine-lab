@@ -66,6 +66,10 @@ struct FakeCommunicator {
     }
     void release_staged(unsigned staged_stream) { release_staged_ready(staged_stream); }
 };
+struct HintedFakeCommunicator : FakeCommunicator {
+    std::vector<std::size_t> hints;
+    void set_next_direct_hint(std::size_t next_bytes) noexcept { hints.push_back(next_bytes); }
+};
 
 // Host rank-order oracle; device consumer kernels remain unchanged by the seam.
 Values reduce(const Values& own_values, const Values& remote_values, unsigned rank_value,
@@ -203,5 +207,20 @@ int main() {
         }
         run_case(false, false, false, rank_case); // shexp TP: S_r + P_r already in the payload.
     }
-    std::cout << "DS41 half_sum: 10 decode + 4 prefill staged/rank-order cases passed\n";
+    // Hinted half_sum forwards nonzero and 0 (end-of-chain) direct hints and still works without the hook.
+    {
+        HintedFakeCommunicator hinted;
+        Values own{1.0F, 2.0F, 3.0F, 4.0F}, other{};
+        strix::xport::ds41_exchange_half_sum_hinted(hinted, 7U, own.data(), other.data(),
+            sizeof(Values), Tag{3, 11, 29}, 128U, [] {});
+        strix::xport::ds41_exchange_half_sum_hinted(hinted, 7U, own.data(), other.data(),
+            sizeof(Values), Tag{3, 11, 29}, 0U, [] {});
+        require(hinted.hints == std::vector<std::size_t>({128U, 0U}));
+        require(hinted.messages == 2);
+        FakeCommunicator unhinted;
+        strix::xport::ds41_exchange_half_sum_hinted(unhinted, 7U, own.data(), other.data(),
+            sizeof(Values), Tag{3, 11, 29}, 128U, [] {});
+        require(unhinted.messages == 1);
+    }
+    std::cout << "DS41 half_sum: 10 decode + 4 prefill staged/rank-order + 2 hinted cases passed\n";
 }

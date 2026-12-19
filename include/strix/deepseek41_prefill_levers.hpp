@@ -286,6 +286,7 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_W4A4_MIN_ROWS", PrefillLeverClass::runtime},  // read per run (two ranks: voted per D1 request)
     {"STRIX_DS41_W4A4_STEPS_AT_LOAD", PrefillLeverClass::reload},  // read once, at load (Impl::prebuild_w4a4_steps)
     {"STRIX_DS41_W4A4_WEIGHT", PrefillLeverClass::reload},  // read once per process (the step tables are searched once)
+    {"STRIX_DS41_WIRE_INT8", PrefillLeverClass::construct},
     {"STRIX_LOAD_HASH_OUT", PrefillLeverClass::reload},
     {"STRIX_ROT_LUT_PREFILL_ROWS", PrefillLeverClass::reload},
     {"STRIX_ROT_LUT_WMMA_M16", PrefillLeverClass::cached},

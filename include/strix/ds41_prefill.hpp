@@ -215,13 +215,24 @@ inline constexpr std::uint32_t kAutoJointRows = 1024U;
 inline constexpr std::uint32_t joint_bank_limit(std::uint32_t capacity) {
     return capacity >= 4096U ? 4096U : kAutoJointRows;
 }
-// Bit 0 admits the original split, bit 1 BF16, bit 2 flexible FAST splits, bit 3 full BF16 lead.
+// Bit 0 admits the original split, bit 1 BF16, bit 2 flexible FAST splits, bit 3 full compressed lead,
+// bit 4 i8b64 block-scaled INT8 half-sum wire.
 // Intersect the offers before choosing message lengths, including with older peers.
+inline constexpr unsigned kJointWireSplit = 1U;
+inline constexpr unsigned kJointWireBf16 = 2U;
+inline constexpr unsigned kJointWireFlex = 4U;
+inline constexpr unsigned kJointWireFullLead = 8U;
+inline constexpr unsigned kJointWireInt8 = 16U;
 inline constexpr unsigned joint_wire_offer(bool eligible, bool fast_moe, bool requested, bool usb4,
-                                           bool full_peer_lead = false) {
-    if (!eligible || !fast_moe) return eligible ? 1U : 0U;
-    if (!requested || !usb4) return 5U;
-    return full_peer_lead ? 15U : 7U;
+                                           bool full_peer_lead = false, bool int8_requested = false) {
+    if (!eligible || !fast_moe) return eligible ? kJointWireSplit : 0U;
+    unsigned bits = kJointWireSplit | kJointWireFlex;
+    if (usb4) {
+        if (requested) bits |= kJointWireBf16;
+        if (int8_requested) bits |= kJointWireInt8;
+        if ((requested || int8_requested) && full_peer_lead) bits |= kJointWireFullLead;
+    }
+    return bits;
 }
 // Both ranks use the smaller live count. Each 5120-element row already
 // satisfies BF16 wire alignment, even for an odd number of rows.

@@ -31,6 +31,7 @@
 #include "xport/ahead_plan.hpp"
 #include "xport/bf16_exchange_hip.hpp"
 #include "xport/ds41_adapter.hpp"
+#include "xport/exchange_join_hip.hpp"
 #include "hip_deepseek41_prefill_xport.hpp"
 #include "strix/deepseek41_prefill_lease.hpp"
 #include "strix/profile/decline.hpp"
@@ -683,6 +684,7 @@ struct DevicePrefill::Impl : LayerTemps {
     // unit boundaries), and a sequence left invalid by a cancelled task (extend refused until the next run)
     PrefillTask::State* task = nullptr;
     bool broken = false, cancel_broken = false;
+    Dev<unsigned> half_wire_invalid;
     // STRIX_DS41_PREFILL_LEASE: who progresses the pair transport during a run, and the Channel kept between runs
     // (STRIX_DS41_PREFILL_LEASE_PERSIST; strix/deepseek41_prefill_lease.hpp)
     prefill_lease::Ledger<prefill_xport::Exchange> lease;
@@ -3128,7 +3130,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     const bool bounded_oracle = bounded != 0U && prefill_decoder_replay_oracle();
     result.decoder_replay_rows = bounded;
     result.decoder_replay_oracle = bounded_oracle;
-    bool defer = false, paired_lead = false, half_bf16 = false, flexible_lead = false, full_peer_lead = false;
+    bool defer = false, paired_lead = false, half_bf16 = false, half_i8 = false, flexible_lead = false, full_peer_lead = false;
     {
         static strix::lever_cache<bool> defer_on_cache{strix::ds41::defer_decoder_default};
         const bool defer_on = defer_on_cache.get();
@@ -3148,20 +3150,26 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                                (m.options.fast_moe ? T >= 1024U : T == 4096U) &&
                                T >= m.split_min_rows && (m.k2.active() || m.routed_rot_lut.capacity() >= T) &&
                                m.options.communicator->max_bytes() >= wire_rows * H * sizeof(float);
+            const bool is_usb4 = m.options.communicator->transport_name().starts_with("usb4");
+            const bool int8_ok = m.arms.want_wire_int8 && (H % dist::block_partials::kValues == 0U);
             const auto wire = ds41::joint_wire_offer(offer, m.options.fast_moe, m.arms.want_half_bf16,
-                offer && m.arms.want_half_bf16 && m.options.communicator->transport_name().starts_with("usb4"),
-                m.arms.want_full_peer_lead);
+                offer && is_usb4, m.arms.want_full_peer_lead, int8_ok);
             const std::array<std::uint32_t, 4> mine{defer ? 1U : 0U, defer ? deferral_rows : 0U,
                                                     bounded | (bounded_oracle ? 0x80000000U : 0U), wire};
             std::array<std::uint32_t, 4> other{};
             m.options.communicator->exchange_host(std::as_bytes(std::span(mine)), std::as_writable_bytes(std::span(other)),
                                                   dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x64656631U, P0});
-            flexible_lead = (wire & other[3] & 4U) != 0U;
-            paired_lead = (wire & other[3] & 1U) != 0U && (flexible_lead || T == 4096U);
-            half_bf16 = (wire & other[3] & 2U) != 0U;
-            full_peer_lead = flexible_lead && half_bf16 && (wire & other[3] & 8U) != 0U;
+            flexible_lead = (wire & other[3] & ds41::kJointWireFlex) != 0U;
+            paired_lead = (wire & other[3] & ds41::kJointWireSplit) != 0U && (flexible_lead || T == 4096U);
+            half_i8 = (wire & other[3] & ds41::kJointWireInt8) != 0U;
+            half_bf16 = !half_i8 && (wire & other[3] & ds41::kJointWireBf16) != 0U;
+            full_peer_lead = flexible_lead && (half_bf16 || half_i8) && (wire & other[3] & ds41::kJointWireFullLead) != 0U;
             if (!std::equal(mine.begin(), mine.begin() + 3, other.begin()))
                 throw std::runtime_error("deepseek41 prefill: the ranks disagree on the decoder deferral or the bounded decoder replay of the run at " + std::to_string(P0));
+        }
+        if (half_i8) {
+            if (!m.half_wire_invalid.p) m.half_wire_invalid = Dev<unsigned>(1U);
+            check(hipMemsetAsync(m.half_wire_invalid.p, 0, sizeof(unsigned), st), "zero half wire invalid");
         }
     }
     // bounded decoder replay (FAST policy ds41-decoder-replay-bounded-v1): v1 is a fresh prompt's whole cone only
@@ -5838,10 +5846,12 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     check(hipStreamWaitEvent(cs, m.half_ready[ch % 2U], 0), "half ready");
                     for (std::uint32_t p0 = 0; p0 < n; p0 += C) {
                         const std::uint32_t pn = std::min(C, n - p0);
+                        const std::uint32_t next_pn = p0 + pn < n ? std::min(C, n - (p0 + pn)) : 0U;
                         const std::size_t at = std::size_t{r0 + p0} * H;
-                        xport::ds41_exchange_half_sum(prefill_wire, cs, own + at, other + at,
+                        xport::ds41_exchange_half_sum_hinted(prefill_wire, cs, own + at, other + at,
                             std::size_t{pn} * H * 4U,
-                            dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, (r0 + p0) / std::min(C, MC)}, [] {});
+                            dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, (r0 + p0) / std::min(C, MC)},
+                            std::size_t{next_pn} * H * 4U, [] {});
                     }
                     check(hipEventRecord(m.half_received, cs), "half received");
                     check(hipStreamWaitEvent(st, m.half_received, 0), "half join");
@@ -5858,8 +5868,29 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     const bool joint = !k2_split && want_joint && (!w.external_slots ||
                         (m.external_moe_only && np + no <= TMC && np + no <= m.routed_rot_lut.capacity()));
                     // K2 streams both views in bounded passes even when the full layer exceeds MC.
+                    const bool half_compressed = half_bf16 || half_i8;
+                    const auto half_wire_bytes = [&](std::size_t elems) -> std::size_t {
+                        if (half_i8) return xport::exchange_payload_bytes(xport::ExchangeFormat::i8b64, 1U, elems);
+                        if (half_bf16) return elems * sizeof(std::uint16_t);
+                        return elems * sizeof(float);
+                    };
+                    const auto pack_half_wire = [&](void* dst, const float* src, std::size_t elems, hipStream_t s_pack) {
+                        if (half_i8) {
+                            check(xport::hip::enqueue_pack(xport::ExchangeFormat::i8b64, s_pack,
+                                xport::hip::PackArgs{dst, src, elems, m.half_wire_invalid.p, {}}), "pack half sum i8b64");
+                        } else {
+                            check(xport::hip::convert_bf16_wire<true>(dst, src, elems, s_pack), "pack half sum");
+                        }
+                    };
+                    const auto widen_half_wire = [&](float* dst, const void* src, std::size_t elems, hipStream_t s_widen) {
+                        if (half_i8) {
+                            check(xport::hip::enqueue_widen<xport::ExchangeFormat::i8b64>(s_widen, src, dst, elems), "widen half sum i8b64");
+                        } else if (half_bf16) {
+                            check(xport::hip::convert_bf16_wire<false>(dst, src, elems, s_widen), "widen half sum");
+                        }
+                    };
                     const auto lead = ds41::joint_lead_rows(paired_lead && (joint || k2_split) && w.external_slots, np, no,
-                                                            half_bf16, flexible_lead, full_peer_lead);
+                                                            half_compressed, flexible_lead, full_peer_lead);
                     if (w.external_slots && !k2_split) {
                         in.codes = routed_codes;
                         in.deltas = routed_steps;
@@ -5924,29 +5955,32 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         // Each post precedes independent work on st. Finish before reusing the wire.
                         // Pack into the idle receive slice. Its FP32 source is then dead and
                         // becomes the receive buffer. Finish releases the send before widening.
-                        const auto exchange_slice = [&](std::size_t offset, std::size_t count, dist::Tag tag, auto overlap) {
+                        const auto exchange_slice = [&](std::size_t offset, std::size_t count, dist::Tag tag,
+                                                        std::size_t next_bytes, auto overlap) {
                             auto* src = m.half_other.p + offset;
                             auto* dst = m.half_recv.p + offset;
-                            if (!half_bf16) {
-                                xport::ds41_exchange_half_sum(prefill_wire, st, src, dst, count * sizeof(float), tag, overlap);
+                            if (!half_compressed) {
+                                xport::ds41_exchange_half_sum_hinted(prefill_wire, st, src, dst,
+                                    count * sizeof(float), tag, next_bytes, overlap);
                                 return;
                             }
-                            check(xport::hip::convert_bf16_wire<true>(dst, src, count, st), "pack half sum");
-                            xport::ds41_exchange_half_sum(prefill_wire, st, dst, src, count * sizeof(std::uint16_t), tag, overlap);
+                            pack_half_wire(dst, src, count, st);
+                            xport::ds41_exchange_half_sum_hinted(prefill_wire, st, dst, src,
+                                half_wire_bytes(count), tag, next_bytes, overlap);
                         };
                         const auto widen_slice = [&](std::size_t offset, std::size_t count) {
-                            if (half_bf16)
-                                check(xport::hip::convert_bf16_wire<false>(m.half_recv.p + offset, m.half_other.p + offset,
-                                                                           count, st), "widen half sum");
+                            widen_half_wire(m.half_recv.p + offset, m.half_other.p + offset, count, st);
                         };
                         const std::size_t at = std::size_t{lead} * H;
+                        const auto tail = std::size_t{nmax} * H - at;
+                        const std::size_t tail_hint = tail ? half_wire_bytes(tail) : 0U;
                         const auto half_range = [&](const ds41::PrefillMoeInputs& input, std::uint32_t first,
                                                     std::uint32_t end, float* out) {
                             for (auto r = first; r < end; r += TMC)
                                 half_piece(view(input, r, end - r), 0U, out + std::size_t{r} * H);
                         };
                         half_range(pin, 0U, lead, m.half_other.p);
-                        exchange_slice(0U, at, half_tag, [&] {
+                        exchange_slice(0U, at, half_tag, tail_hint, [&] {
                             if (k2_split) {
                                 half_range(pin, lead, np, m.half_other.p);
                                 half_range(in, 0U, no, m.half_own.p);
@@ -5964,10 +5998,9 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         if (np < nmax)
                             check(hipMemsetAsync(m.half_other.p + std::size_t{np} * H, 0,
                                                  std::size_t{nmax - np} * H * sizeof(float), st), "pad half sum");
-                        const auto tail = std::size_t{nmax} * H - at;
                         if (!tail) widen_slice(0U, at);
                         else exchange_slice(at, tail,
-                            dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, 1U}, [&] {
+                            dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, 1U}, 0U, [&] {
                                 // The lead has finished. Widen it while the tail is in flight.
                                 widen_slice(0U, at);
                                 if (deferred_shared) {
@@ -5997,10 +6030,28 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     const auto transfer = [&](auto work) {
                         const auto row = progress.next_row;
                         const auto count = std::min(C, nmax - row);
+                        const auto next_count = row + count < nmax ? std::min(C, nmax - (row + count)) : 0U;
+                        const std::size_t next_bytes = next_count
+                            ? (half_i8 ? half_wire_bytes(std::size_t{next_count} * H) : std::size_t{next_count} * H * sizeof(float))
+                            : 0U;
                         const auto offset = std::size_t{row} * H;
-                        xport::ds41_exchange_half_sum(prefill_wire, m.comm_stream,
-                            m.half_other.p + offset, m.half_recv.p + offset, std::size_t{count} * H * sizeof(float),
-                            dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, row / C}, work);
+                        const auto elems = std::size_t{count} * H;
+                        const auto tag = dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, row / C};
+                        if (half_i8) {
+                            auto* src = m.half_other.p + offset;
+                            auto* dst = m.half_recv.p + offset;
+                            const auto live = row < np ? std::min(count, np - row) : 0U;
+                            if (live < count)
+                                check(hipMemsetAsync(src + std::size_t{live} * H, 0,
+                                                     std::size_t{count - live} * H * sizeof(float), m.comm_stream), "pad half sum");
+                            pack_half_wire(dst, src, elems, m.comm_stream);
+                            xport::ds41_exchange_half_sum_hinted(prefill_wire, m.comm_stream,
+                                dst, src, half_wire_bytes(elems), tag, next_bytes, work);
+                            widen_half_wire(dst, src, elems, m.comm_stream);
+                        } else {
+                            xport::ds41_exchange_half_sum_hinted(prefill_wire, m.comm_stream,
+                                m.half_other.p + offset, m.half_recv.p + offset, elems * sizeof(float), tag, next_bytes, work);
+                        }
                         progress.next_row += count;
                     };
 #ifdef STRIX_HAVE_TIERSTREAM_HIP
@@ -6311,6 +6362,14 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     prefill_wire.drain(); // validates every receipt before run state is published
     lease_scope.drained();  // the communicator owns the transport again; a persistent Channel stays resident, idle
     check(hipStreamSynchronize(st), "prefill");
+    if (half_i8 && m.half_wire_invalid.p) {
+        const auto bad = download(m.half_wire_invalid.p, 1U, st)[0];
+        if (bad != 0U) {
+            m.broken = true;
+            throw std::runtime_error("deepseek41 prefill: non-finite value in i8b64 half_sum wire (" +
+                                     std::to_string(bad) + " lanes)");
+        }
+    }
     // The W4A4 status of every layer of this run, read once, before any run state is published: a failed plan leaves
     // the sequence unpublished and abandoned (run() first; the wire is already drained, so the peer is not left waiting).
     if (m.w4a4_routed) {
