@@ -329,6 +329,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
         exec::CudaPromptGraph library_prompt;
         std::map<std::pair<unsigned, unsigned>, exec::CudaPromptGraph> slot_prompt_graphs;
         gpu::Buffer<strix::cuda::core::sm120::PartialAttention> partial;
+        std::size_t a8_max_rows = 0;
         gpu::Buffer<std::int8_t> a8_q8;
         gpu::Buffer<float> a8_scales;
         gpu::Buffer<int> a8_grp_sums;
@@ -371,9 +372,10 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
               kv(std::size_t{slots}*slot_kv_stride)
 #ifdef STRIX_PACKED_ROWS_SM120
             , partial(tensor ? 32ULL*slots*block*strix::cuda::core::sm120::kv_splits : 0ULL)
-            , a8_q8(tensor ? std::size_t{block}*19968ULL : 0ULL)
-            , a8_scales(tensor ? std::size_t{block} : 0ULL)
-            , a8_grp_sums(tensor ? std::size_t{block}*(19968ULL/256ULL) : 0ULL)
+            , a8_max_rows(tensor ? std::max<std::size_t>(std::size_t{slots}*block, 128ULL) : 0ULL)
+            , a8_q8(a8_max_rows * 19968ULL)
+            , a8_scales(a8_max_rows)
+            , a8_grp_sums(a8_max_rows * (19968ULL/256ULL))
 #endif
             { (void)tensor; }
     };
@@ -532,7 +534,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             constexpr bool fused_frag=false;
 #endif
 #ifdef STRIX_PACKED_ROWS_SM120
-            if (tensor_ && !nv && !peer_ && count <= block &&
+            if (tensor_ && !nv && !peer_ && count <= w.a8_max_rows &&
                 n % 64U == 0U && width % (split ? 512U : 256U) == 0U && width <= 19968U) {
                 const auto* codes_u32 = reinterpret_cast<const unsigned*>(
                     matrix.tensor(name + ".weight_packed").data() + std::size_t{row_offset} * (width / 2));
@@ -1676,6 +1678,25 @@ public:
             return;
         }
 #endif
+#ifdef STRIX_PACKED_ROWS_SM120
+        if (tensor_ && !nv && !peer_ && count <= w.a8_max_rows &&
+            n % 64U == 0U && width % (split ? 512U : 256U) == 0U && width <= 19968U) {
+            const auto* codes_u32 = reinterpret_cast<const unsigned*>(
+                matrix.tensor(name + ".weight_packed").data());
+            const auto* scale_h = reinterpret_cast<const __half*>(
+                matrix.tensor(name + ".weight_scale").data());
+            const auto* offset_h = reinterpret_cast<const __half*>(
+                matrix.tensor(name + ".weight_offset").data());
+            if (!reuse)
+                strix::cuda::core::nvfp4::sm120::quantize_a8_rows(
+                    src, w.a8_q8.data(), w.a8_scales.data(), w.a8_grp_sums.data(), width, count, stream);
+            strix::cuda::core::nvfp4::sm120::project_fractional_a8(
+                codes_u32, scale_h, offset_h,
+                w.a8_q8.data(), w.a8_scales.data(), w.a8_grp_sums.data(),
+                dst, n, width, count, split ? 2U : 1U, stream);
+            return;
+        }
+#endif
         if (!assistant_matrix && (!nv || global > 0)) {
             unsigned group = nv ? 16 : width;
             if (!reuse) op::quantize<<<count*width/group, nv ? 16 : 256, 0, stream>>>(src, scratch_in, group, global);
@@ -1744,8 +1765,14 @@ public:
             hidden, draft_config_.eps, false, false, 1);
         for (unsigned l = 0; l < 5; ++l) {
             auto att = "layers." + std::to_string(l) + ".self_attn.";
+            const bool reuse_ctx_a8 =
+#ifdef STRIX_PACKED_ROWS_SM120
+                tensor_ && !plan_.nvfp4 && !peer_ && count <= w.a8_max_rows;
+#else
+                false;
+#endif
             linear_batched(att+"k_proj", w.y.data(), w.k.data(), hidden, d_kv*128, count, false, true);
-            linear_batched(att+"v_proj", w.y.data(), w.v.data(), hidden, d_kv*128, count, false, true);
+            linear_batched(att+"v_proj", w.y.data(), w.v.data(), hidden, d_kv*128, count, false, true, reuse_ctx_a8);
             op::norm<<<count*d_kv, 128, 0, stream>>>(w.k.data(), w.k.data(), bits(att+"k_norm.weight"),
                 128, draft_config_.eps, false, false, 1);
             auto cache = w.draft_cache.data() + std::size_t{l} * slots_cap * (d_kv * 256);
@@ -1783,7 +1810,13 @@ public:
             const auto prefix = std::string(root) + "layers." + std::to_string(l) + ".";
             const auto att = prefix + "self_attn.";
             norm(prefix + "input_layernorm");
-            const bool reuse_qkv = tensor_ && nv;
+            const bool reuse_a8 =
+#ifdef STRIX_PACKED_ROWS_SM120
+                tensor_ && !nv && !peer_ && total_rows <= w.a8_max_rows;
+#else
+                false;
+#endif
+            const bool reuse_qkv = (tensor_ && nv) || reuse_a8;
             linear_batched(att + "q_proj", w.y.data(), w.q.data(), hidden, heads*128, total_rows);
             linear_batched(att + "k_proj", w.y.data(), w.k.data(), hidden, kv*128, total_rows, false, false, reuse_qkv);
             linear_batched(att + "v_proj", w.y.data(), w.v.data(), hidden, kv*128, total_rows, false, false, reuse_qkv);
@@ -1835,7 +1868,7 @@ public:
             norm(prefix + "post_attention_layernorm", true);
             norm(prefix + "pre_feedforward_layernorm");
             linear_batched(prefix + "mlp.gate_proj", w.y.data(), w.gate.data(), hidden, ff, total_rows);
-            linear_batched(prefix + "mlp.up_proj", w.y.data(), w.up.data(), hidden, ff, total_rows);
+            linear_batched(prefix + "mlp.up_proj", w.y.data(), w.up.data(), hidden, ff, total_rows, false, false, reuse_a8);
             op::swiglu<<<total_rows*ff/256, 256, 0, stream>>>(w.gate.data(), w.up.data());
             linear_batched(prefix + "mlp.down_proj", w.gate.data(), w.y.data(), ff, hidden, total_rows, true);
             norm(prefix + "post_feedforward_layernorm", true);
@@ -2000,7 +2033,12 @@ public:
         }
         const auto stream = stream_.get();
         const bool nv = plan_.nvfp4;
-        const bool reuse_draft = tensor_ && nv;
+        const bool reuse_draft = (tensor_ && nv) ||
+#ifdef STRIX_PACKED_ROWS_SM120
+            (tensor_ && !nv && !peer_ && total_rows <= w.a8_max_rows);
+#else
+            false;
+#endif
         gpu::StreamDrainOnError drain(stream, poisoned_);
         gpu::copy(w.command.data() + 1, toks.data(), toks.size() * sizeof(unsigned), gpu::host_to_device, stream);
         gpu::copy(w.row_pos.data(), rpos.data(), rpos.size() * sizeof(op::RowPos), gpu::host_to_device, stream);

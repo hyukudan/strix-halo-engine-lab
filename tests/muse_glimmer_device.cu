@@ -126,25 +126,26 @@ void check_prefill() {
             if (std::memcmp(y,ref,count*n*sizeof(float))) throw std::runtime_error("INT4 verify mismatch");
         }
     }
-    // Verify W4A8 INT8 Tensor Core fast path: exact scale/int8 match + R=1..16 bit-exact parity + exact FP64 ref.
+    // Verify W4A8 INT8 Tensor Core fast path: exact scale/int8 match + R=1..128 bit-exact parity + exact FP64 ref.
     {
-        auto q8=buffer<std::int8_t>(16U*k);
-        auto xsc=buffer<float>(16U);
-        auto xgs=buffer<int>(16U*(k/256U));
-        auto qref=buffer<float>(16U*k);
-        strix::exec::dense_step::quantize<<<16U,256>>>(x,qref,k,0.F);
-        sm::quantize_a8_rows(x,q8,xsc,xgs,k,16U,nullptr);
+        auto q8=buffer<std::int8_t>(rows*k);
+        auto xsc=buffer<float>(rows);
+        auto xgs=buffer<int>(rows*(k/256U));
+        auto qref=buffer<float>(rows*k);
+        auto ref128=buffer<float>(rows*n);
+        strix::exec::dense_step::quantize<<<rows,256>>>(x,qref,k,0.F);
+        sm::quantize_a8_rows(x,q8,xsc,xgs,k,rows,nullptr);
         check(cudaDeviceSynchronize());
-        for (unsigned r=0; r<16U; ++r) {
+        for (unsigned r=0; r<rows; ++r) {
             for (unsigned i=0; i<k; ++i) {
                 float got = float(q8[r*k+i]) * xsc[r];
                 if (got != qref[r*k+i]) throw std::runtime_error("INT4 A8 quantize mismatch");
             }
         }
         for (unsigned parts : {1U,2U}) {
-            sm::project_fractional_a8(w,scales,offsets,q8,xsc,xgs,ref,n,k,16U,parts,nullptr);
+            sm::project_fractional_a8(w,scales,offsets,q8,xsc,xgs,ref128,n,k,rows,parts,nullptr);
             check(cudaDeviceSynchronize());
-            for (unsigned r=0; r<16U; ++r) {
+            for (unsigned r : {0U,1U,7U,13U,15U,16U,31U,63U,127U}) {
                 for (unsigned col=0; col<n; ++col) {
                     double acc=0.0;
                     unsigned panel=k/parts;
@@ -158,18 +159,18 @@ void check_prefill() {
                         }
                     }
                     float expect=strix::weight::scalar_float::bf16_round(float(acc));
-                    if (ref[r*n+col]!=expect) throw std::runtime_error("INT4 A8 MMA exactness mismatch");
+                    if (ref128[r*n+col]!=expect) throw std::runtime_error("INT4 A8 MMA exactness mismatch");
                 }
             }
-            for (unsigned count : {1U,4U,8U,13U}) {
+            for (unsigned count : {1U,4U,8U,13U,16U,17U,32U,64U}) {
                 check(cudaMemset(y,0,count*n*sizeof(float)));
                 sm::quantize_a8_rows(x,q8,xsc,xgs,k,count,nullptr);
                 sm::project_fractional_a8(w,scales,offsets,q8,xsc,xgs,y,n,k,count,parts,nullptr);
                 check(cudaDeviceSynchronize());
-                if (std::memcmp(y,ref,count*n*sizeof(float))) throw std::runtime_error("INT4 A8 R=1..16 parity mismatch");
+                if (std::memcmp(y,ref128,count*n*sizeof(float))) throw std::runtime_error("INT4 A8 R=1..128 parity mismatch");
             }
         }
-        check(cudaFree(q8)); check(cudaFree(xsc)); check(cudaFree(xgs)); check(cudaFree(qref));
+        check(cudaFree(q8)); check(cudaFree(xsc)); check(cudaFree(xgs)); check(cudaFree(qref)); check(cudaFree(ref128));
     }
     // Verify FourLtFp8Rows precomputed weight scales + reuse=true match dynamic path bit-for-bit.
     {

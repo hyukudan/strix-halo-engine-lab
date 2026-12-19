@@ -1,5 +1,5 @@
 #pragma once
-// Shared Blackwell (sm_120a) W4A8 INT4 decode/verify kernels (R = 1..16).
+// Shared Blackwell (sm_120a) W4A8 INT4 decode/verify/batch kernels (R >= 1).
 //
 // Exploits the fact that group-256 asymmetric INT4 models with dynamic per-row
 // A8 activations already quantize activations to exact signed INT8 * FP16_scale:
@@ -11,8 +11,8 @@
 // sx = sum(q_x) with ZERO rounding error, then applies the single FP32 epilogue:
 //   acc = fmaf(fmaf(offset_g, float(sx), float(d_int)), scale_g, acc)
 //
-// Fixed per-shape SplitK guarantees bit-exact invariance across R = 1..16
-// (exact greedy parity between Plain R=1 and Adaptive/Full DFlash-2 R=2..16).
+// Fixed per-shape SplitK guarantees bit-exact invariance across R >= 1
+// (exact greedy parity between Plain R=1 and Adaptive/Full DFlash-2 / Cohort R>=2).
 
 #include "../../ptx.cuh"
 #include "strix/weight/formats/scalar_float.hpp"
@@ -316,35 +316,37 @@ inline void quantize_a8_rows(const float* src, std::int8_t* dst_q8, float* dst_s
         src, dst_q8, dst_scales, dst_grp_sums, width);
 }
 
-// Dispatch software-pipelined W4A8 INT8 Tensor Core GEMM for R = 1..16.
-// Requires n % 64 == 0, k % (256 * parts) == 0, parts in {1, 2}, 1 <= rows <= 16.
-// SplitK depends only on (n, k) so every row r in [0, rows) is bit-identical across R = 1..16.
+// Dispatch software-pipelined W4A8 INT8 Tensor Core GEMM for R >= 1.
+// Requires n % 64 == 0, k % (256 * parts) == 0, parts in {1, 2}, rows >= 1.
+// SplitK depends only on (n, k) so every row r in [0, rows) is bit-identical across all rows.
 inline void project_fractional_a8(const unsigned* codes, const __half* scales,
                                   const __half* offsets, const std::int8_t* x_q8,
                                   const float* x_scales, const int* x_grp_sums,
                                   float* output, unsigned n, unsigned k,
                                   unsigned rows, unsigned parts, cudaStream_t stream) {
+    if (rows == 0U) return;
     const unsigned total_grp = k >> 8U;
+    const unsigned grid_y = (rows <= 8U) ? 1U : ((rows + 15U) / 16U);
     if (n <= 512U && total_grp >= 8U) {
         if (rows <= 8U)
             a8_detail::int4_mma_s8_rows<8U, 1U, 8U, true><<<dim3(n / 16U, 1U), 256U, 0U, stream>>>(
                 codes, scales, offsets, x_q8, x_scales, x_grp_sums, output, n, k, rows, parts);
         else
-            a8_detail::int4_mma_s8_rows<8U, 2U, 8U, true><<<dim3(n / 16U, 1U), 256U, 0U, stream>>>(
+            a8_detail::int4_mma_s8_rows<8U, 2U, 8U, true><<<dim3(n / 16U, grid_y), 256U, 0U, stream>>>(
                 codes, scales, offsets, x_q8, x_scales, x_grp_sums, output, n, k, rows, parts);
     } else if (n <= 8192U && total_grp >= 4U) {
         if (rows <= 8U)
             a8_detail::int4_mma_s8_rows<4U, 1U, 4U, true><<<dim3(n / 16U, 1U), 128U, 0U, stream>>>(
                 codes, scales, offsets, x_q8, x_scales, x_grp_sums, output, n, k, rows, parts);
         else
-            a8_detail::int4_mma_s8_rows<4U, 2U, 4U, true><<<dim3(n / 16U, 1U), 128U, 0U, stream>>>(
+            a8_detail::int4_mma_s8_rows<4U, 2U, 4U, true><<<dim3(n / 16U, grid_y), 128U, 0U, stream>>>(
                 codes, scales, offsets, x_q8, x_scales, x_grp_sums, output, n, k, rows, parts);
     } else {
         if (rows <= 8U)
             a8_detail::int4_mma_s8_rows<4U, 1U, 1U, true><<<dim3(n / 64U, 1U), 128U, 0U, stream>>>(
                 codes, scales, offsets, x_q8, x_scales, x_grp_sums, output, n, k, rows, parts);
         else
-            a8_detail::int4_mma_s8_rows<4U, 2U, 1U, true><<<dim3(n / 64U, 1U), 128U, 0U, stream>>>(
+            a8_detail::int4_mma_s8_rows<4U, 2U, 1U, true><<<dim3(n / 64U, grid_y), 128U, 0U, stream>>>(
                 codes, scales, offsets, x_q8, x_scales, x_grp_sums, output, n, k, rows, parts);
     }
 }
