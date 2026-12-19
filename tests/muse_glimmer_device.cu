@@ -1,6 +1,6 @@
 #ifdef STRIX_PACKED_ROWS_SM120
-#include "cuda/core/arch/sm120/packed_four_rows.cuh"
-#include "cuda/core/arch/sm120/fractional_rows.cuh"
+#include "cuda/core/arch/sm120/four_prefill.cuh"
+#include <cstring>
 #include "cuda/core/arch/sm120/gqa_rows.cuh"
 #endif
 #include "strix/exec/dense_step_device.hpp"
@@ -25,9 +25,70 @@ T* buffer(unsigned n) {
     check(GPU(MallocManaged)(reinterpret_cast<void**>(&p), n * sizeof(T)));
     return p;
 }
+#ifdef STRIX_PACKED_ROWS_SM120
+void check_attention() {
+    constexpr unsigned rows=69, heads=4, kv=2, slots=131;
+    unsigned* start=buffer<unsigned>(1);
+    auto cache=buffer<__half>(slots*kv*256);
+    auto q=buffer<float>(rows*heads*128), ref=buffer<float>(rows*heads*128);
+    auto gate=buffer<float>(rows*heads*128);
+    for (unsigned i=0;i<slots*kv*256;++i) cache[i]=__float2half(float(int(i%47)-23)*.03125F);
+    for (unsigned window : {0U,37U}) {
+        *start=window?125:55;
+        for (unsigned i=0;i<rows*heads*128;++i) {
+            q[i]=ref[i]=float(int(i%31)-15)*.0625F;
+            gate[i]=float(int(i%19)-9)*.125F;
+        }
+        strix::exec::dense_step::causal_gate<<<dim3(heads,rows),32>>>(ref,gate,cache,start,slots,window,heads,kv);
+        strix::cuda::core::sm120::causal_rows<<<dim3(heads,(rows+15)/16),256>>>(q,gate,cache,start,slots,window,heads,kv,rows);
+        check(cudaDeviceSynchronize());
+        if (std::memcmp(q,ref,rows*heads*128*sizeof(float))) throw std::runtime_error("GQA prefill mismatch");
+    }
+    for (void* p : std::initializer_list<void*>{start,cache,q,ref,gate}) check(cudaFree(p));
+}
+
+void check_prefill() {
+    namespace sm = strix::cuda::core::nvfp4::sm120;
+    constexpr unsigned n=128, rows=64, k=1024;
+    auto w=buffer<unsigned>(n*k/8), a=buffer<unsigned>(rows*k/8);
+    auto ws=buffer<unsigned>(n*k/64), as=buffer<unsigned>(rows*k/64);
+    auto scales=buffer<__half>(n*k/256), offsets=buffer<__half>(n*k/256);
+    auto x=buffer<float>(rows*k), y=buffer<float>(rows*n), ref=buffer<float>(rows*n);
+    unsigned seed=17;
+    auto next=[&] { return seed=1664525U*seed+1013904223U; };
+    for (unsigned i=0;i<n*k/8;++i) w[i]=next();
+    for (unsigned i=0;i<rows*k/8;++i) a[i]=next();
+    for (unsigned i=0;i<n*k/64;++i) ws[i]=0x30303030U+(next()&0x0f0f0f0fU);
+    for (unsigned i=0;i<rows*k/64;++i) as[i]=0x30303030U+(next()&0x0f0f0f0fU);
+    for (unsigned i=0;i<n*k/256;++i) {
+        scales[i]=__float2half(float(next()>>24)*.001F);
+        offsets[i]=__float2half(float(next()>>24)*.01F-8.F);
+    }
+    for (unsigned i=0;i<rows*k;++i) x[i]=float(next()>>16)*.0001F-3.F;
+    sm::packed_rows<4><<<dim3(2,2),128>>>(w,ws,a,as,ref,k,rows,.25F);
+    sm::project_four<true>(w,ws,nullptr,a,as,y,n,k,rows,1,.25F,nullptr);
+    check(cudaDeviceSynchronize());
+    if (std::memcmp(y,ref,rows*n*sizeof(float))) throw std::runtime_error("FP4 prefill mismatch");
+    for (unsigned parts : {1U,2U}) {
+        sm::fractional_rows<<<dim3(2,4),128>>>(reinterpret_cast<unsigned char*>(w),scales,offsets,x,ref,k,rows,parts);
+        sm::project_four<false>(w,scales,offsets,x,nullptr,y,n,k,rows,parts,1.F,nullptr);
+        check(cudaDeviceSynchronize());
+        if (std::memcmp(y,ref,rows*n*sizeof(float))) throw std::runtime_error("INT4 prefill mismatch");
+        check(cudaMemset(y,0,8*n*sizeof(float)));
+        sm::project_four<false>(w,scales,offsets,x,nullptr,y,n,k,8,parts,1.F,nullptr);
+        check(cudaDeviceSynchronize());
+        if (std::memcmp(y,ref,8*n*sizeof(float))) throw std::runtime_error("INT4 verify mismatch");
+    }
+    for (void* p : std::initializer_list<void*>{w,a,ws,as,scales,offsets,x,y,ref}) check(cudaFree(p));
+}
+#endif
 } // namespace
 
 int main() try {
+#ifdef STRIX_PACKED_ROWS_SM120
+    check_prefill();
+    check_attention();
+#endif
     constexpr unsigned k = 6656, n = 8, tokens = 16;
     auto* codes = buffer<unsigned>(k*n/8);
     auto* scales = buffer<__half>(k*n/256);
@@ -90,7 +151,7 @@ int main() try {
     op::causal_gate<<<dim3(1,tokens),32,0,stream>>>(query,gate,cache,pos,20,4,1,1);
     op::capped_argmax<<<tokens,256,0,stream>>>(query,128,.19611614F,20,winner);
 #ifdef STRIX_PACKED_ROWS_SM120
-    strix::cuda::core::sm120::causal_rows<<<dim3(1,2),256,0,stream>>>(tiled,gate,cache,pos,20,4,1,1,tokens-1);
+    strix::cuda::core::sm120::causal_rows<<<dim3(1,1),256,0,stream>>>(tiled,gate,cache,pos,20,4,1,1,tokens-1);
     // Two 256-column panels, with a different scale per output channel.
     strix::cuda::core::nvfp4::sm120::fractional_rows<<<1,128,0,stream>>>(
         reinterpret_cast<unsigned char*>(codes),scales,offsets,x,fractional,512,tokens,2);

@@ -17,16 +17,18 @@ __device__ inline unsigned fractional_pair(unsigned word, unsigned source, unsig
     return bf_pair((float(v&15)+offset)*scale,(float((v>>4)&15)+offset)*scale);
 }
 
-// Reuse each weight fragment across two sets of eight activation rows.
+// Reuse each weight fragment across one or two sets of eight activation rows.
 // Each panel width is a multiple of the 256-element scale group.
 // Split output/down matrices are stored as consecutive [N,K/parts] panels.
+template<unsigned Fragments=2>
 __global__ void fractional_rows(const unsigned char* codes, const __half* scales,
                                 const __half* offsets, const float* input, float* output,
                                 unsigned width, unsigned rows, unsigned parts) {
     unsigned lane=threadIdx.x%32, g=lane/4, t=lane%4;
     unsigned n=gridDim.x*64, a=blockIdx.x*64+(threadIdx.x/32)*16+g;
     unsigned k=width/parts;
-    float d[2][4]{};
+    static_assert(Fragments==1 || Fragments==2);
+    float d[Fragments][4]{};
     for (unsigned p=0; p<parts; ++p) {
         for (unsigned base=0; base<k; base+=256) {
             unsigned i=(p*n+a)*k+base;
@@ -44,8 +46,8 @@ __global__ void fractional_rows(const unsigned char* codes, const __half* scales
                     unsigned w2=fractional_pair(low[index+1],src,t,s0,o0);
                     unsigned w3=fractional_pair(high[index+1],src,t,s1,o1);
 #pragma unroll
-                    for (unsigned u=0; u<2; ++u) {
-                        unsigned r=blockIdx.y*16+8*u+g;
+                    for (unsigned u=0; u<Fragments; ++u) {
+                        unsigned r=blockIdx.y*8*Fragments+8*u+g;
                         auto x=input+(r<rows?r:0)*width+p*k+base+half_k+j*16+2*t;
                         float2 x0=*reinterpret_cast<const float2*>(x);
                         float2 x1=*reinterpret_cast<const float2*>(x+8);
@@ -60,10 +62,10 @@ __global__ void fractional_rows(const unsigned char* codes, const __half* scales
         }
     }
 #pragma unroll
-    for (unsigned u=0; u<2; ++u) {
+    for (unsigned u=0; u<Fragments; ++u) {
 #pragma unroll
         for (unsigned i=0; i<4; ++i) {
-            unsigned r=blockIdx.y*16+8*u+2*t+i%2;
+            unsigned r=blockIdx.y*8*Fragments+8*u+2*t+i%2;
             if (r<rows) output[r*n+a+8*(i/2)]=weight::scalar_float::bf16_round(d[u][i]);
         }
     }

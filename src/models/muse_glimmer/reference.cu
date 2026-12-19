@@ -2,8 +2,7 @@
 #include "strix/dist/mapped_reduction_hip.hpp"
 #endif
 #ifdef STRIX_PACKED_ROWS_SM120
-#include "cuda/core/arch/sm120/packed_four_rows.cuh"
-#include "cuda/core/arch/sm120/fractional_rows.cuh"
+#include "cuda/core/arch/sm120/four_prefill.cuh"
 #include "cuda/core/arch/sm120/gqa_rows.cuh"
 #include <cstdio>
 #endif
@@ -300,6 +299,11 @@ class Engine final : public serve::GenerationEngine, public df::Target {
 #endif
         gpu::BasicStepGraph<> single, verify, speculative, propose;
         gpu::BasicStepGraph<> verify_four, selector_graph, prompt_graph;
+#ifdef STRIX_PACKED_ROWS_SM120
+        // The combined graph writes draft IDs into the command buffer. Keep
+        // it distinct from a target-only replay at the same width.
+        std::array<gpu::BasicStepGraph<>,block> partial_verify, partial_speculative;
+#endif
         explicit Workspace(unsigned length, bool draft)
             : draft_cache(draft?5*(2048+scratch)*2048:0), capacity(length), kv((39ULL*(2048+scratch)+13ULL*length)*512) {}
     };
@@ -348,16 +352,11 @@ class Engine final : public serve::GenerationEngine, public df::Target {
                 auto packed=reinterpret_cast<unsigned char*>(input_.data());
                 auto blocks=packed+count*width/2;
                 op::quantize<<<count*width/16,16,0,stream>>>(src,nullptr,16,global,packed,blocks);
-                auto project = [&]<unsigned F>() {
-                    strix::cuda::core::nvfp4::sm120::packed_rows<F><<<dim3(n/64,(count+8*F-1)/(8*F)),128,0,stream>>>(
-                        reinterpret_cast<const unsigned*>(matrix.tensor(name+".weight").data()),
-                        reinterpret_cast<const unsigned*>(matrix.tensor(name+".weight_scale").data()),
-                        reinterpret_cast<const unsigned*>(packed),reinterpret_cast<const unsigned*>(blocks),
-                        dst,width,count,global*globals.at(name+".weight_scale_2"));
-                };
-                if (count>16) project.template operator()<4>();
-                else if (count>8) project.template operator()<2>();
-                else project.template operator()<1>();
+                strix::cuda::core::nvfp4::sm120::project_four<true>(
+                    reinterpret_cast<const unsigned*>(matrix.tensor(name+".weight").data()),
+                    matrix.tensor(name+".weight_scale").data(),nullptr,packed,
+                    reinterpret_cast<const unsigned*>(blocks),dst,n,width,count,1,
+                    global*globals.at(name+".weight_scale_2"),stream);
                 return;
             }
 #endif
@@ -381,10 +380,10 @@ class Engine final : public serve::GenerationEngine, public df::Target {
             auto scale = matrix.tensor(name+".weight_scale").data();
 #ifdef STRIX_PACKED_ROWS_SM120
             if (tensor_ && !nv && n%64==0 && width%(split?512:256)==0) {
-                strix::cuda::core::nvfp4::sm120::fractional_rows<<<dim3(n/64,(count+15)/16),128,0,stream>>>(
-                    reinterpret_cast<const unsigned char*>(codes),reinterpret_cast<const __half*>(scale),
+                strix::cuda::core::nvfp4::sm120::project_four<false>(
+                    reinterpret_cast<const unsigned*>(codes),scale,
                     reinterpret_cast<const __half*>(matrix.tensor(name+".weight_offset").data()),
-                    src,dst,width,count,split?2:1);
+                    src,nullptr,dst,n,width,count,split?2:1,1.F,stream);
                 return;
             }
 #endif
@@ -550,7 +549,7 @@ class Engine final : public serve::GenerationEngine, public df::Target {
                     cache,w.command.data(),capacity,heads,kv,layer.theta,!nv && !layer.window);
 #ifdef STRIX_PACKED_ROWS_SM120
                 if (wide_ && rows>=64)
-                    strix::cuda::core::sm120::causal_rows<<<dim3(heads,(rows+7)/8),256,0,stream>>>(
+                    strix::cuda::core::sm120::causal_rows<<<dim3(heads,(rows+15)/16),256,0,stream>>>(
                         w.q.data(),w.gate.data(),cache,w.command.data(),capacity,layer.window,heads,kv,rows);
                 else
 #endif
@@ -593,6 +592,12 @@ class Engine final : public serve::GenerationEngine, public df::Target {
         }
         if (!peer_ && !proposals && (rows==4 || rows==prompt_tile))
             launched=(rows==4?w.verify_four:w.prompt_graph).try_launch_resident(stream,rows,step,rows);
+#ifdef STRIX_PACKED_ROWS_SM120
+        if (!peer_ && rows>1 && rows<block && (proposals || rows!=4)) {
+            auto& graph=proposals?w.partial_speculative[rows]:w.partial_verify[rows];
+            launched=graph.try_launch_resident(stream,rows,step,block);
+        }
+#endif
         if (launched) ++graph_launches_;
         else step();
         if (!rank_) gpu::copy(result.data(),w.result.data(),result.size()*sizeof(unsigned),gpu::device_to_host,stream);
