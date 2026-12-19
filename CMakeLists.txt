@@ -1282,6 +1282,14 @@ if(BUILD_TESTING)
     target_compile_features(strix-kv-storage-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-kv-storage-tests)
     add_test(NAME strix-kv-storage-tests COMMAND strix-kv-storage-tests)
+    # Shared 4-bit symmetric per-group KV cache codec (strix/core/kv4.hpp): pack/unpack, clamping, symmetry, storage,
+    # dot/axpy reference, synthetic Gaussian/outlier KV heads, and strictly opt-in turbo-only policy.
+    add_executable(strix-kv4-core-tests tests/kv4_core_tests.cpp)
+    target_include_directories(strix-kv4-core-tests PRIVATE include)
+    target_compile_features(strix-kv4-core-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-kv4-core-tests)
+    add_test(NAME strix-kv4-core-tests COMMAND strix-kv4-core-tests)
+    set_tests_properties(strix-kv4-core-tests PROPERTIES LABELS "cpu;attn")
     # Reciprocal-scale NVFP4 K/V group codec (strix/attn/nvfp4_group_codec.hpp encode_4o6) == scalar reference.
     add_executable(strix-kv-nvfp4-recip-tests tests/kv_nvfp4_recip_tests.cpp)
     target_include_directories(strix-kv-nvfp4-recip-tests PRIVATE include)
