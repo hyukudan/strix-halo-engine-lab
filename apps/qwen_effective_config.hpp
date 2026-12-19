@@ -3434,12 +3434,14 @@ inline PrefillMemory observe_prefill_memory(PrefillCapabilities& capabilities, b
     }
     const auto page = ::sysconf(_SC_PAGESIZE);
     if (page > 0) result.ple_reclaim_page = static_cast<std::uint64_t>(page);
-    for (const char* name : {"HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL"})
-        if (const char* value = std::getenv(name); value && *value) {
-            bind_prefill_observation(result, capabilities, {}, device::hip_bound());
-            return result;
-        }
-    bind_prefill_observation(result, capabilities, deploy::probe_device(), device::hip_bound());
+    const auto* bound = device::hip_bound();
+    if (!bound)
+        for (const char* name : {"HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL"})
+            if (const char* value = std::getenv(name); value && *value) {
+                bind_prefill_observation(result, capabilities, {}, nullptr);
+                return result;
+            }
+    bind_prefill_observation(result, capabilities, deploy::probe_device(), bound);
 #endif
     return result;
 }
