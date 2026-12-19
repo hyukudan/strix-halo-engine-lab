@@ -368,6 +368,8 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
         options.pair_cut != 0U || !decode.drafts_here ? "off" : options.dfly, options.gguf, decision.enabled);
     speculation.set("mtp", sv::Json(decode.mtp));
     speculation.set("lookup", sv::Json(decision.enabled && draft_data::lookup));
+    if (hipbind::rows::suffix_tail_enabled()) speculation.set("suffix_tail", sv::Json(true));
+    if (hipbind::rows::miss_budget_enabled()) speculation.set("miss_budget", sv::Json(true));
     speculation.set("block_source", sv::Json(std::string(::strix::spec::drafter_source_name(block.source))));
     if (options.slots > 1U && block.enabled()) {
         speculation.set("block_max_live", sv::Json(std::uint64_t{1}));

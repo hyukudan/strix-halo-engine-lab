@@ -45,6 +45,9 @@
 #include "strix/serve/prompt_piece.hpp"
 #include "strix/serve/solo_prefill.hpp"
 #include "strix/serve/row_budget.hpp"
+#include "strix/spec/cost/miss_budget_controller.hpp"
+#include "strix/spec/lookup/suffix_tail.hpp"
+#include "strix/spec/verify/chained_verify.hpp"
 
 #include "glm_serve_control.hpp"
 #include "glm/prefill/glm_pf_wmma.hpp"
@@ -99,6 +102,10 @@ struct CohortDecoderConfig {
     // verified by the target as any draft (greedy keep / coupled sampling). Opt-in: STRIX_GLM_COHORT_LOOKUP=1 with
     // STRIX_SPEC_ARBITER on, declined for rejection-sampled windows (lookup drafts carry no proposal distribution).
     bool context_lookup = false;
+    // WP-5 suffix-tail extension (STRIX_SPEC_SUFFIX_TAIL=1, default off) and
+    // miss-budget width gating (STRIX_SPEC_MISS_BUDGET=1, default off).
+    bool suffix_tail = false;
+    bool miss_budget = false;
     ::strix::serve::DraftContextPolicy draft_context{};
     bool draft_lookahead = ::strix::serve::speculative_graph_lookahead_enabled();
     bool wide_scores = ::strix::serve::wide_cohort_rows_enabled();
@@ -111,6 +118,43 @@ struct CohortDecoderConfig {
                                                std::uint32_t rows = kMaxRows) {
     const auto spare = ::strix::serve::cohort_draft_rows(live, rows, !sparse);
     return spare == 0U ? 0U : std::min(kmax, (spare + live - 1U) / live);
+}
+
+[[nodiscard]] inline bool suffix_tail_enabled() noexcept {
+    return ::strix::envcfg::flag("STRIX_SPEC_SUFFIX_TAIL", false);
+}
+
+[[nodiscard]] inline bool miss_budget_enabled() noexcept {
+    return ::strix::envcfg::flag("STRIX_SPEC_MISS_BUDGET", false);
+}
+
+// Default-safe WP-5 suffix-tail adapter for GLM neural draft chains.
+// Returns 0 when disabled, when the chain is empty, on non-matching text, or
+// when `max_total_rows` leaves no room beyond the anchor + existing chain.
+[[nodiscard]] inline unsigned extend_glm_suffix_tail(
+    const ::strix::spec::DualSam& sam, std::vector<std::uint32_t>& chain, unsigned max_total_rows,
+    std::span<const double> costs = {}, double survival = 1.0, double expected = 1.0, double prior = 1.0,
+    unsigned min_match = 4U, unsigned wide_match = 8U, unsigned max_tail = ::strix::spec::kSamMaxDraft) {
+    const unsigned cap = std::min(max_total_rows, ::strix::spec::kSpecMaxVerifyRows);
+    if (chain.empty() || cap <= chain.size() + 1U || max_tail == 0U) return 0U;
+    std::vector<double> fallback_costs;
+    std::span<const double> cost_span = costs;
+    if (cost_span.size() <= cap) {
+        fallback_costs.resize(std::size_t{cap} + 1U, 0.0);
+        const double denom = static_cast<double>(std::max(1U, cap - 1U));
+        for (std::size_t r = 1U; r < fallback_costs.size(); ++r)
+            fallback_costs[r] = 1.0 + static_cast<double>(r - 1U) / denom;
+        cost_span = fallback_costs;
+    }
+    ::strix::spec::SuffixTailPolicy policy{cost_span};
+    policy.survival = survival;
+    policy.expected = expected;
+    policy.prior = prior;
+    policy.max_total_rows = cap;
+    policy.min_match = min_match;
+    policy.wide_match = wide_match;
+    policy.max_tail = max_tail;
+    return ::strix::spec::append_suffix_tail(sam, chain, policy);
 }
 
 template <class Ops>
@@ -143,6 +187,7 @@ public:
             if (cfg_.draft_context.rows_per_slot != 0U)
                 draft_context_ = std::make_unique<::strix::serve::DraftContextTape>(cfg_.slots, cfg_.draft_context);
         }
+        if (cfg_.miss_budget) miss_budget_.resize(cfg_.slots);
     }
 
     void allocate_slots(std::uint32_t lanes) {
@@ -675,7 +720,12 @@ public:
         probability.clear();
         if (!drafts_on() || room == 0U) return;
         reseed_context(slot);
-        const std::uint32_t want = std::min(room, cfg_.kmax);
+        std::uint32_t want = std::min(room, cfg_.kmax);
+        if (cfg_.miss_budget) {
+            const unsigned capped = miss_budget_[slot].limit(want + 1U);
+            want = capped > 1U ? capped - 1U : 0U;
+            if (want == 0U) return;
+        }
         if (!usable(slot)) return;
         while (ops_.spec_state(slot).drafts.size() < want) {
             (void)ops_.spec_draft(slot);
@@ -685,6 +735,18 @@ public:
         const std::size_t n = std::min<std::size_t>(want, st.drafts.size());
         tokens.assign(st.drafts.begin(), st.drafts.begin() + static_cast<std::ptrdiff_t>(n));
         for (std::size_t j = 0; j < n; ++j) probability.push_back(j < st.conf.size() ? double(st.conf[j]) : 0.0);
+    }
+
+    // Optional miss-budget telemetry feed for a completed pass (no-op when disabled).
+    void observe_miss_budget(std::uint32_t slot, ::strix::spec::MissSample sample,
+                             unsigned rows, unsigned accepted, double plain_ms) noexcept {
+        if (!cfg_.miss_budget || slot >= miss_budget_.size()) return;
+        miss_budget_[slot].observe(sample, rows, accepted, plain_ms);
+    }
+
+    [[nodiscard]] unsigned miss_budget_limit(std::uint32_t slot, unsigned room) const noexcept {
+        if (!cfg_.miss_budget || slot >= miss_budget_.size()) return room;
+        return miss_budget_[slot].limit(room);
     }
 
     [[nodiscard]] bool supports_kv_recompute() const { return true; }
@@ -850,6 +912,7 @@ private:
     ::strix::serve::ScoredRound scored_round_;
     ::strix::serve::CohortVerifyWork work_{};
     std::vector<SpecKeep> kept_;  // committed windows the next engine call settles (commit order)
+    std::vector<::strix::spec::MissBudgetController> miss_budget_;  // allocated only when cfg_.miss_budget is true
 };
 
 // The shared decoder's scheduling data for the GLM pair: drafts are the MTP chain (plus the opt-in per-request lookup,
