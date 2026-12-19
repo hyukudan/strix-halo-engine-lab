@@ -13,6 +13,22 @@
 #include <string>
 
 namespace strix::ds41::fast_profile {
+// Resolve INT8 wire compression preference: explicit STRIX_DS41_WIRE_INT8 wins over
+// STRIX_TP2_WIRE_INT8, which wins over the tier default (true only for turbo).
+inline bool parse_wire_int8_override(const char* raw) noexcept {
+    return strix::envcfg::parse_flag(raw, false, strix::EnvFlagMatch::exact);
+}
+inline bool resolve_wire_int8(const char* ds41_env, const char* tp2_env, bool turbo_default = false) noexcept {
+    if (ds41_env && *ds41_env) return parse_wire_int8_override(ds41_env);
+    if (tp2_env && *tp2_env) return parse_wire_int8_override(tp2_env);
+    return turbo_default;
+}
+inline bool wire_int8_from_env(bool turbo_default = false) {
+    return resolve_wire_int8(strix::envcfg::text("STRIX_DS41_WIRE_INT8"),
+                             strix::envcfg::text("STRIX_TP2_WIRE_INT8"),
+                             turbo_default);
+}
+
 // The device, rank vote and cache namespace must observe the same startup intent.
 struct DraftArms {
     bool want_single_ob = strix::envcfg::flag("STRIX_DS41_FAST_SINGLE_OB", false);
@@ -21,6 +37,7 @@ struct DraftArms {
     bool want_hc_bf16 = strix::envcfg::flag("STRIX_DS41_FAST_HC_BF16", false);
     bool want_full_peer_lead = strix::envcfg::flag("STRIX_DS41_FAST_FULL_PEER_LEAD", false);
     bool want_half_bf16 = strix::envcfg::flag("STRIX_DS41_FAST_HALF_BF16", false);
+    bool want_wire_int8 = wire_int8_from_env(false);
     bool want_proj_wmma = strix::envcfg::flag("STRIX_DS41_FAST_PROJECTION_WMMA", false);
     bool want_router_wmma = strix::envcfg::flag("STRIX_DS41_FAST_ROUTER_WMMA", false);
 
@@ -33,6 +50,7 @@ struct DraftArms {
         if (want_proj_wmma) id += "+proj_wmma";
         if (want_router_wmma) id += "+router_wmma";
         if (want_half_bf16) id += "+half_bf16";
+        if (want_wire_int8) id += "+wire_int8";
         if (want_full_peer_lead) id += "+full_peer_lead";
         return id.empty() ? id : "d1-draft-v1" + id;
     }

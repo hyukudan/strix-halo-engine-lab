@@ -1,4 +1,5 @@
 #include "strix/ds41_prefill.hpp"
+#include "strix/ds41_fast_profile.hpp"
 #include "strix/ds41_engram_overlap.hpp"
 #include "strix/core/rot_lut325_launch.hpp"
 #include "strix/cuda/ds41_replay.hpp"
@@ -298,6 +299,26 @@ void test_moe_schedule() {
     static_assert(joint_wire_offer(true, false, true, true, true) == 1U);
     static_assert(joint_wire_offer(true, true, false, true, true) == 5U);
     static_assert(joint_wire_offer(true, true, true, false, true) == 5U);
+    // Bit 4 (i8b64) negotiates independently of BF16 and intersects cleanly with older peers.
+    constexpr auto i8_only = joint_wire_offer(true, true, false, true, false, true);
+    static_assert(i8_only == (strix::ds41::kJointWireSplit | strix::ds41::kJointWireFlex | strix::ds41::kJointWireInt8));
+    static_assert((i8_only & bf) == 5U);
+    static_assert(joint_wire_offer(true, true, false, true, true, true) == (i8_only | strix::ds41::kJointWireFullLead));
+    static_assert(joint_wire_offer(true, true, true, true, true, true) == (full | strix::ds41::kJointWireInt8));
+    static_assert(joint_wire_offer(true, false, false, true, false, true) == 1U);
+    static_assert(joint_wire_offer(true, true, false, false, false, true) == 5U);
+    // Env precedence: STRIX_DS41_WIRE_INT8 > STRIX_TP2_WIRE_INT8 > turbo default.
+    {
+        using strix::ds41::fast_profile::resolve_wire_int8;
+        expect(!resolve_wire_int8(nullptr, nullptr, false), "default off outside turbo");
+        expect(resolve_wire_int8(nullptr, nullptr, true), "default on in turbo");
+        expect(!resolve_wire_int8("0", nullptr, true), "STRIX_DS41_WIRE_INT8=0 overrides turbo");
+        expect(!resolve_wire_int8(nullptr, "0", true), "STRIX_TP2_WIRE_INT8=0 overrides turbo");
+        expect(resolve_wire_int8("1", nullptr, false), "STRIX_DS41_WIRE_INT8=1 enables outside turbo");
+        expect(resolve_wire_int8(nullptr, "1", false), "STRIX_TP2_WIRE_INT8=1 enables outside turbo");
+        expect(!resolve_wire_int8("0", "1", true), "DS41 knob beats TP2 knob (off)");
+        expect(resolve_wire_int8("1", "0", false), "DS41 knob beats TP2 knob (on)");
+    }
     using strix::ds41::joint_lead_rows;
     static_assert(joint_lead_rows(true, 2048, 2048, true, true, true) == 2048U);
     static_assert(joint_lead_rows(true, 1691, 1690, true, true, true) == 1690U);
