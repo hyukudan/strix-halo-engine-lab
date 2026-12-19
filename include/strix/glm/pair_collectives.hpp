@@ -13,6 +13,12 @@ inline bool prefill_wire_bf16() {
     return envcfg::choice("STRIX_GLM_PF_WIRE_BF16", {"0", "1"}, 0) == 1;
 }
 
+// Explicit opt-in / TURBO wire (STRIX_TP2_WIRE_INT8=1, glm-pf-wire-i8b64-maxabs-v1): the per-layer sequence-parallel
+// AG and RS travel as block-scaled INT8 (i8b64) images. Final hidden gathers keep FP32 in every setting.
+inline bool prefill_wire_int8() {
+    return envcfg::flag("STRIX_TP2_WIRE_INT8", false, EnvFlagMatch::exact);
+}
+
 inline constexpr pair::TensorCollectives kTensorCollectives{
     static_cast<unsigned>(model_data::glm_5_3_flash::dims::hidden), pair::NormImage::fp32, true, true};
 

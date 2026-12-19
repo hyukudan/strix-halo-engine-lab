@@ -702,7 +702,7 @@ const float* Engine::Impl::run_unit(std::span<const UnitMember> unit, bool slots
     // All compute and shared scratch remain on main. Only copies overlap.
     const bool packed = pf_packed();
     const auto out_of = [&](std::size_t c) { wait_source(c); return !via_comm && !packed && (pf_inplace || (pf_tx_uncached && N[c] > kMaxStepRows)) ? static_cast<float*>(pf->tx()) : P[c]; };
-    const auto send = [&](std::size_t c, std::uint32_t which, unsigned L, const float* produced) {
+    const auto send = [&](std::size_t c, std::uint32_t which, unsigned L, const float* produced, std::size_t next_bytes) {
         const std::size_t bytes = strix::xport::exchange_payload_bytes(
             packed ? pf_fmt : strix::xport::ExchangeFormat::f32, N[c], kHidden);
         if (!via_comm) {
@@ -724,6 +724,7 @@ const float* Engine::Impl::run_unit(std::span<const UnitMember> unit, bool slots
         tag.layer = L;
         tag.request = (calls + c) * 2 + which;
         const auto ht = tl ? tl->host_begin("send") : 0;
+        comm.set_next_direct_hint(next_bytes);
         pf_comm_inflight = true; // also cover a partially submitted start throwing
         if (async_group) {
             fences.source_pending[c] = comm.start_async(nullptr, P[c], R[c], bytes, tag,
@@ -797,7 +798,11 @@ const float* Engine::Impl::run_unit(std::span<const UnitMember> unit, bool slots
                 ++pf_headless_chunks;
                 continue;
             }
-            send(c, 0, L, o);
+            const auto next_fmt = packed ? pf_fmt : strix::xport::ExchangeFormat::f32;
+            const std::size_t next_c = c + 1 < m ? c + 1 : skip0;
+            const std::size_t next_bytes =
+                next_c < m ? strix::xport::exchange_payload_bytes(next_fmt, N[next_c], kHidden) : 0;
+            send(c, 0, L, o, next_bytes);
         }
         last_skip0 = skip0;
         if (skip0 != 0 && !pf_headless_logged) {
@@ -835,7 +840,20 @@ const float* Engine::Impl::run_unit(std::span<const UnitMember> unit, bool slots
                     float* o = out_of(c);
                     stage_ffn(L, N[c], o, i4);
                     if (y.moe) jit_count(L, i4 != nullptr);
-                    send(c, 1, L, o);
+                    const auto next_fmt = packed ? pf_fmt : strix::xport::ExchangeFormat::f32;
+                    std::size_t next_bytes = 0;
+                    if (c + 1 < m) {
+                        next_bytes = strix::xport::exchange_payload_bytes(next_fmt, N[c + 1], kHidden);
+                    } else if (L + 1 < L1) {
+                        const std::size_t next_headless =
+                            pf_headless && !slots ? strix::prefill_headless::headless_chunks(
+                                                        L + 1, kLayers, static_cast<unsigned>(m), L1 == kLayers,
+                                                        taps_on || check_prompt_outputs)
+                                                  : 0U;
+                        if (next_headless < m)
+                            next_bytes = strix::xport::exchange_payload_bytes(next_fmt, N[next_headless], kHidden);
+                    }
+                    send(c, 1, L, o, next_bytes);
                 }
                 c0 += span;
                 continue;
@@ -863,7 +881,21 @@ const float* Engine::Impl::run_unit(std::span<const UnitMember> unit, bool slots
             jit_count(L, false);
             for (std::size_t sm = 0; sm < span; ++sm) {
                 use(c0 + sm);
-                send(c0 + sm, 1, L, O[sm]);
+                const std::size_t c = c0 + sm;
+                const auto next_fmt = packed ? pf_fmt : strix::xport::ExchangeFormat::f32;
+                std::size_t next_bytes = 0;
+                if (c + 1 < m) {
+                    next_bytes = strix::xport::exchange_payload_bytes(next_fmt, N[c + 1], kHidden);
+                } else if (L + 1 < L1) {
+                    const std::size_t next_headless =
+                        pf_headless && !slots ? strix::prefill_headless::headless_chunks(
+                                                    L + 1, kLayers, static_cast<unsigned>(m), L1 == kLayers,
+                                                    taps_on || check_prompt_outputs)
+                                              : 0U;
+                    if (next_headless < m)
+                        next_bytes = strix::xport::exchange_payload_bytes(next_fmt, N[next_headless], kHidden);
+                }
+                send(c, 1, L, O[sm], next_bytes);
             }
             c0 += span;
         }

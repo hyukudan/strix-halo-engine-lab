@@ -63,7 +63,7 @@ void Engine::Impl::layers_forward_seqpar(std::span<const Row> rows, unsigned n_l
         normed[i] = false;
         // Restore all rows before KDA recurrence, MLA/KV writes, router or
         // any TP column projection. Absolute positions/cache layouts stay intact.
-        seqpar_xch->start_gather(sp_xn, tile, i, half_stream, seqpar_xch->layer_image());
+        seqpar_xch->start_gather(sp_xn, tile, i, half_stream, seqpar_xch->layer_format());
     };
     auto post = [&](unsigned i) {
         const auto half_stream = seqpar_xch->compute(i);

@@ -110,15 +110,15 @@ struct PrefillPolicy {
 // --profile fast or turbo, the block formats turbo; a baseline refuses both.
 inline constexpr strix::xport::PairWireBinding kPrefillWire{
     .engine = "minimax", .env = "STRIX_MINIMAX_XPORT_FMT", .formats = strix::xport::kPairJoinFormats};
-// STRIX_MM_DECODE_WIRE_BF16 = 0 | 1 (unset: 1 under --profile fast / turbo with the baseline off, else 0): the wire format of the TP2 decode joins (the attention and the MoE
-// half-sum of every layer through the decode exchanger), bound to the shared pair adapter (xport/pair_exchange_adapter
-// .hpp): 1 selects its bf16 row (FAST class, the same RNE operands as the prefill joins), admitted by resolve_pair_wire
-// (FAST / TURBO, baseline off). The identity prefix differs from kPrefillWire: the decode join is a separate numerical
-// choice with its own identity, "minimax-decode-xjoin-bf16-rne-v1".
+// STRIX_MM_DECODE_WIRE_BF16 = 0 | 1 (unset: bf16 under --profile fast, i8b64 under --profile turbo, else f32;
+// STRIX_TP2_WIRE_INT8=1 selects i8b64 under turbo and =0 drops turbo back to bf16): the wire format of the TP2 decode
+// joins (the attention and the MoE half-sum of every layer through the decode exchanger), bound to the shared pair
+// adapter (xport/pair_exchange_adapter.hpp).
 inline constexpr strix::xport::PairWireBinding kDecodeWire{
     .engine = "minimax-decode", .env = "STRIX_MM_DECODE_WIRE_BF16",
-    .formats = std::span<const strix::xport::PairWireCapability>(strix::xport::kPairJoinFormats, 1)};
+    .formats = std::span<const strix::xport::PairWireCapability>(strix::xport::kPairJoinFormats, 2)};
 inline constexpr std::string_view kDecodeWireIdentity = "minimax-decode-xjoin-bf16-rne-v1";
+inline constexpr std::string_view kDecodeWireInt8Identity = "minimax-decode-xjoin-i8b64-maxabs-v1";
 // The one resolution of the decode wire (startup check, engine binding, effective config). Throws
 // std::invalid_argument for a value other than 0 / 1 and for an explicit 1 outside FAST / TURBO or under a baseline.
 strix::xport::PairWire decode_wire(const Lookup& env);

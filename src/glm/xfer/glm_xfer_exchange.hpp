@@ -23,6 +23,14 @@
 
 namespace strix::glm::xfer {
 
+// Resolved wire format of the sequence-parallel per-layer AG/RS exchanges: STRIX_TP2_WIRE_INT8=1 selects i8b64,
+// STRIX_GLM_PF_WIRE_BF16=1 selects bf16, otherwise exact f32.
+[[nodiscard]] inline strix::xport::ExchangeFormat prefill_wire_format() {
+    if (prefill_wire_int8()) return strix::xport::ExchangeFormat::i8b64;
+    if (prefill_wire_bf16()) return strix::xport::ExchangeFormat::bf16;
+    return strix::xport::ExchangeFormat::f32;
+}
+
 // Prefill-only owner policy. The caller retires the ordinary exchange owner
 // before entry, and drains this one before returning to head/decode.
 class SeqparExchange {
@@ -44,12 +52,16 @@ public:
     void start_reduce_scatter(float* partial, SeqparRows tile, unsigned lane, hipStream_t producer);
     const float* finish_reduce_scatter(unsigned lane, hipStream_t consumer);
     void release_reduce_scatter(unsigned lane, hipStream_t consumer);
-    // `image` is the wire image of this gather: the per-layer AG passes layer_image(); final hidden gathers (LM head,
-    // MTP prompt cache, drafter seed) always pass fp32. A BF16 gather needs STRIX_GLM_PF_WIRE_BF16=1.
+    // `image` / `format` is the wire image of this gather: the per-layer AG passes layer_format(); final hidden gathers
+    // (LM head, MTP prompt cache, drafter seed) always pass fp32. Packed gathers need STRIX_GLM_PF_WIRE_BF16=1 or
+    // STRIX_TP2_WIRE_INT8=1.
     void start_gather(float* normalized, SeqparRows tile, unsigned lane, hipStream_t producer, pair::NormImage image);
+    void start_gather(float* normalized, SeqparRows tile, unsigned lane, hipStream_t producer,
+                      strix::xport::ExchangeFormat format);
     [[nodiscard]] pair::NormImage layer_image() const noexcept {
-        return side_.bf16 ? pair::NormImage::bf16 : pair::NormImage::fp32;
+        return side_.packed ? pair::NormImage::bf16 : pair::NormImage::fp32;
     }
+    [[nodiscard]] strix::xport::ExchangeFormat layer_format() const noexcept { return side_.wire_fmt; }
     void finish(unsigned lane, hipStream_t consumer);
     void complete() { channel_.drain(); }
     // BF16 wire verdict of one layer range: begin_wire() clears the pack counter (side queue idle), wire_verdict()
@@ -64,9 +76,10 @@ private:
         std::array<hipEvent_t, 2> ready{}, done{};
         std::array<hipEvent_t, 64> consumed{};
         hipEvent_t column = nullptr;
-        bool bf16 = prefill_wire_bf16();
-        strix::xport::hip::PackedInvalidCounter invalid{bf16};
-        std::uint16_t* wire_host = nullptr;  // AG BF16 images (coherent; the transport writes peer rows here)
+        strix::xport::ExchangeFormat wire_fmt = prefill_wire_format();
+        bool packed = wire_fmt != strix::xport::ExchangeFormat::f32;
+        strix::xport::hip::PackedInvalidCounter invalid{packed};
+        std::uint16_t* wire_host = nullptr;  // AG packed images (coherent; sized for bf16, also fits i8b64)
         std::uint16_t* wire_dev = nullptr;
         float* peer_dev = nullptr;           // RS peer partials widened for the mHC consumer
         float* normalized_host = nullptr;
