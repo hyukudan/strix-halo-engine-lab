@@ -32,6 +32,53 @@ __global__ void fractional_fragments(const float* x, float* packed, unsigned wid
         packed[rows * (width / 2) + grp * rows + row] = local_sum;
 }
 
+// Coalesced 16-row x 16-k_slice tiled fragment packer for prefill (rows % 16 == 0).
+// Eliminates power-of-two L2/DRAM bank conflicts from 8KB-strided fragment writes.
+__global__ void fractional_fragments_tiled(const float* x, float* packed, unsigned width, unsigned rows) {
+    __shared__ uint4 lds[16][16][2];
+    const unsigned tid = threadIdx.x;
+    const unsigned r_in = tid / 16;
+    const unsigned k_in = tid % 16;
+    const unsigned row_base = blockIdx.x * 16;
+    const unsigned grp = blockIdx.y;
+    const unsigned row = row_base + r_in;
+    const unsigned base_in = (row * (width / 256) + grp) * 256 + k_in * 16;
+    constexpr unsigned perm[16] = {0, 4, 1, 5, 2, 6, 3, 7, 8, 12, 9, 13, 10, 14, 11, 15};
+    using Fragment = _Float16 __attribute__((ext_vector_type(16)));
+    Fragment a;
+    float local_sum = 0.0F;
+#pragma unroll
+    for (unsigned i = 0; i < 16; ++i) {
+        const _Float16 h = static_cast<_Float16>(x[base_in + perm[i]]);
+        a[i] = h;
+        local_sum += static_cast<float>(h);
+    }
+    uint4 v[2];
+    __builtin_memcpy(v, &a, sizeof(a));
+    lds[k_in][r_in][0] = v[0];
+    lds[k_in][r_in][1] = v[1];
+#pragma unroll
+    for (int d = 8; d; d >>= 1)
+        local_sum += __shfl_xor(local_sum, d, 16);
+    if (k_in == 0)
+        packed[rows * (width / 2) + grp * rows + row] = local_sum;
+    __syncthreads();
+    const unsigned k_out = tid / 16;
+    const unsigned r_out = tid % 16;
+    const unsigned k_slice = grp * 16 + k_out;
+    uint4* dst = reinterpret_cast<uint4*>(packed + (k_slice * rows + row_base + r_out) * 8);
+    dst[0] = lds[k_out][r_out][0];
+    dst[1] = lds[k_out][r_out][1];
+}
+
+inline void launch_fractional_fragments(const float* x, float* packed, unsigned width, unsigned rows, hipStream_t stream) {
+    if (rows >= 16 && (rows % 16) == 0) {
+        fractional_fragments_tiled<<<dim3(rows / 16, width / 256), 256, 0, stream>>>(x, packed, width, rows);
+    } else {
+        fractional_fragments<<<rows * (width / 256), 16, 0, stream>>>(x, packed, width);
+    }
+}
+
 // Algebraic group-scaled INT4 WMMA:
 //   sum(x * ((q + offset) * scale))
 //     = scale * (sum(x * (q + 16)) + (offset - 16) * sum(x))
@@ -39,22 +86,25 @@ __global__ void fractional_fragments(const float* x, float* packed, unsigned wid
 // shift + mask + OR 0x4C004C00 with no LUT or byte-plane permutes.
 // Grid maps blockIdx.x to row panels and blockIdx.y to column tiles so
 // co-scheduled row blocks share weight lines in MALL/L2.
-template<unsigned Panels=1, unsigned Waves=1, bool MultiPart=false, bool Tail=true>
+template<unsigned Panels=1, unsigned Waves=1, bool MultiPart=false, bool Tail=true, bool Accumulate=false>
 __global__ void fractional_wmma(const unsigned* codes, const __half* scales,
                                 const __half* offsets, const float* input, float* output,
-                                unsigned width, unsigned rows, unsigned parts, bool round) {
+                                unsigned width, unsigned rows, unsigned parts, bool round,
+                                unsigned part_idx=0) {
 #if defined(__gfx1151__)
     using Fragment = _Float16 __attribute__((ext_vector_type(16)));
     using Acc = float __attribute__((ext_vector_type(8)));
     using Words = unsigned __attribute__((ext_vector_type(4)));
-    if constexpr (!MultiPart) parts = 1;
     const unsigned lane = threadIdx.x % 32, half_id = lane / 16;
     const unsigned col = (blockIdx.y * Waves + threadIdx.x / 32) * 16 + lane % 16;
-    const unsigned n = gridDim.y * Waves * 16, k = width / parts;
+    const unsigned n = gridDim.y * Waves * 16;
+    const unsigned k = MultiPart ? (width / parts) : (parts > 1 ? (width / parts) : width);
     const unsigned first = blockIdx.x * Panels * 16;
     const float* x_sums = input + rows * (width / 2);
     Acc total[Panels]{};
-    for (unsigned p = 0; p < parts; ++p) {
+    const unsigned p_begin = MultiPart ? 0U : part_idx;
+    const unsigned p_end = MultiPart ? parts : (part_idx + 1U);
+    for (unsigned p = p_begin; p < p_end; ++p) {
         Acc sum[Panels]{};
         const unsigned base = (p * n + col) * k;
 #pragma clang loop unroll(disable)
@@ -176,11 +226,13 @@ __global__ void fractional_wmma(const unsigned* codes, const __half* scales,
 #pragma unroll
         for (unsigned i = 0; i < 8; ++i) {
             const unsigned r = first + 16 * m + 2 * i + half_id;
-            const float result = total[m][i];
-            if constexpr (!Tail)
+            if constexpr (!Tail) {
+                const float result = Accumulate ? (output[r * n + col] + total[m][i]) : total[m][i];
                 output[r * n + col] = round ? scalar_float::bf16_round(result) : result;
-            else if (r < rows)
+            } else if (r < rows) {
+                const float result = Accumulate ? (output[r * n + col] + total[m][i]) : total[m][i];
                 output[r * n + col] = round ? scalar_float::bf16_round(result) : result;
+            }
         }
     }
 #endif
@@ -208,9 +260,19 @@ inline void launch_fractional_wmma(const unsigned* codes, const __half* scales,
                     codes, scales, offsets, input, output, width, rows, parts, round);
         }
     };
-    if (rows >= 128 && parts == 1 && (rows % 128) == 0) {
-        fractional_wmma<8, 4, false, false><<<dim3(rows / 128, n / 64), 128, 0, stream>>>(
-            codes, scales, offsets, input, output, width, rows, parts, round);
+    if (rows >= 128 && (rows % 128) == 0 && parts == 1) {
+        if (n <= 256) {
+            fractional_wmma<2, 1, false, false, false><<<dim3(rows / 32, n / 16), 32, 0, stream>>>(
+                codes, scales, offsets, input, output, width, rows, 1, round, 0);
+        } else {
+            fractional_wmma<8, 4, false, false, false><<<dim3(rows / 128, n / 64), 128, 0, stream>>>(
+                codes, scales, offsets, input, output, width, rows, 1, round, 0);
+        }
+    } else if (rows >= 128 && (rows % 128) == 0 && parts == 2) {
+        fractional_wmma<8, 4, false, false, false><<<dim3(rows / 128, n / 64), 128, 0, stream>>>(
+            codes, scales, offsets, input, output, width, rows, 2, false, 0);
+        fractional_wmma<8, 4, false, false, true><<<dim3(rows / 128, n / 64), 128, 0, stream>>>(
+            codes, scales, offsets, input, output, width, rows, 2, round, 1);
     } else if (rows >= 32) {
         launch.template operator()<4>();
     } else {

@@ -606,9 +606,9 @@ int main() try {
     check(hipGetDeviceProperties(&prop,device));
     if (std::string_view(prop.gcnArchName).starts_with("gfx1151")) {
         // Compare both part layouts on exactly representable operands,
-        // including a partial row tile and an unrounded TP output.
+        // including a partial row tile, full 128-row tile, and unrounded TP output.
         constexpr unsigned cols=64, width=512;
-        for (unsigned rows : {1U,2U,3U,4U,5U,6U,7U,8U,9U,10U,11U,12U,13U,14U,15U,16U,65U}) {
+        for (unsigned rows : {1U,2U,3U,4U,5U,6U,7U,8U,9U,10U,11U,12U,13U,14U,15U,16U,65U,128U}) {
             auto* dots=buffer<float>(rows*cols*2);
             auto* packed=buffer<float>(rows*width);
             auto* rounded=buffer<float>(rows*cols+1);
@@ -618,7 +618,7 @@ int main() try {
             for (unsigned parts : {1U,2U}) {
                 strix::weight::packed_four_tile<false,1><<<dim3(cols/4,rows),128,0,stream>>>(
                     reinterpret_cast<uint4*>(codes),scales,offsets,1,x,dots,width,parts,false);
-                strix::weight::fractional_fragments<<<rows*width/256,16,0,stream>>>(x,packed,width);
+                strix::weight::launch_fractional_fragments(x,packed,width,rows,stream);
                 strix::weight::launch_fractional_wmma(
                     codes,scales,offsets,packed,dots+rows*cols,width,rows,parts,false,cols,stream);
                 strix::weight::launch_fractional_wmma(
@@ -659,6 +659,35 @@ int main() try {
             check(hipFree(rounded));
             check(hipFree(packed));
             check(hipFree(dots));
+        }
+        // Verify gfx1151 WMMA FP16 prefill attention vs scalar causal_gate across
+        // full causal and sliding-window ring-wrapped geometries (including non-64 tail).
+        {
+            constexpr unsigned w_rows=69, w_heads=4, w_kv=2, w_slots=131;
+            auto* w_start=buffer<unsigned>(1);
+            auto* w_cache=buffer<__half>(w_slots*w_kv*256);
+            auto* w_q=buffer<float>(w_rows*w_heads*128);
+            auto* w_ref=buffer<float>(w_rows*w_heads*128);
+            auto* w_gate=buffer<float>(w_rows*w_heads*128);
+            for (unsigned i=0; i<w_slots*w_kv*256; ++i)
+                w_cache[i]=__float2half(float(int(i%47)-23)*0.03125F);
+            for (unsigned window : {0U,37U}) {
+                *w_start=window ? 125U : 55U;
+                for (unsigned i=0; i<w_rows*w_heads*128; ++i) {
+                    w_q[i]=w_ref[i]=float(int(i%31)-15)*0.0625F;
+                    w_gate[i]=float(int(i%19)-9)*0.125F;
+                }
+                op::causal_gate<<<dim3(w_heads,w_rows),32,0,stream>>>(
+                    w_ref,w_gate,w_cache,w_start,w_slots,window,w_heads,w_kv);
+                op::causal_gate_wmma<<<dim3(w_heads,(w_rows+63)/64),128,0,stream>>>(
+                    w_q,w_gate,w_cache,w_start,w_slots,window,w_heads,w_kv,w_rows);
+                check(hipStreamSynchronize(stream));
+                for (unsigned i=0; i<w_rows*w_heads*128; ++i)
+                    if (!(std::abs(w_q[i]-w_ref[i])<=0.004F))
+                        throw std::runtime_error("gfx1151 causal_gate_wmma mismatch");
+            }
+            for (void* p : std::initializer_list<void*>{w_start,w_cache,w_q,w_ref,w_gate})
+                check(hipFree(p));
         }
     }
 #endif
