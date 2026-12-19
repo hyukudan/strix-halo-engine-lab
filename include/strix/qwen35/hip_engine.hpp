@@ -9,6 +9,7 @@
 //   independent of the row count).
 // Home: specific (model layer composition: qwen35 GDN/attention interleave); every kernel is shared (backend core).
 #include "strix/token_sampling.hpp"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -30,6 +31,7 @@ namespace strix::pair { struct PairHello; }
 namespace strix::pair::tp { struct LoopTraffic; }
 namespace strix::spec { class DraftRows; }
 namespace strix::core { struct LoopSpec; struct LoopPlan; struct LoopAdapterPack; struct ThinkingRows; }
+namespace strix::vision { struct ImagePromptPlan; }
 
 namespace strix::qwen35 {
 
@@ -255,6 +257,11 @@ public:
     void import_packed_slot(std::uint32_t slot, std::uint32_t rows, std::span<const std::byte> state);
     void reset_slot(std::uint32_t slot);
     void release_slot(std::uint32_t slot);
+    // Opt-in image prompt override for one packed slot (BF16 rows splice + KV-aligned M-RoPE positions for rows below
+    // plan.override_until(1)). Call after reset_slot(slot); cleared on release_slot(slot). Text-only slots are untouched.
+    void bind_slot_image(std::uint32_t slot, const vision::ImagePromptPlan& plan,
+                         const std::array<std::uint8_t, 32>& rotary_axis);
+    void clear_slot_image(std::uint32_t slot);
     void forward_slots(std::span<const session::SlotRows> groups, std::span<const std::uint32_t> tokens,
                        std::uint32_t eager, std::span<std::uint32_t> top);
     void commit_slots(std::span<const std::uint32_t> keep);

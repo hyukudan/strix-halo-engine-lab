@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <concepts>
 #include <cstddef>
+#include <functional>
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
@@ -187,6 +188,18 @@ public:
                 .max_rows_per_pass = rows, .max_members_per_pass = prompt_members_};
     }
 
+    [[nodiscard]] bool supports_embed_rows() const override { return static_cast<bool>(embed_binder_); }
+    void bind_lane_embeds(std::uint32_t lane, std::shared_ptr<const session::EmbedTable> table) override {
+        if (!embed_binder_) {
+            CohortBackend::bind_lane_embeds(lane, std::move(table));
+            return;
+        }
+        if (lane_embeds_.empty()) lane_embeds_.resize(slots_);
+        lane_embeds_.at(lane) = std::move(table);
+    }
+    using EmbedBinder = std::function<void(std::uint32_t slot, const std::shared_ptr<const session::EmbedTable>&)>;
+    void set_embed_binder(EmbedBinder binder) { embed_binder_ = std::move(binder); }
+
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
         const CohortPrompt prompt{lane, tokens, first};
         prefill_group(std::span(&prompt, 1));
@@ -248,8 +261,13 @@ private:
         if (decode_rows != tokens.size() || tokens.size() != top.size() || groups_.empty())
             throw std::invalid_argument("packed cohort tokens do not match the groups");
         ids_.insert(ids_.end(), tokens.begin(), tokens.end());
-        for (const auto& prompt : prompts)
+        for (const auto& prompt : prompts) {
             if (prompt.first) engine_.reset_slot(prompt.lane);
+            if (embed_binder_ && prompt.first) {
+                const auto& table = prompt.lane < lane_embeds_.size() ? lane_embeds_[prompt.lane] : empty_embed_;
+                embed_binder_(prompt.lane, table);
+            }
+        }
         if constexpr (requires { engine_.set_serial_score_demand(true); }) {
             // Serial decode has one group. The replica protocol carries reads_scores on both ranks.
             if (groups.size() == 1U && prompts.empty()) engine_.set_serial_score_demand(groups.front().reads_scores);
@@ -363,6 +381,7 @@ public:
 
     void release(std::uint32_t lane) override {
         starts_.at(lane) = kAbsent;
+        if (lane < lane_embeds_.size()) lane_embeds_[lane].reset();
         engine_.release_slot(lane);
     }
 
@@ -384,6 +403,9 @@ private:
     std::vector<std::uint32_t> discard_counts_;
     Drafts drafts_;
     std::vector<typename Drafts::Staged> staged_;
+    EmbedBinder embed_binder_;
+    std::vector<std::shared_ptr<const session::EmbedTable>> lane_embeds_;
+    std::shared_ptr<const session::EmbedTable> empty_embed_;
 
     void append(std::uint32_t lane, std::uint32_t rows, std::uint32_t limit) {
         if (lane >= slots_ || starts_[lane] != kAbsent || rows == 0 || rows > limit - packed_rows_)

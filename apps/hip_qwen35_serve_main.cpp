@@ -1,3 +1,9 @@
+#if defined(STRIX_QWEN_VISION_SERVE)
+#include "qwen/vision/qwen_image_binding.hpp"
+#include "qwen/vision/qwen_serve_vision.hpp"
+#include "strix/vision/encoder.hpp"
+#include "strix/vision/image_prompt.hpp"
+#endif
 #include "strix/env_flags.hpp"
 #include "strix/gguf_reader.hpp"
 #include "strix/model_content_hash.hpp"
@@ -32,6 +38,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 
 namespace {
@@ -44,6 +51,7 @@ void stop(int) { stopping.store(true, std::memory_order_relaxed); }
 
 struct Options : sv::PackedServeOptions {
     std::string prompt_u32;
+    std::string vision;  // --vision FILE: Qwen3.8-27B BF16 safetensors (model.visual.*) or GGUF mmproj
     q::HipEngineOptions engine;
     sv::PrefillGroupPolicy prompt_groups;
     std::uint32_t pair_cut = 0, prefix_cache_mb = 0, max_tokens = 4096;
@@ -88,6 +96,7 @@ Options parse(int argc, char** argv) {
                      return width;
                  }, o.prefill)) {}
         else if (flag == "--prompt-u32") sv::read_prompt_path(o.prompt_u32, next());
+        else if (flag == "--vision") o.vision = next();
         else if (flag == "--max-tokens") {
             o.max_tokens = number(next());
             if (!o.max_tokens) throw std::invalid_argument("--max-tokens must be positive");
@@ -186,14 +195,34 @@ sv::CohortConfig schedule(Backend& backend, const q::HipEngine& engine, const Op
 
 class DenseService final : public sv::SessionService {
 public:
+#if defined(STRIX_QWEN_VISION_SERVE)
+    struct ImagePlanEntry {
+        std::uint64_t request_id = 0;
+        strix::vision::ImagePromptPlan plan;
+    };
+    struct ImagePlanState {
+        std::unordered_map<const strix::session::EmbedTable*, ImagePlanEntry> plans;
+        std::unordered_map<std::uint64_t, const strix::session::EmbedTable*> by_request;
+        std::unique_ptr<strix::qwen_vision::ServeVisionStack> stack;
+    };
+#endif
+
     explicit DenseService(const Options& o)
         : spec_(q::resolve_hip_dense_spec(o.model, o.spec, !o.draft)),
           tokenizer_(sv::BpeTokenizer::load_gguf(o.model)), engine_(load(o, spec_)),
+#if defined(STRIX_QWEN_VISION_SERVE)
+          vision_(init_vision(o)),
+#endif
           backend_(*engine_, o.slots, o.engine.packed_rows, o.engine.max_positions,
                    Drafts::Declared{q::HipEngine::mtp_max_rows(), strix::model_data::qwen3_8_27b::drafter::arms}),
           queue_(64),
-          session_(queue_, backend_, schedule(backend_, *engine_, o, spec_), q::dense_packed_job_hooks(engine_->vocab())),
-          api_(api_config(o), tokenizer_, queue_, o.engine.max_positions, backend_.supports_final_logits()) {}
+          session_(queue_, backend_, schedule(backend_, *engine_, o, spec_), make_hooks(o)),
+          api_(api_config(o), tokenizer_, queue_, o.engine.max_positions, backend_.supports_final_logits()) {
+#if !defined(STRIX_QWEN_VISION_SERVE)
+        if (!o.vision.empty())
+            throw std::invalid_argument("--vision: built without the Qwen vision serving libraries");
+#endif
+    }
 
     sv::SessionRuntime& runtime() override { return session_.runtime(); }
     bool stop_requested() const noexcept override { return stopping.load(std::memory_order_relaxed); }
@@ -216,6 +245,74 @@ private:
         return engine;
     }
 
+    sv::CohortSessionHooks make_hooks(const Options& o) {
+        auto hooks = q::dense_packed_job_hooks(engine_->vocab());
+#if defined(STRIX_QWEN_VISION_SERVE)
+        if (vision_) {
+            hooks.embed_rows = true;
+            const auto max_positions = o.engine.max_positions;
+            hooks.prepare = [prev = std::move(hooks.prepare), state = vision_.get(), max_positions](
+                                const sv::GenerationJob& job, sv::CohortRequest& request) {
+                if (prev) prev(job, request);
+                if (!job.embeds) return;
+                auto plan = strix::vision::plan_image_prompt(
+                    job.prompt, job.embeds, strix::qwen_vision::qwen38_27b_image_prompt_binding(), max_positions);
+                state->plans[job.embeds.get()] = {request.id, std::move(plan)};
+                state->by_request[request.id] = job.embeds.get();
+            };
+            hooks.withdraw = [state = vision_.get()](std::uint64_t request_id) {
+                const auto it = state->by_request.find(request_id);
+                if (it == state->by_request.end()) return;
+                state->plans.erase(it->second);
+                state->by_request.erase(it);
+            };
+            backend_.set_embed_binder([engine = engine_.get(), state = vision_.get()](
+                                          std::uint32_t slot, const std::shared_ptr<const strix::session::EmbedTable>& table) {
+                if (!table) {
+                    engine->clear_slot_image(slot);
+                    return;
+                }
+                const auto it = state->plans.find(table.get());
+                if (it == state->plans.end()) {
+                    engine->clear_slot_image(slot);
+                    return;
+                }
+                engine->bind_slot_image(slot, it->second.plan, strix::qwen_vision::qwen38_27b_rotary_axis());
+                state->by_request.erase(it->second.request_id);
+                state->plans.erase(it);
+            });
+        }
+#else
+        (void)o;
+#endif
+        return hooks;
+    }
+
+#if defined(STRIX_QWEN_VISION_SERVE)
+    std::unique_ptr<ImagePlanState> init_vision(const Options& o) {
+        if (o.vision.empty()) return {};
+        auto state = std::make_unique<ImagePlanState>();
+        sv::media::Limits limits;
+        state->stack = strix::qwen_vision::make_qwen38_serve_vision_stack(
+            o.vision, [tok = tokenizer_](const std::string& text) { return tok->encode(text); },
+            engine_->config().hidden, limits,
+            [](const strix::vision::EncoderConfig& c, const strix::vision::EncoderWeights& w)
+                -> std::unique_ptr<strix::vision::EncoderBackend> {
+                std::string why;
+                if (!strix::vision::hip_supported(c, &why))
+                    throw std::runtime_error("--vision: tower not supported on the device: " + why);
+                strix::vision::EncoderOptions opt;
+                opt.packed_cell_projector = true;
+                auto e = std::make_unique<strix::vision::Encoder>(c, opt);
+                e->load(w);
+                return e;
+            },
+            true);
+        std::cerr << "Qwen dense vision on (" << state->stack->encoder->arithmetic() << " tower)" << std::endl;
+        return state;
+    }
+#endif
+
     sv::ApiConfig api_config(const Options& o) {
         sv::ApiConfig config;
         session_.configure_api(config);
@@ -224,10 +321,19 @@ private:
         q::hip_packed.bind(config, *tokenizer_);
         config.default_max_tokens = o.max_tokens;
         config.request_timings = true;
+        bool has_vision = false;
+#if defined(STRIX_QWEN_VISION_SERVE)
+        if (vision_ && vision_->stack) {
+            config.vision.adapters = {vision_->stack->bridge};
+            config.vision.on_epoch = [](std::uint64_t) {};
+            has_vision = true;
+        }
+#endif
         config.capabilities_extra = [cohort = std::move(config.capabilities_extra), mixed = o.mixed, draft = !spec_.speculation_off,
                                      mtp = engine_->has_mtp(), paged = o.engine.packed_paged_kv,
                                      lane_spec = !spec_.speculation_off && strix::envcfg::flag("STRIX_QWEN_LANE_SPEC", false),
-                                     group_rows = backend_.prompt_group_capacity().burst_rows](sv::Json& value) {
+                                     group_rows = backend_.prompt_group_capacity().burst_rows,
+                                     has_vision](sv::Json& value) {
             cohort(value);
             value.set("scheduler", "cohort");
             value.set("mixed_prefill", mixed);
@@ -235,6 +341,7 @@ private:
             value.set("prefill_group_rows", sv::Json(static_cast<std::uint64_t>(group_rows)));
             value.set("drafter", !draft ? "off" : mtp ? "mtp+context" : "context");
             value.set("lane_speculation", lane_spec);
+            value.set("vision", has_vision);
         };
         return config;
     }
@@ -242,6 +349,9 @@ private:
     const q::HipDenseSpecPlan spec_;
     std::shared_ptr<const sv::BpeTokenizer> tokenizer_;
     std::unique_ptr<q::HipEngine> engine_;
+#if defined(STRIX_QWEN_VISION_SERVE)
+    std::unique_ptr<ImagePlanState> vision_;
+#endif
     Backend backend_;
     sv::GenerationQueue queue_;
     sv::CohortSession session_;
@@ -496,7 +606,7 @@ void serve_serial(const Options& options, const sv::LoopCliSetup& loop, const q:
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--help") {
-            std::cout << "strix-hip-qwen35-serve --model FILE [--slots N] [--packed-rows 16|32|64] [--context N] [--bind ADDRESS] [--port N]"
+            std::cout << "strix-hip-qwen35-serve --model FILE [--vision FILE] [--slots N] [--packed-rows 16|32|64] [--context N] [--bind ADDRESS] [--port N]"
                          " [--no-draft] [--no-mtp | --mtp auto|off|FILE] [--separate-prefill] [--linear-kv] [--group-rows N] [--trace-steps]\n"
                          "Looped depth (one serial lane): [--profile exact|fast|quality] [--loop N|auto] --loop-spec MODEL.toml"
                          " [--loop-adapter FILE] [--loop-think OPEN,CLOSE|off] [--wide N|--wide-exact N]"
@@ -536,6 +646,8 @@ int main(int argc, char** argv) {
         std::signal(SIGINT, stop);
         std::signal(SIGTERM, stop);
         if (loop.looped()) {
+            if (!options.vision.empty())
+                throw std::invalid_argument("--vision is supported on the single-device packed serve route only");
             strix::profile::Inputs inputs;
             inputs.profile = tier;
             const auto arithmetic = q::resolve_hip_loop_arithmetic(loop, inputs, options.prefill, options.kv);
@@ -558,6 +670,8 @@ int main(int argc, char** argv) {
             if (spec.speculation_off) serve_serial<true>(options, loop, arithmetic, spec, std::move(tokenizer));
             else serve_serial<false>(options, loop, arithmetic, spec, std::move(tokenizer));
         } else if (options.tensor_pair) {
+            if (!options.vision.empty())
+                throw std::invalid_argument("--vision is supported on the single-device packed serve route only");
             if (options.slots != 1U || options.engine.packed_paged_kv || options.draft ||
                 options.engine.packed_rows != q::HipEngine::max_rows() ||
                 (options.spec.mtp != "auto" && options.spec.mtp != "off"))
@@ -565,6 +679,8 @@ int main(int argc, char** argv) {
                                             "and the native packed width, without an MTP asset");
             serve_serial<false>(options, loop, {}, {}, std::move(tokenizer));
         } else if (pair) {
+            if (!options.vision.empty())
+                throw std::invalid_argument("--vision is supported on the single-device packed serve route only");
             serve_pair(options);
         } else {
             DenseService service(options);

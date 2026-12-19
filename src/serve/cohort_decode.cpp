@@ -2588,6 +2588,7 @@ void CohortDecoder::admit() {
         }
         if (!l.request.traits.empty()) backend_.bind_lane(index, l.request.id, l.request.traits);
         if (l.request.embeds) backend_.bind_lane_embeds(index, l.request.embeds);
+        else if (backend_.supports_embed_rows()) backend_.bind_lane_embeds(index, {});
         if (!l.request.cache_conversation.empty())
             backend_.bind_cache_conversation(index, l.request.cache_conversation, l.request.retain);
         if (l.sampler) backend_.bind_sampler(index, l.sampler);
@@ -3379,6 +3380,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     const bool chunked_capable = fwd.enabled() && mixed_budget != 0U;
     const auto active_lanes = chunked_capable ? live() : 0U;
     const auto mixed_prompt_eligible = [&](const Lane& lane) {
+        if (lane.request.embeds) return false;
         // A phase-program piece is a solo prefill call: a lane whose last prompt token is its first decode row
         // (no prefill_emits_first) rides as well, its first id coming from the decode program as solo.
         if (phase_programs && ((!lane.whole && backend_.prefill_emits_first()) || lane.sampler || lane.pass_selects ||
@@ -3426,7 +3428,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             const auto& l = lanes_[i];
             if (!l || l->prompt_left() == 0) continue;
             const auto rows = l->prompt_left();
-            const bool fresh = l->prompt_read == l->prompt_start && rows <= fwd.prompt_rows && !l->needs_prefix_checkpoint();
+            const bool fresh = !l->request.embeds && l->prompt_read == l->prompt_start && rows <= fwd.prompt_rows && !l->needs_prefix_checkpoint();
             const bool group_candidate = group_before_ride && fresh && l->prompt_start == 0 &&
                 rows <= (rolling ? arena_rows : capacity.burst_rows) &&
                 rows <= capacity.member_rows && rows < config_.prompt_group.short_rows;
