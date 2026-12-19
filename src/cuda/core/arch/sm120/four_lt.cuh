@@ -30,7 +30,7 @@ public:
         if (op) cublasLtMatmulDescDestroy(op);
         if (handle) cublasLtDestroy(handle);
     }
-    void prepare(unsigned n,unsigned k,unsigned rows,const void* ws,const void* xs,size_t bytes) {
+    void prepare(unsigned n,unsigned k,unsigned rows,const void* ws,const void* xs,size_t bytes,unsigned stride=0) {
         if (handle) throw std::logic_error("FP4 plan already initialized");
         check(cublasLtCreate(&handle));
         check(cublasLtMatmulDescCreate(&op,CUBLAS_COMPUTE_32F,CUDA_R_32F));
@@ -38,18 +38,21 @@ public:
             check(cublasLtMatmulDescSetAttribute(op,field,&value,sizeof(value)));
         };
         set(CUBLASLT_MATMUL_DESC_TRANSA,CUBLAS_OP_T);
-        set(CUBLASLT_MATMUL_DESC_A_SCALE_MODE,CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3);
-        set(CUBLASLT_MATMUL_DESC_B_SCALE_MODE,CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3);
-        set(CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,ws);
-        set(CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,xs);
-        check(cublasLtMatrixLayoutCreate(&w,CUDA_R_4F_E2M1,k,n,k));
-        check(cublasLtMatrixLayoutCreate(&x,CUDA_R_4F_E2M1,k,rows,k));
-        check(cublasLtMatrixLayoutCreate(&y,CUDA_R_16BF,n,rows,n));
+        if (!stride) {
+            set(CUBLASLT_MATMUL_DESC_A_SCALE_MODE,CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3);
+            set(CUBLASLT_MATMUL_DESC_B_SCALE_MODE,CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3);
+            set(CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,ws);
+            set(CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,xs);
+        }
+        const auto operand=stride ? CUDA_R_16BF : CUDA_R_4F_E2M1;
+        check(cublasLtMatrixLayoutCreate(&w,operand,k,n,k));
+        check(cublasLtMatrixLayoutCreate(&x,operand,k,rows,k));
+        check(cublasLtMatrixLayoutCreate(&y,CUDA_R_16BF,n,rows,stride?stride:n));
         check(cublasLtMatmulPreferenceCreate(&pref));
         check(cublasLtMatmulPreferenceSetAttribute(pref,CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,&bytes,sizeof(bytes)));
         int found=0;
         check(cublasLtMatmulAlgoGetHeuristic(handle,op,w,x,y,y,pref,1,&choice,&found));
-        if (!found) throw std::runtime_error("No FP4 TN algorithm");
+        if (!found) throw std::runtime_error("No packed TN algorithm");
     }
     void bind_weight_scales(const void* ptr) {
         check(cublasLtMatmulDescSetAttribute(op,CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,&ptr,sizeof(ptr)));
@@ -73,6 +76,84 @@ static __global__ void widen_output(const __nv_bfloat16* src,float* dst) {
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     dst[i]=__bfloat162float(src[i]);
 }
+
+// A block expands complete scale groups. Panels of split matrices are
+// consecutive in storage, but adjacent along K in the reusable TN operand.
+static __global__ void expand_stripe(const unsigned* codes,const __half* scales,const __half* offsets,
+                                     uint4* dst,unsigned panel_words,unsigned parts,unsigned channels) {
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    unsigned src=i+blockIdx.y*channels*panel_words;
+    unsigned word=codes[src];
+    float scale=__half2float(scales[src/32]),offset=__half2float(offsets[src/32]);
+    uint4 packed{};
+    auto pair=[&](unsigned v) {
+        auto lo=__float2bfloat16_rn((float(v&15)+offset)*scale);
+        auto hi=__float2bfloat16_rn((float((v>>4)&15)+offset)*scale);
+        return unsigned(__bfloat16_as_ushort(lo))|(unsigned(__bfloat16_as_ushort(hi))<<16);
+    };
+    packed=make_uint4(pair(word),pair(word>>8),pair(word>>16),pair(word>>24));
+    unsigned row=i/panel_words;
+    dst[(row*parts+blockIdx.y)*panel_words+i%panel_words]=packed;
+}
+
+static __global__ void narrow_input(const float* src,__nv_bfloat16* dst) {
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    dst[i]=__float2bfloat16_rn(src[i]);
+}
+
+class FractionalLtRows {
+    struct Plan {
+        FourLt lt;
+        unsigned stripe;
+    };
+    std::map<std::pair<unsigned,unsigned>,Plan> plans;
+    unsigned rows;
+    void* work=nullptr;
+    __nv_bfloat16 *weights,*input,*output;
+    static constexpr size_t budget=32U<<20;
+    static constexpr size_t elements=64U<<20;
+public:
+    FractionalLtRows(const FractionalLtRows&)=delete;
+    FractionalLtRows& operator=(const FractionalLtRows&)=delete;
+    FractionalLtRows(unsigned count,std::initializer_list<std::pair<unsigned,unsigned>> shapes) : rows(count) {
+        size_t in=0,out=0;
+        for (auto [n,k]:shapes) {
+            if (!rows || rows%128 || !k || k%256 || !n || n%128 || 128ULL*k>elements)
+                throw std::invalid_argument("fractional TN extent");
+            auto& plan=plans[{n,k}];
+            unsigned stripe=n;
+            while (size_t(stripe)*k>elements || n%stripe) stripe-=128;
+            plan.stripe=stripe;
+            plan.lt.prepare(stripe,k,rows,nullptr,nullptr,budget,n);
+            in=std::max(in,size_t(rows)*k);
+            out=std::max(out,size_t(rows)*n);
+        }
+        auto status=cudaMalloc(&work,budget+(elements+in+out)*sizeof(__nv_bfloat16));
+        if (status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+        weights=static_cast<__nv_bfloat16*>(work)+budget/sizeof(__nv_bfloat16);
+        input=weights+elements;
+        output=input+in;
+    }
+    ~FractionalLtRows() { cudaFree(work); }
+    bool project(const unsigned* codes,const void* scales,const __half* offsets,const float* src,float* dst,
+                 unsigned n,unsigned k,unsigned count,unsigned parts,cudaStream_t stream) {
+        if (count!=rows || (parts!=1 && parts!=2) || k%(256*parts)) return false;
+        auto it=plans.find({n,k});
+        if (it==plans.end()) return false;
+        auto& plan=it->second;
+        narrow_input<<<rows*k/256,256,0,stream>>>(src,input);
+        unsigned panel=k/parts;
+        for (unsigned j=0;j<n;j+=plan.stripe) {
+            unsigned base=j*panel;
+            expand_stripe<<<dim3(plan.stripe*panel/2048,parts),256,0,stream>>>(
+                codes+base/8,static_cast<const __half*>(scales)+base/256,offsets+base/256,
+                reinterpret_cast<uint4*>(weights),panel/8,parts,n);
+            plan.lt.run(weights,input,output+j,work,stream);
+        }
+        widen_output<<<rows*n/256,256,0,stream>>>(output,dst);
+        return true;
+    }
+};
 
 // One owner per stream. Prepare descriptors and transient storage before
 // recording graphs. Replays share scratch but never a mutable descriptor.
@@ -117,11 +198,8 @@ public:
             for (auto& entry:shape.second) cudaFree(entry.second);
         cudaFree(work);
     }
-    bool project(const void* weights,const void* scales,const void* act,const void* blocks,float* out,
-                 unsigned n,unsigned k,unsigned count,float global,cudaStream_t stream) {
-        if (count!=rows) return false;
-        auto it=plans.find({n,k});
-        if (it==plans.end()) return false;
+    unsigned* prepare_scales(const void* scales,unsigned n,unsigned k,cudaStream_t stream) {
+        if (!plans.contains({n,k})) return nullptr;
         auto& cache=tiled[{n,k}];
         auto found=cache.find(scales);
         unsigned* view=ws;
@@ -146,6 +224,14 @@ public:
             }
             tile_scales<<<n/128*(k/64),128,0,stream>>>(static_cast<const unsigned*>(scales),view,k/64);
         }
+        return view;
+    }
+    bool project(const void* weights,const void* scales,const void* act,const void* blocks,float* out,
+                 unsigned n,unsigned k,unsigned count,float global,cudaStream_t stream) {
+        if (count!=rows) return false;
+        auto it=plans.find({n,k});
+        if (it==plans.end()) return false;
+        auto view=prepare_scales(scales,n,k,stream);
         it->second.bind_weight_scales(view);
         tile_scales<<<rows/128*(k/64),128,0,stream>>>(static_cast<const unsigned*>(blocks),xs,k/64);
         it->second.run(weights,act,bf,work,stream,global);

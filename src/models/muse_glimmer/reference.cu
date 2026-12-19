@@ -7,6 +7,7 @@
 #include "cuda/core/arch/sm120/four_prefill.cuh"
 #include "cuda/core/arch/sm120/four_lt.cuh"
 #include "cuda/core/arch/sm120/gqa_rows.cuh"
+#include "strix/exec/cuda_prompt_graph.hpp"
 #include <cstdio>
 #endif
 #include "spec/dflash/packed_step.hpp"
@@ -35,7 +36,11 @@ namespace df = spec::dflash;
 using Vec = std::vector<float>;
 using Tokens = std::vector<std::uint32_t>;
 constexpr unsigned hidden = 6656, vocab = 202048, block = 16;
+#ifdef STRIX_PACKED_ROWS_SM120
+constexpr unsigned prompt_tile = 1024;
+#else
 constexpr unsigned prompt_tile = 256;
+#endif
 constexpr unsigned scratch = moe_prompt_pass::reserved_rows(prompt_tile+16,prompt_tile);
 constexpr auto root = "model.language_model.";
 
@@ -308,12 +313,10 @@ class Engine final : public serve::GenerationEngine, public df::Target {
 #if defined(__HIPCC__)
         dist::MappedReduction::Graph direct_plain, direct_single, direct_four, direct_verify, direct_speculative, direct_spec_four;
 #endif
-#ifdef STRIX_PACKED_ROWS_SM120
-        std::unique_ptr<strix::cuda::core::nvfp4::sm120::FourLtRows> lt;
-#endif
         gpu::BasicStepGraph<> plain, single, verify, speculative, propose;
         gpu::BasicStepGraph<> verify_four, selector_graph, prompt_graph;
 #ifdef STRIX_PACKED_ROWS_SM120
+        exec::CudaPromptGraph library_prompt;
         gpu::Buffer<strix::cuda::core::sm120::PartialAttention> partial;
         // The combined graph writes draft IDs into the command buffer. Keep
         // it distinct from a target-only replay at the same width.
@@ -334,6 +337,37 @@ class Engine final : public serve::GenerationEngine, public df::Target {
     WindowPrices prices_{};
 #if defined(__HIPCC__)
     std::unique_ptr<dist::MappedReduction> mapped_;
+#endif
+#ifdef STRIX_PACKED_ROWS_SM120
+    using PackedPlan=strix::cuda::core::nvfp4::sm120::FourLtRows;
+    using FractionalPlan=strix::cuda::core::nvfp4::sm120::FractionalLtRows;
+    std::unique_ptr<PackedPlan> lt_;
+    std::unique_ptr<FractionalPlan> fractional_;
+    void prepare_prompt() {
+        if (!device_target_ || !wide_ || !tensor_) return;
+        const std::initializer_list<std::pair<unsigned,unsigned>> shapes{
+            {4096,hidden},{256,hidden},{hidden,4096},{19968,hidden},{hidden,19968},{hidden,5*hidden},{1024,hidden}};
+        if (!plan_.nvfp4) {
+            fractional_.reset(new FractionalPlan(prompt_tile,shapes));
+            return;
+        }
+        lt_.reset(new PackedPlan(prompt_tile,shapes));
+        if (packed_draft_) {
+            lt_->prepare_scales(packed_draft_->tensor("fc.weight_scale").data(),hidden,5*hidden,stream_.get());
+            for (unsigned l=0;l<5;++l) {
+                auto prefix="layers."+std::to_string(l)+".self_attn.";
+                for (auto role:{"k_proj","v_proj"})
+                    lt_->prepare_scales(packed_draft_->tensor(prefix+role+".weight_scale").data(),1024,hidden,stream_.get());
+            }
+        }
+        for (const auto& [name,file]:plan_.tensors) {
+            if (!name.ends_with("_proj.weight_scale") || !name.starts_with(root)) continue;
+            const auto view=model_.tensor(name);
+            unsigned k=name.ends_with(".o_proj.weight_scale") ? 4096 :
+                       name.ends_with(".down_proj.weight_scale") ? 19968 : hidden;
+            lt_->prepare_scales(view.data(),static_cast<unsigned>(view.size()*16/k),k,stream_.get());
+        }
+    }
 #endif
     std::unique_ptr<Workspace> work_;
 
@@ -359,7 +393,7 @@ class Engine final : public serve::GenerationEngine, public df::Target {
         };
         auto outer = [&](const std::string& name) { return nv ? scales_.at(name+".weight_scale_2") : 1.F; };
         auto linear = [&](const std::string& name, float* src, float* dst, unsigned width,
-                          unsigned n, bool split=false, bool assistant_matrix=false, unsigned count=0) {
+                          unsigned n, bool split=false, bool assistant_matrix=false, unsigned count=0, bool reuse=false) {
             if (!count) count=rows;
             auto& matrix=assistant_matrix?*packed_draft_:model_;
             auto& globals=assistant_matrix?draft_scales_:scales_;
@@ -371,9 +405,9 @@ class Engine final : public serve::GenerationEngine, public df::Target {
             if (global>0 && n%64==0 && width%64==0) {
                 auto packed=reinterpret_cast<unsigned char*>(input_.data());
                 auto blocks=packed+count*width/2;
-                strix::cuda::core::nvfp4::sm120::pack_groups<<<(count*width/2+127)/128,128,0,stream>>>(
+                if (!reuse) strix::cuda::core::nvfp4::sm120::pack_groups<<<(count*width/2+127)/128,128,0,stream>>>(
                     src,packed,blocks,count*width/2,global);
-                if (w.lt && w.lt->project(matrix.tensor(name+".weight").data(),
+                if (lt_ && lt_->project(matrix.tensor(name+".weight").data(),
                     matrix.tensor(name+".weight_scale").data(),packed,blocks,dst,n,width,count,
                     global*globals.at(name+".weight_scale_2"),stream)) return;
                 strix::cuda::core::nvfp4::sm120::project_four<true>(
@@ -397,13 +431,16 @@ class Engine final : public serve::GenerationEngine, public df::Target {
 #endif
             if (!assistant_matrix && (!nv || global>0)) {
                 unsigned group = nv ? 16 : width;
-                op::quantize<<<count*width/group,nv?16:256,0,stream>>>(src,input_.data(),group,global,nullptr,nullptr,remote);
+                if (!reuse) op::quantize<<<count*width/group,nv?16:256,0,stream>>>(src,input_.data(),group,global,nullptr,nullptr,remote);
                 src=input_.data();
             }
             auto codes = reinterpret_cast<const uint4*>(matrix.tensor(name+(nv?".weight":".weight_packed")).data());
             auto scale = matrix.tensor(name+".weight_scale").data();
 #ifdef STRIX_PACKED_ROWS_SM120
             if (tensor_ && !nv && n%64==0 && width%(split?512:256)==0) {
+                if (fractional_ && fractional_->project(reinterpret_cast<const unsigned*>(codes),scale,
+                    reinterpret_cast<const __half*>(matrix.tensor(name+".weight_offset").data()),
+                    src,dst,n,width,count,split?2:1,stream)) return;
                 strix::cuda::core::nvfp4::sm120::project_four<false>(
                     reinterpret_cast<const unsigned*>(codes),scale,
                     reinterpret_cast<const __half*>(matrix.tensor(name+".weight_offset").data()),
@@ -597,9 +634,12 @@ class Engine final : public serve::GenerationEngine, public df::Target {
                 const auto att=prefix+"self_attn.";
                 norm(prefix+"input_layernorm");
                 linear(att+"q_proj",y,w.q.data(),hidden,heads*128);
-                linear(att+"k_proj",y,w.k.data(),hidden,kv*128);
-                linear(att+"v_proj",y,w.v.data(),hidden,kv*128);
-                linear(att+"gate_proj",y,w.gate.data(),hidden,heads*128);
+                // All four projections consume the same normalized rows.
+                // Tensor FP4 uses the same dynamic unit outside the MLP.
+                const bool reuse=tensor_ && !peer_;
+                linear(att+"k_proj",y,w.k.data(),hidden,kv*128,false,false,0,reuse);
+                linear(att+"v_proj",y,w.v.data(),hidden,kv*128,false,false,0,reuse);
+                linear(att+"gate_proj",y,w.gate.data(),hidden,heads*128,false,false,0,reuse);
                 op::norm<<<rows*heads,128,0,stream>>>(w.q.data(),w.q.data(),nullptr,128,1e-5F,false,false,3.87F);
                 op::norm<<<rows*kv,128,0,stream>>>(w.k.data(),w.k.data(),nullptr,128,1e-5F,false,false,1);
                 unsigned capacity=layer.window ? layer.window+scratch : w.capacity;
@@ -634,7 +674,7 @@ class Engine final : public serve::GenerationEngine, public df::Target {
                 norm(prefix+"post_attention_layernorm",true);
                 norm(prefix+"pre_feedforward_layernorm");
                 linear(prefix+"mlp.gate_proj",y,w.gate.data(),hidden,ff);
-                linear(prefix+"mlp.up_proj",y,w.up.data(),hidden,ff);
+                linear(prefix+"mlp.up_proj",y,w.up.data(),hidden,ff,false,false,0,reuse && !nv);
                 op::swiglu<<<rows*ff/256,256,0,stream>>>(w.gate.data(),w.up.data());
                 linear(prefix+"mlp.down_proj",w.gate.data(),y,ff,hidden,true);
                 norm(prefix+"post_feedforward_layernorm",true);
@@ -681,7 +721,12 @@ class Engine final : public serve::GenerationEngine, public df::Target {
             if (!peer_)
                 launched=(plain?w.plain:proposals?w.speculative:rows==1?w.single:w.verify).try_launch_resident(stream,rows,step,block);
         }
-        if (!peer_ && !proposals && (rows==4 || rows==prompt_tile))
+#ifdef STRIX_PACKED_ROWS_SM120
+        if (!peer_ && !proposals && tensor_ && rows==prompt_tile)
+            launched=w.library_prompt.try_launch(stream,step);
+        else
+#endif
+        if (!peer_ && !proposals && (rows==4 || rows==256))
             launched=(rows==4?w.verify_four:w.prompt_graph).try_launch_resident(stream,rows,step,rows);
 #ifdef STRIX_PACKED_ROWS_SM120
         if (!peer_ && rows>1 && rows<block && (proposals || rows!=4)) {
@@ -689,7 +734,7 @@ class Engine final : public serve::GenerationEngine, public df::Target {
             launched=graph.try_launch_resident(stream,rows,step,block);
         }
 #endif
-        if (launched && rows==prompt_tile) ++prompt_launches_;
+        if (launched && rows>block) ++prompt_launches_;
         if (launched) ++graph_launches_;
         else step();
         if (!rank_) gpu::copy(result.data(),w.result.data(),result.size()*sizeof(unsigned),gpu::device_to_host,stream);
@@ -843,12 +888,18 @@ public:
                         if (!(f>0 && std::isfinite(f))) throw std::invalid_argument("invalid draft scale "+name);
                         draft_scales_[name]=f;
                     }
+#ifdef STRIX_PACKED_ROWS_SM120
+                prepare_prompt();
+#endif
                 return;
             }
             Resident packed(draft_checkpoint(draft,plan_.nvfp4));
             shared_draft_ = std::make_shared<DraftWeights>(packed,config,plan_.nvfp4);
             draft_ = std::make_unique<df::Drafter>(config,std::make_unique<DraftView>(*shared_draft_),*this);
         }
+#ifdef STRIX_PACKED_ROWS_SM120
+        prepare_prompt();
+#endif
     }
 
     explicit Engine(const Engine& first)
@@ -864,6 +915,9 @@ public:
         draft_config_=first.draft_config_;
         draft_scales_=first.draft_scales_;
         if (first.peer_) throw std::invalid_argument("TP2 reference supports one slot");
+#ifdef STRIX_PACKED_ROWS_SM120
+        prepare_prompt();
+#endif
         if (first.draft_) draft_ = std::make_unique<df::Drafter>(first.draft_->config(),
             std::make_unique<DraftView>(*shared_draft_),*this);
     }
@@ -913,13 +967,6 @@ public:
             if (!prices_[1]) need=std::max(need,static_cast<unsigned>(job.prompt.size())+block);
             if (!work_ || work_->capacity<need) work_=std::make_unique<Workspace>(std::max(4096U,need),bool(packed_draft_),wmma_,tensor_);
         }
-#ifdef STRIX_PACKED_ROWS_SM120
-        if (device_target_ && wide_ && tensor_ && plan_.nvfp4 && job.prompt.size()>=prompt_tile && !work_->lt) {
-            using Plans=strix::cuda::core::nvfp4::sm120::FourLtRows;
-            work_->lt.reset(new Plans(prompt_tile,{{4096,hidden},{256,hidden},{hidden,4096},
-                {19968,hidden},{hidden,19968},{hidden,5*hidden},{1024,hidden}}));
-        }
-#endif
         if (packed_draft_) {
             if (job.stop_tokens.size()>vocab) throw std::invalid_argument("too many stop tokens");
             Tokens stops{static_cast<unsigned>(job.stop_tokens.size())};
@@ -964,7 +1011,7 @@ public:
         unsigned pos = 0, pending = 0, suffix_rows=0;
         while (pos<prompt.size()) {
             const unsigned left=static_cast<unsigned>(prompt.size())-pos;
-            const unsigned count = device_target_ && wide_ ? moe_prompt_pass::next_pass(left,prompt_tile)
+            const unsigned count = device_target_ && wide_ ? moe_prompt_pass::next_pass(left,tensor_ ? prompt_tile : 256U)
                                                            : std::min(block,left);
             pending = forward(prompt.subspan(pos,count),pos).back();
             if (draft_) draft_->append_context(taps_,count);
