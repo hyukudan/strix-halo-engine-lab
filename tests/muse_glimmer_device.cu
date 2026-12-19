@@ -882,6 +882,144 @@ int main() try {
             for (void* p : std::initializer_list<void*>{x_ref,y_ref,x_fus,y_fus,w1,w2,p_ref,p_fus})
                 check(hipFree(p));
         }
+        // Verify column-split fused INT8 and BF16 mapped norm_residual_prenorm (width=6656, K=0,2,3,4).
+        {
+            constexpr unsigned c_rows=4, c_w=6656;
+            auto* x_orig=buffer<float>(c_rows*c_w);
+            auto* ya=buffer<float>(c_rows*c_w);
+            auto* yb=buffer<float>(c_rows*c_w);
+            auto* x_ref=buffer<float>(c_rows*c_w);
+            auto* y_ref=buffer<float>(c_rows*c_w);
+            auto* x_got=buffer<float>(c_rows*c_w);
+            auto* y_got=buffer<float>(c_rows*c_w);
+            auto* y_sum=buffer<float>(c_rows*c_w);
+            auto* w1=buffer<unsigned short>(c_w);
+            auto* w2=buffer<unsigned short>(c_w);
+            auto* p_ref=buffer<float>(c_rows);
+            auto* p_got=buffer<float>(c_rows);
+            for (unsigned i=0; i<c_rows*c_w; ++i) {
+                x_orig[i]=float(int((i*17)%131)-65)*0.03125F;
+                ya[i]=float(int((i*23)%127)-63)*0.03125F;
+                yb[i]=float(int((i*31)%113)-56)*0.025F;
+            }
+            for (unsigned j=0; j<c_w; ++j) {
+                w1[j]=static_cast<unsigned short>(strix::weight::scalar_float::f2u(float(int(j%19)-9)*0.0625F)>>16);
+                w2[j]=static_cast<unsigned short>(strix::weight::scalar_float::f2u(float(int(j%23)-11)*0.0625F)>>16);
+            }
+            const unsigned total_groups=(c_rows*c_w)/256U;
+            const unsigned total_i8_wire=strix::dist::int8_g256_floats(c_rows*c_w)+256U;
+            const unsigned total_bf16_wire=(c_rows*c_w)/2U+256U;
+            auto* la_i8=buffer<float>(total_i8_wire);
+            auto* rb_i8=buffer<float>(total_i8_wire);
+            auto* la_b16=buffer<float>(total_bf16_wire);
+            auto* rb_b16=buffer<float>(total_bf16_wire);
+            auto* tmp_a=buffer<float>(c_rows*c_w);
+            auto* tmp_b=buffer<float>(c_rows*c_w);
+
+            // Reference INT8 (single contiguous)
+            strix::dist::pack_int8_g256<<<total_groups,64,0,stream>>>(ya,la_i8,total_groups);
+            strix::dist::pack_int8_g256<<<total_groups,64,0,stream>>>(yb,rb_i8,total_groups);
+            strix::dist::sum_mapped_int8_g256<<<total_groups,64,0,stream>>>(la_i8,rb_i8,y_sum,total_groups);
+            std::memcpy(x_ref,x_orig,c_rows*c_w*sizeof(float));
+            check(hipStreamSynchronize(stream));
+            op::norm_residual_prenorm<<<c_rows,256,0,stream>>>(y_sum,x_ref,w1,w2,c_w,1e-8F,1e-5F,p_ref);
+            check(hipStreamSynchronize(stream));
+
+            for (unsigned k : {2U, 3U, 4U}) {
+                unsigned widths[4]{};
+                if (k==2U) { widths[0]=3328U; widths[1]=3328U; }
+                else if (k==3U) { widths[0]=2304U; widths[1]=2304U; widths[2]=2048U; }
+                else { widths[0]=1792U; widths[1]=1792U; widths[2]=1536U; widths[3]=1536U; }
+                strix::dist::ColChunks cc{};
+                cc.count=k;
+                unsigned col_off=0U, f_off=0U;
+                for (unsigned c=0U; c<k; ++c) {
+                    const unsigned cw=widths[c];
+                    cc.floats_off[c]=f_off;
+                    cc.vec_off[c]=col_off/4U;
+                    cc.vec_end[c]=(col_off+cw)/4U;
+                    cc.chunk_grps[c]=(c_rows*cw)/256U;
+                    for (unsigned r=0U; r<c_rows; ++r) {
+                        std::memcpy(tmp_a+std::size_t{r}*cw, ya+std::size_t{r}*c_w+col_off, cw*sizeof(float));
+                        std::memcpy(tmp_b+std::size_t{r}*cw, yb+std::size_t{r}*c_w+col_off, cw*sizeof(float));
+                    }
+                    strix::dist::pack_int8_g256<<<cc.chunk_grps[c],64,0,stream>>>(tmp_a,la_i8+f_off,cc.chunk_grps[c]);
+                    strix::dist::pack_int8_g256<<<cc.chunk_grps[c],64,0,stream>>>(tmp_b,rb_i8+f_off,cc.chunk_grps[c]);
+                    check(hipStreamSynchronize(stream));
+                    const unsigned wf=strix::dist::int8_g256_floats(c_rows*cw);
+                    f_off+=(wf+15U)&~15U;
+                    col_off+=cw;
+                }
+                std::memcpy(x_got,x_orig,c_rows*c_w*sizeof(float));
+                strix::dist::sum_mapped_int8_cols_norm_residual_prenorm<<<c_rows,256,0,stream>>>(
+                    la_i8,rb_i8,cc,x_got,y_got,w1,w2,c_w,1e-8F,1e-5F,p_got);
+                check(hipStreamSynchronize(stream));
+                for (unsigned i=0; i<c_rows*c_w; ++i) {
+                    if (!(std::abs(x_ref[i]-x_got[i])<=1e-3F) || !(std::abs(y_sum[i]-y_got[i])<=1e-3F))
+                        throw std::runtime_error("col-split INT8 fused norm mismatch");
+                }
+                for (unsigned r=0; r<c_rows; ++r) {
+                    if (!(std::abs(p_ref[r]-p_got[r])<=1e-3F))
+                        throw std::runtime_error("col-split INT8 fused norm peak mismatch");
+                }
+            }
+
+            // Reference BF16 (single contiguous): must be BITWISE IDENTICAL for k=0,2,3,4
+            strix::dist::pack_bf16<<<(c_rows*c_w/2U)/256U,256,0,stream>>>(ya,la_b16);
+            strix::dist::pack_bf16<<<(c_rows*c_w/2U)/256U,256,0,stream>>>(yb,rb_b16);
+            strix::dist::sum_mapped_bf16<<<(c_rows*c_w/2U)/256U,256,0,stream>>>(la_b16,rb_b16,y_sum);
+            std::memcpy(x_ref,x_orig,c_rows*c_w*sizeof(float));
+            check(hipStreamSynchronize(stream));
+            op::norm_residual_prenorm<<<c_rows,256,0,stream>>>(y_sum,x_ref,w1,w2,c_w,1e-8F,1e-5F,p_ref);
+            check(hipStreamSynchronize(stream));
+            // Check k=0 (contiguous)
+            {
+                strix::dist::ColChunks cc{};
+                std::memcpy(x_got,x_orig,c_rows*c_w*sizeof(float));
+                strix::dist::sum_mapped_bf16_cols_norm_residual_prenorm<<<c_rows,256,0,stream>>>(
+                    la_b16,rb_b16,cc,x_got,y_got,w1,w2,c_w,1e-8F,1e-5F,p_got);
+                check(hipStreamSynchronize(stream));
+                if (std::memcmp(x_ref,x_got,c_rows*c_w*sizeof(float))!=0 ||
+                    std::memcmp(y_sum,y_got,c_rows*c_w*sizeof(float))!=0 ||
+                    std::memcmp(p_ref,p_got,c_rows*sizeof(float))!=0)
+                    throw std::runtime_error("contiguous BF16 fused norm mismatch");
+            }
+            for (unsigned k : {2U, 3U, 4U}) {
+                unsigned widths[4]{};
+                if (k==2U) { widths[0]=3328U; widths[1]=3328U; }
+                else if (k==3U) { widths[0]=2304U; widths[1]=2304U; widths[2]=2048U; }
+                else { widths[0]=1792U; widths[1]=1792U; widths[2]=1536U; widths[3]=1536U; }
+                strix::dist::ColChunks cc{};
+                cc.count=k;
+                unsigned col_off=0U, f_off=0U;
+                for (unsigned c=0U; c<k; ++c) {
+                    const unsigned cw=widths[c];
+                    cc.floats_off[c]=f_off;
+                    cc.vec_off[c]=col_off/4U;
+                    cc.vec_end[c]=(col_off+cw)/4U;
+                    for (unsigned r=0U; r<c_rows; ++r) {
+                        std::memcpy(tmp_a+std::size_t{r}*cw, ya+std::size_t{r}*c_w+col_off, cw*sizeof(float));
+                        std::memcpy(tmp_b+std::size_t{r}*cw, yb+std::size_t{r}*c_w+col_off, cw*sizeof(float));
+                    }
+                    strix::dist::pack_bf16<<<(c_rows*cw/2U)/256U,256,0,stream>>>(tmp_a,la_b16+f_off);
+                    strix::dist::pack_bf16<<<(c_rows*cw/2U)/256U,256,0,stream>>>(tmp_b,rb_b16+f_off);
+                    check(hipStreamSynchronize(stream));
+                    const unsigned wf=(c_rows*cw)/2U;
+                    f_off+=(wf+15U)&~15U;
+                    col_off+=cw;
+                }
+                std::memcpy(x_got,x_orig,c_rows*c_w*sizeof(float));
+                strix::dist::sum_mapped_bf16_cols_norm_residual_prenorm<<<c_rows,256,0,stream>>>(
+                    la_b16,rb_b16,cc,x_got,y_got,w1,w2,c_w,1e-8F,1e-5F,p_got);
+                check(hipStreamSynchronize(stream));
+                if (std::memcmp(x_ref,x_got,c_rows*c_w*sizeof(float))!=0 ||
+                    std::memcmp(y_sum,y_got,c_rows*c_w*sizeof(float))!=0 ||
+                    std::memcmp(p_ref,p_got,c_rows*sizeof(float))!=0)
+                    throw std::runtime_error("col-split BF16 fused norm mismatch");
+            }
+            for (void* p : std::initializer_list<void*>{x_orig,ya,yb,x_ref,y_ref,x_got,y_got,y_sum,w1,w2,p_ref,p_got,la_i8,rb_i8,la_b16,rb_b16,tmp_a,tmp_b})
+                check(hipFree(p));
+        }
     }
 #endif
     check(GPU(GraphExecDestroy)(exec));
