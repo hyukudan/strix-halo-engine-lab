@@ -68,10 +68,11 @@ __global__ void store_heads(float* q, const float* k, const float* v, __half* ca
 // the accepted prefix is sufficient to roll back, even across ring wrap.
 // Keep each query's original online reduction order. A wave loads
 // one K,V pair for all Queries, masking each sliding window separately.
-template<unsigned Queries=1, unsigned Waves=1>
+template<unsigned Queries=1, unsigned Waves=1, bool Split=false>
 __global__ void causal_gate(float* q, const float* gate, const __half* cache,
                             const unsigned* start, unsigned capacity, unsigned window,
-                            unsigned heads, unsigned kv, unsigned noncausal=0) {
+                            unsigned heads, unsigned kv, unsigned noncausal=0,
+                            float* partial=nullptr) {
     constexpr unsigned tile=Waves==1 ? 1 : 16;
     __shared__ __half staged[tile][256];
     const unsigned base=blockIdx.y*Queries*Waves;
@@ -88,6 +89,12 @@ __global__ void causal_gate(float* q, const float* gate, const __half* cache,
         for (int d=0; d<4; ++d) a[r][d]=q[i+r*heads*128+32*d];
     }
     unsigned last=noncausal ? *start+noncausal-1 : begin+Waves*Queries-1;
+    if constexpr (Split) {
+        static_assert(Queries==1 && Waves==1);
+        unsigned span=(last-first+gridDim.z)/gridDim.z;
+        first+=blockIdx.z*span;
+        if (first+span-1<last) last=first+span-1;
+    }
     for (unsigned p=first; p<=last; ++p) {
         const unsigned slot=(p-first)%tile;
         const __half* pair;
@@ -135,8 +142,52 @@ __global__ void causal_gate(float* q, const float* gate, const __half* cache,
 #pragma unroll
         for (int d=0; d<4; ++d) {
             unsigned col=i+r*heads*128+32*d;
+            if constexpr (Split) {
+                auto out=partial+((row*heads+h)*gridDim.z+blockIdx.z)*132;
+                out[t+32*d]=acc[r][d];
+                if (!t && !d) {
+                    out[128]=peak[r];
+                    out[129]=denom[r];
+                }
+                continue;
+            }
             q[col]=weight::scalar_float::bf16_round(acc[r][d]/denom[r]/(gate ? 1.F+expf(-gate[col]) : 1.F));
         }
     }
 }
+#if defined(__HIPCC__)
+// One wave merges up to 32 contiguous partitions. Empty tails have
+// zero mass. Broadcast the rescaled masses in fixed sequence order.
+inline constexpr unsigned gate_parts=32;
+inline constexpr unsigned gate_workspace=gate_parts*132;
+__global__ void combine_gate(float* q, const float* gate, const float* partial) {
+    unsigned lane=threadIdx.x, head=blockIdx.x;
+    partial+=head*gate_workspace;
+    float peak=partial[lane*132+128], top=peak;
+    for (unsigned d=16; d; d/=2) top=fmaxf(top,shuffle(top,d));
+    float scale=expf(peak-top);
+    float mass=partial[lane*132+129]*scale;
+    for (unsigned d=16; d; d/=2) mass+=shuffle(mass,d);
+    float sum[4]{};
+    for (unsigned p=0; p<gate_parts; ++p) {
+        float factor=__shfl(scale,p,32);
+#pragma unroll
+        for (unsigned d=0; d<4; ++d)
+            sum[d]+=partial[p*132+lane+32*d]*factor;
+    }
+#pragma unroll
+    for (unsigned d=0; d<4; ++d) {
+        unsigned col=head*128+lane+32*d;
+        q[col]=weight::scalar_float::bf16_round(sum[d]/mass/(gate ? 1.F+expf(-gate[col]) : 1.F));
+    }
+}
+
+inline void split_gate(float* q, const float* gate, const __half* cache, const unsigned* start,
+                       unsigned capacity, unsigned window, unsigned heads, unsigned kv,
+                       unsigned rows, float* partial, hipStream_t stream, unsigned noncausal=0) {
+    causal_gate<1,1,true><<<dim3(heads,rows,gate_parts),32,0,stream>>>(
+        q,gate,cache,start,capacity,window,heads,kv,noncausal,partial);
+    combine_gate<<<heads*rows,32,0,stream>>>(q,gate,partial);
+}
+#endif
 } // namespace strix::exec::dense_step

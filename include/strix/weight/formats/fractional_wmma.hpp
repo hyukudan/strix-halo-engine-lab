@@ -34,51 +34,90 @@ __global__ void fractional_wmma(const unsigned* codes, const __half* scales,
     const unsigned col=(blockIdx.x*Waves+threadIdx.x/32)*16+lane%16;
     const unsigned n=gridDim.x*Waves*16, k=width/parts;
     const unsigned first=blockIdx.y*Panels*16;
-    Acc sum[Panels]{};
+    Acc total[Panels]{};
     for (unsigned p=0; p<parts; ++p) {
+        // Match independently accumulated shards before the single epilogue.
+        Acc sum[Panels]{};
         const unsigned base=(p*n+col)*k;
 #pragma clang loop unroll(disable)
-        for (unsigned chunk=0; chunk<k; chunk+=64) {
+        for (unsigned chunk=0; chunk<k; chunk+=256) {
             unsigned group=(base+chunk)/256;
             float offset=__half2float(offsets[group]), scale=__half2float(scales[group]);
-            using Words = unsigned __attribute__((ext_vector_type(4)));
-            Words words;
-            __builtin_memcpy(&words,codes+(base+chunk)/8+half_id*4,sizeof(words));
+            // Decode each of the 16 possible nibbles once per group.
+            // Byte planes let each permute select four entries at a time.
+            unsigned table[2][4]{};
 #pragma unroll
-            for (unsigned u=0; u<4; ++u) {
-                unsigned c=chunk+16*u;
-                unsigned own_word=words[(2*u+half_id)%4];
-                unsigned peer_word=__builtin_amdgcn_permlanex16(
-                    0,words[(2*u+1-half_id)%4],0x76543210U,0xfedcba98U,false,false);
-                unsigned word=half_id==u/2 ? own_word : peer_word;
-                Fragment a,b,lo;
+            for (unsigned j=0; j<8; ++j) {
+                unsigned bits=scalar_float::f2u(scalar_float::bf16_round((float(j+half_id*8)+offset)*scale));
+                table[0][j/4]|=((bits>>16)&255)<<(8*(j%4));
+                table[1][j/4]|=(bits>>24)<<(8*(j%4));
+            }
 #pragma unroll
-                for (unsigned i=0; i<8; ++i) {
-                    float w=(float((word>>(4*i))&15)+offset)*scale;
-                    unsigned bits=scalar_float::f2u(w);
-                    unsigned own=(bits+0x7fffU+((bits>>16)&1U))>>16;
-                    unsigned other=__builtin_amdgcn_permlanex16(own,own,0x76543210U,0xfedcba98U,false,false);
-                    b[i]=half_id ? other : own;
-                    b[i+8]=half_id ? own : other;
+            for (unsigned h=0; h<2; ++h) {
+#pragma unroll
+                for (unsigned j=0; j<2; ++j) {
+                    unsigned own=table[h][j];
+                    unsigned peer=__builtin_amdgcn_permlanex16(own,own,0x76543210U,0xfedcba98U,false,false);
+                    table[h][j]=half_id ? peer : own;
+                    table[h][j+2]=half_id ? own : peer;
                 }
+            }
+#pragma clang loop unroll_count(Panels==1 ? 4 : 1)
+            for (unsigned tile=0; tile<256; tile+=64) {
+                using Words = unsigned __attribute__((ext_vector_type(4)));
+                Words words;
+                __builtin_memcpy(&words,codes+(base+chunk+tile)/8+half_id*4,sizeof(words));
+#pragma clang loop unroll_count(Panels==1 ? 4 : 2)
+                for (unsigned u=0; u<4; ++u) {
+                    unsigned c=chunk+tile+16*u;
+                    unsigned own_word=words[(2*u+half_id)%4];
+                    unsigned peer_word=__builtin_amdgcn_permlanex16(
+                        0,words[(2*u+1-half_id)%4],0x76543210U,0xfedcba98U,false,false);
+                    unsigned word=half_id==u/2 ? own_word : peer_word;
+                    Fragment a,b,lo;
 #pragma unroll
-                for (unsigned m=0; m<Panels; ++m) {
-                    unsigned row=first+m*16+lane%16;
-                    const float* x=input+(p*k+c)*rows+(row<rows ? row : 0)*16;
-                    __builtin_memcpy(&a,x,sizeof(a));
-                    __builtin_memcpy(&lo,x+8,sizeof(lo));
-                    sum[m]=__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a,b,sum[m]);
-                    sum[m]=__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(lo,b,sum[m]);
+                    for (unsigned pair=0; pair<2; ++pair) {
+                        unsigned idx=__builtin_amdgcn_perm(word>>4,word,pair ? 0x07030602U : 0x05010400U);
+                        unsigned sel=idx&0x07070707U;
+                        unsigned choose=0x03020100U | ((idx>>1)&0x04040404U);
+                        unsigned plane[2];
+#pragma unroll
+                        for (unsigned h=0; h<2; ++h) {
+                            auto t=table[h];
+                            unsigned l=__builtin_amdgcn_perm(t[1],t[0],sel);
+                            unsigned r=__builtin_amdgcn_perm(t[3],t[2],sel);
+                            plane[h]=__builtin_amdgcn_perm(r,l,choose);
+                        }
+#pragma unroll
+                        for (unsigned v=0; v<2; ++v) {
+                            unsigned own=__builtin_amdgcn_perm(plane[1],plane[0],v ? 0x07030602U : 0x05010400U);
+                            unsigned other=__builtin_amdgcn_permlanex16(own,own,0x76543210U,0xfedcba98U,false,false);
+                            unsigned low=half_id ? other : own, high=half_id ? own : other;
+                            __builtin_memcpy(reinterpret_cast<short*>(&b)+pair*4+v*2,&low,4);
+                            __builtin_memcpy(reinterpret_cast<short*>(&b)+8+pair*4+v*2,&high,4);
+                        }
+                    }
+#pragma unroll
+                    for (unsigned m=0; m<Panels; ++m) {
+                        unsigned row=first+m*16+lane%16;
+                        const float* x=input+(p*k+c)*rows+(row<rows ? row : 0)*16;
+                        __builtin_memcpy(&a,x,sizeof(a));
+                        __builtin_memcpy(&lo,x+8,sizeof(lo));
+                        sum[m]=__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a,b,sum[m]);
+                        sum[m]=__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(lo,b,sum[m]);
+                    }
                 }
             }
         }
+#pragma unroll
+        for (unsigned m=0; m<Panels; ++m) total[m]+=sum[m];
     }
 #pragma unroll
     for (unsigned m=0; m<Panels; ++m) {
 #pragma unroll
         for (unsigned i=0; i<8; ++i) {
             unsigned r=first+16*m+2*i+half_id;
-            float result=sum[m][i];
+            float result=total[m][i];
             if (r<rows) output[r*n+col]=round ? scalar_float::bf16_round(result) : result;
         }
     }

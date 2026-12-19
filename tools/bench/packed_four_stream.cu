@@ -121,7 +121,7 @@ int main(int argc,char** argv) try {
     if (argc==1) run<false,1>();
 #if defined(__HIPCC__)
     else if (argc==2 && std::string_view(argv[1])=="--wmma") {
-        run<false,1>();
+        run<false,1,false,true>();
         run<false,4,false,true>();
         run<false,8,false,true>();
         run<false,16,false,true>();

@@ -290,6 +290,8 @@ class Engine final : public serve::GenerationEngine, public df::Target {
             v{scratch*1024}, gate{scratch*19968}, up{scratch*19968}, taps{scratch*hidden*5};
         gpu::Buffer<float> filtered{scratch*hidden}, delta{block*1664}, selector{block*256}, unary{block*16};
         gpu::Buffer<unsigned> candidates{block*16}, failure{1};
+        gpu::Buffer<float> chunk_scores{15*df::packed::chunks*16};
+        gpu::Buffer<unsigned> chunk_ids{15*df::packed::chunks*16};
         gpu::Buffer<float> edges{15*16*16};
         // K-major fragment packing cannot alias the quantized input.
         gpu::Buffer<float> fragments;
@@ -387,7 +389,7 @@ class Engine final : public serve::GenerationEngine, public df::Target {
             } else {
 #if defined(__HIPCC__)
                 const unsigned parts=split && !peer_ ? 2 : 1;
-                if (wmma_ && count>=4 && n%64==0 && width%(256*parts)==0) {
+                if (wmma_ && count>0 && n%64==0 && width%(256*parts)==0) {
                     weight::fractional_fragments<<<count*width/256,16,0,stream>>>(src,w.fragments.data(),width);
                     weight::launch_fractional_wmma(
                         reinterpret_cast<const unsigned*>(codes),reinterpret_cast<const __half*>(scale),
@@ -430,7 +432,9 @@ class Engine final : public serve::GenerationEngine, public df::Target {
                 linear(name,src,dst,width,n,false,true,count);
             };
             auto dense = [&](const std::string& key, float* src, float* dst, unsigned n) {
-                df::packed::linear<<<dim3(n/4,count),128,0,stream>>>(bits(key),src,dst,hidden);
+                if (wmma_ && count%8==0)
+                    df::packed::linear<8><<<dim3(n/4,count/8),128,0,stream>>>(bits(key),src,dst,hidden);
+                else df::packed::linear<<<dim3(n/4,count),128,0,stream>>>(bits(key),src,dst,hidden);
             };
             auto normalize_draft = [&](const std::string& key, float* src, float* dst, unsigned heads=1) {
                 op::norm<<<count*heads,heads==1?256:128,0,stream>>>(src,dst,bits(key+".weight"),
@@ -468,6 +472,12 @@ class Engine final : public serve::GenerationEngine, public df::Target {
                 op::store_heads<<<dim3(heads+8,count),64,0,stream>>>(w.q.data(),w.k.data(),w.v.data(),
                     cache,w.command.data(),slots,heads,8,draft_config_.rope_theta,false);
                 if (context) continue;
+#if defined(__HIPCC__)
+                if (wmma_)
+                    op::split_gate(w.q.data(),nullptr,cache,w.command.data(),slots,2048,
+                        32,8,block,w.fragments.data(),stream,block);
+                else
+#endif
                 op::causal_gate<<<dim3(32,block),32,0,stream>>>(w.q.data(),nullptr,cache,
                     w.command.data(),slots,2048,32,8,block);
                 project_draft(att+"o_proj",w.q.data(),y,4096,hidden);
@@ -484,8 +494,13 @@ class Engine final : public serve::GenerationEngine, public df::Target {
             normalize_draft("norm",x,y);
             linear("lm_head",y,output_.data(),hidden,vocab,false,false,block);
             dense("candidate_selector.hidden_projection.weight",y,w.selector.data(),256);
-            df::packed::shortlist<<<block-1,256,0,stream>>>(output_.data(),vocab,plan_.multiplier,
-                plan_.cap,w.candidates.data(),w.unary.data());
+            if (wmma_) {
+                df::packed::shortlist<<<dim3(block-1,df::packed::chunks),256,0,stream>>>(
+                    output_.data(),vocab,plan_.multiplier,plan_.cap,w.chunk_ids.data(),w.chunk_scores.data());
+                df::packed::shortlist<true><<<block-1,256,0,stream>>>(w.chunk_scores.data(),
+                    df::packed::chunks*16,1,1,w.candidates.data(),w.unary.data(),w.chunk_ids.data(),w.failure.data());
+            } else df::packed::shortlist<<<block-1,256,0,stream>>>(output_.data(),vocab,plan_.multiplier,
+                plan_.cap,w.candidates.data(),w.unary.data(),nullptr,w.failure.data());
             if (!selector) df::packed::select_path<<<1,512,0,stream>>>(w.candidates.data(),w.unary.data(),w.selector.data(),
                 bits("candidate_selector.predecessor_codebook"),bits("candidate_selector.successor_codebook"),
                 w.command.data()+1);
@@ -493,17 +508,19 @@ class Engine final : public serve::GenerationEngine, public df::Target {
         if (selector) {
             // Export all predecessor-conditioned scores before drawing the first candidate.
             // A greedy predecessor path cannot supply q after a sampled branch.
-            auto prepare=[&] { assistant_step(false); };
-            if (!w.selector_graph.try_launch_resident(stream,block,prepare,block)) prepare();
             auto bits = [&](const char* key) {
                 return reinterpret_cast<const unsigned short*>(packed_draft_->tensor(key).data());
             };
             unsigned failure=0;
-            gpu::copy(w.failure.data(),&failure,sizeof(failure),gpu::host_to_device,stream);
             df::row_ops::EdgeScores edges{w.unary.data(),w.candidates.data(),w.selector.data()+256,
                 bits("candidate_selector.predecessor_codebook"),bits("candidate_selector.successor_codebook"),
                 ids.front(),vocab,16,256,0.F,false,w.edges.data(),w.failure.data()};
-            gpu::check(core::pointwise::elements(selector->edges.size(),edges,stream),"Muse selector");
+            auto prepare=[&] {
+                assistant_step(false);
+                df::packed::ResidentEdges resident{edges,w.command.data()+1};
+                gpu::check(core::pointwise::elements(selector->edges.size(),resident,stream),"Muse selector");
+            };
+            if (!w.selector_graph.try_launch_resident(stream,block,prepare,block)) prepare();
             gpu::copy(selector->ids.data(),w.candidates.data(),sizeof(selector->ids),gpu::device_to_host,stream);
             gpu::copy(selector->edges.data(),w.edges.data(),sizeof(selector->edges),gpu::device_to_host,stream);
             gpu::copy(&failure,w.failure.data(),sizeof(failure),gpu::device_to_host,stream);
@@ -546,7 +563,11 @@ class Engine final : public serve::GenerationEngine, public df::Target {
                 op::store_heads<<<dim3(heads+kv,rows),64,0,stream>>>(w.q.data(),w.k.data(),w.v.data(),
                     cache,w.command.data(),capacity,heads,kv,layer.theta,!nv && !layer.window);
 #if defined(__HIPCC__)
-                if (wide_ && rows>=16 && rows%16==0)
+                // Fragment storage is idle between projection launches.
+                if (wmma_ && rows<=block)
+                    op::split_gate(w.q.data(),w.gate.data(),cache,w.command.data(),capacity,
+                        layer.window,heads,kv,rows,w.fragments.data(),stream);
+                else if (wide_ && rows>=16 && rows%16==0)
                     op::causal_gate<4,4><<<dim3(heads,rows/16),128,0,stream>>>(w.q.data(),w.gate.data(),
                         cache,w.command.data(),capacity,layer.window,heads,kv);
                 else
