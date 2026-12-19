@@ -519,7 +519,6 @@ void XferExchange::boundary(const float* part, const float* X, const float* mix,
 
 bool XferExchange::fused_boundary_rows(const float* part, const float* X, const float* mix, float* Xout, unsigned* flags,
                                        unsigned rows, unsigned flag_stride, hipStream_t s) {
-    if (join_.packed()) return false;  // the engine runs reduce (packed join) + hc_expand
     boundary_rows(part, X, mix, Xout, flags, rows, flag_stride, s);
     return true;
 }
@@ -555,7 +554,6 @@ void XferExchange::split_head(unsigned rows, unsigned head_cols) {
 void XferExchange::boundary_rows(const float* part, const float* X, const float* mix, float* Xout, unsigned* flag,
                                   unsigned rows, unsigned flag_stride, hipStream_t s) {
     if (rows == 0 || rows > max_rows_) throw std::invalid_argument("glm xfer exchange: rows");
-    if (join_.packed()) throw std::logic_error("glm xfer exchange: fused boundary on a packed wire (use reduce + hc_expand)");
     const Tag tag{layer_ % 2 == 0 ? Kind::attn_sum : Kind::ffn_sum, static_cast<std::uint32_t>(layer_ / 2), step_};
     if (rows > frame_rows_ && produced_) throw std::logic_error("glm xfer exchange: chunked boundary needs a full local partial");
     chunks(rows).each([&](unsigned first, unsigned count) {
@@ -580,6 +578,35 @@ void XferExchange::boundary_chunk(const float* part, const float* X, const float
     const bool split = split_cols_ != 0;
     if (split && !produced) throw std::logic_error("glm xfer exchange: split slot taken but not used by the next boundary");
     split_cols_ = 0;
+    if (join_.packed()) {
+        if (produced || split) throw std::logic_error("glm xfer exchange: packed wire does not support producer slots");
+        const auto plan = join_.plan(x, rows, kHidden);
+        join_.send(x, plan, part, tag, fold_enabled());
+        if (use_bracket_) {
+            if (bracket_ == nullptr) ok(hipMalloc(reinterpret_cast<void**>(&bracket_), GlmSchedule::row_bytes(frame_rows_) * kHc), "bracket");
+            hc_bracket(X, mix, bracket_, rows, s);  // inside the wire window
+        }
+        const auto o = join_.receive(x, plan, kwait_);
+        const float* in = use_bracket_ ? bracket_ : X;
+        if (o.rank1 == nullptr) {  // folded FP32 slot (already rank 0 + rank 1)
+            RxView fv = kwait_ ? o.view : RxView{};
+            if (kwait_) fv.payload = o.rank0;
+            const float* peer = kwait_ ? nullptr : static_cast<const float*>(o.rank0);
+            if (use_bracket_) post_expand_bracket(in, mix, nullptr, peer, fv, rank_, Xout, flag, rows, s, flag_stride);
+            else post_expand(in, mix, nullptr, peer, fv, rank_, Xout, flag, rows, s, flag_stride);
+        } else if (o.format == strix::xport::ExchangeFormat::f32) {  // plan fell back to f32 for this chunk
+            const auto* local = static_cast<const float*>(rank_ == 0 ? o.rank0 : o.rank1);
+            const auto* peer = kwait_ ? nullptr : static_cast<const float*>(rank_ == 0 ? o.rank1 : o.rank0);
+            const RxView v = kwait_ ? o.view : RxView{};
+            if (use_bracket_) post_expand_bracket(in, mix, local, peer, v, rank_, Xout, flag, rows, s, flag_stride);
+            else post_expand(in, mix, local, peer, v, rank_, Xout, flag, rows, s, flag_stride);
+        } else {
+            const RxView v = kwait_ ? o.view : RxView{};
+            if (use_bracket_) post_expand_packed_bracket(o.format, in, mix, o.rank0, o.rank1, v, Xout, flag, rows, s, flag_stride);
+            else post_expand_packed(o.format, in, mix, o.rank0, o.rank1, v, Xout, flag, rows, s, flag_stride);
+        }
+        return;
+    }
     // STRIX_GLMX_FOLD=N (xport row fold): boundaries of at most N rows have their pair sum (R17, rank 0's partial
     // first) computed by the exchange progress thread; post_expand then reads one folded slot. Same bits.
     if (fold_enabled() && x.can_fold(bytes)) x.fold_next(strix::xport::RowFold::sum_f32);
