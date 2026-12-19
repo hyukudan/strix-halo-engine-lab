@@ -244,6 +244,8 @@ struct Rank {
     unsigned split_min_rows = 0, expert_first = 0, expert_end = 192, cache_limit = 64;
     unsigned w4a4_pair_min_rows = 0;
     std::uint64_t w4a4_pair_mask = 0, w4a4_pair_down = 0;
+    void* moe_tail = nullptr;
+    std::uint64_t moe_tail_bytes = 0;
     hipStream_t stream = nullptr;
     std::array<std::uint8_t, 40> labels{};
     Dev<float> sh_gate, sh_up, streams[2];

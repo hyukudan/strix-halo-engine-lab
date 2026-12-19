@@ -101,6 +101,20 @@ struct SampleWindow {
 };
 struct SampleWindows { SampleWindow windows[kMaxRows]; };
 
+struct CompactBonusFallback {
+    const Candidate* entries;
+    unsigned count;
+
+    STRIX_SPEC_ACCEPT_HD constexpr std::uint32_t operator()(unsigned, double draw) const {
+        double cumulative = 0;
+        for (unsigned j = 0; j < count; ++j) {
+            cumulative += entries[j].w;
+            if (draw < cumulative) return entries[j].id;
+        }
+        return entries[count - 1U].id;
+    }
+};
+
 __global__ void finish_sample_windows_kernel(SampleWindows batch, const Result* results,
                                              const Candidate* compact, spec::SampledWindowResult* output) {
     const auto& window = batch.windows[blockIdx.x];
@@ -115,14 +129,7 @@ __global__ void finish_sample_windows_kernel(SampleWindows batch, const Result* 
             spec::BonusSummary<8> summary{};
             for (unsigned j = 0; j < count; ++j) summary.observe(entries[j].id, entries[j].w);
             result.token = spec::deferred_bonus(&summary, 0, {true, true}, window.bonus_draw,
-                [&](unsigned, double draw) {
-                    double cumulative = 0;
-                    for (unsigned j = 0; j < count; ++j) {
-                        cumulative += entries[j].w;
-                        if (draw < cumulative) return entries[j].id;
-                    }
-                    return entries[count - 1U].id;
-                });
+                                                CompactBonusFallback{entries, count});
             result.flags = flag_done;
         }
         if ((result.flags & (flag_nonfinite | flag_host | flag_bad_draft | flag_done)) != flag_done) break;
