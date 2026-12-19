@@ -167,6 +167,7 @@ int main(int argc,char** argv) try {
         run<false,16,false,0,true>();
         run<false,64,false,0,true>();
         run<false,256,false,0,true>();
+        run<false,512,false,0,true>();
     }
 #endif
 #if defined(BENCH_NATIVE_FP4) && defined(STRIX_BENCH_CUBLASLT)
