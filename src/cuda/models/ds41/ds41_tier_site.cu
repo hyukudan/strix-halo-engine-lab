@@ -308,7 +308,7 @@ struct TierSite::Impl {
         ts_check(ts_dg_residency(c, units.data(), o.slots, &total), "span residency");
         for (unsigned i = 0; i < std::min(total, residents); ++i)
             protected_ids.at(units[i].gated).push_back(units[i].unit);
-        ring_width = std::min(s.experts, o.spare_slots / 4);
+        ring_width = std::min(s.experts, o.spare_slots * 3U / 4U);
         ts_check(ts_dg_set_budgets(c, 0, o.prefetch_per_layer, o.prefetch_per_token), "borrow prompt slots");
         for (unsigned l = 0; l < L; ++l) {
             const auto& ids = protected_ids[l];
@@ -738,6 +738,7 @@ struct TierSite::Impl {
 
         ss_file_identity expected{};
         int sources = 0;
+        bool has_secondary = false;
         if (native) {
             Handle<char*, ts_free> json;
             std::size_t length = 0;
@@ -749,7 +750,15 @@ struct TierSite::Impl {
                 return *value;
             };
             const auto& layers = field(root, "layers").as_array();
-            sources = static_cast<int>(field(root, "sources").size());
+            const auto& native_sources = field(root, "sources").as_array();
+            sources = static_cast<int>(native_sources.size());
+            for (const auto& file : native_sources) {
+                if (o.weight_read.has_secondary_utf8(field(file, "path").as_string())) {
+                    has_secondary = true;
+                    break;
+                }
+            }
+            if (!sources && !o.weight_read.weight_dirs.empty()) has_secondary = true;
             if (o.ooo_subset) {
                 if (o.verify_hash) throw std::invalid_argument("subset reads require whole-unit hash verification off");
                 const std::uint64_t codes = s.hidden*s.inter/2, scales = codes/16;
@@ -782,6 +791,7 @@ struct TierSite::Impl {
             expected = {key->device, key->file, o.source->size()};
             const std::string json = descriptor(reader, s, o.model, L, o.rot_lut_layer_offsets, o.source_strides, o.verify_hash ? o.source.get() : nullptr);
             ts_check(ts_desc_from_json(json.data(), json.size(), &desc.value), "descriptor");
+            has_secondary = o.weight_read.has_secondary(o.model);
         }
         const ts_desc* layout = native ? native : desc.value;
         // tiers (counts per layer): the first slots - spares distinct keys of the seed resident (then key order)
@@ -878,13 +888,14 @@ struct TierSite::Impl {
         ss_options so;
         ts_options_defaults(&so);
 #ifdef STRIX_HAVE_TIERSTREAM_MFILE
-        if (o.weight_read.has_secondary(o.model)) {
+        if (has_secondary) {
             so.weight_dirs = o.weight_read.weight_dirs.c_str();
             so.drive_readers = o.weight_read.drive_readers;
             so.weight_verify = o.weight_read.weight_verify == "always" ? SS_MFILE_VERIFY_ALWAYS : SS_MFILE_VERIFY_CACHED;
         }
 #else
-        o.weight_read.require_supported(o.model);
+        if (has_secondary)
+            throw std::invalid_argument("--weight-dirs secondary directories require a tierstream build with SS_MFILE");
 #endif
         so.backend = SS_BACKEND_CUDA;
 #if defined(SS_DG_SET_POLICY) && defined(SS_DG_AUTO_EVICT)
@@ -996,7 +1007,9 @@ struct TierSite::Impl {
         so.dg_inclusive_blocks = subsets ? 0U : o.inclusive_units;
 #endif
         if (o.ce_pacing) {
-            const auto p = rtx::ce_pacing(static_cast<std::uint32_t>(s.gate_expert_bytes()), static_cast<std::uint32_t>(s.down_expert_bytes()));
+            const auto p = rtx::ce_pacing(static_cast<std::uint32_t>(s.gate_expert_bytes()),
+                                          static_cast<std::uint32_t>(s.down_expert_bytes()),
+                                          native != nullptr);
             so.dg_wb_layer_bytes = p.layer_bytes;
             so.dg_wb_max_outstanding = p.outstanding_threshold;
         }

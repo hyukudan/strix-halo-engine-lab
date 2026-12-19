@@ -174,8 +174,25 @@ int main() {
     using namespace strix::ds41::rtx;
     constexpr std::uint32_t gate = 3041280, down = 3870720;
     constexpr auto p = ce_pacing(gate, down);
+    static_assert(p.layer_bytes == down);
     static_assert(p.background_limit == 9953280);
     static_assert(p.outstanding_threshold == 6082561);
+    // 1-part native MXFP4 expert (~18.8 MB): 2 experts/layer, 4 experts outstanding.
+    constexpr std::uint32_t native_gate = 6291456, native_down = 6291456;
+    constexpr std::uint64_t native_expert = 2ULL * native_gate + native_down;
+    constexpr auto pn = ce_pacing(native_gate, native_down, true);
+    static_assert(pn.layer_bytes == 2ULL * native_expert);
+    static_assert(pn.outstanding_threshold == 4ULL * native_expert);
+    static_assert(pn.background_limit == 4ULL * native_expert);
+    {
+        std::uint64_t out = 0;
+        for (int i = 0; i < 4; ++i) {
+            assert(out < pn.outstanding_threshold);
+            out += native_expert;
+        }
+        assert(out == pn.background_limit);
+        assert(out >= pn.outstanding_threshold);
+    }
     // Any permitted part, including after a partial victim was resurrected,
     // stays under the background bound. Both threshold endpoints matter.
     for (auto outstanding : {0U, gate, 2U * gate, p.outstanding_threshold - 1, p.outstanding_threshold}) {

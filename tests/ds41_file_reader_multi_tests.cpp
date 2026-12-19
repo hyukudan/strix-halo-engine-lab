@@ -305,6 +305,18 @@ int main() try {
     options.weight_dirs = "";
     options.environment(true, true, path);
     check(options.weight_dirs.empty() && options.weight_verify == "cached", "explicit empty options");
+    {
+        const auto native_dir = temp.path / "native_shards";
+        const auto secondary_dir = temp.path / "secondary_drive";
+        std::filesystem::create_directories(native_dir);
+        std::filesystem::create_directories(secondary_dir);
+        const auto gguf_trunk = secondary_dir / "trunk.gguf";
+        const auto native_shard = native_dir / "shard0.bin";
+        WeightReadOptions native_opts;
+        native_opts.weight_dirs = secondary_dir.string();
+        check(!native_opts.has_secondary(gguf_trunk), "trunk in secondary dir has no secondary");
+        check(native_opts.has_secondary_utf8(native_shard.string()), "native shard sees secondary dir");
+    }
     for (const auto* invalid : {"0", "-1", "33", "100000", "4294967296", "999999999999999999999999", "1x"}) {
         bool refused = false;
         try { options.set_drive_readers(invalid); } catch (const std::exception&) { refused = true; }

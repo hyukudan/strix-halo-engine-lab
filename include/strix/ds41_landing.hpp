@@ -17,7 +17,7 @@ inline unsigned read_location_count(std::string_view dirs) {
 }
 
 constexpr unsigned default_landing_readers(unsigned locations) {
-    return std::clamp(locations, 1U, 3U);
+    return std::clamp(4U * locations, 4U, 16U);
 }
 
 inline unsigned landing_readers(unsigned locations) {
