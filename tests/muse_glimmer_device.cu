@@ -15,6 +15,7 @@
 #if defined(__HIPCC__)
 #include "strix/weight/formats/fractional_wmma.hpp"
 #include "spec/dflash/packed_step.hpp"
+#include "strix/dist/mapped_reduction_hip.hpp"
 #define GPU(name) hip##name
 #else
 #define GPU(name) cuda##name
@@ -267,6 +268,33 @@ int main() try {
         for (unsigned j=0; j<16; ++j)
             if (ids[j]!=ids[j+16] || scores[j]!=scores[j+16] || (j && ids[j]<=ids[j-1]))
                 throw std::runtime_error("partitioned shortlist mismatch");
+        // Split the vocabulary at the TP2 64-row boundary, pack/unpack each
+        // rank's top-16, and verify bitwise agreement with the full scan.
+        constexpr unsigned split=101056U, right_n=size-split;
+        auto* left_logits=buffer<float>(2*split);
+        auto* right_logits=buffer<float>(2*right_n);
+        auto* wire_l=buffer<float>(32);
+        auto* wire_r=buffer<float>(32);
+        for (unsigned j=0; j<split; ++j) left_logits[split+j]=float((j*37)%509);
+        for (unsigned j=0; j<right_n; ++j) right_logits[right_n+j]=float(((split+j)*37)%509);
+        draft::shortlist<<<dim3(1,draft::chunks),256,0,stream>>>(
+            left_logits,split,.01F,8,ids+32,scores+32,nullptr,nullptr,0);
+        draft::shortlist<true><<<1,256,0,stream>>>(scores+32,choices,1,1,ids+16,scores+16,ids+32);
+        strix::dist::pack_shortlist<<<1,256,0,stream>>>(scores+16,ids+16,wire_l,16);
+        draft::shortlist<<<dim3(1,draft::chunks),256,0,stream>>>(
+            right_logits,right_n,.01F,8,ids+32,scores+32,nullptr,nullptr,split);
+        draft::shortlist<true><<<1,256,0,stream>>>(scores+32,choices,1,1,ids+16,scores+16,ids+32);
+        strix::dist::pack_shortlist<<<1,256,0,stream>>>(scores+16,ids+16,wire_r,16);
+        strix::dist::unpack_shortlist<<<1,256,0,stream>>>(wire_l,wire_r,scores+32,ids+32,1,16);
+        draft::shortlist<true><<<1,256,0,stream>>>(scores+32,32,1,1,ids+16,scores+16,ids+32);
+        check(hipStreamSynchronize(stream));
+        for (unsigned j=0; j<16; ++j)
+            if (ids[j]!=ids[j+16] || scores[j]!=scores[j+16])
+                throw std::runtime_error("TP2 sharded shortlist mismatch");
+        check(hipFree(wire_r));
+        check(hipFree(wire_l));
+        check(hipFree(right_logits));
+        check(hipFree(left_logits));
         check(hipFree(logits));
         check(hipFree(scores));
         check(hipFree(ids));

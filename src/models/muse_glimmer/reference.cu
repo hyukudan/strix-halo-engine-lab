@@ -128,7 +128,7 @@ void activation(std::span<float> row, bool nv, float global) {
 class Engine final : public serve::GenerationEngine, public df::Target {
     // Mark probes in the row count so the ordinary wire layout is unchanged.
     // Older followers reject the oversized width instead of advancing KV.
-    static constexpr unsigned probe_flag=1U<<31;
+    static constexpr unsigned probe_flag=1U<<31, plain_flag=1U<<30, selector_flag=1U<<29;
     struct Command {
         unsigned start, rows, capacity;
         std::array<unsigned,scratch> tokens;
@@ -306,6 +306,7 @@ class Engine final : public serve::GenerationEngine, public df::Target {
         gpu::Buffer<__half> kv;
 #if defined(__HIPCC__)
         dist::MappedReduction::Graph direct_plain, direct_single, direct_four, direct_verify, direct_speculative, direct_spec_four;
+        dist::MappedReduction::Graph direct_selector, direct_propose;
 #endif
 #ifdef STRIX_PACKED_ROWS_SM120
         std::unique_ptr<strix::cuda::core::nvfp4::sm120::FourLtRows> lt;
@@ -318,8 +319,8 @@ class Engine final : public serve::GenerationEngine, public df::Target {
         // it distinct from a target-only replay at the same width.
         std::array<gpu::BasicStepGraph<>,block> partial_verify, partial_speculative;
 #endif
-        explicit Workspace(unsigned length, bool draft, bool wmma, bool tensor=false)
-            : fragments(wmma?scratch*hidden*5:0), draft_cache(draft?5*(2048+scratch)*2048:0), capacity(length), kv((39ULL*(2048+scratch)+13ULL*length)*512)
+        explicit Workspace(unsigned length, bool draft, bool wmma, bool tensor=false, bool sharded_draft=false)
+            : fragments(wmma?scratch*hidden*5:0), draft_cache(draft?5*(2048+scratch)*(sharded_draft?1024U:2048U):0), capacity(length), kv((39ULL*(2048+scratch)+13ULL*length)*512)
 #ifdef STRIX_PACKED_ROWS_SM120
             , partial(tensor ? 32*block*strix::cuda::core::sm120::kv_splits : 0)
 #endif
@@ -329,7 +330,7 @@ class Engine final : public serve::GenerationEngine, public df::Target {
     df::Config draft_config_;
     std::map<std::string,float> draft_scales_;
     bool device_target_ = false, direct_ = false, adaptive_ = false, wide_ = false, tensor_ = false;
-    bool wmma_ = false;
+    bool wmma_ = false, sharded_draft_ = false;
     WindowPrices prices_{};
 #if defined(__HIPCC__)
     std::unique_ptr<dist::MappedReduction> mapped_;
@@ -337,7 +338,8 @@ class Engine final : public serve::GenerationEngine, public df::Target {
     std::unique_ptr<Workspace> work_;
 
     Tokens resident_forward(std::span<const unsigned> ids, unsigned start, bool proposals=false,
-                            PackedSelector* selector=nullptr, bool plain=false, bool calibrating=false) {
+                            PackedSelector* selector=nullptr, bool plain=false, bool calibrating=false,
+                            bool selector_peer=false) {
         namespace op = strix::exec::dense_step;
         auto& w = *work_;
         const auto stream = stream_.get();
@@ -358,7 +360,8 @@ class Engine final : public serve::GenerationEngine, public df::Target {
         };
         auto outer = [&](const std::string& name) { return nv ? scales_.at(name+".weight_scale_2") : 1.F; };
         auto linear = [&](const std::string& name, float* src, float* dst, unsigned width,
-                          unsigned n, bool split=false, bool assistant_matrix=false, unsigned count=0) {
+                          unsigned n, bool split=false, bool assistant_matrix=false, unsigned count=0,
+                          unsigned row_offset=0) {
             if (!count) count=rows;
             auto& matrix=assistant_matrix?*packed_draft_:model_;
             auto& globals=assistant_matrix?draft_scales_:scales_;
@@ -388,8 +391,10 @@ class Engine final : public serve::GenerationEngine, public df::Target {
             float* partial=dst;
 #if defined(__HIPCC__)
             if (distributed) {
-                dist::row_peak<<<count,256,0,stream>>>(src,width,mapped_->local());
-                mapped_->submit(stream,count);
+                if (!assistant_matrix) {
+                    dist::row_peak<<<count,256,0,stream>>>(src,width,mapped_->local());
+                    mapped_->submit(stream,count);
+                }
                 remote=mapped_->remote();
                 partial=mapped_->local();
             }
@@ -399,13 +404,21 @@ class Engine final : public serve::GenerationEngine, public df::Target {
                 op::quantize<<<count*width/group,nv?16:256,0,stream>>>(src,input_.data(),group,global,nullptr,nullptr,remote);
                 src=input_.data();
             }
-            auto codes = reinterpret_cast<const uint4*>(matrix.tensor(name+(nv?".weight":".weight_packed")).data());
-            auto scale = matrix.tensor(name+".weight_scale").data();
+            const auto* codes_ptr = matrix.tensor(name+(nv?".weight":".weight_packed")).data();
+            const auto* scale_ptr = matrix.tensor(name+".weight_scale").data();
+            const auto* offset_ptr = nv ? nullptr : matrix.tensor(name+".weight_offset").data();
+            if (row_offset && !nv) {
+                codes_ptr += std::size_t{row_offset}*(width/2);
+                scale_ptr += std::size_t{row_offset}*(width/256)*sizeof(__half);
+                offset_ptr += std::size_t{row_offset}*(width/256)*sizeof(__half);
+            }
+            auto codes = reinterpret_cast<const uint4*>(codes_ptr);
+            const void* scale = scale_ptr;
 #ifdef STRIX_PACKED_ROWS_SM120
             if (tensor_ && !nv && n%64==0 && width%(split?512:256)==0) {
                 strix::cuda::core::nvfp4::sm120::project_four<false>(
                     reinterpret_cast<const unsigned*>(codes),scale,
-                    reinterpret_cast<const __half*>(matrix.tensor(name+".weight_offset").data()),
+                    reinterpret_cast<const __half*>(offset_ptr),
                     src,nullptr,dst,n,width,count,split?2:1,1.F,stream);
                 return;
             }
@@ -414,7 +427,7 @@ class Engine final : public serve::GenerationEngine, public df::Target {
             // the reduction tree of each dot product independent of its tile.
             auto launch = [&]<bool Nv, int R>(unsigned begin,unsigned take) {
                 weight::packed_four_tile<Nv,R><<<dim3(n/4,take/R),128,0,stream>>>(
-                    codes,scale,Nv?nullptr:reinterpret_cast<const __half*>(matrix.tensor(name+".weight_offset").data()),
+                    codes,scale,Nv?nullptr:reinterpret_cast<const __half*>(offset_ptr),
                     Nv?globals.at(name+".weight_scale_2"):1.F,src+begin*width,partial+begin*n,width,split && !Nv && !peer_ ? 2 : 1,!distributed);
             };
             const unsigned full=count-count%4;
@@ -428,7 +441,7 @@ class Engine final : public serve::GenerationEngine, public df::Target {
                     weight::fractional_fragments<<<count*width/256,16,0,stream>>>(src,w.fragments.data(),width);
                     weight::launch_fractional_wmma(
                         reinterpret_cast<const unsigned*>(codes),reinterpret_cast<const __half*>(scale),
-                        reinterpret_cast<const __half*>(matrix.tensor(name+".weight_offset").data()),
+                        reinterpret_cast<const __half*>(offset_ptr),
                         w.fragments.data(),partial,width,count,parts,!distributed,n,stream);
                 } else
 #endif
@@ -460,11 +473,18 @@ class Engine final : public serve::GenerationEngine, public df::Target {
         };
         auto assistant_step = [&](bool context) {
             const unsigned count=context?rows:block;
+#if defined(__HIPCC__)
+            const bool shard=sharded_draft_;
+#else
+            constexpr bool shard=false;
+#endif
+            const unsigned d_heads=shard?16U:32U, d_kv=shard?4U:8U, d_ff=shard?9984U:19968U;
             auto bits = [&](const std::string& key) {
                 return reinterpret_cast<const unsigned short*>(packed_draft_->tensor(key).data());
             };
-            auto project_draft = [&](const std::string& name, float* src, float* dst, unsigned width, unsigned n) {
-                linear(name,src,dst,width,n,false,true,count);
+            auto project_draft = [&](const std::string& name, float* src, float* dst, unsigned width,
+                                     unsigned n, bool split=false) {
+                linear(name,src,dst,width,n,split,true,count);
             };
             auto dense = [&](const std::string& key, float* src, float* dst, unsigned n) {
                 if (wmma_ && count%8==0)
@@ -476,6 +496,14 @@ class Engine final : public serve::GenerationEngine, public df::Target {
                     heads==1?hidden:128,draft_config_.eps,false,false,1);
             };
             if (context) {
+#if defined(__HIPCC__)
+                if (shard) {
+                    project_draft("fc",w.taps.data(),mapped_->local(),5*hidden,hidden/2);
+                    mapped_->submit(stream,count*(hidden/2));
+                    dist::concat_halves<<<count*(hidden/2)/256,256,0,stream>>>(
+                        mapped_->local(),mapped_->remote(),x,hidden/2,rank_);
+                } else
+#endif
                 project_draft("fc",w.taps.data(),x,5*hidden,hidden);
                 normalize_draft("hidden_norm",x,y);
             } else {
@@ -496,58 +524,84 @@ class Engine final : public serve::GenerationEngine, public df::Target {
                     normalize_draft(prefix+"input_layernorm",x,y);
                     conv(prefix+"attention_conv.",false);
                     src=w.filtered.data();
-                    project_draft(att+"q_proj",src,w.q.data(),hidden,4096);
-                    normalize_draft(att+"q_norm",w.q.data(),w.q.data(),32);
+                    project_draft(att+"q_proj",src,w.q.data(),hidden,d_heads*128);
+                    normalize_draft(att+"q_norm",w.q.data(),w.q.data(),d_heads);
                 }
-                project_draft(att+"k_proj",src,w.k.data(),hidden,1024);
-                project_draft(att+"v_proj",src,w.v.data(),hidden,1024);
-                normalize_draft(att+"k_norm",w.k.data(),w.k.data(),8);
-                auto cache=w.draft_cache.data()+l*slots*2048;
-                unsigned heads=context?0:32;
-                op::store_heads<<<dim3(heads+8,count),64,0,stream>>>(w.q.data(),w.k.data(),w.v.data(),
-                    cache,w.command.data(),slots,heads,8,draft_config_.rope_theta,false);
+                project_draft(att+"k_proj",src,w.k.data(),hidden,d_kv*128);
+                project_draft(att+"v_proj",src,w.v.data(),hidden,d_kv*128);
+                normalize_draft(att+"k_norm",w.k.data(),w.k.data(),d_kv);
+                auto cache=w.draft_cache.data()+l*slots*(d_kv*256);
+                unsigned heads=context?0:d_heads;
+                op::store_heads<<<dim3(heads+d_kv,count),64,0,stream>>>(w.q.data(),w.k.data(),w.v.data(),
+                    cache,w.command.data(),slots,heads,d_kv,draft_config_.rope_theta,false);
                 if (context) continue;
 #if defined(__HIPCC__)
                 if (wmma_)
                     op::split_gate(w.q.data(),nullptr,cache,w.command.data(),slots,2048,
-                        32,8,block,w.fragments.data(),stream,block);
+                        d_heads,d_kv,block,w.fragments.data(),stream,block);
                 else
 #endif
 #ifdef STRIX_PACKED_ROWS_SM120
                 if (tensor_)
                     strix::cuda::core::sm120::split_attention(w.q.data(),nullptr,cache,w.command.data(),
-                        slots,2048,32,8,block,block,w.partial.data(),stream);
+                        slots,2048,d_heads,d_kv,block,block,w.partial.data(),stream);
                 else
 #endif
-                op::causal_gate<<<dim3(32,block),32,0,stream>>>(w.q.data(),nullptr,cache,
-                    w.command.data(),slots,2048,32,8,block);
-                project_draft(att+"o_proj",w.q.data(),y,4096,hidden);
+                op::causal_gate<<<dim3(d_heads,block),32,0,stream>>>(w.q.data(),nullptr,cache,
+                    w.command.data(),slots,2048,d_heads,d_kv,block);
+                project_draft(att+"o_proj",w.q.data(),y,d_heads*128,hidden,shard);
                 conv(prefix+"attention_conv.",true);
                 normalize_draft(prefix+"post_attention_layernorm",x,y);
                 conv(prefix+"mlp_conv.",false);
-                project_draft(prefix+"mlp.gate_proj",src,w.gate.data(),hidden,19968);
-                project_draft(prefix+"mlp.up_proj",src,w.up.data(),hidden,19968);
-                op::swiglu<<<block*19968/256,256,0,stream>>>(w.gate.data(),w.up.data());
-                project_draft(prefix+"mlp.down_proj",w.gate.data(),y,19968,hidden);
+                project_draft(prefix+"mlp.gate_proj",src,w.gate.data(),hidden,d_ff);
+                project_draft(prefix+"mlp.up_proj",src,w.up.data(),hidden,d_ff);
+                op::swiglu<<<block*d_ff/256,256,0,stream>>>(w.gate.data(),w.up.data());
+                project_draft(prefix+"mlp.down_proj",w.gate.data(),y,d_ff,hidden,shard);
                 conv(prefix+"mlp_conv.",true);
             }
             if (context) return;
             normalize_draft("norm",x,y);
-            linear("lm_head",y,output_.data(),hidden,vocab,false,false,block);
-            dense("candidate_selector.hidden_projection.weight",y,w.selector.data(),256);
-            // The assistant scores raw head logits before adding the selector correction.
-            if (wmma_) {
-                df::packed::shortlist<<<dim3(block-1,df::packed::chunks),256,0,stream>>>(
-                    output_.data(),vocab,1.F,0.F,w.chunk_ids.data(),w.chunk_scores.data());
+#if defined(__HIPCC__)
+            if (shard) {
+                constexpr unsigned vocab_split=101056U;
+                const unsigned vocab_base=rank_ ? vocab_split : 0U;
+                const unsigned vocab_n=rank_ ? (vocab-vocab_split) : vocab_split;
+                linear("lm_head",y,output_.data(),hidden,vocab_n,false,false,block,vocab_base);
+                if (!rank_) dense("candidate_selector.hidden_projection.weight",y,w.selector.data(),256);
+                if (wmma_) {
+                    df::packed::shortlist<<<dim3(block-1,df::packed::chunks),256,0,stream>>>(
+                        output_.data(),vocab_n,1.F,0.F,w.chunk_ids.data(),w.chunk_scores.data(),nullptr,nullptr,vocab_base);
+                    df::packed::shortlist<true><<<block-1,256,0,stream>>>(w.chunk_scores.data(),
+                        df::packed::chunks*16,1,1,w.candidates.data(),w.unary.data(),w.chunk_ids.data(),w.failure.data());
+                } else df::packed::shortlist<<<block-1,256,0,stream>>>(output_.data(),vocab_n,1.F,
+                    0.F,w.candidates.data(),w.unary.data(),nullptr,w.failure.data(),vocab_base);
+                constexpr unsigned sl_count=(block-1)*16;
+                dist::pack_shortlist<<<1,256,0,stream>>>(w.unary.data(),w.candidates.data(),mapped_->local(),sl_count);
+                mapped_->submit(stream,sl_count*2);
+                if (rank_) return;
+                dist::unpack_shortlist<<<1,256,0,stream>>>(
+                    mapped_->local(),mapped_->remote(),w.chunk_scores.data(),w.chunk_ids.data(),block-1,16);
                 df::packed::shortlist<true><<<block-1,256,0,stream>>>(w.chunk_scores.data(),
-                    df::packed::chunks*16,1,1,w.candidates.data(),w.unary.data(),w.chunk_ids.data(),w.failure.data());
-            } else df::packed::shortlist<<<block-1,256,0,stream>>>(output_.data(),vocab,1.F,
-                0.F,w.candidates.data(),w.unary.data(),nullptr,w.failure.data());
-            if (!selector) df::packed::select_path<<<1,512,0,stream>>>(w.candidates.data(),w.unary.data(),w.selector.data(),
+                    32,1,1,w.candidates.data(),w.unary.data(),w.chunk_ids.data(),w.failure.data());
+            } else
+#endif
+            {
+                linear("lm_head",y,output_.data(),hidden,vocab,false,false,block);
+                dense("candidate_selector.hidden_projection.weight",y,w.selector.data(),256);
+                // The assistant scores raw head logits before adding the selector correction.
+                if (wmma_) {
+                    df::packed::shortlist<<<dim3(block-1,df::packed::chunks),256,0,stream>>>(
+                        output_.data(),vocab,1.F,0.F,w.chunk_ids.data(),w.chunk_scores.data());
+                    df::packed::shortlist<true><<<block-1,256,0,stream>>>(w.chunk_scores.data(),
+                        df::packed::chunks*16,1,1,w.candidates.data(),w.unary.data(),w.chunk_ids.data(),w.failure.data());
+                } else df::packed::shortlist<<<block-1,256,0,stream>>>(output_.data(),vocab,1.F,
+                    0.F,w.candidates.data(),w.unary.data(),nullptr,w.failure.data());
+            }
+            if (!selector && !selector_peer) df::packed::select_path<<<1,512,0,stream>>>(w.candidates.data(),w.unary.data(),w.selector.data(),
                 bits("candidate_selector.predecessor_codebook"),bits("candidate_selector.successor_codebook"),
                 w.command.data()+1);
         };
-        if (selector) {
+        if (selector || selector_peer) {
             // Export all predecessor-conditioned scores before drawing the first candidate.
             // A greedy predecessor path cannot supply q after a sampled branch.
             auto bits = [&](const char* key) {
@@ -559,9 +613,35 @@ class Engine final : public serve::GenerationEngine, public df::Target {
                 ids.front(),vocab,16,256,0.F,false,w.edges.data(),w.failure.data()};
             auto prepare=[&] {
                 assistant_step(false);
-                df::packed::ResidentEdges resident{edges,w.command.data()+1};
-                gpu::check(core::pointwise::elements(selector->edges.size(),resident,stream),"Muse selector");
+                if (!rank_) {
+                    df::packed::ResidentEdges resident{edges,w.command.data()+1};
+                    gpu::check(core::pointwise::elements(selector->edges.size(),resident,stream),"Muse selector");
+                }
             };
+#if defined(__HIPCC__)
+            if (sharded_draft_) {
+                if (!rank_) {
+                    Command command{start,block | selector_flag,w.capacity,{}};
+                    command.tokens[0]=ids.front();
+                    peer_->send(std::as_bytes(std::span(&command,1)));
+                }
+                mapped_->begin_step(stream,block*hidden);
+                constexpr unsigned selector_messages=5*2+1;
+                if (direct_) {
+                    if (mapped_->launch(w.direct_selector,stream,selector_messages,prepare)) ++selector_launches_;
+                    else prepare();
+                } else prepare();
+                if (!rank_) {
+                    gpu::copy(selector->ids.data(),w.candidates.data(),sizeof(selector->ids),gpu::device_to_host,stream);
+                    gpu::copy(selector->edges.data(),w.edges.data(),sizeof(selector->edges),gpu::device_to_host,stream);
+                    gpu::copy(&failure,w.failure.data(),sizeof(failure),gpu::device_to_host,stream);
+                }
+                gpu::synchronize(stream);
+                mapped_->check();
+                if (!rank_ && failure) throw std::runtime_error("invalid Muse selector edge");
+                return {};
+            }
+#endif
             if (w.selector_graph.try_launch_resident(stream,block,prepare,block)) ++selector_launches_;
             else prepare();
             gpu::copy(selector->ids.data(),w.candidates.data(),sizeof(selector->ids),gpu::device_to_host,stream);
@@ -574,16 +654,29 @@ class Engine final : public serve::GenerationEngine, public df::Target {
         if (peer_ && !rank_) {
             if (proposals) {
                 auto propose=[&] { assistant_step(false); };
+#if defined(__HIPCC__)
+                if (sharded_draft_) {
+                    Command command{start,block | selector_flag,w.capacity,{}};
+                    command.tokens[0]=ids.front();
+                    peer_->send(std::as_bytes(std::span(&command,1)));
+                    mapped_->begin_step(stream,block*hidden);
+                    constexpr unsigned selector_messages=5*2+1;
+                    if (!direct_ || !mapped_->launch(w.direct_propose,stream,selector_messages,propose)) propose();
+                } else
+#endif
                 if (!w.propose.try_launch_resident(stream,block,propose,block)) propose();
                 gpu::copy(cmd.data()+1,w.command.data()+1,rows*sizeof(unsigned),gpu::device_to_host,stream);
                 gpu::synchronize(stream);
+#if defined(__HIPCC__)
+                if (sharded_draft_) mapped_->check();
+#endif
             }
-            Command command{start,rows | (calibrating ? probe_flag : 0U),w.capacity,{}};
+            Command command{start,rows | (calibrating ? probe_flag : 0U) | (plain ? plain_flag : 0U),w.capacity,{}};
             std::copy_n(cmd.data()+1,rows,command.tokens.data());
             peer_->send(std::as_bytes(std::span(&command,1)));
         }
 #if defined(__HIPCC__)
-        if (mapped_) mapped_->begin_step(stream);
+        if (mapped_) mapped_->begin_step(stream,rows*hidden);
 #endif
         auto step = [&] {
             if (proposals && !peer_) assistant_step(false);
@@ -656,14 +749,15 @@ class Engine final : public serve::GenerationEngine, public df::Target {
                 }
 #endif
             }
-            if (rank_) return;
-            norm(std::string(root)+"norm",false,false);
-            // Prompt tiles consume only the terminal logits. Keep the decode graph unchanged.
-            const unsigned heads_out=rows>block ? 1U : rows;
-            linear("lm_head",y+(rows-heads_out)*hidden,output_.data(),hidden,vocab,false,false,heads_out);
-            op::capped_argmax<<<heads_out,256,0,stream>>>(output_.data(),vocab,plan_.multiplier,plan_.cap,w.result.data());
-            if (proposals) df::packed::verify_prefix<<<1,1,0,stream>>>(
-                w.command.data()+2,w.result.data(),rows,w.stops.data());
+            if (!rank_) {
+                norm(std::string(root)+"norm",false,false);
+                // Prompt tiles consume only the terminal logits. Keep the decode graph unchanged.
+                const unsigned heads_out=rows>block ? 1U : rows;
+                linear("lm_head",y+(rows-heads_out)*hidden,output_.data(),hidden,vocab,false,false,heads_out);
+                op::capped_argmax<<<heads_out,256,0,stream>>>(output_.data(),vocab,plan_.multiplier,plan_.cap,w.result.data());
+                if (proposals) df::packed::verify_prefix<<<1,1,0,stream>>>(
+                    w.command.data()+2,w.result.data(),rows,w.stops.data());
+            }
             if (!plain && packed_draft_) assistant_step(true);
         };
         bool launched=false;
@@ -674,7 +768,8 @@ class Engine final : public serve::GenerationEngine, public df::Target {
                 // owner performs verification and prefix selection.
                 auto& graph=plain ? w.direct_plain : rows==4 ? (proposals?w.direct_spec_four:w.direct_four)
                                     : (proposals?w.direct_speculative:rows==1?w.direct_single:w.direct_verify);
-                launched=mapped_->launch(graph,stream,52*4,step);
+                const unsigned messages=52*4+(!plain && sharded_draft_ ? 1U : 0U);
+                launched=mapped_->launch(graph,stream,messages,step);
             }
             else
 #endif
@@ -834,11 +929,17 @@ public:
                 scales_[name] = f;
             }
         }
-        if (!rank_ && !draft.empty()) {
+        if (peer_ && device_target_) {
+            unsigned want = (!draft.empty() && !plan_.nvfp4) ? 1U : 0U, peer_want = 0;
+            peer_->exchange(std::as_bytes(std::span(&want,1)),std::as_writable_bytes(std::span(&peer_want,1)));
+            sharded_draft_ = want && peer_want;
+        }
+        if ((!rank_ && !draft.empty()) || sharded_draft_) {
             const auto config = assistant(draft,plan_.nvfp4);
             if (device_target_) {
                 draft_config_=config;
-                packed_draft_=std::make_shared<Resident>(draft_checkpoint(draft,plan_.nvfp4));
+                packed_draft_=std::make_shared<Resident>(draft_checkpoint(draft,plan_.nvfp4),
+                    sharded_draft_ ? std::optional<unsigned>{rank_} : std::nullopt);
                 if (plan_.nvfp4)
                     for (const auto& entry : df::inventory(config)) {
                         auto name=entry.first;
@@ -880,7 +981,17 @@ public:
             Command cmd{};
             peer_->receive(std::as_writable_bytes(std::span(&cmd,1)));
             const bool probe=(cmd.rows & probe_flag)!=0;
-            cmd.rows &= ~probe_flag;
+            const bool plain=(cmd.rows & plain_flag)!=0;
+            const bool sel=(cmd.rows & selector_flag)!=0;
+            cmd.rows &= ~(probe_flag | plain_flag | selector_flag);
+            if (sel) {
+                if (!device_target_ || !sharded_draft_ || cmd.rows!=block || cmd.capacity>context_tokens())
+                    throw std::runtime_error("invalid Muse TP2 selector command");
+                if (!work_ || work_->capacity!=cmd.capacity)
+                    work_=std::make_unique<Workspace>(cmd.capacity,true,wmma_,false,true);
+                resident_forward(std::span<const unsigned>(cmd.tokens).first(1),cmd.start,true,nullptr,false,false,true);
+                continue;
+            }
             if (probe && (!device_target_ || !rows || cmd.start!=start+rows || cmd.rows>block))
                 throw std::runtime_error("invalid Muse TP2 calibration probe");
             if (!cmd.rows || cmd.rows>(device_target_ && wide_?scratch:block) || cmd.start>context_tokens()-cmd.rows ||
@@ -891,11 +1002,14 @@ public:
                     (cmd.start && (!work_ || work_->capacity!=cmd.capacity)))
                     throw std::runtime_error("invalid peer cache capacity");
                 if (!work_ || work_->capacity!=cmd.capacity)
-                    work_=std::make_unique<Workspace>(cmd.capacity,false,wmma_);
-            } else if (cmd.capacity) throw std::runtime_error("mismatched TP2 modes");
-            if (!device_target_ && cmd.start && cmd.start<start+rows)
-                for (unsigned i=0; i<52; ++i) cache_[i].rollback(plan_.layers[i].window,start,cmd.start-start,rows);
-            forward(std::span<const unsigned>(cmd.tokens).first(cmd.rows),cmd.start);
+                    work_=std::make_unique<Workspace>(cmd.capacity,sharded_draft_,wmma_,false,sharded_draft_);
+                resident_forward(std::span<const unsigned>(cmd.tokens).first(cmd.rows),cmd.start,false,nullptr,plain);
+            } else {
+                if (cmd.capacity) throw std::runtime_error("mismatched TP2 modes");
+                if (cmd.start && cmd.start<start+rows)
+                    for (unsigned i=0; i<52; ++i) cache_[i].rollback(plan_.layers[i].window,start,cmd.start-start,rows);
+                forward(std::span<const unsigned>(cmd.tokens).first(cmd.rows),cmd.start);
+            }
             // Probes overwrite only the suffix beyond the prompt. Leave the
             // committed frontier in place for the next probe or real round.
             if (!probe) {
@@ -916,7 +1030,7 @@ public:
         if (device_target_) {
             unsigned need=static_cast<unsigned>(job.prompt.size()+job.max_tokens);
             if (!prices_[1]) need=std::max(need,static_cast<unsigned>(job.prompt.size())+block);
-            if (!work_ || work_->capacity<need) work_=std::make_unique<Workspace>(std::max(4096U,need),bool(packed_draft_),wmma_,tensor_);
+            if (!work_ || work_->capacity<need) work_=std::make_unique<Workspace>(std::max(4096U,need),bool(packed_draft_),wmma_,tensor_,sharded_draft_);
         }
 #ifdef STRIX_PACKED_ROWS_SM120
         if (device_target_ && wide_ && tensor_ && plan_.nvfp4 && job.prompt.size()>=prompt_tile && !work_->lt) {

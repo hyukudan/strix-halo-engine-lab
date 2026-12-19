@@ -15,7 +15,9 @@ class Resident {
         return name.find(".o_proj.")!=name.npos || name.find(".down_proj.")!=name.npos;
     }
     static bool partitioned(const std::string& name) {
-        return name.starts_with("model.language_model.layers.") && name.find("_proj.")!=name.npos;
+        if (name.starts_with("model.language_model.layers.")) return name.find("_proj.")!=name.npos;
+        if (name.starts_with("layers.")) return name.find("_proj.")!=name.npos;
+        return name.starts_with("fc.");
     }
     static Layout layout(const Checkpoint& checkpoint, const weight::TensorLookup& lookup, bool tp) {
         std::vector<Layout::NamedTensor> names;
