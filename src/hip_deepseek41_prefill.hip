@@ -3152,8 +3152,11 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                                m.options.communicator->max_bytes() >= wire_rows * H * sizeof(float);
             const bool is_usb4 = m.options.communicator->transport_name().starts_with("usb4");
             const bool int8_ok = m.arms.want_wire_int8 && (H % dist::block_partials::kValues == 0U);
-            const auto wire = ds41::joint_wire_offer(offer, m.options.fast_moe, m.arms.want_half_bf16,
+            std::uint32_t wire = ds41::joint_wire_offer(offer, m.options.fast_moe, m.arms.want_half_bf16,
                 offer && is_usb4, m.arms.want_full_peer_lead, int8_ok);
+            // Allow native non-staged row_split usb4 prefill (transfer()) to use i8b64 half_sum too.
+            if (m.options.row_split && T >= m.split_min_rows && !m.staged_half && is_usb4 && int8_ok)
+                wire |= ds41::kJointWireInt8;
             const std::array<std::uint32_t, 4> mine{defer ? 1U : 0U, defer ? deferral_rows : 0U,
                                                     bounded | (bounded_oracle ? 0x80000000U : 0U), wire};
             std::array<std::uint32_t, 4> other{};
