@@ -252,6 +252,12 @@ void promotion() {
 }
 } // namespace
 int main() {
+    constexpr int mixed[] = {0, 1, 2, 3, 4};
+    static_assert(native_prompt_width(mixed, 1, [](int id) { return id % 2 == 0; }) == 3);
+    static_assert(native_prompt_width(mixed, 0, [](int id) { return id < 2; }) == 2);
+    static_assert(prompt_consumer_reserve(256) == 80);
+    static_assert(PrefillLookahead{80, 12}.prefix(8192, true, 8192, prompt_consumer_reserve(80), 64) == 55);
+    static_assert(PrefillLookahead{80, 38}.prefix(8192, true, 8192, prompt_consumer_reserve(80), 64) == 42);
     static_assert(PrefillLookahead{256, 12}.prefix(8192, true, 8192, 80, 64) == 176);
     static_assert(PrefillLookahead{256, 12}.prefix(2328, true, 8192, 80, 64) == 37);
     static_assert(PrefillLookahead{256, 120}.budget(256, 80) == 136);

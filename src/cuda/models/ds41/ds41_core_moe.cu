@@ -8,6 +8,7 @@
 #include "strix/cuda/ds41_dense_nvfp4.hpp"
 
 #include "strix/cuda/core/lossless_rows.cuh"
+#include <algorithm>
 #include <cmath>
 
 namespace strix::ds41::cuda {
@@ -25,6 +26,12 @@ router_scores_kernel(const float* __restrict__ x, std::uint32_t x_stride, const 
                      std::uint32_t hidden, float* __restrict__ scores, const std::uint8_t* band, std::size_t pitch) {
     const std::uint32_t e = blockIdx.x * kRouterWarps + threadIdx.x / 32U, lane = threadIdx.x & 31U;
     if (e >= experts) return;
+    // A y slice owns one independent row tile. Keep the same per-lane
+    // reduction order for the packed router used by long prompts.
+    if constexpr (RR == 8) {
+        x += std::size_t{blockIdx.y} * RR * x_stride;
+        scores += std::size_t{blockIdx.y} * RR * experts;
+    }
     const float* wr = band ? nullptr : w + std::size_t{e} * hidden;
     float acc[RR];
 #pragma unroll
@@ -44,9 +51,9 @@ router_scores_kernel(const float* __restrict__ x, std::uint32_t x_stride, const 
 }
 
 template <int RR>
-void launch_router_scores(const RouterView& v, std::uint32_t x_stride, std::uint32_t r0, cudaStream_t stream) {
+void launch_router_scores(const RouterView& v, std::uint32_t x_stride, std::uint32_t r0, cudaStream_t stream, unsigned tiles = 1) {
     const std::uint32_t experts = v.weight.rows;
-    router_scores_kernel<RR><<<(experts + kRouterWarps - 1U) / kRouterWarps, kRouterWarps * 32U, 0, stream>>>(
+    router_scores_kernel<RR><<<dim3((experts + kRouterWarps - 1U) / kRouterWarps, tiles), kRouterWarps * 32U, 0, stream>>>(
         v.x + std::size_t{r0} * x_stride, x_stride, v.weight.data, experts, v.weight.width, v.scores + std::size_t{r0} * experts, v.band, v.pitch);
 }
 
@@ -119,8 +126,15 @@ void enqueue_router(const RouterView& v, cudaStream_t stream) {
                 v.top_k <= experts && v.scores && v.ids && v.weights && v.bias && (!v.image_rows || v.bias_image),
             "router geometry");
     const std::uint32_t x_stride = v.x_stride ? v.x_stride : hidden;
-    for (std::uint32_t r0 = 0; r0 < v.rows; r0 += 8U) {
-        switch (v.rows - r0 < 8U ? v.rows - r0 : 8U) {
+    std::uint32_t r0 = 0;
+    while (v.rows - r0 >= 8U) {
+        const auto tiles = std::min(65535U, (v.rows - r0) / 8U);
+        launch_router_scores<8>(v, x_stride, r0, stream, tiles);
+        STRIX_CUDA_CHECK(cudaGetLastError());
+        r0 += tiles * 8U;
+    }
+    if (r0 < v.rows) {
+        switch (v.rows - r0) {
         case 1: launch_router_scores<1>(v, x_stride, r0, stream); break;
         case 2: launch_router_scores<2>(v, x_stride, r0, stream); break;
         case 3: launch_router_scores<3>(v, x_stride, r0, stream); break;
@@ -128,7 +142,6 @@ void enqueue_router(const RouterView& v, cudaStream_t stream) {
         case 5: launch_router_scores<5>(v, x_stride, r0, stream); break;
         case 6: launch_router_scores<6>(v, x_stride, r0, stream); break;
         case 7: launch_router_scores<7>(v, x_stride, r0, stream); break;
-        default: launch_router_scores<8>(v, x_stride, r0, stream); break;
         }
         STRIX_CUDA_CHECK(cudaGetLastError());
     }

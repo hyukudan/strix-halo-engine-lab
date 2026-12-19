@@ -145,6 +145,15 @@ void test_real(const Files& f) {
                    "capped head prefix");
         expect(!prefix.candidates[cap], "no suffix head work");
     }
+    // Check while the callback is live. A per-window allocation can fence an
+    // unrelated stream waiting for the host to submit the verify rows.
+    unsigned sampled_rows = 0;
+    device.sample_markov(1000U, 2U, nullptr, [&](auto scores, auto ids) {
+        check_device_bytes();
+        expect(!scores.empty() && scores.size() == ids.size(), "sampled vocabulary shape");
+        return dev1.tokens[++sampled_rows];
+    });
+    expect(sampled_rows == 2U, "sampled Markov depth");
     compare_graph(device, 1000U, host1, "draft at position 130");
     // Route statistics (diagnostics): the draft is unchanged with them on (a recaptured graph), every stage counts the
     // block's rows x top_k routes once per draft, and turning them off restores the previous graph's result.

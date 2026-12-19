@@ -255,8 +255,8 @@ namespace sampling_defaults = strix::model_data::deepseek_v4_1_flash_1214::sampl
 struct Args : strix::deepseek41::ServeCachePolicy {
     bool hybrid_proposer = false, layer_span_prefill = false;
     std::optional<bool> span_request;
-#ifdef STRIX_HAVE_TIERSTREAM_HIP
     std::filesystem::path native_experts;
+#ifdef STRIX_HAVE_TIERSTREAM_HIP
     bool ooo_subset = false;
     ::strix::tier::Options tier_options;
     bool hip_hit_graphs = false;
@@ -6155,6 +6155,15 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
     if (a.span_request.value_or(false) && !span_available)
         throw std::invalid_argument("--layer-span-prefill requires --native-experts and device prefill");
     a.layer_span_prefill = a.span_request.value_or(span_available);
+    // Price one full prompt piece before sizing the native cache. Late auto
+    // sizing otherwise reserves drafter space even for target-only decode.
+    // An explicit --prefill-rows auto retains late admission.
+    if (!explicit_prefill_rows && a.layer_span_prefill && a.single() && !a.cohort() &&
+        a.no_spec && a.slots == 1U && a.context >= 8192U && a.context < 16384U &&
+        ::strix::env_flag_default_off("STRIX_DS41_DECODE_LRU")) {
+        a.prefill_rows = 8192U;
+        a.prefill_rows_auto = false;
+    }
 #endif
     if (a.hybrid_proposer && (a.cohort() || a.dspark.empty()))
         throw std::invalid_argument("--hybrid-proposer requires native serving with --dspark");

@@ -795,7 +795,7 @@ void HipTierSite::stage_prompt(unsigned layer, unsigned rows) {
         std::iota(local.begin(), local.begin() + s.local_count, 0U);
         const ::strix::exec::PrefillLookahead policy{s.prompt_experts, s.consumer_misses};
         const auto budget = policy.prefix(rows, s.local_count == experts, 8192U,
-                                          s.prompt_experts == 256U ? 80U : 0U, 64U);
+                                          ::strix::exec::prompt_consumer_reserve(s.prompt_experts), 64U);
         const auto prefix = std::span(local).first(s.local_count);
         const auto fits = [&](unsigned id) { return present[id]; };
         std::array<std::int32_t, experts> ids{};

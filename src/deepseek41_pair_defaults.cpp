@@ -805,8 +805,11 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
         // --prefill-rows auto beside it), so use a conservative explicit piece by default.
         const bool vision_rows = has(user, "--vision") && !has(user, "--prefill-rows");
         const bool hetero_tail = has(user, "--hetero-listen");
-        def.insert(def.end(), {"--peer-timeout", "120", "--prefill-path", hetero_tail ? "rows" : "device", "--slots", "8",
-                               "--prefill-rows", vision_rows ? "512" : "auto"});
+        def.insert(def.end(), {"--peer-timeout", "120", "--prefill-path", hetero_tail ? "rows" : "device", "--slots", "8"});
+        // Native admission distinguishes an omitted size from an explicit
+        // request for late auto sizing. Keep that distinction through parsing.
+        if (vision_rows || !has(user, "--native-experts"))
+            def.insert(def.end(), {"--prefill-rows", vision_rows ? "512" : "auto"});
         if (vision_rows)
             notice("--vision: --prefill-rows 512 instead of auto (the vision peak footprint is outside the automatic "
                    "sizing; an explicit --prefill-rows N on both ranks chooses another piece)");

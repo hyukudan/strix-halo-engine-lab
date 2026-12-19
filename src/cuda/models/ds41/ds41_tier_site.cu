@@ -540,8 +540,14 @@ struct TierSite::Impl {
                 view.act_capacity = unsigned(native_act.size() / s.inter);
             }
             Ids retained = base;
-            for (unsigned first = 0; first < n; first += width) {
-                const unsigned end = std::min(first+width, n);
+            for (unsigned first = 0; first < n;) {
+                // A protected hit needs a slot snapshot but no spare. Keep
+                // route order and charge the upload bank only for new slots.
+                const unsigned size = span ? ::strix::exec::native_prompt_width(
+                    std::span<const std::int32_t>(demand).subspan(first), width, [&](std::int32_t e) {
+                        return !std::binary_search(misses.begin(), misses.end(), unsigned(e));
+                    }) : std::min(width, n - first);
+                const unsigned end = first + size;
                 Ids group = retained, load;
                 for (unsigned i = first; i < end; ++i) {
                     const auto e = demand[i];
@@ -558,7 +564,8 @@ struct TierSite::Impl {
                 if (!load.empty())
                     ts_check(protection.apply(ts_dg_make_resident, c.value, g, load.data(), int(load.size())), "hold MXFP4 group");
                 if (span) ts_check(protection.apply(ts_dg_keep, c.value, g, group.data(), int(group.size())), "protect prompt group");
-                if (first) STRIX_CUDA_CHECK(cudaEventSynchronize(prompt_done));
+                // The next snapshot follows the old consumer on this stream.
+                // Its ev_fork fence precedes the next host cache mutation.
                 view.first = first;
                 view.groups = end-first;
                 ::strix::cuda::core::snapshot_slots<<<1,64,0,stream>>>(
@@ -577,6 +584,7 @@ struct TierSite::Impl {
                     STRIX_CUDA_CHECK(::strix::cuda::core::enqueue_mxfp4(view, stream, o.native_mxfp4_fast));
                 }
                 STRIX_CUDA_CHECK(cudaEventRecord(prompt_done, stream));
+                first = end;
             }
             pending_hot = std::move(hot);
             pending_layer = g;

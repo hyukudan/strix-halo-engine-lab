@@ -5179,6 +5179,13 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     }
     if (io.after_segments) io.after_segments(st);
     STRIX_CUDA_CHECK(cudaEventRecord(D.done->e, st));
+#ifdef _WIN32
+    // On WDDM a queued multi-row D2H can block the tier service's ready
+    // transfers behind the very layer gates they release. Keep polling
+    // those gates before submitting the download on the native path.
+    if (want_all_logits && io.before_segments && !(o.routed_overlay && o.decode_graphs))
+        wait_event(D.done->e, o.decode_spin, io.poll_step);
+#endif
     // Outside capture, so the same graph serves either download policy. Keep
     // device_ms bounded by done and wait once for the last requested output.
     if (want_logits) {
