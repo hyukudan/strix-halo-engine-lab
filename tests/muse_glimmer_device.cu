@@ -608,7 +608,7 @@ int main() try {
         // Compare both part layouts on exactly representable operands,
         // including a partial row tile, full 128-row tile, and unrounded TP output.
         constexpr unsigned cols=64, width=512;
-        for (unsigned rows : {1U,2U,3U,4U,5U,6U,7U,8U,9U,10U,11U,12U,13U,14U,15U,16U,65U,128U}) {
+        for (unsigned rows : {1U,2U,3U,4U,5U,6U,7U,8U,9U,10U,11U,12U,13U,14U,15U,16U,65U,128U,135U}) {
             auto* dots=buffer<float>(rows*cols*2);
             auto* packed=buffer<float>(rows*width);
             auto* rounded=buffer<float>(rows*cols+1);
@@ -687,6 +687,140 @@ int main() try {
                         throw std::runtime_error("gfx1151 causal_gate_wmma mismatch");
             }
             for (void* p : std::initializer_list<void*>{w_start,w_cache,w_q,w_ref,w_gate})
+                check(hipFree(p));
+        }
+        // Verify fused launch_quantized_fractional_fragments is bitwise identical
+        // to op::quantize + launch_fractional_fragments (solo and distributed).
+        {
+            constexpr unsigned q_rows=32, q_width=512;
+            auto* q_in=buffer<float>(q_rows*q_width);
+            auto* q_tmp=buffer<float>(q_rows*q_width);
+            auto* q_ref_packed=buffer<float>(q_rows*q_width);
+            auto* q_fused_packed=buffer<float>(q_rows*q_width);
+            auto* q_peaks=buffer<float>(q_rows);
+            auto* q_remote=buffer<float>(q_rows);
+            for (unsigned i=0; i<q_rows*q_width; ++i)
+                q_in[i]=float(int((i*29)%199)-99)*0.03125F;
+            for (unsigned r=0; r<q_rows; ++r) q_remote[r]=float((r%7)+1)*1.5F;
+            for (int dist_mode=0; dist_mode<2; ++dist_mode) {
+                const float* rem=dist_mode ? q_remote : nullptr;
+                op::quantize<<<q_rows,256,0,stream>>>(q_in,q_tmp,q_width,0.F,nullptr,nullptr,rem);
+                strix::weight::launch_fractional_fragments(q_tmp,q_ref_packed,q_width,q_rows,stream);
+                if (dist_mode) {
+                    strix::dist::row_peak<<<q_rows,256,0,stream>>>(q_in,q_width,q_peaks);
+                    strix::weight::launch_quantized_fractional_fragments(
+                        q_in,q_fused_packed,q_tmp,q_peaks,rem,q_width,q_rows,stream);
+                } else {
+                    strix::weight::launch_quantized_fractional_fragments(
+                        q_in,q_fused_packed,q_tmp,nullptr,nullptr,q_width,q_rows,stream);
+                }
+                check(hipStreamSynchronize(stream));
+                const std::size_t packed_bytes=(std::size_t{q_rows}*(q_width/2)+std::size_t{q_rows}*(q_width/256))*sizeof(float);
+                if (std::memcmp(q_ref_packed,q_fused_packed,packed_bytes)!=0)
+                    throw std::runtime_error("fused quantized fractional fragments mismatch");
+            }
+            for (void* p : std::initializer_list<void*>{q_in,q_tmp,q_ref_packed,q_fused_packed,q_peaks,q_remote})
+                check(hipFree(p));
+        }
+        // Verify pack_int8_g256 + sum_mapped_int8_g256 wire compression accuracy.
+        {
+            for (unsigned groups : {26U, 27U}) {
+                const unsigned elems=groups*256U;
+                const unsigned wire=strix::dist::int8_g256_floats(elems);
+                auto* a_src=buffer<float>(elems);
+                auto* b_src=buffer<float>(elems);
+                auto* a_wire=buffer<float>(wire);
+                auto* b_wire=buffer<float>(wire);
+                auto* out=buffer<float>(elems);
+                for (unsigned i=0; i<elems; ++i) {
+                    a_src[i]=float(int((i*37)%251)-125)*0.02F;
+                    b_src[i]=float(int((i*53)%251)-125)*0.015F;
+                }
+                strix::dist::pack_int8_g256<<<groups,64,0,stream>>>(a_src,a_wire,groups);
+                strix::dist::pack_int8_g256<<<groups,64,0,stream>>>(b_src,b_wire,groups);
+                strix::dist::sum_mapped_int8_g256<<<groups,64,0,stream>>>(a_wire,b_wire,out,groups);
+                check(hipStreamSynchronize(stream));
+                double err2=0.0, ref2=0.0;
+                float max_abs=0.0F;
+                for (unsigned i=0; i<elems; ++i) {
+                    const float ref=strix::weight::scalar_float::bf16_round(a_src[i]+b_src[i]);
+                    const float diff=std::abs(out[i]-ref);
+                    max_abs=std::max(max_abs,diff);
+                    err2+=double(diff)*double(diff);
+                    ref2+=double(ref)*double(ref);
+                }
+                const double rel_l2=std::sqrt(err2/ref2);
+                if (!(rel_l2<0.01 && max_abs<0.05F))
+                    throw std::runtime_error("int8_g256 mapped reduction accuracy mismatch");
+                for (void* p : std::initializer_list<void*>{a_src,b_src,a_wire,b_wire,out})
+                    check(hipFree(p));
+            }
+        }
+        // Verify norm_residual_prenorm and swiglu_peak are bitwise identical to unfused kernels.
+        {
+            constexpr unsigned f_rows=16, f_w=512;
+            auto* x_ref=buffer<float>(f_rows*f_w);
+            auto* y_ref=buffer<float>(f_rows*f_w);
+            auto* x_fus=buffer<float>(f_rows*f_w);
+            auto* y_fus=buffer<float>(f_rows*f_w);
+            auto* w1=buffer<unsigned short>(f_w);
+            auto* w2=buffer<unsigned short>(f_w);
+            auto* p_ref=buffer<float>(f_rows);
+            auto* p_fus=buffer<float>(f_rows);
+            for (unsigned i=0; i<f_rows*f_w; ++i) {
+                x_ref[i]=x_fus[i]=float(int((i*17)%131)-65)*0.03125F;
+                y_ref[i]=y_fus[i]=float(int((i*23)%127)-63)*0.03125F;
+            }
+            for (unsigned j=0; j<f_w; ++j) {
+                w1[j]=static_cast<unsigned short>(strix::weight::scalar_float::f2u(float(int(j%19)-9)*0.0625F)>>16);
+                w2[j]=static_cast<unsigned short>(strix::weight::scalar_float::f2u(float(int(j%23)-11)*0.0625F)>>16);
+            }
+            op::norm<<<f_rows,256,0,stream>>>(y_ref,x_ref,w1,f_w,1e-8F,true,true,1.F);
+            op::norm<<<f_rows,256,0,stream>>>(x_ref,y_ref,w2,f_w,1e-5F,true,false,1.F);
+            strix::dist::row_peak<<<f_rows,256,0,stream>>>(y_ref,f_w,p_ref);
+            op::norm_residual_prenorm<<<f_rows,256,0,stream>>>(y_fus,x_fus,w1,w2,f_w,1e-8F,1e-5F,p_fus);
+            check(hipStreamSynchronize(stream));
+            if (std::memcmp(x_ref,x_fus,f_rows*f_w*sizeof(float))!=0 ||
+                std::memcmp(y_ref,y_fus,f_rows*f_w*sizeof(float))!=0 ||
+                std::memcmp(p_ref,p_fus,f_rows*sizeof(float))!=0)
+                throw std::runtime_error("fused norm_residual_prenorm mismatch");
+            op::swiglu<<<f_rows*f_w/256,256,0,stream>>>(x_ref,y_ref);
+            strix::dist::row_peak<<<f_rows,256,0,stream>>>(x_ref,f_w,p_ref);
+            op::swiglu_peak<<<f_rows,256,0,stream>>>(x_fus,y_fus,p_fus,f_w);
+            check(hipStreamSynchronize(stream));
+            if (std::memcmp(x_ref,x_fus,f_rows*f_w*sizeof(float))!=0 ||
+                std::memcmp(p_ref,p_fus,f_rows*sizeof(float))!=0)
+                throw std::runtime_error("fused swiglu_peak mismatch");
+            // Verify sum_mapped_int8_norm_residual_prenorm matches sum_mapped_int8_g256 + norm_residual_prenorm.
+            {
+                const unsigned groups=(f_rows*f_w)/256U;
+                const unsigned wire=strix::dist::int8_g256_floats(f_rows*f_w);
+                auto* la=buffer<float>(wire);
+                auto* rb=buffer<float>(wire);
+                auto* y_sum=buffer<float>(f_rows*f_w);
+                for (unsigned i=0; i<f_rows*f_w; ++i) {
+                    x_ref[i]=x_fus[i]=float(int((i*17)%131)-65)*0.03125F;
+                    y_ref[i]=float(int((i*23)%127)-63)*0.03125F;
+                    y_fus[i]=float(int((i*31)%113)-56)*0.025F;
+                }
+                strix::dist::pack_int8_g256<<<groups,64,0,stream>>>(y_ref,la,groups);
+                strix::dist::pack_int8_g256<<<groups,64,0,stream>>>(y_fus,rb,groups);
+                strix::dist::sum_mapped_int8_g256<<<groups,64,0,stream>>>(la,rb,y_sum,groups);
+                op::norm_residual_prenorm<<<f_rows,256,0,stream>>>(y_sum,x_ref,w1,w2,f_w,1e-8F,1e-5F,p_ref);
+                strix::dist::sum_mapped_int8_norm_residual_prenorm<<<f_rows,256,0,stream>>>(
+                    la,rb,groups,x_fus,y_fus,w1,w2,f_w,1e-8F,1e-5F,p_fus);
+                check(hipStreamSynchronize(stream));
+                for (unsigned i=0; i<f_rows*f_w; ++i) {
+                    if (!(std::abs(x_ref[i]-x_fus[i])<=1e-3F) || !(std::abs(y_sum[i]-y_fus[i])<=1e-3F))
+                        throw std::runtime_error("fused sum_mapped_int8_norm_residual_prenorm mismatch");
+                }
+                for (unsigned r=0; r<f_rows; ++r) {
+                    if (!(std::abs(p_ref[r]-p_fus[r])<=1e-3F))
+                        throw std::runtime_error("fused sum_mapped_int8_norm_residual_prenorm peak mismatch");
+                }
+                for (void* p : std::initializer_list<void*>{la,rb,y_sum}) check(hipFree(p));
+            }
+            for (void* p : std::initializer_list<void*>{x_ref,y_ref,x_fus,y_fus,w1,w2,p_ref,p_fus})
                 check(hipFree(p));
         }
     }

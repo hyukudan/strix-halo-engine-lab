@@ -79,6 +79,90 @@ inline void launch_fractional_fragments(const float* x, float* packed, unsigned 
     }
 }
 
+__global__ void fractional_row_peaks(const float* x, float* peaks, unsigned width) {
+    __shared__ float vals[256];
+    const unsigned t = threadIdx.x;
+    const unsigned base = blockIdx.x * width;
+    float peak = 0.0F;
+    unsigned j = t;
+    for (; j + 3U * 256U < width; j += 4U * 256U) {
+        const float v0 = x[base + j];
+        const float v1 = x[base + j + 256U];
+        const float v2 = x[base + j + 512U];
+        const float v3 = x[base + j + 768U];
+        peak = fmaxf(peak, fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3))));
+    }
+    for (; j < width; j += 256U) peak = fmaxf(peak, fabsf(x[base + j]));
+    vals[t] = peak;
+    __syncthreads();
+    for (unsigned d = 128U; d; d >>= 1) {
+        if (t < d) vals[t] = fmaxf(vals[t], vals[t + d]);
+        __syncthreads();
+    }
+    if (t == 0U) peaks[blockIdx.x] = vals[0];
+}
+
+// Fused per-row INT8 activation quantization + coalesced 16x16 K-major FP16
+// fragment packing. Bitwise identical to op::quantize + fractional_fragments_tiled
+// without writing/reading the full [rows, width] FP32 intermediate buffer.
+__global__ void fractional_fragments_quantized_tiled(const float* x, float* packed,
+                                                     const float* local_peaks,
+                                                     const float* remote_peaks,
+                                                     unsigned width, unsigned rows) {
+    __shared__ uint4 lds[16][16][2];
+    const unsigned tid = threadIdx.x;
+    const unsigned r_in = tid / 16;
+    const unsigned k_in = tid % 16;
+    const unsigned row_base = blockIdx.x * 16;
+    const unsigned grp = blockIdx.y;
+    const unsigned row = row_base + r_in;
+    const float maximum = remote_peaks ? fmaxf(local_peaks[row], remote_peaks[row]) : local_peaks[row];
+    const float scale = __half2float(__float2half(fmaxf(maximum / 127.0F, 0x1p-24F)));
+    const unsigned base_in = (row * (width / 256) + grp) * 256 + k_in * 16;
+    constexpr unsigned perm[16] = {0, 4, 1, 5, 2, 6, 3, 7, 8, 12, 9, 13, 10, 14, 11, 15};
+    using Fragment = _Float16 __attribute__((ext_vector_type(16)));
+    Fragment a;
+    float local_sum = 0.0F;
+#pragma unroll
+    for (unsigned i = 0; i < 16; ++i) {
+        const float v = x[base_in + perm[i]];
+        const float qv = scale * fminf(127.0F, fmaxf(-127.0F, nearbyintf(v / scale)));
+        const _Float16 h = static_cast<_Float16>(qv);
+        a[i] = h;
+        local_sum += static_cast<float>(h);
+    }
+    uint4 v[2];
+    __builtin_memcpy(v, &a, sizeof(a));
+    lds[k_in][r_in][0] = v[0];
+    lds[k_in][r_in][1] = v[1];
+#pragma unroll
+    for (int d = 8; d; d >>= 1)
+        local_sum += __shfl_xor(local_sum, d, 16);
+    if (k_in == 0)
+        packed[rows * (width / 2) + grp * rows + row] = local_sum;
+    __syncthreads();
+    const unsigned k_out = tid / 16;
+    const unsigned r_out = tid % 16;
+    const unsigned k_slice = grp * 16 + k_out;
+    uint4* dst = reinterpret_cast<uint4*>(packed + (k_slice * rows + row_base + r_out) * 8);
+    dst[0] = lds[k_out][r_out][0];
+    dst[1] = lds[k_out][r_out][1];
+}
+
+inline void launch_quantized_fractional_fragments(const float* x, float* packed,
+                                                  float* peaks_scratch,
+                                                  const float* local_peaks,
+                                                  const float* remote_peaks,
+                                                  unsigned width, unsigned rows, hipStream_t stream) {
+    const float* lpeaks = local_peaks;
+    if (!lpeaks) {
+        fractional_row_peaks<<<rows, 256, 0, stream>>>(x, peaks_scratch, width);
+        lpeaks = peaks_scratch;
+    }
+    fractional_fragments_quantized_tiled<<<dim3(rows / 16, width / 256), 256, 0, stream>>>(
+        x, packed, lpeaks, remote_peaks, width, rows);
+}
+
 // Algebraic group-scaled INT4 WMMA:
 //   sum(x * ((q + offset) * scale))
 //     = scale * (sum(x * (q + 16)) + (offset - 16) * sum(x))
@@ -260,19 +344,37 @@ inline void launch_fractional_wmma(const unsigned* codes, const __half* scales,
                     codes, scales, offsets, input, output, width, rows, parts, round);
         }
     };
-    if (rows >= 128 && (rows % 128) == 0 && parts == 1) {
+    if (rows >= 128 && parts == 1) {
         if (n <= 256) {
-            fractional_wmma<2, 1, false, false, false><<<dim3(rows / 32, n / 16), 32, 0, stream>>>(
-                codes, scales, offsets, input, output, width, rows, 1, round, 0);
-        } else {
+            if ((rows % 128) == 0 && rows >= 512) {
+                fractional_wmma<4, 1, false, false, false><<<dim3(rows / 64, n / 16), 32, 0, stream>>>(
+                    codes, scales, offsets, input, output, width, rows, 1, round, 0);
+            } else if ((rows % 32) == 0) {
+                fractional_wmma<2, 1, false, false, false><<<dim3(rows / 32, n / 16), 32, 0, stream>>>(
+                    codes, scales, offsets, input, output, width, rows, 1, round, 0);
+            } else {
+                fractional_wmma<2, 1, false, true, false><<<dim3((rows + 31) / 32, n / 16), 32, 0, stream>>>(
+                    codes, scales, offsets, input, output, width, rows, 1, round, 0);
+            }
+        } else if ((rows % 128) == 0) {
             fractional_wmma<8, 4, false, false, false><<<dim3(rows / 128, n / 64), 128, 0, stream>>>(
                 codes, scales, offsets, input, output, width, rows, 1, round, 0);
+        } else {
+            fractional_wmma<8, 4, false, true, false><<<dim3((rows + 127) / 128, n / 64), 128, 0, stream>>>(
+                codes, scales, offsets, input, output, width, rows, 1, round, 0);
         }
-    } else if (rows >= 128 && (rows % 128) == 0 && parts == 2) {
-        fractional_wmma<8, 4, false, false, false><<<dim3(rows / 128, n / 64), 128, 0, stream>>>(
-            codes, scales, offsets, input, output, width, rows, 2, false, 0);
-        fractional_wmma<8, 4, false, false, true><<<dim3(rows / 128, n / 64), 128, 0, stream>>>(
-            codes, scales, offsets, input, output, width, rows, 2, round, 1);
+    } else if (rows >= 128 && parts == 2) {
+        if ((rows % 128) == 0) {
+            fractional_wmma<8, 4, false, false, false><<<dim3(rows / 128, n / 64), 128, 0, stream>>>(
+                codes, scales, offsets, input, output, width, rows, 2, false, 0);
+            fractional_wmma<8, 4, false, false, true><<<dim3(rows / 128, n / 64), 128, 0, stream>>>(
+                codes, scales, offsets, input, output, width, rows, 2, round, 1);
+        } else {
+            fractional_wmma<8, 4, false, true, false><<<dim3((rows + 127) / 128, n / 64), 128, 0, stream>>>(
+                codes, scales, offsets, input, output, width, rows, 2, false, 0);
+            fractional_wmma<8, 4, false, true, true><<<dim3((rows + 127) / 128, n / 64), 128, 0, stream>>>(
+                codes, scales, offsets, input, output, width, rows, 2, round, 1);
+        }
     } else if (rows >= 32) {
         launch.template operator()<4>();
     } else {

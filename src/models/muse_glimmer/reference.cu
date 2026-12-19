@@ -38,7 +38,7 @@ namespace df = spec::dflash;
 using Vec = std::vector<float>;
 using Tokens = std::vector<std::uint32_t>;
 constexpr unsigned hidden = 6656, vocab = 202048, block = 16;
-#ifdef STRIX_PACKED_ROWS_SM120
+#if defined(STRIX_PACKED_ROWS_SM120) || defined(__HIPCC__)
 constexpr unsigned prompt_tile = 1024;
 #else
 constexpr unsigned prompt_tile = 256;
@@ -372,6 +372,10 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
     std::map<std::string,float> draft_scales_;
     bool device_target_ = false, direct_ = false, adaptive_ = false, wide_ = false, tensor_ = false;
     bool wmma_ = false, sharded_draft_ = false;
+#if defined(__HIPCC__)
+    unsigned prefill_tile_ = 256U;
+    bool int8_wire_ = false;
+#endif
     WindowPrices prices_{};
 #if defined(__HIPCC__)
     std::unique_ptr<dist::MappedReduction> mapped_;
@@ -442,7 +446,8 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
         auto outer = [&](const std::string& name) { return nv ? scales_.at(name+".weight_scale_2") : 1.F; };
         auto linear = [&](const std::string& name, float* src, float* dst, unsigned width,
                           unsigned n, bool split=false, bool assistant_matrix=false, unsigned count=0,
-                          unsigned row_offset=0, bool reuse=false) {
+                          unsigned row_offset=0, bool reuse=false, const float* precomputed_peaks=nullptr,
+                          bool defer_int8_sum=false) {
             if (!count) count=rows;
             auto& matrix=assistant_matrix?*packed_draft_:model_;
             auto& globals=assistant_matrix?draft_scales_:scales_;
@@ -471,17 +476,26 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             const float* remote=nullptr;
             float* partial=dst;
 #if defined(__HIPCC__)
-            const bool compact_wire=distributed && count>block && (count*n)%512==0;
+            const unsigned parts=split && !peer_ ? 2 : 1;
+            const bool int8_wire=distributed && count>block && int8_wire_ && (count*n)%256==0;
+            const bool compact_wire=int8_wire || (distributed && count>block && (count*n)%512==0);
+            const bool use_wmma=!nv && wmma_ && count>0 && n%64==0 && width%(256*parts)==0;
+            const unsigned wire_floats=int8_wire ? dist::int8_g256_floats(count*n)
+                                     : compact_wire ? (count*n/2U) : (count*n);
+            const bool fused_frag=use_wmma && !assistant_matrix && count>=16 && (count%16)==0;
             if (distributed) {
                 if (!assistant_matrix) {
-                    dist::row_peak<<<count,256,0,stream>>>(src,width,mapped_->local());
-                    mapped_->submit(stream,count);
+                    if (!precomputed_peaks)
+                        dist::row_peak<<<count,256,0,stream>>>(src,width,mapped_->local());
+                    mapped_->submit(stream,count,wire_floats);
                 }
                 remote=mapped_->remote();
                 if (!compact_wire) partial=mapped_->local();
             }
+#else
+            constexpr bool fused_frag=false;
 #endif
-            if (!assistant_matrix && (!nv || global>0)) {
+            if (!assistant_matrix && (!nv || global>0) && !fused_frag) {
                 unsigned group = nv ? 16 : width;
                 if (!reuse) op::quantize<<<count*width/group,nv?16:256,0,stream>>>(src,input_.data(),group,global,nullptr,nullptr,remote);
                 src=input_.data();
@@ -525,9 +539,17 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                 if (count>full) launch.template operator()<true,1>(full,count-full);
             } else {
 #if defined(__HIPCC__)
-                const unsigned parts=split && !peer_ ? 2 : 1;
-                if (wmma_ && count>0 && n%64==0 && width%(256*parts)==0) {
-                    if (!reuse) weight::launch_fractional_fragments(src,w.fragments.data(),width,count,stream);
+                if (use_wmma) {
+                    if (!reuse) {
+                        if (fused_frag) {
+                            weight::launch_quantized_fractional_fragments(
+                                src,w.fragments.data(),input_.data(),
+                                distributed ? mapped_->local() : precomputed_peaks,
+                                remote,width,count,stream);
+                        } else {
+                            weight::launch_fractional_fragments(src,w.fragments.data(),width,count,stream);
+                        }
+                    }
                     weight::launch_fractional_wmma(
                         reinterpret_cast<const unsigned*>(codes),reinterpret_cast<const __half*>(scale),
                         reinterpret_cast<const __half*>(offset_ptr),
@@ -541,7 +563,13 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             }
 #if defined(__HIPCC__)
             if (distributed) {
-                if (compact_wire) {
+                if (int8_wire) {
+                    const unsigned groups=(count*n)/256U;
+                    dist::pack_int8_g256<<<groups,64,0,stream>>>(dst,mapped_->local(),groups);
+                    mapped_->submit(stream,wire_floats);
+                    if (!defer_int8_sum)
+                        dist::sum_mapped_int8_g256<<<groups,64,0,stream>>>(mapped_->local(),remote,dst,groups);
+                } else if (compact_wire) {
                     dist::pack_bf16<<<(count*n/2)/256,256,0,stream>>>(dst,mapped_->local());
                     mapped_->submit(stream,count*n/2);
                     dist::sum_mapped_bf16<<<(count*n/2)/256,256,0,stream>>>(mapped_->local(),remote,dst);
@@ -554,10 +582,10 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
         };
         float* x=w.x.data();
         float* y=w.y.data();
-        auto norm = [&](const std::string& name, bool post=false, bool centered=true) {
+        auto norm = [&](const std::string& name, bool post=false, bool centered=true, float* peaks=nullptr) {
             auto weights=reinterpret_cast<const unsigned short*>(ptr(name+".weight"));
             op::norm<<<rows,256,0,stream>>>(post?y:x,post?x:y,weights,hidden,
-                post?1e-8F:1e-5F,centered,post,1);
+                post?1e-8F:1e-5F,centered,post,1,peaks);
         };
         auto embed_device = [&](unsigned count, bool target) {
             auto embed_name=std::string(root)+"embed_tokens";
@@ -593,10 +621,19 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             if (context) {
 #if defined(__HIPCC__)
                 if (shard) {
-                    project_draft("fc",w.taps.data(),mapped_->local(),5*hidden,hidden/2);
-                    mapped_->submit(stream,count*(hidden/2));
-                    dist::concat_halves<<<count*(hidden/2)/256,256,0,stream>>>(
-                        mapped_->local(),mapped_->remote(),x,hidden/2,rank_);
+                    const bool fc_bf16 = count > block && (count * (hidden / 2)) % 512 == 0;
+                    if (fc_bf16) {
+                        project_draft("fc",w.taps.data(),y,5*hidden,hidden/2);
+                        dist::pack_bf16<<<(count*(hidden/4))/256,256,0,stream>>>(y,mapped_->local());
+                        mapped_->submit(stream,count*(hidden/4));
+                        dist::concat_halves_bf16<<<(count*(hidden/4))/256,256,0,stream>>>(
+                            mapped_->local(),mapped_->remote(),x,hidden/2,rank_);
+                    } else {
+                        project_draft("fc",w.taps.data(),mapped_->local(),5*hidden,hidden/2);
+                        mapped_->submit(stream,count*(hidden/2));
+                        dist::concat_halves<<<count*(hidden/2)/256,256,0,stream>>>(
+                            mapped_->local(),mapped_->remote(),x,hidden/2,rank_);
+                    }
                 } else
 #endif
                 project_draft("fc",w.taps.data(),x,5*hidden,hidden);
@@ -779,12 +816,20 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             embed_device(rows,true);
 
             auto cache=w.kv.data();
+#if defined(__HIPCC__)
+            const bool fuse_norms = wmma_ && !nv && rows >= 16 && (rows % 16) == 0;
+            const bool fuse_int8_norm = fuse_norms && peer_ && rows > block && int8_wire_ && (rows * hidden) % 256 == 0;
+            if (fuse_norms) norm(std::string(root)+"layers.0.input_layernorm",false,true,input_.data());
+#else
+            constexpr bool fuse_norms = false;
+            constexpr bool fuse_int8_norm = false;
+#endif
             for (unsigned l=0; l<52; ++l) {
                 const auto& layer=plan_.layers[l];
                 const auto prefix=std::string(root)+"layers."+std::to_string(l)+".";
                 const auto att=prefix+"self_attn.";
-                norm(prefix+"input_layernorm");
-                linear(att+"q_proj",y,w.q.data(),hidden,heads*128);
+                if (!fuse_norms) norm(prefix+"input_layernorm");
+                linear(att+"q_proj",y,w.q.data(),hidden,heads*128,false,false,0,0,false,fuse_norms?input_.data():nullptr);
                 // All four projections consume the same normalized rows.
                 // Tensor FP4 uses the same dynamic unit outside the MLP.
                 const bool reuse=(tensor_ && !peer_) || (wmma_ && !nv);
@@ -828,14 +873,63 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                 op::causal_gate<<<dim3(heads,rows),32,0,stream>>>(w.q.data(),w.gate.data(),
                     cache,w.command.data(),capacity,layer.window,heads,kv);
                 cache+=capacity*512;
-                linear(att+"o_proj",w.q.data(),y,heads*128,hidden,true);
-                norm(prefix+"post_attention_layernorm",true);
-                norm(prefix+"pre_feedforward_layernorm");
-                linear(prefix+"mlp.gate_proj",y,w.gate.data(),hidden,ff);
+                linear(att+"o_proj",w.q.data(),y,heads*128,hidden,true,false,0,0,false,nullptr,fuse_int8_norm);
+#if defined(__HIPCC__)
+                if (fuse_int8_norm) {
+                    dist::sum_mapped_int8_norm_residual_prenorm<<<rows,256,0,stream>>>(
+                        mapped_->local(),mapped_->remote(),(rows*hidden)/256U,
+                        x,y,
+                        reinterpret_cast<const unsigned short*>(ptr(prefix+"post_attention_layernorm.weight")),
+                        reinterpret_cast<const unsigned short*>(ptr(prefix+"pre_feedforward_layernorm.weight")),
+                        hidden,1e-8F,1e-5F,input_.data());
+                } else
+#endif
+                if (fuse_norms) {
+                    op::norm_residual_prenorm<<<rows,256,0,stream>>>(
+                        y,x,
+                        reinterpret_cast<const unsigned short*>(ptr(prefix+"post_attention_layernorm.weight")),
+                        reinterpret_cast<const unsigned short*>(ptr(prefix+"pre_feedforward_layernorm.weight")),
+                        hidden,1e-8F,1e-5F,input_.data());
+                } else {
+                    norm(prefix+"post_attention_layernorm",true);
+                    norm(prefix+"pre_feedforward_layernorm");
+                }
+                linear(prefix+"mlp.gate_proj",y,w.gate.data(),hidden,ff,false,false,0,0,false,fuse_norms?input_.data():nullptr);
                 linear(prefix+"mlp.up_proj",y,w.up.data(),hidden,ff,false,false,0,0,reuse && !nv);
-                op::swiglu<<<rows*ff/256,256,0,stream>>>(w.gate.data(),w.up.data());
-                linear(prefix+"mlp.down_proj",w.gate.data(),y,ff,hidden,true);
-                norm(prefix+"post_feedforward_layernorm",true);
+#if defined(__HIPCC__)
+                if (fuse_norms) {
+                    float* peak_dst = peer_ ? mapped_->local() : input_.data();
+                    op::swiglu_peak<<<rows,256,0,stream>>>(w.gate.data(),w.up.data(),peak_dst,ff);
+                    linear(prefix+"mlp.down_proj",w.gate.data(),y,ff,hidden,true,false,0,0,false,peak_dst,fuse_int8_norm);
+                } else
+#endif
+                {
+                    op::swiglu<<<rows*ff/256,256,0,stream>>>(w.gate.data(),w.up.data());
+                    linear(prefix+"mlp.down_proj",w.gate.data(),y,ff,hidden,true);
+                }
+#if defined(__HIPCC__)
+                if (fuse_int8_norm) {
+                    const unsigned short* w_next = (l + 1U < 52U)
+                        ? reinterpret_cast<const unsigned short*>(ptr(std::string(root)+"layers."+std::to_string(l+1U)+".input_layernorm.weight"))
+                        : nullptr;
+                    dist::sum_mapped_int8_norm_residual_prenorm<<<rows,256,0,stream>>>(
+                        mapped_->local(),mapped_->remote(),(rows*hidden)/256U,
+                        x,y,
+                        reinterpret_cast<const unsigned short*>(ptr(prefix+"post_feedforward_layernorm.weight")),
+                        w_next,
+                        hidden,1e-8F,1e-5F,w_next?input_.data():nullptr);
+                } else
+#endif
+                if (fuse_norms && l + 1U < 52U) {
+                    const auto next_in=std::string(root)+"layers."+std::to_string(l+1U)+".input_layernorm.weight";
+                    op::norm_residual_prenorm<<<rows,256,0,stream>>>(
+                        y,x,
+                        reinterpret_cast<const unsigned short*>(ptr(prefix+"post_feedforward_layernorm.weight")),
+                        reinterpret_cast<const unsigned short*>(ptr(next_in)),
+                        hidden,1e-8F,1e-5F,input_.data());
+                } else {
+                    norm(prefix+"post_feedforward_layernorm",true);
+                }
 #if defined(__HIPCC__)
                 if (!plain && packed_draft_ && l%12==1)
                     op::store_tap<<<dim3((hidden+255)/256,rows),256,0,stream>>>(
@@ -886,8 +980,13 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             launched=w.library_prompt.try_launch(stream,step);
         else
 #endif
+#if defined(__HIPCC__)
+        if (!peer_ && !proposals && (rows==4 || rows==prefill_tile_))
+            launched=(rows==4?w.verify_four:w.prompt_graph).try_launch_resident(stream,rows,step,rows);
+#else
         if (!peer_ && !proposals && (rows==4 || rows==256))
             launched=(rows==4?w.verify_four:w.prompt_graph).try_launch_resident(stream,rows,step,rows);
+#endif
 #ifdef STRIX_PACKED_ROWS_SM120
         if (!peer_ && rows>1 && rows<block && (proposals || rows!=4)) {
             auto& graph=proposals?w.partial_speculative[rows]:w.partial_verify[rows];
@@ -1005,6 +1104,14 @@ public:
             wmma_=hipGetDevice(&device)==hipSuccess && hipGetDeviceProperties(&prop,device)==hipSuccess &&
                 std::string_view(prop.gcnArchName).starts_with("gfx1151");
         }
+        if (wmma_) {
+            prefill_tile_ = 512U;
+            if (const char* env = std::getenv("STRIX_MUSE_PREFILL_TILE")) {
+                const unsigned v = static_cast<unsigned>(std::strtoul(env, nullptr, 10));
+                if (v == 256U || v == 512U || v == 1024U) prefill_tile_ = v;
+            }
+            int8_wire_ = envcfg::flag("STRIX_TP2_WIRE_INT8", false, EnvFlagMatch::exact);
+        }
 #endif
         tensor_=tensor;
         direct_=direct!=nullptr;
@@ -1081,6 +1188,10 @@ public:
         prices_=first.prices_;
         wide_=first.wide_;
         wmma_=first.wmma_;
+#if defined(__HIPCC__)
+        prefill_tile_=first.prefill_tile_;
+        int8_wire_=first.int8_wire_;
+#endif
         tensor_=first.tensor_;
         packed_draft_=first.packed_draft_;
         draft_config_=first.draft_config_;
@@ -1195,7 +1306,13 @@ public:
         unsigned pos = 0, pending = 0, suffix_rows=0;
         while (pos<prompt.size()) {
             const unsigned left=static_cast<unsigned>(prompt.size())-pos;
-            const unsigned count = device_target_ && wide_ ? moe_prompt_pass::next_pass(left,tensor_ ? prompt_tile : 256U)
+            const unsigned active_tile =
+#if defined(__HIPCC__)
+                wmma_ ? prefill_tile_ : 256U;
+#else
+                tensor_ ? prompt_tile : 256U;
+#endif
+            const unsigned count = device_target_ && wide_ ? moe_prompt_pass::next_pass(left,active_tile)
                                                            : std::min(block,left);
             pending = forward(prompt.subspan(pos,count),pos).back();
             if (draft_) draft_->append_context(taps_,count);
