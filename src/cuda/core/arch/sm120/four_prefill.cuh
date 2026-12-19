@@ -124,7 +124,8 @@ inline void project_four(const unsigned* codes, const void* scales, const __half
                 codes,static_cast<const unsigned*>(scales),static_cast<const unsigned*>(input),
                 blocks,output,width,rows,global);
         };
-        if (rows>16) launch.template operator()<4>();
+        if (width%256==0 && rows>16) launch.template operator()<4,true>();
+        else if (rows>16) launch.template operator()<4>();
         else if (width%256==0 && n<=1024) {
             if (rows>8) launch.template operator()<2,true,1>();
             else launch.template operator()<1,true,1>();

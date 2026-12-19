@@ -322,8 +322,11 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
 #endif
         gpu::BasicStepGraph<> plain, single, verify, speculative, propose;
         gpu::BasicStepGraph<> verify_four, selector_graph, prompt_graph;
+        std::map<unsigned, gpu::BasicStepGraph<>> batch_step_graphs;
+        std::map<std::pair<unsigned, unsigned>, gpu::BasicStepGraph<>> propose_batch_graphs;
 #ifdef STRIX_PACKED_ROWS_SM120
         exec::CudaPromptGraph library_prompt;
+        std::map<std::pair<unsigned, unsigned>, exec::CudaPromptGraph> slot_prompt_graphs;
         gpu::Buffer<strix::cuda::core::sm120::PartialAttention> partial;
         // The combined graph writes draft IDs into the command buffer. Keep
         // it distinct from a target-only replay at the same width.
@@ -1343,7 +1346,8 @@ public:
 
     // ---- Shared-weight multi-slot BatchOps (slots > 1 on --device-target, !ranked) ----
     void linear_batched(const std::string& name, float* src, float* dst, unsigned width,
-                        unsigned n, unsigned count, bool split=false, bool assistant_matrix=false) {
+                        unsigned n, unsigned count, bool split=false, bool assistant_matrix=false,
+                        bool reuse=false) {
         namespace op = strix::exec::dense_step;
         auto& w = *work_;
         const auto stream = stream_.get();
@@ -1357,8 +1361,9 @@ public:
         if (global > 0 && n % 64 == 0 && width % 64 == 0) {
             auto packed = reinterpret_cast<unsigned char*>(scratch_in);
             auto blocks = packed + std::size_t{count} * width / 2;
-            strix::cuda::core::nvfp4::sm120::pack_groups<<<(count*width/2+127)/128,128,0,stream>>>(
-                src, packed, blocks, count*width/2, global);
+            if (!reuse)
+                strix::cuda::core::nvfp4::sm120::pack_groups<<<(count*width/2+127)/128,128,0,stream>>>(
+                    src, packed, blocks, count*width/2, global);
             if (lt_ && lt_->project(matrix.tensor(name+".weight").data(),
                 matrix.tensor(name+".weight_scale").data(), packed, blocks, dst, n, width, count,
                 global * globals.at(name+".weight_scale_2"), stream)) return;
@@ -1372,7 +1377,7 @@ public:
 #endif
         if (!assistant_matrix && (!nv || global > 0)) {
             unsigned group = nv ? 16 : width;
-            op::quantize<<<count*width/group, nv ? 16 : 256, 0, stream>>>(src, scratch_in, group, global);
+            if (!reuse) op::quantize<<<count*width/group, nv ? 16 : 256, 0, stream>>>(src, scratch_in, group, global);
             src = scratch_in;
         }
         const auto* codes_ptr = matrix.tensor(name + (nv ? ".weight" : ".weight_packed")).data();
@@ -1477,10 +1482,11 @@ public:
             const auto prefix = std::string(root) + "layers." + std::to_string(l) + ".";
             const auto att = prefix + "self_attn.";
             norm(prefix + "input_layernorm");
+            const bool reuse_qkv = tensor_ && nv;
             linear_batched(att + "q_proj", w.y.data(), w.q.data(), hidden, heads*128, total_rows);
-            linear_batched(att + "k_proj", w.y.data(), w.k.data(), hidden, kv*128, total_rows);
-            linear_batched(att + "v_proj", w.y.data(), w.v.data(), hidden, kv*128, total_rows);
-            linear_batched(att + "gate_proj", w.y.data(), w.gate.data(), hidden, heads*128, total_rows);
+            linear_batched(att + "k_proj", w.y.data(), w.k.data(), hidden, kv*128, total_rows, false, false, reuse_qkv);
+            linear_batched(att + "v_proj", w.y.data(), w.v.data(), hidden, kv*128, total_rows, false, false, reuse_qkv);
+            linear_batched(att + "gate_proj", w.y.data(), w.gate.data(), hidden, heads*128, total_rows, false, false, reuse_qkv);
             op::norm<<<total_rows*heads, 128, 0, stream>>>(w.q.data(), w.q.data(), nullptr, 128, 1e-5F, false, false, 3.87F);
             op::norm<<<total_rows*kv, 128, 0, stream>>>(w.k.data(), w.k.data(), nullptr, 128, 1e-5F, false, false, 1);
             unsigned capacity = layer.window ? layer.window + scratch : w.capacity;
@@ -1552,6 +1558,9 @@ public:
     bool has_drafter() const override { return bool(packed_draft_); }
     unsigned vocab_size() const override { return vocab; }
     unsigned context_limit() const override { return work_ ? work_->capacity : 16384U; }
+    unsigned prompt_tile_rows() const override {
+        return (device_target_ && wide_ && tensor_) ? prompt_tile : 256U;
+    }
 
     std::uint32_t prefill_slot(unsigned slot, unsigned pos,
                                std::span<const std::uint32_t> tokens) override {
@@ -1572,6 +1581,7 @@ public:
             const unsigned count = wide_ ? moe_prompt_pass::next_pass(left, prompt_tile)
                                          : std::min(block, left);
             const unsigned cur = pos + done;
+            const bool is_last = (done + count == tokens.size());
             cmd.resize(count + 1);
             cmd[0] = cur;
             rpos.resize(count);
@@ -1583,16 +1593,26 @@ public:
             }
             gpu::copy(w.command.data(), cmd.data(), cmd.size() * sizeof(unsigned), gpu::host_to_device, stream);
             gpu::copy(w.row_pos.data(), rpos.data(), rpos.size() * sizeof(op::RowPos), gpu::host_to_device, stream);
-            target_layers_batched(count, slot);
-            if (done + count == tokens.size()) {
-                float* logits_out = w.batch_output.data() ? w.batch_output.data() : output_.data();
-                auto weights = reinterpret_cast<const unsigned short*>(model_.tensor(std::string(root)+"norm.weight").data());
-                op::norm<<<count, 256, 0, stream>>>(w.x.data(), w.y.data(), weights, hidden, 1e-5F, false, false, 1);
-                linear_batched("lm_head", w.y.data() + std::size_t{count - 1} * hidden,
-                    logits_out, hidden, vocab, 1);
-                op::capped_argmax<<<1, 256, 0, stream>>>(logits_out, vocab, plan_.multiplier, plan_.cap, w.result.data());
+            auto step_prefill = [&] {
+                target_layers_batched(count, slot);
+                if (is_last) {
+                    float* logits_out = w.batch_output.data() ? w.batch_output.data() : output_.data();
+                    auto weights = reinterpret_cast<const unsigned short*>(model_.tensor(std::string(root)+"norm.weight").data());
+                    op::norm<<<count, 256, 0, stream>>>(w.x.data(), w.y.data(), weights, hidden, 1e-5F, false, false, 1);
+                    linear_batched("lm_head", w.y.data() + std::size_t{count - 1} * hidden,
+                        logits_out, hidden, vocab, 1);
+                    op::capped_argmax<<<1, 256, 0, stream>>>(logits_out, vocab, plan_.multiplier, plan_.cap, w.result.data());
+                }
+                if (packed_draft_) assistant_context_batched(count);
+            };
+            bool launched = false;
+#ifdef STRIX_PACKED_ROWS_SM120
+            if (tensor_ && wide_ && count == prompt_tile) {
+                const exec::GraphRouteScope route(exec::GraphRoute::cohort);
+                launched = w.slot_prompt_graphs[{(slot << 1U) | unsigned(is_last), count}].try_launch(stream, step_prefill);
             }
-            if (packed_draft_) assistant_context_batched(count);
+#endif
+            if (!launched) step_prefill();
             done += count;
         }
         gpu::copy(&next_id, w.result.data(), sizeof(next_id), gpu::device_to_host, stream);
@@ -1622,13 +1642,30 @@ public:
         gpu::StreamDrainOnError drain(stream, poisoned_);
         gpu::copy(w.command.data() + 1, toks.data(), toks.size() * sizeof(unsigned), gpu::host_to_device, stream);
         gpu::copy(w.row_pos.data(), rpos.data(), rpos.size() * sizeof(op::RowPos), gpu::host_to_device, stream);
-        target_layers_batched(total_rows);
-        float* logits_out = w.batch_output.data() ? w.batch_output.data() : output_.data();
-        auto weights = reinterpret_cast<const unsigned short*>(model_.tensor(std::string(root)+"norm.weight").data());
-        op::norm<<<total_rows, 256, 0, stream>>>(w.x.data(), w.y.data(), weights, hidden, 1e-5F, false, false, 1);
-        linear_batched("lm_head", w.y.data(), logits_out, hidden, vocab, total_rows);
-        op::capped_argmax<<<total_rows, 256, 0, stream>>>(logits_out, vocab, plan_.multiplier, plan_.cap, w.result.data());
-        if (packed_draft_) assistant_context_batched(total_rows);
+        const bool plain_batch = (total_rows == segments.size());
+        auto step_batch = [&] {
+            target_layers_batched(total_rows);
+            float* logits_out = w.batch_output.data() ? w.batch_output.data() : output_.data();
+            auto weights = reinterpret_cast<const unsigned short*>(model_.tensor(std::string(root)+"norm.weight").data());
+            op::norm<<<total_rows, 256, 0, stream>>>(w.x.data(), w.y.data(), weights, hidden, 1e-5F, false, false, 1);
+            linear_batched("lm_head", w.y.data(), logits_out, hidden, vocab, total_rows);
+            op::capped_argmax<<<total_rows, 256, 0, stream>>>(logits_out, vocab, plan_.multiplier, plan_.cap, w.result.data());
+            if (packed_draft_) assistant_context_batched(total_rows);
+        };
+        bool launched = false;
+        const bool use_lt =
+#ifdef STRIX_PACKED_ROWS_SM120
+            tensor_ && (plan_.nvfp4 ? (lt_ && total_rows == prompt_tile)
+                                    : ((fp8_int4_ || fractional_) && total_rows == prompt_tile));
+#else
+            false;
+#endif
+        constexpr std::size_t kMaxBatchGraphs = 64U;
+        if (!use_lt && (w.batch_step_graphs.contains(total_rows) || w.batch_step_graphs.size() < kMaxBatchGraphs)) {
+            const exec::GraphRouteScope route(plain_batch ? exec::GraphRoute::cohort : exec::GraphRoute::cohort_wide);
+            launched = w.batch_step_graphs[total_rows].try_launch_resident(stream, total_rows, step_batch, w.num_slots * block);
+        }
+        if (!launched) step_batch();
         std::vector<std::uint32_t> out(total_rows);
         gpu::copy(out.data(), w.result.data(), out.size() * sizeof(unsigned), gpu::device_to_host, stream);
         gpu::synchronize(stream);
@@ -1636,13 +1673,20 @@ public:
     }
 
     std::vector<std::uint32_t> propose_batch(std::span<const SlotProposalInput> slots) override {
+        return propose_batch(slots, block - 1U);
+    }
+
+    std::vector<std::uint32_t> propose_batch(std::span<const SlotProposalInput> slots,
+                                             unsigned max_draft_rows) override {
         namespace op = strix::exec::dense_step;
         if (poisoned_) throw std::runtime_error("Muse device stream failed");
         if (!work_ || !packed_draft_) throw std::invalid_argument("Muse propose_batch: drafter unavailable");
         auto& w = *work_;
         const unsigned batch = static_cast<unsigned>(slots.size());
         if (batch == 0 || batch > w.num_slots) throw std::invalid_argument("Muse propose_batch: invalid batch size");
+        const unsigned depth = std::clamp(max_draft_rows, 1U, block - 1U);
         const unsigned total_rows = batch * block;
+        const unsigned draft_rows = batch * depth;
         std::vector<unsigned> toks(total_rows, draft_config_.mask_token);
         std::vector<op::RowPos> rpos(total_rows);
         for (unsigned b = 0; b < batch; ++b) {
@@ -1655,107 +1699,146 @@ public:
         }
         const auto stream = stream_.get();
         const bool nv = plan_.nvfp4;
+        const bool reuse_draft = tensor_ && nv;
         gpu::StreamDrainOnError drain(stream, poisoned_);
         gpu::copy(w.command.data() + 1, toks.data(), toks.size() * sizeof(unsigned), gpu::host_to_device, stream);
         gpu::copy(w.row_pos.data(), rpos.data(), rpos.size() * sizeof(op::RowPos), gpu::host_to_device, stream);
-        auto ptr = [&](const std::string& name) { return model_.tensor(name).data(); };
-        auto offsets = [&](const std::string& name) {
-            return nv ? nullptr : reinterpret_cast<const __half*>(ptr(name+".weight_offset"));
-        };
-        auto outer = [&](const std::string& name) { return nv ? scales_.at(name+".weight_scale_2") : 1.F; };
-        auto bits = [&](const std::string& key) {
-            return reinterpret_cast<const unsigned short*>(packed_draft_->tensor(key).data());
-        };
-        auto dense = [&](const std::string& key, float* src, float* dst, unsigned n) {
-            if (wmma_ && total_rows % 8 == 0)
-                df::packed::linear<8><<<dim3(n/4, total_rows/8), 128, 0, stream>>>(bits(key), src, dst, hidden);
-            else
-                df::packed::linear<<<dim3(n/4, total_rows), 128, 0, stream>>>(bits(key), src, dst, hidden);
-        };
-        auto normalize_draft = [&](const std::string& key, float* src, float* dst, unsigned heads = 1) {
-            op::norm<<<total_rows*heads, heads == 1 ? 256 : 128, 0, stream>>>(src, dst, bits(key+".weight"),
-                heads == 1 ? hidden : 128, draft_config_.eps, false, false, 1);
-        };
-        auto embed_name = std::string(root) + "embed_tokens";
-        op::embedding<<<dim3(hidden/256, total_rows), 256, 0, stream>>>(
-            w.command.data() + 1, ptr(embed_name + (nv ? ".weight" : ".weight_packed")),
-            ptr(embed_name + ".weight_scale"), offsets(embed_name), outer(embed_name), w.x.data(), hidden);
-        constexpr unsigned d_heads = 32U, d_kv = 8U, d_ff = 19968U;
-        constexpr unsigned slots_cap = 2048 + scratch;
-        for (unsigned l = 0; l < 5; ++l) {
-            auto prefix = "layers." + std::to_string(l) + ".";
-            auto att = prefix + "self_attn.";
-            auto conv = [&](const std::string& key, bool post) {
-                if (!post) dense(key + "kernel_projection.weight", w.y.data(), w.delta.data(), 1664);
-                df::packed::filter_batched<<<dim3(block*hidden/256, batch), 256, 0, stream>>>(
-                    {w.y.data(), bits(key + "base_kernel"), w.delta.data(), w.filtered.data(), hidden, 2, 16, unsigned(post)},
-                    block, 1664, post ? w.x.data() : nullptr);
+        auto step_propose = [&] {
+            auto ptr = [&](const std::string& name) { return model_.tensor(name).data(); };
+            auto offsets = [&](const std::string& name) {
+                return nv ? nullptr : reinterpret_cast<const __half*>(ptr(name+".weight_offset"));
             };
-            normalize_draft(prefix + "input_layernorm", w.x.data(), w.y.data());
-            conv(prefix + "attention_conv.", false);
-            float* src = w.filtered.data();
-            linear_batched(att + "q_proj", src, w.q.data(), hidden, d_heads*128, total_rows, false, true);
-            normalize_draft(att + "q_norm", w.q.data(), w.q.data(), d_heads);
-            linear_batched(att + "k_proj", src, w.k.data(), hidden, d_kv*128, total_rows, false, true);
-            linear_batched(att + "v_proj", src, w.v.data(), hidden, d_kv*128, total_rows, false, true);
-            normalize_draft(att + "k_norm", w.k.data(), w.k.data(), d_kv);
-            auto cache = w.draft_cache.data() + std::size_t{l} * slots_cap * (d_kv * 256);
-            op::store_heads_batched<<<dim3(d_heads+d_kv, total_rows), 64, 0, stream>>>(
-                w.q.data(), w.k.data(), w.v.data(), cache, w.row_pos.data(), w.slot_draft_stride,
-                slots_cap, d_heads, d_kv, draft_config_.rope_theta, false);
+            auto outer = [&](const std::string& name) { return nv ? scales_.at(name+".weight_scale_2") : 1.F; };
+            auto bits = [&](const std::string& key) {
+                return reinterpret_cast<const unsigned short*>(packed_draft_->tensor(key).data());
+            };
+            auto dense = [&](const std::string& key, float* src, float* dst, unsigned n) {
+                if (wmma_ && total_rows % 8 == 0)
+                    df::packed::linear<8><<<dim3(n/4, total_rows/8), 128, 0, stream>>>(bits(key), src, dst, hidden);
+                else
+                    df::packed::linear<<<dim3(n/4, total_rows), 128, 0, stream>>>(bits(key), src, dst, hidden);
+            };
+            auto normalize_draft = [&](const std::string& key, float* src, float* dst, unsigned heads = 1) {
+                op::norm<<<total_rows*heads, heads == 1 ? 256 : 128, 0, stream>>>(src, dst, bits(key+".weight"),
+                    heads == 1 ? hidden : 128, draft_config_.eps, false, false, 1);
+            };
+            auto embed_name = std::string(root) + "embed_tokens";
+            op::embedding<<<dim3(hidden/256, total_rows), 256, 0, stream>>>(
+                w.command.data() + 1, ptr(embed_name + (nv ? ".weight" : ".weight_packed")),
+                ptr(embed_name + ".weight_scale"), offsets(embed_name), outer(embed_name), w.x.data(), hidden);
+            constexpr unsigned d_heads = 32U, d_kv = 8U, d_ff = 19968U;
+            constexpr unsigned slots_cap = 2048 + scratch;
+            for (unsigned l = 0; l < 5; ++l) {
+                auto prefix = "layers." + std::to_string(l) + ".";
+                auto att = prefix + "self_attn.";
+                auto conv = [&](const std::string& key, bool post) {
+                    if (!post) dense(key + "kernel_projection.weight", w.y.data(), w.delta.data(), 1664);
+                    df::packed::filter_batched<<<dim3(block*hidden/256, batch), 256, 0, stream>>>(
+                        {w.y.data(), bits(key + "base_kernel"), w.delta.data(), w.filtered.data(), hidden, 2, 16, unsigned(post)},
+                        block, 1664, post ? w.x.data() : nullptr);
+                };
+                normalize_draft(prefix + "input_layernorm", w.x.data(), w.y.data());
+                conv(prefix + "attention_conv.", false);
+                float* src = w.filtered.data();
+                linear_batched(att + "q_proj", src, w.q.data(), hidden, d_heads*128, total_rows, false, true);
+                normalize_draft(att + "q_norm", w.q.data(), w.q.data(), d_heads);
+                linear_batched(att + "k_proj", src, w.k.data(), hidden, d_kv*128, total_rows, false, true, reuse_draft);
+                linear_batched(att + "v_proj", src, w.v.data(), hidden, d_kv*128, total_rows, false, true, reuse_draft);
+                normalize_draft(att + "k_norm", w.k.data(), w.k.data(), d_kv);
+                auto cache = w.draft_cache.data() + std::size_t{l} * slots_cap * (d_kv * 256);
+                op::store_heads_batched<<<dim3(d_heads+d_kv, total_rows), 64, 0, stream>>>(
+                    w.q.data(), w.k.data(), w.v.data(), cache, w.row_pos.data(), w.slot_draft_stride,
+                    slots_cap, d_heads, d_kv, draft_config_.rope_theta, false);
 #if defined(__HIPCC__)
-            if (wmma_)
-                op::split_gate_batched(w.q.data(), nullptr, cache, w.row_pos.data(), w.slot_draft_stride,
-                    slots_cap, 2048, d_heads, d_kv, total_rows, w.fragments.data(), stream);
-            else
+                if (wmma_)
+                    op::split_gate_batched(w.q.data(), nullptr, cache, w.row_pos.data(), w.slot_draft_stride,
+                        slots_cap, 2048, d_heads, d_kv, total_rows, w.fragments.data(), stream);
+                else
 #endif
 #ifdef STRIX_PACKED_ROWS_SM120
-            if (tensor_)
-                strix::cuda::core::sm120::split_attention_batched(
-                    w.q.data(), nullptr, cache, w.row_pos.data(), w.slot_draft_stride,
-                    slots_cap, 2048, d_heads, d_kv, total_rows, w.partial.data(), stream);
-            else
+                if (tensor_)
+                    strix::cuda::core::sm120::split_attention_batched(
+                        w.q.data(), nullptr, cache, w.row_pos.data(), w.slot_draft_stride,
+                        slots_cap, 2048, d_heads, d_kv, total_rows, w.partial.data(), stream);
+                else
 #endif
-            op::causal_gate_batched<<<dim3(d_heads, total_rows), 32, 0, stream>>>(
-                w.q.data(), nullptr, cache, w.row_pos.data(), w.slot_draft_stride,
-                slots_cap, 2048, d_heads, d_kv);
-            linear_batched(att + "o_proj", w.q.data(), w.y.data(), d_heads*128, hidden, total_rows, false, true);
-            conv(prefix + "attention_conv.", true);
-            normalize_draft(prefix + "post_attention_layernorm", w.x.data(), w.y.data());
-            conv(prefix + "mlp_conv.", false);
-            linear_batched(prefix + "mlp.gate_proj", src, w.gate.data(), hidden, d_ff, total_rows, false, true);
-            linear_batched(prefix + "mlp.up_proj", src, w.up.data(), hidden, d_ff, total_rows, false, true);
-            op::swiglu<<<total_rows*d_ff/256, 256, 0, stream>>>(w.gate.data(), w.up.data());
-            linear_batched(prefix + "mlp.down_proj", w.gate.data(), w.y.data(), d_ff, hidden, total_rows, false, true);
-            conv(prefix + "mlp_conv.", true);
+                op::causal_gate_batched<<<dim3(d_heads, total_rows), 32, 0, stream>>>(
+                    w.q.data(), nullptr, cache, w.row_pos.data(), w.slot_draft_stride,
+                    slots_cap, 2048, d_heads, d_kv);
+                linear_batched(att + "o_proj", w.q.data(), w.y.data(), d_heads*128, hidden, total_rows, false, true);
+                conv(prefix + "attention_conv.", true);
+                normalize_draft(prefix + "post_attention_layernorm", w.x.data(), w.y.data());
+                conv(prefix + "mlp_conv.", false);
+                linear_batched(prefix + "mlp.gate_proj", src, w.gate.data(), hidden, d_ff, total_rows, false, true);
+                linear_batched(prefix + "mlp.up_proj", src, w.up.data(), hidden, d_ff, total_rows, false, true, reuse_draft);
+                op::swiglu<<<total_rows*d_ff/256, 256, 0, stream>>>(w.gate.data(), w.up.data());
+                linear_batched(prefix + "mlp.down_proj", w.gate.data(), w.y.data(), d_ff, hidden, total_rows, false, true);
+                conv(prefix + "mlp_conv.", true);
+            }
+            normalize_draft("norm", w.x.data(), w.y.data());
+            float* logits_out = w.batch_output.data() ? w.batch_output.data() : output_.data();
+            // Compact only the requested draft rows [1..depth] per block so lm_head
+            // and shortlist skip anchor rows and unused tail rows at high C.
+            const bool compact_head = (depth < block - 1U) || !wmma_;
+            if (compact_head) {
+                const std::size_t row_bytes = std::size_t{hidden} * sizeof(float);
+#if defined(__HIPCC__)
+                gpu::check(hipMemcpy2DAsync(w.taps.data(), std::size_t{depth} * row_bytes,
+                    w.y.data() + hidden, std::size_t{block} * row_bytes,
+                    std::size_t{depth} * row_bytes, batch, hipMemcpyDeviceToDevice, stream),
+                    "compact draft rows");
+#else
+                gpu::check(cudaMemcpy2DAsync(w.taps.data(), std::size_t{depth} * row_bytes,
+                    w.y.data() + hidden, std::size_t{block} * row_bytes,
+                    std::size_t{depth} * row_bytes, batch, cudaMemcpyDeviceToDevice, stream),
+                    "compact draft rows");
+#endif
+                linear_batched("lm_head", w.taps.data(), logits_out, hidden, vocab, draft_rows);
+            } else {
+                linear_batched("lm_head", w.y.data(), logits_out, hidden, vocab, total_rows);
+            }
+            dense("candidate_selector.hidden_projection.weight", w.y.data(), w.selector.data(), 256);
+            if (wmma_) {
+                if (compact_head) {
+                    df::packed::shortlist_batched<true><<<dim3(draft_rows, df::packed::chunks), 256, 0, stream>>>(
+                        logits_out, vocab, 1.F, 0.F, w.chunk_ids.data(), w.chunk_scores.data(), depth);
+                } else {
+                    df::packed::shortlist_batched<false><<<dim3(draft_rows, df::packed::chunks), 256, 0, stream>>>(
+                        logits_out, vocab, 1.F, 0.F, w.chunk_ids.data(), w.chunk_scores.data(), block);
+                }
+                df::packed::shortlist<true><<<draft_rows, 256, 0, stream>>>(
+                    w.chunk_scores.data(), df::packed::chunks*16, 1, 1,
+                    w.candidates.data(), w.unary.data(), w.chunk_ids.data(), w.failure.data());
+            } else {
+                df::packed::shortlist_batched<true><<<dim3(draft_rows, 1), 256, 0, stream>>>(
+                    logits_out, vocab, 1.F, 0.F, w.candidates.data(), w.unary.data(), depth, w.failure.data());
+            }
+            df::packed::select_path_batched<<<batch, 512, 0, stream>>>(
+                w.candidates.data(), w.unary.data(), w.selector.data(),
+                bits("candidate_selector.predecessor_codebook"),
+                bits("candidate_selector.successor_codebook"),
+                w.command.data() + 1, depth);
+        };
+        bool launched = false;
+        const bool use_lt =
+#ifdef STRIX_PACKED_ROWS_SM120
+            tensor_ && (plan_.nvfp4 ? (lt_ && (total_rows == prompt_tile || draft_rows == prompt_tile))
+                                    : ((fp8_int4_ || fractional_) && (total_rows == prompt_tile || draft_rows == prompt_tile)));
+#else
+            false;
+#endif
+        if (!use_lt) {
+            const exec::GraphRouteScope route(exec::GraphRoute::draft_lanes);
+            launched = w.propose_batch_graphs[{batch, depth}].try_launch_resident(
+                stream, total_rows, step_propose, w.num_slots * block);
         }
-        normalize_draft("norm", w.x.data(), w.y.data());
-        float* logits_out = w.batch_output.data() ? w.batch_output.data() : output_.data();
-        linear_batched("lm_head", w.y.data(), logits_out, hidden, vocab, total_rows);
-        dense("candidate_selector.hidden_projection.weight", w.y.data(), w.selector.data(), 256);
-        const unsigned draft_rows = batch * (block - 1);
-        if (wmma_) {
-            df::packed::shortlist_batched<<<dim3(draft_rows, df::packed::chunks), 256, 0, stream>>>(
-                logits_out, vocab, 1.F, 0.F, w.chunk_ids.data(), w.chunk_scores.data(), block);
-            df::packed::shortlist<true><<<draft_rows, 256, 0, stream>>>(
-                w.chunk_scores.data(), df::packed::chunks*16, 1, 1,
-                w.candidates.data(), w.unary.data(), w.chunk_ids.data(), w.failure.data());
-        } else {
-            df::packed::shortlist_batched<<<dim3(draft_rows, 1), 256, 0, stream>>>(
-                logits_out, vocab, 1.F, 0.F, w.candidates.data(), w.unary.data(), block, w.failure.data());
-        }
-        df::packed::select_path_batched<<<batch, 512, 0, stream>>>(
-            w.candidates.data(), w.unary.data(), w.selector.data(),
-            bits("candidate_selector.predecessor_codebook"),
-            bits("candidate_selector.successor_codebook"),
-            w.command.data() + 1);
+        if (!launched) step_propose();
         gpu::copy(toks.data(), w.command.data() + 1, toks.size() * sizeof(unsigned), gpu::device_to_host, stream);
         gpu::synchronize(stream);
-        std::vector<std::uint32_t> proposals;
-        proposals.reserve(draft_rows);
+        std::vector<std::uint32_t> proposals(batch * (block - 1), 0U);
         for (unsigned b = 0; b < batch; ++b)
-            for (unsigned r = 1; r < block; ++r)
-                proposals.push_back(toks[b * block + r]);
+            for (unsigned r = 1; r <= depth; ++r)
+                proposals[b * (block - 1) + (r - 1)] = toks[b * block + r];
         return proposals;
     }
 

@@ -186,6 +186,9 @@ void check_muse_cohort_exactness() {
                 require(got[i] == solo_ref[i], "C=2/C=4 cohort tokens must match C=1 solo 128/128");
         }
     }
+    const auto caps = muse_draft_caps_for_tile(8U, 15U, 32U);
+    require(caps == std::vector<std::uint32_t>{15, 15, 9, 7, 5, 4, 3, 3},
+            "single-tile draft depth cap table mismatch");
 }
 } // namespace
 
