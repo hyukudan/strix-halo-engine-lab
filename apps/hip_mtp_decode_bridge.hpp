@@ -428,10 +428,10 @@ struct MtpDecodeTargetParents final {
         // its final bilateral vote and the pipe). Null or empty: the boundary agreed a solo route.
         std::unique_ptr<qwen_pp::PairTransport>* pair_link = nullptr;
     } tiled;
-    // A block drafter bound as the external proposal source of this state's greedy cycles
+    // A block drafter bound as the external proposal source of this state's unconstrained cycles
     // (HipMtpGreedyRuntime::set_block_proposer; apps/qwen_dflash_binding.hpp, --dflash): the proposer and the taps
     // of every target row of this state (serial rows of the target producer, the verify windows' rows; the tiled
-    // prompt's block rows through tiled.tap_rows). Unset: no proposer and no tap. Greedy unconstrained cycles only.
+    // prompt's block rows through tiled.tap_rows). Unset: no proposer and no tap. Coupled sampling keeps the chain.
     struct BlockDraft {
         std::shared_ptr<spec::BlockProposer> proposer;
         // The proposer adapts its width (block-width-adapt-v1). The window owner's width choice for these cycles
@@ -3345,7 +3345,8 @@ private:
             // A block proposer belongs only to the slot whose target rows it observes.
             if (s.window && !s.request.constraint && s.parents->block_draft.proposer) {
                 s.window->set_external_width_adapt(s.parents->block_draft.width_adapt);
-                s.greedy->set_block_proposer(s.parents->block_draft.proposer);
+                s.greedy->set_block_proposer(s.parents->block_draft.proposer, s.request.prompt,
+                    options_.product_profile.profile == strix::profile::Name::standard);
             }
             if (m.draft_chain) {
                 s.greedy->set_draft_min_probability(mtp_draft_min_probability(m));
@@ -4203,7 +4204,8 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                         if((!q.constraint || route.mtp) && window)greedy.use_window_verifier(window);
                         if(!q.constraint && window && parents->block_draft.proposer) {
                             window->set_external_width_adapt(parents->block_draft.width_adapt);
-                            greedy.set_block_proposer(parents->block_draft.proposer);
+                            greedy.set_block_proposer(parents->block_draft.proposer, q.prompt,
+                                options.product_profile.profile == strix::profile::Name::standard);
                         }
                         if(m.draft_chain)greedy.set_draft_min_probability(mtp_draft_min_probability(m));
                         if(!q.constraint)greedy.set_draft_confidence_depth(m.confidence_depth);
@@ -4921,7 +4923,8 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
         if(window && !qualify)greedy.use_window_verifier(window);
         if(window && !qualify && parents->block_draft.proposer) {
             window->set_external_width_adapt(parents->block_draft.width_adapt);
-            greedy.set_block_proposer(parents->block_draft.proposer);
+            greedy.set_block_proposer(parents->block_draft.proposer, options.tokens,
+                options.product_profile.profile == strix::profile::Name::standard);
         }
         if(m.draft_chain)greedy.set_draft_min_probability(mtp_draft_min_probability(m));
         greedy.set_draft_confidence_depth(m.confidence_depth);

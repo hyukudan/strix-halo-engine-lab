@@ -1,3 +1,5 @@
+#include <fstream>
+#include "strix/spec/lookup/suffix_tail.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/spec/selector/arm_selector.hpp"
 #include "strix/spec/mtp/resident_causal.hpp"
@@ -138,6 +140,23 @@ struct HipMtpGreedyRuntime::Impl {
     HipMtpDeviceSeed next_device_seed, previous_feedback;
     std::vector<float> probabilities,runner_ups;
     std::vector<TokenDraft> lookup_drafts;
+    std::optional<spec::DualSam> suffix;
+    void extend_block(std::uint32_t limit,bool sampled) {
+        if(!suffix || candidates.empty() || candidates.size()>=limit) return;
+        std::vector<double> costs(limit+2U);
+        for(std::size_t r=1;r<costs.size();++r) costs[r]=1.0+static_cast<double>(r-1U)/limit;
+        spec::SuffixTailPolicy policy{costs};
+        policy.max_total_rows=limit+1U;
+        for(double p:ngram_acceptance) {
+            policy.survival*=p;
+            policy.expected+=policy.survival;
+        }
+        const auto added=sampled?spec::append_suffix_tail(*suffix,lookup_drafts,policy)
+                                :spec::append_suffix_tail(*suffix,candidates,policy);
+        if(sampled) while(candidates.size()<lookup_drafts.size())
+            candidates.push_back(lookup_drafts[candidates.size()].token);
+        ngram_acceptance.insert(ngram_acceptance.end(),added,policy.prior);
+    }
 
     // Choose the deterministic source before drawing any predictor token.
     // Switching sources after observing a draw would change its proposal law.
@@ -295,15 +314,29 @@ void HipMtpGreedyRuntime::enable_frame_draft(std::span<const std::uint32_t> prom
 const MtpFrameDraftStats* HipMtpGreedyRuntime::frame_stats() const noexcept {
     return impl_->frame?&impl_->frame->stats():nullptr;
 }
-void HipMtpGreedyRuntime::set_block_proposer(std::shared_ptr<spec::BlockProposer> proposer) {
+void HipMtpGreedyRuntime::set_block_proposer(std::shared_ptr<spec::BlockProposer> proposer,
+    std::span<const std::uint32_t> prompt,bool exact) {
     auto& i=*impl_;
     require(!i.busy,"MTP block proposer binds to an idle owner");
     i.block=std::move(proposer);
     i.selector.reset();
+    i.suffix.reset();
+    if(i.block && envcfg::flag("STRIX_SPEC_SUFFIX_TAIL",false))
+        i.suffix.emplace(prompt);
     if(i.block) {
         const auto mode=envcfg::choice("STRIX_ARM_SELECTOR",{"off","measured","deterministic","1"},0);
         using Pricing=spec::GreedyArmSelector::Pricing;
-        if(mode) i.selector.emplace(mode==1?Pricing::measured:Pricing::deterministic);
+        if(mode) {
+            const bool measured=mode==1 && !exact && !i.target->token_sampler();
+            auto costs=spec::GreedyArmSelector::default_costs;
+            if(const auto* path=envcfg::lookup_unrecorded("STRIX_ARM_COST_FILE"); !measured && path && *path) {
+                std::ifstream input(path);
+                for(auto& cost:costs)
+                    require((input>>cost) && std::isfinite(cost) && cost>0,"expected positive MTP, block and plain costs");
+                require((input>>std::ws).eof(),"unexpected trailing arm costs");
+            }
+            i.selector.emplace(measured?Pricing::measured:Pricing::deterministic,costs);
+        }
     }
 }
 bool HipMtpGreedyRuntime::block_proposed_cycle() const noexcept {return impl_->ds.block_first;}
@@ -532,8 +565,13 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
         // An external block proposal (set_block_proposer) takes the cycle as a gated context span does: no predictor
         // forward, external rows sized by the proposer's acceptance, the target verifies every row. Empty: the
         // cycle drafts as without the proposer.
-        const bool can_block=i.block && !sampler && !full_chain && i.window && depth;
-        if(can_block && i.selector && i.mtp->draft_head() && !multi_lane && cost_model)
+        if(i.suffix) i.suffix->append(pending);
+        const bool compete=i.selector && i.mtp->draft_head() && !multi_lane && (cost_model || sampler);
+        const bool can_block=i.block && !full_chain && i.window && depth &&
+            (!sampler || (!multi_lane && !sampler->coupled() && sampler->policy().temperature>0)) &&
+            i.block->sampling(sampler?sampler->policy().temperature:0.0,
+                sampler?speculation_rng_detail::identity_key(sampler->rng_identity()):0U,compete);
+        if(can_block && compete)
             i.ds.arm=i.selector->begin();
         if(can_block && (!i.ds.arm || i.ds.arm==spec::GreedyArmSelector::block)) {
             i.block_proposal.clear();
@@ -548,6 +586,14 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
                 i.ngram_acceptance.assign(b.acceptance.begin(),b.acceptance.begin()+static_cast<std::ptrdiff_t>(n));
                 // The common copy path below publishes these probabilities once.
                 for(auto& p:i.ngram_acceptance) p=std::clamp(p,0.0,1.0);
+                if(sampler) {
+                    require(b.q.size()==b.tokens.size(),"missing block proposal laws");
+                    for(std::size_t r=0;r<n;++r)
+                        i.lookup_drafts.push_back(i.mtp->block_draft(i.ds.position+1U+r,b.tokens[r],b.q[r]));
+                }
+                i.extend_block(depth,static_cast<bool>(sampler));
+                // Block and suffix proposals bypass TokenSampler::draft().
+                if(sampler) for(std::size_t r=0;r<i.lookup_drafts.size();++r) sampler->count_draft();
                 i.ds.block_first=i.ds.history_first=i.ds.copy_first=true;
             }
         }
@@ -609,7 +655,7 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
                 ? i.window->draft_schedule(depth) : spec::MtpDraftSchedule{};
             i.ds.open=i.mtp->propose_chain_begin(i.plan,i.activation,*i.session,i.draft,depth,
                 full_chain || survival || confidence?0.0F:i.min_probability,
-                confidence || !i.candidates.empty()?decltype(keep){}:keep,
+                confidence || !i.candidates.empty() || (sampler && i.block)?decltype(keep){}:keep,
                 i.candidates,confidence?confidence_depth:spec::MtpConfidenceDepth{},depth_policy,schedule);
         } else i.candidates=i.backend->propose_candidates(*i.session,i.draft,depth);
     } catch(...) {fail_cycle();throw;}
@@ -1030,9 +1076,13 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::finish_cycle(const HipMtpTargetHidd
                 {verified.verified_candidates,out.accepted_candidates,
                  verified.discarded_slot?0U:std::min(i.ds.burst_predictor_rows,i.external_first)});
         }
+        if(i.suffix && !verified.discarded_slot && !out.emitted_tokens.empty())
+            i.suffix->commit(std::span<const std::uint32_t>(out.emitted_tokens).first(out.emitted_tokens.size()-1U));
+        const auto neural_rows=static_cast<std::uint32_t>(i.block_proposal.tokens.size());
         if(i.block) i.block->committed({initial.predicted_token(),i.ds.position,
             verified.discarded_slot?std::span<const std::uint32_t>{}:std::span<const std::uint32_t>(out.emitted_tokens),
-            verified.verified_candidates,out.accepted_candidates,i.ds.block_first});
+            i.ds.block_first?std::min(neural_rows,verified.verified_candidates):verified.verified_candidates,
+            i.ds.block_first?std::min(neural_rows,out.accepted_candidates):out.accepted_candidates,i.ds.block_first});
         if(i.ds.arm && !verified.discarded_slot) {
             const double wall=std::chrono::duration<double,std::milli>(
                 std::chrono::steady_clock::now()-i.ds.start).count();

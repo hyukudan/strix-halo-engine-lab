@@ -2133,7 +2133,11 @@ Options parse_options(
         m.sidecar_sha256=std::move(sha);
         if (assets == DecodeAssets::verify) strix::session::verify_qwen4_drafter(m.sidecar);
     }
-    const bool sampled_block = options.dflash_speculate && mtp_sampling(options.mtp);
+    const auto draft_tier = options.product_profile_requested.value_or(strix::qwen::profile::kImplicit);
+    const bool implicit_block = !options.dflash_directory.empty() && !options.dflash_score_only &&
+        options.mtp.enabled && (draft_tier == profile::Name::fast || draft_tier == profile::Name::turbo);
+    const bool sampled_block = (options.dflash_speculate || implicit_block) &&
+        (mtp_sampling(options.mtp) || options.http_serve);
     options.mtp.sampler_options = validate_sampling_startup_environment(
         sampled_block ? SampledAcceptance::rejection : SampledAcceptance::coupled);
     resolve_http_route(options);

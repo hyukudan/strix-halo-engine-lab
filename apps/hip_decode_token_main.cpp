@@ -1288,7 +1288,7 @@ static int run_decode_entry(
             "  --pair-mode auto|replica|split|disaggregate (server config: pair_mode)\n"
             "  --pair-form auto|single|replica|layer-pair-serve|tp2-resident (server config: pair_form)\n"
             "  --profile exact|fast|turbo|quality (default EXACT for identified Qwen4-35B-A3B, FAST otherwise)\n"
-            "  --dflash DIR [--dflash-speculate | --dflash-score-only] (greedy MTP verification or serial scoring)\n"
+            "  --dflash DIR [--dflash-speculate | --dflash-score-only] (MTP window verification or serial scoring)\n"
             "  --allow-pending (benchmark runnable pending profile rows; unqualified)\n"
             "  --optimization-profile auto|manual (default auto, qualified checkpoint only)\n"
             "  --baseline / STRIX_BASELINE=1 (historical resolution, controlled defaults off)\n"
@@ -6082,6 +6082,12 @@ static int run_decode_entry(
                         dump_options.mtp_bundle_path.clear();
                         dump_options.mtp.golden.clear();dump_options.mtp.golden_sha256.clear();
                         dump_options.mtp.golden_dump=temp.string();
+                        // Calibration replays the prompt without generating tokens. Keep the
+                        // request sampler on request_options only, including on a cold cache.
+                        dump_options.mtp.sample_options=false;
+                        dump_options.mtp.sample_temperature=0;
+                        dump_options.mtp.sample_repeats=1;
+                        dump_options.mtp.sample_timing_schedule=false;
                         strix::decode_cli::withdraw_mtp_copy_wide(dump_options, "calibration golden dump runs no wide copy cycle");
                         std::ostringstream ignored;
                         strix::decode_cli::run_mtp_decode_bridge(dump_options,model,compiled,parents,session,direct_dispatcher,

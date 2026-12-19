@@ -1,3 +1,4 @@
+#include "strix/spec/verify/block_proposer.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/spec/mtp/resident_causal.hpp"
 #include "strix/spec/mtp/selector_exchange.hpp"
@@ -1640,6 +1641,18 @@ void HipMtpRuntime::set_draft_sampler(std::shared_ptr<TokenSampler> sampler) {
     require(p.draft_exact || p.cache_profile==DraftCacheProfile::mixed,
         "uniform generation cache profiles currently require greedy drafts");
     p.sampler=std::move(sampler);
+}
+TokenDraft HipMtpRuntime::block_draft(std::uint64_t position,std::uint32_t token,
+                                     const spec::ExactDistribution& law) const {
+    require(law.mass(token) && law.support().size()<=16U,"invalid bounded block draft");
+    std::vector<std::uint32_t> ids;
+    std::vector<double> probabilities;
+    for(const auto [id,mass]:law.support()) {
+        require(id<resources().model().vocab_size,"block support outside vocabulary");
+        ids.push_back(id);
+        probabilities.push_back(static_cast<double>(mass)/spec::ExactDistribution::denominator);
+    }
+    return {position,token,make_token_distribution_from_probabilities(ids,probabilities),{}};
 }
 std::span<const TokenDraft> HipMtpRuntime::sampled_drafts() const noexcept {return impl_->sampled;}
 std::span<const float> HipMtpRuntime::draft_runner_up_probabilities() const noexcept {return impl_->runner_ups;}

@@ -1,5 +1,6 @@
 // Included by the HIP and CUDA sampling translation units.
 #include "strix/token_sampling_timing.hpp"
+#include "strix/spec/device_accept.hpp"
 #include "strix/serve/resident_tail.hpp"
 #include "strix/spec/verify/draft_verify_runner.hpp"
 
@@ -38,7 +39,7 @@ struct RowArgs {
     double* q_out = nullptr;                 // draft rows: the distribution per index, 0 outside it
     std::uint32_t* token_out = nullptr;      // draft rows: device copy of the sampled token
     std::uint32_t draft = kNone, q_count = 0;
-    bool point_draft = false;
+    bool point_draft = false, defer_bonus = false;
     double u_plain = 0.0, u_accept = 0.0, u_residual = 0.0;
 };
 struct Rows {
@@ -90,20 +91,40 @@ __device__ __forceinline__ void enter_sample_tail(bool early) {
 #endif
 }
 
+constexpr unsigned flag_deferred = 1U << 30;
 struct SampleWindow {
     unsigned offset = 0, rows = 0, stops = 0;
     bool coupled = false;
+    double bonus_draw = 0;
     std::uint32_t drafts[kMaxRows - 1U]{};
     std::uint32_t stop[spec::sampled_window_max_stops]{};
 };
 struct SampleWindows { SampleWindow windows[kMaxRows]; };
 
 __global__ void finish_sample_windows_kernel(SampleWindows batch, const Result* results,
-                                             spec::SampledWindowResult* output) {
+                                             const Candidate* compact, spec::SampledWindowResult* output) {
     const auto& window = batch.windows[blockIdx.x];
     spec::SampledWindowResult selected{};
     for (unsigned row = 0; row < window.rows; ++row) {
-        const auto result = results[window.offset + row];
+        auto result = results[window.offset + row];
+        // Only a reached compact bonus needs a CDF lookup. Its original normalized
+        // row remains live in this enqueue's scratch until this kernel completes.
+        if (result.flags == flag_deferred) {
+            const auto* entries = compact + (window.offset + row) * kCand;
+            const auto count = result.token;
+            spec::BonusSummary<8> summary{};
+            for (unsigned j = 0; j < count; ++j) summary.observe(entries[j].id, entries[j].w);
+            result.token = spec::deferred_bonus(&summary, 0, {true, true}, window.bonus_draw,
+                [&](unsigned, double draw) {
+                    double cumulative = 0;
+                    for (unsigned j = 0; j < count; ++j) {
+                        cumulative += entries[j].w;
+                        if (draw < cumulative) return entries[j].id;
+                    }
+                    return entries[count - 1U].id;
+                });
+            result.flags = flag_done;
+        }
         if ((result.flags & (flag_nonfinite | flag_host | flag_bad_draft | flag_done)) != flag_done) break;
         bool stop = false;
         for (unsigned i = 0; i < window.stops; ++i) stop |= window.stop[i] == result.token;
@@ -435,7 +456,7 @@ __device__ void sort_desc(u64* v, unsigned size) {
 // The kept entries c[0, n) of a row (token id order, w = exp z, room for the next power of two) decided by the
 // whole workgroup exactly as the host does: the total summed in token id order, the top-p prefix of the
 // (w desc, id asc) order and its mass, the cumulative probabilities, the acceptance test and the residual walk.
-__device__ void decide_kept(const RowArgs& a, const Policy& policy, Candidate* c, std::uint32_t n, Result* result) {
+__device__ void decide_kept(const RowArgs& a, const Policy& policy, Candidate* c, std::uint32_t n, Result* result, Candidate* compact) {
     __shared__ double total_shared;
     unsigned size = 2U;
     while (size < n) size <<= 1U;
@@ -463,6 +484,11 @@ __device__ void decide_kept(const RowArgs& a, const Policy& policy, Candidate* c
         return token_at(a, c[count - 1U].id);
     };
     std::uint32_t token = kNone, flags = flag_done;
+    if (a.defer_bonus && count && a.draft == kNone) {
+        for (unsigned j = 0; j < count; ++j) compact[j] = {0, token_at(a, c[j].id), p_of(j)};
+        *result = {count, flag_deferred};
+        return;
+    }
     if (a.draft == kNone) token = sample(a.u_plain);
     else {
         flags |= flag_drafted;
@@ -566,7 +592,7 @@ __global__ __launch_bounds__(kSmallThreads) void sample_small_decide_kernel(RowS
     const auto n = kept_shared;
     const Candidate* in = s.candidates + static_cast<std::uint64_t>(row) * kCand;
     for (unsigned j = threadIdx.x; j < n; j += blockDim.x) c[j] = in[j];
-    decide_kept(rows[row], policy, c, n, results + row);
+    decide_kept(rows[row], policy, c, n, results + row, s.candidates + row * kCand);
 }
 
 // Top-k up to kTopkOnePass in one pass over the logits. Each workgroup selects its own k largest entries
@@ -691,7 +717,7 @@ __global__ __launch_bounds__(kSmallThreads) void topk_merge_kernel(RowSet rows, 
         kept_shared = kept;
     }
     __syncthreads();
-    decide_kept(a, policy, c, kept_shared, results + row);
+    decide_kept(a, policy, c, kept_shared, results + row, s.candidates + row * kCand);
 }
 
 // Large rows: weights w = exp(z) of the kept elements (cutoff, then top-k), written per index (0 elsewhere);
@@ -1552,7 +1578,11 @@ void STRIX_SAMPLE_TARGET::decide_windows(std::span<const DeviceSampleWindow> win
                 a.u_plain = u.plain;
                 a.u_accept = u.accept;
                 a.u_residual = u.residual;
-                if (!has_draft) continue;
+                if (!has_draft) {
+                    a.defer_bonus = args.rows > 1U && spec::deferred_bonus_enabled();
+                    args.bonus_draw = u.plain;
+                    continue;
+                }
                 const auto& draft = *row.draft;
                 require(draft.token < i.vocab && draft.position == row.position, "invalid device sample window draft");
                 args.drafts[r] = draft.token;
@@ -1580,7 +1610,7 @@ void STRIX_SAMPLE_TARGET::decide_windows(std::span<const DeviceSampleWindow> win
                   "reset sampled window rows");
             i.engine.enqueue_rows(pending.rows, pe.rows, i.vocab, policy, choices, pending.reject, native);
             STRIX_SAMPLE_LAUNCH(finish_sample_windows_kernel, dim3(pe.groups), dim3(1), 0, native,
-                                pending.args, choices, i.window_results->view(pe.first).device);
+                                pending.args, choices, i.engine.scratch.candidates, i.window_results->view(pe.first).device);
             check(STRIX_SAMPLE_RT(GetLastError)(), "sampled window prefix launch");
         }
         check(STRIX_SAMPLE_RT(StreamSynchronize)(native), "sampled window completion");
