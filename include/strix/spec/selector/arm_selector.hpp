@@ -348,10 +348,11 @@ public:
     [[nodiscard]] Arm begin() {
         return static_cast<Arm>(selector_.begin_pass());
     }
-    void finish(Arm arm, std::span<const std::uint32_t> emitted, double wall_ms) {
+    void finish(Arm arm, std::span<const std::uint32_t> emitted, double wall_ms,
+                double marginal_cost = 0.0) {
         // Frozen relative work units: one target pass plus a short predictor
         // chain or a wider block pass. No device timings enter this prior.
-        const double price = pricing_ == Pricing::deterministic ? costs_[arm] : 0.0;
+        const double price = pricing_ == Pricing::deterministic ? costs_[arm] + marginal_cost : 0.0;
         selector_.end_pass(arm, emitted, std::max(wall_ms, 1e-9), {}, arm != plain, price);
     }
     [[nodiscard]] const ArmSelector& selector() const noexcept { return selector_; }

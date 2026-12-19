@@ -95,6 +95,10 @@
 #include <utility>
 #include <vector>
 
+#if defined(__HIPCC__)
+#include "strix/spec/dflash/block_proposal.hpp"
+#endif
+
 namespace strix::spec::dflash {
 
 namespace device_ops {
@@ -1078,6 +1082,12 @@ public:
         auto captures = graphs_.instantiations();
         auto launches = graphs_.submissions().launches;
 #if defined(__HIPCC__)
+        if (exact_) {
+            for (const auto& cache : exact_->graphs) if (cache) {
+                captures += cache->instantiations();
+                launches += cache->submissions().launches;
+            }
+        }
         if (fused_top_k_graphs_) {
             captures += fused_top_k_graphs_->instantiations();
             launches += fused_top_k_graphs_->submissions().launches;
@@ -2175,11 +2185,26 @@ public:
         }
     }
 
-    // Consume the immediately preceding solo pass before any subsequent launch reuses its edge plane.
-    template<class Select>
-    void select_solo(Select select) {
-        select(path_scores(), cand_.data(), plan_.top_k, vocab_out_, stream_);
+#if defined(__HIPCC__)
+    // The pinned rows remain valid until the next solo pass. Stage the request
+    // separately so a graph replay never reuses a captured seed or position.
+    std::span<const ExactSelectorRow> draft_exact(unsigned count, double temperature,
+                                                 std::uint64_t key, std::uint64_t first) {
+        if (parallel_) throw std::logic_error("exact selector requires a solo drafter");
+        if (!exact_) exact_.emplace(max_drafts());
+        auto& state = *exact_;
+        state.host.span()[0] = {temperature, key, first};
+        struct Reset {
+            bool& active;
+            ~Reset() { active = false; }
+        } reset{exact_active_};
+        exact_active_ = true;
+        std::vector<unsigned> picks;
+        draft({}, count, picks);
+        if (picks.size() > count) throw std::logic_error("oversized solo draft");
+        return state.rows.span().first(picks.size());
     }
+#endif
 
     void draft(std::span<const std::uint32_t> prefix, std::uint32_t count, std::vector<std::uint32_t>& out) override {
         if (failed_) throw std::logic_error("invalid resident DFlash session");
@@ -3655,6 +3680,42 @@ private:
 
     // The synchronous greedy adapter owns staging until completion. A
     // width-specific weight image also keys the actual context tail width.
+#if defined(__HIPCC__)
+    struct Draw {
+        double temperature;
+        std::uint64_t key, first;
+    };
+    struct ExactPath {
+        const float* edges;
+        const unsigned* ids;
+        unsigned rows, k, vocabulary;
+        const Draw* draw;
+        const unsigned* failure;
+        ExactSelectorRow* reply;
+
+        __device__ void operator()(std::size_t) const {
+            // The solo launch has one logical thread. Keep the dynamically
+            // indexed insertion-sort buffers in LDS across dependent rows.
+            __shared__ unsigned sorted[16];
+            __shared__ double probabilities[16];
+            if (*failure || !sample_selector_path(edges, ids, rows, k, vocabulary,
+                    draw->temperature, draw->key, draw->first, reply, sorted, probabilities))
+                reply[0].count = 0;
+        }
+    };
+#endif
+    void enqueue_solo_path(unsigned count) {
+#if defined(__HIPCC__)
+        if (exact_active_) {
+            device_ops::transform<true>(1U, ExactPath{path_scores(), cand_.data(), count, plan_.top_k,
+                vocab_out_, exact_->input.data(), failure_.data(), exact_->reply.data()},
+                stream_, "exact solo proposal");
+            return;
+        }
+#endif
+        enqueue_greedy_path(count);
+    }
+
     bool try_graph(unsigned token, unsigned anchor, unsigned proposals, bool fuse_tail) {
         if constexpr (requires(const Target& target) { target.graph_context_rows(); target.graph_identity(); }) {
             if (!graph_enabled_ || (parallel_ && !parallel_->graphs()) || proposals >= exec::kResidentDraftVerifyRows) return false;
@@ -3674,7 +3735,7 @@ private:
             const auto capture = [&](const exec::DraftGraphInput* input) {
                 if (key.shape.context_rows != 0U) project_captured_context(input, key.shape.context_rows);
                 forward_block(0U, 0U, proposals, fuse_tail, input);
-                enqueue_greedy_path(proposals);
+                enqueue_solo_path(proposals);
             };
             if (parallel_) {
                 parallel_->run(key.shape, shortlist_pass_, fuse_tail, metadata, capture);
@@ -3691,7 +3752,7 @@ private:
                 if (metadata.clear_failure) device_ops::gpu::clear(failure_.data(), sizeof(unsigned), stream_);
                 refresh(validated_taps(anchor), {metadata.tap_begin, anchor});
                 forward_block(token, anchor, proposals, fuse_tail);
-                enqueue_greedy_path(proposals);
+                enqueue_solo_path(proposals);
             }
             return true;
         }
@@ -3703,6 +3764,11 @@ private:
 
     [[nodiscard]] SoloGraphs& solo_graphs([[maybe_unused]] bool fuse_tail) {
 #if defined(__HIPCC__)
+        if (exact_active_) {
+            auto& cache = exact_->graphs[fuse_tail ? 1U : 0U];
+            if (!cache) cache.emplace();
+            return *cache;
+        }
         // A singleton capture cannot replace or evict an incumbent graph.
         if (fuse_tail) {
             if (!fused_top_k_graphs_) fused_top_k_graphs_.emplace();
@@ -3975,14 +4041,36 @@ private:
             ~ShortlistScope() { flag = false; }
         } scope{shortlist_pass_};
         shortlist_pass_ = shortlist_solo_pass(anchor.token);
+#if defined(__HIPCC__)
+        if (exact_active_)
+            device_ops::gpu::copy(exact_->input.data(), exact_->host.span().data(), sizeof(Draw),
+                                  device_ops::gpu::host_to_device, stream_);
+#endif
         if ((shortlist_pass_ && !parallel_) || !try_graph(anchor.token, anchor.position, k, fuse_tail)) {
             prepare_context(anchor.position);
             forward_block(anchor.token, anchor.position, k, fuse_tail);
-            enqueue_greedy_path(k);
+            enqueue_solo_path(k);
         }
 
         // Proposal j is read from row j + 1. Confidence is the selector's per-pick softmax.
         const auto scores = confidence.subspan(1U, k);
+#if defined(__HIPCC__)
+        if (exact_active_) {
+            const auto rows_out = exact_->rows.span().first(k);
+            device_ops::gpu::copy(rows_out.data(), exact_->reply.data(), rows_out.size_bytes(),
+                                  device_ops::gpu::device_to_host, stream_);
+            device_ops::gpu::synchronize(stream_);
+            if (!rows_out.front().count) throw std::runtime_error("invalid sampled selector path");
+            for (unsigned i = 0; i < k; ++i) {
+                const auto& row = rows_out[i];
+                picks[i + 1U] = {row.token, 0.0F, 0.0F, exec::RowStatus::picked};
+                scores[i] = 0.0F;
+                for (unsigned j = 0; j < row.count; ++j)
+                    if (row.entries[j].token_id == row.token)
+                        scores[i] = static_cast<float>(row.entries[j].mass) / static_cast<float>(ExactDistribution::denominator);
+            }
+        } else
+#endif
         if (solo_reply_) {
             auto& reply = *solo_reply_;
             reply.enqueue(0U, 1U, k, picks_.data(), confidence_.data(), failure_.data(), stream_);
@@ -4118,6 +4206,16 @@ private:
     bool one_pass_top_k_ = topk_onepass();
     SoloGraphs graphs_;
 #if defined(__HIPCC__)
+    struct ExactState {
+        explicit ExactState(unsigned count) : rows(count), reply(count) {}
+        resident_block_detail::PinnedRows<Draw> host{1U};
+        device_ops::gpu::Buffer<Draw> input{1U};
+        resident_block_detail::PinnedRows<ExactSelectorRow> rows;
+        device_ops::gpu::Buffer<ExactSelectorRow> reply;
+        std::optional<SoloGraphs> graphs[2];
+    };
+    std::optional<ExactState> exact_;
+    bool exact_active_ = false;
     std::optional<SoloGraphs> fused_top_k_graphs_;
 #endif
     serve::DescriptorForwardGraphs<LaneGraphInputs, LaneGraphKey, exec::kWidthGraphCacheEntries> lane_graphs_;

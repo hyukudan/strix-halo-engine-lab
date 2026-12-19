@@ -95,14 +95,13 @@ __host__ __device__
 #endif
 inline bool sample_selector_path(const float* edges, const unsigned* ids, unsigned rows, unsigned k,
                                  unsigned vocabulary, double temperature, std::uint64_t key,
-                                 std::uint64_t first, ExactSelectorRow* out) {
+                                 std::uint64_t first, ExactSelectorRow* out,
+                                 unsigned* sorted, double* probabilities) {
     if (!rows || !k || k > 16 || first > UINT64_MAX - (rows - 1U)) return false;
     constexpr auto scale = ExactDistribution::denominator;
     unsigned previous = 0;
     for (unsigned i = 0; i < rows; ++i) {
         const auto offset = std::size_t{i} * k;
-        unsigned sorted[16];
-        double probabilities[16];
         ResidentTokenDraft scratch{};
         // Use the shared stable normalization and id validation. Only the integer draw below
         // selects the predecessor for the next row.
@@ -128,6 +127,18 @@ inline bool sample_selector_path(const float* edges, const unsigned* ids, unsign
         if (previous == k) return false;
     }
     return true;
+}
+
+#if defined(__HIPCC__)
+__host__ __device__
+#endif
+inline bool sample_selector_path(const float* edges, const unsigned* ids, unsigned rows, unsigned k,
+                                 unsigned vocabulary, double temperature, std::uint64_t key,
+                                 std::uint64_t first, ExactSelectorRow* out) {
+    unsigned sorted[16];
+    double probabilities[16];
+    return sample_selector_path(edges, ids, rows, k, vocabulary, temperature, key, first,
+                                out, sorted, probabilities);
 }
 
 // The device may compute a longer suffix. Admit each row from its conditional law
@@ -477,6 +488,10 @@ public:
     [[nodiscard]] const DraftSurvivalCalibration* feedback() const noexcept { return feedback_ ? &*feedback_ : nullptr; }
     // Ids of the last pass that wait for the next cycle (0: none; the next cycle drafts).
     [[nodiscard]] std::size_t carry_waiting() const noexcept { return tail_armed_ ? tail_.size() : 0U; }
+
+    void set_relative_row_cost(double slope) noexcept override {
+        if constexpr (requires { ops_.relative_row_cost = slope; }) ops_.relative_row_cost = slope;
+    }
 
     bool sampling(double temperature, std::uint64_t key, bool selected = false) override {
         // The outer selector already owns competition. Rejection sampling must

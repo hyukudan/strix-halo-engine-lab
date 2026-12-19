@@ -145,22 +145,9 @@ const char* post_mix_table_name(std::uint32_t ggml_type) noexcept {
 }
 
 // The drafter operations of the speculation arm (spec::dflash::BlockProposalController).
-struct ExactPath {
-    const float* edges;
-    const unsigned* ids;
-    unsigned rows, k, vocabulary;
-    double temperature;
-    std::uint64_t key, first;
-    ExactSelectorRow* reply;
-
-    __device__ void operator()(std::size_t) const {
-        if (!sample_selector_path(edges, ids, rows, k, vocabulary, temperature, key, first, reply))
-            reply[0].count = 0;
-    }
-};
-
 struct SpeculationOps {
     PostMixDrafter::Impl* self = nullptr;
+    double relative_row_cost = -1.0;
     bool sampling(double temperature, std::uint64_t key);
     bool sampled() const;
     BlockProposal draft_exact(unsigned count, std::uint64_t first);
@@ -239,7 +226,6 @@ struct PostMixDrafter::Impl {
     WidthStats width;
     std::string head_name;
     std::vector<std::uint32_t> none;
-    std::optional<device_ops::gpu::Buffer<ExactSelectorRow>> exact_reply;
     std::optional<ExactBlockWindow> exact_window;
     double temperature = 0;
     std::uint64_t key = 0;
@@ -289,23 +275,13 @@ bool SpeculationOps::sampling(double temperature, std::uint64_t key) {
 bool SpeculationOps::sampled() const { return self->temperature > 0; }
 
 BlockProposal SpeculationOps::draft_exact(unsigned count, std::uint64_t first) {
-    std::vector<unsigned> picks;
-    self->drafter.draft(self->none, count, picks);
-    if (picks.empty()) return {};
-    if (picks.size() > count) throw std::logic_error("oversized solo draft");
-    if (!self->exact_reply) self->exact_reply.emplace(max_depth());
-    std::vector<ExactSelectorRow> rows(picks.size());
-    self->drafter.select_solo([&](const float* edges, const unsigned* ids, unsigned k, unsigned vocab, Stream stream) {
-        auto* reply = self->exact_reply->data();
-        device_ops::transform<true>(1U, ExactPath{edges, ids, static_cast<unsigned>(rows.size()), k, vocab,
-            self->temperature, self->key, first, reply}, stream, "exact solo proposal");
-        device_ops::gpu::copy(rows.data(), reply, rows.size() * sizeof(ExactSelectorRow),
-                              device_ops::gpu::device_to_host, stream);
-        device_ops::gpu::synchronize(stream);
-    });
+    const auto rows = self->drafter.draft_exact(count, self->temperature, self->key, first);
+    if (rows.empty()) return {};
     if (!self->exact_window) self->exact_window.emplace(self->temperature);
-    // Relative prices independent of launch timing. One full block adds one pass of work.
-    return self->exact_window->plan(rows, first, 1.0, 1.0 / self->config.block);
+    // Prices are frozen before the pass. Without calibration, a full block
+    // adds one pass of work.
+    const double slope = relative_row_cost >= 0.0 ? relative_row_cost : 1.0 / self->config.block;
+    return self->exact_window->plan(rows, first, 1.0, slope);
 }
 
 void SpeculationOps::draft(std::uint32_t depth, std::vector<std::uint32_t>& out, DraftSurvivalCalibration* feedback) {
