@@ -18,6 +18,7 @@
 #include <iostream>
 
 #include "tierstream/ts.h"
+#include "strix/tier/deferred_admit.hpp"
 #if __has_include(<tierstream/dg_matrix.h>)
 #include "../../core/early_gate_up.hpp"
 #include "strix/tier/early_row.hpp"
@@ -618,6 +619,10 @@ struct TierSite::Impl {
     using Shadow = ::strix::spec::MarginalMissCutter::Shadow;
     Handle<Shadow*, cudaFreeHost> shadow;
     Shadow* device_shadow = nullptr;
+    ::strix::tier::DeferredAdmitTracker deferred_admit{::strix::tier::spec_deferred_admit_enabled()};
+    Handle<std::uint32_t*, cudaFreeHost> deferred_ids;
+    std::vector<std::uint8_t> deferred_resident;
+    std::vector<std::uint32_t> deferred_layer_rows;
     unsigned next_hint = 2;
     std::uint64_t hint_ids = 0;
     DeviceBuffer<float> d_scores, d_pred_w;
@@ -1017,6 +1022,11 @@ struct TierSite::Impl {
             if (v.parts[p].stride != want[p] || v.parts[p].bytes != want[p]) throw std::runtime_error("ds41 tier site: part " + std::to_string(p) + " stride != the engine's part bytes");
         for (std::uint32_t l = 0; l < L; ++l)
             if (ts_dg_gated_index(c, static_cast<int>(l)) != static_cast<int>(l)) throw std::runtime_error("ds41 tier site: layer " + std::to_string(l) + " is not gated in order");
+        if (!subsets && o.max_rows > 1U && deferred_admit.enabled()) {
+            STRIX_CUDA_CHECK(cudaMallocHost(&deferred_ids.value,
+                                            std::size_t{L} * o.max_rows * K * sizeof(std::uint32_t)));
+            deferred_layer_rows.assign(L, 0U);
+        }
 #if __has_include(<tierstream/dg_matrix.h>)
         if (so.dg_landing_blocks && !s.is_rot_lut() && !o.native_mxfp4_fast && !o.hits_first &&
             !physical.size() && !subsets) {
@@ -1422,6 +1432,15 @@ void TierSite::enqueue(std::uint32_t l, std::uint32_t rows, std::span<std::uint8
 #endif
             ts_check(ts_dg_enqueue_export(m.c, g, reinterpret_cast<const std::int32_t*>(permutation ? m.exported.get() : ids),
                                           static_cast<int>(rows * m.K), n_pred, st), "enqueue export");
+            if (m.deferred_ids.value && m.deferred_admit.active() && rows > 0U) {
+                const std::uint32_t rec_rows = std::min(rows, m.o.max_rows);
+                m.deferred_layer_rows[l] = rec_rows;
+                STRIX_CUDA_CHECK(cudaMemcpyAsync(
+                    m.deferred_ids.value + std::size_t{l} * m.o.max_rows * m.K,
+                    permutation ? m.exported.get() : ids,
+                    std::size_t{rec_rows} * m.K * sizeof(std::uint32_t),
+                    cudaMemcpyDeviceToHost, st));
+            }
         }
         // the shared expert (its own scratch) runs while the service reacts to a miss (or on the engine's side branch)
         if (!prompt && shared_expert && !shared_join) shared_expert(st);
@@ -1725,7 +1744,21 @@ void TierSite::begin_token(cudaStream_t stream) {
         for (unsigned g = 2; g < m.L; ++g) m.hints.value[g].count = 0;
     }
     if (m.subsets) { m.last = {}; m.subset_layers.assign(m.L, {}); }
-    if (!m.resident() && !m.subsets) ts_check(ts_begin(m.c, nullptr, 0), "begin");
+    if (!m.resident() && !m.subsets) {
+        if (m.deferred_ids.value && m.deferred_admit.begin_pass(m.c.value, m.o.max_rows)) {
+            m.deferred_resident.assign(std::size_t{m.L} * m.s.experts, 0U);
+            std::vector<ss_dg_unit> res(m.deferred_resident.size());
+            std::uint32_t total = 0U;
+            ts_check(ts_dg_residency(m.c, res.data(), static_cast<std::uint32_t>(res.size()), &total), "deferred residency");
+            for (std::uint32_t i = 0; i < total && i < res.size(); ++i) {
+                const auto rl = static_cast<std::uint32_t>(res[i].gated);
+                const auto ru = static_cast<std::uint32_t>(res[i].unit);
+                if (rl < m.L && ru < m.s.experts) m.deferred_resident[std::size_t{rl} * m.s.experts + ru] = 1U;
+            }
+            std::fill(m.deferred_layer_rows.begin(), m.deferred_layer_rows.end(), 0U);
+        }
+        ts_check(ts_begin(m.c, nullptr, 0), "begin");
+    }
     m.in_token = true;
     m.step = stream;
     m.fenced = false;
@@ -1789,6 +1822,19 @@ void TierSite::end_token(std::uint32_t rows) {
     (void)rows;
     ts_check(ts_end(m.c), "token not accepted");
 #endif
+    if (m.deferred_admit.active() && m.deferred_ids.value) {
+        for (std::uint32_t l = 0; l < m.L; ++l) {
+            const std::uint32_t rec_rows = m.deferred_layer_rows[l];
+            if (!rec_rows) continue;
+            const std::size_t res_base = std::size_t{l} * m.s.experts;
+            m.deferred_admit.record_layer_routes(
+                static_cast<std::int32_t>(l),
+                m.deferred_ids.value + std::size_t{l} * m.o.max_rows * m.K,
+                rec_rows, m.K, 0U, m.s.experts,
+                [&](std::uint32_t u) { return m.deferred_resident[res_base + u] != 0U; });
+        }
+        (void)m.deferred_admit.commit_accepted(m.c.value, rows);
+    }
     if (m.s.format != RoutedFormat::native_mxfp4) (void)weight::source_mtime_ns(*m.o.source);
     m.in_token = false;
 }
@@ -2301,6 +2347,7 @@ void TierSite::set_policy(std::uint32_t policy) {
     if (impl_->resident()) return;
     auto& m = *impl_;
     if (m.in_token) throw std::logic_error("ds41 tier site: set_policy inside a token");
+    m.deferred_admit.disable(m.c.value);
 #ifdef SS_DG_SET_POLICY
     if (policy == 2 && !can_auto_evict())
         throw std::runtime_error("--evict auto: this tierstream has no ts_dg_end_rows; rebuild against a supporting library");
@@ -2343,6 +2390,7 @@ void TierSite::reset_cache() {
     if (m.in_token) throw std::logic_error("ds41 tier site: reset_cache inside a token");
     m.release_prompt();
     m.release_warm();
+    m.deferred_admit.disable(m.c.value);
 #ifdef SS_DG_RESET_OPEN
     ts_check(ts_dg_reset_open(m.c), "reset_open");
     m.protect_fixed();
