@@ -1,0 +1,165 @@
+// Host test for strix::hy4::serve (src/hy4/serve/hy4_serve_vision.hpp):
+// verifies VisionStack -> ApiMediaBridge (decode/resize/cache/intern) -> PromptEmbeds (M-RoPE KV-aligned plan &
+// image_cache_key) and ensures text-only prompts never trigger the embed path.
+#include "hy4/serve/hy4_serve_vision.hpp"
+#include "strix/vision/encoder.hpp"
+
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+int failures = 0;
+#define CHECK(cond)                                                                          \
+    do {                                                                                     \
+        if (!(cond)) {                                                                       \
+            std::cerr << "FAIL " << __FILE__ << ":" << __LINE__ << ": " #cond << '\n';       \
+            ++failures;                                                                      \
+        }                                                                                    \
+    } while (0)
+
+struct MemSource final : strix::vision::WeightSource {
+    struct Entry {
+        std::vector<float> data;
+        std::size_t rows = 0, cols = 0;
+    };
+    std::map<std::string, Entry, std::less<>> map;
+    void add(const std::string& name, std::size_t rows, std::size_t cols, float base) {
+        Entry e{std::vector<float>(rows * cols), rows, cols};
+        for (std::size_t i = 0; i < e.data.size(); ++i)
+            e.data[i] = base + 0.005F * static_cast<float>((static_cast<int>(i % 13U) - 6));
+        map.emplace(name, std::move(e));
+    }
+    bool has(std::string_view name) const override { return map.find(name) != map.end(); }
+    strix::vision::Tensor tensor(std::string_view name) override {
+        auto it = map.find(name);
+        if (it == map.end()) throw std::out_of_range(std::string(name));
+        return {it->second.data.data(), strix::vision::Tensor::Type::f32, it->second.rows, it->second.cols};
+    }
+};
+
+std::string read_bytes(const std::filesystem::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+}  // namespace
+
+int main() {
+    strix::hy4::VisionConfig cfg;
+    cfg.layers = 1;
+    cfg.width = 16;
+    cfg.heads = 2;
+    cfg.kv_heads = 2;
+    cfg.mlp_width = 32;
+    cfg.out_hidden = 24;
+    cfg.text_hidden = 24;
+    cfg.vocab_size = 120832;
+    cfg.patch = 4;
+    cfg.merge = 2;
+    cfg.min_image_size = 8;
+    cfg.max_image_size = 16;
+    cfg.max_image_tokens = 4;
+    cfg.default_pos_grid = 4;
+
+    auto src = std::make_unique<MemSource>();
+    const std::size_t W = cfg.width, M = cfg.mlp_width, MD = cfg.merged_width(), O = cfg.out_hidden, H = 32;
+    src->add("vit.embeddings.patch_embedding.weight", W, 3U * 16U, 0.04F);
+    src->add("vit.embeddings.patch_embedding.bias", W, 1, 0.0F);
+    src->add("vit.embeddings.position_embedding.weight", 16U, W, 0.01F);
+    src->add("vit.layers.0.input_layernorm.weight", W, 1, 1.0F);
+    src->add("vit.layers.0.input_layernorm.bias", W, 1, 0.0F);
+    src->add("vit.layers.0.post_attention_layernorm.weight", W, 1, 1.0F);
+    src->add("vit.layers.0.post_attention_layernorm.bias", W, 1, 0.0F);
+    for (const char* qkv : {"q_proj", "k_proj", "v_proj", "o_proj"}) {
+        src->add(std::string("vit.layers.0.self_attn.") + qkv + ".weight", W, W, 0.02F);
+        src->add(std::string("vit.layers.0.self_attn.") + qkv + ".bias", W, 1, 0.0F);
+    }
+    src->add("vit.layers.0.mlp.dense_h_to_4h.weight", M, W, 0.02F);
+    src->add("vit.layers.0.mlp.dense_h_to_4h.bias", M, 1, 0.0F);
+    src->add("vit.layers.0.mlp.dense_4h_to_h.weight", W, M, 0.02F);
+    src->add("vit.layers.0.mlp.dense_4h_to_h.bias", W, 1, 0.0F);
+    src->add("vit.perceive.norm.weight", MD, 1, 1.0F);
+    src->add("vit.perceive.proj.0.weight", H, MD, 0.03F);
+    src->add("vit.perceive.proj.0.bias", H, 1, 0.0F);
+    src->add("vit.perceive.proj.2.weight", O, H, 0.03F);
+    src->add("vit.perceive.proj.2.bias", O, 1, 0.0F);
+    src->add("vit.perceive.image_newline", O, 1, 0.1F);
+
+    const auto tok = [&](const std::string& s) -> std::vector<std::uint32_t> {
+        if (s == strix::hy4::serve::kImageStartText) return {cfg.image_start_token_id};
+        if (s == strix::hy4::serve::kImageText) return {cfg.image_token_id};
+        if (s == strix::hy4::serve::kImageEndText) return {cfg.image_end_token_id};
+        return {1U};
+    };
+
+    const auto tower_plan = strix::hy4::serve::plan_vision_tower(cfg, {});
+    CHECK(!tower_plan.choice.device);
+    CHECK(tower_plan.device_bytes == 0U);
+    CHECK(tower_plan.arithmetic == strix::vision::ReferenceEncoder::kArithmetic);
+
+    auto stack = strix::hy4::serve::make_vision_stack(cfg, std::move(src), std::string(64, 'c'), tok, {});
+    CHECK(stack && stack->bridge);
+    CHECK(stack->bridge->placeholder() == strix::hy4::serve::kImageText);
+    CHECK(stack->bridge->part_text(0) ==
+          std::string(strix::hy4::serve::kImageStartText) + strix::hy4::serve::kImageText +
+              strix::hy4::serve::kImageEndText);
+
+    // Text-only fast path check.
+    strix::hy4::serve::PromptEmbeds pe(cfg);
+    const std::vector<std::uint32_t> text_only = {120000U, 42U, 43U};
+    CHECK(!strix::hy4::serve::PromptEmbeds::holds_virtual_ids(text_only));
+
+    const std::filesystem::path fixture = std::filesystem::path(STRIX_VISION_FIXTURE_DIR) / "rgb_noise.png";
+    strix::serve::media::MediaItem item;
+    item.bytes = read_bytes(fixture);
+    CHECK(!item.bytes.empty());
+    item.digest = strix::serve::media::sha256(item.bytes);
+
+    const auto span1 = stack->bridge->encode(item, 64U);
+    CHECK(!span1.cache_hit);
+    CHECK(span1.lease && !span1.layout.empty());
+    const auto span2 = stack->bridge->encode(item, 64U);
+    CHECK(span2.cache_hit);
+    const auto st = stack->bridge->stats();
+    CHECK(st.encodes == 1U && st.lease_hits == 1U);
+
+    // Resolve virtual ids through PromptEmbeds -> KV-aligned M-RoPE positions & prefix cache key.
+    std::vector<std::uint32_t> ids;
+    ids.push_back(120000U);
+    ids.push_back(cfg.image_start_token_id);
+    ids.insert(ids.end(), span1.layout.begin(), span1.layout.end());
+    ids.push_back(cfg.image_end_token_id);
+    ids.push_back(99U);
+    CHECK(strix::hy4::serve::PromptEmbeds::holds_virtual_ids(ids));
+
+    const auto table = std::make_shared<const strix::session::EmbedTable>(
+        std::vector<strix::session::EmbedLease>{span1.lease});
+    const auto plan = pe.plan(ids, table, 128U);
+    CHECK(!plan.empty());
+    CHECK(plan.spans.size() == 1U);
+    CHECK(plan.spans[0].count == span1.layout.size());
+    CHECK(plan.positions.size() == 128U);
+    const auto key = strix::hy4::serve::PromptEmbeds::cache_key(plan);
+    CHECK(key.size() == ids.size());
+    CHECK((key[0] & 0x80000000U) != 0U);  // multi-axis plan keys rows before native_from() outside vocab
+    CHECK((key[2] & 0x80000000U) != 0U);  // image row keyed outside vocab
+    if (plan.native_from() < key.size()) CHECK(key.back() == 99U);
+    // Text-only key stays untouched.
+    const auto text_plan = pe.plan(text_only, nullptr, 128U);
+    CHECK(text_plan.empty());
+    CHECK(strix::hy4::serve::PromptEmbeds::cache_key(text_plan) == text_only);
+
+    if (failures == 0) {
+        std::cout << "hy4-serve-vision tests PASS\n";
+        return 0;
+    }
+    std::cerr << "hy4-serve-vision tests FAILED (" << failures << ")\n";
+    return 1;
+}
