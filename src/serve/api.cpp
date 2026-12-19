@@ -596,8 +596,13 @@ struct ApiService::Impl {
             Json parts = Json::array(); bool changed = false;
             for (const auto& part : content->as_array()) {
                 if (auto text = media_text(part)) {
-                    Json t = Json::object(); t.set("type", Json("text")); t.set("text", Json(std::move(*text)));
-                    parts.push(std::move(t)); changed = true;
+                    if (config.vision.chat_keep_media_part) {
+                        parts.push(part);
+                    } else {
+                        Json t = Json::object(); t.set("type", Json("text")); t.set("text", Json(std::move(*text)));
+                        parts.push(std::move(t));
+                    }
+                    changed = true;
                 } else parts.push(part);
             }
             if (!changed) { converted.push(message); continue; }

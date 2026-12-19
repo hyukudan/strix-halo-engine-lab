@@ -30,10 +30,21 @@
 #include "strix/spec/verify/greedy_prefix.hpp"
 #include "strix/weight/formats/fractional_q4.hpp"
 #include "strix/weight/formats/packed_four_device.hpp"
+#include "strix/session/embed_splice.hpp"
 
 namespace strix::models::muse_glimmer {
 namespace {
 namespace gpu = device::native;
+
+__global__ void splice_bf16_rows_kernel(float* dst, unsigned width,
+                                        const std::uint16_t* src, unsigned count,
+                                        unsigned dst_row0) {
+    const unsigned r = blockIdx.y;
+    const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= count || c >= width) return;
+    const std::uint32_t bits = static_cast<std::uint32_t>(src[static_cast<std::size_t>(r) * width + c]) << 16U;
+    dst[static_cast<std::size_t>(dst_row0 + r) * width + c] = __uint_as_float(bits);
+}
 namespace fp = weight::scalar_float;
 namespace df = spec::dflash;
 using Vec = std::vector<float>;
@@ -161,6 +172,8 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
         std::span<const float> tensor(const std::string& name) const override { return weights.tensor(name); }
     };
     gpu::Buffer<float> input_{scratch*33280}, output_{block*vocab};
+    std::unique_ptr<gpu::Buffer<std::uint16_t>> splice_buf_;
+    std::size_t splice_cap_ = 0;
     gpu::StreamOwner stream_;
     bool poisoned_ = false;
     std::map<std::pair<std::string,unsigned>,gpu::BasicStepGraph<>> graphs_;
@@ -459,9 +472,17 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
 #endif
     std::unique_ptr<Workspace> work_;
 
+    struct DeviceSplice {
+        struct Seg { unsigned run_row = 0, rows = 0; std::size_t src_elem = 0; };
+        const std::uint16_t* device_rows = nullptr;
+        std::vector<Seg> segs;
+        bool empty() const noexcept { return segs.empty() || !device_rows; }
+    };
+
     Tokens resident_forward(std::span<const unsigned> ids, unsigned start, bool proposals=false,
                             PackedSelector* selector=nullptr, bool plain=false, bool calibrating=false,
-                            bool selector_peer=false) {
+                            bool selector_peer=false,
+                            const DeviceSplice* chunk_splice=nullptr) {
         namespace op = strix::exec::dense_step;
         auto& w = *work_;
         const auto stream = stream_.get();
@@ -715,6 +736,12 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             op::embedding<<<dim3(hidden/256,count),256,0,stream>>>(w.command.data()+1,
                 ptr(embed_name+(nv?".weight":".weight_packed")),ptr(embed_name+".weight_scale"),
                 offsets(embed_name),outer(embed_name),x,hidden);
+            if (target && chunk_splice && !chunk_splice->empty()) {
+                for (const auto& seg : chunk_splice->segs) {
+                    splice_bf16_rows_kernel<<<dim3((hidden+255)/256, seg.rows), 256, 0, stream>>>(
+                        x, hidden, chunk_splice->device_rows + seg.src_elem, seg.rows, seg.run_row);
+                }
+            }
             if (target) op::norm<<<count,256,0,stream>>>(x,x,nullptr,hidden,1e-5F,false,false,1);
         };
         auto assistant_step = [&](bool context) {
@@ -1149,7 +1176,8 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             if (!plain && packed_draft_) assistant_step(true);
         };
         bool launched=false;
-        if (rows==1 || rows==block || (direct_ && rows==4)) {
+        const bool has_splice = chunk_splice && !chunk_splice->empty();
+        if (!has_splice && (rows==1 || rows==block || (direct_ && rows==4))) {
 #if defined(__HIPCC__)
             if (direct_) {
                 // Both ranks must replay the same widths even though only the
@@ -1165,19 +1193,19 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                 launched=(plain?w.plain:proposals?w.speculative:rows==1?w.single:w.verify).try_launch_resident(stream,rows,step,block);
         }
 #ifdef STRIX_PACKED_ROWS_SM120
-        if (!peer_ && !proposals && tensor_ && rows==prompt_tile)
+        if (!has_splice && !peer_ && !proposals && tensor_ && rows==prompt_tile)
             launched=w.library_prompt.try_launch(stream,step);
         else
 #endif
 #if defined(__HIPCC__)
-        if (!peer_ && !proposals && (rows==4 || rows==prefill_tile_))
+        if (!has_splice && !peer_ && !proposals && (rows==4 || rows==prefill_tile_))
             launched=(rows==4?w.verify_four:w.prompt_graph).try_launch_resident(stream,rows,step,rows);
 #else
-        if (!peer_ && !proposals && (rows==4 || rows==256))
+        if (!has_splice && !peer_ && !proposals && (rows==4 || rows==256))
             launched=(rows==4?w.verify_four:w.prompt_graph).try_launch_resident(stream,rows,step,rows);
 #endif
 #ifdef STRIX_PACKED_ROWS_SM120
-        if (!peer_ && rows>1 && rows<block && (proposals || rows!=4)) {
+        if (!has_splice && !peer_ && rows>1 && rows<block && (proposals || rows!=4)) {
             auto& graph=proposals?w.partial_speculative[rows]:w.partial_verify[rows];
             launched=graph.try_launch_resident(stream,rows,step,block);
         }
@@ -1198,9 +1226,12 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
         return result;
     }
 
-    Tokens forward(std::span<const std::uint32_t> ids, unsigned start) {
+    Tokens forward(std::span<const std::uint32_t> ids, unsigned start,
+                   const DeviceSplice* chunk_splice=nullptr) {
         const unsigned rows = static_cast<unsigned>(ids.size());
-        if (device_target_) return resident_forward(ids,start);
+        if (device_target_) return resident_forward(ids,start,false,nullptr,false,false,false,chunk_splice);
+        if (chunk_splice && !chunk_splice->empty())
+            throw std::invalid_argument("Muse image splice requires --device-target");
         if (peer_ && !rank_) {
             Command command{start,rows,0,{}};
             std::copy(ids.begin(),ids.end(),command.tokens.begin());
@@ -1488,6 +1519,7 @@ public:
     }
 
     bool supports_sampling() const override { return device_target_; }
+    bool supports_embed_rows() const override { return device_target_ && !peer_; }
 
     std::uint64_t context_tokens() const override { return 1048576; }
     serve::GenerationStats generate(serve::GenerationJob& job) override {
@@ -1511,7 +1543,35 @@ public:
         graph_launches_ = selector_launches_ = prompt_launches_ = 0;
         const auto begin = Clock::now();
         if (draft_) draft_->truncate(0);
-        const auto prompt = std::span<const std::uint32_t>(job.prompt);
+        const auto prompt_raw = std::span<const std::uint32_t>(job.prompt);
+        std::vector<std::uint32_t> resolved_tokens;
+        std::vector<std::uint16_t> splice_host;
+        std::vector<DeviceSplice::Seg> splice_segs;
+        if (job.embeds) {
+            if (!device_target_ || peer_)
+                throw std::invalid_argument("Muse image prompts require single-node --device-target");
+            session::EmbedResolveRules rules;
+            rules.width = hidden;
+            rules.prompt_index_positions = true;
+            auto resolved = session::resolve_embed_run(prompt_raw, job.embeds, rules);
+            resolved_tokens = std::move(resolved.tokens);
+            for (const auto& s : resolved.splice.segments) {
+                splice_segs.push_back({s.run_row, s.rows, splice_host.size()});
+                const std::size_t n = std::size_t{s.rows} * hidden;
+                splice_host.insert(splice_host.end(), s.data, s.data + n);
+            }
+            if (!splice_host.empty()) {
+                if (!splice_buf_ || splice_cap_ < splice_host.size()) {
+                    splice_buf_ = std::make_unique<gpu::Buffer<std::uint16_t>>(splice_host.size());
+                    splice_cap_ = splice_host.size();
+                }
+                gpu::copy(splice_buf_->data(), splice_host.data(),
+                          splice_host.size() * sizeof(std::uint16_t),
+                          gpu::host_to_device, stream_.get());
+                gpu::synchronize(stream_.get());
+            }
+        }
+        const auto prompt = job.embeds ? std::span<const std::uint32_t>(resolved_tokens) : prompt_raw;
         const auto& request=job.sampling;
         const bool sampled=request.temperature>0;
         if (sampled && !device_target_) throw std::invalid_argument("sampling requires --device-target");
@@ -1552,7 +1612,23 @@ public:
 #endif
             const unsigned count = device_target_ && wide_ ? moe_prompt_pass::next_pass(left,active_tile)
                                                            : std::min(block,left);
-            pending = forward(prompt.subspan(pos,count),pos).back();
+            DeviceSplice chunk_splice;
+            if (!splice_segs.empty()) {
+                chunk_splice.device_rows = splice_buf_->data();
+                const std::uint64_t c0 = pos, c1 = pos + count;
+                for (const auto& seg : splice_segs) {
+                    const std::uint64_t s0 = seg.run_row, s1 = s0 + seg.rows;
+                    const std::uint64_t lo = std::max(s0, c0), hi = std::min(s1, c1);
+                    if (lo < hi) {
+                        chunk_splice.segs.push_back({
+                            static_cast<unsigned>(lo - c0),
+                            static_cast<unsigned>(hi - lo),
+                            seg.src_elem + static_cast<std::size_t>(lo - s0) * hidden});
+                    }
+                }
+            }
+            pending = forward(prompt.subspan(pos,count),pos,
+                              chunk_splice.empty() ? nullptr : &chunk_splice).back();
             if (draft_) draft_->append_context(taps_,count);
             pos += count;
             if (sampled && pos==prompt.size()) pending=bonus(count>block?0:count-1,pos);
