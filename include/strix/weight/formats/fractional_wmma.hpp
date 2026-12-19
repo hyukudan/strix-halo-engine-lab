@@ -71,7 +71,9 @@ __global__ void fractional_wmma(const unsigned* codes, const __half* scales,
                 using Words = unsigned __attribute__((ext_vector_type(4)));
                 Words words;
                 __builtin_memcpy(&words,codes+(base+chunk+tile)/8+half_id*4,sizeof(words));
-#pragma clang loop unroll_count(Panels==1 ? 4 : 2)
+                // Keep all four word indices constant within each half-wave.
+                // This also exposes independent activation loads across K steps.
+#pragma unroll
                 for (unsigned u=0; u<4; ++u) {
                     unsigned c=chunk+tile+16*u;
                     unsigned own_word=words[(2*u+half_id)%4];
