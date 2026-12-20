@@ -12475,6 +12475,36 @@ if(STRIX_FAMILY_NEMOTRON_CASCADE3 AND TARGET strix_core AND TARGET strix_state)
             target_compile_options(strix-cuda-nemotron-cascade3 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Werror=all-warnings>)
         endif()
     endif()
+    if(STRIX_ENABLE_HIP_RUNTIME AND TARGET strix_hip_runtime)
+        add_library(strix_nemotron_cascade3_hip STATIC
+            src/nemotron_cascade3/hip/engine.hip
+            src/nemotron_cascade3/hip/engine_decode.hip
+            src/nemotron_cascade3/hip/engine_prefill.hip)
+        set_target_properties(strix_nemotron_cascade3_hip PROPERTIES
+            HIP_STANDARD 20
+            HIP_STANDARD_REQUIRED ON
+            HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        set_source_files_properties(
+            src/nemotron_cascade3/hip/engine.hip
+            src/nemotron_cascade3/hip/engine_decode.hip
+            src/nemotron_cascade3/hip/engine_prefill.hip
+            PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+        target_include_directories(strix_nemotron_cascade3_hip PUBLIC include PRIVATE src)
+        target_link_libraries(strix_nemotron_cascade3_hip PUBLIC
+            strix_family_nemotron_cascade3 strix_hip_runtime)
+
+        add_executable(strix-hip-nemotron-cascade3 apps/hip_nemotron_cascade3_decode_main.hip)
+        set_target_properties(strix-hip-nemotron-cascade3 PROPERTIES
+            HIP_STANDARD 20
+            HIP_STANDARD_REQUIRED ON
+            HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_include_directories(strix-hip-nemotron-cascade3 PRIVATE include src)
+        target_link_libraries(strix-hip-nemotron-cascade3 PRIVATE
+            strix_nemotron_cascade3_hip Threads::Threads)
+        if(TARGET strix_dist)
+            target_link_libraries(strix-hip-nemotron-cascade3 PRIVATE strix_dist)
+        endif()
+    endif()
 endif()
 
 # After every target exists.
