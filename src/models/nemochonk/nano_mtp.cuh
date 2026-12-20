@@ -138,7 +138,7 @@ struct MtpDrafter {
     //   h = h + moe(rms_norm(h, ffn_pre_exp_norm)) + shexp(rms_norm(h, ffn_norm))
     //   out_hidden = rms_norm(h, shared_head_norm)
     void draft_step(const float *emb, const float *prev_hidden, const unsigned *d_pos, float *out_hidden,
-                    STRIX_MTP_API(Stream_t) stream = nullptr) {
+                    STRIX_MTP_API(Stream_t) stream = nullptr, bool h_first = false) {
         if (!loaded)
             throw std::runtime_error("MtpDrafter::draft_step called before load()");
         const std::string p = "blk." + std::to_string(layer_idx) + ".";
@@ -147,7 +147,7 @@ struct MtpDrafter {
         // 1. Concat normalized embedding and previous hidden state, project 2H -> H
         perf::mtp_concat_norm_kernel<<<1, 256, 0, stream>>>(
             emb, prev_hidden, store.f32(p + "nextn.enorm.weight"), store.f32(p + "nextn.hnorm.weight"),
-            eh_cat.p, H, cfg.rms_eps);
+            eh_cat.p, H, cfg.rms_eps, h_first);
         matvec(p + "nextn.eh_proj.weight", eh_cat.p, h_buf.p, H * 2, H, -1.f, stream);
 
         // 2. Attention sub-block (reuses GPU-resident DeviceAttnCache)
