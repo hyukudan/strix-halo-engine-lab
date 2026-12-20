@@ -1901,19 +1901,30 @@ bool force_host_moe_csr() noexcept {
     return on;
 }
 
+bool two_stream_ar_enabled() noexcept {
+    static const bool on = []() {
+        const char* ev = std::getenv("STRIX_C3_2STREAM_AR");
+        if (ev == nullptr || ev[0] == '\0') return true;
+        return ev[0] != '0';
+    }();
+    return on;
+}
+
 inline HipNextNormHint make_prefill_next_norm_hint(HipEngine::Impl& impl, std::uint32_t layer_idx,
-                                                     std::uint32_t rows, bool use_f16_act) noexcept {
+                                                     std::uint32_t row_off, std::uint32_t rows,
+                                                     bool use_f16_act) noexcept {
     HipNextNormHint hint{};
     const Config& c = impl.config;
     if (layer_idx + 1U < c.layers) {
         const LayerDevice& next_ld = impl.layers[layer_idx + 1U];
+        const std::size_t off = static_cast<std::size_t>(row_off) * c.hidden;
         hint.norm_weight = next_ld.norm_weight;
         hint.eps = c.rms_eps;
         hint.rows = rows;
         hint.hidden = c.hidden;
-        hint.out_f32 = impl.d_normed_f32;
-        hint.out_16 = impl.d_normed_16;
-        hint.emit_f32 = (next_ld.kind == LayerKind::moe) || !use_f16_act;
+        hint.out_f32 = impl.d_normed_f32 + off;
+        hint.out_16 = impl.d_normed_16 + off;
+        hint.emit_f32 = (next_ld.kind == LayerKind::moe) || !use_f16_act || impl.iu4_dense_turbo_active;
         hint.emit_16 = true;
         hint.out_is_f16 = use_f16_act;
     }
@@ -2062,23 +2073,65 @@ void run_prefill_chunk(HipEngine::Impl& impl, std::span<const std::uint32_t> chu
 
     // Choose grouped MoE M-tile height: 128 for >=1536 rows (1-pass expert weights + 31 TFLOPs WMMA),
     // 64 for 769..1535 rows, 32 for <=768 rows.
-    const std::uint32_t moe_bm = (rows >= 1536U) ? 128U : ((rows > 768U) ? 64U : 32U);
+    const auto choose_moe_bm = [](std::uint32_t n) -> std::uint32_t {
+        return (n >= 1536U) ? 128U : ((n > 768U) ? 64U : 32U);
+    };
 
     const bool use_device_csr = !force_host_moe_csr() && (tp.local_n_experts <= 128U) && (impl.d_moe_num_tiles != nullptr);
-    bool norm_already_done = false;
+    const bool use_2stream = is_tp && (tp.world_size == 2U) && (rows >= 2048U) &&
+                             two_stream_ar_enabled() && (impl.stream_comm != nullptr);
+    const bool prof_1s = do_prof && !use_2stream;
+    auto mark_1s = [&](double& t0, double& bucket) {
+        if (!prof_1s) return;
+        C3_HIP_CK(hipStreamSynchronize(stream));
+        const double t1 = now_ms();
+        bucket += (t1 - t0);
+        t0 = t1;
+    };
+    (void)mark;
 
-    for (std::uint32_t l = 0U; l < c.layers; ++l) {
-        const LayerDevice& ld = impl.layers[l];
+    const double t_2s_start = (do_prof && use_2stream) ? (C3_HIP_CK(hipStreamSynchronize(stream)), now_ms()) : 0.0;
+
+    auto run_layer_compute_and_ar = [&](std::uint32_t l, const LayerDevice& ld,
+                                        std::uint32_t row_off, std::uint32_t sub_rows,
+                                        std::uint32_t pos_off, bool& norm_done_flag,
+                                        int half_idx, bool async_comm, bool& ar_ready_flag) {
         const bool has_next_layer = (l + 1U < c.layers);
         const bool need_f32_norm = (ld.kind == LayerKind::moe) || !use_f16_act || impl.iu4_dense_turbo_active;
-        double tp0 = do_prof ? (C3_HIP_CK(hipStreamSynchronize(stream)), now_ms()) : 0.0;
+        const std::uint32_t moe_bm = choose_moe_bm(sub_rows);
+        const std::size_t h_off = static_cast<std::size_t>(row_off) * H;
+        float* const h_slice = impl.d_h + h_off;
+        float* const partial_slice = impl.d_tp_partial + h_off;
+        float* const normed_f32_slice = impl.d_normed_f32 + h_off;
+        std::uint16_t* const normed_16_slice = impl.d_normed_16 + h_off;
+        double tp0 = prof_1s ? (C3_HIP_CK(hipStreamSynchronize(stream)), now_ms()) : 0.0;
 
-        if (!norm_already_done) {
-            C3_HIP_CK(launch_rmsnorm_bf16_gain(impl.d_h, ld.norm_weight, c.rms_eps, rows, H,
-                                               need_f32_norm ? impl.d_normed_f32 : nullptr,
-                                               impl.d_normed_16, use_f16_act, stream, need_f32_norm));
+        if (async_comm && ar_ready_flag) {
+            C3_HIP_CK(hipStreamWaitEvent(stream, impl.ev_ar_done[half_idx], 0));
         }
-        norm_already_done = false;
+
+        if (!norm_done_flag) {
+            C3_HIP_CK(launch_rmsnorm_bf16_gain(h_slice, ld.norm_weight, c.rms_eps, sub_rows, H,
+                                               need_f32_norm ? normed_f32_slice : nullptr,
+                                               normed_16_slice, use_f16_act, stream, need_f32_norm));
+        }
+        norm_done_flag = false;
+
+        auto dispatch_ar = [&](std::uint32_t tag_kind) {
+            const HipNextNormHint hint = make_prefill_next_norm_hint(impl, l, row_off, sub_rows, use_f16_act);
+            if (async_comm) {
+                C3_HIP_CK(hipEventRecord(impl.ev_comp_done[half_idx], stream));
+                C3_HIP_CK(hipStreamWaitEvent(impl.stream_comm, impl.ev_comp_done[half_idx], 0));
+                tp_all_reduce_and_add_slice(impl, row_off, sub_rows, l, tag_kind, has_next_layer,
+                                            impl.stream_comm, hint.norm_weight ? &hint : nullptr, &norm_done_flag);
+                C3_HIP_CK(hipEventRecord(impl.ev_ar_done[half_idx], impl.stream_comm));
+                ar_ready_flag = true;
+            } else {
+                tp_all_reduce_and_add_slice(impl, row_off, sub_rows, l, tag_kind, has_next_layer,
+                                            stream, hint.norm_weight ? &hint : nullptr, &norm_done_flag);
+                mark_1s(tp0, ms_ar);
+            }
+        };
 
         switch (ld.kind) {
         case LayerKind::mamba2: {
@@ -2089,23 +2142,23 @@ void run_prefill_chunk(HipEngine::Impl& impl, std::span<const std::uint32_t> chu
 #if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
             if (in_iu4) {
                 namespace ad = ::strix::core::iu4a4_dense;
-                const ad::Act act{impl.d_dense_a4_codes, impl.d_dense_a4_u, impl.d_dense_a4_base, rows, H};
-                ad::enqueue_quantise(impl.d_normed_f32, H, act, stream);
+                const ad::Act act{impl.d_dense_a4_codes, impl.d_dense_a4_u, impl.d_dense_a4_base, sub_rows, H};
+                ad::enqueue_quantise(normed_f32_slice, H, act, stream);
                 enqueue_iu4_dense_gemm(ld.mamba.in_proj.turbo, act, impl.d_mamba_in_proj,
                                        tp.mamba_local.in_proj_width(), false, stream);
                 C3_HIP_CK(hipGetLastError());
             } else
 #endif
             {
-                C3_HIP_CK(launch_matrix_gemm_16_a(ld.mamba.in_proj, impl.d_normed_16,
-                                                  impl.d_mamba_in_proj, nullptr, rows, GemmEpilogue::none, stream));
+                C3_HIP_CK(launch_matrix_gemm_16_a(ld.mamba.in_proj, normed_16_slice,
+                                                  impl.d_mamba_in_proj, nullptr, sub_rows, GemmEpilogue::none, stream));
             }
-            mark(tp0, ms_mamba_gemm);
+            mark_1s(tp0, ms_mamba_gemm);
 
             bool mamba_fused_16 = false;
 #if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
             const hipError_t m_err = enqueue_mamba2_chunk_prefill_fast(
-                tp.mamba_local, ld.mamba.weights_view(), rows, impl.d_mamba_in_proj,
+                tp.mamba_local, ld.mamba.weights_view(), sub_rows, impl.d_mamba_in_proj,
                 impl.mamba_conv_states[m], impl.mamba_conv_states[m],
                 impl.mamba_ssm_states[m], impl.mamba_ssm_states[m],
                 impl.d_act_16, impl.act_16_row_stride, out_f16,
@@ -2117,7 +2170,7 @@ void run_prefill_chunk(HipEngine::Impl& impl, std::span<const std::uint32_t> chu
                 C3_HIP_CK(m_err);
             } else {
                 C3_HIP_CK(m2::enqueue_chunk_prefill(
-                    tp.mamba_local, ld.mamba.weights_view(), rows, impl.d_mamba_in_proj, 0U,
+                    tp.mamba_local, ld.mamba.weights_view(), sub_rows, impl.d_mamba_in_proj, 0U,
                     impl.mamba_conv_states[m], impl.mamba_conv_states[m],
                     impl.mamba_ssm_states[m], impl.mamba_ssm_states[m],
                     impl.d_mamba_out_f32, 0U, impl.d_mamba_chunk_ws, stream,
@@ -2125,16 +2178,16 @@ void run_prefill_chunk(HipEngine::Impl& impl, std::span<const std::uint32_t> chu
             }
 #else
             m2::host::chunk_prefill(
-                tp.mamba_local, ld.mamba.weights_view(), rows, impl.d_mamba_in_proj, 0U,
+                tp.mamba_local, ld.mamba.weights_view(), sub_rows, impl.d_mamba_in_proj, 0U,
                 impl.mamba_conv_states[m], impl.mamba_conv_states[m],
                 impl.mamba_ssm_states[m], impl.mamba_ssm_states[m],
                 impl.d_mamba_out_f32, 0U, impl.d_mamba_chunk_ws);
 #endif
-            mark(tp0, ms_mamba_ssd);
+            mark_1s(tp0, ms_mamba_ssd);
 
             if (!mamba_fused_16 && !out_iu4) {
                 C3_HIP_CK(launch_f32_to_16_strided(impl.d_mamba_out_f32, impl.d_act_16,
-                                                   rows, tp.mamba_local.d_inner(),
+                                                   sub_rows, tp.mamba_local.d_inner(),
                                                    impl.act_16_row_stride, out_f16, stream));
             }
 
@@ -2142,34 +2195,28 @@ void run_prefill_chunk(HipEngine::Impl& impl, std::span<const std::uint32_t> chu
             if (out_iu4) {
                 namespace ad = ::strix::core::iu4a4_dense;
                 const std::uint32_t d_in = tp.mamba_local.d_inner();
-                const ad::Act act{impl.d_dense_a4_codes, impl.d_dense_a4_u, impl.d_dense_a4_base, rows, d_in};
+                const ad::Act act{impl.d_dense_a4_codes, impl.d_dense_a4_u, impl.d_dense_a4_base, sub_rows, d_in};
                 ad::enqueue_quantise(impl.d_mamba_out_f32, d_in, act, stream);
-                enqueue_iu4_dense_gemm(ld.mamba.out_proj.turbo, act, is_tp ? impl.d_tp_partial : impl.d_h,
+                enqueue_iu4_dense_gemm(ld.mamba.out_proj.turbo, act, is_tp ? partial_slice : h_slice,
                                        H, !is_tp, stream);
                 C3_HIP_CK(hipGetLastError());
-                mark(tp0, ms_mamba_gemm);
+                mark_1s(tp0, ms_mamba_gemm);
                 if (is_tp) {
-                    const HipNextNormHint hint = make_prefill_next_norm_hint(impl, l, rows, use_f16_act);
-                    tp_all_reduce_and_add(impl, rows, l, kAllReduceTagMamba, has_next_layer,
-                                          hint.norm_weight ? &hint : nullptr, &norm_already_done);
-                    mark(tp0, ms_ar);
+                    dispatch_ar(kAllReduceTagMamba);
                 }
             } else
 #endif
             if (is_tp) {
                 C3_HIP_CK(launch_matrix_gemm_16_a(ld.mamba.out_proj, impl.d_act_16,
-                                                  impl.d_tp_partial, nullptr, rows, GemmEpilogue::none, stream,
+                                                  partial_slice, nullptr, sub_rows, GemmEpilogue::none, stream,
                                                   impl.act_16_row_stride));
-                mark(tp0, ms_mamba_gemm);
-                const HipNextNormHint hint = make_prefill_next_norm_hint(impl, l, rows, use_f16_act);
-                tp_all_reduce_and_add(impl, rows, l, kAllReduceTagMamba, has_next_layer,
-                                      hint.norm_weight ? &hint : nullptr, &norm_already_done);
-                mark(tp0, ms_ar);
+                mark_1s(tp0, ms_mamba_gemm);
+                dispatch_ar(kAllReduceTagMamba);
             } else {
                 C3_HIP_CK(launch_matrix_gemm_16_a(ld.mamba.out_proj, impl.d_act_16,
-                                                  impl.d_h, nullptr, rows, GemmEpilogue::add_inplace, stream,
+                                                  h_slice, nullptr, sub_rows, GemmEpilogue::add_inplace, stream,
                                                   impl.act_16_row_stride));
-                mark(tp0, ms_mamba_gemm);
+                mark_1s(tp0, ms_mamba_gemm);
             }
             break;
         }
@@ -2180,45 +2227,45 @@ void run_prefill_chunk(HipEngine::Impl& impl, std::span<const std::uint32_t> chu
 #if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
             if (qkv_iu4) {
                 namespace ad = ::strix::core::iu4a4_dense;
-                const ad::Act act{impl.d_dense_a4_codes, impl.d_dense_a4_u, impl.d_dense_a4_base, rows, H};
-                ad::enqueue_quantise(impl.d_normed_f32, H, act, stream);
+                const ad::Act act{impl.d_dense_a4_codes, impl.d_dense_a4_u, impl.d_dense_a4_base, sub_rows, H};
+                ad::enqueue_quantise(normed_f32_slice, H, act, stream);
                 enqueue_iu4_dense_gemm(ld.attn.qkv_proj.turbo, act, impl.d_attn_qkv_f32,
                                        tp.local_qkv_w, false, stream);
                 C3_HIP_CK(hipGetLastError());
             } else
 #endif
             {
-                C3_HIP_CK(launch_matrix_gemm_16_a(ld.attn.qkv_proj, impl.d_normed_16,
-                                                  impl.d_attn_qkv_f32, nullptr, rows, GemmEpilogue::none, stream));
+                C3_HIP_CK(launch_matrix_gemm_16_a(ld.attn.qkv_proj, normed_16_slice,
+                                                  impl.d_attn_qkv_f32, nullptr, sub_rows, GemmEpilogue::none, stream));
             }
-            mark(tp0, ms_attn_gemm);
+            mark_1s(tp0, ms_attn_gemm);
 
             // Zero-copy KV append: Q stays in-place inside d_attn_qkv_f32 (stride = local_qkv_w)!
-            const dim3 unpack_grid((tp.local_kv_w + 255U) / 256U, rows);
+            const dim3 unpack_grid((tp.local_kv_w + 255U) / 256U, sub_rows);
             hipLaunchKernelGGL(kv_append_from_qkv_batch_kernel, unpack_grid, dim3(256U), 0, stream,
                                impl.d_attn_qkv_f32,
                                impl.attn_k_caches[a], impl.attn_v_caches[a],
-                               start_pos, rows, tp.local_q_w, tp.local_kv_w);
+                               pos_off, sub_rows, tp.local_q_w, tp.local_kv_w);
             C3_HIP_CK(hipGetLastError());
 
             const std::uint32_t gqa = tp.local_q_heads / tp.local_kv_heads;
             bool used_flash = false;
 #if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
-            if (c.head_dim == 128U && gqa == 16U && rows >= 16U) {
+            if (c.head_dim == 128U && gqa == 16U && sub_rows >= 16U) {
                 Cascade3FlashArgs fa{};
                 fa.q = impl.d_attn_qkv_f32;
                 fa.out = impl.d_attn_out_f32;
                 fa.failure = impl.d_attn_flash_fail;
                 fa.k_cache = impl.attn_k_caches[a];
                 fa.v_cache = impl.attn_v_caches[a];
-                fa.rows = rows;
+                fa.rows = sub_rows;
                 fa.heads = tp.local_q_heads;
                 fa.kv_heads = tp.local_kv_heads;
                 fa.q_stride = tp.local_qkv_w;
-                fa.pos0 = start_pos;
+                fa.pos0 = pos_off;
                 fa.capacity = tp.kv_cache_positions;
-                const unsigned splits = flash_splits_for(rows, tp.local_q_heads, tp.local_kv_heads,
-                                                         start_pos + rows, impl.attn_flash_ws_floats);
+                const unsigned splits = flash_splits_for(sub_rows, tp.local_q_heads, tp.local_kv_heads,
+                                                         pos_off + sub_rows, impl.attn_flash_ws_floats);
                 C3_HIP_CK((::strix::attn_core::dense::launch<Cascade3FlashPolicy, true>(
                     fa, tp.local_q_heads, stream, splits > 1U ? impl.d_attn_flash_ws : nullptr, splits)));
                 used_flash = true;
@@ -2227,59 +2274,53 @@ void run_prefill_chunk(HipEngine::Impl& impl, std::span<const std::uint32_t> chu
             (void)gqa;
 #endif
             if (!used_flash) {
-                const dim3 attn_grid(tp.local_q_heads, rows);
+                const dim3 attn_grid(tp.local_q_heads, sub_rows);
                 hipLaunchKernelGGL(nope_gqa_prefill_generic_kernel, attn_grid, dim3(128U), 0, stream,
                                    impl.d_attn_qkv_f32, tp.local_qkv_w,
                                    impl.attn_k_caches[a], impl.attn_v_caches[a],
-                                   start_pos, rows, tp.local_q_heads, tp.local_kv_heads, c.head_dim,
+                                   pos_off, sub_rows, tp.local_q_heads, tp.local_kv_heads, c.head_dim,
                                    impl.d_attn_out_f32);
                 C3_HIP_CK(hipGetLastError());
             }
-            mark(tp0, ms_attn_flash);
+            mark_1s(tp0, ms_attn_flash);
 
 #if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
             if (o_iu4) {
                 namespace ad = ::strix::core::iu4a4_dense;
-                const ad::Act act{impl.d_dense_a4_codes, impl.d_dense_a4_u, impl.d_dense_a4_base, rows, tp.local_q_w};
+                const ad::Act act{impl.d_dense_a4_codes, impl.d_dense_a4_u, impl.d_dense_a4_base, sub_rows, tp.local_q_w};
                 ad::enqueue_quantise(impl.d_attn_out_f32, tp.local_q_w, act, stream);
-                enqueue_iu4_dense_gemm(ld.attn.o_proj.turbo, act, is_tp ? impl.d_tp_partial : impl.d_h,
+                enqueue_iu4_dense_gemm(ld.attn.o_proj.turbo, act, is_tp ? partial_slice : h_slice,
                                        H, !is_tp, stream);
                 C3_HIP_CK(hipGetLastError());
-                mark(tp0, ms_attn_gemm);
+                mark_1s(tp0, ms_attn_gemm);
                 if (is_tp) {
-                    const HipNextNormHint hint = make_prefill_next_norm_hint(impl, l, rows, use_f16_act);
-                    tp_all_reduce_and_add(impl, rows, l, kAllReduceTagAttn, has_next_layer,
-                                          hint.norm_weight ? &hint : nullptr, &norm_already_done);
-                    mark(tp0, ms_ar);
+                    dispatch_ar(kAllReduceTagAttn);
                 }
             } else
 #endif
             {
                 C3_HIP_CK(launch_f32_to_16_strided(impl.d_attn_out_f32, impl.d_act_16,
-                                                   rows, tp.local_q_w,
+                                                   sub_rows, tp.local_q_w,
                                                    impl.act_16_row_stride,
                                                    format_uses_fp16_act(ld.attn.o_proj.format), stream));
 
                 if (is_tp) {
                     C3_HIP_CK(launch_matrix_gemm_16_a(ld.attn.o_proj, impl.d_act_16,
-                                                      impl.d_tp_partial, nullptr, rows, GemmEpilogue::none, stream,
+                                                      partial_slice, nullptr, sub_rows, GemmEpilogue::none, stream,
                                                       impl.act_16_row_stride));
-                    mark(tp0, ms_attn_gemm);
-                    const HipNextNormHint hint = make_prefill_next_norm_hint(impl, l, rows, use_f16_act);
-                    tp_all_reduce_and_add(impl, rows, l, kAllReduceTagAttn, has_next_layer,
-                                          hint.norm_weight ? &hint : nullptr, &norm_already_done);
-                    mark(tp0, ms_ar);
+                    mark_1s(tp0, ms_attn_gemm);
+                    dispatch_ar(kAllReduceTagAttn);
                 } else {
                     C3_HIP_CK(launch_matrix_gemm_16_a(ld.attn.o_proj, impl.d_act_16,
-                                                      impl.d_h, nullptr, rows, GemmEpilogue::add_inplace, stream,
+                                                      h_slice, nullptr, sub_rows, GemmEpilogue::add_inplace, stream,
                                                       impl.act_16_row_stride));
-                    mark(tp0, ms_attn_gemm);
+                    mark_1s(tp0, ms_attn_gemm);
                 }
             }
             break;
         }
         case LayerKind::moe: {
-            float* moe_dst = is_tp ? impl.d_tp_partial : impl.d_h;
+            float* moe_dst = is_tp ? partial_slice : h_slice;
             bool add_routed = !is_tp;
 
             // 1. Router GEMM (opt-in turbo: FP16 WMMA with exact fallback guard; default: exact FP32 tiled)
@@ -2287,26 +2328,26 @@ void run_prefill_chunk(HipEngine::Impl& impl, std::span<const std::uint32_t> chu
             const bool use_router_wmma =
                 (impl.moe_iu4_turbo_active || impl.iu4_dense_turbo_active) &&
                 ld.moe.router_weight_f16 != nullptr && impl.d_router_wmma_flags != nullptr &&
-                ::strix::moe_core::router_f16_wmma::supported(rows, H, E);
+                ::strix::moe_core::router_f16_wmma::supported(sub_rows, H, E);
             if (use_router_wmma) {
                 ::strix::moe_core::router_f16_wmma::hip::logits(
-                    impl.d_normed_f32, ld.moe.router_weight_f16, ld.moe.router_weight,
-                    impl.d_router_logits, rows, H, E, impl.d_router_wmma_flags, stream,
+                    normed_f32_slice, ld.moe.router_weight_f16, ld.moe.router_weight,
+                    impl.d_router_logits, sub_rows, H, E, impl.d_router_wmma_flags, stream,
                     impl.d_router_wmma_overflow);
             } else
 #endif
             {
-                const dim3 r_grid((E + 127U) / 128U, (rows + 31U) / 32U);
+                const dim3 r_grid((E + 127U) / 128U, (sub_rows + 31U) / 32U);
                 hipLaunchKernelGGL(fp32_router_gemm_tiled_kernel, r_grid, dim3(256U), 0, stream,
-                                   ld.moe.router_weight, impl.d_normed_f32, impl.d_router_logits, rows, E, H);
+                                   ld.moe.router_weight, normed_f32_slice, impl.d_router_logits, sub_rows, E, H);
                 C3_HIP_CK(hipGetLastError());
             }
 
             C3_HIP_CK(launch_moe_router_topk_from_logits(
-                impl.d_router_logits, ld.moe.router_bias, rows, E, K,
+                impl.d_router_logits, ld.moe.router_bias, sub_rows, E, K,
                 c.n_group, c.topk_group, c.norm_topk_prob, c.routed_scaling_factor,
                 impl.d_topk_ids, impl.d_topk_weights, stream));
-            mark(tp0, ms_moe_router);
+            mark_1s(tp0, ms_moe_router);
 
             // 2. Shared expert (opt-in iu4-dense-turbo: IU4 WMMA + fused ReLU^2 quant; default: W4A16 fused ReLU^2)
             if (c.n_shared_experts > 0U) {
@@ -2316,12 +2357,12 @@ void run_prefill_chunk(HipEngine::Impl& impl, std::span<const std::uint32_t> chu
 #if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
                 if (sh_iu4) {
                     namespace ad = ::strix::core::iu4a4_dense;
-                    const ad::Act act_in{impl.d_dense_a4_codes, impl.d_dense_a4_u, impl.d_dense_a4_base, rows, H};
-                    ad::enqueue_quantise(impl.d_normed_f32, H, act_in, stream);
+                    const ad::Act act_in{impl.d_dense_a4_codes, impl.d_dense_a4_u, impl.d_dense_a4_base, sub_rows, H};
+                    ad::enqueue_quantise(normed_f32_slice, H, act_in, stream);
                     enqueue_iu4_dense_gemm(ld.moe.shared_up.turbo, act_in, impl.d_shared_up_f32,
                                            tp.local_shared_inter, false, stream);
                     const ad::Act act_mid{impl.d_dense_a4_codes, impl.d_dense_a4_u, impl.d_dense_a4_base,
-                                          rows, tp.local_shared_inter};
+                                          sub_rows, tp.local_shared_inter};
                     ad::enqueue_quantise_map2<Iu4Relu2Map>(impl.d_shared_up_f32, nullptr, tp.local_shared_inter,
                                                           act_mid, stream);
                     enqueue_iu4_dense_gemm(ld.moe.shared_down.turbo, act_mid, moe_dst, H, !is_tp, stream);
@@ -2329,19 +2370,19 @@ void run_prefill_chunk(HipEngine::Impl& impl, std::span<const std::uint32_t> chu
                 } else
 #endif
                 {
-                    C3_HIP_CK(launch_matrix_gemm_16_a(ld.moe.shared_up, impl.d_normed_16,
-                                                      nullptr, impl.d_shared_act_16, rows,
+                    C3_HIP_CK(launch_matrix_gemm_16_a(ld.moe.shared_up, normed_16_slice,
+                                                      nullptr, impl.d_shared_act_16, sub_rows,
                                                       GemmEpilogue::relu2_to_16, stream));
                     C3_HIP_CK(launch_matrix_gemm_16_a(ld.moe.shared_down, impl.d_shared_act_16,
-                                                      moe_dst, nullptr, rows,
+                                                      moe_dst, nullptr, sub_rows,
                                                       is_tp ? GemmEpilogue::none : GemmEpilogue::add_inplace, stream));
                 }
                 add_routed = true;
             }
-            mark(tp0, ms_moe_shared);
+            mark_1s(tp0, ms_moe_shared);
 
             // 3. Bucket token-expert pairs and build split full/tail grouped WMMA tile queues
-            const std::uint32_t total_slots = rows * K;
+            const std::uint32_t total_slots = sub_rows * K;
             const bool use_iu4_turbo = impl.moe_iu4_turbo_active && ld.moe.turbo_experts.valid();
             const bool split_tails = (moe_bm == 128U) && !impl.moe_legacy_combine && !use_iu4_turbo;
             const bool use_direct_atomic = !impl.moe_legacy_combine && !use_iu4_turbo;
@@ -2352,7 +2393,6 @@ void run_prefill_chunk(HipEngine::Impl& impl, std::span<const std::uint32_t> chu
             const std::uint32_t* d_num_tail64_ptr = nullptr;
             const std::uint32_t* d_num_tail32_ptr = nullptr;
             if (use_device_csr) {
-                // Zero-sync Wave32 LDS CSR & split-queue MoeTileDesc builder on GPU (zero host sync!)
                 hipLaunchKernelGGL(moe_build_csr_and_tiles_kernel, dim3(1U), dim3(256U), 0, stream,
                                    impl.d_topk_ids, impl.d_topk_weights, total_slots, K,
                                    tp.expert_begin, tp.local_n_experts, moe_bm, split_tails,
@@ -2418,7 +2458,7 @@ void run_prefill_chunk(HipEngine::Impl& impl, std::span<const std::uint32_t> chu
                 }
                 const std::uint32_t local_slots = expert_offsets[tp.local_n_experts];
 
-                for (std::uint32_t r = 0U; r < rows; ++r) {
+                for (std::uint32_t r = 0U; r < sub_rows; ++r) {
                     for (std::uint32_t k = 0U; k < K; ++k) {
                         const std::uint32_t flat = r * K + k;
                         const std::uint32_t ge = impl.h_pinned_topk_ids[flat];
@@ -2462,10 +2502,10 @@ void run_prefill_chunk(HipEngine::Impl& impl, std::span<const std::uint32_t> chu
                 C3_HIP_CK(hipMemcpyAsync(impl.d_tok_to_sorted, impl.h_pinned_tok_to_sorted, tk_bytes,
                                          hipMemcpyHostToDevice, stream));
             }
-            mark(tp0, ms_moe_bucket);
+            mark_1s(tp0, ms_moe_bucket);
 
             if (use_direct_atomic && !add_routed) {
-                C3_HIP_CK(hipMemsetAsync(moe_dst, 0, static_cast<std::size_t>(rows) * H * sizeof(float), stream));
+                C3_HIP_CK(hipMemsetAsync(moe_dst, 0, static_cast<std::size_t>(sub_rows) * H * sizeof(float), stream));
             }
 
             if (num_tiles_full > 0U || num_tiles_tail64 > 0U || num_tiles_tail32 > 0U) {
@@ -2485,31 +2525,29 @@ void run_prefill_chunk(HipEngine::Impl& impl, std::span<const std::uint32_t> chu
                     tws.base = impl.d_moe_turbo_ws;
                     tws.bytes = impl.moe_turbo_ws_bytes;
                     C3_HIP_CK(::strix::nemotron_cascade3::moe_iu4a4_turbo::launch_cascade3_moe_iu4a4_turbo(
-                        img, impl.d_normed_f32, impl.d_sorted_tok_idx, impl.d_moe_tiles, d_num_full_ptr,
-                        rows, total_slots, num_tiles_full, moe_bm, tws, impl.d_moe_down_f32, stream));
-                    mark(tp0, ms_moe_up);
+                        img, normed_f32_slice, impl.d_sorted_tok_idx, impl.d_moe_tiles, d_num_full_ptr,
+                        sub_rows, total_slots, num_tiles_full, moe_bm, tws, impl.d_moe_down_f32, stream));
+                    mark_1s(tp0, ms_moe_up);
                 } else
 #endif
                 {
-                    // 4. Grouped MoE up_proj + zero-copy indexed A gather + FUSED ReLU^2 -> 16-bit
                     if (num_tiles_full > 0U) {
                         C3_HIP_CK((dispatch_moe_grouped_gemm<true, GemmEpilogue::relu2_to_16>(
-                            ld.moe.experts_up, impl.d_normed_16, impl.d_sorted_tok_idx, nullptr,
+                            ld.moe.experts_up, normed_16_slice, impl.d_sorted_tok_idx, nullptr,
                             impl.d_moe_tiles, num_tiles_full, d_num_full_ptr, moe_bm, nullptr, impl.d_moe_act_16, stream)));
                     }
                     if (num_tiles_tail64 > 0U) {
                         C3_HIP_CK((dispatch_moe_grouped_gemm<true, GemmEpilogue::relu2_to_16>(
-                            ld.moe.experts_up, impl.d_normed_16, impl.d_sorted_tok_idx, nullptr,
+                            ld.moe.experts_up, normed_16_slice, impl.d_sorted_tok_idx, nullptr,
                             impl.d_moe_tiles_tail64, num_tiles_tail64, d_num_tail64_ptr, 64U, nullptr, impl.d_moe_act_16, stream)));
                     }
                     if (num_tiles_tail32 > 0U) {
                         C3_HIP_CK((dispatch_moe_grouped_gemm<true, GemmEpilogue::relu2_to_16>(
-                            ld.moe.experts_up, impl.d_normed_16, impl.d_sorted_tok_idx, nullptr,
+                            ld.moe.experts_up, normed_16_slice, impl.d_sorted_tok_idx, nullptr,
                             impl.d_moe_tiles_tail32, num_tiles_tail32, d_num_tail32_ptr, 32U, nullptr, impl.d_moe_act_16, stream)));
                     }
-                    mark(tp0, ms_moe_up);
+                    mark_1s(tp0, ms_moe_up);
 
-                    // 5. Grouped MoE down_proj (default: direct weighted atomicAdd into moe_dst, NO 6.08 GB d_moe_down_f32!)
                     if (use_direct_atomic) {
                         if (num_tiles_full > 0U) {
                             C3_HIP_CK((dispatch_moe_grouped_gemm<false, GemmEpilogue::weighted_atomic_add>(
@@ -2531,33 +2569,54 @@ void run_prefill_chunk(HipEngine::Impl& impl, std::span<const std::uint32_t> chu
                             ld.moe.experts_down, impl.d_moe_act_16, nullptr, nullptr,
                             impl.d_moe_tiles, num_tiles_full, d_num_full_ptr, moe_bm, impl.d_moe_down_f32, nullptr, stream)));
                     }
-                    mark(tp0, ms_moe_down);
+                    mark_1s(tp0, ms_moe_down);
                 }
             }
 
-            // 6. Legacy deterministic combine (only when STRIX_C3_MOE_LEGACY_COMBINE=1)
             if (!use_direct_atomic) {
                 const std::uint32_t comb_w = ((H & 3U) == 0U) ? (H >> 2U) : H;
-                const dim3 add_grid((comb_w + 255U) / 256U, rows);
+                const dim3 add_grid((comb_w + 255U) / 256U, sub_rows);
                 hipLaunchKernelGGL(moe_gather_weighted_add_kernel, add_grid, dim3(256U), 0, stream,
                                    impl.d_moe_down_f32, impl.d_tok_to_sorted, impl.d_topk_weights,
-                                   moe_dst, rows, K, H, add_routed);
+                                   moe_dst, sub_rows, K, H, add_routed);
                 C3_HIP_CK(hipGetLastError());
             }
-            mark(tp0, ms_moe_comb);
+            mark_1s(tp0, ms_moe_comb);
 
             if (is_tp) {
-                const HipNextNormHint hint = make_prefill_next_norm_hint(impl, l, rows, use_f16_act);
-                tp_all_reduce_and_add(impl, rows, l, kAllReduceTagMoe, has_next_layer,
-                                      hint.norm_weight ? &hint : nullptr, &norm_already_done);
-                mark(tp0, ms_ar);
+                dispatch_ar(kAllReduceTagMoe);
             }
             break;
         }
         }
+    };
+
+    if (use_2stream) {
+        const std::uint32_t r0 = ((rows >> 1U) + 63U) & ~63U;
+        const std::uint32_t r1 = rows - r0;
+        bool norm_done[2] = {false, false};
+        bool ar_ready[2] = {false, false};
+        for (std::uint32_t l = 0U; l < c.layers; ++l) {
+            const LayerDevice& ld = impl.layers[l];
+            run_layer_compute_and_ar(l, ld, 0U, r0, start_pos, norm_done[0], 0, true, ar_ready[0]);
+            run_layer_compute_and_ar(l, ld, r0, r1, start_pos + r0, norm_done[1], 1, true, ar_ready[1]);
+        }
+        if (ar_ready[0]) C3_HIP_CK(hipStreamWaitEvent(stream, impl.ev_ar_done[0], 0));
+        if (ar_ready[1]) C3_HIP_CK(hipStreamWaitEvent(stream, impl.ev_ar_done[1], 0));
+        if (do_prof && tp.rank == 0U) {
+            C3_HIP_CK(hipStreamSynchronize(stream));
+            const double tot_2s = now_ms() - t_2s_start;
+            std::fprintf(stderr, "[c3-prof-2s rows=%u r0=%u r1=%u] total=%.1f ms\n", rows, r0, r1, tot_2s);
+        }
+    } else {
+        bool norm_done = false;
+        bool ar_ready = false;
+        for (std::uint32_t l = 0U; l < c.layers; ++l) {
+            run_layer_compute_and_ar(l, impl.layers[l], 0U, rows, start_pos, norm_done, 0, false, ar_ready);
+        }
     }
 
-    if (do_prof && tp.rank == 0U) {
+    if (prof_1s && tp.rank == 0U) {
         const double tot = ms_mamba_gemm + ms_mamba_ssd + ms_attn_gemm + ms_attn_flash +
                            ms_moe_shared + ms_moe_router + ms_moe_bucket + ms_moe_up + ms_moe_down + ms_moe_comb + ms_ar;
         std::fprintf(stderr,

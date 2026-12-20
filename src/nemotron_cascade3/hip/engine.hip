@@ -1341,6 +1341,13 @@ void allocate_engine_storage(HipEngine::Impl& impl) {
     impl.stats.rank = impl.tp.rank;
 
     C3_HIP_CK(hipStreamCreateWithFlags(&impl.stream, hipStreamNonBlocking));
+    if (impl.tp.world_size == 2U) {
+        C3_HIP_CK(hipStreamCreateWithFlags(&impl.stream_comm, hipStreamNonBlocking));
+        for (int i = 0; i < 2; ++i) {
+            C3_HIP_CK(hipEventCreateWithFlags(&impl.ev_comp_done[i], hipEventDisableTiming));
+            C3_HIP_CK(hipEventCreateWithFlags(&impl.ev_ar_done[i], hipEventDisableTiming));
+        }
+    }
 
     const std::uint32_t H = c.hidden;
     const std::uint32_t V = c.vocab;
@@ -1972,29 +1979,40 @@ void invalidate_decode_graph(HipEngine::Impl& impl) noexcept {
     impl.tp_seg_captured = false;
 }
 
-void tp_all_reduce_and_add(HipEngine::Impl& impl, std::uint32_t rows, std::uint32_t layer_idx,
-                           std::uint32_t tag_kind, bool has_next_layer,
-                           const HipNextNormHint* next_norm, bool* out_next_norm_fused) {
+void tp_all_reduce_and_add_slice(HipEngine::Impl& impl, std::uint32_t row_off, std::uint32_t sub_rows,
+                                 std::uint32_t layer_idx, std::uint32_t tag_kind, bool has_next_layer,
+                                 hipStream_t stream,
+                                 const HipNextNormHint* next_norm, bool* out_next_norm_fused) {
     if (out_next_norm_fused != nullptr) *out_next_norm_fused = false;
-    const std::size_t count = static_cast<std::size_t>(rows) * impl.config.hidden;
+    const std::size_t off = static_cast<std::size_t>(row_off) * impl.config.hidden;
+    const std::size_t count = static_cast<std::size_t>(sub_rows) * impl.config.hidden;
     const std::size_t next_count = has_next_layer ? count : 0U;
+    float* partial_ptr = impl.d_tp_partial + off;
+    float* h_ptr = impl.d_h + off;
     if (impl.options.all_reduce_add_norm && next_norm != nullptr && next_norm->norm_weight != nullptr) {
         const bool fused = impl.options.all_reduce_add_norm(
-            impl.d_tp_partial, impl.d_h, count, next_count, *next_norm,
-            static_cast<void*>(impl.stream), layer_idx, tag_kind);
+            partial_ptr, h_ptr, count, next_count, *next_norm,
+            static_cast<void*>(stream), layer_idx, tag_kind);
         ++impl.stats.all_reduces;
         if (out_next_norm_fused != nullptr) *out_next_norm_fused = fused;
         return;
     }
     if (impl.options.all_reduce_add) {
-        impl.options.all_reduce_add(impl.d_tp_partial, impl.d_h, count, next_count,
-                                    static_cast<void*>(impl.stream), layer_idx, tag_kind);
+        impl.options.all_reduce_add(partial_ptr, h_ptr, count, next_count,
+                                    static_cast<void*>(stream), layer_idx, tag_kind);
         ++impl.stats.all_reduces;
     } else {
-        impl.options.all_reduce(impl.d_tp_partial, count, static_cast<void*>(impl.stream), layer_idx, tag_kind);
+        impl.options.all_reduce(partial_ptr, count, static_cast<void*>(stream), layer_idx, tag_kind);
         ++impl.stats.all_reduces;
-        C3_HIP_CK(launch_add_f32_inplace(impl.d_h, impl.d_tp_partial, count, impl.stream));
+        C3_HIP_CK(launch_add_f32_inplace(h_ptr, partial_ptr, count, stream));
     }
+}
+
+void tp_all_reduce_and_add(HipEngine::Impl& impl, std::uint32_t rows, std::uint32_t layer_idx,
+                           std::uint32_t tag_kind, bool has_next_layer,
+                           const HipNextNormHint* next_norm, bool* out_next_norm_fused) {
+    tp_all_reduce_and_add_slice(impl, 0U, rows, layer_idx, tag_kind, has_next_layer,
+                                impl.stream, next_norm, out_next_norm_fused);
 }
 
 }  // namespace hip_detail
