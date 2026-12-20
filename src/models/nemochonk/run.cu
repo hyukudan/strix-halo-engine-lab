@@ -1,3 +1,4 @@
+#include "gguf_nano_adapter.cuh"
 #include "nemochonk/reference.hpp"
 #include "strix/core/profile_name.hpp"
 #include "strix/env_flags.hpp"
@@ -593,6 +594,8 @@ void agree(dist::Transport &link, unsigned rank, const Runner &model, const std:
 int main(int argc, char **argv) try {
     using namespace strix;
     using namespace strix::nemochonk;
+    if (gguf_nano::is_gguf_invocation(argc, argv))
+        return gguf_nano::run_main(argc, argv);
 #ifdef STRIX_ROW_TIERSTREAM
     gpu::TierOptions options;
 #endif

@@ -1,0 +1,2734 @@
+#pragma once
+// Unified GGUF v3 resident adapter for NemoChonk-Nano-95B-A7B-Preview inside
+// strix-nemochonk-run (src/models/nemochonk/run.cu).
+//
+// Reads ONLY {F32, BF16, MXFP4} directly from multi-shard GGUF v3 files (zero disk repack)
+// + optional MTP BF16 drafter (blk.40.*, reusing main token_embd/output).
+//
+// Blackwell sm_120a optimizations:
+//  - MoE b17 prefill: active-expert grouped bit-exact b17 -> BF16 dequant + cublasGemmEx BF16 Tensor Cores
+//  - GDP prefill: 3-stage register-resident parallel recurrence (grid = (gdp_heads, V) = 1536 CTAs!)
+//  - Single-launch batched hc_read / hc_write / rmsnorm / layernorm / KV append
+//  - Device-pointer d_pos0 attention so entire MTP K=1/K=2 draft+verify rounds capture into CUDA Graphs
+//  - Exact greedy parity between target-only, chunk=1, chunk=2048, and MTP K=1/K=2.
+
+#include "strix/exec/gpu_rows.cuh"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <map>
+#include <memory>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#ifdef __HIPCC__
+#include <hip/hip_runtime.h>
+#define STRIX_GN_API(x) hip##x
+#else
+#include <cuda_runtime.h>
+#ifdef STRIX_NANO_USE_CUBLAS
+#include <cublas_v2.h>
+#endif
+#define STRIX_GN_API(x) cuda##x
+#endif
+
+namespace strix::nemochonk::gguf_nano {
+namespace gpu = exec::gpu_rows;
+namespace sf = weight::scalar_float;
+using Byte = std::uint8_t;
+using Clock = std::chrono::steady_clock;
+
+// ---------------------------------------------------------------------------
+// Warp / block reductions & math helpers
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ float warp_sum32(float v) {
+#ifdef __HIPCC__
+    for (int d = 16; d > 0; d >>= 1)
+        v += __shfl_down(v, d, 32);
+#else
+    for (int d = 16; d > 0; d >>= 1)
+        v += __shfl_down_sync(0xffffffffU, v, d);
+#endif
+    return v;
+}
+
+__device__ __forceinline__ float warp_max32(float v) {
+#ifdef __HIPCC__
+    for (int d = 16; d > 0; d >>= 1)
+        v = fmaxf(v, __shfl_down(v, d, 32));
+#else
+    for (int d = 16; d > 0; d >>= 1)
+        v = fmaxf(v, __shfl_down_sync(0xffffffffU, v, d));
+#endif
+    return v;
+}
+
+__device__ __forceinline__ float warp_bcast32(float v, int src = 0) {
+#ifdef __HIPCC__
+    return __shfl(v, src, 32);
+#else
+    return __shfl_sync(0xffffffffU, v, src);
+#endif
+}
+
+__device__ __forceinline__ float block_sum(float v, float *smem) {
+    const unsigned tid = threadIdx.x;
+    const unsigned w = tid >> 5;
+    const unsigned l = tid & 31U;
+    v = warp_sum32(v);
+    if (l == 0)
+        smem[w] = v;
+    __syncthreads();
+    const unsigned n_warps = (blockDim.x + 31U) >> 5;
+    if (w == 0) {
+        float val = (l < n_warps) ? smem[l] : 0.f;
+        val = warp_sum32(val);
+        if (l == 0)
+            smem[0] = val;
+    }
+    __syncthreads();
+    return smem[0];
+}
+
+__device__ __forceinline__ float apply_sq_clamp(float v, float clamp) {
+    if (clamp >= 0.f) {
+        v = fmaxf(v, 0.f);
+        if (clamp > 0.f)
+            v = clamp * tanhf(v / clamp);
+        v *= v;
+    }
+    return v;
+}
+
+__device__ __forceinline__ float e2m1_lut(unsigned c) {
+    static constexpr float kTab[16] = {
+        0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+    };
+    return kTab[c & 15U];
+}
+
+__device__ __forceinline__ float bf16_to_f32(std::uint16_t b) {
+    return __uint_as_float(unsigned(b) << 16U);
+}
+
+__device__ __forceinline__ std::uint16_t f32_to_bf16_rne(float v) {
+    unsigned bits = __float_as_uint(v);
+    unsigned round_bias = 0x7fffU + ((bits >> 16U) & 1U);
+    return std::uint16_t((bits + round_bias) >> 16U);
+}
+
+__device__ __forceinline__ float b17_dot32(const Byte *p, const float *x) {
+    const float scale = sf::e8m0(p[0]);
+    std::uint8_t bytes[16];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        std::uint32_t w;
+        memcpy(&w, p + 1 + i * 4, 4);
+        memcpy(bytes + i * 4, &w, 4);
+    }
+    float acc = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float4 xl = *reinterpret_cast<const float4 *>(x + i * 4);
+        const float4 xh = *reinterpret_cast<const float4 *>(x + 16 + i * 4);
+        const Byte b0 = bytes[i * 4 + 0];
+        const Byte b1 = bytes[i * 4 + 1];
+        const Byte b2 = bytes[i * 4 + 2];
+        const Byte b3 = bytes[i * 4 + 3];
+        acc = fmaf(e2m1_lut(b0 & 15U), xl.x, acc);
+        acc = fmaf(e2m1_lut(b1 & 15U), xl.y, acc);
+        acc = fmaf(e2m1_lut(b2 & 15U), xl.z, acc);
+        acc = fmaf(e2m1_lut(b3 & 15U), xl.w, acc);
+        acc = fmaf(e2m1_lut(b0 >> 4), xh.x, acc);
+        acc = fmaf(e2m1_lut(b1 >> 4), xh.y, acc);
+        acc = fmaf(e2m1_lut(b2 >> 4), xh.z, acc);
+        acc = fmaf(e2m1_lut(b3 >> 4), xh.w, acc);
+    }
+    return acc * scale;
+}
+
+// ---------------------------------------------------------------------------
+// GGUF v3 parser (multi-shard, {F32, BF16, MXFP4} zero-repack)
+// ---------------------------------------------------------------------------
+enum class GgmlType : std::uint32_t { F32 = 0, F16 = 1, BF16 = 30, MXFP4 = 39 };
+
+inline size_t tensor_bytes(const std::vector<std::uint64_t> &dims, GgmlType t) {
+    size_t n = 1;
+    for (auto d : dims) {
+        if (!d || n > SIZE_MAX / size_t(d))
+            throw std::runtime_error("invalid tensor dims");
+        n *= size_t(d);
+    }
+    switch (t) {
+    case GgmlType::F32:
+        return n * 4;
+    case GgmlType::F16:
+    case GgmlType::BF16:
+        return n * 2;
+    case GgmlType::MXFP4:
+        if (n % 32 != 0)
+            throw std::runtime_error("MXFP4 element count not divisible by 32");
+        return (n / 32) * 17;
+    default:
+        throw std::runtime_error("unsupported GGUF tensor type");
+    }
+}
+
+struct TensorInfo {
+    std::string name;
+    std::vector<std::uint64_t> dims;
+    GgmlType type = GgmlType::F32;
+    std::uint64_t rel_offset = 0, abs_offset = 0;
+    size_t nbytes = 0, shard_idx = 0;
+    bool in_bounds = false, head_nonzero = false;
+};
+
+struct ShardMeta {
+    std::string path;
+    std::uint64_t file_size = 0, data_start = 0, expected_end = 0;
+    std::uint32_t alignment = 32;
+    std::uint64_t tensor_count = 0, kv_count = 0;
+    size_t count_f32 = 0, count_bf16 = 0, count_mxfp4 = 0, count_zero_head = 0, count_past_eof = 0;
+};
+
+struct ModelConfig {
+    unsigned n_layers = 40, hidden = 3072, vocab = 262144, hc_count = 3;
+    unsigned attn_heads = 16, kv_heads = 1, head_dim = 256;
+    unsigned idx_heads = 4, idx_dim = 128, idx_top_k = 2048;
+    unsigned gdp_heads = 24, gdp_k = 128, gdp_v = 64, gdp_r = 3, gdp_t = 4;
+    unsigned experts = 512, top_k = 10, latent = 768;
+    float expert_scale = 3.16f, expert_clamp = 16.0f, rms_eps = 1e-5f, ln_eps = 1e-6f;
+    unsigned bos_id = 1, eos_id = 2;
+};
+
+namespace gguf_io {
+template <class T> T read_pod(std::ifstream &f) {
+    T v{};
+    if (!f.read(reinterpret_cast<char *>(&v), sizeof(T)))
+        throw std::runtime_error("unexpected EOF reading GGUF header");
+    return v;
+}
+inline std::string read_str(std::ifstream &f) {
+    auto n = read_pod<std::uint64_t>(f);
+    if (n > (1ULL << 28))
+        throw std::runtime_error("GGUF string too large");
+    std::string s(size_t(n), '\0');
+    if (n && !f.read(s.data(), std::streamsize(n)))
+        throw std::runtime_error("unexpected EOF reading GGUF string");
+    return s;
+}
+inline void skip_val(std::ifstream &f, std::uint32_t vt) {
+    switch (vt) {
+    case 0:
+    case 1:
+    case 7:
+        f.seekg(1, std::ios::cur);
+        return;
+    case 2:
+    case 3:
+        f.seekg(2, std::ios::cur);
+        return;
+    case 4:
+    case 5:
+    case 6:
+        f.seekg(4, std::ios::cur);
+        return;
+    case 10:
+    case 11:
+    case 12:
+        f.seekg(8, std::ios::cur);
+        return;
+    case 8: {
+        auto n = read_pod<std::uint64_t>(f);
+        f.seekg(std::streamoff(n), std::ios::cur);
+        return;
+    }
+    case 9: {
+        auto et = read_pod<std::uint32_t>(f);
+        auto len = read_pod<std::uint64_t>(f);
+        if (et <= 7 && et != 8) {
+            static const size_t kSz[8] = {1, 1, 2, 2, 4, 4, 4, 1};
+            f.seekg(std::streamoff(len * kSz[et]), std::ios::cur);
+        } else if (et >= 10 && et <= 12) {
+            f.seekg(std::streamoff(len * 8), std::ios::cur);
+        } else {
+            for (std::uint64_t i = 0; i < len; ++i)
+                skip_val(f, et);
+        }
+        return;
+    }
+    default:
+        throw std::runtime_error("unknown GGUF value type " + std::to_string(vt));
+    }
+}
+inline std::uint64_t read_uint_val(std::ifstream &f, std::uint32_t vt) {
+    switch (vt) {
+    case 4:
+        return read_pod<std::uint32_t>(f);
+    case 5:
+        return static_cast<std::uint64_t>(read_pod<std::int32_t>(f));
+    case 10:
+        return read_pod<std::uint64_t>(f);
+    case 11:
+        return static_cast<std::uint64_t>(read_pod<std::int64_t>(f));
+    default:
+        skip_val(f, vt);
+        return 0;
+    }
+}
+inline float read_float_val(std::ifstream &f, std::uint32_t vt) {
+    switch (vt) {
+    case 6:
+        return read_pod<float>(f);
+    case 12:
+        return static_cast<float>(read_pod<double>(f));
+    default:
+        skip_val(f, vt);
+        return 0.f;
+    }
+}
+} // namespace gguf_io
+
+struct GgufSet {
+    ModelConfig cfg;
+    std::vector<ShardMeta> shards;
+    std::map<std::string, TensorInfo> tensors;
+    std::vector<std::string> vocab_tokens;
+
+    void parse_shard(const std::string &path, bool read_vocab, bool probe_heads) {
+        std::ifstream f(path, std::ios::binary);
+        if (!f)
+            throw std::runtime_error("cannot open shard: " + path);
+        f.seekg(0, std::ios::end);
+        const std::uint64_t file_size = std::uint64_t(f.tellg());
+        f.seekg(0, std::ios::beg);
+        char magic[4]{};
+        f.read(magic, 4);
+        if (std::memcmp(magic, "GGUF", 4) != 0)
+            throw std::runtime_error("invalid GGUF magic in " + path);
+        if (gguf_io::read_pod<std::uint32_t>(f) != 3)
+            throw std::runtime_error("expected GGUF v3 in " + path);
+
+        ShardMeta meta;
+        meta.path = path;
+        meta.file_size = file_size;
+        meta.tensor_count = gguf_io::read_pod<std::uint64_t>(f);
+        meta.kv_count = gguf_io::read_pod<std::uint64_t>(f);
+        for (std::uint64_t i = 0; i < meta.kv_count; ++i) {
+            auto key = gguf_io::read_str(f);
+            auto vt = gguf_io::read_pod<std::uint32_t>(f);
+            if (key == "general.alignment")
+                meta.alignment = unsigned(gguf_io::read_uint_val(f, vt));
+            else if (key == "nemochonk.block_count")
+                cfg.n_layers = unsigned(gguf_io::read_uint_val(f, vt));
+            else if (key == "nemochonk.embedding_length")
+                cfg.hidden = unsigned(gguf_io::read_uint_val(f, vt));
+            else if (key == "nemochonk.vocab_size")
+                cfg.vocab = unsigned(gguf_io::read_uint_val(f, vt));
+            else if (key == "nemochonk.hyper_connection.count")
+                cfg.hc_count = unsigned(gguf_io::read_uint_val(f, vt));
+            else if (key == "nemochonk.attention.head_count")
+                cfg.attn_heads = unsigned(gguf_io::read_uint_val(f, vt));
+            else if (key == "nemochonk.attention.key_length")
+                cfg.head_dim = unsigned(gguf_io::read_uint_val(f, vt));
+            else if (key == "nemochonk.attention.indexer.head_count")
+                cfg.idx_heads = unsigned(gguf_io::read_uint_val(f, vt));
+            else if (key == "nemochonk.attention.indexer.key_length")
+                cfg.idx_dim = unsigned(gguf_io::read_uint_val(f, vt));
+            else if (key == "nemochonk.attention.indexer.top_k")
+                cfg.idx_top_k = unsigned(gguf_io::read_uint_val(f, vt));
+            else if (key == "nemochonk.ssm.group_count")
+                cfg.gdp_heads = unsigned(gguf_io::read_uint_val(f, vt));
+            else if (key == "nemochonk.ssm.state_size")
+                cfg.gdp_k = unsigned(gguf_io::read_uint_val(f, vt));
+            else if (key == "nemochonk.ssm.conv_kernel")
+                cfg.gdp_t = unsigned(gguf_io::read_uint_val(f, vt));
+            else if (key == "nemochonk.expert_count")
+                cfg.experts = unsigned(gguf_io::read_uint_val(f, vt));
+            else if (key == "nemochonk.expert_used_count")
+                cfg.top_k = unsigned(gguf_io::read_uint_val(f, vt));
+            else if (key == "nemochonk.moe_latent_size")
+                cfg.latent = unsigned(gguf_io::read_uint_val(f, vt));
+            else if (key == "nemochonk.expert_weights_scale")
+                cfg.expert_scale = gguf_io::read_float_val(f, vt);
+            else if (key == "nemochonk.attention.layer_norm_rms_epsilon")
+                cfg.rms_eps = gguf_io::read_float_val(f, vt);
+            else if (key == "nemochonk.attention.layer_norm_epsilon")
+                cfg.ln_eps = gguf_io::read_float_val(f, vt);
+            else if (key == "tokenizer.ggml.bos_token_id")
+                cfg.bos_id = unsigned(gguf_io::read_uint_val(f, vt));
+            else if (key == "tokenizer.ggml.eos_token_id")
+                cfg.eos_id = unsigned(gguf_io::read_uint_val(f, vt));
+            else if (read_vocab && key == "tokenizer.ggml.tokens" && vt == 9) {
+                auto et = gguf_io::read_pod<std::uint32_t>(f);
+                auto len = gguf_io::read_pod<std::uint64_t>(f);
+                if (et == 8) {
+                    vocab_tokens.reserve(size_t(len));
+                    for (std::uint64_t j = 0; j < len; ++j)
+                        vocab_tokens.push_back(gguf_io::read_str(f));
+                } else {
+                    for (std::uint64_t j = 0; j < len; ++j)
+                        gguf_io::skip_val(f, et);
+                }
+            } else {
+                gguf_io::skip_val(f, vt);
+            }
+        }
+        const size_t shard_idx = shards.size();
+        std::vector<TensorInfo> local;
+        local.reserve(size_t(meta.tensor_count));
+        for (std::uint64_t i = 0; i < meta.tensor_count; ++i) {
+            TensorInfo ti;
+            ti.name = gguf_io::read_str(f);
+            auto nd = gguf_io::read_pod<std::uint32_t>(f);
+            ti.dims.resize(nd);
+            for (std::uint32_t d = 0; d < nd; ++d)
+                ti.dims[d] = gguf_io::read_pod<std::uint64_t>(f);
+            ti.type = static_cast<GgmlType>(gguf_io::read_pod<std::uint32_t>(f));
+            ti.rel_offset = gguf_io::read_pod<std::uint64_t>(f);
+            ti.shard_idx = shard_idx;
+            ti.nbytes = tensor_bytes(ti.dims, ti.type);
+            if (ti.type == GgmlType::F32)
+                ++meta.count_f32;
+            else if (ti.type == GgmlType::BF16)
+                ++meta.count_bf16;
+            else if (ti.type == GgmlType::MXFP4)
+                ++meta.count_mxfp4;
+            else
+                throw std::runtime_error("unsupported tensor dtype on " + ti.name);
+            local.push_back(std::move(ti));
+        }
+        const std::uint64_t pos = std::uint64_t(f.tellg());
+        const std::uint64_t a = meta.alignment ? meta.alignment : 32;
+        meta.data_start = ((pos + a - 1) / a) * a;
+        meta.expected_end = meta.data_start;
+        for (auto &ti : local) {
+            ti.abs_offset = meta.data_start + ti.rel_offset;
+            const std::uint64_t end = ti.abs_offset + ti.nbytes;
+            meta.expected_end = std::max(meta.expected_end, end);
+            ti.in_bounds = (end <= file_size);
+            if (!ti.in_bounds)
+                ++meta.count_past_eof;
+            if (probe_heads && ti.abs_offset < file_size) {
+                f.clear();
+                f.seekg(std::streamoff(ti.abs_offset), std::ios::beg);
+                Byte buf[64]{};
+                size_t want = std::min<size_t>(sizeof(buf), std::min<size_t>(ti.nbytes, size_t(file_size - ti.abs_offset)));
+                f.read(reinterpret_cast<char *>(buf), std::streamsize(want));
+                for (size_t b = 0; b < want; ++b)
+                    if (buf[b] != 0) {
+                        ti.head_nonzero = true;
+                        break;
+                    }
+                if (!ti.head_nonzero)
+                    ++meta.count_zero_head;
+            }
+            tensors.emplace(ti.name, std::move(ti));
+        }
+        shards.push_back(std::move(meta));
+    }
+
+    bool all_intact() const {
+        for (const auto &s : shards)
+            if (s.file_size < s.expected_end || s.count_past_eof > 0)
+                return false;
+        return true;
+    }
+    const TensorInfo *find(const std::string &name) const {
+        auto it = tensors.find(name);
+        return it == tensors.end() ? nullptr : &it->second;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Double-buffered pinned-host async shard uploader
+// ---------------------------------------------------------------------------
+template <class TensorList, class OnAlloc>
+inline size_t load_shard_pinned_async(const std::string &path, const TensorList &list, OnAlloc &&on_alloc,
+                                      size_t chunk_bytes = 64ULL << 20) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f)
+        throw std::runtime_error("cannot open shard: " + path);
+    Byte *pin[2]{nullptr, nullptr};
+#ifdef __HIPCC__
+    auto alloc_pin = [&](Byte **ptr) { return hipHostMalloc(reinterpret_cast<void **>(ptr), chunk_bytes, 0); };
+    auto free_pins = [&]() {
+        if (pin[0]) (void)hipHostFree(pin[0]);
+        if (pin[1]) (void)hipHostFree(pin[1]);
+    };
+#else
+    auto alloc_pin = [&](Byte **ptr) { return cudaHostAlloc(reinterpret_cast<void **>(ptr), chunk_bytes, 0); };
+    auto free_pins = [&]() {
+        if (pin[0]) (void)cudaFreeHost(pin[0]);
+        if (pin[1]) (void)cudaFreeHost(pin[1]);
+    };
+#endif
+    gpu::check(alloc_pin(&pin[0]));
+    auto e1 = alloc_pin(&pin[1]);
+    if (e1 != STRIX_GN_API(Success)) {
+        free_pins();
+        throw std::runtime_error(STRIX_GN_API(GetErrorString)(e1));
+    }
+    STRIX_GN_API(Stream_t) stream = nullptr;
+    STRIX_GN_API(Event_t) ev[2]{nullptr, nullptr};
+    gpu::check(STRIX_GN_API(StreamCreateWithFlags)(&stream, STRIX_GN_API(StreamNonBlocking)));
+    gpu::check(STRIX_GN_API(EventCreateWithFlags)(&ev[0], STRIX_GN_API(EventDisableTiming)));
+    gpu::check(STRIX_GN_API(EventCreateWithFlags)(&ev[1], STRIX_GN_API(EventDisableTiming)));
+    size_t uploaded = 0;
+    int bi = 0;
+    try {
+        for (const auto *ti : list) {
+            if (!ti->in_bounds)
+                throw std::runtime_error("tensor past EOF: " + ti->name);
+            Byte *dst = on_alloc(ti);
+            f.seekg(std::streamoff(ti->abs_offset), std::ios::beg);
+            size_t done = 0;
+            while (done < ti->nbytes) {
+                const size_t step = std::min(chunk_bytes, ti->nbytes - done);
+                gpu::check(STRIX_GN_API(EventSynchronize)(ev[bi]));
+                if (!f.read(reinterpret_cast<char *>(pin[bi]), std::streamsize(step)))
+                    throw std::runtime_error("short read on " + ti->name);
+                gpu::check(STRIX_GN_API(MemcpyAsync)(dst + done, pin[bi], step,
+                                                     STRIX_GN_API(MemcpyHostToDevice), stream));
+                gpu::check(STRIX_GN_API(EventRecord)(ev[bi], stream));
+                done += step;
+                bi ^= 1;
+            }
+            uploaded += ti->nbytes;
+        }
+        gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+    } catch (...) {
+        (void)STRIX_GN_API(StreamSynchronize)(stream);
+        (void)STRIX_GN_API(EventDestroy)(ev[0]);
+        (void)STRIX_GN_API(EventDestroy)(ev[1]);
+        (void)STRIX_GN_API(StreamDestroy)(stream);
+        free_pins();
+        throw;
+    }
+    (void)STRIX_GN_API(EventDestroy)(ev[0]);
+    (void)STRIX_GN_API(EventDestroy)(ev[1]);
+    (void)STRIX_GN_API(StreamDestroy)(stream);
+    free_pins();
+    return uploaded;
+}
+
+struct ResidentTensor {
+    const TensorInfo *info = nullptr;
+    std::unique_ptr<gpu::Buffer<Byte>> dev;
+};
+
+struct ResidentStore {
+    std::map<std::string, ResidentTensor> map;
+    size_t total_bytes = 0;
+
+    void load_shard_fast(const GgufSet &set, size_t shard_idx) {
+        std::vector<const TensorInfo *> list;
+        for (const auto &[_, ti] : set.tensors)
+            if (ti.shard_idx == shard_idx)
+                list.push_back(&ti);
+        std::sort(list.begin(), list.end(),
+                  [](const TensorInfo *a, const TensorInfo *b) { return a->abs_offset < b->abs_offset; });
+        total_bytes += load_shard_pinned_async(
+            set.shards.at(shard_idx).path, list,
+            [&](const TensorInfo *ti) -> Byte * {
+                auto buf = std::make_unique<gpu::Buffer<Byte>>(ti->nbytes);
+                Byte *p = buf->p;
+                map.emplace(ti->name, ResidentTensor{ti, std::move(buf)});
+                return p;
+            });
+    }
+    const ResidentTensor &req(const std::string &name) const {
+        auto it = map.find(name);
+        if (it == map.end())
+            throw std::runtime_error("missing tensor: " + name);
+        return it->second;
+    }
+    const float *f32(const std::string &name) const {
+        const auto &t = req(name);
+        if (t.info->type != GgmlType::F32)
+            throw std::runtime_error("expected F32: " + name);
+        return reinterpret_cast<const float *>(t.dev->p);
+    }
+    const void *mat_ptr(const std::string &name, GgmlType &out_type) const {
+        const auto &t = req(name);
+        out_type = t.info->type;
+        return t.dev->p;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// CUDA Graph wrapper
+// ---------------------------------------------------------------------------
+struct DecodeGraph {
+#ifdef __HIPCC__
+    bool captured = false;
+    void reset() { captured = false; }
+    template <class Fn> void launch(STRIX_GN_API(Stream_t), Fn &&fn) { fn(); }
+#else
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    bool captured = false;
+    DecodeGraph() = default;
+    DecodeGraph(const DecodeGraph &) = delete;
+    DecodeGraph &operator=(const DecodeGraph &) = delete;
+    ~DecodeGraph() { reset(); }
+    void reset() {
+        if (exec) { (void)cudaGraphExecDestroy(exec); exec = nullptr; }
+        if (graph) { (void)cudaGraphDestroy(graph); graph = nullptr; }
+        captured = false;
+    }
+    template <class Fn> void launch(cudaStream_t stream, Fn &&fn) {
+        if (captured) {
+            gpu::check(cudaGraphLaunch(exec, stream));
+            return;
+        }
+        gpu::check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+        fn();
+        gpu::check(cudaStreamEndCapture(stream, &graph));
+        gpu::check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        captured = true;
+        gpu::check(cudaGraphLaunch(exec, stream));
+    }
+#endif
+};
+
+// ---------------------------------------------------------------------------
+// cuBLAS BF16 / F32 Tensor Core wrapper
+// ---------------------------------------------------------------------------
+struct CublasCtx {
+#if !defined(__HIPCC__) && defined(STRIX_NANO_USE_CUBLAS)
+    cublasHandle_t handle = nullptr;
+    CublasCtx() {
+        if (cublasCreate(&handle) != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("cublasCreate failed");
+    }
+    ~CublasCtx() { if (handle) (void)cublasDestroy(handle); }
+    CublasCtx(const CublasCtx &) = delete;
+    CublasCtx &operator=(const CublasCtx &) = delete;
+    void set_stream(cudaStream_t s) const {
+        if (cublasSetStream(handle, s) != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("cublasSetStream failed");
+    }
+    void gemm_bf16_f32(const void *W_bf16, const std::uint16_t *X_bf16, float *Y_f32, unsigned M,
+                       unsigned k, unsigned rows, cudaStream_t stream) const {
+        if (M == 0) return;
+        set_stream(stream);
+        const float alpha = 1.f, beta = 0.f;
+        cublasStatus_t st = cublasGemmEx(
+            handle, CUBLAS_OP_T, CUBLAS_OP_N, int(rows), int(M), int(k), &alpha, W_bf16, CUDA_R_16BF, int(k),
+            X_bf16, CUDA_R_16BF, int(k), &beta, Y_f32, CUDA_R_32F, int(rows), CUBLAS_COMPUTE_32F,
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        if (st != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("cublasGemmEx(BF16) failed: " + std::to_string(int(st)));
+    }
+    void gemm_f32(const void *W_f32, const float *X_f32, float *Y_f32, unsigned M, unsigned k,
+                  unsigned rows, cudaStream_t stream) const {
+        if (M == 0) return;
+        set_stream(stream);
+        const float alpha = 1.f, beta = 0.f;
+        cublasStatus_t st = cublasGemmEx(
+            handle, CUBLAS_OP_T, CUBLAS_OP_N, int(rows), int(M), int(k), &alpha, W_f32, CUDA_R_32F, int(k),
+            X_f32, CUDA_R_32F, int(k), &beta, Y_f32, CUDA_R_32F, int(rows), CUBLAS_COMPUTE_32F_FAST_TF32,
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        if (st != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("cublasGemmEx(F32/TF32) failed: " + std::to_string(int(st)));
+    }
+#endif
+};
+
+// ---------------------------------------------------------------------------
+// Core device kernels (decode + batched prefill + Blackwell TC MoE + reg GDP)
+// ---------------------------------------------------------------------------
+__global__ void f32_to_bf16_kernel(const float *__restrict__ src, std::uint16_t *__restrict__ dst, size_t n) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = size_t(gridDim.x) * blockDim.x;
+    for (size_t idx = i; idx < n; idx += stride)
+        dst[idx] = f32_to_bf16_rne(src[idx]);
+}
+
+__global__ void apply_sq_clamp_inplace_kernel(float *__restrict__ y, size_t n, float clamp) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = size_t(gridDim.x) * blockDim.x;
+    for (size_t idx = i; idx < n; idx += stride)
+        y[idx] = apply_sq_clamp(y[idx], clamp);
+}
+
+// Vectorized BF16 GEMV (decode)
+template <int RPB = 4>
+__global__ void matvec_bf16_kernel(const std::uint16_t *__restrict__ W, const float *__restrict__ x,
+                                   float *__restrict__ y, unsigned k, unsigned rows, float clamp) {
+    const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U, r = blockIdx.x * RPB + wid;
+    if (r >= rows) return;
+    const std::uint16_t *wrow = W + size_t(r) * k;
+    float sum = 0.f;
+    if ((k & 7U) == 0U) {
+        const uint4 *w4 = reinterpret_cast<const uint4 *>(wrow);
+        const float4 *x4 = reinterpret_cast<const float4 *>(x);
+        for (unsigned j = lane; j < (k >> 3); j += 32U) {
+            const uint4 wv = w4[j];
+            const float4 xa = x4[j * 2], xb = x4[j * 2 + 1];
+            sum = fmaf(bf16_to_f32(std::uint16_t(wv.x)), xa.x, sum);
+            sum = fmaf(bf16_to_f32(std::uint16_t(wv.x >> 16)), xa.y, sum);
+            sum = fmaf(bf16_to_f32(std::uint16_t(wv.y)), xa.z, sum);
+            sum = fmaf(bf16_to_f32(std::uint16_t(wv.y >> 16)), xa.w, sum);
+            sum = fmaf(bf16_to_f32(std::uint16_t(wv.z)), xb.x, sum);
+            sum = fmaf(bf16_to_f32(std::uint16_t(wv.z >> 16)), xb.y, sum);
+            sum = fmaf(bf16_to_f32(std::uint16_t(wv.w)), xb.z, sum);
+            sum = fmaf(bf16_to_f32(std::uint16_t(wv.w >> 16)), xb.w, sum);
+        }
+    } else {
+        for (unsigned j = lane; j < k; j += 32U)
+            sum = fmaf(bf16_to_f32(wrow[j]), x[j], sum);
+    }
+    sum = warp_sum32(sum);
+    if (lane == 0) y[r] = apply_sq_clamp(sum, clamp);
+}
+
+template <int RPB = 4>
+__global__ void matvec_f32_kernel(const float *__restrict__ W, const float *__restrict__ x,
+                                  float *__restrict__ y, unsigned k, unsigned rows, float clamp) {
+    const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U, r = blockIdx.x * RPB + wid;
+    if (r >= rows) return;
+    const float *wrow = W + size_t(r) * k;
+    float sum = 0.f;
+    if ((k & 3U) == 0U) {
+        const float4 *w4 = reinterpret_cast<const float4 *>(wrow);
+        const float4 *x4 = reinterpret_cast<const float4 *>(x);
+        for (unsigned j = lane; j < (k >> 2); j += 32U) {
+            const float4 wv = w4[j], xv = x4[j];
+            sum = fmaf(wv.x, xv.x, sum);
+            sum = fmaf(wv.y, xv.y, sum);
+            sum = fmaf(wv.z, xv.z, sum);
+            sum = fmaf(wv.w, xv.w, sum);
+        }
+    } else {
+        for (unsigned j = lane; j < k; j += 32U)
+            sum = fmaf(wrow[j], x[j], sum);
+    }
+    sum = warp_sum32(sum);
+    if (lane == 0) y[r] = apply_sq_clamp(sum, clamp);
+}
+
+template <int RPB = 4, int BM = 4>
+__global__ void matmat_bf16_small_kernel(const std::uint16_t *__restrict__ W, const float *__restrict__ X,
+                                         float *__restrict__ Y, unsigned M, unsigned k, unsigned rows,
+                                         float clamp) {
+    const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U, r = blockIdx.x * RPB + wid;
+    const unsigned m0 = blockIdx.y * BM;
+    if (r >= rows || m0 >= M) return;
+    const unsigned m_cnt = min(unsigned(BM), M - m0);
+    const std::uint16_t *wrow = W + size_t(r) * k;
+    float sum[BM]{};
+    if ((k & 7U) == 0U) {
+        const uint4 *w4 = reinterpret_cast<const uint4 *>(wrow);
+        for (unsigned j = lane; j < (k >> 3); j += 32U) {
+            const uint4 wv = w4[j];
+            const float f0 = bf16_to_f32(std::uint16_t(wv.x)), f1 = bf16_to_f32(std::uint16_t(wv.x >> 16));
+            const float f2 = bf16_to_f32(std::uint16_t(wv.y)), f3 = bf16_to_f32(std::uint16_t(wv.y >> 16));
+            const float f4 = bf16_to_f32(std::uint16_t(wv.z)), f5 = bf16_to_f32(std::uint16_t(wv.z >> 16));
+            const float f6 = bf16_to_f32(std::uint16_t(wv.w)), f7 = bf16_to_f32(std::uint16_t(wv.w >> 16));
+#pragma unroll
+            for (unsigned m = 0; m < BM; ++m) {
+                if (m < m_cnt) {
+                    const float4 *x4 = reinterpret_cast<const float4 *>(X + size_t(m0 + m) * k);
+                    const float4 xa = x4[j * 2], xb = x4[j * 2 + 1];
+                    float s = sum[m];
+                    s = fmaf(f0, xa.x, s); s = fmaf(f1, xa.y, s); s = fmaf(f2, xa.z, s); s = fmaf(f3, xa.w, s);
+                    s = fmaf(f4, xb.x, s); s = fmaf(f5, xb.y, s); s = fmaf(f6, xb.z, s); s = fmaf(f7, xb.w, s);
+                    sum[m] = s;
+                }
+            }
+        }
+    } else {
+        for (unsigned j = lane; j < k; j += 32U) {
+            const float wf = bf16_to_f32(wrow[j]);
+#pragma unroll
+            for (unsigned m = 0; m < BM; ++m)
+                if (m < m_cnt) sum[m] = fmaf(wf, X[size_t(m0 + m) * k + j], sum[m]);
+        }
+    }
+#pragma unroll
+    for (unsigned m = 0; m < BM; ++m) {
+        if (m < m_cnt) {
+            const float v = warp_sum32(sum[m]);
+            if (lane == 0) Y[size_t(m0 + m) * rows + r] = apply_sq_clamp(v, clamp);
+        }
+    }
+}
+
+template <int RPB = 4, int BM = 4>
+__global__ void matmat_f32_small_kernel(const float *__restrict__ W, const float *__restrict__ X,
+                                        float *__restrict__ Y, unsigned M, unsigned k, unsigned rows,
+                                        float clamp) {
+    const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U, r = blockIdx.x * RPB + wid;
+    const unsigned m0 = blockIdx.y * BM;
+    if (r >= rows || m0 >= M) return;
+    const unsigned m_cnt = min(unsigned(BM), M - m0);
+    const float *wrow = W + size_t(r) * k;
+    float sum[BM]{};
+    if ((k & 3U) == 0U) {
+        const float4 *w4 = reinterpret_cast<const float4 *>(wrow);
+        for (unsigned j = lane; j < (k >> 2); j += 32U) {
+            const float4 wv = w4[j];
+#pragma unroll
+            for (unsigned m = 0; m < BM; ++m) {
+                if (m < m_cnt) {
+                    const float4 xv = reinterpret_cast<const float4 *>(X + size_t(m0 + m) * k)[j];
+                    float s = sum[m];
+                    s = fmaf(wv.x, xv.x, s); s = fmaf(wv.y, xv.y, s); s = fmaf(wv.z, xv.z, s); s = fmaf(wv.w, xv.w, s);
+                    sum[m] = s;
+                }
+            }
+        }
+    } else {
+        for (unsigned j = lane; j < k; j += 32U) {
+            const float wf = wrow[j];
+#pragma unroll
+            for (unsigned m = 0; m < BM; ++m)
+                if (m < m_cnt) sum[m] = fmaf(wf, X[size_t(m0 + m) * k + j], sum[m]);
+        }
+    }
+#pragma unroll
+    for (unsigned m = 0; m < BM; ++m) {
+        if (m < m_cnt) {
+            const float v = warp_sum32(sum[m]);
+            if (lane == 0) Y[size_t(m0 + m) * rows + r] = apply_sq_clamp(v, clamp);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bit-exact MXFP4 (b17) -> BF16 batch dequantization kernel for Tensor Cores
+// Every e2m1 * e8m0 value is EXACT in BF16 (2 mantissa bits vs 7, same exp).
+// Grid: (ceil(total_blocks / 8), group_cnt), Block: 256 (1 thread per 1 b17 byte-pair? No, 8 blocks/CTA, 32 threads/block!)
+// ---------------------------------------------------------------------------
+__global__ void dequant_b17_group_to_bf16_kernel(const Byte *__restrict__ src_exps,
+                                                 const unsigned *__restrict__ d_eids,
+                                                 std::uint16_t *__restrict__ dst_bf16,
+                                                 unsigned rows, unsigned k) {
+    const unsigned g = blockIdx.y;
+    const unsigned eid = d_eids[g];
+    const unsigned nblocks_row = k >> 5;
+    const size_t total_blocks = size_t(rows) * nblocks_row;
+    const size_t blk_idx = size_t(blockIdx.x) * 8U + (threadIdx.x >> 5);
+    if (blk_idx >= total_blocks)
+        return;
+    const unsigned lane = threadIdx.x & 31U;
+    const Byte *bp = src_exps + (size_t(eid) * total_blocks + blk_idx) * 17U;
+    const float scale = sf::e8m0(bp[0]);
+    const Byte packed = bp[1 + (lane & 15U)];
+    const unsigned nib = (lane < 16U) ? (packed & 15U) : (packed >> 4);
+    const float val = e2m1_lut(nib) * scale;
+    dst_bf16[(size_t(g) * total_blocks + blk_idx) * 32U + lane] = f32_to_bf16_rne(val);
+}
+
+// Gather rows from FP32 src[sorted_tok[pos], width] -> BF16 dst[pos, width]
+__global__ void gather_f32_to_bf16_kernel(const float *__restrict__ src,
+                                          const unsigned *__restrict__ sorted_tok,
+                                          std::uint16_t *__restrict__ dst, unsigned total_slots,
+                                          unsigned width) {
+    const unsigned pos = blockIdx.y;
+    if (pos >= total_slots) return;
+    const float *s = src + size_t(sorted_tok[pos]) * width;
+    std::uint16_t *d = dst + size_t(pos) * width;
+    for (unsigned j = blockIdx.x * blockDim.x + threadIdx.x; j < width; j += gridDim.x * blockDim.x)
+        d[j] = f32_to_bf16_rne(s[j]);
+}
+
+// Build inverse map orig_to_sorted[sorted_orig_slot[pos]] = pos
+__global__ void invert_perm_kernel(const unsigned *__restrict__ sorted_orig_slot,
+                                   unsigned *__restrict__ orig_to_sorted, unsigned total_slots) {
+    const unsigned pos = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pos < total_slots)
+        orig_to_sorted[sorted_orig_slot[pos]] = pos;
+}
+
+// ---------------------------------------------------------------------------
+// MoE b17 device-indirect grouped (decode) & compact (MTP verify T<=8)
+// ---------------------------------------------------------------------------
+template <int RPB = 4>
+__global__ void moe_b17_up_grouped_kernel(const Byte *__restrict__ up_exps, const unsigned *__restrict__ d_ids,
+                                          const float *__restrict__ z, float *__restrict__ d_act,
+                                          unsigned latent, unsigned inter, float clamp) {
+    const unsigned slot = blockIdx.y, wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
+    const unsigned r = blockIdx.x * RPB + wid;
+    if (r >= inter) return;
+    const unsigned nblocks = latent >> 5;
+    const Byte *wrow = up_exps + (size_t(d_ids[slot]) * inter + r) * nblocks * 17U;
+    float sum = 0.f;
+    for (unsigned b = lane; b < nblocks; b += 32U)
+        sum += b17_dot32(wrow + b * 17U, z + b * 32U);
+    sum = warp_sum32(sum);
+    if (lane == 0) d_act[size_t(slot) * inter + r] = apply_sq_clamp(sum, clamp);
+}
+
+template <int RPB = 4>
+__global__ void moe_b17_down_grouped_kernel(const Byte *__restrict__ dn_exps, const unsigned *__restrict__ d_ids,
+                                            const float *__restrict__ d_act, float *__restrict__ d_slots,
+                                            unsigned inter, unsigned latent) {
+    const unsigned slot = blockIdx.y, wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
+    const unsigned r = blockIdx.x * RPB + wid;
+    if (r >= latent) return;
+    const unsigned nblocks = inter >> 5;
+    const Byte *wrow = dn_exps + (size_t(d_ids[slot]) * latent + r) * nblocks * 17U;
+    const float *act_row = d_act + size_t(slot) * inter;
+    float sum = 0.f;
+    for (unsigned b = lane; b < nblocks; b += 32U)
+        sum += b17_dot32(wrow + b * 17U, act_row + b * 32U);
+    sum = warp_sum32(sum);
+    if (lane == 0) d_slots[size_t(slot) * latent + r] = sum;
+}
+
+template <int RPB = 4>
+__global__ void moe_b17_up_compact_kernel(const Byte *__restrict__ up_exps, const unsigned *__restrict__ d_ids_b,
+                                          const float *__restrict__ z_b, float *__restrict__ d_act_orig,
+                                          unsigned latent, unsigned inter, unsigned top_k, float clamp) {
+    const unsigned orig = blockIdx.y, tok = orig / top_k;
+    const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U, r = blockIdx.x * RPB + wid;
+    if (r >= inter) return;
+    const unsigned nblocks = latent >> 5;
+    const Byte *wrow = up_exps + (size_t(d_ids_b[orig]) * inter + r) * nblocks * 17U;
+    const float *z = z_b + size_t(tok) * latent;
+    float sum = 0.f;
+    for (unsigned b = lane; b < nblocks; b += 32U)
+        sum += b17_dot32(wrow + b * 17U, z + b * 32U);
+    sum = warp_sum32(sum);
+    if (lane == 0) d_act_orig[size_t(orig) * inter + r] = apply_sq_clamp(sum, clamp);
+}
+
+template <int RPB = 4>
+__global__ void moe_b17_down_compact_kernel(const Byte *__restrict__ dn_exps, const unsigned *__restrict__ d_ids_b,
+                                            const float *__restrict__ d_act_orig, float *__restrict__ d_slots_orig,
+                                            unsigned inter, unsigned latent) {
+    const unsigned orig = blockIdx.y, wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
+    const unsigned r = blockIdx.x * RPB + wid;
+    if (r >= latent) return;
+    const unsigned nblocks = inter >> 5;
+    const Byte *wrow = dn_exps + (size_t(d_ids_b[orig]) * latent + r) * nblocks * 17U;
+    const float *act_row = d_act_orig + size_t(orig) * inter;
+    float sum = 0.f;
+    for (unsigned b = lane; b < nblocks; b += 32U)
+        sum += b17_dot32(wrow + b * 17U, act_row + b * 32U);
+    sum = warp_sum32(sum);
+    if (lane == 0) d_slots_orig[size_t(orig) * latent + r] = sum;
+}
+
+__global__ void moe_combine_rmsnorm_kernel(const float *__restrict__ d_slots, const float *__restrict__ d_weights,
+                                           const float *__restrict__ gain, float *__restrict__ out,
+                                           unsigned latent, unsigned top_k, float scale, float eps) {
+    __shared__ float smem[32];
+    float ss = 0.f;
+    for (unsigned j = threadIdx.x; j < latent; j += blockDim.x) {
+        float acc = 0.f;
+        for (unsigned i = 0; i < top_k; ++i)
+            acc += scale * d_weights[i] * d_slots[size_t(i) * latent + j];
+        out[j] = acc;
+        ss += acc * acc;
+    }
+    const float inv_rms = rsqrtf(block_sum(ss, smem) / float(latent) + eps);
+    for (unsigned j = threadIdx.x; j < latent; j += blockDim.x)
+        out[j] = out[j] * gain[j] * inv_rms;
+}
+
+__global__ void moe_combine_rmsnorm_batch_kernel(const float *__restrict__ d_slots_sorted,
+                                                 const unsigned *__restrict__ orig_to_sorted,
+                                                 const float *__restrict__ d_weights_b,
+                                                 const float *__restrict__ gain, float *__restrict__ out_b,
+                                                 unsigned latent, unsigned top_k, float scale, float eps) {
+    __shared__ float smem[32];
+    const unsigned tok = blockIdx.x;
+    const float *d_weights = d_weights_b + size_t(tok) * top_k;
+    float *out = out_b + size_t(tok) * latent;
+    float ss = 0.f;
+    for (unsigned j = threadIdx.x; j < latent; j += blockDim.x) {
+        float acc = 0.f;
+        for (unsigned i = 0; i < top_k; ++i) {
+            const unsigned orig = tok * top_k + i;
+            const unsigned src_slot = orig_to_sorted ? orig_to_sorted[orig] : orig;
+            acc += scale * d_weights[i] * d_slots_sorted[size_t(src_slot) * latent + j];
+        }
+        out[j] = acc;
+        ss += acc * acc;
+    }
+    const float inv_rms = rsqrtf(block_sum(ss, smem) / float(latent) + eps);
+    for (unsigned j = threadIdx.x; j < latent; j += blockDim.x)
+        out[j] = out[j] * gain[j] * inv_rms;
+}
+
+__global__ void moe_group_count_kernel(const unsigned *__restrict__ d_ids_b, unsigned total_slots,
+                                       unsigned *__restrict__ counts) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total_slots) atomicAdd(&counts[d_ids_b[i]], 1U);
+}
+
+__global__ void moe_group_scan_kernel(const unsigned *__restrict__ counts, unsigned *__restrict__ offsets,
+                                      unsigned *__restrict__ cursors, unsigned n_experts) {
+    __shared__ unsigned smem[1024];
+    const unsigned tid = threadIdx.x;
+    smem[tid] = (tid < n_experts) ? counts[tid] : 0U;
+    __syncthreads();
+    for (unsigned step = 1; step < blockDim.x; step <<= 1) {
+        unsigned v = (tid >= step) ? smem[tid - step] : 0U;
+        __syncthreads();
+        smem[tid] += v;
+        __syncthreads();
+    }
+    if (tid < n_experts) {
+        const unsigned excl = (tid == 0) ? 0U : smem[tid - 1];
+        offsets[tid] = excl;
+        cursors[tid] = excl;
+    }
+    if (tid == n_experts - 1) offsets[n_experts] = smem[tid];
+}
+
+__global__ void moe_group_scatter_kernel(const unsigned *__restrict__ d_ids_b, unsigned total_slots,
+                                         unsigned *__restrict__ cursors,
+                                         unsigned *__restrict__ sorted_orig_slot,
+                                         unsigned *__restrict__ sorted_tok, unsigned top_k) {
+    const unsigned orig = blockIdx.x * blockDim.x + threadIdx.x;
+    if (orig >= total_slots) return;
+    const unsigned pos = atomicAdd(&cursors[d_ids_b[orig]], 1U);
+    sorted_orig_slot[pos] = orig;
+    sorted_tok[pos] = orig / top_k;
+}
+
+// ---------------------------------------------------------------------------
+// Norms, HC, Embed, Routing
+// ---------------------------------------------------------------------------
+__global__ void rmsnorm_fast_kernel(const float *__restrict__ src, float *__restrict__ dst,
+                                    const float *__restrict__ gain, unsigned n, float eps) {
+    __shared__ float smem[32];
+    float ss = 0.f;
+    for (unsigned j = threadIdx.x; j < n; j += blockDim.x) {
+        const float v = src[j];
+        ss += v * v;
+    }
+    const float inv = rsqrtf(block_sum(ss, smem) / float(n) + eps);
+    for (unsigned j = threadIdx.x; j < n; j += blockDim.x)
+        dst[j] = src[j] * gain[j] * inv;
+}
+
+__global__ void layernorm_fast_kernel(const float *__restrict__ src, float *__restrict__ dst,
+                                      const float *__restrict__ gain, const float *__restrict__ bias,
+                                      unsigned n, float eps) {
+    __shared__ float smem[32];
+    float sum = 0.f;
+    for (unsigned j = threadIdx.x; j < n; j += blockDim.x) sum += src[j];
+    const float mean = block_sum(sum, smem) / float(n);
+    float ss = 0.f;
+    for (unsigned j = threadIdx.x; j < n; j += blockDim.x) {
+        const float a = src[j] - mean;
+        ss += a * a;
+    }
+    const float inv = rsqrtf(block_sum(ss, smem) / float(n) + eps);
+    for (unsigned j = threadIdx.x; j < n; j += blockDim.x)
+        dst[j] = (src[j] - mean) * gain[j] * inv + (bias ? bias[j] : 0.f);
+}
+
+__global__ void layernorm_batch_kernel(const float *__restrict__ src_b, float *__restrict__ dst_b,
+                                       const float *__restrict__ gain, const float *__restrict__ bias,
+                                       unsigned n, float eps) {
+    __shared__ float smem[32];
+    const unsigned t = blockIdx.x;
+    const float *src = src_b + size_t(t) * n;
+    float *dst = dst_b + size_t(t) * n;
+    float sum = 0.f;
+    for (unsigned j = threadIdx.x; j < n; j += blockDim.x) sum += src[j];
+    const float mean = block_sum(sum, smem) / float(n);
+    float ss = 0.f;
+    for (unsigned j = threadIdx.x; j < n; j += blockDim.x) {
+        const float a = src[j] - mean;
+        ss += a * a;
+    }
+    const float inv = rsqrtf(block_sum(ss, smem) / float(n) + eps);
+    for (unsigned j = threadIdx.x; j < n; j += blockDim.x)
+        dst[j] = (src[j] - mean) * gain[j] * inv + (bias ? bias[j] : 0.f);
+}
+
+__global__ void hc_read_rmsnorm_fused_kernel(const float *__restrict__ lanes, const float *__restrict__ w,
+                                             const float *__restrict__ gain, float *__restrict__ dst,
+                                             unsigned H, unsigned n_lanes, float eps) {
+    __shared__ float smem[32];
+    float ss = 0.f;
+    for (unsigned j = threadIdx.x; j < H; j += blockDim.x) {
+        float s = 0.f;
+        for (unsigned i = 0; i < n_lanes; ++i) s += w[i] * lanes[size_t(i) * H + j];
+        dst[j] = s;
+        ss += s * s;
+    }
+    const float inv = rsqrtf(block_sum(ss, smem) / float(H) + eps);
+    for (unsigned j = threadIdx.x; j < H; j += blockDim.x) dst[j] = dst[j] * gain[j] * inv;
+}
+
+__global__ void hc_read_rmsnorm_batch_kernel(const float *__restrict__ lanes_b, const float *__restrict__ w,
+                                             const float *__restrict__ gain, float *__restrict__ dst_b,
+                                             unsigned H, unsigned n_lanes, float eps) {
+    __shared__ float smem[32];
+    const unsigned t = blockIdx.x;
+    const float *lanes = lanes_b + size_t(t) * n_lanes * H;
+    float *dst = dst_b + size_t(t) * H;
+    float ss = 0.f;
+    for (unsigned j = threadIdx.x; j < H; j += blockDim.x) {
+        float s = 0.f;
+        for (unsigned i = 0; i < n_lanes; ++i) s += w[i] * lanes[size_t(i) * H + j];
+        dst[j] = s;
+        ss += s * s;
+    }
+    const float inv = rsqrtf(block_sum(ss, smem) / float(H) + eps);
+    for (unsigned j = threadIdx.x; j < H; j += blockDim.x) dst[j] = dst[j] * gain[j] * inv;
+}
+
+__global__ void hc_read_batch_kernel(const float *__restrict__ lanes_b, const float *__restrict__ w,
+                                     float *__restrict__ out_b, unsigned H, unsigned n_lanes) {
+    const unsigned t = blockIdx.y;
+    const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= H) return;
+    const float *lanes = lanes_b + size_t(t) * n_lanes * H;
+    float s = 0.f;
+    for (unsigned i = 0; i < n_lanes; ++i) s += w[i] * lanes[size_t(i) * H + j];
+    out_b[size_t(t) * H + j] = s;
+}
+
+__global__ void hc_write_add_fused_kernel(float *__restrict__ lanes, const float *__restrict__ mix,
+                                          const float *__restrict__ w, const float *__restrict__ a,
+                                          const float *__restrict__ b, unsigned H, unsigned n_lanes) {
+    const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= H) return;
+    const float y = a[j] + (b ? b[j] : 0.f);
+    float old[8];
+    for (unsigned i = 0; i < n_lanes; ++i) old[i] = lanes[size_t(i) * H + j];
+    for (unsigned i = 0; i < n_lanes; ++i) {
+        float acc = w[i] * y;
+        for (unsigned k = 0; k < n_lanes; ++k) acc += mix[i * n_lanes + k] * old[k];
+        lanes[size_t(i) * H + j] = acc;
+    }
+}
+
+__global__ void hc_write_add_batch_kernel(float *__restrict__ lanes_b, const float *__restrict__ mix,
+                                          const float *__restrict__ w, const float *__restrict__ a_b,
+                                          const float *__restrict__ b_b, unsigned H, unsigned n_lanes) {
+    const unsigned t = blockIdx.y;
+    const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= H) return;
+    float *lanes = lanes_b + size_t(t) * n_lanes * H;
+    const float y = a_b[size_t(t) * H + j] + (b_b ? b_b[size_t(t) * H + j] : 0.f);
+    float old[8];
+    for (unsigned i = 0; i < n_lanes; ++i) old[i] = lanes[size_t(i) * H + j];
+    for (unsigned i = 0; i < n_lanes; ++i) {
+        float acc = w[i] * y;
+        for (unsigned k = 0; k < n_lanes; ++k) acc += mix[i * n_lanes + k] * old[k];
+        lanes[size_t(i) * H + j] = acc;
+    }
+}
+
+__global__ void embed_replicate_device_kernel(const std::uint16_t *__restrict__ emb,
+                                              const unsigned *__restrict__ d_token_id,
+                                              float *__restrict__ x_out, float *__restrict__ lanes,
+                                              unsigned H, unsigned n_lanes) {
+    const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= H) return;
+    const float v = bf16_to_f32(emb[size_t(*d_token_id) * H + j]);
+    if (x_out) x_out[j] = v;
+    if (lanes) {
+        for (unsigned i = 0; i < n_lanes; ++i) lanes[size_t(i) * H + j] = v;
+    }
+}
+
+__global__ void embed_replicate_batch_kernel(const std::uint16_t *__restrict__ emb,
+                                             const unsigned *__restrict__ d_token_ids,
+                                             float *__restrict__ lanes_b, unsigned T, unsigned H,
+                                             unsigned n_lanes) {
+    const unsigned t = blockIdx.x;
+    if (t >= T) return;
+    const unsigned tid = d_token_ids[t];
+    float *lbase = lanes_b + size_t(t) * n_lanes * H;
+    for (unsigned j = threadIdx.x; j < H; j += blockDim.x) {
+        const float v = bf16_to_f32(emb[size_t(tid) * H + j]);
+        for (unsigned i = 0; i < n_lanes; ++i) lbase[size_t(i) * H + j] = v;
+    }
+}
+
+__global__ void mtp_concat_norm_kernel(const float *__restrict__ emb, const float *__restrict__ h,
+                                       const float *__restrict__ enorm, const float *__restrict__ hnorm,
+                                       float *__restrict__ dst, unsigned H, float eps, bool h_first = false) {
+    __shared__ float smem[32];
+    float sse = 0.f, ssh = 0.f;
+    for (unsigned j = threadIdx.x; j < H; j += blockDim.x) {
+        const float ev = emb[j], hv = h[j];
+        sse += ev * ev;
+        ssh += hv * hv;
+    }
+    const float inve = rsqrtf(block_sum(sse, smem) / float(H) + eps);
+    __syncthreads();
+    const float invh = rsqrtf(block_sum(ssh, smem) / float(H) + eps);
+    const unsigned e_off = h_first ? H : 0U;
+    const unsigned h_off = h_first ? 0U : H;
+    for (unsigned j = threadIdx.x; j < H; j += blockDim.x) {
+        dst[e_off + j] = emb[j] * enorm[j] * inve;
+        dst[h_off + j] = h[j] * hnorm[j] * invh;
+    }
+}
+
+__global__ void mtp_add2_kernel(float *__restrict__ dst, const float *__restrict__ a,
+                                const float *__restrict__ b, unsigned n) {
+    const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j < n) dst[j] += a[j] + (b ? b[j] : 0.f);
+}
+
+__global__ void mtp_inc_pos_kernel(const unsigned *__restrict__ src, unsigned *__restrict__ dst, unsigned off) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) *dst = *src + off;
+}
+
+__global__ void mtp_build_verify_ids_kernel(const unsigned *__restrict__ cur_tok,
+                                            const unsigned *__restrict__ draft_ids,
+                                            unsigned *__restrict__ verify_ids, unsigned K) {
+    if (blockIdx.x == 0 && threadIdx.x <= K)
+        verify_ids[threadIdx.x] = (threadIdx.x == 0) ? *cur_tok : draft_ids[threadIdx.x - 1];
+}
+
+// Register-cached top-K routing: loads all n <= 512 logits + biases into registers ONCE (zero global reloads!)
+__global__ void route_fast_batch_kernel(float *__restrict__ logits_b, const float *__restrict__ bias,
+                                        unsigned n, unsigned k, unsigned *__restrict__ ids_b,
+                                        float *__restrict__ weights_b) {
+    const unsigned tok = blockIdx.x, lane = threadIdx.x;
+    float *logits = logits_b + size_t(tok) * n;
+    unsigned *ids = ids_b + size_t(tok) * k;
+    float *weights = weights_b + size_t(tok) * k;
+    float peak = -sf::u2f(0x7f800000U);
+
+    if (n <= 512U) {
+        float lv[16], sv[16];
+#pragma unroll
+        for (int t = 0; t < 16; ++t) {
+            const unsigned i = lane + unsigned(t) * 32U;
+            if (i < n) {
+                lv[t] = logits[i];
+                sv[t] = lv[t] + bias[i];
+            } else {
+                lv[t] = -sf::u2f(0x7f800000U);
+                sv[t] = -sf::u2f(0x7f800000U);
+            }
+        }
+        for (unsigned j = 0; j < k; ++j) {
+            float best_val = -sf::u2f(0x7f800000U);
+            unsigned best_idx = 0;
+#pragma unroll
+            for (int t = 0; t < 16; ++t) {
+                const unsigned i = lane + unsigned(t) * 32U;
+                if (sv[t] > best_val || (sv[t] == best_val && i < best_idx)) {
+                    best_val = sv[t];
+                    best_idx = i;
+                }
+            }
+#ifdef __HIPCC__
+            for (int d = 16; d > 0; d >>= 1) {
+                const float ov = __shfl_down(best_val, d, 32);
+                const unsigned oi = __shfl_down(best_idx, d, 32);
+                if (ov > best_val || (ov == best_val && oi < best_idx)) { best_val = ov; best_idx = oi; }
+            }
+            best_idx = __shfl(best_idx, 0, 32);
+#else
+            for (int d = 16; d > 0; d >>= 1) {
+                const float ov = __shfl_down_sync(0xffffffffU, best_val, d);
+                const unsigned oi = __shfl_down_sync(0xffffffffU, best_idx, d);
+                if (ov > best_val || (ov == best_val && oi < best_idx)) { best_val = ov; best_idx = oi; }
+            }
+            best_idx = __shfl_sync(0xffffffffU, best_idx, 0);
+#endif
+            float a_lane = 0.f;
+#pragma unroll
+            for (int t = 0; t < 16; ++t) {
+                if (lane + unsigned(t) * 32U == best_idx) {
+                    a_lane = lv[t];
+                    sv[t] = -sf::u2f(0x7f800000U);
+                }
+            }
+#ifdef __HIPCC__
+            float a = __shfl(a_lane, int(best_idx & 31U), 32);
+#else
+            float a = __shfl_sync(0xffffffffU, a_lane, int(best_idx & 31U));
+#endif
+            if (lane == 0) {
+                ids[j] = best_idx;
+                a = fminf(a, 0.f) - log1pf(expf(-fabsf(a)));
+                weights[j] = a;
+                peak = fmaxf(peak, a);
+            }
+        }
+        if (lane == 0) {
+            float sum = 0.f;
+            for (unsigned j = 0; j < k; ++j) { const float e = expf(weights[j] - peak); weights[j] = e; sum += e; }
+            for (unsigned j = 0; j < k; ++j) weights[j] /= sum;
+        }
+        return;
+    }
+
+    for (unsigned j = 0; j < k; ++j) {
+        float best_val = -sf::u2f(0x7f800000U);
+        unsigned best_idx = 0;
+        for (unsigned i = lane; i < n; i += 32U) {
+            const float s = logits[i] + bias[i];
+            if (s > best_val || (s == best_val && i < best_idx)) { best_val = s; best_idx = i; }
+        }
+#ifdef __HIPCC__
+        for (int d = 16; d > 0; d >>= 1) {
+            const float ov = __shfl_down(best_val, d, 32);
+            const unsigned oi = __shfl_down(best_idx, d, 32);
+            if (ov > best_val || (ov == best_val && oi < best_idx)) { best_val = ov; best_idx = oi; }
+        }
+#else
+        for (int d = 16; d > 0; d >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffU, best_val, d);
+            const unsigned oi = __shfl_down_sync(0xffffffffU, best_idx, d);
+            if (ov > best_val || (ov == best_val && oi < best_idx)) { best_val = ov; best_idx = oi; }
+        }
+#endif
+        if (lane == 0) {
+            ids[j] = best_idx;
+            float a = logits[best_idx];
+            logits[best_idx] = -sf::u2f(0x7f800000U);
+            a = fminf(a, 0.f) - log1pf(expf(-fabsf(a)));
+            weights[j] = a;
+            peak = fmaxf(peak, a);
+        }
+#ifndef __HIPCC__
+        __syncwarp();
+#endif
+    }
+    if (lane == 0) {
+        float sum = 0.f;
+        for (unsigned j = 0; j < k; ++j) { const float e = expf(weights[j] - peak); weights[j] = e; sum += e; }
+        for (unsigned j = 0; j < k; ++j) weights[j] /= sum;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3-Stage Register-Resident Parallel GDP Prefill (1536 CTAs on 188 SMs!)
+// ---------------------------------------------------------------------------
+__global__ void pack_gdp_qkv_batch_kernel(const float *__restrict__ q_b, const float *__restrict__ k_b,
+                                          const float *__restrict__ v_b, const float *__restrict__ tc,
+                                          const float *__restrict__ beta_rh_b, float *__restrict__ out_qkv_b,
+                                          float *__restrict__ out_taps, float *__restrict__ out_beta_b,
+                                          unsigned heads) {
+    constexpr unsigned KD = 128, VD = 64, R = 3, QW = 128, KW = 384, W = 704, TCONV = 4;
+    const unsigned h = blockIdx.x, tok = blockIdx.y;
+    if (h >= heads) return;
+    const float *q = q_b + size_t(tok) * heads * QW;
+    const float *k = k_b + size_t(tok) * heads * KW;
+    const float *v = v_b + size_t(tok) * heads * (R * VD);
+    const float *beta_rh = beta_rh_b + size_t(tok) * heads * R;
+    float *out_qkv = out_qkv_b + size_t(tok) * heads * W;
+    float *out_beta = out_beta_b + size_t(tok) * heads * R;
+    if (threadIdx.x < R) out_beta[h * R + threadIdx.x] = beta_rh[threadIdx.x * heads + h];
+    for (unsigned i = threadIdx.x; i < W; i += blockDim.x) {
+        const unsigned dst = h * W + i;
+        float val;
+        unsigned src;
+        if (i < QW) { src = h * QW + i; val = q[src]; }
+        else if (i < QW + KW) {
+            const unsigned ki = i - QW, r = ki / KD, d = ki % KD;
+            const unsigned koff = (r * heads + h) * KD + d;
+            src = heads * QW + koff; val = k[koff];
+        } else {
+            const unsigned vi = i - QW - KW, r = vi / VD, d = vi % VD;
+            const unsigned voff = (r * heads + h) * VD + d;
+            src = heads * (QW + KW) + voff; val = v[voff];
+        }
+        out_qkv[dst] = val;
+        if (tok == 0) {
+            for (unsigned t = 0; t < TCONV; ++t) out_taps[dst * TCONV + t] = tc[src * TCONV + t];
+        }
+    }
+}
+
+// Stage 1a: Conv1d + SiLU across ALL channels in parallel (history & taps in registers!)
+template <int K, int V, int R, int TCONV>
+__global__ void gdp_conv_silu_batch_kernel(float *__restrict__ history, const float *__restrict__ input_b,
+                                           const float *__restrict__ taps, float *__restrict__ x_conv_b,
+                                           unsigned heads, unsigned n_tok, float *__restrict__ snap_hist,
+                                           unsigned snap_stride_hist) {
+    constexpr int W = K + (K + V) * R;
+    const unsigned h = blockIdx.x;
+    const unsigned i = blockIdx.y * blockDim.x + threadIdx.x;
+    if (i >= W) return;
+    const unsigned c = h * W + i;
+    float p[TCONV], w[TCONV];
+#pragma unroll
+    for (int t = 0; t < TCONV; ++t) {
+        p[t] = history[c * TCONV + t];
+        w[t] = taps[c * TCONV + t];
+    }
+    for (unsigned tok = 0; tok < n_tok; ++tok) {
+        const float inp = input_b[size_t(tok) * heads * W + c];
+        float a = 0.f;
+#pragma unroll
+        for (int t = 0; t < TCONV - 1; ++t) p[t] = p[t + 1];
+        p[TCONV - 1] = inp;
+#pragma unroll
+        for (int t = 0; t < TCONV; ++t) a = fmaf(p[t], w[t], a);
+        x_conv_b[size_t(tok) * heads * W + c] = a / (1.f + expf(-a));
+        if (snap_hist) {
+            float *dh = snap_hist + size_t(tok) * snap_stride_hist + c * TCONV;
+#pragma unroll
+            for (int t = 0; t < TCONV; ++t) dh[t] = p[t];
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < TCONV; ++t) history[c * TCONV + t] = p[t];
+}
+
+// Stage 1b: L2 normalize Q and K_0..K_{R-1} in parallel across all (head, tok)
+template <int K, int V, int R>
+__global__ void gdp_qk_l2norm_batch_kernel(float *__restrict__ x_conv_b, unsigned heads, float qk_eps) {
+    constexpr int W = K + (K + V) * R;
+    const unsigned h = blockIdx.x, tok = blockIdx.y;
+    const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
+    if (wid > R) return;
+    float *base = x_conv_b + size_t(tok) * heads * W + h * W + wid * K;
+    float ss = 0.f;
+    for (int i = int(lane); i < K; i += 32) {
+        const float v = base[i];
+        ss = fmaf(v, v, ss);
+    }
+    ss = warp_bcast32(warp_sum32(ss), 0) + qk_eps;
+    const float inv = 1.f / sqrtf(ss);
+    for (int i = int(lane); i < K; i += 32) base[i] *= inv;
+}
+
+// Stage 2: Warp-per-v register-resident state recurrence!
+// ZERO __syncthreads(), ZERO shared memory!
+// Each 32-lane warp owns ONE (h, v) vector of K=128 (float4 per lane in registers) across ALL n_tok tokens.
+// 4 warps per CTA -> grid = (gdp_heads, V/4) = 24 * 16 = 384 CTAs saturating all 188 SMs!
+template <int K, int V, int R, int WARPS_PER_BLK = 4>
+__global__ void gdp_state_recur_reg_kernel(float *__restrict__ memory, const float *__restrict__ x_b,
+                                           const float *__restrict__ beta_b, const float *__restrict__ decay_b,
+                                           const float *__restrict__ log_a, const float *__restrict__ bias,
+                                           const float *__restrict__ gate_b, float *__restrict__ y_raw_b,
+                                           unsigned heads, unsigned n_tok, float *__restrict__ snap_mem,
+                                           unsigned snap_stride_mem, float floor_val) {
+    constexpr int W = K + (K + V) * R;
+    static_assert(K == 128, "specialized for K=128 (float4 per lane)");
+    const unsigned h = blockIdx.x;
+    const unsigned wid = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned v = blockIdx.y * WARPS_PER_BLK + wid;
+    if (v >= V) return;
+
+    const float la_exp = expf(log_a[h]);
+    const float b_h = bias[h];
+    const float inv_sqrt_k = 1.f / sqrtf(float(K));
+
+    const size_t s_row_off = (size_t(h) * V + v) * K;
+    float4 s = reinterpret_cast<const float4 *>(memory + s_row_off)[lane];
+
+    for (unsigned tok = 0; tok < n_tok; ++tok) {
+        const float dt = decay_b[size_t(tok) * heads + h] + b_h;
+        const float retain = expf(fmaxf(floor_val, -la_exp * (fmaxf(dt, 0.f) + log1pf(expf(-fabsf(dt))))));
+        s.x *= retain; s.y *= retain; s.z *= retain; s.w *= retain;
+        const float *x = x_b + size_t(tok) * heads * W + h * W;
+        const float *beta = beta_b + size_t(tok) * heads * R + h * R;
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float4 k4 = reinterpret_cast<const float4 *>(x + (r + 1) * K)[lane];
+            float dot = fmaf(k4.x, s.x, fmaf(k4.y, s.y, fmaf(k4.z, s.z, k4.w * s.w)));
+            dot = warp_bcast32(warp_sum32(dot), 0);
+            const float vr = x[(1 + R) * K + r * V + v];
+            const float d = (vr - dot) / (1.f + expf(-beta[r]));
+            s.x = fmaf(k4.x, d, s.x);
+            s.y = fmaf(k4.y, d, s.y);
+            s.z = fmaf(k4.z, d, s.z);
+            s.w = fmaf(k4.w, d, s.w);
+        }
+        const float4 q4 = reinterpret_cast<const float4 *>(x)[lane];
+        float a = fmaf(q4.x, s.x, fmaf(q4.y, s.y, fmaf(q4.z, s.z, q4.w * s.w)));
+        a = warp_sum32(a);
+        if (lane == 0) {
+            const float g = gate_b[(size_t(tok) * heads + h) * V + v];
+            y_raw_b[(size_t(tok) * heads + h) * V + v] = a * inv_sqrt_k * (g / (1.f + expf(-g)));
+        }
+        if (snap_mem)
+            reinterpret_cast<float4 *>(snap_mem + size_t(tok) * snap_stride_mem + s_row_off)[lane] = s;
+    }
+    reinterpret_cast<float4 *>(memory + s_row_off)[lane] = s;
+}
+
+// Stage 3: Per-(head, tok) RMSNorm over V=64
+template <int V>
+__global__ void gdp_out_rmsnorm_batch_kernel(const float *__restrict__ y_raw_b,
+                                             const float *__restrict__ gain, float *__restrict__ out_b,
+                                             unsigned heads, float eps) {
+    __shared__ float smem[4];
+    const unsigned h = blockIdx.x, tok = blockIdx.y, j = threadIdx.x;
+    const unsigned b = h * V + j;
+    const float yj = y_raw_b[size_t(tok) * heads * V + b];
+    float ss = warp_sum32(yj * yj);
+    if ((j & 31U) == 0U) smem[j >> 5] = ss;
+    __syncthreads();
+    const float tot = smem[0] + smem[1];
+    out_b[size_t(tok) * heads * V + b] = yj * gain[b] / sqrtf(tot / float(V) + eps);
+}
+
+// ---------------------------------------------------------------------------
+// 100% GPU-Resident E4M3 Attention Cache (device-pointer d_pos0 graph-safe!)
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ float d_group_scale_128(const float *x, unsigned len, unsigned lane) {
+    float peak = 0.f;
+    for (unsigned j = lane; j < len; j += 32U) peak = fmaxf(peak, fabsf(x[j]));
+    peak = warp_bcast32(warp_max32(peak), 0);
+    return (peak == 0.f) ? 1.f : exp2f(ceilf(log2f(fmaxf(peak / 448.f, 0x1p-126f))));
+}
+
+__global__ void attn_cache_append_batch_dev_kernel(Byte *__restrict__ kv, float *__restrict__ kv_scales,
+                                                   Byte *__restrict__ idx, float *__restrict__ idx_scales,
+                                                   const float *__restrict__ k_b, const float *__restrict__ v_b,
+                                                   const float *__restrict__ idx_k_b,
+                                                   const unsigned *__restrict__ d_pos0, unsigned d, unsigned m) {
+    const unsigned tok = blockIdx.x, pos = *d_pos0 + tok;
+    const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
+    const unsigned d_groups = (d + 127U) >> 7, m_groups = (m + 127U) >> 7;
+    const float *k = k_b + size_t(tok) * d, *v = v_b + size_t(tok) * d, *ik = idx_k_b + size_t(tok) * m;
+    if (wid == 0) {
+        for (unsigned g = 0; g < d_groups; ++g) {
+            const unsigned off = g * 128U, len = min(128U, d - off);
+            const float sc = d_group_scale_128(k + off, len, lane);
+            if (lane == 0) kv_scales[size_t(pos) * 2 * d_groups + g] = sc;
+            for (unsigned j = lane; j < len; j += 32U) kv[size_t(pos) * 2 * d + off + j] = sf::e4m3_encode(k[off + j] / sc);
+        }
+    } else if (wid == 1) {
+        for (unsigned g = 0; g < d_groups; ++g) {
+            const unsigned off = g * 128U, len = min(128U, d - off);
+            const float sc = d_group_scale_128(v + off, len, lane);
+            if (lane == 0) kv_scales[(size_t(pos) * 2 + 1) * d_groups + g] = sc;
+            for (unsigned j = lane; j < len; j += 32U) kv[(size_t(pos) * 2 + 1) * d + off + j] = sf::e4m3_encode(v[off + j] / sc);
+        }
+    } else if (wid == 2 && m > 0) {
+        for (unsigned g = 0; g < m_groups; ++g) {
+            const unsigned off = g * 128U, len = min(128U, m - off);
+            const float sc = d_group_scale_128(ik + off, len, lane);
+            if (lane == 0) idx_scales[size_t(pos) * m_groups + g] = sc;
+            for (unsigned j = lane; j < len; j += 32U) idx[size_t(pos) * m + off + j] = sf::e4m3_encode(ik[off + j] / sc);
+        }
+    }
+}
+
+// Warp-parallel online-softmax attention: 8 warps process 8 KV tokens simultaneously with ZERO
+// inner-loop __syncthreads(), then merge (m, l, o) across warps ONCE at the end!
+// Specialized fast path for d == 256 (8 floats per lane).
+__global__ void attn_prefill_dense_batch_dev_kernel(const Byte *__restrict__ kv, const float *__restrict__ kv_scales,
+                                                    const float *__restrict__ q_b, float *__restrict__ out_b,
+                                                    const unsigned *__restrict__ d_pos0, unsigned attn_heads,
+                                                    unsigned d) {
+    const unsigned h = blockIdx.x, tok = blockIdx.y, tid = threadIdx.x;
+    const unsigned wid = tid >> 5, lane = tid & 31U;
+    const unsigned n = *d_pos0 + tok + 1U;
+    const float inv_sqrt_d = rsqrtf(float(d));
+    const unsigned d_groups = (d + 127U) >> 7;
+    const float *q = q_b + size_t(tok) * attn_heads * d + h * d;
+    float *out = out_b + size_t(tok) * attn_heads * d + h * d;
+
+    if (d == 256U) {
+        // Each lane holds 8 query/output dims: lane + 32*k for k=0..7
+        float qv[8], ov[8]{};
+#pragma unroll
+        for (int k = 0; k < 8; ++k) qv[k] = q[lane + k * 32U];
+        float m_max = -sf::u2f(0x7f800000U), l_sum = 0.f;
+        for (unsigned t = wid; t < n; t += 8U) {
+            const Byte *k_row = kv + size_t(t) * 512U;
+            const float *k_sc = kv_scales + size_t(t) * 2U * d_groups;
+            float dot = 0.f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const unsigned col = lane + k * 32U;
+                dot = fmaf(qv[k], sf::e4m3(k_row[col]) * k_sc[col >> 7], dot);
+            }
+            const float score = warp_bcast32(warp_sum32(dot), 0) * inv_sqrt_d;
+            const float new_max = fmaxf(m_max, score);
+            const float alpha = expf(m_max - new_max);
+            const float beta = expf(score - new_max);
+            const Byte *v_row = kv + (size_t(t) * 2U + 1U) * 256U;
+            const float *v_sc = kv_scales + (size_t(t) * 2U + 1U) * d_groups;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const unsigned col = lane + k * 32U;
+                const float v_val = sf::e4m3(v_row[col]) * v_sc[col >> 7];
+                ov[k] = ov[k] * alpha + beta * v_val;
+            }
+            l_sum = l_sum * alpha + beta;
+            m_max = new_max;
+        }
+        __shared__ float s_m[8], s_l[8], s_o[8][256];
+        if (lane == 0) { s_m[wid] = m_max; s_l[wid] = l_sum; }
+#pragma unroll
+        for (int k = 0; k < 8; ++k) s_o[wid][lane + k * 32U] = ov[k];
+        __syncthreads();
+        if (wid == 0) {
+            float gm = -sf::u2f(0x7f800000U);
+            for (int w = 0; w < 8; ++w) gm = fmaxf(gm, s_m[w]);
+            float gl = 0.f;
+            float go[8]{};
+            for (int w = 0; w < 8; ++w) {
+                if (s_l[w] > 0.f) {
+                    const float sc = expf(s_m[w] - gm);
+                    gl += s_l[w] * sc;
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) go[k] = fmaf(s_o[w][lane + k * 32U], sc, go[k]);
+                }
+            }
+#pragma unroll
+            for (int k = 0; k < 8; ++k) out[lane + k * 32U] = go[k] / gl;
+        }
+        return;
+    }
+
+    // Generic fallback for d != 256
+    extern __shared__ float smem[];
+    if (tid < d) smem[tid] = q[tid];
+    __syncthreads();
+    float m_max = -sf::u2f(0x7f800000U), l_sum = 0.f, o_acc = 0.f;
+    __shared__ float s_dot[32];
+    const float q_j = (tid < d) ? smem[tid] : 0.f;
+    for (unsigned t = 0; t < n; ++t) {
+        const Byte *k_row = kv + size_t(t) * 2 * d;
+        const float *k_sc = kv_scales + size_t(t) * 2 * d_groups;
+        const float k_val = (tid < d) ? sf::e4m3(k_row[tid]) * k_sc[tid >> 7] : 0.f;
+        const float partial = warp_sum32(q_j * k_val);
+        if (lane == 0) s_dot[wid] = partial;
+        __syncthreads();
+        if (wid == 0) {
+            const unsigned n_warps = (blockDim.x + 31U) >> 5;
+            float val = (lane < n_warps) ? s_dot[lane] : 0.f;
+            val = warp_sum32(val) * inv_sqrt_d;
+            if (lane == 0) s_dot[0] = val;
+        }
+        __syncthreads();
+        const float score = s_dot[0];
+        if (tid < d) {
+            const Byte *v_row = kv + (size_t(t) * 2 + 1) * d;
+            const float *v_sc = kv_scales + (size_t(t) * 2 + 1) * d_groups;
+            const float v_val = sf::e4m3(v_row[tid]) * v_sc[tid >> 7];
+            const float new_max = fmaxf(m_max, score);
+            const float alpha = expf(m_max - new_max);
+            const float beta = expf(score - new_max);
+            o_acc = o_acc * alpha + beta * v_val;
+            l_sum = l_sum * alpha + beta;
+            m_max = new_max;
+        }
+    }
+    if (tid < d) out[tid] = o_acc / l_sum;
+}
+
+struct DeviceAttnCache {
+    unsigned capacity, d, m, top;
+    gpu::Buffer<Byte> kv, index;
+    gpu::Buffer<float> kv_scales, index_scales;
+    DeviceAttnCache(unsigned cap, unsigned dim, unsigned idx_dim, unsigned top_k)
+        : capacity(cap), d(dim), m(idx_dim), top(top_k),
+          kv(size_t(cap) * 2 * dim), index(idx_dim ? size_t(cap) * idx_dim : 1),
+          kv_scales(size_t(cap) * 2 * ((dim + 127U) >> 7)),
+          index_scales(idx_dim ? size_t(cap) * ((idx_dim + 127U) >> 7) : 1) {}
+    void step_device(const float *q, const float *k, const float *v, const float *idx_k, float *out,
+                     unsigned attn_heads, const unsigned *d_pos, STRIX_GN_API(Stream_t) stream) {
+        attn_cache_append_batch_dev_kernel<<<1, 96, 0, stream>>>(kv.p, kv_scales.p, index.p, index_scales.p,
+                                                                 k, v, idx_k, d_pos, d, m);
+        attn_prefill_dense_batch_dev_kernel<<<dim3(attn_heads, 1), 256, d * sizeof(float), stream>>>(
+            kv.p, kv_scales.p, q, out, d_pos, attn_heads, d);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Fused BF16 vocab projection + partial/final argmax (single & batched M<=4)
+// ---------------------------------------------------------------------------
+template <int RPB = 8, int BM = 4>
+__global__ void argmax_bf16_batch_partial_kernel(const std::uint16_t *__restrict__ W,
+                                                 const float *__restrict__ X,
+                                                 float *__restrict__ part_val, unsigned *__restrict__ part_id,
+                                                 unsigned *__restrict__ bad_flag, unsigned M, unsigned k,
+                                                 unsigned vocab) {
+    __shared__ float s_val[BM][RPB];
+    __shared__ unsigned s_id[RPB];
+    const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U, r = blockIdx.x * RPB + wid;
+    float v[BM];
+#pragma unroll
+    for (unsigned m = 0; m < BM; ++m) v[m] = -sf::u2f(0x7f800000U);
+    if (r < vocab) {
+        const std::uint16_t *wrow = W + size_t(r) * k;
+        float sum[BM]{};
+        const uint4 *w4 = reinterpret_cast<const uint4 *>(wrow);
+        for (unsigned j = lane; j < (k >> 3); j += 32U) {
+            const uint4 wv = w4[j];
+            const float f0 = bf16_to_f32(std::uint16_t(wv.x)), f1 = bf16_to_f32(std::uint16_t(wv.x >> 16));
+            const float f2 = bf16_to_f32(std::uint16_t(wv.y)), f3 = bf16_to_f32(std::uint16_t(wv.y >> 16));
+            const float f4 = bf16_to_f32(std::uint16_t(wv.z)), f5 = bf16_to_f32(std::uint16_t(wv.z >> 16));
+            const float f6 = bf16_to_f32(std::uint16_t(wv.w)), f7 = bf16_to_f32(std::uint16_t(wv.w >> 16));
+#pragma unroll
+            for (unsigned m = 0; m < BM; ++m) {
+                if (m < M) {
+                    const float4 *x4 = reinterpret_cast<const float4 *>(X + size_t(m) * k);
+                    const float4 xa = x4[j * 2], xb = x4[j * 2 + 1];
+                    float s = sum[m];
+                    s = fmaf(f0, xa.x, s); s = fmaf(f1, xa.y, s); s = fmaf(f2, xa.z, s); s = fmaf(f3, xa.w, s);
+                    s = fmaf(f4, xb.x, s); s = fmaf(f5, xb.y, s); s = fmaf(f6, xb.z, s); s = fmaf(f7, xb.w, s);
+                    sum[m] = s;
+                }
+            }
+        }
+#pragma unroll
+        for (unsigned m = 0; m < BM; ++m) {
+            if (m < M) {
+                v[m] = warp_sum32(sum[m]);
+                if (lane == 0 && !isfinite(v[m])) atomicExch(bad_flag, 1U);
+            }
+        }
+    }
+    if (lane == 0) {
+        s_id[wid] = r;
+#pragma unroll
+        for (unsigned m = 0; m < BM; ++m) s_val[m][wid] = v[m];
+    }
+    __syncthreads();
+    if (threadIdx.x < M) {
+        const unsigned m = threadIdx.x;
+        float bv = -sf::u2f(0x7f800000U);
+        unsigned bi = 0;
+        for (int i = 0; i < RPB; ++i)
+            if (s_id[i] < vocab && (s_val[m][i] > bv || (s_val[m][i] == bv && s_id[i] < bi))) {
+                bv = s_val[m][i];
+                bi = s_id[i];
+            }
+        part_val[size_t(m) * gridDim.x + blockIdx.x] = bv;
+        part_id[size_t(m) * gridDim.x + blockIdx.x] = bi;
+    }
+}
+
+__global__ void argmax_batch_final_kernel(const float *__restrict__ part_val,
+                                          const unsigned *__restrict__ part_id, unsigned n,
+                                          unsigned *__restrict__ out_ids, float *__restrict__ out_vals) {
+    __shared__ float s_val[8];
+    __shared__ unsigned s_id[8];
+    const unsigned m = blockIdx.x, wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
+    const float *pv = part_val + size_t(m) * n;
+    const unsigned *pi = part_id + size_t(m) * n;
+    float bv = -sf::u2f(0x7f800000U);
+    unsigned bi = 0;
+    for (unsigned i = threadIdx.x; i < n; i += blockDim.x) {
+        const float v = pv[i];
+        const unsigned id = pi[i];
+        if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; }
+    }
+#ifdef __HIPCC__
+    for (int d = 16; d > 0; d >>= 1) {
+        const float ov = __shfl_down(bv, d, 32);
+        const unsigned oi = __shfl_down(bi, d, 32);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+#else
+    for (int d = 16; d > 0; d >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffU, bv, d);
+        const unsigned oi = __shfl_down_sync(0xffffffffU, bi, d);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+#endif
+    if (lane == 0) { s_val[wid] = bv; s_id[wid] = bi; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const unsigned nw = (blockDim.x + 31U) >> 5;
+        float fv = -sf::u2f(0x7f800000U);
+        unsigned fi = 0;
+        for (unsigned w = 0; w < nw; ++w)
+            if (s_val[w] > fv || (s_val[w] == fv && s_id[w] < fi)) { fv = s_val[w]; fi = s_id[w]; }
+        out_ids[m] = fi;
+        if (out_vals) out_vals[m] = fv;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MTP BF16 Drafter (blk.40.*, reuses main token_embd/output)
+// ---------------------------------------------------------------------------
+struct MtpDrafter {
+    GgufSet mtp_set;
+    ResidentStore store;
+    std::unique_ptr<DeviceAttnCache> attn_cache;
+    ModelConfig cfg;
+    unsigned layer_idx = 40;
+    bool loaded = false;
+    gpu::Buffer<float> eh_cat, h_buf, x_buf, y_buf, shortcut_buf;
+    gpu::Buffer<float> attn_q, attn_k, attn_v, attn_out, idx_k;
+    gpu::Buffer<float> moe_z, moe_mixed, moe_up, moe_logits, moe_weights, moe_act, moe_slots;
+    gpu::Buffer<float> shexp_act, shexp_out;
+    gpu::Buffer<unsigned> moe_ids;
+
+    MtpDrafter(const ModelConfig &c, unsigned cap, unsigned lidx = 40)
+        : cfg(c), layer_idx(lidx),
+          eh_cat(size_t(c.hidden) * 2), h_buf(c.hidden), x_buf(c.hidden), y_buf(c.hidden),
+          shortcut_buf(c.hidden), attn_q(size_t(c.attn_heads) * c.head_dim), attn_k(c.head_dim),
+          attn_v(c.head_dim), attn_out(size_t(c.attn_heads) * c.head_dim), idx_k(c.idx_dim),
+          moe_z(c.latent), moe_mixed(c.latent), moe_up(c.hidden), moe_logits(c.experts),
+          moe_weights(c.top_k), moe_act(size_t(c.top_k) * 4096), moe_slots(size_t(c.top_k) * c.latent),
+          shexp_act(4096), shexp_out(c.hidden), moe_ids(c.top_k) {
+        attn_cache = std::make_unique<DeviceAttnCache>(cap, c.head_dim, c.idx_dim, c.idx_top_k);
+    }
+
+    void load(const std::string &path) {
+        mtp_set = GgufSet{};
+        mtp_set.parse_shard(path, false, true);
+        if (!mtp_set.all_intact())
+            throw std::runtime_error("MTP GGUF bounds check failed: " + path);
+        const std::string prefix = "blk." + std::to_string(layer_idx) + ".";
+        std::vector<const TensorInfo *> keep;
+        for (const auto &[name, ti] : mtp_set.tensors)
+            if (name.rfind(prefix, 0) == 0)
+                keep.push_back(&ti);
+        std::sort(keep.begin(), keep.end(),
+                  [](const TensorInfo *a, const TensorInfo *b) { return a->abs_offset < b->abs_offset; });
+        if (keep.empty()) throw std::runtime_error("MTP missing " + prefix + "*");
+        size_t uploaded = load_shard_pinned_async(path, keep, [&](const TensorInfo *ti) -> Byte * {
+            auto buf = std::make_unique<gpu::Buffer<Byte>>(ti->nbytes);
+            Byte *p = buf->p;
+            store.map.emplace(ti->name, ResidentTensor{ti, std::move(buf)});
+            return p;
+        });
+        store.total_bytes += uploaded;
+        loaded = true;
+        std::cout << "MTP loaded: " << keep.size() << " tensors ("
+                  << std::fixed << std::setprecision(2) << (double(uploaded) / double(1ULL << 30))
+                  << " GiB, reusing main token_embd/output)\n";
+    }
+
+    void matvec(const std::string &name, const float *x, float *y, unsigned k, unsigned rows, float clamp,
+                STRIX_GN_API(Stream_t) stream) const {
+        GgmlType t{};
+        const void *w = store.mat_ptr(name, t);
+        if (t == GgmlType::BF16)
+            matvec_bf16_kernel<4><<<(rows + 3) / 4, 128, 0, stream>>>(
+                static_cast<const std::uint16_t *>(w), x, y, k, rows, clamp);
+        else if (t == GgmlType::F32)
+            matvec_f32_kernel<4><<<(rows + 3) / 4, 128, 0, stream>>>(
+                static_cast<const float *>(w), x, y, k, rows, clamp);
+        else
+            throw std::runtime_error("unsupported MTP dtype: " + name);
+    }
+
+    void draft_step(const float *emb, const float *prev_hidden, const unsigned *d_pos, float *out_hidden,
+                    STRIX_GN_API(Stream_t) stream, bool h_first = false) {
+        const std::string p = "blk." + std::to_string(layer_idx) + ".";
+        const unsigned H = cfg.hidden;
+        mtp_concat_norm_kernel<<<1, 256, 0, stream>>>(emb, prev_hidden, store.f32(p + "nextn.enorm.weight"),
+                                                      store.f32(p + "nextn.hnorm.weight"), eh_cat.p, H,
+                                                      cfg.rms_eps, h_first);
+        matvec(p + "nextn.eh_proj.weight", eh_cat.p, h_buf.p, H * 2, H, -1.f, stream);
+        rmsnorm_fast_kernel<<<1, 256, 0, stream>>>(h_buf.p, x_buf.p, store.f32(p + "attn_norm.weight"), H,
+                                                   cfg.rms_eps);
+        matvec(p + "attn_q.weight", x_buf.p, attn_q.p, H, cfg.attn_heads * cfg.head_dim, -1.f, stream);
+        matvec(p + "attn_k.weight", x_buf.p, attn_k.p, H, cfg.head_dim, -1.f, stream);
+        matvec(p + "attn_v.weight", x_buf.p, attn_v.p, H, cfg.head_dim, -1.f, stream);
+        matvec(p + "indexer.attn_k.weight", x_buf.p, idx_k.p, H, cfg.idx_dim, -1.f, stream);
+        layernorm_fast_kernel<<<1, 256, 0, stream>>>(idx_k.p, idx_k.p, store.f32(p + "indexer.k_norm.weight"),
+                                                     store.f32(p + "indexer.k_norm.bias"), cfg.idx_dim,
+                                                     cfg.ln_eps);
+        attn_cache->step_device(attn_q.p, attn_k.p, attn_v.p, idx_k.p, attn_out.p, cfg.attn_heads, d_pos,
+                                stream);
+        matvec(p + "attn_output.weight", attn_out.p, y_buf.p, cfg.attn_heads * cfg.head_dim, H, -1.f, stream);
+        mtp_add2_kernel<<<(H + 255) / 256, 256, 0, stream>>>(h_buf.p, y_buf.p, nullptr, H);
+
+        rmsnorm_fast_kernel<<<1, 256, 0, stream>>>(h_buf.p, shortcut_buf.p,
+                                                   store.f32(p + "ffn_pre_exp_norm.weight"), H, cfg.rms_eps);
+        rmsnorm_fast_kernel<<<1, 256, 0, stream>>>(h_buf.p, x_buf.p, store.f32(p + "ffn_norm.weight"), H,
+                                                   cfg.rms_eps);
+        matvec(p + "ffn_gate_inp.weight", shortcut_buf.p, moe_logits.p, H, cfg.experts, -1.f, stream);
+        route_fast_batch_kernel<<<1, 32, 0, stream>>>(moe_logits.p, store.f32(p + "exp_probs_b.bias"),
+                                                      cfg.experts, cfg.top_k, moe_ids.p, moe_weights.p);
+        matvec(p + "ffn_latent_down.weight", shortcut_buf.p, moe_z.p, H, cfg.latent, -1.f, stream);
+        const auto &up_exps = store.req(p + "ffn_up_exps.weight");
+        const auto &dn_exps = store.req(p + "ffn_down_exps.weight");
+        moe_b17_up_grouped_kernel<4><<<dim3((4096 + 3) / 4, cfg.top_k), 128, 0, stream>>>(
+            up_exps.dev->p, moe_ids.p, moe_z.p, moe_act.p, cfg.latent, 4096, cfg.expert_clamp);
+        moe_b17_down_grouped_kernel<4><<<dim3((cfg.latent + 3) / 4, cfg.top_k), 128, 0, stream>>>(
+            dn_exps.dev->p, moe_ids.p, moe_act.p, moe_slots.p, 4096, cfg.latent);
+        moe_combine_rmsnorm_kernel<<<1, 256, 0, stream>>>(moe_slots.p, moe_weights.p,
+                                                          store.f32(p + "ffn_routed_norm.weight"), moe_mixed.p,
+                                                          cfg.latent, cfg.top_k, cfg.expert_scale, cfg.rms_eps);
+        matvec(p + "ffn_latent_up.weight", moe_mixed.p, moe_up.p, cfg.latent, H, -1.f, stream);
+        matvec(p + "ffn_up_shexp.weight", x_buf.p, shexp_act.p, H, 4096, cfg.expert_clamp, stream);
+        matvec(p + "ffn_down_shexp.weight", shexp_act.p, shexp_out.p, 4096, H, -1.f, stream);
+        mtp_add2_kernel<<<(H + 255) / 256, 256, 0, stream>>>(h_buf.p, moe_up.p, shexp_out.p, H);
+        rmsnorm_fast_kernel<<<1, 256, 0, stream>>>(h_buf.p, out_hidden,
+                                                   store.f32(p + "nextn.shared_head_norm.weight"), H,
+                                                   cfg.rms_eps);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Unified Resident Nano Runner (Blackwell BF16 TC MoE + reg GDP + MTP Graphs)
+// ---------------------------------------------------------------------------
+struct NanoRunner {
+    ModelConfig cfg;
+    ResidentStore store;
+    unsigned capacity = 4096;
+    unsigned prefill_chunk = 2048;
+    bool use_graph = true;
+    bool profile_prefill = false;
+
+    std::map<unsigned, std::unique_ptr<gpu::Recurrent<128, 64, 3, 4>>> gdp_state;
+    std::map<unsigned, std::unique_ptr<gpu::Buffer<float>>> gdp_log_a;
+    std::map<unsigned, std::unique_ptr<DeviceAttnCache>> attn_cache;
+    struct GdpSnap {
+        std::unique_ptr<gpu::Buffer<float>> mem, hist;
+        unsigned stride_mem = 0, stride_hist = 0, cap = 0;
+    };
+    std::map<unsigned, GdpSnap> gdp_snaps;
+
+    STRIX_GN_API(Stream_t) stream = nullptr;
+    CublasCtx cublas;
+    DecodeGraph decode_graph;
+    DecodeGraph mtp_graphs[5]; // indexed by K in 1..4
+    std::unique_ptr<MtpDrafter> mtp_drafter;
+
+    struct PrefillProfile {
+        double hc_ms = 0, gdp_proj_ms = 0, gdp_pack_ms = 0, gdp_conv_ms = 0, gdp_recur_ms = 0, gdp_out_ms = 0;
+        double attn_proj_ms = 0, attn_kv_ms = 0, attn_dense_ms = 0, attn_out_ms = 0;
+        double dense_ffn_ms = 0, moe_route_ms = 0, moe_deq_ms = 0, moe_gemm_ms = 0, moe_comb_ms = 0, moe_shexp_ms = 0;
+        double head_ms = 0;
+        void print() const {
+            double tot = hc_ms + gdp_proj_ms + gdp_pack_ms + gdp_conv_ms + gdp_recur_ms + gdp_out_ms +
+                         attn_proj_ms + attn_kv_ms + attn_dense_ms + attn_out_ms + dense_ffn_ms +
+                         moe_route_ms + moe_deq_ms + moe_gemm_ms + moe_comb_ms + moe_shexp_ms + head_ms;
+            auto row = [&](const char *k, double ms) {
+                std::cout << "  [prof] " << std::left << std::setw(18) << k << std::right << std::setw(9)
+                          << std::fixed << std::setprecision(2) << ms << " ms (" << std::setw(5)
+                          << (tot > 0 ? 100.0 * ms / tot : 0.0) << "%)\n";
+            };
+            std::cout << "Prefill Profile (CUDA events):\n";
+            row("embed_hc", hc_ms); row("gdp_proj", gdp_proj_ms); row("gdp_pack", gdp_pack_ms);
+            row("gdp_conv_norm", gdp_conv_ms); row("gdp_state_reg", gdp_recur_ms); row("gdp_out", gdp_out_ms);
+            row("attn_proj", attn_proj_ms); row("attn_kv_append", attn_kv_ms); row("attn_dense", attn_dense_ms);
+            row("attn_out", attn_out_ms); row("dense_ffn", dense_ffn_ms); row("moe_route", moe_route_ms);
+            row("moe_b17_dequant", moe_deq_ms); row("moe_bf16_tc", moe_gemm_ms); row("moe_combine", moe_comb_ms);
+            row("moe_lat_shexp", moe_shexp_ms); row("head_norm", head_ms); row("TOTAL", tot);
+        }
+    } pf_prof;
+
+    STRIX_GN_API(Event_t) pe0{}, pe1{};
+    void prof_start() {
+        if (profile_prefill) gpu::check(STRIX_GN_API(EventRecord)(pe0, stream));
+    }
+    double prof_mark() {
+        if (!profile_prefill) return 0.0;
+        gpu::check(STRIX_GN_API(EventRecord)(pe1, stream));
+        gpu::check(STRIX_GN_API(EventSynchronize)(pe1));
+        float ms = 0.f;
+        gpu::check(STRIX_GN_API(EventElapsedTime)(&ms, pe0, pe1));
+        gpu::check(STRIX_GN_API(EventRecord)(pe0, stream));
+        return double(ms);
+    }
+
+    // Batched prefill & MTP verify scratch
+    static constexpr unsigned kMoeGroup = 64;
+    struct PrefillScratch {
+        unsigned cap = 0;
+        std::unique_ptr<gpu::Buffer<float>> lanes, x, y, shortcut, h_all, h_raw_all;
+        std::unique_ptr<gpu::Buffer<std::uint16_t>> x_bf16, moe_w_bf16, moe_z_bf16, moe_act_bf16;
+        std::unique_ptr<gpu::Buffer<float>> gdp_q, gdp_k, gdp_v, gdp_qkv, gdp_taps, gdp_beta, gdp_beta_hr,
+            gdp_decay, gdp_gate, gdp_xconv, gdp_yraw, gdp_out;
+        std::unique_ptr<gpu::Buffer<float>> dense_act;
+        std::unique_ptr<gpu::Buffer<float>> attn_q, attn_k, attn_v, attn_out, idx_k;
+        std::unique_ptr<gpu::Buffer<float>> moe_z, moe_mixed, moe_up, moe_logits, moe_weights, moe_act, moe_slots;
+        std::unique_ptr<gpu::Buffer<float>> shexp_act, shexp_out;
+        std::unique_ptr<gpu::Buffer<unsigned>> d_tok_ids, moe_ids, counts, offsets, cursors,
+            sorted_orig_slot, sorted_tok, orig_to_sorted, d_group_eids;
+    } pf;
+
+    // Single-token decode & MTP scratch
+    gpu::Buffer<float> x_buf, mtp_emb_buf, mtp_prev_h, mtp_h_out;
+    unsigned argmax_blocks = 0;
+    gpu::Buffer<float> d_batch_part_val, d_batch_best_val;
+    gpu::Buffer<unsigned> d_token_id, d_pos, d_mtp_pos[4], d_batch_part_id, d_batch_best_id, d_draft_ids, bad_flag;
+
+    NanoRunner(const ModelConfig &c, unsigned cap, bool graph = true)
+        : cfg(c), capacity(cap), use_graph(graph),
+          x_buf(c.hidden), mtp_emb_buf(c.hidden), mtp_prev_h(c.hidden), mtp_h_out(c.hidden),
+          argmax_blocks((c.vocab + 7U) / 8U),
+          d_batch_part_val(size_t(5) * ((c.vocab + 7U) / 8U)), d_batch_best_val(8),
+          d_token_id(1), d_pos(1),
+          d_mtp_pos{gpu::Buffer<unsigned>(1), gpu::Buffer<unsigned>(1), gpu::Buffer<unsigned>(1), gpu::Buffer<unsigned>(1)},
+          d_batch_part_id(size_t(5) * ((c.vocab + 7U) / 8U)), d_batch_best_id(8), d_draft_ids(8), bad_flag(1) {
+        gpu::check(STRIX_GN_API(StreamCreateWithFlags)(&stream, STRIX_GN_API(StreamNonBlocking)));
+        gpu::check(STRIX_GN_API(EventCreate)(&pe0));
+        gpu::check(STRIX_GN_API(EventCreate)(&pe1));
+    }
+
+    ~NanoRunner() {
+        decode_graph.reset();
+        for (auto &g : mtp_graphs) g.reset();
+        (void)STRIX_GN_API(EventDestroy)(pe0);
+        (void)STRIX_GN_API(EventDestroy)(pe1);
+        if (stream) (void)STRIX_GN_API(StreamDestroy)(stream);
+    }
+
+    void init_layers(const GgufSet &set) {
+        for (unsigned l = 0; l < cfg.n_layers; ++l) {
+            std::string p = "blk." + std::to_string(l) + ".";
+            if (set.find(p + "ssm_a.weight") && store.map.count(p + "ssm_a.weight")) {
+                gdp_state.emplace(l, std::make_unique<gpu::Recurrent<128, 64, 3, 4>>(cfg.gdp_heads));
+                std::vector<float> a(cfg.gdp_heads);
+                gpu::check(STRIX_GN_API(Memcpy)(a.data(), store.req(p + "ssm_a.weight").dev->p,
+                                                a.size() * sizeof(float), STRIX_GN_API(MemcpyDeviceToHost)));
+                for (float &v : a) v = std::log(std::max(-v, 1e-12f));
+                auto buf = std::make_unique<gpu::Buffer<float>>(cfg.gdp_heads);
+                buf->put(a);
+                gdp_log_a.emplace(l, std::move(buf));
+            }
+            if (set.find(p + "indexer.attn_k.weight") && store.map.count(p + "indexer.attn_k.weight")) {
+                attn_cache.emplace(l, std::make_unique<DeviceAttnCache>(capacity, cfg.head_dim, cfg.idx_dim,
+                                                                        cfg.idx_top_k));
+            }
+        }
+    }
+
+    void ensure_prefill_scratch(unsigned max_t) {
+        if (pf.cap >= max_t) return;
+        pf.cap = max_t;
+        const size_t H = cfg.hidden, L = cfg.hc_count, T = max_t;
+        pf.lanes = std::make_unique<gpu::Buffer<float>>(T * L * H);
+        pf.x = std::make_unique<gpu::Buffer<float>>(T * H);
+        pf.y = std::make_unique<gpu::Buffer<float>>(T * H);
+        pf.shortcut = std::make_unique<gpu::Buffer<float>>(T * H);
+        pf.h_all = std::make_unique<gpu::Buffer<float>>(T * H);
+        pf.h_raw_all = std::make_unique<gpu::Buffer<float>>(T * H);
+        pf.x_bf16 = std::make_unique<gpu::Buffer<std::uint16_t>>(T * std::max<size_t>(12288, H));
+        pf.gdp_q = std::make_unique<gpu::Buffer<float>>(T * cfg.gdp_heads * 128);
+        pf.gdp_k = std::make_unique<gpu::Buffer<float>>(T * cfg.gdp_heads * 384);
+        pf.gdp_v = std::make_unique<gpu::Buffer<float>>(T * cfg.gdp_heads * 192);
+        pf.gdp_qkv = std::make_unique<gpu::Buffer<float>>(T * cfg.gdp_heads * 704);
+        pf.gdp_taps = std::make_unique<gpu::Buffer<float>>(size_t(cfg.gdp_heads) * 704 * 4);
+        pf.gdp_beta = std::make_unique<gpu::Buffer<float>>(T * cfg.gdp_heads * 3);
+        pf.gdp_beta_hr = std::make_unique<gpu::Buffer<float>>(T * cfg.gdp_heads * 3);
+        pf.gdp_decay = std::make_unique<gpu::Buffer<float>>(T * cfg.gdp_heads);
+        pf.gdp_gate = std::make_unique<gpu::Buffer<float>>(T * cfg.gdp_heads * 64);
+        pf.gdp_xconv = std::make_unique<gpu::Buffer<float>>(T * cfg.gdp_heads * 704);
+        pf.gdp_yraw = std::make_unique<gpu::Buffer<float>>(T * cfg.gdp_heads * 64);
+        pf.gdp_out = std::make_unique<gpu::Buffer<float>>(T * cfg.gdp_heads * 64);
+        pf.dense_act = std::make_unique<gpu::Buffer<float>>(T * 12288);
+        pf.attn_q = std::make_unique<gpu::Buffer<float>>(T * cfg.attn_heads * cfg.head_dim);
+        pf.attn_k = std::make_unique<gpu::Buffer<float>>(T * cfg.head_dim);
+        pf.attn_v = std::make_unique<gpu::Buffer<float>>(T * cfg.head_dim);
+        pf.attn_out = std::make_unique<gpu::Buffer<float>>(T * cfg.attn_heads * cfg.head_dim);
+        pf.idx_k = std::make_unique<gpu::Buffer<float>>(T * cfg.idx_dim);
+        pf.moe_z = std::make_unique<gpu::Buffer<float>>(T * cfg.latent);
+        pf.moe_mixed = std::make_unique<gpu::Buffer<float>>(T * cfg.latent);
+        pf.moe_up = std::make_unique<gpu::Buffer<float>>(T * H);
+        pf.moe_logits = std::make_unique<gpu::Buffer<float>>(T * cfg.experts);
+        pf.moe_weights = std::make_unique<gpu::Buffer<float>>(T * cfg.top_k);
+        pf.moe_act = std::make_unique<gpu::Buffer<float>>(T * cfg.top_k * 4096);
+        pf.moe_slots = std::make_unique<gpu::Buffer<float>>(T * cfg.top_k * cfg.latent);
+        pf.shexp_act = std::make_unique<gpu::Buffer<float>>(T * 4096);
+        pf.shexp_out = std::make_unique<gpu::Buffer<float>>(T * H);
+        pf.d_tok_ids = std::make_unique<gpu::Buffer<unsigned>>(T);
+        pf.moe_ids = std::make_unique<gpu::Buffer<unsigned>>(T * cfg.top_k);
+        pf.counts = std::make_unique<gpu::Buffer<unsigned>>(cfg.experts);
+        pf.offsets = std::make_unique<gpu::Buffer<unsigned>>(cfg.experts + 1);
+        pf.cursors = std::make_unique<gpu::Buffer<unsigned>>(cfg.experts);
+        pf.sorted_orig_slot = std::make_unique<gpu::Buffer<unsigned>>(T * cfg.top_k);
+        pf.sorted_tok = std::make_unique<gpu::Buffer<unsigned>>(T * cfg.top_k);
+        pf.orig_to_sorted = std::make_unique<gpu::Buffer<unsigned>>(T * cfg.top_k);
+        pf.d_group_eids = std::make_unique<gpu::Buffer<unsigned>>(kMoeGroup);
+        if (max_t > 8) {
+            pf.moe_w_bf16 = std::make_unique<gpu::Buffer<std::uint16_t>>(size_t(kMoeGroup) * 4096 * cfg.latent);
+            pf.moe_z_bf16 = std::make_unique<gpu::Buffer<std::uint16_t>>(T * cfg.top_k * cfg.latent);
+            pf.moe_act_bf16 = std::make_unique<gpu::Buffer<std::uint16_t>>(T * cfg.top_k * 4096);
+        }
+    }
+
+    void ensure_gdp_snaps(unsigned max_snaps) {
+        if (!gdp_snaps.empty() && gdp_snaps.begin()->second.cap >= max_snaps) return;
+        gdp_snaps.clear();
+        for (const auto &[l, st] : gdp_state) {
+            GdpSnap sn;
+            sn.stride_mem = unsigned(st->memory.n);
+            sn.stride_hist = unsigned(st->history.n);
+            sn.cap = max_snaps;
+            sn.mem = std::make_unique<gpu::Buffer<float>>(size_t(max_snaps) * sn.stride_mem);
+            sn.hist = std::make_unique<gpu::Buffer<float>>(size_t(max_snaps) * sn.stride_hist);
+            gdp_snaps.emplace(l, std::move(sn));
+        }
+    }
+
+    void restore_gdp_snap(unsigned snap_idx) {
+        for (auto &[l, st] : gdp_state) {
+            const auto &sn = gdp_snaps.at(l);
+            gpu::check(STRIX_GN_API(MemcpyAsync)(st->memory.p, sn.mem->p + size_t(snap_idx) * sn.stride_mem,
+                                                 size_t(sn.stride_mem) * sizeof(float),
+                                                 STRIX_GN_API(MemcpyDeviceToDevice), stream));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(st->history.p, sn.hist->p + size_t(snap_idx) * sn.stride_hist,
+                                                 size_t(sn.stride_hist) * sizeof(float),
+                                                 STRIX_GN_API(MemcpyDeviceToDevice), stream));
+        }
+    }
+
+    void launch_matmat(const std::string &name, const float *X, float *Y, unsigned T, unsigned k,
+                       unsigned rows, float clamp = -1.f, bool reuse_x_bf16 = false) {
+        GgmlType type{};
+        const void *w = store.mat_ptr(name, type);
+#if !defined(__HIPCC__) && defined(STRIX_NANO_USE_CUBLAS)
+        if (T > 8) {
+            if (type == GgmlType::BF16) {
+                if (!reuse_x_bf16) {
+                    const size_t n = size_t(T) * k;
+                    f32_to_bf16_kernel<<<unsigned(std::min<size_t>((n + 255) / 256, 65535)), 256, 0, stream>>>(
+                        X, pf.x_bf16->p, n);
+                }
+                cublas.gemm_bf16_f32(w, pf.x_bf16->p, Y, T, k, rows, stream);
+                if (clamp >= 0.f) {
+                    const size_t n = size_t(T) * rows;
+                    apply_sq_clamp_inplace_kernel<<<unsigned(std::min<size_t>((n + 255) / 256, 65535)), 256, 0, stream>>>(
+                        Y, n, clamp);
+                }
+                return;
+            } else if (type == GgmlType::F32) {
+                cublas.gemm_f32(w, X, Y, T, k, rows, stream);
+                if (clamp >= 0.f) {
+                    const size_t n = size_t(T) * rows;
+                    apply_sq_clamp_inplace_kernel<<<unsigned(std::min<size_t>((n + 255) / 256, 65535)), 256, 0, stream>>>(
+                        Y, n, clamp);
+                }
+                return;
+            }
+        }
+#else
+        (void)reuse_x_bf16;
+#endif
+        if (type == GgmlType::BF16) {
+            if (T == 1)
+                matvec_bf16_kernel<4><<<(rows + 3) / 4, 128, 0, stream>>>(
+                    static_cast<const std::uint16_t *>(w), X, Y, k, rows, clamp);
+            else
+                matmat_bf16_small_kernel<4, 4><<<dim3((rows + 3) / 4, (T + 3) / 4), 128, 0, stream>>>(
+                    static_cast<const std::uint16_t *>(w), X, Y, T, k, rows, clamp);
+        } else if (type == GgmlType::F32) {
+            if (T == 1)
+                matvec_f32_kernel<4><<<(rows + 3) / 4, 128, 0, stream>>>(
+                    static_cast<const float *>(w), X, Y, k, rows, clamp);
+            else
+                matmat_f32_small_kernel<4, 4><<<dim3((rows + 3) / 4, (T + 3) / 4), 128, 0, stream>>>(
+                    static_cast<const float *>(w), X, Y, T, k, rows, clamp);
+        } else {
+            throw std::runtime_error("unsupported matmat dtype: " + name);
+        }
+    }
+
+    void gdp_block_batch(unsigned l, unsigned T, bool save_snaps) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        prof_start();
+        hc_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
+            pf.lanes->p, store.f32(p + "hc_attn_read.weight"), store.f32(p + "attn_norm.weight"), pf.x->p,
+            cfg.hidden, cfg.hc_count, cfg.rms_eps);
+        pf_prof.hc_ms += prof_mark();
+
+        bool x_cast = false;
+#if !defined(__HIPCC__) && defined(STRIX_NANO_USE_CUBLAS)
+        if (T > 8) {
+            const size_t n = size_t(T) * cfg.hidden;
+            f32_to_bf16_kernel<<<unsigned(std::min<size_t>((n + 255) / 256, 65535)), 256, 0, stream>>>(
+                pf.x->p, pf.x_bf16->p, n);
+            x_cast = true;
+        }
+#endif
+        launch_matmat(p + "attn_q.weight", pf.x->p, pf.gdp_q->p, T, cfg.hidden, cfg.gdp_heads * 128, -1.f, x_cast);
+        launch_matmat(p + "attn_k.weight", pf.x->p, pf.gdp_k->p, T, cfg.hidden, cfg.gdp_heads * 384, -1.f, x_cast);
+        launch_matmat(p + "attn_v.weight", pf.x->p, pf.gdp_v->p, T, cfg.hidden, cfg.gdp_heads * 192, -1.f, x_cast);
+        launch_matmat(p + "ssm_beta.weight", pf.x->p, pf.gdp_beta->p, T, cfg.hidden, cfg.gdp_heads * 3, -1.f, x_cast);
+        launch_matmat(p + "ssm_alpha.weight", pf.x->p, pf.gdp_decay->p, T, cfg.hidden, cfg.gdp_heads, -1.f, x_cast);
+        launch_matmat(p + "attn_gate.weight", pf.x->p, pf.gdp_gate->p, T, cfg.hidden, cfg.gdp_heads * 64, -1.f, x_cast);
+        pf_prof.gdp_proj_ms += prof_mark();
+
+        pack_gdp_qkv_batch_kernel<<<dim3(cfg.gdp_heads, T), 256, 0, stream>>>(
+            pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p, store.f32(p + "ssm_conv1d.weight"), pf.gdp_beta->p,
+            pf.gdp_qkv->p, pf.gdp_taps->p, pf.gdp_beta_hr->p, cfg.gdp_heads);
+        pf_prof.gdp_pack_ms += prof_mark();
+
+        auto &st = *gdp_state.at(l);
+        float *sm = nullptr, *sh = nullptr;
+        unsigned ssm = 0, ssh = 0;
+        if (save_snaps) {
+            auto &sn = gdp_snaps.at(l);
+            sm = sn.mem->p; sh = sn.hist->p; ssm = sn.stride_mem; ssh = sn.stride_hist;
+        }
+        gdp_conv_silu_batch_kernel<128, 64, 3, 4><<<dim3(cfg.gdp_heads, (704 + 255) / 256), 256, 0, stream>>>(
+            st.history.p, pf.gdp_qkv->p, pf.gdp_taps->p, pf.gdp_xconv->p, cfg.gdp_heads, T, sh, ssh);
+        gdp_qk_l2norm_batch_kernel<128, 64, 3><<<dim3(cfg.gdp_heads, T), 128, 0, stream>>>(
+            pf.gdp_xconv->p, cfg.gdp_heads, 1e-6f);
+        pf_prof.gdp_conv_ms += prof_mark();
+
+        gdp_state_recur_reg_kernel<128, 64, 3, 4><<<dim3(cfg.gdp_heads, 64 / 4), 128, 0, stream>>>(
+            st.memory.p, pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p, gdp_log_a.at(l)->p,
+            store.f32(p + "ssm_dt.bias"), pf.gdp_gate->p, pf.gdp_yraw->p, cfg.gdp_heads, T, sm, ssm, -20.f);
+        gdp_out_rmsnorm_batch_kernel<64><<<dim3(cfg.gdp_heads, T), 64, 0, stream>>>(
+            pf.gdp_yraw->p, store.f32(p + "ssm_norm.weight"), pf.gdp_out->p, cfg.gdp_heads, cfg.rms_eps);
+        pf_prof.gdp_recur_ms += prof_mark();
+
+        launch_matmat(p + "attn_output.weight", pf.gdp_out->p, pf.y->p, T, cfg.gdp_heads * 64, cfg.hidden);
+        hc_write_add_batch_kernel<<<dim3((cfg.hidden + 255) / 256, T), 256, 0, stream>>>(
+            pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"), pf.y->p,
+            nullptr, cfg.hidden, cfg.hc_count);
+        pf_prof.gdp_out_ms += prof_mark();
+    }
+
+    void attn_block_batch(unsigned l, unsigned T, const unsigned *d_pos0) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        prof_start();
+        hc_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
+            pf.lanes->p, store.f32(p + "hc_attn_read.weight"), store.f32(p + "attn_norm.weight"), pf.x->p,
+            cfg.hidden, cfg.hc_count, cfg.rms_eps);
+        pf_prof.hc_ms += prof_mark();
+
+        bool x_cast = false;
+#if !defined(__HIPCC__) && defined(STRIX_NANO_USE_CUBLAS)
+        if (T > 8) {
+            const size_t n = size_t(T) * cfg.hidden;
+            f32_to_bf16_kernel<<<unsigned(std::min<size_t>((n + 255) / 256, 65535)), 256, 0, stream>>>(
+                pf.x->p, pf.x_bf16->p, n);
+            x_cast = true;
+        }
+#endif
+        launch_matmat(p + "attn_q.weight", pf.x->p, pf.attn_q->p, T, cfg.hidden, cfg.attn_heads * cfg.head_dim, -1.f, x_cast);
+        launch_matmat(p + "attn_k.weight", pf.x->p, pf.attn_k->p, T, cfg.hidden, cfg.head_dim, -1.f, x_cast);
+        launch_matmat(p + "attn_v.weight", pf.x->p, pf.attn_v->p, T, cfg.hidden, cfg.head_dim, -1.f, x_cast);
+        launch_matmat(p + "indexer.attn_k.weight", pf.x->p, pf.idx_k->p, T, cfg.hidden, cfg.idx_dim, -1.f, x_cast);
+        layernorm_batch_kernel<<<T, 256, 0, stream>>>(
+            pf.idx_k->p, pf.idx_k->p, store.f32(p + "indexer.k_norm.weight"),
+            store.f32(p + "indexer.k_norm.bias"), cfg.idx_dim, cfg.ln_eps);
+        pf_prof.attn_proj_ms += prof_mark();
+
+        auto &ac = *attn_cache.at(l);
+        attn_cache_append_batch_dev_kernel<<<T, 96, 0, stream>>>(
+            ac.kv.p, ac.kv_scales.p, ac.index.p, ac.index_scales.p, pf.attn_k->p, pf.attn_v->p, pf.idx_k->p,
+            d_pos0, ac.d, ac.m);
+        pf_prof.attn_kv_ms += prof_mark();
+        attn_prefill_dense_batch_dev_kernel<<<dim3(cfg.attn_heads, T), 256, ac.d * sizeof(float), stream>>>(
+            ac.kv.p, ac.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, cfg.attn_heads, ac.d);
+        pf_prof.attn_dense_ms += prof_mark();
+
+        launch_matmat(p + "attn_output.weight", pf.attn_out->p, pf.y->p, T, cfg.attn_heads * cfg.head_dim, cfg.hidden);
+        hc_write_add_batch_kernel<<<dim3((cfg.hidden + 255) / 256, T), 256, 0, stream>>>(
+            pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"), pf.y->p,
+            nullptr, cfg.hidden, cfg.hc_count);
+        pf_prof.attn_out_ms += prof_mark();
+    }
+
+    void dense_ffn_batch(unsigned l, unsigned T) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        prof_start();
+        hc_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
+            pf.lanes->p, store.f32(p + "hc_ffn_read.weight"), store.f32(p + "ffn_norm.weight"), pf.x->p,
+            cfg.hidden, cfg.hc_count, cfg.rms_eps);
+        launch_matmat(p + "ffn_up.weight", pf.x->p, pf.dense_act->p, T, cfg.hidden, 12288, cfg.expert_clamp);
+        launch_matmat(p + "ffn_down.weight", pf.dense_act->p, pf.y->p, T, 12288, cfg.hidden);
+        hc_write_add_batch_kernel<<<dim3((cfg.hidden + 255) / 256, T), 256, 0, stream>>>(
+            pf.lanes->p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"), pf.y->p,
+            nullptr, cfg.hidden, cfg.hc_count);
+        pf_prof.dense_ffn_ms += prof_mark();
+    }
+
+    void moe_ffn_batch(unsigned l, unsigned T) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        prof_start();
+        hc_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
+            pf.lanes->p, store.f32(p + "hc_ffn_read.weight"), store.f32(p + "ffn_norm.weight"), pf.x->p,
+            cfg.hidden, cfg.hc_count, cfg.rms_eps);
+        pf_prof.hc_ms += prof_mark();
+
+        launch_matmat(p + "ffn_gate_inp.weight", pf.shortcut->p, pf.moe_logits->p, T, cfg.hidden, cfg.experts);
+        route_fast_batch_kernel<<<T, 32, 0, stream>>>(
+            pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"), cfg.experts, cfg.top_k, pf.moe_ids->p,
+            pf.moe_weights->p);
+        launch_matmat(p + "ffn_latent_down.weight", pf.shortcut->p, pf.moe_z->p, T, cfg.hidden, cfg.latent);
+        pf_prof.moe_route_ms += prof_mark();
+
+        const auto &up_exps = store.req(p + "ffn_up_exps.weight");
+        const auto &dn_exps = store.req(p + "ffn_down_exps.weight");
+        constexpr unsigned INTER = 4096;
+
+#if !defined(__HIPCC__) && defined(STRIX_NANO_USE_CUBLAS)
+        if (T > 8) {
+            const unsigned total_slots = T * cfg.top_k;
+            gpu::check(STRIX_GN_API(MemsetAsync)(pf.counts->p, 0, cfg.experts * sizeof(unsigned), stream));
+            moe_group_count_kernel<<<(total_slots + 255) / 256, 256, 0, stream>>>(pf.moe_ids->p, total_slots,
+                                                                                  pf.counts->p);
+            moe_group_scan_kernel<<<1, 512, 0, stream>>>(pf.counts->p, pf.offsets->p, pf.cursors->p,
+                                                         cfg.experts);
+            moe_group_scatter_kernel<<<(total_slots + 255) / 256, 256, 0, stream>>>(
+                pf.moe_ids->p, total_slots, pf.cursors->p, pf.sorted_orig_slot->p, pf.sorted_tok->p, cfg.top_k);
+            invert_perm_kernel<<<(total_slots + 255) / 256, 256, 0, stream>>>(
+                pf.sorted_orig_slot->p, pf.orig_to_sorted->p, total_slots);
+            gather_f32_to_bf16_kernel<<<dim3((cfg.latent + 255) / 256, total_slots), 256, 0, stream>>>(
+                pf.moe_z->p, pf.sorted_tok->p, pf.moe_z_bf16->p, total_slots, cfg.latent);
+
+            std::vector<unsigned> h_offsets(cfg.experts + 1);
+            gpu::check(STRIX_GN_API(MemcpyAsync)(h_offsets.data(), pf.offsets->p,
+                                                 (cfg.experts + 1) * sizeof(unsigned),
+                                                 STRIX_GN_API(MemcpyDeviceToHost), stream));
+            gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+            std::vector<unsigned> active_eids;
+            active_eids.reserve(cfg.experts);
+            for (unsigned e = 0; e < cfg.experts; ++e)
+                if (h_offsets[e + 1] > h_offsets[e]) active_eids.push_back(e);
+
+            // UP projection: active-expert grouped bit-exact b17 -> BF16 dequant + BF16 Tensor Core GEMM
+            const unsigned up_blocks_per_exp = INTER * (cfg.latent >> 5);
+            const size_t up_elems_per_exp = size_t(INTER) * cfg.latent;
+            for (size_t g0 = 0; g0 < active_eids.size(); g0 += kMoeGroup) {
+                const unsigned gcnt = unsigned(std::min<size_t>(kMoeGroup, active_eids.size() - g0));
+                prof_start();
+                gpu::check(STRIX_GN_API(MemcpyAsync)(pf.d_group_eids->p, active_eids.data() + g0,
+                                                     gcnt * sizeof(unsigned),
+                                                     STRIX_GN_API(MemcpyHostToDevice), stream));
+                dequant_b17_group_to_bf16_kernel<<<dim3((up_blocks_per_exp + 7) / 8, gcnt), 256, 0, stream>>>(
+                    up_exps.dev->p, pf.d_group_eids->p, pf.moe_w_bf16->p, INTER, cfg.latent);
+                pf_prof.moe_deq_ms += prof_mark();
+                for (unsigned gi = 0; gi < gcnt; ++gi) {
+                    const unsigned eid = active_eids[g0 + gi];
+                    const unsigned start = h_offsets[eid], cnt = h_offsets[eid + 1] - start;
+                    cublas.gemm_bf16_f32(pf.moe_w_bf16->p + size_t(gi) * up_elems_per_exp,
+                                         pf.moe_z_bf16->p + size_t(start) * cfg.latent,
+                                         pf.moe_act->p + size_t(start) * INTER, cnt, cfg.latent, INTER, stream);
+                }
+                pf_prof.moe_gemm_ms += prof_mark();
+            }
+            const size_t act_n = size_t(total_slots) * INTER;
+            apply_sq_clamp_inplace_kernel<<<unsigned(std::min<size_t>((act_n + 255) / 256, 65535)), 256, 0, stream>>>(
+                pf.moe_act->p, act_n, cfg.expert_clamp);
+            f32_to_bf16_kernel<<<unsigned(std::min<size_t>((act_n + 255) / 256, 65535)), 256, 0, stream>>>(
+                pf.moe_act->p, pf.moe_act_bf16->p, act_n);
+            pf_prof.moe_comb_ms += prof_mark();
+
+            // DOWN projection: active-expert grouped bit-exact b17 -> BF16 dequant + BF16 Tensor Core GEMM
+            const unsigned dn_blocks_per_exp = cfg.latent * (INTER >> 5);
+            const size_t dn_elems_per_exp = size_t(cfg.latent) * INTER;
+            for (size_t g0 = 0; g0 < active_eids.size(); g0 += kMoeGroup) {
+                const unsigned gcnt = unsigned(std::min<size_t>(kMoeGroup, active_eids.size() - g0));
+                prof_start();
+                gpu::check(STRIX_GN_API(MemcpyAsync)(pf.d_group_eids->p, active_eids.data() + g0,
+                                                     gcnt * sizeof(unsigned),
+                                                     STRIX_GN_API(MemcpyHostToDevice), stream));
+                dequant_b17_group_to_bf16_kernel<<<dim3((dn_blocks_per_exp + 7) / 8, gcnt), 256, 0, stream>>>(
+                    dn_exps.dev->p, pf.d_group_eids->p, pf.moe_w_bf16->p, cfg.latent, INTER);
+                pf_prof.moe_deq_ms += prof_mark();
+                for (unsigned gi = 0; gi < gcnt; ++gi) {
+                    const unsigned eid = active_eids[g0 + gi];
+                    const unsigned start = h_offsets[eid], cnt = h_offsets[eid + 1] - start;
+                    cublas.gemm_bf16_f32(pf.moe_w_bf16->p + size_t(gi) * dn_elems_per_exp,
+                                         pf.moe_act_bf16->p + size_t(start) * INTER,
+                                         pf.moe_slots->p + size_t(start) * cfg.latent, cnt, INTER, cfg.latent, stream);
+                }
+                pf_prof.moe_gemm_ms += prof_mark();
+            }
+            moe_combine_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
+                pf.moe_slots->p, pf.orig_to_sorted->p, pf.moe_weights->p, store.f32(p + "ffn_routed_norm.weight"),
+                pf.moe_mixed->p, cfg.latent, cfg.top_k, cfg.expert_scale, cfg.rms_eps);
+            pf_prof.moe_comb_ms += prof_mark();
+        } else
+#endif
+        {
+            const unsigned total_slots = T * cfg.top_k;
+            moe_b17_up_compact_kernel<4><<<dim3((INTER + 3) / 4, total_slots), 128, 0, stream>>>(
+                up_exps.dev->p, pf.moe_ids->p, pf.moe_z->p, pf.moe_act->p, cfg.latent, INTER, cfg.top_k,
+                cfg.expert_clamp);
+            moe_b17_down_compact_kernel<4><<<dim3((cfg.latent + 3) / 4, total_slots), 128, 0, stream>>>(
+                dn_exps.dev->p, pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, INTER, cfg.latent);
+            moe_combine_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
+                pf.moe_slots->p, nullptr, pf.moe_weights->p, store.f32(p + "ffn_routed_norm.weight"),
+                pf.moe_mixed->p, cfg.latent, cfg.top_k, cfg.expert_scale, cfg.rms_eps);
+        }
+
+        prof_start();
+        launch_matmat(p + "ffn_latent_up.weight", pf.moe_mixed->p, pf.moe_up->p, T, cfg.latent, cfg.hidden);
+        launch_matmat(p + "ffn_up_shexp.weight", pf.x->p, pf.shexp_act->p, T, cfg.hidden, INTER, cfg.expert_clamp);
+        launch_matmat(p + "ffn_down_shexp.weight", pf.shexp_act->p, pf.shexp_out->p, T, INTER, cfg.hidden);
+        hc_write_add_batch_kernel<<<dim3((cfg.hidden + 255) / 256, T), 256, 0, stream>>>(
+            pf.lanes->p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"),
+            pf.moe_up->p, pf.shexp_out->p, cfg.hidden, cfg.hc_count);
+        pf_prof.moe_shexp_ms += prof_mark();
+    }
+
+    // Graph-safe batched forward using device pointer d_pos0 and token IDs already in pf.d_tok_ids->p.
+    void forward_batch_device(unsigned T, const unsigned *d_pos0, bool save_gdp_snaps) {
+        const auto &emb = store.req("token_embd.weight");
+        embed_replicate_batch_kernel<<<T, 256, 0, stream>>>(
+            reinterpret_cast<const std::uint16_t *>(emb.dev->p), pf.d_tok_ids->p, pf.lanes->p, T, cfg.hidden,
+            cfg.hc_count);
+        for (unsigned l = 0; l < cfg.n_layers; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            const bool has_moe = store.map.count(p + "ffn_up_exps.weight") != 0;
+            if (has_moe && store.map.count(p + "hc_moe_read.weight")) {
+                hc_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
+                    pf.lanes->p, store.f32(p + "hc_moe_read.weight"), store.f32(p + "ffn_pre_exp_norm.weight"),
+                    pf.shortcut->p, cfg.hidden, cfg.hc_count, cfg.rms_eps);
+            }
+            if (gdp_state.count(l)) gdp_block_batch(l, T, save_gdp_snaps);
+            else if (attn_cache.count(l)) attn_block_batch(l, T, d_pos0);
+            if (store.map.count(p + "ffn_up.weight")) dense_ffn_batch(l, T);
+            else if (has_moe) moe_ffn_batch(l, T);
+        }
+        prof_start();
+        if (mtp_drafter) {
+            hc_read_batch_kernel<<<dim3((cfg.hidden + 255) / 256, T), 256, 0, stream>>>(
+                pf.lanes->p, store.f32("hc_head_read.weight"), pf.h_raw_all->p, cfg.hidden, cfg.hc_count);
+        }
+        hc_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
+            pf.lanes->p, store.f32("hc_head_read.weight"), store.f32("output_norm.weight"), pf.h_all->p,
+            cfg.hidden, cfg.hc_count, cfg.rms_eps);
+        gpu::check(STRIX_GN_API(MemcpyAsync)(x_buf.p, pf.h_all->p + size_t(T - 1) * cfg.hidden,
+                                             cfg.hidden * sizeof(float), STRIX_GN_API(MemcpyDeviceToDevice),
+                                             stream));
+        pf_prof.head_ms += prof_mark();
+    }
+
+    void argmax_batch_device(const float *h_batch, unsigned M) {
+        const auto &out_w = store.req("output.weight");
+        gpu::check(STRIX_GN_API(MemsetAsync)(bad_flag.p, 0, sizeof(unsigned), stream));
+        argmax_bf16_batch_partial_kernel<8, 4><<<argmax_blocks, 256, 0, stream>>>(
+            reinterpret_cast<const std::uint16_t *>(out_w.dev->p), h_batch, d_batch_part_val.p,
+            d_batch_part_id.p, bad_flag.p, M, cfg.hidden, cfg.vocab);
+        argmax_batch_final_kernel<<<M, 256, 0, stream>>>(d_batch_part_val.p, d_batch_part_id.p, argmax_blocks,
+                                                         d_batch_best_id.p, d_batch_best_val.p);
+    }
+
+    void argmax_single_device(const float *h, unsigned *out_id) {
+        const auto &out_w = store.req("output.weight");
+        gpu::check(STRIX_GN_API(MemsetAsync)(bad_flag.p, 0, sizeof(unsigned), stream));
+        argmax_bf16_batch_partial_kernel<8, 4><<<argmax_blocks, 256, 0, stream>>>(
+            reinterpret_cast<const std::uint16_t *>(out_w.dev->p), h, d_batch_part_val.p, d_batch_part_id.p,
+            bad_flag.p, 1, cfg.hidden, cfg.vocab);
+        argmax_batch_final_kernel<<<1, 256, 0, stream>>>(d_batch_part_val.p, d_batch_part_id.p, argmax_blocks,
+                                                         out_id, d_batch_best_val.p);
+    }
+
+    // Entire MTP draft+verify round for fixed K in [1..3] (100% CUDA Graph capturable!)
+    void mtp_round_body(unsigned K, bool h_first) {
+        const auto *emb_p = reinterpret_cast<const std::uint16_t *>(store.req("token_embd.weight").dev->p);
+        const float *prev_h_ptr = mtp_prev_h.p;
+        for (unsigned k = 0; k < K; ++k) {
+            const unsigned *tok_ptr = (k == 0) ? d_token_id.p : (d_draft_ids.p + (k - 1));
+            // mpos = pos - 1 + k (computed on device from *d_pos!)
+            mtp_inc_pos_kernel<<<1, 1, 0, stream>>>(d_pos.p, d_mtp_pos[k].p, k);
+            // Note: caller sets d_pos to (pos - 1) before draft, or we subtract 1 in caller:
+            // Actually even cleaner: caller uploads (pos - 1) into d_mtp_pos[0] or we just have d_pos hold pos!
+            embed_replicate_device_kernel<<<(cfg.hidden + 255) / 256, 256, 0, stream>>>(
+                emb_p, tok_ptr, mtp_emb_buf.p, nullptr, cfg.hidden, 0);
+            mtp_drafter->draft_step(mtp_emb_buf.p, prev_h_ptr, d_mtp_pos[k].p, mtp_h_out.p, stream, h_first);
+            argmax_single_device(mtp_h_out.p, d_draft_ids.p + k);
+            prev_h_ptr = mtp_h_out.p;
+        }
+        // Build verify batch V = [next_id, draft[0..K-1]] at target pos = *d_pos + 1
+        mtp_build_verify_ids_kernel<<<1, K + 1, 0, stream>>>(d_token_id.p, d_draft_ids.p, pf.d_tok_ids->p, K);
+        mtp_inc_pos_kernel<<<1, 1, 0, stream>>>(d_pos.p, d_mtp_pos[3].p, 1U);
+        forward_batch_device(K + 1, d_mtp_pos[3].p, true);
+        argmax_batch_device(pf.h_all->p, K + 1);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Helpers & CLI entry point invoked from src/models/nemochonk/run.cu
+// ---------------------------------------------------------------------------
+inline std::vector<unsigned> parse_ids(const std::string &s) {
+    std::vector<unsigned> ids;
+    std::stringstream ss(s);
+    std::string tok;
+    while (std::getline(ss, tok, ','))
+        if (!tok.empty()) ids.push_back(unsigned(std::stoul(tok)));
+    return ids;
+}
+
+inline std::vector<std::string> discover_gguf_shards(const std::string &dir) {
+    std::vector<std::string> out;
+    if (!std::filesystem::exists(dir) || !std::filesystem::is_directory(dir)) return out;
+    for (const auto &entry : std::filesystem::directory_iterator(dir))
+        if (entry.is_regular_file() && entry.path().extension() == ".gguf")
+            out.push_back(entry.path().string());
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+inline bool is_gguf_invocation(int argc, char **argv) {
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--shard" && i + 1 < argc) return true;
+        if ((a == "--model" || a == "--model-dir") && i + 1 < argc) {
+            if (!discover_gguf_shards(argv[i + 1]).empty()) return true;
+        }
+    }
+    return false;
+}
+
+inline int run_main(int argc, char **argv) {
+    std::vector<std::string> shard_paths;
+    std::string model_dir, mtp_path, prompt_ids_str = "1";
+    unsigned max_tokens = 128, ctx = 8192, prefill_chunk = 2048, mtp_draft = 0, prompt_fill = 0;
+    bool use_graph = true, profile_prefill = false, mtp_h_first = false, mtp_pre_norm = false;
+    int device = 0;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        auto next = [&]() -> std::string {
+            if (i + 1 >= argc) throw std::invalid_argument("missing value for " + a);
+            return argv[++i];
+        };
+        if (a == "--model" || a == "--model-dir") model_dir = next();
+        else if (a == "--shard") shard_paths.push_back(next());
+        else if (a == "--prompt-ids") prompt_ids_str = next();
+        else if (a == "--prompt-fill") prompt_fill = unsigned(std::stoul(next()));
+        else if (a == "--max-tokens" || a == "--tokens") max_tokens = unsigned(std::stoul(next()));
+        else if (a == "--ctx") ctx = unsigned(std::stoul(next()));
+        else if (a == "--prefill-chunk") prefill_chunk = unsigned(std::stoul(next()));
+        else if (a == "--mtp") mtp_path = next();
+        else if (a == "--mtp-draft" || a == "--mtp-max-drafts") mtp_draft = unsigned(std::stoul(next()));
+        else if (a == "--mtp-h-first") mtp_h_first = true;
+        else if (a == "--mtp-pre-norm") mtp_pre_norm = true;
+        else if (a == "--no-graph") use_graph = false;
+        else if (a == "--profile-prefill") profile_prefill = true;
+        else if (a == "--device") device = std::stoi(next());
+        else if (a == "--target-only") mtp_draft = 0;
+        else if (a == "--help" || a == "-h") {
+            std::cout << "strix-nemochonk-run (GGUF Nano-95B fast path)\n"
+                      << "  --model/--model-dir <dir>  GGUF shard directory\n"
+                      << "  --shard <path>             Explicit GGUF shard (repeatable)\n"
+                      << "  --prompt-ids <csv>         Comma-separated prompt token IDs\n"
+                      << "  --tokens/--max-tokens <N>  Tokens to generate (default: 128)\n"
+                      << "  --ctx <N>                  KV cache capacity (default: 8192)\n"
+                      << "  --prefill-chunk <N>        Prefill chunk size (default: 2048; 1=ref)\n"
+                      << "  --mtp <path>               MTP BF16 GGUF (blk.40.* only)\n"
+                      << "  --mtp-draft <K>            MTP draft depth 0..3 (default: 0)\n"
+                      << "  --no-graph                 Disable CUDA Graphs\n"
+                      << "  --profile-prefill          Print CUDA-event prefill profile\n"
+                      << "  --device <idx>             GPU index (default: 0)\n";
+            return 0;
+        }
+    }
+
+    if (mtp_draft > 3) throw std::invalid_argument("--mtp-draft must be in [0, 3]");
+    gpu::check(STRIX_GN_API(SetDevice)(device));
+    STRIX_GN_API(DeviceProp) prop{};
+    gpu::check(STRIX_GN_API(GetDeviceProperties)(&prop, device));
+    std::cout << "Device " << device << ": " << prop.name
+#ifdef __HIPCC__
+              << " (HIP)\n";
+#else
+              << " (CUDA sm_" << prop.major << prop.minor << ", unified strix-nemochonk-run)\n";
+#endif
+
+    if (!model_dir.empty()) {
+        auto found = discover_gguf_shards(model_dir);
+        shard_paths.insert(shard_paths.end(), found.begin(), found.end());
+    }
+    if (shard_paths.empty()) throw std::runtime_error("no GGUF shards found");
+
+    GgufSet set;
+    for (size_t i = 0; i < shard_paths.size(); ++i)
+        set.parse_shard(shard_paths[i], i == 0, false);
+    if (!set.all_intact()) throw std::runtime_error("GGUF shard bounds check failed");
+
+    NanoRunner runner(set.cfg, ctx, use_graph);
+    runner.prefill_chunk = std::max(1U, prefill_chunk);
+    runner.profile_prefill = profile_prefill;
+    auto t0 = Clock::now();
+    for (size_t i = 0; i < set.shards.size(); ++i)
+        runner.store.load_shard_fast(set, i);
+    runner.init_layers(set);
+    if (!mtp_path.empty()) {
+        runner.mtp_drafter = std::make_unique<MtpDrafter>(set.cfg, ctx, 40);
+        runner.mtp_drafter->load(mtp_path);
+    }
+    runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, mtp_draft + 1));
+    gpu::check(STRIX_GN_API(DeviceSynchronize)());
+    double load_s = std::chrono::duration<double>(Clock::now() - t0).count();
+    size_t free_b = 0, total_b = 0;
+    gpu::check(STRIX_GN_API(MemGetInfo)(&free_b, &total_b));
+    std::cout << std::fixed << std::setprecision(2) << "Loaded "
+              << (double(runner.store.total_bytes) / double(1ULL << 30)) << " GiB in " << load_s
+              << " s | chunk=" << runner.prefill_chunk << " graph=" << (use_graph ? "on" : "off")
+              << " mtp=" << (runner.mtp_drafter ? "loaded" : "off")
+              << " | VRAM=" << (double(total_b - free_b) / double(1ULL << 30)) << " / "
+              << (double(total_b) / double(1ULL << 30)) << " GiB\n";
+
+    auto prompt = parse_ids(prompt_ids_str);
+    if (prompt_fill > 0) {
+        prompt.assign(prompt_fill, 1327U);
+        prompt[0] = set.cfg.bos_id;
+    }
+    if (prompt.empty()) prompt.push_back(set.cfg.bos_id);
+    const bool use_mtp = (mtp_draft > 0 && runner.mtp_drafter != nullptr);
+
+    // Prefill
+    auto p0 = Clock::now();
+    unsigned pos = 0;
+    const unsigned chunk = runner.prefill_chunk;
+    for (size_t off = 0; off < prompt.size(); off += chunk) {
+        const unsigned t = unsigned(std::min<size_t>(chunk, prompt.size() - off));
+        gpu::check(STRIX_GN_API(MemcpyAsync)(runner.pf.d_tok_ids->p, prompt.data() + off,
+                                             t * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice),
+                                             runner.stream));
+        gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &pos, sizeof(unsigned),
+                                             STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+        runner.forward_batch_device(t, runner.d_pos.p, false);
+        if (use_mtp) {
+            const auto *emb_p = reinterpret_cast<const std::uint16_t *>(runner.store.req("token_embd.weight").dev->p);
+            const float *h_src = mtp_pre_norm ? runner.pf.h_raw_all->p : runner.pf.h_all->p;
+            for (unsigned i = 0; i + 1 < t; ++i) {
+                const unsigned mpos = pos + i, next_tok = prompt[off + i + 1];
+                gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_token_id.p, &next_tok, sizeof(unsigned),
+                                                     STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+                gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_mtp_pos[0].p, &mpos, sizeof(unsigned),
+                                                     STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+                embed_replicate_device_kernel<<<(set.cfg.hidden + 255) / 256, 256, 0, runner.stream>>>(
+                    emb_p, runner.d_token_id.p, runner.mtp_emb_buf.p, nullptr, set.cfg.hidden, 0);
+                runner.mtp_drafter->draft_step(runner.mtp_emb_buf.p, h_src + size_t(i) * set.cfg.hidden,
+                                               runner.d_mtp_pos[0].p, runner.mtp_h_out.p, runner.stream,
+                                               mtp_h_first);
+            }
+        }
+        pos += t;
+    }
+    runner.argmax_single_device(runner.x_buf.p, runner.d_batch_best_id.p);
+    unsigned next_id = 0, bad = 0;
+    gpu::check(STRIX_GN_API(MemcpyAsync)(&next_id, runner.d_batch_best_id.p, sizeof(unsigned),
+                                         STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+    gpu::check(STRIX_GN_API(MemcpyAsync)(&bad, runner.bad_flag.p, sizeof(unsigned),
+                                         STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+    if (use_mtp) {
+        const unsigned last_t = unsigned((prompt.size() - 1) % chunk);
+        const float *h_last = (mtp_pre_norm ? runner.pf.h_raw_all->p : runner.pf.h_all->p) +
+                              size_t(last_t) * set.cfg.hidden;
+        gpu::check(STRIX_GN_API(MemcpyAsync)(runner.mtp_prev_h.p, h_last, set.cfg.hidden * sizeof(float),
+                                             STRIX_GN_API(MemcpyDeviceToDevice), runner.stream));
+    }
+    gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+    double prefill_s = std::chrono::duration<double>(Clock::now() - p0).count();
+    if (bad) throw std::runtime_error("non-finite logits on prefill");
+
+    std::vector<unsigned> generated;
+    generated.push_back(next_id);
+    size_t mtp_rounds = 0, mtp_drafted = 0, mtp_accepted = 0;
+    auto d0 = Clock::now();
+    if (use_mtp) {
+        runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, mtp_draft + 1));
+        runner.ensure_gdp_snaps(mtp_draft + 1);
+        unsigned h_draft[4]{}, h_target[4]{};
+        while (generated.size() < max_tokens && next_id != set.cfg.eos_id) {
+            const unsigned remaining = unsigned(max_tokens - generated.size());
+            const unsigned K = std::min(mtp_draft, remaining > 0 ? remaining - 1 : 0U);
+            if (K == 0) {
+                gpu::check(STRIX_GN_API(MemcpyAsync)(runner.pf.d_tok_ids->p, &next_id, sizeof(unsigned),
+                                                     STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+                gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &pos, sizeof(unsigned),
+                                                     STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+                runner.forward_batch_device(1, runner.d_pos.p, false);
+                runner.argmax_single_device(runner.x_buf.p, runner.d_batch_best_id.p);
+                gpu::check(STRIX_GN_API(MemcpyAsync)(&next_id, runner.d_batch_best_id.p, sizeof(unsigned),
+                                                     STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+                gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+                generated.push_back(next_id);
+                break;
+            }
+            const unsigned pos_m1 = pos - 1U;
+            gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_token_id.p, &next_id, sizeof(unsigned),
+                                                 STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &pos_m1, sizeof(unsigned),
+                                                 STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+            if (use_graph) {
+                runner.mtp_graphs[K].launch(runner.stream, [&]() { runner.mtp_round_body(K, mtp_h_first); });
+            } else {
+                runner.mtp_round_body(K, mtp_h_first);
+            }
+            gpu::check(STRIX_GN_API(MemcpyAsync)(h_draft, runner.d_draft_ids.p, K * sizeof(unsigned),
+                                                 STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(h_target, runner.d_batch_best_id.p, (K + 1) * sizeof(unsigned),
+                                                 STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(&bad, runner.bad_flag.p, sizeof(unsigned),
+                                                 STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+            gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+            if (bad) throw std::runtime_error("non-finite logits during MTP verify");
+
+            unsigned accepted = 0;
+            while (accepted < K && h_target[accepted] == h_draft[accepted]) ++accepted;
+            ++mtp_rounds;
+            mtp_drafted += K;
+            mtp_accepted += accepted;
+            for (unsigned i = 0; i < accepted && generated.size() < max_tokens; ++i) {
+                generated.push_back(h_draft[i]);
+                if (h_draft[i] == set.cfg.eos_id) { next_id = set.cfg.eos_id; break; }
+            }
+            if (next_id != set.cfg.eos_id && generated.size() < max_tokens) {
+                next_id = h_target[accepted];
+                generated.push_back(next_id);
+            }
+            if (accepted < K) runner.restore_gdp_snap(accepted);
+            const float *hv_src = mtp_pre_norm ? runner.pf.h_raw_all->p : runner.pf.h_all->p;
+            gpu::check(STRIX_GN_API(MemcpyAsync)(runner.mtp_prev_h.p, hv_src + size_t(accepted) * set.cfg.hidden,
+                                                 set.cfg.hidden * sizeof(float),
+                                                 STRIX_GN_API(MemcpyDeviceToDevice), runner.stream));
+            pos += accepted + 1;
+        }
+    } else {
+        for (unsigned step = 1; step < max_tokens && next_id != set.cfg.eos_id; ++step) {
+            gpu::check(STRIX_GN_API(MemcpyAsync)(runner.pf.d_tok_ids->p, &next_id, sizeof(unsigned),
+                                                 STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &pos, sizeof(unsigned),
+                                                 STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+            if (use_graph) {
+                runner.decode_graph.launch(runner.stream, [&]() {
+                    runner.forward_batch_device(1, runner.d_pos.p, false);
+                    runner.argmax_single_device(runner.x_buf.p, runner.d_batch_best_id.p);
+                });
+            } else {
+                runner.forward_batch_device(1, runner.d_pos.p, false);
+                runner.argmax_single_device(runner.x_buf.p, runner.d_batch_best_id.p);
+            }
+            gpu::check(STRIX_GN_API(MemcpyAsync)(&next_id, runner.d_batch_best_id.p, sizeof(unsigned),
+                                                 STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(&bad, runner.bad_flag.p, sizeof(unsigned),
+                                                 STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+            gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+            if (bad) throw std::runtime_error("non-finite logits at decode step " + std::to_string(step));
+            generated.push_back(next_id);
+            ++pos;
+        }
+    }
+    gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+    double decode_s = std::chrono::duration<double>(Clock::now() - d0).count();
+
+    std::cout << "Prefill: " << prompt.size() << " tok in " << prefill_s << " s ("
+              << (double(prompt.size()) / std::max(prefill_s, 1e-9)) << " tok/s)\n";
+    if (profile_prefill) runner.pf_prof.print();
+    if (generated.size() > 1)
+        std::cout << "Decode: " << (generated.size() - 1) << " tok in " << decode_s << " s ("
+                  << (double(generated.size() - 1) / std::max(decode_s, 1e-9)) << " tok/s)\n";
+    if (use_mtp && mtp_rounds > 0)
+        std::cout << "MTP: K=" << mtp_draft << " rounds=" << mtp_rounds << " drafted=" << mtp_drafted
+                  << " accepted=" << mtp_accepted << " ("
+                  << (100.0 * double(mtp_accepted) / std::max<size_t>(1, mtp_drafted))
+                  << "%) avg_tok/round=" << (double(mtp_accepted + mtp_rounds) / double(mtp_rounds)) << "\n";
+    std::cout << "Token IDs:";
+    for (unsigned id : generated) std::cout << " " << id;
+    std::cout << "\n";
+    if (!set.vocab_tokens.empty()) {
+        std::cout << "Text: ";
+        for (unsigned id : generated)
+            if (id < set.vocab_tokens.size()) std::cout << set.vocab_tokens[id];
+        std::cout << "\n";
+    }
+    return 0;
+}
+
+} // namespace strix::nemochonk::gguf_nano
+
+#undef STRIX_GN_API
