@@ -167,36 +167,44 @@ namespace {
     }
 }
 
-// Single-CTA fused tp_sum_add + residual + next RMSNorm for C=1 decode (eliminates 52 RMSNorm launches
-// and 52 d_h L2/DRAM round-trips per decode token!). Supports fp32 / bf16 / int8_g256 / i4b64 with
-// deterministic peer_order (rank0 + rank1) and skips redundant FP32 writes when !emit_f32.
+// Multi-row fused tp_sum_add + residual + next RMSNorm (`grid.x = rows`, 1 CTA of 256 threads per row).
+// Works for both C=1 decode and full prefill chunks (eliminating 51 RMSNorm launches and ~2.25 GB d_h
+// round-trips per 2K TP2 prefill chunk!). Supports fp32 / bf16 / int8_g256 / i4b64 with deterministic
+// peer_order (rank0 + rank1) and skips redundant FP32 writes when !emit_f32.
 template <int WireKind>
-__global__ __launch_bounds__(256) void tp_sum_add_rmsnorm_decode_kernel(
+__global__ __launch_bounds__(256) void tp_sum_add_rmsnorm_kernel(
     float* __restrict__ dst_h, const void* __restrict__ rank0_wire, const void* __restrict__ rank1_wire,
     const std::uint16_t* __restrict__ gain_bf16, float eps, std::uint32_t hidden,
     float* __restrict__ out_f32, std::uint16_t* __restrict__ out_16,
     bool emit_f32, bool emit_16, bool out_is_f16) {
     const std::uint32_t tid = static_cast<std::uint32_t>(threadIdx.x);
-    const std::size_t g256_groups = (static_cast<std::size_t>(hidden) + 255U) / 256U;
+    const std::size_t row = static_cast<std::size_t>(blockIdx.x);
+    const std::size_t row_off = row * static_cast<std::size_t>(hidden);
+    const std::size_t total_count = static_cast<std::size_t>(gridDim.x) * static_cast<std::size_t>(hidden);
+    const std::size_t g256_groups = (total_count + 255U) / 256U;
+    float* row_dst_h = dst_h + row_off;
+    float* row_out_f32 = (out_f32 != nullptr) ? (out_f32 + row_off) : nullptr;
+    std::uint16_t* row_out_16 = (out_16 != nullptr) ? (out_16 + row_off) : nullptr;
 
     auto load_sum_elem = [&](std::uint32_t i) -> float {
+        const std::size_t global_i = row_off + static_cast<std::size_t>(i);
         if constexpr (WireKind == 0) {  // fp32
             const auto* r0 = static_cast<const float*>(rank0_wire);
             const auto* r1 = static_cast<const float*>(rank1_wire);
-            return strix::xport::rank_order_sum(r0[i], r1[i]);
+            return strix::xport::rank_order_sum(r0[global_i], r1[global_i]);
         } else if constexpr (WireKind == 1) {  // bf16
             const auto* r0 = static_cast<const std::uint16_t*>(rank0_wire);
             const auto* r1 = static_cast<const std::uint16_t*>(rank1_wire);
-            const float a = strix::weight::scalar_float::u2f(static_cast<std::uint32_t>(r0[i]) << 16U);
-            const float b = strix::weight::scalar_float::u2f(static_cast<std::uint32_t>(r1[i]) << 16U);
+            const float a = strix::weight::scalar_float::u2f(static_cast<std::uint32_t>(r0[global_i]) << 16U);
+            const float b = strix::weight::scalar_float::u2f(static_cast<std::uint32_t>(r1[global_i]) << 16U);
             return strix::xport::rank_order_sum(a, b);
-        } else if constexpr (WireKind == 2) {  // int8_g256
+        } else if constexpr (WireKind == 2) {  // int8_g256 (global trailing scale array across all rows)
             const auto* w0 = static_cast<const std::uint32_t*>(rank0_wire);
             const auto* w1 = static_cast<const std::uint32_t*>(rank1_wire);
             const auto* s0 = reinterpret_cast<const __half*>(w0 + g256_groups * 64U);
             const auto* s1 = reinterpret_cast<const __half*>(w1 + g256_groups * 64U);
-            const std::size_t g = i >> 8U;
-            const std::size_t in_g = i & 255U;
+            const std::size_t g = global_i >> 8U;
+            const std::size_t in_g = global_i & 255U;
             const std::uint32_t word0 = w0[g * 64U + (in_g >> 2U)];
             const std::uint32_t word1 = w1[g * 64U + (in_g >> 2U)];
             const unsigned shift = static_cast<unsigned>((in_g & 3U) * 8U);
@@ -205,17 +213,17 @@ __global__ __launch_bounds__(256) void tp_sum_add_rmsnorm_decode_kernel(
             return strix::xport::rank_order_sum(v0, v1);
         } else {  // i4b64 (36B / 64 elems)
             float sum[4];
-            const std::size_t p = i >> 2U;
+            const std::size_t p = global_i >> 2U;
             strix::xport::hip::load_peer_sum<strix::xport::ExchangeFormat::i4b64>(rank0_wire, rank1_wire, p, sum);
-            return sum[i & 3U];
+            return sum[global_i & 3U];
         }
     };
 
-    // Pass 1: dst_h[i] += rank0[i] + rank1[i], accumulate sum_sq in registers/LDS.
+    // Pass 1: row_dst_h[i] += rank0[i] + rank1[i], accumulate sum_sq in registers/LDS.
     float sum_sq = 0.0f;
     for (std::uint32_t i = tid; i < hidden; i += 256U) {
-        const float h_new = strix::xport::rank_order_sum(dst_h[i], load_sum_elem(i));
-        dst_h[i] = h_new;
+        const float h_new = strix::xport::rank_order_sum(row_dst_h[i], load_sum_elem(i));
+        row_dst_h[i] = h_new;
         sum_sq = fmaf(h_new, h_new, sum_sq);
     }
 
@@ -243,14 +251,14 @@ __global__ __launch_bounds__(256) void tp_sum_add_rmsnorm_decode_kernel(
     const float inv_rms = s_inv_rms;
     for (std::uint32_t i = tid; i < hidden; i += 256U) {
         const float gain = strix::weight::scalar_float::u2f(static_cast<std::uint32_t>(gain_bf16[i]) << 16U);
-        const float o = dst_h[i] * inv_rms * gain;
-        if (emit_f32 && out_f32 != nullptr) out_f32[i] = o;
-        if (emit_16 && out_16 != nullptr) {
+        const float o = row_dst_h[i] * inv_rms * gain;
+        if (emit_f32 && row_out_f32 != nullptr) row_out_f32[i] = o;
+        if (emit_16 && row_out_16 != nullptr) {
             if (out_is_f16) {
                 const float clamped = (o != o) ? o : fminf(65504.0f, fmaxf(-65504.0f, o));
-                out_16[i] = __builtin_bit_cast(std::uint16_t, static_cast<_Float16>(clamped));
+                row_out_16[i] = __builtin_bit_cast(std::uint16_t, static_cast<_Float16>(clamped));
             } else {
-                out_16[i] = strix::weight::scalar_float::bf16_encode(o);
+                row_out_16[i] = strix::weight::scalar_float::bf16_encode(o);
             }
         }
     }
@@ -976,13 +984,13 @@ void print_usage() {
         "  --wire-format <FMT>          TP2 all-reduce wire format: fp32, bf16, int8_g256, or i4b64 (overrides --profile)\n"
         "  --no-lm-tp                   Disable vocab-sharded LM head in TP2 (default: enabled for TP2)\n"
         "  --tp2-graph                  Enable segmented HIP Graph capture for TP2 C=1 decode\n"
-        "  --no-fused-norm              Disable fused tp_sum_add + residual + next RMSNorm in TP2 decode\n"
+        "  --no-fused-norm              Disable fused tp_sum_add + residual + next RMSNorm in TP2 decode/prefill\n"
         "  --ring-chunk-bytes <N>       Cascade-3 direct-ring subchunk cap in bytes (default: 1048576 for packed wire; 0 disables)\n"
         "  --prompt-ids <CSV>           Comma-separated prompt token IDs\n"
         "  --text <STR>                 Prompt text (encoded with model_dir/tokenizer.json)\n"
         "  --max-new-tokens <N>         Greedy tokens to generate (default: 64)\n"
         "  --max-positions <N>          KV cache capacity (default: 16384)\n"
-        "  --max-prefill-chunk <N>      Max tokens per prefill chunk (default: 2048)\n"
+        "  --max-prefill-chunk <N>      Max tokens per prefill chunk (default: 2048; supports 8192)\n"
         "  --no-graph                   Disable HIP Graph capture for C=1 decode\n"
         "  --bench                      Run prefill (512/2K/8K) and C=1 decode benchmarks\n"
         "  --parity-test                Run synthetic micro-shape parity suite (BF16/FP16/Q8_0/INT4/TP2/Flash)\n"
@@ -1122,9 +1130,9 @@ int main(int argc, char** argv) try {
 #if !defined(STRIX_C3_MOCK_HIP)
     std::unique_ptr<strix::dist::Communicator> comm;
     if (opts.world_size > 1U) {
-        // Keep max_prefill_chunk=2048 (BM=128, 1-pass MoE!). For packed wire modes, default to <=1 MiB
-        // Cascade-3-scoped direct-ring subchunking so every subchunk hits the 1048576:gpu:2 USB4 ring
-        // without changing src/dist_communicator.cpp:2759 globally.
+        // Default max_prefill_chunk=2048 (CLI also accepts --max-prefill-chunk 8192). For packed wire modes,
+        // default to <=1 MiB Cascade-3-scoped direct-ring subchunking so every subchunk hits the 1048576:gpu:2
+        // USB4 ring without changing src/dist_communicator.cpp:2759 globally.
         if (wire_mode != TpWireMode::fp32 && !ring_chunk_explicit) {
             opts.max_ring_chunk_bytes = 1048576U;
         }
@@ -1178,13 +1186,17 @@ int main(int argc, char** argv) try {
                                                                    const void* tx_base, void* rx_base,
                                                                    std::size_t total_bytes, std::size_t next_total_bytes,
                                                                    std::size_t align_bytes, strix::dist::Tag tag) {
+            const std::size_t aligned_cap =
+                std::max<std::size_t>(align_bytes, (ring_chunk_cap / align_bytes) * align_bytes);
             if (ring_chunk_cap == 0U || total_bytes <= ring_chunk_cap) {
-                comm->set_next_direct_hint(next_total_bytes);
+                const std::size_t clamped_hint =
+                    (ring_chunk_cap > 0U && next_total_bytes > ring_chunk_cap)
+                        ? std::min<std::size_t>(aligned_cap, next_total_bytes)
+                        : next_total_bytes;
+                comm->set_next_direct_hint(clamped_hint);
                 comm->exchange(stream, tx_base, rx_base, total_bytes, tag);
                 return;
             }
-            const std::size_t aligned_cap =
-                std::max<std::size_t>(align_bytes, (ring_chunk_cap / align_bytes) * align_bytes);
             std::size_t off = 0U;
             std::uint64_t sub_idx = 0U;
             while (off < total_bytes) {
@@ -1303,32 +1315,34 @@ int main(int argc, char** argv) try {
                                            std::uint32_t layer_idx, std::uint32_t tag_kind) -> bool {
                 auto stream = static_cast<hipStream_t>(raw_stream);
                 const void* local_wire = run_exchange_and_pack(local_partial, count, next_count, stream, layer_idx, tag_kind);
-                if (next_norm.rows == 1U && next_norm.norm_weight != nullptr && count == next_norm.hidden) {
+                if (next_norm.rows >= 1U && next_norm.norm_weight != nullptr && next_norm.hidden > 0U &&
+                    count == static_cast<std::size_t>(next_norm.rows) * static_cast<std::size_t>(next_norm.hidden)) {
                     const void* rank0_w = (local_rank == 0U) ? local_wire : d_wire_rx;
                     const void* rank1_w = (local_rank == 0U) ? d_wire_rx : local_wire;
+                    const dim3 grid(next_norm.rows);
                     if (wire_mode == TpWireMode::fp32) {
-                        hipLaunchKernelGGL((tp_sum_add_rmsnorm_decode_kernel<0>), dim3(1U), dim3(256U), 0, stream,
+                        hipLaunchKernelGGL((tp_sum_add_rmsnorm_kernel<0>), grid, dim3(256U), 0, stream,
                                            dst_h, rank0_w, rank1_w, next_norm.norm_weight, next_norm.eps, next_norm.hidden,
                                            next_norm.out_f32, next_norm.out_16, next_norm.emit_f32, next_norm.emit_16,
                                            next_norm.out_is_f16);
                     } else if (wire_mode == TpWireMode::bf16) {
-                        hipLaunchKernelGGL((tp_sum_add_rmsnorm_decode_kernel<1>), dim3(1U), dim3(256U), 0, stream,
+                        hipLaunchKernelGGL((tp_sum_add_rmsnorm_kernel<1>), grid, dim3(256U), 0, stream,
                                            dst_h, rank0_w, rank1_w, next_norm.norm_weight, next_norm.eps, next_norm.hidden,
                                            next_norm.out_f32, next_norm.out_16, next_norm.emit_f32, next_norm.emit_16,
                                            next_norm.out_is_f16);
                     } else if (wire_mode == TpWireMode::int8_g256) {
-                        hipLaunchKernelGGL((tp_sum_add_rmsnorm_decode_kernel<2>), dim3(1U), dim3(256U), 0, stream,
+                        hipLaunchKernelGGL((tp_sum_add_rmsnorm_kernel<2>), grid, dim3(256U), 0, stream,
                                            dst_h, rank0_w, rank1_w, next_norm.norm_weight, next_norm.eps, next_norm.hidden,
                                            next_norm.out_f32, next_norm.out_16, next_norm.emit_f32, next_norm.emit_16,
                                            next_norm.out_is_f16);
                     } else {
-                        hipLaunchKernelGGL((tp_sum_add_rmsnorm_decode_kernel<3>), dim3(1U), dim3(256U), 0, stream,
+                        hipLaunchKernelGGL((tp_sum_add_rmsnorm_kernel<3>), grid, dim3(256U), 0, stream,
                                            dst_h, rank0_w, rank1_w, next_norm.norm_weight, next_norm.eps, next_norm.hidden,
                                            next_norm.out_f32, next_norm.out_16, next_norm.emit_f32, next_norm.emit_16,
                                            next_norm.out_is_f16);
                     }
                     if (const hipError_t err = hipGetLastError(); err != hipSuccess) {
-                        throw std::runtime_error(std::string("tp_sum_add_rmsnorm_decode_kernel: ") + hipGetErrorString(err));
+                        throw std::runtime_error(std::string("tp_sum_add_rmsnorm_kernel: ") + hipGetErrorString(err));
                     }
                     return true;
                 }

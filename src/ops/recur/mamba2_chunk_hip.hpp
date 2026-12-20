@@ -42,6 +42,8 @@ inline constexpr std::uint32_t kChunkOutTileL = 16U;        // 16 time steps per
 inline constexpr std::uint32_t kChunkOutTileP = 64U;        // 64 head_dim columns per output workgroup (Cascade-3 P=64)
 inline constexpr std::uint32_t kChunkOutMaxLdsA = 256U;     // LDS cache for a_chunk when Q <= 256
 inline constexpr std::uint32_t kChunkConvAhead = 8U;        // register-ahead rows for conv1d sequence
+inline constexpr std::uint32_t kChunkConvSeqTile = 256U;    // seq_chunk_256 for 2D Halo-3 conv1d tiling
+inline constexpr std::uint32_t kChunkConv2dMinSeqLen = 512U;  // keep 1D fallback for seq_len < 512
 
 [[nodiscard]] STRIX_MAMBA2_CHUNK_HD constexpr std::uint64_t align_up_16(std::uint64_t n) noexcept {
     return (n + 15ULL) & ~15ULL;
@@ -127,6 +129,15 @@ struct ChunkLaunchPlan {
     std::uint32_t out_grid_x = 0U;
 };
 
+// 2D conv1d grid.y helper: tiles seq_len into 256-row chunks with Halo-3 overlap for out-of-place
+// runs when seq_len >= 512 (24/12 CTAs -> 192/96 CTAs at 2K to fill all 40 CUs on gfx1151).
+// Returns 1 for in-place updates (where reading raw halo rows across CTAs would race) or short sequences.
+[[nodiscard]] STRIX_MAMBA2_CHUNK_HD constexpr std::uint32_t conv_seq_grid_y(
+    std::uint32_t seq_len, bool in_place = false) noexcept {
+    if (in_place || seq_len < kChunkConv2dMinSeqLen) return 1U;
+    return (seq_len + kChunkConvSeqTile - 1U) / kChunkConvSeqTile;
+}
+
 [[nodiscard]] STRIX_MAMBA2_CHUNK_HD constexpr ChunkLaunchPlan make_chunk_launch_plan(
     const Mamba2Shape& shape, std::uint32_t seq_len) noexcept {
     const std::uint32_t nch = chunk_count(seq_len, shape.chunk_size);
@@ -164,6 +175,9 @@ __device__ __forceinline__ float wave32_inclusive_scan(float v, std::uint32_t la
 
 // Stage 0: Register-resident causal depthwise Conv1d + optional bias + SiLU over `seq_len` rows.
 // Operates directly on interleaved `in_proj + d_inner` (stride 10304 / 5152) with zero split copy.
+// Supports 2D Halo-3 tiling over `(channel_block, seq_chunk)` when `gridDim.y > 1` AND output is
+// out-of-place (`xbc_out != nullptr && xbc_out != in_proj_xbc`), turning 24/12 CTAs into 192/96 CTAs
+// on gfx1151 while keeping a race-free 1D fallback for `gridDim.y == 1` or in-place calls.
 [[maybe_unused]] static __global__ __launch_bounds__(kConvBlockThreads) void mamba2_conv1d_sequence_kernel(
     Mamba2Shape shape,
     std::uint32_t seq_len,
@@ -180,6 +194,12 @@ __device__ __forceinline__ float wave32_inclusive_scan(float v, std::uint32_t la
     const std::uint32_t C = shape.conv_channels();
     if (ch >= C) return;
 
+    const bool out_of_place = (xbc_out != nullptr && xbc_out != in_proj_xbc);
+    const std::uint32_t seq_tiles = static_cast<std::uint32_t>(gridDim.y);
+    const std::uint32_t tile_y = static_cast<std::uint32_t>(blockIdx.y);
+    const bool use_2d = (seq_tiles > 1U) && out_of_place && (shape.conv_kernel == kDefaultConvKernel);
+    if (!use_2d && tile_y != 0U) return;
+
     const std::uint64_t in_stride = ::strix::core::causal_conv::effective_row_stride(C, in_proj_row_stride);
     const std::uint64_t out_stride =
         (xbc_out != nullptr) ? ::strix::core::causal_conv::effective_row_stride(C, xbc_out_row_stride) : in_stride;
@@ -189,27 +209,54 @@ __device__ __forceinline__ float wave32_inclusive_scan(float v, std::uint32_t la
 
     if (shape.conv_kernel == kDefaultConvKernel) {
         const std::uint64_t base = static_cast<std::uint64_t>(ch) * kDefaultConvKernel;
+        const std::uint32_t tile_len = use_2d ? ((seq_len + seq_tiles - 1U) / seq_tiles) : seq_len;
+        const std::uint32_t t_start = use_2d ? (tile_y * tile_len) : 0U;
+        if (t_start >= seq_len) return;
+        const std::uint32_t t_end = use_2d
+                                        ? ((t_start + tile_len < seq_len) ? (t_start + tile_len) : seq_len)
+                                        : seq_len;
+
         float ring[kDefaultConvKernel];
         float w[kDefaultConvKernel];
+        ring[0] = 0.0f;
 #pragma unroll
         for (std::uint32_t k = 0U; k < kDefaultConvKernel; ++k) {
-            ring[k] = conv_state_in[base + k];
             w[k] = conv_weight[base + k];
+        }
+        if (t_start == 0U) {
+#pragma unroll
+            for (std::uint32_t k = 0U; k < kDefaultConvKernel; ++k) {
+                ring[k] = conv_state_in[base + k];
+            }
+        } else {
+            // Exact Halo-3 initialization: ring[1..3] hold the 3 raw inputs immediately preceding t_start.
+#pragma unroll
+            for (std::uint32_t k = 1U; k < kDefaultConvKernel; ++k) {
+                const std::int64_t src_t = static_cast<std::int64_t>(t_start) -
+                                           static_cast<std::int64_t>(kDefaultConvKernel) +
+                                           static_cast<std::int64_t>(k);
+                if (src_t >= 0) {
+                    ring[k] = in_proj_xbc[static_cast<std::uint64_t>(src_t) * in_stride + ch];
+                } else {
+                    const std::int64_t state_idx = static_cast<std::int64_t>(kDefaultConvKernel) + src_t;
+                    ring[k] = conv_state_in[base + static_cast<std::uint64_t>(state_idx)];
+                }
+            }
         }
         const float ch_bias = (bias_ptr != nullptr) ? bias_ptr[ch] : 0.0f;
 
-        for (std::uint32_t t0 = 0U; t0 < seq_len; t0 += kChunkConvAhead) {
+        for (std::uint32_t t0 = t_start; t0 < t_end; t0 += kChunkConvAhead) {
             float in_buf[kChunkConvAhead];
 #pragma unroll
             for (std::uint32_t j = 0U; j < kChunkConvAhead; ++j) {
-                if (t0 + j < seq_len) {
+                if (t0 + j < t_end) {
                     in_buf[j] = in_proj_xbc[static_cast<std::uint64_t>(t0 + j) * in_stride + ch];
                 }
             }
 #pragma unroll
             for (std::uint32_t j = 0U; j < kChunkConvAhead; ++j) {
                 const std::uint32_t t = t0 + j;
-                if (t >= seq_len) break;
+                if (t >= t_end) break;
                 const float raw = in_buf[j];
                 if (conv_tape_out != nullptr) {
                     conv_tape_out[static_cast<std::uint64_t>(t) * C + ch] = raw;
@@ -225,9 +272,11 @@ __device__ __forceinline__ float wave32_inclusive_scan(float v, std::uint32_t la
                         : ::strix::core::causal_conv::SiluRound<F32ConvCodec>::apply(sum);
             }
         }
+        if (t_end == seq_len) {
 #pragma unroll
-        for (std::uint32_t k = 0U; k < kDefaultConvKernel; ++k) {
-            state_dst[base + k] = ring[k];
+            for (std::uint32_t k = 0U; k < kDefaultConvKernel; ++k) {
+                state_dst[base + k] = ring[k];
+            }
         }
         return;
     }
@@ -828,11 +877,13 @@ inline hipError_t enqueue_chunk_prefill(
                   ::strix::core::causal_conv::effective_row_stride(shape.conv_channels(), xbc_out_row_stride))
             : eff_in_stride;
 
-    // Stage 0: Register-resident Conv1d + bias + SiLU across seq_len rows.
-    hipLaunchKernelGGL(mamba2_conv1d_sequence_kernel, dim3(plan.conv_grid_x, 1U, 1U), dim3(kConvBlockThreads, 1U, 1U),
-                       0, stream, shape, seq_len, in_proj_seq + shape.xbc_offset(), eff_in_stride, xbc_out_seq,
-                       xbc_out_row_stride, conv_state_in, conv_state_out, weights.conv_weight, weights.conv_bias,
-                       conv_tape_out);
+    // Stage 0: Register-resident Conv1d + bias + SiLU across seq_len rows (2D Halo-3 when out-of-place & >= 512).
+    const bool conv_in_place = (xbc_out_seq == nullptr || xbc_out_seq == in_proj_seq + shape.xbc_offset());
+    const std::uint32_t conv_grid_y = conv_seq_grid_y(seq_len, conv_in_place);
+    hipLaunchKernelGGL(mamba2_conv1d_sequence_kernel, dim3(plan.conv_grid_x, conv_grid_y, 1U),
+                       dim3(kConvBlockThreads, 1U, 1U), 0, stream, shape, seq_len, in_proj_seq + shape.xbc_offset(),
+                       eff_in_stride, xbc_out_seq, xbc_out_row_stride, conv_state_in, conv_state_out,
+                       weights.conv_weight, weights.conv_bias, conv_tape_out);
     if (const hipError_t err = hipGetLastError(); err != hipSuccess) return err;
 
     // Stages 1-4: Chunked SSD scan reading x, B, C directly from xbc_src and dt_raw from in_proj_seq.
