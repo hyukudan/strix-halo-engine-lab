@@ -24,6 +24,7 @@ struct Args {
     KeyBlock blocks[kMaxBlocksPerLaunch];
     BlockLut luts[kMaxBlocksPerLaunch];
     Partials p;
+    attn::Output out;
     unsigned slot0;
     unsigned* lut_errors;
 };
@@ -68,9 +69,9 @@ template <unsigned Stage> struct LutTiles {
     }
 };
 
-template <unsigned Stage>
+template <unsigned Stage, bool Fused = false>
 __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6))) void sparse_flash_kernel(Args a) {
-    attn::flash::run<128U, false, 0U, 8U, true, false, false, 0U, LutTiles<Stage>>(a);
+    attn::flash::run<128U, Fused, 0U, 8U, true, false, false, 0U, LutTiles<Stage>>(a);
 }
 
 bool aligned16(const void* p) { return (reinterpret_cast<std::uintptr_t>(p) & 15U) == 0U; }
@@ -118,6 +119,30 @@ static void launch_sparse_partials_stage(const Queries& q, const KeyBlock* block
 void launch_sparse_partials(const Queries& q, const KeyBlock* blocks, const BlockLut* luts, unsigned nblocks, const Partials& p, unsigned slot0,
                             unsigned* lut_errors, void* stream, unsigned first_row) {
     launch_sparse_partials_stage(q, blocks, luts, nblocks, p, slot0, lut_errors, stream, kLutStage, first_row);
+}
+void launch_sparse_fused(const Queries& q, const KeyBlock& block, const BlockLut& lut, const attn::Output& out,
+                         unsigned* lut_errors, void* stream) {
+    if (q.dim != 128U || !q.q || !q.rows || !q.heads || !aligned16(q.q) || q.q_hs % 8U || q.q_rs % 8U)
+        throw std::invalid_argument("h3 sparse attn: fused queries");
+    if (!block.keys || !block.k || !block.vt || !aligned16(block.k) || !aligned16(block.vt) || block.k_hs % 8U || block.k_rs % 8U ||
+        block.vt_hs % 8U || block.vt_ds % 8U || block.vt_ds < (block.keys + 7ULL) / 8ULL * 8ULL)
+        throw std::invalid_argument("h3 sparse attn: fused key block layout");
+    if (!lut.offsets) throw std::invalid_argument("h3 sparse attn: fused missing LUT offsets");
+    if (!out.out || !aligned16(out.out) || out.out_rs % 8U || out.out_rs < std::uint64_t(q.heads) * q.dim ||
+        (out.out_f32 && !aligned16(out.out_f32)))
+        throw std::invalid_argument("h3 sparse attn: fused output");
+    Args a{};
+    a.q = q;
+    a.blocks[0] = block;
+    a.luts[0] = lut;
+    a.out = out;
+    a.lut_errors = lut_errors;
+    const auto s = static_cast<hipStream_t>(stream);
+    static_cast<void>(hipGetLastError());
+    const dim3 grid((q.rows + 127U) / 128U, q.heads, 1U);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (sparse_flash_kernel<kLutStage, true>), grid, dim3(256), 0, s, a);
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) throw std::runtime_error(std::string("h3 sparse attn: fused launch: ") + hipGetErrorString(e));
 }
 void launch_sparse_partials_small_stage_for_test(const Queries& q, const KeyBlock* blocks, const BlockLut* luts, unsigned nblocks, const Partials& p,
                                                  unsigned slot0, unsigned* lut_errors, void* stream) {

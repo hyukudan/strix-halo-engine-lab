@@ -1372,13 +1372,6 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
             rec(i, 1);
             const bool hook = opt.inject != Inject::none && static_cast<std::int64_t>(i) == opt.inject_block;
             const std::uint16_t* remote = nullptr;
-            if (staged) {
-                I.in_flight = true;
-                I.last_started = i;
-                const auto msg_tag = sl ? strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::raw_slots), 0xACU,
-                    sparse_id} : I.tag(i);
-                I.comm->start_staged(s, kv_bytes_wire, msg_tag);
-            }
             const auto finish_kv = [&] {
                 const auto f0 = std::chrono::steady_clock::now();
                 const void* raw_remote = nullptr;
@@ -1415,20 +1408,28 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
                 if (prune) {
                     I.in_flight = true;
                     prune->start_control(*I.comm, kcb + std::size_t{r0 / 64U} * kSW, Q, sparse_id, s);
-                } else if (role.world == 2U && !staged) {
+                } else if (role.world == 2U) {
                     const strix::dist::Tag stats_tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 0xAAU, sparse_id};
                     I.in_flight = true;
                     I.comm->start(s, st + std::size_t{role.block()} * 2U * kSW, 2U * kSW * sizeof(float), stats_tag);
                 }
                 spz::launch_query_centroids(I.q.as<std::uint16_t>(), kSW, geo, qi0, qi1, qbar, s);
-                if (role.world == 2U && !staged && !prune) {
+                if (role.world == 2U && !prune) {
                     I.comm->finish(s, st + std::size_t{role.peer_block()} * 2U * kSW);
                     I.in_flight = false;
                 }
                 pm(kpSparse);
             }
             if (role.world == 2U) {
-                if (!staged && !prune) I.start(par, i, i + 1U < nblocks ? kv_bytes_wire : 0U, kv_bytes_wire);
+                if (staged) {
+                    I.in_flight = true;
+                    I.last_started = i;
+                    const auto msg_tag = sl ? strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::raw_slots), 0xACU,
+                        sparse_id} : I.tag(i);
+                    I.comm->start_staged(s, kv_bytes_wire, msg_tag);
+                } else if (!prune) {
+                    I.start(par, i, i + 1U < nblocks ? kv_bytes_wire : 0U, kv_bytes_wire);
+                }
                 if (hook && opt.inject == Inject::throw_in_flight) {
                     I.injected = true;
                     throw InjectedFailure("injected failure in block " + std::to_string(i) + " with the exchange in flight");
@@ -1449,22 +1450,15 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
             pm(kpScans);
             if (sl) {
                 float* st = A->st.as<float>();
-                if (staged || prune) {
-                    // Same ordered reduction of the peer's centroids. With
-                    // mapped K/V derive them from received rows, otherwise
-                    // the pruned protocol already sent the centroids.
+                if (prune) {
+                    // The pruned protocol already sent peer centroids in its control message.
                     const auto peer = role.peer_block();
                     std::uint32_t j0, j1;
                     ktiles(peer, j0, j1);
                     auto* kc_peer = kcb + std::size_t{j0} * kSW;
                     auto* st_peer = st + std::size_t{peer} * 2U * kSW;
-                    if (prune) {
-                        prune->finish_control(*I.comm, kc_peer, s);
-                        I.in_flight = false;
-                    } else {
-                        finish_kv();
-                        spz::launch_key_centroids(remote, kSW, geo, j0, j1, kc_peer, s);
-                    }
+                    prune->finish_control(*I.comm, kc_peer, s);
+                    I.in_flight = false;
                     spz::launch_stats_partial(kc_peer, j1 - j0, st_peer, st_peer + kSW, s);
                 }
                 spz::launch_stats_finalize(st, st + kSW, st + 2U * kSW, st + 3U * kSW, geo.KT, A->mv.as<float>(), A->mv.as<float>() + kSW, s);
@@ -1514,11 +1508,9 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
                     spz::launch_sparse_partials(Q, &kb_peer, &peer_lut, 1, P, peer, A->lut_err.as<unsigned>(), sv,
                                                 prune->g.block[own].prefix);
                 } else if (sl) {
-                    if (!staged) {
-                        std::uint32_t j0, j1;
-                        ktiles(peer, j0, j1);
-                        spz::launch_key_centroids(remote, kSW, geo, j0, j1, kcb + std::size_t{j0} * kSW, s);
-                    }
+                    std::uint32_t j0, j1;
+                    ktiles(peer, j0, j1);
+                    spz::launch_key_centroids(remote, kSW, geo, j0, j1, kcb + std::size_t{j0} * kSW, s);
                     sparse_partial(peer, kb_peer);
                 } else {
                     attn::launch_partials(Q, &kb_peer, 1, P, peer, sv);

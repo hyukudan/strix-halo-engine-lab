@@ -262,10 +262,18 @@ inline unsigned plain_width(std::uint32_t rows, const Weights& w) {
     }();
     if (forced && w.n % static_cast<unsigned>(forced) == 0U) return static_cast<unsigned>(forced);
     if (w.n >= 16384U && rows >= 32768U) return 256U;
-    if (w.n <= 8192U && rows <= kNarrowRowsMax) return 64U;
+    if (w.n <= 8192U && rows <= kNarrowRowsMax && w.operand == Operand::int8_convrot) return 64U;
     return 128U;
 }
-inline unsigned tile_m(std::uint32_t rows) { return rows <= 2048U ? 128U : 256U; }
+inline unsigned tile_m(std::uint32_t rows) {
+    if (rows <= 2048U) return 128U;
+    if (rows <= 8192U) {
+        const std::uint32_t pad128 = (128U - (rows % 128U)) % 128U;
+        const std::uint32_t pad256 = (256U - (rows % 256U)) % 256U;
+        if (pad128 < pad256) return 128U;
+    }
+    return 256U;
+}
 }  // namespace detail
 
 inline void linear(const std::uint16_t* x, std::uint64_t x_ld, std::uint32_t rows, const Weights& w, Workspace& ws, std::uint16_t* y,
