@@ -119,6 +119,328 @@ __global__ void quantize_a8_rows_kernel(const float* __restrict__ src,
     }
 }
 
+// Fused pre-RMSNorm + per-row INT8 quantization + exact per-256-group INT32 sums.
+// Preserves op::norm's exact visit_row(batch=8) reduction order; bitwise identical to
+// op::norm + quantize_a8_rows.
+__global__ void norm_a8_rows_kernel(const float* __restrict__ x,
+                                    float* __restrict__ y,
+                                    const unsigned short* __restrict__ w_pre,
+                                    std::int8_t* __restrict__ dst_q8,
+                                    float* __restrict__ dst_scales,
+                                    int* __restrict__ dst_grp_sums,
+                                    unsigned width, float eps) {
+    __shared__ float smem[256];
+    namespace fp = weight::scalar_float;
+    const unsigned row = blockIdx.x;
+    const unsigned t = threadIdx.x;
+    const unsigned warp = t >> 5U;
+    const unsigned lane = t & 31U;
+    const std::size_t base = std::size_t{row} * width;
+
+    float s = 0.0f;
+    unsigned j = t;
+    for (; j + 7U * 256U < width; j += 8U * 256U) {
+        float vals[8];
+#pragma unroll
+        for (unsigned k = 0U; k < 8U; ++k) vals[k] = x[base + j + k * 256U];
+#pragma unroll
+        for (unsigned k = 0U; k < 8U; ++k) s += vals[k] * vals[k];
+    }
+    for (; j < width; j += 256U) { float v = x[base + j]; s += v * v; }
+    smem[t] = s;
+    __syncthreads();
+    for (unsigned d = 128U; d >= 32U; d >>= 1U) {
+        if (t < d) smem[t] += smem[t + d];
+        __syncthreads();
+    }
+    if (t < 32U) {
+        float v = smem[t];
+        for (unsigned d = 16U; d; d >>= 1U) v += __shfl_down_sync(0xffffffffU, v, d);
+        if (t == 0U) smem[0] = v;
+    }
+    __syncthreads();
+    const float inv = 1.0f / sqrtf(smem[0] / width + eps);
+
+    float peak = 0.0f;
+    j = t;
+    for (; j + 7U * 256U < width; j += 8U * 256U) {
+        float vx[8], vw[8];
+#pragma unroll
+        for (unsigned k = 0U; k < 8U; ++k) {
+            unsigned idx = j + k * 256U;
+            vx[k] = x[base + idx];
+            vw[k] = fp::u2f(unsigned(w_pre[idx]) << 16U) + 1.0f;
+        }
+#pragma unroll
+        for (unsigned k = 0U; k < 8U; ++k) {
+            float yn = fp::bf16_round(vx[k] * inv * vw[k]);
+            y[base + j + k * 256U] = yn;
+            peak = fmaxf(peak, fabsf(yn));
+        }
+    }
+    for (; j < width; j += 256U) {
+        float vw = fp::u2f(unsigned(w_pre[j]) << 16U) + 1.0f;
+        float yn = fp::bf16_round(x[base + j] * inv * vw);
+        y[base + j] = yn;
+        peak = fmaxf(peak, fabsf(yn));
+    }
+    peak = warp_max_a8(peak);
+    __syncthreads();
+    if (lane == 0U) smem[warp] = peak;
+    __syncthreads();
+    if (warp == 0U) {
+        float m = (lane < 8U) ? smem[lane] : 0.0f;
+        for (unsigned d = 4U; d > 0U; d >>= 1U)
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffU, m, d));
+        if (lane == 0U) {
+            float sc = __half2float(__float2half(fmaxf(m / 127.0f, 0x1p-24f)));
+            smem[0] = sc;
+            dst_scales[row] = sc;
+        }
+    }
+    __syncthreads();
+
+    const float scale = smem[0];
+    const unsigned num_groups = width >> 8U;
+    const float4* row_src = reinterpret_cast<const float4*>(y + base);
+    char4* row_dst = reinterpret_cast<char4*>(dst_q8 + base);
+    int* row_gs = dst_grp_sums + std::size_t{row} * num_groups;
+    auto q_one = [&](float v) -> int {
+        return static_cast<int>(fminf(127.0f, fmaxf(-127.0f, nearbyintf(v / scale))));
+    };
+    for (unsigned g = warp; g < num_groups; g += 8U) {
+        const unsigned base4 = g * 64U;
+        float4 a = row_src[base4 + lane];
+        float4 b = row_src[base4 + 32U + lane];
+        int ax = q_one(a.x), ay = q_one(a.y), az = q_one(a.z), aw = q_one(a.w);
+        int bx = q_one(b.x), by = q_one(b.y), bz = q_one(b.z), bw = q_one(b.w);
+        row_dst[base4 + lane] = make_char4(static_cast<signed char>(ax), static_cast<signed char>(ay),
+                                           static_cast<signed char>(az), static_cast<signed char>(aw));
+        row_dst[base4 + 32U + lane] = make_char4(static_cast<signed char>(bx), static_cast<signed char>(by),
+                                                 static_cast<signed char>(bz), static_cast<signed char>(bw));
+        int sum = warp_sum_a8((ax + ay + az + aw) + (bx + by + bz + bw));
+        if (lane == 0U) row_gs[g] = sum;
+    }
+}
+
+// Fused post-norm residual + next pre-norm + INT8 A8 quantization + per-256-group sums.
+// Bitwise identical to op::norm(post) + op::norm(pre) + quantize_a8_rows.
+__global__ void norm_residual_prenorm_a8_rows_kernel(float* __restrict__ y,
+                                                     float* __restrict__ x,
+                                                     const unsigned short* __restrict__ w_post,
+                                                     const unsigned short* __restrict__ w_pre,
+                                                     std::int8_t* __restrict__ dst_q8,
+                                                     float* __restrict__ dst_scales,
+                                                     int* __restrict__ dst_grp_sums,
+                                                     unsigned width, float eps_post, float eps_pre,
+                                                     unsigned* __restrict__ clear_row_max = nullptr) {
+    __shared__ float smem[256];
+    namespace fp = weight::scalar_float;
+    const unsigned row = blockIdx.x;
+    const unsigned t = threadIdx.x;
+    const unsigned warp = t >> 5U;
+    const unsigned lane = t & 31U;
+    const std::size_t base = std::size_t{row} * width;
+    if (clear_row_max && t == 0U) clear_row_max[row] = 0U;
+
+    float s1 = 0.0f;
+    unsigned j = t;
+    for (; j + 7U * 256U < width; j += 8U * 256U) {
+        float vals[8];
+#pragma unroll
+        for (unsigned k = 0U; k < 8U; ++k) vals[k] = y[base + j + k * 256U];
+#pragma unroll
+        for (unsigned k = 0U; k < 8U; ++k) s1 += vals[k] * vals[k];
+    }
+    for (; j < width; j += 256U) { float v = y[base + j]; s1 += v * v; }
+    smem[t] = s1;
+    __syncthreads();
+    for (unsigned d = 128U; d >= 32U; d >>= 1U) {
+        if (t < d) smem[t] += smem[t + d];
+        __syncthreads();
+    }
+    if (t < 32U) {
+        float v = smem[t];
+        for (unsigned d = 16U; d; d >>= 1U) v += __shfl_down_sync(0xffffffffU, v, d);
+        if (t == 0U) smem[0] = v;
+    }
+    __syncthreads();
+    const float inv1 = 1.0f / sqrtf(smem[0] / width + eps_post);
+
+    float s2 = 0.0f;
+    j = t;
+    for (; j + 7U * 256U < width; j += 8U * 256U) {
+        float vy[8], vw[8], vx[8];
+#pragma unroll
+        for (unsigned k = 0U; k < 8U; ++k) {
+            unsigned idx = j + k * 256U;
+            vy[k] = y[base + idx];
+            vw[k] = fp::u2f(unsigned(w_post[idx]) << 16U) + 1.0f;
+            vx[k] = x[base + idx];
+        }
+#pragma unroll
+        for (unsigned k = 0U; k < 8U; ++k) {
+            float xn = fp::bf16_round(vx[k] + fp::bf16_round(vy[k] * inv1 * vw[k]));
+            x[base + j + k * 256U] = xn;
+            s2 += xn * xn;
+        }
+    }
+    for (; j < width; j += 256U) {
+        float vw = fp::u2f(unsigned(w_post[j]) << 16U) + 1.0f;
+        float xn = fp::bf16_round(x[base + j] + fp::bf16_round(y[base + j] * inv1 * vw));
+        x[base + j] = xn;
+        s2 += xn * xn;
+    }
+    __syncthreads();
+    smem[t] = s2;
+    __syncthreads();
+    for (unsigned d = 128U; d >= 32U; d >>= 1U) {
+        if (t < d) smem[t] += smem[t + d];
+        __syncthreads();
+    }
+    if (t < 32U) {
+        float v = smem[t];
+        for (unsigned d = 16U; d; d >>= 1U) v += __shfl_down_sync(0xffffffffU, v, d);
+        if (t == 0U) smem[0] = v;
+    }
+    __syncthreads();
+    const float inv2 = 1.0f / sqrtf(smem[0] / width + eps_pre);
+
+    float peak = 0.0f;
+    j = t;
+    for (; j + 7U * 256U < width; j += 8U * 256U) {
+        float vx[8], vw[8];
+#pragma unroll
+        for (unsigned k = 0U; k < 8U; ++k) {
+            unsigned idx = j + k * 256U;
+            vx[k] = x[base + idx];
+            vw[k] = fp::u2f(unsigned(w_pre[idx]) << 16U) + 1.0f;
+        }
+#pragma unroll
+        for (unsigned k = 0U; k < 8U; ++k) {
+            float yn = fp::bf16_round(vx[k] * inv2 * vw[k]);
+            y[base + j + k * 256U] = yn;
+            peak = fmaxf(peak, fabsf(yn));
+        }
+    }
+    for (; j < width; j += 256U) {
+        float vw = fp::u2f(unsigned(w_pre[j]) << 16U) + 1.0f;
+        float yn = fp::bf16_round(x[base + j] * inv2 * vw);
+        y[base + j] = yn;
+        peak = fmaxf(peak, fabsf(yn));
+    }
+    peak = warp_max_a8(peak);
+    __syncthreads();
+    if (lane == 0U) smem[warp] = peak;
+    __syncthreads();
+    if (warp == 0U) {
+        float m = (lane < 8U) ? smem[lane] : 0.0f;
+        for (unsigned d = 4U; d > 0U; d >>= 1U)
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffU, m, d));
+        if (lane == 0U) {
+            float sc = __half2float(__float2half(fmaxf(m / 127.0f, 0x1p-24f)));
+            smem[0] = sc;
+            dst_scales[row] = sc;
+        }
+    }
+    __syncthreads();
+
+    const float scale = smem[0];
+    const unsigned num_groups = width >> 8U;
+    const float4* row_src = reinterpret_cast<const float4*>(y + base);
+    char4* row_dst = reinterpret_cast<char4*>(dst_q8 + base);
+    int* row_gs = dst_grp_sums + std::size_t{row} * num_groups;
+    auto q_one = [&](float v) -> int {
+        return static_cast<int>(fminf(127.0f, fmaxf(-127.0f, nearbyintf(v / scale))));
+    };
+    for (unsigned g = warp; g < num_groups; g += 8U) {
+        const unsigned base4 = g * 64U;
+        float4 a = row_src[base4 + lane];
+        float4 b = row_src[base4 + 32U + lane];
+        int ax = q_one(a.x), ay = q_one(a.y), az = q_one(a.z), aw = q_one(a.w);
+        int bx = q_one(b.x), by = q_one(b.y), bz = q_one(b.z), bw = q_one(b.w);
+        row_dst[base4 + lane] = make_char4(static_cast<signed char>(ax), static_cast<signed char>(ay),
+                                           static_cast<signed char>(az), static_cast<signed char>(aw));
+        row_dst[base4 + 32U + lane] = make_char4(static_cast<signed char>(bx), static_cast<signed char>(by),
+                                                 static_cast<signed char>(bz), static_cast<signed char>(bw));
+        int sum = warp_sum_a8((ax + ay + az + aw) + (bx + by + bz + bw));
+        if (lane == 0U) row_gs[g] = sum;
+    }
+}
+
+// Multi-CTA SwiGLU + exact deterministic atomicMax row peak (positive IEEE754 bits).
+// Grid: (ceil(width / 1024), rows), Block: 256. Caller must ensure row_max_bits[0..rows) == 0.
+__global__ void swiglu_rowmax_kernel(float* __restrict__ gate,
+                                     const float* __restrict__ up,
+                                     unsigned* __restrict__ row_max_bits,
+                                     unsigned width) {
+    __shared__ float smem[8];
+    namespace fp = weight::scalar_float;
+    const unsigned tid = threadIdx.x;
+    const unsigned warp = tid >> 5U;
+    const unsigned lane = tid & 31U;
+    const unsigned row = blockIdx.y;
+    const unsigned vec4_w = width >> 2U;
+    const unsigned i = blockIdx.x * 256U + tid;
+    float local_max = 0.0f;
+    if (i < vec4_w) {
+        float4* gv = reinterpret_cast<float4*>(gate) + std::size_t{row} * vec4_w;
+        const float4* uv = reinterpret_cast<const float4*>(up) + std::size_t{row} * vec4_w;
+        const float4 g = gv[i], u = uv[i];
+        auto act = [](float a, float b) -> float {
+            return fp::bf16_round(a / (1.0f + expf(-a)) * b);
+        };
+        const float4 out{act(g.x, u.x), act(g.y, u.y), act(g.z, u.z), act(g.w, u.w)};
+        gv[i] = out;
+        local_max = fmaxf(fmaxf(fabsf(out.x), fabsf(out.y)), fmaxf(fabsf(out.z), fabsf(out.w)));
+    }
+    local_max = warp_max_a8(local_max);
+    if (lane == 0U) smem[warp] = local_max;
+    __syncthreads();
+    if (warp == 0U) {
+        float m = (lane < 8U) ? smem[lane] : 0.0f;
+        for (unsigned d = 4U; d > 0U; d >>= 1U)
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffU, m, d));
+        if (lane == 0U && m > 0.0f) atomicMax(row_max_bits + row, __float_as_uint(m));
+    }
+}
+
+// Multi-CTA A8 quantization from precomputed row_max_bits (1 warp per 256-elem group).
+// Grid: (ceil((width / 256) / 8), rows), Block: 256. Bitwise identical to quantize_a8_rows.
+__global__ void quantize_a8_from_max_kernel(const float* __restrict__ src,
+                                            const unsigned* __restrict__ row_max_bits,
+                                            std::int8_t* __restrict__ dst_q8,
+                                            float* __restrict__ dst_scales,
+                                            int* __restrict__ dst_grp_sums,
+                                            unsigned width) {
+    const unsigned row = blockIdx.y;
+    const unsigned warp = threadIdx.x >> 5U;
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned g = blockIdx.x * 8U + warp;
+    const unsigned num_groups = width >> 8U;
+    if (g >= num_groups) return;
+    const float m = __uint_as_float(row_max_bits[row]);
+    const float scale = __half2float(__float2half(fmaxf(m / 127.0f, 0x1p-24f)));
+    if (g == 0U && lane == 0U) dst_scales[row] = scale;
+    const float4* row_src = reinterpret_cast<const float4*>(src + std::size_t{row} * width);
+    char4* row_dst = reinterpret_cast<char4*>(dst_q8 + std::size_t{row} * width);
+    int* row_gs = dst_grp_sums + std::size_t{row} * num_groups;
+    auto q_one = [&](float v) -> int {
+        return static_cast<int>(fminf(127.0f, fmaxf(-127.0f, nearbyintf(v / scale))));
+    };
+    const unsigned base4 = g * 64U;
+    float4 a = row_src[base4 + lane];
+    float4 b = row_src[base4 + 32U + lane];
+    int ax = q_one(a.x), ay = q_one(a.y), az = q_one(a.z), aw = q_one(a.w);
+    int bx = q_one(b.x), by = q_one(b.y), bz = q_one(b.z), bw = q_one(b.w);
+    row_dst[base4 + lane] = make_char4(static_cast<signed char>(ax), static_cast<signed char>(ay),
+                                       static_cast<signed char>(az), static_cast<signed char>(aw));
+    row_dst[base4 + 32U + lane] = make_char4(static_cast<signed char>(bx), static_cast<signed char>(by),
+                                             static_cast<signed char>(bz), static_cast<signed char>(bw));
+    int sum = warp_sum_a8((ax + ay + az + aw) + (bx + by + bz + bw));
+    if (lane == 0U) row_gs[g] = sum;
+}
+
 // Software-pipelined INT8 Tensor Core m16n8k32 kernel for INT4 weights x A8 activations.
 // Each warp computes 16 output channels x (8 * Fragments) activation rows.
 // `SplitK` warps collaborate along the 256-element K groups inside a single CTA
@@ -316,6 +638,38 @@ inline void quantize_a8_rows(const float* src, std::int8_t* dst_q8, float* dst_s
         src, dst_q8, dst_scales, dst_grp_sums, width);
 }
 
+inline void norm_a8_rows(const float* x, float* y, const unsigned short* w_pre,
+                         std::int8_t* dst_q8, float* dst_scales, int* dst_grp_sums,
+                         unsigned width, float eps, unsigned rows, cudaStream_t stream) {
+    a8_detail::norm_a8_rows_kernel<<<rows, 256U, 0U, stream>>>(
+        x, y, w_pre, dst_q8, dst_scales, dst_grp_sums, width, eps);
+}
+
+inline void norm_residual_prenorm_a8_rows(float* y, float* x,
+                                          const unsigned short* w_post,
+                                          const unsigned short* w_pre,
+                                          std::int8_t* dst_q8, float* dst_scales, int* dst_grp_sums,
+                                          unsigned width, float eps_post, float eps_pre,
+                                          unsigned rows, cudaStream_t stream,
+                                          unsigned* clear_row_max = nullptr) {
+    a8_detail::norm_residual_prenorm_a8_rows_kernel<<<rows, 256U, 0U, stream>>>(
+        y, x, w_post, w_pre, dst_q8, dst_scales, dst_grp_sums, width, eps_post, eps_pre, clear_row_max);
+}
+
+inline void swiglu_a8_rows(float* gate, const float* up,
+                           unsigned* row_max_bits,
+                           std::int8_t* dst_q8, float* dst_scales, int* dst_grp_sums,
+                           unsigned width, unsigned rows, cudaStream_t stream,
+                           bool zero_max = false) {
+    if (zero_max) cudaMemsetAsync(row_max_bits, 0, rows * sizeof(unsigned), stream);
+    const unsigned bx = ((width >> 2U) + 255U) / 256U;
+    const unsigned qx = ((width >> 8U) + 7U) / 8U;
+    a8_detail::swiglu_rowmax_kernel<<<dim3(bx, rows), 256U, 0U, stream>>>(
+        gate, up, row_max_bits, width);
+    a8_detail::quantize_a8_from_max_kernel<<<dim3(qx, rows), 256U, 0U, stream>>>(
+        gate, row_max_bits, dst_q8, dst_scales, dst_grp_sums, width);
+}
+
 // Dispatch software-pipelined W4A8 INT8 Tensor Core GEMM for R >= 1.
 // Requires n % 64 == 0, k % (256 * parts) == 0, parts in {1, 2}, rows >= 1.
 // SplitK depends only on (n, k) so every row r in [0, rows) is bit-identical across all rows.
@@ -331,6 +685,12 @@ inline void project_fractional_a8(const unsigned* codes, const __half* scales,
         if (rows <= 8U)
             a8_detail::int4_mma_s8_rows<8U, 1U, 8U, true><<<dim3(n / 16U, 1U), 256U, 0U, stream>>>(
                 codes, scales, offsets, x_q8, x_scales, x_grp_sums, output, n, k, rows, parts);
+        else if (rows <= 16U)
+            a8_detail::int4_mma_s8_rows<8U, 2U, 8U, true><<<dim3(n / 16U, 1U), 256U, 0U, stream>>>(
+                codes, scales, offsets, x_q8, x_scales, x_grp_sums, output, n, k, rows, parts);
+        else if (rows <= 24U)
+            a8_detail::int4_mma_s8_rows<8U, 3U, 8U, true><<<dim3(n / 16U, 1U), 256U, 0U, stream>>>(
+                codes, scales, offsets, x_q8, x_scales, x_grp_sums, output, n, k, rows, parts);
         else
             a8_detail::int4_mma_s8_rows<8U, 2U, 8U, true><<<dim3(n / 16U, grid_y), 256U, 0U, stream>>>(
                 codes, scales, offsets, x_q8, x_scales, x_grp_sums, output, n, k, rows, parts);
@@ -338,12 +698,24 @@ inline void project_fractional_a8(const unsigned* codes, const __half* scales,
         if (rows <= 8U)
             a8_detail::int4_mma_s8_rows<4U, 1U, 4U, true><<<dim3(n / 16U, 1U), 128U, 0U, stream>>>(
                 codes, scales, offsets, x_q8, x_scales, x_grp_sums, output, n, k, rows, parts);
+        else if (rows <= 16U)
+            a8_detail::int4_mma_s8_rows<4U, 2U, 4U, true><<<dim3(n / 16U, 1U), 128U, 0U, stream>>>(
+                codes, scales, offsets, x_q8, x_scales, x_grp_sums, output, n, k, rows, parts);
+        else if (rows <= 24U)
+            a8_detail::int4_mma_s8_rows<4U, 3U, 4U, true><<<dim3(n / 16U, 1U), 128U, 0U, stream>>>(
+                codes, scales, offsets, x_q8, x_scales, x_grp_sums, output, n, k, rows, parts);
         else
             a8_detail::int4_mma_s8_rows<4U, 2U, 4U, true><<<dim3(n / 16U, grid_y), 128U, 0U, stream>>>(
                 codes, scales, offsets, x_q8, x_scales, x_grp_sums, output, n, k, rows, parts);
     } else {
         if (rows <= 8U)
             a8_detail::int4_mma_s8_rows<4U, 1U, 1U, true><<<dim3(n / 64U, 1U), 128U, 0U, stream>>>(
+                codes, scales, offsets, x_q8, x_scales, x_grp_sums, output, n, k, rows, parts);
+        else if (rows <= 16U)
+            a8_detail::int4_mma_s8_rows<4U, 2U, 1U, true><<<dim3(n / 64U, 1U), 128U, 0U, stream>>>(
+                codes, scales, offsets, x_q8, x_scales, x_grp_sums, output, n, k, rows, parts);
+        else if (rows <= 24U)
+            a8_detail::int4_mma_s8_rows<4U, 3U, 1U, true><<<dim3(n / 64U, 1U), 128U, 0U, stream>>>(
                 codes, scales, offsets, x_q8, x_scales, x_grp_sums, output, n, k, rows, parts);
         else
             a8_detail::int4_mma_s8_rows<4U, 2U, 1U, true><<<dim3(n / 64U, grid_y), 128U, 0U, stream>>>(

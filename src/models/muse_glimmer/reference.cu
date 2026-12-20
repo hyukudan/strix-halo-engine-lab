@@ -49,13 +49,13 @@ namespace fp = weight::scalar_float;
 namespace df = spec::dflash;
 using Vec = std::vector<float>;
 using Tokens = std::vector<std::uint32_t>;
-constexpr unsigned hidden = 6656, vocab = 202048, block = 16;
+constexpr unsigned hidden = 6656, vocab = 202048, max_block = kMaxDraftBlock;
 #if defined(STRIX_PACKED_ROWS_SM120) || defined(__HIPCC__)
 constexpr unsigned prompt_tile = 1024;
 #else
 constexpr unsigned prompt_tile = 256;
 #endif
-constexpr unsigned scratch = moe_prompt_pass::reserved_rows(prompt_tile+16,prompt_tile);
+constexpr unsigned scratch = moe_prompt_pass::reserved_rows(prompt_tile+max_block,prompt_tile);
 constexpr auto root = "model.language_model.";
 
 void transfer(void* dst, const void* src, std::size_t bytes, gpu::CopyKind kind) {
@@ -171,7 +171,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
         explicit DraftView(const DraftWeights& w) : weights(w) {}
         std::span<const float> tensor(const std::string& name) const override { return weights.tensor(name); }
     };
-    gpu::Buffer<float> input_{scratch*33280}, output_{block*vocab};
+    gpu::Buffer<float> input_{scratch*33280}, output_{max_block*vocab};
     std::unique_ptr<gpu::Buffer<std::uint16_t>> splice_buf_;
     std::size_t splice_cap_ = 0;
     gpu::StreamOwner stream_;
@@ -234,8 +234,8 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
         Vec host(total);
         gpu::StreamDrainOnError drain(stream,poisoned_);
         gpu::copy(input_.data(),x.data(),x.size()*sizeof(float),gpu::host_to_device,stream);
-        if ((rows==1 || rows==block) &&
-            graphs_[{names.front(),rows}].try_launch_resident(stream,rows,launch,block)) ++graph_launches_;
+        if ((rows==1 || rows==block_) &&
+            graphs_[{names.front(),rows}].try_launch_resident(stream,rows,launch,block_)) ++graph_launches_;
         else launch();
         gpu::copy(host.data(),output_.data(),host.size()*sizeof(float),gpu::device_to_host,stream);
         gpu::synchronize(stream);
@@ -312,7 +312,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
     }
     std::uint32_t vocab_out() const override { return vocab; }
     void head(std::span<const float> x, std::uint32_t rows, std::span<float> logits) override {
-        if (!rows || rows>block || x.size()!=rows*hidden || logits.size()!=rows*vocab)
+        if (!rows || rows>block_ || x.size()!=rows*hidden || logits.size()!=rows*vocab)
             throw std::invalid_argument("Muse head dimensions");
         const auto raw = project("lm_head",Vec(x.begin(),x.end()),rows);
         std::copy(raw.begin(),raw.end(),logits.begin());
@@ -355,23 +355,24 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
         gpu::Buffer<std::int8_t> a8_q8;
         gpu::Buffer<float> a8_scales;
         gpu::Buffer<int> a8_grp_sums;
+        gpu::Buffer<unsigned> a8_row_max;
         // The combined graph writes draft IDs into the command buffer. Keep
         // it distinct from a target-only replay at the same width.
-        std::array<gpu::BasicStepGraph<>,block> partial_verify, partial_speculative;
+        std::array<gpu::BasicStepGraph<>,max_block> partial_verify, partial_speculative;
 #endif
-        static std::size_t fragment_floats(unsigned rows, unsigned slots, bool wmma) {
+        static std::size_t fragment_floats(unsigned rows, unsigned slots, unsigned block_rows, bool wmma) {
             if (!wmma) return 0;
             std::size_t need = std::size_t{rows} * hidden * 5;
 #if defined(__HIPCC__)
-            need = std::max(need, std::size_t{32} * slots * block * strix::exec::dense_step::gate_workspace);
+            need = std::max(need, std::size_t{32} * slots * block_rows * strix::exec::dense_step::gate_workspace);
 #else
-            (void)slots;
+            (void)slots; (void)block_rows;
 #endif
             return need;
         }
-        explicit Workspace(unsigned length, bool draft, bool wmma, bool tensor=false, bool sharded_draft=false, unsigned slots=1)
+        explicit Workspace(unsigned length, bool draft, bool wmma, bool tensor=false, bool sharded_draft=false, unsigned slots=1, unsigned block_rows=16U)
             : num_slots(slots),
-              max_rows(std::max(scratch, slots*block)),
+              max_rows(std::max(scratch, slots*block_rows)),
               capacity(length),
               slot_kv_stride((39ULL*(2048+scratch)+13ULL*length)*512ULL),
               slot_draft_stride(draft ? 5ULL*(2048+scratch)*(sharded_draft?1024ULL:2048ULL) : 0ULL),
@@ -381,23 +382,24 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
               q(std::size_t{max_rows}*4096), k(std::size_t{max_rows}*1024),
               v(std::size_t{max_rows}*1024), gate(std::size_t{max_rows}*19968),
               up(std::size_t{max_rows}*19968), taps(std::size_t{max_rows}*hidden*5),
-              filtered(std::size_t{max_rows}*hidden), delta(std::size_t{slots}*block*1664),
-              selector(std::size_t{slots}*block*256), unary(std::size_t{slots}*block*16),
-              candidates(std::size_t{slots}*block*16), failure(1),
-              chunk_scores(std::size_t{slots}*15*df::packed::chunks*16),
-              chunk_ids(std::size_t{slots}*15*df::packed::chunks*16),
-              edges(15*16*16),
+              filtered(std::size_t{max_rows}*hidden), delta(std::size_t{slots}*block_rows*1664),
+              selector(std::size_t{slots}*block_rows*256), unary(std::size_t{slots}*block_rows*16),
+              candidates(std::size_t{slots}*block_rows*16), failure(1),
+              chunk_scores(std::size_t{slots}*(block_rows-1)*df::packed::chunks*16),
+              chunk_ids(std::size_t{slots}*(block_rows-1)*df::packed::chunks*16),
+              edges(std::size_t{block_rows-1}*16*16),
               batch_input(slots>1 && max_rows>scratch ? std::size_t{max_rows}*33280 : 0ULL),
-              batch_output(slots>1 ? std::size_t{slots}*block*vocab : 0ULL),
-              fragments(fragment_floats(max_rows,slots,wmma)),
+              batch_output(slots>1 ? std::size_t{slots}*block_rows*vocab : 0ULL),
+              fragments(fragment_floats(max_rows,slots,block_rows,wmma)),
               draft_cache(draft ? std::size_t{slots}*slot_draft_stride : 0ULL),
               kv(std::size_t{slots}*slot_kv_stride)
 #ifdef STRIX_PACKED_ROWS_SM120
-            , partial(tensor ? 32ULL*slots*block*strix::cuda::core::sm120::kv_splits : 0ULL)
-            , a8_max_rows(tensor ? std::max<std::size_t>(std::size_t{slots}*block, 128ULL) : 0ULL)
+            , partial(tensor ? 32ULL*slots*block_rows*strix::cuda::core::sm120::kv_splits : 0ULL)
+            , a8_max_rows(tensor ? std::max<std::size_t>(std::size_t{slots}*block_rows, 128ULL) : 0ULL)
             , a8_q8(a8_max_rows * 19968ULL)
             , a8_scales(a8_max_rows)
             , a8_grp_sums(a8_max_rows * (19968ULL/256ULL))
+            , a8_row_max(a8_max_rows)
 #endif
             { (void)tensor; }
     };
@@ -406,6 +408,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
     std::map<std::string,float> draft_scales_;
     bool device_target_ = false, direct_ = false, adaptive_ = false, wide_ = false, tensor_ = false;
     bool wmma_ = false, sharded_draft_ = false;
+    unsigned block_ = 16U;
 #if defined(__HIPCC__)
     unsigned prefill_tile_ = 256U;
     bool int8_wire_ = false;
@@ -493,7 +496,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             if (ids[r]>=vocab) throw std::invalid_argument("Muse token");
             cmd[r+1]=ids[r];
         }
-        Tokens result((rows>block ? 1U : rows)+unsigned(proposals));
+        Tokens result((rows>block_ ? 1U : rows)+unsigned(proposals));
         if (proposals) std::fill(cmd.begin()+2,cmd.end(),draft_config_.mask_token);
         gpu::StreamDrainOnError drain(stream,poisoned_);
         gpu::copy(w.command.data(),cmd.data(),sizeof(cmd),gpu::host_to_device,stream);
@@ -520,7 +523,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             if (tensor_ && nv && !global) global=0x1p-8F;
             if (global>0 && n%64==0 && width%64==0) {
                 auto packed=reinterpret_cast<unsigned char*>(input_.data());
-                auto blocks=packed+count*width/2;
+                auto blocks=packed+std::size_t{count}*width/2;
                 if (!reuse) strix::cuda::core::nvfp4::sm120::pack_groups<<<(count*width/2+127)/128,128,0,stream>>>(
                     src,packed,blocks,count*width/2,global);
                 if (lt_ && lt_->project(matrix.tensor(name+".weight").data(),
@@ -539,8 +542,8 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             float* partial=dst;
 #if defined(__HIPCC__)
             const unsigned parts=split && !peer_ ? 2 : 1;
-            const bool int8_wire=distributed && count>block && int8_wire_ && (count*n)%256==0;
-            const bool compact_wire=int8_wire || (distributed && count>block && (count*n)%512==0);
+            const bool int8_wire=distributed && count>block_ && int8_wire_ && (count*n)%256==0;
+            const bool compact_wire=int8_wire || (distributed && count>block_ && (count*n)%512==0);
             const bool use_wmma=!nv && wmma_ && count>0 && n%64==0 && width%(256*parts)==0;
             const unsigned wire_floats=int8_wire ? dist::int8_g256_floats(count*n)
                                      : compact_wire ? (count*n/2U) : (count*n);
@@ -745,7 +748,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             if (target) op::norm<<<count,256,0,stream>>>(x,x,nullptr,hidden,1e-5F,false,false,1);
         };
         auto assistant_step = [&](bool context) {
-            const unsigned count=context?rows:block;
+            const unsigned count=context?rows:block_;
 #if defined(__HIPCC__)
             const bool shard=sharded_draft_;
 #else
@@ -771,7 +774,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             if (context) {
 #if defined(__HIPCC__)
                 if (shard) {
-                    const bool fc_bf16 = count > block && (count * (hidden / 2)) % 512 == 0;
+                    const bool fc_bf16 = count > block_ && (count * (hidden / 2)) % 512 == 0;
                     if (fc_bf16) {
                         project_draft("fc",w.taps.data(),y,5*hidden,hidden/2);
                         dist::pack_bf16<<<(count*(hidden/4))/256,256,0,stream>>>(y,mapped_->local());
@@ -789,15 +792,21 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                 project_draft("fc",w.taps.data(),x,5*hidden,hidden);
                 normalize_draft("hidden_norm",x,y);
             } else {
-                embed_device(block,false);
+                embed_device(block_,false);
             }
             constexpr unsigned slots=2048+scratch;
+            const bool reuse_draft = (wmma_ && !nv) ||
+#ifdef STRIX_PACKED_ROWS_SM120
+                (tensor_ && (nv || (!peer_ && count <= w.a8_max_rows)));
+#else
+                false;
+#endif
             for (unsigned l=0; l<5; ++l) {
                 auto prefix="layers."+std::to_string(l)+".";
                 auto att=prefix+"self_attn.";
                 auto conv = [&](const std::string& key, bool post) {
                     if (!post) dense(key+"kernel_projection.weight",y,w.delta.data(),1664);
-                    df::packed::filter<<<block*hidden/256,256,0,stream>>>(
+                    df::packed::filter<<<block_*hidden/256,256,0,stream>>>(
                         {y,bits(key+"base_kernel"),w.delta.data(),w.filtered.data(),hidden,2,16,unsigned(post)},
                         post?x:nullptr);
                 };
@@ -809,8 +818,8 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                     project_draft(att+"q_proj",src,w.q.data(),hidden,d_heads*128);
                     normalize_draft(att+"q_norm",w.q.data(),w.q.data(),d_heads);
                 }
-                project_draft(att+"k_proj",src,w.k.data(),hidden,d_kv*128,false,!context && (wmma_ || tensor_) && !nv);
-                project_draft(att+"v_proj",src,w.v.data(),hidden,d_kv*128,false,(wmma_ || tensor_) && !nv);
+                project_draft(att+"k_proj",src,w.k.data(),hidden,d_kv*128,false,!context && reuse_draft);
+                project_draft(att+"v_proj",src,w.v.data(),hidden,d_kv*128,false,reuse_draft);
                 normalize_draft(att+"k_norm",w.k.data(),w.k.data(),d_kv);
                 auto cache=w.draft_cache.data()+l*slots*(d_kv*256);
                 unsigned heads=context?0:d_heads;
@@ -820,25 +829,42 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
 #if defined(__HIPCC__)
                 if (wmma_)
                     op::split_gate(w.q.data(),nullptr,cache,w.command.data(),slots,2048,
-                        d_heads,d_kv,block,w.fragments.data(),stream,block);
+                        d_heads,d_kv,block_,w.fragments.data(),stream,block_);
                 else
 #endif
 #ifdef STRIX_PACKED_ROWS_SM120
                 if (tensor_)
                     strix::cuda::core::sm120::split_attention(w.q.data(),nullptr,cache,w.command.data(),
-                        slots,2048,d_heads,d_kv,block,block,w.partial.data(),stream);
+                        slots,2048,d_heads,d_kv,block_,block_,w.partial.data(),stream);
                 else
 #endif
-                op::causal_gate<<<dim3(d_heads,block),32,0,stream>>>(w.q.data(),nullptr,cache,
-                    w.command.data(),slots,2048,d_heads,d_kv,block);
+                op::causal_gate<<<dim3(d_heads,block_),32,0,stream>>>(w.q.data(),nullptr,cache,
+                    w.command.data(),slots,2048,d_heads,d_kv,block_);
                 project_draft(att+"o_proj",w.q.data(),y,d_heads*128,hidden,shard);
                 conv(prefix+"attention_conv.",true);
                 normalize_draft(prefix+"post_attention_layernorm",x,y);
                 conv(prefix+"mlp_conv.",false);
                 project_draft(prefix+"mlp.gate_proj",src,w.gate.data(),hidden,d_ff);
-                project_draft(prefix+"mlp.up_proj",src,w.up.data(),hidden,d_ff,false,(wmma_ || tensor_) && !nv);
-                op::swiglu<<<block*d_ff/256,256,0,stream>>>(w.gate.data(),w.up.data());
-                project_draft(prefix+"mlp.down_proj",w.gate.data(),y,d_ff,hidden,shard);
+                project_draft(prefix+"mlp.up_proj",src,w.up.data(),hidden,d_ff,false,reuse_draft);
+#ifdef STRIX_PACKED_ROWS_SM120
+                if (tensor_ && nv) {
+                    auto packed_p=reinterpret_cast<unsigned char*>(input_.data());
+                    auto blocks_p=packed_p+std::size_t{block_}*d_ff/2;
+                    strix::cuda::core::nvfp4::sm120::swiglu_pack_groups<<<(block_*d_ff/2+127)/128,128,0,stream>>>(
+                        w.gate.data(),w.up.data(),packed_p,blocks_p,block_*d_ff/2,0x1p-8F);
+                    project_draft(prefix+"mlp.down_proj",w.gate.data(),y,d_ff,hidden,shard,true);
+                } else if (tensor_ && !nv && !peer_ && block_ <= w.a8_max_rows) {
+                    strix::cuda::core::nvfp4::sm120::swiglu_a8_rows(
+                        w.gate.data(),w.up.data(),w.a8_row_max.data(),
+                        w.a8_q8.data(),w.a8_scales.data(),w.a8_grp_sums.data(),
+                        d_ff,block_,stream,true);
+                    project_draft(prefix+"mlp.down_proj",w.gate.data(),y,d_ff,hidden,shard,true);
+                } else
+#endif
+                {
+                    op::swiglu<<<block_*d_ff/256,256,0,stream>>>(w.gate.data(),w.up.data());
+                    project_draft(prefix+"mlp.down_proj",w.gate.data(),y,d_ff,hidden,shard);
+                }
                 conv(prefix+"mlp_conv.",true);
             }
             if (context) return;
@@ -848,40 +874,41 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                 constexpr unsigned vocab_split=101056U;
                 const unsigned vocab_base=rank_ ? vocab_split : 0U;
                 const unsigned vocab_n=rank_ ? (vocab-vocab_split) : vocab_split;
-                linear("lm_head",y,output_.data(),hidden,vocab_n,false,false,block,vocab_base);
+                linear("lm_head",y,output_.data(),hidden,vocab_n,false,false,block_,vocab_base);
                 if (!rank_) dense("candidate_selector.hidden_projection.weight",y,w.selector.data(),256);
                 if (wmma_) {
-                    df::packed::shortlist<<<dim3(block-1,df::packed::chunks),256,0,stream>>>(
+                    df::packed::shortlist<<<dim3(block_-1,df::packed::chunks),256,0,stream>>>(
                         output_.data(),vocab_n,1.F,0.F,w.chunk_ids.data(),w.chunk_scores.data(),nullptr,nullptr,vocab_base);
-                    df::packed::shortlist<true><<<block-1,256,0,stream>>>(w.chunk_scores.data(),
+                    df::packed::shortlist<true><<<block_-1,256,0,stream>>>(w.chunk_scores.data(),
                         df::packed::chunks*16,1,1,w.candidates.data(),w.unary.data(),w.chunk_ids.data(),w.failure.data());
-                } else df::packed::shortlist<<<block-1,256,0,stream>>>(output_.data(),vocab_n,1.F,
+                } else df::packed::shortlist<<<block_-1,256,0,stream>>>(output_.data(),vocab_n,1.F,
                     0.F,w.candidates.data(),w.unary.data(),nullptr,w.failure.data(),vocab_base);
-                constexpr unsigned sl_count=(block-1)*16;
-                dist::pack_shortlist<<<1,256,0,stream>>>(w.unary.data(),w.candidates.data(),mapped_->local(),sl_count);
+                const unsigned sl_count=(block_-1)*16;
+                const unsigned sl_blocks=(sl_count+255U)/256U;
+                dist::pack_shortlist<<<sl_blocks,256,0,stream>>>(w.unary.data(),w.candidates.data(),mapped_->local(),sl_count);
                 mapped_->submit(stream,sl_count*2);
                 if (rank_) return;
-                dist::unpack_shortlist<<<1,256,0,stream>>>(
-                    mapped_->local(),mapped_->remote(),w.chunk_scores.data(),w.chunk_ids.data(),block-1,16);
-                df::packed::shortlist<true><<<block-1,256,0,stream>>>(w.chunk_scores.data(),
+                dist::unpack_shortlist<<<sl_blocks,256,0,stream>>>(
+                    mapped_->local(),mapped_->remote(),w.chunk_scores.data(),w.chunk_ids.data(),block_-1,16);
+                df::packed::shortlist<true><<<block_-1,256,0,stream>>>(w.chunk_scores.data(),
                     32,1,1,w.candidates.data(),w.unary.data(),w.chunk_ids.data(),w.failure.data());
             } else
 #endif
             {
-                linear("lm_head",y,output_.data(),hidden,vocab,false,false,block);
+                linear("lm_head",y,output_.data(),hidden,vocab,false,false,block_);
                 dense("candidate_selector.hidden_projection.weight",y,w.selector.data(),256);
                 // The assistant scores raw head logits before adding the selector correction.
-                if (wmma_) {
-                    df::packed::shortlist<<<dim3(block-1,df::packed::chunks),256,0,stream>>>(
+                if (wmma_ || tensor_) {
+                    df::packed::shortlist<<<dim3(block_-1,df::packed::chunks),256,0,stream>>>(
                         output_.data(),vocab,1.F,0.F,w.chunk_ids.data(),w.chunk_scores.data());
-                    df::packed::shortlist<true><<<block-1,256,0,stream>>>(w.chunk_scores.data(),
+                    df::packed::shortlist<true><<<block_-1,256,0,stream>>>(w.chunk_scores.data(),
                         df::packed::chunks*16,1,1,w.candidates.data(),w.unary.data(),w.chunk_ids.data(),w.failure.data());
-                } else df::packed::shortlist<<<block-1,256,0,stream>>>(output_.data(),vocab,1.F,
+                } else df::packed::shortlist<<<block_-1,256,0,stream>>>(output_.data(),vocab,1.F,
                     0.F,w.candidates.data(),w.unary.data(),nullptr,w.failure.data());
             }
             if (!selector && !selector_peer) df::packed::select_path<<<1,512,0,stream>>>(w.candidates.data(),w.unary.data(),w.selector.data(),
                 bits("candidate_selector.predecessor_codebook"),bits("candidate_selector.successor_codebook"),
-                w.command.data()+1);
+                w.command.data()+1,block_-1U);
         };
         if (selector || selector_peer) {
             // Export all predecessor-conditioned scores before drawing the first candidate.
@@ -890,6 +917,8 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                 return reinterpret_cast<const unsigned short*>(packed_draft_->tensor(key).data());
             };
             unsigned failure=0;
+            const std::size_t sel_ids=std::size_t{block_-1U}*16U;
+            const std::size_t sel_edges=std::size_t{block_-1U}*16U*16U;
             df::row_ops::EdgeScores edges{w.unary.data(),w.candidates.data(),w.selector.data()+256,
                 bits("candidate_selector.predecessor_codebook"),bits("candidate_selector.successor_codebook"),
                 ids.front(),vocab,16,256,0.F,false,w.edges.data(),w.failure.data()};
@@ -897,25 +926,25 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                 assistant_step(false);
                 if (!rank_) {
                     df::packed::ResidentEdges resident{edges,w.command.data()+1};
-                    gpu::check(core::pointwise::elements(selector->edges.size(),resident,stream),"Muse selector");
+                    gpu::check(core::pointwise::elements(sel_edges,resident,stream),"Muse selector");
                 }
             };
 #if defined(__HIPCC__)
             if (sharded_draft_) {
                 if (!rank_) {
-                    Command command{start,block | selector_flag,w.capacity,{}};
+                    Command command{start,block_ | selector_flag,w.capacity,{}};
                     command.tokens[0]=ids.front();
                     peer_->send(std::as_bytes(std::span(&command,1)));
                 }
-                mapped_->begin_step(stream,block*hidden);
+                mapped_->begin_step(stream,block_*hidden);
                 constexpr unsigned selector_messages=5*2+1;
                 if (direct_) {
                     if (mapped_->launch(w.direct_selector,stream,selector_messages,prepare)) ++selector_launches_;
                     else prepare();
                 } else prepare();
                 if (!rank_) {
-                    gpu::copy(selector->ids.data(),w.candidates.data(),sizeof(selector->ids),gpu::device_to_host,stream);
-                    gpu::copy(selector->edges.data(),w.edges.data(),sizeof(selector->edges),gpu::device_to_host,stream);
+                    gpu::copy(selector->ids.data(),w.candidates.data(),sel_ids*sizeof(unsigned),gpu::device_to_host,stream);
+                    gpu::copy(selector->edges.data(),w.edges.data(),sel_edges*sizeof(float),gpu::device_to_host,stream);
                     gpu::copy(&failure,w.failure.data(),sizeof(failure),gpu::device_to_host,stream);
                 }
                 gpu::synchronize(stream);
@@ -924,10 +953,10 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                 return {};
             }
 #endif
-            if (w.selector_graph.try_launch_resident(stream,block,prepare,block)) ++selector_launches_;
+            if (w.selector_graph.try_launch_resident(stream,block_,prepare,block_)) ++selector_launches_;
             else prepare();
-            gpu::copy(selector->ids.data(),w.candidates.data(),sizeof(selector->ids),gpu::device_to_host,stream);
-            gpu::copy(selector->edges.data(),w.edges.data(),sizeof(selector->edges),gpu::device_to_host,stream);
+            gpu::copy(selector->ids.data(),w.candidates.data(),sel_ids*sizeof(unsigned),gpu::device_to_host,stream);
+            gpu::copy(selector->edges.data(),w.edges.data(),sel_edges*sizeof(float),gpu::device_to_host,stream);
             gpu::copy(&failure,w.failure.data(),sizeof(failure),gpu::device_to_host,stream);
             gpu::synchronize(stream);
             if (failure) throw std::runtime_error("invalid Muse selector edge");
@@ -938,15 +967,15 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                 auto propose=[&] { assistant_step(false); };
 #if defined(__HIPCC__)
                 if (sharded_draft_) {
-                    Command command{start,block | selector_flag,w.capacity,{}};
+                    Command command{start,block_ | selector_flag,w.capacity,{}};
                     command.tokens[0]=ids.front();
                     peer_->send(std::as_bytes(std::span(&command,1)));
-                    mapped_->begin_step(stream,block*hidden);
+                    mapped_->begin_step(stream,block_*hidden);
                     constexpr unsigned selector_messages=5*2+1;
                     if (!direct_ || !mapped_->launch(w.direct_propose,stream,selector_messages,propose)) propose();
                 } else
 #endif
-                if (!w.propose.try_launch_resident(stream,block,propose,block)) propose();
+                if (!w.propose.try_launch_resident(stream,block_,propose,block_)) propose();
                 gpu::copy(cmd.data()+1,w.command.data()+1,rows*sizeof(unsigned),gpu::device_to_host,stream);
                 gpu::synchronize(stream);
 #if defined(__HIPCC__)
@@ -968,8 +997,8 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             auto cache=w.kv.data();
 #if defined(__HIPCC__)
             const bool fuse_norms = wmma_ && !nv && rows >= 16 && (rows % 16) == 0;
-            const bool fuse_int8_norm = fuse_norms && peer_ && rows > block && int8_wire_ && (rows * hidden) % 256 == 0;
-            const bool fuse_bf16_norm = fuse_norms && peer_ && rows > block && !int8_wire_ && (rows * hidden) % 512 == 0;
+            const bool fuse_int8_norm = fuse_norms && peer_ && rows > block_ && int8_wire_ && (rows * hidden) % 256 == 0;
+            const bool fuse_bf16_norm = fuse_norms && peer_ && rows > block_ && !int8_wire_ && (rows * hidden) % 512 == 0;
             dist::ColChunks col_chunks{};
             if ((fuse_int8_norm || fuse_bf16_norm) && direct_ && !mapped_->is_recording() &&
                 rows >= 128U && (rows % 128U) == 0U && ar_chunks_ >= 2U && hidden == 6656U) {
@@ -996,17 +1025,46 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             }
             const dist::ColChunks* col_ptr = col_chunks.count ? &col_chunks : nullptr;
             if (fuse_norms) norm(std::string(root)+"layers.0.input_layernorm",false,true,input_.data());
+#elif defined(STRIX_PACKED_ROWS_SM120)
+            const bool cuda_fuse_a8 = tensor_ && !nv && !peer_ && rows <= w.a8_max_rows;
+            const bool cuda_fuse_nv_pack = tensor_ && nv && !peer_ && rows > 64U;
+            const bool cuda_fuse_nv_swiglu = tensor_ && nv && !peer_;
+            const bool fuse_norms = tensor_ && !peer_;
+            auto* packed_in = reinterpret_cast<unsigned char*>(input_.data());
+            auto* blocks_in_h = packed_in + std::size_t{rows} * hidden / 2;
+            auto* blocks_in_ff = packed_in + std::size_t{rows} * ff / 2;
+            if (cuda_fuse_a8) {
+                strix::cuda::core::nvfp4::sm120::norm_a8_rows(
+                    x, y, reinterpret_cast<const unsigned short*>(ptr(std::string(root)+"layers.0.input_layernorm.weight")),
+                    w.a8_q8.data(), w.a8_scales.data(), w.a8_grp_sums.data(), hidden, 1e-5F, rows, stream);
+            } else if (cuda_fuse_nv_pack) {
+                strix::cuda::core::nvfp4::sm120::norm_pack_groups<<<rows,256,0,stream>>>(
+                    x, reinterpret_cast<const unsigned short*>(ptr(std::string(root)+"layers.0.input_layernorm.weight")),
+                    hidden, 1e-5F, packed_in, blocks_in_h, 0x1p-8F);
+            } else if (fuse_norms) {
+                norm(std::string(root)+"layers.0.input_layernorm");
+            }
 #else
             constexpr bool fuse_norms = false;
-            constexpr bool fuse_int8_norm = false;
-            constexpr bool fuse_bf16_norm = false;
 #endif
             for (unsigned l=0; l<52; ++l) {
                 const auto& layer=plan_.layers[l];
                 const auto prefix=std::string(root)+"layers."+std::to_string(l)+".";
                 const auto att=prefix+"self_attn.";
                 if (!fuse_norms) norm(prefix+"input_layernorm");
-                linear(att+"q_proj",y,w.q.data(),hidden,heads*128,false,false,0,0,false,fuse_norms?input_.data():nullptr);
+                const bool q_prepacked =
+#if defined(STRIX_PACKED_ROWS_SM120)
+                    cuda_fuse_a8 || cuda_fuse_nv_pack;
+#else
+                    false;
+#endif
+                linear(att+"q_proj",y,w.q.data(),hidden,heads*128,false,false,0,0,q_prepacked,
+#if defined(__HIPCC__)
+                       fuse_norms?input_.data():nullptr
+#else
+                       nullptr
+#endif
+                       );
                 // All four projections consume the same normalized rows.
                 // Tensor FP4 uses the same dynamic unit outside the MLP.
                 const bool reuse=(tensor_ && !peer_) || (wmma_ && !nv);
@@ -1020,7 +1078,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                     cache,w.command.data(),capacity,heads,kv,layer.theta,!nv && !layer.window);
 #if defined(__HIPCC__)
                 // Fragment storage is idle between projection launches.
-                if (wmma_ && rows<=block)
+                if (wmma_ && rows<=block_)
                     op::split_gate(w.q.data(),w.gate.data(),cache,w.command.data(),capacity,
                         layer.window,heads,kv,rows,w.fragments.data(),stream);
                 else if (wmma_ && wide_ && rows>=16)
@@ -1032,7 +1090,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                 else
 #endif
 #ifdef STRIX_PACKED_ROWS_SM120
-                if (tensor_ && rows<=block)
+                if (tensor_ && rows<=block_)
                     strix::cuda::core::sm120::split_attention(w.q.data(),w.gate.data(),cache,w.command.data(),
                         capacity,layer.window,heads,kv,rows,0,w.partial.data(),stream);
                 else if (tensor_ && wide_ && rows>=256)
@@ -1080,24 +1138,68 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
 #else
                 linear(att+"o_proj",w.q.data(),y,heads*128,hidden,true,false,0,0,false,nullptr,false);
 #endif
+#if defined(STRIX_PACKED_ROWS_SM120)
+                if (cuda_fuse_a8) {
+                    strix::cuda::core::nvfp4::sm120::norm_residual_prenorm_a8_rows(
+                        y, x,
+                        reinterpret_cast<const unsigned short*>(ptr(prefix+"post_attention_layernorm.weight")),
+                        reinterpret_cast<const unsigned short*>(ptr(prefix+"pre_feedforward_layernorm.weight")),
+                        w.a8_q8.data(), w.a8_scales.data(), w.a8_grp_sums.data(),
+                        hidden, 1e-8F, 1e-5F, rows, stream, w.a8_row_max.data());
+                } else if (cuda_fuse_nv_pack) {
+                    strix::cuda::core::nvfp4::sm120::norm_residual_prenorm_pack_groups<<<rows,256,0,stream>>>(
+                        y, x,
+                        reinterpret_cast<const unsigned short*>(ptr(prefix+"post_attention_layernorm.weight")),
+                        reinterpret_cast<const unsigned short*>(ptr(prefix+"pre_feedforward_layernorm.weight")),
+                        hidden, 1e-8F, 1e-5F, packed_in, blocks_in_h, scales_.at(prefix+"mlp.gate_proj.input_scale"));
+                } else if (fuse_norms) {
+                    op::norm_residual_prenorm<<<rows,256,0,stream>>>(
+                        y, x,
+                        reinterpret_cast<const unsigned short*>(ptr(prefix+"post_attention_layernorm.weight")),
+                        reinterpret_cast<const unsigned short*>(ptr(prefix+"pre_feedforward_layernorm.weight")),
+                        hidden, 1e-8F, 1e-5F, nullptr);
+                } else
+#elif defined(__HIPCC__)
                 if (fuse_norms) {
                     op::norm_residual_prenorm<<<rows,256,0,stream>>>(
                         y,x,
                         reinterpret_cast<const unsigned short*>(ptr(prefix+"post_attention_layernorm.weight")),
                         reinterpret_cast<const unsigned short*>(ptr(prefix+"pre_feedforward_layernorm.weight")),
                         hidden,1e-8F,1e-5F,input_.data());
-                } else {
+                } else
+#endif
+                {
                     norm(prefix+"post_attention_layernorm",true);
                     norm(prefix+"pre_feedforward_layernorm");
                 }
-                linear(prefix+"mlp.gate_proj",y,w.gate.data(),hidden,ff,false,false,0,0,false,fuse_norms?input_.data():nullptr);
-                linear(prefix+"mlp.up_proj",y,w.up.data(),hidden,ff,false,false,0,0,reuse && !nv);
+                const bool reuse_mlp = reuse && (!nv || scales_.at(prefix+"mlp.gate_proj.input_scale") == scales_.at(prefix+"mlp.up_proj.input_scale"));
+                linear(prefix+"mlp.gate_proj",y,w.gate.data(),hidden,ff,false,false,0,0,q_prepacked,
+#if defined(__HIPCC__)
+                       fuse_norms?input_.data():nullptr
+#else
+                       nullptr
+#endif
+                       );
+                linear(prefix+"mlp.up_proj",y,w.up.data(),hidden,ff,false,false,0,0,reuse_mlp);
 #if defined(__HIPCC__)
                 if (fuse_norms) {
                     float* peak_dst = peer_ ? mapped_->local() : input_.data();
                     op::swiglu_peak<<<rows,256,0,stream>>>(w.gate.data(),w.up.data(),peak_dst,ff);
                     linear(prefix+"mlp.down_proj",w.gate.data(),y,ff,hidden,true,false,0,0,false,peak_dst,
                            fuse_int8_norm || fuse_bf16_norm, col_ptr, (l + 1U < 52U) ? rows : 0U);
+                } else
+#elif defined(STRIX_PACKED_ROWS_SM120)
+                if (cuda_fuse_a8) {
+                    strix::cuda::core::nvfp4::sm120::swiglu_a8_rows(
+                        w.gate.data(), w.up.data(), w.a8_row_max.data(),
+                        w.a8_q8.data(), w.a8_scales.data(), w.a8_grp_sums.data(),
+                        ff, rows, stream, false);
+                    linear(prefix+"mlp.down_proj",w.gate.data(),y,ff,hidden,true,false,0,0,true);
+                } else if (cuda_fuse_nv_swiglu) {
+                    strix::cuda::core::nvfp4::sm120::swiglu_pack_groups<<<(rows*ff/2+127)/128,128,0,stream>>>(
+                        w.gate.data(), w.up.data(), packed_in, blocks_in_ff, rows*ff/2,
+                        scales_.at(prefix+"mlp.down_proj.input_scale"));
+                    linear(prefix+"mlp.down_proj",w.gate.data(),y,ff,hidden,true,false,0,0,true);
                 } else
 #endif
                 {
@@ -1134,40 +1236,50 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
                         reinterpret_cast<const unsigned short*>(ptr(prefix+"post_feedforward_layernorm.weight")),
                         w_next,
                         hidden,1e-8F,1e-5F,w_next?input_.data():nullptr);
-                } else
-#endif
-                if (fuse_norms && l + 1U < 52U) {
+                } else if (fuse_norms && l + 1U < 52U) {
                     const auto next_in=std::string(root)+"layers."+std::to_string(l+1U)+".input_layernorm.weight";
                     op::norm_residual_prenorm<<<rows,256,0,stream>>>(
                         y,x,
                         reinterpret_cast<const unsigned short*>(ptr(prefix+"post_feedforward_layernorm.weight")),
                         reinterpret_cast<const unsigned short*>(ptr(next_in)),
                         hidden,1e-8F,1e-5F,input_.data());
-                } else {
+                } else
+#elif defined(STRIX_PACKED_ROWS_SM120)
+                if (cuda_fuse_a8 && l + 1U < 52U) {
+                    const auto next_in=std::string(root)+"layers."+std::to_string(l+1U)+".input_layernorm.weight";
+                    strix::cuda::core::nvfp4::sm120::norm_residual_prenorm_a8_rows(
+                        y, x,
+                        reinterpret_cast<const unsigned short*>(ptr(prefix+"post_feedforward_layernorm.weight")),
+                        reinterpret_cast<const unsigned short*>(ptr(next_in)),
+                        w.a8_q8.data(), w.a8_scales.data(), w.a8_grp_sums.data(),
+                        hidden, 1e-8F, 1e-5F, rows, stream);
+                } else if (cuda_fuse_nv_pack && l + 1U < 52U) {
+                    const auto next_in=std::string(root)+"layers."+std::to_string(l+1U)+".input_layernorm.weight";
+                    strix::cuda::core::nvfp4::sm120::norm_residual_prenorm_pack_groups<<<rows,256,0,stream>>>(
+                        y, x,
+                        reinterpret_cast<const unsigned short*>(ptr(prefix+"post_feedforward_layernorm.weight")),
+                        reinterpret_cast<const unsigned short*>(ptr(next_in)),
+                        hidden, 1e-8F, 1e-5F, packed_in, blocks_in_h, 0x1p-8F);
+                } else if (fuse_norms && l + 1U < 52U) {
+                    const auto next_in=std::string(root)+"layers."+std::to_string(l+1U)+".input_layernorm.weight";
+                    op::norm_residual_prenorm<<<rows,256,0,stream>>>(
+                        y, x,
+                        reinterpret_cast<const unsigned short*>(ptr(prefix+"post_feedforward_layernorm.weight")),
+                        reinterpret_cast<const unsigned short*>(ptr(next_in)),
+                        hidden, 1e-8F, 1e-5F, nullptr);
+                } else
+#endif
+                {
                     norm(prefix+"post_feedforward_layernorm",true);
                 }
-#if defined(__HIPCC__)
                 if (!plain && packed_draft_ && l%12==1)
                     op::store_tap<<<dim3((hidden+255)/256,rows),256,0,stream>>>(
                         w.taps.data()+(l/12)*hidden,x,hidden,5*hidden);
-#else
-                if (packed_draft_ && l%12==1) {
-#ifdef STRIX_PACKED_ROWS_SM120
-                    constexpr auto bytes=hidden*sizeof(float);
-                    gpu::check(cudaMemcpy2DAsync(w.taps.data()+(l/12)*hidden,5*bytes,x,bytes,
-                        bytes,rows,cudaMemcpyDeviceToDevice,stream),"draft tap rows");
-#else
-                    for (unsigned r=0; r<rows; ++r)
-                        gpu::copy(w.taps.data()+(5*r+l/12)*hidden,x+r*hidden,
-                                  hidden*sizeof(float),gpu::device_to_device,stream);
-#endif
-                }
-#endif
             }
             if (!rank_) {
                 norm(std::string(root)+"norm",false,false);
                 // Prompt tiles consume only the terminal logits. Keep the decode graph unchanged.
-                const unsigned heads_out=rows>block ? 1U : rows;
+                const unsigned heads_out=rows>block_ ? 1U : rows;
                 linear("lm_head",y+(rows-heads_out)*hidden,output_.data(),hidden,vocab,false,false,heads_out);
                 op::capped_argmax<<<heads_out,256,0,stream>>>(output_.data(),vocab,plan_.multiplier,plan_.cap,w.result.data());
                 if (proposals) df::packed::verify_prefix<<<1,1,0,stream>>>(
@@ -1177,7 +1289,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
         };
         bool launched=false;
         const bool has_splice = chunk_splice && !chunk_splice->empty();
-        if (!has_splice && (rows==1 || rows==block || (direct_ && rows==4))) {
+        if (!has_splice && (rows==1 || rows==block_ || (direct_ && rows==4))) {
 #if defined(__HIPCC__)
             if (direct_) {
                 // Both ranks must replay the same widths even though only the
@@ -1190,7 +1302,7 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             else
 #endif
             if (!peer_)
-                launched=(plain?w.plain:proposals?w.speculative:rows==1?w.single:w.verify).try_launch_resident(stream,rows,step,block);
+                launched=(plain?w.plain:proposals?w.speculative:rows==1?w.single:w.verify).try_launch_resident(stream,rows,step,block_);
         }
 #ifdef STRIX_PACKED_ROWS_SM120
         if (!has_splice && !peer_ && !proposals && tensor_ && rows==prompt_tile)
@@ -1205,12 +1317,12 @@ class Engine final : public serve::GenerationEngine, public df::Target, public B
             launched=(rows==4?w.verify_four:w.prompt_graph).try_launch_resident(stream,rows,step,rows);
 #endif
 #ifdef STRIX_PACKED_ROWS_SM120
-        if (!has_splice && !peer_ && rows>1 && rows<block && (proposals || rows!=4)) {
+        if (!has_splice && !peer_ && rows>1 && rows<block_ && (proposals || rows!=4)) {
             auto& graph=proposals?w.partial_speculative[rows]:w.partial_verify[rows];
-            launched=graph.try_launch_resident(stream,rows,step,block);
+            launched=graph.try_launch_resident(stream,rows,step,block_);
         }
 #endif
-        if (launched && rows>block) ++prompt_launches_;
+        if (launched && rows>block_) ++prompt_launches_;
         if (launched) ++graph_launches_;
         else step();
         if (!rank_) gpu::copy(result.data(),w.result.data(),result.size()*sizeof(unsigned),gpu::device_to_host,stream);
@@ -1335,6 +1447,7 @@ public:
 #endif
         tensor_=tensor;
         (void)turbo;
+        block_=static_cast<unsigned>(envcfg::number<int>("STRIX_DFLASH_BLOCK",16,4,static_cast<int>(max_block)));
         direct_=direct!=nullptr;
 #if defined(__HIPCC__) && defined(__linux__)
         // Keep measured rounds local to the deployment. Explicit --window-ms
@@ -1350,7 +1463,7 @@ public:
 #endif
         if (peer_) {
 #if defined(__HIPCC__)
-            if (device_target_) mapped_=std::make_unique<dist::MappedReduction>(*peer_,rank_,(wide_?scratch:block)*hidden,direct);
+            if (device_target_) mapped_=std::make_unique<dist::MappedReduction>(*peer_,rank_,(wide_?scratch:block_)*hidden,direct);
 #else
             if (device_target_) throw std::invalid_argument("device TP2 requires HIP UMA");
 #endif
@@ -1368,12 +1481,14 @@ public:
             }
         }
         if (peer_ && device_target_) {
-            unsigned want = (!draft.empty() && !plan_.nvfp4) ? 1U : 0U, peer_want = 0;
+            unsigned want = ((!draft.empty() && !plan_.nvfp4) ? 1U : 0U) | (block_ << 8U), peer_want = 0;
 #if defined(__HIPCC__)
             if (int8_wire_) want |= 2U;
 #endif
             peer_->exchange(std::as_bytes(std::span(&want,1)),std::as_writable_bytes(std::span(&peer_want,1)));
             sharded_draft_ = (want & 1U) && (peer_want & 1U);
+            if (const unsigned peer_block = (peer_want >> 8U) & 0xFFU; peer_block >= 4U && peer_block <= max_block)
+                block_ = std::min(block_, peer_block);
 #if defined(__HIPCC__)
             int8_wire_ = (want & 2U) && (peer_want & 2U);
             ar_chunks_ = static_cast<unsigned>(envcfg::number<int>("STRIX_TP2_AR_CHUNKS", int8_wire_ ? 3 : 4, 1, 5));
@@ -1422,6 +1537,7 @@ public:
         ar_chunks_=first.ar_chunks_;
 #endif
         tensor_=first.tensor_;
+        block_=first.block_;
         packed_draft_=first.packed_draft_;
         draft_config_=first.draft_config_;
         draft_scales_=first.draft_scales_;
@@ -1484,16 +1600,16 @@ public:
             const bool sel=(cmd.rows & selector_flag)!=0;
             cmd.rows &= ~(probe_flag | plain_flag | selector_flag);
             if (sel) {
-                if (!device_target_ || !sharded_draft_ || cmd.rows!=block || cmd.capacity>context_tokens())
+                if (!device_target_ || !sharded_draft_ || cmd.rows!=block_ || cmd.capacity>context_tokens())
                     throw std::runtime_error("invalid Muse TP2 selector command");
                 if (!work_ || work_->capacity!=cmd.capacity)
-                    work_=std::make_unique<Workspace>(cmd.capacity,true,wmma_,false,true);
+                    work_=std::make_unique<Workspace>(cmd.capacity,true,wmma_,false,true,1U,block_);
                 resident_forward(std::span<const unsigned>(cmd.tokens).first(1),cmd.start,true,nullptr,false,false,true);
                 continue;
             }
-            if (probe && (!device_target_ || !rows || cmd.start!=start+rows || cmd.rows>block))
+            if (probe && (!device_target_ || !rows || cmd.start!=start+rows || cmd.rows>block_))
                 throw std::runtime_error("invalid Muse TP2 calibration probe");
-            if (!cmd.rows || cmd.rows>(device_target_ && wide_?scratch:block) || cmd.start>context_tokens()-cmd.rows ||
+            if (!cmd.rows || cmd.rows>(device_target_ && wide_?scratch:block_) || cmd.start>context_tokens()-cmd.rows ||
                 (cmd.start && (cmd.start<=start || cmd.start>start+rows)))
                 throw std::runtime_error("invalid Muse TP2 frontier");
             if (device_target_) {
@@ -1501,7 +1617,7 @@ public:
                     (cmd.start && (!work_ || work_->capacity!=cmd.capacity)))
                     throw std::runtime_error("invalid peer cache capacity");
                 if (!work_ || work_->capacity!=cmd.capacity)
-                    work_=std::make_unique<Workspace>(cmd.capacity,sharded_draft_,wmma_,false,sharded_draft_);
+                    work_=std::make_unique<Workspace>(cmd.capacity,sharded_draft_,wmma_,false,sharded_draft_,1U,block_);
                 resident_forward(std::span<const unsigned>(cmd.tokens).first(cmd.rows),cmd.start,false,nullptr,plain);
             } else {
                 if (cmd.capacity) throw std::runtime_error("mismatched TP2 modes");
@@ -1529,8 +1645,8 @@ public:
             throw std::invalid_argument("Muse requires a complete prompt within context");
         if (device_target_) {
             unsigned need=static_cast<unsigned>(job.prompt.size()+job.max_tokens);
-            if (!prices_[1]) need=std::max(need,static_cast<unsigned>(job.prompt.size())+block);
-            if (!work_ || work_->capacity<need) work_=std::make_unique<Workspace>(std::max(4096U,need),bool(packed_draft_),wmma_,tensor_,sharded_draft_);
+            if (!prices_[1]) need=std::max(need,static_cast<unsigned>(job.prompt.size())+block_);
+            if (!work_ || work_->capacity<need) work_=std::make_unique<Workspace>(std::max(4096U,need),bool(packed_draft_),wmma_,tensor_,sharded_draft_,1U,block_);
         }
         if (packed_draft_) {
             if (job.stop_tokens.size()>vocab) throw std::invalid_argument("too many stop tokens");
@@ -1584,7 +1700,7 @@ public:
         std::optional<spec::DualSam> history;
         if (planned) history.emplace(prompt);
         spec::AcceptanceCalibration calibration;
-        std::array<spec::DraftFeatures,block-1> forecasts{};
+        std::array<spec::DraftFeatures,max_block-1> forecasts{};
         const auto& prices=prices_;
         auto target_law=[&](unsigned row) {
             Vec raw(vocab);
@@ -1611,7 +1727,7 @@ public:
                 tensor_ ? prompt_tile : 256U;
 #endif
             const unsigned count = device_target_ && wide_ ? moe_prompt_pass::next_pass(left,active_tile)
-                                                           : std::min(block,left);
+                                                           : std::min(block_,left);
             DeviceSplice chunk_splice;
             if (!splice_segs.empty()) {
                 chunk_splice.device_rows = splice_buf_->data();
@@ -1631,15 +1747,15 @@ public:
                               chunk_splice.empty() ? nullptr : &chunk_splice).back();
             if (draft_) draft_->append_context(taps_,count);
             pos += count;
-            if (sampled && pos==prompt.size()) pending=bonus(count>block?0:count-1,pos);
+            if (sampled && pos==prompt.size()) pending=bonus(count>block_?0:count-1,pos);
         }
         // Explicit calibration uses the uncommitted suffix. Every probe
         // restarts at pos, just like replay after a rejected draft. Only
         // the prompt prefix is visible to the next selector. Charge the
         // one-time warmup to the first request and keep file prices fixed.
-        if (planned && !prices_[1] && work_->capacity-pos>=block) {
+        if (planned && !prices_[1] && work_->capacity-pos>=block_) {
             WindowPrices measured{};
-            for (unsigned r=1; r<=block; ++r) {
+            for (unsigned r=1; r<=block_; ++r) {
                 std::array<double,3> samples{};
                 for (unsigned trial=0; trial<=samples.size(); ++trial) {
                     const auto tick=Clock::now();
@@ -1659,7 +1775,7 @@ public:
             }
             prices_=measured;
             std::string receipt="Muse selector and target window-ms";
-            for (unsigned r=1; r<=block; ++r) receipt+=" "+std::to_string(prices_[r]);
+            for (unsigned r=1; r<=block_; ++r) receipt+=" "+std::to_string(prices_[r]);
             std::fprintf(stderr,"%s\n",receipt.c_str());
         }
         stats.prompt_tokens = pos;
@@ -1683,11 +1799,11 @@ public:
             Tokens inputs{emit.back()};
             if (draft_ && remaining>1) {
                 df::Draft draft;
-                draft_->draft(inputs.front(),std::min(block-1,remaining-1),draft);
+                draft_->draft(inputs.front(),std::min(block_-1,remaining-1),draft);
                 inputs.insert(inputs.end(),draft.tokens.begin(),draft.tokens.end());
             }
             spec::BlockProposal chain;
-            const unsigned limit=std::min(block,remaining);
+            const unsigned limit=std::min(block_,remaining);
             unsigned neural=0;
             if (planned) history->commit(emit);
             // Avoid submitting the selector if even perfect acceptance cannot
@@ -1723,7 +1839,7 @@ public:
                 }
             }
             bool propose=packed_draft_ && !planned && remaining>1;
-            if (propose) inputs.resize(std::min(block,remaining));
+            if (propose) inputs.resize(std::min(block_,remaining));
             auto predictions = plain ? resident_forward(inputs,pos,false,nullptr,true)
                                      : propose ? resident_forward(inputs,pos,true) : forward(inputs,pos);
             const unsigned rows = static_cast<unsigned>(inputs.size());
@@ -1744,7 +1860,7 @@ public:
             if (neural) {
                 if (explore) {
                     // Stop maintaining draft KV once speculation is retired.
-                    plain=budget.retire(prices,rows,kept);
+                    plain=budget.retire(prices,rows,kept,block_);
                 }
                 const auto reached=std::min(neural,kept-unsigned(stop(predictions[kept-1])));
                 calibration.observe(temperature,std::span(forecasts).first(reached),std::min(reached,kept-1));
@@ -1798,7 +1914,7 @@ public:
         return col_chunks;
     }
     unsigned cohort_max_wire_floats(unsigned count, bool allow_wire_compress) const {
-        if (allow_wire_compress && count > block) {
+        if (allow_wire_compress && count > block_) {
             if (int8_wire_ && (count * hidden) % 256U == 0U)
                 return std::max(count, dist::int8_g256_floats(count * hidden));
             if ((count * hidden) % 512U == 0U)
@@ -1870,8 +1986,8 @@ public:
         float* partial = dst;
 #if defined(__HIPCC__)
         const unsigned parts = split && !peer_ ? 2 : 1;
-        const bool int8_wire = distributed && allow_wire_compress && count > block && int8_wire_ && (count * n) % 256U == 0U;
-        const bool compact_wire = int8_wire || (distributed && allow_wire_compress && count > block && (count * n) % 512U == 0U);
+        const bool int8_wire = distributed && allow_wire_compress && count > block_ && int8_wire_ && (count * n) % 256U == 0U;
+        const bool compact_wire = int8_wire || (distributed && allow_wire_compress && count > block_ && (count * n) % 512U == 0U);
         const bool use_wmma = !nv && wmma_ && count > 0 && n % 64 == 0 && width % (256 * parts) == 0;
         const unsigned wire_floats = int8_wire ? dist::int8_g256_floats(count * n)
                                  : compact_wire ? (count * n / 2U) : (count * n);
@@ -2040,7 +2156,7 @@ public:
         constexpr unsigned slots_cap = 2048 + scratch;
 #if defined(__HIPCC__)
         if (shard) {
-            const bool fc_bf16 = count > block && (count * (hidden / 2U)) % 512U == 0U;
+            const bool fc_bf16 = count > block_ && (count * (hidden / 2U)) % 512U == 0U;
             if (fc_bf16) {
                 linear_batched("fc", w.taps.data(), w.y.data(), 5*hidden, hidden/2, count, false, true);
                 dist::pack_bf16<<<(count*(hidden/4U))/256U, 256, 0, stream>>>(w.y.data(), mapped_->local());
@@ -2060,14 +2176,14 @@ public:
             hidden, draft_config_.eps, false, false, 1);
         for (unsigned l = 0; l < 5; ++l) {
             auto att = "layers." + std::to_string(l) + ".self_attn.";
-            const bool reuse_ctx_a8 =
+            const bool reuse_ctx =
 #ifdef STRIX_PACKED_ROWS_SM120
-                tensor_ && !plan_.nvfp4 && !peer_ && count <= w.a8_max_rows;
+                (tensor_ && plan_.nvfp4) || (tensor_ && !plan_.nvfp4 && !peer_ && count <= w.a8_max_rows);
 #else
                 false;
 #endif
             linear_batched(att+"k_proj", w.y.data(), w.k.data(), hidden, d_kv*128, count, false, true);
-            linear_batched(att+"v_proj", w.y.data(), w.v.data(), hidden, d_kv*128, count, false, true, reuse_ctx_a8);
+            linear_batched(att+"v_proj", w.y.data(), w.v.data(), hidden, d_kv*128, count, false, true, reuse_ctx);
             op::norm<<<count*d_kv, 128, 0, stream>>>(w.k.data(), w.k.data(), bits(att+"k_norm.weight"),
                 128, draft_config_.eps, false, false, 1);
             auto cache = w.draft_cache.data() + std::size_t{l} * slots_cap * (d_kv * 256);
@@ -2104,8 +2220,8 @@ public:
         auto cache = w.kv.data();
 #if defined(__HIPCC__)
         const bool fuse_norms = wmma_ && !nv && total_rows >= 16 && (total_rows % 16) == 0;
-        const bool fuse_int8_norm = fuse_norms && peer_ && allow_wire && total_rows > block && int8_wire_ && (total_rows * hidden) % 256U == 0U;
-        const bool fuse_bf16_norm = fuse_norms && peer_ && allow_wire && total_rows > block && !int8_wire_ && (total_rows * hidden) % 512U == 0U;
+        const bool fuse_int8_norm = fuse_norms && peer_ && allow_wire && total_rows > block_ && int8_wire_ && (total_rows * hidden) % 256U == 0U;
+        const bool fuse_bf16_norm = fuse_norms && peer_ && allow_wire && total_rows > block_ && !int8_wire_ && (total_rows * hidden) % 512U == 0U;
         dist::ColChunks col_chunks{};
         if ((fuse_int8_norm || fuse_bf16_norm) && direct_ && !mapped_->is_recording() &&
             total_rows >= 128U && (total_rows % 128U) == 0U && ar_chunks_ >= 2U && hidden == 6656U) {
@@ -2113,10 +2229,28 @@ public:
         }
         const dist::ColChunks* col_ptr = col_chunks.count ? &col_chunks : nullptr;
         if (fuse_norms) norm(std::string(root)+"layers.0.input_layernorm", false, true, scratch_in);
+#elif defined(STRIX_PACKED_ROWS_SM120)
+        const bool cuda_fuse_a8 = tensor_ && !nv && !peer_ && total_rows <= w.a8_max_rows;
+        const bool cuda_fuse_nv_pack = tensor_ && nv && !peer_ && total_rows > 64U;
+        const bool cuda_fuse_nv_swiglu = tensor_ && nv && !peer_;
+        const bool fuse_norms = tensor_ && !peer_;
+        auto* packed_in = reinterpret_cast<unsigned char*>(scratch_in);
+        auto* blocks_in_h = packed_in + std::size_t{total_rows} * hidden / 2;
+        auto* blocks_in_ff = packed_in + std::size_t{total_rows} * ff / 2;
+        if (cuda_fuse_a8) {
+            strix::cuda::core::nvfp4::sm120::norm_a8_rows(
+                w.x.data(), w.y.data(),
+                reinterpret_cast<const unsigned short*>(ptr(std::string(root)+"layers.0.input_layernorm.weight")),
+                w.a8_q8.data(), w.a8_scales.data(), w.a8_grp_sums.data(), hidden, 1e-5F, total_rows, stream);
+        } else if (cuda_fuse_nv_pack) {
+            strix::cuda::core::nvfp4::sm120::norm_pack_groups<<<total_rows, 256, 0, stream>>>(
+                w.x.data(), reinterpret_cast<const unsigned short*>(ptr(std::string(root)+"layers.0.input_layernorm.weight")),
+                hidden, 1e-5F, packed_in, blocks_in_h, 0x1p-8F);
+        } else if (fuse_norms) {
+            norm(std::string(root)+"layers.0.input_layernorm");
+        }
 #else
         constexpr bool fuse_norms = false;
-        constexpr bool fuse_int8_norm = false;
-        constexpr bool fuse_bf16_norm = false;
 #endif
         for (unsigned l = 0; l < 52; ++l) {
             const auto& layer = plan_.layers[l];
@@ -2129,8 +2263,20 @@ public:
 #else
                 false;
 #endif
+            const bool q_prepacked =
+#ifdef STRIX_PACKED_ROWS_SM120
+                cuda_fuse_a8 || cuda_fuse_nv_pack;
+#else
+                false;
+#endif
             const bool reuse_qkv = (tensor_ && nv) || reuse_a8 || (wmma_ && !nv);
-            linear_batched(att + "q_proj", w.y.data(), w.q.data(), hidden, heads*128, total_rows, false, false, false, 0, fuse_norms ? scratch_in : nullptr);
+            linear_batched(att + "q_proj", w.y.data(), w.q.data(), hidden, heads*128, total_rows, false, false, q_prepacked, 0,
+#if defined(__HIPCC__)
+                           fuse_norms ? scratch_in : nullptr
+#else
+                           nullptr
+#endif
+                           );
             linear_batched(att + "k_proj", w.y.data(), w.k.data(), hidden, kv*128, total_rows, false, false, reuse_qkv);
             linear_batched(att + "v_proj", w.y.data(), w.v.data(), hidden, kv*128, total_rows, false, false, reuse_qkv);
             linear_batched(att + "gate_proj", w.y.data(), w.gate.data(), hidden, heads*128, total_rows, false, false, reuse_qkv);
@@ -2149,7 +2295,7 @@ public:
                 op::causal_gate<4, 4><<<dim3(heads, total_rows/16), 128, 0, stream>>>(
                     w.q.data(), w.gate.data(), cache + std::size_t{*solo_slot} * w.slot_kv_stride,
                     w.command.data(), capacity, layer.window, heads, kv);
-            else if (wmma_ && total_rows <= w.num_slots * block)
+            else if (wmma_ && total_rows <= w.num_slots * block_)
                 op::split_gate_batched(w.q.data(), w.gate.data(), cache, w.row_pos.data(), w.slot_kv_stride,
                     capacity, layer.window, heads, kv, total_rows, w.fragments.data(), stream);
             else
@@ -2167,7 +2313,7 @@ public:
                 strix::cuda::core::sm120::causal_rows<<<dim3(heads, (total_rows+15)/16), 256, 0, stream>>>(
                     w.q.data(), w.gate.data(), cache + std::size_t{*solo_slot} * w.slot_kv_stride,
                     w.command.data(), capacity, layer.window, heads, kv, total_rows);
-            else if (tensor_ && total_rows <= w.num_slots * block)
+            else if (tensor_ && total_rows <= w.num_slots * block_)
                 strix::cuda::core::sm120::split_attention_batched(
                     w.q.data(), w.gate.data(), cache, w.row_pos.data(), w.slot_kv_stride,
                     capacity, layer.window, heads, kv, total_rows, w.partial.data(), stream);
@@ -2207,24 +2353,70 @@ public:
 #else
             linear_batched(att + "o_proj", w.q.data(), w.y.data(), heads*128, hidden, total_rows, true);
 #endif
+#if defined(STRIX_PACKED_ROWS_SM120)
+            if (cuda_fuse_a8) {
+                strix::cuda::core::nvfp4::sm120::norm_residual_prenorm_a8_rows(
+                    w.y.data(), w.x.data(),
+                    reinterpret_cast<const unsigned short*>(ptr(prefix+"post_attention_layernorm.weight")),
+                    reinterpret_cast<const unsigned short*>(ptr(prefix+"pre_feedforward_layernorm.weight")),
+                    w.a8_q8.data(), w.a8_scales.data(), w.a8_grp_sums.data(),
+                    hidden, 1e-8F, 1e-5F, total_rows, stream, w.a8_row_max.data());
+            } else if (cuda_fuse_nv_pack) {
+                strix::cuda::core::nvfp4::sm120::norm_residual_prenorm_pack_groups<<<total_rows, 256, 0, stream>>>(
+                    w.y.data(), w.x.data(),
+                    reinterpret_cast<const unsigned short*>(ptr(prefix+"post_attention_layernorm.weight")),
+                    reinterpret_cast<const unsigned short*>(ptr(prefix+"pre_feedforward_layernorm.weight")),
+                    hidden, 1e-8F, 1e-5F, packed_in, blocks_in_h, scales_.at(prefix+"mlp.gate_proj.input_scale"));
+            } else if (fuse_norms) {
+                op::norm_residual_prenorm<<<total_rows, 256, 0, stream>>>(
+                    w.y.data(), w.x.data(),
+                    reinterpret_cast<const unsigned short*>(ptr(prefix+"post_attention_layernorm.weight")),
+                    reinterpret_cast<const unsigned short*>(ptr(prefix+"pre_feedforward_layernorm.weight")),
+                    hidden, 1e-8F, 1e-5F, nullptr);
+            } else
+#elif defined(__HIPCC__)
             if (fuse_norms) {
                 op::norm_residual_prenorm<<<total_rows, 256, 0, stream>>>(
                     w.y.data(), w.x.data(),
                     reinterpret_cast<const unsigned short*>(ptr(prefix+"post_attention_layernorm.weight")),
                     reinterpret_cast<const unsigned short*>(ptr(prefix+"pre_feedforward_layernorm.weight")),
                     hidden, 1e-8F, 1e-5F, scratch_in);
-            } else {
+            } else
+#endif
+            {
                 norm(prefix + "post_attention_layernorm", true);
                 norm(prefix + "pre_feedforward_layernorm");
             }
-            linear_batched(prefix + "mlp.gate_proj", w.y.data(), w.gate.data(), hidden, ff, total_rows, false, false, false, 0, fuse_norms ? scratch_in : nullptr);
-            linear_batched(prefix + "mlp.up_proj", w.y.data(), w.up.data(), hidden, ff, total_rows, false, false, (reuse_qkv && !nv) || reuse_a8);
+            const bool reuse_mlp = (reuse_qkv && (!nv || scales_.at(prefix+"mlp.gate_proj.input_scale") == scales_.at(prefix+"mlp.up_proj.input_scale"))) || reuse_a8;
+            linear_batched(prefix + "mlp.gate_proj", w.y.data(), w.gate.data(), hidden, ff, total_rows, false, false, q_prepacked, 0,
+#if defined(__HIPCC__)
+                           fuse_norms ? scratch_in : nullptr
+#else
+                           nullptr
+#endif
+                           );
+            linear_batched(prefix + "mlp.up_proj", w.y.data(), w.up.data(), hidden, ff, total_rows, false, false, reuse_mlp);
 #if defined(__HIPCC__)
             if (fuse_norms) {
                 float* peak_dst = peer_ ? mapped_->local() : scratch_in;
                 op::swiglu_peak<<<total_rows, 256, 0, stream>>>(w.gate.data(), w.up.data(), peak_dst, ff);
                 linear_batched(prefix + "mlp.down_proj", w.gate.data(), w.y.data(), ff, hidden, total_rows, true, false, false, 0,
                                peak_dst, fuse_int8_norm || fuse_bf16_norm, col_ptr, (l + 1U < 52U) ? total_rows : 0U, allow_wire);
+            } else
+#elif defined(STRIX_PACKED_ROWS_SM120)
+            if (cuda_fuse_a8) {
+                strix::cuda::core::nvfp4::sm120::swiglu_a8_rows(
+                    w.gate.data(), w.up.data(), w.a8_row_max.data(),
+                    w.a8_q8.data(), w.a8_scales.data(), w.a8_grp_sums.data(),
+                    ff, total_rows, stream, false);
+                linear_batched(prefix + "mlp.down_proj", w.gate.data(), w.y.data(), ff, hidden, total_rows, true, false, true, 0,
+                               nullptr, false, nullptr, 0, allow_wire);
+            } else if (cuda_fuse_nv_swiglu) {
+                strix::cuda::core::nvfp4::sm120::swiglu_pack_groups<<<(total_rows*ff/2+127)/128, 128, 0, stream>>>(
+                    w.gate.data(), w.up.data(), packed_in, blocks_in_ff, total_rows*ff/2,
+                    scales_.at(prefix+"mlp.down_proj.input_scale"));
+                linear_batched(prefix + "mlp.down_proj", w.gate.data(), w.y.data(), ff, hidden, total_rows, true, false, true, 0,
+                               nullptr, false, nullptr, 0, allow_wire);
             } else
 #endif
             {
@@ -2259,16 +2451,40 @@ public:
                     w.x.data(), w.y.data(),
                     reinterpret_cast<const unsigned short*>(ptr(prefix+"post_feedforward_layernorm.weight")),
                     w_next, hidden, 1e-8F, 1e-5F, w_next ? scratch_in : nullptr);
-            } else
-#endif
-            if (fuse_norms && l + 1U < 52U) {
+            } else if (fuse_norms && l + 1U < 52U) {
                 const auto next_in = std::string(root)+"layers."+std::to_string(l+1U)+".input_layernorm.weight";
                 op::norm_residual_prenorm<<<total_rows, 256, 0, stream>>>(
                     w.y.data(), w.x.data(),
                     reinterpret_cast<const unsigned short*>(ptr(prefix+"post_feedforward_layernorm.weight")),
                     reinterpret_cast<const unsigned short*>(ptr(next_in)),
                     hidden, 1e-8F, 1e-5F, scratch_in);
-            } else {
+            } else
+#elif defined(STRIX_PACKED_ROWS_SM120)
+            if (cuda_fuse_a8 && l + 1U < 52U) {
+                const auto next_in = std::string(root)+"layers."+std::to_string(l+1U)+".input_layernorm.weight";
+                strix::cuda::core::nvfp4::sm120::norm_residual_prenorm_a8_rows(
+                    w.y.data(), w.x.data(),
+                    reinterpret_cast<const unsigned short*>(ptr(prefix+"post_feedforward_layernorm.weight")),
+                    reinterpret_cast<const unsigned short*>(ptr(next_in)),
+                    w.a8_q8.data(), w.a8_scales.data(), w.a8_grp_sums.data(),
+                    hidden, 1e-8F, 1e-5F, total_rows, stream);
+            } else if (cuda_fuse_nv_pack && l + 1U < 52U) {
+                const auto next_in = std::string(root)+"layers."+std::to_string(l+1U)+".input_layernorm.weight";
+                strix::cuda::core::nvfp4::sm120::norm_residual_prenorm_pack_groups<<<total_rows, 256, 0, stream>>>(
+                    w.y.data(), w.x.data(),
+                    reinterpret_cast<const unsigned short*>(ptr(prefix+"post_feedforward_layernorm.weight")),
+                    reinterpret_cast<const unsigned short*>(ptr(next_in)),
+                    hidden, 1e-8F, 1e-5F, packed_in, blocks_in_h, 0x1p-8F);
+            } else if (fuse_norms && l + 1U < 52U) {
+                const auto next_in = std::string(root)+"layers."+std::to_string(l+1U)+".input_layernorm.weight";
+                op::norm_residual_prenorm<<<total_rows, 256, 0, stream>>>(
+                    w.y.data(), w.x.data(),
+                    reinterpret_cast<const unsigned short*>(ptr(prefix+"post_feedforward_layernorm.weight")),
+                    reinterpret_cast<const unsigned short*>(ptr(next_in)),
+                    hidden, 1e-8F, 1e-5F, nullptr);
+            } else
+#endif
+            {
                 norm(prefix + "post_feedforward_layernorm", true);
             }
             if (packed_draft_ && l % 12 == 1)
@@ -2282,7 +2498,7 @@ public:
             throw std::invalid_argument("Muse batched cohort requires --device-target");
         if (slots == 0 || context == 0 || context > context_tokens())
             throw std::invalid_argument("Muse batched cohort: invalid slots or context");
-        work_ = std::make_unique<Workspace>(std::max(4096U, context), bool(packed_draft_), wmma_, tensor_, sharded_draft_, slots);
+        work_ = std::make_unique<Workspace>(std::max(4096U, context), bool(packed_draft_), wmma_, tensor_, sharded_draft_, slots, block_);
 #ifdef STRIX_PACKED_ROWS_SM120
         if (wide_ && tensor_ && !lt_ && !fractional_ && !fp8_int4_) prepare_prompt();
 #endif
@@ -2317,6 +2533,7 @@ public:
 #endif
         return 32U;
     }
+    unsigned draft_block_rows() const override { return block_; }
 
     void prefill_tile_impl(unsigned slot, unsigned count, bool is_last,
                            const std::vector<unsigned>& cmd,
@@ -2376,7 +2593,7 @@ public:
         while (done < tokens.size()) {
             const unsigned left = static_cast<unsigned>(tokens.size()) - done;
             const unsigned count = wide_ ? moe_prompt_pass::next_pass(left, tile)
-                                         : std::min(block, left);
+                                         : std::min(block_, left);
             const unsigned cur = pos + done;
             const bool is_last = (done + count == tokens.size());
             cmd.resize(count + 1);
@@ -2445,7 +2662,7 @@ public:
 #endif
         if (!peer_ && !use_lt && (w.batch_step_graphs.contains(total_rows) || w.batch_step_graphs.size() < kMaxBatchGraphs)) {
             const exec::GraphRouteScope route(plain_batch ? exec::GraphRoute::cohort : exec::GraphRoute::cohort_wide);
-            launched = w.batch_step_graphs[total_rows].try_launch_resident(stream, total_rows, step_batch, w.num_slots * block);
+            launched = w.batch_step_graphs[total_rows].try_launch_resident(stream, total_rows, step_batch, w.num_slots * block_);
         }
         if (!launched) step_batch();
         std::vector<std::uint32_t> out(rank_ ? 0U : total_rows);
@@ -2543,9 +2760,9 @@ public:
                 auto att = prefix + "self_attn.";
                 auto conv = [&](const std::string& key, bool post) {
                     if (!post) dense(key + "kernel_projection.weight", w.y.data(), w.delta.data(), 1664);
-                    df::packed::filter_batched<<<dim3(block*hidden/256, batch), 256, 0, stream>>>(
+                    df::packed::filter_batched<<<dim3(block_*hidden/256, batch), 256, 0, stream>>>(
                         {w.y.data(), bits(key + "base_kernel"), w.delta.data(), w.filtered.data(), hidden, 2, 16, unsigned(post)},
-                        block, 1664, post ? w.x.data() : nullptr);
+                        block_, 1664, post ? w.x.data() : nullptr);
                 };
                 normalize_draft(prefix + "input_layernorm", w.x.data(), w.y.data());
                 conv(prefix + "attention_conv.", false);
@@ -2582,26 +2799,46 @@ public:
                 conv(prefix + "mlp_conv.", false);
                 linear_batched(prefix + "mlp.gate_proj", src, w.gate.data(), hidden, d_ff, total_rows, false, true);
                 linear_batched(prefix + "mlp.up_proj", src, w.up.data(), hidden, d_ff, total_rows, false, true, reuse_draft);
-                op::swiglu<<<total_rows*d_ff/256, 256, 0, stream>>>(w.gate.data(), w.up.data());
-                linear_batched(prefix + "mlp.down_proj", w.gate.data(), w.y.data(), d_ff, hidden, total_rows, shard, true,
-                               false, 0, nullptr, false, nullptr, 0, allow_wire);
+#ifdef STRIX_PACKED_ROWS_SM120
+                if (tensor_ && nv) {
+                    float* scratch_in = w.batch_input.data() ? w.batch_input.data() : input_.data();
+                    auto packed_p = reinterpret_cast<unsigned char*>(scratch_in);
+                    auto blocks_p = packed_p + std::size_t{total_rows} * d_ff / 2;
+                    strix::cuda::core::nvfp4::sm120::swiglu_pack_groups<<<(total_rows*d_ff/2+127)/128, 128, 0, stream>>>(
+                        w.gate.data(), w.up.data(), packed_p, blocks_p, total_rows*d_ff/2, 0x1p-8F);
+                    linear_batched(prefix + "mlp.down_proj", w.gate.data(), w.y.data(), d_ff, hidden, total_rows, shard, true,
+                                   true, 0, nullptr, false, nullptr, 0, allow_wire);
+                } else if (tensor_ && !nv && !peer_ && total_rows <= w.a8_max_rows) {
+                    strix::cuda::core::nvfp4::sm120::swiglu_a8_rows(
+                        w.gate.data(), w.up.data(), w.a8_row_max.data(),
+                        w.a8_q8.data(), w.a8_scales.data(), w.a8_grp_sums.data(),
+                        d_ff, total_rows, stream, true);
+                    linear_batched(prefix + "mlp.down_proj", w.gate.data(), w.y.data(), d_ff, hidden, total_rows, shard, true,
+                                   true, 0, nullptr, false, nullptr, 0, allow_wire);
+                } else
+#endif
+                {
+                    op::swiglu<<<total_rows*d_ff/256, 256, 0, stream>>>(w.gate.data(), w.up.data());
+                    linear_batched(prefix + "mlp.down_proj", w.gate.data(), w.y.data(), d_ff, hidden, total_rows, shard, true,
+                                   false, 0, nullptr, false, nullptr, 0, allow_wire);
+                }
                 conv(prefix + "mlp_conv.", true);
             }
             normalize_draft("norm", w.x.data(), w.y.data());
             float* logits_out = w.batch_output.data() ? w.batch_output.data() : output_.data();
-            const bool compact_head = (depth < block - 1U) || !wmma_;
+            const bool compact_head = (depth < block_ - 1U) || !(wmma_ || tensor_);
             float* head_src = w.y.data();
             unsigned head_rows = total_rows;
             if (compact_head) {
                 const std::size_t row_bytes = std::size_t{hidden} * sizeof(float);
 #if defined(__HIPCC__)
                 gpu::check(hipMemcpy2DAsync(w.taps.data(), std::size_t{depth} * row_bytes,
-                    w.y.data() + hidden, std::size_t{block} * row_bytes,
+                    w.y.data() + hidden, std::size_t{block_} * row_bytes,
                     std::size_t{depth} * row_bytes, batch, hipMemcpyDeviceToDevice, stream),
                     "compact draft rows");
 #else
                 gpu::check(cudaMemcpy2DAsync(w.taps.data(), std::size_t{depth} * row_bytes,
-                    w.y.data() + hidden, std::size_t{block} * row_bytes,
+                    w.y.data() + hidden, std::size_t{block_} * row_bytes,
                     std::size_t{depth} * row_bytes, batch, cudaMemcpyDeviceToDevice, stream),
                     "compact draft rows");
 #endif
@@ -2621,7 +2858,7 @@ public:
                             logits_out, vocab_n, 1.F, 0.F, w.chunk_ids.data(), w.chunk_scores.data(), depth, nullptr, vocab_base);
                     } else {
                         df::packed::shortlist_batched<false><<<dim3(draft_rows, df::packed::chunks), 256, 0, stream>>>(
-                            logits_out, vocab_n, 1.F, 0.F, w.chunk_ids.data(), w.chunk_scores.data(), block, nullptr, vocab_base);
+                            logits_out, vocab_n, 1.F, 0.F, w.chunk_ids.data(), w.chunk_scores.data(), block_, nullptr, vocab_base);
                     }
                     df::packed::shortlist<true><<<draft_rows, 256, 0, stream>>>(
                         w.chunk_scores.data(), df::packed::chunks*16, 1, 1,
@@ -2644,13 +2881,13 @@ public:
             {
                 linear_batched("lm_head", head_src, logits_out, hidden, vocab, head_rows);
                 dense("candidate_selector.hidden_projection.weight", w.y.data(), w.selector.data(), 256);
-                if (wmma_) {
+                if (wmma_ || tensor_) {
                     if (compact_head) {
                         df::packed::shortlist_batched<true><<<dim3(draft_rows, df::packed::chunks), 256, 0, stream>>>(
                             logits_out, vocab, 1.F, 0.F, w.chunk_ids.data(), w.chunk_scores.data(), depth);
                     } else {
                         df::packed::shortlist_batched<false><<<dim3(draft_rows, df::packed::chunks), 256, 0, stream>>>(
-                            logits_out, vocab, 1.F, 0.F, w.chunk_ids.data(), w.chunk_scores.data(), block);
+                            logits_out, vocab, 1.F, 0.F, w.chunk_ids.data(), w.chunk_scores.data(), block_);
                     }
                     df::packed::shortlist<true><<<draft_rows, 256, 0, stream>>>(
                         w.chunk_scores.data(), df::packed::chunks*16, 1, 1,
@@ -2664,7 +2901,7 @@ public:
                 w.candidates.data(), w.unary.data(), w.selector.data(),
                 bits("candidate_selector.predecessor_codebook"),
                 bits("candidate_selector.successor_codebook"),
-                w.command.data() + 1, depth);
+                w.command.data() + 1, depth, block_);
         };
         bool launched = false;
         const bool use_lt =
@@ -2683,7 +2920,7 @@ public:
         if (!use_lt && !(peer_ && shard)) {
             const exec::GraphRouteScope route(exec::GraphRoute::draft_lanes);
             launched = w.propose_batch_graphs[{batch, depth}].try_launch_resident(
-                stream, total_rows, step_propose, w.num_slots * block);
+                stream, total_rows, step_propose, w.num_slots * block_);
         }
         if (!launched) step_propose();
         if (!rank_) gpu::copy(toks.data(), w.command.data() + 1, toks.size() * sizeof(unsigned), gpu::device_to_host, stream);
@@ -2692,15 +2929,15 @@ public:
         if (mapped_ && shard) mapped_->check();
 #endif
         if (rank_) return {};
-        std::vector<std::uint32_t> proposals(batch * (block - 1), 0U);
+        std::vector<std::uint32_t> proposals(batch * (block_ - 1), 0U);
         for (unsigned b = 0; b < batch; ++b)
             for (unsigned r = 1; r <= depth; ++r)
-                proposals[b * (block - 1) + (r - 1)] = toks[b * block + r];
+                proposals[b * (block_ - 1) + (r - 1)] = toks[b * block_ + r];
         return proposals;
     }
 
     std::vector<std::uint32_t> propose_batch(std::span<const SlotProposalInput> slots) override {
-        return propose_batch(slots, block - 1U);
+        return propose_batch(slots, block_ - 1U);
     }
 
     std::vector<std::uint32_t> propose_batch(std::span<const SlotProposalInput> slots,
@@ -2711,17 +2948,17 @@ public:
         auto& w = *work_;
         const unsigned batch = static_cast<unsigned>(slots.size());
         if (batch == 0 || batch > w.num_slots) throw std::invalid_argument("Muse propose_batch: invalid batch size");
-        const unsigned depth = std::clamp(max_draft_rows, 1U, block - 1U);
-        const unsigned total_rows = batch * block;
+        const unsigned depth = std::clamp(max_draft_rows, 1U, block_ - 1U);
+        const unsigned total_rows = batch * block_;
         std::vector<unsigned> toks(total_rows, draft_config_.mask_token);
         std::vector<op::RowPos> rpos(total_rows);
         for (unsigned b = 0; b < batch; ++b) {
             if (slots[b].slot >= w.num_slots || slots[b].anchor >= vocab)
                 throw std::invalid_argument("Muse propose_batch: invalid slot or anchor");
-            toks[b * block] = slots[b].anchor;
-            const unsigned end_pos = slots[b].pos + block;
-            for (unsigned r = 0; r < block; ++r)
-                rpos[b * block + r] = op::RowPos{slots[b].slot, slots[b].pos + r, end_pos};
+            toks[b * block_] = slots[b].anchor;
+            const unsigned end_pos = slots[b].pos + block_;
+            for (unsigned r = 0; r < block_; ++r)
+                rpos[b * block_ + r] = op::RowPos{slots[b].slot, slots[b].pos + r, end_pos};
         }
         if (peer_ && !rank_ && sharded_draft_) {
             if (total_rows > scratch) throw std::invalid_argument("Muse propose_batch: TP2 rows exceed command buffer");

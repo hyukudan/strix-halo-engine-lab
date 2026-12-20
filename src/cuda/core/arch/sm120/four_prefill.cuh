@@ -20,6 +20,175 @@ static __global__ void pack_groups(const float* input, unsigned char* packed, un
     packed[i]=fp::e2m1_encode_scaled(v.x,scale)|(fp::e2m1_encode_scaled(v.y,scale)<<4);
 }
 
+// Fused SwiGLU + NVFP4 group packing in a single pass (zero write/read of intermediate gate).
+// Bitwise identical to op::swiglu + pack_groups.
+static __global__ void swiglu_pack_groups(const float* __restrict__ gate,
+                                          const float* __restrict__ up,
+                                          unsigned char* __restrict__ packed,
+                                          unsigned char* __restrict__ blocks,
+                                          unsigned pairs, float global) {
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=pairs) return;
+    namespace fp=weight::scalar_float;
+    float2 g=reinterpret_cast<const float2*>(gate)[i];
+    float2 u=reinterpret_cast<const float2*>(up)[i];
+    float vx=fp::bf16_round(g.x/(1.F+expf(-g.x))*u.x);
+    float vy=fp::bf16_round(g.y/(1.F+expf(-g.y))*u.y);
+    float peak=fmaxf(fabsf(vx),fabsf(vy));
+    for (unsigned d=4;d;d/=2) peak=fmaxf(peak,__shfl_xor_sync(0xffffffffU,peak,d,8));
+    auto code=fp::e4m3_encode(fminf(448.F,fmaxf(peak/(6*global),0x1p-9F)));
+    float scale=global*fp::e4m3(code);
+    if (i%8==0) blocks[i/8]=code;
+    packed[i]=fp::e2m1_encode_scaled(vx,scale)|(fp::e2m1_encode_scaled(vy,scale)<<4);
+}
+
+// Fused pre-RMSNorm + NVFP4 pack_groups (1 CTA/row, 256 threads).
+// Preserves op::norm's exact visit_row(batch=8) reduction order; bitwise identical to op::norm + pack_groups.
+static __global__ void norm_pack_groups(const float* __restrict__ x,
+                                        const unsigned short* __restrict__ weights,
+                                        unsigned width, float eps,
+                                        unsigned char* __restrict__ packed,
+                                        unsigned char* __restrict__ blocks,
+                                        float global) {
+    __shared__ float sum[256];
+    namespace fp=weight::scalar_float;
+    const unsigned t=threadIdx.x, base=blockIdx.x*width;
+    float s=0.F;
+    unsigned j=t;
+    for (; j+7U*256U<width; j+=8U*256U) {
+        float vals[8];
+#pragma unroll
+        for (unsigned k=0;k<8;++k) vals[k]=x[base+j+k*256U];
+#pragma unroll
+        for (unsigned k=0;k<8;++k) s+=vals[k]*vals[k];
+    }
+    for (; j<width; j+=256U) { float v=x[base+j]; s+=v*v; }
+    sum[t]=s;
+    __syncthreads();
+    for (unsigned d=128U; d>=32U; d>>=1) {
+        if (t<d) sum[t]+=sum[t+d];
+        __syncthreads();
+    }
+    if (t<32U) {
+        float v=sum[t];
+        for (unsigned d=16U; d; d>>=1) v+=__shfl_down_sync(0xffffffffU, v, d);
+        if (!t) sum[0]=v;
+    }
+    __syncthreads();
+    const float inv=1.F/sqrtf(sum[0]/width+eps);
+    const unsigned pairs=width>>1U;
+    const float2* x2=reinterpret_cast<const float2*>(x+base);
+    unsigned char* dst_p=packed+std::size_t{blockIdx.x}*pairs;
+    unsigned char* dst_b=blocks+std::size_t{blockIdx.x}*(width>>4U);
+    for (unsigned i=t; i<pairs; i+=256U) {
+        float2 xv=x2[i];
+        float w0=fp::u2f(unsigned(weights[2U*i])<<16)+1.F;
+        float w1=fp::u2f(unsigned(weights[2U*i+1U])<<16)+1.F;
+        float vx=fp::bf16_round(xv.x*inv*w0);
+        float vy=fp::bf16_round(xv.y*inv*w1);
+        float peak=fmaxf(fabsf(vx),fabsf(vy));
+        for (unsigned d=4;d;d/=2) peak=fmaxf(peak,__shfl_xor_sync(0xffffffffU,peak,d,8));
+        auto code=fp::e4m3_encode(fminf(448.F,fmaxf(peak/(6*global),0x1p-9F)));
+        float scale=global*fp::e4m3(code);
+        if ((i&7U)==0U) dst_b[i>>3U]=code;
+        dst_p[i]=fp::e2m1_encode_scaled(vx,scale)|(fp::e2m1_encode_scaled(vy,scale)<<4);
+    }
+}
+
+// Fused post-norm residual update + next pre-norm + NVFP4 pack_groups (1 CTA/row, 256 threads).
+// Preserves op::norm_residual_prenorm's exact visit_row(batch=8) reduction order.
+// Bitwise identical to op::norm(post) + op::norm(pre) + pack_groups.
+static __global__ void norm_residual_prenorm_pack_groups(const float* __restrict__ y,
+                                                         float* __restrict__ x,
+                                                         const unsigned short* __restrict__ w_post,
+                                                         const unsigned short* __restrict__ w_pre,
+                                                         unsigned width, float eps_post, float eps_pre,
+                                                         unsigned char* __restrict__ packed,
+                                                         unsigned char* __restrict__ blocks,
+                                                         float global) {
+    __shared__ float smem[256];
+    namespace fp=weight::scalar_float;
+    const unsigned t=threadIdx.x, base=blockIdx.x*width;
+    float s1=0.F;
+    unsigned j=t;
+    for (; j+7U*256U<width; j+=8U*256U) {
+        float vals[8];
+#pragma unroll
+        for (unsigned k=0;k<8;++k) vals[k]=y[base+j+k*256U];
+#pragma unroll
+        for (unsigned k=0;k<8;++k) s1+=vals[k]*vals[k];
+    }
+    for (; j<width; j+=256U) { float v=y[base+j]; s1+=v*v; }
+    smem[t]=s1;
+    __syncthreads();
+    for (unsigned d=128U; d>=32U; d>>=1) {
+        if (t<d) smem[t]+=smem[t+d];
+        __syncthreads();
+    }
+    if (t<32U) {
+        float v=smem[t];
+        for (unsigned d=16U; d; d>>=1) v+=__shfl_down_sync(0xffffffffU, v, d);
+        if (!t) smem[0]=v;
+    }
+    __syncthreads();
+    const float inv1=1.F/sqrtf(smem[0]/width+eps_post);
+    float s2=0.F;
+    j=t;
+    for (; j+7U*256U<width; j+=8U*256U) {
+        float vy[8], vw[8], vx[8];
+#pragma unroll
+        for (unsigned k=0;k<8;++k) {
+            unsigned idx=j+k*256U;
+            vy[k]=y[base+idx];
+            vw[k]=fp::u2f(unsigned(w_post[idx])<<16)+1.F;
+            vx[k]=x[base+idx];
+        }
+#pragma unroll
+        for (unsigned k=0;k<8;++k) {
+            float xn=fp::bf16_round(vx[k]+fp::bf16_round(vy[k]*inv1*vw[k]));
+            x[base+j+k*256U]=xn;
+            s2+=xn*xn;
+        }
+    }
+    for (; j<width; j+=256U) {
+        float vw=fp::u2f(unsigned(w_post[j])<<16)+1.F;
+        float xn=fp::bf16_round(x[base+j]+fp::bf16_round(y[base+j]*inv1*vw));
+        x[base+j]=xn;
+        s2+=xn*xn;
+    }
+    __syncthreads();
+    smem[t]=s2;
+    __syncthreads();
+    for (unsigned d=128U; d>=32U; d>>=1) {
+        if (t<d) smem[t]+=smem[t+d];
+        __syncthreads();
+    }
+    if (t<32U) {
+        float v=smem[t];
+        for (unsigned d=16U; d; d>>=1) v+=__shfl_down_sync(0xffffffffU, v, d);
+        if (!t) smem[0]=v;
+    }
+    __syncthreads();
+    const float inv2=1.F/sqrtf(smem[0]/width+eps_pre);
+    const unsigned pairs=width>>1U;
+    const float2* x2=reinterpret_cast<const float2*>(x+base);
+    unsigned char* dst_p=packed+std::size_t{blockIdx.x}*pairs;
+    unsigned char* dst_b=blocks+std::size_t{blockIdx.x}*(width>>4U);
+    for (unsigned i=t; i<pairs; i+=256U) {
+        float2 xv=x2[i];
+        float w0=fp::u2f(unsigned(w_pre[2U*i])<<16)+1.F;
+        float w1=fp::u2f(unsigned(w_pre[2U*i+1U])<<16)+1.F;
+        float vx=fp::bf16_round(xv.x*inv2*w0);
+        float vy=fp::bf16_round(xv.y*inv2*w1);
+        float peak=fmaxf(fabsf(vx),fabsf(vy));
+        for (unsigned d=4;d;d/=2) peak=fmaxf(peak,__shfl_xor_sync(0xffffffffU,peak,d,8));
+        auto code=fp::e4m3_encode(fminf(448.F,fmaxf(peak/(6*global),0x1p-9F)));
+        float scale=global*fp::e4m3(code);
+        if ((i&7U)==0U) dst_b[i>>3U]=code;
+        dst_p[i]=fp::e2m1_encode_scaled(vx,scale)|(fp::e2m1_encode_scaled(vy,scale)<<4);
+    }
+}
+
 // 128 channels x 64 rows. Each warp retains eight m16n8 accumulators.
 // Pad the packed rows by 16 bytes so eight quad loads span all banks.
 template<bool Nv>
@@ -119,12 +288,30 @@ inline void project_four(const unsigned* codes, const void* scales, const __half
         four_prefill<Nv><<<dim3(n/128,rows/64),256,0,stream>>>(
             codes,scales,offsets,input,blocks,output,width,width/parts,global);
     } else if constexpr (Nv) {
-        auto launch=[&]<unsigned F,bool Stream=false,unsigned Warps=4>() {
-            packed_rows<F,Stream,Warps><<<dim3(n/(16*Warps),(rows+8*F-1)/(8*F)),32*Warps,0,stream>>>(
+        auto launch=[&]<unsigned F,bool Stream=false,unsigned Warps=4,unsigned SplitK=1>() {
+            constexpr unsigned Groups=Warps/SplitK;
+            packed_rows<F,Stream,Warps,SplitK><<<dim3(n/(16*Groups),(rows+8*F-1)/(8*F)),32*Warps,0,stream>>>(
                 codes,static_cast<const unsigned*>(scales),static_cast<const unsigned*>(input),
                 blocks,output,width,rows,global);
         };
-        if (width%256==0 && rows>16) launch.template operator()<4,true>();
+        const unsigned k_tiles=width/256;
+        if (width%256==0 && n<=512 && k_tiles>=8) {
+            if (rows>24) launch.template operator()<4,true,8,8>();
+            else if (rows>16) launch.template operator()<3,true,8,8>();
+            else if (rows>8) launch.template operator()<2,true,8,8>();
+            else launch.template operator()<1,true,8,8>();
+        } else if (width%256==0 && n<=8192 && k_tiles>=8) {
+            if (rows>24) launch.template operator()<4,true,4,4>();
+            else if (rows>16) launch.template operator()<3,true,4,4>();
+            else if (rows>8) launch.template operator()<2,true,4,4>();
+            else launch.template operator()<1,true,4,4>();
+        } else if (width%256==0 && n<=24576 && k_tiles>=8) {
+            if (rows>24) launch.template operator()<4,true,4,2>();
+            else if (rows>16) launch.template operator()<3,true,4,2>();
+            else if (rows>8) launch.template operator()<2,true,4,2>();
+            else launch.template operator()<1,true,4,2>();
+        } else if (width%256==0 && rows>24) launch.template operator()<4,true>();
+        else if (width%256==0 && rows>16) launch.template operator()<3,true>();
         else if (rows>16) launch.template operator()<4>();
         else if (width%256==0 && n<=1024) {
             if (rows>8) launch.template operator()<2,true,1>();

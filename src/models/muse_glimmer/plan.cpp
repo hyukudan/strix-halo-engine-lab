@@ -143,7 +143,7 @@ spec::dflash::Config assistant(const Path& directory, bool nvfp4) {
     }), "draft attention layers");
     check(c.hidden == 6656 && c.layers == 5 && c.intermediate == 19968 && c.heads == 32 &&
           c.kv_heads == 8 && c.head_dim == 128 && c.vocab == 202048 && c.window == 2048 &&
-          !c.causal_block && c.block == 16 && c.mask_token == 201818 && c.conv_taps == 2 &&
+          !c.causal_block && c.block >= 16 && c.block <= 32 && c.mask_token == 201818 && c.conv_taps == 2 &&
           c.conv_group == 16 && c.selector_rank == 256 && c.selector_top_k == 16 &&
           c.target_layers == std::vector<std::uint32_t>{1,13,25,37,49}, "DFlash-2");
     if (nvfp4) {

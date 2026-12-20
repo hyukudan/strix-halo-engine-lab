@@ -377,6 +377,8 @@ inline void launch_fractional_wmma(const unsigned* codes, const __half* scales,
         }
     } else if (rows >= 32) {
         launch.template operator()<4>();
+    } else if (rows > 16) {
+        launch.template operator()<2>();
     } else {
         launch.template operator()<1>();
     }

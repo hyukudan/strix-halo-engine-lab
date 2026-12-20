@@ -251,7 +251,7 @@ int main(int argc, char** argv) try {
     if (use_cohort) {
         auto* ops = batch_ops(*engine);
         if (!ops) throw std::logic_error("Muse engine missing BatchOps");
-        MuseCohortConfig mcfg{slots, context, 16U, !draft.empty(), 0U, ops->cohort_tile_rows()};
+        MuseCohortConfig mcfg{slots, context, ops->draft_block_rows(), !draft.empty(), 0U, ops->cohort_tile_rows()};
         cohort_backend = make_muse_cohort(*ops, mcfg);
         auto cohort_cfg = muse_cohort_config(mcfg, ops->has_drafter(), ops->prompt_tile_rows());
         cohort_session = std::make_unique<serve::CohortSession>(queue, *cohort_backend, std::move(cohort_cfg));

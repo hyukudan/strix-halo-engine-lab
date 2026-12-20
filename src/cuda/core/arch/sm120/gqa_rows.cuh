@@ -223,29 +223,44 @@ inline void split_attention(float* q, const float* gate, const __half* cache, co
     merge_keys<<<heads*rows,128,0,stream>>>(q,gate,partial);
 }
 
+template<unsigned Heads=1>
 __global__ void split_keys_batched(const float* q, const __half* cache,
                                    const exec::dense_step::RowPos* rows, std::size_t slot_stride,
                                    unsigned capacity, unsigned window, unsigned kv,
                                    PartialAttention* partial) {
-    unsigned h=blockIdx.x, r=blockIdx.y, t=threadIdx.x%32, split=4*blockIdx.z+threadIdx.x/32;
+    unsigned h=blockIdx.x*Heads, r=blockIdx.y, t=threadIdx.x%32, split=4*blockIdx.z+threadIdx.x/32;
     const auto rp=rows[r];
     unsigned pos=rp.pos, last=rp.end ? rp.end-1 : pos;
     unsigned first=window && pos>=window ? pos+1-window : 0;
     const __half* slot_cache=cache+std::size_t{rp.slot}*slot_stride;
-    unsigned head=r*gridDim.x+h;
-    float a[4], acc[4]{}, peak=-1e30F, denom=0;
+    unsigned head=r*gridDim.x*Heads+h;
+    float a[Heads][4], acc[Heads][4]{}, peak[Heads], denom[Heads]{};
 #pragma unroll
-    for (unsigned d=0;d<4;++d) a[d]=q[head*128+t+32*d];
-    for (unsigned key=first+split;key<=last;key+=kv_splits) {
-        std::size_t j=std::size_t{((key%capacity)*kv+h/(gridDim.x/kv))*256+t};
-        exec::dense_step::accumulate_kv(a,slot_cache+j,acc,peak,denom);
+    for (unsigned u=0;u<Heads;++u) {
+        peak[u]=-1e30F;
+#pragma unroll
+        for (unsigned d=0;d<4;++d) a[u][d]=q[(head+u)*128+t+32*d];
     }
-    auto& out=partial[head*kv_splits+split];
+    unsigned slot=(first+split)%capacity;
+    unsigned group=h/(gridDim.x*Heads/kv);
+    for (unsigned key=first+split;key<=last;key+=kv_splits) {
+        std::size_t j=std::size_t{(slot*kv+group)*256+t};
 #pragma unroll
-    for (unsigned d=0;d<4;++d) out.value[t+32*d]=acc[d];
-    if (!t) {
-        out.peak=peak;
-        out.denom=denom;
+        for (unsigned u=0;u<Heads;++u)
+            exec::dense_step::accumulate_kv(a[u],slot_cache+j,acc[u],peak[u],denom[u]);
+        slot+=kv_splits;
+        if (slot>=capacity) slot-=capacity;
+        if (capacity<kv_splits) slot=(key+kv_splits)%capacity;
+    }
+#pragma unroll
+    for (unsigned u=0;u<Heads;++u) {
+        auto& out=partial[(head+u)*kv_splits+split];
+#pragma unroll
+        for (unsigned d=0;d<4;++d) out.value[t+32*d]=acc[u][d];
+        if (!t) {
+            out.peak=peak[u];
+            out.denom=denom[u];
+        }
     }
 }
 
@@ -253,8 +268,12 @@ inline void split_attention_batched(float* q, const float* gate, const __half* c
                                     const exec::dense_step::RowPos* rows, std::size_t slot_stride,
                                     unsigned capacity, unsigned window, unsigned heads, unsigned kv,
                                     unsigned total_rows, PartialAttention* partial, cudaStream_t stream) {
-    split_keys_batched<<<dim3(heads,total_rows,kv_splits/4),128,0,stream>>>(
-        q,cache,rows,slot_stride,capacity,window,kv,partial);
+    if (total_rows>=8 && heads%(4*kv)==0)
+        split_keys_batched<4><<<dim3(heads/4,total_rows,kv_splits/4),128,0,stream>>>(
+            q,cache,rows,slot_stride,capacity,window,kv,partial);
+    else
+        split_keys_batched<1><<<dim3(heads,total_rows,kv_splits/4),128,0,stream>>>(
+            q,cache,rows,slot_stride,capacity,window,kv,partial);
     merge_keys<<<heads*total_rows,128,0,stream>>>(q,gate,partial);
 }
 } // namespace strix::cuda::core::sm120
