@@ -104,16 +104,16 @@ struct Args : strix::cli::PairArgs {
     Args() : PairArgs(29670U) {}
     std::string checkpoint;
     unsigned gen = 32, width = kMiniCliPrefillRows, tail = 0, positions = 0, cut = 0;
-    bool tail_set = false, pipe_profile = false;
+    bool tail_set = false, width_set = false, pipe_profile = false;
     bool coop_head = false, coop_slots = false;
     bool packed = false, lockstep = false, lockstep_head = false;
     std::string lockstep_wire;
-    bool attention_tp = false, split_kv = false;
+    bool attention_tp = false, attention_tp_set = false, split_kv = false;
     strix::dist::lockstep::ColumnPolicy attention{};
     unsigned pulse_us = 0;
-    bool rounded_slots = false, row_cuts = false, balance_tiles = false;
+    bool rounded_slots = false, no_rounded_slots = false, row_cuts = false, balance_tiles = false;
     strix::spec::DraftTrunk trunk = strix::spec::DraftTrunk::replicated;
-    bool pair_graph = false, parallel_draft = false, ordered_draft = false;
+    bool pair_graph = false, no_pair_graph = false, parallel_draft = false, no_parallel_draft = false, ordered_draft = false;
     strix::dist::lockstep::WireMode mode = strix::dist::lockstep::WireMode::exact_slots;
     std::string dflash;
     strix::dflash_rot_lut::PackRequest rot_lut;
@@ -612,31 +612,42 @@ int main(int argc, char** argv) try {
         if (a.read_pair(s, next, parse_u32)) continue;
         if (s == "--checkpoint") a.checkpoint = next();
         else if (s == "--generate") a.gen = std::max(1U, parse_u32(next()));
-        else if (s == "--prefill-chunk") a.width = parse_u32(next());
+        else if (s == "--prefill-chunk") { a.width = parse_u32(next()); a.width_set = true; }
         else if (s == "--tail") { a.tail = parse_u32(next()); a.tail_set = true; }
         else if (s == "--positions") a.positions = parse_u32(next());
         else if (s == "--cut") a.cut = parse_u32(next());
         else if (s == "--lockstep-ep2") a.lockstep = true;
         else if (s == "--lockstep-head") a.lockstep_head = true;
         else if (s == "--lockstep-rounded-slots") a.rounded_slots = true;
+        else if (s == "--no-lockstep-rounded-slots") a.no_rounded_slots = true;
         else if (s == "--lockstep-draft-tp") a.trunk = ls::draft_trunk(next());
         else if (s == "--lockstep-pulse-us") a.pulse_us = parse_u32(next());
         else if (s == "--lockstep-balance") a.balance_tiles = true;
         else if (s == "--lockstep-row-cuts") a.row_cuts = true;
         else if (s == "--pair-graph") a.pair_graph = true;
+        else if (s == "--no-pair-graph") a.no_pair_graph = true;
         else if (s == "--attention-output") a.attention.output = true;
         else if (s == "--attention-rounded") a.attention.rounded = true;
         else if (s == "--attention-tp") {
             const auto value = next();
-            if (value != "q" && value != "qkv" && value != "heads" && value != "sum")
-                throw std::invalid_argument("--attention-tp expects q, qkv, heads or sum");
-            a.attention_tp = true;
-            a.split_kv = value == "qkv";
-            a.attention.heads = value == "heads" || value == "sum";
-            a.attention.partial = value == "sum";
+            a.attention_tp_set = true;
+            if (value == "off") {
+                a.attention_tp = false;
+                a.split_kv = false;
+                a.attention.heads = false;
+                a.attention.partial = false;
+            } else {
+                if (value != "q" && value != "qkv" && value != "heads" && value != "sum")
+                    throw std::invalid_argument("--attention-tp expects off, q, qkv, heads or sum");
+                a.attention_tp = true;
+                a.split_kv = value == "qkv";
+                a.attention.heads = value == "heads" || value == "sum";
+                a.attention.partial = value == "sum";
+            }
         }
         else if (s == "--ordered-draft") a.ordered_draft = true;
         else if (s == "--parallel-draft") a.parallel_draft = true;
+        else if (s == "--no-parallel-draft") a.no_parallel_draft = true;
         else if (s == "--lockstep-wire") a.lockstep_wire = next();
         else if (s == "--coop-head") a.coop_head = true;
         else if (s == "--packed-decode") a.packed = true;
@@ -658,7 +669,7 @@ int main(int argc, char** argv) try {
     if (a.checkpoint.empty() || a.ids.empty() || a.width == 0U)
         throw std::invalid_argument("usage: --checkpoint FILE --prompt-ids @FILE [--generate 32] [--prefill-chunk N] [--tail N] "
                                     "[--positions N] [--repeat 2] [--placement auto|pair|single] [--cut K] "
-                                    "[--packed-decode] [--pair-graph] [--lockstep-pulse-us N] [--dflash DIR [--ordered-draft]] [--lockstep-ep2 [--lockstep-head] [--lockstep-rounded-slots] [--lockstep-balance] [--lockstep-row-cuts] [--attention-tp q|qkv|heads|sum [--attention-output] [--attention-rounded]] [--parallel-draft] [--lockstep-draft-tp off|ffn|all] "
+                                    "[--packed-decode] [--pair-graph|--no-pair-graph] [--lockstep-pulse-us N] [--dflash DIR [--ordered-draft]] [--lockstep-ep2 [--lockstep-head] [--lockstep-rounded-slots|--no-lockstep-rounded-slots] [--lockstep-balance] [--lockstep-row-cuts] [--attention-tp off|q|qkv|heads|sum [--attention-output] [--attention-rounded]] [--parallel-draft|--no-parallel-draft] [--lockstep-draft-tp off|ffn|all] "
                                     "[--lockstep-wire exact_slots|fast_fp32_reduce|fast_bf16_reduce]] "
                                     "[--topology FILE --node ID | --rank R] [--transport usb4auto|usb4gpu|tcp] [--peer HOST] [--coop-head|--coop-ep2-slots [--coop-wire exact_slots|fast_bf16_reduce|int8_g256|auto]] | --self-cut K1[,K2..]");
     if (a.row_cuts && (!a.lockstep || a.lockstep_wire.empty() || a.lockstep_wire == "exact_slots"))
@@ -693,6 +704,16 @@ int main(int argc, char** argv) try {
         a.packed = true;
         if (a.lockstep_wire.empty()) a.lockstep_wire = "exact_slots";
         a.mode = ls::wire_mode(a.lockstep_wire);
+        // Verified bit-exact 2x Strix Halo defaults (opt out with explicit --no-* / --attention-tp off flags).
+        if (!a.no_pair_graph && !a.pair_graph) a.pair_graph = true;
+        if (!a.attention_tp_set && a.pair_graph && a.mode == ls::WireMode::exact_slots) {
+            a.attention_tp = true;
+            a.split_kv = true;
+        }
+        if (!a.no_rounded_slots && a.mode == ls::WireMode::exact_slots && !a.balance_tiles)
+            a.rounded_slots = true;
+        if (!a.no_parallel_draft && !a.dflash.empty())
+            a.parallel_draft = true;
     }
     if (!a.dflash.empty()) {
         if (!a.self_cut.empty() || a.coop_head || a.coop_slots || a.cut || a.pipe_profile)
@@ -757,6 +778,10 @@ int main(int argc, char** argv) try {
         throw std::invalid_argument("cooperative decode requires two ranks");
     if (a.lockstep && topo.size() != 2U) throw std::invalid_argument("--lockstep-ep2 needs two ranks");
     if (pair && a.packed && !a.lockstep) throw std::invalid_argument("packed pair requires --lockstep-ep2");
+    if (pair && !a.lockstep && !a.coop_head && !a.coop_slots && !a.width_set) {
+        // Two-stage flow-shop prefill needs smaller chunks to overlap stage 0 and stage 1.
+        a.width = prompt.size() <= 8192U ? 1024U : (prompt.size() <= 16384U ? 2048U : 4096U);
+    }
     size_prefill();
     auto d = load(a);
     if (a.lockstep || a.packed) return lockstep_run(*d, topo, a, prompt);
