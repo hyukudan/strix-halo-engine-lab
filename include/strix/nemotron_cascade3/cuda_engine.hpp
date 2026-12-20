@@ -17,12 +17,47 @@
 
 namespace strix::nemotron_cascade3 {
 
+enum class WeightQuant : std::uint8_t {
+    bf16 = 0,   // Exact BF16 reference weights (default, ~58.8 GiB)
+    fp8 = 1,    // In-memory per-row FP8 E4M3 weights (~29.6 GiB)
+    nvfp4 = 2,  // In-memory NVFP4 E2M1 + per-16 E4M3 block scale + per-row FP32 global scale (~17.5 GiB)
+};
+
+enum class LmHeadQuant : std::uint8_t {
+    auto_match = 0,  // Matches body quant (bf16 -> bf16, fp8 -> fp8, nvfp4 -> nvfp4); overrideable
+    bf16 = 1,
+    fp8 = 2,
+    nvfp4 = 3,
+};
+
+[[nodiscard]] inline WeightQuant resolve_lm_head_quant(WeightQuant body, LmHeadQuant lm) noexcept {
+    switch (lm) {
+    case LmHeadQuant::bf16: return WeightQuant::bf16;
+    case LmHeadQuant::fp8: return WeightQuant::fp8;
+    case LmHeadQuant::nvfp4: return WeightQuant::nvfp4;
+    case LmHeadQuant::auto_match:
+    default:
+        return body;
+    }
+}
+
+[[nodiscard]] inline const char* weight_quant_name(WeightQuant q) noexcept {
+    switch (q) {
+    case WeightQuant::bf16: return "bf16";
+    case WeightQuant::fp8: return "fp8";
+    case WeightQuant::nvfp4: return "nvfp4";
+    }
+    return "unknown";
+}
+
 struct CudaEngineOptions {
     int device_index = 0;                  // CUDA device ordinal (default: GPU 0)
     std::uint32_t max_positions = 16384U;  // Maximum sequence length (KV cache capacity per attention layer)
     std::uint32_t max_prefill_chunk = 2048U;  // Maximum tokens processed per prefill chunk
     bool use_cuda_graph = true;            // Capture and replay CUDA Graph for C=1 decode_step()
     bool quiet = false;                    // Suppress load progress messages
+    WeightQuant quant = WeightQuant::bf16; // In-memory weight quantization (default: exact BF16)
+    LmHeadQuant lm_head_quant = LmHeadQuant::auto_match;  // LM head quantization policy
 };
 
 struct CudaEngineStats {
@@ -33,6 +68,42 @@ struct CudaEngineStats {
     std::string device_name;
     int sm_major = 0;
     int sm_minor = 0;
+    WeightQuant quant = WeightQuant::bf16;
+    WeightQuant lm_head_quant = WeightQuant::bf16;
+};
+
+struct DecodeProfile {
+    double embed_ms = 0.0;
+    double rmsnorm_ms = 0.0;
+    double mamba_in_proj_ms = 0.0;
+    double mamba_ssm_core_ms = 0.0;
+    double mamba_out_proj_ms = 0.0;
+    double attn_qkv_proj_ms = 0.0;
+    double attn_kv_gqa_ms = 0.0;
+    double attn_o_proj_ms = 0.0;
+    double moe_router_ms = 0.0;
+    double moe_shared_ms = 0.0;
+    double moe_routed_up_ms = 0.0;
+    double moe_routed_down_ms = 0.0;
+    double lm_head_ms = 0.0;
+    double argmax_ms = 0.0;
+    double total_gpu_ms = 0.0;
+    std::uint32_t steps_averaged = 0U;
+};
+
+struct PrefillProfile {
+    double embed_norm_ms = 0.0;
+    double mamba_proj_ms = 0.0;
+    double mamba_chunk_ms = 0.0;
+    double attn_proj_ms = 0.0;
+    double attn_fa_ms = 0.0;
+    double moe_shared_ms = 0.0;
+    double moe_router_bucket_ms = 0.0;
+    double moe_routed_gemm_ms = 0.0;
+    double moe_act_add_ms = 0.0;
+    double lm_head_ms = 0.0;
+    double total_wall_ms = 0.0;
+    std::uint32_t tokens = 0U;
 };
 
 // Loads a Nemotron-H Hugging Face config.json into a validated Cascade-3 Config.
@@ -73,6 +144,10 @@ public:
 
     // Enables or disables CUDA Graph capture/replay for decode_step() without reloading weights.
     void set_use_cuda_graph(bool enabled);
+
+    // Profiles per-component GPU time for C=1 decode (averaged over `steps` steps) and a prefill chunk.
+    [[nodiscard]] DecodeProfile profile_decode(std::uint32_t steps = 8U);
+    [[nodiscard]] PrefillProfile profile_prefill(std::span<const std::uint32_t> token_ids);
 
     [[nodiscard]] const Config& config() const noexcept;
     [[nodiscard]] const CudaEngineStats& stats() const noexcept;

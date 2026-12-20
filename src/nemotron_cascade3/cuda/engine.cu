@@ -89,6 +89,76 @@ __global__ void rmsnorm_bf16_gain_kernel(const float* __restrict__ x,
     }
 }
 
+// Vectorized C=1 RMSNorm emitting both FP32 (for FP32 router) and FP16 (for fast half2 GEMVs) in 1 pass.
+__global__ void rmsnorm_bf16_gain_c1_f16_kernel(const float* __restrict__ x,
+                                                const __nv_bfloat16* __restrict__ gain,
+                                                float eps, std::uint32_t hidden,
+                                                float* __restrict__ out_f32,
+                                                __half* __restrict__ out_f16) {
+    float sum_sq = 0.0f;
+    const bool vec4 = ((hidden & 3U) == 0U);
+    if (vec4) {
+        const std::uint32_t chunks = hidden >> 2U;
+        const float4* x4 = reinterpret_cast<const float4*>(x);
+        for (std::uint32_t c = threadIdx.x; c < chunks; c += blockDim.x) {
+            const float4 v = x4[c];
+            sum_sq = fmaf(v.x, v.x, sum_sq);
+            sum_sq = fmaf(v.y, v.y, sum_sq);
+            sum_sq = fmaf(v.z, v.z, sum_sq);
+            sum_sq = fmaf(v.w, v.w, sum_sq);
+        }
+    } else {
+        for (std::uint32_t i = threadIdx.x; i < hidden; i += blockDim.x) {
+            const float v = x[i];
+            sum_sq = fmaf(v, v, sum_sq);
+        }
+    }
+    sum_sq = detail::c3_warp_sum(sum_sq);
+
+    __shared__ float warp_sums[8];
+    const std::uint32_t warp = threadIdx.x >> 5U;
+    const std::uint32_t lane = threadIdx.x & 31U;
+    if (lane == 0U) warp_sums[warp] = sum_sq;
+    __syncthreads();
+
+    __shared__ float inv_rms_shared;
+    if (threadIdx.x == 0U) {
+        float total = 0.0f;
+        const std::uint32_t nwarps = blockDim.x >> 5U;
+        for (std::uint32_t w = 0U; w < nwarps; ++w) total += warp_sums[w];
+        inv_rms_shared = rsqrtf(total / static_cast<float>(hidden) + eps);
+    }
+    __syncthreads();
+
+    const float inv_rms = inv_rms_shared;
+    if (vec4) {
+        const std::uint32_t chunks = hidden >> 2U;
+        const float4* x4 = reinterpret_cast<const float4*>(x);
+        const uint2* g4 = reinterpret_cast<const uint2*>(gain);
+        float4* y4 = reinterpret_cast<float4*>(out_f32);
+        uint2* h4 = reinterpret_cast<uint2*>(out_f16);
+        for (std::uint32_t c = threadIdx.x; c < chunks; c += blockDim.x) {
+            const float4 xv = x4[c];
+            const uint2 gv = g4[c];
+            const float2 g0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&gv.x));
+            const float2 g1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&gv.y));
+            const float4 yv = make_float4(xv.x * inv_rms * g0.x, xv.y * inv_rms * g0.y,
+                                          xv.z * inv_rms * g1.x, xv.w * inv_rms * g1.y);
+            if (y4 != nullptr) y4[c] = yv;
+            const __half2 h0 = __floats2half2_rn(yv.x, yv.y);
+            const __half2 h1 = __floats2half2_rn(yv.z, yv.w);
+            h4[c] = make_uint2(*reinterpret_cast<const unsigned*>(&h0),
+                               *reinterpret_cast<const unsigned*>(&h1));
+        }
+    } else {
+        for (std::uint32_t i = threadIdx.x; i < hidden; i += blockDim.x) {
+            const float v = x[i] * inv_rms * __bfloat162float(gain[i]);
+            if (out_f32 != nullptr) out_f32[i] = v;
+            out_f16[i] = __float2half_rn(v);
+        }
+    }
+}
+
 __global__ void f32_to_bf16_kernel(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst,
                                    std::size_t count) {
     const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -433,6 +503,108 @@ void upload_f32(void* dst_dev, std::span<const float> src, cudaStream_t stream) 
     C3_CK(cudaStreamSynchronize(stream));
 }
 
+struct DeviceStagingGuard {
+    __nv_bfloat16* ptr = nullptr;
+    std::size_t cap_elems = 0U;
+    explicit DeviceStagingGuard(std::size_t elems) : cap_elems(elems) {
+        if (elems > 0U) {
+            C3_CK(cudaMalloc(&ptr, elems * sizeof(__nv_bfloat16)));
+        }
+    }
+    ~DeviceStagingGuard() noexcept {
+        if (ptr != nullptr) (void)cudaFree(ptr);
+    }
+    DeviceStagingGuard(const DeviceStagingGuard&) = delete;
+    DeviceStagingGuard& operator=(const DeviceStagingGuard&) = delete;
+};
+
+void quantize_bf16_staging_into_linear(const detail::LinearWeight& dst,
+                                       const __nv_bfloat16* src_bf16_dev,
+                                       std::size_t row_offset, std::uint32_t rows, std::uint32_t cols,
+                                       cudaStream_t stream) {
+    if (dst.quant == WeightQuant::fp8) {
+        C3_CK(detail::launch_quantize_bf16_to_fp8(
+            src_bf16_dev,
+            dst.fp8.data + row_offset * cols,
+            dst.fp8.row_scale + row_offset,
+            rows, cols, stream));
+    } else if (dst.quant == WeightQuant::nvfp4) {
+        C3_CK(detail::launch_quantize_bf16_to_nvfp4(
+            src_bf16_dev,
+            dst.nvfp4.data + row_offset * (cols >> 1U),
+            dst.nvfp4.scales + row_offset * (cols >> 4U),
+            dst.nvfp4.row_scale + row_offset,
+            rows, cols, stream));
+    }
+    C3_CK(cudaStreamSynchronize(stream));
+}
+
+void upload_linear_from_wire(const detail::LinearWeight& dst, std::size_t row_offset,
+                             std::size_t rows, std::size_t cols,
+                             std::span<const std::byte> bytes, std::string_view wire_dtype,
+                             const DeviceStagingGuard& staging, cudaStream_t stream) {
+    if (dst.quant == WeightQuant::bf16) {
+        upload_bf16_from_wire(dst.bf16 + row_offset * cols, bytes, wire_dtype, rows * cols, stream);
+        return;
+    }
+    const std::size_t max_chunk_rows = std::max<std::size_t>(1U, staging.cap_elems / cols);
+    if (wire_dtype == "BF16") {
+        if (bytes.size() != rows * cols * 2U) {
+            throw std::runtime_error("nemotron_cascade3: BF16 matrix byte size mismatch");
+        }
+        std::size_t done = 0U;
+        while (done < rows) {
+            const std::size_t cur = std::min(max_chunk_rows, rows - done);
+            const std::size_t byte_off = done * cols * 2U;
+            const std::size_t byte_len = cur * cols * 2U;
+            C3_CK(cudaMemcpyAsync(staging.ptr, bytes.data() + byte_off, byte_len, cudaMemcpyHostToDevice, stream));
+            quantize_bf16_staging_into_linear(dst, staging.ptr, row_offset + done,
+                                              static_cast<std::uint32_t>(cur),
+                                              static_cast<std::uint32_t>(cols), stream);
+            done += cur;
+        }
+        return;
+    }
+    const auto f32 = decode_wire_to_f32(bytes, wire_dtype, rows * cols);
+    std::vector<std::uint16_t> bf(rows * cols);
+    for (std::size_t i = 0U; i < bf.size(); ++i) {
+        bf[i] = weight::scalar_float::bf16_encode(f32[i]);
+    }
+    std::size_t done = 0U;
+    while (done < rows) {
+        const std::size_t cur = std::min(max_chunk_rows, rows - done);
+        C3_CK(cudaMemcpyAsync(staging.ptr, bf.data() + done * cols, cur * cols * 2U, cudaMemcpyHostToDevice, stream));
+        quantize_bf16_staging_into_linear(dst, staging.ptr, row_offset + done,
+                                          static_cast<std::uint32_t>(cur),
+                                          static_cast<std::uint32_t>(cols), stream);
+        done += cur;
+    }
+}
+
+void upload_linear_from_f32(const detail::LinearWeight& dst, std::size_t row_offset,
+                            std::size_t rows, std::size_t cols,
+                            std::span<const float> src,
+                            const DeviceStagingGuard& staging, cudaStream_t stream) {
+    if (dst.quant == WeightQuant::bf16) {
+        upload_bf16_from_f32(dst.bf16 + row_offset * cols, src, stream);
+        return;
+    }
+    std::vector<std::uint16_t> bf(src.size());
+    for (std::size_t i = 0U; i < src.size(); ++i) {
+        bf[i] = weight::scalar_float::bf16_encode(src[i]);
+    }
+    const std::size_t max_chunk_rows = std::max<std::size_t>(1U, staging.cap_elems / cols);
+    std::size_t done = 0U;
+    while (done < rows) {
+        const std::size_t cur = std::min(max_chunk_rows, rows - done);
+        C3_CK(cudaMemcpyAsync(staging.ptr, bf.data() + done * cols, cur * cols * 2U, cudaMemcpyHostToDevice, stream));
+        quantize_bf16_staging_into_linear(dst, staging.ptr, row_offset + done,
+                                          static_cast<std::uint32_t>(cur),
+                                          static_cast<std::uint32_t>(cols), stream);
+        done += cur;
+    }
+}
+
 std::string read_text_file(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) throw std::runtime_error("nemotron_cascade3: cannot open " + path.string());
@@ -498,6 +670,25 @@ void allocate_engine_storage(CudaEngine::Impl& impl) {
     const std::size_t kv_w = c.attn_kv_width();
     const std::size_t qkv_w = q_w + 2U * kv_w;
 
+    const WeightQuant body_q = impl.options.quant;
+    const WeightQuant lm_q = resolve_lm_head_quant(body_q, impl.options.lm_head_quant);
+    impl.stats.quant = body_q;
+    impl.stats.lm_head_quant = lm_q;
+
+    if (body_q == WeightQuant::nvfp4 || lm_q == WeightQuant::nvfp4) {
+        if ((H & 31U) != 0U || (d_inner & 31U) != 0U || (q_w & 31U) != 0U ||
+            (c.moe_intermediate_size & 31U) != 0U ||
+            (c.n_shared_experts > 0U && (c.shared_intermediate_size & 31U) != 0U)) {
+            throw std::invalid_argument("nemotron_cascade3: NVFP4 requires matrix inner dimensions to be multiples of 32");
+        }
+    } else if (body_q == WeightQuant::fp8 || lm_q == WeightQuant::fp8) {
+        if ((H & 15U) != 0U || (d_inner & 15U) != 0U || (q_w & 15U) != 0U ||
+            (c.moe_intermediate_size & 15U) != 0U ||
+            (c.n_shared_experts > 0U && (c.shared_intermediate_size & 15U) != 0U)) {
+            throw std::invalid_argument("nemotron_cascade3: FP8 requires matrix inner dimensions to be multiples of 16");
+        }
+    }
+
     std::uint64_t weight_bytes = 0ULL;
     auto alloc_w_bf16 = [&](std::size_t elems) -> __nv_bfloat16* {
         weight_bytes += elems * sizeof(__nv_bfloat16);
@@ -507,15 +698,37 @@ void allocate_engine_storage(CudaEngine::Impl& impl) {
         weight_bytes += elems * sizeof(float);
         return impl.alloc_device_typed<float>(elems);
     };
+    auto alloc_w_u8 = [&](std::size_t bytes) -> std::uint8_t* {
+        weight_bytes += bytes;
+        return impl.alloc_device_typed<std::uint8_t>(bytes);
+    };
+    auto alloc_linear = [&](std::size_t rows, std::size_t cols, WeightQuant q) -> detail::LinearWeight {
+        detail::LinearWeight lw{};
+        lw.quant = q;
+        if (q == WeightQuant::bf16) {
+            lw.bf16 = alloc_w_bf16(rows * cols);
+        } else if (q == WeightQuant::fp8) {
+            lw.fp8.data = alloc_w_u8(rows * cols);
+            lw.fp8.row_scale = alloc_w_f32(rows);
+        } else {
+            lw.nvfp4.data = alloc_w_u8(rows * (cols >> 1U));
+            lw.nvfp4.scales = alloc_w_u8(rows * (cols >> 4U));
+            lw.nvfp4.row_scale = alloc_w_f32(rows);
+        }
+        return lw;
+    };
 
     // Global weights
     impl.embeddings = alloc_w_bf16(V * H);
     impl.norm_f = alloc_w_bf16(H);
-    if (c.tie_word_embeddings) {
+    if (c.tie_word_embeddings && lm_q == WeightQuant::bf16) {
         impl.lm_head = impl.embeddings;
+        impl.lm_head_w.quant = WeightQuant::bf16;
+        impl.lm_head_w.bf16 = impl.embeddings;
         impl.lm_head_owned = false;
     } else {
-        impl.lm_head = alloc_w_bf16(V * H);
+        impl.lm_head_w = alloc_linear(V, H, lm_q);
+        impl.lm_head = impl.lm_head_w.bf16;
         impl.lm_head_owned = true;
     }
 
@@ -529,8 +742,10 @@ void allocate_engine_storage(CudaEngine::Impl& impl) {
         switch (ld.kind) {
         case LayerKind::mamba2:
             ld.kind_index = m_idx++;
-            ld.mamba.in_proj = alloc_w_bf16(in_proj_w * H);
-            ld.mamba.out_proj = alloc_w_bf16(H * d_inner);
+            ld.mamba.in_proj_w = alloc_linear(in_proj_w, H, body_q);
+            ld.mamba.out_proj_w = alloc_linear(H, d_inner, body_q);
+            ld.mamba.in_proj = ld.mamba.in_proj_w.bf16;
+            ld.mamba.out_proj = ld.mamba.out_proj_w.bf16;
             ld.mamba.conv_weight = alloc_w_f32(conv_ch * c.conv_kernel);
             if (c.conv_bias) ld.mamba.conv_bias = alloc_w_f32(conv_ch);
             ld.mamba.dt_bias = alloc_w_f32(c.mamba_num_heads);
@@ -540,21 +755,27 @@ void allocate_engine_storage(CudaEngine::Impl& impl) {
             break;
         case LayerKind::attention:
             ld.kind_index = a_idx++;
-            ld.attn.qkv_proj = alloc_w_bf16(qkv_w * H);
-            ld.attn.o_proj = alloc_w_bf16(H * q_w);
+            ld.attn.qkv_proj_w = alloc_linear(qkv_w, H, body_q);
+            ld.attn.o_proj_w = alloc_linear(H, q_w, body_q);
+            ld.attn.qkv_proj = ld.attn.qkv_proj_w.bf16;
+            ld.attn.o_proj = ld.attn.o_proj_w.bf16;
             break;
         case LayerKind::moe:
             ld.kind_index = e_idx++;
             ld.moe.router_weight = alloc_w_f32(static_cast<std::size_t>(c.n_routed_experts) * H);
             ld.moe.router_bias = alloc_w_f32(c.n_routed_experts);
             if (c.n_shared_experts > 0U) {
-                ld.moe.shared_up = alloc_w_bf16(static_cast<std::size_t>(c.shared_intermediate_size) * H);
-                ld.moe.shared_down = alloc_w_bf16(H * c.shared_intermediate_size);
+                ld.moe.shared_up_w = alloc_linear(c.shared_intermediate_size, H, body_q);
+                ld.moe.shared_down_w = alloc_linear(H, c.shared_intermediate_size, body_q);
+                ld.moe.shared_up = ld.moe.shared_up_w.bf16;
+                ld.moe.shared_down = ld.moe.shared_down_w.bf16;
             }
-            ld.moe.experts_up =
-                alloc_w_bf16(static_cast<std::size_t>(c.n_routed_experts) * c.moe_intermediate_size * H);
-            ld.moe.experts_down =
-                alloc_w_bf16(static_cast<std::size_t>(c.n_routed_experts) * H * c.moe_intermediate_size);
+            ld.moe.experts_up_w =
+                alloc_linear(static_cast<std::size_t>(c.n_routed_experts) * c.moe_intermediate_size, H, body_q);
+            ld.moe.experts_down_w =
+                alloc_linear(static_cast<std::size_t>(c.n_routed_experts) * H, c.moe_intermediate_size, body_q);
+            ld.moe.experts_up = ld.moe.experts_up_w.bf16;
+            ld.moe.experts_down = ld.moe.experts_down_w.bf16;
             break;
         }
     }
@@ -644,6 +865,68 @@ void allocate_engine_storage(CudaEngine::Impl& impl) {
     impl.d_out_token = alloc_ws_u32(1U);
     impl.d_token_ids = alloc_ws_u32(chunk_sz);
     impl.d_decode_pos = alloc_ws_u32(1U);
+
+    // Opt-in quantized prefill scratch & multi-stream cuBLASLt FP8 setup
+    if (body_q != WeightQuant::bf16) {
+        impl.fp8_lt.init(CudaEngine::Impl::kLtWsPerStream, impl.stream);
+        C3_CK(cudaEventCreateWithFlags(&impl.moe_start_ev, cudaEventDisableTiming));
+        for (std::uint32_t s = 0U; s < CudaEngine::Impl::kMoeStreams; ++s) {
+            C3_CK(cudaStreamCreateWithFlags(&impl.moe_streams[s], cudaStreamNonBlocking));
+            C3_CK(cudaEventCreateWithFlags(&impl.moe_done_ev[s], cudaEventDisableTiming));
+        }
+        impl.d_lt_ws = alloc_ws_raw(CudaEngine::Impl::kMoeStreams * CudaEngine::Impl::kLtWsPerStream);
+        impl.d_amax_state = static_cast<detail::Fp8AmaxState*>(alloc_ws_raw(sizeof(detail::Fp8AmaxState)));
+        impl.d_normed_amax_state = static_cast<detail::Fp8AmaxState*>(alloc_ws_raw(sizeof(detail::Fp8AmaxState)));
+        C3_CK(cudaMemsetAsync(impl.d_amax_state, 0, sizeof(detail::Fp8AmaxState), impl.stream));
+        C3_CK(cudaMemsetAsync(impl.d_normed_amax_state, 0, sizeof(detail::Fp8AmaxState), impl.stream));
+        impl.d_normed_fp8 = static_cast<std::uint8_t*>(alloc_ws_raw(chunk_sz * H));
+        const std::size_t max_dense_w = std::max<std::size_t>({H, d_inner, q_w, c.shared_intermediate_size});
+        const std::size_t max_moe_act =
+            (pat.moe_count() > 0U) ? (chunk_sz * K * std::max<std::size_t>(H, c.moe_intermediate_size)) : 0U;
+        impl.d_act_fp8 = static_cast<std::uint8_t*>(alloc_ws_raw(std::max(chunk_sz * max_dense_w, max_moe_act)));
+        impl.d_tmp_proj_f32 = alloc_ws_f32(chunk_sz * H);
+        if (pat.moe_count() > 0U) {
+            impl.d_sorted_expert_idx = alloc_ws_u32(chunk_sz * K);
+        }
+        if (body_q == WeightQuant::nvfp4) {
+            const std::size_t max_dense_mat = std::max<std::size_t>({
+                in_proj_w * H, H * d_inner, qkv_w * H, H * q_w,
+                static_cast<std::size_t>(c.shared_intermediate_size) * H,
+            });
+            impl.d_dequant_fp8_main = static_cast<std::uint8_t*>(alloc_ws_raw(max_dense_mat));
+            if (pat.moe_count() > 0U) {
+                const std::size_t exp_mat = static_cast<std::size_t>(c.moe_intermediate_size) * H;
+                for (std::uint32_t s = 0U; s < CudaEngine::Impl::kMoeStreams; ++s) {
+                    impl.d_dequant_fp8_moe[s] = static_cast<std::uint8_t*>(alloc_ws_raw(exp_mat));
+                }
+            }
+        }
+        // Fast C=1 decode FP16 activation buffers & lock-free fusion counters
+        impl.d_normed_f16 = static_cast<__half*>(alloc_ws_raw(H * sizeof(__half)));
+        if (pat.mamba_count() > 0U) {
+            impl.d_mamba_out_f16 = static_cast<__half*>(alloc_ws_raw(d_inner * sizeof(__half)));
+            impl.d_mamba_group_sq = alloc_ws_f32(std::max<std::size_t>(1U, c.n_groups));
+            impl.d_mamba_group_done = alloc_ws_u32(std::max<std::size_t>(1U, c.n_groups));
+            C3_CK(cudaMemsetAsync(impl.d_mamba_group_sq, 0, c.n_groups * sizeof(float), impl.stream));
+            C3_CK(cudaMemsetAsync(impl.d_mamba_group_done, 0, c.n_groups * sizeof(unsigned), impl.stream));
+        }
+        if (pat.attention_count() > 0U) {
+            impl.d_attn_out_f16 = static_cast<__half*>(alloc_ws_raw(q_w * sizeof(__half)));
+        }
+        if (pat.moe_count() > 0U) {
+            impl.d_routed_decode_act_f16 =
+                static_cast<__half*>(alloc_ws_raw(K * c.moe_intermediate_size * sizeof(__half)));
+            if (c.n_shared_experts > 0U) {
+                impl.d_shared_act_f16 =
+                    static_cast<__half*>(alloc_ws_raw(c.shared_intermediate_size * sizeof(__half)));
+            }
+            impl.d_router_done = alloc_ws_u32(1U);
+            C3_CK(cudaMemsetAsync(impl.d_router_done, 0, sizeof(unsigned), impl.stream));
+        }
+    } else if (lm_q != WeightQuant::bf16) {
+        impl.d_normed_f16 = static_cast<__half*>(alloc_ws_raw(H * sizeof(__half)));
+    }
+
     impl.stats.workspace_bytes = ws_bytes;
 
     // Pinned host buffers
@@ -653,6 +936,9 @@ void allocate_engine_storage(CudaEngine::Impl& impl) {
         C3_CK(cudaMallocHost(reinterpret_cast<void**>(&impl.h_pinned_topk_ids), tk_bytes));
         C3_CK(cudaMallocHost(reinterpret_cast<void**>(&impl.h_pinned_sorted_tok_idx), tk_bytes));
         C3_CK(cudaMallocHost(reinterpret_cast<void**>(&impl.h_pinned_tok_to_sorted), tk_bytes));
+        if (body_q != WeightQuant::bf16) {
+            C3_CK(cudaMallocHost(reinterpret_cast<void**>(&impl.h_pinned_sorted_expert_idx), tk_bytes));
+        }
     }
 }
 
@@ -680,6 +966,14 @@ cudaError_t launch_rmsnorm_bf16_gain(const float* x, const __nv_bfloat16* gain, 
     if (rows == 0U) return cudaSuccess;
     constexpr std::uint32_t kThreads = 256U;
     rmsnorm_bf16_gain_kernel<<<rows, kThreads, 0, stream>>>(x, gain, eps, rows, hidden, out_f32, out_bf16);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_rmsnorm_bf16_gain_c1_f16(const float* x, const __nv_bfloat16* gain, float eps,
+                                            std::uint32_t hidden, float* out_f32, __half* out_f16,
+                                            cudaStream_t stream) {
+    constexpr std::uint32_t kThreads = 256U;
+    rmsnorm_bf16_gain_c1_f16_kernel<<<1U, kThreads, 0, stream>>>(x, gain, eps, hidden, out_f32, out_f16);
     return cudaGetLastError();
 }
 
@@ -873,6 +1167,11 @@ std::unique_ptr<CudaEngine> CudaEngine::load_safetensors(const std::filesystem::
 
     std::size_t loaded_tensors = 0U;
     std::vector<std::byte> host_buf;
+    const bool need_staging =
+        (impl->stats.quant != WeightQuant::bf16) || (impl->stats.lm_head_quant != WeightQuant::bf16);
+    const std::size_t staging_elems =
+        need_staging ? std::max<std::size_t>({in_proj_w * H, H * d_inner, (q_w + 2U * kv_w) * H, 16384U * H}) : 0U;
+    DeviceStagingGuard staging(staging_elems);
 
     for (std::size_t si = 0; si < shards.size(); ++si) {
         std::shared_ptr<const weight::Source> src;
@@ -906,11 +1205,14 @@ std::unique_ptr<CudaEngine> CudaEngine::load_safetensors(const std::filesystem::
             const auto comp = canon->component;
             if (comp == C::embedding) {
                 upload_bf16_from_wire(impl->embeddings, host_buf, t.wire_dtype, V * H, impl->stream);
+                if (c.tie_word_embeddings && impl->lm_head_w.quant != WeightQuant::bf16) {
+                    upload_linear_from_wire(impl->lm_head_w, 0U, V, H, host_buf, t.wire_dtype, staging, impl->stream);
+                }
             } else if (comp == C::output_norm) {
                 upload_bf16_from_wire(impl->norm_f, host_buf, t.wire_dtype, H, impl->stream);
             } else if (comp == C::lm_head) {
                 if (!c.tie_word_embeddings) {
-                    upload_bf16_from_wire(impl->lm_head, host_buf, t.wire_dtype, V * H, impl->stream);
+                    upload_linear_from_wire(impl->lm_head_w, 0U, V, H, host_buf, t.wire_dtype, staging, impl->stream);
                 }
             } else {
                 const auto layer = static_cast<std::uint32_t>(canon->layer);
@@ -923,10 +1225,12 @@ std::unique_ptr<CudaEngine> CudaEngine::load_safetensors(const std::filesystem::
                     upload_bf16_from_wire(ld.norm_weight, host_buf, t.wire_dtype, H, impl->stream);
                     break;
                 case C::ssm_in:
-                    upload_bf16_from_wire(ld.mamba.in_proj, host_buf, t.wire_dtype, in_proj_w * H, impl->stream);
+                    upload_linear_from_wire(ld.mamba.in_proj_w, 0U, in_proj_w, H, host_buf, t.wire_dtype, staging,
+                                            impl->stream);
                     break;
                 case C::ssm_out:
-                    upload_bf16_from_wire(ld.mamba.out_proj, host_buf, t.wire_dtype, H * d_inner, impl->stream);
+                    upload_linear_from_wire(ld.mamba.out_proj_w, 0U, H, d_inner, host_buf, t.wire_dtype, staging,
+                                            impl->stream);
                     break;
                 case C::ssm_conv1d_weight: {
                     const auto f = decode_wire_to_f32(host_buf, t.wire_dtype, conv_ch * c.conv_kernel);
@@ -962,17 +1266,20 @@ std::unique_ptr<CudaEngine> CudaEngine::load_safetensors(const std::filesystem::
                     break;
                 }
                 case C::attn_q:
-                    upload_bf16_from_wire(ld.attn.qkv_proj, host_buf, t.wire_dtype, q_w * H, impl->stream);
+                    upload_linear_from_wire(ld.attn.qkv_proj_w, 0U, q_w, H, host_buf, t.wire_dtype, staging,
+                                            impl->stream);
                     break;
                 case C::attn_k:
-                    upload_bf16_from_wire(ld.attn.qkv_proj + q_w * H, host_buf, t.wire_dtype, kv_w * H, impl->stream);
+                    upload_linear_from_wire(ld.attn.qkv_proj_w, q_w, kv_w, H, host_buf, t.wire_dtype, staging,
+                                            impl->stream);
                     break;
                 case C::attn_v:
-                    upload_bf16_from_wire(ld.attn.qkv_proj + (q_w + kv_w) * H, host_buf, t.wire_dtype, kv_w * H,
-                                          impl->stream);
+                    upload_linear_from_wire(ld.attn.qkv_proj_w, q_w + kv_w, kv_w, H, host_buf, t.wire_dtype, staging,
+                                            impl->stream);
                     break;
                 case C::attn_o:
-                    upload_bf16_from_wire(ld.attn.o_proj, host_buf, t.wire_dtype, H * q_w, impl->stream);
+                    upload_linear_from_wire(ld.attn.o_proj_w, 0U, H, q_w, host_buf, t.wire_dtype, staging,
+                                            impl->stream);
                     break;
                 case C::moe_router: {
                     const auto f = decode_wire_to_f32(host_buf, t.wire_dtype,
@@ -986,23 +1293,23 @@ std::unique_ptr<CudaEngine> CudaEngine::load_safetensors(const std::filesystem::
                     break;
                 }
                 case C::moe_shared_up:
-                    upload_bf16_from_wire(ld.moe.shared_up, host_buf, t.wire_dtype,
-                                          static_cast<std::size_t>(c.shared_intermediate_size) * H, impl->stream);
+                    upload_linear_from_wire(ld.moe.shared_up_w, 0U, c.shared_intermediate_size, H, host_buf,
+                                            t.wire_dtype, staging, impl->stream);
                     break;
                 case C::moe_shared_down:
-                    upload_bf16_from_wire(ld.moe.shared_down, host_buf, t.wire_dtype,
-                                          H * c.shared_intermediate_size, impl->stream);
+                    upload_linear_from_wire(ld.moe.shared_down_w, 0U, H, c.shared_intermediate_size, host_buf,
+                                            t.wire_dtype, staging, impl->stream);
                     break;
                 case C::moe_expert_up: {
                     const auto e = static_cast<std::size_t>(canon->expert);
-                    const std::size_t stride = static_cast<std::size_t>(c.moe_intermediate_size) * H;
-                    upload_bf16_from_wire(ld.moe.experts_up + e * stride, host_buf, t.wire_dtype, stride, impl->stream);
+                    upload_linear_from_wire(ld.moe.experts_up_w, e * c.moe_intermediate_size,
+                                            c.moe_intermediate_size, H, host_buf, t.wire_dtype, staging, impl->stream);
                     break;
                 }
                 case C::moe_expert_down: {
                     const auto e = static_cast<std::size_t>(canon->expert);
-                    const std::size_t stride = H * c.moe_intermediate_size;
-                    upload_bf16_from_wire(ld.moe.experts_down + e * stride, host_buf, t.wire_dtype, stride, impl->stream);
+                    upload_linear_from_wire(ld.moe.experts_down_w, e * H, H, c.moe_intermediate_size,
+                                            host_buf, t.wire_dtype, staging, impl->stream);
                     break;
                 }
                 default:
@@ -1032,9 +1339,11 @@ std::unique_ptr<CudaEngine> CudaEngine::load_safetensors(const std::filesystem::
 
     if (!options.quiet) {
         std::fprintf(stderr,
-                     "[cascade3] ready on GPU %d (%s, sm_%d%d): %.2f GiB weights, %.1f MiB state, %.1f MiB ws in %.2f s\n",
+                     "[cascade3] ready on GPU %d (%s, sm_%d%d, quant=%s, lm_head=%s): %.2f GiB weights, %.1f MiB state, %.1f MiB ws in %.2f s\n",
                      options.device_index, engine->stats().device_name.c_str(),
                      engine->stats().sm_major, engine->stats().sm_minor,
+                     weight_quant_name(engine->stats().quant),
+                     weight_quant_name(engine->stats().lm_head_quant),
                      static_cast<double>(engine->stats().weight_bytes) / (1024.0 * 1024.0 * 1024.0),
                      static_cast<double>(engine->stats().state_bytes) / (1024.0 * 1024.0),
                      static_cast<double>(engine->stats().workspace_bytes) / (1024.0 * 1024.0),
@@ -1054,13 +1363,23 @@ std::unique_ptr<CudaEngine> CudaEngine::from_host_weights(const Config& config,
 
     const Config& c = impl->config;
     const std::size_t H = c.hidden;
+    const std::size_t V = c.vocab;
+    const std::size_t d_inner = c.mamba_d_inner();
+    const std::size_t in_proj_w = c.mamba_in_proj_width();
     const std::size_t q_w = c.attn_q_width();
     const std::size_t kv_w = c.attn_kv_width();
+    const bool need_staging =
+        (impl->stats.quant != WeightQuant::bf16) || (impl->stats.lm_head_quant != WeightQuant::bf16);
+    const std::size_t staging_elems =
+        need_staging ? std::max<std::size_t>({V * H, in_proj_w * H, H * d_inner, (q_w + 2U * kv_w) * H}) : 0U;
+    DeviceStagingGuard staging(staging_elems);
 
     upload_bf16_from_f32(impl->embeddings, weights.embeddings, impl->stream);
     upload_bf16_from_f32(impl->norm_f, weights.norm_f, impl->stream);
     if (!c.tie_word_embeddings) {
-        upload_bf16_from_f32(impl->lm_head, weights.lm_head, impl->stream);
+        upload_linear_from_f32(impl->lm_head_w, 0U, V, H, weights.lm_head, staging, impl->stream);
+    } else if (impl->lm_head_w.quant != WeightQuant::bf16) {
+        upload_linear_from_f32(impl->lm_head_w, 0U, V, H, weights.embeddings, staging, impl->stream);
     }
 
     for (std::uint32_t l = 0U; l < c.layers; ++l) {
@@ -1069,8 +1388,8 @@ std::unique_ptr<CudaEngine> CudaEngine::from_host_weights(const Config& config,
         upload_bf16_from_f32(dst.norm_weight, src.norm_weight, impl->stream);
         switch (dst.kind) {
         case LayerKind::mamba2: {
-            upload_bf16_from_f32(dst.mamba.in_proj, src.mamba2.in_proj, impl->stream);
-            upload_bf16_from_f32(dst.mamba.out_proj, src.mamba2.out_proj, impl->stream);
+            upload_linear_from_f32(dst.mamba.in_proj_w, 0U, in_proj_w, H, src.mamba2.in_proj, staging, impl->stream);
+            upload_linear_from_f32(dst.mamba.out_proj_w, 0U, H, d_inner, src.mamba2.out_proj, staging, impl->stream);
             upload_f32(dst.mamba.conv_weight, src.mamba2.conv_weight, impl->stream);
             if (dst.mamba.conv_bias != nullptr) upload_f32(dst.mamba.conv_bias, src.mamba2.conv_bias, impl->stream);
             upload_f32(dst.mamba.dt_bias, src.mamba2.dt_bias, impl->stream);
@@ -1082,24 +1401,27 @@ std::unique_ptr<CudaEngine> CudaEngine::from_host_weights(const Config& config,
             break;
         }
         case LayerKind::attention: {
-            upload_bf16_from_f32(dst.attn.qkv_proj, src.attention.q_proj, impl->stream);
-            upload_bf16_from_f32(dst.attn.qkv_proj + q_w * H, src.attention.k_proj, impl->stream);
-            upload_bf16_from_f32(dst.attn.qkv_proj + (q_w + kv_w) * H, src.attention.v_proj, impl->stream);
-            upload_bf16_from_f32(dst.attn.o_proj, src.attention.o_proj, impl->stream);
+            upload_linear_from_f32(dst.attn.qkv_proj_w, 0U, q_w, H, src.attention.q_proj, staging, impl->stream);
+            upload_linear_from_f32(dst.attn.qkv_proj_w, q_w, kv_w, H, src.attention.k_proj, staging, impl->stream);
+            upload_linear_from_f32(dst.attn.qkv_proj_w, q_w + kv_w, kv_w, H, src.attention.v_proj, staging,
+                                   impl->stream);
+            upload_linear_from_f32(dst.attn.o_proj_w, 0U, H, q_w, src.attention.o_proj, staging, impl->stream);
             break;
         }
         case LayerKind::moe: {
             upload_f32(dst.moe.router_weight, src.moe.router_weight, impl->stream);
             upload_f32(dst.moe.router_bias, src.moe.e_score_correction_bias, impl->stream);
             if (c.n_shared_experts > 0U) {
-                upload_bf16_from_f32(dst.moe.shared_up, src.moe.shared_expert.up_proj, impl->stream);
-                upload_bf16_from_f32(dst.moe.shared_down, src.moe.shared_expert.down_proj, impl->stream);
+                upload_linear_from_f32(dst.moe.shared_up_w, 0U, c.shared_intermediate_size, H,
+                                       src.moe.shared_expert.up_proj, staging, impl->stream);
+                upload_linear_from_f32(dst.moe.shared_down_w, 0U, H, c.shared_intermediate_size,
+                                       src.moe.shared_expert.down_proj, staging, impl->stream);
             }
-            const std::size_t up_stride = static_cast<std::size_t>(c.moe_intermediate_size) * H;
-            const std::size_t dn_stride = H * c.moe_intermediate_size;
             for (std::uint32_t e = 0U; e < c.n_routed_experts; ++e) {
-                upload_bf16_from_f32(dst.moe.experts_up + e * up_stride, src.moe.experts[e].up_proj, impl->stream);
-                upload_bf16_from_f32(dst.moe.experts_down + e * dn_stride, src.moe.experts[e].down_proj, impl->stream);
+                upload_linear_from_f32(dst.moe.experts_up_w, static_cast<std::size_t>(e) * c.moe_intermediate_size,
+                                       c.moe_intermediate_size, H, src.moe.experts[e].up_proj, staging, impl->stream);
+                upload_linear_from_f32(dst.moe.experts_down_w, static_cast<std::size_t>(e) * H,
+                                       H, c.moe_intermediate_size, src.moe.experts[e].down_proj, staging, impl->stream);
             }
             break;
         }
@@ -1150,6 +1472,14 @@ void CudaEngine::set_use_cuda_graph(bool enabled) {
     if (!enabled) {
         detail::invalidate_decode_graph(*impl_);
     }
+}
+
+DecodeProfile CudaEngine::profile_decode(std::uint32_t steps) {
+    return detail::run_profile_decode(*impl_, steps);
+}
+
+PrefillProfile CudaEngine::profile_prefill(std::span<const std::uint32_t> token_ids) {
+    return detail::run_profile_prefill(*impl_, token_ids);
 }
 
 const Config& CudaEngine::config() const noexcept { return impl_->config; }
