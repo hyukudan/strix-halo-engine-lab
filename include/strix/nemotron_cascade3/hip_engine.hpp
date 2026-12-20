@@ -111,6 +111,7 @@ struct HipEngineOptions {
     std::uint32_t max_prefill_chunk = 8192U;  // Maximum tokens processed per prefill chunk (1x expert weight pass at 8K!)
     WeightFormat weight_format = WeightFormat::bf16;  // In-memory linear matrix storage format
     bool quantize_lm_head = false;            // If false, keep lm_head in BF16 even when layer weights are quantized
+    bool moe_iu4_turbo = false;               // Opt-in rotated IU4 W4A4 routed MoE prefill (STRIX_C3_MOE_IU4_TURBO=1)
     bool use_hip_graph = true;                // Capture and replay HIP Graph for C=1 decode_step() (world_size == 1)
     bool use_tp2_graph = false;               // Opt-in segmented HIP Graph capture for TP2 C=1 decode
     std::size_t max_ring_chunk_bytes = 0U;    // Optional Cascade-3-scoped direct-ring subchunk cap (0 = disabled)

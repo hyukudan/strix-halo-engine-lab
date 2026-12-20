@@ -170,6 +170,27 @@ struct AttentionLayerDevice {
     MatrixWeight o_proj{};           // [hidden, local_q_w]
 };
 
+// Resident rotated W4A4 (IU4) expert bank for opt-in --moe-iu4-turbo prefill.
+struct TurboExpertBankDevice {
+    std::uint8_t* up_codes = nullptr;
+    float* up_steps = nullptr;
+    std::uint8_t* down_codes = nullptr;
+    float* down_steps = nullptr;
+    std::uint32_t num_experts = 0U;
+    std::uint32_t hidden = 0U;
+    std::uint32_t inter = 0U;
+    std::uint32_t inter_padded = 0U;
+    std::size_t up_code_stride = 0U;
+    std::size_t up_step_stride = 0U;
+    std::size_t down_code_stride = 0U;
+    std::size_t down_step_stride = 0U;
+
+    [[nodiscard]] bool valid() const noexcept {
+        return up_codes != nullptr && up_steps != nullptr &&
+               down_codes != nullptr && down_steps != nullptr && num_experts > 0U;
+    }
+};
+
 struct MoeLayerDevice {
     float* router_weight = nullptr;  // [n_routed_experts, hidden] FP32 (replicated exact router)
     float* router_bias = nullptr;    // [n_routed_experts] FP32 (e_score_correction_bias)
@@ -177,6 +198,7 @@ struct MoeLayerDevice {
     MatrixWeight shared_down{};      // [hidden, local_shared_inter]
     ExpertBankWeight experts_up{};   // [local_n_experts, local_moe_inter, hidden]
     ExpertBankWeight experts_down{}; // [local_n_experts, hidden, local_moe_inter]
+    TurboExpertBankDevice turbo_experts{};  // Allocated only when moe_iu4_turbo_active
 };
 
 struct LayerDevice {
@@ -522,6 +544,12 @@ hipError_t launch_matrix_gemm_16_a(const MatrixWeight& weight, const std::uint16
                                    std::uint32_t M, GemmEpilogue epilogue, hipStream_t stream,
                                    std::uint32_t a_row_stride = 0U);
 
+// Opt-in --moe-iu4-turbo load-time GPU requantizer (implemented in engine_prefill.hip):
+// converts one SoA INT4 expert matrix [N, in_dim] (zero-padded to padded_in) into rotated IU4 codes + FP32 steps.
+hipError_t launch_requantise_int4_soa_to_turbo(const MatrixWeight& src, std::uint32_t padded_in,
+                                               std::uint8_t* dst_codes, float* dst_steps,
+                                               hipStream_t stream);
+
 // Forward declarations of decode, prefill, and graph lifecycle helpers on HipEngine::Impl.
 std::uint32_t run_decode_step(HipEngine::Impl& impl, std::uint32_t token_id, bool compute_logits);
 std::uint32_t run_prefill(HipEngine::Impl& impl, std::span<const std::uint32_t> token_ids, bool compute_logits);
@@ -609,8 +637,11 @@ struct strix::nemotron_cascade3::HipEngine::Impl {
     hip_detail::MoeTileDesc* d_moe_tiles_tail32 = nullptr; // [local_n_experts] tail BM=32 tiles (rem 1..32)
     std::uint32_t* d_moe_num_tiles = nullptr;    // [3] device-built tile counts: [0]=full, [1]=tail64, [2]=tail32
     std::uint16_t* d_moe_act_16 = nullptr;       // [chunk * K, local_moe_inter] FP16/BF16 (fused up_proj + ReLU^2 output!)
-    float* d_moe_down_f32 = nullptr;             // [chunk * K, hidden] FP32 (only allocated if STRIX_C3_MOE_LEGACY_COMBINE=1)
+    float* d_moe_down_f32 = nullptr;             // [chunk * K, hidden] FP32 (allocated if legacy combine or moe_iu4_turbo)
     bool moe_legacy_combine = true;
+    bool moe_iu4_turbo_active = false;
+    std::uint8_t* d_moe_turbo_ws = nullptr;      // 256B-aligned rotated IU4 W4A4 workspace
+    std::size_t moe_turbo_ws_bytes = 0U;
 
     // Logits + argmax + control scalars
     float* d_logits = nullptr;                   // [local_vocab] FP32
