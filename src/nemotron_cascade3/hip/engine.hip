@@ -1,5 +1,6 @@
 #include "engine_internal.hpp"
 
+#include "core/row_layout.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/weight/admission.hpp"
 #include "strix/weight/nemotron_h_adapter.hpp"
@@ -9,6 +10,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -1525,7 +1527,13 @@ void allocate_engine_storage(HipEngine::Impl& impl) {
         pat.mamba_count() > 0U ? static_cast<std::size_t>(impl.tp.mamba_local.d_inner()) : 0U,
         pat.attention_count() > 0U ? static_cast<std::size_t>(impl.tp.local_q_w) : 0U,
     });
-    impl.d_act_16 = alloc_ws_u16(chunk_sz * max_act_w);
+    // Defeat 4096 B / 8192 B MALL/L2 set aliasing on d_act_16 for out_proj & o_proj (e.g. +256 B pad).
+    const std::uint64_t act_tight_bytes =
+        ((static_cast<std::uint64_t>(max_act_w) * sizeof(std::uint16_t)) + 63ULL) & ~63ULL;
+    const std::uint64_t act_phys_bytes =
+        ::strix::core::physical_row_stride(act_tight_bytes, chunk_sz, 64ULL);
+    impl.act_16_row_stride = static_cast<std::uint32_t>(act_phys_bytes / sizeof(std::uint16_t));
+    impl.d_act_16 = alloc_ws_u16(chunk_sz * impl.act_16_row_stride);
 
     if (pat.mamba_count() > 0U) {
         const auto& loc = impl.tp.mamba_local;
@@ -1535,11 +1543,14 @@ void allocate_engine_storage(HipEngine::Impl& impl) {
         const auto chunk_layout = hip_detail::m2::make_chunk_workspace_layout(loc, chunk, true);
         impl.mamba_chunk_ws_bytes = static_cast<std::size_t>(chunk_layout.total_bytes());
         impl.d_mamba_chunk_ws = static_cast<float*>(alloc_ws_raw(impl.mamba_chunk_ws_bytes));
+        const std::size_t num_chunks = (chunk_sz + loc.chunk_size - 1U) / loc.chunk_size;
+        const std::size_t cb_elems = num_chunks * loc.local_groups * loc.chunk_size * loc.chunk_size;
+        impl.mamba_cb_ws_bytes = cb_elems * sizeof(float);
+        impl.d_mamba_cb_ws = alloc_ws_f32(cb_elems);
     }
 
     if (pat.attention_count() > 0U) {
         impl.d_attn_qkv_f32 = alloc_ws_f32(chunk_sz * impl.tp.local_qkv_w);
-        impl.d_attn_q_f32 = alloc_ws_f32(chunk_sz * impl.tp.local_q_w);
         impl.d_attn_out_f32 = alloc_ws_f32(chunk_sz * impl.tp.local_q_w);
         const std::size_t max_ws_floats = static_cast<std::size_t>(8U) * 1024U * 1024U;
         const std::size_t need_floats = std::min<std::size_t>(
@@ -1548,6 +1559,9 @@ void allocate_engine_storage(HipEngine::Impl& impl) {
         impl.d_attn_flash_ws = alloc_ws_f32(need_floats);
         impl.d_attn_flash_fail = alloc_ws_u32(1U);
     }
+
+    const char* legacy_env = std::getenv("STRIX_C3_MOE_LEGACY_COMBINE");
+    impl.moe_legacy_combine = (legacy_env != nullptr && legacy_env[0] == '1');
 
     if (pat.moe_count() > 0U) {
         impl.d_router_logits = alloc_ws_f32(chunk_sz * c.n_routed_experts);
@@ -1560,12 +1574,17 @@ void allocate_engine_storage(HipEngine::Impl& impl) {
         impl.d_routed_decode_act = alloc_ws_f32(K * impl.tp.local_moe_inter);
         impl.d_routed_decode_act_16 = alloc_ws_u16(K * impl.tp.local_moe_inter);
         impl.d_sorted_tok_idx = alloc_ws_u32(chunk_sz * K);
+        impl.d_sorted_weights = alloc_ws_f32(chunk_sz * K);
         impl.d_tok_to_sorted = alloc_ws_u32(chunk_sz * K);
         const std::size_t max_tiles = chunk_sz * K + impl.tp.local_n_experts;
         impl.d_moe_tiles = static_cast<MoeTileDesc*>(alloc_ws_raw(max_tiles * sizeof(MoeTileDesc)));
-        impl.d_moe_num_tiles = alloc_ws_u32(1U);
+        impl.d_moe_tiles_tail64 = static_cast<MoeTileDesc*>(alloc_ws_raw(impl.tp.local_n_experts * sizeof(MoeTileDesc)));
+        impl.d_moe_tiles_tail32 = static_cast<MoeTileDesc*>(alloc_ws_raw(impl.tp.local_n_experts * sizeof(MoeTileDesc)));
+        impl.d_moe_num_tiles = alloc_ws_u32(3U);
         impl.d_moe_act_16 = alloc_ws_u16(chunk_sz * K * impl.tp.local_moe_inter);
-        impl.d_moe_down_f32 = alloc_ws_f32(chunk_sz * K * H);
+        if (impl.moe_legacy_combine) {
+            impl.d_moe_down_f32 = alloc_ws_f32(chunk_sz * K * H);
+        }
     }
 
     impl.d_logits = alloc_ws_f32(local_V);
@@ -1589,7 +1608,11 @@ void allocate_engine_storage(HipEngine::Impl& impl) {
         C3_HIP_CK(hipHostMalloc(reinterpret_cast<void**>(&impl.h_pinned_topk_ids), tk_bytes, 0U));
         C3_HIP_CK(hipHostMalloc(reinterpret_cast<void**>(&impl.h_pinned_sorted_tok_idx), tk_bytes, 0U));
         C3_HIP_CK(hipHostMalloc(reinterpret_cast<void**>(&impl.h_pinned_tok_to_sorted), tk_bytes, 0U));
+        C3_HIP_CK(hipHostMalloc(reinterpret_cast<void**>(&impl.h_pinned_sorted_weights), chunk_sz * K * sizeof(float), 0U));
         C3_HIP_CK(hipHostMalloc(reinterpret_cast<void**>(&impl.h_pinned_moe_tiles), tile_bytes, 0U));
+        const std::size_t tail_bytes = impl.tp.local_n_experts * sizeof(MoeTileDesc);
+        C3_HIP_CK(hipHostMalloc(reinterpret_cast<void**>(&impl.h_pinned_moe_tiles_tail64), tail_bytes, 0U));
+        C3_HIP_CK(hipHostMalloc(reinterpret_cast<void**>(&impl.h_pinned_moe_tiles_tail32), tail_bytes, 0U));
     }
 }
 

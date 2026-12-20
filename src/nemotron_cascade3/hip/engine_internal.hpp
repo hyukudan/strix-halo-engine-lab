@@ -473,7 +473,7 @@ __device__ __forceinline__ Half2 c3_q8_pair_to_half2(std::uint32_t biased_word, 
 // ============================================================================
 
 enum class GemvEpilogue : std::uint8_t { none = 0, add_inplace = 1, relu2 = 2 };
-enum class GemmEpilogue : std::uint8_t { none = 0, add_inplace = 1, relu2_to_16 = 2 };
+enum class GemmEpilogue : std::uint8_t { none = 0, add_inplace = 1, relu2_to_16 = 2, weighted_atomic_add = 3 };
 
 hipError_t launch_embedding_lookup_batch(const std::uint16_t* table_bf16, const std::uint32_t* token_ids,
                                          std::uint32_t rows, std::uint32_t hidden, float* out,
@@ -519,7 +519,8 @@ hipError_t launch_moe_router_topk_from_logits(const float* router_logits, const 
 // `a_16` holds FP16 bits when format_uses_fp16_act(weight.format), else BF16 bits.
 hipError_t launch_matrix_gemm_16_a(const MatrixWeight& weight, const std::uint16_t* a_16,
                                    float* c_f32, std::uint16_t* c_16,
-                                   std::uint32_t M, GemmEpilogue epilogue, hipStream_t stream);
+                                   std::uint32_t M, GemmEpilogue epilogue, hipStream_t stream,
+                                   std::uint32_t a_row_stride = 0U);
 
 // Forward declarations of decode, prefill, and graph lifecycle helpers on HipEngine::Impl.
 std::uint32_t run_decode_step(HipEngine::Impl& impl, std::uint32_t token_id, bool compute_logits);
@@ -572,18 +573,20 @@ struct strix::nemotron_cascade3::HipEngine::Impl {
     float* d_normed_f32 = nullptr;               // [chunk, hidden] FP32
     std::uint16_t* d_normed_16 = nullptr;        // [chunk, hidden] FP16 (when fp16/q8_0/int4) or BF16 (when bf16)
     std::uint16_t* d_normed_f16_lm = nullptr;    // [hidden] FP16 for lm_head when lm_head uses fp16_act and layer doesn't (aliases d_normed_16 otherwise)
-    std::uint16_t* d_act_16 = nullptr;           // [chunk, max(local_d_inner, local_q_w)] FP16/BF16 pre-converted activations
+    std::uint16_t* d_act_16 = nullptr;           // [chunk, act_16_row_stride] FP16/BF16 (RowLayout-dealiased)
+    std::uint32_t act_16_row_stride = 0U;        // Physical row stride in uint16_t elements for d_act_16
 
     // Mamba-2 workspace (rank-local widths)
     float* d_mamba_in_proj = nullptr;            // [chunk, local_in_proj_w] FP32
     float* d_mamba_y_scratch = nullptr;          // [local_d_inner] FP32 (for C=1 enqueue_step)
-    float* d_mamba_out_f32 = nullptr;            // [chunk, local_d_inner] FP32
+    float* d_mamba_out_f32 = nullptr;            // [chunk, local_d_inner] FP32 (decode & non-fast fallback)
     float* d_mamba_chunk_ws = nullptr;           // Mamba2ChunkWorkspaceLayout::total_floats
     std::size_t mamba_chunk_ws_bytes = 0U;
+    float* d_mamba_cb_ws = nullptr;              // [num_chunks, local_groups, Q, Q] FP32 group-shared C@B^T
+    std::size_t mamba_cb_ws_bytes = 0U;
 
     // Attention workspace (rank-local widths)
-    float* d_attn_qkv_f32 = nullptr;             // [chunk, local_qkv_w] FP32
-    float* d_attn_q_f32 = nullptr;               // [chunk, local_q_w] FP32
+    float* d_attn_qkv_f32 = nullptr;             // [chunk, local_qkv_w] FP32 (in-place Q for Flash!)
     float* d_attn_out_f32 = nullptr;             // [chunk, local_q_w] FP32
     float* d_attn_flash_ws = nullptr;            // split-K workspace for dense_flash_prefill
     std::size_t attn_flash_ws_floats = 0U;
@@ -599,11 +602,15 @@ struct strix::nemotron_cascade3::HipEngine::Impl {
     std::uint16_t* d_routed_decode_act_16 = nullptr; // [K, local_moe_inter] FP16 (C=1 decode FP16/Q8_0/INT4 path)
 
     std::uint32_t* d_sorted_tok_idx = nullptr;   // [chunk * K] uint32
+    float* d_sorted_weights = nullptr;           // [chunk * K] FP32 (for direct weighted atomicAdd in experts_down)
     std::uint32_t* d_tok_to_sorted = nullptr;    // [chunk * K] uint32 (0xFFFFFFFF for non-owned expert in EP2)
-    hip_detail::MoeTileDesc* d_moe_tiles = nullptr; // [chunk * K + local_n_experts] grouped WMMA tile descriptors
-    std::uint32_t* d_moe_num_tiles = nullptr;    // [1] device-built tile count (zero-sync Wave32 LDS CSR)
+    hip_detail::MoeTileDesc* d_moe_tiles = nullptr;        // [chunk * K + local_n_experts] full BM=128 / single-queue tiles
+    hip_detail::MoeTileDesc* d_moe_tiles_tail64 = nullptr; // [local_n_experts] tail BM=64 tiles (rem 33..64)
+    hip_detail::MoeTileDesc* d_moe_tiles_tail32 = nullptr; // [local_n_experts] tail BM=32 tiles (rem 1..32)
+    std::uint32_t* d_moe_num_tiles = nullptr;    // [3] device-built tile counts: [0]=full, [1]=tail64, [2]=tail32
     std::uint16_t* d_moe_act_16 = nullptr;       // [chunk * K, local_moe_inter] FP16/BF16 (fused up_proj + ReLU^2 output!)
-    float* d_moe_down_f32 = nullptr;             // [chunk * K, hidden] FP32
+    float* d_moe_down_f32 = nullptr;             // [chunk * K, hidden] FP32 (only allocated if STRIX_C3_MOE_LEGACY_COMBINE=1)
+    bool moe_legacy_combine = false;
 
     // Logits + argmax + control scalars
     float* d_logits = nullptr;                   // [local_vocab] FP32
@@ -622,6 +629,9 @@ struct strix::nemotron_cascade3::HipEngine::Impl {
     std::uint32_t* h_pinned_sorted_tok_idx = nullptr;
     std::uint32_t* h_pinned_tok_to_sorted = nullptr;
     hip_detail::MoeTileDesc* h_pinned_moe_tiles = nullptr;
+    hip_detail::MoeTileDesc* h_pinned_moe_tiles_tail64 = nullptr;
+    hip_detail::MoeTileDesc* h_pinned_moe_tiles_tail32 = nullptr;
+    float* h_pinned_sorted_weights = nullptr;
 
     std::vector<void*> device_allocations;
 
@@ -667,6 +677,9 @@ struct strix::nemotron_cascade3::HipEngine::Impl {
         if (h_pinned_sorted_tok_idx != nullptr) (void)hipHostFree(h_pinned_sorted_tok_idx);
         if (h_pinned_tok_to_sorted != nullptr) (void)hipHostFree(h_pinned_tok_to_sorted);
         if (h_pinned_moe_tiles != nullptr) (void)hipHostFree(h_pinned_moe_tiles);
+        if (h_pinned_moe_tiles_tail64 != nullptr) (void)hipHostFree(h_pinned_moe_tiles_tail64);
+        if (h_pinned_moe_tiles_tail32 != nullptr) (void)hipHostFree(h_pinned_moe_tiles_tail32);
+        if (h_pinned_sorted_weights != nullptr) (void)hipHostFree(h_pinned_sorted_weights);
         for (void* p : device_allocations) {
             if (p != nullptr) (void)hipFree(p);
         }
