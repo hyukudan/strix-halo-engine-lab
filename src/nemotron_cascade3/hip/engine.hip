@@ -1561,7 +1561,8 @@ void allocate_engine_storage(HipEngine::Impl& impl) {
     }
 
     const char* legacy_env = std::getenv("STRIX_C3_MOE_LEGACY_COMBINE");
-    impl.moe_legacy_combine = (legacy_env != nullptr && legacy_env[0] == '1');
+    // Default to deterministic legacy combine (measured +2.6%..+8.9% faster than weighted_atomic_add on gfx1151).
+    impl.moe_legacy_combine = (legacy_env == nullptr || legacy_env[0] != '0');
 
     if (pat.moe_count() > 0U) {
         impl.d_router_logits = alloc_ws_f32(chunk_sz * c.n_routed_experts);

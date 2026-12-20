@@ -610,7 +610,7 @@ struct strix::nemotron_cascade3::HipEngine::Impl {
     std::uint32_t* d_moe_num_tiles = nullptr;    // [3] device-built tile counts: [0]=full, [1]=tail64, [2]=tail32
     std::uint16_t* d_moe_act_16 = nullptr;       // [chunk * K, local_moe_inter] FP16/BF16 (fused up_proj + ReLU^2 output!)
     float* d_moe_down_f32 = nullptr;             // [chunk * K, hidden] FP32 (only allocated if STRIX_C3_MOE_LEGACY_COMBINE=1)
-    bool moe_legacy_combine = false;
+    bool moe_legacy_combine = true;
 
     // Logits + argmax + control scalars
     float* d_logits = nullptr;                   // [local_vocab] FP32

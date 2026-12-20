@@ -116,7 +116,7 @@ struct HipEngineOptions {
     std::size_t max_ring_chunk_bytes = 0U;    // Optional Cascade-3-scoped direct-ring subchunk cap (0 = disabled)
     std::uint32_t world_size = 1U;            // Tensor-parallel world size: 1 (single Strix Halo) or 2 (TP2 pair)
     std::uint32_t rank = 0U;                  // Local rank in [0, world_size)
-    MoeTpStrategy moe_tp_strategy = MoeTpStrategy::ep_experts;
+    MoeTpStrategy moe_tp_strategy = MoeTpStrategy::tp_split;
     HipAllReduceFn all_reduce{};              // Required when world_size > 1 (unless all_reduce_add[_norm] is set)
     HipAllReduceAddFn all_reduce_add{};       // Optional fused reduce+add with expect_next hint & wire compression
     HipAllReduceAddNormFn all_reduce_add_norm{};  // Optional fused reduce+add+next RMSNorm (highest priority)
