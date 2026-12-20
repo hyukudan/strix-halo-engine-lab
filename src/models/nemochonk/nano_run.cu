@@ -664,10 +664,10 @@ struct NanoRunner {
     gpu::Buffer<float> moe_z, moe_mixed, moe_up, moe_logits, moe_weights, moe_act, moe_slot;
     gpu::Buffer<float> moe_act_grouped, moe_slots_grouped;
     gpu::Buffer<float> shexp_act, shexp_out;
-    gpu::Buffer<float> vocab_logits, d_part_val, d_best_val;
-    gpu::Buffer<unsigned> moe_ids, bad_flag, d_token_id, d_pos, d_part_id, d_best_id;
     unsigned vocab_tile = 4096;
     unsigned argmax_blocks = 0;
+    gpu::Buffer<float> vocab_logits, d_part_val, d_best_val;
+    gpu::Buffer<unsigned> moe_ids, bad_flag, d_token_id, d_pos, d_part_id, d_best_id;
 
     NanoRunner(const ModelConfig &c, unsigned cap, unsigned tile, bool fast = true, bool graph = true)
         : cfg(c), capacity(cap), use_fast(fast), use_graph(graph), vocab_tile(tile),
@@ -688,7 +688,8 @@ struct NanoRunner {
           shexp_act(4096), shexp_out(c.hidden),
           vocab_logits(tile), d_part_val(argmax_blocks), d_best_val(1),
           moe_ids(c.top_k), bad_flag(1), d_token_id(1), d_pos(1), d_part_id(argmax_blocks), d_best_id(1) {
-        gpu::check(STRIX_NANO_API(StreamCreateWithFlags)(&stream, STRIX_NANO_API(StreamNonBlocking)));
+        if (use_fast)
+            gpu::check(STRIX_NANO_API(StreamCreateWithFlags)(&stream, STRIX_NANO_API(StreamNonBlocking)));
     }
 
     ~NanoRunner() {

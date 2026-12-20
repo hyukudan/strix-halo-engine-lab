@@ -555,6 +555,9 @@ __global__ void route_fast_kernel(float *__restrict__ logits, const float *__res
             weights[j] = a;
             peak = fmaxf(peak, a);
         }
+#ifndef __HIPCC__
+        __syncwarp();
+#endif
     }
     if (lane == 0) {
         float sum = 0.f;
