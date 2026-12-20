@@ -164,7 +164,7 @@ __device__ __forceinline__ float wave32_inclusive_scan(float v, std::uint32_t la
 
 // Stage 0: Register-resident causal depthwise Conv1d + optional bias + SiLU over `seq_len` rows.
 // Operates directly on interleaved `in_proj + d_inner` (stride 10304 / 5152) with zero split copy.
-__global__ __launch_bounds__(kConvBlockThreads) void mamba2_conv1d_sequence_kernel(
+[[maybe_unused]] static __global__ __launch_bounds__(kConvBlockThreads) void mamba2_conv1d_sequence_kernel(
     Mamba2Shape shape,
     std::uint32_t seq_len,
     float* in_proj_xbc,
@@ -252,7 +252,7 @@ __global__ __launch_bounds__(kConvBlockThreads) void mamba2_conv1d_sequence_kern
 // Stage 1: Discretize dt (or read precomputed dt when dt_bias == nullptr), compute a, inclusive a_cumsum,
 // and exact backward suffix decay_to_end[s] = exp(sum_{j=s+1..Q-1} a[j]).
 // Grid: (local_heads, num_chunks), Block: 128 (4 Wave32s). Supports arbitrary Q >= 1.
-__global__ __launch_bounds__(kChunkCumsumThreads) void mamba2_chunk_cumsum_kernel(
+[[maybe_unused]] static __global__ __launch_bounds__(kChunkCumsumThreads) void mamba2_chunk_cumsum_kernel(
     Mamba2Shape shape,
     std::uint32_t seq_len,
     const float* dt_in,
@@ -364,7 +364,7 @@ __global__ __launch_bounds__(kChunkCumsumThreads) void mamba2_chunk_cumsum_kerne
 
 // Stage 2: Parallel intra-chunk state contributions chunk_states[ch, h, p, n].
 // Grid: (local_heads * ceil(P/16), num_chunks), Block: 128 (4 Wave32s, float4 coalesced along N).
-__global__ __launch_bounds__(kStepBlockThreads) void mamba2_chunk_state_kernel(
+[[maybe_unused]] static __global__ __launch_bounds__(kStepBlockThreads) void mamba2_chunk_state_kernel(
     Mamba2Shape shape,
     std::uint32_t seq_len,
     const float* x_seq,
@@ -455,7 +455,7 @@ __global__ __launch_bounds__(kStepBlockThreads) void mamba2_chunk_state_kernel(
 // Reads chunk_states[ch] (local contribution), overwrites chunk_states[ch] with entering state S_in[ch],
 // and writes final state S_final to ssm_state_out. Supports arbitrary non-zero initial state ssm_state_in.
 // Grid: (local_heads * ceil(P/16), 1), Block: 128 (4 Wave32s, float4 coalesced along N).
-__global__ __launch_bounds__(kStepBlockThreads) void mamba2_chunk_scan_state_kernel(
+[[maybe_unused]] static __global__ __launch_bounds__(kStepBlockThreads) void mamba2_chunk_scan_state_kernel(
     Mamba2Shape shape,
     std::uint32_t num_chunks,
     const float* a_cumsum,
@@ -505,7 +505,7 @@ __global__ __launch_bounds__(kStepBlockThreads) void mamba2_chunk_scan_state_ker
 
 // Stage 4: LDS-tiled chunk output Y[t, h, p] = Y_diag + Y_off + D[h] * x[t, h, p].
 // Grid: (local_heads * ceil(Q/16), num_chunks, ceil(P/64)), Block: 128 (4 Wave32s), ~26 KiB LDS.
-__global__ __launch_bounds__(kStepBlockThreads) void mamba2_chunk_output_kernel(
+[[maybe_unused]] static __global__ __launch_bounds__(kStepBlockThreads) void mamba2_chunk_output_kernel(
     Mamba2Shape shape,
     std::uint32_t seq_len,
     const float* x_seq,

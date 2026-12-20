@@ -72,6 +72,17 @@ enum class MoeTpStrategy : std::uint8_t {
 using HipAllReduceFn = std::function<void(float* device_buf, std::size_t count, void* hip_stream,
                                           std::uint32_t layer_index, std::uint32_t tag_kind)>;
 
+// Optional fused All-Reduce + residual add callback (`dst_h[i] += local_partial[i] + peer_partial[i]`)
+// with `next_count` hint (0 on the final collective of a step) for USB4 GPU-direct `expect_next` pre-posting
+// and wire compression (`BF16` / `INT8_G256`). When set, preferred over `all_reduce`.
+using HipAllReduceAddFn = std::function<void(float* local_partial, float* dst_h, std::size_t count,
+                                             std::size_t next_count, void* hip_stream,
+                                             std::uint32_t layer_index, std::uint32_t tag_kind)>;
+
+// Optional symmetric 2-rank byte exchange on `hip_stream` (used for vocab-sharded TP2 LM head argmax & logits gather).
+using HipExchangeBytesFn = std::function<void(const void* local_dev, void* remote_dev, std::size_t bytes,
+                                              void* hip_stream, std::uint32_t layer_index, std::uint32_t tag_kind)>;
+
 struct HipEngineOptions {
     int device_index = 0;                     // HIP device ordinal (default: GPU 0)
     std::uint32_t max_positions = 16384U;     // Maximum sequence length (KV cache capacity per attention layer)
@@ -82,7 +93,10 @@ struct HipEngineOptions {
     std::uint32_t world_size = 1U;            // Tensor-parallel world size: 1 (single Strix Halo) or 2 (TP2 pair)
     std::uint32_t rank = 0U;                  // Local rank in [0, world_size)
     MoeTpStrategy moe_tp_strategy = MoeTpStrategy::tp_split;
-    HipAllReduceFn all_reduce{};              // Required when world_size > 1
+    HipAllReduceFn all_reduce{};              // Required when world_size > 1 (unless all_reduce_add is set)
+    HipAllReduceAddFn all_reduce_add{};       // Optional fused reduce+add with expect_next hint & wire compression
+    HipExchangeBytesFn exchange_bytes{};      // Optional symmetric byte exchange (enables vocab-sharded TP2 LM head)
+    bool shard_lm_head_tp = false;            // Shard lm_head across TP2 vocab rows when exchange_bytes is provided
     bool quiet = false;                       // Suppress load progress messages
 };
 

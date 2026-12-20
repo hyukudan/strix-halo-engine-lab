@@ -4,12 +4,12 @@
 
 #include "strix/nemotron_cascade3/hip_engine.hpp"
 
+#include <hip/hip_runtime.h>
+
 #include "ops/recur/mamba2_chunk_hip.hpp"
 #include "ops/recur/mamba2_step_hip.hpp"
 #include "strix/hip_wave32_dpp.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
-
-#include <hip/hip_runtime.h>
 
 #include <cmath>
 #include <cstddef>
@@ -33,15 +33,15 @@ inline void check_hip(hipError_t err, const char* expr, int line) {
 
 #define C3_HIP_CK(expr) ::strix::nemotron_cascade3::hip_detail::check_hip((expr), #expr, __LINE__)
 
-// Tag kinds passed to HipAllReduceFn.
+// Tag kinds passed to HipAllReduceFn / HipAllReduceAddFn / HipExchangeBytesFn.
 inline constexpr std::uint32_t kAllReduceTagMamba = 1U;
 inline constexpr std::uint32_t kAllReduceTagAttn = 2U;
 inline constexpr std::uint32_t kAllReduceTagMoe = 3U;
+inline constexpr std::uint32_t kExchangeTagArgmax = 4U;
+inline constexpr std::uint32_t kExchangeTagLogits = 5U;
 
-// Block sizes for in-memory quantized linear formats (GGML Q8_0 and symmetric Q4_0).
+// Block sizes for SoA 16B-aligned in-memory quantized linear formats (group-32 Q8_0 and symmetric INT4).
 inline constexpr std::uint32_t kQuantBlockElems = 32U;
-inline constexpr std::size_t kQ8_0BlockBytes = 34U;   // {uint16_t d_f16, int8_t qs[32]}
-inline constexpr std::size_t kInt4BlockBytes = 18U;   // {uint16_t d_f16, uint8_t qs[16]} (low=[0..15], high=[16..31], bias -8)
 
 [[nodiscard]] inline constexpr WeightFormat effective_weight_format(WeightFormat requested,
                                                                     std::uint32_t in_dim) noexcept {
@@ -51,26 +51,47 @@ inline constexpr std::size_t kInt4BlockBytes = 18U;   // {uint16_t d_f16, uint8_
     return requested;
 }
 
-[[nodiscard]] inline constexpr std::size_t matrix_row_bytes(WeightFormat fmt, std::uint32_t in_dim) noexcept {
+[[nodiscard]] inline constexpr bool format_uses_fp16_act(WeightFormat fmt) noexcept {
+    return fmt != WeightFormat::bf16;
+}
+
+[[nodiscard]] inline constexpr std::size_t matrix_data_row_bytes(WeightFormat fmt, std::uint32_t in_dim) noexcept {
     switch (fmt) {
     case WeightFormat::bf16:
     case WeightFormat::fp16:
         return static_cast<std::size_t>(in_dim) * 2U;
-    case WeightFormat::q8_0:
-        return static_cast<std::size_t>(in_dim / kQuantBlockElems) * kQ8_0BlockBytes;
-    case WeightFormat::int4:
-        return static_cast<std::size_t>(in_dim / kQuantBlockElems) * kInt4BlockBytes;
+    case WeightFormat::q8_0: {
+        const std::size_t raw = static_cast<std::size_t>(in_dim);
+        // Break power-of-2 L2/DRAM channel stride conflicts (e.g. 1024/2048/4096 B) while staying 64B aligned.
+        return (raw >= 1024U && (raw & 255U) == 0U) ? (raw + 64U) : raw;
+    }
+    case WeightFormat::int4: {
+        const std::size_t raw = static_cast<std::size_t>(in_dim / 2U);
+        return (raw >= 1024U && (raw & 255U) == 0U) ? (raw + 64U) : raw;
+    }
     }
     return static_cast<std::size_t>(in_dim) * 2U;
 }
 
-// One row-major device linear matrix W[out_dim, in_dim] in BF16 / FP16 / Q8_0 / INT4.
+[[nodiscard]] inline constexpr std::size_t matrix_scale_row_elems(WeightFormat fmt, std::uint32_t in_dim) noexcept {
+    if (fmt == WeightFormat::q8_0 || fmt == WeightFormat::int4) {
+        return static_cast<std::size_t>(in_dim / kQuantBlockElems);
+    }
+    return 0U;
+}
+
+// One row-major device linear matrix W[out_dim, in_dim] in BF16 / FP16 / SoA Q8_0 / SoA INT4.
+// For SoA Q8_0: `data` is contiguous int8_t[out_dim, in_dim] (16B-aligned rows), `scales` is FP16[out_dim, in_dim/32].
+// For SoA INT4: `data` is contiguous packed nibbles [out_dim, in_dim/2] (low=2k, high=2k+1, biased +8, 16B-aligned),
+//               `scales` is FP16[out_dim, in_dim/32].
 struct MatrixWeight {
     std::uint8_t* data = nullptr;
+    std::uint16_t* scales = nullptr;
     std::uint32_t out_dim = 0U;
     std::uint32_t in_dim = 0U;
     WeightFormat format = WeightFormat::bf16;
     std::size_t row_bytes = 0U;
+    std::size_t scale_row_elems = 0U;
     std::size_t total_bytes = 0U;
 
     [[nodiscard]] const std::uint16_t* as_u16() const noexcept {
@@ -84,24 +105,42 @@ struct MatrixWeight {
 // Bank of E contiguous experts of identical MatrixWeight geometry (experts_up / experts_down).
 struct ExpertBankWeight {
     std::uint8_t* data = nullptr;
+    std::uint16_t* scales = nullptr;
     std::uint32_t num_experts = 0U;
     std::uint32_t out_dim = 0U;
     std::uint32_t in_dim = 0U;
     WeightFormat format = WeightFormat::bf16;
     std::size_t row_bytes = 0U;
+    std::size_t scale_row_elems = 0U;
     std::size_t expert_bytes = 0U;
+    std::size_t expert_scale_elems = 0U;
     std::size_t total_bytes = 0U;
 
     [[nodiscard]] MatrixWeight expert_view(std::uint32_t local_expert) const noexcept {
         return MatrixWeight{
             data + static_cast<std::size_t>(local_expert) * expert_bytes,
+            scales ? (scales + static_cast<std::size_t>(local_expert) * expert_scale_elems) : nullptr,
             out_dim,
             in_dim,
             format,
             row_bytes,
-            expert_bytes,
+            scale_row_elems,
+            expert_bytes + expert_scale_elems * sizeof(std::uint16_t),
         };
     }
+};
+
+// Grouped MoE prefill M-tile descriptor for single-launch batched WMMA across all owned experts.
+struct MoeTileDesc {
+    std::uint32_t local_expert = 0U;
+    std::uint32_t row_off = 0U;
+    std::uint32_t row_cnt = 0U;
+};
+
+// Argmax pair (value, token_id) for TP2 vocab-sharded LM head reduction.
+struct alignas(8) ArgmaxPair {
+    float val = 0.0f;
+    std::uint32_t id = 0xFFFFFFFFU;
 };
 
 struct MambaLayerDevice {
@@ -177,6 +216,11 @@ struct TpGeometry {
     std::uint32_t moe_inter_begin = 0U;
     std::uint32_t local_n_experts = 0U;
     std::uint32_t expert_begin = 0U;
+
+    // Optional TP2 vocab-sharded LM head (131072 -> 65536 rows/rank)
+    bool lm_head_sharded = false;
+    std::uint32_t local_vocab = 0U;
+    std::uint32_t vocab_begin = 0U;
 };
 
 [[nodiscard]] inline TpGeometry make_tp_geometry(const Config& c, const HipEngineOptions& opt) {
@@ -186,8 +230,8 @@ struct TpGeometry {
     if (opt.rank >= opt.world_size) {
         throw std::invalid_argument("nemotron_cascade3 HIP: rank must be < world_size");
     }
-    if (opt.world_size > 1U && !opt.all_reduce) {
-        throw std::invalid_argument("nemotron_cascade3 HIP: all_reduce callback is required when world_size > 1");
+    if (opt.world_size > 1U && !opt.all_reduce && !opt.all_reduce_add) {
+        throw std::invalid_argument("nemotron_cascade3 HIP: all_reduce or all_reduce_add callback is required when world_size > 1");
     }
 
     const auto pat = c.pattern();
@@ -255,6 +299,16 @@ struct TpGeometry {
             g.local_n_experts = c.n_routed_experts / opt.world_size;
             g.expert_begin = opt.rank * g.local_n_experts;
         }
+    }
+
+    if (opt.world_size == 2U && opt.shard_lm_head_tp && opt.exchange_bytes && (c.vocab % 2U) == 0U) {
+        g.lm_head_sharded = true;
+        g.local_vocab = c.vocab / 2U;
+        g.vocab_begin = opt.rank * g.local_vocab;
+    } else {
+        g.lm_head_sharded = false;
+        g.local_vocab = c.vocab;
+        g.vocab_begin = 0U;
     }
 
     return g;
@@ -378,32 +432,76 @@ __device__ __forceinline__ float c3_relu2(float x) noexcept {
     return r * r;
 }
 
+#if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
+using Half2 = _Float16 __attribute__((ext_vector_type(2)));
+using U4 = std::uint32_t __attribute__((ext_vector_type(4)));
+using U2 = std::uint32_t __attribute__((ext_vector_type(2)));
+
+__device__ __forceinline__ float c3_fdot2(Half2 a, Half2 b, float acc) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_fdot2(a, b, acc, false);
+#else
+    return acc + static_cast<float>(a[0]) * static_cast<float>(b[0]) +
+           static_cast<float>(a[1]) * static_cast<float>(b[1]);
+#endif
+}
+
+// Unpacks byte `b` (0..3) of 8 packed biased-4-bit nibbles (q in 0..15, value = q - 8) to exact Half2 integers.
+__device__ __forceinline__ Half2 c3_int4_byte_to_half2(std::uint32_t packed_word, unsigned b) noexcept {
+    const std::uint32_t t = packed_word >> (8U * b);
+    const std::uint32_t bits = (t & 0x0FU) | ((t & 0xF0U) << 12U) | 0x64006400U;
+    constexpr _Float16 kBias = static_cast<_Float16>(1032.0F);
+    return __builtin_bit_cast(Half2, bits) - Half2{kBias, kBias};
+}
+
+// Unpacks low (hi=0: bytes 0,1) or high (hi=1: bytes 2,3) pair of biased int8 (word ^ 0x80808080) to exact Half2 integers.
+__device__ __forceinline__ Half2 c3_q8_pair_to_half2(std::uint32_t biased_word, unsigned hi) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const std::uint32_t bits = __builtin_amdgcn_perm(0x64646464U, biased_word, hi ? 0x04030402U : 0x04010400U);
+#else
+    const std::uint32_t s = hi ? (biased_word >> 16U) : biased_word;
+    const std::uint32_t bits = 0x64006400U | (s & 0xFFU) | ((s & 0xFF00U) << 8U);
+#endif
+    constexpr _Float16 kBias = static_cast<_Float16>(1152.0F);
+    return __builtin_bit_cast(Half2, bits) - Half2{kBias, kBias};
+}
+#endif
+
 // ============================================================================
 // Shared HIP launch wrappers (implemented in engine.hip)
 // ============================================================================
 
 enum class GemvEpilogue : std::uint8_t { none = 0, add_inplace = 1, relu2 = 2 };
+enum class GemmEpilogue : std::uint8_t { none = 0, add_inplace = 1, relu2_to_16 = 2 };
 
 hipError_t launch_embedding_lookup_batch(const std::uint16_t* table_bf16, const std::uint32_t* token_ids,
                                          std::uint32_t rows, std::uint32_t hidden, float* out,
                                          hipStream_t stream);
 
+// Single-launch RMSNorm with BF16 gain, emitting FP32 (`out_f32`) and optional 16-bit (`out_16`: FP16 if out_is_f16 else BF16).
 hipError_t launch_rmsnorm_bf16_gain(const float* x, const std::uint16_t* gain_bf16, float eps,
                                     std::uint32_t rows, std::uint32_t hidden,
-                                    float* out_f32, std::uint16_t* out_bf16, hipStream_t stream);
+                                    float* out_f32, std::uint16_t* out_16, bool out_is_f16,
+                                    hipStream_t stream);
 
 hipError_t launch_f32_to_bf16(const float* src, std::uint16_t* dst, std::size_t count, hipStream_t stream);
+hipError_t launch_f32_to_f16(const float* src, std::uint16_t* dst, std::size_t count, hipStream_t stream);
 
 hipError_t launch_add_f32_inplace(float* dst, const float* src, std::size_t count, hipStream_t stream);
 
-// Vectorized Wave32 GEMV for C=1 supporting BF16, FP16, Q8_0, and INT4 weights.
-hipError_t launch_matrix_gemv(const MatrixWeight& weight, const float* x, float* y,
-                              GemvEpilogue epilogue, hipStream_t stream);
+// Vectorized 2-row/Wave32 GEMV for C=1 supporting BF16, FP16, SoA Q8_0, and SoA INT4 weights.
+// Uses x_f16 (native v_dot2_f32_f16) when weight.format != bf16 and x_f16 != nullptr; otherwise uses x_f32.
+hipError_t launch_matrix_gemv(const MatrixWeight& weight, const float* x_f32, const std::uint16_t* x_f16,
+                              float* y, GemvEpilogue epilogue, hipStream_t stream);
 
-// Argmax over a single [vocab] FP32 logits row; deterministic lowest-index tie-break.
-hipError_t launch_argmax_f32(const float* logits, std::uint32_t vocab,
+// Argmax over a single [local_vocab] FP32 logits row; deterministic lowest-index tie-break.
+// Writes winning global token id (id_offset + local_id) to `out_id` and optionally `ArgmaxPair` to `out_pair`.
+hipError_t launch_argmax_f32(const float* logits, std::uint32_t local_vocab, std::uint32_t id_offset,
                              float* partial_vals, std::uint32_t* partial_ids,
-                             std::uint32_t* out_id, hipStream_t stream);
+                             std::uint32_t* out_id, ArgmaxPair* out_pair, hipStream_t stream);
+
+hipError_t launch_argmax_pair_reduce(const ArgmaxPair* local_pair, const ArgmaxPair* peer_pair,
+                                     std::uint32_t* out_id, hipStream_t stream);
 
 // Device-side router top-K selection over precomputed FP32 router logits [rows, E].
 hipError_t launch_moe_router_topk_from_logits(const float* router_logits, const float* router_bias,
@@ -414,21 +512,19 @@ hipError_t launch_moe_router_topk_from_logits(const float* router_logits, const 
                                               std::uint32_t* out_ids, float* out_weights,
                                               hipStream_t stream);
 
-// Multi-row GEMM (implemented in engine_prefill.hip):
-//   C[M, N] = A[M, K] @ W[N, K]^T + (accumulate ? C[M, N] : 0)
-// Supports BF16 / FP16 / Q8_0 / INT4 weights via RDNA3.5 Wave32 WMMA + small-M fallback.
-hipError_t launch_matrix_gemm_f32_a(const MatrixWeight& weight, const float* a_f32, float* c_f32,
-                                    std::uint32_t M, bool accumulate, hipStream_t stream);
-
-hipError_t launch_matrix_gemm_bf16_a(const MatrixWeight& weight, const std::uint16_t* a_bf16, float* c_f32,
-                                     std::uint32_t M, bool accumulate, hipStream_t stream);
+// Multi-row WMMA GEMM (implemented in engine_prefill.hip):
+//   C[M, N] = A[M, K] @ W[N, K]^T (+ C if epilogue == add_inplace, or relu2->16-bit to c_16 if relu2_to_16).
+// `a_16` holds FP16 bits when format_uses_fp16_act(weight.format), else BF16 bits.
+hipError_t launch_matrix_gemm_16_a(const MatrixWeight& weight, const std::uint16_t* a_16,
+                                   float* c_f32, std::uint16_t* c_16,
+                                   std::uint32_t M, GemmEpilogue epilogue, hipStream_t stream);
 
 // Forward declarations of decode, prefill, and graph lifecycle helpers on HipEngine::Impl.
 std::uint32_t run_decode_step(HipEngine::Impl& impl, std::uint32_t token_id, bool compute_logits);
 std::uint32_t run_prefill(HipEngine::Impl& impl, std::span<const std::uint32_t> token_ids, bool compute_logits);
 void invalidate_decode_graph(HipEngine::Impl& impl) noexcept;
 void tp_all_reduce_and_add(HipEngine::Impl& impl, std::uint32_t rows, std::uint32_t layer_idx,
-                           std::uint32_t tag_kind);
+                           std::uint32_t tag_kind, bool has_next_layer);
 
 }  // namespace strix::nemotron_cascade3::hip_detail
 
@@ -463,9 +559,11 @@ struct strix::nemotron_cascade3::HipEngine::Impl {
 
     // Reusable device scratch / activation workspace (sized for max_prefill_chunk)
     float* d_h = nullptr;                        // [chunk, hidden] FP32
-    float* d_tp_partial = nullptr;               // [chunk, hidden] FP32 (allocated when world_size > 1)
+    float* d_tp_partial = nullptr;               // [chunk * hidden + 256] FP32 (allocated when world_size > 1)
     float* d_normed_f32 = nullptr;               // [chunk, hidden] FP32
-    std::uint16_t* d_normed_bf16 = nullptr;      // [chunk, hidden] BF16
+    std::uint16_t* d_normed_16 = nullptr;        // [chunk, hidden] FP16 (when fp16/q8_0/int4) or BF16 (when bf16)
+    std::uint16_t* d_normed_f16_lm = nullptr;    // [hidden] FP16 for lm_head when lm_head uses fp16_act and layer doesn't (aliases d_normed_16 otherwise)
+    std::uint16_t* d_act_16 = nullptr;           // [chunk, max(local_d_inner, local_q_w)] FP16/BF16 pre-converted activations
 
     // Mamba-2 workspace (rank-local widths)
     float* d_mamba_in_proj = nullptr;            // [chunk, local_in_proj_w] FP32
@@ -486,21 +584,24 @@ struct strix::nemotron_cascade3::HipEngine::Impl {
     float* d_router_logits = nullptr;            // [chunk, n_routed_experts] FP32
     std::uint32_t* d_topk_ids = nullptr;         // [chunk, K] uint32
     float* d_topk_weights = nullptr;             // [chunk, K] FP32
-    float* d_shared_act_f32 = nullptr;           // [chunk, local_shared_inter] FP32
-    std::uint16_t* d_shared_act_bf16 = nullptr;  // [chunk, local_shared_inter] BF16
-    float* d_routed_decode_act = nullptr;        // [K, local_moe_inter] FP32 (C=1 decode)
+    float* d_shared_act_f32 = nullptr;           // [local_shared_inter] FP32 (C=1 decode BF16 path)
+    std::uint16_t* d_shared_act_16 = nullptr;    // [chunk, local_shared_inter] FP16/BF16
+    float* d_routed_decode_act = nullptr;        // [K, local_moe_inter] FP32 (C=1 decode BF16 path)
+    std::uint16_t* d_routed_decode_act_16 = nullptr; // [K, local_moe_inter] FP16 (C=1 decode FP16/Q8_0/INT4 path)
 
     std::uint32_t* d_sorted_tok_idx = nullptr;   // [chunk * K] uint32
     std::uint32_t* d_tok_to_sorted = nullptr;    // [chunk * K] uint32 (0xFFFFFFFF for non-owned expert in EP2)
-    std::uint16_t* d_moe_gathered_x = nullptr;   // [chunk * K, hidden] BF16
-    float* d_moe_up_f32 = nullptr;               // [chunk * K, local_moe_inter] FP32
-    std::uint16_t* d_moe_act_bf16 = nullptr;     // [chunk * K, local_moe_inter] BF16
+    hip_detail::MoeTileDesc* d_moe_tiles = nullptr; // [chunk * K + local_n_experts] grouped WMMA tile descriptors
+    std::uint16_t* d_moe_act_16 = nullptr;       // [chunk * K, local_moe_inter] FP16/BF16 (fused up_proj + ReLU^2 output!)
     float* d_moe_down_f32 = nullptr;             // [chunk * K, hidden] FP32
 
     // Logits + argmax + control scalars
-    float* d_logits = nullptr;                   // [vocab] FP32
+    float* d_logits = nullptr;                   // [local_vocab] FP32
+    float* d_logits_peer = nullptr;              // [local_vocab] FP32 (only allocated when lm_head_sharded)
     float* d_argmax_vals = nullptr;              // [256] FP32
     std::uint32_t* d_argmax_ids = nullptr;       // [256] uint32
+    hip_detail::ArgmaxPair* d_argmax_pair = nullptr;      // [1] local argmax pair
+    hip_detail::ArgmaxPair* d_argmax_pair_peer = nullptr; // [1] peer argmax pair (when lm_head_sharded)
     std::uint32_t* d_out_token = nullptr;        // [1] uint32
     std::uint32_t* d_token_ids = nullptr;        // [chunk] uint32
     std::uint32_t* d_decode_pos = nullptr;       // [1] uint32
@@ -510,6 +611,7 @@ struct strix::nemotron_cascade3::HipEngine::Impl {
     std::uint32_t* h_pinned_topk_ids = nullptr;
     std::uint32_t* h_pinned_sorted_tok_idx = nullptr;
     std::uint32_t* h_pinned_tok_to_sorted = nullptr;
+    hip_detail::MoeTileDesc* h_pinned_moe_tiles = nullptr;
 
     std::vector<void*> device_allocations;
 
@@ -546,6 +648,7 @@ struct strix::nemotron_cascade3::HipEngine::Impl {
         if (h_pinned_topk_ids != nullptr) (void)hipHostFree(h_pinned_topk_ids);
         if (h_pinned_sorted_tok_idx != nullptr) (void)hipHostFree(h_pinned_sorted_tok_idx);
         if (h_pinned_tok_to_sorted != nullptr) (void)hipHostFree(h_pinned_tok_to_sorted);
+        if (h_pinned_moe_tiles != nullptr) (void)hipHostFree(h_pinned_moe_tiles);
         for (void* p : device_allocations) {
             if (p != nullptr) (void)hipFree(p);
         }
