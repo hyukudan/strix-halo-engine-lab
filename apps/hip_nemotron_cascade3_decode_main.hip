@@ -19,6 +19,7 @@
 #if !defined(STRIX_C3_MOCK_HIP)
 #include "strix/dist/communicator_hip.hpp"
 #include "strix/dist/open_transport.hpp"
+#include "xport/exchange_format_hip.hpp"
 #include "xport/int8_g256_wire_hip.hpp"
 #endif
 
@@ -51,29 +52,29 @@ namespace ref = strix::nemotron_cascade3::ref;
 namespace {
 
 [[maybe_unused]] __global__ __launch_bounds__(256) void tp_sum_add_f32_kernel(
-    float* __restrict__ dst_h, const float* __restrict__ local_p, const float* __restrict__ peer_p,
+    float* __restrict__ dst_h, const float* __restrict__ rank0_p, const float* __restrict__ rank1_p,
     std::size_t count) {
     const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
     if ((count & 3U) == 0U) {
         const std::size_t n4 = count >> 2U;
         float4* dv = reinterpret_cast<float4*>(dst_h);
-        const float4* lv = reinterpret_cast<const float4*>(local_p);
-        const float4* pv = reinterpret_cast<const float4*>(peer_p);
+        const float4* l0 = reinterpret_cast<const float4*>(rank0_p);
+        const float4* l1 = reinterpret_cast<const float4*>(rank1_p);
         for (std::size_t i = idx; i < n4; i += stride) {
             float4 h = dv[i];
-            const float4 l = lv[i];
-            const float4 p = pv[i];
-            h.x += l.x + p.x;
-            h.y += l.y + p.y;
-            h.z += l.z + p.z;
-            h.w += l.w + p.w;
+            const float4 a = l0[i];
+            const float4 b = l1[i];
+            h.x += a.x + b.x;
+            h.y += a.y + b.y;
+            h.z += a.z + b.z;
+            h.w += a.w + b.w;
             dv[i] = h;
         }
         return;
     }
     for (std::size_t i = idx; i < count; i += stride) {
-        dst_h[i] += local_p[i] + peer_p[i];
+        dst_h[i] += rank0_p[i] + rank1_p[i];
     }
 }
 
@@ -87,39 +88,39 @@ namespace {
 }
 
 [[maybe_unused]] __global__ __launch_bounds__(256) void tp_sum_add_bf16_kernel(
-    float* __restrict__ dst_h, const std::uint16_t* __restrict__ local_bf16,
-    const std::uint16_t* __restrict__ peer_bf16, std::size_t count) {
+    float* __restrict__ dst_h, const std::uint16_t* __restrict__ rank0_bf16,
+    const std::uint16_t* __restrict__ rank1_bf16, std::size_t count) {
     const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
     for (std::size_t i = idx; i < count; i += stride) {
-        const float l = strix::weight::scalar_float::u2f(static_cast<std::uint32_t>(local_bf16[i]) << 16U);
-        const float p = strix::weight::scalar_float::u2f(static_cast<std::uint32_t>(peer_bf16[i]) << 16U);
-        dst_h[i] += l + p;
+        const float a = strix::weight::scalar_float::u2f(static_cast<std::uint32_t>(rank0_bf16[i]) << 16U);
+        const float b = strix::weight::scalar_float::u2f(static_cast<std::uint32_t>(rank1_bf16[i]) << 16U);
+        dst_h[i] += a + b;
     }
 }
 
 #if !defined(STRIX_C3_MOCK_HIP)
-// Fused INT8_G256 unpack + sum + residual add directly into dst_h (uses exact strix::dist::int8_g256 wire layout).
+// Fused INT8_G256 unpack + deterministic peer_order sum + residual add directly into dst_h.
 [[maybe_unused]] __global__ __launch_bounds__(64) void tp_sum_add_int8_g256_kernel(
-    float* __restrict__ dst_h, const std::uint32_t* __restrict__ local_wire,
-    const std::uint32_t* __restrict__ peer_wire, std::size_t count, std::size_t groups) {
+    float* __restrict__ dst_h, const std::uint32_t* __restrict__ rank0_wire,
+    const std::uint32_t* __restrict__ rank1_wire, std::size_t count, std::size_t groups) {
     const std::size_t g = static_cast<std::size_t>(blockIdx.x);
     if (g >= groups) return;
     const unsigned t = threadIdx.x;
     const std::size_t base = g * 256U + static_cast<std::size_t>(t) * 4U;
     if (base >= count) return;
 
-    const auto* l_scales = reinterpret_cast<const __half*>(local_wire + groups * 64U);
-    const auto* r_scales = reinterpret_cast<const __half*>(peer_wire + groups * 64U);
-    const float ls = __half2float(l_scales[g]);
-    const float rs = __half2float(r_scales[g]);
-    const std::uint32_t lw = local_wire[g * 64U + t];
-    const std::uint32_t rw = peer_wire[g * 64U + t];
+    const auto* s0 = reinterpret_cast<const __half*>(rank0_wire + groups * 64U);
+    const auto* s1 = reinterpret_cast<const __half*>(rank1_wire + groups * 64U);
+    const float f0 = __half2float(s0[g]);
+    const float f1 = __half2float(s1[g]);
+    const std::uint32_t w0 = rank0_wire[g * 64U + t];
+    const std::uint32_t w1 = rank1_wire[g * 64U + t];
 
     auto dec = [&](unsigned shift) -> float {
-        const float lv = static_cast<float>(static_cast<signed char>((lw >> shift) & 0xFFU));
-        const float rv = static_cast<float>(static_cast<signed char>((rw >> shift) & 0xFFU));
-        return ls * lv + rs * rv;
+        const float v0 = static_cast<float>(static_cast<signed char>((w0 >> shift) & 0xFFU));
+        const float v1 = static_cast<float>(static_cast<signed char>((w1 >> shift) & 0xFFU));
+        return strix::xport::rank_order_sum(f0 * v0, f1 * v1);
     };
     if (base + 4U <= count) {
         float4 h = *reinterpret_cast<const float4*>(dst_h + base);
@@ -133,6 +134,125 @@ namespace {
         if (base + 1U < count) dst_h[base + 1U] += dec(8U);
         if (base + 2U < count) dst_h[base + 2U] += dec(16U);
         if (base + 3U < count) dst_h[base + 3U] += dec(24U);
+    }
+}
+
+// Opt-in I4B64 (36B / 64 elems, exact for H=2688) pack + fused peer_order sum+add kernels.
+[[maybe_unused]] __global__ __launch_bounds__(256) void tp_pack_i4b64_kernel(
+    const float* __restrict__ src, void* __restrict__ dst, std::size_t elems) {
+    (void)strix::xport::hip::pack_block_grid<4>(dst, src, elems);
+}
+
+[[maybe_unused]] __global__ __launch_bounds__(256) void tp_sum_add_i4b64_kernel(
+    float* __restrict__ dst_h, const void* __restrict__ rank0_wire,
+    const void* __restrict__ rank1_wire, std::size_t count) {
+    const std::size_t packets = (count + 3U) / 4U;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    for (std::size_t p = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; p < packets; p += stride) {
+        float sum[4];
+        strix::xport::hip::load_peer_sum<strix::xport::ExchangeFormat::i4b64>(rank0_wire, rank1_wire, p, sum);
+        const std::size_t base = p * 4U;
+        if (base + 4U <= count) {
+            float4 h = *reinterpret_cast<const float4*>(dst_h + base);
+            h.x = strix::xport::rank_order_sum(h.x, sum[0]);
+            h.y = strix::xport::rank_order_sum(h.y, sum[1]);
+            h.z = strix::xport::rank_order_sum(h.z, sum[2]);
+            h.w = strix::xport::rank_order_sum(h.w, sum[3]);
+            *reinterpret_cast<float4*>(dst_h + base) = h;
+        } else {
+            for (unsigned i = 0U; i < 4U && base + i < count; ++i) {
+                dst_h[base + i] = strix::xport::rank_order_sum(dst_h[base + i], sum[i]);
+            }
+        }
+    }
+}
+
+// Single-CTA fused tp_sum_add + residual + next RMSNorm for C=1 decode (eliminates 52 RMSNorm launches
+// and 52 d_h L2/DRAM round-trips per decode token!). Supports fp32 / bf16 / int8_g256 / i4b64 with
+// deterministic peer_order (rank0 + rank1) and skips redundant FP32 writes when !emit_f32.
+template <int WireKind>
+__global__ __launch_bounds__(256) void tp_sum_add_rmsnorm_decode_kernel(
+    float* __restrict__ dst_h, const void* __restrict__ rank0_wire, const void* __restrict__ rank1_wire,
+    const std::uint16_t* __restrict__ gain_bf16, float eps, std::uint32_t hidden,
+    float* __restrict__ out_f32, std::uint16_t* __restrict__ out_16,
+    bool emit_f32, bool emit_16, bool out_is_f16) {
+    const std::uint32_t tid = static_cast<std::uint32_t>(threadIdx.x);
+    const std::size_t g256_groups = (static_cast<std::size_t>(hidden) + 255U) / 256U;
+
+    auto load_sum_elem = [&](std::uint32_t i) -> float {
+        if constexpr (WireKind == 0) {  // fp32
+            const auto* r0 = static_cast<const float*>(rank0_wire);
+            const auto* r1 = static_cast<const float*>(rank1_wire);
+            return strix::xport::rank_order_sum(r0[i], r1[i]);
+        } else if constexpr (WireKind == 1) {  // bf16
+            const auto* r0 = static_cast<const std::uint16_t*>(rank0_wire);
+            const auto* r1 = static_cast<const std::uint16_t*>(rank1_wire);
+            const float a = strix::weight::scalar_float::u2f(static_cast<std::uint32_t>(r0[i]) << 16U);
+            const float b = strix::weight::scalar_float::u2f(static_cast<std::uint32_t>(r1[i]) << 16U);
+            return strix::xport::rank_order_sum(a, b);
+        } else if constexpr (WireKind == 2) {  // int8_g256
+            const auto* w0 = static_cast<const std::uint32_t*>(rank0_wire);
+            const auto* w1 = static_cast<const std::uint32_t*>(rank1_wire);
+            const auto* s0 = reinterpret_cast<const __half*>(w0 + g256_groups * 64U);
+            const auto* s1 = reinterpret_cast<const __half*>(w1 + g256_groups * 64U);
+            const std::size_t g = i >> 8U;
+            const std::size_t in_g = i & 255U;
+            const std::uint32_t word0 = w0[g * 64U + (in_g >> 2U)];
+            const std::uint32_t word1 = w1[g * 64U + (in_g >> 2U)];
+            const unsigned shift = static_cast<unsigned>((in_g & 3U) * 8U);
+            const float v0 = __half2float(s0[g]) * static_cast<float>(static_cast<signed char>((word0 >> shift) & 0xFFU));
+            const float v1 = __half2float(s1[g]) * static_cast<float>(static_cast<signed char>((word1 >> shift) & 0xFFU));
+            return strix::xport::rank_order_sum(v0, v1);
+        } else {  // i4b64 (36B / 64 elems)
+            float sum[4];
+            const std::size_t p = i >> 2U;
+            strix::xport::hip::load_peer_sum<strix::xport::ExchangeFormat::i4b64>(rank0_wire, rank1_wire, p, sum);
+            return sum[i & 3U];
+        }
+    };
+
+    // Pass 1: dst_h[i] += rank0[i] + rank1[i], accumulate sum_sq in registers/LDS.
+    float sum_sq = 0.0f;
+    for (std::uint32_t i = tid; i < hidden; i += 256U) {
+        const float h_new = strix::xport::rank_order_sum(dst_h[i], load_sum_elem(i));
+        dst_h[i] = h_new;
+        sum_sq = fmaf(h_new, h_new, sum_sq);
+    }
+
+    // Wave32 reduction + CTA reduction
+    sum_sq += __shfl_xor(sum_sq, 16, 32);
+    sum_sq += __shfl_xor(sum_sq, 8, 32);
+    sum_sq += __shfl_xor(sum_sq, 4, 32);
+    sum_sq += __shfl_xor(sum_sq, 2, 32);
+    sum_sq += __shfl_xor(sum_sq, 1, 32);
+
+    __shared__ float s_waves[8];
+    __shared__ float s_inv_rms;
+    const std::uint32_t wave = tid >> 5U;
+    const std::uint32_t lane = tid & 31U;
+    if (lane == 0U) s_waves[wave] = sum_sq;
+    __syncthreads();
+    if (tid == 0U) {
+        float tot = 0.0f;
+        for (int w = 0; w < 8; ++w) tot += s_waves[w];
+        s_inv_rms = 1.0f / sqrtf(tot / static_cast<float>(hidden) + eps);
+    }
+    __syncthreads();
+
+    // Pass 2: RMSNorm * BF16 gain -> optional FP32 (skipped for non-MoE!) + optional FP16/BF16
+    const float inv_rms = s_inv_rms;
+    for (std::uint32_t i = tid; i < hidden; i += 256U) {
+        const float gain = strix::weight::scalar_float::u2f(static_cast<std::uint32_t>(gain_bf16[i]) << 16U);
+        const float o = dst_h[i] * inv_rms * gain;
+        if (emit_f32 && out_f32 != nullptr) out_f32[i] = o;
+        if (emit_16 && out_16 != nullptr) {
+            if (out_is_f16) {
+                const float clamped = (o != o) ? o : fminf(65504.0f, fmaxf(-65504.0f, o));
+                out_16[i] = __builtin_bit_cast(std::uint16_t, static_cast<_Float16>(clamped));
+            } else {
+                out_16[i] = strix::weight::scalar_float::bf16_encode(o);
+            }
+        }
     }
 }
 #endif
@@ -853,8 +973,11 @@ void print_usage() {
         "  --tp-link <SPEC>             Pair link spec for TP2 (tcp-listen:P, tcp-connect:H:P, rdma-*, usb4-auto, usb4-gpu)\n"
         "  --moe-tp <STRATEGY>          TP2 MoE sharding: tp_split (default, 1856->928) or ep_experts (128->64/rank)\n"
         "  --profile <exact|turbo>      Execution profile: exact (default, FP32 wire) or turbo (INT8_G256 TP2 wire)\n"
-        "  --wire-format <FMT>          TP2 all-reduce wire format: fp32, bf16, or int8_g256 (overrides --profile)\n"
+        "  --wire-format <FMT>          TP2 all-reduce wire format: fp32, bf16, int8_g256, or i4b64 (overrides --profile)\n"
         "  --no-lm-tp                   Disable vocab-sharded LM head in TP2 (default: enabled for TP2)\n"
+        "  --tp2-graph                  Enable segmented HIP Graph capture for TP2 C=1 decode\n"
+        "  --no-fused-norm              Disable fused tp_sum_add + residual + next RMSNorm in TP2 decode\n"
+        "  --ring-chunk-bytes <N>       Cascade-3 direct-ring subchunk cap in bytes (default: 1048576 for packed wire; 0 disables)\n"
         "  --prompt-ids <CSV>           Comma-separated prompt token IDs\n"
         "  --text <STR>                 Prompt text (encoded with model_dir/tokenizer.json)\n"
         "  --max-new-tokens <N>         Greedy tokens to generate (default: 64)\n"
@@ -878,9 +1001,17 @@ int main(int argc, char** argv) try {
     std::uint32_t max_new_tokens = 64U;
     c3::HipEngineOptions opts{};
     bool lm_tp_enabled = true;
-    bool max_prefill_chunk_explicit = false;
+    bool fused_norm_enabled = true;
+    bool ring_chunk_explicit = false;
     bool run_bench = false;
     bool run_parity = false;
+    if (const char* ev = std::getenv("STRIX_C3_TP2_GRAPH"); ev && ev[0] == '1') {
+        opts.use_tp2_graph = true;
+    }
+    if (const char* ev = std::getenv("STRIX_C3_DIRECT_RING_CHUNK"); ev && ev[0] != '\0') {
+        opts.max_ring_chunk_bytes = static_cast<std::size_t>(std::stoull(ev));
+        ring_chunk_explicit = true;
+    }
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -916,6 +1047,13 @@ int main(int argc, char** argv) try {
             wire_override = std::string(next());
         } else if (arg == "--no-lm-tp") {
             lm_tp_enabled = false;
+        } else if (arg == "--tp2-graph") {
+            opts.use_tp2_graph = true;
+        } else if (arg == "--no-fused-norm") {
+            fused_norm_enabled = false;
+        } else if (arg == "--ring-chunk-bytes") {
+            opts.max_ring_chunk_bytes = static_cast<std::size_t>(std::stoull(std::string(next())));
+            ring_chunk_explicit = true;
         } else if (arg == "--prompt-ids") {
             prompt_ids_csv = std::string(next());
         } else if (arg == "--text") {
@@ -926,7 +1064,6 @@ int main(int argc, char** argv) try {
             opts.max_positions = static_cast<std::uint32_t>(std::stoul(std::string(next())));
         } else if (arg == "--max-prefill-chunk") {
             opts.max_prefill_chunk = static_cast<std::uint32_t>(std::stoul(std::string(next())));
-            max_prefill_chunk_explicit = true;
         } else if (arg == "--no-graph") {
             opts.use_hip_graph = false;
         } else if (arg == "--bench") {
@@ -951,7 +1088,7 @@ int main(int argc, char** argv) try {
     }
 
     // Wire TP2 pair communicator when --tp-world 2 is selected.
-    enum class TpWireMode : std::uint8_t { fp32 = 0, bf16 = 1, int8_g256 = 2 };
+    enum class TpWireMode : std::uint8_t { fp32 = 0, bf16 = 1, int8_g256 = 2, i4b64 = 3 };
     TpWireMode wire_mode = TpWireMode::fp32;
     const bool is_turbo = (profile_name == "turbo");
 #if !defined(STRIX_C3_MOCK_HIP)
@@ -959,15 +1096,17 @@ int main(int argc, char** argv) try {
         if (wire_override == "fp32" || wire_override == "f32") wire_mode = TpWireMode::fp32;
         else if (wire_override == "bf16") wire_mode = TpWireMode::bf16;
         else if (wire_override == "int8_g256" || wire_override == "int8") wire_mode = TpWireMode::int8_g256;
-        else throw std::invalid_argument("unknown --wire-format (expected fp32, bf16, or int8_g256): " + wire_override);
+        else if (wire_override == "i4b64" || wire_override == "int4") wire_mode = TpWireMode::i4b64;
+        else throw std::invalid_argument("unknown --wire-format (expected fp32, bf16, int8_g256, or i4b64): " + wire_override);
     } else if (strix::pair::int8_g256_wire::int8_wire_enabled(is_turbo)) {
         wire_mode = TpWireMode::int8_g256;
     }
 #else
     (void)is_turbo;
 #endif
-    const char* wire_name = (wire_mode == TpWireMode::int8_g256) ? "int8_g256"
-                                                                 : ((wire_mode == TpWireMode::bf16) ? "bf16" : "fp32");
+    const char* wire_name = (wire_mode == TpWireMode::i4b64) ? "i4b64"
+                            : ((wire_mode == TpWireMode::int8_g256) ? "int8_g256"
+                            : ((wire_mode == TpWireMode::bf16) ? "bf16" : "fp32"));
 
     void* d_wire_tx = nullptr;
     void* d_wire_rx = nullptr;
@@ -983,10 +1122,11 @@ int main(int argc, char** argv) try {
 #if !defined(STRIX_C3_MOCK_HIP)
     std::unique_ptr<strix::dist::Communicator> comm;
     if (opts.world_size > 1U) {
-        if (wire_mode == TpWireMode::int8_g256 && !max_prefill_chunk_explicit) {
-            // 1024-token chunks keep INT8_G256 TP2 all-reduce payloads (~2.77 MiB) inside the 4-slot
-            // USB4 GPU-direct ring and keep activations resident in gfx1151 MALL/L3 (+15% TP2 prefill!).
-            opts.max_prefill_chunk = 1024U;
+        // Keep max_prefill_chunk=2048 (BM=128, 1-pass MoE!). For packed wire modes, default to <=1 MiB
+        // Cascade-3-scoped direct-ring subchunking so every subchunk hits the 1048576:gpu:2 USB4 ring
+        // without changing src/dist_communicator.cpp:2759 globally.
+        if (wire_mode != TpWireMode::fp32 && !ring_chunk_explicit) {
+            opts.max_ring_chunk_bytes = 1048576U;
         }
         if (opts.world_size != 2U || opts.rank >= 2U) {
             throw std::invalid_argument("strix-hip-nemotron-cascade3: --tp-world must be 1 or 2 and --tp-rank 0 or 1");
@@ -998,6 +1138,9 @@ int main(int argc, char** argv) try {
         const std::size_t max_elems = static_cast<std::size_t>(std::max(1U, opts.max_prefill_chunk)) * cfg.hidden;
         auto wire_bytes_for = [wire_mode](std::size_t elems) -> std::size_t {
             if (elems == 0U) return 0U;
+            if (wire_mode == TpWireMode::i4b64) {
+                return strix::xport::exchange_payload_bytes(strix::xport::ExchangeFormat::i4b64, 1U, elems);
+            }
             if (wire_mode == TpWireMode::int8_g256) return strix::pair::int8_g256_wire::wire_bytes(elems);
             if (wire_mode == TpWireMode::bf16) return elems * sizeof(std::uint16_t);
             return elems * sizeof(float);
@@ -1029,57 +1172,176 @@ int main(int argc, char** argv) try {
             comm->exchange(stream, local_dev, remote_dev, bytes, tag);
         };
 
-        opts.all_reduce_add = [&comm, d_wire_tx, d_wire_rx, wire_mode, wire_bytes_for](
-                                  float* local_partial, float* dst_h, std::size_t count, std::size_t next_count,
-                                  void* raw_stream, std::uint32_t layer_idx, std::uint32_t tag_kind) {
-            auto stream = static_cast<hipStream_t>(raw_stream);
+        const std::size_t ring_chunk_cap = opts.max_ring_chunk_bytes;
+        const std::uint32_t local_rank = opts.rank;
+        auto exchange_direct_subchunked = [&comm, ring_chunk_cap](hipStream_t stream,
+                                                                   const void* tx_base, void* rx_base,
+                                                                   std::size_t total_bytes, std::size_t next_total_bytes,
+                                                                   std::size_t align_bytes, strix::dist::Tag tag) {
+            if (ring_chunk_cap == 0U || total_bytes <= ring_chunk_cap) {
+                comm->set_next_direct_hint(next_total_bytes);
+                comm->exchange(stream, tx_base, rx_base, total_bytes, tag);
+                return;
+            }
+            const std::size_t aligned_cap =
+                std::max<std::size_t>(align_bytes, (ring_chunk_cap / align_bytes) * align_bytes);
+            std::size_t off = 0U;
+            std::uint64_t sub_idx = 0U;
+            while (off < total_bytes) {
+                const std::size_t rem = total_bytes - off;
+                const std::size_t chunk = (rem <= aligned_cap) ? rem : aligned_cap;
+                const std::size_t next_off = off + chunk;
+                const std::size_t next_hint = (next_off < total_bytes)
+                                                  ? std::min<std::size_t>(aligned_cap, total_bytes - next_off)
+                                                  : std::min<std::size_t>(aligned_cap, next_total_bytes);
+                strix::dist::Tag sub_tag = tag;
+                sub_tag.request = sub_idx++;
+                comm->set_next_direct_hint(next_hint);
+                comm->exchange(stream,
+                               static_cast<const std::byte*>(tx_base) + off,
+                               static_cast<std::byte*>(rx_base) + off,
+                               chunk, sub_tag);
+                off = next_off;
+            }
+        };
+
+        auto run_exchange_and_pack = [&comm, d_wire_tx, d_wire_rx, wire_mode, wire_bytes_for,
+                                      exchange_direct_subchunked](
+                                         float* local_partial, std::size_t count, std::size_t next_count,
+                                         hipStream_t stream, std::uint32_t layer_idx, std::uint32_t tag_kind) -> const void* {
             strix::dist::Tag tag{};
             tag.kind = tag_kind;
             tag.layer = layer_idx;
             const std::size_t bytes = wire_bytes_for(count);
             const std::size_t next_bytes = wire_bytes_for(next_count);
-            comm->set_next_direct_hint(next_bytes);
-
             if (wire_mode == TpWireMode::fp32) {
-                comm->exchange(stream, local_partial, d_wire_rx, bytes, tag);
-                const std::size_t work = ((count & 3U) == 0U) ? (count >> 2U) : count;
-                const std::uint32_t blocks =
-                    static_cast<std::uint32_t>(std::min<std::size_t>((work + 255U) / 256U, 65535U));
-                hipLaunchKernelGGL(tp_sum_add_f32_kernel, dim3(blocks), dim3(256U), 0, stream,
-                                   dst_h, local_partial, static_cast<const float*>(d_wire_rx), count);
-            } else if (wire_mode == TpWireMode::bf16) {
+                exchange_direct_subchunked(stream, local_partial, d_wire_rx, bytes, next_bytes, sizeof(float), tag);
+                return local_partial;
+            }
+            if (wire_mode == TpWireMode::bf16) {
                 const std::uint32_t blocks =
                     static_cast<std::uint32_t>(std::min<std::size_t>((count + 255U) / 256U, 65535U));
                 auto* tx_bf16 = static_cast<std::uint16_t*>(d_wire_tx);
-                auto* rx_bf16 = static_cast<std::uint16_t*>(d_wire_rx);
                 hipLaunchKernelGGL(tp_pack_bf16_kernel, dim3(blocks), dim3(256U), 0, stream,
                                    local_partial, tx_bf16, count);
                 if (const hipError_t err = hipGetLastError(); err != hipSuccess) {
                     throw std::runtime_error(std::string("tp_pack_bf16_kernel: ") + hipGetErrorString(err));
                 }
-                comm->exchange(stream, tx_bf16, rx_bf16, bytes, tag);
-                hipLaunchKernelGGL(tp_sum_add_bf16_kernel, dim3(blocks), dim3(256U), 0, stream,
-                                   dst_h, tx_bf16, rx_bf16, count);
-            } else {
+                exchange_direct_subchunked(stream, tx_bf16, d_wire_rx, bytes, next_bytes, sizeof(std::uint16_t), tag);
+                return d_wire_tx;
+            }
+            if (wire_mode == TpWireMode::int8_g256) {
                 auto* tx_u32 = static_cast<std::uint32_t*>(d_wire_tx);
-                auto* rx_u32 = static_cast<std::uint32_t*>(d_wire_rx);
                 if (const hipError_t err = strix::xport::int8_g256_wire::enqueue_pack(local_partial, tx_u32, count, stream);
                     err != hipSuccess) {
                     throw std::runtime_error(std::string("int8_g256 enqueue_pack: ") + hipGetErrorString(err));
                 }
-                comm->exchange(stream, tx_u32, rx_u32, bytes, tag);
+                // int8_g256 has trailing scale array at offset groups*64*4, so exchange whole message atomically.
+                comm->set_next_direct_hint(next_bytes);
+                comm->exchange(stream, tx_u32, d_wire_rx, bytes, tag);
+                return d_wire_tx;
+            }
+            // i4b64: 36 bytes per 64 elements (interleaved blocks -> trivially subchunkable at 36B boundary!)
+            const std::size_t total_blocks = strix::dist::block_partials::blocks(count);
+            const std::uint32_t blocks =
+                static_cast<std::uint32_t>(std::clamp<std::size_t>((total_blocks * 16U + 255U) / 256U, 1U, 512U));
+            hipLaunchKernelGGL(tp_pack_i4b64_kernel, dim3(blocks), dim3(256U), 0, stream,
+                               local_partial, d_wire_tx, count);
+            if (const hipError_t err = hipGetLastError(); err != hipSuccess) {
+                throw std::runtime_error(std::string("tp_pack_i4b64_kernel: ") + hipGetErrorString(err));
+            }
+            exchange_direct_subchunked(stream, d_wire_tx, d_wire_rx, bytes, next_bytes,
+                                       strix::dist::block_partials::kBlockBytes<4>, tag);
+            return d_wire_tx;
+        };
+
+        auto launch_sum_add = [d_wire_rx, wire_mode, local_rank](
+                                  const void* local_wire, float* dst_h, std::size_t count, hipStream_t stream) {
+            const void* rank0_w = (local_rank == 0U) ? local_wire : d_wire_rx;
+            const void* rank1_w = (local_rank == 0U) ? d_wire_rx : local_wire;
+            if (wire_mode == TpWireMode::fp32) {
+                const std::size_t work = ((count & 3U) == 0U) ? (count >> 2U) : count;
+                const std::uint32_t blocks =
+                    static_cast<std::uint32_t>(std::min<std::size_t>((work + 255U) / 256U, 65535U));
+                hipLaunchKernelGGL(tp_sum_add_f32_kernel, dim3(blocks), dim3(256U), 0, stream,
+                                   dst_h, static_cast<const float*>(rank0_w), static_cast<const float*>(rank1_w), count);
+            } else if (wire_mode == TpWireMode::bf16) {
+                const std::uint32_t blocks =
+                    static_cast<std::uint32_t>(std::min<std::size_t>((count + 255U) / 256U, 65535U));
+                hipLaunchKernelGGL(tp_sum_add_bf16_kernel, dim3(blocks), dim3(256U), 0, stream,
+                                   dst_h, static_cast<const std::uint16_t*>(rank0_w),
+                                   static_cast<const std::uint16_t*>(rank1_w), count);
+            } else if (wire_mode == TpWireMode::int8_g256) {
                 const std::size_t groups = strix::pair::int8_g256_wire::groups(count);
                 hipLaunchKernelGGL(tp_sum_add_int8_g256_kernel, dim3(static_cast<std::uint32_t>(groups)), dim3(64U),
-                                   0, stream, dst_h, tx_u32, rx_u32, count, groups);
+                                   0, stream, dst_h, static_cast<const std::uint32_t*>(rank0_w),
+                                   static_cast<const std::uint32_t*>(rank1_w), count, groups);
+            } else {
+                const std::size_t packets = (count + 3U) / 4U;
+                const std::uint32_t blocks =
+                    static_cast<std::uint32_t>(std::clamp<std::size_t>((packets + 255U) / 256U, 1U, 512U));
+                hipLaunchKernelGGL(tp_sum_add_i4b64_kernel, dim3(blocks), dim3(256U), 0, stream,
+                                   dst_h, rank0_w, rank1_w, count);
             }
             if (const hipError_t err = hipGetLastError(); err != hipSuccess) {
                 throw std::runtime_error(std::string("tp_sum_add_kernel: ") + hipGetErrorString(err));
             }
         };
+
+        opts.all_reduce_add = [run_exchange_and_pack, launch_sum_add](
+                                  float* local_partial, float* dst_h, std::size_t count, std::size_t next_count,
+                                  void* raw_stream, std::uint32_t layer_idx, std::uint32_t tag_kind) {
+            auto stream = static_cast<hipStream_t>(raw_stream);
+            const void* local_wire = run_exchange_and_pack(local_partial, count, next_count, stream, layer_idx, tag_kind);
+            launch_sum_add(local_wire, dst_h, count, stream);
+        };
+
+        if (fused_norm_enabled) {
+            opts.all_reduce_add_norm = [run_exchange_and_pack, launch_sum_add, d_wire_rx, wire_mode, local_rank](
+                                           float* local_partial, float* dst_h, std::size_t count, std::size_t next_count,
+                                           const c3::HipNextNormHint& next_norm, void* raw_stream,
+                                           std::uint32_t layer_idx, std::uint32_t tag_kind) -> bool {
+                auto stream = static_cast<hipStream_t>(raw_stream);
+                const void* local_wire = run_exchange_and_pack(local_partial, count, next_count, stream, layer_idx, tag_kind);
+                if (next_norm.rows == 1U && next_norm.norm_weight != nullptr && count == next_norm.hidden) {
+                    const void* rank0_w = (local_rank == 0U) ? local_wire : d_wire_rx;
+                    const void* rank1_w = (local_rank == 0U) ? d_wire_rx : local_wire;
+                    if (wire_mode == TpWireMode::fp32) {
+                        hipLaunchKernelGGL((tp_sum_add_rmsnorm_decode_kernel<0>), dim3(1U), dim3(256U), 0, stream,
+                                           dst_h, rank0_w, rank1_w, next_norm.norm_weight, next_norm.eps, next_norm.hidden,
+                                           next_norm.out_f32, next_norm.out_16, next_norm.emit_f32, next_norm.emit_16,
+                                           next_norm.out_is_f16);
+                    } else if (wire_mode == TpWireMode::bf16) {
+                        hipLaunchKernelGGL((tp_sum_add_rmsnorm_decode_kernel<1>), dim3(1U), dim3(256U), 0, stream,
+                                           dst_h, rank0_w, rank1_w, next_norm.norm_weight, next_norm.eps, next_norm.hidden,
+                                           next_norm.out_f32, next_norm.out_16, next_norm.emit_f32, next_norm.emit_16,
+                                           next_norm.out_is_f16);
+                    } else if (wire_mode == TpWireMode::int8_g256) {
+                        hipLaunchKernelGGL((tp_sum_add_rmsnorm_decode_kernel<2>), dim3(1U), dim3(256U), 0, stream,
+                                           dst_h, rank0_w, rank1_w, next_norm.norm_weight, next_norm.eps, next_norm.hidden,
+                                           next_norm.out_f32, next_norm.out_16, next_norm.emit_f32, next_norm.emit_16,
+                                           next_norm.out_is_f16);
+                    } else {
+                        hipLaunchKernelGGL((tp_sum_add_rmsnorm_decode_kernel<3>), dim3(1U), dim3(256U), 0, stream,
+                                           dst_h, rank0_w, rank1_w, next_norm.norm_weight, next_norm.eps, next_norm.hidden,
+                                           next_norm.out_f32, next_norm.out_16, next_norm.emit_f32, next_norm.emit_16,
+                                           next_norm.out_is_f16);
+                    }
+                    if (const hipError_t err = hipGetLastError(); err != hipSuccess) {
+                        throw std::runtime_error(std::string("tp_sum_add_rmsnorm_decode_kernel: ") + hipGetErrorString(err));
+                    }
+                    return true;
+                }
+                launch_sum_add(local_wire, dst_h, count, stream);
+                return false;
+            };
+        }
     }
 #else
     (void)tp_link;
     (void)lm_tp_enabled;
+    (void)fused_norm_enabled;
+    (void)ring_chunk_explicit;
 #endif
 
     SimpleHfByteBpe tok;

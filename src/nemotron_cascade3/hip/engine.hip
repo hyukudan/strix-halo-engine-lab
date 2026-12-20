@@ -54,8 +54,8 @@ __global__ void embedding_lookup_batch_kernel(const std::uint16_t* __restrict__ 
     }
 }
 
-// Single-launch vectorized RMSNorm with BF16 gain, emitting FP32 and optional FP16 or BF16 simultaneously.
-template <bool Emit16, bool OutIsF16>
+// Single-launch vectorized RMSNorm with BF16 gain, optionally emitting FP32 and optional FP16 or BF16 simultaneously.
+template <bool EmitF32, bool Emit16, bool OutIsF16>
 __global__ __launch_bounds__(256) void rmsnorm_bf16_gain_kernel(const float* __restrict__ x,
                                                                 const std::uint16_t* __restrict__ gain_bf16,
                                                                 float eps, std::uint32_t rows, std::uint32_t hidden,
@@ -64,7 +64,7 @@ __global__ __launch_bounds__(256) void rmsnorm_bf16_gain_kernel(const float* __r
     const std::uint32_t row = static_cast<std::uint32_t>(blockIdx.x);
     if (row >= rows) return;
     const float* xr = x + static_cast<std::size_t>(row) * hidden;
-    float* yr = out_f32 + static_cast<std::size_t>(row) * hidden;
+    float* yr = EmitF32 ? (out_f32 + static_cast<std::size_t>(row) * hidden) : nullptr;
     std::uint16_t* y16 = Emit16 ? (out_16 + static_cast<std::size_t>(row) * hidden) : nullptr;
 
     float sum_sq = 0.0f;
@@ -108,7 +108,7 @@ __global__ __launch_bounds__(256) void rmsnorm_bf16_gain_kernel(const float* __r
     if (vec4) {
         const float4* xv = reinterpret_cast<const float4*>(xr);
         const uint2* gv = reinterpret_cast<const uint2*>(gain_bf16);
-        float4* yv = reinterpret_cast<float4*>(yr);
+        float4* yv = EmitF32 ? reinterpret_cast<float4*>(yr) : nullptr;
         uint2* y16v = Emit16 ? reinterpret_cast<uint2*>(y16) : nullptr;
         const std::uint32_t n4 = hidden >> 2U;
         for (std::uint32_t i = static_cast<std::uint32_t>(threadIdx.x); i < n4;
@@ -119,7 +119,9 @@ __global__ __launch_bounds__(256) void rmsnorm_bf16_gain_kernel(const float* __r
             const float o1 = v.y * inv_rms * hip_detail::c3_bf16_to_f32(static_cast<std::uint16_t>(g.x >> 16U));
             const float o2 = v.z * inv_rms * hip_detail::c3_bf16_to_f32(static_cast<std::uint16_t>(g.y & 0xFFFFU));
             const float o3 = v.w * inv_rms * hip_detail::c3_bf16_to_f32(static_cast<std::uint16_t>(g.y >> 16U));
-            yv[i] = make_float4(o0, o1, o2, o3);
+            if constexpr (EmitF32) {
+                yv[i] = make_float4(o0, o1, o2, o3);
+            }
             if constexpr (Emit16) {
                 std::uint16_t h0, h1, h2, h3;
                 if constexpr (OutIsF16) {
@@ -141,7 +143,9 @@ __global__ __launch_bounds__(256) void rmsnorm_bf16_gain_kernel(const float* __r
         for (std::uint32_t i = static_cast<std::uint32_t>(threadIdx.x); i < hidden;
              i += static_cast<std::uint32_t>(blockDim.x)) {
             const float v = xr[i] * inv_rms * hip_detail::c3_bf16_to_f32(gain_bf16[i]);
-            yr[i] = v;
+            if constexpr (EmitF32) {
+                yr[i] = v;
+            }
             if constexpr (Emit16) {
                 y16[i] = OutIsF16 ? hip_detail::c3_f32_to_fp16(v) : hip_detail::c3_f32_to_bf16(v);
             }
@@ -1559,6 +1563,7 @@ void allocate_engine_storage(HipEngine::Impl& impl) {
         impl.d_tok_to_sorted = alloc_ws_u32(chunk_sz * K);
         const std::size_t max_tiles = chunk_sz * K + impl.tp.local_n_experts;
         impl.d_moe_tiles = static_cast<MoeTileDesc*>(alloc_ws_raw(max_tiles * sizeof(MoeTileDesc)));
+        impl.d_moe_num_tiles = alloc_ws_u32(1U);
         impl.d_moe_act_16 = alloc_ws_u16(chunk_sz * K * impl.tp.local_moe_inter);
         impl.d_moe_down_f32 = alloc_ws_f32(chunk_sz * K * H);
     }
@@ -1680,18 +1685,27 @@ hipError_t launch_embedding_lookup_batch(const std::uint16_t* table_bf16, const 
 hipError_t launch_rmsnorm_bf16_gain(const float* x, const std::uint16_t* gain_bf16, float eps,
                                     std::uint32_t rows, std::uint32_t hidden,
                                     float* out_f32, std::uint16_t* out_16, bool out_is_f16,
-                                    hipStream_t stream) {
+                                    hipStream_t stream, bool emit_f32) {
     if (rows == 0U) return hipSuccess;
     constexpr std::uint32_t kThreads = 256U;
-    if (out_16 == nullptr) {
-        hipLaunchKernelGGL((rmsnorm_bf16_gain_kernel<false, false>), dim3(rows), dim3(kThreads), 0, stream,
+    const bool do_f32 = emit_f32 && (out_f32 != nullptr);
+    const bool do_16 = (out_16 != nullptr);
+    if (!do_f32 && !do_16) return hipSuccess;
+    if (do_f32 && !do_16) {
+        hipLaunchKernelGGL((rmsnorm_bf16_gain_kernel<true, false, false>), dim3(rows), dim3(kThreads), 0, stream,
                            x, gain_bf16, eps, rows, hidden, out_f32, nullptr);
+    } else if (do_f32 && out_is_f16) {
+        hipLaunchKernelGGL((rmsnorm_bf16_gain_kernel<true, true, true>), dim3(rows), dim3(kThreads), 0, stream,
+                           x, gain_bf16, eps, rows, hidden, out_f32, out_16);
+    } else if (do_f32 && !out_is_f16) {
+        hipLaunchKernelGGL((rmsnorm_bf16_gain_kernel<true, true, false>), dim3(rows), dim3(kThreads), 0, stream,
+                           x, gain_bf16, eps, rows, hidden, out_f32, out_16);
     } else if (out_is_f16) {
-        hipLaunchKernelGGL((rmsnorm_bf16_gain_kernel<true, true>), dim3(rows), dim3(kThreads), 0, stream,
-                           x, gain_bf16, eps, rows, hidden, out_f32, out_16);
+        hipLaunchKernelGGL((rmsnorm_bf16_gain_kernel<false, true, true>), dim3(rows), dim3(kThreads), 0, stream,
+                           x, gain_bf16, eps, rows, hidden, nullptr, out_16);
     } else {
-        hipLaunchKernelGGL((rmsnorm_bf16_gain_kernel<true, false>), dim3(rows), dim3(kThreads), 0, stream,
-                           x, gain_bf16, eps, rows, hidden, out_f32, out_16);
+        hipLaunchKernelGGL((rmsnorm_bf16_gain_kernel<false, true, false>), dim3(rows), dim3(kThreads), 0, stream,
+                           x, gain_bf16, eps, rows, hidden, nullptr, out_16);
     }
     return hipGetLastError();
 }
@@ -1792,12 +1806,31 @@ void invalidate_decode_graph(HipEngine::Impl& impl) noexcept {
         impl.decode_graph = nullptr;
     }
     impl.decode_graph_captured = false;
+    for (hipGraphExec_t ge : impl.tp_seg_execs) {
+        if (ge != nullptr) (void)hipGraphExecDestroy(ge);
+    }
+    impl.tp_seg_execs.clear();
+    for (hipGraph_t g : impl.tp_seg_graphs) {
+        if (g != nullptr) (void)hipGraphDestroy(g);
+    }
+    impl.tp_seg_graphs.clear();
+    impl.tp_seg_captured = false;
 }
 
 void tp_all_reduce_and_add(HipEngine::Impl& impl, std::uint32_t rows, std::uint32_t layer_idx,
-                           std::uint32_t tag_kind, bool has_next_layer) {
+                           std::uint32_t tag_kind, bool has_next_layer,
+                           const HipNextNormHint* next_norm, bool* out_next_norm_fused) {
+    if (out_next_norm_fused != nullptr) *out_next_norm_fused = false;
     const std::size_t count = static_cast<std::size_t>(rows) * impl.config.hidden;
     const std::size_t next_count = has_next_layer ? count : 0U;
+    if (impl.options.all_reduce_add_norm && next_norm != nullptr && next_norm->norm_weight != nullptr) {
+        const bool fused = impl.options.all_reduce_add_norm(
+            impl.d_tp_partial, impl.d_h, count, next_count, *next_norm,
+            static_cast<void*>(impl.stream), layer_idx, tag_kind);
+        ++impl.stats.all_reduces;
+        if (out_next_norm_fused != nullptr) *out_next_norm_fused = fused;
+        return;
+    }
     if (impl.options.all_reduce_add) {
         impl.options.all_reduce_add(impl.d_tp_partial, impl.d_h, count, next_count,
                                     static_cast<void*>(impl.stream), layer_idx, tag_kind);
@@ -2304,7 +2337,7 @@ const Config& HipEngine::config() const noexcept { return impl_->config; }
 const HipEngineStats& HipEngine::stats() const noexcept { return impl_->stats; }
 std::uint32_t HipEngine::position() const noexcept { return impl_->position; }
 bool HipEngine::using_hip_graph() const noexcept {
-    return impl_->options.use_hip_graph && impl_->tp.world_size == 1U;
+    return (impl_->tp.world_size == 1U) ? impl_->options.use_hip_graph : impl_->options.use_tp2_graph;
 }
 std::uint32_t HipEngine::world_size() const noexcept { return impl_->tp.world_size; }
 std::uint32_t HipEngine::rank() const noexcept { return impl_->tp.rank; }

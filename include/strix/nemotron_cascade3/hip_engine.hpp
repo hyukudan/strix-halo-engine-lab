@@ -74,10 +74,32 @@ using HipAllReduceFn = std::function<void(float* device_buf, std::size_t count, 
 
 // Optional fused All-Reduce + residual add callback (`dst_h[i] += local_partial[i] + peer_partial[i]`)
 // with `next_count` hint (0 on the final collective of a step) for USB4 GPU-direct `expect_next` pre-posting
-// and wire compression (`BF16` / `INT8_G256`). When set, preferred over `all_reduce`.
+// and wire compression (`BF16` / `INT8_G256` / `I4B64`). When set, preferred over `all_reduce`.
 using HipAllReduceAddFn = std::function<void(float* local_partial, float* dst_h, std::size_t count,
                                              std::size_t next_count, void* hip_stream,
                                              std::uint32_t layer_index, std::uint32_t tag_kind)>;
+
+// Optional descriptor for fusing the next layer's (or final) RMSNorm directly into the TP2
+// all-reduce + residual-add kernel (`dst_h += rank0 + rank1; out_norm = rmsnorm(dst_h) * gain`).
+struct HipNextNormHint {
+    const std::uint16_t* norm_weight = nullptr;  // [hidden] BF16 gain (nullptr disables fusion)
+    float eps = 1e-5f;
+    std::uint32_t rows = 0U;
+    std::uint32_t hidden = 0U;
+    float* out_f32 = nullptr;                    // [rows, hidden] FP32 (written iff emit_f32 && out_f32 != nullptr)
+    std::uint16_t* out_16 = nullptr;             // [rows, hidden] FP16/BF16 (written iff emit_16 && out_16 != nullptr)
+    bool emit_f32 = true;                        // false skips redundant FP32 write on non-MoE layers
+    bool emit_16 = false;
+    bool out_is_f16 = true;
+};
+
+// Optional fused All-Reduce + residual add + next RMSNorm callback. Returns true if it fused
+// the `next_norm` computation (caller skips the standalone RMSNorm launch), or false if it only
+// performed the reduce+add.
+using HipAllReduceAddNormFn = std::function<bool(float* local_partial, float* dst_h, std::size_t count,
+                                                 std::size_t next_count, const HipNextNormHint& next_norm,
+                                                 void* hip_stream, std::uint32_t layer_index,
+                                                 std::uint32_t tag_kind)>;
 
 // Optional symmetric 2-rank byte exchange on `hip_stream` (used for vocab-sharded TP2 LM head argmax & logits gather).
 using HipExchangeBytesFn = std::function<void(const void* local_dev, void* remote_dev, std::size_t bytes,
@@ -90,11 +112,14 @@ struct HipEngineOptions {
     WeightFormat weight_format = WeightFormat::bf16;  // In-memory linear matrix storage format
     bool quantize_lm_head = false;            // If false, keep lm_head in BF16 even when layer weights are quantized
     bool use_hip_graph = true;                // Capture and replay HIP Graph for C=1 decode_step() (world_size == 1)
+    bool use_tp2_graph = false;               // Opt-in segmented HIP Graph capture for TP2 C=1 decode
+    std::size_t max_ring_chunk_bytes = 0U;    // Optional Cascade-3-scoped direct-ring subchunk cap (0 = disabled)
     std::uint32_t world_size = 1U;            // Tensor-parallel world size: 1 (single Strix Halo) or 2 (TP2 pair)
     std::uint32_t rank = 0U;                  // Local rank in [0, world_size)
     MoeTpStrategy moe_tp_strategy = MoeTpStrategy::tp_split;
-    HipAllReduceFn all_reduce{};              // Required when world_size > 1 (unless all_reduce_add is set)
+    HipAllReduceFn all_reduce{};              // Required when world_size > 1 (unless all_reduce_add[_norm] is set)
     HipAllReduceAddFn all_reduce_add{};       // Optional fused reduce+add with expect_next hint & wire compression
+    HipAllReduceAddNormFn all_reduce_add_norm{};  // Optional fused reduce+add+next RMSNorm (highest priority)
     HipExchangeBytesFn exchange_bytes{};      // Optional symmetric byte exchange (enables vocab-sharded TP2 LM head)
     bool shard_lm_head_tp = false;            // Shard lm_head across TP2 vocab rows when exchange_bytes is provided
     bool quiet = false;                       // Suppress load progress messages
