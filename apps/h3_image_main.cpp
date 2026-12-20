@@ -53,7 +53,7 @@ struct Args {
     bool eager_prepare=true,vae_parallel=true,dump_receipts=false,no_te_cache=false;
     // sequence pair: tail row share of the split K/V schedule (0: one message per block), per-block exposure
     // receipts; TE before (not alongside) DiT residency; VAE loaded after (not during) sampling
-    std::uint32_t split_tail=kSplitAuto;
+    std::uint32_t split_tail=0;
     bool pair_fc1_fused=true, pair_timing=false,serial_te=false,serial_vae=false;
     d::ImageParallel parallel=d::ImageParallel::automatic;
     d::ImageWork work;
@@ -67,6 +67,7 @@ std::uint32_t integer(const std::string& s) {
 Args parse(int argc,char** argv) {
     Args a;
     bool decoder_selected = false;
+    bool staging_explicit = false;
     for(int i=1;i<argc;++i) {
         const std::string k=argv[i];
         auto val=[&]() { if(i+1>=argc) throw std::invalid_argument("missing option value"); return std::string(argv[++i]); };
@@ -84,8 +85,9 @@ Args parse(int argc,char** argv) {
         else if(k=="--vae-parallel") { const auto p=val(); if(p!="auto" && p!="off") throw std::invalid_argument("vae parallel must be auto or off"); a.vae_parallel=p=="auto"; }
         else if(k=="--lazy-prepare") a.eager_prepare=false;
         else if(k=="--pair-split-tail") { const auto v=val(); if(v=="auto") a.split_tail=kSplitAuto; else { a.split_tail=integer(v); if(a.split_tail>=100) throw std::invalid_argument("--pair-split-tail must be auto or 0..99"); } }
-        else if(k=="--pair-staging") a.pair.staging(val());
+        else if(k=="--pair-staging") { a.pair.staging(val()); staging_explicit=true; }
         else if(k=="--pair-crc") a.pair.crc(val());
+        else if(k=="--pair-kv-fmt") a.pair.kv(val());
         else if(k=="--pair-fc1") {
             const auto v=val();
             if(v!="plain" && v!="fused") throw std::invalid_argument("--pair-fc1 must be plain or fused");
@@ -108,6 +110,7 @@ Args parse(int argc,char** argv) {
         else throw std::invalid_argument("unknown image option");
     }
     a.work=d::image_work(a.parallel,a.requests,a.seed,a.world,a.rank);
+    if(!staging_explicit && (!a.work.sequence || (a.split_tail!=kSplitAuto && a.split_tail))) a.pair.coherent=false;
     if(a.pair.coherent && (!a.work.sequence || (a.split_tail!=kSplitAuto && a.split_tail)))
         throw std::invalid_argument("coherent staging requires the sequence pair and --pair-split-tail auto or 0");
     if(a.pair.coherent) a.split_tail=0;
@@ -449,7 +452,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
     if(!te_alongside && hipMemGetInfo(&free_bytes,&total_bytes)!=hipSuccess) throw std::runtime_error("image: memory inspection failed");
     const std::uint64_t latent_hold=a.latent_only?0:std::uint64_t(a.work.requests.size())*24*(a.height/16)*(a.width/16)*sizeof(float);
     const auto vae_load = a.latent_only ? 0 : image->vae.plan().load_bytes(a.decoder);
-    const bool want_overlap = !a.latent_only && !a.work.sequence && !a.serial_vae;
+    const bool want_overlap = !a.latent_only && !a.serial_vae;
     const bool vae_alongside = b::ImageConfig::admit_overlap(L.seq_len, free_bytes, latent_hold, vae_load, want_overlap);
     std::cout << "{\"image_vae\":\"" << decoder_name(a.decoder) << "\",\"load_bytes\":" << vae_load
               << ",\"alongside_dit\":" << (vae_alongside ? "true" : "false")
@@ -491,11 +494,12 @@ int run(const Args& a,const b::ImageConfig& cfg) {
                 stage("pair_link_wait",link_start);
                 // Agree BEFORE direct setup or size-dependent collectives. usb4auto is the
                 // GPU-preferred alias; usb4-host is an explicit diagnostic off switch.
-                const std::array<std::uint64_t,23> setup={0x4833495331370003ULL,split_tail,a.width,a.height,a.seed,L.seq_len,
+                const std::array<std::uint64_t,24> setup={0x4833495331370004ULL,split_tail,a.width,a.height,a.seed,L.seq_len,
                     hash(text),hash(conditions),hash(cfg.sigmas),std::uint64_t(a.decoder),std::uint64_t(a.attn_2p15),
                     a.requests,std::uint64_t(a.vae_parallel),std::uint64_t(a.latent_only),hash(g.inv_freq),
                     hash(g.video_out.w),hash(g.video_out.b),hash(L.position_ids),hash(tags),
-                    std::uint64_t(a.transport!="usb4-host"),sizeof(float),std::uint64_t(a.pair_fc1_fused),fused_blocks};
+                    std::uint64_t(a.transport!="usb4-host"),sizeof(float),std::uint64_t(a.pair_fc1_fused),fused_blocks,
+                    static_cast<std::uint64_t>(a.pair.kv_fmt)};
                 const auto ty=v::split_tiles(int(a.height)),tx=v::split_tiles(int(a.width));
                 std::vector<std::size_t> sizes;
                 for(auto h:ty.len) for(auto w:tx.len) sizes.push_back(std::size_t(3)*std::size_t(h)*std::size_t(w));
@@ -516,11 +520,12 @@ int run(const Args& a,const b::ImageConfig& cfg) {
         if(vae_alongside) vae_job=strix::h3::start_alongside(load_vae);
         d::DeviceRunOptions run_options;
         run_options.coherent_kv=a.pair.coherent;
+        run_options.kv_fmt=a.pair.kv_fmt;
         run_options.hashes=false; // retain mandatory device digests/admission; avoid per-block host residual downloads
         run_options.score_bound=a.attn_2p15?d::kScoreBoundExtended:d::kScoreBound;
         run_options.pair_split_tail_pct=a.work.sequence?split_tail:0U; // handshaken in the pair setup above
         run_options.timing=a.work.sequence && a.pair_timing;
-        run_options.prune_sparse_kv=a.work.sequence && a.fast_sparse;
+        run_options.prune_sparse_kv=a.work.sequence && a.fast_sparse && a.pair.kv_fmt==d::KvFmt::bf16;
         b::StreamInputs input;input.T=1;input.H=a.height/16;input.W=a.width/16;input.text=text;input.cond_video=conditions;
         std::cout<<"{\"image_parallel\":\""<<(a.work.sequence?"sequence":"request")<<"\",\"rank\":"<<a.rank
                  <<",\"packed_tokens\":"<<L.seq_len<<",\"local_requests\":"<<a.work.requests.size()<<"}\n";
@@ -593,9 +598,11 @@ int run(const Args& a,const b::ImageConfig& cfg) {
         const auto pixels=vae.decode(latents[j],int(a.height),int(a.width),fn,dispatch);
         agree(std::array<std::uint64_t,2>{request,hash(pixels)},0x4DU);
         if(a.dump_receipts) write_f32(output+".rgb.f32",pixels);
-        std::vector<std::uint8_t> rgb(pixels.size());const auto plane=std::size_t(a.height)*a.width;
-        for(std::size_t i=0;i<rgb.size();++i) rgb[i]=static_cast<std::uint8_t>(std::clamp(std::nearbyint(pixels[(i%3)*plane+i/3]*255),0.0F,255.0F));
-        strix::h3::io::write_png(output,rgb.data(),int(a.width),int(a.height));
+        if(a.rank==0) {
+            std::vector<std::uint8_t> rgb(pixels.size());const auto plane=std::size_t(a.height)*a.width;
+            for(std::size_t i=0;i<rgb.size();++i) rgb[i]=static_cast<std::uint8_t>(std::clamp(std::nearbyint(pixels[(i%3)*plane+i/3]*255),0.0F,255.0F));
+            strix::h3::io::write_png(output,rgb.data(),int(a.width),int(a.height));
+        }
     }
     stage("vae_and_png",stage_start);
     std::cout<<"{\"image_complete\":true,\"seconds\":"<<std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count()<<"}\n";
