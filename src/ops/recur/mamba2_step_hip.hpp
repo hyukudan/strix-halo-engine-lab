@@ -587,7 +587,7 @@ __device__ __forceinline__ void ssm_replay_workgroup_body(
 }  // namespace detail
 
 // 1a. Single-row Conv1d(k=4, bias=true) + SiLU step (operates directly on interleaved in_proj + d_inner).
-__global__ __launch_bounds__(kConvBlockThreads) void mamba2_conv1d_step_kernel(
+[[maybe_unused]] static __global__ __launch_bounds__(kConvBlockThreads) void mamba2_conv1d_step_kernel(
     Mamba2Shape shape,
     float* in_proj_xbc,
     float* xbc_out,
@@ -609,7 +609,7 @@ __global__ __launch_bounds__(kConvBlockThreads) void mamba2_conv1d_step_kernel(
 }
 
 // 1b. Multi-slot cohort Conv1d(k=4, bias=true) + SiLU step (`grid.y = slot`, interleaved in_proj stride).
-__global__ __launch_bounds__(kConvBlockThreads) void mamba2_conv1d_step_slots_kernel(
+[[maybe_unused]] static __global__ __launch_bounds__(kConvBlockThreads) void mamba2_conv1d_step_slots_kernel(
     Mamba2Shape shape,
     float* in_proj_all,
     std::uint32_t in_proj_row_stride,
@@ -638,7 +638,7 @@ __global__ __launch_bounds__(kConvBlockThreads) void mamba2_conv1d_step_slots_ke
 }
 
 // 2a. Single-row Wave32-tuned SSM step (`grid.x = local_heads * ceil(P/16)`, 128 threads = 4 Wave32s, float4 state).
-__global__ __launch_bounds__(kStepBlockThreads) void mamba2_ssm_step_kernel(
+[[maybe_unused]] static __global__ __launch_bounds__(kStepBlockThreads) void mamba2_ssm_step_kernel(
     Mamba2Shape shape,
     const float* xbc_row,
     const float* dt_raw_row,
@@ -657,7 +657,7 @@ __global__ __launch_bounds__(kStepBlockThreads) void mamba2_ssm_step_kernel(
 }
 
 // 2b. Multi-slot cohort Wave32-tuned SSM step (`grid.y = slot`).
-__global__ __launch_bounds__(kStepBlockThreads) void mamba2_ssm_step_slots_kernel(
+[[maybe_unused]] static __global__ __launch_bounds__(kStepBlockThreads) void mamba2_ssm_step_slots_kernel(
     Mamba2Shape shape,
     const float* in_proj_all,
     std::uint32_t in_proj_row_stride,
@@ -690,7 +690,7 @@ __global__ __launch_bounds__(kStepBlockThreads) void mamba2_ssm_step_slots_kerne
 // 3. MambaRMSNormGated (`grid.x = local_groups`, `grid.y = rows`, supports norm_before_gate = false & true).
 // Reads `z` directly from interleaved `in_proj` via `z_row_stride` (e.g. 10304 / 5152) with zero split copy.
 // When `slots != nullptr`, maps `blockIdx.y -> slots[blockIdx.y].row_index` for arbitrary cohort row layouts.
-__global__ __launch_bounds__(kNormBlockThreads) void mamba2_rms_norm_gated_kernel(
+[[maybe_unused]] static __global__ __launch_bounds__(kNormBlockThreads) void mamba2_rms_norm_gated_kernel(
     Mamba2Shape shape,
     const float* y_all,
     std::uint32_t y_row_stride,
@@ -767,7 +767,7 @@ __global__ __launch_bounds__(kNormBlockThreads) void mamba2_rms_norm_gated_kerne
 }
 
 // 4a. Transactional single-slot Conv1d prefix replay kernel (replays 0..accepted-1 from published state).
-__global__ __launch_bounds__(kConvBlockThreads) void mamba2_conv_replay_kernel(
+[[maybe_unused]] static __global__ __launch_bounds__(kConvBlockThreads) void mamba2_conv_replay_kernel(
     Mamba2Shape shape,
     const float* conv_state_published,
     float* conv_state_out,
@@ -782,7 +782,7 @@ __global__ __launch_bounds__(kConvBlockThreads) void mamba2_conv_replay_kernel(
 }
 
 // 4b. Transactional multi-slot Conv1d prefix replay kernel (`grid.y = slot`).
-__global__ __launch_bounds__(kConvBlockThreads) void mamba2_conv_replay_slots_kernel(
+[[maybe_unused]] static __global__ __launch_bounds__(kConvBlockThreads) void mamba2_conv_replay_slots_kernel(
     Mamba2Shape shape,
     const Mamba2ReplaySlotDesc* slots) {
     const std::uint32_t ch = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -795,7 +795,7 @@ __global__ __launch_bounds__(kConvBlockThreads) void mamba2_conv_replay_slots_ke
 }
 
 // 5a. Transactional single-slot SSM prefix replay kernel (Wave32 dwordx4 state kept in registers across 0..accepted-1).
-__global__ __launch_bounds__(kStepBlockThreads) void mamba2_ssm_replay_kernel(
+[[maybe_unused]] static __global__ __launch_bounds__(kStepBlockThreads) void mamba2_ssm_replay_kernel(
     Mamba2Shape shape,
     const float* a_log,
     const float* ssm_state_published,
@@ -808,7 +808,7 @@ __global__ __launch_bounds__(kStepBlockThreads) void mamba2_ssm_replay_kernel(
 }
 
 // 5b. Transactional multi-slot SSM prefix replay kernel (`grid.y = slot`).
-__global__ __launch_bounds__(kStepBlockThreads) void mamba2_ssm_replay_slots_kernel(
+[[maybe_unused]] static __global__ __launch_bounds__(kStepBlockThreads) void mamba2_ssm_replay_slots_kernel(
     Mamba2Shape shape,
     const float* a_log,
     const Mamba2ReplaySlotDesc* slots) {

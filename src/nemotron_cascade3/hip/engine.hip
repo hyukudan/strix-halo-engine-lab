@@ -1,9 +1,5 @@
 #include "engine_internal.hpp"
 
-#if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
-#include "ops/norm/rms_bf16_rows.hpp"
-#endif
-
 #include "strix/serve/json.hpp"
 #include "strix/weight/admission.hpp"
 #include "strix/weight/nemotron_h_adapter.hpp"
@@ -24,6 +20,7 @@
 
 namespace strix::nemotron_cascade3 {
 
+using hip_detail::ArgmaxPair;
 using hip_detail::AttentionLayerDevice;
 using hip_detail::ExpertBankWeight;
 using hip_detail::GemvEpilogue;
@@ -31,12 +28,14 @@ using hip_detail::LayerDevice;
 using hip_detail::MambaLayerDevice;
 using hip_detail::MatrixWeight;
 using hip_detail::MoeLayerDevice;
+using hip_detail::MoeTileDesc;
 using hip_detail::TpGeometry;
 
 namespace {
 
 // ============================================================================
-// Shared HIP Wave32 kernels (embedding, RMSNorm, FP32->BF16, add, GEMV, argmax, router top-K)
+// Shared HIP Wave32 kernels (embedding, fused RMSNorm, casts, 2-row/wave GEMVs,
+// GPU load-time SoA quantizers, argmax, router top-K)
 // ============================================================================
 
 __global__ void embedding_lookup_batch_kernel(const std::uint16_t* __restrict__ table_bf16,
@@ -55,22 +54,38 @@ __global__ void embedding_lookup_batch_kernel(const std::uint16_t* __restrict__ 
     }
 }
 
-__global__ void rmsnorm_bf16_gain_fallback_kernel(const float* __restrict__ x,
-                                                  const std::uint16_t* __restrict__ gain_bf16,
-                                                  float eps, std::uint32_t rows, std::uint32_t hidden,
-                                                  float* __restrict__ out_f32,
-                                                  std::uint16_t* __restrict__ out_bf16) {
+// Single-launch vectorized RMSNorm with BF16 gain, emitting FP32 and optional FP16 or BF16 simultaneously.
+template <bool Emit16, bool OutIsF16>
+__global__ __launch_bounds__(256) void rmsnorm_bf16_gain_kernel(const float* __restrict__ x,
+                                                                const std::uint16_t* __restrict__ gain_bf16,
+                                                                float eps, std::uint32_t rows, std::uint32_t hidden,
+                                                                float* __restrict__ out_f32,
+                                                                std::uint16_t* __restrict__ out_16) {
     const std::uint32_t row = static_cast<std::uint32_t>(blockIdx.x);
     if (row >= rows) return;
     const float* xr = x + static_cast<std::size_t>(row) * hidden;
     float* yr = out_f32 + static_cast<std::size_t>(row) * hidden;
-    std::uint16_t* ybf = out_bf16 ? (out_bf16 + static_cast<std::size_t>(row) * hidden) : nullptr;
+    std::uint16_t* y16 = Emit16 ? (out_16 + static_cast<std::size_t>(row) * hidden) : nullptr;
 
     float sum_sq = 0.0f;
-    for (std::uint32_t i = static_cast<std::uint32_t>(threadIdx.x); i < hidden;
-         i += static_cast<std::uint32_t>(blockDim.x)) {
-        const float v = xr[i];
-        sum_sq = fmaf(v, v, sum_sq);
+    const bool vec4 = ((hidden & 3U) == 0U);
+    if (vec4) {
+        const float4* xv = reinterpret_cast<const float4*>(xr);
+        const std::uint32_t n4 = hidden >> 2U;
+        for (std::uint32_t i = static_cast<std::uint32_t>(threadIdx.x); i < n4;
+             i += static_cast<std::uint32_t>(blockDim.x)) {
+            const float4 v = xv[i];
+            sum_sq = fmaf(v.x, v.x, sum_sq);
+            sum_sq = fmaf(v.y, v.y, sum_sq);
+            sum_sq = fmaf(v.z, v.z, sum_sq);
+            sum_sq = fmaf(v.w, v.w, sum_sq);
+        }
+    } else {
+        for (std::uint32_t i = static_cast<std::uint32_t>(threadIdx.x); i < hidden;
+             i += static_cast<std::uint32_t>(blockDim.x)) {
+            const float v = xr[i];
+            sum_sq = fmaf(v, v, sum_sq);
+        }
     }
     sum_sq = hip_detail::c3_wave32_sum(sum_sq);
 
@@ -83,38 +98,215 @@ __global__ void rmsnorm_bf16_gain_fallback_kernel(const float* __restrict__ x,
     __shared__ float inv_rms_shared;
     if (threadIdx.x == 0U) {
         float total = 0.0f;
-        const std::uint32_t nwaves = static_cast<std::uint32_t>(blockDim.x) >> 5U;
-        for (std::uint32_t w = 0U; w < nwaves; ++w) total += wave_sums[w];
+#pragma unroll
+        for (std::uint32_t w = 0U; w < 8U; ++w) total += wave_sums[w];
         inv_rms_shared = 1.0f / sqrtf(total / static_cast<float>(hidden) + eps);
     }
     __syncthreads();
 
     const float inv_rms = inv_rms_shared;
-    for (std::uint32_t i = static_cast<std::uint32_t>(threadIdx.x); i < hidden;
-         i += static_cast<std::uint32_t>(blockDim.x)) {
-        const float v = xr[i] * inv_rms * hip_detail::c3_bf16_to_f32(gain_bf16[i]);
-        yr[i] = v;
-        if (ybf != nullptr) ybf[i] = hip_detail::c3_f32_to_bf16(v);
+    if (vec4) {
+        const float4* xv = reinterpret_cast<const float4*>(xr);
+        const uint2* gv = reinterpret_cast<const uint2*>(gain_bf16);
+        float4* yv = reinterpret_cast<float4*>(yr);
+        uint2* y16v = Emit16 ? reinterpret_cast<uint2*>(y16) : nullptr;
+        const std::uint32_t n4 = hidden >> 2U;
+        for (std::uint32_t i = static_cast<std::uint32_t>(threadIdx.x); i < n4;
+             i += static_cast<std::uint32_t>(blockDim.x)) {
+            const float4 v = xv[i];
+            const uint2 g = gv[i];
+            const float o0 = v.x * inv_rms * hip_detail::c3_bf16_to_f32(static_cast<std::uint16_t>(g.x & 0xFFFFU));
+            const float o1 = v.y * inv_rms * hip_detail::c3_bf16_to_f32(static_cast<std::uint16_t>(g.x >> 16U));
+            const float o2 = v.z * inv_rms * hip_detail::c3_bf16_to_f32(static_cast<std::uint16_t>(g.y & 0xFFFFU));
+            const float o3 = v.w * inv_rms * hip_detail::c3_bf16_to_f32(static_cast<std::uint16_t>(g.y >> 16U));
+            yv[i] = make_float4(o0, o1, o2, o3);
+            if constexpr (Emit16) {
+                std::uint16_t h0, h1, h2, h3;
+                if constexpr (OutIsF16) {
+                    h0 = hip_detail::c3_f32_to_fp16(o0);
+                    h1 = hip_detail::c3_f32_to_fp16(o1);
+                    h2 = hip_detail::c3_f32_to_fp16(o2);
+                    h3 = hip_detail::c3_f32_to_fp16(o3);
+                } else {
+                    h0 = hip_detail::c3_f32_to_bf16(o0);
+                    h1 = hip_detail::c3_f32_to_bf16(o1);
+                    h2 = hip_detail::c3_f32_to_bf16(o2);
+                    h3 = hip_detail::c3_f32_to_bf16(o3);
+                }
+                y16v[i] = make_uint2(static_cast<std::uint32_t>(h0) | (static_cast<std::uint32_t>(h1) << 16U),
+                                     static_cast<std::uint32_t>(h2) | (static_cast<std::uint32_t>(h3) << 16U));
+            }
+        }
+    } else {
+        for (std::uint32_t i = static_cast<std::uint32_t>(threadIdx.x); i < hidden;
+             i += static_cast<std::uint32_t>(blockDim.x)) {
+            const float v = xr[i] * inv_rms * hip_detail::c3_bf16_to_f32(gain_bf16[i]);
+            yr[i] = v;
+            if constexpr (Emit16) {
+                y16[i] = OutIsF16 ? hip_detail::c3_f32_to_fp16(v) : hip_detail::c3_f32_to_bf16(v);
+            }
+        }
     }
 }
 
-__global__ void f32_to_bf16_kernel(const float* __restrict__ src, std::uint16_t* __restrict__ dst,
-                                   std::size_t count) {
+template <bool OutIsF16>
+__global__ __launch_bounds__(256) void f32_to_16_kernel(const float* __restrict__ src, std::uint16_t* __restrict__ dst,
+                                                        std::size_t count) {
     const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    if ((count & 3U) == 0U && ((reinterpret_cast<std::uintptr_t>(src) & 15U) == 0U) &&
+        ((reinterpret_cast<std::uintptr_t>(dst) & 7U) == 0U)) {
+        const std::size_t n4 = count >> 2U;
+        const float4* sv = reinterpret_cast<const float4*>(src);
+        uint2* dv = reinterpret_cast<uint2*>(dst);
+        for (std::size_t i = idx; i < n4; i += stride) {
+            const float4 v = sv[i];
+            std::uint16_t h0, h1, h2, h3;
+            if constexpr (OutIsF16) {
+                h0 = hip_detail::c3_f32_to_fp16(v.x);
+                h1 = hip_detail::c3_f32_to_fp16(v.y);
+                h2 = hip_detail::c3_f32_to_fp16(v.z);
+                h3 = hip_detail::c3_f32_to_fp16(v.w);
+            } else {
+                h0 = hip_detail::c3_f32_to_bf16(v.x);
+                h1 = hip_detail::c3_f32_to_bf16(v.y);
+                h2 = hip_detail::c3_f32_to_bf16(v.z);
+                h3 = hip_detail::c3_f32_to_bf16(v.w);
+            }
+            dv[i] = make_uint2(static_cast<std::uint32_t>(h0) | (static_cast<std::uint32_t>(h1) << 16U),
+                               static_cast<std::uint32_t>(h2) | (static_cast<std::uint32_t>(h3) << 16U));
+        }
+        return;
+    }
     for (std::size_t i = idx; i < count; i += stride) {
-        dst[i] = hip_detail::c3_f32_to_bf16(src[i]);
+        dst[i] = OutIsF16 ? hip_detail::c3_f32_to_fp16(src[i]) : hip_detail::c3_f32_to_bf16(src[i]);
     }
 }
 
-__global__ void add_f32_inplace_kernel(float* __restrict__ dst, const float* __restrict__ src,
-                                       std::size_t count) {
+__global__ __launch_bounds__(256) void add_f32_inplace_kernel(float* __restrict__ dst, const float* __restrict__ src,
+                                                              std::size_t count) {
     const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    if ((count & 3U) == 0U) {
+        const std::size_t n4 = count >> 2U;
+        float4* dv = reinterpret_cast<float4*>(dst);
+        const float4* sv = reinterpret_cast<const float4*>(src);
+        for (std::size_t i = idx; i < n4; i += stride) {
+            float4 d = dv[i];
+            const float4 s = sv[i];
+            d.x += s.x;
+            d.y += s.y;
+            d.z += s.z;
+            d.w += s.w;
+            dv[i] = d;
+        }
+        return;
+    }
     for (std::size_t i = idx; i < count; i += stride) {
         dst[i] += src[i];
     }
 }
+
+// ============================================================================
+// GPU Load-Time SoA Quantizers (BF16 -> FP16 / SoA Q8_0 / SoA INT4)
+// Cuts 30B load-time quantization from ~66s CPU to ~4s GPU!
+// ============================================================================
+
+__global__ __launch_bounds__(256) void quantize_bf16_to_fp16_kernel(const std::uint16_t* __restrict__ src_bf16,
+                                                                    std::uint16_t* __restrict__ dst_fp16,
+                                                                    std::size_t count) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    for (std::size_t i = idx; i < count; i += stride) {
+        dst_fp16[i] = hip_detail::c3_f32_to_fp16(hip_detail::c3_bf16_to_f32(src_bf16[i]));
+    }
+}
+
+// 1 Wave32 (32 lanes) per 32-element group-32 block; 4 waves/block (128 threads).
+__global__ __launch_bounds__(128) void quantize_bf16_to_q8_soa_kernel(const std::uint16_t* __restrict__ src_bf16,
+                                                                      std::uint8_t* __restrict__ dst_qs,
+                                                                      std::uint16_t* __restrict__ dst_scales,
+                                                                      std::size_t dst_row_bytes,
+                                                                      std::uint32_t rows, std::uint32_t in_dim) {
+    const std::uint32_t num_blocks = in_dim >> 5U;
+    const std::uint32_t total_blocks = rows * num_blocks;
+    const std::uint32_t wave_global = static_cast<std::uint32_t>(blockIdx.x) * 4U + (static_cast<std::uint32_t>(threadIdx.x) >> 5U);
+    if (wave_global >= total_blocks) return;
+
+    const std::uint32_t row = wave_global / num_blocks;
+    const std::uint32_t blk = wave_global % num_blocks;
+    const std::uint32_t lane = static_cast<std::uint32_t>(threadIdx.x) & 31U;
+    const std::size_t elem_off = static_cast<std::size_t>(wave_global) * 32U + lane;
+    const float v = hip_detail::c3_bf16_to_f32(src_bf16[elem_off]);
+    const float amax = hip_detail::c3_wave32_max(fabsf(v));
+    const float d = amax / 127.0f;
+    const std::uint16_t d_f16 = hip_detail::c3_f32_to_fp16(d);
+    const float d_eff = hip_detail::c3_fp16_to_f32(d_f16);
+    const float inv_d = (d_eff != 0.0f) ? (1.0f / d_eff) : 0.0f;
+
+    int q = static_cast<int>(rintf(v * inv_d));
+    if (q < -127) q = -127;
+    if (q > 127) q = 127;
+    dst_qs[static_cast<std::size_t>(row) * dst_row_bytes + static_cast<std::size_t>(blk) * 32U + lane] =
+        static_cast<std::uint8_t>(static_cast<std::int8_t>(q));
+    if (lane == 0U) {
+        dst_scales[wave_global] = d_f16;
+    }
+}
+
+__global__ __launch_bounds__(128) void quantize_bf16_to_int4_soa_kernel(const std::uint16_t* __restrict__ src_bf16,
+                                                                        std::uint8_t* __restrict__ dst_qs,
+                                                                        std::uint16_t* __restrict__ dst_scales,
+                                                                        std::size_t dst_row_bytes,
+                                                                        std::uint32_t rows, std::uint32_t in_dim) {
+    const std::uint32_t num_blocks = in_dim >> 5U;
+    const std::uint32_t total_blocks = rows * num_blocks;
+    const std::uint32_t wave_global = static_cast<std::uint32_t>(blockIdx.x) * 4U + (static_cast<std::uint32_t>(threadIdx.x) >> 5U);
+    if (wave_global >= total_blocks) return;
+
+    const std::uint32_t row = wave_global / num_blocks;
+    const std::uint32_t blk = wave_global % num_blocks;
+    const std::uint32_t lane = static_cast<std::uint32_t>(threadIdx.x) & 31U;
+    const std::size_t elem_off = static_cast<std::size_t>(wave_global) * 32U + lane;
+    const float v = hip_detail::c3_bf16_to_f32(src_bf16[elem_off]);
+
+    float best_a = fabsf(v);
+    float best_v = v;
+    std::uint32_t best_l = lane;
+    auto merge = [&](float oa, float ov, std::uint32_t ol) {
+        if (oa > best_a || (oa == best_a && ol < best_l)) {
+            best_a = oa;
+            best_v = ov;
+            best_l = ol;
+        }
+    };
+    merge(::strix::hip_wave32_dpp::xor32<16U>(best_a), ::strix::hip_wave32_dpp::xor32<16U>(best_v), ::strix::hip_wave32_dpp::xor32<16U>(best_l));
+    merge(::strix::hip_wave32_dpp::xor32<8U>(best_a), ::strix::hip_wave32_dpp::xor32<8U>(best_v), ::strix::hip_wave32_dpp::xor32<8U>(best_l));
+    merge(::strix::hip_wave32_dpp::xor32<4U>(best_a), ::strix::hip_wave32_dpp::xor32<4U>(best_v), ::strix::hip_wave32_dpp::xor32<4U>(best_l));
+    merge(::strix::hip_wave32_dpp::xor32<2U>(best_a), ::strix::hip_wave32_dpp::xor32<2U>(best_v), ::strix::hip_wave32_dpp::xor32<2U>(best_l));
+    merge(::strix::hip_wave32_dpp::xor32<1U>(best_a), ::strix::hip_wave32_dpp::xor32<1U>(best_v), ::strix::hip_wave32_dpp::xor32<1U>(best_l));
+
+    const float d = best_v / -8.0f;
+    const std::uint16_t d_f16 = hip_detail::c3_f32_to_fp16(d);
+    const float d_eff = hip_detail::c3_fp16_to_f32(d_f16);
+    const float inv_d = (d_eff != 0.0f) ? (1.0f / d_eff) : 0.0f;
+
+    int q = static_cast<int>(floorf(v * inv_d + 8.5f));
+    if (q < 0) q = 0;
+    if (q > 15) q = 15;
+    const int q_peer = ::strix::hip_wave32_dpp::xor32<1U>(q);
+    if ((lane & 1U) == 0U) {
+        dst_qs[static_cast<std::size_t>(row) * dst_row_bytes + static_cast<std::size_t>(blk) * 16U + (lane >> 1U)] =
+            static_cast<std::uint8_t>((q & 0x0F) | ((q_peer & 0x0F) << 4));
+    }
+    if (lane == 0U) {
+        dst_scales[wave_global] = d_f16;
+    }
+}
+
+// ============================================================================
+// High-Bandwidth 2-Row/Wave32 Decode GEMV Kernels (gfx1151: b128 + v_dot2_f32_f16)
+// ============================================================================
 
 template <GemvEpilogue Epilogue>
 __device__ __forceinline__ void apply_gemv_epilogue(float* y, std::uint32_t row, float acc) noexcept {
@@ -127,41 +319,58 @@ __device__ __forceinline__ void apply_gemv_epilogue(float* y, std::uint32_t row,
     }
 }
 
-// Vectorized BF16 GEMV (gfx1151 Wave32): 4 waves/block (128 threads), 1 output row per Wave32.
-// 16B coalesced uint4 loads of W (8 BF16 elements/lane = 256 elements/wave step).
+// 2 rows per Wave32 (8 rows/block, 128 threads): halves activation reads and boosts ILP on gfx1151.
 template <GemvEpilogue Epilogue>
-__global__ __launch_bounds__(128) void bf16_gemv_vec8_kernel(const std::uint16_t* __restrict__ weight,
-                                                             const float* __restrict__ x,
-                                                             float* __restrict__ y,
-                                                             std::uint32_t out_dim, std::uint32_t in_dim) {
+__global__ __launch_bounds__(128) void bf16_gemv_2row_vec8_kernel(const std::uint16_t* __restrict__ weight,
+                                                                  const float* __restrict__ x,
+                                                                  float* __restrict__ y,
+                                                                  std::uint32_t out_dim, std::uint32_t in_dim) {
     const std::uint32_t wave = static_cast<std::uint32_t>(threadIdx.x) >> 5U;
     const std::uint32_t lane = static_cast<std::uint32_t>(threadIdx.x) & 31U;
-    const std::uint32_t row = static_cast<std::uint32_t>(blockIdx.x) * 4U + wave;
-    if (row >= out_dim) return;
+    const std::uint32_t row0 = (static_cast<std::uint32_t>(blockIdx.x) * 4U + wave) * 2U;
+    if (row0 >= out_dim) return;
+    const bool has_r1 = (row0 + 1U < out_dim);
 
-    const std::uint16_t* w_row = weight + static_cast<std::size_t>(row) * in_dim;
     const std::uint32_t chunks = in_dim >> 3U;
-    const uint4* w_vec = reinterpret_cast<const uint4*>(w_row);
+    const uint4* w0 = reinterpret_cast<const uint4*>(weight + static_cast<std::size_t>(row0) * in_dim);
+    const uint4* w1 = has_r1 ? reinterpret_cast<const uint4*>(weight + static_cast<std::size_t>(row0 + 1U) * in_dim) : w0;
     const float4* x_vec = reinterpret_cast<const float4*>(x);
 
-    float acc = 0.0f;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
     for (std::uint32_t c = lane; c < chunks; c += 32U) {
-        const uint4 wq = w_vec[c];
+        const uint4 q0 = w0[c];
+        const uint4 q1 = has_r1 ? w1[c] : uint4{0, 0, 0, 0};
         const float4 x0 = x_vec[c * 2U + 0U];
         const float4 x1 = x_vec[c * 2U + 1U];
 
-        acc = fmaf(hip_detail::c3_bf16_to_f32(static_cast<std::uint16_t>(wq.x & 0xFFFFU)), x0.x, acc);
-        acc = fmaf(hip_detail::c3_bf16_to_f32(static_cast<std::uint16_t>(wq.x >> 16U)), x0.y, acc);
-        acc = fmaf(hip_detail::c3_bf16_to_f32(static_cast<std::uint16_t>(wq.y & 0xFFFFU)), x0.z, acc);
-        acc = fmaf(hip_detail::c3_bf16_to_f32(static_cast<std::uint16_t>(wq.y >> 16U)), x0.w, acc);
-        acc = fmaf(hip_detail::c3_bf16_to_f32(static_cast<std::uint16_t>(wq.z & 0xFFFFU)), x1.x, acc);
-        acc = fmaf(hip_detail::c3_bf16_to_f32(static_cast<std::uint16_t>(wq.z >> 16U)), x1.y, acc);
-        acc = fmaf(hip_detail::c3_bf16_to_f32(static_cast<std::uint16_t>(wq.w & 0xFFFFU)), x1.z, acc);
-        acc = fmaf(hip_detail::c3_bf16_to_f32(static_cast<std::uint16_t>(wq.w >> 16U)), x1.w, acc);
+        acc0 = fmaf(hip_detail::c3_bf16_to_f32(static_cast<std::uint16_t>(q0.x & 0xFFFFU)), x0.x, acc0);
+        acc0 = fmaf(hip_detail::c3_bf16_to_f32(static_cast<std::uint16_t>(q0.x >> 16U)), x0.y, acc0);
+        acc0 = fmaf(hip_detail::c3_bf16_to_f32(static_cast<std::uint16_t>(q0.y & 0xFFFFU)), x0.z, acc0);
+        acc0 = fmaf(hip_detail::c3_bf16_to_f32(static_cast<std::uint16_t>(q0.y >> 16U)), x0.w, acc0);
+        acc0 = fmaf(hip_detail::c3_bf16_to_f32(static_cast<std::uint16_t>(q0.z & 0xFFFFU)), x1.x, acc0);
+        acc0 = fmaf(hip_detail::c3_bf16_to_f32(static_cast<std::uint16_t>(q0.z >> 16U)), x1.y, acc0);
+        acc0 = fmaf(hip_detail::c3_bf16_to_f32(static_cast<std::uint16_t>(q0.w & 0xFFFFU)), x1.z, acc0);
+        acc0 = fmaf(hip_detail::c3_bf16_to_f32(static_cast<std::uint16_t>(q0.w >> 16U)), x1.w, acc0);
+
+        if (has_r1) {
+            acc1 = fmaf(hip_detail::c3_bf16_to_f32(static_cast<std::uint16_t>(q1.x & 0xFFFFU)), x0.x, acc1);
+            acc1 = fmaf(hip_detail::c3_bf16_to_f32(static_cast<std::uint16_t>(q1.x >> 16U)), x0.y, acc1);
+            acc1 = fmaf(hip_detail::c3_bf16_to_f32(static_cast<std::uint16_t>(q1.y & 0xFFFFU)), x0.z, acc1);
+            acc1 = fmaf(hip_detail::c3_bf16_to_f32(static_cast<std::uint16_t>(q1.y >> 16U)), x0.w, acc1);
+            acc1 = fmaf(hip_detail::c3_bf16_to_f32(static_cast<std::uint16_t>(q1.z & 0xFFFFU)), x1.x, acc1);
+            acc1 = fmaf(hip_detail::c3_bf16_to_f32(static_cast<std::uint16_t>(q1.z >> 16U)), x1.y, acc1);
+            acc1 = fmaf(hip_detail::c3_bf16_to_f32(static_cast<std::uint16_t>(q1.w & 0xFFFFU)), x1.z, acc1);
+            acc1 = fmaf(hip_detail::c3_bf16_to_f32(static_cast<std::uint16_t>(q1.w >> 16U)), x1.w, acc1);
+        }
     }
 
-    acc = hip_detail::c3_wave32_sum(acc);
-    if (lane == 0U) apply_gemv_epilogue<Epilogue>(y, row, acc);
+    acc0 = hip_detail::c3_wave32_sum(acc0);
+    if (has_r1) acc1 = hip_detail::c3_wave32_sum(acc1);
+    if (lane == 0U) {
+        apply_gemv_epilogue<Epilogue>(y, row0, acc0);
+        if (has_r1) apply_gemv_epilogue<Epilogue>(y, row0 + 1U, acc1);
+    }
 }
 
 template <GemvEpilogue Epilogue>
@@ -183,42 +392,210 @@ __global__ __launch_bounds__(128) void bf16_gemv_scalar_kernel(const std::uint16
     if (lane == 0U) apply_gemv_epilogue<Epilogue>(y, row, acc);
 }
 
-// Vectorized FP16 GEMV (gfx1151 Wave32): 16B coalesced uint4 loads (8 FP16s/lane).
+#if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
+// FP16 2-row/Wave32 GEMV using 16B uint4 loads + native v_dot2_f32_f16.
 template <GemvEpilogue Epilogue>
-__global__ __launch_bounds__(128) void fp16_gemv_vec8_kernel(const std::uint16_t* __restrict__ weight,
-                                                             const float* __restrict__ x,
-                                                             float* __restrict__ y,
-                                                             std::uint32_t out_dim, std::uint32_t in_dim) {
+__global__ __launch_bounds__(128) void fp16_gemv_2row_fdot2_kernel(const std::uint16_t* __restrict__ weight,
+                                                                   const std::uint16_t* __restrict__ x_f16,
+                                                                   float* __restrict__ y,
+                                                                   std::uint32_t out_dim, std::uint32_t in_dim) {
     const std::uint32_t wave = static_cast<std::uint32_t>(threadIdx.x) >> 5U;
     const std::uint32_t lane = static_cast<std::uint32_t>(threadIdx.x) & 31U;
-    const std::uint32_t row = static_cast<std::uint32_t>(blockIdx.x) * 4U + wave;
-    if (row >= out_dim) return;
+    const std::uint32_t row0 = (static_cast<std::uint32_t>(blockIdx.x) * 4U + wave) * 2U;
+    if (row0 >= out_dim) return;
+    const bool has_r1 = (row0 + 1U < out_dim);
 
-    const std::uint16_t* w_row = weight + static_cast<std::size_t>(row) * in_dim;
-    const std::uint32_t chunks = in_dim >> 3U;
-    const uint4* w_vec = reinterpret_cast<const uint4*>(w_row);
-    const float4* x_vec = reinterpret_cast<const float4*>(x);
+    const std::uint32_t chunks = in_dim >> 3U;  // 8 FP16s = 16 bytes per uint4
+    const uint4* w0 = reinterpret_cast<const uint4*>(weight + static_cast<std::size_t>(row0) * in_dim);
+    const uint4* w1 = has_r1 ? reinterpret_cast<const uint4*>(weight + static_cast<std::size_t>(row0 + 1U) * in_dim) : w0;
+    const uint4* xv = reinterpret_cast<const uint4*>(x_f16);
 
-    float acc = 0.0f;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
     for (std::uint32_t c = lane; c < chunks; c += 32U) {
-        const uint4 wq = w_vec[c];
-        const float4 x0 = x_vec[c * 2U + 0U];
-        const float4 x1 = x_vec[c * 2U + 1U];
+        const uint4 q0 = w0[c];
+        const uint4 q1 = has_r1 ? w1[c] : uint4{0, 0, 0, 0};
+        const uint4 xq = xv[c];
+        const auto xh0 = __builtin_bit_cast(hip_detail::Half2, xq.x);
+        const auto xh1 = __builtin_bit_cast(hip_detail::Half2, xq.y);
+        const auto xh2 = __builtin_bit_cast(hip_detail::Half2, xq.z);
+        const auto xh3 = __builtin_bit_cast(hip_detail::Half2, xq.w);
 
-        acc = fmaf(hip_detail::c3_fp16_to_f32(static_cast<std::uint16_t>(wq.x & 0xFFFFU)), x0.x, acc);
-        acc = fmaf(hip_detail::c3_fp16_to_f32(static_cast<std::uint16_t>(wq.x >> 16U)), x0.y, acc);
-        acc = fmaf(hip_detail::c3_fp16_to_f32(static_cast<std::uint16_t>(wq.y & 0xFFFFU)), x0.z, acc);
-        acc = fmaf(hip_detail::c3_fp16_to_f32(static_cast<std::uint16_t>(wq.y >> 16U)), x0.w, acc);
-        acc = fmaf(hip_detail::c3_fp16_to_f32(static_cast<std::uint16_t>(wq.z & 0xFFFFU)), x1.x, acc);
-        acc = fmaf(hip_detail::c3_fp16_to_f32(static_cast<std::uint16_t>(wq.z >> 16U)), x1.y, acc);
-        acc = fmaf(hip_detail::c3_fp16_to_f32(static_cast<std::uint16_t>(wq.w & 0xFFFFU)), x1.z, acc);
-        acc = fmaf(hip_detail::c3_fp16_to_f32(static_cast<std::uint16_t>(wq.w >> 16U)), x1.w, acc);
+        acc0 = hip_detail::c3_fdot2(__builtin_bit_cast(hip_detail::Half2, q0.x), xh0, acc0);
+        acc0 = hip_detail::c3_fdot2(__builtin_bit_cast(hip_detail::Half2, q0.y), xh1, acc0);
+        acc0 = hip_detail::c3_fdot2(__builtin_bit_cast(hip_detail::Half2, q0.z), xh2, acc0);
+        acc0 = hip_detail::c3_fdot2(__builtin_bit_cast(hip_detail::Half2, q0.w), xh3, acc0);
+
+        if (has_r1) {
+            acc1 = hip_detail::c3_fdot2(__builtin_bit_cast(hip_detail::Half2, q1.x), xh0, acc1);
+            acc1 = hip_detail::c3_fdot2(__builtin_bit_cast(hip_detail::Half2, q1.y), xh1, acc1);
+            acc1 = hip_detail::c3_fdot2(__builtin_bit_cast(hip_detail::Half2, q1.z), xh2, acc1);
+            acc1 = hip_detail::c3_fdot2(__builtin_bit_cast(hip_detail::Half2, q1.w), xh3, acc1);
+        }
     }
 
-    acc = hip_detail::c3_wave32_sum(acc);
-    if (lane == 0U) apply_gemv_epilogue<Epilogue>(y, row, acc);
+    acc0 = hip_detail::c3_wave32_sum(acc0);
+    if (has_r1) acc1 = hip_detail::c3_wave32_sum(acc1);
+    if (lane == 0U) {
+        apply_gemv_epilogue<Epilogue>(y, row0, acc0);
+        if (has_r1) apply_gemv_epilogue<Epilogue>(y, row0 + 1U, acc1);
+    }
 }
 
+// SoA Q8_0 2-row/Wave32 GEMV: 2 lanes per 32-element block, 16B coalesced uint4 loads (512B/wave!),
+// v_perm_b32 int8->Half2 + native v_dot2_f32_f16!
+template <GemvEpilogue Epilogue>
+__global__ __launch_bounds__(128) void q8_0_gemv_soa_2row_fdot2_kernel(
+    const std::uint8_t* __restrict__ qs, const std::uint16_t* __restrict__ scales,
+    std::size_t row_bytes, std::size_t scale_row_elems,
+    const std::uint16_t* __restrict__ x_f16, float* __restrict__ y,
+    std::uint32_t out_dim, std::uint32_t in_dim) {
+    const std::uint32_t wave = static_cast<std::uint32_t>(threadIdx.x) >> 5U;
+    const std::uint32_t lane = static_cast<std::uint32_t>(threadIdx.x) & 31U;
+    const std::uint32_t row0 = (static_cast<std::uint32_t>(blockIdx.x) * 4U + wave) * 2U;
+    if (row0 >= out_dim) return;
+    const bool has_r1 = (row0 + 1U < out_dim);
+
+    const std::uint32_t num_blocks = in_dim >> 5U;
+    const std::uint32_t half = lane & 1U;
+    const uint4* w0 = reinterpret_cast<const uint4*>(qs + static_cast<std::size_t>(row0) * row_bytes);
+    const uint4* w1 = has_r1 ? reinterpret_cast<const uint4*>(qs + static_cast<std::size_t>(row0 + 1U) * row_bytes) : w0;
+    const std::uint16_t* s0 = scales + static_cast<std::size_t>(row0) * scale_row_elems;
+    const std::uint16_t* s1 = has_r1 ? (scales + static_cast<std::size_t>(row0 + 1U) * scale_row_elems) : s0;
+    const uint4* xv = reinterpret_cast<const uint4*>(x_f16);
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (std::uint32_t blk = lane >> 1U; blk < num_blocks; blk += 16U) {
+        const std::uint32_t c_idx = blk * 2U + half;  // 16 bytes of int8
+        const uint4 q0 = w0[c_idx];
+        const uint4 q1 = has_r1 ? w1[c_idx] : uint4{0, 0, 0, 0};
+        const float d0 = hip_detail::c3_fp16_to_f32(s0[blk]);
+        const float d1 = has_r1 ? hip_detail::c3_fp16_to_f32(s1[blk]) : 0.0f;
+
+        // 16 FP16 activations = 2 x uint4
+        const uint4 xa = xv[c_idx * 2U + 0U];
+        const uint4 xb = xv[c_idx * 2U + 1U];
+        const auto xh0 = __builtin_bit_cast(hip_detail::Half2, xa.x);
+        const auto xh1 = __builtin_bit_cast(hip_detail::Half2, xa.y);
+        const auto xh2 = __builtin_bit_cast(hip_detail::Half2, xa.z);
+        const auto xh3 = __builtin_bit_cast(hip_detail::Half2, xa.w);
+        const auto xh4 = __builtin_bit_cast(hip_detail::Half2, xb.x);
+        const auto xh5 = __builtin_bit_cast(hip_detail::Half2, xb.y);
+        const auto xh6 = __builtin_bit_cast(hip_detail::Half2, xb.z);
+        const auto xh7 = __builtin_bit_cast(hip_detail::Half2, xb.w);
+
+        {
+            const std::uint32_t b0 = q0.x ^ 0x80808080U;
+            const std::uint32_t b1 = q0.y ^ 0x80808080U;
+            const std::uint32_t b2 = q0.z ^ 0x80808080U;
+            const std::uint32_t b3 = q0.w ^ 0x80808080U;
+            float dot = 0.0f;
+            dot = hip_detail::c3_fdot2(hip_detail::c3_q8_pair_to_half2(b0, 0U), xh0, dot);
+            dot = hip_detail::c3_fdot2(hip_detail::c3_q8_pair_to_half2(b0, 1U), xh1, dot);
+            dot = hip_detail::c3_fdot2(hip_detail::c3_q8_pair_to_half2(b1, 0U), xh2, dot);
+            dot = hip_detail::c3_fdot2(hip_detail::c3_q8_pair_to_half2(b1, 1U), xh3, dot);
+            dot = hip_detail::c3_fdot2(hip_detail::c3_q8_pair_to_half2(b2, 0U), xh4, dot);
+            dot = hip_detail::c3_fdot2(hip_detail::c3_q8_pair_to_half2(b2, 1U), xh5, dot);
+            dot = hip_detail::c3_fdot2(hip_detail::c3_q8_pair_to_half2(b3, 0U), xh6, dot);
+            dot = hip_detail::c3_fdot2(hip_detail::c3_q8_pair_to_half2(b3, 1U), xh7, dot);
+            acc0 = fmaf(d0, dot, acc0);
+        }
+        if (has_r1) {
+            const std::uint32_t b0 = q1.x ^ 0x80808080U;
+            const std::uint32_t b1 = q1.y ^ 0x80808080U;
+            const std::uint32_t b2 = q1.z ^ 0x80808080U;
+            const std::uint32_t b3 = q1.w ^ 0x80808080U;
+            float dot = 0.0f;
+            dot = hip_detail::c3_fdot2(hip_detail::c3_q8_pair_to_half2(b0, 0U), xh0, dot);
+            dot = hip_detail::c3_fdot2(hip_detail::c3_q8_pair_to_half2(b0, 1U), xh1, dot);
+            dot = hip_detail::c3_fdot2(hip_detail::c3_q8_pair_to_half2(b1, 0U), xh2, dot);
+            dot = hip_detail::c3_fdot2(hip_detail::c3_q8_pair_to_half2(b1, 1U), xh3, dot);
+            dot = hip_detail::c3_fdot2(hip_detail::c3_q8_pair_to_half2(b2, 0U), xh4, dot);
+            dot = hip_detail::c3_fdot2(hip_detail::c3_q8_pair_to_half2(b2, 1U), xh5, dot);
+            dot = hip_detail::c3_fdot2(hip_detail::c3_q8_pair_to_half2(b3, 0U), xh6, dot);
+            dot = hip_detail::c3_fdot2(hip_detail::c3_q8_pair_to_half2(b3, 1U), xh7, dot);
+            acc1 = fmaf(d1, dot, acc1);
+        }
+    }
+
+    acc0 = hip_detail::c3_wave32_sum(acc0);
+    if (has_r1) acc1 = hip_detail::c3_wave32_sum(acc1);
+    if (lane == 0U) {
+        apply_gemv_epilogue<Epilogue>(y, row0, acc0);
+        if (has_r1) apply_gemv_epilogue<Epilogue>(y, row0 + 1U, acc1);
+    }
+}
+
+// SoA INT4 2-row/Wave32 GEMV: 1 lane per 32-element block (uint4 = 16B coalesced -> 512B/wave!),
+// packed FP16 nibble unpack + native v_dot2_f32_f16!
+template <GemvEpilogue Epilogue>
+__global__ __launch_bounds__(128) void int4_gemv_soa_2row_fdot2_kernel(
+    const std::uint8_t* __restrict__ qs, const std::uint16_t* __restrict__ scales,
+    std::size_t row_bytes, std::size_t scale_row_elems,
+    const std::uint16_t* __restrict__ x_f16, float* __restrict__ y,
+    std::uint32_t out_dim, std::uint32_t in_dim) {
+    const std::uint32_t wave = static_cast<std::uint32_t>(threadIdx.x) >> 5U;
+    const std::uint32_t lane = static_cast<std::uint32_t>(threadIdx.x) & 31U;
+    const std::uint32_t row0 = (static_cast<std::uint32_t>(blockIdx.x) * 4U + wave) * 2U;
+    if (row0 >= out_dim) return;
+    const bool has_r1 = (row0 + 1U < out_dim);
+
+    const std::uint32_t num_blocks = in_dim >> 5U;
+    const uint4* w0 = reinterpret_cast<const uint4*>(qs + static_cast<std::size_t>(row0) * row_bytes);
+    const uint4* w1 = has_r1 ? reinterpret_cast<const uint4*>(qs + static_cast<std::size_t>(row0 + 1U) * row_bytes) : w0;
+    const std::uint16_t* s0 = scales + static_cast<std::size_t>(row0) * scale_row_elems;
+    const std::uint16_t* s1 = has_r1 ? (scales + static_cast<std::size_t>(row0 + 1U) * scale_row_elems) : s0;
+    const uint4* xv = reinterpret_cast<const uint4*>(x_f16);
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (std::uint32_t blk = lane; blk < num_blocks; blk += 32U) {
+        const uint4 q0 = w0[blk];
+        const uint4 q1 = has_r1 ? w1[blk] : uint4{0, 0, 0, 0};
+        const float d0 = hip_detail::c3_fp16_to_f32(s0[blk]);
+        const float d1 = has_r1 ? hip_detail::c3_fp16_to_f32(s1[blk]) : 0.0f;
+
+        const uint4 x0 = xv[blk * 4U + 0U];
+        const uint4 x1 = xv[blk * 4U + 1U];
+        const uint4 x2 = xv[blk * 4U + 2U];
+        const uint4 x3 = xv[blk * 4U + 3U];
+
+        auto dot_u4 = [&](const uint4& q) -> float {
+            float dot = 0.0f;
+            dot = hip_detail::c3_fdot2(hip_detail::c3_int4_byte_to_half2(q.x, 0U), __builtin_bit_cast(hip_detail::Half2, x0.x), dot);
+            dot = hip_detail::c3_fdot2(hip_detail::c3_int4_byte_to_half2(q.x, 1U), __builtin_bit_cast(hip_detail::Half2, x0.y), dot);
+            dot = hip_detail::c3_fdot2(hip_detail::c3_int4_byte_to_half2(q.x, 2U), __builtin_bit_cast(hip_detail::Half2, x0.z), dot);
+            dot = hip_detail::c3_fdot2(hip_detail::c3_int4_byte_to_half2(q.x, 3U), __builtin_bit_cast(hip_detail::Half2, x0.w), dot);
+            dot = hip_detail::c3_fdot2(hip_detail::c3_int4_byte_to_half2(q.y, 0U), __builtin_bit_cast(hip_detail::Half2, x1.x), dot);
+            dot = hip_detail::c3_fdot2(hip_detail::c3_int4_byte_to_half2(q.y, 1U), __builtin_bit_cast(hip_detail::Half2, x1.y), dot);
+            dot = hip_detail::c3_fdot2(hip_detail::c3_int4_byte_to_half2(q.y, 2U), __builtin_bit_cast(hip_detail::Half2, x1.z), dot);
+            dot = hip_detail::c3_fdot2(hip_detail::c3_int4_byte_to_half2(q.y, 3U), __builtin_bit_cast(hip_detail::Half2, x1.w), dot);
+            dot = hip_detail::c3_fdot2(hip_detail::c3_int4_byte_to_half2(q.z, 0U), __builtin_bit_cast(hip_detail::Half2, x2.x), dot);
+            dot = hip_detail::c3_fdot2(hip_detail::c3_int4_byte_to_half2(q.z, 1U), __builtin_bit_cast(hip_detail::Half2, x2.y), dot);
+            dot = hip_detail::c3_fdot2(hip_detail::c3_int4_byte_to_half2(q.z, 2U), __builtin_bit_cast(hip_detail::Half2, x2.z), dot);
+            dot = hip_detail::c3_fdot2(hip_detail::c3_int4_byte_to_half2(q.z, 3U), __builtin_bit_cast(hip_detail::Half2, x2.w), dot);
+            dot = hip_detail::c3_fdot2(hip_detail::c3_int4_byte_to_half2(q.w, 0U), __builtin_bit_cast(hip_detail::Half2, x3.x), dot);
+            dot = hip_detail::c3_fdot2(hip_detail::c3_int4_byte_to_half2(q.w, 1U), __builtin_bit_cast(hip_detail::Half2, x3.y), dot);
+            dot = hip_detail::c3_fdot2(hip_detail::c3_int4_byte_to_half2(q.w, 2U), __builtin_bit_cast(hip_detail::Half2, x3.z), dot);
+            dot = hip_detail::c3_fdot2(hip_detail::c3_int4_byte_to_half2(q.w, 3U), __builtin_bit_cast(hip_detail::Half2, x3.w), dot);
+            return dot;
+        };
+
+        acc0 = fmaf(d0, dot_u4(q0), acc0);
+        if (has_r1) acc1 = fmaf(d1, dot_u4(q1), acc1);
+    }
+
+    acc0 = hip_detail::c3_wave32_sum(acc0);
+    if (has_r1) acc1 = hip_detail::c3_wave32_sum(acc1);
+    if (lane == 0U) {
+        apply_gemv_epilogue<Epilogue>(y, row0, acc0);
+        if (has_r1) apply_gemv_epilogue<Epilogue>(y, row0 + 1U, acc1);
+    }
+}
+#endif
+
+// General fallback kernels (used when x_f16 is nullptr or non-aligned micro-shapes / mock HIP).
 template <GemvEpilogue Epilogue>
 __global__ __launch_bounds__(128) void fp16_gemv_scalar_kernel(const std::uint16_t* __restrict__ weight,
                                                                const float* __restrict__ x,
@@ -238,103 +615,61 @@ __global__ __launch_bounds__(128) void fp16_gemv_scalar_kernel(const std::uint16
     if (lane == 0U) apply_gemv_epilogue<Epilogue>(y, row, acc);
 }
 
-// Q8_0 GEMV (gfx1151 Wave32): 4 lanes cooperatively process one 34-byte Q8_0 block (8 int8 weights/lane = 256/wave).
 template <GemvEpilogue Epilogue>
-__global__ __launch_bounds__(128) void q8_0_gemv_kernel(const std::uint8_t* __restrict__ weight,
-                                                        std::size_t row_bytes,
-                                                        const float* __restrict__ x,
-                                                        float* __restrict__ y,
-                                                        std::uint32_t out_dim, std::uint32_t in_dim) {
+__global__ __launch_bounds__(128) void q8_0_gemv_soa_fallback_kernel(
+    const std::uint8_t* __restrict__ qs, const std::uint16_t* __restrict__ scales,
+    std::size_t row_bytes, std::size_t scale_row_elems,
+    const float* __restrict__ x, float* __restrict__ y,
+    std::uint32_t out_dim, std::uint32_t in_dim) {
     const std::uint32_t wave = static_cast<std::uint32_t>(threadIdx.x) >> 5U;
     const std::uint32_t lane = static_cast<std::uint32_t>(threadIdx.x) & 31U;
     const std::uint32_t row = static_cast<std::uint32_t>(blockIdx.x) * 4U + wave;
     if (row >= out_dim) return;
 
-    const std::uint8_t* w_row = weight + static_cast<std::size_t>(row) * row_bytes;
+    const std::uint8_t* w_row = qs + static_cast<std::size_t>(row) * row_bytes;
+    const std::uint16_t* s_row = scales + static_cast<std::size_t>(row) * scale_row_elems;
     const std::uint32_t num_blocks = in_dim >> 5U;
-    const std::uint32_t blk_lane = lane >> 2U;  // 0..7
-    const std::uint32_t sub = lane & 3U;        // 0..3 (8 weights per lane)
-    const float4* x_vec = reinterpret_cast<const float4*>(x);
-
     float acc = 0.0f;
-    for (std::uint32_t blk = blk_lane; blk < num_blocks; blk += 8U) {
-        const std::uint8_t* bp = w_row + static_cast<std::size_t>(blk) * hip_detail::kQ8_0BlockBytes;
-        std::uint16_t d_bits = 0U;
-        std::memcpy(&d_bits, bp, sizeof(d_bits));
-        const float d = hip_detail::c3_fp16_to_f32(d_bits);
-
-        std::uint32_t q_lo = 0U;
-        std::uint32_t q_hi = 0U;
-        std::memcpy(&q_lo, bp + 2U + sub * 8U, sizeof(q_lo));
-        std::memcpy(&q_hi, bp + 2U + sub * 8U + 4U, sizeof(q_hi));
-
-        const float4 x0 = x_vec[blk * 8U + sub * 2U + 0U];
-        const float4 x1 = x_vec[blk * 8U + sub * 2U + 1U];
-
-        float dot = 0.0f;
-        dot = fmaf(static_cast<float>(static_cast<std::int8_t>(q_lo & 0xFFU)), x0.x, dot);
-        dot = fmaf(static_cast<float>(static_cast<std::int8_t>((q_lo >> 8U) & 0xFFU)), x0.y, dot);
-        dot = fmaf(static_cast<float>(static_cast<std::int8_t>((q_lo >> 16U) & 0xFFU)), x0.z, dot);
-        dot = fmaf(static_cast<float>(static_cast<std::int8_t>((q_lo >> 24U) & 0xFFU)), x0.w, dot);
-        dot = fmaf(static_cast<float>(static_cast<std::int8_t>(q_hi & 0xFFU)), x1.x, dot);
-        dot = fmaf(static_cast<float>(static_cast<std::int8_t>((q_hi >> 8U) & 0xFFU)), x1.y, dot);
-        dot = fmaf(static_cast<float>(static_cast<std::int8_t>((q_hi >> 16U) & 0xFFU)), x1.z, dot);
-        dot = fmaf(static_cast<float>(static_cast<std::int8_t>((q_hi >> 24U) & 0xFFU)), x1.w, dot);
-        acc = fmaf(d, dot, acc);
+    for (std::uint32_t blk = 0U; blk < num_blocks; ++blk) {
+        const float d = hip_detail::c3_fp16_to_f32(s_row[blk]);
+        const auto q = static_cast<std::int8_t>(w_row[blk * 32U + lane]);
+        acc = fmaf(d * static_cast<float>(q), x[blk * 32U + lane], acc);
     }
-
     acc = hip_detail::c3_wave32_sum(acc);
     if (lane == 0U) apply_gemv_epilogue<Epilogue>(y, row, acc);
 }
 
-// Symmetric INT4 (Q4_0) GEMV (gfx1151 Wave32): 4 lanes per 18-byte Q4_0 block (8 nibbles/lane = 256 weights/wave).
 template <GemvEpilogue Epilogue>
-__global__ __launch_bounds__(128) void int4_gemv_kernel(const std::uint8_t* __restrict__ weight,
-                                                        std::size_t row_bytes,
-                                                        const float* __restrict__ x,
-                                                        float* __restrict__ y,
-                                                        std::uint32_t out_dim, std::uint32_t in_dim) {
+__global__ __launch_bounds__(128) void int4_gemv_soa_fallback_kernel(
+    const std::uint8_t* __restrict__ qs, const std::uint16_t* __restrict__ scales,
+    std::size_t row_bytes, std::size_t scale_row_elems,
+    const float* __restrict__ x, float* __restrict__ y,
+    std::uint32_t out_dim, std::uint32_t in_dim) {
     const std::uint32_t wave = static_cast<std::uint32_t>(threadIdx.x) >> 5U;
     const std::uint32_t lane = static_cast<std::uint32_t>(threadIdx.x) & 31U;
     const std::uint32_t row = static_cast<std::uint32_t>(blockIdx.x) * 4U + wave;
     if (row >= out_dim) return;
 
-    const std::uint8_t* w_row = weight + static_cast<std::size_t>(row) * row_bytes;
+    const std::uint8_t* w_row = qs + static_cast<std::size_t>(row) * row_bytes;
+    const std::uint16_t* s_row = scales + static_cast<std::size_t>(row) * scale_row_elems;
     const std::uint32_t num_blocks = in_dim >> 5U;
-    const std::uint32_t blk_lane = lane >> 2U;  // 0..7
-    const std::uint32_t sub = lane & 3U;        // 0..3 (4 packed bytes -> 4 low + 4 high weights)
-    const float4* x_vec = reinterpret_cast<const float4*>(x);
-
     float acc = 0.0f;
-    for (std::uint32_t blk = blk_lane; blk < num_blocks; blk += 8U) {
-        const std::uint8_t* bp = w_row + static_cast<std::size_t>(blk) * hip_detail::kInt4BlockBytes;
-        std::uint16_t d_bits = 0U;
-        std::memcpy(&d_bits, bp, sizeof(d_bits));
-        const float d = hip_detail::c3_fp16_to_f32(d_bits);
-
-        std::uint32_t packed = 0U;
-        std::memcpy(&packed, bp + 2U + sub * 4U, sizeof(packed));
-
-        const float4 x_lo = x_vec[blk * 8U + sub];
-        const float4 x_hi = x_vec[blk * 8U + 4U + sub];
-
-        float dot = 0.0f;
-        dot = fmaf(static_cast<float>(static_cast<int>(packed & 0x0FU) - 8), x_lo.x, dot);
-        dot = fmaf(static_cast<float>(static_cast<int>((packed >> 4U) & 0x0FU) - 8), x_hi.x, dot);
-        dot = fmaf(static_cast<float>(static_cast<int>((packed >> 8U) & 0x0FU) - 8), x_lo.y, dot);
-        dot = fmaf(static_cast<float>(static_cast<int>((packed >> 12U) & 0x0FU) - 8), x_hi.y, dot);
-        dot = fmaf(static_cast<float>(static_cast<int>((packed >> 16U) & 0x0FU) - 8), x_lo.z, dot);
-        dot = fmaf(static_cast<float>(static_cast<int>((packed >> 20U) & 0x0FU) - 8), x_hi.z, dot);
-        dot = fmaf(static_cast<float>(static_cast<int>((packed >> 24U) & 0x0FU) - 8), x_lo.w, dot);
-        dot = fmaf(static_cast<float>(static_cast<int>((packed >> 28U) & 0x0FU) - 8), x_hi.w, dot);
-        acc = fmaf(d, dot, acc);
+    for (std::uint32_t blk = 0U; blk < num_blocks; ++blk) {
+        const float d = hip_detail::c3_fp16_to_f32(s_row[blk]);
+        const std::uint8_t p = w_row[blk * 16U + (lane >> 1U)];
+        const int q = ((lane & 1U) == 0U) ? static_cast<int>(p & 0x0FU) : static_cast<int>(p >> 4U);
+        acc = fmaf(d * static_cast<float>(q - 8), x[blk * 32U + lane], acc);
     }
-
     acc = hip_detail::c3_wave32_sum(acc);
     if (lane == 0U) apply_gemv_epilogue<Epilogue>(y, row, acc);
 }
 
-__global__ __launch_bounds__(256) void argmax_stage1_kernel(const float* __restrict__ logits, std::uint32_t vocab,
+// ============================================================================
+// Argmax + TP2 ArgmaxPair Reduce + Router Top-K
+// ============================================================================
+
+__global__ __launch_bounds__(256) void argmax_stage1_kernel(const float* __restrict__ logits, std::uint32_t local_vocab,
+                                                            std::uint32_t id_offset,
                                                             float* __restrict__ partial_vals,
                                                             std::uint32_t* __restrict__ partial_ids) {
     float best_v = hip_detail::c3_neg_inf();
@@ -342,15 +677,15 @@ __global__ __launch_bounds__(256) void argmax_stage1_kernel(const float* __restr
 
     const std::uint32_t stride = static_cast<std::uint32_t>(gridDim.x * blockDim.x);
     for (std::uint32_t i = static_cast<std::uint32_t>(blockIdx.x * blockDim.x + threadIdx.x);
-         i < vocab; i += stride) {
+         i < local_vocab; i += stride) {
         const float v = logits[i];
-        if (isfinite(v) && (v > best_v || (v == best_v && i < best_i))) {
+        const std::uint32_t gid = id_offset + i;
+        if (isfinite(v) && (v > best_v || (v == best_v && gid < best_i))) {
             best_v = v;
-            best_i = i;
+            best_i = gid;
         }
     }
 
-    // Wave32 DPP butterfly reduction
     auto merge_xor = [&](float ov, std::uint32_t oi) {
         if (oi != 0xFFFFFFFFU && (best_i == 0xFFFFFFFFU || ov > best_v || (ov == best_v && oi < best_i))) {
             best_v = ov;
@@ -393,7 +728,8 @@ __global__ __launch_bounds__(256) void argmax_stage1_kernel(const float* __restr
 __global__ __launch_bounds__(32) void argmax_stage2_kernel(const float* __restrict__ partial_vals,
                                                            const std::uint32_t* __restrict__ partial_ids,
                                                            std::uint32_t n_blocks,
-                                                           std::uint32_t* __restrict__ out_id) {
+                                                           std::uint32_t* __restrict__ out_id,
+                                                           ArgmaxPair* __restrict__ out_pair) {
     if (threadIdx.x != 0U) return;
     float bv = hip_detail::c3_neg_inf();
     std::uint32_t bi = 0xFFFFFFFFU;
@@ -405,11 +741,102 @@ __global__ __launch_bounds__(32) void argmax_stage2_kernel(const float* __restri
             bi = oi;
         }
     }
-    out_id[0] = bi;
+    if (out_id != nullptr) out_id[0] = bi;
+    if (out_pair != nullptr) {
+        out_pair->val = bv;
+        out_pair->id = bi;
+    }
 }
 
-// Device-side NemotronHTopkRouter selection matching reference_cpu.cpp::moe_route_token.
-// 1 block (128 threads) per token row; supports n_experts <= 512, top_k <= 16.
+__global__ __launch_bounds__(32) void argmax_pair_reduce_kernel(const ArgmaxPair* __restrict__ local_p,
+                                                                const ArgmaxPair* __restrict__ peer_p,
+                                                                std::uint32_t* __restrict__ out_id) {
+    if (threadIdx.x != 0U) return;
+    const ArgmaxPair a = local_p[0];
+    const ArgmaxPair b = peer_p[0];
+    std::uint32_t win = a.id;
+    if (b.id != 0xFFFFFFFFU && (a.id == 0xFFFFFFFFU || b.val > a.val || (b.val == a.val && b.id < a.id))) {
+        win = b.id;
+    }
+    out_id[0] = win;
+}
+
+// Fast Wave32-parallel top-K router for n_group == 1 && n_experts <= 128 (Cascade-3: E=128, K=6).
+// 1 Wave32 (32 threads) per token row: 4 experts/lane in registers, 6 DPP butterfly argmaxes (~5x faster!).
+__global__ __launch_bounds__(32) void moe_router_topk_wave32_kernel(
+    const float* __restrict__ router_logits, const float* __restrict__ router_bias,
+    std::uint32_t rows, std::uint32_t n_experts, std::uint32_t top_k,
+    bool norm_topk_prob, float routed_scaling_factor,
+    std::uint32_t* __restrict__ out_ids, float* __restrict__ out_weights) {
+    const std::uint32_t row = static_cast<std::uint32_t>(blockIdx.x);
+    if (row >= rows) return;
+    const std::uint32_t lane = static_cast<std::uint32_t>(threadIdx.x);
+    const float* l_row = router_logits + static_cast<std::size_t>(row) * n_experts;
+
+    float scores[4];
+    float choice[4];
+#pragma unroll
+    for (std::uint32_t i = 0U; i < 4U; ++i) {
+        const std::uint32_t e = lane + i * 32U;
+        if (e < n_experts) {
+            const float sc = hip_detail::c3_sigmoid(l_row[e]);
+            scores[i] = sc;
+            choice[i] = sc + router_bias[e];
+        } else {
+            scores[i] = 0.0f;
+            choice[i] = hip_detail::c3_neg_inf();
+        }
+    }
+
+    std::uint32_t* ids_dst = out_ids + static_cast<std::size_t>(row) * top_k;
+    float* w_dst = out_weights + static_cast<std::size_t>(row) * top_k;
+    float sel_w[16];
+    float sum_w = 0.0f;
+
+    for (std::uint32_t k = 0U; k < top_k; ++k) {
+        float bv = hip_detail::c3_neg_inf();
+        float bs = 0.0f;
+        std::uint32_t bi = 0xFFFFFFFFU;
+#pragma unroll
+        for (std::uint32_t i = 0U; i < 4U; ++i) {
+            const std::uint32_t e = lane + i * 32U;
+            if (choice[i] > bv || (choice[i] == bv && e < bi)) {
+                bv = choice[i];
+                bs = scores[i];
+                bi = e;
+            }
+        }
+        auto merge = [&](float ov, float os, std::uint32_t oi) {
+            if (oi != 0xFFFFFFFFU && (bi == 0xFFFFFFFFU || ov > bv || (ov == bv && oi < bi))) {
+                bv = ov;
+                bs = os;
+                bi = oi;
+            }
+        };
+        merge(::strix::hip_wave32_dpp::xor32<16U>(bv), ::strix::hip_wave32_dpp::xor32<16U>(bs), ::strix::hip_wave32_dpp::xor32<16U>(bi));
+        merge(::strix::hip_wave32_dpp::xor32<8U>(bv), ::strix::hip_wave32_dpp::xor32<8U>(bs), ::strix::hip_wave32_dpp::xor32<8U>(bi));
+        merge(::strix::hip_wave32_dpp::xor32<4U>(bv), ::strix::hip_wave32_dpp::xor32<4U>(bs), ::strix::hip_wave32_dpp::xor32<4U>(bi));
+        merge(::strix::hip_wave32_dpp::xor32<2U>(bv), ::strix::hip_wave32_dpp::xor32<2U>(bs), ::strix::hip_wave32_dpp::xor32<2U>(bi));
+        merge(::strix::hip_wave32_dpp::xor32<1U>(bv), ::strix::hip_wave32_dpp::xor32<1U>(bs), ::strix::hip_wave32_dpp::xor32<1U>(bi));
+
+#pragma unroll
+        for (std::uint32_t i = 0U; i < 4U; ++i) {
+            if (lane + i * 32U == bi) choice[i] = hip_detail::c3_neg_inf();
+        }
+        if (lane == 0U) {
+            ids_dst[k] = bi;
+            sel_w[k] = bs;
+            sum_w += bs;
+        }
+    }
+    if (lane == 0U) {
+        const float scale = norm_topk_prob ? (routed_scaling_factor / (sum_w + 1e-20f)) : routed_scaling_factor;
+        for (std::uint32_t k = 0U; k < top_k; ++k) {
+            w_dst[k] = sel_w[k] * scale;
+        }
+    }
+}
+
 __global__ __launch_bounds__(128) void moe_router_topk_from_logits_kernel(
     const float* __restrict__ router_logits, const float* __restrict__ router_bias,
     std::uint32_t rows, std::uint32_t n_experts, std::uint32_t top_k,
@@ -496,23 +923,41 @@ __global__ __launch_bounds__(128) void moe_router_topk_from_logits_kernel(
 }
 
 // ============================================================================
-// Host conversion, load-time quantization (BF16 / FP16 / Q8_0 / INT4), & TP2 slicing
+// Host conversion, GPU-accelerated load-time SoA quantization, & TP2 slicing
 // ============================================================================
 
-void encode_f32_row_to_format(const float* src, std::uint32_t in_dim, WeightFormat fmt, std::uint8_t* dst) {
+struct DeviceScratchBuf {
+    std::uint16_t* ptr = nullptr;
+    std::size_t cap_elems = 0U;
+
+    std::uint16_t* ensure(std::size_t elems) {
+        if (elems > cap_elems) {
+            if (ptr != nullptr) (void)hipFree(ptr);
+            ptr = nullptr;
+            cap_elems = 0U;
+            hip_detail::check_hip(hipMalloc(reinterpret_cast<void**>(&ptr), elems * sizeof(std::uint16_t)),
+                                  "hipMalloc(upload_scratch)", __LINE__);
+            cap_elems = elems;
+        }
+        return ptr;
+    }
+
+    ~DeviceScratchBuf() noexcept {
+        if (ptr != nullptr) (void)hipFree(ptr);
+    }
+};
+
+void encode_f32_row_to_soa(const float* src, std::uint32_t in_dim, WeightFormat fmt,
+                           std::uint8_t* dst_data, std::uint16_t* dst_scales) {
     switch (fmt) {
     case WeightFormat::bf16: {
-        auto* out = reinterpret_cast<std::uint16_t*>(dst);
-        for (std::uint32_t i = 0U; i < in_dim; ++i) {
-            out[i] = hip_detail::c3_f32_to_bf16(src[i]);
-        }
+        auto* out = reinterpret_cast<std::uint16_t*>(dst_data);
+        for (std::uint32_t i = 0U; i < in_dim; ++i) out[i] = hip_detail::c3_f32_to_bf16(src[i]);
         return;
     }
     case WeightFormat::fp16: {
-        auto* out = reinterpret_cast<std::uint16_t*>(dst);
-        for (std::uint32_t i = 0U; i < in_dim; ++i) {
-            out[i] = hip_detail::c3_f32_to_fp16(src[i]);
-        }
+        auto* out = reinterpret_cast<std::uint16_t*>(dst_data);
+        for (std::uint32_t i = 0U; i < in_dim; ++i) out[i] = hip_detail::c3_f32_to_fp16(src[i]);
         return;
     }
     case WeightFormat::q8_0: {
@@ -525,11 +970,11 @@ void encode_f32_row_to_format(const float* src, std::uint32_t in_dim, WeightForm
             const std::uint16_t d_f16 = hip_detail::c3_f32_to_fp16(d);
             const float d_eff = hip_detail::c3_fp16_to_f32(d_f16);
             const float inv_d = (d_eff != 0.0f) ? (1.0f / d_eff) : 0.0f;
-            std::uint8_t* bd = dst + static_cast<std::size_t>(b) * hip_detail::kQ8_0BlockBytes;
-            std::memcpy(bd, &d_f16, sizeof(d_f16));
+            dst_scales[b] = d_f16;
+            std::uint8_t* bd = dst_data + static_cast<std::size_t>(b) * 32U;
             for (std::uint32_t j = 0U; j < 32U; ++j) {
                 const int q = std::clamp(static_cast<int>(std::lrintf(sb[j] * inv_d)), -127, 127);
-                bd[2U + j] = static_cast<std::uint8_t>(static_cast<std::int8_t>(q));
+                bd[j] = static_cast<std::uint8_t>(static_cast<std::int8_t>(q));
             }
         }
         return;
@@ -551,14 +996,14 @@ void encode_f32_row_to_format(const float* src, std::uint32_t in_dim, WeightForm
             const std::uint16_t d_f16 = hip_detail::c3_f32_to_fp16(d);
             const float d_eff = hip_detail::c3_fp16_to_f32(d_f16);
             const float inv_d = (d_eff != 0.0f) ? (1.0f / d_eff) : 0.0f;
-            std::uint8_t* bd = dst + static_cast<std::size_t>(b) * hip_detail::kInt4BlockBytes;
-            std::memcpy(bd, &d_f16, sizeof(d_f16));
-            for (std::uint32_t j = 0U; j < 16U; ++j) {
+            dst_scales[b] = d_f16;
+            std::uint8_t* bd = dst_data + static_cast<std::size_t>(b) * 16U;
+            for (std::uint32_t p = 0U; p < 16U; ++p) {
                 const auto q0 =
-                    static_cast<std::uint8_t>(std::clamp(static_cast<int>(std::floor(sb[j] * inv_d + 8.5f)), 0, 15));
-                const auto q1 = static_cast<std::uint8_t>(
-                    std::clamp(static_cast<int>(std::floor(sb[16U + j] * inv_d + 8.5f)), 0, 15));
-                bd[2U + j] = static_cast<std::uint8_t>(q0 | static_cast<std::uint8_t>(q1 << 4U));
+                    static_cast<std::uint8_t>(std::clamp(static_cast<int>(std::floor(sb[2U * p] * inv_d + 8.5f)), 0, 15));
+                const auto q1 =
+                    static_cast<std::uint8_t>(std::clamp(static_cast<int>(std::floor(sb[2U * p + 1U] * inv_d + 8.5f)), 0, 15));
+                bd[p] = static_cast<std::uint8_t>(q0 | static_cast<std::uint8_t>(q1 << 4U));
             }
         }
         return;
@@ -638,13 +1083,13 @@ void upload_f32(float* dst_dev, std::span<const float> src, hipStream_t stream) 
     C3_HIP_CK(hipStreamSynchronize(stream));
 }
 
-// Uploads a 2D slice [row_begin..row_begin+row_count, col_begin..col_begin+col_count] of a full wire matrix
-// [full_rows, full_cols] into destination MatrixWeight (starting at dst_row_offset), quantizing on the fly.
+// Uploads a 2D slice of a wire matrix into MatrixWeight, using GPU-side SoA quantization when wire_dtype == "BF16".
 void upload_matrix_slice_from_wire(const MatrixWeight& dst, std::uint32_t dst_row_offset,
                                    std::span<const std::byte> wire_bytes, std::string_view wire_dtype,
                                    std::uint32_t full_rows, std::uint32_t full_cols,
                                    std::uint32_t row_begin, std::uint32_t row_count,
                                    std::uint32_t col_begin, std::uint32_t col_count,
+                                   DeviceScratchBuf& gpu_scratch, std::vector<std::uint16_t>& host_bf16_stage,
                                    hipStream_t stream) {
     const std::size_t eb = wire_elem_bytes(wire_dtype);
     if (wire_bytes.size() != static_cast<std::size_t>(full_rows) * full_cols * eb) {
@@ -655,36 +1100,80 @@ void upload_matrix_slice_from_wire(const MatrixWeight& dst, std::uint32_t dst_ro
     }
 
     std::uint8_t* dst_ptr = dst.data + static_cast<std::size_t>(dst_row_offset) * dst.row_bytes;
+    std::uint16_t* dst_sc = dst.scales ? (dst.scales + static_cast<std::size_t>(dst_row_offset) * dst.scale_row_elems) : nullptr;
 
-    // Zero-copy fast path: BF16 wire -> BF16 device with full row width.
-    if (dst.format == WeightFormat::bf16 && wire_dtype == "BF16" && col_begin == 0U && col_count == full_cols) {
-        const std::size_t src_off = static_cast<std::size_t>(row_begin) * full_cols * 2U;
-        const std::size_t copy_bytes = static_cast<std::size_t>(row_count) * dst.row_bytes;
-        C3_HIP_CK(hipMemcpyAsync(dst_ptr, wire_bytes.data() + src_off, copy_bytes, hipMemcpyHostToDevice, stream));
+    // Fast path for BF16 checkpoints: direct copy or GPU-side quantization!
+    if (wire_dtype == "BF16") {
+        const std::size_t elems = static_cast<std::size_t>(row_count) * col_count;
+        if (dst.format == WeightFormat::bf16) {
+            if (col_begin == 0U && col_count == full_cols) {
+                const std::size_t src_off = static_cast<std::size_t>(row_begin) * full_cols * 2U;
+                C3_HIP_CK(hipMemcpyAsync(dst_ptr, wire_bytes.data() + src_off, elems * 2U, hipMemcpyHostToDevice, stream));
+                C3_HIP_CK(hipStreamSynchronize(stream));
+                return;
+            }
+            host_bf16_stage.resize(elems);
+            for (std::uint32_t r = 0U; r < row_count; ++r) {
+                const std::size_t src_off = (static_cast<std::size_t>(row_begin + r) * full_cols + col_begin) * 2U;
+                std::memcpy(host_bf16_stage.data() + static_cast<std::size_t>(r) * col_count,
+                            wire_bytes.data() + src_off, static_cast<std::size_t>(col_count) * 2U);
+            }
+            C3_HIP_CK(hipMemcpyAsync(dst_ptr, host_bf16_stage.data(), elems * 2U, hipMemcpyHostToDevice, stream));
+            C3_HIP_CK(hipStreamSynchronize(stream));
+            return;
+        }
+
+        // Upload contiguous BF16 slice into GPU scratch, then quantize on GPU!
+        std::uint16_t* d_src = gpu_scratch.ensure(elems);
+        if (col_begin == 0U && col_count == full_cols) {
+            const std::size_t src_off = static_cast<std::size_t>(row_begin) * full_cols * 2U;
+            C3_HIP_CK(hipMemcpyAsync(d_src, wire_bytes.data() + src_off, elems * 2U, hipMemcpyHostToDevice, stream));
+        } else {
+            host_bf16_stage.resize(elems);
+            for (std::uint32_t r = 0U; r < row_count; ++r) {
+                const std::size_t src_off = (static_cast<std::size_t>(row_begin + r) * full_cols + col_begin) * 2U;
+                std::memcpy(host_bf16_stage.data() + static_cast<std::size_t>(r) * col_count,
+                            wire_bytes.data() + src_off, static_cast<std::size_t>(col_count) * 2U);
+            }
+            C3_HIP_CK(hipMemcpyAsync(d_src, host_bf16_stage.data(), elems * 2U, hipMemcpyHostToDevice, stream));
+        }
+
+        if (dst.format == WeightFormat::fp16) {
+            const std::uint32_t blocks =
+                static_cast<std::uint32_t>(std::min<std::size_t>((elems + 255U) / 256U, 65535U));
+            hipLaunchKernelGGL(quantize_bf16_to_fp16_kernel, dim3(blocks), dim3(256U), 0, stream,
+                               d_src, reinterpret_cast<std::uint16_t*>(dst_ptr), elems);
+        } else if (dst.format == WeightFormat::q8_0) {
+            const std::uint32_t total_blocks = row_count * (col_count >> 5U);
+            const std::uint32_t blocks = (total_blocks + 3U) / 4U;
+            hipLaunchKernelGGL(quantize_bf16_to_q8_soa_kernel, dim3(blocks), dim3(128U), 0, stream,
+                               d_src, dst_ptr, dst_sc, dst.row_bytes, row_count, col_count);
+        } else {
+            const std::uint32_t total_blocks = row_count * (col_count >> 5U);
+            const std::uint32_t blocks = (total_blocks + 3U) / 4U;
+            hipLaunchKernelGGL(quantize_bf16_to_int4_soa_kernel, dim3(blocks), dim3(128U), 0, stream,
+                               d_src, dst_ptr, dst_sc, dst.row_bytes, row_count, col_count);
+        }
+        C3_HIP_CK(hipGetLastError());
         C3_HIP_CK(hipStreamSynchronize(stream));
         return;
     }
 
+    // Host fallback for F32 / F16 checkpoints
     std::vector<std::uint8_t> packed(static_cast<std::size_t>(row_count) * dst.row_bytes);
-    if (dst.format == WeightFormat::bf16 && wire_dtype == "BF16") {
-        // Column-sharded BF16 copy without float decode.
-        for (std::uint32_t r = 0U; r < row_count; ++r) {
-            const std::size_t src_off =
-                (static_cast<std::size_t>(row_begin + r) * full_cols + col_begin) * 2U;
-            std::memcpy(packed.data() + static_cast<std::size_t>(r) * dst.row_bytes,
-                        wire_bytes.data() + src_off, dst.row_bytes);
-        }
-    } else {
-        std::vector<float> row_f32(col_count);
-        for (std::uint32_t r = 0U; r < row_count; ++r) {
-            const std::size_t elem_off = static_cast<std::size_t>(row_begin + r) * full_cols + col_begin;
-            decode_wire_slice_to_f32(wire_bytes, wire_dtype, elem_off, col_count, row_f32.data());
-            encode_f32_row_to_format(row_f32.data(), col_count, dst.format,
-                                     packed.data() + static_cast<std::size_t>(r) * dst.row_bytes);
-        }
+    std::vector<std::uint16_t> sc_buf(static_cast<std::size_t>(row_count) * dst.scale_row_elems);
+    std::vector<float> row_f32(col_count);
+    for (std::uint32_t r = 0U; r < row_count; ++r) {
+        const std::size_t elem_off = static_cast<std::size_t>(row_begin + r) * full_cols + col_begin;
+        decode_wire_slice_to_f32(wire_bytes, wire_dtype, elem_off, col_count, row_f32.data());
+        encode_f32_row_to_soa(row_f32.data(), col_count, dst.format,
+                              packed.data() + static_cast<std::size_t>(r) * dst.row_bytes,
+                              sc_buf.empty() ? nullptr : (sc_buf.data() + static_cast<std::size_t>(r) * dst.scale_row_elems));
     }
-
     C3_HIP_CK(hipMemcpyAsync(dst_ptr, packed.data(), packed.size(), hipMemcpyHostToDevice, stream));
+    if (dst_sc != nullptr && !sc_buf.empty()) {
+        C3_HIP_CK(hipMemcpyAsync(dst_sc, sc_buf.data(), sc_buf.size() * sizeof(std::uint16_t), hipMemcpyHostToDevice, stream));
+    }
     C3_HIP_CK(hipStreamSynchronize(stream));
 }
 
@@ -701,19 +1190,25 @@ void upload_matrix_slice_from_f32(const MatrixWeight& dst, std::uint32_t dst_row
         throw std::runtime_error("nemotron_cascade3 HIP: host FP32 slice bounds mismatch");
     }
     std::vector<std::uint8_t> packed(static_cast<std::size_t>(row_count) * dst.row_bytes);
+    std::vector<std::uint16_t> sc_buf(static_cast<std::size_t>(row_count) * dst.scale_row_elems);
     for (std::uint32_t r = 0U; r < row_count; ++r) {
         const float* row_ptr = src_f32.data() + static_cast<std::size_t>(row_begin + r) * full_cols + col_begin;
-        encode_f32_row_to_format(row_ptr, col_count, dst.format,
-                                 packed.data() + static_cast<std::size_t>(r) * dst.row_bytes);
+        encode_f32_row_to_soa(row_ptr, col_count, dst.format,
+                              packed.data() + static_cast<std::size_t>(r) * dst.row_bytes,
+                              sc_buf.empty() ? nullptr : (sc_buf.data() + static_cast<std::size_t>(r) * dst.scale_row_elems));
     }
     std::uint8_t* dst_ptr = dst.data + static_cast<std::size_t>(dst_row_offset) * dst.row_bytes;
     C3_HIP_CK(hipMemcpyAsync(dst_ptr, packed.data(), packed.size(), hipMemcpyHostToDevice, stream));
+    if (dst.scales != nullptr && !sc_buf.empty()) {
+        std::uint16_t* dst_sc = dst.scales + static_cast<std::size_t>(dst_row_offset) * dst.scale_row_elems;
+        C3_HIP_CK(hipMemcpyAsync(dst_sc, sc_buf.data(), sc_buf.size() * sizeof(std::uint16_t), hipMemcpyHostToDevice, stream));
+    }
     C3_HIP_CK(hipStreamSynchronize(stream));
 }
 
-// Slices full Mamba-2 interleaved in_proj [z | x | B | C | dt] into rank-local [z_r | x_r | B_r | C_r | dt_r].
 void upload_mamba_in_proj_from_wire(const MatrixWeight& dst, std::span<const std::byte> wire_bytes,
                                     std::string_view wire_dtype, const TpGeometry& tp, std::uint32_t hidden,
+                                    DeviceScratchBuf& gpu_scratch, std::vector<std::uint16_t>& host_bf16_stage,
                                     hipStream_t stream) {
     const auto& full = tp.mamba_full;
     const auto& loc = tp.mamba_local;
@@ -721,7 +1216,8 @@ void upload_mamba_in_proj_from_wire(const MatrixWeight& dst, std::span<const std
     const std::uint32_t full_w = full.in_proj_width();
 
     if (tp.world_size == 1U) {
-        upload_matrix_slice_from_wire(dst, 0U, wire_bytes, wire_dtype, full_w, hidden, 0U, full_w, 0U, hidden, stream);
+        upload_matrix_slice_from_wire(dst, 0U, wire_bytes, wire_dtype, full_w, hidden, 0U, full_w, 0U, hidden,
+                                      gpu_scratch, host_bf16_stage, stream);
         return;
     }
 
@@ -732,20 +1228,15 @@ void upload_mamba_in_proj_from_wire(const MatrixWeight& dst, std::span<const std
     const std::uint32_t lh = loc.local_heads;
 
     std::uint32_t dst_r = 0U;
-    // 1. z_r
-    upload_matrix_slice_from_wire(dst, dst_r, wire_bytes, wire_dtype, full_w, hidden, sl.d_inner_begin, ld, 0U, hidden, stream);
+    upload_matrix_slice_from_wire(dst, dst_r, wire_bytes, wire_dtype, full_w, hidden, sl.d_inner_begin, ld, 0U, hidden, gpu_scratch, host_bf16_stage, stream);
     dst_r += ld;
-    // 2. x_r
-    upload_matrix_slice_from_wire(dst, dst_r, wire_bytes, wire_dtype, full_w, hidden, fd + sl.d_inner_begin, ld, 0U, hidden, stream);
+    upload_matrix_slice_from_wire(dst, dst_r, wire_bytes, wire_dtype, full_w, hidden, fd + sl.d_inner_begin, ld, 0U, hidden, gpu_scratch, host_bf16_stage, stream);
     dst_r += ld;
-    // 3. B_r
-    upload_matrix_slice_from_wire(dst, dst_r, wire_bytes, wire_dtype, full_w, hidden, 2U * fd + sl.gn_begin, lg, 0U, hidden, stream);
+    upload_matrix_slice_from_wire(dst, dst_r, wire_bytes, wire_dtype, full_w, hidden, 2U * fd + sl.gn_begin, lg, 0U, hidden, gpu_scratch, host_bf16_stage, stream);
     dst_r += lg;
-    // 4. C_r
-    upload_matrix_slice_from_wire(dst, dst_r, wire_bytes, wire_dtype, full_w, hidden, 2U * fd + fg + sl.gn_begin, lg, 0U, hidden, stream);
+    upload_matrix_slice_from_wire(dst, dst_r, wire_bytes, wire_dtype, full_w, hidden, 2U * fd + fg + sl.gn_begin, lg, 0U, hidden, gpu_scratch, host_bf16_stage, stream);
     dst_r += lg;
-    // 5. dt_r
-    upload_matrix_slice_from_wire(dst, dst_r, wire_bytes, wire_dtype, full_w, hidden, 2U * fd + 2U * fg + sl.head_begin, lh, 0U, hidden, stream);
+    upload_matrix_slice_from_wire(dst, dst_r, wire_bytes, wire_dtype, full_w, hidden, 2U * fd + 2U * fg + sl.head_begin, lh, 0U, hidden, gpu_scratch, host_bf16_stage, stream);
 }
 
 void upload_mamba_in_proj_from_f32(const MatrixWeight& dst, std::span<const float> src_f32,
@@ -778,7 +1269,6 @@ void upload_mamba_in_proj_from_f32(const MatrixWeight& dst, std::span<const floa
     upload_matrix_slice_from_f32(dst, dst_r, src_f32, full_w, hidden, 2U * fd + 2U * fg + sl.head_begin, lh, 0U, hidden, stream);
 }
 
-// Slices full Mamba-2 conv [x | B | C] (with `row_width` floats per channel: conv_kernel or 1) into [x_r | B_r | C_r].
 std::vector<float> slice_mamba_conv_f32(std::span<const float> full_src, const TpGeometry& tp,
                                         std::uint32_t row_width) {
     const auto& full = tp.mamba_full;
@@ -795,14 +1285,11 @@ std::vector<float> slice_mamba_conv_f32(std::span<const float> full_src, const T
 
     std::vector<float> out(static_cast<std::size_t>(loc.conv_channels()) * rw);
     std::size_t dst_ch = 0U;
-    // x_r
     std::memcpy(out.data() + dst_ch * rw, full_src.data() + static_cast<std::size_t>(sl.d_inner_begin) * rw,
                 ld * rw * sizeof(float));
     dst_ch += ld;
-    // B_r
     std::memcpy(out.data() + dst_ch * rw, full_src.data() + (fd + sl.gn_begin) * rw, lg * rw * sizeof(float));
     dst_ch += lg;
-    // C_r
     std::memcpy(out.data() + dst_ch * rw, full_src.data() + (fd + fg + sl.gn_begin) * rw, lg * rw * sizeof(float));
     return out;
 }
@@ -851,6 +1338,7 @@ void allocate_engine_storage(HipEngine::Impl& impl) {
 
     const std::uint32_t H = c.hidden;
     const std::uint32_t V = c.vocab;
+    const std::uint32_t local_V = impl.tp.local_vocab;
     const WeightFormat req_fmt = impl.options.weight_format;
 
     std::uint64_t weight_bytes = 0ULL;
@@ -864,53 +1352,68 @@ void allocate_engine_storage(HipEngine::Impl& impl) {
     };
     auto alloc_w_matrix = [&](std::uint32_t out_dim, std::uint32_t in_dim, WeightFormat fmt_req) -> MatrixWeight {
         const WeightFormat eff = hip_detail::effective_weight_format(fmt_req, in_dim);
-        const std::size_t rb = hip_detail::matrix_row_bytes(eff, in_dim);
-        const std::size_t tb = static_cast<std::size_t>(out_dim) * rb;
-        weight_bytes += tb;
+        const std::size_t rb = hip_detail::matrix_data_row_bytes(eff, in_dim);
+        const std::size_t se = hip_detail::matrix_scale_row_elems(eff, in_dim);
+        const std::size_t data_bytes = static_cast<std::size_t>(out_dim) * rb;
+        const std::size_t scale_elems = static_cast<std::size_t>(out_dim) * se;
+        const std::size_t scale_bytes = scale_elems * sizeof(std::uint16_t);
+        weight_bytes += data_bytes + scale_bytes;
         return MatrixWeight{
-            static_cast<std::uint8_t*>(impl.alloc_device(tb)),
+            static_cast<std::uint8_t*>(impl.alloc_device(data_bytes)),
+            scale_elems ? impl.alloc_device_typed<std::uint16_t>(scale_elems) : nullptr,
             out_dim,
             in_dim,
             eff,
             rb,
-            tb,
+            se,
+            data_bytes + scale_bytes,
         };
     };
     auto alloc_w_expert_bank = [&](std::uint32_t num_experts, std::uint32_t out_dim, std::uint32_t in_dim,
                                    WeightFormat fmt_req) -> ExpertBankWeight {
         const WeightFormat eff = hip_detail::effective_weight_format(fmt_req, in_dim);
-        const std::size_t rb = hip_detail::matrix_row_bytes(eff, in_dim);
+        const std::size_t rb = hip_detail::matrix_data_row_bytes(eff, in_dim);
+        const std::size_t se = hip_detail::matrix_scale_row_elems(eff, in_dim);
         const std::size_t eb = static_cast<std::size_t>(out_dim) * rb;
-        const std::size_t tb = static_cast<std::size_t>(num_experts) * eb;
-        weight_bytes += tb;
+        const std::size_t ese = static_cast<std::size_t>(out_dim) * se;
+        const std::size_t data_bytes = static_cast<std::size_t>(num_experts) * eb;
+        const std::size_t scale_elems = static_cast<std::size_t>(num_experts) * ese;
+        const std::size_t scale_bytes = scale_elems * sizeof(std::uint16_t);
+        weight_bytes += data_bytes + scale_bytes;
         return ExpertBankWeight{
-            static_cast<std::uint8_t*>(impl.alloc_device(tb)),
+            static_cast<std::uint8_t*>(impl.alloc_device(data_bytes)),
+            scale_elems ? impl.alloc_device_typed<std::uint16_t>(scale_elems) : nullptr,
             num_experts,
             out_dim,
             in_dim,
             eff,
             rb,
+            se,
             eb,
-            tb,
+            ese,
+            data_bytes + scale_bytes,
         };
     };
 
-    // Global weights (embeddings in BF16; lm_head BF16 unless quantize_lm_head requested)
+    // Global weights (embeddings in BF16; lm_head BF16 unless quantize_lm_head requested; vocab-sharded when TP2 enabled)
     impl.embeddings = alloc_w_u16(static_cast<std::size_t>(V) * H);
     impl.norm_f = alloc_w_u16(H);
     const WeightFormat lm_head_fmt = impl.options.quantize_lm_head ? req_fmt : WeightFormat::bf16;
     if (c.tie_word_embeddings && hip_detail::effective_weight_format(lm_head_fmt, H) == WeightFormat::bf16) {
+        const std::size_t row_off = static_cast<std::size_t>(impl.tp.vocab_begin) * H;
         impl.lm_head = MatrixWeight{
-            reinterpret_cast<std::uint8_t*>(impl.embeddings),
-            V,
+            reinterpret_cast<std::uint8_t*>(impl.embeddings + row_off),
+            nullptr,
+            local_V,
             H,
             WeightFormat::bf16,
             static_cast<std::size_t>(H) * 2U,
-            static_cast<std::size_t>(V) * H * 2U,
+            0U,
+            static_cast<std::size_t>(local_V) * H * 2U,
         };
         impl.lm_head_owned = false;
     } else {
-        impl.lm_head = alloc_w_matrix(V, H, lm_head_fmt);
+        impl.lm_head = alloc_w_matrix(local_V, H, lm_head_fmt);
         impl.lm_head_owned = true;
     }
 
@@ -1007,10 +1510,18 @@ void allocate_engine_storage(HipEngine::Impl& impl) {
 
     impl.d_h = alloc_ws_f32(chunk_sz * H);
     if (impl.tp.world_size > 1U) {
-        impl.d_tp_partial = alloc_ws_f32(chunk_sz * H);
+        impl.d_tp_partial = alloc_ws_f32(chunk_sz * H + 256U);
     }
     impl.d_normed_f32 = alloc_ws_f32(chunk_sz * H);
-    impl.d_normed_bf16 = alloc_ws_u16(chunk_sz * H);
+    impl.d_normed_16 = alloc_ws_u16(chunk_sz * H);
+    impl.d_normed_f16_lm = impl.d_normed_16;
+
+    const std::size_t max_act_w = std::max<std::size_t>({
+        static_cast<std::size_t>(H),
+        pat.mamba_count() > 0U ? static_cast<std::size_t>(impl.tp.mamba_local.d_inner()) : 0U,
+        pat.attention_count() > 0U ? static_cast<std::size_t>(impl.tp.local_q_w) : 0U,
+    });
+    impl.d_act_16 = alloc_ws_u16(chunk_sz * max_act_w);
 
     if (pat.mamba_count() > 0U) {
         const auto& loc = impl.tp.mamba_local;
@@ -1026,8 +1537,6 @@ void allocate_engine_storage(HipEngine::Impl& impl) {
         impl.d_attn_qkv_f32 = alloc_ws_f32(chunk_sz * impl.tp.local_qkv_w);
         impl.d_attn_q_f32 = alloc_ws_f32(chunk_sz * impl.tp.local_q_w);
         impl.d_attn_out_f32 = alloc_ws_f32(chunk_sz * impl.tp.local_q_w);
-        // Reserve split-K workspace for dense_flash_prefill (up to 8 splits when chunk is small & ctx is long).
-        // Per split-row-head: (head_dim + 2) floats. Cap at 32 MiB so workspace stays modest.
         const std::size_t max_ws_floats = static_cast<std::size_t>(8U) * 1024U * 1024U;
         const std::size_t need_floats = std::min<std::size_t>(
             max_ws_floats, static_cast<std::size_t>(8U) * chunk_sz * impl.tp.local_q_heads * (c.head_dim + 2U));
@@ -1041,19 +1550,25 @@ void allocate_engine_storage(HipEngine::Impl& impl) {
         impl.d_topk_ids = alloc_ws_u32(chunk_sz * K);
         impl.d_topk_weights = alloc_ws_f32(chunk_sz * K);
         if (c.n_shared_experts > 0U) {
-            impl.d_shared_act_f32 = alloc_ws_f32(chunk_sz * impl.tp.local_shared_inter);
-            impl.d_shared_act_bf16 = alloc_ws_u16(chunk_sz * impl.tp.local_shared_inter);
+            impl.d_shared_act_f32 = alloc_ws_f32(impl.tp.local_shared_inter);
+            impl.d_shared_act_16 = alloc_ws_u16(chunk_sz * impl.tp.local_shared_inter);
         }
         impl.d_routed_decode_act = alloc_ws_f32(K * impl.tp.local_moe_inter);
+        impl.d_routed_decode_act_16 = alloc_ws_u16(K * impl.tp.local_moe_inter);
         impl.d_sorted_tok_idx = alloc_ws_u32(chunk_sz * K);
         impl.d_tok_to_sorted = alloc_ws_u32(chunk_sz * K);
-        impl.d_moe_gathered_x = alloc_ws_u16(chunk_sz * K * H);
-        impl.d_moe_up_f32 = alloc_ws_f32(chunk_sz * K * impl.tp.local_moe_inter);
-        impl.d_moe_act_bf16 = alloc_ws_u16(chunk_sz * K * impl.tp.local_moe_inter);
+        const std::size_t max_tiles = chunk_sz * K + impl.tp.local_n_experts;
+        impl.d_moe_tiles = static_cast<MoeTileDesc*>(alloc_ws_raw(max_tiles * sizeof(MoeTileDesc)));
+        impl.d_moe_act_16 = alloc_ws_u16(chunk_sz * K * impl.tp.local_moe_inter);
         impl.d_moe_down_f32 = alloc_ws_f32(chunk_sz * K * H);
     }
 
-    impl.d_logits = alloc_ws_f32(V);
+    impl.d_logits = alloc_ws_f32(local_V);
+    if (impl.tp.lm_head_sharded) {
+        impl.d_logits_peer = alloc_ws_f32(local_V);
+        impl.d_argmax_pair = static_cast<ArgmaxPair*>(alloc_ws_raw(sizeof(ArgmaxPair)));
+        impl.d_argmax_pair_peer = static_cast<ArgmaxPair*>(alloc_ws_raw(sizeof(ArgmaxPair)));
+    }
     impl.d_argmax_vals = alloc_ws_f32(256U);
     impl.d_argmax_ids = alloc_ws_u32(256U);
     impl.d_out_token = alloc_ws_u32(1U);
@@ -1065,45 +1580,80 @@ void allocate_engine_storage(HipEngine::Impl& impl) {
     C3_HIP_CK(hipHostMalloc(reinterpret_cast<void**>(&impl.h_pinned_out_token), sizeof(std::uint32_t), 0U));
     if (pat.moe_count() > 0U) {
         const std::size_t tk_bytes = chunk_sz * K * sizeof(std::uint32_t);
+        const std::size_t tile_bytes = (chunk_sz * K + impl.tp.local_n_experts) * sizeof(MoeTileDesc);
         C3_HIP_CK(hipHostMalloc(reinterpret_cast<void**>(&impl.h_pinned_topk_ids), tk_bytes, 0U));
         C3_HIP_CK(hipHostMalloc(reinterpret_cast<void**>(&impl.h_pinned_sorted_tok_idx), tk_bytes, 0U));
         C3_HIP_CK(hipHostMalloc(reinterpret_cast<void**>(&impl.h_pinned_tok_to_sorted), tk_bytes, 0U));
+        C3_HIP_CK(hipHostMalloc(reinterpret_cast<void**>(&impl.h_pinned_moe_tiles), tile_bytes, 0U));
     }
 }
 
 template <GemvEpilogue Epilogue>
-hipError_t dispatch_matrix_gemv_epilogue(const MatrixWeight& weight, const float* x, float* y, hipStream_t stream) {
-    const std::uint32_t blocks = (weight.out_dim + 3U) / 4U;
-    const bool vec8_ok = ((weight.in_dim & 7U) == 0U) &&
-                         ((reinterpret_cast<std::uintptr_t>(weight.data) & 15U) == 0U) &&
-                         ((reinterpret_cast<std::uintptr_t>(x) & 15U) == 0U);
+hipError_t dispatch_matrix_gemv_epilogue(const MatrixWeight& weight, const float* x_f32, const std::uint16_t* x_f16,
+                                         float* y, hipStream_t stream) {
+    const std::uint32_t blocks_2row = (weight.out_dim + 7U) / 8U;
+    const std::uint32_t blocks_1row = (weight.out_dim + 3U) / 4U;
+
     switch (weight.format) {
-    case WeightFormat::bf16:
+    case WeightFormat::bf16: {
+        const bool vec8_ok = ((weight.in_dim & 7U) == 0U) &&
+                             ((reinterpret_cast<std::uintptr_t>(weight.data) & 15U) == 0U) &&
+                             ((reinterpret_cast<std::uintptr_t>(x_f32) & 15U) == 0U);
         if (vec8_ok) {
-            hipLaunchKernelGGL((bf16_gemv_vec8_kernel<Epilogue>), dim3(blocks), dim3(128U), 0, stream,
-                               weight.as_u16(), x, y, weight.out_dim, weight.in_dim);
+            hipLaunchKernelGGL((bf16_gemv_2row_vec8_kernel<Epilogue>), dim3(blocks_2row), dim3(128U), 0, stream,
+                               weight.as_u16(), x_f32, y, weight.out_dim, weight.in_dim);
         } else {
-            hipLaunchKernelGGL((bf16_gemv_scalar_kernel<Epilogue>), dim3(blocks), dim3(128U), 0, stream,
-                               weight.as_u16(), x, y, weight.out_dim, weight.in_dim);
+            hipLaunchKernelGGL((bf16_gemv_scalar_kernel<Epilogue>), dim3(blocks_1row), dim3(128U), 0, stream,
+                               weight.as_u16(), x_f32, y, weight.out_dim, weight.in_dim);
         }
         return hipGetLastError();
-    case WeightFormat::fp16:
-        if (vec8_ok) {
-            hipLaunchKernelGGL((fp16_gemv_vec8_kernel<Epilogue>), dim3(blocks), dim3(128U), 0, stream,
-                               weight.as_u16(), x, y, weight.out_dim, weight.in_dim);
-        } else {
-            hipLaunchKernelGGL((fp16_gemv_scalar_kernel<Epilogue>), dim3(blocks), dim3(128U), 0, stream,
-                               weight.as_u16(), x, y, weight.out_dim, weight.in_dim);
+    }
+    case WeightFormat::fp16: {
+#if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
+        if (x_f16 != nullptr && (weight.in_dim & 7U) == 0U &&
+            ((reinterpret_cast<std::uintptr_t>(weight.data) & 15U) == 0U) &&
+            ((reinterpret_cast<std::uintptr_t>(x_f16) & 15U) == 0U)) {
+            hipLaunchKernelGGL((fp16_gemv_2row_fdot2_kernel<Epilogue>), dim3(blocks_2row), dim3(128U), 0, stream,
+                               weight.as_u16(), x_f16, y, weight.out_dim, weight.in_dim);
+            return hipGetLastError();
         }
+#endif
+        hipLaunchKernelGGL((fp16_gemv_scalar_kernel<Epilogue>), dim3(blocks_1row), dim3(128U), 0, stream,
+                           weight.as_u16(), x_f32, y, weight.out_dim, weight.in_dim);
         return hipGetLastError();
-    case WeightFormat::q8_0:
-        hipLaunchKernelGGL((q8_0_gemv_kernel<Epilogue>), dim3(blocks), dim3(128U), 0, stream,
-                           weight.data, weight.row_bytes, x, y, weight.out_dim, weight.in_dim);
+    }
+    case WeightFormat::q8_0: {
+#if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
+        if (x_f16 != nullptr && (weight.in_dim & 31U) == 0U &&
+            ((reinterpret_cast<std::uintptr_t>(weight.data) & 15U) == 0U) &&
+            ((reinterpret_cast<std::uintptr_t>(x_f16) & 15U) == 0U)) {
+            hipLaunchKernelGGL((q8_0_gemv_soa_2row_fdot2_kernel<Epilogue>), dim3(blocks_2row), dim3(128U), 0, stream,
+                               weight.data, weight.scales, weight.row_bytes, weight.scale_row_elems,
+                               x_f16, y, weight.out_dim, weight.in_dim);
+            return hipGetLastError();
+        }
+#endif
+        hipLaunchKernelGGL((q8_0_gemv_soa_fallback_kernel<Epilogue>), dim3(blocks_1row), dim3(128U), 0, stream,
+                           weight.data, weight.scales, weight.row_bytes, weight.scale_row_elems,
+                           x_f32, y, weight.out_dim, weight.in_dim);
         return hipGetLastError();
-    case WeightFormat::int4:
-        hipLaunchKernelGGL((int4_gemv_kernel<Epilogue>), dim3(blocks), dim3(128U), 0, stream,
-                           weight.data, weight.row_bytes, x, y, weight.out_dim, weight.in_dim);
+    }
+    case WeightFormat::int4: {
+#if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
+        if (x_f16 != nullptr && (weight.in_dim & 31U) == 0U &&
+            ((reinterpret_cast<std::uintptr_t>(weight.data) & 15U) == 0U) &&
+            ((reinterpret_cast<std::uintptr_t>(x_f16) & 15U) == 0U)) {
+            hipLaunchKernelGGL((int4_gemv_soa_2row_fdot2_kernel<Epilogue>), dim3(blocks_2row), dim3(128U), 0, stream,
+                               weight.data, weight.scales, weight.row_bytes, weight.scale_row_elems,
+                               x_f16, y, weight.out_dim, weight.in_dim);
+            return hipGetLastError();
+        }
+#endif
+        hipLaunchKernelGGL((int4_gemv_soa_fallback_kernel<Epilogue>), dim3(blocks_1row), dim3(128U), 0, stream,
+                           weight.data, weight.scales, weight.row_bytes, weight.scale_row_elems,
+                           x_f32, y, weight.out_dim, weight.in_dim);
         return hipGetLastError();
+    }
     }
     return hipErrorInvalidValue;
 }
@@ -1129,79 +1679,85 @@ hipError_t launch_embedding_lookup_batch(const std::uint16_t* table_bf16, const 
 
 hipError_t launch_rmsnorm_bf16_gain(const float* x, const std::uint16_t* gain_bf16, float eps,
                                     std::uint32_t rows, std::uint32_t hidden,
-                                    float* out_f32, std::uint16_t* out_bf16, hipStream_t stream) {
+                                    float* out_f32, std::uint16_t* out_16, bool out_is_f16,
+                                    hipStream_t stream) {
     if (rows == 0U) return hipSuccess;
-#if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
-    // Reuse shared ops/norm/rms_bf16_rows.hpp (plain FP32 output, BF16 gain, exact 1/sqrt).
-    ::strix::ops::norm::Bf16RmsRows args{};
-    args.input = x;
-    args.scale = gain_bf16;
-    args.output = out_f32;
-    args.rows = rows;
-    args.width = hidden;
-    args.input_row = hidden;
-    args.output_row = hidden;
-    if (const hipError_t err =
-            ::strix::ops::norm::enqueue_rms_bf16_rows<::strix::ops::norm::Bf16ScaleSqrtDivPlainTraits>(
-                args, eps, ::strix::ops::norm::RmsRowsReduction::parallel, stream);
-        err != hipSuccess) {
-        return err;
-    }
-    if (out_bf16 != nullptr) {
-        return launch_f32_to_bf16(out_f32, out_bf16, static_cast<std::size_t>(rows) * hidden, stream);
-    }
-    return hipSuccess;
-#else
     constexpr std::uint32_t kThreads = 256U;
-    hipLaunchKernelGGL(rmsnorm_bf16_gain_fallback_kernel, dim3(rows), dim3(kThreads), 0, stream,
-                       x, gain_bf16, eps, rows, hidden, out_f32, out_bf16);
+    if (out_16 == nullptr) {
+        hipLaunchKernelGGL((rmsnorm_bf16_gain_kernel<false, false>), dim3(rows), dim3(kThreads), 0, stream,
+                           x, gain_bf16, eps, rows, hidden, out_f32, nullptr);
+    } else if (out_is_f16) {
+        hipLaunchKernelGGL((rmsnorm_bf16_gain_kernel<true, true>), dim3(rows), dim3(kThreads), 0, stream,
+                           x, gain_bf16, eps, rows, hidden, out_f32, out_16);
+    } else {
+        hipLaunchKernelGGL((rmsnorm_bf16_gain_kernel<true, false>), dim3(rows), dim3(kThreads), 0, stream,
+                           x, gain_bf16, eps, rows, hidden, out_f32, out_16);
+    }
     return hipGetLastError();
-#endif
 }
 
 hipError_t launch_f32_to_bf16(const float* src, std::uint16_t* dst, std::size_t count, hipStream_t stream) {
     if (count == 0U) return hipSuccess;
     constexpr std::uint32_t kThreads = 256U;
+    const std::size_t work = ((count & 3U) == 0U) ? (count >> 2U) : count;
     const std::uint32_t blocks =
-        static_cast<std::uint32_t>(std::min<std::size_t>((count + kThreads - 1U) / kThreads, 65535U));
-    hipLaunchKernelGGL(f32_to_bf16_kernel, dim3(blocks), dim3(kThreads), 0, stream, src, dst, count);
+        static_cast<std::uint32_t>(std::min<std::size_t>((work + kThreads - 1U) / kThreads, 65535U));
+    hipLaunchKernelGGL((f32_to_16_kernel<false>), dim3(blocks), dim3(kThreads), 0, stream, src, dst, count);
+    return hipGetLastError();
+}
+
+hipError_t launch_f32_to_f16(const float* src, std::uint16_t* dst, std::size_t count, hipStream_t stream) {
+    if (count == 0U) return hipSuccess;
+    constexpr std::uint32_t kThreads = 256U;
+    const std::size_t work = ((count & 3U) == 0U) ? (count >> 2U) : count;
+    const std::uint32_t blocks =
+        static_cast<std::uint32_t>(std::min<std::size_t>((work + kThreads - 1U) / kThreads, 65535U));
+    hipLaunchKernelGGL((f32_to_16_kernel<true>), dim3(blocks), dim3(kThreads), 0, stream, src, dst, count);
     return hipGetLastError();
 }
 
 hipError_t launch_add_f32_inplace(float* dst, const float* src, std::size_t count, hipStream_t stream) {
     if (count == 0U) return hipSuccess;
     constexpr std::uint32_t kThreads = 256U;
+    const std::size_t work = ((count & 3U) == 0U) ? (count >> 2U) : count;
     const std::uint32_t blocks =
-        static_cast<std::uint32_t>(std::min<std::size_t>((count + kThreads - 1U) / kThreads, 65535U));
+        static_cast<std::uint32_t>(std::min<std::size_t>((work + kThreads - 1U) / kThreads, 65535U));
     hipLaunchKernelGGL(add_f32_inplace_kernel, dim3(blocks), dim3(kThreads), 0, stream, dst, src, count);
     return hipGetLastError();
 }
 
-hipError_t launch_matrix_gemv(const MatrixWeight& weight, const float* x, float* y,
-                              GemvEpilogue epilogue, hipStream_t stream) {
+hipError_t launch_matrix_gemv(const MatrixWeight& weight, const float* x_f32, const std::uint16_t* x_f16,
+                              float* y, GemvEpilogue epilogue, hipStream_t stream) {
     if (weight.out_dim == 0U) return hipSuccess;
     switch (epilogue) {
     case GemvEpilogue::none:
-        return dispatch_matrix_gemv_epilogue<GemvEpilogue::none>(weight, x, y, stream);
+        return dispatch_matrix_gemv_epilogue<GemvEpilogue::none>(weight, x_f32, x_f16, y, stream);
     case GemvEpilogue::add_inplace:
-        return dispatch_matrix_gemv_epilogue<GemvEpilogue::add_inplace>(weight, x, y, stream);
+        return dispatch_matrix_gemv_epilogue<GemvEpilogue::add_inplace>(weight, x_f32, x_f16, y, stream);
     case GemvEpilogue::relu2:
-        return dispatch_matrix_gemv_epilogue<GemvEpilogue::relu2>(weight, x, y, stream);
+        return dispatch_matrix_gemv_epilogue<GemvEpilogue::relu2>(weight, x_f32, x_f16, y, stream);
     }
     return hipErrorInvalidValue;
 }
 
-hipError_t launch_argmax_f32(const float* logits, std::uint32_t vocab,
+hipError_t launch_argmax_f32(const float* logits, std::uint32_t local_vocab, std::uint32_t id_offset,
                              float* partial_vals, std::uint32_t* partial_ids,
-                             std::uint32_t* out_id, hipStream_t stream) {
+                             std::uint32_t* out_id, ArgmaxPair* out_pair, hipStream_t stream) {
     constexpr std::uint32_t kThreads = 256U;
     const std::uint32_t blocks =
-        std::min<std::uint32_t>(256U, std::max<std::uint32_t>(1U, (vocab + kThreads - 1U) / kThreads));
+        std::min<std::uint32_t>(256U, std::max<std::uint32_t>(1U, (local_vocab + kThreads - 1U) / kThreads));
     hipLaunchKernelGGL(argmax_stage1_kernel, dim3(blocks), dim3(kThreads), 0, stream,
-                       logits, vocab, partial_vals, partial_ids);
+                       logits, local_vocab, id_offset, partial_vals, partial_ids);
     if (const hipError_t err = hipGetLastError(); err != hipSuccess) return err;
     hipLaunchKernelGGL(argmax_stage2_kernel, dim3(1U), dim3(32U), 0, stream,
-                       partial_vals, partial_ids, blocks, out_id);
+                       partial_vals, partial_ids, blocks, out_id, out_pair);
+    return hipGetLastError();
+}
+
+hipError_t launch_argmax_pair_reduce(const ArgmaxPair* local_pair, const ArgmaxPair* peer_pair,
+                                     std::uint32_t* out_id, hipStream_t stream) {
+    hipLaunchKernelGGL(argmax_pair_reduce_kernel, dim3(1U), dim3(32U), 0, stream,
+                       local_pair, peer_pair, out_id);
     return hipGetLastError();
 }
 
@@ -1214,6 +1770,12 @@ hipError_t launch_moe_router_topk_from_logits(const float* router_logits, const 
                                               hipStream_t stream) {
     if (rows == 0U) return hipSuccess;
     if (n_experts > 512U || top_k > 16U) return hipErrorInvalidValue;
+    if ((n_group <= 1U || topk_group >= n_group) && n_experts <= 128U) {
+        hipLaunchKernelGGL(moe_router_topk_wave32_kernel, dim3(rows), dim3(32U), 0, stream,
+                           router_logits, router_bias, rows, n_experts, top_k,
+                           norm_topk_prob, routed_scaling_factor, out_ids, out_weights);
+        return hipGetLastError();
+    }
     hipLaunchKernelGGL(moe_router_topk_from_logits_kernel, dim3(rows), dim3(128U), 0, stream,
                        router_logits, router_bias, rows, n_experts, top_k, n_group, topk_group,
                        norm_topk_prob, routed_scaling_factor, out_ids, out_weights);
@@ -1233,11 +1795,18 @@ void invalidate_decode_graph(HipEngine::Impl& impl) noexcept {
 }
 
 void tp_all_reduce_and_add(HipEngine::Impl& impl, std::uint32_t rows, std::uint32_t layer_idx,
-                           std::uint32_t tag_kind) {
+                           std::uint32_t tag_kind, bool has_next_layer) {
     const std::size_t count = static_cast<std::size_t>(rows) * impl.config.hidden;
-    impl.options.all_reduce(impl.d_tp_partial, count, static_cast<void*>(impl.stream), layer_idx, tag_kind);
-    ++impl.stats.all_reduces;
-    C3_HIP_CK(launch_add_f32_inplace(impl.d_h, impl.d_tp_partial, count, impl.stream));
+    const std::size_t next_count = has_next_layer ? count : 0U;
+    if (impl.options.all_reduce_add) {
+        impl.options.all_reduce_add(impl.d_tp_partial, impl.d_h, count, next_count,
+                                    static_cast<void*>(impl.stream), layer_idx, tag_kind);
+        ++impl.stats.all_reduces;
+    } else {
+        impl.options.all_reduce(impl.d_tp_partial, count, static_cast<void*>(impl.stream), layer_idx, tag_kind);
+        ++impl.stats.all_reduces;
+        C3_HIP_CK(launch_add_f32_inplace(impl.d_h, impl.d_tp_partial, count, impl.stream));
+    }
 }
 
 }  // namespace hip_detail
@@ -1340,6 +1909,8 @@ std::unique_ptr<HipEngine> HipEngine::load_safetensors(const std::filesystem::pa
 
     std::size_t loaded_tensors = 0U;
     std::vector<std::byte> host_buf;
+    std::vector<std::uint16_t> host_bf16_stage;
+    DeviceScratchBuf gpu_scratch;
 
     for (std::size_t si = 0U; si < shards.size(); ++si) {
         std::shared_ptr<const weight::Source> src;
@@ -1368,7 +1939,6 @@ std::unique_ptr<HipEngine> HipEngine::load_safetensors(const std::filesystem::pa
             using C = weight::NemotronHComponent;
             const auto comp = canon->component;
 
-            // Under EP2 expert sharding, skip reading experts that belong to another rank.
             if ((comp == C::moe_expert_up || comp == C::moe_expert_down) &&
                 tp.world_size > 1U && tp.moe_strategy == MoeTpStrategy::ep_experts) {
                 const auto e = static_cast<std::uint32_t>(canon->expert);
@@ -1387,15 +1957,17 @@ std::unique_ptr<HipEngine> HipEngine::load_safetensors(const std::filesystem::pa
                 upload_bf16_vec_from_wire(impl->embeddings, host_buf, t.wire_dtype,
                                           static_cast<std::size_t>(V) * H, impl->stream);
                 if (c.tie_word_embeddings && impl->lm_head_owned) {
-                    upload_matrix_slice_from_wire(impl->lm_head, 0U, host_buf, t.wire_dtype, V, H, 0U, V, 0U, H,
-                                                  impl->stream);
+                    upload_matrix_slice_from_wire(impl->lm_head, 0U, host_buf, t.wire_dtype, V, H,
+                                                  tp.vocab_begin, tp.local_vocab, 0U, H,
+                                                  gpu_scratch, host_bf16_stage, impl->stream);
                 }
             } else if (comp == C::output_norm) {
                 upload_bf16_vec_from_wire(impl->norm_f, host_buf, t.wire_dtype, H, impl->stream);
             } else if (comp == C::lm_head) {
                 if (!c.tie_word_embeddings) {
-                    upload_matrix_slice_from_wire(impl->lm_head, 0U, host_buf, t.wire_dtype, V, H, 0U, V, 0U, H,
-                                                  impl->stream);
+                    upload_matrix_slice_from_wire(impl->lm_head, 0U, host_buf, t.wire_dtype, V, H,
+                                                  tp.vocab_begin, tp.local_vocab, 0U, H,
+                                                  gpu_scratch, host_bf16_stage, impl->stream);
                 }
             } else {
                 const auto layer = static_cast<std::uint32_t>(canon->layer);
@@ -1408,13 +1980,14 @@ std::unique_ptr<HipEngine> HipEngine::load_safetensors(const std::filesystem::pa
                     upload_bf16_vec_from_wire(ld.norm_weight, host_buf, t.wire_dtype, H, impl->stream);
                     break;
                 case C::ssm_in:
-                    upload_mamba_in_proj_from_wire(ld.mamba.in_proj, host_buf, t.wire_dtype, tp, H, impl->stream);
+                    upload_mamba_in_proj_from_wire(ld.mamba.in_proj, host_buf, t.wire_dtype, tp, H,
+                                                   gpu_scratch, host_bf16_stage, impl->stream);
                     break;
                 case C::ssm_out:
                     upload_matrix_slice_from_wire(ld.mamba.out_proj, 0U, host_buf, t.wire_dtype,
                                                   H, tp.mamba_full.d_inner(),
                                                   0U, H, tp.mamba_slice.d_inner_begin, tp.mamba_local.d_inner(),
-                                                  impl->stream);
+                                                  gpu_scratch, host_bf16_stage, impl->stream);
                     break;
                 case C::ssm_conv1d_weight: {
                     const auto full = decode_wire_to_f32(
@@ -1439,7 +2012,6 @@ std::unique_ptr<HipEngine> HipEngine::load_safetensors(const std::filesystem::pa
                     break;
                 }
                 case C::ssm_a: {
-                    // mamba2_{step,chunk}_hip expects raw A_log (computes -expf(a_log) internally).
                     const auto full = decode_wire_to_f32(host_buf, t.wire_dtype, c.mamba_num_heads);
                     upload_f32(ld.mamba.a_log,
                                std::span<const float>(full).subspan(tp.mamba_slice.head_begin, tp.mamba_local.local_heads),
@@ -1463,22 +2035,26 @@ std::unique_ptr<HipEngine> HipEngine::load_safetensors(const std::filesystem::pa
                 case C::attn_q:
                     upload_matrix_slice_from_wire(ld.attn.qkv_proj, 0U, host_buf, t.wire_dtype,
                                                   c.attn_q_width(), H,
-                                                  tp.q_head_begin * c.head_dim, tp.local_q_w, 0U, H, impl->stream);
+                                                  tp.q_head_begin * c.head_dim, tp.local_q_w, 0U, H,
+                                                  gpu_scratch, host_bf16_stage, impl->stream);
                     break;
                 case C::attn_k:
                     upload_matrix_slice_from_wire(ld.attn.qkv_proj, tp.local_q_w, host_buf, t.wire_dtype,
                                                   c.attn_kv_width(), H,
-                                                  tp.kv_head_begin * c.head_dim, tp.local_kv_w, 0U, H, impl->stream);
+                                                  tp.kv_head_begin * c.head_dim, tp.local_kv_w, 0U, H,
+                                                  gpu_scratch, host_bf16_stage, impl->stream);
                     break;
                 case C::attn_v:
                     upload_matrix_slice_from_wire(ld.attn.qkv_proj, tp.local_q_w + tp.local_kv_w, host_buf, t.wire_dtype,
                                                   c.attn_kv_width(), H,
-                                                  tp.kv_head_begin * c.head_dim, tp.local_kv_w, 0U, H, impl->stream);
+                                                  tp.kv_head_begin * c.head_dim, tp.local_kv_w, 0U, H,
+                                                  gpu_scratch, host_bf16_stage, impl->stream);
                     break;
                 case C::attn_o:
                     upload_matrix_slice_from_wire(ld.attn.o_proj, 0U, host_buf, t.wire_dtype,
                                                   H, c.attn_q_width(),
-                                                  0U, H, tp.q_head_begin * c.head_dim, tp.local_q_w, impl->stream);
+                                                  0U, H, tp.q_head_begin * c.head_dim, tp.local_q_w,
+                                                  gpu_scratch, host_bf16_stage, impl->stream);
                     break;
                 case C::moe_router: {
                     const auto f = decode_wire_to_f32(host_buf, t.wire_dtype,
@@ -1494,25 +2070,29 @@ std::unique_ptr<HipEngine> HipEngine::load_safetensors(const std::filesystem::pa
                 case C::moe_shared_up:
                     upload_matrix_slice_from_wire(ld.moe.shared_up, 0U, host_buf, t.wire_dtype,
                                                   c.shared_intermediate_size, H,
-                                                  tp.shared_inter_begin, tp.local_shared_inter, 0U, H, impl->stream);
+                                                  tp.shared_inter_begin, tp.local_shared_inter, 0U, H,
+                                                  gpu_scratch, host_bf16_stage, impl->stream);
                     break;
                 case C::moe_shared_down:
                     upload_matrix_slice_from_wire(ld.moe.shared_down, 0U, host_buf, t.wire_dtype,
                                                   H, c.shared_intermediate_size,
-                                                  0U, H, tp.shared_inter_begin, tp.local_shared_inter, impl->stream);
+                                                  0U, H, tp.shared_inter_begin, tp.local_shared_inter,
+                                                  gpu_scratch, host_bf16_stage, impl->stream);
                     break;
                 case C::moe_expert_up: {
                     const auto local_e = static_cast<std::uint32_t>(canon->expert) - tp.expert_begin;
                     upload_matrix_slice_from_wire(ld.moe.experts_up.expert_view(local_e), 0U, host_buf, t.wire_dtype,
                                                   c.moe_intermediate_size, H,
-                                                  tp.moe_inter_begin, tp.local_moe_inter, 0U, H, impl->stream);
+                                                  tp.moe_inter_begin, tp.local_moe_inter, 0U, H,
+                                                  gpu_scratch, host_bf16_stage, impl->stream);
                     break;
                 }
                 case C::moe_expert_down: {
                     const auto local_e = static_cast<std::uint32_t>(canon->expert) - tp.expert_begin;
                     upload_matrix_slice_from_wire(ld.moe.experts_down.expert_view(local_e), 0U, host_buf, t.wire_dtype,
                                                   H, c.moe_intermediate_size,
-                                                  0U, H, tp.moe_inter_begin, tp.local_moe_inter, impl->stream);
+                                                  0U, H, tp.moe_inter_begin, tp.local_moe_inter,
+                                                  gpu_scratch, host_bf16_stage, impl->stream);
                     break;
                 }
                 default:
@@ -1542,9 +2122,10 @@ std::unique_ptr<HipEngine> HipEngine::load_safetensors(const std::filesystem::pa
 
     if (!options.quiet) {
         std::fprintf(stderr,
-                     "[cascade3-hip r%u/%u %s] ready on GPU %d (%s, %s, %d CUs): %.2f GiB weights, "
+                     "[cascade3-hip r%u/%u %s%s] ready on GPU %d (%s, %s, %d CUs): %.2f GiB weights, "
                      "%.1f MiB state, %.1f MiB ws in %.2f s\n",
                      engine->rank(), engine->world_size(), weight_format_name(engine->stats().weight_format),
+                     engine->impl_->tp.lm_head_sharded ? " lm_tp" : "",
                      options.device_index, engine->stats().device_name.c_str(),
                      engine->stats().gcn_arch_name.c_str(), engine->stats().compute_units,
                      static_cast<double>(engine->stats().weight_bytes) / (1024.0 * 1024.0 * 1024.0),
@@ -1572,9 +2153,11 @@ std::unique_ptr<HipEngine> HipEngine::from_host_weights(const Config& config,
     upload_bf16_vec_from_f32(impl->embeddings, weights.embeddings, impl->stream);
     upload_bf16_vec_from_f32(impl->norm_f, weights.norm_f, impl->stream);
     if (!c.tie_word_embeddings) {
-        upload_matrix_slice_from_f32(impl->lm_head, 0U, weights.lm_head, V, H, 0U, V, 0U, H, impl->stream);
+        upload_matrix_slice_from_f32(impl->lm_head, 0U, weights.lm_head, V, H,
+                                     tp.vocab_begin, tp.local_vocab, 0U, H, impl->stream);
     } else if (impl->lm_head_owned) {
-        upload_matrix_slice_from_f32(impl->lm_head, 0U, weights.embeddings, V, H, 0U, V, 0U, H, impl->stream);
+        upload_matrix_slice_from_f32(impl->lm_head, 0U, weights.embeddings, V, H,
+                                     tp.vocab_begin, tp.local_vocab, 0U, H, impl->stream);
     }
 
     for (std::uint32_t l = 0U; l < c.layers; ++l) {
@@ -1691,8 +2274,22 @@ void HipEngine::copy_last_logits(std::span<float> dst) const {
         throw std::invalid_argument("nemotron_cascade3 HIP: copy_last_logits size mismatch");
     }
     C3_HIP_CK(hipSetDevice(impl_->options.device_index));
-    C3_HIP_CK(hipMemcpyAsync(dst.data(), impl_->d_logits, dst.size() * sizeof(float),
-                             hipMemcpyDeviceToHost, impl_->stream));
+    if (!impl_->tp.lm_head_sharded) {
+        C3_HIP_CK(hipMemcpyAsync(dst.data(), impl_->d_logits, dst.size() * sizeof(float),
+                                 hipMemcpyDeviceToHost, impl_->stream));
+        C3_HIP_CK(hipStreamSynchronize(impl_->stream));
+        return;
+    }
+
+    const std::size_t half_elems = impl_->tp.local_vocab;
+    const std::size_t half_bytes = half_elems * sizeof(float);
+    impl_->options.exchange_bytes(impl_->d_logits, impl_->d_logits_peer, half_bytes,
+                                  static_cast<void*>(impl_->stream), impl_->config.layers,
+                                  hip_detail::kExchangeTagLogits);
+    const float* low_dev = (impl_->tp.rank == 0U) ? impl_->d_logits : impl_->d_logits_peer;
+    const float* high_dev = (impl_->tp.rank == 0U) ? impl_->d_logits_peer : impl_->d_logits;
+    C3_HIP_CK(hipMemcpyAsync(dst.data(), low_dev, half_bytes, hipMemcpyDeviceToHost, impl_->stream));
+    C3_HIP_CK(hipMemcpyAsync(dst.data() + half_elems, high_dev, half_bytes, hipMemcpyDeviceToHost, impl_->stream));
     C3_HIP_CK(hipStreamSynchronize(impl_->stream));
 }
 

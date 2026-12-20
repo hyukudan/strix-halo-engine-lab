@@ -14,275 +14,483 @@ __global__ void set_decode_scalars_kernel(std::uint32_t* __restrict__ d_tok, std
     d_pos[0] = pos;
 }
 
-__global__ __launch_bounds__(128) void fp32_router_gemv_kernel(const float* __restrict__ weight,
-                                                               const float* __restrict__ x,
-                                                               float* __restrict__ y,
-                                                               std::uint32_t n_experts,
-                                                               std::uint32_t hidden) {
+// 2-row/Wave32 exact FP32 router GEMV (halves x reads across 128 experts).
+__global__ __launch_bounds__(128) void fp32_router_gemv_2row_kernel(const float* __restrict__ weight,
+                                                                    const float* __restrict__ x,
+                                                                    float* __restrict__ y,
+                                                                    std::uint32_t n_experts,
+                                                                    std::uint32_t hidden) {
     const std::uint32_t wave = static_cast<std::uint32_t>(threadIdx.x) >> 5U;
     const std::uint32_t lane = static_cast<std::uint32_t>(threadIdx.x) & 31U;
-    const std::uint32_t row = static_cast<std::uint32_t>(blockIdx.x) * 4U + wave;
-    if (row >= n_experts) return;
+    const std::uint32_t row0 = (static_cast<std::uint32_t>(blockIdx.x) * 4U + wave) * 2U;
+    if (row0 >= n_experts) return;
+    const bool has_r1 = (row0 + 1U < n_experts);
 
-    const float* w_row = weight + static_cast<std::size_t>(row) * hidden;
-    float acc = 0.0f;
+    const float* w0 = weight + static_cast<std::size_t>(row0) * hidden;
+    const float* w1 = has_r1 ? (weight + static_cast<std::size_t>(row0 + 1U) * hidden) : w0;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
     if ((hidden & 3U) == 0U) {
-        const float4* w4 = reinterpret_cast<const float4*>(w_row);
+        const float4* w0_4 = reinterpret_cast<const float4*>(w0);
+        const float4* w1_4 = reinterpret_cast<const float4*>(w1);
         const float4* x4 = reinterpret_cast<const float4*>(x);
         const std::uint32_t chunks = hidden >> 2U;
         for (std::uint32_t c = lane; c < chunks; c += 32U) {
-            const float4 wv = w4[c];
             const float4 xv = x4[c];
-            acc = fmaf(wv.x, xv.x, acc);
-            acc = fmaf(wv.y, xv.y, acc);
-            acc = fmaf(wv.z, xv.z, acc);
-            acc = fmaf(wv.w, xv.w, acc);
+            const float4 v0 = w0_4[c];
+            acc0 = fmaf(v0.x, xv.x, acc0);
+            acc0 = fmaf(v0.y, xv.y, acc0);
+            acc0 = fmaf(v0.z, xv.z, acc0);
+            acc0 = fmaf(v0.w, xv.w, acc0);
+            if (has_r1) {
+                const float4 v1 = w1_4[c];
+                acc1 = fmaf(v1.x, xv.x, acc1);
+                acc1 = fmaf(v1.y, xv.y, acc1);
+                acc1 = fmaf(v1.z, xv.z, acc1);
+                acc1 = fmaf(v1.w, xv.w, acc1);
+            }
         }
     } else {
         for (std::uint32_t k = lane; k < hidden; k += 32U) {
-            acc = fmaf(w_row[k], x[k], acc);
+            const float xv = x[k];
+            acc0 = fmaf(w0[k], xv, acc0);
+            if (has_r1) acc1 = fmaf(w1[k], xv, acc1);
         }
     }
-    acc = c3_wave32_sum(acc);
-    if (lane == 0U) y[row] = acc;
+    acc0 = c3_wave32_sum(acc0);
+    if (has_r1) acc1 = c3_wave32_sum(acc1);
+    if (lane == 0U) {
+        y[row0] = acc0;
+        if (has_r1) y[row0 + 1U] = acc1;
+    }
 }
 
-// Helper: Wave32 dot product of one encoded weight row [in_dim] with FP32 vector x[in_dim].
+// ============================================================================
+// High-bandwidth 2-row/Wave32 dot helper (SoA 16B-aligned + native v_dot2_f32_f16)
+// ============================================================================
+
 template <WeightFormat Fmt>
-__device__ __forceinline__ float wave32_dot_row(const std::uint8_t* w_row, const float* x,
-                                                std::uint32_t in_dim, std::uint32_t lane) noexcept {
-    float acc = 0.0f;
+__device__ __forceinline__ void wave32_dot_2rows(const std::uint8_t* w_row0, const std::uint8_t* w_row1,
+                                                 const std::uint16_t* s_row0, const std::uint16_t* s_row1,
+                                                 bool has_r1,
+                                                 const float* x_f32, const std::uint16_t* x_f16,
+                                                 std::uint32_t in_dim, std::uint32_t lane,
+                                                 float& out0, float& out1) noexcept {
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
     if constexpr (Fmt == WeightFormat::bf16) {
-        const auto* wb = reinterpret_cast<const std::uint16_t*>(w_row);
-        if ((in_dim & 7U) == 0U && ((reinterpret_cast<std::uintptr_t>(w_row) & 15U) == 0U) &&
-            ((reinterpret_cast<std::uintptr_t>(x) & 15U) == 0U)) {
-            const uint4* wv = reinterpret_cast<const uint4*>(wb);
-            const float4* xv = reinterpret_cast<const float4*>(x);
+        const auto* wb0 = reinterpret_cast<const std::uint16_t*>(w_row0);
+        const auto* wb1 = reinterpret_cast<const std::uint16_t*>(w_row1);
+        if ((in_dim & 7U) == 0U && ((reinterpret_cast<std::uintptr_t>(wb0) & 15U) == 0U) &&
+            ((reinterpret_cast<std::uintptr_t>(x_f32) & 15U) == 0U)) {
+            const uint4* wv0 = reinterpret_cast<const uint4*>(wb0);
+            const uint4* wv1 = reinterpret_cast<const uint4*>(wb1);
+            const float4* xv = reinterpret_cast<const float4*>(x_f32);
             const std::uint32_t chunks = in_dim >> 3U;
             for (std::uint32_t c = lane; c < chunks; c += 32U) {
-                const uint4 wq = wv[c];
+                const uint4 q0 = wv0[c];
+                const uint4 q1 = has_r1 ? wv1[c] : uint4{0, 0, 0, 0};
                 const float4 x0 = xv[c * 2U + 0U];
                 const float4 x1 = xv[c * 2U + 1U];
-                acc = fmaf(c3_bf16_to_f32(static_cast<std::uint16_t>(wq.x & 0xFFFFU)), x0.x, acc);
-                acc = fmaf(c3_bf16_to_f32(static_cast<std::uint16_t>(wq.x >> 16U)), x0.y, acc);
-                acc = fmaf(c3_bf16_to_f32(static_cast<std::uint16_t>(wq.y & 0xFFFFU)), x0.z, acc);
-                acc = fmaf(c3_bf16_to_f32(static_cast<std::uint16_t>(wq.y >> 16U)), x0.w, acc);
-                acc = fmaf(c3_bf16_to_f32(static_cast<std::uint16_t>(wq.z & 0xFFFFU)), x1.x, acc);
-                acc = fmaf(c3_bf16_to_f32(static_cast<std::uint16_t>(wq.z >> 16U)), x1.y, acc);
-                acc = fmaf(c3_bf16_to_f32(static_cast<std::uint16_t>(wq.w & 0xFFFFU)), x1.z, acc);
-                acc = fmaf(c3_bf16_to_f32(static_cast<std::uint16_t>(wq.w >> 16U)), x1.w, acc);
+                acc0 = fmaf(c3_bf16_to_f32(static_cast<std::uint16_t>(q0.x & 0xFFFFU)), x0.x, acc0);
+                acc0 = fmaf(c3_bf16_to_f32(static_cast<std::uint16_t>(q0.x >> 16U)), x0.y, acc0);
+                acc0 = fmaf(c3_bf16_to_f32(static_cast<std::uint16_t>(q0.y & 0xFFFFU)), x0.z, acc0);
+                acc0 = fmaf(c3_bf16_to_f32(static_cast<std::uint16_t>(q0.y >> 16U)), x0.w, acc0);
+                acc0 = fmaf(c3_bf16_to_f32(static_cast<std::uint16_t>(q0.z & 0xFFFFU)), x1.x, acc0);
+                acc0 = fmaf(c3_bf16_to_f32(static_cast<std::uint16_t>(q0.z >> 16U)), x1.y, acc0);
+                acc0 = fmaf(c3_bf16_to_f32(static_cast<std::uint16_t>(q0.w & 0xFFFFU)), x1.z, acc0);
+                acc0 = fmaf(c3_bf16_to_f32(static_cast<std::uint16_t>(q0.w >> 16U)), x1.w, acc0);
+                if (has_r1) {
+                    acc1 = fmaf(c3_bf16_to_f32(static_cast<std::uint16_t>(q1.x & 0xFFFFU)), x0.x, acc1);
+                    acc1 = fmaf(c3_bf16_to_f32(static_cast<std::uint16_t>(q1.x >> 16U)), x0.y, acc1);
+                    acc1 = fmaf(c3_bf16_to_f32(static_cast<std::uint16_t>(q1.y & 0xFFFFU)), x0.z, acc1);
+                    acc1 = fmaf(c3_bf16_to_f32(static_cast<std::uint16_t>(q1.y >> 16U)), x0.w, acc1);
+                    acc1 = fmaf(c3_bf16_to_f32(static_cast<std::uint16_t>(q1.z & 0xFFFFU)), x1.x, acc1);
+                    acc1 = fmaf(c3_bf16_to_f32(static_cast<std::uint16_t>(q1.z >> 16U)), x1.y, acc1);
+                    acc1 = fmaf(c3_bf16_to_f32(static_cast<std::uint16_t>(q1.w & 0xFFFFU)), x1.z, acc1);
+                    acc1 = fmaf(c3_bf16_to_f32(static_cast<std::uint16_t>(q1.w >> 16U)), x1.w, acc1);
+                }
             }
         } else {
             for (std::uint32_t k = lane; k < in_dim; k += 32U) {
-                acc = fmaf(c3_bf16_to_f32(wb[k]), x[k], acc);
+                const float xv = x_f32[k];
+                acc0 = fmaf(c3_bf16_to_f32(wb0[k]), xv, acc0);
+                if (has_r1) acc1 = fmaf(c3_bf16_to_f32(wb1[k]), xv, acc1);
             }
         }
     } else if constexpr (Fmt == WeightFormat::fp16) {
-        const auto* wh = reinterpret_cast<const std::uint16_t*>(w_row);
-        if ((in_dim & 7U) == 0U && ((reinterpret_cast<std::uintptr_t>(w_row) & 15U) == 0U) &&
-            ((reinterpret_cast<std::uintptr_t>(x) & 15U) == 0U)) {
-            const uint4* wv = reinterpret_cast<const uint4*>(wh);
-            const float4* xv = reinterpret_cast<const float4*>(x);
+#if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
+        if (x_f16 != nullptr && (in_dim & 7U) == 0U &&
+            ((reinterpret_cast<std::uintptr_t>(w_row0) & 15U) == 0U) &&
+            ((reinterpret_cast<std::uintptr_t>(x_f16) & 15U) == 0U)) {
+            const uint4* wv0 = reinterpret_cast<const uint4*>(w_row0);
+            const uint4* wv1 = reinterpret_cast<const uint4*>(w_row1);
+            const uint4* xv = reinterpret_cast<const uint4*>(x_f16);
             const std::uint32_t chunks = in_dim >> 3U;
             for (std::uint32_t c = lane; c < chunks; c += 32U) {
-                const uint4 wq = wv[c];
-                const float4 x0 = xv[c * 2U + 0U];
-                const float4 x1 = xv[c * 2U + 1U];
-                acc = fmaf(c3_fp16_to_f32(static_cast<std::uint16_t>(wq.x & 0xFFFFU)), x0.x, acc);
-                acc = fmaf(c3_fp16_to_f32(static_cast<std::uint16_t>(wq.x >> 16U)), x0.y, acc);
-                acc = fmaf(c3_fp16_to_f32(static_cast<std::uint16_t>(wq.y & 0xFFFFU)), x0.z, acc);
-                acc = fmaf(c3_fp16_to_f32(static_cast<std::uint16_t>(wq.y >> 16U)), x0.w, acc);
-                acc = fmaf(c3_fp16_to_f32(static_cast<std::uint16_t>(wq.z & 0xFFFFU)), x1.x, acc);
-                acc = fmaf(c3_fp16_to_f32(static_cast<std::uint16_t>(wq.z >> 16U)), x1.y, acc);
-                acc = fmaf(c3_fp16_to_f32(static_cast<std::uint16_t>(wq.w & 0xFFFFU)), x1.z, acc);
-                acc = fmaf(c3_fp16_to_f32(static_cast<std::uint16_t>(wq.w >> 16U)), x1.w, acc);
+                const uint4 q0 = wv0[c];
+                const uint4 q1 = has_r1 ? wv1[c] : uint4{0, 0, 0, 0};
+                const uint4 xq = xv[c];
+                const auto xh0 = __builtin_bit_cast(Half2, xq.x);
+                const auto xh1 = __builtin_bit_cast(Half2, xq.y);
+                const auto xh2 = __builtin_bit_cast(Half2, xq.z);
+                const auto xh3 = __builtin_bit_cast(Half2, xq.w);
+                acc0 = c3_fdot2(__builtin_bit_cast(Half2, q0.x), xh0, acc0);
+                acc0 = c3_fdot2(__builtin_bit_cast(Half2, q0.y), xh1, acc0);
+                acc0 = c3_fdot2(__builtin_bit_cast(Half2, q0.z), xh2, acc0);
+                acc0 = c3_fdot2(__builtin_bit_cast(Half2, q0.w), xh3, acc0);
+                if (has_r1) {
+                    acc1 = c3_fdot2(__builtin_bit_cast(Half2, q1.x), xh0, acc1);
+                    acc1 = c3_fdot2(__builtin_bit_cast(Half2, q1.y), xh1, acc1);
+                    acc1 = c3_fdot2(__builtin_bit_cast(Half2, q1.z), xh2, acc1);
+                    acc1 = c3_fdot2(__builtin_bit_cast(Half2, q1.w), xh3, acc1);
+                }
             }
-        } else {
+        } else
+#endif
+        {
+            const auto* wh0 = reinterpret_cast<const std::uint16_t*>(w_row0);
+            const auto* wh1 = reinterpret_cast<const std::uint16_t*>(w_row1);
             for (std::uint32_t k = lane; k < in_dim; k += 32U) {
-                acc = fmaf(c3_fp16_to_f32(wh[k]), x[k], acc);
+                const float xv = x_f16 ? c3_fp16_to_f32(x_f16[k]) : x_f32[k];
+                acc0 = fmaf(c3_fp16_to_f32(wh0[k]), xv, acc0);
+                if (has_r1) acc1 = fmaf(c3_fp16_to_f32(wh1[k]), xv, acc1);
             }
         }
     } else if constexpr (Fmt == WeightFormat::q8_0) {
         const std::uint32_t num_blocks = in_dim >> 5U;
-        const std::uint32_t blk_lane = lane >> 2U;
-        const std::uint32_t sub = lane & 3U;
-        const float4* xv = reinterpret_cast<const float4*>(x);
-        for (std::uint32_t blk = blk_lane; blk < num_blocks; blk += 8U) {
-            const std::uint8_t* bp = w_row + static_cast<std::size_t>(blk) * kQ8_0BlockBytes;
-            std::uint16_t d_bits = 0U;
-            std::memcpy(&d_bits, bp, sizeof(d_bits));
-            const float d = c3_fp16_to_f32(d_bits);
-            std::uint32_t q_lo = 0U, q_hi = 0U;
-            std::memcpy(&q_lo, bp + 2U + sub * 8U, sizeof(q_lo));
-            std::memcpy(&q_hi, bp + 2U + sub * 8U + 4U, sizeof(q_hi));
-            const float4 x0 = xv[blk * 8U + sub * 2U + 0U];
-            const float4 x1 = xv[blk * 8U + sub * 2U + 1U];
-            float dot = 0.0f;
-            dot = fmaf(static_cast<float>(static_cast<std::int8_t>(q_lo & 0xFFU)), x0.x, dot);
-            dot = fmaf(static_cast<float>(static_cast<std::int8_t>((q_lo >> 8U) & 0xFFU)), x0.y, dot);
-            dot = fmaf(static_cast<float>(static_cast<std::int8_t>((q_lo >> 16U) & 0xFFU)), x0.z, dot);
-            dot = fmaf(static_cast<float>(static_cast<std::int8_t>((q_lo >> 24U) & 0xFFU)), x0.w, dot);
-            dot = fmaf(static_cast<float>(static_cast<std::int8_t>(q_hi & 0xFFU)), x1.x, dot);
-            dot = fmaf(static_cast<float>(static_cast<std::int8_t>((q_hi >> 8U) & 0xFFU)), x1.y, dot);
-            dot = fmaf(static_cast<float>(static_cast<std::int8_t>((q_hi >> 16U) & 0xFFU)), x1.z, dot);
-            dot = fmaf(static_cast<float>(static_cast<std::int8_t>((q_hi >> 24U) & 0xFFU)), x1.w, dot);
-            acc = fmaf(d, dot, acc);
+#if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
+        if (x_f16 != nullptr && ((reinterpret_cast<std::uintptr_t>(w_row0) & 15U) == 0U) &&
+            ((reinterpret_cast<std::uintptr_t>(x_f16) & 15U) == 0U)) {
+            const uint4* wv0 = reinterpret_cast<const uint4*>(w_row0);
+            const uint4* wv1 = reinterpret_cast<const uint4*>(w_row1);
+            const uint4* xv = reinterpret_cast<const uint4*>(x_f16);
+            const std::uint32_t half = lane & 1U;
+            for (std::uint32_t blk = lane >> 1U; blk < num_blocks; blk += 16U) {
+                const std::uint32_t c_idx = blk * 2U + half;
+                const uint4 q0 = wv0[c_idx];
+                const uint4 q1 = has_r1 ? wv1[c_idx] : uint4{0, 0, 0, 0};
+                const float d0 = c3_fp16_to_f32(s_row0[blk]);
+                const float d1 = has_r1 ? c3_fp16_to_f32(s_row1[blk]) : 0.0f;
+                const uint4 xa = xv[c_idx * 2U + 0U];
+                const uint4 xb = xv[c_idx * 2U + 1U];
+                const auto xh0 = __builtin_bit_cast(Half2, xa.x);
+                const auto xh1 = __builtin_bit_cast(Half2, xa.y);
+                const auto xh2 = __builtin_bit_cast(Half2, xa.z);
+                const auto xh3 = __builtin_bit_cast(Half2, xa.w);
+                const auto xh4 = __builtin_bit_cast(Half2, xb.x);
+                const auto xh5 = __builtin_bit_cast(Half2, xb.y);
+                const auto xh6 = __builtin_bit_cast(Half2, xb.z);
+                const auto xh7 = __builtin_bit_cast(Half2, xb.w);
+                {
+                    const std::uint32_t b0 = q0.x ^ 0x80808080U;
+                    const std::uint32_t b1 = q0.y ^ 0x80808080U;
+                    const std::uint32_t b2 = q0.z ^ 0x80808080U;
+                    const std::uint32_t b3 = q0.w ^ 0x80808080U;
+                    float dot = 0.0f;
+                    dot = c3_fdot2(c3_q8_pair_to_half2(b0, 0U), xh0, dot);
+                    dot = c3_fdot2(c3_q8_pair_to_half2(b0, 1U), xh1, dot);
+                    dot = c3_fdot2(c3_q8_pair_to_half2(b1, 0U), xh2, dot);
+                    dot = c3_fdot2(c3_q8_pair_to_half2(b1, 1U), xh3, dot);
+                    dot = c3_fdot2(c3_q8_pair_to_half2(b2, 0U), xh4, dot);
+                    dot = c3_fdot2(c3_q8_pair_to_half2(b2, 1U), xh5, dot);
+                    dot = c3_fdot2(c3_q8_pair_to_half2(b3, 0U), xh6, dot);
+                    dot = c3_fdot2(c3_q8_pair_to_half2(b3, 1U), xh7, dot);
+                    acc0 = fmaf(d0, dot, acc0);
+                }
+                if (has_r1) {
+                    const std::uint32_t b0 = q1.x ^ 0x80808080U;
+                    const std::uint32_t b1 = q1.y ^ 0x80808080U;
+                    const std::uint32_t b2 = q1.z ^ 0x80808080U;
+                    const std::uint32_t b3 = q1.w ^ 0x80808080U;
+                    float dot = 0.0f;
+                    dot = c3_fdot2(c3_q8_pair_to_half2(b0, 0U), xh0, dot);
+                    dot = c3_fdot2(c3_q8_pair_to_half2(b0, 1U), xh1, dot);
+                    dot = c3_fdot2(c3_q8_pair_to_half2(b1, 0U), xh2, dot);
+                    dot = c3_fdot2(c3_q8_pair_to_half2(b1, 1U), xh3, dot);
+                    dot = c3_fdot2(c3_q8_pair_to_half2(b2, 0U), xh4, dot);
+                    dot = c3_fdot2(c3_q8_pair_to_half2(b2, 1U), xh5, dot);
+                    dot = c3_fdot2(c3_q8_pair_to_half2(b3, 0U), xh6, dot);
+                    dot = c3_fdot2(c3_q8_pair_to_half2(b3, 1U), xh7, dot);
+                    acc1 = fmaf(d1, dot, acc1);
+                }
+            }
+        } else
+#endif
+        {
+            for (std::uint32_t blk = 0U; blk < num_blocks; ++blk) {
+                const float xv = x_f16 ? c3_fp16_to_f32(x_f16[blk * 32U + lane]) : x_f32[blk * 32U + lane];
+                acc0 = fmaf(c3_fp16_to_f32(s_row0[blk]) * static_cast<float>(static_cast<std::int8_t>(w_row0[blk * 32U + lane])), xv, acc0);
+                if (has_r1) {
+                    acc1 = fmaf(c3_fp16_to_f32(s_row1[blk]) * static_cast<float>(static_cast<std::int8_t>(w_row1[blk * 32U + lane])), xv, acc1);
+                }
+            }
         }
-    } else {  // WeightFormat::int4 (Q4_0)
+    } else {  // WeightFormat::int4 (SoA interleaved, 1 lane/block -> 16B uint4 global_load_b128!)
         const std::uint32_t num_blocks = in_dim >> 5U;
-        const std::uint32_t blk_lane = lane >> 2U;
-        const std::uint32_t sub = lane & 3U;
-        const float4* xv = reinterpret_cast<const float4*>(x);
-        for (std::uint32_t blk = blk_lane; blk < num_blocks; blk += 8U) {
-            const std::uint8_t* bp = w_row + static_cast<std::size_t>(blk) * kInt4BlockBytes;
-            std::uint16_t d_bits = 0U;
-            std::memcpy(&d_bits, bp, sizeof(d_bits));
-            const float d = c3_fp16_to_f32(d_bits);
-            std::uint32_t packed = 0U;
-            std::memcpy(&packed, bp + 2U + sub * 4U, sizeof(packed));
-            const float4 x_lo = xv[blk * 8U + sub];
-            const float4 x_hi = xv[blk * 8U + 4U + sub];
-            float dot = 0.0f;
-            dot = fmaf(static_cast<float>(static_cast<int>(packed & 0x0FU) - 8), x_lo.x, dot);
-            dot = fmaf(static_cast<float>(static_cast<int>((packed >> 4U) & 0x0FU) - 8), x_hi.x, dot);
-            dot = fmaf(static_cast<float>(static_cast<int>((packed >> 8U) & 0x0FU) - 8), x_lo.y, dot);
-            dot = fmaf(static_cast<float>(static_cast<int>((packed >> 12U) & 0x0FU) - 8), x_hi.y, dot);
-            dot = fmaf(static_cast<float>(static_cast<int>((packed >> 16U) & 0x0FU) - 8), x_lo.z, dot);
-            dot = fmaf(static_cast<float>(static_cast<int>((packed >> 20U) & 0x0FU) - 8), x_hi.z, dot);
-            dot = fmaf(static_cast<float>(static_cast<int>((packed >> 24U) & 0x0FU) - 8), x_lo.w, dot);
-            dot = fmaf(static_cast<float>(static_cast<int>((packed >> 28U) & 0x0FU) - 8), x_hi.w, dot);
-            acc = fmaf(d, dot, acc);
+#if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
+        if (x_f16 != nullptr && ((reinterpret_cast<std::uintptr_t>(w_row0) & 15U) == 0U) &&
+            ((reinterpret_cast<std::uintptr_t>(x_f16) & 15U) == 0U)) {
+            const uint4* wv0 = reinterpret_cast<const uint4*>(w_row0);
+            const uint4* wv1 = reinterpret_cast<const uint4*>(w_row1);
+            const uint4* xv = reinterpret_cast<const uint4*>(x_f16);
+            for (std::uint32_t blk = lane; blk < num_blocks; blk += 32U) {
+                const uint4 q0 = wv0[blk];
+                const uint4 q1 = has_r1 ? wv1[blk] : uint4{0, 0, 0, 0};
+                const float d0 = c3_fp16_to_f32(s_row0[blk]);
+                const float d1 = has_r1 ? c3_fp16_to_f32(s_row1[blk]) : 0.0f;
+                const uint4 x0 = xv[blk * 4U + 0U];
+                const uint4 x1 = xv[blk * 4U + 1U];
+                const uint4 x2 = xv[blk * 4U + 2U];
+                const uint4 x3 = xv[blk * 4U + 3U];
+                auto dot_u4 = [&](const uint4& q) -> float {
+                    float dot = 0.0f;
+                    dot = c3_fdot2(c3_int4_byte_to_half2(q.x, 0U), __builtin_bit_cast(Half2, x0.x), dot);
+                    dot = c3_fdot2(c3_int4_byte_to_half2(q.x, 1U), __builtin_bit_cast(Half2, x0.y), dot);
+                    dot = c3_fdot2(c3_int4_byte_to_half2(q.x, 2U), __builtin_bit_cast(Half2, x0.z), dot);
+                    dot = c3_fdot2(c3_int4_byte_to_half2(q.x, 3U), __builtin_bit_cast(Half2, x0.w), dot);
+                    dot = c3_fdot2(c3_int4_byte_to_half2(q.y, 0U), __builtin_bit_cast(Half2, x1.x), dot);
+                    dot = c3_fdot2(c3_int4_byte_to_half2(q.y, 1U), __builtin_bit_cast(Half2, x1.y), dot);
+                    dot = c3_fdot2(c3_int4_byte_to_half2(q.y, 2U), __builtin_bit_cast(Half2, x1.z), dot);
+                    dot = c3_fdot2(c3_int4_byte_to_half2(q.y, 3U), __builtin_bit_cast(Half2, x1.w), dot);
+                    dot = c3_fdot2(c3_int4_byte_to_half2(q.z, 0U), __builtin_bit_cast(Half2, x2.x), dot);
+                    dot = c3_fdot2(c3_int4_byte_to_half2(q.z, 1U), __builtin_bit_cast(Half2, x2.y), dot);
+                    dot = c3_fdot2(c3_int4_byte_to_half2(q.z, 2U), __builtin_bit_cast(Half2, x2.z), dot);
+                    dot = c3_fdot2(c3_int4_byte_to_half2(q.z, 3U), __builtin_bit_cast(Half2, x2.w), dot);
+                    dot = c3_fdot2(c3_int4_byte_to_half2(q.w, 0U), __builtin_bit_cast(Half2, x3.x), dot);
+                    dot = c3_fdot2(c3_int4_byte_to_half2(q.w, 1U), __builtin_bit_cast(Half2, x3.y), dot);
+                    dot = c3_fdot2(c3_int4_byte_to_half2(q.w, 2U), __builtin_bit_cast(Half2, x3.z), dot);
+                    dot = c3_fdot2(c3_int4_byte_to_half2(q.w, 3U), __builtin_bit_cast(Half2, x3.w), dot);
+                    return dot;
+                };
+                acc0 = fmaf(d0, dot_u4(q0), acc0);
+                if (has_r1) acc1 = fmaf(d1, dot_u4(q1), acc1);
+            }
+        } else
+#endif
+        {
+            for (std::uint32_t blk = 0U; blk < num_blocks; ++blk) {
+                const float xv = x_f16 ? c3_fp16_to_f32(x_f16[blk * 32U + lane]) : x_f32[blk * 32U + lane];
+                const std::uint8_t p0 = w_row0[blk * 16U + (lane >> 1U)];
+                const int q0 = ((lane & 1U) == 0U) ? static_cast<int>(p0 & 0x0FU) : static_cast<int>(p0 >> 4U);
+                acc0 = fmaf(c3_fp16_to_f32(s_row0[blk]) * static_cast<float>(q0 - 8), xv, acc0);
+                if (has_r1) {
+                    const std::uint8_t p1 = w_row1[blk * 16U + (lane >> 1U)];
+                    const int q1 = ((lane & 1U) == 0U) ? static_cast<int>(p1 & 0x0FU) : static_cast<int>(p1 >> 4U);
+                    acc1 = fmaf(c3_fp16_to_f32(s_row1[blk]) * static_cast<float>(q1 - 8), xv, acc1);
+                }
+            }
         }
     }
-    return c3_wave32_sum(acc);
+    out0 = c3_wave32_sum(acc0);
+    out1 = has_r1 ? c3_wave32_sum(acc1) : 0.0f;
 }
 
-// Device-side MoE routed up_proj + unary ReLU^2 for C=1 decode (100% HIP-Graph capturable).
-// Supports both TP2 intermediate split (expert_begin=0, local_n_experts=E) and EP2 expert sharding.
+// ============================================================================
+// Fused Shared + Routed MoE Decode Kernels (100% HIP-Graph capturable)
+// ============================================================================
+
+// Single launch computes BOTH routed experts (blockIdx.y = 0..top_k-1) AND shared expert
+// (blockIdx.y >= top_k, sliced in chunks of local_moe_inter), applying ReLU^2 and writing
+// FP16 activations (for fp16/q8_0/int4) or FP32 activations (for bf16).
 template <WeightFormat Fmt>
-__global__ __launch_bounds__(128) void moe_routed_up_relu2_decode_kernel(
-    const std::uint8_t* __restrict__ experts_up, std::size_t expert_bytes, std::size_t row_bytes,
-    const float* __restrict__ x, const std::uint32_t* __restrict__ topk_ids,
-    float* __restrict__ act_out, std::uint32_t local_moe_inter, std::uint32_t hidden,
+__global__ __launch_bounds__(128) void moe_fused_up_relu2_decode_kernel(
+    const std::uint8_t* __restrict__ experts_up, const std::uint16_t* __restrict__ experts_up_scales,
+    std::size_t expert_bytes, std::size_t expert_scale_elems, std::size_t row_bytes, std::size_t scale_row_elems,
+    const std::uint8_t* __restrict__ shared_up, const std::uint16_t* __restrict__ shared_up_scales,
+    std::uint32_t local_shared_inter,
+    const float* __restrict__ x_f32, const std::uint16_t* __restrict__ x_f16,
+    const std::uint32_t* __restrict__ topk_ids,
+    float* __restrict__ routed_act_f32, std::uint16_t* __restrict__ routed_act_f16,
+    float* __restrict__ shared_act_f32, std::uint16_t* __restrict__ shared_act_f16,
+    std::uint32_t local_moe_inter, std::uint32_t hidden, std::uint32_t top_k,
     std::uint32_t expert_begin, std::uint32_t local_n_experts) {
     const std::uint32_t wave = static_cast<std::uint32_t>(threadIdx.x) >> 5U;
     const std::uint32_t lane = static_cast<std::uint32_t>(threadIdx.x) & 31U;
-    const std::uint32_t row = static_cast<std::uint32_t>(blockIdx.x) * 4U + wave;
-    const std::uint32_t slot = static_cast<std::uint32_t>(blockIdx.y);
-    if (row >= local_moe_inter) return;
+    const std::uint32_t local_row0 = (static_cast<std::uint32_t>(blockIdx.x) * 4U + wave) * 2U;
+    const std::uint32_t slice = static_cast<std::uint32_t>(blockIdx.y);
 
-    const std::uint32_t expert = topk_ids[slot];
-    if (expert < expert_begin || expert >= expert_begin + local_n_experts) return;
-    const std::uint32_t local_e = expert - expert_begin;
+    if (slice < top_k) {
+        if (local_row0 >= local_moe_inter) return;
+        const std::uint32_t expert = topk_ids[slice];
+        if (expert < expert_begin || expert >= expert_begin + local_n_experts) return;
+        const std::uint32_t local_e = expert - expert_begin;
+        const bool has_r1 = (local_row0 + 1U < local_moe_inter);
 
-    const std::uint8_t* w_row =
-        experts_up + static_cast<std::size_t>(local_e) * expert_bytes + static_cast<std::size_t>(row) * row_bytes;
-    const float acc = wave32_dot_row<Fmt>(w_row, x, hidden, lane);
+        const std::uint8_t* base_w = experts_up + static_cast<std::size_t>(local_e) * expert_bytes;
+        const std::uint16_t* base_s = experts_up_scales ? (experts_up_scales + static_cast<std::size_t>(local_e) * expert_scale_elems) : nullptr;
+        const std::uint8_t* w0 = base_w + static_cast<std::size_t>(local_row0) * row_bytes;
+        const std::uint8_t* w1 = has_r1 ? (w0 + row_bytes) : w0;
+        const std::uint16_t* s0 = base_s ? (base_s + static_cast<std::size_t>(local_row0) * scale_row_elems) : nullptr;
+        const std::uint16_t* s1 = (base_s && has_r1) ? (s0 + scale_row_elems) : s0;
+
+        float acc0 = 0.0f, acc1 = 0.0f;
+        wave32_dot_2rows<Fmt>(w0, w1, s0, s1, has_r1, x_f32, x_f16, hidden, lane, acc0, acc1);
+        if (lane == 0U) {
+            const float a0 = c3_relu2(acc0);
+            const float a1 = has_r1 ? c3_relu2(acc1) : 0.0f;
+            const std::size_t dst_off = static_cast<std::size_t>(slice) * local_moe_inter + local_row0;
+            if constexpr (Fmt == WeightFormat::bf16) {
+                routed_act_f32[dst_off] = a0;
+                if (has_r1) routed_act_f32[dst_off + 1U] = a1;
+            } else {
+                routed_act_f16[dst_off] = c3_f32_to_fp16(a0);
+                if (has_r1) routed_act_f16[dst_off + 1U] = c3_f32_to_fp16(a1);
+            }
+        }
+        return;
+    }
+
+    // Shared expert slice
+    const std::uint32_t s_row0 = (slice - top_k) * local_moe_inter + local_row0;
+    if (local_row0 >= local_moe_inter || s_row0 >= local_shared_inter) return;
+    const bool has_r1 = (local_row0 + 1U < local_moe_inter) && (s_row0 + 1U < local_shared_inter);
+
+    const std::uint8_t* w0 = shared_up + static_cast<std::size_t>(s_row0) * row_bytes;
+    const std::uint8_t* w1 = has_r1 ? (w0 + row_bytes) : w0;
+    const std::uint16_t* s0 = shared_up_scales ? (shared_up_scales + static_cast<std::size_t>(s_row0) * scale_row_elems) : nullptr;
+    const std::uint16_t* s1 = (shared_up_scales && has_r1) ? (s0 + scale_row_elems) : s0;
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    wave32_dot_2rows<Fmt>(w0, w1, s0, s1, has_r1, x_f32, x_f16, hidden, lane, acc0, acc1);
     if (lane == 0U) {
-        act_out[static_cast<std::size_t>(slot) * local_moe_inter + row] = c3_relu2(acc);
+        const float a0 = c3_relu2(acc0);
+        const float a1 = has_r1 ? c3_relu2(acc1) : 0.0f;
+        if constexpr (Fmt == WeightFormat::bf16) {
+            shared_act_f32[s_row0] = a0;
+            if (has_r1) shared_act_f32[s_row0 + 1U] = a1;
+        } else {
+            shared_act_f16[s_row0] = c3_f32_to_fp16(a0);
+            if (has_r1) shared_act_f16[s_row0 + 1U] = c3_f32_to_fp16(a1);
+        }
     }
 }
 
-// Device-side MoE routed down_proj + weighted sum (+ optional add into h/partial) for C=1 decode.
+// Single launch computes BOTH shared_down + weighted sum of all owned routed experts_down (+ optional residual add).
+// 1 row/Wave32 (4 rows/block, 672 blocks = 2688 waves) maximizes CU occupancy across 7 sequential experts!
 template <WeightFormat Fmt>
-__global__ __launch_bounds__(128) void moe_routed_down_decode_kernel(
-    const std::uint8_t* __restrict__ experts_down, std::size_t expert_bytes, std::size_t row_bytes,
-    const float* __restrict__ act_in, const std::uint32_t* __restrict__ topk_ids,
-    const float* __restrict__ topk_weights, float* __restrict__ dst_inout,
+__global__ __launch_bounds__(128) void moe_fused_down_decode_kernel(
+    const std::uint8_t* __restrict__ experts_down, const std::uint16_t* __restrict__ experts_down_scales,
+    std::size_t expert_bytes, std::size_t expert_scale_elems, std::size_t routed_row_bytes, std::size_t routed_scale_elems,
+    const std::uint8_t* __restrict__ shared_down, const std::uint16_t* __restrict__ shared_down_scales,
+    std::size_t shared_row_bytes, std::size_t shared_scale_elems, std::uint32_t local_shared_inter,
+    const float* __restrict__ routed_act_f32, const std::uint16_t* __restrict__ routed_act_f16,
+    const float* __restrict__ shared_act_f32, const std::uint16_t* __restrict__ shared_act_f16,
+    const std::uint32_t* __restrict__ topk_ids, const float* __restrict__ topk_weights,
+    float* __restrict__ dst_inout,
     std::uint32_t hidden, std::uint32_t local_moe_inter, std::uint32_t top_k,
     std::uint32_t expert_begin, std::uint32_t local_n_experts, bool add_to_dst) {
     const std::uint32_t wave = static_cast<std::uint32_t>(threadIdx.x) >> 5U;
     const std::uint32_t lane = static_cast<std::uint32_t>(threadIdx.x) & 31U;
-    const std::uint32_t row = static_cast<std::uint32_t>(blockIdx.x) * 4U + wave;
-    if (row >= hidden) return;
+    const std::uint32_t row0 = static_cast<std::uint32_t>(blockIdx.x) * 4U + wave;
+    if (row0 >= hidden) return;
 
-    float total = 0.0f;
+    float total0 = 0.0f;
+    float dummy = 0.0f;
+
+    // 1. Shared expert down_proj
+    if (shared_down != nullptr && local_shared_inter > 0U) {
+        const std::uint8_t* w0 = shared_down + static_cast<std::size_t>(row0) * shared_row_bytes;
+        const std::uint16_t* s0 = shared_down_scales ? (shared_down_scales + static_cast<std::size_t>(row0) * shared_scale_elems) : nullptr;
+        float sh0 = 0.0f;
+        wave32_dot_2rows<Fmt>(w0, w0, s0, s0, false, shared_act_f32, shared_act_f16, local_shared_inter, lane, sh0, dummy);
+        if (lane == 0U) total0 += sh0;
+    }
+
+    // 2. Routed top-K experts down_proj
     for (std::uint32_t slot = 0U; slot < top_k; ++slot) {
         const std::uint32_t expert = topk_ids[slot];
         if (expert < expert_begin || expert >= expert_begin + local_n_experts) continue;
         const std::uint32_t local_e = expert - expert_begin;
         const float wt = topk_weights[slot];
 
-        const std::uint8_t* w_row =
-            experts_down + static_cast<std::size_t>(local_e) * expert_bytes + static_cast<std::size_t>(row) * row_bytes;
-        const float* a_row = act_in + static_cast<std::size_t>(slot) * local_moe_inter;
-        const float acc = wave32_dot_row<Fmt>(w_row, a_row, local_moe_inter, lane);
-        if (lane == 0U) {
-            total = fmaf(wt, acc, total);
-        }
+        const std::uint8_t* base_w = experts_down + static_cast<std::size_t>(local_e) * expert_bytes;
+        const std::uint16_t* base_s = experts_down_scales ? (experts_down_scales + static_cast<std::size_t>(local_e) * expert_scale_elems) : nullptr;
+        const std::uint8_t* w0 = base_w + static_cast<std::size_t>(row0) * routed_row_bytes;
+        const std::uint16_t* s0 = base_s ? (base_s + static_cast<std::size_t>(row0) * routed_scale_elems) : nullptr;
+
+        const float* a_f32 = routed_act_f32 ? (routed_act_f32 + static_cast<std::size_t>(slot) * local_moe_inter) : nullptr;
+        const std::uint16_t* a_f16 = routed_act_f16 ? (routed_act_f16 + static_cast<std::size_t>(slot) * local_moe_inter) : nullptr;
+
+        float acc0 = 0.0f;
+        wave32_dot_2rows<Fmt>(w0, w0, s0, s0, false, a_f32, a_f16, local_moe_inter, lane, acc0, dummy);
+        if (lane == 0U) total0 = fmaf(wt, acc0, total0);
     }
 
     if (lane == 0U) {
-        if (add_to_dst) {
-            dst_inout[row] += total;
-        } else {
-            dst_inout[row] = total;
-        }
+        if (add_to_dst) dst_inout[row0] += total0;
+        else dst_inout[row0] = total0;
     }
 }
 
-hipError_t launch_moe_routed_up_decode(const ExpertBankWeight& bank, const float* x,
-                                       const std::uint32_t* topk_ids, float* act_out,
-                                       std::uint32_t top_k, std::uint32_t expert_begin,
-                                       hipStream_t stream) {
-    const dim3 grid((bank.out_dim + 3U) / 4U, top_k);
+hipError_t launch_moe_fused_up_decode(const MoeLayerDevice& moe, bool has_shared,
+                                      const float* x_f32, const std::uint16_t* x_f16,
+                                      const std::uint32_t* topk_ids,
+                                      float* routed_act_f32, std::uint16_t* routed_act_f16,
+                                      float* shared_act_f32, std::uint16_t* shared_act_f16,
+                                      std::uint32_t top_k, std::uint32_t expert_begin,
+                                      hipStream_t stream) {
+    const auto& bank = moe.experts_up;
+    const std::uint32_t local_shared_inter = has_shared ? moe.shared_up.out_dim : 0U;
+    const std::uint32_t shared_slices =
+        (has_shared && local_shared_inter > 0U) ? ((local_shared_inter + bank.out_dim - 1U) / bank.out_dim) : 0U;
+    const dim3 grid((bank.out_dim + 7U) / 8U, top_k + shared_slices);
+
+    auto launch_fmt = [&]<WeightFormat Fmt>() -> hipError_t {
+        hipLaunchKernelGGL((moe_fused_up_relu2_decode_kernel<Fmt>), grid, dim3(128U), 0, stream,
+                           bank.data, bank.scales, bank.expert_bytes, bank.expert_scale_elems,
+                           bank.row_bytes, bank.scale_row_elems,
+                           has_shared ? moe.shared_up.data : nullptr,
+                           has_shared ? moe.shared_up.scales : nullptr,
+                           local_shared_inter,
+                           x_f32, x_f16, topk_ids,
+                           routed_act_f32, routed_act_f16, shared_act_f32, shared_act_f16,
+                           bank.out_dim, bank.in_dim, top_k, expert_begin, bank.num_experts);
+        return hipGetLastError();
+    };
     switch (bank.format) {
-    case WeightFormat::bf16:
-        hipLaunchKernelGGL((moe_routed_up_relu2_decode_kernel<WeightFormat::bf16>), grid, dim3(128U), 0, stream,
-                           bank.data, bank.expert_bytes, bank.row_bytes, x, topk_ids, act_out,
-                           bank.out_dim, bank.in_dim, expert_begin, bank.num_experts);
-        return hipGetLastError();
-    case WeightFormat::fp16:
-        hipLaunchKernelGGL((moe_routed_up_relu2_decode_kernel<WeightFormat::fp16>), grid, dim3(128U), 0, stream,
-                           bank.data, bank.expert_bytes, bank.row_bytes, x, topk_ids, act_out,
-                           bank.out_dim, bank.in_dim, expert_begin, bank.num_experts);
-        return hipGetLastError();
-    case WeightFormat::q8_0:
-        hipLaunchKernelGGL((moe_routed_up_relu2_decode_kernel<WeightFormat::q8_0>), grid, dim3(128U), 0, stream,
-                           bank.data, bank.expert_bytes, bank.row_bytes, x, topk_ids, act_out,
-                           bank.out_dim, bank.in_dim, expert_begin, bank.num_experts);
-        return hipGetLastError();
-    case WeightFormat::int4:
-        hipLaunchKernelGGL((moe_routed_up_relu2_decode_kernel<WeightFormat::int4>), grid, dim3(128U), 0, stream,
-                           bank.data, bank.expert_bytes, bank.row_bytes, x, topk_ids, act_out,
-                           bank.out_dim, bank.in_dim, expert_begin, bank.num_experts);
-        return hipGetLastError();
+    case WeightFormat::bf16: return launch_fmt.template operator()<WeightFormat::bf16>();
+    case WeightFormat::fp16: return launch_fmt.template operator()<WeightFormat::fp16>();
+    case WeightFormat::q8_0: return launch_fmt.template operator()<WeightFormat::q8_0>();
+    case WeightFormat::int4: return launch_fmt.template operator()<WeightFormat::int4>();
     }
     return hipErrorInvalidValue;
 }
 
-hipError_t launch_moe_routed_down_decode(const ExpertBankWeight& bank, const float* act_in,
-                                         const std::uint32_t* topk_ids, const float* topk_weights,
-                                         float* dst_inout, std::uint32_t top_k, std::uint32_t expert_begin,
-                                         bool add_to_dst, hipStream_t stream) {
+hipError_t launch_moe_fused_down_decode(const MoeLayerDevice& moe, bool has_shared,
+                                        const float* routed_act_f32, const std::uint16_t* routed_act_f16,
+                                        const float* shared_act_f32, const std::uint16_t* shared_act_f16,
+                                        const std::uint32_t* topk_ids, const float* topk_weights,
+                                        float* dst_inout, std::uint32_t top_k, std::uint32_t expert_begin,
+                                        bool add_to_dst, hipStream_t stream) {
+    const auto& bank = moe.experts_down;
     const dim3 grid((bank.out_dim + 3U) / 4U);
+    const bool fuse_shared = has_shared && moe.shared_down.data != nullptr && moe.shared_down.format == bank.format;
+
+    auto launch_fmt = [&]<WeightFormat Fmt>() -> hipError_t {
+        hipLaunchKernelGGL((moe_fused_down_decode_kernel<Fmt>), grid, dim3(128U), 0, stream,
+                           bank.data, bank.scales, bank.expert_bytes, bank.expert_scale_elems,
+                           bank.row_bytes, bank.scale_row_elems,
+                           fuse_shared ? moe.shared_down.data : nullptr,
+                           fuse_shared ? moe.shared_down.scales : nullptr,
+                           fuse_shared ? moe.shared_down.row_bytes : 0U,
+                           fuse_shared ? moe.shared_down.scale_row_elems : 0U,
+                           fuse_shared ? moe.shared_down.in_dim : 0U,
+                           routed_act_f32, routed_act_f16, shared_act_f32, shared_act_f16,
+                           topk_ids, topk_weights, dst_inout,
+                           bank.out_dim, bank.in_dim, top_k, expert_begin, bank.num_experts, add_to_dst);
+        return hipGetLastError();
+    };
     switch (bank.format) {
-    case WeightFormat::bf16:
-        hipLaunchKernelGGL((moe_routed_down_decode_kernel<WeightFormat::bf16>), grid, dim3(128U), 0, stream,
-                           bank.data, bank.expert_bytes, bank.row_bytes, act_in, topk_ids, topk_weights,
-                           dst_inout, bank.out_dim, bank.in_dim, top_k, expert_begin, bank.num_experts, add_to_dst);
-        return hipGetLastError();
-    case WeightFormat::fp16:
-        hipLaunchKernelGGL((moe_routed_down_decode_kernel<WeightFormat::fp16>), grid, dim3(128U), 0, stream,
-                           bank.data, bank.expert_bytes, bank.row_bytes, act_in, topk_ids, topk_weights,
-                           dst_inout, bank.out_dim, bank.in_dim, top_k, expert_begin, bank.num_experts, add_to_dst);
-        return hipGetLastError();
-    case WeightFormat::q8_0:
-        hipLaunchKernelGGL((moe_routed_down_decode_kernel<WeightFormat::q8_0>), grid, dim3(128U), 0, stream,
-                           bank.data, bank.expert_bytes, bank.row_bytes, act_in, topk_ids, topk_weights,
-                           dst_inout, bank.out_dim, bank.in_dim, top_k, expert_begin, bank.num_experts, add_to_dst);
-        return hipGetLastError();
-    case WeightFormat::int4:
-        hipLaunchKernelGGL((moe_routed_down_decode_kernel<WeightFormat::int4>), grid, dim3(128U), 0, stream,
-                           bank.data, bank.expert_bytes, bank.row_bytes, act_in, topk_ids, topk_weights,
-                           dst_inout, bank.out_dim, bank.in_dim, top_k, expert_begin, bank.num_experts, add_to_dst);
-        return hipGetLastError();
+    case WeightFormat::bf16: return launch_fmt.template operator()<WeightFormat::bf16>();
+    case WeightFormat::fp16: return launch_fmt.template operator()<WeightFormat::fp16>();
+    case WeightFormat::q8_0: return launch_fmt.template operator()<WeightFormat::q8_0>();
+    case WeightFormat::int4: return launch_fmt.template operator()<WeightFormat::int4>();
     }
     return hipErrorInvalidValue;
 }
 
 // Appends single decode token's K and V into separate BF16 caches at *d_pos.
-// Layout matches attn_core dense_decode / dense_flash_prefill: [position][local_kv_head][head_dim] BF16.
 __global__ __launch_bounds__(128) void kv_append_decode_kernel(const float* __restrict__ qkv_f32,
                                                                std::uint16_t* __restrict__ k_cache,
                                                                std::uint16_t* __restrict__ v_cache,
@@ -299,9 +507,6 @@ __global__ __launch_bounds__(128) void kv_append_decode_kernel(const float* __re
 }
 
 // NoPE GQA Attention decode kernel for C=1 (gfx1151 Wave32 DPP + coalesced BF16 loads).
-// 1 block (256 threads = 8 Wave32s) per local Q head; reads *d_pos on device (100% HIP Graph capturable).
-// Matches dense_decode BF16 KV cache layout [position][local_kv_head][head_dim]; supports D=128 (4 BF16/lane
-// coalesced uint2 loads) and general D <= 256 (micro-shape fixtures).
 __global__ __launch_bounds__(256) void nope_gqa_decode_kernel(const float* __restrict__ q_f32,
                                                               const std::uint16_t* __restrict__ k_cache,
                                                               const std::uint16_t* __restrict__ v_cache,
@@ -336,7 +541,6 @@ __global__ __launch_bounds__(256) void nope_gqa_decode_kernel(const float* __res
     float l_val = 0.0f;
 
     if (head_dim == 128U) {
-        // Fast coalesced path for Cascade-3 D=128: each lane owns 4 contiguous dims [4*lane .. 4*lane+3].
         const std::uint32_t d0 = lane * 4U;
         const float4 q4 = *reinterpret_cast<const float4*>(q_ptr + d0);
         float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
@@ -374,7 +578,6 @@ __global__ __launch_bounds__(256) void nope_gqa_decode_kernel(const float* __res
         s_o[wave * 128U + d0 + 2U] = o2;
         s_o[wave * 128U + d0 + 3U] = o3;
     } else {
-        // General head_dim <= 256 path (covers D=32 micro-fixtures).
         float q_reg[8];
         float o_reg[8];
         const std::uint32_t n_iters = (head_dim + 31U) >> 5U;
@@ -442,6 +645,7 @@ void enqueue_decode_body(HipEngine::Impl& impl, bool compute_logits) {
     const TpGeometry& tp = impl.tp;
     const std::uint32_t H = c.hidden;
     const bool is_tp = (tp.world_size > 1U);
+    const bool use_f16_act = format_uses_fp16_act(impl.options.weight_format);
     hipStream_t stream = impl.stream;
 
     // 1. Embedding lookup from d_token_ids[0] -> d_h[H]
@@ -450,16 +654,19 @@ void enqueue_decode_body(HipEngine::Impl& impl, bool compute_logits) {
     // 2. Hybrid 52-layer stack
     for (std::uint32_t l = 0U; l < c.layers; ++l) {
         const LayerDevice& ld = impl.layers[l];
+        const bool has_next_layer = (l + 1U < c.layers);
+        // Single-launch RMSNorm emits FP32 + FP16 simultaneously (zero extra cast kernel!).
         C3_HIP_CK(launch_rmsnorm_bf16_gain(impl.d_h, ld.norm_weight, c.rms_eps, 1U, H,
-                                           impl.d_normed_f32, nullptr, stream));
+                                           impl.d_normed_f32, use_f16_act ? impl.d_normed_16 : nullptr,
+                                           true, stream));
+        const std::uint16_t* normed_f16 = use_f16_act ? impl.d_normed_16 : nullptr;
 
         switch (ld.kind) {
         case LayerKind::mamba2: {
             const std::uint32_t m = ld.kind_index;
-            C3_HIP_CK(launch_matrix_gemv(ld.mamba.in_proj, impl.d_normed_f32, impl.d_mamba_in_proj,
-                                         GemvEpilogue::none, stream));
+            C3_HIP_CK(launch_matrix_gemv(ld.mamba.in_proj, impl.d_normed_f32, normed_f16,
+                                         impl.d_mamba_in_proj, GemvEpilogue::none, stream));
 
-            // Shared Wave32 Mamba-2 decode kernel (256 WGs TP1 / 128 WGs TP2, zero comms inside Mamba-2!).
 #if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
             C3_HIP_CK(m2::enqueue_step(tp.mamba_local, ld.mamba.weights_view(), impl.d_mamba_in_proj,
                                        impl.mamba_conv_states[m], impl.mamba_conv_states[m],
@@ -472,20 +679,26 @@ void enqueue_decode_body(HipEngine::Impl& impl, bool compute_logits) {
                            impl.d_mamba_y_scratch, impl.d_mamba_out_f32);
 #endif
 
+            const std::uint16_t* out_act_f16 = nullptr;
+            if (format_uses_fp16_act(ld.mamba.out_proj.format)) {
+                C3_HIP_CK(launch_f32_to_f16(impl.d_mamba_out_f32, impl.d_act_16, tp.mamba_local.d_inner(), stream));
+                out_act_f16 = impl.d_act_16;
+            }
+
             if (is_tp) {
-                C3_HIP_CK(launch_matrix_gemv(ld.mamba.out_proj, impl.d_mamba_out_f32, impl.d_tp_partial,
-                                             GemvEpilogue::none, stream));
-                tp_all_reduce_and_add(impl, 1U, l, kAllReduceTagMamba);
+                C3_HIP_CK(launch_matrix_gemv(ld.mamba.out_proj, impl.d_mamba_out_f32, out_act_f16,
+                                             impl.d_tp_partial, GemvEpilogue::none, stream));
+                tp_all_reduce_and_add(impl, 1U, l, kAllReduceTagMamba, has_next_layer);
             } else {
-                C3_HIP_CK(launch_matrix_gemv(ld.mamba.out_proj, impl.d_mamba_out_f32, impl.d_h,
-                                             GemvEpilogue::add_inplace, stream));
+                C3_HIP_CK(launch_matrix_gemv(ld.mamba.out_proj, impl.d_mamba_out_f32, out_act_f16,
+                                             impl.d_h, GemvEpilogue::add_inplace, stream));
             }
             break;
         }
         case LayerKind::attention: {
             const std::uint32_t a = ld.kind_index;
-            C3_HIP_CK(launch_matrix_gemv(ld.attn.qkv_proj, impl.d_normed_f32, impl.d_attn_qkv_f32,
-                                         GemvEpilogue::none, stream));
+            C3_HIP_CK(launch_matrix_gemv(ld.attn.qkv_proj, impl.d_normed_f32, normed_f16,
+                                         impl.d_attn_qkv_f32, GemvEpilogue::none, stream));
 
             const std::uint32_t kv_blocks = (tp.local_kv_w + 127U) / 128U;
             hipLaunchKernelGGL(kv_append_decode_kernel, dim3(kv_blocks), dim3(128U), 0, stream,
@@ -499,20 +712,26 @@ void enqueue_decode_body(HipEngine::Impl& impl, bool compute_logits) {
                                impl.d_attn_out_f32);
             C3_HIP_CK(hipGetLastError());
 
+            const std::uint16_t* o_act_f16 = nullptr;
+            if (format_uses_fp16_act(ld.attn.o_proj.format)) {
+                C3_HIP_CK(launch_f32_to_f16(impl.d_attn_out_f32, impl.d_act_16, tp.local_q_w, stream));
+                o_act_f16 = impl.d_act_16;
+            }
+
             if (is_tp) {
-                C3_HIP_CK(launch_matrix_gemv(ld.attn.o_proj, impl.d_attn_out_f32, impl.d_tp_partial,
-                                             GemvEpilogue::none, stream));
-                tp_all_reduce_and_add(impl, 1U, l, kAllReduceTagAttn);
+                C3_HIP_CK(launch_matrix_gemv(ld.attn.o_proj, impl.d_attn_out_f32, o_act_f16,
+                                             impl.d_tp_partial, GemvEpilogue::none, stream));
+                tp_all_reduce_and_add(impl, 1U, l, kAllReduceTagAttn, has_next_layer);
             } else {
-                C3_HIP_CK(launch_matrix_gemv(ld.attn.o_proj, impl.d_attn_out_f32, impl.d_h,
-                                             GemvEpilogue::add_inplace, stream));
+                C3_HIP_CK(launch_matrix_gemv(ld.attn.o_proj, impl.d_attn_out_f32, o_act_f16,
+                                             impl.d_h, GemvEpilogue::add_inplace, stream));
             }
             break;
         }
         case LayerKind::moe: {
-            // Exact FP32 router logits -> device-side top-K (replicated identically on both TP ranks).
-            const std::uint32_t r_blocks = (c.n_routed_experts + 3U) / 4U;
-            hipLaunchKernelGGL(fp32_router_gemv_kernel, dim3(r_blocks), dim3(128U), 0, stream,
+            // 1. Exact FP32 router logits -> device top-K (replicated identically across TP ranks)
+            const std::uint32_t r_blocks = (c.n_routed_experts + 7U) / 8U;
+            hipLaunchKernelGGL(fp32_router_gemv_2row_kernel, dim3(r_blocks), dim3(128U), 0, stream,
                                ld.moe.router_weight, impl.d_normed_f32, impl.d_router_logits,
                                c.n_routed_experts, H);
             C3_HIP_CK(hipGetLastError());
@@ -523,41 +742,69 @@ void enqueue_decode_body(HipEngine::Impl& impl, bool compute_logits) {
                 impl.d_topk_ids, impl.d_topk_weights, stream));
 
             float* moe_dst = is_tp ? impl.d_tp_partial : impl.d_h;
-            bool add_routed = !is_tp;
+            const bool has_shared = (c.n_shared_experts > 0U);
+            const bool can_fuse_shared =
+                has_shared && (ld.moe.shared_up.format == ld.moe.experts_up.format) &&
+                (ld.moe.shared_down.format == ld.moe.experts_down.format);
 
-            // Shared expert (split 3712 -> 1856 in TP2)
-            if (c.n_shared_experts > 0U) {
-                C3_HIP_CK(launch_matrix_gemv(ld.moe.shared_up, impl.d_normed_f32, impl.d_shared_act_f32,
-                                             GemvEpilogue::relu2, stream));
-                C3_HIP_CK(launch_matrix_gemv(ld.moe.shared_down, impl.d_shared_act_f32, moe_dst,
+            // 2. Fused shared + routed up_proj + ReLU^2 -> FP16/FP32 activations (1 kernel launch!)
+            C3_HIP_CK(launch_moe_fused_up_decode(
+                ld.moe, can_fuse_shared, impl.d_normed_f32, normed_f16, impl.d_topk_ids,
+                impl.d_routed_decode_act, impl.d_routed_decode_act_16,
+                impl.d_shared_act_f32, impl.d_shared_act_16,
+                c.num_experts_per_tok, tp.expert_begin, stream));
+
+            bool add_routed = !is_tp;
+            if (has_shared && !can_fuse_shared) {
+                C3_HIP_CK(launch_matrix_gemv(ld.moe.shared_up, impl.d_normed_f32, normed_f16,
+                                             impl.d_shared_act_f32, GemvEpilogue::relu2, stream));
+                const std::uint16_t* sh_f16 = nullptr;
+                if (format_uses_fp16_act(ld.moe.shared_down.format)) {
+                    C3_HIP_CK(launch_f32_to_f16(impl.d_shared_act_f32, impl.d_shared_act_16, tp.local_shared_inter, stream));
+                    sh_f16 = impl.d_shared_act_16;
+                }
+                C3_HIP_CK(launch_matrix_gemv(ld.moe.shared_down, impl.d_shared_act_f32, sh_f16, moe_dst,
                                              is_tp ? GemvEpilogue::none : GemvEpilogue::add_inplace, stream));
                 add_routed = true;
             }
 
-            // Routed top-K experts (zero host syncs, 100% HIP-Graph capturable)
-            C3_HIP_CK(launch_moe_routed_up_decode(ld.moe.experts_up, impl.d_normed_f32, impl.d_topk_ids,
-                                                  impl.d_routed_decode_act, c.num_experts_per_tok,
-                                                  tp.expert_begin, stream));
-            C3_HIP_CK(launch_moe_routed_down_decode(ld.moe.experts_down, impl.d_routed_decode_act,
-                                                    impl.d_topk_ids, impl.d_topk_weights, moe_dst,
-                                                    c.num_experts_per_tok, tp.expert_begin, add_routed, stream));
+            // 3. Fused shared + routed down_proj + weighted sum (+ residual add) (1 kernel launch!)
+            C3_HIP_CK(launch_moe_fused_down_decode(
+                ld.moe, can_fuse_shared,
+                impl.d_routed_decode_act, impl.d_routed_decode_act_16,
+                impl.d_shared_act_f32, impl.d_shared_act_16,
+                impl.d_topk_ids, impl.d_topk_weights, moe_dst,
+                c.num_experts_per_tok, tp.expert_begin, add_routed, stream));
 
             if (is_tp) {
-                tp_all_reduce_and_add(impl, 1U, l, kAllReduceTagMoe);
+                tp_all_reduce_and_add(impl, 1U, l, kAllReduceTagMoe, has_next_layer);
             }
             break;
         }
         }
     }
 
-    // 3. Final RMSNorm + LM Head + greedy argmax (replicated identical logits on all ranks)
+    // 3. Final RMSNorm + LM Head + greedy argmax (vocab-sharded in TP2 when enabled!)
     if (compute_logits) {
+        const bool lm_f16 = format_uses_fp16_act(impl.lm_head.format);
         C3_HIP_CK(launch_rmsnorm_bf16_gain(impl.d_h, impl.norm_f, c.rms_eps, 1U, H,
-                                           impl.d_normed_f32, nullptr, stream));
-        C3_HIP_CK(launch_matrix_gemv(impl.lm_head, impl.d_normed_f32, impl.d_logits,
-                                     GemvEpilogue::none, stream));
-        C3_HIP_CK(launch_argmax_f32(impl.d_logits, c.vocab, impl.d_argmax_vals, impl.d_argmax_ids,
-                                    impl.d_out_token, stream));
+                                           impl.d_normed_f32, lm_f16 ? impl.d_normed_f16_lm : nullptr,
+                                           true, stream));
+        C3_HIP_CK(launch_matrix_gemv(impl.lm_head, impl.d_normed_f32, lm_f16 ? impl.d_normed_f16_lm : nullptr,
+                                     impl.d_logits, GemvEpilogue::none, stream));
+        if (tp.lm_head_sharded) {
+            C3_HIP_CK(launch_argmax_f32(impl.d_logits, tp.local_vocab, tp.vocab_begin,
+                                        impl.d_argmax_vals, impl.d_argmax_ids,
+                                        nullptr, impl.d_argmax_pair, stream));
+            impl.options.exchange_bytes(impl.d_argmax_pair, impl.d_argmax_pair_peer, sizeof(ArgmaxPair),
+                                        static_cast<void*>(stream), c.layers, kExchangeTagArgmax);
+            C3_HIP_CK(launch_argmax_pair_reduce(impl.d_argmax_pair, impl.d_argmax_pair_peer,
+                                                impl.d_out_token, stream));
+        } else {
+            C3_HIP_CK(launch_argmax_f32(impl.d_logits, c.vocab, 0U,
+                                        impl.d_argmax_vals, impl.d_argmax_ids,
+                                        impl.d_out_token, nullptr, stream));
+        }
     }
 }
 
@@ -573,7 +820,6 @@ std::uint32_t run_decode_step(HipEngine::Impl& impl, std::uint32_t token_id, boo
 
     C3_HIP_CK(hipSetDevice(impl.options.device_index));
 
-    // Update device token & position scalars before graph launch / eager execution.
     hipLaunchKernelGGL(set_decode_scalars_kernel, dim3(1U), dim3(1U), 0, impl.stream,
                        impl.d_token_ids, token_id, impl.d_decode_pos, impl.position);
     C3_HIP_CK(hipGetLastError());
