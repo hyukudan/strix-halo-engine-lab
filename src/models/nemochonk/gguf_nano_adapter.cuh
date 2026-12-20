@@ -33,11 +33,17 @@
 
 #ifdef __HIPCC__
 #include <hip/hip_runtime.h>
+#include "core/hip_screened_head.hpp"
 #ifdef STRIX_NANO_USE_HIPBLAS
 #include <hipblas/hipblas.h>
 #define STRIX_NANO_HAS_BLAS 1
 #endif
 #define STRIX_GN_API(x) hip##x
+using u32x4_nt = std::uint32_t __attribute__((ext_vector_type(4)));
+__device__ __forceinline__ uint4 load_nt_u4(const void *p) {
+    const u32x4_nt v = __builtin_nontemporal_load(reinterpret_cast<const u32x4_nt *>(p));
+    return make_uint4(v[0], v[1], v[2], v[3]);
+}
 #else
 #include <cuda_runtime.h>
 #ifdef STRIX_NANO_USE_CUBLAS
@@ -632,31 +638,101 @@ struct DecodeGraph {
 // ---------------------------------------------------------------------------
 // cuBLAS / hipBLAS BF16 / F32 GEMM wrapper
 // ---------------------------------------------------------------------------
+__global__ void bf16_to_f32_kernel(const std::uint16_t *__restrict__ src, float *__restrict__ dst, size_t n);
+
 struct CublasCtx {
 #if defined(__HIPCC__) && defined(STRIX_NANO_USE_HIPBLAS)
+    static constexpr int kMoeStreams = 4;
     hipblasHandle_t handle = nullptr;
+    hipblasHandle_t moe_handles[kMoeStreams]{};
+    hipStream_t moe_streams[kMoeStreams]{};
+    hipEvent_t moe_fork_ev{}, moe_join_ev[kMoeStreams]{};
+    // gfx1151 WMMA fast path: hipblasGemmEx(BF16, BF16 -> BF16, COMPUTE_32F) is ~10x faster than BF16 -> F32!
+    mutable std::uint16_t *c_bf16 = nullptr;
+    mutable size_t c_bf16_cap = 0;
+    mutable std::uint16_t *moe_c_bf16[kMoeStreams]{};
+    mutable size_t moe_c_bf16_cap[kMoeStreams]{};
+    void ensure_c_buf(std::uint16_t *&buf, size_t &cap, size_t need) const {
+        if (cap >= need) return;
+        if (buf) (void)hipFree(buf);
+        const size_t alloc_n = std::max(need, size_t(1ULL << 20));
+        gpu::check(hipMalloc(reinterpret_cast<void **>(&buf), alloc_n * sizeof(std::uint16_t)));
+        cap = alloc_n;
+    }
     CublasCtx() {
         if (hipblasCreate(&handle) != HIPBLAS_STATUS_SUCCESS)
             throw std::runtime_error("hipblasCreate failed");
+        for (int i = 0; i < kMoeStreams; ++i) {
+            if (hipblasCreate(&moe_handles[i]) != HIPBLAS_STATUS_SUCCESS)
+                throw std::runtime_error("hipblasCreate(moe) failed");
+            gpu::check(hipStreamCreateWithFlags(&moe_streams[i], hipStreamNonBlocking));
+            if (hipblasSetStream(moe_handles[i], moe_streams[i]) != HIPBLAS_STATUS_SUCCESS)
+                throw std::runtime_error("hipblasSetStream(moe) failed");
+            gpu::check(hipEventCreateWithFlags(&moe_join_ev[i], hipEventDisableTiming));
+        }
+        gpu::check(hipEventCreateWithFlags(&moe_fork_ev, hipEventDisableTiming));
     }
-    ~CublasCtx() { if (handle) (void)hipblasDestroy(handle); }
+    ~CublasCtx() {
+        if (c_bf16) (void)hipFree(c_bf16);
+        for (int i = 0; i < kMoeStreams; ++i) {
+            if (moe_c_bf16[i]) (void)hipFree(moe_c_bf16[i]);
+            (void)hipEventDestroy(moe_join_ev[i]);
+            if (moe_handles[i]) (void)hipblasDestroy(moe_handles[i]);
+            if (moe_streams[i]) (void)hipStreamDestroy(moe_streams[i]);
+        }
+        (void)hipEventDestroy(moe_fork_ev);
+        if (handle) (void)hipblasDestroy(handle);
+    }
     CublasCtx(const CublasCtx &) = delete;
     CublasCtx &operator=(const CublasCtx &) = delete;
     void set_stream(hipStream_t s) const {
         if (hipblasSetStream(handle, s) != HIPBLAS_STATUS_SUCCESS)
             throw std::runtime_error("hipblasSetStream failed");
     }
+    void gemm_bf16_bf16_raw(hipblasHandle_t h, const void *W_bf16, const std::uint16_t *X_bf16,
+                            std::uint16_t *Y_bf16, unsigned M, unsigned k, unsigned rows) const {
+        const float alpha = 1.f, beta = 0.f;
+        hipblasStatus_t st = hipblasGemmEx(
+            h, HIPBLAS_OP_T, HIPBLAS_OP_N, int(rows), int(M), int(k), &alpha, W_bf16, HIP_R_16BF, int(k),
+            X_bf16, HIP_R_16BF, int(k), &beta, Y_bf16, HIP_R_16BF, int(rows), HIPBLAS_COMPUTE_32F,
+            HIPBLAS_GEMM_DEFAULT);
+        if (st != HIPBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("hipblasGemmEx(BF16->BF16) failed: " + std::to_string(int(st)));
+    }
     void gemm_bf16_f32(const void *W_bf16, const std::uint16_t *X_bf16, float *Y_f32, unsigned M,
                        unsigned k, unsigned rows, hipStream_t stream) const {
         if (M == 0) return;
         set_stream(stream);
-        const float alpha = 1.f, beta = 0.f;
-        hipblasStatus_t st = hipblasGemmEx(
-            handle, HIPBLAS_OP_T, HIPBLAS_OP_N, int(rows), int(M), int(k), &alpha, W_bf16, HIP_R_16BF, int(k),
-            X_bf16, HIP_R_16BF, int(k), &beta, Y_f32, HIP_R_32F, int(rows), HIPBLAS_COMPUTE_32F,
-            HIPBLAS_GEMM_DEFAULT);
-        if (st != HIPBLAS_STATUS_SUCCESS)
-            throw std::runtime_error("hipblasGemmEx(BF16) failed: " + std::to_string(int(st)));
+        const size_t n = size_t(M) * rows;
+        ensure_c_buf(c_bf16, c_bf16_cap, n);
+        gemm_bf16_bf16_raw(handle, W_bf16, X_bf16, c_bf16, M, k, rows);
+        const unsigned blocks = unsigned(std::min<size_t>(((n >> 2) + 255) / 256 + 1, 65535));
+        bf16_to_f32_kernel<<<blocks, 256, 0, stream>>>(c_bf16, Y_f32, n);
+    }
+    void gemm_bf16_f32_on_moe(int sidx, const void *W_bf16, const std::uint16_t *X_bf16, float *Y_f32,
+                              unsigned M, unsigned k, unsigned rows) const {
+        if (M == 0) return;
+        const size_t n = size_t(M) * rows;
+        ensure_c_buf(moe_c_bf16[sidx], moe_c_bf16_cap[sidx], n);
+        gemm_bf16_bf16_raw(moe_handles[sidx], W_bf16, X_bf16, moe_c_bf16[sidx], M, k, rows);
+        const unsigned blocks = unsigned(std::min<size_t>(((n >> 2) + 255) / 256 + 1, 65535));
+        bf16_to_f32_kernel<<<blocks, 256, 0, moe_streams[sidx]>>>(moe_c_bf16[sidx], Y_f32, n);
+    }
+    void gemm_bf16_bf16_on_moe(int sidx, const void *W_bf16, const std::uint16_t *X_bf16, std::uint16_t *Y_bf16,
+                               unsigned M, unsigned k, unsigned rows) const {
+        if (M == 0) return;
+        gemm_bf16_bf16_raw(moe_handles[sidx], W_bf16, X_bf16, Y_bf16, M, k, rows);
+    }
+    void moe_fork(hipStream_t main_s) const {
+        gpu::check(hipEventRecord(moe_fork_ev, main_s));
+        for (int i = 0; i < kMoeStreams; ++i)
+            gpu::check(hipStreamWaitEvent(moe_streams[i], moe_fork_ev, 0));
+    }
+    void moe_join(hipStream_t main_s) const {
+        for (int i = 0; i < kMoeStreams; ++i) {
+            gpu::check(hipEventRecord(moe_join_ev[i], moe_streams[i]));
+            gpu::check(hipStreamWaitEvent(main_s, moe_join_ev[i], 0));
+        }
     }
     void gemm_f32(const void *W_f32, const float *X_f32, float *Y_f32, unsigned M, unsigned k,
                   unsigned rows, hipStream_t stream) const {
@@ -756,6 +832,21 @@ struct CublasCtx {
 // ---------------------------------------------------------------------------
 // Core device kernels (decode + batched prefill + Blackwell TC MoE + reg GDP)
 // ---------------------------------------------------------------------------
+__global__ void bf16_to_f32_kernel(const std::uint16_t *__restrict__ src, float *__restrict__ dst, size_t n) {
+    const size_t idx4 = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride4 = size_t(gridDim.x) * blockDim.x;
+    const size_t n4 = n >> 2;
+    const uint2 *s2 = reinterpret_cast<const uint2 *>(src);
+    float4 *d4 = reinterpret_cast<float4 *>(dst);
+    for (size_t i = idx4; i < n4; i += stride4) {
+        const uint2 v = s2[i];
+        d4[i] = make_float4(bf16_to_f32(std::uint16_t(v.x)), bf16_to_f32(std::uint16_t(v.x >> 16)),
+                            bf16_to_f32(std::uint16_t(v.y)), bf16_to_f32(std::uint16_t(v.y >> 16)));
+    }
+    for (size_t idx = (n4 << 2) + idx4; idx < n; idx += stride4)
+        dst[idx] = bf16_to_f32(src[idx]);
+}
+
 __global__ void f32_to_bf16_kernel(const float *__restrict__ src, std::uint16_t *__restrict__ dst, size_t n) {
     const size_t idx4 = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t stride4 = size_t(gridDim.x) * blockDim.x;
@@ -791,6 +882,23 @@ __global__ void apply_sq_clamp_f32_to_bf16_kernel(const float *__restrict__ src,
         dst[idx] = f32_to_bf16_rne(apply_sq_clamp(src[idx], clamp));
 }
 
+__global__ void apply_sq_clamp_bf16_inplace_kernel(std::uint16_t *__restrict__ y, size_t n, float clamp) {
+    const size_t idx4 = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride4 = size_t(gridDim.x) * blockDim.x;
+    const size_t n4 = n >> 2;
+    uint2 *y2 = reinterpret_cast<uint2 *>(y);
+    for (size_t i = idx4; i < n4; i += stride4) {
+        const uint2 v = y2[i];
+        const unsigned b0 = f32_to_bf16_rne(apply_sq_clamp(bf16_to_f32(std::uint16_t(v.x)), clamp));
+        const unsigned b1 = f32_to_bf16_rne(apply_sq_clamp(bf16_to_f32(std::uint16_t(v.x >> 16)), clamp));
+        const unsigned b2 = f32_to_bf16_rne(apply_sq_clamp(bf16_to_f32(std::uint16_t(v.y)), clamp));
+        const unsigned b3 = f32_to_bf16_rne(apply_sq_clamp(bf16_to_f32(std::uint16_t(v.y >> 16)), clamp));
+        y2[i] = make_uint2(b0 | (b1 << 16U), b2 | (b3 << 16U));
+    }
+    for (size_t idx = (n4 << 2) + idx4; idx < n; idx += stride4)
+        y[idx] = f32_to_bf16_rne(apply_sq_clamp(bf16_to_f32(y[idx]), clamp));
+}
+
 __global__ void apply_sq_clamp_inplace_kernel(float *__restrict__ y, size_t n, float clamp) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t stride = size_t(gridDim.x) * blockDim.x;
@@ -802,6 +910,53 @@ __global__ void apply_sq_clamp_inplace_kernel(float *__restrict__ y, size_t n, f
 template <int RPB = 4>
 __global__ void matvec_bf16_kernel(const std::uint16_t *__restrict__ W, const float *__restrict__ x,
                                    float *__restrict__ y, unsigned k, unsigned rows, float clamp) {
+#ifdef __HIPCC__
+    const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U, r = blockIdx.x * RPB + wid;
+    if (r >= rows) return;
+    const std::uint16_t *wrow = W + size_t(r) * k;
+    float sum = 0.f;
+    if ((k & 7U) == 0U) {
+        const uint4 *w4 = reinterpret_cast<const uint4 *>(wrow);
+        const float4 *x4 = reinterpret_cast<const float4 *>(x);
+        const unsigned n8 = k >> 3;
+        unsigned j = lane;
+        for (; j + 96U < n8; j += 128U) {
+            const uint4 wv0 = load_nt_u4(w4 + j);
+            const uint4 wv1 = load_nt_u4(w4 + j + 32U);
+            const uint4 wv2 = load_nt_u4(w4 + j + 64U);
+            const uint4 wv3 = load_nt_u4(w4 + j + 96U);
+            auto acc8 = [&](const uint4 wv, unsigned jj) {
+                const float4 xa = __ldg(x4 + jj * 2), xb = __ldg(x4 + jj * 2 + 1);
+                sum = fmaf(bf16_to_f32(std::uint16_t(wv.x)), xa.x, sum);
+                sum = fmaf(bf16_to_f32(std::uint16_t(wv.x >> 16)), xa.y, sum);
+                sum = fmaf(bf16_to_f32(std::uint16_t(wv.y)), xa.z, sum);
+                sum = fmaf(bf16_to_f32(std::uint16_t(wv.y >> 16)), xa.w, sum);
+                sum = fmaf(bf16_to_f32(std::uint16_t(wv.z)), xb.x, sum);
+                sum = fmaf(bf16_to_f32(std::uint16_t(wv.z >> 16)), xb.y, sum);
+                sum = fmaf(bf16_to_f32(std::uint16_t(wv.w)), xb.z, sum);
+                sum = fmaf(bf16_to_f32(std::uint16_t(wv.w >> 16)), xb.w, sum);
+            };
+            acc8(wv0, j); acc8(wv1, j + 32U); acc8(wv2, j + 64U); acc8(wv3, j + 96U);
+        }
+        for (; j < n8; j += 32U) {
+            const uint4 wv = load_nt_u4(w4 + j);
+            const float4 xa = __ldg(x4 + j * 2), xb = __ldg(x4 + j * 2 + 1);
+            sum = fmaf(bf16_to_f32(std::uint16_t(wv.x)), xa.x, sum);
+            sum = fmaf(bf16_to_f32(std::uint16_t(wv.x >> 16)), xa.y, sum);
+            sum = fmaf(bf16_to_f32(std::uint16_t(wv.y)), xa.z, sum);
+            sum = fmaf(bf16_to_f32(std::uint16_t(wv.y >> 16)), xa.w, sum);
+            sum = fmaf(bf16_to_f32(std::uint16_t(wv.z)), xb.x, sum);
+            sum = fmaf(bf16_to_f32(std::uint16_t(wv.z >> 16)), xb.y, sum);
+            sum = fmaf(bf16_to_f32(std::uint16_t(wv.w)), xb.z, sum);
+            sum = fmaf(bf16_to_f32(std::uint16_t(wv.w >> 16)), xb.w, sum);
+        }
+    } else {
+        for (unsigned j = lane; j < k; j += 32U)
+            sum = fmaf(bf16_to_f32(wrow[j]), x[j], sum);
+    }
+    sum = warp_sum32(sum);
+    if (lane == 0) y[r] = apply_sq_clamp(sum, clamp);
+#else
     const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U, r = blockIdx.x * RPB + wid;
     if (r >= rows) return;
     const std::uint16_t *wrow = W + size_t(r) * k;
@@ -827,6 +982,7 @@ __global__ void matvec_bf16_kernel(const std::uint16_t *__restrict__ W, const fl
     }
     sum = warp_sum32(sum);
     if (lane == 0) y[r] = apply_sq_clamp(sum, clamp);
+#endif
 }
 
 template <int RPB = 4>
@@ -854,6 +1010,58 @@ __global__ void matvec_f32_kernel(const float *__restrict__ W, const float *__re
     if (lane == 0) y[r] = apply_sq_clamp(sum, clamp);
 }
 
+// Exact-M branchless BF16 small-batch GEMM for gfx1151 Wave32 (MTP verify M=2,3,4).
+// Reads W ONCE via non-temporal uint4 loads (4x unrolled when possible) and reuses across all M tokens!
+template <int RPB = 4, int BM = 2>
+__global__ void matmat_bf16_exact_hip_kernel(const std::uint16_t *__restrict__ W, const float *__restrict__ X,
+                                             float *__restrict__ Y, unsigned k, unsigned rows, float clamp) {
+    const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U, r = blockIdx.x * RPB + wid;
+    if (r >= rows) return;
+    const std::uint16_t *wrow = W + size_t(r) * k;
+    float sum[BM]{};
+    if ((k & 7U) == 0U) {
+        const uint4 *w4 = reinterpret_cast<const uint4 *>(wrow);
+        const unsigned n8 = k >> 3;
+        unsigned j = lane;
+        auto do_step = [&](unsigned jj) {
+#ifdef __HIPCC__
+            const uint4 wv = load_nt_u4(w4 + jj);
+#else
+            const uint4 wv = w4[jj];
+#endif
+            const float f0 = bf16_to_f32(std::uint16_t(wv.x)), f1 = bf16_to_f32(std::uint16_t(wv.x >> 16));
+            const float f2 = bf16_to_f32(std::uint16_t(wv.y)), f3 = bf16_to_f32(std::uint16_t(wv.y >> 16));
+            const float f4 = bf16_to_f32(std::uint16_t(wv.z)), f5 = bf16_to_f32(std::uint16_t(wv.z >> 16));
+            const float f6 = bf16_to_f32(std::uint16_t(wv.w)), f7 = bf16_to_f32(std::uint16_t(wv.w >> 16));
+#pragma unroll
+            for (int m = 0; m < BM; ++m) {
+                const float4 *x4 = reinterpret_cast<const float4 *>(X + size_t(m) * k);
+                const float4 xa = __ldg(x4 + jj * 2), xb = __ldg(x4 + jj * 2 + 1);
+                float s = sum[m];
+                s = fmaf(f0, xa.x, s); s = fmaf(f1, xa.y, s); s = fmaf(f2, xa.z, s); s = fmaf(f3, xa.w, s);
+                s = fmaf(f4, xb.x, s); s = fmaf(f5, xb.y, s); s = fmaf(f6, xb.z, s); s = fmaf(f7, xb.w, s);
+                sum[m] = s;
+            }
+        };
+        for (; j + 32U < n8; j += 64U) {
+            do_step(j);
+            do_step(j + 32U);
+        }
+        for (; j < n8; j += 32U) do_step(j);
+    } else {
+        for (unsigned j = lane; j < k; j += 32U) {
+            const float wf = bf16_to_f32(wrow[j]);
+#pragma unroll
+            for (int m = 0; m < BM; ++m) sum[m] = fmaf(wf, X[size_t(m) * k + j], sum[m]);
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < BM; ++m) {
+        const float v = warp_sum32(sum[m]);
+        if (lane == 0) Y[size_t(m) * rows + r] = apply_sq_clamp(v, clamp);
+    }
+}
+
 template <int RPB = 4, int BM = 4>
 __global__ void matmat_bf16_small_kernel(const std::uint16_t *__restrict__ W, const float *__restrict__ X,
                                          float *__restrict__ Y, unsigned M, unsigned k, unsigned rows,
@@ -867,7 +1075,11 @@ __global__ void matmat_bf16_small_kernel(const std::uint16_t *__restrict__ W, co
     if ((k & 7U) == 0U) {
         const uint4 *w4 = reinterpret_cast<const uint4 *>(wrow);
         for (unsigned j = lane; j < (k >> 3); j += 32U) {
+#ifdef __HIPCC__
+            const uint4 wv = load_nt_u4(w4 + j);
+#else
             const uint4 wv = w4[j];
+#endif
             const float f0 = bf16_to_f32(std::uint16_t(wv.x)), f1 = bf16_to_f32(std::uint16_t(wv.x >> 16));
             const float f2 = bf16_to_f32(std::uint16_t(wv.y)), f3 = bf16_to_f32(std::uint16_t(wv.y >> 16));
             const float f4 = bf16_to_f32(std::uint16_t(wv.z)), f5 = bf16_to_f32(std::uint16_t(wv.z >> 16));
@@ -876,7 +1088,7 @@ __global__ void matmat_bf16_small_kernel(const std::uint16_t *__restrict__ W, co
             for (unsigned m = 0; m < BM; ++m) {
                 if (m < m_cnt) {
                     const float4 *x4 = reinterpret_cast<const float4 *>(X + size_t(m0 + m) * k);
-                    const float4 xa = x4[j * 2], xb = x4[j * 2 + 1];
+                    const float4 xa = __ldg(x4 + j * 2), xb = __ldg(x4 + j * 2 + 1);
                     float s = sum[m];
                     s = fmaf(f0, xa.x, s); s = fmaf(f1, xa.y, s); s = fmaf(f2, xa.z, s); s = fmaf(f3, xa.w, s);
                     s = fmaf(f4, xb.x, s); s = fmaf(f5, xb.y, s); s = fmaf(f6, xb.z, s); s = fmaf(f7, xb.w, s);
@@ -987,6 +1199,26 @@ __global__ void invert_perm_kernel(const unsigned *__restrict__ sorted_orig_slot
     if (pos < total_slots)
         orig_to_sorted[sorted_orig_slot[pos]] = pos;
 }
+
+#ifdef __HIPCC__
+__global__ void extract_screened_reply_single_kernel(
+    const HipGreedyRowsReply *__restrict__ rep, unsigned *__restrict__ out_id,
+    unsigned *__restrict__ bad_flag) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        out_id[0] = rep[0].token;
+        if (rep[0].status != 0U) *bad_flag = 1U;
+    }
+}
+__global__ void extract_screened_reply_batch_kernel(
+    const HipGreedyRowsReply *__restrict__ rep, unsigned M, unsigned *__restrict__ out_ids,
+    unsigned *__restrict__ bad_flag) {
+    const unsigned i = threadIdx.x;
+    if (blockIdx.x == 0 && i < M) {
+        out_ids[i] = rep[i].token;
+        if (rep[i].status != 0U) atomicExch(bad_flag, 1U);
+    }
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // MoE b17 device-indirect grouped (decode) & compact (MTP verify T<=8)
@@ -2221,6 +2453,88 @@ struct NanoRunner {
     DecodeGraph decode_graph;
     DecodeGraph mtp_graphs[5]; // indexed by K in 1..4
     std::unique_ptr<MtpDrafter> mtp_drafter;
+#ifdef __HIPCC__
+    struct NanoScreenedHead {
+        using Plan = core::screened_head_plan::ResidentPlan;
+        using PlaneView = core::screened_head_plan::PlaneView;
+        using HeadSpec = core::screened_head_plan::HeadSpec;
+        static constexpr unsigned kCapacity = core::screened_head_plan::kCapacity;
+        std::unique_ptr<gpu::Buffer<std::uint8_t>> data, scratch;
+        std::unique_ptr<gpu::Buffer<float>> residual, amplitude;
+        PlaneView view{};
+        core::screened_head::Bound bound{};
+        HeadSpec head{};
+        size_t total_bytes = 0, shared_limit = 0;
+        unsigned max_lanes = 0;
+        bool ok = false;
+
+        NanoScreenedHead(const std::uint16_t *dev_w, unsigned rows, unsigned width, unsigned bits,
+                         unsigned lanes, hipStream_t stream) {
+            if (!core::screened_head_plan::head_shape_supported(dev_w, rows, width, bits)) return;
+            std::vector<std::uint16_t> host(size_t(rows) * width);
+            gpu::check(hipMemcpyAsync(host.data(), dev_w, host.size() * sizeof(std::uint16_t),
+                                      hipMemcpyDeviceToHost, stream));
+            gpu::check(hipStreamSynchronize(stream));
+            const auto plan = core::screened_head_plan::plan_resident(host, rows, width, bits);
+            host.clear(); host.shrink_to_fit();
+            if (!plan.usable) return;
+            data = std::make_unique<gpu::Buffer<std::uint8_t>>(plan.plane.data.size());
+            data->put(plan.plane.data);
+            residual = std::make_unique<gpu::Buffer<float>>(plan.plane.residual.size());
+            residual->put(plan.plane.residual);
+            amplitude = std::make_unique<gpu::Buffer<float>>(plan.plane.amplitude.size());
+            amplitude->put(plan.plane.amplitude);
+            const size_t scratch_b = (lanes == 1U)
+                ? plan.layout.bytes
+                : core::screened_head_plan::lanes_layout(rows, kCapacity, lanes).bytes;
+            scratch = std::make_unique<gpu::Buffer<std::uint8_t>>(scratch_b);
+            int dev = 0;
+            gpu::check(hipGetDevice(&dev));
+            shared_limit = core::hip_screened_head::shared_limit(dev);
+            view = core::screened_head_plan::make_view(
+                plan, data->p, residual->p, amplitude->p, rows, width, plan.plane.layout.bits);
+            bound = plan.bound;
+            head = HeadSpec{dev_w, rows, width, 0.0F};
+            total_bytes = plan.plane.bytes() + scratch_b;
+            max_lanes = lanes;
+            ok = true;
+        }
+        bool usable() const noexcept { return ok; }
+        size_t device_bytes() const noexcept { return total_bytes; }
+        hipError_t enqueue(const float *x, HipGreedyRowsReply *reply, hipStream_t s) const {
+            return core::hip_screened_head::enqueue_screened_greedy(
+                view, bound, head, x, scratch->p, kCapacity, reply, s);
+        }
+        hipError_t enqueue_lanes(const float *x, unsigned lanes, unsigned x_stride,
+                                 HipGreedyRowsReply *replies, hipStream_t s) const {
+            const unsigned per = core::screened_head_plan::pass1_lanes(head.width, lanes, shared_limit);
+            const core::screened_head_plan::Launch launch{
+                view, bound, head, x, scratch->p, kCapacity, lanes, x_stride, {}, per == 0U ? 1U : per};
+            return core::hip_screened_head::enqueue_screened_greedy_lanes(launch, replies, s);
+        }
+    };
+    std::unique_ptr<NanoScreenedHead> screened_head;
+    std::unique_ptr<gpu::Buffer<HipGreedyRowsReply>> d_screen_replies;
+    unsigned screen_bits = 0;
+    void init_screened_head(unsigned bits) {
+        screen_bits = bits;
+        if (bits == 0) return;
+        const auto &out_w = store.req("output.weight");
+        if (out_w.dtype != GgmlType::BF16) return;
+        screened_head = std::make_unique<NanoScreenedHead>(
+            reinterpret_cast<const std::uint16_t *>(out_w.dev->p), cfg.vocab, cfg.hidden, bits, 4U, stream);
+        if (!screened_head->usable()) {
+            std::cerr << "WARNING: hip_screened_head(" << bits << "-bit) unavailable; falling back to full BF16 head\n";
+            screened_head.reset();
+            screen_bits = 0;
+            return;
+        }
+        d_screen_replies = std::make_unique<gpu::Buffer<HipGreedyRowsReply>>(4);
+        std::cout << "Screened LM head: " << bits << "-bit exact identity ("
+                  << std::fixed << std::setprecision(1)
+                  << (double(screened_head->device_bytes()) / double(1ULL << 20)) << " MiB UMA)\n";
+    }
+#endif
 
     struct PrefillProfile {
         double hc_ms = 0, gdp_proj_ms = 0, gdp_pack_ms = 0, gdp_conv_ms = 0, gdp_recur_ms = 0, gdp_out_ms = 0;
@@ -2450,6 +2764,17 @@ struct NanoRunner {
             if (T == 1)
                 matvec_bf16_kernel<4><<<(rows + 3) / 4, 128, 0, stream>>>(
                     static_cast<const std::uint16_t *>(w), X, Y, k, rows, clamp);
+#ifdef __HIPCC__
+            else if (T == 2)
+                matmat_bf16_exact_hip_kernel<4, 2><<<(rows + 3) / 4, 128, 0, stream>>>(
+                    static_cast<const std::uint16_t *>(w), X, Y, k, rows, clamp);
+            else if (T == 3)
+                matmat_bf16_exact_hip_kernel<4, 3><<<(rows + 3) / 4, 128, 0, stream>>>(
+                    static_cast<const std::uint16_t *>(w), X, Y, k, rows, clamp);
+            else if (T == 4)
+                matmat_bf16_exact_hip_kernel<4, 4><<<(rows + 3) / 4, 128, 0, stream>>>(
+                    static_cast<const std::uint16_t *>(w), X, Y, k, rows, clamp);
+#endif
             else
                 matmat_bf16_small_kernel<4, 4><<<dim3((rows + 3) / 4, (T + 3) / 4), 128, 0, stream>>>(
                     static_cast<const std::uint16_t *>(w), X, Y, T, k, rows, clamp);
@@ -2610,7 +2935,7 @@ struct NanoRunner {
         pf_prof.hc_ms += prof_mark();
 
         bool sc_cast = false;
-#if !defined(__HIPCC__) && defined(STRIX_NANO_USE_CUBLAS)
+#ifdef STRIX_NANO_HAS_BLAS
         if (T > 8) {
             const size_t n = size_t(T) * cfg.hidden;
             f32_to_bf16_kernel<<<unsigned(std::min<size_t>(((n >> 2) + 255) / 256 + 1, 65535)), 256, 0, stream>>>(
@@ -2673,18 +2998,31 @@ struct NanoRunner {
                 for (unsigned gi = 0; gi < gcnt; ++gi) {
                     const unsigned eid = active_eids[g0 + gi];
                     const unsigned start = h_offsets[eid], cnt = h_offsets[eid + 1] - start;
+#if defined(__HIPCC__) && defined(STRIX_NANO_USE_HIPBLAS)
+                    cublas.gemm_bf16_bf16_on_moe(
+                        int(gi & (CublasCtx::kMoeStreams - 1)),
+                        pf.moe_w_bf16->p + size_t(gi) * up_elems_per_exp,
+                        pf.moe_z_bf16->p + size_t(start) * cfg.latent,
+                        pf.moe_act_bf16->p + size_t(start) * INTER, cnt, cfg.latent, INTER);
+#else
                     cublas.gemm_bf16_f32_on_moe(
                         int(gi & (CublasCtx::kMoeStreams - 1)),
                         pf.moe_w_bf16->p + size_t(gi) * up_elems_per_exp,
                         pf.moe_z_bf16->p + size_t(start) * cfg.latent,
                         pf.moe_act->p + size_t(start) * INTER, cnt, cfg.latent, INTER);
+#endif
                 }
                 cublas.moe_join(stream);
                 pf_prof.moe_gemm_ms += prof_mark();
             }
             const size_t act_n = size_t(total_slots) * INTER;
+#if defined(__HIPCC__) && defined(STRIX_NANO_USE_HIPBLAS)
+            apply_sq_clamp_bf16_inplace_kernel<<<unsigned(std::min<size_t>(((act_n >> 2) + 255) / 256 + 1, 65535)), 256, 0, stream>>>(
+                pf.moe_act_bf16->p, act_n, cfg.expert_clamp);
+#else
             apply_sq_clamp_f32_to_bf16_kernel<<<unsigned(std::min<size_t>(((act_n >> 2) + 255) / 256 + 1, 65535)), 256, 0, stream>>>(
                 pf.moe_act->p, pf.moe_act_bf16->p, act_n, cfg.expert_clamp);
+#endif
             const double cc_ms = prof_mark();
             pf_prof.moe_clamp_cast_ms += cc_ms;
             pf_prof.moe_comb_ms += cc_ms;
@@ -2778,6 +3116,15 @@ struct NanoRunner {
     }
 
     void argmax_batch_device(const float *h_batch, unsigned M) {
+#ifdef __HIPCC__
+        if (screened_head && screened_head->usable() && M <= screened_head->max_lanes) {
+            gpu::check(STRIX_GN_API(MemsetAsync)(bad_flag.p, 0, sizeof(unsigned), stream));
+            gpu::check(screened_head->enqueue_lanes(h_batch, M, cfg.hidden, d_screen_replies->p, stream));
+            extract_screened_reply_batch_kernel<<<1, 32, 0, stream>>>(
+                d_screen_replies->p, M, d_batch_best_id.p, bad_flag.p);
+            return;
+        }
+#endif
         const auto &out_w = store.req("output.weight");
         gpu::check(STRIX_GN_API(MemsetAsync)(bad_flag.p, 0, sizeof(unsigned), stream));
         argmax_bf16_batch_partial_kernel<8, 4><<<argmax_blocks, 256, 0, stream>>>(
@@ -2788,6 +3135,15 @@ struct NanoRunner {
     }
 
     void argmax_single_device(const float *h, unsigned *out_id) {
+#ifdef __HIPCC__
+        if (screened_head && screened_head->usable()) {
+            gpu::check(STRIX_GN_API(MemsetAsync)(bad_flag.p, 0, sizeof(unsigned), stream));
+            gpu::check(screened_head->enqueue(h, d_screen_replies->p, stream));
+            extract_screened_reply_single_kernel<<<1, 1, 0, stream>>>(
+                d_screen_replies->p, out_id, bad_flag.p);
+            return;
+        }
+#endif
         const auto &out_w = store.req("output.weight");
         gpu::check(STRIX_GN_API(MemsetAsync)(bad_flag.p, 0, sizeof(unsigned), stream));
         argmax_bf16_batch_partial_kernel<8, 4><<<argmax_blocks, 256, 0, stream>>>(
@@ -2858,6 +3214,11 @@ inline int run_main(int argc, char **argv) {
     std::vector<std::string> shard_paths;
     std::string model_dir, mtp_path, prompt_ids_str = "1";
     unsigned max_tokens = 128, ctx = 8192, prefill_chunk = 2048, mtp_draft = 0, prompt_fill = 0;
+#ifdef __HIPCC__
+    unsigned screen_bits = 8;
+#else
+    unsigned screen_bits = 0;
+#endif
     bool use_graph = true, profile_prefill = false, mtp_h_first = false, mtp_pre_norm = false;
     int device = 0;
 
@@ -2881,6 +3242,7 @@ inline int run_main(int argc, char **argv) {
         else if (a == "--no-graph") use_graph = false;
         else if (a == "--profile-prefill") profile_prefill = true;
         else if (a == "--device") device = std::stoi(next());
+        else if (a == "--screen-bits") screen_bits = unsigned(std::stoul(next()));
         else if (a == "--target-only") mtp_draft = 0;
         else if (a == "--help" || a == "-h") {
             std::cout << "strix-nemochonk-run (GGUF Nano-95B fast path)\n"
@@ -2937,6 +3299,11 @@ inline int run_main(int argc, char **argv) {
         runner.mtp_drafter->load(mtp_path);
     }
     runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, mtp_draft + 1));
+#ifdef __HIPCC__
+    runner.init_screened_head(screen_bits);
+#else
+    (void)screen_bits;
+#endif
     gpu::check(STRIX_GN_API(DeviceSynchronize)());
     double load_s = std::chrono::duration<double>(Clock::now() - t0).count();
     size_t free_b = 0, total_b = 0;
