@@ -133,6 +133,7 @@ option(STRIX_FAMILY_MINIMAX "Build the minimax-m3 model family modules, apps and
 option(STRIX_FAMILY_NEMOTRON_CASCADE3 "Build the nemotron_cascade3 (Nemotron-Labs-Cascade-3-30B-A3B) model family module" OFF)
 option(STRIX_ENABLE_CUDA_DS41 "Build the deepseek41 CUDA backend (sm_120 / sm_89 / sm_86) and its tests" OFF)
 option(STRIX_ENABLE_CUDA "Build optional CUDA accelerators for host tools" OFF)
+option(STRIX_ENABLE_CUDA_RUNTIME "Build optional CUDA inference runtime engines (e.g. nemotron_cascade3)" OFF)
 option(STRIX_ENABLE_CUDA_TRELLIS "Build experimental compressed-weight CUDA linear kernels and probes" OFF)
 option(STRIX_DS41_TAP_CAPTURE "Build the host-forward capture tool of the deepseek41 CUDA checks (host only)" OFF)
 # Minimal configure for the deepseek41 CUDA backend alone (used for the native Windows build): the host
@@ -156,7 +157,7 @@ if(STRIX_CUDA_DS41_ONLY)
 endif()
 # Optional CUDA accelerators of host tools (the rot-lut325 pack coder). enable_language and find_package are
 # idempotent, so a re-configure (CMAKE_CUDA_COMPILER already cached) still defines CUDA::cudart.
-if(STRIX_ENABLE_CUDA)
+if(STRIX_ENABLE_CUDA OR STRIX_ENABLE_CUDA_RUNTIME)
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR "${CMAKE_CUDA_ARCHITECTURES}" STREQUAL "")
         set(CMAKE_CUDA_ARCHITECTURES "120a;89;86")
     endif()
@@ -12428,6 +12429,51 @@ if(STRIX_FAMILY_NEMOTRON_CASCADE3 AND TARGET strix_core AND TARGET strix_state)
         strix_target_warnings(strix-mamba2-hip-math-tests)
         add_test(NAME strix-mamba2-hip-math-tests COMMAND strix-mamba2-hip-math-tests)
         set_tests_properties(strix-mamba2-hip-math-tests PROPERTIES LABELS "cpu;model;oracle" TIMEOUT 60)
+    endif()
+    if(STRIX_ENABLE_CUDA_RUNTIME OR STRIX_ENABLE_CUDA OR STRIX_CUDA_CORE)
+        if(NOT TARGET CUDA::cudart OR NOT TARGET CUDA::cublas)
+            find_package(CUDAToolkit REQUIRED)
+        endif()
+        set(_c3_cuda_sources
+            src/nemotron_cascade3/cuda/engine.cu
+            src/nemotron_cascade3/cuda/engine_decode.cu
+            src/nemotron_cascade3/cuda/engine_prefill.cu)
+        if(NOT TARGET strix_cuda_core_kernels)
+            list(APPEND _c3_cuda_sources
+                src/cuda/core/mamba2_decode.cu
+                src/cuda/core/mamba2_chunk.cu)
+        endif()
+        add_library(strix_nemotron_cascade3_cuda STATIC ${_c3_cuda_sources})
+        target_include_directories(strix_nemotron_cascade3_cuda PUBLIC include PRIVATE src)
+        target_link_libraries(strix_nemotron_cascade3_cuda PUBLIC
+            strix_family_nemotron_cascade3 CUDA::cudart CUDA::cublas)
+        if(TARGET strix_cuda_core_kernels)
+            target_link_libraries(strix_nemotron_cascade3_cuda PUBLIC strix_cuda_core_kernels)
+        endif()
+        target_compile_features(strix_nemotron_cascade3_cuda PUBLIC cxx_std_20 cuda_std_20)
+        target_compile_options(strix_nemotron_cascade3_cuda PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false;--expt-relaxed-constexpr>)
+        if(MSVC)
+            target_compile_options(strix_nemotron_cascade3_cuda PRIVATE
+                $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8,/W4,/wd4068,/wd4324,/wd4702,/wd4244,/wd4267,/wd4389,/wd4459>)
+        endif()
+        if(NOT DEFINED STRIX_WARNINGS_AS_ERRORS OR STRIX_WARNINGS_AS_ERRORS)
+            target_compile_options(strix_nemotron_cascade3_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Werror=all-warnings>)
+        endif()
+
+        add_executable(strix-cuda-nemotron-cascade3 apps/cuda_nemotron_cascade3_decode_main.cu)
+        target_link_libraries(strix-cuda-nemotron-cascade3 PRIVATE strix_nemotron_cascade3_cuda)
+        target_include_directories(strix-cuda-nemotron-cascade3 PRIVATE include src)
+        target_compile_features(strix-cuda-nemotron-cascade3 PRIVATE cxx_std_20 cuda_std_20)
+        target_compile_options(strix-cuda-nemotron-cascade3 PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false;--expt-relaxed-constexpr>)
+        if(MSVC)
+            target_compile_options(strix-cuda-nemotron-cascade3 PRIVATE
+                $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8,/W4,/wd4068,/wd4324,/wd4702,/wd4244,/wd4267,/wd4389,/wd4459>)
+        endif()
+        if(NOT DEFINED STRIX_WARNINGS_AS_ERRORS OR STRIX_WARNINGS_AS_ERRORS)
+            target_compile_options(strix-cuda-nemotron-cascade3 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Werror=all-warnings>)
+        endif()
     endif()
 endif()
 
