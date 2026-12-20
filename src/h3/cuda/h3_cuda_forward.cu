@@ -105,6 +105,8 @@ struct CudaDitEngine::Impl {
 
     // Persistent activation & scratch workspace (zero per-step mallocs)
     std::uint32_t max_rows = 0;
+    SparseOptions sparse_opts;
+    SparseWorkspace sparse_ws;
     DevBuf d_x, d_h, d_o, d_qkv, d_q, d_k, d_ao, d_sw;
     DevBuf d_q_i8, d_q_scale, d_flushed;
     DevBuf d_ada, d_mod[6];
@@ -229,7 +231,14 @@ struct CudaDitEngine::Impl {
 CudaDitEngine::CudaDitEngine(const GlobalWeights& g) : impl_(std::make_unique<Impl>(g)) {}
 CudaDitEngine::~CudaDitEngine() = default;
 
-std::uint64_t CudaDitEngine::resident_bytes() const { return impl_->resident; }
+std::uint64_t CudaDitEngine::resident_bytes() const { return impl_->resident + impl_->sparse_ws.bytes; }
+
+void CudaDitEngine::set_sparse_options(const SparseOptions& opts) {
+    impl_->sparse_opts = opts;
+    if (opts.enabled && impl_->max_rows > 0) {
+        impl_->sparse_ws.ensure(impl_->max_rows);
+    }
+}
 
 void CudaDitEngine::load_blocks(BlockSource& source, std::uint32_t max_rows) {
     auto& I = *impl_;
@@ -347,7 +356,8 @@ StreamOutputs CudaDitEngine::forward_step(const PackedLayout& L,
                                           const ForwardPlan& p,
                                           const StreamInputs& in,
                                           const PddContext* pdd,
-                                          DitTimings* timings) {
+                                          DitTimings* timings,
+                                          std::uint32_t model_call) {
     auto& I = *impl_;
     const std::uint32_t S = L.seq_len;
     const std::uint32_t nt = p.n_t();
@@ -426,9 +436,21 @@ StreamOutputs CudaDitEngine::forward_step(const PackedLayout& L,
                             bd.q_norm.as<std::uint16_t>(), bd.k_norm.as<std::uint16_t>(),
                             I.d_rc.as<std::uint16_t>(), I.d_rs.as<std::uint16_t>(),
                             kNormEps, I.d_q.as<std::uint16_t>(), I.d_k.as<std::uint16_t>(), I.stream);
-        launch_flash_attn_bf16_d128(I.d_q.as<std::uint16_t>(), I.d_k.as<std::uint16_t>(),
-                                    I.d_qkv.as<std::uint16_t>() + 2U * kInner, 3U * kInner, S, S,
-                                    I.d_ao.as<std::uint16_t>(), I.stream);
+        const bool use_sparse = I.sparse_opts.enabled &&
+                                S >= 256U && vseg.start < S &&
+                                model_call >= I.sparse_opts.dense_calls &&
+                                i >= I.sparse_opts.dense_layers &&
+                                !(i < 64U && ((I.sparse_opts.dense_layer_mask >> i) & 1ULL));
+        if (use_sparse) {
+            launch_flash_attn_bf16_d128_sparse(I.d_q.as<std::uint16_t>(), I.d_k.as<std::uint16_t>(),
+                                               I.d_qkv.as<std::uint16_t>() + 2U * kInner, 3U * kInner,
+                                               S, vseg.start, I.sparse_opts, I.sparse_ws,
+                                               I.d_ao.as<std::uint16_t>(), I.stream);
+        } else {
+            launch_flash_attn_bf16_d128(I.d_q.as<std::uint16_t>(), I.d_k.as<std::uint16_t>(),
+                                        I.d_qkv.as<std::uint16_t>() + 2U * kInner, 3U * kInner, S, S,
+                                        I.d_ao.as<std::uint16_t>(), I.stream);
+        }
         I.run_linear(bd.out, I.d_ao.as<std::uint16_t>(), S, o, false);
         launch_gate_residual(x, o, mr, mod_ptr[2], S, kHidden, I.stream);
 
