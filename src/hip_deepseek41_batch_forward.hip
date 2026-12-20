@@ -637,14 +637,14 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     const bool native_pass = pass_lock.owns_lock();
     const auto& segment = segments.front();
     // The prediction ABI requires an exact promise before the export.
-    // Use the last retired union as a cold-pass predictor. Only advice
-    // depends on this history, never demand or the live FFN result.
+    // Gate L+1 shadow advice on L+1's own retired miss history (not L's), so
+    // a warm layer L never suppresses lookahead for a cold layer L+1.
     std::array<unsigned, 40> probe{};
     bool cold_pass = false;
-    if (native_pass && !m.distributed() && segments.size() == 1 && !m.shexp_tp) {
+    if (native_pass && segments.size() == 1 && !m.shexp_tp) {
         for (unsigned l = 0; l + 1U < probe.size(); ++l) {
-            const auto misses = m.native->last_misses(l);
-            if (misses < 2 || m.model.layers[l + 1].engram) continue;
+            const auto misses = m.native->last_misses(l + 1U);
+            if (misses < 1 || m.model.layers[l + 1].engram) continue;
             probe[l] = misses >= 4 && segment.position >= 16 && m.trellis_attn.empty() && m.hybrid_scratch.p == nullptr ? 2U : 1U;
             cold_pass = true;
         }

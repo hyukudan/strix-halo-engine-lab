@@ -16,6 +16,7 @@ int main() {
     static_assert(!Probe::confident(probe_ids, weights, 2, 3, 4));
     static_assert(Probe::confident(probe_ids, weights, 1, 3, 1));
     static_assert(!Probe::confident(probe_ids, weights, 1, 3, 2));
+    static_assert(Probe::tier(0) == 0 && Probe::tier(1) == 1 && Probe::tier(3) == 1 && Probe::tier(4) == 2);
     using strix::deepseek41::native_exposed_gbps;
     if (native_exposed_gbps(8000, 2000) != 4.0 || native_exposed_gbps(8000, 0) != 0.0) return 25;
     using strix::deepseek41::native_buffer_slots;
