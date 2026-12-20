@@ -39,7 +39,8 @@ It supports CLI generation, OpenAI-compatible HTTP serving and CUDA for selected
 | [Inkling 2 Mini](docs/models/inkling2-mini/README.md) | Strix or RTX node, replicas | CLI and HTTP |
 | [Inkling 2 Small](docs/models/inkling2-small/README.md) | Host | Checkpoint inspection |
 | [Nemotron 3.5 Bolt E4B](docs/models/nemotron-3.5-bolt-e4b/README.md) | Strix node, opt-in pair prefill | CLI and single-node HTTP |
-| [MiniMax H3](docs/models/minimax-h3/README.md) and [H3-Image](docs/models/minimax-h3/image-pair.md) | Strix node or pair | Audio, video and image generation |
+| Nemotron-Labs-Cascade-3-30B-A3B (`31.6B/3B`) | Strix node or pair TP2, RTX | CLI (`bf16`/`fp16`/`q8_0`/`int4`/`FP8`/`NVFP4`), `--moe-iu4-turbo` / `--iu4-dense-turbo` |
+| [MiniMax H3](docs/models/minimax-h3/README.md) and [H3-Image](docs/models/minimax-h3/image-pair.md) | Strix node or pair, RTX (`sm_120a`) | Audio, video and image generation (`strix-h3-image`, `strix-h3-image-cuda`) |
 
 Hy4 HTTP `--tp2` uses one process per rank and one serving slot. Merged PR #1473 enables
 exact MTP on this route when the pack admits it. Use `--no-mtp` or `STRIX_HY4_TP_SERVE_SPEC=0`
@@ -186,7 +187,7 @@ Selected measured results on Strix Halo (HIP, factory power limits, USB4 pairs) 
 NVIDIA RTX PRO 6000 (CUDA, 522 W power limit) from the 2026-11-30 campaign. Rates are workload-specific. C1 is one
 client, C8 is eight concurrent clients.
 
-### Latest verified highlights (2026-12-19, `main` @ `472409c5cf` + `TierStream` @ `c7c3c24`)
+### Latest verified highlights (2026-12-20, `main` @ `03b6a5165f` + `TierStream` @ `c7c3c24`)
 
 All rows below are measured on real hardware with exact parity checks and clean USB4 integrity (zero weight changes).
 
@@ -198,7 +199,7 @@ All rows below are measured on real hardware with exact parity checks and clean 
 | **DeepSeek-V4.1-Flash-1214** (`550.7B` `b17`) | **2× Strix Halo EP2** | `8K` cold/warm `C=1 exact` / `C=2 exact` / `C=8 exact` | **26.02 / 12.87 / 10.08** *(warm agg)* | **640.78 / 626.48 / 643.66** *(cold)* | `128/128` exact; `clean` USB4; `−3.20 GiB/rank` deferred reserve (`5,535–5,568` res); `turbo+SH0` `−29%` USB4 |
 | **Muse-Glimmer-1.5-30B** (`NVFP4`) | **RTX PRO 6000** | Plain / Pooled / Peak (`DF_B=16`) / `C=8` | **80.0** / **183.3** / **691.5** *(512t)* / **364.9** | **11.6K** *(3.1K)* | `4/4` bit-exact `Plain==B16==B24`; `NVFP4 SplitK` + CUDA fusions (`+56.9%` pooled) |
 | **Muse-Glimmer-1.5-30B** (`INT4`) | **RTX PRO 6000** | Plain / Pooled / Peak (`DF_B=16`) / `C=8` | **79.8** / **170.4** / **455.6** *(512t)* / **243.4** | **7.2K** *(FP8=1)* | Shared `W4A8` + `DF_B=24` (`454.2` peak); `4/4` & `8/8` bit-exact vs baseline |
-| **Muse-Glimmer-1.5-30B** (`INT4`) | **2× Strix Halo TP2** | `C=1` / `C=8` plain (`5.90×`) / `C=8` turbo adaptive (`t=64`) | — / **101.8** / **385.88** | **1,013.5–1,032.8** *(turbo)* / **873.6–887.7** *(BF16 exact)* | `2.45×` `C=8` adaptive; `128/128` exact BF16; native GPU vision (`cos min 1.000000`) |
+| **Muse-Glimmer-1.5-30B** (`INT4`) | **1× / 2× Strix Halo TP2** | `1×` `DF_B=16` (`128t/256t`) / `2×` `DF_B=16` (`128t/256t`, `turbo`) / `C=8` `agg_e2e` | **110.28 / 121.77** (`1×`) · **146.77 / 159.04** (`2×`) · `59.61` (`C=8`, `sum_dec 436.3`) | **620–635** (`1×`) · **994–1,033** (`2×`) | `41/41` exact greedy parity; `9/9` `clean` USB4; beats `ROCm/plasm#103` (`151.3 / 554.3`) by **`+5.1%` dec & `1.79×` pf** |
 | **GLM-5.3-Flash** (`EXL3 4.05bpw`) | **2× Strix Halo TP2** | HTTP `2K/8K` `exact` / `fast` (`bf16`) / `turbo` (`i8b64` fused) | 30.87–32.69 / 33.21–32.46 / **32.05–33.75** | 568–657 / **825–992.6** / **820–986.9** | `post_expand_packed` bitwise exact (`64M` pairs); `−54.2%` USB4; `--selftest 8`: `36.9/47.8/56.0/61.5/68.2` |
 | **MiniMax-M3.1-Flash** (`EXL3 3.06bpw`) | **2× Strix Halo TP2** | Plain `2K/8K` `exact` / `fast` / `turbo` (`i8b64`); `DSpark turbo` JSON | 23.4 / 23.5 / **27.8** (`2K`); **38.81** (`DSpark`) | 686.8 / **775.5** / **776.0** (`8K`, `640.4` `2K`) | `clean` USB4; `−57.3%` USB4 (`turbo` plain); native GPU vision wired |
 | **Qwen3.8-Flash-Next** (`Q4_K_XL`) | **1× Strix Halo** | `2K/8K` `exact` / `fast` / `turbo` (`T2048`/`T8192`) | **24.41–24.70** | `1,023–1,029` / **1,794–2,065** / **1,805–2,176.6** | Auto-prefill qualification fixed with `ROCR_VISIBLE_DEVICES=0`; `+13.7%` `8K` pf, `+11–19%` dec |
@@ -206,7 +207,9 @@ All rows below are measured on real hardware with exact parity checks and clean 
 | **Qwen3.8-27B** | **1× / 2× Strix Halo** | `1×` `8K` FAST / `2× TP2` `2K/8K` FAST (`INT8_G256`) | **36.24** (`1×`) / **53.79 / 50.39** (`2×`) | **629.7** (`1×`) / **882.8 / 1,022.5** (`2×`) | `128/128` exact; native GPU vision wired |
 | **Hy4-flash** | **1× / 2× Strix Halo** | `1×` `32.5K` / `2×` TP2 ring `4K/8K` / `8K` layer-split | **28.40** (`1×`) / **43.25** (`2× q8_0`) | **812.8** (`1×`) / **1,032–1,044** (`1.85×`) / **1,364.4** (LS) | Exact `logits_fnv64` & `ids_md5`; zero `LinkMux` race; native GPU vision wired |
 | **Nemotron-Labs-Cascade-3-30B-A3B** (`31.6B/3B`) | **RTX PRO 6000** | `BF16` / `FP8` (`fast`) / `NVFP4` (`turbo`, `17.1 GiB`) | 188.5 / **357.7** / **513.2** *(live **538.7**)* | 14.9K / **27.6K** / **20.9K** *(2K)* | `0.000` Graph vs Eager; `92/92` FP8 & `91/92` NVFP4 Fib parity; `1.72×` RTX 5090 `313 tok/s` |
-| **Nemotron-Labs-Cascade-3-30B-A3B** (`31.6B/3B`) | **1× / 2× Strix Halo TP2** | `1× int4` (`q-lm`) / `2× tp_split exact` / `2× tp_split turbo` (`INT8_G256`, `q-lm`) | **78.2** (**93.9**) / **108.7** / **109.2** (**125.5** live) | **3,078.5** / 2,088.6 / **3,760.9** *(2K)* | `4.54×` pf (`8K: 3,603`); `clean` USB4; `38/38` Fib exact; `5.46 s` load (`12.2×`) |
+| **Nemotron-Labs-Cascade-3-30B-A3B** (`31.6B/3B`) | **1× / 2× Strix Halo TP2** | `1× int4` (`W4A16` / `full IU4`) / `2× TP2` (`tp_split` / `ep_experts full IU4`, `i4b64`) | **93.81** (`1×`) · **130.75** (`2× tp_split`) · **121.67** (`2× ep_experts`) | **3,295.6 / 5,392.8** (`1×`) · **6,578.2 / 6,621.2** (`2× 2K/8K IU4`) | `clean` USB4 (`675` pcs); `0.000` parity; `2×` compute `9,490 tok/s` (`ar 367.5 ms`); `2×` beats `1× Spark` (`60–78.5`) by `+67–118%` dec |
+| **MiniMax-H3-Image** (`int8-convrot` + FP16 VAE) | **RTX PRO 6000** (`sm_120a`) | `1024²` / `2048²` / `4096²` (`6`-step PDD, `--fast-sparse`, `23.4–26.1 GB` VRAM) | — | — | **`0.92 s` / `3.19 s` / `14.60 s` DiT (`15.84 s` w/ VAE)**; `cos 0.99997`; **`3.7×` / `1.79×`** vs RTX 5090 ComfyUI |
+| **MiniMax-H3-Image** (`int8-convrot` + ComfyUI TE) | **1× / 2× Strix Halo** | `1024²` (`1× BN=256` / `2× i4`) · `2048²` `--fast-sparse` (`1×` / `2× i4`) | — | — | **`12.49 s / 10.11 s`** (`1024²`, `0.74 s/step` `2×`) · **`34.06 s / 23.47 s`** (`2048²`, `2.73 s/step` `2×`); `clean` USB4; exit `0/0` |
 
 ### Strix Halo (HIP) — Single request (2026-12-11 baseline)
 
