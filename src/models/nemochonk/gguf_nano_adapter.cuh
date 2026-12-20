@@ -33,11 +33,16 @@
 
 #ifdef __HIPCC__
 #include <hip/hip_runtime.h>
+#ifdef STRIX_NANO_USE_HIPBLAS
+#include <hipblas/hipblas.h>
+#define STRIX_NANO_HAS_BLAS 1
+#endif
 #define STRIX_GN_API(x) hip##x
 #else
 #include <cuda_runtime.h>
 #ifdef STRIX_NANO_USE_CUBLAS
 #include <cublas_v2.h>
+#define STRIX_NANO_HAS_BLAS 1
 #endif
 #define STRIX_GN_API(x) cuda##x
 #endif
@@ -568,46 +573,77 @@ struct ResidentStore {
 };
 
 // ---------------------------------------------------------------------------
-// CUDA Graph wrapper
+// CUDA / HIP Graph wrapper
 // ---------------------------------------------------------------------------
 struct DecodeGraph {
-#ifdef __HIPCC__
-    bool captured = false;
-    void reset() { captured = false; }
-    template <class Fn> void launch(STRIX_GN_API(Stream_t), Fn &&fn) { fn(); }
-#else
-    cudaGraph_t graph = nullptr;
-    cudaGraphExec_t exec = nullptr;
+    STRIX_GN_API(Graph_t) graph = nullptr;
+    STRIX_GN_API(GraphExec_t) exec = nullptr;
     bool captured = false;
     DecodeGraph() = default;
     DecodeGraph(const DecodeGraph &) = delete;
     DecodeGraph &operator=(const DecodeGraph &) = delete;
     ~DecodeGraph() { reset(); }
     void reset() {
-        if (exec) { (void)cudaGraphExecDestroy(exec); exec = nullptr; }
-        if (graph) { (void)cudaGraphDestroy(graph); graph = nullptr; }
+        if (exec) { (void)STRIX_GN_API(GraphExecDestroy)(exec); exec = nullptr; }
+        if (graph) { (void)STRIX_GN_API(GraphDestroy)(graph); graph = nullptr; }
         captured = false;
     }
-    template <class Fn> void launch(cudaStream_t stream, Fn &&fn) {
+    template <class Fn> void launch(STRIX_GN_API(Stream_t) stream, Fn &&fn) {
         if (captured) {
-            gpu::check(cudaGraphLaunch(exec, stream));
+            gpu::check(STRIX_GN_API(GraphLaunch)(exec, stream));
             return;
         }
-        gpu::check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+        gpu::check(STRIX_GN_API(StreamBeginCapture)(stream, STRIX_GN_API(StreamCaptureModeGlobal)));
         fn();
-        gpu::check(cudaStreamEndCapture(stream, &graph));
-        gpu::check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        gpu::check(STRIX_GN_API(StreamEndCapture)(stream, &graph));
+        gpu::check(STRIX_GN_API(GraphInstantiate)(&exec, graph, nullptr, nullptr, 0));
         captured = true;
-        gpu::check(cudaGraphLaunch(exec, stream));
+        gpu::check(STRIX_GN_API(GraphLaunch)(exec, stream));
     }
-#endif
 };
 
 // ---------------------------------------------------------------------------
-// cuBLAS BF16 / F32 Tensor Core wrapper
+// cuBLAS / hipBLAS BF16 / F32 GEMM wrapper
 // ---------------------------------------------------------------------------
 struct CublasCtx {
-#if !defined(__HIPCC__) && defined(STRIX_NANO_USE_CUBLAS)
+#if defined(__HIPCC__) && defined(STRIX_NANO_USE_HIPBLAS)
+    hipblasHandle_t handle = nullptr;
+    CublasCtx() {
+        if (hipblasCreate(&handle) != HIPBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("hipblasCreate failed");
+    }
+    ~CublasCtx() { if (handle) (void)hipblasDestroy(handle); }
+    CublasCtx(const CublasCtx &) = delete;
+    CublasCtx &operator=(const CublasCtx &) = delete;
+    void set_stream(hipStream_t s) const {
+        if (hipblasSetStream(handle, s) != HIPBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("hipblasSetStream failed");
+    }
+    void gemm_bf16_f32(const void *W_bf16, const std::uint16_t *X_bf16, float *Y_f32, unsigned M,
+                       unsigned k, unsigned rows, hipStream_t stream) const {
+        if (M == 0) return;
+        set_stream(stream);
+        const float alpha = 1.f, beta = 0.f;
+        hipblasStatus_t st = hipblasGemmEx(
+            handle, HIPBLAS_OP_T, HIPBLAS_OP_N, int(rows), int(M), int(k), &alpha, W_bf16, HIP_R_16BF, int(k),
+            X_bf16, HIP_R_16BF, int(k), &beta, Y_f32, HIP_R_32F, int(rows), HIPBLAS_COMPUTE_32F,
+            HIPBLAS_GEMM_DEFAULT);
+        if (st != HIPBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("hipblasGemmEx(BF16) failed: " + std::to_string(int(st)));
+    }
+    void gemm_f32(const void *W_f32, const float *X_f32, float *Y_f32, unsigned M, unsigned k,
+                  unsigned rows, hipStream_t stream) const {
+        if (M == 0) return;
+        set_stream(stream);
+        const float alpha = 1.f, beta = 0.f;
+        hipblasStatus_t st = hipblasGemmEx(
+            handle, HIPBLAS_OP_T, HIPBLAS_OP_N, int(rows), int(M), int(k), &alpha, W_f32, HIP_R_32F, int(k),
+            X_f32, HIP_R_32F, int(k), &beta, Y_f32, HIP_R_32F, int(rows), HIPBLAS_COMPUTE_32F,
+            HIPBLAS_GEMM_DEFAULT);
+        if (st != HIPBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("hipblasGemmEx(F32) failed: " + std::to_string(int(st)));
+    }
+#elif !defined(__HIPCC__) && defined(STRIX_NANO_USE_CUBLAS)
     cublasHandle_t handle = nullptr;
     CublasCtx() {
         if (cublasCreate(&handle) != CUBLAS_STATUS_SUCCESS)
@@ -2079,7 +2115,7 @@ struct NanoRunner {
                        unsigned rows, float clamp = -1.f, bool reuse_x_bf16 = false) {
         GgmlType type{};
         const void *w = store.mat_ptr(name, type);
-#if !defined(__HIPCC__) && defined(STRIX_NANO_USE_CUBLAS)
+#ifdef STRIX_NANO_HAS_BLAS
         if (T > 8) {
             if (type == GgmlType::BF16) {
                 if (!reuse_x_bf16) {
@@ -2135,7 +2171,7 @@ struct NanoRunner {
         pf_prof.hc_ms += prof_mark();
 
         bool x_cast = false;
-#if !defined(__HIPCC__) && defined(STRIX_NANO_USE_CUBLAS)
+#ifdef STRIX_NANO_HAS_BLAS
         if (T > 8) {
             const size_t n = size_t(T) * cfg.hidden;
             f32_to_bf16_kernel<<<unsigned(std::min<size_t>((n + 255) / 256, 65535)), 256, 0, stream>>>(
@@ -2192,7 +2228,7 @@ struct NanoRunner {
         pf_prof.hc_ms += prof_mark();
 
         bool x_cast = false;
-#if !defined(__HIPCC__) && defined(STRIX_NANO_USE_CUBLAS)
+#ifdef STRIX_NANO_HAS_BLAS
         if (T > 8) {
             const size_t n = size_t(T) * cfg.hidden;
             f32_to_bf16_kernel<<<unsigned(std::min<size_t>((n + 255) / 256, 65535)), 256, 0, stream>>>(
@@ -2258,7 +2294,7 @@ struct NanoRunner {
         const auto &dn_exps = store.req(p + "ffn_down_exps.weight");
         constexpr unsigned INTER = 4096;
 
-#if !defined(__HIPCC__) && defined(STRIX_NANO_USE_CUBLAS)
+#ifdef STRIX_NANO_HAS_BLAS
         if (T > 8) {
             const unsigned total_slots = T * cfg.top_k;
             gpu::check(STRIX_GN_API(MemsetAsync)(pf.counts->p, 0, cfg.experts * sizeof(unsigned), stream));
@@ -2517,7 +2553,11 @@ inline int run_main(int argc, char **argv) {
 
     if (mtp_draft > 3) throw std::invalid_argument("--mtp-draft must be in [0, 3]");
     gpu::check(STRIX_GN_API(SetDevice)(device));
-    STRIX_GN_API(DeviceProp) prop{};
+#ifdef __HIPCC__
+    hipDeviceProp_t prop{};
+#else
+    cudaDeviceProp prop{};
+#endif
     gpu::check(STRIX_GN_API(GetDeviceProperties)(&prop, device));
     std::cout << "Device " << device << ": " << prop.name
 #ifdef __HIPCC__
