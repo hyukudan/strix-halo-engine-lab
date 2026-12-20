@@ -8,7 +8,7 @@ add_library(strix_h3_vae_host STATIC src/bp_codec.cpp src/h3/vae/vae_io.cpp src/
 target_link_libraries(strix_h3_vae_host PUBLIC strix_h3_common Threads::Threads)
 if(MSVC)
     target_compile_definitions(strix_h3_vae_host PUBLIC _CRT_SECURE_NO_WARNINGS)
-    target_compile_options(strix_h3_vae_host PUBLIC /fp:strict)
+    target_compile_options(strix_h3_vae_host PUBLIC $<$<COMPILE_LANGUAGE:CXX>:/fp:strict>)
 endif()
 if(BUILD_TESTING)
     add_executable(strix-h3-vae-host-tests tests/h3/vae/vae_host_tests.cpp)
