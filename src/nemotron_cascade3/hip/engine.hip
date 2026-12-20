@@ -1423,6 +1423,32 @@ void allocate_engine_storage(HipEngine::Impl& impl) {
         impl.lm_head_owned = true;
     }
 
+    // Check whether opt-in --moe-iu4-turbo can be activated for this engine configuration.
+    if (impl.options.moe_iu4_turbo && pat.moe_count() > 0U) {
+        if (req_fmt != WeightFormat::int4) {
+            if (!impl.options.quiet && impl.tp.rank == 0U) {
+                std::fprintf(stderr,
+                             "[cascade3] WARN: --moe-iu4-turbo requires --weight-format int4 (got %s); falling back to W4A16\n",
+                             weight_format_name(req_fmt));
+            }
+        } else if (impl.tp.world_size > 1U && impl.tp.moe_strategy == MoeTpStrategy::tp_split) {
+            if (!impl.options.quiet && impl.tp.rank == 0U) {
+                std::fprintf(stderr,
+                             "[cascade3] WARN: --moe-iu4-turbo requires --moe-tp ep_experts in TP2 "
+                             "(tp_split local_moe_inter=%u does not match 1856->1920); falling back to W4A16\n",
+                             impl.tp.local_moe_inter);
+            }
+        } else if ((H % 128U) != 0U || (impl.tp.local_moe_inter % 16U) != 0U) {
+            if (!impl.options.quiet && impl.tp.rank == 0U) {
+                std::fprintf(stderr,
+                             "[cascade3] WARN: --moe-iu4-turbo unsupported shape (hidden=%u, local_moe_inter=%u); falling back to W4A16\n",
+                             H, impl.tp.local_moe_inter);
+            }
+        } else {
+            impl.moe_iu4_turbo_active = true;
+        }
+    }
+
     // Per-layer weights (rank-local TP shard)
     impl.layers.resize(c.layers);
     std::uint32_t m_idx = 0U, a_idx = 0U, e_idx = 0U;
@@ -1462,6 +1488,32 @@ void allocate_engine_storage(HipEngine::Impl& impl) {
                 alloc_w_expert_bank(impl.tp.local_n_experts, impl.tp.local_moe_inter, H, req_fmt);
             ld.moe.experts_down =
                 alloc_w_expert_bank(impl.tp.local_n_experts, H, impl.tp.local_moe_inter, req_fmt);
+            if (impl.moe_iu4_turbo_active) {
+                const std::uint32_t inter_pad = ((impl.tp.local_moe_inter + 127U) / 128U) * 128U;
+                const std::uint32_t ne = impl.tp.local_n_experts;
+                const std::size_t up_code_stride = static_cast<std::size_t>(impl.tp.local_moe_inter) * H / 2U;
+                const std::size_t up_step_stride = static_cast<std::size_t>(impl.tp.local_moe_inter) * (H / 128U);
+                const std::size_t dn_code_stride = static_cast<std::size_t>(H) * inter_pad / 2U;
+                const std::size_t dn_step_stride = static_cast<std::size_t>(H) * (inter_pad / 128U);
+                auto& tb = ld.moe.turbo_experts;
+                tb.num_experts = ne;
+                tb.hidden = H;
+                tb.inter = impl.tp.local_moe_inter;
+                tb.inter_padded = inter_pad;
+                tb.up_code_stride = up_code_stride;
+                tb.up_step_stride = up_step_stride;
+                tb.down_code_stride = dn_code_stride;
+                tb.down_step_stride = dn_step_stride;
+                tb.up_codes = impl.alloc_device_typed<std::uint8_t>(static_cast<std::size_t>(ne) * up_code_stride);
+                tb.up_steps = impl.alloc_device_typed<float>(static_cast<std::size_t>(ne) * up_step_stride);
+                tb.down_codes = impl.alloc_device_typed<std::uint8_t>(static_cast<std::size_t>(ne) * dn_code_stride);
+                tb.down_steps = impl.alloc_device_typed<float>(static_cast<std::size_t>(ne) * dn_step_stride);
+                C3_HIP_CK(hipMemsetAsync(tb.up_codes, 0, static_cast<std::size_t>(ne) * up_code_stride, impl.stream));
+                C3_HIP_CK(hipMemsetAsync(tb.down_codes, 0, static_cast<std::size_t>(ne) * dn_code_stride, impl.stream));
+                weight_bytes += static_cast<std::uint64_t>(ne) *
+                                (up_code_stride + up_step_stride * sizeof(float) +
+                                 dn_code_stride + dn_step_stride * sizeof(float));
+            }
             break;
         }
         }
@@ -1583,8 +1635,25 @@ void allocate_engine_storage(HipEngine::Impl& impl) {
         impl.d_moe_tiles_tail32 = static_cast<MoeTileDesc*>(alloc_ws_raw(impl.tp.local_n_experts * sizeof(MoeTileDesc)));
         impl.d_moe_num_tiles = alloc_ws_u32(3U);
         impl.d_moe_act_16 = alloc_ws_u16(chunk_sz * K * impl.tp.local_moe_inter);
-        if (impl.moe_legacy_combine) {
+        if (impl.moe_legacy_combine || impl.moe_iu4_turbo_active) {
             impl.d_moe_down_f32 = alloc_ws_f32(chunk_sz * K * H);
+        }
+        if (impl.moe_iu4_turbo_active) {
+            const std::uint32_t inter_pad = ((impl.tp.local_moe_inter + 127U) / 128U) * 128U;
+            auto align256 = [](std::size_t n) { return (n + 255U) & ~std::size_t{255U}; };
+            auto pad16 = [](std::size_t r) { return (r + 15U) & ~std::size_t{15U}; };
+            const std::size_t max_slots = chunk_sz * K;
+            std::size_t tb = 0U;
+            tb += align256(pad16(chunk_sz) * H / 2U);
+            tb += align256(pad16(chunk_sz) * (H / 128U) * sizeof(std::uint32_t));
+            tb += align256(pad16(chunk_sz) * sizeof(float));
+            tb += align256(max_slots * inter_pad * sizeof(float));
+            tb += align256(pad16(max_slots) * inter_pad / 2U);
+            tb += align256(pad16(max_slots) * (inter_pad / 128U) * sizeof(std::uint32_t));
+            tb += align256(pad16(max_slots) * sizeof(float));
+            impl.moe_turbo_ws_bytes = tb;
+            impl.d_moe_turbo_ws = static_cast<std::uint8_t*>(alloc_ws_raw(tb));
+            C3_HIP_CK(hipMemsetAsync(impl.d_moe_turbo_ws, 0, tb, impl.stream));
         }
     }
 
@@ -2138,18 +2207,36 @@ std::unique_ptr<HipEngine> HipEngine::load_safetensors(const std::filesystem::pa
                     break;
                 case C::moe_expert_up: {
                     const auto local_e = static_cast<std::uint32_t>(canon->expert) - tp.expert_begin;
-                    upload_matrix_slice_from_wire(ld.moe.experts_up.expert_view(local_e), 0U, host_buf, t.wire_dtype,
+                    const MatrixWeight ev = ld.moe.experts_up.expert_view(local_e);
+                    upload_matrix_slice_from_wire(ev, 0U, host_buf, t.wire_dtype,
                                                   c.moe_intermediate_size, H,
                                                   tp.moe_inter_begin, tp.local_moe_inter, 0U, H,
                                                   gpu_scratch, host_bf16_stage, impl->stream);
+                    if (impl->moe_iu4_turbo_active) {
+                        auto& tb = ld.moe.turbo_experts;
+                        C3_HIP_CK(hip_detail::launch_requantise_int4_soa_to_turbo(
+                            ev, tb.hidden,
+                            tb.up_codes + static_cast<std::size_t>(local_e) * tb.up_code_stride,
+                            tb.up_steps + static_cast<std::size_t>(local_e) * tb.up_step_stride,
+                            impl->stream));
+                    }
                     break;
                 }
                 case C::moe_expert_down: {
                     const auto local_e = static_cast<std::uint32_t>(canon->expert) - tp.expert_begin;
-                    upload_matrix_slice_from_wire(ld.moe.experts_down.expert_view(local_e), 0U, host_buf, t.wire_dtype,
+                    const MatrixWeight ev = ld.moe.experts_down.expert_view(local_e);
+                    upload_matrix_slice_from_wire(ev, 0U, host_buf, t.wire_dtype,
                                                   H, c.moe_intermediate_size,
                                                   0U, H, tp.moe_inter_begin, tp.local_moe_inter,
                                                   gpu_scratch, host_bf16_stage, impl->stream);
+                    if (impl->moe_iu4_turbo_active) {
+                        auto& tb = ld.moe.turbo_experts;
+                        C3_HIP_CK(hip_detail::launch_requantise_int4_soa_to_turbo(
+                            ev, tb.inter_padded,
+                            tb.down_codes + static_cast<std::size_t>(local_e) * tb.down_code_stride,
+                            tb.down_steps + static_cast<std::size_t>(local_e) * tb.down_step_stride,
+                            impl->stream));
+                    }
                     break;
                 }
                 default:
@@ -2275,12 +2362,27 @@ std::unique_ptr<HipEngine> HipEngine::from_host_weights(const Config& config,
             }
             for (std::uint32_t le = 0U; le < tp.local_n_experts; ++le) {
                 const std::uint32_t ge = tp.expert_begin + le;
-                upload_matrix_slice_from_f32(dst.moe.experts_up.expert_view(le), 0U, src.moe.experts[ge].up_proj,
+                const MatrixWeight ev_up = dst.moe.experts_up.expert_view(le);
+                const MatrixWeight ev_dn = dst.moe.experts_down.expert_view(le);
+                upload_matrix_slice_from_f32(ev_up, 0U, src.moe.experts[ge].up_proj,
                                              c.moe_intermediate_size, H,
                                              tp.moe_inter_begin, tp.local_moe_inter, 0U, H, impl->stream);
-                upload_matrix_slice_from_f32(dst.moe.experts_down.expert_view(le), 0U, src.moe.experts[ge].down_proj,
+                upload_matrix_slice_from_f32(ev_dn, 0U, src.moe.experts[ge].down_proj,
                                              H, c.moe_intermediate_size,
                                              0U, H, tp.moe_inter_begin, tp.local_moe_inter, impl->stream);
+                if (impl->moe_iu4_turbo_active) {
+                    auto& tb = dst.moe.turbo_experts;
+                    C3_HIP_CK(hip_detail::launch_requantise_int4_soa_to_turbo(
+                        ev_up, tb.hidden,
+                        tb.up_codes + static_cast<std::size_t>(le) * tb.up_code_stride,
+                        tb.up_steps + static_cast<std::size_t>(le) * tb.up_step_stride,
+                        impl->stream));
+                    C3_HIP_CK(hip_detail::launch_requantise_int4_soa_to_turbo(
+                        ev_dn, tb.inter_padded,
+                        tb.down_codes + static_cast<std::size_t>(le) * tb.down_code_stride,
+                        tb.down_steps + static_cast<std::size_t>(le) * tb.down_step_stride,
+                        impl->stream));
+                }
             }
             break;
         }

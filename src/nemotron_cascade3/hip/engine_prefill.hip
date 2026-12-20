@@ -3,6 +3,7 @@
 #if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "attn_core/dense_flash_prefill.hpp"
+#include "moe_iu4a4_turbo.hpp"
 #endif
 
 #include <algorithm>
@@ -2164,8 +2165,9 @@ void run_prefill_chunk(HipEngine::Impl& impl, std::span<const std::uint32_t> chu
 
             // 3. Bucket token-expert pairs and build split full/tail grouped WMMA tile queues
             const std::uint32_t total_slots = rows * K;
-            const bool split_tails = (moe_bm == 128U) && !impl.moe_legacy_combine;
-            const bool use_direct_atomic = !impl.moe_legacy_combine;
+            const bool use_iu4_turbo = impl.moe_iu4_turbo_active && ld.moe.turbo_experts.valid();
+            const bool split_tails = (moe_bm == 128U) && !impl.moe_legacy_combine && !use_iu4_turbo;
+            const bool use_direct_atomic = !impl.moe_legacy_combine && !use_iu4_turbo;
             std::uint32_t num_tiles_full = 0U;
             std::uint32_t num_tiles_tail64 = 0U;
             std::uint32_t num_tiles_tail32 = 0U;
@@ -2290,47 +2292,70 @@ void run_prefill_chunk(HipEngine::Impl& impl, std::span<const std::uint32_t> chu
             }
 
             if (num_tiles_full > 0U || num_tiles_tail64 > 0U || num_tiles_tail32 > 0U) {
-                // 4. Grouped MoE up_proj + zero-copy indexed A gather + FUSED ReLU^2 -> 16-bit
-                if (num_tiles_full > 0U) {
-                    C3_HIP_CK((dispatch_moe_grouped_gemm<true, GemmEpilogue::relu2_to_16>(
-                        ld.moe.experts_up, impl.d_normed_16, impl.d_sorted_tok_idx, nullptr,
-                        impl.d_moe_tiles, num_tiles_full, d_num_full_ptr, moe_bm, nullptr, impl.d_moe_act_16, stream)));
-                }
-                if (num_tiles_tail64 > 0U) {
-                    C3_HIP_CK((dispatch_moe_grouped_gemm<true, GemmEpilogue::relu2_to_16>(
-                        ld.moe.experts_up, impl.d_normed_16, impl.d_sorted_tok_idx, nullptr,
-                        impl.d_moe_tiles_tail64, num_tiles_tail64, d_num_tail64_ptr, 64U, nullptr, impl.d_moe_act_16, stream)));
-                }
-                if (num_tiles_tail32 > 0U) {
-                    C3_HIP_CK((dispatch_moe_grouped_gemm<true, GemmEpilogue::relu2_to_16>(
-                        ld.moe.experts_up, impl.d_normed_16, impl.d_sorted_tok_idx, nullptr,
-                        impl.d_moe_tiles_tail32, num_tiles_tail32, d_num_tail32_ptr, 32U, nullptr, impl.d_moe_act_16, stream)));
-                }
-                mark(tp0, ms_moe_up);
-
-                // 5. Grouped MoE down_proj (default: direct weighted atomicAdd into moe_dst, NO 6.08 GB d_moe_down_f32!)
-                if (use_direct_atomic) {
+#if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
+                if (use_iu4_turbo) {
+                    const auto& tb = ld.moe.turbo_experts;
+                    ::strix::nemotron_cascade3::moe_iu4a4_turbo::TurboMoeImage img{};
+                    img.up_codes = tb.up_codes;
+                    img.up_steps = tb.up_steps;
+                    img.down_codes = tb.down_codes;
+                    img.down_steps = tb.down_steps;
+                    img.num_experts = tb.num_experts;
+                    img.hidden = tb.hidden;
+                    img.inter = tb.inter;
+                    img.inter_padded = tb.inter_padded;
+                    ::strix::nemotron_cascade3::moe_iu4a4_turbo::TurboMoeWorkspace tws{};
+                    tws.base = impl.d_moe_turbo_ws;
+                    tws.bytes = impl.moe_turbo_ws_bytes;
+                    C3_HIP_CK(::strix::nemotron_cascade3::moe_iu4a4_turbo::launch_cascade3_moe_iu4a4_turbo(
+                        img, impl.d_normed_f32, impl.d_sorted_tok_idx, impl.d_moe_tiles, d_num_full_ptr,
+                        rows, total_slots, num_tiles_full, moe_bm, tws, impl.d_moe_down_f32, stream));
+                    mark(tp0, ms_moe_up);
+                } else
+#endif
+                {
+                    // 4. Grouped MoE up_proj + zero-copy indexed A gather + FUSED ReLU^2 -> 16-bit
                     if (num_tiles_full > 0U) {
-                        C3_HIP_CK((dispatch_moe_grouped_gemm<false, GemmEpilogue::weighted_atomic_add>(
-                            ld.moe.experts_down, impl.d_moe_act_16, impl.d_sorted_tok_idx, impl.d_sorted_weights,
-                            impl.d_moe_tiles, num_tiles_full, d_num_full_ptr, moe_bm, moe_dst, nullptr, stream)));
+                        C3_HIP_CK((dispatch_moe_grouped_gemm<true, GemmEpilogue::relu2_to_16>(
+                            ld.moe.experts_up, impl.d_normed_16, impl.d_sorted_tok_idx, nullptr,
+                            impl.d_moe_tiles, num_tiles_full, d_num_full_ptr, moe_bm, nullptr, impl.d_moe_act_16, stream)));
                     }
                     if (num_tiles_tail64 > 0U) {
-                        C3_HIP_CK((dispatch_moe_grouped_gemm<false, GemmEpilogue::weighted_atomic_add>(
-                            ld.moe.experts_down, impl.d_moe_act_16, impl.d_sorted_tok_idx, impl.d_sorted_weights,
-                            impl.d_moe_tiles_tail64, num_tiles_tail64, d_num_tail64_ptr, 64U, moe_dst, nullptr, stream)));
+                        C3_HIP_CK((dispatch_moe_grouped_gemm<true, GemmEpilogue::relu2_to_16>(
+                            ld.moe.experts_up, impl.d_normed_16, impl.d_sorted_tok_idx, nullptr,
+                            impl.d_moe_tiles_tail64, num_tiles_tail64, d_num_tail64_ptr, 64U, nullptr, impl.d_moe_act_16, stream)));
                     }
                     if (num_tiles_tail32 > 0U) {
-                        C3_HIP_CK((dispatch_moe_grouped_gemm<false, GemmEpilogue::weighted_atomic_add>(
-                            ld.moe.experts_down, impl.d_moe_act_16, impl.d_sorted_tok_idx, impl.d_sorted_weights,
-                            impl.d_moe_tiles_tail32, num_tiles_tail32, d_num_tail32_ptr, 32U, moe_dst, nullptr, stream)));
+                        C3_HIP_CK((dispatch_moe_grouped_gemm<true, GemmEpilogue::relu2_to_16>(
+                            ld.moe.experts_up, impl.d_normed_16, impl.d_sorted_tok_idx, nullptr,
+                            impl.d_moe_tiles_tail32, num_tiles_tail32, d_num_tail32_ptr, 32U, nullptr, impl.d_moe_act_16, stream)));
                     }
-                } else {
-                    C3_HIP_CK((dispatch_moe_grouped_gemm<false, GemmEpilogue::none>(
-                        ld.moe.experts_down, impl.d_moe_act_16, nullptr, nullptr,
-                        impl.d_moe_tiles, num_tiles_full, d_num_full_ptr, moe_bm, impl.d_moe_down_f32, nullptr, stream)));
+                    mark(tp0, ms_moe_up);
+
+                    // 5. Grouped MoE down_proj (default: direct weighted atomicAdd into moe_dst, NO 6.08 GB d_moe_down_f32!)
+                    if (use_direct_atomic) {
+                        if (num_tiles_full > 0U) {
+                            C3_HIP_CK((dispatch_moe_grouped_gemm<false, GemmEpilogue::weighted_atomic_add>(
+                                ld.moe.experts_down, impl.d_moe_act_16, impl.d_sorted_tok_idx, impl.d_sorted_weights,
+                                impl.d_moe_tiles, num_tiles_full, d_num_full_ptr, moe_bm, moe_dst, nullptr, stream)));
+                        }
+                        if (num_tiles_tail64 > 0U) {
+                            C3_HIP_CK((dispatch_moe_grouped_gemm<false, GemmEpilogue::weighted_atomic_add>(
+                                ld.moe.experts_down, impl.d_moe_act_16, impl.d_sorted_tok_idx, impl.d_sorted_weights,
+                                impl.d_moe_tiles_tail64, num_tiles_tail64, d_num_tail64_ptr, 64U, moe_dst, nullptr, stream)));
+                        }
+                        if (num_tiles_tail32 > 0U) {
+                            C3_HIP_CK((dispatch_moe_grouped_gemm<false, GemmEpilogue::weighted_atomic_add>(
+                                ld.moe.experts_down, impl.d_moe_act_16, impl.d_sorted_tok_idx, impl.d_sorted_weights,
+                                impl.d_moe_tiles_tail32, num_tiles_tail32, d_num_tail32_ptr, 32U, moe_dst, nullptr, stream)));
+                        }
+                    } else {
+                        C3_HIP_CK((dispatch_moe_grouped_gemm<false, GemmEpilogue::none>(
+                            ld.moe.experts_down, impl.d_moe_act_16, nullptr, nullptr,
+                            impl.d_moe_tiles, num_tiles_full, d_num_full_ptr, moe_bm, impl.d_moe_down_f32, nullptr, stream)));
+                    }
+                    mark(tp0, ms_moe_down);
                 }
-                mark(tp0, ms_moe_down);
             }
 
             // 6. Legacy deterministic combine (only when STRIX_C3_MOE_LEGACY_COMBINE=1)
@@ -2446,6 +2471,56 @@ std::uint32_t run_prefill(HipEngine::Impl& impl, std::span<const std::uint32_t> 
         C3_HIP_CK(hipStreamSynchronize(impl.stream));
     }
     return next_token;
+}
+
+#if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
+namespace {
+struct Int4SoaPaddedSource {
+    const std::uint8_t* data;
+    const std::uint16_t* scales;
+    std::size_t row_bytes;
+    std::size_t scale_row_elems;
+    unsigned src_in;
+    ::strix::core::iu4a4_rot::WeightRule rule;
+
+    __device__ __forceinline__ float requantise(unsigned col, unsigned b, unsigned n, std::uint8_t* dst) const {
+        const std::uint8_t* w_row = data + static_cast<std::size_t>(col) * row_bytes;
+        const std::uint16_t* s_row = scales + static_cast<std::size_t>(col) * scale_row_elems;
+        const auto value = [&](unsigned i) {
+            const unsigned k = b * ::strix::core::iu4a4_rot::kBlock + i;
+            if (k >= src_in) return 0.0f;
+            const float d = c3_fp16_to_f32(s_row[k >> 5U]);
+            const std::uint8_t p = w_row[k >> 1U];
+            const int q = ((k & 1U) == 0U) ? static_cast<int>(p & 0x0FU) : static_cast<int>(p >> 4U);
+            return d * static_cast<float>(q - 8);
+        };
+        return ::strix::core::iu4a4_rot::requantise_values(value, b, col, n, dst, rule);
+    }
+};
+}  // namespace
+#endif
+
+hipError_t launch_requantise_int4_soa_to_turbo(const MatrixWeight& src, std::uint32_t padded_in,
+                                               std::uint8_t* dst_codes, float* dst_steps,
+                                               hipStream_t stream) {
+#if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
+    if (src.format != WeightFormat::int4 || !src.data || !src.scales || !dst_codes || !dst_steps) {
+        return hipErrorInvalidValue;
+    }
+    const Int4SoaPaddedSource source{
+        src.data, src.scales, src.row_bytes, src.scale_row_elems, src.in_dim,
+        ::strix::core::iu4a4_rot::WeightRule::amax,
+    };
+    ::strix::core::iu4a4_dense::enqueue_requantise_source(source, padded_in, src.out_dim, dst_codes, dst_steps, stream);
+    return hipGetLastError();
+#else
+    (void)src;
+    (void)padded_in;
+    (void)dst_codes;
+    (void)dst_steps;
+    (void)stream;
+    return hipErrorNotSupported;
+#endif
 }
 
 }  // namespace strix::nemotron_cascade3::hip_detail
