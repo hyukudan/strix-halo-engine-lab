@@ -32,6 +32,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <initializer_list>
@@ -39,6 +40,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -143,10 +145,31 @@ inline SwiGLUWeights permute_fc1_for_swiglu(const std::int8_t* codes, const floa
     SwiGLUWeights out;
     out.codes.resize(static_cast<std::size_t>(n) * k);
     out.scales.resize(n);
-    for (std::uint32_t p = 0; p < n; ++p) {
-        const std::uint32_t src = swiglu_source_row(p, n);
-        std::copy(codes + static_cast<std::size_t>(src) * k, codes + static_cast<std::size_t>(src + 1U) * k, out.codes.begin() + static_cast<std::ptrdiff_t>(p) * k);
-        out.scales[p] = scales[src];
+    const std::uint32_t nthreads = std::min<std::uint32_t>(8U, std::max(1U, std::thread::hardware_concurrency()));
+    if (nthreads <= 1U || n < 512U) {
+        for (std::uint32_t p = 0; p < n; ++p) {
+            const std::uint32_t src = swiglu_source_row(p, n);
+            std::copy(codes + static_cast<std::size_t>(src) * k, codes + static_cast<std::size_t>(src + 1U) * k, out.codes.begin() + static_cast<std::ptrdiff_t>(p) * k);
+            out.scales[p] = scales[src];
+        }
+    } else {
+        auto worker = [&](std::uint32_t p0, std::uint32_t p1) {
+            for (std::uint32_t p = p0; p < p1; ++p) {
+                const std::uint32_t src = swiglu_source_row(p, n);
+                std::copy(codes + static_cast<std::size_t>(src) * k, codes + static_cast<std::size_t>(src + 1U) * k, out.codes.begin() + static_cast<std::ptrdiff_t>(p) * k);
+                out.scales[p] = scales[src];
+            }
+        };
+        std::vector<std::thread> pool;
+        pool.reserve(nthreads - 1U);
+        const std::uint32_t chunk = (n + nthreads - 1U) / nthreads;
+        for (std::uint32_t t = 1; t < nthreads; ++t) {
+            const std::uint32_t p0 = t * chunk;
+            if (p0 >= n) break;
+            pool.emplace_back(worker, p0, std::min(n, p0 + chunk));
+        }
+        worker(0U, std::min(n, chunk));
+        for (auto& th : pool) th.join();
     }
     return out;
 }

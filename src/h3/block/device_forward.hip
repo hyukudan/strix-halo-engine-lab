@@ -273,6 +273,13 @@ void FlashDeviceAttention::run(const std::uint16_t* d_q, const std::uint16_t* d_
     std::uint32_t rows, std::uint32_t keys, bool split, std::uint16_t* d_out, void* stream) {
     const std::vector<std::uint32_t> cuts = key_cuts(keys, split);
     const std::uint32_t nb = static_cast<std::uint32_t>(cuts.size() - 1);
+    if (nb == 1U) {
+        const attn::Queries q{d_q, kHeadDim, kInner, rows, kHeads, kHeadDim};
+        const attn::KeyBlock kb{d_k, d_vt, kHeadDim, kInner, kHeadDim * vt_pitch, vt_pitch, keys};
+        const attn::Output out{d_out, nullptr, kInner, bound_counter(stream)};
+        attn::launch_fused_single(q, kb, out, stream);
+        return;
+    }
     impl_->scratch.alloc(attn::attention_scratch_floats(rows, kHeads, kHeadDim, nb) * 4U);
     attn::AttentionCall c;
     c.q = d_q;
@@ -559,7 +566,7 @@ StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, con
             d_rc.as<std::uint16_t>(), d_rs.as<std::uint16_t>(), kNormEps, d_q.as<std::uint16_t>(), d_k.as<std::uint16_t>(), sv,
             I.w_nmax.as<std::uint32_t>() + static_cast<std::size_t>(i) * 2U * kHeads);
         gpu::launch_transpose_v(d_qkv.as<std::uint16_t>(), S, d_vt.as<std::uint16_t>(), vtp, sv);
-        datt.run(d_q.as<std::uint16_t>(), d_k.as<std::uint16_t>(), d_vt.as<std::uint16_t>(), vtp, S, S, true, d_ao.as<std::uint16_t>(), sv);
+        datt.run(d_q.as<std::uint16_t>(), d_k.as<std::uint16_t>(), d_vt.as<std::uint16_t>(), vtp, S, S, sparse != nullptr, d_ao.as<std::uint16_t>(), sv);
         lin.run(i, LinearKind::out, d_ao.as<std::uint16_t>(), S, o, sv);
         if (turbo) turbo->device().apply(lv::Site::kOut, i, d_ao.as<std::uint16_t>(), kInner, S, o, kHidden, s);
         gpu::launch_gate_residual(x, o, mr, mod_ptr[2], S, kHidden, sv);

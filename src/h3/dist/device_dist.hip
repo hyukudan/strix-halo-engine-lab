@@ -4,6 +4,7 @@
 #include "strix/hip/legacy_launch.hpp"
 #include "core/lds_barrier.hpp"
 #include "core/pointwise.hpp"
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
 #include "h3/dist/device_dist.hpp"
@@ -42,6 +43,153 @@ using block::kHidden;
 using block::kNormEps;
 
 namespace {
+
+__device__ __forceinline__ float kv_bf16_to_f(std::uint16_t b) {
+    return __uint_as_float(static_cast<unsigned>(b) << 16U);
+}
+__device__ __forceinline__ std::uint16_t kv_f_to_bf16(float x) {
+    const unsigned u = __float_as_uint(x);
+    if ((u & 0x7FFFFFFFU) > 0x7F800000U) return static_cast<std::uint16_t>((u >> 16U) | 0x0040U);
+    return static_cast<std::uint16_t>((u + 0x7FFFU + ((u >> 16U) & 1U)) >> 16U);
+}
+
+// Planar INT8 group-256 wire pack/unpack directly on bf16 K/V buffers.
+__global__ __launch_bounds__(64) void pack_kv_i8_kernel(const std::uint16_t* __restrict__ src,
+                                                         std::uint8_t* __restrict__ dst,
+                                                         std::size_t elems,
+                                                         std::size_t scale_off) {
+    const std::size_t g = blockIdx.x;
+    const unsigned t = threadIdx.x;
+    const std::size_t base = g * 256U + std::size_t{t} * 4U;
+    float v[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+#pragma unroll
+    for (int k = 0; k < 4; ++k)
+        if (base + k < elems) v[k] = kv_bf16_to_f(src[base + k]);
+    float peak = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+#if defined(__gfx1151__)
+    __shared__ float wmax[2];
+#pragma unroll
+    for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor(peak, d, 32));
+    if ((t & 31U) == 0U) wmax[t >> 5] = peak;
+    __syncthreads();
+    const float gmax = fmaxf(wmax[0], wmax[1]);
+#else
+    __shared__ float smax[64];
+    smax[t] = peak;
+    __syncthreads();
+    for (unsigned d = 32U; d; d >>= 1) {
+        if (t < d) smax[t] = fmaxf(smax[t], smax[t + d]);
+        __syncthreads();
+    }
+    const float gmax = smax[0];
+#endif
+    const __half hs = __float2half(fmaxf(gmax / 127.0F, 1.0e-12F));
+    const float inv = 1.0F / __half2float(hs);
+    if (base + 4U <= elems) {
+        unsigned pack = 0U;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int q = static_cast<int>(nearbyintf(fminf(127.0F, fmaxf(-127.0F, v[k] * inv))));
+            pack |= static_cast<unsigned>(static_cast<unsigned char>(static_cast<signed char>(q))) << (k * 8U);
+        }
+        reinterpret_cast<unsigned*>(dst)[base >> 2U] = pack;
+    } else {
+        for (int k = 0; k < 4; ++k) {
+            if (base + k < elems) {
+                const int q = static_cast<int>(nearbyintf(fminf(127.0F, fmaxf(-127.0F, v[k] * inv))));
+                reinterpret_cast<signed char*>(dst)[base + k] = static_cast<signed char>(q);
+            }
+        }
+    }
+    if (t == 0U) reinterpret_cast<__half*>(dst + scale_off)[g] = hs;
+}
+
+__global__ __launch_bounds__(256) void unpack_kv_i8_kernel(const std::uint8_t* __restrict__ src,
+                                                           std::uint16_t* __restrict__ dst,
+                                                           std::size_t elems,
+                                                           std::size_t scale_off) {
+    const std::size_t idx4 = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t base = idx4 * 4U;
+    if (base >= elems) return;
+    const float sc = __half2float(reinterpret_cast<const __half*>(src + scale_off)[base >> 8U]);
+    if (base + 4U <= elems) {
+        const unsigned w = reinterpret_cast<const unsigned*>(src)[idx4];
+        std::uint16_t out[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float q = static_cast<float>(static_cast<signed char>((w >> (k * 8U)) & 0xFFU));
+            out[k] = kv_f_to_bf16(q * sc);
+        }
+        *reinterpret_cast<uint2*>(dst + base) = *reinterpret_cast<const uint2*>(out);
+    } else {
+        for (std::size_t k = 0; k < 4U && base + k < elems; ++k) {
+            const float q = static_cast<float>(reinterpret_cast<const signed char*>(src)[base + k]);
+            dst[base + k] = kv_f_to_bf16(q * sc);
+        }
+    }
+}
+
+// Planar INT4 group-64 wire pack/unpack directly on bf16 K/V buffers (signed [-7, 7]).
+__global__ __launch_bounds__(32) void pack_kv_i4_kernel(const std::uint16_t* __restrict__ src,
+                                                         std::uint8_t* __restrict__ dst,
+                                                         std::size_t elems,
+                                                         std::size_t scale_off) {
+    const std::size_t g = blockIdx.x;
+    const unsigned lane = threadIdx.x;
+    const std::size_t base = g * 64U + std::size_t{lane} * 2U;
+    const float v0 = base < elems ? kv_bf16_to_f(src[base]) : 0.0F;
+    const float v1 = base + 1U < elems ? kv_bf16_to_f(src[base + 1U]) : 0.0F;
+    float peak = fmaxf(fabsf(v0), fabsf(v1));
+#pragma unroll
+    for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor(peak, d, 32));
+    const __half hs = __float2half(fmaxf(peak / 7.0F, 1.0e-12F));
+    const float inv = 1.0F / __half2float(hs);
+    const int q0 = static_cast<int>(nearbyintf(fminf(7.0F, fmaxf(-7.0F, v0 * inv))));
+    const int q1 = static_cast<int>(nearbyintf(fminf(7.0F, fmaxf(-7.0F, v1 * inv))));
+    if (base < elems) dst[g * 32U + lane] = static_cast<std::uint8_t>((q0 & 0xF) | ((q1 & 0xF) << 4));
+    if (lane == 0U) reinterpret_cast<__half*>(dst + scale_off)[g] = hs;
+}
+
+__global__ __launch_bounds__(256) void unpack_kv_i4_kernel(const std::uint8_t* __restrict__ src,
+                                                           std::uint16_t* __restrict__ dst,
+                                                           std::size_t elems,
+                                                           std::size_t scale_off) {
+    const std::size_t pair = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t base = pair * 2U;
+    if (base >= elems) return;
+    const float sc = __half2float(reinterpret_cast<const __half*>(src + scale_off)[pair >> 5U]);
+    const unsigned b = src[pair];
+    const int q0 = static_cast<int>(static_cast<signed char>(b << 4U)) >> 4;
+    const int q1 = static_cast<int>(static_cast<signed char>(b)) >> 4;
+    dst[base] = kv_f_to_bf16(static_cast<float>(q0) * sc);
+    if (base + 1U < elems) dst[base + 1U] = kv_f_to_bf16(static_cast<float>(q1) * sc);
+}
+
+inline void launch_pack_kv(KvFmt fmt, const std::uint16_t* src, std::uint8_t* dst, std::size_t bf16_bytes, hipStream_t s) {
+    const std::size_t elems = bf16_bytes / 2U;
+    if (fmt == KvFmt::i8) {
+        const std::size_t groups = (elems + 255U) / 256U;
+        const std::size_t scale_off = (elems + 15U) & ~std::size_t{15U};
+        pack_kv_i8_kernel<<<static_cast<unsigned>(groups), 64U, 0, s>>>(src, dst, elems, scale_off);
+    } else if (fmt == KvFmt::i4) {
+        const std::size_t groups = (elems + 63U) / 64U;
+        const std::size_t scale_off = ((elems + 1U) / 2U + 15U) & ~std::size_t{15U};
+        pack_kv_i4_kernel<<<static_cast<unsigned>(groups), 32U, 0, s>>>(src, dst, elems, scale_off);
+    }
+}
+
+inline void launch_unpack_kv(KvFmt fmt, const std::uint8_t* src, std::uint16_t* dst, std::size_t bf16_bytes, hipStream_t s) {
+    const std::size_t elems = bf16_bytes / 2U;
+    if (fmt == KvFmt::i8) {
+        const std::size_t n4 = (elems + 3U) / 4U;
+        const std::size_t scale_off = (elems + 15U) & ~std::size_t{15U};
+        unpack_kv_i8_kernel<<<static_cast<unsigned>((n4 + 255U) / 256U), 256U, 0, s>>>(src, dst, elems, scale_off);
+    } else if (fmt == KvFmt::i4) {
+        const std::size_t np = (elems + 1U) / 2U;
+        const std::size_t scale_off = (np + 15U) & ~std::size_t{15U};
+        unpack_kv_i4_kernel<<<static_cast<unsigned>((np + 255U) / 256U), 256U, 0, s>>>(src, dst, elems, scale_off);
+    }
+}
 
 void ck(hipError_t e, const char* what) {
     if (e != hipSuccess) throw std::runtime_error(std::string("h3 dist hip: ") + what + ": " + hipGetErrorString(e));
@@ -625,7 +773,7 @@ struct DeviceDistRank::Impl {
     hipStream_t s = nullptr;
     std::uint32_t r0 = 0, n = 0;
     std::uint64_t pitch = 0;  // V^T pitch of the K/V storage (message pitch, or the 1-node buffer's)
-    Buf x, h, qkv, q, ao, o, sw, po, pml, tx[2], rx[2], kloc, vtloc, bound{16};
+    Buf x, h, qkv, q, ao, o, sw, po, pml, tx[2], rx[2], kloc, vtloc, kv_loc_bf16, kv_rx_bf16, bound{16};
     gemm::Workspace ws;
     hipEvent_t source_free[2] = {}, last_use[2] = {};
     bool src_pending[2] = {false, false};
@@ -764,11 +912,12 @@ struct DeviceDistRank::Impl {
         clear_padding(msg);
         return msg;
     }
-    void start(int j, std::uint32_t layer, std::size_t next_bytes = 0) {
+    void start(int j, std::uint32_t layer, std::size_t next_bytes = 0, std::size_t send_bytes = 0) {
         in_flight = true;
         last_started = layer;
         comm->set_next_direct_hint(next_bytes);
-        src_pending[j] = comm->start_async(s, tx[j].as<void>(), rx[j].as<void>(), sp.message_bytes(), tag(layer), last_use[j], source_free[j]);
+        const std::size_t nbytes = send_bytes ? send_bytes : sp.message_bytes();
+        src_pending[j] = comm->start_async(s, tx[j].as<void>(), rx[j].as<void>(), nbytes, tag(layer), last_use[j], source_free[j]);
     }
     void finish(int j) {
         comm->finish(s, rx[j].as<void>());
@@ -1001,10 +1150,15 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
     bool dense_all = true;
     for (std::uint32_t i = 0; i < nblocks; ++i) dense_all = dense_all && !M.blocks[i].dense_bf16;
     const bool use_split = nblocks && role.world == 2U && split_a >= 64U && split_a + 64U <= std::min(sp.rows(0), sp.rows(1)) && dense_all &&
-        !sparse_fw && !fbc_on && !turbo && !opt.hashes && opt.inject == Inject::none;
+        !sparse_fw && !fbc_on && !turbo && !opt.hashes && opt.inject == Inject::none && opt.kv_fmt == KvFmt::bf16;
+    const bool use_quant_kv = role.world == 2U && !use_split && opt.kv_fmt != KvFmt::bf16 && !opt.prune_sparse_kv;
+    const std::size_t kv_bytes_wire = use_quant_kv ? kv_wire_bytes(sp.message_bytes(), opt.kv_fmt) : sp.message_bytes();
+    if (use_quant_kv) {
+        I.kv_loc_bf16.reserve(sp.message_bytes());
+        I.kv_rx_bf16.reserve(sp.message_bytes());
+    }
     if (role.world == 2U && opt.coherent_kv && !use_split) {
-        const auto bytes = sp.message_bytes();
-        res.coherent_kv = I.comm->agree_exchange(I.comm->send_staging(bytes) != nullptr, bytes, I.comm->max_bytes(),
+        res.coherent_kv = I.comm->agree_exchange(I.comm->send_staging(kv_bytes_wire) != nullptr, kv_bytes_wire, I.comm->max_bytes(),
             strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 0xABU, I.request++});
     }
     auto split_forward = [&]() {
@@ -1181,14 +1335,28 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
                 prune = w.get();
             }
             const bool staged = res.coherent_kv && !prune;
+            const bool quant_kv = use_quant_kv && !prune;
             std::uint16_t* kdst;
             std::uint16_t* vtdst;
+            std::uint8_t* quant_tx = nullptr;
             if (role.world == 2U) {
                 I.wait_tx(par);
-                kdst = staged ? I.staged_tx() : I.tx[par].as<std::uint16_t>();
-                if (!staged && !prune && I.packed_tx[par]) {
-                    I.clear_padding(kdst);
-                    I.packed_tx[par] = false;
+                if (quant_kv) {
+                    kdst = I.kv_loc_bf16.as<std::uint16_t>();
+                    if (I.packed_tx[par]) {
+                        I.clear_padding(kdst);
+                        I.packed_tx[par] = false;
+                    } else {
+                        I.clear_padding(kdst);
+                    }
+                    quant_tx = staged ? static_cast<std::uint8_t*>(I.comm->send_staging(kv_bytes_wire)) : I.tx[par].as<std::uint8_t>();
+                    if (staged && !quant_tx) throw std::runtime_error("h3 dist: agreed K/V staging became unavailable");
+                } else {
+                    kdst = staged ? I.staged_tx() : I.tx[par].as<std::uint16_t>();
+                    if (!staged && !prune && I.packed_tx[par]) {
+                        I.clear_padding(kdst);
+                        I.packed_tx[par] = false;
+                    }
                 }
                 vtdst = kdst + sp.k_bytes() / 2U;
             } else {
@@ -1199,6 +1367,7 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
                 I.q.as<std::uint16_t>(), kdst, sv);
             pm(kpRope);
             attn::launch_transpose_v(qkv + 2U * kInner, kHeadDim, 3U * kInner, n, kHeads, vtdst, kHeadDim * I.pitch, I.pitch, sv);
+            if (quant_kv) launch_pack_kv(opt.kv_fmt, kdst, quant_tx, sp.message_bytes(), s);
             pm(kpTranspose);
             rec(i, 1);
             const bool hook = opt.inject != Inject::none && static_cast<std::int64_t>(i) == opt.inject_block;
@@ -1208,14 +1377,21 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
                 I.last_started = i;
                 const auto msg_tag = sl ? strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::raw_slots), 0xACU,
                     sparse_id} : I.tag(i);
-                I.comm->start_staged(s, sp.message_bytes(), msg_tag);
+                I.comm->start_staged(s, kv_bytes_wire, msg_tag);
             }
             const auto finish_kv = [&] {
                 const auto f0 = std::chrono::steady_clock::now();
-                if (staged) remote = static_cast<const std::uint16_t*>(I.comm->finish_staged(s));
+                const void* raw_remote = nullptr;
+                if (staged) raw_remote = I.comm->finish_staged(s);
                 else {
                     I.finish(par);
-                    remote = I.msg_k(I.rx[par]);
+                    raw_remote = I.rx[par].as<void>();
+                }
+                if (quant_kv) {
+                    launch_unpack_kv(opt.kv_fmt, static_cast<const std::uint8_t*>(raw_remote), I.kv_rx_bf16.as<std::uint16_t>(), sp.message_bytes(), s);
+                    remote = I.kv_rx_bf16.as<std::uint16_t>();
+                } else {
+                    remote = static_cast<const std::uint16_t*>(raw_remote);
                 }
                 res.timing[i].finish_host_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - f0).count();
             };
@@ -1252,7 +1428,7 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
                 pm(kpSparse);
             }
             if (role.world == 2U) {
-                if (!staged && !prune) I.start(par, i, i + 1U < nblocks ? sp.message_bytes() : 0U);
+                if (!staged && !prune) I.start(par, i, i + 1U < nblocks ? kv_bytes_wire : 0U, kv_bytes_wire);
                 if (hook && opt.inject == Inject::throw_in_flight) {
                     I.injected = true;
                     throw InjectedFailure("injected failure in block " + std::to_string(i) + " with the exchange in flight");
