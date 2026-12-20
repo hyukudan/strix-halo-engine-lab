@@ -12421,6 +12421,13 @@ if(STRIX_FAMILY_NEMOTRON_CASCADE3 AND TARGET strix_core AND TARGET strix_state)
         strix_target_warnings(strix-nemotron-cascade3-mamba2-oracle-tests)
         add_test(NAME strix-nemotron-cascade3-mamba2-oracle-tests COMMAND strix-nemotron-cascade3-mamba2-oracle-tests)
         set_tests_properties(strix-nemotron-cascade3-mamba2-oracle-tests PROPERTIES LABELS "cpu;model;oracle" TIMEOUT 60)
+
+        add_executable(strix-mamba2-hip-math-tests tests/mamba2_hip_math_tests.cpp)
+        target_include_directories(strix-mamba2-hip-math-tests PRIVATE include src)
+        target_link_libraries(strix-mamba2-hip-math-tests PRIVATE strix_family_nemotron_cascade3)
+        strix_target_warnings(strix-mamba2-hip-math-tests)
+        add_test(NAME strix-mamba2-hip-math-tests COMMAND strix-mamba2-hip-math-tests)
+        set_tests_properties(strix-mamba2-hip-math-tests PROPERTIES LABELS "cpu;model;oracle" TIMEOUT 60)
     endif()
 endif()
 
