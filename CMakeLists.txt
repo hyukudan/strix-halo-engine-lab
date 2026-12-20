@@ -130,6 +130,7 @@ option(STRIX_FAMILY_DEEPSEEK41 "Build the deepseek41 model family module" ON)
 option(STRIX_FAMILY_QWEN35 "Build the qwen35 (Qwen3.8-27B dense) model family module" ON)
 option(STRIX_FAMILY_QWEN35_HIP "Build the qwen35 dense (Qwen3.8-27B) HIP decode app" OFF)
 option(STRIX_FAMILY_MINIMAX "Build the minimax-m3 model family modules, apps and tests" ON)
+option(STRIX_FAMILY_NEMOTRON_CASCADE3 "Build the nemotron_cascade3 (Nemotron-Labs-Cascade-3-30B-A3B) model family module" OFF)
 option(STRIX_ENABLE_CUDA_DS41 "Build the deepseek41 CUDA backend (sm_120 / sm_89 / sm_86) and its tests" OFF)
 option(STRIX_ENABLE_CUDA "Build optional CUDA accelerators for host tools" OFF)
 option(STRIX_ENABLE_CUDA_TRELLIS "Build experimental compressed-weight CUDA linear kernels and probes" OFF)
@@ -12391,6 +12392,29 @@ endif()
 if(STRIX_CUDA_DS41_ONLY AND TARGET strix-cohort-decode-tests)
     target_link_libraries(strix-cohort-decode-tests PRIVATE strix_spec strix_core)
     target_include_directories(strix-cohort-decode-tests PRIVATE src)
+endif()
+
+# ---- nemotron_cascade3 model family module (default OFF; host foundation + FP32 oracle) ----
+if(STRIX_FAMILY_NEMOTRON_CASCADE3 AND TARGET strix_core AND TARGET strix_state)
+    add_library(strix_family_nemotron_cascade3 STATIC
+        src/nemotron_cascade3/config.cpp
+        src/nemotron_cascade3/family.cpp
+        src/nemotron_cascade3/reference_cpu.cpp)
+    target_link_libraries(strix_family_nemotron_cascade3 PUBLIC strix_core strix_state strix-weight)
+    strix_target_warnings(strix_family_nemotron_cascade3)
+    if(BUILD_TESTING)
+        add_executable(strix-nemotron-cascade3-config-tests tests/nemotron_cascade3_config_tests.cpp)
+        target_link_libraries(strix-nemotron-cascade3-config-tests PRIVATE strix_family_nemotron_cascade3)
+        strix_target_warnings(strix-nemotron-cascade3-config-tests)
+        add_test(NAME strix-nemotron-cascade3-config-tests COMMAND strix-nemotron-cascade3-config-tests)
+        set_tests_properties(strix-nemotron-cascade3-config-tests PROPERTIES LABELS "cpu;model" TIMEOUT 30)
+
+        add_executable(strix-nemotron-cascade3-mamba2-oracle-tests tests/nemotron_cascade3_mamba2_oracle_tests.cpp)
+        target_link_libraries(strix-nemotron-cascade3-mamba2-oracle-tests PRIVATE strix_family_nemotron_cascade3)
+        strix_target_warnings(strix-nemotron-cascade3-mamba2-oracle-tests)
+        add_test(NAME strix-nemotron-cascade3-mamba2-oracle-tests COMMAND strix-nemotron-cascade3-mamba2-oracle-tests)
+        set_tests_properties(strix-nemotron-cascade3-mamba2-oracle-tests PROPERTIES LABELS "cpu;model;oracle" TIMEOUT 60)
+    endif()
 endif()
 
 # After every target exists.
