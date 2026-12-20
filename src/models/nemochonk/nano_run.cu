@@ -899,13 +899,17 @@ struct NanoRunner {
 
         for (unsigned l = 0; l < cfg.n_layers; ++l) {
             std::string p = "blk." + std::to_string(l) + ".";
+            const bool has_moe = store.map.count(p + "ffn_up_exps.weight") != 0;
+            // Shortcut MoE router input is read from the pre-attention lanes.
+            if (has_moe && store.map.count(p + "hc_moe_read.weight"))
+                hc_read_norm(p + "hc_moe_read.weight", p + "ffn_pre_exp_norm.weight", shortcut_buf.p);
             if (gdp_state.count(l))
                 gdp_block(l);
             else if (use_fast ? fast_attn_cache.count(l) : attn_cache.count(l))
                 attn_block(l);
             if (store.map.count(p + "ffn_up.weight"))
                 dense_ffn(l);
-            else if (store.map.count(p + "ffn_up_exps.weight"))
+            else if (has_moe)
                 moe_ffn(l);
         }
         hc_read_norm("hc_head_read.weight", "output_norm.weight", x_buf.p);
@@ -948,9 +952,7 @@ struct NanoRunner {
             const bool has_moe = store.map.count(p + "ffn_up_exps.weight") != 0;
             // Shortcut MoE router input is read from the pre-attention lanes.
             if (has_moe && store.map.count(p + "hc_moe_read.weight")) {
-                hc_read(p + "hc_moe_read.weight", y_buf.p);
-                launch_norm(y_buf.p, shortcut_buf.p, store.f32(p + "ffn_pre_exp_norm.weight"), nullptr,
-                            cfg.hidden, cfg.rms_eps);
+                hc_read_norm(p + "hc_moe_read.weight", p + "ffn_pre_exp_norm.weight", shortcut_buf.p);
             }
             if (gdp_state.count(l))
                 gdp_block(l);
