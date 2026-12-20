@@ -205,6 +205,8 @@ All rows below are measured on real hardware with exact parity checks and clean 
 | **Qwen4-35B-A3B** (`Q4_K`) | **1× / 2× Strix Halo** | `1×` `C=1` DFlash2 / `C=8` prose / `32K` pf; `2×` `32K` pf | **157.5 / 156.4 / 67.5** / **214.5** | **3,680.2** (`1×` turbo) / **5,249.6** (`2×` turbo) | `64/64` & `256/256` exact parity; `clean` USB4 |
 | **Qwen3.8-27B** | **1× / 2× Strix Halo** | `1×` `8K` FAST / `2× TP2` `2K/8K` FAST (`INT8_G256`) | **36.24** (`1×`) / **53.79 / 50.39** (`2×`) | **629.7** (`1×`) / **882.8 / 1,022.5** (`2×`) | `128/128` exact; native GPU vision wired |
 | **Hy4-flash** | **1× / 2× Strix Halo** | `1×` `32.5K` / `2×` TP2 ring `4K/8K` / `8K` layer-split | **28.40** (`1×`) / **43.25** (`2× q8_0`) | **812.8** (`1×`) / **1,032–1,044** (`1.85×`) / **1,364.4** (LS) | Exact `logits_fnv64` & `ids_md5`; zero `LinkMux` race; native GPU vision wired |
+| **Nemotron-Labs-Cascade-3-30B-A3B** (`31.6B/3B`) | **RTX PRO 6000** | `BF16` / `FP8` (`fast`) / `NVFP4` (`turbo`, `17.1 GiB`) | 188.5 / **357.7** / **513.2** *(live **538.7**)* | 14.9K / **27.6K** / **20.9K** *(2K)* | `0.000` Graph vs Eager; `92/92` FP8 & `91/92` NVFP4 Fib parity; `1.72×` RTX 5090 `313 tok/s` |
+| **Nemotron-Labs-Cascade-3-30B-A3B** (`31.6B/3B`) | **1× / 2× Strix Halo TP2** | `1× int4` / `2× int4 tp_split` / `2× int4 ep_experts` | **74.72** / **88.15** / 80.58 | 724.8 / 827.5 / **957.0** *(8K)* | `clean` USB4; `79/79` `2×` vs `1×` Fib parity; initial HIP prototype (beats Spark `57` floor) |
 
 ### Strix Halo (HIP) — Single request (2026-12-11 baseline)
 
