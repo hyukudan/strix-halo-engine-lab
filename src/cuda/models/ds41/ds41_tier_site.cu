@@ -87,7 +87,7 @@ struct HeldSlot {
     __device__ int operator()(unsigned id) const { return ts_dg_slot(&view, layer, static_cast<int>(id)); }
 };
 
-constexpr std::uint32_t kMaxPred = 64;  // rows * predict
+constexpr std::uint32_t kMaxPred = 256;  // rows * predict (matches SS_DG_MAX_IDS = 256)
 
 void ts_check(ss_status s, const char* what) {
     if (s != TS_OK) throw std::runtime_error(std::string("ds41 tier site: ") + what + ": " + ts_last_error());
@@ -648,7 +648,7 @@ struct TierSite::Impl {
         if (native) {
             if (o.routed_storage != TierSiteOptions::RoutedStorage::tiered || !o.physical_ids.empty() ||
                 s.hidden != 5120 || s.inter != 2304 || s.experts < K || s.experts > 1024 || K != 6 || s.limit != 10 ||
-                o.max_rows > 8 || o.prompt_rows > kMaxNativeSpanRows || ts_desc_n_layers(native) != int(L))
+                o.max_rows > 32 || o.prompt_rows > kMaxNativeSpanRows || ts_desc_n_layers(native) != int(L))
                 throw std::invalid_argument("native MXFP4 shape or layer mismatch");
             identity = o.native_mxfp4_fast ? "cuda-ds41-mxfp4-e8m0-fp8-v1" : "cuda-ds41-mxfp4-e8m0-v1";
             if (o.native_mxfp4_fast) {
@@ -721,7 +721,7 @@ struct TierSite::Impl {
         const std::uint32_t E = s.experts;
         if (o.hits_first) {
 #ifdef STRIX_HAVE_TIERSTREAM_SLOT_READY
-            if (o.max_rows * K > 64) throw std::invalid_argument("hits-first supports at most 64 routed ids");
+            if (o.max_rows * K > 256) throw std::invalid_argument("hits-first supports at most 256 routed ids");
             frozen.resize(E);
 #else
             throw std::invalid_argument("hits-first requires tierstream ss_dg_slot_if_ready");
