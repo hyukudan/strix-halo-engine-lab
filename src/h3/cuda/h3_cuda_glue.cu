@@ -173,21 +173,49 @@ __global__ void swiglu_kernel(
     out[idx] = dev_f32_to_bf16_rne(dev_bf16_to_f32(silu_table[g]) * dev_bf16_to_f32(u));
 }
 
-__global__ void linear_f64_kernel(
+constexpr std::uint32_t kF64TileM = 16U, kF64TileN = 16U, kF64TileK = 32U;
+
+__global__ __launch_bounds__(256) void linear_f64_kernel(
     const float* __restrict__ x, std::uint32_t x_rs, std::uint32_t m,
     const float* __restrict__ w, const float* __restrict__ b,
     std::uint32_t n, std::uint32_t k, float* __restrict__ y) {
-    const std::uint64_t idx = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const std::uint64_t total = static_cast<std::uint64_t>(m) * n;
-    if (idx >= total) return;
-    const std::uint32_t r = static_cast<std::uint32_t>(idx / n);
-    const std::uint32_t c = static_cast<std::uint32_t>(idx % n);
-    const float* xr = x + static_cast<std::uint64_t>(r) * x_rs;
-    const float* wr = w + static_cast<std::uint64_t>(c) * k;
+    __shared__ float sX[kF64TileM][kF64TileK + 1U];
+    __shared__ float sW[kF64TileN][kF64TileK + 1U];
+
+    const std::uint32_t tid = threadIdx.x;
+    const std::uint32_t r0 = blockIdx.y * kF64TileM;
+    const std::uint32_t c0 = blockIdx.x * kF64TileN;
+    const std::uint32_t lr = tid >> 4U;   // 0..15
+    const std::uint32_t lc = tid & 15U;   // 0..15
+
     double acc = 0.0;
-    for (std::uint32_t i = 0; i < k; ++i) acc += static_cast<double>(xr[i]) * static_cast<double>(wr[i]);
-    if (b) acc += static_cast<double>(b[c]);
-    y[idx] = static_cast<float>(acc);
+    for (std::uint32_t k0 = 0; k0 < k; k0 += kF64TileK) {
+        const std::uint32_t lim = min(kF64TileK, k - k0);
+#pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            const std::uint32_t idx = tid + it * 256U;
+            const std::uint32_t sr = idx >> 5U;   // 0..15
+            const std::uint32_t sk = idx & 31U;   // 0..31 (coalesced across warp!)
+            const std::uint32_t gr = r0 + sr;
+            const std::uint32_t gc = c0 + sr;
+            sX[sr][sk] = (gr < m && sk < lim) ? x[static_cast<std::uint64_t>(gr) * x_rs + k0 + sk] : 0.0F;
+            sW[sr][sk] = (gc < n && sk < lim) ? w[static_cast<std::uint64_t>(gc) * k + k0 + sk] : 0.0F;
+        }
+        __syncthreads();
+
+        // Strictly ascending k accumulation (bitwise identical to reference FP64 loop)
+        for (std::uint32_t i = 0; i < lim; ++i) {
+            acc += static_cast<double>(sX[lr][i]) * static_cast<double>(sW[lc][i]);
+        }
+        __syncthreads();
+    }
+
+    const std::uint32_t gr = r0 + lr;
+    const std::uint32_t gc = c0 + lc;
+    if (gr < m && gc < n) {
+        if (b) acc += static_cast<double>(b[gc]);
+        y[static_cast<std::uint64_t>(gr) * n + gc] = static_cast<float>(acc);
+    }
 }
 
 struct ModPtrs6 {
@@ -310,9 +338,9 @@ void launch_swiglu(const std::uint16_t* f1, std::uint32_t rows, std::uint32_t ff
 void launch_linear_f64(const float* x, std::uint32_t x_rs, std::uint32_t m,
                        const float* w, const float* b, std::uint32_t n,
                        std::uint32_t k, float* y, void* stream) {
-    if (m == 0) return;
-    const std::uint64_t total = static_cast<std::uint64_t>(m) * n;
-    linear_f64_kernel<<<div_up(total, 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+    if (m == 0 || n == 0) return;
+    dim3 grid(div_up(n, kF64TileN), div_up(m, kF64TileM));
+    linear_f64_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
         x, x_rs, m, w, b, n, k, y);
     check_launch("linear_f64");
 }

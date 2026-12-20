@@ -130,11 +130,46 @@ __device__ __forceinline__ std::uint16_t dev_fixed_to_bf16(std::int64_t y, int e
     return static_cast<std::uint16_t>(sign | (static_cast<unsigned>(be) << 7U) | (m & 0x7fU));
 }
 
+__device__ __forceinline__ std::uint16_t dev_fixed32_to_bf16(int y, int e2) {
+    if (y == 0) return 0;
+    const std::uint16_t sign = y < 0 ? 0x8000U : 0U;
+    const std::uint32_t mag = y < 0 ? (0U - static_cast<std::uint32_t>(y)) : static_cast<std::uint32_t>(y);
+    const int msb = 31 - __clz(mag);
+    int be = e2 + msb + 127;
+    if (be >= 255) return static_cast<std::uint16_t>(sign | 0x7f80U);
+    if (be <= 0) {
+        const int sh = msb - (7 + be - 1);
+        if (sh > 31) return sign;
+        if (sh <= 0) return static_cast<std::uint16_t>(sign | ((mag << (-sh)) & 0x7fU));
+        const std::uint32_t q = mag >> sh;
+        const std::uint32_t rem = mag & ((1U << sh) - 1U);
+        const std::uint32_t half = 1U << (sh - 1);
+        const std::uint32_t m = q + ((rem > half || (rem == half && (q & 1U))) ? 1U : 0U);
+        return static_cast<std::uint16_t>(sign | m);
+    }
+    const int sh = msb - 7;
+    std::uint32_t m;
+    if (sh <= 0) {
+        m = mag << (-sh);
+    } else {
+        const std::uint32_t q = mag >> sh;
+        const std::uint32_t rem = mag & ((1U << sh) - 1U);
+        const std::uint32_t half = 1U << (sh - 1);
+        m = q + ((rem > half || (rem == half && (q & 1U))) ? 1U : 0U);
+    }
+    if (m >= 256U) {
+        m >>= 1U;
+        ++be;
+        if (be >= 255) return static_cast<std::uint16_t>(sign | 0x7f80U);
+    }
+    return static_cast<std::uint16_t>(sign | (static_cast<unsigned>(be) << 7U) | (m & 0x7fU));
+}
+
 constexpr int kFixShift = 47;
 constexpr int kNarrowShift = 15, kNarrowSpan = 15;
 
 template <unsigned Iters>
-__global__ __launch_bounds__(256) void convrot_quantize_kernel(
+__global__ __launch_bounds__(512) void convrot_quantize_kernel(
     const std::uint16_t* __restrict__ x, std::uint64_t x_ld,
     std::uint32_t k, std::int8_t* __restrict__ q,
     float* __restrict__ scale, unsigned* __restrict__ flushed) {
@@ -202,7 +237,7 @@ __global__ __launch_bounds__(256) void convrot_quantize_kernel(
             for (unsigned j = 0; j < 16U; ++j) v[j] = cross4<4>(v[j]);
 #pragma unroll
             for (unsigned j = 0; j < 16U; ++j)
-                out[it][j] = dev_fixed_to_bf16(static_cast<std::int64_t>(v[j]), emax - kNarrowShift - 138);
+                out[it][j] = dev_fixed32_to_bf16(v[j], emax - kNarrowShift - 138);
         } else {
             std::int64_t v[16];
 #pragma unroll
@@ -259,6 +294,7 @@ __global__ __launch_bounds__(256) void convrot_quantize_kernel(
     float sb = dev_bf16_to_f32(dev_f32_to_bf16_rne(s));
     if (sb == 0.0F) sb = 0x1p-126F;
     if (t == 0U) scale[row] = s;
+    const float inv_sb = __fdiv_rn(1.0F, sb);
 
 #pragma unroll
     for (unsigned it = 0; it < Iters; ++it) {
@@ -267,7 +303,7 @@ __global__ __launch_bounds__(256) void convrot_quantize_kernel(
         unsigned word[4] = {0U, 0U, 0U, 0U};
 #pragma unroll
         for (unsigned j = 0; j < 16U; ++j) {
-            const float tq = dev_bf16_to_f32(dev_f32_to_bf16_rne(__fdiv_rn(dev_bf16_to_f32(out[it][j]), sb)));
+            const float tq = dev_bf16_to_f32(dev_f32_to_bf16_rne(dev_bf16_to_f32(out[it][j]) * inv_sb));
             const float r = fminf(127.0F, fmaxf(-128.0F, rintf(tq)));
             word[j >> 2U] |= (static_cast<unsigned>(static_cast<int>(r)) & 0xffU) << (8U * (j & 3U));
         }
@@ -304,8 +340,19 @@ __global__ __launch_bounds__(kThreads) void int8_imma_gemm_kernel(
     const int wm = warp & 1;   // 0..1 -> 64 rows each
     const int wn = warp >> 1;  // 0..3 -> 32 cols each
 
-    const std::uint32_t m0 = blockIdx.y * kBM;
-    const std::uint32_t n0 = blockIdx.x * kBN;
+    constexpr std::uint32_t kRasterM = 8U;
+    const std::uint32_t m_tiles = (M + kBM - 1U) / kBM;
+    const std::uint32_t n_tiles = (N + kBN - 1U) / kBN;
+    const std::uint32_t bid = blockIdx.x;
+    const std::uint32_t group_tiles = kRasterM * n_tiles;
+    const std::uint32_t group_id = bid / group_tiles;
+    const std::uint32_t in_group = bid % group_tiles;
+    const std::uint32_t first_m = group_id * kRasterM;
+    const std::uint32_t group_m = min(m_tiles - first_m, kRasterM);
+    const std::uint32_t m_tile = first_m + (in_group % group_m);
+    const std::uint32_t n_tile = in_group / group_m;
+    const std::uint32_t m0 = m_tile * kBM;
+    const std::uint32_t n0 = n_tile * kBN;
     const std::uint32_t stages = (K + kBK - 1U) / kBK;
 
     // 4 x m16, 4 x n8 -> 64 int32 accumulators per thread
@@ -599,7 +646,7 @@ void launch_convrot_quantize(const std::uint16_t* d_x, std::uint64_t x_ld,
     if (k <= 8192U) {
         convrot_quantize_kernel<2U><<<rows, 256, 0, s>>>(d_x, x_ld, k, d_q, d_scale, d_flushed);
     } else {
-        convrot_quantize_kernel<4U><<<rows, 256, 0, s>>>(d_x, x_ld, k, d_q, d_scale, d_flushed);
+        convrot_quantize_kernel<2U><<<rows, 512, 0, s>>>(d_x, x_ld, k, d_q, d_scale, d_flushed);
     }
     check_launch("convrot_quantize");
 }
@@ -611,7 +658,9 @@ void launch_int8_imma_gemm(const std::int8_t* d_q, const float* d_row_scale,
                            const std::uint16_t* d_silu_table, void* stream) {
     if (m == 0 || n == 0 || k == 0) return;
     auto s = static_cast<cudaStream_t>(stream);
-    dim3 grid(div_up(n, kBN), div_up(m, kBM));
+    const std::uint32_t m_tiles = div_up(m, kBM);
+    const std::uint32_t n_tiles = div_up(n, kBN);
+    dim3 grid(m_tiles * n_tiles);
     if (fuse_swiglu) {
         int8_imma_gemm_kernel<true><<<grid, kThreads, 0, s>>>(d_q, d_row_scale, d_w, d_ch_scale, m, n, k, d_y, d_silu_table);
     } else {

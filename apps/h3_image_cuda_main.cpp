@@ -221,17 +221,76 @@ int main(int argc, char** argv) try {
                   << "}\n";
         print_vram("after_dit_and_vae_load");
 
-        auto tile_fn = [&](const std::vector<float>& pq, int h, int w) {
-            return gpu_vae.decode_tile(pq, h * 16, w * 16);
+        // Batched GPU Image VAE decode (B=25 equal-sized tiles per pass)
+        const auto& vhead = vae.head();
+        auto decode_batched = [&](const std::vector<float>& z, int H, int W) {
+            constexpr std::size_t kMaxBatch = 25;
+            std::vector<float> den = z;
+            const auto plane = static_cast<std::size_t>(H / 16) * (W / 16);
+            for (std::size_t i = 0; i < den.size(); ++i) {
+                den[i] = den[i] * vhead.latents_std[i / plane] + vhead.latents_mean[i / plane];
+            }
+            const auto ty = v::split_tiles(H), tx = v::split_tiles(W);
+            const std::size_t ny_tiles = ty.start.size(), nx_tiles = tx.start.size();
+            const std::size_t count = ny_tiles * nx_tiles;
+            std::vector<std::vector<float>> raw_tiles(count);
+            std::vector<std::vector<float>> pq_buf;
+            std::vector<const float*> pq_ptrs;
+            std::vector<std::size_t> idxs;
+            pq_buf.reserve(kMaxBatch);
+            pq_ptrs.reserve(kMaxBatch);
+            idxs.reserve(kMaxBatch);
+
+            int cur_h = -1, cur_w = -1;
+            auto flush = [&]() {
+                if (idxs.empty()) return;
+                auto res = gpu_vae.decode_tiles_batch(pq_ptrs, cur_h, cur_w);
+                for (std::size_t k = 0; k < idxs.size(); ++k) raw_tiles[idxs[k]] = std::move(res[k]);
+                pq_buf.clear();
+                pq_ptrs.clear();
+                idxs.clear();
+            };
+
+            for (std::size_t index = 0; index < count; ++index) {
+                const auto iy = index / nx_tiles, ix = index % nx_tiles;
+                const int h_px = ty.len[iy], w_px = tx.len[ix];
+                const int ny = h_px / 16, nx = w_px / 16;
+                if (!idxs.empty() && (h_px != cur_h || w_px != cur_w || idxs.size() == kMaxBatch)) {
+                    flush();
+                }
+                cur_h = h_px;
+                cur_w = w_px;
+                std::vector<float> box(static_cast<std::size_t>(24) * ny * nx);
+                for (int ch = 0; ch < 24; ++ch) {
+                    for (int y = 0; y < ny; ++y) {
+                        std::copy_n(den.data() + (static_cast<std::size_t>(ch) * (H / 16) + ty.start[iy] / 16 + y) * (W / 16) + tx.start[ix] / 16,
+                                    nx, box.data() + (static_cast<std::size_t>(ch) * ny + y) * nx);
+                    }
+                }
+                pq_buf.push_back(v::precision::post_quant<float>(vhead, box, ny * nx));
+                pq_ptrs.push_back(pq_buf.back().data());
+                idxs.push_back(index);
+            }
+            flush();
+
+            auto out = v::assemble_image_tiles(H, W, [&](std::size_t index, int, int) {
+                return std::move(raw_tiles[index]);
+            });
+            constexpr float mu[] = {0.485F, 0.456F, 0.406F}, sd[] = {0.229F, 0.224F, 0.225F};
+            const std::size_t oplane = static_cast<std::size_t>(H) * W;
+            for (std::size_t i = 0; i < out.size(); ++i) {
+                out[i] = std::clamp(out[i] * sd[i / oplane] + mu[i / oplane], 0.0F, 1.0F);
+            }
+            return out;
         };
 
         // Warmup 1 decode
         if (a.warmup > 0) {
-            (void)vae.decode(result.video, static_cast<int>(a.height), static_cast<int>(a.width), tile_fn);
+            (void)decode_batched(result.video, static_cast<int>(a.height), static_cast<int>(a.width));
         }
 
         const auto t_vdec0 = std::chrono::steady_clock::now();
-        const auto pixels = vae.decode(result.video, static_cast<int>(a.height), static_cast<int>(a.width), tile_fn);
+        const auto pixels = decode_batched(result.video, static_cast<int>(a.height), static_cast<int>(a.width));
         const double vae_decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_vdec0).count();
         std::cout << "{\"stage\":\"vae_decode_warm\",\"ms\":" << vae_decode_ms
                   << ",\"pixels_finite\":" << (all_finite(pixels) ? "true" : "false")
