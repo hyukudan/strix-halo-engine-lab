@@ -402,3 +402,39 @@ At 131,072 and 262,143 real-text tokens the default admits automatic T16384, and
 `STRIX_QPF2K_T16K=0` it admits T8192 as before, with no fallback. Open, nonblocking gates
 are the seven state payloads, T16384 at 262K and pressure fallback, and staged versus
 unstaged PLE gathered bytes; see [local CI](docs/engine/prefill/hc-output-wmma-qualification.md#bundle-local-ci-evidence).
+
+## Adding or configuring a model (shared core first)
+
+Never add a standalone model-only runner that duplicates GEMV/GEMM, MoE, attention,
+recurrence, LM head screening, CUDA/HIP graphs, or speculative decoding. Put new
+model metadata in `models/<name>.toml` (plus `models/registry.toml`) and adapt the
+shared core with layout/geometry traits so every backend (CUDA `sm_120a` and HIP
+`gfx1151`) and every model family benefit once:
+
+1. **Screened LM Head (BF16, bit-exact greedy):** reuse
+   `src/core/screened_head.hpp`, `src/cuda/core/head_screened.cuh`, and
+   `src/core/hip_screened_head.hpp` instead of full-vocab argmax scans (4-bit/2-bit
+   planes cut `output.weight` traffic by ~72–84% with exact Cauchy-Schwarz bounds and
+   full fallback). Preserve FP32 identity when `unemb_logits_in_fp32 = true` (no softcap).
+2. **Microscaled / MXFP4 MoE (zero disk repack):** keep weights in their on-disk
+   layout and parameterize `src/cuda/core/moe_mxfp4.cu` (`planar {codes, scales}` vs
+   GGUF `b17_interleaved` 17-byte blocks) alongside `src/core/mxfp4_rows_operand.hpp`
+   and `src/core/weight_decode.hpp` on HIP. Parameterize activation epilogues
+   (`swiglu_clamped` vs `squared_relu_clamped`).
+3. **Recurrent / GDN / GDP:** parameterize `include/strix/gdn_chunk.hpp`,
+   `src/cuda/core/recur_chunk.cu`, and `recur_decode.cu` by `(R, K, V, T)` and layout
+   descriptors (`conv_order`, `reflection_major`) so `R=3` GDP shares the chunked WY
+   prefill and warp-per-`v` decode kernels with `R=1` GDN instead of serial loops.
+4. **Graph replay & MTP speculation:** reuse `include/strix/exec/graph_runner.hpp`
+   (`StepGraphRunner`), `draft_graph.hpp`, and `src/cuda/core/spec_accept.cu` (plus
+   HIP equivalents) instead of ad-hoc per-model `DecodeGraph` / `mtp_graphs` wrappers.
+5. **Cross-node transport & overlap:** reuse shared `int8_g256` / `i4b64` wire codecs,
+   `set_next_direct_hint`, and dedicated comm-stream overlap rather than custom wire
+   loops.
+6. **Declarative configuration (`models/<name>.toml`):** prefer optional opt-in
+   tables (`[params.moe.layout]`, `[params.gdp.layout]`, `[params.head.screened]`,
+   `[params.mtp.graph]`) with defaults that preserve existing models' exact behavior.
+7. **CUDA + HIP parity check:** every new model adapter must compile cleanly with
+   both `nvcc` (`sm_120a`) and `hipcc` (`gfx1151`), wire real BLAS (`cublasGemmEx` /
+   `hipblasGemmEx`) and real CUDA/HIP Graphs (no silent eager fallbacks), and verify
+   bit-exact greedy parity against the single-token reference path.
