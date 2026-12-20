@@ -40,6 +40,38 @@ void launch_flash_attn_bf16_d128(const std::uint16_t* d_q, const std::uint16_t* 
                                  std::uint32_t rows, std::uint32_t keys,
                                  std::uint16_t* d_out, void* stream);
 
+struct SparseOptions {
+    bool enabled = false;
+    float tau = 0.90F;
+    std::uint32_t dense_calls = 1U;
+    std::uint32_t dense_layers = 2U;
+    std::uint32_t band = 1U;
+    std::uint64_t dense_layer_mask = 0xFULL << 39U;  // "39-42" (matches router_ref.hpp)
+};
+
+// Reusable device scratch buffers for sparse attention routing (h3-attn-sparse-thr-v1).
+struct SparseWorkspace {
+    std::uint32_t cap_s = 0;
+    std::uint16_t* kc = nullptr;        // [KT][56][128] bf16
+    float* qbar = nullptr;              // [KT][56][128] fp32
+    float* mean = nullptr;              // [56][128] fp32
+    float* var = nullptr;               // [56][128] fp32
+    float* thr = nullptr;               // [KT][56] fp32
+    std::int32_t* tile_list = nullptr;  // [QT * 56][KT] int32
+    std::uint32_t* tile_count = nullptr;// [QT * 56] uint32
+    std::uint64_t bytes = 0;
+
+    void ensure(std::uint32_t S);
+    void release();
+    ~SparseWorkspace() { release(); }
+};
+
+void launch_flash_attn_bf16_d128_sparse(const std::uint16_t* d_q, const std::uint16_t* d_k,
+                                        const std::uint16_t* d_v, std::uint64_t v_stride,
+                                        std::uint32_t S, std::uint32_t prefix_rows,
+                                        const SparseOptions& opts, SparseWorkspace& ws,
+                                        std::uint16_t* d_out, void* stream);
+
 void launch_flash_attn_f16_d64(const std::uint16_t* d_qkv, std::uint32_t rows,
                                std::uint32_t heads, std::uint16_t* d_out,
                                void* stream);
@@ -112,12 +144,16 @@ public:
                                            std::uint32_t text_len,
                                            double* out_ms = nullptr);
 
+    // Configure opt-in block-sparse attention (h3-attn-sparse-thr-v1). Default is dense.
+    void set_sparse_options(const SparseOptions& opts);
+
     // Full 50-block DiT forward (single step, persistent workspace, zero per-step mallocs).
     block::StreamOutputs forward_step(const block::PackedLayout& L,
                                       const block::ForwardPlan& plan,
                                       const block::StreamInputs& in,
                                       const block::PddContext* pdd,
-                                      DitTimings* timings = nullptr);
+                                      DitTimings* timings = nullptr,
+                                      std::uint32_t model_call = 0);
 
     std::uint64_t resident_bytes() const;
 

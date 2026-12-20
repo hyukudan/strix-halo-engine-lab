@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdint>
 #include <exception>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -29,6 +30,7 @@ struct Args {
     std::string dit;
     std::string vae;
     std::string output = "h3_cuda_out.png";
+    std::string save_latent;
     std::uint32_t width = 1024;
     std::uint32_t height = 1024;
     std::uint32_t text_len = 256;
@@ -36,6 +38,9 @@ struct Args {
     std::uint32_t warmup = 1;
     bool no_vae = false;
     bool no_png = false;
+    bool fast_sparse = false;
+    float sparse_tau = 0.90F;
+    std::uint32_t sparse_dense_calls = 1U;
 };
 
 std::uint32_t parse_u32(const std::string& s) {
@@ -60,10 +65,15 @@ Args parse_args(int argc, char** argv) {
         else if (k == "--warmup") a.warmup = parse_u32(val());
         else if (k == "--no-vae") a.no_vae = true;
         else if (k == "--no-png") a.no_png = true;
+        else if (k == "--fast-sparse") a.fast_sparse = true;
+        else if (k == "--sparse-tau") a.sparse_tau = std::stof(val());
+        else if (k == "--sparse-dense-calls") a.sparse_dense_calls = parse_u32(val());
+        else if (k == "--save-latent") a.save_latent = val();
         else if (k == "--help") {
             std::cout << "strix-h3-image-cuda --dit DIT.safetensors [--vae VAE.safetensors] "
                          "[--width W] [--height H] [--text-len L] [--seed N] [--warmup K] "
-                         "[--output PNG] [--no-vae] [--no-png]\n";
+                         "[--output PNG] [--save-latent PATH] [--no-vae] [--no-png] "
+                         "[--fast-sparse] [--sparse-tau F] [--sparse-dense-calls N]\n";
             std::exit(0);
         } else {
             throw std::invalid_argument("unknown option: " + k);
@@ -141,9 +151,17 @@ int main(int argc, char** argv) try {
 
     c::CudaDitEngine dit(g);
     dit.load_blocks(source, L.seq_len);
+    c::SparseOptions sp_opts;
+    sp_opts.enabled = a.fast_sparse;
+    sp_opts.tau = a.sparse_tau;
+    sp_opts.dense_calls = a.sparse_dense_calls;
+    dit.set_sparse_options(sp_opts);
     const double dit_load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
     std::cout << "{\"stage\":\"dit_load\",\"seconds\":" << dit_load_s
               << ",\"dit_resident_gb\":" << (static_cast<double>(dit.resident_bytes()) / (1024.0 * 1024.0 * 1024.0))
+              << ",\"attention\":\"" << (a.fast_sparse ? "FAST-h3-attn-sparse-thr-v1" : "h3-flash-dense")
+              << "\",\"sparse_tau\":" << a.sparse_tau
+              << ",\"sparse_dense_calls\":" << a.sparse_dense_calls
               << "}\n";
     print_vram("after_dit_load");
 
@@ -176,7 +194,7 @@ int main(int argc, char** argv) try {
             const auto plan = b::ForwardPlan::build(L, cfg.sigmas[0], tags, b::ImageConfig::plan_policy());
             const b::PddContext pc{cfg.sigmas, cfg.sigmas[0], 1, 1};
             c::DitTimings tm{};
-            (void)dit.forward_step(L, plan, in, &pc, &tm);
+            (void)dit.forward_step(L, plan, in, &pc, &tm, sp_opts.enabled ? sp_opts.dense_calls : 0U);
             std::cout << "{\"stage\":\"warmup\",\"iter\":" << w << ",\"step_ms\":" << tm.step_ms
                       << ",\"flushed_groups\":" << tm.flushed_groups << "}\n";
         }
@@ -191,7 +209,7 @@ int main(int argc, char** argv) try {
         const auto plan = b::ForwardPlan::build(L, sigma, tags, b::ImageConfig::plan_policy());
         const b::PddContext pc{cfg.sigmas, sigma, 1, 1};
         c::DitTimings tm{};
-        const auto out = dit.forward_step(L, plan, in, &pc, &tm);
+        const auto out = dit.forward_step(L, plan, in, &pc, &tm, static_cast<std::uint32_t>(step));
         const auto vel = widen(out.video_neg_v);
         step_times_ms.push_back(tm.step_ms);
         std::cout << "{\"image_step\":" << step << ",\"sigma\":" << sigma
@@ -209,6 +227,15 @@ int main(int argc, char** argv) try {
               << ",\"mean_step_ms\":" << (sum_ms / 6.0)
               << ",\"latent_finite\":" << (all_finite(result.video) ? "true" : "false")
               << ",\"latent_hash\":" << fnv1a_f32(result.video) << "}\n";
+
+    if (!a.save_latent.empty()) {
+        std::ofstream ofs(a.save_latent, std::ios::binary);
+        if (!ofs) throw std::runtime_error("failed to open --save-latent: " + a.save_latent);
+        ofs.write(reinterpret_cast<const char*>(result.video.data()),
+                  static_cast<std::streamsize>(result.video.size() * sizeof(float)));
+        std::cout << "{\"stage\":\"latent_saved\",\"path\":\"" << a.save_latent
+                  << "\",\"floats\":" << result.video.size() << "}\n";
+    }
 
     // 5. Image VAE FP16 GPU Decode (25 overlapping 256x256 tiles)
     if (!a.no_vae && !a.vae.empty()) {
