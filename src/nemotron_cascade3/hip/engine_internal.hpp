@@ -576,6 +576,11 @@ void tp_all_reduce_and_add(HipEngine::Impl& impl, std::uint32_t rows, std::uint3
                            std::uint32_t tag_kind, bool has_next_layer,
                            const HipNextNormHint* next_norm = nullptr,
                            bool* out_next_norm_fused = nullptr);
+void tp_all_reduce_and_add_slice(HipEngine::Impl& impl, std::uint32_t row_off, std::uint32_t sub_rows,
+                                 std::uint32_t layer_idx, std::uint32_t tag_kind, bool has_next_layer,
+                                 hipStream_t stream,
+                                 const HipNextNormHint* next_norm = nullptr,
+                                 bool* out_next_norm_fused = nullptr);
 
 }  // namespace strix::nemotron_cascade3::hip_detail
 
@@ -587,6 +592,9 @@ struct strix::nemotron_cascade3::HipEngine::Impl {
     std::uint32_t position = 0U;
 
     hipStream_t stream = nullptr;
+    hipStream_t stream_comm = nullptr;
+    hipEvent_t ev_comp_done[2] = {nullptr, nullptr};
+    hipEvent_t ev_ar_done[2] = {nullptr, nullptr};
 
     // HIP Graph state for C=1 decode_step(..., compute_logits=true) when world_size == 1
     hipGraph_t decode_graph = nullptr;
@@ -709,6 +717,9 @@ struct strix::nemotron_cascade3::HipEngine::Impl {
         if (stream != nullptr) {
             (void)hipStreamSynchronize(stream);
         }
+        if (stream_comm != nullptr) {
+            (void)hipStreamSynchronize(stream_comm);
+        }
         for (hipGraphExec_t ge : tp_seg_execs) {
             if (ge != nullptr) (void)hipGraphExecDestroy(ge);
         }
@@ -724,6 +735,20 @@ struct strix::nemotron_cascade3::HipEngine::Impl {
         if (decode_graph != nullptr) {
             (void)hipGraphDestroy(decode_graph);
             decode_graph = nullptr;
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (ev_comp_done[i] != nullptr) {
+                (void)hipEventDestroy(ev_comp_done[i]);
+                ev_comp_done[i] = nullptr;
+            }
+            if (ev_ar_done[i] != nullptr) {
+                (void)hipEventDestroy(ev_ar_done[i]);
+                ev_ar_done[i] = nullptr;
+            }
+        }
+        if (stream_comm != nullptr) {
+            (void)hipStreamDestroy(stream_comm);
+            stream_comm = nullptr;
         }
         if (stream != nullptr) {
             (void)hipStreamDestroy(stream);
