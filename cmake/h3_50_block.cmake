@@ -8,7 +8,7 @@ endif()
 find_package(Threads REQUIRED)
 target_link_libraries(strix_h3_block_ref PUBLIC Threads::Threads)
 if(MSVC)
-    target_compile_options(strix_h3_block_ref PUBLIC /fp:strict)
+    target_compile_options(strix_h3_block_ref PUBLIC $<$<COMPILE_LANGUAGE:CXX>:/fp:strict>)
 endif()
 if(BUILD_TESTING)
     # CPU tests: "unit" and "sampler-unit" need no checkpoint; the other modes read H3_FIXTURES / H3_CKPT.
