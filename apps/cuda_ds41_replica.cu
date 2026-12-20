@@ -403,18 +403,36 @@ int main(int argc, char** argv) {
     bool disk_queue_adapt = strix::envcfg::flag("STRIX_DS41_TIER_DISK_QUEUE_ADAPT", false);
     bool clean_evict = strix::envcfg::flag("STRIX_DS41_TIER_CLEAN_EVICT", false);
     bool revert_unused = strix::envcfg::flag("STRIX_DS41_TIER_REVERT_UNUSED", false);
-    std::uint32_t bank_keep = 0;
-    try { bank_keep = strix::envcfg::number<std::uint32_t>("STRIX_DS41_TIER_BANK_KEEP", 0, 0, 2); }
+    std::uint32_t bank_keep = 2;
+    try { bank_keep = strix::envcfg::number<std::uint32_t>("STRIX_DS41_TIER_BANK_KEEP", 2, 0, 2); }
     catch (const std::exception& e) { usage(e.what()); }
     std::optional<bool> hybrid_request;
     bool incremental_stop = false;
     bool suffix_truncate = true;
     bool staging_given = false, inclusive_given = false, overlap_given = false, gate_given = false;
-    bool shadow_lookahead = false;
+    bool shadow_lookahead = true;
+    bool shadow_lookahead_explicit = false;
     bool disk_prefetch = false, disk_explicit = false, prior_floor_explicit = false;
     std::uint32_t disk_landings = 32;
     bool winpf_on = false;
-    std::uint32_t disk_staging = 8;   // --disk-staging N: pinned staging buffers of the file reads
+    // Default disk_staging to 24 when host RAM >= 96 GiB (else 8).
+    std::uint32_t disk_staging = []() -> std::uint32_t {
+        constexpr std::uint64_t k96GiB = 96ULL * 1024ULL * 1024ULL * 1024ULL;
+        std::uint64_t total_bytes = 0;
+#ifdef _WIN32
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        if (GlobalMemoryStatusEx(&ms)) total_bytes = ms.ullTotalPhys;
+#else
+        std::ifstream in("/proc/meminfo");
+        std::string key, unit;
+        std::uint64_t kb = 0;
+        while (in >> key >> kb >> unit) {
+            if (key == "MemTotal:") { total_bytes = kb * 1024ULL; break; }
+        }
+#endif
+        return total_bytes >= k96GiB ? 24U : 8U;
+    }();   // --disk-staging N: pinned staging buffers of the file reads
     // --disk-queue auto|N: file reads in flight (0 = library default, 1 = one at a time). Default auto = the library's
     // clamp(3 x read locations, 4, 8): one drive 4 (measured at 24+32 on tierstream's serialization fixes: 4 in flight
     // +20 % plain / +26 % DSpark vs one at a time, 16 = 4, identical bytes; one drive saturates at 4), two 6, three or more 8;
@@ -651,7 +669,8 @@ int main(int argc, char** argv) {
         else if (a == "--arena-headroom-gib") arena_headroom_gib = std::stod(next());
         else if (a == "--spares") spares = u32();
         else if (a == "--host-spares") host_spares = u32();
-        else if (a == "--shadow-lookahead") shadow_lookahead = true;
+        else if (a == "--shadow-lookahead") { shadow_lookahead = true; shadow_lookahead_explicit = true; }
+        else if (a == "--no-shadow-lookahead") { shadow_lookahead = false; shadow_lookahead_explicit = true; }
         else if (a == "--predict") predict = u32();
         else if (a == "--prefetch-layer") pf_layer = u32();
         else if (a == "--prefetch-token") pf_token = u32();
@@ -1685,14 +1704,25 @@ int main(int argc, char** argv) {
     }
     if (max_rows == 0) max_rows = any_window ? 6U : 1U;
     if (!user_slots || user_slots > 16) usage("--slots 1..16");
+    // Gate max_rows on TierStream's exported TS_DG_MAX_IDS / SS_DG_MAX_IDS so
+    // C=8x4=32 rows stay on CUDA Decode Graphs once TierStream exports >=256 IDs,
+    // while remaining 100% safe against older 64-ID headers.
+#if defined(TS_DG_MAX_IDS)
+    constexpr std::uint32_t kTsMaxIds = static_cast<std::uint32_t>(TS_DG_MAX_IDS);
+#elif defined(SS_DG_MAX_IDS)
+    constexpr std::uint32_t kTsMaxIds = static_cast<std::uint32_t>(SS_DG_MAX_IDS);
+#else
+    constexpr std::uint32_t kTsMaxIds = 64U;
+#endif
+    constexpr std::uint32_t kTierMaxRows = kTsMaxIds >= 256U ? 32U : 8U;
     if (common_http || user_slots > 1) {
         if (!native || !o.prompt_rows || max_rows > 32 || !image_file.empty())
             usage("packed chats need native text prompts and up to 32 rows");
         if (!batch_rows)
             batch_rows = row_limit_given ? std::max(user_slots, max_rows) : std::min(32U, 4U * user_slots);
-        max_rows = 8;  // TierStream demand bank, larger unions use native span dispatch
+        max_rows = std::min(batch_rows, kTierMaxRows);  // TierStream demand bank, larger unions use native span dispatch
     }
-    if (max_rows > 8U) usage("--max-rows 1..8");
+    if (max_rows > kTierMaxRows) usage(kTierMaxRows == 32U ? "--max-rows 1..32" : "--max-rows 1..8");
     if (any_window && max_rows < 2U) usage("window phases need --max-rows >= 2");
     if (any_draft && draft_file.empty()) usage("spec / schats phases need --draft");
     if (!common_http && user_slots == 1 && any_draft && !hybrid_on && max_rows > dspark_rows()) usage("--max-rows above the drafter's window (6)");
@@ -1758,7 +1788,7 @@ int main(int argc, char** argv) {
         {  // K = the phase's first digits (prefixes carry none): within the opened max_predict and rows x K <= 64
             const auto d0 = ph.find_first_of("0123456789");
             const std::uint64_t kk = d0 == std::string::npos ? 0U : std::stoull(ph.substr(d0, ph.find_first_not_of("0123456789", d0) - d0));
-            if (kk > std::max(predict, 8U) || std::uint64_t{max_rows} * kk > 64U) usage(("phase " + ph + ": K above max(--predict, 8) or max-rows x K above 64").c_str());
+            if (kk > std::max(predict, 8U) || std::uint64_t{max_rows} * kk > kTsMaxIds) usage(("phase " + ph + ": K above max(--predict, 8) or max-rows x K above TS_DG_MAX_IDS").c_str());
         }
     }
     };
@@ -2311,8 +2341,11 @@ int main(int argc, char** argv) {
             to.host_spares = static_cast<std::uint32_t>(tplan.spare_blocks);  // --host-spares + the inclusive share
             to.inclusive_units = static_cast<std::uint32_t>(tplan.inclusive);
             if (tplan.three_tier) to.pinned_units = static_cast<std::uint32_t>(tplan.pinned);
-            if (shadow_lookahead && (!native || !disk_prefetch || !predict || !hits_first || !tplan.three_tier || !landings))
-                throw std::invalid_argument("--shadow-lookahead requires native three-tier hits-first, disk prefetch, landings and --predict K > 0");
+            if (shadow_lookahead && (!native || !disk_prefetch || !predict || !hits_first || !tplan.three_tier || !landings)) {
+                if (shadow_lookahead_explicit)
+                    throw std::invalid_argument("--shadow-lookahead requires native three-tier hits-first, disk prefetch, landings and --predict K > 0");
+                shadow_lookahead = false;
+            }
             to.shadow_lookahead = shadow_lookahead;
             to.disk_prefetch = disk_prefetch;
             to.disk_staging = disk_staging;
@@ -4519,6 +4552,7 @@ int main(int argc, char** argv) {
 #ifdef STRIX_DS41_HTTP
         if (drafter && ddev != target_device) usage("packed HTTP requires same-device DSpark");
         configure_request();
+        bool http_spec_pass = false;
         strix::deepseek41::serve::serve_cuda(p, drafter.get(), io, user_slots, o.max_positions, batch_rows,
             o.prompt_rows, prefix_mb, hidden_cap, shape.hidden, hidden_map.p != nullptr,
             [&](std::span<const unsigned> piece) {
@@ -4526,10 +4560,26 @@ int main(int argc, char** argv) {
             },
             [&](const auto& layout, std::span<const unsigned> tokens) {
                 WindowTimes wt;
+                http_spec_pass = bool(drafter) && tokens.size() > layout.size();
+                if (http_spec_pass) tier->set_spec_pass(static_cast<std::uint32_t>(tokens.size()));
                 return packed_forward(layout, tokens, bool(drafter), wt);
             },
             [&](auto& bridge) {
                 bridge.listen(strix::serve::BpeTokenizer::load_gguf(model), http_host, http_port, http_model, serve_max);
+            },
+            [&](std::span<const DecodeSlice> layout, std::span<const unsigned> accepted) {
+                if (!http_spec_pass) return;
+                http_spec_pass = false;
+                std::size_t total_rows = 0;
+                for (const auto& slice : layout) total_rows += slice.rows;
+                std::vector<std::uint8_t> accepted_mask(total_rows, 0U);
+                std::size_t base = 0;
+                for (std::size_t i = 0; i < layout.size() && i < accepted.size(); ++i) {
+                    const auto kept = std::min<unsigned>(accepted[i], layout[i].rows);
+                    for (unsigned r = 0; r < kept; ++r) accepted_mask[base + r] = 1U;
+                    base += layout[i].rows;
+                }
+                tier->commit_spec_pass(static_cast<std::uint32_t>(total_rows), accepted_mask.data());
             });
 #else
         if (!serving) {

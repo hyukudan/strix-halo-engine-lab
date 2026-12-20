@@ -9,10 +9,11 @@
 namespace strix::deepseek41::serve {
 // Bind the loaded TierSite worker for the lifetime of the listener. The two
 // launchers close over the same prompt and verify paths as GPU qualification.
-template<class Prefill, class Verify, class Listen>
+template<class Prefill, class Verify, class Listen, class CommitSpec = std::nullptr_t>
 void serve_cuda(ds41::cuda::CudaPrefill& p, ds41::cuda::CudaDrafter* drafter, ds41::cuda::CudaStepIo& io,
                 unsigned user_slots, unsigned context, unsigned batch_rows, unsigned chunk, unsigned prefix_mb,
-                float* hidden_cap, unsigned hidden, bool mapped, Prefill prefill, Verify verify, Listen listen) {
+                float* hidden_cap, unsigned hidden, bool mapped, Prefill prefill, Verify verify, Listen listen,
+                CommitSpec commit_spec = nullptr) {
     using namespace ::strix::ds41::cuda;
     using Bridge = CudaBatchForward;
     Bridge bridge;
@@ -56,6 +57,9 @@ void serve_cuda(ds41::cuda::CudaPrefill& p, ds41::cuda::CudaDrafter* drafter, ds
         std::copy(target.begin(), target.end(), top.begin());
     };
     bridge.keep = [&](Ids accepted) {
+        if constexpr (!std::is_same_v<CommitSpec, std::nullptr_t>) {
+            commit_spec(std::span<const DecodeSlice>(layout), accepted);
+        }
         unsigned base = 0;
         for (unsigned i = 0; i < layout.size(); ++i) {
             const auto slice = layout[i];

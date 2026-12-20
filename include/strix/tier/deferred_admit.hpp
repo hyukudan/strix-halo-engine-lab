@@ -14,10 +14,10 @@
 
 namespace strix::tier {
 
-// Opt-in gate for TierStream accepted-only speculative admission.
-// Default off until A/B benchmarked on target hardware.
+// Opt-out gate for TierStream accepted-only speculative admission.
+// Default on; set STRIX_SPEC_DEFERRED_ADMIT=0 to disable.
 inline bool spec_deferred_admit_enabled() {
-    return envcfg::flag("STRIX_SPEC_DEFERRED_ADMIT", false, EnvFlagMatch::exact);
+    return envcfg::flag("STRIX_SPEC_DEFERRED_ADMIT", true, EnvFlagMatch::exact);
 }
 
 struct DeferredUnit {

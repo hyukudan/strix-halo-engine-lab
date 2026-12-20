@@ -242,7 +242,7 @@ void test_multi_slot_mask_and_r16() {
 
 void test_env_flag_gating() {
     set_env_var("STRIX_SPEC_DEFERRED_ADMIT", nullptr);
-    require(!strix::tier::spec_deferred_admit_enabled(), "unset env must default OFF");
+    require(strix::tier::spec_deferred_admit_enabled(), "unset env must default ON");
     set_env_var("STRIX_SPEC_DEFERRED_ADMIT", "0");
     require(!strix::tier::spec_deferred_admit_enabled(), "0 must be OFF");
     set_env_var("STRIX_SPEC_DEFERRED_ADMIT", "1");
