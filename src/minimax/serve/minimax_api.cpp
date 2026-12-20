@@ -192,11 +192,14 @@ MinimaxApi::MinimaxApi(ApiTokenizer tokenizer, sv::GenerationQueue& queue, Minim
         *shared_options->engine_samples ? "sampling-v1" : "reject";
     if (native_samples && shared_options->model_description)
         sv::apply_model_sampling_defaults(config, *shared_options->model_description);
-    config.engine_logit_transforms = true;
-    config.engine_sampled_transforms = native_samples;
-    config.engine_thinking_budget = has_vocab;
-    config.engine_sampled_thinking_budget = has_vocab && native_samples;
-    config.enforce_anthropic_thinking_budget = has_vocab;
+    // MiniMax runtimes do not yet expose final-logits hooks for shared logit
+    // transforms or thinking-budget enforcement; keep advertised flags truthful.
+    (void)has_vocab;
+    config.engine_logit_transforms = false;
+    config.engine_sampled_transforms = false;
+    config.engine_thinking_budget = false;
+    config.engine_sampled_thinking_budget = false;
+    config.enforce_anthropic_thinking_budget = false;
     config.reasoning_end_marker = "</mm:think>";
     config.tool_call_marker = "]<]minimax[>[<tool_call>";
     config.compact_chat_envelope=true;
