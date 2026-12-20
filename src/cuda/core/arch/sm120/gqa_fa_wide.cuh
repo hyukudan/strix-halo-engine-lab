@@ -45,10 +45,12 @@ __device__ __forceinline__ unsigned pack_f16(float lo, float hi) {
 }  // namespace gqa_wide_detail
 
 // Template parameters:
-//   GroupH : number of Q heads sharing one KV head per CTA (must divide heads/kv)
+//   GroupH : number of Q heads sharing one KV head per CTA (must divide heads/kv; supports e.g. group=16 for 32Q/2KV)
 //   QRows  : number of query rows per CTA (multiple of 16)
 //   Bc     : key/value tile width (32 or 64)
 //   Warps  = GroupH * (QRows / 16)  (typically 4 or 8 warps = 128 or 256 threads)
+// Parameters:
+//   gate   : optional [rows, heads, 128] sigmoid output gate; pass nullptr to skip gating (ungated/NoPE attention).
 template <unsigned GroupH = 4, unsigned QRows = 16, unsigned Bc = 64>
 __global__ void gqa_fa_wide_kernel(float* __restrict__ q,
                                    const float* __restrict__ gate,
@@ -339,7 +341,8 @@ __global__ void gqa_fa_wide_kernel(float* __restrict__ q,
         __syncthreads();
     }
 
-    // Final normalization, sigmoid gate, and BF16-rounded FP32 store.
+    // Final normalization, optional sigmoid output gate (skipped when gate == nullptr for ungated/NoPE attention),
+    // and BF16-rounded FP32 store.
 #pragma unroll
     for (unsigned u = 0U; u < 2U; ++u) {
         float sum = den[u];
@@ -352,7 +355,7 @@ __global__ void gqa_fa_wide_kernel(float* __restrict__ q,
             for (unsigned d = 0U; d < 32U; ++d) {
                 const std::size_t i = (std::size_t{r} * heads + q_head) * 128U + 8U * (d >> 1U) + 2U * t + (d & 1U);
                 float val = o[d >> 1U][2U * u + (d & 1U)] * inv_sum;
-                if (gate) val /= (1.0F + expf(-gate[i]));
+                if (gate != nullptr) val /= (1.0F + expf(-gate[i]));
                 q[i] = weight::scalar_float::bf16_round(val);
             }
         }

@@ -3120,6 +3120,13 @@ if(BUILD_TESTING)
         target_compile_options(strix-recur-gdn-prologue-tests PRIVATE -fno-fast-math -ffp-contract=off)
     endif()
     add_test(NAME strix-recur-gdn-prologue-tests COMMAND strix-recur-gdn-prologue-tests)
+    # Minimal shared-core extensions (SiluBiasRound / strided conv, unary relu2, gqa16 head shapes & row-share bands).
+    add_executable(strix-cascade3-core-ext-tests tests/cascade3_core_ext_tests.cpp)
+    target_compile_features(strix-cascade3-core-ext-tests PRIVATE cxx_std_20)
+    target_include_directories(strix-cascade3-core-ext-tests PRIVATE include src)
+    strix_target_warnings(strix-cascade3-core-ext-tests)
+    add_test(NAME strix-cascade3-core-ext-tests COMMAND strix-cascade3-core-ext-tests)
+    set_tests_properties(strix-cascade3-core-ext-tests PROPERTIES LABELS "cpu")
     # Shared F9 gated delta window form: host emulation of its trees and deferred commit vs the serial reference.
     add_executable(strix-recur-gdn-row-span-tests tests/recur_gdn_row_span_tests.cpp)
     target_compile_features(strix-recur-gdn-row-span-tests PRIVATE cxx_std_20)
