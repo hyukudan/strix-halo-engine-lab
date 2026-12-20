@@ -977,6 +977,8 @@ void print_usage() {
         "  --weight-format <FMT>        In-memory weight format: bf16 (default), fp16, q8_0, int4\n"
         "  --quantize-lm-head           Also quantize lm_head to --weight-format (default: keep BF16)\n"
         "  --moe-iu4-turbo              Opt-in rotated IU4 W4A4 routed MoE prefill (STRIX_C3_MOE_IU4_TURBO=1)\n"
+        "  --iu4-dense-turbo            Opt-in rotated IU4 W4A4 dense + shared expert prefill (STRIX_C3_IU4_DENSE_TURBO=1)\n"
+        "  --turbo-iu4-all              Shorthand for --moe-iu4-turbo --iu4-dense-turbo\n"
         "  --tp-world <1|2>             Tensor-parallel world size (default: 1)\n"
         "  --tp-rank <0|1>              Tensor-parallel rank (default: 0)\n"
         "  --tp-link <SPEC>             Pair link spec for TP2 (tcp-listen:P, tcp-connect:H:P, rdma-*, usb4-auto, usb4-gpu)\n"
@@ -1020,6 +1022,9 @@ int main(int argc, char** argv) try {
     if (const char* ev = std::getenv("STRIX_C3_MOE_IU4_TURBO"); ev && ev[0] == '1') {
         opts.moe_iu4_turbo = true;
     }
+    if (const char* ev = std::getenv("STRIX_C3_IU4_DENSE_TURBO"); ev && ev[0] == '1') {
+        opts.iu4_dense_turbo = true;
+    }
     if (const char* ev = std::getenv("STRIX_C3_DIRECT_RING_CHUNK"); ev && ev[0] != '\0') {
         opts.max_ring_chunk_bytes = static_cast<std::size_t>(std::stoull(ev));
         ring_chunk_explicit = true;
@@ -1044,6 +1049,11 @@ int main(int argc, char** argv) try {
             opts.quantize_lm_head = true;
         } else if (arg == "--moe-iu4-turbo") {
             opts.moe_iu4_turbo = true;
+        } else if (arg == "--iu4-dense-turbo") {
+            opts.iu4_dense_turbo = true;
+        } else if (arg == "--turbo-iu4-all") {
+            opts.moe_iu4_turbo = true;
+            opts.iu4_dense_turbo = true;
         } else if (arg == "--tp-world") {
             opts.world_size = static_cast<std::uint32_t>(std::stoul(std::string(next())));
         } else if (arg == "--tp-rank") {

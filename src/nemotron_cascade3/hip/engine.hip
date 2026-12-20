@@ -1449,6 +1449,35 @@ void allocate_engine_storage(HipEngine::Impl& impl) {
         }
     }
 
+    // Check whether opt-in --iu4-dense-turbo can be activated for this engine configuration.
+    if (impl.options.iu4_dense_turbo) {
+        if (req_fmt != WeightFormat::int4) {
+            if (!impl.options.quiet && impl.tp.rank == 0U) {
+                std::fprintf(stderr,
+                             "[cascade3] WARN: --iu4-dense-turbo requires --weight-format int4 (got %s); falling back to W4A16\n",
+                             weight_format_name(req_fmt));
+            }
+        } else {
+            impl.iu4_dense_turbo_active = true;
+        }
+    }
+
+    auto alloc_turbo_dense = [&](MatrixWeight& mw) {
+        if (!impl.iu4_dense_turbo_active) return;
+        if (mw.format != WeightFormat::int4 || (mw.in_dim % 128U) != 0U || (mw.out_dim % 16U) != 0U) return;
+        const std::size_t code_bytes = static_cast<std::size_t>(mw.out_dim) * mw.in_dim / 2U;
+        const std::size_t step_elems = static_cast<std::size_t>(mw.out_dim) * (mw.in_dim / 128U);
+        mw.turbo.in_dim = mw.in_dim;
+        mw.turbo.out_dim = mw.out_dim;
+        mw.turbo.codes = impl.alloc_device_typed<std::uint8_t>(code_bytes);
+        mw.turbo.steps = impl.alloc_device_typed<float>(step_elems);
+        weight_bytes += code_bytes + step_elems * sizeof(float);
+    };
+
+    const bool router_wmma_wanted =
+        (impl.moe_iu4_turbo_active || impl.iu4_dense_turbo_active) &&
+        pat.moe_count() > 0U && (H % 128U) == 0U && (c.n_routed_experts % 16U) == 0U;
+
     // Per-layer weights (rank-local TP shard)
     impl.layers.resize(c.layers);
     std::uint32_t m_idx = 0U, a_idx = 0U, e_idx = 0U;
@@ -1462,6 +1491,8 @@ void allocate_engine_storage(HipEngine::Impl& impl) {
             const auto& loc = impl.tp.mamba_local;
             ld.mamba.in_proj = alloc_w_matrix(loc.in_proj_width(), H, req_fmt);
             ld.mamba.out_proj = alloc_w_matrix(H, loc.d_inner(), req_fmt);
+            alloc_turbo_dense(ld.mamba.in_proj);
+            alloc_turbo_dense(ld.mamba.out_proj);
             ld.mamba.conv_weight = alloc_w_f32(static_cast<std::size_t>(loc.conv_channels()) * loc.conv_kernel);
             if (c.conv_bias) ld.mamba.conv_bias = alloc_w_f32(loc.conv_channels());
             ld.mamba.dt_bias = alloc_w_f32(loc.local_heads);
@@ -1474,15 +1505,22 @@ void allocate_engine_storage(HipEngine::Impl& impl) {
             ld.kind_index = a_idx++;
             ld.attn.qkv_proj = alloc_w_matrix(impl.tp.local_qkv_w, H, req_fmt);
             ld.attn.o_proj = alloc_w_matrix(H, impl.tp.local_q_w, req_fmt);
+            alloc_turbo_dense(ld.attn.qkv_proj);
+            alloc_turbo_dense(ld.attn.o_proj);
             break;
         }
         case LayerKind::moe: {
             ld.kind_index = e_idx++;
             ld.moe.router_weight = alloc_w_f32(static_cast<std::size_t>(c.n_routed_experts) * H);
+            if (router_wmma_wanted) {
+                ld.moe.router_weight_f16 = alloc_w_u16(static_cast<std::size_t>(c.n_routed_experts) * H);
+            }
             ld.moe.router_bias = alloc_w_f32(c.n_routed_experts);
             if (c.n_shared_experts > 0U) {
                 ld.moe.shared_up = alloc_w_matrix(impl.tp.local_shared_inter, H, req_fmt);
                 ld.moe.shared_down = alloc_w_matrix(H, impl.tp.local_shared_inter, req_fmt);
+                alloc_turbo_dense(ld.moe.shared_up);
+                alloc_turbo_dense(ld.moe.shared_down);
             }
             ld.moe.experts_up =
                 alloc_w_expert_bank(impl.tp.local_n_experts, impl.tp.local_moe_inter, H, req_fmt);
@@ -1599,6 +1637,7 @@ void allocate_engine_storage(HipEngine::Impl& impl) {
         const std::size_t cb_elems = num_chunks * loc.local_groups * loc.chunk_size * loc.chunk_size;
         impl.mamba_cb_ws_bytes = cb_elems * sizeof(float);
         impl.d_mamba_cb_ws = alloc_ws_f32(cb_elems);
+        impl.d_mamba_xbc_ws = alloc_ws_f32(chunk_sz * loc.conv_channels());
     }
 
     if (pat.attention_count() > 0U) {
@@ -1654,6 +1693,29 @@ void allocate_engine_storage(HipEngine::Impl& impl) {
             impl.moe_turbo_ws_bytes = tb;
             impl.d_moe_turbo_ws = static_cast<std::uint8_t*>(alloc_ws_raw(tb));
             C3_HIP_CK(hipMemsetAsync(impl.d_moe_turbo_ws, 0, tb, impl.stream));
+        }
+        if (router_wmma_wanted) {
+            impl.d_router_wmma_flags = alloc_ws_u32(chunk_sz);
+            impl.d_router_wmma_overflow = alloc_ws_u32(1U);
+            C3_HIP_CK(hipMemsetAsync(impl.d_router_wmma_flags, 0, chunk_sz * sizeof(unsigned), impl.stream));
+            C3_HIP_CK(hipMemsetAsync(impl.d_router_wmma_overflow, 0, sizeof(unsigned), impl.stream));
+        }
+    }
+
+    if (impl.iu4_dense_turbo_active) {
+        const std::size_t max_dense_in = std::max<std::size_t>({
+            static_cast<std::size_t>(H),
+            pat.mamba_count() > 0U ? static_cast<std::size_t>(impl.tp.mamba_local.d_inner()) : 0U,
+            pat.attention_count() > 0U ? static_cast<std::size_t>(impl.tp.local_q_w) : 0U,
+            (pat.moe_count() > 0U && c.n_shared_experts > 0U) ? static_cast<std::size_t>(impl.tp.local_shared_inter) : 0U,
+        });
+        const std::size_t max_in_pad = (max_dense_in + 127U) & ~std::size_t{127U};
+        const std::size_t chunk_pad16 = (chunk_sz + 15U) & ~std::size_t{15U};
+        impl.d_dense_a4_codes = static_cast<std::uint8_t*>(alloc_ws_raw(chunk_pad16 * max_in_pad / 2U));
+        impl.d_dense_a4_u = alloc_ws_u32(chunk_pad16 * (max_in_pad / 128U));
+        impl.d_dense_a4_base = alloc_ws_f32(chunk_pad16);
+        if (pat.moe_count() > 0U && c.n_shared_experts > 0U) {
+            impl.d_shared_up_f32 = alloc_ws_f32(chunk_sz * impl.tp.local_shared_inter);
         }
     }
 
@@ -2258,6 +2320,33 @@ std::unique_ptr<HipEngine> HipEngine::load_safetensors(const std::filesystem::pa
                                  " tensors, loaded " + std::to_string(loaded_tensors));
     }
 
+    auto finalize_turbo_weights = [&](HipEngine::Impl& st) {
+        auto req_dense = [&](const MatrixWeight& mw) {
+            if (!mw.turbo.valid()) return;
+            C3_HIP_CK(hip_detail::launch_requantise_int4_soa_to_turbo(
+                mw, mw.turbo.in_dim, mw.turbo.codes, mw.turbo.steps, st.stream));
+        };
+        for (const auto& ld : st.layers) {
+            if (ld.kind == LayerKind::mamba2) {
+                req_dense(ld.mamba.in_proj);
+                req_dense(ld.mamba.out_proj);
+            } else if (ld.kind == LayerKind::attention) {
+                req_dense(ld.attn.qkv_proj);
+                req_dense(ld.attn.o_proj);
+            } else if (ld.kind == LayerKind::moe) {
+                req_dense(ld.moe.shared_up);
+                req_dense(ld.moe.shared_down);
+                if (ld.moe.router_weight_f16 != nullptr && st.d_router_wmma_overflow != nullptr) {
+                    C3_HIP_CK(hip_detail::launch_convert_router_f32_to_f16(
+                        ld.moe.router_weight, ld.moe.router_weight_f16,
+                        static_cast<std::size_t>(st.config.n_routed_experts) * st.config.hidden,
+                        st.d_router_wmma_overflow, st.stream));
+                }
+            }
+        }
+    };
+    finalize_turbo_weights(*impl);
+
     impl->stats.load_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
@@ -2386,6 +2475,49 @@ std::unique_ptr<HipEngine> HipEngine::from_host_weights(const Config& config,
             }
             break;
         }
+        }
+    }
+
+    for (const auto& ld : impl->layers) {
+        if (ld.kind == LayerKind::mamba2) {
+            if (ld.mamba.in_proj.turbo.valid()) {
+                C3_HIP_CK(hip_detail::launch_requantise_int4_soa_to_turbo(
+                    ld.mamba.in_proj, ld.mamba.in_proj.turbo.in_dim,
+                    ld.mamba.in_proj.turbo.codes, ld.mamba.in_proj.turbo.steps, impl->stream));
+            }
+            if (ld.mamba.out_proj.turbo.valid()) {
+                C3_HIP_CK(hip_detail::launch_requantise_int4_soa_to_turbo(
+                    ld.mamba.out_proj, ld.mamba.out_proj.turbo.in_dim,
+                    ld.mamba.out_proj.turbo.codes, ld.mamba.out_proj.turbo.steps, impl->stream));
+            }
+        } else if (ld.kind == LayerKind::attention) {
+            if (ld.attn.qkv_proj.turbo.valid()) {
+                C3_HIP_CK(hip_detail::launch_requantise_int4_soa_to_turbo(
+                    ld.attn.qkv_proj, ld.attn.qkv_proj.turbo.in_dim,
+                    ld.attn.qkv_proj.turbo.codes, ld.attn.qkv_proj.turbo.steps, impl->stream));
+            }
+            if (ld.attn.o_proj.turbo.valid()) {
+                C3_HIP_CK(hip_detail::launch_requantise_int4_soa_to_turbo(
+                    ld.attn.o_proj, ld.attn.o_proj.turbo.in_dim,
+                    ld.attn.o_proj.turbo.codes, ld.attn.o_proj.turbo.steps, impl->stream));
+            }
+        } else if (ld.kind == LayerKind::moe) {
+            if (ld.moe.shared_up.turbo.valid()) {
+                C3_HIP_CK(hip_detail::launch_requantise_int4_soa_to_turbo(
+                    ld.moe.shared_up, ld.moe.shared_up.turbo.in_dim,
+                    ld.moe.shared_up.turbo.codes, ld.moe.shared_up.turbo.steps, impl->stream));
+            }
+            if (ld.moe.shared_down.turbo.valid()) {
+                C3_HIP_CK(hip_detail::launch_requantise_int4_soa_to_turbo(
+                    ld.moe.shared_down, ld.moe.shared_down.turbo.in_dim,
+                    ld.moe.shared_down.turbo.codes, ld.moe.shared_down.turbo.steps, impl->stream));
+            }
+            if (ld.moe.router_weight_f16 != nullptr && impl->d_router_wmma_overflow != nullptr) {
+                C3_HIP_CK(hip_detail::launch_convert_router_f32_to_f16(
+                    ld.moe.router_weight, ld.moe.router_weight_f16,
+                    static_cast<std::size_t>(impl->config.n_routed_experts) * impl->config.hidden,
+                    impl->d_router_wmma_overflow, impl->stream));
+            }
         }
     }
 

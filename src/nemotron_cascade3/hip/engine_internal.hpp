@@ -84,6 +84,18 @@ inline constexpr std::uint32_t kQuantBlockElems = 32U;
 // For SoA Q8_0: `data` is contiguous int8_t[out_dim, in_dim] (16B-aligned rows), `scales` is FP16[out_dim, in_dim/32].
 // For SoA INT4: `data` is contiguous packed nibbles [out_dim, in_dim/2] (low=2k, high=2k+1, biased +8, 16B-aligned),
 //               `scales` is FP16[out_dim, in_dim/32].
+// Optional rotated W4A4 (IU4) dense weight shadow for opt-in --iu4-dense-turbo prefill.
+struct TurboDenseWeight {
+    std::uint8_t* codes = nullptr;
+    float* steps = nullptr;
+    std::uint32_t in_dim = 0U;
+    std::uint32_t out_dim = 0U;
+
+    [[nodiscard]] bool valid() const noexcept {
+        return codes != nullptr && steps != nullptr && in_dim > 0U && out_dim > 0U;
+    }
+};
+
 struct MatrixWeight {
     std::uint8_t* data = nullptr;
     std::uint16_t* scales = nullptr;
@@ -93,6 +105,7 @@ struct MatrixWeight {
     std::size_t row_bytes = 0U;
     std::size_t scale_row_elems = 0U;
     std::size_t total_bytes = 0U;
+    TurboDenseWeight turbo{};
 
     [[nodiscard]] const std::uint16_t* as_u16() const noexcept {
         return reinterpret_cast<const std::uint16_t*>(data);
@@ -193,6 +206,7 @@ struct TurboExpertBankDevice {
 
 struct MoeLayerDevice {
     float* router_weight = nullptr;  // [n_routed_experts, hidden] FP32 (replicated exact router)
+    std::uint16_t* router_weight_f16 = nullptr; // [n_routed_experts, hidden] FP16 shadow (turbo WMMA router)
     float* router_bias = nullptr;    // [n_routed_experts] FP32 (e_score_correction_bias)
     MatrixWeight shared_up{};        // [local_shared_inter, hidden]
     MatrixWeight shared_down{};      // [hidden, local_shared_inter]
@@ -550,6 +564,10 @@ hipError_t launch_requantise_int4_soa_to_turbo(const MatrixWeight& src, std::uin
                                                std::uint8_t* dst_codes, float* dst_steps,
                                                hipStream_t stream);
 
+// Opt-in turbo FP16 WMMA router weight converter (implemented in engine_prefill.hip):
+hipError_t launch_convert_router_f32_to_f16(const float* router_w_f32, std::uint16_t* router_w_f16,
+                                            std::size_t count, unsigned* overflow_flag, hipStream_t stream);
+
 // Forward declarations of decode, prefill, and graph lifecycle helpers on HipEngine::Impl.
 std::uint32_t run_decode_step(HipEngine::Impl& impl, std::uint32_t token_id, bool compute_logits);
 std::uint32_t run_prefill(HipEngine::Impl& impl, std::span<const std::uint32_t> token_ids, bool compute_logits);
@@ -612,6 +630,7 @@ struct strix::nemotron_cascade3::HipEngine::Impl {
     std::size_t mamba_chunk_ws_bytes = 0U;
     float* d_mamba_cb_ws = nullptr;              // [num_chunks, local_groups, Q, Q] FP32 group-shared C@B^T
     std::size_t mamba_cb_ws_bytes = 0U;
+    float* d_mamba_xbc_ws = nullptr;             // [chunk, local_conv_ch] FP32 out-of-place buffer for 2D Halo-3 conv1d
 
     // Attention workspace (rank-local widths)
     float* d_attn_qkv_f32 = nullptr;             // [chunk, local_qkv_w] FP32 (in-place Q for Flash!)
@@ -640,8 +659,15 @@ struct strix::nemotron_cascade3::HipEngine::Impl {
     float* d_moe_down_f32 = nullptr;             // [chunk * K, hidden] FP32 (allocated if legacy combine or moe_iu4_turbo)
     bool moe_legacy_combine = true;
     bool moe_iu4_turbo_active = false;
+    bool iu4_dense_turbo_active = false;
     std::uint8_t* d_moe_turbo_ws = nullptr;      // 256B-aligned rotated IU4 W4A4 workspace
     std::size_t moe_turbo_ws_bytes = 0U;
+    unsigned* d_router_wmma_flags = nullptr;     // [chunk] overflow/non-finite row flags for router_f16_wmma
+    unsigned* d_router_wmma_overflow = nullptr;  // [1] load-time FP16 weight overflow guard for router_f16_wmma
+    std::uint8_t* d_dense_a4_codes = nullptr;    // [pad16(chunk), max_dense_in / 2] rotated IU4 activation codes
+    std::uint32_t* d_dense_a4_u = nullptr;       // [pad16(chunk), max_dense_in / 128] group scale dwords
+    float* d_dense_a4_base = nullptr;            // [pad16(chunk)] row bases
+    float* d_shared_up_f32 = nullptr;            // [chunk, local_shared_inter] FP32 (for iu4-dense-turbo ReLU^2->IU4)
 
     // Logits + argmax + control scalars
     float* d_logits = nullptr;                   // [local_vocab] FP32
