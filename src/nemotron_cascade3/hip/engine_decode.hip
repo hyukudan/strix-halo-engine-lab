@@ -640,6 +640,206 @@ __global__ __launch_bounds__(256) void nope_gqa_decode_kernel(const float* __res
     }
 }
 
+inline HipNextNormHint make_next_norm_hint(HipEngine::Impl& impl, std::uint32_t layer_idx,
+                                             std::uint32_t rows, bool compute_logits,
+                                             bool use_f16_act) noexcept {
+    HipNextNormHint hint{};
+    const Config& c = impl.config;
+    if (layer_idx + 1U < c.layers) {
+        const LayerDevice& next_ld = impl.layers[layer_idx + 1U];
+        hint.norm_weight = next_ld.norm_weight;
+        hint.eps = c.rms_eps;
+        hint.rows = rows;
+        hint.hidden = c.hidden;
+        hint.out_f32 = impl.d_normed_f32;
+        hint.out_16 = use_f16_act ? impl.d_normed_16 : nullptr;
+        hint.emit_f32 = (next_ld.kind == LayerKind::moe) || !use_f16_act;
+        hint.emit_16 = use_f16_act;
+        hint.out_is_f16 = true;
+    } else if (compute_logits) {
+        const bool lm_f16 = format_uses_fp16_act(impl.lm_head.format);
+        hint.norm_weight = impl.norm_f;
+        hint.eps = c.rms_eps;
+        hint.rows = 1U;
+        hint.hidden = c.hidden;
+        hint.out_f32 = impl.d_normed_f32;
+        hint.out_16 = lm_f16 ? impl.d_normed_f16_lm : nullptr;
+        hint.emit_f32 = true;
+        hint.emit_16 = lm_f16;
+        hint.out_is_f16 = true;
+    }
+    return hint;
+}
+
+void enqueue_decode_layer_compute(HipEngine::Impl& impl, std::uint32_t l, bool norm_already_done) {
+    const Config& c = impl.config;
+    const TpGeometry& tp = impl.tp;
+    const std::uint32_t H = c.hidden;
+    const bool is_tp = (tp.world_size > 1U);
+    const bool use_f16_act = format_uses_fp16_act(impl.options.weight_format);
+    hipStream_t stream = impl.stream;
+    const LayerDevice& ld = impl.layers[l];
+    const bool need_f32_norm = (ld.kind == LayerKind::moe) || !use_f16_act;
+
+    if (!norm_already_done) {
+        // Single-launch RMSNorm emits FP16 (and FP32 only for MoE or BF16 weights).
+        C3_HIP_CK(launch_rmsnorm_bf16_gain(impl.d_h, ld.norm_weight, c.rms_eps, 1U, H,
+                                           need_f32_norm ? impl.d_normed_f32 : nullptr,
+                                           use_f16_act ? impl.d_normed_16 : nullptr,
+                                           true, stream, need_f32_norm));
+    }
+    const std::uint16_t* normed_f16 = use_f16_act ? impl.d_normed_16 : nullptr;
+
+    switch (ld.kind) {
+    case LayerKind::mamba2: {
+        const std::uint32_t m = ld.kind_index;
+        C3_HIP_CK(launch_matrix_gemv(ld.mamba.in_proj, impl.d_normed_f32, normed_f16,
+                                     impl.d_mamba_in_proj, GemvEpilogue::none, stream));
+
+#if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
+        C3_HIP_CK(m2::enqueue_step(tp.mamba_local, ld.mamba.weights_view(), impl.d_mamba_in_proj,
+                                   impl.mamba_conv_states[m], impl.mamba_conv_states[m],
+                                   impl.mamba_ssm_states[m], impl.mamba_ssm_states[m],
+                                   impl.d_mamba_y_scratch, impl.d_mamba_out_f32, stream));
+#else
+        m2::host::step(tp.mamba_local, ld.mamba.weights_view(), impl.d_mamba_in_proj,
+                       impl.mamba_conv_states[m], impl.mamba_conv_states[m],
+                       impl.mamba_ssm_states[m], impl.mamba_ssm_states[m],
+                       impl.d_mamba_y_scratch, impl.d_mamba_out_f32);
+#endif
+
+        const std::uint16_t* out_act_f16 = nullptr;
+        if (format_uses_fp16_act(ld.mamba.out_proj.format)) {
+            C3_HIP_CK(launch_f32_to_f16(impl.d_mamba_out_f32, impl.d_act_16, tp.mamba_local.d_inner(), stream));
+            out_act_f16 = impl.d_act_16;
+        }
+
+        if (is_tp) {
+            C3_HIP_CK(launch_matrix_gemv(ld.mamba.out_proj, impl.d_mamba_out_f32, out_act_f16,
+                                         impl.d_tp_partial, GemvEpilogue::none, stream));
+        } else {
+            C3_HIP_CK(launch_matrix_gemv(ld.mamba.out_proj, impl.d_mamba_out_f32, out_act_f16,
+                                         impl.d_h, GemvEpilogue::add_inplace, stream));
+        }
+        break;
+    }
+    case LayerKind::attention: {
+        const std::uint32_t a = ld.kind_index;
+        C3_HIP_CK(launch_matrix_gemv(ld.attn.qkv_proj, impl.d_normed_f32, normed_f16,
+                                     impl.d_attn_qkv_f32, GemvEpilogue::none, stream));
+
+        const std::uint32_t kv_blocks = (tp.local_kv_w + 127U) / 128U;
+        hipLaunchKernelGGL(kv_append_decode_kernel, dim3(kv_blocks), dim3(128U), 0, stream,
+                           impl.d_attn_qkv_f32, impl.attn_k_caches[a], impl.attn_v_caches[a],
+                           impl.d_decode_pos, tp.local_q_w, tp.local_kv_w);
+        C3_HIP_CK(hipGetLastError());
+
+        hipLaunchKernelGGL(nope_gqa_decode_kernel, dim3(tp.local_q_heads), dim3(256U), 0, stream,
+                           impl.d_attn_qkv_f32, impl.attn_k_caches[a], impl.attn_v_caches[a],
+                           impl.d_decode_pos, tp.local_q_heads, tp.local_kv_heads, c.head_dim,
+                           impl.d_attn_out_f32);
+        C3_HIP_CK(hipGetLastError());
+
+        const std::uint16_t* o_act_f16 = nullptr;
+        if (format_uses_fp16_act(ld.attn.o_proj.format)) {
+            C3_HIP_CK(launch_f32_to_f16(impl.d_attn_out_f32, impl.d_act_16, tp.local_q_w, stream));
+            o_act_f16 = impl.d_act_16;
+        }
+
+        if (is_tp) {
+            C3_HIP_CK(launch_matrix_gemv(ld.attn.o_proj, impl.d_attn_out_f32, o_act_f16,
+                                         impl.d_tp_partial, GemvEpilogue::none, stream));
+        } else {
+            C3_HIP_CK(launch_matrix_gemv(ld.attn.o_proj, impl.d_attn_out_f32, o_act_f16,
+                                         impl.d_h, GemvEpilogue::add_inplace, stream));
+        }
+        break;
+    }
+    case LayerKind::moe: {
+        // 1. Exact FP32 router logits -> device top-K (replicated identically across TP ranks)
+        const std::uint32_t r_blocks = (c.n_routed_experts + 7U) / 8U;
+        hipLaunchKernelGGL(fp32_router_gemv_2row_kernel, dim3(r_blocks), dim3(128U), 0, stream,
+                           ld.moe.router_weight, impl.d_normed_f32, impl.d_router_logits,
+                           c.n_routed_experts, H);
+        C3_HIP_CK(hipGetLastError());
+
+        C3_HIP_CK(launch_moe_router_topk_from_logits(
+            impl.d_router_logits, ld.moe.router_bias, 1U, c.n_routed_experts, c.num_experts_per_tok,
+            c.n_group, c.topk_group, c.norm_topk_prob, c.routed_scaling_factor,
+            impl.d_topk_ids, impl.d_topk_weights, stream));
+
+        float* moe_dst = is_tp ? impl.d_tp_partial : impl.d_h;
+        const bool has_shared = (c.n_shared_experts > 0U);
+        const bool can_fuse_shared =
+            has_shared && (ld.moe.shared_up.format == ld.moe.experts_up.format) &&
+            (ld.moe.shared_down.format == ld.moe.experts_down.format);
+
+        // 2. Fused shared + routed up_proj + ReLU^2 -> FP16/FP32 activations (1 kernel launch!)
+        C3_HIP_CK(launch_moe_fused_up_decode(
+            ld.moe, can_fuse_shared, impl.d_normed_f32, normed_f16, impl.d_topk_ids,
+            impl.d_routed_decode_act, impl.d_routed_decode_act_16,
+            impl.d_shared_act_f32, impl.d_shared_act_16,
+            c.num_experts_per_tok, tp.expert_begin, stream));
+
+        bool add_routed = !is_tp;
+        if (has_shared && !can_fuse_shared) {
+            C3_HIP_CK(launch_matrix_gemv(ld.moe.shared_up, impl.d_normed_f32, normed_f16,
+                                         impl.d_shared_act_f32, GemvEpilogue::relu2, stream));
+            const std::uint16_t* sh_f16 = nullptr;
+            if (format_uses_fp16_act(ld.moe.shared_down.format)) {
+                C3_HIP_CK(launch_f32_to_f16(impl.d_shared_act_f32, impl.d_shared_act_16, tp.local_shared_inter, stream));
+                sh_f16 = impl.d_shared_act_16;
+            }
+            C3_HIP_CK(launch_matrix_gemv(ld.moe.shared_down, impl.d_shared_act_f32, sh_f16, moe_dst,
+                                         is_tp ? GemvEpilogue::none : GemvEpilogue::add_inplace, stream));
+            add_routed = true;
+        }
+
+        // 3. Fused shared + routed down_proj + weighted sum (+ residual add) (1 kernel launch!)
+        C3_HIP_CK(launch_moe_fused_down_decode(
+            ld.moe, can_fuse_shared,
+            impl.d_routed_decode_act, impl.d_routed_decode_act_16,
+            impl.d_shared_act_f32, impl.d_shared_act_16,
+            impl.d_topk_ids, impl.d_topk_weights, moe_dst,
+            c.num_experts_per_tok, tp.expert_begin, add_routed, stream));
+        break;
+    }
+    }
+}
+
+std::uint32_t layer_all_reduce_tag(LayerKind kind) noexcept {
+    switch (kind) {
+    case LayerKind::mamba2: return kAllReduceTagMamba;
+    case LayerKind::attention: return kAllReduceTagAttn;
+    case LayerKind::moe: return kAllReduceTagMoe;
+    }
+    return kAllReduceTagMoe;
+}
+
+void enqueue_decode_head_local(HipEngine::Impl& impl, bool norm_already_done) {
+    const Config& c = impl.config;
+    const TpGeometry& tp = impl.tp;
+    const std::uint32_t H = c.hidden;
+    hipStream_t stream = impl.stream;
+    const bool lm_f16 = format_uses_fp16_act(impl.lm_head.format);
+    if (!norm_already_done) {
+        C3_HIP_CK(launch_rmsnorm_bf16_gain(impl.d_h, impl.norm_f, c.rms_eps, 1U, H,
+                                           impl.d_normed_f32, lm_f16 ? impl.d_normed_f16_lm : nullptr,
+                                           true, stream, true));
+    }
+    C3_HIP_CK(launch_matrix_gemv(impl.lm_head, impl.d_normed_f32, lm_f16 ? impl.d_normed_f16_lm : nullptr,
+                                 impl.d_logits, GemvEpilogue::none, stream));
+    if (tp.lm_head_sharded) {
+        C3_HIP_CK(launch_argmax_f32(impl.d_logits, tp.local_vocab, tp.vocab_begin,
+                                    impl.d_argmax_vals, impl.d_argmax_ids,
+                                    nullptr, impl.d_argmax_pair, stream));
+    } else {
+        C3_HIP_CK(launch_argmax_f32(impl.d_logits, c.vocab, 0U,
+                                    impl.d_argmax_vals, impl.d_argmax_ids,
+                                    impl.d_out_token, nullptr, stream));
+    }
+}
+
 void enqueue_decode_body(HipEngine::Impl& impl, bool compute_logits) {
     const Config& c = impl.config;
     const TpGeometry& tp = impl.tp;
@@ -652,159 +852,88 @@ void enqueue_decode_body(HipEngine::Impl& impl, bool compute_logits) {
     C3_HIP_CK(launch_embedding_lookup_batch(impl.embeddings, impl.d_token_ids, 1U, H, impl.d_h, stream));
 
     // 2. Hybrid 52-layer stack
+    bool norm_already_done = false;
     for (std::uint32_t l = 0U; l < c.layers; ++l) {
         const LayerDevice& ld = impl.layers[l];
         const bool has_next_layer = (l + 1U < c.layers);
-        // Single-launch RMSNorm emits FP32 + FP16 simultaneously (zero extra cast kernel!).
-        C3_HIP_CK(launch_rmsnorm_bf16_gain(impl.d_h, ld.norm_weight, c.rms_eps, 1U, H,
-                                           impl.d_normed_f32, use_f16_act ? impl.d_normed_16 : nullptr,
-                                           true, stream));
-        const std::uint16_t* normed_f16 = use_f16_act ? impl.d_normed_16 : nullptr;
-
-        switch (ld.kind) {
-        case LayerKind::mamba2: {
-            const std::uint32_t m = ld.kind_index;
-            C3_HIP_CK(launch_matrix_gemv(ld.mamba.in_proj, impl.d_normed_f32, normed_f16,
-                                         impl.d_mamba_in_proj, GemvEpilogue::none, stream));
-
-#if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
-            C3_HIP_CK(m2::enqueue_step(tp.mamba_local, ld.mamba.weights_view(), impl.d_mamba_in_proj,
-                                       impl.mamba_conv_states[m], impl.mamba_conv_states[m],
-                                       impl.mamba_ssm_states[m], impl.mamba_ssm_states[m],
-                                       impl.d_mamba_y_scratch, impl.d_mamba_out_f32, stream));
-#else
-            m2::host::step(tp.mamba_local, ld.mamba.weights_view(), impl.d_mamba_in_proj,
-                           impl.mamba_conv_states[m], impl.mamba_conv_states[m],
-                           impl.mamba_ssm_states[m], impl.mamba_ssm_states[m],
-                           impl.d_mamba_y_scratch, impl.d_mamba_out_f32);
-#endif
-
-            const std::uint16_t* out_act_f16 = nullptr;
-            if (format_uses_fp16_act(ld.mamba.out_proj.format)) {
-                C3_HIP_CK(launch_f32_to_f16(impl.d_mamba_out_f32, impl.d_act_16, tp.mamba_local.d_inner(), stream));
-                out_act_f16 = impl.d_act_16;
-            }
-
-            if (is_tp) {
-                C3_HIP_CK(launch_matrix_gemv(ld.mamba.out_proj, impl.d_mamba_out_f32, out_act_f16,
-                                             impl.d_tp_partial, GemvEpilogue::none, stream));
-                tp_all_reduce_and_add(impl, 1U, l, kAllReduceTagMamba, has_next_layer);
-            } else {
-                C3_HIP_CK(launch_matrix_gemv(ld.mamba.out_proj, impl.d_mamba_out_f32, out_act_f16,
-                                             impl.d_h, GemvEpilogue::add_inplace, stream));
-            }
-            break;
-        }
-        case LayerKind::attention: {
-            const std::uint32_t a = ld.kind_index;
-            C3_HIP_CK(launch_matrix_gemv(ld.attn.qkv_proj, impl.d_normed_f32, normed_f16,
-                                         impl.d_attn_qkv_f32, GemvEpilogue::none, stream));
-
-            const std::uint32_t kv_blocks = (tp.local_kv_w + 127U) / 128U;
-            hipLaunchKernelGGL(kv_append_decode_kernel, dim3(kv_blocks), dim3(128U), 0, stream,
-                               impl.d_attn_qkv_f32, impl.attn_k_caches[a], impl.attn_v_caches[a],
-                               impl.d_decode_pos, tp.local_q_w, tp.local_kv_w);
-            C3_HIP_CK(hipGetLastError());
-
-            hipLaunchKernelGGL(nope_gqa_decode_kernel, dim3(tp.local_q_heads), dim3(256U), 0, stream,
-                               impl.d_attn_qkv_f32, impl.attn_k_caches[a], impl.attn_v_caches[a],
-                               impl.d_decode_pos, tp.local_q_heads, tp.local_kv_heads, c.head_dim,
-                               impl.d_attn_out_f32);
-            C3_HIP_CK(hipGetLastError());
-
-            const std::uint16_t* o_act_f16 = nullptr;
-            if (format_uses_fp16_act(ld.attn.o_proj.format)) {
-                C3_HIP_CK(launch_f32_to_f16(impl.d_attn_out_f32, impl.d_act_16, tp.local_q_w, stream));
-                o_act_f16 = impl.d_act_16;
-            }
-
-            if (is_tp) {
-                C3_HIP_CK(launch_matrix_gemv(ld.attn.o_proj, impl.d_attn_out_f32, o_act_f16,
-                                             impl.d_tp_partial, GemvEpilogue::none, stream));
-                tp_all_reduce_and_add(impl, 1U, l, kAllReduceTagAttn, has_next_layer);
-            } else {
-                C3_HIP_CK(launch_matrix_gemv(ld.attn.o_proj, impl.d_attn_out_f32, o_act_f16,
-                                             impl.d_h, GemvEpilogue::add_inplace, stream));
-            }
-            break;
-        }
-        case LayerKind::moe: {
-            // 1. Exact FP32 router logits -> device top-K (replicated identically across TP ranks)
-            const std::uint32_t r_blocks = (c.n_routed_experts + 7U) / 8U;
-            hipLaunchKernelGGL(fp32_router_gemv_2row_kernel, dim3(r_blocks), dim3(128U), 0, stream,
-                               ld.moe.router_weight, impl.d_normed_f32, impl.d_router_logits,
-                               c.n_routed_experts, H);
-            C3_HIP_CK(hipGetLastError());
-
-            C3_HIP_CK(launch_moe_router_topk_from_logits(
-                impl.d_router_logits, ld.moe.router_bias, 1U, c.n_routed_experts, c.num_experts_per_tok,
-                c.n_group, c.topk_group, c.norm_topk_prob, c.routed_scaling_factor,
-                impl.d_topk_ids, impl.d_topk_weights, stream));
-
-            float* moe_dst = is_tp ? impl.d_tp_partial : impl.d_h;
-            const bool has_shared = (c.n_shared_experts > 0U);
-            const bool can_fuse_shared =
-                has_shared && (ld.moe.shared_up.format == ld.moe.experts_up.format) &&
-                (ld.moe.shared_down.format == ld.moe.experts_down.format);
-
-            // 2. Fused shared + routed up_proj + ReLU^2 -> FP16/FP32 activations (1 kernel launch!)
-            C3_HIP_CK(launch_moe_fused_up_decode(
-                ld.moe, can_fuse_shared, impl.d_normed_f32, normed_f16, impl.d_topk_ids,
-                impl.d_routed_decode_act, impl.d_routed_decode_act_16,
-                impl.d_shared_act_f32, impl.d_shared_act_16,
-                c.num_experts_per_tok, tp.expert_begin, stream));
-
-            bool add_routed = !is_tp;
-            if (has_shared && !can_fuse_shared) {
-                C3_HIP_CK(launch_matrix_gemv(ld.moe.shared_up, impl.d_normed_f32, normed_f16,
-                                             impl.d_shared_act_f32, GemvEpilogue::relu2, stream));
-                const std::uint16_t* sh_f16 = nullptr;
-                if (format_uses_fp16_act(ld.moe.shared_down.format)) {
-                    C3_HIP_CK(launch_f32_to_f16(impl.d_shared_act_f32, impl.d_shared_act_16, tp.local_shared_inter, stream));
-                    sh_f16 = impl.d_shared_act_16;
-                }
-                C3_HIP_CK(launch_matrix_gemv(ld.moe.shared_down, impl.d_shared_act_f32, sh_f16, moe_dst,
-                                             is_tp ? GemvEpilogue::none : GemvEpilogue::add_inplace, stream));
-                add_routed = true;
-            }
-
-            // 3. Fused shared + routed down_proj + weighted sum (+ residual add) (1 kernel launch!)
-            C3_HIP_CK(launch_moe_fused_down_decode(
-                ld.moe, can_fuse_shared,
-                impl.d_routed_decode_act, impl.d_routed_decode_act_16,
-                impl.d_shared_act_f32, impl.d_shared_act_16,
-                impl.d_topk_ids, impl.d_topk_weights, moe_dst,
-                c.num_experts_per_tok, tp.expert_begin, add_routed, stream));
-
-            if (is_tp) {
-                tp_all_reduce_and_add(impl, 1U, l, kAllReduceTagMoe, has_next_layer);
-            }
-            break;
-        }
+        enqueue_decode_layer_compute(impl, l, norm_already_done);
+        norm_already_done = false;
+        if (is_tp) {
+            const HipNextNormHint hint = make_next_norm_hint(impl, l, 1U, compute_logits, use_f16_act);
+            tp_all_reduce_and_add(impl, 1U, l, layer_all_reduce_tag(ld.kind), has_next_layer,
+                                  hint.norm_weight ? &hint : nullptr, &norm_already_done);
         }
     }
 
     // 3. Final RMSNorm + LM Head + greedy argmax (vocab-sharded in TP2 when enabled!)
     if (compute_logits) {
-        const bool lm_f16 = format_uses_fp16_act(impl.lm_head.format);
-        C3_HIP_CK(launch_rmsnorm_bf16_gain(impl.d_h, impl.norm_f, c.rms_eps, 1U, H,
-                                           impl.d_normed_f32, lm_f16 ? impl.d_normed_f16_lm : nullptr,
-                                           true, stream));
-        C3_HIP_CK(launch_matrix_gemv(impl.lm_head, impl.d_normed_f32, lm_f16 ? impl.d_normed_f16_lm : nullptr,
-                                     impl.d_logits, GemvEpilogue::none, stream));
+        enqueue_decode_head_local(impl, norm_already_done);
         if (tp.lm_head_sharded) {
-            C3_HIP_CK(launch_argmax_f32(impl.d_logits, tp.local_vocab, tp.vocab_begin,
-                                        impl.d_argmax_vals, impl.d_argmax_ids,
-                                        nullptr, impl.d_argmax_pair, stream));
             impl.options.exchange_bytes(impl.d_argmax_pair, impl.d_argmax_pair_peer, sizeof(ArgmaxPair),
                                         static_cast<void*>(stream), c.layers, kExchangeTagArgmax);
             C3_HIP_CK(launch_argmax_pair_reduce(impl.d_argmax_pair, impl.d_argmax_pair_peer,
                                                 impl.d_out_token, stream));
-        } else {
-            C3_HIP_CK(launch_argmax_f32(impl.d_logits, c.vocab, 0U,
-                                        impl.d_argmax_vals, impl.d_argmax_ids,
-                                        impl.d_out_token, nullptr, stream));
         }
+    }
+}
+
+void run_decode_tp2_segmented_graph(HipEngine::Impl& impl) {
+    const Config& c = impl.config;
+    const TpGeometry& tp = impl.tp;
+    const bool use_f16_act = format_uses_fp16_act(impl.options.weight_format);
+    hipStream_t stream = impl.stream;
+
+    // 4-phase / per-collective segmented HIP Graph capture for TP2 decode:
+    //   segment 0: embed + layer 0 compute (up to d_tp_partial)
+    //   segment l: layer l compute (after fused reduce+add+norm)
+    //   segment c.layers: final head local (lm_head + local argmax)
+    const std::size_t n_segs = static_cast<std::size_t>(c.layers) + 1U;
+    if (!impl.tp_seg_captured) {
+        impl.tp_seg_graphs.assign(n_segs, nullptr);
+        impl.tp_seg_execs.assign(n_segs, nullptr);
+        bool norm_already_done = false;
+        for (std::uint32_t l = 0U; l < c.layers; ++l) {
+            const LayerDevice& ld = impl.layers[l];
+            const bool has_next_layer = (l + 1U < c.layers);
+            C3_HIP_CK(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
+            if (l == 0U) {
+                C3_HIP_CK(launch_embedding_lookup_batch(impl.embeddings, impl.d_token_ids, 1U, c.hidden, impl.d_h, stream));
+            }
+            enqueue_decode_layer_compute(impl, l, norm_already_done);
+            C3_HIP_CK(hipStreamEndCapture(stream, &impl.tp_seg_graphs[l]));
+            C3_HIP_CK(hipGraphInstantiate(&impl.tp_seg_execs[l], impl.tp_seg_graphs[l], nullptr, nullptr, 0U));
+            C3_HIP_CK(hipGraphLaunch(impl.tp_seg_execs[l], stream));
+
+            norm_already_done = false;
+            const HipNextNormHint hint = make_next_norm_hint(impl, l, 1U, true, use_f16_act);
+            tp_all_reduce_and_add(impl, 1U, l, layer_all_reduce_tag(ld.kind), has_next_layer,
+                                  hint.norm_weight ? &hint : nullptr, &norm_already_done);
+        }
+        C3_HIP_CK(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
+        enqueue_decode_head_local(impl, norm_already_done);
+        C3_HIP_CK(hipStreamEndCapture(stream, &impl.tp_seg_graphs[c.layers]));
+        C3_HIP_CK(hipGraphInstantiate(&impl.tp_seg_execs[c.layers], impl.tp_seg_graphs[c.layers], nullptr, nullptr, 0U));
+        C3_HIP_CK(hipGraphLaunch(impl.tp_seg_execs[c.layers], stream));
+        impl.tp_seg_captured = true;
+    } else {
+        bool norm_already_done = false;
+        for (std::uint32_t l = 0U; l < c.layers; ++l) {
+            const LayerDevice& ld = impl.layers[l];
+            const bool has_next_layer = (l + 1U < c.layers);
+            C3_HIP_CK(hipGraphLaunch(impl.tp_seg_execs[l], stream));
+            norm_already_done = false;
+            const HipNextNormHint hint = make_next_norm_hint(impl, l, 1U, true, use_f16_act);
+            tp_all_reduce_and_add(impl, 1U, l, layer_all_reduce_tag(ld.kind), has_next_layer,
+                                  hint.norm_weight ? &hint : nullptr, &norm_already_done);
+        }
+        C3_HIP_CK(hipGraphLaunch(impl.tp_seg_execs[c.layers], stream));
+    }
+
+    if (tp.lm_head_sharded) {
+        impl.options.exchange_bytes(impl.d_argmax_pair, impl.d_argmax_pair_peer, sizeof(ArgmaxPair),
+                                    static_cast<void*>(stream), c.layers, kExchangeTagArgmax);
+        C3_HIP_CK(launch_argmax_pair_reduce(impl.d_argmax_pair, impl.d_argmax_pair_peer,
+                                            impl.d_out_token, stream));
     }
 }
 
@@ -825,6 +954,7 @@ std::uint32_t run_decode_step(HipEngine::Impl& impl, std::uint32_t token_id, boo
     C3_HIP_CK(hipGetLastError());
 
     const bool graph_ok = impl.options.use_hip_graph && impl.tp.world_size == 1U && compute_logits;
+    const bool tp2_graph_ok = impl.options.use_tp2_graph && impl.tp.world_size == 2U && compute_logits;
     if (graph_ok) {
         if (!impl.decode_graph_captured) {
             C3_HIP_CK(hipStreamBeginCapture(impl.stream, hipStreamCaptureModeThreadLocal));
@@ -834,6 +964,8 @@ std::uint32_t run_decode_step(HipEngine::Impl& impl, std::uint32_t token_id, boo
             impl.decode_graph_captured = true;
         }
         C3_HIP_CK(hipGraphLaunch(impl.decode_graph_exec, impl.stream));
+    } else if (tp2_graph_ok) {
+        run_decode_tp2_segmented_graph(impl);
     } else {
         enqueue_decode_body(impl, compute_logits);
     }

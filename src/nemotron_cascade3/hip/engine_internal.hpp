@@ -230,8 +230,9 @@ struct TpGeometry {
     if (opt.rank >= opt.world_size) {
         throw std::invalid_argument("nemotron_cascade3 HIP: rank must be < world_size");
     }
-    if (opt.world_size > 1U && !opt.all_reduce && !opt.all_reduce_add) {
-        throw std::invalid_argument("nemotron_cascade3 HIP: all_reduce or all_reduce_add callback is required when world_size > 1");
+    if (opt.world_size > 1U && !opt.all_reduce && !opt.all_reduce_add && !opt.all_reduce_add_norm) {
+        throw std::invalid_argument(
+            "nemotron_cascade3 HIP: all_reduce, all_reduce_add, or all_reduce_add_norm callback is required when world_size > 1");
     }
 
     const auto pat = c.pattern();
@@ -478,11 +479,12 @@ hipError_t launch_embedding_lookup_batch(const std::uint16_t* table_bf16, const 
                                          std::uint32_t rows, std::uint32_t hidden, float* out,
                                          hipStream_t stream);
 
-// Single-launch RMSNorm with BF16 gain, emitting FP32 (`out_f32`) and optional 16-bit (`out_16`: FP16 if out_is_f16 else BF16).
+// Single-launch RMSNorm with BF16 gain, optionally emitting FP32 (`out_f32` when `emit_f32`)
+// and optional 16-bit (`out_16`: FP16 if out_is_f16 else BF16).
 hipError_t launch_rmsnorm_bf16_gain(const float* x, const std::uint16_t* gain_bf16, float eps,
                                     std::uint32_t rows, std::uint32_t hidden,
                                     float* out_f32, std::uint16_t* out_16, bool out_is_f16,
-                                    hipStream_t stream);
+                                    hipStream_t stream, bool emit_f32 = true);
 
 hipError_t launch_f32_to_bf16(const float* src, std::uint16_t* dst, std::size_t count, hipStream_t stream);
 hipError_t launch_f32_to_f16(const float* src, std::uint16_t* dst, std::size_t count, hipStream_t stream);
@@ -524,7 +526,9 @@ std::uint32_t run_decode_step(HipEngine::Impl& impl, std::uint32_t token_id, boo
 std::uint32_t run_prefill(HipEngine::Impl& impl, std::span<const std::uint32_t> token_ids, bool compute_logits);
 void invalidate_decode_graph(HipEngine::Impl& impl) noexcept;
 void tp_all_reduce_and_add(HipEngine::Impl& impl, std::uint32_t rows, std::uint32_t layer_idx,
-                           std::uint32_t tag_kind, bool has_next_layer);
+                           std::uint32_t tag_kind, bool has_next_layer,
+                           const HipNextNormHint* next_norm = nullptr,
+                           bool* out_next_norm_fused = nullptr);
 
 }  // namespace strix::nemotron_cascade3::hip_detail
 
@@ -541,6 +545,11 @@ struct strix::nemotron_cascade3::HipEngine::Impl {
     hipGraph_t decode_graph = nullptr;
     hipGraphExec_t decode_graph_exec = nullptr;
     bool decode_graph_captured = false;
+
+    // Segmented / 4-phase HIP Graph state for TP2 C=1 decode (world_size == 2 && use_tp2_graph)
+    std::vector<hipGraph_t> tp_seg_graphs;
+    std::vector<hipGraphExec_t> tp_seg_execs;
+    bool tp_seg_captured = false;
 
     // Resident global weights (replicated across ranks)
     std::uint16_t* embeddings = nullptr;  // [vocab, hidden] BF16
@@ -592,6 +601,7 @@ struct strix::nemotron_cascade3::HipEngine::Impl {
     std::uint32_t* d_sorted_tok_idx = nullptr;   // [chunk * K] uint32
     std::uint32_t* d_tok_to_sorted = nullptr;    // [chunk * K] uint32 (0xFFFFFFFF for non-owned expert in EP2)
     hip_detail::MoeTileDesc* d_moe_tiles = nullptr; // [chunk * K + local_n_experts] grouped WMMA tile descriptors
+    std::uint32_t* d_moe_num_tiles = nullptr;    // [1] device-built tile count (zero-sync Wave32 LDS CSR)
     std::uint16_t* d_moe_act_16 = nullptr;       // [chunk * K, local_moe_inter] FP16/BF16 (fused up_proj + ReLU^2 output!)
     float* d_moe_down_f32 = nullptr;             // [chunk * K, hidden] FP32
 
@@ -632,6 +642,14 @@ struct strix::nemotron_cascade3::HipEngine::Impl {
         if (stream != nullptr) {
             (void)hipStreamSynchronize(stream);
         }
+        for (hipGraphExec_t ge : tp_seg_execs) {
+            if (ge != nullptr) (void)hipGraphExecDestroy(ge);
+        }
+        tp_seg_execs.clear();
+        for (hipGraph_t g : tp_seg_graphs) {
+            if (g != nullptr) (void)hipGraphDestroy(g);
+        }
+        tp_seg_graphs.clear();
         if (decode_graph_exec != nullptr) {
             (void)hipGraphExecDestroy(decode_graph_exec);
             decode_graph_exec = nullptr;

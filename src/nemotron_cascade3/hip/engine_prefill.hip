@@ -341,6 +341,7 @@ __global__ __launch_bounds__((WavesM * WavesN) * 32U) void moe_grouped_wmma_bk32
     const std::uint16_t* __restrict__ a_16,
     const std::uint32_t* __restrict__ sorted_tok_idx,
     const MoeTileDesc* __restrict__ tiles, std::uint32_t num_tiles,
+    const std::uint32_t* __restrict__ d_num_tiles,
     const std::uint8_t* __restrict__ bank_data, const std::uint16_t* __restrict__ bank_scales,
     std::size_t expert_bytes, std::size_t expert_scale_elems,
     std::size_t w_row_bytes, std::size_t w_scale_elems,
@@ -348,7 +349,8 @@ __global__ __launch_bounds__((WavesM * WavesN) * 32U) void moe_grouped_wmma_bk32
     std::uint32_t N, std::uint32_t K) {
     const std::uint32_t tile_idx = static_cast<std::uint32_t>(blockIdx.y);
     const std::uint32_t c0 = static_cast<std::uint32_t>(blockIdx.x) * BN;
-    if (tile_idx >= num_tiles || c0 >= N) return;
+    const std::uint32_t active_tiles = (d_num_tiles != nullptr) ? d_num_tiles[0] : num_tiles;
+    if (tile_idx >= active_tiles || c0 >= N) return;
 
     const MoeTileDesc td = tiles[tile_idx];
     const std::uint8_t* w_data = bank_data + static_cast<std::size_t>(td.local_expert) * expert_bytes;
@@ -359,12 +361,86 @@ __global__ __launch_bounds__((WavesM * WavesN) * 32U) void moe_grouped_wmma_bk32
 }
 #endif
 
+// Zero-sync Wave32 LDS MoE CSR & MoeTileDesc builder (eliminates host D2H/H2D & stream sync per MoE layer).
+// Supports local_n_experts <= 128 (Cascade-3: 128 in tp_split, 64 in ep_experts).
+__global__ __launch_bounds__(256) void moe_build_csr_and_tiles_kernel(
+    const std::uint32_t* __restrict__ topk_ids,
+    std::uint32_t total_slots, std::uint32_t top_k,
+    std::uint32_t expert_begin, std::uint32_t local_n_experts, std::uint32_t moe_bm,
+    std::uint32_t* __restrict__ sorted_tok_idx,
+    std::uint32_t* __restrict__ tok_to_sorted,
+    MoeTileDesc* __restrict__ out_tiles,
+    std::uint32_t* __restrict__ out_num_tiles) {
+    constexpr std::uint32_t kMaxLocalExperts = 128U;
+    __shared__ std::uint32_t s_counts[kMaxLocalExperts];
+    __shared__ std::uint32_t s_offsets[kMaxLocalExperts + 1U];
+    __shared__ std::uint32_t s_cursor[kMaxLocalExperts];
+    __shared__ std::uint32_t s_tile_offsets[kMaxLocalExperts + 1U];
+
+    const std::uint32_t tid = static_cast<std::uint32_t>(threadIdx.x);
+    if (tid < kMaxLocalExperts) s_counts[tid] = 0U;
+    __syncthreads();
+
+    // 1. Histogram into LDS
+    for (std::uint32_t i = tid; i < total_slots; i += 256U) {
+        const std::uint32_t ge = topk_ids[i];
+        if (ge >= expert_begin && ge < expert_begin + local_n_experts) {
+            atomicAdd(&s_counts[ge - expert_begin], 1U);
+        }
+    }
+    __syncthreads();
+
+    // 2. Exclusive prefix sum for slot offsets and tile offsets (single Wave32)
+    if (tid == 0U) {
+        std::uint32_t off = 0U;
+        std::uint32_t toff = 0U;
+        for (std::uint32_t le = 0U; le < local_n_experts; ++le) {
+            const std::uint32_t cnt = s_counts[le];
+            s_offsets[le] = off;
+            s_cursor[le] = off;
+            s_tile_offsets[le] = toff;
+            off += cnt;
+            toff += (cnt + moe_bm - 1U) / moe_bm;
+        }
+        s_offsets[local_n_experts] = off;
+        s_tile_offsets[local_n_experts] = toff;
+        out_num_tiles[0] = toff;
+    }
+    __syncthreads();
+
+    // 3. Emit grouped WMMA MoeTileDesc descriptors in parallel across experts
+    for (std::uint32_t le = tid; le < local_n_experts; le += 256U) {
+        const std::uint32_t cnt = s_counts[le];
+        const std::uint32_t base_off = s_offsets[le];
+        std::uint32_t t_idx = s_tile_offsets[le];
+        for (std::uint32_t off = 0U; off < cnt; off += moe_bm) {
+            const std::uint32_t rem = cnt - off;
+            const std::uint32_t tc = (rem < moe_bm) ? rem : moe_bm;
+            out_tiles[t_idx++] = MoeTileDesc{le, base_off + off, tc};
+        }
+    }
+
+    // 4. Scatter sorted_tok_idx & tok_to_sorted using LDS atomic cursor
+    for (std::uint32_t flat = tid; flat < total_slots; flat += 256U) {
+        const std::uint32_t ge = topk_ids[flat];
+        if (ge >= expert_begin && ge < expert_begin + local_n_experts) {
+            const std::uint32_t le = ge - expert_begin;
+            const std::uint32_t dst = atomicAdd(&s_cursor[le], 1U);
+            sorted_tok_idx[dst] = flat / top_k;
+            tok_to_sorted[flat] = dst;
+        } else {
+            tok_to_sorted[flat] = 0xFFFFFFFFU;
+        }
+    }
+}
+
 // Small-M / fallback grouped MoE kernel (for K % 32 != 0 or mock HIP).
 template <WeightFormat Fmt, bool IndexedA, GemmEpilogue Epilogue>
 __global__ __launch_bounds__(128) void moe_grouped_small_kernel(
     const std::uint16_t* __restrict__ a_16,
     const std::uint32_t* __restrict__ sorted_tok_idx,
     const MoeTileDesc* __restrict__ tiles, std::uint32_t num_tiles,
+    const std::uint32_t* __restrict__ d_num_tiles,
     const std::uint8_t* __restrict__ bank_data, const std::uint16_t* __restrict__ bank_scales,
     std::size_t expert_bytes, std::size_t expert_scale_elems,
     std::size_t w_row_bytes, std::size_t w_scale_elems,
@@ -375,7 +451,8 @@ __global__ __launch_bounds__(128) void moe_grouped_small_kernel(
     const std::uint32_t wave = static_cast<std::uint32_t>(threadIdx.x) >> 5U;
     const std::uint32_t lane = static_cast<std::uint32_t>(threadIdx.x) & 31U;
     const std::uint32_t col = static_cast<std::uint32_t>(blockIdx.x) * 4U + wave;
-    if (tile_idx >= num_tiles || col >= N) return;
+    const std::uint32_t active_tiles = (d_num_tiles != nullptr) ? d_num_tiles[0] : num_tiles;
+    if (tile_idx >= active_tiles || col >= N) return;
 
     const MoeTileDesc td = tiles[tile_idx];
     const std::uint8_t* w_row =
@@ -463,6 +540,7 @@ template <bool IndexedA, GemmEpilogue Epilogue>
 hipError_t dispatch_moe_grouped_gemm(const ExpertBankWeight& bank, const std::uint16_t* a_16,
                                      const std::uint32_t* sorted_tok_idx,
                                      const MoeTileDesc* d_tiles, std::uint32_t num_tiles,
+                                     const std::uint32_t* d_num_tiles,
                                      std::uint32_t tile_bm,
                                      float* c_f32, std::uint16_t* c_16, hipStream_t stream) {
     if (num_tiles == 0U || bank.out_dim == 0U) return hipSuccess;
@@ -476,7 +554,7 @@ hipError_t dispatch_moe_grouped_gemm(const ExpertBankWeight& bank, const std::ui
                 const dim3 grid((N + 127U) / 128U, num_tiles);
                 hipLaunchKernelGGL((moe_grouped_wmma_bk32_kernel<Fmt, 128U, 128U, 4U, 2U, IndexedA, Epilogue>),
                                    grid, dim3(256U), 0, stream,
-                                   a_16, sorted_tok_idx, d_tiles, num_tiles,
+                                   a_16, sorted_tok_idx, d_tiles, num_tiles, d_num_tiles,
                                    bank.data, bank.scales, bank.expert_bytes, bank.expert_scale_elems,
                                    bank.row_bytes, bank.scale_row_elems, c_f32, c_16, N, K);
                 return hipGetLastError();
@@ -485,7 +563,7 @@ hipError_t dispatch_moe_grouped_gemm(const ExpertBankWeight& bank, const std::ui
                 const dim3 grid((N + 127U) / 128U, num_tiles);
                 hipLaunchKernelGGL((moe_grouped_wmma_bk32_kernel<Fmt, 64U, 128U, 4U, 2U, IndexedA, Epilogue>),
                                    grid, dim3(256U), 0, stream,
-                                   a_16, sorted_tok_idx, d_tiles, num_tiles,
+                                   a_16, sorted_tok_idx, d_tiles, num_tiles, d_num_tiles,
                                    bank.data, bank.scales, bank.expert_bytes, bank.expert_scale_elems,
                                    bank.row_bytes, bank.scale_row_elems, c_f32, c_16, N, K);
                 return hipGetLastError();
@@ -493,7 +571,7 @@ hipError_t dispatch_moe_grouped_gemm(const ExpertBankWeight& bank, const std::ui
             const dim3 grid((N + 127U) / 128U, num_tiles);
             hipLaunchKernelGGL((moe_grouped_wmma_bk32_kernel<Fmt, 32U, 128U, 2U, 4U, IndexedA, Epilogue>),
                                grid, dim3(256U), 0, stream,
-                               a_16, sorted_tok_idx, d_tiles, num_tiles,
+                               a_16, sorted_tok_idx, d_tiles, num_tiles, d_num_tiles,
                                bank.data, bank.scales, bank.expert_bytes, bank.expert_scale_elems,
                                bank.row_bytes, bank.scale_row_elems, c_f32, c_16, N, K);
             return hipGetLastError();
@@ -503,7 +581,7 @@ hipError_t dispatch_moe_grouped_gemm(const ExpertBankWeight& bank, const std::ui
 #endif
         const dim3 grid((N + 3U) / 4U, num_tiles);
         hipLaunchKernelGGL((moe_grouped_small_kernel<Fmt, IndexedA, Epilogue>), grid, dim3(128U), 0, stream,
-                           a_16, sorted_tok_idx, d_tiles, num_tiles,
+                           a_16, sorted_tok_idx, d_tiles, num_tiles, d_num_tiles,
                            bank.data, bank.scales, bank.expert_bytes, bank.expert_scale_elems,
                            bank.row_bytes, bank.scale_row_elems, c_f32, c_16, N, K);
         return hipGetLastError();
@@ -1206,6 +1284,30 @@ bool profile_enabled() noexcept {
     return on;
 }
 
+bool force_host_moe_csr() noexcept {
+    static const bool on = (std::getenv("STRIX_C3_MOE_HOST_CSR") != nullptr && std::getenv("STRIX_C3_MOE_HOST_CSR")[0] == '1');
+    return on;
+}
+
+inline HipNextNormHint make_prefill_next_norm_hint(HipEngine::Impl& impl, std::uint32_t layer_idx,
+                                                     std::uint32_t rows, bool use_f16_act) noexcept {
+    HipNextNormHint hint{};
+    const Config& c = impl.config;
+    if (layer_idx + 1U < c.layers) {
+        const LayerDevice& next_ld = impl.layers[layer_idx + 1U];
+        hint.norm_weight = next_ld.norm_weight;
+        hint.eps = c.rms_eps;
+        hint.rows = rows;
+        hint.hidden = c.hidden;
+        hint.out_f32 = impl.d_normed_f32;
+        hint.out_16 = impl.d_normed_16;
+        hint.emit_f32 = (next_ld.kind == LayerKind::moe) || !use_f16_act;
+        hint.emit_16 = true;
+        hint.out_is_f16 = use_f16_act;
+    }
+    return hint;
+}
+
 void run_prefill_chunk(HipEngine::Impl& impl, std::span<const std::uint32_t> chunk_tokens,
                        std::uint32_t start_pos, bool compute_logits) {
     const Config& c = impl.config;
@@ -1252,13 +1354,21 @@ void run_prefill_chunk(HipEngine::Impl& impl, std::span<const std::uint32_t> chu
     // 64 for 769..1535 rows, 32 for <=768 rows.
     const std::uint32_t moe_bm = (rows >= 1536U) ? 128U : ((rows > 768U) ? 64U : 32U);
 
+    const bool use_device_csr = !force_host_moe_csr() && (tp.local_n_experts <= 128U) && (impl.d_moe_num_tiles != nullptr);
+    bool norm_already_done = false;
+
     for (std::uint32_t l = 0U; l < c.layers; ++l) {
         const LayerDevice& ld = impl.layers[l];
         const bool has_next_layer = (l + 1U < c.layers);
+        const bool need_f32_norm = (ld.kind == LayerKind::moe) || !use_f16_act;
         double tp0 = do_prof ? (C3_HIP_CK(hipStreamSynchronize(stream)), now_ms()) : 0.0;
 
-        C3_HIP_CK(launch_rmsnorm_bf16_gain(impl.d_h, ld.norm_weight, c.rms_eps, rows, H,
-                                           impl.d_normed_f32, impl.d_normed_16, use_f16_act, stream));
+        if (!norm_already_done) {
+            C3_HIP_CK(launch_rmsnorm_bf16_gain(impl.d_h, ld.norm_weight, c.rms_eps, rows, H,
+                                               need_f32_norm ? impl.d_normed_f32 : nullptr,
+                                               impl.d_normed_16, use_f16_act, stream, need_f32_norm));
+        }
+        norm_already_done = false;
 
         switch (ld.kind) {
         case LayerKind::mamba2: {
@@ -1293,7 +1403,9 @@ void run_prefill_chunk(HipEngine::Impl& impl, std::span<const std::uint32_t> chu
                 C3_HIP_CK(launch_matrix_gemm_16_a(ld.mamba.out_proj, impl.d_act_16,
                                                   impl.d_tp_partial, nullptr, rows, GemmEpilogue::none, stream));
                 mark(tp0, ms_mamba_gemm);
-                tp_all_reduce_and_add(impl, rows, l, kAllReduceTagMamba, has_next_layer);
+                const HipNextNormHint hint = make_prefill_next_norm_hint(impl, l, rows, use_f16_act);
+                tp_all_reduce_and_add(impl, rows, l, kAllReduceTagMamba, has_next_layer,
+                                      hint.norm_weight ? &hint : nullptr, &norm_already_done);
                 mark(tp0, ms_ar);
             } else {
                 C3_HIP_CK(launch_matrix_gemm_16_a(ld.mamba.out_proj, impl.d_act_16,
@@ -1361,7 +1473,9 @@ void run_prefill_chunk(HipEngine::Impl& impl, std::span<const std::uint32_t> chu
                 C3_HIP_CK(launch_matrix_gemm_16_a(ld.attn.o_proj, impl.d_act_16,
                                                   impl.d_tp_partial, nullptr, rows, GemmEpilogue::none, stream));
                 mark(tp0, ms_attn_gemm);
-                tp_all_reduce_and_add(impl, rows, l, kAllReduceTagAttn, has_next_layer);
+                const HipNextNormHint hint = make_prefill_next_norm_hint(impl, l, rows, use_f16_act);
+                tp_all_reduce_and_add(impl, rows, l, kAllReduceTagAttn, has_next_layer,
+                                      hint.norm_weight ? &hint : nullptr, &norm_already_done);
                 mark(tp0, ms_ar);
             } else {
                 C3_HIP_CK(launch_matrix_gemm_16_a(ld.attn.o_proj, impl.d_act_16,
@@ -1398,71 +1512,85 @@ void run_prefill_chunk(HipEngine::Impl& impl, std::span<const std::uint32_t> chu
             }
             mark(tp0, ms_moe_shared);
 
-            // 3. Bucket token-expert pairs and build grouped WMMA tile table on host (tiny pinned D2H)
+            // 3. Bucket token-expert pairs and build grouped WMMA tile table
             const std::uint32_t total_slots = rows * K;
-            const std::size_t tk_bytes = static_cast<std::size_t>(total_slots) * sizeof(std::uint32_t);
-            C3_HIP_CK(hipMemcpyAsync(impl.h_pinned_topk_ids, impl.d_topk_ids, tk_bytes,
-                                     hipMemcpyDeviceToHost, stream));
-            C3_HIP_CK(hipStreamSynchronize(stream));
-
-            std::fill(expert_counts.begin(), expert_counts.end(), 0U);
-            for (std::uint32_t i = 0U; i < total_slots; ++i) {
-                const std::uint32_t ge = impl.h_pinned_topk_ids[i];
-                if (ge >= tp.expert_begin && ge < tp.expert_begin + tp.local_n_experts) {
-                    ++expert_counts[ge - tp.expert_begin];
-                }
-            }
-            expert_offsets[0] = 0U;
             std::uint32_t num_tiles = 0U;
-            for (std::uint32_t le = 0U; le < tp.local_n_experts; ++le) {
-                const std::uint32_t cnt = expert_counts[le];
-                expert_offsets[le + 1U] = expert_offsets[le] + cnt;
-                expert_cursor[le] = expert_offsets[le];
-                for (std::uint32_t off = 0U; off < cnt; off += moe_bm) {
-                    const std::uint32_t tc = std::min<std::uint32_t>(moe_bm, cnt - off);
-                    impl.h_pinned_moe_tiles[num_tiles++] = MoeTileDesc{le, expert_offsets[le] + off, tc};
-                }
-            }
-            const std::uint32_t local_slots = expert_offsets[tp.local_n_experts];
+            const std::uint32_t* d_num_tiles_ptr = nullptr;
+            if (use_device_csr) {
+                // Zero-sync Wave32 LDS CSR & MoeTileDesc builder on GPU (zero host sync!)
+                hipLaunchKernelGGL(moe_build_csr_and_tiles_kernel, dim3(1U), dim3(256U), 0, stream,
+                                   impl.d_topk_ids, total_slots, K,
+                                   tp.expert_begin, tp.local_n_experts, moe_bm,
+                                   impl.d_sorted_tok_idx, impl.d_tok_to_sorted,
+                                   impl.d_moe_tiles, impl.d_moe_num_tiles);
+                C3_HIP_CK(hipGetLastError());
+                // Tight mathematical upper bound on tile count; excess blocks exit immediately on line 1.
+                num_tiles = ((total_slots + moe_bm - 1U) / moe_bm) + tp.local_n_experts;
+                d_num_tiles_ptr = impl.d_moe_num_tiles;
+            } else {
+                const std::size_t tk_bytes = static_cast<std::size_t>(total_slots) * sizeof(std::uint32_t);
+                C3_HIP_CK(hipMemcpyAsync(impl.h_pinned_topk_ids, impl.d_topk_ids, tk_bytes,
+                                         hipMemcpyDeviceToHost, stream));
+                C3_HIP_CK(hipStreamSynchronize(stream));
 
-            for (std::uint32_t r = 0U; r < rows; ++r) {
-                for (std::uint32_t k = 0U; k < K; ++k) {
-                    const std::uint32_t flat = r * K + k;
-                    const std::uint32_t ge = impl.h_pinned_topk_ids[flat];
+                std::fill(expert_counts.begin(), expert_counts.end(), 0U);
+                for (std::uint32_t i = 0U; i < total_slots; ++i) {
+                    const std::uint32_t ge = impl.h_pinned_topk_ids[i];
                     if (ge >= tp.expert_begin && ge < tp.expert_begin + tp.local_n_experts) {
-                        const std::uint32_t le = ge - tp.expert_begin;
-                        const std::uint32_t dst = expert_cursor[le]++;
-                        impl.h_pinned_sorted_tok_idx[dst] = r;
-                        impl.h_pinned_tok_to_sorted[flat] = dst;
-                    } else {
-                        impl.h_pinned_tok_to_sorted[flat] = 0xFFFFFFFFU;
+                        ++expert_counts[ge - tp.expert_begin];
                     }
                 }
-            }
+                expert_offsets[0] = 0U;
+                for (std::uint32_t le = 0U; le < tp.local_n_experts; ++le) {
+                    const std::uint32_t cnt = expert_counts[le];
+                    expert_offsets[le + 1U] = expert_offsets[le] + cnt;
+                    expert_cursor[le] = expert_offsets[le];
+                    for (std::uint32_t off = 0U; off < cnt; off += moe_bm) {
+                        const std::uint32_t tc = std::min<std::uint32_t>(moe_bm, cnt - off);
+                        impl.h_pinned_moe_tiles[num_tiles++] = MoeTileDesc{le, expert_offsets[le] + off, tc};
+                    }
+                }
+                const std::uint32_t local_slots = expert_offsets[tp.local_n_experts];
 
-            if (local_slots > 0U) {
-                C3_HIP_CK(hipMemcpyAsync(impl.d_sorted_tok_idx, impl.h_pinned_sorted_tok_idx,
-                                         static_cast<std::size_t>(local_slots) * sizeof(std::uint32_t),
-                                         hipMemcpyHostToDevice, stream));
-                C3_HIP_CK(hipMemcpyAsync(impl.d_moe_tiles, impl.h_pinned_moe_tiles,
-                                         static_cast<std::size_t>(num_tiles) * sizeof(MoeTileDesc),
+                for (std::uint32_t r = 0U; r < rows; ++r) {
+                    for (std::uint32_t k = 0U; k < K; ++k) {
+                        const std::uint32_t flat = r * K + k;
+                        const std::uint32_t ge = impl.h_pinned_topk_ids[flat];
+                        if (ge >= tp.expert_begin && ge < tp.expert_begin + tp.local_n_experts) {
+                            const std::uint32_t le = ge - tp.expert_begin;
+                            const std::uint32_t dst = expert_cursor[le]++;
+                            impl.h_pinned_sorted_tok_idx[dst] = r;
+                            impl.h_pinned_tok_to_sorted[flat] = dst;
+                        } else {
+                            impl.h_pinned_tok_to_sorted[flat] = 0xFFFFFFFFU;
+                        }
+                    }
+                }
+
+                if (local_slots > 0U) {
+                    C3_HIP_CK(hipMemcpyAsync(impl.d_sorted_tok_idx, impl.h_pinned_sorted_tok_idx,
+                                             static_cast<std::size_t>(local_slots) * sizeof(std::uint32_t),
+                                             hipMemcpyHostToDevice, stream));
+                    C3_HIP_CK(hipMemcpyAsync(impl.d_moe_tiles, impl.h_pinned_moe_tiles,
+                                             static_cast<std::size_t>(num_tiles) * sizeof(MoeTileDesc),
+                                             hipMemcpyHostToDevice, stream));
+                }
+                C3_HIP_CK(hipMemcpyAsync(impl.d_tok_to_sorted, impl.h_pinned_tok_to_sorted, tk_bytes,
                                          hipMemcpyHostToDevice, stream));
             }
-            C3_HIP_CK(hipMemcpyAsync(impl.d_tok_to_sorted, impl.h_pinned_tok_to_sorted, tk_bytes,
-                                     hipMemcpyHostToDevice, stream));
             mark(tp0, ms_moe_bucket);
 
             if (num_tiles > 0U) {
                 // 4. SINGLE-LAUNCH Grouped MoE up_proj + zero-copy indexed A gather + FUSED ReLU^2 -> 16-bit!
                 C3_HIP_CK((dispatch_moe_grouped_gemm<true, GemmEpilogue::relu2_to_16>(
                     ld.moe.experts_up, impl.d_normed_16, impl.d_sorted_tok_idx,
-                    impl.d_moe_tiles, num_tiles, moe_bm, nullptr, impl.d_moe_act_16, stream)));
+                    impl.d_moe_tiles, num_tiles, d_num_tiles_ptr, moe_bm, nullptr, impl.d_moe_act_16, stream)));
                 mark(tp0, ms_moe_up);
 
                 // 5. SINGLE-LAUNCH Grouped MoE down_proj!
                 C3_HIP_CK((dispatch_moe_grouped_gemm<false, GemmEpilogue::none>(
                     ld.moe.experts_down, impl.d_moe_act_16, nullptr,
-                    impl.d_moe_tiles, num_tiles, moe_bm, impl.d_moe_down_f32, nullptr, stream)));
+                    impl.d_moe_tiles, num_tiles, d_num_tiles_ptr, moe_bm, impl.d_moe_down_f32, nullptr, stream)));
                 mark(tp0, ms_moe_down);
             }
 
@@ -1476,7 +1604,9 @@ void run_prefill_chunk(HipEngine::Impl& impl, std::span<const std::uint32_t> chu
             mark(tp0, ms_moe_comb);
 
             if (is_tp) {
-                tp_all_reduce_and_add(impl, rows, l, kAllReduceTagMoe, has_next_layer);
+                const HipNextNormHint hint = make_prefill_next_norm_hint(impl, l, rows, use_f16_act);
+                tp_all_reduce_and_add(impl, rows, l, kAllReduceTagMoe, has_next_layer,
+                                      hint.norm_weight ? &hint : nullptr, &norm_already_done);
                 mark(tp0, ms_ar);
             }
             break;
