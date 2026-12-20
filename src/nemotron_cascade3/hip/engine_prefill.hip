@@ -3,6 +3,7 @@
 #if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "attn_core/dense_flash_prefill.hpp"
+#include "moe_core/hip_router_f16_wmma.hpp"
 #include "moe_iu4a4_turbo.hpp"
 #endif
 
@@ -1702,7 +1703,7 @@ hipError_t enqueue_mamba2_chunk_prefill_fast(
     const float* conv_state_in, float* conv_state_out,
     const float* ssm_state_in, float* ssm_state_out,
     std::uint16_t* out_16, std::uint32_t out_16_row_stride, bool out_is_f16,
-    float* workspace, float* cb_ws, hipStream_t stream) {
+    float* workspace, float* cb_ws, float* xbc_out, float* out_f32, hipStream_t stream) {
     if (shape.head_dim != 64U || shape.state_size != 128U || shape.chunk_size != 128U || seq_len < 16U) {
         return hipErrorNotSupported;
     }
@@ -1712,15 +1713,20 @@ hipError_t enqueue_mamba2_chunk_prefill_fast(
     const m2::ChunkLaunchPlan plan = m2::make_chunk_launch_plan(shape, seq_len);
     const std::uint32_t eff_in_stride = static_cast<std::uint32_t>(shape.effective_in_proj_stride(0U));
 
-    // Stage 0: Conv1d sequence
-    hipLaunchKernelGGL(m2::mamba2_conv1d_sequence_kernel, dim3(plan.conv_grid_x, 1U, 1U),
+    // Stage 0: Conv1d sequence (2D Halo-3 out-of-place when seq_len >= 512 -> 192/96 CTAs instead of 24/12!)
+    const bool use_2d_conv = (xbc_out != nullptr) && (seq_len >= m2::kChunkConv2dMinSeqLen);
+    const std::uint32_t conv_grid_y = use_2d_conv ? m2::conv_seq_grid_y(seq_len, false) : 1U;
+    const std::uint32_t eff_xbc_stride = use_2d_conv ? shape.conv_channels() : eff_in_stride;
+    hipLaunchKernelGGL(m2::mamba2_conv1d_sequence_kernel, dim3(plan.conv_grid_x, conv_grid_y, 1U),
                        dim3(m2::kConvBlockThreads, 1U, 1U), 0, stream,
                        shape, seq_len, in_proj_seq + shape.xbc_offset(), eff_in_stride,
-                       static_cast<float*>(nullptr), 0U, conv_state_in, conv_state_out,
+                       use_2d_conv ? xbc_out : static_cast<float*>(nullptr),
+                       use_2d_conv ? shape.conv_channels() : 0U,
+                       conv_state_in, conv_state_out,
                        weights.conv_weight, weights.conv_bias, static_cast<float*>(nullptr));
     if (const hipError_t err = hipGetLastError(); err != hipSuccess) return err;
 
-    const float* x_src = in_proj_seq + shape.xbc_offset();
+    const float* x_src = use_2d_conv ? xbc_out : (in_proj_seq + shape.xbc_offset());
     const float* b_src = x_src + shape.d_inner();
     const float* c_src = b_src + shape.gn();
     const float* dt_src = in_proj_seq + shape.dt_offset();
@@ -1735,7 +1741,7 @@ hipError_t enqueue_mamba2_chunk_prefill_fast(
     // Stage 2 (WMMA!): Parallel intra-chunk states
     hipLaunchKernelGGL(mamba2_chunk_state_wmma_kernel, dim3(shape.local_heads, plan.num_chunks, 1U),
                        dim3(256U, 1U, 1U), 0, stream,
-                       shape, seq_len, x_src, eff_in_stride, b_src, eff_in_stride,
+                       shape, seq_len, x_src, eff_xbc_stride, b_src, eff_xbc_stride,
                        ws.dt_chunk, ws.decay_to_end, ws.chunk_states);
     if (const hipError_t err = hipGetLastError(); err != hipSuccess) return err;
 
@@ -1748,17 +1754,21 @@ hipError_t enqueue_mamba2_chunk_prefill_fast(
     // Stage 3.5 (WMMA!): Group-shared C @ B^T (8 groups instead of 64 heads!)
     hipLaunchKernelGGL(mamba2_group_cb_wmma_kernel, dim3(shape.local_groups * 4U, plan.num_chunks, 1U),
                        dim3(256U, 1U, 1U), 0, stream,
-                       shape, seq_len, b_src, eff_in_stride, c_src, eff_in_stride, cb_ws);
+                       shape, seq_len, b_src, eff_xbc_stride, c_src, eff_xbc_stride, cb_ws);
     if (const hipError_t err = hipGetLastError(); err != hipSuccess) return err;
 
     // Stage 4 (WMMA!): Chunk outputs Y_off + Y_diag + D*x (using precomputed group C @ B^T!)
     hipLaunchKernelGGL(mamba2_chunk_output_wmma_kernel, dim3(shape.local_heads * 4U, plan.num_chunks, 1U),
                        dim3(256U, 1U, 1U), 0, stream,
-                       shape, seq_len, x_src, eff_in_stride, c_src, eff_in_stride, cb_ws,
+                       shape, seq_len, x_src, eff_xbc_stride, c_src, eff_xbc_stride, cb_ws,
                        weights.d, ws.dt_chunk, ws.a_cumsum, ws.chunk_states, ws.y_scratch, 0U);
     if (const hipError_t err = hipGetLastError(); err != hipSuccess) return err;
 
-    // Stage 5: Fused MambaRMSNormGated directly to FP16/BF16 d_act_16!
+    // Stage 5: Fused MambaRMSNormGated to FP32 (for IU4 dense out_proj) or directly to FP16/BF16 d_act_16!
+    if (out_f32 != nullptr) {
+        return m2::enqueue_rms_norm_gated(shape, seq_len, ws.y_scratch, 0U, in_proj_seq + shape.z_offset(),
+                                          eff_in_stride, weights.norm_weight, out_f32, 0U, stream);
+    }
     if (out_is_f16) {
         hipLaunchKernelGGL((mamba2_rms_norm_gated_to_16_kernel<true>), dim3(shape.local_groups, seq_len, 1U),
                            dim3(256U, 1U, 1U), 0, stream,
@@ -1942,6 +1952,72 @@ inline hipError_t launch_f32_to_16_strided(const float* src, std::uint16_t* dst,
     return hipGetLastError();
 }
 
+#if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
+// Opt-in --iu4-dense-turbo helpers: staged 16B add-inplace epilogue & fused ReLU^2 activation map.
+struct Iu4StagedAddInplaceStore {
+    static constexpr bool kStagedEpilogue = true;
+    struct Writer {
+        struct State {
+            float* col_ptr;
+            unsigned stride;
+        };
+        __device__ __forceinline__ State open(unsigned, const ::strix::core::f16_dense_tall::ColumnTile& ct,
+                                              unsigned c) const {
+            return State{ct.y + c, ct.stride};
+        }
+        __device__ __forceinline__ void put(const State& st, unsigned r, float v) const {
+            st.col_ptr[std::size_t(r) * st.stride] += v;
+        }
+        __device__ __forceinline__ void close() const {}
+        __device__ __forceinline__ void put_chunk(const ::strix::core::f16_dense_tall::ColumnTile& ct,
+                                                  unsigned r, unsigned c,
+                                                  ::strix::core::iu4a4_dense::detail::F4 v) const {
+            float* const y = ct.y + std::size_t(r) * ct.stride + c;
+            if ((reinterpret_cast<std::uintptr_t>(y) & 15U) == 0U) {
+                const ::strix::core::iu4a4_dense::detail::F4 cur =
+                    *reinterpret_cast<const ::strix::core::iu4a4_dense::detail::F4*>(y);
+                *reinterpret_cast<::strix::core::iu4a4_dense::detail::F4*>(y) = cur + v;
+            } else {
+#pragma unroll
+                for (unsigned q = 0; q < 4U; ++q) y[q] += v[q];
+            }
+        }
+    };
+    template <class Body>
+    __device__ __forceinline__ void run(Body&& body) const {
+        Writer w{};
+        body(w);
+    }
+    __device__ __forceinline__ void put_chunk(const ::strix::core::f16_dense_tall::ColumnTile& ct,
+                                              unsigned r, unsigned c,
+                                              ::strix::core::iu4a4_dense::detail::F4 v) const {
+        Writer w{};
+        w.put_chunk(ct, r, c, v);
+    }
+};
+
+struct Iu4Relu2Map {
+    __device__ __forceinline__ static float apply(float a, float) {
+        const float r = a > 0.0f ? a : 0.0f;
+        return r * r;
+    }
+};
+
+inline void enqueue_iu4_dense_gemm(const TurboDenseWeight& tw,
+                                   const ::strix::core::iu4a4_dense::Act& act,
+                                   float* out_f32, std::uint32_t out_stride,
+                                   bool add_inplace, hipStream_t stream) {
+    namespace ad = ::strix::core::iu4a4_dense;
+    const ad::Weights w{tw.codes, tw.steps, tw.in_dim, tw.out_dim};
+    const ad::OutCols cols{out_f32, out_stride, tw.out_dim / 16U};
+    if (add_inplace) {
+        ad::enqueue_gemm(w, act, cols, stream, Iu4StagedAddInplaceStore{});
+    } else {
+        ad::enqueue_gemm(w, act, cols, stream, ad::StagedRawStore{});
+    }
+}
+#endif
+
 void run_prefill_chunk(HipEngine::Impl& impl, std::span<const std::uint32_t> chunk_tokens,
                        std::uint32_t start_pos, bool compute_logits) {
     const Config& c = impl.config;
@@ -1994,7 +2070,7 @@ void run_prefill_chunk(HipEngine::Impl& impl, std::span<const std::uint32_t> chu
     for (std::uint32_t l = 0U; l < c.layers; ++l) {
         const LayerDevice& ld = impl.layers[l];
         const bool has_next_layer = (l + 1U < c.layers);
-        const bool need_f32_norm = (ld.kind == LayerKind::moe) || !use_f16_act;
+        const bool need_f32_norm = (ld.kind == LayerKind::moe) || !use_f16_act || impl.iu4_dense_turbo_active;
         double tp0 = do_prof ? (C3_HIP_CK(hipStreamSynchronize(stream)), now_ms()) : 0.0;
 
         if (!norm_already_done) {
@@ -2008,8 +2084,22 @@ void run_prefill_chunk(HipEngine::Impl& impl, std::span<const std::uint32_t> chu
         case LayerKind::mamba2: {
             const std::uint32_t m = ld.kind_index;
             const bool out_f16 = format_uses_fp16_act(ld.mamba.out_proj.format);
-            C3_HIP_CK(launch_matrix_gemm_16_a(ld.mamba.in_proj, impl.d_normed_16,
-                                              impl.d_mamba_in_proj, nullptr, rows, GemmEpilogue::none, stream));
+            const bool in_iu4 = impl.iu4_dense_turbo_active && ld.mamba.in_proj.turbo.valid();
+            const bool out_iu4 = impl.iu4_dense_turbo_active && ld.mamba.out_proj.turbo.valid();
+#if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
+            if (in_iu4) {
+                namespace ad = ::strix::core::iu4a4_dense;
+                const ad::Act act{impl.d_dense_a4_codes, impl.d_dense_a4_u, impl.d_dense_a4_base, rows, H};
+                ad::enqueue_quantise(impl.d_normed_f32, H, act, stream);
+                enqueue_iu4_dense_gemm(ld.mamba.in_proj.turbo, act, impl.d_mamba_in_proj,
+                                       tp.mamba_local.in_proj_width(), false, stream);
+                C3_HIP_CK(hipGetLastError());
+            } else
+#endif
+            {
+                C3_HIP_CK(launch_matrix_gemm_16_a(ld.mamba.in_proj, impl.d_normed_16,
+                                                  impl.d_mamba_in_proj, nullptr, rows, GemmEpilogue::none, stream));
+            }
             mark(tp0, ms_mamba_gemm);
 
             bool mamba_fused_16 = false;
@@ -2019,9 +2109,10 @@ void run_prefill_chunk(HipEngine::Impl& impl, std::span<const std::uint32_t> chu
                 impl.mamba_conv_states[m], impl.mamba_conv_states[m],
                 impl.mamba_ssm_states[m], impl.mamba_ssm_states[m],
                 impl.d_act_16, impl.act_16_row_stride, out_f16,
-                impl.d_mamba_chunk_ws, impl.d_mamba_cb_ws, stream);
+                impl.d_mamba_chunk_ws, impl.d_mamba_cb_ws, impl.d_mamba_xbc_ws,
+                out_iu4 ? impl.d_mamba_out_f32 : nullptr, stream);
             if (m_err == hipSuccess) {
-                mamba_fused_16 = true;
+                mamba_fused_16 = !out_iu4;
             } else if (m_err != hipErrorNotSupported) {
                 C3_HIP_CK(m_err);
             } else {
@@ -2029,7 +2120,8 @@ void run_prefill_chunk(HipEngine::Impl& impl, std::span<const std::uint32_t> chu
                     tp.mamba_local, ld.mamba.weights_view(), rows, impl.d_mamba_in_proj, 0U,
                     impl.mamba_conv_states[m], impl.mamba_conv_states[m],
                     impl.mamba_ssm_states[m], impl.mamba_ssm_states[m],
-                    impl.d_mamba_out_f32, 0U, impl.d_mamba_chunk_ws, stream));
+                    impl.d_mamba_out_f32, 0U, impl.d_mamba_chunk_ws, stream,
+                    impl.d_mamba_xbc_ws, 0U));
             }
 #else
             m2::host::chunk_prefill(
@@ -2040,12 +2132,30 @@ void run_prefill_chunk(HipEngine::Impl& impl, std::span<const std::uint32_t> chu
 #endif
             mark(tp0, ms_mamba_ssd);
 
-            if (!mamba_fused_16) {
+            if (!mamba_fused_16 && !out_iu4) {
                 C3_HIP_CK(launch_f32_to_16_strided(impl.d_mamba_out_f32, impl.d_act_16,
                                                    rows, tp.mamba_local.d_inner(),
                                                    impl.act_16_row_stride, out_f16, stream));
             }
 
+#if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
+            if (out_iu4) {
+                namespace ad = ::strix::core::iu4a4_dense;
+                const std::uint32_t d_in = tp.mamba_local.d_inner();
+                const ad::Act act{impl.d_dense_a4_codes, impl.d_dense_a4_u, impl.d_dense_a4_base, rows, d_in};
+                ad::enqueue_quantise(impl.d_mamba_out_f32, d_in, act, stream);
+                enqueue_iu4_dense_gemm(ld.mamba.out_proj.turbo, act, is_tp ? impl.d_tp_partial : impl.d_h,
+                                       H, !is_tp, stream);
+                C3_HIP_CK(hipGetLastError());
+                mark(tp0, ms_mamba_gemm);
+                if (is_tp) {
+                    const HipNextNormHint hint = make_prefill_next_norm_hint(impl, l, rows, use_f16_act);
+                    tp_all_reduce_and_add(impl, rows, l, kAllReduceTagMamba, has_next_layer,
+                                          hint.norm_weight ? &hint : nullptr, &norm_already_done);
+                    mark(tp0, ms_ar);
+                }
+            } else
+#endif
             if (is_tp) {
                 C3_HIP_CK(launch_matrix_gemm_16_a(ld.mamba.out_proj, impl.d_act_16,
                                                   impl.d_tp_partial, nullptr, rows, GemmEpilogue::none, stream,
@@ -2065,8 +2175,22 @@ void run_prefill_chunk(HipEngine::Impl& impl, std::span<const std::uint32_t> chu
         }
         case LayerKind::attention: {
             const std::uint32_t a = ld.kind_index;
-            C3_HIP_CK(launch_matrix_gemm_16_a(ld.attn.qkv_proj, impl.d_normed_16,
-                                              impl.d_attn_qkv_f32, nullptr, rows, GemmEpilogue::none, stream));
+            const bool qkv_iu4 = impl.iu4_dense_turbo_active && ld.attn.qkv_proj.turbo.valid();
+            const bool o_iu4 = impl.iu4_dense_turbo_active && ld.attn.o_proj.turbo.valid();
+#if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
+            if (qkv_iu4) {
+                namespace ad = ::strix::core::iu4a4_dense;
+                const ad::Act act{impl.d_dense_a4_codes, impl.d_dense_a4_u, impl.d_dense_a4_base, rows, H};
+                ad::enqueue_quantise(impl.d_normed_f32, H, act, stream);
+                enqueue_iu4_dense_gemm(ld.attn.qkv_proj.turbo, act, impl.d_attn_qkv_f32,
+                                       tp.local_qkv_w, false, stream);
+                C3_HIP_CK(hipGetLastError());
+            } else
+#endif
+            {
+                C3_HIP_CK(launch_matrix_gemm_16_a(ld.attn.qkv_proj, impl.d_normed_16,
+                                                  impl.d_attn_qkv_f32, nullptr, rows, GemmEpilogue::none, stream));
+            }
             mark(tp0, ms_attn_gemm);
 
             // Zero-copy KV append: Q stays in-place inside d_attn_qkv_f32 (stride = local_qkv_w)!
@@ -2113,25 +2237,44 @@ void run_prefill_chunk(HipEngine::Impl& impl, std::span<const std::uint32_t> chu
             }
             mark(tp0, ms_attn_flash);
 
-            C3_HIP_CK(launch_f32_to_16_strided(impl.d_attn_out_f32, impl.d_act_16,
-                                               rows, tp.local_q_w,
-                                               impl.act_16_row_stride,
-                                               format_uses_fp16_act(ld.attn.o_proj.format), stream));
+#if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
+            if (o_iu4) {
+                namespace ad = ::strix::core::iu4a4_dense;
+                const ad::Act act{impl.d_dense_a4_codes, impl.d_dense_a4_u, impl.d_dense_a4_base, rows, tp.local_q_w};
+                ad::enqueue_quantise(impl.d_attn_out_f32, tp.local_q_w, act, stream);
+                enqueue_iu4_dense_gemm(ld.attn.o_proj.turbo, act, is_tp ? impl.d_tp_partial : impl.d_h,
+                                       H, !is_tp, stream);
+                C3_HIP_CK(hipGetLastError());
+                mark(tp0, ms_attn_gemm);
+                if (is_tp) {
+                    const HipNextNormHint hint = make_prefill_next_norm_hint(impl, l, rows, use_f16_act);
+                    tp_all_reduce_and_add(impl, rows, l, kAllReduceTagAttn, has_next_layer,
+                                          hint.norm_weight ? &hint : nullptr, &norm_already_done);
+                    mark(tp0, ms_ar);
+                }
+            } else
+#endif
+            {
+                C3_HIP_CK(launch_f32_to_16_strided(impl.d_attn_out_f32, impl.d_act_16,
+                                                   rows, tp.local_q_w,
+                                                   impl.act_16_row_stride,
+                                                   format_uses_fp16_act(ld.attn.o_proj.format), stream));
 
-            if (is_tp) {
-                C3_HIP_CK(launch_matrix_gemm_16_a(ld.attn.o_proj, impl.d_act_16,
-                                                  impl.d_tp_partial, nullptr, rows, GemmEpilogue::none, stream,
-                                                  impl.act_16_row_stride));
-                mark(tp0, ms_attn_gemm);
-                const HipNextNormHint hint = make_prefill_next_norm_hint(impl, l, rows, use_f16_act);
-                tp_all_reduce_and_add(impl, rows, l, kAllReduceTagAttn, has_next_layer,
-                                      hint.norm_weight ? &hint : nullptr, &norm_already_done);
-                mark(tp0, ms_ar);
-            } else {
-                C3_HIP_CK(launch_matrix_gemm_16_a(ld.attn.o_proj, impl.d_act_16,
-                                                  impl.d_h, nullptr, rows, GemmEpilogue::add_inplace, stream,
-                                                  impl.act_16_row_stride));
-                mark(tp0, ms_attn_gemm);
+                if (is_tp) {
+                    C3_HIP_CK(launch_matrix_gemm_16_a(ld.attn.o_proj, impl.d_act_16,
+                                                      impl.d_tp_partial, nullptr, rows, GemmEpilogue::none, stream,
+                                                      impl.act_16_row_stride));
+                    mark(tp0, ms_attn_gemm);
+                    const HipNextNormHint hint = make_prefill_next_norm_hint(impl, l, rows, use_f16_act);
+                    tp_all_reduce_and_add(impl, rows, l, kAllReduceTagAttn, has_next_layer,
+                                          hint.norm_weight ? &hint : nullptr, &norm_already_done);
+                    mark(tp0, ms_ar);
+                } else {
+                    C3_HIP_CK(launch_matrix_gemm_16_a(ld.attn.o_proj, impl.d_act_16,
+                                                      impl.d_h, nullptr, rows, GemmEpilogue::add_inplace, stream,
+                                                      impl.act_16_row_stride));
+                    mark(tp0, ms_attn_gemm);
+                }
             }
             break;
         }
@@ -2139,11 +2282,25 @@ void run_prefill_chunk(HipEngine::Impl& impl, std::span<const std::uint32_t> chu
             float* moe_dst = is_tp ? impl.d_tp_partial : impl.d_h;
             bool add_routed = !is_tp;
 
-            // 1. Exact FP32 tiled router GEMM (32x128 single pass over X) + top-K
-            const dim3 r_grid((E + 127U) / 128U, (rows + 31U) / 32U);
-            hipLaunchKernelGGL(fp32_router_gemm_tiled_kernel, r_grid, dim3(256U), 0, stream,
-                               ld.moe.router_weight, impl.d_normed_f32, impl.d_router_logits, rows, E, H);
-            C3_HIP_CK(hipGetLastError());
+            // 1. Router GEMM (opt-in turbo: FP16 WMMA with exact fallback guard; default: exact FP32 tiled)
+#if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
+            const bool use_router_wmma =
+                (impl.moe_iu4_turbo_active || impl.iu4_dense_turbo_active) &&
+                ld.moe.router_weight_f16 != nullptr && impl.d_router_wmma_flags != nullptr &&
+                ::strix::moe_core::router_f16_wmma::supported(rows, H, E);
+            if (use_router_wmma) {
+                ::strix::moe_core::router_f16_wmma::hip::logits(
+                    impl.d_normed_f32, ld.moe.router_weight_f16, ld.moe.router_weight,
+                    impl.d_router_logits, rows, H, E, impl.d_router_wmma_flags, stream,
+                    impl.d_router_wmma_overflow);
+            } else
+#endif
+            {
+                const dim3 r_grid((E + 127U) / 128U, (rows + 31U) / 32U);
+                hipLaunchKernelGGL(fp32_router_gemm_tiled_kernel, r_grid, dim3(256U), 0, stream,
+                                   ld.moe.router_weight, impl.d_normed_f32, impl.d_router_logits, rows, E, H);
+                C3_HIP_CK(hipGetLastError());
+            }
 
             C3_HIP_CK(launch_moe_router_topk_from_logits(
                 impl.d_router_logits, ld.moe.router_bias, rows, E, K,
@@ -2151,14 +2308,34 @@ void run_prefill_chunk(HipEngine::Impl& impl, std::span<const std::uint32_t> chu
                 impl.d_topk_ids, impl.d_topk_weights, stream));
             mark(tp0, ms_moe_router);
 
-            // 2. Shared expert with FUSED up_proj + ReLU^2 -> 16-bit (eliminates intermediate FP32 write/read!)
+            // 2. Shared expert (opt-in iu4-dense-turbo: IU4 WMMA + fused ReLU^2 quant; default: W4A16 fused ReLU^2)
             if (c.n_shared_experts > 0U) {
-                C3_HIP_CK(launch_matrix_gemm_16_a(ld.moe.shared_up, impl.d_normed_16,
-                                                  nullptr, impl.d_shared_act_16, rows,
-                                                  GemmEpilogue::relu2_to_16, stream));
-                C3_HIP_CK(launch_matrix_gemm_16_a(ld.moe.shared_down, impl.d_shared_act_16,
-                                                  moe_dst, nullptr, rows,
-                                                  is_tp ? GemmEpilogue::none : GemmEpilogue::add_inplace, stream));
+                const bool sh_iu4 = impl.iu4_dense_turbo_active &&
+                                    ld.moe.shared_up.turbo.valid() && ld.moe.shared_down.turbo.valid() &&
+                                    impl.d_shared_up_f32 != nullptr;
+#if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
+                if (sh_iu4) {
+                    namespace ad = ::strix::core::iu4a4_dense;
+                    const ad::Act act_in{impl.d_dense_a4_codes, impl.d_dense_a4_u, impl.d_dense_a4_base, rows, H};
+                    ad::enqueue_quantise(impl.d_normed_f32, H, act_in, stream);
+                    enqueue_iu4_dense_gemm(ld.moe.shared_up.turbo, act_in, impl.d_shared_up_f32,
+                                           tp.local_shared_inter, false, stream);
+                    const ad::Act act_mid{impl.d_dense_a4_codes, impl.d_dense_a4_u, impl.d_dense_a4_base,
+                                          rows, tp.local_shared_inter};
+                    ad::enqueue_quantise_map2<Iu4Relu2Map>(impl.d_shared_up_f32, nullptr, tp.local_shared_inter,
+                                                          act_mid, stream);
+                    enqueue_iu4_dense_gemm(ld.moe.shared_down.turbo, act_mid, moe_dst, H, !is_tp, stream);
+                    C3_HIP_CK(hipGetLastError());
+                } else
+#endif
+                {
+                    C3_HIP_CK(launch_matrix_gemm_16_a(ld.moe.shared_up, impl.d_normed_16,
+                                                      nullptr, impl.d_shared_act_16, rows,
+                                                      GemmEpilogue::relu2_to_16, stream));
+                    C3_HIP_CK(launch_matrix_gemm_16_a(ld.moe.shared_down, impl.d_shared_act_16,
+                                                      moe_dst, nullptr, rows,
+                                                      is_tp ? GemmEpilogue::none : GemmEpilogue::add_inplace, stream));
+                }
                 add_routed = true;
             }
             mark(tp0, ms_moe_shared);
@@ -2518,6 +2695,24 @@ hipError_t launch_requantise_int4_soa_to_turbo(const MatrixWeight& src, std::uin
     (void)padded_in;
     (void)dst_codes;
     (void)dst_steps;
+    (void)stream;
+    return hipErrorNotSupported;
+#endif
+}
+
+hipError_t launch_convert_router_f32_to_f16(const float* router_w_f32, std::uint16_t* router_w_f16,
+                                            std::size_t count, unsigned* overflow_flag, hipStream_t stream) {
+#if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
+    if (!router_w_f32 || !router_w_f16 || !overflow_flag) {
+        return hipErrorInvalidValue;
+    }
+    ::strix::moe_core::router_f16_wmma::hip::convert_weights(router_w_f32, router_w_f16, count, overflow_flag, stream);
+    return hipGetLastError();
+#else
+    (void)router_w_f32;
+    (void)router_w_f16;
+    (void)count;
+    (void)overflow_flag;
     (void)stream;
     return hipErrorNotSupported;
 #endif
