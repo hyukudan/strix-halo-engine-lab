@@ -465,7 +465,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
         if(a.attn_2p15) forward.set_attn_score_limit(b::kAttnScoreLimitExtended);
         text=forward.refine_text(text.data(),text_len,attention);
         std::unique_ptr<b::SparseAccel> sparse;
-        if(a.fast_sparse) { sparse=std::make_unique<b::SparseAccel>(0.75F,3,2,"39-42"); b::AccelOptions opt; opt.sparse=sparse.get();forward.set_accel(opt);forward.reset_accel_run(); }
+        if(a.fast_sparse) { sparse=std::make_unique<b::SparseAccel>(0.75F,1,2,"39-42"); b::AccelOptions opt; opt.sparse=sparse.get();forward.set_accel(opt);forward.reset_accel_run(); }
         // fused fc1+SwiGLU where the operand allows (int8_convrot), else fc1+K5
         if(linear_owner) linear_owner->set_max_rows(L.seq_len); else linear_owner=std::make_unique<b::GemmDeviceLinear>(L.seq_len);
         auto& linear=*linear_owner;
@@ -478,7 +478,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
             if(a.fast_sparse) {
                 dist_accel=std::make_unique<d::DistAccel>(nullptr,false);
                 strix::h3::levers::sparse::Params sp_params;
-                sp_params.tau=0.75F; sp_params.dense_calls=3U; sp_params.dense_layers=2U;
+                sp_params.tau=0.75F; sp_params.dense_calls=1U; sp_params.dense_layers=2U;
                 sp_params.dense_layer_mask=strix::h3::levers::sparse::layer_mask("39-42");
                 dist_accel->set_sparse(sp_params);
             }

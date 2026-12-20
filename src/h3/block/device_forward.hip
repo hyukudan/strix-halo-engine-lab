@@ -451,7 +451,7 @@ StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, con
     up_into(I.w_adst, adst.data(), adst.size() * 4);
     DevBuf &d_vrows = I.w_vrows, &d_arows = I.w_arows, &d_vdst = I.w_vdst, &d_adst = I.w_adst;
     const double host_embed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tprep).count();
-    hip_check(hipStreamSynchronize(s), "sync");
+    if (taps) hip_check(hipStreamSynchronize(s), "sync");
     const auto tproj = std::chrono::steady_clock::now();
     gpu::launch_patch_proj(d_vrows.as<float>(), static_cast<std::uint32_t>(vdst.size()), kVideoPatch, I.vproj_w.as<float>(),
         I.vproj_b.as<float>(), d_vdst.as<std::int32_t>(), d_x.as<std::uint16_t>(), sv);
@@ -464,7 +464,7 @@ StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, con
             hip_check(hipMemcpyAsync(d_x.as<std::uint16_t>() + static_cast<std::size_t>(seg.start) * kHidden, in.text.data(), n * 2,
                           hipMemcpyHostToDevice, s), "text");
         }
-    hip_check(hipStreamSynchronize(s), "sync");
+    if (taps) hip_check(hipStreamSynchronize(s), "sync");
     const double proj_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tproj).count();
     const auto ttab = std::chrono::steady_clock::now();
     if (taps && taps->h_in) *taps->h_in = download<std::uint16_t>(d_x.as<void>(), SH, s);
@@ -521,7 +521,7 @@ StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, con
     std::uint16_t* h = I.w_h.as<std::uint16_t>();
     std::uint16_t* o = I.w_o.as<std::uint16_t>();
     const std::uint32_t* mr = d_mrow.as<std::uint32_t>();
-    hip_check(hipStreamSynchronize(s), "sync");
+    if (taps) hip_check(hipStreamSynchronize(s), "sync");
     if (taps) {
         taps->embed_proj_ms = proj_ms;
         taps->host_prep_ms = host_embed_ms + std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ttab).count();
@@ -619,7 +619,6 @@ StreamOutputs DeviceForward::run(BlockSource& blocks, const PackedLayout& L, con
     }
     if (I.acc.fbc && fbc_action == fbcv::Action::kFullCommit) I.fbc->commit(x, S, s);
     if (sparse && !(I.acc.fbc && fbc_action == fbcv::Action::kReuse)) sparse->end_forward(sv);  // throws on LUT contract violations
-    hip_check(hipStreamSynchronize(s), "sync");
     const std::uint64_t fl = lin.flush_count(sv);
     if (taps) taps->flushed_groups = fl;
     if (fl && I.strict_flush) throw std::runtime_error("device forward: " + std::to_string(fl) + " flushed rotation groups");
