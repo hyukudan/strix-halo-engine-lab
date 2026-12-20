@@ -14,7 +14,11 @@
 
 namespace strix::moe {
 
-enum class ExpertActivation : std::uint8_t { softcapped_swiglu, gelu_tanh };
+enum class ExpertActivation : std::uint8_t { softcapped_swiglu, gelu_tanh, relu2 };
+
+STRIX_MOE_ACT_HD inline constexpr bool is_unary(ExpertActivation form) {
+    return form == ExpertActivation::relu2;
+}
 
 inline constexpr float kSwigluNoClamp = std::numeric_limits<float>::infinity();
 
@@ -58,6 +62,15 @@ struct SoftcappedSwiglu {
         const float capped_up = up_cap * Math::tanh(up / up_cap);
         const float sigmoid = 1.0F / (1.0F + Math::exp(-gate));
         return (capped_gate * sigmoid) * capped_up;
+    }
+};
+
+// Unary squared ReLU: max(0, u)^2 (width = inter, no gate_proj half).
+// Negative and -0 inputs map to +0.0F; NaN passes through.
+struct Relu2 {
+    STRIX_MOE_ACT_HD float operator()(float up) const {
+        const float r = up <= 0.0F ? 0.0F : up;
+        return r * r;
     }
 };
 
