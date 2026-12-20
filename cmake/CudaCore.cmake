@@ -105,6 +105,8 @@ add_library(strix_cuda_core_kernels STATIC
     ${_cc_root}/src/cuda/core/recur_chunk.cu  # FAST chunked GDN prefill (gdn-chunk16-f32-v1)
     ${_cc_root}/src/cuda/core/attn_decode.cu  # decode_position_split (attn_core/position_split.hpp) and the decode kernels
     ${_cc_root}/src/cuda/core/recur_decode.cu  # enqueue_decode_replay_step (GDN decode replay step)
+    ${_cc_root}/src/cuda/core/mamba2_decode.cu  # Cascade-3 Mamba-2 fused decode + transactional replay
+    ${_cc_root}/src/cuda/core/mamba2_chunk.cu  # Cascade-3 Mamba-2 chunked SSD prefill
     ${_cc_root}/src/cuda/core/amd_math_tables.cu  # gfx1151 math tables read by recur_decode.cu
     ${_cc_root}/src/cuda/core/step_inputs.cu  # X3 step-input scatter (plain / tree / fed rows / slots)
     ${_cc_root}/src/cuda/core/lookup_cuda.cu  # K10c token lookup family
