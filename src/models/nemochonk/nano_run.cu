@@ -650,10 +650,38 @@ struct NanoRunner {
     // Optimization controls & CUDA Graph state
     bool use_fast = true;
     bool use_graph = true;
-    unsigned prefill_chunk = 64;
+    unsigned prefill_chunk = 256;
     STRIX_NANO_API(Stream_t) stream = nullptr;
     perf::DecodeGraph decode_graph;
+    perf::CublasCtx cublas;
     std::unique_ptr<mtp::MtpDrafter<GgufSet, ResidentStore, ModelConfig>> mtp_drafter;
+
+    // Batched prefill / MTP verify scratch (lazily sized to max_batch)
+    struct PrefillScratch {
+        unsigned cap = 0;
+        std::unique_ptr<gpu::Buffer<float>> lanes, x, y, shortcut, h_all, h_raw_all;
+        std::unique_ptr<gpu::Buffer<std::uint16_t>> x_bf16;
+        std::unique_ptr<gpu::Buffer<float>> gdp_q, gdp_k, gdp_v, gdp_qkv, gdp_taps, gdp_beta, gdp_beta_hr,
+            gdp_decay, gdp_gate, gdp_out;
+        std::unique_ptr<gpu::Buffer<float>> dense_act;
+        std::unique_ptr<gpu::Buffer<float>> attn_q, attn_k, attn_v, attn_out, idx_k;
+        std::unique_ptr<gpu::Buffer<float>> moe_z, moe_mixed, moe_up, moe_logits, moe_weights, moe_act_orig,
+            moe_slots_orig;
+        std::unique_ptr<gpu::Buffer<float>> shexp_act, shexp_out;
+        std::unique_ptr<gpu::Buffer<unsigned>> d_tok_ids, moe_ids, counts, offsets, cursors,
+            sorted_orig_slot, sorted_tok;
+    } pf;
+
+    // Per-GDP-layer snapshots for exact MTP verify rollback: [max_snaps, state_floats]
+    struct GdpSnap {
+        std::unique_ptr<gpu::Buffer<float>> mem, hist;
+        unsigned stride_mem = 0, stride_hist = 0, cap = 0;
+    };
+    std::map<unsigned, GdpSnap> gdp_snaps;
+
+    // MTP speculative decode device buffers
+    gpu::Buffer<float> mtp_emb_buf, mtp_prev_h, mtp_h_out, d_batch_part_val, d_batch_best_val;
+    gpu::Buffer<unsigned> d_mtp_pos, d_batch_part_id, d_batch_best_id, d_draft_ids;
 
     // Persistent device scratch buffers (zero per-token cudaMalloc!)
     gpu::Buffer<float> lanes, x_buf, y_buf, shortcut_buf;
@@ -687,7 +715,10 @@ struct NanoRunner {
           moe_act_grouped(size_t(c.top_k) * 4096), moe_slots_grouped(size_t(c.top_k) * c.latent),
           shexp_act(4096), shexp_out(c.hidden),
           vocab_logits(tile), d_part_val(argmax_blocks), d_best_val(1),
-          moe_ids(c.top_k), bad_flag(1), d_token_id(1), d_pos(1), d_part_id(argmax_blocks), d_best_id(1) {
+          moe_ids(c.top_k), bad_flag(1), d_token_id(1), d_pos(1), d_part_id(argmax_blocks), d_best_id(1),
+          mtp_emb_buf(c.hidden), mtp_prev_h(c.hidden), mtp_h_out(c.hidden),
+          d_batch_part_val(size_t(4) * argmax_blocks), d_batch_best_val(8),
+          d_mtp_pos(1), d_batch_part_id(size_t(4) * argmax_blocks), d_batch_best_id(8), d_draft_ids(8) {
         if (use_fast)
             gpu::check(STRIX_NANO_API(StreamCreateWithFlags)(&stream, STRIX_NANO_API(StreamNonBlocking)));
     }
@@ -1013,6 +1044,353 @@ struct NanoRunner {
             all_finite = false;
         return best_id;
     }
+
+    // -----------------------------------------------------------------------
+    // Batched Prefill & MTP Verify
+    // -----------------------------------------------------------------------
+    void ensure_prefill_scratch(unsigned max_t) {
+        if (pf.cap >= max_t)
+            return;
+        pf.cap = max_t;
+        const size_t H = cfg.hidden;
+        const size_t L = cfg.hc_count;
+        const size_t T = max_t;
+        const size_t max_k_bf16 = std::max<size_t>(12288, H);
+        pf.lanes = std::make_unique<gpu::Buffer<float>>(T * L * H);
+        pf.x = std::make_unique<gpu::Buffer<float>>(T * H);
+        pf.y = std::make_unique<gpu::Buffer<float>>(T * H);
+        pf.shortcut = std::make_unique<gpu::Buffer<float>>(T * H);
+        pf.h_all = std::make_unique<gpu::Buffer<float>>(T * H);
+        pf.h_raw_all = std::make_unique<gpu::Buffer<float>>(T * H);
+        pf.x_bf16 = std::make_unique<gpu::Buffer<std::uint16_t>>(T * max_k_bf16);
+        pf.gdp_q = std::make_unique<gpu::Buffer<float>>(T * cfg.gdp_heads * 128);
+        pf.gdp_k = std::make_unique<gpu::Buffer<float>>(T * cfg.gdp_heads * 384);
+        pf.gdp_v = std::make_unique<gpu::Buffer<float>>(T * cfg.gdp_heads * 192);
+        pf.gdp_qkv = std::make_unique<gpu::Buffer<float>>(T * cfg.gdp_heads * 704);
+        pf.gdp_taps = std::make_unique<gpu::Buffer<float>>(size_t(cfg.gdp_heads) * 704 * 4);
+        pf.gdp_beta = std::make_unique<gpu::Buffer<float>>(T * cfg.gdp_heads * 3);
+        pf.gdp_beta_hr = std::make_unique<gpu::Buffer<float>>(T * cfg.gdp_heads * 3);
+        pf.gdp_decay = std::make_unique<gpu::Buffer<float>>(T * cfg.gdp_heads);
+        pf.gdp_gate = std::make_unique<gpu::Buffer<float>>(T * cfg.gdp_heads * 64);
+        pf.gdp_out = std::make_unique<gpu::Buffer<float>>(T * cfg.gdp_heads * 64);
+        pf.dense_act = std::make_unique<gpu::Buffer<float>>(T * 12288);
+        pf.attn_q = std::make_unique<gpu::Buffer<float>>(T * cfg.attn_heads * cfg.head_dim);
+        pf.attn_k = std::make_unique<gpu::Buffer<float>>(T * cfg.head_dim);
+        pf.attn_v = std::make_unique<gpu::Buffer<float>>(T * cfg.head_dim);
+        pf.attn_out = std::make_unique<gpu::Buffer<float>>(T * cfg.attn_heads * cfg.head_dim);
+        pf.idx_k = std::make_unique<gpu::Buffer<float>>(T * cfg.idx_dim);
+        pf.moe_z = std::make_unique<gpu::Buffer<float>>(T * cfg.latent);
+        pf.moe_mixed = std::make_unique<gpu::Buffer<float>>(T * cfg.latent);
+        pf.moe_up = std::make_unique<gpu::Buffer<float>>(T * H);
+        pf.moe_logits = std::make_unique<gpu::Buffer<float>>(T * cfg.experts);
+        pf.moe_weights = std::make_unique<gpu::Buffer<float>>(T * cfg.top_k);
+        pf.moe_act_orig = std::make_unique<gpu::Buffer<float>>(T * cfg.top_k * 4096);
+        pf.moe_slots_orig = std::make_unique<gpu::Buffer<float>>(T * cfg.top_k * cfg.latent);
+        pf.shexp_act = std::make_unique<gpu::Buffer<float>>(T * 4096);
+        pf.shexp_out = std::make_unique<gpu::Buffer<float>>(T * H);
+        pf.d_tok_ids = std::make_unique<gpu::Buffer<unsigned>>(T);
+        pf.moe_ids = std::make_unique<gpu::Buffer<unsigned>>(T * cfg.top_k);
+        pf.counts = std::make_unique<gpu::Buffer<unsigned>>(cfg.experts);
+        pf.offsets = std::make_unique<gpu::Buffer<unsigned>>(cfg.experts + 1);
+        pf.cursors = std::make_unique<gpu::Buffer<unsigned>>(cfg.experts);
+        pf.sorted_orig_slot = std::make_unique<gpu::Buffer<unsigned>>(T * cfg.top_k);
+        pf.sorted_tok = std::make_unique<gpu::Buffer<unsigned>>(T * cfg.top_k);
+    }
+
+    void ensure_gdp_snaps(unsigned max_snaps) {
+        if (!gdp_snaps.empty() && gdp_snaps.begin()->second.cap >= max_snaps)
+            return;
+        gdp_snaps.clear();
+        for (const auto &[l, st] : gdp_state) {
+            GdpSnap sn;
+            sn.stride_mem = unsigned(st->memory.n);
+            sn.stride_hist = unsigned(st->history.n);
+            sn.cap = max_snaps;
+            sn.mem = std::make_unique<gpu::Buffer<float>>(size_t(max_snaps) * sn.stride_mem);
+            sn.hist = std::make_unique<gpu::Buffer<float>>(size_t(max_snaps) * sn.stride_hist);
+            gdp_snaps.emplace(l, std::move(sn));
+        }
+    }
+
+    void restore_gdp_snap(unsigned snap_idx) {
+        for (auto &[l, st] : gdp_state) {
+            const auto &sn = gdp_snaps.at(l);
+            gpu::check(STRIX_NANO_API(MemcpyAsync)(st->memory.p,
+                                                   sn.mem->p + size_t(snap_idx) * sn.stride_mem,
+                                                   size_t(sn.stride_mem) * sizeof(float),
+                                                   STRIX_NANO_API(MemcpyDeviceToDevice), stream));
+            gpu::check(STRIX_NANO_API(MemcpyAsync)(st->history.p,
+                                                   sn.hist->p + size_t(snap_idx) * sn.stride_hist,
+                                                   size_t(sn.stride_hist) * sizeof(float),
+                                                   STRIX_NANO_API(MemcpyDeviceToDevice), stream));
+        }
+    }
+
+    void launch_matmat_batched(const std::string &name, const float *X, float *Y, unsigned T, unsigned k,
+                               unsigned rows, float clamp = -1.f, bool reuse_x_bf16 = false) {
+        GgmlType type{};
+        const void *w = store.mat_ptr(name, type);
+#if !defined(__HIPCC__) && defined(STRIX_NANO_USE_CUBLAS)
+        if (T > 8) {
+            if (type == GgmlType::BF16) {
+                if (!reuse_x_bf16) {
+                    const size_t n = size_t(T) * k;
+                    const unsigned grid = unsigned(std::min<size_t>((n + 255) / 256, 65535));
+                    perf::f32_to_bf16_kernel<<<grid, 256, 0, stream>>>(X, pf.x_bf16->p, n);
+                }
+                cublas.gemm_bf16_f32(w, pf.x_bf16->p, Y, T, k, rows, clamp, stream);
+                return;
+            } else if (type == GgmlType::F32) {
+                cublas.gemm_f32(w, X, Y, T, k, rows, clamp, stream);
+                return;
+            }
+        }
+#else
+        (void)reuse_x_bf16;
+#endif
+        if (type == GgmlType::BF16)
+            perf::launch_matmat_bf16(w, X, Y, T, k, rows, clamp, stream);
+        else if (type == GgmlType::F32)
+            perf::launch_matmat_f32(w, X, Y, T, k, rows, clamp, stream);
+        else
+            throw std::runtime_error("unsupported batched matmat dtype for " + name);
+    }
+
+    void gdp_block_batch(unsigned l, unsigned T, bool save_snaps) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        perf::hc_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
+            pf.lanes->p, store.f32(p + "hc_attn_read.weight"), store.f32(p + "attn_norm.weight"), pf.x->p,
+            cfg.hidden, cfg.hc_count, cfg.rms_eps);
+
+        // Cast X once and reuse x_bf16 across all 6 projections!
+        bool x_cast = false;
+#if !defined(__HIPCC__) && defined(STRIX_NANO_USE_CUBLAS)
+        if (T > 8) {
+            const size_t n = size_t(T) * cfg.hidden;
+            perf::f32_to_bf16_kernel<<<unsigned(std::min<size_t>((n + 255) / 256, 65535)), 256, 0, stream>>>(
+                pf.x->p, pf.x_bf16->p, n);
+            x_cast = true;
+        }
+#endif
+        launch_matmat_batched(p + "attn_q.weight", pf.x->p, pf.gdp_q->p, T, cfg.hidden, cfg.gdp_heads * 128,
+                              -1.f, x_cast);
+        launch_matmat_batched(p + "attn_k.weight", pf.x->p, pf.gdp_k->p, T, cfg.hidden, cfg.gdp_heads * 384,
+                              -1.f, x_cast);
+        launch_matmat_batched(p + "attn_v.weight", pf.x->p, pf.gdp_v->p, T, cfg.hidden, cfg.gdp_heads * 192,
+                              -1.f, x_cast);
+        launch_matmat_batched(p + "ssm_beta.weight", pf.x->p, pf.gdp_beta->p, T, cfg.hidden,
+                              cfg.gdp_heads * 3, -1.f, x_cast);
+        launch_matmat_batched(p + "ssm_alpha.weight", pf.x->p, pf.gdp_decay->p, T, cfg.hidden, cfg.gdp_heads,
+                              -1.f, x_cast);
+        launch_matmat_batched(p + "attn_gate.weight", pf.x->p, pf.gdp_gate->p, T, cfg.hidden,
+                              cfg.gdp_heads * 64, -1.f, x_cast);
+
+        perf::pack_gdp_qkv_batch_kernel<<<dim3(cfg.gdp_heads, T), 256, 0, stream>>>(
+            pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p, store.f32(p + "ssm_conv1d.weight"), pf.gdp_beta->p,
+            pf.gdp_qkv->p, pf.gdp_taps->p, pf.gdp_beta_hr->p, cfg.gdp_heads);
+
+        auto &st = *gdp_state.at(l);
+        float *sm = nullptr, *sh = nullptr;
+        unsigned ssm = 0, ssh = 0;
+        if (save_snaps) {
+            auto &sn = gdp_snaps.at(l);
+            sm = sn.mem->p;
+            sh = sn.hist->p;
+            ssm = sn.stride_mem;
+            ssh = sn.stride_hist;
+        }
+        perf::gdp_recurrence_batch_kernel<128, 64, 3, 4><<<cfg.gdp_heads, 256, 0, stream>>>(
+            st.memory.p, st.history.p, pf.gdp_qkv->p, pf.gdp_taps->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
+            gdp_log_a.at(l)->p, store.f32(p + "ssm_dt.bias"), pf.gdp_gate->p,
+            store.f32(p + "ssm_norm.weight"), pf.gdp_out->p, T, sm, sh, ssm, ssh, -20.f, cfg.rms_eps, 1e-6f);
+
+        launch_matmat_batched(p + "attn_output.weight", pf.gdp_out->p, pf.y->p, T, cfg.gdp_heads * 64,
+                              cfg.hidden, -1.f, false);
+        perf::hc_write_add_batch_kernel<<<dim3((cfg.hidden + 255) / 256, T), 256, 0, stream>>>(
+            pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"), pf.y->p,
+            nullptr, cfg.hidden, cfg.hc_count);
+    }
+
+    void attn_block_batch(unsigned l, unsigned T, unsigned pos0) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        perf::hc_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
+            pf.lanes->p, store.f32(p + "hc_attn_read.weight"), store.f32(p + "attn_norm.weight"), pf.x->p,
+            cfg.hidden, cfg.hc_count, cfg.rms_eps);
+
+        bool x_cast = false;
+#if !defined(__HIPCC__) && defined(STRIX_NANO_USE_CUBLAS)
+        if (T > 8) {
+            const size_t n = size_t(T) * cfg.hidden;
+            perf::f32_to_bf16_kernel<<<unsigned(std::min<size_t>((n + 255) / 256, 65535)), 256, 0, stream>>>(
+                pf.x->p, pf.x_bf16->p, n);
+            x_cast = true;
+        }
+#endif
+        launch_matmat_batched(p + "attn_q.weight", pf.x->p, pf.attn_q->p, T, cfg.hidden,
+                              cfg.attn_heads * cfg.head_dim, -1.f, x_cast);
+        launch_matmat_batched(p + "attn_k.weight", pf.x->p, pf.attn_k->p, T, cfg.hidden, cfg.head_dim, -1.f,
+                              x_cast);
+        launch_matmat_batched(p + "attn_v.weight", pf.x->p, pf.attn_v->p, T, cfg.hidden, cfg.head_dim, -1.f,
+                              x_cast);
+        launch_matmat_batched(p + "indexer.attn_k.weight", pf.x->p, pf.idx_k->p, T, cfg.hidden, cfg.idx_dim,
+                              -1.f, x_cast);
+        perf::layernorm_batch_kernel<<<T, 256, 0, stream>>>(
+            pf.idx_k->p, pf.idx_k->p, store.f32(p + "indexer.k_norm.weight"),
+            store.f32(p + "indexer.k_norm.bias"), cfg.idx_dim, cfg.ln_eps);
+
+        auto &ac = *fast_attn_cache.at(l);
+        perf::attn_cache_append_batch_kernel<<<T, 96, 0, stream>>>(
+            ac.kv.p, ac.kv_scales.p, ac.index.p, ac.index_scales.p, pf.attn_k->p, pf.attn_v->p, pf.idx_k->p,
+            pos0, ac.d, ac.m);
+        perf::attn_prefill_dense_batch_kernel<<<dim3(cfg.attn_heads, T), 256, ac.d * sizeof(float), stream>>>(
+            ac.kv.p, ac.kv_scales.p, pf.attn_q->p, pf.attn_out->p, pos0, cfg.attn_heads, ac.d);
+        ac.used = std::max(ac.used, pos0 + T);
+
+        launch_matmat_batched(p + "attn_output.weight", pf.attn_out->p, pf.y->p, T,
+                              cfg.attn_heads * cfg.head_dim, cfg.hidden, -1.f, false);
+        perf::hc_write_add_batch_kernel<<<dim3((cfg.hidden + 255) / 256, T), 256, 0, stream>>>(
+            pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"), pf.y->p,
+            nullptr, cfg.hidden, cfg.hc_count);
+    }
+
+    void dense_ffn_batch(unsigned l, unsigned T) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        perf::hc_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
+            pf.lanes->p, store.f32(p + "hc_ffn_read.weight"), store.f32(p + "ffn_norm.weight"), pf.x->p,
+            cfg.hidden, cfg.hc_count, cfg.rms_eps);
+        launch_matmat_batched(p + "ffn_up.weight", pf.x->p, pf.dense_act->p, T, cfg.hidden, 12288,
+                              cfg.expert_clamp, false);
+        launch_matmat_batched(p + "ffn_down.weight", pf.dense_act->p, pf.y->p, T, 12288, cfg.hidden, -1.f,
+                              false);
+        perf::hc_write_add_batch_kernel<<<dim3((cfg.hidden + 255) / 256, T), 256, 0, stream>>>(
+            pf.lanes->p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"), pf.y->p,
+            nullptr, cfg.hidden, cfg.hc_count);
+    }
+
+    void moe_ffn_batch(unsigned l, unsigned T) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        perf::hc_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
+            pf.lanes->p, store.f32(p + "hc_ffn_read.weight"), store.f32(p + "ffn_norm.weight"), pf.x->p,
+            cfg.hidden, cfg.hc_count, cfg.rms_eps);
+
+        launch_matmat_batched(p + "ffn_gate_inp.weight", pf.shortcut->p, pf.moe_logits->p, T, cfg.hidden,
+                              cfg.experts, -1.f, false);
+        perf::route_fast_batch_kernel<<<T, 32, 0, stream>>>(
+            pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"), cfg.experts, cfg.top_k, pf.moe_ids->p,
+            pf.moe_weights->p);
+        launch_matmat_batched(p + "ffn_latent_down.weight", pf.shortcut->p, pf.moe_z->p, T, cfg.hidden,
+                              cfg.latent, -1.f, false);
+
+        const auto &up_exps = store.req(p + "ffn_up_exps.weight");
+        const auto &dn_exps = store.req(p + "ffn_down_exps.weight");
+        if (T <= 8) {
+            perf::launch_moe_b17_compact_slots(
+                up_exps.dev->p, dn_exps.dev->p, pf.moe_ids->p, pf.moe_weights->p, pf.moe_z->p,
+                pf.moe_act_orig->p, pf.moe_slots_orig->p, pf.moe_mixed->p,
+                store.f32(p + "ffn_routed_norm.weight"), T, cfg.latent, 4096, cfg.top_k, cfg.expert_clamp,
+                cfg.expert_scale, cfg.rms_eps, stream);
+        } else {
+            perf::launch_moe_b17_expert_batched(
+                up_exps.dev->p, dn_exps.dev->p, pf.moe_ids->p, pf.moe_weights->p, pf.moe_z->p,
+                pf.moe_act_orig->p, pf.moe_slots_orig->p, pf.moe_mixed->p,
+                store.f32(p + "ffn_routed_norm.weight"), pf.counts->p, pf.offsets->p, pf.cursors->p,
+                pf.sorted_orig_slot->p, pf.sorted_tok->p, T, cfg.experts, cfg.latent, 4096, cfg.top_k,
+                cfg.expert_clamp, cfg.expert_scale, cfg.rms_eps, stream);
+        }
+
+        launch_matmat_batched(p + "ffn_latent_up.weight", pf.moe_mixed->p, pf.moe_up->p, T, cfg.latent,
+                              cfg.hidden, -1.f, false);
+        launch_matmat_batched(p + "ffn_up_shexp.weight", pf.x->p, pf.shexp_act->p, T, cfg.hidden, 4096,
+                              cfg.expert_clamp, false);
+        launch_matmat_batched(p + "ffn_down_shexp.weight", pf.shexp_act->p, pf.shexp_out->p, T, 4096,
+                              cfg.hidden, -1.f, false);
+        perf::hc_write_add_batch_kernel<<<dim3((cfg.hidden + 255) / 256, T), 256, 0, stream>>>(
+            pf.lanes->p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"),
+            pf.moe_up->p, pf.shexp_out->p, cfg.hidden, cfg.hc_count);
+    }
+
+    // Batched forward over T tokens starting at position pos0.
+    // Input tokens can come from host pointer (tok_ids_host) or already be in pf.d_tok_ids->p.
+    // Leaves last token's normed hidden state in x_buf.p (and all T hidden states in pf.h_all->p).
+    void forward_batch(const unsigned *tok_ids_host, unsigned T, unsigned pos0, bool save_gdp_snaps = false) {
+        ensure_prefill_scratch(T);
+        if (tok_ids_host) {
+            gpu::check(STRIX_NANO_API(MemcpyAsync)(pf.d_tok_ids->p, tok_ids_host, T * sizeof(unsigned),
+                                                   STRIX_NANO_API(MemcpyHostToDevice), stream));
+        }
+        const auto &emb = store.req("token_embd.weight");
+        perf::embed_replicate_batch_kernel<<<T, 256, 0, stream>>>(
+            reinterpret_cast<const std::uint16_t *>(emb.dev->p), pf.d_tok_ids->p, pf.lanes->p, T, cfg.hidden,
+            cfg.hc_count);
+
+        for (unsigned l = 0; l < cfg.n_layers; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            const bool has_moe = store.map.count(p + "ffn_up_exps.weight") != 0;
+            if (has_moe && store.map.count(p + "hc_moe_read.weight")) {
+                perf::hc_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
+                    pf.lanes->p, store.f32(p + "hc_moe_read.weight"), store.f32(p + "ffn_pre_exp_norm.weight"),
+                    pf.shortcut->p, cfg.hidden, cfg.hc_count, cfg.rms_eps);
+            }
+            if (gdp_state.count(l))
+                gdp_block_batch(l, T, save_gdp_snaps);
+            else if (fast_attn_cache.count(l))
+                attn_block_batch(l, T, pos0);
+            if (store.map.count(p + "ffn_up.weight"))
+                dense_ffn_batch(l, T);
+            else if (has_moe)
+                moe_ffn_batch(l, T);
+        }
+        if (save_gdp_snaps) {
+            for (unsigned t = 0; t < T; ++t) {
+                hc_read_kernel<<<(cfg.hidden + 255) / 256, 256, 0, stream>>>(
+                    pf.lanes->p + size_t(t) * cfg.hc_count * cfg.hidden, store.f32("hc_head_read.weight"),
+                    pf.h_raw_all->p + size_t(t) * cfg.hidden, cfg.hidden, cfg.hc_count);
+            }
+        } else {
+            for (unsigned t = 0; t < T; ++t) {
+                hc_read_kernel<<<(cfg.hidden + 255) / 256, 256, 0, stream>>>(
+                    pf.lanes->p + size_t(t) * cfg.hc_count * cfg.hidden, store.f32("hc_head_read.weight"),
+                    pf.h_raw_all->p + size_t(t) * cfg.hidden, cfg.hidden, cfg.hc_count);
+            }
+        }
+        perf::hc_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
+            pf.lanes->p, store.f32("hc_head_read.weight"), store.f32("output_norm.weight"), pf.h_all->p,
+            cfg.hidden, cfg.hc_count, cfg.rms_eps);
+        // Copy last token's hidden state to x_buf for single-token argmax_logits / MTP prev_h
+        gpu::check(STRIX_NANO_API(MemcpyAsync)(x_buf.p, pf.h_all->p + size_t(T - 1) * cfg.hidden,
+                                               cfg.hidden * sizeof(float),
+                                               STRIX_NANO_API(MemcpyDeviceToDevice), stream));
+    }
+
+    // Device-only argmax for an arbitrary hidden state vector `h` -> writes *out_id.
+    void argmax_to_device(const float *h, unsigned *out_id, float *out_val = nullptr) {
+        const auto &out_w = store.req("output.weight");
+        gpu::check(STRIX_NANO_API(MemsetAsync)(bad_flag.p, 0, sizeof(unsigned), stream));
+        perf::argmax_bf16_partial_kernel<8><<<argmax_blocks, 256, 0, stream>>>(
+            reinterpret_cast<const std::uint16_t *>(out_w.dev->p), h, d_part_val.p, d_part_id.p, bad_flag.p,
+            cfg.hidden, cfg.vocab);
+        perf::argmax_final_kernel<<<1, 256, 0, stream>>>(d_part_val.p, d_part_id.p, argmax_blocks, out_id,
+                                                         out_val ? out_val : d_best_val.p);
+    }
+
+    // Batched argmax over M <= 4 hidden states (reads output.weight ONCE!).
+    void argmax_batch(const float *h_batch, unsigned M, unsigned *out_ids_host, bool &all_finite) {
+        const auto &out_w = store.req("output.weight");
+        gpu::check(STRIX_NANO_API(MemsetAsync)(bad_flag.p, 0, sizeof(unsigned), stream));
+        perf::argmax_bf16_batch_partial_kernel<8, 4><<<argmax_blocks, 256, 0, stream>>>(
+            reinterpret_cast<const std::uint16_t *>(out_w.dev->p), h_batch, d_batch_part_val.p,
+            d_batch_part_id.p, bad_flag.p, M, cfg.hidden, cfg.vocab);
+        perf::argmax_batch_final_kernel<<<M, 256, 0, stream>>>(d_batch_part_val.p, d_batch_part_id.p,
+                                                               argmax_blocks, d_batch_best_id.p,
+                                                               d_batch_best_val.p);
+        unsigned bad = 0;
+        gpu::check(STRIX_NANO_API(MemcpyAsync)(out_ids_host, d_batch_best_id.p, M * sizeof(unsigned),
+                                               STRIX_NANO_API(MemcpyDeviceToHost), stream));
+        gpu::check(STRIX_NANO_API(MemcpyAsync)(&bad, bad_flag.p, sizeof(unsigned),
+                                               STRIX_NANO_API(MemcpyDeviceToHost), stream));
+        gpu::check(STRIX_NANO_API(StreamSynchronize)(stream));
+        all_finite = (bad == 0);
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -1251,9 +1629,11 @@ void print_usage(const char *prog) {
               << "  --no-graph                Disable CUDA Graph capture/replay for decode\n"
               << "  --legacy-kernels          Use baseline gpu_rows kernels for A/B comparison\n"
               << "  --sync-load               Use single-threaded sync shard upload for A/B\n"
-              << "  --prefill-chunk <N>       Chunk size for batched prefill (default: 64)\n"
+              << "  --prefill-chunk <N>       Chunk size for batched prefill (default: 256; 1=ref)\n"
               << "  --mtp <path>              Optional MTP drafter GGUF (loads blk.40.* only)\n"
               << "  --mtp-draft <K>           MTP speculative draft depth (default: 0)\n"
+              << "  --mtp-h-first             Concat [h; emb] instead of [emb; h] in MTP eh_proj\n"
+              << "  --mtp-pre-norm            Feed pre-output_norm hc_head_read to MTP hnorm\n"
               << "  --device <idx>            GPU device index (default: 0)\n";
 }
 
@@ -1265,7 +1645,8 @@ int main(int argc, char **argv) try {
     std::string model_dir, bench_shard, mtp_path;
     std::string prompt_ids_str = "1";
     bool validate_only = false, use_graph = true, use_fast = true, sync_load = false;
-    unsigned max_tokens = 16, ctx = 4096, vocab_tile = 4096, prefill_chunk = 64, mtp_draft = 0;
+    bool mtp_h_first = false, mtp_pre_norm = false;
+    unsigned max_tokens = 16, ctx = 4096, vocab_tile = 4096, prefill_chunk = 256, mtp_draft = 0;
     int device = 0;
 
     for (int i = 1; i < argc; ++i) {
@@ -1303,6 +1684,10 @@ int main(int argc, char **argv) try {
             mtp_path = next();
         else if (a == "--mtp-draft")
             mtp_draft = unsigned(std::stoul(next()));
+        else if (a == "--mtp-h-first")
+            mtp_h_first = true;
+        else if (a == "--mtp-pre-norm")
+            mtp_pre_norm = true;
         else if (a == "--device")
             device = std::stoi(next());
         else if (a == "-h" || a == "--help") {
@@ -1386,6 +1771,8 @@ int main(int argc, char **argv) try {
             std::make_unique<mtp::MtpDrafter<GgufSet, ResidentStore, ModelConfig>>(set.cfg, ctx, 40);
         runner.mtp_drafter->load(mtp_path);
     }
+    if (use_fast && prefill_chunk > 1)
+        runner.ensure_prefill_scratch(std::max(prefill_chunk, mtp_draft + 1));
     gpu::check(STRIX_NANO_API(DeviceSynchronize)());
     double load_s = std::chrono::duration<double>(Clock::now() - t0).count();
 
@@ -1405,13 +1792,80 @@ int main(int argc, char **argv) try {
     if (prompt.empty())
         prompt.push_back(set.cfg.bos_id);
 
+    if (mtp_draft > 4)
+        throw std::invalid_argument("--mtp-draft must be in [0, 4]");
+    const bool use_mtp = (mtp_draft > 0 && runner.mtp_drafter != nullptr);
+
     auto p0 = Clock::now();
     unsigned pos = 0;
-    for (unsigned id : prompt) {
-        runner.forward_token(id, pos++, false);
+    const unsigned chunk = std::max(1U, prefill_chunk);
+    if (use_fast && chunk > 1 && prompt.size() > 1) {
+        const size_t n_prompt = prompt.size();
+        for (size_t off = 0; off < n_prompt; off += chunk) {
+            const unsigned t = unsigned(std::min<size_t>(chunk, n_prompt - off));
+            runner.forward_batch(prompt.data() + off, t, pos, false);
+            if (use_mtp) {
+                // Populate MTP drafter's attn_cache for prompt pairs (emb(P[pos+i+1]), h[pos+i])
+                const auto &emb = runner.store.req("token_embd.weight");
+                const float *h_src = mtp_pre_norm ? runner.pf.h_raw_all->p : runner.pf.h_all->p;
+                for (unsigned i = 0; i + 1 < t; ++i) {
+                    const unsigned mpos = pos + i;
+                    const unsigned next_tok = prompt[off + i + 1];
+                    gpu::check(STRIX_NANO_API(MemcpyAsync)(runner.d_token_id.p, &next_tok, sizeof(unsigned),
+                                                           STRIX_NANO_API(MemcpyHostToDevice), runner.stream));
+                    gpu::check(STRIX_NANO_API(MemcpyAsync)(runner.d_mtp_pos.p, &mpos, sizeof(unsigned),
+                                                           STRIX_NANO_API(MemcpyHostToDevice), runner.stream));
+                    perf::embed_replicate_device_kernel<<<(set.cfg.hidden + 255) / 256, 256, 0, runner.stream>>>(
+                        reinterpret_cast<const std::uint16_t *>(emb.dev->p), runner.d_token_id.p,
+                        runner.mtp_emb_buf.p, nullptr, set.cfg.hidden, 0);
+                    runner.mtp_drafter->draft_step(runner.mtp_emb_buf.p,
+                                                   h_src + size_t(i) * set.cfg.hidden,
+                                                   runner.d_mtp_pos.p, runner.mtp_h_out.p, runner.stream,
+                                                   mtp_h_first);
+                }
+            }
+            pos += t;
+        }
+    } else {
+        for (size_t i = 0; i < prompt.size(); ++i) {
+            if (use_mtp && i > 0) {
+                // Save previous token's hidden state in mtp_prev_h, then feed (emb(prompt[i]), prev_h) at pos-1
+                const unsigned mpos = pos - 1;
+                const unsigned cur_tok = prompt[i];
+                gpu::check(STRIX_NANO_API(MemcpyAsync)(runner.d_token_id.p, &cur_tok, sizeof(unsigned),
+                                                       STRIX_NANO_API(MemcpyHostToDevice), runner.stream));
+                gpu::check(STRIX_NANO_API(MemcpyAsync)(runner.d_mtp_pos.p, &mpos, sizeof(unsigned),
+                                                       STRIX_NANO_API(MemcpyHostToDevice), runner.stream));
+                const auto &emb = runner.store.req("token_embd.weight");
+                perf::embed_replicate_device_kernel<<<(set.cfg.hidden + 255) / 256, 256, 0, runner.stream>>>(
+                    reinterpret_cast<const std::uint16_t *>(emb.dev->p), runner.d_token_id.p,
+                    runner.mtp_emb_buf.p, nullptr, set.cfg.hidden, 0);
+                runner.mtp_drafter->draft_step(runner.mtp_emb_buf.p, runner.mtp_prev_h.p, runner.d_mtp_pos.p,
+                                               runner.mtp_h_out.p, runner.stream);
+            }
+            runner.forward_token(prompt[i], pos++, false);
+            if (use_mtp) {
+                gpu::check(STRIX_NANO_API(MemcpyAsync)(runner.mtp_prev_h.p, runner.x_buf.p,
+                                                       set.cfg.hidden * sizeof(float),
+                                                       STRIX_NANO_API(MemcpyDeviceToDevice), runner.stream));
+            }
+        }
     }
     bool finite = true;
     unsigned next_id = runner.argmax_logits(finite);
+    if (use_mtp) {
+        const float *h_last =
+            mtp_pre_norm ? (runner.pf.h_raw_all->p + size_t(std::min<size_t>(chunk, prompt.size()) - 1) *
+                                                         set.cfg.hidden)
+                         : runner.x_buf.p;
+        if (use_fast && chunk > 1 && prompt.size() > 1) {
+            const unsigned last_t = unsigned(((prompt.size() - 1) % chunk));
+            h_last = (mtp_pre_norm ? runner.pf.h_raw_all->p : runner.pf.h_all->p) +
+                     size_t(last_t) * set.cfg.hidden;
+        }
+        gpu::check(STRIX_NANO_API(MemcpyAsync)(runner.mtp_prev_h.p, h_last, set.cfg.hidden * sizeof(float),
+                                               STRIX_NANO_API(MemcpyDeviceToDevice), runner.stream));
+    }
     gpu::check(STRIX_NANO_API(StreamSynchronize)(runner.stream));
     double prefill_s = std::chrono::duration<double>(Clock::now() - p0).count();
     if (!finite) {
@@ -1421,24 +1875,109 @@ int main(int argc, char **argv) try {
 
     std::vector<unsigned> generated;
     generated.push_back(next_id);
-    if (mtp_draft > 0 && runner.mtp_drafter) {
-        std::cout << "Note: MTP drafter loaded (blk.40.*); speculative draft_step hook ready (depth="
-                  << mtp_draft << ").\n";
-    }
+    size_t mtp_rounds = 0, mtp_drafted = 0, mtp_accepted = 0;
     auto d0 = Clock::now();
-    for (unsigned step = 1; step < max_tokens && next_id != set.cfg.eos_id; ++step) {
-        if (use_fast && use_graph) {
-            runner.forward_token(next_id, pos++, true);
-            next_id = runner.read_device_argmax(finite);
-        } else {
-            runner.forward_token(next_id, pos++, false);
-            next_id = runner.argmax_logits(finite);
+    if (use_mtp) {
+        runner.ensure_prefill_scratch(mtp_draft + 1);
+        runner.ensure_gdp_snaps(mtp_draft + 1);
+        const auto &emb = runner.store.req("token_embd.weight");
+        const auto *emb_p = reinterpret_cast<const std::uint16_t *>(emb.dev->p);
+        unsigned h_draft[4]{};
+        unsigned h_target[5]{};
+
+        while (generated.size() < max_tokens && next_id != set.cfg.eos_id) {
+            const unsigned remaining = unsigned(max_tokens - generated.size());
+            const unsigned K = std::min(mtp_draft, remaining > 0 ? remaining - 1 : 0U);
+            if (K == 0) {
+                runner.forward_token(next_id, pos++, false);
+                next_id = runner.argmax_logits(finite);
+                if (!finite) {
+                    std::cerr << "ERROR: non-finite logits on final MTP token\n";
+                    return 3;
+                }
+                generated.push_back(next_id);
+                break;
+            }
+
+            // 1. Draft K tokens on device (ZERO host syncs between draft steps!)
+            gpu::check(STRIX_NANO_API(MemcpyAsync)(runner.d_token_id.p, &next_id, sizeof(unsigned),
+                                                   STRIX_NANO_API(MemcpyHostToDevice), runner.stream));
+            const float *prev_h_ptr = runner.mtp_prev_h.p;
+            for (unsigned k = 0; k < K; ++k) {
+                const unsigned mpos = pos - 1 + k;
+                const unsigned *tok_ptr = (k == 0) ? runner.d_token_id.p : (runner.d_draft_ids.p + (k - 1));
+                gpu::check(STRIX_NANO_API(MemcpyAsync)(runner.d_mtp_pos.p, &mpos, sizeof(unsigned),
+                                                       STRIX_NANO_API(MemcpyHostToDevice), runner.stream));
+                perf::embed_replicate_device_kernel<<<(set.cfg.hidden + 255) / 256, 256, 0, runner.stream>>>(
+                    emb_p, tok_ptr, runner.mtp_emb_buf.p, nullptr, set.cfg.hidden, 0);
+                runner.mtp_drafter->draft_step(runner.mtp_emb_buf.p, prev_h_ptr, runner.d_mtp_pos.p,
+                                               runner.mtp_h_out.p, runner.stream, mtp_h_first);
+                runner.argmax_to_device(runner.mtp_h_out.p, runner.d_draft_ids.p + k);
+                prev_h_ptr = runner.mtp_h_out.p;
+            }
+
+            // 2. Build verify batch V = [next_id, draft[0..K-1]] directly on device
+            gpu::check(STRIX_NANO_API(MemcpyAsync)(runner.pf.d_tok_ids->p, &next_id, sizeof(unsigned),
+                                                   STRIX_NANO_API(MemcpyHostToDevice), runner.stream));
+            gpu::check(STRIX_NANO_API(MemcpyAsync)(runner.pf.d_tok_ids->p + 1, runner.d_draft_ids.p,
+                                                   K * sizeof(unsigned), STRIX_NANO_API(MemcpyDeviceToDevice),
+                                                   runner.stream));
+            // 3. Verify all K+1 tokens in ONE batched target forward pass (with GDP snapshots!)
+            runner.forward_batch(nullptr, K + 1, pos, true);
+            // 4. Batched vocab argmax (reads output.weight ONCE for all K+1 tokens!)
+            gpu::check(STRIX_NANO_API(MemcpyAsync)(h_draft, runner.d_draft_ids.p, K * sizeof(unsigned),
+                                                   STRIX_NANO_API(MemcpyDeviceToHost), runner.stream));
+            runner.argmax_batch(runner.pf.h_all->p, K + 1, h_target, finite);
+            if (!finite) {
+                std::cerr << "ERROR: non-finite logits during MTP verify\n";
+                return 3;
+            }
+
+            // 5. Exact greedy prefix acceptance
+            unsigned accepted = 0;
+            while (accepted < K && h_target[accepted] == h_draft[accepted])
+                ++accepted;
+
+            ++mtp_rounds;
+            mtp_drafted += K;
+            mtp_accepted += accepted;
+
+            for (unsigned i = 0; i < accepted && generated.size() < max_tokens; ++i) {
+                generated.push_back(h_draft[i]);
+                if (h_draft[i] == set.cfg.eos_id) {
+                    next_id = set.cfg.eos_id;
+                    break;
+                }
+            }
+            if (next_id != set.cfg.eos_id && generated.size() < max_tokens) {
+                next_id = h_target[accepted];
+                generated.push_back(next_id);
+            }
+
+            // 6. Commit/rollback GDP state & advance position
+            if (accepted < K)
+                runner.restore_gdp_snap(accepted);
+            const float *hv_src = mtp_pre_norm ? runner.pf.h_raw_all->p : runner.pf.h_all->p;
+            gpu::check(STRIX_NANO_API(MemcpyAsync)(
+                runner.mtp_prev_h.p, hv_src + size_t(accepted) * set.cfg.hidden,
+                set.cfg.hidden * sizeof(float), STRIX_NANO_API(MemcpyDeviceToDevice), runner.stream));
+            pos += accepted + 1;
         }
-        if (!finite) {
-            std::cerr << "ERROR: non-finite logits at step " << step << "\n";
-            return 3;
+    } else {
+        for (unsigned step = 1; step < max_tokens && next_id != set.cfg.eos_id; ++step) {
+            if (use_fast && use_graph) {
+                runner.forward_token(next_id, pos++, true);
+                next_id = runner.read_device_argmax(finite);
+            } else {
+                runner.forward_token(next_id, pos++, false);
+                next_id = runner.argmax_logits(finite);
+            }
+            if (!finite) {
+                std::cerr << "ERROR: non-finite logits at step " << step << "\n";
+                return 3;
+            }
+            generated.push_back(next_id);
         }
-        generated.push_back(next_id);
     }
     gpu::check(STRIX_NANO_API(StreamSynchronize)(runner.stream));
     double decode_s = std::chrono::duration<double>(Clock::now() - d0).count();
@@ -1448,6 +1987,12 @@ int main(int argc, char **argv) try {
     if (generated.size() > 1)
         std::cout << "Decode: " << (generated.size() - 1) << " tok in " << decode_s << " s ("
                   << (double(generated.size() - 1) / std::max(decode_s, 1e-9)) << " tok/s)\n";
+    if (use_mtp && mtp_rounds > 0) {
+        std::cout << "MTP: K=" << mtp_draft << " rounds=" << mtp_rounds << " drafted=" << mtp_drafted
+                  << " accepted=" << mtp_accepted << " ("
+                  << (100.0 * double(mtp_accepted) / std::max<size_t>(1, mtp_drafted)) << "%) avg_tok/round="
+                  << (double(mtp_accepted + mtp_rounds) / double(mtp_rounds)) << "\n";
+    }
     std::cout << "Token IDs:";
     for (unsigned id : generated)
         std::cout << " " << id;
