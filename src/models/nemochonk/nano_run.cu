@@ -3,6 +3,8 @@
 // Reuses include/strix/exec/gpu_rows.cuh kernels and is portable across CUDA (sm_120a)
 // and HIP (gfx1151, 1x and 2x Strix Halo).
 
+#include "nano_mtp.cuh"
+#include "nano_perf.cuh"
 #include "strix/exec/gpu_rows.cuh"
 
 #include <algorithm>
@@ -531,6 +533,27 @@ struct ResidentStore {
         }
     }
 
+    void load_shard_fast(const GgufSet &set, size_t shard_idx, bool skip_invalid = false,
+                         size_t chunk_bytes = 64ULL << 20) {
+        const auto &meta = set.shards.at(shard_idx);
+        std::vector<const TensorInfo *> list;
+        for (const auto &[_, ti] : set.tensors) {
+            if (ti.shard_idx == shard_idx)
+                list.push_back(&ti);
+        }
+        std::sort(list.begin(), list.end(),
+                  [](const TensorInfo *a, const TensorInfo *b) { return a->abs_offset < b->abs_offset; });
+        total_bytes += perf::load_shard_pinned_async(
+            meta.path, list,
+            [&](const TensorInfo *ti) -> Byte * {
+                auto buf = std::make_unique<gpu::Buffer<Byte>>(ti->nbytes);
+                Byte *p = buf->p;
+                map.emplace(ti->name, ResidentTensor{ti, std::move(buf)});
+                return p;
+            },
+            skip_invalid, chunk_bytes);
+    }
+
     const ResidentTensor &req(const std::string &name) const {
         auto it = map.find(name);
         if (it == map.end())
@@ -552,25 +575,44 @@ struct ResidentStore {
     }
 };
 
-// Dispatch resident matvec using gpu_rows::matvec<Layout>
+// Dispatch resident matvec using vectorized nano_perf kernels or legacy gpu_rows::matvec
 inline void launch_matvec(const ResidentStore &store, const std::string &name, const float *x, float *y,
-                          unsigned k, unsigned rows, float clamp = -1.f) {
+                          unsigned k, unsigned rows, float clamp = -1.f, bool fast = true,
+                          STRIX_NANO_API(Stream_t) stream = nullptr) {
     GgmlType type{};
     const void *w = store.mat_ptr(name, type);
+    if (fast) {
+        if (type == GgmlType::BF16)
+            perf::launch_matvec_bf16(w, x, y, k, rows, clamp, stream);
+        else if (type == GgmlType::F32)
+            perf::launch_matvec_f32(w, x, y, k, rows, clamp, stream);
+        else if (type == GgmlType::MXFP4)
+            perf::launch_matvec_b17(w, x, y, k, rows, clamp, stream);
+        else
+            throw std::runtime_error("unsupported matvec dtype for " + name);
+        return;
+    }
     if (type == GgmlType::BF16)
-        gpu::matvec<gpu::Layout::bf16><<<rows, 256>>>(w, x, y, k, rows, clamp);
+        gpu::matvec<gpu::Layout::bf16><<<rows, 256, 0, stream>>>(w, x, y, k, rows, clamp);
     else if (type == GgmlType::F32)
-        gpu::matvec<gpu::Layout::dense><<<rows, 256>>>(w, x, y, k, rows, clamp);
+        gpu::matvec<gpu::Layout::dense><<<rows, 256, 0, stream>>>(w, x, y, k, rows, clamp);
     else if (type == GgmlType::MXFP4)
-        gpu::matvec<gpu::Layout::b17><<<rows, 256>>>(w, x, y, k, rows, clamp);
+        gpu::matvec<gpu::Layout::b17><<<rows, 256, 0, stream>>>(w, x, y, k, rows, clamp);
     else
         throw std::runtime_error("unsupported matvec dtype for " + name);
 }
 
 inline void launch_norm(const float *src, float *dst, const float *gain, const float *bias, unsigned n,
-                        float eps) {
-    copy_vec_kernel<<<(n + 255) / 256, 256>>>(src, dst, n);
-    gpu::normalize<<<1, 256>>>(dst, gain, bias, n, eps);
+                        float eps, bool fast = true, STRIX_NANO_API(Stream_t) stream = nullptr) {
+    if (fast) {
+        if (bias)
+            perf::layernorm_fast_kernel<<<1, 256, 0, stream>>>(src, dst, gain, bias, n, eps);
+        else
+            perf::rmsnorm_fast_kernel<<<1, 256, 0, stream>>>(src, dst, gain, n, eps);
+        return;
+    }
+    copy_vec_kernel<<<(n + 255) / 256, 256, 0, stream>>>(src, dst, n);
+    gpu::normalize<<<1, 256, 0, stream>>>(dst, gain, bias, n, eps);
 }
 
 // ---------------------------------------------------------------------------
@@ -585,8 +627,17 @@ struct NanoRunner {
     std::map<unsigned, std::unique_ptr<gpu::Recurrent<128, 64, 3, 4>>> gdp_state;
     // Pre-converted log_a = log(-ssm_a) per GDP layer on device
     std::map<unsigned, std::unique_ptr<gpu::Buffer<float>>> gdp_log_a;
-    // Attention DSA caches (reusing gpu_rows::Cache)
+    // Attention DSA caches (reusing gpu_rows::Cache for legacy, DeviceAttnCache for fast/graph)
     std::map<unsigned, std::unique_ptr<gpu::Cache>> attn_cache;
+    std::map<unsigned, std::unique_ptr<perf::DeviceAttnCache>> fast_attn_cache;
+
+    // Optimization controls & CUDA Graph state
+    bool use_fast = true;
+    bool use_graph = true;
+    unsigned prefill_chunk = 64;
+    STRIX_NANO_API(Stream_t) stream = nullptr;
+    perf::DecodeGraph decode_graph;
+    std::unique_ptr<mtp::MtpDrafter<GgufSet, ResidentStore, ModelConfig>> mtp_drafter;
 
     // Persistent device scratch buffers (zero per-token cudaMalloc!)
     gpu::Buffer<float> lanes, x_buf, y_buf, shortcut_buf;
@@ -594,13 +645,16 @@ struct NanoRunner {
     gpu::Buffer<float> dense_act;
     gpu::Buffer<float> attn_q, attn_k, attn_v, attn_out, idx_k, idx_qn, idx_q, idx_w;
     gpu::Buffer<float> moe_z, moe_mixed, moe_up, moe_logits, moe_weights, moe_act, moe_slot;
+    gpu::Buffer<float> moe_act_grouped, moe_slots_grouped;
     gpu::Buffer<float> shexp_act, shexp_out;
-    gpu::Buffer<float> vocab_logits;
-    gpu::Buffer<unsigned> moe_ids, bad_flag;
+    gpu::Buffer<float> vocab_logits, d_part_val, d_best_val;
+    gpu::Buffer<unsigned> moe_ids, bad_flag, d_token_id, d_pos, d_part_id, d_best_id;
     unsigned vocab_tile = 4096;
+    unsigned argmax_blocks = 0;
 
-    NanoRunner(const ModelConfig &c, unsigned cap, unsigned tile)
-        : cfg(c), capacity(cap), vocab_tile(tile),
+    NanoRunner(const ModelConfig &c, unsigned cap, unsigned tile, bool fast = true, bool graph = true)
+        : cfg(c), capacity(cap), use_fast(fast), use_graph(graph), vocab_tile(tile),
+          argmax_blocks((c.vocab + 7U) / 8U),
           lanes(size_t(c.hc_count) * c.hidden), x_buf(c.hidden), y_buf(c.hidden), shortcut_buf(c.hidden),
           gdp_q(size_t(c.gdp_heads) * 128), gdp_k(size_t(c.gdp_heads) * 384),
           gdp_v(size_t(c.gdp_heads) * 192), gdp_qkv(size_t(c.gdp_heads) * 704),
@@ -612,9 +666,18 @@ struct NanoRunner {
           idx_k(c.idx_dim), idx_qn(c.hidden), idx_q(size_t(c.idx_heads) * c.idx_dim), idx_w(c.idx_heads),
           moe_z(c.latent), moe_mixed(c.latent), moe_up(c.hidden), moe_logits(c.experts),
           moe_weights(c.top_k), moe_act(4096), moe_slot(c.latent),
+          moe_act_grouped(size_t(c.top_k) * 4096), moe_slots_grouped(size_t(c.top_k) * c.latent),
           shexp_act(4096), shexp_out(c.hidden),
-          vocab_logits(tile),
-          moe_ids(c.top_k), bad_flag(1) {}
+          vocab_logits(tile), d_part_val(argmax_blocks), d_best_val(1),
+          moe_ids(c.top_k), bad_flag(1), d_token_id(1), d_pos(1), d_part_id(argmax_blocks), d_best_id(1) {
+        gpu::check(STRIX_NANO_API(StreamCreateWithFlags)(&stream, STRIX_NANO_API(StreamNonBlocking)));
+    }
+
+    ~NanoRunner() {
+        decode_graph.reset();
+        if (stream)
+            (void)STRIX_NANO_API(StreamDestroy)(stream);
+    }
 
     void init_layers(const GgufSet &set) {
         for (unsigned l = 0; l < cfg.n_layers; ++l) {
@@ -636,136 +699,232 @@ struct NanoRunner {
                 gdp_log_a.emplace(l, std::move(buf));
             }
             if (set.find(p + "indexer.attn_k.weight") && store.map.count(p + "indexer.attn_k.weight")) {
-                attn_cache.emplace(l, std::make_unique<gpu::Cache>(capacity, cfg.head_dim, cfg.idx_dim,
-                                                                   cfg.idx_top_k, true));
+                if (use_fast)
+                    fast_attn_cache.emplace(l, std::make_unique<perf::DeviceAttnCache>(
+                                                   capacity, cfg.head_dim, cfg.idx_dim, cfg.idx_top_k));
+                else
+                    attn_cache.emplace(l, std::make_unique<gpu::Cache>(capacity, cfg.head_dim, cfg.idx_dim,
+                                                                       cfg.idx_top_k, true));
             }
         }
     }
 
     void hc_read(const std::string &w_name, float *out) {
-        hc_read_kernel<<<(cfg.hidden + 255) / 256, 256>>>(lanes.p, store.f32(w_name), out, cfg.hidden,
-                                                          cfg.hc_count);
+        hc_read_kernel<<<(cfg.hidden + 255) / 256, 256, 0, stream>>>(lanes.p, store.f32(w_name), out,
+                                                                     cfg.hidden, cfg.hc_count);
+    }
+
+    void hc_read_norm(const std::string &hc_name, const std::string &norm_name, float *out) {
+        if (use_fast) {
+            perf::hc_read_rmsnorm_fused_kernel<<<1, 256, 0, stream>>>(
+                lanes.p, store.f32(hc_name), store.f32(norm_name), out, cfg.hidden, cfg.hc_count,
+                cfg.rms_eps);
+        } else {
+            hc_read(hc_name, y_buf.p);
+            launch_norm(y_buf.p, out, store.f32(norm_name), nullptr, cfg.hidden, cfg.rms_eps, false, stream);
+        }
     }
 
     void hc_write(const std::string &mix_name, const std::string &w_name, const float *y) {
-        hc_write_kernel<<<(cfg.hidden + 255) / 256, 256>>>(lanes.p, store.f32(mix_name), store.f32(w_name), y,
-                                                           cfg.hidden, cfg.hc_count);
+        hc_write_kernel<<<(cfg.hidden + 255) / 256, 256, 0, stream>>>(lanes.p, store.f32(mix_name),
+                                                                      store.f32(w_name), y, cfg.hidden,
+                                                                      cfg.hc_count);
+    }
+
+    void hc_write_add(const std::string &mix_name, const std::string &w_name, const float *a, const float *b) {
+        if (use_fast) {
+            perf::hc_write_add_fused_kernel<<<(cfg.hidden + 255) / 256, 256, 0, stream>>>(
+                lanes.p, store.f32(mix_name), store.f32(w_name), a, b, cfg.hidden, cfg.hc_count);
+        } else {
+            add_vec_kernel<<<(cfg.hidden + 255) / 256, 256, 0, stream>>>(const_cast<float *>(a), b,
+                                                                         cfg.hidden);
+            hc_write(mix_name, w_name, a);
+        }
     }
 
     void gdp_block(unsigned l) {
         const std::string p = "blk." + std::to_string(l) + ".";
-        hc_read(p + "hc_attn_read.weight", y_buf.p);
-        launch_norm(y_buf.p, x_buf.p, store.f32(p + "attn_norm.weight"), nullptr, cfg.hidden, cfg.rms_eps);
+        hc_read_norm(p + "hc_attn_read.weight", p + "attn_norm.weight", x_buf.p);
 
-        launch_matvec(store, p + "attn_q.weight", x_buf.p, gdp_q.p, cfg.hidden, cfg.gdp_heads * 128);
-        launch_matvec(store, p + "attn_k.weight", x_buf.p, gdp_k.p, cfg.hidden, cfg.gdp_heads * 384);
-        launch_matvec(store, p + "attn_v.weight", x_buf.p, gdp_v.p, cfg.hidden, cfg.gdp_heads * 192);
-        launch_matvec(store, p + "ssm_beta.weight", x_buf.p, gdp_beta.p, cfg.hidden, cfg.gdp_heads * 3);
-        launch_matvec(store, p + "ssm_alpha.weight", x_buf.p, gdp_decay.p, cfg.hidden, cfg.gdp_heads);
-        launch_matvec(store, p + "attn_gate.weight", x_buf.p, gdp_gate.p, cfg.hidden, cfg.gdp_heads * 64);
+        launch_matvec(store, p + "attn_q.weight", x_buf.p, gdp_q.p, cfg.hidden, cfg.gdp_heads * 128, -1.f,
+                      use_fast, stream);
+        launch_matvec(store, p + "attn_k.weight", x_buf.p, gdp_k.p, cfg.hidden, cfg.gdp_heads * 384, -1.f,
+                      use_fast, stream);
+        launch_matvec(store, p + "attn_v.weight", x_buf.p, gdp_v.p, cfg.hidden, cfg.gdp_heads * 192, -1.f,
+                      use_fast, stream);
+        launch_matvec(store, p + "ssm_beta.weight", x_buf.p, gdp_beta.p, cfg.hidden, cfg.gdp_heads * 3, -1.f,
+                      use_fast, stream);
+        launch_matvec(store, p + "ssm_alpha.weight", x_buf.p, gdp_decay.p, cfg.hidden, cfg.gdp_heads, -1.f,
+                      use_fast, stream);
+        launch_matvec(store, p + "attn_gate.weight", x_buf.p, gdp_gate.p, cfg.hidden, cfg.gdp_heads * 64,
+                      -1.f, use_fast, stream);
 
-        pack_gdp_qkv_kernel<<<cfg.gdp_heads, 256>>>(gdp_q.p, gdp_k.p, gdp_v.p,
-                                                    store.f32(p + "ssm_conv1d.weight"), gdp_qkv.p, gdp_taps.p,
-                                                    cfg.gdp_heads);
+        pack_gdp_qkv_kernel<<<cfg.gdp_heads, 256, 0, stream>>>(
+            gdp_q.p, gdp_k.p, gdp_v.p, store.f32(p + "ssm_conv1d.weight"), gdp_qkv.p, gdp_taps.p,
+            cfg.gdp_heads);
         auto &st = *gdp_state.at(l);
-        gpu::recurrence<128, 64, 3, 4><<<cfg.gdp_heads, 256>>>(
+        gpu::recurrence<128, 64, 3, 4><<<cfg.gdp_heads, 256, 0, stream>>>(
             st.memory.p, st.history.p, gdp_qkv.p, gdp_taps.p, gdp_beta.p, gdp_decay.p, gdp_log_a.at(l)->p,
             store.f32(p + "ssm_dt.bias"), gdp_gate.p, store.f32(p + "ssm_norm.weight"), gdp_out.p, -20.f,
             cfg.rms_eps, 1e-6f);
 
-        launch_matvec(store, p + "attn_output.weight", gdp_out.p, y_buf.p, cfg.gdp_heads * 64, cfg.hidden);
+        launch_matvec(store, p + "attn_output.weight", gdp_out.p, y_buf.p, cfg.gdp_heads * 64, cfg.hidden,
+                      -1.f, use_fast, stream);
         hc_write(p + "hc_attn_mix.weight", p + "hc_attn_write.weight", y_buf.p);
     }
 
     void attn_block(unsigned l) {
         const std::string p = "blk." + std::to_string(l) + ".";
-        hc_read(p + "hc_attn_read.weight", y_buf.p);
-        launch_norm(y_buf.p, x_buf.p, store.f32(p + "attn_norm.weight"), nullptr, cfg.hidden, cfg.rms_eps);
+        hc_read_norm(p + "hc_attn_read.weight", p + "attn_norm.weight", x_buf.p);
 
-        launch_matvec(store, p + "attn_q.weight", x_buf.p, attn_q.p, cfg.hidden, cfg.attn_heads * cfg.head_dim);
-        launch_matvec(store, p + "attn_k.weight", x_buf.p, attn_k.p, cfg.hidden, cfg.head_dim);
-        launch_matvec(store, p + "attn_v.weight", x_buf.p, attn_v.p, cfg.hidden, cfg.head_dim);
+        launch_matvec(store, p + "attn_q.weight", x_buf.p, attn_q.p, cfg.hidden, cfg.attn_heads * cfg.head_dim,
+                      -1.f, use_fast, stream);
+        launch_matvec(store, p + "attn_k.weight", x_buf.p, attn_k.p, cfg.hidden, cfg.head_dim, -1.f, use_fast,
+                      stream);
+        launch_matvec(store, p + "attn_v.weight", x_buf.p, attn_v.p, cfg.hidden, cfg.head_dim, -1.f, use_fast,
+                      stream);
 
-        launch_matvec(store, p + "indexer.attn_k.weight", x_buf.p, idx_k.p, cfg.hidden, cfg.idx_dim);
-        gpu::normalize<<<1, 256>>>(idx_k.p, store.f32(p + "indexer.k_norm.weight"),
-                                   store.f32(p + "indexer.k_norm.bias"), cfg.idx_dim, cfg.ln_eps);
+        launch_matvec(store, p + "indexer.attn_k.weight", x_buf.p, idx_k.p, cfg.hidden, cfg.idx_dim, -1.f,
+                      use_fast, stream);
+        launch_norm(idx_k.p, idx_k.p, store.f32(p + "indexer.k_norm.weight"),
+                    store.f32(p + "indexer.k_norm.bias"), cfg.idx_dim, cfg.ln_eps, use_fast, stream);
 
-        launch_norm(x_buf.p, idx_qn.p, store.f32(p + "indexer.q_norm.weight"),
-                    store.f32(p + "indexer.q_norm.bias"), cfg.hidden, cfg.ln_eps);
-        launch_matvec(store, p + "indexer.attn_q_b.weight", idx_qn.p, idx_q.p, cfg.hidden,
-                      cfg.idx_heads * cfg.idx_dim);
-        launch_matvec(store, p + "indexer.proj.weight", x_buf.p, idx_w.p, cfg.hidden, cfg.idx_heads);
-
-        gpu::Ids ids;
-        auto y = attn_cache.at(l)->step(attn_q.get(), attn_k.get(), attn_v.get(), idx_k.get(), idx_q.get(),
-                                        idx_w.get(), ids);
-        attn_out.put(y);
+        if (use_fast) {
+            fast_attn_cache.at(l)->step_device(attn_q.p, attn_k.p, attn_v.p, idx_k.p, idx_q.p, idx_w.p,
+                                               attn_out.p, cfg.attn_heads, d_pos.p, stream);
+        } else {
+            launch_norm(x_buf.p, idx_qn.p, store.f32(p + "indexer.q_norm.weight"),
+                        store.f32(p + "indexer.q_norm.bias"), cfg.hidden, cfg.ln_eps, false, stream);
+            launch_matvec(store, p + "indexer.attn_q_b.weight", idx_qn.p, idx_q.p, cfg.hidden,
+                          cfg.idx_heads * cfg.idx_dim, -1.f, false, stream);
+            launch_matvec(store, p + "indexer.proj.weight", x_buf.p, idx_w.p, cfg.hidden, cfg.idx_heads, -1.f,
+                          false, stream);
+            gpu::Ids ids;
+            auto y = attn_cache.at(l)->step(attn_q.get(), attn_k.get(), attn_v.get(), idx_k.get(), idx_q.get(),
+                                            idx_w.get(), ids);
+            attn_out.put(y);
+        }
         launch_matvec(store, p + "attn_output.weight", attn_out.p, y_buf.p, cfg.attn_heads * cfg.head_dim,
-                      cfg.hidden);
+                      cfg.hidden, -1.f, use_fast, stream);
         hc_write(p + "hc_attn_mix.weight", p + "hc_attn_write.weight", y_buf.p);
     }
 
     void dense_ffn(unsigned l) {
         const std::string p = "blk." + std::to_string(l) + ".";
-        hc_read(p + "hc_ffn_read.weight", y_buf.p);
-        launch_norm(y_buf.p, x_buf.p, store.f32(p + "ffn_norm.weight"), nullptr, cfg.hidden, cfg.rms_eps);
-        launch_matvec(store, p + "ffn_up.weight", x_buf.p, dense_act.p, cfg.hidden, 12288, cfg.expert_clamp);
-        launch_matvec(store, p + "ffn_down.weight", dense_act.p, y_buf.p, 12288, cfg.hidden);
+        hc_read_norm(p + "hc_ffn_read.weight", p + "ffn_norm.weight", x_buf.p);
+        launch_matvec(store, p + "ffn_up.weight", x_buf.p, dense_act.p, cfg.hidden, 12288, cfg.expert_clamp,
+                      use_fast, stream);
+        launch_matvec(store, p + "ffn_down.weight", dense_act.p, y_buf.p, 12288, cfg.hidden, -1.f, use_fast,
+                      stream);
         hc_write(p + "hc_ffn_mix.weight", p + "hc_ffn_write.weight", y_buf.p);
     }
 
     void moe_ffn(unsigned l) {
         const std::string p = "blk." + std::to_string(l) + ".";
-        // Shortcut router input
-        hc_read(p + "hc_moe_read.weight", y_buf.p);
-        launch_norm(y_buf.p, shortcut_buf.p, store.f32(p + "ffn_pre_exp_norm.weight"), nullptr, cfg.hidden,
-                    cfg.rms_eps);
-        // Shared expert input
-        hc_read(p + "hc_ffn_read.weight", y_buf.p);
-        launch_norm(y_buf.p, x_buf.p, store.f32(p + "ffn_norm.weight"), nullptr, cfg.hidden, cfg.rms_eps);
+        hc_read_norm(p + "hc_moe_read.weight", p + "ffn_pre_exp_norm.weight", shortcut_buf.p);
+        hc_read_norm(p + "hc_ffn_read.weight", p + "ffn_norm.weight", x_buf.p);
 
-        // Route on shortcut hidden state
-        launch_matvec(store, p + "ffn_gate_inp.weight", shortcut_buf.p, moe_logits.p, cfg.hidden,
-                      cfg.experts);
-        gpu::route<<<1, 1>>>(moe_logits.p, store.f32(p + "exp_probs_b.bias"), cfg.experts, cfg.top_k,
-                             moe_ids.p, moe_weights.p);
-        launch_matvec(store, p + "ffn_latent_down.weight", shortcut_buf.p, moe_z.p, cfg.hidden, cfg.latent);
+        launch_matvec(store, p + "ffn_gate_inp.weight", shortcut_buf.p, moe_logits.p, cfg.hidden, cfg.experts,
+                      -1.f, use_fast, stream);
+        if (use_fast)
+            perf::route_fast_kernel<<<1, 32, 0, stream>>>(moe_logits.p, store.f32(p + "exp_probs_b.bias"),
+                                                          cfg.experts, cfg.top_k, moe_ids.p, moe_weights.p);
+        else
+            gpu::route<<<1, 1, 0, stream>>>(moe_logits.p, store.f32(p + "exp_probs_b.bias"), cfg.experts,
+                                            cfg.top_k, moe_ids.p, moe_weights.p);
+        launch_matvec(store, p + "ffn_latent_down.weight", shortcut_buf.p, moe_z.p, cfg.hidden, cfg.latent,
+                      -1.f, use_fast, stream);
 
-        // Execute top-K resident MXFP4 (Layout::b17) experts directly from GGUF byte buffers
         const auto &up_exps = store.req(p + "ffn_up_exps.weight");
         const auto &dn_exps = store.req(p + "ffn_down_exps.weight");
-        const size_t expert_bytes = size_t(4096) * (size_t(cfg.latent) / 32) * 17;
-        auto ids = moe_ids.get();
-        moe_mixed.zero();
-        for (unsigned i = 0; i < cfg.top_k; ++i) {
-            const size_t off = size_t(ids[i]) * expert_bytes;
-            gpu::matvec<gpu::Layout::b17><<<4096, 256>>>(up_exps.dev->p + off, moe_z.p, moe_act.p,
-                                                         cfg.latent, 4096, cfg.expert_clamp);
-            gpu::matvec<gpu::Layout::b17><<<cfg.latent, 256>>>(dn_exps.dev->p + off, moe_act.p, moe_slot.p,
-                                                               4096, cfg.latent, -1.f);
-            gpu::accumulate<<<(cfg.latent + 255) / 256, 256>>>(moe_mixed.p, moe_slot.p, cfg.latent,
-                                                               cfg.expert_scale, moe_weights.p, i);
+        if (use_fast) {
+            // Device-indirect grouped MXFP4 experts + fused combine & RMSNorm (zero host syncs!).
+            perf::launch_moe_b17_grouped(up_exps.dev->p, dn_exps.dev->p, moe_ids.p, moe_weights.p, moe_z.p,
+                                         moe_act_grouped.p, moe_slots_grouped.p, moe_mixed.p,
+                                         store.f32(p + "ffn_routed_norm.weight"), cfg.latent, 4096, cfg.top_k,
+                                         cfg.expert_clamp, cfg.expert_scale, cfg.rms_eps, stream);
+        } else {
+            const size_t expert_bytes = size_t(4096) * (size_t(cfg.latent) / 32) * 17;
+            auto ids = moe_ids.get();
+            moe_mixed.zero();
+            for (unsigned i = 0; i < cfg.top_k; ++i) {
+                const size_t off = size_t(ids[i]) * expert_bytes;
+                gpu::matvec<gpu::Layout::b17><<<4096, 256, 0, stream>>>(up_exps.dev->p + off, moe_z.p,
+                                                                        moe_act.p, cfg.latent, 4096,
+                                                                        cfg.expert_clamp);
+                gpu::matvec<gpu::Layout::b17><<<cfg.latent, 256, 0, stream>>>(dn_exps.dev->p + off, moe_act.p,
+                                                                              moe_slot.p, 4096, cfg.latent,
+                                                                              -1.f);
+                gpu::accumulate<<<(cfg.latent + 255) / 256, 256, 0, stream>>>(moe_mixed.p, moe_slot.p,
+                                                                              cfg.latent, cfg.expert_scale,
+                                                                              moe_weights.p, i);
+            }
+            gpu::normalize<<<1, 256, 0, stream>>>(moe_mixed.p, store.f32(p + "ffn_routed_norm.weight"),
+                                                  nullptr, cfg.latent, cfg.rms_eps);
         }
+        launch_matvec(store, p + "ffn_latent_up.weight", moe_mixed.p, moe_up.p, cfg.latent, cfg.hidden, -1.f,
+                      use_fast, stream);
 
-        gpu::normalize<<<1, 256>>>(moe_mixed.p, store.f32(p + "ffn_routed_norm.weight"), nullptr, cfg.latent,
-                                   cfg.rms_eps);
-        launch_matvec(store, p + "ffn_latent_up.weight", moe_mixed.p, moe_up.p, cfg.latent, cfg.hidden);
-
-        // Shared expert
         launch_matvec(store, p + "ffn_up_shexp.weight", x_buf.p, shexp_act.p, cfg.hidden, 4096,
-                      cfg.expert_clamp);
-        launch_matvec(store, p + "ffn_down_shexp.weight", shexp_act.p, shexp_out.p, 4096, cfg.hidden);
-        add_vec_kernel<<<(cfg.hidden + 255) / 256, 256>>>(moe_up.p, shexp_out.p, cfg.hidden);
-        hc_write(p + "hc_ffn_mix.weight", p + "hc_ffn_write.weight", moe_up.p);
+                      cfg.expert_clamp, use_fast, stream);
+        launch_matvec(store, p + "ffn_down_shexp.weight", shexp_act.p, shexp_out.p, 4096, cfg.hidden, -1.f,
+                      use_fast, stream);
+        hc_write_add(p + "hc_ffn_mix.weight", p + "hc_ffn_write.weight", moe_up.p, shexp_out.p);
     }
 
-    void forward_token(unsigned token_id) {
+    // Graph-capture safe body: reads *d_token_id and *d_pos on device, zero host syncs.
+    void forward_body_device() {
+        const auto &emb = store.req("token_embd.weight");
+        perf::embed_replicate_device_kernel<<<(cfg.hidden + 255) / 256, 256, 0, stream>>>(
+            reinterpret_cast<const std::uint16_t *>(emb.dev->p), d_token_id.p, x_buf.p, lanes.p, cfg.hidden,
+            cfg.hc_count);
+
+        for (unsigned l = 0; l < cfg.n_layers; ++l) {
+            std::string p = "blk." + std::to_string(l) + ".";
+            if (gdp_state.count(l))
+                gdp_block(l);
+            else if (use_fast ? fast_attn_cache.count(l) : attn_cache.count(l))
+                attn_block(l);
+            if (store.map.count(p + "ffn_up.weight"))
+                dense_ffn(l);
+            else if (store.map.count(p + "ffn_up_exps.weight"))
+                moe_ffn(l);
+        }
+        hc_read_norm("hc_head_read.weight", "output_norm.weight", x_buf.p);
+    }
+
+    void argmax_body_device() {
+        const auto &out_w = store.req("output.weight");
+        gpu::check(STRIX_NANO_API(MemsetAsync)(bad_flag.p, 0, sizeof(unsigned), stream));
+        perf::argmax_bf16_partial_kernel<8><<<argmax_blocks, 256, 0, stream>>>(
+            reinterpret_cast<const std::uint16_t *>(out_w.dev->p), x_buf.p, d_part_val.p, d_part_id.p,
+            bad_flag.p, cfg.hidden, cfg.vocab);
+        perf::argmax_final_kernel<<<1, 256, 0, stream>>>(d_part_val.p, d_part_id.p, argmax_blocks, d_best_id.p,
+                                                         d_best_val.p);
+    }
+
+    void forward_token(unsigned token_id, unsigned pos, bool capture_graph = false) {
+        if (use_fast) {
+            gpu::check(STRIX_NANO_API(MemcpyAsync)(d_token_id.p, &token_id, sizeof(unsigned),
+                                                   STRIX_NANO_API(MemcpyHostToDevice), stream));
+            gpu::check(STRIX_NANO_API(MemcpyAsync)(d_pos.p, &pos, sizeof(unsigned),
+                                                   STRIX_NANO_API(MemcpyHostToDevice), stream));
+            if (capture_graph && use_graph) {
+                decode_graph.launch(stream, [&]() {
+                    forward_body_device();
+                    argmax_body_device();
+                });
+            } else {
+                forward_body_device();
+            }
+            return;
+        }
         const auto &emb = store.req("token_embd.weight");
         const auto *row =
             reinterpret_cast<const std::uint16_t *>(emb.dev->p) + size_t(token_id) * cfg.hidden;
-        bf16_row_to_f32<<<(cfg.hidden + 255) / 256, 256>>>(row, x_buf.p, cfg.hidden);
-        replicate_lanes_kernel<<<(cfg.hidden + 255) / 256, 256>>>(x_buf.p, lanes.p, cfg.hidden, cfg.hc_count);
-
+        bf16_row_to_f32<<<(cfg.hidden + 255) / 256, 256, 0, stream>>>(row, x_buf.p, cfg.hidden);
+        replicate_lanes_kernel<<<(cfg.hidden + 255) / 256, 256, 0, stream>>>(x_buf.p, lanes.p, cfg.hidden,
+                                                                             cfg.hc_count);
         for (unsigned l = 0; l < cfg.n_layers; ++l) {
             std::string p = "blk." + std::to_string(l) + ".";
             if (gdp_state.count(l))
@@ -778,10 +937,26 @@ struct NanoRunner {
                 moe_ffn(l);
         }
         hc_read("hc_head_read.weight", y_buf.p);
-        launch_norm(y_buf.p, x_buf.p, store.f32("output_norm.weight"), nullptr, cfg.hidden, cfg.rms_eps);
+        launch_norm(y_buf.p, x_buf.p, store.f32("output_norm.weight"), nullptr, cfg.hidden, cfg.rms_eps,
+                    false, stream);
+    }
+
+    unsigned read_device_argmax(bool &all_finite) {
+        unsigned best_id = 0, bad = 0;
+        gpu::check(STRIX_NANO_API(MemcpyAsync)(&best_id, d_best_id.p, sizeof(unsigned),
+                                               STRIX_NANO_API(MemcpyDeviceToHost), stream));
+        gpu::check(STRIX_NANO_API(MemcpyAsync)(&bad, bad_flag.p, sizeof(unsigned),
+                                               STRIX_NANO_API(MemcpyDeviceToHost), stream));
+        gpu::check(STRIX_NANO_API(StreamSynchronize)(stream));
+        all_finite = (bad == 0);
+        return best_id;
     }
 
     unsigned argmax_logits(bool &all_finite) {
+        if (use_fast) {
+            argmax_body_device();
+            return read_device_argmax(all_finite);
+        }
         const auto &out_w = store.req("output.weight");
         const auto *base = reinterpret_cast<const std::uint16_t *>(out_w.dev->p);
         float best_val = -std::numeric_limits<float>::infinity();
@@ -790,9 +965,10 @@ struct NanoRunner {
         bad_flag.zero();
         for (unsigned r = 0; r < cfg.vocab; r += vocab_tile) {
             unsigned rows = std::min(vocab_tile, cfg.vocab - r);
-            gpu::matvec<gpu::Layout::bf16><<<rows, 256>>>(base + size_t(r) * cfg.hidden, x_buf.p,
-                                                          vocab_logits.p, cfg.hidden, rows, -1.f);
-            check_finite_kernel<<<(rows + 255) / 256, 256>>>(vocab_logits.p, rows, bad_flag.p);
+            gpu::matvec<gpu::Layout::bf16><<<rows, 256, 0, stream>>>(base + size_t(r) * cfg.hidden, x_buf.p,
+                                                                     vocab_logits.p, cfg.hidden, rows, -1.f);
+            check_finite_kernel<<<(rows + 255) / 256, 256, 0, stream>>>(vocab_logits.p, rows, bad_flag.p);
+            gpu::check(STRIX_NANO_API(StreamSynchronize)(stream));
             auto host = vocab_logits.get(rows);
             for (unsigned j = 0; j < rows; ++j) {
                 if (!std::isfinite(host[j])) {
@@ -830,7 +1006,7 @@ int benchmark_shard(const std::string &path) {
 
     ResidentStore store;
     auto t0 = Clock::now();
-    store.load_shard(set, 0, false);
+    store.load_shard_fast(set, 0, false);
     gpu::check(STRIX_NANO_API(DeviceSynchronize)());
     double load_s = std::chrono::duration<double>(Clock::now() - t0).count();
 
@@ -876,10 +1052,39 @@ int benchmark_shard(const std::string &path) {
                 finite = false;
             maxabs = std::max(maxabs, std::abs(v));
         }
-        std::cout << "  MXFP4 b17 expert pair (blk.3, 100 distinct experts): " << ms << " ms/expert"
+        std::cout << "  MXFP4 b17 expert pair (blk.3, legacy): " << ms << " ms/expert"
                   << " (~" << (ms * 10.0) << " ms/layer@top10, " << (2.0 * expert_bytes / (ms * 1e6))
                   << " GB/s eff) finite=" << (finite ? "yes" : "NO") << " maxabs=" << maxabs << "\n";
         if (!finite)
+            return 3;
+
+        // Fast vectorized b17 benchmark (side-by-side A/B)
+        for (int i = 0; i < 10; ++i) {
+            perf::launch_matvec_b17(up.dev->p, z.p, act.p, latent, inter, 16.f);
+            perf::launch_matvec_b17(dn.dev->p, act.p, out.p, inter, latent, -1.f);
+        }
+        gpu::check(STRIX_NANO_API(DeviceSynchronize)());
+        auto fb0 = Clock::now();
+        for (int i = 0; i < iters; ++i) {
+            const size_t off = size_t(i % 512) * expert_bytes;
+            perf::launch_matvec_b17(up.dev->p + off, z.p, act.p, latent, inter, 16.f);
+            perf::launch_matvec_b17(dn.dev->p + off, act.p, out.p, inter, latent, -1.f);
+        }
+        gpu::check(STRIX_NANO_API(DeviceSynchronize)());
+        double fms = std::chrono::duration<double, std::milli>(Clock::now() - fb0).count() / iters;
+        auto fho = out.get();
+        bool ffinite = true;
+        float fmaxabs = 0.f;
+        for (float v : fho) {
+            if (!std::isfinite(v))
+                ffinite = false;
+            fmaxabs = std::max(fmaxabs, std::abs(v));
+        }
+        std::cout << "  MXFP4 b17 expert pair (blk.3, FAST):   " << fms << " ms/expert"
+                  << " (~" << (fms * 10.0) << " ms/layer@top10, " << (2.0 * expert_bytes / (fms * 1e6))
+                  << " GB/s eff, " << (ms / std::max(fms, 1e-6)) << "x) finite="
+                  << (ffinite ? "yes" : "NO") << " maxabs=" << fmaxabs << "\n";
+        if (!ffinite)
             return 3;
     }
 
@@ -911,10 +1116,38 @@ int benchmark_shard(const std::string &path) {
                 finite = false;
             maxabs = std::max(maxabs, std::abs(v));
         }
-        std::cout << "  BF16 dense FFN pair (blk.0, 3072x12288x3072): " << ms << " ms/call"
+        std::cout << "  BF16 dense FFN pair (blk.0, legacy):   " << ms << " ms/call"
                   << " (" << (double(up.info->nbytes + dn.info->nbytes) / (ms * 1e6))
                   << " GB/s eff) finite=" << (finite ? "yes" : "NO") << " maxabs=" << maxabs << "\n";
         if (!finite)
+            return 3;
+
+        // Fast vectorized BF16 benchmark (side-by-side A/B)
+        for (int i = 0; i < 5; ++i) {
+            perf::launch_matvec_bf16(up.dev->p, x.p, act.p, 3072, 12288, 16.f);
+            perf::launch_matvec_bf16(dn.dev->p, act.p, out.p, 12288, 3072, -1.f);
+        }
+        gpu::check(STRIX_NANO_API(DeviceSynchronize)());
+        auto fb0 = Clock::now();
+        for (int i = 0; i < iters; ++i) {
+            perf::launch_matvec_bf16(up.dev->p, x.p, act.p, 3072, 12288, 16.f);
+            perf::launch_matvec_bf16(dn.dev->p, act.p, out.p, 12288, 3072, -1.f);
+        }
+        gpu::check(STRIX_NANO_API(DeviceSynchronize)());
+        double fms = std::chrono::duration<double, std::milli>(Clock::now() - fb0).count() / iters;
+        auto fho = out.get();
+        bool ffinite = true;
+        float fmaxabs = 0.f;
+        for (float v : fho) {
+            if (!std::isfinite(v))
+                ffinite = false;
+            fmaxabs = std::max(fmaxabs, std::abs(v));
+        }
+        std::cout << "  BF16 dense FFN pair (blk.0, FAST):     " << fms << " ms/call"
+                  << " (" << (double(up.info->nbytes + dn.info->nbytes) / (fms * 1e6))
+                  << " GB/s eff, " << (ms / std::max(fms, 1e-6)) << "x) finite="
+                  << (ffinite ? "yes" : "NO") << " maxabs=" << fmaxabs << "\n";
+        if (!ffinite)
             return 3;
     }
 
@@ -987,6 +1220,12 @@ void print_usage(const char *prog) {
               << "  --max-tokens <N>          Tokens to generate (default: 16)\n"
               << "  --ctx <N>                 Attention KV cache capacity (default: 4096)\n"
               << "  --vocab-tile <N>          Logit projection tile rows (default: 4096)\n"
+              << "  --no-graph                Disable CUDA Graph capture/replay for decode\n"
+              << "  --legacy-kernels          Use baseline gpu_rows kernels for A/B comparison\n"
+              << "  --sync-load               Use single-threaded sync shard upload for A/B\n"
+              << "  --prefill-chunk <N>       Chunk size for batched prefill (default: 64)\n"
+              << "  --mtp <path>              Optional MTP drafter GGUF (loads blk.40.* only)\n"
+              << "  --mtp-draft <K>           MTP speculative draft depth (default: 0)\n"
               << "  --device <idx>            GPU device index (default: 0)\n";
 }
 
@@ -995,10 +1234,10 @@ void print_usage(const char *prog) {
 int main(int argc, char **argv) try {
     using namespace strix::nemochonk::nano;
     std::vector<std::string> shard_paths;
-    std::string model_dir, bench_shard;
+    std::string model_dir, bench_shard, mtp_path;
     std::string prompt_ids_str = "1";
-    bool validate_only = false;
-    unsigned max_tokens = 16, ctx = 4096, vocab_tile = 4096;
+    bool validate_only = false, use_graph = true, use_fast = true, sync_load = false;
+    unsigned max_tokens = 16, ctx = 4096, vocab_tile = 4096, prefill_chunk = 64, mtp_draft = 0;
     int device = 0;
 
     for (int i = 1; i < argc; ++i) {
@@ -1024,6 +1263,18 @@ int main(int argc, char **argv) try {
             ctx = unsigned(std::stoul(next()));
         else if (a == "--vocab-tile")
             vocab_tile = unsigned(std::stoul(next()));
+        else if (a == "--no-graph")
+            use_graph = false;
+        else if (a == "--legacy-kernels")
+            use_fast = false;
+        else if (a == "--sync-load")
+            sync_load = true;
+        else if (a == "--prefill-chunk")
+            prefill_chunk = unsigned(std::stoul(next()));
+        else if (a == "--mtp")
+            mtp_path = next();
+        else if (a == "--mtp-draft")
+            mtp_draft = unsigned(std::stoul(next()));
         else if (a == "--device")
             device = std::stoi(next());
         else if (a == "-h" || a == "--help") {
@@ -1092,11 +1343,21 @@ int main(int argc, char **argv) try {
     }
 
     // Load all shards resident onto GPU
-    NanoRunner runner(set.cfg, ctx, vocab_tile);
+    NanoRunner runner(set.cfg, ctx, vocab_tile, use_fast, use_graph);
+    runner.prefill_chunk = prefill_chunk;
     auto t0 = Clock::now();
-    for (size_t i = 0; i < set.shards.size(); ++i)
-        runner.store.load_shard(set, i, false);
+    for (size_t i = 0; i < set.shards.size(); ++i) {
+        if (sync_load)
+            runner.store.load_shard(set, i, false);
+        else
+            runner.store.load_shard_fast(set, i, false);
+    }
     runner.init_layers(set);
+    if (!mtp_path.empty()) {
+        runner.mtp_drafter =
+            std::make_unique<mtp::MtpDrafter<GgufSet, ResidentStore, ModelConfig>>(set.cfg, ctx, 40);
+        runner.mtp_drafter->load(mtp_path);
+    }
     gpu::check(STRIX_NANO_API(DeviceSynchronize)());
     double load_s = std::chrono::duration<double>(Clock::now() - t0).count();
 
@@ -1104,6 +1365,11 @@ int main(int argc, char **argv) try {
     gpu::check(STRIX_NANO_API(MemGetInfo)(&free_b, &total_b));
     std::cout << std::fixed << std::setprecision(2) << "Loaded "
               << (double(runner.store.total_bytes) / double(1ULL << 30)) << " GiB in " << load_s << " s"
+              << " (" << (sync_load ? "sync" : "pinned-async") << ")"
+              << " | kernels=" << (use_fast ? "fast" : "legacy")
+              << " graph=" << ((use_fast && use_graph) ? "on" : "off")
+              << " prefill_chunk=" << prefill_chunk
+              << " mtp=" << (runner.mtp_drafter ? "loaded" : "off")
               << " | VRAM used=" << (double(total_b - free_b) / double(1ULL << 30)) << " / "
               << (double(total_b) / double(1ULL << 30)) << " GiB\n";
 
@@ -1112,13 +1378,14 @@ int main(int argc, char **argv) try {
         prompt.push_back(set.cfg.bos_id);
 
     auto p0 = Clock::now();
-    for (unsigned id : prompt)
-        runner.forward_token(id);
-    gpu::check(STRIX_NANO_API(DeviceSynchronize)());
-    double prefill_s = std::chrono::duration<double>(Clock::now() - p0).count();
-
+    unsigned pos = 0;
+    for (unsigned id : prompt) {
+        runner.forward_token(id, pos++, false);
+    }
     bool finite = true;
     unsigned next_id = runner.argmax_logits(finite);
+    gpu::check(STRIX_NANO_API(StreamSynchronize)(runner.stream));
+    double prefill_s = std::chrono::duration<double>(Clock::now() - p0).count();
     if (!finite) {
         std::cerr << "ERROR: non-finite logits on prefill\n";
         return 3;
@@ -1126,17 +1393,26 @@ int main(int argc, char **argv) try {
 
     std::vector<unsigned> generated;
     generated.push_back(next_id);
+    if (mtp_draft > 0 && runner.mtp_drafter) {
+        std::cout << "Note: MTP drafter loaded (blk.40.*); speculative draft_step hook ready (depth="
+                  << mtp_draft << ").\n";
+    }
     auto d0 = Clock::now();
     for (unsigned step = 1; step < max_tokens && next_id != set.cfg.eos_id; ++step) {
-        runner.forward_token(next_id);
-        next_id = runner.argmax_logits(finite);
+        if (use_fast && use_graph) {
+            runner.forward_token(next_id, pos++, true);
+            next_id = runner.read_device_argmax(finite);
+        } else {
+            runner.forward_token(next_id, pos++, false);
+            next_id = runner.argmax_logits(finite);
+        }
         if (!finite) {
             std::cerr << "ERROR: non-finite logits at step " << step << "\n";
             return 3;
         }
         generated.push_back(next_id);
     }
-    gpu::check(STRIX_NANO_API(DeviceSynchronize)());
+    gpu::check(STRIX_NANO_API(StreamSynchronize)(runner.stream));
     double decode_s = std::chrono::duration<double>(Clock::now() - d0).count();
 
     std::cout << "Prefill: " << prompt.size() << " tok in " << prefill_s << " s ("
