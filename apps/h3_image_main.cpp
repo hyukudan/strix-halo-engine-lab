@@ -26,6 +26,7 @@
 #include "h3/dist/device_dist.hpp"
 #include "h3/dist/pair_link_hip.hpp"
 #include "h3/te/te_gpu.hpp"
+#include "h3/te/te_pack_reader.hpp"
 #include "h3/vae/vae_decoder.hpp"
 #include "h3/vae/enc_gpu.hpp"
 #endif
@@ -262,9 +263,15 @@ int run(const Args& a,const b::ImageConfig& cfg) {
         return {};
     };
     auto te_cache_key = [&]() -> std::string {
-        const auto manifest = std::filesystem::path(a.te_pack) / "te-pack.json";
-        if (!std::filesystem::exists(manifest)) return {};
-        std::string key_in = strix::core::sha256_file_hex(manifest.string());
+        std::string key_in;
+        if (te::is_comfy_single_file(a.te_pack)) {
+            if (!std::filesystem::exists(a.te_pack)) return {};
+            key_in = te::comfy_header_digest(a.te_pack);
+        } else {
+            const auto manifest = std::filesystem::path(a.te_pack) / "te-pack.json";
+            if (!std::filesystem::exists(manifest)) return {};
+            key_in = strix::core::sha256_file_hex(manifest.string());
+        }
         key_in += '|';
         key_in += te::TextEncoder::requested_identity();
         key_in += '|';
