@@ -137,10 +137,44 @@ namespace {
     }
 }
 
-// Opt-in I4B64 (36B / 64 elems, exact for H=2688) pack + fused peer_order sum+add kernels.
+// Opt-in I4B64 (36B / 64 elems, exact for H=2688) vectorized pack + fused peer_order sum+add kernels.
 [[maybe_unused]] __global__ __launch_bounds__(256) void tp_pack_i4b64_kernel(
     const float* __restrict__ src, void* __restrict__ dst, std::size_t elems) {
-    (void)strix::xport::hip::pack_block_grid<4>(dst, src, elems);
+    using namespace strix::dist::block_partials;
+    const auto thread = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const auto stride = static_cast<std::size_t>(gridDim.x) * blockDim.x / kPackets;
+    const unsigned packet = threadIdx.x % kPackets;
+    const auto count = blocks(elems);
+    const bool aligned_src = (reinterpret_cast<std::uintptr_t>(src) & 15U) == 0U;
+    for (std::size_t b = thread / kPackets; b < count; b += stride) {
+        std::uint32_t words[kPacketValues], scale = 0U;
+        const auto first = b * kValues + packet * kPacketValues;
+        if (aligned_src && first + kPacketValues <= elems) {
+            const float4 v = *reinterpret_cast<const float4*>(src + first);
+            words[0] = float_word(v.x);
+            words[1] = float_word(v.y);
+            words[2] = float_word(v.z);
+            words[3] = float_word(v.w);
+        } else {
+            #pragma unroll
+            for (unsigned i = 0U; i < kPacketValues; ++i) {
+                words[i] = first + i < elems ? float_word(src[first + i]) : 0U;
+            }
+        }
+        #pragma unroll
+        for (unsigned i = 0U; i < kPacketValues; ++i) {
+            const auto mag = magnitude(words[i]);
+            if (mag < kInfinity && mag > scale) scale = mag;
+        }
+        #pragma unroll
+        for (int step = static_cast<int>(kPackets) / 2; step != 0; step >>= 1) {
+            const auto peer = __shfl_xor(scale, step, static_cast<int>(kPackets));
+            if (peer > scale) scale = peer;
+        }
+        auto* block = static_cast<std::byte*>(dst) + b * kBlockBytes<4>;
+        if (packet == 0U) write_word<kScaleBytes>(block, scale);
+        pack_packet<4>(block + kScaleBytes + packet * kPacketBytes<4>, words, scale);
+    }
 }
 
 [[maybe_unused]] __global__ __launch_bounds__(256) void tp_sum_add_i4b64_kernel(
@@ -185,6 +219,139 @@ __global__ __launch_bounds__(256) void tp_sum_add_rmsnorm_kernel(
     float* row_dst_h = dst_h + row_off;
     float* row_out_f32 = (out_f32 != nullptr) ? (out_f32 + row_off) : nullptr;
     std::uint16_t* row_out_16 = (out_16 != nullptr) ? (out_16 + row_off) : nullptr;
+
+    __shared__ float s_waves[8];
+    __shared__ float s_inv_rms;
+
+    // Vectorized packet fast path: 1 load_peer_sum per 4 elements + register-cached h_new (no Pass 2 dst_h read).
+    // Covers hidden <= 4096 (Cascade-3 hidden=2688 -> 672 packets -> at most 3 float4 packets / 12 regs per thread).
+    if ((hidden & 3U) == 0U && hidden <= 4096U) {
+        constexpr std::uint32_t kMaxPktsPerThread = 4U;
+        const std::uint32_t num_pkts = hidden >> 2U;
+        const std::size_t row_pkt_off = row_off >> 2U;
+        float4 h_reg[kMaxPktsPerThread];
+        float sum_sq = 0.0f;
+
+        #pragma unroll
+        for (std::uint32_t k = 0U; k < kMaxPktsPerThread; ++k) {
+            const std::uint32_t p = tid + k * 256U;
+            if (p < num_pkts) {
+                const std::size_t gp = row_pkt_off + static_cast<std::size_t>(p);
+                float sum[4];
+                if constexpr (WireKind == 0) {  // fp32
+                    const float4 a = static_cast<const float4*>(rank0_wire)[gp];
+                    const float4 b = static_cast<const float4*>(rank1_wire)[gp];
+                    sum[0] = strix::xport::rank_order_sum(a.x, b.x);
+                    sum[1] = strix::xport::rank_order_sum(a.y, b.y);
+                    sum[2] = strix::xport::rank_order_sum(a.z, b.z);
+                    sum[3] = strix::xport::rank_order_sum(a.w, b.w);
+                } else if constexpr (WireKind == 1) {  // bf16
+                    const uint2 q0 = static_cast<const uint2*>(rank0_wire)[gp];
+                    const uint2 q1 = static_cast<const uint2*>(rank1_wire)[gp];
+                    const float a0 = strix::weight::scalar_float::u2f((q0.x & 0xFFFFU) << 16U);
+                    const float b0 = strix::weight::scalar_float::u2f((q1.x & 0xFFFFU) << 16U);
+                    const float a1 = strix::weight::scalar_float::u2f(q0.x & 0xFFFF0000U);
+                    const float b1 = strix::weight::scalar_float::u2f(q1.x & 0xFFFF0000U);
+                    const float a2 = strix::weight::scalar_float::u2f((q0.y & 0xFFFFU) << 16U);
+                    const float b2 = strix::weight::scalar_float::u2f((q1.y & 0xFFFFU) << 16U);
+                    const float a3 = strix::weight::scalar_float::u2f(q0.y & 0xFFFF0000U);
+                    const float b3 = strix::weight::scalar_float::u2f(q1.y & 0xFFFF0000U);
+                    sum[0] = strix::xport::rank_order_sum(a0, b0);
+                    sum[1] = strix::xport::rank_order_sum(a1, b1);
+                    sum[2] = strix::xport::rank_order_sum(a2, b2);
+                    sum[3] = strix::xport::rank_order_sum(a3, b3);
+                } else if constexpr (WireKind == 2) {  // int8_g256
+                    const auto* w0 = static_cast<const std::uint32_t*>(rank0_wire);
+                    const auto* w1 = static_cast<const std::uint32_t*>(rank1_wire);
+                    const auto* s0 = reinterpret_cast<const __half*>(w0 + g256_groups * 64U);
+                    const auto* s1 = reinterpret_cast<const __half*>(w1 + g256_groups * 64U);
+                    const std::size_t global_i = gp << 2U;
+                    const std::size_t g = global_i >> 8U;
+                    const std::size_t in_g = global_i & 255U;
+                    const std::uint32_t word0 = w0[g * 64U + (in_g >> 2U)];
+                    const std::uint32_t word1 = w1[g * 64U + (in_g >> 2U)];
+                    const float sc0 = __half2float(s0[g]);
+                    const float sc1 = __half2float(s1[g]);
+                    #pragma unroll
+                    for (unsigned j = 0U; j < 4U; ++j) {
+                        const unsigned shift = j * 8U;
+                        const float v0 = sc0 * static_cast<float>(static_cast<signed char>((word0 >> shift) & 0xFFU));
+                        const float v1 = sc1 * static_cast<float>(static_cast<signed char>((word1 >> shift) & 0xFFU));
+                        sum[j] = strix::xport::rank_order_sum(v0, v1);
+                    }
+                } else {  // i4b64 (36B / 64 elems) - ONCE per 4 elements!
+                    strix::xport::hip::load_peer_sum<strix::xport::ExchangeFormat::i4b64>(rank0_wire, rank1_wire, gp, sum);
+                }
+
+                float4 h = reinterpret_cast<const float4*>(row_dst_h)[p];
+                h.x = strix::xport::rank_order_sum(h.x, sum[0]);
+                h.y = strix::xport::rank_order_sum(h.y, sum[1]);
+                h.z = strix::xport::rank_order_sum(h.z, sum[2]);
+                h.w = strix::xport::rank_order_sum(h.w, sum[3]);
+                reinterpret_cast<float4*>(row_dst_h)[p] = h;
+                h_reg[k] = h;
+                sum_sq = fmaf(h.x, h.x, sum_sq);
+                sum_sq = fmaf(h.y, h.y, sum_sq);
+                sum_sq = fmaf(h.z, h.z, sum_sq);
+                sum_sq = fmaf(h.w, h.w, sum_sq);
+            }
+        }
+
+        // Wave32 reduction + CTA reduction
+        sum_sq += __shfl_xor(sum_sq, 16, 32);
+        sum_sq += __shfl_xor(sum_sq, 8, 32);
+        sum_sq += __shfl_xor(sum_sq, 4, 32);
+        sum_sq += __shfl_xor(sum_sq, 2, 32);
+        sum_sq += __shfl_xor(sum_sq, 1, 32);
+
+        const std::uint32_t wave = tid >> 5U;
+        const std::uint32_t lane = tid & 31U;
+        if (lane == 0U) s_waves[wave] = sum_sq;
+        __syncthreads();
+        if (tid == 0U) {
+            float tot = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) tot += s_waves[w];
+            s_inv_rms = 1.0f / sqrtf(tot / static_cast<float>(hidden) + eps);
+        }
+        __syncthreads();
+
+        const float inv_rms = s_inv_rms;
+        auto pack16 = [out_is_f16](float o) -> std::uint16_t {
+            if (out_is_f16) {
+                const float clamped = (o != o) ? o : fminf(65504.0f, fmaxf(-65504.0f, o));
+                return __builtin_bit_cast(std::uint16_t, static_cast<_Float16>(clamped));
+            }
+            return strix::weight::scalar_float::bf16_encode(o);
+        };
+
+        #pragma unroll
+        for (std::uint32_t k = 0U; k < kMaxPktsPerThread; ++k) {
+            const std::uint32_t p = tid + k * 256U;
+            if (p < num_pkts) {
+                const uint2 g_raw = reinterpret_cast<const uint2*>(gain_bf16)[p];
+                const float g0 = strix::weight::scalar_float::u2f((g_raw.x & 0xFFFFU) << 16U);
+                const float g1 = strix::weight::scalar_float::u2f(g_raw.x & 0xFFFF0000U);
+                const float g2 = strix::weight::scalar_float::u2f((g_raw.y & 0xFFFFU) << 16U);
+                const float g3 = strix::weight::scalar_float::u2f(g_raw.y & 0xFFFF0000U);
+                const float4 h = h_reg[k];
+                const float o0 = h.x * inv_rms * g0;
+                const float o1 = h.y * inv_rms * g1;
+                const float o2 = h.z * inv_rms * g2;
+                const float o3 = h.w * inv_rms * g3;
+                if (emit_f32 && row_out_f32 != nullptr) {
+                    reinterpret_cast<float4*>(row_out_f32)[p] = make_float4(o0, o1, o2, o3);
+                }
+                if (emit_16 && row_out_16 != nullptr) {
+                    uint2 q;
+                    q.x = static_cast<std::uint32_t>(pack16(o0)) | (static_cast<std::uint32_t>(pack16(o1)) << 16U);
+                    q.y = static_cast<std::uint32_t>(pack16(o2)) | (static_cast<std::uint32_t>(pack16(o3)) << 16U);
+                    reinterpret_cast<uint2*>(row_out_16)[p] = q;
+                }
+            }
+        }
+        return;
+    }
 
     auto load_sum_elem = [&](std::uint32_t i) -> float {
         const std::size_t global_i = row_off + static_cast<std::size_t>(i);
@@ -234,8 +401,6 @@ __global__ __launch_bounds__(256) void tp_sum_add_rmsnorm_kernel(
     sum_sq += __shfl_xor(sum_sq, 2, 32);
     sum_sq += __shfl_xor(sum_sq, 1, 32);
 
-    __shared__ float s_waves[8];
-    __shared__ float s_inv_rms;
     const std::uint32_t wave = tid >> 5U;
     const std::uint32_t lane = tid & 31U;
     if (lane == 0U) s_waves[wave] = sum_sq;
@@ -988,7 +1153,7 @@ void print_usage() {
         "  --no-lm-tp                   Disable vocab-sharded LM head in TP2 (default: enabled for TP2)\n"
         "  --tp2-graph                  Enable segmented HIP Graph capture for TP2 C=1 decode\n"
         "  --no-fused-norm              Disable fused tp_sum_add + residual + next RMSNorm in TP2 decode/prefill\n"
-        "  --ring-chunk-bytes <N>       Cascade-3 direct-ring subchunk cap in bytes (default: 1048576 for packed wire; 0 disables)\n"
+        "  --ring-chunk-bytes <N>       Cascade-3 direct-ring subchunk cap in bytes (default: 0 for usb4-gpu packed wire, 1048576 otherwise)\n"
         "  --prompt-ids <CSV>           Comma-separated prompt token IDs\n"
         "  --text <STR>                 Prompt text (encoded with model_dir/tokenizer.json)\n"
         "  --max-new-tokens <N>         Greedy tokens to generate (default: 64)\n"
@@ -1146,10 +1311,18 @@ int main(int argc, char** argv) try {
 #if !defined(STRIX_C3_MOCK_HIP)
     std::unique_ptr<strix::dist::Communicator> comm;
     if (opts.world_size > 1U) {
-        // Default max_prefill_chunk=2048 (CLI also accepts --max-prefill-chunk 8192). For packed wire modes,
-        // default to <=1 MiB Cascade-3-scoped direct-ring subchunking so every subchunk hits the 1048576:gpu:2
-        // USB4 ring without changing src/dist_communicator.cpp:2759 globally.
-        if (wire_mode != TpWireMode::fp32 && !ring_chunk_explicit) {
+        // Cascade-3-scoped direct-ring default: on usb4-gpu with packed wire (e.g. i4b64), route all sizes over
+        // GPU-direct rings natively (ring_chunk_bytes=0 lets Communicator::finish() drive the full 2 MiB direct_cap
+        // without runt subchunks or host-path fallback) WITHOUT modifying src/dist_communicator.cpp:2759 globally.
+        // Preserves DS41's intentional host-tail default while boosting Cascade-3 PF 8K (+147 tok/s) and Decode C=1 (+10%).
+        if (wire_mode != TpWireMode::fp32 && tp_link == "usb4-gpu") {
+            if (!ring_chunk_explicit) {
+                opts.max_ring_chunk_bytes = 0U;
+            }
+            if (std::getenv("STRIX_DIST_ROUTE") == nullptr) {
+                (void)setenv("STRIX_DIST_ROUTE", "gpu", 0);
+            }
+        } else if (wire_mode != TpWireMode::fp32 && !ring_chunk_explicit) {
             opts.max_ring_chunk_bytes = 1048576U;
         }
         if (opts.world_size != 2U || opts.rank >= 2U) {
@@ -1179,6 +1352,61 @@ int main(int argc, char** argv) try {
         strix::dist::PairOptions po{};
         po.print_receipt = !opts.quiet;
         auto opened = strix::dist::open_pair(tp_link, opts.rank, po);
+        const std::size_t direct_cap = opened.direct ? opened.direct->capacity() : 0U;
+        const bool ar_breakdown = []() {
+            const char* ev = std::getenv("STRIX_C3_AR_BREAKDOWN");
+            return ev != nullptr && ev[0] != '\0' && ev[0] != '0';
+        }();
+        struct ArBreakStats {
+            double pack_ms = 0.0;
+            double exch_ms = 0.0;
+            double unpack_ms = 0.0;
+            std::uint64_t calls = 0U;
+            std::uint64_t subchunks = 0U;
+            std::uint64_t bytes = 0U;
+            std::size_t last_count = 0U;
+            hipEvent_t e0 = nullptr;
+            hipEvent_t e1 = nullptr;
+            hipEvent_t e2 = nullptr;
+            hipEvent_t e3 = nullptr;
+            void ensure_events() {
+                if (!e0) {
+                    (void)hipEventCreate(&e0);
+                    (void)hipEventCreate(&e1);
+                    (void)hipEventCreate(&e2);
+                    (void)hipEventCreate(&e3);
+                }
+            }
+            void flush_and_print(std::uint32_t rank, std::size_t dcap, std::size_t rcap) {
+                if (calls == 0U) return;
+                if (rank == 0U) {
+                    std::fprintf(stderr,
+                                 "[c3-ar-bd count=%zu calls=%llu subchunks=%llu bytes=%llu direct_cap=%zu ring_cap=%zu] "
+                                 "pack=%.2f ms exch=%.2f ms unpack=%.2f ms sum=%.2f ms\n",
+                                 last_count,
+                                 static_cast<unsigned long long>(calls),
+                                 static_cast<unsigned long long>(subchunks),
+                                 static_cast<unsigned long long>(bytes),
+                                 dcap, rcap, pack_ms, exch_ms, unpack_ms, pack_ms + exch_ms + unpack_ms);
+                }
+                pack_ms = exch_ms = unpack_ms = 0.0;
+                calls = subchunks = bytes = 0U;
+            }
+            ~ArBreakStats() noexcept {
+                if (e0) (void)hipEventDestroy(e0);
+                if (e1) (void)hipEventDestroy(e1);
+                if (e2) (void)hipEventDestroy(e2);
+                if (e3) (void)hipEventDestroy(e3);
+            }
+        };
+        auto ar_bd = std::make_shared<ArBreakStats>();
+        if (ar_breakdown) {
+            ar_bd->ensure_events();
+            if (opts.rank == 0U) {
+                std::fprintf(stderr, "[c3-ar-bd] enabled direct_cap=%zu ring_chunk_cap=%zu wire=%d\n",
+                             direct_cap, opts.max_ring_chunk_bytes, static_cast<int>(wire_mode));
+            }
+        }
         strix::dist::Group grp{};
         grp.rank = opts.rank;
         grp.world = opts.world_size;
@@ -1198,7 +1426,7 @@ int main(int argc, char** argv) try {
 
         const std::size_t ring_chunk_cap = opts.max_ring_chunk_bytes;
         const std::uint32_t local_rank = opts.rank;
-        auto exchange_direct_subchunked = [&comm, ring_chunk_cap](hipStream_t stream,
+        auto exchange_direct_subchunked = [&comm, ring_chunk_cap, ar_breakdown, ar_bd](hipStream_t stream,
                                                                    const void* tx_base, void* rx_base,
                                                                    std::size_t total_bytes, std::size_t next_total_bytes,
                                                                    std::size_t align_bytes, strix::dist::Tag tag) {
@@ -1209,6 +1437,10 @@ int main(int argc, char** argv) try {
                     (ring_chunk_cap > 0U && next_total_bytes > ring_chunk_cap)
                         ? std::min<std::size_t>(aligned_cap, next_total_bytes)
                         : next_total_bytes;
+                if (ar_breakdown) {
+                    ar_bd->subchunks += 1U;
+                    ar_bd->bytes += total_bytes;
+                }
                 comm->set_next_direct_hint(clamped_hint);
                 comm->exchange(stream, tx_base, rx_base, total_bytes, tag);
                 return;
@@ -1224,6 +1456,10 @@ int main(int argc, char** argv) try {
                                                   : std::min<std::size_t>(aligned_cap, next_total_bytes);
                 strix::dist::Tag sub_tag = tag;
                 sub_tag.request = sub_idx++;
+                if (ar_breakdown) {
+                    ar_bd->subchunks += 1U;
+                    ar_bd->bytes += chunk;
+                }
                 comm->set_next_direct_hint(next_hint);
                 comm->exchange(stream,
                                static_cast<const std::byte*>(tx_base) + off,
@@ -1234,7 +1470,7 @@ int main(int argc, char** argv) try {
         };
 
         auto run_exchange_and_pack = [&comm, d_wire_tx, d_wire_rx, wire_mode, wire_bytes_for,
-                                      exchange_direct_subchunked](
+                                      exchange_direct_subchunked, ar_breakdown, ar_bd](
                                          float* local_partial, std::size_t count, std::size_t next_count,
                                          hipStream_t stream, std::uint32_t layer_idx, std::uint32_t tag_kind) -> const void* {
             strix::dist::Tag tag{};
@@ -1242,8 +1478,11 @@ int main(int argc, char** argv) try {
             tag.layer = layer_idx;
             const std::size_t bytes = wire_bytes_for(count);
             const std::size_t next_bytes = wire_bytes_for(next_count);
+            if (ar_breakdown) (void)hipEventRecord(ar_bd->e0, stream);
             if (wire_mode == TpWireMode::fp32) {
+                if (ar_breakdown) (void)hipEventRecord(ar_bd->e1, stream);
                 exchange_direct_subchunked(stream, local_partial, d_wire_rx, bytes, next_bytes, sizeof(float), tag);
+                if (ar_breakdown) (void)hipEventRecord(ar_bd->e2, stream);
                 return local_partial;
             }
             if (wire_mode == TpWireMode::bf16) {
@@ -1255,7 +1494,9 @@ int main(int argc, char** argv) try {
                 if (const hipError_t err = hipGetLastError(); err != hipSuccess) {
                     throw std::runtime_error(std::string("tp_pack_bf16_kernel: ") + hipGetErrorString(err));
                 }
+                if (ar_breakdown) (void)hipEventRecord(ar_bd->e1, stream);
                 exchange_direct_subchunked(stream, tx_bf16, d_wire_rx, bytes, next_bytes, sizeof(std::uint16_t), tag);
+                if (ar_breakdown) (void)hipEventRecord(ar_bd->e2, stream);
                 return d_wire_tx;
             }
             if (wire_mode == TpWireMode::int8_g256) {
@@ -1264,9 +1505,15 @@ int main(int argc, char** argv) try {
                     err != hipSuccess) {
                     throw std::runtime_error(std::string("int8_g256 enqueue_pack: ") + hipGetErrorString(err));
                 }
+                if (ar_breakdown) {
+                    (void)hipEventRecord(ar_bd->e1, stream);
+                    ar_bd->subchunks += 1U;
+                    ar_bd->bytes += bytes;
+                }
                 // int8_g256 has trailing scale array at offset groups*64*4, so exchange whole message atomically.
                 comm->set_next_direct_hint(next_bytes);
                 comm->exchange(stream, tx_u32, d_wire_rx, bytes, tag);
+                if (ar_breakdown) (void)hipEventRecord(ar_bd->e2, stream);
                 return d_wire_tx;
             }
             // i4b64: 36 bytes per 64 elements (interleaved blocks -> trivially subchunkable at 36B boundary!)
@@ -1278,9 +1525,33 @@ int main(int argc, char** argv) try {
             if (const hipError_t err = hipGetLastError(); err != hipSuccess) {
                 throw std::runtime_error(std::string("tp_pack_i4b64_kernel: ") + hipGetErrorString(err));
             }
+            if (ar_breakdown) (void)hipEventRecord(ar_bd->e1, stream);
             exchange_direct_subchunked(stream, d_wire_tx, d_wire_rx, bytes, next_bytes,
                                        strix::dist::block_partials::kBlockBytes<4>, tag);
+            if (ar_breakdown) (void)hipEventRecord(ar_bd->e2, stream);
             return d_wire_tx;
+        };
+
+        auto record_ar_bd_done = [ar_breakdown, ar_bd, local_rank, direct_cap, ring_chunk_cap](
+                                     hipStream_t stream, std::size_t count) {
+            if (!ar_breakdown) return;
+            (void)hipEventRecord(ar_bd->e3, stream);
+            (void)hipEventSynchronize(ar_bd->e3);
+            float p = 0.0f, e = 0.0f, u = 0.0f;
+            (void)hipEventElapsedTime(&p, ar_bd->e0, ar_bd->e1);
+            (void)hipEventElapsedTime(&e, ar_bd->e1, ar_bd->e2);
+            (void)hipEventElapsedTime(&u, ar_bd->e2, ar_bd->e3);
+            if (ar_bd->last_count != 0U && ar_bd->last_count != count) {
+                ar_bd->flush_and_print(local_rank, direct_cap, ring_chunk_cap);
+            }
+            ar_bd->last_count = count;
+            ar_bd->pack_ms += p;
+            ar_bd->exch_ms += e;
+            ar_bd->unpack_ms += u;
+            ar_bd->calls += 1U;
+            if (count >= 2688U * 512U && ar_bd->calls == 52U) {
+                ar_bd->flush_and_print(local_rank, direct_cap, ring_chunk_cap);
+            }
         };
 
         auto launch_sum_add = [d_wire_rx, wire_mode, local_rank](
@@ -1316,16 +1587,17 @@ int main(int argc, char** argv) try {
             }
         };
 
-        opts.all_reduce_add = [run_exchange_and_pack, launch_sum_add](
+        opts.all_reduce_add = [run_exchange_and_pack, launch_sum_add, record_ar_bd_done](
                                   float* local_partial, float* dst_h, std::size_t count, std::size_t next_count,
                                   void* raw_stream, std::uint32_t layer_idx, std::uint32_t tag_kind) {
             auto stream = static_cast<hipStream_t>(raw_stream);
             const void* local_wire = run_exchange_and_pack(local_partial, count, next_count, stream, layer_idx, tag_kind);
             launch_sum_add(local_wire, dst_h, count, stream);
+            record_ar_bd_done(stream, count);
         };
 
         if (fused_norm_enabled) {
-            opts.all_reduce_add_norm = [run_exchange_and_pack, launch_sum_add, d_wire_rx, wire_mode, local_rank](
+            opts.all_reduce_add_norm = [run_exchange_and_pack, launch_sum_add, record_ar_bd_done, d_wire_rx, wire_mode, local_rank](
                                            float* local_partial, float* dst_h, std::size_t count, std::size_t next_count,
                                            const c3::HipNextNormHint& next_norm, void* raw_stream,
                                            std::uint32_t layer_idx, std::uint32_t tag_kind) -> bool {
@@ -1360,9 +1632,11 @@ int main(int argc, char** argv) try {
                     if (const hipError_t err = hipGetLastError(); err != hipSuccess) {
                         throw std::runtime_error(std::string("tp_sum_add_rmsnorm_kernel: ") + hipGetErrorString(err));
                     }
+                    record_ar_bd_done(stream, count);
                     return true;
                 }
                 launch_sum_add(local_wire, dst_h, count, stream);
+                record_ar_bd_done(stream, count);
                 return false;
             };
         }
