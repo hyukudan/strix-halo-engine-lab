@@ -105,14 +105,16 @@ struct CudaDitEngine::Impl {
 
     // Persistent activation & scratch workspace (zero per-step mallocs)
     std::uint32_t max_rows = 0;
-    DevBuf d_x, d_h, d_o, d_qkv, d_q, d_k, d_vt, d_ao, d_sw;
+    DevBuf d_x, d_h, d_o, d_qkv, d_q, d_k, d_ao, d_sw;
     DevBuf d_q_i8, d_q_scale, d_flushed;
     DevBuf d_ada, d_mod[6];
     DevBuf d_temb, d_mod_row, d_rc, d_rs;
+    std::uint32_t cached_rope_s = 0;
+    std::uint64_t cached_rope_hash = 0;
     DevBuf d_vrows, d_vdst;
     DevBuf d_fada, d_f, d_out_rows;
     // Refiner scratch
-    DevBuf d_rx, d_rh, d_ro, d_rqkv, d_rq, d_rk, d_rvt, d_rao, d_rf1, d_rsw;
+    DevBuf d_rx, d_rh, d_ro, d_rqkv, d_rq, d_rk, d_rao, d_rf1, d_rsw;
 
     explicit Impl(const GlobalWeights& gw) : g(gw) {
         cuda_check(cudaStreamCreate(&stream), "create stream");
@@ -181,14 +183,12 @@ struct CudaDitEngine::Impl {
     void ensure_workspace(std::uint32_t S, std::uint32_t nt, std::uint32_t max_vrows) {
         if (S > max_rows) {
             max_rows = S;
-            const std::uint64_t vtp = (static_cast<std::uint64_t>(S) + 7U) / 8U * 8U;
             d_x.alloc(static_cast<std::size_t>(S) * kHidden * 2);
             d_h.alloc(static_cast<std::size_t>(S) * kHidden * 2);
             d_o.alloc(static_cast<std::size_t>(S) * kHidden * 2);
             d_qkv.alloc(static_cast<std::size_t>(S) * 3U * kInner * 2);
             d_q.alloc(static_cast<std::size_t>(S) * kInner * 2);
             d_k.alloc(static_cast<std::size_t>(S) * kInner * 2);
-            d_vt.alloc(static_cast<std::size_t>(kInner) * vtp * 2);
             d_ao.alloc(static_cast<std::size_t>(S) * kInner * 2);
             d_sw.alloc(static_cast<std::size_t>(S) * kFfn * 2);
             d_q_i8.alloc(static_cast<std::size_t>(S) * kFfn);  // max K = 14336
@@ -197,8 +197,10 @@ struct CudaDitEngine::Impl {
             d_mod_row.alloc(static_cast<std::size_t>(S) * 4);
             d_rc.alloc(static_cast<std::size_t>(S) * 48 * 2);
             d_rs.alloc(static_cast<std::size_t>(S) * 48 * 2);
+            cached_rope_s = 0;
+            cached_rope_hash = 0;
             resident += d_x.bytes + d_h.bytes + d_o.bytes + d_qkv.bytes + d_q.bytes + d_k.bytes +
-                        d_vt.bytes + d_ao.bytes + d_sw.bytes + d_q_i8.bytes + d_q_scale.bytes +
+                        d_ao.bytes + d_sw.bytes + d_q_i8.bytes + d_q_scale.bytes +
                         d_flushed.bytes + d_mod_row.bytes + d_rc.bytes + d_rs.bytes;
         }
         const std::uint32_t mrows = nt * 3U;
@@ -279,7 +281,6 @@ std::vector<std::uint16_t> CudaDitEngine::refine_text(const std::uint16_t* text_
     auto& I = *impl_;
     if (L == 0) return {};
     const auto t0 = std::chrono::steady_clock::now();
-    const std::uint64_t vtp = (static_cast<std::uint64_t>(L) + 7U) / 8U * 8U;
 
     DevBuf d_in(static_cast<std::size_t>(L) * kTextDim * 2);
     cuda_check(cudaMemcpyAsync(d_in.p, text_bf16, d_in.bytes, cudaMemcpyHostToDevice, I.stream), "refiner text H2D");
@@ -290,7 +291,6 @@ std::vector<std::uint16_t> CudaDitEngine::refine_text(const std::uint16_t* text_
     I.d_rqkv.alloc(static_cast<std::size_t>(L) * 3U * kInner * 2);
     I.d_rq.alloc(static_cast<std::size_t>(L) * kInner * 2);
     I.d_rk.alloc(static_cast<std::size_t>(L) * kInner * 2);
-    I.d_rvt.alloc(static_cast<std::size_t>(kInner) * vtp * 2);
     I.d_rao.alloc(static_cast<std::size_t>(L) * kInner * 2);
     I.d_rf1.alloc(static_cast<std::size_t>(L) * 2U * kFfn * 2);
     I.d_rsw.alloc(static_cast<std::size_t>(L) * kFfn * 2);
@@ -310,9 +310,8 @@ std::vector<std::uint16_t> CudaDitEngine::refine_text(const std::uint16_t* text_
                             rb.q_norm.as<std::uint16_t>(), rb.k_norm.as<std::uint16_t>(),
                             nullptr, nullptr, kNormEps,
                             I.d_rq.as<std::uint16_t>(), I.d_rk.as<std::uint16_t>(), I.stream);
-        launch_transpose_v(I.d_rqkv.as<std::uint16_t>(), L, I.d_rvt.as<std::uint16_t>(), vtp, I.stream);
         launch_flash_attn_bf16_d128(I.d_rq.as<std::uint16_t>(), I.d_rk.as<std::uint16_t>(),
-                                    I.d_rvt.as<std::uint16_t>(), vtp, L, L,
+                                    I.d_rqkv.as<std::uint16_t>() + 2U * kInner, 3U * kInner, L, L,
                                     I.d_rao.as<std::uint16_t>(), I.stream);
         launch_bf16_mma_linear(I.d_rao.as<std::uint16_t>(), L,
                                rb.out_w.as<std::uint16_t>(), rb.out_b.as<std::uint16_t>(),
@@ -353,7 +352,6 @@ StreamOutputs CudaDitEngine::forward_step(const PackedLayout& L,
     const std::uint32_t S = L.seq_len;
     const std::uint32_t nt = p.n_t();
     const std::uint32_t mrows = p.n_mod_rows();
-    const std::uint64_t vtp = (static_cast<std::uint64_t>(S) + 7U) / 8U * 8U;
     const Segment& vseg = L.find(SegKind::video);
     const std::uint32_t mv = vseg.stop - vseg.start;
 
@@ -370,13 +368,25 @@ StreamOutputs CudaDitEngine::forward_step(const PackedLayout& L,
 
     std::vector<float> temb = curve_t_emb(I.g, p.t_vals);
     std::vector<std::uint32_t> mr_host = mod_row_of(p.mod_segments, S);
-    std::vector<std::uint16_t> rc, rs;
-    rope_tables_bf16(I.g.inv_freq, L.position_ids, S, rc, rs);
+
+    // Cache RoPE cos/sin table on GPU across steps with identical layout
+    std::uint64_t pos_hash = 14695981039346656037ULL;
+    {
+        const auto* pb = reinterpret_cast<const unsigned char*>(L.position_ids.data());
+        const std::size_t nb = L.position_ids.size() * sizeof(double);
+        for (std::size_t i = 0; i < nb; ++i) pos_hash = (pos_hash ^ pb[i]) * 1099511628211ULL;
+    }
+    if (I.cached_rope_s != S || I.cached_rope_hash != pos_hash) {
+        std::vector<std::uint16_t> rc, rs;
+        rope_tables_bf16(I.g.inv_freq, L.position_ids, S, rc, rs);
+        cuda_check(cudaMemcpyAsync(I.d_rc.p, rc.data(), rc.size() * 2, cudaMemcpyHostToDevice, I.stream), "rc");
+        cuda_check(cudaMemcpyAsync(I.d_rs.p, rs.data(), rs.size() * 2, cudaMemcpyHostToDevice, I.stream), "rs");
+        I.cached_rope_s = S;
+        I.cached_rope_hash = pos_hash;
+    }
 
     cuda_check(cudaMemcpyAsync(I.d_temb.p, temb.data(), temb.size() * 4, cudaMemcpyHostToDevice, I.stream), "temb");
     cuda_check(cudaMemcpyAsync(I.d_mod_row.p, mr_host.data(), mr_host.size() * 4, cudaMemcpyHostToDevice, I.stream), "mod_row");
-    cuda_check(cudaMemcpyAsync(I.d_rc.p, rc.data(), rc.size() * 2, cudaMemcpyHostToDevice, I.stream), "rc");
-    cuda_check(cudaMemcpyAsync(I.d_rs.p, rs.data(), rs.size() * 2, cudaMemcpyHostToDevice, I.stream), "rs");
     cuda_check(cudaMemsetAsync(I.d_flushed.p, 0, 4, I.stream), "zero flushed");
 
     // Populate initial residual stream x: [text | video]
@@ -416,9 +426,8 @@ StreamOutputs CudaDitEngine::forward_step(const PackedLayout& L,
                             bd.q_norm.as<std::uint16_t>(), bd.k_norm.as<std::uint16_t>(),
                             I.d_rc.as<std::uint16_t>(), I.d_rs.as<std::uint16_t>(),
                             kNormEps, I.d_q.as<std::uint16_t>(), I.d_k.as<std::uint16_t>(), I.stream);
-        launch_transpose_v(I.d_qkv.as<std::uint16_t>(), S, I.d_vt.as<std::uint16_t>(), vtp, I.stream);
         launch_flash_attn_bf16_d128(I.d_q.as<std::uint16_t>(), I.d_k.as<std::uint16_t>(),
-                                    I.d_vt.as<std::uint16_t>(), vtp, S, S,
+                                    I.d_qkv.as<std::uint16_t>() + 2U * kInner, 3U * kInner, S, S,
                                     I.d_ao.as<std::uint16_t>(), I.stream);
         I.run_linear(bd.out, I.d_ao.as<std::uint16_t>(), S, o, false);
         launch_gate_residual(x, o, mr, mod_ptr[2], S, kHidden, I.stream);
@@ -439,16 +448,32 @@ StreamOutputs CudaDitEngine::forward_step(const PackedLayout& L,
     launch_final_mod(x, vseg.start, mv, I.final_norm.as<std::uint16_t>(),
                      sh, sh + kHidden, kNormEps, I.d_f.as<float>(), I.stream);
 
-    F32Linear vbank, abank;
-    const bool bank = select_heads(I.g, p, pdd, vbank, abank);
+    // Reuse already-uploaded resident pdd_w/pdd_b instead of per-step cudaMalloc/cudaFree
     DevBuf d_vbw, d_vbb;
     const float* head_w = I.vout_w.as<float>();
     const float* head_b = I.vout_b.as<float>();
-    if (bank) {
-        d_vbw = upload_vec(vbank.w, I.stream);
-        d_vbb = upload_vec(vbank.b, I.stream);
-        head_w = d_vbw.as<float>();
-        head_b = d_vbb.as<float>();
+    if (I.g.pdd_fused && I.g.pdd_steps > 1) {
+        if (!pdd || pdd->sample_sigmas.size() != I.g.pdd_steps + 1) {
+            throw std::runtime_error("h3 cuda: fused PDD head schedule mismatch");
+        }
+        const auto& ss = pdd->sample_sigmas;
+        std::size_t idx = 0;
+        float best = std::fabs(ss[0] - p.sigma_v);
+        for (std::size_t j = 1; j < ss.size(); ++j) {
+            const float d = std::fabs(ss[j] - p.sigma_v);
+            if (d < best) { best = d; idx = j; }
+        }
+        if (idx >= I.pdd_w.size()) throw std::runtime_error("h3 cuda: PDD head index out of range");
+        head_w = I.pdd_w[idx].as<float>();
+        head_b = I.pdd_b[idx].as<float>();
+    } else if (I.g.pdd_steps > 1) {
+        F32Linear vbank, abank;
+        if (select_heads(I.g, p, pdd, vbank, abank)) {
+            d_vbw = upload_vec(vbank.w, I.stream);
+            d_vbb = upload_vec(vbank.b, I.stream);
+            head_w = d_vbw.as<float>();
+            head_b = d_vbb.as<float>();
+        }
     }
     launch_linear_f64(I.d_f.as<float>(), kHidden, mv, head_w, head_b,
                       kVideoPatch, kHidden, I.d_out_rows.as<float>(), I.stream);
@@ -466,7 +491,7 @@ StreamOutputs CudaDitEngine::forward_step(const PackedLayout& L,
     StreamOutputs so;
     const std::vector<float> v = unpatchify_video(out_rows.data(), L.latent_t, L.latent_h, L.latent_w);
     so.video_neg_v.resize(v.size());
-    for (std::size_t i = 0; i < v.size(); ++i) so.video_neg_v[i] = gemm::f32_to_bf16(v[i]);
+    for (std::size_t i = 0; i < v.size(); ++i) so.video_neg_v[i] = gemm::f32_to_bf16(-v[i]);
     return so;
 }
 

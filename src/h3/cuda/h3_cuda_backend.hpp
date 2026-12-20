@@ -36,13 +36,17 @@ void launch_f16_mma_linear(const std::uint16_t* d_x, std::uint32_t m,
                            std::uint16_t* d_y, void* stream);
 
 void launch_flash_attn_bf16_d128(const std::uint16_t* d_q, const std::uint16_t* d_k,
-                                 const std::uint16_t* d_vt, std::uint64_t vt_pitch,
+                                 const std::uint16_t* d_v, std::uint64_t v_stride,
                                  std::uint32_t rows, std::uint32_t keys,
                                  std::uint16_t* d_out, void* stream);
 
 void launch_flash_attn_f16_d64(const std::uint16_t* d_qkv, std::uint32_t rows,
                                std::uint32_t heads, std::uint16_t* d_out,
                                void* stream);
+
+void launch_flash_attn_f16_d64_batched(const std::uint16_t* d_qkv, std::uint32_t batch,
+                                       std::uint32_t rows, std::uint32_t heads,
+                                       std::uint16_t* d_out, void* stream);
 
 void launch_rmsnorm_mod(const std::uint16_t* x, const std::uint16_t* w,
                         const std::uint32_t* mod_row, const std::uint16_t* s1,
@@ -134,6 +138,10 @@ public:
 
     // Decode a single spatial tile: latent [H/16 * W/16][24] FP32 -> RGB planar [3][H][W] FP32.
     std::vector<float> decode_tile(const std::vector<float>& patch_q, int h_px, int w_px);
+
+    // Decode a batch of equal-sized spatial tiles in one GPU pass (amortizes 768 MB weight reads).
+    std::vector<std::vector<float>> decode_tiles_batch(const std::vector<const float*>& patch_q_ptrs,
+                                                       int h_px, int w_px);
 
     std::uint64_t resident_bytes() const;
 
