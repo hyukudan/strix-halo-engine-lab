@@ -384,7 +384,7 @@ struct TextEncoder::Impl {
     bool tap_sub = false;
     std::vector<float> taps;
 
-    bool pipeline = strix::envcfg::flag("STRIX_H3_TE_GEMM_PIPE", false);
+    bool pipeline = strix::envcfg::flag("STRIX_H3_TE_GEMM_PIPE", true);
     bool expand_tiled = false;
     void expand(const Linear& l, _Float16* dst) const {
         const dim3 grid((l.k / 16U + 15U) / 16U, (l.n + 15U) / 16U);
@@ -486,7 +486,7 @@ std::unique_ptr<TextEncoder> TextEncoder::load(const std::string& dir, int n_lay
     auto& im = *te->impl_;
     im.pack_sha256 = check.manifest().json_sha256;
     ck(hipStreamCreateWithFlags(&im.stream, hipStreamNonBlocking), "stream");
-    im.expand_tiled = strix::envcfg::flag("STRIX_H3_TE_EXPAND_TILED", false);
+    im.expand_tiled = strix::envcfg::flag("STRIX_H3_TE_EXPAND_TILED", true);
     im.split = requested_split();
     {
         SafetensorsFile e(dir + "/te-embed.safetensors");
@@ -502,7 +502,7 @@ std::unique_ptr<TextEncoder> TextEncoder::load(const std::string& dir, int n_lay
         // including the partially admitted last layer on an exception.
         std::unique_ptr<core::HipWeightUploader> uploader;
         std::unique_ptr<core::WeightLoadQueue> queue;
-        if (strix::envcfg::flag("STRIX_H3_TE_UPLOAD_BATCH", false)) {
+        if (strix::envcfg::flag("STRIX_H3_TE_UPLOAD_BATCH", true)) {
             uploader = std::make_unique<core::HipWeightUploader>();
             queue = std::make_unique<core::WeightLoadQueue>(*uploader, core::WeightLoadOptions{});
         }
@@ -897,7 +897,7 @@ std::vector<float> gemm_rows(const std::vector<float>& x, const std::vector<floa
     std::vector<float> sc(n, 1.0F);
     DeviceBuffer ds = upload(sc.data(), sc.size() * 4);
     panel_gemm::launch<false>(dw.as<_Float16>(), da.as<_Float16>(), rows, n, k, ds.as<float>(), nullptr, dout.as<float>(),
-                              split, strix::envcfg::flag("STRIX_H3_TE_GEMM_PIPE", false), nullptr);
+                              split, strix::envcfg::flag("STRIX_H3_TE_GEMM_PIPE", true), nullptr);
     launched("probe gemm");
     std::vector<float> o(std::size_t(rows) * n);
     ck(hipMemcpy(o.data(), dout.p, o.size() * 4, hipMemcpyDeviceToHost), "download");
@@ -967,7 +967,7 @@ struct VisionTower::Impl {
     std::vector<VMerger> deep;
     std::uint64_t bytes = 0;
 
-    bool pipeline = strix::envcfg::flag("STRIX_H3_TE_GEMM_PIPE", false);
+    bool pipeline = strix::envcfg::flag("STRIX_H3_TE_GEMM_PIPE", true);
     bool query_group = false;
     bool split = true;  // vision tower: split-A by default (env STRIX_H3_TE_VSPLIT=0 disables)
     std::size_t plane(unsigned rows, unsigned stride) const { return split ? std::size_t(rows) * stride : 0; }
@@ -1013,7 +1013,7 @@ std::unique_ptr<VisionTower> VisionTower::load(const std::string& dir) {
     std::unique_ptr<VisionTower> vt(new VisionTower());
     auto& im = *vt->impl_;
     ck(hipStreamCreateWithFlags(&im.stream, hipStreamNonBlocking), "stream");
-    im.query_group = strix::envcfg::flag("STRIX_H3_TE_VISION_GROUP", false);
+    im.query_group = strix::envcfg::flag("STRIX_H3_TE_VISION_GROUP", true);
     if (const char* sp = ::strix::levers::raw("STRIX_H3_TE_VSPLIT"); sp && sp[0] == '0') im.split = false;
     SafetensorsFile f(dir + "/te-vision.safetensors");
     im.patch = load_vlinear(f, "v.patch_embed.proj", im.stream, {1152, 3, 2, 16, 16});

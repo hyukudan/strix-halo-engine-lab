@@ -64,8 +64,10 @@ struct PackedW4A8 {
 struct PreparedW4A8 {
     std::vector<std::uint8_t> scale_ids;
     std::vector<std::uint16_t> pairs;
+    std::vector<std::int8_t> nibbles;  // [num_scales * 16]: compact LDS nibble LUT (~2 KiB for FP8 E4M3FN)
+    std::uint32_t num_scales = 0;
     unsigned group_shift = 0;
-    std::size_t bytes() const { return scale_ids.size() + pairs.size() * sizeof(std::uint16_t); }
+    std::size_t bytes() const { return scale_ids.size() + pairs.size() * sizeof(std::uint16_t) + nibbles.size(); }
 };
 inline PreparedW4A8 prepare_w4a8(const PackedW4A8& p) {
     PreparedW4A8 out;
@@ -89,13 +91,18 @@ inline PreparedW4A8 prepare_w4a8(const PackedW4A8& p) {
         for (float s : p.scales_f32) if (!insert(s)) return {};
     }
     out.pairs.resize(scales.size() * 256U);
+    out.nibbles.resize(scales.size() * 16U);
+    out.num_scales = static_cast<std::uint32_t>(scales.size());
     const float* cb = p.codebook.empty() ? nullptr : p.codebook.data();
-    for (unsigned id = 0; id < scales.size(); ++id)
+    for (unsigned id = 0; id < scales.size(); ++id) {
+        for (unsigned c = 0; c < 16U; ++c)
+            out.nibbles[id * 16U + c] = w4a8_code(std::uint8_t(c), 0, scales[id], cb);
         for (unsigned u = 0; u < 256U; ++u) {
-            const auto lo = std::uint8_t(w4a8_code(std::uint8_t(u), 0, scales[id], cb));
-            const auto hi = std::uint8_t(w4a8_code(std::uint8_t(u), 1, scales[id], cb));
+            const auto lo = std::uint8_t(out.nibbles[id * 16U + (u & 15U)]);
+            const auto hi = std::uint8_t(out.nibbles[id * 16U + (u >> 4U)]);
             out.pairs[id * 256U + u] = std::uint16_t(unsigned(lo) | (unsigned(hi) << 8U));
         }
+    }
     out.scale_ids.reserve(p.scales_fp8.size() + p.scales_f32.size());
     if (!p.scales_fp8.empty()) {
         std::uint8_t map[256]{};

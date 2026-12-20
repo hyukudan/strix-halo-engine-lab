@@ -389,6 +389,16 @@ DeviceModel::DeviceModel(const block::GlobalWeights& g, block::BlockSource& src,
         d.fc1_fused = block::fuse_fc1(b->fc1, !fc1_plain);
         if (!d.fc1_fused) {
             q(b->fc1, d.fc1_c, d.fc1_s, d.fc1, d.fc1_p);
+        } else if (b->fc1.operand == gemm::Operand::w4a8) {
+            const auto p = gemm::permute_w4a8_fc1_for_swiglu(b->fc1.w.data(), b->fc1.ws.data(), b->fc1.packed, b->fc1.n, b->fc1.k);
+            block::QLinear pq;
+            pq.n = b->fc1.n;
+            pq.k = b->fc1.k;
+            pq.operand = gemm::Operand::w4a8;
+            pq.w = p.codes;
+            pq.ws = p.scales;
+            pq.packed = p.packed;
+            q(pq, d.fc1_c, d.fc1_s, d.fc1, d.fc1_p);
         } else {
             const gemm::SwiGLUWeights p = gemm::permute_fc1_for_swiglu(b->fc1.w.data(), b->fc1.ws.data(), b->fc1.n, b->fc1.k);
             d.fc1_c = upload(p.codes);
@@ -704,11 +714,12 @@ struct DeviceDistRank::Impl {
     }
     // One part of the split K/V message: the bytes [off, off + bytes) of TX[j] / RX[j]. The exchange runs on sx after
     // the producer (everything enqueued on s so far): s keeps computing while the message is staged and sent.
-    bool start_part(int j, int part, std::size_t off, std::size_t bytes, std::uint32_t layer) {
+    bool start_part(int j, int part, std::size_t off, std::size_t bytes, std::uint32_t layer, std::size_t next_bytes = 0) {
         ck(hipEventRecord(ev_produced, s), "produced");
         ck(hipStreamWaitEvent(sx, ev_produced, 0), "producer wait");
         in_flight = true;
         last_started = layer;
+        comm->set_next_direct_hint(next_bytes);
         part_pending[j][part] = comm->start_async(sx, tx[j].as<std::byte>() + off, rx[j].as<std::byte>() + off, bytes,
             tag(layer | (part ? 0x80000000U : 0U)), last_use[j], part_free[j][part]);
         return part_pending[j][part];
@@ -753,9 +764,10 @@ struct DeviceDistRank::Impl {
         clear_padding(msg);
         return msg;
     }
-    void start(int j, std::uint32_t layer) {
+    void start(int j, std::uint32_t layer, std::size_t next_bytes = 0) {
         in_flight = true;
         last_started = layer;
+        comm->set_next_direct_hint(next_bytes);
         src_pending[j] = comm->start_async(s, tx[j].as<void>(), rx[j].as<void>(), sp.message_bytes(), tag(layer), last_use[j], source_free[j]);
     }
     void finish(int j) {
@@ -1103,12 +1115,12 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
             const auto f0 = std::chrono::steady_clock::now();
             I.finish_part(j, 0);  // the tail rows were computing meanwhile
             res.timing[i].finish_host_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - f0).count();
-            if (I.start_part(j, 1, head_bytes, tail_bytes, i)) ++pipeline_tails;
+            if (I.start_part(j, 1, head_bytes, tail_bytes, i, i + 1U < nblocks ? head_bytes : 0U)) ++pipeline_tails;
             attention(i);
         };
         adaln(0);
         pre(0, 0, a, 0);
-        if (I.start_part(0, 0, 0, head_bytes, 0)) ++pipeline_heads;
+        if (I.start_part(0, 0, 0, head_bytes, 0, tail_bytes)) ++pipeline_heads;
         pre(0, a, n - a, 1);
         exchange_and_attend(0);
         for (std::uint32_t i = 0; i < nblocks; ++i) {
@@ -1117,7 +1129,7 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
             post(i, 0, a);
             if (next) {
                 pre(i + 1U, 0, a, 0);
-                if (I.start_part(static_cast<int>((i + 1U) & 1U), 0, 0, head_bytes, i + 1U)) ++pipeline_heads;
+                if (I.start_part(static_cast<int>((i + 1U) & 1U), 0, 0, head_bytes, i + 1U, tail_bytes)) ++pipeline_heads;
             }
             post(i, a, n - a);
             launch_digest(x, std::size_t{n} * kHidden, std::uint64_t{sp.first(own)} * kHidden,
@@ -1240,7 +1252,7 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
                 pm(kpSparse);
             }
             if (role.world == 2U) {
-                if (!staged && !prune) I.start(par, i);
+                if (!staged && !prune) I.start(par, i, i + 1U < nblocks ? sp.message_bytes() : 0U);
                 if (hook && opt.inject == Inject::throw_in_flight) {
                     I.injected = true;
                     throw InjectedFailure("injected failure in block " + std::to_string(i) + " with the exchange in flight");
