@@ -188,13 +188,13 @@ struct ResidentEdges {
 
 __global__ void select_path(const unsigned* ids, const float* unary, const float* hidden,
                             const std::uint16_t* pred, const std::uint16_t* succ,
-                            unsigned* tokens) {
+                            unsigned* tokens, unsigned steps=15) {
     unsigned c=threadIdx.x/32, lane=threadIdx.x%32;
     __shared__ float scores[16];
     __shared__ unsigned cur_tok;
     if (!threadIdx.x) cur_tok=tokens[0];
     __syncthreads();
-    for (unsigned r=0; r<15; ++r) {
+    for (unsigned r=0; r<steps; ++r) {
         unsigned i=r*16+c;
         float sum=0;
         for (unsigned j=lane; j<256; j+=32)
@@ -214,12 +214,12 @@ __global__ void select_path(const unsigned* ids, const float* unary, const float
 
 __global__ void select_path_batched(const unsigned* ids, const float* unary, const float* hidden,
                                     const std::uint16_t* pred, const std::uint16_t* succ,
-                                    unsigned* tokens, unsigned steps=15) {
+                                    unsigned* tokens, unsigned steps=15, unsigned block_rows=16) {
     const unsigned b=blockIdx.x;
     ids+=std::size_t{b}*steps*16;
     unary+=std::size_t{b}*steps*16;
-    hidden+=std::size_t{b}*16*256;
-    tokens+=std::size_t{b}*16;
+    hidden+=std::size_t{b}*block_rows*256;
+    tokens+=std::size_t{b}*block_rows;
     unsigned c=threadIdx.x/32, lane=threadIdx.x%32;
     __shared__ float scores[16];
     __shared__ unsigned cur_tok;

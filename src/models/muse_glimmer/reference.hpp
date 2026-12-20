@@ -38,7 +38,8 @@ inline spec::ExactDistribution head_law(std::span<const float> scores,std::span<
 // One complete round price per target width, including the anchor.
 // Without a measured table use relative weight passes for the packed
 // projections. The five assistant layers always process the full block.
-using WindowPrices=std::array<double,17>;
+inline constexpr unsigned kMaxDraftBlock = 32U;
+using WindowPrices=std::array<double,kMaxDraftBlock+1>;
 
 // Keep savings from productive rounds across a streak of rejections.
 // Two empty initial rounds still bound the cost on unpredictable input.
@@ -47,40 +48,48 @@ struct DraftBudget {
     unsigned rounds = 0;
     bool accepted = false;
 
-    bool retire(const WindowPrices& prices, unsigned rows, unsigned kept) {
+    bool retire(const WindowPrices& prices, unsigned rows, unsigned kept, unsigned max_block = 16U) {
         ++rounds;
         accepted |= kept>1;
         excess_ms+=prices[rows]-kept*prices[1];
-        return rounds>=2 && (!accepted || excess_ms>=prices.back());
+        const unsigned cap_idx = std::min(max_block, kMaxDraftBlock);
+        return rounds>=2 && (!accepted || excess_ms>=prices[cap_idx]);
     }
 };
 
 inline WindowPrices read_window_prices(const std::filesystem::path& path) {
     std::ifstream in(path);
     WindowPrices prices{};
-    for (unsigned r=1;r<=16;++r)
-        if (!(in>>prices[r]) || !(prices[r]>0 && std::isfinite(prices[r])))
-            throw std::invalid_argument("--window-ms expects 16 positive complete round times");
-    std::string extra;
-    if (in>>extra) throw std::invalid_argument("extra --window-ms entries");
+    unsigned count = 0;
+    double value = 0;
+    while (in >> value) {
+        if (count >= kMaxDraftBlock || !(value > 0 && std::isfinite(value)))
+            throw std::invalid_argument("--window-ms expects 16..32 positive complete round times");
+        prices[++count] = value;
+    }
+    if (count < 16U || !in.eof())
+        throw std::invalid_argument("--window-ms expects 16..32 positive complete round times");
+    const double slope = std::max(0.0, prices[count] - prices[count - 1U]);
+    for (unsigned r = count + 1U; r <= kMaxDraftBlock; ++r)
+        prices[r] = prices[count] + slope * static_cast<double>(r - count);
     return prices;
 }
 
 inline WindowPrices packed_prices() {
     WindowPrices prices{};
-    for (unsigned r=1;r<=16;++r)
+    for (unsigned r=1;r<=kMaxDraftBlock;++r)
         prices[r]=r/4+r%4+4.*5./52.;
     return prices;
 }
 
 struct PackedSelector {
-    std::array<unsigned,15*16> ids{};
-    std::array<float,15*16*16> edges{};
+    std::array<unsigned,(kMaxDraftBlock-1)*16> ids{};
+    std::array<float,(kMaxDraftBlock-1)*16*16> edges{};
 
     // The modal predecessor is a forecast only. The sampled law below
     // always uses the actual draw at the preceding position.
     void forecast(std::span<spec::DraftFeatures> rows,TokenSamplingPolicy policy) const {
-        if (rows.size()>15) throw std::invalid_argument("Muse selector forecast depth");
+        if (rows.size()>kMaxDraftBlock-1) throw std::invalid_argument("Muse selector forecast depth");
         if (policy.temperature==0) policy.temperature=1;
         unsigned prev=0;
         for (std::size_t j=0;j<rows.size();++j) {
@@ -98,7 +107,7 @@ struct PackedSelector {
 
     spec::BlockProposal propose(unsigned first,unsigned neural,const TokenSamplingPolicy& policy,
                                 spec::ExactCounter choose) const {
-        if (neural>15) throw std::invalid_argument("Muse selector proposal depth");
+        if (neural>kMaxDraftBlock-1) throw std::invalid_argument("Muse selector proposal depth");
         auto law=[&](std::span<const unsigned> prefix) {
             const auto j=prefix.size();
             auto candidates=std::span(this->ids).subspan(j*16,16);
@@ -183,6 +192,7 @@ public:
     virtual unsigned context_limit() const = 0;
     virtual unsigned prompt_tile_rows() const { return 256U; }
     virtual unsigned cohort_tile_rows() const { return 32U; }
+    virtual unsigned draft_block_rows() const { return 16U; }
     virtual std::uint32_t prefill_slot(unsigned slot, unsigned pos,
                                        std::span<const std::uint32_t> tokens) = 0;
     virtual std::vector<std::uint32_t> batch_step(std::span<const SlotSegment> segments) = 0;

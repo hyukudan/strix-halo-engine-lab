@@ -162,12 +162,128 @@ void check_prefill() {
                     if (ref128[r*n+col]!=expect) throw std::runtime_error("INT4 A8 MMA exactness mismatch");
                 }
             }
-            for (unsigned count : {1U,4U,8U,13U,16U,17U,32U,64U}) {
+            for (unsigned count : {1U,4U,8U,13U,16U,17U,24U,32U,64U}) {
                 check(cudaMemset(y,0,count*n*sizeof(float)));
                 sm::quantize_a8_rows(x,q8,xsc,xgs,k,count,nullptr);
                 sm::project_fractional_a8(w,scales,offsets,q8,xsc,xgs,y,n,k,count,parts,nullptr);
                 check(cudaDeviceSynchronize());
                 if (std::memcmp(y,ref128,count*n*sizeof(float))) throw std::runtime_error("INT4 A8 R=1..128 parity mismatch");
+            }
+        }
+        // Verify bit-exact parity of fused SM120 norm/residual/swiglu + A8/NVFP4 pack kernels.
+        {
+            constexpr unsigned fr = 4U, fw = 1024U;
+            auto* fx_ref = buffer<float>(fr * fw);
+            auto* fy_ref = buffer<float>(fr * fw);
+            auto* fx_got = buffer<float>(fr * fw);
+            auto* fy_got = buffer<float>(fr * fw);
+            auto* fu_in  = buffer<float>(fr * fw);
+            auto* fw1    = buffer<unsigned short>(fw);
+            auto* fw2    = buffer<unsigned short>(fw);
+            auto* q8_ref = buffer<std::int8_t>(fr * fw);
+            auto* q8_got = buffer<std::int8_t>(fr * fw);
+            auto* sc_ref = buffer<float>(fr);
+            auto* sc_got = buffer<float>(fr);
+            auto* gs_ref = buffer<int>(fr * (fw / 256U));
+            auto* gs_got = buffer<int>(fr * (fw / 256U));
+            auto* rmax   = buffer<unsigned>(fr);
+            auto* pk_ref = buffer<unsigned char>(fr * (fw / 2U));
+            auto* bk_ref = buffer<unsigned char>(fr * (fw / 16U));
+            auto* pk_got = buffer<unsigned char>(fr * (fw / 2U));
+            auto* bk_got = buffer<unsigned char>(fr * (fw / 16U));
+            for (unsigned i = 0; i < fr * fw; ++i) {
+                fx_ref[i] = fx_got[i] = float(int((i * 19U) % 41U) - 20) * 0.0625F;
+                fy_ref[i] = fy_got[i] = float(int((i * 13U) % 37U) - 18) * 0.0625F;
+                fu_in[i]  = float(int((i * 23U) % 29U) - 14) * 0.0625F;
+            }
+            for (unsigned i = 0; i < fw; ++i) {
+                fw1[i] = static_cast<unsigned short>(0x3c00U + ((i * 7U) & 0x1ffU));
+                fw2[i] = static_cast<unsigned short>(0x3c00U + ((i * 11U) & 0x1ffU));
+            }
+            // 1) norm_a8_rows vs op::norm + quantize_a8_rows
+            strix::exec::dense_step::norm<<<fr, 256>>>(fx_ref, fy_ref, fw1, fw, 1e-5F, true, false, 1.F);
+            sm::quantize_a8_rows(fy_ref, q8_ref, sc_ref, gs_ref, fw, fr, nullptr);
+            sm::norm_a8_rows(fx_got, fy_got, fw1, q8_got, sc_got, gs_got, fw, 1e-5F, fr, nullptr);
+            check(cudaDeviceSynchronize());
+            if (std::memcmp(q8_ref, q8_got, fr * fw) || std::memcmp(sc_ref, sc_got, fr * sizeof(float)) ||
+                std::memcmp(gs_ref, gs_got, fr * (fw / 256U) * sizeof(int)))
+                throw std::runtime_error("norm_a8_rows mismatch");
+            // 2) norm_pack_groups vs op::norm + pack_groups
+            sm::pack_groups<<<(fr * fw / 2U + 127U) / 128U, 128>>>(fy_ref, pk_ref, bk_ref, fr * fw / 2U, 0x1p-8F);
+            sm::norm_pack_groups<<<fr, 256>>>(fx_got, fw1, fw, 1e-5F, pk_got, bk_got, 0x1p-8F);
+            check(cudaDeviceSynchronize());
+            if (std::memcmp(pk_ref, pk_got, fr * fw / 2U) || std::memcmp(bk_ref, bk_got, fr * fw / 16U))
+                throw std::runtime_error("norm_pack_groups mismatch");
+            // 3) norm_residual_prenorm_a8_rows & norm_residual_prenorm_pack_groups
+            for (unsigned i = 0; i < fr * fw; ++i) {
+                fx_ref[i] = fx_got[i] = float(int((i * 19U) % 41U) - 20) * 0.0625F;
+                fy_ref[i] = fy_got[i] = float(int((i * 13U) % 37U) - 18) * 0.0625F;
+            }
+            strix::exec::dense_step::norm<<<fr, 256>>>(fy_ref, fx_ref, fw1, fw, 1e-8F, true, true, 1.F);
+            strix::exec::dense_step::norm<<<fr, 256>>>(fx_ref, fy_ref, fw2, fw, 1e-5F, true, false, 1.F);
+            sm::quantize_a8_rows(fy_ref, q8_ref, sc_ref, gs_ref, fw, fr, nullptr);
+            sm::pack_groups<<<(fr * fw / 2U + 127U) / 128U, 128>>>(fy_ref, pk_ref, bk_ref, fr * fw / 2U, 0x1p-8F);
+            sm::norm_residual_prenorm_a8_rows(fy_got, fx_got, fw1, fw2, q8_got, sc_got, gs_got, fw, 1e-8F, 1e-5F, fr, nullptr, rmax);
+            check(cudaDeviceSynchronize());
+            if (std::memcmp(fx_ref, fx_got, fr * fw * sizeof(float)) ||
+                std::memcmp(q8_ref, q8_got, fr * fw) || std::memcmp(sc_ref, sc_got, fr * sizeof(float)) ||
+                std::memcmp(gs_ref, gs_got, fr * (fw / 256U) * sizeof(int)))
+                throw std::runtime_error("norm_residual_prenorm_a8_rows mismatch");
+            for (unsigned i = 0; i < fr * fw; ++i) {
+                fx_got[i] = float(int((i * 19U) % 41U) - 20) * 0.0625F;
+                fy_got[i] = float(int((i * 13U) % 37U) - 18) * 0.0625F;
+            }
+            sm::norm_residual_prenorm_pack_groups<<<fr, 256>>>(fy_got, fx_got, fw1, fw2, fw, 1e-8F, 1e-5F, pk_got, bk_got, 0x1p-8F);
+            check(cudaDeviceSynchronize());
+            if (std::memcmp(fx_ref, fx_got, fr * fw * sizeof(float)) ||
+                std::memcmp(pk_ref, pk_got, fr * fw / 2U) || std::memcmp(bk_ref, bk_got, fr * fw / 16U))
+                throw std::runtime_error("norm_residual_prenorm_pack_groups mismatch");
+            // 4) swiglu_a8_rows (multi-CTA) & swiglu_pack_groups
+            for (unsigned i = 0; i < fr * fw; ++i) fx_ref[i] = fx_got[i] = float(int((i * 17U) % 39U) - 19) * 0.0625F;
+            strix::exec::dense_step::swiglu<<<fr * fw / 256U, 256>>>(fx_ref, fu_in);
+            sm::quantize_a8_rows(fx_ref, q8_ref, sc_ref, gs_ref, fw, fr, nullptr);
+            sm::pack_groups<<<(fr * fw / 2U + 127U) / 128U, 128>>>(fx_ref, pk_ref, bk_ref, fr * fw / 2U, 0x1p-8F);
+            sm::swiglu_pack_groups<<<(fr * fw / 2U + 127U) / 128U, 128>>>(fx_got, fu_in, pk_got, bk_got, fr * fw / 2U, 0x1p-8F);
+            sm::swiglu_a8_rows(fx_got, fu_in, rmax, q8_got, sc_got, gs_got, fw, fr, nullptr, true);
+            check(cudaDeviceSynchronize());
+            if (std::memcmp(q8_ref, q8_got, fr * fw) || std::memcmp(sc_ref, sc_got, fr * sizeof(float)) ||
+                std::memcmp(gs_ref, gs_got, fr * (fw / 256U) * sizeof(int)) ||
+                std::memcmp(pk_ref, pk_got, fr * fw / 2U) || std::memcmp(bk_ref, bk_got, fr * fw / 16U))
+                throw std::runtime_error("fused swiglu a8/nvfp4 mismatch");
+            for (void* p : std::initializer_list<void*>{fx_ref,fy_ref,fx_got,fy_got,fu_in,fw1,fw2,q8_ref,q8_got,sc_ref,sc_got,gs_ref,gs_got,rmax,pk_ref,bk_ref,pk_got,bk_got})
+                check(cudaFree(p));
+        }
+        // Verify NVFP4 SplitK (k=2048, n=256/1024) bit-exact invariance across R=1,4,8,16,24 + tight parity vs SplitK=1.
+        {
+            constexpr unsigned sk_k = 2048U, sk_rows = 24U;
+            for (unsigned sk_n : {256U, 1024U}) {
+                auto* sw = buffer<unsigned>(sk_n * sk_k / 8U);
+                auto* sws = buffer<unsigned>(sk_n * sk_k / 64U);
+                auto* sa = buffer<unsigned>(sk_rows * sk_k / 8U);
+                auto* sas = buffer<unsigned>(sk_rows * sk_k / 64U);
+                auto* sy_ref = buffer<float>(sk_rows * sk_n);
+                auto* sy24 = buffer<float>(sk_rows * sk_n);
+                auto* sy = buffer<float>(sk_rows * sk_n);
+                for (unsigned i = 0; i < sk_n * sk_k / 8U; ++i) sw[i] = next();
+                for (unsigned i = 0; i < sk_n * sk_k / 64U; ++i) sws[i] = 0x30303030U + (next() & 0x0f0f0f0fU);
+                for (unsigned i = 0; i < sk_rows * sk_k / 8U; ++i) sa[i] = next();
+                for (unsigned i = 0; i < sk_rows * sk_k / 64U; ++i) sas[i] = 0x30303030U + (next() & 0x0f0f0f0fU);
+                sm::packed_rows<4, true, 4, 1><<<dim3(sk_n / 64U, 1U), 128>>>(sw, sws, sa, sas, sy_ref, sk_k, sk_rows, 0.25F);
+                sm::project_four<true>(sw, sws, nullptr, sa, sas, sy24, sk_n, sk_k, sk_rows, 1U, 0.25F, nullptr);
+                check(cudaDeviceSynchronize());
+                for (unsigned i = 0; i < sk_rows * sk_n; ++i) {
+                    const float tol = fmaxf(1e-3F, fabsf(sy_ref[i]) * 0.02F);
+                    if (!std::isfinite(sy24[i]) || fabsf(sy24[i] - sy_ref[i]) > tol)
+                        throw std::runtime_error("NVFP4 SplitK accuracy mismatch");
+                }
+                for (unsigned cnt : {1U, 4U, 8U, 16U, 24U}) {
+                    check(cudaMemset(sy, 0, cnt * sk_n * sizeof(float)));
+                    sm::project_four<true>(sw, sws, nullptr, sa, sas, sy, sk_n, sk_k, cnt, 1U, 0.25F, nullptr);
+                    check(cudaDeviceSynchronize());
+                    if (std::memcmp(sy, sy24, cnt * sk_n * sizeof(float)))
+                        throw std::runtime_error("NVFP4 SplitK R=1..24 invariance mismatch");
+                }
+                for (void* p : std::initializer_list<void*>{sw, sws, sa, sas, sy_ref, sy24, sy}) check(cudaFree(p));
             }
         }
         check(cudaFree(q8)); check(cudaFree(xsc)); check(cudaFree(xgs)); check(cudaFree(qref)); check(cudaFree(ref128));
@@ -196,7 +312,8 @@ void check_batched_gqa_and_dflash() {
 
     // 1. Batched GQA (store_heads_batched, causal_gate_batched, split_attention_batched / split_gate_batched)
     //    vs solo single-slot store_heads + causal_gate for C=2 and C=4, including ring wrap & noncausal draft block.
-    constexpr unsigned heads = 4, kv = 2, capacity = 97;
+    //    Also tests heads=8, kv=2 so split_keys_batched<4> GQA sharing is directly exercised.
+    constexpr unsigned heads = 8, kv = 2, capacity = 97;
     constexpr std::size_t slot_stride = std::size_t{capacity} * kv * 256;
     for (unsigned C : {2U, 4U}) {
         const std::vector<unsigned> seg_lens = (C == 2) ? std::vector<unsigned>{3, 7} : std::vector<unsigned>{1, 5, 16, 3};
@@ -388,14 +505,16 @@ void check_batched_gqa_and_dflash() {
     }
     for (void* p : std::initializer_list<void*>{w_codes, w_scales, w_offsets}) check(GPU(Free)(p));
 
-    // 3. Batched DFlash-2 shortlist_batched + select_path_batched + verify_prefix_batched at C=4 vs solo.
-    constexpr unsigned C = 4, blk = 16, small_v = 256;
+    // 3. Batched DFlash-2 shortlist_batched + select_path_batched + verify_prefix_batched at C=4 vs solo (blk=16, 24).
+    for (unsigned blk : {16U, 24U}) {
+    constexpr unsigned C = 4, small_v = 256;
+    const unsigned steps = blk - 1U;
     auto* d_logits_b = buffer<float>(C * blk * small_v);
     auto* d_logits_s = buffer<float>(C * blk * small_v);
-    auto* ids_b = buffer<unsigned>(C * 15 * 16);
-    auto* ids_s = buffer<unsigned>(C * 15 * 16);
-    auto* unary_b = buffer<float>(C * 15 * 16);
-    auto* unary_s = buffer<float>(C * 15 * 16);
+    auto* ids_b = buffer<unsigned>(C * steps * 16);
+    auto* ids_s = buffer<unsigned>(C * steps * 16);
+    auto* unary_b = buffer<float>(C * steps * 16);
+    auto* unary_s = buffer<float>(C * steps * 16);
     auto* hidden = buffer<float>(C * blk * 256);
     auto* pred = buffer<std::uint16_t>(small_v * 256);
     auto* succ = buffer<std::uint16_t>(small_v * 256);
@@ -413,16 +532,16 @@ void check_batched_gqa_and_dflash() {
         toks_b[b * blk] = toks_s[b * blk] = (b * 37 + 5) % small_v;
         for (unsigned r = 1; r < blk; ++r) toks_b[b * blk + r] = toks_s[b * blk + r] = 0;
     }
-    draft::shortlist_batched<<<dim3(C * 15, 1), 256, 0, stream>>>(
+    draft::shortlist_batched<<<dim3(C * steps, 1), 256, 0, stream>>>(
         d_logits_b, small_v, 1.F, 0.F, ids_b, unary_b, blk);
-    draft::select_path_batched<<<C, 512, 0, stream>>>(ids_b, unary_b, hidden, pred, succ, toks_b);
+    draft::select_path_batched<<<C, 512, 0, stream>>>(ids_b, unary_b, hidden, pred, succ, toks_b, steps, blk);
     for (unsigned b = 0; b < C; ++b) {
-        draft::shortlist<<<15, 256, 0, stream>>>(
+        draft::shortlist<<<steps, 256, 0, stream>>>(
             d_logits_s + b * blk * small_v, small_v, 1.F, 0.F,
-            ids_s + b * 15 * 16, unary_s + b * 15 * 16);
+            ids_s + b * steps * 16, unary_s + b * steps * 16);
         draft::select_path<<<1, 512, 0, stream>>>(
-            ids_s + b * 15 * 16, unary_s + b * 15 * 16, hidden + b * blk * 256,
-            pred, succ, toks_s + b * blk);
+            ids_s + b * steps * 16, unary_s + b * steps * 16, hidden + b * blk * 256,
+            pred, succ, toks_s + b * blk, steps);
     }
     check(GPU(StreamSynchronize)(stream));
     if (std::memcmp(toks_b, toks_s, C * blk * sizeof(unsigned)) != 0)
@@ -453,6 +572,7 @@ void check_batched_gqa_and_dflash() {
     for (void* p : std::initializer_list<void*>{d_logits_b, d_logits_s, ids_b, ids_s, unary_b, unary_s,
             hidden, pred, succ, toks_b, toks_s, res_b, res_s, offsets, counts, kept_b, stops})
         check(GPU(Free)(p));
+    }
     check(GPU(StreamDestroy)(stream));
 }
 } // namespace

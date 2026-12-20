@@ -56,10 +56,23 @@ __global__ void norm(const float* x, float* out, const unsigned short* weights,
               [&](unsigned, float a) { s += a*a; });
     sum[t] = s;
     __syncthreads();
+#if defined(STRIX_PACKED_ROWS_SM120)
+    for (unsigned d=blockDim.x/2; d>=32; d/=2) {
+        if (t<d) sum[t] += sum[t+d];
+        __syncthreads();
+    }
+    if (t<32) {
+        float v = sum[t];
+        for (unsigned d=16; d; d/=2) v += __shfl_down_sync(0xffffffffU, v, d);
+        if (!t) sum[0] = v;
+    }
+    __syncthreads();
+#else
     for (unsigned d=blockDim.x/2; d; d/=2) {
         if (t<d) sum[t] += sum[t+d];
         __syncthreads();
     }
+#endif
     float inv = 1.F/sqrtf(sum[0]/width+eps);
     float peak = 0.F;
     struct Inputs { float x, w, skip; };
@@ -101,10 +114,23 @@ __global__ void norm_residual_prenorm(float* y, float* x,
               [&](unsigned, float a) { s1 += a * a; });
     smem[t] = s1;
     __syncthreads();
+#if defined(STRIX_PACKED_ROWS_SM120)
+    for (unsigned d = blockDim.x / 2; d >= 32; d /= 2) {
+        if (t < d) smem[t] += smem[t + d];
+        __syncthreads();
+    }
+    if (t < 32) {
+        float v = smem[t];
+        for (unsigned d = 16; d; d /= 2) v += __shfl_down_sync(0xffffffffU, v, d);
+        if (!t) smem[0] = v;
+    }
+    __syncthreads();
+#else
     for (unsigned d = blockDim.x / 2; d; d /= 2) {
         if (t < d) smem[t] += smem[t + d];
         __syncthreads();
     }
+#endif
     const float inv1 = 1.F / sqrtf(smem[0] / width + eps_post);
     float s2 = 0.F;
     struct PostIn { float y, w, skip; };
@@ -118,10 +144,23 @@ __global__ void norm_residual_prenorm(float* y, float* x,
     __syncthreads();
     smem[t] = s2;
     __syncthreads();
+#if defined(STRIX_PACKED_ROWS_SM120)
+    for (unsigned d = blockDim.x / 2; d >= 32; d /= 2) {
+        if (t < d) smem[t] += smem[t + d];
+        __syncthreads();
+    }
+    if (t < 32) {
+        float v = smem[t];
+        for (unsigned d = 16; d; d /= 2) v += __shfl_down_sync(0xffffffffU, v, d);
+        if (!t) smem[0] = v;
+    }
+    __syncthreads();
+#else
     for (unsigned d = blockDim.x / 2; d; d /= 2) {
         if (t < d) smem[t] += smem[t + d];
         __syncthreads();
     }
+#endif
     const float inv2 = 1.F / sqrtf(smem[0] / width + eps_pre);
     float peak = 0.F;
     struct PreIn { float x, w; };
