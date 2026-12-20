@@ -441,24 +441,40 @@ __global__ void replicate_lanes_kernel(const float *emb, float *lanes, unsigned 
 }
 
 __global__ void pack_gdp_qkv_kernel(const float *q, const float *k, const float *v, const float *tc,
-                                    float *out_qkv, float *out_taps, unsigned heads) {
-    // K=128, V=64, R=3, T=4 -> W = 704, q_w = 128, k_w = 384, v_w = 192
-    constexpr unsigned QW = 128, KW = 384, VW = 192, W = 704, T = 4;
+                                    const float *beta_rh, float *out_qkv, float *out_taps, float *out_beta,
+                                    unsigned heads) {
+    // K=128, V=64, R=3, T=4 -> W = 704, q_w = 128, k_w = 384, v_w = 192.
+    // GGUF stores ssm_conv1d as [Q | K | V] and stores K, V, and beta reflection-major [R, H, *],
+    // while gpu_rows::recurrence expects head-major [H, Q | R*K | R*V] and beta [H, R].
+    constexpr unsigned KD = 128, VD = 64, R = 3, QW = 128, KW = 384, W = 704, T = 4;
     unsigned h = blockIdx.x;
     if (h >= heads)
         return;
+    if (threadIdx.x < R)
+        out_beta[h * R + threadIdx.x] = beta_rh[threadIdx.x * heads + h];
     for (unsigned i = threadIdx.x; i < W; i += blockDim.x) {
         unsigned dst = h * W + i;
         float val;
-        if (i < QW)
-            val = q[h * QW + i];
-        else if (i < QW + KW)
-            val = k[h * KW + (i - QW)];
-        else
-            val = v[h * VW + (i - QW - KW)];
+        unsigned src;
+        if (i < QW) {
+            src = h * QW + i;
+            val = q[src];
+        } else if (i < QW + KW) {
+            unsigned ki = i - QW;
+            unsigned r = ki / KD, d = ki % KD;
+            unsigned koff = (r * heads + h) * KD + d;
+            src = heads * QW + koff;
+            val = k[koff];
+        } else {
+            unsigned vi = i - QW - KW;
+            unsigned r = vi / VD, d = vi % VD;
+            unsigned voff = (r * heads + h) * VD + d;
+            src = heads * (QW + KW) + voff;
+            val = v[voff];
+        }
         out_qkv[dst] = val;
         for (unsigned t = 0; t < T; ++t)
-            out_taps[dst * T + t] = tc[dst * T + t];
+            out_taps[dst * T + t] = tc[src * T + t];
     }
 }
 
@@ -590,7 +606,8 @@ struct NanoRunner {
 
     // Persistent device scratch buffers (zero per-token cudaMalloc!)
     gpu::Buffer<float> lanes, x_buf, y_buf, shortcut_buf;
-    gpu::Buffer<float> gdp_q, gdp_k, gdp_v, gdp_qkv, gdp_taps, gdp_beta, gdp_decay, gdp_gate, gdp_out;
+    gpu::Buffer<float> gdp_q, gdp_k, gdp_v, gdp_qkv, gdp_taps, gdp_beta, gdp_beta_hr, gdp_decay, gdp_gate,
+        gdp_out;
     gpu::Buffer<float> dense_act;
     gpu::Buffer<float> attn_q, attn_k, attn_v, attn_out, idx_k, idx_qn, idx_q, idx_w;
     gpu::Buffer<float> moe_z, moe_mixed, moe_up, moe_logits, moe_weights, moe_act, moe_slot;
@@ -605,6 +622,7 @@ struct NanoRunner {
           gdp_q(size_t(c.gdp_heads) * 128), gdp_k(size_t(c.gdp_heads) * 384),
           gdp_v(size_t(c.gdp_heads) * 192), gdp_qkv(size_t(c.gdp_heads) * 704),
           gdp_taps(size_t(c.gdp_heads) * 704 * 4), gdp_beta(size_t(c.gdp_heads) * 3),
+          gdp_beta_hr(size_t(c.gdp_heads) * 3),
           gdp_decay(c.gdp_heads), gdp_gate(size_t(c.gdp_heads) * 64), gdp_out(size_t(c.gdp_heads) * 64),
           dense_act(12288),
           attn_q(size_t(c.attn_heads) * c.head_dim), attn_k(c.head_dim), attn_v(c.head_dim),
@@ -665,11 +683,11 @@ struct NanoRunner {
         launch_matvec(store, p + "attn_gate.weight", x_buf.p, gdp_gate.p, cfg.hidden, cfg.gdp_heads * 64);
 
         pack_gdp_qkv_kernel<<<cfg.gdp_heads, 256>>>(gdp_q.p, gdp_k.p, gdp_v.p,
-                                                    store.f32(p + "ssm_conv1d.weight"), gdp_qkv.p, gdp_taps.p,
-                                                    cfg.gdp_heads);
+                                                    store.f32(p + "ssm_conv1d.weight"), gdp_beta.p, gdp_qkv.p,
+                                                    gdp_taps.p, gdp_beta_hr.p, cfg.gdp_heads);
         auto &st = *gdp_state.at(l);
         gpu::recurrence<128, 64, 3, 4><<<cfg.gdp_heads, 256>>>(
-            st.memory.p, st.history.p, gdp_qkv.p, gdp_taps.p, gdp_beta.p, gdp_decay.p, gdp_log_a.at(l)->p,
+            st.memory.p, st.history.p, gdp_qkv.p, gdp_taps.p, gdp_beta_hr.p, gdp_decay.p, gdp_log_a.at(l)->p,
             store.f32(p + "ssm_dt.bias"), gdp_gate.p, store.f32(p + "ssm_norm.weight"), gdp_out.p, -20.f,
             cfg.rms_eps, 1e-6f);
 
@@ -716,11 +734,7 @@ struct NanoRunner {
 
     void moe_ffn(unsigned l) {
         const std::string p = "blk." + std::to_string(l) + ".";
-        // Shortcut router input
-        hc_read(p + "hc_moe_read.weight", y_buf.p);
-        launch_norm(y_buf.p, shortcut_buf.p, store.f32(p + "ffn_pre_exp_norm.weight"), nullptr, cfg.hidden,
-                    cfg.rms_eps);
-        // Shared expert input
+        // Shared expert input (shortcut_buf was computed before attention/GDP mutated lanes)
         hc_read(p + "hc_ffn_read.weight", y_buf.p);
         launch_norm(y_buf.p, x_buf.p, store.f32(p + "ffn_norm.weight"), nullptr, cfg.hidden, cfg.rms_eps);
 
@@ -768,13 +782,20 @@ struct NanoRunner {
 
         for (unsigned l = 0; l < cfg.n_layers; ++l) {
             std::string p = "blk." + std::to_string(l) + ".";
+            const bool has_moe = store.map.count(p + "ffn_up_exps.weight") != 0;
+            // Shortcut MoE router input is read from the pre-attention lanes.
+            if (has_moe && store.map.count(p + "hc_moe_read.weight")) {
+                hc_read(p + "hc_moe_read.weight", y_buf.p);
+                launch_norm(y_buf.p, shortcut_buf.p, store.f32(p + "ffn_pre_exp_norm.weight"), nullptr,
+                            cfg.hidden, cfg.rms_eps);
+            }
             if (gdp_state.count(l))
                 gdp_block(l);
             else if (attn_cache.count(l))
                 attn_block(l);
             if (store.map.count(p + "ffn_up.weight"))
                 dense_ffn(l);
-            else if (store.map.count(p + "ffn_up_exps.weight"))
+            else if (has_moe)
                 moe_ffn(l);
         }
         hc_read("hc_head_read.weight", y_buf.p);
