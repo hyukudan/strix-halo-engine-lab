@@ -394,6 +394,19 @@ int run(const Args& a,const b::ImageConfig& cfg) {
     if(!a.pdd.empty()) { b::SafeTensors pdd(a.pdd); b::load_image_pdd(g,pdd,cfg); }
     else {
         if(g.pdd_steps!=6) throw std::invalid_argument("image: checkpoint needs six complete heads or --pdd-fused-heads FILE");
+        // Detect raw PDD offset bank (base head[0] + small residual delta heads[1..5]) and fuse in place.
+        const std::size_t out=b::kVideoPatch, k=g.video_out.k, slice=out*k;
+        double sum0=0.0, sum_rest=0.0;
+        for(std::size_t j=0;j<slice;++j) sum0+=double(g.video_out.w[j])*g.video_out.w[j];
+        for(std::size_t i=1;i<6;++i) for(std::size_t j=0;j<slice;++j) { const double v=g.video_out.w[i*slice+j]; sum_rest+=v*v; }
+        const double rms0=std::sqrt(sum0/double(slice)), rms_rest=std::sqrt(sum_rest/double(5*slice));
+        if(rms0>0.0 && rms_rest<0.15*rms0) {
+            for(std::size_t i=1;i<6;++i) {
+                for(std::size_t j=0;j<slice;++j) g.video_out.w[i*slice+j]+=g.video_out.w[j];
+                for(std::size_t j=0;j<out;++j) g.video_out.b[i*out+j]+=g.video_out.b[j];
+            }
+            std::cout<<"{\"image_pdd\":\"fused-raw-offset-bank\",\"rms0\":"<<rms0<<",\"rms_rest\":"<<rms_rest<<"}\n";
+        }
         g.pdd_fused=true;
     }
     b::ImageBlockSource source(st,g,cfg);
