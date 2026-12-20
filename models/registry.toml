@@ -163,3 +163,17 @@ select = "exact"
 defaults = ["models/muse-glimmer-1.5-30b.toml"]
 apps = ["src/models/muse_glimmer/serve.cpp"]
 adapter = ["src/models/muse_glimmer/plan.cpp", "src/models/muse_glimmer/checkpoint.cpp", "src/models/muse_glimmer/reference.cu"]
+
+[models.nemotron_labs_cascade_3_30b_a3b]
+name = "nemotron-labs-cascade-3-30b-a3b"
+description = "models/nemotron-labs-cascade-3-30b-a3b.toml"
+family = "nemotron_cascade3"
+cmake = "STRIX_FAMILY_NEMOTRON_CASCADE3"
+select = "exact"
+profile_tag = ""
+allow_pending_env = ""
+defaults = ["include/strix/nemotron_cascade3/config.hpp", "include/strix/model_data/nemotron_labs_cascade_3_30b_a3b.hpp"]
+apps = ["tests/nemotron_cascade3_config_tests.cpp", "tests/nemotron_cascade3_mamba2_oracle_tests.cpp"]
+adapter = ["include/strix/nemotron_cascade3/config.hpp", "include/strix/nemotron_cascade3/state_plan.hpp",
+           "src/nemotron_cascade3/config.cpp", "src/nemotron_cascade3/family.cpp",
+           "src/nemotron_cascade3/reference_cpu.cpp", "src/weight/adapters/nemotron_h.cpp"]
