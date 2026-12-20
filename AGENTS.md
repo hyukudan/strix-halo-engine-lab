@@ -248,17 +248,9 @@ changes the implementation, retain the recorded serving default until the same-b
 check establishes bitwise EXACT identity and confirms the winning regime. Record resolved
 route, capacity and policy. [Cohort serving defaults and readiness](docs/engine/scheduling/multi-request-cohort.md#shared-serving-decoder).
 
-| Engine | Recommended command / contract | Inspect | Baseline |
-|---|---|---|---|
-| Qwen | `strix-hip-decode-token MODEL.gguf $(cat prompt.ids) --generate 256`; [auto route](docs/getting-started/engine-reference.md#command-line); exact MTP decode is on when the [drafter bundle](docs/engine/speculative/mtp-native-cli.md#default-mtp-drafter-bundle) is beside the model (`--no-mtp` / `STRIX_MTP=0` = plain decode, same tokens) | `--print-effective-config` | `--baseline` / `STRIX_BASELINE=1` |
-| DeepSeek pair | `strix-deepseek41-serve MODEL.gguf --rank R --transport usb4auto`, one rank per node; [production defaults](docs/models/deepseek-v4.1/production-defaults.md) | `--print-effective-config` | `STRIX_DS41_BASELINE=1` |
-| DeepSeek RTX | Use the [standalone command and required receipt/state/reference assets](docs/models/deepseek-v4.1/rtx-standalone.md#run-and-persistent-worker) | `--print-config` | `--baseline` / `STRIX_DS41_RTX_BASELINE=1` |
-| MiniMax | `strix-minimax-rank MODEL_DIR R usb4-auto OUTPUT_DIR`, one rank per node; [resolver](src/minimax/engine/mm_defaults.cpp) | `--print-effective-config` | `STRIX_MM_BASELINE=1` |
-| GLM | `strix-glm5-rank MODEL_DIR --world 2 --rank R --transport usb4-auto --prompt PROMPT.u32 --decode 64`, one rank per node; [resolver](src/glm/load/glm_rank_defaults.hpp) | `--print-effective-config` | `--baseline` / `STRIX_GLM_BASELINE=1` |
-| Inkling 2 Mini | `strix-inkling2-mini-pair` (`--placement pair` auto chunk; `--lockstep-ep2` defaults graph + `attention-tp qkv` + rounded slots + parallel draft) | `--print-effective-config` | `--no-pair-graph --no-lockstep-rounded-slots` |
-| Cascade-3 | `strix-hip-nemotron-cascade3` (`--weight-format int4 --wire-format i4b64 --tp2-graph --moe-iu4-turbo --iu4-dense-turbo`; 2-stream AR default on TP2 `rows >= 2048`) | `--parity-test` | `STRIX_C3_2STREAM_AR=0` |
-| NemoChonk | `strix-nemochonk-run` (unified config-driven CUDA+HIP runner; GGUF Nano-95B + MTP + 422B safetensors/TierStream) | `--profile-prefill` | `--prefill-chunk 1` |
-| H3-Image | `strix-h3-image` (HIP `1x`/`2x`, `--fast-vae-fp16` default) / `strix-h3-image-cuda` (`sm_120a`) | `--dump-receipts` | `--fast-sparse` (opt-in) |
+See [README.md](README.md) and each engine's model doc under `docs/models/` for canonical
+launch commands, production defaults, and baseline/off switches (inspect at runtime with
+`--print-effective-config`, `--print-config`, or `bash scripts/bench/bench.sh list`).
 
 Qwen startup prints one `strix-build-info` and one `strix-startup-event` JSON line on stderr (read-only
 [preflight and build identity](docs/operations/startup-preflight.md); not in `--print-effective-config`
