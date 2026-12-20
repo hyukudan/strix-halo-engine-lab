@@ -2,6 +2,7 @@
 // Internal device structures and shared CUDA kernels for strix::nemotron_cascade3::CudaEngine.
 
 #include "strix/nemotron_cascade3/cuda_engine.hpp"
+#include "quant_kernels.cuh"
 
 #include "cuda/core/mamba2_cuda.cuh"
 
@@ -36,8 +37,10 @@ inline void check_cublas(cublasStatus_t status, const char* expr, int line) {
 #define C3_CUBLAS(expr) ::strix::nemotron_cascade3::detail::check_cublas((expr), #expr, __LINE__)
 
 struct MambaLayerDevice {
-    __nv_bfloat16* in_proj = nullptr;   // [in_proj_w, hidden] BF16
-    __nv_bfloat16* out_proj = nullptr;  // [hidden, d_inner] BF16
+    __nv_bfloat16* in_proj = nullptr;   // [in_proj_w, hidden] BF16 (when quant == bf16)
+    __nv_bfloat16* out_proj = nullptr;  // [hidden, d_inner] BF16 (when quant == bf16)
+    LinearWeight in_proj_w{};
+    LinearWeight out_proj_w{};
     float* conv_weight = nullptr;       // [conv_ch, conv_kernel] FP32
     float* conv_bias = nullptr;         // [conv_ch] FP32 (nullptr if !config.conv_bias)
     float* dt_bias = nullptr;           // [mamba_num_heads] FP32
@@ -47,17 +50,23 @@ struct MambaLayerDevice {
 };
 
 struct AttentionLayerDevice {
-    __nv_bfloat16* qkv_proj = nullptr;  // [q_w + 2*kv_w, hidden] BF16 (concatenated Q | K | V)
-    __nv_bfloat16* o_proj = nullptr;    // [hidden, q_w] BF16
+    __nv_bfloat16* qkv_proj = nullptr;  // [q_w + 2*kv_w, hidden] BF16 (when quant == bf16)
+    __nv_bfloat16* o_proj = nullptr;    // [hidden, q_w] BF16 (when quant == bf16)
+    LinearWeight qkv_proj_w{};
+    LinearWeight o_proj_w{};
 };
 
 struct MoeLayerDevice {
     float* router_weight = nullptr;       // [n_routed_experts, hidden] FP32 (exact FP32 router matmul)
     float* router_bias = nullptr;         // [n_routed_experts] FP32 (e_score_correction_bias)
-    __nv_bfloat16* shared_up = nullptr;   // [shared_inter, hidden] BF16
-    __nv_bfloat16* shared_down = nullptr; // [hidden, shared_inter] BF16
-    __nv_bfloat16* experts_up = nullptr;  // [n_routed_experts, moe_inter, hidden] BF16
-    __nv_bfloat16* experts_down = nullptr;// [n_routed_experts, hidden, moe_inter] BF16
+    __nv_bfloat16* shared_up = nullptr;   // [shared_inter, hidden] BF16 (when quant == bf16)
+    __nv_bfloat16* shared_down = nullptr; // [hidden, shared_inter] BF16 (when quant == bf16)
+    __nv_bfloat16* experts_up = nullptr;  // [n_routed_experts, moe_inter, hidden] BF16 (when quant == bf16)
+    __nv_bfloat16* experts_down = nullptr;// [n_routed_experts, hidden, moe_inter] BF16 (when quant == bf16)
+    LinearWeight shared_up_w{};
+    LinearWeight shared_down_w{};
+    LinearWeight experts_up_w{};
+    LinearWeight experts_down_w{};
 };
 
 struct LayerDevice {
@@ -110,6 +119,10 @@ cudaError_t launch_rmsnorm_bf16_gain(const float* x, const __nv_bfloat16* gain, 
                                      std::uint32_t rows, std::uint32_t hidden,
                                      float* out_f32, __nv_bfloat16* out_bf16, cudaStream_t stream);
 
+cudaError_t launch_rmsnorm_bf16_gain_c1_f16(const float* x, const __nv_bfloat16* gain, float eps,
+                                            std::uint32_t hidden, float* out_f32, __half* out_f16,
+                                            cudaStream_t stream);
+
 cudaError_t launch_f32_to_bf16(const float* src, __nv_bfloat16* dst, std::size_t count, cudaStream_t stream);
 
 // Vectorized BF16 GEMV for C=1: y[o] = dot(W[o,:], x) [optionally + residual or relu2].
@@ -136,6 +149,8 @@ cudaError_t launch_moe_router_topk_from_logits(const float* router_logits, const
 // Forward declarations of decode and prefill entry points on CudaEngine::Impl.
 std::uint32_t run_decode_step(CudaEngine::Impl& impl, std::uint32_t token_id, bool compute_logits);
 std::uint32_t run_prefill(CudaEngine::Impl& impl, std::span<const std::uint32_t> token_ids, bool compute_logits);
+DecodeProfile run_profile_decode(CudaEngine::Impl& impl, std::uint32_t steps);
+PrefillProfile run_profile_prefill(CudaEngine::Impl& impl, std::span<const std::uint32_t> token_ids);
 void invalidate_decode_graph(CudaEngine::Impl& impl) noexcept;
 
 }  // namespace strix::nemotron_cascade3::detail
@@ -158,8 +173,37 @@ struct strix::nemotron_cascade3::CudaEngine::Impl {
     // Resident global weights
     __nv_bfloat16* embeddings = nullptr;  // [vocab, hidden] BF16
     __nv_bfloat16* norm_f = nullptr;      // [hidden] BF16
-    __nv_bfloat16* lm_head = nullptr;     // [vocab, hidden] BF16 (aliases embeddings if tie_word_embeddings)
+    __nv_bfloat16* lm_head = nullptr;     // [vocab, hidden] BF16 (aliases embeddings if tie_word_embeddings & bf16)
+    detail::LinearWeight lm_head_w{};
     bool lm_head_owned = false;
+
+    // Opt-in quantized prefill & fast C=1 decode state (only allocated when options.quant != WeightQuant::bf16)
+    static constexpr std::uint32_t kMoeStreams = 8U;
+    static constexpr std::size_t kLtWsPerStream = 4ULL * 1024ULL * 1024ULL;
+    detail::Fp8LtRunner fp8_lt{};
+    cudaStream_t moe_streams[kMoeStreams]{};
+    cudaEvent_t moe_start_ev = nullptr;
+    cudaEvent_t moe_done_ev[kMoeStreams]{};
+    void* d_lt_ws = nullptr;                   // [kMoeStreams * kLtWsPerStream]
+    detail::Fp8AmaxState* d_amax_state = nullptr;
+    detail::Fp8AmaxState* d_normed_amax_state = nullptr;
+    std::uint8_t* d_normed_fp8 = nullptr;      // [chunk, hidden] E4M3
+    std::uint8_t* d_act_fp8 = nullptr;         // [max(chunk*max_w, chunk*K*max(H, moe_inter))] E4M3
+    float* d_tmp_proj_f32 = nullptr;           // [chunk, hidden] FP32
+    std::uint32_t* d_sorted_expert_idx = nullptr; // [chunk * K] uint32
+    std::uint32_t* h_pinned_sorted_expert_idx = nullptr;
+    std::uint8_t* d_dequant_fp8_main = nullptr;    // NVFP4 -> FP8 scratch for dense layers
+    std::uint8_t* d_dequant_fp8_moe[kMoeStreams]{}; // NVFP4 -> FP8 L2-resident scratch per MoE stream
+
+    // Fast C=1 decode FP16 activation buffers & lock-free fusion counters
+    __half* d_normed_f16 = nullptr;            // [hidden] FP16
+    __half* d_mamba_out_f16 = nullptr;         // [d_inner] FP16
+    __half* d_attn_out_f16 = nullptr;          // [q_w] FP16
+    __half* d_routed_decode_act_f16 = nullptr; // [K, moe_inter] FP16 (pre-scaled by 1/8 for overflow safety)
+    __half* d_shared_act_f16 = nullptr;        // [shared_inter] FP16 (pre-scaled by 1/8 for overflow safety)
+    unsigned* d_router_done = nullptr;         // [1] lock-free counter for fused router+topk
+    float* d_mamba_group_sq = nullptr;         // [n_groups] lock-free group sum-of-squares
+    unsigned* d_mamba_group_done = nullptr;    // [n_groups] lock-free group finish counter
 
     // Per-layer weights
     std::vector<detail::LayerDevice> layers;
@@ -248,10 +292,25 @@ struct strix::nemotron_cascade3::CudaEngine::Impl {
             (void)cudaStreamDestroy(stream);
             stream = nullptr;
         }
+        if (moe_start_ev != nullptr) {
+            (void)cudaEventDestroy(moe_start_ev);
+            moe_start_ev = nullptr;
+        }
+        for (std::uint32_t s = 0U; s < kMoeStreams; ++s) {
+            if (moe_done_ev[s] != nullptr) {
+                (void)cudaEventDestroy(moe_done_ev[s]);
+                moe_done_ev[s] = nullptr;
+            }
+            if (moe_streams[s] != nullptr) {
+                (void)cudaStreamDestroy(moe_streams[s]);
+                moe_streams[s] = nullptr;
+            }
+        }
         if (h_pinned_out_token != nullptr) (void)cudaFreeHost(h_pinned_out_token);
         if (h_pinned_topk_ids != nullptr) (void)cudaFreeHost(h_pinned_topk_ids);
         if (h_pinned_sorted_tok_idx != nullptr) (void)cudaFreeHost(h_pinned_sorted_tok_idx);
         if (h_pinned_tok_to_sorted != nullptr) (void)cudaFreeHost(h_pinned_tok_to_sorted);
+        if (h_pinned_sorted_expert_idx != nullptr) (void)cudaFreeHost(h_pinned_sorted_expert_idx);
         for (void* p : device_allocations) {
             if (p != nullptr) (void)cudaFree(p);
         }

@@ -12437,7 +12437,8 @@ if(STRIX_FAMILY_NEMOTRON_CASCADE3 AND TARGET strix_core AND TARGET strix_state)
         set(_c3_cuda_sources
             src/nemotron_cascade3/cuda/engine.cu
             src/nemotron_cascade3/cuda/engine_decode.cu
-            src/nemotron_cascade3/cuda/engine_prefill.cu)
+            src/nemotron_cascade3/cuda/engine_prefill.cu
+            src/nemotron_cascade3/cuda/quant_kernels.cu)
         if(NOT TARGET strix_cuda_core_kernels)
             list(APPEND _c3_cuda_sources
                 src/cuda/core/mamba2_decode.cu
@@ -12446,7 +12447,7 @@ if(STRIX_FAMILY_NEMOTRON_CASCADE3 AND TARGET strix_core AND TARGET strix_state)
         add_library(strix_nemotron_cascade3_cuda STATIC ${_c3_cuda_sources})
         target_include_directories(strix_nemotron_cascade3_cuda PUBLIC include PRIVATE src)
         target_link_libraries(strix_nemotron_cascade3_cuda PUBLIC
-            strix_family_nemotron_cascade3 CUDA::cudart CUDA::cublas)
+            strix_family_nemotron_cascade3 CUDA::cudart CUDA::cublas CUDA::cublasLt)
         if(TARGET strix_cuda_core_kernels)
             target_link_libraries(strix_nemotron_cascade3_cuda PUBLIC strix_cuda_core_kernels)
         endif()

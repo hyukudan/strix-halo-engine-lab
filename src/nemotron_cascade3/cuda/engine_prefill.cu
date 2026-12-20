@@ -4,6 +4,7 @@
 #include "moe_core/expert_activation.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
@@ -197,8 +198,65 @@ void cublas_bf16_gemm_f32(cublasHandle_t cublas, const __nv_bfloat16* a_bf16,
         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 }
 
+// Helper: Row-major FP8/NVFP4 weight projection via cuBLASLt FP8 Tensor Cores (output unscaled by weight row_scale).
+void quant_gemm_raw_f32(CudaEngine::Impl& impl, const LinearWeight& w, std::size_t weight_row_offset,
+                        const std::uint8_t* x_fp8, const float* x_scale_dev,
+                        float* y_f32, std::uint32_t M, std::uint32_t N, std::uint32_t K,
+                        std::uint8_t* dequant_buf, void* lt_ws, std::size_t lt_ws_bytes,
+                        cudaStream_t stream) {
+    if (w.quant == WeightQuant::fp8) {
+        const std::uint8_t* w_ptr = w.fp8.data + weight_row_offset * K;
+        impl.fp8_lt.gemm_f32(w_ptr, x_fp8, x_scale_dev, 1.0f, y_f32, M, N, K, lt_ws, lt_ws_bytes, stream);
+    } else {
+        const std::uint8_t* fp4_ptr = w.nvfp4.data + weight_row_offset * (K >> 1U);
+        const std::uint8_t* sc_ptr = w.nvfp4.scales + weight_row_offset * (K >> 4U);
+        C3_CK(launch_dequant_nvfp4_to_fp8(fp4_ptr, sc_ptr, dequant_buf, N, K, stream));
+        impl.fp8_lt.gemm_f32(dequant_buf, x_fp8, x_scale_dev, 6.0f, y_f32, M, N, K, lt_ws, lt_ws_bytes, stream);
+    }
+}
+
+const float* linear_row_scale(const LinearWeight& w) noexcept {
+    return (w.quant == WeightQuant::fp8) ? w.fp8.row_scale : w.nvfp4.row_scale;
+}
+
+cudaError_t launch_lm_head_gemv_prefill(const LinearWeight& w, const float* x, float* y,
+                                        std::uint32_t vocab, std::uint32_t hidden, cudaStream_t stream) {
+    switch (w.quant) {
+    case WeightQuant::bf16:
+        return launch_bf16_gemv(w.bf16, x, y, vocab, hidden, GemvEpilogue::none, stream);
+    case WeightQuant::fp8:
+        return launch_fp8_gemv(w.fp8, x, y, vocab, hidden, GemvEpilogue::none, stream);
+    case WeightQuant::nvfp4:
+        return launch_nvfp4_gemv(w.nvfp4, x, y, vocab, hidden, GemvEpilogue::none, stream);
+    }
+    return cudaErrorInvalidValue;
+}
+
+struct PrefillTimer {
+    cudaEvent_t a = nullptr;
+    cudaEvent_t b = nullptr;
+    PrefillTimer() {
+        C3_CK(cudaEventCreate(&a));
+        C3_CK(cudaEventCreate(&b));
+    }
+    ~PrefillTimer() {
+        if (a) (void)cudaEventDestroy(a);
+        if (b) (void)cudaEventDestroy(b);
+    }
+    void start(cudaStream_t s) { C3_CK(cudaEventRecord(a, s)); }
+    double stop_ms(cudaStream_t s) {
+        C3_CK(cudaEventRecord(b, s));
+        C3_CK(cudaEventSynchronize(b));
+        float ms = 0.0f;
+        C3_CK(cudaEventElapsedTime(&ms, a, b));
+        return static_cast<double>(ms);
+    }
+};
+
+template <bool Profile>
 void run_prefill_chunk(CudaEngine::Impl& impl, std::span<const std::uint32_t> chunk_tokens,
-                       std::uint32_t start_pos, bool compute_logits) {
+                       std::uint32_t start_pos, bool compute_logits,
+                       PrefillProfile* prof = nullptr, PrefillTimer* timer = nullptr) {
     const Config& c = impl.config;
     const auto rows = static_cast<std::uint32_t>(chunk_tokens.size());
     const std::uint32_t H = c.hidden;
@@ -212,27 +270,51 @@ void run_prefill_chunk(CudaEngine::Impl& impl, std::span<const std::uint32_t> ch
     cudaStream_t stream = impl.stream;
 
     // Upload token IDs and run embedding lookup.
+    if constexpr (Profile) timer->start(stream);
     C3_CK(cudaMemcpyAsync(impl.d_token_ids, chunk_tokens.data(),
                           static_cast<std::size_t>(rows) * sizeof(std::uint32_t),
                           cudaMemcpyHostToDevice, stream));
     C3_CK(launch_embedding_lookup_batch(impl.embeddings, impl.d_token_ids, rows, H, impl.d_h, stream));
+    if constexpr (Profile) prof->embed_norm_ms += timer->stop_ms(stream);
 
     // Precompute CSR bucketing arrays on host for MoE layers.
     std::vector<std::uint32_t> expert_counts(E, 0U);
     std::vector<std::uint32_t> expert_offsets(E + 1U, 0U);
     std::vector<std::uint32_t> expert_cursor(E, 0U);
 
+    const WeightQuant body_q = impl.stats.quant;
+    const bool use_quant = (body_q != WeightQuant::bf16);
+
     for (std::uint32_t l = 0U; l < c.layers; ++l) {
         const LayerDevice& ld = impl.layers[l];
+        if constexpr (Profile) timer->start(stream);
         C3_CK(launch_rmsnorm_bf16_gain(impl.d_h, ld.norm_weight, c.rms_eps, rows, H,
-                                       impl.d_normed_f32, impl.d_normed_bf16, stream));
+                                       impl.d_normed_f32, use_quant ? nullptr : impl.d_normed_bf16, stream));
+        if (use_quant) {
+            C3_CK(launch_quantize_f32_to_fp8_tensor(
+                impl.d_normed_f32, impl.d_normed_fp8, impl.d_normed_amax_state,
+                static_cast<std::size_t>(rows) * H, stream));
+        }
+        if constexpr (Profile) prof->embed_norm_ms += timer->stop_ms(stream);
 
         switch (ld.kind) {
         case LayerKind::mamba2: {
             const std::uint32_t m = ld.kind_index;
-            cublas_bf16_gemm_f32(impl.cublas, impl.d_normed_bf16, ld.mamba.in_proj,
-                                 impl.d_mamba_in_proj, rows, in_proj_w, H, 0.0f);
+            if constexpr (Profile) timer->start(stream);
+            if (!use_quant) {
+                cublas_bf16_gemm_f32(impl.cublas, impl.d_normed_bf16, ld.mamba.in_proj,
+                                     impl.d_mamba_in_proj, rows, in_proj_w, H, 0.0f);
+            } else {
+                quant_gemm_raw_f32(impl, ld.mamba.in_proj_w, 0U, impl.d_normed_fp8,
+                                   &impl.d_normed_amax_state->scale, impl.d_mamba_in_proj,
+                                   rows, in_proj_w, H, impl.d_dequant_fp8_main,
+                                   impl.d_lt_ws, CudaEngine::Impl::kLtWsPerStream, stream);
+                C3_CK(launch_scale_cols_inplace_f32(
+                    impl.d_mamba_in_proj, linear_row_scale(ld.mamba.in_proj_w), rows, in_proj_w, stream));
+            }
+            if constexpr (Profile) prof->mamba_proj_ms += timer->stop_ms(stream);
 
+            if constexpr (Profile) timer->start(stream);
             cuda::mamba2::Mamba2ChunkArgs args{};
             args.weights.conv_weight = ld.mamba.conv_weight;
             args.weights.conv_bias = ld.mamba.conv_bias;
@@ -248,18 +330,45 @@ void run_prefill_chunk(CudaEngine::Impl& impl, std::span<const std::uint32_t> ch
             args.workspace_bytes = impl.mamba_chunk_ws_bytes;
             args.seq_len = rows;
             C3_CK(cuda::mamba2::enqueue_chunk(impl.mamba_params, args, stream));
+            if constexpr (Profile) prof->mamba_chunk_ms += timer->stop_ms(stream);
 
-            C3_CK(launch_f32_to_bf16(impl.d_mamba_out_f32, impl.d_mamba_out_bf16,
-                                     static_cast<std::size_t>(rows) * d_inner, stream));
-            cublas_bf16_gemm_f32(impl.cublas, impl.d_mamba_out_bf16, ld.mamba.out_proj,
-                                 impl.d_h, rows, H, d_inner, 1.0f);
+            if constexpr (Profile) timer->start(stream);
+            if (!use_quant) {
+                C3_CK(launch_f32_to_bf16(impl.d_mamba_out_f32, impl.d_mamba_out_bf16,
+                                         static_cast<std::size_t>(rows) * d_inner, stream));
+                cublas_bf16_gemm_f32(impl.cublas, impl.d_mamba_out_bf16, ld.mamba.out_proj,
+                                     impl.d_h, rows, H, d_inner, 1.0f);
+            } else {
+                C3_CK(launch_quantize_f32_to_fp8_tensor(
+                    impl.d_mamba_out_f32, impl.d_act_fp8, impl.d_amax_state,
+                    static_cast<std::size_t>(rows) * d_inner, stream));
+                quant_gemm_raw_f32(impl, ld.mamba.out_proj_w, 0U, impl.d_act_fp8,
+                                   &impl.d_amax_state->scale, impl.d_tmp_proj_f32,
+                                   rows, H, d_inner, impl.d_dequant_fp8_main,
+                                   impl.d_lt_ws, CudaEngine::Impl::kLtWsPerStream, stream);
+                C3_CK(launch_scale_cols_add_residual_f32(
+                    impl.d_tmp_proj_f32, linear_row_scale(ld.mamba.out_proj_w), impl.d_h, rows, H, stream));
+            }
+            if constexpr (Profile) prof->mamba_proj_ms += timer->stop_ms(stream);
             break;
         }
         case LayerKind::attention: {
             const std::uint32_t a = ld.kind_index;
-            cublas_bf16_gemm_f32(impl.cublas, impl.d_normed_bf16, ld.attn.qkv_proj,
-                                 impl.d_attn_qkv_f32, rows, qkv_w, H, 0.0f);
+            if constexpr (Profile) timer->start(stream);
+            if (!use_quant) {
+                cublas_bf16_gemm_f32(impl.cublas, impl.d_normed_bf16, ld.attn.qkv_proj,
+                                     impl.d_attn_qkv_f32, rows, qkv_w, H, 0.0f);
+            } else {
+                quant_gemm_raw_f32(impl, ld.attn.qkv_proj_w, 0U, impl.d_normed_fp8,
+                                   &impl.d_normed_amax_state->scale, impl.d_attn_qkv_f32,
+                                   rows, qkv_w, H, impl.d_dequant_fp8_main,
+                                   impl.d_lt_ws, CudaEngine::Impl::kLtWsPerStream, stream);
+                C3_CK(launch_scale_cols_inplace_f32(
+                    impl.d_attn_qkv_f32, linear_row_scale(ld.attn.qkv_proj_w), rows, qkv_w, stream));
+            }
+            if constexpr (Profile) prof->attn_proj_ms += timer->stop_ms(stream);
 
+            if constexpr (Profile) timer->start(stream);
             const std::uint32_t max_w = std::max(q_w, kv_w);
             const dim3 unpack_grid((max_w + 255U) / 256U, rows);
             unpack_qkv_and_kv_append_batch_kernel<<<unpack_grid, 256U, 0, stream>>>(
@@ -283,33 +392,74 @@ void run_prefill_chunk(CudaEngine::Impl& impl, std::span<const std::uint32_t> ch
                     c.num_attention_heads, c.num_key_value_heads, c.head_dim, impl.d_attn_q_f32);
                 C3_CK(cudaGetLastError());
             }
+            if constexpr (Profile) prof->attn_fa_ms += timer->stop_ms(stream);
 
-            C3_CK(launch_f32_to_bf16(impl.d_attn_q_f32, impl.d_attn_out_bf16,
-                                     static_cast<std::size_t>(rows) * q_w, stream));
-            cublas_bf16_gemm_f32(impl.cublas, impl.d_attn_out_bf16, ld.attn.o_proj,
-                                 impl.d_h, rows, H, q_w, 1.0f);
+            if constexpr (Profile) timer->start(stream);
+            if (!use_quant) {
+                C3_CK(launch_f32_to_bf16(impl.d_attn_q_f32, impl.d_attn_out_bf16,
+                                         static_cast<std::size_t>(rows) * q_w, stream));
+                cublas_bf16_gemm_f32(impl.cublas, impl.d_attn_out_bf16, ld.attn.o_proj,
+                                     impl.d_h, rows, H, q_w, 1.0f);
+            } else {
+                C3_CK(launch_quantize_f32_to_fp8_tensor(
+                    impl.d_attn_q_f32, impl.d_act_fp8, impl.d_amax_state,
+                    static_cast<std::size_t>(rows) * q_w, stream));
+                quant_gemm_raw_f32(impl, ld.attn.o_proj_w, 0U, impl.d_act_fp8,
+                                   &impl.d_amax_state->scale, impl.d_tmp_proj_f32,
+                                   rows, H, q_w, impl.d_dequant_fp8_main,
+                                   impl.d_lt_ws, CudaEngine::Impl::kLtWsPerStream, stream);
+                C3_CK(launch_scale_cols_add_residual_f32(
+                    impl.d_tmp_proj_f32, linear_row_scale(ld.attn.o_proj_w), impl.d_h, rows, H, stream));
+            }
+            if constexpr (Profile) prof->attn_proj_ms += timer->stop_ms(stream);
             break;
         }
         case LayerKind::moe: {
-            // 1. Shared expert (unary ReLU^2 via shared moe_core::expert_activation)
+            // 1. Shared expert (unary ReLU^2)
             if (c.n_shared_experts > 0U) {
-                cublas_bf16_gemm_f32(impl.cublas, impl.d_normed_bf16, ld.moe.shared_up,
-                                     impl.d_shared_act_f32, rows, c.shared_intermediate_size, H, 0.0f);
-                moe_core::expert_activation::Args act_args{};
-                act_args.gate_up = impl.d_shared_act_f32;
-                act_args.output = reinterpret_cast<std::uint16_t*>(impl.d_shared_act_bf16);
-                act_args.rows = rows;
-                act_args.width = c.shared_intermediate_size;
-                act_args.gate_up_row = c.shared_intermediate_size;
-                act_args.output_row = c.shared_intermediate_size;
-                act_args.form = moe::ExpertActivation::relu2;
-                C3_CK(moe_core::expert_activation::launch(act_args, 0.0f, 0.0f, stream));
+                if constexpr (Profile) timer->start(stream);
+                if (!use_quant) {
+                    cublas_bf16_gemm_f32(impl.cublas, impl.d_normed_bf16, ld.moe.shared_up,
+                                         impl.d_shared_act_f32, rows, c.shared_intermediate_size, H, 0.0f);
+                    moe_core::expert_activation::Args act_args{};
+                    act_args.gate_up = impl.d_shared_act_f32;
+                    act_args.output = reinterpret_cast<std::uint16_t*>(impl.d_shared_act_bf16);
+                    act_args.rows = rows;
+                    act_args.width = c.shared_intermediate_size;
+                    act_args.gate_up_row = c.shared_intermediate_size;
+                    act_args.output_row = c.shared_intermediate_size;
+                    act_args.form = moe::ExpertActivation::relu2;
+                    C3_CK(moe_core::expert_activation::launch(act_args, 0.0f, 0.0f, stream));
 
-                cublas_bf16_gemm_f32(impl.cublas, impl.d_shared_act_bf16, ld.moe.shared_down,
-                                     impl.d_h, rows, H, c.shared_intermediate_size, 1.0f);
+                    cublas_bf16_gemm_f32(impl.cublas, impl.d_shared_act_bf16, ld.moe.shared_down,
+                                         impl.d_h, rows, H, c.shared_intermediate_size, 1.0f);
+                } else {
+                    quant_gemm_raw_f32(impl, ld.moe.shared_up_w, 0U, impl.d_normed_fp8,
+                                       &impl.d_normed_amax_state->scale, impl.d_shared_act_f32,
+                                       rows, c.shared_intermediate_size, H, impl.d_dequant_fp8_main,
+                                       impl.d_lt_ws, CudaEngine::Impl::kLtWsPerStream, stream);
+                    C3_CK(launch_scale_cols_relu2_f32(
+                        impl.d_shared_act_f32, linear_row_scale(ld.moe.shared_up_w),
+                        impl.d_shared_act_f32, rows, c.shared_intermediate_size, stream));
+                    C3_CK(launch_quantize_f32_to_fp8_tensor(
+                        impl.d_shared_act_f32, impl.d_act_fp8, impl.d_amax_state,
+                        static_cast<std::size_t>(rows) * c.shared_intermediate_size, stream));
+                    quant_gemm_raw_f32(impl, ld.moe.shared_down_w, 0U, impl.d_act_fp8,
+                                       &impl.d_amax_state->scale, impl.d_tmp_proj_f32,
+                                       rows, H, c.shared_intermediate_size, impl.d_dequant_fp8_main,
+                                       impl.d_lt_ws, CudaEngine::Impl::kLtWsPerStream, stream);
+                    C3_CK(launch_scale_cols_add_residual_f32(
+                        impl.d_tmp_proj_f32, linear_row_scale(ld.moe.shared_down_w), impl.d_h, rows, H, stream));
+                }
+                if constexpr (Profile) prof->moe_shared_ms += timer->stop_ms(stream);
             }
 
-            // 2. Exact FP32 router logits + device top-K
+            // 2. Exact FP32 router logits + device top-K + host CSR bucketing
+            std::chrono::steady_clock::time_point t_rb0;
+            if constexpr (Profile) {
+                C3_CK(cudaStreamSynchronize(stream));
+                t_rb0 = std::chrono::steady_clock::now();
+            }
             const float one = 1.0f, zero = 0.0f;
             C3_CUBLAS(cublasSgemm(
                 impl.cublas, CUBLAS_OP_T, CUBLAS_OP_N,
@@ -325,7 +475,7 @@ void run_prefill_chunk(CudaEngine::Impl& impl, std::span<const std::uint32_t> ch
                 c.n_group, c.topk_group, c.norm_topk_prob, c.routed_scaling_factor,
                 impl.d_topk_ids, impl.d_topk_weights, stream));
 
-            // 3. Bucket token-expert pairs by expert on host (pinned 48 KiB transfer)
+            // 3. Bucket token-expert pairs by expert on host (pinned transfer)
             const std::uint32_t total_slots = rows * K;
             const std::size_t tk_bytes = static_cast<std::size_t>(total_slots) * sizeof(std::uint32_t);
             C3_CK(cudaMemcpyAsync(impl.h_pinned_topk_ids, impl.d_topk_ids, tk_bytes,
@@ -348,6 +498,7 @@ void run_prefill_chunk(CudaEngine::Impl& impl, std::span<const std::uint32_t> ch
                     const std::uint32_t dst = expert_cursor[e]++;
                     impl.h_pinned_sorted_tok_idx[dst] = r;
                     impl.h_pinned_tok_to_sorted[flat] = dst;
+                    if (use_quant) impl.h_pinned_sorted_expert_idx[dst] = e;
                 }
             }
 
@@ -355,71 +506,171 @@ void run_prefill_chunk(CudaEngine::Impl& impl, std::span<const std::uint32_t> ch
                                   cudaMemcpyHostToDevice, stream));
             C3_CK(cudaMemcpyAsync(impl.d_tok_to_sorted, impl.h_pinned_tok_to_sorted, tk_bytes,
                                   cudaMemcpyHostToDevice, stream));
-
-            // 4. Gather normalized BF16 inputs per expert bucket
-            const dim3 gather_grid((H + 255U) / 256U, total_slots);
-            gather_bf16_rows_kernel<<<gather_grid, 256U, 0, stream>>>(
-                impl.d_normed_bf16, impl.d_sorted_tok_idx, impl.d_moe_gathered_x, total_slots, H);
-            C3_CK(cudaGetLastError());
-
-            // 5. Batched per-expert up_proj GEMMs (BF16 Tensor Cores)
-            const std::size_t up_exp_stride = static_cast<std::size_t>(c.moe_intermediate_size) * H;
-            for (std::uint32_t e = 0U; e < E; ++e) {
-                const std::uint32_t cnt = expert_counts[e];
-                if (cnt == 0U) continue;
-                const std::uint32_t off = expert_offsets[e];
-                cublas_bf16_gemm_f32(
-                    impl.cublas,
-                    impl.d_moe_gathered_x + static_cast<std::size_t>(off) * H,
-                    ld.moe.experts_up + static_cast<std::size_t>(e) * up_exp_stride,
-                    impl.d_moe_up_f32 + static_cast<std::size_t>(off) * c.moe_intermediate_size,
-                    cnt, c.moe_intermediate_size, H, 0.0f);
+            if (use_quant) {
+                C3_CK(cudaMemcpyAsync(impl.d_sorted_expert_idx, impl.h_pinned_sorted_expert_idx, tk_bytes,
+                                      cudaMemcpyHostToDevice, stream));
             }
+
+            // 4. Gather normalized inputs per expert bucket
+            if (!use_quant) {
+                const dim3 gather_grid((H + 255U) / 256U, total_slots);
+                gather_bf16_rows_kernel<<<gather_grid, 256U, 0, stream>>>(
+                    impl.d_normed_bf16, impl.d_sorted_tok_idx, impl.d_moe_gathered_x, total_slots, H);
+                C3_CK(cudaGetLastError());
+            } else {
+                C3_CK(launch_gather_fp8_rows(
+                    impl.d_normed_fp8, impl.d_sorted_tok_idx, impl.d_act_fp8, total_slots, H, stream));
+            }
+            if constexpr (Profile) {
+                C3_CK(cudaStreamSynchronize(stream));
+                prof->moe_router_bucket_ms +=
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_rb0).count();
+            }
+
+            // 5. Batched per-expert up_proj GEMMs
+            if constexpr (Profile) timer->start(stream);
+            if (!use_quant) {
+                const std::size_t up_exp_stride = static_cast<std::size_t>(c.moe_intermediate_size) * H;
+                for (std::uint32_t e = 0U; e < E; ++e) {
+                    const std::uint32_t cnt = expert_counts[e];
+                    if (cnt == 0U) continue;
+                    const std::uint32_t off = expert_offsets[e];
+                    cublas_bf16_gemm_f32(
+                        impl.cublas,
+                        impl.d_moe_gathered_x + static_cast<std::size_t>(off) * H,
+                        ld.moe.experts_up + static_cast<std::size_t>(e) * up_exp_stride,
+                        impl.d_moe_up_f32 + static_cast<std::size_t>(off) * c.moe_intermediate_size,
+                        cnt, c.moe_intermediate_size, H, 0.0f);
+                }
+            } else {
+                // Multi-stream concurrent FP8/NVFP4 expert dispatch (4 streams -> hides small-M tail gaps!)
+                C3_CK(cudaEventRecord(impl.moe_start_ev, stream));
+                for (std::uint32_t s = 0U; s < CudaEngine::Impl::kMoeStreams; ++s) {
+                    C3_CK(cudaStreamWaitEvent(impl.moe_streams[s], impl.moe_start_ev, 0U));
+                }
+                auto* ws_base = static_cast<std::uint8_t*>(impl.d_lt_ws);
+                std::uint32_t active_idx = 0U;
+                for (std::uint32_t e = 0U; e < E; ++e) {
+                    const std::uint32_t cnt = expert_counts[e];
+                    if (cnt == 0U) continue;
+                    const std::uint32_t off = expert_offsets[e];
+                    const std::uint32_t s = (active_idx++) % CudaEngine::Impl::kMoeStreams;
+                    quant_gemm_raw_f32(
+                        impl, ld.moe.experts_up_w, static_cast<std::size_t>(e) * c.moe_intermediate_size,
+                        impl.d_act_fp8 + static_cast<std::size_t>(off) * H,
+                        &impl.d_normed_amax_state->scale,
+                        impl.d_moe_up_f32 + static_cast<std::size_t>(off) * c.moe_intermediate_size,
+                        cnt, c.moe_intermediate_size, H,
+                        impl.d_dequant_fp8_moe[s],
+                        ws_base + s * CudaEngine::Impl::kLtWsPerStream,
+                        CudaEngine::Impl::kLtWsPerStream,
+                        impl.moe_streams[s]);
+                }
+                for (std::uint32_t s = 0U; s < CudaEngine::Impl::kMoeStreams; ++s) {
+                    C3_CK(cudaEventRecord(impl.moe_done_ev[s], impl.moe_streams[s]));
+                    C3_CK(cudaStreamWaitEvent(stream, impl.moe_done_ev[s], 0U));
+                }
+            }
+            if constexpr (Profile) prof->moe_routed_gemm_ms += timer->stop_ms(stream);
 
             // 6. One fused unary ReLU^2 activation launch across all total_slots rows
-            moe_core::expert_activation::Args act_args{};
-            act_args.gate_up = impl.d_moe_up_f32;
-            act_args.output = reinterpret_cast<std::uint16_t*>(impl.d_moe_act_bf16);
-            act_args.rows = total_slots;
-            act_args.width = c.moe_intermediate_size;
-            act_args.gate_up_row = c.moe_intermediate_size;
-            act_args.output_row = c.moe_intermediate_size;
-            act_args.form = moe::ExpertActivation::relu2;
-            C3_CK(moe_core::expert_activation::launch(act_args, 0.0f, 0.0f, stream));
-
-            // 7. Batched per-expert down_proj GEMMs (BF16 Tensor Cores)
-            const std::size_t dn_exp_stride = static_cast<std::size_t>(H) * c.moe_intermediate_size;
-            for (std::uint32_t e = 0U; e < E; ++e) {
-                const std::uint32_t cnt = expert_counts[e];
-                if (cnt == 0U) continue;
-                const std::uint32_t off = expert_offsets[e];
-                cublas_bf16_gemm_f32(
-                    impl.cublas,
-                    impl.d_moe_act_bf16 + static_cast<std::size_t>(off) * c.moe_intermediate_size,
-                    ld.moe.experts_down + static_cast<std::size_t>(e) * dn_exp_stride,
-                    impl.d_moe_down_f32 + static_cast<std::size_t>(off) * H,
-                    cnt, H, c.moe_intermediate_size, 0.0f);
+            if constexpr (Profile) timer->start(stream);
+            if (!use_quant) {
+                moe_core::expert_activation::Args act_args{};
+                act_args.gate_up = impl.d_moe_up_f32;
+                act_args.output = reinterpret_cast<std::uint16_t*>(impl.d_moe_act_bf16);
+                act_args.rows = total_slots;
+                act_args.width = c.moe_intermediate_size;
+                act_args.gate_up_row = c.moe_intermediate_size;
+                act_args.output_row = c.moe_intermediate_size;
+                act_args.form = moe::ExpertActivation::relu2;
+                C3_CK(moe_core::expert_activation::launch(act_args, 0.0f, 0.0f, stream));
+            } else {
+                C3_CK(launch_moe_scale_relu2_f32(
+                    impl.d_moe_up_f32, linear_row_scale(ld.moe.experts_up_w),
+                    impl.d_sorted_expert_idx, impl.d_moe_up_f32,
+                    total_slots, c.moe_intermediate_size, stream));
+                C3_CK(launch_quantize_f32_to_fp8_tensor(
+                    impl.d_moe_up_f32, impl.d_act_fp8, impl.d_amax_state,
+                    static_cast<std::size_t>(total_slots) * c.moe_intermediate_size, stream));
             }
+            if constexpr (Profile) prof->moe_act_add_ms += timer->stop_ms(stream);
+
+            // 7. Batched per-expert down_proj GEMMs
+            if constexpr (Profile) timer->start(stream);
+            if (!use_quant) {
+                const std::size_t dn_exp_stride = static_cast<std::size_t>(H) * c.moe_intermediate_size;
+                for (std::uint32_t e = 0U; e < E; ++e) {
+                    const std::uint32_t cnt = expert_counts[e];
+                    if (cnt == 0U) continue;
+                    const std::uint32_t off = expert_offsets[e];
+                    cublas_bf16_gemm_f32(
+                        impl.cublas,
+                        impl.d_moe_act_bf16 + static_cast<std::size_t>(off) * c.moe_intermediate_size,
+                        ld.moe.experts_down + static_cast<std::size_t>(e) * dn_exp_stride,
+                        impl.d_moe_down_f32 + static_cast<std::size_t>(off) * H,
+                        cnt, H, c.moe_intermediate_size, 0.0f);
+                }
+            } else {
+                C3_CK(cudaEventRecord(impl.moe_start_ev, stream));
+                for (std::uint32_t s = 0U; s < CudaEngine::Impl::kMoeStreams; ++s) {
+                    C3_CK(cudaStreamWaitEvent(impl.moe_streams[s], impl.moe_start_ev, 0U));
+                }
+                auto* ws_base = static_cast<std::uint8_t*>(impl.d_lt_ws);
+                std::uint32_t active_idx = 0U;
+                for (std::uint32_t e = 0U; e < E; ++e) {
+                    const std::uint32_t cnt = expert_counts[e];
+                    if (cnt == 0U) continue;
+                    const std::uint32_t off = expert_offsets[e];
+                    const std::uint32_t s = (active_idx++) % CudaEngine::Impl::kMoeStreams;
+                    quant_gemm_raw_f32(
+                        impl, ld.moe.experts_down_w, static_cast<std::size_t>(e) * H,
+                        impl.d_act_fp8 + static_cast<std::size_t>(off) * c.moe_intermediate_size,
+                        &impl.d_amax_state->scale,
+                        impl.d_moe_down_f32 + static_cast<std::size_t>(off) * H,
+                        cnt, H, c.moe_intermediate_size,
+                        impl.d_dequant_fp8_moe[s],
+                        ws_base + s * CudaEngine::Impl::kLtWsPerStream,
+                        CudaEngine::Impl::kLtWsPerStream,
+                        impl.moe_streams[s]);
+                }
+                for (std::uint32_t s = 0U; s < CudaEngine::Impl::kMoeStreams; ++s) {
+                    C3_CK(cudaEventRecord(impl.moe_done_ev[s], impl.moe_streams[s]));
+                    C3_CK(cudaStreamWaitEvent(stream, impl.moe_done_ev[s], 0U));
+                }
+            }
+            if constexpr (Profile) prof->moe_routed_gemm_ms += timer->stop_ms(stream);
 
             // 8. Deterministic atomic-free weighted sum + residual add into d_h
-            const dim3 add_grid((H + 255U) / 256U, rows);
-            moe_gather_weighted_add_kernel<<<add_grid, 256U, 0, stream>>>(
-                impl.d_moe_down_f32, impl.d_tok_to_sorted, impl.d_topk_weights,
-                impl.d_h, rows, K, H);
-            C3_CK(cudaGetLastError());
+            if constexpr (Profile) timer->start(stream);
+            if (!use_quant) {
+                const dim3 add_grid((H + 255U) / 256U, rows);
+                moe_gather_weighted_add_kernel<<<add_grid, 256U, 0, stream>>>(
+                    impl.d_moe_down_f32, impl.d_tok_to_sorted, impl.d_topk_weights,
+                    impl.d_h, rows, K, H);
+                C3_CK(cudaGetLastError());
+            } else {
+                C3_CK(launch_moe_gather_weighted_add_scaled(
+                    impl.d_moe_down_f32, linear_row_scale(ld.moe.experts_down_w),
+                    impl.d_tok_to_sorted, impl.d_topk_ids, impl.d_topk_weights,
+                    impl.d_h, rows, K, H, stream));
+            }
+            if constexpr (Profile) prof->moe_act_add_ms += timer->stop_ms(stream);
             break;
         }
         }
     }
 
     if (compute_logits) {
+        if constexpr (Profile) timer->start(stream);
         const float* last_h = impl.d_h + static_cast<std::size_t>(rows - 1U) * H;
         C3_CK(launch_rmsnorm_bf16_gain(last_h, impl.norm_f, c.rms_eps, 1U, H,
                                        impl.d_normed_f32, nullptr, stream));
-        C3_CK(launch_bf16_gemv(impl.lm_head, impl.d_normed_f32, impl.d_logits,
-                               c.vocab, H, GemvEpilogue::none, stream));
+        C3_CK(launch_lm_head_gemv_prefill(impl.lm_head_w, impl.d_normed_f32, impl.d_logits,
+                                          c.vocab, H, stream));
         C3_CK(launch_argmax_f32(impl.d_logits, c.vocab, impl.d_argmax_vals, impl.d_argmax_ids,
                                 impl.d_out_token, stream));
+        if constexpr (Profile) prof->lm_head_ms += timer->stop_ms(stream);
     }
 }
 
@@ -443,7 +694,7 @@ std::uint32_t run_prefill(CudaEngine::Impl& impl, std::span<const std::uint32_t>
     while (offset < token_ids.size()) {
         const std::size_t n = std::min<std::size_t>(max_chunk, token_ids.size() - offset);
         const bool is_last = (offset + n == token_ids.size());
-        run_prefill_chunk(impl, token_ids.subspan(offset, n), impl.position, compute_logits && is_last);
+        run_prefill_chunk<false>(impl, token_ids.subspan(offset, n), impl.position, compute_logits && is_last);
         impl.position += static_cast<std::uint32_t>(n);
         offset += n;
     }
@@ -458,6 +709,28 @@ std::uint32_t run_prefill(CudaEngine::Impl& impl, std::span<const std::uint32_t>
         C3_CK(cudaStreamSynchronize(impl.stream));
     }
     return next_token;
+}
+
+PrefillProfile run_profile_prefill(CudaEngine::Impl& impl, std::span<const std::uint32_t> token_ids) {
+    PrefillProfile prof{};
+    prof.tokens = static_cast<std::uint32_t>(token_ids.size());
+    if (token_ids.empty()) return prof;
+    C3_CK(cudaSetDevice(impl.options.device_index));
+    PrefillTimer timer;
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::uint32_t max_chunk = std::max(1U, impl.options.max_prefill_chunk);
+    std::size_t offset = 0U;
+    while (offset < token_ids.size()) {
+        const std::size_t n = std::min<std::size_t>(max_chunk, token_ids.size() - offset);
+        const bool is_last = (offset + n == token_ids.size());
+        run_prefill_chunk<true>(impl, token_ids.subspan(offset, n), impl.position, is_last, &prof, &timer);
+        impl.position += static_cast<std::uint32_t>(n);
+        offset += n;
+    }
+    C3_CK(cudaStreamSynchronize(impl.stream));
+    prof.total_wall_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return prof;
 }
 
 }  // namespace strix::nemotron_cascade3::detail

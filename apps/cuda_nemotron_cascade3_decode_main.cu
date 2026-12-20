@@ -290,6 +290,42 @@ bool check_finite_logits(const std::vector<float>& logits, float& min_v, float& 
     return true;
 }
 
+double cosine_similarity(const std::vector<float>& a, const std::vector<float>& b) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (std::size_t i = 0U; i < a.size(); ++i) {
+        const double x = a[i];
+        const double y = b[i];
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    const double denom = std::sqrt(na) * std::sqrt(nb);
+    return denom > 0.0 ? (dot / denom) : 0.0;
+}
+
+std::uint32_t argmax_vec(const std::vector<float>& v) {
+    std::uint32_t best = 0U;
+    for (std::uint32_t i = 1U; i < v.size(); ++i) {
+        if (v[i] > v[best]) best = i;
+    }
+    return best;
+}
+
+c3::WeightQuant parse_quant_arg(std::string_view s) {
+    if (s == "bf16" || s == "exact") return c3::WeightQuant::bf16;
+    if (s == "fp8" || s == "fast") return c3::WeightQuant::fp8;
+    if (s == "nvfp4" || s == "w4" || s == "fp4" || s == "turbo") return c3::WeightQuant::nvfp4;
+    throw std::invalid_argument("unknown --quant/--profile value: " + std::string(s));
+}
+
+c3::LmHeadQuant parse_lm_head_quant_arg(std::string_view s) {
+    if (s == "auto") return c3::LmHeadQuant::auto_match;
+    if (s == "bf16") return c3::LmHeadQuant::bf16;
+    if (s == "fp8") return c3::LmHeadQuant::fp8;
+    if (s == "nvfp4" || s == "w4" || s == "fp4") return c3::LmHeadQuant::nvfp4;
+    throw std::invalid_argument("unknown --lm-head-quant value: " + std::string(s));
+}
+
 // Micro-shape parity test against FP32 CPU oracle (strix::nemotron_cascade3::ref::forward_tokens).
 // Tests a 3-layer hybrid 'M*E' model (Mamba-2 + NoPE GQA Attention + Unary ReLU^2 MoE)
 // covering prefill + multi-step decode (both eager and CUDA Graph) vs exact FP32 host reference.
@@ -513,12 +549,61 @@ int run_micro_parity_test(int device_index) {
         }
     }
 
+    // Also test FP8 and NVFP4 micro-parity (finite, high cosine vs CPU FP32 oracle, bitwise graph vs eager)
+    for (const c3::WeightQuant q : {c3::WeightQuant::fp8, c3::WeightQuant::nvfp4}) {
+        c3::CudaEngineOptions qopts = opts;
+        qopts.quant = q;
+        qopts.lm_head_quant = (q == c3::WeightQuant::fp8) ? c3::LmHeadQuant::fp8 : c3::LmHeadQuant::nvfp4;
+        auto qeng = c3::CudaEngine::from_host_weights(cfg, w, qopts);
+
+        (void)qeng->prefill(prompt, true);
+        std::vector<float> q_pf_logits(cfg.vocab);
+        qeng->copy_last_logits(q_pf_logits);
+        float qmn = 0.0f, qmx = 0.0f;
+        if (!check_finite_logits(q_pf_logits, qmn, qmx)) {
+            std::fprintf(stderr, "FAIL: %s prefill produced non-finite logits!\n", c3::weight_quant_name(q));
+            return 1;
+        }
+        const double pf_cos = cosine_similarity(cpu_pf_logits, q_pf_logits);
+
+        // Decode with CUDA Graph
+        std::vector<float> q_graph_logits(cfg.vocab);
+        for (std::uint32_t tok : decode_toks) (void)qeng->decode_step(tok, true);
+        qeng->copy_last_logits(q_graph_logits);
+        if (!check_finite_logits(q_graph_logits, qmn, qmx)) {
+            std::fprintf(stderr, "FAIL: %s decode produced non-finite logits!\n", c3::weight_quant_name(q));
+            return 1;
+        }
+
+        // Compare CUDA Graph vs Eager (must be bitwise exact 0.000000000!)
+        qeng->reset();
+        qeng->set_use_cuda_graph(false);
+        (void)qeng->prefill(prompt, true);
+        std::vector<float> q_eager_logits(cfg.vocab);
+        for (std::uint32_t tok : decode_toks) (void)qeng->decode_step(tok, true);
+        qeng->copy_last_logits(q_eager_logits);
+        const float q_ge = max_abs_diff(q_eager_logits, q_graph_logits);
+
+        // Compare against BF16 decode logits
+        const double dec_cos = cosine_similarity(graph_logits, q_graph_logits);
+        std::printf("  quant=%-5s: prefill_cos=%.5f decode_cos=%.5f graph_vs_eager=%.9f\n",
+                    c3::weight_quant_name(q), pf_cos, dec_cos, q_ge);
+        const double min_cos = (q == c3::WeightQuant::fp8) ? 0.99 : 0.78;
+        if (pf_cos < min_cos || dec_cos < min_cos || q_ge != 0.0f) {
+            std::fprintf(stderr, "FAIL: %s micro-parity check failed (pf_cos=%.5f dec_cos=%.5f ge=%.9f)!\n",
+                         c3::weight_quant_name(q), pf_cos, dec_cos, q_ge);
+            return 1;
+        }
+    }
+
     std::printf("PASS: All micro-parity checks passed!\n");
     return 0;
 }
 
 void run_benchmarks(c3::CudaEngine& eng) {
-    std::printf("\n=== Nemotron-Labs-Cascade-3-30B-A3B BF16 Benchmarks (GPU %d: %s, sm_%d%d) ===\n",
+    std::printf("\n=== Nemotron-Labs-Cascade-3-30B-A3B [%s / lm=%s] Benchmarks (GPU %d: %s, sm_%d%d) ===\n",
+                c3::weight_quant_name(eng.stats().quant),
+                c3::weight_quant_name(eng.stats().lm_head_quant),
                 0, eng.stats().device_name.c_str(), eng.stats().sm_major, eng.stats().sm_minor);
 
     const std::vector<std::uint32_t> prefill_lengths = {512U, 2048U, 8192U};
@@ -580,6 +665,61 @@ void run_benchmarks(c3::CudaEngine& eng) {
     }
 }
 
+void print_profile_breakdown(c3::CudaEngine& eng) {
+    std::printf("\n=== Per-Component GPU Profile Breakdown ===\n");
+    std::vector<std::uint32_t> pf_toks(2048U);
+    for (std::uint32_t i = 0U; i < 2048U; ++i) pf_toks[i] = 100U + (i * 131U) % 50000U;
+    eng.reset();
+    (void)eng.prefill(pf_toks, true);
+    eng.reset();
+    const auto pp = eng.profile_prefill(pf_toks);
+    const double psum = pp.embed_norm_ms + pp.mamba_proj_ms + pp.mamba_chunk_ms +
+                        pp.attn_proj_ms + pp.attn_fa_ms + pp.moe_shared_ms +
+                        pp.moe_router_bucket_ms + pp.moe_routed_gemm_ms +
+                        pp.moe_act_add_ms + pp.lm_head_ms;
+    std::printf("Prefill %u tokens (sum=%.2f ms, wall=%.2f ms):\n", pp.tokens, psum, pp.total_wall_ms);
+    auto pr = [&](const char* name, double ms) {
+        std::printf("  %-24s %7.2f ms (%5.1f%%)\n", name, ms, psum > 0.0 ? (100.0 * ms / psum) : 0.0);
+    };
+    pr("embed+rmsnorm", pp.embed_norm_ms);
+    pr("mamba_proj (in+out)", pp.mamba_proj_ms);
+    pr("mamba_chunk_ssd", pp.mamba_chunk_ms);
+    pr("attn_proj (qkv+o)", pp.attn_proj_ms);
+    pr("attn_fa_wide", pp.attn_fa_ms);
+    pr("moe_shared (up+act+dn)", pp.moe_shared_ms);
+    pr("moe_router+host_bucket", pp.moe_router_bucket_ms);
+    pr("moe_routed_gemms (u+d)", pp.moe_routed_gemm_ms);
+    pr("moe_act+weighted_add", pp.moe_act_add_ms);
+    pr("lm_head+argmax", pp.lm_head_ms);
+
+    // Decode C=1 profile at ctx=128..144
+    std::vector<std::uint32_t> prompt(128U);
+    for (std::uint32_t i = 0U; i < 128U; ++i) prompt[i] = 200U + (i * 37U) % 20000U;
+    eng.reset();
+    (void)eng.prefill(prompt, true);
+    const auto dp = eng.profile_decode(16U);
+    const double dsum = dp.total_gpu_ms;
+    std::printf("\nDecode C=1 averaged over %u steps (GPU sum=%.3f ms -> %.1f tok/s ceiling):\n",
+                dp.steps_averaged, dsum, dsum > 0.0 ? 1000.0 / dsum : 0.0);
+    auto dr = [&](const char* name, double ms) {
+        std::printf("  %-24s %7.3f ms (%5.1f%%)\n", name, ms, dsum > 0.0 ? (100.0 * ms / dsum) : 0.0);
+    };
+    dr("embed", dp.embed_ms);
+    dr("rmsnorm (53x)", dp.rmsnorm_ms);
+    dr("mamba_in_proj (23x)", dp.mamba_in_proj_ms);
+    dr("mamba_ssm_core (23x)", dp.mamba_ssm_core_ms);
+    dr("mamba_out_proj (23x)", dp.mamba_out_proj_ms);
+    dr("attn_qkv_proj (6x)", dp.attn_qkv_proj_ms);
+    dr("attn_kv+gqa (6x)", dp.attn_kv_gqa_ms);
+    dr("attn_o_proj (6x)", dp.attn_o_proj_ms);
+    dr("moe_router+topk (23x)", dp.moe_router_ms);
+    dr("moe_shared (23x)", dp.moe_shared_ms);
+    dr("moe_routed_up (23x)", dp.moe_routed_up_ms);
+    dr("moe_routed_down (23x)", dp.moe_routed_down_ms);
+    dr("lm_head (1x)", dp.lm_head_ms);
+    dr("argmax (1x)", dp.argmax_ms);
+}
+
 void print_usage() {
     std::printf(
         "Usage: strix-cuda-nemotron-cascade3 [options]\n"
@@ -590,8 +730,14 @@ void print_usage() {
         "  --max-new-tokens <N>      Greedy tokens to generate (default: 64)\n"
         "  --max-positions <N>       KV cache capacity (default: 16384)\n"
         "  --max-prefill-chunk <N>   Max tokens per prefill chunk (default: 2048)\n"
+        "  --quant <MODE>            In-memory weight quant: bf16 (default) | fp8 | w4 | nvfp4\n"
+        "  --profile <NAME>          Alias for --quant: exact (bf16) | fast (fp8) | turbo (nvfp4)\n"
+        "  --lm-head-quant <MODE>    LM head quant: auto (default) | bf16 | fp8 | nvfp4\n"
+        "  --dump-logits <PATH>      Save post-prefill FP32 logits binary file for parity comparison\n"
+        "  --compare-logits <PATH>   Compare post-prefill FP32 logits against saved reference binary\n"
         "  --no-graph                Disable CUDA Graph capture for C=1 decode\n"
         "  --bench                   Run prefill (512/2K/8K) and C=1 decode (eager vs graph) benchmarks\n"
+        "  --profile-breakdown       Print per-component CUDA event breakdown for prefill 2K and decode C=1\n"
         "  --parity-test             Run synthetic 3-layer micro-shape parity test against FP32 CPU oracle\n"
         "  --quiet                   Suppress load progress logs\n");
 }
@@ -600,11 +746,14 @@ void print_usage() {
 
 int main(int argc, char** argv) try {
     std::filesystem::path model_dir;
+    std::filesystem::path dump_logits_path;
+    std::filesystem::path compare_logits_path;
     std::string prompt_ids_csv;
     std::string prompt_text;
     std::uint32_t max_new_tokens = 64U;
     c3::CudaEngineOptions opts{};
     bool run_bench = false;
+    bool run_profile = false;
     bool run_parity = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -630,10 +779,20 @@ int main(int argc, char** argv) try {
             opts.max_positions = static_cast<std::uint32_t>(std::stoul(std::string(next())));
         } else if (arg == "--max-prefill-chunk") {
             opts.max_prefill_chunk = static_cast<std::uint32_t>(std::stoul(std::string(next())));
+        } else if (arg == "--quant" || arg == "--profile") {
+            opts.quant = parse_quant_arg(next());
+        } else if (arg == "--lm-head-quant") {
+            opts.lm_head_quant = parse_lm_head_quant_arg(next());
+        } else if (arg == "--dump-logits") {
+            dump_logits_path = next();
+        } else if (arg == "--compare-logits") {
+            compare_logits_path = next();
         } else if (arg == "--no-graph") {
             opts.use_cuda_graph = false;
         } else if (arg == "--bench") {
             run_bench = true;
+        } else if (arg == "--profile-breakdown") {
+            run_profile = true;
         } else if (arg == "--parity-test") {
             run_parity = true;
         } else if (arg == "--quiet") {
@@ -669,7 +828,7 @@ int main(int argc, char** argv) try {
     } else if (!prompt_text.empty()) {
         if (!tok.loaded()) throw std::runtime_error("--text requested but tokenizer.json could not be loaded");
         prompt_ids = tok.encode(prompt_text);
-    } else if (!run_bench) {
+    } else if (!run_bench && !run_profile) {
         // Default prompt when neither --prompt-ids, --text, nor --bench is given
         if (tok.loaded()) {
             prompt_ids = tok.encode("The capital of France is");
@@ -698,6 +857,28 @@ int main(int argc, char** argv) try {
         float mn = 0.0f, mx = 0.0f;
         if (!check_finite_logits(logits, mn, mx)) {
             throw std::runtime_error("Non-finite logits after prefill!");
+        }
+        if (!dump_logits_path.empty()) {
+            std::ofstream out(dump_logits_path, std::ios::binary);
+            if (!out) throw std::runtime_error("cannot write --dump-logits: " + dump_logits_path.string());
+            out.write(reinterpret_cast<const char*>(logits.data()),
+                      static_cast<std::streamsize>(logits.size() * sizeof(float)));
+        }
+        if (!compare_logits_path.empty()) {
+            std::ifstream in(compare_logits_path, std::ios::binary);
+            if (!in) throw std::runtime_error("cannot read --compare-logits: " + compare_logits_path.string());
+            std::vector<float> ref_logits(logits.size());
+            in.read(reinterpret_cast<char*>(ref_logits.data()),
+                    static_cast<std::streamsize>(ref_logits.size() * sizeof(float)));
+            const double cos = cosine_similarity(ref_logits, logits);
+            float max_d = 0.0f;
+            for (std::size_t i = 0U; i < logits.size(); ++i) {
+                max_d = std::max(max_d, std::fabs(ref_logits[i] - logits[i]));
+            }
+            const std::uint32_t ref_top1 = argmax_vec(ref_logits);
+            const std::uint32_t cur_top1 = argmax_vec(logits);
+            std::printf("Parity vs reference logits: cosine=%.6f | max_abs_diff=%.4f | top1=%u vs ref=%u (%s)\n",
+                        cos, max_d, cur_top1, ref_top1, (cur_top1 == ref_top1) ? "MATCH" : "DIFF");
         }
 
         std::vector<std::uint32_t> generated;
@@ -732,6 +913,9 @@ int main(int argc, char** argv) try {
 
     if (run_bench) {
         run_benchmarks(*engine);
+    }
+    if (run_profile) {
+        print_profile_breakdown(*engine);
     }
 
     return 0;
