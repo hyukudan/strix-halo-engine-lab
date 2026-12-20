@@ -97,6 +97,7 @@ struct GpuDecoder::Dev {
     _Float16 *x = nullptr, *a = nullptr, *qkv = nullptr, *q = nullptr, *k = nullptr, *v = nullptr, *o = nullptr, *hb = nullptr,
              *g = nullptr, *proj_out = nullptr, *zin = nullptr, *rc = nullptr, *rs = nullptr;
     std::map<std::tuple<int, int, int>, std::pair<H16, H16>> rope_cache;
+    std::tuple<int, int, int> rope_uploaded{0, 0, 0};  // skip H2D re-upload across identical-shape tiles
     hipStream_t st = nullptr;
     hipEvent_t ev[4] = {};
     std::vector<void*> owned;
@@ -192,7 +193,8 @@ H16 GpuDecoder::decode_call(const H16& dec_in, int nt, int ny, int nx, CallTimin
         throw std::invalid_argument("h3 vae decoder: call input length != 24 x nt x ny x nx");
     }
     if (stop_after > layers_) throw std::invalid_argument("h3 vae decoder: stop_after beyond the loaded layers");
-    auto& rope = d_->rope_cache[{nt, ny, nx}];
+    const std::tuple<int, int, int> rope_key{nt, ny, nx};
+    auto& rope = d_->rope_cache[rope_key];
     if (rope.first.empty()) {
         const RopeTable r = image_ ? image_rope_table(ny, nx, false, int(pairs / 8U)) : rope_table(nt, ny, nx);
         rope.first.resize(r.c.size()); rope.second.resize(r.s.size());
@@ -200,16 +202,19 @@ H16 GpuDecoder::decode_call(const H16& dec_in, int nt, int ny, int nx, CallTimin
     }
     hipStream_t st = d_->st;
     const auto t0 = std::chrono::steady_clock::now();
-    ck(hipMemcpyAsync(d_->rc, rope.first.data(), rope.first.size() * 2, hipMemcpyHostToDevice, st), "rope c");
-    ck(hipMemcpyAsync(d_->rs, rope.second.data(), rope.second.size() * 2, hipMemcpyHostToDevice, st), "rope s");
-    ck(hipEventRecord(d_->ev[0], st), "ev");
+    if (d_->rope_uploaded != rope_key) {
+        ck(hipMemcpyAsync(d_->rc, rope.first.data(), rope.first.size() * 2, hipMemcpyHostToDevice, st), "rope c");
+        ck(hipMemcpyAsync(d_->rs, rope.second.data(), rope.second.size() * 2, hipMemcpyHostToDevice, st), "rope s");
+        d_->rope_uploaded = rope_key;
+    }
+    if (timing) ck(hipEventRecord(d_->ev[0], st), "ev");
     if (h_in_override) {
         ck(hipMemcpyAsync(d_->x, h_in_override->data(), std::size_t(L) * kDim * 2, hipMemcpyHostToDevice, st), "h_in");
     } else {
         ck(hipMemcpyAsync(d_->zin, dec_in.data(), std::size_t(kLatentC) * P * 2, hipMemcpyHostToDevice, st), "zin");
         gpu::embed(d_->zin, d_->x_embed.w, d_->x_embed.b, d_->registers, d_->x, P, st, unsigned(kDim));
     }
-    ck(hipEventRecord(d_->ev[1], st), "ev");
+    if (timing) ck(hipEventRecord(d_->ev[1], st), "ev");
     const int nl = stop_after < 0 ? layers_ : stop_after;
     // STRIX_H3_VAE_PROFILE=1: events around every op of every layer (timing only; same launches)
     static const bool profile = strix::envcfg::flag("STRIX_H3_VAE_PROFILE", false);
@@ -252,7 +257,7 @@ H16 GpuDecoder::decode_call(const H16& dec_in, int nt, int ny, int nx, CallTimin
         std::printf(" ms\n");
         for (auto e : pev) (void)hipEventDestroy(e);
     }
-    ck(hipEventRecord(d_->ev[2], st), "ev");
+    if (timing) ck(hipEventRecord(d_->ev[2], st), "ev");
     if (h_out) {
         h_out->resize(std::size_t(L) * kDim);
         ck(hipMemcpyAsync(h_out->data(), d_->x, h_out->size() * 2, hipMemcpyDeviceToHost, st), "h_out");
@@ -260,7 +265,7 @@ H16 GpuDecoder::decode_call(const H16& dec_in, int nt, int ny, int nx, CallTimin
     gpu::layer_norm(d_->x, d_->ln_w, d_->ln_b, d_->a, P, st, unsigned(kDim));
     const unsigned projection = image_ ? 768U : kProj;
     gpu::gemm(d_->a, kDim, d_->proj.w, d_->proj.b, d_->proj_out, projection, P, projection, kDim, st);
-    ck(hipEventRecord(d_->ev[3], st), "ev");
+    if (timing) ck(hipEventRecord(d_->ev[3], st), "ev");
     H16 rows(std::size_t(P) * projection);
     ck(hipMemcpyAsync(rows.data(), d_->proj_out, rows.size() * 2, hipMemcpyDeviceToHost, st), "proj rows");
     ck(hipStreamSynchronize(st), "sync");

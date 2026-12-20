@@ -58,13 +58,16 @@ struct Weights {
     std::uint32_t group_size = 16;
     const std::uint8_t* scale_ids = nullptr;
     const std::uint16_t* pair_lut = nullptr;
+    const std::int8_t* nibble_lut = nullptr;
+    std::uint32_t nibble_lut_scales = 0;
     unsigned group_shift = 0;
 };
 
 inline void set_operand(dev::GemmArgs& a, const Weights& w) {
     a.operand=w.operand; a.group_fp8=w.group_fp8; a.group_f32=w.group_f32;
     a.codebook=w.codebook; a.group_size=w.group_size;
-    a.scale_ids=w.scale_ids; a.pair_lut=w.pair_lut; a.group_shift=w.group_shift;
+    a.scale_ids=w.scale_ids; a.pair_lut=w.pair_lut;
+    a.nibble_lut=w.nibble_lut; a.nibble_lut_scales=w.nibble_lut_scales; a.group_shift=w.group_shift;
 }
 
 namespace detail {
@@ -148,6 +151,41 @@ inline SwiGLUWeights permute_fc1_for_swiglu(const std::int8_t* codes, const floa
     return out;
 }
 
+struct SwiGLUW4A8 {
+    std::vector<std::int8_t> codes;  // [n][k/2] packed nibbles in swiglu row order
+    std::vector<float> scales;       // [n] channel scales in swiglu row order
+    PackedW4A8 packed;               // group scales permuted in swiglu row order
+};
+inline SwiGLUW4A8 permute_w4a8_fc1_for_swiglu(const std::int8_t* codes, const float* scales, const PackedW4A8& meta,
+    std::uint32_t n, std::uint32_t k) {
+    if (!n || n % 512U || !k || k % 2U || !meta.group_size || k % meta.group_size)
+        throw std::invalid_argument("h3 gemm: w4a8 swiglu permutation geometry");
+    SwiGLUW4A8 out;
+    const std::size_t row_bytes = static_cast<std::size_t>(k) / 2U;
+    const std::size_t row_groups = static_cast<std::size_t>(k) / meta.group_size;
+    out.codes.resize(static_cast<std::size_t>(n) * row_bytes);
+    out.scales.resize(n);
+    out.packed.group_size = meta.group_size;
+    out.packed.codebook = meta.codebook;
+    if (!meta.scales_fp8.empty()) out.packed.scales_fp8.resize(static_cast<std::size_t>(n) * row_groups);
+    if (!meta.scales_f32.empty()) out.packed.scales_f32.resize(static_cast<std::size_t>(n) * row_groups);
+    for (std::uint32_t p = 0; p < n; ++p) {
+        const std::uint32_t src = swiglu_source_row(p, n);
+        std::copy(codes + static_cast<std::size_t>(src) * row_bytes, codes + static_cast<std::size_t>(src + 1U) * row_bytes,
+            out.codes.begin() + static_cast<std::ptrdiff_t>(p) * static_cast<std::ptrdiff_t>(row_bytes));
+        out.scales[p] = scales[src];
+        if (!meta.scales_fp8.empty())
+            std::copy(meta.scales_fp8.begin() + static_cast<std::ptrdiff_t>(src) * static_cast<std::ptrdiff_t>(row_groups),
+                meta.scales_fp8.begin() + static_cast<std::ptrdiff_t>(src + 1U) * static_cast<std::ptrdiff_t>(row_groups),
+                out.packed.scales_fp8.begin() + static_cast<std::ptrdiff_t>(p) * static_cast<std::ptrdiff_t>(row_groups));
+        if (!meta.scales_f32.empty())
+            std::copy(meta.scales_f32.begin() + static_cast<std::ptrdiff_t>(src) * static_cast<std::ptrdiff_t>(row_groups),
+                meta.scales_f32.begin() + static_cast<std::ptrdiff_t>(src + 1U) * static_cast<std::ptrdiff_t>(row_groups),
+                out.packed.scales_f32.begin() + static_cast<std::ptrdiff_t>(p) * static_cast<std::ptrdiff_t>(row_groups));
+    }
+    return out;
+}
+
 // The exact silu table on the current device (uploaded once per device, 128 KiB, process lifetime).
 inline const std::uint16_t* device_silu_table() {
     static std::mutex mutex;
@@ -201,9 +239,10 @@ inline unsigned plain_width(std::uint32_t rows, const Weights& w) {
     }();
     if (forced && w.n % static_cast<unsigned>(forced) == 0U) return static_cast<unsigned>(forced);
     if (w.n >= 16384U && rows >= 32768U) return 256U;
-    if (w.operand == Operand::int8_convrot && w.n <= 8192U && rows <= kNarrowRowsMax) return 64U;
+    if (w.n <= 8192U && rows <= kNarrowRowsMax) return 64U;
     return 128U;
 }
+inline unsigned tile_m(std::uint32_t rows) { return rows <= 2048U ? 128U : 256U; }
 }  // namespace detail
 
 inline void linear(const std::uint16_t* x, std::uint64_t x_ld, std::uint32_t rows, const Weights& w, Workspace& ws, std::uint16_t* y,
@@ -216,10 +255,20 @@ inline void linear(const std::uint16_t* x, std::uint64_t x_ld, std::uint32_t row
     a.a = ws.codes(); a.b = w.codes; a.row_scale = ws.row_scale(); a.ch_scale = w.scales; a.m = rows; a.n = w.n; a.k = w.k;
     a.out.ptr[0] = y; a.out.ld = y_ld; a.out.seg_cols = w.n;
     set_operand(a, w);
+    const unsigned bm = detail::tile_m(rows);
     switch (detail::plain_width(rows, w)) {
-        case 256U: launch_gemm<256U, dev::Epi::plain>(a, stream); break;
-        case 64U: launch_gemm<64U, dev::Epi::plain>(a, stream); break;
-        default: launch_gemm<128U, dev::Epi::plain>(a, stream); break;
+        case 256U:
+            if (bm == 128U) launch_gemm<256U, dev::Epi::plain, 128U>(a, stream);
+            else launch_gemm<256U, dev::Epi::plain, 256U>(a, stream);
+            break;
+        case 64U:
+            if (bm == 128U) launch_gemm<64U, dev::Epi::plain, 128U>(a, stream);
+            else launch_gemm<64U, dev::Epi::plain, 256U>(a, stream);
+            break;
+        default:
+            if (bm == 128U) launch_gemm<128U, dev::Epi::plain, 128U>(a, stream);
+            else launch_gemm<128U, dev::Epi::plain, 256U>(a, stream);
+            break;
     }
     detail::launched("gemm launch");
 }
@@ -236,7 +285,8 @@ inline void linear_fc1_swiglu(const std::uint16_t* x, std::uint64_t x_ld, std::u
     a.m = rows; a.n = permuted.n; a.k = permuted.k;
     set_operand(a, permuted);
     a.out.ptr[0] = h; a.out.ld = h_ld; a.out.seg_cols = permuted.n / 2U;
-    launch_gemm<256U, dev::Epi::swiglu>(a, stream);
+    if (detail::tile_m(rows) == 128U) launch_gemm<256U, dev::Epi::swiglu, 128U>(a, stream);
+    else launch_gemm<256U, dev::Epi::swiglu, 256U>(a, stream);
     detail::launched("gemm launch");
 }
 

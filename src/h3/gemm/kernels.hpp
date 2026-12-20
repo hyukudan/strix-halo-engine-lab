@@ -241,16 +241,34 @@ struct GemmArgs {
     std::uint32_t group_size = 16;
     const std::uint8_t* scale_ids = nullptr;
     const std::uint16_t* pair_lut = nullptr;
+    const std::int8_t* nibble_lut = nullptr;
+    std::uint32_t nibble_lut_scales = 0;
     unsigned group_shift = 0;
 };
 
 // Only the B fetch changes. INT8 keeps the original vector load; packed W4A8
 // expands a 16-code chunk in registers before the same LDS/WMMA organization.
 template <Operand O> struct BOperand {
-    __device__ static __forceinline__ u32x4 load(const GemmArgs& g, std::uint32_t offset) {
+    __device__ static __forceinline__ u32x4 load(const GemmArgs& g, std::uint32_t offset, const std::int8_t* lds_lut = nullptr) {
         if constexpr (O == Operand::int8_convrot) return g16(g.b + offset);
         else {
             u32x4 out{};
+            if (lds_lut && g.nibble_lut) {
+                // Eight packed bytes, loaded once. Look up each nibble in the
+                // ~2 KiB LDS nibble LUT (eliminates global pair_lut L0 thrash).
+                const auto packed = g8(g.b + offset / 2U);
+                const unsigned table = unsigned(g.scale_ids[offset >> g.group_shift]) * 16U;
+#pragma unroll
+                for (unsigned j = 0; j < 8U; ++j) {
+                    const unsigned u = (packed[j / 4U] >> (8U * (j % 4U))) & 255U;
+                    const unsigned base = g.group_size >= 16U ? table :
+                        unsigned(g.scale_ids[(offset + 2U * j) >> g.group_shift]) * 16U;
+                    const unsigned lo = static_cast<unsigned>(static_cast<std::uint8_t>(lds_lut[base + (u & 15U)]));
+                    const unsigned hi = static_cast<unsigned>(static_cast<std::uint8_t>(lds_lut[base + (u >> 4U)]));
+                    out[j / 2U] |= (lo | (hi << 8U)) << (16U * (j % 2U));
+                }
+                return out;
+            }
             if (g.pair_lut) {
                 // Eight packed bytes, loaded once. Each lookup returns two exact
                 // signed codes. Groups >=16 share one table across this chunk.
@@ -281,21 +299,33 @@ constexpr unsigned kBM = 256U, kWM = 64U, kWN = 64U, kStageK = 64U;
 __device__ __forceinline__ unsigned lds_at(unsigned row, unsigned chunk) { return row * 64U + ((chunk ^ ((row / 2U) % 4U)) * 16U); }
 using ::strix::core::lds_barrier;
 
-template <unsigned BN, Epi E, Operand O = Operand::int8_convrot>
+template <unsigned BN, Epi E, Operand O = Operand::int8_convrot, unsigned BM = kBM>
 __global__ __launch_bounds__(2U * BN) void gemm_kernel(GemmArgs g) {
 #pragma clang fp contract(off)
-    constexpr unsigned Threads = 2U * BN, WavesN = BN / kWN, MT = kWM / 16U, NT = kWN / 16U;
-    constexpr unsigned StageBytes = (kBM + BN) * 64U;
-    constexpr unsigned AChunks = kBM * 4U / Threads, BChunks = BN * 4U / Threads;  // 16-byte chunks per thread
+    constexpr unsigned Threads = 2U * BN, WavesN = BN / kWN, WM = BM / 4U, MT = WM / 16U, NT = kWN / 16U;
+    constexpr unsigned StageBytes = (BM + BN) * 64U;
+    constexpr unsigned AChunks = BM * 4U / Threads, BChunks = BN * 4U / Threads;  // 16-byte chunks per thread
+    constexpr bool UseLdsLut = (O == Operand::w4a8) && (BM < 256U || BN < 256U);
+    constexpr unsigned LutBytes = UseLdsLut ? 256U * 16U : 16U;
     __shared__ __align__(16) unsigned char lds[2U * StageBytes];
+    __shared__ __align__(16) std::int8_t lds_nibble_lut[LutBytes];
     const unsigned thread = threadIdx.x, lane = thread % 32U;
     const unsigned wave = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(thread / 32U)));
     const unsigned wm = wave / WavesN, wn = wave % WavesN;
+    const std::int8_t* lut_ptr = nullptr;
+    if constexpr (UseLdsLut) {
+        if (g.nibble_lut && g.nibble_lut_scales > 0U && g.nibble_lut_scales <= 256U) {
+            const unsigned nbytes = g.nibble_lut_scales * 16U;
+            for (unsigned i = thread; i < nbytes; i += Threads) lds_nibble_lut[i] = g.nibble_lut[i];
+            lds_barrier();
+            lut_ptr = lds_nibble_lut;
+        }
+    }
     const std::uint32_t m = g.m, n = g.n, k = g.k;
-    const std::uint32_t tiles_m = (m + kBM - 1U) / kBM, tiles_n = n / BN;
+    const std::uint32_t tiles_m = (m + BM - 1U) / BM, tiles_n = n / BN;
     const std::uint32_t pid = blockIdx.x, per_group = g.raster_m * tiles_n, group = pid / per_group, first_m = group * g.raster_m;
     const std::uint32_t group_m = min(g.raster_m, tiles_m - first_m), local = pid - group * per_group;
-    const std::uint32_t m0 = (first_m + local % group_m) * kBM, n0 = (local / group_m) * BN;
+    const std::uint32_t m0 = (first_m + local % group_m) * BM, n0 = (local / group_m) * BN;
     std::uint32_t stages = k / kStageK;
     asm volatile("" : "+s"(stages));
     // staging: chunk c = thread + Threads * i -> row c / 4, 16-byte part c % 4
@@ -315,11 +345,11 @@ __global__ __launch_bounds__(2U * BN) void gemm_kernel(GemmArgs g) {
 #pragma unroll
         for (unsigned i = 0; i < AChunks; ++i) areg[i] = g16(g.a + kStageK * s + aoff[i]);
 #pragma unroll
-        for (unsigned i = 0; i < BChunks; ++i) breg[i] = BOperand<O>::load(g, kStageK * s + boff[i]);
+        for (unsigned i = 0; i < BChunks; ++i) breg[i] = BOperand<O>::load(g, kStageK * s + boff[i], lut_ptr);
     };
     const auto store = [&](unsigned buffer) {
         unsigned char* as = lds + buffer * StageBytes;
-        unsigned char* bs = as + kBM * 64U;
+        unsigned char* bs = as + BM * 64U;
 #pragma unroll
         for (unsigned i = 0; i < AChunks; ++i) { const unsigned c = thread + Threads * i; *reinterpret_cast<u32x4*>(as + lds_at(c / 4U, c % 4U)) = areg[i]; }
 #pragma unroll
@@ -332,7 +362,7 @@ __global__ __launch_bounds__(2U * BN) void gemm_kernel(GemmArgs g) {
         for (unsigned u = 0; u < NT; ++u) acc[t][u] = v8i{};
     const auto compute = [&](unsigned buffer) {
         const unsigned char* as = lds + buffer * StageBytes;
-        const unsigned char* bs = as + kBM * 64U;
+        const unsigned char* bs = as + BM * 64U;
 #pragma unroll
         for (unsigned kt = 0; kt < 4U; ++kt) {
             v4i b[NT];
@@ -340,7 +370,7 @@ __global__ __launch_bounds__(2U * BN) void gemm_kernel(GemmArgs g) {
             for (unsigned u = 0; u < NT; ++u) b[u] = *reinterpret_cast<const v4i*>(bs + lds_at(wn * kWN + 16U * u + lane % 16U, kt));
 #pragma unroll
             for (unsigned t = 0; t < MT; ++t) {
-                const v4i a = *reinterpret_cast<const v4i*>(as + lds_at(wm * kWM + 16U * t + lane % 16U, kt));
+                const v4i a = *reinterpret_cast<const v4i*>(as + lds_at(wm * WM + 16U * t + lane % 16U, kt));
 #pragma unroll
                 for (unsigned u = 0; u < NT; ++u) acc[t][u] = STRIX_HIP_WMMA_IU8(true, a, true, b[u], acc[t][u], false);
             }
@@ -379,7 +409,7 @@ __global__ __launch_bounds__(2U * BN) void gemm_kernel(GemmArgs g) {
         std::uint32_t rows[8];
 #pragma unroll
         for (unsigned e = 0; e < 8U; ++e) {
-            rows[e] = m0 + wm * kWM + 16U * t + 2U * e + lane / 16U;
+            rows[e] = m0 + wm * WM + 16U * t + 2U * e + lane / 16U;
             rsc[e] = rs[min(rows[e], m - 1U)];
         }
         if constexpr (E == Epi::raw) {
@@ -460,11 +490,12 @@ inline void launch_quantize(const std::uint16_t* x, std::uint64_t x_ld, std::uin
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(dev::quantize_kernel<false, 2U>), dim3(m), dim3(dev::kQThreads), 0, stream, x, x_ld, k, q, scale, flushed);
     else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(dev::quantize_kernel<false, dev::kQMaxIters>), dim3(m), dim3(dev::kQThreads), 0, stream, x, x_ld, k, q, scale, flushed);
 }
-template <unsigned BN, dev::Epi E> inline void launch_gemm(const dev::GemmArgs& args, hipStream_t stream) {
+template <unsigned BN, dev::Epi E, unsigned BM = dev::kBM> inline void launch_gemm(const dev::GemmArgs& args, hipStream_t stream) {
+    static_assert(BM == 128U || BM == 256U, "h3 gemm: BM must be 128 or 256");
     const auto& g = args;
     // k <= 16384 keeps |acc| <= 16384 * 128 * 128 = 2^28 inside int32; 32-bit operand offsets; raster_m in [1, 64] and
     // the tile counts small enough that raster_m * tiles_n and the grid size cannot wrap.
-    const std::uint64_t tiles_m = (static_cast<std::uint64_t>(g.m) + dev::kBM - 1U) / dev::kBM, tiles_n = g.n / BN;
+    const std::uint64_t tiles_m = (static_cast<std::uint64_t>(g.m) + BM - 1U) / BM, tiles_n = g.n / BN;
     bool ok = g.m && g.k && g.k % 128U == 0U && g.k <= 16384U && g.n && g.n % BN == 0U && g.a && g.b && g.row_scale &&
         g.raster_m >= 1U && g.raster_m <= 64U && static_cast<std::uint64_t>(g.raster_m) * tiles_n <= 0x7fffffffULL &&
         tiles_m * tiles_n <= 0x7fffffffULL &&
@@ -479,16 +510,16 @@ template <unsigned BN, dev::Epi E> inline void launch_gemm(const dev::GemmArgs& 
         for (std::uint32_t s = 0; ok && s < segs; ++s) ok = g.out.ptr[s] != nullptr;
     }
     if (!ok) throw std::invalid_argument("h3 gemm: invalid GEMM arguments");
-    const std::uint32_t tiles = (args.m + dev::kBM - 1U) / dev::kBM * (args.n / BN);
+    const std::uint32_t tiles = (args.m + BM - 1U) / BM * (args.n / BN);
     if (g.operand == Operand::w4a8) {
         if ((g.pair_lut ? (!g.scale_ids || g.group_shift >= 32U ||
                           (1U << g.group_shift) != g.group_size) : (!g.group_fp8 == !g.group_f32)) || g.group_size < 4 ||
             (16 % g.group_size && g.group_size % 16) || g.k % g.group_size)
             throw std::invalid_argument("h3 gemm: invalid packed operand scales");
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(dev::gemm_kernel<BN, E, Operand::w4a8>), dim3(tiles), dim3(2U * BN), 0, stream, args);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(dev::gemm_kernel<BN, E, Operand::w4a8, BM>), dim3(tiles), dim3(2U * BN), 0, stream, args);
         return;
     }
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(dev::gemm_kernel<BN, E>), dim3(tiles), dim3(2U * BN), 0, stream, args);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(dev::gemm_kernel<BN, E, Operand::int8_convrot, BM>), dim3(tiles), dim3(2U * BN), 0, stream, args);
 }
 
 }  // namespace strix::h3::gemm
