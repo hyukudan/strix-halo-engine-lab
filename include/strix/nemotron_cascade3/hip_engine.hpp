@@ -108,7 +108,7 @@ using HipExchangeBytesFn = std::function<void(const void* local_dev, void* remot
 struct HipEngineOptions {
     int device_index = 0;                     // HIP device ordinal (default: GPU 0)
     std::uint32_t max_positions = 16384U;     // Maximum sequence length (KV cache capacity per attention layer)
-    std::uint32_t max_prefill_chunk = 2048U;  // Maximum tokens processed per prefill chunk
+    std::uint32_t max_prefill_chunk = 8192U;  // Maximum tokens processed per prefill chunk (1x expert weight pass at 8K!)
     WeightFormat weight_format = WeightFormat::bf16;  // In-memory linear matrix storage format
     bool quantize_lm_head = false;            // If false, keep lm_head in BF16 even when layer weights are quantized
     bool use_hip_graph = true;                // Capture and replay HIP Graph for C=1 decode_step() (world_size == 1)
@@ -116,7 +116,7 @@ struct HipEngineOptions {
     std::size_t max_ring_chunk_bytes = 0U;    // Optional Cascade-3-scoped direct-ring subchunk cap (0 = disabled)
     std::uint32_t world_size = 1U;            // Tensor-parallel world size: 1 (single Strix Halo) or 2 (TP2 pair)
     std::uint32_t rank = 0U;                  // Local rank in [0, world_size)
-    MoeTpStrategy moe_tp_strategy = MoeTpStrategy::tp_split;
+    MoeTpStrategy moe_tp_strategy = MoeTpStrategy::ep_experts;
     HipAllReduceFn all_reduce{};              // Required when world_size > 1 (unless all_reduce_add[_norm] is set)
     HipAllReduceAddFn all_reduce_add{};       // Optional fused reduce+add with expect_next hint & wire compression
     HipAllReduceAddNormFn all_reduce_add_norm{};  // Optional fused reduce+add+next RMSNorm (highest priority)
