@@ -25,6 +25,9 @@
 #include "strix/pair/lockstep.hpp"
 #endif
 
+#ifdef STRIX_NANO_USE_HIPBLAS
+#include <hipblas/hipblas.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -62,14 +65,31 @@ static constexpr float kRoutedScale = 3.16f;
 static constexpr float kClamp = 16.0f;
 
 // ---------------------------------------------------------------------------
-// Dense weight handle: BF16 or in-memory 16B-aligned SoA Q8_0
+// Dense weight handle: BF16, in-memory 16B-aligned SoA Q8_0, or SoA IU4 g64
 // ---------------------------------------------------------------------------
-enum class DenseFormat : std::uint8_t { BF16 = 0, Q8_0 = 1 };
+enum class DenseFormat : std::uint8_t { BF16 = 0, Q8_0 = 1, IU4 = 2 };
 
 inline DenseFormat parse_dense_format(const std::string &s) {
     if (s == "bf16" || s == "BF16") return DenseFormat::BF16;
     if (s == "q8_0" || s == "Q8_0" || s == "q8") return DenseFormat::Q8_0;
-    throw std::invalid_argument("invalid --dense-fmt (expected bf16|q8_0): " + s);
+    if (s == "iu4" || s == "IU4" || s == "q4") return DenseFormat::IU4;
+    throw std::invalid_argument("invalid --dense-fmt (expected bf16|q8_0|iu4): " + s);
+}
+
+inline const char *dense_format_name(DenseFormat f) {
+    switch (f) {
+    case DenseFormat::IU4: return "iu4";
+    case DenseFormat::Q8_0: return "q8_0";
+    default: return "bf16";
+    }
+}
+
+inline DenseFormat parse_head_format(const std::string &s, DenseFormat fallback) {
+    if (s.empty() || s == "auto" || s == "AUTO") return fallback;
+    if (s == "bf16" || s == "BF16") return DenseFormat::BF16;
+    if (s == "q8_0" || s == "Q8_0" || s == "q8") return DenseFormat::Q8_0;
+    if (s == "iu4" || s == "IU4" || s == "q4") return DenseFormat::IU4;
+    throw std::invalid_argument("invalid --head-fmt (expected auto|bf16|q8_0|iu4): " + s);
 }
 
 struct DenseMat {
@@ -204,6 +224,71 @@ __global__ void lm_head_argmax_q8_0_soa_kernel(const std::uint8_t *__restrict__ 
             g += gguf_nano::dot_f4_f4(gguf_nano::decode_i8x4(wv.y), __ldg(reinterpret_cast<const float4 *>(X) + xb + 1U));
             g += gguf_nano::dot_f4_f4(gguf_nano::decode_i8x4(wv.z), __ldg(reinterpret_cast<const float4 *>(X) + xb + 2U));
             g += gguf_nano::dot_f4_f4(gguf_nano::decode_i8x4(wv.w), __ldg(reinterpret_cast<const float4 *>(X) + xb + 3U));
+            sum = fmaf(d, g, sum);
+        }
+        const float v = gguf_nano::warp_sum32(sum);
+        if (lane == 0) {
+            best_v = v;
+            best_i = r;
+        }
+    }
+    __shared__ float sv[RPB];
+    __shared__ unsigned si[RPB];
+    if (lane == 0) {
+        sv[wid] = best_v;
+        si[wid] = best_i;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float bv = sv[0];
+        unsigned bi = si[0];
+#pragma unroll
+        for (int i = 1; i < RPB; ++i) {
+            if (sv[i] > bv || (sv[i] == bv && si[i] < bi)) {
+                bv = sv[i];
+                bi = si[i];
+            }
+        }
+        block_val[blockIdx.x] = bv;
+        block_idx[blockIdx.x] = bi;
+    }
+}
+
+template <int RPB = 4>
+__global__ void lm_head_argmax_iu4_g64_soa_kernel(const std::uint8_t *__restrict__ W,
+                                                  const float *__restrict__ X,
+                                                  float *__restrict__ block_val,
+                                                  unsigned *__restrict__ block_idx,
+                                                  unsigned k, unsigned vocab) {
+    const unsigned wid = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned r = blockIdx.x * RPB + wid;
+    float best_v = -INFINITY;
+    unsigned best_i = 0;
+    if (r < vocab) {
+        const unsigned n_groups = k >> 6;
+        const unsigned n32 = k >> 5;
+        const size_t packed_total = size_t(vocab) * (k >> 1U);
+        const uint4 *w4 = reinterpret_cast<const uint4 *>(W + size_t(r) * (k >> 1U));
+        const std::uint16_t *sc =
+            reinterpret_cast<const std::uint16_t *>(W + packed_total) + size_t(r) * n_groups;
+        const float4 *x4 = reinterpret_cast<const float4 *>(X);
+        float sum = 0.0f;
+        for (unsigned j = lane; j < n32; j += 32U) {
+            const uint4 wv = load_nt_u4(w4 + j);
+            const float d = strix::core::onfly::f16_bits_to_f32(__ldg(sc + (j >> 1U)));
+            const unsigned xb = j << 3U;
+            float g = 0.0f;
+            auto acc_word = [&](std::uint32_t word, unsigned off) {
+                float4 wa, wb;
+                gguf_nano::decode_i4x8(word, wa, wb);
+                g += gguf_nano::dot_f4_f4(wa, __ldg(x4 + off)) +
+                     gguf_nano::dot_f4_f4(wb, __ldg(x4 + off + 1U));
+            };
+            acc_word(wv.x, xb);
+            acc_word(wv.y, xb + 2U);
+            acc_word(wv.z, xb + 4U);
+            acc_word(wv.w, xb + 6U);
             sum = fmaf(d, g, sum);
         }
         const float v = gguf_nano::warp_sum32(sum);
@@ -612,6 +697,421 @@ __global__ void k_planar_matvec_fast(const std::uint8_t *__restrict__ W,
 }
 
 // ---------------------------------------------------------------------------
+// Batched prefill kernels (T > 8, paired with hipblasGemmEx BF16->BF16 WMMA)
+// ---------------------------------------------------------------------------
+__global__ void f32_to_bf16_batch_kernel(const float *__restrict__ src,
+                                         std::uint16_t *__restrict__ dst,
+                                         std::size_t n) {
+    const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = gguf_nano::f32_to_bf16_rne(src[i]);
+}
+
+__global__ void bf16_to_f32_clamp_kernel(const std::uint16_t *__restrict__ src,
+                                         float *__restrict__ dst,
+                                         std::size_t n,
+                                         float clamp) {
+    const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float v = __uint_as_float(unsigned(src[i]) << 16U);
+        dst[i] = (clamp >= 0.0f) ? gguf_nano::apply_sq_clamp(v, clamp) : v;
+    }
+}
+
+__global__ void clamp_relu2_inplace_kernel(float *__restrict__ x, std::size_t n, float clamp) {
+    const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) x[i] = gguf_nano::apply_sq_clamp(x[i], clamp);
+}
+
+__global__ void init_lanes_from_bf16_batch_kernel(const std::uint16_t *__restrict__ emb_bf16,
+                                                  float *__restrict__ lanes,
+                                                  unsigned d, unsigned T) {
+    const unsigned t = blockIdx.y;
+    const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t < T && j < d) {
+        const float v = __uint_as_float(unsigned(emb_bf16[size_t(t) * d + j]) << 16U);
+        float *row = lanes + size_t(t) * 3U * d;
+        row[j] = v;
+        row[d + j] = v;
+        row[2U * d + j] = v;
+    }
+}
+
+__global__ void wide_read_rms_norm_batch_kernel(const float *__restrict__ lanes,
+                                                ReadCoeff c,
+                                                const float *__restrict__ gain,
+                                                float *__restrict__ out,
+                                                unsigned n, float eps) {
+    __shared__ float work[256];
+    const unsigned row = blockIdx.x;
+    const unsigned t = threadIdx.x;
+    const float *lr = lanes + size_t(row) * 3U * n;
+    float *orow = out + size_t(row) * n;
+    float ss = 0.0f;
+    for (unsigned j = t; j < n; j += 256U) {
+        const float v = c.w0 * lr[j] + c.w1 * lr[n + j] + c.w2 * lr[2U * n + j];
+        orow[j] = v;
+        ss = fmaf(v, v, ss);
+    }
+    work[t] = ss;
+    for (unsigned s = 128U; s > 0; s >>= 1U) {
+        __syncthreads();
+        if (t < s) work[t] += work[t + s];
+    }
+    __syncthreads();
+    const float inv = rsqrtf(work[0] / float(n) + eps);
+    for (unsigned j = t; j < n; j += 256U)
+        orow[j] = orow[j] * inv * gain[j];
+}
+
+__global__ void wide_write_batch_kernel(float *__restrict__ lanes,
+                                        WriteCoeff c,
+                                        const float *__restrict__ y,
+                                        unsigned d, unsigned T) {
+    const unsigned t = blockIdx.y;
+    const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t < T && j < d) {
+        float *lr = lanes + size_t(t) * 3U * d;
+        const float u = y[size_t(t) * d + j];
+        lr[j] = fmaf(c.r0, lr[j], c.g0 * u);
+        lr[d + j] = fmaf(c.r1, lr[d + j], c.g1 * u);
+        lr[2U * d + j] = fmaf(c.r2, lr[2U * d + j], c.g2 * u);
+    }
+}
+
+__global__ void rms_norm_out_batch_kernel(const float *__restrict__ x,
+                                          const float *__restrict__ gain,
+                                          const float *__restrict__ bias,
+                                          float *__restrict__ out,
+                                          unsigned n, float eps) {
+    __shared__ float work[256];
+    const unsigned row = blockIdx.x;
+    const unsigned t = threadIdx.x;
+    const float *xr = x + size_t(row) * n;
+    float *orow = out + size_t(row) * n;
+    float mean = 0.0f;
+    if (bias) {
+        for (unsigned j = t; j < n; j += 256U) mean += xr[j];
+        work[t] = mean;
+        for (unsigned s = 128U; s > 0; s >>= 1U) {
+            __syncthreads();
+            if (t < s) work[t] += work[t + s];
+        }
+        __syncthreads();
+        mean = work[0] / float(n);
+        __syncthreads();
+    }
+    float ss = 0.0f;
+    for (unsigned j = t; j < n; j += 256U) {
+        const float a = xr[j] - mean;
+        ss = fmaf(a, a, ss);
+    }
+    work[t] = ss;
+    for (unsigned s = 128U; s > 0; s >>= 1U) {
+        __syncthreads();
+        if (t < s) work[t] += work[t + s];
+    }
+    __syncthreads();
+    const float inv = rsqrtf(work[0] / float(n) + eps);
+    for (unsigned j = t; j < n; j += 256U) {
+        const float v = (xr[j] - mean) * inv * gain[j];
+        orow[j] = bias ? (v + bias[j]) : v;
+    }
+}
+
+__global__ void vec_add_into_batch_kernel(float *__restrict__ dst,
+                                          const float *__restrict__ a,
+                                          const float *__restrict__ b,
+                                          std::size_t n) {
+    const std::size_t j = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (j < n) dst[j] = a[j] + b[j];
+}
+
+__global__ void scatter_qkv_batch_kernel(const float *__restrict__ q,
+                                         const float *__restrict__ k,
+                                         const float *__restrict__ v,
+                                         float *__restrict__ qkv,
+                                         unsigned T) {
+    const unsigned t = blockIdx.y;
+    const unsigned idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= T || idx >= 40U * 704U) return;
+    const unsigned h = idx / 704U;
+    const unsigned c = idx - h * 704U;
+    float *dst = qkv + size_t(t) * (40U * 704U) + idx;
+    if (c < 128U) *dst = q[size_t(t) * 5120U + h * 128U + c];
+    else if (c < 512U) *dst = k[size_t(t) * 15360U + h * 384U + (c - 128U)];
+    else *dst = v[size_t(t) * 7680U + h * 192U + (c - 512U)];
+}
+
+// Single-launch batched GDP recurrence (loops t=0..n_tok-1 inside 40 head CTAs).
+template <int K, int V, int R, int HIST>
+__global__ void recurrence_batch_kernel(float *__restrict__ memory,
+                                        float *__restrict__ history,
+                                        const float *__restrict__ input,
+                                        const float *__restrict__ taps,
+                                        const float *__restrict__ beta,
+                                        const float *__restrict__ decay,
+                                        const float *__restrict__ log_a,
+                                        const float *__restrict__ bias,
+                                        const float *__restrict__ gate,
+                                        const float *__restrict__ gain,
+                                        float *__restrict__ out,
+                                        unsigned n_tok,
+                                        float floor_val, float eps, float qk_eps) {
+    constexpr int W = K + (K + V) * R;
+    __shared__ float x[W], y[V], inv[R + 1];
+    const int h = blockIdx.x;
+    const int j = threadIdx.x;
+    const float a_log_h = log_a[h];
+    const float bias_h = bias[h];
+    for (unsigned tok = 0; tok < n_tok; ++tok) {
+        const float *in_t = input + size_t(tok) * gridDim.x * W;
+        const float *beta_t = beta + size_t(tok) * gridDim.x * R;
+        const float *decay_t = decay + size_t(tok) * gridDim.x;
+        const float *gate_t = gate + size_t(tok) * gridDim.x * V;
+        float *out_t = out + size_t(tok) * gridDim.x * V;
+        for (int i = j; i < W; i += blockDim.x) {
+            const int c = h * W + i;
+            float *p = history + c * HIST;
+            float a = 0.0f;
+            for (int t = 0; t < HIST; ++t) {
+                p[t] = (t + 1 < HIST) ? p[t + 1] : in_t[c];
+                a = fmaf(p[t], taps[c * HIST + t], a);
+            }
+            x[i] = a / (1.0f + expf(-a));
+        }
+        __syncthreads();
+        if (j <= R) {
+            float ss = qk_eps;
+            for (int i = 0; i < K; ++i) ss = fmaf(x[j * K + i], x[j * K + i], ss);
+            inv[j] = rsqrtf(ss);
+        }
+        __syncthreads();
+        for (int i = j; i < (1 + R) * K; i += blockDim.x)
+            x[i] *= inv[i / K];
+        __syncthreads();
+        if (j < V) {
+            const float dt = decay_t[h] + bias_h;
+            const float retain = expf(fmaxf(floor_val, -expf(a_log_h) * (fmaxf(dt, 0.0f) + log1pf(expf(-fabsf(dt))))));
+            float *s = memory + (h * V + j) * K;
+            for (int i = 0; i < K; ++i) s[i] *= retain;
+            for (int r = 0; r < R; ++r) {
+                const float *key = x + (r + 1) * K;
+                float d = x[(1 + R) * K + r * V + j];
+                for (int i = 0; i < K; ++i) d = fmaf(-key[i], s[i], d);
+                d /= (1.0f + expf(-beta_t[h * R + r]));
+                for (int i = 0; i < K; ++i) s[i] = fmaf(key[i], d, s[i]);
+            }
+            float a = 0.0f;
+            for (int i = 0; i < K; ++i) a = fmaf(x[i], s[i], a);
+            const float g = gate_t[h * V + j];
+            y[j] = a * rsqrtf(float(K)) * (g / (1.0f + expf(-g)));
+        }
+        __syncthreads();
+        if (j < V) {
+            float ss = 0.0f;
+            for (int i = 0; i < V; ++i) ss = fmaf(y[i], y[i], ss);
+            const int b = h * V + j;
+            out_t[b] = y[j] * gain[b] * rsqrtf(ss / float(V) + eps);
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void append_e4m3_batch_kernel(const float *__restrict__ src,
+                                         std::uint8_t *__restrict__ dst,
+                                         float *__restrict__ scales,
+                                         unsigned width,
+                                         unsigned base_pos,
+                                         unsigned row_stride_rows) {
+    const unsigned g = blockIdx.x;
+    const unsigned tok = blockIdx.y;
+    const unsigned base = g * 128U;
+    const unsigned cnt = min(128U, width - base);
+    const unsigned t = threadIdx.x;
+    const unsigned groups = (width + 127U) / 128U;
+    const float *sr = src + size_t(tok) * width;
+    std::uint8_t *dr = dst + size_t(base_pos + tok) * row_stride_rows * width;
+    float *sc = scales + size_t(base_pos + tok) * row_stride_rows * groups;
+    __shared__ float smax[128];
+    smax[t] = (t < cnt) ? fabsf(sr[base + t]) : 0.0f;
+    __syncthreads();
+    for (unsigned s = 64U; s > 0; s >>= 1U) {
+        if (t < s) smax[t] = fmaxf(smax[t], smax[t + s]);
+        __syncthreads();
+    }
+    const float peak = smax[0];
+    const float scale = (peak == 0.0f) ? 1.0f : exp2f(ceilf(log2f(fmaxf(peak / 448.0f, 0x1p-126f))));
+    if (t == 0) sc[g] = scale;
+    if (t < cnt) dr[base + t] = sf::e4m3_encode(sr[base + t] / scale);
+}
+
+// Batched causal DSA attention for total_n <= 2048 (grid = (32 heads, T tokens)).
+__global__ void selected_causal_batch_kernel(const std::uint8_t *__restrict__ kv,
+                                             const float *__restrict__ kv_scales,
+                                             const float *__restrict__ q,
+                                             float *__restrict__ out,
+                                             unsigned base_pos,
+                                             unsigned d) {
+    extern __shared__ float scores[];
+    const unsigned j = threadIdx.x;
+    const unsigned h = blockIdx.x;
+    const unsigned tok = blockIdx.y;
+    const unsigned n = base_pos + tok + 1U;
+    const unsigned groups = (d + 127U) / 128U;
+    const float inv_sqrt_d = rsqrtf(float(d));
+    const float *qh = q + (size_t(tok) * gridDim.x + h) * d;
+    for (unsigned t = j; t < n; t += blockDim.x) {
+        const std::uint8_t *kptr = kv + size_t(t * 2U) * d;
+        const float *ksptr = kv_scales + size_t(t * 2U) * groups;
+        float a = 0.0f;
+        for (unsigned i = 0; i < d; ++i)
+            a = fmaf(qh[i], sf::e4m3(kptr[i]) * ksptr[i >> 7], a);
+        scores[t] = a * inv_sqrt_d;
+    }
+    __syncthreads();
+    if (j < d) {
+        float peak = -INFINITY;
+        for (unsigned i = 0; i < n; ++i) peak = fmaxf(peak, scores[i]);
+        float total = 0.0f, sum = 0.0f;
+        const unsigned gj = j >> 7;
+        for (unsigned i = 0; i < n; ++i) {
+            const float a = expf(scores[i] - peak);
+            total += a;
+            const std::uint8_t *vptr = kv + size_t(i * 2U + 1U) * d;
+            const float *vsptr = kv_scales + size_t(i * 2U + 1U) * groups;
+            sum = fmaf(a, sf::e4m3(vptr[j]) * vsptr[gj], sum);
+        }
+        out[(size_t(tok) * gridDim.x + h) * d + j] = sum / total;
+    }
+}
+
+__global__ void route_batch_kernel(float *__restrict__ logits,
+                                   const float *__restrict__ bias,
+                                   unsigned n, unsigned k,
+                                   unsigned *__restrict__ ids,
+                                   float *__restrict__ weights) {
+    const unsigned t = blockIdx.x;
+    float *l = logits + size_t(t) * n;
+    unsigned *id = ids + size_t(t) * k;
+    float *wt = weights + size_t(t) * k;
+    float sum = 0.0f, peak = -INFINITY;
+    for (unsigned j = 0; j < k; ++j) {
+        unsigned best = 0;
+        for (unsigned i = 1; i < n; ++i)
+            if (l[i] + bias[i] > l[best] + bias[best]) best = i;
+        id[j] = best;
+        float a = l[best];
+        l[best] = -INFINITY;
+        a = fminf(a, 0.0f) - log1pf(expf(-fabsf(a)));
+        wt[j] = a;
+        peak = fmaxf(peak, a);
+    }
+    for (unsigned j = 0; j < k; ++j) sum += wt[j] = expf(wt[j] - peak);
+    for (unsigned j = 0; j < k; ++j) wt[j] /= sum;
+}
+
+// Planar MXFP4+E8M0 -> BF16 dequant for grouped-by-expert hipblasGemmEx prefill
+__global__ void dequant_planar_mxfp4_to_bf16_kernel(const std::uint8_t *__restrict__ W,
+                                                    const std::uint8_t *__restrict__ S,
+                                                    std::uint16_t *__restrict__ dst,
+                                                    std::size_t n_groups) {
+    const std::size_t g = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (g >= n_groups) return;
+    const float sc = 0.5f * dev_e8m0_fast(S[g]);
+    const uint4 wv = *reinterpret_cast<const uint4 *>(W + g * 16U);
+    std::uint16_t *o = dst + g * 32U;
+    auto emit_u32 = [&](std::uint32_t u, unsigned off) {
+        o[off + 0] = gguf_nano::f32_to_bf16_rne(dev_e2m1_2x(u) * sc);
+        o[off + 1] = gguf_nano::f32_to_bf16_rne(dev_e2m1_2x(u >> 4) * sc);
+        o[off + 2] = gguf_nano::f32_to_bf16_rne(dev_e2m1_2x(u >> 8) * sc);
+        o[off + 3] = gguf_nano::f32_to_bf16_rne(dev_e2m1_2x(u >> 12) * sc);
+        o[off + 4] = gguf_nano::f32_to_bf16_rne(dev_e2m1_2x(u >> 16) * sc);
+        o[off + 5] = gguf_nano::f32_to_bf16_rne(dev_e2m1_2x(u >> 20) * sc);
+        o[off + 6] = gguf_nano::f32_to_bf16_rne(dev_e2m1_2x(u >> 24) * sc);
+        o[off + 7] = gguf_nano::f32_to_bf16_rne(dev_e2m1_2x(u >> 28) * sc);
+    };
+    emit_u32(wv.x, 0U);
+    emit_u32(wv.y, 8U);
+    emit_u32(wv.z, 16U);
+    emit_u32(wv.w, 24U);
+}
+
+// Compacted ragged MXFP4+E8M0 -> BF16 dequant for grouped-by-expert hipblasGemmEx prefill
+__global__ void dequant_compact_w1_to_bf16_kernel(rc::CompactLayerView view,
+                                                  unsigned expert_id,
+                                                  std::uint16_t *__restrict__ dst) {
+    const rc::ExpertMeta m = view.meta[expert_id];
+    const unsigned L = view.geom.latent;
+    const unsigned n_grp_row = L >> 5;
+    const std::size_t total = std::size_t(m.alive_count) * n_grp_row;
+    const std::size_t g = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (g >= total) return;
+    const std::uint8_t s = view.w1_s[m.w1_s_offset + g];
+    const float sc = 0.5f * dev_e8m0_fast(s);
+    const uint4 wv = *reinterpret_cast<const uint4 *>(view.w1_w + m.w1_w_offset + g * 16U);
+    std::uint16_t *o = dst + g * 32U;
+    auto emit_u32 = [&](std::uint32_t u, unsigned off) {
+        o[off + 0] = gguf_nano::f32_to_bf16_rne(dev_e2m1_2x(u) * sc);
+        o[off + 1] = gguf_nano::f32_to_bf16_rne(dev_e2m1_2x(u >> 4) * sc);
+        o[off + 2] = gguf_nano::f32_to_bf16_rne(dev_e2m1_2x(u >> 8) * sc);
+        o[off + 3] = gguf_nano::f32_to_bf16_rne(dev_e2m1_2x(u >> 12) * sc);
+        o[off + 4] = gguf_nano::f32_to_bf16_rne(dev_e2m1_2x(u >> 16) * sc);
+        o[off + 5] = gguf_nano::f32_to_bf16_rne(dev_e2m1_2x(u >> 20) * sc);
+        o[off + 6] = gguf_nano::f32_to_bf16_rne(dev_e2m1_2x(u >> 24) * sc);
+        o[off + 7] = gguf_nano::f32_to_bf16_rne(dev_e2m1_2x(u >> 28) * sc);
+    };
+    emit_u32(wv.x, 0U);
+    emit_u32(wv.y, 8U);
+    emit_u32(wv.z, 16U);
+    emit_u32(wv.w, 24U);
+}
+
+__global__ void dequant_compact_w2_to_bf16_kernel(rc::CompactLayerView view,
+                                                  unsigned expert_id,
+                                                  std::uint16_t *__restrict__ dst) {
+    const rc::ExpertMeta m = view.meta[expert_id];
+    const unsigned L = view.geom.latent;
+    const unsigned H = view.geom.hidden;
+    const unsigned G = view.geom.group_size;
+    const unsigned alive = m.alive_count;
+    const unsigned row_bytes = m.padded_count >> 1;
+    const unsigned s_stride = H / G;
+    const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total = std::size_t(L) * alive;
+    if (idx >= total) return;
+    const unsigned r = unsigned(idx / alive);
+    const unsigned k = unsigned(idx - std::size_t(r) * alive);
+    const unsigned orig_k = view.alive_idx[m.alive_offset + k];
+    const float sc = 0.5f * dev_e8m0_fast(view.w2_s[m.w2_s_offset + std::size_t(r) * s_stride + (orig_k / G)]);
+    const std::uint8_t byte = view.w2_w[m.w2_w_offset + std::size_t(r) * row_bytes + (k >> 1)];
+    const unsigned nib = (k & 1U) ? (byte >> 4U) : (byte & 15U);
+    dst[idx] = gguf_nano::f32_to_bf16_rne(dev_e2m1_2x(nib) * sc);
+}
+
+__global__ void gather_bf16_rows_kernel(const float *__restrict__ src,
+                                        const unsigned *__restrict__ tok_idx,
+                                        std::uint16_t *__restrict__ dst,
+                                        unsigned k, unsigned cnt) {
+    const unsigned r = blockIdx.y;
+    const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r < cnt && j < k)
+        dst[size_t(r) * k + j] = gguf_nano::f32_to_bf16_rne(src[size_t(tok_idx[r]) * k + j]);
+}
+
+__global__ void scatter_accum_bf16_rows_kernel(const std::uint16_t *__restrict__ src,
+                                               const unsigned *__restrict__ tok_idx,
+                                               const float *__restrict__ wts,
+                                               float *__restrict__ dst,
+                                               unsigned width, unsigned cnt, float scale) {
+    const unsigned r = blockIdx.y;
+    const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r < cnt && j < width) {
+        const float v = __uint_as_float(unsigned(src[size_t(r) * width + j]) << 16U);
+        dst[size_t(tok_idx[r]) * width + j] += scale * wts[r] * v;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // EP2 Partial-Sum Exchange (6 KiB/layer vs 60 KiB/layer SlotLink!)
 // Verifies lockstep + FNV-1a route checksum on every routed layer.
 // ---------------------------------------------------------------------------
@@ -647,6 +1147,9 @@ class PartialLink {
     [[nodiscard]] std::uint64_t bytes() const noexcept { return bytes_; }
 
     void exchange_and_add(std::span<const unsigned> ids, float *local_inout) {
+        const std::size_t frame_bytes = sizeof(PartialHeader) + width_ * sizeof(float);
+        auto tx_s = std::span<std::byte>(tx_.data(), frame_bytes);
+        auto rx_s = std::span<std::byte>(rx_.data(), frame_bytes);
         PartialHeader mine;
         const auto ls = rounds_.header();
         mine.rank = ls.rank;
@@ -657,11 +1160,11 @@ class PartialLink {
         std::memcpy(payload, local_inout, width_ * sizeof(float));
         const bool verified = transport_.verifies_delivery();
         if (!verified)
-            mine.crc = dist::crc32c(std::span(tx_).subspan(sizeof(PartialHeader)));
+            mine.crc = dist::crc32c(tx_s.subspan(sizeof(PartialHeader)));
         mine.checksum = seal(mine);
         std::memcpy(tx_.data(), &mine, sizeof(mine));
-        transport_.exchange(tx_, rx_);
-        bytes_ += tx_.size() + rx_.size();
+        transport_.exchange(tx_s, rx_s);
+        bytes_ += frame_bytes * 2U;
 
         PartialHeader peer;
         std::memcpy(&peer, rx_.data(), sizeof(peer));
@@ -673,12 +1176,55 @@ class PartialLink {
             throw pair::ProtocolError("partial sum: ranks routed different experts in round " +
                                       std::to_string(mine.round));
         if (!verified &&
-            peer.crc != dist::crc32c(std::span<const std::byte>(rx_).subspan(sizeof(PartialHeader))))
+            peer.crc != dist::crc32c(rx_s.subspan(sizeof(PartialHeader))))
             throw pair::ProtocolError("partial sum: damaged payload");
         rounds_.accept(theirs);
 
         const float *peer_f = reinterpret_cast<const float *>(rx_.data() + sizeof(PartialHeader));
         for (std::size_t i = 0; i < width_; ++i)
+            local_inout[i] += peer_f[i];
+    }
+
+    void exchange_and_add_batch(std::span<const unsigned> ids, float *local_inout, std::size_t n_floats) {
+        const std::size_t frame_bytes = sizeof(PartialHeader) + n_floats * sizeof(float);
+        if (tx_.size() < frame_bytes) {
+            tx_.resize(frame_bytes);
+            rx_.resize(frame_bytes);
+        }
+        auto tx_s = std::span<std::byte>(tx_.data(), frame_bytes);
+        auto rx_s = std::span<std::byte>(rx_.data(), frame_bytes);
+        PartialHeader mine;
+        const auto ls = rounds_.header();
+        mine.rank = ls.rank;
+        mine.round = ls.round;
+        mine.ack_round = ls.ack_round;
+        mine.routes = dist::frame_checksum({reinterpret_cast<const std::uint8_t *>(ids.data()), ids.size_bytes()});
+        auto *payload = tx_.data() + sizeof(PartialHeader);
+        std::memcpy(payload, local_inout, n_floats * sizeof(float));
+        const bool verified = transport_.verifies_delivery();
+        if (!verified)
+            mine.crc = dist::crc32c(tx_s.subspan(sizeof(PartialHeader)));
+        mine.checksum = seal(mine);
+        std::memcpy(tx_.data(), &mine, sizeof(mine));
+        transport_.exchange(tx_s, rx_s);
+        bytes_ += frame_bytes * 2U;
+
+        PartialHeader peer;
+        std::memcpy(&peer, rx_.data(), sizeof(peer));
+        if (peer.magic != PartialHeader::kMagic || peer.checksum != seal(peer))
+            throw pair::ProtocolError("partial sum batch: damaged frame header");
+        const pair::LockstepHeader theirs{peer.round, peer.ack_round, peer.rank};
+        rounds_.check(theirs);
+        if (peer.routes != mine.routes)
+            throw pair::ProtocolError("partial sum batch: ranks routed different experts in round " +
+                                      std::to_string(mine.round));
+        if (!verified &&
+            peer.crc != dist::crc32c(rx_s.subspan(sizeof(PartialHeader))))
+            throw pair::ProtocolError("partial sum batch: damaged payload");
+        rounds_.accept(theirs);
+
+        const float *peer_f = reinterpret_cast<const float *>(rx_.data() + sizeof(PartialHeader));
+        for (std::size_t i = 0; i < n_floats; ++i)
             local_inout[i] += peer_f[i];
     }
 };
@@ -741,12 +1287,58 @@ class FlashFastRunner {
     weight::ReferenceCheckpoint w_;
     std::string pattern_;
     DenseFormat dense_fmt_;
+    DenseFormat head_fmt_;
     unsigned cap_;
     unsigned rank_;
     unsigned world_;
     unsigned first_expert_;
     unsigned expert_count_;
     hipStream_t stream_ = nullptr;
+    bool prof_en_ = false;
+    bool use_hip_graphs_ = false;
+    std::array<hipGraphExec_t, 92> g_layer_pre_{};
+    std::array<hipGraphExec_t, 36> g_moe_post_{};
+    hipGraphExec_t g_lm_head_ = nullptr;
+    unsigned graphs_captured_ = 0;
+    unsigned graphs_replayed_ = 0;
+#ifdef STRIX_NANO_USE_HIPBLAS
+    hipblasHandle_t blas_ = nullptr;
+#endif
+    // Lazy prefill scratch (freed after prefill so decode UMA headroom is untouched)
+    unsigned pf_cap_ = 0;
+    std::uint16_t *d_pf_w_bf16_ = nullptr;    // max dense mat (22528 * 5632 * 2 = 242 MiB)
+    std::uint16_t *d_pf_w_bf16_2_ = nullptr;  // optional expert w2 scratch (1536 * 7168 * 2 = 21 MiB)
+    std::uint16_t *d_pf_x_bf16_ = nullptr;    // [pf_cap, 22528]
+    std::uint16_t *d_pf_c_bf16_ = nullptr;    // [pf_cap, 22528]
+    std::uint16_t *d_pf_emb_bf16_ = nullptr;  // [pf_cap, kD]
+    float *d_pf_lanes_ = nullptr;             // [pf_cap, 3 * kD]
+    float *d_pf_x_norm_ = nullptr;            // [pf_cap, kD]
+    float *d_pf_shortcut_ = nullptr;          // [pf_cap, kD]
+    float *d_pf_y_ = nullptr;                 // [pf_cap, 22528]
+    float *d_pf_tmp_ = nullptr;               // [pf_cap, 22528]
+    float *d_pf_q_ = nullptr;                 // [pf_cap, 8192]
+    float *d_pf_k_ = nullptr;                 // [pf_cap, 15360]
+    float *d_pf_v_ = nullptr;                 // [pf_cap, 7680]
+    float *d_pf_qkv_ = nullptr;               // [pf_cap, 40 * 704]
+    float *d_pf_beta_ = nullptr;              // [pf_cap, 120]
+    float *d_pf_decay_ = nullptr;             // [pf_cap, 40]
+    float *d_pf_gate_ = nullptr;              // [pf_cap, 2560]
+    float *d_pf_idx_k_ = nullptr;             // [pf_cap, 128]
+    float *d_pf_z_ = nullptr;                 // [pf_cap, kLatent]
+    float *d_pf_moe_logits_ = nullptr;        // [pf_cap, kExperts]
+    unsigned *d_pf_moe_ids_ = nullptr;        // [pf_cap, kTopK]
+    float *d_pf_moe_wts_ = nullptr;           // [pf_cap, kTopK]
+    float *d_pf_moe_act_ = nullptr;           // [pf_cap, kHidden]
+    float *d_pf_moe_out_ = nullptr;           // [pf_cap, kLatent]
+    float *d_pf_moe_mixed_ = nullptr;         // [pf_cap, kLatent] (mapped zero-copy EP2)
+    float *h_pf_moe_mixed_ = nullptr;
+    unsigned *h_pf_moe_ids_ = nullptr;        // [pf_cap, kTopK]
+    float *h_pf_moe_wts_ = nullptr;           // [pf_cap, kTopK]
+    unsigned *d_pf_tok_idx_ = nullptr;        // [pf_cap]
+    float *d_pf_tok_wts_ = nullptr;           // [pf_cap]
+    float *d_pf_moe_up_ = nullptr;            // [pf_cap, kD]
+    float *d_pf_sh_act_ = nullptr;            // [pf_cap, kHidden]
+    float *d_pf_sh_out_ = nullptr;            // [pf_cap, kD]
 
     // Embeddings (mmap/seek read 11 KiB/token to save 2.75 GiB UMA)
     weight::Slice emb_slice_{};
@@ -813,7 +1405,9 @@ class FlashFastRunner {
         return std::make_unique<gpu::Buffer<float>>(std::span<const float>(v));
     }
 
-    DenseMat upload_mat(const std::string &key, unsigned rows, unsigned cols) {
+    DenseMat upload_mat(const std::string &key, unsigned rows, unsigned cols,
+                        DenseFormat fmt_override = DenseFormat::Q8_0, bool use_override = false) {
+        const DenseFormat target_fmt = use_override ? fmt_override : dense_fmt_;
         auto &t = w_.require(key + ".weight", {rows, cols}, "BF16");
         const std::size_t n_elem = std::size_t(rows) * cols;
         const std::size_t bf16_bytes = n_elem * 2;
@@ -824,13 +1418,31 @@ class FlashFastRunner {
         DenseMat m;
         m.rows = rows;
         m.cols = cols;
-        m.fmt = dense_fmt_;
+        m.fmt = target_fmt;
 
-        if (dense_fmt_ == DenseFormat::BF16) {
+        if (target_fmt == DenseFormat::BF16) {
             m.bytes = bf16_bytes;
             gpu::check(hipMalloc(&m.ptr, m.bytes));
             gpu::check(hipMemcpyAsync(m.ptr, raw.data(), m.bytes, hipMemcpyHostToDevice, stream_));
             gpu::check(hipStreamSynchronize(stream_));
+        } else if (target_fmt == DenseFormat::IU4) {
+            if (cols % 64 != 0)
+                throw std::invalid_argument("IU4 requires cols % 64 == 0: " + key);
+            std::uint16_t *d_tmp = nullptr;
+            gpu::check(hipMalloc(&d_tmp, bf16_bytes));
+            gpu::check(hipMemcpyAsync(d_tmp, raw.data(), bf16_bytes, hipMemcpyHostToDevice, stream_));
+            const std::size_t n_groups = n_elem / 64;
+            const std::size_t packed_bytes = n_elem / 2;
+            m.bytes = packed_bytes + n_groups * 2;
+            gpu::check(hipMalloc(&m.ptr, m.bytes));
+            const unsigned grid = unsigned((n_groups + 255) / 256);
+            gguf_nano::bf16_to_iu4_g64_soa_kernel<<<grid, 256, 0, stream_>>>(
+                d_tmp,
+                m.ptr,
+                reinterpret_cast<std::uint16_t *>(m.ptr + packed_bytes),
+                n_groups);
+            gpu::check(hipStreamSynchronize(stream_));
+            gpu::check(hipFree(d_tmp));
         } else {
             if (cols % 32 != 0)
                 throw std::invalid_argument("Q8_0 requires cols % 32 == 0: " + key);
@@ -855,7 +1467,11 @@ class FlashFastRunner {
     }
 
     void gemv(const DenseMat &m, const float *x, float *y, float clamp = -1.0f) {
-        if (m.fmt == DenseFormat::Q8_0) {
+        if (m.fmt == DenseFormat::IU4) {
+            const unsigned grid = (m.rows + 3U) / 4U;
+            gguf_nano::matmat_iu4_g64_soa_hip_kernel<4, 1><<<grid, 128, 0, stream_>>>(
+                m.ptr, x, y, m.cols, m.rows, clamp);
+        } else if (m.fmt == DenseFormat::Q8_0) {
             const unsigned grid = (m.rows + 3U) / 4U;
             gguf_nano::matmat_q8_0_soa_hip_kernel<4, 1><<<grid, 128, 0, stream_>>>(
                 m.ptr, x, y, m.cols, m.rows, clamp);
@@ -913,6 +1529,8 @@ class FlashFastRunner {
                     const std::vector<std::string> &layer_paths,
                     unsigned ragged_layers,
                     DenseFormat dense_fmt,
+                    DenseFormat head_fmt,
+                    bool use_hip_graphs,
                     unsigned cap,
                     unsigned rank,
                     unsigned world,
@@ -920,11 +1538,14 @@ class FlashFastRunner {
         : w_(root + "/consolidated.safetensors.index.json"),
           pattern_(pattern),
           dense_fmt_(dense_fmt),
+          head_fmt_(head_fmt),
           cap_(cap),
           rank_(rank),
           world_(world),
           first_expert_(rank * (kExperts / world)),
-          expert_count_(kExperts / world) {
+          expert_count_(kExperts / world),
+          prof_en_(std::getenv("STRIX_F422_PROF") != nullptr),
+          use_hip_graphs_(use_hip_graphs && !prof_en_) {
         if (layer_paths.size() < 36)
             throw std::invalid_argument("flash_fast: need at least 36 MoE layer files");
         gpu::check(hipStreamCreate(&stream_));
@@ -939,7 +1560,7 @@ class FlashFastRunner {
             auto rl = w_.dense("wide_residual_readout.read_logit", {3}, "BF16");
             final_read_ = make_read_coeff(rl.data());
         }
-        output_head_ = upload_mat("output", kVocab, kD);
+        output_head_ = upload_mat("output", kVocab, kD, head_fmt_, true);
 
         layers_.resize(92);
         unsigned slot = 0;
@@ -1047,8 +1668,8 @@ class FlashFastRunner {
             }
         }
         const double dense_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dense0).count();
-        std::fprintf(stderr, "flash-fast rank %u/%u: dense trunk (%s) loaded %.3f GiB in %.2f s\n",
-                     rank_, world_, dense_fmt_ == DenseFormat::Q8_0 ? "q8_0" : "bf16",
+        std::fprintf(stderr, "flash-fast rank %u/%u: dense trunk (%s, head %s) loaded %.3f GiB in %.2f s\n",
+                     rank_, world_, dense_format_name(dense_fmt_), dense_format_name(head_fmt_),
                      double(dense_bytes_) / gib, dense_sec);
 
         // Load all 36 main-trunk MoE slots (0..35)
@@ -1102,7 +1723,28 @@ class FlashFastRunner {
                      n_compact_, 36U - n_compact_, exp_sec);
     }
 
+    void free_prefill_scratch() {
+        auto f = [](auto *&p) { if (p) { (void)hipFree(p); p = nullptr; } };
+        f(d_pf_w_bf16_); f(d_pf_w_bf16_2_); f(d_pf_x_bf16_); f(d_pf_c_bf16_); f(d_pf_emb_bf16_);
+        f(d_pf_lanes_); f(d_pf_x_norm_); f(d_pf_shortcut_); f(d_pf_y_); f(d_pf_tmp_);
+        f(d_pf_q_); f(d_pf_k_); f(d_pf_v_); f(d_pf_qkv_); f(d_pf_beta_); f(d_pf_decay_);
+        f(d_pf_gate_); f(d_pf_idx_k_); f(d_pf_z_); f(d_pf_moe_logits_); f(d_pf_moe_ids_);
+        f(d_pf_moe_wts_); f(d_pf_moe_act_); f(d_pf_moe_out_); f(d_pf_moe_up_);
+        f(d_pf_sh_act_); f(d_pf_sh_out_); f(d_pf_tok_idx_); f(d_pf_tok_wts_);
+        if (h_pf_moe_mixed_) { (void)hipHostFree(h_pf_moe_mixed_); h_pf_moe_mixed_ = nullptr; d_pf_moe_mixed_ = nullptr; }
+        if (h_pf_moe_ids_) { (void)hipHostFree(h_pf_moe_ids_); h_pf_moe_ids_ = nullptr; }
+        if (h_pf_moe_wts_) { (void)hipHostFree(h_pf_moe_wts_); h_pf_moe_wts_ = nullptr; }
+        pf_cap_ = 0;
+    }
+
     ~FlashFastRunner() {
+        for (auto &g : g_layer_pre_) if (g) (void)hipGraphExecDestroy(g);
+        for (auto &g : g_moe_post_) if (g) (void)hipGraphExecDestroy(g);
+        if (g_lm_head_) (void)hipGraphExecDestroy(g_lm_head_);
+        free_prefill_scratch();
+#ifdef STRIX_NANO_USE_HIPBLAS
+        if (blas_) (void)hipblasDestroy(blas_);
+#endif
         (void)hipFree(d_emb_row_);
         (void)hipFree(d_lanes_);
         (void)hipFree(d_x_);
@@ -1142,7 +1784,410 @@ class FlashFastRunner {
     }
 
     double dense_gib() const { return double(dense_bytes_) / (1024.0 * 1024.0 * 1024.0); }
+    double head_gib() const { return double(output_head_.bytes) / (1024.0 * 1024.0 * 1024.0); }
     double expert_gib() const { return double(expert_res_bytes_) / (1024.0 * 1024.0 * 1024.0); }
+    unsigned graphs_captured() const { return graphs_captured_; }
+    unsigned graphs_replayed() const { return graphs_replayed_; }
+
+    template <class EmitFn>
+    void capture_and_launch(hipGraphExec_t &slot, EmitFn &&emit) {
+        if (!use_hip_graphs_) {
+            emit();
+            return;
+        }
+        if (!slot) {
+            hipGraph_t g = nullptr;
+            gpu::check(hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal));
+            emit();
+            gpu::check(hipStreamEndCapture(stream_, &g));
+            gpu::check(hipGraphInstantiate(&slot, g, nullptr, nullptr, 0));
+            gpu::check(hipGraphDestroy(g));
+            ++graphs_captured_;
+        }
+        gpu::check(hipGraphLaunch(slot, stream_));
+        ++graphs_replayed_;
+    }
+
+    void ensure_prefill_scratch(unsigned max_t) {
+        if (pf_cap_ >= max_t) return;
+        free_prefill_scratch();
+#ifdef STRIX_NANO_USE_HIPBLAS
+        if (!blas_) {
+            if (hipblasCreate(&blas_) != HIPBLAS_STATUS_SUCCESS)
+                throw std::runtime_error("flash_fast: hipblasCreate failed");
+            if (hipblasSetStream(blas_, stream_) != HIPBLAS_STATUS_SUCCESS)
+                throw std::runtime_error("flash_fast: hipblasSetStream failed");
+        }
+#endif
+        const std::size_t T = max_t;
+        gpu::check(hipMalloc(&d_pf_w_bf16_, std::size_t(22528U) * kD * sizeof(std::uint16_t)));
+        gpu::check(hipMalloc(&d_pf_w_bf16_2_, std::size_t(kLatent) * kHidden * sizeof(std::uint16_t)));
+        gpu::check(hipMalloc(&d_pf_x_bf16_, T * 22528U * sizeof(std::uint16_t)));
+        gpu::check(hipMalloc(&d_pf_c_bf16_, T * 22528U * sizeof(std::uint16_t)));
+        gpu::check(hipMalloc(&d_pf_emb_bf16_, T * kD * sizeof(std::uint16_t)));
+        gpu::check(hipMalloc(&d_pf_lanes_, T * 3U * kD * sizeof(float)));
+        gpu::check(hipMalloc(&d_pf_x_norm_, T * kD * sizeof(float)));
+        gpu::check(hipMalloc(&d_pf_shortcut_, T * kD * sizeof(float)));
+        gpu::check(hipMalloc(&d_pf_y_, T * 22528U * sizeof(float)));
+        gpu::check(hipMalloc(&d_pf_tmp_, T * 22528U * sizeof(float)));
+        gpu::check(hipMalloc(&d_pf_q_, T * 8192U * sizeof(float)));
+        gpu::check(hipMalloc(&d_pf_k_, T * 15360U * sizeof(float)));
+        gpu::check(hipMalloc(&d_pf_v_, T * 7680U * sizeof(float)));
+        gpu::check(hipMalloc(&d_pf_qkv_, T * (40U * 704U) * sizeof(float)));
+        gpu::check(hipMalloc(&d_pf_beta_, T * 120U * sizeof(float)));
+        gpu::check(hipMalloc(&d_pf_decay_, T * 40U * sizeof(float)));
+        gpu::check(hipMalloc(&d_pf_gate_, T * 2560U * sizeof(float)));
+        gpu::check(hipMalloc(&d_pf_idx_k_, T * 128U * sizeof(float)));
+        gpu::check(hipMalloc(&d_pf_z_, T * kLatent * sizeof(float)));
+        gpu::check(hipMalloc(&d_pf_moe_logits_, T * kExperts * sizeof(float)));
+        gpu::check(hipMalloc(&d_pf_moe_ids_, T * kTopK * sizeof(unsigned)));
+        gpu::check(hipMalloc(&d_pf_moe_wts_, T * kTopK * sizeof(float)));
+        gpu::check(hipMalloc(&d_pf_moe_act_, T * kHidden * sizeof(float)));
+        gpu::check(hipMalloc(&d_pf_moe_out_, T * kLatent * sizeof(float)));
+        gpu::check(hipMalloc(&d_pf_moe_up_, T * kD * sizeof(float)));
+        gpu::check(hipMalloc(&d_pf_sh_act_, T * kHidden * sizeof(float)));
+        gpu::check(hipMalloc(&d_pf_sh_out_, T * kD * sizeof(float)));
+        gpu::check(hipMalloc(&d_pf_tok_idx_, T * sizeof(unsigned)));
+        gpu::check(hipMalloc(&d_pf_tok_wts_, T * sizeof(float)));
+        gpu::check(hipHostMalloc(&h_pf_moe_mixed_, T * kLatent * sizeof(float), hipHostMallocMapped));
+        gpu::check(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_pf_moe_mixed_), h_pf_moe_mixed_, 0));
+        gpu::check(hipHostMalloc(&h_pf_moe_ids_, T * kTopK * sizeof(unsigned), hipHostMallocMapped));
+        gpu::check(hipHostMalloc(&h_pf_moe_wts_, T * kTopK * sizeof(float), hipHostMallocMapped));
+        pf_cap_ = max_t;
+    }
+
+    const std::uint16_t *dequant_dense_to_bf16(const DenseMat &m) {
+        if (m.fmt == DenseFormat::BF16)
+            return reinterpret_cast<const std::uint16_t *>(m.ptr);
+        const std::size_t n_elem = std::size_t(m.rows) * m.cols;
+        if (m.fmt == DenseFormat::IU4) {
+            const std::size_t n_groups = n_elem / 64U;
+            const std::size_t packed_bytes = n_elem / 2U;
+            gguf_nano::dequant_iu4_g64_soa_to_bf16_kernel<<<unsigned((n_groups + 255U) / 256U), 256, 0, stream_>>>(
+                m.ptr,
+                reinterpret_cast<const std::uint16_t *>(m.ptr + packed_bytes),
+                d_pf_w_bf16_, n_groups);
+        } else {
+            const std::size_t n_blocks = n_elem / 32U;
+            gguf_nano::dequant_q8_0_soa_to_bf16_kernel<<<unsigned((n_blocks + 255U) / 256U), 256, 0, stream_>>>(
+                reinterpret_cast<const std::int8_t *>(m.ptr),
+                reinterpret_cast<const std::uint16_t *>(m.ptr + n_elem),
+                d_pf_w_bf16_, n_blocks);
+        }
+        return d_pf_w_bf16_;
+    }
+
+    void gemm_bf16_raw(const std::uint16_t *W_bf16, const std::uint16_t *X_bf16,
+                       std::uint16_t *Y_bf16, unsigned M, unsigned k, unsigned rows) {
+#ifdef STRIX_NANO_USE_HIPBLAS
+        const float alpha = 1.0f, beta = 0.0f;
+        hipblasStatus_t st = hipblasGemmEx(
+            blas_, HIPBLAS_OP_T, HIPBLAS_OP_N, int(rows), int(M), int(k), &alpha,
+            W_bf16, HIP_R_16BF, int(k),
+            X_bf16, HIP_R_16BF, int(k), &beta,
+            Y_bf16, HIP_R_16BF, int(rows),
+            HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+        if (st != HIPBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("flash_fast: hipblasGemmEx(BF16->BF16) failed: " + std::to_string(int(st)));
+#else
+        (void)W_bf16; (void)X_bf16; (void)Y_bf16; (void)M; (void)k; (void)rows;
+        throw std::runtime_error("flash_fast: built without STRIX_NANO_USE_HIPBLAS");
+#endif
+    }
+
+    void gemm_dense(const DenseMat &m, const float *x_f32, float *y_f32, unsigned T, float clamp = -1.0f) {
+        const std::size_t nx = std::size_t(T) * m.cols;
+        const std::size_t ny = std::size_t(T) * m.rows;
+        f32_to_bf16_batch_kernel<<<unsigned((nx + 255U) / 256U), 256, 0, stream_>>>(x_f32, d_pf_x_bf16_, nx);
+        const std::uint16_t *w_bf16 = dequant_dense_to_bf16(m);
+        gemm_bf16_raw(w_bf16, d_pf_x_bf16_, d_pf_c_bf16_, T, m.cols, m.rows);
+        bf16_to_f32_clamp_kernel<<<unsigned((ny + 255U) / 256U), 256, 0, stream_>>>(d_pf_c_bf16_, y_f32, ny, clamp);
+    }
+
+    template <class ExchangeBatchFn>
+    void forward_prefill_chunk(std::span<const unsigned> tokens, ExchangeBatchFn &&exchange_batch) {
+        const unsigned T = unsigned(tokens.size());
+        if (T == 0) return;
+        ensure_prefill_scratch(T);
+
+        // 1. Batch-fetch BF16 embedding rows into host staging and upload once
+        std::vector<std::uint16_t> emb_host(std::size_t(T) * kD);
+        for (unsigned t = 0; t < T; ++t) {
+            weight::Slice row_slice;
+            auto st = weight::subslice(emb_slice_, {size_t(tokens[t]) * kD * 2U, kD * 2U}, row_slice);
+            if (!st) throw std::runtime_error(st.detail);
+            weight::check_read(weight::read_slice(row_slice,
+                std::as_writable_bytes(std::span(emb_host.data() + size_t(t) * kD, kD))));
+        }
+        gpu::check(hipMemcpyAsync(d_pf_emb_bf16_, emb_host.data(), emb_host.size() * 2U,
+                                  hipMemcpyHostToDevice, stream_));
+        init_lanes_from_bf16_batch_kernel<<<dim3((kD + 255U) / 256U, T), 256, 0, stream_>>>(
+            d_pf_emb_bf16_, d_pf_lanes_, kD, T);
+
+        std::vector<std::vector<std::pair<unsigned, unsigned>>> exp_bins(expert_count_);
+        std::vector<unsigned> h_tok_idx;
+        std::vector<float> h_tok_wts;
+
+        for (unsigned l = 0; l < 92; ++l) {
+            if (pattern_[l] == 'E') continue;
+            auto &fl = layers_[l];
+
+            if (fl.has_moe) {
+                wide_read_rms_norm_batch_kernel<<<T, 256, 0, stream_>>>(
+                    d_pf_lanes_, fl.moe->shortcut_read, fl.moe->shortcut_norm->p, d_pf_shortcut_, kD, 1e-5f);
+            }
+
+            if (fl.kind == 'M' || fl.kind == '*') {
+                wide_read_rms_norm_batch_kernel<<<T, 256, 0, stream_>>>(
+                    d_pf_lanes_, fl.attn_read, fl.attn_norm->p, d_pf_x_norm_, kD, 1e-5f);
+                if (fl.kind == 'M') {
+                    auto &g = *fl.gdp;
+                    const std::size_t nx = std::size_t(T) * kD;
+                    f32_to_bf16_batch_kernel<<<unsigned((nx + 255U) / 256U), 256, 0, stream_>>>(
+                        d_pf_x_norm_, d_pf_x_bf16_, nx);
+                    auto proj_x = [&](const DenseMat &w, float *out) {
+                        const std::uint16_t *wb = dequant_dense_to_bf16(w);
+                        gemm_bf16_raw(wb, d_pf_x_bf16_, d_pf_c_bf16_, T, w.cols, w.rows);
+                        const std::size_t ny = std::size_t(T) * w.rows;
+                        bf16_to_f32_clamp_kernel<<<unsigned((ny + 255U) / 256U), 256, 0, stream_>>>(
+                            d_pf_c_bf16_, out, ny, -1.0f);
+                    };
+                    proj_x(g.wq, d_pf_q_);
+                    proj_x(g.wk, d_pf_k_);
+                    proj_x(g.wv, d_pf_v_);
+                    proj_x(g.w_beta, d_pf_beta_);
+                    proj_x(g.w_decay, d_pf_decay_);
+                    proj_x(g.wo_gate, d_pf_gate_);
+                    scatter_qkv_batch_kernel<<<dim3((40U * 704U + 255U) / 256U, T), 256, 0, stream_>>>(
+                        d_pf_q_, d_pf_k_, d_pf_v_, d_pf_qkv_, T);
+                    recurrence_batch_kernel<128, 64, 3, 4><<<40, 256, 0, stream_>>>(
+                        g.memory->p, g.history->p, d_pf_qkv_, g.taps->p, d_pf_beta_, d_pf_decay_,
+                        g.a_log->p, g.dt_bias->p, d_pf_gate_, g.o_norm->p, d_pf_y_, T,
+                        -20.0f, 1e-5f, 1e-6f);
+                    gemm_dense(g.wo, d_pf_y_, d_pf_tmp_, T);
+                    wide_write_batch_kernel<<<dim3((kD + 255U) / 256U, T), 256, 0, stream_>>>(
+                        d_pf_lanes_, fl.attn_write, d_pf_tmp_, kD, T);
+                } else {
+                    auto &d = *fl.dsa;
+                    const std::size_t nx = std::size_t(T) * kD;
+                    f32_to_bf16_batch_kernel<<<unsigned((nx + 255U) / 256U), 256, 0, stream_>>>(
+                        d_pf_x_norm_, d_pf_x_bf16_, nx);
+                    auto proj_x = [&](const DenseMat &w, float *out) {
+                        const std::uint16_t *wb = dequant_dense_to_bf16(w);
+                        gemm_bf16_raw(wb, d_pf_x_bf16_, d_pf_c_bf16_, T, w.cols, w.rows);
+                        const std::size_t ny = std::size_t(T) * w.rows;
+                        bf16_to_f32_clamp_kernel<<<unsigned((ny + 255U) / 256U), 256, 0, stream_>>>(
+                            d_pf_c_bf16_, out, ny, -1.0f);
+                    };
+                    proj_x(d.idx_wk, d_pf_idx_k_);
+                    rms_norm_out_batch_kernel<<<T, 256, 0, stream_>>>(
+                        d_pf_idx_k_, d.idx_k_norm_w->p, d.idx_k_norm_b->p, d_pf_idx_k_, 128U, 1e-6f);
+                    append_e4m3_batch_kernel<<<dim3(1, T), 128, 0, stream_>>>(
+                        d_pf_idx_k_, d.idx_keys->p, d.idx_scales->p, 128U, d.used, 1U);
+                    proj_x(d.wq, d_pf_q_);
+                    proj_x(d.wk, d_pf_k_);
+                    proj_x(d.wv, d_pf_v_);
+                    append_e4m3_batch_kernel<<<dim3(2, T), 128, 0, stream_>>>(
+                        d_pf_k_, d.kv->p, d.kv_scales->p, 256U, d.used, 2U);
+                    append_e4m3_batch_kernel<<<dim3(2, T), 128, 0, stream_>>>(
+                        d_pf_v_, d.kv->p + 256U, d.kv_scales->p + 2U, 256U, d.used, 2U);
+                    const unsigned total_n = d.used + T;
+                    if (total_n <= 2048U) {
+                        selected_causal_batch_kernel<<<dim3(32, T), 256, size_t(total_n) * sizeof(float), stream_>>>(
+                            d.kv->p, d.kv_scales->p, d_pf_q_, d_pf_y_, d.used, 256U);
+                    } else {
+                        for (unsigned tok = 0; tok < T; ++tok) {
+                            const unsigned n = d.used + tok + 1U;
+                            const float *xn = d_pf_x_norm_ + size_t(tok) * kD;
+                            rms_norm_out_kernel<<<1, 256, 0, stream_>>>(
+                                xn, d.idx_q_norm_w->p, d.idx_q_norm_b->p, d_tmp_, kD, 1e-6f);
+                            gemv(d.idx_wq_b, d_tmp_, d_idx_q_);
+                            gemv(d.idx_weights, xn, d_idx_w_);
+                            round_iq_e4m3_kernel<<<8, 128, 0, stream_>>>(d_idx_q_, d_idx_qr_, 128U, 8U);
+                            gpu::index_scores<<<(n + 255U) / 256U, 256, 0, stream_>>>(
+                                d.idx_keys->p, d.idx_scales->p, d_idx_qr_, d_idx_w_, d_scores_, n, 128U, 8U);
+                            fill_iota_kernel<<<(n + 255U) / 256U, 256, 0, stream_>>>(d_idx_ids_, n);
+                            gpu::check(hipStreamSynchronize(stream_));
+                            thrust::stable_sort_by_key(thrust::device, d_scores_, d_scores_ + n, d_idx_ids_,
+                                                       thrust::greater<float>());
+                            selected_fast_kernel<<<32, 256, size_t(2048U) * sizeof(float), stream_>>>(
+                                d.kv->p, d.kv_scales->p, d_idx_ids_,
+                                d_pf_q_ + size_t(tok) * 8192U, d_pf_y_ + size_t(tok) * 8192U, 2048U, 256U);
+                        }
+                    }
+                    d.used = total_n;
+                    gemm_dense(d.wo, d_pf_y_, d_pf_tmp_, T);
+                    wide_write_batch_kernel<<<dim3((kD + 255U) / 256U, T), 256, 0, stream_>>>(
+                        d_pf_lanes_, fl.attn_write, d_pf_tmp_, kD, T);
+                }
+            }
+
+            if (fl.has_moe || fl.kind == '-') {
+                wide_read_rms_norm_batch_kernel<<<T, 256, 0, stream_>>>(
+                    d_pf_lanes_, fl.ffn_read, fl.ffn_norm->p, d_pf_x_norm_, kD, 1e-5f);
+                if (fl.has_moe) {
+                    auto &m = *fl.moe;
+                    const unsigned slot = m.slot;
+                    // Batch down_proj & gate from d_pf_shortcut_
+                    const std::size_t nx = std::size_t(T) * kD;
+                    f32_to_bf16_batch_kernel<<<unsigned((nx + 255U) / 256U), 256, 0, stream_>>>(
+                        d_pf_shortcut_, d_pf_x_bf16_, nx);
+                    {
+                        const std::uint16_t *wb = dequant_dense_to_bf16(m.down_proj);
+                        gemm_bf16_raw(wb, d_pf_x_bf16_, d_pf_c_bf16_, T, m.down_proj.cols, m.down_proj.rows);
+                        const std::size_t ny = std::size_t(T) * m.down_proj.rows;
+                        bf16_to_f32_clamp_kernel<<<unsigned((ny + 255U) / 256U), 256, 0, stream_>>>(
+                            d_pf_c_bf16_, d_pf_z_, ny, -1.0f);
+                    }
+                    {
+                        const std::uint16_t *wb = dequant_dense_to_bf16(m.gate);
+                        gemm_bf16_raw(wb, d_pf_x_bf16_, d_pf_c_bf16_, T, m.gate.cols, m.gate.rows);
+                        const std::size_t ny = std::size_t(T) * m.gate.rows;
+                        bf16_to_f32_clamp_kernel<<<unsigned((ny + 255U) / 256U), 256, 0, stream_>>>(
+                            d_pf_c_bf16_, d_pf_moe_logits_, ny, -1.0f);
+                    }
+                    route_batch_kernel<<<T, 1, 0, stream_>>>(
+                        d_pf_moe_logits_, m.router_biases->p, kExperts, kTopK, d_pf_moe_ids_, d_pf_moe_wts_);
+                    gpu::check(hipMemsetAsync(d_pf_moe_mixed_, 0, std::size_t(T) * kLatent * sizeof(float), stream_));
+                    gpu::check(hipMemcpyAsync(h_pf_moe_ids_, d_pf_moe_ids_, std::size_t(T) * kTopK * sizeof(unsigned),
+                                              hipMemcpyDeviceToHost, stream_));
+                    gpu::check(hipMemcpyAsync(h_pf_moe_wts_, d_pf_moe_wts_, std::size_t(T) * kTopK * sizeof(float),
+                                              hipMemcpyDeviceToHost, stream_));
+                    gpu::check(hipStreamSynchronize(stream_));
+
+                    // Group all tokens routed to each local expert ID -> read each expert weight ONCE!
+                    for (auto &b : exp_bins) b.clear();
+                    for (unsigned t = 0; t < T; ++t) {
+                        for (unsigned i = 0; i < kTopK; ++i) {
+                            const unsigned gid = h_pf_moe_ids_[size_t(t) * kTopK + i];
+                            if (gid >= first_expert_ && gid < first_expert_ + expert_count_)
+                                exp_bins[gid - first_expert_].emplace_back(t, i);
+                        }
+                    }
+
+                    for (unsigned lid = 0; lid < expert_count_; ++lid) {
+                        const auto &bin = exp_bins[lid];
+                        if (bin.empty()) continue;
+                        const unsigned cnt = unsigned(bin.size());
+                        if (cnt == 1) {
+                            const unsigned t = bin[0].first;
+                            const unsigned i = bin[0].second;
+                            const float *zt = d_pf_z_ + size_t(t) * kLatent;
+                            float *mt = d_pf_moe_mixed_ + size_t(t) * kLatent;
+                            if (slot < n_compact_) {
+                                compact_slots_[slot]->run_expert(lid, zt, d_moe_act_, d_moe_out_, kClamp, stream_);
+                                gpu::accumulate<<<(kLatent + 255U) / 256U, 256, 0, stream_>>>(
+                                    mt, d_moe_out_, kLatent, kRoutedScale, d_pf_moe_wts_ + size_t(t) * kTopK, i);
+                            } else {
+                                const auto &pl = *planar_slots_[slot];
+                                const std::uint8_t *eb = pl.bytes->p + std::size_t(lid) * pl.stride;
+                                const std::size_t w1_w_bytes = std::size_t(kHidden) * (kLatent / 2U);
+                                const std::size_t w1_s_bytes = std::size_t(kHidden) * (kLatent / 32U);
+                                const std::size_t w2_w_bytes = std::size_t(kLatent) * (kHidden / 2U);
+                                k_planar_matvec_fast<4, false><<<(kHidden + 3U) / 4U, 128, 0, stream_>>>(
+                                    eb, eb + w1_w_bytes, zt, d_moe_act_, kLatent, kHidden, kClamp);
+                                k_planar_matvec_fast<4, true><<<(kLatent + 3U) / 4U, 128, 0, stream_>>>(
+                                    eb + w1_w_bytes + w1_s_bytes, eb + w1_w_bytes + w1_s_bytes + w2_w_bytes,
+                                    d_moe_act_, mt, kHidden, kLatent, -1.0f,
+                                    kRoutedScale, d_pf_moe_wts_ + size_t(t) * kTopK, i);
+                            }
+                            continue;
+                        }
+                        // Batched GEMM over all `cnt` tokens routed to expert `lid`
+                        h_tok_idx.resize(cnt);
+                        h_tok_wts.resize(cnt);
+                        for (unsigned b = 0; b < cnt; ++b) {
+                            h_tok_idx[b] = bin[b].first;
+                            h_tok_wts[b] = h_pf_moe_wts_[size_t(bin[b].first) * kTopK + bin[b].second];
+                        }
+                        gpu::check(hipMemcpyAsync(d_pf_tok_idx_, h_tok_idx.data(), cnt * sizeof(unsigned),
+                                                  hipMemcpyHostToDevice, stream_));
+                        gpu::check(hipMemcpyAsync(d_pf_tok_wts_, h_tok_wts.data(), cnt * sizeof(float),
+                                                  hipMemcpyHostToDevice, stream_));
+                        gather_bf16_rows_kernel<<<dim3((kLatent + 255U) / 256U, cnt), 256, 0, stream_>>>(
+                            d_pf_z_, d_pf_tok_idx_, d_pf_x_bf16_, kLatent, cnt);
+                        if (slot < n_compact_) {
+                            const auto &cl = *compact_slots_[slot];
+                            const unsigned alive = cl.alive_counts[lid];
+                            if (alive == 0) continue;
+                            const auto view = cl.view();
+                            const std::size_t g1 = std::size_t(alive) * (kLatent / 32U);
+                            const std::size_t e2 = std::size_t(kLatent) * alive;
+                            dequant_compact_w1_to_bf16_kernel<<<unsigned((g1 + 255U) / 256U), 256, 0, stream_>>>(
+                                view, lid, d_pf_w_bf16_);
+                            gemm_bf16_raw(d_pf_w_bf16_, d_pf_x_bf16_, d_pf_c_bf16_, cnt, kLatent, alive);
+                            const std::size_t n_act = std::size_t(cnt) * alive;
+                            bf16_to_f32_clamp_kernel<<<unsigned((n_act + 255U) / 256U), 256, 0, stream_>>>(
+                                d_pf_c_bf16_, d_pf_moe_act_, n_act, kClamp);
+                            f32_to_bf16_batch_kernel<<<unsigned((n_act + 255U) / 256U), 256, 0, stream_>>>(
+                                d_pf_moe_act_, d_pf_x_bf16_, n_act);
+                            dequant_compact_w2_to_bf16_kernel<<<unsigned((e2 + 255U) / 256U), 256, 0, stream_>>>(
+                                view, lid, d_pf_w_bf16_2_);
+                            gemm_bf16_raw(d_pf_w_bf16_2_, d_pf_x_bf16_, d_pf_c_bf16_, cnt, alive, kLatent);
+                            scatter_accum_bf16_rows_kernel<<<dim3((kLatent + 255U) / 256U, cnt), 256, 0, stream_>>>(
+                                d_pf_c_bf16_, d_pf_tok_idx_, d_pf_tok_wts_, d_pf_moe_mixed_, kLatent, cnt, kRoutedScale);
+                        } else {
+                            const auto &pl = *planar_slots_[slot];
+                            const std::uint8_t *eb = pl.bytes->p + std::size_t(lid) * pl.stride;
+                            const std::size_t w1_w_bytes = std::size_t(kHidden) * (kLatent / 2U);
+                            const std::size_t w1_s_bytes = std::size_t(kHidden) * (kLatent / 32U);
+                            const std::size_t w2_w_bytes = std::size_t(kLatent) * (kHidden / 2U);
+                            const std::size_t g1 = std::size_t(kHidden) * (kLatent / 32U);
+                            const std::size_t g2 = std::size_t(kLatent) * (kHidden / 32U);
+                            dequant_planar_mxfp4_to_bf16_kernel<<<unsigned((g1 + 255U) / 256U), 256, 0, stream_>>>(
+                                eb, eb + w1_w_bytes, d_pf_w_bf16_, g1);
+                            gemm_bf16_raw(d_pf_w_bf16_, d_pf_x_bf16_, d_pf_c_bf16_, cnt, kLatent, kHidden);
+                            const std::size_t n_act = std::size_t(cnt) * kHidden;
+                            bf16_to_f32_clamp_kernel<<<unsigned((n_act + 255U) / 256U), 256, 0, stream_>>>(
+                                d_pf_c_bf16_, d_pf_moe_act_, n_act, kClamp);
+                            f32_to_bf16_batch_kernel<<<unsigned((n_act + 255U) / 256U), 256, 0, stream_>>>(
+                                d_pf_moe_act_, d_pf_x_bf16_, n_act);
+                            dequant_planar_mxfp4_to_bf16_kernel<<<unsigned((g2 + 255U) / 256U), 256, 0, stream_>>>(
+                                eb + w1_w_bytes + w1_s_bytes, eb + w1_w_bytes + w1_s_bytes + w2_w_bytes,
+                                d_pf_w_bf16_2_, g2);
+                            gemm_bf16_raw(d_pf_w_bf16_2_, d_pf_x_bf16_, d_pf_c_bf16_, cnt, kHidden, kLatent);
+                            scatter_accum_bf16_rows_kernel<<<dim3((kLatent + 255U) / 256U, cnt), 256, 0, stream_>>>(
+                                d_pf_c_bf16_, d_pf_tok_idx_, d_pf_tok_wts_, d_pf_moe_mixed_, kLatent, cnt, kRoutedScale);
+                        }
+                    }
+
+                    // Overlap shared_experts (batched GEMM!) with 1 batched EP2 USB4 exchange per MoE layer!
+                    if (world_ > 1) {
+                        gpu::check(hipStreamSynchronize(stream_));
+                        gemm_dense(m.shared_w1, d_pf_x_norm_, d_pf_sh_act_, T, kClamp);
+                        gemm_dense(m.shared_w2, d_pf_sh_act_, d_pf_sh_out_, T);
+                        exchange_batch(std::span<const unsigned>(h_pf_moe_ids_, std::size_t(T) * kTopK),
+                                       h_pf_moe_mixed_, std::size_t(T) * kLatent);
+                        std::atomic_thread_fence(std::memory_order_release);
+                    } else {
+                        gemm_dense(m.shared_w1, d_pf_x_norm_, d_pf_sh_act_, T, kClamp);
+                        gemm_dense(m.shared_w2, d_pf_sh_act_, d_pf_sh_out_, T);
+                    }
+
+                    rms_norm_out_batch_kernel<<<T, 256, 0, stream_>>>(
+                        d_pf_moe_mixed_, m.routed_norm->p, nullptr, d_pf_moe_out_, kLatent, 1e-5f);
+                    gemm_dense(m.up_proj, d_pf_moe_out_, d_pf_moe_up_, T);
+                    vec_add_into_batch_kernel<<<unsigned((std::size_t(T) * kD + 255U) / 256U), 256, 0, stream_>>>(
+                        d_pf_tmp_, d_pf_moe_up_, d_pf_sh_out_, std::size_t(T) * kD);
+                    wide_write_batch_kernel<<<dim3((kD + 255U) / 256U, T), 256, 0, stream_>>>(
+                        d_pf_lanes_, fl.ffn_write, d_pf_tmp_, kD, T);
+                } else {
+                    auto &ff = *fl.dense_ffn;
+                    gemm_dense(ff.w1, d_pf_x_norm_, d_pf_y_, T, kClamp);
+                    gemm_dense(ff.w2, d_pf_y_, d_pf_tmp_, T);
+                    wide_write_batch_kernel<<<dim3((kD + 255U) / 256U, T), 256, 0, stream_>>>(
+                        d_pf_lanes_, fl.ffn_write, d_pf_tmp_, kD, T);
+                }
+            }
+        }
+
+        // Copy last row lanes -> d_lanes_ and compute final d_hidden_
+        gpu::check(hipMemcpyAsync(d_lanes_, d_pf_lanes_ + std::size_t(T - 1U) * 3U * kD,
+                                  3U * kD * sizeof(float), hipMemcpyDeviceToDevice, stream_));
+        wide_read_rms_norm_kernel<<<1, 256, 0, stream_>>>(
+            d_lanes_, final_read_, final_norm_->p, d_hidden_, kD, 1e-5f);
+        gpu::check(hipStreamSynchronize(stream_));
+    }
 
     // 100% GPU-resident forward pass for one token ID.
     // Calls exchange_partial(ids, h_moe_mixed_) once per MoE layer when EP2 is active.
@@ -1151,7 +2196,6 @@ class FlashFastRunner {
         unsigned tokens = 0, comp_experts = 0, plan_experts = 0;
     };
     ProfStats prof_{};
-    bool prof_en_ = (std::getenv("STRIX_F422_PROF") != nullptr);
 
     void print_prof(const char *tag) const {
         if (!prof_en_ || prof_.tokens == 0) return;
@@ -1191,26 +2235,38 @@ class FlashFastRunner {
             if (pattern_[l] == 'E') continue;
             auto &fl = layers_[l];
 
-            // Shortcut router input (for MoE blocks) is read BEFORE attention modifies lanes
+            // Attention half ('M' or '*') + MoE pre-route (capturable into HIP Graph for 'M' layers!)
+            const auto pa0 = prof_en_ ? pnow() : PClk::time_point{};
+            auto emit_attn = [&]() {
             if (fl.has_moe) {
                 wide_read_rms_norm_kernel<<<1, 256, 0, stream_>>>(
                     d_lanes_, fl.moe->shortcut_read, fl.moe->shortcut_norm->p, d_shortcut_, kD, 1e-5f);
             }
-
-            // Attention half ('M' or '*')
-            const auto pa0 = prof_en_ ? pnow() : PClk::time_point{};
             if (fl.kind == 'M' || fl.kind == '*') {
             wide_read_rms_norm_kernel<<<1, 256, 0, stream_>>>(
                 d_lanes_, fl.attn_read, fl.attn_norm->p, d_x_norm_, kD, 1e-5f);
             if (fl.kind == 'M') {
                 auto &g = *fl.gdp;
-                gemv(g.wq, d_x_norm_, d_q_);
-                gemv(g.wk, d_x_norm_, d_k_);
-                gemv(g.wv, d_x_norm_, d_v_);
-                scatter_qkv_kernel<<<(40U * 704U + 255U) / 256U, 256, 0, stream_>>>(d_q_, d_k_, d_v_, d_qkv_);
-                gemv(g.w_beta, d_x_norm_, d_beta_);
-                gemv(g.w_decay, d_x_norm_, d_decay_);
-                gemv(g.wo_gate, d_x_norm_, d_gate_);
+                if (dense_fmt_ == DenseFormat::IU4) {
+                    const unsigned tot_r = 40U * 128U + 40U * 384U + 40U * 192U + 120U + 40U + 2560U;
+                    gguf_nano::matmat_iu4_g64_soa_gdp6_hip_kernel<4, 1><<<(tot_r + 3U) / 4U, 128, 0, stream_>>>(
+                        g.wq.ptr, d_q_, 40U * 128U,
+                        g.wk.ptr, d_k_, 40U * 384U,
+                        g.wv.ptr, d_v_, 40U * 192U,
+                        g.w_beta.ptr, d_beta_, 120U,
+                        g.w_decay.ptr, d_decay_, 40U,
+                        g.wo_gate.ptr, d_gate_, 2560U,
+                        d_x_norm_, kD);
+                    scatter_qkv_kernel<<<(40U * 704U + 255U) / 256U, 256, 0, stream_>>>(d_q_, d_k_, d_v_, d_qkv_);
+                } else {
+                    gemv(g.wq, d_x_norm_, d_q_);
+                    gemv(g.wk, d_x_norm_, d_k_);
+                    gemv(g.wv, d_x_norm_, d_v_);
+                    scatter_qkv_kernel<<<(40U * 704U + 255U) / 256U, 256, 0, stream_>>>(d_q_, d_k_, d_v_, d_qkv_);
+                    gemv(g.w_beta, d_x_norm_, d_beta_);
+                    gemv(g.w_decay, d_x_norm_, d_decay_);
+                    gemv(g.wo_gate, d_x_norm_, d_gate_);
+                }
                 gpu::recurrence<128, 64, 3, 4><<<40, 256, 0, stream_>>>(
                     g.memory->p, g.history->p, d_qkv_, g.taps->p, d_beta_, d_decay_,
                     g.a_log->p, g.dt_bias->p, d_gate_, g.o_norm->p, d_y_, -20.0f, 1e-5f, 1e-6f);
@@ -1257,6 +2313,25 @@ class FlashFastRunner {
                 wide_write_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(d_lanes_, fl.attn_write, d_tmp_, kD);
             }
             }
+            }; // end emit_attn
+
+            if (fl.kind == 'M' && fl.has_moe) {
+                auto &m = *fl.moe;
+                capture_and_launch(g_layer_pre_[l], [&]() {
+                    emit_attn();
+                    wide_read_rms_norm_kernel<<<1, 256, 0, stream_>>>(
+                        d_lanes_, fl.ffn_read, fl.ffn_norm->p, d_x_norm_, kD, 1e-5f);
+                    gemv(m.down_proj, d_shortcut_, d_z_);
+                    gemv(m.gate, d_shortcut_, d_moe_logits_);
+                    gpu::route<<<1, 1, 0, stream_>>>(d_moe_logits_, m.router_biases->p, kExperts, kTopK,
+                                                     d_moe_ids_, d_moe_wts_);
+                    gpu::check(hipMemsetAsync(d_moe_mixed_, 0, kLatent * sizeof(float), stream_));
+                });
+            } else if (fl.kind == 'M') {
+                capture_and_launch(g_layer_pre_[l], [&]() { emit_attn(); });
+            } else {
+                emit_attn();
+            }
 
             // FFN / MoE half (pure 'M' layers without following 'E' have no FFN)
             if (prof_en_) {
@@ -1264,18 +2339,22 @@ class FlashFastRunner {
                 prof_.attn_s += pdiff(pa0, pnow());
             }
             if (fl.has_moe || fl.kind == '-') {
-            wide_read_rms_norm_kernel<<<1, 256, 0, stream_>>>(
-                d_lanes_, fl.ffn_read, fl.ffn_norm->p, d_x_norm_, kD, 1e-5f);
+            if (!(fl.kind == 'M' && fl.has_moe)) {
+                wide_read_rms_norm_kernel<<<1, 256, 0, stream_>>>(
+                    d_lanes_, fl.ffn_read, fl.ffn_norm->p, d_x_norm_, kD, 1e-5f);
+            }
             if (fl.has_moe) {
                 auto &m = *fl.moe;
                 const unsigned slot = m.slot;
                 const auto pr0 = prof_en_ ? pnow() : PClk::time_point{};
-                // Down-proj & route on GPU
-                gemv(m.down_proj, d_shortcut_, d_z_);
-                gemv(m.gate, d_shortcut_, d_moe_logits_);
-                gpu::route<<<1, 1, 0, stream_>>>(d_moe_logits_, m.router_biases->p, kExperts, kTopK,
-                                                 d_moe_ids_, d_moe_wts_);
-                gpu::check(hipMemsetAsync(d_moe_mixed_, 0, kLatent * sizeof(float), stream_));
+                // Down-proj & route already captured in g_layer_pre_[l] when fl.kind == 'M'
+                if (fl.kind != 'M') {
+                    gemv(m.down_proj, d_shortcut_, d_z_);
+                    gemv(m.gate, d_shortcut_, d_moe_logits_);
+                    gpu::route<<<1, 1, 0, stream_>>>(d_moe_logits_, m.router_biases->p, kExperts, kTopK,
+                                                     d_moe_ids_, d_moe_wts_);
+                    gpu::check(hipMemsetAsync(d_moe_mixed_, 0, kLatent * sizeof(float), stream_));
+                }
                 gpu::check(hipMemcpyAsync(h_moe_ids_, d_moe_ids_, kTopK * sizeof(unsigned),
                                           hipMemcpyDeviceToHost, stream_));
                 gpu::check(hipStreamSynchronize(stream_));
@@ -1339,13 +2418,15 @@ class FlashFastRunner {
                     gemv(m.shared_w2, d_sh_act_, d_sh_out_);
                 }
 
-                // Routed norm -> up_proj + add already-launched shared_experts
+                // Routed norm -> up_proj + add already-launched shared_experts (HIP-graph captured!)
                 const auto pp0 = prof_en_ ? pnow() : PClk::time_point{};
-                rms_norm_out_kernel<<<1, 256, 0, stream_>>>(
-                    d_moe_mixed_, m.routed_norm->p, nullptr, d_moe_out_, kLatent, 1e-5f);
-                gemv(m.up_proj, d_moe_out_, d_moe_up_);
-                vec_add_into_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(d_tmp_, d_moe_up_, d_sh_out_, kD);
-                wide_write_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(d_lanes_, fl.ffn_write, d_tmp_, kD);
+                capture_and_launch(g_moe_post_[slot], [&]() {
+                    rms_norm_out_kernel<<<1, 256, 0, stream_>>>(
+                        d_moe_mixed_, m.routed_norm->p, nullptr, d_moe_out_, kLatent, 1e-5f);
+                    gemv(m.up_proj, d_moe_out_, d_moe_up_);
+                    vec_add_into_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(d_tmp_, d_moe_up_, d_sh_out_, kD);
+                    wide_write_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(d_lanes_, fl.ffn_write, d_tmp_, kD);
+                });
                 if (prof_en_) {
                     gpu::check(hipStreamSynchronize(stream_));
                     prof_.moe_post_s += pdiff(pp0, pnow());
@@ -1353,9 +2434,11 @@ class FlashFastRunner {
             } else {
                 const auto pf0 = prof_en_ ? pnow() : PClk::time_point{};
                 auto &ff = *fl.dense_ffn;
-                gemv(ff.w1, d_x_norm_, d_y_, kClamp);
-                gemv(ff.w2, d_y_, d_tmp_);
-                wide_write_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(d_lanes_, fl.ffn_write, d_tmp_, kD);
+                capture_and_launch(g_layer_pre_[l], [&]() {
+                    gemv(ff.w1, d_x_norm_, d_y_, kClamp);
+                    gemv(ff.w2, d_y_, d_tmp_);
+                    wide_write_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(d_lanes_, fl.ffn_write, d_tmp_, kD);
+                });
                 if (prof_en_) {
                     gpu::check(hipStreamSynchronize(stream_));
                     prof_.ffn_s += pdiff(pf0, pnow());
@@ -1373,14 +2456,19 @@ class FlashFastRunner {
     unsigned select_next() {
         const auto t0 = prof_en_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const unsigned lm_blocks = (kVocab + 3U) / 4U;
-        if (output_head_.fmt == DenseFormat::Q8_0) {
-            lm_head_argmax_q8_0_soa_kernel<4><<<lm_blocks, 128, 0, stream_>>>(
-                output_head_.ptr, d_hidden_, d_lm_val_, d_lm_idx_, kD, kVocab);
-        } else {
-            lm_head_argmax_bf16_kernel<4><<<lm_blocks, 128, 0, stream_>>>(
-                reinterpret_cast<const std::uint16_t *>(output_head_.ptr), d_hidden_, d_lm_val_, d_lm_idx_, kD, kVocab);
-        }
-        argmax_reduce_final_kernel<<<1, 256, 0, stream_>>>(d_lm_val_, d_lm_idx_, lm_blocks, d_best_id_);
+        capture_and_launch(g_lm_head_, [&]() {
+            if (output_head_.fmt == DenseFormat::IU4) {
+                lm_head_argmax_iu4_g64_soa_kernel<4><<<lm_blocks, 128, 0, stream_>>>(
+                    output_head_.ptr, d_hidden_, d_lm_val_, d_lm_idx_, kD, kVocab);
+            } else if (output_head_.fmt == DenseFormat::Q8_0) {
+                lm_head_argmax_q8_0_soa_kernel<4><<<lm_blocks, 128, 0, stream_>>>(
+                    output_head_.ptr, d_hidden_, d_lm_val_, d_lm_idx_, kD, kVocab);
+            } else {
+                lm_head_argmax_bf16_kernel<4><<<lm_blocks, 128, 0, stream_>>>(
+                    reinterpret_cast<const std::uint16_t *>(output_head_.ptr), d_hidden_, d_lm_val_, d_lm_idx_, kD, kVocab);
+            }
+            argmax_reduce_final_kernel<<<1, 256, 0, stream_>>>(d_lm_val_, d_lm_idx_, lm_blocks, d_best_id_);
+        });
         unsigned id = 0;
         gpu::check(hipMemcpyAsync(&id, d_best_id_, sizeof(unsigned), hipMemcpyDeviceToHost, stream_));
         gpu::check(hipStreamSynchronize(stream_));
