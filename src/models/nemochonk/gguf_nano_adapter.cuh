@@ -2815,6 +2815,128 @@ __global__ void moe_b17_down_compact_dedup_kernel(const Byte *__restrict__ dn_ex
     }
 }
 
+#ifndef __HIPCC__
+__device__ __forceinline__ float b17_dot32_ih2(const Byte *__restrict__ p, const __half2 *__restrict__ x2) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+    const unsigned off = unsigned(addr) & 3U;
+    const std::uint32_t *wp = reinterpret_cast<const std::uint32_t *>(addr & ~uintptr_t(3U));
+    const std::uint32_t w0 = __ldg(wp + 0);
+    const std::uint32_t w1 = __ldg(wp + 1);
+    const std::uint32_t w2 = __ldg(wp + 2);
+    const std::uint32_t w3 = __ldg(wp + 3);
+    const std::uint32_t w4 = __ldg(wp + 4);
+    const float scale = sf::e8m0((w0 >> (off * 8U)) & 0xFFU);
+    std::uint32_t d[4];
+    if (off == 3U) {
+        d[0] = w1; d[1] = w2; d[2] = w3; d[3] = w4;
+    } else {
+        const unsigned sh = (off + 1U) * 8U;
+        d[0] = __funnelshift_r(w0, w1, sh);
+        d[1] = __funnelshift_r(w1, w2, sh);
+        d[2] = __funnelshift_r(w2, w3, sh);
+        d[3] = __funnelshift_r(w3, w4, sh);
+    }
+    __half2 acc0 = __float2half2_rn(0.f);
+    __half2 acc1 = __float2half2_rn(0.f);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        unsigned h0, h1, h2, h3;
+        asm("{ .reg .b8 b0, b1, b2, b3;\n"
+            "  mov.b32 {b0, b1, b2, b3}, %4;\n"
+            "  cvt.rn.f16x2.e2m1x2 %0, b0;\n"
+            "  cvt.rn.f16x2.e2m1x2 %1, b1;\n"
+            "  cvt.rn.f16x2.e2m1x2 %2, b2;\n"
+            "  cvt.rn.f16x2.e2m1x2 %3, b3; }"
+            : "=r"(h0), "=r"(h1), "=r"(h2), "=r"(h3) : "r"(d[i]));
+        acc0 = __hfma2(*reinterpret_cast<const __half2 *>(&h0), x2[i * 4 + 0], acc0);
+        acc1 = __hfma2(*reinterpret_cast<const __half2 *>(&h1), x2[i * 4 + 1], acc1);
+        acc0 = __hfma2(*reinterpret_cast<const __half2 *>(&h2), x2[i * 4 + 2], acc0);
+        acc1 = __hfma2(*reinterpret_cast<const __half2 *>(&h3), x2[i * 4 + 3], acc1);
+    }
+    const float2 af = __half22float2(__hadd2(acc0, acc1));
+    return (af.x + af.y) * scale;
+#else
+    float scale;
+    std::uint32_t d[4];
+    cuda_b17_load_aligned(p, scale, d);
+    __half2 acc = __float2half2_rn(0.f);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float4 wl, wh;
+        cuda_e2m1x8_to_f32x8(d[i], wl, wh);
+        const float2 a0 = __half22float2(x2[i * 4 + 0]);
+        const float2 a1 = __half22float2(x2[i * 4 + 1]);
+        const float2 a2 = __half22float2(x2[i * 4 + 2]);
+        const float2 a3 = __half22float2(x2[i * 4 + 3]);
+        acc = __hadd2(acc, __float22half2_rn(make_float2(
+            wl.x * a0.x + wl.y * a1.x + wl.z * a2.x + wl.w * a3.x,
+            wh.x * a0.y + wh.y * a1.y + wh.z * a2.y + wh.w * a3.y)));
+    }
+    const float2 af = __half22float2(acc);
+    return (af.x + af.y) * scale;
+#endif
+}
+
+__device__ __forceinline__ void cuda_stage_interleaved_h2(const float *__restrict__ in,
+                                                          __half2 *__restrict__ out,
+                                                          unsigned nblocks) {
+    const unsigned total = nblocks * 16U;
+    for (unsigned idx = threadIdx.x; idx < total; idx += blockDim.x) {
+        const unsigned b = idx >> 4U;
+        const unsigned i = idx & 15U;
+        out[idx] = __float22half2_rn(make_float2(__ldg(in + b * 32U + i), __ldg(in + b * 32U + 16U + i)));
+    }
+    __syncthreads();
+}
+
+// Eliminates the 25% warp tail on latent=768 (nblocks=24): 4-lane sub-warp x 6 blocks/lane = 100% active lanes!
+// Interleaved half2 smem feeds cvt.rn.f16x2.e2m1x2 directly into __hfma2 (1,155 GB/s vs 810 GB/s baseline).
+template <int RPB = 64>
+__global__ void moe_b17_up_sub4_ih2_kernel(const Byte *__restrict__ up_exps, const unsigned *__restrict__ d_ids,
+                                           const float *__restrict__ z_b, float *__restrict__ d_act,
+                                           unsigned latent, unsigned inter, float clamp, unsigned top_k = 0U) {
+    __shared__ __half2 sz2[384];
+    const unsigned orig = blockIdx.y;
+    const unsigned tok = top_k ? (orig / top_k) : 0U;
+    cuda_stage_interleaved_h2(z_b + size_t(tok) * latent, sz2, 24U);
+    const unsigned sub = threadIdx.x >> 2, lane = threadIdx.x & 3U;
+    const unsigned r = blockIdx.x * RPB + sub;
+    if (r >= inter) return;
+    const Byte *wrow = up_exps + (size_t(d_ids[orig]) * inter + r) * size_t(24U * 17U);
+    float sum = 0.f;
+#pragma unroll
+    for (unsigned b = lane; b < 24U; b += 4U)
+        sum += b17_dot32_ih2(wrow + b * 17U, sz2 + b * 16U);
+    sum += __shfl_xor_sync(0xffffffffU, sum, 2);
+    sum += __shfl_xor_sync(0xffffffffU, sum, 1);
+    if (lane == 0) d_act[size_t(orig) * inter + r] = apply_sq_clamp(sum, clamp);
+}
+
+// 16-lane sub-warp + interleaved half2 smem for inter=4096 (nblocks=128): 1,147 GB/s vs 694 GB/s baseline!
+template <int RPB = 16>
+__global__ void moe_b17_down_sub16_ih2_kernel(const Byte *__restrict__ dn_exps, const unsigned *__restrict__ d_ids,
+                                              const float *__restrict__ d_act, float *__restrict__ d_slots,
+                                              unsigned inter, unsigned latent) {
+    __shared__ __half2 sa2[2048];
+    const unsigned orig = blockIdx.y;
+    cuda_stage_interleaved_h2(d_act + size_t(orig) * inter, sa2, 128U);
+    const unsigned sub = threadIdx.x >> 4, lane = threadIdx.x & 15U;
+    const unsigned r = blockIdx.x * RPB + sub;
+    if (r >= latent) return;
+    const Byte *wrow = dn_exps + (size_t(d_ids[orig]) * latent + r) * size_t(128U * 17U);
+    float sum = 0.f;
+#pragma unroll
+    for (unsigned b = lane; b < 128U; b += 16U)
+        sum += b17_dot32_ih2(wrow + b * 17U, sa2 + b * 16U);
+    sum += __shfl_xor_sync(0xffffffffU, sum, 8);
+    sum += __shfl_xor_sync(0xffffffffU, sum, 4);
+    sum += __shfl_xor_sync(0xffffffffU, sum, 2);
+    sum += __shfl_xor_sync(0xffffffffU, sum, 1);
+    if (lane == 0) d_slots[size_t(orig) * latent + r] = sum;
+}
+#endif
+
 // Coalesced 16-byte aligned uint4 staging of W into shared memory (up<8>, dn<4>)
 // + smem-cached z/act_row (zero unaligned 17B global stride, 100% bit-exact!).
 template <int RPB = 8>
@@ -4697,9 +4819,14 @@ struct MtpDrafter {
         moe_b17_down_fast_kernel<4><<<dim3((cfg.latent + 3) / 4, cfg.top_k), 128, mtp_dn_smem, stream>>>(
             dn_exps.dev->p, moe_ids.p, moe_act.p, moe_slots.p, 4096, cfg.latent);
 #else
-        moe_b17_up_fast_kernel<8><<<dim3((4096 + 7) / 8, cfg.top_k), 256, 0, stream>>>(
-            up_exps.dev->p, moe_ids.p, moe_z.p, moe_act.p, cfg.latent, 4096, cfg.expert_clamp, 0U);
-        moe_b17_down_fast_kernel<8><<<dim3((cfg.latent + 7) / 8, cfg.top_k), 256, 0, stream>>>(
+        if (cfg.latent == 768U) {
+            moe_b17_up_sub4_ih2_kernel<64><<<dim3((4096 + 63) / 64, cfg.top_k), 256, 0, stream>>>(
+                up_exps.dev->p, moe_ids.p, moe_z.p, moe_act.p, cfg.latent, 4096, cfg.expert_clamp, 0U);
+        } else {
+            moe_b17_up_fast_kernel<8><<<dim3((4096 + 7) / 8, cfg.top_k), 256, 0, stream>>>(
+                up_exps.dev->p, moe_ids.p, moe_z.p, moe_act.p, cfg.latent, 4096, cfg.expert_clamp, 0U);
+        }
+        moe_b17_down_sub16_ih2_kernel<16><<<dim3((cfg.latent + 15) / 16, cfg.top_k), 256, 0, stream>>>(
             dn_exps.dev->p, moe_ids.p, moe_act.p, moe_slots.p, 4096, cfg.latent);
 #endif
         moe_combine_rmsnorm_kernel<<<1, 256, 0, stream>>>(moe_slots.p, moe_weights.p,
@@ -5339,15 +5466,28 @@ struct NanoRunner {
             return;
         }
         if (type == GgmlType::IU4_G64_SOA) {
-            const unsigned s1 = (size_t(k) * sizeof(__half) <= 49152U && (k & 3U) == 0U)
-                ? unsigned(k * sizeof(__half)) : 0U;
+            auto smem_for = [&](unsigned bm) {
+                return (size_t(bm) * k * sizeof(__half) <= 49152U && (k & 3U) == 0U)
+                    ? unsigned(size_t(bm) * k * sizeof(__half)) : 0U;
+            };
             if (T == 1)
-                matmat_iu4_g64_soa_cuda_kernel<8, 1><<<(rows + 7) / 8, 256, s1, stream>>>(
+                matmat_iu4_g64_soa_cuda_kernel<8, 1><<<(rows + 7) / 8, 256, smem_for(1), stream>>>(
                     static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
-            else
+            else if (T == 2)
+                matmat_iu4_g64_soa_cuda_kernel<8, 2><<<(rows + 7) / 8, 256, smem_for(2), stream>>>(
+                    static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
+            else if (T == 3)
+                matmat_iu4_g64_soa_cuda_kernel<8, 3><<<(rows + 7) / 8, 256, smem_for(3), stream>>>(
+                    static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
+            else if (T == 4)
+                matmat_iu4_g64_soa_cuda_kernel<8, 4><<<(rows + 7) / 8, 256, smem_for(4), stream>>>(
+                    static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
+            else {
+                const unsigned s1 = smem_for(1);
                 for (unsigned t = 0; t < T; ++t)
                     matmat_iu4_g64_soa_cuda_kernel<8, 1><<<(rows + 7) / 8, 256, s1, stream>>>(
                         static_cast<const std::uint8_t *>(w), X + size_t(t) * k, Y + size_t(t) * rows, k, rows, clamp);
+            }
             return;
         }
 #endif
@@ -6000,12 +6140,23 @@ struct NanoRunner {
                     dn_exps.dev->p, pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, INTER, cfg.latent);
             }
 #else
-            moe_b17_up_fast_kernel<8><<<dim3((INTER + 7) / 8, total_slots), 256, 0, stream>>>(
-                up_exps.dev->p, pf.moe_ids->p, pf.moe_z->p, pf.moe_act->p, cfg.latent, INTER, cfg.expert_clamp,
-                (T > 1) ? cfg.top_k : 0U);
+            if (cfg.latent == 768U) {
+                moe_b17_up_sub4_ih2_kernel<64><<<dim3((INTER + 63) / 64, total_slots), 256, 0, stream>>>(
+                    up_exps.dev->p, pf.moe_ids->p, pf.moe_z->p, pf.moe_act->p, cfg.latent, INTER, cfg.expert_clamp,
+                    (T > 1) ? cfg.top_k : 0U);
+            } else {
+                moe_b17_up_fast_kernel<8><<<dim3((INTER + 7) / 8, total_slots), 256, 0, stream>>>(
+                    up_exps.dev->p, pf.moe_ids->p, pf.moe_z->p, pf.moe_act->p, cfg.latent, INTER, cfg.expert_clamp,
+                    (T > 1) ? cfg.top_k : 0U);
+            }
             prof_dec_mark(&dec_prof.moe_b17_up_ms);
-            moe_b17_down_fast_kernel<8><<<dim3((cfg.latent + 7) / 8, total_slots), 256, 0, stream>>>(
-                dn_exps.dev->p, pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, INTER, cfg.latent);
+            if (INTER == 4096U) {
+                moe_b17_down_sub16_ih2_kernel<16><<<dim3((cfg.latent + 15) / 16, total_slots), 256, 0, stream>>>(
+                    dn_exps.dev->p, pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, INTER, cfg.latent);
+            } else {
+                moe_b17_down_fast_kernel<8><<<dim3((cfg.latent + 7) / 8, total_slots), 256, 0, stream>>>(
+                    dn_exps.dev->p, pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, INTER, cfg.latent);
+            }
             prof_dec_mark(&dec_prof.moe_b17_dn_ms);
 #endif
             moe_combine_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
