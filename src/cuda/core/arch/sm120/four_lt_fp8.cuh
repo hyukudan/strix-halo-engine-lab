@@ -667,4 +667,388 @@ public:
     }
 };
 
+namespace fp8_soa_detail {
+
+// Reduce max |W| over a stripe's signed SoA group scales:
+//   IU4_G64_SOA: q in [-8, 7]   => max_q = 8.0f,   GroupSize = 64
+//   Q8_0_SOA:    q in [-127,127]=> max_q = 127.0f, GroupSize = 32
+template <unsigned GroupSize>
+__global__ void reduce_soa_stripe_amax(const __half* __restrict__ scales,
+                                       unsigned n0, unsigned n_cur,
+                                       unsigned k_groups, float max_q,
+                                       fp8_detail::AmaxState* __restrict__ state) {
+    __shared__ float smem[8];
+    const unsigned total_groups = n_cur * k_groups;
+    const unsigned tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned stride = gridDim.x * blockDim.x;
+    float local_max = 0.0f;
+    const std::size_t base = std::size_t{n0} * k_groups;
+
+    for (unsigned idx = tid; idx < total_groups; idx += stride) {
+        float s = fabsf(__half2float(scales[base + idx]));
+        local_max = fmaxf(local_max, s * max_q);
+    }
+
+    local_max = fp8_detail::warp_max(local_max);
+    if ((threadIdx.x & 31U) == 0U) smem[threadIdx.x >> 5U] = local_max;
+    __syncthreads();
+
+    if (threadIdx.x < 8U) {
+        float v = (threadIdx.x < (blockDim.x >> 5U)) ? smem[threadIdx.x] : 0.0f;
+        for (unsigned d = 4; d > 0; d >>= 1)
+            v = fmaxf(v, __shfl_xor_sync(0xffU, v, d));
+        if (threadIdx.x == 0U) {
+            atomicMax(&state->amax_bits, __float_as_uint(v));
+            __threadfence();
+            unsigned finished = atomicAdd(&state->done_blocks, 1U) + 1U;
+            if (finished == gridDim.x) {
+                float amax = __uint_as_float(state->amax_bits);
+                float safe_amax = fmaxf(amax, 1e-12f);
+                state->scale = safe_amax * (1.0f / 448.0f);
+                state->inv_scale = 448.0f / safe_amax;
+                state->amax_bits = 0U;
+                state->done_blocks = 0U;
+            }
+        }
+    }
+}
+
+// Signed IU4_G64_SOA -> FP8 (E4M3) contiguous [n_cur, K] stripe.
+// 4 consecutive threads share one 64-weight group's fp16 scale via warp shuffle.
+// Each thread reads uint2 (8 bytes = 16 nibbles) and writes uint4 (16 FP8 bytes) coalesced.
+template <unsigned RowsPerBlock = 8U, bool Precomp = true>
+__global__ void dequant_iu4_g64_soa_to_fp8_stripe(const uint2* __restrict__ packed,
+                                                  const __half* __restrict__ scales,
+                                                  uint4* __restrict__ dst_fp8,
+                                                  const fp8_detail::AmaxState* __restrict__ w_state,
+                                                  float* __restrict__ out_w_scale,
+                                                  float precomp_scale,
+                                                  float precomp_inv_scale,
+                                                  unsigned n0, unsigned n_cur,
+                                                  unsigned k_vec16) {
+    if constexpr (Precomp) {
+        if (blockIdx.x == 0U && blockIdx.y == 0U && threadIdx.x == 0U && threadIdx.y == 0U) {
+            *out_w_scale = precomp_scale;
+        }
+    }
+    const unsigned n_local = blockIdx.y * RowsPerBlock + threadIdx.y;
+    const unsigned kv = blockIdx.x * blockDim.x + threadIdx.x;
+    if (kv >= k_vec16 || n_local >= n_cur) return;
+
+    const unsigned n = n0 + n_local;
+    const float inv_w_scale = Precomp ? precomp_inv_scale : w_state->inv_scale;
+    const std::size_t wi16 = std::size_t{n} * k_vec16 + kv;
+    const uint2 raw = __ldg(packed + wi16);
+
+    float s = 0.0f;
+    if ((threadIdx.x & 3U) == 0U) {
+        const std::size_t group = wi16 >> 2U;  // 64 / 16 = 4 threads per group
+        s = __half2float(__ldg(scales + group)) * inv_w_scale;
+    }
+    s = __shfl_sync(0xffffffffU, s, (threadIdx.x & ~3U));
+    const float b = -8.0f * s;
+
+    auto pack8 = [&](unsigned w) -> uint2 {
+        const unsigned u = w ^ 0x88888888U;
+        const float f0 = float(u & 15U);
+        const float f1 = float((u >> 4U) & 15U);
+        const float f2 = float((u >> 8U) & 15U);
+        const float f3 = float((u >> 12U) & 15U);
+        const float f4 = float((u >> 16U) & 15U);
+        const float f5 = float((u >> 20U) & 15U);
+        const float f6 = float((u >> 24U) & 15U);
+        const float f7 = float((u >> 28U) & 15U);
+        __nv_fp8x2_storage_t a0 = __nv_cvt_float2_to_fp8x2(
+            make_float2(fmaf(f0, s, b), fmaf(f1, s, b)), __NV_SATFINITE, __NV_E4M3);
+        __nv_fp8x2_storage_t a1 = __nv_cvt_float2_to_fp8x2(
+            make_float2(fmaf(f2, s, b), fmaf(f3, s, b)), __NV_SATFINITE, __NV_E4M3);
+        __nv_fp8x2_storage_t a2 = __nv_cvt_float2_to_fp8x2(
+            make_float2(fmaf(f4, s, b), fmaf(f5, s, b)), __NV_SATFINITE, __NV_E4M3);
+        __nv_fp8x2_storage_t a3 = __nv_cvt_float2_to_fp8x2(
+            make_float2(fmaf(f6, s, b), fmaf(f7, s, b)), __NV_SATFINITE, __NV_E4M3);
+        return make_uint2(unsigned(a0) | (unsigned(a1) << 16U),
+                          unsigned(a2) | (unsigned(a3) << 16U));
+    };
+
+    const uint2 r0 = pack8(raw.x);
+    const uint2 r1 = pack8(raw.y);
+    dst_fp8[std::size_t{n_local} * k_vec16 + kv] = make_uint4(r0.x, r0.y, r1.x, r1.y);
+}
+
+// Signed Q8_0_SOA -> FP8 (E4M3) contiguous [n_cur, K] stripe.
+// 2 consecutive threads share one 32-weight block's fp16 scale via warp shuffle.
+// Each thread reads uint4 (16 int8 codes) and writes uint4 (16 FP8 bytes) coalesced.
+template <unsigned RowsPerBlock = 8U, bool Precomp = true>
+__global__ void dequant_q8_0_soa_to_fp8_stripe(const uint4* __restrict__ codes,
+                                               const __half* __restrict__ scales,
+                                               uint4* __restrict__ dst_fp8,
+                                               const fp8_detail::AmaxState* __restrict__ w_state,
+                                               float* __restrict__ out_w_scale,
+                                               float precomp_scale,
+                                               float precomp_inv_scale,
+                                               unsigned n0, unsigned n_cur,
+                                               unsigned k_vec16) {
+    if constexpr (Precomp) {
+        if (blockIdx.x == 0U && blockIdx.y == 0U && threadIdx.x == 0U && threadIdx.y == 0U) {
+            *out_w_scale = precomp_scale;
+        }
+    }
+    const unsigned n_local = blockIdx.y * RowsPerBlock + threadIdx.y;
+    const unsigned kv = blockIdx.x * blockDim.x + threadIdx.x;
+    if (kv >= k_vec16 || n_local >= n_cur) return;
+
+    const unsigned n = n0 + n_local;
+    const float inv_w_scale = Precomp ? precomp_inv_scale : w_state->inv_scale;
+    const std::size_t wi16 = std::size_t{n} * k_vec16 + kv;
+    const uint4 raw = __ldg(codes + wi16);
+
+    float s = 0.0f;
+    if ((threadIdx.x & 1U) == 0U) {
+        const std::size_t group = wi16 >> 1U;  // 32 / 16 = 2 threads per block
+        s = __half2float(__ldg(scales + group)) * inv_w_scale;
+    }
+    s = __shfl_sync(0xffffffffU, s, (threadIdx.x & ~1U));
+
+    auto pack4 = [&](unsigned w) -> unsigned {
+        float f0 = float(static_cast<std::int8_t>(w)) * s;
+        float f1 = float(static_cast<std::int8_t>(w >> 8U)) * s;
+        float f2 = float(static_cast<std::int8_t>(w >> 16U)) * s;
+        float f3 = float(static_cast<std::int8_t>(w >> 24U)) * s;
+        __nv_fp8x2_storage_t lo = __nv_cvt_float2_to_fp8x2(make_float2(f0, f1), __NV_SATFINITE, __NV_E4M3);
+        __nv_fp8x2_storage_t hi = __nv_cvt_float2_to_fp8x2(make_float2(f2, f3), __NV_SATFINITE, __NV_E4M3);
+        return unsigned(lo) | (unsigned(hi) << 16U);
+    };
+
+    dst_fp8[std::size_t{n_local} * k_vec16 + kv] =
+        make_uint4(pack4(raw.x), pack4(raw.y), pack4(raw.z), pack4(raw.w));
+}
+
+}  // namespace fp8_soa_detail
+
+// Reusable owner for on-the-fly IU4_G64_SOA / Q8_0_SOA -> FP8 E4M3 striped cuBLASLt projections.
+// Shares fp8_detail::{Fp8LtPlan, AmaxState, reduce_f32_amax, quantize_f32_to_fp8} with FourLtFp8Rows.
+class FourLtFp8Soa {
+public:
+    using Shape = std::pair<unsigned, unsigned>;
+
+private:
+    struct ShapePlans {
+        unsigned n_stripe = 0;
+        unsigned n_tail = 0;
+        fp8_detail::Fp8LtPlan f32_main;
+        fp8_detail::Fp8LtPlan f32_tail;
+    };
+
+    struct StripeScale {
+        float scale;
+        float inv_scale;
+    };
+
+    cublasLtHandle_t handle{};
+    std::map<Shape, ShapePlans> plans;
+    std::map<const void*, std::vector<StripeScale>> precomp_w_scales;
+    unsigned rows = 0;
+    unsigned max_k = 0;
+    std::size_t stripe_budget = 48ULL << 20;
+    static constexpr std::size_t workspace_budget = 32ULL << 20;
+    bool fast_accum = false;
+    bool autotune = true;
+
+    void* arena = nullptr;
+    void* workspace = nullptr;
+    uint4* w_fp8 = nullptr;
+    uint4* x_fp8 = nullptr;
+    fp8_detail::AmaxState* w_state = nullptr;
+    fp8_detail::AmaxState* x_state = nullptr;
+    const float* last_x_ptr = nullptr;
+    unsigned last_x_k = 0;
+
+    static unsigned choose_stripe_n(unsigned n, unsigned k, std::size_t budget) {
+        std::size_t total_bytes = std::size_t{n} * k;
+        if (total_bytes <= budget) return n;
+        constexpr unsigned kAlign = 256U;
+        const unsigned align = (n % kAlign == 0U) ? kAlign : 128U;
+        unsigned max_n = static_cast<unsigned>(budget / k);
+        max_n = (max_n / align) * align;
+        if (max_n < align) max_n = std::min(n, 128U);
+        unsigned num_stripes = (n + max_n - 1U) / max_n;
+        unsigned even_n = (n + num_stripes - 1U) / num_stripes;
+        even_n = ((even_n + align - 1U) / align) * align;
+        if (std::size_t{even_n} * k <= budget && even_n <= n) return even_n;
+        return std::min(n, max_n);
+    }
+
+    void ensure_x_quant(const float* input, unsigned k, cudaStream_t stream, bool reuse) {
+        if (reuse && last_x_ptr == input && last_x_k == k) return;
+        const unsigned x_vec4 = (rows * k) >> 2U;
+        const unsigned x_red_blocks = std::min(256U, (x_vec4 + 255U) / 256U);
+        fp8_detail::reduce_f32_amax<<<x_red_blocks, 256, 0, stream>>>(
+            reinterpret_cast<const float4*>(input), x_vec4, x_state);
+        const unsigned x_vec16 = (rows * k) >> 4U;
+        fp8_detail::quantize_f32_to_fp8<<<(x_vec16 + 255U) / 256U, 256, 0, stream>>>(
+            reinterpret_cast<const float4*>(input), x_fp8, x_state, x_vec16);
+        last_x_ptr = input;
+        last_x_k = k;
+    }
+
+    template <unsigned GroupSize>
+    const std::vector<StripeScale>* get_or_precomp_scales(const void* codes, const __half* scales,
+                                                          unsigned n, unsigned k,
+                                                          const ShapePlans& sp,
+                                                          cudaStream_t stream) {
+        auto it = precomp_w_scales.find(codes);
+        if (it != precomp_w_scales.end()) return &it->second;
+        const unsigned k_groups = k / GroupSize;
+        const float max_q = (GroupSize == 64U) ? 8.0f : 127.0f;
+        std::vector<StripeScale> out;
+        for (unsigned n0 = 0U; n0 < n; n0 += sp.n_stripe) {
+            const unsigned n_cur = std::min(sp.n_stripe, n - n0);
+            const unsigned total_groups = n_cur * k_groups;
+            const unsigned w_red_blocks = std::min(256U, (total_groups + 255U) / 256U);
+            fp8_soa_detail::reduce_soa_stripe_amax<GroupSize><<<w_red_blocks, 256, 0, stream>>>(
+                scales, n0, n_cur, k_groups, max_q, w_state);
+            fp8_detail::AmaxState host_st{};
+            fp8_detail::check_cuda(cudaMemcpyAsync(&host_st, w_state, sizeof(host_st),
+                                                   cudaMemcpyDeviceToHost, stream));
+            fp8_detail::check_cuda(cudaStreamSynchronize(stream));
+            out.push_back(StripeScale{host_st.scale, host_st.inv_scale});
+        }
+        auto [ins, _] = precomp_w_scales.emplace(codes, std::move(out));
+        return &ins->second;
+    }
+
+    const ShapePlans& get_or_prepare_shape(unsigned n, unsigned k) {
+        auto it = plans.find({n, k});
+        if (it != plans.end()) return it->second;
+        ShapePlans sp;
+        sp.n_stripe = choose_stripe_n(n, k, stripe_budget);
+        sp.n_tail = n % sp.n_stripe;
+        void* tune_y_buf = nullptr;
+        if (autotune) {
+            fp8_detail::check_cuda(cudaMalloc(&tune_y_buf, std::size_t{rows} * n * sizeof(float)));
+        }
+        void* tw = autotune ? static_cast<void*>(w_fp8) : nullptr;
+        void* tx = autotune ? static_cast<void*>(x_fp8) : nullptr;
+        void* twork = autotune ? workspace : nullptr;
+        try {
+            sp.f32_main.prepare(handle, sp.n_stripe, k, rows, n, CUDA_R_32F,
+                                &w_state->scale, &x_state->scale, workspace_budget,
+                                fast_accum, tw, tx, tune_y_buf, twork);
+            if (sp.n_tail > 0U) {
+                sp.f32_tail.prepare(handle, sp.n_tail, k, rows, n, CUDA_R_32F,
+                                    &w_state->scale, &x_state->scale, workspace_budget,
+                                    fast_accum, tw, tx, tune_y_buf, twork);
+            }
+        } catch (...) {
+            if (tune_y_buf) cudaFree(tune_y_buf);
+            throw;
+        }
+        if (tune_y_buf) cudaFree(tune_y_buf);
+        auto [ins, _] = plans.emplace(Shape{n, k}, std::move(sp));
+        return ins->second;
+    }
+
+public:
+    FourLtFp8Soa(const FourLtFp8Soa&) = delete;
+    FourLtFp8Soa& operator=(const FourLtFp8Soa&) = delete;
+
+    FourLtFp8Soa(unsigned count, unsigned max_k_dim, std::size_t stripe_bytes = 48ULL << 20,
+                 bool fast_accum_ = false, bool autotune_ = true)
+        : rows(count), max_k(max_k_dim), stripe_budget(stripe_bytes),
+          fast_accum(fast_accum_), autotune(autotune_) {
+        if (!rows || rows % 16U)
+            throw std::invalid_argument("FourLtFp8Soa: rows must be a non-zero multiple of 16");
+        auto align256 = [](std::size_t b) { return (b + 255ULL) & ~255ULL; };
+        const std::size_t off_w = align256(workspace_budget);
+        const std::size_t off_x = off_w + align256(stripe_budget);
+        const std::size_t off_st = off_x + align256(std::size_t{rows} * max_k);
+        const std::size_t total_bytes = off_st + align256(2U * sizeof(fp8_detail::AmaxState));
+
+        fp8_detail::check_cuda(cudaMalloc(&arena, total_bytes));
+        auto* base = static_cast<std::uint8_t*>(arena);
+        workspace = base;
+        w_fp8 = reinterpret_cast<uint4*>(base + off_w);
+        x_fp8 = reinterpret_cast<uint4*>(base + off_x);
+        w_state = reinterpret_cast<fp8_detail::AmaxState*>(base + off_st);
+        x_state = w_state + 1;
+        fp8_detail::check_cuda(cudaMemset(w_state, 0, 2U * sizeof(fp8_detail::AmaxState)));
+        fp8_detail::check_lt(cublasLtCreate(&handle));
+    }
+
+    ~FourLtFp8Soa() {
+        plans.clear();
+        if (handle) cublasLtDestroy(handle);
+        if (arena) cudaFree(arena);
+    }
+
+    unsigned num_rows() const { return rows; }
+    unsigned max_k_dim() const { return max_k; }
+    void invalidate_x_cache() { last_x_ptr = nullptr; last_x_k = 0; }
+
+    void warmup_iu4(const void* packed_codes, const __half* scales,
+                    unsigned n, unsigned k, cudaStream_t stream) {
+        if ((n % 128U) != 0U || (k % 256U) != 0U || k > max_k) return;
+        const auto& sp = get_or_prepare_shape(n, k);
+        (void)get_or_precomp_scales<64U>(packed_codes, scales, n, k, sp, stream);
+    }
+    void warmup_q8(const void* codes, const __half* scales,
+                   unsigned n, unsigned k, cudaStream_t stream) {
+        if ((n % 128U) != 0U || (k % 256U) != 0U || k > max_k) return;
+        const auto& sp = get_or_prepare_shape(n, k);
+        (void)get_or_precomp_scales<32U>(codes, scales, n, k, sp, stream);
+    }
+
+    bool project_iu4(const void* packed_codes, const __half* scales,
+                     const float* input, float* out_f32,
+                     unsigned n, unsigned k, unsigned count,
+                     cudaStream_t stream, bool reuse = false) {
+        if (count != rows || k > max_k || (n % 128U) != 0U || (k % 256U) != 0U)
+            return false;
+        const auto& sp = get_or_prepare_shape(n, k);
+        const auto* pre_vec = get_or_precomp_scales<64U>(packed_codes, scales, n, k, sp, stream);
+        ensure_x_quant(input, k, stream, reuse);
+
+        const unsigned k_vec16 = k >> 4U;
+        unsigned stripe_idx = 0U;
+        for (unsigned n0 = 0U; n0 < n; n0 += sp.n_stripe, ++stripe_idx) {
+            const unsigned n_cur = std::min(sp.n_stripe, n - n0);
+            const auto& sc = (*pre_vec)[stripe_idx];
+            dim3 deq_blk(32U, 8U);
+            dim3 deq_grd((k_vec16 + 31U) / 32U, (n_cur + 7U) / 8U);
+            fp8_soa_detail::dequant_iu4_g64_soa_to_fp8_stripe<8U, true><<<deq_grd, deq_blk, 0, stream>>>(
+                reinterpret_cast<const uint2*>(packed_codes), scales, w_fp8,
+                nullptr, &w_state->scale, sc.scale, sc.inv_scale, n0, n_cur, k_vec16);
+            const auto& plan = (n_cur == sp.n_stripe) ? sp.f32_main : sp.f32_tail;
+            plan.run(handle, w_fp8, x_fp8, out_f32 + n0, workspace, stream, 1.0f);
+        }
+        return true;
+    }
+
+    bool project_q8(const void* codes, const __half* scales,
+                    const float* input, float* out_f32,
+                    unsigned n, unsigned k, unsigned count,
+                    cudaStream_t stream, bool reuse = false) {
+        if (count != rows || k > max_k || (n % 128U) != 0U || (k % 256U) != 0U)
+            return false;
+        const auto& sp = get_or_prepare_shape(n, k);
+        const auto* pre_vec = get_or_precomp_scales<32U>(codes, scales, n, k, sp, stream);
+        ensure_x_quant(input, k, stream, reuse);
+
+        const unsigned k_vec16 = k >> 4U;
+        unsigned stripe_idx = 0U;
+        for (unsigned n0 = 0U; n0 < n; n0 += sp.n_stripe, ++stripe_idx) {
+            const unsigned n_cur = std::min(sp.n_stripe, n - n0);
+            const auto& sc = (*pre_vec)[stripe_idx];
+            dim3 deq_blk(32U, 8U);
+            dim3 deq_grd((k_vec16 + 31U) / 32U, (n_cur + 7U) / 8U);
+            fp8_soa_detail::dequant_q8_0_soa_to_fp8_stripe<8U, true><<<deq_grd, deq_blk, 0, stream>>>(
+                reinterpret_cast<const uint4*>(codes), scales, w_fp8,
+                nullptr, &w_state->scale, sc.scale, sc.inv_scale, n0, n_cur, k_vec16);
+            const auto& plan = (n_cur == sp.n_stripe) ? sp.f32_main : sp.f32_tail;
+            plan.run(handle, w_fp8, x_fp8, out_f32 + n0, workspace, stream, 1.0f);
+        }
+        return true;
+    }
+};
+
 }  // namespace strix::cuda::core::nvfp4::sm120
