@@ -1,4 +1,5 @@
 #include "flash_fast.cuh"
+#include "flash_fast_cuda.cuh"
 #include "gguf_nano_adapter.cuh"
 #include "nemochonk/reference.hpp"
 #include "ragged_bank.cuh"
@@ -60,6 +61,7 @@ struct Runner : Reference {
     std::string dir;
 #endif
     std::unique_ptr<ragged_bank::RaggedExpertBank> ragged;
+    unsigned ts_slot_offset = 0;
     mutable gpu::NormWork norm_work;
     gpu::RouteWork work{contract.experts, contract.top_k, contract.latent, contract.hidden};
     attn::IndexerSharing ledger;
@@ -229,7 +231,7 @@ struct Runner : Reference {
     Vec moe_row(const std::string &p, unsigned slot, Row x, Row shortcut) {
         Row routed = shortcut.empty() ? x : shortcut;
         auto z = mat(p + "routed_expert_down_proj", routed, 1536);
-        if (ragged) {
+        if (ragged && ragged->is_compacted(slot)) {
             auto mixed = ragged->mixture_row(slot, mat(p + "gate", routed, 512),
                                              w.dense(p + "router_biases", {512}, "F32"), contract.top_k,
                                              contract.scale, z, contract.hidden, contract.clamp, layout, work);
@@ -242,8 +244,14 @@ struct Runner : Reference {
         };
         Vec mixed;
 #ifdef STRIX_ROW_TIERSTREAM
-        if (site)
-            mixed = mix(gpu::GatedRow{*site, slot});
+        if (site && slot >= ts_slot_offset)
+            mixed = mix(gpu::GatedRow{*site, slot - ts_slot_offset});
+        else if (ragged)
+            mixed = mix([&](unsigned id) -> moe::latent::Bytes {
+                std::vector<std::uint8_t> raw_e;
+                ragged->read_raw_expert(slot, id, raw_e);
+                return raw_e;
+            });
 #else
         if (!dir.empty()) {
             if (slot >= banks)
@@ -324,8 +332,11 @@ struct Runner : Reference {
     }
     bool present(unsigned slot, unsigned id) const {
 #ifdef STRIX_ROW_TIERSTREAM
+        if (slot < ts_slot_offset)
+            return true;
+        const unsigned ts_slot = slot - ts_slot_offset;
         for (size_t b = 0; b < tiers().size() && b < flags.size(); ++b)
-            if (tiers()[b]->present(flags[b], slot, id))
+            if (tiers()[b]->present(flags[b], ts_slot, id))
                 return true;
         return tiers().empty();
 #else
@@ -344,13 +355,18 @@ struct Runner : Reference {
 #ifdef STRIX_ROW_TIERSTREAM
     // Route later slots on the lanes entering this one and start their file reads.
     void foresee(unsigned slot, std::span<const Vec> lanes) {
-        for (unsigned ahead = 1; ahead <= lookahead && slot + ahead < routed.size() && slot + ahead < banks;
+        const unsigned total_slots = ts_slot_offset + banks;
+        for (unsigned ahead = 1; ahead <= lookahead && slot + ahead < routed.size() && slot + ahead < total_slots;
              ++ahead) {
-            auto p = prefix(routed[slot + ahead]);
+            const unsigned target_slot = slot + ahead;
+            if (target_slot < ts_slot_offset)
+                continue;
+            const unsigned ts_slot = target_slot - ts_slot_offset;
+            auto p = prefix(routed[target_slot]);
             auto bias = w.dense(p + "router_biases", {512}, "F32");
             gpu::Ids ids;
             for (auto &row : lanes) {
-                auto next = gpu::routes(mat(p + "gate", shortcut_of(routed[slot + ahead], row), 512), bias,
+                auto next = gpu::routes(mat(p + "gate", shortcut_of(routed[target_slot], row), 512), bias,
                                         contract.top_k)
                                 .ids;
                 ids.insert(ids.end(), next.begin(), next.end());
@@ -358,7 +374,7 @@ struct Runner : Reference {
             std::sort(ids.begin(), ids.end());
             ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
             for (auto &bank : tiers())
-                bank->predict(slot + ahead, ids);
+                bank->predict(ts_slot, ids);
         }
     }
 #endif
@@ -367,7 +383,7 @@ struct Runner : Reference {
                            std::span<const Vec> z) {
         if (count_cold)
             gpu::first_use_cold(routing, [&](unsigned id) { return present(slot, id); }, std::span(cold));
-        if (ragged) {
+        if (ragged && ragged->is_compacted(slot)) {
             return ragged->mixture_sweep(slot, routing, z, contract.scale, contract.hidden, contract.clamp,
                                          layout);
         }
@@ -376,8 +392,9 @@ struct Runner : Reference {
                                       bank);
         };
 #ifdef STRIX_ROW_TIERSTREAM
-        if (site) {
-            gpu::GatedUnion bank{*site, slot};
+        if (site && slot >= ts_slot_offset) {
+            const unsigned ts_slot = slot - ts_slot_offset;
+            gpu::GatedUnion bank{*site, ts_slot};
             gpu::Ids ids;
             if (!hold) {
                 ids.reserve(routing.size() * contract.top_k);
@@ -392,7 +409,7 @@ struct Runner : Reference {
                 auto ts_banks = tiers();
                 for (size_t b = 0; b < ts_banks.size() && b < deferred_admits.size(); ++b) {
                     if (deferred_admits[b].active())
-                        deferred_admits[b].record_layer(ts_banks[b]->gated_layer(slot), slot, ids.data(),
+                        deferred_admits[b].record_layer(ts_banks[b]->gated_layer(ts_slot), ts_slot, ids.data(),
                                                         unsigned(routing.size()), contract.top_k);
                 }
             }
@@ -1118,6 +1135,211 @@ int main(int argc, char **argv) try {
         std::cout << tok.decode(output) << "\n";
         return 0;
     }
+#elif defined(STRIX_ROW_TIERSTREAM) && defined(STRIX_NANO_USE_CUBLAS)
+    if (use_fast && !force_reference) {
+        if (experts.empty())
+            throw std::invalid_argument("--fast requires --experts-dir");
+        if (!probe.empty() || !trace_path.empty())
+            throw std::invalid_argument("--fast does not support --probe or --trace (use --reference)");
+        if (paired)
+            throw std::invalid_argument("--fast CUDA path does not support --ep2-rank yet");
+        const auto desc_path = descriptor(experts);
+        auto desc_doc = load(desc_path);
+        const auto &orig_sources = field(desc_doc, "sources").as_array();
+        const auto &orig_layers = field(desc_doc, "layers").as_array();
+        std::vector<std::string> layer_paths;
+        layer_paths.reserve(orig_sources.size());
+        for (const auto &src : orig_sources)
+            layer_paths.push_back(field(src, "path").as_string());
+        auto params = load(root + "/params.json");
+        const std::string pat = field(params, "hybrid_layer_pattern").as_string();
+        if (pat.size() != 92)
+            throw std::runtime_error("flash_fast_cuda: invalid hybrid_layer_pattern");
+
+        const unsigned mtp_k = (!target_only && depth_set) ? std::min<unsigned>(depth, 3U) : 0U;
+        using FastClock = std::chrono::steady_clock;
+        const auto load_t0 = FastClock::now();
+
+        std::unique_ptr<ragged_bank::RaggedExpertBank> fast_ragged;
+        unsigned ts_slot_offset = 0;
+        if (use_ragged) {
+            moe::ragged::Geometry geom;
+            geom.hidden = contract.hidden;
+            geom.latent = contract.latent;
+            geom.n_experts = contract.experts;
+            geom.group_size = 32;
+            geom.align_pad = 32;
+            fast_ragged = std::make_unique<ragged_bank::RaggedExpertBank>();
+            fast_ragged->load(geom, layer_paths, ragged_layers, true);
+            ts_slot_offset = ragged_layers;
+        }
+
+        flash_fast_cuda::FlashFastCudaRunner fast_model(root, pat, unsigned(cap), mtp_k,
+                                                        fast_ragged.get(), ts_slot_offset);
+
+        // Open TierStream for remaining uncompacted layers [ts_slot_offset, total_layers)
+        std::unique_ptr<gpu::GatedBank> ts_bank;
+        std::string temp_desc_path;
+        const size_t orig_layer_count = orig_layers.size();
+        if (ts_slot_offset < orig_layer_count) {
+            const size_t remaining_ts_layers = orig_layer_count - ts_slot_offset;
+            std::string ts_desc_path = desc_path;
+            if (ts_slot_offset > 0) {
+                serve::Json::Array new_sources, new_layers;
+                for (size_t i = ts_slot_offset; i < orig_sources.size(); ++i)
+                    new_sources.push_back(orig_sources[i]);
+                for (size_t i = ts_slot_offset; i < orig_layer_count; ++i) {
+                    serve::Json layer_copy = orig_layers[i];
+                    layer_copy.set("index", int(i - ts_slot_offset));
+                    if (auto *parts_p = layer_copy.find("parts")) {
+                        auto parts_copy = parts_p->as_array();
+                        for (auto &part : parts_copy)
+                            part.set("source", int(i - ts_slot_offset));
+                        layer_copy.set("parts", std::move(parts_copy));
+                    }
+                    new_layers.push_back(std::move(layer_copy));
+                }
+                desc_doc.set("sources", std::move(new_sources));
+                desc_doc.set("layers", std::move(new_layers));
+                temp_desc_path = (std::filesystem::temp_directory_path() /
+                                  ("strix_ts_fast_ragged_" +
+                                   std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".json"))
+                                     .string();
+                std::ofstream tf(temp_desc_path);
+                tf.exceptions(std::ios::failbit | std::ios::badbit);
+                tf << desc_doc.dump();
+                ts_desc_path = temp_desc_path;
+            }
+            const size_t total_vram_budget = vram ? size_t(vram * gib) : gpu::available_device();
+            const size_t total_ram_budget = ram ? size_t(ram * gib) : gpu::available_host();
+            const size_t fixed_vram = fast_model.total_dense_bytes() +
+                                      (fast_ragged ? fast_ragged->total_compact_bytes : 0ULL) + state;
+            const size_t ts_vram = total_vram_budget > fixed_vram ? (total_vram_budget - fixed_vram) : 0;
+            const size_t ts_ram = total_ram_budget > 2 * gib ? (total_ram_budget - 2 * gib) : 0;
+            options.rows = serial ? 1 : 1 + depth;
+            options.landings = 16 * unsigned(ahead);
+            options.explicit_ram = (ram != 0);
+            if (stats) {
+                std::cerr << "flash_fast_cuda budgets: dense=" << fast_model.dense_gib()
+                          << " GiB head=" << fast_model.head_gib()
+                          << " GiB ragged=" << double(fast_ragged ? fast_ragged->total_compact_bytes : 0ULL) / double(gib)
+                          << " GiB ts_vram=" << double(ts_vram) / double(gib)
+                          << " GiB ts_ram=" << double(ts_ram) / double(gib)
+                          << " GiB ts_layers=" << remaining_ts_layers << "\n";
+            }
+            ts_bank = open_bank(ts_desc_path, options, unsigned(remaining_ts_layers),
+                                ts_vram, ts_ram, 0, 1, 1);
+            if (!temp_desc_path.empty()) {
+                std::error_code ec;
+                std::filesystem::remove(temp_desc_path, ec);
+            }
+            fast_model.set_tierstream_bank(ts_bank.get());
+        }
+
+        const double load_sec = std::chrono::duration<double>(FastClock::now() - load_t0).count();
+        const unsigned stop = tok.special("</s>");
+
+        // Prefill: batched cublasGemmEx BF16 TC when T > 1
+        const auto pf_t0 = FastClock::now();
+        fast_model.reset_prof();
+        for (std::size_t off = 0; off < ids.size(); off += prefill_chunk) {
+            const std::size_t cnt = std::min<std::size_t>(prefill_chunk, ids.size() - off);
+            fast_model.forward_prefill_chunk(std::span<const unsigned>(ids.data() + off, cnt));
+        }
+        const double pf_sec = std::chrono::duration<double>(FastClock::now() - pf_t0).count();
+        if (stats) fast_model.print_prof("prefill");
+        const std::uint64_t hdig = digest ? fast_model.hidden_digest() : 0ULL;
+
+        // Decode: pure AR (mtp_k == 0) or speculative MTP K=1..3 verify
+        gpu::Ids output;
+        output.reserve(count);
+        unsigned mtp_rounds = 0, mtp_drafted = 0, mtp_accepted = 0;
+        const auto dec_t0 = FastClock::now();
+        unsigned next = fast_model.select_next();
+        output.push_back(next);
+        if (mtp_k == 0 || !fast_model.has_mtp()) {
+            for (unsigned step = 1; step < count; ++step) {
+                if (next == stop) break;
+                fast_model.forward_token(next);
+                next = fast_model.select_next();
+                output.push_back(next);
+            }
+        } else {
+            while (output.size() < count && next != stop) {
+                const unsigned k_draft = std::min<unsigned>(mtp_k, unsigned(count - output.size()));
+                const unsigned mtp_start = fast_model.mtp_used();
+                std::array<unsigned, 4> guesses{};
+                unsigned n_guess = 0;
+                const float *h_prev = fast_model.hidden_ptr();
+                unsigned tok_in = next;
+                for (unsigned i = 0; i < k_draft; ++i) {
+                    const unsigned g = fast_model.draft_next(h_prev, tok_in, fast_model.mtp_h_ptr(i));
+                    guesses[n_guess++] = g;
+                    h_prev = fast_model.mtp_h_ptr(i);
+                    tok_in = g;
+                    if (g == stop) break;
+                }
+                std::array<unsigned, 4> v_ids{};
+                v_ids[0] = next;
+                for (unsigned i = 0; i < n_guess; ++i) v_ids[i + 1U] = guesses[i];
+                const unsigned BM = 1U + n_guess;
+                const auto truth = fast_model.verify_batch(std::span<const unsigned>(v_ids.data(), BM));
+                unsigned accepted = 0;
+                while (accepted < n_guess && truth[accepted] == guesses[accepted] && truth[accepted] != stop)
+                    ++accepted;
+                const unsigned bonus = truth[accepted];
+                fast_model.rollback_verify(accepted + 1U, BM);
+                fast_model.set_mtp_used(mtp_start + accepted);
+
+                mtp_rounds++;
+                mtp_drafted += n_guess;
+                mtp_accepted += accepted;
+                for (unsigned i = 0; i < accepted && output.size() < count; ++i)
+                    output.push_back(guesses[i]);
+                if (output.size() < count)
+                    output.push_back(bonus);
+                next = bonus;
+            }
+        }
+        const double dec_sec = std::chrono::duration<double>(FastClock::now() - dec_t0).count();
+        const unsigned gen_n = output.size() > 1 ? unsigned(output.size() - 1) : 0U;
+
+        if (ts_bank) {
+            if (stats) {
+                auto c = ts_bank->counts();
+                std::cerr << "TierStream tiers device " << c.device << " host " << c.host << " file " << c.file
+                          << " overlap " << c.overlap << " disk-reads " << c.disk_reads << " held "
+                          << c.held_units << " held-evicted " << c.held_evicted << " held-file-reads "
+                          << c.held_file_reads << " held-writeback " << c.held_writeback_bytes
+                          << " B landings " << c.landing_issued << " promoted " << c.landing_promoted << "\n";
+            }
+            std::cerr << "TierStream expert D2H " << ts_bank->finish() << " B\n";
+        }
+        if (stats) {
+            std::cerr << "load time " << load_sec << " s (dense " << fast_model.dense_gib()
+                      << " GiB, head " << fast_model.head_gib() << " GiB)\n";
+            std::cerr << "timing load " << load_sec << " s prefill " << pf_sec << " s ("
+                      << (pf_sec > 0 ? double(ids.size()) / pf_sec : 0.0) << " tok/s, " << ids.size()
+                      << " tok) decode " << dec_sec
+                      << " s (" << (dec_sec > 0 && gen_n ? double(gen_n) / dec_sec : 0.0) << " tok/s, " << gen_n
+                      << " steps after 1st)\n";
+            std::cerr << "path cuda-fast-bf16-ts prefill_chunk " << prefill_chunk
+                      << " ragged_layers " << ts_slot_offset << " mtp_k " << mtp_k << "\n";
+            if (mtp_k > 0) {
+                std::cerr << "MTP rounds " << mtp_rounds << " drafted " << mtp_drafted
+                          << " accepted " << mtp_accepted
+                          << " accept_rate " << (mtp_drafted ? double(mtp_accepted) / double(mtp_drafted) : 0.0)
+                          << " tok_per_round " << (mtp_rounds ? double(gen_n) / double(mtp_rounds) : 0.0) << "\n";
+            }
+        }
+        if (digest)
+            std::cerr << "hidden digest " << hdig << "\n";
+        for (auto id : output)
+            std::cerr << id << " ";
+        std::cerr << "\n";
+        std::cout << tok.decode(output) << "\n";
+        return 0;
+    }
 #endif
     using LoadClock = std::chrono::steady_clock;
     const auto load_t0 = LoadClock::now();
@@ -1161,26 +1383,82 @@ int main(int argc, char **argv) try {
                             options.pinned != TS_BUDGET_AUTO || hit_graphs || paired))
         throw std::invalid_argument("TierStream options require --experts-dir");
     std::vector<std::string> paths;
+    std::string temp_desc_path;
     gpu::TierSplit split{};
-    if (!experts.empty() && !use_ragged) {
+    if (!experts.empty()) {
+        const auto full_desc_path = descriptor(experts);
+        if (use_ragged) {
+            // Unblock --ragged-compact with TierStream: compact layers [0, ragged_layers)
+            // stay resident in RaggedExpertBank, and only the remaining layers
+            // [ragged_layers, total_layers) are opened in TierStream.
+            const auto full_banks = model.banks;
+            const auto compact_bytes = model.ragged ? model.ragged->total_compact_bytes : 0ULL;
+            if (ragged_layers < full_banks) {
+                auto desc_doc = load(full_desc_path);
+                const auto &orig_sources = field(desc_doc, "sources").as_array();
+                const auto &orig_layers = field(desc_doc, "layers").as_array();
+                serve::Json::Array new_sources, new_layers;
+                for (size_t i = ragged_layers; i < orig_sources.size(); ++i)
+                    new_sources.push_back(orig_sources[i]);
+                for (size_t i = ragged_layers; i < orig_layers.size(); ++i) {
+                    serve::Json layer_copy = orig_layers[i];
+                    layer_copy.set("index", int(i - ragged_layers));
+                    if (auto *parts_p = layer_copy.find("parts")) {
+                        auto parts_copy = parts_p->as_array();
+                        for (auto &part : parts_copy)
+                            part.set("source", int(i - ragged_layers));
+                        layer_copy.set("parts", std::move(parts_copy));
+                    }
+                    new_layers.push_back(std::move(layer_copy));
+                }
+                desc_doc.set("sources", std::move(new_sources));
+                desc_doc.set("layers", std::move(new_layers));
+                temp_desc_path = (std::filesystem::temp_directory_path() /
+                                  ("strix_ts_ragged_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".json"))
+                                     .string();
+                {
+                    std::ofstream tf(temp_desc_path);
+                    tf.exceptions(std::ios::failbit | std::ios::badbit);
+                    tf << desc_doc.dump();
+                }
+                paths.push_back(temp_desc_path);
+                model.ts_slot_offset = ragged_layers;
+                const size_t effective_vram =
+                    vram ? (size_t(vram * gib) > compact_bytes ? size_t(vram * gib) - compact_bytes : state + 1) : 0;
+                options.rows = serial ? 1 : 1 + depth;
+                options.landings = 16 * unsigned(ahead);
+                split = gpu::split_tiers(effective_vram, size_t(ram * gib), state, 2 * gib, model.trunk(),
+                                         unsigned(paths.size()), options);
+                device = split.projection_cache;
+                host = 0;
+                if (stats)
+                    std::cerr << "ragged-compact + TierStream: compacted=" << ragged_layers
+                              << " (" << double(compact_bytes) / double(gib) << " GiB) tierstream_layers="
+                              << (full_banks - ragged_layers) << " proj_cache="
+                              << double(split.projection_cache) / double(gib) << " GiB ts_vram="
+                              << double(split.device_per_rank) / double(gib) << " GiB ts_ram="
+                              << double(split.host_per_rank) / double(gib) << " GiB\n";
+            }
+        } else {
 #ifdef __HIPCC__
-        // Two rank-local descriptors can share one UMA device for EP2 validation.
-        if (auto separator = experts.find(';'); separator != std::string::npos) {
-            if (paired)
-                throw std::invalid_argument("--ep2-rank takes this rank's descriptor only");
-            paths.push_back(descriptor(experts.substr(0, separator)));
-            experts.erase(0, separator + 1);
-        }
+            // Two rank-local descriptors can share one UMA device for EP2 validation.
+            if (auto separator = experts.find(';'); separator != std::string::npos) {
+                if (paired)
+                    throw std::invalid_argument("--ep2-rank takes this rank's descriptor only");
+                paths.push_back(descriptor(experts.substr(0, separator)));
+                experts.erase(0, separator + 1);
+            }
 #endif
-        paths.push_back(descriptor(experts));
-        options.rows = serial ? 1 : 1 + depth;
-        options.landings = 16 * unsigned(ahead);
-        // The projection cache is sized from the checkpoint. A trunk smaller
-        // than its share leaves the difference to the expert arena.
-        split = gpu::split_tiers(size_t(vram * gib), size_t(ram * gib), state, 2 * gib, model.trunk(),
-                                 unsigned(paths.size()), options);
-        device = split.projection_cache;
-        host = 0;
+            paths.push_back(descriptor(experts));
+            options.rows = serial ? 1 : 1 + depth;
+            options.landings = 16 * unsigned(ahead);
+            // The projection cache is sized from the checkpoint. A trunk smaller
+            // than its share leaves the difference to the expert arena.
+            split = gpu::split_tiers(size_t(vram * gib), size_t(ram * gib), state, 2 * gib, model.trunk(),
+                                     unsigned(paths.size()), options);
+            device = split.projection_cache;
+            host = 0;
+        }
     }
 #endif
     model.projections = gpu::ProjectionStore(device, host);
