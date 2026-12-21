@@ -608,8 +608,81 @@ void agree(dist::Transport &link, unsigned rank, const Runner &model, const std:
 int main(int argc, char **argv) try {
     using namespace strix;
     using namespace strix::nemochonk;
-    if (gguf_nano::is_gguf_invocation(argc, argv))
+    if (gguf_nano::is_gguf_invocation(argc, argv)) {
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+        struct NanoEp2State {
+            dist::OpenedTransport opened;
+            std::unique_ptr<flash_fast::PartialLink> plink;
+            std::unique_ptr<dist::PairAbortOnUnwind> abort_guard;
+            std::uint64_t direct_req = 1ULL;
+        };
+        auto ep_state = std::make_shared<NanoEp2State>();
+        gguf_nano::Ep2Factory factory = [ep_state](unsigned rank, unsigned world, const std::string &peer,
+                                                    unsigned timeout_s, std::size_t width) -> gguf_nano::Ep2Hooks {
+            (void)world;
+            dist::PairOptions wait;
+            wait.timeout = std::chrono::seconds(timeout_s);
+            wait.print_receipt = true;
+            ep_state->opened = dist::open_pair(pair_spec(peer, rank), std::uint32_t(rank), wait);
+            ep_state->plink = std::make_unique<flash_fast::PartialLink>(*ep_state->opened.host, rank, width);
+            ep_state->abort_guard = std::make_unique<dist::PairAbortOnUnwind>(
+                ep_state->opened.host.get(), std::uint32_t(rank));
+            std::cerr << "Nano EP2 rank " << rank << " of 2 over " << ep_state->opened.host->name();
+            if (ep_state->opened.direct)
+                std::cerr << " + direct=" << ep_state->opened.direct->name()
+                          << " (" << ep_state->opened.direct->rings() << " rings, cap "
+                          << (ep_state->opened.direct->capacity() / (1024U * 1024U)) << " MiB)";
+            std::cerr << "\n";
+            gguf_nano::Ep2Hooks hooks;
+            hooks.has_direct = (ep_state->opened.direct != nullptr && ep_state->opened.direct->capacity() > 0U);
+            hooks.exchange_sum_f32 = [ep_state, width](std::span<const unsigned> r_ids, float *partial,
+                                                       std::size_t n_floats) {
+                if (n_floats == width) ep_state->plink->exchange_and_add(r_ids, partial);
+                else ep_state->plink->exchange_and_add_batch(r_ids, partial, n_floats);
+            };
+            hooks.exchange_raw_u16 = [ep_state](std::span<const unsigned> r_ids, const std::uint16_t *tx_u16,
+                                                std::uint16_t *rx_u16, std::size_t n_elems) {
+                ep_state->plink->exchange_bf16_raw(r_ids, tx_u16, rx_u16, n_elems);
+            };
+            hooks.exchange_argmax = [ep_state](unsigned *ids, float *vals, unsigned n) {
+                ep_state->plink->exchange_argmax_batch(ids, vals, n);
+            };
+            hooks.direct_exchange = [ep_state](hipStream_t stream, const std::byte *tx_bytes, std::byte *rx_bytes,
+                                               std::size_t payload_bytes, unsigned layer, bool has_next_moe) -> bool {
+                (void)has_next_moe;
+                auto *direct = ep_state->opened.direct.get();
+                if (!direct || direct->capacity() == 0U) return false;
+                const std::size_t cap = direct->capacity();
+                const std::size_t max_chunk = (cap >= 4096U) ? (cap & ~std::size_t(4095U)) : cap;
+                for (std::size_t off = 0; off < payload_bytes; off += max_chunk) {
+                    const std::size_t len = std::min(max_chunk, payload_bytes - off);
+                    const std::size_t next_off = off + max_chunk;
+                    if (next_off < payload_bytes)
+                        direct->expect_next(std::min(max_chunk, payload_bytes - next_off), 0U);
+                    const dist::ExchangeIdentity eid{1ULL, ep_state->direct_req++, 0x4E393542U, layer};
+                    direct->start(stream, tx_bytes + off, len, eid);
+                    direct->finish(stream, rx_bytes + off);
+                }
+                return true;
+            };
+            hooks.print_stats = [ep_state](std::ostream &os) {
+                if (ep_state->plink)
+                    os << "EP2 partial rounds " << ep_state->plink->rounds()
+                       << " wire " << ep_state->plink->bytes() << " B\n";
+                if (ep_state->opened.direct) {
+                    const auto ds = ep_state->opened.direct->stats();
+                    if (ds.exchanges > 0)
+                        os << "usb4-gpu-direct: exchanges=" << ds.exchanges
+                           << " tx=" << ds.bytes_tx << " B rx=" << ds.bytes_rx << " B\n";
+                }
+            };
+            return hooks;
+        };
+        return gguf_nano::run_main(argc, argv, factory);
+#else
         return gguf_nano::run_main(argc, argv);
+#endif
+    }
 #ifdef STRIX_ROW_TIERSTREAM
     gpu::TierOptions options;
 #endif
