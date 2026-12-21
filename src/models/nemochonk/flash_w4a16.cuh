@@ -385,6 +385,38 @@ __global__ __launch_bounds__(32 * Waves) void rm_iu4_x16_clamp_kernel(RmIu4View 
                    ClampRelu2Store{v.out, v.count, v.tile0, v.out_stride, clamp});
 }
 
+template <unsigned TC, unsigned Waves>
+__global__ __launch_bounds__(32 * Waves) void rm_iu4_x16_clamp_to_x16_kernel(
+    RmIu4View v, const _Float16 *xt, _Float16 *h_x16, float clamp) {
+    __shared__ f16t::Storage<TC> lds;
+    f16t::core<TC>(nullptr, v.in, v.rows, f16t::X16Cols<RmIu4Cols<Waves>>{{v}, xt, v.rows}, lds,
+                   ClampRelu2X16Store{h_x16, v.rows, v.count, v.tile0, clamp});
+}
+
+inline void enqueue_rm_iu4_x16_clamp_to_x16(RmIu4View v, const _Float16 *xt, _Float16 *h_x16,
+                                            hipStream_t stream, float clamp, unsigned waves = 0U) {
+    const auto go = [&](auto wv) {
+        constexpr unsigned W = decltype(wv)::value;
+        const unsigned tiles = (v.count + 15U) / 16U;
+        const unsigned gx = (v.rows + 16U * W - 1U) / (16U * W);
+        const f16t::Plan pl = f16t::plan(tiles, v.rows, true);
+        auto launch_one = [&](auto tc, unsigned cols) {
+            constexpr unsigned TC = decltype(tc)::value;
+            const dim3 grid(cols, gx);
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (rm_iu4_x16_clamp_to_x16_kernel<TC, W>), grid, dim3(32U * W), 0, stream, v, xt, h_x16, clamp);
+        };
+        v.tile0 = 0U;
+        if (pl.full) launch_one(std::integral_constant<unsigned, 16U>{}, pl.full);
+        v.tile0 = 16U * pl.full;
+        if (pl.tc == 1U) launch_one(std::integral_constant<unsigned, 1U>{}, pl.gy);
+        if (pl.tc == 2U) launch_one(std::integral_constant<unsigned, 2U>{}, pl.gy);
+        if (pl.tc == 4U) launch_one(std::integral_constant<unsigned, 4U>{}, pl.gy);
+    };
+    const unsigned pick = (waves == 8U || waves == 16U) ? waves : ((v.rows >= 256U) ? 16U : 8U);
+    if (pick == 16U) go(std::integral_constant<unsigned, 16U>{});
+    else go(std::integral_constant<unsigned, 8U>{});
+}
+
 inline void enqueue_rm_iu4_x16(RmIu4View v, const _Float16 *xt, hipStream_t stream,
                                float clamp = -1.0f, unsigned waves = 0U) {
     const auto go = [&](auto wv) {
