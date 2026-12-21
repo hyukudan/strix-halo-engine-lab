@@ -611,8 +611,9 @@ struct Plan {
         cublasLtMatmulPreferenceDestroy(pref);
         if (!found) throw std::runtime_error("qwen_hc hc_lt: no cuBLASLt algo found");
         algo = cands[0];
-        // Autotune top-16 candidates ONCE per shape using scratch buffers (with VRAM headroom guard) on caller's stream.
-        if (found > 1 && m >= 256U) {
+        // Autotune top-16 candidates ONCE per full chunk shape using scratch buffers (with VRAM headroom guard);
+        // tail shapes use the top heuristic directly to avoid first-hit host-sync latency spikes.
+        if (found > 1 && m >= kChunk) {
             const std::size_t bw = std::size_t{n} * k * sizeof(__nv_bfloat16);
             const std::size_t bx = std::size_t{k} * m * sizeof(__nv_bfloat16);
             const std::size_t by = std::size_t{n} * m * (out_type == CUDA_R_32F ? 4ULL : 2ULL);

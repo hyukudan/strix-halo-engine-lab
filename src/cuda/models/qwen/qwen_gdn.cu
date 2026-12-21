@@ -1379,11 +1379,14 @@ void launch_core_split(const std::uint16_t* input, std::uint64_t input_stride, c
             gdn_tc::bf16c::chunk_prep_bf16_kernel<<<dim3(gdn_tc::gc::chunks(count), kValueHeads), 128, 0, stream>>>(rows, ws16, qk16, count);
             check(cudaGetLastError(), "gdn bf16 chunk prep");
             if (dop) cudaEventRecord(ev[3], stream);
-            static bool attr3 = false;
-            if (!attr3) {
+            static std::uint64_t attr3_mask = 0;
+            int dev = 0;
+            cudaGetDevice(&dev);
+            const std::uint64_t bit = (dev >= 0 && dev < 64) ? (std::uint64_t{1} << dev) : 0ULL;
+            if (!bit || (attr3_mask & bit) == 0ULL) {
                 check(cudaFuncSetAttribute(gdn_tc::bf16c::chunk_scan_bf16_c32_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                            static_cast<int>(gdn_tc::bf16c::kSmemBytes32)), "gdn bf16 chunk smem");
-                attr3 = true;
+                attr3_mask |= bit;
             }
             gdn_tc::bf16c::chunk_scan_bf16_c32_kernel<<<dim3(kValueHeads, gdn_tc::gc::kDim / 32U), 64, gdn_tc::bf16c::kSmemBytes32, stream>>>(
                 rows, ws16, qk16, state_in, state_out, count);
@@ -1394,21 +1397,27 @@ void launch_core_split(const std::uint16_t* input, std::uint64_t input_stride, c
             check(cudaGetLastError(), "gdn chunk prep");
             if (dop) cudaEventRecord(ev[3], stream);
             if (gdn_tc::chunk_mode() == 2) {
-                static bool attr2 = false;
-                if (!attr2) {
+                static std::uint64_t attr2_mask = 0;
+                int dev = 0;
+                cudaGetDevice(&dev);
+                const std::uint64_t bit = (dev >= 0 && dev < 64) ? (std::uint64_t{1} << dev) : 0ULL;
+                if (!bit || (attr2_mask & bit) == 0ULL) {
                     check(cudaFuncSetAttribute(gdn_tc::chunk_scan_tf32_fast_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                static_cast<int>(gdn_tc::tcs::kSmemBytes)), "gdn chunk2 smem");
-                    attr2 = true;
+                    attr2_mask |= bit;
                 }
                 gdn_tc::chunk_scan_tf32_fast_kernel<<<dim3(kValueHeads, gdn_tc::gc::kDim / 32U), 64, gdn_tc::tcs::kSmemBytes, stream>>>(
                     rows, ws, state_in, state_out, count);
                 check(cudaGetLastError(), "gdn chunk scan tf32 fast");
             } else {
-                static bool attr_done = false;
-                if (!attr_done) {
+                static std::uint64_t attr_done_mask = 0;
+                int dev = 0;
+                cudaGetDevice(&dev);
+                const std::uint64_t bit = (dev >= 0 && dev < 64) ? (std::uint64_t{1} << dev) : 0ULL;
+                if (!bit || (attr_done_mask & bit) == 0ULL) {
                     check(cudaFuncSetAttribute(gdn_tc::chunk_scan_tc_qwen_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                static_cast<int>(gdn_tc::tcs::kSmemBytes)), "gdn chunk smem");
-                    attr_done = true;
+                    attr_done_mask |= bit;
                 }
                 gdn_tc::chunk_scan_tc_qwen_kernel<<<dim3(kValueHeads, gdn_tc::gc::kDim / gdn_tc::tcs::kCtaCols), 128, gdn_tc::tcs::kSmemBytes, stream>>>(
                     rows, ws, state_in, state_out, count);

@@ -645,7 +645,7 @@ struct State {
 
     bool gemm(cudaStream_t s, const __nv_bfloat16* W, const __nv_bfloat16* X, std::uint64_t ldX,
               void* C, std::uint64_t ldC, cudaDataType_t out_dt,
-              std::uint32_t M, std::uint32_t N, std::uint32_t K) {
+              std::uint32_t M, std::uint32_t N, std::uint32_t K, bool allow_tune = false) {
         const AlgoKey akey{M, N, K, static_cast<std::uint32_t>(out_dt), ldX, ldC};
         auto it = plans.find(akey);
         if (it == plans.end()) {
@@ -664,27 +664,32 @@ struct State {
             if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
                 cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
                 if (cublasLtMatmulAlgoGetHeuristic(handle, cp.desc, cp.a_desc, cp.b_desc, cp.c_desc, cp.c_desc, pref, kMaxCand, res, &returned) == CUBLAS_STATUS_SUCCESS && returned > 0) {
-                    const float alpha = 1.0F, beta = 0.0F;
-                    cudaEvent_t e0 = nullptr, e1 = nullptr;
-                    cudaEventCreate(&e0);
-                    cudaEventCreate(&e1);
-                    float best_ms = 1e30F;
-                    int best_i = 0;
-                    for (int i = 0; i < returned; ++i) {
-                        if (cublasLtMatmul(handle, cp.desc, &alpha, W, cp.a_desc, X, cp.b_desc, &beta, C, cp.c_desc, C, cp.c_desc, &res[i].algo, ws, ws_bytes, s) != CUBLAS_STATUS_SUCCESS)
-                            continue;
-                        cudaEventRecord(e0, s);
-                        if (cublasLtMatmul(handle, cp.desc, &alpha, W, cp.a_desc, X, cp.b_desc, &beta, C, cp.c_desc, C, cp.c_desc, &res[i].algo, ws, ws_bytes, s) != CUBLAS_STATUS_SUCCESS)
-                            continue;
-                        cudaEventRecord(e1, s);
-                        cudaEventSynchronize(e1);
-                        float dt = 1e30F;
-                        cudaEventElapsedTime(&dt, e0, e1);
-                        if (dt < best_ms) { best_ms = dt; best_i = i; cp.valid = true; }
+                    if (!allow_tune || returned == 1) {
+                        cp.algo = res[0].algo;
+                        cp.valid = true;
+                    } else {
+                        const float alpha = 1.0F, beta = 0.0F;
+                        cudaEvent_t e0 = nullptr, e1 = nullptr;
+                        cudaEventCreate(&e0);
+                        cudaEventCreate(&e1);
+                        float best_ms = 1e30F;
+                        int best_i = 0;
+                        for (int i = 0; i < returned; ++i) {
+                            if (cublasLtMatmul(handle, cp.desc, &alpha, W, cp.a_desc, X, cp.b_desc, &beta, C, cp.c_desc, C, cp.c_desc, &res[i].algo, ws, ws_bytes, s) != CUBLAS_STATUS_SUCCESS)
+                                continue;
+                            cudaEventRecord(e0, s);
+                            if (cublasLtMatmul(handle, cp.desc, &alpha, W, cp.a_desc, X, cp.b_desc, &beta, C, cp.c_desc, C, cp.c_desc, &res[i].algo, ws, ws_bytes, s) != CUBLAS_STATUS_SUCCESS)
+                                continue;
+                            cudaEventRecord(e1, s);
+                            cudaEventSynchronize(e1);
+                            float dt = 1e30F;
+                            cudaEventElapsedTime(&dt, e0, e1);
+                            if (dt < best_ms) { best_ms = dt; best_i = i; cp.valid = true; }
+                        }
+                        cudaEventDestroy(e0);
+                        cudaEventDestroy(e1);
+                        if (cp.valid) cp.algo = res[best_i].algo;
                     }
-                    cudaEventDestroy(e0);
-                    cudaEventDestroy(e1);
-                    if (cp.valid) cp.algo = res[best_i].algo;
                 }
                 cublasLtMatmulPreferenceDestroy(pref);
             }
@@ -742,17 +747,18 @@ bool try_quantize_project(cudaStream_t stream, const Site& site, std::uint32_t r
             X = xb;
             ldX = site.width;
         }
+        const bool full_chunk = (m >= kChunk);
         for (std::uint32_t i = 0; i < site.segments; ++i) {
             const auto& seg = site.segment[i];
             if (site.store == Store::bf16) {
                 auto* dst = static_cast<std::uint16_t*>(seg.output) + static_cast<std::size_t>(r0) * seg.output_stride;
-                if (!st.gemm(stream, w_bf16[i], X, ldX, dst, seg.output_stride, CUDA_R_16BF, m, seg.outputs, site.width))
+                if (!st.gemm(stream, w_bf16[i], X, ldX, dst, seg.output_stride, CUDA_R_16BF, m, seg.outputs, site.width, full_chunk))
                     return false;
             } else if (site.store == Store::f32_round_bf16 && (seg.outputs & 7U) == 0U && (seg.output_stride & 7U) == 0U) {
                 // Output BF16 directly from cuBLASLt (halves epilogue DRAM traffic, fits in L2) -> write-only vectorized unpack!
                 __nv_bfloat16* cb = st.ensure_c(static_cast<std::size_t>(m) * seg.outputs);
                 if (!cb) return false;
-                if (!st.gemm(stream, w_bf16[i], X, ldX, cb, seg.outputs, CUDA_R_16BF, m, seg.outputs, site.width))
+                if (!st.gemm(stream, w_bf16[i], X, ldX, cb, seg.outputs, CUDA_R_16BF, m, seg.outputs, site.width, full_chunk))
                     return false;
                 auto* dst = static_cast<float*>(seg.output) + static_cast<std::size_t>(r0) * seg.output_stride;
                 const unsigned n8 = seg.outputs >> 3U;
@@ -760,7 +766,7 @@ bool try_quantize_project(cudaStream_t stream, const Site& site, std::uint32_t r
                     cb, seg.outputs, dst, seg.output_stride, m, seg.outputs);
             } else if (site.store == Store::f32 || site.store == Store::f32_round_bf16) {
                 auto* dst = static_cast<float*>(seg.output) + static_cast<std::size_t>(r0) * seg.output_stride;
-                if (!st.gemm(stream, w_bf16[i], X, ldX, dst, seg.output_stride, CUDA_R_32F, m, seg.outputs, site.width))
+                if (!st.gemm(stream, w_bf16[i], X, ldX, dst, seg.output_stride, CUDA_R_32F, m, seg.outputs, site.width, full_chunk))
                     return false;
                 if (site.store == Store::f32_round_bf16) {
                     const unsigned n4 = seg.outputs / 4U;
@@ -773,7 +779,7 @@ bool try_quantize_project(cudaStream_t stream, const Site& site, std::uint32_t r
                 if ((seg.outputs & 7U) == 0U && (seg.output_stride & 7U) == 0U) {
                     __nv_bfloat16* cb = st.ensure_c(static_cast<std::size_t>(m) * seg.outputs);
                     if (!cb) return false;
-                    if (!st.gemm(stream, w_bf16[i], X, ldX, cb, seg.outputs, CUDA_R_16BF, m, seg.outputs, site.width))
+                    if (!st.gemm(stream, w_bf16[i], X, ldX, cb, seg.outputs, CUDA_R_16BF, m, seg.outputs, site.width, full_chunk))
                         return false;
                     const unsigned n8 = seg.outputs >> 3U;
                     gate_bf16_to_bf16_vec_kernel<<<dim3((n8 + 255U) / 256U, m), 256, 0, stream>>>(
@@ -781,7 +787,7 @@ bool try_quantize_project(cudaStream_t stream, const Site& site, std::uint32_t r
                 } else {
                     float* tmp = st.ensure_tmp(static_cast<std::size_t>(m) * seg.outputs);
                     if (!tmp) return false;
-                    if (!st.gemm(stream, w_bf16[i], X, ldX, tmp, seg.outputs, CUDA_R_32F, m, seg.outputs, site.width))
+                    if (!st.gemm(stream, w_bf16[i], X, ldX, tmp, seg.outputs, CUDA_R_32F, m, seg.outputs, site.width, full_chunk))
                         return false;
                     gate_f32_to_bf16_kernel<<<dim3((seg.outputs + 255U) / 256U, m), 256, 0, stream>>>(
                         tmp, seg.outputs, gate, site.gate_stride, dst, seg.output_stride, m, seg.outputs);
