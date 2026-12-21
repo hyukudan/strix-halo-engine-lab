@@ -2541,7 +2541,7 @@ class FlashFastRunner {
     unsigned *d_ver_best_ids_ = nullptr;      // [4]
     float *d_ver_best_vals_ = nullptr;        // [4]
     std::array<hipGraphExec_t, 3> g_rollback_{};
-    float *d_ver_moe_mixed_ = nullptr;        // [4, kLatent] mapped
+    float *d_ver_moe_mixed_ = nullptr;        // [4, kLatent + kD] mapped (fused [moe_mixed | sh_out] when world > 1)
     float *h_ver_moe_mixed_ = nullptr;
     float *d_ver_tp_tmp_ = nullptr;           // [4, kD] mapped
     float *h_ver_tp_tmp_ = nullptr;
@@ -3104,7 +3104,7 @@ class FlashFastRunner {
         gpu::check(hipMalloc(&d_ver_lm_idx_, B * size_t(lm_blocks) * sizeof(unsigned)));
         gpu::check(hipMalloc(&d_ver_best_ids_, B * sizeof(unsigned)));
         gpu::check(hipMalloc(&d_ver_best_vals_, B * sizeof(float)));
-        gpu::check(hipHostMalloc(&h_ver_moe_mixed_, B * kLatent * sizeof(float), hipHostMallocMapped));
+        gpu::check(hipHostMalloc(&h_ver_moe_mixed_, B * (kLatent + kD) * sizeof(float), hipHostMallocMapped));
         gpu::check(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_ver_moe_mixed_), h_ver_moe_mixed_, 0));
         gpu::check(hipHostMalloc(&h_ver_tp_tmp_, B * kD * sizeof(float), hipHostMallocMapped));
         gpu::check(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_ver_tp_tmp_), h_ver_tp_tmp_, 0));
@@ -3589,7 +3589,7 @@ class FlashFastRunner {
                     const auto t0_go = pf_prof_en_ ? pfnow() : PFClk::time_point{};
                     if (pf_prof_en_) pf_gdp_rec += pfdiff(t0_gr, t0_go);
                     gemm_dense(g.wo, d_pf_y_, d_pf_tmp_, T);
-                    if (world_ > 1) tp_allreduce_prefill(d_pf_tmp_, std::size_t(T) * kD, l, exchange_batch);
+                    if (world_ > 1) tp_allreduce_prefill(d_pf_tmp_, std::size_t(T) * kD, l, exchange_batch, true);
                     wide_write_batch_kernel<<<dim3((kD + 255U) / 256U, T), 256, 0, stream_>>>(
                         d_pf_lanes_, fl.attn_write, d_pf_tmp_, kD, T);
                     pfsync();
@@ -3732,7 +3732,7 @@ class FlashFastRunner {
                     if (pf_prof_en_) pf_dsa_attn += pfdiff(t0_da, t0_do);
                     d.used = total_n;
                     gemm_dense(d.wo, d_pf_y_, d_pf_tmp_, T);
-                    if (world_ > 1) tp_allreduce_prefill(d_pf_tmp_, std::size_t(T) * kD, l, exchange_batch);
+                    if (world_ > 1) tp_allreduce_prefill(d_pf_tmp_, std::size_t(T) * kD, l, exchange_batch, true);
                     wide_write_batch_kernel<<<dim3((kD + 255U) / 256U, T), 256, 0, stream_>>>(
                         d_pf_lanes_, fl.attn_write, d_pf_tmp_, kD, T);
                     pfsync();
@@ -4014,15 +4014,19 @@ class FlashFastRunner {
                                 auto *rx_bytes = reinterpret_cast<std::byte *>(d_pf_ep_rx_bf16_);
                                 // Align chunk size to 4 KiB (and <= direct_cap) for optimal multi-ring splitting.
                                 const std::size_t max_chunk = (direct_cap >= 4096U) ? (direct_cap & ~std::size_t(4095U)) : direct_cap;
-                                const bool has_next_moe = (slot + 1U < 36U);
                                 bool sh_launched = sh_async;
                                 for (std::size_t off = 0; off < payload_bytes; off += max_chunk) {
                                     const std::size_t len = std::min(max_chunk, payload_bytes - off);
                                     const std::size_t next_off = off + max_chunk;
                                     if (next_off < payload_bytes) {
                                         direct_->expect_next(std::min(max_chunk, payload_bytes - next_off), 0U);
-                                    } else if (has_next_moe) {
-                                        direct_->expect_next(std::min(max_chunk, payload_bytes), 0U);
+                                    } else {
+                                        // Next exchange is shared.w2 TP2 all-reduce (T * kD) on the same layer.
+                                        const std::size_t n_tp = std::size_t(T) * kD;
+                                        const std::size_t tp_bytes = (ep2_int8_wire_en_ && ((n_tp % 256U) == 0U))
+                                            ? std::size_t(dist::int8_g256_floats(static_cast<unsigned>(n_tp))) * sizeof(float)
+                                            : n_tp * sizeof(std::uint16_t);
+                                        direct_->expect_next(std::min(max_chunk, tp_bytes), 0U);
                                     }
                                     const dist::ExchangeIdentity eid{1ULL, direct_req_++, 0x46343232U, l};
                                     direct_->start(stream_, tx_bytes + off, len, eid);
@@ -4089,7 +4093,7 @@ class FlashFastRunner {
                     rms_norm_out_batch_kernel<<<T, 256, 0, stream_>>>(
                         d_pf_moe_mixed_, m.routed_norm->p, nullptr, d_pf_moe_out_, kLatent, 1e-5f);
                     gemm_dense(m.up_proj, d_pf_moe_out_, d_pf_moe_up_, T);
-                    if (world_ > 1) tp_allreduce_prefill(d_pf_sh_out_, std::size_t(T) * kD, l, exchange_batch);
+                    if (world_ > 1) tp_allreduce_prefill(d_pf_sh_out_, std::size_t(T) * kD, l, exchange_batch, (l + 1U < 92U));
                     vec_add_into_batch_kernel<<<unsigned((std::size_t(T) * kD + 255U) / 256U), 256, 0, stream_>>>(
                         d_pf_tmp_, d_pf_moe_up_, d_pf_sh_out_, std::size_t(T) * kD);
                     wide_write_batch_kernel<<<dim3((kD + 255U) / 256U, T), 256, 0, stream_>>>(
@@ -4101,7 +4105,7 @@ class FlashFastRunner {
                     auto &ff = *fl.dense_ffn;
                     gemm_dense(ff.w1, d_pf_x_norm_, d_pf_y_, T, kClamp);
                     gemm_dense(ff.w2, d_pf_y_, d_pf_tmp_, T);
-                    if (world_ > 1) tp_allreduce_prefill(d_pf_tmp_, std::size_t(T) * kD, l, exchange_batch);
+                    if (world_ > 1) tp_allreduce_prefill(d_pf_tmp_, std::size_t(T) * kD, l, exchange_batch, (l + 1U < 92U));
                     wide_write_batch_kernel<<<dim3((kD + 255U) / 256U, T), 256, 0, stream_>>>(
                         d_pf_lanes_, fl.ffn_write, d_pf_tmp_, kD, T);
                     pfsync();
@@ -4894,29 +4898,33 @@ class FlashFastRunner {
 
                     const auto vx0 = mtp_prof_en_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                     if (world_ > 1) {
-                        gpu::check(hipStreamSynchronize(stream_));
+                        float *d_ver_sh_out_fused = d_ver_moe_mixed_ + std::size_t(BM) * kLatent;
                         bm_gemv(m.shared_w1, d_ver_x_norm_, d_ver_sh_act_, BM, kClamp);
-                        bm_gemv(m.shared_w2, d_ver_sh_act_, d_ver_tp_tmp_, BM);
-                        exchange_batch(std::span<const unsigned>(h_ver_ids_, std::size_t(BM) * kTopK),
-                                       h_ver_moe_mixed_, std::size_t(BM) * kLatent);
-                        std::atomic_thread_fence(std::memory_order_release);
+                        bm_gemv(m.shared_w2, d_ver_sh_act_, d_ver_sh_out_fused, BM);
                         gpu::check(hipStreamSynchronize(stream_));
-                        if (tp_reduce_fn_) tp_reduce_fn_(h_ver_tp_tmp_, std::size_t(BM) * kD);
+                        if (tp_moe_sh_reduce_fn_) {
+                            tp_moe_sh_reduce_fn_(std::span<const unsigned>(h_ver_ids_, std::size_t(BM) * kTopK),
+                                                 h_ver_moe_mixed_, std::size_t(BM) * (kLatent + kD));
+                        } else {
+                            exchange_batch(std::span<const unsigned>(h_ver_ids_, std::size_t(BM) * kTopK),
+                                           h_ver_moe_mixed_, std::size_t(BM) * kLatent);
+                            if (tp_reduce_fn_)
+                                tp_reduce_fn_(h_ver_moe_mixed_ + std::size_t(BM) * kLatent, std::size_t(BM) * kD);
+                        }
                         std::atomic_thread_fence(std::memory_order_release);
-                        gpu::check(hipMemcpyAsync(d_ver_sh_out_, d_ver_tp_tmp_, std::size_t(BM) * kD * sizeof(float),
-                                                  hipMemcpyDeviceToDevice, stream_));
                     } else {
                         bm_gemv(m.shared_w1, d_ver_x_norm_, d_ver_sh_act_, BM, kClamp);
                         bm_gemv(m.shared_w2, d_ver_sh_act_, d_ver_sh_out_, BM);
                     }
                     if (mtp_prof_en_) mtp_prof_.ver_ep2_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - vx0).count();
 
+                    const float *ver_sh_out_ptr = (world_ > 1) ? (d_ver_moe_mixed_ + std::size_t(BM) * kLatent) : d_ver_sh_out_;
                     auto emit_ver_post = [&]() {
                         rms_norm_out_batch_kernel<<<BM, 256, 0, stream_>>>(
                             d_ver_moe_mixed_, m.routed_norm->p, nullptr, d_ver_moe_out_, kLatent, 1e-5f);
                         bm_gemv(m.up_proj, d_ver_moe_out_, d_ver_moe_up_, BM);
                         vec_add_into_batch_kernel<<<unsigned((std::size_t(BM) * kD + 255U) / 256U), 256, 0, stream_>>>(
-                            d_ver_tmp_, d_ver_moe_up_, d_ver_sh_out_, std::size_t(BM) * kD);
+                            d_ver_tmp_, d_ver_moe_up_, ver_sh_out_ptr, std::size_t(BM) * kD);
                         wide_write_batch_kernel<<<dim3((kD + 255U) / 256U, BM), 256, 0, stream_>>>(
                             d_ver_lanes_, fl.ffn_write, d_ver_tmp_, kD, BM);
                     };
