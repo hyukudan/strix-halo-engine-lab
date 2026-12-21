@@ -560,35 +560,16 @@ __global__ void matmat_iu4_g64_soa_hip_kernel(const std::uint8_t *__restrict__ W
     }
 }
 
-// Fused 6-matrix GDP projection in IU4_G64_SOA (1 launch instead of 6! BM = 1..3).
-// Reuses the same low-VGPR Wave32 NT uint4 + arithmetic-shift nibble decode as output_head (238 GB/s).
-template <int RPB = 4, int BM = 1>
-__global__ void matmat_iu4_g64_soa_gdp6_hip_kernel(
-    const std::uint8_t *__restrict__ Wq, float *__restrict__ Yq, unsigned rq,
-    const std::uint8_t *__restrict__ Wk, float *__restrict__ Yk, unsigned rk,
-    const std::uint8_t *__restrict__ Wv, float *__restrict__ Yv, unsigned rv,
-    const std::uint8_t *__restrict__ Wb, float *__restrict__ Yb, unsigned rb,
-    const std::uint8_t *__restrict__ Wa, float *__restrict__ Ya, unsigned ra,
-    const std::uint8_t *__restrict__ Wg, float *__restrict__ Yg, unsigned rg,
-    const float *__restrict__ X, unsigned k) {
-    const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
-    unsigned r = blockIdx.x * RPB + wid;
-    const std::uint8_t *W = nullptr;
-    float *Y = nullptr;
-    unsigned rows = 0;
-    if (r < rq) { W = Wq; Y = Yq; rows = rq; }
-    else if ((r -= rq) < rk) { W = Wk; Y = Yk; rows = rk; }
-    else if ((r -= rk) < rv) { W = Wv; Y = Yv; rows = rv; }
-    else if ((r -= rv) < rb) { W = Wb; Y = Yb; rows = rb; }
-    else if ((r -= rb) < ra) { W = Wa; Y = Ya; rows = ra; }
-    else if ((r -= ra) < rg) { W = Wg; Y = Yg; rows = rg; }
-    else return;
+// Shared low-VGPR Wave32 NT uint4 + arithmetic-shift nibble decode row dot for IU4_G64_SOA.
+template <int BM>
+__device__ __forceinline__ void iu4_g64_soa_row_dot_hip(
+    const std::uint8_t *__restrict__ W, const float *__restrict__ X,
+    unsigned r, unsigned rows, unsigned k, unsigned lane, float (&sum)[BM]) {
     const unsigned n_groups = k >> 6;
     const unsigned n32 = k >> 5;
     const size_t packed_total = size_t(rows) * (k >> 1U);
     const uint4 *w4 = reinterpret_cast<const uint4 *>(W + size_t(r) * (k >> 1U));
     const std::uint16_t *sc = reinterpret_cast<const std::uint16_t *>(W + packed_total) + size_t(r) * n_groups;
-    float sum[BM]{};
     auto do_step = [&](unsigned jj) {
         const uint4 wv = load_nt_u4(w4 + jj);
         const float d = strix::core::onfly::f16_bits_to_f32(__ldg(sc + (jj >> 1U)));
@@ -622,6 +603,83 @@ __global__ void matmat_iu4_g64_soa_gdp6_hip_kernel(
         }
     }
     for (; j < n32; j += 32U) do_step(j);
+}
+
+// Fused 6-matrix GDP projection in IU4_G64_SOA (1 launch instead of 6! BM = 1..4).
+// Reuses the same low-VGPR Wave32 NT uint4 + arithmetic-shift nibble decode as output_head (238 GB/s).
+template <int RPB = 4, int BM = 1>
+__global__ void matmat_iu4_g64_soa_gdp6_hip_kernel(
+    const std::uint8_t *__restrict__ Wq, float *__restrict__ Yq, unsigned rq,
+    const std::uint8_t *__restrict__ Wk, float *__restrict__ Yk, unsigned rk,
+    const std::uint8_t *__restrict__ Wv, float *__restrict__ Yv, unsigned rv,
+    const std::uint8_t *__restrict__ Wb, float *__restrict__ Yb, unsigned rb,
+    const std::uint8_t *__restrict__ Wa, float *__restrict__ Ya, unsigned ra,
+    const std::uint8_t *__restrict__ Wg, float *__restrict__ Yg, unsigned rg,
+    const float *__restrict__ X, unsigned k) {
+    const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
+    unsigned r = blockIdx.x * RPB + wid;
+    const std::uint8_t *W = nullptr;
+    float *Y = nullptr;
+    unsigned rows = 0;
+    if (r < rq) { W = Wq; Y = Yq; rows = rq; }
+    else if ((r -= rq) < rk) { W = Wk; Y = Yk; rows = rk; }
+    else if ((r -= rk) < rv) { W = Wv; Y = Yv; rows = rv; }
+    else if ((r -= rv) < rb) { W = Wb; Y = Yb; rows = rb; }
+    else if ((r -= rb) < ra) { W = Wa; Y = Ya; rows = ra; }
+    else if ((r -= ra) < rg) { W = Wg; Y = Yg; rows = rg; }
+    else return;
+    float sum[BM]{};
+    iu4_g64_soa_row_dot_hip<BM>(W, X, r, rows, k, lane, sum);
+#pragma unroll
+    for (int m = 0; m < BM; ++m) {
+        const float v = warp_sum32(sum[m]);
+        if (lane == 0) Y[size_t(m) * rows + r] = v;
+    }
+}
+
+// Fused 4-matrix Attention projection in IU4_G64_SOA (1 launch instead of 4! BM = 1..4).
+template <int RPB = 8, int BM = 1>
+__global__ void matmat_iu4_g64_soa_attn4_hip_kernel(
+    const std::uint8_t *__restrict__ W0, float *__restrict__ Y0, unsigned R0,
+    const std::uint8_t *__restrict__ W1, float *__restrict__ Y1, unsigned R1,
+    const std::uint8_t *__restrict__ W2, float *__restrict__ Y2, unsigned R2,
+    const std::uint8_t *__restrict__ W3, float *__restrict__ Y3, unsigned R3,
+    const float *__restrict__ X, unsigned k) {
+    const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
+    unsigned r = blockIdx.x * RPB + wid;
+    const std::uint8_t *W = nullptr;
+    float *Y = nullptr;
+    unsigned rows = 0;
+    if (r < R0) { W = W0; Y = Y0; rows = R0; }
+    else if ((r -= R0) < R1) { W = W1; Y = Y1; rows = R1; }
+    else if ((r -= R1) < R2) { W = W2; Y = Y2; rows = R2; }
+    else if ((r -= R2) < R3) { W = W3; Y = Y3; rows = R3; }
+    else return;
+    float sum[BM]{};
+    iu4_g64_soa_row_dot_hip<BM>(W, X, r, rows, k, lane, sum);
+#pragma unroll
+    for (int m = 0; m < BM; ++m) {
+        const float v = warp_sum32(sum[m]);
+        if (lane == 0) Y[size_t(m) * rows + r] = v;
+    }
+}
+
+// Fused 2-matrix MoE gate_inp + latent_down projection in IU4_G64_SOA (1 launch instead of 2! BM = 1..4).
+template <int RPB = 8, int BM = 1>
+__global__ void matmat_iu4_g64_soa_pair_hip_kernel(
+    const std::uint8_t *__restrict__ W0, float *__restrict__ Y0, unsigned R0,
+    const std::uint8_t *__restrict__ W1, float *__restrict__ Y1, unsigned R1,
+    const float *__restrict__ X, unsigned k) {
+    const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
+    unsigned r = blockIdx.x * RPB + wid;
+    const std::uint8_t *W = nullptr;
+    float *Y = nullptr;
+    unsigned rows = 0;
+    if (r < R0) { W = W0; Y = Y0; rows = R0; }
+    else if ((r -= R0) < R1) { W = W1; Y = Y1; rows = R1; }
+    else return;
+    float sum[BM]{};
+    iu4_g64_soa_row_dot_hip<BM>(W, X, r, rows, k, lane, sum);
 #pragma unroll
     for (int m = 0; m < BM; ++m) {
         const float v = warp_sum32(sum[m]);
@@ -4491,11 +4549,7 @@ __global__ void hc_write_add_fused_kernel(float *__restrict__ lanes, const float
 }
 
 inline unsigned hc_write_blocks(unsigned H, unsigned n_lanes) {
-#ifndef __HIPCC__
     if (n_lanes == 3U && (H & 3U) == 0U) return ((H >> 2U) + 255U) / 256U;
-#else
-    (void)n_lanes;
-#endif
     return (H + 255U) / 256U;
 }
 
@@ -4503,7 +4557,6 @@ __global__ void hc_write_add_batch_kernel(float *__restrict__ lanes_b, const flo
                                           const float *__restrict__ w, const float *__restrict__ a_b,
                                           const float *__restrict__ b_b, unsigned H, unsigned n_lanes) {
     const unsigned t = blockIdx.y;
-#ifndef __HIPCC__
     if (n_lanes == 3U && (H & 3U) == 0U) {
         const unsigned h4 = H >> 2U;
         const unsigned j4 = blockIdx.x * blockDim.x + threadIdx.x;
@@ -4537,7 +4590,6 @@ __global__ void hc_write_add_batch_kernel(float *__restrict__ lanes_b, const flo
                              w2 * y.w + m20 * o0.w + m21 * o1.w + m22 * o2.w);
         return;
     }
-#endif
     const unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= H) return;
     float *lanes = lanes_b + size_t(t) * n_lanes * H;
@@ -6997,11 +7049,9 @@ struct MtpDrafter {
         const auto &up_exps = store.req(p + "ffn_up_exps.weight");
         const auto &dn_exps = store.req(p + "ffn_down_exps.weight");
 #ifdef __HIPCC__
-        const unsigned mtp_up_smem = ((cfg.latent * sizeof(float) + 15U) & ~15U) + 8U * (cfg.latent >> 5) * 17U + 16U;
-        const unsigned mtp_dn_smem = ((4096U * sizeof(float) + 15U) & ~15U) + 4U * (4096U >> 5) * 17U + 16U;
-        moe_b17_up_fast_kernel<8><<<dim3((4096 + 7) / 8, cfg.top_k), 256, mtp_up_smem, stream>>>(
-            up_exps.dev->p, moe_ids.p, moe_z.p, moe_act.p, cfg.latent, 4096, cfg.expert_clamp, 0U);
-        moe_b17_down_fast_kernel<4><<<dim3((cfg.latent + 3) / 4, cfg.top_k), 128, mtp_dn_smem, stream>>>(
+        moe_b17_up_compact_kernel<4><<<dim3((4096 + 3) / 4, cfg.top_k), 128, 0, stream>>>(
+            up_exps.dev->p, moe_ids.p, moe_z.p, moe_act.p, cfg.latent, 4096, cfg.top_k, cfg.expert_clamp);
+        moe_b17_down_compact_kernel<4><<<dim3((cfg.latent + 3) / 4, cfg.top_k), 128, 0, stream>>>(
             dn_exps.dev->p, moe_ids.p, moe_act.p, moe_slots.p, 4096, cfg.latent);
 #else
         if (up_exps.dtype == GgmlType::MXFP4_SOA && cfg.latent == 768U) {
@@ -7923,7 +7973,7 @@ struct NanoRunner {
                 reinterpret_cast<const std::uint16_t *>(store.req(p + "ssm_alpha.weight").dev->p), pf.gdp_decay->p, ra,
                 reinterpret_cast<const std::uint16_t *>(store.req(p + "attn_gate.weight").dev->p), pf.gdp_gate->p, rg,
                 pf.x->p, T, cfg.hidden);
-        } else if (gdp_iu4 && T >= 2 && T <= 3) {
+        } else if (gdp_iu4 && T >= 2 && T <= 4) {
 #ifdef __HIPCC__
             const unsigned rq = cfg.gdp_heads * 128, rk = cfg.gdp_heads * 384, rv = cfg.gdp_heads * 192;
             const unsigned rb = cfg.gdp_heads * 3, ra = cfg.gdp_heads, rg = cfg.gdp_heads * 64;
@@ -7937,8 +7987,17 @@ struct NanoRunner {
                     store.req(p + "ssm_alpha.weight").dev->p, pf.gdp_decay->p, ra,
                     store.req(p + "attn_gate.weight").dev->p, pf.gdp_gate->p, rg,
                     pf.x->p, cfg.hidden);
-            } else {
+            } else if (T == 3) {
                 matmat_iu4_g64_soa_gdp6_hip_kernel<8, 3><<<(tot_r + 7) / 8, 256, 0, stream>>>(
+                    store.req(p + "attn_q.weight").dev->p, pf.gdp_q->p, rq,
+                    store.req(p + "attn_k.weight").dev->p, pf.gdp_k->p, rk,
+                    store.req(p + "attn_v.weight").dev->p, pf.gdp_v->p, rv,
+                    store.req(p + "ssm_beta.weight").dev->p, pf.gdp_beta->p, rb,
+                    store.req(p + "ssm_alpha.weight").dev->p, pf.gdp_decay->p, ra,
+                    store.req(p + "attn_gate.weight").dev->p, pf.gdp_gate->p, rg,
+                    pf.x->p, cfg.hidden);
+            } else {
+                matmat_iu4_g64_soa_gdp6_hip_kernel<8, 4><<<(tot_r + 7) / 8, 256, 0, stream>>>(
                     store.req(p + "attn_q.weight").dev->p, pf.gdp_q->p, rq,
                     store.req(p + "attn_k.weight").dev->p, pf.gdp_k->p, rk,
                     store.req(p + "attn_v.weight").dev->p, pf.gdp_v->p, rv,
@@ -8074,6 +8133,8 @@ struct NanoRunner {
         const bool attn_bf16 = (attn_dt == GgmlType::BF16)
 #ifndef __HIPCC__
             || (attn_dt == GgmlType::IU4_G64_SOA) || (attn_dt == GgmlType::Q8_0_SOA)
+#else
+            || (attn_dt == GgmlType::IU4_G64_SOA)
 #endif
             ;
         if (attn_bf16 && T == 1) {
@@ -8090,6 +8151,15 @@ struct NanoRunner {
                     pf.x->p, cfg.hidden);
             } else if (tq.dtype == GgmlType::Q8_0_SOA) {
                 matmat_soa_attn4_cuda_kernel<false, 4, 1><<<(rq + rk + rv + ri + 3) / 4, 128, 0, stream>>>(
+                    tq.dev->p, pf.attn_q->p, rq,
+                    store.req(p + "attn_k.weight").dev->p, pf.attn_k->p, rk,
+                    store.req(p + "attn_v.weight").dev->p, pf.attn_v->p, rv,
+                    store.req(p + "indexer.attn_k.weight").dev->p, pf.idx_k->p, ri,
+                    pf.x->p, cfg.hidden);
+            } else
+#else
+            if (tq.dtype == GgmlType::IU4_G64_SOA) {
+                matmat_iu4_g64_soa_attn4_hip_kernel<8, 1><<<(rq + rk + rv + ri + 7) / 8, 256, 0, stream>>>(
                     tq.dev->p, pf.attn_q->p, rq,
                     store.req(p + "attn_k.weight").dev->p, pf.attn_k->p, rk,
                     store.req(p + "attn_v.weight").dev->p, pf.attn_v->p, rv,
@@ -8128,6 +8198,20 @@ struct NanoRunner {
                     else if (T == 3) launch(std::false_type{}, std::integral_constant<int, 3>{});
                     else launch(std::false_type{}, std::integral_constant<int, 4>{});
                 }
+            } else
+#else
+            if (tq.dtype == GgmlType::IU4_G64_SOA) {
+                auto launch = [&](auto bm_tag) {
+                    matmat_iu4_g64_soa_attn4_hip_kernel<8, decltype(bm_tag)::value><<<(rq + rk + rv + ri + 7) / 8, 256, 0, stream>>>(
+                        tq.dev->p, pf.attn_q->p, rq,
+                        store.req(p + "attn_k.weight").dev->p, pf.attn_k->p, rk,
+                        store.req(p + "attn_v.weight").dev->p, pf.attn_v->p, rv,
+                        store.req(p + "indexer.attn_k.weight").dev->p, pf.idx_k->p, ri,
+                        pf.x->p, cfg.hidden);
+                };
+                if (T == 2) launch(std::integral_constant<int, 2>{});
+                else if (T == 3) launch(std::integral_constant<int, 3>{});
+                else launch(std::integral_constant<int, 4>{});
             } else
 #endif
             matmat_bf16_attn4_small_kernel<8, 4><<<(rq + rk + rv + ri + 7) / 8, 256, 0, stream>>>(
@@ -8237,6 +8321,8 @@ struct NanoRunner {
         const bool moe_pair_bf16 = (moe_pair_dt == GgmlType::BF16)
 #ifndef __HIPCC__
             || (moe_pair_dt == GgmlType::IU4_G64_SOA) || (moe_pair_dt == GgmlType::Q8_0_SOA)
+#else
+            || (moe_pair_dt == GgmlType::IU4_G64_SOA)
 #endif
             ;
         if (moe_pair_bf16 && T == 1) {
@@ -8251,6 +8337,13 @@ struct NanoRunner {
                     pf.shortcut->p, cfg.hidden);
             } else if (tg.dtype == GgmlType::Q8_0_SOA) {
                 matmat_soa_pair_cuda_kernel<false, 4, 1><<<(cfg.experts + cfg.latent + 3) / 4, 128, 0, stream>>>(
+                    tg.dev->p, pf.moe_logits->p, cfg.experts,
+                    store.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, cfg.latent,
+                    pf.shortcut->p, cfg.hidden);
+            } else
+#else
+            if (tg.dtype == GgmlType::IU4_G64_SOA) {
+                matmat_iu4_g64_soa_pair_hip_kernel<8, 1><<<(cfg.experts + cfg.latent + 7) / 8, 256, 0, stream>>>(
                     tg.dev->p, pf.moe_logits->p, cfg.experts,
                     store.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, cfg.latent,
                     pf.shortcut->p, cfg.hidden);
@@ -8296,6 +8389,18 @@ struct NanoRunner {
                     else if (T == 3) launch(std::false_type{}, std::integral_constant<int, 3>{});
                     else launch(std::false_type{}, std::integral_constant<int, 4>{});
                 }
+            } else
+#else
+            if (tg.dtype == GgmlType::IU4_G64_SOA) {
+                auto launch = [&](auto bm_tag) {
+                    matmat_iu4_g64_soa_pair_hip_kernel<8, decltype(bm_tag)::value><<<(cfg.experts + cfg.latent + 7) / 8, 256, 0, stream>>>(
+                        tg.dev->p, pf.moe_logits->p, cfg.experts,
+                        store.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, cfg.latent,
+                        pf.shortcut->p, cfg.hidden);
+                };
+                if (T == 2) launch(std::integral_constant<int, 2>{});
+                else if (T == 3) launch(std::integral_constant<int, 3>{});
+                else launch(std::integral_constant<int, 4>{});
             } else
 #endif
             matmat_bf16_pair_small_kernel<8, 4><<<(cfg.experts + cfg.latent + 7) / 8, 256, 0, stream>>>(
@@ -9001,17 +9106,16 @@ inline int run_main(int argc, char **argv) {
         if (!screen_bits_set) screen_bits = 6; // 128/128 bit-exact vs bf16
 #else
         if (!screened_bits_set) screened_bits = 8;
-        if (!draft_fmt_set && !mtp_path.empty()) draft_fmt = DenseFmt::IU4; // 128/128 exact vs K=0
 #endif
+        if (!draft_fmt_set && !mtp_path.empty()) draft_fmt = DenseFmt::IU4; // 128/128 exact vs K=0
         if (!mtp_draft_set && !mtp_path.empty()) mtp_draft = 1;
     } else if (profile == "turbo") {
         if (!dense_fmt_set) dense_fmt = DenseFmt::IU4;
         if (!head_fmt_set) head_fmt = HeadFmt::IU4;
 #ifdef __HIPCC__
         if (!mtp_draft_set && !mtp_path.empty()) mtp_draft = 1; // 60.61 tok/s on 1x Strix Halo
-#else
-        if (!draft_fmt_set && !mtp_path.empty()) draft_fmt = DenseFmt::IU4; // 128/128 exact vs K=0
 #endif
+        if (!draft_fmt_set && !mtp_path.empty()) draft_fmt = DenseFmt::IU4; // 128/128 exact vs K=0
     } else {
         throw std::invalid_argument("invalid --profile (expected exact|fast|turbo): " + profile);
     }
