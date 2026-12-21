@@ -33,6 +33,11 @@
 
 #include <algorithm>
 #include <cstdlib>
+#if defined(STRIX_QWEN_CUDA_HAS_CUBLASLT) && !defined(__HIPCC__)
+#include <cublasLt.h>
+#include <cuda_bf16.h>
+#include <cstdio>
+#endif
 #include <cstring>
 #include <mutex>
 
@@ -425,8 +430,260 @@ cudaError_t capture_project_partials(cudaStream_t stream, const Site& site, std:
 }
 #endif
 
+#if defined(STRIX_QWEN_CUDA_HAS_CUBLASLT) && !defined(__HIPCC__)
+namespace dense_lt {
+
+bool enabled() {
+    static const bool on = strix::envcfg::flag("STRIX_QRTX_DENSE_LT", false);
+    return on;
+}
+
+__global__ __launch_bounds__(256) void dequant_q8_0_to_bf16_kernel(
+    const std::uint8_t* __restrict__ src, __nv_bfloat16* __restrict__ dst, std::uint64_t total_blocks) {
+    const std::uint64_t blk = static_cast<std::uint64_t>(blockIdx.x) * 8U + (threadIdx.x >> 5U);
+    if (blk >= total_blocks) return;
+    const unsigned lane = threadIdx.x & 31U;
+    const std::uint8_t* b = src + blk * 34ULL;
+    const float d = __half2float(__ushort_as_half(static_cast<unsigned short>(b[0]) | (static_cast<unsigned short>(b[1]) << 8U)));
+    const float v = d * static_cast<float>(reinterpret_cast<const std::int8_t*>(b + 2)[lane]);
+    dst[blk * 32ULL + lane] = __float2bfloat16_rn(v);
+}
+
+__global__ __launch_bounds__(256) void f32_to_bf16_strided_kernel(
+    const float* __restrict__ src, std::uint64_t src_stride,
+    __nv_bfloat16* __restrict__ dst, std::uint32_t rows, std::uint32_t width) {
+    const std::uint32_t row = blockIdx.y;
+    const std::uint32_t col = blockIdx.x * 256U + threadIdx.x;
+    if (row >= rows || col >= width) return;
+    dst[static_cast<std::size_t>(row) * width + col] = __float2bfloat16_rn(src[static_cast<std::size_t>(row) * src_stride + col]);
+}
+
+__global__ __launch_bounds__(256) void round_f32_to_bf16_in_f32_kernel(
+    float* __restrict__ data, std::uint64_t stride, std::uint32_t rows, std::uint32_t width) {
+    const std::uint32_t row = blockIdx.y;
+    const std::uint32_t col4 = blockIdx.x * 256U + threadIdx.x;
+    if (row >= rows || col4 * 4U >= width) return;
+    float4* p = reinterpret_cast<float4*>(data + static_cast<std::size_t>(row) * stride) + col4;
+    float4 v = *p;
+    v.x = __bfloat162float(__float2bfloat16_rn(v.x));
+    v.y = __bfloat162float(__float2bfloat16_rn(v.y));
+    v.z = __bfloat162float(__float2bfloat16_rn(v.z));
+    v.w = __bfloat162float(__float2bfloat16_rn(v.w));
+    *p = v;
+}
+
+__global__ __launch_bounds__(256) void gate_f32_to_bf16_kernel(
+    const float* __restrict__ src, std::uint64_t src_stride,
+    const float* __restrict__ gate, std::uint64_t gate_stride,
+    std::uint16_t* __restrict__ dst, std::uint64_t dst_stride,
+    std::uint32_t rows, std::uint32_t width) {
+    const std::uint32_t row = blockIdx.y;
+    const std::uint32_t col = blockIdx.x * 256U + threadIdx.x;
+    if (row >= rows || col >= width) return;
+    const float g = gate[static_cast<std::size_t>(row) * gate_stride];
+    const __nv_bfloat16 b = __float2bfloat16_rn(g * src[static_cast<std::size_t>(row) * src_stride + col]);
+    dst[static_cast<std::size_t>(row) * dst_stride + col] = *reinterpret_cast<const std::uint16_t*>(&b);
+}
+
+struct WeightKey {
+    const void* w;
+    std::uint32_t n;
+    std::uint32_t k;
+    bool operator==(const WeightKey& o) const { return w == o.w && n == o.n && k == o.k; }
+};
+struct WeightKeyHash {
+    std::size_t operator()(const WeightKey& k) const {
+        return reinterpret_cast<std::uintptr_t>(k.w) ^ (std::size_t{k.n} * 0x9e3779b97f4a7c15ULL) ^ (std::size_t{k.k} << 1U);
+    }
+};
+
+struct AlgoKey {
+    std::uint32_t m, n, k, out_t;
+    bool operator==(const AlgoKey& o) const { return m == o.m && n == o.n && k == o.k && out_t == o.out_t; }
+};
+struct AlgoKeyHash {
+    std::size_t operator()(const AlgoKey& k) const {
+        return (std::size_t{k.m} * 1315423911ULL) ^ (std::size_t{k.n} * 2654435761ULL) ^ (std::size_t{k.k} << 4U) ^ k.out_t;
+    }
+};
+
+struct State {
+    cublasLtHandle_t handle = nullptr;
+    void* ws = nullptr;
+    std::size_t ws_bytes = 32ULL << 20U;
+    __nv_bfloat16* x_bf16 = nullptr;
+    std::size_t x_cap = 0;
+    float* tmp_f32 = nullptr;
+    std::size_t tmp_cap = 0;
+    std::unordered_map<WeightKey, __nv_bfloat16*, WeightKeyHash> weights;
+    std::unordered_map<AlgoKey, cublasLtMatmulAlgo_t, AlgoKeyHash> algos;
+    bool failed = false;
+
+    bool init() {
+        if (handle) return !failed;
+        if (cublasLtCreate(&handle) != CUBLAS_STATUS_SUCCESS || cudaMalloc(&ws, ws_bytes) != cudaSuccess) {
+            failed = true;
+            return false;
+        }
+        return true;
+    }
+
+    __nv_bfloat16* ensure_x(std::size_t need) {
+        if (need <= x_cap) return x_bf16;
+        if (x_bf16) cudaFree(x_bf16);
+        if (cudaMalloc(&x_bf16, need * sizeof(__nv_bfloat16)) != cudaSuccess) {
+            x_bf16 = nullptr; x_cap = 0; return nullptr;
+        }
+        x_cap = need;
+        return x_bf16;
+    }
+
+    float* ensure_tmp(std::size_t need) {
+        if (need <= tmp_cap) return tmp_f32;
+        if (tmp_f32) cudaFree(tmp_f32);
+        if (cudaMalloc(&tmp_f32, need * sizeof(float)) != cudaSuccess) {
+            tmp_f32 = nullptr; tmp_cap = 0; return nullptr;
+        }
+        tmp_cap = need;
+        return tmp_f32;
+    }
+
+    const __nv_bfloat16* get_weight(const void* w, std::uint32_t n, std::uint32_t k, cudaStream_t s) {
+        const WeightKey key{w, n, k};
+        if (auto it = weights.find(key); it != weights.end()) return it->second;
+        const std::size_t elems = static_cast<std::size_t>(n) * k;
+        std::size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < elems * 2ULL + (2ULL << 30U)) return nullptr;
+        __nv_bfloat16* buf = nullptr;
+        if (cudaMalloc(&buf, elems * sizeof(__nv_bfloat16)) != cudaSuccess) return nullptr;
+        const std::uint64_t blocks = elems / 32ULL;
+        dequant_q8_0_to_bf16_kernel<<<static_cast<unsigned>((blocks + 7ULL) / 8ULL), 256, 0, s>>>(
+            static_cast<const std::uint8_t*>(w), buf, blocks);
+        weights.emplace(key, buf);
+        return buf;
+    }
+
+    bool gemm(cudaStream_t s, const __nv_bfloat16* W, const __nv_bfloat16* X, std::uint64_t ldX,
+              void* C, std::uint64_t ldC, cudaDataType_t out_dt,
+              std::uint32_t M, std::uint32_t N, std::uint32_t K) {
+        cublasLtMatmulDesc_t desc = nullptr;
+        cublasLtMatrixLayout_t a_desc = nullptr, b_desc = nullptr, c_desc = nullptr;
+        cublasOperation_t opA = CUBLAS_OP_T, opB = CUBLAS_OP_N;
+        if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return false;
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA));
+        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB));
+        cublasLtMatrixLayoutCreate(&a_desc, CUDA_R_16BF, K, N, K);
+        cublasLtMatrixLayoutCreate(&b_desc, CUDA_R_16BF, K, M, ldX);
+        cublasLtMatrixLayoutCreate(&c_desc, out_dt, N, M, ldC);
+        const AlgoKey akey{M, N, K, static_cast<std::uint32_t>(out_dt)};
+        cublasLtMatmulAlgo_t algo{};
+        bool have_algo = false;
+        if (auto it = algos.find(akey); it != algos.end()) {
+            algo = it->second;
+            have_algo = true;
+        } else {
+            cublasLtMatmulPreference_t pref = nullptr;
+            cublasLtMatmulHeuristicResult_t res{};
+            int returned = 0;
+            if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
+                cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
+                if (cublasLtMatmulAlgoGetHeuristic(handle, desc, a_desc, b_desc, c_desc, c_desc, pref, 1, &res, &returned) == CUBLAS_STATUS_SUCCESS && returned > 0) {
+                    algo = res.algo;
+                    algos.emplace(akey, algo);
+                    have_algo = true;
+                }
+                cublasLtMatmulPreferenceDestroy(pref);
+            }
+        }
+        const float alpha = 1.0F, beta = 0.0F;
+        const cublasStatus_t st = have_algo
+            ? cublasLtMatmul(handle, desc, &alpha, W, a_desc, X, b_desc, &beta, C, c_desc, C, c_desc, &algo, ws, ws_bytes, s)
+            : CUBLAS_STATUS_NOT_SUPPORTED;
+        cublasLtMatrixLayoutDestroy(c_desc);
+        cublasLtMatrixLayoutDestroy(b_desc);
+        cublasLtMatrixLayoutDestroy(a_desc);
+        cublasLtMatmulDescDestroy(desc);
+        return st == CUBLAS_STATUS_SUCCESS;
+    }
+};
+
+State& state() {
+    thread_local State s;
+    return s;
+}
+
+bool try_quantize_project(cudaStream_t stream, const Site& site, std::uint32_t rows, Input type, const void* input,
+                          std::uint64_t input_stride) {
+    if (!enabled() || rows < 256U || site.segments == 0U || (site.width % 32U) != 0U) return false;
+    State& st = state();
+    if (!st.init()) return false;
+    // Resolve all segment weights first so we never partially execute a site.
+    const __nv_bfloat16* w_bf16[kMaxSegments]{};
+    for (std::uint32_t i = 0; i < site.segments; ++i) {
+        w_bf16[i] = st.get_weight(site.segment[i].weight, site.segment[i].outputs, site.width, stream);
+        if (!w_bf16[i]) return false;
+    }
+    constexpr std::uint32_t kChunk = 2048U;
+    for (std::uint32_t r0 = 0; r0 < rows; r0 += kChunk) {
+        const std::uint32_t m = std::min(kChunk, rows - r0);
+        const __nv_bfloat16* X = nullptr;
+        std::uint64_t ldX = site.width;
+        if (type == Input::bf16) {
+            X = static_cast<const __nv_bfloat16*>(input) + static_cast<std::size_t>(r0) * input_stride;
+            ldX = input_stride;
+        } else {
+            __nv_bfloat16* xb = st.ensure_x(static_cast<std::size_t>(m) * site.width);
+            if (!xb) return false;
+            f32_to_bf16_strided_kernel<<<dim3((site.width + 255U) / 256U, m), 256, 0, stream>>>(
+                static_cast<const float*>(input) + static_cast<std::size_t>(r0) * input_stride, input_stride, xb, m, site.width);
+            X = xb;
+            ldX = site.width;
+        }
+        for (std::uint32_t i = 0; i < site.segments; ++i) {
+            const auto& seg = site.segment[i];
+            if (site.store == Store::bf16) {
+                auto* dst = static_cast<std::uint16_t*>(seg.output) + static_cast<std::size_t>(r0) * seg.output_stride;
+                if (!st.gemm(stream, w_bf16[i], X, ldX, dst, seg.output_stride, CUDA_R_16BF, m, seg.outputs, site.width))
+                    return false;
+            } else if (site.store == Store::f32 || site.store == Store::f32_round_bf16) {
+                auto* dst = static_cast<float*>(seg.output) + static_cast<std::size_t>(r0) * seg.output_stride;
+                if (!st.gemm(stream, w_bf16[i], X, ldX, dst, seg.output_stride, CUDA_R_32F, m, seg.outputs, site.width))
+                    return false;
+                if (site.store == Store::f32_round_bf16) {
+                    const unsigned n4 = seg.outputs / 4U;
+                    round_f32_to_bf16_in_f32_kernel<<<dim3((n4 + 255U) / 256U, m), 256, 0, stream>>>(
+                        dst, seg.output_stride, m, seg.outputs);
+                }
+            } else if (site.store == Store::bf16_gated) {
+                float* tmp = st.ensure_tmp(static_cast<std::size_t>(m) * seg.outputs);
+                if (!tmp) return false;
+                if (!st.gemm(stream, w_bf16[i], X, ldX, tmp, seg.outputs, CUDA_R_32F, m, seg.outputs, site.width))
+                    return false;
+                auto* dst = static_cast<std::uint16_t*>(seg.output) + static_cast<std::size_t>(r0) * seg.output_stride;
+                const float* gate = site.gate + static_cast<std::size_t>(r0) * site.gate_stride;
+                gate_f32_to_bf16_kernel<<<dim3((seg.outputs + 255U) / 256U, m), 256, 0, stream>>>(
+                    tmp, seg.outputs, gate, site.gate_stride, dst, seg.output_stride, m, seg.outputs);
+            } else {
+                return false;
+            }
+        }
+    }
+    static bool logged = false;
+    if (!logged) {
+        std::fprintf(stderr, "dense_lt: ACTIVE rows=%u width=%u segs=%u\n", rows, site.width, site.segments);
+        logged = true;
+    }
+    return true;
+}
+
+}  // namespace dense_lt
+#endif
+
 cudaError_t quantize_project(cudaStream_t stream, const Site& site, std::uint32_t rows, Input type, const void* input,
                              std::uint64_t input_stride, std::int8_t* codes, float* deltas, std::uint32_t pitch) {
+#if defined(STRIX_QWEN_CUDA_HAS_CUBLASLT) && !defined(__HIPCC__)
+    if (dense_lt::try_quantize_project(stream, site, rows, type, input, input_stride)) return cudaGetLastError();
+#endif
     const cudaError_t e = quantize(stream, rows, site.width, type, input, input_stride, codes, deltas, pitch);
     return e != cudaSuccess ? e : project(stream, site, rows, codes, deltas, pitch);
 }
