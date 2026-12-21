@@ -187,7 +187,7 @@ Selected measured results on Strix Halo (HIP, factory power limits, USB4 pairs) 
 NVIDIA RTX PRO 6000 (CUDA, 522 W power limit) from the 2026-11-30 campaign. Rates are workload-specific. C1 is one
 client, C8 is eight concurrent clients.
 
-### Latest verified highlights (2026-12-20, `main` @ `03b6a5165f` + `TierStream` @ `c7c3c24`)
+### Latest verified highlights (2026-12-21, `main` + `TierStream` @ `9aad974`)
 
 All rows below are measured on real hardware with exact parity checks and clean USB4 integrity (zero weight changes).
 
