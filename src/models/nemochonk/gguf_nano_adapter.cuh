@@ -720,63 +720,53 @@ __global__ void bf16_to_iu4_g64_soa_cuda_kernel(const std::uint16_t *__restrict_
     }
 }
 
-// Fast vectorized on-the-fly dequant -> BF16 scratch for prefill (T > 8) cublasGemmEx BF16 Tensor Cores
+// Fast coalesced vectorized on-the-fly dequant -> BF16 scratch for prefill (T > 8) cublasGemmEx BF16 Tensor Cores
+// 4 threads per 32-weight Q8_0 block: each thread reads 8 int8 (uint2) and stores 8 BF16 (uint4) coalesced.
 __global__ void dequant_q8_0_soa_to_bf16_cuda_kernel(const std::int8_t *__restrict__ codes,
                                                      const std::uint16_t *__restrict__ scales,
                                                      std::uint16_t *__restrict__ dst,
                                                      size_t n_blocks) {
-    const size_t b = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t tid = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t b = tid >> 2U;
     if (b >= n_blocks) return;
     const float d = cuda_f16_bits_to_f32(__ldg(scales + b));
-    const uint4 *c4 = reinterpret_cast<const uint4 *>(codes + b * 32U);
-    uint4 *o4 = reinterpret_cast<uint4 *>(dst + b * 32U);
-#pragma unroll
-    for (unsigned half = 0; half < 2U; ++half) {
-        const uint4 cv = __ldg(c4 + half);
-        const std::uint32_t words[4] = {cv.x, cv.y, cv.z, cv.w};
-        uint4 out[2];
-#pragma unroll
-        for (int wi = 0; wi < 4; ++wi) {
-            const float4 f = cuda_decode_i8x4(words[wi]);
-            const std::uint32_t lo = std::uint32_t(f32_to_bf16_rne(d * f.x)) |
-                                     (std::uint32_t(f32_to_bf16_rne(d * f.y)) << 16U);
-            const std::uint32_t hi = std::uint32_t(f32_to_bf16_rne(d * f.z)) |
-                                     (std::uint32_t(f32_to_bf16_rne(d * f.w)) << 16U);
-            if (wi == 0) { out[0].x = lo; out[0].y = hi; }
-            else if (wi == 1) { out[0].z = lo; out[0].w = hi; }
-            else if (wi == 2) { out[1].x = lo; out[1].y = hi; }
-            else { out[1].z = lo; out[1].w = hi; }
-        }
-        o4[half * 2U + 0U] = out[0];
-        o4[half * 2U + 1U] = out[1];
-    }
+    const uint2 cv = __ldg(reinterpret_cast<const uint2 *>(codes) + tid);
+    const float4 f0 = cuda_decode_i8x4(cv.x);
+    const float4 f1 = cuda_decode_i8x4(cv.y);
+    uint4 ov;
+    const __nv_bfloat162 b0 = __float22bfloat162_rn(make_float2(d * f0.x, d * f0.y));
+    const __nv_bfloat162 b1 = __float22bfloat162_rn(make_float2(d * f0.z, d * f0.w));
+    const __nv_bfloat162 b2 = __float22bfloat162_rn(make_float2(d * f1.x, d * f1.y));
+    const __nv_bfloat162 b3 = __float22bfloat162_rn(make_float2(d * f1.z, d * f1.w));
+    ov.x = *reinterpret_cast<const std::uint32_t *>(&b0);
+    ov.y = *reinterpret_cast<const std::uint32_t *>(&b1);
+    ov.z = *reinterpret_cast<const std::uint32_t *>(&b2);
+    ov.w = *reinterpret_cast<const std::uint32_t *>(&b3);
+    reinterpret_cast<uint4 *>(dst)[tid] = ov;
 }
 
+// 8 threads per 64-weight IU4 group: each thread reads 8 nibbles (uint32_t) and stores 8 BF16 (uint4) coalesced.
 __global__ void dequant_iu4_g64_soa_to_bf16_cuda_kernel(const std::uint8_t *__restrict__ packed,
                                                         const std::uint16_t *__restrict__ scales,
                                                         std::uint16_t *__restrict__ dst,
                                                         size_t n_groups) {
-    const size_t g = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t tid = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t g = tid >> 3U;
     if (g >= n_groups) return;
     const float d = cuda_f16_bits_to_f32(__ldg(scales + g));
-    const uint4 *p4 = reinterpret_cast<const uint4 *>(packed + g * 32U);
-    uint4 *o4 = reinterpret_cast<uint4 *>(dst + g * 64U);
-#pragma unroll
-    for (unsigned half = 0; half < 2U; ++half) {
-        const uint4 pv = __ldg(p4 + half);
-        const std::uint32_t words[4] = {pv.x, pv.y, pv.z, pv.w};
-#pragma unroll
-        for (int wi = 0; wi < 4; ++wi) {
-            float4 fa, fb;
-            cuda_decode_i4x8(words[wi], fa, fb);
-            uint4 ov;
-            ov.x = std::uint32_t(f32_to_bf16_rne(d * fa.x)) | (std::uint32_t(f32_to_bf16_rne(d * fa.y)) << 16U);
-            ov.y = std::uint32_t(f32_to_bf16_rne(d * fa.z)) | (std::uint32_t(f32_to_bf16_rne(d * fa.w)) << 16U);
-            ov.z = std::uint32_t(f32_to_bf16_rne(d * fb.x)) | (std::uint32_t(f32_to_bf16_rne(d * fb.y)) << 16U);
-            ov.w = std::uint32_t(f32_to_bf16_rne(d * fb.z)) | (std::uint32_t(f32_to_bf16_rne(d * fb.w)) << 16U);
-            o4[half * 4U + wi] = ov;
-        }
-    }
+    const std::uint32_t word = __ldg(reinterpret_cast<const std::uint32_t *>(packed) + tid);
+    float4 fa, fb;
+    cuda_decode_i4x8(word, fa, fb);
+    uint4 ov;
+    const __nv_bfloat162 b0 = __float22bfloat162_rn(make_float2(d * fa.x, d * fa.y));
+    const __nv_bfloat162 b1 = __float22bfloat162_rn(make_float2(d * fa.z, d * fa.w));
+    const __nv_bfloat162 b2 = __float22bfloat162_rn(make_float2(d * fb.x, d * fb.y));
+    const __nv_bfloat162 b3 = __float22bfloat162_rn(make_float2(d * fb.z, d * fb.w));
+    ov.x = *reinterpret_cast<const std::uint32_t *>(&b0);
+    ov.y = *reinterpret_cast<const std::uint32_t *>(&b1);
+    ov.z = *reinterpret_cast<const std::uint32_t *>(&b2);
+    ov.w = *reinterpret_cast<const std::uint32_t *>(&b3);
+    reinterpret_cast<uint4 *>(dst)[tid] = ov;
 }
 
 // Helper: compute dot product of one Q8_0_SOA row against BM tokens
@@ -4005,43 +3995,45 @@ __global__ void attn_cache_append_batch_dev_kernel(Byte *__restrict__ kv, float 
 }
 
 // Tiled MQA online-softmax prefill attention (d == 256, kv_heads == 1, attn_heads == 16):
-// All 16 heads x BT=2 tokens (32 queries) share the SAME K/V tile loaded cooperatively into smem!
-// 32x less global KV memory traffic & 32x fewer E4M3 dequants vs per-head scanning.
-// Grid: (1, ceil(T / 2)), Block: 512 (16 warps, 1 head per warp, 2 tokens per warp).
+// All 16 heads x BT=4 tokens (64 queries) share the SAME K/V tile loaded cooperatively into smem!
+// 64x less global KV memory traffic & 64x fewer E4M3 dequants vs per-head scanning (2x fewer than BT=2).
+// Grid: (1, ceil(T / 4)), Block: 512 (16 warps, 1 head per warp, 4 tokens per warp).
 __global__ void attn_prefill_dense_mqa_tiled_kernel(const Byte *__restrict__ kv,
                                                     const float *__restrict__ kv_scales,
                                                     const float *__restrict__ q_b,
                                                     float *__restrict__ out_b,
                                                     const unsigned *__restrict__ d_pos0,
                                                     unsigned T, unsigned attn_heads) {
-    constexpr unsigned D = 256, D_GROUPS = 2, BK = 16;
+    constexpr unsigned D = 256, D_GROUPS = 2, BK = 16, BT = 4;
     __shared__ float s_k[BK][D];
     __shared__ float s_v[BK][D];
 
-    const unsigned tok0 = blockIdx.y * 2U, tid = threadIdx.x;
+    const unsigned tok0 = blockIdx.y * BT, tid = threadIdx.x;
     const unsigned h = tid >> 5, lane = tid & 31U;
-    const bool has_t1 = (tok0 + 1U < T);
     const unsigned pos0 = *d_pos0;
+    const unsigned t_cnt = (tok0 < T) ? min(BT, T - tok0) : 0U;
+    if (t_cnt == 0U) return;
     const unsigned n0 = pos0 + tok0 + 1U;
-    const unsigned n1 = has_t1 ? (n0 + 1U) : n0;
-    const unsigned n_max = n1;
+    const unsigned n_max = n0 + (t_cnt - 1U);
     const float inv_sqrt_d = rsqrtf(float(D));
 
-    const float *q0 = q_b + size_t(tok0) * attn_heads * D + h * D;
-    const float *q1 = has_t1 ? (q0 + size_t(attn_heads) * D) : q0;
-    float qv0[8], qv1[8], ov0[8]{}, ov1[8]{};
+    float qv[BT][8], ov[BT][8]{};
+    float m[BT], l[BT];
 #pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        const unsigned col = lane + k * 32U;
-        qv0[k] = q0[col];
-        qv1[k] = has_t1 ? q1[col] : 0.f;
+    for (unsigned b = 0; b < BT; ++b) {
+        m[b] = -sf::u2f(0x7f800000U);
+        l[b] = 0.f;
+        const bool valid = (b < t_cnt);
+        const float *qb = q_b + size_t(tok0 + (valid ? b : 0U)) * attn_heads * D + h * D;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            qv[b][k] = valid ? qb[lane + k * 32U] : 0.f;
+        }
     }
-    float m0 = -sf::u2f(0x7f800000U), l0 = 0.f;
-    float m1 = -sf::u2f(0x7f800000U), l1 = 0.f;
 
     for (unsigned t0 = 0; t0 < n_max; t0 += BK) {
         const unsigned cnt = min(BK, n_max - t0);
-        // 512 threads load & dequantize cnt rows of K and V into shared memory (only 8 elems/thread!)
+        // 512 threads load & dequantize cnt rows of K and V into shared memory
         for (unsigned idx = tid; idx < cnt * D; idx += 512U) {
             const unsigned r = idx >> 8;
             const unsigned col = idx & 255U;
@@ -4054,69 +4046,67 @@ __global__ void attn_prefill_dense_mqa_tiled_kernel(const Byte *__restrict__ kv,
         }
         __syncthreads();
         const unsigned cnt0 = (t0 < n0) ? min(BK, n0 - t0) : 0U;
-        if (cnt0 == BK && has_t1) {
+        if (cnt0 == BK && t_cnt == BT) {
             // Fast branchless full non-causal tile (~99% of iterations!)
 #pragma unroll 4
             for (unsigned r = 0; r < BK; ++r) {
-                float dot0 = 0.f, dot1 = 0.f;
+                float dot[BT]{};
 #pragma unroll
                 for (int k = 0; k < 8; ++k) {
                     const float kv_val = s_k[r][lane + k * 32U];
-                    dot0 = fmaf(qv0[k], kv_val, dot0);
-                    dot1 = fmaf(qv1[k], kv_val, dot1);
+#pragma unroll
+                    for (unsigned b = 0; b < BT; ++b) dot[b] = fmaf(qv[b][k], kv_val, dot[b]);
                 }
-                const float sc0 = warp_allreduce_sum32(dot0) * inv_sqrt_d;
-                const float sc1 = warp_allreduce_sum32(dot1) * inv_sqrt_d;
-                const float nm0 = fmaxf(m0, sc0), nm1 = fmaxf(m1, sc1);
-                const float a0 = __expf(m0 - nm0), b0 = __expf(sc0 - nm0);
-                const float a1 = __expf(m1 - nm1), b1 = __expf(sc1 - nm1);
+                float a[BT], bsc[BT];
+#pragma unroll
+                for (unsigned b = 0; b < BT; ++b) {
+                    const float sc = warp_allreduce_sum32(dot[b]) * inv_sqrt_d;
+                    const float nm = fmaxf(m[b], sc);
+                    a[b] = __expf(m[b] - nm);
+                    bsc[b] = __expf(sc - nm);
+                    l[b] = l[b] * a[b] + bsc[b];
+                    m[b] = nm;
+                }
 #pragma unroll
                 for (int k = 0; k < 8; ++k) {
                     const float vv = s_v[r][lane + k * 32U];
-                    ov0[k] = fmaf(ov0[k], a0, b0 * vv);
-                    ov1[k] = fmaf(ov1[k], a1, b1 * vv);
+#pragma unroll
+                    for (unsigned b = 0; b < BT; ++b) ov[b][k] = fmaf(ov[b][k], a[b], bsc[b] * vv);
                 }
-                l0 = l0 * a0 + b0; m0 = nm0;
-                l1 = l1 * a1 + b1; m1 = nm1;
             }
         } else {
             for (unsigned r = 0; r < cnt; ++r) {
-                float dot0 = 0.f, dot1 = 0.f;
+                float dot[BT]{};
 #pragma unroll
                 for (int k = 0; k < 8; ++k) {
                     const float kv_val = s_k[r][lane + k * 32U];
-                    dot0 = fmaf(qv0[k], kv_val, dot0);
-                    dot1 = fmaf(qv1[k], kv_val, dot1);
-                }
-                const float sc0 = warp_allreduce_sum32(dot0) * inv_sqrt_d;
-                const float sc1 = warp_allreduce_sum32(dot1) * inv_sqrt_d;
-                if (r < cnt0) {
-                    const float nm0 = fmaxf(m0, sc0);
-                    const float a0 = __expf(m0 - nm0), b0 = __expf(sc0 - nm0);
 #pragma unroll
-                    for (int k = 0; k < 8; ++k) ov0[k] = fmaf(ov0[k], a0, b0 * s_v[r][lane + k * 32U]);
-                    l0 = l0 * a0 + b0; m0 = nm0;
+                    for (unsigned b = 0; b < BT; ++b) dot[b] = fmaf(qv[b][k], kv_val, dot[b]);
                 }
-                if (has_t1) {
-                    const float nm1 = fmaxf(m1, sc1);
-                    const float a1 = __expf(m1 - nm1), b1 = __expf(sc1 - nm1);
 #pragma unroll
-                    for (int k = 0; k < 8; ++k) ov1[k] = fmaf(ov1[k], a1, b1 * s_v[r][lane + k * 32U]);
-                    l1 = l1 * a1 + b1; m1 = nm1;
+                for (unsigned b = 0; b < BT; ++b) {
+                    const float sc = warp_allreduce_sum32(dot[b]) * inv_sqrt_d;
+                    if (b < t_cnt && (t0 + r) < (n0 + b)) {
+                        const float nm = fmaxf(m[b], sc);
+                        const float ab = __expf(m[b] - nm), bb = __expf(sc - nm);
+#pragma unroll
+                        for (int k = 0; k < 8; ++k) ov[b][k] = fmaf(ov[b][k], ab, bb * s_v[r][lane + k * 32U]);
+                        l[b] = l[b] * ab + bb;
+                        m[b] = nm;
+                    }
                 }
             }
         }
         __syncthreads();
     }
-    float *o0 = out_b + size_t(tok0) * attn_heads * D + h * D;
-    const float inv_l0 = 1.f / l0;
 #pragma unroll
-    for (int k = 0; k < 8; ++k) o0[lane + k * 32U] = ov0[k] * inv_l0;
-    if (has_t1) {
-        float *o1 = o0 + size_t(attn_heads) * D;
-        const float inv_l1 = 1.f / l1;
+    for (unsigned b = 0; b < BT; ++b) {
+        if (b < t_cnt) {
+            float *ob = out_b + size_t(tok0 + b) * attn_heads * D + h * D;
+            const float inv_l = 1.f / l[b];
 #pragma unroll
-        for (int k = 0; k < 8; ++k) o1[lane + k * 32U] = ov1[k] * inv_l1;
+            for (int k = 0; k < 8; ++k) ob[lane + k * 32U] = ov[b][k] * inv_l;
+        }
     }
 }
 
@@ -4885,8 +4875,12 @@ struct MtpDrafter {
                 static_cast<const std::uint8_t *>(w), x, y, k, rows, clamp);
         else if (t == GgmlType::IU4_G64_SOA) {
             const unsigned smem = iu4_h2_smem_bytes(1U, k);
-            matmat_iu4_g64_soa_cuda_kernel<8, 1><<<(rows + 7) / 8, 256, smem, stream>>>(
-                static_cast<const std::uint8_t *>(w), x, y, k, rows, clamp);
+            if (rows > 4096U)
+                matmat_iu4_g64_soa_cuda_kernel<16, 1><<<(rows + 15) / 16, 512, smem, stream>>>(
+                    static_cast<const std::uint8_t *>(w), x, y, k, rows, clamp);
+            else
+                matmat_iu4_g64_soa_cuda_kernel<8, 1><<<(rows + 7) / 8, 256, smem, stream>>>(
+                    static_cast<const std::uint8_t *>(w), x, y, k, rows, clamp);
         }
 #endif
         else if (t == GgmlType::F32)
@@ -5505,7 +5499,7 @@ struct NanoRunner {
                         reinterpret_cast<const std::uint16_t *>(bytes + need),
                         pf.w_bf16_tmp->p, n_blocks);
 #else
-                    dequant_q8_0_soa_to_bf16_cuda_kernel<<<unsigned((n_blocks + 255U) / 256U), 256, 0, stream>>>(
+                    dequant_q8_0_soa_to_bf16_cuda_kernel<<<unsigned((n_blocks + 63U) / 64U), 256, 0, stream>>>(
                         reinterpret_cast<const std::int8_t *>(bytes),
                         reinterpret_cast<const std::uint16_t *>(bytes + need),
                         pf.w_bf16_tmp->p, n_blocks);
@@ -5518,7 +5512,7 @@ struct NanoRunner {
                         bytes, reinterpret_cast<const std::uint16_t *>(bytes + need / 2U),
                         pf.w_bf16_tmp->p, n_groups);
 #else
-                    dequant_iu4_g64_soa_to_bf16_cuda_kernel<<<unsigned((n_groups + 255U) / 256U), 256, 0, stream>>>(
+                    dequant_iu4_g64_soa_to_bf16_cuda_kernel<<<unsigned((n_groups + 31U) / 32U), 256, 0, stream>>>(
                         bytes, reinterpret_cast<const std::uint16_t *>(bytes + need / 2U),
                         pf.w_bf16_tmp->p, n_groups);
 #endif
@@ -5630,16 +5624,16 @@ struct NanoRunner {
                     static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
             } else {
                 if (T == 1)
-                    matmat_iu4_g64_soa_cuda_kernel<8, 1><<<(rows + 7) / 8, 256, smem_for(1), stream>>>(
+                    matmat_iu4_g64_soa_cuda_kernel<16, 1><<<(rows + 15) / 16, 512, smem_for(1), stream>>>(
                         static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
                 else if (T == 2)
-                    matmat_iu4_g64_soa_cuda_kernel<8, 2><<<(rows + 7) / 8, 256, smem_for(2), stream>>>(
+                    matmat_iu4_g64_soa_cuda_kernel<16, 2><<<(rows + 15) / 16, 512, smem_for(2), stream>>>(
                         static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
                 else if (T == 3)
-                    matmat_iu4_g64_soa_cuda_kernel<8, 3><<<(rows + 7) / 8, 256, smem_for(3), stream>>>(
+                    matmat_iu4_g64_soa_cuda_kernel<16, 3><<<(rows + 15) / 16, 512, smem_for(3), stream>>>(
                         static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
                 else if (T == 4)
-                    matmat_iu4_g64_soa_cuda_kernel<8, 4><<<(rows + 7) / 8, 256, smem_for(4), stream>>>(
+                    matmat_iu4_g64_soa_cuda_kernel<16, 4><<<(rows + 15) / 16, 512, smem_for(4), stream>>>(
                         static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
                 else {
                     const unsigned s1 = smem_for(1);
@@ -5722,7 +5716,7 @@ struct NanoRunner {
                     pf.x->p, cfg.hidden);
 #else
                 const unsigned h2_smem = iu4_h2_smem_bytes(1U, cfg.hidden);
-                matmat_soa_gdp6_cuda_kernel<true, 8, 1><<<(tot_r + 7) / 8, 256, h2_smem, stream>>>(
+                matmat_soa_gdp6_cuda_kernel<true, 16, 1><<<(tot_r + 15) / 16, 512, h2_smem, stream>>>(
                     tq.dev->p, pf.gdp_q->p, rq,
                     store.req(p + "attn_k.weight").dev->p, pf.gdp_k->p, rk,
                     store.req(p + "attn_v.weight").dev->p, pf.gdp_v->p, rv,
@@ -5799,7 +5793,8 @@ struct NanoRunner {
                 const bool is_iu4 = (tq.dtype == GgmlType::IU4_G64_SOA);
                 auto launch = [&](auto iu4_tag, auto bm_tag) {
                     const unsigned h2_smem = decltype(iu4_tag)::value ? iu4_h2_smem_bytes(T, cfg.hidden) : 0U;
-                    matmat_soa_gdp6_cuda_kernel<decltype(iu4_tag)::value, 8, decltype(bm_tag)::value><<<(tot_r + 7) / 8, 256, h2_smem, stream>>>(
+                    constexpr int kRpb = decltype(iu4_tag)::value ? 16 : 8;
+                    matmat_soa_gdp6_cuda_kernel<decltype(iu4_tag)::value, kRpb, decltype(bm_tag)::value><<<(tot_r + kRpb - 1) / kRpb, kRpb * 32, h2_smem, stream>>>(
                         tq.dev->p, pf.gdp_q->p, rq,
                         store.req(p + "attn_k.weight").dev->p, pf.gdp_k->p, rk,
                         store.req(p + "attn_v.weight").dev->p, pf.gdp_v->p, rv,
@@ -5970,7 +5965,8 @@ struct NanoRunner {
                 const bool is_iu4 = (tq.dtype == GgmlType::IU4_G64_SOA);
                 auto launch = [&](auto iu4_tag, auto bm_tag) {
                     const unsigned h2_smem = decltype(iu4_tag)::value ? iu4_h2_smem_bytes(T, cfg.hidden) : 0U;
-                    matmat_soa_attn4_cuda_kernel<decltype(iu4_tag)::value, 8, decltype(bm_tag)::value><<<(rq + rk + rv + ri + 7) / 8, 256, h2_smem, stream>>>(
+                    constexpr int kRpb = decltype(iu4_tag)::value ? 16 : 8;
+                    matmat_soa_attn4_cuda_kernel<decltype(iu4_tag)::value, kRpb, decltype(bm_tag)::value><<<(rq + rk + rv + ri + kRpb - 1) / kRpb, kRpb * 32, h2_smem, stream>>>(
                         tq.dev->p, pf.attn_q->p, rq,
                         store.req(p + "attn_k.weight").dev->p, pf.attn_k->p, rk,
                         store.req(p + "attn_v.weight").dev->p, pf.attn_v->p, rv,
@@ -6026,7 +6022,7 @@ struct NanoRunner {
         pf_prof.attn_kv_ms += prof_mark();
         prof_dec_mark(&dec_prof.attn_kv_ms);
         if (ac.d == 256U && cfg.attn_heads == 16U && T >= 16U) {
-            attn_prefill_dense_mqa_tiled_kernel<<<dim3(1, (T + 1U) / 2U), 512, 0, stream>>>(
+            attn_prefill_dense_mqa_tiled_kernel<<<dim3(1, (T + 3U) / 4U), 512, 0, stream>>>(
                 ac.kv.p, ac.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, T, cfg.attn_heads);
         } else {
             attn_prefill_dense_batch_dev_kernel<<<dim3(cfg.attn_heads, T), 256, ac.d * sizeof(float), stream>>>(
@@ -6675,6 +6671,7 @@ inline int run_main(int argc, char **argv) {
         if (!screen_bits_set) screen_bits = 6; // 128/128 bit-exact vs bf16
 #else
         if (!screened_bits_set) screened_bits = 8;
+        if (!draft_fmt_set && !mtp_path.empty()) draft_fmt = DenseFmt::IU4; // 128/128 exact vs K=0
 #endif
         if (!mtp_draft_set && !mtp_path.empty()) mtp_draft = 1;
     } else if (profile == "turbo") {
@@ -6682,6 +6679,8 @@ inline int run_main(int argc, char **argv) {
         if (!head_fmt_set) head_fmt = HeadFmt::IU4;
 #ifdef __HIPCC__
         if (!mtp_draft_set && !mtp_path.empty()) mtp_draft = 1; // 60.61 tok/s on 1x Strix Halo
+#else
+        if (!draft_fmt_set && !mtp_path.empty()) draft_fmt = DenseFmt::IU4; // 128/128 exact vs K=0
 #endif
     } else {
         throw std::invalid_argument("invalid --profile (expected exact|fast|turbo): " + profile);
