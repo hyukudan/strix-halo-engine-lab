@@ -135,10 +135,118 @@ struct DevBuf {
 
 struct Bf16Mat {
     DevBuf<std::uint16_t> w;
+    DevBuf<std::uint8_t> iu4_q;    // [rows * (cols/64) * 32] packed uint4 nibbles
+    DevBuf<std::uint32_t> iu4_dm;  // [rows * (cols/64)] packed (bf16_scale << 16) | bf16_lo
     unsigned rows = 0;
     unsigned cols = 0;
-    std::size_t bytes() const { return w.count * sizeof(std::uint16_t); }
+    bool is_iu4 = false;
+    std::size_t bytes() const {
+        return is_iu4
+            ? (iu4_q.count * sizeof(std::uint8_t) + iu4_dm.count * sizeof(std::uint32_t))
+            : (w.count * sizeof(std::uint16_t));
+    }
 };
+
+// ---------------------------------------------------------------------------
+// IU4 group-64 quantization (32B nibbles + 4B (bf16_lo, bf16_scale) per 64 weights)
+// Compression vs BF16: 0.5625 / 2.0 = 3.556x (~22.6 GiB VRAM freed on Flash-422B).
+// ---------------------------------------------------------------------------
+static constexpr unsigned kIu4Group = 64U;
+
+__device__ __forceinline__ float bf16_lo(std::uint32_t u) { return __uint_as_float(u << 16U); }
+__device__ __forceinline__ float bf16_hi(std::uint32_t u) { return __uint_as_float(u & 0xFFFF0000U); }
+
+__global__ void bf16_to_iu4_g64_kernel(const std::uint16_t *__restrict__ src,
+                                       std::uint8_t *__restrict__ dst_q,
+                                       std::uint32_t *__restrict__ dst_dm,
+                                       std::size_t n_groups) {
+    const std::size_t g = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (g >= n_groups) return;
+    const __nv_bfloat16 *x = reinterpret_cast<const __nv_bfloat16 *>(src) + g * kIu4Group;
+    float lo = __bfloat162float(x[0]);
+    float hi = lo;
+    for (unsigned i = 1; i < kIu4Group; ++i) {
+        const float v = __bfloat162float(x[i]);
+        lo = fminf(lo, v);
+        hi = fmaxf(hi, v);
+    }
+    const __nv_bfloat16 bf_lo = __float2bfloat16_rn(lo);
+    const float lo_q = __bfloat162float(bf_lo);
+    const float span = hi - lo_q;
+    const float sc = span > 0.0f ? (span / 15.0f) : 0.0f;
+    const __nv_bfloat16 bf_sc = __float2bfloat16_rn(sc);
+    const float sc_q = __bfloat162float(bf_sc);
+    const float inv_sc = sc_q > 0.0f ? (1.0f / sc_q) : 0.0f;
+    const std::uint32_t lo_u = std::uint32_t(*reinterpret_cast<const std::uint16_t *>(&bf_lo));
+    const std::uint32_t sc_u = std::uint32_t(*reinterpret_cast<const std::uint16_t *>(&bf_sc));
+    dst_dm[g] = lo_u | (sc_u << 16U);
+    std::uint8_t *q = dst_q + g * 32U;
+    for (unsigned i = 0; i < 32U; ++i) {
+        const float v0 = __bfloat162float(x[i * 2U]);
+        const float v1 = __bfloat162float(x[i * 2U + 1U]);
+        const int q0 = sc_q > 0.0f ? max(0, min(15, __float2int_rn((v0 - lo_q) * inv_sc))) : 0;
+        const int q1 = sc_q > 0.0f ? max(0, min(15, __float2int_rn((v1 - lo_q) * inv_sc))) : 0;
+        q[i] = std::uint8_t((q0 & 0x0F) | ((q1 & 0x0F) << 4U));
+    }
+}
+
+__global__ void dequant_iu4_g64_to_bf16_kernel(const std::uint8_t *__restrict__ src_q,
+                                               const std::uint32_t *__restrict__ src_dm,
+                                               __nv_bfloat16 *__restrict__ dst,
+                                               std::size_t n_groups) {
+    const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t g = idx >> 5U;
+    if (g >= n_groups) return;
+    const std::uint32_t dm = __ldg(src_dm + g);
+    const float lo = bf16_lo(dm);
+    const float sc = bf16_hi(dm);
+    const std::uint8_t byte = __ldg(src_q + idx);
+    const float v0 = fmaf(float(byte & 0x0FU), sc, lo);
+    const float v1 = fmaf(float(byte >> 4U), sc, lo);
+    reinterpret_cast<__nv_bfloat162 *>(dst)[idx] = __floats2bfloat162_rn(v0, v1);
+}
+
+__device__ __forceinline__ float dot_iu4_g64_row_warp(const std::uint8_t *__restrict__ row_q,
+                                                      const std::uint32_t *__restrict__ row_dm,
+                                                      const float *__restrict__ X,
+                                                      unsigned n_grp,
+                                                      unsigned lane) {
+    float acc = 0.0f;
+    const uint4 *q4 = reinterpret_cast<const uint4 *>(row_q);
+    const float4 *x4 = reinterpret_cast<const float4 *>(X);
+    for (unsigned g = lane; g < n_grp; g += 32U) {
+        const std::uint32_t dm = __ldg(row_dm + g);
+        const float lo = bf16_lo(dm);
+        const float sc = bf16_hi(dm);
+        const uint4 w0 = __ldg(q4 + (g << 1U));
+        const uint4 w1 = __ldg(q4 + (g << 1U) + 1U);
+        const unsigned xb = g << 4U; // 64 floats = 16 float4
+        float qx = 0.0f, sx = 0.0f;
+        auto acc_u32 = [&](std::uint32_t u, unsigned off) {
+            const float4 a = __ldg(x4 + xb + off);
+            const float4 b = __ldg(x4 + xb + off + 1U);
+            sx += a.x + a.y + a.z + a.w + b.x + b.y + b.z + b.w;
+            qx = fmaf(float(u & 0xFU), a.x, qx);
+            qx = fmaf(float((u >> 4U) & 0xFU), a.y, qx);
+            qx = fmaf(float((u >> 8U) & 0xFU), a.z, qx);
+            qx = fmaf(float((u >> 12U) & 0xFU), a.w, qx);
+            qx = fmaf(float((u >> 16U) & 0xFU), b.x, qx);
+            qx = fmaf(float((u >> 20U) & 0xFU), b.y, qx);
+            qx = fmaf(float((u >> 24U) & 0xFU), b.z, qx);
+            qx = fmaf(float((u >> 28U) & 0xFU), b.w, qx);
+        };
+        acc_u32(w0.x, 0U);
+        acc_u32(w0.y, 2U);
+        acc_u32(w0.z, 4U);
+        acc_u32(w0.w, 6U);
+        acc_u32(w1.x, 8U);
+        acc_u32(w1.y, 10U);
+        acc_u32(w1.z, 12U);
+        acc_u32(w1.w, 14U);
+        acc = fmaf(lo, sx, fmaf(sc, qx, acc));
+    }
+    return acc;
+}
 
 struct ReadCoeff {
     float w0, w1, w2;
@@ -175,9 +283,6 @@ __device__ __forceinline__ float warp_sum32(float v) {
         v += __shfl_xor_sync(0xffffffffU, v, offset);
     return v;
 }
-
-__device__ __forceinline__ float bf16_lo(std::uint32_t u) { return __uint_as_float(u << 16U); }
-__device__ __forceinline__ float bf16_hi(std::uint32_t u) { return __uint_as_float(u & 0xFFFF0000U); }
 
 __device__ __forceinline__ float apply_sq_clamp(float v, float clamp) {
     if (clamp >= 0.0f) {
@@ -358,6 +463,168 @@ __global__ void matvec_bf16_kernel(const std::uint16_t *__restrict__ W,
     sum = warp_sum32(sum);
     if (lane == 0)
         Y[r] = apply_sq_clamp(sum, clamp);
+}
+
+template <int RPB = 4>
+__global__ void matvec_iu4_g64_kernel(const std::uint8_t *__restrict__ Wq,
+                                      const std::uint32_t *__restrict__ Wdm,
+                                      const float *__restrict__ X,
+                                      float *__restrict__ Y,
+                                      unsigned k, unsigned rows, float clamp) {
+    const unsigned wid = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned r = blockIdx.x * RPB + wid;
+    if (r >= rows) return;
+    const unsigned n_grp = k >> 6U;
+    const float sum = warp_sum32(dot_iu4_g64_row_warp(
+        Wq + std::size_t(r) * (n_grp * 32U),
+        Wdm + std::size_t(r) * n_grp,
+        X, n_grp, lane));
+    if (lane == 0)
+        Y[r] = apply_sq_clamp(sum, clamp);
+}
+
+template <int RPB = 4>
+__global__ void lm_head_argmax_iu4_g64_s1(const std::uint8_t *__restrict__ Wq,
+                                          const std::uint32_t *__restrict__ Wdm,
+                                          const float *__restrict__ X,
+                                          float *__restrict__ block_val,
+                                          unsigned *__restrict__ block_idx,
+                                          unsigned k, unsigned vocab) {
+    const unsigned wid = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned r = blockIdx.x * RPB + wid;
+    float best_v = -INFINITY;
+    unsigned best_i = 0;
+    if (r < vocab) {
+        const unsigned n_grp = k >> 6U;
+        const float v = warp_sum32(dot_iu4_g64_row_warp(
+            Wq + std::size_t(r) * (n_grp * 32U),
+            Wdm + std::size_t(r) * n_grp,
+            X, n_grp, lane));
+        if (lane == 0) {
+            best_v = v;
+            best_i = r;
+        }
+    }
+    __shared__ float sv[RPB];
+    __shared__ unsigned si[RPB];
+    if (lane == 0) {
+        sv[wid] = best_v;
+        si[wid] = best_i;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float bv = sv[0];
+        unsigned bi = si[0];
+        for (int i = 1; i < RPB; ++i) {
+            if (sv[i] > bv || (sv[i] == bv && si[i] < bi)) {
+                bv = sv[i];
+                bi = si[i];
+            }
+        }
+        block_val[blockIdx.x] = bv;
+        block_idx[blockIdx.x] = bi;
+    }
+}
+
+template <int RPB = 4, int MAX_BM = 4>
+__global__ void lm_head_argmax_iu4_g64_batch_s1(const std::uint8_t *__restrict__ Wq,
+                                                const std::uint32_t *__restrict__ Wdm,
+                                                const float *__restrict__ X,
+                                                float *__restrict__ block_val,
+                                                unsigned *__restrict__ block_idx,
+                                                unsigned k, unsigned vocab,
+                                                unsigned bm, unsigned n_blocks) {
+    const unsigned wid = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned r = blockIdx.x * RPB + wid;
+    float best_v[MAX_BM];
+    unsigned best_i[MAX_BM];
+#pragma unroll
+    for (int b = 0; b < MAX_BM; ++b) {
+        best_v[b] = -INFINITY;
+        best_i[b] = 0;
+    }
+    if (r < vocab) {
+        const unsigned n_grp = k >> 6U;
+        const uint4 *q4 = reinterpret_cast<const uint4 *>(Wq + std::size_t(r) * (n_grp * 32U));
+        const std::uint32_t *row_dm = Wdm + std::size_t(r) * n_grp;
+        float sum[MAX_BM];
+#pragma unroll
+        for (int b = 0; b < MAX_BM; ++b) sum[b] = 0.0f;
+        for (unsigned g = lane; g < n_grp; g += 32U) {
+            const std::uint32_t dm = __ldg(row_dm + g);
+            const float lo = bf16_lo(dm);
+            const float sc = bf16_hi(dm);
+            const uint4 w0 = __ldg(q4 + (g << 1U));
+            const uint4 w1 = __ldg(q4 + (g << 1U) + 1U);
+            const unsigned xb = g << 4U;
+#pragma unroll
+            for (int b = 0; b < MAX_BM; ++b) {
+                if (unsigned(b) < bm) {
+                    const float4 *x4 = reinterpret_cast<const float4 *>(X + std::size_t(b) * k);
+                    float qx = 0.0f, sx = 0.0f;
+                    auto acc_u32 = [&](std::uint32_t u, unsigned off) {
+                        const float4 a = __ldg(x4 + xb + off);
+                        const float4 bb = __ldg(x4 + xb + off + 1U);
+                        sx += a.x + a.y + a.z + a.w + bb.x + bb.y + bb.z + bb.w;
+                        qx = fmaf(float(u & 0xFU), a.x, qx);
+                        qx = fmaf(float((u >> 4U) & 0xFU), a.y, qx);
+                        qx = fmaf(float((u >> 8U) & 0xFU), a.z, qx);
+                        qx = fmaf(float((u >> 12U) & 0xFU), a.w, qx);
+                        qx = fmaf(float((u >> 16U) & 0xFU), bb.x, qx);
+                        qx = fmaf(float((u >> 20U) & 0xFU), bb.y, qx);
+                        qx = fmaf(float((u >> 24U) & 0xFU), bb.z, qx);
+                        qx = fmaf(float((u >> 28U) & 0xFU), bb.w, qx);
+                    };
+                    acc_u32(w0.x, 0U);
+                    acc_u32(w0.y, 2U);
+                    acc_u32(w0.z, 4U);
+                    acc_u32(w0.w, 6U);
+                    acc_u32(w1.x, 8U);
+                    acc_u32(w1.y, 10U);
+                    acc_u32(w1.z, 12U);
+                    acc_u32(w1.w, 14U);
+                    sum[b] = fmaf(lo, sx, fmaf(sc, qx, sum[b]));
+                }
+            }
+        }
+#pragma unroll
+        for (int b = 0; b < MAX_BM; ++b) {
+            if (unsigned(b) < bm) {
+                const float v = warp_sum32(sum[b]);
+                if (lane == 0) {
+                    best_v[b] = v;
+                    best_i[b] = r;
+                }
+            }
+        }
+    }
+    __shared__ float sv[MAX_BM][RPB];
+    __shared__ unsigned si[MAX_BM][RPB];
+    if (lane == 0) {
+#pragma unroll
+        for (int b = 0; b < MAX_BM; ++b) {
+            sv[b][wid] = best_v[b];
+            si[b][wid] = best_i[b];
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (unsigned b = 0; b < bm; ++b) {
+            float bv = sv[b][0];
+            unsigned bi = si[b][0];
+            for (int i = 1; i < RPB; ++i) {
+                if (sv[b][i] > bv || (sv[b][i] == bv && si[b][i] < bi)) {
+                    bv = sv[b][i];
+                    bi = si[b][i];
+                }
+            }
+            block_val[std::size_t(b) * n_blocks + blockIdx.x] = bv;
+            block_idx[std::size_t(b) * n_blocks + blockIdx.x] = bi;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1021,6 +1288,264 @@ __global__ void dsa_attend_selected_kernel(const std::uint8_t *__restrict__ kv,
     }
 }
 
+// IEEE-754 float -> descending monotonic uint32 key (larger float => smaller key, NaN => 0xFFFFFFFF)
+__device__ __forceinline__ std::uint32_t dsa_float_to_desc_key(float f) {
+    if (isnan(f)) return 0xFFFFFFFFU;
+    const std::uint32_t u = __float_as_uint(f);
+    const std::uint32_t mask = (u & 0x80000000U) ? 0xFFFFFFFFU : 0x80000000U;
+    return ~(u ^ mask);
+}
+
+// Tiled batched DSA indexer score kernel: loads/dequantizes BK=16 E4M3 keys once per BQ=8 queries.
+// Exact math matches dsa_index_scores_kernel: sum_h w[h] * max(dot(q_h, k), 0) / sqrt(128 * 8).
+__global__ __launch_bounds__(128) void dsa_index_scores_batch_kernel(
+    const std::uint8_t *__restrict__ keys,
+    const float *__restrict__ scales,
+    const float *__restrict__ q,       // [B, 8, 128]
+    const float *__restrict__ w,       // [B, 8]
+    float *__restrict__ scores,        // [B, score_stride]
+    unsigned base_pos,
+    unsigned n_tok,
+    unsigned max_n,
+    unsigned score_stride) {
+    constexpr unsigned BK = 16U;
+    constexpr unsigned BQ = 8U;
+    constexpr unsigned M = 128U;
+    constexpr unsigned HEADS = 8U;
+
+    __shared__ float s_k[BK][M]; // 8 KiB
+
+    const unsigned tid = threadIdx.x;
+    const unsigned kt = blockIdx.x * BK;
+    const unsigned q0 = blockIdx.y * BQ;
+
+    const unsigned load_k = tid >> 3U;          // 0..15
+    const unsigned load_c = (tid & 7U) << 4U;   // 0,16,...,112
+    const unsigned gk = kt + load_k;
+    if (gk < max_n) {
+        const uint4 kv = *reinterpret_cast<const uint4 *>(keys + std::size_t(gk) * M + load_c);
+        const float sc = scales[gk];
+        auto unpack = [&](std::uint32_t word, float *dst) {
+            dst[0] = sf::e4m3(word & 0xFFU) * sc;
+            dst[1] = sf::e4m3((word >> 8U) & 0xFFU) * sc;
+            dst[2] = sf::e4m3((word >> 16U) & 0xFFU) * sc;
+            dst[3] = sf::e4m3((word >> 24U) & 0xFFU) * sc;
+        };
+        unpack(kv.x, &s_k[load_k][load_c + 0U]);
+        unpack(kv.y, &s_k[load_k][load_c + 4U]);
+        unpack(kv.z, &s_k[load_k][load_c + 8U]);
+        unpack(kv.w, &s_k[load_k][load_c + 12U]);
+    }
+    __syncthreads();
+
+    const unsigned qi = tid >> 4U;   // 0..7
+    const unsigned ki = tid & 15U;   // 0..15
+    const unsigned tok_i = q0 + qi;
+    const unsigned key_pos = kt + ki;
+    if (tok_i >= n_tok || key_pos >= max_n) return;
+    if (key_pos >= base_pos + tok_i + 1U) {
+        scores[std::size_t(tok_i) * score_stride + key_pos] = -INFINITY;
+        return;
+    }
+    const float *qt = q + std::size_t(tok_i) * (HEADS * M);
+    const float *wt = w + std::size_t(tok_i) * HEADS;
+    float sum = 0.0f;
+#pragma unroll
+    for (unsigned h = 0; h < HEADS; ++h) {
+        const float *qh = qt + h * M;
+        float a = 0.0f;
+        for (unsigned j = 0; j < M; ++j)
+            a = fmaf(qh[j], s_k[ki][j], a);
+        sum = fmaf(wt[h], fmaxf(a, 0.0f), sum);
+    }
+    scores[std::size_t(tok_i) * score_stride + key_pos] = sum * 0.03125f; // 1 / sqrt(128 * 8)
+}
+
+// 100% GPU 4-pass 8-bit MSB radix select for top-K (K=2048) per query row.
+// Deterministic lowest-index tie-breaking on threshold matches thrust::stable_sort_by_key.
+template <unsigned K_SEL = 2048U>
+__global__ __launch_bounds__(256) void dsa_topk_batch_kernel(
+    const float *__restrict__ scores,  // [B, score_stride]
+    unsigned *__restrict__ out_ids,    // [B, K_SEL]
+    unsigned base_pos,
+    unsigned score_stride) {
+    const unsigned tok_i = blockIdx.x;
+    const unsigned tid = threadIdx.x;
+    const unsigned n = base_pos + tok_i + 1U;
+    const float *sr = scores + std::size_t(tok_i) * score_stride;
+    unsigned *oi = out_ids + std::size_t(tok_i) * K_SEL;
+
+    __shared__ unsigned s_hist[256];
+    __shared__ unsigned s_warp[8];
+    __shared__ unsigned s_prefix;
+    __shared__ unsigned s_krem;
+    __shared__ unsigned s_cnt;
+
+    if (tid == 0U) {
+        s_prefix = 0U;
+        s_krem = K_SEL;
+    }
+    __syncthreads();
+
+    for (int pass = 0; pass < 4; ++pass) {
+        const unsigned shift = unsigned((3 - pass) * 8);
+        const unsigned mask = (pass == 0) ? 0U : (0xFFFFFFFFU << (shift + 8U));
+        const unsigned pref = s_prefix;
+        s_hist[tid] = 0U;
+        __syncthreads();
+
+        for (unsigned i = tid; i < n; i += 256U) {
+            const std::uint32_t k = dsa_float_to_desc_key(sr[i]);
+            if ((k & mask) == pref)
+                atomicAdd(&s_hist[(k >> shift) & 0xFFU], 1U);
+        }
+        __syncthreads();
+
+        if (tid == 0U) {
+            unsigned rem = s_krem;
+            unsigned chosen = 255U;
+            for (unsigned b = 0U; b < 256U; ++b) {
+                const unsigned c = s_hist[b];
+                if (c >= rem) {
+                    chosen = b;
+                    break;
+                }
+                rem -= c;
+            }
+            s_prefix = pref | (chosen << shift);
+            s_krem = rem;
+        }
+        __syncthreads();
+    }
+
+    const std::uint32_t threshold = s_prefix;
+    if (tid == 0U) s_cnt = 0U;
+    __syncthreads();
+
+    // Pass A: emit strictly-greater scores (key < threshold) in deterministic ascending index order
+    {
+        const unsigned w_id = tid >> 5U;
+        const unsigned ln = tid & 31U;
+        unsigned written = 0U;
+        for (unsigned base = 0U; base < n; base += 256U) {
+            const unsigned idx = base + tid;
+            const unsigned lt = (idx < n && dsa_float_to_desc_key(sr[idx]) < threshold) ? 1U : 0U;
+            unsigned v = lt;
+#pragma unroll
+            for (int d = 1; d < 32; d <<= 1) {
+                const unsigned up = __shfl_up_sync(0xFFFFFFFFU, v, d, 32);
+                if (ln >= unsigned(d)) v += up;
+            }
+            if (ln == 31U) s_warp[w_id] = v;
+            __syncthreads();
+            if (w_id == 0U) {
+                unsigned ws = (ln < 8U) ? s_warp[ln] : 0U;
+#pragma unroll
+                for (int d = 1; d < 8; d <<= 1) {
+                    const unsigned up = __shfl_up_sync(0x000000FFU, ws, d, 8);
+                    if (ln >= unsigned(d) && ln < 8U) ws += up;
+                }
+                if (ln < 8U) s_warp[ln] = ws;
+            }
+            __syncthreads();
+            const unsigned w_off = (w_id > 0U) ? s_warp[w_id - 1U] : 0U;
+            const unsigned excl = w_off + v - lt;
+            if (lt && (written + excl) < K_SEL)
+                oi[written + excl] = idx;
+            written += s_warp[7U];
+            __syncthreads();
+        }
+        if (tid == 0U) s_cnt = written;
+        __syncthreads();
+    }
+
+    // Pass B: emit ties (key == threshold) in ascending index order until K_SEL
+    unsigned written = s_cnt;
+    unsigned need = (written < K_SEL) ? (K_SEL - written) : 0U;
+    if (need > 0U) {
+        const unsigned w_id = tid >> 5U;
+        const unsigned ln = tid & 31U;
+        for (unsigned base = 0U; base < n && need > 0U; base += 256U) {
+            const unsigned idx = base + tid;
+            const unsigned eq = (idx < n && dsa_float_to_desc_key(sr[idx]) == threshold) ? 1U : 0U;
+            unsigned v = eq;
+#pragma unroll
+            for (int d = 1; d < 32; d <<= 1) {
+                const unsigned up = __shfl_up_sync(0xFFFFFFFFU, v, d, 32);
+                if (ln >= unsigned(d)) v += up;
+            }
+            if (ln == 31U) s_warp[w_id] = v;
+            __syncthreads();
+            if (w_id == 0U) {
+                unsigned ws = (ln < 8U) ? s_warp[ln] : 0U;
+#pragma unroll
+                for (int d = 1; d < 8; d <<= 1) {
+                    const unsigned up = __shfl_up_sync(0x000000FFU, ws, d, 8);
+                    if (ln >= unsigned(d) && ln < 8U) ws += up;
+                }
+                if (ln < 8U) s_warp[ln] = ws;
+            }
+            __syncthreads();
+            const unsigned w_off = (w_id > 0U) ? s_warp[w_id - 1U] : 0U;
+            const unsigned excl = w_off + v - eq;
+            if (eq && excl < need)
+                oi[written + excl] = idx;
+            const unsigned chunk_eq = s_warp[7U];
+            if (chunk_eq >= need) {
+                need = 0U;
+            } else {
+                written += chunk_eq;
+                need -= chunk_eq;
+            }
+            __syncthreads();
+        }
+    }
+}
+
+__global__ void dsa_attend_selected_batch_kernel(const std::uint8_t *__restrict__ kv,
+                                                 const float *__restrict__ kv_scales,
+                                                 const unsigned *__restrict__ ids_all,
+                                                 const float *__restrict__ q_all,
+                                                 float *__restrict__ out_all,
+                                                 unsigned n_sel) {
+    const unsigned h = blockIdx.x;
+    const unsigned t = blockIdx.y;
+    const unsigned tid = threadIdx.x;
+    const unsigned *ids = ids_all + std::size_t(t) * n_sel;
+    const float *q = q_all + (std::size_t(t) * kDsaHeads + h) * kDsaDim;
+    float *out = out_all + (std::size_t(t) * kDsaHeads + h) * kDsaDim;
+    extern __shared__ float scores[];
+    const float inv_sqrt_d = 1.0f / sqrtf(float(kDsaDim));
+    for (unsigned s = tid; s < n_sel; s += blockDim.x) {
+        const unsigned p = ids[s];
+        const std::uint8_t *kp = kv + std::size_t(p) * 2U * kDsaDim;
+        const float sc0 = kv_scales[std::size_t(p) * 4U];
+        const float sc1 = kv_scales[std::size_t(p) * 4U + 1U];
+        float a = 0.0f;
+        for (unsigned i = 0; i < 128U; ++i)
+            a += q[i] * sf::e4m3(kp[i]) * sc0;
+        for (unsigned i = 128U; i < kDsaDim; ++i)
+            a += q[i] * sf::e4m3(kp[i]) * sc1;
+        scores[s] = a * inv_sqrt_d;
+    }
+    __syncthreads();
+    if (tid < kDsaDim) {
+        float peak = -INFINITY;
+        for (unsigned s = 0; s < n_sel; ++s)
+            peak = fmaxf(peak, scores[s]);
+        float total = 0.0f, sum = 0.0f;
+        for (unsigned s = 0; s < n_sel; ++s) {
+            const float w = expf(scores[s] - peak);
+            total += w;
+            const unsigned p = ids[s];
+            const float v = sf::e4m3(kv[(std::size_t(p) * 2U + 1U) * kDsaDim + tid]) *
+                            kv_scales[std::size_t(p) * 4U + 2U + (tid >> 7)];
+            sum += w * v;
+        }
+        out[tid] = sum / total;
+    }
+}
+
 __global__ void fill_iota_kernel(unsigned *out, unsigned n) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = i;
@@ -1475,7 +2000,19 @@ class FlashFastCudaRunner {
     std::vector<std::uint8_t> h_bf16_stage_;
     std::vector<float> h_f32_stage_;
 
+    DevBuf<std::uint16_t> d_stage_bf16_;
+    DevBuf<__nv_bfloat16> d_dense_w_bf16_;
+    bool dense_iu4_ = false;
+    bool head_iu4_ = false;
+    unsigned dsa_layers_ = 0;
+
     // Host read helpers
+    static bool env_is_iu4(const char *name) {
+        const char *v = std::getenv(name);
+        if (!v || !*v) return false;
+        return std::strcmp(v, "iu4") == 0 || std::strcmp(v, "IU4") == 0 || std::strcmp(v, "q4") == 0;
+    }
+
     void read_f32_vec(const std::string &name, std::size_t expected, DevBuf<float> &dst) {
         auto vec = w_.dense(name, {expected});
         dst.upload(vec.data(), vec.size(), stream_);
@@ -1497,10 +2034,25 @@ class FlashFastCudaRunner {
         Bf16Mat mat;
         mat.rows = rows;
         mat.cols = cols;
-        mat.w.alloc(n);
-        gpu::check(cudaMemcpy(mat.w.ptr, h_bf16_stage_.data(), nbytes, cudaMemcpyHostToDevice));
-        if (is_head) head_bytes_ += nbytes;
-        else dense_bytes_ += nbytes;
+        const bool use_iu4 = (is_head ? head_iu4_ : dense_iu4_) && (cols % kIu4Group == 0U);
+        if (use_iu4) {
+            const std::size_t n_grp = n / kIu4Group;
+            d_stage_bf16_.ensure(n);
+            gpu::check(cudaMemcpyAsync(d_stage_bf16_.ptr, h_bf16_stage_.data(), nbytes, cudaMemcpyHostToDevice, stream_));
+            mat.iu4_q.alloc(n_grp * 32U);
+            mat.iu4_dm.alloc(n_grp);
+            bf16_to_iu4_g64_kernel<<<unsigned((n_grp + 255U) / 256U), 256, 0, stream_>>>(
+                d_stage_bf16_.ptr, mat.iu4_q.ptr, mat.iu4_dm.ptr, n_grp);
+            gpu::check(cudaStreamSynchronize(stream_));
+            mat.is_iu4 = true;
+            if (is_head) head_bytes_ += mat.bytes();
+            else dense_bytes_ += mat.bytes();
+        } else {
+            mat.w.alloc(n);
+            gpu::check(cudaMemcpy(mat.w.ptr, h_bf16_stage_.data(), nbytes, cudaMemcpyHostToDevice));
+            if (is_head) head_bytes_ += nbytes;
+            else dense_bytes_ += nbytes;
+        }
         return mat;
     }
 
@@ -1564,22 +2116,32 @@ class FlashFastCudaRunner {
     void linear_proj(const Bf16Mat &W, const float *X, float *Y, unsigned T, float clamp = -1.0f) {
         if (T == 1U) {
             const unsigned blocks = (W.rows + 3U) / 4U;
-            matvec_bf16_kernel<4><<<blocks, 128, 0, stream_>>>(W.w.ptr, X, Y, W.cols, W.rows, clamp);
+            if (W.is_iu4) {
+                matvec_iu4_g64_kernel<4><<<blocks, 128, 0, stream_>>>(
+                    W.iu4_q.ptr, W.iu4_dm.ptr, X, Y, W.cols, W.rows, clamp);
+            } else {
+                matvec_bf16_kernel<4><<<blocks, 128, 0, stream_>>>(W.w.ptr, X, Y, W.cols, W.rows, clamp);
+            }
             return;
         }
         const std::size_t x_n = std::size_t(T) * W.cols;
         d_x_bf16_.ensure(x_n);
         f32_to_bf16_kernel<<<(x_n + 255U) / 256U, 256, 0, stream_>>>(X, d_x_bf16_.ptr, x_n);
+        const __nv_bfloat16 *w_bf16_ptr = reinterpret_cast<const __nv_bfloat16 *>(W.w.ptr);
+        if (W.is_iu4) {
+            const std::size_t w_n = std::size_t(W.rows) * W.cols;
+            const std::size_t n_grp = w_n / kIu4Group;
+            d_dense_w_bf16_.ensure(w_n);
+            dequant_iu4_g64_to_bf16_kernel<<<unsigned((n_grp * 32U + 255U) / 256U), 256, 0, stream_>>>(
+                W.iu4_q.ptr, W.iu4_dm.ptr, d_dense_w_bf16_.ptr, n_grp);
+            w_bf16_ptr = d_dense_w_bf16_.ptr;
+        }
         const float alpha = 1.0f, beta = 0.0f;
-        // Column-major C[rows, T] = W[rows, cols]^T * X[cols, T]
-        // Wait: W is row-major [rows, cols] == col-major [cols, rows], so OP_T gives [rows, cols].
-        // X is row-major [T, cols] == col-major [cols, T], so OP_N gives [cols, T].
-        // Output C is col-major [rows, T] == row-major [T, rows].
         cublas_check(cublasGemmEx(cublas_,
                                   CUBLAS_OP_T, CUBLAS_OP_N,
                                   int(W.rows), int(T), int(W.cols),
                                   &alpha,
-                                  W.w.ptr, CUDA_R_16BF, int(W.cols),
+                                  w_bf16_ptr, CUDA_R_16BF, int(W.cols),
                                   d_x_bf16_.ptr, CUDA_R_16BF, int(W.cols),
                                   &beta,
                                   Y, CUDA_R_32F, int(W.rows),
@@ -1709,38 +2271,47 @@ class FlashFastCudaRunner {
                 dsa_attend_causal_batch_h4_kernel<<<grid, 256, smem, stream_>>>(
                     d.kv.ptr, d.kv_scales.ptr, nullptr, d_q_.ptr, d_att_out_.ptr, d.used, T, n_end);
             } else {
-                // Indexer path when context > 2048
+                // Batched 100% GPU indexer + 4-pass MSB radix top-2048 selection (zero host sync!)
                 do_norm(d_x_.ptr, d_y_.ptr, d.idx_q_norm_w, &d.idx_q_norm_b, kD, T, 1e-6f);
                 linear_proj(d.idx_wq_b, d_y_.ptr, d_iq_raw_.ptr, T);
                 dsa_round_iq_e4m3_kernel<<<(T * kDsaIdxHeads + 63U) / 64U, 64, 0, stream_>>>(
                     d_iq_raw_.ptr, d_iq_.ptr, T);
                 linear_proj(d.idx_weights, d_x_.ptr, d_iw_.ptr, T);
-                d_idx_scores_.ensure(n_end);
-                d_idx_ids_.ensure(n_end);
-                for (unsigned t = 0; t < T; ++t) {
-                    const unsigned n = d.used + t + 1U;
-                    if (n <= kDsaTop) {
-                        const dim3 grid(kDsaHeads, 1);
-                        dsa_attend_causal_batch_kernel<<<grid, 256, std::size_t(n) * sizeof(float), stream_>>>(
-                            d.kv.ptr, d.kv_scales.ptr, nullptr,
-                            d_q_.ptr + std::size_t(t) * 8192U,
-                            d_att_out_.ptr + std::size_t(t) * 8192U, d.used + t, 1U);
-                    } else {
-                        dsa_index_scores_kernel<<<(n + 255U) / 256U, 256, 0, stream_>>>(
+
+                const unsigned n_causal = (d.used < kDsaTop) ? std::min(T, kDsaTop - d.used) : 0U;
+                if (n_causal > 0U) {
+                    const dim3 grid(kDsaHeads / 4U, n_causal);
+                    const unsigned max_c = d.used + n_causal;
+                    const std::size_t smem = 4U * std::size_t(max_c) * sizeof(float);
+                    dsa_attend_causal_batch_h4_kernel<<<grid, 256, smem, stream_>>>(
+                        d.kv.ptr, d.kv_scales.ptr, nullptr, d_q_.ptr, d_att_out_.ptr, d.used, n_causal, max_c);
+                }
+                if (n_causal < T) {
+                    const unsigned sel_start = n_causal;
+                    const unsigned sel_total = T - sel_start;
+                    // Tile queries so d_idx_scores_ stays <= 64 MiB regardless of context length.
+                    const unsigned max_q_tile = std::max(1U, unsigned((64ULL << 20) / (std::size_t(n_end) * sizeof(float))));
+                    const unsigned q_tile_cap = std::min(sel_total, max_q_tile);
+                    d_idx_scores_.ensure(std::size_t(q_tile_cap) * n_end);
+                    d_idx_ids_.ensure(std::size_t(q_tile_cap) * kDsaTop);
+                    for (unsigned off = 0U; off < sel_total; off += q_tile_cap) {
+                        const unsigned q_cnt = std::min(q_tile_cap, sel_total - off);
+                        const unsigned t0 = sel_start + off;
+                        const unsigned base_pos = d.used + t0;
+                        const unsigned max_n_tile = base_pos + q_cnt;
+                        const dim3 s_grid((max_n_tile + 15U) / 16U, (q_cnt + 7U) / 8U);
+                        dsa_index_scores_batch_kernel<<<s_grid, 128, 0, stream_>>>(
                             d.idx_keys.ptr, d.idx_scales.ptr,
-                            d_iq_.ptr + std::size_t(t) * kDsaIdxHeads * kDsaIdxDim,
-                            d_iw_.ptr + std::size_t(t) * kDsaIdxHeads,
-                            d_idx_scores_.ptr, n);
-                        fill_iota_kernel<<<(n + 255U) / 256U, 256, 0, stream_>>>(d_idx_ids_.ptr, n);
-                        gpu::check(cudaStreamSynchronize(stream_));
-                        thrust::stable_sort_by_key(
-                            thrust::device,
-                            d_idx_scores_.ptr, d_idx_scores_.ptr + n,
-                            d_idx_ids_.ptr, thrust::greater<float>());
-                        dsa_attend_selected_kernel<<<kDsaHeads, 256, std::size_t(kDsaTop) * sizeof(float), stream_>>>(
+                            d_iq_.ptr + std::size_t(t0) * kDsaIdxHeads * kDsaIdxDim,
+                            d_iw_.ptr + std::size_t(t0) * kDsaIdxHeads,
+                            d_idx_scores_.ptr, base_pos, q_cnt, max_n_tile, n_end);
+                        dsa_topk_batch_kernel<kDsaTop><<<q_cnt, 256, 0, stream_>>>(
+                            d_idx_scores_.ptr, d_idx_ids_.ptr, base_pos, n_end);
+                        const dim3 a_grid(kDsaHeads, q_cnt);
+                        dsa_attend_selected_batch_kernel<<<a_grid, 256, std::size_t(kDsaTop) * sizeof(float), stream_>>>(
                             d.kv.ptr, d.kv_scales.ptr, d_idx_ids_.ptr,
-                            d_q_.ptr + std::size_t(t) * 8192U,
-                            d_att_out_.ptr + std::size_t(t) * 8192U, kDsaTop);
+                            d_q_.ptr + std::size_t(t0) * 8192U,
+                            d_att_out_.ptr + std::size_t(t0) * 8192U, kDsaTop);
                     }
                 }
             }
@@ -1912,6 +2483,20 @@ class FlashFastCudaRunner {
                         ts_bank_->release();
                     }
                     prof_ts_wait_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tw0).count();
+
+                    // Overlap NVMe reads for the NEXT exact group of THIS layer (100% accurate, works on chunk 1!)
+                    // with GPU dequant + cuBLAS GEMMs of the current group [pos, pos+taken).
+                    if (pos + taken < h_union_.size()) {
+                        const std::size_t next_pos = pos + taken;
+                        const std::size_t next_n = std::min<std::size_t>(32U, h_union_.size() - next_pos);
+                        int32_t next_ids[32];
+                        for (std::size_t i = 0; i < next_n; ++i)
+                            next_ids[i] = int32_t(h_union_[next_pos + i]);
+                        gpu::checked(ts_dg_prefetch_landings(
+                            ts_bank_->context(), g, next_ids, int(next_n)));
+                        ++prof_prefetch_calls_;
+                        prof_prefetch_units_ += next_n;
+                    }
 
                     const auto tg0 = std::chrono::steady_clock::now();
                     for (std::size_t ui = 0; ui < taken; ++ui) {
@@ -2089,6 +2674,8 @@ class FlashFastCudaRunner {
         cublas_check(cublasCreate(&cublas_), "cublasCreate");
         cublas_check(cublasSetStream(cublas_, stream_), "cublasSetStream");
         cublas_check(cublasSetMathMode(cublas_, CUBLAS_TENSOR_OP_MATH), "cublasSetMathMode");
+        dense_iu4_ = env_is_iu4("STRIX_F422_DENSE_FMT");
+        head_iu4_ = env_is_iu4("STRIX_F422_HEAD_FMT");
 
         layers_.resize(pattern_.size());
         unsigned slot = 0;
@@ -2109,6 +2696,7 @@ class FlashFastCudaRunner {
                 } else {
                     L.dsa = std::make_unique<CudaDSA>();
                     load_dsa(p, *L.dsa, true);
+                    ++dsa_layers_;
                 }
             }
             if (L.has_moe) {
@@ -2156,6 +2744,12 @@ class FlashFastCudaRunner {
             for (unsigned i = 0; i < 4; ++i)
                 d_mtp_h_[i].alloc(kD);
         }
+        // Free temporary BF16 upload staging buffer after all dense/head weights are quantized.
+        d_stage_bf16_.release();
+        if (dense_iu4_) {
+            d_dense_w_bf16_.alloc(std::size_t(22528U) * kD);
+            dense_bytes_ += d_dense_w_bf16_.count * sizeof(__nv_bfloat16);
+        }
         gpu::check(cudaStreamSynchronize(stream_));
     }
 
@@ -2179,6 +2773,7 @@ class FlashFastCudaRunner {
         prof_prefetch_calls_ = prof_prefetch_units_ = 0;
     }
     void print_prof(const char *tag) const {
+        const std::size_t kv_bpt = std::size_t(dsa_layers_) * (2U * kDsaDim + 4U * 4U + kDsaIdxDim + 4U);
         std::cerr << "prof[" << tag << "] ts_wait=" << prof_ts_wait_s_
                   << "s moe_gpu=" << prof_moe_gpu_s_
                   << "s moe_host=" << prof_moe_host_s_
@@ -2189,7 +2784,10 @@ class FlashFastCudaRunner {
                   << "s ffn=" << prof_ffn_s_
                   << "s moe_proj=" << prof_moe_proj_s_
                   << "s) prefetch=" << prof_prefetch_calls_
-                  << "(" << prof_prefetch_units_ << ")\n";
+                  << "(" << prof_prefetch_units_ << ")"
+                  << " fmt=" << (dense_iu4_ ? "iu4" : "bf16") << "/" << (head_iu4_ ? "iu4" : "bf16")
+                  << " dsa_layers=" << dsa_layers_
+                  << " kv_bpt=" << kv_bpt << "\n";
     }
     double dense_gib() const { return double(dense_bytes_) / double(1ULL << 30); }
     double head_gib() const { return double(head_bytes_) / double(1ULL << 30); }
@@ -2211,8 +2809,14 @@ class FlashFastCudaRunner {
     unsigned select_next() { return select_next(last_row_); }
     unsigned select_next(unsigned row) {
         const unsigned n_blocks = (kVocab + 3U) / 4U;
-        lm_head_argmax_bf16_s1<4><<<n_blocks, 128, 0, stream_>>>(
-            lm_head_.w.ptr, hidden_ptr(row), d_arg_val_.ptr, d_arg_idx_.ptr, kD, kVocab);
+        if (lm_head_.is_iu4) {
+            lm_head_argmax_iu4_g64_s1<4><<<n_blocks, 128, 0, stream_>>>(
+                lm_head_.iu4_q.ptr, lm_head_.iu4_dm.ptr, hidden_ptr(row),
+                d_arg_val_.ptr, d_arg_idx_.ptr, kD, kVocab);
+        } else {
+            lm_head_argmax_bf16_s1<4><<<n_blocks, 128, 0, stream_>>>(
+                lm_head_.w.ptr, hidden_ptr(row), d_arg_val_.ptr, d_arg_idx_.ptr, kD, kVocab);
+        }
         lm_head_argmax_s2<<<1, 256, 0, stream_>>>(
             d_arg_val_.ptr, d_arg_idx_.ptr, d_arg_out_.ptr, n_blocks);
         unsigned pick = 0;
@@ -2240,8 +2844,14 @@ class FlashFastCudaRunner {
         add_inplace_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(d_lanes_.ptr, d_y_.ptr, kD);
         do_norm(d_lanes_.ptr, h_out, mtp_->norm_out, nullptr, kD, 1U, 1e-5f);
         const unsigned n_blocks = (kVocab + 3U) / 4U;
-        lm_head_argmax_bf16_s1<4><<<n_blocks, 128, 0, stream_>>>(
-            lm_head_.w.ptr, h_out, d_arg_val_.ptr, d_arg_idx_.ptr, kD, kVocab);
+        if (lm_head_.is_iu4) {
+            lm_head_argmax_iu4_g64_s1<4><<<n_blocks, 128, 0, stream_>>>(
+                lm_head_.iu4_q.ptr, lm_head_.iu4_dm.ptr, h_out,
+                d_arg_val_.ptr, d_arg_idx_.ptr, kD, kVocab);
+        } else {
+            lm_head_argmax_bf16_s1<4><<<n_blocks, 128, 0, stream_>>>(
+                lm_head_.w.ptr, h_out, d_arg_val_.ptr, d_arg_idx_.ptr, kD, kVocab);
+        }
         lm_head_argmax_s2<<<1, 256, 0, stream_>>>(
             d_arg_val_.ptr, d_arg_idx_.ptr, d_arg_out_.ptr, n_blocks);
         unsigned pick = 0;
@@ -2266,9 +2876,15 @@ class FlashFastCudaRunner {
             d_arg_val_.ensure(std::size_t(chunk) * n_blocks);
             d_arg_idx_.ensure(std::size_t(chunk) * n_blocks);
             d_arg_out_.ensure(chunk);
-            lm_head_argmax_bf16_batch_s1<4, 4><<<n_blocks, 128, 0, stream_>>>(
-                lm_head_.w.ptr, hidden_ptr(base), d_arg_val_.ptr, d_arg_idx_.ptr,
-                kD, kVocab, chunk, n_blocks);
+            if (lm_head_.is_iu4) {
+                lm_head_argmax_iu4_g64_batch_s1<4, 4><<<n_blocks, 128, 0, stream_>>>(
+                    lm_head_.iu4_q.ptr, lm_head_.iu4_dm.ptr, hidden_ptr(base),
+                    d_arg_val_.ptr, d_arg_idx_.ptr, kD, kVocab, chunk, n_blocks);
+            } else {
+                lm_head_argmax_bf16_batch_s1<4, 4><<<n_blocks, 128, 0, stream_>>>(
+                    lm_head_.w.ptr, hidden_ptr(base), d_arg_val_.ptr, d_arg_idx_.ptr,
+                    kD, kVocab, chunk, n_blocks);
+            }
             lm_head_argmax_batch_s2<<<dim3(1, chunk), 256, 0, stream_>>>(
                 d_arg_val_.ptr, d_arg_idx_.ptr, d_arg_out_.ptr, n_blocks);
             gpu::check(cudaMemcpyAsync(picks.data() + base, d_arg_out_.ptr,
@@ -2294,6 +2910,12 @@ class FlashFastCudaRunner {
             }
             if (L.dsa)
                 L.dsa->used -= (total - kept);
+        }
+        // Free temporary BF16 upload staging buffer after all dense/head weights are quantized.
+        d_stage_bf16_.release();
+        if (dense_iu4_) {
+            d_dense_w_bf16_.alloc(std::size_t(22528U) * kD);
+            dense_bytes_ += d_dense_w_bf16_.count * sizeof(__nv_bfloat16);
         }
         gpu::check(cudaStreamSynchronize(stream_));
     }
