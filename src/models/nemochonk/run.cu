@@ -1071,6 +1071,7 @@ int main(int argc, char **argv) try {
             if (ds.exchanges > 0) {
                 std::cerr << "usb4-gpu-direct prefill: exchanges=" << ds.exchanges
                           << " tx=" << ds.bytes_tx << " B rx=" << ds.bytes_rx << " B"
+                          << " prepost_misses=" << ds.prepost_misses
                           << " prod_wait=" << ds.producer_wait << "s comp_wait=" << ds.completion_wait << "s"
                           << " submit=" << ds.submit << "s rx_wait=" << ds.rx_wait << "s\n";
             }
