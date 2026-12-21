@@ -13,6 +13,7 @@
 //  - Exact greedy parity between target-only, chunk=1, chunk=2048, and MTP K=1/K=2.
 
 #include "strix/exec/gpu_rows.cuh"
+#include "strix/moe/mxfp4_soa.hpp"
 #include "core/screened_head.hpp"
 
 #include <algorithm>
@@ -259,6 +260,35 @@ __device__ __forceinline__ float b17_dot32(const Byte *p, const float *x) {
     return acc * scale;
 #endif
 }
+
+#ifdef __HIPCC__
+__device__ __forceinline__ float mxfp4_soa_dot32_hip(const uint4 *__restrict__ code_ptr,
+                                                     Byte e8m0, const float *__restrict__ x) {
+    const float scale = sf::e8m0(e8m0);
+    const uint4 q4 = *code_ptr;
+    const std::uint32_t words[4] = {q4.x, q4.y, q4.z, q4.w};
+    float acc = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const std::uint32_t w = words[i];
+        const float4 xl = *reinterpret_cast<const float4 *>(x + i * 4);
+        const float4 xh = *reinterpret_cast<const float4 *>(x + 16 + i * 4);
+        const Byte b0 = Byte(w);
+        const Byte b1 = Byte(w >> 8U);
+        const Byte b2 = Byte(w >> 16U);
+        const Byte b3 = Byte(w >> 24U);
+        acc = fmaf(e2m1_lut(b0 & 15U), xl.x, acc);
+        acc = fmaf(e2m1_lut(b1 & 15U), xl.y, acc);
+        acc = fmaf(e2m1_lut(b2 & 15U), xl.z, acc);
+        acc = fmaf(e2m1_lut(b3 & 15U), xl.w, acc);
+        acc = fmaf(e2m1_lut(b0 >> 4), xh.x, acc);
+        acc = fmaf(e2m1_lut(b1 >> 4), xh.y, acc);
+        acc = fmaf(e2m1_lut(b2 >> 4), xh.z, acc);
+        acc = fmaf(e2m1_lut(b3 >> 4), xh.w, acc);
+    }
+    return acc * scale;
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // GGUF v3 parser (multi-shard, {F32, BF16, MXFP4} zero-repack)
@@ -1710,6 +1740,44 @@ struct ResidentStore {
                   << (double(after) / double(1ULL << 30)) << " GiB ("
                   << (after > 0 ? double(before) / double(after) : 0.0) << "x smaller, zero disk repack)\n";
     }
+    struct A4W4Weight {
+        std::unique_ptr<gpu::Buffer<Byte>> codes;
+        std::unique_ptr<gpu::Buffer<float>> steps;
+        unsigned in = 0, n = 0;
+    };
+    std::map<std::string, A4W4Weight> a4_map;
+    void build_all_a4w4_dense(STRIX_GN_API(Stream_t) stream, const char *label) {
+        namespace iu4d = strix::core::iu4a4_dense;
+        auto t0 = Clock::now();
+        unsigned count = 0;
+        size_t total_b = 0;
+        for (const auto &[nm, rt] : map) {
+            if (rt.dtype != GgmlType::IU4_G64_SOA || !rt.info || rt.info->dims.size() < 2) continue;
+            const unsigned k = unsigned(rt.info->dims[0]);
+            const unsigned rows = unsigned(rt.info->dims[1]);
+            if (!iu4d::supported(k, rows)) continue;
+            A4W4Weight aw;
+            aw.in = k;
+            aw.n = rows;
+            const size_t cb = iu4d::weight_code_bytes(k, rows);
+            const size_t sb = iu4d::weight_step_bytes(k, rows);
+            aw.codes = std::make_unique<gpu::Buffer<Byte>>(cb);
+            aw.steps = std::make_unique<gpu::Buffer<float>>(sb / sizeof(float));
+            const auto *bytes = static_cast<const std::uint8_t *>(rt.dev->p);
+            const auto *scales = reinterpret_cast<const std::uint16_t *>(bytes + (size_t(rows) * k) / 2U);
+            iu4d::enqueue_requantise(bytes, scales, k, rows, aw.codes->p, aw.steps->p, stream);
+            a4_map.emplace(nm, std::move(aw));
+            total_b += cb + sb;
+            ++count;
+        }
+        gpu::check(hipStreamSynchronize(stream));
+        if (count > 0) {
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            std::cout << label << " A4W4 (iu4a4_dense 118.8 TOPS) load-time requant: " << count
+                      << " tensors, " << std::fixed << std::setprecision(2)
+                      << (double(total_b) / double(1ULL << 30)) << " GiB in " << ms << " ms\n";
+        }
+    }
     void quantize_output_head_q8(STRIX_GN_API(Stream_t) stream) {
         auto it = map.find("output.weight");
         if (it == map.end() || it->second.dtype != GgmlType::BF16) return;
@@ -1992,8 +2060,8 @@ struct ResidentStore {
                   << std::setprecision(2) << sl.head_read_reduction() << "x smaller draft head, exact target)\n";
         return true;
     }
-    void split_all_mxfp4_to_soa(STRIX_GN_API(Stream_t) stream, const char *label);
 #endif
+    void split_all_mxfp4_to_soa(STRIX_GN_API(Stream_t) stream, const char *label);
 };
 
 // ---------------------------------------------------------------------------
@@ -3083,6 +3151,8 @@ __global__ void moe_b17_down_mxf8f6f4_kernel(const Byte *__restrict__ dn_exps,
 #endif
 }
 
+#endif // !__HIPCC__
+
 __global__ void b17_to_mxfp4_soa_cuda_kernel(const Byte *__restrict__ b17,
                                              Byte *__restrict__ codes_out,
                                              Byte *__restrict__ scales_out,
@@ -3122,7 +3192,7 @@ inline void ResidentStore::split_all_mxfp4_to_soa(STRIX_GN_API(Stream_t) stream,
         const unsigned blocks = unsigned((layout.total_blocks + 255U) / 256U);
         b17_to_mxfp4_soa_cuda_kernel<<<blocks, 256, 0, stream>>>(
             it->second.dev->p, out->p + layout.codes_offset, out->p + layout.scales_offset, layout.total_blocks);
-        gpu::check(cudaStreamSynchronize(stream));
+        gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
         it->second.dev = std::move(out);
         it->second.dtype = GgmlType::MXFP4_SOA;
         total_b += layout.total_bytes;
@@ -3135,6 +3205,8 @@ inline void ResidentStore::split_all_mxfp4_to_soa(STRIX_GN_API(Stream_t) stream,
                   << (double(total_b) / double(1ULL << 30)) << " GiB in " << ms << " ms\n";
     }
 }
+
+#ifndef __HIPCC__
 
 __global__ void dequant_mxfp4_soa_group_to_bf16_kernel(const Byte *__restrict__ src_exps,
                                                        const unsigned *__restrict__ d_eids,
@@ -4177,6 +4249,180 @@ __global__ void moe_b17_down_compact_kernel(const Byte *__restrict__ dn_exps, co
     sum = warp_sum32(sum);
     if (lane == 0) d_slots_orig[size_t(orig) * latent + r] = sum;
 }
+
+#ifdef __HIPCC__
+template <int RPB = 4>
+__global__ void moe_mxfp4_soa_up_compact_kernel(const Byte *__restrict__ up_exps,
+                                                const unsigned *__restrict__ d_ids_b,
+                                                const float *__restrict__ z_b,
+                                                float *__restrict__ d_act_orig,
+                                                unsigned experts, unsigned latent, unsigned inter,
+                                                unsigned top_k, float clamp) {
+    const unsigned orig = blockIdx.y, tok = orig / top_k;
+    const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U, r = blockIdx.x * RPB + wid;
+    if (r >= inter) return;
+    const unsigned nblocks = latent >> 5;
+    const size_t exp_blocks = size_t(inter) * nblocks;
+    const size_t row_blk = size_t(d_ids_b[orig]) * exp_blocks + size_t(r) * nblocks;
+    const uint4 *codes = reinterpret_cast<const uint4 *>(up_exps) + row_blk;
+    const Byte *scales = up_exps + size_t(experts) * exp_blocks * 16U + row_blk;
+    const float *z = z_b + size_t(tok) * latent;
+    float sum = 0.f;
+    for (unsigned b = lane; b < nblocks; b += 32U)
+        sum += mxfp4_soa_dot32_hip(codes + b, scales[b], z + b * 32U);
+    sum = warp_sum32(sum);
+    if (lane == 0) d_act_orig[size_t(orig) * inter + r] = apply_sq_clamp(sum, clamp);
+}
+
+template <int RPB = 4>
+__global__ void moe_mxfp4_soa_down_compact_kernel(const Byte *__restrict__ dn_exps,
+                                                  const unsigned *__restrict__ d_ids_b,
+                                                  const float *__restrict__ d_act_orig,
+                                                  float *__restrict__ d_slots_orig,
+                                                  unsigned experts, unsigned inter, unsigned latent) {
+    const unsigned orig = blockIdx.y, wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
+    const unsigned r = blockIdx.x * RPB + wid;
+    if (r >= latent) return;
+    const unsigned nblocks = inter >> 5;
+    const size_t exp_blocks = size_t(latent) * nblocks;
+    const size_t row_blk = size_t(d_ids_b[orig]) * exp_blocks + size_t(r) * nblocks;
+    const uint4 *codes = reinterpret_cast<const uint4 *>(dn_exps) + row_blk;
+    const Byte *scales = dn_exps + size_t(experts) * exp_blocks * 16U + row_blk;
+    const float *act_row = d_act_orig + size_t(orig) * inter;
+    float sum = 0.f;
+    for (unsigned b = lane; b < nblocks; b += 32U)
+        sum += mxfp4_soa_dot32_hip(codes + b, scales[b], act_row + b * 32U);
+    sum = warp_sum32(sum);
+    if (lane == 0) d_slots_orig[size_t(orig) * latent + r] = sum;
+}
+
+template <int RPB = 4, int MAX_T = 4>
+__global__ void moe_mxfp4_soa_up_compact_dedup_kernel(const Byte *__restrict__ up_exps,
+                                                      const unsigned *__restrict__ d_uniq_eid,
+                                                      const std::uint64_t *__restrict__ d_uniq_mask,
+                                                      const unsigned *__restrict__ d_uniq_count,
+                                                      const float *__restrict__ z_b,
+                                                      float *__restrict__ d_act_orig,
+                                                      unsigned experts, unsigned latent, unsigned inter,
+                                                      unsigned top_k, float clamp) {
+    const unsigned u = blockIdx.y;
+    if (u >= *d_uniq_count) return;
+    const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U, r = blockIdx.x * RPB + wid;
+    if (r >= inter) return;
+    const unsigned eid = d_uniq_eid[u];
+    std::uint64_t mask = d_uniq_mask[u];
+    unsigned slots[MAX_T];
+    unsigned toks[MAX_T];
+    float sums[MAX_T]{};
+    int ns = 0;
+    while (mask && ns < MAX_T) {
+        const int s = __ffsll(static_cast<long long>(mask)) - 1;
+        slots[ns] = unsigned(s);
+        toks[ns] = unsigned(s) / top_k;
+        ++ns;
+        mask &= (mask - 1ULL);
+    }
+    const unsigned nblocks = latent >> 5;
+    const size_t exp_blocks = size_t(inter) * nblocks;
+    const size_t row_blk = size_t(eid) * exp_blocks + size_t(r) * nblocks;
+    const uint4 *codes = reinterpret_cast<const uint4 *>(up_exps) + row_blk;
+    const Byte *scales = up_exps + size_t(experts) * exp_blocks * 16U + row_blk;
+    if (ns == 1) {
+        const float *z = z_b + size_t(toks[0]) * latent;
+        float sum = 0.f;
+        for (unsigned b = lane; b < nblocks; b += 32U)
+            sum += mxfp4_soa_dot32_hip(codes + b, scales[b], z + b * 32U);
+        sum = warp_sum32(sum);
+        if (lane == 0) d_act_orig[size_t(slots[0]) * inter + r] = apply_sq_clamp(sum, clamp);
+        return;
+    }
+    for (unsigned b = lane; b < nblocks; b += 32U) {
+        const float scale = sf::e8m0(scales[b]);
+        const uint4 q4 = codes[b];
+        const std::uint32_t words[4] = {q4.x, q4.y, q4.z, q4.w};
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const std::uint32_t w = words[g];
+            const Byte b0 = Byte(w), b1 = Byte(w >> 8U), b2 = Byte(w >> 16U), b3 = Byte(w >> 24U);
+            const float wl0 = e2m1_lut(b0 & 15U), wl1 = e2m1_lut(b1 & 15U), wl2 = e2m1_lut(b2 & 15U), wl3 = e2m1_lut(b3 & 15U);
+            const float wh0 = e2m1_lut(b0 >> 4U), wh1 = e2m1_lut(b1 >> 4U), wh2 = e2m1_lut(b2 >> 4U), wh3 = e2m1_lut(b3 >> 4U);
+            for (int t = 0; t < ns; ++t) {
+                const float4 *x4 = reinterpret_cast<const float4 *>(z_b + size_t(toks[t]) * latent + b * 32U);
+                const float4 xl = __ldg(x4 + g), xh = __ldg(x4 + g + 4);
+                float acc = fmaf(wl0, xl.x, fmaf(wl1, xl.y, fmaf(wl2, xl.z, wl3 * xl.w)));
+                acc = fmaf(wh0, xh.x, fmaf(wh1, xh.y, fmaf(wh2, xh.z, fmaf(wh3, xh.w, acc))));
+                sums[t] = fmaf(acc, scale, sums[t]);
+            }
+        }
+    }
+    for (int t = 0; t < ns; ++t) {
+        const float v = warp_sum32(sums[t]);
+        if (lane == 0) d_act_orig[size_t(slots[t]) * inter + r] = apply_sq_clamp(v, clamp);
+    }
+}
+
+template <int RPB = 4, int MAX_T = 4>
+__global__ void moe_mxfp4_soa_down_compact_dedup_kernel(const Byte *__restrict__ dn_exps,
+                                                        const unsigned *__restrict__ d_uniq_eid,
+                                                        const std::uint64_t *__restrict__ d_uniq_mask,
+                                                        const unsigned *__restrict__ d_uniq_count,
+                                                        const float *__restrict__ d_act_orig,
+                                                        float *__restrict__ d_slots_orig,
+                                                        unsigned experts, unsigned inter, unsigned latent) {
+    const unsigned u = blockIdx.y;
+    if (u >= *d_uniq_count) return;
+    const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U, r = blockIdx.x * RPB + wid;
+    if (r >= latent) return;
+    const unsigned eid = d_uniq_eid[u];
+    std::uint64_t mask = d_uniq_mask[u];
+    unsigned slots[MAX_T];
+    float sums[MAX_T]{};
+    int ns = 0;
+    while (mask && ns < MAX_T) {
+        const int s = __ffsll(static_cast<long long>(mask)) - 1;
+        slots[ns] = unsigned(s);
+        ++ns;
+        mask &= (mask - 1ULL);
+    }
+    const unsigned nblocks = inter >> 5;
+    const size_t exp_blocks = size_t(latent) * nblocks;
+    const size_t row_blk = size_t(eid) * exp_blocks + size_t(r) * nblocks;
+    const uint4 *codes = reinterpret_cast<const uint4 *>(dn_exps) + row_blk;
+    const Byte *scales = dn_exps + size_t(experts) * exp_blocks * 16U + row_blk;
+    if (ns == 1) {
+        const float *act_row = d_act_orig + size_t(slots[0]) * inter;
+        float sum = 0.f;
+        for (unsigned b = lane; b < nblocks; b += 32U)
+            sum += mxfp4_soa_dot32_hip(codes + b, scales[b], act_row + b * 32U);
+        sum = warp_sum32(sum);
+        if (lane == 0) d_slots_orig[size_t(slots[0]) * latent + r] = sum;
+        return;
+    }
+    for (unsigned b = lane; b < nblocks; b += 32U) {
+        const float scale = sf::e8m0(scales[b]);
+        const uint4 q4 = codes[b];
+        const std::uint32_t words[4] = {q4.x, q4.y, q4.z, q4.w};
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const std::uint32_t w = words[g];
+            const Byte b0 = Byte(w), b1 = Byte(w >> 8U), b2 = Byte(w >> 16U), b3 = Byte(w >> 24U);
+            const float wl0 = e2m1_lut(b0 & 15U), wl1 = e2m1_lut(b1 & 15U), wl2 = e2m1_lut(b2 & 15U), wl3 = e2m1_lut(b3 & 15U);
+            const float wh0 = e2m1_lut(b0 >> 4U), wh1 = e2m1_lut(b1 >> 4U), wh2 = e2m1_lut(b2 >> 4U), wh3 = e2m1_lut(b3 >> 4U);
+            for (int t = 0; t < ns; ++t) {
+                const float4 *x4 = reinterpret_cast<const float4 *>(d_act_orig + size_t(slots[t]) * inter + b * 32U);
+                const float4 xl = __ldg(x4 + g), xh = __ldg(x4 + g + 4);
+                float acc = fmaf(wl0, xl.x, fmaf(wl1, xl.y, fmaf(wl2, xl.z, wl3 * xl.w)));
+                acc = fmaf(wh0, xh.x, fmaf(wh1, xh.y, fmaf(wh2, xh.z, fmaf(wh3, xh.w, acc))));
+                sums[t] = fmaf(acc, scale, sums[t]);
+            }
+        }
+    }
+    for (int t = 0; t < ns; ++t) {
+        const float v = warp_sum32(sums[t]);
+        if (lane == 0) d_slots_orig[size_t(slots[t]) * latent + r] = v;
+    }
+}
+#endif
 
 __global__ void moe_combine_rmsnorm_kernel(const float *__restrict__ d_slots, const float *__restrict__ d_weights,
                                            const float *__restrict__ gain, float *__restrict__ out,
@@ -7337,10 +7583,20 @@ struct MtpDrafter {
         const auto &up_exps = store.req(p + "ffn_up_exps.weight");
         const auto &dn_exps = store.req(p + "ffn_down_exps.weight");
 #ifdef __HIPCC__
-        moe_b17_up_compact_kernel<4><<<dim3((4096 + 3) / 4, cfg.top_k), 128, 0, stream>>>(
-            up_exps.dev->p, moe_ids.p, moe_z.p, moe_act.p, cfg.latent, 4096, cfg.top_k, cfg.expert_clamp);
-        moe_b17_down_compact_kernel<4><<<dim3((cfg.latent + 3) / 4, cfg.top_k), 128, 0, stream>>>(
-            dn_exps.dev->p, moe_ids.p, moe_act.p, moe_slots.p, 4096, cfg.latent);
+        if (up_exps.dtype == GgmlType::MXFP4_SOA) {
+            moe_mxfp4_soa_up_compact_kernel<4><<<dim3((4096 + 3) / 4, cfg.top_k), 128, 0, stream>>>(
+                up_exps.dev->p, moe_ids.p, moe_z.p, moe_act.p, cfg.experts, cfg.latent, 4096, cfg.top_k, cfg.expert_clamp);
+        } else {
+            moe_b17_up_compact_kernel<4><<<dim3((4096 + 3) / 4, cfg.top_k), 128, 0, stream>>>(
+                up_exps.dev->p, moe_ids.p, moe_z.p, moe_act.p, cfg.latent, 4096, cfg.top_k, cfg.expert_clamp);
+        }
+        if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
+            moe_mxfp4_soa_down_compact_kernel<4><<<dim3((cfg.latent + 3) / 4, cfg.top_k), 128, 0, stream>>>(
+                dn_exps.dev->p, moe_ids.p, moe_act.p, moe_slots.p, cfg.experts, 4096, cfg.latent);
+        } else {
+            moe_b17_down_compact_kernel<4><<<dim3((cfg.latent + 3) / 4, cfg.top_k), 128, 0, stream>>>(
+                dn_exps.dev->p, moe_ids.p, moe_act.p, moe_slots.p, 4096, cfg.latent);
+        }
 #else
         if (up_exps.dtype == GgmlType::MXFP4_SOA && cfg.latent == 768U) {
             moe_mxfp4_soa_up_sub4_ih2_kernel<64><<<dim3((4096 + 63) / 64, cfg.top_k), 256, 0, stream>>>(
@@ -7755,6 +8011,10 @@ struct NanoRunner {
         std::unique_ptr<gpu::Buffer<_Float16>> hip_wy_q_dec, hip_wy_k_end, hip_wy_w_mat, hip_wy_a_mat, hip_wy_p_mat;
         std::unique_ptr<gpu::Buffer<float>> hip_wy_gamma_end;
         std::unique_ptr<gpu::Buffer<_Float16>> hip_x16_tmp;
+        std::unique_ptr<gpu::Buffer<_Float16>> hip_x16_act;
+        std::unique_ptr<gpu::Buffer<Byte>> hip_a4_codes;
+        std::unique_ptr<gpu::Buffer<std::uint32_t>> hip_a4_u;
+        std::unique_ptr<gpu::Buffer<float>> hip_a4_base;
 #endif
         std::unique_ptr<gpu::Buffer<float>> dense_act;
         std::unique_ptr<gpu::Buffer<float>> attn_q, attn_k, attn_v, attn_out, idx_k;
@@ -7982,6 +8242,34 @@ struct NanoRunner {
         if (T > 8) {
 #ifdef __HIPCC__
             static const bool force_dense_bf16 = (std::getenv("STRIX_NANO_DENSE_BF16") != nullptr);
+            static const bool use_dense_a4w4 = (std::getenv("STRIX_NANO_DENSE_IU4A4") != nullptr);
+            if (use_dense_a4w4 && T >= 16U) {
+                auto it_a4 = st.a4_map.find(name);
+                if (it_a4 != st.a4_map.end()) {
+                    namespace iu4d = strix::core::iu4a4_dense;
+                    const auto &aw = it_a4->second;
+                    const size_t cb = iu4d::act_code_bytes(T, k);
+                    const size_t ub = iu4d::act_u_bytes(T, k) / sizeof(std::uint32_t);
+                    const size_t bb = iu4d::act_base_bytes(T) / sizeof(float);
+                    if (!pf.hip_a4_codes || pf.hip_a4_codes->n < cb)
+                        pf.hip_a4_codes = std::make_unique<gpu::Buffer<Byte>>(cb);
+                    if (!pf.hip_a4_u || pf.hip_a4_u->n < ub)
+                        pf.hip_a4_u = std::make_unique<gpu::Buffer<std::uint32_t>>(ub);
+                    if (!pf.hip_a4_base || pf.hip_a4_base->n < bb)
+                        pf.hip_a4_base = std::make_unique<gpu::Buffer<float>>(bb);
+                    const iu4d::Act act{pf.hip_a4_codes->p, pf.hip_a4_u->p, pf.hip_a4_base->p, T, k};
+                    iu4d::enqueue_quantise(X, k, act, stream);
+                    const iu4d::Weights iw{aw.codes->p, aw.steps->p, aw.in, aw.n};
+                    if (clamp >= 0.0f) {
+                        iu4d::enqueue_gemm(iw, act, iu4d::OutCols{Y, rows, rows / 16U}, stream,
+                                           flash_w4a16::ClampRelu2Store{Y, rows, 0U, rows, clamp});
+                    } else {
+                        iu4d::enqueue_gemm(iw, act, iu4d::OutCols{Y, rows, rows / 16U}, stream,
+                                           iu4d::StagedRawStore{});
+                    }
+                    return;
+                }
+            }
             if (!force_dense_bf16 && type == GgmlType::IU4_G64_SOA && T >= 16U && (k % 128U) == 0U && rows >= 16U) {
                 const size_t x_need = size_t(T) * k;
                 if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < x_need)
@@ -8407,7 +8695,8 @@ struct NanoRunner {
         } else {
 #ifdef __HIPCC__
             static const bool force_dense_bf16 = (std::getenv("STRIX_NANO_DENSE_BF16") != nullptr);
-            const bool hip_fused_gdp6 = (!force_dense_bf16 && gdp_iu4 && T >= 16U && cfg.gdp_heads == 24U && (cfg.hidden % 128U) == 0U);
+            static const bool use_dense_a4w4 = (std::getenv("STRIX_NANO_DENSE_IU4A4") != nullptr);
+            const bool hip_fused_gdp6 = (!force_dense_bf16 && !use_dense_a4w4 && gdp_iu4 && T >= 16U && cfg.gdp_heads == 24U && (cfg.hidden % 128U) == 0U);
             if (hip_fused_gdp6) {
                 const size_t n = size_t(T) * cfg.hidden;
                 if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < n)
@@ -8439,9 +8728,12 @@ struct NanoRunner {
             if (T > 8) {
 #ifdef __HIPCC__
                 const size_t n = size_t(T) * cfg.hidden;
-                if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < n)
-                    pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(n);
-                flash_w4a16::enqueue_f32_to_x16(pf.x->p, pf.hip_x16_tmp->p, T, cfg.hidden, stream);
+                static const bool use_dense_a4w4 = (std::getenv("STRIX_NANO_DENSE_IU4A4") != nullptr);
+                if (!use_dense_a4w4) {
+                    if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < n)
+                        pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(n);
+                    flash_w4a16::enqueue_f32_to_x16(pf.x->p, pf.hip_x16_tmp->p, T, cfg.hidden, stream);
+                }
                 static const bool force_dense_bf16 = (std::getenv("STRIX_NANO_DENSE_BF16") != nullptr);
                 auto needs_bf16_gdp = [&](const char *suffix, unsigned rows) {
                     if (force_dense_bf16 || T < 16U || (cfg.hidden % 128U) != 0U || rows < 16U) return true;
@@ -8722,9 +9014,12 @@ struct NanoRunner {
             if (T > 8) {
 #ifdef __HIPCC__
                 const size_t n = size_t(T) * cfg.hidden;
-                if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < n)
-                    pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(n);
-                flash_w4a16::enqueue_f32_to_x16(pf.x->p, pf.hip_x16_tmp->p, T, cfg.hidden, stream);
+                static const bool use_dense_a4w4 = (std::getenv("STRIX_NANO_DENSE_IU4A4") != nullptr);
+                if (!use_dense_a4w4) {
+                    if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < n)
+                        pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(n);
+                    flash_w4a16::enqueue_f32_to_x16(pf.x->p, pf.hip_x16_tmp->p, T, cfg.hidden, stream);
+                }
                 static const bool force_dense_bf16 = (std::getenv("STRIX_NANO_DENSE_BF16") != nullptr);
                 auto needs_bf16_attn = [&](const char *suffix, unsigned rows) {
                     if (force_dense_bf16 || T < 16U || (cfg.hidden % 128U) != 0U || rows < 16U) return true;
@@ -8819,8 +9114,38 @@ struct NanoRunner {
                 cfg.hidden, cfg.hc_count, cfg.rms_eps);
             prof_dec_mark(&dec_prof.hc_read_ms);
         }
-        launch_matmat(p + "ffn_up.weight", pf.x->p, pf.dense_act->p, T, cfg.hidden, 12288, cfg.expert_clamp);
-        launch_matmat(p + "ffn_down.weight", pf.dense_act->p, pf.y->p, T, 12288, cfg.hidden);
+#ifdef __HIPCC__
+        static const bool force_dense_bf16 = (std::getenv("STRIX_NANO_DENSE_BF16") != nullptr);
+        static const bool use_dense_a4w4 = (std::getenv("STRIX_NANO_DENSE_IU4A4") != nullptr);
+        const auto &up_t = store.req(p + "ffn_up.weight");
+        const auto &dn_t = store.req(p + "ffn_down.weight");
+        if (!force_dense_bf16 && !use_dense_a4w4 && T >= 16U && (cfg.hidden % 128U) == 0U &&
+            up_t.dtype == GgmlType::IU4_G64_SOA && dn_t.dtype == GgmlType::IU4_G64_SOA) {
+            constexpr unsigned DINTER = 12288U;
+            const size_t x_need = size_t(T) * cfg.hidden;
+            const size_t h_need = size_t(T) * DINTER;
+            if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < x_need)
+                pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(x_need);
+            if (!pf.hip_x16_act || pf.hip_x16_act->n < h_need)
+                pf.hip_x16_act = std::make_unique<gpu::Buffer<_Float16>>(h_need);
+            flash_w4a16::enqueue_f32_to_x16(pf.x->p, pf.hip_x16_tmp->p, T, cfg.hidden, stream);
+            const auto *up_b = static_cast<const std::uint8_t *>(up_t.dev->p);
+            flash_w4a16::RmIu4View v_up{
+                up_b, reinterpret_cast<const std::uint16_t *>(up_b + (size_t(DINTER) * cfg.hidden) / 2U),
+                nullptr, nullptr, cfg.hidden, DINTER, DINTER, T, DINTER, 0U, 0U};
+            flash_w4a16::enqueue_rm_iu4_x16_clamp_to_x16(
+                v_up, pf.hip_x16_tmp->p, pf.hip_x16_act->p, stream, cfg.expert_clamp);
+            const auto *dn_b = static_cast<const std::uint8_t *>(dn_t.dev->p);
+            flash_w4a16::RmIu4View v_dn{
+                dn_b, reinterpret_cast<const std::uint16_t *>(dn_b + (size_t(cfg.hidden) * DINTER) / 2U),
+                nullptr, pf.y->p, DINTER, cfg.hidden, cfg.hidden, T, cfg.hidden, 0U, 0U};
+            flash_w4a16::enqueue_rm_iu4_x16(v_dn, pf.hip_x16_act->p, stream, -1.0f);
+        } else
+#endif
+        {
+            launch_matmat(p + "ffn_up.weight", pf.x->p, pf.dense_act->p, T, cfg.hidden, 12288, cfg.expert_clamp);
+            launch_matmat(p + "ffn_down.weight", pf.dense_act->p, pf.y->p, T, 12288, cfg.hidden);
+        }
         prof_dec_mark(&dec_prof.dense_ffn_ms);
         if (dec_prof_active)
             dec_prof.dense_ffn_bytes += mat_bytes_of(p + "ffn_up.weight") + mat_bytes_of(p + "ffn_down.weight");
@@ -9084,10 +9409,17 @@ struct NanoRunner {
             static const bool force_bf16_moe = (std::getenv("STRIX_NANO_MOE_BF16") != nullptr);
             if (!force_bf16_moe && (cfg.latent % 64U) == 0U && (INTER % 64U) == 0U) {
                 prof_start();
-                nano_hip_pf::launch_moe_b17_w4a16_wmma(
-                    up_exps.dev->p, dn_exps.dev->p, pf.offsets->p, pf.sorted_tok->p,
-                    pf.moe_z->p, pf.moe_z_bf16->p, pf.moe_act_bf16->p, pf.moe_slots->p,
-                    cfg.experts, total_slots, cfg.latent, INTER, cfg.expert_clamp, stream);
+                if (up_exps.dtype == GgmlType::MXFP4_SOA && dn_exps.dtype == GgmlType::MXFP4_SOA) {
+                    nano_hip_pf::launch_moe_mxfp4_soa_w4a16_wmma(
+                        up_exps.dev->p, dn_exps.dev->p, pf.offsets->p, pf.sorted_tok->p,
+                        pf.moe_z->p, pf.moe_z_bf16->p, pf.moe_act_bf16->p, pf.moe_slots->p,
+                        cfg.experts, total_slots, cfg.latent, INTER, cfg.expert_clamp, stream);
+                } else {
+                    nano_hip_pf::launch_moe_b17_w4a16_wmma(
+                        up_exps.dev->p, dn_exps.dev->p, pf.offsets->p, pf.sorted_tok->p,
+                        pf.moe_z->p, pf.moe_z_bf16->p, pf.moe_act_bf16->p, pf.moe_slots->p,
+                        cfg.experts, total_slots, cfg.latent, INTER, cfg.expert_clamp, stream);
+                }
                 pf_prof.moe_gemm_ms += prof_mark();
                 moe_combine_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
                     pf.moe_slots->p, pf.orig_to_sorted->p, pf.moe_weights->p, store.f32(p + "ffn_routed_norm.weight"),
@@ -9208,18 +9540,41 @@ struct NanoRunner {
             if (T >= 2 && T <= 4 && total_slots <= 64U) {
                 moe_dedup_slots_kernel<<<1, 1, 0, stream>>>(
                     pf.moe_ids->p, total_slots, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
-                moe_b17_up_compact_dedup_kernel<4, 4><<<dim3((INTER + 3) / 4, total_slots), 128, 0, stream>>>(
-                    up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
-                    pf.moe_z->p, pf.moe_act->p, cfg.latent, INTER, cfg.top_k, cfg.expert_clamp);
-                moe_b17_down_compact_dedup_kernel<4, 4><<<dim3((cfg.latent + 3) / 4, total_slots), 128, 0, stream>>>(
-                    dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
-                    pf.moe_act->p, pf.moe_slots->p, INTER, cfg.latent);
+                if (up_exps.dtype == GgmlType::MXFP4_SOA) {
+                    moe_mxfp4_soa_up_compact_dedup_kernel<4, 4><<<dim3((INTER + 3) / 4, total_slots), 128, 0, stream>>>(
+                        up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                        pf.moe_z->p, pf.moe_act->p, cfg.experts, cfg.latent, INTER, cfg.top_k, cfg.expert_clamp);
+                } else {
+                    moe_b17_up_compact_dedup_kernel<4, 4><<<dim3((INTER + 3) / 4, total_slots), 128, 0, stream>>>(
+                        up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                        pf.moe_z->p, pf.moe_act->p, cfg.latent, INTER, cfg.top_k, cfg.expert_clamp);
+                }
+                if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
+                    moe_mxfp4_soa_down_compact_dedup_kernel<4, 4><<<dim3((cfg.latent + 3) / 4, total_slots), 128, 0, stream>>>(
+                        dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                        pf.moe_act->p, pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
+                } else {
+                    moe_b17_down_compact_dedup_kernel<4, 4><<<dim3((cfg.latent + 3) / 4, total_slots), 128, 0, stream>>>(
+                        dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                        pf.moe_act->p, pf.moe_slots->p, INTER, cfg.latent);
+                }
             } else {
-                moe_b17_up_compact_kernel<4><<<dim3((INTER + 3) / 4, total_slots), 128, 0, stream>>>(
-                    up_exps.dev->p, pf.moe_ids->p, pf.moe_z->p, pf.moe_act->p, cfg.latent, INTER, cfg.top_k,
-                    cfg.expert_clamp);
-                moe_b17_down_compact_kernel<4><<<dim3((cfg.latent + 3) / 4, total_slots), 128, 0, stream>>>(
-                    dn_exps.dev->p, pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, INTER, cfg.latent);
+                if (up_exps.dtype == GgmlType::MXFP4_SOA) {
+                    moe_mxfp4_soa_up_compact_kernel<4><<<dim3((INTER + 3) / 4, total_slots), 128, 0, stream>>>(
+                        up_exps.dev->p, pf.moe_ids->p, pf.moe_z->p, pf.moe_act->p, cfg.experts, cfg.latent, INTER, cfg.top_k,
+                        cfg.expert_clamp);
+                } else {
+                    moe_b17_up_compact_kernel<4><<<dim3((INTER + 3) / 4, total_slots), 128, 0, stream>>>(
+                        up_exps.dev->p, pf.moe_ids->p, pf.moe_z->p, pf.moe_act->p, cfg.latent, INTER, cfg.top_k,
+                        cfg.expert_clamp);
+                }
+                if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
+                    moe_mxfp4_soa_down_compact_kernel<4><<<dim3((cfg.latent + 3) / 4, total_slots), 128, 0, stream>>>(
+                        dn_exps.dev->p, pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
+                } else {
+                    moe_b17_down_compact_kernel<4><<<dim3((cfg.latent + 3) / 4, total_slots), 128, 0, stream>>>(
+                        dn_exps.dev->p, pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, INTER, cfg.latent);
+                }
             }
 #else
             const bool use_dedup = (T >= 2 && T <= 4 && total_slots <= 64U && cfg.experts <= 512U &&
@@ -9278,8 +9633,37 @@ struct NanoRunner {
         prof_start();
         launch_matmat(p + "ffn_latent_up.weight", pf.moe_mixed->p, pf.moe_up->p, T, cfg.latent, cfg.hidden);
         prof_dec_mark(&dec_prof.moe_lat_up_ms);
-        launch_matmat(p + "ffn_up_shexp.weight", pf.x->p, pf.shexp_act->p, T, cfg.hidden, INTER, cfg.expert_clamp);
-        launch_matmat(p + "ffn_down_shexp.weight", pf.shexp_act->p, pf.shexp_out->p, T, INTER, cfg.hidden);
+#ifdef __HIPCC__
+        static const bool force_dense_bf16 = (std::getenv("STRIX_NANO_DENSE_BF16") != nullptr);
+        static const bool use_dense_a4w4 = (std::getenv("STRIX_NANO_DENSE_IU4A4") != nullptr);
+        const auto &su_t = store.req(p + "ffn_up_shexp.weight");
+        const auto &sd_t = store.req(p + "ffn_down_shexp.weight");
+        if (!force_dense_bf16 && !use_dense_a4w4 && T >= 16U && (cfg.hidden % 128U) == 0U &&
+            su_t.dtype == GgmlType::IU4_G64_SOA && sd_t.dtype == GgmlType::IU4_G64_SOA) {
+            const size_t x_need = size_t(T) * cfg.hidden;
+            const size_t h_need = size_t(T) * INTER;
+            if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < x_need)
+                pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(x_need);
+            if (!pf.hip_x16_act || pf.hip_x16_act->n < h_need)
+                pf.hip_x16_act = std::make_unique<gpu::Buffer<_Float16>>(h_need);
+            flash_w4a16::enqueue_f32_to_x16(pf.x->p, pf.hip_x16_tmp->p, T, cfg.hidden, stream);
+            const auto *su_b = static_cast<const std::uint8_t *>(su_t.dev->p);
+            flash_w4a16::RmIu4View v_su{
+                su_b, reinterpret_cast<const std::uint16_t *>(su_b + (size_t(INTER) * cfg.hidden) / 2U),
+                nullptr, nullptr, cfg.hidden, INTER, INTER, T, INTER, 0U, 0U};
+            flash_w4a16::enqueue_rm_iu4_x16_clamp_to_x16(
+                v_su, pf.hip_x16_tmp->p, pf.hip_x16_act->p, stream, cfg.expert_clamp);
+            const auto *sd_b = static_cast<const std::uint8_t *>(sd_t.dev->p);
+            flash_w4a16::RmIu4View v_sd{
+                sd_b, reinterpret_cast<const std::uint16_t *>(sd_b + (size_t(cfg.hidden) * INTER) / 2U),
+                nullptr, pf.shexp_out->p, INTER, cfg.hidden, cfg.hidden, T, cfg.hidden, 0U, 0U};
+            flash_w4a16::enqueue_rm_iu4_x16(v_sd, pf.hip_x16_act->p, stream, -1.0f);
+        } else
+#endif
+        {
+            launch_matmat(p + "ffn_up_shexp.weight", pf.x->p, pf.shexp_act->p, T, cfg.hidden, INTER, cfg.expert_clamp);
+            launch_matmat(p + "ffn_down_shexp.weight", pf.shexp_act->p, pf.shexp_out->p, T, INTER, cfg.hidden);
+        }
         prof_dec_mark(&dec_prof.moe_shexp_ms);
         hc_write_add_batch_kernel<<<dim3(hc_write_blocks(cfg.hidden, cfg.hc_count), T), 256, 0, stream>>>(
             pf.lanes->p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"),
@@ -9794,11 +10178,20 @@ inline int run_main(int argc, char **argv) {
         runner.mtp_drafter->load(mtp_path);
     }
 #ifdef __HIPCC__
+    if (std::getenv("STRIX_NANO_MOE_SOA")) {
+        runner.store.split_all_mxfp4_to_soa(runner.stream, "Main");
+        if (runner.mtp_drafter) {
+            runner.mtp_drafter->store.split_all_mxfp4_to_soa(runner.stream, "MTP");
+        }
+    }
     if (runner.mtp_drafter && draft_fmt != DenseFmt::BF16) {
         runner.mtp_drafter->store.quantize_all_dense(draft_fmt, runner.stream, "MTP");
     }
     if (dense_fmt != DenseFmt::BF16) {
         runner.store.quantize_all_dense(dense_fmt, runner.stream, "Main");
+        if (std::getenv("STRIX_NANO_DENSE_IU4A4") && dense_fmt == DenseFmt::IU4) {
+            runner.store.build_all_a4w4_dense(runner.stream, "Main");
+        }
     }
     const HeadFmt eff_head_fmt =
         (head_fmt == HeadFmt::Auto) ? (dense_fmt != DenseFmt::BF16 ? HeadFmt::Q8_0 : HeadFmt::BF16) : head_fmt;

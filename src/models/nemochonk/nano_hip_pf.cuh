@@ -29,10 +29,9 @@ __device__ __forceinline__ F32x8 wmma_f16(Half16 a, Half16 b, F32x8 c) {
 }
 
 __device__ __forceinline__ Half16 load_h16(const _Float16 *p) {
-    Half16 r;
-#pragma unroll
-    for (unsigned i = 0; i < 16U; ++i) r[i] = p[i];
-    return r;
+    struct H16U4 { uint4 lo, hi; };
+    const auto *q = reinterpret_cast<const uint4 *>(p);
+    return __builtin_bit_cast(Half16, H16U4{q[0], q[1]});
 }
 
 __device__ __forceinline__ std::uint16_t e2m1_f16_bits(std::uint32_t nib) {
@@ -59,6 +58,25 @@ __device__ __forceinline__ std::uint32_t load_u32_unaligned(const std::uint8_t *
     const std::uint32_t lo = al[0];
     const std::uint32_t hi = al[1];
     return (lo >> (shift * 8U)) | (hi << ((4U - shift) * 8U));
+}
+
+__device__ __forceinline__ std::uint32_t e2m1_sub_pair(std::uint32_t two_bytes) {
+    // Packs two E2M1 nibbles (bits [3:0] and bits [11:8]) into FP16x2 as e2m1 * 2^-14.
+    // Zero LUT, zero branch, exact IEEE FP16 bits (including subnormal 0.5 -> 0x0200).
+    return ((two_bytes & 0x00000008U) << 12U) | ((two_bytes & 0x00000007U) << 9U) |
+           ((two_bytes & 0x00000800U) << 20U) | ((two_bytes & 0x00000700U) << 17U);
+}
+
+__device__ __forceinline__ void decode_b17_u32_sub(std::uint32_t word, Half2 s2,
+                                                    _Float16 *wd, unsigned lo_col, unsigned hi_col) {
+    const std::uint32_t lo01 = e2m1_sub_pair(word);
+    const std::uint32_t lo23 = e2m1_sub_pair(word >> 16U);
+    const std::uint32_t hi01 = e2m1_sub_pair(word >> 4U);
+    const std::uint32_t hi23 = e2m1_sub_pair(word >> 20U);
+    *reinterpret_cast<Half2 *>(wd + lo_col + 0U) = __builtin_bit_cast(Half2, lo01) * s2;
+    *reinterpret_cast<Half2 *>(wd + lo_col + 2U) = __builtin_bit_cast(Half2, lo23) * s2;
+    *reinterpret_cast<Half2 *>(wd + hi_col + 0U) = __builtin_bit_cast(Half2, hi01) * s2;
+    *reinterpret_cast<Half2 *>(wd + hi_col + 2U) = __builtin_bit_cast(Half2, hi23) * s2;
 }
 
 __device__ __forceinline__ void decode_b17_u32_fast(std::uint32_t word, Half2 s2,
@@ -203,7 +221,12 @@ __global__ __launch_bounds__(512) void moe_b17_w4a16_wmma_64x128_512_kernel(
         _Float16 *wd = s_w[buf] + w_row * SK;
         const unsigned lo_col = w_sub << 2;
         const unsigned hi_col = 16U + lo_col;
-        if (e >= 115U && e <= 139U) {
+        if (e >= 99U && e <= 128U) {
+            // Zero-LUT E2M1 -> FP16 subnormal (val * 2^-14) * 2^(e - 127 + 14) = val * 2^(e - 127)
+            const std::uint32_t sh = std::uint32_t(e - 98U) << 10U;
+            const Half2 s2 = __builtin_bit_cast(Half2, sh | (sh << 16U));
+            decode_b17_u32_sub(word, s2, wd, lo_col, hi_col);
+        } else if (e >= 115U && e <= 139U) {
             const std::uint32_t sh = std::uint32_t(e - 112U) << 10U;
             const Half2 s2 = __builtin_bit_cast(Half2, sh | (sh << 16U));
             decode_b17_u32_fast(word, s2, wd, lo_col, hi_col);
@@ -261,7 +284,425 @@ __global__ __launch_bounds__(512) void moe_b17_w4a16_wmma_64x128_512_kernel(
     store_tile(acc1, n_base0 + 16U);
 }
 
+template <bool IS_UP>
+__global__ __launch_bounds__(256) void moe_b17_w4a16_wmma_32x128_256_kernel(
+    const std::uint8_t *__restrict__ w_exps,
+    const unsigned *__restrict__ offsets,
+    const _Float16 *__restrict__ x_f16,
+    void *__restrict__ out_ptr,
+    unsigned experts, unsigned k, unsigned n,
+    float clamp_val) {
+    constexpr unsigned TILE_M = 32U;
+    constexpr unsigned TILE_N = 128U;
+    constexpr unsigned SK = 40U;
+
+    unsigned eid = 0U, start = 0U, end = 0U;
+    if (!b17_tile_lookup<TILE_M>(blockIdx.y, offsets, experts, eid, start, end)) return;
+    const unsigned cnt = end - start;
+
+    __shared__ _Float16 s_x[2][TILE_M * SK]; // 5 KiB
+    __shared__ _Float16 s_w[2][TILE_N * SK]; // 20 KiB
+
+    const unsigned tid = threadIdx.x;
+    const unsigned wid = tid >> 5;       // 0..7 (2x4 warp grid)
+    const unsigned lane = tid & 31U;
+    const unsigned l16 = lane & 15U;
+    const unsigned rh = lane >> 4;
+
+    const unsigned wm = wid >> 2;        // 0..1 (16 rows each)
+    const unsigned wn = wid & 3U;        // 0..3 (32 cols each = 2x16)
+    const unsigned m_base = wm * 16U;
+    const unsigned n_base0 = wn * 32U;
+    const unsigned n_tile = blockIdx.x * TILE_N;
+
+    const unsigned nblocks_k = k >> 5;
+    const std::size_t exp_stride_blk = std::size_t(n) * nblocks_k;
+    const std::uint8_t *w_exp = w_exps + (std::size_t(eid) * exp_stride_blk + std::size_t(n_tile) * nblocks_k) * 17U;
+
+    // X: 256 threads load 32 rows x 32 halfs (8 threads/row, 4 halfs/thread = 8B uint2)
+    const unsigned x_row = tid >> 3;
+    const unsigned x_col = (tid & 7U) << 2;
+    const bool x_valid = (x_row < cnt);
+    const _Float16 *x_src_base = x_f16 + std::size_t(start + (x_valid ? x_row : 0U)) * k + x_col;
+
+    // W: 256 threads decode 128 rows x 1 b17 block (2 threads/row, 8 packed bytes = 16 elems/thread)
+    const unsigned w_row = tid >> 1;
+    const unsigned w_half = tid & 1U;
+    const std::uint8_t *w_row_base = w_exp + std::size_t(w_row) * nblocks_k * 17U;
+
+    auto load_stage = [&](unsigned kb, unsigned buf) {
+        _Float16 *xd = s_x[buf] + x_row * SK + x_col;
+        if (x_valid) {
+            *reinterpret_cast<uint2 *>(xd) = *reinterpret_cast<const uint2 *>(x_src_base + (kb << 5));
+        } else {
+            *reinterpret_cast<uint2 *>(xd) = make_uint2(0U, 0U);
+        }
+
+        const std::uint8_t *bp = w_row_base + std::size_t(kb) * 17U;
+        const std::uint8_t e = bp[0];
+        const std::uint32_t w0 = load_u32_unaligned(bp + 1U + w_half * 8U);
+        const std::uint32_t w1 = load_u32_unaligned(bp + 5U + w_half * 8U);
+        _Float16 *wd = s_w[buf] + w_row * SK;
+        const unsigned lo0 = w_half * 8U;
+        if (e >= 115U && e <= 139U) {
+            const std::uint32_t sh = std::uint32_t(e - 112U) << 10U;
+            const Half2 s2 = __builtin_bit_cast(Half2, sh | (sh << 16U));
+            decode_b17_u32_fast(w0, s2, wd, lo0, 16U + lo0);
+            decode_b17_u32_fast(w1, s2, wd, lo0 + 4U, 20U + lo0);
+        } else {
+            const float sc = e8m0_half(e);
+            decode_b17_u32_slow(w0, sc, wd, lo0, 16U + lo0);
+            decode_b17_u32_slow(w1, sc, wd, lo0 + 4U, 20U + lo0);
+        }
+    };
+
+    const bool live_m = (m_base < cnt);
+    F32x8 acc0 = {}, acc1 = {};
+
+    load_stage(0U, 0U);
+    __syncthreads();
+
+    for (unsigned kb = 0U; kb < nblocks_k; ++kb) {
+        const unsigned buf = kb & 1U;
+        if (kb + 1U < nblocks_k) load_stage(kb + 1U, buf ^ 1U);
+
+        if (live_m) {
+            const _Float16 *xm = s_x[buf] + (m_base + l16) * SK;
+            const _Float16 *wb0 = s_w[buf] + (n_base0 + l16) * SK;
+            const _Float16 *wb1 = s_w[buf] + (n_base0 + 16U + l16) * SK;
+            const Half16 a0 = load_h16(xm + 0U);
+            const Half16 a1 = load_h16(xm + 16U);
+            acc0 = wmma_f16(a0, load_h16(wb0 + 0U), acc0);
+            acc0 = wmma_f16(a1, load_h16(wb0 + 16U), acc0);
+            acc1 = wmma_f16(a0, load_h16(wb1 + 0U), acc1);
+            acc1 = wmma_f16(a1, load_h16(wb1 + 16U), acc1);
+        }
+        if (kb + 1U < nblocks_k) __syncthreads();
+    }
+
+    if (!live_m) return;
+    auto store_tile = [&](const F32x8 &acc, unsigned n_off) {
+        const unsigned col = n_tile + n_off + l16;
+#pragma unroll
+        for (unsigned e = 0; e < 8U; ++e) {
+            const unsigned r_loc = m_base + 2U * e + rh;
+            if (r_loc >= cnt) continue;
+            float v = acc[e];
+            const std::size_t idx = std::size_t(start + r_loc) * n + col;
+            if constexpr (IS_UP) {
+                if (clamp_val >= 0.0f) {
+                    v = fmaxf(v, 0.0f);
+                    if (clamp_val > 0.0f) v = clamp_val * tanhf(v / clamp_val);
+                    v *= v;
+                }
+                reinterpret_cast<_Float16 *>(out_ptr)[idx] = static_cast<_Float16>(v);
+            } else {
+                reinterpret_cast<float *>(out_ptr)[idx] = v;
+            }
+        }
+    };
+    store_tile(acc0, n_base0);
+    store_tile(acc1, n_base0 + 16U);
+}
+
+template <bool IS_UP>
+__global__ __launch_bounds__(512) void moe_b17_w4a16_wmma_64x128_512_bk64_kernel(
+    const std::uint8_t *__restrict__ w_exps,
+    const unsigned *__restrict__ offsets,
+    const _Float16 *__restrict__ x_f16,
+    void *__restrict__ out_ptr,
+    unsigned experts, unsigned k, unsigned n,
+    float clamp_val) {
+    constexpr unsigned TILE_M = 64U;
+    constexpr unsigned TILE_N = 128U;
+    constexpr unsigned SK = 72U; // 64 + 8 padding (144 bytes = 9 * 16B aligned!)
+
+    unsigned eid = 0U, start = 0U, end = 0U;
+    if (!b17_tile_lookup<TILE_M>(blockIdx.y, offsets, experts, eid, start, end)) return;
+    const unsigned cnt = end - start;
+
+    __shared__ _Float16 s_x[2][TILE_M * SK]; // 18 KiB
+    __shared__ _Float16 s_w[2][TILE_N * SK]; // 36 KiB (total 54 KiB)
+
+    const unsigned tid = threadIdx.x;
+    const unsigned wid = tid >> 5;
+    const unsigned lane = tid & 31U;
+    const unsigned l16 = lane & 15U;
+    const unsigned rh = lane >> 4;
+
+    const unsigned wm = wid >> 2;        // 0..3 (16 rows each)
+    const unsigned wn = wid & 3U;        // 0..3 (32 cols each = 2x16)
+    const unsigned m_base = wm * 16U;
+    const unsigned n_base0 = wn * 32U;
+    const unsigned n_tile = blockIdx.x * TILE_N;
+
+    const unsigned nblocks_k = k >> 5;
+    const unsigned nsteps = nblocks_k >> 1; // 2 b17 blocks per step
+    const std::size_t exp_stride_blk = std::size_t(n) * nblocks_k;
+    const std::uint8_t *w_exp = w_exps + (std::size_t(eid) * exp_stride_blk + std::size_t(n_tile) * nblocks_k) * 17U;
+
+    // X: 512 threads load 64 rows x 64 halfs (8 threads/row, 8 halfs/thread = 16B uint4!)
+    const unsigned x_row = tid >> 3;
+    const unsigned x_col = (tid & 7U) << 3;
+    const bool x_valid = (x_row < cnt);
+    const _Float16 *x_src_base = x_f16 + std::size_t(start + (x_valid ? x_row : 0U)) * k + x_col;
+
+    // W: 512 threads decode 128 rows x 2 b17 blocks (4 threads/row: 2 threads/block, 8 packed bytes/thread)
+    const unsigned w_row = tid >> 2;
+    const unsigned w_sub = tid & 3U;
+    const unsigned w_blk = w_sub >> 1;   // 0 or 1
+    const unsigned w_half = w_sub & 1U;  // 0 or 1
+    const std::uint8_t *w_row_base = w_exp + std::size_t(w_row) * nblocks_k * 17U;
+
+    auto load_stage = [&](unsigned st, unsigned buf) {
+        _Float16 *xd = s_x[buf] + x_row * SK + x_col;
+        if (x_valid) {
+            *reinterpret_cast<uint4 *>(xd) = *reinterpret_cast<const uint4 *>(x_src_base + (st << 6));
+        } else {
+            *reinterpret_cast<uint4 *>(xd) = make_uint4(0U, 0U, 0U, 0U);
+        }
+
+        const unsigned kb = (st << 1) + w_blk;
+        const std::uint8_t *bp = w_row_base + std::size_t(kb) * 17U;
+        const std::uint8_t e = bp[0];
+        const std::uint32_t w0 = load_u32_unaligned(bp + 1U + w_half * 8U);
+        const std::uint32_t w1 = load_u32_unaligned(bp + 5U + w_half * 8U);
+        _Float16 *wd = s_w[buf] + w_row * SK + w_blk * 32U;
+        const unsigned lo0 = w_half * 8U;
+        if (e >= 115U && e <= 139U) {
+            const std::uint32_t sh = std::uint32_t(e - 112U) << 10U;
+            const Half2 s2 = __builtin_bit_cast(Half2, sh | (sh << 16U));
+            decode_b17_u32_fast(w0, s2, wd, lo0, 16U + lo0);
+            decode_b17_u32_fast(w1, s2, wd, lo0 + 4U, 20U + lo0);
+        } else {
+            const float sc = e8m0_half(e);
+            decode_b17_u32_slow(w0, sc, wd, lo0, 16U + lo0);
+            decode_b17_u32_slow(w1, sc, wd, lo0 + 4U, 20U + lo0);
+        }
+    };
+
+    const bool live_m = (m_base < cnt);
+    F32x8 acc0 = {}, acc1 = {};
+
+    load_stage(0U, 0U);
+    __syncthreads();
+
+    for (unsigned st = 0U; st < nsteps; ++st) {
+        const unsigned buf = st & 1U;
+        if (st + 1U < nsteps) load_stage(st + 1U, buf ^ 1U);
+
+        if (live_m) {
+            const _Float16 *xm = s_x[buf] + (m_base + l16) * SK;
+            const _Float16 *wb0 = s_w[buf] + (n_base0 + l16) * SK;
+            const _Float16 *wb1 = s_w[buf] + (n_base0 + 16U + l16) * SK;
+#pragma unroll
+            for (unsigned kk = 0U; kk < 64U; kk += 16U) {
+                const Half16 a = load_h16(xm + kk);
+                acc0 = wmma_f16(a, load_h16(wb0 + kk), acc0);
+                acc1 = wmma_f16(a, load_h16(wb1 + kk), acc1);
+            }
+        }
+        if (st + 1U < nsteps) __syncthreads();
+    }
+
+    if (!live_m) return;
+    auto store_tile = [&](const F32x8 &acc, unsigned n_off) {
+        const unsigned col = n_tile + n_off + l16;
+#pragma unroll
+        for (unsigned e = 0; e < 8U; ++e) {
+            const unsigned r_loc = m_base + 2U * e + rh;
+            if (r_loc >= cnt) continue;
+            float v = acc[e];
+            const std::size_t idx = std::size_t(start + r_loc) * n + col;
+            if constexpr (IS_UP) {
+                if (clamp_val >= 0.0f) {
+                    v = fmaxf(v, 0.0f);
+                    if (clamp_val > 0.0f) v = clamp_val * tanhf(v / clamp_val);
+                    v *= v;
+                }
+                reinterpret_cast<_Float16 *>(out_ptr)[idx] = static_cast<_Float16>(v);
+            } else {
+                reinterpret_cast<float *>(out_ptr)[idx] = v;
+            }
+        }
+    };
+    store_tile(acc0, n_base0);
+    store_tile(acc1, n_base0 + 16U);
+}
+
 inline void launch_moe_b17_w4a16_wmma(
+    const std::uint8_t *up_exps,
+    const std::uint8_t *dn_exps,
+    const unsigned *offsets,
+    const unsigned *sorted_tok,
+    const float *moe_z_f32,
+    std::uint16_t *moe_z_f16_buf,
+    std::uint16_t *moe_act_f16_buf,
+    float *moe_slots_f32,
+    unsigned experts, unsigned total_slots,
+    unsigned latent, unsigned inter, float clamp_val,
+    hipStream_t stream) {
+    auto *z_f16 = reinterpret_cast<_Float16 *>(moe_z_f16_buf);
+    auto *act_f16 = reinterpret_cast<_Float16 *>(moe_act_f16_buf);
+    static const bool use_bm32 = (std::getenv("STRIX_NANO_MOE_BM32") != nullptr);
+    static const bool use_bk64 = (std::getenv("STRIX_NANO_MOE_BK64") != nullptr);
+
+    gather_f32_to_f16_kernel<<<dim3(1U, total_slots), 128, 0, stream>>>(
+        moe_z_f32, sorted_tok, z_f16, total_slots, latent);
+
+    if (use_bm32) {
+        const unsigned max_tiles = experts + ((total_slots + 31U) >> 5);
+        moe_b17_w4a16_wmma_32x128_256_kernel<true><<<dim3(inter / 128U, max_tiles), 256, 0, stream>>>(
+            up_exps, offsets, z_f16, act_f16, experts, latent, inter, clamp_val);
+        moe_b17_w4a16_wmma_32x128_256_kernel<false><<<dim3(latent / 128U, max_tiles), 256, 0, stream>>>(
+            dn_exps, offsets, act_f16, moe_slots_f32, experts, inter, latent, -1.0f);
+    } else if (use_bk64 && ((latent & 63U) == 0U) && ((inter & 63U) == 0U)) {
+        const unsigned max_tiles = experts + ((total_slots + 63U) >> 6);
+        moe_b17_w4a16_wmma_64x128_512_bk64_kernel<true><<<dim3(inter / 128U, max_tiles), 512, 0, stream>>>(
+            up_exps, offsets, z_f16, act_f16, experts, latent, inter, clamp_val);
+        moe_b17_w4a16_wmma_64x128_512_bk64_kernel<false><<<dim3(latent / 128U, max_tiles), 512, 0, stream>>>(
+            dn_exps, offsets, act_f16, moe_slots_f32, experts, inter, latent, -1.0f);
+    } else {
+        const unsigned max_tiles = experts + ((total_slots + 63U) >> 6);
+        moe_b17_w4a16_wmma_64x128_512_kernel<true><<<dim3(inter / 128U, max_tiles), 512, 0, stream>>>(
+            up_exps, offsets, z_f16, act_f16, experts, latent, inter, clamp_val);
+        moe_b17_w4a16_wmma_64x128_512_kernel<false><<<dim3(latent / 128U, max_tiles), 512, 0, stream>>>(
+            dn_exps, offsets, act_f16, moe_slots_f32, experts, inter, latent, -1.0f);
+    }
+}
+
+// ============================================================================
+// 2b. Planar MXFP4_SOA (16B-aligned codes plane + byte scales plane, 0 extra UMA)
+//     -> FP16 WMMA MoE prefill (W1 + W2). Eliminates unaligned 17B loads and
+//     funnel shifts from the b17 inner loop.
+// ============================================================================
+template <bool IS_UP>
+__global__ __launch_bounds__(512) void moe_mxfp4_soa_w4a16_wmma_64x128_512_kernel(
+    const std::uint8_t *__restrict__ w_exps,
+    const unsigned *__restrict__ offsets,
+    const _Float16 *__restrict__ x_f16,
+    void *__restrict__ out_ptr,
+    unsigned experts, unsigned k, unsigned n,
+    float clamp_val) {
+    constexpr unsigned TILE_M = 64U;
+    constexpr unsigned TILE_N = 128U;
+    constexpr unsigned SK = 40U;
+
+    unsigned eid = 0U, start = 0U, end = 0U;
+    if (!b17_tile_lookup<TILE_M>(blockIdx.y, offsets, experts, eid, start, end)) return;
+    const unsigned cnt = end - start;
+
+    __shared__ _Float16 s_x[2][TILE_M * SK]; // 10 KiB
+    __shared__ _Float16 s_w[2][TILE_N * SK]; // 20 KiB
+
+    const unsigned tid = threadIdx.x;
+    const unsigned wid = tid >> 5;
+    const unsigned lane = tid & 31U;
+    const unsigned l16 = lane & 15U;
+    const unsigned rh = lane >> 4;
+
+    const unsigned wm = wid >> 2;        // 0..3 (16 rows each)
+    const unsigned wn = wid & 3U;        // 0..3 (32 cols each = 2x16)
+    const unsigned m_base = wm * 16U;
+    const unsigned n_base0 = wn * 32U;
+    const unsigned n_tile = blockIdx.x * TILE_N;
+
+    const unsigned nblocks_k = k >> 5;
+    const std::size_t exp_blocks = std::size_t(n) * nblocks_k;
+    const std::size_t all_blocks = std::size_t(experts) * exp_blocks;
+    const std::uint32_t *codes_all = reinterpret_cast<const std::uint32_t *>(w_exps);
+    const std::uint8_t *scales_all = w_exps + all_blocks * 16U;
+
+    // X: 512 threads load 64 rows x 32 halfs (8 threads/row, 4 halfs/thread = 8B uint2)
+    const unsigned x_row = tid >> 3;
+    const unsigned x_col = (tid & 7U) << 2;
+    const bool x_valid = (x_row < cnt);
+    const _Float16 *x_src_base = x_f16 + std::size_t(start + (x_valid ? x_row : 0U)) * k + x_col;
+
+    // W: 512 threads decode 128 rows x 1 MXFP4 block (4 threads/row, aligned uint32_t = 8 elems/thread)
+    const unsigned w_row = tid >> 2;
+    const unsigned w_sub = tid & 3U;
+    const std::size_t w_blk_base = std::size_t(eid) * exp_blocks + std::size_t(n_tile + w_row) * nblocks_k;
+    const std::uint32_t *w_codes_row = codes_all + w_blk_base * 4U + w_sub;
+    const std::uint8_t *w_scales_row = scales_all + w_blk_base;
+
+    auto load_stage = [&](unsigned kb, unsigned buf) {
+        _Float16 *xd = s_x[buf] + x_row * SK + x_col;
+        if (x_valid) {
+            *reinterpret_cast<uint2 *>(xd) = *reinterpret_cast<const uint2 *>(x_src_base + (kb << 5));
+        } else {
+            *reinterpret_cast<uint2 *>(xd) = make_uint2(0U, 0U);
+        }
+
+        const std::uint8_t e = w_scales_row[kb];
+        const std::uint32_t word = w_codes_row[std::size_t(kb) * 4U];
+        _Float16 *wd = s_w[buf] + w_row * SK;
+        const unsigned lo_col = w_sub << 2;
+        const unsigned hi_col = 16U + lo_col;
+        if (e >= 99U && e <= 128U) {
+            // Zero-LUT E2M1 -> FP16 subnormal (val * 2^-14) * 2^(e - 127 + 14) = val * 2^(e - 127)
+            const std::uint32_t sh = std::uint32_t(e - 98U) << 10U;
+            const Half2 s2 = __builtin_bit_cast(Half2, sh | (sh << 16U));
+            decode_b17_u32_sub(word, s2, wd, lo_col, hi_col);
+        } else if (e >= 115U && e <= 139U) {
+            const std::uint32_t sh = std::uint32_t(e - 112U) << 10U;
+            const Half2 s2 = __builtin_bit_cast(Half2, sh | (sh << 16U));
+            decode_b17_u32_fast(word, s2, wd, lo_col, hi_col);
+        } else {
+            decode_b17_u32_slow(word, e8m0_half(e), wd, lo_col, hi_col);
+        }
+    };
+
+    const bool live_m = (m_base < cnt);
+    F32x8 acc0 = {}, acc1 = {};
+
+    load_stage(0U, 0U);
+    __syncthreads();
+
+    for (unsigned kb = 0U; kb < nblocks_k; ++kb) {
+        const unsigned buf = kb & 1U;
+        if (kb + 1U < nblocks_k) load_stage(kb + 1U, buf ^ 1U);
+
+        if (live_m) {
+            const _Float16 *xm = s_x[buf] + (m_base + l16) * SK;
+            const _Float16 *wb0 = s_w[buf] + (n_base0 + l16) * SK;
+            const _Float16 *wb1 = s_w[buf] + (n_base0 + 16U + l16) * SK;
+            const Half16 a0 = load_h16(xm + 0U);
+            const Half16 a1 = load_h16(xm + 16U);
+            acc0 = wmma_f16(a0, load_h16(wb0 + 0U), acc0);
+            acc0 = wmma_f16(a1, load_h16(wb0 + 16U), acc0);
+            acc1 = wmma_f16(a0, load_h16(wb1 + 0U), acc1);
+            acc1 = wmma_f16(a1, load_h16(wb1 + 16U), acc1);
+        }
+        if (kb + 1U < nblocks_k) __syncthreads();
+    }
+
+    if (!live_m) return;
+    auto store_tile = [&](const F32x8 &acc, unsigned n_off) {
+        const unsigned col = n_tile + n_off + l16;
+#pragma unroll
+        for (unsigned e = 0; e < 8U; ++e) {
+            const unsigned r_loc = m_base + 2U * e + rh;
+            if (r_loc >= cnt) continue;
+            float v = acc[e];
+            const std::size_t idx = std::size_t(start + r_loc) * n + col;
+            if constexpr (IS_UP) {
+                if (clamp_val >= 0.0f) {
+                    v = fmaxf(v, 0.0f);
+                    if (clamp_val > 0.0f) v = clamp_val * tanhf(v / clamp_val);
+                    v *= v;
+                }
+                reinterpret_cast<_Float16 *>(out_ptr)[idx] = static_cast<_Float16>(v);
+            } else {
+                reinterpret_cast<float *>(out_ptr)[idx] = v;
+            }
+        }
+    };
+    store_tile(acc0, n_base0);
+    store_tile(acc1, n_base0 + 16U);
+}
+
+inline void launch_moe_mxfp4_soa_w4a16_wmma(
     const std::uint8_t *up_exps,
     const std::uint8_t *dn_exps,
     const unsigned *offsets,
@@ -280,10 +721,10 @@ inline void launch_moe_b17_w4a16_wmma(
     gather_f32_to_f16_kernel<<<dim3(1U, total_slots), 128, 0, stream>>>(
         moe_z_f32, sorted_tok, z_f16, total_slots, latent);
 
-    moe_b17_w4a16_wmma_64x128_512_kernel<true><<<dim3(inter / 128U, max_tiles), 512, 0, stream>>>(
+    moe_mxfp4_soa_w4a16_wmma_64x128_512_kernel<true><<<dim3(inter / 128U, max_tiles), 512, 0, stream>>>(
         up_exps, offsets, z_f16, act_f16, experts, latent, inter, clamp_val);
 
-    moe_b17_w4a16_wmma_64x128_512_kernel<false><<<dim3(latent / 128U, max_tiles), 512, 0, stream>>>(
+    moe_mxfp4_soa_w4a16_wmma_64x128_512_kernel<false><<<dim3(latent / 128U, max_tiles), 512, 0, stream>>>(
         dn_exps, offsets, act_f16, moe_slots_f32, experts, inter, latent, -1.0f);
 }
 
