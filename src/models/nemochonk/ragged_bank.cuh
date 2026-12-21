@@ -28,7 +28,11 @@ static constexpr int kBlockRowsW2 = 8;
 __device__ __forceinline__ float warp_sum32(float v) {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
+#ifdef __HIPCC__
         v += __shfl_xor(v, offset, 32);
+#else
+        v += __shfl_xor_sync(0xffffffffU, v, offset, 32);
+#endif
     }
     return v;
 }
