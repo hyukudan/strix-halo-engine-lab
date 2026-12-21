@@ -558,6 +558,29 @@ __global__ void matmat_iu4_g64_soa_hip_kernel(const std::uint8_t *__restrict__ W
     const uint4 *w4 = reinterpret_cast<const uint4 *>(W + size_t(r) * (k >> 1U));
     const std::uint16_t *sc = reinterpret_cast<const std::uint16_t *>(W + packed_total) + size_t(r) * n_groups;
     float sum[BM]{};
+    if constexpr (BM >= 6) {
+        for (unsigned jj = lane; jj < n32; jj += 32U) {
+            const uint4 wv = load_nt_u4(w4 + jj);
+            const float d = strix::core::onfly::f16_bits_to_f32(__ldg(sc + (jj >> 1U)));
+            const unsigned xb = jj << 3U;
+            float4 wa[4], wb[4];
+            decode_i4x8(wv.x, wa[0], wb[0]);
+            decode_i4x8(wv.y, wa[1], wb[1]);
+            decode_i4x8(wv.z, wa[2], wb[2]);
+            decode_i4x8(wv.w, wa[3], wb[3]);
+#pragma unroll
+            for (int m = 0; m < BM; ++m) {
+                const float4 *x4 = reinterpret_cast<const float4 *>(X + size_t(m) * k);
+                float g = 0.0f;
+#pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    const unsigned off = xb + (w << 1U);
+                    g += dot_f4_f4(wa[w], __ldg(x4 + off)) + dot_f4_f4(wb[w], __ldg(x4 + off + 1U));
+                }
+                sum[m] = fmaf(d, g, sum[m]);
+            }
+        }
+    } else {
     auto do_step = [&](unsigned jj) {
         const uint4 wv = load_nt_u4(w4 + jj);
         const float d = strix::core::onfly::f16_bits_to_f32(__ldg(sc + (jj >> 1U)));
@@ -591,6 +614,7 @@ __global__ void matmat_iu4_g64_soa_hip_kernel(const std::uint8_t *__restrict__ W
         }
     }
     for (; j < n32; j += 32U) do_step(j);
+    }
 #pragma unroll
     for (int m = 0; m < BM; ++m) {
         const float v = warp_sum32(sum[m]);
@@ -608,6 +632,30 @@ __device__ __forceinline__ void iu4_g64_soa_row_dot_hip(
     const size_t packed_total = size_t(rows) * (k >> 1U);
     const uint4 *w4 = reinterpret_cast<const uint4 *>(W + size_t(r) * (k >> 1U));
     const std::uint16_t *sc = reinterpret_cast<const std::uint16_t *>(W + packed_total) + size_t(r) * n_groups;
+    if constexpr (BM >= 6) {
+        for (unsigned jj = lane; jj < n32; jj += 32U) {
+            const uint4 wv = load_nt_u4(w4 + jj);
+            const float d = strix::core::onfly::f16_bits_to_f32(__ldg(sc + (jj >> 1U)));
+            const unsigned xb = jj << 3U;
+            float4 wa[4], wb[4];
+            decode_i4x8(wv.x, wa[0], wb[0]);
+            decode_i4x8(wv.y, wa[1], wb[1]);
+            decode_i4x8(wv.z, wa[2], wb[2]);
+            decode_i4x8(wv.w, wa[3], wb[3]);
+#pragma unroll
+            for (int m = 0; m < BM; ++m) {
+                const float4 *x4 = reinterpret_cast<const float4 *>(X + size_t(m) * k);
+                float g = 0.0f;
+#pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    const unsigned off = xb + (w << 1U);
+                    g += dot_f4_f4(wa[w], __ldg(x4 + off)) + dot_f4_f4(wb[w], __ldg(x4 + off + 1U));
+                }
+                sum[m] = fmaf(d, g, sum[m]);
+            }
+        }
+        return;
+    }
     auto do_step = [&](unsigned jj) {
         const uint4 wv = load_nt_u4(w4 + jj);
         const float d = strix::core::onfly::f16_bits_to_f32(__ldg(sc + (jj >> 1U)));

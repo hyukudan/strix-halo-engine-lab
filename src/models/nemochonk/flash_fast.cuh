@@ -1449,6 +1449,18 @@ __global__ void recurrence_batch_kernel(float *__restrict__ memory,
     constexpr int KL = K / 4; // 32 floats per lane
     __shared__ float x[W], y[V], inv[R + 1], s_hist[W * HIST], s_taps[W * HIST], red[8];
     const int h = blockIdx.x;
+    const int slot = blockIdx.y;
+    if (slot > 0) {
+        memory += size_t(slot) * (size_t(gridDim.x) * V * K);
+        history += size_t(slot) * (size_t(gridDim.x) * W * HIST);
+        input += size_t(slot) * n_tok * gridDim.x * W;
+        beta += size_t(slot) * n_tok * gridDim.x * R;
+        decay += size_t(slot) * n_tok * gridDim.x;
+        gate += size_t(slot) * n_tok * gridDim.x * V;
+        out += size_t(slot) * n_tok * gridDim.x * V;
+        if (snap_mem) snap_mem += size_t(slot) * n_tok * (size_t(gridDim.x) * V * K);
+        if (snap_hist) snap_hist += size_t(slot) * n_tok * (size_t(gridDim.x) * W * HIST);
+    }
     const int j = threadIdx.x;
     const int v_row = j >> 2;
     const int k_lane = j & 3;
@@ -2309,6 +2321,15 @@ struct FastGDP {
     std::unique_ptr<gpu::Buffer<float>> memory, history;
     // Speculative verify snapshots [max_bm, ...] (allocated only when MTP is enabled)
     std::unique_ptr<gpu::Buffer<float>> snap_mem, snap_hist;
+    // Multi-slot contiguous buffers [C, ...] (allocated only when concurrency > 1)
+    std::unique_ptr<gpu::Buffer<float>> slot_mem, slot_hist;
+    std::unique_ptr<gpu::Buffer<float>> slot_snap_mem, slot_snap_hist;
+};
+
+struct SlotDSAKV {
+    std::unique_ptr<gpu::Buffer<std::uint8_t>> kv, idx_keys;
+    std::unique_ptr<gpu::Buffer<float>> kv_scales, idx_scales;
+    unsigned used = 0;
 };
 
 struct FastDSA {
@@ -2317,6 +2338,7 @@ struct FastDSA {
     std::unique_ptr<gpu::Buffer<std::uint8_t>> kv, idx_keys;
     std::unique_ptr<gpu::Buffer<float>> kv_scales, idx_scales;
     unsigned used = 0;
+    std::vector<SlotDSAKV> slots;
 };
 
 struct FastDenseFFN {
@@ -2505,10 +2527,18 @@ class FlashFastRunner {
     std::vector<std::unique_ptr<PlanarResidentLayer>> planar_slots_;
     unsigned n_compact_ = 0;
 
-    // Optional MTP drafter + BM<=4 verify buffers
+    // Optional MTP drafter + BM<=8 verify/multi-slot buffers
     std::unique_ptr<FastMTP> mtp_;
     unsigned ver_max_bm_ = 0;
+    unsigned multislot_c_ = 0;
+    float *d_slot_hidden_ = nullptr;          // [C, kD]
+    float *d_slot_mtp_emb_ = nullptr;         // [C, kD]
+    float *d_slot_mtp_eh_ = nullptr;          // [C, 2*kD]
+    float *d_slot_mtp_fused_ = nullptr;       // [C, kD]
+    float *d_slot_mtp_h_[2]{};                // [2][C, kD]
     std::array<unsigned, 92> saved_dsa_used_{};
+    std::array<std::array<unsigned, 4>, 92> saved_slot_dsa_used_{};
+    std::array<unsigned, 4> saved_slot_mtp_dsa_used_{};
     std::uint16_t *d_ver_emb_bf16_ = nullptr; // [4, kD]
     float *d_ver_lanes_ = nullptr;            // [4, 3*kD]
     float *d_ver_x_norm_ = nullptr;           // [4, kD]
@@ -3224,6 +3254,11 @@ class FlashFastRunner {
             if (h_ver_ids_) (void)hipHostFree(h_ver_ids_);
             if (h_ver_wts_) (void)hipHostFree(h_ver_wts_);
         }
+        if (d_slot_hidden_) (void)hipFree(d_slot_hidden_);
+        if (d_slot_mtp_emb_) (void)hipFree(d_slot_mtp_emb_);
+        if (d_slot_mtp_eh_) (void)hipFree(d_slot_mtp_eh_);
+        if (d_slot_mtp_fused_) (void)hipFree(d_slot_mtp_fused_);
+        for (auto &p : d_slot_mtp_h_) if (p) (void)hipFree(p);
         if (ev_ffn_norm_) (void)hipEventDestroy(ev_ffn_norm_);
         if (ev_sh_done_) (void)hipEventDestroy(ev_sh_done_);
         if (ev_ep_pack_) (void)hipEventDestroy(ev_ep_pack_);
@@ -4473,8 +4508,16 @@ class FlashFastRunner {
                 gguf_nano::matmat_iu4_g64_soa_hip_kernel<4, 3><<<grid, 128, 0, stream_>>>(m.ptr, x, y, m.cols, m.rows, clamp);
             else if (BM == 4U)
                 gguf_nano::matmat_iu4_g64_soa_hip_kernel<4, 4><<<grid, 128, 0, stream_>>>(m.ptr, x, y, m.cols, m.rows, clamp);
-            else
-                throw std::invalid_argument("bm_gemv: BM out of [1..4]");
+            else if (BM == 6U)
+                gguf_nano::matmat_iu4_g64_soa_hip_kernel<4, 6><<<grid, 128, 0, stream_>>>(m.ptr, x, y, m.cols, m.rows, clamp);
+            else if (BM == 8U)
+                gguf_nano::matmat_iu4_g64_soa_hip_kernel<4, 8><<<grid, 128, 0, stream_>>>(m.ptr, x, y, m.cols, m.rows, clamp);
+            else {
+                for (unsigned off = 0; off < BM; off += 4U) {
+                    const unsigned step = std::min(4U, BM - off);
+                    bm_gemv(m, x + size_t(off) * m.cols, y + size_t(off) * m.rows, step, clamp);
+                }
+            }
             return;
         }
         for (unsigned r = 0; r < BM; ++r)
@@ -4484,6 +4527,7 @@ class FlashFastRunner {
     template <class ExchangeFn>
     unsigned draft_next(const float *h_prev, unsigned token_id, float *h_out, ExchangeFn &&exchange_partial) {
         const auto mt0 = mtp_prof_en_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const auto dp0 = std::chrono::steady_clock::now();
         auto &mtp = *mtp_;
         auto &d = *mtp.dsa;
         auto &m = *mtp.moe;
@@ -5024,6 +5068,780 @@ class FlashFastRunner {
                 auto &fl = layers_[l];
                 if (fl.kind == '*' && fl.dsa)
                     fl.dsa->used = saved_dsa_used_[l] + kept;
+            }
+        }
+    }
+
+    void ensure_ver_scratch(unsigned max_bm) {
+        if (max_bm <= ver_max_bm_) return;
+        if (ver_max_bm_ > 0) {
+            auto f = [](auto *&p) { if (p) { (void)hipFree(p); p = nullptr; } };
+            f(d_ver_emb_bf16_); f(d_ver_lanes_); f(d_ver_x_norm_); f(d_ver_shortcut_);
+            f(d_ver_y_); f(d_ver_tmp_); f(d_ver_q_); f(d_ver_k_); f(d_ver_v_); f(d_ver_qkv_);
+            f(d_ver_beta_); f(d_ver_decay_); f(d_ver_gate_); f(d_ver_idx_k_); f(d_ver_z_);
+            f(d_ver_z_gather_); f(d_ver_logits_); f(d_ver_ids_); f(d_ver_wts_);
+            f(d_ver_moe_act_); f(d_ver_moe_out_); f(d_ver_moe_up_); f(d_ver_sh_act_);
+            f(d_ver_sh_out_); f(d_ver_hidden_); f(d_ver_tok_idx_); f(d_ver_tok_wts_);
+            f(d_ver_lm_val_); f(d_ver_lm_idx_); f(d_ver_best_ids_); f(d_ver_best_vals_);
+            if (h_ver_moe_mixed_) { (void)hipHostFree(h_ver_moe_mixed_); h_ver_moe_mixed_ = nullptr; d_ver_moe_mixed_ = nullptr; }
+            if (h_ver_tp_tmp_) { (void)hipHostFree(h_ver_tp_tmp_); h_ver_tp_tmp_ = nullptr; d_ver_tp_tmp_ = nullptr; }
+            if (h_ver_ids_) { (void)hipHostFree(h_ver_ids_); h_ver_ids_ = nullptr; }
+            if (h_ver_wts_) { (void)hipHostFree(h_ver_wts_); h_ver_wts_ = nullptr; }
+            for (auto &arr : g_ver_pre_) for (auto &g : arr) if (g) { (void)hipGraphExecDestroy(g); g = nullptr; }
+            for (auto &arr : g_ver_post_) for (auto &g : arr) if (g) { (void)hipGraphExecDestroy(g); g = nullptr; }
+        }
+        ver_max_bm_ = max_bm;
+        const std::size_t B = max_bm;
+        gpu::check(hipMalloc(&d_ver_emb_bf16_, B * kD * sizeof(std::uint16_t)));
+        gpu::check(hipMalloc(&d_ver_lanes_, B * 3U * kD * sizeof(float)));
+        gpu::check(hipMalloc(&d_ver_x_norm_, B * kD * sizeof(float)));
+        gpu::check(hipMalloc(&d_ver_shortcut_, B * kD * sizeof(float)));
+        gpu::check(hipMalloc(&d_ver_y_, B * tp_dense_dim_ * sizeof(float)));
+        gpu::check(hipMalloc(&d_ver_tmp_, B * tp_dense_dim_ * sizeof(float)));
+        gpu::check(hipMalloc(&d_ver_q_, B * std::max(dsa_q_dim_, gdp_heads_ * 128U) * sizeof(float)));
+        gpu::check(hipMalloc(&d_ver_k_, B * gdp_heads_ * 384U * sizeof(float)));
+        gpu::check(hipMalloc(&d_ver_v_, B * gdp_heads_ * 192U * sizeof(float)));
+        gpu::check(hipMalloc(&d_ver_qkv_, B * (gdp_heads_ * 704U) * sizeof(float)));
+        gpu::check(hipMalloc(&d_ver_beta_, B * (gdp_heads_ * 3U) * sizeof(float)));
+        gpu::check(hipMalloc(&d_ver_decay_, B * gdp_heads_ * sizeof(float)));
+        gpu::check(hipMalloc(&d_ver_gate_, B * gdp_g_dim_ * sizeof(float)));
+        gpu::check(hipMalloc(&d_ver_idx_k_, B * 128U * sizeof(float)));
+        gpu::check(hipMalloc(&d_ver_z_, B * kLatent * sizeof(float)));
+        gpu::check(hipMalloc(&d_ver_z_gather_, B * kLatent * sizeof(float)));
+        gpu::check(hipMalloc(&d_ver_logits_, B * kExperts * sizeof(float)));
+        gpu::check(hipMalloc(&d_ver_ids_, B * kTopK * sizeof(unsigned)));
+        gpu::check(hipMalloc(&d_ver_wts_, B * kTopK * sizeof(float)));
+        gpu::check(hipMalloc(&d_ver_moe_act_, B * kHidden * sizeof(float)));
+        gpu::check(hipMalloc(&d_ver_moe_out_, B * kLatent * sizeof(float)));
+        gpu::check(hipMalloc(&d_ver_moe_up_, B * kD * sizeof(float)));
+        gpu::check(hipMalloc(&d_ver_sh_act_, B * tp_sh_dim_ * sizeof(float)));
+        gpu::check(hipMalloc(&d_ver_sh_out_, B * kD * sizeof(float)));
+        gpu::check(hipMalloc(&d_ver_hidden_, B * kD * sizeof(float)));
+        gpu::check(hipMalloc(&d_ver_tok_idx_, B * sizeof(unsigned)));
+        gpu::check(hipMalloc(&d_ver_tok_wts_, B * sizeof(float)));
+        const unsigned lm_blocks = (head_rows_ + 3U) / 4U;
+        gpu::check(hipMalloc(&d_ver_lm_val_, B * size_t(lm_blocks) * sizeof(float)));
+        gpu::check(hipMalloc(&d_ver_lm_idx_, B * size_t(lm_blocks) * sizeof(unsigned)));
+        gpu::check(hipMalloc(&d_ver_best_ids_, B * sizeof(unsigned)));
+        gpu::check(hipMalloc(&d_ver_best_vals_, B * sizeof(float)));
+        gpu::check(hipHostMalloc(&h_ver_moe_mixed_, B * (kLatent + kD) * sizeof(float), hipHostMallocMapped));
+        gpu::check(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_ver_moe_mixed_), h_ver_moe_mixed_, 0));
+        gpu::check(hipHostMalloc(&h_ver_tp_tmp_, B * kD * sizeof(float), hipHostMallocMapped));
+        gpu::check(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_ver_tp_tmp_), h_ver_tp_tmp_, 0));
+        gpu::check(hipHostMalloc(&h_ver_ids_, B * kTopK * sizeof(unsigned), hipHostMallocMapped));
+        gpu::check(hipHostMalloc(&h_ver_wts_, B * kTopK * sizeof(float), hipHostMallocMapped));
+    }
+
+    void init_multislot(unsigned C, unsigned per_slot_bm, bool with_mtp) {
+        if (C != 2U && C != 4U)
+            throw std::invalid_argument("init_multislot: C must be 2 or 4");
+        const unsigned max_bm = C * per_slot_bm;
+        if (max_bm > 8U)
+            throw std::invalid_argument("init_multislot: C * per_slot_bm must be <= 8");
+        multislot_c_ = C;
+        ensure_ver_scratch(max_bm);
+        if (!d_slot_hidden_) gpu::check(hipMalloc(&d_slot_hidden_, std::size_t(C) * kD * sizeof(float)));
+        if (with_mtp) {
+            if (!d_slot_mtp_emb_) gpu::check(hipMalloc(&d_slot_mtp_emb_, std::size_t(C) * kD * sizeof(float)));
+            if (!d_slot_mtp_eh_) gpu::check(hipMalloc(&d_slot_mtp_eh_, std::size_t(C) * 2U * kD * sizeof(float)));
+            if (!d_slot_mtp_fused_) gpu::check(hipMalloc(&d_slot_mtp_fused_, std::size_t(C) * kD * sizeof(float)));
+            for (int s = 0; s < 2; ++s)
+                if (!d_slot_mtp_h_[s]) gpu::check(hipMalloc(&d_slot_mtp_h_[s], std::size_t(C) * kD * sizeof(float)));
+        }
+        const std::size_t mem_n = std::size_t(gdp_heads_) * 128U * 64U;
+        const std::size_t hist_n = std::size_t(gdp_heads_) * 704U * 4U;
+        std::size_t alloc_bytes = 0;
+        for (unsigned l = 0; l < 92; ++l) {
+            auto &fl = layers_[l];
+            if (fl.kind == 'M' && fl.gdp) {
+                fl.gdp->slot_mem = std::make_unique<gpu::Buffer<float>>(std::size_t(C) * mem_n);
+                fl.gdp->slot_hist = std::make_unique<gpu::Buffer<float>>(std::size_t(C) * hist_n);
+                alloc_bytes += std::size_t(C) * (mem_n + hist_n) * sizeof(float);
+                if (per_slot_bm > 1U) {
+                    fl.gdp->slot_snap_mem = std::make_unique<gpu::Buffer<float>>(std::size_t(max_bm) * mem_n);
+                    fl.gdp->slot_snap_hist = std::make_unique<gpu::Buffer<float>>(std::size_t(max_bm) * hist_n);
+                    alloc_bytes += std::size_t(max_bm) * (mem_n + hist_n) * sizeof(float);
+                }
+            } else if (fl.kind == '*' && fl.dsa) {
+                fl.dsa->slots.resize(C);
+                for (unsigned c = 0; c < C; ++c) {
+                    auto &skv = fl.dsa->slots[c];
+                    skv.kv = std::make_unique<gpu::Buffer<std::uint8_t>>(std::size_t(cap_) * 2U * 256U);
+                    skv.kv_scales = std::make_unique<gpu::Buffer<float>>(std::size_t(cap_) * 2U * 2U);
+                    skv.idx_keys = std::make_unique<gpu::Buffer<std::uint8_t>>(std::size_t(cap_) * 128U);
+                    skv.idx_scales = std::make_unique<gpu::Buffer<float>>(std::size_t(cap_));
+                    skv.used = 0;
+                    alloc_bytes += std::size_t(cap_) * (512U + 16U + 128U + 4U);
+                }
+            }
+        }
+        if (with_mtp && mtp_ && mtp_->dsa) {
+            mtp_->dsa->slots.resize(C);
+            for (unsigned c = 0; c < C; ++c) {
+                auto &skv = mtp_->dsa->slots[c];
+                skv.kv = std::make_unique<gpu::Buffer<std::uint8_t>>(std::size_t(cap_) * 2U * 256U);
+                skv.kv_scales = std::make_unique<gpu::Buffer<float>>(std::size_t(cap_) * 2U * 2U);
+                skv.idx_keys = std::make_unique<gpu::Buffer<std::uint8_t>>(std::size_t(cap_) * 128U);
+                skv.idx_scales = std::make_unique<gpu::Buffer<float>>(std::size_t(cap_));
+                skv.used = 0;
+                alloc_bytes += std::size_t(cap_) * (512U + 16U + 128U + 4U);
+            }
+        }
+        std::fprintf(stderr, "flash-fast rank %u/%u: multislot C=%u (per_slot_bm=%u, max_bm=%u, mtp=%d) allocated %.3f GiB\n",
+                     rank_, world_, C, per_slot_bm, max_bm, with_mtp ? 1 : 0,
+                     double(alloc_bytes) / (1024.0 * 1024.0 * 1024.0));
+    }
+
+    void copy_single_state_to_slots(unsigned C) {
+        const std::size_t mem_n = std::size_t(gdp_heads_) * 128U * 64U;
+        const std::size_t hist_n = std::size_t(gdp_heads_) * 704U * 4U;
+        for (unsigned c = 0; c < C; ++c) {
+            gpu::check(hipMemcpyAsync(d_slot_hidden_ + std::size_t(c) * kD, d_hidden_,
+                                      kD * sizeof(float), hipMemcpyDeviceToDevice, stream_));
+        }
+        for (unsigned l = 0; l < 92; ++l) {
+            auto &fl = layers_[l];
+            if (fl.kind == 'M' && fl.gdp) {
+                for (unsigned c = 0; c < C; ++c) {
+                    gpu::check(hipMemcpyAsync(fl.gdp->slot_mem->p + std::size_t(c) * mem_n, fl.gdp->memory->p,
+                                              mem_n * sizeof(float), hipMemcpyDeviceToDevice, stream_));
+                    gpu::check(hipMemcpyAsync(fl.gdp->slot_hist->p + std::size_t(c) * hist_n, fl.gdp->history->p,
+                                              hist_n * sizeof(float), hipMemcpyDeviceToDevice, stream_));
+                }
+            } else if (fl.kind == '*' && fl.dsa) {
+                const unsigned u = fl.dsa->used;
+                for (unsigned c = 0; c < C; ++c) {
+                    auto &skv = fl.dsa->slots[c];
+                    skv.used = u;
+                    if (u > 0) {
+                        gpu::check(hipMemcpyAsync(skv.kv->p, fl.dsa->kv->p,
+                                                  std::size_t(u) * 2U * 256U, hipMemcpyDeviceToDevice, stream_));
+                        gpu::check(hipMemcpyAsync(skv.kv_scales->p, fl.dsa->kv_scales->p,
+                                                  std::size_t(u) * 4U * sizeof(float), hipMemcpyDeviceToDevice, stream_));
+                        gpu::check(hipMemcpyAsync(skv.idx_keys->p, fl.dsa->idx_keys->p,
+                                                  std::size_t(u) * 128U, hipMemcpyDeviceToDevice, stream_));
+                        gpu::check(hipMemcpyAsync(skv.idx_scales->p, fl.dsa->idx_scales->p,
+                                                  std::size_t(u) * sizeof(float), hipMemcpyDeviceToDevice, stream_));
+                    }
+                }
+            }
+        }
+        if (mtp_ && mtp_->dsa && !mtp_->dsa->slots.empty()) {
+            const unsigned u = mtp_->dsa->used;
+            for (unsigned c = 0; c < C; ++c) {
+                auto &skv = mtp_->dsa->slots[c];
+                skv.used = u;
+                if (u > 0) {
+                    gpu::check(hipMemcpyAsync(skv.kv->p, mtp_->dsa->kv->p,
+                                              std::size_t(u) * 2U * 256U, hipMemcpyDeviceToDevice, stream_));
+                    gpu::check(hipMemcpyAsync(skv.kv_scales->p, mtp_->dsa->kv_scales->p,
+                                              std::size_t(u) * 4U * sizeof(float), hipMemcpyDeviceToDevice, stream_));
+                    gpu::check(hipMemcpyAsync(skv.idx_keys->p, mtp_->dsa->idx_keys->p,
+                                              std::size_t(u) * 128U, hipMemcpyDeviceToDevice, stream_));
+                    gpu::check(hipMemcpyAsync(skv.idx_scales->p, mtp_->dsa->idx_scales->p,
+                                              std::size_t(u) * sizeof(float), hipMemcpyDeviceToDevice, stream_));
+                }
+            }
+        }
+        gpu::check(hipStreamSynchronize(stream_));
+    }
+
+    const float *slot_hidden_ptr() const { return d_slot_hidden_; }
+    float *slot_mtp_h_ptr(unsigned step) const { return d_slot_mtp_h_[step]; }
+    unsigned slot_mtp_used(unsigned c) const {
+        return (mtp_ && mtp_->dsa && c < mtp_->dsa->slots.size()) ? mtp_->dsa->slots[c].used : 0U;
+    }
+    void set_slot_mtp_used(unsigned c, unsigned u) {
+        if (mtp_ && mtp_->dsa && c < mtp_->dsa->slots.size()) mtp_->dsa->slots[c].used = u;
+    }
+
+    void launch_lm_head_batch(const float *hidden_ptr, unsigned BM, unsigned *out_ids) {
+        const unsigned lm_blocks = (head_rows_ + 3U) / 4U;
+        if (output_head_.fmt == DenseFormat::IU4 && (BM == 2U || BM == 3U || BM == 4U || BM == 6U || BM == 8U)) {
+            if (BM == 2U)
+                lm_head_argmax_iu4_g64_soa_batch_kernel<4, 2><<<lm_blocks, 128, 0, stream_>>>(
+                    output_head_.ptr, hidden_ptr, d_ver_lm_val_, d_ver_lm_idx_, kD, head_rows_);
+            else if (BM == 3U)
+                lm_head_argmax_iu4_g64_soa_batch_kernel<4, 3><<<lm_blocks, 128, 0, stream_>>>(
+                    output_head_.ptr, hidden_ptr, d_ver_lm_val_, d_ver_lm_idx_, kD, head_rows_);
+            else if (BM == 4U)
+                lm_head_argmax_iu4_g64_soa_batch_kernel<4, 4><<<lm_blocks, 128, 0, stream_>>>(
+                    output_head_.ptr, hidden_ptr, d_ver_lm_val_, d_ver_lm_idx_, kD, head_rows_);
+            else if (BM == 6U)
+                lm_head_argmax_iu4_g64_soa_batch_kernel<4, 6><<<lm_blocks, 128, 0, stream_>>>(
+                    output_head_.ptr, hidden_ptr, d_ver_lm_val_, d_ver_lm_idx_, kD, head_rows_);
+            else
+                lm_head_argmax_iu4_g64_soa_batch_kernel<4, 8><<<lm_blocks, 128, 0, stream_>>>(
+                    output_head_.ptr, hidden_ptr, d_ver_lm_val_, d_ver_lm_idx_, kD, head_rows_);
+            argmax_reduce_final_batch_kernel<<<BM, 256, 0, stream_>>>(
+                d_ver_lm_val_, d_ver_lm_idx_, lm_blocks, d_ver_best_ids_, d_ver_best_vals_, head_row_off_);
+            std::array<float, 8> tvals{};
+            gpu::check(hipMemcpyAsync(out_ids, d_ver_best_ids_, BM * sizeof(unsigned),
+                                      hipMemcpyDeviceToHost, stream_));
+            if (world_ > 1 && argmax_reduce_fn_)
+                gpu::check(hipMemcpyAsync(tvals.data(), d_ver_best_vals_, BM * sizeof(float),
+                                          hipMemcpyDeviceToHost, stream_));
+            gpu::check(hipStreamSynchronize(stream_));
+            if (world_ > 1 && argmax_reduce_fn_) argmax_reduce_fn_(out_ids, tvals.data(), BM);
+        } else {
+            for (unsigned t = 0; t < BM; ++t)
+                out_ids[t] = select_from(hidden_ptr + std::size_t(t) * kD);
+        }
+    }
+
+    template <class ExchangeBatchFn>
+    void draft_slots_batch(unsigned C, const float *h_prev_slots, std::span<const unsigned> token_ids,
+                           float *h_out_slots, unsigned *out_drafts, ExchangeBatchFn &&exchange_batch) {
+        const auto dp0 = std::chrono::steady_clock::now();
+        auto &mtp = *mtp_;
+        auto &d = *mtp.dsa;
+        auto &m = *mtp.moe;
+        std::vector<std::uint16_t> emb_host(std::size_t(C) * kD);
+        for (unsigned c = 0; c < C; ++c) {
+            weight::Slice row_slice;
+            auto st = weight::subslice(emb_slice_, {size_t(token_ids[c]) * kD * 2U, kD * 2U}, row_slice);
+            if (!st) throw std::runtime_error(st.detail);
+            weight::check_read(weight::read_slice(row_slice,
+                std::as_writable_bytes(std::span(emb_host.data() + size_t(c) * kD, kD))));
+        }
+        gpu::check(hipMemcpyAsync(d_ver_emb_bf16_, emb_host.data(), emb_host.size() * 2U,
+                                  hipMemcpyHostToDevice, stream_));
+        for (unsigned c = 0; c < C; ++c) {
+            bf16_to_f32_row_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(
+                d_ver_emb_bf16_ + std::size_t(c) * kD, d_slot_mtp_emb_ + std::size_t(c) * kD, kD);
+            rms_norm_out_kernel<<<1, 256, 0, stream_>>>(
+                d_slot_mtp_emb_ + std::size_t(c) * kD, mtp.norm_e->p, nullptr,
+                d_slot_mtp_eh_ + std::size_t(c) * 2U * kD, kD, 1e-5f);
+            rms_norm_out_kernel<<<1, 256, 0, stream_>>>(
+                h_prev_slots + std::size_t(c) * kD, mtp.norm_h->p, nullptr,
+                d_slot_mtp_eh_ + std::size_t(c) * 2U * kD + kD, kD, 1e-5f);
+        }
+        bm_gemv(mtp.eh_linear, d_slot_mtp_eh_, d_slot_mtp_fused_, C);
+        rms_norm_out_batch_kernel<<<C, 256, 0, stream_>>>(
+            d_slot_mtp_fused_, mtp.attn_norm->p, nullptr, d_ver_x_norm_, kD, 1e-5f);
+
+        bm_gemv(d.idx_wk, d_ver_x_norm_, d_ver_idx_k_, C);
+        rms_norm_out_batch_kernel<<<C, 256, 0, stream_>>>(
+            d_ver_idx_k_, d.idx_k_norm_w->p, d.idx_k_norm_b->p, d_ver_idx_k_, 128U, 1e-6f);
+        bm_gemv(d.wq, d_ver_x_norm_, d_ver_q_, C);
+        bm_gemv(d.wk, d_ver_x_norm_, d_ver_k_, C);
+        bm_gemv(d.wv, d_ver_x_norm_, d_ver_v_, C);
+        for (unsigned c = 0; c < C; ++c) {
+            auto &skv = d.slots[c];
+            append_e4m3_kernel<<<1, 128, 0, stream_>>>(
+                d_ver_idx_k_ + std::size_t(c) * 128U,
+                skv.idx_keys->p + std::size_t(skv.used) * 128U, skv.idx_scales->p + skv.used, 128U);
+            append_e4m3_kernel<<<2, 128, 0, stream_>>>(
+                d_ver_k_ + std::size_t(c) * 256U,
+                skv.kv->p + std::size_t(skv.used * 2U) * 256U, skv.kv_scales->p + std::size_t(skv.used * 2U) * 2U, 256U);
+            append_e4m3_kernel<<<2, 128, 0, stream_>>>(
+                d_ver_v_ + std::size_t(c) * 256U,
+                skv.kv->p + std::size_t(skv.used * 2U + 1U) * 256U, skv.kv_scales->p + std::size_t(skv.used * 2U + 1U) * 2U, 256U);
+            const unsigned n = skv.used + 1U;
+            const unsigned *sel_ptr = nullptr;
+            unsigned k_sel = n;
+            if (n > 2048U) {
+                const float *xn = d_ver_x_norm_ + std::size_t(c) * kD;
+                rms_norm_out_kernel<<<1, 256, 0, stream_>>>(
+                    xn, d.idx_q_norm_w->p, d.idx_q_norm_b->p, d_tmp_, kD, 1e-6f);
+                gemv(d.idx_wq_b, d_tmp_, d_idx_q_);
+                gemv(d.idx_weights, xn, d_idx_w_);
+                round_iq_e4m3_kernel<<<8, 128, 0, stream_>>>(d_idx_q_, d_idx_qr_, 128U, 8U);
+                gpu::index_scores<<<(n + 255U) / 256U, 256, 0, stream_>>>(
+                    skv.idx_keys->p, skv.idx_scales->p, d_idx_qr_, d_idx_w_, d_scores_, n, 128U, 8U);
+                fill_iota_kernel<<<(n + 255U) / 256U, 256, 0, stream_>>>(d_idx_ids_, n);
+                gpu::check(hipStreamSynchronize(stream_));
+                thrust::stable_sort_by_key(thrust::device, d_scores_, d_scores_ + n, d_idx_ids_,
+                                           thrust::greater<float>());
+                sel_ptr = d_idx_ids_;
+                k_sel = 2048U;
+            }
+            selected_fast_kernel<<<dsa_q_heads_, 256, size_t(k_sel) * sizeof(float), stream_>>>(
+                skv.kv->p, skv.kv_scales->p, sel_ptr,
+                d_ver_q_ + std::size_t(c) * dsa_q_dim_, d_ver_y_ + std::size_t(c) * dsa_q_dim_, k_sel, 256U);
+            skv.used = n;
+        }
+        if (world_ > 1) {
+            bm_gemv(d.wo, d_ver_y_, d_ver_tp_tmp_, C);
+            gpu::check(hipStreamSynchronize(stream_));
+            if (tp_reduce_fn_) tp_reduce_fn_(h_ver_tp_tmp_, std::size_t(C) * kD);
+            std::atomic_thread_fence(std::memory_order_release);
+            vec_add_kernel<<<unsigned((std::size_t(C) * kD + 255U) / 256U), 256, 0, stream_>>>(
+                d_slot_mtp_fused_, d_ver_tp_tmp_, unsigned(std::size_t(C) * kD));
+        } else {
+            bm_gemv(d.wo, d_ver_y_, d_ver_tmp_, C);
+            vec_add_kernel<<<unsigned((std::size_t(C) * kD + 255U) / 256U), 256, 0, stream_>>>(
+                d_slot_mtp_fused_, d_ver_tmp_, unsigned(std::size_t(C) * kD));
+        }
+
+        const auto &pl = *mtp.experts;
+        rms_norm_out_batch_kernel<<<C, 256, 0, stream_>>>(
+            d_slot_mtp_fused_, mtp.ffn_norm->p, nullptr, d_ver_x_norm_, kD, 1e-5f);
+        bm_gemv(m.down_proj, d_ver_x_norm_, d_ver_z_, C);
+        bm_gemv(m.gate, d_ver_x_norm_, d_ver_logits_, C);
+        gguf_nano::route_fast_batch_kernel<<<C, 32, 0, stream_>>>(
+            d_ver_logits_, m.router_biases->p, kExperts, kTopK, d_ver_ids_, d_ver_wts_);
+        gpu::check(hipMemsetAsync(d_ver_moe_mixed_, 0, std::size_t(C) * kLatent * sizeof(float), stream_));
+        gpu::check(hipMemcpyAsync(h_ver_ids_, d_ver_ids_, std::size_t(C) * kTopK * sizeof(unsigned),
+                                  hipMemcpyDeviceToHost, stream_));
+        gpu::check(hipMemcpyAsync(h_ver_wts_, d_ver_wts_, std::size_t(C) * kTopK * sizeof(float),
+                                  hipMemcpyDeviceToHost, stream_));
+        gpu::check(hipStreamSynchronize(stream_));
+
+        std::vector<std::vector<std::pair<unsigned, unsigned>>> exp_bins(expert_count_);
+        for (unsigned c = 0; c < C; ++c) {
+            for (unsigned i = 0; i < kTopK; ++i) {
+                const unsigned gid = h_ver_ids_[size_t(c) * kTopK + i];
+                if (gid >= first_expert_ && gid < first_expert_ + expert_count_)
+                    exp_bins[gid - first_expert_].emplace_back(c, i);
+            }
+        }
+        std::array<unsigned, 4> h_ti{};
+        std::array<float, 4> h_tw{};
+        const std::size_t w1_w_bytes = std::size_t(kHidden) * (kLatent / 2U);
+        const std::size_t w1_s_bytes = std::size_t(kHidden) * (kLatent / 32U);
+        const std::size_t w2_w_bytes = std::size_t(kLatent) * (kHidden / 2U);
+        for (unsigned lid = 0; lid < expert_count_; ++lid) {
+            const auto &bin = exp_bins[lid];
+            if (bin.empty()) continue;
+            const std::uint8_t *eb = pl.bytes->p + std::size_t(lid) * pl.stride;
+            for (unsigned off = 0; off < bin.size(); off += 4U) {
+                const unsigned cnt = std::min<unsigned>(4U, unsigned(bin.size() - off));
+                if (cnt == 1U) {
+                    const unsigned t = bin[off].first;
+                    const unsigned i = bin[off].second;
+                    k_planar_matvec_fast<4, false><<<(kHidden + 3U) / 4U, 128, 0, stream_>>>(
+                        eb, eb + w1_w_bytes, d_ver_z_ + size_t(t) * kLatent, d_moe_act_, kLatent, kHidden, kClamp);
+                    k_planar_matvec_fast<4, true><<<(kLatent + 3U) / 4U, 128, 0, stream_>>>(
+                        eb + w1_w_bytes + w1_s_bytes, eb + w1_w_bytes + w1_s_bytes + w2_w_bytes,
+                        d_moe_act_, d_ver_moe_mixed_ + size_t(t) * kLatent, kHidden, kLatent, -1.0f,
+                        kRoutedScale, d_ver_wts_ + size_t(t) * kTopK, i);
+                } else {
+                    for (unsigned b = 0; b < cnt; ++b) {
+                        h_ti[b] = bin[off + b].first;
+                        h_tw[b] = h_ver_wts_[size_t(bin[off + b].first) * kTopK + bin[off + b].second];
+                    }
+                    gpu::check(hipMemcpyAsync(d_ver_tok_idx_, h_ti.data(), cnt * sizeof(unsigned),
+                                              hipMemcpyHostToDevice, stream_));
+                    gpu::check(hipMemcpyAsync(d_ver_tok_wts_, h_tw.data(), cnt * sizeof(float),
+                                              hipMemcpyHostToDevice, stream_));
+                    gather_f32_rows_kernel<<<dim3((kLatent + 255U) / 256U, cnt), 256, 0, stream_>>>(
+                        d_ver_z_, d_ver_tok_idx_, d_ver_z_gather_, kLatent, cnt);
+                    auto launch_cnt = [&](auto cnt_tag) {
+                        constexpr int CT = decltype(cnt_tag)::value;
+                        k_planar_matmat_batch<4, CT, false><<<(kHidden + 3U) / 4U, 128, 0, stream_>>>(
+                            eb, eb + w1_w_bytes, d_ver_z_gather_, d_ver_moe_act_, kLatent, kHidden, kClamp);
+                        k_planar_matmat_batch<4, CT, true><<<(kLatent + 3U) / 4U, 128, 0, stream_>>>(
+                            eb + w1_w_bytes + w1_s_bytes, eb + w1_w_bytes + w1_s_bytes + w2_w_bytes,
+                            d_ver_moe_act_, d_ver_moe_mixed_, kHidden, kLatent, -1.0f,
+                            kRoutedScale, d_ver_tok_idx_, d_ver_tok_wts_);
+                    };
+                    if (cnt == 2U) launch_cnt(std::integral_constant<int, 2>{});
+                    else if (cnt == 3U) launch_cnt(std::integral_constant<int, 3>{});
+                    else launch_cnt(std::integral_constant<int, 4>{});
+                }
+            }
+        }
+        if (world_ > 1) {
+            float *d_sh_fused = d_ver_moe_mixed_ + std::size_t(C) * kLatent;
+            bm_gemv(m.shared_w1, d_ver_x_norm_, d_ver_sh_act_, C, kClamp);
+            bm_gemv(m.shared_w2, d_ver_sh_act_, d_sh_fused, C);
+            gpu::check(hipStreamSynchronize(stream_));
+            if (tp_moe_sh_reduce_fn_) {
+                tp_moe_sh_reduce_fn_(std::span<const unsigned>(h_ver_ids_, std::size_t(C) * kTopK),
+                                     h_ver_moe_mixed_, std::size_t(C) * (kLatent + kD));
+            } else {
+                exchange_batch(std::span<const unsigned>(h_ver_ids_, std::size_t(C) * kTopK),
+                               h_ver_moe_mixed_, std::size_t(C) * kLatent);
+                if (tp_reduce_fn_) tp_reduce_fn_(h_ver_moe_mixed_ + std::size_t(C) * kLatent, std::size_t(C) * kD);
+            }
+            std::atomic_thread_fence(std::memory_order_release);
+        } else {
+            bm_gemv(m.shared_w1, d_ver_x_norm_, d_ver_sh_act_, C, kClamp);
+            bm_gemv(m.shared_w2, d_ver_sh_act_, d_ver_sh_out_, C);
+        }
+        const float *sh_ptr = (world_ > 1) ? (d_ver_moe_mixed_ + std::size_t(C) * kLatent) : d_ver_sh_out_;
+        rms_norm_out_batch_kernel<<<C, 256, 0, stream_>>>(
+            d_ver_moe_mixed_, m.routed_norm->p, nullptr, d_ver_moe_out_, kLatent, 1e-5f);
+        bm_gemv(m.up_proj, d_ver_moe_out_, d_ver_moe_up_, C);
+        vec_add_into_batch_kernel<<<unsigned((std::size_t(C) * kD + 255U) / 256U), 256, 0, stream_>>>(
+            d_ver_tmp_, d_ver_moe_up_, sh_ptr, std::size_t(C) * kD);
+        vec_add_kernel<<<unsigned((std::size_t(C) * kD + 255U) / 256U), 256, 0, stream_>>>(
+            d_slot_mtp_fused_, d_ver_tmp_, unsigned(std::size_t(C) * kD));
+        rms_norm_out_batch_kernel<<<C, 256, 0, stream_>>>(
+            d_slot_mtp_fused_, mtp.norm_out->p, nullptr, h_out_slots, kD, 1e-5f);
+        launch_lm_head_batch(h_out_slots, C, out_drafts);
+        if (prof_en_) {
+            const double ds = std::chrono::duration<double>(std::chrono::steady_clock::now() - dp0).count();
+            std::fprintf(stderr, "ms-draft(C=%u): %.3f ms\n", C, ds * 1000.0);
+        }
+    }
+
+    template <class ExchangeBatchFn>
+    std::array<unsigned, 8> forward_slots_batch(unsigned C, unsigned per_slot_bm,
+                                                std::span<const unsigned> tokens,
+                                                ExchangeBatchFn &&exchange_batch) {
+        const unsigned BM = C * per_slot_bm;
+        if (tokens.size() != BM || BM == 0 || BM > ver_max_bm_)
+            throw std::invalid_argument("forward_slots_batch: invalid BM");
+        double t_gdp = 0, t_dsa = 0, t_tp_ar = 0, t_exp_c = 0, t_exp_p = 0, t_ep2 = 0, t_post = 0, t_ffn = 0, t_lm = 0;
+        const auto mclk = []() { return std::chrono::steady_clock::now(); };
+        const auto mdiff = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+            return std::chrono::duration<double>(b - a).count();
+        };
+        const auto wall0 = mclk();
+
+        // Save per-slot DSA cursors for rollback
+        for (unsigned l = 0; l < 92; ++l)
+            if (layers_[l].kind == '*' && layers_[l].dsa)
+                for (unsigned c = 0; c < C; ++c)
+                    saved_slot_dsa_used_[l][c] = layers_[l].dsa->slots[c].used;
+
+        // 1. Fetch BM embedding rows -> d_ver_lanes_
+        std::vector<std::uint16_t> emb_host(std::size_t(BM) * kD);
+        for (unsigned t = 0; t < BM; ++t) {
+            weight::Slice row_slice;
+            auto st = weight::subslice(emb_slice_, {size_t(tokens[t]) * kD * 2U, kD * 2U}, row_slice);
+            if (!st) throw std::runtime_error(st.detail);
+            weight::check_read(weight::read_slice(row_slice,
+                std::as_writable_bytes(std::span(emb_host.data() + size_t(t) * kD, kD))));
+        }
+        gpu::check(hipMemcpyAsync(d_ver_emb_bf16_, emb_host.data(), emb_host.size() * 2U,
+                                  hipMemcpyHostToDevice, stream_));
+        init_lanes_from_bf16_batch_kernel<<<dim3((kD + 255U) / 256U, BM), 256, 0, stream_>>>(
+            d_ver_emb_bf16_, d_ver_lanes_, kD, BM);
+
+        std::vector<std::vector<std::pair<unsigned, unsigned>>> exp_bins(expert_count_);
+        std::array<unsigned, 4> h_ti{};
+        std::array<float, 4> h_tw{};
+
+        for (unsigned l = 0; l < 92; ++l) {
+            if (pattern_[l] == 'E') continue;
+            auto &fl = layers_[l];
+            if (fl.kind == 'M' || fl.kind == '*') {
+                if (fl.has_moe) {
+                    wide_read_rms_norm_batch_kernel<<<BM, 256, 0, stream_>>>(
+                        d_ver_lanes_, fl.moe->shortcut_read, fl.moe->shortcut_norm->p, d_ver_shortcut_, kD, 1e-5f);
+                }
+                wide_read_rms_norm_batch_kernel<<<BM, 256, 0, stream_>>>(
+                    d_ver_lanes_, fl.attn_read, fl.attn_norm->p, d_ver_x_norm_, kD, 1e-5f);
+                if (fl.kind == 'M') {
+                    const auto ta0 = prof_en_ ? mclk() : std::chrono::steady_clock::time_point{};
+                    auto &g = *fl.gdp;
+                    if (dense_fmt_ == DenseFormat::IU4 && (BM == 2U || BM == 3U || BM == 4U || BM == 6U || BM == 8U)) {
+                        const unsigned tot_r = gdp_heads_ * 772U;
+                        const unsigned grid = (tot_r + 7U) / 8U;
+                        if (BM == 2U)
+                            gguf_nano::matmat_iu4_g64_soa_gdp6_hip_kernel<8, 2><<<grid, 256, 0, stream_>>>(
+                                g.wq.ptr, d_ver_q_, gdp_heads_ * 128U, g.wk.ptr, d_ver_k_, gdp_heads_ * 384U,
+                                g.wv.ptr, d_ver_v_, gdp_heads_ * 192U, g.w_beta.ptr, d_ver_beta_, gdp_heads_ * 3U,
+                                g.w_decay.ptr, d_ver_decay_, gdp_heads_, g.wo_gate.ptr, d_ver_gate_, gdp_g_dim_,
+                                d_ver_x_norm_, kD);
+                        else if (BM == 3U)
+                            gguf_nano::matmat_iu4_g64_soa_gdp6_hip_kernel<8, 3><<<grid, 256, 0, stream_>>>(
+                                g.wq.ptr, d_ver_q_, gdp_heads_ * 128U, g.wk.ptr, d_ver_k_, gdp_heads_ * 384U,
+                                g.wv.ptr, d_ver_v_, gdp_heads_ * 192U, g.w_beta.ptr, d_ver_beta_, gdp_heads_ * 3U,
+                                g.w_decay.ptr, d_ver_decay_, gdp_heads_, g.wo_gate.ptr, d_ver_gate_, gdp_g_dim_,
+                                d_ver_x_norm_, kD);
+                        else if (BM == 4U)
+                            gguf_nano::matmat_iu4_g64_soa_gdp6_hip_kernel<8, 4><<<grid, 256, 0, stream_>>>(
+                                g.wq.ptr, d_ver_q_, gdp_heads_ * 128U, g.wk.ptr, d_ver_k_, gdp_heads_ * 384U,
+                                g.wv.ptr, d_ver_v_, gdp_heads_ * 192U, g.w_beta.ptr, d_ver_beta_, gdp_heads_ * 3U,
+                                g.w_decay.ptr, d_ver_decay_, gdp_heads_, g.wo_gate.ptr, d_ver_gate_, gdp_g_dim_,
+                                d_ver_x_norm_, kD);
+                        else if (BM == 6U)
+                            gguf_nano::matmat_iu4_g64_soa_gdp6_hip_kernel<8, 6><<<grid, 256, 0, stream_>>>(
+                                g.wq.ptr, d_ver_q_, gdp_heads_ * 128U, g.wk.ptr, d_ver_k_, gdp_heads_ * 384U,
+                                g.wv.ptr, d_ver_v_, gdp_heads_ * 192U, g.w_beta.ptr, d_ver_beta_, gdp_heads_ * 3U,
+                                g.w_decay.ptr, d_ver_decay_, gdp_heads_, g.wo_gate.ptr, d_ver_gate_, gdp_g_dim_,
+                                d_ver_x_norm_, kD);
+                        else
+                            gguf_nano::matmat_iu4_g64_soa_gdp6_hip_kernel<8, 8><<<grid, 256, 0, stream_>>>(
+                                g.wq.ptr, d_ver_q_, gdp_heads_ * 128U, g.wk.ptr, d_ver_k_, gdp_heads_ * 384U,
+                                g.wv.ptr, d_ver_v_, gdp_heads_ * 192U, g.w_beta.ptr, d_ver_beta_, gdp_heads_ * 3U,
+                                g.w_decay.ptr, d_ver_decay_, gdp_heads_, g.wo_gate.ptr, d_ver_gate_, gdp_g_dim_,
+                                d_ver_x_norm_, kD);
+                    } else {
+                        bm_gemv(g.wq, d_ver_x_norm_, d_ver_q_, BM);
+                        bm_gemv(g.wk, d_ver_x_norm_, d_ver_k_, BM);
+                        bm_gemv(g.wv, d_ver_x_norm_, d_ver_v_, BM);
+                        bm_gemv(g.w_beta, d_ver_x_norm_, d_ver_beta_, BM);
+                        bm_gemv(g.w_decay, d_ver_x_norm_, d_ver_decay_, BM);
+                        bm_gemv(g.wo_gate, d_ver_x_norm_, d_ver_gate_, BM);
+                    }
+                    scatter_qkv_batch_kernel<<<dim3((gdp_heads_ * 704U + 255U) / 256U, BM), 256, 0, stream_>>>(
+                        d_ver_q_, d_ver_k_, d_ver_v_, d_ver_qkv_, BM, gdp_heads_);
+                    recurrence_batch_kernel<128, 64, 3, 4><<<dim3(gdp_heads_, C), 256, 0, stream_>>>(
+                        g.slot_mem->p, g.slot_hist->p, d_ver_qkv_, g.taps->p,
+                        d_ver_beta_, d_ver_decay_, g.a_log->p, g.dt_bias->p,
+                        d_ver_gate_, g.o_norm->p, d_ver_y_, per_slot_bm, -20.0f, 1e-5f, 1e-6f,
+                        per_slot_bm > 1U ? g.slot_snap_mem->p : nullptr,
+                        per_slot_bm > 1U ? g.slot_snap_hist->p : nullptr);
+                    bm_gemv(g.wo, d_ver_y_, world_ > 1 ? d_ver_tp_tmp_ : d_ver_tmp_, BM);
+                    if (prof_en_) { gpu::check(hipStreamSynchronize(stream_)); t_gdp += mdiff(ta0, mclk()); }
+                } else {
+                    const auto ta0 = prof_en_ ? mclk() : std::chrono::steady_clock::time_point{};
+                    auto &d = *fl.dsa;
+                    bm_gemv(d.idx_wk, d_ver_x_norm_, d_ver_idx_k_, BM);
+                    rms_norm_out_batch_kernel<<<BM, 256, 0, stream_>>>(
+                        d_ver_idx_k_, d.idx_k_norm_w->p, d.idx_k_norm_b->p, d_ver_idx_k_, 128U, 1e-6f);
+                    bm_gemv(d.wq, d_ver_x_norm_, d_ver_q_, BM);
+                    bm_gemv(d.wk, d_ver_x_norm_, d_ver_k_, BM);
+                    bm_gemv(d.wv, d_ver_x_norm_, d_ver_v_, BM);
+                    for (unsigned c = 0; c < C; ++c) {
+                        auto &skv = d.slots[c];
+                        const unsigned base_row = c * per_slot_bm;
+                        append_e4m3_batch_kernel<<<dim3(1, per_slot_bm), 128, 0, stream_>>>(
+                            d_ver_idx_k_ + std::size_t(base_row) * 128U,
+                            skv.idx_keys->p, skv.idx_scales->p, 128U, skv.used, 1U);
+                        append_e4m3_batch_kernel<<<dim3(2, per_slot_bm), 128, 0, stream_>>>(
+                            d_ver_k_ + std::size_t(base_row) * 256U,
+                            skv.kv->p, skv.kv_scales->p, 256U, skv.used, 2U);
+                        append_e4m3_batch_kernel<<<dim3(2, per_slot_bm), 128, 0, stream_>>>(
+                            d_ver_v_ + std::size_t(base_row) * 256U,
+                            skv.kv->p + 256U, skv.kv_scales->p + 2U, 256U, skv.used, 2U);
+                        for (unsigned t = 0; t < per_slot_bm; ++t) {
+                            const unsigned n = skv.used + t + 1U;
+                            const unsigned *sel_ptr = nullptr;
+                            unsigned k_sel = n;
+                            const unsigned row = base_row + t;
+                            if (n > 2048U) {
+                                const float *xn = d_ver_x_norm_ + std::size_t(row) * kD;
+                                rms_norm_out_kernel<<<1, 256, 0, stream_>>>(
+                                    xn, d.idx_q_norm_w->p, d.idx_q_norm_b->p, d_tmp_, kD, 1e-6f);
+                                gemv(d.idx_wq_b, d_tmp_, d_idx_q_);
+                                gemv(d.idx_weights, xn, d_idx_w_);
+                                round_iq_e4m3_kernel<<<8, 128, 0, stream_>>>(d_idx_q_, d_idx_qr_, 128U, 8U);
+                                gpu::index_scores<<<(n + 255U) / 256U, 256, 0, stream_>>>(
+                                    skv.idx_keys->p, skv.idx_scales->p, d_idx_qr_, d_idx_w_, d_scores_, n, 128U, 8U);
+                                fill_iota_kernel<<<(n + 255U) / 256U, 256, 0, stream_>>>(d_idx_ids_, n);
+                                gpu::check(hipStreamSynchronize(stream_));
+                                thrust::stable_sort_by_key(thrust::device, d_scores_, d_scores_ + n, d_idx_ids_,
+                                                           thrust::greater<float>());
+                                sel_ptr = d_idx_ids_;
+                                k_sel = 2048U;
+                            }
+                            selected_fast_kernel<<<dsa_q_heads_, 256, size_t(k_sel) * sizeof(float), stream_>>>(
+                                skv.kv->p, skv.kv_scales->p, sel_ptr,
+                                d_ver_q_ + std::size_t(row) * dsa_q_dim_,
+                                d_ver_y_ + std::size_t(row) * dsa_q_dim_, k_sel, 256U);
+                        }
+                        skv.used += per_slot_bm;
+                    }
+                    bm_gemv(d.wo, d_ver_y_, world_ > 1 ? d_ver_tp_tmp_ : d_ver_tmp_, BM);
+                    if (prof_en_) { gpu::check(hipStreamSynchronize(stream_)); t_dsa += mdiff(ta0, mclk()); }
+                }
+                if (world_ > 1) {
+                    const auto tx0 = prof_en_ ? mclk() : std::chrono::steady_clock::time_point{};
+                    gpu::check(hipStreamSynchronize(stream_));
+                    if (tp_reduce_fn_) tp_reduce_fn_(h_ver_tp_tmp_, std::size_t(BM) * kD);
+                    std::atomic_thread_fence(std::memory_order_release);
+                    wide_write_batch_kernel<<<dim3((kD + 255U) / 256U, BM), 256, 0, stream_>>>(
+                        d_ver_lanes_, fl.attn_write, d_ver_tp_tmp_, kD, BM);
+                    if (prof_en_) t_tp_ar += mdiff(tx0, mclk());
+                } else {
+                    wide_write_batch_kernel<<<dim3((kD + 255U) / 256U, BM), 256, 0, stream_>>>(
+                        d_ver_lanes_, fl.attn_write, d_ver_tmp_, kD, BM);
+                }
+            }
+            if (fl.has_moe || fl.kind == '-') {
+                wide_read_rms_norm_batch_kernel<<<BM, 256, 0, stream_>>>(
+                    d_ver_lanes_, fl.ffn_read, fl.ffn_norm->p, d_ver_x_norm_, kD, 1e-5f);
+                if (fl.has_moe) {
+                    auto &m = *fl.moe;
+                    const unsigned slot = m.slot;
+                    bm_gemv(m.down_proj, d_ver_shortcut_, d_ver_z_, BM);
+                    bm_gemv(m.gate, d_ver_shortcut_, d_ver_logits_, BM);
+                    gguf_nano::route_fast_batch_kernel<<<BM, 32, 0, stream_>>>(
+                        d_ver_logits_, m.router_biases->p, kExperts, kTopK, d_ver_ids_, d_ver_wts_);
+                    gpu::check(hipMemsetAsync(d_ver_moe_mixed_, 0, std::size_t(BM) * kLatent * sizeof(float), stream_));
+                    gpu::check(hipMemcpyAsync(h_ver_ids_, d_ver_ids_, std::size_t(BM) * kTopK * sizeof(unsigned),
+                                              hipMemcpyDeviceToHost, stream_));
+                    gpu::check(hipMemcpyAsync(h_ver_wts_, d_ver_wts_, std::size_t(BM) * kTopK * sizeof(float),
+                                              hipMemcpyDeviceToHost, stream_));
+                    gpu::check(hipStreamSynchronize(stream_));
+
+                    for (auto &b : exp_bins) b.clear();
+                    for (unsigned t = 0; t < BM; ++t) {
+                        for (unsigned i = 0; i < kTopK; ++i) {
+                            const unsigned gid = h_ver_ids_[size_t(t) * kTopK + i];
+                            if (gid >= first_expert_ && gid < first_expert_ + expert_count_)
+                                exp_bins[gid - first_expert_].emplace_back(t, i);
+                        }
+                    }
+
+                    const std::size_t w1_w_bytes = std::size_t(kHidden) * (kLatent / 2U);
+                    const std::size_t w1_s_bytes = std::size_t(kHidden) * (kLatent / 32U);
+                    const std::size_t w2_w_bytes = std::size_t(kLatent) * (kHidden / 2U);
+                    const auto te0 = prof_en_ ? mclk() : std::chrono::steady_clock::time_point{};
+                    for (unsigned lid = 0; lid < expert_count_; ++lid) {
+                        const auto &bin = exp_bins[lid];
+                        if (bin.empty()) continue;
+                        for (unsigned off = 0; off < bin.size(); off += 4U) {
+                            const unsigned cnt = std::min<unsigned>(4U, unsigned(bin.size() - off));
+                            if (cnt == 1U) {
+                                const unsigned t = bin[off].first;
+                                const unsigned i = bin[off].second;
+                                const float *zt = d_ver_z_ + size_t(t) * kLatent;
+                                float *mt = d_ver_moe_mixed_ + size_t(t) * kLatent;
+                                if (slot < n_compact_) {
+                                    compact_slots_[slot]->run_expert_accum(
+                                        lid, zt, d_moe_act_, mt, kClamp, kRoutedScale,
+                                        d_ver_wts_ + size_t(t) * kTopK, i, stream_);
+                                } else {
+                                    const auto &pl = *planar_slots_[slot];
+                                    const std::uint8_t *eb = pl.bytes->p + std::size_t(lid) * pl.stride;
+                                    k_planar_matvec_fast<4, false><<<(kHidden + 3U) / 4U, 128, 0, stream_>>>(
+                                        eb, eb + w1_w_bytes, zt, d_moe_act_, kLatent, kHidden, kClamp);
+                                    k_planar_matvec_fast<4, true><<<(kLatent + 3U) / 4U, 128, 0, stream_>>>(
+                                        eb + w1_w_bytes + w1_s_bytes, eb + w1_w_bytes + w1_s_bytes + w2_w_bytes,
+                                        d_moe_act_, mt, kHidden, kLatent, -1.0f,
+                                        kRoutedScale, d_ver_wts_ + size_t(t) * kTopK, i);
+                                }
+                            } else {
+                                for (unsigned b = 0; b < cnt; ++b) {
+                                    h_ti[b] = bin[off + b].first;
+                                    h_tw[b] = h_ver_wts_[size_t(bin[off + b].first) * kTopK + bin[off + b].second];
+                                }
+                                gpu::check(hipMemcpyAsync(d_ver_tok_idx_, h_ti.data(), cnt * sizeof(unsigned),
+                                                          hipMemcpyHostToDevice, stream_));
+                                gpu::check(hipMemcpyAsync(d_ver_tok_wts_, h_tw.data(), cnt * sizeof(float),
+                                                          hipMemcpyHostToDevice, stream_));
+                                gather_f32_rows_kernel<<<dim3((kLatent + 255U) / 256U, cnt), 256, 0, stream_>>>(
+                                    d_ver_z_, d_ver_tok_idx_, d_ver_z_gather_, kLatent, cnt);
+                                if (slot < n_compact_) {
+                                    const auto &cl = *compact_slots_[slot];
+                                    if (cnt == 2U)
+                                        cl.run_expert_batch_accum<2>(lid, d_ver_z_gather_, d_ver_moe_act_, d_ver_moe_mixed_,
+                                                                     kClamp, kRoutedScale, d_ver_tok_idx_, d_ver_tok_wts_, stream_);
+                                    else if (cnt == 3U)
+                                        cl.run_expert_batch_accum<3>(lid, d_ver_z_gather_, d_ver_moe_act_, d_ver_moe_mixed_,
+                                                                     kClamp, kRoutedScale, d_ver_tok_idx_, d_ver_tok_wts_, stream_);
+                                    else
+                                        cl.run_expert_batch_accum<4>(lid, d_ver_z_gather_, d_ver_moe_act_, d_ver_moe_mixed_,
+                                                                     kClamp, kRoutedScale, d_ver_tok_idx_, d_ver_tok_wts_, stream_);
+                                } else {
+                                    const auto &pl = *planar_slots_[slot];
+                                    const std::uint8_t *eb = pl.bytes->p + std::size_t(lid) * pl.stride;
+                                    auto launch_cnt = [&](auto cnt_tag) {
+                                        constexpr int CT = decltype(cnt_tag)::value;
+                                        k_planar_matmat_batch<4, CT, false><<<(kHidden + 3U) / 4U, 128, 0, stream_>>>(
+                                            eb, eb + w1_w_bytes, d_ver_z_gather_, d_ver_moe_act_, kLatent, kHidden, kClamp);
+                                        k_planar_matmat_batch<4, CT, true><<<(kLatent + 3U) / 4U, 128, 0, stream_>>>(
+                                            eb + w1_w_bytes + w1_s_bytes, eb + w1_w_bytes + w1_s_bytes + w2_w_bytes,
+                                            d_ver_moe_act_, d_ver_moe_mixed_, kHidden, kLatent, -1.0f,
+                                            kRoutedScale, d_ver_tok_idx_, d_ver_tok_wts_);
+                                    };
+                                    if (cnt == 2U) launch_cnt(std::integral_constant<int, 2>{});
+                                    else if (cnt == 3U) launch_cnt(std::integral_constant<int, 3>{});
+                                    else launch_cnt(std::integral_constant<int, 4>{});
+                                }
+                            }
+                        }
+                    }
+
+                    if (prof_en_) {
+                        gpu::check(hipStreamSynchronize(stream_));
+                        if (slot < n_compact_) t_exp_c += mdiff(te0, mclk());
+                        else t_exp_p += mdiff(te0, mclk());
+                    }
+                    const auto tx0 = prof_en_ ? mclk() : std::chrono::steady_clock::time_point{};
+                    if (world_ > 1) {
+                        float *d_ver_sh_out_fused = d_ver_moe_mixed_ + std::size_t(BM) * kLatent;
+                        bm_gemv(m.shared_w1, d_ver_x_norm_, d_ver_sh_act_, BM, kClamp);
+                        bm_gemv(m.shared_w2, d_ver_sh_act_, d_ver_sh_out_fused, BM);
+                        gpu::check(hipStreamSynchronize(stream_));
+                        if (tp_moe_sh_reduce_fn_) {
+                            tp_moe_sh_reduce_fn_(std::span<const unsigned>(h_ver_ids_, std::size_t(BM) * kTopK),
+                                                 h_ver_moe_mixed_, std::size_t(BM) * (kLatent + kD));
+                        } else {
+                            exchange_batch(std::span<const unsigned>(h_ver_ids_, std::size_t(BM) * kTopK),
+                                           h_ver_moe_mixed_, std::size_t(BM) * kLatent);
+                            if (tp_reduce_fn_)
+                                tp_reduce_fn_(h_ver_moe_mixed_ + std::size_t(BM) * kLatent, std::size_t(BM) * kD);
+                        }
+                        std::atomic_thread_fence(std::memory_order_release);
+                    } else {
+                        bm_gemv(m.shared_w1, d_ver_x_norm_, d_ver_sh_act_, BM, kClamp);
+                        bm_gemv(m.shared_w2, d_ver_sh_act_, d_ver_sh_out_, BM);
+                    }
+
+                    if (prof_en_) t_ep2 += mdiff(tx0, mclk());
+                    const auto tp0 = prof_en_ ? mclk() : std::chrono::steady_clock::time_point{};
+                    const float *ver_sh_out_ptr = (world_ > 1) ? (d_ver_moe_mixed_ + std::size_t(BM) * kLatent) : d_ver_sh_out_;
+                    rms_norm_out_batch_kernel<<<BM, 256, 0, stream_>>>(
+                        d_ver_moe_mixed_, m.routed_norm->p, nullptr, d_ver_moe_out_, kLatent, 1e-5f);
+                    bm_gemv(m.up_proj, d_ver_moe_out_, d_ver_moe_up_, BM);
+                    vec_add_into_batch_kernel<<<unsigned((std::size_t(BM) * kD + 255U) / 256U), 256, 0, stream_>>>(
+                        d_ver_tmp_, d_ver_moe_up_, ver_sh_out_ptr, std::size_t(BM) * kD);
+                    wide_write_batch_kernel<<<dim3((kD + 255U) / 256U, BM), 256, 0, stream_>>>(
+                        d_ver_lanes_, fl.ffn_write, d_ver_tmp_, kD, BM);
+                    if (prof_en_) { gpu::check(hipStreamSynchronize(stream_)); t_post += mdiff(tp0, mclk()); }
+                } else {
+                    const auto tf0 = prof_en_ ? mclk() : std::chrono::steady_clock::time_point{};
+                    auto &ff = *fl.dense_ffn;
+                    bm_gemv(ff.w1, d_ver_x_norm_, d_ver_y_, BM, kClamp);
+                    bm_gemv(ff.w2, d_ver_y_, world_ > 1 ? d_ver_tp_tmp_ : d_ver_tmp_, BM);
+                    if (world_ > 1) {
+                        gpu::check(hipStreamSynchronize(stream_));
+                        if (tp_reduce_fn_) tp_reduce_fn_(h_ver_tp_tmp_, std::size_t(BM) * kD);
+                        std::atomic_thread_fence(std::memory_order_release);
+                        wide_write_batch_kernel<<<dim3((kD + 255U) / 256U, BM), 256, 0, stream_>>>(
+                            d_ver_lanes_, fl.ffn_write, d_ver_tp_tmp_, kD, BM);
+                    } else {
+                        wide_write_batch_kernel<<<dim3((kD + 255U) / 256U, BM), 256, 0, stream_>>>(
+                            d_ver_lanes_, fl.ffn_write, d_ver_tmp_, kD, BM);
+                    }
+                    if (prof_en_) { gpu::check(hipStreamSynchronize(stream_)); t_ffn += mdiff(tf0, mclk()); }
+                }
+            }
+        }
+
+        const auto tl0 = prof_en_ ? mclk() : std::chrono::steady_clock::time_point{};
+        wide_read_rms_norm_batch_kernel<<<BM, 256, 0, stream_>>>(
+            d_ver_lanes_, final_read_, final_norm_->p, d_ver_hidden_, kD, 1e-5f);
+        std::array<unsigned, 8> truth{};
+        launch_lm_head_batch(d_ver_hidden_, BM, truth.data());
+        if (prof_en_) {
+            t_lm = mdiff(tl0, mclk());
+            const double tot = mdiff(wall0, mclk());
+            std::fprintf(stderr, "ms-fwd(C=%u BM=%u): tot=%.2f gdp=%.2f dsa=%.2f tp_ar=%.2f exp_c=%.2f exp_p=%.2f ep2=%.2f post=%.2f ffn=%.2f lm=%.2f ms\n",
+                         C, BM, tot * 1000.0, t_gdp * 1000.0, t_dsa * 1000.0, t_tp_ar * 1000.0,
+                         t_exp_c * 1000.0, t_exp_p * 1000.0, t_ep2 * 1000.0, t_post * 1000.0, t_ffn * 1000.0, t_lm * 1000.0);
+        }
+        return truth;
+    }
+
+    void rollback_verify_slots(unsigned C, unsigned per_slot_bm, const unsigned *kept, const unsigned *accepted_idx) {
+        const std::size_t mem_n = std::size_t(gdp_heads_) * 128U * 64U;
+        const std::size_t hist_n = std::size_t(gdp_heads_) * 704U * 4U;
+        for (unsigned c = 0; c < C; ++c) {
+            gpu::check(hipMemcpyAsync(d_slot_hidden_ + std::size_t(c) * kD,
+                                      d_ver_hidden_ + std::size_t(c * per_slot_bm + accepted_idx[c]) * kD,
+                                      kD * sizeof(float), hipMemcpyDeviceToDevice, stream_));
+        }
+        bool any_rb = false;
+        for (unsigned c = 0; c < C; ++c)
+            if (kept[c] < per_slot_bm) { any_rb = true; break; }
+        if (any_rb) {
+            for (unsigned l = 0; l < 92; ++l) {
+                auto &fl = layers_[l];
+                if (fl.kind == 'M' && fl.gdp) {
+                    for (unsigned c = 0; c < C; ++c) {
+                        if (kept[c] < per_slot_bm) {
+                            const std::size_t snap_idx = std::size_t(c) * per_slot_bm + (kept[c] - 1U);
+                            gpu::check(hipMemcpyAsync(fl.gdp->slot_mem->p + std::size_t(c) * mem_n,
+                                                      fl.gdp->slot_snap_mem->p + snap_idx * mem_n,
+                                                      mem_n * sizeof(float), hipMemcpyDeviceToDevice, stream_));
+                            gpu::check(hipMemcpyAsync(fl.gdp->slot_hist->p + std::size_t(c) * hist_n,
+                                                      fl.gdp->slot_snap_hist->p + snap_idx * hist_n,
+                                                      hist_n * sizeof(float), hipMemcpyDeviceToDevice, stream_));
+                        }
+                    }
+                } else if (fl.kind == '*' && fl.dsa) {
+                    for (unsigned c = 0; c < C; ++c)
+                        fl.dsa->slots[c].used = saved_slot_dsa_used_[l][c] + kept[c];
+                }
             }
         }
     }

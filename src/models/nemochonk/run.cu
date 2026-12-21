@@ -706,6 +706,7 @@ int main(int argc, char **argv) try {
     unsigned prefill_chunk = 512;
     bool prefill_chunk_set = false;
     unsigned prompt_tokens_repeat = 0;
+    unsigned concurrency = 1;
     bool fast_hip_graphs = true;
     unsigned count = 1, depth = 3;
     bool depth_set = false;
@@ -811,6 +812,10 @@ int main(int argc, char **argv) try {
             prefill_chunk_set = true;
         } else if (arg == "--prompt-tokens") {
             prompt_tokens_repeat = number(value, 1, 65536);
+        } else if (arg == "--concurrency") {
+            concurrency = number(value, 1, 4);
+            if (concurrency != 1U && concurrency != 2U && concurrency != 4U)
+                throw std::invalid_argument("--concurrency must be 1, 2, or 4");
         }
 #ifdef STRIX_ROW_TIERSTREAM
         else if (arg == "--weight-dirs")
@@ -1029,14 +1034,101 @@ int main(int argc, char **argv) try {
         const std::uint64_t hdig = digest ? fast_model.hidden_digest() : 0ULL;
 
         // Decode (pure AR when mtp_k == 0, speculative MTP K=1..3 verify when mtp_k > 0)
+        // Multi-slot batched decode when concurrency > 1 (C=2|4, K=0|1, or C=2 K=2)
         fast_model.reset_prof();
         gpu::Ids output;
         output.reserve(count);
         unsigned mtp_rounds = 0, mtp_drafted = 0, mtp_accepted = 0;
+        bool slot_parity_ok = true;
+        std::size_t multislot_total_gen = 0;
+        const bool use_multislot = (concurrency > 1U);
+        const unsigned eff_mtp_k = use_multislot
+            ? ((concurrency == 2U) ? std::min<unsigned>(mtp_k, 2U) : std::min<unsigned>(mtp_k, 1U))
+            : mtp_k;
+        if (use_multislot) {
+            fast_model.init_multislot(concurrency, 1U + eff_mtp_k, eff_mtp_k > 0 && fast_model.has_mtp());
+        }
         const auto dec_t0 = FastClock::now();
         unsigned next = fast_model.select_next();
         output.push_back(next);
-        if (mtp_k == 0 || !fast_model.has_mtp()) {
+        if (use_multislot) {
+            fast_model.copy_single_state_to_slots(concurrency);
+            std::vector<std::vector<unsigned>> slot_gen(concurrency, std::vector<unsigned>(1, next));
+            std::vector<unsigned> slot_tok(concurrency, next);
+            if (eff_mtp_k == 0 || !fast_model.has_mtp()) {
+                for (unsigned step = 1; step < count; ++step) {
+                    const auto truth = fast_model.forward_slots_batch(
+                        concurrency, 1U, std::span<const unsigned>(slot_tok.data(), concurrency), exchange_batch_fn);
+                    for (unsigned c = 0; c < concurrency; ++c) {
+                        slot_tok[c] = truth[c];
+                        slot_gen[c].push_back(truth[c]);
+                    }
+                    output.push_back(truth[0]);
+                    if (truth[0] == stop) break;
+                }
+            } else {
+                const unsigned per_slot_bm = 1U + eff_mtp_k;
+                std::vector<unsigned> mtp_start(concurrency, 0U);
+                std::vector<unsigned> v_ids(std::size_t(concurrency) * per_slot_bm, 0U);
+                std::vector<unsigned> draft_in(concurrency, 0U);
+                std::vector<unsigned> draft_out(concurrency, 0U);
+                std::vector<std::array<unsigned, 2>> guesses(concurrency);
+                std::vector<unsigned> kept(concurrency, 1U);
+                std::vector<unsigned> acc_arr(concurrency, 0U);
+                while (output.size() < count) {
+                    bool any_stop = false;
+                    for (unsigned c = 0; c < concurrency; ++c) {
+                        mtp_start[c] = fast_model.slot_mtp_used(c);
+                        draft_in[c] = slot_tok[c];
+                        if (slot_tok[c] == stop) any_stop = true;
+                    }
+                    if (any_stop) break;
+                    const float *h_prev = fast_model.slot_hidden_ptr();
+                    for (unsigned k = 0; k < eff_mtp_k; ++k) {
+                        fast_model.draft_slots_batch(
+                            concurrency, h_prev, std::span<const unsigned>(draft_in.data(), concurrency),
+                            fast_model.slot_mtp_h_ptr(k), draft_out.data(), exchange_batch_fn);
+                        for (unsigned c = 0; c < concurrency; ++c) {
+                            guesses[c][k] = draft_out[c];
+                            draft_in[c] = draft_out[c];
+                        }
+                        h_prev = fast_model.slot_mtp_h_ptr(k);
+                    }
+                    for (unsigned c = 0; c < concurrency; ++c) {
+                        v_ids[std::size_t(c) * per_slot_bm] = slot_tok[c];
+                        for (unsigned k = 0; k < eff_mtp_k; ++k)
+                            v_ids[std::size_t(c) * per_slot_bm + 1U + k] = guesses[c][k];
+                    }
+                    const auto truth = fast_model.forward_slots_batch(
+                        concurrency, per_slot_bm, std::span<const unsigned>(v_ids.data(), v_ids.size()),
+                        exchange_batch_fn);
+                    for (unsigned c = 0; c < concurrency; ++c) {
+                        const unsigned base = c * per_slot_bm;
+                        unsigned acc = 0;
+                        while (acc < eff_mtp_k && truth[base + acc] == guesses[c][acc] && truth[base + acc] != stop)
+                            ++acc;
+                        const unsigned bonus = truth[base + acc];
+                        kept[c] = acc + 1U;
+                        acc_arr[c] = acc;
+                        fast_model.set_slot_mtp_used(c, mtp_start[c] + acc);
+                        for (unsigned k = 0; k < acc && slot_gen[c].size() < count; ++k)
+                            slot_gen[c].push_back(guesses[c][k]);
+                        if (slot_gen[c].size() < count)
+                            slot_gen[c].push_back(bonus);
+                        slot_tok[c] = bonus;
+                        mtp_drafted += eff_mtp_k;
+                        mtp_accepted += acc;
+                    }
+                    fast_model.rollback_verify_slots(concurrency, per_slot_bm, kept.data(), acc_arr.data());
+                    mtp_rounds++;
+                    output = slot_gen[0];
+                }
+            }
+            for (unsigned c = 0; c < concurrency; ++c) {
+                if (slot_gen[c].size() > 1U) multislot_total_gen += slot_gen[c].size() - 1U;
+                if (slot_gen[c] != slot_gen[0]) slot_parity_ok = false;
+            }
+        } else if (mtp_k == 0 || !fast_model.has_mtp()) {
             for (unsigned step = 1; step < count; ++step) {
                 if (next == stop) break;
                 fast_model.forward_token(next, exchange_fn);
@@ -1098,12 +1190,19 @@ int main(int argc, char **argv) try {
                       << " head_fmt " << flash_fast::dense_format_name(hfmt)
                       << " hip_graphs " << fast_model.graphs_captured() << "/" << fast_model.graphs_replayed()
                       << " prefill_chunk " << prefill_chunk
-                      << " ragged_layers " << rl << " ep_world " << world << " mtp_k " << mtp_k << "\n";
-            if (mtp_k > 0) {
+                      << " ragged_layers " << rl << " ep_world " << world << " mtp_k " << eff_mtp_k
+                      << " concurrency " << concurrency << "\n";
+            if (use_multislot) {
+                std::cerr << "Decode (C=" << concurrency << "): " << multislot_total_gen << " tok ("
+                          << (dec_t0 < FastClock::now() && dec_sec > 0 ? double(multislot_total_gen) / dec_sec : 0.0)
+                          << " tok/s, " << dec_sec << " s) | slot_parity="
+                          << (slot_parity_ok ? "EXACT" : "MISMATCH") << "\n";
+            }
+            if (eff_mtp_k > 0) {
                 std::cerr << "MTP rounds " << mtp_rounds << " drafted " << mtp_drafted
                           << " accepted " << mtp_accepted
                           << " accept_rate " << (mtp_drafted ? double(mtp_accepted) / double(mtp_drafted) : 0.0)
-                          << " tok_per_round " << (mtp_rounds ? double(gen_n) / double(mtp_rounds) : 0.0) << "\n";
+                          << " tok_per_round " << (mtp_rounds ? double(use_multislot ? multislot_total_gen : gen_n) / double(mtp_rounds) : 0.0) << "\n";
             }
         }
 #ifdef STRIX_ROW_EP2
