@@ -67,8 +67,50 @@ static __global__ void stage_unit(ts_dg_device_view view, unsigned g, const unsi
         dst[j] = src[j];
 }
 
+namespace detail {
+template<class Context>
+constexpr bool has_ts_dg_set_epoch_scale() noexcept {
+    return requires(Context *ctx, uint32_t layers) {
+        ts_dg_set_epoch_scale(ctx, layers);
+    };
+}
+
+template<class Context>
+constexpr bool has_ts_dg_window_hint() noexcept {
+    return requires(Context *ctx, const int32_t *symbols, const float *weights, uint32_t rows) {
+        ts_dg_window_hint(ctx, symbols, weights, rows);
+    };
+}
+
+// Automatically configures TierStream decode heat epoch scaling when linked
+// against a TierStream ABI exposing ts_dg_set_epoch_scale(ctx, layers),
+// preventing per-layer heat over-decay (e.g. 36x on a 36-layer model).
+// Safe no-op on older TierStream headers via C++20 requires.
+template<class Context>
+inline bool try_set_epoch_scale(Context *ctx, uint32_t layers) {
+    if (!ctx || !layers)
+        return false;
+    if constexpr (!has_ts_dg_set_epoch_scale<Context>()) {
+        (void)layers;
+        return false;
+    } else {
+        return static_cast<int>(ts_dg_set_epoch_scale(ctx, layers)) == 0;
+    }
+}
+
+inline std::string read_binary_file(const std::string &path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in)
+        throw std::runtime_error("cannot read " + path);
+    return std::string{std::istreambuf_iterator<char>(in), {}};
+}
+} // namespace detail
+
 struct TierOptions {
     std::string dirs, seed, save;
+    // Optional tierstream/hint-prior-v1 and scored-eviction profile files.
+    // Empty defaults preserve exact legacy behavior for existing callers.
+    std::string prior_path, score_profile_path;
     uint64_t pinned = TS_BUDGET_AUTO;
     bool explicit_ram = false;
     // Rows one export may carry, and landing blocks for between-layer predictions.
@@ -255,9 +297,26 @@ class GatedBank {
             if (opt.dg_disk_queue == TS_DG_DISK_QUEUE_AUTO || opt.dg_disk_queue < 2)
                 opt.dg_disk_queue = 8;
         }
+        std::string prior_bytes, score_profile_bytes;
+        if (!options.prior_path.empty()) {
+            prior_bytes = detail::read_binary_file(options.prior_path);
+            opt.dg_prior = prior_bytes.data();
+            opt.dg_prior_len = uint64_t(prior_bytes.size());
+        }
+        if (!options.score_profile_path.empty()) {
+            score_profile_bytes = detail::read_binary_file(options.score_profile_path);
+            opt.dg_score_profile = score_profile_bytes.data();
+            opt.dg_score_profile_len = uint64_t(score_profile_bytes.size());
+        }
         ts_ctx *c = nullptr;
         checked(ts_open(d, &budget, p, &opt, &c));
         ctx.reset(c);
+        uint32_t gated_layers = 0;
+        for (unsigned layer = 0; layer < rows.size(); ++layer)
+            if (ts_dg_gated_index(c, int(layer)) >= 0)
+                ++gated_layers;
+        if (gated_layers > 0)
+            (void)detail::try_set_epoch_scale(c, gated_layers);
         checked(ts_dg_get_device_view(c, &view));
         if (view.n_parts != 1 || view.parts[0].bytes != bytes || bytes % sizeof(uint4))
             throw std::runtime_error("invalid DG unit");
@@ -360,6 +419,26 @@ class GatedBank {
                 local_ids.push_back(int32_t(id - first));
         if (!local_ids.empty())
             checked(ts_dg_prefetch_landings(ctx.get(), gated(layer), local_ids.data(), int(local_ids.size())));
+    }
+    // Between tokens (after ts_end, before ts_begin). Forward next-window
+    // symbol hints and optional per-row weights [0, 1] to TierStream's window
+    // prefetcher when supported by the linked ABI. Returns false when no hint
+    // was issued (empty input or older ABI lacking ts_dg_window_hint).
+    bool hint_window(const int32_t *symbols, const float *weights, uint32_t count) {
+        if (!ctx || !symbols || !count)
+            return false;
+        if constexpr (!detail::has_ts_dg_window_hint<ts_ctx>()) {
+            (void)weights;
+            return false;
+        } else {
+            checked(ts_dg_window_hint(ctx.get(), symbols, weights, count));
+            return true;
+        }
+    }
+    bool hint_window(std::span<const int32_t> symbols, std::span<const float> weights = {}) {
+        if (!weights.empty() && weights.size() != symbols.size())
+            throw std::invalid_argument("hint_window weights/symbols size mismatch");
+        return hint_window(symbols.data(), weights.empty() ? nullptr : weights.data(), uint32_t(symbols.size()));
     }
     // Between tokens. Device units as layer * units + local unit, most recent first.
     std::vector<size_t> residents() {
