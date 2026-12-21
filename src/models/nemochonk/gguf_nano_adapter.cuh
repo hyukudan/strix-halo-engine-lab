@@ -1572,7 +1572,12 @@ inline size_t load_shard_pinned_async(const std::string &path, const TensorList 
                 throw std::runtime_error("tensor past EOF: " + ti->name);
             const std::uint64_t read_off = (slices && idx < slices->size()) ? (*slices)[idx].abs_offset : ti->abs_offset;
             const size_t read_bytes = (slices && idx < slices->size()) ? (*slices)[idx].nbytes : ti->nbytes;
-            Byte *dst = on_alloc(ti, read_bytes);
+            Byte *dst = [&]() -> Byte * {
+                if constexpr (std::is_invocable_v<OnAlloc &, const TensorInfo *, size_t>)
+                    return on_alloc(ti, read_bytes);
+                else
+                    return on_alloc(ti);
+            }();
             f.seekg(std::streamoff(read_off), std::ios::beg);
             size_t done = 0;
             while (done < read_bytes) {
