@@ -106,9 +106,16 @@ void test_off_is_bitwise_identical() {
     r[0] = 1.0f;
 
     strix::serve::SteeringRequest req;
-    check(!req.enabled && req.scale == 0.0f, "default SteeringRequest must be OFF");
+    check(!req.enabled && req.scale == strix::serve::SteeringRequest::kDefaultScale,
+          "default SteeringRequest must be OFF with default scale 1.0");
     check(!req.active(), "default SteeringRequest must not be active");
     check(req.effective_scale() == 0.0f, "default SteeringRequest effective_scale must be 0.0");
+
+    // Enabling without explicit scale defaults to 1.0 (not silent no-op 0.0).
+    strix::serve::SteeringRequest enabled_default;
+    enabled_default.enabled = true;
+    check(enabled_default.active(), "enabled SteeringRequest without explicit scale must be active");
+    check(enabled_default.effective_scale() == 1.0f, "enabled SteeringRequest default scale must be 1.0");
 
     // Host reference with alpha == 0.0f
     strix::serve::apply_direction_proj_host(h.data(), static_cast<unsigned>(h.size()), r.data(), 0.0f);
@@ -180,6 +187,12 @@ void test_request_validation() {
     strix::serve::SteeringRequest ok_on{true, 0.75f};
     ok_on.validate(true);
 
+    // Heretic typical range 0.8-1.5 must be allowed (capped at 2.0).
+    strix::serve::SteeringRequest ok_heretic{true, 1.35f};
+    ok_heretic.validate(true);
+    strix::serve::SteeringRequest ok_max{true, 2.0f};
+    ok_max.validate(true);
+
     check_throws([] {
         strix::serve::SteeringRequest{true, 1.0f}.validate(false);
     }, "enabled=true with no sidecar must throw");
@@ -189,8 +202,8 @@ void test_request_validation() {
     }, "negative steering_scale must throw");
 
     check_throws([] {
-        strix::serve::SteeringRequest{true, 1.01f}.validate(true);
-    }, "steering_scale > 1.0 must throw");
+        strix::serve::SteeringRequest{true, 2.01f}.validate(true);
+    }, "steering_scale > 2.0 must throw");
 
     check_throws([] {
         strix::serve::SteeringRequest{true, std::numeric_limits<float>::quiet_NaN()}.validate(true);
@@ -491,11 +504,104 @@ void test_lowrank_safetensors_roundtrip_and_rejections() {
     std::filesystem::remove_all(tmp_dir);
 }
 
+void test_module_output_proj_matches_weight_edit() {
+    const unsigned rows = 3U;
+    const unsigned in_dim = 5U;
+    const unsigned out_dim = 6U;
+
+    // Unit direction vector r [out_dim]
+    std::vector<float> r(out_dim);
+    double r_norm_sq = 0.0;
+    for (unsigned i = 0U; i < out_dim; ++i) {
+        r[i] = static_cast<float>((i % 2U == 0U ? 1.0 : -1.0) * (0.5 + 0.3 * i));
+        r_norm_sq += static_cast<double>(r[i]) * static_cast<double>(r[i]);
+    }
+    const double r_norm = std::sqrt(r_norm_sq);
+    for (unsigned i = 0U; i < out_dim; ++i) {
+        r[i] = static_cast<float>(static_cast<double>(r[i]) / r_norm);
+    }
+
+    // Weight matrix W [out_dim, in_dim] and input batch X [rows, in_dim]
+    std::vector<float> w(static_cast<std::size_t>(out_dim) * in_dim);
+    for (unsigned o = 0U; o < out_dim; ++o) {
+        for (unsigned j = 0U; j < in_dim; ++j) {
+            w[o * in_dim + j] = static_cast<float>(0.25 * static_cast<double>(o + 1U) - 0.15 * static_cast<double>(j));
+        }
+    }
+    const std::vector<float> x = {
+        1.0f, -0.5f, 2.0f, 0.25f, -1.5f,
+        -0.75f, 1.5f, -0.25f, 3.0f, 0.5f,
+        0.0f, -0.0f, 1.25f, -2.0f, 0.75f,
+    };
+
+    // Baseline y = W @ x (rounded to FP32, simulating quantized/FP32 module output)
+    std::vector<float> y_base(static_cast<std::size_t>(rows) * out_dim, 0.0f);
+    for (unsigned row = 0U; row < rows; ++row) {
+        for (unsigned o = 0U; o < out_dim; ++o) {
+            double acc = 0.0;
+            for (unsigned j = 0U; j < in_dim; ++j) {
+                acc += static_cast<double>(w[o * in_dim + j]) * static_cast<double>(x[row * in_dim + j]);
+            }
+            y_base[row * out_dim + o] = static_cast<float>(acc);
+        }
+    }
+
+    // lambda = 0.0f must be bitwise identical (including -0.0f)
+    std::vector<float> y_zero = {0.0f, -0.0f, 1.5f, -3.25f, 42.0f, 1e-7f};
+    const std::vector<float> y_zero_orig = y_zero;
+    strix::serve::apply_module_output_proj_host(y_zero.data(), 1U, out_dim, r.data(), 0.0f);
+    for (std::size_t i = 0U; i < y_zero.size(); ++i) {
+        check(std::bit_cast<std::uint32_t>(y_zero[i]) == std::bit_cast<std::uint32_t>(y_zero_orig[i]),
+              "module output proj lambda=0.0 must preserve exact bit pattern (including -0.0f)");
+    }
+
+    // Compare y - lambda * r * (r . y) against W'x where W' = W - lambda * r * r^T * W
+    for (const float lambda : {0.5f, 0.8f, 1.0f, 1.35f}) {
+        // Compute r^T W [in_dim] in FP64
+        std::vector<double> rtw(in_dim, 0.0);
+        for (unsigned j = 0U; j < in_dim; ++j) {
+            double acc = 0.0;
+            for (unsigned o = 0U; o < out_dim; ++o) {
+                acc += static_cast<double>(r[o]) * static_cast<double>(w[o * in_dim + j]);
+            }
+            rtw[j] = acc;
+        }
+
+        // Form W' = W - lambda * r * (r^T W) in FP64
+        std::vector<double> w_prime(static_cast<std::size_t>(out_dim) * in_dim, 0.0);
+        for (unsigned o = 0U; o < out_dim; ++o) {
+            for (unsigned j = 0U; j < in_dim; ++j) {
+                w_prime[o * in_dim + j] =
+                    static_cast<double>(w[o * in_dim + j]) - static_cast<double>(lambda) * static_cast<double>(r[o]) * rtw[j];
+            }
+        }
+
+        std::vector<float> y_proj = y_base;
+        strix::serve::apply_module_output_proj_host(y_proj.data(), rows, out_dim, r.data(), lambda);
+
+        double max_err = 0.0;
+        for (unsigned row = 0U; row < rows; ++row) {
+            for (unsigned o = 0U; o < out_dim; ++o) {
+                double ref = 0.0;
+                for (unsigned j = 0U; j < in_dim; ++j) {
+                    ref += w_prime[o * in_dim + j] * static_cast<double>(x[row * in_dim + j]);
+                }
+                const double err = std::abs(static_cast<double>(y_proj[row * out_dim + o]) - ref);
+                if (err > max_err) {
+                    max_err = err;
+                }
+            }
+        }
+        check(max_err < 1e-6, "module output proj y - lambda*r*(r.y) must match W'x = (W - lambda*r*r^T*W)x to < 1e-6");
+    }
+}
+
 } // namespace
 
 int main() {
     test_off_is_bitwise_identical();
     test_projection_removes_direction_and_preserves_orthogonal();
+    test_module_output_proj_matches_weight_edit();
     test_request_validation();
     test_safetensors_roundtrip_and_rejections();
     test_lowrank_off_is_bitwise_identical_and_zero_alloc();

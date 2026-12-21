@@ -139,6 +139,13 @@ function(strix_add_cli)
             add_executable(strix-loop-adapter-real-check "${root}/tests/loop_adapter_real_check.cpp")
             target_link_libraries(strix-loop-adapter-real-check PRIVATE strix_weight_archive)
             strix_target_warnings(strix-loop-adapter-real-check)
+            # Runtime abliteration / steering sidecar loader + host references.
+            add_executable(strix-abliteration-tests "${root}/tests/abliteration_tests.cpp")
+            target_link_libraries(strix-abliteration-tests PRIVATE strix_weight_archive strix_serve_json)
+            target_compile_features(strix-abliteration-tests PRIVATE cxx_std_20)
+            strix_target_warnings(strix-abliteration-tests)
+            add_test(NAME strix-abliteration-tests COMMAND strix-abliteration-tests)
+            set_tests_properties(strix-abliteration-tests PROPERTIES LABELS "cpu;profile")
         endif()
         set_tests_properties(strix-loop-adapter-tests PROPERTIES LABELS "cpu;profile")
         # Grouped LoRA A projections of the loop adapter: plan, stacked matrix, window admission, bit identity.

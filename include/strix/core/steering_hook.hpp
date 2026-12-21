@@ -13,23 +13,23 @@ namespace strix::core {
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-inline constexpr unsigned kSteeringWarpSize = 64U;
-__device__ __forceinline__ float steering_warp_reduce_sum(float v) {
-    for (unsigned offset = kSteeringWarpSize / 2U; offset > 0U; offset >>= 1U) {
-        v += __shfl_down(v, static_cast<int>(offset));
+// Wave-size-independent block reduction (safe for HIP wave32, HIP wave64, and CUDA warp32).
+// Matches strix::ops::norm::lds_halving_sum without assuming a hardcoded warp/wave width.
+template <unsigned BlockThreads>
+__device__ __forceinline__ float steering_block_reduce_sum(float* s, float part) {
+    const unsigned tid = threadIdx.x;
+    s[tid] = part;
+    __syncthreads();
+    for (unsigned h = BlockThreads / 2U; h > 0U; h >>= 1U) {
+        if (tid < h) {
+            s[tid] += s[tid + h];
+        }
+        __syncthreads();
     }
-    return v;
+    const float result = s[0];
+    __syncthreads();
+    return result;
 }
-#else
-inline constexpr unsigned kSteeringWarpSize = 32U;
-__device__ __forceinline__ float steering_warp_reduce_sum(float v) {
-    for (unsigned offset = kSteeringWarpSize / 2U; offset > 0U; offset >>= 1U) {
-        v += __shfl_down_sync(0xffffffffu, v, static_cast<int>(offset));
-    }
-    return v;
-}
-#endif
 
 // One block per row (grid.x = rows). For single-token decode, rows = 1.
 // Expected r_l is unit-normalized (||r_l||_2 == 1.0) in FP32.
@@ -39,9 +39,8 @@ __global__ void steering_direction_proj_kernel(
     const float* __restrict__ r_l,
     float alpha)
 {
-    constexpr unsigned kMaxWarps = 256U / kSteeringWarpSize;
-    __shared__ float s_partial[kMaxWarps];
-    __shared__ float s_coeff;
+    constexpr unsigned kBlockThreads = 256U;
+    __shared__ float s_reduce[kBlockThreads];
 
     const unsigned row = blockIdx.x;
     const unsigned tid = threadIdx.x;
@@ -54,27 +53,10 @@ __global__ void steering_direction_proj_kernel(
         local_dot += h_row[i] * r_l[i];
     }
 
-    local_dot = steering_warp_reduce_sum(local_dot);
-
-    const unsigned lane = tid % kSteeringWarpSize;
-    const unsigned warp = tid / kSteeringWarpSize;
-    if (lane == 0U) {
-        s_partial[warp] = local_dot;
-    }
-    __syncthreads();
-
-    if (warp == 0U) {
-        const unsigned num_warps = blockDim.x / kSteeringWarpSize;
-        float val = (lane < num_warps) ? s_partial[lane] : 0.0f;
-        val = steering_warp_reduce_sum(val);
-        if (lane == 0U) {
-            s_coeff = alpha * val;
-        }
-    }
-    __syncthreads();
+    const float total_dot = steering_block_reduce_sum<kBlockThreads>(s_reduce, local_dot);
 
     // Pass 2: h_row[i] -= (alpha * dot) * r_l[i]
-    const float coeff = s_coeff;
+    const float coeff = alpha * total_dot;
     for (unsigned i = tid; i < hidden; i += stride) {
         h_row[i] -= coeff * r_l[i];
     }
@@ -106,8 +88,8 @@ __global__ void steering_lowrank_project_a_kernel(
     const float* __restrict__ a,
     unsigned rank)
 {
-    constexpr unsigned kMaxWarps = 256U / kSteeringWarpSize;
-    __shared__ float s_partial[kMaxWarps];
+    constexpr unsigned kBlockThreads = 256U;
+    __shared__ float s_reduce[kBlockThreads];
 
     const unsigned row = blockIdx.x;
     const unsigned k = blockIdx.y;
@@ -122,22 +104,9 @@ __global__ void steering_lowrank_project_a_kernel(
         local_dot += a_row[i] * x_row[i];
     }
 
-    local_dot = steering_warp_reduce_sum(local_dot);
-
-    const unsigned lane = tid % kSteeringWarpSize;
-    const unsigned warp = tid / kSteeringWarpSize;
-    if (lane == 0U) {
-        s_partial[warp] = local_dot;
-    }
-    __syncthreads();
-
-    if (warp == 0U) {
-        const unsigned num_warps = blockDim.x / kSteeringWarpSize;
-        float val = (lane < num_warps) ? s_partial[lane] : 0.0f;
-        val = steering_warp_reduce_sum(val);
-        if (lane == 0U) {
-            z[static_cast<std::size_t>(row) * static_cast<std::size_t>(rank) + static_cast<std::size_t>(k)] = val;
-        }
+    const float total_dot = steering_block_reduce_sum<kBlockThreads>(s_reduce, local_dot);
+    if (tid == 0U) {
+        z[static_cast<std::size_t>(row) * static_cast<std::size_t>(rank) + static_cast<std::size_t>(k)] = total_dot;
     }
 }
 

@@ -4,9 +4,12 @@
 Extracts either:
   - Mode A (`--mode direction`): per-layer unit-normalized output direction vectors
     `layer.{l}.residual.direction` (F32, shape [hidden]) from dominant left singular
-    vectors of weight deltas on residual-writing projections.
+    vectors of weight deltas on residual-writing projections. Note: vectors are
+    unit-normalized (ablation strength is controlled by runtime `scale`).
   - Mode B (`--mode lowrank`): truncated rank-r SVD factors
     `{tensor}.lora_A` (F32, [out, r]) and `{tensor}.lora_B` (F32, [r, in]).
+    NOTE: This naming is the REVERSE of PEFT/HuggingFace LoRA (where lora_A is
+    [r, in] and lora_B is [out, r]). In strix_steering_v1, lora_A @ lora_B ~= delta.
 
 Supports single `.safetensors` files or sharded directories containing
 `model.safetensors.index.json`. Never modifies source checkpoints and requires
@@ -16,6 +19,7 @@ only Python stdlib + numpy.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -108,6 +112,61 @@ class StreamingSafetensors:
         shard_path, data_offset, info = self.entries[name]
         return _read_tensor_from_file(shard_path, info, data_offset)
 
+    def index_digest(self) -> str:
+        """Return a stable SHA-256 hex digest of tensor names, dtypes, shapes, and offsets.
+
+        Avoids embedding local filesystem paths in published sidecars while tying
+        the sidecar to the base checkpoint structure.
+        """
+        h = hashlib.sha256()
+        for name in self.names():
+            _, _, info = self.entries[name]
+            rec = json.dumps(
+                {
+                    "name": name,
+                    "dtype": info.get("dtype", ""),
+                    "shape": info.get("shape", []),
+                    "data_offsets": info.get("data_offsets", []),
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            h.update(rec.encode("utf-8"))
+            h.update(b"\n")
+        return h.hexdigest()
+
+
+def _load_model_config(path: Path) -> dict:
+    cfg_path = (path / "config.json") if path.is_dir() else (path.parent / "config.json")
+    if cfg_path.is_file():
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"warning: failed to read {cfg_path}: {exc}", file=sys.stderr)
+    return {}
+
+
+def _config_num_layers(cfg: dict) -> Optional[int]:
+    for key in ("num_hidden_layers", "num_layers", "n_layer"):
+        val = cfg.get(key)
+        if isinstance(val, int) and val > 0:
+            return val
+    return None
+
+
+def _config_hidden_size(cfg: dict) -> Optional[int]:
+    for key in ("hidden_size", "d_model", "n_embd"):
+        val = cfg.get(key)
+        if isinstance(val, int) and val > 0:
+            return val
+    return None
+
+
+def _is_non_hidden_weight(name: str) -> bool:
+    return name.endswith(("lm_head.weight", "embed_tokens.weight", "wte.weight", "shared.weight"))
+
 
 def write_safetensors(path: Path, tensors: Dict[str, np.ndarray], metadata: Dict[str, str]) -> None:
     """Write F32 tensors and __metadata__ to a valid safetensors file."""
@@ -178,10 +237,12 @@ def extract_direction(
     base: StreamingSafetensors,
     ablit: StreamingSafetensors,
     tol: float,
-) -> Tuple[Dict[str, np.ndarray], int, int]:
+    config_num_layers: Optional[int] = None,
+    config_hidden: Optional[int] = None,
+) -> Tuple[Dict[str, np.ndarray], int, int, int]:
     common = [n for n in base.names() if n in ablit.entries]
     per_layer: Dict[int, List[np.ndarray]] = {}
-    hidden = 0
+    hidden = config_hidden or 0
     max_layer = -1
 
     for name in common:
@@ -226,7 +287,21 @@ def extract_direction(
     if not out_tensors:
         raise ValueError("no non-zero residual projection deltas found between base and abliterated checkpoints")
 
-    return out_tensors, hidden, max_layer + 1
+    if config_num_layers is not None:
+        if max_layer >= config_num_layers:
+            raise ValueError(
+                f"modified layer index {max_layer} exceeds model num_layers {config_num_layers}"
+            )
+        num_layers = config_num_layers
+    else:
+        num_layers = max_layer + 1
+        print(
+            f"warning: total model num_layers unknown (no --num-layers or config.json); "
+            f"recording max_modified_layer+1={num_layers}",
+            file=sys.stderr,
+        )
+
+    return out_tensors, hidden, num_layers, max_layer
 
 
 def extract_lowrank(
@@ -234,17 +309,28 @@ def extract_lowrank(
     ablit: StreamingSafetensors,
     rank: int,
     tol: float,
-) -> Tuple[Dict[str, np.ndarray], int, int]:
+    config_num_layers: Optional[int] = None,
+    config_hidden: Optional[int] = None,
+) -> Tuple[Dict[str, np.ndarray], int, int, int, float, int]:
     if rank <= 0:
         raise ValueError("--rank must be > 0")
     common = [n for n in base.names() if n in ablit.entries]
     out_tensors: Dict[str, np.ndarray] = {}
-    hidden = 0
+    hidden = config_hidden or 0
     max_layer = -1
+    max_residual = 0.0
+    skipped_3d = 0
 
     for name in common:
         shape = base.shape(name)
         if len(shape) != 2:
+            if len(shape) >= 3:
+                skipped_3d += 1
+                print(
+                    f"warning: skipping {len(shape)}D tensor '{name}' shape={shape} "
+                    f"(3D MoE expert tensors are not decomposed in lowrank mode)",
+                    file=sys.stderr,
+                )
             continue
         if shape != ablit.shape(name):
             raise ValueError(f"shape mismatch for {name}: {shape} vs {ablit.shape(name)}")
@@ -259,6 +345,12 @@ def extract_lowrank(
 
         u, s, vt = np.linalg.svd(delta.astype(np.float64), full_matrices=False)
         k = min(rank, int(s.shape[0]))
+        total_sq = float(np.dot(s, s))
+        rem_sq = float(np.dot(s[k:], s[k:])) if k < int(s.shape[0]) else 0.0
+        rel_err = float(np.sqrt(rem_sq / total_sq)) if total_sq > 0.0 else 0.0
+        max_residual = max(max_residual, rel_err)
+        print(f"  {name}: shape={shape} rank={k} rel_frob_residual={rel_err:.6g}", file=sys.stderr)
+
         sqrt_s = np.sqrt(np.maximum(s[:k], 0.0))
         lora_a = (u[:, :k] * sqrt_s[None, :]).astype(np.float32)
         lora_b = (sqrt_s[:, None] * vt[:k, :]).astype(np.float32)
@@ -266,7 +358,7 @@ def extract_lowrank(
         out_tensors[f"{name}.lora_A"] = lora_a
         out_tensors[f"{name}.lora_B"] = lora_b
 
-        if hidden == 0:
+        if hidden == 0 and _is_residual_proj(name) and not _is_non_hidden_weight(name):
             hidden = int(shape[0])
         layer = _layer_index(name)
         if layer is not None:
@@ -275,8 +367,34 @@ def extract_lowrank(
     if not out_tensors:
         raise ValueError("no non-zero 2D weight deltas found between base and abliterated checkpoints")
 
-    num_layers = max_layer + 1 if max_layer >= 0 else 1
-    return out_tensors, hidden, num_layers
+    if hidden == 0:
+        # Fallback: pick first modified non-lm_head/embedding tensor if no residual proj was modified.
+        for name in common:
+            shape = base.shape(name)
+            if len(shape) == 2 and f"{name}.lora_A" in out_tensors and not _is_non_hidden_weight(name):
+                hidden = int(shape[0])
+                break
+    if hidden == 0:
+        raise ValueError(
+            "could not infer model hidden size from modified tensors (only lm_head/embeddings modified); "
+            "pass --hidden explicitly or provide config.json"
+        )
+
+    if config_num_layers is not None:
+        if max_layer >= config_num_layers:
+            raise ValueError(
+                f"modified layer index {max_layer} exceeds model num_layers {config_num_layers}"
+            )
+        num_layers = config_num_layers
+    else:
+        num_layers = max_layer + 1 if max_layer >= 0 else 1
+        print(
+            f"warning: total model num_layers unknown (no --num-layers or config.json); "
+            f"recording max_modified_layer+1={num_layers}",
+            file=sys.stderr,
+        )
+
+    return out_tensors, hidden, num_layers, max_layer, max_residual, skipped_3d
 
 
 def main() -> int:
@@ -286,6 +404,8 @@ def main() -> int:
     parser.add_argument("--mode", choices=("direction", "lowrank"), default="direction", help="Extraction mode")
     parser.add_argument("--rank", type=int, default=8, help="Rank for --mode lowrank (default: 8)")
     parser.add_argument("--tol", type=float, default=1e-7, help="Skip deltas with max abs <= tol")
+    parser.add_argument("--hidden", type=int, default=None, help="Explicit model hidden size (overrides config.json)")
+    parser.add_argument("--num-layers", type=int, default=None, help="Explicit total model num_layers (overrides config.json)")
     parser.add_argument("--out", required=True, type=Path, help="Output sidecar .safetensors path")
     args = parser.parse_args()
 
@@ -296,27 +416,46 @@ def main() -> int:
         print(f"error: --abliterated path does not exist: {args.abliterated}", file=sys.stderr)
         return 1
 
+    cfg = _load_model_config(args.base)
+    cfg_hidden = args.hidden if args.hidden is not None else _config_hidden_size(cfg)
+    cfg_num_layers = args.num_layers if args.num_layers is not None else _config_num_layers(cfg)
+
     base = StreamingSafetensors(args.base)
     ablit = StreamingSafetensors(args.abliterated)
-
-    if args.mode == "direction":
-        tensors, hidden, num_layers = extract_direction(base, ablit, args.tol)
-        meta_rank = 0
-    else:
-        tensors, hidden, num_layers = extract_lowrank(base, ablit, args.rank, args.tol)
-        meta_rank = args.rank
 
     metadata = {
         "format": FORMAT_ID,
         "mode": args.mode,
-        "hidden": str(hidden),
-        "num_layers": str(num_layers),
-        "rank": str(meta_rank),
-        "source_base": str(args.base),
-        "source_abliterated": str(args.abliterated),
+        "base_index_sha256": base.index_digest(),
+        "abliterated_index_sha256": ablit.index_digest(),
     }
+
+    if args.mode == "direction":
+        tensors, hidden, num_layers, max_layer = extract_direction(
+            base, ablit, args.tol, config_num_layers=cfg_num_layers, config_hidden=cfg_hidden
+        )
+        meta_rank = 0
+        summary_extra = ""
+    else:
+        tensors, hidden, num_layers, max_layer, max_residual, skipped_3d = extract_lowrank(
+            base, ablit, args.rank, args.tol, config_num_layers=cfg_num_layers, config_hidden=cfg_hidden
+        )
+        meta_rank = args.rank
+        metadata["factor_order"] = "strix_left_A_right_B"
+        metadata["max_truncation_residual"] = f"{max_residual:.8g}"
+        summary_extra = f" max_rel_residual={max_residual:.6g} skipped_3d={skipped_3d}"
+
+    metadata["hidden"] = str(hidden)
+    metadata["num_layers"] = str(num_layers)
+    metadata["max_modified_layer"] = str(max_layer)
+    metadata["rank"] = str(meta_rank)
+
     write_safetensors(args.out, tensors, metadata)
-    print(f"wrote {args.out}: format={FORMAT_ID} mode={args.mode} hidden={hidden} num_layers={num_layers} tensors={len(tensors)}")
+    print(
+        f"wrote {args.out}: format={FORMAT_ID} mode={args.mode} "
+        f"hidden={hidden} num_layers={num_layers} max_modified_layer={max_layer} "
+        f"tensors={len(tensors)}{summary_extra}"
+    )
     return 0
 
 
