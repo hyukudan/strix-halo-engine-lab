@@ -725,6 +725,7 @@ int main(int argc, char **argv) try {
     unsigned prompt_tokens_repeat = 0;
     unsigned concurrency = 1;
     bool fast_hip_graphs = true;
+    bool distinct_prompts = false;
     unsigned count = 1, depth = 3;
     bool depth_set = false;
     // Every schedule below keeps the tokens of the serial full-head path, so
@@ -782,6 +783,10 @@ int main(int argc, char **argv) try {
             fast_hip_graphs = false;
             continue;
         }
+        if (arg == "--distinct-prompts") {
+            distinct_prompts = true;
+            continue;
+        }
         if (arg == "--reference") {
             force_reference = true;
             continue;
@@ -830,9 +835,9 @@ int main(int argc, char **argv) try {
         } else if (arg == "--prompt-tokens") {
             prompt_tokens_repeat = number(value, 1, 65536);
         } else if (arg == "--concurrency") {
-            concurrency = number(value, 1, 4);
-            if (concurrency != 1U && concurrency != 2U && concurrency != 4U)
-                throw std::invalid_argument("--concurrency must be 1, 2, or 4");
+            concurrency = number(value, 1, 8);
+            if (concurrency != 1U && concurrency != 2U && concurrency != 4U && concurrency != 8U)
+                throw std::invalid_argument("--concurrency must be 1, 2, 4, or 8");
         }
 #ifdef STRIX_ROW_TIERSTREAM
         else if (arg == "--weight-dirs")
@@ -914,6 +919,16 @@ int main(int argc, char **argv) try {
     if (!trace_path.empty() || !probe.empty())
         screened = 0;
     tokenizer::Tekken tok(root + "/tekken.json");
+    static const std::array<std::string, 8> kDistinctPool = {
+        "The capital of France is",
+        "def fib(n):\n    if n <= 1:\n        return n\n    return",
+        "Explain quantum entanglement in one concise paragraph:",
+        "SELECT department, COUNT(*) FROM employees GROUP BY",
+        "The difference between TCP and UDP is that",
+        "Write a haiku about a mountain stream in winter:",
+        "The Roman Empire fell in 476 AD primarily because",
+        "Photosynthesis converts sunlight, water, and carbon dioxide into",
+    };
     auto ids = chat ? tok.chat(prompt) : tok.encode(prompt);
     if (!chat)
         ids.insert(ids.begin(), tok.special("<s>"));
@@ -928,7 +943,16 @@ int main(int argc, char **argv) try {
             }
         }
     }
-    size_t cap = ids.size() + size_t(count);
+    size_t max_prompt_len = ids.size();
+    if (distinct_prompts && concurrency > 1U) {
+        for (unsigned c = 1U; c < concurrency; ++c) {
+            const std::string &dp = kDistinctPool[c % kDistinctPool.size()];
+            auto dids = chat ? tok.chat(dp) : tok.encode(dp);
+            if (!chat) dids.insert(dids.begin(), tok.special("<s>"));
+            if (dids.size() > max_prompt_len) max_prompt_len = dids.size();
+        }
+    }
+    size_t cap = max_prompt_len + size_t(count);
     if (!probe.empty())
         cap = mtp_probe ? 3 : 2;
     constexpr size_t gib = 1ULL << 30;
@@ -1033,8 +1057,12 @@ int main(int argc, char **argv) try {
             }
             fast_model.free_prefill_scratch();
         } else {
-            for (auto id : ids)
-                fast_model.forward_token(id, exchange_fn);
+            for (std::size_t ti = 0; ti < ids.size(); ++ti) {
+                fast_model.forward_token(ids[ti], exchange_fn);
+                if (mtp_k > 0 && fast_model.has_mtp() && ti + 1U < ids.size()) {
+                    fast_model.warm_mtp_kv_single(fast_model.hidden_ptr(), ids[ti + 1U]);
+                }
+            }
         }
         const double pf_sec = std::chrono::duration<double>(FastClock::now() - pf_t0).count();
 #ifdef STRIX_ROW_EP2
@@ -1051,7 +1079,7 @@ int main(int argc, char **argv) try {
         const std::uint64_t hdig = digest ? fast_model.hidden_digest() : 0ULL;
 
         // Decode (pure AR when mtp_k == 0, speculative MTP K=1..3 verify when mtp_k > 0)
-        // Multi-slot batched decode when concurrency > 1 (C=2|4, K=0|1, or C=2 K=2)
+        // Multi-slot batched decode when concurrency > 1 (C=2 K=0..2, C=4 K=0..1, C=8 K=0)
         fast_model.reset_prof();
         gpu::Ids output;
         output.reserve(count);
@@ -1060,18 +1088,53 @@ int main(int argc, char **argv) try {
         std::size_t multislot_total_gen = 0;
         const bool use_multislot = (concurrency > 1U);
         const unsigned eff_mtp_k = use_multislot
-            ? ((concurrency == 2U) ? std::min<unsigned>(mtp_k, 2U) : std::min<unsigned>(mtp_k, 1U))
+            ? ((concurrency == 2U) ? std::min<unsigned>(mtp_k, 2U)
+                                   : (concurrency == 4U ? std::min<unsigned>(mtp_k, 1U) : 0U))
             : mtp_k;
         if (use_multislot) {
             fast_model.init_multislot(concurrency, 1U + eff_mtp_k, eff_mtp_k > 0 && fast_model.has_mtp());
         }
+        std::vector<unsigned> slot_tok(use_multislot ? concurrency : 1U, 0U);
+        std::vector<std::vector<unsigned>> slot_gen(use_multislot ? concurrency : 1U);
+        if (use_multislot && distinct_prompts) {
+            unsigned first_next = fast_model.select_next();
+            slot_tok[0] = first_next;
+            slot_gen[0].push_back(first_next);
+            fast_model.copy_single_state_to_slot(0U);
+            for (unsigned c = 1U; c < concurrency; ++c) {
+                fast_model.reset_single_state();
+                const std::string &dp = kDistinctPool[c % kDistinctPool.size()];
+                auto dids = chat ? tok.chat(dp) : tok.encode(dp);
+                if (!chat) dids.insert(dids.begin(), tok.special("<s>"));
+                if (dids.size() > 8) {
+                    for (std::size_t off = 0; off < dids.size(); off += prefill_chunk) {
+                        const std::size_t cnt = std::min<std::size_t>(prefill_chunk, dids.size() - off);
+                        fast_model.forward_prefill_chunk(std::span<const unsigned>(dids.data() + off, cnt), exchange_batch_fn);
+                    }
+                    fast_model.free_prefill_scratch();
+                } else {
+                    for (std::size_t ti = 0; ti < dids.size(); ++ti) {
+                        fast_model.forward_token(dids[ti], exchange_fn);
+                        if (eff_mtp_k > 0 && fast_model.has_mtp() && ti + 1U < dids.size()) {
+                            fast_model.warm_mtp_kv_single(fast_model.hidden_ptr(), dids[ti + 1U]);
+                        }
+                    }
+                }
+                const unsigned snext = fast_model.select_next();
+                slot_tok[c] = snext;
+                slot_gen[c].push_back(snext);
+                fast_model.copy_single_state_to_slot(c);
+            }
+        }
         const auto dec_t0 = FastClock::now();
-        unsigned next = fast_model.select_next();
+        unsigned next = (use_multislot && distinct_prompts) ? slot_tok[0] : fast_model.select_next();
         output.push_back(next);
         if (use_multislot) {
-            fast_model.copy_single_state_to_slots(concurrency);
-            std::vector<std::vector<unsigned>> slot_gen(concurrency, std::vector<unsigned>(1, next));
-            std::vector<unsigned> slot_tok(concurrency, next);
+            if (!distinct_prompts) {
+                fast_model.copy_single_state_to_slots(concurrency);
+                slot_gen.assign(concurrency, std::vector<unsigned>(1, next));
+                slot_tok.assign(concurrency, next);
+            }
             if (eff_mtp_k == 0 || !fast_model.has_mtp()) {
                 for (unsigned step = 1; step < count; ++step) {
                     const auto truth = fast_model.forward_slots_batch(
@@ -1081,7 +1144,7 @@ int main(int argc, char **argv) try {
                         slot_gen[c].push_back(truth[c]);
                     }
                     output.push_back(truth[0]);
-                    if (truth[0] == stop) break;
+                    if (!distinct_prompts && truth[0] == stop) break;
                 }
             } else {
                 const unsigned per_slot_bm = 1U + eff_mtp_k;
@@ -1099,7 +1162,7 @@ int main(int argc, char **argv) try {
                         draft_in[c] = slot_tok[c];
                         if (slot_tok[c] == stop) any_stop = true;
                     }
-                    if (any_stop) break;
+                    if (!distinct_prompts && any_stop) break;
                     const float *h_prev = fast_model.slot_hidden_ptr();
                     for (unsigned k = 0; k < eff_mtp_k; ++k) {
                         fast_model.draft_slots_batch(
@@ -1127,7 +1190,13 @@ int main(int argc, char **argv) try {
                         const unsigned bonus = truth[base + acc];
                         kept[c] = acc + 1U;
                         acc_arr[c] = acc;
-                        fast_model.set_slot_mtp_used(c, mtp_start[c] + acc);
+                        if (acc == eff_mtp_k && bonus != stop) {
+                            fast_model.warm_mtp_kv_slot_from_ver_hidden(
+                                c, base + eff_mtp_k - 1U, v_ids[base + eff_mtp_k], mtp_start[c] + eff_mtp_k);
+                            fast_model.set_slot_mtp_used(c, mtp_start[c] + eff_mtp_k + 1U);
+                        } else {
+                            fast_model.set_slot_mtp_used(c, mtp_start[c] + std::min<unsigned>(eff_mtp_k, acc + 1U));
+                        }
                         for (unsigned k = 0; k < acc && slot_gen[c].size() < count; ++k)
                             slot_gen[c].push_back(guesses[c][k]);
                         if (slot_gen[c].size() < count)
@@ -1143,7 +1212,7 @@ int main(int argc, char **argv) try {
             }
             for (unsigned c = 0; c < concurrency; ++c) {
                 if (slot_gen[c].size() > 1U) multislot_total_gen += slot_gen[c].size() - 1U;
-                if (slot_gen[c] != slot_gen[0]) slot_parity_ok = false;
+                if (!distinct_prompts && slot_gen[c] != slot_gen[0]) slot_parity_ok = false;
             }
         } else if (mtp_k == 0 || !fast_model.has_mtp()) {
             for (unsigned step = 1; step < count; ++step) {
@@ -1178,7 +1247,12 @@ int main(int argc, char **argv) try {
                     ++accepted;
                 const unsigned bonus = truth[accepted];
                 fast_model.rollback_verify(accepted + 1U, BM, accepted);
-                fast_model.set_mtp_used(mtp_start + accepted);
+                if (n_guess > 0U && accepted == n_guess && bonus != stop && output.size() + accepted + 1U < count) {
+                    fast_model.warm_mtp_kv_from_ver_hidden(n_guess - 1U, v_ids[n_guess], mtp_start + n_guess);
+                    fast_model.set_mtp_used(mtp_start + n_guess + 1U);
+                } else {
+                    fast_model.set_mtp_used(mtp_start + std::min<unsigned>(n_guess, accepted + 1U));
+                }
 
                 mtp_rounds++;
                 mtp_drafted += n_guess;
@@ -1210,10 +1284,11 @@ int main(int argc, char **argv) try {
                       << " ragged_layers " << rl << " ep_world " << world << " mtp_k " << eff_mtp_k
                       << " concurrency " << concurrency << "\n";
             if (use_multislot) {
-                std::cerr << "Decode (C=" << concurrency << "): " << multislot_total_gen << " tok ("
+                std::cerr << "Decode (C=" << concurrency << (distinct_prompts ? " distinct" : " cloned") << "): "
+                          << multislot_total_gen << " tok ("
                           << (dec_t0 < FastClock::now() && dec_sec > 0 ? double(multislot_total_gen) / dec_sec : 0.0)
                           << " tok/s, " << dec_sec << " s) | slot_parity="
-                          << (slot_parity_ok ? "EXACT" : "MISMATCH") << "\n";
+                          << (distinct_prompts ? "DISTINCT" : (slot_parity_ok ? "EXACT" : "MISMATCH")) << "\n";
             }
             if (eff_mtp_k > 0) {
                 std::cerr << "MTP rounds " << mtp_rounds << " drafted " << mtp_drafted
