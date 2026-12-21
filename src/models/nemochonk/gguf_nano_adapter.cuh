@@ -9106,16 +9106,17 @@ inline int run_main(int argc, char **argv) {
         if (!screen_bits_set) screen_bits = 6; // 128/128 bit-exact vs bf16
 #else
         if (!screened_bits_set) screened_bits = 8;
-#endif
         if (!draft_fmt_set && !mtp_path.empty()) draft_fmt = DenseFmt::IU4; // 128/128 exact vs K=0
+#endif
         if (!mtp_draft_set && !mtp_path.empty()) mtp_draft = 1;
     } else if (profile == "turbo") {
         if (!dense_fmt_set) dense_fmt = DenseFmt::IU4;
         if (!head_fmt_set) head_fmt = HeadFmt::IU4;
 #ifdef __HIPCC__
-        if (!mtp_draft_set && !mtp_path.empty()) mtp_draft = 1; // 60.61 tok/s on 1x Strix Halo
-#endif
+        if (!mtp_draft_set && !mtp_path.empty()) mtp_draft = 1; // 61.76 tok/s on 1x Strix Halo (bf16 draft beats iu4 acc)
+#else
         if (!draft_fmt_set && !mtp_path.empty()) draft_fmt = DenseFmt::IU4; // 128/128 exact vs K=0
+#endif
     } else {
         throw std::invalid_argument("invalid --profile (expected exact|fast|turbo): " + profile);
     }
@@ -9167,6 +9168,9 @@ inline int run_main(int argc, char **argv) {
         runner.mtp_drafter->load(mtp_path);
     }
 #ifdef __HIPCC__
+    if (runner.mtp_drafter && draft_fmt != DenseFmt::BF16) {
+        runner.mtp_drafter->store.quantize_all_dense(draft_fmt, runner.stream, "MTP");
+    }
     if (dense_fmt != DenseFmt::BF16) {
         runner.store.quantize_all_dense(dense_fmt, runner.stream, "Main");
     }
