@@ -15,6 +15,7 @@
 #include "nemochonk/tiers.hpp"
 #endif
 #ifdef STRIX_ROW_EP2
+#include "core/sha256.hpp"
 #include "strix/dist/open_transport.hpp"
 #include "strix/exec/ep_rows.hpp"
 #include "strix/pair/handshake_hip.hpp"
@@ -627,6 +628,7 @@ int main(int argc, char **argv) try {
     unsigned prompt_tokens_repeat = 0;
     bool fast_hip_graphs = true;
     unsigned count = 1, depth = 3;
+    bool depth_set = false;
     // Every schedule below keeps the tokens of the serial full-head path, so
     // each tier admits all of them. The tier only chooses the defaults.
     auto tier = profile::Name::standard;
@@ -709,8 +711,10 @@ int main(int argc, char **argv) try {
             tier = profile::parse(value);
         else if (arg == "--lookahead")
             ahead = int(number(value, 0, 2));
-        else if (arg == "--mtp-max-drafts")
+        else if (arg == "--mtp-max-drafts") {
             depth = number(value, 1, spec::DraftBudget::Cutter::max_rows - 1);
+            depth_set = true;
+        }
         else if (arg == "--experts-dir")
             experts = value;
         else if (arg == "--ragged-layers") {
@@ -861,10 +865,11 @@ int main(int argc, char **argv) try {
         const auto dfmt = flash_fast::parse_dense_format(dense_fmt_str);
         const auto hfmt = flash_fast::parse_head_format(head_fmt_str, dfmt);
 
+        const unsigned mtp_k = (!target_only && depth_set) ? std::min<unsigned>(depth, 3U) : 0U;
         using FastClock = std::chrono::steady_clock;
         const auto load_t0 = FastClock::now();
         flash_fast::FlashFastRunner fast_model(root, layer_paths, rl, dfmt, hfmt, fast_hip_graphs,
-                                               unsigned(cap), rank, world, pat);
+                                               unsigned(cap), rank, world, pat, mtp_k);
 
 #ifdef STRIX_ROW_EP2
         dist::OpenedTransport opened;
@@ -907,18 +912,58 @@ int main(int argc, char **argv) try {
         const double pf_sec = std::chrono::duration<double>(FastClock::now() - pf_t0).count();
         const std::uint64_t hdig = digest ? fast_model.hidden_digest() : 0ULL;
 
-        // Decode
+        // Decode (pure AR when mtp_k == 0, speculative MTP K=1..3 verify when mtp_k > 0)
         fast_model.reset_prof();
         gpu::Ids output;
         output.reserve(count);
+        unsigned mtp_rounds = 0, mtp_drafted = 0, mtp_accepted = 0;
         const auto dec_t0 = FastClock::now();
         unsigned next = fast_model.select_next();
         output.push_back(next);
-        for (unsigned step = 1; step < count; ++step) {
-            if (next == stop) break;
-            fast_model.forward_token(next, exchange_fn);
-            next = fast_model.select_next();
-            output.push_back(next);
+        if (mtp_k == 0 || !fast_model.has_mtp()) {
+            for (unsigned step = 1; step < count; ++step) {
+                if (next == stop) break;
+                fast_model.forward_token(next, exchange_fn);
+                next = fast_model.select_next();
+                output.push_back(next);
+            }
+        } else {
+            while (output.size() < count && next != stop) {
+                const unsigned k_draft = std::min<unsigned>(mtp_k, unsigned(count - output.size()));
+                const unsigned mtp_start = fast_model.mtp_used();
+                std::array<unsigned, 4> guesses{};
+                unsigned n_guess = 0;
+                const float *h_prev = fast_model.hidden_ptr();
+                unsigned tok_in = next;
+                for (unsigned i = 0; i < k_draft; ++i) {
+                    const unsigned g = fast_model.draft_next(h_prev, tok_in, fast_model.mtp_h_ptr(i), exchange_fn);
+                    guesses[n_guess++] = g;
+                    h_prev = fast_model.mtp_h_ptr(i);
+                    tok_in = g;
+                    if (g == stop) break;
+                }
+                std::array<unsigned, 4> v_ids{};
+                v_ids[0] = next;
+                for (unsigned i = 0; i < n_guess; ++i) v_ids[i + 1U] = guesses[i];
+                const unsigned BM = 1U + n_guess;
+                const auto truth = fast_model.verify_batch(std::span<const unsigned>(v_ids.data(), BM),
+                                                           exchange_batch_fn);
+                unsigned accepted = 0;
+                while (accepted < n_guess && truth[accepted] == guesses[accepted] && truth[accepted] != stop)
+                    ++accepted;
+                const unsigned bonus = truth[accepted];
+                fast_model.rollback_verify(accepted + 1U, BM, accepted);
+                fast_model.set_mtp_used(mtp_start + accepted);
+
+                mtp_rounds++;
+                mtp_drafted += n_guess;
+                mtp_accepted += accepted;
+                for (unsigned i = 0; i < accepted && output.size() < count; ++i)
+                    output.push_back(guesses[i]);
+                if (output.size() < count)
+                    output.push_back(bonus);
+                next = bonus;
+            }
         }
         const double dec_sec = std::chrono::duration<double>(FastClock::now() - dec_t0).count();
         fast_model.print_prof("decode");
@@ -936,7 +981,13 @@ int main(int argc, char **argv) try {
                       << " head_fmt " << flash_fast::dense_format_name(hfmt)
                       << " hip_graphs " << fast_model.graphs_captured() << "/" << fast_model.graphs_replayed()
                       << " prefill_chunk " << prefill_chunk
-                      << " ragged_layers " << rl << " ep_world " << world << "\n";
+                      << " ragged_layers " << rl << " ep_world " << world << " mtp_k " << mtp_k << "\n";
+            if (mtp_k > 0) {
+                std::cerr << "MTP rounds " << mtp_rounds << " drafted " << mtp_drafted
+                          << " accepted " << mtp_accepted
+                          << " accept_rate " << (mtp_drafted ? double(mtp_accepted) / double(mtp_drafted) : 0.0)
+                          << " tok_per_round " << (mtp_rounds ? double(gen_n) / double(mtp_rounds) : 0.0) << "\n";
+            }
         }
 #ifdef STRIX_ROW_EP2
         if (plink)
