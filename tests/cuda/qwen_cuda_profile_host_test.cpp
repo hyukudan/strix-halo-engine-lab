@@ -609,6 +609,42 @@ void turbo_binding() {
     check(qo::turbo_bundle(fast).id.empty() && qo::effective_config_json(fast).find("turbo_bundle") == std::string::npos &&
               qo::effective_config_json(plain).find("turbo_bundle") == std::string::npos,
           "FAST and exact never print the TURBO bundle");
+    // Turbo identity separation (P1 #5): turbo_namespace and turbo_onfly_nvfp4 enter contract, numerical_identity and
+    // handoff_numerical_id_config when turbo is on, so incumbent-expert turbo (e.g. Q4_K) never collides with fast,
+    // exact, or onfly NVFP4.
+    const auto t_native = qo::resolve(parse(with_paths({"--profile", "turbo"}), none), qo::Entry::serve);
+    const auto t_onfly = qo::resolve(parse(with_paths({"--profile", "turbo", "--turbo-weights", "onfly"}), none), qo::Entry::serve);
+    check(t_native.contract.find(";turbo=" + t_native.config.turbo_namespace + ";turbo_onfly_nvfp4=0") != std::string::npos &&
+              t_onfly.contract.find(";turbo=" + t_onfly.config.turbo_namespace + ";turbo_onfly_nvfp4=1") != std::string::npos &&
+              fast.contract.find(";turbo=") == std::string::npos && plain.contract.find(";turbo=") == std::string::npos,
+          "turbo identity fields appear in contract only under turbo");
+    check(qo::config_arithmetic_contract(t_native.config) == t_native.contract &&
+              qo::config_arithmetic_contract(t_onfly.config) == t_onfly.contract,
+          "config_arithmetic_contract matches turbo contract");
+    check(qo::numerical_identity(t_native.config).hash != qo::numerical_identity(t_onfly.config).hash &&
+              qo::handoff_numerical_id_config("base", t_native.config) != qo::handoff_numerical_id_config("base", t_onfly.config),
+          "turbo native and onfly have distinct numerical and handoff ids");
+    {
+        auto q4k_turbo_native = t_native.config;
+        q4k_turbo_native.expert_arithmetic = strix::qwen_packs::ExpertArithmetic::incumbent;
+        q4k_turbo_native.expert_narrow.reset();
+        auto q4k_turbo_onfly = t_onfly.config;
+        q4k_turbo_onfly.expert_arithmetic = strix::qwen_packs::ExpertArithmetic::incumbent;
+        q4k_turbo_onfly.expert_narrow.reset();
+        auto q4k_turbo_no_mma = q4k_turbo_native;
+        q4k_turbo_no_mma.forms.hc_mma = false;
+        q4k_turbo_no_mma.forms.qsa_mma = false;
+        const auto fast_inc = one({"--profile", "fast", "--expert-fast", "off"}, qo::Entry::serve);
+        check(qo::numerical_identity(q4k_turbo_native).hash != qo::numerical_identity(fast_inc.config).hash &&
+                  qo::handoff_numerical_id_config("base", q4k_turbo_native) != qo::handoff_numerical_id_config("base", fast_inc.config),
+              "Q4_K turbo native != fast --expert-fast off");
+        check(qo::numerical_identity(q4k_turbo_native).hash != qo::numerical_identity(q4k_turbo_onfly).hash &&
+                  qo::handoff_numerical_id_config("base", q4k_turbo_native) != qo::handoff_numerical_id_config("base", q4k_turbo_onfly),
+              "Q4_K turbo native != Q4_K turbo onfly");
+        check(qo::numerical_identity(q4k_turbo_no_mma).hash != qo::numerical_identity(plain.config).hash &&
+                  qo::handoff_numerical_id_config("base", q4k_turbo_no_mma) != qo::handoff_numerical_id_config("base", plain.config),
+              "Q4_K turbo --hc-mma off --qsa-mma off != exact");
+    }
 }
 
 // TURBO = FAST + int8 experts in their regime only: the expert arithmetic of every MoE call under TURBO is FAST's outside
