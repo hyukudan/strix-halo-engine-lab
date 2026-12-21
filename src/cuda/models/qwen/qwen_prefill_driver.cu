@@ -15,6 +15,7 @@
 // run on the exact rows of the block.
 #include "strix/env_flags.hpp"
 #include "strix/cuda/qwen_prefill.hpp"
+#include "qwen_turbo_mode.hpp"
 #include "strix/cuda/qwen_model_geometry.hpp"
 #include "strix/cuda/qwen_options.hpp"
 #include "strix/device/cuda_enumerator.hpp"
@@ -347,6 +348,50 @@ struct NvtxScope {
     void push(const char* name) { if (nvtx_on()) { nvtxRangePushA(name); ++depth; } }
     void pop() { if (depth > 0) { nvtxRangePop(); --depth; } }
     ~NvtxScope() { while (depth > 0) pop(); }
+};
+
+struct StageProf {
+    enum Id { kHc = 0, kPle, kDenseQkv, kGdn, kQsa, kDenseOut, kMoeRoute, kMoeShared, kMoeRouted, kCount };
+    bool on = false;
+    bool active_window = false;
+    cudaStream_t stream = nullptr;
+    cudaEvent_t ev_start = nullptr, ev_end = nullptr;
+    int cur = -1;
+    double ms[kCount]{};
+    static bool enabled() {
+        static const bool e = strix::envcfg::flag("STRIX_QRTX_STAGE_PROF", false);
+        return e;
+    }
+    StageProf(cudaStream_t s, bool window, std::uint32_t rows) : on(enabled() && !window && rows >= 256U), stream(s) {
+        if (on) {
+            cudaEventCreate(&ev_start);
+            cudaEventCreate(&ev_end);
+        }
+    }
+    ~StageProf() {
+        if (!on) return;
+        double sum = 0;
+        for (int i = 0; i < kCount; ++i) sum += ms[i];
+        std::fprintf(stderr,
+            "stage_prof: hc=%.2f ple=%.2f dense_qkv=%.2f gdn=%.2f qsa=%.2f dense_out=%.2f route=%.2f shared=%.2f moe=%.2f sum=%.2f ms\n",
+            ms[kHc], ms[kPle], ms[kDenseQkv], ms[kGdn], ms[kQsa], ms[kDenseOut], ms[kMoeRoute], ms[kMoeShared], ms[kMoeRouted], sum);
+        cudaEventDestroy(ev_start);
+        cudaEventDestroy(ev_end);
+    }
+    void begin(Id id) {
+        if (!on) return;
+        cur = static_cast<int>(id);
+        cudaEventRecord(ev_start, stream);
+    }
+    void end() {
+        if (!on || cur < 0) return;
+        cudaEventRecord(ev_end, stream);
+        cudaEventSynchronize(ev_end);
+        float dt = 0.0F;
+        cudaEventElapsedTime(&dt, ev_start, ev_end);
+        ms[cur] += dt;
+        cur = -1;
+    }
 };
 
 // Graph descriptor table (STRIX_QRTX_GRAPH_TABLE, default on): one entry per cohort segment, written from pinned memory
@@ -1123,7 +1168,7 @@ void Prefill::Impl::upload_ple() {
     if (!f) throw std::runtime_error("cannot open " + ple_part);
     _fseeki64(f, static_cast<long long>(t->absolute_offset), SEEK_SET);
     constexpr std::uint64_t kChunk = std::uint64_t{1} << 30;
-    const bool want_vram = strix::envcfg::flag("STRIX_QRTX_PLE_VRAM", false);
+    const bool want_vram = strix::envcfg::flag("STRIX_QRTX_PLE_VRAM", !cfg.turbo_namespace.empty());
     if (want_vram) {
         std::size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > t->byte_size + (std::uint64_t{1} << 31)) {
@@ -2007,6 +2052,8 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
         for (std::uint32_t i = 0; i < count; ++i)
             if (image_below(seg[i])) throw std::logic_error("run_block: image prompt rows share a block with another session");
     NvtxScope nv;
+    const qwen_turbo_mode::TurboScope turbo_scope(!window && !cfg.turbo_namespace.empty());
+    StageProf sp(stream, window, pad);
     const RopeRowsBlock rope_rows_block(*this, seg, count);  // image prompt rows: eager blocks only (null for text runs)
     // TURBO onfly: decode windows (every row count, so a session's bits never depend on its cohort) read the NVFP4
     // images; prefill blocks keep Q8_0. No registration (exact / FAST): no route changes.
@@ -2083,6 +2130,7 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
     };
     for (std::uint32_t l = 0; l < geometry.model.layers; ++l) {
         if (l == 1) {
+            sp.begin(StageProf::kPle);
             // PLE (one-based layer 2): host hashing, device gather from the mapped table, key/value projections, tail
             for (std::uint32_t i = 0; i < count; ++i)
                 pm::ple_history_hash_rows(ple_contract, seg[i].tokens, seg[i].rows, seg[i].p0, seg[i].s->ngram,
@@ -2131,9 +2179,12 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
                 if (f32_residual) tail(wide_f32);
                 else tail(wide);
             }
+            sp.end();
         }
         nv.push("hc");
+        sp.begin(StageProf::kHc);
         mix(lw[l].p[k_hc_attn_norm], lw[l].p[k_hc_attn_inject], hc_attn[l]);
+        sp.end();
         nv.pop();
         if (!geometry.model.is_qsa(l)) {
             // gated delta net: qkv||z (A8), core, ssm_out (A8)
@@ -2147,9 +2198,12 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
             in.segment[0] = {lw[l].p[k_attn_qkv_weight], gdn::kConvWidth, gr.qkv, gdn_stride};
             in.segment[1] = {lw[l].p[k_attn_gate_weight], gdn::kValueWidth, gr.z, gdn_stride};
             nv.push("dense_qkv");
+            sp.begin(StageProf::kDenseQkv);
             ck(dn::quantize_project(stream, in, pad, dn::Input::bf16, hidden, geometry.model.hidden, codes, deltas, cap), "gdn in");
+            sp.end();
             nv.pop();
             nv.push("gdn");
+            sp.begin(StageProf::kGdn);
             gdn::Weights gw{static_cast<const float*>(lw[l].p[k_ssm_beta_weight]), static_cast<const float*>(lw[l].p[k_ssm_alpha_weight]),
                             static_cast<const float*>(lw[l].p[k_ssm_conv1d_weight]), static_cast<const float*>(lw[l].p[k_ssm_dt_bias]),
                             static_cast<const float*>(lw[l].p[k_ssm_a]), static_cast<const float*>(lw[l].p[k_ssm_norm_weight])};
@@ -2211,14 +2265,17 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
                                      ss.gdn_state + o * state_layer_floats, gdn_scratch, gw, tables, stream, nullptr,
                                      gdn_tuning(false));
             }
+            sp.end();
             nv.pop();
             nv.push("dense_out");
+            sp.begin(StageProf::kDenseOut);
             dn::Site out;
             out.store = dn::Store::bf16;
             out.width = gdn::kValueWidth;
             out.segments = 1;
             out.segment[0] = {lw[l].p[k_ssm_out_weight], geometry.model.hidden, step_out, geometry.model.hidden};
             ck(dn::quantize_project(stream, out, pad, dn::Input::f32, gr.core, gdn_stride, codes, deltas, cap), "gdn out");
+            sp.end();
             nv.pop();
         } else {
             dn::Site in;
@@ -2229,32 +2286,42 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
             in.segment[1] = {lw[l].p[k_attn_k_weight], qsa::kKvWidth, qk, qsa::kKvWidth};
             in.segment[2] = {lw[l].p[k_attn_v_weight], qsa::kKvWidth, qv, qsa::kKvWidth};
             nv.push("dense_qkv");
+            sp.begin(StageProf::kDenseQkv);
             ck(dn::quantize_project(stream, in, pad, dn::Input::bf16, hidden, geometry.model.hidden, codes, deltas, cap), "qsa in");
+            sp.end();
             nv.pop();
             nv.push("qsa");
+            sp.begin(StageProf::kQsa);
             if (qsa_cut) qsa_cut(l);
             else if (qsa_dev_shape) qsa_layer_dev(l, seg, count);
             else qsa_layer(l, seg, count);
+            sp.end();
             nv.pop();
             nv.push("dense_out");
+            sp.begin(StageProf::kDenseOut);
             dn::Site out;
             out.store = dn::Store::bf16;
             out.width = qsa::kAttnWidth;
             out.segments = 1;
             out.segment[0] = {lw[l].p[k_attn_output_weight], geometry.model.hidden, step_out, geometry.model.hidden};
             ck(lw[l].qsa_output(stream, out, pad, dn::Input::f32, attn_out, qsa::kAttnWidth, codes, deltas, cap), "qsa out");
+            sp.end();
             nv.pop();
         }
         nv.push("hc");
+        sp.begin(StageProf::kHc);
         inject(step_out);
         mix(lw[l].p[k_hc_ffn_norm], lw[l].p[k_hc_ffn_inject], hc_ffn[l], f32_residual ? router_f32 : nullptr);
+        sp.end();
         nv.pop();
         nv.push("moe_route");
+        sp.begin(StageProf::kMoeRoute);
         const auto* router_weights = static_cast<const float*>(lw[l].p[k_ffn_gate_inp_weight]);
         if (f32_residual) hc::route_logits(router_f32, router_weights, moe_rows, logits, stream);
         else hc::route_logits(hidden, router_weights, moe_rows, logits, stream);
         hc::route_select(logits, moe_rows, geometry.model.top_k, true, tables, routes, route_w, stream);
         strix::cuda::core::route_tap(l, moe_rows, geometry.model.top_k, geometry.model.experts, routes, route_w, stream);  // inactive: one cached test
+        sp.end();
         nv.pop();
         if (trace_file) ck(cudaMemcpyAsync(trace_host + std::uint64_t{l} * rows * geometry.model.top_k, routes, std::uint64_t{rows} * geometry.model.top_k * 4,
                                            cudaMemcpyDeviceToHost, stream), "expert trace");
@@ -2271,8 +2338,10 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
             ck(cudaStreamWaitEvent(side_stream, side_fork, 0), "side wait");
         }
         nv.push("moe_shared");
+        sp.begin(StageProf::kMoeShared);
         ck(dn::shared_expert(side ? side_stream : stream, pad, sw, hidden, geometry.model.hidden, shared_ws, 2U * geometry.model.shared_ffn, shared_out, geometry.model.hidden, codes, deltas,
                              cap, tables), "shared expert");
+        sp.end();
         nv.pop();
         if (side) ck(cudaEventRecord(side_join, side_stream), "side join");
         moe::Rows mr;
@@ -2307,6 +2376,7 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
             !cfg.forms.moe_mma && allocated_prefill[l].routed_experts && moe::gsq_types(ew))
             ew.arithmetic = qwen_packs::ExpertArithmetic::gsq_i8_turbo;
         nv.push("moe_routed");
+        sp.begin(StageProf::kMoeRouted);
         if (!tier) {
             // FAST form: prefill blocks only; the receipt records what was dispatched (native experts fall back).
             // The prefill block owns separate allocations for each image. The combined
@@ -2351,6 +2421,7 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
             moe::enqueue_combine(mr, pad, nullptr, stream);
         }
         executed_moe_route_bf16 |= mr.route_bf16;
+        sp.end();
         nv.pop();
         if (window) {
             moe_sticky_kernel<<<1, 32, 0, stream>>>(csr.summary, moe_status, 4, moe_rows, moe_sticky);
@@ -2361,8 +2432,10 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
             std::swap(wide, wide_next);
         } else {
             nv.push("hc");
+            sp.begin(StageProf::kHc);
             hc::combine(shared_out, routed_out, pad, combined, stream);
             inject(combined);
+            sp.end();
             nv.pop();
         }
         if (l == geometry.model.layers - 1U) {

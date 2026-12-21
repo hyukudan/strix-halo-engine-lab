@@ -23,6 +23,7 @@
 //   so d*sc and dm*mn are exact in FP32, and sc*r (< 2^23), mn*s (< 2^18) are exact too: both sides are the exact product
 //   d*sc*r rounded once (same for zero signs, infinities and NaN). Every other operation is HIP's, in HIP's order.
 #include "strix/env_flags.hpp"
+#include "qwen_turbo_mode.hpp"
 #include "../../core/moe_commit.cuh"
 #include "strix/deferred_moe_status.hpp"
 #include "../../core/moe_turbo_i8.cuh"
@@ -611,8 +612,8 @@ bool commit_injection_requested() { return commit_injection_enabled(); }
 namespace moe_mxfp8 {
 
 bool enabled() {
-    static const bool on = strix::envcfg::flag("STRIX_QRTX_MOE_MXFP8", false);
-    return on;
+    static int env = -2;
+    return qwen_turbo_mode::flag_or_turbo("STRIX_QRTX_MOE_MXFP8", env);
 }
 
 constexpr unsigned kBlock = 32U;
@@ -754,15 +755,22 @@ __global__ __launch_bounds__(256) void transcode_q51_kernel(
 }
 
 // Clear accumulation, validate routes, quantize BF16 input -> E4M3 + UE8M0. One CTA per row (256 threads = 8 warps).
-__global__ __launch_bounds__(256) void prologue_kernel(
+// Vectorized float4 clear overlapped with route validation before a single barrier.
+__global__ __launch_bounds__(256, 4) void prologue_kernel(
     Rows v, std::uint32_t clear_words, std::uint8_t* __restrict__ act_codes,
     std::uint8_t* __restrict__ act_scales) {
     const std::uint32_t row = blockIdx.x, t = threadIdx.x, lane = t & 31U, wave = t >> 5U;
     __shared__ unsigned route_bits, bad;
     if (t == 0U) { route_bits = 0U; bad = 0U; }
     float* clear = at(v.accumulation, row);
-    for (std::uint32_t i = t; i < clear_words; i += 256U) clear[i] = 0.0F;
-    __syncthreads();
+    if ((clear_words & 3U) == 0U && ((reinterpret_cast<std::uintptr_t>(clear) & 15U) == 0U)) {
+        const std::uint32_t w4 = clear_words >> 2U;
+        float4* c4 = reinterpret_cast<float4*>(clear);
+        const float4 z = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+        for (std::uint32_t i = t; i < w4; i += 256U) c4[i] = z;
+    } else {
+        for (std::uint32_t i = t; i < clear_words; i += 256U) clear[i] = 0.0F;
+    }
     if (t < top_k && (at(v.routes, row)[t] >= experts || !finite(at(v.route_weights, row)[t])))
         atomicOr(&route_bits, invalid_route);
     __syncthreads();
@@ -785,6 +793,138 @@ __global__ __launch_bounds__(256) void prologue_kernel(
     }
     __syncthreads();
     if (t == 0U) *at(v.status, row) = route_bits | bad;
+}
+
+// Multi-CTA parallel CSR builder for moe_mxfp8 (eliminates the single-SM csr_kernel<128> bottleneck).
+constexpr unsigned kCsrBlocks = 64U;
+
+__global__ __launch_bounds__(256) void csr_count_kernel(
+    Rows v, std::uint32_t rows, unsigned* __restrict__ block_counts, unsigned* __restrict__ fail_status) {
+    __shared__ unsigned hist[experts];
+    __shared__ unsigned fail_s, stat_s;
+    const unsigned t = threadIdx.x;
+    hist[t] = 0U;
+    if (t == 0U) { fail_s = 0U; stat_s = 0U; }
+    __syncthreads();
+    const unsigned count = rows * top_k;
+    const unsigned per_blk = (count + gridDim.x - 1U) / gridDim.x;
+    const unsigned a0 = blockIdx.x * per_blk;
+    const unsigned a1 = min(count, a0 + per_blk);
+    for (unsigned a = a0 + t; a < a1; a += 256U) {
+        const unsigned r = a / top_k, s = a % top_k;
+        const unsigned e = at(v.routes, r)[s];
+        if (e >= experts || !finite(at(v.route_weights, r)[s])) atomicOr(&fail_s, invalid_route);
+        else atomicAdd(&hist[e], 1U);
+    }
+    const unsigned r_per = (rows + gridDim.x - 1U) / gridDim.x;
+    const unsigned r0 = blockIdx.x * r_per;
+    const unsigned r1 = min(rows, r0 + r_per);
+    for (unsigned r = r0 + t; r < r1; r += 256U) {
+        const unsigned st = *at(v.status, r);
+        if (st) atomicOr(&stat_s, st);
+    }
+    __syncthreads();
+    block_counts[static_cast<std::size_t>(blockIdx.x) * experts + t] = hist[t];
+    if (t == 0U && (fail_s || stat_s)) {
+        if (fail_s) atomicOr(&fail_status[0], fail_s);
+        if (stat_s) atomicOr(&fail_status[1], stat_s);
+    }
+}
+
+__global__ __launch_bounds__(256) void csr_scan_kernel(
+    Rows v, std::uint32_t rows, unsigned num_blocks,
+    const unsigned* __restrict__ block_counts, unsigned* __restrict__ block_offsets,
+    unsigned* __restrict__ fail_status) {
+    static_assert(experts == 256U, "csr_scan_kernel assumes 256 experts");
+    const unsigned e = threadIdx.x, lane = e & 31U, warp = e >> 5U;
+    const Csr& csr = v.csr;
+    const unsigned count = rows * top_k;
+    unsigned sum = 0U;
+    for (unsigned b = 0; b < num_blocks; ++b) {
+        const std::size_t idx = static_cast<std::size_t>(b) * experts + e;
+        block_offsets[idx] = sum;
+        sum += block_counts[idx];
+    }
+    const unsigned nt = (sum + kBM - 1U) / kBM;
+    // Warp-inclusive scan of (sum, nt)
+    unsigned w_sum = sum, w_nt = nt;
+#pragma unroll
+    for (unsigned d = 1; d < 32U; d <<= 1U) {
+        const unsigned s_up = __shfl_up_sync(0xFFFFFFFFU, w_sum, d);
+        const unsigned t_up = __shfl_up_sync(0xFFFFFFFFU, w_nt, d);
+        if (lane >= d) { w_sum += s_up; w_nt += t_up; }
+    }
+    __shared__ unsigned ws_arr[8], wt_arr[8];
+    if (lane == 31U) { ws_arr[warp] = w_sum; wt_arr[warp] = w_nt; }
+    __syncthreads();
+    if (warp == 0U) {
+        unsigned bs = lane < 8U ? ws_arr[lane] : 0U;
+        unsigned bt = lane < 8U ? wt_arr[lane] : 0U;
+#pragma unroll
+        for (unsigned d = 1; d < 8U; d <<= 1U) {
+            const unsigned s_up = __shfl_up_sync(0xFFFFFFFFU, bs, d);
+            const unsigned t_up = __shfl_up_sync(0xFFFFFFFFU, bt, d);
+            if (lane >= d) { bs += s_up; bt += t_up; }
+        }
+        if (lane < 8U) { ws_arr[lane] = bs; wt_arr[lane] = bt; }
+    }
+    __syncthreads();
+    const unsigned prev_ws = warp > 0U ? ws_arr[warp - 1U] : 0U;
+    const unsigned prev_wt = warp > 0U ? wt_arr[warp - 1U] : 0U;
+    const unsigned off = prev_ws + w_sum - sum;
+    const unsigned tbase = prev_wt + w_nt - nt;
+    const unsigned total_tiles = wt_arr[7];
+    csr.offsets[e] = off;
+    if (e == 0U) {
+        const unsigned fail = fail_status[0];
+        const unsigned stat = fail_status[1];
+        csr.offsets[experts] = count;
+        csr.summary[0] = fail | stat;
+        csr.summary[3] = count;
+        csr.summary[6] = rows;
+        csr.summary[7] = 1U;
+        *csr.tile_count = fail ? 0U : total_tiles;
+        csr.tile_begins[total_tiles] = count;
+        fail_status[0] = 0U;
+        fail_status[1] = 0U;
+    }
+    for (unsigned b = 0; b < num_blocks; ++b) {
+        block_offsets[static_cast<std::size_t>(b) * experts + e] += off;
+    }
+    for (unsigned j = 0; j < nt; ++j) {
+        csr.tile_experts[tbase + j] = e;
+        csr.tile_begins[tbase + j] = off + j * kBM;
+    }
+}
+
+__global__ __launch_bounds__(256) void csr_scatter_kernel(
+    Rows v, std::uint32_t rows, const unsigned* __restrict__ block_offsets) {
+    if (v.csr.summary[0] & invalid_route) return;
+    __shared__ unsigned pos[experts];
+    const unsigned t = threadIdx.x, lane = t & 31U;
+    pos[t] = block_offsets[static_cast<std::size_t>(blockIdx.x) * experts + t];
+    __syncthreads();
+    const unsigned count = rows * top_k;
+    const unsigned per_blk = (count + gridDim.x - 1U) / gridDim.x;
+    const unsigned a0 = blockIdx.x * per_blk;
+    const unsigned a1 = min(count, a0 + per_blk);
+    const unsigned aligned_end = a0 + ((a1 - a0 + 31U) & ~31U);
+    for (unsigned step = a0; step < aligned_end; step += 256U) {
+        const unsigned a = step + t;
+        const bool valid = a < a1;
+        const unsigned e = valid ? at(v.routes, a / top_k)[a % top_k] : 0xFFFFFFFFU;
+        const unsigned vm = __ballot_sync(0xFFFFFFFFU, valid);
+        const unsigned peers = __match_any_sync(0xFFFFFFFFU, e) & vm;
+        const unsigned below = peers & ((1U << lane) - 1U);
+        unsigned base_p = 0U;
+        if (valid && below == 0U) base_p = atomicAdd(&pos[e], static_cast<unsigned>(__popc(peers)));
+        if (valid) {
+            const unsigned leader = __ffs(peers) - 1U;
+            const unsigned slot_p = __shfl_sync(0xFFFFFFFFU, base_p, static_cast<int>(leader)) + static_cast<unsigned>(__popc(below));
+            v.csr.rows[slot_p] = a / top_k;
+            v.csr.slots[slot_p] = a % top_k;
+        }
+    }
 }
 
 struct LayerWeightsMxfp8 {
@@ -817,10 +957,19 @@ struct Cache {
     std::uint8_t* act_scales = nullptr;
     std::uint8_t* down_codes = nullptr;
     std::uint8_t* down_scales = nullptr;
+    unsigned* csr_counts = nullptr;
+    unsigned* csr_offsets = nullptr;
+    unsigned* csr_fail = nullptr;
     std::uint32_t act_cap = 0;
     bool disabled = false;
 
     void ensure_scratch(std::uint32_t rows) {
+        if (!csr_counts) {
+            check(cudaMalloc(&csr_counts, std::size_t{kCsrBlocks} * experts * sizeof(unsigned)), "mxfp8 csr_counts");
+            check(cudaMalloc(&csr_offsets, std::size_t{kCsrBlocks} * experts * sizeof(unsigned)), "mxfp8 csr_offsets");
+            check(cudaMalloc(&csr_fail, 2U * sizeof(unsigned)), "mxfp8 csr_fail");
+            check(cudaMemset(csr_fail, 0, 2U * sizeof(unsigned)), "mxfp8 csr_fail zero");
+        }
         if (rows <= act_cap) return;
         if (act_codes) cudaFree(act_codes);
         if (act_scales) cudaFree(act_scales);
@@ -914,15 +1063,16 @@ __global__ __launch_bounds__(kThreads, 2) void gate_up_kernel(
 
     const std::uint8_t* code_src[kCodeChunks];
     std::uint32_t code_dst[kCodeChunks];
-    bool code_issue[kCodeChunks], code_ok[kCodeChunks];
+    unsigned code_issue_mask = 0U, code_ok_mask = 0U;
 #pragma unroll
     for (unsigned j = 0; j < kCodeChunks; ++j) {
         const unsigned c = thread + kThreads * j, r = c >> 3U, part = c & 7U;
-        code_issue[j] = c < 8U * kStageRows;
-        code_ok[j] = code_issue[j];
+        const bool ci = c < 8U * kStageRows;
+        bool co = ci;
         code_src[j] = eg_c;
         code_dst[j] = base + r * kRowBytes + 16U * part;
-        if (!code_issue[j]) continue;
+        if (!ci) continue;
+        bool keep = true;
         if (r < kBN) {
             const unsigned cgrp = r >> 6U;
             const unsigned sub = r & 63U;
@@ -931,23 +1081,25 @@ __global__ __launch_bounds__(kThreads, 2) void gate_up_kernel(
             code_src[j] = (is_up ? eu_c : eg_c) + static_cast<std::size_t>(o) * hidden + 16U * part;
         } else {
             const unsigned ar = r - kBN;
-            code_ok[j] = ar < count;
-            code_issue[j] = ar < ((count + 7U) & ~7U);
-            const unsigned orig_r = csr.rows[begin + (code_ok[j] ? ar : 0U)];
+            co = ar < count;
+            keep = ar < ((count + 7U) & ~7U);
+            const unsigned orig_r = csr.rows[begin + (co ? ar : 0U)];
             code_src[j] = act_codes + static_cast<std::size_t>(orig_r) * hidden + 16U * part;
         }
+        if (keep) code_issue_mask |= (1U << j);
+        if (co) code_ok_mask |= (1U << j);
     }
     const std::uint8_t* scale_src[kScaleChunks];
     std::uint32_t scale_dst[kScaleChunks];
-    bool scale_issue[kScaleChunks], scale_ok[kScaleChunks];
+    unsigned scale_issue_mask = 0U, scale_ok_mask = 0U;
 #pragma unroll
     for (unsigned j = 0; j < kScaleChunks; ++j) {
         const unsigned r = thread + kThreads * j;
-        scale_issue[j] = r < kStageRows;
-        scale_ok[j] = scale_issue[j];
+        const bool si = r < kStageRows;
+        bool so = si, keep = si;
         scale_src[j] = eg_s;
         scale_dst[j] = base + r * kRowBytes + kScaleOffset;
-        if (!scale_issue[j]) continue;
+        if (!si) continue;
         if (r < kBN) {
             const unsigned cgrp = r >> 6U;
             const unsigned sub = r & 63U;
@@ -956,20 +1108,22 @@ __global__ __launch_bounds__(kThreads, 2) void gate_up_kernel(
             scale_src[j] = (is_up ? eu_s : eg_s) + static_cast<std::size_t>(o) * kScaleRow;
         } else {
             const unsigned ar = r - kBN;
-            scale_ok[j] = ar < count;
-            scale_issue[j] = ar < ((count + 7U) & ~7U);
-            const unsigned orig_r = csr.rows[begin + (scale_ok[j] ? ar : 0U)];
+            so = ar < count;
+            keep = ar < ((count + 7U) & ~7U);
+            const unsigned orig_r = csr.rows[begin + (so ? ar : 0U)];
             scale_src[j] = act_scales + static_cast<std::size_t>(orig_r) * kScaleRow;
         }
+        if (keep) scale_issue_mask |= (1U << j);
+        if (so) scale_ok_mask |= (1U << j);
     }
     const auto load = [&](unsigned stage, unsigned slot) {
         const unsigned offset = slot * kStageBytes;
 #pragma unroll
         for (unsigned j = 0; j < kCodeChunks; ++j)
-            if (code_issue[j]) cp_async16_zfill(code_dst[j] + offset, code_src[j] + static_cast<std::size_t>(kBK) * stage, code_ok[j]);
+            if (code_issue_mask & (1U << j)) cp_async16_zfill(code_dst[j] + offset, code_src[j] + static_cast<std::size_t>(kBK) * stage, (code_ok_mask & (1U << j)) != 0U);
 #pragma unroll
         for (unsigned j = 0; j < kScaleChunks; ++j)
-            if (scale_issue[j]) cp_async4_zfill(scale_dst[j] + offset, scale_src[j] + static_cast<std::size_t>(kBlocksPerStage) * stage, scale_ok[j]);
+            if (scale_issue_mask & (1U << j)) cp_async4_zfill(scale_dst[j] + offset, scale_src[j] + static_cast<std::size_t>(kBlocksPerStage) * stage, (scale_ok_mask & (1U << j)) != 0U);
     };
 
     const unsigned g = lane >> 2U, t = lane & 3U;
@@ -997,8 +1151,7 @@ __global__ __launch_bounds__(kThreads, 2) void gate_up_kernel(
     for (unsigned s = 0; s < kNumStages; ++s) {
         cp_async_wait<0>();
         __syncthreads();
-        if (s + 1U < kNumStages) load(s + 1U, (s + 1U) & 1U);
-        cp_async_commit();
+        if (s + 1U < kNumStages) { load(s + 1U, (s + 1U) & 1U); cp_async_commit(); }
         if (live_n0 == 0U && live_n1 == 0U) continue;
         const std::uint8_t* st = smem + (s & 1U) * kStageBytes;
         unsigned sa_w[4], sb_w0[2], sb_w1[2];
@@ -1044,9 +1197,10 @@ __global__ __launch_bounds__(kThreads, 2) void gate_up_kernel(
         }
     }
     cp_async_wait<0>();
+    __syncthreads();  // reuse smem for coalesced uint4 down_codes staging
 
-    const unsigned col0 = out0 + wc * 32U;
-    const auto store_sub = [&](const float (&acc)[4][2][4], unsigned rbase, unsigned live_n) {
+    std::uint8_t* sc_out = smem;  // [128][64] bytes
+    const auto stage_sub = [&](const float (&acc)[4][2][4], unsigned rbase, unsigned live_n) {
         if (live_n == 0U) return;
 #pragma unroll
         for (unsigned nt = 0; nt < 2U; ++nt) {
@@ -1074,23 +1228,31 @@ __global__ __launch_bounds__(kThreads, 2) void gate_up_kernel(
                 if (local_r >= count) continue;
                 const std::uint8_t e = ue8m0_from_amax(amax);
                 const float inv = ue8m0_inv(e);
-                const std::size_t sidx = static_cast<std::size_t>(begin + local_r);
-                const std::size_t off = sidx * ffn + col0;
+                std::uint8_t* sr = sc_out + local_r * 64U + wc * 32U;
 #pragma unroll
                 for (unsigned mt = 0; mt < 2U; ++mt) {
 #pragma unroll
                     for (unsigned h = 0; h < 2U; ++h) {
-                        down_codes[off + mt * 16U + h * 8U + g] = e4m3_rn_satfinite(vals[mt][h] * inv);
+                        sr[mt * 16U + h * 8U + g] = e4m3_rn_satfinite(vals[mt][h] * inv);
                     }
                 }
                 if (g == 0U) {
-                    down_scales[sidx * (ffn / kBlock) + col0 / kBlock] = e;
+                    const std::size_t sidx = static_cast<std::size_t>(begin + local_r);
+                    down_scales[sidx * (ffn / kBlock) + (out0 + wc * 32U) / kBlock] = e;
                 }
             }
         }
     };
-    store_sub(acc0, row_base0, live_n0);
-    if (has_sub1) store_sub(acc1, row_base1, live_n1);
+    stage_sub(acc0, row_base0, live_n0);
+    if (has_sub1) stage_sub(acc1, row_base1, live_n1);
+    __syncthreads();
+    // 4 uint4 (64B) per row -> 2 rows per iteration with 256 threads
+    for (unsigned idx = thread; idx < count * 4U; idx += kThreads) {
+        const unsigned lr = idx >> 2U, p = idx & 3U;
+        const std::size_t sidx = static_cast<std::size_t>(begin + lr);
+        *reinterpret_cast<uint4*>(down_codes + sidx * ffn + out0 + p * 16U) =
+            *reinterpret_cast<const uint4*>(sc_out + lr * 64U + p * 16U);
+    }
 }
 
 // Grid: (hidden / 128, max_tiles). Computes 128 hidden outputs for <= 128 rows in one CSR tile
@@ -1126,54 +1288,58 @@ __global__ __launch_bounds__(kThreads, 2) void down_kernel(
 
     const std::uint8_t* code_src[kCodeChunks];
     std::uint32_t code_dst[kCodeChunks];
-    bool code_issue[kCodeChunks], code_ok[kCodeChunks];
+    unsigned code_issue_mask = 0U, code_ok_mask = 0U;
 #pragma unroll
     for (unsigned j = 0; j < kCodeChunks; ++j) {
         const unsigned c = thread + kThreads * j, r = c >> 3U, part = c & 7U;
-        code_issue[j] = c < 8U * kStageRows;
-        code_ok[j] = code_issue[j];
+        const bool ci = c < 8U * kStageRows;
+        bool co = ci, keep = ci;
         code_src[j] = ew_c;
         code_dst[j] = base + r * kRowBytes + 16U * part;
-        if (!code_issue[j]) continue;
+        if (!ci) continue;
         if (r < kBN) {
             code_src[j] = ew_c + static_cast<std::size_t>(out0 + r) * ffn + 16U * part;
         } else {
             const unsigned ar = r - kBN;
-            code_ok[j] = ar < count;
-            code_issue[j] = ar < ((count + 7U) & ~7U);
-            const std::size_t arow = static_cast<std::size_t>(begin + (code_ok[j] ? ar : 0U));
+            co = ar < count;
+            keep = ar < ((count + 7U) & ~7U);
+            const std::size_t arow = static_cast<std::size_t>(begin + (co ? ar : 0U));
             code_src[j] = act_codes + arow * ffn + 16U * part;
         }
+        if (keep) code_issue_mask |= (1U << j);
+        if (co) code_ok_mask |= (1U << j);
     }
     const std::uint8_t* scale_src[kScaleChunks];
     std::uint32_t scale_dst[kScaleChunks];
-    bool scale_issue[kScaleChunks], scale_ok[kScaleChunks];
+    unsigned scale_issue_mask = 0U, scale_ok_mask = 0U;
 #pragma unroll
     for (unsigned j = 0; j < kScaleChunks; ++j) {
         const unsigned r = thread + kThreads * j;
-        scale_issue[j] = r < kStageRows;
-        scale_ok[j] = scale_issue[j];
+        const bool si = r < kStageRows;
+        bool so = si, keep = si;
         scale_src[j] = ew_s;
         scale_dst[j] = base + r * kRowBytes + kScaleOffset;
-        if (!scale_issue[j]) continue;
+        if (!si) continue;
         if (r < kBN) {
             scale_src[j] = ew_s + static_cast<std::size_t>(out0 + r) * kScaleRow;
         } else {
             const unsigned ar = r - kBN;
-            scale_ok[j] = ar < count;
-            scale_issue[j] = ar < ((count + 7U) & ~7U);
-            const std::size_t arow = static_cast<std::size_t>(begin + (scale_ok[j] ? ar : 0U));
+            so = ar < count;
+            keep = ar < ((count + 7U) & ~7U);
+            const std::size_t arow = static_cast<std::size_t>(begin + (so ? ar : 0U));
             scale_src[j] = act_scales + arow * kScaleRow;
         }
+        if (keep) scale_issue_mask |= (1U << j);
+        if (so) scale_ok_mask |= (1U << j);
     }
     const auto load = [&](unsigned stage, unsigned slot) {
         const unsigned offset = slot * kStageBytes;
 #pragma unroll
         for (unsigned j = 0; j < kCodeChunks; ++j)
-            if (code_issue[j]) cp_async16_zfill(code_dst[j] + offset, code_src[j] + static_cast<std::size_t>(kBK) * stage, code_ok[j]);
+            if (code_issue_mask & (1U << j)) cp_async16_zfill(code_dst[j] + offset, code_src[j] + static_cast<std::size_t>(kBK) * stage, (code_ok_mask & (1U << j)) != 0U);
 #pragma unroll
         for (unsigned j = 0; j < kScaleChunks; ++j)
-            if (scale_issue[j]) cp_async4_zfill(scale_dst[j] + offset, scale_src[j] + static_cast<std::size_t>(kBlocksPerStage) * stage, scale_ok[j]);
+            if (scale_issue_mask & (1U << j)) cp_async4_zfill(scale_dst[j] + offset, scale_src[j] + static_cast<std::size_t>(kBlocksPerStage) * stage, (scale_ok_mask & (1U << j)) != 0U);
     };
 
     const unsigned g = lane >> 2U, t = lane & 3U;
@@ -1201,8 +1367,7 @@ __global__ __launch_bounds__(kThreads, 2) void down_kernel(
     for (unsigned s = 0; s < kNumStages; ++s) {
         cp_async_wait<0>();
         __syncthreads();
-        if (s + 1U < kNumStages) load(s + 1U, (s + 1U) & 1U);
-        cp_async_commit();
+        if (s + 1U < kNumStages) { load(s + 1U, (s + 1U) & 1U); cp_async_commit(); }
         if (live_n0 == 0U && live_n1 == 0U) continue;
         const std::uint8_t* st = smem + (s & 1U) * kStageBytes;
         unsigned sa_w[4], sb_w0[2], sb_w1[2];
@@ -1297,7 +1462,10 @@ bool try_enqueue(const Rows& v, std::uint32_t rows, std::uint32_t clear_words, c
     }
     static bool logged_ok = false;
     if (!logged_ok) {
-        std::fprintf(stderr, "moe_mxfp8: ACTIVE rows=%u\n", rows);
+        std::size_t fb = 0, tb = 0;
+        cudaMemGetInfo(&fb, &tb);
+        std::fprintf(stderr, "moe_mxfp8: ACTIVE rows=%u (vram free=%.2f/%.2f GiB after %zu layers)\n",
+                     rows, fb / (1024.0 * 1024.0 * 1024.0), tb / (1024.0 * 1024.0 * 1024.0), c.layers.size());
         logged_ok = true;
     }
     c.ensure_scratch(rows);
@@ -1318,7 +1486,10 @@ bool try_enqueue(const Rows& v, std::uint32_t rows, std::uint32_t clear_words, c
     prologue_kernel<<<rows, 256, 0, s>>>(v, clear_words, c.act_codes, c.act_scales);
     check(cudaGetLastError(), "mxfp8 prologue");
     if (prof) cudaEventRecord(ev[1], s);
-    enqueue_csr(v, rows, s, kBM);
+    csr_count_kernel<<<kCsrBlocks, 256, 0, s>>>(v, rows, c.csr_counts, c.csr_fail);
+    csr_scan_kernel<<<1, 256, 0, s>>>(v, rows, kCsrBlocks, c.csr_counts, c.csr_offsets, c.csr_fail);
+    csr_scatter_kernel<<<kCsrBlocks, 256, 0, s>>>(v, rows, c.csr_offsets);
+    check(cudaGetLastError(), "mxfp8 csr fast");
     if (prof) cudaEventRecord(ev[2], s);
     const unsigned tiles = native_mma::tile_bound(rows * top_k, experts, kBM);
     gate_up_kernel<<<dim3(ffn / 64U, tiles), kThreads, kSmemBytes, s>>>(
