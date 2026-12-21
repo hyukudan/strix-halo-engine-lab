@@ -2332,6 +2332,10 @@ class FlashFastCudaRunner {
     ts_dg_device_view ts_view_{};
     std::unique_ptr<gpu::Buffer<unsigned>> ts_route_view_buf_;
     std::vector<std::vector<int32_t>> ts_last_hot_;
+    std::vector<ss_dg_unit> ts_res_buf_;
+    std::array<std::uint8_t, kExperts> ts_is_res_{};
+    std::vector<unsigned> h_hits_, h_misses_;
+    std::vector<int32_t> h_pf_ids_;
 #endif
     ragged_bank::RaggedExpertBank *ragged_ = nullptr;
     unsigned ts_slot_offset_ = 0;
@@ -2479,6 +2483,11 @@ class FlashFastCudaRunner {
         h_slot_idx_.reserve(std::size_t(T) * kTopK);
         h_union_.reserve(kExperts);
         h_hot_.reserve(kExperts);
+#ifdef STRIX_ROW_TIERSTREAM
+        h_hits_.reserve(kExperts);
+        h_misses_.reserve(kExperts);
+        h_pf_ids_.reserve(kExperts);
+#endif
         if (T > 1U && dsa_layers_ > 0U) {
             // Pre-size indexer score tile buffer to 64 MiB so it never cudaFree+reallocs at 6K/8K.
             d_idx_scores_.ensure((64ULL << 20) / sizeof(float));
@@ -2742,6 +2751,269 @@ class FlashFastCudaRunner {
         linear_proj(d.wo, d_att_out_.ptr, d_y_.ptr, T);
     }
 
+#ifdef STRIX_ROW_TIERSTREAM
+    void launch_ts_expert(int g, unsigned eid, std::size_t w1_bytes, std::size_t w2_bytes) {
+        const unsigned n_rows = exp_cnt_[eid];
+        const unsigned off = exp_off_[eid];
+        const unsigned *toks_p = d_row_idx_.ptr + off;
+        const unsigned *slots_p = d_slot_idx_.ptr + off;
+
+        if (n_rows == 1U) {
+            d_act_slots_.ensure(kHidden);
+            const dim3 g1((kHidden + 3U) / 4U, 1);
+            mxfp4_w1_one_batch_ts_kernel<<<g1, 128, 0, stream_>>>(
+                ts_view_, g, eid, d_z_.ptr, toks_p, 1U, d_act_slots_.ptr, kClamp);
+            const dim3 g2((kLatent + 7U) / 8U, 1);
+            mxfp4_w2_one_batch_ts_kernel<<<g2, 256, 0, stream_>>>(
+                ts_view_, g, eid, d_act_slots_.ptr, slots_p, 1U, d_y_slots_.ptr);
+        } else {
+            const float alpha = 1.0f, beta = 0.0f;
+            // Fast path: dequantize W1/W2 ONCE into BF16 + cublasGemmEx BF16 TC!
+            d_exp_x_bf16_.ensure(std::size_t(n_rows) * kHidden);
+            d_exp_y_f32_.ensure(std::size_t(n_rows) * kHidden);
+
+            // Gather x[n_rows, kLatent] -> BF16
+            const std::size_t gx_n = std::size_t(n_rows) * kLatent;
+            gather_f32_to_bf16_kernel<<<(gx_n + 255U) / 256U, 256, 0, stream_>>>(
+                d_z_.ptr, toks_p, d_exp_x_bf16_.ptr, kLatent, n_rows);
+
+            // Dequant W1 [kHidden, kLatent] ONCE -> BF16
+            dequant_mxfp4_planar_to_bf16_ts_kernel<<<(w1_bytes + 255U) / 256U, 256, 0, stream_>>>(
+                ts_view_, g, eid, kW1WOff, kW1SOff, d_exp_w_bf16_.ptr, kHidden, kLatent);
+
+            // W1 GEMM: [n_rows, kHidden] = [n_rows, kLatent] @ [kHidden, kLatent]^T
+            cublas_check(cublasGemmEx(cublas_,
+                                      CUBLAS_OP_T, CUBLAS_OP_N,
+                                      int(kHidden), int(n_rows), int(kLatent),
+                                      &alpha,
+                                      d_exp_w_bf16_.ptr, CUDA_R_16BF, int(kLatent),
+                                      d_exp_x_bf16_.ptr, CUDA_R_16BF, int(kLatent),
+                                      &beta,
+                                      d_exp_y_f32_.ptr, CUDA_R_32F, int(kHidden),
+                                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                         "cublasGemmEx(MoE W1 BF16)");
+
+            // Fused clamp_relu2 F32 -> BF16 [n_rows, kHidden]
+            const std::size_t h_n = std::size_t(n_rows) * kHidden;
+            clamp_relu2_f32_to_bf16_kernel<<<(h_n + 255U) / 256U, 256, 0, stream_>>>(
+                d_exp_y_f32_.ptr, d_exp_x_bf16_.ptr, h_n, kClamp);
+
+            // Dequant W2 [kLatent, kHidden] ONCE -> BF16
+            dequant_mxfp4_planar_to_bf16_ts_kernel<<<(w2_bytes + 255U) / 256U, 256, 0, stream_>>>(
+                ts_view_, g, eid, kW2WOff, kW2SOff, d_exp_w_bf16_.ptr, kLatent, kHidden);
+
+            // W2 GEMM: [n_rows, kLatent] = [n_rows, kHidden] @ [kLatent, kHidden]^T
+            cublas_check(cublasGemmEx(cublas_,
+                                      CUBLAS_OP_T, CUBLAS_OP_N,
+                                      int(kLatent), int(n_rows), int(kHidden),
+                                      &alpha,
+                                      d_exp_w_bf16_.ptr, CUDA_R_16BF, int(kHidden),
+                                      d_exp_x_bf16_.ptr, CUDA_R_16BF, int(kHidden),
+                                      &beta,
+                                      d_exp_y_f32_.ptr, CUDA_R_32F, int(kLatent),
+                                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                         "cublasGemmEx(MoE W2 BF16)");
+
+            // Scatter into deterministic slot buffer [T * kTopK, kLatent]
+            scatter_f32_slots_kernel<<<(gx_n + 255U) / 256U, 256, 0, stream_>>>(
+                d_exp_y_f32_.ptr, slots_p, d_y_slots_.ptr, kLatent, n_rows);
+        }
+    }
+
+    // Prepare routing, counting-sort buckets, residency hit/miss split, and landing prefetch
+    // for batched TierStream MoE (T > 1). Assumes route_batch_kernel has already been enqueued.
+    void prepare_ts_route_and_prefetch(unsigned ts_slot, int g, unsigned T) {
+        const auto th0 = std::chrono::steady_clock::now();
+        const std::size_t total_routes = std::size_t(T) * kTopK;
+        gpu::check(cudaMemcpyAsync(h_route_ids_.data(), d_route_ids_.ptr,
+                                   total_routes * sizeof(unsigned),
+                                   cudaMemcpyDeviceToHost, stream_));
+        gpu::check(cudaStreamSynchronize(stream_));
+        const auto th_sync = std::chrono::steady_clock::now();
+        prof_mh_sync_s_ += std::chrono::duration<double>(th_sync - th0).count();
+
+        // Build unique sorted expert list & flat contiguous assignment arrays
+        // via zero-alloc counting sort (1 H2D upload each instead of 512 tiny uploads!)
+        exp_cnt_.fill(0U);
+        for (std::size_t sidx = 0; sidx < total_routes; ++sidx)
+            ++exp_cnt_[h_route_ids_[sidx]];
+        h_union_.clear();
+        unsigned running = 0U;
+        for (unsigned eid = 0U; eid < kExperts; ++eid) {
+            const unsigned c = exp_cnt_[eid];
+            if (c) {
+                h_union_.push_back(eid);
+                exp_off_[eid] = running;
+                exp_cur_[eid] = running;
+                running += c;
+            }
+        }
+        h_row_idx_.resize(total_routes);
+        h_slot_idx_.resize(total_routes);
+        for (unsigned t = 0; t < T; ++t) {
+            const unsigned base = t * kTopK;
+            for (unsigned k = 0; k < kTopK; ++k) {
+                const unsigned sidx = base + k;
+                const unsigned eid = h_route_ids_[sidx];
+                const unsigned dst = exp_cur_[eid]++;
+                h_row_idx_[dst] = t;
+                h_slot_idx_[dst] = sidx;
+            }
+        }
+        const auto th_bkt = std::chrono::steady_clock::now();
+        prof_mh_bucket_s_ += std::chrono::duration<double>(th_bkt - th_sync).count();
+
+        d_row_idx_.upload(h_row_idx_.data(), h_row_idx_.size(), stream_);
+        d_slot_idx_.upload(h_slot_idx_.data(), h_slot_idx_.size(), stream_);
+        const auto th_h2d = std::chrono::steady_clock::now();
+        prof_mh_h2d_s_ += std::chrono::duration<double>(th_h2d - th_bkt).count();
+
+        // Partition active experts into already-resident VRAM hits vs Host/File misses.
+        ts_is_res_.fill(0U);
+        uint32_t res_total = 0U;
+        if (ts_res_buf_.empty()) {
+            gpu::checked(ts_dg_residency(ts_bank_->context(), nullptr, 0U, &res_total));
+            ts_res_buf_.resize(std::max<uint32_t>(res_total, 1U));
+        }
+        gpu::checked(ts_dg_residency(
+            ts_bank_->context(), ts_res_buf_.data(), uint32_t(ts_res_buf_.size()), &res_total));
+        if (res_total > ts_res_buf_.size()) {
+            ts_res_buf_.resize(res_total);
+            gpu::checked(ts_dg_residency(
+                ts_bank_->context(), ts_res_buf_.data(), uint32_t(ts_res_buf_.size()), &res_total));
+        }
+        const unsigned first_u = ts_bank_->first_unit();
+        for (uint32_t i = 0; i < res_total; ++i) {
+            if (ts_res_buf_[i].gated == g && ts_res_buf_[i].unit >= 0) {
+                const unsigned eid = first_u + unsigned(ts_res_buf_[i].unit);
+                if (eid < kExperts) ts_is_res_[eid] = 1U;
+            }
+        }
+        h_hits_.clear();
+        h_misses_.clear();
+        for (unsigned eid : h_union_) {
+            if (ts_is_res_[eid]) h_hits_.push_back(eid);
+            else h_misses_.push_back(eid);
+        }
+
+        // Prefetch THIS layer's exact missing experts into TierStream landing blocks immediately
+        // so 3x NVMe I/O overlaps with GDP/DSA/shared_expert + already-resident MoE hits!
+        if (ts_last_hot_.size() <= ts_slot)
+            ts_last_hot_.resize(ts_slot + 1);
+        if (!h_misses_.empty()) {
+            h_pf_ids_.resize(h_misses_.size());
+            for (std::size_t i = 0; i < h_misses_.size(); ++i)
+                h_pf_ids_[i] = int32_t(h_misses_[i] - first_u);
+            gpu::checked(ts_dg_prefetch_landings(
+                ts_bank_->context(), g, h_pf_ids_.data(), int(h_pf_ids_.size())));
+            ++prof_prefetch_calls_;
+            prof_prefetch_units_ += h_pf_ids_.size();
+        } else if (ts_slot + 1 < ts_last_hot_.size() && !ts_last_hot_[ts_slot + 1].empty()) {
+            // 100% VRAM hit on this layer: use the window to prefetch next layer's predicted hot set.
+            const int g_next = ts_dg_gated_index(ts_bank_->context(), int(ts_slot + 1));
+            if (g_next >= 0) {
+                const auto &pred = ts_last_hot_[ts_slot + 1];
+                gpu::checked(ts_dg_prefetch_landings(
+                    ts_bank_->context(), g_next, pred.data(), int(pred.size())));
+                ++prof_prefetch_calls_;
+                prof_prefetch_units_ += pred.size();
+            }
+        }
+
+        // Save top-64 hottest experts for this layer (local ids for ts_dg_prefetch_landings).
+        {
+            h_hot_.assign(h_union_.begin(), h_union_.end());
+            const std::size_t keep = std::min<std::size_t>(h_hot_.size(), 64U);
+            std::partial_sort(h_hot_.begin(), h_hot_.begin() + keep, h_hot_.end(),
+                              [&](unsigned a, unsigned b) { return exp_cnt_[a] > exp_cnt_[b]; });
+            h_hot_.resize(keep);
+            std::sort(h_hot_.begin(), h_hot_.end());
+            auto &dst_hot = ts_last_hot_[ts_slot];
+            dst_hot.resize(keep);
+            for (std::size_t i = 0; i < keep; ++i)
+                dst_hot[i] = int32_t(h_hot_[i] - first_u);
+        }
+        const auto th_end = std::chrono::steady_clock::now();
+        prof_mh_pf_s_ += std::chrono::duration<double>(th_end - th_h2d).count();
+        prof_moe_host_s_ += std::chrono::duration<double>(th_end - th0).count();
+    }
+
+    // Hit-first execution: launch all already-resident VRAM experts first (no hold, no sync)
+    // so they overlap with in-flight landing reads, then hold & run only Host/File misses.
+    void run_ts_hits_then_misses(unsigned ts_slot, int g, unsigned T) {
+        d_exp_w_bf16_.ensure(std::size_t(kHidden) * kLatent);
+        const std::size_t w1_bytes = std::size_t(kHidden) * (kLatent >> 1);
+        const std::size_t w2_bytes = std::size_t(kLatent) * (kHidden >> 1);
+
+        // Phase 1: already-resident VRAM hits (writes into deterministic d_slot_idx_ positions).
+        if (!h_hits_.empty()) {
+            const auto tg0 = std::chrono::steady_clock::now();
+            for (unsigned eid : h_hits_)
+                launch_ts_expert(g, eid, w1_bytes, w2_bytes);
+            prof_moe_gpu_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tg0).count();
+        }
+
+        // Phase 2: Host/File misses (only wait for queued GDP/DSA/shared_expert + hits if any miss exists).
+        if (!h_misses_.empty()) {
+            // Sync stream_ so resident-hit kernels finish before hold() can evict unheld slots of this layer.
+            gpu::check(cudaStreamSynchronize(stream_));
+            const unsigned first_u = ts_bank_->first_unit();
+            std::size_t pos = 0;
+            std::size_t max_grp = 64;
+            while (pos < h_misses_.size()) {
+                const std::size_t rem = h_misses_.size() - pos;
+                std::span<const unsigned> slice(h_misses_.data() + pos, rem);
+                std::size_t taken = 0;
+                const auto tw0 = std::chrono::steady_clock::now();
+                for (;;) {
+                    taken = ts_bank_->hold(ts_slot, slice, std::min(max_grp, rem));
+                    if (taken) break;
+                    max_grp /= 2;
+                    if (!max_grp)
+                        throw std::runtime_error("flash_fast_cuda: TierStream cannot hold one expert");
+                    ts_bank_->release();
+                }
+                prof_ts_wait_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tw0).count();
+
+                // Overlap NVMe reads for the NEXT exact miss group of THIS layer (or next layer's
+                // predicted hot set on the final group) with GPU dequant + cuBLAS GEMMs of this group.
+                if (pos + taken < h_misses_.size()) {
+                    const std::size_t next_pos = pos + taken;
+                    const std::size_t next_n = std::min<std::size_t>(32U, h_misses_.size() - next_pos);
+                    int32_t next_ids[32];
+                    for (std::size_t i = 0; i < next_n; ++i)
+                        next_ids[i] = int32_t(h_misses_[next_pos + i] - first_u);
+                    gpu::checked(ts_dg_prefetch_landings(
+                        ts_bank_->context(), g, next_ids, int(next_n)));
+                    ++prof_prefetch_calls_;
+                    prof_prefetch_units_ += next_n;
+                } else if (ts_slot + 1 < ts_last_hot_.size() && !ts_last_hot_[ts_slot + 1].empty()) {
+                    const int g_next = ts_dg_gated_index(ts_bank_->context(), int(ts_slot + 1));
+                    if (g_next >= 0) {
+                        const auto &pred = ts_last_hot_[ts_slot + 1];
+                        gpu::checked(ts_dg_prefetch_landings(
+                            ts_bank_->context(), g_next, pred.data(), int(pred.size())));
+                        ++prof_prefetch_calls_;
+                        prof_prefetch_units_ += pred.size();
+                    }
+                }
+
+                const auto tg0 = std::chrono::steady_clock::now();
+                for (std::size_t ui = 0; ui < taken; ++ui)
+                    launch_ts_expert(g, h_misses_[pos + ui], w1_bytes, w2_bytes);
+                gpu::check(cudaStreamSynchronize(stream_));
+                prof_moe_gpu_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tg0).count();
+                ts_bank_->release();
+                pos += taken;
+            }
+        }
+
+        const std::size_t n_mix = std::size_t(T) * kLatent;
+        reduce_routed_slots_batch_kernel<<<(n_mix + 255U) / 256U, 256, 0, stream_>>>(
+            d_y_slots_.ptr, d_wts_.ptr, d_mixed_.ptr, kRoutedScale, T);
+    }
+#endif
+
     void run_moe(CudaMoE &m, const float *routed_in, unsigned T) {
         const auto tp0 = std::chrono::steady_clock::now();
         linear_proj(m.down_proj, routed_in, d_z_.ptr, T);
@@ -2802,200 +3074,10 @@ class FlashFastCudaRunner {
                 gpu::check(cudaStreamSynchronize(stream_));
                 ts_bank_->end();
             } else {
-                // Batched prefill / MTP verify: group (tok, k) routes by expert_id,
-                // hold sorted unique experts in TierStream groups (<= 64 at a time),
-                // and run one batched W1+W2 launch per active expert!
-                const auto th0 = std::chrono::steady_clock::now();
-                const std::size_t total_routes = std::size_t(T) * kTopK;
-                gpu::check(cudaMemcpyAsync(h_route_ids_.data(), d_route_ids_.ptr,
-                                           total_routes * sizeof(unsigned),
-                                           cudaMemcpyDeviceToHost, stream_));
-                gpu::check(cudaStreamSynchronize(stream_));
-                const auto th_sync = std::chrono::steady_clock::now();
-                prof_mh_sync_s_ += std::chrono::duration<double>(th_sync - th0).count();
-
-                // Build unique sorted expert list & flat contiguous assignment arrays
-                // via zero-alloc counting sort (1 H2D upload each instead of 512 tiny uploads!)
-                exp_cnt_.fill(0U);
-                for (std::size_t sidx = 0; sidx < total_routes; ++sidx)
-                    ++exp_cnt_[h_route_ids_[sidx]];
-                h_union_.clear();
-                unsigned running = 0U;
-                for (unsigned eid = 0U; eid < kExperts; ++eid) {
-                    const unsigned c = exp_cnt_[eid];
-                    if (c) {
-                        h_union_.push_back(eid);
-                        exp_off_[eid] = running;
-                        exp_cur_[eid] = running;
-                        running += c;
-                    }
-                }
-                h_row_idx_.resize(total_routes);
-                h_slot_idx_.resize(total_routes);
-                for (unsigned t = 0; t < T; ++t) {
-                    const unsigned base = t * kTopK;
-                    for (unsigned k = 0; k < kTopK; ++k) {
-                        const unsigned sidx = base + k;
-                        const unsigned eid = h_route_ids_[sidx];
-                        const unsigned dst = exp_cur_[eid]++;
-                        h_row_idx_[dst] = t;
-                        h_slot_idx_[dst] = sidx;
-                    }
-                }
-                const auto th_bkt = std::chrono::steady_clock::now();
-                prof_mh_bucket_s_ += std::chrono::duration<double>(th_bkt - th_sync).count();
-
-                d_row_idx_.upload(h_row_idx_.data(), h_row_idx_.size(), stream_);
-                d_slot_idx_.upload(h_slot_idx_.data(), h_slot_idx_.size(), stream_);
-                const auto th_h2d = std::chrono::steady_clock::now();
-                prof_mh_h2d_s_ += std::chrono::duration<double>(th_h2d - th_bkt).count();
-
-                // Pre-allocate dequantized BF16 expert scratch once (21 MiB W1/W2)
-                d_exp_w_bf16_.ensure(std::size_t(kHidden) * kLatent);
-                const std::size_t w1_bytes = std::size_t(kHidden) * (kLatent >> 1);
-                const std::size_t w2_bytes = std::size_t(kLatent) * (kHidden >> 1);
-                const float alpha = 1.0f, beta = 0.0f;
-
-                // Save top-64 hottest experts for this layer and asynchronously prefetch
-                // next layer's predicted experts into TierStream landing blocks
-                // (safe no-op when landing_blocks == 0; mirrors ds41_tier_site.cu:450).
-                if (ts_last_hot_.size() <= ts_slot)
-                    ts_last_hot_.resize(ts_slot + 1);
-                if (ts_slot + 1 < ts_last_hot_.size() && !ts_last_hot_[ts_slot + 1].empty()) {
-                    const int g_next = ts_dg_gated_index(ts_bank_->context(), int(ts_slot + 1));
-                    if (g_next >= 0) {
-                        const auto &pred = ts_last_hot_[ts_slot + 1];
-                        gpu::checked(ts_dg_prefetch_landings(
-                            ts_bank_->context(), g_next, pred.data(), int(pred.size())));
-                        ++prof_prefetch_calls_;
-                        prof_prefetch_units_ += pred.size();
-                    }
-                }
-                {
-                    h_hot_.assign(h_union_.begin(), h_union_.end());
-                    const std::size_t keep = std::min<std::size_t>(h_hot_.size(), 64U);
-                    std::partial_sort(h_hot_.begin(), h_hot_.begin() + keep, h_hot_.end(),
-                                      [&](unsigned a, unsigned b) { return exp_cnt_[a] > exp_cnt_[b]; });
-                    h_hot_.resize(keep);
-                    std::sort(h_hot_.begin(), h_hot_.end());
-                    auto &dst_hot = ts_last_hot_[ts_slot];
-                    dst_hot.resize(keep);
-                    for (std::size_t i = 0; i < keep; ++i)
-                        dst_hot[i] = int32_t(h_hot_[i]);
-                }
-                const auto th_end = std::chrono::steady_clock::now();
-                prof_mh_pf_s_ += std::chrono::duration<double>(th_end - th_h2d).count();
-                prof_moe_host_s_ += std::chrono::duration<double>(th_end - th0).count();
-
-                // Resolve active expert slots in TierStream-holdable groups.
-                // Note: pass remaining union (up to max_grp); halve only within this layer if refused.
-                std::size_t pos = 0;
-                std::size_t max_grp = 64;
-                while (pos < h_union_.size()) {
-                    const std::size_t rem = h_union_.size() - pos;
-                    std::span<const unsigned> slice(h_union_.data() + pos, rem);
-                    std::size_t taken = 0;
-                    const auto tw0 = std::chrono::steady_clock::now();
-                    for (;;) {
-                        taken = ts_bank_->hold(ts_slot, slice, std::min(max_grp, rem));
-                        if (taken) break;
-                        max_grp /= 2;
-                        if (!max_grp)
-                            throw std::runtime_error("flash_fast_cuda: TierStream cannot hold one expert");
-                        ts_bank_->release();
-                    }
-                    prof_ts_wait_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tw0).count();
-
-                    // Overlap NVMe reads for the NEXT exact group of THIS layer (100% accurate, works on chunk 1!)
-                    // with GPU dequant + cuBLAS GEMMs of the current group [pos, pos+taken).
-                    if (pos + taken < h_union_.size()) {
-                        const std::size_t next_pos = pos + taken;
-                        const std::size_t next_n = std::min<std::size_t>(32U, h_union_.size() - next_pos);
-                        int32_t next_ids[32];
-                        for (std::size_t i = 0; i < next_n; ++i)
-                            next_ids[i] = int32_t(h_union_[next_pos + i]);
-                        gpu::checked(ts_dg_prefetch_landings(
-                            ts_bank_->context(), g, next_ids, int(next_n)));
-                        ++prof_prefetch_calls_;
-                        prof_prefetch_units_ += next_n;
-                    }
-
-                    const auto tg0 = std::chrono::steady_clock::now();
-                    for (std::size_t ui = 0; ui < taken; ++ui) {
-                        const unsigned eid = h_union_[pos + ui];
-                        const unsigned n_rows = exp_cnt_[eid];
-                        const unsigned off = exp_off_[eid];
-                        const unsigned *toks_p = d_row_idx_.ptr + off;
-                        const unsigned *slots_p = d_slot_idx_.ptr + off;
-
-                        if (n_rows == 1U) {
-                            d_act_slots_.ensure(kHidden);
-                            const dim3 g1((kHidden + 3U) / 4U, 1);
-                            mxfp4_w1_one_batch_ts_kernel<<<g1, 128, 0, stream_>>>(
-                                ts_view_, g, eid, d_z_.ptr, toks_p, 1U, d_act_slots_.ptr, kClamp);
-                            const dim3 g2((kLatent + 7U) / 8U, 1);
-                            mxfp4_w2_one_batch_ts_kernel<<<g2, 256, 0, stream_>>>(
-                                ts_view_, g, eid, d_act_slots_.ptr, slots_p, 1U, d_y_slots_.ptr);
-                        } else {
-                            // Fast path: dequantize W1/W2 ONCE into BF16 + cublasGemmEx BF16 TC!
-                            d_exp_x_bf16_.ensure(std::size_t(n_rows) * kHidden);
-                            d_exp_y_f32_.ensure(std::size_t(n_rows) * kHidden);
-
-                            // Gather x[n_rows, kLatent] -> BF16
-                            const std::size_t gx_n = std::size_t(n_rows) * kLatent;
-                            gather_f32_to_bf16_kernel<<<(gx_n + 255U) / 256U, 256, 0, stream_>>>(
-                                d_z_.ptr, toks_p, d_exp_x_bf16_.ptr, kLatent, n_rows);
-
-                            // Dequant W1 [kHidden, kLatent] ONCE -> BF16
-                            dequant_mxfp4_planar_to_bf16_ts_kernel<<<(w1_bytes + 255U) / 256U, 256, 0, stream_>>>(
-                                ts_view_, g, eid, kW1WOff, kW1SOff, d_exp_w_bf16_.ptr, kHidden, kLatent);
-
-                            // W1 GEMM: [n_rows, kHidden] = [n_rows, kLatent] @ [kHidden, kLatent]^T
-                            cublas_check(cublasGemmEx(cublas_,
-                                                      CUBLAS_OP_T, CUBLAS_OP_N,
-                                                      int(kHidden), int(n_rows), int(kLatent),
-                                                      &alpha,
-                                                      d_exp_w_bf16_.ptr, CUDA_R_16BF, int(kLatent),
-                                                      d_exp_x_bf16_.ptr, CUDA_R_16BF, int(kLatent),
-                                                      &beta,
-                                                      d_exp_y_f32_.ptr, CUDA_R_32F, int(kHidden),
-                                                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
-                                         "cublasGemmEx(MoE W1 BF16)");
-
-                            // Fused clamp_relu2 F32 -> BF16 [n_rows, kHidden]
-                            const std::size_t h_n = std::size_t(n_rows) * kHidden;
-                            clamp_relu2_f32_to_bf16_kernel<<<(h_n + 255U) / 256U, 256, 0, stream_>>>(
-                                d_exp_y_f32_.ptr, d_exp_x_bf16_.ptr, h_n, kClamp);
-
-                            // Dequant W2 [kLatent, kHidden] ONCE -> BF16
-                            dequant_mxfp4_planar_to_bf16_ts_kernel<<<(w2_bytes + 255U) / 256U, 256, 0, stream_>>>(
-                                ts_view_, g, eid, kW2WOff, kW2SOff, d_exp_w_bf16_.ptr, kLatent, kHidden);
-
-                            // W2 GEMM: [n_rows, kLatent] = [n_rows, kHidden] @ [kLatent, kHidden]^T
-                            cublas_check(cublasGemmEx(cublas_,
-                                                      CUBLAS_OP_T, CUBLAS_OP_N,
-                                                      int(kLatent), int(n_rows), int(kHidden),
-                                                      &alpha,
-                                                      d_exp_w_bf16_.ptr, CUDA_R_16BF, int(kHidden),
-                                                      d_exp_x_bf16_.ptr, CUDA_R_16BF, int(kHidden),
-                                                      &beta,
-                                                      d_exp_y_f32_.ptr, CUDA_R_32F, int(kLatent),
-                                                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
-                                         "cublasGemmEx(MoE W2 BF16)");
-
-                            // Scatter into deterministic slot buffer [T * kTopK, kLatent]
-                            scatter_f32_slots_kernel<<<(gx_n + 255U) / 256U, 256, 0, stream_>>>(
-                                d_exp_y_f32_.ptr, slots_p, d_y_slots_.ptr, kLatent, n_rows);
-                        }
-                    }
-                    gpu::check(cudaStreamSynchronize(stream_));
-                    prof_moe_gpu_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tg0).count();
-                    ts_bank_->release();
-                    pos += taken;
-                }
-                const std::size_t n_mix = std::size_t(T) * kLatent;
-                reduce_routed_slots_batch_kernel<<<(n_mix + 255U) / 256U, 256, 0, stream_>>>(
-                    d_y_slots_.ptr, d_wts_.ptr, d_mixed_.ptr, kRoutedScale, T);
+                // Batched prefill / MTP verify: route + residency hit/miss split + landing prefetch,
+                // then hit-first execution before holding only Host/File misses.
+                prepare_ts_route_and_prefetch(ts_slot, g, T);
+                run_ts_hits_then_misses(ts_slot, g, T);
             }
         }
 #endif
@@ -3035,26 +3117,85 @@ class FlashFastCudaRunner {
                 wide_read_batch_kernel<<<(std::size_t(T) * kD + 255U) / 256U, 256, 0, stream_>>>(
                     d_lanes_.ptr, d_x_.ptr, L.moe->shortcut_read, kD, T);
                 do_norm(d_x_.ptr, d_shortcut_.ptr, L.moe->shortcut_norm, nullptr, kD, T, 1e-5f);
-                wide_read_batch_kernel<<<(std::size_t(T) * kD + 255U) / 256U, 256, 0, stream_>>>(
-                    d_lanes_.ptr, d_x_.ptr, L.attn_read, kD, T);
-                do_norm(d_x_.ptr, d_x_.ptr, L.attn_norm, nullptr, kD, T, 1e-5f);
-                const auto ta0 = std::chrono::steady_clock::now();
-                if (L.kind == 'M') {
-                    run_gdp(*L.gdp, T, save_snaps);
-                    prof_gdp_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - ta0).count();
-                } else {
-                    run_dsa(*L.dsa, T);
-                    prof_dsa_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - ta0).count();
-                }
-                wide_write_batch_kernel<<<(std::size_t(T) * kD + 255U) / 256U, 256, 0, stream_>>>(
-                    d_lanes_.ptr, d_y_.ptr, L.attn_write, kD, T);
+#ifdef STRIX_ROW_TIERSTREAM
+                const bool use_ts_overlap = (ts_bank_ && L.moe->slot >= ts_slot_offset_ && T > 1U &&
+                                             !(ragged_ && ragged_->is_compacted(L.moe->slot)));
+#else
+                constexpr bool use_ts_overlap = false;
+#endif
+                if (use_ts_overlap) {
+#ifdef STRIX_ROW_TIERSTREAM
+                    // route-first: router depends only on d_shortcut_ (computed before this layer's attention!).
+                    // Compute down_proj, gate, route, sync IDs, split VRAM hits vs Host/File misses, and
+                    // enqueue landing prefetch for misses BEFORE launching GDP/DSA, attn_write, ffn_norm, shared_expert.
+                    const unsigned ts_slot = L.moe->slot - ts_slot_offset_;
+                    const int g = ts_bank_->gated_layer(ts_slot);
+                    const auto tp0 = std::chrono::steady_clock::now();
+                    linear_proj(L.moe->down_proj, d_shortcut_.ptr, d_z_.ptr, T);
+                    linear_proj(L.moe->gate, d_shortcut_.ptr, d_logits_.ptr, T);
+                    route_batch_kernel<<<T, 1, 0, stream_>>>(
+                        d_logits_.ptr, L.moe->router_biases.ptr, d_route_ids_.ptr, d_wts_.ptr, T);
+                    prof_moe_proj_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
+                    prepare_ts_route_and_prefetch(ts_slot, g, T);
 
-                wide_read_batch_kernel<<<(std::size_t(T) * kD + 255U) / 256U, 256, 0, stream_>>>(
-                    d_lanes_.ptr, d_x_.ptr, L.ffn_read, kD, T);
-                do_norm(d_x_.ptr, d_x_.ptr, L.ffn_norm, nullptr, kD, T, 1e-5f);
-                run_moe(*L.moe, d_shortcut_.ptr, T);
-                wide_write_batch_kernel<<<(std::size_t(T) * kD + 255U) / 256U, 256, 0, stream_>>>(
-                    d_lanes_.ptr, d_y_.ptr, L.ffn_write, kD, T);
+                    // Attention + FFN norm + shared_expert (queued on stream_, overlapping with miss NVMe reads).
+                    wide_read_batch_kernel<<<(std::size_t(T) * kD + 255U) / 256U, 256, 0, stream_>>>(
+                        d_lanes_.ptr, d_x_.ptr, L.attn_read, kD, T);
+                    do_norm(d_x_.ptr, d_x_.ptr, L.attn_norm, nullptr, kD, T, 1e-5f);
+                    const auto ta0 = std::chrono::steady_clock::now();
+                    if (L.kind == 'M') {
+                        run_gdp(*L.gdp, T, save_snaps);
+                        prof_gdp_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - ta0).count();
+                    } else {
+                        run_dsa(*L.dsa, T);
+                        prof_dsa_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - ta0).count();
+                    }
+                    wide_write_batch_kernel<<<(std::size_t(T) * kD + 255U) / 256U, 256, 0, stream_>>>(
+                        d_lanes_.ptr, d_y_.ptr, L.attn_write, kD, T);
+
+                    wide_read_batch_kernel<<<(std::size_t(T) * kD + 255U) / 256U, 256, 0, stream_>>>(
+                        d_lanes_.ptr, d_x_.ptr, L.ffn_read, kD, T);
+                    do_norm(d_x_.ptr, d_x_.ptr, L.ffn_norm, nullptr, kD, T, 1e-5f);
+                    const auto tsh0 = std::chrono::steady_clock::now();
+                    linear_proj(L.moe->shared_w1, d_x_.ptr, d_sh_h_.ptr, T, kClamp);
+                    linear_proj(L.moe->shared_w2, d_sh_h_.ptr, d_sh_out_.ptr, T);
+                    prof_moe_proj_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsh0).count();
+
+                    // hit-first MoE: run VRAM-resident hits before hold()/wait for Host/File misses,
+                    // then reduce in fixed top-k order (100% bit-exact).
+                    run_ts_hits_then_misses(ts_slot, g, T);
+
+                    const auto tp1 = std::chrono::steady_clock::now();
+                    do_norm(d_mixed_.ptr, d_up_norm_.ptr, L.moe->routed_norm, nullptr, kLatent, T, 1e-5f);
+                    linear_proj(L.moe->up_proj, d_up_norm_.ptr, d_y_.ptr, T);
+                    const std::size_t n_out = std::size_t(T) * kD;
+                    add_inplace_kernel<<<(n_out + 255U) / 256U, 256, 0, stream_>>>(d_y_.ptr, d_sh_out_.ptr, n_out);
+                    prof_moe_proj_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tp1).count();
+                    wide_write_batch_kernel<<<(std::size_t(T) * kD + 255U) / 256U, 256, 0, stream_>>>(
+                        d_lanes_.ptr, d_y_.ptr, L.ffn_write, kD, T);
+#endif
+                } else {
+                    wide_read_batch_kernel<<<(std::size_t(T) * kD + 255U) / 256U, 256, 0, stream_>>>(
+                        d_lanes_.ptr, d_x_.ptr, L.attn_read, kD, T);
+                    do_norm(d_x_.ptr, d_x_.ptr, L.attn_norm, nullptr, kD, T, 1e-5f);
+                    const auto ta0 = std::chrono::steady_clock::now();
+                    if (L.kind == 'M') {
+                        run_gdp(*L.gdp, T, save_snaps);
+                        prof_gdp_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - ta0).count();
+                    } else {
+                        run_dsa(*L.dsa, T);
+                        prof_dsa_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - ta0).count();
+                    }
+                    wide_write_batch_kernel<<<(std::size_t(T) * kD + 255U) / 256U, 256, 0, stream_>>>(
+                        d_lanes_.ptr, d_y_.ptr, L.attn_write, kD, T);
+
+                    wide_read_batch_kernel<<<(std::size_t(T) * kD + 255U) / 256U, 256, 0, stream_>>>(
+                        d_lanes_.ptr, d_x_.ptr, L.ffn_read, kD, T);
+                    do_norm(d_x_.ptr, d_x_.ptr, L.ffn_norm, nullptr, kD, T, 1e-5f);
+                    run_moe(*L.moe, d_shortcut_.ptr, T);
+                    wide_write_batch_kernel<<<(std::size_t(T) * kD + 255U) / 256U, 256, 0, stream_>>>(
+                        d_lanes_.ptr, d_y_.ptr, L.ffn_write, kD, T);
+                }
             } else if (L.kind == 'M') {
                 wide_read_batch_kernel<<<(std::size_t(T) * kD + 255U) / 256U, 256, 0, stream_>>>(
                     d_lanes_.ptr, d_x_.ptr, L.attn_read, kD, T);
