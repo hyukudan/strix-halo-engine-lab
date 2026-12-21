@@ -236,6 +236,26 @@ std::uint64_t number(std::istream& in, std::uint64_t maximum = UINT64_MAX) {
 void agree(Transport& control, const std::string& record) {
     if (swap_text(control, record) != record) fail("peer disagreed on " + record);
 }
+void warn_completion_mismatch(Transport& control, std::uint32_t rank, const std::vector<std::string>& driver_states,
+                              bool order_independent) {
+    std::vector<std::string> modes;
+    modes.reserve(driver_states.size());
+    for (const auto& state : driver_states) modes.push_back(usb4_completion_mode(state));
+    if (order_independent) std::sort(modes.begin(), modes.end());
+    std::string mine;
+    for (std::size_t i = 0; i < modes.size(); ++i) {
+        if (i) mine += ",";
+        mine += modes[i];
+    }
+    const auto theirs = swap_text(control, "completion " + mine);
+    const std::string peer = theirs.starts_with("completion ") ? theirs.substr(11) : theirs;
+    if (peer != mine) {
+        std::fprintf(stderr,
+                     "gpu-direct WARNING: completion mode mismatch across ranks (rank %u: %s, rank %u: %s); "
+                     "set matching gpu_poll before trusting A/B latency or throughput results\n",
+                     rank, mine.c_str(), 1U - rank, peer.c_str());
+    }
+}
 
 struct Session {
     std::uint64_t epoch = 0, pool = 0, nonce = 0;
@@ -500,6 +520,7 @@ std::unique_ptr<DeviceExchange> usb4_gpu_direct(const Usb4AutoOptions& options, 
     if (setup.replay_coherent) text << "uncached arenas, ";
     text << "gpu-direct: " << pairs.size() << " stream(s), epoch " << std::hex << session.epoch << std::dec << ", " << policy.text();
     std::vector<GpuDirectRing> rings;
+    std::vector<std::string> driver_states;
     std::map<std::string, std::uint32_t> groups;
     std::uint64_t generation = 1;
     for (std::size_t j = 0; j < pairs.size(); ++j) {
@@ -510,11 +531,13 @@ std::unique_ptr<DeviceExchange> usb4_gpu_direct(const Usb4AutoOptions& options, 
         link.weight = weights[j];
         link.cable = groups.emplace(p.local.xdomain, static_cast<std::uint32_t>(j + 1U)).first->second;
         rings.push_back({p.local.key + " " + p.local.device, p.local.stream, hex16(q.fence.local_uuid), hex16(q.fence.peer_uuid)});
+        driver_states.push_back(opened.driver);
         generation += 2U;
         text << "; " << p.local.key << ' ' << p.local.device << " <-> peer " << p.peer_xdomain << '/' << p.local.stream << " (" << q.ring_frames
              << " frames, cable rate " << link.weight << " Mb/s, " << opened.driver << ")";
         links.push_back(std::move(link));
     }
+    warn_completion_mismatch(control, options.rank, driver_states, false);
     for (const auto& u : unpaired) text << "; not used: " << u;
     auto exchange = gpu_direct_exchange(std::move(links), policy.options(session, setup));
     agree(control, "armed " + session.text() + " " + exchange->parameters());
@@ -612,6 +635,7 @@ std::unique_ptr<DeviceExchange> usb4_gpu_direct_all(const Usb4AutoOptions& optio
     std::vector<std::string> local_id, peer_id;
     std::map<std::string, std::uint32_t> groups;
     std::vector<std::uint32_t> rates;
+    std::vector<std::string> driver_states;
     std::string settings;
     std::uint64_t generation = 1;
     for (const auto& st : gpu) {
@@ -619,6 +643,7 @@ std::unique_ptr<DeviceExchange> usb4_gpu_direct_all(const Usb4AutoOptions& optio
         generation += 2U;
         local_id.push_back(hex16(opened.query.fence.local_uuid));
         peer_id.push_back(hex16(opened.query.fence.peer_uuid));
+        driver_states.push_back(opened.driver);
         settings += "; " + st.key + " " + opened.driver;
         const auto [group, first] = groups.emplace(st.xdomain, static_cast<std::uint32_t>(links.size() + 1U));
         opened.link.cable = group->second;
@@ -629,6 +654,7 @@ std::unique_ptr<DeviceExchange> usb4_gpu_direct_all(const Usb4AutoOptions& optio
         }
         links.push_back(std::move(opened.link));
     }
+    warn_completion_mismatch(control, options.rank, driver_states, true);
     auto exchange = gpu_direct_exchange(std::move(links), policy.options(session, setup));
     agree(control, "armed " + session.text());
     std::vector<GpuDirectRing> rings;

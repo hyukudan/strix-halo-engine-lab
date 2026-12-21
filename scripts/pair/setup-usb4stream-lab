@@ -9,12 +9,16 @@ calls usb4stream-describe to write /run/usb4stream-layout.json (version 2:
 original per-stream keys plus link/remote/topology information). If describe
 is missing or fails, the version-1 layout is written so consumers keep working.
 
-The default layout stays host-only. For a separate, owner-provisioned Direct
-latency trial, leave a host stream on each cable and set gpu_direct=1 and
-gpu_poll=1 on the other endpoint before opening it on either rank. Check
-thunderbolt_stream.gpu_poll_budget=256 and record thunderbolt.clx on both
-hosts. Use thunderbolt_stream.gpu_stall_ms=0 only with bounded application
-and process deadlines because it disables the driver's stall check.
+The default layout stays host-only; re-running this script resets gpu_direct=0
+on streams that expose it and leaves gpu_poll untouched unless
+USB4STREAM_GPU_POLL (0, 1, or -1) is set in the environment. For a separate,
+owner-provisioned Direct latency trial, leave a host stream on each cable and
+set gpu_direct=1 and gpu_poll=1 on the other endpoint before opening it on
+either rank (or run with USB4STREAM_GPU_POLL=1 to provision gpu_poll across
+configured endpoints). Check thunderbolt_stream.gpu_poll_budget=256 and record
+thunderbolt.clx on both hosts. Use thunderbolt_stream.gpu_stall_ms=0 only with
+bounded application and process deadlines because it disables the driver's
+stall check.
 """
 import json
 import os
@@ -46,9 +50,14 @@ def write_atomic(path, text):
 
 
 def main():
+    gpu_poll_opt = os.environ.get('USB4STREAM_GPU_POLL')
+    if gpu_poll_opt is not None and gpu_poll_opt not in ('-1', '0', '1'):
+        print(f"invalid USB4STREAM_GPU_POLL={gpu_poll_opt!r} (expected -1, 0, or 1)", file=sys.stderr)
+        return 2
     subprocess.run(['modprobe', 'thunderbolt-stream'], check=True)
     layout = {}
     host_only = []
+    no_gpu_poll = []
     for name in STREAMS:
         for service in SERVICES:
             group = ROOT / service
@@ -67,12 +76,22 @@ def main():
                 if key.endswith('hopid') and path.read_text().strip() not in ('0', '-1'):
                     continue
                 path.write_text(val + '\n')
+            if gpu_poll_opt is not None:
+                poll_path = stream / 'gpu_poll'
+                try:
+                    poll_path.stat()
+                except FileNotFoundError:
+                    no_gpu_poll.append(f'{service}/{name}')
+                else:
+                    poll_path.write_text(gpu_poll_opt + '\n')
             layout[service + '/' + name] = {
                 'device': '/dev/tbstream' + (stream / 'index').read_text().strip(),
                 'configfs': str(stream)}
 
     if host_only:
         print(f"gpu_direct absent on {', '.join(host_only)}; using host USB4 streams there", file=sys.stderr)
+    if no_gpu_poll:
+        print(f"gpu_poll absent on {', '.join(no_gpu_poll)}; skipped USB4STREAM_GPU_POLL={gpu_poll_opt}", file=sys.stderr)
 
     describe = find_describe()
     if describe:

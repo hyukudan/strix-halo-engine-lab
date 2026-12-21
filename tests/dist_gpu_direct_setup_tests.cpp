@@ -206,8 +206,12 @@ void driver_state() {
     require(observe().find("completion_inferred=IRQ") != std::string::npos &&
             observe().find("WARNING: IRQ") != std::string::npos && observe().find("WARNING: CLx") != std::string::npos,
             "IRQ or CLx misconfiguration went unreported");
+    require(usb4_completion_mode(state) == "poll", "completion mode poll parse");
+    require(usb4_completion_mode(observe()) == "IRQ", "completion mode IRQ parse");
     values.clear();
     require(observe().find("completion_inferred=unknown") != std::string::npos, "invented driver mode");
+    require(usb4_completion_mode(observe()) == "unknown", "completion mode unknown parse");
+    require(usb4_completion_mode("no field here") == "unknown", "completion mode missing parse");
 }
 
 void descriptor() {
