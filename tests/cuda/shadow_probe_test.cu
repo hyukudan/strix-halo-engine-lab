@@ -85,7 +85,7 @@ int main() {
         strix::ds41::cuda::enqueue_moe_combine(combine, side);
         if (std::memcmp(reference.data(), expanded.download().data(), reference.size() * sizeof(float))) return 5;
         const auto ids = hints.download();
-        if (n < 1 ? ids[0] != ~0U || ids[1] != ~0U : ids[0] != unsigned(n >= 4) || ids[0] == ids[1]) return 2;
+        if (n < 2 ? ids[0] != ~0U || ids[1] != ~0U : ids[0] != unsigned(n >= 4) || ids[0] == ids[1]) return 2;
         if (contributions.download() != raw || cache.download() != ring || dp.download() != pos || std::memcmp(dr.download().data(), residual.data(), 4 * H * 4) ||
             std::memcmp(ds.download().data(), shared.data(), H * 4) || dm.download() != mix || dw.download() != router ||
             dn.download() != norm || db.download() != bias) return 3;
