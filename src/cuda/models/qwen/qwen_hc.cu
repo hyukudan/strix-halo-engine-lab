@@ -29,6 +29,7 @@
 //       __shfl_down tree adds (+146..).
 #include "../../weight/arch/sm120_sources.cuh"
 #include "strix/env_flags.hpp"
+#include "qwen_turbo_mode.hpp"
 #include "strix/lever.hpp"
 #include "strix/cuda/core/decode_rows.hpp"
 #include "strix/cuda/qwen_hc.hpp"
@@ -43,9 +44,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <memory>
 #include <stdexcept>
 #include <type_traits>
 #include <string>
+#include <unordered_map>
 #if defined(STRIX_QWEN_CUDA_HAS_CUBLASLT) && !defined(__HIPCC__)
 #include <cublasLt.h>
 #include <cuda_bf16.h>
@@ -302,8 +305,8 @@ constexpr unsigned kChunk = 2048U;
 constexpr unsigned kDownN = kRank + 8U;  // kRank low outputs + kStreams inject outputs + pad to multiple of 8
 
 bool enabled() {
-    static const bool on = strix::envcfg::flag("STRIX_QRTX_HC_LT", false);
-    return on;
+    static int env = -2;
+    return qwen_turbo_mode::flag_or_turbo("STRIX_QRTX_HC_LT", env);
 }
 
 inline void check_lt(cublasStatus_t s, const char* what) {
@@ -315,40 +318,74 @@ __device__ __forceinline__ float lt_sigmoid(float x) {
     return 1.0F / (1.0F + __expf(-x));
 }
 
-// RMSNorm per (row, stream) -> BF16 [rows, kWide] (reads BF16 input + FP32 norm weight).
+// RMSNorm per (row, stream) -> BF16 [rows, kWide] (vectorized uint4/float4 loads/stores).
 __global__ __launch_bounds__(256) void norm_to_bf16_kernel(
     const std::uint16_t* __restrict__ input, const float* __restrict__ norm, float epsilon,
     __nv_bfloat16* __restrict__ out, std::uint32_t rows) {
     const unsigned row = blockIdx.x, stream = blockIdx.y, lane = threadIdx.x;
     if (row >= rows) return;
+    constexpr unsigned kVecs = kHidden / 8U;  // 256 for kHidden=2048
     const std::uint16_t* in = input + static_cast<std::size_t>(row) * kWide + stream * kHidden;
     const float* w = norm + stream * kHidden;
     __nv_bfloat16* dst = out + static_cast<std::size_t>(row) * kWide + stream * kHidden;
-    constexpr unsigned kElems = kHidden / 256U;
-    float vals[kElems];
     float sum = 0.0F;
+    if constexpr (kVecs == 256U) {
+        const uint4 xv = reinterpret_cast<const uint4*>(in)[lane];
+        const unsigned ws[4] = {xv.x, xv.y, xv.z, xv.w};
+        float v[8];
 #pragma unroll
-    for (unsigned i = 0; i < kElems; ++i) {
-        const float v = __uint_as_float(static_cast<std::uint32_t>(in[lane + 256U * i]) << 16U);
-        vals[i] = v;
-        sum += v * v;
-    }
-    __shared__ float red[8];
-    const unsigned warp = lane >> 5U, l = lane & 31U;
+        for (int k = 0; k < 4; ++k) {
+            v[2 * k]     = __uint_as_float((ws[k] & 0xffffU) << 16U);
+            v[2 * k + 1] = __uint_as_float(ws[k] & 0xffff0000U);
+            sum += v[2 * k] * v[2 * k] + v[2 * k + 1] * v[2 * k + 1];
+        }
+        __shared__ float red[8];
+        const unsigned warp = lane >> 5U, l = lane & 31U;
 #pragma unroll
-    for (unsigned d = 16U; d > 0U; d >>= 1U) sum += __shfl_xor_sync(0xffffffffU, sum, d);
-    if (l == 0U) red[warp] = sum;
-    __syncthreads();
-    float total = (l < 8U) ? red[l] : 0.0F;
+        for (unsigned d = 16U; d > 0U; d >>= 1U) sum += __shfl_xor_sync(0xffffffffU, sum, d);
+        if (l == 0U) red[warp] = sum;
+        __syncthreads();
+        float total = (l < 8U) ? red[l] : 0.0F;
 #pragma unroll
-    for (unsigned d = 4U; d > 0U; d >>= 1U) total += __shfl_xor_sync(0xffffffffU, total, d);
-    if (warp == 0U && l == 0U) red[0] = rsqrtf(total * (1.0F / static_cast<float>(kHidden)) + epsilon);
-    __syncthreads();
-    const float inv = red[0];
+        for (unsigned d = 4U; d > 0U; d >>= 1U) total += __shfl_xor_sync(0xffffffffU, total, d);
+        if (warp == 0U && l == 0U) red[0] = rsqrtf(total * (1.0F / static_cast<float>(kHidden)) + epsilon);
+        __syncthreads();
+        const float inv = red[0];
+        const float4 w0 = reinterpret_cast<const float4*>(w)[2U * lane];
+        const float4 w1 = reinterpret_cast<const float4*>(w)[2U * lane + 1U];
+        uint4 ov;
+        auto* b2 = reinterpret_cast<__nv_bfloat162*>(&ov);
+        b2[0] = __floats2bfloat162_rn((v[0] * inv) * w0.x, (v[1] * inv) * w0.y);
+        b2[1] = __floats2bfloat162_rn((v[2] * inv) * w0.z, (v[3] * inv) * w0.w);
+        b2[2] = __floats2bfloat162_rn((v[4] * inv) * w1.x, (v[5] * inv) * w1.y);
+        b2[3] = __floats2bfloat162_rn((v[6] * inv) * w1.z, (v[7] * inv) * w1.w);
+        reinterpret_cast<uint4*>(dst)[lane] = ov;
+    } else {
+        constexpr unsigned kElems = kHidden / 256U;
+        float vals[kElems];
 #pragma unroll
-    for (unsigned i = 0; i < kElems; ++i) {
-        const unsigned f = lane + 256U * i;
-        dst[f] = __float2bfloat16_rn((vals[i] * inv) * w[f]);
+        for (unsigned i = 0; i < kElems; ++i) {
+            const float v = __uint_as_float(static_cast<std::uint32_t>(in[lane + 256U * i]) << 16U);
+            vals[i] = v;
+            sum += v * v;
+        }
+        __shared__ float red[8];
+        const unsigned warp = lane >> 5U, l = lane & 31U;
+#pragma unroll
+        for (unsigned d = 16U; d > 0U; d >>= 1U) sum += __shfl_xor_sync(0xffffffffU, sum, d);
+        if (l == 0U) red[warp] = sum;
+        __syncthreads();
+        float total = (l < 8U) ? red[l] : 0.0F;
+#pragma unroll
+        for (unsigned d = 4U; d > 0U; d >>= 1U) total += __shfl_xor_sync(0xffffffffU, total, d);
+        if (warp == 0U && l == 0U) red[0] = rsqrtf(total * (1.0F / static_cast<float>(kHidden)) + epsilon);
+        __syncthreads();
+        const float inv = red[0];
+#pragma unroll
+        for (unsigned i = 0; i < kElems; ++i) {
+            const unsigned f = lane + 256U * i;
+            dst[f] = __float2bfloat16_rn((vals[i] * inv) * w[f]);
+        }
     }
 }
 
@@ -428,26 +465,118 @@ __global__ __launch_bounds__(256) void dequant_up_bf16_kernel(
     dst2[1] = __floats2bfloat162_rn(static_cast<float>(c2) * sc, static_cast<float>(c3) * sc);
 }
 
-// Mix epilogue: out[r, f] = bf16(0.25f * sum_s x_bf16[r, s, f] * sigmoid(gates_bf16[r, s, f])).
+// Mix epilogue: out[r, f] = bf16(0.25f * sum_s x_bf16[r, s, f] * sigmoid(gates_bf16[r, s, f])) (vectorized uint4 = 8 BF16).
 __global__ __launch_bounds__(256) void mix_epilogue_bf16_kernel(
     const __nv_bfloat16* __restrict__ x_bf16, const __nv_bfloat16* __restrict__ gates_bf16,
     std::uint16_t* __restrict__ output, std::uint32_t rows) {
     const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const std::size_t total = static_cast<std::size_t>(rows) * (kHidden / 2U);
+    const std::size_t total = static_cast<std::size_t>(rows) * (kHidden / 8U);
     if (idx >= total) return;
-    const unsigned r = static_cast<unsigned>(idx / (kHidden / 2U));
-    const unsigned f2 = static_cast<unsigned>(idx % (kHidden / 2U));
-    float m0 = 0.0F, m1 = 0.0F;
+    const unsigned r = static_cast<unsigned>(idx / (kHidden / 8U));
+    const unsigned f8 = static_cast<unsigned>(idx % (kHidden / 8U));
+    float m[8]{};
 #pragma unroll
     for (unsigned s = 0; s < kStreams; ++s) {
-        const std::size_t off = (static_cast<std::size_t>(r) * kWide + s * kHidden) / 2U + f2;
-        const float2 xv = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(x_bf16)[off]);
-        const float2 gv = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(gates_bf16)[off]);
-        m0 += xv.x * lt_sigmoid(gv.x);
-        m1 += xv.y * lt_sigmoid(gv.y);
+        const std::size_t off = (static_cast<std::size_t>(r) * kWide + s * kHidden) / 8U + f8;
+        const uint4 xv = reinterpret_cast<const uint4*>(x_bf16)[off];
+        const uint4 gv = reinterpret_cast<const uint4*>(gates_bf16)[off];
+        const auto* xb = reinterpret_cast<const __nv_bfloat162*>(&xv);
+        const auto* gb = reinterpret_cast<const __nv_bfloat162*>(&gv);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float2 xf = __bfloat1622float2(xb[k]);
+            const float2 gf = __bfloat1622float2(gb[k]);
+            m[2 * k]     += xf.x * lt_sigmoid(gf.x);
+            m[2 * k + 1] += xf.y * lt_sigmoid(gf.y);
+        }
     }
-    const __nv_bfloat162 packed = __floats2bfloat162_rn(m0 * 0.25F, m1 * 0.25F);
-    reinterpret_cast<std::uint32_t*>(output)[idx] = *reinterpret_cast<const std::uint32_t*>(&packed);
+    uint4 ov;
+    auto* ob = reinterpret_cast<__nv_bfloat162*>(&ov);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) ob[k] = __floats2bfloat162_rn(m[2 * k] * 0.25F, m[2 * k + 1] * 0.25F);
+    reinterpret_cast<uint4*>(output)[idx] = ov;
+}
+
+// Fast router helpers for turbo mode (replaces scalar FP32 route_logits + 52 MB bit-table route_select).
+__global__ __launch_bounds__(256) void f32_to_bf16_vec_kernel(
+    const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, std::size_t n4) {
+    const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const float4 v = reinterpret_cast<const float4*>(src)[i];
+    uint2 out;
+    auto* b2 = reinterpret_cast<__nv_bfloat162*>(&out);
+    b2[0] = __floats2bfloat162_rn(v.x, v.y);
+    b2[1] = __floats2bfloat162_rn(v.z, v.w);
+    reinterpret_cast<uint2*>(dst)[i] = out;
+}
+
+template <unsigned K>
+__global__ __launch_bounds__(256) void fast_route_select_256_kernel(
+    const float* __restrict__ logits, std::uint32_t rows, bool normalize,
+    std::uint32_t* __restrict__ ids, float* __restrict__ weights) {
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned row = blockIdx.x * 8U + (threadIdx.x >> 5U);
+    if (row >= rows) return;
+    const float* lr = logits + static_cast<std::size_t>(row) * 256ULL;
+    float v[8];
+    float mx = -1e30F;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float x = lr[j * 32U + lane];
+        v[j] = x;
+        mx = fmaxf(mx, x);
+    }
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffU, mx, d));
+    float p[8];
+    float sum = 0.0F;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float e = __expf(v[j] - mx);
+        p[j] = e;
+        sum += e;
+    }
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) sum += __shfl_xor_sync(0xffffffffU, sum, d);
+    const float inv_sum = 1.0F / sum;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) p[j] *= inv_sum;
+
+    unsigned picked = 0U;
+    float top_sum = 0.0F;
+    float out_w[8];
+    unsigned out_id[8];
+#pragma unroll
+    for (unsigned s = 0; s < K; ++s) {
+        float best_p = -1.0F;
+        unsigned best_i = 0xffffffffU;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            if ((picked & (1U << j)) != 0U) continue;
+            const unsigned idx = static_cast<unsigned>(j) * 32U + lane;
+            if (p[j] > best_p || (p[j] == best_p && idx < best_i)) { best_p = p[j]; best_i = idx; }
+        }
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            const float op = __shfl_xor_sync(0xffffffffU, best_p, d);
+            const unsigned oi = __shfl_xor_sync(0xffffffffU, best_i, d);
+            if (op > best_p || (op == best_p && oi < best_i)) { best_p = op; best_i = oi; }
+        }
+        if ((best_i & 31U) == lane) picked |= (1U << (best_i >> 5U));
+        out_id[s] = best_i;
+        out_w[s] = best_p;
+        top_sum += best_p;
+    }
+    const float norm_inv = (normalize && top_sum > 0.0F) ? (1.0F / top_sum) : 1.0F;
+    if (lane < K) {
+        ids[static_cast<std::size_t>(row) * K + lane] = out_id[lane];
+        weights[static_cast<std::size_t>(row) * K + lane] = out_w[lane] * norm_inv;
+    }
+}
+
+bool route_fast_enabled() {
+    static int env = -2;
+    return qwen_turbo_mode::flag_or_turbo("STRIX_QRTX_ROUTE_FAST", env);
 }
 
 struct Plan {
@@ -462,7 +591,8 @@ struct Plan {
         if (op) cublasLtMatmulDescDestroy(op);
         op = nullptr; wa = xb = yd = nullptr; valid = false;
     }
-    void init(cublasLtHandle_t h, unsigned m, unsigned n, unsigned k, cudaDataType_t out_type, void* ws, std::size_t ws_bytes) {
+    void init(cublasLtHandle_t h, unsigned m, unsigned n, unsigned k, cudaDataType_t out_type, void* ws, std::size_t ws_bytes,
+              cudaStream_t stream) {
         destroy();
         check_lt(cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F), "desc");
         const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
@@ -475,10 +605,45 @@ struct Plan {
         check_lt(cublasLtMatmulPreferenceCreate(&pref), "pref");
         check_lt(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes)), "ws");
         int found = 0;
-        check_lt(cublasLtMatmulAlgoGetHeuristic(h, op, wa, xb, yd, yd, pref, 1, &algo, &found), "heur");
+        constexpr int kMaxCand = 16;
+        cublasLtMatmulHeuristicResult_t cands[kMaxCand]{};
+        check_lt(cublasLtMatmulAlgoGetHeuristic(h, op, wa, xb, yd, yd, pref, kMaxCand, cands, &found), "heur");
         cublasLtMatmulPreferenceDestroy(pref);
         if (!found) throw std::runtime_error("qwen_hc hc_lt: no cuBLASLt algo found");
-        (void)ws;
+        algo = cands[0];
+        // Autotune top-16 candidates ONCE per shape using scratch buffers (with VRAM headroom guard) on caller's stream.
+        if (found > 1 && m >= 256U) {
+            const std::size_t bw = std::size_t{n} * k * sizeof(__nv_bfloat16);
+            const std::size_t bx = std::size_t{k} * m * sizeof(__nv_bfloat16);
+            const std::size_t by = std::size_t{n} * m * (out_type == CUDA_R_32F ? 4ULL : 2ULL);
+            std::size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > bw + bx + by + (1ULL << 30U)) {
+                void *tw = nullptr, *tx = nullptr, *ty = nullptr;
+                if (cudaMalloc(&tw, bw) == cudaSuccess && cudaMalloc(&tx, bx) == cudaSuccess && cudaMalloc(&ty, by) == cudaSuccess) {
+                    cudaMemsetAsync(tw, 0, bw, stream); cudaMemsetAsync(tx, 0, bx, stream); cudaMemsetAsync(ty, 0, by, stream);
+                    cudaEvent_t e0 = nullptr, e1 = nullptr;
+                    cudaEventCreate(&e0); cudaEventCreate(&e1);
+                    const float alpha = 1.0F, beta = 0.0F;
+                    float best_ms = 1e30F;
+                    for (int i = 0; i < found; ++i) {
+                        if (cublasLtMatmul(h, op, &alpha, tw, wa, tx, xb, &beta, ty, yd, ty, yd, &cands[i].algo, ws, ws_bytes, stream) != CUBLAS_STATUS_SUCCESS)
+                            continue;
+                        cudaEventRecord(e0, stream);
+                        if (cublasLtMatmul(h, op, &alpha, tw, wa, tx, xb, &beta, ty, yd, ty, yd, &cands[i].algo, ws, ws_bytes, stream) != CUBLAS_STATUS_SUCCESS)
+                            continue;
+                        cudaEventRecord(e1, stream);
+                        cudaEventSynchronize(e1);
+                        float dt = 1e30F;
+                        cudaEventElapsedTime(&dt, e0, e1);
+                        if (dt < best_ms) { best_ms = dt; algo = cands[i]; }
+                    }
+                    cudaEventDestroy(e0); cudaEventDestroy(e1);
+                }
+                if (tw) cudaFree(tw);
+                if (tx) cudaFree(tx);
+                if (ty) cudaFree(ty);
+            }
+        }
         valid = true;
     }
     void run(cublasLtHandle_t h, const void* w, const void* x, void* y, void* ws, std::size_t ws_bytes, cudaStream_t stream) const {
@@ -487,34 +652,83 @@ struct Plan {
     }
 };
 
+struct WeightKey {
+    const void* dc;
+    const void* inj;
+    const void* uc;
+    bool operator==(const WeightKey& o) const { return dc == o.dc && inj == o.inj && uc == o.uc; }
+};
+struct WeightKeyHash {
+    std::size_t operator()(const WeightKey& k) const {
+        return reinterpret_cast<std::uintptr_t>(k.dc) ^ (reinterpret_cast<std::uintptr_t>(k.inj) * 0x9e3779b97f4a7c15ULL) ^
+               (reinterpret_cast<std::uintptr_t>(k.uc) << 1U);
+    }
+};
+struct CachedWeights {
+    __nv_bfloat16* w_down = nullptr;
+    __nv_bfloat16* w_up = nullptr;
+};
+
+struct PlanPair {
+    Plan down{}, up{};
+};
+
 struct State {
     cublasLtHandle_t handle{};
     void* ws = nullptr;
     std::size_t ws_bytes = 32ULL << 20;
     __nv_bfloat16* x_bf16 = nullptr;
-    __nv_bfloat16* w_down = nullptr;
-    __nv_bfloat16* w_up = nullptr;
     float* low_pre = nullptr;
     __nv_bfloat16* low_bf16 = nullptr;
     __nv_bfloat16* gates_bf16 = nullptr;
-    unsigned cached_m = 0;
-    Plan p_down{}, p_up{};
+    std::unordered_map<WeightKey, CachedWeights, WeightKeyHash> wcache;
+    std::unordered_map<unsigned, std::unique_ptr<PlanPair>> plans;
+    std::unordered_map<const float*, __nv_bfloat16*> route_wcache;
+    std::unordered_map<unsigned, std::unique_ptr<Plan>> route_plans;
     void ensure() {
         if (handle) return;
         check_lt(cublasLtCreate(&handle), "create");
         check(cudaMalloc(&ws, ws_bytes), "hc_lt ws");
         check(cudaMalloc(&x_bf16, std::size_t{kChunk} * kWide * sizeof(__nv_bfloat16)), "hc_lt x");
-        check(cudaMalloc(&w_down, std::size_t{kDownN} * kWide * sizeof(__nv_bfloat16)), "hc_lt wd");
-        check(cudaMalloc(&w_up, std::size_t{kWide} * kRank * sizeof(__nv_bfloat16)), "hc_lt wu");
         check(cudaMalloc(&low_pre, std::size_t{kChunk} * kDownN * sizeof(float)), "hc_lt lp");
         check(cudaMalloc(&low_bf16, std::size_t{kChunk} * kRank * sizeof(__nv_bfloat16)), "hc_lt lb");
         check(cudaMalloc(&gates_bf16, std::size_t{kChunk} * kWide * sizeof(__nv_bfloat16)), "hc_lt g");
     }
-    void ensure_plans(unsigned m) {
-        if (cached_m == m && p_down.valid && p_up.valid) return;
-        p_down.init(handle, m, kDownN, kWide, CUDA_R_32F, ws, ws_bytes);
-        p_up.init(handle, m, kWide, kRank, CUDA_R_16BF, ws, ws_bytes);
-        cached_m = m;
+    const CachedWeights& get_weights(const HcMixArgs& a, cudaStream_t stream) {
+        const WeightKey key{a.packed.down_codes, a.inject, a.packed.up_codes};
+        if (auto it = wcache.find(key); it != wcache.end()) return it->second;
+        CachedWeights cw;
+        check(cudaMalloc(&cw.w_down, std::size_t{kDownN} * kWide * sizeof(__nv_bfloat16)), "hc_lt wd");
+        check(cudaMalloc(&cw.w_up, std::size_t{kWide} * kRank * sizeof(__nv_bfloat16)), "hc_lt wu");
+        constexpr std::size_t kDownGroups = std::size_t{kDownN} * (kWide / 32U);
+        dequant_down_bf16_kernel<<<blocks_for(kDownGroups, 256U), 256U, 0, stream>>>(
+            a.packed.down_codes, a.packed.down_scales, a.inject, cw.w_down);
+        constexpr std::size_t kUpQuads = std::size_t{kRank / 4U} * kWide;
+        dequant_up_bf16_kernel<<<blocks_for(kUpQuads, 256U), 256U, 0, stream>>>(
+            a.packed.up_codes, a.packed.up_scales, cw.w_up);
+        return wcache.emplace(key, cw).first->second;
+    }
+    const PlanPair& get_plans(unsigned m, cudaStream_t stream) {
+        auto it = plans.find(m);
+        if (it != plans.end()) return *it->second;
+        auto pp = std::make_unique<PlanPair>();
+        pp->down.init(handle, m, kDownN, kWide, CUDA_R_32F, ws, ws_bytes, stream);
+        pp->up.init(handle, m, kWide, kRank, CUDA_R_16BF, ws, ws_bytes, stream);
+        return *plans.emplace(m, std::move(pp)).first->second;
+    }
+    const __nv_bfloat16* get_route_w(const float* gate_inp, cudaStream_t stream) {
+        if (auto it = route_wcache.find(gate_inp); it != route_wcache.end()) return it->second;
+        __nv_bfloat16* w = nullptr;
+        const std::size_t elems = std::size_t{kExperts} * kHidden;
+        check(cudaMalloc(&w, elems * sizeof(__nv_bfloat16)), "hc_lt route w");
+        f32_to_bf16_vec_kernel<<<blocks_for(elems / 4ULL, 256U), 256U, 0, stream>>>(gate_inp, w, elems / 4ULL);
+        return route_wcache.emplace(gate_inp, w).first->second;
+    }
+    const Plan& get_route_plan(unsigned m, cudaStream_t stream) {
+        if (auto it = route_plans.find(m); it != route_plans.end()) return *it->second;
+        auto p = std::make_unique<Plan>();
+        p->init(handle, m, kExperts, kHidden, CUDA_R_32F, ws, ws_bytes, stream);
+        return *route_plans.emplace(m, std::move(p)).first->second;
     }
 };
 
@@ -526,25 +740,34 @@ State& state() {
 void run(const HcMixArgs& a, cudaStream_t stream) {
     auto& s = state();
     s.ensure();
-    constexpr std::size_t kDownGroups = std::size_t{kDownN} * (kWide / 32U);
-    dequant_down_bf16_kernel<<<blocks_for(kDownGroups, 256U), 256U, 0, stream>>>(
-        a.packed.down_codes, a.packed.down_scales, a.inject, s.w_down);
-    constexpr std::size_t kUpQuads = std::size_t{kRank / 4U} * kWide;
-    dequant_up_bf16_kernel<<<blocks_for(kUpQuads, 256U), 256U, 0, stream>>>(
-        a.packed.up_codes, a.packed.up_scales, s.w_up);
+    const CachedWeights& cw = s.get_weights(a, stream);
     for (unsigned r0 = 0; r0 < a.rows; r0 += kChunk) {
         const unsigned m = std::min(kChunk, a.rows - r0);
-        s.ensure_plans(m);
+        const PlanPair& pp = s.get_plans(m, stream);
         norm_to_bf16_kernel<<<dim3(m, kStreams), 256U, 0, stream>>>(
             a.input + std::size_t{r0} * kWide, a.norm, a.epsilon, s.x_bf16, m);
-        s.p_down.run(s.handle, s.w_down, s.x_bf16, s.low_pre, s.ws, s.ws_bytes, stream);
+        pp.down.run(s.handle, cw.w_down, s.x_bf16, s.low_pre, s.ws, s.ws_bytes, stream);
         low_epilogue_kernel<<<blocks_for(std::size_t{m} * kDownN, 256U), 256U, 0, stream>>>(
             s.low_pre, s.low_bf16, a.inject && a.injection ? a.injection + std::size_t{r0} * kStreams : nullptr, m);
-        s.p_up.run(s.handle, s.w_up, s.low_bf16, s.gates_bf16, s.ws, s.ws_bytes, stream);
-        mix_epilogue_bf16_kernel<<<blocks_for(std::size_t{m} * (kHidden / 2U), 256U), 256U, 0, stream>>>(
+        pp.up.run(s.handle, cw.w_up, s.low_bf16, s.gates_bf16, s.ws, s.ws_bytes, stream);
+        mix_epilogue_bf16_kernel<<<blocks_for(std::size_t{m} * (kHidden / 8U), 256U), 256U, 0, stream>>>(
             s.x_bf16, s.gates_bf16, a.output + std::size_t{r0} * kHidden, m);
     }
     check(cudaGetLastError(), "hc_lt launch");
+}
+
+bool try_route_logits(const std::uint16_t* hidden, const float* gate_inp, std::uint32_t rows, float* logits, cudaStream_t stream) {
+    if (!route_fast_enabled() || rows < 256U || (kHidden & 7U) != 0U || (kExperts & 7U) != 0U) return false;
+    auto& s = state();
+    s.ensure();
+    const __nv_bfloat16* w = s.get_route_w(gate_inp, stream);
+    for (unsigned r0 = 0; r0 < rows; r0 += kChunk) {
+        const unsigned m = std::min(kChunk, rows - r0);
+        const Plan& p = s.get_route_plan(m, stream);
+        p.run(s.handle, w, hidden + std::size_t{r0} * kHidden, logits + std::size_t{r0} * kExperts, s.ws, s.ws_bytes, stream);
+    }
+    check(cudaGetLastError(), "hc_lt route_logits");
+    return true;
 }
 }  // namespace hc_lt
 #endif
@@ -712,6 +935,9 @@ void route_logits(const std::uint16_t* hidden, const float* gate_inp, std::uint3
         check(cudaGetLastError(), "route logits rows launch");
         return;
     }
+#if defined(STRIX_QWEN_CUDA_HAS_CUBLASLT) && !defined(__HIPCC__)
+    if (hc_lt::try_route_logits(hidden, gate_inp, rows, logits, stream)) return;
+#endif
     route_logits_kernel<<<dim3((rows + kRtRows - 1U) / kRtRows, kExperts / kRtExperts), 256U, 0, stream>>>(hidden, gate_inp, rows, logits);
     check(cudaGetLastError(), "route logits launch");
 }
@@ -726,6 +952,15 @@ void route_select(const float* logits, std::uint32_t rows, std::uint32_t top_k, 
     static_assert(STRIX_QWEN_EXP_SHAPE != 0 || kExperts == moe::kGfx1151RouteExperts, "Flash Next: the 512-expert route instance");
     if (top_k == 0U || top_k > moe::kGfx1151RouteMaxTopK)
         throw std::invalid_argument("qwen_hc route_select: top_k must be 1.." + std::to_string(moe::kGfx1151RouteMaxTopK));
+#if defined(STRIX_QWEN_CUDA_HAS_CUBLASLT) && !defined(__HIPCC__)
+    if constexpr (kExperts == 256U) {
+        if (hc_lt::route_fast_enabled() && rows >= 256U && top_k == 8U) {
+            hc_lt::fast_route_select_256_kernel<8U><<<(rows + 7U) / 8U, 256U, 0, stream>>>(logits, rows, normalize, ids, weights);
+            check(cudaGetLastError(), "route select fast launch");
+            return;
+        }
+    }
+#endif
     const moe::RoutePolicy policy{.score = moe::RouteScore::softmax, .experts = kExperts, .top_k = top_k,
                                   .renormalize = normalize, .renorm_eps = 0.0F, .math = moe::RouteMath::gfx1151_v1};
     // The MoE consumer reports invalid_route from sentinel IDs and nonfinite weights.
