@@ -646,9 +646,10 @@ struct Prefill::Impl : BlockFields {
     std::vector<void*> hc_storage;
     std::uint64_t gdn_stride = 0;
 
-    // ---- PLE (one-based layer 2): table in mapped pinned host memory, gathered on the device
+    // ---- PLE (one-based layer 2): table in mapped pinned host memory (or VRAM via STRIX_QRTX_PLE_VRAM), gathered on the device
     std::uint8_t* ple_table_host = nullptr;
     const std::uint8_t* ple_table_dev = nullptr;
+    std::uint8_t* ple_table_vram = nullptr;
     std::uint64_t ple_table_rows = 0;
     std::uint32_t ple_table_type = 0;
     pm::PleHistoryHashContract ple_contract{};
@@ -1118,11 +1119,35 @@ void Prefill::Impl::upload_ple() {
         throw std::runtime_error("PLE table must contain complete BF16, IQ4_NL, Q5_1 or Q8_0 head rows");
     ple_table_type = t->ggml_type;
     ple_table_rows = t->dimensions[1];
-    ck(cudaHostAlloc(&ple_table_host, t->byte_size, cudaHostAllocMapped | cudaHostAllocPortable), "pinned PLE table");
     std::FILE* f = std::fopen(ple_part.c_str(), "rb");
     if (!f) throw std::runtime_error("cannot open " + ple_part);
     _fseeki64(f, static_cast<long long>(t->absolute_offset), SEEK_SET);
     constexpr std::uint64_t kChunk = std::uint64_t{1} << 30;
+    const bool want_vram = strix::envcfg::flag("STRIX_QRTX_PLE_VRAM", false);
+    if (want_vram) {
+        std::size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > t->byte_size + (std::uint64_t{1} << 31)) {
+            if (cudaMalloc(&ple_table_vram, t->byte_size) == cudaSuccess) {
+                std::uint8_t* stage = nullptr;
+                ck(cudaHostAlloc(&stage, std::min(kChunk, t->byte_size), cudaHostAllocDefault), "PLE VRAM staging");
+                for (std::uint64_t off = 0; off < t->byte_size; off += kChunk) {
+                    const auto n = std::min(kChunk, t->byte_size - off);
+                    if (std::fread(stage, 1, static_cast<std::size_t>(n), f) != n) {
+                        cudaFreeHost(stage); std::fclose(f); throw std::runtime_error("short read PLE table");
+                    }
+                    ck(cudaMemcpy(ple_table_vram + off, stage, static_cast<std::size_t>(n), cudaMemcpyHostToDevice), "PLE VRAM upload");
+                }
+                cudaFreeHost(stage);
+                std::fclose(f);
+                ple_table_dev = ple_table_vram;
+                ple_contract = pm::ple_history_hash_contract();
+                std::fprintf(stderr, "PLE table resident in VRAM: %.2f GiB\n", static_cast<double>(t->byte_size) / (1024.0 * 1024.0 * 1024.0));
+                return;
+            }
+        }
+        std::fprintf(stderr, "PLE table: STRIX_QRTX_PLE_VRAM requested but falling back to pinned host memory\n");
+    }
+    ck(cudaHostAlloc(&ple_table_host, t->byte_size, cudaHostAllocMapped | cudaHostAllocPortable), "pinned PLE table");
     for (std::uint64_t off = 0; off < t->byte_size; off += kChunk) {
         const auto n = std::min(kChunk, t->byte_size - off);
         if (std::fread(ple_table_host + off, 1, static_cast<std::size_t>(n), f) != n) throw std::runtime_error("short read PLE table");
