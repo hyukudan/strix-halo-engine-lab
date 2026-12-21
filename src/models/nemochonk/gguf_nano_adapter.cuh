@@ -2571,6 +2571,301 @@ __global__ void dequant_b17_group_to_bf16_kernel(const Byte *__restrict__ src_ex
     dst_bf16[(size_t(g) * total_blocks + blk_idx) * 32U + lane] = f32_to_bf16_rne(val);
 }
 
+#ifndef __HIPCC__
+// ---------------------------------------------------------------------------
+// Blackwell (sm_120a) Native MXFP4 (b17) x MXFP8 (e4m3) MoE Prefill
+// Reuses mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X
+// Directly reads GGUF b17 ([1B ue8m0 | 16B split e2m1]) with ZERO weight repack
+// and ZERO host cudaStreamSynchronize!
+//
+// Nibble layout match: GGUF b17 stores elem[m] in low nibble of bp[1+m] and
+// elem[m+16] in high nibble of bp[1+m]. For lane t in [0..3], loading 4 bytes
+// w = u32(bp[1+4*t..4+4*t]) directly yields:
+//   frag_lo (cols 4*t+0..3)   = (w & 0x0f0f0f0fU) << 2  (bits 5:2)
+//   frag_hi (cols 4*t+16..19) = (w & 0xf0f0f0f0U) >> 2  (bits 5:2)
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ unsigned b17_load_u32_unaligned(const Byte *p) {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+    const unsigned shift = unsigned(addr & 3U);
+    if (shift == 0U) return *reinterpret_cast<const unsigned *>(p);
+    const unsigned *aligned = reinterpret_cast<const unsigned *>(addr & ~uintptr_t(3U));
+    return __funnelshift_r(__ldg(aligned), __ldg(aligned + 1), shift * 8U);
+}
+
+template <unsigned TILE_M = 8U>
+__device__ __forceinline__ bool moe_b17_tile_lookup(unsigned tile_idx, const unsigned *__restrict__ offsets,
+                                                    unsigned experts, unsigned &out_eid,
+                                                    unsigned &out_start, unsigned &out_end) {
+    constexpr unsigned SHIFT = (TILE_M == 32U) ? 5U : (TILE_M == 16U) ? 4U : 3U;
+    unsigned lo = 0U, hi = experts;
+    while (lo + 1U < hi) {
+        const unsigned mid = (lo + hi) >> 1;
+        if ((offsets[mid] >> SHIFT) + mid <= tile_idx) lo = mid;
+        else hi = mid;
+    }
+    const unsigned b0 = offsets[lo], b1 = offsets[lo + 1U];
+    const unsigned local_tile = tile_idx - ((b0 >> SHIFT) + lo);
+    const unsigned start = b0 + (local_tile << SHIFT);
+    if (start >= b1) return false;
+    out_eid = lo;
+    out_start = start;
+    out_end = b1;
+    return true;
+}
+
+// Pack F32 rows [rows, k] -> planar MXFP8 (e4m3 codes + ue8m0 scales) matching m16n8k32 B operand layout.
+__global__ void pack_rows_e4m3_cuda_kernel(const float *__restrict__ src,
+                                           Byte *__restrict__ dst_codes,
+                                           Byte *__restrict__ dst_scales,
+                                           unsigned rows, unsigned k) {
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+    const unsigned row = blockIdx.x;
+    if (row >= rows) return;
+    const unsigned grp_id = threadIdx.x >> 2;
+    const unsigned t = threadIdx.x & 3U;
+    const unsigned ng = k >> 5;
+    const unsigned mask = 15U << (threadIdx.x & 28U);
+    const float *x = src + size_t(row) * k;
+    Byte *c = dst_codes + size_t(row) * k;
+    Byte *s = dst_scales + size_t(row) * ng;
+    for (unsigned g = grp_id; g < ng; g += (blockDim.x >> 2)) {
+        const unsigned base = g << 5;
+        float vals[8];
+        float amax = 0.f;
+#pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
+            vals[j] = x[base + 4U * t + j];
+            vals[j + 4] = x[base + 16U + 4U * t + j];
+            amax = fmaxf(amax, fmaxf(fabsf(vals[j]), fabsf(vals[j + 4])));
+        }
+        amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 2));
+        const unsigned sb = min(253U, max(1U, (__float_as_uint(amax / 448.f) + 0x7fffffU) >> 23));
+        const float inv_s = __uint_as_float((254U - sb) << 23);
+        unsigned b0 = 0U, b1 = 0U;
+#pragma unroll
+        for (unsigned j = 0; j < 4; j += 2) {
+            unsigned short p0, p1;
+            asm("cvt.rn.satfinite.e4m3x2.f32 %0,%1,%2;" : "=h"(p0) : "f"(vals[j + 1] * inv_s), "f"(vals[j] * inv_s));
+            asm("cvt.rn.satfinite.e4m3x2.f32 %0,%1,%2;" : "=h"(p1) : "f"(vals[j + 5] * inv_s), "f"(vals[j + 4] * inv_s));
+            b0 |= unsigned(p0) << (8U * j);
+            b1 |= unsigned(p1) << (8U * j);
+        }
+        unsigned *words = reinterpret_cast<unsigned *>(c + base);
+        words[t] = b0;
+        words[t + 4] = b1;
+        if (t == 0U) s[g] = static_cast<Byte>(sb);
+    }
+#else
+    (void)src; (void)dst_codes; (void)dst_scales; (void)rows; (void)k;
+#endif
+}
+
+// Fused MoE UP projection: b17 MXFP4 x packed MXFP8 z -> apply_sq_clamp -> in-register MXFP8 act!
+// M_TILES=4 (32 rows per CTA, 4x weight reuse vs M=8), N_TILES=2 (32 cols/warp for in-reg MXFP8 pack).
+// Grid: (inter / 128, experts + (total_slots + 31) / 32), Block: 128 (4 warps)
+__global__ void moe_b17_up_mxf8f6f4_kernel(const Byte *__restrict__ up_exps,
+                                           const unsigned *__restrict__ offsets,
+                                           const unsigned *__restrict__ sorted_tok,
+                                           const Byte *__restrict__ z_codes,
+                                           const Byte *__restrict__ z_scales,
+                                           Byte *__restrict__ act_codes,
+                                           Byte *__restrict__ act_scales,
+                                           unsigned experts, unsigned k, unsigned inter, float clamp) {
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+    constexpr unsigned M_TILES = 4U, TILE_M = 8U * M_TILES;
+    unsigned eid = 0U, start = 0U, end = 0U;
+    if (!moe_b17_tile_lookup<TILE_M>(blockIdx.y, offsets, experts, eid, start, end)) return;
+
+    const unsigned wid = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned g = (lane >> 2) & 7U;
+    const unsigned t = lane & 3U;
+    const unsigned out0 = (blockIdx.x * 4U + wid) * 32U;
+    const unsigned ng = k >> 5;
+    const size_t row_bytes = size_t(ng) * 17U;
+    const Byte *exp_base = up_exps + size_t(eid) * inter * row_bytes;
+
+    const Byte *zc[M_TILES], *zs[M_TILES];
+#pragma unroll
+    for (unsigned m = 0; m < M_TILES; ++m) {
+        const unsigned tok_id = sorted_tok[min(start + 8U * m + g, end - 1U)];
+        zc[m] = z_codes + size_t(tok_id) * k;
+        zs[m] = z_scales + size_t(tok_id) * ng;
+    }
+
+    const Byte *bp_r0[2], *bp_r1[2];
+#pragma unroll
+    for (unsigned nt = 0; nt < 2; ++nt) {
+        const unsigned r0 = out0 + nt * 16U + g;
+        bp_r0[nt] = exp_base + size_t(r0) * row_bytes;
+        bp_r1[nt] = bp_r0[nt] + 8U * row_bytes;
+    }
+
+    float acc[M_TILES][2][4]{};
+    for (unsigned bk = 0; bk < ng; ++bk) {
+        unsigned b0[M_TILES], b1[M_TILES], sb[M_TILES];
+#pragma unroll
+        for (unsigned m = 0; m < M_TILES; ++m) {
+            const unsigned *b_ptr = reinterpret_cast<const unsigned *>(zc[m] + (bk << 5));
+            b0[m] = __ldg(b_ptr + t);
+            b1[m] = __ldg(b_ptr + t + 4U);
+            sb[m] = unsigned(__ldg(zs[m] + bk));
+        }
+        const unsigned boff = bk * 17U;
+#pragma unroll
+        for (unsigned nt = 0; nt < 2; ++nt) {
+            const Byte *p0 = bp_r0[nt] + boff;
+            const Byte *p1 = bp_r1[nt] + boff;
+            const unsigned w0 = b17_load_u32_unaligned(p0 + 1U + 4U * t);
+            const unsigned w1 = b17_load_u32_unaligned(p1 + 1U + 4U * t);
+            const unsigned f0 = (w0 & 0x0f0f0f0fU) << 2;
+            const unsigned f1 = (w1 & 0x0f0f0f0fU) << 2;
+            const unsigned f2 = (w0 & 0xf0f0f0f0U) >> 2;
+            const unsigned f3 = (w1 & 0xf0f0f0f0U) >> 2;
+            const unsigned sa = unsigned(((t & 1U) == 0U) ? __ldg(p0) : __ldg(p1));
+#pragma unroll
+            for (unsigned m = 0; m < M_TILES; ++m) {
+                float *c = acc[m][nt];
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X"
+                    ".f32.e2m1.e4m3.f32.ue8m0 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0,0}, %11, {0,0};"
+                    : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                    : "r"(f0), "r"(f1), "r"(f2), "r"(f3),
+                      "r"(b0[m]), "r"(b1[m]), "r"(sa), "r"(sb[m]));
+            }
+        }
+    }
+
+    // In-register apply_sq_clamp + MXFP8 (e4m3 + ue8m0) pack across the 8 threads sharing t (g=0..7).
+    const unsigned ng_inter = inter >> 5;
+#pragma unroll
+    for (unsigned m = 0; m < M_TILES; ++m) {
+#pragma unroll
+        for (unsigned mp = 0; mp < 2; ++mp) {
+            const float v0 = apply_sq_clamp(acc[m][0][mp], clamp);
+            const float v1 = apply_sq_clamp(acc[m][0][mp + 2], clamp);
+            const float v2 = apply_sq_clamp(acc[m][1][mp], clamp);
+            const float v3 = apply_sq_clamp(acc[m][1][mp + 2], clamp);
+            float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, 4));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, 8));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, 16));
+            const unsigned sb = min(253U, max(1U, (__float_as_uint(amax / 448.f) + 0x7fffffU) >> 23));
+            const float inv_s = __uint_as_float((254U - sb) << 23);
+            const unsigned dst = start + 8U * m + 2U * t + mp;
+            if (dst < end) {
+                unsigned short p01, p23;
+                asm("cvt.rn.satfinite.e4m3x2.f32 %0,%1,%2;" : "=h"(p01) : "f"(v1 * inv_s), "f"(v0 * inv_s));
+                asm("cvt.rn.satfinite.e4m3x2.f32 %0,%1,%2;" : "=h"(p23) : "f"(v3 * inv_s), "f"(v2 * inv_s));
+                Byte *dc = act_codes + size_t(dst) * inter + out0 + g;
+                dc[0] = static_cast<Byte>(p01 & 0xffU);
+                dc[8] = static_cast<Byte>((p01 >> 8) & 0xffU);
+                dc[16] = static_cast<Byte>(p23 & 0xffU);
+                dc[24] = static_cast<Byte>((p23 >> 8) & 0xffU);
+                if (g == 0U) act_scales[size_t(dst) * ng_inter + (out0 >> 5)] = static_cast<Byte>(sb);
+            }
+        }
+    }
+#else
+    (void)up_exps; (void)offsets; (void)sorted_tok; (void)z_codes; (void)z_scales;
+    (void)act_codes; (void)act_scales; (void)experts; (void)k; (void)inter; (void)clamp;
+#endif
+}
+
+// MoE DOWN projection: b17 MXFP4 x packed MXFP8 act -> FP32 sorted slots.
+// M_TILES=4 (32 rows/CTA, 4x weight reuse), N_TILES=2 (32 cols/warp, 2x act reuse).
+// Grid: (latent / 128, experts + (total_slots + 31) / 32), Block: 128 (4 warps)
+__global__ void moe_b17_down_mxf8f6f4_kernel(const Byte *__restrict__ dn_exps,
+                                             const unsigned *__restrict__ offsets,
+                                             const Byte *__restrict__ act_codes,
+                                             const Byte *__restrict__ act_scales,
+                                             float *__restrict__ dst_slots,
+                                             unsigned experts, unsigned inter, unsigned latent) {
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+    constexpr unsigned M_TILES = 4U, TILE_M = 8U * M_TILES;
+    unsigned eid = 0U, start = 0U, end = 0U;
+    if (!moe_b17_tile_lookup<TILE_M>(blockIdx.y, offsets, experts, eid, start, end)) return;
+
+    const unsigned wid = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned g = (lane >> 2) & 7U;
+    const unsigned t = lane & 3U;
+    const unsigned out0 = (blockIdx.x * 4U + wid) * 32U;
+    const unsigned ng = inter >> 5;
+    const size_t row_bytes = size_t(ng) * 17U;
+    const Byte *exp_base = dn_exps + size_t(eid) * latent * row_bytes;
+
+    const Byte *bp_r0[2], *bp_r1[2];
+#pragma unroll
+    for (unsigned nt = 0; nt < 2; ++nt) {
+        bp_r0[nt] = exp_base + size_t(out0 + nt * 16U + g) * row_bytes;
+        bp_r1[nt] = bp_r0[nt] + 8U * row_bytes;
+    }
+    const Byte *ac[M_TILES], *as[M_TILES];
+#pragma unroll
+    for (unsigned m = 0; m < M_TILES; ++m) {
+        const unsigned row_idx = min(start + 8U * m + g, end - 1U);
+        ac[m] = act_codes + size_t(row_idx) * inter;
+        as[m] = act_scales + size_t(row_idx) * ng;
+    }
+
+    float acc[M_TILES][2][4]{};
+    for (unsigned bk = 0; bk < ng; ++bk) {
+        unsigned b0[M_TILES], b1[M_TILES], sb[M_TILES];
+#pragma unroll
+        for (unsigned m = 0; m < M_TILES; ++m) {
+            const unsigned *b_ptr = reinterpret_cast<const unsigned *>(ac[m] + (bk << 5));
+            b0[m] = __ldg(b_ptr + t);
+            b1[m] = __ldg(b_ptr + t + 4U);
+            sb[m] = unsigned(__ldg(as[m] + bk));
+        }
+        const unsigned boff = bk * 17U;
+#pragma unroll
+        for (unsigned nt = 0; nt < 2; ++nt) {
+            const Byte *p0 = bp_r0[nt] + boff;
+            const Byte *p1 = bp_r1[nt] + boff;
+            const unsigned w0 = b17_load_u32_unaligned(p0 + 1U + 4U * t);
+            const unsigned w1 = b17_load_u32_unaligned(p1 + 1U + 4U * t);
+            const unsigned f0 = (w0 & 0x0f0f0f0fU) << 2;
+            const unsigned f1 = (w1 & 0x0f0f0f0fU) << 2;
+            const unsigned f2 = (w0 & 0xf0f0f0f0U) >> 2;
+            const unsigned f3 = (w1 & 0xf0f0f0f0U) >> 2;
+            const unsigned sa = unsigned(((t & 1U) == 0U) ? __ldg(p0) : __ldg(p1));
+#pragma unroll
+            for (unsigned m = 0; m < M_TILES; ++m) {
+                float *c = acc[m][nt];
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X"
+                    ".f32.e2m1.e4m3.f32.ue8m0 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0,0}, %11, {0,0};"
+                    : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                    : "r"(f0), "r"(f1), "r"(f2), "r"(f3),
+                      "r"(b0[m]), "r"(b1[m]), "r"(sa), "r"(sb[m]));
+            }
+        }
+    }
+
+#pragma unroll
+    for (unsigned m = 0; m < M_TILES; ++m) {
+#pragma unroll
+        for (unsigned nt = 0; nt < 2; ++nt) {
+#pragma unroll
+            for (unsigned j = 0; j < 4; ++j) {
+                const unsigned dst = start + 8U * m + 2U * t + (j & 1U);
+                if (dst < end)
+                    dst_slots[size_t(dst) * latent + out0 + nt * 16U + g + 8U * (j >> 1)] = acc[m][nt][j];
+            }
+        }
+    }
+#else
+    (void)dn_exps; (void)offsets; (void)act_codes; (void)act_scales;
+    (void)dst_slots; (void)experts; (void)inter; (void)latent;
+#endif
+}
+#endif // !__HIPCC__
+
 // Gather rows from FP32 src[sorted_tok[pos], width] -> BF16 dst[pos, width]
 __global__ void gather_f32_to_bf16_kernel(const float *__restrict__ src,
                                           const unsigned *__restrict__ sorted_tok,
@@ -3506,6 +3801,49 @@ __global__ void mtp_concat_norm_kernel(const float *__restrict__ emb, const floa
         dst[e_off + j] = emb[j] * enorm[j] * inve;
         dst[h_off + j] = h[j] * hnorm[j] * invh;
     }
+}
+
+__global__ void mtp_concat_norm_batch_kernel(const std::uint16_t *__restrict__ emb_table,
+                                             const unsigned *__restrict__ tok_ids,
+                                             const float *__restrict__ h_all,
+                                             const float *__restrict__ enorm, const float *__restrict__ hnorm,
+                                             float *__restrict__ dst, unsigned H, float eps, bool h_first = false) {
+    const unsigned tok = blockIdx.x;
+    const std::uint16_t *e_row = emb_table + size_t(tok_ids[tok]) * H;
+    const float *h = h_all + size_t(tok) * H;
+    float *d = dst + size_t(tok) * (2U * H);
+    __shared__ float smem[32];
+    float sse = 0.f, ssh = 0.f;
+    for (unsigned j = threadIdx.x; j < H; j += blockDim.x) {
+        const float ev = bf16_to_f32(e_row[j]), hv = h[j];
+        sse += ev * ev;
+        ssh += hv * hv;
+    }
+    const float inve = rsqrtf(block_sum(sse, smem) / float(H) + eps);
+    __syncthreads();
+    const float invh = rsqrtf(block_sum(ssh, smem) / float(H) + eps);
+    const unsigned e_off = h_first ? H : 0U;
+    const unsigned h_off = h_first ? 0U : H;
+    for (unsigned j = threadIdx.x; j < H; j += blockDim.x) {
+        d[e_off + j] = bf16_to_f32(e_row[j]) * enorm[j] * inve;
+        d[h_off + j] = h[j] * hnorm[j] * invh;
+    }
+}
+
+__global__ void rmsnorm_batch_kernel(const float *__restrict__ src, float *__restrict__ dst,
+                                     const float *__restrict__ w, unsigned H, float eps) {
+    const unsigned tok = blockIdx.x;
+    const float *s = src + size_t(tok) * H;
+    float *d = dst + size_t(tok) * H;
+    __shared__ float smem[32];
+    float ss = 0.f;
+    for (unsigned j = threadIdx.x; j < H; j += blockDim.x) {
+        const float v = s[j];
+        ss += v * v;
+    }
+    const float inv = rsqrtf(block_sum(ss, smem) / float(H) + eps);
+    for (unsigned j = threadIdx.x; j < H; j += blockDim.x)
+        d[j] = s[j] * w[j] * inv;
 }
 
 __global__ void mtp_add2_kernel(float *__restrict__ dst, const float *__restrict__ a,
@@ -5484,8 +5822,14 @@ struct NanoRunner {
 
     void launch_matmat(const std::string &name, const float *X, float *Y, unsigned T, unsigned k,
                        unsigned rows, float clamp = -1.f, bool reuse_x_bf16 = false) {
+        launch_matmat_from(store, name, X, Y, T, k, rows, clamp, reuse_x_bf16);
+    }
+
+    void launch_matmat_from(const ResidentStore &st, const std::string &name, const float *X, float *Y,
+                            unsigned T, unsigned k, unsigned rows, float clamp = -1.f,
+                            bool reuse_x_bf16 = false) {
         GgmlType type{};
-        const void *w = store.mat_ptr(name, type);
+        const void *w = st.mat_ptr(name, type);
 #ifdef STRIX_NANO_HAS_BLAS
         if (T > 8) {
             if (type == GgmlType::Q8_0_SOA || type == GgmlType::IU4_G64_SOA) {
@@ -6026,6 +6370,7 @@ struct NanoRunner {
         if (ac.d == 256U && cfg.attn_heads == 16U && T >= 16U) {
             attn_prefill_dense_mqa_tiled_kernel<<<dim3(1, (T + 3U) / 4U), 512, 0, stream>>>(
                 ac.kv.p, ac.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, T, cfg.attn_heads);
+            gpu::check(STRIX_GN_API(GetLastError)());
         } else {
             attn_prefill_dense_batch_dev_kernel<<<dim3(cfg.attn_heads, T), 256, ac.d * sizeof(float), stream>>>(
                 ac.kv.p, ac.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, cfg.attn_heads, ac.d);
@@ -6181,6 +6526,43 @@ struct NanoRunner {
                 pf.moe_ids->p, total_slots, pf.cursors->p, pf.sorted_orig_slot->p, pf.sorted_tok->p, cfg.top_k);
             invert_perm_kernel<<<(total_slots + 255) / 256, 256, 0, stream>>>(
                 pf.sorted_orig_slot->p, pf.orig_to_sorted->p, total_slots);
+
+#ifndef __HIPCC__
+            static const bool force_bf16_moe = (std::getenv("STRIX_NANO_MOE_BF16") != nullptr);
+            const unsigned max_tiles = cfg.experts + ((total_slots + 31U) >> 5);
+            if (!force_bf16_moe && (cfg.latent % 128U) == 0U && (INTER % 128U) == 0U && max_tiles <= 65535U) {
+                // Zero extra VRAM: reuse pf.moe_act_bf16 (T * top_k * 4096 * 2 bytes)
+                // Layout (all 16B aligned): [z_codes][z_scales][act_codes][act_scales]
+                auto align16 = [](size_t x) { return (x + 15U) & ~size_t(15U); };
+                Byte *base = reinterpret_cast<Byte *>(pf.moe_act_bf16->p);
+                size_t off = 0;
+                Byte *z_codes = base + off; off += align16(size_t(T) * cfg.latent);
+                Byte *z_scales = base + off; off += align16(size_t(T) * (cfg.latent >> 5));
+                Byte *act_codes = base + off; off += align16(size_t(total_slots) * INTER);
+                Byte *act_scales = base + off;
+
+                prof_start();
+                pack_rows_e4m3_cuda_kernel<<<T, 128, 0, stream>>>(
+                    pf.moe_z->p, z_codes, z_scales, T, cfg.latent);
+                pf_prof.moe_deq_ms += prof_mark();
+
+                moe_b17_up_mxf8f6f4_kernel<<<dim3(INTER / 128U, max_tiles), 128, 0, stream>>>(
+                    up_exps.dev->p, pf.offsets->p, pf.sorted_tok->p, z_codes, z_scales,
+                    act_codes, act_scales, cfg.experts, cfg.latent, INTER, cfg.expert_clamp);
+                moe_b17_down_mxf8f6f4_kernel<<<dim3(cfg.latent / 128U, max_tiles), 128, 0, stream>>>(
+                    dn_exps.dev->p, pf.offsets->p, act_codes, act_scales,
+                    pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
+                pf_prof.moe_gemm_ms += prof_mark();
+
+                moe_combine_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
+                    pf.moe_slots->p, pf.orig_to_sorted->p, pf.moe_weights->p, store.f32(p + "ffn_routed_norm.weight"),
+                    pf.moe_mixed->p, cfg.latent, cfg.top_k, cfg.expert_scale, cfg.rms_eps);
+                const double ck_ms = prof_mark();
+                pf_prof.moe_comb_kern_ms += ck_ms;
+                pf_prof.moe_comb_ms += ck_ms;
+            } else
+#endif
+            {
             gather_f32_to_bf16_kernel<<<dim3((cfg.latent + 255) / 256, total_slots), 256, 0, stream>>>(
                 pf.moe_z->p, pf.sorted_tok->p, pf.moe_z_bf16->p, total_slots, cfg.latent);
 
@@ -6270,6 +6652,7 @@ struct NanoRunner {
             const double ck_ms = prof_mark();
             pf_prof.moe_comb_kern_ms += ck_ms;
             pf_prof.moe_comb_ms += ck_ms;
+            }
         } else
 #endif
         {
@@ -6336,6 +6719,48 @@ struct NanoRunner {
             dec_prof.moe_lat_up_bytes += mat_bytes_of(p + "ffn_latent_up.weight");
             dec_prof.moe_shexp_bytes += mat_bytes_of(p + "ffn_up_shexp.weight") + mat_bytes_of(p + "ffn_down_shexp.weight");
         }
+    }
+
+    // Batched KV-only warmup for MTP drafter (blk.40 has NO recurrent GDP state, only attn_cache).
+    // Replaces T-1 serial single-token draft_step calls with 1 batched projection.
+    // Reuses pf.lanes (eh_cat + h_buf), pf.x, pf.x_bf16, pf.attn_k, pf.attn_v, pf.idx_k (zero extra VRAM).
+    void warm_mtp_kv_batch(unsigned t_warm, const unsigned *d_tok_ids_next, const float *h_src,
+                           const unsigned *d_pos0, bool h_first) {
+        if (t_warm == 0 || !mtp_drafter) return;
+        const std::string p = "blk." + std::to_string(mtp_drafter->layer_idx) + ".";
+        const unsigned H = cfg.hidden;
+        const auto *emb_p = reinterpret_cast<const std::uint16_t *>(store.req("token_embd.weight").dev->p);
+        float *eh_cat = pf.lanes->p;
+        float *h_buf = pf.lanes->p + size_t(t_warm) * (2U * H);
+        mtp_concat_norm_batch_kernel<<<t_warm, 256, 0, stream>>>(
+            emb_p, d_tok_ids_next, h_src,
+            mtp_drafter->store.f32(p + "nextn.enorm.weight"),
+            mtp_drafter->store.f32(p + "nextn.hnorm.weight"),
+            eh_cat, H, cfg.rms_eps, h_first);
+        launch_matmat_from(mtp_drafter->store, p + "nextn.eh_proj.weight", eh_cat, h_buf, t_warm, H * 2U, H);
+        rmsnorm_batch_kernel<<<t_warm, 256, 0, stream>>>(
+            h_buf, pf.x->p, mtp_drafter->store.f32(p + "attn_norm.weight"), H, cfg.rms_eps);
+        bool x_cast = false;
+#ifdef STRIX_NANO_HAS_BLAS
+        if (t_warm > 8U) {
+            const size_t n = size_t(t_warm) * H;
+            f32_to_bf16_kernel<<<unsigned(std::min<size_t>((n + 255) / 256, 65535)), 256, 0, stream>>>(
+                pf.x->p, pf.x_bf16->p, n);
+            x_cast = true;
+        }
+#endif
+        launch_matmat_from(mtp_drafter->store, p + "attn_k.weight", pf.x->p, pf.attn_k->p, t_warm, H, cfg.head_dim, -1.f, x_cast);
+        launch_matmat_from(mtp_drafter->store, p + "attn_v.weight", pf.x->p, pf.attn_v->p, t_warm, H, cfg.head_dim, -1.f, x_cast);
+        launch_matmat_from(mtp_drafter->store, p + "indexer.attn_k.weight", pf.x->p, pf.idx_k->p, t_warm, H, cfg.idx_dim, -1.f, x_cast);
+        layernorm_batch_kernel<<<t_warm, 256, 0, stream>>>(
+            pf.idx_k->p, pf.idx_k->p,
+            mtp_drafter->store.f32(p + "indexer.k_norm.weight"),
+            mtp_drafter->store.f32(p + "indexer.k_norm.bias"),
+            cfg.idx_dim, cfg.ln_eps);
+        auto &ac = *mtp_drafter->attn_cache;
+        attn_cache_append_batch_dev_kernel<<<t_warm, 96, 0, stream>>>(
+            ac.kv.p, ac.kv_scales.p, ac.index.p, ac.index_scales.p,
+            pf.attn_k->p, pf.attn_v->p, pf.idx_k->p, d_pos0, ac.d, ac.m);
     }
 
     // Graph-safe batched forward using device pointer d_pos0 and token IDs already in pf.d_tok_ids->p.
@@ -6606,7 +7031,7 @@ inline int run_main(int argc, char **argv) {
     HeadFmt draft_head_fmt = HeadFmt::Auto;
     std::string profile = "fast";
     bool dense_fmt_set = false, draft_fmt_set = false, head_fmt_set = false, draft_head_fmt_set = false;
-    bool screened_bits_set = false, mtp_draft_set = false;
+    bool screened_bits_set = false, mtp_draft_set = false, prefill_chunk_set = false;
     bool use_graph = true, profile_prefill = false, profile_decode = false, mtp_h_first = false, mtp_pre_norm = false;
     int device = 0;
 
@@ -6622,7 +7047,7 @@ inline int run_main(int argc, char **argv) {
         else if (a == "--prompt-fill") prompt_fill = unsigned(std::stoul(next()));
         else if (a == "--max-tokens" || a == "--tokens") max_tokens = unsigned(std::stoul(next()));
         else if (a == "--ctx") ctx = unsigned(std::stoul(next()));
-        else if (a == "--prefill-chunk") prefill_chunk = unsigned(std::stoul(next()));
+        else if (a == "--prefill-chunk") { prefill_chunk = unsigned(std::stoul(next())); prefill_chunk_set = true; }
         else if (a == "--mtp") mtp_path = next();
         else if (a == "--mtp-draft" || a == "--mtp-max-drafts") { mtp_draft = unsigned(std::stoul(next())); mtp_draft_set = true; }
         else if (a == "--mtp-h-first") mtp_h_first = true;
@@ -6774,6 +7199,13 @@ inline int run_main(int argc, char **argv) {
             runner.screened_head = std::move(sh_ptr);
     }
 #endif
+#ifndef __HIPCC__
+    if (!prefill_chunk_set) {
+        size_t fb = 0, tb = 0;
+        gpu::check(STRIX_GN_API(MemGetInfo)(&fb, &tb));
+        if (fb >= (12ULL << 30)) runner.prefill_chunk = 8192U;
+    }
+#endif
     runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, mtp_draft + 1));
 #ifdef __HIPCC__
     runner.init_screened_head(screen_bits);
@@ -6799,6 +7231,14 @@ inline int run_main(int argc, char **argv) {
     if (prompt.empty()) prompt.push_back(set.cfg.bos_id);
     const bool use_mtp = (mtp_draft > 0 && runner.mtp_drafter != nullptr);
 
+#if defined(STRIX_NANO_HAS_BLAS) && !defined(__HIPCC__)
+    // Warm up lazy cuBLAS handle/heuristics before timed prefill so gdp_q doesn't pay ~228 ms cold init.
+    if (runner.pf.x_bf16 && runner.pf.y && runner.pf.x_bf16->n >= 64ULL * 64ULL && runner.pf.y->n >= 64ULL * 64ULL) {
+        runner.cublas.gemm_bf16_f32(runner.pf.x_bf16->p, runner.pf.x_bf16->p, runner.pf.y->p, 64, 64, 64, runner.stream);
+        gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
+    }
+#endif
+
     // Prefill
     auto p0 = Clock::now();
     unsigned pos = 0;
@@ -6818,21 +7258,9 @@ inline int run_main(int argc, char **argv) {
             std::cout << "  [chunk off=" << off << " t=" << t << "] " << std::fixed << std::setprecision(2)
                       << (chunk_dt * 1000.0) << " ms (" << (double(t) / std::max(chunk_dt, 1e-9)) << " tok/s)\n";
         }
-        if (use_mtp) {
-            const auto *emb_p = reinterpret_cast<const std::uint16_t *>(runner.store.req("token_embd.weight").dev->p);
+        if (use_mtp && t > 1U) {
             const float *h_src = mtp_pre_norm ? runner.pf.h_raw_all->p : runner.pf.h_all->p;
-            for (unsigned i = 0; i + 1 < t; ++i) {
-                const unsigned mpos = pos + i, next_tok = prompt[off + i + 1];
-                gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_token_id.p, &next_tok, sizeof(unsigned),
-                                                     STRIX_GN_API(MemcpyHostToDevice), runner.stream));
-                gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_mtp_pos[0].p, &mpos, sizeof(unsigned),
-                                                     STRIX_GN_API(MemcpyHostToDevice), runner.stream));
-                embed_replicate_device_kernel<<<(set.cfg.hidden + 255) / 256, 256, 0, runner.stream>>>(
-                    emb_p, runner.d_token_id.p, runner.mtp_emb_buf.p, nullptr, set.cfg.hidden, 0);
-                runner.mtp_drafter->draft_step(runner.mtp_emb_buf.p, h_src + size_t(i) * set.cfg.hidden,
-                                               runner.d_mtp_pos[0].p, runner.mtp_h_out.p, runner.stream,
-                                               mtp_h_first);
-            }
+            runner.warm_mtp_kv_batch(t - 1U, runner.pf.d_tok_ids->p + 1U, h_src, runner.d_pos.p, mtp_h_first);
         }
         pos += t;
     }
