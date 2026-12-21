@@ -883,11 +883,16 @@ int main(int argc, char **argv) try {
             wait.print_receipt = true;
             opened = dist::open_pair(pair_spec(pair_peer, rank), std::uint32_t(rank), wait);
             plink = std::make_unique<flash_fast::PartialLink>(*opened.host, rank, flash_fast::kLatent);
+            fast_model.set_direct_exchange(opened.direct.get());
             fast_model.set_argmax_reduce([&](unsigned *ids, float *vals, unsigned n) {
                 if (plink) plink->exchange_argmax_batch(ids, vals, n);
             });
-            std::cerr << "EP2 fast rank " << rank << " of 2 over " << opened.host->name()
-                      << ", experts " << rank * 256U << ".." << rank * 256U + 255U << "\n";
+            std::cerr << "EP2 fast rank " << rank << " of 2 over " << opened.host->name();
+            if (opened.direct)
+                std::cerr << " + direct=" << opened.direct->name()
+                          << " (" << opened.direct->rings() << " rings, cap "
+                          << (opened.direct->capacity() / (1024U * 1024U)) << " MiB)";
+            std::cerr << ", experts " << rank * 256U << ".." << rank * 256U + 255U << "\n";
         }
         const dist::PairAbortOnUnwind abort_on_failure(opened.host.get(), std::uint32_t(paired ? pair_rank : 0));
         auto exchange_fn = [&](std::span<const unsigned> r_ids, float *partial) {
@@ -925,6 +930,17 @@ int main(int argc, char **argv) try {
                 fast_model.forward_token(id, exchange_fn);
         }
         const double pf_sec = std::chrono::duration<double>(FastClock::now() - pf_t0).count();
+#ifdef STRIX_ROW_EP2
+        if (opened.direct) {
+            const auto ds = opened.direct->stats();
+            if (ds.exchanges > 0) {
+                std::cerr << "usb4-gpu-direct prefill: exchanges=" << ds.exchanges
+                          << " tx=" << ds.bytes_tx << " B rx=" << ds.bytes_rx << " B"
+                          << " prod_wait=" << ds.producer_wait << "s comp_wait=" << ds.completion_wait << "s"
+                          << " submit=" << ds.submit << "s rx_wait=" << ds.rx_wait << "s\n";
+            }
+        }
+#endif
         const std::uint64_t hdig = digest ? fast_model.hidden_digest() : 0ULL;
 
         // Decode (pure AR when mtp_k == 0, speculative MTP K=1..3 verify when mtp_k > 0)
