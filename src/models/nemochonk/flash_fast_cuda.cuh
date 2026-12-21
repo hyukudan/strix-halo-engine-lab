@@ -972,6 +972,181 @@ __global__ void gdp_recurrence_batch_kernel(float *__restrict__ memory,
     }
 }
 
+// Fast parallel prefill kernels for GDP (T > 1 && !save_snaps):
+// 1. Conv1d + SiLU + L2-norm across all (h, tok) in parallel
+// 2. Update conv1d history buffer (race-free after step 1)
+// 3. Register-state warp-shuffle recurrence: 1 warp = 1 (h, j) row, 4 floats/lane in regs
+// 4. Per-(h, tok) RMS norm with gain
+__global__ void gdp_conv_norm_batch_kernel(const float *__restrict__ qkv,
+                                           const float *__restrict__ history,
+                                           const float *__restrict__ taps,
+                                           float *__restrict__ x_out,
+                                           unsigned T) {
+    const int h = blockIdx.x;
+    const unsigned tok = blockIdx.y;
+    if (tok >= T) return;
+    const int j = threadIdx.x;
+    __shared__ float x[kGdpW], inv[kGdpR + 1];
+
+    for (int i = j; i < kGdpW; i += blockDim.x) {
+        const int c = h * kGdpW + i;
+        const float *hist_p = history + c * kGdpTap;
+        const float *tap_p = taps + c * kGdpTap;
+        float a = 0.0f;
+        #pragma unroll
+        for (int t = 0; t < kGdpTap; ++t) {
+            const int src_tok = int(tok) + t - (kGdpTap - 1);
+            const float v = (src_tok < 0)
+                ? hist_p[kGdpTap + src_tok]
+                : qkv[std::size_t(src_tok) * kGdpHeads * kGdpW + c];
+            a += v * tap_p[t];
+        }
+        x[i] = a / (1.0f + expf(-a));
+    }
+    __syncthreads();
+
+    // Parallel L2 norm for the 4 groups of size kGdpK=128 using 4 warps
+    const int warp = j >> 5;
+    const int lane = j & 31;
+    if (warp <= kGdpR) {
+        const int base = warp * kGdpK;
+        float ss = x[base + lane] * x[base + lane]
+                 + x[base + lane + 32] * x[base + lane + 32]
+                 + x[base + lane + 64] * x[base + lane + 64]
+                 + x[base + lane + 96] * x[base + lane + 96];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            ss += __shfl_xor_sync(0xffffffffu, ss, off);
+        if (lane == 0)
+            inv[warp] = 1.0f / sqrtf(ss + 1e-6f);
+    }
+    __syncthreads();
+
+    float *dst = x_out + (std::size_t(tok) * kGdpHeads + h) * kGdpW;
+    for (int i = j; i < kGdpW; i += blockDim.x) {
+        const float val = (i < (1 + kGdpR) * kGdpK) ? (x[i] * inv[i / kGdpK]) : x[i];
+        dst[i] = val;
+    }
+}
+
+__global__ void gdp_update_history_batch_kernel(const float *__restrict__ qkv,
+                                                float *__restrict__ history,
+                                                unsigned T) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= kGdpHeads * kGdpW) return;
+    float *hist_p = history + c * kGdpTap;
+    float tmp[kGdpTap];
+    #pragma unroll
+    for (int t = 0; t < kGdpTap; ++t) {
+        const int src_tok = int(T) + t - kGdpTap;
+        tmp[t] = (src_tok < 0)
+            ? hist_p[kGdpTap + src_tok]
+            : qkv[std::size_t(src_tok) * kGdpHeads * kGdpW + c];
+    }
+    #pragma unroll
+    for (int t = 0; t < kGdpTap; ++t)
+        hist_p[t] = tmp[t];
+}
+
+// Grid: (kGdpHeads=40, kGdpV/4=16) = 640 blocks; Block: 128 threads (4 warps)
+__global__ void gdp_state_batch_kernel(float *__restrict__ memory,
+                                       const float *__restrict__ x_in,
+                                       const float *__restrict__ beta,
+                                       const float *__restrict__ decay,
+                                       const float *__restrict__ log_a,
+                                       const float *__restrict__ bias,
+                                       const float *__restrict__ gate,
+                                       float *__restrict__ out,
+                                       unsigned T) {
+    const int h = blockIdx.x;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int j = blockIdx.y * 4 + warp;
+
+    float *s_ptr = memory + (std::size_t(h) * kGdpV + j) * kGdpK;
+    float s0 = s_ptr[lane];
+    float s1 = s_ptr[lane + 32];
+    float s2 = s_ptr[lane + 64];
+    float s3 = s_ptr[lane + 96];
+
+    const float exp_log_a = expf(log_a[h]);
+    const float bias_h = bias[h];
+    const float inv_sqrt_k = 1.0f / sqrtf(float(kGdpK));
+    const std::size_t x_stride = std::size_t(kGdpHeads) * kGdpW;
+    const std::size_t b_stride = std::size_t(kGdpHeads) * kGdpR;
+    const std::size_t v_stride = std::size_t(kGdpHeads) * kGdpV;
+
+    for (unsigned tok = 0; tok < T; ++tok) {
+        const float dt = decay[std::size_t(tok) * kGdpHeads + h] + bias_h;
+        const float retain = expf(fmaxf(-20.0f, -exp_log_a * (fmaxf(dt, 0.0f) + log1pf(expf(-fabsf(dt))))));
+        s0 *= retain;
+        s1 *= retain;
+        s2 *= retain;
+        s3 *= retain;
+
+        const float *x_tok = x_in + std::size_t(tok) * x_stride + h * kGdpW;
+        const float *b_tok = beta + std::size_t(tok) * b_stride + h * kGdpR;
+
+        #pragma unroll
+        for (int r = 0; r < kGdpR; ++r) {
+            const float *key = x_tok + (r + 1) * kGdpK;
+            const float k0 = key[lane];
+            const float k1 = key[lane + 32];
+            const float k2 = key[lane + 64];
+            const float k3 = key[lane + 96];
+            float dot = k0 * s0 + k1 * s1 + k2 * s2 + k3 * s3;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                dot += __shfl_xor_sync(0xffffffffu, dot, off);
+            const float d = (x_tok[(1 + kGdpR) * kGdpK + r * kGdpV + j] - dot)
+                          / (1.0f + expf(-b_tok[r]));
+            s0 += k0 * d;
+            s1 += k1 * d;
+            s2 += k2 * d;
+            s3 += k3 * d;
+        }
+
+        float a = x_tok[lane] * s0 + x_tok[lane + 32] * s1
+                + x_tok[lane + 64] * s2 + x_tok[lane + 96] * s3;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            a += __shfl_xor_sync(0xffffffffu, a, off);
+        if (lane == 0) {
+            const std::size_t out_idx = std::size_t(tok) * v_stride + h * kGdpV + j;
+            const float g = gate[out_idx];
+            out[out_idx] = a * inv_sqrt_k * (g / (1.0f + expf(-g)));
+        }
+    }
+
+    s_ptr[lane] = s0;
+    s_ptr[lane + 32] = s1;
+    s_ptr[lane + 64] = s2;
+    s_ptr[lane + 96] = s3;
+}
+
+// Grid: (kGdpHeads, ceil(T/4)); Block: 128 threads (4 warps, 1 warp per (h, tok))
+__global__ void gdp_rms_norm_batch_kernel(float *__restrict__ out,
+                                          const float *__restrict__ gain,
+                                          unsigned T) {
+    const int h = blockIdx.x;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const unsigned tok = blockIdx.y * 4U + unsigned(warp);
+    if (tok >= T) return;
+    const int b0 = h * kGdpV + lane;
+    const int b1 = b0 + 32;
+    float *p = out + std::size_t(tok) * kGdpHeads * kGdpV;
+    const float y0 = p[b0];
+    const float y1 = p[b1];
+    float ss = y0 * y0 + y1 * y1;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        ss += __shfl_xor_sync(0xffffffffu, ss, off);
+    const float inv = rsqrtf(ss / float(kGdpV) + 1e-5f);
+    p[b0] = y0 * gain[b0] * inv;
+    p[b1] = y1 * gain[b1] * inv;
+}
+
 // ---------------------------------------------------------------------------
 // DSA attention + E4M3 KV cache kernels (32 heads, dim=256, idx=128, top=2048)
 // ---------------------------------------------------------------------------
@@ -1546,6 +1721,116 @@ __global__ void dsa_attend_selected_batch_kernel(const std::uint8_t *__restrict_
     }
 }
 
+// Grouped 4-head selected attention: decodes shared E4M3 K/V once per 4 heads (4x fewer decodes/reads).
+// Grid: (kDsaHeads/4, q_cnt); Block: 256; smem: 4 * n_sel * sizeof(float) (32 KiB for n_sel=2048).
+__global__ __launch_bounds__(256) void dsa_attend_selected_batch_h4_kernel(
+    const std::uint8_t *__restrict__ kv,
+    const float *__restrict__ kv_scales,
+    const unsigned *__restrict__ ids_all,
+    const float *__restrict__ q_all,
+    float *__restrict__ out_all,
+    unsigned n_sel) {
+    const unsigned h_base = blockIdx.x * 4U;
+    const unsigned t = blockIdx.y;
+    const unsigned tid = threadIdx.x;
+    const unsigned *ids = ids_all + std::size_t(t) * n_sel;
+    const float *q0 = q_all + std::size_t(t) * kDsaHeads * kDsaDim + h_base * kDsaDim;
+    const float *q1 = q0 + kDsaDim;
+    const float *q2 = q1 + kDsaDim;
+    const float *q3 = q2 + kDsaDim;
+    float *out0 = out_all + std::size_t(t) * kDsaHeads * kDsaDim + h_base * kDsaDim;
+
+    extern __shared__ float scores[];
+    float *s0 = scores;
+    float *s1 = s0 + n_sel;
+    float *s2 = s1 + n_sel;
+    float *s3 = s2 + n_sel;
+
+    __shared__ float rmax[4][256];
+    __shared__ float peak[4];
+
+    const float inv_sqrt_d = 1.0f / sqrtf(float(kDsaDim));
+    float lmax0 = -INFINITY, lmax1 = -INFINITY, lmax2 = -INFINITY, lmax3 = -INFINITY;
+    for (unsigned s = tid; s < n_sel; s += blockDim.x) {
+        const unsigned p = ids[s];
+        const std::uint8_t *kp = kv + std::size_t(p) * 2U * kDsaDim;
+        const float sc0 = kv_scales[std::size_t(p) * 4U];
+        const float sc1 = kv_scales[std::size_t(p) * 4U + 1U];
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (unsigned i = 0; i < 128U; ++i) {
+            const float kv_i = sf::e4m3(kp[i]) * sc0;
+            a0 = fmaf(q0[i], kv_i, a0);
+            a1 = fmaf(q1[i], kv_i, a1);
+            a2 = fmaf(q2[i], kv_i, a2);
+            a3 = fmaf(q3[i], kv_i, a3);
+        }
+        for (unsigned i = 128U; i < kDsaDim; ++i) {
+            const float kv_i = sf::e4m3(kp[i]) * sc1;
+            a0 = fmaf(q0[i], kv_i, a0);
+            a1 = fmaf(q1[i], kv_i, a1);
+            a2 = fmaf(q2[i], kv_i, a2);
+            a3 = fmaf(q3[i], kv_i, a3);
+        }
+        const float v0 = a0 * inv_sqrt_d;
+        const float v1 = a1 * inv_sqrt_d;
+        const float v2 = a2 * inv_sqrt_d;
+        const float v3 = a3 * inv_sqrt_d;
+        s0[s] = v0;
+        s1[s] = v1;
+        s2[s] = v2;
+        s3[s] = v3;
+        lmax0 = fmaxf(lmax0, v0);
+        lmax1 = fmaxf(lmax1, v1);
+        lmax2 = fmaxf(lmax2, v2);
+        lmax3 = fmaxf(lmax3, v3);
+    }
+    rmax[0][tid] = lmax0;
+    rmax[1][tid] = lmax1;
+    rmax[2][tid] = lmax2;
+    rmax[3][tid] = lmax3;
+    for (unsigned s = 128U; s; s >>= 1) {
+        __syncthreads();
+        if (tid < s) {
+            rmax[0][tid] = fmaxf(rmax[0][tid], rmax[0][tid + s]);
+            rmax[1][tid] = fmaxf(rmax[1][tid], rmax[1][tid + s]);
+            rmax[2][tid] = fmaxf(rmax[2][tid], rmax[2][tid + s]);
+            rmax[3][tid] = fmaxf(rmax[3][tid], rmax[3][tid + s]);
+        }
+    }
+    __syncthreads();
+    if (tid < 4U)
+        peak[tid] = rmax[tid][0];
+    __syncthreads();
+
+    if (tid < kDsaDim) {
+        const float pk0 = peak[0], pk1 = peak[1], pk2 = peak[2], pk3 = peak[3];
+        float tot0 = 0.0f, tot1 = 0.0f, tot2 = 0.0f, tot3 = 0.0f;
+        float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+        const unsigned sc_off = 2U + (tid >> 7);
+        for (unsigned s = 0; s < n_sel; ++s) {
+            const float w0 = expf(s0[s] - pk0);
+            const float w1 = expf(s1[s] - pk1);
+            const float w2 = expf(s2[s] - pk2);
+            const float w3 = expf(s3[s] - pk3);
+            tot0 += w0;
+            tot1 += w1;
+            tot2 += w2;
+            tot3 += w3;
+            const unsigned p = ids[s];
+            const float v = sf::e4m3(kv[(std::size_t(p) * 2U + 1U) * kDsaDim + tid]) *
+                            kv_scales[std::size_t(p) * 4U + sc_off];
+            sum0 = fmaf(w0, v, sum0);
+            sum1 = fmaf(w1, v, sum1);
+            sum2 = fmaf(w2, v, sum2);
+            sum3 = fmaf(w3, v, sum3);
+        }
+        out0[tid] = sum0 / tot0;
+        out0[kDsaDim + tid] = sum1 / tot1;
+        out0[2U * kDsaDim + tid] = sum2 / tot2;
+        out0[3U * kDsaDim + tid] = sum3 / tot3;
+    }
+}
+
 __global__ void fill_iota_kernel(unsigned *out, unsigned n) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = i;
@@ -1976,7 +2261,7 @@ class FlashFastCudaRunner {
     unsigned scratch_T_ = 0;
     unsigned last_row_ = 0;
     DevBuf<float> d_emb_, d_lanes_, d_x_, d_shortcut_, d_y_;
-    DevBuf<float> d_q_, d_k_, d_v_, d_qkv_, d_beta_, d_decay_, d_ogate_, d_gout_;
+    DevBuf<float> d_q_, d_k_, d_v_, d_qkv_, d_g_x_, d_beta_, d_decay_, d_ogate_, d_gout_;
     DevBuf<float> d_ik_, d_iq_raw_, d_iq_, d_iw_, d_att_out_;
     DevBuf<float> d_ffn_h_, d_z_, d_logits_, d_mixed_, d_up_norm_, d_sh_h_, d_sh_out_;
     DevBuf<float> d_act_slots_, d_y_slots_, d_wts_, d_h_final_;
@@ -1989,6 +2274,8 @@ class FlashFastCudaRunner {
     double prof_ts_wait_s_ = 0.0, prof_moe_gpu_s_ = 0.0, prof_dense_s_ = 0.0;
     double prof_emb_s_ = 0.0, prof_gdp_s_ = 0.0, prof_dsa_s_ = 0.0;
     double prof_ffn_s_ = 0.0, prof_moe_proj_s_ = 0.0, prof_moe_host_s_ = 0.0;
+    double prof_mh_sync_s_ = 0.0, prof_mh_bucket_s_ = 0.0;
+    double prof_mh_h2d_s_ = 0.0, prof_mh_pf_s_ = 0.0;
     std::uint64_t prof_prefetch_calls_ = 0, prof_prefetch_units_ = 0;
     DevBuf<float> d_idx_scores_;
     DevBuf<unsigned> d_idx_ids_;
@@ -1996,7 +2283,8 @@ class FlashFastCudaRunner {
     DevBuf<unsigned> d_arg_idx_, d_arg_out_;
     std::vector<float> h_emb_buf_;
     std::vector<unsigned> h_route_ids_, h_row_idx_, h_slot_idx_;
-    std::vector<unsigned> h_union_;
+    std::vector<unsigned> h_union_, h_hot_;
+    std::array<unsigned, kExperts> exp_cnt_{}, exp_off_{}, exp_cur_{};
     std::vector<std::uint8_t> h_bf16_stage_;
     std::vector<float> h_f32_stage_;
 
@@ -2110,6 +2398,12 @@ class FlashFastCudaRunner {
         h_route_ids_.resize(std::size_t(T) * kTopK);
         h_row_idx_.reserve(std::size_t(T) * kTopK);
         h_slot_idx_.reserve(std::size_t(T) * kTopK);
+        h_union_.reserve(kExperts);
+        h_hot_.reserve(kExperts);
+        if (T > 1U && dsa_layers_ > 0U) {
+            // Pre-size indexer score tile buffer to 64 MiB so it never cudaFree+reallocs at 6K/8K.
+            d_idx_scores_.ensure((64ULL << 20) / sizeof(float));
+        }
     }
 
     // Linear projection: Y[T, rows] = X[T, cols] @ W[rows, cols]^T
@@ -2243,11 +2537,34 @@ class FlashFastCudaRunner {
         linear_proj(g.w_beta, d_x_.ptr, d_beta_.ptr, T);
         linear_proj(g.w_decay, d_x_.ptr, d_decay_.ptr, T);
         linear_proj(g.wo_gate, d_x_.ptr, d_ogate_.ptr, T);
-        gdp_recurrence_batch_kernel<<<kGdpHeads, 256, 0, stream_>>>(
-            g.memory.ptr, g.history.ptr, d_qkv_.ptr, g.taps.ptr,
-            d_beta_.ptr, d_decay_.ptr, g.a_log.ptr, g.dt_bias.ptr,
-            d_ogate_.ptr, g.o_norm.ptr, d_gout_.ptr, T,
-            g.snap_mem.ptr, g.snap_hist.ptr, save_snaps);
+        if (T > 1U && !save_snaps) {
+            constexpr unsigned kTile = 256U;
+            const unsigned tile_n = std::min(T, kTile);
+            d_g_x_.ensure(std::size_t(tile_n) * kGdpHeads * kGdpW);
+            for (unsigned off = 0U; off < T; off += kTile) {
+                const unsigned cur = std::min(kTile, T - off);
+                const float *qkv_p = d_qkv_.ptr + std::size_t(off) * kGdpHeads * kGdpW;
+                const float *beta_p = d_beta_.ptr + std::size_t(off) * kGdpHeads * kGdpR;
+                const float *decay_p = d_decay_.ptr + std::size_t(off) * kGdpHeads;
+                const float *gate_p = d_ogate_.ptr + std::size_t(off) * kGdpHeads * kGdpV;
+                float *out_p = d_gout_.ptr + std::size_t(off) * kGdpHeads * kGdpV;
+                gdp_conv_norm_batch_kernel<<<dim3(kGdpHeads, cur), 128, 0, stream_>>>(
+                    qkv_p, g.history.ptr, g.taps.ptr, d_g_x_.ptr, cur);
+                gdp_update_history_batch_kernel<<<(kGdpHeads * kGdpW + 255U) / 256U, 256, 0, stream_>>>(
+                    qkv_p, g.history.ptr, cur);
+                gdp_state_batch_kernel<<<dim3(kGdpHeads, kGdpV / 4), 128, 0, stream_>>>(
+                    g.memory.ptr, d_g_x_.ptr, beta_p, decay_p, g.a_log.ptr, g.dt_bias.ptr,
+                    gate_p, out_p, cur);
+            }
+            gdp_rms_norm_batch_kernel<<<dim3(kGdpHeads, (T + 3U) / 4U), 128, 0, stream_>>>(
+                d_gout_.ptr, g.o_norm.ptr, T);
+        } else {
+            gdp_recurrence_batch_kernel<<<kGdpHeads, 256, 0, stream_>>>(
+                g.memory.ptr, g.history.ptr, d_qkv_.ptr, g.taps.ptr,
+                d_beta_.ptr, d_decay_.ptr, g.a_log.ptr, g.dt_bias.ptr,
+                d_ogate_.ptr, g.o_norm.ptr, d_gout_.ptr, T,
+                g.snap_mem.ptr, g.snap_hist.ptr, save_snaps);
+        }
         linear_proj(g.wo, d_gout_.ptr, d_y_.ptr, T);
     }
 
@@ -2307,8 +2624,8 @@ class FlashFastCudaRunner {
                             d_idx_scores_.ptr, base_pos, q_cnt, max_n_tile, n_end);
                         dsa_topk_batch_kernel<kDsaTop><<<q_cnt, 256, 0, stream_>>>(
                             d_idx_scores_.ptr, d_idx_ids_.ptr, base_pos, n_end);
-                        const dim3 a_grid(kDsaHeads, q_cnt);
-                        dsa_attend_selected_batch_kernel<<<a_grid, 256, std::size_t(kDsaTop) * sizeof(float), stream_>>>(
+                        const dim3 a_grid(kDsaHeads / 4U, q_cnt);
+                        dsa_attend_selected_batch_h4_kernel<<<a_grid, 256, 4U * std::size_t(kDsaTop) * sizeof(float), stream_>>>(
                             d.kv.ptr, d.kv_scales.ptr, d_idx_ids_.ptr,
                             d_q_.ptr + std::size_t(t0) * 8192U,
                             d_att_out_.ptr + std::size_t(t0) * 8192U, kDsaTop);
@@ -2402,33 +2719,44 @@ class FlashFastCudaRunner {
                                            total_routes * sizeof(unsigned),
                                            cudaMemcpyDeviceToHost, stream_));
                 gpu::check(cudaStreamSynchronize(stream_));
+                const auto th_sync = std::chrono::steady_clock::now();
+                prof_mh_sync_s_ += std::chrono::duration<double>(th_sync - th0).count();
 
                 // Build unique sorted expert list & flat contiguous assignment arrays
-                // (1 single H2D upload per layer instead of 512 tiny uploads!)
-                std::array<std::vector<unsigned>, kExperts> exp_tok, exp_slot;
+                // via zero-alloc counting sort (1 H2D upload each instead of 512 tiny uploads!)
+                exp_cnt_.fill(0U);
+                for (std::size_t sidx = 0; sidx < total_routes; ++sidx)
+                    ++exp_cnt_[h_route_ids_[sidx]];
                 h_union_.clear();
-                for (unsigned t = 0; t < T; ++t) {
-                    for (unsigned k = 0; k < kTopK; ++k) {
-                        const unsigned sidx = t * kTopK + k;
-                        const unsigned eid = h_route_ids_[sidx];
-                        if (exp_tok[eid].empty())
-                            h_union_.push_back(eid);
-                        exp_tok[eid].push_back(t);
-                        exp_slot[eid].push_back(sidx);
+                unsigned running = 0U;
+                for (unsigned eid = 0U; eid < kExperts; ++eid) {
+                    const unsigned c = exp_cnt_[eid];
+                    if (c) {
+                        h_union_.push_back(eid);
+                        exp_off_[eid] = running;
+                        exp_cur_[eid] = running;
+                        running += c;
                     }
                 }
-                std::sort(h_union_.begin(), h_union_.end());
-                h_row_idx_.clear();
-                h_slot_idx_.clear();
-                std::array<unsigned, kExperts> exp_off{}, exp_cnt{};
-                for (unsigned eid : h_union_) {
-                    exp_off[eid] = unsigned(h_row_idx_.size());
-                    exp_cnt[eid] = unsigned(exp_tok[eid].size());
-                    h_row_idx_.insert(h_row_idx_.end(), exp_tok[eid].begin(), exp_tok[eid].end());
-                    h_slot_idx_.insert(h_slot_idx_.end(), exp_slot[eid].begin(), exp_slot[eid].end());
+                h_row_idx_.resize(total_routes);
+                h_slot_idx_.resize(total_routes);
+                for (unsigned t = 0; t < T; ++t) {
+                    const unsigned base = t * kTopK;
+                    for (unsigned k = 0; k < kTopK; ++k) {
+                        const unsigned sidx = base + k;
+                        const unsigned eid = h_route_ids_[sidx];
+                        const unsigned dst = exp_cur_[eid]++;
+                        h_row_idx_[dst] = t;
+                        h_slot_idx_[dst] = sidx;
+                    }
                 }
+                const auto th_bkt = std::chrono::steady_clock::now();
+                prof_mh_bucket_s_ += std::chrono::duration<double>(th_bkt - th_sync).count();
+
                 d_row_idx_.upload(h_row_idx_.data(), h_row_idx_.size(), stream_);
                 d_slot_idx_.upload(h_slot_idx_.data(), h_slot_idx_.size(), stream_);
+                const auto th_h2d = std::chrono::steady_clock::now();
+                prof_mh_h2d_s_ += std::chrono::duration<double>(th_h2d - th_bkt).count();
 
                 // Pre-allocate dequantized BF16 expert scratch once (21 MiB W1/W2)
                 d_exp_w_bf16_.ensure(std::size_t(kHidden) * kLatent);
@@ -2452,18 +2780,20 @@ class FlashFastCudaRunner {
                     }
                 }
                 {
-                    std::vector<unsigned> hot = h_union_;
-                    const std::size_t keep = std::min<std::size_t>(hot.size(), 64U);
-                    std::partial_sort(hot.begin(), hot.begin() + keep, hot.end(),
-                                      [&](unsigned a, unsigned b) { return exp_cnt[a] > exp_cnt[b]; });
-                    hot.resize(keep);
-                    std::sort(hot.begin(), hot.end());
+                    h_hot_.assign(h_union_.begin(), h_union_.end());
+                    const std::size_t keep = std::min<std::size_t>(h_hot_.size(), 64U);
+                    std::partial_sort(h_hot_.begin(), h_hot_.begin() + keep, h_hot_.end(),
+                                      [&](unsigned a, unsigned b) { return exp_cnt_[a] > exp_cnt_[b]; });
+                    h_hot_.resize(keep);
+                    std::sort(h_hot_.begin(), h_hot_.end());
                     auto &dst_hot = ts_last_hot_[ts_slot];
                     dst_hot.resize(keep);
                     for (std::size_t i = 0; i < keep; ++i)
-                        dst_hot[i] = int32_t(hot[i]);
+                        dst_hot[i] = int32_t(h_hot_[i]);
                 }
-                prof_moe_host_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - th0).count();
+                const auto th_end = std::chrono::steady_clock::now();
+                prof_mh_pf_s_ += std::chrono::duration<double>(th_end - th_h2d).count();
+                prof_moe_host_s_ += std::chrono::duration<double>(th_end - th0).count();
 
                 // Resolve active expert slots in TierStream-holdable groups.
                 // Note: pass remaining union (up to max_grp); halve only within this layer if refused.
@@ -2501,8 +2831,8 @@ class FlashFastCudaRunner {
                     const auto tg0 = std::chrono::steady_clock::now();
                     for (std::size_t ui = 0; ui < taken; ++ui) {
                         const unsigned eid = h_union_[pos + ui];
-                        const unsigned n_rows = exp_cnt[eid];
-                        const unsigned off = exp_off[eid];
+                        const unsigned n_rows = exp_cnt_[eid];
+                        const unsigned off = exp_off_[eid];
                         const unsigned *toks_p = d_row_idx_.ptr + off;
                         const unsigned *slots_p = d_slot_idx_.ptr + off;
 
@@ -2770,6 +3100,7 @@ class FlashFastCudaRunner {
         prof_ts_wait_s_ = prof_moe_gpu_s_ = prof_dense_s_ = 0.0;
         prof_emb_s_ = prof_gdp_s_ = prof_dsa_s_ = 0.0;
         prof_ffn_s_ = prof_moe_proj_s_ = prof_moe_host_s_ = 0.0;
+        prof_mh_sync_s_ = prof_mh_bucket_s_ = prof_mh_h2d_s_ = prof_mh_pf_s_ = 0.0;
         prof_prefetch_calls_ = prof_prefetch_units_ = 0;
     }
     void print_prof(const char *tag) const {
@@ -2777,7 +3108,11 @@ class FlashFastCudaRunner {
         std::cerr << "prof[" << tag << "] ts_wait=" << prof_ts_wait_s_
                   << "s moe_gpu=" << prof_moe_gpu_s_
                   << "s moe_host=" << prof_moe_host_s_
-                  << "s dense=" << prof_dense_s_
+                  << "s (sync=" << prof_mh_sync_s_
+                  << "s bkt=" << prof_mh_bucket_s_
+                  << "s h2d=" << prof_mh_h2d_s_
+                  << "s pf=" << prof_mh_pf_s_
+                  << "s) dense=" << prof_dense_s_
                   << "s (emb=" << prof_emb_s_
                   << "s gdp=" << prof_gdp_s_
                   << "s dsa=" << prof_dsa_s_
