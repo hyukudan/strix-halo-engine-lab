@@ -246,6 +246,8 @@ struct ApiConfig {
     bool float_sampling_parameters = false;
     bool strict_context_limit = false;
     bool strict_request_json = false;
+    // Optional loaded steering/abliteration sidecar (false = OFF, default preserves EXACT bits).
+    bool steering_loaded = false;
     // Existing compact chat envelope conventions, selected only by an adopter.
     bool compact_chat_envelope = false;
     std::string chat_id_prefix = "chatcmpl-";
