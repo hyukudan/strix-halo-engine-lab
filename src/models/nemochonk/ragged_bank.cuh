@@ -1,0 +1,402 @@
+#pragma once
+// Lossless ragged dead-neuron MoE bank for NemoChonk-Flash-422B (planar MXFP4+E8M0).
+// Wraps strix::moe::ragged::CompactLayer with exact HIP/CUDA kernels matching
+// strix::exec::gpu_rows::matvec<Layout::planar> (including clamped squared-ReLU).
+#include "strix/exec/gpu_rows.cuh"
+#include "strix/moe/ragged_compact.hpp"
+
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace strix::nemochonk::ragged_bank {
+
+namespace gpu = exec::gpu_rows;
+namespace rc = moe::ragged;
+
+static constexpr int kBlockRowsW1 = 4;
+static constexpr int kBlockRowsW2 = 8;
+
+__device__ __forceinline__ float warp_sum32(float v) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_xor(v, offset, 32);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float dev_e2m1(std::uint32_t nib) {
+    static constexpr float kLut[16] = {
+        0.0F, 0.5F, 1.0F, 1.5F, 2.0F, 3.0F, 4.0F, 6.0F,
+        -0.0F, -0.5F, -1.0F, -1.5F, -2.0F, -3.0F, -4.0F, -6.0F};
+    return kLut[nib & 0xFU];
+}
+
+__device__ __forceinline__ float dev_e8m0(std::uint8_t e) {
+    if (e == 0U) return 0.0F;
+    return __uint_as_float(std::uint32_t(e) << 23);
+}
+
+// Computes h[k] = clamp_relu2(dot(w1[e, k, :], x[:])) for surviving k in [0, alive_count).
+__global__ void k_w1_compacted(rc::CompactLayerView view,
+                               std::uint32_t expert_id,
+                               const float* __restrict__ x,
+                               float* __restrict__ h,
+                               float clamp) {
+    extern __shared__ float s_x[];
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const std::uint32_t L = view.geom.latent;
+    const std::uint32_t G = view.geom.group_size;
+
+    for (std::uint32_t i = tid; i < L; i += blockDim.x) {
+        s_x[i] = x[i];
+    }
+    __syncthreads();
+
+    const rc::ExpertMeta m = view.meta[expert_id];
+    const std::uint32_t k = blockIdx.x * kBlockRowsW1 + warp;
+    if (k >= m.alive_count) return;
+
+    const std::uint32_t w1_w_row_u32 = L / 8; // L/2 bytes = L/8 uint32
+    const std::uint32_t w1_s_row_bytes = L / G;
+    const std::uint32_t* w_row = reinterpret_cast<const std::uint32_t*>(
+        view.w1_w + m.w1_w_offset + std::size_t(k) * (L / 2));
+    const std::uint8_t* s_row =
+        view.w1_s + m.w1_s_offset + std::size_t(k) * w1_s_row_bytes;
+
+    float acc = 0.0F;
+    for (std::uint32_t u = lane; u < w1_w_row_u32; u += 32) {
+        const std::uint32_t w = w_row[u];
+        const std::uint32_t col = u * 8;
+        const std::uint32_t g = col / G;
+        const float sc = dev_e8m0(s_row[g]);
+        float part = 0.0F;
+#pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            part += dev_e2m1(w >> (n * 4)) * s_x[col + n];
+        }
+        acc += part * sc;
+    }
+
+    acc = warp_sum32(acc);
+    if (lane == 0) {
+        float v = acc;
+        if (clamp >= 0.0F) {
+            v = fmaxf(v, 0.0F);
+            if (clamp > 0.0F)
+                v = clamp * tanhf(v / clamp);
+            v *= v;
+        }
+        h[k] = v;
+    }
+}
+
+// Computes y[r] = dot(w2[e, r, :], h[:]) for r in [0, L) using verbatim w2 E8M0 scales.
+__global__ void k_w2_compacted(rc::CompactLayerView view,
+                               std::uint32_t expert_id,
+                               const float* __restrict__ h,
+                               float* __restrict__ y) {
+    extern __shared__ std::uint8_t smem[];
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const rc::ExpertMeta m = view.meta[expert_id];
+    const std::uint32_t alive = m.alive_count;
+    const std::uint32_t padded = m.padded_count;
+    const std::uint32_t H = view.geom.hidden;
+    const std::uint32_t L = view.geom.latent;
+    const std::uint32_t G = view.geom.group_size;
+
+    float* s_h = reinterpret_cast<float*>(smem);
+    std::uint8_t* s_grp = smem + std::size_t(padded) * sizeof(float);
+
+    const std::uint16_t* aidx = view.alive_idx + m.alive_offset;
+    for (std::uint32_t k = tid; k < alive; k += blockDim.x) {
+        s_h[k] = h[k];
+        s_grp[k] = static_cast<std::uint8_t>(aidx[k] / G);
+    }
+    for (std::uint32_t k = alive + tid; k < padded; k += blockDim.x) {
+        s_h[k] = 0.0F;
+        s_grp[k] = 0U;
+    }
+    __syncthreads();
+
+    const std::uint32_t r = blockIdx.x * kBlockRowsW2 + warp;
+    if (r >= L) return;
+
+    const std::uint32_t row_bytes = padded / 2;
+    const std::uint32_t n_u32 = padded / 8; // padded is multiple of 32
+    const std::uint32_t* w_row_u32 = reinterpret_cast<const std::uint32_t*>(
+        view.w2_w + m.w2_w_offset + std::size_t(r) * row_bytes);
+    const std::uint8_t* s_row =
+        view.w2_s + m.w2_s_offset + std::size_t(r) * (H / G);
+
+    float acc = 0.0F;
+    for (std::uint32_t u = lane; u < n_u32; u += 32) {
+        const std::uint32_t w = w_row_u32[u];
+        const std::uint32_t k0 = u * 8;
+        std::uint64_t g8;
+        std::memcpy(&g8, s_grp + k0, sizeof(g8));
+#pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            const std::uint8_t g = static_cast<std::uint8_t>((g8 >> (n * 8)) & 0xFFU);
+            const float sc = dev_e8m0(s_row[g]);
+            acc += (dev_e2m1(w >> (n * 4)) * sc) * s_h[k0 + n];
+        }
+    }
+
+    acc = warp_sum32(acc);
+    if (lane == 0) {
+        y[r] = acc;
+    }
+}
+
+struct DeviceCompactLayer {
+    rc::Geometry geom{};
+    std::unique_ptr<gpu::Buffer<rc::ExpertMeta>> meta;
+    std::unique_ptr<gpu::Buffer<std::uint16_t>> alive_idx;
+    std::unique_ptr<gpu::Buffer<std::uint8_t>> w1_w;
+    std::unique_ptr<gpu::Buffer<std::uint8_t>> w1_s;
+    std::unique_ptr<gpu::Buffer<std::uint8_t>> w2_w;
+    std::unique_ptr<gpu::Buffer<std::uint8_t>> w2_s;
+    std::vector<std::uint32_t> padded_counts;
+    std::uint64_t orig_bytes = 0;
+    std::uint64_t compact_bytes = 0;
+    std::uint64_t total_alive = 0;
+    std::uint64_t total_neurons = 0;
+
+    rc::CompactLayerView view() const {
+        rc::CompactLayerView v;
+        v.geom = geom;
+        v.meta = meta->p;
+        v.alive_idx = alive_idx->p;
+        v.w1_w = w1_w->p;
+        v.w1_s = w1_s->p;
+        v.w2_w = w2_w->p;
+        v.w2_s = w2_s->p;
+        return v;
+    }
+
+    void run_expert(std::uint32_t expert_id, const float* input, float* act, float* out,
+                    float clamp, gpu::Queue queue = {}) const {
+        if (expert_id >= geom.n_experts)
+            throw std::out_of_range("ragged expert id");
+        const std::uint32_t padded = padded_counts[expert_id];
+        if (padded == 0) {
+            gpu::check(
+#ifdef __HIPCC__
+                hipMemsetAsync(out, 0, std::size_t(geom.latent) * sizeof(float), queue)
+#else
+                cudaMemsetAsync(out, 0, std::size_t(geom.latent) * sizeof(float), queue)
+#endif
+            );
+            return;
+        }
+        const rc::CompactLayerView v = view();
+        const int blocks_w1 = int((padded + kBlockRowsW1 - 1) / kBlockRowsW1);
+        const std::size_t smem_w1 = std::size_t(geom.latent) * sizeof(float);
+        k_w1_compacted<<<blocks_w1, kBlockRowsW1 * 32, smem_w1, queue>>>(v, expert_id, input, act, clamp);
+
+        const int blocks_w2 = int((geom.latent + kBlockRowsW2 - 1) / kBlockRowsW2);
+        const std::size_t smem_w2 = std::size_t(padded) * (sizeof(float) + sizeof(std::uint8_t));
+        k_w2_compacted<<<blocks_w2, kBlockRowsW2 * 32, smem_w2, queue>>>(v, expert_id, act, out);
+    }
+};
+
+// Reads a planar moe-XX.bin file from local NVMe into a temporary host buffer,
+// compacts it losslessly with strix::moe::ragged::compact_layer, uploads the
+// compact arrays to GPU/UMA, and immediately frees the raw buffer.
+inline std::unique_ptr<DeviceCompactLayer> load_and_compact(const rc::Geometry& geom,
+                                                            const std::string& path,
+                                                            std::uint32_t n_threads = 0) {
+    const std::size_t expected = geom.layer_bytes_orig();
+    std::vector<std::uint8_t> raw(expected);
+    std::ifstream f(path, std::ios::binary);
+    if (!f)
+        throw std::runtime_error("ragged_bank: cannot open " + path);
+    f.read(reinterpret_cast<char*>(raw.data()), std::streamsize(expected));
+    if (std::size_t(f.gcount()) != expected)
+        throw std::runtime_error("ragged_bank: short read on " + path);
+    f.close();
+
+    rc::CompactLayer host = rc::compact_layer(geom, raw.data(), n_threads);
+    // Release raw buffer before allocating device/UMA copies to minimize peak memory on UMA.
+    raw.clear();
+    raw.shrink_to_fit();
+
+    auto dev = std::make_unique<DeviceCompactLayer>();
+    dev->geom = geom;
+    dev->orig_bytes = expected;
+    dev->compact_bytes = host.total_bytes();
+    dev->total_alive = host.total_alive_neurons();
+    dev->total_neurons = std::uint64_t(geom.n_experts) * geom.hidden;
+    dev->padded_counts.resize(geom.n_experts);
+    for (std::uint32_t e = 0; e < geom.n_experts; ++e)
+        dev->padded_counts[e] = host.meta[e].padded_count;
+
+    dev->meta = std::make_unique<gpu::Buffer<rc::ExpertMeta>>(std::span<const rc::ExpertMeta>(host.meta));
+    dev->alive_idx = std::make_unique<gpu::Buffer<std::uint16_t>>(
+        host.alive_idx.empty() ? std::span<const std::uint16_t>() : std::span<const std::uint16_t>(host.alive_idx));
+    dev->w1_w = std::make_unique<gpu::Buffer<std::uint8_t>>(std::span<const std::uint8_t>(host.w1_w));
+    dev->w1_s = std::make_unique<gpu::Buffer<std::uint8_t>>(std::span<const std::uint8_t>(host.w1_s));
+    dev->w2_w = std::make_unique<gpu::Buffer<std::uint8_t>>(std::span<const std::uint8_t>(host.w2_w));
+    dev->w2_s = std::make_unique<gpu::Buffer<std::uint8_t>>(std::span<const std::uint8_t>(host.w2_s));
+    return dev;
+}
+
+// Holds compacted layers [0, compact_count) resident in GPU/UMA, and stores
+// file paths for all layers [0, total_layers) so uncompacted layers stream
+// on-demand from local NVMe via pread with zero RSS bloat.
+struct RaggedExpertBank {
+    rc::Geometry geom{};
+    std::vector<std::string> paths;
+    std::vector<std::unique_ptr<DeviceCompactLayer>> compact_layers;
+    std::uint64_t total_orig_bytes = 0;
+    std::uint64_t total_compact_bytes = 0;
+    double compact_seconds = 0.0;
+
+    void load(const rc::Geometry& g, const std::vector<std::string>& layer_paths,
+              unsigned max_compact_layers, bool verbose = true) {
+        geom = g;
+        paths = layer_paths;
+        const unsigned n_compact = std::min<unsigned>(max_compact_layers, unsigned(paths.size()));
+        compact_layers.resize(n_compact);
+        const auto t0 = std::chrono::steady_clock::now();
+        for (unsigned i = 0; i < n_compact; ++i) {
+            const auto li0 = std::chrono::steady_clock::now();
+            compact_layers[i] = load_and_compact(geom, paths[i], 0);
+            const auto& cl = *compact_layers[i];
+            total_orig_bytes += cl.orig_bytes;
+            total_compact_bytes += cl.compact_bytes;
+            const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - li0).count();
+            if (verbose) {
+                const double gib = 1024.0 * 1024.0 * 1024.0;
+                const double alive_pct = 100.0 * double(cl.total_alive) / double(cl.total_neurons);
+                std::fprintf(stderr,
+                             "ragged-compact layer %02u: %.3f -> %.3f GiB (-%.3f GiB, alive %.2f%%, %.2fs)\n",
+                             i, double(cl.orig_bytes) / gib, double(cl.compact_bytes) / gib,
+                             double(cl.orig_bytes - cl.compact_bytes) / gib, alive_pct, sec);
+            }
+        }
+        compact_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (verbose && n_compact > 0) {
+            const double gib = 1024.0 * 1024.0 * 1024.0;
+            std::fprintf(stderr,
+                         "ragged-compact TOTAL (%u/%zu layers): %.3f -> %.3f GiB (saved %.3f GiB, %.2fs)\n",
+                         n_compact, paths.size(), double(total_orig_bytes) / gib,
+                         double(total_compact_bytes) / gib,
+                         double(total_orig_bytes - total_compact_bytes) / gib, compact_seconds);
+        }
+    }
+
+    bool is_compacted(unsigned slot) const {
+        return slot < compact_layers.size() && compact_layers[slot] != nullptr;
+    }
+
+    void read_raw_expert(unsigned slot, unsigned id, std::vector<std::uint8_t>& out) const {
+        const std::size_t stride = geom.expert_stride_orig();
+        out.resize(stride);
+        std::ifstream f(paths.at(slot), std::ios::binary);
+        if (!f)
+            throw std::runtime_error("ragged_bank: cannot open " + paths.at(slot));
+        f.seekg(std::streamoff(std::uint64_t(id) * stride));
+        f.read(reinterpret_cast<char*>(out.data()), std::streamsize(stride));
+        if (std::size_t(f.gcount()) != stride)
+            throw std::runtime_error("ragged_bank: short expert read " + paths.at(slot));
+    }
+
+    // Run a single routed row using compacted kernels for slot < compact_layers.size(),
+    // or local NVMe raw planar read + gpu_rows::device_expert otherwise.
+    gpu::Vec mixture_row(unsigned slot, gpu::Row logits, gpu::Row bias, unsigned k, float scale,
+                         gpu::Row z, unsigned hidden, float clamp, gpu::Layout layout,
+                         gpu::RouteWork& w) const {
+        if (!is_compacted(slot)) {
+            std::vector<std::uint8_t> raw;
+            return gpu::mixture(logits, bias, k, scale, z, hidden, clamp, layout,
+                                [&](unsigned id) -> std::span<const std::uint8_t> {
+                                    read_raw_expert(slot, id, raw);
+                                    return raw;
+                                },
+                                &w);
+        }
+        const auto& cl = *compact_layers[slot];
+        const unsigned n = unsigned(z.size());
+        w.logits.put(logits);
+        w.bias.put(bias);
+        w.input.put(z);
+        gpu::route<<<1, 1>>>(w.logits.p, w.bias.p, unsigned(logits.size()), k, w.ids.p, w.weights.p);
+        const auto order = w.ids.get();
+        for (unsigned i = 0; i < k; ++i) {
+            cl.run_expert(order[i], w.input.p, w.act.p, w.slots.p + std::size_t(i) * n, clamp);
+        }
+        w.result.zero();
+        for (unsigned i = 0; i < k; ++i) {
+            gpu::accumulate<<<(n + 255) / 256, 256>>>(w.result.p, w.slots.p + std::size_t(i) * n, n, scale,
+                                                      w.weights.p, i);
+        }
+        return w.result.get();
+    }
+
+    // Run a multi-row sweep using compacted kernels for slot < compact_layers.size(),
+    // or local NVMe raw planar reads otherwise.
+    std::vector<gpu::Vec> mixture_sweep(unsigned slot, std::span<const gpu::Routing> rows,
+                                        std::span<const gpu::Vec> z, float scale, unsigned hidden,
+                                        float clamp, gpu::Layout layout) const {
+        if (!is_compacted(slot)) {
+            std::vector<std::uint8_t> raw;
+            return gpu::mixture_sweep(rows, z, scale, hidden, clamp, layout,
+                                      [&](unsigned id) -> std::span<const std::uint8_t> {
+                                          read_raw_expert(slot, id, raw);
+                                          return raw;
+                                      });
+        }
+        const auto& cl = *compact_layers[slot];
+        const std::size_t k = rows[0].ids.size(), width = z[0].size();
+        std::vector<unsigned> order;
+        for (std::size_t r = 0; r < rows.size(); ++r)
+            order.insert(order.end(), rows[r].ids.begin(), rows[r].ids.end());
+        std::sort(order.begin(), order.end());
+        order.erase(std::unique(order.begin(), order.end()), order.end());
+
+        std::vector<gpu::Vec> part(rows.size() * k);
+        gpu::Buffer<> y(width), input(width), act(hidden);
+        for (unsigned id : order) {
+            for (std::size_t r = 0; r < rows.size(); ++r) {
+                for (std::size_t i = 0; i < k; ++i) {
+                    if (rows[r].ids[i] != id) continue;
+                    input.put(z[r]);
+                    cl.run_expert(id, input.p, act.p, y.p, clamp);
+                    part[r * k + i] = y.get();
+                }
+            }
+        }
+        std::vector<gpu::Vec> result;
+        result.reserve(rows.size());
+        gpu::Scratch<> sum_buf, w_buf;
+        for (std::size_t r = 0; r < rows.size(); ++r) {
+            sum_buf.zero(width);
+            float* sum_p = sum_buf.buf->p;
+            float* w_p = w_buf.put(rows[r].weights);
+            for (std::size_t i = 0; i < k; ++i) {
+                y.put(part[r * k + i]);
+                gpu::accumulate<<<(width + 255) / 256, 256>>>(sum_p, y.p, unsigned(width), scale, w_p,
+                                                              unsigned(i));
+            }
+            result.push_back(sum_buf.get(width));
+        }
+        return result;
+    }
+};
+
+} // namespace strix::nemochonk::ragged_bank

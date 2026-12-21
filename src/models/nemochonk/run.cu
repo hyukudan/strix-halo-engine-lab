@@ -1,5 +1,6 @@
 #include "gguf_nano_adapter.cuh"
 #include "nemochonk/reference.hpp"
+#include "ragged_bank.cuh"
 #include "strix/core/profile_name.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/exec/gpu_rows.cuh"
@@ -56,6 +57,7 @@ struct Runner : Reference {
 #else
     std::string dir;
 #endif
+    std::unique_ptr<ragged_bank::RaggedExpertBank> ragged;
     mutable gpu::NormWork norm_work;
     gpu::RouteWork work{contract.experts, contract.top_k, contract.latent, contract.hidden};
     attn::IndexerSharing ledger;
@@ -225,6 +227,12 @@ struct Runner : Reference {
     Vec moe_row(const std::string &p, unsigned slot, Row x, Row shortcut) {
         Row routed = shortcut.empty() ? x : shortcut;
         auto z = mat(p + "routed_expert_down_proj", routed, 1536);
+        if (ragged) {
+            auto mixed = ragged->mixture_row(slot, mat(p + "gate", routed, 512),
+                                             w.dense(p + "router_biases", {512}, "F32"), contract.top_k,
+                                             contract.scale, z, contract.hidden, contract.clamp, layout, work);
+            return combine(p, x, mixed);
+        }
         auto mix = [&](auto &&fetch) {
             return gpu::mixture(mat(p + "gate", routed, 512), w.dense(p + "router_biases", {512}, "F32"),
                                 contract.top_k, contract.scale, z, contract.hidden, contract.clamp, layout,
@@ -357,6 +365,10 @@ struct Runner : Reference {
                            std::span<const Vec> z) {
         if (count_cold)
             gpu::first_use_cold(routing, [&](unsigned id) { return present(slot, id); }, std::span(cold));
+        if (ragged) {
+            return ragged->mixture_sweep(slot, routing, z, contract.scale, contract.hidden, contract.clamp,
+                                         layout);
+        }
         auto run = [&](auto &&bank) {
             return gpu::mixture_sweep(routing, z, contract.scale, contract.hidden, contract.clamp, layout,
                                       bank);
@@ -605,6 +617,8 @@ int main(int argc, char **argv) try {
     [[maybe_unused]] unsigned pair_wait = 180;
     std::string root, experts, prompt, probe;
     bool mtp_probe = false, chat = false, probability = false;
+    bool use_ragged = false;
+    unsigned ragged_layers = 16;
     unsigned count = 1, depth = 3;
     // Every schedule below keeps the tokens of the serial full-head path, so
     // each tier admits all of them. The tier only chooses the defaults.
@@ -645,6 +659,10 @@ int main(int argc, char **argv) try {
             (arg == "--serial-rows" ? serial : arg == "--digest" ? digest : stats) = true;
             continue;
         }
+        if (arg == "--ragged-compact") {
+            use_ragged = true;
+            continue;
+        }
         if (arg == "--screened-lm-head" || arg == "--full-lm-head") {
             screened = arg == "--screened-lm-head";
             continue;
@@ -672,6 +690,10 @@ int main(int argc, char **argv) try {
             depth = number(value, 1, spec::DraftBudget::Cutter::max_rows - 1);
         else if (arg == "--experts-dir")
             experts = value;
+        else if (arg == "--ragged-layers") {
+            ragged_layers = number(value, 1, 37);
+            use_ragged = true;
+        }
 #ifdef STRIX_ROW_TIERSTREAM
         else if (arg == "--weight-dirs")
             options.dirs = value;
@@ -772,14 +794,50 @@ int main(int argc, char **argv) try {
     auto descriptor = [](std::string path) {
         return std::filesystem::is_directory(path) ? path + "/desc.json" : path;
     };
+    using LoadClock = std::chrono::steady_clock;
+    const auto load_t0 = LoadClock::now();
     Runner model(root, cap);
+    if (use_ragged) {
+        if (experts.empty())
+            throw std::invalid_argument("--ragged-compact requires --experts-dir");
+        if (paired)
+            throw std::invalid_argument("--ragged-compact does not support --ep2-rank yet");
+        const auto desc_path = descriptor(experts);
+        model.validate(desc_path, contract.experts);
+        if (model.layout != gpu::Layout::planar)
+            throw std::invalid_argument("--ragged-compact requires planar x-nemochonk-mxfp4-e8m0 experts");
+        auto desc_doc = load(desc_path);
+        const auto &sources = field(desc_doc, "sources").as_array();
+        std::vector<std::string> layer_paths;
+        layer_paths.reserve(sources.size());
+        for (const auto &src : sources)
+            layer_paths.push_back(field(src, "path").as_string());
+        moe::ragged::Geometry geom;
+        geom.hidden = contract.hidden;
+        geom.latent = contract.latent;
+        geom.n_experts = contract.experts;
+        geom.group_size = 32;
+        geom.align_pad = 32;
+        model.ragged = std::make_unique<ragged_bank::RaggedExpertBank>();
+        model.ragged->load(geom, layer_paths, ragged_layers, true);
+        // Reserve enough projection cache for the dense trunk without squeezing UMA.
+        const size_t trunk_bytes = model.trunk();
+#ifdef STRIX_ROW_TIERSTREAM
+        const size_t avail = gpu::available_host();
+        device = std::min<size_t>(vram ? size_t(vram * gib) - state : trunk_bytes,
+                                  avail > 4 * gib ? std::min(trunk_bytes, avail - 4 * gib) : trunk_bytes);
+#else
+        device = vram ? std::min(size_t(vram * gib) - state, trunk_bytes) : trunk_bytes;
+#endif
+        host = 0;
+    }
 #ifdef STRIX_ROW_TIERSTREAM
     if (experts.empty() && (!options.seed.empty() || !options.save.empty() || !options.dirs.empty() ||
                             options.pinned != TS_BUDGET_AUTO || hit_graphs || paired))
         throw std::invalid_argument("TierStream options require --experts-dir");
     std::vector<std::string> paths;
     gpu::TierSplit split{};
-    if (!experts.empty()) {
+    if (!experts.empty() && !use_ragged) {
 #ifdef __HIPCC__
         // Two rank-local descriptors can share one UMA device for EP2 validation.
         if (auto separator = experts.find(';'); separator != std::string::npos) {
@@ -892,7 +950,7 @@ int main(int argc, char **argv) try {
 #endif
 #else
     auto finish = [&] { model.finish(); };
-    if (!experts.empty()) {
+    if (!experts.empty() && !use_ragged) {
         auto path = descriptor(experts);
         model.validate(path, 512);
         model.dir = std::filesystem::path(path).parent_path().string();
@@ -943,12 +1001,19 @@ int main(int argc, char **argv) try {
     spec::DraftBudget drafts;
     drafts.limit = depth;
     drafts.dynamic = dynamic && depth;
+    const double load_sec = std::chrono::duration<double>(LoadClock::now() - load_t0).count();
+    if (stats)
+        std::cerr << "load time " << load_sec << " s\n";
     gpu::Ids output;
     Vec h;
+    const auto pf_t0 = LoadClock::now();
+    double pf_sec = 0.0, dec_sec = 0.0;
     if (serial) {
         for (auto id : ids)
             h = model.target(id);
+        pf_sec = std::chrono::duration<double>(LoadClock::now() - pf_t0).count();
         model.mark(h);
+        const auto dec_t0 = LoadClock::now();
         output = gpu::greedy(
             h, count, stop, depth,
             [&](unsigned id) {
@@ -958,6 +1023,7 @@ int main(int argc, char **argv) try {
             },
             [&](const Vec &x, unsigned id) { return model.draft(x, id); },
             [&](Row x) { return model.select(x); }, cursor);
+        dec_sec = std::chrono::duration<double>(LoadClock::now() - dec_t0).count();
     } else {
         // Prompt rows run layer-major. With DG_PREFILL_TRANSIENT=1 each layer
         // holds its sorted expert union once, in borrowed slots. Otherwise a
@@ -974,6 +1040,7 @@ int main(int argc, char **argv) try {
         const std::span<const unsigned> prompt_rows(ids);
         for (size_t at = 0; at < ids.size(); at += tile)
             h = std::move(model.window(prompt_rows.subspan(at, std::min(tile, ids.size() - at)), false).back());
+        pf_sec = std::chrono::duration<double>(LoadClock::now() - pf_t0).count();
         model.hold = false;
         model.mark(h);
         model.count_cold = drafts.dynamic;
@@ -982,6 +1049,7 @@ int main(int argc, char **argv) try {
         std::vector<Vec> pending;
         double pass = 0, wait = 0, drafting = 0;
         unsigned steps = 0;
+        const auto dec_t0 = Clock::now();
         output = gpu::greedy_window(
             h, count, stop,
             [&](std::span<const unsigned> inputs) {
@@ -1016,15 +1084,22 @@ int main(int argc, char **argv) try {
                 return hidden;
             },
             [&](Row x) { return model.pick(x, drafts.dynamic); }, drafts, cursor);
+        dec_sec = seconds(Clock::now() - dec_t0);
     }
     finish();
-    if (stats)
+    if (stats) {
+        const unsigned gen_n = output.size() > 1 ? unsigned(output.size() - 1) : 0U;
+        std::cerr << "timing load " << load_sec << " s prefill " << pf_sec << " s ("
+                  << (pf_sec > 0 ? double(ids.size()) / pf_sec : 0.0) << " tok/s) decode " << dec_sec
+                  << " s (" << (dec_sec > 0 && gen_n ? double(gen_n) / dec_sec : 0.0) << " tok/s, " << gen_n
+                  << " steps after 1st)\n";
         std::cerr << "profile " << (quick ? profile::name(tier) : "exact") << " rows "
                   << (serial ? "serial" : "sweep") << " prompt " << ids.size() << " head "
                   << (screened ? "screened" : "full") << " lookahead " << ahead << " drafts " << depth
                   << (drafts.dynamic ? " dynamic" : " fixed") << " windows " << drafts.windows << " drafted "
                   << drafts.drafted << " accepted " << drafts.accepted << " refused " << drafts.refused
                   << " dropped " << drafts.dropped << "\n";
+    }
     if (digest)
         std::cerr << "hidden digest " << model.digest << "\n";
     for (auto id : output)
