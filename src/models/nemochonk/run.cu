@@ -648,8 +648,8 @@ int main(int argc, char **argv) try {
                 ep_state->plink->exchange_argmax_batch(ids, vals, n);
             };
             hooks.direct_exchange = [ep_state](hipStream_t stream, const std::byte *tx_bytes, std::byte *rx_bytes,
-                                               std::size_t payload_bytes, unsigned layer, bool has_next_moe) -> bool {
-                (void)has_next_moe;
+                                               std::size_t payload_bytes, unsigned layer,
+                                               std::size_t next_payload_bytes) -> bool {
                 auto *direct = ep_state->opened.direct.get();
                 if (!direct || direct->capacity() == 0U) return false;
                 const std::size_t cap = direct->capacity();
@@ -659,11 +659,17 @@ int main(int argc, char **argv) try {
                     const std::size_t next_off = off + max_chunk;
                     if (next_off < payload_bytes)
                         direct->expect_next(std::min(max_chunk, payload_bytes - next_off), 0U);
+                    else if (next_payload_bytes > 0U)
+                        direct->expect_next(std::min(max_chunk, next_payload_bytes), 0U);
                     const dist::ExchangeIdentity eid{1ULL, ep_state->direct_req++, 0x4E393542U, layer};
                     direct->start(stream, tx_bytes + off, len, eid);
                     direct->finish(stream, rx_bytes + off);
                 }
                 return true;
+            };
+            hooks.direct_quiesce = [ep_state](hipStream_t stream) {
+                if (ep_state->opened.direct && ep_state->opened.direct->capacity() > 0U)
+                    ep_state->opened.direct->quiesce(stream);
             };
             hooks.print_stats = [ep_state](std::ostream &os) {
                 if (ep_state->plink)
