@@ -67,6 +67,11 @@ import tempfile
 
 import numpy as np
 
+_GATE_DIR = str(pathlib.Path(__file__).resolve().parent)
+if _GATE_DIR not in sys.path:
+    sys.path.insert(0, _GATE_DIR)
+import tail_rule  # noqa: E402
+
 # FAST "class" rule: the verdict comes from each content class (>= min_rows rows) and the total, each against
 # max(absolute, mean + null_z sd of >= min_nulls null arms); a window only fails the catastrophe guard
 # (KL > max(catastrophic_window_kl, catastrophic_window_null_factor x its mean null KL) or top-1 < catastrophic_window_top1).
@@ -1900,6 +1905,8 @@ def qual(a):
     if diag and manifest is None:
         raise GateError("--trace-diag needs --manifest (flip slots = prompt rows x traced layers)")
     windows, flips, replay, traced = [], [], {}, 0
+    tail_cand, tail_nulls = [], [[] for _ in a.null]
+    tail_available = True
     promotion_lengths = set()
     nonfinite_candidate = []
     free_windows, nonfinite_free = [], []
@@ -2020,6 +2027,12 @@ def qual(a):
         else:
             cls = frozen["class"] if frozen else window_class(case, classes, manifest)
         w = score_window(case, ra, nulls, cls, limits)
+        if tail_available and "gap_r" in ra and all("gap_r" in n for n in nulls):
+            tail_cand.append({"agree": ra["agree"], "margin_ref": ra["gap_r"]})
+            for i, n in enumerate(nulls):
+                tail_nulls[i].append({"agree": n["agree"], "margin_ref": n["gap_r"]})
+        else:
+            tail_available = False
         if r4_frozen is not None:
             w["r4_reference"] = reference
         ref_route = route(a.ref)
@@ -2164,6 +2177,19 @@ def qual(a):
             uncertainty = document_uncertainty(windows, frozen_windows)
             p["document_uncertainty"] = uncertainty
             print(f"DNLL DIAGNOSTIC (document clusters) {json.dumps(uncertainty, sort_keys=True)}")
+        if tail_available and tail_cand:
+            all_kl = np.concatenate([w["_rows"]["kl"] for w in windows])
+            p["kl_q99"] = float(np.quantile(all_kl, 0.99))
+            p["kl_max"] = float(all_kl.max())
+            tv = tail_rule.tail_verdict(tail_cand, tail_nulls)
+            p["tail"] = tv
+            blocking = bool(getattr(a, "tail_blocking", False))
+            label = "TAIL (blocking)" if blocking else "TAIL (reported, not in the exit code)"
+            print(f"{label} {tail_rule.describe(tv, cases)}; KL q99 {p['kl_q99']:.5f}, max {p['kl_max']:.5f}")
+            if blocking:
+                p["checks"]["tail"] = tv["pass"]
+                if not tv["pass"]:
+                    p["state"], p["pass"] = "FAIL", False
     if promotion and len(execution_pairs) != 1:
         raise GateError("promotion needs one reference and candidate execution identity across cases")
     if promotion and p["pass"] and ((a.cand_free and not replay) or (diag and traced != len(windows))):
@@ -2662,6 +2688,7 @@ def main(argv=None):
     q.add_argument("--tier", default="fast", choices=sorted(TIERS), help="acceptance limits: fast (default, "
                    "the FAST gate v2 bars) or turbo (TURBO limits with hard per-window limits)")
     q.add_argument("--allow-null-floor", action="store_true", help="explicitly opt in to relaxed pooled acceptance bars; default keeps absolute FAST limits")
+    q.add_argument("--tail-blocking", action="store_true", help="enforce tail_rule.py confident-flip event check as blocking (default: advisory report only)")
     q.add_argument("--r4-frozen", help="frozen R4 record of the qualification set (r4-freeze): the off-distribution bar "
                    "of the ORIGINAL windows; without it the bar comes from these windows")
     q.add_argument("--r4-sha256", help="independently pinned R4 record digest from qualification intake")

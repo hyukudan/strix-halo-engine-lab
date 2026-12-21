@@ -3,6 +3,7 @@
 #include "strix/cuda/qwen_cohort.hpp"
 #include "strix/cuda/qwen_prefix_plan.hpp"
 #include "strix/levers.hpp"
+#include "qwen_turbo_mode.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -105,6 +106,18 @@ IdentityFields identity_fields(const qwen_prefill::Config& c, std::uint32_t bloc
     put("STRIX_QRTX_DRAFT_BATCH", strix::cuda::qwen_cohort::draft_batch_default() ? "1" : "0");
     const auto* cap = ::strix::levers::raw("STRIX_QRTX_GRAPH_CACHE");
     put("STRIX_QRTX_GRAPH_CACHE", std::to_string(cap ? std::max<unsigned long>(1, std::strtoul(cap, nullptr, 10)) : 512));
+    // Turbo-scope prefill levers (src/cuda/models/qwen/qwen_turbo_mode.hpp): explicit env overrides
+    // take precedence over turbo defaults; record effective values so EXACT/TURBO + override never collides.
+    const bool turbo_prefill = !c.turbo_namespace.empty();
+    for (const auto* name : {"STRIX_QRTX_GDN_FAST_CONV", "STRIX_QRTX_DENSE_LT", "STRIX_QRTX_HC_LT",
+                             "STRIX_QRTX_ROUTE_FAST", "STRIX_QRTX_MOE_MXFP8", "STRIX_QRTX_QSA_IDX_TC",
+                             "STRIX_QRTX_QSA_BLKSC_TC", "STRIX_QRTX_QSA_FA_DENSE"}) {
+        const int ov = qwen_turbo_mode::env_override(name);
+        put(name, (ov >= 0 ? (ov == 1) : turbo_prefill) ? "1" : "0");
+    }
+    const char* gdn_chunk_raw = ::strix::envcfg::text("STRIX_QRTX_GDN_CHUNK");
+    const int gdn_chunk_ov = (gdn_chunk_raw && gdn_chunk_raw[0]) ? std::atoi(gdn_chunk_raw) : -1;
+    put("STRIX_QRTX_GDN_CHUNK", std::to_string(gdn_chunk_ov >= 0 ? gdn_chunk_ov : (turbo_prefill ? 3 : 0)));
     return f;
 }
 
