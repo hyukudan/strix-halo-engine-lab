@@ -914,6 +914,7 @@ __global__ void pack_gdp_taps_only_kernel(const float *__restrict__ tc,
     }
 }
 
+template <unsigned H = 24U>
 struct NanoGdp6Store {
     float *qkv;
     float *beta_hr;
@@ -927,19 +928,19 @@ struct NanoGdp6Store {
         return {16U * (tile0 + i) + c};
     }
     __device__ __forceinline__ void put(const Tile &t, unsigned r, float v) const {
-        constexpr unsigned H = 24U, KD = 128U, VD = 64U, R = 3U, W = 704U;
-        constexpr unsigned kQ = H * 128U;        // 3072
-        constexpr unsigned kK = H * 384U;        // 9216
-        constexpr unsigned kV = H * 192U;        // 4608
-        constexpr unsigned kB = H * 3U;          // 72
-        constexpr unsigned kA = H;               // 24
+        constexpr unsigned KD = 128U, VD = 64U, R = 3U, W = 704U;
+        constexpr unsigned kQ = H * 128U;
+        constexpr unsigned kK = H * 384U;
+        constexpr unsigned kV = H * 192U;
+        constexpr unsigned kB = H * 3U;
+        constexpr unsigned kA = H;
         const unsigned idx = t.o;
         if (idx < kQ) {
             const unsigned h = idx >> 7U;
             const unsigned d = idx & 127U;
             qkv[std::size_t(r) * (H * W) + h * W + d] = v;
         } else if (idx < kQ + kK) {
-            // Nano K layout: [R=3, H=24, 128]
+            // Nano K layout: [R=3, H, 128]
             const unsigned j = idx - kQ;
             const unsigned rh = j >> 7U;
             const unsigned d = j & 127U;
@@ -947,7 +948,7 @@ struct NanoGdp6Store {
             const unsigned h = rh - rr * H;
             qkv[std::size_t(r) * (H * W) + h * W + 128U + rr * KD + d] = v;
         } else if (idx < kQ + kK + kV) {
-            // Nano V layout: [R=3, H=24, 64]
+            // Nano V layout: [R=3, H, 64]
             const unsigned j = idx - (kQ + kK);
             const unsigned rh = j >> 6U;
             const unsigned d = j & 63U;
@@ -955,7 +956,7 @@ struct NanoGdp6Store {
             const unsigned h = rh - rr * H;
             qkv[std::size_t(r) * (H * W) + h * W + 512U + rr * VD + d] = v;
         } else if (idx < kQ + kK + kV + kB) {
-            // Nano beta layout: [R=3, H=24] -> beta_hr[r, H, R]
+            // Nano beta layout: [R=3, H] -> beta_hr[r, H, R]
             const unsigned j = idx - (kQ + kK + kV);
             const unsigned rr = j / H;
             const unsigned h = j - rr * H;
@@ -970,24 +971,30 @@ struct NanoGdp6Store {
     template <class F> __device__ __forceinline__ void run(F &&f) { f(*this); }
 };
 
-template <unsigned Waves> struct NanoGdp6Iu4Cols {
+template <unsigned Waves, unsigned H = 24U> struct NanoGdp6Iu4Cols {
     static constexpr unsigned kWaves = Waves;
+    static constexpr unsigned kTot = H * 772U;
+    static constexpr unsigned kO1 = H * 128U;
+    static constexpr unsigned kO2 = kO1 + H * 384U;
+    static constexpr unsigned kO3 = kO2 + H * 192U;
+    static constexpr unsigned kO4 = kO3 + H * 3U;
+    static constexpr unsigned kO5 = kO4 + H;
     flash_w4a16::Gdp6View v;
     __device__ __forceinline__ flash_w4a16::f16t::ColumnTile tile(unsigned i) const {
         const unsigned o = 16U * (v.tile0 + i);
-        return {nullptr, nullptr, 0U, o < 18528U};
+        return {nullptr, nullptr, 0U, o < kTot};
     }
     using Raw = typename flash_w4a16::RmIu4Cols<Waves>::Raw;
     __device__ __forceinline__ Raw stage_load(unsigned tile, unsigned col, unsigned unit) const {
         const unsigned o0 = 16U * (v.tile0 + tile) + col;
-        const unsigned o = o0 < 18528U ? o0 : 18527U;
+        const unsigned o = o0 < kTot ? o0 : (kTot - 1U);
         unsigned mi = 0, lo = o;
-        if (o < 3072U)       { mi = 0; lo = o; }
-        else if (o < 12288U) { mi = 1; lo = o - 3072U; }
-        else if (o < 16896U) { mi = 2; lo = o - 12288U; }
-        else if (o < 16968U) { mi = 3; lo = o - 16896U; }
-        else if (o < 16992U) { mi = 4; lo = o - 16968U; }
-        else                 { mi = 5; lo = o - 16992U; }
+        if (o < kO1)      { mi = 0; lo = o; }
+        else if (o < kO2) { mi = 1; lo = o - kO1; }
+        else if (o < kO3) { mi = 2; lo = o - kO2; }
+        else if (o < kO4) { mi = 3; lo = o - kO3; }
+        else if (o < kO5) { mi = 4; lo = o - kO4; }
+        else              { mi = 5; lo = o - kO5; }
         return flash_w4a16::RmIu4Cols<Waves>::load(v.w[mi], v.s[mi], v.in, lo, unit);
     }
     __device__ __forceinline__ void stage_decode(const Raw &raw, flash_w4a16::U4 *nb) const {
@@ -1010,27 +1017,33 @@ template <unsigned Waves> struct NanoGdp6Iu4Cols {
     }
 };
 
-template <unsigned TC, unsigned Waves>
+template <unsigned TC, unsigned Waves, unsigned H = 24U>
 __global__ __launch_bounds__(32 * Waves) void nano_gdp6_iu4_x16_kernel(flash_w4a16::Gdp6View v, const _Float16 *xt) {
     __shared__ flash_w4a16::f16t::Storage<TC> lds;
     flash_w4a16::f16t::core<TC>(nullptr, v.in, v.rows,
-                                flash_w4a16::f16t::X16Cols<NanoGdp6Iu4Cols<Waves>>{{v}, xt, v.rows}, lds,
-                                NanoGdp6Store{v.qkv, v.beta, v.decay, v.gate, v.tile0});
+                                flash_w4a16::f16t::X16Cols<NanoGdp6Iu4Cols<Waves, H>>{{v}, xt, v.rows}, lds,
+                                NanoGdp6Store<H>{v.qkv, v.beta, v.decay, v.gate, v.tile0});
 }
 
-inline void enqueue_nano_gdp6_iu4_x16(flash_w4a16::Gdp6View v, const _Float16 *xt, hipStream_t stream) {
+template <unsigned H = 24U>
+inline void enqueue_nano_gdp6_iu4_x16_h(flash_w4a16::Gdp6View v, const _Float16 *xt, hipStream_t stream) {
     constexpr unsigned W = 16U;
-    constexpr unsigned kTiles = 18528U / 16U; // 1158
+    constexpr unsigned kTiles = (H * 772U) / 16U;
     const unsigned gx = (v.rows + 16U * W - 1U) / (16U * W);
     const flash_w4a16::f16t::Plan pl = flash_w4a16::f16t::plan(kTiles, v.rows, true);
     v.tile0 = 0U;
     if (pl.full) {
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (nano_gdp6_iu4_x16_kernel<16U, W>), dim3(pl.full, gx), dim3(32U * W), 0, stream, v, xt);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (nano_gdp6_iu4_x16_kernel<16U, W, H>), dim3(pl.full, gx), dim3(32U * W), 0, stream, v, xt);
     }
     v.tile0 = 16U * pl.full;
-    if (pl.tc == 1U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (nano_gdp6_iu4_x16_kernel<1U, W>), dim3(pl.gy, gx), dim3(32U * W), 0, stream, v, xt);
-    if (pl.tc == 2U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (nano_gdp6_iu4_x16_kernel<2U, W>), dim3(pl.gy, gx), dim3(32U * W), 0, stream, v, xt);
-    if (pl.tc == 4U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (nano_gdp6_iu4_x16_kernel<4U, W>), dim3(pl.gy, gx), dim3(32U * W), 0, stream, v, xt);
+    if (pl.tc == 1U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (nano_gdp6_iu4_x16_kernel<1U, W, H>), dim3(pl.gy, gx), dim3(32U * W), 0, stream, v, xt);
+    if (pl.tc == 2U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (nano_gdp6_iu4_x16_kernel<2U, W, H>), dim3(pl.gy, gx), dim3(32U * W), 0, stream, v, xt);
+    if (pl.tc == 4U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (nano_gdp6_iu4_x16_kernel<4U, W, H>), dim3(pl.gy, gx), dim3(32U * W), 0, stream, v, xt);
+}
+
+inline void enqueue_nano_gdp6_iu4_x16(flash_w4a16::Gdp6View v, const _Float16 *xt, hipStream_t stream, unsigned gdp_heads = 24U) {
+    if (gdp_heads == 12U) enqueue_nano_gdp6_iu4_x16_h<12U>(v, xt, stream);
+    else enqueue_nano_gdp6_iu4_x16_h<24U>(v, xt, stream);
 }
 
 } // namespace strix::nemochonk::nano_hip_pf
