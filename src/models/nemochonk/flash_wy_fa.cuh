@@ -150,26 +150,45 @@ __global__ __launch_bounds__(256) void gdp_wy_prep_kernel(
         }
     }
 
-    // 2. Cumulative log-decay and sigmoid(beta) in thread 0 (overlaps with step 1!)
-    if (tid == 0) {
+    // 2. Warp-parallel cumulative log-decay, sigmoid(beta), and FactorDecay tables (overlaps with step 1!)
+    //    Replaces serial tid==0 loop and ~1,850 per-entry expf() calls with 48 expf() calls total.
+    __shared__ float s_exp_inv[C];
+    if (wid == 0U) {
         const float exp_a_log = expf(log_a[h]);
         const float bias_h = bias[h];
-        float g_acc = 0.0f;
-        for (unsigned t = 0; t < C; ++t) {
+        const unsigned t = lane;
+        float lr = 0.0f;
+        if (t < C) {
             if (t < m_tok) {
                 const unsigned tok = first + t;
                 const float dt = decay[std::size_t(tok) * H + h] + bias_h;
-                const float lr = fmaxf(floor_val, -exp_a_log * (fmaxf(dt, 0.0f) + log1pf(expf(-fabsf(dt)))));
-                g_acc += lr;
-                s_g_tok[t] = g_acc;
+                lr = fmaxf(floor_val, -exp_a_log * (fmaxf(dt, 0.0f) + log1pf(expf(-fabsf(dt)))));
                 const float *bp = beta + (std::size_t(tok) * H + h) * R;
 #pragma unroll
                 for (int r = 0; r < R; ++r) s_beta[t * R + r] = 1.0f / (1.0f + expf(-bp[r]));
             } else {
-                s_g_tok[t] = g_acc;
 #pragma unroll
                 for (int r = 0; r < R; ++r) s_beta[t * R + r] = 0.0f;
             }
+        }
+        // Inclusive prefix sum across lanes 0..15
+        float g = lr;
+#pragma unroll
+        for (unsigned d = 1U; d < C; d <<= 1U) {
+            const float u = __shfl_up(g, d, 32);
+            if (lane >= d) g += u;
+        }
+        const float g_last_w = __shfl(g, static_cast<int>(m_tok - 1U), 32);
+        if (t < C) {
+            if (t >= m_tok) g = g_last_w;
+            s_g_tok[t] = g;
+            const bool bounded = (g_last_w >= -60.0f && g_last_w <= 0.0f);
+            const float eg = (t < m_tok) ? expf(g) : 0.0f;
+            const float einv = (t < m_tok && bounded) ? expf(-g) : 0.0f;
+            s_exp_g[t] = eg;
+            s_exp_inv[t] = einv;
+            s_exp_gm[t] = (t < m_tok) ? (bounded ? (expf(g_last_w) * einv) : expf(g_last_w - g)) : 0.0f;
+            if (t == 0U) ws.gamma_end[std::size_t(h) * n_chunks + ch] = expf(g_last_w);
         }
     }
     __syncthreads();
@@ -197,13 +216,8 @@ __global__ __launch_bounds__(256) void gdp_wy_prep_kernel(
     __syncthreads();
 
     const float g_last = s_g_tok[m_tok - 1U];
+    const bool g_bounded = (g_last >= -60.0f && g_last <= 0.0f);
     const std::size_t hc = std::size_t(h) * n_chunks + ch;
-    if (tid == 0) ws.gamma_end[hc] = expf(g_last);
-    if (tid < C) {
-        s_exp_g[tid] = (tid < m_tok) ? expf(s_g_tok[tid]) : 0.0f;
-        s_exp_gm[tid] = (tid < m_tok) ? expf(g_last - s_g_tok[tid]) : 0.0f;
-    }
-    __syncthreads();
 
     // 3. Compute K*K^T [48x48] (9 tiles of 16x16) and Q*K^T [16x48] (3 tiles of 16x16) using FP16 WMMA!
     //    Total 12 tiles across 8 warps.
@@ -249,8 +263,12 @@ __global__ __launch_bounds__(256) void gdp_wy_prep_kernel(
         const unsigned m_tok_i = m / R;
         float pv = 0.0f;
         if (t < m_tok && m < m_steps && m <= t * R + (R - 1U)) {
-            const float gd = s_g_tok[t] - s_g_tok[m_tok_i];
-            pv = s_qk[idx] * expf(gd);
+            const float gt = s_g_tok[t], gm = s_g_tok[m_tok_i];
+            const float d = (t == m_tok_i) ? 1.0f
+                          : (g_bounded && gt >= -60.0f && gt <= 0.0f && gm >= -60.0f && gm <= 0.0f)
+                              ? (s_exp_g[t] * s_exp_inv[m_tok_i])
+                              : expf(gt - gm);
+            pv = s_qk[idx] * d;
         }
         out_p[idx] = static_cast<_Float16>(pv);
     }
@@ -278,31 +296,40 @@ __global__ __launch_bounds__(256) void gdp_wy_prep_kernel(
         else if (i > j && i < m_steps) {
             const unsigned ti = i / R;
             const unsigned tj = j / R;
-            val = -s_beta[i] * expf(s_g_tok[ti] - s_g_tok[tj]) * s_kk[i * M + j];
+            const float gi = s_g_tok[ti], gj = s_g_tok[tj];
+            const float d = (ti == tj) ? 1.0f
+                          : (g_bounded && gi >= -60.0f && gi <= 0.0f && gj >= -60.0f && gj <= 0.0f)
+                              ? (s_exp_g[ti] * s_exp_inv[tj])
+                              : expf(gi - gj);
+            val = -s_beta[i] * d * s_kk[i * M + j];
         }
         s_T[i * (M + 1) + j] = val;
     }
     __syncthreads();
 
-    // 5a. Invert the three 16x16 diagonal blocks in parallel (1 warp per block, zero __syncthreads!).
-    //     Read row i into `row_val` BEFORE writing back so zero RAW/WAR race across threads!
+    // 5a. Invert the three 16x16 diagonal blocks in parallel using wave-register forward
+    //     substitution (1 wave per block, zero __syncwarp() / zero LDS round-trips!).
+    //     Recall: s_T holds -L in the strictly lower triangle, so (I + L) T = I =>
+    //     T[r, c] = I[r, c] + sum_{p < r} (-L[r, p]) * T[p, c].
     if (wid < 3U) {
         const unsigned base = wid * 16U;
-        for (unsigned i = 1U; i < 16U; ++i) {
-            const unsigned gi = base + i;
-            const unsigned gj = base + lane;
-            float sum = 0.0f;
-            if (lane < i) {
-                sum = s_T[gi * (M + 1) + gj];
-                for (unsigned k = lane + 1U; k < i; ++k) {
-                    sum += s_T[gi * (M + 1) + (base + k)] * s_T[(base + k) * (M + 1) + gj];
-                }
+        const unsigned r = lane & 15U;
+        const unsigned col0 = (lane >= 16U) ? 8U : 0U;
+        float x[8];
+#pragma unroll
+        for (unsigned c = 0; c < 8U; ++c) x[c] = (r == col0 + c) ? 1.0f : 0.0f;
+#pragma unroll
+        for (unsigned p = 0; p < 15U; ++p) {
+            const float a = (r > p) ? s_T[(base + r) * (M + 1) + (base + p)] : 0.0f;
+#pragma unroll
+            for (unsigned c = 0; c < 8U; ++c) {
+                const float xp = __shfl(x[c], static_cast<int>(p), 16);
+                x[c] = fmaf(a, xp, x[c]);
             }
-            __syncwarp();
-            if (lane < i) {
-                s_T[gi * (M + 1) + gj] = sum;
-            }
-            __syncwarp();
+        }
+#pragma unroll
+        for (unsigned c = 0; c < 8U; ++c) {
+            if (r >= col0 + c) s_T[(base + r) * (M + 1) + (base + col0 + c)] = x[c];
         }
     }
     __syncthreads();
