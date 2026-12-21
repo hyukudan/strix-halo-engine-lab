@@ -78,8 +78,16 @@ struct EarlyExpert {
 #endif
 
 // Accepted-only speculative admission adapter for NemoChonk-422B (top-k routed
-// experts across rank-local GatedBank slices). Enabled only when
-// STRIX_SPEC_DEFERRED_ADMIT=1 and TierStream exposes deferred admission.
+// experts across rank-local GatedBank slices).
+//
+// Disabled by default because NemoChonk's GatedBank executes one TierStream
+// token (ts_begin/ts_end) per gated MoE layer (37 tokens per speculative
+// window), whereas TierStream's ts_dg_set_deferred_admit / ts_dg_commit_admit
+// contract requires a single token per speculative pass (DgCore::begin_token
+// calls discard_candidates() on every subsequent layer token, dropping layers
+// 0..35 before rollback() commits and triggering kDgAbsent on CUDA RTX PRO
+// 6000 under --mtp-fixed). Single-token-per-pass engines (e.g. deepseek41)
+// continue to follow STRIX_SPEC_DEFERRED_ADMIT=1 unchanged.
 struct SpecDeferredAdmit {
     tier::DeferredAdmitTracker tracker;
     unsigned first_expert = 0;
@@ -87,7 +95,7 @@ struct SpecDeferredAdmit {
     std::vector<std::uint8_t> resident;
 
     explicit SpecDeferredAdmit(unsigned first = 0, unsigned count = recipe::experts,
-                               bool enable = tier::spec_deferred_admit_enabled())
+                               bool enable = false)
         : tracker(enable), first_expert(first), local_count(count) {}
 
     [[nodiscard]] bool enabled() const noexcept { return tracker.enabled(); }
