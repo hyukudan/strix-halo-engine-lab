@@ -625,6 +625,7 @@ int main(int argc, char **argv) try {
     std::string dense_fmt_str = "q8_0";
     std::string head_fmt_str = "auto";
     unsigned prefill_chunk = 512;
+    bool prefill_chunk_set = false;
     unsigned prompt_tokens_repeat = 0;
     bool fast_hip_graphs = true;
     unsigned count = 1, depth = 3;
@@ -728,6 +729,7 @@ int main(int argc, char **argv) try {
             use_fast = true;
         } else if (arg == "--prefill-chunk") {
             prefill_chunk = number(value, 1, 4096);
+            prefill_chunk_set = true;
         } else if (arg == "--prompt-tokens") {
             prompt_tokens_repeat = number(value, 1, 65536);
         }
@@ -844,6 +846,7 @@ int main(int argc, char **argv) try {
     };
 #ifdef __HIPCC__
     if (use_fast && !force_reference) {
+        if (!prefill_chunk_set) prefill_chunk = 2048;
         if (experts.empty())
             throw std::invalid_argument("--fast requires --experts-dir");
         if (!probe.empty() || !trace_path.empty())
