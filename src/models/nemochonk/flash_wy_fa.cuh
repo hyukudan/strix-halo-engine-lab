@@ -94,6 +94,8 @@ __global__ __launch_bounds__(256) void gdp_wy_prep_kernel(
     __shared__ _Float16 s_k[M * K];          // 12 KiB
     __shared__ float s_v[M * V];             // 12 KiB
     __shared__ float s_g_tok[C];
+    __shared__ float s_exp_g[C];
+    __shared__ float s_exp_gm[C];
     __shared__ float s_beta[M];
     __shared__ float s_kk[M * M];            // 9 KiB
     __shared__ float s_qk[C * M];            // 3 KiB
@@ -197,6 +199,11 @@ __global__ __launch_bounds__(256) void gdp_wy_prep_kernel(
     const float g_last = s_g_tok[m_tok - 1U];
     const std::size_t hc = std::size_t(h) * n_chunks + ch;
     if (tid == 0) ws.gamma_end[hc] = expf(g_last);
+    if (tid < C) {
+        s_exp_g[tid] = (tid < m_tok) ? expf(s_g_tok[tid]) : 0.0f;
+        s_exp_gm[tid] = (tid < m_tok) ? expf(g_last - s_g_tok[tid]) : 0.0f;
+    }
+    __syncthreads();
 
     // 3. Compute K*K^T [48x48] (9 tiles of 16x16) and Q*K^T [16x48] (3 tiles of 16x16) using FP16 WMMA!
     //    Total 12 tiles across 8 warps.
@@ -250,15 +257,13 @@ __global__ __launch_bounds__(256) void gdp_wy_prep_kernel(
     _Float16 *out_qd = ws.q_dec + hc * (C * K);
     for (unsigned idx = tid; idx < C * K; idx += 256U) {
         const unsigned t = idx / K;
-        const float g = (t < m_tok) ? expf(s_g_tok[t]) : 0.0f;
-        out_qd[idx] = static_cast<_Float16>(float(s_q[idx]) * g);
+        out_qd[idx] = static_cast<_Float16>(float(s_q[idx]) * s_exp_g[t]);
     }
     _Float16 *out_ke = ws.k_end + hc * (M * K);
     for (unsigned idx = tid; idx < M * K; idx += 256U) {
         const unsigned m = idx / K;
         const unsigned t = m / R;
-        const float g = (m < m_steps) ? expf(g_last - s_g_tok[t]) : 0.0f;
-        out_ke[idx] = static_cast<_Float16>(float(s_k[idx]) * g);
+        out_ke[idx] = static_cast<_Float16>(float(s_k[idx]) * ((m < m_steps) ? s_exp_gm[t] : 0.0f));
     }
 
     // 5. Build L[i,j] in s_T (read-only after build) and invert T = (I + L)^(-1) using
@@ -383,7 +388,7 @@ __global__ __launch_bounds__(256) void gdp_wy_prep_kernel(
     }
     for (unsigned idx = tid; idx < M * K; idx += 256U) {
         const unsigned j = idx / K;
-        const float bg = s_beta[j] * expf(s_g_tok[j / R]);
+        const float bg = s_beta[j] * s_exp_g[j / R];
         s_k[idx] = static_cast<_Float16>(float(s_k[idx]) * bg);
     }
     // Scale V in place by beta[j]
