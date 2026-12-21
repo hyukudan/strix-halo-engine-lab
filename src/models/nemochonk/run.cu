@@ -960,7 +960,13 @@ int main(int argc, char **argv) try {
             fast_model.set_argmax_reduce([&](unsigned *ids, float *vals, unsigned n) {
                 if (plink) plink->exchange_argmax_batch(ids, vals, n);
             });
-            std::cerr << "EP2 fast rank " << rank << " of 2 over " << opened.host->name();
+            fast_model.set_tp_reduce([&](float *buf, std::size_t n_floats) {
+                if (plink) plink->exchange_and_add_batch(std::span<const unsigned>{}, buf, n_floats);
+            });
+            fast_model.set_tp_moe_sh_reduce([&](std::span<const unsigned> r_ids, float *buf, std::size_t n_floats) {
+                if (plink) plink->exchange_and_add_batch(r_ids, buf, n_floats);
+            });
+            std::cerr << "TP2+EP2 fast rank " << rank << " of 2 over " << opened.host->name();
             if (opened.direct)
                 std::cerr << " + direct=" << opened.direct->name()
                           << " (" << opened.direct->rings() << " rings, cap "

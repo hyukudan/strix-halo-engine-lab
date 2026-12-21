@@ -191,6 +191,153 @@ __global__ void k_w2_compacted(rc::CompactLayerView view,
     }
 }
 
+// Device-indexed routed compacted W1 kernel (P2: zero per-layer host sync before EP2).
+// Launches grid = (ceil(H/kBlockRowsW1), kTopK); peer-owned slots exit immediately.
+__global__ void k_w1_compacted_routed(rc::CompactLayerView view,
+                                      const unsigned* __restrict__ routed_ids,
+                                      unsigned first_expert,
+                                      const float* __restrict__ x,    // [L]
+                                      float* __restrict__ h_slots,    // [kTopK, H]
+                                      float clamp) {
+    const unsigned slot = blockIdx.y;
+    const unsigned gid = routed_ids[slot];
+    if (gid < first_expert || gid >= first_expert + view.geom.n_experts) return;
+    const std::uint32_t expert_id = gid - first_expert;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const std::uint32_t L = view.geom.latent;
+    const std::uint32_t H = view.geom.hidden;
+    const std::uint32_t G = view.geom.group_size;
+
+    const rc::ExpertMeta m = view.meta[expert_id];
+    const std::uint32_t k = blockIdx.x * kBlockRowsW1 + warp;
+    if (k >= m.padded_count) return;
+    float* h = h_slots + std::size_t(slot) * H;
+    if (k >= m.alive_count) {
+        if (lane == 0) h[k] = 0.0F;
+        return;
+    }
+
+    const std::uint32_t n_grp = L >> 5; // G == 32
+    const uint4* w4 = reinterpret_cast<const uint4*>(
+        view.w1_w + m.w1_w_offset + std::size_t(k) * (L >> 1));
+    const std::uint8_t* s_row =
+        view.w1_s + m.w1_s_offset + std::size_t(k) * (L / G);
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+
+    float acc = 0.0F;
+    for (std::uint32_t g = lane; g < n_grp; g += 32) {
+        const uint4 wv = rb_load_nt_u4(w4 + g);
+        const float sc = 0.5F * dev_e8m0(__ldg(s_row + g));
+        const std::uint32_t xb = g << 3;
+        float part = 0.0F;
+        auto dot_u32 = [&](std::uint32_t u, std::uint32_t off) {
+            const float4 a = __ldg(x4 + xb + off);
+            const float4 b = __ldg(x4 + xb + off + 1U);
+            part = fmaf(dev_e2m1_2x(u), a.x, part);
+            part = fmaf(dev_e2m1_2x(u >> 4), a.y, part);
+            part = fmaf(dev_e2m1_2x(u >> 8), a.z, part);
+            part = fmaf(dev_e2m1_2x(u >> 12), a.w, part);
+            part = fmaf(dev_e2m1_2x(u >> 16), b.x, part);
+            part = fmaf(dev_e2m1_2x(u >> 20), b.y, part);
+            part = fmaf(dev_e2m1_2x(u >> 24), b.z, part);
+            part = fmaf(dev_e2m1_2x(u >> 28), b.w, part);
+        };
+        dot_u32(wv.x, 0U);
+        dot_u32(wv.y, 2U);
+        dot_u32(wv.z, 4U);
+        dot_u32(wv.w, 6U);
+        acc = fmaf(part, sc, acc);
+    }
+
+    acc = warp_sum32(acc);
+    if (lane == 0) {
+        float v = acc;
+        if (clamp >= 0.0F) {
+            v = fmaxf(v, 0.0F);
+            if (clamp > 0.0F)
+                v = clamp * tanhf(v / clamp);
+            v *= v;
+        }
+        h[k] = v;
+    }
+}
+
+// Device-indexed routed compacted W2 kernel writing per-slot partial y_slots[slot, r].
+// Paired with deterministic reduce_routed_slots_kernel (zero atomics on mapped UMA!).
+__global__ void k_w2_compacted_routed(rc::CompactLayerView view,
+                                      const unsigned* __restrict__ routed_ids,
+                                      unsigned first_expert,
+                                      const float* __restrict__ h_slots, // [kTopK, H]
+                                      float* __restrict__ y_slots,       // [kTopK, L]
+                                      float accum_scale,
+                                      const float* __restrict__ wts) {
+    const unsigned slot = blockIdx.y;
+    const unsigned gid = routed_ids[slot];
+    if (gid < first_expert || gid >= first_expert + view.geom.n_experts) return;
+    const std::uint32_t expert_id = gid - first_expert;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const rc::ExpertMeta m = view.meta[expert_id];
+    const std::uint32_t r = blockIdx.x * kBlockRowsW2 + warp;
+    const std::uint32_t L = view.geom.latent;
+    if (r >= L) return;
+    float* y = y_slots + std::size_t(slot) * L;
+    const std::uint32_t padded = m.padded_count;
+    if (padded == 0U) {
+        if (lane == 0) y[r] = 0.0F;
+        return;
+    }
+
+    const std::uint32_t H = view.geom.hidden;
+    const std::uint32_t G = view.geom.group_size;
+    const float* h = h_slots + std::size_t(slot) * H;
+
+    const std::uint8_t* agrp = view.alive_grp + m.alive_offset;
+    const std::uint32_t row_bytes = padded >> 1;
+    const std::uint32_t n_u4 = padded >> 5; // padded is multiple of 32
+    const uint4* w_row_u4 = reinterpret_cast<const uint4*>(
+        view.w2_w + m.w2_w_offset + std::size_t(r) * row_bytes);
+    const std::uint8_t* s_row =
+        view.w2_s + m.w2_s_offset + std::size_t(r) * (H / G);
+
+    float acc = 0.0F;
+    for (std::uint32_t u = lane; u < n_u4; u += 32) {
+        const uint4 wv = rb_load_nt_u4(w_row_u4 + u);
+        const std::uint32_t k0 = u << 5;
+        auto dot_u32 = [&](std::uint32_t w, std::uint32_t off) {
+            const std::uint32_t kb = k0 + off;
+            const uint2 g8v = __ldg(reinterpret_cast<const uint2*>(agrp + kb));
+            const std::uint32_t g0 = g8v.x;
+            const std::uint32_t g1 = g8v.y;
+            const float4 h0 = __ldg(reinterpret_cast<const float4*>(h + kb));
+            const float4 h1 = __ldg(reinterpret_cast<const float4*>(h + kb + 4U));
+            acc = fmaf(dev_e2m1_2x(w) * (0.5F * dev_e8m0(__ldg(s_row + ((g0) & 0xFFU)))), h0.x, acc);
+            acc = fmaf(dev_e2m1_2x(w >> 4) * (0.5F * dev_e8m0(__ldg(s_row + ((g0 >> 8) & 0xFFU)))), h0.y, acc);
+            acc = fmaf(dev_e2m1_2x(w >> 8) * (0.5F * dev_e8m0(__ldg(s_row + ((g0 >> 16) & 0xFFU)))), h0.z, acc);
+            acc = fmaf(dev_e2m1_2x(w >> 12) * (0.5F * dev_e8m0(__ldg(s_row + ((g0 >> 24) & 0xFFU)))), h0.w, acc);
+            acc = fmaf(dev_e2m1_2x(w >> 16) * (0.5F * dev_e8m0(__ldg(s_row + ((g1) & 0xFFU)))), h1.x, acc);
+            acc = fmaf(dev_e2m1_2x(w >> 20) * (0.5F * dev_e8m0(__ldg(s_row + ((g1 >> 8) & 0xFFU)))), h1.y, acc);
+            acc = fmaf(dev_e2m1_2x(w >> 24) * (0.5F * dev_e8m0(__ldg(s_row + ((g1 >> 16) & 0xFFU)))), h1.z, acc);
+            acc = fmaf(dev_e2m1_2x(w >> 28) * (0.5F * dev_e8m0(__ldg(s_row + ((g1 >> 24) & 0xFFU)))), h1.w, acc);
+        };
+        dot_u32(wv.x, 0U);
+        dot_u32(wv.y, 8U);
+        dot_u32(wv.z, 16U);
+        dot_u32(wv.w, 24U);
+    }
+
+    acc = warp_sum32(acc);
+    if (lane == 0) {
+        y[r] = accum_scale * wts[slot] * acc;
+    }
+}
+
 // Batched compacted W1 kernel: reads each expert weight uint4 ONCE across C in [2..4] tokens.
 template <int C>
 __global__ void k_w1_compacted_batch(rc::CompactLayerView view,
@@ -414,6 +561,21 @@ struct DeviceCompactLayer {
         const int blocks_w2 = int((geom.latent + kBlockRowsW2 - 1) / kBlockRowsW2);
         k_w2_compacted<true><<<blocks_w2, kBlockRowsW2 * 32, 0, queue>>>(
             v, expert_id, act, y_mixed, scale, wts, wt_idx);
+    }
+
+    // P2: Device-indexed routed execution across all top_k slots (zero host sync).
+    // Writes per-slot activations act_slots[top_k, hidden] and weighted partials y_slots[top_k, latent].
+    void run_routed_slots(const unsigned* routed_ids, unsigned first_expert, unsigned top_k,
+                          const float* input, float* act_slots, float* y_slots,
+                          float clamp, float scale, const float* wts,
+                          gpu::Queue queue = {}) const {
+        const rc::CompactLayerView v = view();
+        const int blocks_w1 = int((geom.hidden + kBlockRowsW1 - 1) / kBlockRowsW1);
+        k_w1_compacted_routed<<<dim3(blocks_w1, top_k), kBlockRowsW1 * 32, 0, queue>>>(
+            v, routed_ids, first_expert, input, act_slots, clamp);
+        const int blocks_w2 = int((geom.latent + kBlockRowsW2 - 1) / kBlockRowsW2);
+        k_w2_compacted_routed<<<dim3(blocks_w2, top_k), kBlockRowsW2 * 32, 0, queue>>>(
+            v, routed_ids, first_expert, act_slots, y_slots, scale, wts);
     }
 
     template <int C>
