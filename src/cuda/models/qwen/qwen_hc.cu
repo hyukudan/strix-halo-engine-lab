@@ -46,6 +46,10 @@
 #include <stdexcept>
 #include <type_traits>
 #include <string>
+#if defined(STRIX_QWEN_CUDA_HAS_CUBLASLT) && !defined(__HIPCC__)
+#include <cublasLt.h>
+#include <cuda_bf16.h>
+#endif
 
 namespace strix::cuda::qwen_hc {
 namespace {
@@ -292,8 +296,267 @@ template <unsigned R> void route_rows_r(const std::uint16_t* hidden, const float
 }
 }  // namespace
 
+#if defined(STRIX_QWEN_CUDA_HAS_CUBLASLT) && !defined(__HIPCC__)
+namespace hc_lt {
+constexpr unsigned kChunk = 2048U;
+constexpr unsigned kDownN = kRank + 8U;  // kRank low outputs + kStreams inject outputs + pad to multiple of 8
+
+bool enabled() {
+    static const bool on = strix::envcfg::flag("STRIX_QRTX_HC_LT", false);
+    return on;
+}
+
+inline void check_lt(cublasStatus_t s, const char* what) {
+    if (s != CUBLAS_STATUS_SUCCESS)
+        throw std::runtime_error(std::string("qwen_hc hc_lt: ") + what + " status " + std::to_string(static_cast<int>(s)));
+}
+
+__device__ __forceinline__ float lt_sigmoid(float x) {
+    return 1.0F / (1.0F + __expf(-x));
+}
+
+// RMSNorm per (row, stream) -> BF16 [rows, kWide] (reads BF16 input + FP32 norm weight).
+__global__ __launch_bounds__(256) void norm_to_bf16_kernel(
+    const std::uint16_t* __restrict__ input, const float* __restrict__ norm, float epsilon,
+    __nv_bfloat16* __restrict__ out, std::uint32_t rows) {
+    const unsigned row = blockIdx.x, stream = blockIdx.y, lane = threadIdx.x;
+    if (row >= rows) return;
+    const std::uint16_t* in = input + static_cast<std::size_t>(row) * kWide + stream * kHidden;
+    const float* w = norm + stream * kHidden;
+    __nv_bfloat16* dst = out + static_cast<std::size_t>(row) * kWide + stream * kHidden;
+    constexpr unsigned kElems = kHidden / 256U;
+    float vals[kElems];
+    float sum = 0.0F;
+#pragma unroll
+    for (unsigned i = 0; i < kElems; ++i) {
+        const float v = __uint_as_float(static_cast<std::uint32_t>(in[lane + 256U * i]) << 16U);
+        vals[i] = v;
+        sum += v * v;
+    }
+    __shared__ float red[8];
+    const unsigned warp = lane >> 5U, l = lane & 31U;
+#pragma unroll
+    for (unsigned d = 16U; d > 0U; d >>= 1U) sum += __shfl_xor_sync(0xffffffffU, sum, d);
+    if (l == 0U) red[warp] = sum;
+    __syncthreads();
+    float total = (l < 8U) ? red[l] : 0.0F;
+#pragma unroll
+    for (unsigned d = 4U; d > 0U; d >>= 1U) total += __shfl_xor_sync(0xffffffffU, total, d);
+    if (warp == 0U && l == 0U) red[0] = rsqrtf(total * (1.0F / static_cast<float>(kHidden)) + epsilon);
+    __syncthreads();
+    const float inv = red[0];
+#pragma unroll
+    for (unsigned i = 0; i < kElems; ++i) {
+        const unsigned f = lane + 256U * i;
+        dst[f] = __float2bfloat16_rn((vals[i] * inv) * w[f]);
+    }
+}
+
+// Dequant down [kRank, kWide] int8 + fp32 scale/32 (and optionally inject [kStreams, kWide] fp32) -> BF16 [kDownN, kWide].
+__global__ __launch_bounds__(256) void dequant_down_bf16_kernel(
+    const std::int8_t* __restrict__ codes, const float* __restrict__ scales,
+    const float* __restrict__ inject, __nv_bfloat16* __restrict__ dst) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    constexpr std::size_t kTotalGroups = std::size_t{kDownN} * (kWide / 32U);
+    if (idx >= kTotalGroups) return;
+    const unsigned o = static_cast<unsigned>(idx / (kWide / 32U));
+    const unsigned b = static_cast<unsigned>(idx % (kWide / 32U));
+    __nv_bfloat16* out = dst + idx * 32U;
+    if (o < kRank) {
+        const float s = scales[idx];
+        const char4* src4 = reinterpret_cast<const char4*>(codes + idx * 32U);
+        __nv_bfloat162* dst2 = reinterpret_cast<__nv_bfloat162*>(out);
+#pragma unroll
+        for (unsigned j = 0; j < 8U; ++j) {
+            const char4 c = src4[j];
+            dst2[2U * j] = __floats2bfloat162_rn(static_cast<float>(c.x) * s, static_cast<float>(c.y) * s);
+            dst2[2U * j + 1U] = __floats2bfloat162_rn(static_cast<float>(c.z) * s, static_cast<float>(c.w) * s);
+        }
+    } else if (inject && o < kRank + kStreams) {
+        const float4* src4 = reinterpret_cast<const float4*>(inject + static_cast<std::size_t>(o - kRank) * kWide + b * 32U);
+        __nv_bfloat162* dst2 = reinterpret_cast<__nv_bfloat162*>(out);
+#pragma unroll
+        for (unsigned j = 0; j < 8U; ++j) {
+            const float4 v = src4[j];
+            dst2[2U * j] = __floats2bfloat162_rn(v.x, v.y);
+            dst2[2U * j + 1U] = __floats2bfloat162_rn(v.z, v.w);
+        }
+    } else {
+        uint4* dst4 = reinterpret_cast<uint4*>(out);
+#pragma unroll
+        for (unsigned j = 0; j < 4U; ++j) dst4[j] = make_uint4(0U, 0U, 0U, 0U);
+    }
+}
+
+// Epilogue after down GEMM: [rows, kDownN] FP32 -> low_bf16 [rows, kRank] BF16 + injection [rows, kStreams] FP32.
+__global__ __launch_bounds__(256) void low_epilogue_kernel(
+    const float* __restrict__ pre, __nv_bfloat16* __restrict__ low_bf16,
+    float* __restrict__ injection, std::uint32_t rows) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total = static_cast<std::size_t>(rows) * kDownN;
+    if (idx >= total) return;
+    const unsigned r = static_cast<unsigned>(idx / kDownN);
+    const unsigned o = static_cast<unsigned>(idx % kDownN);
+    const float scaled = pre[idx] * (1.0F / static_cast<float>(kStreams));
+    const float g = lt_sigmoid(scaled);
+    if (o < kRank) {
+        low_bf16[static_cast<std::size_t>(r) * kRank + o] = __float2bfloat16_rn(scaled * g);
+    } else if (injection && o < kRank + kStreams) {
+        injection[static_cast<std::size_t>(r) * kStreams + (o - kRank)] = g + g;
+    }
+}
+
+// Dequant up_codes [kRank/4, kStreams, kHidden] uint32 + up_scales [kRank/32, kStreams, kHidden] -> [kWide, kRank] BF16.
+__global__ __launch_bounds__(256) void dequant_up_bf16_kernel(
+    const std::uint32_t* __restrict__ codes, const float* __restrict__ scales,
+    __nv_bfloat16* __restrict__ dst) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    constexpr std::size_t kTotalQuads = std::size_t{kRank / 4U} * kWide;
+    if (idx >= kTotalQuads) return;
+    const unsigned q = static_cast<unsigned>(idx / kWide);
+    const unsigned sf = static_cast<unsigned>(idx % kWide);
+    const unsigned s = sf / kHidden, f = sf % kHidden;
+    const unsigned b = q >> 3U;
+    const std::uint32_t word = codes[(static_cast<std::size_t>(q) * kStreams + s) * kHidden + f];
+    const float sc = scales[(static_cast<std::size_t>(b) * kStreams + s) * kHidden + f];
+    const signed char c0 = static_cast<signed char>(word & 255U);
+    const signed char c1 = static_cast<signed char>((word >> 8U) & 255U);
+    const signed char c2 = static_cast<signed char>((word >> 16U) & 255U);
+    const signed char c3 = static_cast<signed char>((word >> 24U) & 255U);
+    __nv_bfloat162* dst2 = reinterpret_cast<__nv_bfloat162*>(dst + static_cast<std::size_t>(sf) * kRank + q * 4U);
+    dst2[0] = __floats2bfloat162_rn(static_cast<float>(c0) * sc, static_cast<float>(c1) * sc);
+    dst2[1] = __floats2bfloat162_rn(static_cast<float>(c2) * sc, static_cast<float>(c3) * sc);
+}
+
+// Mix epilogue: out[r, f] = bf16(0.25f * sum_s x_bf16[r, s, f] * sigmoid(gates_bf16[r, s, f])).
+__global__ __launch_bounds__(256) void mix_epilogue_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x_bf16, const __nv_bfloat16* __restrict__ gates_bf16,
+    std::uint16_t* __restrict__ output, std::uint32_t rows) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total = static_cast<std::size_t>(rows) * (kHidden / 2U);
+    if (idx >= total) return;
+    const unsigned r = static_cast<unsigned>(idx / (kHidden / 2U));
+    const unsigned f2 = static_cast<unsigned>(idx % (kHidden / 2U));
+    float m0 = 0.0F, m1 = 0.0F;
+#pragma unroll
+    for (unsigned s = 0; s < kStreams; ++s) {
+        const std::size_t off = (static_cast<std::size_t>(r) * kWide + s * kHidden) / 2U + f2;
+        const float2 xv = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(x_bf16)[off]);
+        const float2 gv = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(gates_bf16)[off]);
+        m0 += xv.x * lt_sigmoid(gv.x);
+        m1 += xv.y * lt_sigmoid(gv.y);
+    }
+    const __nv_bfloat162 packed = __floats2bfloat162_rn(m0 * 0.25F, m1 * 0.25F);
+    reinterpret_cast<std::uint32_t*>(output)[idx] = *reinterpret_cast<const std::uint32_t*>(&packed);
+}
+
+struct Plan {
+    cublasLtMatmulDesc_t op{};
+    cublasLtMatrixLayout_t wa{}, xb{}, yd{};
+    cublasLtMatmulHeuristicResult_t algo{};
+    bool valid = false;
+    void destroy() {
+        if (yd) cublasLtMatrixLayoutDestroy(yd);
+        if (xb) cublasLtMatrixLayoutDestroy(xb);
+        if (wa) cublasLtMatrixLayoutDestroy(wa);
+        if (op) cublasLtMatmulDescDestroy(op);
+        op = nullptr; wa = xb = yd = nullptr; valid = false;
+    }
+    void init(cublasLtHandle_t h, unsigned m, unsigned n, unsigned k, cudaDataType_t out_type, void* ws, std::size_t ws_bytes) {
+        destroy();
+        check_lt(cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F), "desc");
+        const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+        check_lt(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)), "ta");
+        check_lt(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)), "tb");
+        check_lt(cublasLtMatrixLayoutCreate(&wa, CUDA_R_16BF, k, n, k), "wa");
+        check_lt(cublasLtMatrixLayoutCreate(&xb, CUDA_R_16BF, k, m, k), "xb");
+        check_lt(cublasLtMatrixLayoutCreate(&yd, out_type, n, m, n), "yd");
+        cublasLtMatmulPreference_t pref{};
+        check_lt(cublasLtMatmulPreferenceCreate(&pref), "pref");
+        check_lt(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes)), "ws");
+        int found = 0;
+        check_lt(cublasLtMatmulAlgoGetHeuristic(h, op, wa, xb, yd, yd, pref, 1, &algo, &found), "heur");
+        cublasLtMatmulPreferenceDestroy(pref);
+        if (!found) throw std::runtime_error("qwen_hc hc_lt: no cuBLASLt algo found");
+        (void)ws;
+        valid = true;
+    }
+    void run(cublasLtHandle_t h, const void* w, const void* x, void* y, void* ws, std::size_t ws_bytes, cudaStream_t stream) const {
+        const float alpha = 1.0F, beta = 0.0F;
+        check_lt(cublasLtMatmul(h, op, &alpha, w, wa, x, xb, &beta, y, yd, y, yd, &algo.algo, ws, ws_bytes, stream), "matmul");
+    }
+};
+
+struct State {
+    cublasLtHandle_t handle{};
+    void* ws = nullptr;
+    std::size_t ws_bytes = 32ULL << 20;
+    __nv_bfloat16* x_bf16 = nullptr;
+    __nv_bfloat16* w_down = nullptr;
+    __nv_bfloat16* w_up = nullptr;
+    float* low_pre = nullptr;
+    __nv_bfloat16* low_bf16 = nullptr;
+    __nv_bfloat16* gates_bf16 = nullptr;
+    unsigned cached_m = 0;
+    Plan p_down{}, p_up{};
+    void ensure() {
+        if (handle) return;
+        check_lt(cublasLtCreate(&handle), "create");
+        check(cudaMalloc(&ws, ws_bytes), "hc_lt ws");
+        check(cudaMalloc(&x_bf16, std::size_t{kChunk} * kWide * sizeof(__nv_bfloat16)), "hc_lt x");
+        check(cudaMalloc(&w_down, std::size_t{kDownN} * kWide * sizeof(__nv_bfloat16)), "hc_lt wd");
+        check(cudaMalloc(&w_up, std::size_t{kWide} * kRank * sizeof(__nv_bfloat16)), "hc_lt wu");
+        check(cudaMalloc(&low_pre, std::size_t{kChunk} * kDownN * sizeof(float)), "hc_lt lp");
+        check(cudaMalloc(&low_bf16, std::size_t{kChunk} * kRank * sizeof(__nv_bfloat16)), "hc_lt lb");
+        check(cudaMalloc(&gates_bf16, std::size_t{kChunk} * kWide * sizeof(__nv_bfloat16)), "hc_lt g");
+    }
+    void ensure_plans(unsigned m) {
+        if (cached_m == m && p_down.valid && p_up.valid) return;
+        p_down.init(handle, m, kDownN, kWide, CUDA_R_32F, ws, ws_bytes);
+        p_up.init(handle, m, kWide, kRank, CUDA_R_16BF, ws, ws_bytes);
+        cached_m = m;
+    }
+};
+
+State& state() {
+    static State s;
+    return s;
+}
+
+void run(const HcMixArgs& a, cudaStream_t stream) {
+    auto& s = state();
+    s.ensure();
+    constexpr std::size_t kDownGroups = std::size_t{kDownN} * (kWide / 32U);
+    dequant_down_bf16_kernel<<<blocks_for(kDownGroups, 256U), 256U, 0, stream>>>(
+        a.packed.down_codes, a.packed.down_scales, a.inject, s.w_down);
+    constexpr std::size_t kUpQuads = std::size_t{kRank / 4U} * kWide;
+    dequant_up_bf16_kernel<<<blocks_for(kUpQuads, 256U), 256U, 0, stream>>>(
+        a.packed.up_codes, a.packed.up_scales, s.w_up);
+    for (unsigned r0 = 0; r0 < a.rows; r0 += kChunk) {
+        const unsigned m = std::min(kChunk, a.rows - r0);
+        s.ensure_plans(m);
+        norm_to_bf16_kernel<<<dim3(m, kStreams), 256U, 0, stream>>>(
+            a.input + std::size_t{r0} * kWide, a.norm, a.epsilon, s.x_bf16, m);
+        s.p_down.run(s.handle, s.w_down, s.x_bf16, s.low_pre, s.ws, s.ws_bytes, stream);
+        low_epilogue_kernel<<<blocks_for(std::size_t{m} * kDownN, 256U), 256U, 0, stream>>>(
+            s.low_pre, s.low_bf16, a.inject && a.injection ? a.injection + std::size_t{r0} * kStreams : nullptr, m);
+        s.p_up.run(s.handle, s.w_up, s.low_bf16, s.gates_bf16, s.ws, s.ws_bytes, stream);
+        mix_epilogue_bf16_kernel<<<blocks_for(std::size_t{m} * (kHidden / 2U), 256U), 256U, 0, stream>>>(
+            s.x_bf16, s.gates_bf16, a.output + std::size_t{r0} * kHidden, m);
+    }
+    check(cudaGetLastError(), "hc_lt launch");
+}
+}  // namespace hc_lt
+#endif
+
 void hc_mix(const HcMixArgs& a, const am::Tables& tables, cudaStream_t stream, unsigned stages) {
     if (!a.rows) return;
+#if defined(STRIX_QWEN_CUDA_HAS_CUBLASLT) && !defined(__HIPCC__)
+    if (a.mma && stages == 15U && !a.gates && a.rows >= 64U && hc_lt::enabled()) {
+        hc_lt::run(a, stream);
+        return;
+    }
+#endif
     if (a.rows > 65535U * kProjRows) throw std::invalid_argument("qwen_hc mix: too many rows");
     // rows_cap = the rows_form bound below: an exact automatic call that the rows forms can take is never made compact.
     const unsigned rows_cap = hc_rows_split_enabled() ? core::decode_rows_max() : 8U;
