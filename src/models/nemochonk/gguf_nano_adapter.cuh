@@ -993,7 +993,9 @@ __host__ __device__ __forceinline__ unsigned iu4_h2_smem_bytes(unsigned bm, unsi
 template <typename KernelFn>
 inline void ensure_cuda_dyn_smem(KernelFn fn, unsigned bytes) {
     if (bytes > 49152U) {
-        static unsigned configured = 0U;
+        static std::unordered_map<const void *, unsigned> configured_map;
+        const void *key = reinterpret_cast<const void *>(fn);
+        unsigned &configured = configured_map[key];
         if (bytes > configured) {
             const int need = int((bytes + 4095U) & ~4095U);
             gpu::check(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, need));
