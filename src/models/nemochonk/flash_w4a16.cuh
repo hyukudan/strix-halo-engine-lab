@@ -267,6 +267,7 @@ struct WeightedScatterAddStore {
 };
 
 // Direct head-major GDP6 epilogue: eliminates unpack_gdp6_bf16_batch_kernel completely!
+template <unsigned H = 40U>
 struct Gdp6Store {
     float *qkv;
     float *beta;
@@ -280,28 +281,28 @@ struct Gdp6Store {
         return {16U * (tile0 + i) + c};
     }
     __device__ __forceinline__ void put(const Tile &t, unsigned r, float v) const {
-        constexpr unsigned kQ = 5120U, kK = 15360U, kV = 7680U, kB = 120U, kDec = 40U;
+        constexpr unsigned kQ = H * 128U, kK = H * 384U, kV = H * 192U, kB = H * 3U, kDec = H;
         const unsigned idx = t.o;
         if (idx < kQ) {
             const unsigned h = idx >> 7U;
             const unsigned ch = idx & 127U;
-            qkv[std::size_t(r) * (40U * 704U) + h * 704U + ch] = v;
+            qkv[std::size_t(r) * (H * 704U) + h * 704U + ch] = v;
         } else if (idx < kQ + kK) {
             const unsigned j = idx - kQ;
             const unsigned h = j / 384U;
             const unsigned ch = j - h * 384U;
-            qkv[std::size_t(r) * (40U * 704U) + h * 704U + 128U + ch] = v;
+            qkv[std::size_t(r) * (H * 704U) + h * 704U + 128U + ch] = v;
         } else if (idx < kQ + kK + kV) {
             const unsigned j = idx - (kQ + kK);
             const unsigned h = j / 192U;
             const unsigned ch = j - h * 192U;
-            qkv[std::size_t(r) * (40U * 704U) + h * 704U + 512U + ch] = v;
+            qkv[std::size_t(r) * (H * 704U) + h * 704U + 512U + ch] = v;
         } else if (idx < kQ + kK + kV + kB) {
             beta[std::size_t(r) * kB + (idx - (kQ + kK + kV))] = v;
         } else if (idx < kQ + kK + kV + kB + kDec) {
             decay[std::size_t(r) * kDec + (idx - (kQ + kK + kV + kB))] = v;
         } else {
-            gate[std::size_t(r) * 2560U + (idx - (kQ + kK + kV + kB + kDec))] = v;
+            gate[std::size_t(r) * (H * 64U) + (idx - (kQ + kK + kV + kB + kDec))] = v;
         }
     }
     __device__ __forceinline__ void close() const {}
@@ -456,26 +457,33 @@ struct Gdp6View {
     float *decay;
     float *gate;
     std::uint32_t in, rows, tile0;
+    std::uint32_t heads = 40U;
 };
 
-template <unsigned Waves> struct Gdp6Iu4Cols {
+template <unsigned Waves, unsigned H = 40U> struct Gdp6Iu4Cols {
     static constexpr unsigned kWaves = Waves;
+    static constexpr unsigned kQ = H * 128U;
+    static constexpr unsigned kK = H * 384U;
+    static constexpr unsigned kV = H * 192U;
+    static constexpr unsigned kB = H * 3U;
+    static constexpr unsigned kDec = H;
+    static constexpr unsigned kTot = H * 772U;
     Gdp6View v;
     __device__ __forceinline__ f16t::ColumnTile tile(unsigned i) const {
         const unsigned o = 16U * (v.tile0 + i);
-        return {nullptr, nullptr, 0U, o < 30880U};
+        return {nullptr, nullptr, 0U, o < kTot};
     }
     using Raw = typename RmIu4Cols<Waves>::Raw;
     __device__ __forceinline__ Raw stage_load(unsigned tile, unsigned col, unsigned unit) const {
         const unsigned o0 = 16U * (v.tile0 + tile) + col;
-        const unsigned o = o0 < 30880U ? o0 : 30879U;
+        const unsigned o = o0 < kTot ? o0 : (kTot - 1U);
         unsigned mi = 0, lo = o;
-        if (o < 5120U) { mi = 0; lo = o; }
-        else if (o < 20480U) { mi = 1; lo = o - 5120U; }
-        else if (o < 28160U) { mi = 2; lo = o - 20480U; }
-        else if (o < 28280U) { mi = 3; lo = o - 28160U; }
-        else if (o < 28320U) { mi = 4; lo = o - 28280U; }
-        else { mi = 5; lo = o - 28320U; }
+        if (o < kQ) { mi = 0; lo = o; }
+        else if (o < kQ + kK) { mi = 1; lo = o - kQ; }
+        else if (o < kQ + kK + kV) { mi = 2; lo = o - (kQ + kK); }
+        else if (o < kQ + kK + kV + kB) { mi = 3; lo = o - (kQ + kK + kV); }
+        else if (o < kQ + kK + kV + kB + kDec) { mi = 4; lo = o - (kQ + kK + kV + kB); }
+        else { mi = 5; lo = o - (kQ + kK + kV + kB + kDec); }
         return RmIu4Cols<Waves>::load(v.w[mi], v.s[mi], v.in, lo, unit);
     }
     __device__ __forceinline__ void stage_decode(const Raw &raw, U4 *nb) const {
@@ -498,31 +506,37 @@ template <unsigned Waves> struct Gdp6Iu4Cols {
     }
 };
 
-template <unsigned TC, unsigned Waves>
+template <unsigned TC, unsigned Waves, unsigned H = 40U>
 __global__ __launch_bounds__(32 * Waves) void gdp6_iu4_x16_kernel(Gdp6View v, const _Float16 *xt) {
     __shared__ f16t::Storage<TC> lds;
-    f16t::core<TC>(nullptr, v.in, v.rows, f16t::X16Cols<Gdp6Iu4Cols<Waves>>{{v}, xt, v.rows}, lds,
-                   Gdp6Store{v.qkv, v.beta, v.decay, v.gate, v.tile0});
+    f16t::core<TC>(nullptr, v.in, v.rows, f16t::X16Cols<Gdp6Iu4Cols<Waves, H>>{{v}, xt, v.rows}, lds,
+                   Gdp6Store<H>{v.qkv, v.beta, v.decay, v.gate, v.tile0});
 }
 
 inline void enqueue_gdp6_iu4_x16(Gdp6View v, const _Float16 *xt, hipStream_t stream, unsigned waves = 0U) {
-    const auto go = [&](auto wv) {
+    const auto go = [&](auto wv, auto htag) {
         constexpr unsigned W = decltype(wv)::value;
-        constexpr unsigned kTiles = 30880U / 16U; // 1930
+        constexpr unsigned H = decltype(htag)::value;
+        constexpr unsigned kTiles = (H * 772U) / 16U;
         const unsigned gx = (v.rows + 16U * W - 1U) / (16U * W);
         const f16t::Plan pl = f16t::plan(kTiles, v.rows, true);
         v.tile0 = 0U;
         if (pl.full) {
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gdp6_iu4_x16_kernel<16U, W>), dim3(pl.full, gx), dim3(32U * W), 0, stream, v, xt);
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gdp6_iu4_x16_kernel<16U, W, H>), dim3(pl.full, gx), dim3(32U * W), 0, stream, v, xt);
         }
         v.tile0 = 16U * pl.full;
-        if (pl.tc == 1U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gdp6_iu4_x16_kernel<1U, W>), dim3(pl.gy, gx), dim3(32U * W), 0, stream, v, xt);
-        if (pl.tc == 2U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gdp6_iu4_x16_kernel<2U, W>), dim3(pl.gy, gx), dim3(32U * W), 0, stream, v, xt);
-        if (pl.tc == 4U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gdp6_iu4_x16_kernel<4U, W>), dim3(pl.gy, gx), dim3(32U * W), 0, stream, v, xt);
+        if (pl.tc == 1U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gdp6_iu4_x16_kernel<1U, W, H>), dim3(pl.gy, gx), dim3(32U * W), 0, stream, v, xt);
+        if (pl.tc == 2U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gdp6_iu4_x16_kernel<2U, W, H>), dim3(pl.gy, gx), dim3(32U * W), 0, stream, v, xt);
+        if (pl.tc == 4U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gdp6_iu4_x16_kernel<4U, W, H>), dim3(pl.gy, gx), dim3(32U * W), 0, stream, v, xt);
     };
     const unsigned pick = (waves == 8U || waves == 16U) ? waves : ((v.rows >= 256U) ? 16U : 8U);
-    if (pick == 16U) go(std::integral_constant<unsigned, 16U>{});
-    else go(std::integral_constant<unsigned, 8U>{});
+    if (v.heads == 20U) {
+        if (pick == 16U) go(std::integral_constant<unsigned, 16U>{}, std::integral_constant<unsigned, 20U>{});
+        else go(std::integral_constant<unsigned, 8U>{}, std::integral_constant<unsigned, 20U>{});
+    } else {
+        if (pick == 16U) go(std::integral_constant<unsigned, 16U>{}, std::integral_constant<unsigned, 40U>{});
+        else go(std::integral_constant<unsigned, 8U>{}, std::integral_constant<unsigned, 40U>{});
+    }
 }
 
 // ============================================================================
