@@ -51,6 +51,7 @@ __device__ __forceinline__ uint4 load_nt_u4(const void *p) {
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include "strix/moe/mxfp4_soa.hpp"
+#include "strix/spec/draft_shortlist.hpp"
 #ifdef STRIX_NANO_USE_CUBLAS
 #include <cublas_v2.h>
 #define STRIX_NANO_HAS_BLAS 1
@@ -1205,6 +1206,26 @@ __global__ void argmax_soa_batch_partial_cuda_kernel(
         }
     }
 }
+
+__global__ void map_shortlist_id_kernel(unsigned *__restrict__ id,
+                                        const std::uint32_t *__restrict__ s2v) {
+    if (threadIdx.x == 0U && blockIdx.x == 0U) {
+        id[0] = s2v[id[0]];
+    }
+}
+
+__global__ void split_pair_rows_kernel(const float *__restrict__ src,
+                                       float *__restrict__ y0, unsigned r0,
+                                       float *__restrict__ y1, unsigned r1) {
+    const unsigned t = blockIdx.x;
+    const unsigned tot = r0 + r1;
+    const float *row = src + size_t(t) * tot;
+    for (unsigned j = threadIdx.x; j < tot; j += blockDim.x) {
+        const float v = row[j];
+        if (j < r0) y0[size_t(t) * r0 + j] = v;
+        else y1[size_t(t) * r1 + (j - r0)] = v;
+    }
+}
 #endif
 
 inline size_t tensor_bytes(const std::vector<std::uint64_t> &dims, GgmlType t) {
@@ -1843,6 +1864,69 @@ struct ResidentStore {
         std::cout << "draft LM head -> iu4_g64_soa: " << std::fixed << std::setprecision(1)
                   << (double(out->n) / double(1ULL << 20)) << " MiB (separate draft head, exact target)\n";
         return out;
+    }
+    // Materialize a contiguous top-K IU4_G64_SOA draft head using strix::spec::gather_draft_head_rows.
+    // Target verification continues to use the full-vocabulary output.weight (128/128 exact).
+    bool build_draft_shortlist_iu4_cuda(const strix::spec::DraftShortlist &sl,
+                                        STRIX_GN_API(Stream_t) stream,
+                                        std::unique_ptr<gpu::Buffer<Byte>> &out_head,
+                                        std::unique_ptr<gpu::Buffer<std::uint32_t>> &out_s2v) {
+        auto it = map.find("output.weight");
+        if (it == map.end() || !sl.valid()) return false;
+        const size_t k = size_t(it->second.info->dims[0]);
+        const size_t rows = size_t(it->second.info->dims[1]);
+        if (rows != sl.vocab_size || (k % 64U) != 0U) return false;
+        const size_t top_k = sl.top_k;
+        const size_t packed_rb = k / 2U;
+        const size_t scale_rb = (k / 64U) * 2U;
+        const size_t packed_out_b = top_k * packed_rb;
+        const size_t scale_out_b = top_k * scale_rb;
+        out_head = std::make_unique<gpu::Buffer<Byte>>(packed_out_b + scale_out_b);
+        if (it->second.dtype == GgmlType::IU4_G64_SOA) {
+            const Byte *src_dev = it->second.dev->p;
+            std::vector<std::uint8_t> h_packed(rows * packed_rb);
+            std::vector<std::uint8_t> h_scales(rows * scale_rb);
+            gpu::check(cudaMemcpyAsync(h_packed.data(), src_dev, h_packed.size(),
+                                       cudaMemcpyDeviceToHost, stream));
+            gpu::check(cudaMemcpyAsync(h_scales.data(), src_dev + rows * packed_rb, h_scales.size(),
+                                       cudaMemcpyDeviceToHost, stream));
+            gpu::check(cudaStreamSynchronize(stream));
+            auto g_packed = strix::spec::gather_draft_head_rows(sl, h_packed, packed_rb);
+            auto g_scales = strix::spec::gather_draft_head_rows(sl, h_scales, scale_rb);
+            gpu::check(cudaMemcpyAsync(out_head->p, g_packed.data(), packed_out_b,
+                                       cudaMemcpyHostToDevice, stream));
+            gpu::check(cudaMemcpyAsync(out_head->p + packed_out_b, g_scales.data(), scale_out_b,
+                                       cudaMemcpyHostToDevice, stream));
+        } else if (it->second.dtype == GgmlType::BF16) {
+            const size_t bf16_rb = k * 2U;
+            std::vector<std::uint8_t> h_bf16(rows * bf16_rb);
+            gpu::check(cudaMemcpyAsync(h_bf16.data(), it->second.dev->p, h_bf16.size(),
+                                       cudaMemcpyDeviceToHost, stream));
+            gpu::check(cudaStreamSynchronize(stream));
+            auto g_bf16 = strix::spec::gather_draft_head_rows(sl, h_bf16, bf16_rb);
+            gpu::Buffer<Byte> d_g_bf16(g_bf16.size());
+            gpu::check(cudaMemcpyAsync(d_g_bf16.p, g_bf16.data(), g_bf16.size(),
+                                       cudaMemcpyHostToDevice, stream));
+            const size_t n_groups = top_k * (k / 64U);
+            const unsigned blocks = unsigned((n_groups + 255U) / 256U);
+            bf16_to_iu4_g64_soa_cuda_kernel<<<blocks, 256, 0, stream>>>(
+                reinterpret_cast<const std::uint16_t *>(d_g_bf16.p),
+                out_head->p, reinterpret_cast<std::uint16_t *>(out_head->p + packed_out_b), n_groups);
+            gpu::check(cudaStreamSynchronize(stream));
+        } else {
+            out_head.reset();
+            return false;
+        }
+        out_s2v = std::make_unique<gpu::Buffer<std::uint32_t>>(top_k);
+        gpu::check(cudaMemcpyAsync(out_s2v->p, sl.shortlist_to_vocab.data(),
+                                   top_k * sizeof(std::uint32_t), cudaMemcpyHostToDevice, stream));
+        gpu::check(cudaStreamSynchronize(stream));
+        std::cout << "draft LM head shortlist -> iu4_g64_soa: top_k=" << top_k << "/" << rows
+                  << " (" << std::fixed << std::setprecision(2)
+                  << (double(out_head->n) / double(1000.0 * 1000.0)) << " MB / "
+                  << (double(out_head->n) / double(1ULL << 20)) << " MiB, "
+                  << std::setprecision(2) << sl.head_read_reduction() << "x smaller draft head, exact target)\n";
+        return true;
     }
     void split_all_mxfp4_to_soa(STRIX_GN_API(Stream_t) stream, const char *label);
 #endif
@@ -6339,9 +6423,11 @@ struct DeviceAttnCache {
           kv_scales(size_t(cap) * 2 * ((dim + 127U) >> 7)),
           index_scales(idx_dim ? size_t(cap) * ((idx_dim + 127U) >> 7) : 1) {}
     void step_device(const float *q, const float *k, const float *v, const float *idx_k, float *out,
-                     unsigned attn_heads, const unsigned *d_pos, STRIX_GN_API(Stream_t) stream) {
+                     unsigned attn_heads, const unsigned *d_pos, STRIX_GN_API(Stream_t) stream,
+                     unsigned idx_m = 0xffffffffU) {
+        const unsigned eff_m = (idx_m == 0xffffffffU) ? m : idx_m;
         attn_cache_append_batch_dev_kernel<<<1, 96, 0, stream>>>(kv.p, kv_scales.p, index.p, index_scales.p,
-                                                                 k, v, idx_k, d_pos, d, m);
+                                                                 k, v, idx_k, d_pos, d, eff_m);
         attn_prefill_dense_batch_dev_kernel<<<dim3(attn_heads, 1), 256, d * sizeof(float), stream>>>(
             kv.p, kv_scales.p, q, out, d_pos, attn_heads, d);
     }
@@ -6926,7 +7012,7 @@ struct MtpDrafter {
         : cfg(c), layer_idx(lidx),
           eh_cat(size_t(c.hidden) * 2), h_buf(c.hidden), x_buf(c.hidden), y_buf(c.hidden),
           shortcut_buf(c.hidden), attn_q(size_t(c.attn_heads) * c.head_dim), attn_k(c.head_dim),
-          attn_v(c.head_dim), attn_out(size_t(c.attn_heads) * c.head_dim), idx_k(c.idx_dim),
+          attn_v(c.head_dim), attn_out(size_t(c.attn_heads) * c.head_dim), idx_k(c.idx_dim ? c.idx_dim : 1U),
           moe_z(c.latent), moe_mixed(c.latent), moe_up(c.hidden), moe_logits(c.experts),
           moe_weights(c.top_k), moe_act(size_t(c.top_k) * 4096), moe_slots(size_t(c.top_k) * c.latent),
           shexp_act(4096), shexp_out(c.hidden), moe_ids(c.top_k) {
@@ -6987,8 +7073,9 @@ struct MtpDrafter {
             matmat_q8_0_soa_cuda_kernel<4, 1><<<(rows + 3) / 4, 128, 0, stream>>>(
                 static_cast<const std::uint8_t *>(w), x, y, k, rows, clamp);
         else if (t == GgmlType::IU4_G64_SOA) {
+            static const bool mtp_rpb16 = (std::getenv("STRIX_NANO_MTP_RPB16") != nullptr);
             const unsigned smem = iu4_h2_smem_bytes(1U, k);
-            if (rows > 4096U)
+            if (rows > 4096U || (mtp_rpb16 && rows >= 3072U))
                 matmat_iu4_g64_soa_cuda_kernel<16, 1><<<(rows + 15) / 16, 512, smem, stream>>>(
                     static_cast<const std::uint8_t *>(w), x, y, k, rows, clamp);
             else
@@ -7007,7 +7094,8 @@ struct MtpDrafter {
                     STRIX_GN_API(Stream_t) stream, bool h_first = false,
                     const std::function<void()> &mark_dense = {},
                     const std::function<void()> &mark_moe = {},
-                    const std::function<void()> &mark_other = {}) {
+                    const std::function<void()> &mark_other = {},
+                    bool skip_indexer = false) {
         const std::string p = "blk." + std::to_string(layer_idx) + ".";
         const unsigned H = cfg.hidden;
         mtp_concat_norm_kernel<<<1, 256, 0, stream>>>(emb, prev_hidden, store.f32(p + "nextn.enorm.weight"),
@@ -7019,16 +7107,66 @@ struct MtpDrafter {
         rmsnorm_fast_kernel<<<1, 256, 0, stream>>>(h_buf.p, x_buf.p, store.f32(p + "attn_norm.weight"), H,
                                                    cfg.rms_eps);
         if (mark_other) mark_other();
+#ifndef __HIPCC__
+        {
+            static const bool no_mtp_fuse = (std::getenv("STRIX_NANO_NO_MTP_FUSE") != nullptr);
+            static const bool mtp_rpb16 = (std::getenv("STRIX_NANO_MTP_RPB16") != nullptr);
+            const unsigned rq = cfg.attn_heads * cfg.head_dim, rk = cfg.head_dim, rv = cfg.head_dim;
+            const unsigned ri = skip_indexer ? 0U : cfg.idx_dim;
+            const unsigned tot_r = rq + rk + rv + ri;
+            const auto &tq = store.req(p + "attn_q.weight");
+            if (!no_mtp_fuse && tq.dtype == GgmlType::IU4_G64_SOA) {
+                const unsigned h2_smem = iu4_h2_smem_bytes(1U, H);
+                if (mtp_rpb16)
+                    matmat_soa_attn4_cuda_kernel<true, 16, 1><<<(tot_r + 15) / 16, 512, h2_smem, stream>>>(
+                        tq.dev->p, attn_q.p, rq,
+                        store.req(p + "attn_k.weight").dev->p, attn_k.p, rk,
+                        store.req(p + "attn_v.weight").dev->p, attn_v.p, rv,
+                        store.req(p + "indexer.attn_k.weight").dev->p, idx_k.p, ri,
+                        x_buf.p, H);
+                else
+                    matmat_soa_attn4_cuda_kernel<true, 8, 1><<<(tot_r + 7) / 8, 256, h2_smem, stream>>>(
+                        tq.dev->p, attn_q.p, rq,
+                        store.req(p + "attn_k.weight").dev->p, attn_k.p, rk,
+                        store.req(p + "attn_v.weight").dev->p, attn_v.p, rv,
+                        store.req(p + "indexer.attn_k.weight").dev->p, idx_k.p, ri,
+                        x_buf.p, H);
+            } else if (!no_mtp_fuse && tq.dtype == GgmlType::Q8_0_SOA) {
+                matmat_soa_attn4_cuda_kernel<false, 4, 1><<<(tot_r + 3) / 4, 128, 0, stream>>>(
+                    tq.dev->p, attn_q.p, rq,
+                    store.req(p + "attn_k.weight").dev->p, attn_k.p, rk,
+                    store.req(p + "attn_v.weight").dev->p, attn_v.p, rv,
+                    store.req(p + "indexer.attn_k.weight").dev->p, idx_k.p, ri,
+                    x_buf.p, H);
+            } else if (!no_mtp_fuse && tq.dtype == GgmlType::BF16) {
+                matvec_bf16_attn4_kernel<8><<<(tot_r + 7) / 8, 256, H * sizeof(float), stream>>>(
+                    reinterpret_cast<const std::uint16_t *>(tq.dev->p), attn_q.p, rq,
+                    reinterpret_cast<const std::uint16_t *>(store.req(p + "attn_k.weight").dev->p), attn_k.p, rk,
+                    reinterpret_cast<const std::uint16_t *>(store.req(p + "attn_v.weight").dev->p), attn_v.p, rv,
+                    reinterpret_cast<const std::uint16_t *>(store.req(p + "indexer.attn_k.weight").dev->p), idx_k.p, ri,
+                    x_buf.p, H);
+            } else {
+                matvec(p + "attn_q.weight", x_buf.p, attn_q.p, H, rq, -1.f, stream);
+                matvec(p + "attn_k.weight", x_buf.p, attn_k.p, H, rk, -1.f, stream);
+                matvec(p + "attn_v.weight", x_buf.p, attn_v.p, H, rv, -1.f, stream);
+                if (!skip_indexer)
+                    matvec(p + "indexer.attn_k.weight", x_buf.p, idx_k.p, H, cfg.idx_dim, -1.f, stream);
+            }
+        }
+#else
         matvec(p + "attn_q.weight", x_buf.p, attn_q.p, H, cfg.attn_heads * cfg.head_dim, -1.f, stream);
         matvec(p + "attn_k.weight", x_buf.p, attn_k.p, H, cfg.head_dim, -1.f, stream);
         matvec(p + "attn_v.weight", x_buf.p, attn_v.p, H, cfg.head_dim, -1.f, stream);
-        matvec(p + "indexer.attn_k.weight", x_buf.p, idx_k.p, H, cfg.idx_dim, -1.f, stream);
+        if (!skip_indexer)
+            matvec(p + "indexer.attn_k.weight", x_buf.p, idx_k.p, H, cfg.idx_dim, -1.f, stream);
+#endif
         if (mark_dense) mark_dense();
-        layernorm_fast_kernel<<<1, 256, 0, stream>>>(idx_k.p, idx_k.p, store.f32(p + "indexer.k_norm.weight"),
-                                                     store.f32(p + "indexer.k_norm.bias"), cfg.idx_dim,
-                                                     cfg.ln_eps);
+        if (!skip_indexer)
+            layernorm_fast_kernel<<<1, 256, 0, stream>>>(idx_k.p, idx_k.p, store.f32(p + "indexer.k_norm.weight"),
+                                                         store.f32(p + "indexer.k_norm.bias"), cfg.idx_dim,
+                                                         cfg.ln_eps);
         attn_cache->step_device(attn_q.p, attn_k.p, attn_v.p, idx_k.p, attn_out.p, cfg.attn_heads, d_pos,
-                                stream);
+                                stream, skip_indexer ? 0U : cfg.idx_dim);
         if (mark_other) mark_other();
         matvec(p + "attn_output.weight", attn_out.p, y_buf.p, cfg.attn_heads * cfg.head_dim, H, -1.f, stream);
         if (mark_dense) mark_dense();
@@ -7039,6 +7177,49 @@ struct MtpDrafter {
         rmsnorm_fast_kernel<<<1, 256, 0, stream>>>(h_buf.p, x_buf.p, store.f32(p + "ffn_norm.weight"), H,
                                                    cfg.rms_eps);
         if (mark_other) mark_other();
+#ifndef __HIPCC__
+        {
+            static const bool no_mtp_fuse = (std::getenv("STRIX_NANO_NO_MTP_FUSE") != nullptr);
+            const auto &tg = store.req(p + "ffn_gate_inp.weight");
+            if (!no_mtp_fuse && tg.dtype == GgmlType::IU4_G64_SOA) {
+                const unsigned h2_smem = iu4_h2_smem_bytes(1U, H);
+                matmat_soa_pair_cuda_kernel<true, 8, 1><<<(cfg.experts + cfg.latent + 7) / 8, 256, h2_smem, stream>>>(
+                    tg.dev->p, moe_logits.p, cfg.experts,
+                    store.req(p + "ffn_latent_down.weight").dev->p, moe_z.p, cfg.latent,
+                    shortcut_buf.p, H);
+                if (mark_dense) mark_dense();
+                route_fast_batch_kernel<<<1, 32, 0, stream>>>(moe_logits.p, store.f32(p + "exp_probs_b.bias"),
+                                                              cfg.experts, cfg.top_k, moe_ids.p, moe_weights.p);
+                if (mark_other) mark_other();
+            } else if (!no_mtp_fuse && tg.dtype == GgmlType::Q8_0_SOA) {
+                matmat_soa_pair_cuda_kernel<false, 4, 1><<<(cfg.experts + cfg.latent + 3) / 4, 128, 0, stream>>>(
+                    tg.dev->p, moe_logits.p, cfg.experts,
+                    store.req(p + "ffn_latent_down.weight").dev->p, moe_z.p, cfg.latent,
+                    shortcut_buf.p, H);
+                if (mark_dense) mark_dense();
+                route_fast_batch_kernel<<<1, 32, 0, stream>>>(moe_logits.p, store.f32(p + "exp_probs_b.bias"),
+                                                              cfg.experts, cfg.top_k, moe_ids.p, moe_weights.p);
+                if (mark_other) mark_other();
+            } else if (!no_mtp_fuse && tg.dtype == GgmlType::BF16) {
+                matvec_bf16_pair_kernel<8><<<(cfg.experts + cfg.latent + 7) / 8, 256, H * sizeof(float), stream>>>(
+                    reinterpret_cast<const std::uint16_t *>(tg.dev->p), moe_logits.p, cfg.experts,
+                    reinterpret_cast<const std::uint16_t *>(store.req(p + "ffn_latent_down.weight").dev->p),
+                    moe_z.p, cfg.latent, shortcut_buf.p, H);
+                if (mark_dense) mark_dense();
+                route_fast_batch_kernel<<<1, 32, 0, stream>>>(moe_logits.p, store.f32(p + "exp_probs_b.bias"),
+                                                              cfg.experts, cfg.top_k, moe_ids.p, moe_weights.p);
+                if (mark_other) mark_other();
+            } else {
+                matvec(p + "ffn_gate_inp.weight", shortcut_buf.p, moe_logits.p, H, cfg.experts, -1.f, stream);
+                if (mark_dense) mark_dense();
+                route_fast_batch_kernel<<<1, 32, 0, stream>>>(moe_logits.p, store.f32(p + "exp_probs_b.bias"),
+                                                              cfg.experts, cfg.top_k, moe_ids.p, moe_weights.p);
+                if (mark_other) mark_other();
+                matvec(p + "ffn_latent_down.weight", shortcut_buf.p, moe_z.p, H, cfg.latent, -1.f, stream);
+                if (mark_dense) mark_dense();
+            }
+        }
+#else
         matvec(p + "ffn_gate_inp.weight", shortcut_buf.p, moe_logits.p, H, cfg.experts, -1.f, stream);
         if (mark_dense) mark_dense();
         route_fast_batch_kernel<<<1, 32, 0, stream>>>(moe_logits.p, store.f32(p + "exp_probs_b.bias"),
@@ -7046,6 +7227,7 @@ struct MtpDrafter {
         if (mark_other) mark_other();
         matvec(p + "ffn_latent_down.weight", shortcut_buf.p, moe_z.p, H, cfg.latent, -1.f, stream);
         if (mark_dense) mark_dense();
+#endif
         const auto &up_exps = store.req(p + "ffn_up_exps.weight");
         const auto &dn_exps = store.req(p + "ffn_down_exps.weight");
 #ifdef __HIPCC__
@@ -7243,6 +7425,12 @@ struct NanoRunner {
 #else
     std::unique_ptr<ExactScreenedHead> screened_head;
     std::unique_ptr<gpu::Buffer<Byte>> draft_head_iu4;
+    std::unique_ptr<gpu::Buffer<Byte>> draft_head_shortlist_iu4;
+    std::unique_ptr<gpu::Buffer<std::uint32_t>> draft_shortlist_to_vocab;
+    unsigned draft_shortlist_k = 0;
+    unsigned draft_shortlist_blocks = 0;
+    bool skip_indexer = false;
+    std::unique_ptr<gpu::Buffer<float>> pf_y_cat;
 #endif
 
     struct PrefillProfile {
@@ -7519,7 +7707,12 @@ struct NanoRunner {
                 gdp_log_a.emplace(l, std::move(buf));
             }
             if (set.find(p + "indexer.attn_k.weight") && store.map.count(p + "indexer.attn_k.weight")) {
-                attn_cache.emplace(l, std::make_unique<DeviceAttnCache>(capacity, cfg.head_dim, cfg.idx_dim,
+#ifndef __HIPCC__
+                const unsigned idx_d = skip_indexer ? 0U : cfg.idx_dim;
+#else
+                const unsigned idx_d = cfg.idx_dim;
+#endif
+                attn_cache.emplace(l, std::make_unique<DeviceAttnCache>(capacity, cfg.head_dim, idx_d,
                                                                         cfg.idx_top_k));
             }
         }
@@ -7618,6 +7811,27 @@ struct NanoRunner {
                        unsigned rows, float clamp = -1.f, bool reuse_x_bf16 = false) {
         launch_matmat_from(store, name, X, Y, T, k, rows, clamp, reuse_x_bf16);
     }
+
+#if defined(STRIX_NANO_HAS_BLAS) && !defined(__HIPCC__)
+    void stage_weight_bf16_cuda(const ResidentTensor &rt, unsigned rows, unsigned k, std::uint16_t *dst) const {
+        const size_t need = size_t(rows) * k;
+        if (rt.dtype == GgmlType::BF16) {
+            gpu::check(cudaMemcpyAsync(dst, rt.dev->p, need * sizeof(std::uint16_t),
+                                       cudaMemcpyDeviceToDevice, stream));
+        } else if (rt.dtype == GgmlType::IU4_G64_SOA) {
+            const size_t n_groups = need / 64U;
+            const auto *bytes = static_cast<const std::uint8_t *>(rt.dev->p);
+            dequant_iu4_g64_soa_to_bf16_cuda_kernel<<<unsigned((n_groups + 31U) / 32U), 256, 0, stream>>>(
+                bytes, reinterpret_cast<const std::uint16_t *>(bytes + need / 2U), dst, n_groups);
+        } else if (rt.dtype == GgmlType::Q8_0_SOA) {
+            const size_t n_blocks = need / 32U;
+            const auto *bytes = static_cast<const std::uint8_t *>(rt.dev->p);
+            dequant_q8_0_soa_to_bf16_cuda_kernel<<<unsigned((n_blocks + 63U) / 64U), 256, 0, stream>>>(
+                reinterpret_cast<const std::int8_t *>(bytes),
+                reinterpret_cast<const std::uint16_t *>(bytes + need), dst, n_blocks);
+        }
+    }
+#endif
 
     void launch_matmat_from(const ResidentStore &st, const std::string &name, const float *X, float *Y,
                             unsigned T, unsigned k, unsigned rows, float clamp = -1.f,
@@ -8138,7 +8352,12 @@ struct NanoRunner {
 #endif
             ;
         if (attn_bf16 && T == 1) {
-            const unsigned rq = cfg.attn_heads * cfg.head_dim, rk = cfg.head_dim, rv = cfg.head_dim, ri = cfg.idx_dim;
+#ifndef __HIPCC__
+            const unsigned ri = skip_indexer ? 0U : cfg.idx_dim;
+#else
+            const unsigned ri = cfg.idx_dim;
+#endif
+            const unsigned rq = cfg.attn_heads * cfg.head_dim, rk = cfg.head_dim, rv = cfg.head_dim;
             const auto &tq = store.req(p + "attn_q.weight");
 #ifndef __HIPCC__
             if (tq.dtype == GgmlType::IU4_G64_SOA) {
@@ -8174,7 +8393,12 @@ struct NanoRunner {
                 reinterpret_cast<const std::uint16_t *>(store.req(p + "indexer.attn_k.weight").dev->p), pf.idx_k->p, ri,
                 pf.x->p, cfg.hidden);
         } else if (attn_bf16 && T >= 2 && T <= 4) {
-            const unsigned rq = cfg.attn_heads * cfg.head_dim, rk = cfg.head_dim, rv = cfg.head_dim, ri = cfg.idx_dim;
+#ifndef __HIPCC__
+            const unsigned ri = skip_indexer ? 0U : cfg.idx_dim;
+#else
+            const unsigned ri = cfg.idx_dim;
+#endif
+            const unsigned rq = cfg.attn_heads * cfg.head_dim, rk = cfg.head_dim, rv = cfg.head_dim;
             const auto &tq = store.req(p + "attn_q.weight");
 #ifndef __HIPCC__
             if (tq.dtype == GgmlType::IU4_G64_SOA || tq.dtype == GgmlType::Q8_0_SOA) {
@@ -8233,8 +8457,14 @@ struct NanoRunner {
             launch_matmat(p + "attn_q.weight", pf.x->p, pf.attn_q->p, T, cfg.hidden, cfg.attn_heads * cfg.head_dim, -1.f, x_cast);
             launch_matmat(p + "attn_k.weight", pf.x->p, pf.attn_k->p, T, cfg.hidden, cfg.head_dim, -1.f, x_cast);
             launch_matmat(p + "attn_v.weight", pf.x->p, pf.attn_v->p, T, cfg.hidden, cfg.head_dim, -1.f, x_cast);
+#ifndef __HIPCC__
+            if (!skip_indexer)
+#endif
             launch_matmat(p + "indexer.attn_k.weight", pf.x->p, pf.idx_k->p, T, cfg.hidden, cfg.idx_dim, -1.f, x_cast);
         }
+#ifndef __HIPCC__
+        if (!skip_indexer)
+#endif
         layernorm_batch_kernel<<<T, 256, 0, stream>>>(
             pf.idx_k->p, pf.idx_k->p, store.f32(p + "indexer.k_norm.weight"),
             store.f32(p + "indexer.k_norm.bias"), cfg.idx_dim, cfg.ln_eps);
@@ -8242,13 +8472,25 @@ struct NanoRunner {
         prof_dec_mark(&dec_prof.attn_proj_ms);
         if (dec_prof_active) {
             dec_prof.attn_proj_bytes += mat_bytes_of(p + "attn_q.weight") + mat_bytes_of(p + "attn_k.weight") +
-                                        mat_bytes_of(p + "attn_v.weight") + mat_bytes_of(p + "indexer.attn_k.weight");
+                                        mat_bytes_of(p + "attn_v.weight")
+#ifndef __HIPCC__
+                                        + (skip_indexer ? 0ULL : mat_bytes_of(p + "indexer.attn_k.weight"))
+#else
+                                        + mat_bytes_of(p + "indexer.attn_k.weight")
+#endif
+                ;
         }
 
         auto &ac = *attn_cache.at(l);
         attn_cache_append_batch_dev_kernel<<<T, 96, 0, stream>>>(
             ac.kv.p, ac.kv_scales.p, ac.index.p, ac.index_scales.p, pf.attn_k->p, pf.attn_v->p, pf.idx_k->p,
-            d_pos0, ac.d, ac.m);
+            d_pos0, ac.d,
+#ifndef __HIPCC__
+            skip_indexer ? 0U : ac.m
+#else
+            ac.m
+#endif
+            );
         pf_prof.attn_kv_ms += prof_mark();
         prof_dec_mark(&dec_prof.attn_kv_ms);
         if (ac.d == 256U && cfg.attn_heads == 16U && T >= 16U) {
@@ -8429,6 +8671,29 @@ struct NanoRunner {
                 sc_cast = true;
             }
 #endif
+#if defined(STRIX_NANO_HAS_BLAS) && !defined(__HIPCC__)
+            static const bool pf_pair = (std::getenv("STRIX_NANO_NO_PF_PAIR") == nullptr);
+            if (pf_pair && T > 8 && (moe_pair_dt == GgmlType::IU4_G64_SOA || moe_pair_dt == GgmlType::Q8_0_SOA || moe_pair_dt == GgmlType::BF16)) {
+                const unsigned r0 = cfg.experts, r1 = cfg.latent, tot_r = r0 + r1;
+                const size_t w_need = size_t(tot_r) * cfg.hidden;
+                const size_t y_need = size_t(T) * tot_r;
+                if (!pf.w_bf16_tmp || pf.w_bf16_tmp->n < w_need)
+                    pf.w_bf16_tmp = std::make_unique<gpu::Buffer<std::uint16_t>>(w_need);
+                if (!pf_y_cat || pf_y_cat->n < y_need)
+                    pf_y_cat = std::make_unique<gpu::Buffer<float>>(y_need);
+                stage_weight_bf16_cuda(store.req(p + "ffn_gate_inp.weight"), r0, cfg.hidden, pf.w_bf16_tmp->p);
+                stage_weight_bf16_cuda(store.req(p + "ffn_latent_down.weight"), r1, cfg.hidden, pf.w_bf16_tmp->p + size_t(r0) * cfg.hidden);
+                cublas.gemm_bf16_f32(pf.w_bf16_tmp->p, pf.x_bf16->p, pf_y_cat->p, T, cfg.hidden, tot_r, stream);
+                split_pair_rows_kernel<<<T, 256, 0, stream>>>(pf_y_cat->p, pf.moe_logits->p, r0, pf.moe_z->p, r1);
+                pf_prof.moe_gate_gemm_ms += prof_mark();
+                route_fast_batch_kernel<<<T, 32, 0, stream>>>(
+                    pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"), cfg.experts, cfg.top_k, pf.moe_ids->p,
+                    pf.moe_weights->p);
+                pf_prof.moe_topk_ms += prof_mark();
+                pf_prof.moe_route_ms = pf_prof.moe_gate_gemm_ms + pf_prof.moe_topk_ms + pf_prof.moe_lat_down_ms;
+            } else
+#endif
+            {
             launch_matmat(p + "ffn_gate_inp.weight", pf.shortcut->p, pf.moe_logits->p, T, cfg.hidden, cfg.experts, -1.f, sc_cast);
             pf_prof.moe_gate_gemm_ms += prof_mark();
             route_fast_batch_kernel<<<T, 32, 0, stream>>>(
@@ -8438,6 +8703,7 @@ struct NanoRunner {
             launch_matmat(p + "ffn_latent_down.weight", pf.shortcut->p, pf.moe_z->p, T, cfg.hidden, cfg.latent, -1.f, sc_cast);
             pf_prof.moe_lat_down_ms += prof_mark();
             pf_prof.moe_route_ms = pf_prof.moe_gate_gemm_ms + pf_prof.moe_topk_ms + pf_prof.moe_lat_down_ms;
+            }
         }
 
         const auto &up_exps = store.req(p + "ffn_up_exps.weight");
@@ -8729,16 +8995,33 @@ struct NanoRunner {
 #endif
         launch_matmat_from(mtp_drafter->store, p + "attn_k.weight", pf.x->p, pf.attn_k->p, t_warm, H, cfg.head_dim, -1.f, x_cast);
         launch_matmat_from(mtp_drafter->store, p + "attn_v.weight", pf.x->p, pf.attn_v->p, t_warm, H, cfg.head_dim, -1.f, x_cast);
+#ifndef __HIPCC__
+        if (!skip_indexer) {
+            launch_matmat_from(mtp_drafter->store, p + "indexer.attn_k.weight", pf.x->p, pf.idx_k->p, t_warm, H, cfg.idx_dim, -1.f, x_cast);
+            layernorm_batch_kernel<<<t_warm, 256, 0, stream>>>(
+                pf.idx_k->p, pf.idx_k->p,
+                mtp_drafter->store.f32(p + "indexer.k_norm.weight"),
+                mtp_drafter->store.f32(p + "indexer.k_norm.bias"),
+                cfg.idx_dim, cfg.ln_eps);
+        }
+#else
         launch_matmat_from(mtp_drafter->store, p + "indexer.attn_k.weight", pf.x->p, pf.idx_k->p, t_warm, H, cfg.idx_dim, -1.f, x_cast);
         layernorm_batch_kernel<<<t_warm, 256, 0, stream>>>(
             pf.idx_k->p, pf.idx_k->p,
             mtp_drafter->store.f32(p + "indexer.k_norm.weight"),
             mtp_drafter->store.f32(p + "indexer.k_norm.bias"),
             cfg.idx_dim, cfg.ln_eps);
+#endif
         auto &ac = *mtp_drafter->attn_cache;
         attn_cache_append_batch_dev_kernel<<<t_warm, 96, 0, stream>>>(
             ac.kv.p, ac.kv_scales.p, ac.index.p, ac.index_scales.p,
-            pf.attn_k->p, pf.attn_v->p, pf.idx_k->p, d_pos0, ac.d, ac.m);
+            pf.attn_k->p, pf.attn_v->p, pf.idx_k->p, d_pos0, ac.d,
+#ifndef __HIPCC__
+            skip_indexer ? 0U : ac.m
+#else
+            ac.m
+#endif
+            );
     }
 
     // Graph-safe batched forward using device pointer d_pos0 and token IDs already in pf.d_tok_ids->p.
@@ -8837,6 +9120,17 @@ struct NanoRunner {
             return;
         }
 #else
+        if (draft_head_shortlist_iu4 && draft_shortlist_to_vocab && draft_shortlist_k > 0U) {
+            gpu::check(STRIX_GN_API(MemsetAsync)(bad_flag.p, 0, sizeof(unsigned), stream));
+            const unsigned h2_smem = iu4_h2_smem_bytes(1U, cfg.hidden);
+            argmax_soa_batch_partial_cuda_kernel<true, 8, 1><<<draft_shortlist_blocks, 256, h2_smem, stream>>>(
+                draft_head_shortlist_iu4->p, h, d_batch_part_val.p, d_batch_part_id.p, bad_flag.p,
+                cfg.hidden, draft_shortlist_k);
+            argmax_batch_final_kernel<<<1, 256, 0, stream>>>(d_batch_part_val.p, d_batch_part_id.p,
+                                                             draft_shortlist_blocks, out_id, d_batch_best_val.p);
+            map_shortlist_id_kernel<<<1, 1, 0, stream>>>(out_id, draft_shortlist_to_vocab->p);
+            return;
+        }
         if (draft_head_iu4) {
             gpu::check(STRIX_GN_API(MemsetAsync)(bad_flag.p, 0, sizeof(unsigned), stream));
             const unsigned h2_smem = iu4_h2_smem_bytes(1U, cfg.hidden);
@@ -8974,7 +9268,13 @@ struct NanoRunner {
             mtp_drafter->draft_step(mtp_emb_buf.p, prev_h_ptr, d_mtp_pos[k].p, mtp_h_out.p, stream, h_first,
                                     dec_prof_active ? [&]() { prof_dec_mark(&dec_prof.draft_dense_ms); } : std::function<void()>{},
                                     dec_prof_active ? [&]() { prof_dec_mark(&dec_prof.draft_moe_ms); } : std::function<void()>{},
-                                    dec_prof_active ? [&]() { prof_dec_mark(&dec_prof.draft_other_ms); } : std::function<void()>{});
+                                    dec_prof_active ? [&]() { prof_dec_mark(&dec_prof.draft_other_ms); } : std::function<void()>{},
+#ifndef __HIPCC__
+                                    skip_indexer
+#else
+                                    false
+#endif
+                                    );
             argmax_draft_device(mtp_h_out.p, d_draft_ids.p + k);
             prof_dec_mark(&dec_prof.draft_head_ms);
             prev_h_ptr = mtp_h_out.p;
@@ -9037,6 +9337,11 @@ inline int run_main(int argc, char **argv) {
     DenseFmt draft_fmt = DenseFmt::BF16;
     HeadFmt head_fmt = HeadFmt::Auto;
     HeadFmt draft_head_fmt = HeadFmt::Auto;
+#ifndef __HIPCC__
+    unsigned draft_shortlist_k = 0;
+    std::string draft_shortlist_file;
+    bool draft_shortlist_k_set = false;
+#endif
     std::string profile = "fast";
     bool dense_fmt_set = false, draft_fmt_set = false, head_fmt_set = false, draft_head_fmt_set = false;
     bool screened_bits_set = false, mtp_draft_set = false, prefill_chunk_set = false;
@@ -9071,6 +9376,10 @@ inline int run_main(int argc, char **argv) {
         else if (a == "--draft-fmt") { draft_fmt = parse_dense_fmt(next()); draft_fmt_set = true; }
         else if (a == "--head-fmt") { head_fmt = parse_head_fmt(next()); head_fmt_set = true; }
         else if (a == "--draft-head-fmt") { draft_head_fmt = parse_head_fmt(next()); draft_head_fmt_set = true; }
+#ifndef __HIPCC__
+        else if (a == "--draft-shortlist-k") { draft_shortlist_k = unsigned(std::stoul(next())); draft_shortlist_k_set = true; }
+        else if (a == "--draft-shortlist-file") { draft_shortlist_file = next(); }
+#endif
         else if (a == "--target-only") { mtp_draft = 0; mtp_draft_set = true; }
         else if (a == "--help" || a == "-h") {
             std::cout << "strix-nemochonk-run (GGUF Nano-95B fast path)\n"
@@ -9107,6 +9416,7 @@ inline int run_main(int argc, char **argv) {
 #else
         if (!screened_bits_set) screened_bits = 8;
         if (!draft_fmt_set && !mtp_path.empty()) draft_fmt = DenseFmt::IU4; // 128/128 exact vs K=0
+        if (!draft_shortlist_k_set && !mtp_path.empty()) draft_shortlist_k = 32768U; // 8x smaller draft head
 #endif
         if (!mtp_draft_set && !mtp_path.empty()) mtp_draft = 1;
     } else if (profile == "turbo") {
@@ -9116,6 +9426,7 @@ inline int run_main(int argc, char **argv) {
         if (!mtp_draft_set && !mtp_path.empty()) mtp_draft = 1; // 61.76 tok/s on 1x Strix Halo (bf16 draft beats iu4 acc)
 #else
         if (!draft_fmt_set && !mtp_path.empty()) draft_fmt = DenseFmt::IU4; // 128/128 exact vs K=0
+        if (!draft_shortlist_k_set && !mtp_path.empty()) draft_shortlist_k = 32768U; // 8x smaller draft head
 #endif
     } else {
         throw std::invalid_argument("invalid --profile (expected exact|fast|turbo): " + profile);
@@ -9159,12 +9470,31 @@ inline int run_main(int argc, char **argv) {
     runner.prefill_chunk = std::max(1U, prefill_chunk);
     runner.profile_prefill = profile_prefill;
     runner.profile_decode = profile_decode;
+#ifndef __HIPCC__
+    auto prompt = parse_ids(prompt_ids_str);
+    if (prompt_fill > 0) {
+        prompt.assign(prompt_fill, 1327U);
+        prompt[0] = set.cfg.bos_id;
+    }
+    if (prompt.empty()) prompt.push_back(set.cfg.bos_id);
+    const bool force_indexer = (std::getenv("STRIX_NANO_INDEXER_FORCE") != nullptr);
+    const unsigned max_seq_est = unsigned(prompt.size()) + max_tokens;
+    runner.skip_indexer = !force_indexer && (ctx <= set.cfg.idx_top_k || max_seq_est <= set.cfg.idx_top_k);
+#endif
     auto t0 = Clock::now();
     for (size_t i = 0; i < set.shards.size(); ++i)
         runner.store.load_shard_fast(set, i);
     runner.init_layers(set);
     if (!mtp_path.empty()) {
+#ifndef __HIPCC__
+        const unsigned mtp_idx_dim = runner.skip_indexer ? 0U : set.cfg.idx_dim;
+        ModelConfig mtp_cfg = set.cfg;
+        mtp_cfg.idx_dim = mtp_idx_dim;
+        runner.mtp_drafter = std::make_unique<MtpDrafter>(mtp_cfg, ctx, 40);
+        runner.mtp_drafter->cfg.idx_dim = set.cfg.idx_dim;
+#else
         runner.mtp_drafter = std::make_unique<MtpDrafter>(set.cfg, ctx, 40);
+#endif
         runner.mtp_drafter->load(mtp_path);
     }
 #ifdef __HIPCC__
@@ -9205,6 +9535,30 @@ inline int run_main(int argc, char **argv) {
                 runner.stream);
         }
     }
+    if (runner.mtp_drafter && draft_shortlist_k > 0U && draft_shortlist_k < set.cfg.vocab) {
+        strix::spec::DraftShortlist sl;
+        if (!draft_shortlist_file.empty()) {
+            std::ifstream f(draft_shortlist_file);
+            if (!f) throw std::runtime_error("cannot open --draft-shortlist-file: " + draft_shortlist_file);
+            std::vector<std::uint32_t> ranked;
+            std::uint32_t vid = 0;
+            while (f >> vid && ranked.size() < draft_shortlist_k) ranked.push_back(vid);
+            sl = strix::spec::build_draft_shortlist_from_ranked_ids(ranked, set.cfg.vocab);
+        } else {
+            // Deterministic frequency proxy: ascending token id (special + most frequent BPE merges).
+            std::vector<std::uint64_t> freqs(set.cfg.vocab);
+            for (std::size_t i = 0; i < freqs.size(); ++i) freqs[i] = static_cast<std::uint64_t>(set.cfg.vocab - i);
+            sl = strix::spec::build_draft_shortlist_from_frequencies(freqs, draft_shortlist_k);
+        }
+        if (runner.store.build_draft_shortlist_iu4_cuda(sl, runner.stream,
+                                                        runner.draft_head_shortlist_iu4,
+                                                        runner.draft_shortlist_to_vocab)) {
+            runner.draft_shortlist_k = unsigned(sl.top_k);
+            runner.draft_shortlist_blocks = std::min<unsigned>((runner.draft_shortlist_k + 7U) / 8U,
+                                                               runner.soa_argmax_blocks);
+        }
+    }
+    (void)draft_shortlist_k_set;
     if (dense_fmt != DenseFmt::BF16) {
         runner.store.quantize_all_dense(dense_fmt, runner.stream, "Main");
         runner.store.quantize_output_head_soa(dense_fmt, runner.stream);
@@ -9237,15 +9591,20 @@ inline int run_main(int argc, char **argv) {
               << (double(runner.store.total_bytes) / double(1ULL << 30)) << " GiB in " << load_s
               << " s | chunk=" << runner.prefill_chunk << " graph=" << (use_graph ? "on" : "off")
               << " mtp=" << (runner.mtp_drafter ? "loaded" : "off")
+#ifndef __HIPCC__
+              << " indexer=" << (runner.skip_indexer ? "skip(ctx<=2048)" : "append")
+#endif
               << " | VRAM=" << (double(total_b - free_b) / double(1ULL << 30)) << " / "
               << (double(total_b) / double(1ULL << 30)) << " GiB\n";
 
+#ifdef __HIPCC__
     auto prompt = parse_ids(prompt_ids_str);
     if (prompt_fill > 0) {
         prompt.assign(prompt_fill, 1327U);
         prompt[0] = set.cfg.bos_id;
     }
     if (prompt.empty()) prompt.push_back(set.cfg.bos_id);
+#endif
     const bool use_mtp = (mtp_draft > 0 && runner.mtp_drafter != nullptr);
 
 #if defined(STRIX_NANO_HAS_BLAS) && !defined(__HIPCC__)
