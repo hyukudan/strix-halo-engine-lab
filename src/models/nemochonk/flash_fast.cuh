@@ -814,6 +814,220 @@ __global__ void fill_iota_kernel(unsigned *ids, unsigned n) {
     if (i < n) ids[i] = i;
 }
 
+__global__ void round_iq_e4m3_batch_kernel(const float *__restrict__ iq,
+                                           float *__restrict__ out,
+                                           unsigned m, unsigned heads) {
+    const unsigned h = blockIdx.x;
+    const unsigned tok = blockIdx.y;
+    if (h >= heads) return;
+    const std::size_t base = (std::size_t(tok) * heads + h) * m;
+    const unsigned t = threadIdx.x;
+    __shared__ float smax[128];
+    float local = 0.0f;
+    for (unsigned j = t; j < m; j += blockDim.x)
+        local = fmaxf(local, fabsf(iq[base + j]));
+    smax[t] = local;
+    __syncthreads();
+    for (unsigned s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (t < s) smax[t] = fmaxf(smax[t], smax[t + s]);
+        __syncthreads();
+    }
+    const float peak = smax[0];
+    const float scale = (peak == 0.0f) ? 1.0f : exp2f(ceilf(log2f(fmaxf(peak / 448.0f, 0x1p-126f))));
+    for (unsigned j = t; j < m; j += blockDim.x)
+        out[base + j] = scale * sf::e4m3(sf::e4m3_encode(iq[base + j] / scale));
+}
+
+// IEEE-754 float -> descending monotonic uint32 key (larger float => smaller key, NaN => 0xFFFFFFFF)
+__device__ __forceinline__ std::uint32_t dsa_float_to_desc_key(float f) {
+    if (isnan(f)) return 0xFFFFFFFFU;
+    const std::uint32_t u = __float_as_uint(f);
+    const std::uint32_t mask = (u & 0x80000000U) ? 0xFFFFFFFFU : 0x80000000U;
+    return ~(u ^ mask);
+}
+
+// Tiled batched DSA indexer score kernel: loads/dequantizes BK=16 E4M3 keys once per BQ=8 queries.
+// Exact math matches gpu::index_scores: sum_h w[h] * max(dot(q_h, k), 0) / sqrt(128 * 8).
+__global__ __launch_bounds__(128) void dsa_index_scores_batch_kernel(
+    const std::uint8_t *__restrict__ keys,
+    const float *__restrict__ scales,
+    const float *__restrict__ q,       // [B, 8, 128]
+    const float *__restrict__ w,       // [B, 8]
+    float *__restrict__ scores,        // [B, score_stride]
+    unsigned base_pos,
+    unsigned n_tok,
+    unsigned max_n,
+    unsigned score_stride) {
+    constexpr unsigned BK = 16U;
+    constexpr unsigned BQ = 8U;
+    constexpr unsigned M = 128U;
+    constexpr unsigned HEADS = 8U;
+
+    __shared__ float s_k[BK][M]; // 8 KiB
+
+    const unsigned tid = threadIdx.x;
+    const unsigned kt = blockIdx.x * BK;
+    const unsigned q0 = blockIdx.y * BQ;
+
+    // Cooperative load: 128 threads load 16 keys x 128 bytes (16 bytes/thread)
+    const unsigned load_k = tid >> 3U;          // 0..15
+    const unsigned load_c = (tid & 7U) << 4U;   // 0,16,...,112
+    const unsigned gk = kt + load_k;
+    if (gk < max_n) {
+        const uint4 kv = *reinterpret_cast<const uint4 *>(keys + size_t(gk) * M + load_c);
+        const float sc = scales[gk];
+        auto unpack = [&](std::uint32_t word, float *dst) {
+            dst[0] = sf::e4m3(word & 0xFFU) * sc;
+            dst[1] = sf::e4m3((word >> 8U) & 0xFFU) * sc;
+            dst[2] = sf::e4m3((word >> 16U) & 0xFFU) * sc;
+            dst[3] = sf::e4m3((word >> 24U) & 0xFFU) * sc;
+        };
+        unpack(kv.x, &s_k[load_k][load_c + 0U]);
+        unpack(kv.y, &s_k[load_k][load_c + 4U]);
+        unpack(kv.z, &s_k[load_k][load_c + 8U]);
+        unpack(kv.w, &s_k[load_k][load_c + 12U]);
+    }
+    __syncthreads();
+
+    const unsigned qi = tid >> 4U;   // 0..7
+    const unsigned ki = tid & 15U;   // 0..15
+    const unsigned tok_i = q0 + qi;
+    const unsigned key_pos = kt + ki;
+    if (tok_i >= n_tok || key_pos >= max_n) return;
+    if (key_pos >= base_pos + tok_i + 1U) {
+        scores[size_t(tok_i) * score_stride + key_pos] = -INFINITY;
+        return;
+    }
+    const float *qt = q + size_t(tok_i) * (HEADS * M);
+    const float *wt = w + size_t(tok_i) * HEADS;
+    float sum = 0.0f;
+#pragma unroll
+    for (unsigned h = 0; h < HEADS; ++h) {
+        const float *qh = qt + h * M;
+        float a = 0.0f;
+        for (unsigned j = 0; j < M; ++j) {
+            a = fmaf(qh[j], s_k[ki][j], a);
+        }
+        sum = fmaf(wt[h], fmaxf(a, 0.0f), sum);
+    }
+    scores[size_t(tok_i) * score_stride + key_pos] = sum * 0.03125f; // 1 / sqrt(128 * 8)
+}
+
+// 100% GPU 4-pass 8-bit MSB radix select for top-K (K=2048) per query row.
+// Deterministic lowest-index tie-breaking on threshold matches thrust::stable_sort_by_key.
+template <unsigned K_SEL = 2048U>
+__global__ __launch_bounds__(256) void dsa_topk_batch_kernel(
+    const float *__restrict__ scores,  // [B, score_stride]
+    unsigned *__restrict__ out_ids,    // [B, K_SEL]
+    unsigned base_pos,
+    unsigned score_stride) {
+    const unsigned tok_i = blockIdx.x;
+    const unsigned tid = threadIdx.x;
+    const unsigned n = base_pos + tok_i + 1U;
+    const float *sr = scores + size_t(tok_i) * score_stride;
+    unsigned *oi = out_ids + size_t(tok_i) * K_SEL;
+
+    __shared__ unsigned s_hist[256];
+    __shared__ unsigned s_warp[8];
+    __shared__ unsigned s_prefix;
+    __shared__ unsigned s_krem;
+    __shared__ unsigned s_cnt;
+
+    if (tid == 0U) {
+        s_prefix = 0U;
+        s_krem = K_SEL;
+    }
+    __syncthreads();
+
+    for (int pass = 0; pass < 4; ++pass) {
+        const unsigned shift = unsigned((3 - pass) * 8);
+        const unsigned mask = (pass == 0) ? 0U : (0xFFFFFFFFU << (shift + 8U));
+        const unsigned pref = s_prefix;
+        s_hist[tid] = 0U;
+        __syncthreads();
+
+        for (unsigned i = tid; i < n; i += 256U) {
+            const std::uint32_t k = dsa_float_to_desc_key(sr[i]);
+            if ((k & mask) == pref) {
+                atomicAdd(&s_hist[(k >> shift) & 0xFFU], 1U);
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0U) {
+            unsigned rem = s_krem;
+            unsigned chosen = 255U;
+            for (unsigned b = 0U; b < 256U; ++b) {
+                const unsigned c = s_hist[b];
+                if (c >= rem) {
+                    chosen = b;
+                    break;
+                }
+                rem -= c;
+            }
+            s_prefix = pref | (chosen << shift);
+            s_krem = rem;
+        }
+        __syncthreads();
+    }
+
+    const std::uint32_t threshold = s_prefix;
+    if (tid == 0U) s_cnt = 0U;
+    __syncthreads();
+
+    // Pass A: emit all strictly-greater scores (key < threshold)
+    for (unsigned i = tid; i < n; i += 256U) {
+        if (dsa_float_to_desc_key(sr[i]) < threshold) {
+            const unsigned slot = atomicAdd(&s_cnt, 1U);
+            if (slot < K_SEL) oi[slot] = i;
+        }
+    }
+    __syncthreads();
+
+    // Pass B: emit ties (key == threshold) in ascending index order until K_SEL
+    unsigned written = s_cnt;
+    unsigned need = (written < K_SEL) ? (K_SEL - written) : 0U;
+    if (need > 0U) {
+        const unsigned w_id = tid >> 5U;
+        const unsigned ln = tid & 31U;
+        for (unsigned base = 0U; base < n && need > 0U; base += 256U) {
+            const unsigned idx = base + tid;
+            const unsigned eq = (idx < n && dsa_float_to_desc_key(sr[idx]) == threshold) ? 1U : 0U;
+            unsigned v = eq;
+#pragma unroll
+            for (int d = 1; d < 32; d <<= 1) {
+                const unsigned up = __shfl_up(v, d, 32);
+                if (ln >= unsigned(d)) v += up;
+            }
+            if (ln == 31U) s_warp[w_id] = v;
+            __syncthreads();
+            if (w_id == 0U) {
+                unsigned ws = (ln < 8U) ? s_warp[ln] : 0U;
+#pragma unroll
+                for (int d = 1; d < 8; d <<= 1) {
+                    const unsigned up = __shfl_up(ws, d, 8);
+                    if (ln >= unsigned(d) && ln < 8U) ws += up;
+                }
+                if (ln < 8U) s_warp[ln] = ws;
+            }
+            __syncthreads();
+            const unsigned w_off = (w_id > 0U) ? s_warp[w_id - 1U] : 0U;
+            const unsigned excl = w_off + v - eq;
+            if (eq && excl < need) {
+                oi[written + excl] = idx;
+            }
+            const unsigned chunk_eq = s_warp[7U];
+            if (chunk_eq >= need) {
+                need = 0U;
+            } else {
+                written += chunk_eq;
+                need -= chunk_eq;
+            }
+            __syncthreads();
+        }
+    }
+}
+
 __global__ void round_iq_e4m3_kernel(const float *__restrict__ iq,
                                      float *__restrict__ out,
                                      unsigned m, unsigned heads) {
@@ -1323,6 +1537,122 @@ __global__ void selected_causal_batch_kernel(const std::uint8_t *__restrict__ kv
             const float4 va = v4p[0];
             const float4 vb = v4p[1];
 
+#pragma unroll
+            for (int h = 0; h < HPW; ++h) {
+                float dot = q_reg[h][0] * ka.x + q_reg[h][1] * ka.y + q_reg[h][2] * ka.z + q_reg[h][3] * ka.w +
+                            q_reg[h][4] * kb.x + q_reg[h][5] * kb.y + q_reg[h][6] * kb.z + q_reg[h][7] * kb.w;
+                dot = gguf_nano::warp_sum32(dot) * inv_sqrt_d;
+                const float m_new = fmaxf(m_reg[h], dot);
+                const float alpha = expf(m_reg[h] - m_new);
+                const float beta = expf(dot - m_new);
+                l_reg[h] = l_reg[h] * alpha + beta;
+                m_reg[h] = m_new;
+                acc[h][0] = fmaf(beta, va.x, acc[h][0] * alpha);
+                acc[h][1] = fmaf(beta, va.y, acc[h][1] * alpha);
+                acc[h][2] = fmaf(beta, va.z, acc[h][2] * alpha);
+                acc[h][3] = fmaf(beta, va.w, acc[h][3] * alpha);
+                acc[h][4] = fmaf(beta, vb.x, acc[h][4] * alpha);
+                acc[h][5] = fmaf(beta, vb.y, acc[h][5] * alpha);
+                acc[h][6] = fmaf(beta, vb.z, acc[h][6] * alpha);
+                acc[h][7] = fmaf(beta, vb.w, acc[h][7] * alpha);
+            }
+        }
+        __syncthreads();
+    }
+
+    float *o_tok = out + size_t(tok) * HEADS * D;
+#pragma unroll
+    for (int h = 0; h < HPW; ++h) {
+        const unsigned h_idx = wid * HPW + h;
+        const float inv_l = 1.0f / l_reg[h];
+        float4 *oh4 = reinterpret_cast<float4 *>(o_tok + h_idx * D + d_base);
+        oh4[0] = make_float4(acc[h][0] * inv_l, acc[h][1] * inv_l, acc[h][2] * inv_l, acc[h][3] * inv_l);
+        oh4[1] = make_float4(acc[h][4] * inv_l, acc[h][5] * inv_l, acc[h][6] * inv_l, acc[h][7] * inv_l);
+    }
+}
+
+// Tiled gathered MQA FlashAttention kernel for total_n > 2048.
+// Reads and dequantizes each selected E4M3 KV row ONCE into LDS for all 32 Q heads (32x less BW!).
+template <int HEADS = 32, int D = 256, int TK = 16>
+__global__ void selected_gathered_batch_kernel(const std::uint8_t *__restrict__ kv,
+                                               const float *__restrict__ kv_scales,
+                                               const unsigned *__restrict__ ids, // [B, k_sel]
+                                               const float *__restrict__ q,      // [B, HEADS, D]
+                                               float *__restrict__ out,          // [B, HEADS, D]
+                                               unsigned k_sel) {
+    constexpr int WARPS = 8;
+    constexpr int HPW = HEADS / WARPS; // 4 heads per warp
+    constexpr int GROUPS = D / 128;    // 2 scale groups per row
+    constexpr int EPT = D / 32;        // 8 dims per lane
+
+    __shared__ float smem_k[TK][D];
+    __shared__ float smem_v[TK][D];
+
+    const unsigned tid = threadIdx.x;
+    const unsigned wid = tid >> 5;
+    const unsigned lane = tid & 31U;
+    const unsigned tok = blockIdx.x;
+    const unsigned d_base = lane * EPT;
+    const float inv_sqrt_d = rsqrtf(float(D));
+    const unsigned *ids_tok = ids + size_t(tok) * k_sel;
+
+    const float *q_tok = q + size_t(tok) * HEADS * D;
+    float q_reg[HPW][EPT];
+    float acc[HPW][EPT];
+    float m_reg[HPW];
+    float l_reg[HPW];
+#pragma unroll
+    for (int h = 0; h < HPW; ++h) {
+        const unsigned h_idx = wid * HPW + h;
+        const float4 *qh4 = reinterpret_cast<const float4 *>(q_tok + h_idx * D + d_base);
+        const float4 qa = qh4[0];
+        const float4 qb = qh4[1];
+        q_reg[h][0] = qa.x; q_reg[h][1] = qa.y; q_reg[h][2] = qa.z; q_reg[h][3] = qa.w;
+        q_reg[h][4] = qb.x; q_reg[h][5] = qb.y; q_reg[h][6] = qb.z; q_reg[h][7] = qb.w;
+#pragma unroll
+        for (int i = 0; i < EPT; ++i) acc[h][i] = 0.0f;
+        m_reg[h] = -INFINITY;
+        l_reg[h] = 0.0f;
+    }
+
+    const unsigned load_row = tid >> 4;
+    const unsigned load_col = (tid & 15U) << 4;
+    const unsigned load_grp = load_col >> 7;
+
+    for (unsigned kt = 0; kt < k_sel; kt += TK) {
+        const unsigned tile_len = min(unsigned(TK), k_sel - kt);
+        if (load_row < tile_len) {
+            const unsigned t_row = ids_tok[kt + load_row];
+            const std::uint8_t *kp = kv + size_t(t_row * 2U) * D + load_col;
+            const std::uint8_t *vp = kv + size_t(t_row * 2U + 1U) * D + load_col;
+            const float ks = kv_scales[size_t(t_row * 2U) * GROUPS + load_grp];
+            const float vs = kv_scales[size_t(t_row * 2U + 1U) * GROUPS + load_grp];
+            const uint4 ku4 = *reinterpret_cast<const uint4 *>(kp);
+            const uint4 vu4 = *reinterpret_cast<const uint4 *>(vp);
+            auto unpack_u32 = [&](std::uint32_t word, float sc, float *dst) {
+                dst[0] = sf::e4m3(word & 0xFFU) * sc;
+                dst[1] = sf::e4m3((word >> 8) & 0xFFU) * sc;
+                dst[2] = sf::e4m3((word >> 16) & 0xFFU) * sc;
+                dst[3] = sf::e4m3((word >> 24) & 0xFFU) * sc;
+            };
+            unpack_u32(ku4.x, ks, &smem_k[load_row][load_col + 0]);
+            unpack_u32(ku4.y, ks, &smem_k[load_row][load_col + 4]);
+            unpack_u32(ku4.z, ks, &smem_k[load_row][load_col + 8]);
+            unpack_u32(ku4.w, ks, &smem_k[load_row][load_col + 12]);
+            unpack_u32(vu4.x, vs, &smem_v[load_row][load_col + 0]);
+            unpack_u32(vu4.y, vs, &smem_v[load_row][load_col + 4]);
+            unpack_u32(vu4.z, vs, &smem_v[load_row][load_col + 8]);
+            unpack_u32(vu4.w, vs, &smem_v[load_row][load_col + 12]);
+        }
+        __syncthreads();
+
+        for (unsigned k = 0; k < tile_len; ++k) {
+            const float4 *k4p = reinterpret_cast<const float4 *>(&smem_k[k][d_base]);
+            const float4 ka = k4p[0];
+            const float4 kb = k4p[1];
+            const float4 *v4p = reinterpret_cast<const float4 *>(&smem_v[k][d_base]);
+            const float4 va = v4p[0];
+            const float4 vb = v4p[1];
 #pragma unroll
             for (int h = 0; h < HPW; ++h) {
                 float dot = q_reg[h][0] * ka.x + q_reg[h][1] * ka.y + q_reg[h][2] * ka.z + q_reg[h][3] * ka.w +
@@ -1888,6 +2218,8 @@ class FlashFastRunner {
     bool w4a16_en_ = true;
     bool wy_en_ = true;
     bool dsa_wmma_en_ = true;
+    bool batch_idx_en_ = true;
+    bool plan_iu4a4_en_ = false;
     bool compact_w4a16_en_ = false;
     bool sh_overlap_en_ = false;
     bool prof_en_ = false;
@@ -1935,6 +2267,13 @@ class FlashFastRunner {
     float *d_pf_decay_ = nullptr;             // [pf_cap, 40]
     float *d_pf_gate_ = nullptr;              // [pf_cap, 2560]
     float *d_pf_idx_k_ = nullptr;             // [pf_cap, 128]
+    float *d_pf_idx_q_ = nullptr;             // [pf_cap, 1024]
+    float *d_pf_idx_qr_ = nullptr;            // [pf_cap, 1024]
+    float *d_pf_idx_w_ = nullptr;             // [pf_cap, 8]
+    float *d_pf_idx_scores_ = nullptr;        // [64, pf_idx_score_cap_]
+    unsigned *d_pf_idx_ids_ = nullptr;        // [64, 2048]
+    unsigned pf_idx_score_cap_ = 0;
+    static constexpr unsigned kIdxChunk = 64U;
     float *d_pf_z_ = nullptr;                 // [pf_cap, kLatent]
     float *d_pf_moe_logits_ = nullptr;        // [pf_cap, kExperts]
     unsigned *d_pf_moe_ids_ = nullptr;        // [pf_cap, kTopK]
@@ -2219,6 +2558,8 @@ class FlashFastRunner {
           w4a16_en_(std::getenv("STRIX_F422_W4A16") == nullptr || std::atoi(std::getenv("STRIX_F422_W4A16")) != 0),
           wy_en_(std::getenv("STRIX_F422_WY") == nullptr || std::atoi(std::getenv("STRIX_F422_WY")) != 0),
           dsa_wmma_en_(std::getenv("STRIX_F422_DSA_WMMA") == nullptr || std::atoi(std::getenv("STRIX_F422_DSA_WMMA")) != 0),
+          batch_idx_en_(std::getenv("STRIX_F422_BATCH_IDX") == nullptr || std::atoi(std::getenv("STRIX_F422_BATCH_IDX")) != 0),
+          plan_iu4a4_en_(std::getenv("STRIX_F422_PLAN_IU4A4") != nullptr && std::atoi(std::getenv("STRIX_F422_PLAN_IU4A4")) != 0),
           compact_w4a16_en_(std::getenv("STRIX_F422_COMPACT_W4A16") != nullptr && std::atoi(std::getenv("STRIX_F422_COMPACT_W4A16")) != 0),
           sh_overlap_en_(std::getenv("STRIX_F422_SH_OVERLAP") != nullptr && std::atoi(std::getenv("STRIX_F422_SH_OVERLAP")) != 0),
           prof_en_(std::getenv("STRIX_F422_PROF") != nullptr),
@@ -2544,7 +2885,9 @@ class FlashFastRunner {
         f(d_pf_x16_); f(d_pf_x16_sh_); f(d_pf_moe_z_x16_); f(d_pf_moe_h_x16_);
         f(d_pf_lanes_); f(d_pf_x_norm_); f(d_pf_shortcut_); f(d_pf_y_); f(d_pf_tmp_);
         f(d_pf_q_); f(d_pf_k_); f(d_pf_v_); f(d_pf_qkv_); f(d_pf_beta_); f(d_pf_decay_);
-        f(d_pf_gate_); f(d_pf_idx_k_); f(d_pf_z_); f(d_pf_moe_logits_); f(d_pf_moe_ids_);
+        f(d_pf_gate_); f(d_pf_idx_k_); f(d_pf_idx_q_); f(d_pf_idx_qr_); f(d_pf_idx_w_);
+        f(d_pf_idx_scores_); f(d_pf_idx_ids_); pf_idx_score_cap_ = 0;
+        f(d_pf_z_); f(d_pf_moe_logits_); f(d_pf_moe_ids_);
         f(d_pf_moe_wts_); f(d_pf_moe_act_); f(d_pf_moe_out_); f(d_pf_moe_up_);
         f(d_pf_sh_act_); f(d_pf_sh_out_); f(d_pf_tok_idx_); f(d_pf_tok_wts_);
         f(wy_ws_.q_dec); f(wy_ws_.k_end); f(wy_ws_.w_mat); f(wy_ws_.a_mat); f(wy_ws_.p_mat); f(wy_ws_.gamma_end);
@@ -2704,6 +3047,10 @@ class FlashFastRunner {
         gpu::check(hipMalloc(&d_pf_decay_, T * 40U * sizeof(float)));
         gpu::check(hipMalloc(&d_pf_gate_, T * 2560U * sizeof(float)));
         gpu::check(hipMalloc(&d_pf_idx_k_, T * 128U * sizeof(float)));
+        gpu::check(hipMalloc(&d_pf_idx_q_, T * 1024U * sizeof(float)));
+        gpu::check(hipMalloc(&d_pf_idx_qr_, T * 1024U * sizeof(float)));
+        gpu::check(hipMalloc(&d_pf_idx_w_, T * 8U * sizeof(float)));
+        gpu::check(hipMalloc(&d_pf_idx_ids_, std::size_t(kIdxChunk) * 2048U * sizeof(unsigned)));
         gpu::check(hipMalloc(&d_pf_z_, T * kLatent * sizeof(float)));
         gpu::check(hipMalloc(&d_pf_moe_logits_, T * kExperts * sizeof(float)));
         gpu::check(hipMalloc(&d_pf_moe_ids_, T * kTopK * sizeof(unsigned)));
@@ -2958,6 +3305,58 @@ class FlashFastRunner {
                             selected_causal_batch_kernel<32, 256, 16><<<T, 256, 0, stream_>>>(
                                 d.kv->p, d.kv_scales->p, d_pf_q_, d_pf_y_, d.used, 256U);
                         }
+                    } else if (batch_idx_en_) {
+                        // Split prefix tokens where total_pos <= 2048 (exact causal FA) from tail tokens requiring top-2048.
+                        const unsigned t_split = (d.used < 2048U) ? (2048U - d.used) : 0U;
+                        if (t_split > 0U) {
+                            if (dsa_wmma_en_ && t_split >= 16U) {
+                                flash_wy_fa::dsa_mqa_wmma_fa_kernel<32, 256, 16, 16><<<dim3((t_split + 15U) / 16U, 4U), 256, 0, stream_>>>(
+                                    d.kv->p, d.kv_scales->p, d_pf_q_, d_pf_y_, d.used, t_split);
+                            } else {
+                                selected_causal_batch_kernel<32, 256, 16><<<t_split, 256, 0, stream_>>>(
+                                    d.kv->p, d.kv_scales->p, d_pf_q_, d_pf_y_, d.used, 256U);
+                            }
+                        }
+                        const unsigned t_sel = T - t_split;
+                        if (t_sel > 0U) {
+                            // 1. Batched indexer q_norm, wq_b, weights_proj, and E4M3 Q rounding
+                            const float *xn_sel = d_pf_x_norm_ + size_t(t_split) * kD;
+                            rms_norm_out_batch_kernel<<<t_sel, 256, 0, stream_>>>(
+                                xn_sel, d.idx_q_norm_w->p, d.idx_q_norm_b->p, d_pf_tmp_, kD, 1e-6f);
+                            gemm_dense(d.idx_wq_b, d_pf_tmp_, d_pf_idx_q_, t_sel);
+                            gemm_dense(d.idx_weights, xn_sel, d_pf_idx_w_, t_sel);
+                            round_iq_e4m3_batch_kernel<<<dim3(8U, t_sel), 128, 0, stream_>>>(
+                                d_pf_idx_q_, d_pf_idx_qr_, 128U, 8U);
+
+                            if (pf_idx_score_cap_ < total_n) {
+                                if (d_pf_idx_scores_) {
+                                    (void)hipFree(d_pf_idx_scores_);
+                                    d_pf_idx_scores_ = nullptr;
+                                }
+                                const unsigned new_cap = (total_n + 255U) & ~255U;
+                                gpu::check(hipMalloc(&d_pf_idx_scores_, std::size_t(kIdxChunk) * new_cap * sizeof(float)));
+                                pf_idx_score_cap_ = new_cap;
+                            }
+
+                            // 2. Chunked batched scores + GPU 4-pass radix top-2048 + gathered MQA attention
+                            for (unsigned off = 0U; off < t_sel; off += kIdxChunk) {
+                                const unsigned b_sz = std::min(kIdxChunk, t_sel - off);
+                                const unsigned base_pos = d.used + t_split + off;
+                                const unsigned max_n = base_pos + b_sz;
+                                const dim3 sc_grid((max_n + 15U) / 16U, (b_sz + 7U) / 8U);
+                                dsa_index_scores_batch_kernel<<<sc_grid, 128, 0, stream_>>>(
+                                    d.idx_keys->p, d.idx_scales->p,
+                                    d_pf_idx_qr_ + size_t(off) * 1024U,
+                                    d_pf_idx_w_ + size_t(off) * 8U,
+                                    d_pf_idx_scores_, base_pos, b_sz, max_n, pf_idx_score_cap_);
+                                dsa_topk_batch_kernel<2048U><<<b_sz, 256, 0, stream_>>>(
+                                    d_pf_idx_scores_, d_pf_idx_ids_, base_pos, pf_idx_score_cap_);
+                                selected_gathered_batch_kernel<32, 256, 16><<<b_sz, 256, 0, stream_>>>(
+                                    d.kv->p, d.kv_scales->p, d_pf_idx_ids_,
+                                    d_pf_q_ + size_t(t_split + off) * 8192U,
+                                    d_pf_y_ + size_t(t_split + off) * 8192U, 2048U);
+                            }
+                        }
                     } else {
                         for (unsigned tok = 0; tok < T; ++tok) {
                             const unsigned n = d.used + tok + 1U;
@@ -3146,7 +3545,9 @@ class FlashFastRunner {
                         const unsigned *ti_ptr = d_pf_tok_idx_ + exp_off[lid];
                         const float *tw_ptr = d_pf_tok_wts_ + exp_off[lid];
                         if (w4a16_en_ && (compact_w4a16_en_ || slot >= n_compact_)) {
-                            flash_w4a16::enqueue_gather_f32_to_x16(d_pf_z_, ti_ptr, d_pf_moe_z_x16_, cnt, kLatent, stream_);
+                            if (!(plan_iu4a4_en_ && slot >= n_compact_ && cnt >= 64U)) {
+                                flash_w4a16::enqueue_gather_f32_to_x16(d_pf_z_, ti_ptr, d_pf_moe_z_x16_, cnt, kLatent, stream_);
+                            }
                             if (slot < n_compact_) {
                                 const auto &cl = *compact_slots_[slot];
                                 const unsigned alive = cl.alive_counts[lid];
@@ -3160,11 +3561,23 @@ class FlashFastRunner {
                                 const std::size_t w1_w_bytes = std::size_t(kHidden) * (kLatent / 2U);
                                 const std::size_t w1_s_bytes = std::size_t(kHidden) * (kLatent / 32U);
                                 const std::size_t w2_w_bytes = std::size_t(kLatent) * (kHidden / 2U);
-                                flash_w4a16::enqueue_planar_moe_w1_w2_x16(
-                                    eb, eb + w1_w_bytes,
-                                    eb + w1_w_bytes + w1_s_bytes, eb + w1_w_bytes + w1_s_bytes + w2_w_bytes,
-                                    d_pf_moe_z_x16_, d_pf_moe_h_x16_, d_pf_moe_mixed_,
-                                    ti_ptr, tw_ptr, cnt, kLatent, kHidden, kClamp, kRoutedScale, stream_);
+                                if (plan_iu4a4_en_ && cnt >= 64U) {
+                                    float *z_gather = reinterpret_cast<float *>(d_pf_x_bf16_);
+                                    gather_f32_rows_kernel<<<dim3((kLatent + 255U) / 256U, cnt), 256, 0, stream_>>>(
+                                        d_pf_z_, ti_ptr, z_gather, kLatent, cnt);
+                                    flash_w4a16::enqueue_planar_moe_w1_w2_iu4a4(
+                                        eb, eb + w1_w_bytes,
+                                        eb + w1_w_bytes + w1_s_bytes, eb + w1_w_bytes + w1_s_bytes + w2_w_bytes,
+                                        z_gather, d_pf_moe_act_, d_pf_moe_mixed_,
+                                        reinterpret_cast<std::uint8_t *>(d_pf_w_bf16_),
+                                        ti_ptr, tw_ptr, cnt, kLatent, kHidden, kClamp, kRoutedScale, stream_);
+                                } else {
+                                    flash_w4a16::enqueue_planar_moe_w1_w2_x16(
+                                        eb, eb + w1_w_bytes,
+                                        eb + w1_w_bytes + w1_s_bytes, eb + w1_w_bytes + w1_s_bytes + w2_w_bytes,
+                                        d_pf_moe_z_x16_, d_pf_moe_h_x16_, d_pf_moe_mixed_,
+                                        ti_ptr, tw_ptr, cnt, kLatent, kHidden, kClamp, kRoutedScale, stream_);
+                                }
                             }
                             continue;
                         }
