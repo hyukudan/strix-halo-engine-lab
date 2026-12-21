@@ -26,6 +26,7 @@
 #include "strix/serve/repetition_guard.hpp"
 #include "strix/serve/session_api.hpp"
 #include "strix/serve/token_memo.hpp"
+#include "strix/serve/abliteration.hpp"
 #include "strix/token_sampling.hpp"
 
 #include <algorithm>
@@ -371,6 +372,30 @@ bool bool_or(const Json& body, std::string_view key, bool fallback) {
     if (!value || value->is_null()) return fallback;
     if (!value->is_bool()) throw ApiError(400, "invalid_request_error", std::string(key) + " must be a boolean", std::string(key));
     return value->as_bool();
+}
+
+SteeringRequest parse_steering_request(const Json& body, bool sidecar_loaded) {
+    SteeringRequest req;
+    if (const auto* ablit = body.find("abliterate"); ablit && !ablit->is_null()) {
+        if (!ablit->is_bool())
+            throw ApiError(400, "invalid_request_error", "abliterate must be a boolean", "abliterate");
+        req.enabled = ablit->as_bool();
+    }
+    if (const auto* scale = body.find("steering_scale"); scale && !scale->is_null()) {
+        if (!scale->is_number())
+            throw ApiError(400, "invalid_request_error", "steering_scale must be a finite number in [0.0, 1.0]", "steering_scale");
+        const double v = scale->as_double();
+        if (!std::isfinite(v) || v < 0.0 || v > 1.0)
+            throw ApiError(400, "invalid_request_error", "steering_scale must be a finite number in [0.0, 1.0]", "steering_scale");
+        req.scale = static_cast<float>(v);
+    }
+    try {
+        req.validate(sidecar_loaded);
+    } catch (const std::invalid_argument& e) {
+        const std::string param = (req.enabled && !sidecar_loaded) ? "abliterate" : "steering_scale";
+        throw ApiError(400, "invalid_request_error", e.what(), param);
+    }
+    return req;
 }
 
 }  // namespace
@@ -1064,6 +1089,7 @@ struct ApiService::Impl {
     }
     ResolvedSampling sampling(const Json& body, std::string& note, bool allow_constraints = false) const {
         refuse_unexecuted(body, allow_constraints);
+        (void)parse_steering_request(body, config.steering_loaded);
         auto s = resolve_filters(body);
         if (config.default_seed) { s.seed = *config.default_seed; s.seeded = true; s.seed_source = "server"; }
         if (const auto* seed = body.find("seed"); seed && !seed->is_null()) {
