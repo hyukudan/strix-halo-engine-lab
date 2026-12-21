@@ -1073,6 +1073,190 @@ __device__ __forceinline__ void iu4_g64_soa_row_dot_h2(const std::uint8_t *__res
     }
 }
 
+template <int BM, int CHUNK_N32 = 32>
+__device__ __forceinline__ void cuda_load_x_tile_to_half_smem(const float *__restrict__ X,
+                                                               __half2 *__restrict__ s2,
+                                                               unsigned k, unsigned j0, unsigned tile_n32) {
+    constexpr unsigned kTileK2 = unsigned(CHUNK_N32) * 17U;
+    const unsigned tile_elems = tile_n32 * 16U;
+#pragma unroll
+    for (int m = 0; m < BM; ++m) {
+        const float *xm = X + size_t(m) * k;
+        __half2 *dst = s2 + size_t(m) * kTileK2;
+        for (unsigned idx = threadIdx.x; idx < tile_elems; idx += blockDim.x) {
+            const unsigned jj = idx >> 4U;
+            const unsigned t = idx & 15U;
+            const float2 v = __ldg(reinterpret_cast<const float2 *>(xm + ((j0 + jj) << 5U) + (t << 1U)));
+            dst[jj * 17U + t] = __float22half2_rn(v);
+        }
+    }
+    __syncthreads();
+}
+
+template <int BM, int CHUNK_N32 = 32>
+__device__ __forceinline__ void iu4_g64_soa_row_dot_h2_ktiled(const std::uint8_t *__restrict__ W,
+                                                              const float *__restrict__ X,
+                                                              __half2 *__restrict__ s2,
+                                                              unsigned r, unsigned rows, unsigned k,
+                                                              bool active, unsigned lane, float sum[BM]) {
+    constexpr unsigned kTileK2 = unsigned(CHUNK_N32) * 17U;
+    const unsigned n_groups = k >> 6U;
+    const unsigned n32 = k >> 5U;
+    const size_t packed_total = size_t(rows) * (k >> 1U);
+    const uint4 *w4 = active ? reinterpret_cast<const uint4 *>(W + size_t(r) * (k >> 1U)) : nullptr;
+    const std::uint16_t *sc = active ? (reinterpret_cast<const std::uint16_t *>(W + packed_total) + size_t(r) * n_groups) : nullptr;
+    const __half2 bias = __float2half2_rn(-1032.0f);
+    for (unsigned j0 = 0; j0 < n32; j0 += unsigned(CHUNK_N32)) {
+        const unsigned tile_n32 = min(unsigned(CHUNK_N32), n32 - j0);
+        cuda_load_x_tile_to_half_smem<BM, CHUNK_N32>(X, s2, k, j0, tile_n32);
+        if (active) {
+            for (unsigned jj = lane; jj < tile_n32; jj += 32U) {
+                const unsigned j = j0 + jj;
+                const uint4 wv = __ldg(w4 + j);
+                const float d = cuda_f16_bits_to_f32(__ldg(sc + (j >> 1U)));
+                const unsigned xb = jj * 17U;
+                __half2 acc[BM];
+#pragma unroll
+                for (int m = 0; m < BM; ++m) acc[m] = __float2half2_rn(0.f);
+                auto do_word = [&](std::uint32_t word, unsigned off) {
+                    const std::uint32_t u = word ^ 0x88888888U;
+                    const std::uint32_t p0 = ((u & 0x0000000FU) | ((u << 12U) & 0x000F0000U)) | 0x64006400U;
+                    const std::uint32_t p1 = (((u >> 8U) & 0x0000000FU) | ((u << 4U) & 0x000F0000U)) | 0x64006400U;
+                    const std::uint32_t p2 = (((u >> 16U) & 0x0000000FU) | ((u >> 4U) & 0x000F0000U)) | 0x64006400U;
+                    const std::uint32_t p3 = (((u >> 24U) & 0x0000000FU) | ((u >> 12U) & 0x000F0000U)) | 0x64006400U;
+                    const __half2 w0 = __hadd2(*reinterpret_cast<const __half2 *>(&p0), bias);
+                    const __half2 w1 = __hadd2(*reinterpret_cast<const __half2 *>(&p1), bias);
+                    const __half2 w2 = __hadd2(*reinterpret_cast<const __half2 *>(&p2), bias);
+                    const __half2 w3 = __hadd2(*reinterpret_cast<const __half2 *>(&p3), bias);
+#pragma unroll
+                    for (int m = 0; m < BM; ++m) {
+                        const __half2 *sx = s2 + size_t(m) * kTileK2 + off;
+                        acc[m] = __hfma2(w0, sx[0], acc[m]);
+                        acc[m] = __hfma2(w1, sx[1], acc[m]);
+                        acc[m] = __hfma2(w2, sx[2], acc[m]);
+                        acc[m] = __hfma2(w3, sx[3], acc[m]);
+                    }
+                };
+                do_word(wv.x, xb + 0U);
+                do_word(wv.y, xb + 4U);
+                do_word(wv.z, xb + 8U);
+                do_word(wv.w, xb + 12U);
+#pragma unroll
+                for (int m = 0; m < BM; ++m) {
+                    const float2 af = __half22float2(acc[m]);
+                    sum[m] = fmaf(d, af.x + af.y, sum[m]);
+                }
+            }
+        }
+        if (j0 + unsigned(CHUNK_N32) < n32) __syncthreads();
+    }
+}
+
+template <int RPB = 16, int BM = 8, int CHUNK_N32 = 32>
+__global__ void matmat_iu4_g64_soa_ktiled_cuda_kernel(const std::uint8_t *__restrict__ W,
+                                                      const float *__restrict__ X,
+                                                      float *__restrict__ Y,
+                                                      unsigned k, unsigned rows, float clamp) {
+    extern __shared__ __half2 s2_dyn[];
+    const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U, r = blockIdx.x * RPB + wid;
+    const bool active = (r < rows);
+    float sum[BM]{};
+    iu4_g64_soa_row_dot_h2_ktiled<BM, CHUNK_N32>(W, X, s2_dyn, r, rows, k, active, lane, sum);
+    if (!active) return;
+#pragma unroll
+    for (int m = 0; m < BM; ++m) {
+        const float v = warp_sum32(sum[m]);
+        if (lane == 0) Y[size_t(m) * rows + r] = apply_sq_clamp(v, clamp);
+    }
+}
+
+template <int RPB = 16, int BM = 8, int CHUNK_N32 = 32>
+__global__ void matmat_soa_gdp6_iu4_ktiled_cuda_kernel(
+    const std::uint8_t *__restrict__ W0, float *__restrict__ Y0, unsigned R0,
+    const std::uint8_t *__restrict__ W1, float *__restrict__ Y1, unsigned R1,
+    const std::uint8_t *__restrict__ W2, float *__restrict__ Y2, unsigned R2,
+    const std::uint8_t *__restrict__ W3, float *__restrict__ Y3, unsigned R3,
+    const std::uint8_t *__restrict__ W4, float *__restrict__ Y4, unsigned R4,
+    const std::uint8_t *__restrict__ W5, float *__restrict__ Y5, unsigned R5,
+    const float *__restrict__ X, unsigned k) {
+    extern __shared__ __half2 s2_dyn[];
+    const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
+    unsigned r = blockIdx.x * RPB + wid;
+    const std::uint8_t *W = nullptr;
+    float *Y = nullptr;
+    unsigned rows = 0;
+    bool active = true;
+    if (r < R0) { W = W0; Y = Y0; rows = R0; }
+    else if ((r -= R0) < R1) { W = W1; Y = Y1; rows = R1; }
+    else if ((r -= R1) < R2) { W = W2; Y = Y2; rows = R2; }
+    else if ((r -= R2) < R3) { W = W3; Y = Y3; rows = R3; }
+    else if ((r -= R3) < R4) { W = W4; Y = Y4; rows = R4; }
+    else if ((r -= R4) < R5) { W = W5; Y = Y5; rows = R5; }
+    else active = false;
+    float sum[BM]{};
+    iu4_g64_soa_row_dot_h2_ktiled<BM, CHUNK_N32>(W, X, s2_dyn, r, rows, k, active, lane, sum);
+    if (!active) return;
+#pragma unroll
+    for (int m = 0; m < BM; ++m) {
+        const float v = warp_sum32(sum[m]);
+        if (lane == 0) Y[size_t(m) * rows + r] = v;
+    }
+}
+
+template <int RPB = 16, int BM = 8, int CHUNK_N32 = 32>
+__global__ void matmat_soa_attn4_iu4_ktiled_cuda_kernel(
+    const std::uint8_t *__restrict__ W0, float *__restrict__ Y0, unsigned R0,
+    const std::uint8_t *__restrict__ W1, float *__restrict__ Y1, unsigned R1,
+    const std::uint8_t *__restrict__ W2, float *__restrict__ Y2, unsigned R2,
+    const std::uint8_t *__restrict__ W3, float *__restrict__ Y3, unsigned R3,
+    const float *__restrict__ X, unsigned k) {
+    extern __shared__ __half2 s2_dyn[];
+    const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
+    unsigned r = blockIdx.x * RPB + wid;
+    const std::uint8_t *W = nullptr;
+    float *Y = nullptr;
+    unsigned rows = 0;
+    bool active = true;
+    if (r < R0) { W = W0; Y = Y0; rows = R0; }
+    else if ((r -= R0) < R1) { W = W1; Y = Y1; rows = R1; }
+    else if ((r -= R1) < R2) { W = W2; Y = Y2; rows = R2; }
+    else if ((r -= R2) < R3) { W = W3; Y = Y3; rows = R3; }
+    else active = false;
+    float sum[BM]{};
+    iu4_g64_soa_row_dot_h2_ktiled<BM, CHUNK_N32>(W, X, s2_dyn, r, rows, k, active, lane, sum);
+    if (!active) return;
+#pragma unroll
+    for (int m = 0; m < BM; ++m) {
+        const float v = warp_sum32(sum[m]);
+        if (lane == 0) Y[size_t(m) * rows + r] = v;
+    }
+}
+
+template <int RPB = 8, int BM = 8, int CHUNK_N32 = 32>
+__global__ void matmat_soa_pair_iu4_ktiled_cuda_kernel(
+    const std::uint8_t *__restrict__ W0, float *__restrict__ Y0, unsigned R0,
+    const std::uint8_t *__restrict__ W1, float *__restrict__ Y1, unsigned R1,
+    const float *__restrict__ X, unsigned k) {
+    extern __shared__ __half2 s2_dyn[];
+    const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
+    unsigned r = blockIdx.x * RPB + wid;
+    const std::uint8_t *W = nullptr;
+    float *Y = nullptr;
+    unsigned rows = 0;
+    bool active = true;
+    if (r < R0) { W = W0; Y = Y0; rows = R0; }
+    else if ((r -= R0) < R1) { W = W1; Y = Y1; rows = R1; }
+    else active = false;
+    float sum[BM]{};
+    iu4_g64_soa_row_dot_h2_ktiled<BM, CHUNK_N32>(W, X, s2_dyn, r, rows, k, active, lane, sum);
+    if (!active) return;
+#pragma unroll
+    for (int m = 0; m < BM; ++m) {
+        const float v = warp_sum32(sum[m]);
+        if (lane == 0) Y[size_t(m) * rows + r] = v;
+    }
+}
+
 template <int RPB = 4, int BM = 1>
 __global__ void matmat_iu4_g64_soa_cuda_kernel(const std::uint8_t *__restrict__ W, const float *__restrict__ X,
                                                float *__restrict__ Y, unsigned k, unsigned rows, float clamp) {
@@ -6435,6 +6619,217 @@ __global__ void gdp_state_recur_multislot_reg_kernel(float *__restrict__ mem_slo
     }
     reinterpret_cast<float4 *>(memory + s_row_off)[lane] = s;
 }
+
+// Multi-slot MTP K=1 (T = 2*C, interleaved [slot*2+0, slot*2+1]) GDP conv1d+SiLU with post-t0 snapshot.
+template <int K, int V, int R, int TCONV>
+__global__ void gdp_conv_silu_multislot_verify2_kernel(float *__restrict__ hist_slots,
+                                                       float *__restrict__ hist_snap_slots,
+                                                       const float *__restrict__ qkv_b,
+                                                       const float *__restrict__ taps,
+                                                       float *__restrict__ x_conv_b,
+                                                       unsigned heads, size_t hist_stride) {
+    constexpr int W = K + (K + V) * R;
+    const unsigned h = blockIdx.x;
+    const unsigned c = blockIdx.y * blockDim.x + threadIdx.x;
+    const unsigned slot = blockIdx.z;
+    if (c >= W) return;
+    const unsigned ch = h * W + c;
+    float *history = hist_slots + size_t(slot) * hist_stride;
+    float *snap = hist_snap_slots + size_t(slot) * hist_stride;
+    float p[TCONV];
+    float w[TCONV];
+#pragma unroll
+    for (int t = 0; t < TCONV; ++t) {
+        p[t] = history[ch * TCONV + t];
+        w[t] = taps[ch * TCONV + t];
+    }
+#pragma unroll
+    for (int sub = 0; sub < 2; ++sub) {
+        const size_t tok = size_t(slot) * 2U + unsigned(sub);
+#pragma unroll
+        for (int t = 0; t < TCONV - 1; ++t) p[t] = p[t + 1];
+        p[TCONV - 1] = qkv_b[tok * heads * W + ch];
+        float a = 0.f;
+#pragma unroll
+        for (int t = 0; t < TCONV; ++t) a = fmaf(p[t], w[t], a);
+        x_conv_b[tok * heads * W + ch] = a / (1.f + expf(-a));
+        if (sub == 0) {
+#pragma unroll
+            for (int t = 0; t < TCONV; ++t) snap[ch * TCONV + t] = p[t];
+        } else {
+#pragma unroll
+            for (int t = 0; t < TCONV; ++t) history[ch * TCONV + t] = p[t];
+        }
+    }
+}
+
+// Multi-slot MTP K=1 (T = 2*C, interleaved [slot*2+0, slot*2+1]) GDP recurrence with post-t0 snapshot.
+template <int K, int V, int R, int WARPS_PER_BLK = 8>
+__global__ void gdp_state_recur_multislot_verify2_reg_kernel(float *__restrict__ mem_slots,
+                                                             float *__restrict__ mem_snap_slots,
+                                                             const float *__restrict__ x_b,
+                                                             const float *__restrict__ inv_beta_b,
+                                                             const float *__restrict__ retain_b,
+                                                             const float *__restrict__ gate_b,
+                                                             float *__restrict__ y_raw_b,
+                                                             unsigned heads, size_t mem_stride) {
+    constexpr int W = K + (K + V) * R;
+    static_assert(K == 128, "specialized for K=128 (float4 per lane)");
+    const unsigned h = blockIdx.x;
+    const unsigned wid = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned v = blockIdx.y * WARPS_PER_BLK + wid;
+    const unsigned slot = blockIdx.z;
+    if (v >= V) return;
+
+    const float inv_sqrt_k = 1.f / sqrtf(float(K));
+    const size_t s_row_off = (size_t(h) * V + v) * K;
+    float *memory = mem_slots + size_t(slot) * mem_stride;
+    float *snap = mem_snap_slots + size_t(slot) * mem_stride;
+    float4 s = reinterpret_cast<const float4 *>(memory + s_row_off)[lane];
+
+#pragma unroll
+    for (int sub = 0; sub < 2; ++sub) {
+        const size_t tok = size_t(slot) * 2U + unsigned(sub);
+        const float *x = x_b + tok * heads * W + h * W;
+        const float *ib = inv_beta_b + (tok * heads + h) * R;
+        const float retain = __ldg(retain_b + tok * heads + h);
+        const float *gate_p = gate_b + tok * heads * V + h * V + v;
+        float *y_p = y_raw_b + tok * heads * V + h * V + v;
+
+        s.x *= retain; s.y *= retain; s.z *= retain; s.w *= retain;
+        const float4 q4 = __ldg(reinterpret_cast<const float4 *>(x) + lane);
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float4 k4 = __ldg(reinterpret_cast<const float4 *>(x + (r + 1) * K) + lane);
+            float dot = fmaf(k4.x, s.x, fmaf(k4.y, s.y, fmaf(k4.z, s.z, k4.w * s.w)));
+            dot = warp_allreduce_sum32(dot);
+            const float d = (__ldg(x + (1 + R) * K + r * V + v) - dot) * __ldg(ib + r);
+            s.x = fmaf(k4.x, d, s.x);
+            s.y = fmaf(k4.y, d, s.y);
+            s.z = fmaf(k4.z, d, s.z);
+            s.w = fmaf(k4.w, d, s.w);
+        }
+        float a = fmaf(q4.x, s.x, fmaf(q4.y, s.y, fmaf(q4.z, s.z, q4.w * s.w)));
+        a = warp_sum32(a);
+        if (lane == 0) {
+            const float g = __ldg(gate_p);
+            *y_p = a * inv_sqrt_k * (g / (1.f + __expf(-g)));
+        }
+        if (sub == 0) {
+            reinterpret_cast<float4 *>(snap + s_row_off)[lane] = s;
+        }
+    }
+    reinterpret_cast<float4 *>(memory + s_row_off)[lane] = s;
+}
+
+__global__ void gdp_restore_slot_snap_kernel(float *__restrict__ state_slots,
+                                             const float *__restrict__ snap_slots,
+                                             const unsigned *__restrict__ d_accept,
+                                             size_t stride) {
+    const unsigned slot = blockIdx.y;
+    if (d_accept[slot] != 0U) return;
+    const size_t n4 = stride >> 2U;
+    float4 *dst = reinterpret_cast<float4 *>(state_slots + size_t(slot) * stride);
+    const float4 *src = reinterpret_cast<const float4 *>(snap_slots + size_t(slot) * stride);
+    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n4; i += size_t(gridDim.x) * blockDim.x)
+        dst[i] = src[i];
+}
+
+__global__ void mtp_dec_pos_slots_kernel(const unsigned *__restrict__ d_pos_slots,
+                                         unsigned *__restrict__ d_mtp_pos_slots, unsigned C) {
+    const unsigned c = threadIdx.x;
+    if (c < C) d_mtp_pos_slots[c] = d_pos_slots[c] - 1U;
+}
+
+__global__ void mtp_interleave_verify_ids_kernel(const unsigned *__restrict__ d_tok_slots,
+                                                 const unsigned *__restrict__ d_draft_slots,
+                                                 unsigned *__restrict__ d_out_ids, unsigned C) {
+    const unsigned c = threadIdx.x;
+    if (c < C) {
+        d_out_ids[c * 2U + 0U] = d_tok_slots[c];
+        d_out_ids[c * 2U + 1U] = d_draft_slots[c];
+    }
+}
+
+__global__ void mtp_concat_norm_batch_kernel(const float *__restrict__ emb_b,
+                                             const float *__restrict__ prev_h_b,
+                                             const float *__restrict__ enorm,
+                                             const float *__restrict__ hnorm,
+                                             float *__restrict__ out_b,
+                                             unsigned H, float eps, bool h_first) {
+    const unsigned tok = blockIdx.x;
+    const float *emb = emb_b + size_t(tok) * H;
+    const float *prev_h = prev_h_b + size_t(tok) * H;
+    float *out = out_b + size_t(tok) * (H * 2U);
+    __shared__ float se[8], sh[8];
+    const unsigned tid = threadIdx.x, wid = tid >> 5, lane = tid & 31U;
+    float sse = 0.f, ssh = 0.f;
+    for (unsigned i = tid; i < H; i += blockDim.x) {
+        const float ve = emb[i], vh = prev_h[i];
+        sse = fmaf(ve, ve, sse);
+        ssh = fmaf(vh, vh, ssh);
+    }
+    sse = warp_sum32(sse);
+    ssh = warp_sum32(ssh);
+    if (lane == 0) { se[wid] = sse; sh[wid] = ssh; }
+    __syncthreads();
+    if (tid == 0) {
+        float te = 0.f, th = 0.f;
+        for (int w = 0; w < 8; ++w) { te += se[w]; th += sh[w]; }
+        se[0] = rsqrtf(te / float(H) + eps);
+        sh[0] = rsqrtf(th / float(H) + eps);
+    }
+    __syncthreads();
+    const float ie = se[0], ih = sh[0];
+    float *oe = h_first ? (out + H) : out;
+    float *oh = h_first ? out : (out + H);
+    for (unsigned i = tid; i < H; i += blockDim.x) {
+        oe[i] = emb[i] * ie * enorm[i];
+        oh[i] = prev_h[i] * ih * hnorm[i];
+    }
+}
+
+__global__ void rmsnorm_rows_kernel(const float *__restrict__ src_b, float *__restrict__ dst_b,
+                                    const float *__restrict__ gain, unsigned n, float eps) {
+    __shared__ float smem[32];
+    const unsigned tok = blockIdx.x;
+    const float *src = src_b + size_t(tok) * n;
+    float *dst = dst_b + size_t(tok) * n;
+    float ss = 0.f;
+    for (unsigned j = threadIdx.x; j < n; j += blockDim.x) {
+        const float v = src[j];
+        ss += v * v;
+    }
+    const float inv = rsqrtf(block_sum(ss, smem) / float(n) + eps);
+    for (unsigned j = threadIdx.x; j < n; j += blockDim.x)
+        dst[j] = src[j] * gain[j] * inv;
+}
+
+__global__ void mtp_add2_batch_kernel(float *__restrict__ h_b, const float *__restrict__ a_b,
+                                      const float *__restrict__ b_b, unsigned n_total) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n_total) h_b[i] += a_b[i] + (b_b ? b_b[i] : 0.f);
+}
+
+__global__ void map_shortlist_ids_batch_kernel(unsigned *__restrict__ ids,
+                                               const unsigned *__restrict__ to_vocab,
+                                               unsigned n) {
+    const unsigned i = threadIdx.x;
+    if (i < n) ids[i] = to_vocab[ids[i]];
+}
+
+__global__ void mtp_copy_prev_h_slots_kernel(float *__restrict__ prev_h_slots,
+                                             const float *__restrict__ h_verify_b,
+                                             const unsigned *__restrict__ d_accept,
+                                             unsigned H) {
+    const unsigned slot = blockIdx.y;
+    const unsigned acc = d_accept[slot] ? 1U : 0U;
+    const float *src = h_verify_b + size_t(slot * 2U + acc) * H;
+    float *dst = prev_h_slots + size_t(slot) * H;
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < H; i += gridDim.x * blockDim.x)
+        dst[i] = src[i];
+}
 #endif
 
 // Stage 3: Per-(head, tok) RMSNorm over V=64
@@ -7643,6 +8038,123 @@ struct DeviceAttnCache {
 };
 
 #ifndef __HIPCC__
+__global__ void attn_cache_append_multislot_verify2_dev_kernel(Byte *__restrict__ kv_all,
+                                                               float *__restrict__ kv_scales_all,
+                                                               Byte *__restrict__ idx_all,
+                                                               float *__restrict__ idx_scales_all,
+                                                               const float *__restrict__ k_b,
+                                                               const float *__restrict__ v_b,
+                                                               const float *__restrict__ idx_k_b,
+                                                               const unsigned *__restrict__ d_pos_slots,
+                                                               unsigned d, unsigned m,
+                                                               size_t kv_stride, size_t kv_sc_stride,
+                                                               size_t idx_stride, size_t idx_sc_stride) {
+    const unsigned tok = blockIdx.x, slot = tok >> 1U, sub = tok & 1U;
+    const unsigned pos = d_pos_slots[slot] + sub;
+    const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
+    const unsigned d_groups = (d + 127U) >> 7, m_groups = (m + 127U) >> 7;
+    Byte *kv = kv_all + size_t(slot) * kv_stride;
+    float *kv_scales = kv_scales_all + size_t(slot) * kv_sc_stride;
+    Byte *idx = idx_all + size_t(slot) * idx_stride;
+    float *idx_scales = idx_scales_all + size_t(slot) * idx_sc_stride;
+    const float *k = k_b + size_t(tok) * d, *v = v_b + size_t(tok) * d, *ik = idx_k_b + size_t(tok) * m;
+    if (wid == 0) {
+        for (unsigned g = 0; g < d_groups; ++g) {
+            const unsigned off = g * 128U, len = min(128U, d - off);
+            const float sc = d_group_scale_128(k + off, len, lane);
+            if (lane == 0) kv_scales[size_t(pos) * 2 * d_groups + g] = sc;
+            for (unsigned j = lane; j < len; j += 32U) kv[size_t(pos) * 2 * d + off + j] = sf::e4m3_encode(k[off + j] / sc);
+        }
+    } else if (wid == 1) {
+        for (unsigned g = 0; g < d_groups; ++g) {
+            const unsigned off = g * 128U, len = min(128U, d - off);
+            const float sc = d_group_scale_128(v + off, len, lane);
+            if (lane == 0) kv_scales[(size_t(pos) * 2 + 1) * d_groups + g] = sc;
+            for (unsigned j = lane; j < len; j += 32U) kv[(size_t(pos) * 2 + 1) * d + off + j] = sf::e4m3_encode(v[off + j] / sc);
+        }
+    } else if (wid == 2 && m > 0) {
+        for (unsigned g = 0; g < m_groups; ++g) {
+            const unsigned off = g * 128U, len = min(128U, m - off);
+            const float sc = d_group_scale_128(ik + off, len, lane);
+            if (lane == 0) idx_scales[size_t(pos) * m_groups + g] = sc;
+            for (unsigned j = lane; j < len; j += 32U) idx[size_t(pos) * m + off + j] = sf::e4m3_encode(ik[off + j] / sc);
+        }
+    }
+}
+
+__global__ void attn_decode_mqa_multislot_verify2_dev_kernel(const Byte *__restrict__ kv_all,
+                                                             const float *__restrict__ kv_scales_all,
+                                                             const float *__restrict__ q_b,
+                                                             float *__restrict__ out_b,
+                                                             const unsigned *__restrict__ d_pos_slots,
+                                                             unsigned attn_heads, unsigned d,
+                                                             size_t kv_stride, size_t kv_sc_stride) {
+    const unsigned h = blockIdx.x, tok = blockIdx.y, tid = threadIdx.x;
+    const unsigned slot = tok >> 1U, sub = tok & 1U;
+    const unsigned wid = tid >> 5, lane = tid & 31U;
+    const unsigned n = d_pos_slots[slot] + sub + 1U;
+    const float inv_sqrt_d = rsqrtf(float(d));
+    const unsigned d_groups = (d + 127U) >> 7;
+    const Byte *kv = kv_all + size_t(slot) * kv_stride;
+    const float *kv_scales = kv_scales_all + size_t(slot) * kv_sc_stride;
+    const float *q = q_b + size_t(tok) * attn_heads * d + h * d;
+    float *out = out_b + size_t(tok) * attn_heads * d + h * d;
+
+    if (d == 256U) {
+        float qv[8], ov[8]{};
+#pragma unroll
+        for (int k = 0; k < 8; ++k) qv[k] = q[lane + k * 32U];
+        float m_max = -sf::u2f(0x7f800000U), l_sum = 0.f;
+        for (unsigned t = wid; t < n; t += 8U) {
+            const Byte *k_row = kv + size_t(t) * 512U;
+            const float *k_sc = kv_scales + size_t(t) * 2U * d_groups;
+            float dot = 0.f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const unsigned col = lane + k * 32U;
+                dot = fmaf(qv[k], sf::e4m3(k_row[col]) * k_sc[col >> 7], dot);
+            }
+            const float score = warp_bcast32(warp_sum32(dot), 0) * inv_sqrt_d;
+            const float new_max = fmaxf(m_max, score);
+            const float alpha = expf(m_max - new_max);
+            const float beta = expf(score - new_max);
+            const Byte *v_row = kv + (size_t(t) * 2U + 1U) * 256U;
+            const float *v_sc = kv_scales + (size_t(t) * 2U + 1U) * d_groups;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const unsigned col = lane + k * 32U;
+                const float v_val = sf::e4m3(v_row[col]) * v_sc[col >> 7];
+                ov[k] = ov[k] * alpha + beta * v_val;
+            }
+            l_sum = l_sum * alpha + beta;
+            m_max = new_max;
+        }
+        __shared__ float s_m[8], s_l[8], s_o[8][256];
+        if (lane == 0) { s_m[wid] = m_max; s_l[wid] = l_sum; }
+#pragma unroll
+        for (int k = 0; k < 8; ++k) s_o[wid][lane + k * 32U] = ov[k];
+        __syncthreads();
+        if (wid == 0) {
+            float gm = -sf::u2f(0x7f800000U);
+            for (int w = 0; w < 8; ++w) if (s_l[w] > 0.f) gm = fmaxf(gm, s_m[w]);
+            float gl = 0.f;
+            float sc_w[8];
+            for (int w = 0; w < 8; ++w) {
+                sc_w[w] = (s_l[w] > 0.f) ? expf(s_m[w] - gm) : 0.f;
+                gl += s_l[w] * sc_w[w];
+            }
+            const float inv_l = (gl > 0.f) ? (1.f / gl) : 0.f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const unsigned col = lane + k * 32U;
+                float acc = 0.f;
+                for (int w = 0; w < 8; ++w) acc += s_o[w][col] * sc_w[w];
+                out[col] = acc * inv_l;
+            }
+        }
+    }
+}
+
 __global__ void attn_cache_append_multislot_dev_kernel(Byte *__restrict__ kv_all,
                                                        float *__restrict__ kv_scales_all,
                                                        Byte *__restrict__ idx_all,
@@ -8376,6 +8888,9 @@ struct MtpDrafter {
     GgufSet mtp_set;
     ResidentStore store;
     std::unique_ptr<DeviceAttnCache> attn_cache;
+#ifndef __HIPCC__
+    std::unique_ptr<MultiSlotAttnCache> attn_cache_slots;
+#endif
     ModelConfig cfg;
     unsigned layer_idx = 40;
     bool loaded = false;
@@ -8710,9 +9225,20 @@ struct NanoRunner {
     unsigned concurrency = 1U;
     std::map<unsigned, std::unique_ptr<gpu::Buffer<float>>> gdp_mem_slots;
     std::map<unsigned, std::unique_ptr<gpu::Buffer<float>>> gdp_hist_slots;
+    std::map<unsigned, std::unique_ptr<gpu::Buffer<float>>> gdp_mem_snap_slots;
+    std::map<unsigned, std::unique_ptr<gpu::Buffer<float>>> gdp_hist_snap_slots;
     std::map<unsigned, std::unique_ptr<MultiSlotAttnCache>> attn_cache_slots;
     std::unique_ptr<gpu::Buffer<unsigned>> d_pos_slots;
+    std::unique_ptr<gpu::Buffer<unsigned>> d_mtp_pos_slots;
+    std::unique_ptr<gpu::Buffer<unsigned>> d_slot_tok_ids;
+    std::unique_ptr<gpu::Buffer<unsigned>> d_slot_draft_ids;
+    std::unique_ptr<gpu::Buffer<unsigned>> d_slot_accept;
+    std::unique_ptr<gpu::Buffer<float>> mtp_prev_h_slots;
+    std::unique_ptr<gpu::Buffer<float>> mtp_emb_slots;
+    std::unique_ptr<gpu::Buffer<float>> mtp_eh_cat_slots;
+    std::unique_ptr<gpu::Buffer<float>> mtp_h_out_slots;
     DecodeGraph multislot_decode_graph;
+    DecodeGraph multislot_mtp_graph;
 #endif
     struct GdpSnap {
         std::unique_ptr<gpu::Buffer<float>> mem, hist;
@@ -9115,10 +9641,10 @@ struct NanoRunner {
           x_buf(c.hidden), mtp_emb_buf(c.hidden), mtp_prev_h(c.hidden), mtp_h_out(c.hidden),
           argmax_blocks((c.vocab + 7U) / 8U),
           soa_argmax_blocks(std::min<unsigned>((c.vocab + 7U) / 8U, 752U)),
-          d_batch_part_val(size_t(8) * ((c.vocab + 7U) / 8U)), d_batch_best_val(8),
+          d_batch_part_val(size_t(16) * ((c.vocab + 7U) / 8U)), d_batch_best_val(16),
           d_token_id(1), d_pos(1),
           d_mtp_pos{gpu::Buffer<unsigned>(1), gpu::Buffer<unsigned>(1), gpu::Buffer<unsigned>(1), gpu::Buffer<unsigned>(1)},
-          d_batch_part_id(size_t(8) * ((c.vocab + 7U) / 8U)), d_batch_best_id(8), d_draft_ids(8), bad_flag(1) {
+          d_batch_part_id(size_t(16) * ((c.vocab + 7U) / 8U)), d_batch_best_id(16), d_draft_ids(16), bad_flag(1) {
         gpu::check(STRIX_GN_API(StreamCreateWithFlags)(&stream, STRIX_GN_API(StreamNonBlocking)));
         gpu::check(STRIX_GN_API(EventCreate)(&pe0));
         gpu::check(STRIX_GN_API(EventCreate)(&pe1));
@@ -9128,6 +9654,7 @@ struct NanoRunner {
         decode_graph.reset();
 #ifndef __HIPCC__
         multislot_decode_graph.reset();
+        multislot_mtp_graph.reset();
 #endif
         for (auto &g : mtp_graphs) g.reset();
         if (dev_ev_init)
@@ -9253,12 +9780,14 @@ struct NanoRunner {
     }
 
 #ifndef __HIPCC__
-    void init_multislot(unsigned C) {
+    void init_multislot(unsigned C, bool with_mtp = false) {
         concurrency = C;
         if (C <= 1U) return;
         d_pos_slots = std::make_unique<gpu::Buffer<unsigned>>(C);
         gdp_mem_slots.clear();
         gdp_hist_slots.clear();
+        gdp_mem_snap_slots.clear();
+        gdp_hist_snap_slots.clear();
         for (const auto &[l, st] : gdp_state) {
             auto mem_b = std::make_unique<gpu::Buffer<float>>(size_t(C) * st->memory.n);
             auto hist_b = std::make_unique<gpu::Buffer<float>>(size_t(C) * st->history.n);
@@ -9266,13 +9795,44 @@ struct NanoRunner {
             gpu::check(cudaMemsetAsync(hist_b->p, 0, hist_b->n * sizeof(float), stream));
             gdp_mem_slots.emplace(l, std::move(mem_b));
             gdp_hist_slots.emplace(l, std::move(hist_b));
+            if (with_mtp) {
+                auto mem_s = std::make_unique<gpu::Buffer<float>>(size_t(C) * st->memory.n);
+                auto hist_s = std::make_unique<gpu::Buffer<float>>(size_t(C) * st->history.n);
+                gpu::check(cudaMemsetAsync(mem_s->p, 0, mem_s->n * sizeof(float), stream));
+                gpu::check(cudaMemsetAsync(hist_s->p, 0, hist_s->n * sizeof(float), stream));
+                gdp_mem_snap_slots.emplace(l, std::move(mem_s));
+                gdp_hist_snap_slots.emplace(l, std::move(hist_s));
+            }
         }
         attn_cache_slots.clear();
         for (const auto &[l, ac] : attn_cache) {
             attn_cache_slots.emplace(
                 l, std::make_unique<MultiSlotAttnCache>(capacity, C, cfg.head_dim, skip_indexer ? 0U : cfg.idx_dim));
         }
-        ensure_prefill_scratch(std::max(prefill_chunk, C));
+        if (with_mtp && mtp_drafter) {
+            d_mtp_pos_slots = std::make_unique<gpu::Buffer<unsigned>>(C);
+            d_slot_tok_ids = std::make_unique<gpu::Buffer<unsigned>>(C);
+            d_slot_draft_ids = std::make_unique<gpu::Buffer<unsigned>>(C);
+            d_slot_accept = std::make_unique<gpu::Buffer<unsigned>>(C);
+            mtp_prev_h_slots = std::make_unique<gpu::Buffer<float>>(size_t(C) * cfg.hidden);
+            mtp_emb_slots = std::make_unique<gpu::Buffer<float>>(size_t(C) * cfg.hidden);
+            mtp_eh_cat_slots = std::make_unique<gpu::Buffer<float>>(size_t(C) * cfg.hidden * 2U);
+            mtp_h_out_slots = std::make_unique<gpu::Buffer<float>>(size_t(C) * cfg.hidden);
+            mtp_drafter->attn_cache_slots = std::make_unique<MultiSlotAttnCache>(
+                capacity, C, cfg.head_dim, skip_indexer ? 0U : cfg.idx_dim);
+        }
+        ensure_prefill_scratch(std::max(prefill_chunk, with_mtp ? (C * 2U) : C));
+    }
+
+    void preconfigure_cuda_dyn_smem() {
+        ensure_cuda_dyn_smem(matmat_iu4_g64_soa_cuda_kernel<16, 2>, 52224U);
+        ensure_cuda_dyn_smem(matmat_iu4_g64_soa_cuda_kernel<16, 4>, 52224U);
+        ensure_cuda_dyn_smem(matmat_soa_gdp6_cuda_kernel<true, 16, 4>, 52224U);
+        ensure_cuda_dyn_smem(matmat_soa_attn4_cuda_kernel<true, 16, 4>, 52224U);
+        ensure_cuda_dyn_smem(matmat_soa_pair_cuda_kernel<true, 8, 4>, 52224U);
+        ensure_cuda_dyn_smem(argmax_soa_batch_partial_cuda_kernel<true, 8, 8>, 52224U);
+        ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup128_ih2_kernel<32, 8>, 69632U);
+        ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup128_ih2_kernel<64, 8>, 69632U);
     }
 
     void reset_single_gdp() {
@@ -9303,6 +9863,36 @@ struct NanoRunner {
                 gpu::check(cudaMemcpyAsync(as.index_scales.p + size_t(slot) * as.idx_sc_stride, ac->index_scales.p,
                                            as.idx_sc_stride * sizeof(float), cudaMemcpyDeviceToDevice, stream));
             }
+        }
+        if (mtp_drafter && mtp_drafter->attn_cache_slots && mtp_drafter->attn_cache) {
+            auto &ac = *mtp_drafter->attn_cache;
+            auto &as = *mtp_drafter->attn_cache_slots;
+            gpu::check(cudaMemcpyAsync(as.kv.p + size_t(slot) * as.kv_stride, ac.kv.p,
+                                       as.kv_stride * sizeof(Byte), cudaMemcpyDeviceToDevice, stream));
+            gpu::check(cudaMemcpyAsync(as.kv_scales.p + size_t(slot) * as.kv_sc_stride, ac.kv_scales.p,
+                                       as.kv_sc_stride * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            if (as.m > 0U) {
+                gpu::check(cudaMemcpyAsync(as.index.p + size_t(slot) * as.idx_stride, ac.index.p,
+                                           as.idx_stride * sizeof(Byte), cudaMemcpyDeviceToDevice, stream));
+                gpu::check(cudaMemcpyAsync(as.index_scales.p + size_t(slot) * as.idx_sc_stride, ac.index_scales.p,
+                                           as.idx_sc_stride * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            }
+        }
+        if (mtp_prev_h_slots) {
+            gpu::check(cudaMemcpyAsync(mtp_prev_h_slots->p + size_t(slot) * cfg.hidden, mtp_prev_h.p,
+                                       cfg.hidden * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+        }
+    }
+
+    void restore_gdp_slot_snaps(unsigned C, const unsigned *d_accept) {
+        for (const auto &[l, st] : gdp_state) {
+            const size_t mn = st->memory.n, hn = st->history.n;
+            const unsigned mb = unsigned(std::min<size_t>(((mn >> 2U) + 255U) / 256U, 64U));
+            const unsigned hb = unsigned(std::min<size_t>(((hn >> 2U) + 255U) / 256U, 16U));
+            gdp_restore_slot_snap_kernel<<<dim3(mb, C), 256, 0, stream>>>(
+                gdp_mem_slots.at(l)->p, gdp_mem_snap_slots.at(l)->p, d_accept, mn);
+            gdp_restore_slot_snap_kernel<<<dim3(hb, C), 256, 0, stream>>>(
+                gdp_hist_slots.at(l)->p, gdp_hist_snap_slots.at(l)->p, d_accept, hn);
         }
     }
 #endif
@@ -9393,7 +9983,12 @@ struct NanoRunner {
         GgmlType type{};
         const void *w = st.mat_ptr(name, type);
 #ifdef STRIX_NANO_HAS_BLAS
-        if (T > 8) {
+        if (T > 8
+#ifndef __HIPCC__
+            && !(T == 16U && (type == GgmlType::IU4_G64_SOA || type == GgmlType::Q8_0_SOA) &&
+                 !std::getenv("STRIX_NANO_T16_FP8"))
+#endif
+        ) {
 #ifdef __HIPCC__
             static const bool force_dense_bf16 = (std::getenv("STRIX_NANO_DENSE_BF16") != nullptr);
             static const bool use_dense_a4w4 = (std::getenv("STRIX_NANO_DENSE_IU4A4") != nullptr);
@@ -9590,10 +10185,13 @@ struct NanoRunner {
                 matmat_q8_0_soa_cuda_kernel<4, 4><<<(rows + 3) / 4, 128, 0, stream>>>(
                     static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
             else if (T == 8) {
-                matmat_q8_0_soa_cuda_kernel<4, 4><<<(rows + 3) / 4, 128, 0, stream>>>(
+                matmat_q8_0_soa_cuda_kernel<4, 8><<<(rows + 3) / 4, 128, 0, stream>>>(
                     static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
-                matmat_q8_0_soa_cuda_kernel<4, 4><<<(rows + 3) / 4, 128, 0, stream>>>(
-                    static_cast<const std::uint8_t *>(w), X + size_t(4) * k, Y + size_t(4) * rows, k, rows, clamp);
+            } else if (T == 16) {
+                matmat_q8_0_soa_cuda_kernel<4, 8><<<(rows + 3) / 4, 128, 0, stream>>>(
+                    static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
+                matmat_q8_0_soa_cuda_kernel<4, 8><<<(rows + 3) / 4, 128, 0, stream>>>(
+                    static_cast<const std::uint8_t *>(w), X + size_t(8) * k, Y + size_t(8) * rows, k, rows, clamp);
             }
             else
                 for (unsigned t = 0; t < T; ++t)
@@ -9633,20 +10231,43 @@ struct NanoRunner {
                             static_cast<const std::uint8_t *>(w), X + size_t(2) * k, Y + size_t(2) * rows, k, rows, clamp);
                     }
                 } else if (T == 8) {
-                    const unsigned s4 = smem_for(4);
-                    if (s4 > 0U) {
-                        ensure_cuda_dyn_smem(matmat_iu4_g64_soa_cuda_kernel<16, 4>, s4);
-                        matmat_iu4_g64_soa_cuda_kernel<16, 4><<<(rows + 15) / 16, 512, s4, stream>>>(
-                            static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
-                        matmat_iu4_g64_soa_cuda_kernel<16, 4><<<(rows + 15) / 16, 512, s4, stream>>>(
-                            static_cast<const std::uint8_t *>(w), X + size_t(4) * k, Y + size_t(4) * rows, k, rows, clamp);
+                    if ((k & 31U) == 0U) {
+                        constexpr unsigned s8k = 8U * 64U * 17U * unsigned(sizeof(__half2));
+                        if (rows >= 1536U)
+                            matmat_iu4_g64_soa_ktiled_cuda_kernel<16, 8, 64><<<(rows + 15) / 16, 512, s8k, stream>>>(
+                                static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
+                        else
+                            matmat_iu4_g64_soa_ktiled_cuda_kernel<8, 8, 64><<<(rows + 7) / 8, 256, s8k, stream>>>(
+                                static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
                     } else {
-                        const unsigned s2 = smem_for(2);
-                        ensure_cuda_dyn_smem(matmat_iu4_g64_soa_cuda_kernel<16, 2>, s2);
-                        for (unsigned t = 0; t < 8U; t += 2U) {
-                            matmat_iu4_g64_soa_cuda_kernel<16, 2><<<(rows + 15) / 16, 512, s2, stream>>>(
-                                static_cast<const std::uint8_t *>(w), X + size_t(t) * k, Y + size_t(t) * rows, k, rows, clamp);
+                        const unsigned s4 = smem_for(4);
+                        if (s4 > 0U) {
+                            ensure_cuda_dyn_smem(matmat_iu4_g64_soa_cuda_kernel<16, 4>, s4);
+                            matmat_iu4_g64_soa_cuda_kernel<16, 4><<<(rows + 15) / 16, 512, s4, stream>>>(
+                                static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
+                            matmat_iu4_g64_soa_cuda_kernel<16, 4><<<(rows + 15) / 16, 512, s4, stream>>>(
+                                static_cast<const std::uint8_t *>(w), X + size_t(4) * k, Y + size_t(4) * rows, k, rows, clamp);
+                        } else {
+                            const unsigned s2 = smem_for(2);
+                            ensure_cuda_dyn_smem(matmat_iu4_g64_soa_cuda_kernel<16, 2>, s2);
+                            for (unsigned t = 0; t < 8U; t += 2U) {
+                                matmat_iu4_g64_soa_cuda_kernel<16, 2><<<(rows + 15) / 16, 512, s2, stream>>>(
+                                    static_cast<const std::uint8_t *>(w), X + size_t(t) * k, Y + size_t(t) * rows, k, rows, clamp);
+                            }
                         }
+                    }
+                } else if (T == 16 && (k & 31U) == 0U) {
+                    constexpr unsigned s8k = 8U * 64U * 17U * unsigned(sizeof(__half2));
+                    if (rows >= 1536U) {
+                        matmat_iu4_g64_soa_ktiled_cuda_kernel<16, 8, 64><<<(rows + 15) / 16, 512, s8k, stream>>>(
+                            static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
+                        matmat_iu4_g64_soa_ktiled_cuda_kernel<16, 8, 64><<<(rows + 15) / 16, 512, s8k, stream>>>(
+                            static_cast<const std::uint8_t *>(w), X + size_t(8) * k, Y + size_t(8) * rows, k, rows, clamp);
+                    } else {
+                        matmat_iu4_g64_soa_ktiled_cuda_kernel<8, 8, 64><<<(rows + 7) / 8, 256, s8k, stream>>>(
+                            static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
+                        matmat_iu4_g64_soa_ktiled_cuda_kernel<8, 8, 64><<<(rows + 7) / 8, 256, s8k, stream>>>(
+                            static_cast<const std::uint8_t *>(w), X + size_t(8) * k, Y + size_t(8) * rows, k, rows, clamp);
                     }
                 } else {
                     const unsigned s1 = smem_for(1);
@@ -9692,7 +10313,7 @@ struct NanoRunner {
 
     void gdp_block_batch(unsigned l, unsigned T, bool save_snaps, bool skip_hc_read = false,
                          const float *next_hc_read_w = nullptr, const float *next_norm_w = nullptr,
-                         float *next_x_dst = nullptr, bool multislot = false) {
+                         float *next_x_dst = nullptr, bool multislot = false, bool multislot_verify2 = false) {
         const std::string p = "blk." + std::to_string(l) + ".";
         prof_start();
         if (!skip_hc_read) {
@@ -9837,18 +10458,15 @@ struct NanoRunner {
                     else if (T == 3) launch(std::true_type{}, std::integral_constant<int, 3>{});
                     else if (T == 4) launch(std::true_type{}, std::integral_constant<int, 4>{});
                     else {
-                        const unsigned s4 = iu4_h2_smem_bytes(4U, cfg.hidden);
-                        ensure_cuda_dyn_smem(matmat_soa_gdp6_cuda_kernel<true, 16, 4>, s4);
-                        for (unsigned off = 0; off < 8U; off += 4U) {
-                            matmat_soa_gdp6_cuda_kernel<true, 16, 4><<<(tot_r + 15) / 16, 512, s4, stream>>>(
-                                tq.dev->p, pf.gdp_q->p + size_t(off) * rq, rq,
-                                store.req(p + "attn_k.weight").dev->p, pf.gdp_k->p + size_t(off) * rk, rk,
-                                store.req(p + "attn_v.weight").dev->p, pf.gdp_v->p + size_t(off) * rv, rv,
-                                store.req(p + "ssm_beta.weight").dev->p, pf.gdp_beta->p + size_t(off) * rb, rb,
-                                store.req(p + "ssm_alpha.weight").dev->p, pf.gdp_decay->p + size_t(off) * ra, ra,
-                                store.req(p + "attn_gate.weight").dev->p, pf.gdp_gate->p + size_t(off) * rg, rg,
-                                pf.x->p + size_t(off) * cfg.hidden, cfg.hidden);
-                        }
+                        constexpr unsigned s8k = 8U * 64U * 17U * unsigned(sizeof(__half2));
+                        matmat_soa_gdp6_iu4_ktiled_cuda_kernel<16, 8, 64><<<(tot_r + 15) / 16, 512, s8k, stream>>>(
+                            tq.dev->p, pf.gdp_q->p, rq,
+                            store.req(p + "attn_k.weight").dev->p, pf.gdp_k->p, rk,
+                            store.req(p + "attn_v.weight").dev->p, pf.gdp_v->p, rv,
+                            store.req(p + "ssm_beta.weight").dev->p, pf.gdp_beta->p, rb,
+                            store.req(p + "ssm_alpha.weight").dev->p, pf.gdp_decay->p, ra,
+                            store.req(p + "attn_gate.weight").dev->p, pf.gdp_gate->p, rg,
+                            pf.x->p, cfg.hidden);
                     }
                 } else {
                     if (T == 2) launch(std::false_type{}, std::integral_constant<int, 2>{});
@@ -10057,7 +10675,13 @@ struct NanoRunner {
 #endif
         if (!cuda_did_fused_gdp_pf) {
 #ifndef __HIPCC__
-            if (multislot) {
+            if (multislot_verify2) {
+                gdp_conv_silu_multislot_verify2_kernel<128, 64, 3, 4>
+                    <<<dim3(cfg.gdp_heads, (704 + 127) / 128, T >> 1U), 128, 0, stream>>>(
+                        gdp_hist_slots.at(l)->p, gdp_hist_snap_slots.at(l)->p,
+                        pf.gdp_qkv->p, pf.gdp_taps->p, pf.gdp_xconv->p,
+                        cfg.gdp_heads, st.history.n);
+            } else if (multislot) {
                 gdp_conv_silu_multislot_kernel<128, 64, 3, 4>
                     <<<dim3(cfg.gdp_heads, (704 + 127) / 128, T), 128, 0, stream>>>(
                         gdp_hist_slots.at(l)->p, pf.gdp_qkv->p, pf.gdp_taps->p, pf.gdp_xconv->p,
@@ -10112,7 +10736,13 @@ struct NanoRunner {
 #endif
         {
 #ifndef __HIPCC__
-        if (multislot) {
+        if (multislot_verify2) {
+            gdp_state_recur_multislot_verify2_reg_kernel<128, 64, 3, 8>
+                <<<dim3(cfg.gdp_heads, 64 / 8, T >> 1U), 256, 0, stream>>>(
+                    gdp_mem_slots.at(l)->p, gdp_mem_snap_slots.at(l)->p,
+                    pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
+                    pf.gdp_gate->p, pf.gdp_yraw->p, cfg.gdp_heads, st.memory.n);
+        } else if (multislot) {
             gdp_state_recur_multislot_reg_kernel<128, 64, 3, 8>
                 <<<dim3(cfg.gdp_heads, 64 / 8, T), 256, 0, stream>>>(
                     gdp_mem_slots.at(l)->p, pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
@@ -10148,7 +10778,7 @@ struct NanoRunner {
 
     void attn_block_batch(unsigned l, unsigned T, const unsigned *d_pos0, bool skip_hc_read = false,
                           const float *next_hc_read_w = nullptr, const float *next_norm_w = nullptr,
-                          float *next_x_dst = nullptr, bool multislot = false) {
+                          float *next_x_dst = nullptr, bool multislot = false, bool multislot_verify2 = false) {
         const std::string p = "blk." + std::to_string(l) + ".";
         prof_start();
         if (!skip_hc_read) {
@@ -10232,16 +10862,13 @@ struct NanoRunner {
                     else if (T == 3) launch(std::true_type{}, std::integral_constant<int, 3>{});
                     else if (T == 4) launch(std::true_type{}, std::integral_constant<int, 4>{});
                     else {
-                        const unsigned s4 = iu4_h2_smem_bytes(4U, cfg.hidden);
-                        ensure_cuda_dyn_smem(matmat_soa_attn4_cuda_kernel<true, 16, 4>, s4);
-                        for (unsigned off = 0; off < 8U; off += 4U) {
-                            matmat_soa_attn4_cuda_kernel<true, 16, 4><<<(rq + rk + rv + ri + 15) / 16, 512, s4, stream>>>(
-                                tq.dev->p, pf.attn_q->p + size_t(off) * rq, rq,
-                                store.req(p + "attn_k.weight").dev->p, pf.attn_k->p + size_t(off) * rk, rk,
-                                store.req(p + "attn_v.weight").dev->p, pf.attn_v->p + size_t(off) * rv, rv,
-                                store.req(p + "indexer.attn_k.weight").dev->p, pf.idx_k->p + size_t(off) * ri, ri,
-                                pf.x->p + size_t(off) * cfg.hidden, cfg.hidden);
-                        }
+                        constexpr unsigned s8k = 8U * 64U * 17U * unsigned(sizeof(__half2));
+                        matmat_soa_attn4_iu4_ktiled_cuda_kernel<16, 8, 64><<<(rq + rk + rv + ri + 15) / 16, 512, s8k, stream>>>(
+                            tq.dev->p, pf.attn_q->p, rq,
+                            store.req(p + "attn_k.weight").dev->p, pf.attn_k->p, rk,
+                            store.req(p + "attn_v.weight").dev->p, pf.attn_v->p, rv,
+                            store.req(p + "indexer.attn_k.weight").dev->p, pf.idx_k->p, ri,
+                            pf.x->p, cfg.hidden);
                     }
                 } else {
                     if (T == 2) launch(std::false_type{}, std::integral_constant<int, 2>{});
@@ -10324,7 +10951,19 @@ struct NanoRunner {
         }
 
 #ifndef __HIPCC__
-        if (multislot) {
+        if (multislot_verify2) {
+            auto &as = *attn_cache_slots.at(l);
+            attn_cache_append_multislot_verify2_dev_kernel<<<T, 96, 0, stream>>>(
+                as.kv.p, as.kv_scales.p, as.index.p, as.index_scales.p,
+                pf.attn_k->p, pf.attn_v->p, pf.idx_k->p, d_pos0, as.d,
+                skip_indexer ? 0U : as.m,
+                as.kv_stride, as.kv_sc_stride, as.idx_stride, as.idx_sc_stride);
+            pf_prof.attn_kv_ms += prof_mark();
+            prof_dec_mark(&dec_prof.attn_kv_ms);
+            attn_decode_mqa_multislot_verify2_dev_kernel<<<dim3(cfg.attn_heads, T), 256, as.d * sizeof(float), stream>>>(
+                as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, cfg.attn_heads, as.d,
+                as.kv_stride, as.kv_sc_stride);
+        } else if (multislot) {
             auto &as = *attn_cache_slots.at(l);
             attn_cache_append_multislot_dev_kernel<<<T, 96, 0, stream>>>(
                 as.kv.p, as.kv_scales.p, as.index.p, as.index_scales.p,
@@ -10533,14 +11172,11 @@ struct NanoRunner {
                     else if (T == 3) launch(std::true_type{}, std::integral_constant<int, 3>{});
                     else if (T == 4) launch(std::true_type{}, std::integral_constant<int, 4>{});
                     else {
-                        const unsigned s4 = iu4_h2_smem_bytes(4U, cfg.hidden);
-                        ensure_cuda_dyn_smem(matmat_soa_pair_cuda_kernel<true, 8, 4>, s4);
-                        for (unsigned off = 0; off < 8U; off += 4U) {
-                            matmat_soa_pair_cuda_kernel<true, 8, 4><<<(cfg.experts + cfg.latent + 7) / 8, 256, s4, stream>>>(
-                                tg.dev->p, pf.moe_logits->p + size_t(off) * cfg.experts, cfg.experts,
-                                store.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p + size_t(off) * cfg.latent, cfg.latent,
-                                pf.shortcut->p + size_t(off) * cfg.hidden, cfg.hidden);
-                        }
+                        constexpr unsigned s8k = 8U * 64U * 17U * unsigned(sizeof(__half2));
+                        matmat_soa_pair_iu4_ktiled_cuda_kernel<8, 8, 64><<<(cfg.experts + cfg.latent + 7) / 8, 256, s8k, stream>>>(
+                            tg.dev->p, pf.moe_logits->p, cfg.experts,
+                            store.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, cfg.latent,
+                            pf.shortcut->p, cfg.hidden);
                     }
                 } else {
                     if (T == 2) launch(std::false_type{}, std::integral_constant<int, 2>{});
@@ -11030,8 +11666,8 @@ struct NanoRunner {
                     pf.moe_z->p, pf.moe_act->p, cfg.experts, cfg.latent, INTER, cfg.top_k, cfg.expert_clamp);
                 prof_dec_mark(&dec_prof.moe_b17_up_ms);
                 const unsigned dn_smem = 8U * 128U * 17U * unsigned(sizeof(__half2));
-                ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup128_ih2_kernel<32, 8>, dn_smem);
-                moe_mxfp4_soa_down_sub16_dedup128_ih2_kernel<32, 8><<<dim3((cfg.latent + 31) / 32, total_slots), 512, dn_smem, stream>>>(
+                ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup128_ih2_kernel<64, 8>, dn_smem);
+                moe_mxfp4_soa_down_sub16_dedup128_ih2_kernel<64, 8><<<dim3((cfg.latent + 63) / 64, total_slots), 1024, dn_smem, stream>>>(
                     dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                     pf.moe_act->p, pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
                 prof_dec_mark(&dec_prof.moe_b17_dn_ms);
@@ -11174,16 +11810,20 @@ struct NanoRunner {
 
     // Graph-safe batched forward using device pointer d_pos0 and token IDs already in pf.d_tok_ids->p.
     void forward_batch_device(unsigned T, const unsigned *d_pos0, bool save_gdp_snaps) {
-        forward_batch_device_impl(T, d_pos0, save_gdp_snaps, false);
+        forward_batch_device_impl(T, d_pos0, save_gdp_snaps, false, false);
     }
 
 #ifndef __HIPCC__
     void forward_multislot_device(unsigned C, const unsigned *d_pos_per_slot) {
-        forward_batch_device_impl(C, d_pos_per_slot, false, true);
+        forward_batch_device_impl(C, d_pos_per_slot, false, true, false);
+    }
+    void forward_multislot_verify2_device(unsigned C, const unsigned *d_pos_per_slot) {
+        forward_batch_device_impl(C * 2U, d_pos_per_slot, false, true, true);
     }
 #endif
 
-    void forward_batch_device_impl(unsigned T, const unsigned *d_pos0, bool save_gdp_snaps, bool multislot) {
+    void forward_batch_device_impl(unsigned T, const unsigned *d_pos0, bool save_gdp_snaps,
+                                   bool multislot, bool multislot_verify2) {
         const auto &emb = store.req("token_embd.weight");
         embed_replicate_batch_kernel<<<T, 256, 0, stream>>>(
             reinterpret_cast<const std::uint16_t *>(emb.dev->p), pf.d_tok_ids->p, pf.lanes->p, T, cfg.hidden,
@@ -11221,8 +11861,8 @@ struct NanoRunner {
             const float *next_gn = fuse_wr_rd ? store.f32(p + "ffn_norm.weight") : nullptr;
             float *next_dst = fuse_wr_rd ? pf.x->p : nullptr;
             if (fuse_wr_rd) skip_ffn_hc = true;
-            if (gdp_state.count(l)) gdp_block_batch(l, T, save_gdp_snaps, skip_attn_hc, next_wr, next_gn, next_dst, multislot);
-            else if (attn_cache.count(l)) attn_block_batch(l, T, d_pos0, skip_attn_hc, next_wr, next_gn, next_dst, multislot);
+            if (gdp_state.count(l)) gdp_block_batch(l, T, save_gdp_snaps, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2);
+            else if (attn_cache.count(l)) attn_block_batch(l, T, d_pos0, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2);
 
             // Fuse end-of-layer hc_write_add with next layer's hc_read_rmsnorm (pair if next is MoE!)
             const float *nwr0 = nullptr, *ngn0 = nullptr, *nwr1 = nullptr, *ngn1 = nullptr;
@@ -11383,7 +12023,17 @@ struct NanoRunner {
                 else if (M == 3) launch(std::true_type{}, std::integral_constant<int, 3>{});
                 else if (M == 4) launch(std::true_type{}, std::integral_constant<int, 4>{});
                 else if (M == 8) launch(std::true_type{}, std::integral_constant<int, 8>{});
-                else {
+                else if (M == 16) {
+                    const unsigned s8 = iu4_h2_smem_bytes(8U, cfg.hidden);
+                    ensure_cuda_dyn_smem(argmax_soa_batch_partial_cuda_kernel<true, 8, 8>, s8);
+                    argmax_soa_batch_partial_cuda_kernel<true, 8, 8><<<soa_argmax_blocks, 256, s8, stream>>>(
+                        out_w.dev->p, h_batch, d_batch_part_val.p, d_batch_part_id.p, bad_flag.p, cfg.hidden, cfg.vocab);
+                    argmax_soa_batch_partial_cuda_kernel<true, 8, 8><<<soa_argmax_blocks, 256, s8, stream>>>(
+                        out_w.dev->p, h_batch + size_t(8) * cfg.hidden,
+                        d_batch_part_val.p + size_t(8) * soa_argmax_blocks,
+                        d_batch_part_id.p + size_t(8) * soa_argmax_blocks,
+                        bad_flag.p, cfg.hidden, cfg.vocab);
+                } else {
                     for (unsigned m = 0; m < M; ++m)
                         argmax_soa_batch_partial_cuda_kernel<true, 8, 1><<<soa_argmax_blocks, 256, iu4_h2_smem_bytes(1U, cfg.hidden), stream>>>(
                             out_w.dev->p, h_batch + size_t(m) * cfg.hidden,
@@ -11397,7 +12047,15 @@ struct NanoRunner {
                 else if (M == 3) launch(std::false_type{}, std::integral_constant<int, 3>{});
                 else if (M == 4) launch(std::false_type{}, std::integral_constant<int, 4>{});
                 else if (M == 8) launch(std::false_type{}, std::integral_constant<int, 8>{});
-                else {
+                else if (M == 16) {
+                    argmax_soa_batch_partial_cuda_kernel<false, 8, 8><<<soa_argmax_blocks, 256, 0, stream>>>(
+                        out_w.dev->p, h_batch, d_batch_part_val.p, d_batch_part_id.p, bad_flag.p, cfg.hidden, cfg.vocab);
+                    argmax_soa_batch_partial_cuda_kernel<false, 8, 8><<<soa_argmax_blocks, 256, 0, stream>>>(
+                        out_w.dev->p, h_batch + size_t(8) * cfg.hidden,
+                        d_batch_part_val.p + size_t(8) * soa_argmax_blocks,
+                        d_batch_part_id.p + size_t(8) * soa_argmax_blocks,
+                        bad_flag.p, cfg.hidden, cfg.vocab);
+                } else {
                     for (unsigned m = 0; m < M; ++m)
                         argmax_soa_batch_partial_cuda_kernel<false, 8, 1><<<soa_argmax_blocks, 256, 0, stream>>>(
                             out_w.dev->p, h_batch + size_t(m) * cfg.hidden,
@@ -11536,6 +12194,222 @@ struct NanoRunner {
         argmax_batch_device(pf.h_all->p, K + 1);
         prof_dec_mark(&dec_prof.output_head_ms);
     }
+
+#ifndef __HIPCC__
+    void argmax_draft_batch_device(const float *h_batch, unsigned M, unsigned *out_ids) {
+        const bool use_sl = (draft_head_shortlist_iu4 && draft_shortlist_to_vocab && draft_shortlist_k > 0U);
+        const Byte *w_ptr = use_sl ? draft_head_shortlist_iu4->p
+                                   : (draft_head_iu4 ? draft_head_iu4->p : store.req("output.weight").dev->p);
+        const unsigned rows = use_sl ? draft_shortlist_k : cfg.vocab;
+        const unsigned blocks = use_sl ? draft_shortlist_blocks : soa_argmax_blocks;
+        const bool is_iu4 = use_sl || (draft_head_iu4 != nullptr) ||
+                            (store.req("output.weight").dtype == GgmlType::IU4_G64_SOA);
+        gpu::check(cudaMemsetAsync(bad_flag.p, 0, sizeof(unsigned), stream));
+        auto launch = [&](auto iu4_tag, auto bm_tag) {
+            const unsigned h2_smem = decltype(iu4_tag)::value ? iu4_h2_smem_bytes(M, cfg.hidden) : 0U;
+            if constexpr (decltype(iu4_tag)::value)
+                ensure_cuda_dyn_smem(argmax_soa_batch_partial_cuda_kernel<true, 8, decltype(bm_tag)::value>, h2_smem);
+            argmax_soa_batch_partial_cuda_kernel<decltype(iu4_tag)::value, 8, decltype(bm_tag)::value><<<blocks, 256, h2_smem, stream>>>(
+                w_ptr, h_batch, d_batch_part_val.p, d_batch_part_id.p, bad_flag.p, cfg.hidden, rows);
+        };
+        if (is_iu4) {
+            if (M == 2) launch(std::true_type{}, std::integral_constant<int, 2>{});
+            else if (M == 4) launch(std::true_type{}, std::integral_constant<int, 4>{});
+            else if (M == 8) launch(std::true_type{}, std::integral_constant<int, 8>{});
+            else {
+                for (unsigned m = 0; m < M; ++m)
+                    argmax_soa_batch_partial_cuda_kernel<true, 8, 1><<<blocks, 256, iu4_h2_smem_bytes(1U, cfg.hidden), stream>>>(
+                        w_ptr, h_batch + size_t(m) * cfg.hidden,
+                        d_batch_part_val.p + size_t(m) * blocks, d_batch_part_id.p + size_t(m) * blocks,
+                        bad_flag.p, cfg.hidden, rows);
+            }
+        } else {
+            if (M == 2) launch(std::false_type{}, std::integral_constant<int, 2>{});
+            else if (M == 4) launch(std::false_type{}, std::integral_constant<int, 4>{});
+            else if (M == 8) launch(std::false_type{}, std::integral_constant<int, 8>{});
+            else {
+                for (unsigned m = 0; m < M; ++m)
+                    argmax_soa_batch_partial_cuda_kernel<false, 8, 1><<<blocks, 256, 0, stream>>>(
+                        w_ptr, h_batch + size_t(m) * cfg.hidden,
+                        d_batch_part_val.p + size_t(m) * blocks, d_batch_part_id.p + size_t(m) * blocks,
+                        bad_flag.p, cfg.hidden, rows);
+            }
+        }
+        argmax_batch_final_kernel<<<M, 256, 0, stream>>>(d_batch_part_val.p, d_batch_part_id.p, blocks,
+                                                         out_ids, d_batch_best_val.p);
+        if (use_sl)
+            map_shortlist_ids_batch_kernel<<<1, M, 0, stream>>>(out_ids, draft_shortlist_to_vocab->p, M);
+    }
+
+    void draft_step_multislot(unsigned C, const float *emb_b, const float *prev_h_b,
+                              const unsigned *d_mtp_pos_per_slot, float *out_h_b, bool h_first) {
+        const std::string p = "blk." + std::to_string(mtp_drafter->layer_idx) + ".";
+        auto &ms = mtp_drafter->store;
+        auto &mc = mtp_drafter->cfg;
+        const unsigned H = cfg.hidden;
+        mtp_concat_norm_batch_kernel<<<C, 256, 0, stream>>>(
+            emb_b, prev_h_b, ms.f32(p + "nextn.enorm.weight"), ms.f32(p + "nextn.hnorm.weight"),
+            mtp_eh_cat_slots->p, H, mc.rms_eps, h_first);
+        launch_matmat_from(ms, p + "nextn.eh_proj.weight", mtp_eh_cat_slots->p, pf.h_all->p, C, H * 2U, H);
+        rmsnorm_rows_kernel<<<C, 256, 0, stream>>>(
+            pf.h_all->p, pf.x->p, ms.f32(p + "attn_norm.weight"), H, mc.rms_eps);
+        const unsigned rq = mc.attn_heads * mc.head_dim, rk = mc.head_dim, rv = mc.head_dim;
+        const unsigned ri = skip_indexer ? 0U : mc.idx_dim;
+        const auto &tq = ms.req(p + "attn_q.weight");
+        if ((tq.dtype == GgmlType::IU4_G64_SOA || tq.dtype == GgmlType::Q8_0_SOA) && (C == 2U || C == 4U || C == 8U)) {
+            const bool is_iu4 = (tq.dtype == GgmlType::IU4_G64_SOA);
+            if (is_iu4 && C == 8U && (H & 31U) == 0U) {
+                constexpr unsigned s8k = 8U * 64U * 17U * unsigned(sizeof(__half2));
+                matmat_soa_attn4_iu4_ktiled_cuda_kernel<16, 8, 64><<<(rq + rk + rv + ri + 15) / 16, 512, s8k, stream>>>(
+                    tq.dev->p, pf.attn_q->p, rq,
+                    ms.req(p + "attn_k.weight").dev->p, pf.attn_k->p, rk,
+                    ms.req(p + "attn_v.weight").dev->p, pf.attn_v->p, rv,
+                    ms.req(p + "indexer.attn_k.weight").dev->p, pf.idx_k->p, ri,
+                    pf.x->p, H);
+            } else {
+                auto launch = [&](auto iu4_tag, auto bm_tag) {
+                    const unsigned h2_smem = decltype(iu4_tag)::value ? iu4_h2_smem_bytes(C, H) : 0U;
+                    constexpr int kRpb = decltype(iu4_tag)::value ? 16 : 8;
+                    if constexpr (decltype(iu4_tag)::value)
+                        ensure_cuda_dyn_smem(matmat_soa_attn4_cuda_kernel<true, kRpb, decltype(bm_tag)::value>, h2_smem);
+                    matmat_soa_attn4_cuda_kernel<decltype(iu4_tag)::value, kRpb, decltype(bm_tag)::value><<<(rq + rk + rv + ri + kRpb - 1) / kRpb, kRpb * 32, h2_smem, stream>>>(
+                        tq.dev->p, pf.attn_q->p, rq,
+                        ms.req(p + "attn_k.weight").dev->p, pf.attn_k->p, rk,
+                        ms.req(p + "attn_v.weight").dev->p, pf.attn_v->p, rv,
+                        ms.req(p + "indexer.attn_k.weight").dev->p, pf.idx_k->p, ri,
+                        pf.x->p, H);
+                };
+                if (is_iu4) {
+                    if (C == 2U) launch(std::true_type{}, std::integral_constant<int, 2>{});
+                    else launch(std::true_type{}, std::integral_constant<int, 4>{});
+                } else {
+                    if (C == 2U) launch(std::false_type{}, std::integral_constant<int, 2>{});
+                    else if (C == 4U) launch(std::false_type{}, std::integral_constant<int, 4>{});
+                    else launch(std::false_type{}, std::integral_constant<int, 8>{});
+                }
+            }
+        } else {
+            launch_matmat_from(ms, p + "attn_q.weight", pf.x->p, pf.attn_q->p, C, H, rq);
+            launch_matmat_from(ms, p + "attn_k.weight", pf.x->p, pf.attn_k->p, C, H, rk);
+            launch_matmat_from(ms, p + "attn_v.weight", pf.x->p, pf.attn_v->p, C, H, rv);
+            if (!skip_indexer) launch_matmat_from(ms, p + "indexer.attn_k.weight", pf.x->p, pf.idx_k->p, C, H, ri);
+        }
+        if (!skip_indexer)
+            layernorm_batch_kernel<<<C, 256, 0, stream>>>(
+                pf.idx_k->p, pf.idx_k->p, ms.f32(p + "indexer.k_norm.weight"), ms.f32(p + "indexer.k_norm.bias"), ri, mc.ln_eps);
+        auto &as = *mtp_drafter->attn_cache_slots;
+        attn_cache_append_multislot_dev_kernel<<<C, 96, 0, stream>>>(
+            as.kv.p, as.kv_scales.p, as.index.p, as.index_scales.p,
+            pf.attn_k->p, pf.attn_v->p, pf.idx_k->p, d_mtp_pos_per_slot, as.d,
+            skip_indexer ? 0U : as.m,
+            as.kv_stride, as.kv_sc_stride, as.idx_stride, as.idx_sc_stride);
+        attn_decode_mqa_multislot_dev_kernel<<<dim3(mc.attn_heads, C), 256, as.d * sizeof(float), stream>>>(
+            as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_mtp_pos_per_slot, mc.attn_heads, as.d,
+            as.kv_stride, as.kv_sc_stride);
+        launch_matmat_from(ms, p + "attn_output.weight", pf.attn_out->p, pf.y->p, C, rq, H);
+        mtp_add2_batch_kernel<<<(C * H + 255U) / 256U, 256, 0, stream>>>(pf.h_all->p, pf.y->p, nullptr, C * H);
+        rmsnorm_rows_kernel<<<C, 256, 0, stream>>>(
+            pf.h_all->p, pf.shortcut->p, ms.f32(p + "ffn_pre_exp_norm.weight"), H, mc.rms_eps);
+        rmsnorm_rows_kernel<<<C, 256, 0, stream>>>(
+            pf.h_all->p, pf.x->p, ms.f32(p + "ffn_norm.weight"), H, mc.rms_eps);
+        const auto &tg = ms.req(p + "ffn_gate_inp.weight");
+        if ((tg.dtype == GgmlType::IU4_G64_SOA || tg.dtype == GgmlType::Q8_0_SOA) && (C == 2U || C == 4U || C == 8U)) {
+            const bool is_iu4 = (tg.dtype == GgmlType::IU4_G64_SOA);
+            if (is_iu4 && C == 8U && (H & 31U) == 0U) {
+                constexpr unsigned s8k = 8U * 64U * 17U * unsigned(sizeof(__half2));
+                matmat_soa_pair_iu4_ktiled_cuda_kernel<8, 8, 64><<<(mc.experts + mc.latent + 7) / 8, 256, s8k, stream>>>(
+                    tg.dev->p, pf.moe_logits->p, mc.experts,
+                    ms.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, mc.latent,
+                    pf.shortcut->p, H);
+            } else {
+                auto launch = [&](auto iu4_tag, auto bm_tag) {
+                    const unsigned h2_smem = decltype(iu4_tag)::value ? iu4_h2_smem_bytes(C, H) : 0U;
+                    if constexpr (decltype(iu4_tag)::value)
+                        ensure_cuda_dyn_smem(matmat_soa_pair_cuda_kernel<true, 8, decltype(bm_tag)::value>, h2_smem);
+                    matmat_soa_pair_cuda_kernel<decltype(iu4_tag)::value, 8, decltype(bm_tag)::value><<<(mc.experts + mc.latent + 7) / 8, 256, h2_smem, stream>>>(
+                        tg.dev->p, pf.moe_logits->p, mc.experts,
+                        ms.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, mc.latent,
+                        pf.shortcut->p, H);
+                };
+                if (is_iu4) {
+                    if (C == 2U) launch(std::true_type{}, std::integral_constant<int, 2>{});
+                    else launch(std::true_type{}, std::integral_constant<int, 4>{});
+                } else {
+                    if (C == 2U) launch(std::false_type{}, std::integral_constant<int, 2>{});
+                    else if (C == 4U) launch(std::false_type{}, std::integral_constant<int, 4>{});
+                    else launch(std::false_type{}, std::integral_constant<int, 8>{});
+                }
+            }
+        } else {
+            launch_matmat_from(ms, p + "ffn_gate_inp.weight", pf.shortcut->p, pf.moe_logits->p, C, H, mc.experts);
+            launch_matmat_from(ms, p + "ffn_latent_down.weight", pf.shortcut->p, pf.moe_z->p, C, H, mc.latent);
+        }
+        const unsigned total_slots = C * mc.top_k;
+        const auto &up_exps = ms.req(p + "ffn_up_exps.weight");
+        const auto &dn_exps = ms.req(p + "ffn_down_exps.weight");
+        const bool can_dedup4 = (C >= 2U && C <= 4U && total_slots <= 64U && mc.experts <= 512U &&
+                                 up_exps.dtype == GgmlType::MXFP4_SOA && dn_exps.dtype == GgmlType::MXFP4_SOA &&
+                                 mc.latent == 768U);
+        const bool can_dedup8 = (C == 8U && total_slots <= 128U && mc.experts <= 512U &&
+                                 up_exps.dtype == GgmlType::MXFP4_SOA && dn_exps.dtype == GgmlType::MXFP4_SOA &&
+                                 mc.latent == 768U);
+        if (can_dedup4) {
+            route_dedup_fast_batch_kernel<<<1, 32U * C, 0, stream>>>(
+                pf.moe_logits->p, ms.f32(p + "exp_probs_b.bias"), mc.experts, mc.top_k, C,
+                pf.moe_ids->p, pf.moe_weights->p,
+                pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
+            moe_mxfp4_soa_up_sub4_dedup_ih2_kernel<64, 4><<<dim3((4096 + 63) / 64, total_slots), 256, 0, stream>>>(
+                up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                pf.moe_z->p, pf.moe_act->p, mc.experts, mc.latent, 4096, mc.top_k, mc.expert_clamp);
+            moe_mxfp4_soa_down_sub16_dedup_ih2_kernel<16, 4><<<dim3((mc.latent + 15) / 16, total_slots), 256, 0, stream>>>(
+                dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                pf.moe_act->p, pf.moe_slots->p, mc.experts, 4096, mc.latent);
+        } else if (can_dedup8) {
+            route_dedup_fast_batch128_kernel<<<1, 32U * 8U, 0, stream>>>(
+                pf.moe_logits->p, ms.f32(p + "exp_probs_b.bias"), mc.experts, mc.top_k, C,
+                pf.moe_ids->p, pf.moe_weights->p,
+                pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
+            moe_mxfp4_soa_up_sub4_dedup128_ih2_kernel<64, 8><<<dim3((4096 + 63) / 64, total_slots), 256, 0, stream>>>(
+                up_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                pf.moe_z->p, pf.moe_act->p, mc.experts, mc.latent, 4096, mc.top_k, mc.expert_clamp);
+            const unsigned dn_smem = 8U * 128U * 17U * unsigned(sizeof(__half2));
+            ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup128_ih2_kernel<64, 8>, dn_smem);
+            moe_mxfp4_soa_down_sub16_dedup128_ih2_kernel<64, 8><<<dim3((mc.latent + 63) / 64, total_slots), 1024, dn_smem, stream>>>(
+                dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
+                pf.moe_act->p, pf.moe_slots->p, mc.experts, 4096, mc.latent);
+        } else {
+            route_fast_batch_kernel<<<C, 32, 0, stream>>>(
+                pf.moe_logits->p, ms.f32(p + "exp_probs_b.bias"), mc.experts, mc.top_k,
+                pf.moe_ids->p, pf.moe_weights->p);
+            moe_mxfp4_soa_up_sub4_ih2_kernel<64><<<dim3((4096 + 63) / 64, total_slots), 256, 0, stream>>>(
+                up_exps.dev->p, pf.moe_ids->p, pf.moe_z->p, pf.moe_act->p, mc.experts, mc.latent, 4096,
+                mc.expert_clamp, mc.top_k);
+            moe_mxfp4_soa_down_sub16_ih2_kernel<16><<<dim3((mc.latent + 15) / 16, total_slots), 256, 0, stream>>>(
+                dn_exps.dev->p, pf.moe_ids->p, pf.moe_act->p, pf.moe_slots->p, mc.experts, 4096, mc.latent);
+        }
+        moe_combine_rmsnorm_batch_kernel<<<C, 256, 0, stream>>>(
+            pf.moe_slots->p, nullptr, pf.moe_weights->p, ms.f32(p + "ffn_routed_norm.weight"), pf.moe_mixed->p,
+            mc.latent, mc.top_k, mc.expert_scale, mc.rms_eps);
+        launch_matmat_from(ms, p + "ffn_latent_up.weight", pf.moe_mixed->p, pf.moe_up->p, C, mc.latent, H);
+        launch_matmat_from(ms, p + "ffn_up_shexp.weight", pf.x->p, pf.shexp_act->p, C, H, 4096, mc.expert_clamp);
+        launch_matmat_from(ms, p + "ffn_down_shexp.weight", pf.shexp_act->p, pf.shexp_out->p, C, 4096, H);
+        mtp_add2_batch_kernel<<<(C * H + 255U) / 256U, 256, 0, stream>>>(pf.h_all->p, pf.moe_up->p, pf.shexp_out->p, C * H);
+        rmsnorm_rows_kernel<<<C, 256, 0, stream>>>(
+            pf.h_all->p, out_h_b, ms.f32(p + "nextn.shared_head_norm.weight"), H, mc.rms_eps);
+    }
+
+    void multislot_mtp_round_body(unsigned C, bool h_first) {
+        const auto *emb_p = reinterpret_cast<const std::uint16_t *>(store.req("token_embd.weight").dev->p);
+        mtp_dec_pos_slots_kernel<<<1, C, 0, stream>>>(d_pos_slots->p, d_mtp_pos_slots->p, C);
+        embed_replicate_batch_kernel<<<C, 256, 0, stream>>>(
+            emb_p, d_slot_tok_ids->p, mtp_emb_slots->p, C, cfg.hidden, 1U);
+        draft_step_multislot(C, mtp_emb_slots->p, mtp_prev_h_slots->p, d_mtp_pos_slots->p, mtp_h_out_slots->p, h_first);
+        argmax_draft_batch_device(mtp_h_out_slots->p, C, d_slot_draft_ids->p);
+        mtp_interleave_verify_ids_kernel<<<1, C, 0, stream>>>(d_slot_tok_ids->p, d_slot_draft_ids->p, pf.d_tok_ids->p, C);
+        forward_multislot_verify2_device(C, d_pos_slots->p);
+        argmax_batch_device(pf.h_all->p, C * 2U);
+    }
+#endif
 };
 
 // ---------------------------------------------------------------------------
@@ -11724,8 +12598,8 @@ inline int run_main(int argc, char **argv) {
 #ifdef __HIPCC__
         throw std::invalid_argument("--concurrency > 1 is currently CUDA-only");
 #endif
-        if (mtp_draft > 0U)
-            throw std::invalid_argument("--concurrency > 1 currently supports pure AR decode (--mtp-draft 0 / omit --mtp)");
+        if (mtp_draft > 1U)
+            throw std::invalid_argument("--concurrency > 1 currently supports --mtp-draft 0 or 1");
     }
     const bool ep2_paired = (ep2_rank >= 0) || !ep2_peer.empty();
     if (ep2_paired) {
@@ -11933,9 +12807,10 @@ inline int run_main(int argc, char **argv) {
         if (fb >= (12ULL << 30)) runner.prefill_chunk = 8192U;
     }
 #endif
-    runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, std::max(mtp_draft + 1, concurrency)));
+    runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, std::max(mtp_draft + 1, concurrency * (mtp_draft > 0U ? 2U : 1U))));
 #ifndef __HIPCC__
-    if (concurrency > 1U) runner.init_multislot(concurrency);
+    if (concurrency > 1U) runner.init_multislot(concurrency, mtp_draft > 0U && runner.mtp_drafter != nullptr);
+    runner.preconfigure_cuda_dyn_smem();
 #endif
 #ifdef __HIPCC__
     runner.init_screened_head(screen_bits);
@@ -11966,6 +12841,12 @@ inline int run_main(int argc, char **argv) {
     if (dense_fmt != DenseFmt::BF16 && prompt.size() >= 16U) {
         const unsigned warm_t = unsigned(std::min<size_t>(runner.prefill_chunk, prompt.size()));
         runner.warmup_fp8_dense((warm_t / 16U) * 16U);
+    }
+    if (concurrency > 1U && use_mtp && (concurrency * 2U) >= 16U) {
+        if (!runner.pf.w_bf16_tmp || runner.pf.w_bf16_tmp->n < 12288ULL * 4096ULL)
+            runner.pf.w_bf16_tmp = std::make_unique<gpu::Buffer<std::uint16_t>>(12288ULL * 4096ULL);
+        if (dense_fmt != DenseFmt::BF16)
+            runner.warmup_fp8_dense(concurrency * 2U);
     }
 #endif
 
@@ -12018,7 +12899,74 @@ inline int run_main(int argc, char **argv) {
     bool multislot_parity_ok = true;
     auto d0 = Clock::now();
 #ifndef __HIPCC__
-    if (concurrency > 1U) {
+    if (concurrency > 1U && use_mtp) {
+        for (unsigned c = 0; c < concurrency; ++c) runner.copy_single_state_to_slot(c);
+        std::vector<std::vector<unsigned>> slot_gen(concurrency, std::vector<unsigned>(1, next_id));
+        std::vector<unsigned> slot_tok(concurrency, next_id);
+        std::vector<unsigned> slot_pos(concurrency, pos);
+        std::vector<unsigned> h_draft(concurrency, 0U);
+        std::vector<unsigned> h_target(concurrency * 2U, 0U);
+        std::vector<unsigned> h_accept(concurrency, 0U);
+        while (true) {
+            bool all_done = true;
+            for (unsigned c = 0; c < concurrency; ++c) {
+                if (slot_gen[c].size() < max_tokens) all_done = false;
+            }
+            if (all_done) break;
+            gpu::check(cudaMemcpyAsync(runner.d_slot_tok_ids->p, slot_tok.data(),
+                                       concurrency * sizeof(unsigned), cudaMemcpyHostToDevice, runner.stream));
+            gpu::check(cudaMemcpyAsync(runner.d_pos_slots->p, slot_pos.data(),
+                                       concurrency * sizeof(unsigned), cudaMemcpyHostToDevice, runner.stream));
+            if (use_graph) {
+                runner.multislot_mtp_graph.launch(runner.stream, [&]() {
+                    runner.multislot_mtp_round_body(concurrency, mtp_h_first);
+                });
+            } else {
+                runner.multislot_mtp_round_body(concurrency, mtp_h_first);
+            }
+            gpu::check(cudaMemcpyAsync(h_draft.data(), runner.d_slot_draft_ids->p,
+                                       concurrency * sizeof(unsigned), cudaMemcpyDeviceToHost, runner.stream));
+            gpu::check(cudaMemcpyAsync(h_target.data(), runner.d_batch_best_id.p,
+                                       concurrency * 2U * sizeof(unsigned), cudaMemcpyDeviceToHost, runner.stream));
+            gpu::check(cudaMemcpyAsync(&bad, runner.bad_flag.p, sizeof(unsigned),
+                                       cudaMemcpyDeviceToHost, runner.stream));
+            gpu::check(cudaStreamSynchronize(runner.stream));
+            if (bad) throw std::runtime_error("non-finite logits during multislot MTP verify");
+            bool any_reject = false;
+            for (unsigned c = 0; c < concurrency; ++c) {
+                const bool acc = (h_target[c * 2U] == h_draft[c]) && (slot_gen[c].size() + 1U < max_tokens);
+                h_accept[c] = acc ? 1U : 0U;
+                if (!acc) any_reject = true;
+                ++mtp_rounds;
+                ++mtp_drafted;
+                if (acc) {
+                    ++mtp_accepted;
+                    slot_gen[c].push_back(h_draft[c]);
+                    slot_tok[c] = h_target[c * 2U + 1U];
+                    slot_gen[c].push_back(slot_tok[c]);
+                    slot_pos[c] += 2U;
+                } else {
+                    if (slot_gen[c].size() < max_tokens) {
+                        slot_tok[c] = h_target[c * 2U];
+                        slot_gen[c].push_back(slot_tok[c]);
+                    }
+                    slot_pos[c] += 1U;
+                }
+            }
+            gpu::check(cudaMemcpyAsync(runner.d_slot_accept->p, h_accept.data(),
+                                       concurrency * sizeof(unsigned), cudaMemcpyHostToDevice, runner.stream));
+            if (any_reject) runner.restore_gdp_slot_snaps(concurrency, runner.d_slot_accept->p);
+            const float *hv_src = mtp_pre_norm ? runner.pf.h_raw_all->p : runner.pf.h_all->p;
+            mtp_copy_prev_h_slots_kernel<<<dim3((set.cfg.hidden + 255U) / 256U, concurrency), 256, 0, runner.stream>>>(
+                runner.mtp_prev_h_slots->p, hv_src, runner.d_slot_accept->p, set.cfg.hidden);
+        }
+        generated = slot_gen[0];
+        multislot_total_gen = 0;
+        for (unsigned c = 0; c < concurrency; ++c) {
+            if (slot_gen[c].size() > 1) multislot_total_gen += slot_gen[c].size() - 1;
+            if (slot_gen[c] != slot_gen[0]) multislot_parity_ok = false;
+        }
+    } else if (concurrency > 1U) {
         // Clone prefilled slot-0 state to all C slots (works identically for same-prompt parity verification).
         for (unsigned c = 0; c < concurrency; ++c) runner.copy_single_state_to_slot(c);
         std::vector<std::vector<unsigned>> slot_gen(concurrency, std::vector<unsigned>(1, next_id));
