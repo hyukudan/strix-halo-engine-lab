@@ -622,6 +622,10 @@ int main(int argc, char **argv) try {
     unsigned ragged_layers = 16;
     bool use_fast = false, force_reference = false;
     std::string dense_fmt_str = "q8_0";
+    std::string head_fmt_str = "auto";
+    unsigned prefill_chunk = 512;
+    unsigned prompt_tokens_repeat = 0;
+    bool fast_hip_graphs = true;
     unsigned count = 1, depth = 3;
     // Every schedule below keeps the tokens of the serial full-head path, so
     // each tier admits all of them. The tier only chooses the defaults.
@@ -670,6 +674,14 @@ int main(int argc, char **argv) try {
             use_fast = true;
             continue;
         }
+        if (arg == "--hip-graphs") {
+            fast_hip_graphs = true;
+            continue;
+        }
+        if (arg == "--no-hip-graphs") {
+            fast_hip_graphs = false;
+            continue;
+        }
         if (arg == "--reference") {
             force_reference = true;
             continue;
@@ -707,6 +719,13 @@ int main(int argc, char **argv) try {
         } else if (arg == "--dense-fmt") {
             dense_fmt_str = value;
             use_fast = true;
+        } else if (arg == "--head-fmt") {
+            head_fmt_str = value;
+            use_fast = true;
+        } else if (arg == "--prefill-chunk") {
+            prefill_chunk = number(value, 1, 4096);
+        } else if (arg == "--prompt-tokens") {
+            prompt_tokens_repeat = number(value, 1, 65536);
         }
 #ifdef STRIX_ROW_TIERSTREAM
         else if (arg == "--weight-dirs")
@@ -791,6 +810,17 @@ int main(int argc, char **argv) try {
     auto ids = chat ? tok.chat(prompt) : tok.encode(prompt);
     if (!chat)
         ids.insert(ids.begin(), tok.special("<s>"));
+    if (prompt_tokens_repeat > 0) {
+        std::vector<unsigned> base = ids.size() > 1 ? std::vector<unsigned>(ids.begin() + 1, ids.end()) : ids;
+        if (base.empty()) base.push_back(1U);
+        ids.resize(1);
+        while (ids.size() < prompt_tokens_repeat) {
+            for (unsigned t : base) {
+                if (ids.size() >= prompt_tokens_repeat) break;
+                ids.push_back(t);
+            }
+        }
+    }
     size_t cap = ids.size() + size_t(count);
     if (!probe.empty())
         cap = mtp_probe ? 3 : 2;
@@ -829,10 +859,12 @@ int main(int argc, char **argv) try {
         const unsigned rank = paired ? unsigned(pair_rank) : 0U;
         const unsigned rl = use_ragged ? ragged_layers : 0U;
         const auto dfmt = flash_fast::parse_dense_format(dense_fmt_str);
+        const auto hfmt = flash_fast::parse_head_format(head_fmt_str, dfmt);
 
         using FastClock = std::chrono::steady_clock;
         const auto load_t0 = FastClock::now();
-        flash_fast::FlashFastRunner fast_model(root, layer_paths, rl, dfmt, unsigned(cap), rank, world, pat);
+        flash_fast::FlashFastRunner fast_model(root, layer_paths, rl, dfmt, hfmt, fast_hip_graphs,
+                                               unsigned(cap), rank, world, pat);
 
 #ifdef STRIX_ROW_EP2
         dist::OpenedTransport opened;
@@ -850,16 +882,28 @@ int main(int argc, char **argv) try {
         auto exchange_fn = [&](std::span<const unsigned> r_ids, float *partial) {
             if (plink) plink->exchange_and_add(r_ids, partial);
         };
+        auto exchange_batch_fn = [&](std::span<const unsigned> r_ids, float *partial, std::size_t n_floats) {
+            if (plink) plink->exchange_and_add_batch(r_ids, partial, n_floats);
+        };
 #else
         auto exchange_fn = [&](std::span<const unsigned>, float *) {};
+        auto exchange_batch_fn = [&](std::span<const unsigned>, float *, std::size_t) {};
 #endif
         const double load_sec = std::chrono::duration<double>(FastClock::now() - load_t0).count();
         const unsigned stop = tok.special("</s>");
 
-        // Prefill
+        // Prefill: batched hipblasGemmEx(BF16->BF16 WMMA) when T > 8, else exact token-by-token
         const auto pf_t0 = FastClock::now();
-        for (auto id : ids)
-            fast_model.forward_token(id, exchange_fn);
+        if (ids.size() > 8) {
+            for (std::size_t off = 0; off < ids.size(); off += prefill_chunk) {
+                const std::size_t cnt = std::min<std::size_t>(prefill_chunk, ids.size() - off);
+                fast_model.forward_prefill_chunk(std::span<const unsigned>(ids.data() + off, cnt), exchange_batch_fn);
+            }
+            fast_model.free_prefill_scratch();
+        } else {
+            for (auto id : ids)
+                fast_model.forward_token(id, exchange_fn);
+        }
         const double pf_sec = std::chrono::duration<double>(FastClock::now() - pf_t0).count();
         const std::uint64_t hdig = digest ? fast_model.hidden_digest() : 0ULL;
 
@@ -882,12 +926,16 @@ int main(int argc, char **argv) try {
 
         if (stats) {
             std::cerr << "load time " << load_sec << " s (dense " << fast_model.dense_gib()
-                      << " GiB, experts " << fast_model.expert_gib() << " GiB)\n";
+                      << " GiB, head " << fast_model.head_gib() << " GiB, experts " << fast_model.expert_gib() << " GiB)\n";
             std::cerr << "timing load " << load_sec << " s prefill " << pf_sec << " s ("
-                      << (pf_sec > 0 ? double(ids.size()) / pf_sec : 0.0) << " tok/s) decode " << dec_sec
+                      << (pf_sec > 0 ? double(ids.size()) / pf_sec : 0.0) << " tok/s, " << ids.size()
+                      << " tok) decode " << dec_sec
                       << " s (" << (dec_sec > 0 && gen_n ? double(gen_n) / dec_sec : 0.0) << " tok/s, " << gen_n
                       << " steps after 1st)\n";
-            std::cerr << "path gpu-resident dense_fmt " << dense_fmt_str
+            std::cerr << "path gpu-resident dense_fmt " << flash_fast::dense_format_name(dfmt)
+                      << " head_fmt " << flash_fast::dense_format_name(hfmt)
+                      << " hip_graphs " << fast_model.graphs_captured() << "/" << fast_model.graphs_replayed()
+                      << " prefill_chunk " << prefill_chunk
                       << " ragged_layers " << rl << " ep_world " << world << "\n";
         }
 #ifdef STRIX_ROW_EP2

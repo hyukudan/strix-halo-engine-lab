@@ -33,11 +33,10 @@ __device__ __forceinline__ float warp_sum32(float v) {
     return v;
 }
 
-__device__ __forceinline__ float dev_e2m1(std::uint32_t nib) {
-    static constexpr float kLut[16] = {
-        0.0F, 0.5F, 1.0F, 1.5F, 2.0F, 3.0F, 4.0F, 6.0F,
-        -0.0F, -0.5F, -1.0F, -1.5F, -2.0F, -3.0F, -4.0F, -6.0F};
-    return kLut[nib & 0xFU];
+__device__ __forceinline__ float dev_e2m1_2x(std::uint32_t nib) {
+    // 0->0, 1->1, 2->2, 3->3, 4->4, 5->6, 6->8, 7->12 (fold 0.5f once into scale)
+    const int mag = int((0x0C08060403020100ULL >> ((nib & 7U) << 3)) & 0xFFU);
+    return float((nib & 8U) ? -mag : mag);
 }
 
 __device__ __forceinline__ float dev_e8m0(std::uint8_t e) {
@@ -45,47 +44,63 @@ __device__ __forceinline__ float dev_e8m0(std::uint8_t e) {
     return __uint_as_float(std::uint32_t(e) << 23);
 }
 
+__device__ __forceinline__ uint4 rb_load_nt_u4(const void* p) {
+#ifdef __HIPCC__
+    using u32x4_nt = std::uint32_t __attribute__((ext_vector_type(4)));
+    const u32x4_nt v = __builtin_nontemporal_load(reinterpret_cast<const u32x4_nt*>(p));
+    return make_uint4(v[0], v[1], v[2], v[3]);
+#else
+    return *reinterpret_cast<const uint4*>(p);
+#endif
+}
+
 // Computes h[k] = clamp_relu2(dot(w1[e, k, :], x[:])) for surviving k in [0, alive_count).
+// Zero-LDS Wave32 NT uint4 path when G == 32 (1 uint4 = 32 nibbles = 1 exact E8M0 group).
 __global__ void k_w1_compacted(rc::CompactLayerView view,
                                std::uint32_t expert_id,
                                const float* __restrict__ x,
                                float* __restrict__ h,
                                float clamp) {
-    extern __shared__ float s_x[];
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const std::uint32_t L = view.geom.latent;
     const std::uint32_t G = view.geom.group_size;
 
-    for (std::uint32_t i = tid; i < L; i += blockDim.x) {
-        s_x[i] = x[i];
-    }
-    __syncthreads();
-
     const rc::ExpertMeta m = view.meta[expert_id];
     const std::uint32_t k = blockIdx.x * kBlockRowsW1 + warp;
     if (k >= m.alive_count) return;
 
-    const std::uint32_t w1_w_row_u32 = L / 8; // L/2 bytes = L/8 uint32
-    const std::uint32_t w1_s_row_bytes = L / G;
-    const std::uint32_t* w_row = reinterpret_cast<const std::uint32_t*>(
-        view.w1_w + m.w1_w_offset + std::size_t(k) * (L / 2));
+    const std::uint32_t n_grp = L >> 5; // G == 32
+    const uint4* w4 = reinterpret_cast<const uint4*>(
+        view.w1_w + m.w1_w_offset + std::size_t(k) * (L >> 1));
     const std::uint8_t* s_row =
-        view.w1_s + m.w1_s_offset + std::size_t(k) * w1_s_row_bytes;
+        view.w1_s + m.w1_s_offset + std::size_t(k) * (L / G);
+    const float4* x4 = reinterpret_cast<const float4*>(x);
 
     float acc = 0.0F;
-    for (std::uint32_t u = lane; u < w1_w_row_u32; u += 32) {
-        const std::uint32_t w = w_row[u];
-        const std::uint32_t col = u * 8;
-        const std::uint32_t g = col / G;
-        const float sc = dev_e8m0(s_row[g]);
+    for (std::uint32_t g = lane; g < n_grp; g += 32) {
+        const uint4 wv = rb_load_nt_u4(w4 + g);
+        const float sc = 0.5F * dev_e8m0(__ldg(s_row + g));
+        const std::uint32_t xb = g << 3;
         float part = 0.0F;
-#pragma unroll
-        for (int n = 0; n < 8; ++n) {
-            part += dev_e2m1(w >> (n * 4)) * s_x[col + n];
-        }
-        acc += part * sc;
+        auto dot_u32 = [&](std::uint32_t u, std::uint32_t off) {
+            const float4 a = __ldg(x4 + xb + off);
+            const float4 b = __ldg(x4 + xb + off + 1U);
+            part = fmaf(dev_e2m1_2x(u), a.x, part);
+            part = fmaf(dev_e2m1_2x(u >> 4), a.y, part);
+            part = fmaf(dev_e2m1_2x(u >> 8), a.z, part);
+            part = fmaf(dev_e2m1_2x(u >> 12), a.w, part);
+            part = fmaf(dev_e2m1_2x(u >> 16), b.x, part);
+            part = fmaf(dev_e2m1_2x(u >> 20), b.y, part);
+            part = fmaf(dev_e2m1_2x(u >> 24), b.z, part);
+            part = fmaf(dev_e2m1_2x(u >> 28), b.w, part);
+        };
+        dot_u32(wv.x, 0U);
+        dot_u32(wv.y, 2U);
+        dot_u32(wv.z, 4U);
+        dot_u32(wv.w, 6U);
+        acc = fmaf(part, sc, acc);
     }
 
     acc = warp_sum32(acc);
@@ -102,6 +117,7 @@ __global__ void k_w1_compacted(rc::CompactLayerView view,
 }
 
 // Computes y[r] = dot(w2[e, r, :], h[:]) for r in [0, L) using verbatim w2 E8M0 scales.
+// Uses Wave32 NT uint4 loads + branchless dev_e2m1_2x register decode.
 __global__ void k_w2_compacted(rc::CompactLayerView view,
                                std::uint32_t expert_id,
                                const float* __restrict__ h,
@@ -135,25 +151,36 @@ __global__ void k_w2_compacted(rc::CompactLayerView view,
     const std::uint32_t r = blockIdx.x * kBlockRowsW2 + warp;
     if (r >= L) return;
 
-    const std::uint32_t row_bytes = padded / 2;
-    const std::uint32_t n_u32 = padded / 8; // padded is multiple of 32
-    const std::uint32_t* w_row_u32 = reinterpret_cast<const std::uint32_t*>(
+    const std::uint32_t row_bytes = padded >> 1;
+    const std::uint32_t n_u4 = padded >> 5; // padded is multiple of 32
+    const uint4* w_row_u4 = reinterpret_cast<const uint4*>(
         view.w2_w + m.w2_w_offset + std::size_t(r) * row_bytes);
     const std::uint8_t* s_row =
         view.w2_s + m.w2_s_offset + std::size_t(r) * (H / G);
 
     float acc = 0.0F;
-    for (std::uint32_t u = lane; u < n_u32; u += 32) {
-        const std::uint32_t w = w_row_u32[u];
-        const std::uint32_t k0 = u * 8;
-        std::uint64_t g8;
-        std::memcpy(&g8, s_grp + k0, sizeof(g8));
-#pragma unroll
-        for (int n = 0; n < 8; ++n) {
-            const std::uint8_t g = static_cast<std::uint8_t>((g8 >> (n * 8)) & 0xFFU);
-            const float sc = dev_e8m0(s_row[g]);
-            acc += (dev_e2m1(w >> (n * 4)) * sc) * s_h[k0 + n];
-        }
+    for (std::uint32_t u = lane; u < n_u4; u += 32) {
+        const uint4 wv = rb_load_nt_u4(w_row_u4 + u);
+        const std::uint32_t k0 = u << 5;
+        auto dot_u32 = [&](std::uint32_t w, std::uint32_t off) {
+            const std::uint32_t kb = k0 + off;
+            std::uint64_t g8;
+            std::memcpy(&g8, s_grp + kb, sizeof(g8));
+            const float4 h0 = *reinterpret_cast<const float4*>(s_h + kb);
+            const float4 h1 = *reinterpret_cast<const float4*>(s_h + kb + 4U);
+            acc = fmaf(dev_e2m1_2x(w) * (0.5F * dev_e8m0(__ldg(s_row + ((g8) & 0xFFU)))), h0.x, acc);
+            acc = fmaf(dev_e2m1_2x(w >> 4) * (0.5F * dev_e8m0(__ldg(s_row + ((g8 >> 8) & 0xFFU)))), h0.y, acc);
+            acc = fmaf(dev_e2m1_2x(w >> 8) * (0.5F * dev_e8m0(__ldg(s_row + ((g8 >> 16) & 0xFFU)))), h0.z, acc);
+            acc = fmaf(dev_e2m1_2x(w >> 12) * (0.5F * dev_e8m0(__ldg(s_row + ((g8 >> 24) & 0xFFU)))), h0.w, acc);
+            acc = fmaf(dev_e2m1_2x(w >> 16) * (0.5F * dev_e8m0(__ldg(s_row + ((g8 >> 32) & 0xFFU)))), h1.x, acc);
+            acc = fmaf(dev_e2m1_2x(w >> 20) * (0.5F * dev_e8m0(__ldg(s_row + ((g8 >> 40) & 0xFFU)))), h1.y, acc);
+            acc = fmaf(dev_e2m1_2x(w >> 24) * (0.5F * dev_e8m0(__ldg(s_row + ((g8 >> 48) & 0xFFU)))), h1.z, acc);
+            acc = fmaf(dev_e2m1_2x(w >> 28) * (0.5F * dev_e8m0(__ldg(s_row + ((g8 >> 56) & 0xFFU)))), h1.w, acc);
+        };
+        dot_u32(wv.x, 0U);
+        dot_u32(wv.y, 8U);
+        dot_u32(wv.z, 16U);
+        dot_u32(wv.w, 24U);
     }
 
     acc = warp_sum32(acc);
@@ -170,6 +197,7 @@ struct DeviceCompactLayer {
     std::unique_ptr<gpu::Buffer<std::uint8_t>> w1_s;
     std::unique_ptr<gpu::Buffer<std::uint8_t>> w2_w;
     std::unique_ptr<gpu::Buffer<std::uint8_t>> w2_s;
+    std::vector<std::uint32_t> alive_counts;
     std::vector<std::uint32_t> padded_counts;
     std::uint64_t orig_bytes = 0;
     std::uint64_t compact_bytes = 0;
@@ -205,8 +233,7 @@ struct DeviceCompactLayer {
         }
         const rc::CompactLayerView v = view();
         const int blocks_w1 = int((padded + kBlockRowsW1 - 1) / kBlockRowsW1);
-        const std::size_t smem_w1 = std::size_t(geom.latent) * sizeof(float);
-        k_w1_compacted<<<blocks_w1, kBlockRowsW1 * 32, smem_w1, queue>>>(v, expert_id, input, act, clamp);
+        k_w1_compacted<<<blocks_w1, kBlockRowsW1 * 32, 0, queue>>>(v, expert_id, input, act, clamp);
 
         const int blocks_w2 = int((geom.latent + kBlockRowsW2 - 1) / kBlockRowsW2);
         const std::size_t smem_w2 = std::size_t(padded) * (sizeof(float) + sizeof(std::uint8_t));
@@ -251,9 +278,12 @@ inline std::unique_ptr<DeviceCompactLayer> load_and_compact_slice(const rc::Geom
     dev->compact_bytes = host.total_bytes();
     dev->total_alive = host.total_alive_neurons();
     dev->total_neurons = std::uint64_t(count) * slice_geom.hidden;
+    dev->alive_counts.resize(count);
     dev->padded_counts.resize(count);
-    for (std::uint32_t e = 0; e < count; ++e)
+    for (std::uint32_t e = 0; e < count; ++e) {
+        dev->alive_counts[e] = host.meta[e].alive_count;
         dev->padded_counts[e] = host.meta[e].padded_count;
+    }
 
     dev->meta = std::make_unique<gpu::Buffer<rc::ExpertMeta>>(std::span<const rc::ExpertMeta>(host.meta));
     dev->alive_idx = std::make_unique<gpu::Buffer<std::uint16_t>>(
