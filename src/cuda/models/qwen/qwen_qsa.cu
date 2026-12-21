@@ -193,9 +193,136 @@ void free_workspace(Workspace& w) {
     w = Workspace{};
 }
 
+namespace idx_tc {
+// BF16 Tensor Core GEMM for QSA indexer projection: hidden [rows, kHidden] x [index_q_proj (512) | index_k_proj (128)]^T -> FP32.
+// Tile: BM=64, BN=64, BK=32, 4 warps (2x2 warp layout, each warp owns 32x32 = 2x4 m16n8 tiles).
+constexpr unsigned BM = 64U, BN = 64U, BK = 32U, kSmemPitch = BK + 8U;
+constexpr unsigned kStageBytes = (BM + BN) * kSmemPitch * sizeof(std::uint16_t);
+
+__device__ __forceinline__ void cp16(void* dst, const void* src) {
+    const auto s = static_cast<std::uint32_t>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(s), "l"(src) : "memory");
+}
+__device__ __forceinline__ void ldsm_x4(unsigned (&r)[4], const void* p) {
+    const auto s = static_cast<std::uint32_t>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
+}
+__device__ __forceinline__ void ldsm_x2(unsigned (&r)[2], const void* p) {
+    const auto s = static_cast<std::uint32_t>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+                 : "=r"(r[0]), "=r"(r[1]) : "r"(s));
+}
+__device__ __forceinline__ void mma_bf16(float (&d)[4], const unsigned (&a)[4], const unsigned (&b)[2]) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
+__global__ __launch_bounds__(128) void indexer_bf16_tc_kernel(
+    const std::uint16_t* __restrict__ hidden, std::uint32_t rows,
+    const std::uint16_t* __restrict__ q_proj, const std::uint16_t* __restrict__ k_proj,
+    float* __restrict__ q_out, float* __restrict__ k_out) {
+    extern __shared__ __align__(16) unsigned char smem[];
+    const unsigned tid = threadIdx.x, warp = tid >> 5U, lane = tid & 31U;
+    const unsigned wm = warp >> 1U, wn = warp & 1U;  // 2x2 warps -> 32x32 each
+    const unsigned row0 = blockIdx.x * BM;
+    const unsigned out0 = blockIdx.y * BN;
+    const bool is_k = out0 >= kIndexQWidth;
+    const std::uint16_t* w_base = is_k ? (k_proj + static_cast<std::size_t>(out0 - kIndexQWidth) * kHidden)
+                                       : (q_proj + static_cast<std::size_t>(out0) * kHidden);
+    float* y_base = is_k ? k_out : q_out;
+    const unsigned y_stride = is_k ? kIndexDim : kIndexQWidth;
+    const unsigned y_col0 = is_k ? (out0 - kIndexQWidth) : out0;
+
+    auto load_stage = [&](unsigned k0, unsigned stage) {
+        std::uint16_t* sa = reinterpret_cast<std::uint16_t*>(smem + stage * kStageBytes);
+        std::uint16_t* sb = sa + BM * kSmemPitch;
+        // BM*BK / 8 = 64*32/8 = 256 int4 copies, 2 per thread
+#pragma unroll
+        for (unsigned i = 0; i < 2U; ++i) {
+            const unsigned idx = tid + i * 128U;
+            const unsigned r = idx >> 2U, c8 = (idx & 3U) * 8U;
+            const unsigned gr = row0 + r;
+            if (gr < rows) cp16(sa + r * kSmemPitch + c8, hidden + static_cast<std::size_t>(gr) * kHidden + k0 + c8);
+            else *reinterpret_cast<uint4*>(sa + r * kSmemPitch + c8) = make_uint4(0, 0, 0, 0);
+            cp16(sb + r * kSmemPitch + c8, w_base + static_cast<std::size_t>(r) * kHidden + k0 + c8);
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+
+    float acc[2][4][4] = {};
+    constexpr unsigned kSteps = kHidden / BK;
+    load_stage(0U, 0U);
+    for (unsigned s = 0; s < kSteps; ++s) {
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+        const std::uint16_t* sa = reinterpret_cast<const std::uint16_t*>(smem + (s & 1U) * kStageBytes);
+        const std::uint16_t* sb = sa + BM * kSmemPitch;
+#pragma unroll
+        for (unsigned ks = 0; ks < BK; ks += 16U) {
+            unsigned a[2][4], b[4][2];
+#pragma unroll
+            for (unsigned m = 0; m < 2U; ++m) {
+                const unsigned ar = wm * 32U + m * 16U + (lane & 15U);
+                const unsigned ac = ks + ((lane >> 4U) * 8U);
+                ldsm_x4(a[m], sa + ar * kSmemPitch + ac);
+            }
+#pragma unroll
+            for (unsigned n = 0; n < 4U; ++n) {
+                const unsigned br = wn * 32U + n * 8U + (lane & 7U);
+                const unsigned bc = ks + (((lane >> 3U) & 1U) * 8U);
+                ldsm_x2(b[n], sb + br * kSmemPitch + bc);
+            }
+#pragma unroll
+            for (unsigned m = 0; m < 2U; ++m)
+#pragma unroll
+                for (unsigned n = 0; n < 4U; ++n)
+                    mma_bf16(acc[m][n], a[m], b[n]);
+        }
+        __syncthreads();
+        if (s + 1U < kSteps) load_stage((s + 1U) * BK, (s + 1U) & 1U);
+    }
+    const unsigned g = lane >> 2U, t = lane & 3U;
+    auto rbf16 = [](float v) -> float {
+        const std::uint32_t b = __float_as_uint(v);
+        return __uint_as_float(((b + 0x7fffU + ((b >> 16) & 1U)) >> 16) << 16);
+    };
+#pragma unroll
+    for (unsigned m = 0; m < 2U; ++m) {
+        const unsigned r0 = row0 + wm * 32U + m * 16U + g;
+        const unsigned r1 = r0 + 8U;
+#pragma unroll
+        for (unsigned n = 0; n < 4U; ++n) {
+            const unsigned c = y_col0 + wn * 32U + n * 8U + 2U * t;
+            if (r0 < rows) *reinterpret_cast<float2*>(y_base + static_cast<std::size_t>(r0) * y_stride + c) = make_float2(rbf16(acc[m][n][0]), rbf16(acc[m][n][1]));
+            if (r1 < rows) *reinterpret_cast<float2*>(y_base + static_cast<std::size_t>(r1) * y_stride + c) = make_float2(rbf16(acc[m][n][2]), rbf16(acc[m][n][3]));
+        }
+    }
+}
+
+bool enabled() {
+    static const bool on = envcfg::flag("STRIX_QRTX_QSA_IDX_TC", false);
+    return on;
+}
+}  // namespace idx_tc
+
 void indexer_projection(const std::uint16_t* hidden, std::uint32_t rows, const LayerWeights& w, float* index_query,
     float* index_key, cudaStream_t stream) {
     if (!rows) return;
+    if (rows >= 32U && idx_tc::enabled() && (kIndexQWidth % idx_tc::BN == 0U) && (kIndexDim % idx_tc::BN == 0U) && (kHidden % idx_tc::BK == 0U)) {
+        static bool attr_done = false;
+        if (!attr_done) {
+            check(cudaFuncSetAttribute(idx_tc::indexer_bf16_tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                       static_cast<int>(2U * idx_tc::kStageBytes)), "idx_tc smem");
+            attr_done = true;
+        }
+        const dim3 grid((rows + idx_tc::BM - 1U) / idx_tc::BM, kIdxOutputs / idx_tc::BN);
+        idx_tc::indexer_bf16_tc_kernel<<<grid, 128, 2U * idx_tc::kStageBytes, stream>>>(
+            hidden, rows, w.index_q_proj, w.index_k_proj, index_query, index_key);
+        check(cudaGetLastError(), "indexer bf16 tc launch");
+        return;
+    }
     static const bool attr = [] {
         check(cudaFuncSetAttribute(indexer_kernel<kIdxSlice>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kIdxSmem)), "indexer smem attr");
         check(cudaFuncSetAttribute(indexer_kernel<kIdxWide>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kIdxSmem)), "indexer smem attr");

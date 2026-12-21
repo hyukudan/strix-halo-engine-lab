@@ -21,6 +21,7 @@
 //          gate = 1/(1+expf(-z)).
 #include "strix/cuda/qwen_gdn.hpp"
 #include "strix/cuda/qwen_gdn_prepass.hpp"
+#include "strix/cuda_core/gdn_chunk.hpp"
 #include "strix/gdn_prefill_overlap.hpp"
 #include <cuda_fp16.h>
 #include "../../../attn_core/recurrent_state.hpp"
@@ -334,6 +335,475 @@ void launch_core_overlap(const std::uint16_t* input, std::uint64_t input_stride,
     check(cudaStreamWaitEvent(stream, lanes->ev[kOverlapEvents - 1U], 0), "overlap join wait");
 }
 
+namespace gdn_tc {
+namespace gc = ::strix::gdn_chunk;
+namespace tcs = gc::tc;
+using L = gc::Layout;
+constexpr int C = static_cast<int>(gc::kChunk);
+constexpr int D = static_cast<int>(gc::kDim);
+constexpr int WTS = static_cast<int>(tcs::kWtStride), QS = static_cast<int>(tcs::kQStride),
+              KS = static_cast<int>(tcs::kKStride), US = static_cast<int>(tcs::kUStride),
+              PTS = static_cast<int>(tcs::kPtStride);
+constexpr int SWT = static_cast<int>(tcs::Stage::wt), SQ = static_cast<int>(tcs::Stage::q),
+              SK = static_cast<int>(tcs::Stage::k), SU = static_cast<int>(tcs::Stage::u),
+              SPT = static_cast<int>(tcs::Stage::pt), SG = static_cast<int>(tcs::Stage::g),
+              SFL = static_cast<int>(tcs::Stage::floats);
+
+__device__ __forceinline__ std::uint32_t to_tf32(float x) {
+    std::uint32_t r;
+    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
+    return r;
+}
+__device__ __forceinline__ void mma_tf32(float (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+struct Tf32Pair { std::uint32_t hi, lo; };
+__device__ __forceinline__ Tf32Pair split_tf32(float x) {
+    const std::uint32_t hi = to_tf32(x);
+    return {hi, to_tf32(x - __uint_as_float(hi))};
+}
+__device__ __forceinline__ void mma_tf32x3(float (&d)[4], const std::uint32_t (&ah)[4], const std::uint32_t (&al)[4],
+                                           Tf32Pair b0, Tf32Pair b1) {
+    mma_tf32(d, al, b0.hi, b1.hi);
+    mma_tf32(d, ah, b0.lo, b1.lo);
+    mma_tf32(d, ah, b0.hi, b1.hi);
+}
+__device__ __forceinline__ void mma_tf32x3_apart(float (&d)[4], float (&ds)[4], const std::uint32_t (&ah)[4],
+                                                 const std::uint32_t (&al)[4], Tf32Pair b0, Tf32Pair b1) {
+    mma_tf32(ds, al, b0.hi, b1.hi);
+    mma_tf32(ds, ah, b0.lo, b1.lo);
+    mma_tf32(d, ah, b0.hi, b1.hi);
+}
+__device__ __forceinline__ void cp16z(float* dst, const float* src, bool valid) {
+    const auto s = static_cast<std::uint32_t>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(s), "l"(src), "r"(valid ? 16 : 0) : "memory");
+}
+
+__global__ void __launch_bounds__(128) chunk_prep_qwen_kernel(Rows rows, float* __restrict__ ws, std::uint32_t count) {
+    __shared__ float ks[C][D + 1], qs[C][D + 1], vs[C][D];
+    __shared__ float A[C][C], T[C][C + 1];
+    __shared__ float G[C], beta[C], kb[C];
+    const std::uint32_t c = blockIdx.x, h = blockIdx.y, t = threadIdx.x;
+    const std::uint32_t kh = h % kKeyHeads;
+#pragma unroll 4
+    for (int i = 0; i < C; ++i) {
+        const std::uint32_t r = c * C + i;
+        float q = 0.f, k = 0.f, v = 0.f;
+        if (r < count) {
+            const float* qkv = rows.qkv + static_cast<std::size_t>(r) * rows.stride;
+            q = qkv[kh * D + t];
+            k = qkv[kKeyWidth + kh * D + t];
+            v = qkv[2U * kKeyWidth + h * D + t];
+        }
+        qs[i][t] = q; ks[i][t] = k; vs[i][t] = v;
+    }
+    if (t < C) {
+        const std::uint32_t r = c * C + t;
+        float g = 0.f, b = 0.f;
+        if (r < count) {
+            g = rows.gate[static_cast<std::size_t>(r) * rows.stride + h];
+            b = rows.beta[static_cast<std::size_t>(r) * rows.stride + h];
+        }
+        G[t] = g; beta[t] = b;
+    }
+    __syncthreads();
+    if (t == 0) {
+        float s = 0.f;
+        for (int i = 0; i < C; ++i) G[i] = s = s + G[i];
+    }
+    __syncthreads();
+    float* blk = ws + gc::block_offset(c, h, kValueHeads);
+    {
+        const int i = static_cast<int>(t >> 3), j0 = static_cast<int>(t & 7) * 2;
+        float kk0 = 0.f, kk1 = 0.f, qk0 = 0.f, qk1 = 0.f;
+#pragma unroll 8
+        for (int e = 0; e < D; ++e) {
+            const float ki = ks[i][e], qi = qs[i][e], a0 = ks[j0][e], a1 = ks[j0 + 1][e];
+            kk0 = fmaf(ki, a0, kk0); kk1 = fmaf(ki, a1, kk1);
+            qk0 = fmaf(qi, a0, qk0); qk1 = fmaf(qi, a1, qk1);
+        }
+#pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            const int j = j0 + q;
+            const float dec = j <= i ? expf(G[i] - G[j]) : 0.f;
+            A[i][j] = j < i ? beta[i] * dec * (q ? kk1 : kk0) : 0.f;
+            blk[L::pt + static_cast<std::size_t>(j) * C + i] = dec * (q ? qk1 : qk0);
+        }
+    }
+    if (t < C) kb[t] = beta[t] * expf(G[t]);
+    __syncthreads();
+    if (t < 32) {
+        for (int i = 0; i < C; ++i) {
+            if (t < C) {
+                float s = t == static_cast<std::uint32_t>(i) ? 1.f : 0.f;
+                for (int j = 0; j < i; ++j) s = fmaf(-A[i][j], T[j][t], s);
+                T[i][t] = s;
+            }
+            __syncwarp();
+        }
+    }
+    __syncthreads();
+    float wcol[C];
+#pragma unroll
+    for (int i = 0; i < C; ++i) {
+        float w = 0.f, u = 0.f;
+        for (int j = 0; j <= i; ++j) {
+            const float tij = T[i][j];
+            w = fmaf(tij * kb[j], ks[j][t], w);
+            u = fmaf(tij * beta[j], vs[j][t], u);
+        }
+        wcol[i] = w;
+        blk[L::u + static_cast<std::size_t>(i) * D + t] = u;
+    }
+    float4* wt = reinterpret_cast<float4*>(blk + L::wt + static_cast<std::size_t>(t) * C);
+#pragma unroll
+    for (int q = 0; q < C / 4; ++q) wt[q] = make_float4(wcol[4 * q], wcol[4 * q + 1], wcol[4 * q + 2], wcol[4 * q + 3]);
+    if (t < C) blk[L::g + t] = G[t];
+}
+
+__global__ void __launch_bounds__(128) chunk_scan_tc_qwen_kernel(Rows rows, const float* __restrict__ ws,
+    const float* __restrict__ state_in, float* __restrict__ state_out, std::uint32_t count) {
+    extern __shared__ __align__(16) float smem[];
+    const int t = static_cast<int>(threadIdx.x), lane = t & 31, warp = t >> 5, g = lane >> 2, tq = lane & 3;
+    const std::uint32_t h = blockIdx.x, kh = h % kKeyHeads, nch = gc::chunks(count);
+    const int c0 = static_cast<int>(blockIdx.y * tcs::kCtaCols);
+    const int vw = static_cast<int>(warp * static_cast<int>(tcs::kVCols));
+    const float* s_in = state_in + static_cast<std::size_t>(h) * D * D;
+    float* s_out = state_out + static_cast<std::size_t>(h) * D * D;
+
+    auto load = [&](std::uint32_t c, float* st) {
+        const float* blk = ws + gc::block_offset(c, h, kValueHeads);
+        for (int n = t; n < D * 4; n += 128) {
+            const int k = n >> 2, f = (n & 3) * 4;
+            cp16z(st + SWT + k * WTS + f, blk + L::wt + k * C + f, true);
+        }
+        for (int n = t; n < C * (D / 4); n += 128) {
+            const int i = n >> 5, f = (n & 31) * 4;
+            const std::uint32_t r = c * C + static_cast<std::uint32_t>(i);
+            const bool in = r < count;
+            const float* qkv = rows.qkv + static_cast<std::size_t>(in ? r : 0u) * rows.stride;
+            cp16z(st + SQ + i * QS + f, qkv + kh * D + f, in);
+            cp16z(st + SK + i * KS + f, qkv + kKeyWidth + kh * D + f, in);
+        }
+        for (int n = t; n < C * 16; n += 128) {
+            const int i = n >> 4, f = (n & 15) * 4;
+            cp16z(st + SU + i * US + f, blk + L::u + i * D + c0 + f, true);
+        }
+        if (t < C * 4) cp16z(st + SPT + (t >> 2) * PTS + (t & 3) * 4, blk + L::pt + (t >> 2) * C + (t & 3) * 4, true);
+        if (t < C / 4) cp16z(st + SG + t * 4, blk + L::g + t * 4, true);
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+
+    float acc[D / 8][4];
+#pragma unroll
+    for (int nt = 0; nt < D / 8; ++nt)
+#pragma unroll
+        for (int e = 0; e < 4; ++e)
+            acc[nt][e] = s_in[static_cast<std::size_t>(8 * nt + tcs::c_col(lane, e)) * D + c0 + vw + tcs::c_row(lane, e)];
+    load(0, smem);
+    for (std::uint32_t c = 0; c < nch; ++c) {
+        const float* st = smem + static_cast<int>(c & 1u) * SFL;
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+        if (c + 1 < nch) load(c + 1, smem + static_cast<int>((c + 1) & 1u) * SFL);
+
+        float x[2][4] = {}, y[2][4] = {}, xs[2][4] = {}, ys[2][4] = {};
+#pragma unroll
+        for (int nt = 0; nt < D / 8; ++nt) {
+            std::uint32_t ah[4], al[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const Tf32Pair s = split_tf32(acc[nt][tcs::a_from_c(e)]);
+                ah[e] = s.hi; al[e] = s.lo;
+            }
+            const int k0 = 8 * nt + 2 * tq;
+#pragma unroll
+            for (int ni = 0; ni < 2; ++ni) {
+                const int i = 8 * ni + g;
+                mma_tf32x3_apart(x[ni], xs[ni], ah, al, split_tf32(st[SWT + k0 * WTS + i]), split_tf32(st[SWT + (k0 + 1) * WTS + i]));
+                const float2 qq = *reinterpret_cast<const float2*>(st + SQ + i * QS + k0);
+                mma_tf32x3_apart(y[ni], ys[ni], ah, al, split_tf32(qq.x), split_tf32(qq.y));
+            }
+        }
+        float u[2][4], o[2][4];
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int i = 8 * ni + tcs::c_col(lane, e);
+                u[ni][e] = st[SU + i * US + vw + tcs::c_row(lane, e)] - (x[ni][e] + xs[ni][e]);
+                o[ni][e] = expf(st[SG + i]) * (y[ni][e] + ys[ni][e]);
+            }
+#pragma unroll
+        for (int kj = 0; kj < 2; ++kj) {
+            std::uint32_t ah[4], al[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const Tf32Pair s = split_tf32(u[kj][tcs::a_from_c(e)]);
+                ah[e] = s.hi; al[e] = s.lo;
+            }
+            const int j0 = 8 * kj + 2 * tq;
+#pragma unroll
+            for (int ni = 0; ni < 2; ++ni) {
+                const int i = 8 * ni + g;
+                mma_tf32x3(o[ni], ah, al, split_tf32(st[SPT + j0 * PTS + i]), split_tf32(st[SPT + (j0 + 1) * PTS + i]));
+            }
+        }
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const std::uint32_t r = c * C + static_cast<std::uint32_t>(8 * ni + tcs::c_col(lane, e));
+                if (r < count) rows.core[static_cast<std::size_t>(r) * rows.stride + h * D + static_cast<std::uint32_t>(c0 + vw + tcs::c_row(lane, e))] = o[ni][e];
+            }
+        const float glast = st[SG + C - 1], dlast = expf(glast);
+        std::uint32_t uh[2][4], ul[2][4];
+#pragma unroll
+        for (int kj = 0; kj < 2; ++kj) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) u[kj][e] *= expf(glast - st[SG + 8 * kj + tcs::c_col(lane, e)]);
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const Tf32Pair s = split_tf32(u[kj][tcs::a_from_c(e)]);
+                uh[kj][e] = s.hi; ul[kj][e] = s.lo;
+            }
+        }
+#pragma unroll
+        for (int nt = 0; nt < D / 8; ++nt) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) acc[nt][e] *= dlast;
+            const int kk = 8 * nt + g;
+#pragma unroll
+            for (int kj = 0; kj < 2; ++kj) {
+                const int j0 = 8 * kj + 2 * tq;
+                mma_tf32x3(acc[nt], uh[kj], ul[kj], split_tf32(st[SK + j0 * KS + kk]), split_tf32(st[SK + (j0 + 1) * KS + kk]));
+            }
+        }
+    }
+#pragma unroll
+    for (int nt = 0; nt < D / 8; ++nt)
+#pragma unroll
+        for (int e = 0; e < 4; ++e)
+            s_out[static_cast<std::size_t>(8 * nt + tcs::c_col(lane, e)) * D + c0 + vw + tcs::c_row(lane, e)] = acc[nt][e];
+}
+
+// Fast single-TF32 chunk scan with kCtaCols=32 (2 warps/CTA -> 128 CTAs on 188 SMs for 32 heads, 3x fewer MMAs than split-TF32).
+__global__ void __launch_bounds__(64) chunk_scan_tf32_fast_kernel(Rows rows, const float* __restrict__ ws,
+    const float* __restrict__ state_in, float* __restrict__ state_out, std::uint32_t count) {
+    extern __shared__ __align__(16) float smem[];
+    const int t = static_cast<int>(threadIdx.x), lane = t & 31, warp = t >> 5, g = lane >> 2, tq = lane & 3;
+    const std::uint32_t h = blockIdx.x, kh = h % kKeyHeads, nch = gc::chunks(count);
+    const int c0 = static_cast<int>(blockIdx.y * 32U);
+    const int vw = static_cast<int>(warp * 16);
+    const float* s_in = state_in + static_cast<std::size_t>(h) * D * D;
+    float* s_out = state_out + static_cast<std::size_t>(h) * D * D;
+
+    auto load = [&](std::uint32_t c, float* st) {
+        const float* blk = ws + gc::block_offset(c, h, kValueHeads);
+        for (int n = t; n < D * 4; n += 64) {
+            const int k = n >> 2, f = (n & 3) * 4;
+            cp16z(st + SWT + k * WTS + f, blk + L::wt + k * C + f, true);
+        }
+        for (int n = t; n < C * (D / 4); n += 64) {
+            const int i = n >> 5, f = (n & 31) * 4;
+            const std::uint32_t r = c * C + static_cast<std::uint32_t>(i);
+            const bool in = r < count;
+            const float* qkv = rows.qkv + static_cast<std::size_t>(in ? r : 0u) * rows.stride;
+            cp16z(st + SQ + i * QS + f, qkv + kh * D + f, in);
+            cp16z(st + SK + i * KS + f, qkv + kKeyWidth + kh * D + f, in);
+        }
+        for (int n = t; n < C * 8; n += 64) {
+            const int i = n >> 3, f = (n & 7) * 4;
+            cp16z(st + SU + i * US + f, blk + L::u + i * D + c0 + f, true);
+        }
+        if (t < C * 4) cp16z(st + SPT + (t >> 2) * PTS + (t & 3) * 4, blk + L::pt + (t >> 2) * C + (t & 3) * 4, true);
+        if (t < C / 4) cp16z(st + SG + t * 4, blk + L::g + t * 4, true);
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+
+    float acc[D / 8][4];
+#pragma unroll
+    for (int nt = 0; nt < D / 8; ++nt)
+#pragma unroll
+        for (int e = 0; e < 4; ++e)
+            acc[nt][e] = s_in[static_cast<std::size_t>(8 * nt + tcs::c_col(lane, e)) * D + c0 + vw + tcs::c_row(lane, e)];
+    load(0, smem);
+    for (std::uint32_t c = 0; c < nch; ++c) {
+        const float* st = smem + static_cast<int>(c & 1u) * SFL;
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+        if (c + 1 < nch) load(c + 1, smem + static_cast<int>((c + 1) & 1u) * SFL);
+
+        float x[2][4] = {}, y[2][4] = {};
+#pragma unroll
+        for (int nt = 0; nt < D / 8; ++nt) {
+            std::uint32_t ah[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) ah[e] = to_tf32(acc[nt][tcs::a_from_c(e)]);
+            const int k0 = 8 * nt + 2 * tq;
+#pragma unroll
+            for (int ni = 0; ni < 2; ++ni) {
+                const int i = 8 * ni + g;
+                mma_tf32(x[ni], ah, to_tf32(st[SWT + k0 * WTS + i]), to_tf32(st[SWT + (k0 + 1) * WTS + i]));
+                const float2 qq = *reinterpret_cast<const float2*>(st + SQ + i * QS + k0);
+                mma_tf32(y[ni], ah, to_tf32(qq.x), to_tf32(qq.y));
+            }
+        }
+        float u[2][4], o[2][4];
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int i = 8 * ni + tcs::c_col(lane, e);
+                u[ni][e] = st[SU + i * US + vw + tcs::c_row(lane, e)] - x[ni][e];
+                o[ni][e] = __expf(st[SG + i]) * y[ni][e];
+            }
+#pragma unroll
+        for (int kj = 0; kj < 2; ++kj) {
+            std::uint32_t ah[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) ah[e] = to_tf32(u[kj][tcs::a_from_c(e)]);
+            const int j0 = 8 * kj + 2 * tq;
+#pragma unroll
+            for (int ni = 0; ni < 2; ++ni) {
+                const int i = 8 * ni + g;
+                mma_tf32(o[ni], ah, to_tf32(st[SPT + j0 * PTS + i]), to_tf32(st[SPT + (j0 + 1) * PTS + i]));
+            }
+        }
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const std::uint32_t r = c * C + static_cast<std::uint32_t>(8 * ni + tcs::c_col(lane, e));
+                if (r < count) rows.core[static_cast<std::size_t>(r) * rows.stride + h * D + static_cast<std::uint32_t>(c0 + vw + tcs::c_row(lane, e))] = o[ni][e];
+            }
+        const float glast = st[SG + C - 1], dlast = __expf(glast);
+        std::uint32_t uh[2][4];
+#pragma unroll
+        for (int kj = 0; kj < 2; ++kj) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) u[kj][e] *= __expf(glast - st[SG + 8 * kj + tcs::c_col(lane, e)]);
+#pragma unroll
+            for (int e = 0; e < 4; ++e) uh[kj][e] = to_tf32(u[kj][tcs::a_from_c(e)]);
+        }
+#pragma unroll
+        for (int nt = 0; nt < D / 8; ++nt) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) acc[nt][e] *= dlast;
+            const int kk = 8 * nt + g;
+#pragma unroll
+            for (int kj = 0; kj < 2; ++kj) {
+                const int j0 = 8 * kj + 2 * tq;
+                mma_tf32(acc[nt], uh[kj], to_tf32(st[SK + j0 * KS + kk]), to_tf32(st[SK + (j0 + 1) * KS + kk]));
+            }
+        }
+    }
+#pragma unroll
+    for (int nt = 0; nt < D / 8; ++nt)
+#pragma unroll
+        for (int e = 0; e < 4; ++e)
+            s_out[static_cast<std::size_t>(8 * nt + tcs::c_col(lane, e)) * D + c0 + vw + tcs::c_row(lane, e)] = acc[nt][e];
+}
+
+// Fast conv kernel: avoids 52 MB random bit-table gather in amd_expf/amd_rsqrtf during prefill.
+__global__ __launch_bounds__(256) void conv_fast_kernel(Rows rows, std::uint32_t count, const std::uint16_t* __restrict__ boundary,
+    const float* __restrict__ conv_w, float epsilon) {
+    __shared__ std::uint16_t raw[kConvChunk + 3U][kHeadDim];
+    const unsigned thread = threadIdx.x, lane = thread % 32U, wave = thread / 32U;
+    const unsigned block = blockIdx.x, chunk = blockIdx.y, base = block * kHeadDim, first = chunk * kConvChunk;
+    const bool is_qk = block < kKeyHeads * 2U, is_key = is_qk && block >= kKeyHeads;
+    for (unsigned i = thread; i < (kConvChunk + 3U) * kHeadDim; i += 256U) {
+        const unsigned rr = i / kHeadDim, c = i % kHeadDim;
+        if (rr < 3U) raw[rr][c] = boundary[(static_cast<std::uint64_t>(chunk) * 3U + rr) * kConvWidth + base + c];
+        else if (first + rr - 3U < count)
+            raw[rr][c] = float_to_bf16(rows.qkv[static_cast<std::uint64_t>(first + rr - 3U) * rows.stride + base + c]);
+    }
+    float weight[4][kConvKernel];
+#pragma unroll
+    for (unsigned part = 0; part < 4U; ++part)
+#pragma unroll
+        for (unsigned i = 0; i < kConvKernel; ++i)
+            weight[part][i] = conv_w[static_cast<std::uint64_t>(base + part * 32U + lane) * kConvKernel + i];
+    const float q_scale = is_key ? 1.0F : rsqrtf(static_cast<float>(kHeadDim));
+    __syncthreads();
+    for (unsigned local = wave; local < kConvChunk && first + local < count; local += 8U) {
+        float value[4], square[4];
+#pragma unroll
+        for (unsigned part = 0; part < 4U; ++part) {
+            const unsigned channel = part * 32U + lane;
+            float sum = fmaf(bf16_to_float(raw[local][channel]), weight[part][0], 0.0F);
+#pragma unroll
+            for (unsigned i = 1; i < kConvKernel; ++i) sum = fmaf(bf16_to_float(raw[local + i][channel]), weight[part][i], sum);
+            const float silu = sum / (1.0F + __expf(-sum));
+            value[part] = round_bf16(silu);
+            square[part] = value[part] * value[part];
+        }
+        if (is_qk) {
+            const float inverse = rsqrtf(key_sum(square) + epsilon);
+#pragma unroll
+            for (unsigned part = 0; part < 4U; ++part) value[part] = (value[part] * inverse) * q_scale;
+        }
+        float* out = rows.qkv + static_cast<std::uint64_t>(first + local) * rows.stride + base + lane;
+#pragma unroll
+        for (unsigned part = 0; part < 4U; ++part) out[part * 32U] = value[part];
+    }
+}
+
+int chunk_mode() {
+    static const int m = [] {
+        const char* e = strix::envcfg::text("STRIX_QRTX_GDN_CHUNK");
+        return e && e[0] ? std::atoi(e) : 0;
+    }();
+    return m;
+}
+bool chunk_enabled() { return chunk_mode() > 0; }
+bool fast_conv_enabled() {
+    static const bool on = strix::envcfg::flag("STRIX_QRTX_GDN_FAST_CONV", false);
+    return on;
+}
+
+float* ensure_ws(std::uint32_t count) {
+    const std::size_t need = gc::workspace_floats(kValueHeads, count);
+    thread_local float* ws = nullptr;
+    thread_local std::size_t cap = 0;
+    if (need > cap) {
+        if (ws) cudaFree(ws);
+        check(cudaMalloc(&ws, need * sizeof(float)), "gdn chunk ws");
+        cap = need;
+    }
+    return ws;
+}
+
+void launch_chunk(const Rows& rows, std::uint32_t count, const float* state_in, float* state_out, cudaStream_t stream) {
+    float* ws = ensure_ws(count);
+    chunk_prep_qwen_kernel<<<dim3(gc::chunks(count), kValueHeads), 128, 0, stream>>>(rows, ws, count);
+    check(cudaGetLastError(), "gdn chunk prep");
+    if (chunk_mode() == 2) {
+        static bool attr2 = false;
+        if (!attr2) {
+            check(cudaFuncSetAttribute(chunk_scan_tf32_fast_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                       static_cast<int>(tcs::kSmemBytes)), "gdn chunk2 smem");
+            attr2 = true;
+        }
+        chunk_scan_tf32_fast_kernel<<<dim3(kValueHeads, gc::kDim / 32U), 64, tcs::kSmemBytes, stream>>>(
+            rows, ws, state_in, state_out, count);
+        check(cudaGetLastError(), "gdn chunk scan tf32 fast");
+        return;
+    }
+    static bool attr_done = false;
+    if (!attr_done) {
+        check(cudaFuncSetAttribute(chunk_scan_tc_qwen_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                   static_cast<int>(tcs::kSmemBytes)), "gdn chunk smem");
+        attr_done = true;
+    }
+    chunk_scan_tc_qwen_kernel<<<dim3(kValueHeads, gc::kDim / tcs::kCtaCols), 128, tcs::kSmemBytes, stream>>>(
+        rows, ws, state_in, state_out, count);
+    check(cudaGetLastError(), "gdn chunk scan tc");
+}
+}  // namespace gdn_tc
+
 void launch_core_split(const std::uint16_t* input, std::uint64_t input_stride, const Rows& rows, std::uint32_t count,
     std::uint16_t* conv_state, const float* state_in, float* state_out, float* raw_qkv, void* scratch, const Weights& w,
     const amdmath::Tables& t, cudaStream_t stream, const A8Out* a8, Tuning tuning) {
@@ -349,9 +819,24 @@ void launch_core_split(const std::uint16_t* input, std::uint64_t input_stride, c
     if (raw_qkv)
         check(cudaMemcpy2DAsync(raw_qkv, std::size_t{kConvWidth} * 4U, rows.qkv, rows.stride * 4U, std::size_t{kConvWidth} * 4U, count,
             cudaMemcpyDeviceToDevice, stream), "raw qkv copy");
-    launch_conv(rows, count, conv_state, scratch, w, t, stream);
-    launch_recurrence_split(rows, count, state_in, state_out,
-        static_cast<unsigned char*>(scratch) + (conv_scratch_bytes(count) + 255U) / 256U * 256U, t, stream, tuning);
+    if (count >= 64U && gdn_tc::fast_conv_enabled()) {
+        const unsigned chunks = (count + kConvChunk - 1U) / kConvChunk;
+        auto* boundary = static_cast<std::uint16_t*>(scratch);
+        conv_prepass_kernel<<<dim3((kConvWidth + 255U) / 256U, prepass::chunks(count)), 256, 0, stream>>>(
+            rows, count, DevRef<std::uint16_t>{conv_state}, boundary);
+        check(cudaGetLastError(), "conv prepass fast");
+        gdn_tc::conv_fast_kernel<<<dim3(kKeyHeads * 2U + kValueHeads, chunks), 256, 0, stream>>>(
+            rows, count, boundary, w.conv, w.qk_l2_epsilon);
+        check(cudaGetLastError(), "conv fast");
+    } else {
+        launch_conv(rows, count, conv_state, scratch, w, t, stream);
+    }
+    if (count >= 64U && gdn_tc::chunk_enabled() && tuning.state_type == RecurrentStateType::f32) {
+        gdn_tc::launch_chunk(rows, count, state_in, state_out, stream);
+    } else {
+        launch_recurrence_split(rows, count, state_in, state_out,
+            static_cast<unsigned char*>(scratch) + (conv_scratch_bytes(count) + 255U) / 256U * 256U, t, stream, tuning);
+    }
     launch_norm(rows, count, w, t, stream, a8);
 }
 
