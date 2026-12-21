@@ -53,7 +53,6 @@ __device__ __forceinline__ uint4 load_nt_u4(const void *p) {
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include "strix/moe/mxfp4_soa.hpp"
-#include "strix/spec/draft_shortlist.hpp"
 #ifdef STRIX_NANO_USE_CUBLAS
 #include <cublas_v2.h>
 #include "cuda/core/arch/sm120/four_lt_fp8.cuh"
@@ -61,6 +60,7 @@ __device__ __forceinline__ uint4 load_nt_u4(const void *p) {
 #endif
 #define STRIX_GN_API(x) cuda##x
 #endif
+#include "strix/spec/draft_shortlist.hpp"
 
 namespace strix::nemochonk::gguf_nano {
 namespace gpu = exec::gpu_rows;
@@ -1210,13 +1210,6 @@ __global__ void argmax_soa_batch_partial_cuda_kernel(
     }
 }
 
-__global__ void map_shortlist_id_kernel(unsigned *__restrict__ id,
-                                        const std::uint32_t *__restrict__ s2v) {
-    if (threadIdx.x == 0U && blockIdx.x == 0U) {
-        id[0] = s2v[id[0]];
-    }
-}
-
 __global__ void split_pair_rows_kernel(const float *__restrict__ src,
                                        float *__restrict__ y0, unsigned r0,
                                        float *__restrict__ y1, unsigned r1) {
@@ -1230,6 +1223,13 @@ __global__ void split_pair_rows_kernel(const float *__restrict__ src,
     }
 }
 #endif
+
+__global__ void map_shortlist_id_kernel(unsigned *__restrict__ id,
+                                        const std::uint32_t *__restrict__ s2v) {
+    if (threadIdx.x == 0U && blockIdx.x == 0U) {
+        id[0] = s2v[id[0]];
+    }
+}
 
 inline size_t tensor_bytes(const std::vector<std::uint64_t> &dims, GgmlType t) {
     size_t n = 1;
@@ -1775,6 +1775,67 @@ struct ResidentStore {
         std::cout << "draft LM head -> iu4_g64_soa: " << std::fixed << std::setprecision(1)
                   << (double(out->n) / double(1ULL << 20)) << " MiB (separate draft head, exact target)\n";
         return out;
+    }
+    bool build_draft_shortlist_iu4_hip(const strix::spec::DraftShortlist &sl,
+                                       STRIX_GN_API(Stream_t) stream,
+                                       std::unique_ptr<gpu::Buffer<Byte>> &out_head,
+                                       std::unique_ptr<gpu::Buffer<std::uint32_t>> &out_s2v) {
+        auto it = map.find("output.weight");
+        if (it == map.end() || !sl.valid()) return false;
+        const size_t k = size_t(it->second.info->dims[0]);
+        const size_t rows = size_t(it->second.info->dims[1]);
+        if (rows != sl.vocab_size || (k % 64U) != 0U) return false;
+        const size_t top_k = sl.top_k;
+        const size_t packed_rb = k / 2U;
+        const size_t scale_rb = (k / 64U) * 2U;
+        const size_t packed_out_b = top_k * packed_rb;
+        const size_t scale_out_b = top_k * scale_rb;
+        out_head = std::make_unique<gpu::Buffer<Byte>>(packed_out_b + scale_out_b);
+        if (it->second.dtype == GgmlType::IU4_G64_SOA) {
+            const Byte *src_dev = it->second.dev->p;
+            std::vector<std::uint8_t> h_packed(rows * packed_rb);
+            std::vector<std::uint8_t> h_scales(rows * scale_rb);
+            gpu::check(hipMemcpyAsync(h_packed.data(), src_dev, h_packed.size(),
+                                      hipMemcpyDeviceToHost, stream));
+            gpu::check(hipMemcpyAsync(h_scales.data(), src_dev + rows * packed_rb, h_scales.size(),
+                                      hipMemcpyDeviceToHost, stream));
+            gpu::check(hipStreamSynchronize(stream));
+            auto g_packed = strix::spec::gather_draft_head_rows(sl, h_packed, packed_rb);
+            auto g_scales = strix::spec::gather_draft_head_rows(sl, h_scales, scale_rb);
+            gpu::check(hipMemcpyAsync(out_head->p, g_packed.data(), packed_out_b,
+                                      hipMemcpyHostToDevice, stream));
+            gpu::check(hipMemcpyAsync(out_head->p + packed_out_b, g_scales.data(), scale_out_b,
+                                      hipMemcpyHostToDevice, stream));
+        } else if (it->second.dtype == GgmlType::BF16) {
+            const size_t bf16_rb = k * 2U;
+            std::vector<std::uint8_t> h_bf16(rows * bf16_rb);
+            gpu::check(hipMemcpyAsync(h_bf16.data(), it->second.dev->p, h_bf16.size(),
+                                      hipMemcpyDeviceToHost, stream));
+            gpu::check(hipStreamSynchronize(stream));
+            auto g_bf16 = strix::spec::gather_draft_head_rows(sl, h_bf16, bf16_rb);
+            gpu::Buffer<Byte> d_g_bf16(g_bf16.size());
+            gpu::check(hipMemcpyAsync(d_g_bf16.p, g_bf16.data(), g_bf16.size(),
+                                      hipMemcpyHostToDevice, stream));
+            const size_t n_groups = top_k * (k / 64U);
+            const unsigned blocks = unsigned((n_groups + 255U) / 256U);
+            bf16_to_iu4_g64_soa_kernel<<<blocks, 256, 0, stream>>>(
+                reinterpret_cast<const std::uint16_t *>(d_g_bf16.p),
+                out_head->p, reinterpret_cast<std::uint16_t *>(out_head->p + packed_out_b), n_groups);
+            gpu::check(hipStreamSynchronize(stream));
+        } else {
+            out_head.reset();
+            return false;
+        }
+        out_s2v = std::make_unique<gpu::Buffer<std::uint32_t>>(top_k);
+        gpu::check(hipMemcpyAsync(out_s2v->p, sl.shortlist_to_vocab.data(),
+                                  top_k * sizeof(std::uint32_t), hipMemcpyHostToDevice, stream));
+        gpu::check(hipStreamSynchronize(stream));
+        std::cout << "draft LM head shortlist -> iu4_g64_soa: top_k=" << top_k << "/" << rows
+                  << " (" << std::fixed << std::setprecision(2)
+                  << (double(out_head->n) / double(1000.0 * 1000.0)) << " MB / "
+                  << (double(out_head->n) / double(1ULL << 20)) << " MiB, "
+                  << std::setprecision(2) << sl.head_read_reduction() << "x smaller draft head, exact target)\n";
+        return true;
     }
 #else
     void quantize_dense_tensor(const std::string &name, DenseFmt fmt, STRIX_GN_API(Stream_t) stream,
@@ -4352,7 +4413,6 @@ __global__ void hc_read_rmsnorm_batch_kernel(const float *__restrict__ lanes_b, 
     for (unsigned j = threadIdx.x; j < H; j += blockDim.x) dst[j] = dst[j] * gain[j] * inv;
 }
 
-#ifndef __HIPCC__
 // Fused dual HC read + RMSNorm: reads pf.lanes ONCE and emits both dst_a (shortcut) and dst_b (x).
 __global__ void hc_read_rmsnorm_pair_batch_kernel(const float *__restrict__ lanes_b,
                                                   const float *__restrict__ w_a,
@@ -4607,7 +4667,6 @@ __global__ void hc_write_add_read_rmsnorm_batch_kernel(float *__restrict__ lanes
     const float inv = rsqrtf(block_sum(ss, smem) / float(H) + eps);
     for (unsigned j = threadIdx.x; j < H; j += blockDim.x) dst[j] = dst[j] * gain[j] * inv;
 }
-#endif // !__HIPCC__
 
 __global__ void hc_read_batch_kernel(const float *__restrict__ lanes_b, const float *__restrict__ w,
                                      float *__restrict__ out_b, unsigned H, unsigned n_lanes) {
@@ -7472,13 +7531,13 @@ struct NanoRunner {
 #else
     std::unique_ptr<ExactScreenedHead> screened_head;
     std::unique_ptr<gpu::Buffer<Byte>> draft_head_iu4;
+    std::unique_ptr<gpu::Buffer<float>> pf_y_cat;
+#endif
     std::unique_ptr<gpu::Buffer<Byte>> draft_head_shortlist_iu4;
     std::unique_ptr<gpu::Buffer<std::uint32_t>> draft_shortlist_to_vocab;
     unsigned draft_shortlist_k = 0;
     unsigned draft_shortlist_blocks = 0;
     bool skip_indexer = false;
-    std::unique_ptr<gpu::Buffer<float>> pf_y_cat;
-#endif
 
     struct PrefillProfile {
         double hc_ms = 0, gdp_proj_ms = 0, gdp_pack_ms = 0, gdp_conv_ms = 0, gdp_recur_ms = 0, gdp_out_ms = 0;
@@ -7755,11 +7814,7 @@ struct NanoRunner {
                 gdp_log_a.emplace(l, std::move(buf));
             }
             if (set.find(p + "indexer.attn_k.weight") && store.map.count(p + "indexer.attn_k.weight")) {
-#ifndef __HIPCC__
                 const unsigned idx_d = skip_indexer ? 0U : cfg.idx_dim;
-#else
-                const unsigned idx_d = cfg.idx_dim;
-#endif
                 attn_cache.emplace(l, std::make_unique<DeviceAttnCache>(capacity, cfg.head_dim, idx_d,
                                                                         cfg.idx_top_k));
             }
@@ -7939,12 +7994,7 @@ struct NanoRunner {
                     bytes,
                     reinterpret_cast<const std::uint16_t *>(bytes + (size_t(rows) * k) / 2U),
                     nullptr, Y, k, rows, rows, T, rows, 0U, 0U};
-                flash_w4a16::enqueue_rm_iu4_x16(v, pf.hip_x16_tmp->p, stream, -1.0f);
-                if (clamp >= 0.f) {
-                    const size_t n = size_t(T) * rows;
-                    apply_sq_clamp_inplace_kernel<<<unsigned(std::min<size_t>((n + 255) / 256, 65535)), 256, 0, stream>>>(
-                        Y, n, clamp);
-                }
+                flash_w4a16::enqueue_rm_iu4_x16(v, pf.hip_x16_tmp->p, stream, clamp);
                 return;
             }
 #endif
@@ -8264,13 +8314,11 @@ struct NanoRunner {
             launch_matmat(p + "attn_output.weight", pf.gdp_out->p, pf.y->p, 1, cfg.gdp_heads * 64, cfg.hidden);
             prof_dec_mark(&dec_prof.gdp_out_proj_ms);
             if (dec_prof_active) dec_prof.gdp_out_bytes += mat_bytes_of(p + "attn_output.weight");
-#ifndef __HIPCC__
             if (next_hc_read_w && next_norm_w && next_x_dst) {
                 hc_write_add_read_rmsnorm_batch_kernel<<<1, 256, 0, stream>>>(
                     pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
                     pf.y->p, next_hc_read_w, next_norm_w, next_x_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps);
             } else
-#endif
             hc_write_add_batch_kernel<<<dim3(hc_write_blocks(cfg.hidden, cfg.hc_count), 1), 256, 0, stream>>>(
                 pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"), pf.y->p,
                 nullptr, cfg.hidden, cfg.hc_count);
@@ -8394,9 +8442,22 @@ struct NanoRunner {
                 if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < n)
                     pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(n);
                 flash_w4a16::enqueue_f32_to_x16(pf.x->p, pf.hip_x16_tmp->p, T, cfg.hidden, stream);
-                const size_t n_b = size_t(T) * cfg.hidden;
-                f32_to_bf16_kernel<<<unsigned(std::min<size_t>((n_b + 255) / 256, 65535)), 256, 0, stream>>>(
-                    pf.x->p, pf.x_bf16->p, n_b);
+                static const bool force_dense_bf16 = (std::getenv("STRIX_NANO_DENSE_BF16") != nullptr);
+                auto needs_bf16_gdp = [&](const char *suffix, unsigned rows) {
+                    if (force_dense_bf16 || T < 16U || (cfg.hidden % 128U) != 0U || rows < 16U) return true;
+                    GgmlType dt{};
+                    store.mat_ptr(p + suffix, dt);
+                    return dt != GgmlType::IU4_G64_SOA;
+                };
+                if (needs_bf16_gdp("attn_q.weight", cfg.gdp_heads * 128U) ||
+                    needs_bf16_gdp("attn_k.weight", cfg.gdp_heads * 384U) ||
+                    needs_bf16_gdp("attn_v.weight", cfg.gdp_heads * 192U) ||
+                    needs_bf16_gdp("ssm_beta.weight", cfg.gdp_heads * 3U) ||
+                    needs_bf16_gdp("ssm_alpha.weight", cfg.gdp_heads) ||
+                    needs_bf16_gdp("attn_gate.weight", cfg.gdp_heads * 64U)) {
+                    f32_to_bf16_kernel<<<unsigned(std::min<size_t>((n + 255) / 256, 65535)), 256, 0, stream>>>(
+                        pf.x->p, pf.x_bf16->p, n);
+                }
                 x_cast = true;
 #else
                 const auto dt_q = store.req(p + "attn_q.weight").dtype;
@@ -8538,13 +8599,11 @@ struct NanoRunner {
 #endif
 
         launch_matmat(p + "attn_output.weight", pf.gdp_out->p, pf.y->p, T, cfg.gdp_heads * 64, cfg.hidden);
-#ifndef __HIPCC__
         if (next_hc_read_w && next_norm_w && next_x_dst) {
             hc_write_add_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
                 pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
                 pf.y->p, next_hc_read_w, next_norm_w, next_x_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps);
         } else
-#endif
         hc_write_add_batch_kernel<<<dim3(hc_write_blocks(cfg.hidden, cfg.hc_count), T), 256, 0, stream>>>(
             pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"), pf.y->p,
             nullptr, cfg.hidden, cfg.hc_count);
@@ -8573,11 +8632,7 @@ struct NanoRunner {
 #endif
             ;
         if (attn_bf16 && T == 1) {
-#ifndef __HIPCC__
             const unsigned ri = skip_indexer ? 0U : cfg.idx_dim;
-#else
-            const unsigned ri = cfg.idx_dim;
-#endif
             const unsigned rq = cfg.attn_heads * cfg.head_dim, rk = cfg.head_dim, rv = cfg.head_dim;
             const auto &tq = store.req(p + "attn_q.weight");
 #ifndef __HIPCC__
@@ -8614,11 +8669,7 @@ struct NanoRunner {
                 reinterpret_cast<const std::uint16_t *>(store.req(p + "indexer.attn_k.weight").dev->p), pf.idx_k->p, ri,
                 pf.x->p, cfg.hidden);
         } else if (attn_bf16 && T >= 2 && T <= 4) {
-#ifndef __HIPCC__
             const unsigned ri = skip_indexer ? 0U : cfg.idx_dim;
-#else
-            const unsigned ri = cfg.idx_dim;
-#endif
             const unsigned rq = cfg.attn_heads * cfg.head_dim, rk = cfg.head_dim, rv = cfg.head_dim;
             const auto &tq = store.req(p + "attn_q.weight");
 #ifndef __HIPCC__
@@ -8674,50 +8725,50 @@ struct NanoRunner {
                 if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < n)
                     pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(n);
                 flash_w4a16::enqueue_f32_to_x16(pf.x->p, pf.hip_x16_tmp->p, T, cfg.hidden, stream);
-#endif
+                static const bool force_dense_bf16 = (std::getenv("STRIX_NANO_DENSE_BF16") != nullptr);
+                auto needs_bf16_attn = [&](const char *suffix, unsigned rows) {
+                    if (force_dense_bf16 || T < 16U || (cfg.hidden % 128U) != 0U || rows < 16U) return true;
+                    GgmlType dt{};
+                    store.mat_ptr(p + suffix, dt);
+                    return dt != GgmlType::IU4_G64_SOA;
+                };
+                if (needs_bf16_attn("attn_q.weight", cfg.attn_heads * cfg.head_dim) ||
+                    needs_bf16_attn("attn_k.weight", cfg.head_dim) ||
+                    needs_bf16_attn("attn_v.weight", cfg.head_dim) ||
+                    (!skip_indexer && needs_bf16_attn("indexer.attn_k.weight", cfg.idx_dim))) {
+                    f32_to_bf16_kernel<<<unsigned(std::min<size_t>((n + 255) / 256, 65535)), 256, 0, stream>>>(
+                        pf.x->p, pf.x_bf16->p, n);
+                }
+#else
                 const size_t n_b = size_t(T) * cfg.hidden;
                 f32_to_bf16_kernel<<<unsigned(std::min<size_t>((n_b + 255) / 256, 65535)), 256, 0, stream>>>(
                     pf.x->p, pf.x_bf16->p, n_b);
+#endif
                 x_cast = true;
             }
 #endif
             launch_matmat(p + "attn_q.weight", pf.x->p, pf.attn_q->p, T, cfg.hidden, cfg.attn_heads * cfg.head_dim, -1.f, x_cast);
             launch_matmat(p + "attn_k.weight", pf.x->p, pf.attn_k->p, T, cfg.hidden, cfg.head_dim, -1.f, x_cast);
             launch_matmat(p + "attn_v.weight", pf.x->p, pf.attn_v->p, T, cfg.hidden, cfg.head_dim, -1.f, x_cast);
-#ifndef __HIPCC__
             if (!skip_indexer)
-#endif
-            launch_matmat(p + "indexer.attn_k.weight", pf.x->p, pf.idx_k->p, T, cfg.hidden, cfg.idx_dim, -1.f, x_cast);
+                launch_matmat(p + "indexer.attn_k.weight", pf.x->p, pf.idx_k->p, T, cfg.hidden, cfg.idx_dim, -1.f, x_cast);
         }
-#ifndef __HIPCC__
         if (!skip_indexer)
-#endif
-        layernorm_batch_kernel<<<T, 256, 0, stream>>>(
-            pf.idx_k->p, pf.idx_k->p, store.f32(p + "indexer.k_norm.weight"),
-            store.f32(p + "indexer.k_norm.bias"), cfg.idx_dim, cfg.ln_eps);
+            layernorm_batch_kernel<<<T, 256, 0, stream>>>(
+                pf.idx_k->p, pf.idx_k->p, store.f32(p + "indexer.k_norm.weight"),
+                store.f32(p + "indexer.k_norm.bias"), cfg.idx_dim, cfg.ln_eps);
         pf_prof.attn_proj_ms += prof_mark();
         prof_dec_mark(&dec_prof.attn_proj_ms);
         if (dec_prof_active) {
             dec_prof.attn_proj_bytes += mat_bytes_of(p + "attn_q.weight") + mat_bytes_of(p + "attn_k.weight") +
-                                        mat_bytes_of(p + "attn_v.weight")
-#ifndef __HIPCC__
-                                        + (skip_indexer ? 0ULL : mat_bytes_of(p + "indexer.attn_k.weight"))
-#else
-                                        + mat_bytes_of(p + "indexer.attn_k.weight")
-#endif
-                ;
+                                        mat_bytes_of(p + "attn_v.weight") +
+                                        (skip_indexer ? 0ULL : mat_bytes_of(p + "indexer.attn_k.weight"));
         }
 
         auto &ac = *attn_cache.at(l);
         attn_cache_append_batch_dev_kernel<<<T, 96, 0, stream>>>(
             ac.kv.p, ac.kv_scales.p, ac.index.p, ac.index_scales.p, pf.attn_k->p, pf.attn_v->p, pf.idx_k->p,
-            d_pos0, ac.d,
-#ifndef __HIPCC__
-            skip_indexer ? 0U : ac.m
-#else
-            ac.m
-#endif
-            );
+            d_pos0, ac.d, skip_indexer ? 0U : ac.m);
         pf_prof.attn_kv_ms += prof_mark();
         prof_dec_mark(&dec_prof.attn_kv_ms);
         if (ac.d == 256U && cfg.attn_heads == 16U && T >= 16U) {
@@ -8747,13 +8798,11 @@ struct NanoRunner {
         launch_matmat(p + "attn_output.weight", pf.attn_out->p, pf.y->p, T, cfg.attn_heads * cfg.head_dim, cfg.hidden);
         prof_dec_mark(&dec_prof.attn_out_proj_ms);
         if (dec_prof_active) dec_prof.attn_out_bytes += mat_bytes_of(p + "attn_output.weight");
-#ifndef __HIPCC__
         if (next_hc_read_w && next_norm_w && next_x_dst) {
             hc_write_add_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
                 pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
                 pf.y->p, next_hc_read_w, next_norm_w, next_x_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps);
         } else
-#endif
         hc_write_add_batch_kernel<<<dim3(hc_write_blocks(cfg.hidden, cfg.hc_count), T), 256, 0, stream>>>(
             pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"), pf.y->p,
             nullptr, cfg.hidden, cfg.hc_count);
@@ -8904,10 +8953,23 @@ struct NanoRunner {
                 if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < n)
                     pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(n);
                 flash_w4a16::enqueue_f32_to_x16(pf.shortcut->p, pf.hip_x16_tmp->p, T, cfg.hidden, stream);
-#endif
+                static const bool force_dense_bf16 = (std::getenv("STRIX_NANO_DENSE_BF16") != nullptr);
+                auto needs_bf16_moe = [&](const char *suffix, unsigned rows) {
+                    if (force_dense_bf16 || T < 16U || (cfg.hidden % 128U) != 0U || rows < 16U) return true;
+                    GgmlType dt{};
+                    store.mat_ptr(p + suffix, dt);
+                    return dt != GgmlType::IU4_G64_SOA;
+                };
+                if (needs_bf16_moe("ffn_gate_inp.weight", cfg.experts) ||
+                    needs_bf16_moe("ffn_latent_down.weight", cfg.latent)) {
+                    f32_to_bf16_kernel<<<unsigned(std::min<size_t>(((n >> 2) + 255) / 256 + 1, 65535)), 256, 0, stream>>>(
+                        pf.shortcut->p, pf.x_bf16->p, n);
+                }
+#else
                 const size_t n_b = size_t(T) * cfg.hidden;
                 f32_to_bf16_kernel<<<unsigned(std::min<size_t>(((n_b >> 2) + 255) / 256 + 1, 65535)), 256, 0, stream>>>(
                     pf.shortcut->p, pf.x_bf16->p, n_b);
+#endif
                 sc_cast = true;
             }
 #endif
@@ -9260,7 +9322,6 @@ struct NanoRunner {
 #endif
         launch_matmat_from(mtp_drafter->store, p + "attn_k.weight", pf.x->p, pf.attn_k->p, t_warm, H, cfg.head_dim, -1.f, x_cast);
         launch_matmat_from(mtp_drafter->store, p + "attn_v.weight", pf.x->p, pf.attn_v->p, t_warm, H, cfg.head_dim, -1.f, x_cast);
-#ifndef __HIPCC__
         if (!skip_indexer) {
             launch_matmat_from(mtp_drafter->store, p + "indexer.attn_k.weight", pf.x->p, pf.idx_k->p, t_warm, H, cfg.idx_dim, -1.f, x_cast);
             layernorm_batch_kernel<<<t_warm, 256, 0, stream>>>(
@@ -9269,24 +9330,11 @@ struct NanoRunner {
                 mtp_drafter->store.f32(p + "indexer.k_norm.bias"),
                 cfg.idx_dim, cfg.ln_eps);
         }
-#else
-        launch_matmat_from(mtp_drafter->store, p + "indexer.attn_k.weight", pf.x->p, pf.idx_k->p, t_warm, H, cfg.idx_dim, -1.f, x_cast);
-        layernorm_batch_kernel<<<t_warm, 256, 0, stream>>>(
-            pf.idx_k->p, pf.idx_k->p,
-            mtp_drafter->store.f32(p + "indexer.k_norm.weight"),
-            mtp_drafter->store.f32(p + "indexer.k_norm.bias"),
-            cfg.idx_dim, cfg.ln_eps);
-#endif
         auto &ac = *mtp_drafter->attn_cache;
         attn_cache_append_batch_dev_kernel<<<t_warm, 96, 0, stream>>>(
             ac.kv.p, ac.kv_scales.p, ac.index.p, ac.index_scales.p,
             pf.attn_k->p, pf.attn_v->p, pf.idx_k->p, d_pos0, ac.d,
-#ifndef __HIPCC__
-            skip_indexer ? 0U : ac.m
-#else
-            ac.m
-#endif
-            );
+            skip_indexer ? 0U : ac.m);
     }
 
     // Graph-safe batched forward using device pointer d_pos0 and token IDs already in pf.d_tok_ids->p.
@@ -9303,7 +9351,6 @@ struct NanoRunner {
             const bool has_ffn = has_dense_ffn || has_moe;
             bool skip_attn_hc = false;
             bool skip_ffn_hc = false;
-#ifndef __HIPCC__
             static const bool no_hc_fuse = (std::getenv("STRIX_NANO_NO_HC_FUSE") != nullptr);
             const bool has_attn_or_gdp = (gdp_state.count(l) != 0) || (attn_cache.count(l) != 0);
             if (!no_hc_fuse && has_moe && has_attn_or_gdp && store.map.count(p + "hc_moe_read.weight")) {
@@ -9325,16 +9372,6 @@ struct NanoRunner {
             const float *next_gn = fuse_wr_rd ? store.f32(p + "ffn_norm.weight") : nullptr;
             float *next_dst = fuse_wr_rd ? pf.x->p : nullptr;
             if (fuse_wr_rd) skip_ffn_hc = true;
-#else
-            if (has_moe && store.map.count(p + "hc_moe_read.weight")) {
-                hc_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
-                    pf.lanes->p, store.f32(p + "hc_moe_read.weight"), store.f32(p + "ffn_pre_exp_norm.weight"),
-                    pf.shortcut->p, cfg.hidden, cfg.hc_count, cfg.rms_eps);
-                prof_dec_mark(&dec_prof.hc_read_ms);
-            }
-            const float *next_wr = nullptr, *next_gn = nullptr;
-            float *next_dst = nullptr;
-#endif
             if (gdp_state.count(l)) gdp_block_batch(l, T, save_gdp_snaps, skip_attn_hc, next_wr, next_gn, next_dst);
             else if (attn_cache.count(l)) attn_block_batch(l, T, d_pos0, skip_attn_hc, next_wr, next_gn, next_dst);
             if (has_dense_ffn) dense_ffn_batch(l, T, skip_ffn_hc);
@@ -9355,31 +9392,39 @@ struct NanoRunner {
         prof_dec_mark(&dec_prof.head_norm_ms);
     }
 
-    void argmax_iu4_device(const Byte *w_iu4, const float *h_batch, unsigned M, unsigned *out_ids) {
+    void argmax_iu4_device(const Byte *w_iu4, const float *h_batch, unsigned M, unsigned *out_ids,
+                           unsigned vocab_n = 0U, unsigned grid_blocks = 0U) {
 #ifdef __HIPCC__
+        const unsigned vn = vocab_n ? vocab_n : cfg.vocab;
+        const unsigned gb = grid_blocks ? grid_blocks : argmax_blocks;
         gpu::check(STRIX_GN_API(MemsetAsync)(bad_flag.p, 0, sizeof(unsigned), stream));
         if (M == 1U) {
-            argmax_iu4_g64_soa_batch_partial_kernel<8, 1><<<argmax_blocks, 256, 0, stream>>>(
-                w_iu4, h_batch, d_batch_part_val.p, d_batch_part_id.p, bad_flag.p, cfg.hidden, cfg.vocab);
+            argmax_iu4_g64_soa_batch_partial_kernel<8, 1><<<gb, 256, 0, stream>>>(
+                w_iu4, h_batch, d_batch_part_val.p, d_batch_part_id.p, bad_flag.p, cfg.hidden, vn);
         } else if (M == 2U) {
-            argmax_iu4_g64_soa_batch_partial_kernel<8, 2><<<argmax_blocks, 256, 0, stream>>>(
-                w_iu4, h_batch, d_batch_part_val.p, d_batch_part_id.p, bad_flag.p, cfg.hidden, cfg.vocab);
+            argmax_iu4_g64_soa_batch_partial_kernel<8, 2><<<gb, 256, 0, stream>>>(
+                w_iu4, h_batch, d_batch_part_val.p, d_batch_part_id.p, bad_flag.p, cfg.hidden, vn);
         } else if (M == 3U) {
-            argmax_iu4_g64_soa_batch_partial_kernel<8, 3><<<argmax_blocks, 256, 0, stream>>>(
-                w_iu4, h_batch, d_batch_part_val.p, d_batch_part_id.p, bad_flag.p, cfg.hidden, cfg.vocab);
+            argmax_iu4_g64_soa_batch_partial_kernel<8, 3><<<gb, 256, 0, stream>>>(
+                w_iu4, h_batch, d_batch_part_val.p, d_batch_part_id.p, bad_flag.p, cfg.hidden, vn);
         } else {
-            argmax_iu4_g64_soa_batch_partial_kernel<8, 4><<<argmax_blocks, 256, 0, stream>>>(
-                w_iu4, h_batch, d_batch_part_val.p, d_batch_part_id.p, bad_flag.p, cfg.hidden, cfg.vocab);
+            argmax_iu4_g64_soa_batch_partial_kernel<8, 4><<<gb, 256, 0, stream>>>(
+                w_iu4, h_batch, d_batch_part_val.p, d_batch_part_id.p, bad_flag.p, cfg.hidden, vn);
         }
-        argmax_batch_final_kernel<<<M, 256, 0, stream>>>(d_batch_part_val.p, d_batch_part_id.p, argmax_blocks,
+        argmax_batch_final_kernel<<<M, 256, 0, stream>>>(d_batch_part_val.p, d_batch_part_id.p, gb,
                                                          out_ids, d_batch_best_val.p);
 #else
-        (void)w_iu4; (void)h_batch; (void)M; (void)out_ids;
+        (void)w_iu4; (void)h_batch; (void)M; (void)out_ids; (void)vocab_n; (void)grid_blocks;
 #endif
     }
 
     void argmax_draft_device(const float *h, unsigned *out_id) {
 #ifdef __HIPCC__
+        if (draft_head_shortlist_iu4 && draft_shortlist_to_vocab && draft_shortlist_k > 0U) {
+            argmax_iu4_device(draft_head_shortlist_iu4->p, h, 1U, out_id, draft_shortlist_k, draft_shortlist_blocks);
+            map_shortlist_id_kernel<<<1, 1, 0, stream>>>(out_id, draft_shortlist_to_vocab->p);
+            return;
+        }
         if (draft_head_iu4) {
             argmax_iu4_device(draft_head_iu4->p, h, 1U, out_id);
             return;
@@ -9534,12 +9579,7 @@ struct NanoRunner {
                                     dec_prof_active ? [&]() { prof_dec_mark(&dec_prof.draft_dense_ms); } : std::function<void()>{},
                                     dec_prof_active ? [&]() { prof_dec_mark(&dec_prof.draft_moe_ms); } : std::function<void()>{},
                                     dec_prof_active ? [&]() { prof_dec_mark(&dec_prof.draft_other_ms); } : std::function<void()>{},
-#ifndef __HIPCC__
-                                    skip_indexer
-#else
-                                    false
-#endif
-                                    );
+                                    skip_indexer);
             argmax_draft_device(mtp_h_out.p, d_draft_ids.p + k);
             prof_dec_mark(&dec_prof.draft_head_ms);
             prev_h_ptr = mtp_h_out.p;
@@ -9602,11 +9642,9 @@ inline int run_main(int argc, char **argv) {
     DenseFmt draft_fmt = DenseFmt::BF16;
     HeadFmt head_fmt = HeadFmt::Auto;
     HeadFmt draft_head_fmt = HeadFmt::Auto;
-#ifndef __HIPCC__
     unsigned draft_shortlist_k = 0;
     std::string draft_shortlist_file;
     bool draft_shortlist_k_set = false;
-#endif
     std::string profile = "fast";
     bool dense_fmt_set = false, draft_fmt_set = false, head_fmt_set = false, draft_head_fmt_set = false;
     bool screened_bits_set = false, mtp_draft_set = false, prefill_chunk_set = false;
@@ -9641,10 +9679,8 @@ inline int run_main(int argc, char **argv) {
         else if (a == "--draft-fmt") { draft_fmt = parse_dense_fmt(next()); draft_fmt_set = true; }
         else if (a == "--head-fmt") { head_fmt = parse_head_fmt(next()); head_fmt_set = true; }
         else if (a == "--draft-head-fmt") { draft_head_fmt = parse_head_fmt(next()); draft_head_fmt_set = true; }
-#ifndef __HIPCC__
         else if (a == "--draft-shortlist-k") { draft_shortlist_k = unsigned(std::stoul(next())); draft_shortlist_k_set = true; }
         else if (a == "--draft-shortlist-file") { draft_shortlist_file = next(); }
-#endif
         else if (a == "--target-only") { mtp_draft = 0; mtp_draft_set = true; }
         else if (a == "--help" || a == "-h") {
             std::cout << "strix-nemochonk-run (GGUF Nano-95B fast path)\n"
@@ -9688,7 +9724,8 @@ inline int run_main(int argc, char **argv) {
         if (!dense_fmt_set) dense_fmt = DenseFmt::IU4;
         if (!head_fmt_set) head_fmt = HeadFmt::IU4;
 #ifdef __HIPCC__
-        if (!mtp_draft_set && !mtp_path.empty()) mtp_draft = 1; // 61.76 tok/s on 1x Strix Halo (bf16 draft beats iu4 acc)
+        if (!mtp_draft_set && !mtp_path.empty()) mtp_draft = 1; // 65.80 Paris / 80.65 fib K=1 on 1x Strix Halo
+        if (!draft_shortlist_k_set && !mtp_path.empty()) draft_shortlist_k = 32768U; // 8x smaller draft head (51 MiB), 128/128 exact
 #else
         if (!draft_fmt_set && !mtp_path.empty()) draft_fmt = DenseFmt::IU4; // 128/128 exact vs K=0
         if (!draft_shortlist_k_set && !mtp_path.empty()) draft_shortlist_k = 32768U; // 8x smaller draft head
@@ -9735,7 +9772,6 @@ inline int run_main(int argc, char **argv) {
     runner.prefill_chunk = std::max(1U, prefill_chunk);
     runner.profile_prefill = profile_prefill;
     runner.profile_decode = profile_decode;
-#ifndef __HIPCC__
     auto prompt = parse_ids(prompt_ids_str);
     if (prompt_fill > 0) {
         prompt.assign(prompt_fill, 1327U);
@@ -9745,21 +9781,16 @@ inline int run_main(int argc, char **argv) {
     const bool force_indexer = (std::getenv("STRIX_NANO_INDEXER_FORCE") != nullptr);
     const unsigned max_seq_est = unsigned(prompt.size()) + max_tokens;
     runner.skip_indexer = !force_indexer && (ctx <= set.cfg.idx_top_k || max_seq_est <= set.cfg.idx_top_k);
-#endif
     auto t0 = Clock::now();
     for (size_t i = 0; i < set.shards.size(); ++i)
         runner.store.load_shard_fast(set, i);
     runner.init_layers(set);
     if (!mtp_path.empty()) {
-#ifndef __HIPCC__
         const unsigned mtp_idx_dim = runner.skip_indexer ? 0U : set.cfg.idx_dim;
         ModelConfig mtp_cfg = set.cfg;
         mtp_cfg.idx_dim = mtp_idx_dim;
         runner.mtp_drafter = std::make_unique<MtpDrafter>(mtp_cfg, ctx, 40);
         runner.mtp_drafter->cfg.idx_dim = set.cfg.idx_dim;
-#else
-        runner.mtp_drafter = std::make_unique<MtpDrafter>(set.cfg, ctx, 40);
-#endif
         runner.mtp_drafter->load(mtp_path);
     }
 #ifdef __HIPCC__
@@ -9780,6 +9811,28 @@ inline int run_main(int argc, char **argv) {
     } else if (eff_head_fmt == HeadFmt::Q8_0) {
         runner.store.quantize_output_head_q8(runner.stream);
         if (!screen_bits_set) screen_bits = 6U;
+    }
+    if (runner.mtp_drafter && draft_shortlist_k > 0U && draft_shortlist_k < set.cfg.vocab) {
+        strix::spec::DraftShortlist sl;
+        if (!draft_shortlist_file.empty()) {
+            std::ifstream f(draft_shortlist_file);
+            if (!f) throw std::runtime_error("cannot open --draft-shortlist-file: " + draft_shortlist_file);
+            std::vector<std::uint32_t> ranked;
+            std::uint32_t vid = 0;
+            while (f >> vid && ranked.size() < draft_shortlist_k) ranked.push_back(vid);
+            sl = strix::spec::build_draft_shortlist_from_ranked_ids(ranked, set.cfg.vocab);
+        } else {
+            std::vector<std::uint64_t> freqs(set.cfg.vocab);
+            for (std::size_t i = 0; i < freqs.size(); ++i) freqs[i] = static_cast<std::uint64_t>(set.cfg.vocab - i);
+            sl = strix::spec::build_draft_shortlist_from_frequencies(freqs, draft_shortlist_k);
+        }
+        if (runner.store.build_draft_shortlist_iu4_hip(sl, runner.stream,
+                                                       runner.draft_head_shortlist_iu4,
+                                                       runner.draft_shortlist_to_vocab)) {
+            runner.draft_shortlist_k = unsigned(sl.top_k);
+            runner.draft_shortlist_blocks = std::min<unsigned>((runner.draft_shortlist_k + 7U) / 8U,
+                                                               runner.argmax_blocks);
+        }
     }
 #else
     if (!std::getenv("STRIX_NANO_MOE_B17")) {
@@ -9856,20 +9909,10 @@ inline int run_main(int argc, char **argv) {
               << (double(runner.store.total_bytes) / double(1ULL << 30)) << " GiB in " << load_s
               << " s | chunk=" << runner.prefill_chunk << " graph=" << (use_graph ? "on" : "off")
               << " mtp=" << (runner.mtp_drafter ? "loaded" : "off")
-#ifndef __HIPCC__
               << " indexer=" << (runner.skip_indexer ? "skip(ctx<=2048)" : "append")
-#endif
               << " | VRAM=" << (double(total_b - free_b) / double(1ULL << 30)) << " / "
               << (double(total_b) / double(1ULL << 30)) << " GiB\n";
 
-#ifdef __HIPCC__
-    auto prompt = parse_ids(prompt_ids_str);
-    if (prompt_fill > 0) {
-        prompt.assign(prompt_fill, 1327U);
-        prompt[0] = set.cfg.bos_id;
-    }
-    if (prompt.empty()) prompt.push_back(set.cfg.bos_id);
-#endif
     const bool use_mtp = (mtp_draft > 0 && runner.mtp_drafter != nullptr);
 
 #if defined(STRIX_NANO_HAS_BLAS) && !defined(__HIPCC__)
