@@ -975,14 +975,44 @@ __global__ __launch_bounds__(256) void dsa_topk_batch_kernel(
     if (tid == 0U) s_cnt = 0U;
     __syncthreads();
 
-    // Pass A: emit all strictly-greater scores (key < threshold)
-    for (unsigned i = tid; i < n; i += 256U) {
-        if (dsa_float_to_desc_key(sr[i]) < threshold) {
-            const unsigned slot = atomicAdd(&s_cnt, 1U);
-            if (slot < K_SEL) oi[slot] = i;
+    // Pass A: emit strictly-greater scores (key < threshold) in deterministic ascending index order
+    // (guarantees bit-identical KV traversal order across EP2 ranks so online softmax matches exactly!).
+    {
+        const unsigned w_id = tid >> 5U;
+        const unsigned ln = tid & 31U;
+        unsigned written = 0U;
+        for (unsigned base = 0U; base < n; base += 256U) {
+            const unsigned idx = base + tid;
+            const unsigned lt = (idx < n && dsa_float_to_desc_key(sr[idx]) < threshold) ? 1U : 0U;
+            unsigned v = lt;
+#pragma unroll
+            for (int d = 1; d < 32; d <<= 1) {
+                const unsigned up = __shfl_up(v, d, 32);
+                if (ln >= unsigned(d)) v += up;
+            }
+            if (ln == 31U) s_warp[w_id] = v;
+            __syncthreads();
+            if (w_id == 0U) {
+                unsigned ws = (ln < 8U) ? s_warp[ln] : 0U;
+#pragma unroll
+                for (int d = 1; d < 8; d <<= 1) {
+                    const unsigned up = __shfl_up(ws, d, 8);
+                    if (ln >= unsigned(d) && ln < 8U) ws += up;
+                }
+                if (ln < 8U) s_warp[ln] = ws;
+            }
+            __syncthreads();
+            const unsigned w_off = (w_id > 0U) ? s_warp[w_id - 1U] : 0U;
+            const unsigned excl = w_off + v - lt;
+            if (lt && (written + excl) < K_SEL) {
+                oi[written + excl] = idx;
+            }
+            written += s_warp[7U];
+            __syncthreads();
         }
+        if (tid == 0U) s_cnt = written;
+        __syncthreads();
     }
-    __syncthreads();
 
     // Pass B: emit ties (key == threshold) in ascending index order until K_SEL
     unsigned written = s_cnt;
