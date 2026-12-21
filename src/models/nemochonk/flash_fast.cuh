@@ -1886,7 +1886,7 @@ class FlashFastRunner {
     std::uint64_t direct_req_ = 0;
 #endif
     bool w4a16_en_ = true;
-    bool wy_en_ = false;
+    bool wy_en_ = true;
     bool dsa_wmma_en_ = true;
     bool compact_w4a16_en_ = false;
     bool sh_overlap_en_ = false;
@@ -2217,7 +2217,7 @@ class FlashFastRunner {
           first_expert_(rank * (kExperts / world)),
           expert_count_(kExperts / world),
           w4a16_en_(std::getenv("STRIX_F422_W4A16") == nullptr || std::atoi(std::getenv("STRIX_F422_W4A16")) != 0),
-          wy_en_(std::getenv("STRIX_F422_WY") != nullptr && std::atoi(std::getenv("STRIX_F422_WY")) != 0),
+          wy_en_(std::getenv("STRIX_F422_WY") == nullptr || std::atoi(std::getenv("STRIX_F422_WY")) != 0),
           dsa_wmma_en_(std::getenv("STRIX_F422_DSA_WMMA") == nullptr || std::atoi(std::getenv("STRIX_F422_DSA_WMMA")) != 0),
           compact_w4a16_en_(std::getenv("STRIX_F422_COMPACT_W4A16") != nullptr && std::atoi(std::getenv("STRIX_F422_COMPACT_W4A16")) != 0),
           sh_overlap_en_(std::getenv("STRIX_F422_SH_OVERLAP") != nullptr && std::atoi(std::getenv("STRIX_F422_SH_OVERLAP")) != 0),
@@ -3240,6 +3240,10 @@ class FlashFastRunner {
                                 bool sh_launched = sh_async;
                                 for (std::size_t off = 0; off < payload_bytes; off += max_chunk) {
                                     const std::size_t len = std::min(max_chunk, payload_bytes - off);
+                                    const std::size_t next_off = off + max_chunk;
+                                    if (next_off < payload_bytes) {
+                                        direct_->expect_next(std::min(max_chunk, payload_bytes - next_off), 0U);
+                                    }
                                     const dist::ExchangeIdentity eid{1ULL, direct_req_++, 0x46343232U, l};
                                     direct_->start(stream_, tx_bytes + off, len, eid);
                                     if (!sh_launched) {

@@ -99,110 +99,56 @@ __global__ __launch_bounds__(256) void gdp_wy_prep_kernel(
     __shared__ float s_qk[C * M];            // 3 KiB
     __shared__ float s_T[M * (M + 1)];       // 9.4 KiB (unit lower triangular inverse)
 
-    // 1. Compute conv1d + SiLU + L2 norm for all 16 tokens in this chunk.
-    //    Use 8 warps: each warp handles 2 tokens (t = wid, wid + 8).
-    //    Zero-pad rows t >= m_tok.
-    for (int t = int(wid); t < C; t += 8) {
-        const unsigned tok = first + unsigned(t);
-        const bool live = (unsigned(t) < m_tok);
-        float q_row[4];
-        float k_row[R][4];
-        float q_ss = 0.0f;
-        float k_ss[R] = {0.0f, 0.0f, 0.0f};
-        if (live) {
-            // Q: channels 0..127 (4 per lane)
-#pragma unroll
-            for (int p = 0; p < 4; ++p) {
-                const int ch_i = p * 32 + int(lane);
-                const int g_ch = int(h) * W + ch_i;
-                const float *tp = taps + g_ch * HIST;
-                float a = 0.0f;
-#pragma unroll
-                for (int u = 0; u < HIST; ++u) {
-                    const int src_t = int(tok) - (HIST - 1) + u;
-                    const float val = (src_t < 0)
-                        ? history[g_ch * HIST + (src_t + HIST)]
-                        : input[(std::size_t(src_t) * H + h) * W + ch_i];
-                    a = fmaf(val, tp[u], a);
-                }
+    // 1. Single-pass coalesced sliding-window conv1d + SiLU into LDS (reads each input row ONCE
+    //    instead of 4x redundantly, and reads each tap ONCE instead of 16x redundantly!).
+    //    256 threads cover W=704 channels in <=3 iterations, contiguous across lanes.
+    for (int ch_i = int(tid); ch_i < W; ch_i += 256) {
+        const int g_ch = int(h) * W + ch_i;
+        const float *tp = taps + g_ch * HIST;
+        const float t0 = tp[0];
+        const float t1 = tp[1];
+        const float t2 = tp[2];
+        const float t3 = tp[3];
+        auto load_src = [&](int src_t) -> float {
+            return (src_t < 0)
+                ? history[g_ch * HIST + (src_t + HIST)]
+                : input[(std::size_t(src_t) * H + h) * W + ch_i];
+        };
+        float h0 = load_src(int(first) - 3);
+        float h1 = load_src(int(first) - 2);
+        float h2 = load_src(int(first) - 1);
+        const bool is_q = (ch_i < K);
+        const bool is_k = (!is_q && ch_i < (1 + R) * K);
+        const int kr = is_k ? ((ch_i - K) / K) : 0;
+        const int kd = is_k ? ((ch_i - K) & (K - 1)) : 0;
+        const int vr = (!is_q && !is_k) ? ((ch_i - (1 + R) * K) / V) : 0;
+        const int vd = (!is_q && !is_k) ? ((ch_i - (1 + R) * K) & (V - 1)) : 0;
+        for (int t = 0; t < C; ++t) {
+            if (unsigned(t) < m_tok) {
+                const float h3 = input[(std::size_t(first + unsigned(t)) * H + h) * W + ch_i];
+                const float a = fmaf(h3, t3, fmaf(h2, t2, fmaf(h1, t1, h0 * t0)));
                 const float sv = a / (1.0f + expf(-a));
-                q_row[p] = sv;
-                q_ss = fmaf(sv, sv, q_ss);
-            }
-            const float q_inv = rsqrtf(warp_sum32(q_ss) + qk_eps);
-#pragma unroll
-            for (int p = 0; p < 4; ++p) {
-                const int ch_i = p * 32 + int(lane);
-                s_q[t * K + ch_i] = static_cast<_Float16>(q_row[p] * q_inv);
-            }
-
-            // K_r: r=0..2, channels (1+r)*128 .. (2+r)*128 - 1
-#pragma unroll
-            for (int r = 0; r < R; ++r) {
-#pragma unroll
-                for (int p = 0; p < 4; ++p) {
-                    const int ch_i = (1 + r) * K + p * 32 + int(lane);
-                    const int g_ch = int(h) * W + ch_i;
-                    const float *tp = taps + g_ch * HIST;
-                    float a = 0.0f;
-#pragma unroll
-                    for (int u = 0; u < HIST; ++u) {
-                        const int src_t = int(tok) - (HIST - 1) + u;
-                        const float val = (src_t < 0)
-                            ? history[g_ch * HIST + (src_t + HIST)]
-                            : input[(std::size_t(src_t) * H + h) * W + ch_i];
-                        a = fmaf(val, tp[u], a);
-                    }
-                    const float sv = a / (1.0f + expf(-a));
-                    k_row[r][p] = sv;
-                    k_ss[r] = fmaf(sv, sv, k_ss[r]);
+                if (is_q) {
+                    s_q[t * K + ch_i] = static_cast<_Float16>(sv);
+                } else if (is_k) {
+                    s_k[(t * R + kr) * K + kd] = static_cast<_Float16>(sv);
+                } else {
+                    s_v[(t * R + vr) * V + vd] = sv;
                 }
-                const float k_inv = rsqrtf(warp_sum32(k_ss[r]) + qk_eps);
-                const int m_idx = t * R + r;
-#pragma unroll
-                for (int p = 0; p < 4; ++p) {
-                    const int d_i = p * 32 + int(lane);
-                    s_k[m_idx * K + d_i] = static_cast<_Float16>(k_row[r][p] * k_inv);
+                h0 = h1; h1 = h2; h2 = h3;
+            } else {
+                if (is_q) {
+                    s_q[t * K + ch_i] = _Float16(0.0f);
+                } else if (is_k) {
+                    s_k[(t * R + kr) * K + kd] = _Float16(0.0f);
+                } else {
+                    s_v[(t * R + vr) * V + vd] = 0.0f;
                 }
-            }
-
-            // V_r: r=0..2, channels (1+R)*K + r*V .. +V-1 (2 per lane)
-#pragma unroll
-            for (int r = 0; r < R; ++r) {
-                const int m_idx = t * R + r;
-#pragma unroll
-                for (int p = 0; p < 2; ++p) {
-                    const int d_i = p * 32 + int(lane);
-                    const int ch_i = (1 + R) * K + r * V + d_i;
-                    const int g_ch = int(h) * W + ch_i;
-                    const float *tp = taps + g_ch * HIST;
-                    float a = 0.0f;
-#pragma unroll
-                    for (int u = 0; u < HIST; ++u) {
-                        const int src_t = int(tok) - (HIST - 1) + u;
-                        const float val = (src_t < 0)
-                            ? history[g_ch * HIST + (src_t + HIST)]
-                            : input[(std::size_t(src_t) * H + h) * W + ch_i];
-                        a = fmaf(val, tp[u], a);
-                    }
-                    s_v[m_idx * V + d_i] = a / (1.0f + expf(-a));
-                }
-            }
-        } else {
-#pragma unroll
-            for (int p = 0; p < 4; ++p) s_q[t * K + p * 32 + lane] = _Float16(0.0f);
-#pragma unroll
-            for (int r = 0; r < R; ++r) {
-                const int m_idx = t * R + r;
-#pragma unroll
-                for (int p = 0; p < 4; ++p) s_k[m_idx * K + p * 32 + lane] = _Float16(0.0f);
-#pragma unroll
-                for (int p = 0; p < 2; ++p) s_v[m_idx * V + p * 32 + lane] = 0.0f;
             }
         }
     }
 
-    // 2. Cumulative log-decay and sigmoid(beta) in warp 0
+    // 2. Cumulative log-decay and sigmoid(beta) in thread 0 (overlaps with step 1!)
     if (tid == 0) {
         const float exp_a_log = expf(log_a[h]);
         const float bias_h = bias[h];
@@ -222,6 +168,28 @@ __global__ __launch_bounds__(256) void gdp_wy_prep_kernel(
 #pragma unroll
                 for (int r = 0; r < R; ++r) s_beta[t * R + r] = 0.0f;
             }
+        }
+    }
+    __syncthreads();
+
+    // 2b. L2-normalize Q[16,128] and K[48,128] entirely in LDS (zero global loads!).
+    //     64 rows total across 8 warps => 8 rows per warp.
+    for (unsigned row = wid; row < (C + M); row += 8U) {
+        const unsigned t = (row < C) ? row : ((row - C) / R);
+        if (t >= m_tok) continue;
+        _Float16 *rp = (row < C) ? (s_q + row * K) : (s_k + (row - C) * K);
+        float vals[4];
+        float ss = 0.0f;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const float v = float(rp[p * 32 + lane]);
+            vals[p] = v;
+            ss = fmaf(v, v, ss);
+        }
+        const float inv = rsqrtf(warp_sum32(ss) + qk_eps);
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            rp[p * 32 + lane] = static_cast<_Float16>(vals[p] * inv);
         }
     }
     __syncthreads();
@@ -358,7 +326,8 @@ __global__ __launch_bounds__(256) void gdp_wy_prep_kernel(
     }
     __syncthreads();
 
-    // T10 = T11 * M10, T21 = T22 * M21
+    // T10 = T11 * M10 -> write directly to s_T[16..31, 0..15].
+    // T21 = T22 * M21 -> stage in s_kk[3 * 256] so we do NOT clobber (-L21) in s_T[32..47, 16..31] before M20!
     for (unsigned idx = tid; idx < 2U * 256U; idx += 256U) {
         const unsigned blk = idx >> 8;     // 0: T10, 1: T21
         const unsigned r = (idx >> 4) & 15U;
@@ -370,11 +339,15 @@ __global__ __launch_bounds__(256) void gdp_wy_prep_kernel(
         for (unsigned k = 0; k <= r; ++k) {
             acc = fmaf(s_T[(tr + r) * (M + 1) + (tr + k)], s_kk[blk * 256U + k * 16U + c], acc);
         }
-        s_T[(tr + r) * (M + 1) + (tc + c)] = acc;
+        if (blk == 0U) {
+            s_T[(tr + r) * (M + 1) + (tc + c)] = acc;
+        } else {
+            s_kk[3U * 256U + r * 16U + c] = acc;
+        }
     }
     __syncthreads();
 
-    // M20 += (-L21) * T10 -> reuse s_kk[2 * 256]
+    // M20 += (-L21) * T10 -> reuse s_kk[2 * 256] (s_T[32..47, 16..31] still holds -L21!)
     for (unsigned idx = tid; idx < 256U; idx += 256U) {
         const unsigned r = idx >> 4;
         const unsigned c = idx & 15U;
@@ -387,7 +360,7 @@ __global__ __launch_bounds__(256) void gdp_wy_prep_kernel(
     }
     __syncthreads();
 
-    // T20 = T22 * M20
+    // Now safe to write T21 -> s_T[32..47, 16..31] and T20 = T22 * M20 -> s_T[32..47, 0..15]
     for (unsigned idx = tid; idx < 256U; idx += 256U) {
         const unsigned r = idx >> 4;
         const unsigned c = idx & 15U;
@@ -397,6 +370,7 @@ __global__ __launch_bounds__(256) void gdp_wy_prep_kernel(
             acc = fmaf(s_T[(32U + r) * (M + 1) + (32U + k)], s_kk[2U * 256U + k * 16U + c], acc);
         }
         s_T[(32U + r) * (M + 1) + c] = acc;
+        s_T[(32U + r) * (M + 1) + (16U + c)] = s_kk[3U * 256U + r * 16U + c];
     }
     __syncthreads();
 
