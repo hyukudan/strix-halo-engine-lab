@@ -110,6 +110,7 @@ struct CompactLayerView {
     Geometry geom;
     const ExpertMeta* meta = nullptr;     // [E]
     const std::uint16_t* alive_idx = nullptr; // [total_padded] original neuron index j in [0, H)
+    const std::uint8_t* alive_grp = nullptr;  // [total_padded] precomputed alive_idx[k] / group_size
     const std::uint8_t* w1_w = nullptr;   // per expert: [padded_count, L/2]
     const std::uint8_t* w1_s = nullptr;   // per expert: [padded_count, L/G]
     const std::uint8_t* w2_w = nullptr;   // per expert: [L, padded_count/2]

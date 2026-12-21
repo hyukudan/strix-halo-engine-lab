@@ -880,6 +880,9 @@ int main(int argc, char **argv) try {
             wait.print_receipt = true;
             opened = dist::open_pair(pair_spec(pair_peer, rank), std::uint32_t(rank), wait);
             plink = std::make_unique<flash_fast::PartialLink>(*opened.host, rank, flash_fast::kLatent);
+            fast_model.set_argmax_reduce([&](unsigned *ids, float *vals, unsigned n) {
+                if (plink) plink->exchange_argmax_batch(ids, vals, n);
+            });
             std::cerr << "EP2 fast rank " << rank << " of 2 over " << opened.host->name()
                       << ", experts " << rank * 256U << ".." << rank * 256U + 255U << "\n";
         }
