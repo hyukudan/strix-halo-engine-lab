@@ -888,7 +888,16 @@ int main(int argc, char **argv) try {
             if (plink) plink->exchange_and_add(r_ids, partial);
         };
         auto exchange_batch_fn = [&](std::span<const unsigned> r_ids, float *partial, std::size_t n_floats) {
-            if (plink) plink->exchange_and_add_batch(r_ids, partial, n_floats);
+            if (!plink) return;
+            constexpr std::size_t kBf16Tag = std::size_t(1) << 63;
+            if (n_floats & kBf16Tag) {
+                plink->exchange_bf16_raw(r_ids,
+                                         reinterpret_cast<const std::uint16_t *>(partial),
+                                         fast_model.pf_ep_rx_bf16_ptr(),
+                                         n_floats & ~kBf16Tag);
+            } else {
+                plink->exchange_and_add_batch(r_ids, partial, n_floats);
+            }
         };
 #else
         auto exchange_fn = [&](std::span<const unsigned>, float *) {};
@@ -967,6 +976,7 @@ int main(int argc, char **argv) try {
         }
         const double dec_sec = std::chrono::duration<double>(FastClock::now() - dec_t0).count();
         fast_model.print_prof("decode");
+        fast_model.print_mtp_prof();
         const unsigned gen_n = output.size() > 1 ? unsigned(output.size() - 1) : 0U;
 
         if (stats) {

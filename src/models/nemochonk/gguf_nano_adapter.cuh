@@ -394,25 +394,27 @@ __global__ void dequant_q8_0_soa_to_bf16_kernel(const std::int8_t *__restrict__ 
         o[j] = f32_to_bf16_rne(d * float(c[j]));
 }
 
+// Coalesced BF16 dequant: 1 thread per uint32_t (8 nibbles -> 1 uint4 = 16B store).
+// Launch with grid = (n_groups * 8 + 255) / 256, block = 256.
 __global__ void dequant_iu4_g64_soa_to_bf16_kernel(const std::uint8_t *__restrict__ packed,
                                                    const std::uint16_t *__restrict__ scales,
                                                    std::uint16_t *__restrict__ dst,
                                                    size_t n_groups) {
-    const size_t g = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (g >= n_groups) return;
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n_groups * 8U) return;
+    const size_t g = i >> 3U;
     const float d = strix::core::onfly::f16_bits_to_f32(scales[g]);
-    const std::uint8_t *p = packed + g * 32U;
-    std::uint16_t *o = dst + g * 64U;
-#pragma unroll
-    for (unsigned j = 0; j < 32U; ++j) {
-        const unsigned byte = p[j];
-        const int lo = int(byte & 15U);
-        const int hi = int((byte >> 4U) & 15U);
-        const float q0 = float(lo < 8 ? lo : lo - 16);
-        const float q1 = float(hi < 8 ? hi : hi - 16);
-        o[2U * j] = f32_to_bf16_rne(d * q0);
-        o[2U * j + 1U] = f32_to_bf16_rne(d * q1);
-    }
+    const std::uint32_t w = reinterpret_cast<const std::uint32_t *>(packed)[i];
+    auto q2b = [&](unsigned shift) -> std::uint32_t {
+        const unsigned lo = (w >> shift) & 15U;
+        const unsigned hi = (w >> (shift + 4U)) & 15U;
+        const float q0 = float(lo < 8U ? int(lo) : int(lo) - 16);
+        const float q1 = float(hi < 8U ? int(hi) : int(hi) - 16);
+        return std::uint32_t(f32_to_bf16_rne(d * q0)) |
+               (std::uint32_t(f32_to_bf16_rne(d * q1)) << 16U);
+    };
+    const uint4 out = make_uint4(q2b(0U), q2b(8U), q2b(16U), q2b(24U));
+    reinterpret_cast<uint4 *>(dst)[i] = out;
 }
 
 __device__ __forceinline__ float dot_i8x4_f4(std::uint32_t packed, float4 xv) {
