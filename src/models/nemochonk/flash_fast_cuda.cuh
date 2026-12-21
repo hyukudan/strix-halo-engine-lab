@@ -484,6 +484,65 @@ __global__ void matvec_iu4_g64_kernel(const std::uint8_t *__restrict__ Wq,
         Y[r] = apply_sq_clamp(sum, clamp);
 }
 
+template <int RPB = 4, int TM = 4>
+__global__ void matmat_iu4_g64_small_kernel(const std::uint8_t *__restrict__ Wq,
+                                            const std::uint32_t *__restrict__ Wdm,
+                                            const float *__restrict__ X,
+                                            float *__restrict__ Y,
+                                            unsigned k, unsigned rows, float clamp) {
+    const unsigned wid = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned r = blockIdx.x * RPB + wid;
+    if (r >= rows) return;
+    const unsigned n_grp = k >> 6U;
+    const uint4 *q4 = reinterpret_cast<const uint4 *>(Wq + std::size_t(r) * (n_grp * 32U));
+    const std::uint32_t *row_dm = Wdm + std::size_t(r) * n_grp;
+    float sum[TM];
+#pragma unroll
+    for (int t = 0; t < TM; ++t) sum[t] = 0.0f;
+    for (unsigned g = lane; g < n_grp; g += 32U) {
+        const std::uint32_t dm = __ldg(row_dm + g);
+        const float lo = bf16_lo(dm);
+        const float sc = bf16_hi(dm);
+        const uint4 w0 = __ldg(q4 + (g << 1U));
+        const uint4 w1 = __ldg(q4 + (g << 1U) + 1U);
+        const unsigned xb = g << 4U; // 64 floats = 16 float4
+#pragma unroll
+        for (int t = 0; t < TM; ++t) {
+            const float4 *x4 = reinterpret_cast<const float4 *>(X + std::size_t(t) * k);
+            float qx = 0.0f, sx = 0.0f;
+            auto acc_u32 = [&](std::uint32_t u, unsigned off) {
+                const float4 a = __ldg(x4 + xb + off);
+                const float4 b = __ldg(x4 + xb + off + 1U);
+                sx += a.x + a.y + a.z + a.w + b.x + b.y + b.z + b.w;
+                qx = fmaf(float(u & 0xFU), a.x, qx);
+                qx = fmaf(float((u >> 4U) & 0xFU), a.y, qx);
+                qx = fmaf(float((u >> 8U) & 0xFU), a.z, qx);
+                qx = fmaf(float((u >> 12U) & 0xFU), a.w, qx);
+                qx = fmaf(float((u >> 16U) & 0xFU), b.x, qx);
+                qx = fmaf(float((u >> 20U) & 0xFU), b.y, qx);
+                qx = fmaf(float((u >> 24U) & 0xFU), b.z, qx);
+                qx = fmaf(float((u >> 28U) & 0xFU), b.w, qx);
+            };
+            acc_u32(w0.x, 0U);
+            acc_u32(w0.y, 2U);
+            acc_u32(w0.z, 4U);
+            acc_u32(w0.w, 6U);
+            acc_u32(w1.x, 8U);
+            acc_u32(w1.y, 10U);
+            acc_u32(w1.z, 12U);
+            acc_u32(w1.w, 14U);
+            sum[t] = fmaf(lo, sx, fmaf(sc, qx, sum[t]));
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < TM; ++t) {
+        const float v = warp_sum32(sum[t]);
+        if (lane == 0)
+            Y[std::size_t(t) * rows + r] = apply_sq_clamp(v, clamp);
+    }
+}
+
 template <int RPB = 4>
 __global__ void lm_head_argmax_iu4_g64_s1(const std::uint8_t *__restrict__ Wq,
                                           const std::uint32_t *__restrict__ Wdm,
@@ -1333,16 +1392,26 @@ __global__ void dsa_attend_causal_batch_h4_kernel(const std::uint8_t *__restrict
         peak[tid] = rmax[tid][0];
     __syncthreads();
 
-    if (tid < kDsaDim) {
+    {
         const float pk0 = peak[0], pk1 = peak[1], pk2 = peak[2], pk3 = peak[3];
+        for (unsigned p = tid; p < n; p += blockDim.x) {
+            s0[p] = expf(s0[p] - pk0);
+            s1[p] = expf(s1[p] - pk1);
+            s2[p] = expf(s2[p] - pk2);
+            s3[p] = expf(s3[p] - pk3);
+        }
+    }
+    __syncthreads();
+
+    if (tid < kDsaDim) {
         float tot0 = 0.0f, tot1 = 0.0f, tot2 = 0.0f, tot3 = 0.0f;
         float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
         const unsigned sc_off = 2U + (tid >> 7);
         for (unsigned p = 0; p < n; ++p) {
-            const float w0 = expf(s0[p] - pk0);
-            const float w1 = expf(s1[p] - pk1);
-            const float w2 = expf(s2[p] - pk2);
-            const float w3 = expf(s3[p] - pk3);
+            const float w0 = s0[p];
+            const float w1 = s1[p];
+            const float w2 = s2[p];
+            const float w3 = s3[p];
             tot0 += w0;
             tot1 += w1;
             tot2 += w2;
@@ -1802,16 +1871,26 @@ __global__ __launch_bounds__(256) void dsa_attend_selected_batch_h4_kernel(
         peak[tid] = rmax[tid][0];
     __syncthreads();
 
-    if (tid < kDsaDim) {
+    {
         const float pk0 = peak[0], pk1 = peak[1], pk2 = peak[2], pk3 = peak[3];
+        for (unsigned s = tid; s < n_sel; s += blockDim.x) {
+            s0[s] = expf(s0[s] - pk0);
+            s1[s] = expf(s1[s] - pk1);
+            s2[s] = expf(s2[s] - pk2);
+            s3[s] = expf(s3[s] - pk3);
+        }
+    }
+    __syncthreads();
+
+    if (tid < kDsaDim) {
         float tot0 = 0.0f, tot1 = 0.0f, tot2 = 0.0f, tot3 = 0.0f;
         float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
         const unsigned sc_off = 2U + (tid >> 7);
         for (unsigned s = 0; s < n_sel; ++s) {
-            const float w0 = expf(s0[s] - pk0);
-            const float w1 = expf(s1[s] - pk1);
-            const float w2 = expf(s2[s] - pk2);
-            const float w3 = expf(s3[s] - pk3);
+            const float w0 = s0[s];
+            const float w1 = s1[s];
+            const float w2 = s2[s];
+            const float w3 = s3[s];
             tot0 += w0;
             tot1 += w1;
             tot2 += w2;
@@ -2416,6 +2495,19 @@ class FlashFastCudaRunner {
             } else {
                 matvec_bf16_kernel<4><<<blocks, 128, 0, stream_>>>(W.w.ptr, X, Y, W.cols, W.rows, clamp);
             }
+            return;
+        }
+        if (W.is_iu4 && T >= 2U && T <= 4U) {
+            const unsigned blocks = (W.rows + 3U) / 4U;
+            if (T == 2U)
+                matmat_iu4_g64_small_kernel<4, 2><<<blocks, 128, 0, stream_>>>(
+                    W.iu4_q.ptr, W.iu4_dm.ptr, X, Y, W.cols, W.rows, clamp);
+            else if (T == 3U)
+                matmat_iu4_g64_small_kernel<4, 3><<<blocks, 128, 0, stream_>>>(
+                    W.iu4_q.ptr, W.iu4_dm.ptr, X, Y, W.cols, W.rows, clamp);
+            else
+                matmat_iu4_g64_small_kernel<4, 4><<<blocks, 128, 0, stream_>>>(
+                    W.iu4_q.ptr, W.iu4_dm.ptr, X, Y, W.cols, W.rows, clamp);
             return;
         }
         const std::size_t x_n = std::size_t(T) * W.cols;
@@ -3107,7 +3199,7 @@ class FlashFastCudaRunner {
         const std::size_t kv_bpt = std::size_t(dsa_layers_) * (2U * kDsaDim + 4U * 4U + kDsaIdxDim + 4U);
         std::cerr << "prof[" << tag << "] ts_wait=" << prof_ts_wait_s_
                   << "s moe_gpu=" << prof_moe_gpu_s_
-                  << "s moe_host=" << prof_moe_host_s_
+                  << "s moe_sync=" << prof_moe_host_s_
                   << "s (sync=" << prof_mh_sync_s_
                   << "s bkt=" << prof_mh_bucket_s_
                   << "s h2d=" << prof_mh_h2d_s_
@@ -3245,12 +3337,6 @@ class FlashFastCudaRunner {
             }
             if (L.dsa)
                 L.dsa->used -= (total - kept);
-        }
-        // Free temporary BF16 upload staging buffer after all dense/head weights are quantized.
-        d_stage_bf16_.release();
-        if (dense_iu4_) {
-            d_dense_w_bf16_.alloc(std::size_t(22528U) * kD);
-            dense_bytes_ += d_dense_w_bf16_.count * sizeof(__nv_bfloat16);
         }
         gpu::check(cudaStreamSynchronize(stream_));
     }
