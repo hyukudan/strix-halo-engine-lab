@@ -632,8 +632,15 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         m.native->hint_window({m.token_pinned.p, R});
     }
     std::unique_lock<std::mutex> pass_lock;
+    bool speculative_pass = false;
+    for (const auto& g : segments) {
+        if (g.count > 1U) {
+            speculative_pass = true;
+            break;
+        }
+    }
     if (m.native && m.options.allow_graphs && !tail && !front_cut && !tr && !m.options.layer_timing && !run_ahead_step)
-        pass_lock = m.native->prepare_pass(R);
+        pass_lock = m.native->prepare_pass(R, speculative_pass);
     const bool native_pass = pass_lock.owns_lock();
     const auto& segment = segments.front();
     // The prediction ABI requires an exact promise before the export.
@@ -641,10 +648,10 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     // a warm layer L never suppresses lookahead for a cold layer L+1.
     std::array<unsigned, 40> probe{};
     bool cold_pass = false;
-    if (native_pass && segments.size() == 1 && !m.shexp_tp) {
+    if (native_pass && !m.distributed() && segments.size() == 1 && !m.shexp_tp) {
         for (unsigned l = 0; l + 1U < probe.size(); ++l) {
             const auto misses = m.native->last_misses(l + 1U);
-            if (misses < 1 || m.model.layers[l + 1].engram) continue;
+            if (misses < 2 || m.model.layers[l + 1].engram) continue;
             probe[l] = misses >= 4 && segment.position >= 16 && m.trellis_attn.empty() && m.hybrid_scratch.p == nullptr ? 2U : 1U;
             cold_pass = true;
         }

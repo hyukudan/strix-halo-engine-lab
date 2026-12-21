@@ -124,6 +124,7 @@ struct HipTierSite::State {
     std::vector<std::uint8_t> deferred_resident;
     unsigned pass_row_capacity = 0;
     unsigned pass_rows = 1;
+    bool pass_speculative = false;
     ts_dg_stats before{};
     unsigned long long passes = 0, launches = 0, cold = 0, probes = 0;
     ::strix::tier::Protection protection;
@@ -1087,20 +1088,21 @@ spec::ExpertWindow HipTierSite::price() const {
     }
     return price;
 }
-std::unique_lock<std::mutex> HipTierSite::prepare_pass(unsigned rows) {
+std::unique_lock<std::mutex> HipTierSite::prepare_pass(unsigned rows, bool speculative) {
     auto& s = *state_;
     if (!s.mailbox || !rows || rows > s.pass_row_capacity || rows * top_k > s.ids_per_part) return {};
     std::unique_lock lock(s.boundary);
     if (s.held != layers || s.staged != layers || s.prompt_pending != layers || s.loading.valid()) return {};
     for (unsigned l = 0; l < layers; ++l) s.release_warm(l);
     s.pass_rows = rows;
+    s.pass_speculative = speculative;
     return lock;
 }
 
 void HipTierSite::begin_pass() {
     auto& s = *state_;
     require_ts(ts_stats_dg(s.ctx.get(), &s.before));
-    if (s.deferred_admit.enabled() && s.deferred_admit.begin_pass(s.ctx.get(), s.pass_rows))
+    if (s.deferred_admit.enabled() && s.deferred_admit.begin_pass(s.ctx.get(), s.pass_rows, s.pass_speculative))
         s.snapshot_residents(s.deferred_resident);
     require_ts(ts_begin(s.ctx.get(), nullptr, 0));
     s.hint_pending = false;
