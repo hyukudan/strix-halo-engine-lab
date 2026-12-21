@@ -18,6 +18,7 @@
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "core/f16_dense_iu4.hpp"
 #include "core/f16_dense_tall.hpp"
+#include "core/iu4a4_dense.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/moe/ragged_compact.hpp"
 
@@ -536,25 +537,55 @@ template <unsigned Waves> struct PlanarMxfp4Cols {
         for (unsigned q = 0; q < 8U; ++q) asm volatile("" : "+v"(r.w[q]));
         const bool f0 = (r.s0 >= 115U && r.s0 <= 139U);
         const bool f1 = (r.s1 >= 115U && r.s1 <= 139U);
-        const std::uint32_t sh0 = f0 ? std::uint32_t((r.s0 - 112U) << 10U) : 0U;
-        const std::uint32_t sh1 = f1 ? std::uint32_t((r.s1 - 112U) << 10U) : 0U;
-        const Half2 s2_0 = __builtin_bit_cast(Half2, sh0 | (sh0 << 16U));
-        const Half2 s2_1 = __builtin_bit_cast(Half2, sh1 | (sh1 << 16U));
-        const float sc0 = f0 ? 0.0f : w4_e8m0_half(r.s0);
-        const float sc1 = f1 ? 0.0f : w4_e8m0_half(r.s1);
+        if (f0) {
+            const std::uint32_t sh0 = std::uint32_t((r.s0 - 112U) << 10U);
+            const Half2 s2_0 = __builtin_bit_cast(Half2, sh0 | (sh0 << 16U));
 #pragma unroll
-        for (unsigned q = 0; q < 4U; ++q) {
-            U4 h;
+            for (unsigned q = 0; q < 4U; ++q) {
+                U4 h;
 #pragma unroll
-            for (unsigned p = 0; p < 4U; ++p) h[p] = w4_mxfp4_pair_f16_fast(r.w[q], p, s2_0, sc0, f0);
-            nb[q] = h;
+                for (unsigned p = 0; p < 4U; ++p) {
+                    const std::uint32_t t = r.w[q] >> (8U * p);
+                    const std::uint32_t bits = std::uint32_t(w4_e2m1_f16_bits(t & 0xFU)) |
+                                               (std::uint32_t(w4_e2m1_f16_bits((t >> 4U) & 0xFU)) << 16U);
+                    h[p] = __builtin_bit_cast(std::uint32_t, __builtin_bit_cast(Half2, bits) * s2_0);
+                }
+                nb[q] = h;
+            }
+        } else {
+            const float sc0 = w4_e8m0_half(r.s0);
+#pragma unroll
+            for (unsigned q = 0; q < 4U; ++q) {
+                U4 h;
+#pragma unroll
+                for (unsigned p = 0; p < 4U; ++p) h[p] = w4_mxfp4_pair_f16(r.w[q], p, sc0);
+                nb[q] = h;
+            }
         }
+        if (f1) {
+            const std::uint32_t sh1 = std::uint32_t((r.s1 - 112U) << 10U);
+            const Half2 s2_1 = __builtin_bit_cast(Half2, sh1 | (sh1 << 16U));
 #pragma unroll
-        for (unsigned q = 4; q < 8U; ++q) {
-            U4 h;
+            for (unsigned q = 4; q < 8U; ++q) {
+                U4 h;
 #pragma unroll
-            for (unsigned p = 0; p < 4U; ++p) h[p] = w4_mxfp4_pair_f16_fast(r.w[q], p, s2_1, sc1, f1);
-            nb[q] = h;
+                for (unsigned p = 0; p < 4U; ++p) {
+                    const std::uint32_t t = r.w[q] >> (8U * p);
+                    const std::uint32_t bits = std::uint32_t(w4_e2m1_f16_bits(t & 0xFU)) |
+                                               (std::uint32_t(w4_e2m1_f16_bits((t >> 4U) & 0xFU)) << 16U);
+                    h[p] = __builtin_bit_cast(std::uint32_t, __builtin_bit_cast(Half2, bits) * s2_1);
+                }
+                nb[q] = h;
+            }
+        } else {
+            const float sc1 = w4_e8m0_half(r.s1);
+#pragma unroll
+            for (unsigned q = 4; q < 8U; ++q) {
+                U4 h;
+#pragma unroll
+                for (unsigned p = 0; p < 4U; ++p) h[p] = w4_mxfp4_pair_f16(r.w[q], p, sc1);
+                nb[q] = h;
+            }
         }
     }
     __device__ __forceinline__ void stage(unsigned tile, unsigned col, unsigned unit, U4 *nb) const {
@@ -604,6 +635,29 @@ inline void enqueue_planar_moe_w1_w2_x16(
             const unsigned cols = (latent / 16U + 3U) / 4U;
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (planar_w2_x16_kernel<4U, W>), dim3(cols, gx), dim3(32U * W), 0, stream, v2, h_x16, moe_mixed, tok_idx, tok_wts, routed_scale);
         }
+    } else if (cnt >= 256U) {
+        constexpr unsigned W = 16U;
+        const unsigned gx = (cnt + 16U * W - 1U) / (16U * W);
+        {
+            PlanarMxfp4View v1{w1_w, w1_s, latent, hidden, hidden, cnt, hidden, 0U};
+            const f16t::Plan pl = f16t::plan(hidden / 16U, cnt, true);
+            v1.tile0 = 0U;
+            if (pl.full) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (planar_w1_x16_kernel<16U, W>), dim3(pl.full, gx), dim3(32U * W), 0, stream, v1, z_x16, h_x16, clamp);
+            v1.tile0 = 16U * pl.full;
+            if (pl.tc == 1U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (planar_w1_x16_kernel<1U, W>), dim3(pl.gy, gx), dim3(32U * W), 0, stream, v1, z_x16, h_x16, clamp);
+            if (pl.tc == 2U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (planar_w1_x16_kernel<2U, W>), dim3(pl.gy, gx), dim3(32U * W), 0, stream, v1, z_x16, h_x16, clamp);
+            if (pl.tc == 4U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (planar_w1_x16_kernel<4U, W>), dim3(pl.gy, gx), dim3(32U * W), 0, stream, v1, z_x16, h_x16, clamp);
+        }
+        {
+            PlanarMxfp4View v2{w2_w, w2_s, hidden, latent, latent, cnt, latent, 0U};
+            const f16t::Plan pl = f16t::plan(latent / 16U, cnt, true);
+            v2.tile0 = 0U;
+            if (pl.full) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (planar_w2_x16_kernel<16U, W>), dim3(pl.full, gx), dim3(32U * W), 0, stream, v2, h_x16, moe_mixed, tok_idx, tok_wts, routed_scale);
+            v2.tile0 = 16U * pl.full;
+            if (pl.tc == 1U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (planar_w2_x16_kernel<1U, W>), dim3(pl.gy, gx), dim3(32U * W), 0, stream, v2, h_x16, moe_mixed, tok_idx, tok_wts, routed_scale);
+            if (pl.tc == 2U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (planar_w2_x16_kernel<2U, W>), dim3(pl.gy, gx), dim3(32U * W), 0, stream, v2, h_x16, moe_mixed, tok_idx, tok_wts, routed_scale);
+            if (pl.tc == 4U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (planar_w2_x16_kernel<4U, W>), dim3(pl.gy, gx), dim3(32U * W), 0, stream, v2, h_x16, moe_mixed, tok_idx, tok_wts, routed_scale);
+        }
     } else {
         constexpr unsigned W = 8U;
         const unsigned gx = (cnt + 16U * W - 1U) / (16U * W);
@@ -628,6 +682,90 @@ inline void enqueue_planar_moe_w1_w2_x16(
             if (pl.tc == 4U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (planar_w2_x16_kernel<4U, W>), dim3(pl.gy, gx), dim3(32U * W), 0, stream, v2, h_x16, moe_mixed, tok_idx, tok_wts, routed_scale);
         }
     }
+}
+
+// ============================================================================
+// 3b. Opt-in on-the-fly rotated IU4A4 (v_wmma_i32_16x16x16_iu4, 118.8 TOPS)
+//     for Planar MXFP4+E8M0 routed MoE experts (zero extra persistent VRAM!).
+//     Reuses strix::core::iu4a4_rot & strix::core::iu4a4_dense directly.
+// ============================================================================
+namespace iu4d = strix::core::iu4a4_dense;
+namespace iu4r = strix::core::iu4a4_rot;
+
+struct PlanarMxfp4RotSource {
+    const std::uint8_t *weight; // [n][in/2] MXFP4 nibbles (lo = even k, hi = odd k)
+    const std::uint8_t *scale;  // [n][in/32] E8M0 bytes
+    unsigned in;
+    __device__ __forceinline__ float requantise(unsigned col, unsigned b, unsigned n, std::uint8_t *dst) const {
+        const unsigned k0 = b * iu4r::kBlock;
+        const std::uint8_t *w_row = weight + std::size_t(col) * (in >> 1) + (k0 >> 1);
+        const std::uint8_t *s_row = scale + std::size_t(col) * (in >> 5) + (k0 >> 5);
+        float sc[4];
+#pragma unroll
+        for (unsigned g = 0; g < 4U; ++g) sc[g] = w4_e8m0_half(s_row[g]);
+        const auto value = [&](unsigned i) -> float {
+            const std::uint8_t byte = w_row[i >> 1];
+            const unsigned nib = (i & 1U) ? (byte >> 4U) : (byte & 0xFU);
+            return w4_e2m1_2x(nib) * sc[i >> 5];
+        };
+        return iu4r::requantise_values(value, b, col, n, dst);
+    }
+};
+
+// Caller guarantees `scratch` is 256B-aligned and holds >=
+//   align256(w1_code + w1_step + w2_code + w2_step + act_z + act_h) bytes.
+//   (For kLatent=1536, kHidden=7168, weights total 11.16 MiB — fits easily in d_pf_w_bf16_!)
+inline void enqueue_planar_moe_w1_w2_iu4a4(
+    const std::uint8_t *w1_w, const std::uint8_t *w1_s,
+    const std::uint8_t *w2_w, const std::uint8_t *w2_s,
+    const float *z_gather, float *h_f32, float *moe_mixed,
+    std::uint8_t *scratch,
+    const unsigned *tok_idx, const float *tok_wts,
+    unsigned cnt, unsigned latent, unsigned hidden,
+    float clamp, float routed_scale, hipStream_t stream) {
+    auto align256 = [](std::size_t n) { return (n + 255U) & ~std::size_t{255U}; };
+    std::size_t off = 0U;
+    auto take = [&](std::size_t bytes) -> std::uint8_t * {
+        std::uint8_t *p = scratch + off;
+        off += align256(bytes);
+        return p;
+    };
+
+    auto *w1_codes = take(iu4d::weight_code_bytes(latent, hidden));
+    auto *w1_steps = reinterpret_cast<float *>(take(iu4d::weight_step_bytes(latent, hidden)));
+    auto *w2_codes = take(iu4d::weight_code_bytes(hidden, latent));
+    auto *w2_steps = reinterpret_cast<float *>(take(iu4d::weight_step_bytes(hidden, latent)));
+
+    const iu4d::Act act_z{
+        take(iu4d::act_code_bytes(cnt, latent)),
+        reinterpret_cast<std::uint32_t *>(take(iu4d::act_u_bytes(cnt, latent))),
+        reinterpret_cast<float *>(take(iu4d::act_base_bytes(cnt))),
+        cnt, latent,
+    };
+    const iu4d::Act act_h{
+        take(iu4d::act_code_bytes(cnt, hidden)),
+        reinterpret_cast<std::uint32_t *>(take(iu4d::act_u_bytes(cnt, hidden))),
+        reinterpret_cast<float *>(take(iu4d::act_base_bytes(cnt))),
+        cnt, hidden,
+    };
+
+    // 1. On-the-fly FWHT-128 requant of W1 and W2 + activation Z
+    iu4d::enqueue_requantise_source(PlanarMxfp4RotSource{w1_w, w1_s, latent}, latent, hidden, w1_codes, w1_steps, stream);
+    iu4d::enqueue_quantise(z_gather, latent, act_z, stream);
+    iu4d::enqueue_requantise_source(PlanarMxfp4RotSource{w2_w, w2_s, hidden}, hidden, latent, w2_codes, w2_steps, stream);
+
+    // 2. W1: v_wmma_i32_16x16x16_iu4 with fused clamp_relu2 epilogue -> h_f32 [cnt, hidden]
+    const iu4d::Weights iw1{w1_codes, w1_steps, latent, hidden};
+    iu4d::enqueue_gemm(iw1, act_z, iu4d::OutCols{h_f32, hidden, hidden / 16U}, stream,
+                       ClampRelu2Store{h_f32, hidden, 0U, hidden, clamp});
+
+    // 3. Quantise activated H [cnt, hidden] -> rotated IU4
+    iu4d::enqueue_quantise(h_f32, hidden, act_h, stream);
+
+    // 4. W2: v_wmma_i32_16x16x16_iu4 with fused weighted scatter-add epilogue -> moe_mixed
+    const iu4d::Weights iw2{w2_codes, w2_steps, hidden, latent};
+    iu4d::enqueue_gemm(iw2, act_h, iu4d::OutCols{nullptr, latent, latent / 16U}, stream,
+                       WeightedScatterAddStore{moe_mixed, tok_idx, tok_wts, latent, 0U, latent, routed_scale});
 }
 
 // ============================================================================
@@ -671,25 +809,55 @@ template <unsigned Waves> struct CompactW1Mxfp4Cols {
         for (unsigned q = 0; q < 8U; ++q) asm volatile("" : "+v"(r.w[q]));
         const bool f0 = (r.s0 >= 115U && r.s0 <= 139U);
         const bool f1 = (r.s1 >= 115U && r.s1 <= 139U);
-        const std::uint32_t sh0 = f0 ? std::uint32_t((r.s0 - 112U) << 10U) : 0U;
-        const std::uint32_t sh1 = f1 ? std::uint32_t((r.s1 - 112U) << 10U) : 0U;
-        const Half2 s2_0 = __builtin_bit_cast(Half2, sh0 | (sh0 << 16U));
-        const Half2 s2_1 = __builtin_bit_cast(Half2, sh1 | (sh1 << 16U));
-        const float sc0 = f0 ? 0.0f : w4_e8m0_half(r.s0);
-        const float sc1 = f1 ? 0.0f : w4_e8m0_half(r.s1);
+        if (f0) {
+            const std::uint32_t sh0 = std::uint32_t((r.s0 - 112U) << 10U);
+            const Half2 s2_0 = __builtin_bit_cast(Half2, sh0 | (sh0 << 16U));
 #pragma unroll
-        for (unsigned q = 0; q < 4U; ++q) {
-            U4 h;
+            for (unsigned q = 0; q < 4U; ++q) {
+                U4 h;
 #pragma unroll
-            for (unsigned p = 0; p < 4U; ++p) h[p] = w4_mxfp4_pair_f16_fast(r.w[q], p, s2_0, sc0, f0);
-            nb[q] = h;
+                for (unsigned p = 0; p < 4U; ++p) {
+                    const std::uint32_t t = r.w[q] >> (8U * p);
+                    const std::uint32_t bits = std::uint32_t(w4_e2m1_f16_bits(t & 0xFU)) |
+                                               (std::uint32_t(w4_e2m1_f16_bits((t >> 4U) & 0xFU)) << 16U);
+                    h[p] = __builtin_bit_cast(std::uint32_t, __builtin_bit_cast(Half2, bits) * s2_0);
+                }
+                nb[q] = h;
+            }
+        } else {
+            const float sc0 = w4_e8m0_half(r.s0);
+#pragma unroll
+            for (unsigned q = 0; q < 4U; ++q) {
+                U4 h;
+#pragma unroll
+                for (unsigned p = 0; p < 4U; ++p) h[p] = w4_mxfp4_pair_f16(r.w[q], p, sc0);
+                nb[q] = h;
+            }
         }
+        if (f1) {
+            const std::uint32_t sh1 = std::uint32_t((r.s1 - 112U) << 10U);
+            const Half2 s2_1 = __builtin_bit_cast(Half2, sh1 | (sh1 << 16U));
 #pragma unroll
-        for (unsigned q = 4; q < 8U; ++q) {
-            U4 h;
+            for (unsigned q = 4; q < 8U; ++q) {
+                U4 h;
 #pragma unroll
-            for (unsigned p = 0; p < 4U; ++p) h[p] = w4_mxfp4_pair_f16_fast(r.w[q], p, s2_1, sc1, f1);
-            nb[q] = h;
+                for (unsigned p = 0; p < 4U; ++p) {
+                    const std::uint32_t t = r.w[q] >> (8U * p);
+                    const std::uint32_t bits = std::uint32_t(w4_e2m1_f16_bits(t & 0xFU)) |
+                                               (std::uint32_t(w4_e2m1_f16_bits((t >> 4U) & 0xFU)) << 16U);
+                    h[p] = __builtin_bit_cast(std::uint32_t, __builtin_bit_cast(Half2, bits) * s2_1);
+                }
+                nb[q] = h;
+            }
+        } else {
+            const float sc1 = w4_e8m0_half(r.s1);
+#pragma unroll
+            for (unsigned q = 4; q < 8U; ++q) {
+                U4 h;
+#pragma unroll
+                for (unsigned p = 0; p < 4U; ++p) h[p] = w4_mxfp4_pair_f16(r.w[q], p, sc1);
+                nb[q] = h;
+            }
         }
     }
     __device__ __forceinline__ void stage(unsigned tile, unsigned col, unsigned unit, U4 *nb) const {
