@@ -48,6 +48,7 @@ __device__ __forceinline__ uint4 load_nt_u4(const void *p) {
 }
 #else
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 #ifdef STRIX_NANO_USE_CUBLAS
 #include <cublas_v2.h>
 #define STRIX_NANO_HAS_BLAS 1
@@ -540,6 +541,422 @@ __global__ void matmat_iu4_g64_soa_gdp6_hip_kernel(
     for (int m = 0; m < BM; ++m) {
         const float v = warp_sum32(sum[m]);
         if (lane == 0) Y[size_t(m) * rows + r] = v;
+    }
+}
+#else
+// ---------------------------------------------------------------------------
+// CUDA (sm_120a) in-memory Q8_0_SOA / IU4_G64_SOA converters & fast kernels
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ float cuda_f16_bits_to_f32(std::uint16_t h) {
+    return __half2float(__ushort_as_half(h));
+}
+
+__device__ __forceinline__ std::uint16_t cuda_f32_to_f16_bits(float v) {
+    return __half_as_ushort(__float2half_rn(v));
+}
+
+__device__ __forceinline__ float cuda_dot_f4_f4(float4 a, float4 b) {
+    return fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, a.w * b.w)));
+}
+
+__device__ __forceinline__ float4 cuda_decode_i8x4(std::uint32_t packed) {
+    return make_float4(
+        float(static_cast<std::int8_t>(packed)),
+        float(static_cast<std::int8_t>(packed >> 8U)),
+        float(static_cast<std::int8_t>(packed >> 16U)),
+        float(static_cast<std::int8_t>(packed >> 24U)));
+}
+
+__device__ __forceinline__ void cuda_decode_i4x8(std::uint32_t packed, float4 &wa, float4 &wb) {
+    const int p = static_cast<int>(packed);
+    wa = make_float4(
+        float((p << 28) >> 28),
+        float((p << 24) >> 28),
+        float((p << 20) >> 28),
+        float((p << 16) >> 28));
+    wb = make_float4(
+        float((p << 12) >> 28),
+        float((p << 8) >> 28),
+        float((p << 4) >> 28),
+        float(p >> 28));
+}
+
+// In-memory BF16 -> 16B-aligned SoA Q8_0: int8 codes[rows*k] followed by fp16 scales[rows*(k/32)]
+__global__ void bf16_to_q8_0_soa_cuda_kernel(const std::uint16_t *__restrict__ src,
+                                             std::int8_t *__restrict__ codes,
+                                             std::uint16_t *__restrict__ scales,
+                                             size_t n_blocks) {
+    const size_t b = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (b >= n_blocks) return;
+    float x[32];
+    float amax = 0.f;
+    const std::uint16_t *w = src + b * 32U;
+#pragma unroll
+    for (unsigned j = 0; j < 32U; ++j) {
+        const float v = bf16_to_f32(w[j]);
+        x[j] = v;
+        amax = fmaxf(amax, fabsf(v));
+    }
+    const float d = amax / 127.0f;
+    const float id = (d != 0.f) ? (1.0f / d) : 0.f;
+    scales[b] = cuda_f32_to_f16_bits(d);
+    std::int8_t *out = codes + b * 32U;
+#pragma unroll
+    for (unsigned j = 0; j < 32U; ++j) {
+        int q = int(roundf(x[j] * id));
+        q = max(-127, min(127, q));
+        out[j] = static_cast<std::int8_t>(q);
+    }
+}
+
+// In-memory BF16 -> 16B-aligned SoA IU4 g64: packed nibbles[rows*(k/2)] followed by fp16 scales[rows*(k/64)]
+// Full [-8, 7] asymmetric-optimal range (mirrors core::iu4_scale_rule_fast_full).
+__global__ void bf16_to_iu4_g64_soa_cuda_kernel(const std::uint16_t *__restrict__ src,
+                                                std::uint8_t *__restrict__ packed,
+                                                std::uint16_t *__restrict__ scales,
+                                                size_t n_groups) {
+    const size_t g = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (g >= n_groups) return;
+    float w[64];
+    float pos = 0.f, neg = 0.f;
+    const std::uint16_t *s = src + g * 64U;
+#pragma unroll
+    for (unsigned j = 0; j < 64U; ++j) {
+        const float v = bf16_to_f32(s[j]);
+        w[j] = v;
+        if (v > pos) pos = v;
+        if (-v > neg) neg = -v;
+    }
+    const float sp = pos / 7.0f;
+    const float sn = neg / 8.0f;
+    float scale = fmaxf(sp, sn);
+    if (scale == 0.f) scale = 1.0f;
+    else if (scale < 0x1p-24f) scale = 0x1p-24f;
+    const std::uint16_t hb = cuda_f32_to_f16_bits(scale);
+    scales[g] = hb;
+    const float inv = 1.0f / cuda_f16_bits_to_f32(hb);
+    std::uint8_t *out = packed + g * 32U;
+#pragma unroll
+    for (unsigned j = 0; j < 32U; ++j) {
+        int q0 = __float2int_rn(w[2U * j] * inv);
+        int q1 = __float2int_rn(w[2U * j + 1U] * inv);
+        q0 = max(-8, min(7, q0));
+        q1 = max(-8, min(7, q1));
+        out[j] = static_cast<std::uint8_t>((unsigned(q0) & 15U) | ((unsigned(q1) & 15U) << 4U));
+    }
+}
+
+// Fast vectorized on-the-fly dequant -> BF16 scratch for prefill (T > 8) cublasGemmEx BF16 Tensor Cores
+__global__ void dequant_q8_0_soa_to_bf16_cuda_kernel(const std::int8_t *__restrict__ codes,
+                                                     const std::uint16_t *__restrict__ scales,
+                                                     std::uint16_t *__restrict__ dst,
+                                                     size_t n_blocks) {
+    const size_t b = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (b >= n_blocks) return;
+    const float d = cuda_f16_bits_to_f32(__ldg(scales + b));
+    const uint4 *c4 = reinterpret_cast<const uint4 *>(codes + b * 32U);
+    uint4 *o4 = reinterpret_cast<uint4 *>(dst + b * 32U);
+#pragma unroll
+    for (unsigned half = 0; half < 2U; ++half) {
+        const uint4 cv = __ldg(c4 + half);
+        const std::uint32_t words[4] = {cv.x, cv.y, cv.z, cv.w};
+        uint4 out[2];
+#pragma unroll
+        for (int wi = 0; wi < 4; ++wi) {
+            const float4 f = cuda_decode_i8x4(words[wi]);
+            const std::uint32_t lo = std::uint32_t(f32_to_bf16_rne(d * f.x)) |
+                                     (std::uint32_t(f32_to_bf16_rne(d * f.y)) << 16U);
+            const std::uint32_t hi = std::uint32_t(f32_to_bf16_rne(d * f.z)) |
+                                     (std::uint32_t(f32_to_bf16_rne(d * f.w)) << 16U);
+            if (wi == 0) { out[0].x = lo; out[0].y = hi; }
+            else if (wi == 1) { out[0].z = lo; out[0].w = hi; }
+            else if (wi == 2) { out[1].x = lo; out[1].y = hi; }
+            else { out[1].z = lo; out[1].w = hi; }
+        }
+        o4[half * 2U + 0U] = out[0];
+        o4[half * 2U + 1U] = out[1];
+    }
+}
+
+__global__ void dequant_iu4_g64_soa_to_bf16_cuda_kernel(const std::uint8_t *__restrict__ packed,
+                                                        const std::uint16_t *__restrict__ scales,
+                                                        std::uint16_t *__restrict__ dst,
+                                                        size_t n_groups) {
+    const size_t g = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (g >= n_groups) return;
+    const float d = cuda_f16_bits_to_f32(__ldg(scales + g));
+    const uint4 *p4 = reinterpret_cast<const uint4 *>(packed + g * 32U);
+    uint4 *o4 = reinterpret_cast<uint4 *>(dst + g * 64U);
+#pragma unroll
+    for (unsigned half = 0; half < 2U; ++half) {
+        const uint4 pv = __ldg(p4 + half);
+        const std::uint32_t words[4] = {pv.x, pv.y, pv.z, pv.w};
+#pragma unroll
+        for (int wi = 0; wi < 4; ++wi) {
+            float4 fa, fb;
+            cuda_decode_i4x8(words[wi], fa, fb);
+            uint4 ov;
+            ov.x = std::uint32_t(f32_to_bf16_rne(d * fa.x)) | (std::uint32_t(f32_to_bf16_rne(d * fa.y)) << 16U);
+            ov.y = std::uint32_t(f32_to_bf16_rne(d * fa.z)) | (std::uint32_t(f32_to_bf16_rne(d * fa.w)) << 16U);
+            ov.z = std::uint32_t(f32_to_bf16_rne(d * fb.x)) | (std::uint32_t(f32_to_bf16_rne(d * fb.y)) << 16U);
+            ov.w = std::uint32_t(f32_to_bf16_rne(d * fb.z)) | (std::uint32_t(f32_to_bf16_rne(d * fb.w)) << 16U);
+            o4[half * 4U + wi] = ov;
+        }
+    }
+}
+
+// Helper: compute dot product of one Q8_0_SOA row against BM tokens
+template <int BM>
+__device__ __forceinline__ void q8_0_soa_row_dot(const std::uint8_t *__restrict__ W,
+                                                 const float *__restrict__ X,
+                                                 unsigned r, unsigned rows, unsigned k,
+                                                 unsigned lane, float sum[BM]) {
+    const unsigned n_blocks = k >> 5;
+    const unsigned n16 = k >> 4;
+    const uint4 *w4 = reinterpret_cast<const uint4 *>(W + size_t(r) * k);
+    const std::uint16_t *sc = reinterpret_cast<const std::uint16_t *>(W + size_t(rows) * k) + size_t(r) * n_blocks;
+    auto do_step = [&](unsigned jj) {
+        const uint4 wv = __ldg(w4 + jj);
+        const float d = cuda_f16_bits_to_f32(__ldg(sc + (jj >> 1U)));
+        const unsigned xb = jj << 2U;
+        float g[BM]{};
+        auto acc_w = [&](std::uint32_t word, unsigned off) {
+            const float4 wa = cuda_decode_i8x4(word);
+#pragma unroll
+            for (int m = 0; m < BM; ++m) {
+                const float4 *x4 = reinterpret_cast<const float4 *>(X + size_t(m) * k) + off;
+                g[m] += cuda_dot_f4_f4(wa, __ldg(x4));
+            }
+        };
+        acc_w(wv.x, xb);
+        acc_w(wv.y, xb + 1U);
+        acc_w(wv.z, xb + 2U);
+        acc_w(wv.w, xb + 3U);
+#pragma unroll
+        for (int m = 0; m < BM; ++m)
+            sum[m] = fmaf(d, g[m], sum[m]);
+    };
+    unsigned j = lane;
+    if constexpr (BM == 1) {
+        for (; j + 96U < n16; j += 128U) {
+            do_step(j); do_step(j + 32U); do_step(j + 64U); do_step(j + 96U);
+        }
+    } else {
+        for (; j + 32U < n16; j += 64U) {
+            do_step(j); do_step(j + 32U);
+        }
+    }
+    for (; j < n16; j += 32U) do_step(j);
+}
+
+// Helper: compute dot product of one IU4_G64_SOA row against BM tokens
+template <int BM>
+__device__ __forceinline__ void iu4_g64_soa_row_dot(const std::uint8_t *__restrict__ W,
+                                                    const float *__restrict__ X,
+                                                    unsigned r, unsigned rows, unsigned k,
+                                                    unsigned lane, float sum[BM]) {
+    const unsigned n_groups = k >> 6;
+    const unsigned n32 = k >> 5;
+    const size_t packed_total = size_t(rows) * (k >> 1U);
+    const uint4 *w4 = reinterpret_cast<const uint4 *>(W + size_t(r) * (k >> 1U));
+    const std::uint16_t *sc = reinterpret_cast<const std::uint16_t *>(W + packed_total) + size_t(r) * n_groups;
+    auto do_step = [&](unsigned jj) {
+        const uint4 wv = __ldg(w4 + jj);
+        const float d = cuda_f16_bits_to_f32(__ldg(sc + (jj >> 1U)));
+        const unsigned xb = jj << 3U;
+        float g[BM]{};
+        auto acc_word = [&](std::uint32_t word, unsigned xbase) {
+            float4 wa, wb;
+            cuda_decode_i4x8(word, wa, wb);
+#pragma unroll
+            for (int m = 0; m < BM; ++m) {
+                const float4 *x4 = reinterpret_cast<const float4 *>(X + size_t(m) * k) + xbase;
+                g[m] += cuda_dot_f4_f4(wa, __ldg(x4)) + cuda_dot_f4_f4(wb, __ldg(x4 + 1U));
+            }
+        };
+        acc_word(wv.x, xb);
+        acc_word(wv.y, xb + 2U);
+        acc_word(wv.z, xb + 4U);
+        acc_word(wv.w, xb + 6U);
+#pragma unroll
+        for (int m = 0; m < BM; ++m)
+            sum[m] = fmaf(d, g[m], sum[m]);
+    };
+    unsigned j = lane;
+    if constexpr (BM == 1) {
+        for (; j + 96U < n32; j += 128U) {
+            do_step(j); do_step(j + 32U); do_step(j + 64U); do_step(j + 96U);
+        }
+    } else {
+        for (; j + 32U < n32; j += 64U) {
+            do_step(j); do_step(j + 32U);
+        }
+    }
+    for (; j < n32; j += 32U) do_step(j);
+}
+
+template <int RPB = 4, int BM = 1>
+__global__ void matmat_q8_0_soa_cuda_kernel(const std::uint8_t *__restrict__ W, const float *__restrict__ X,
+                                            float *__restrict__ Y, unsigned k, unsigned rows, float clamp) {
+    const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U, r = blockIdx.x * RPB + wid;
+    if (r >= rows) return;
+    float sum[BM]{};
+    q8_0_soa_row_dot<BM>(W, X, r, rows, k, lane, sum);
+#pragma unroll
+    for (int m = 0; m < BM; ++m) {
+        const float v = warp_sum32(sum[m]);
+        if (lane == 0) Y[size_t(m) * rows + r] = apply_sq_clamp(v, clamp);
+    }
+}
+
+template <int RPB = 4, int BM = 1>
+__global__ void matmat_iu4_g64_soa_cuda_kernel(const std::uint8_t *__restrict__ W, const float *__restrict__ X,
+                                               float *__restrict__ Y, unsigned k, unsigned rows, float clamp) {
+    const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U, r = blockIdx.x * RPB + wid;
+    if (r >= rows) return;
+    float sum[BM]{};
+    iu4_g64_soa_row_dot<BM>(W, X, r, rows, k, lane, sum);
+#pragma unroll
+    for (int m = 0; m < BM; ++m) {
+        const float v = warp_sum32(sum[m]);
+        if (lane == 0) Y[size_t(m) * rows + r] = apply_sq_clamp(v, clamp);
+    }
+}
+
+// Fused multi-matrix SoA GEMV/GEMM kernels (Q8_0_SOA and IU4_G64_SOA)
+template <bool IsIU4, int RPB = 4, int BM = 1>
+__global__ void matmat_soa_gdp6_cuda_kernel(
+    const std::uint8_t *__restrict__ W0, float *__restrict__ Y0, unsigned R0,
+    const std::uint8_t *__restrict__ W1, float *__restrict__ Y1, unsigned R1,
+    const std::uint8_t *__restrict__ W2, float *__restrict__ Y2, unsigned R2,
+    const std::uint8_t *__restrict__ W3, float *__restrict__ Y3, unsigned R3,
+    const std::uint8_t *__restrict__ W4, float *__restrict__ Y4, unsigned R4,
+    const std::uint8_t *__restrict__ W5, float *__restrict__ Y5, unsigned R5,
+    const float *__restrict__ X, unsigned k) {
+    const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
+    unsigned r = blockIdx.x * RPB + wid;
+    const std::uint8_t *W = nullptr;
+    float *Y = nullptr;
+    unsigned rows = 0;
+    if (r < R0) { W = W0; Y = Y0; rows = R0; }
+    else if ((r -= R0) < R1) { W = W1; Y = Y1; rows = R1; }
+    else if ((r -= R1) < R2) { W = W2; Y = Y2; rows = R2; }
+    else if ((r -= R2) < R3) { W = W3; Y = Y3; rows = R3; }
+    else if ((r -= R3) < R4) { W = W4; Y = Y4; rows = R4; }
+    else if ((r -= R4) < R5) { W = W5; Y = Y5; rows = R5; }
+    else return;
+    float sum[BM]{};
+    if constexpr (IsIU4) iu4_g64_soa_row_dot<BM>(W, X, r, rows, k, lane, sum);
+    else q8_0_soa_row_dot<BM>(W, X, r, rows, k, lane, sum);
+#pragma unroll
+    for (int m = 0; m < BM; ++m) {
+        const float v = warp_sum32(sum[m]);
+        if (lane == 0) Y[size_t(m) * rows + r] = v;
+    }
+}
+
+template <bool IsIU4, int RPB = 4, int BM = 1>
+__global__ void matmat_soa_attn4_cuda_kernel(
+    const std::uint8_t *__restrict__ W0, float *__restrict__ Y0, unsigned R0,
+    const std::uint8_t *__restrict__ W1, float *__restrict__ Y1, unsigned R1,
+    const std::uint8_t *__restrict__ W2, float *__restrict__ Y2, unsigned R2,
+    const std::uint8_t *__restrict__ W3, float *__restrict__ Y3, unsigned R3,
+    const float *__restrict__ X, unsigned k) {
+    const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
+    unsigned r = blockIdx.x * RPB + wid;
+    const std::uint8_t *W = nullptr;
+    float *Y = nullptr;
+    unsigned rows = 0;
+    if (r < R0) { W = W0; Y = Y0; rows = R0; }
+    else if ((r -= R0) < R1) { W = W1; Y = Y1; rows = R1; }
+    else if ((r -= R1) < R2) { W = W2; Y = Y2; rows = R2; }
+    else if ((r -= R2) < R3) { W = W3; Y = Y3; rows = R3; }
+    else return;
+    float sum[BM]{};
+    if constexpr (IsIU4) iu4_g64_soa_row_dot<BM>(W, X, r, rows, k, lane, sum);
+    else q8_0_soa_row_dot<BM>(W, X, r, rows, k, lane, sum);
+#pragma unroll
+    for (int m = 0; m < BM; ++m) {
+        const float v = warp_sum32(sum[m]);
+        if (lane == 0) Y[size_t(m) * rows + r] = v;
+    }
+}
+
+template <bool IsIU4, int RPB = 4, int BM = 1>
+__global__ void matmat_soa_pair_cuda_kernel(
+    const std::uint8_t *__restrict__ W0, float *__restrict__ Y0, unsigned R0,
+    const std::uint8_t *__restrict__ W1, float *__restrict__ Y1, unsigned R1,
+    const float *__restrict__ X, unsigned k) {
+    const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
+    unsigned r = blockIdx.x * RPB + wid;
+    const std::uint8_t *W = nullptr;
+    float *Y = nullptr;
+    unsigned rows = 0;
+    if (r < R0) { W = W0; Y = Y0; rows = R0; }
+    else if ((r -= R0) < R1) { W = W1; Y = Y1; rows = R1; }
+    else return;
+    float sum[BM]{};
+    if constexpr (IsIU4) iu4_g64_soa_row_dot<BM>(W, X, r, rows, k, lane, sum);
+    else q8_0_soa_row_dot<BM>(W, X, r, rows, k, lane, sum);
+#pragma unroll
+    for (int m = 0; m < BM; ++m) {
+        const float v = warp_sum32(sum[m]);
+        if (lane == 0) Y[size_t(m) * rows + r] = v;
+    }
+}
+
+// Fast single-pass SoA LM head argmax (Q8_0_SOA: 0.80 GiB; IU4_G64_SOA: 0.40 GiB!)
+template <bool IsIU4, int RPB = 8, int BM = 1>
+__global__ void argmax_soa_batch_partial_cuda_kernel(
+    const std::uint8_t *__restrict__ W, const float *__restrict__ X,
+    float *__restrict__ part_val, unsigned *__restrict__ part_id,
+    unsigned *__restrict__ bad_flag, unsigned k, unsigned vocab) {
+    __shared__ float s_val[BM][RPB];
+    __shared__ unsigned s_id[BM][RPB];
+    const unsigned wid = threadIdx.x >> 5, lane = threadIdx.x & 31U;
+    float bv[BM];
+    unsigned bi[BM];
+#pragma unroll
+    for (int m = 0; m < BM; ++m) {
+        bv[m] = -sf::u2f(0x7f800000U);
+        bi[m] = 0U;
+    }
+    const unsigned stride = gridDim.x * RPB;
+    for (unsigned r = blockIdx.x * RPB + wid; r < vocab; r += stride) {
+        float sum[BM]{};
+        if constexpr (IsIU4) iu4_g64_soa_row_dot<BM>(W, X, r, vocab, k, lane, sum);
+        else q8_0_soa_row_dot<BM>(W, X, r, vocab, k, lane, sum);
+#pragma unroll
+        for (int m = 0; m < BM; ++m) {
+            const float v = warp_sum32(sum[m]);
+            if (lane == 0U) {
+                if (!isfinite(v)) atomicExch(bad_flag, 1U);
+                else if (v > bv[m] || (v == bv[m] && r < bi[m])) { bv[m] = v; bi[m] = r; }
+            }
+        }
+    }
+    if (lane == 0U) {
+#pragma unroll
+        for (int m = 0; m < BM; ++m) {
+            s_val[m][wid] = bv[m];
+            s_id[m][wid] = bi[m];
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0U) {
+#pragma unroll
+        for (int m = 0; m < BM; ++m) {
+            float fv = -sf::u2f(0x7f800000U);
+            unsigned fi = 0U;
+            for (int w = 0; w < RPB; ++w) {
+                if (s_val[m][w] > fv || (s_val[m][w] == fv && s_id[m][w] < fi)) {
+                    fv = s_val[m][w];
+                    fi = s_id[m][w];
+                }
+            }
+            part_val[size_t(m) * gridDim.x + blockIdx.x] = fv;
+            part_id[size_t(m) * gridDim.x + blockIdx.x] = fi;
+        }
     }
 }
 #endif
@@ -1088,6 +1505,80 @@ struct ResidentStore {
         std::cout << "draft LM head -> iu4_g64_soa: " << std::fixed << std::setprecision(1)
                   << (double(out->n) / double(1ULL << 20)) << " MiB (separate draft head, exact target)\n";
         return out;
+    }
+#else
+    void quantize_dense_tensor(const std::string &name, DenseFmt fmt, STRIX_GN_API(Stream_t) stream,
+                               size_t &bytes_before, size_t &bytes_after, unsigned &count) {
+        if (fmt == DenseFmt::BF16) return;
+        auto it = map.find(name);
+        if (it == map.end() || it->second.dtype != GgmlType::BF16) return;
+        if (it->second.info->dims.size() < 2) return;
+        for (size_t di = 2; di < it->second.info->dims.size(); ++di)
+            if (it->second.info->dims[di] != 1) return;
+        const size_t k = size_t(it->second.info->dims[0]);
+        const size_t rows = size_t(it->second.info->dims[1]);
+        if (fmt == DenseFmt::IU4 && (k % 64U) == 0U) {
+            const size_t n_groups = rows * (k / 64U);
+            const size_t packed_b = rows * (k / 2U);
+            const size_t scale_b = n_groups * 2U;
+            auto out = std::make_unique<gpu::Buffer<Byte>>(packed_b + scale_b);
+            const unsigned blocks = unsigned((n_groups + 255U) / 256U);
+            bf16_to_iu4_g64_soa_cuda_kernel<<<blocks, 256, 0, stream>>>(
+                reinterpret_cast<const std::uint16_t *>(it->second.dev->p),
+                out->p, reinterpret_cast<std::uint16_t *>(out->p + packed_b), n_groups);
+            bytes_before += rows * k * 2U;
+            bytes_after += packed_b + scale_b;
+            total_bytes = total_bytes - rows * k * 2U + packed_b + scale_b;
+            it->second.dev = std::move(out);
+            it->second.dtype = GgmlType::IU4_G64_SOA;
+            ++count;
+        } else if ((k % 32U) == 0U) {
+            const size_t n_blocks = rows * (k / 32U);
+            const size_t code_b = rows * k;
+            const size_t scale_b = n_blocks * 2U;
+            auto out = std::make_unique<gpu::Buffer<Byte>>(code_b + scale_b);
+            const unsigned blocks = unsigned((n_blocks + 255U) / 256U);
+            bf16_to_q8_0_soa_cuda_kernel<<<blocks, 256, 0, stream>>>(
+                reinterpret_cast<const std::uint16_t *>(it->second.dev->p),
+                reinterpret_cast<std::int8_t *>(out->p),
+                reinterpret_cast<std::uint16_t *>(out->p + code_b), n_blocks);
+            bytes_before += rows * k * 2U;
+            bytes_after += code_b + scale_b;
+            total_bytes = total_bytes - rows * k * 2U + code_b + scale_b;
+            it->second.dev = std::move(out);
+            it->second.dtype = GgmlType::Q8_0_SOA;
+            ++count;
+        }
+    }
+    void quantize_all_dense(DenseFmt fmt, STRIX_GN_API(Stream_t) stream, const char *label) {
+        if (fmt == DenseFmt::BF16) return;
+        size_t before = 0, after = 0;
+        unsigned count = 0;
+        std::vector<std::string> names;
+        names.reserve(map.size());
+        for (const auto &[nm, _] : map)
+            if (is_dense_proj_tensor(nm)) names.push_back(nm);
+        for (const auto &nm : names)
+            quantize_dense_tensor(nm, fmt, stream, before, after, count);
+        gpu::check(cudaStreamSynchronize(stream));
+        std::cout << label << " dense quant -> " << dense_fmt_name(fmt) << ": " << count << " tensors, "
+                  << std::fixed << std::setprecision(2)
+                  << (double(before) / double(1ULL << 30)) << " -> "
+                  << (double(after) / double(1ULL << 30)) << " GiB ("
+                  << (after > 0 ? double(before) / double(after) : 0.0) << "x smaller, zero disk repack)\n";
+    }
+    void quantize_output_head_soa(DenseFmt fmt, STRIX_GN_API(Stream_t) stream) {
+        if (fmt == DenseFmt::BF16) return;
+        size_t before = 0, after = 0;
+        unsigned count = 0;
+        quantize_dense_tensor("output.weight", fmt, stream, before, after, count);
+        gpu::check(cudaStreamSynchronize(stream));
+        if (count > 0) {
+            std::cout << "output.weight quant -> " << dense_fmt_name(fmt) << "_soa: " << std::fixed
+                      << std::setprecision(2) << (double(before) / double(1ULL << 30)) << " -> "
+                      << (double(after) / double(1ULL << 30)) << " GiB ("
+                      << (double(before) / double(after)) << "x smaller)\n";
+        }
     }
 #endif
 };
@@ -4452,7 +4943,6 @@ struct NanoRunner {
         const void *w = store.mat_ptr(name, type);
 #ifdef STRIX_NANO_HAS_BLAS
         if (T > 8) {
-#ifdef __HIPCC__
             if (type == GgmlType::Q8_0_SOA || type == GgmlType::IU4_G64_SOA) {
                 const size_t need = size_t(rows) * k;
                 if (!pf.w_bf16_tmp || pf.w_bf16_tmp->n < need)
@@ -4460,16 +4950,29 @@ struct NanoRunner {
                 if (type == GgmlType::Q8_0_SOA) {
                     const size_t n_blocks = need / 32U;
                     const auto *bytes = static_cast<const std::uint8_t *>(w);
+#ifdef __HIPCC__
                     dequant_q8_0_soa_to_bf16_kernel<<<unsigned((n_blocks + 255U) / 256U), 256, 0, stream>>>(
                         reinterpret_cast<const std::int8_t *>(bytes),
                         reinterpret_cast<const std::uint16_t *>(bytes + need),
                         pf.w_bf16_tmp->p, n_blocks);
+#else
+                    dequant_q8_0_soa_to_bf16_cuda_kernel<<<unsigned((n_blocks + 255U) / 256U), 256, 0, stream>>>(
+                        reinterpret_cast<const std::int8_t *>(bytes),
+                        reinterpret_cast<const std::uint16_t *>(bytes + need),
+                        pf.w_bf16_tmp->p, n_blocks);
+#endif
                 } else {
                     const size_t n_groups = need / 64U;
                     const auto *bytes = static_cast<const std::uint8_t *>(w);
+#ifdef __HIPCC__
                     dequant_iu4_g64_soa_to_bf16_kernel<<<unsigned((n_groups + 255U) / 256U), 256, 0, stream>>>(
                         bytes, reinterpret_cast<const std::uint16_t *>(bytes + need / 2U),
                         pf.w_bf16_tmp->p, n_groups);
+#else
+                    dequant_iu4_g64_soa_to_bf16_cuda_kernel<<<unsigned((n_groups + 255U) / 256U), 256, 0, stream>>>(
+                        bytes, reinterpret_cast<const std::uint16_t *>(bytes + need / 2U),
+                        pf.w_bf16_tmp->p, n_groups);
+#endif
                 }
                 if (!reuse_x_bf16) {
                     const size_t n = size_t(T) * k;
@@ -4484,7 +4987,6 @@ struct NanoRunner {
                 }
                 return;
             }
-#endif
             if (type == GgmlType::BF16) {
                 if (!reuse_x_bf16) {
                     const size_t n = size_t(T) * k;
@@ -4550,6 +5052,45 @@ struct NanoRunner {
                         static_cast<const std::uint8_t *>(w), X + size_t(t) * k, Y + size_t(t) * rows, k, rows, clamp);
             return;
         }
+#else
+        if (type == GgmlType::Q8_0_SOA) {
+            if (T == 1)
+                matmat_q8_0_soa_cuda_kernel<4, 1><<<(rows + 3) / 4, 128, 0, stream>>>(
+                    static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
+            else if (T == 2)
+                matmat_q8_0_soa_cuda_kernel<4, 2><<<(rows + 3) / 4, 128, 0, stream>>>(
+                    static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
+            else if (T == 3)
+                matmat_q8_0_soa_cuda_kernel<4, 3><<<(rows + 3) / 4, 128, 0, stream>>>(
+                    static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
+            else if (T == 4)
+                matmat_q8_0_soa_cuda_kernel<4, 4><<<(rows + 3) / 4, 128, 0, stream>>>(
+                    static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
+            else
+                for (unsigned t = 0; t < T; ++t)
+                    matmat_q8_0_soa_cuda_kernel<4, 1><<<(rows + 3) / 4, 128, 0, stream>>>(
+                        static_cast<const std::uint8_t *>(w), X + size_t(t) * k, Y + size_t(t) * rows, k, rows, clamp);
+            return;
+        }
+        if (type == GgmlType::IU4_G64_SOA) {
+            if (T == 1)
+                matmat_iu4_g64_soa_cuda_kernel<4, 1><<<(rows + 3) / 4, 128, 0, stream>>>(
+                    static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
+            else if (T == 2)
+                matmat_iu4_g64_soa_cuda_kernel<4, 2><<<(rows + 3) / 4, 128, 0, stream>>>(
+                    static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
+            else if (T == 3)
+                matmat_iu4_g64_soa_cuda_kernel<4, 3><<<(rows + 3) / 4, 128, 0, stream>>>(
+                    static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
+            else if (T == 4)
+                matmat_iu4_g64_soa_cuda_kernel<4, 4><<<(rows + 3) / 4, 128, 0, stream>>>(
+                    static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
+            else
+                for (unsigned t = 0; t < T; ++t)
+                    matmat_iu4_g64_soa_cuda_kernel<4, 1><<<(rows + 3) / 4, 128, 0, stream>>>(
+                        static_cast<const std::uint8_t *>(w), X + size_t(t) * k, Y + size_t(t) * rows, k, rows, clamp);
+            return;
+        }
 #endif
         if (type == GgmlType::BF16) {
             if (T == 1) {
@@ -4597,13 +5138,13 @@ struct NanoRunner {
         const bool gdp_bf16 = (gdp_dt == GgmlType::BF16);
         const bool gdp_iu4 = (gdp_dt == GgmlType::IU4_G64_SOA);
         if (T == 1 && !save_snaps) {
+            const unsigned rq = cfg.gdp_heads * 128, rk = cfg.gdp_heads * 384, rv = cfg.gdp_heads * 192;
+            const unsigned rb = cfg.gdp_heads * 3, ra = cfg.gdp_heads, rg = cfg.gdp_heads * 64;
+            const unsigned tot_r = rq + rk + rv + rb + ra + rg;
+            const auto &tq = store.req(p + "attn_q.weight");
             if (gdp_bf16) {
-                // Fused 6-matrix GDP projection GEMV (1 launch instead of 6!)
-                const unsigned rq = cfg.gdp_heads * 128, rk = cfg.gdp_heads * 384, rv = cfg.gdp_heads * 192;
-                const unsigned rb = cfg.gdp_heads * 3, ra = cfg.gdp_heads, rg = cfg.gdp_heads * 64;
-                const unsigned tot_r = rq + rk + rv + rb + ra + rg;
                 matvec_bf16_gdp6_kernel<8><<<(tot_r + 7) / 8, 256, cfg.hidden * sizeof(float), stream>>>(
-                    reinterpret_cast<const std::uint16_t *>(store.req(p + "attn_q.weight").dev->p), pf.gdp_q->p, rq,
+                    reinterpret_cast<const std::uint16_t *>(tq.dev->p), pf.gdp_q->p, rq,
                     reinterpret_cast<const std::uint16_t *>(store.req(p + "attn_k.weight").dev->p), pf.gdp_k->p, rk,
                     reinterpret_cast<const std::uint16_t *>(store.req(p + "attn_v.weight").dev->p), pf.gdp_v->p, rv,
                     reinterpret_cast<const std::uint16_t *>(store.req(p + "ssm_beta.weight").dev->p), pf.gdp_beta->p, rb,
@@ -4612,11 +5153,17 @@ struct NanoRunner {
                     pf.x->p, cfg.hidden);
             } else if (gdp_iu4) {
 #ifdef __HIPCC__
-                const unsigned rq = cfg.gdp_heads * 128, rk = cfg.gdp_heads * 384, rv = cfg.gdp_heads * 192;
-                const unsigned rb = cfg.gdp_heads * 3, ra = cfg.gdp_heads, rg = cfg.gdp_heads * 64;
-                const unsigned tot_r = rq + rk + rv + rb + ra + rg;
                 matmat_iu4_g64_soa_gdp6_hip_kernel<4, 1><<<(tot_r + 3) / 4, 128, 0, stream>>>(
-                    store.req(p + "attn_q.weight").dev->p, pf.gdp_q->p, rq,
+                    tq.dev->p, pf.gdp_q->p, rq,
+                    store.req(p + "attn_k.weight").dev->p, pf.gdp_k->p, rk,
+                    store.req(p + "attn_v.weight").dev->p, pf.gdp_v->p, rv,
+                    store.req(p + "ssm_beta.weight").dev->p, pf.gdp_beta->p, rb,
+                    store.req(p + "ssm_alpha.weight").dev->p, pf.gdp_decay->p, ra,
+                    store.req(p + "attn_gate.weight").dev->p, pf.gdp_gate->p, rg,
+                    pf.x->p, cfg.hidden);
+#else
+                matmat_soa_gdp6_cuda_kernel<true, 4, 1><<<(tot_r + 3) / 4, 128, 0, stream>>>(
+                    tq.dev->p, pf.gdp_q->p, rq,
                     store.req(p + "attn_k.weight").dev->p, pf.gdp_k->p, rk,
                     store.req(p + "attn_v.weight").dev->p, pf.gdp_v->p, rv,
                     store.req(p + "ssm_beta.weight").dev->p, pf.gdp_beta->p, rb,
@@ -4624,7 +5171,20 @@ struct NanoRunner {
                     store.req(p + "attn_gate.weight").dev->p, pf.gdp_gate->p, rg,
                     pf.x->p, cfg.hidden);
 #endif
-            } else {
+            }
+#ifndef __HIPCC__
+            else if (gdp_dt == GgmlType::Q8_0_SOA) {
+                matmat_soa_gdp6_cuda_kernel<false, 4, 1><<<(tot_r + 3) / 4, 128, 0, stream>>>(
+                    tq.dev->p, pf.gdp_q->p, rq,
+                    store.req(p + "attn_k.weight").dev->p, pf.gdp_k->p, rk,
+                    store.req(p + "attn_v.weight").dev->p, pf.gdp_v->p, rv,
+                    store.req(p + "ssm_beta.weight").dev->p, pf.gdp_beta->p, rb,
+                    store.req(p + "ssm_alpha.weight").dev->p, pf.gdp_decay->p, ra,
+                    store.req(p + "attn_gate.weight").dev->p, pf.gdp_gate->p, rg,
+                    pf.x->p, cfg.hidden);
+            }
+#endif
+            else {
                 launch_matmat(p + "attn_q.weight", pf.x->p, pf.gdp_q->p, 1, cfg.hidden, cfg.gdp_heads * 128);
                 launch_matmat(p + "attn_k.weight", pf.x->p, pf.gdp_k->p, 1, cfg.hidden, cfg.gdp_heads * 384);
                 launch_matmat(p + "attn_v.weight", pf.x->p, pf.gdp_v->p, 1, cfg.hidden, cfg.gdp_heads * 192);
@@ -4669,8 +5229,33 @@ struct NanoRunner {
             const unsigned rq = cfg.gdp_heads * 128, rk = cfg.gdp_heads * 384, rv = cfg.gdp_heads * 192;
             const unsigned rb = cfg.gdp_heads * 3, ra = cfg.gdp_heads, rg = cfg.gdp_heads * 64;
             const unsigned tot_r = rq + rk + rv + rb + ra + rg;
+            const auto &tq = store.req(p + "attn_q.weight");
+#ifndef __HIPCC__
+            if (tq.dtype == GgmlType::IU4_G64_SOA || tq.dtype == GgmlType::Q8_0_SOA) {
+                const bool is_iu4 = (tq.dtype == GgmlType::IU4_G64_SOA);
+                auto launch = [&](auto iu4_tag, auto bm_tag) {
+                    matmat_soa_gdp6_cuda_kernel<decltype(iu4_tag)::value, 4, decltype(bm_tag)::value><<<(tot_r + 3) / 4, 128, 0, stream>>>(
+                        tq.dev->p, pf.gdp_q->p, rq,
+                        store.req(p + "attn_k.weight").dev->p, pf.gdp_k->p, rk,
+                        store.req(p + "attn_v.weight").dev->p, pf.gdp_v->p, rv,
+                        store.req(p + "ssm_beta.weight").dev->p, pf.gdp_beta->p, rb,
+                        store.req(p + "ssm_alpha.weight").dev->p, pf.gdp_decay->p, ra,
+                        store.req(p + "attn_gate.weight").dev->p, pf.gdp_gate->p, rg,
+                        pf.x->p, cfg.hidden);
+                };
+                if (is_iu4) {
+                    if (T == 2) launch(std::true_type{}, std::integral_constant<int, 2>{});
+                    else if (T == 3) launch(std::true_type{}, std::integral_constant<int, 3>{});
+                    else launch(std::true_type{}, std::integral_constant<int, 4>{});
+                } else {
+                    if (T == 2) launch(std::false_type{}, std::integral_constant<int, 2>{});
+                    else if (T == 3) launch(std::false_type{}, std::integral_constant<int, 3>{});
+                    else launch(std::false_type{}, std::integral_constant<int, 4>{});
+                }
+            } else
+#endif
             matmat_bf16_gdp6_small_kernel<8, 4><<<(tot_r + 7) / 8, 256, 0, stream>>>(
-                reinterpret_cast<const std::uint16_t *>(store.req(p + "attn_q.weight").dev->p), pf.gdp_q->p, rq,
+                reinterpret_cast<const std::uint16_t *>(tq.dev->p), pf.gdp_q->p, rq,
                 reinterpret_cast<const std::uint16_t *>(store.req(p + "attn_k.weight").dev->p), pf.gdp_k->p, rk,
                 reinterpret_cast<const std::uint16_t *>(store.req(p + "attn_v.weight").dev->p), pf.gdp_v->p, rv,
                 reinterpret_cast<const std::uint16_t *>(store.req(p + "ssm_beta.weight").dev->p), pf.gdp_beta->p, rb,
@@ -4782,16 +5367,57 @@ struct NanoRunner {
         const bool attn_bf16 = (store.req(p + "attn_q.weight").dtype == GgmlType::BF16);
         if (attn_bf16 && T == 1) {
             const unsigned rq = cfg.attn_heads * cfg.head_dim, rk = cfg.head_dim, rv = cfg.head_dim, ri = cfg.idx_dim;
+            const auto &tq = store.req(p + "attn_q.weight");
+#ifndef __HIPCC__
+            if (tq.dtype == GgmlType::IU4_G64_SOA) {
+                matmat_soa_attn4_cuda_kernel<true, 4, 1><<<(rq + rk + rv + ri + 3) / 4, 128, 0, stream>>>(
+                    tq.dev->p, pf.attn_q->p, rq,
+                    store.req(p + "attn_k.weight").dev->p, pf.attn_k->p, rk,
+                    store.req(p + "attn_v.weight").dev->p, pf.attn_v->p, rv,
+                    store.req(p + "indexer.attn_k.weight").dev->p, pf.idx_k->p, ri,
+                    pf.x->p, cfg.hidden);
+            } else if (tq.dtype == GgmlType::Q8_0_SOA) {
+                matmat_soa_attn4_cuda_kernel<false, 4, 1><<<(rq + rk + rv + ri + 3) / 4, 128, 0, stream>>>(
+                    tq.dev->p, pf.attn_q->p, rq,
+                    store.req(p + "attn_k.weight").dev->p, pf.attn_k->p, rk,
+                    store.req(p + "attn_v.weight").dev->p, pf.attn_v->p, rv,
+                    store.req(p + "indexer.attn_k.weight").dev->p, pf.idx_k->p, ri,
+                    pf.x->p, cfg.hidden);
+            } else
+#endif
             matvec_bf16_attn4_kernel<8><<<(rq + rk + rv + ri + 7) / 8, 256, cfg.hidden * sizeof(float), stream>>>(
-                reinterpret_cast<const std::uint16_t *>(store.req(p + "attn_q.weight").dev->p), pf.attn_q->p, rq,
+                reinterpret_cast<const std::uint16_t *>(tq.dev->p), pf.attn_q->p, rq,
                 reinterpret_cast<const std::uint16_t *>(store.req(p + "attn_k.weight").dev->p), pf.attn_k->p, rk,
                 reinterpret_cast<const std::uint16_t *>(store.req(p + "attn_v.weight").dev->p), pf.attn_v->p, rv,
                 reinterpret_cast<const std::uint16_t *>(store.req(p + "indexer.attn_k.weight").dev->p), pf.idx_k->p, ri,
                 pf.x->p, cfg.hidden);
         } else if (attn_bf16 && T >= 2 && T <= 4) {
             const unsigned rq = cfg.attn_heads * cfg.head_dim, rk = cfg.head_dim, rv = cfg.head_dim, ri = cfg.idx_dim;
+            const auto &tq = store.req(p + "attn_q.weight");
+#ifndef __HIPCC__
+            if (tq.dtype == GgmlType::IU4_G64_SOA || tq.dtype == GgmlType::Q8_0_SOA) {
+                const bool is_iu4 = (tq.dtype == GgmlType::IU4_G64_SOA);
+                auto launch = [&](auto iu4_tag, auto bm_tag) {
+                    matmat_soa_attn4_cuda_kernel<decltype(iu4_tag)::value, 4, decltype(bm_tag)::value><<<(rq + rk + rv + ri + 3) / 4, 128, 0, stream>>>(
+                        tq.dev->p, pf.attn_q->p, rq,
+                        store.req(p + "attn_k.weight").dev->p, pf.attn_k->p, rk,
+                        store.req(p + "attn_v.weight").dev->p, pf.attn_v->p, rv,
+                        store.req(p + "indexer.attn_k.weight").dev->p, pf.idx_k->p, ri,
+                        pf.x->p, cfg.hidden);
+                };
+                if (is_iu4) {
+                    if (T == 2) launch(std::true_type{}, std::integral_constant<int, 2>{});
+                    else if (T == 3) launch(std::true_type{}, std::integral_constant<int, 3>{});
+                    else launch(std::true_type{}, std::integral_constant<int, 4>{});
+                } else {
+                    if (T == 2) launch(std::false_type{}, std::integral_constant<int, 2>{});
+                    else if (T == 3) launch(std::false_type{}, std::integral_constant<int, 3>{});
+                    else launch(std::false_type{}, std::integral_constant<int, 4>{});
+                }
+            } else
+#endif
             matmat_bf16_attn4_small_kernel<8, 4><<<(rq + rk + rv + ri + 7) / 8, 256, 0, stream>>>(
-                reinterpret_cast<const std::uint16_t *>(store.req(p + "attn_q.weight").dev->p), pf.attn_q->p, rq,
+                reinterpret_cast<const std::uint16_t *>(tq.dev->p), pf.attn_q->p, rq,
                 reinterpret_cast<const std::uint16_t *>(store.req(p + "attn_k.weight").dev->p), pf.attn_k->p, rk,
                 reinterpret_cast<const std::uint16_t *>(store.req(p + "attn_v.weight").dev->p), pf.attn_v->p, rv,
                 reinterpret_cast<const std::uint16_t *>(store.req(p + "indexer.attn_k.weight").dev->p), pf.idx_k->p, ri,
@@ -4878,8 +5504,22 @@ struct NanoRunner {
         const bool moe_pair_bf16 = (store.req(p + "ffn_gate_inp.weight").dtype == GgmlType::BF16);
         if (moe_pair_bf16 && T == 1) {
             // Fused gate_inp + latent_down (1 launch instead of 2!)
+            const auto &tg = store.req(p + "ffn_gate_inp.weight");
+#ifndef __HIPCC__
+            if (tg.dtype == GgmlType::IU4_G64_SOA) {
+                matmat_soa_pair_cuda_kernel<true, 4, 1><<<(cfg.experts + cfg.latent + 3) / 4, 128, 0, stream>>>(
+                    tg.dev->p, pf.moe_logits->p, cfg.experts,
+                    store.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, cfg.latent,
+                    pf.shortcut->p, cfg.hidden);
+            } else if (tg.dtype == GgmlType::Q8_0_SOA) {
+                matmat_soa_pair_cuda_kernel<false, 4, 1><<<(cfg.experts + cfg.latent + 3) / 4, 128, 0, stream>>>(
+                    tg.dev->p, pf.moe_logits->p, cfg.experts,
+                    store.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, cfg.latent,
+                    pf.shortcut->p, cfg.hidden);
+            } else
+#endif
             matvec_bf16_pair_kernel<8><<<(cfg.experts + cfg.latent + 7) / 8, 256, cfg.hidden * sizeof(float), stream>>>(
-                reinterpret_cast<const std::uint16_t *>(store.req(p + "ffn_gate_inp.weight").dev->p),
+                reinterpret_cast<const std::uint16_t *>(tg.dev->p),
                 pf.moe_logits->p, cfg.experts,
                 reinterpret_cast<const std::uint16_t *>(store.req(p + "ffn_latent_down.weight").dev->p),
                 pf.moe_z->p, cfg.latent, pf.shortcut->p, cfg.hidden);
@@ -4892,9 +5532,35 @@ struct NanoRunner {
                 pf.moe_logits->p, store.f32(p + "exp_probs_b.bias"), cfg.experts, cfg.top_k, pf.moe_ids->p,
                 pf.moe_weights->p);
             prof_dec_mark(&dec_prof.moe_topk_ms);
-        } else if (moe_pair_bf16 && T >= 2 && T <= 4) {
+        } else if (T >= 2 && T <= 4 && (moe_pair_bf16 ||
+#ifndef __HIPCC__
+                   store.req(p + "ffn_gate_inp.weight").dtype == GgmlType::IU4_G64_SOA ||
+                   store.req(p + "ffn_gate_inp.weight").dtype == GgmlType::Q8_0_SOA ||
+#endif
+                   false)) {
+            const auto &tg = store.req(p + "ffn_gate_inp.weight");
+#ifndef __HIPCC__
+            if (tg.dtype == GgmlType::IU4_G64_SOA || tg.dtype == GgmlType::Q8_0_SOA) {
+                const bool is_iu4 = (tg.dtype == GgmlType::IU4_G64_SOA);
+                auto launch = [&](auto iu4_tag, auto bm_tag) {
+                    matmat_soa_pair_cuda_kernel<decltype(iu4_tag)::value, 4, decltype(bm_tag)::value><<<(cfg.experts + cfg.latent + 3) / 4, 128, 0, stream>>>(
+                        tg.dev->p, pf.moe_logits->p, cfg.experts,
+                        store.req(p + "ffn_latent_down.weight").dev->p, pf.moe_z->p, cfg.latent,
+                        pf.shortcut->p, cfg.hidden);
+                };
+                if (is_iu4) {
+                    if (T == 2) launch(std::true_type{}, std::integral_constant<int, 2>{});
+                    else if (T == 3) launch(std::true_type{}, std::integral_constant<int, 3>{});
+                    else launch(std::true_type{}, std::integral_constant<int, 4>{});
+                } else {
+                    if (T == 2) launch(std::false_type{}, std::integral_constant<int, 2>{});
+                    else if (T == 3) launch(std::false_type{}, std::integral_constant<int, 3>{});
+                    else launch(std::false_type{}, std::integral_constant<int, 4>{});
+                }
+            } else
+#endif
             matmat_bf16_pair_small_kernel<8, 4><<<(cfg.experts + cfg.latent + 7) / 8, 256, 0, stream>>>(
-                reinterpret_cast<const std::uint16_t *>(store.req(p + "ffn_gate_inp.weight").dev->p),
+                reinterpret_cast<const std::uint16_t *>(tg.dev->p),
                 pf.moe_logits->p, cfg.experts,
                 reinterpret_cast<const std::uint16_t *>(store.req(p + "ffn_latent_down.weight").dev->p),
                 pf.moe_z->p, cfg.latent, pf.shortcut->p, T, cfg.hidden);
@@ -5173,6 +5839,28 @@ struct NanoRunner {
 #endif
         const auto &out_w = store.req("output.weight");
 #ifndef __HIPCC__
+        if (out_w.dtype == GgmlType::IU4_G64_SOA || out_w.dtype == GgmlType::Q8_0_SOA) {
+            gpu::check(STRIX_GN_API(MemsetAsync)(bad_flag.p, 0, sizeof(unsigned), stream));
+            const bool is_iu4 = (out_w.dtype == GgmlType::IU4_G64_SOA);
+            auto launch = [&](auto iu4_tag, auto bm_tag) {
+                argmax_soa_batch_partial_cuda_kernel<decltype(iu4_tag)::value, 8, decltype(bm_tag)::value><<<argmax_blocks, 256, 0, stream>>>(
+                    out_w.dev->p, h_batch, d_batch_part_val.p, d_batch_part_id.p, bad_flag.p, cfg.hidden, cfg.vocab);
+            };
+            if (is_iu4) {
+                if (M == 1) launch(std::true_type{}, std::integral_constant<int, 1>{});
+                else if (M == 2) launch(std::true_type{}, std::integral_constant<int, 2>{});
+                else if (M == 3) launch(std::true_type{}, std::integral_constant<int, 3>{});
+                else launch(std::true_type{}, std::integral_constant<int, 4>{});
+            } else {
+                if (M == 1) launch(std::false_type{}, std::integral_constant<int, 1>{});
+                else if (M == 2) launch(std::false_type{}, std::integral_constant<int, 2>{});
+                else if (M == 3) launch(std::false_type{}, std::integral_constant<int, 3>{});
+                else launch(std::false_type{}, std::integral_constant<int, 4>{});
+            }
+            argmax_batch_final_kernel<<<M, 256, 0, stream>>>(d_batch_part_val.p, d_batch_part_id.p, argmax_blocks,
+                                                             d_batch_best_id.p, d_batch_best_val.p);
+            return;
+        }
         if (screened_head && M <= 4U) {
             screened_head->enqueue(reinterpret_cast<const std::uint16_t *>(out_w.dev->p), h_batch, M,
                                    d_batch_part_val.p, d_batch_part_id.p, bad_flag.p,
@@ -5207,6 +5895,21 @@ struct NanoRunner {
 #endif
         const auto &out_w = store.req("output.weight");
 #ifndef __HIPCC__
+        if (out_w.dtype == GgmlType::IU4_G64_SOA || out_w.dtype == GgmlType::Q8_0_SOA) {
+            gpu::check(STRIX_GN_API(MemsetAsync)(bad_flag.p, 0, sizeof(unsigned), stream));
+            if (out_w.dtype == GgmlType::IU4_G64_SOA) {
+                argmax_soa_batch_partial_cuda_kernel<true, 8, 1><<<argmax_blocks, 256, 0, stream>>>(
+                    out_w.dev->p, h, d_batch_part_val.p, d_batch_part_id.p, bad_flag.p, cfg.hidden, cfg.vocab);
+            } else {
+                argmax_soa_batch_partial_cuda_kernel<false, 8, 1><<<argmax_blocks, 256, 0, stream>>>(
+                    out_w.dev->p, h, d_batch_part_val.p, d_batch_part_id.p, bad_flag.p, cfg.hidden, cfg.vocab);
+            }
+            argmax_batch_final_kernel<<<1, 256, 0, stream>>>(d_batch_part_val.p, d_batch_part_id.p, argmax_blocks,
+                                                             out_id, d_batch_best_val.p);
+            prof_dec_mark(&dec_prof.output_head_ms);
+            if (dec_prof_active) dec_prof.output_head_bytes += out_w.dev->n;
+            return;
+        }
         if (screened_head) {
             screened_head->enqueue(reinterpret_cast<const std::uint16_t *>(out_w.dev->p), h, 1U,
                                    d_batch_part_val.p, d_batch_part_id.p, bad_flag.p,
@@ -5400,7 +6103,10 @@ inline int run_main(int argc, char **argv) {
         if (!screen_bits_set) screen_bits = 6U;
     }
 #else
-    if (screened_bits > 0) {
+    if (dense_fmt != DenseFmt::BF16) {
+        runner.store.quantize_all_dense(dense_fmt, runner.stream, "Main");
+        runner.store.quantize_output_head_soa(dense_fmt, runner.stream);
+    } else if (screened_bits > 0) {
         const auto &out_w = runner.store.req("output.weight");
         auto sh_ptr = std::make_unique<ExactScreenedHead>();
         if (sh_ptr->init(reinterpret_cast<const std::uint16_t *>(out_w.dev->p),
