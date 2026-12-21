@@ -250,6 +250,29 @@ void test_env_flag_gating() {
     set_env_var("STRIX_SPEC_DEFERRED_ADMIT", "0");
 }
 
+void test_explicit_disable_overrides_env_on() {
+    // Regression guard for per-layer GatedBank callers (e.g. NemoChonk-422B
+    // SpecDeferredAdmit): passing enable=false must suppress all deferred-admit
+    // TierStream calls even when STRIX_SPEC_DEFERRED_ADMIT=1 is set globally.
+    set_env_var("STRIX_SPEC_DEFERRED_ADMIT", "1");
+    require(strix::tier::spec_deferred_admit_enabled(), "env should be ON");
+
+    mock_new_ts::Ctx ctx;
+    strix::tier::DeferredAdmitTracker tracker(false);
+    require(!tracker.enabled(), "explicit disable must override env");
+    require(!tracker.begin_pass<mock_new_ts::Ctx, strix::tier::DeferredUnit>(&ctx, 3U),
+            "begin_pass must stay inactive when explicitly disabled");
+    tracker.record_miss(0U, 0, 4);
+    require(!tracker.commit_accepted<mock_new_ts::Ctx, strix::tier::DeferredUnit>(&ctx, 2U),
+            "commit_accepted must return false when explicitly disabled");
+    tracker.discard<mock_new_ts::Ctx, strix::tier::DeferredUnit>(&ctx);
+    tracker.disable(&ctx);
+    require(ctx.set_calls == 0 && ctx.commit_calls == 0,
+            "explicitly disabled tracker must make 0 TierStream deferred-admit calls");
+
+    set_env_var("STRIX_SPEC_DEFERRED_ADMIT", "0");
+}
+
 #if __has_include(<tierstream/ts.h>)
 void test_real_tierstream_header_detection() {
     // When built against TierStream main (fb820f8+), both C APIs are detected at compile time.
@@ -270,6 +293,7 @@ int main() {
     test_single_row_and_capacity_refusal_and_discard();
     test_multi_slot_mask_and_r16();
     test_env_flag_gating();
+    test_explicit_disable_overrides_env_on();
 #if __has_include(<tierstream/ts.h>)
     test_real_tierstream_header_detection();
 #endif
