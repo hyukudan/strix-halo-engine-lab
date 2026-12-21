@@ -216,6 +216,12 @@ inline std::string expert_regime(const qp::Config& c) {
         std::string(qwen_packs::expert_arithmetic_name(c.expert_arithmetic)) + ",else:" +
         std::string(qwen_packs::expert_arithmetic_name(*c.expert_narrow));
 }
+inline bool has_turbo_identity(const qp::Config& c) {
+    return !c.turbo_namespace.empty() || c.turbo_onfly_nvfp4;
+}
+inline std::string turbo_identity(const qp::Config& c) {
+    return "turbo=" + c.turbo_namespace + ";turbo_onfly_nvfp4=" + (c.turbo_onfly_nvfp4 ? "1" : "0");
+}
 // Contract of a resolved config: without a split, the historical bytes; with one, the rule in brackets.
 inline std::string with_expert_arithmetic(std::string contract, const qp::Config& c) {
     if (!c.expert_narrow) return with_expert_arithmetic(std::move(contract), c.expert_arithmetic);
@@ -272,7 +278,8 @@ inline Resolved resolve(const Request& r, Entry entry, std::string_view default_
                    !qwen_packs::admit_file(info, qwen_packs::gsq_i8_turbo_contract).pack) {
             // Non-GSQ packs (e.g. Q4_K type 12 routed experts) cannot run gsq-iq-i8mma-turbo-cuda-v1 or
             // gsq-iq-bf16mma-cuda-v1. Keep the pack's incumbent expert arithmetic unless those GSQ levers
-            // were requested explicitly, so --profile turbo uses nvfp4-a8-v1 on dense Q8_0 roles.
+            // were requested explicitly, so --profile turbo keeps native weights (or runs nvfp4-a8-v1 with
+            // --turbo-weights onfly).
             for (auto& row : out.resolution.entries) {
                 if (row.lever->name != "expert_fast" && row.lever->name != "expert_turbo" &&
                     row.lever->name != "expert_turbo_rows") continue;
@@ -281,7 +288,9 @@ inline Resolved resolve(const Request& r, Entry entry, std::string_view default_
                 row.value = "0";
                 row.status = pr::Status::off;
                 row.ladder.clear();
-                row.reason = "routed experts are not GSQ; incumbent expert arithmetic kept for nvfp4-a8-v1 dense turbo";
+                row.reason = c.turbo_onfly_nvfp4
+                    ? "routed experts are not GSQ; incumbent expert arithmetic kept for nvfp4-a8-v1 dense turbo"
+                    : "routed experts are not GSQ; incumbent expert arithmetic kept with native dense weights";
             }
             out.choice = cp::choose(out.resolution);
         }
@@ -345,6 +354,7 @@ inline Resolved resolve(const Request& r, Entry entry, std::string_view default_
     out.contract = with_expert_arithmetic(cp::arithmetic_contract(out.choice), c);
     if (c.qsa_kv_fp16) out.contract += ";kv=" + std::string(cp::kFp16KvIdentity);
     if (c.decode_f32_residual) out.contract += ";decode=" + std::string(residual_precision::kIdentity);
+    if (has_turbo_identity(c)) out.contract += ";" + turbo_identity(c);
     {  // once per process: the first resolution is the run's
         static const bool all_on_record = (report_all_on(out.choice, c, std::cerr), true);
         (void)all_on_record;
@@ -553,6 +563,7 @@ inline std::string config_arithmetic_contract(const qp::Config& c) {
     auto contract = with_expert_arithmetic(cp::arithmetic_contract(choice_of(c)), c);
     if (c.qsa_kv_fp16) contract += ";kv=" + std::string(cp::kFp16KvIdentity);
     if (c.decode_f32_residual) contract += ";decode=" + std::string(residual_precision::kIdentity);
+    if (has_turbo_identity(c)) contract += ";" + turbo_identity(c);
     return contract;
 }
 // Routed-expert arithmetic classes the loaded engine MAY dispatch (qwen_moe enqueue_routed), from load-time facts only.
@@ -649,6 +660,9 @@ inline ::strix::cuda::qwen_route::Identity numerical_identity(const qp::Config& 
         id.hash = route::hash_part(id.hash, "prefill-lowbit-allocation-v1");
         id.hash = route::hash_part(id.hash, std::to_string(c.prefill_allocation->identity()));
     }
+    if (has_turbo_identity(c)) {
+        id.hash = route::hash_part(id.hash, turbo_identity(c));
+    }
     return id;
 }
 // Hand-off producer id: the exact CUDA path keeps its historical id bytes; a FAST arithmetic folds its contract in, so an
@@ -658,10 +672,15 @@ inline std::uint64_t handoff_numerical_id(std::string_view exact_name, const cp:
     return fnv64(std::string(exact_name) + "|" + cp::arithmetic_contract(choice) + "|" + cp::form_identities(choice));
 }
 inline std::uint64_t handoff_numerical_id_config(std::string_view exact_name,const qp::Config& config) {
-    if(config.expert_arithmetic==qwen_packs::ExpertArithmetic::incumbent)
+    if(config.expert_arithmetic==qwen_packs::ExpertArithmetic::incumbent && !has_turbo_identity(config))
         return handoff_numerical_id(exact_name,choice_of(config));
-    return fnv64(std::string(exact_name)+"|"+cp::arithmetic_contract(choice_of(config))+"|"+
-                 cp::form_identities(choice_of(config))+"|"+(config.expert_narrow?expert_regime(config):
-                 std::string(qwen_packs::expert_arithmetic_name(config.expert_arithmetic))));
+    std::string id = std::string(exact_name)+"|"+cp::arithmetic_contract(choice_of(config))+"|"+
+                     cp::form_identities(choice_of(config));
+    if(config.expert_arithmetic!=qwen_packs::ExpertArithmetic::incumbent)
+        id += "|"+(config.expert_narrow?expert_regime(config):
+              std::string(qwen_packs::expert_arithmetic_name(config.expert_arithmetic)));
+    if(has_turbo_identity(config))
+        id += "|"+turbo_identity(config);
+    return fnv64(id);
 }
 }  // namespace strix::cuda::qwen_options
