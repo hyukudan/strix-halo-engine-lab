@@ -1,3 +1,4 @@
+#include "flash_fast.cuh"
 #include "gguf_nano_adapter.cuh"
 #include "nemochonk/reference.hpp"
 #include "ragged_bank.cuh"
@@ -619,6 +620,8 @@ int main(int argc, char **argv) try {
     bool mtp_probe = false, chat = false, probability = false;
     bool use_ragged = false;
     unsigned ragged_layers = 16;
+    bool use_fast = false, force_reference = false;
+    std::string dense_fmt_str = "q8_0";
     unsigned count = 1, depth = 3;
     // Every schedule below keeps the tokens of the serial full-head path, so
     // each tier admits all of them. The tier only chooses the defaults.
@@ -663,6 +666,14 @@ int main(int argc, char **argv) try {
             use_ragged = true;
             continue;
         }
+        if (arg == "--fast") {
+            use_fast = true;
+            continue;
+        }
+        if (arg == "--reference") {
+            force_reference = true;
+            continue;
+        }
         if (arg == "--screened-lm-head" || arg == "--full-lm-head") {
             screened = arg == "--screened-lm-head";
             continue;
@@ -693,6 +704,9 @@ int main(int argc, char **argv) try {
         else if (arg == "--ragged-layers") {
             ragged_layers = number(value, 1, 37);
             use_ragged = true;
+        } else if (arg == "--dense-fmt") {
+            dense_fmt_str = value;
+            use_fast = true;
         }
 #ifdef STRIX_ROW_TIERSTREAM
         else if (arg == "--weight-dirs")
@@ -794,6 +808,101 @@ int main(int argc, char **argv) try {
     auto descriptor = [](std::string path) {
         return std::filesystem::is_directory(path) ? path + "/desc.json" : path;
     };
+#ifdef __HIPCC__
+    if (use_fast && !force_reference) {
+        if (experts.empty())
+            throw std::invalid_argument("--fast requires --experts-dir");
+        if (!probe.empty() || !trace_path.empty())
+            throw std::invalid_argument("--fast does not support --probe or --trace (use --reference)");
+        const auto desc_path = descriptor(experts);
+        auto desc_doc = load(desc_path);
+        const auto &sources = field(desc_doc, "sources").as_array();
+        std::vector<std::string> layer_paths;
+        layer_paths.reserve(sources.size());
+        for (const auto &src : sources)
+            layer_paths.push_back(field(src, "path").as_string());
+        auto params = load(root + "/params.json");
+        const std::string pat = field(params, "hybrid_layer_pattern").as_string();
+        if (pat.size() != 92)
+            throw std::runtime_error("flash_fast: invalid hybrid_layer_pattern");
+        const unsigned world = paired ? 2U : 1U;
+        const unsigned rank = paired ? unsigned(pair_rank) : 0U;
+        const unsigned rl = use_ragged ? ragged_layers : 0U;
+        const auto dfmt = flash_fast::parse_dense_format(dense_fmt_str);
+
+        using FastClock = std::chrono::steady_clock;
+        const auto load_t0 = FastClock::now();
+        flash_fast::FlashFastRunner fast_model(root, layer_paths, rl, dfmt, unsigned(cap), rank, world, pat);
+
+#ifdef STRIX_ROW_EP2
+        dist::OpenedTransport opened;
+        std::unique_ptr<flash_fast::PartialLink> plink;
+        if (paired) {
+            dist::PairOptions wait;
+            wait.timeout = std::chrono::seconds(pair_wait);
+            wait.print_receipt = true;
+            opened = dist::open_pair(pair_spec(pair_peer, rank), std::uint32_t(rank), wait);
+            plink = std::make_unique<flash_fast::PartialLink>(*opened.host, rank, flash_fast::kLatent);
+            std::cerr << "EP2 fast rank " << rank << " of 2 over " << opened.host->name()
+                      << ", experts " << rank * 256U << ".." << rank * 256U + 255U << "\n";
+        }
+        const dist::PairAbortOnUnwind abort_on_failure(opened.host.get(), std::uint32_t(paired ? pair_rank : 0));
+        auto exchange_fn = [&](std::span<const unsigned> r_ids, float *partial) {
+            if (plink) plink->exchange_and_add(r_ids, partial);
+        };
+#else
+        auto exchange_fn = [&](std::span<const unsigned>, float *) {};
+#endif
+        const double load_sec = std::chrono::duration<double>(FastClock::now() - load_t0).count();
+        const unsigned stop = tok.special("</s>");
+
+        // Prefill
+        const auto pf_t0 = FastClock::now();
+        for (auto id : ids)
+            fast_model.forward_token(id, exchange_fn);
+        const double pf_sec = std::chrono::duration<double>(FastClock::now() - pf_t0).count();
+        const std::uint64_t hdig = digest ? fast_model.hidden_digest() : 0ULL;
+
+        // Decode
+        fast_model.reset_prof();
+        gpu::Ids output;
+        output.reserve(count);
+        const auto dec_t0 = FastClock::now();
+        unsigned next = fast_model.select_next();
+        output.push_back(next);
+        for (unsigned step = 1; step < count; ++step) {
+            if (next == stop) break;
+            fast_model.forward_token(next, exchange_fn);
+            next = fast_model.select_next();
+            output.push_back(next);
+        }
+        const double dec_sec = std::chrono::duration<double>(FastClock::now() - dec_t0).count();
+        fast_model.print_prof("decode");
+        const unsigned gen_n = output.size() > 1 ? unsigned(output.size() - 1) : 0U;
+
+        if (stats) {
+            std::cerr << "load time " << load_sec << " s (dense " << fast_model.dense_gib()
+                      << " GiB, experts " << fast_model.expert_gib() << " GiB)\n";
+            std::cerr << "timing load " << load_sec << " s prefill " << pf_sec << " s ("
+                      << (pf_sec > 0 ? double(ids.size()) / pf_sec : 0.0) << " tok/s) decode " << dec_sec
+                      << " s (" << (dec_sec > 0 && gen_n ? double(gen_n) / dec_sec : 0.0) << " tok/s, " << gen_n
+                      << " steps after 1st)\n";
+            std::cerr << "path gpu-resident dense_fmt " << dense_fmt_str
+                      << " ragged_layers " << rl << " ep_world " << world << "\n";
+        }
+#ifdef STRIX_ROW_EP2
+        if (plink)
+            std::cerr << "EP2 partial rounds " << plink->rounds() << " wire " << plink->bytes() << " B\n";
+#endif
+        if (digest)
+            std::cerr << "hidden digest " << hdig << "\n";
+        for (auto id : output)
+            std::cerr << id << " ";
+        std::cerr << "\n";
+        std::cout << tok.decode(output) << "\n";
+        return 0;
+    }
+#endif
     using LoadClock = std::chrono::steady_clock;
     const auto load_t0 = LoadClock::now();
     Runner model(root, cap);
