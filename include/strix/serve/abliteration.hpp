@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/core/loop_adapter.hpp"
 #include "strix/weight_archive.hpp"
 
 #include <algorithm>
@@ -8,6 +9,7 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -65,6 +67,23 @@ struct SteeringLayerVector {
     std::uint32_t layer = 0;
     std::string site = "residual";
     std::vector<float> direction; // Unit-normalized: ||r_l||_2 == 1.0
+};
+
+// Low-rank delta factor pair for Mode B: y += alpha * B(A(x)).
+// Reuses strix::core::AdapterMatrix (row-major [rows][cols] = [outputs][inputs]):
+//   a = {name}.lora_B [rank, in_dim]   (right SVD factor: z = A * x)
+//   b = {name}.lora_A [out_dim, rank]  (left SVD factor:  y += alpha * B * z)
+// Matching tools/extract_delta.py (--mode lowrank) where lora_A @ lora_B ~= delta.
+struct SteeringLowRankDelta {
+    static constexpr std::uint32_t kNoLayer = std::numeric_limits<std::uint32_t>::max();
+
+    std::string name;
+    std::uint32_t layer = kNoLayer;
+    std::uint32_t rank = 0;
+    std::uint32_t in_dim = 0;
+    std::uint32_t out_dim = 0;
+    core::AdapterMatrix a; // [rank, in_dim]
+    core::AdapterMatrix b; // [out_dim, rank]
 };
 
 namespace detail {
@@ -126,6 +145,73 @@ inline void normalize_direction_vector(std::vector<float>& vec, const std::strin
     }
 }
 
+[[nodiscard]] inline bool parse_lowrank_tensor_name(
+    std::string_view name,
+    std::string& out_base,
+    bool& out_is_left_factor)
+{
+    constexpr std::string_view kSuffixA = ".lora_A";
+    constexpr std::string_view kSuffixB = ".lora_B";
+    if (name.ends_with(kSuffixA) && name.size() > kSuffixA.size()) {
+        out_base.assign(name.substr(0U, name.size() - kSuffixA.size()));
+        out_is_left_factor = true;
+        return true;
+    }
+    if (name.ends_with(kSuffixB) && name.size() > kSuffixB.size()) {
+        out_base.assign(name.substr(0U, name.size() - kSuffixB.size()));
+        out_is_left_factor = false;
+        return true;
+    }
+    return false;
+}
+
+// Mirrors tools/extract_delta.py LAYER_RE = r"(?:^|\.)layers?\.(\d+)\.".
+[[nodiscard]] inline std::uint32_t parse_optional_layer_index(std::string_view name) {
+    std::size_t pos = 0;
+    while (pos < name.size()) {
+        const bool at_boundary = (pos == 0U || name[pos - 1U] == '.');
+        if (at_boundary) {
+            std::size_t prefix_len = 0U;
+            if (name.substr(pos).starts_with("layers.")) {
+                prefix_len = 7U;
+            } else if (name.substr(pos).starts_with("layer.")) {
+                prefix_len = 6U;
+            }
+            if (prefix_len > 0U) {
+                const std::size_t num_start = pos + prefix_len;
+                std::size_t num_end = num_start;
+                while (num_end < name.size() && name[num_end] >= '0' && name[num_end] <= '9') {
+                    ++num_end;
+                }
+                if (num_end > num_start && num_end < name.size() && name[num_end] == '.') {
+                    return parse_strict_u32(name.substr(num_start, num_end - num_start), "layer");
+                }
+            }
+        }
+        const std::size_t next_dot = name.find('.', pos);
+        if (next_dot == std::string_view::npos) {
+            break;
+        }
+        pos = next_dot + 1U;
+    }
+    return SteeringLowRankDelta::kNoLayer;
+}
+
+[[nodiscard]] inline std::uint64_t checked_mul_u64(std::uint64_t a, std::uint64_t b, const std::string& tensor_name) {
+    if (a != 0U && b > std::numeric_limits<std::uint64_t>::max() / a) {
+        throw std::runtime_error("steering sidecar tensor element count overflows uint64: " + tensor_name);
+    }
+    return a * b;
+}
+
+inline void validate_finite_f32(const std::vector<float>& values, const std::string& tensor_name) {
+    for (const float v : values) {
+        if (!std::isfinite(v)) {
+            throw std::runtime_error("steering sidecar tensor contains non-finite value: " + tensor_name);
+        }
+    }
+}
+
 } // namespace detail
 
 struct SteeringPlan {
@@ -136,6 +222,7 @@ struct SteeringPlan {
     std::uint32_t num_layers = 0;
     std::uint32_t rank = 0;
     std::vector<SteeringLayerVector> vectors;
+    std::vector<SteeringLowRankDelta> lowrank_deltas;
 
     [[nodiscard]] bool loaded() const noexcept {
         return mode != SteeringMode::Off;
@@ -147,6 +234,17 @@ struct SteeringPlan {
     {
         for (const auto& entry : vectors) {
             if (entry.layer == layer && entry.site == site) {
+                return &entry;
+            }
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] const SteeringLowRankDelta* find_lowrank(
+        std::string_view name) const noexcept
+    {
+        for (const auto& entry : lowrank_deltas) {
+            if (entry.name == name) {
                 return &entry;
             }
         }
@@ -251,6 +349,107 @@ struct SteeringPlan {
                       [](const SteeringLayerVector& a, const SteeringLayerVector& b) {
                           return (a.layer != b.layer) ? (a.layer < b.layer) : (a.site < b.site);
                       });
+        } else if (plan.mode == SteeringMode::LowRankDelta) {
+            if (plan.rank == 0U) {
+                throw std::runtime_error("steering sidecar metadata 'rank' must be > 0 in lowrank mode");
+            }
+
+            struct PendingPair {
+                bool has_left = false;  // .lora_A [out, r]
+                bool has_right = false; // .lora_B [r, in]
+                core::AdapterMatrix left;
+                core::AdapterMatrix right;
+            };
+            std::map<std::string, PendingPair> pending;
+
+            for (const auto& t : safe.tensors) {
+                std::string base_name;
+                bool is_left = false;
+                if (!detail::parse_lowrank_tensor_name(t.name, base_name, is_left)) {
+                    throw std::runtime_error("steering sidecar unexpected tensor name in lowrank mode: " + t.name);
+                }
+                if (t.dtype != "F32") {
+                    throw std::runtime_error(
+                        "steering sidecar lowrank tensor must have dtype F32: " + t.name + " (got " + t.dtype + ")");
+                }
+                if (t.shape.size() != 2U || t.shape[0] == 0U || t.shape[1] == 0U) {
+                    throw std::runtime_error(
+                        "steering sidecar lowrank tensor must be non-empty 2D matrix: " + t.name);
+                }
+                if (t.shape[0] > std::numeric_limits<std::uint32_t>::max() ||
+                    t.shape[1] > std::numeric_limits<std::uint32_t>::max()) {
+                    throw std::runtime_error(
+                        "steering sidecar lowrank tensor dimension overflows uint32: " + t.name);
+                }
+                const std::uint64_t elem_count = detail::checked_mul_u64(t.shape[0], t.shape[1], t.name);
+                const std::uint64_t expected_bytes = detail::checked_mul_u64(elem_count, sizeof(float), t.name);
+                if (t.bytes != expected_bytes || t.offset > safe.storage->size() ||
+                    t.bytes > safe.storage->size() - t.offset) {
+                    throw std::runtime_error("steering sidecar lowrank tensor byte range invalid: " + t.name);
+                }
+
+                PendingPair& pair = pending[base_name];
+                if (is_left ? pair.has_left : pair.has_right) {
+                    throw std::runtime_error("steering sidecar duplicate lowrank tensor: " + t.name);
+                }
+
+                core::AdapterMatrix mat;
+                mat.rows = static_cast<unsigned>(t.shape[0]);
+                mat.cols = static_cast<unsigned>(t.shape[1]);
+                mat.w.resize(static_cast<std::size_t>(elem_count));
+                std::memcpy(mat.w.data(), safe.storage->data() + t.offset, static_cast<std::size_t>(expected_bytes));
+                detail::validate_finite_f32(mat.w, t.name);
+
+                if (is_left) {
+                    pair.left = std::move(mat);
+                    pair.has_left = true;
+                } else {
+                    pair.right = std::move(mat);
+                    pair.has_right = true;
+                }
+            }
+
+            if (pending.empty()) {
+                throw std::runtime_error("steering sidecar in lowrank mode contains no (A, B) pairs");
+            }
+
+            plan.lowrank_deltas.reserve(pending.size());
+            for (auto& [base_name, pair] : pending) {
+                if (!pair.has_left || !pair.has_right) {
+                    throw std::runtime_error(
+                        "steering sidecar missing matching .lora_A/.lora_B pair for: " + base_name);
+                }
+                const unsigned rank_left = pair.left.cols;   // .lora_A is [out, r]
+                const unsigned rank_right = pair.right.rows; // .lora_B is [r, in]
+                if (rank_left != rank_right) {
+                    throw std::runtime_error(
+                        "steering sidecar lowrank inner rank mismatch for " + base_name +
+                        ": lora_A cols=" + std::to_string(rank_left) +
+                        " vs lora_B rows=" + std::to_string(rank_right));
+                }
+                if (rank_left == 0U || rank_left > plan.rank) {
+                    throw std::runtime_error(
+                        "steering sidecar lowrank effective rank out of range for " + base_name +
+                        ": got " + std::to_string(rank_left) + " (metadata rank=" + std::to_string(plan.rank) + ")");
+                }
+                const std::uint32_t layer = detail::parse_optional_layer_index(base_name);
+                if (layer != SteeringLowRankDelta::kNoLayer && layer >= plan.num_layers) {
+                    throw std::runtime_error(
+                        "steering sidecar tensor layer index out of range: " + base_name +
+                        " (num_layers=" + std::to_string(plan.num_layers) + ")");
+                }
+
+                SteeringLowRankDelta entry;
+                entry.name = base_name;
+                entry.layer = layer;
+                entry.rank = static_cast<std::uint32_t>(rank_left);
+                entry.in_dim = static_cast<std::uint32_t>(pair.right.cols);
+                entry.out_dim = static_cast<std::uint32_t>(pair.left.rows);
+                // Map extract_delta.py factors into AdapterMatrix convention: y += alpha * b(a(x)).
+                entry.a = std::move(pair.right); // [rank, in_dim]
+                entry.b = std::move(pair.left);  // [out_dim, rank]
+                plan.lowrank_deltas.push_back(std::move(entry));
+            }
         }
 
         return plan;
@@ -277,6 +476,84 @@ inline void apply_direction_proj_host(
     for (unsigned i = 0; i < hidden; ++i) {
         h[i] = static_cast<float>(static_cast<double>(h[i]) - coeff * static_cast<double>(r_l[i]));
     }
+}
+
+// Exact host reference for Mode B low-rank delta injection:
+//   y[row, o] += alpha * sum_k B[o, k] * (sum_i A[k, i] * x[row, i])
+// where A is row-major [rank, in_dim] and B is row-major [out_dim, rank].
+// Accumulates in FP64 for tight accuracy.
+// When alpha == 0.0f (or dims/pointers are empty/null), returns immediately with
+// zero heap allocation and leaves y bitwise identical.
+inline void apply_lowrank_delta_host(
+    float* y,
+    unsigned rows,
+    unsigned out_dim,
+    const float* x,
+    unsigned in_dim,
+    const float* a,
+    const float* b,
+    unsigned rank,
+    float alpha)
+{
+    if (alpha == 0.0f || rows == 0U || out_dim == 0U || in_dim == 0U || rank == 0U ||
+        y == nullptr || x == nullptr || a == nullptr || b == nullptr) {
+        return;
+    }
+
+    constexpr unsigned kStackRankCap = 64U;
+    double z_stack[kStackRankCap];
+    std::vector<double> z_heap;
+    double* z = z_stack;
+    if (rank > kStackRankCap) {
+        z_heap.resize(rank);
+        z = z_heap.data();
+    }
+
+    const double alpha_d = static_cast<double>(alpha);
+    for (unsigned row = 0U; row < rows; ++row) {
+        const float* x_row = x + static_cast<std::size_t>(row) * static_cast<std::size_t>(in_dim);
+        float* y_row = y + static_cast<std::size_t>(row) * static_cast<std::size_t>(out_dim);
+
+        for (unsigned k = 0U; k < rank; ++k) {
+            const float* a_row = a + static_cast<std::size_t>(k) * static_cast<std::size_t>(in_dim);
+            double acc = 0.0;
+            for (unsigned i = 0U; i < in_dim; ++i) {
+                acc += static_cast<double>(a_row[i]) * static_cast<double>(x_row[i]);
+            }
+            z[k] = acc;
+        }
+
+        for (unsigned o = 0U; o < out_dim; ++o) {
+            const float* b_row = b + static_cast<std::size_t>(o) * static_cast<std::size_t>(rank);
+            double acc = 0.0;
+            for (unsigned k = 0U; k < rank; ++k) {
+                acc += static_cast<double>(b_row[k]) * z[k];
+            }
+            y_row[o] = static_cast<float>(static_cast<double>(y_row[o]) + alpha_d * acc);
+        }
+    }
+}
+
+inline void apply_lowrank_delta_host(
+    float* y,
+    unsigned rows,
+    const float* x,
+    const SteeringLowRankDelta& delta,
+    float alpha)
+{
+    if (alpha == 0.0f || rows == 0U || y == nullptr || x == nullptr) {
+        return;
+    }
+    apply_lowrank_delta_host(
+        y,
+        rows,
+        delta.out_dim,
+        x,
+        delta.in_dim,
+        delta.a.w.data(),
+        delta.b.w.data(),
+        delta.rank,
+        alpha);
 }
 
 } // namespace strix::serve
