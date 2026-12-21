@@ -273,6 +273,32 @@ void test_explicit_disable_overrides_env_on() {
     set_env_var("STRIX_SPEC_DEFERRED_ADMIT", "0");
 }
 
+void test_non_speculative_multirow_disables_deferral() {
+    mock_new_ts::Ctx ctx;
+    strix::tier::DeferredAdmitTracker tracker(true);
+
+    // Plain C=2 and C=8 non-speculative batches must not enable deferred admission.
+    require(!tracker.begin_pass<mock_new_ts::Ctx, strix::tier::DeferredUnit>(&ctx, 2U, false),
+            "plain C=2 (speculative=false) must not activate deferred admission");
+    require(!tracker.begin_pass<mock_new_ts::Ctx, strix::tier::DeferredUnit>(&ctx, 8U, false),
+            "plain C=8 (speculative=false) must not activate deferred admission");
+    require(ctx.set_calls == 0 && !tracker.is_context_deferred(),
+            "non-speculative multi-row batches must make 0 enable calls when inactive");
+
+    // A speculative multi-row pass enables deferred admission.
+    require(tracker.begin_pass<mock_new_ts::Ctx, strix::tier::DeferredUnit>(&ctx, 4U, true),
+            "speculative R=4 must activate deferred admission");
+    require(ctx.set_calls == 1 && ctx.last_enable == 1 && tracker.is_context_deferred(),
+            "context should now be deferred");
+    tracker.discard<mock_new_ts::Ctx, strix::tier::DeferredUnit>(&ctx);
+
+    // Switching back to a plain C=2 non-speculative batch must disable deferred admission.
+    require(!tracker.begin_pass<mock_new_ts::Ctx, strix::tier::DeferredUnit>(&ctx, 2U, false),
+            "plain C=2 after speculative pass must not activate deferred admission");
+    require(ctx.set_calls == 2 && ctx.last_enable == 0 && !tracker.is_context_deferred(),
+            "plain C=2 must disable deferred admission on the context");
+}
+
 #if __has_include(<tierstream/ts.h>)
 void test_real_tierstream_header_detection() {
     // When built against TierStream main (fb820f8+), both C APIs are detected at compile time.
@@ -294,6 +320,7 @@ int main() {
     test_multi_slot_mask_and_r16();
     test_env_flag_gating();
     test_explicit_disable_overrides_env_on();
+    test_non_speculative_multirow_disables_deferral();
 #if __has_include(<tierstream/ts.h>)
     test_real_tierstream_header_detection();
 #endif

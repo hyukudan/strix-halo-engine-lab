@@ -83,11 +83,12 @@ public:
     [[nodiscard]] const Stats& stats() const noexcept { return stats_; }
 
     // Call between tokens (before ts_begin). Enables TierStream deferred
-    // admission when `enabled_` is true and `rows > 1` (speculative pass).
-    // For single-row non-speculative passes (`rows <= 1`), disables deferred
-    // mode if previously active so normal admission stays fast.
+    // admission when `enabled_` is true, `speculative` is true, and `rows > 1`
+    // (speculative verification pass). For single-row or non-speculative
+    // multi-row passes (e.g. plain C=2/C=8 decode), disables deferred mode if
+    // previously active so normal admission stays intact.
     template <class Context, class Unit = DefaultDeferredUnit>
-    bool begin_pass(Context* ctx, std::uint32_t rows) {
+    bool begin_pass(Context* ctx, std::uint32_t rows, bool speculative = true) {
         clear_rows();
         active_ = false;
         rows_ = 0;
@@ -95,9 +96,10 @@ public:
         if constexpr (!detail::has_ts_deferred_admit_set<Context>() ||
                       !detail::has_ts_deferred_admit_commit<Context, Unit>()) {
             (void)rows;
+            (void)speculative;
             return false;
         } else {
-            if (rows <= 1U) {
+            if (rows <= 1U || !speculative) {
                 disable(ctx);
                 return false;
             }

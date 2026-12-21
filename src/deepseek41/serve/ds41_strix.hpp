@@ -188,7 +188,7 @@ public:
     ~HipTierSite();
     static std::string slim_identity(const std::filesystem::path& descriptor);
     ds41::PrefillMoeWeights weights(unsigned layer, float limit) const;
-    std::unique_lock<std::mutex> prepare_pass(unsigned rows);
+    std::unique_lock<std::mutex> prepare_pass(unsigned rows, bool speculative = false);
     void begin_pass();
     void enqueue_begin(void* stream);
     unsigned last_misses(unsigned layer) const;
