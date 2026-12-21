@@ -496,6 +496,228 @@ __global__ void k_w2_compacted_batch_accum(rc::CompactLayerView view,
     }
 }
 
+// Shared descriptor for zero-sync GPU-grouped multi-token MoE dispatch (CNT <= 8).
+struct alignas(16) MoeExpertGroup {
+    std::uint32_t lid;      // local expert index [0, expert_count)
+    std::uint32_t cnt;      // 1..8 tokens sharing this expert
+    std::uint32_t tok[8];   // token index in [0, BM)
+    std::uint32_t slot[8];  // flat slot index = tok * top_k + i in [0, BM * top_k)
+};
+
+// Device-grouped compacted W1 kernel: reads each active expert's weight uint4 ONCE
+// across 1..4 tokens in the group, writing h_slots[slot[c], k] with stride H.
+// Zero host sync, zero LDS, 100% HIP-graph capturable with fixed grid.y = max_groups.
+template <int C>
+__device__ __forceinline__ void w1_compacted_group_body(const rc::CompactLayerView& view,
+                                                        const rc::ExpertMeta& m,
+                                                        const MoeExpertGroup& grp,
+                                                        const float* __restrict__ x,
+                                                        float* __restrict__ h_slots,
+                                                        std::uint32_t k,
+                                                        float clamp,
+                                                        int wid, int lane) {
+    (void)wid;
+    const std::uint32_t L = view.geom.latent;
+    const std::uint32_t H = view.geom.hidden;
+    const std::uint32_t G = view.geom.group_size;
+    if (k >= m.alive_count) {
+        if (lane == 0) {
+#pragma unroll
+            for (int c = 0; c < C; ++c)
+                h_slots[std::size_t(grp.slot[c]) * H + k] = 0.0F;
+        }
+        return;
+    }
+
+    const std::uint32_t n_grp = L >> 5; // G == 32
+    const uint4* w4 = reinterpret_cast<const uint4*>(
+        view.w1_w + m.w1_w_offset + std::size_t(k) * (L >> 1));
+    const std::uint8_t* s_row =
+        view.w1_s + m.w1_s_offset + std::size_t(k) * (L / G);
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    const std::uint32_t l4 = L >> 2;
+
+    float acc[C];
+#pragma unroll
+    for (int c = 0; c < C; ++c) acc[c] = 0.0F;
+
+    for (std::uint32_t g = lane; g < n_grp; g += 32) {
+        const uint4 wv = rb_load_nt_u4(w4 + g);
+        const float sc = 0.5F * dev_e8m0(__ldg(s_row + g));
+        const std::uint32_t xb = g << 3;
+        auto acc_u32 = [&](std::uint32_t u, std::uint32_t off) {
+            const float w0 = dev_e2m1_2x(u) * sc;
+            const float w1 = dev_e2m1_2x(u >> 4) * sc;
+            const float w2 = dev_e2m1_2x(u >> 8) * sc;
+            const float w3 = dev_e2m1_2x(u >> 12) * sc;
+            const float w4v = dev_e2m1_2x(u >> 16) * sc;
+            const float w5 = dev_e2m1_2x(u >> 20) * sc;
+            const float w6 = dev_e2m1_2x(u >> 24) * sc;
+            const float w7 = dev_e2m1_2x(u >> 28) * sc;
+#pragma unroll
+            for (int c = 0; c < C; ++c) {
+                const float4* xc = x4 + std::size_t(grp.tok[c]) * l4 + xb + off;
+                const float4 xa = __ldg(xc);
+                const float4 xb4 = __ldg(xc + 1U);
+                float part = fmaf(w0, xa.x, fmaf(w1, xa.y, fmaf(w2, xa.z, w3 * xa.w)));
+                part = fmaf(w4v, xb4.x, fmaf(w5, xb4.y, fmaf(w6, xb4.z, fmaf(w7, xb4.w, part))));
+                acc[c] += part;
+            }
+        };
+        acc_u32(wv.x, 0U);
+        acc_u32(wv.y, 2U);
+        acc_u32(wv.z, 4U);
+        acc_u32(wv.w, 6U);
+    }
+
+#pragma unroll
+    for (int c = 0; c < C; ++c) {
+        float v = warp_sum32(acc[c]);
+        if (lane == 0) {
+            if (clamp >= 0.0F) {
+                v = fmaxf(v, 0.0F);
+                if (clamp > 0.0F)
+                    v = clamp * tanhf(v / clamp);
+                v *= v;
+            }
+            h_slots[std::size_t(grp.slot[c]) * H + k] = v;
+        }
+    }
+}
+
+__global__ void k_w1_compacted_grouped(rc::CompactLayerView view,
+                                       const MoeExpertGroup* __restrict__ groups,
+                                       const unsigned* __restrict__ n_groups,
+                                       const float* __restrict__ x,
+                                       float* __restrict__ h_slots,
+                                       float clamp) {
+    const unsigned ng = *n_groups;
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const std::uint32_t k = blockIdx.x * kBlockRowsW1 + wid;
+    for (unsigned gid = blockIdx.y; gid < ng; gid += gridDim.y) {
+        const MoeExpertGroup grp = groups[gid];
+        const rc::ExpertMeta m = view.meta[grp.lid];
+        if (k >= m.padded_count) continue;
+        switch (grp.cnt) {
+            case 1U: w1_compacted_group_body<1>(view, m, grp, x, h_slots, k, clamp, wid, lane); break;
+            case 2U: w1_compacted_group_body<2>(view, m, grp, x, h_slots, k, clamp, wid, lane); break;
+            case 3U: w1_compacted_group_body<3>(view, m, grp, x, h_slots, k, clamp, wid, lane); break;
+            case 4U: w1_compacted_group_body<4>(view, m, grp, x, h_slots, k, clamp, wid, lane); break;
+            case 5U: w1_compacted_group_body<5>(view, m, grp, x, h_slots, k, clamp, wid, lane); break;
+            case 6U: w1_compacted_group_body<6>(view, m, grp, x, h_slots, k, clamp, wid, lane); break;
+            case 7U: w1_compacted_group_body<7>(view, m, grp, x, h_slots, k, clamp, wid, lane); break;
+            default: w1_compacted_group_body<8>(view, m, grp, x, h_slots, k, clamp, wid, lane); break;
+        }
+    }
+}
+
+// Device-grouped compacted W2 kernel: reads each active expert's weight uint4 ONCE
+// across 1..4 slots in the group, writing weighted partial y_slots[slot[c], r].
+template <int C>
+__device__ __forceinline__ void w2_compacted_group_body(const rc::CompactLayerView& view,
+                                                        const rc::ExpertMeta& m,
+                                                        const MoeExpertGroup& grp,
+                                                        const float* __restrict__ h_slots,
+                                                        float* __restrict__ y_slots,
+                                                        std::uint32_t r,
+                                                        float scale,
+                                                        const float* __restrict__ wts,
+                                                        int lane) {
+    const std::uint32_t L = view.geom.latent;
+    const std::uint32_t H = view.geom.hidden;
+    const std::uint32_t G = view.geom.group_size;
+    const std::uint32_t padded = m.padded_count;
+    if (padded == 0U) {
+        if (lane == 0) {
+#pragma unroll
+            for (int c = 0; c < C; ++c)
+                y_slots[std::size_t(grp.slot[c]) * L + r] = 0.0F;
+        }
+        return;
+    }
+
+    const std::uint8_t* agrp = view.alive_grp + m.alive_offset;
+    const std::uint32_t row_bytes = padded >> 1;
+    const std::uint32_t n_u4 = padded >> 5;
+    const uint4* w_row_u4 = reinterpret_cast<const uint4*>(
+        view.w2_w + m.w2_w_offset + std::size_t(r) * row_bytes);
+    const std::uint8_t* s_row =
+        view.w2_s + m.w2_s_offset + std::size_t(r) * (H / G);
+
+    float acc[C];
+#pragma unroll
+    for (int c = 0; c < C; ++c) acc[c] = 0.0F;
+
+    for (std::uint32_t u = lane; u < n_u4; u += 32) {
+        const uint4 wv = rb_load_nt_u4(w_row_u4 + u);
+        const std::uint32_t k0 = u << 5;
+        auto do_u32 = [&](std::uint32_t w, std::uint32_t off) {
+            const std::uint32_t kb = k0 + off;
+            const uint2 g8v = __ldg(reinterpret_cast<const uint2*>(agrp + kb));
+            const std::uint32_t g0 = g8v.x;
+            const std::uint32_t g1 = g8v.y;
+            const float w0 = dev_e2m1_2x(w) * (0.5F * dev_e8m0(__ldg(s_row + ((g0) & 0xFFU))));
+            const float w1 = dev_e2m1_2x(w >> 4) * (0.5F * dev_e8m0(__ldg(s_row + ((g0 >> 8) & 0xFFU))));
+            const float w2 = dev_e2m1_2x(w >> 8) * (0.5F * dev_e8m0(__ldg(s_row + ((g0 >> 16) & 0xFFU))));
+            const float w3 = dev_e2m1_2x(w >> 12) * (0.5F * dev_e8m0(__ldg(s_row + ((g0 >> 24) & 0xFFU))));
+            const float w4v = dev_e2m1_2x(w >> 16) * (0.5F * dev_e8m0(__ldg(s_row + ((g1) & 0xFFU))));
+            const float w5 = dev_e2m1_2x(w >> 20) * (0.5F * dev_e8m0(__ldg(s_row + ((g1 >> 8) & 0xFFU))));
+            const float w6 = dev_e2m1_2x(w >> 24) * (0.5F * dev_e8m0(__ldg(s_row + ((g1 >> 16) & 0xFFU))));
+            const float w7 = dev_e2m1_2x(w >> 28) * (0.5F * dev_e8m0(__ldg(s_row + ((g1 >> 24) & 0xFFU))));
+#pragma unroll
+            for (int c = 0; c < C; ++c) {
+                const float* hc = h_slots + std::size_t(grp.slot[c]) * H + kb;
+                const float4 h0 = __ldg(reinterpret_cast<const float4*>(hc));
+                const float4 h1 = __ldg(reinterpret_cast<const float4*>(hc + 4U));
+                float part = fmaf(w0, h0.x, fmaf(w1, h0.y, fmaf(w2, h0.z, w3 * h0.w)));
+                part = fmaf(w4v, h1.x, fmaf(w5, h1.y, fmaf(w6, h1.z, fmaf(w7, h1.w, part))));
+                acc[c] += part;
+            }
+        };
+        do_u32(wv.x, 0U);
+        do_u32(wv.y, 8U);
+        do_u32(wv.z, 16U);
+        do_u32(wv.w, 24U);
+    }
+
+#pragma unroll
+    for (int c = 0; c < C; ++c) {
+        const float v = warp_sum32(acc[c]);
+        if (lane == 0) {
+            y_slots[std::size_t(grp.slot[c]) * L + r] = scale * __ldg(wts + grp.slot[c]) * v;
+        }
+    }
+}
+
+__global__ void k_w2_compacted_grouped(rc::CompactLayerView view,
+                                       const MoeExpertGroup* __restrict__ groups,
+                                       const unsigned* __restrict__ n_groups,
+                                       const float* __restrict__ h_slots,
+                                       float* __restrict__ y_slots,
+                                       float scale,
+                                       const float* __restrict__ wts) {
+    const unsigned ng = *n_groups;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const std::uint32_t r = blockIdx.x * kBlockRowsW2 + warp;
+    if (r >= view.geom.latent) return;
+    for (unsigned gid = blockIdx.y; gid < ng; gid += gridDim.y) {
+        const MoeExpertGroup grp = groups[gid];
+        const rc::ExpertMeta m = view.meta[grp.lid];
+        switch (grp.cnt) {
+            case 1U: w2_compacted_group_body<1>(view, m, grp, h_slots, y_slots, r, scale, wts, lane); break;
+            case 2U: w2_compacted_group_body<2>(view, m, grp, h_slots, y_slots, r, scale, wts, lane); break;
+            case 3U: w2_compacted_group_body<3>(view, m, grp, h_slots, y_slots, r, scale, wts, lane); break;
+            case 4U: w2_compacted_group_body<4>(view, m, grp, h_slots, y_slots, r, scale, wts, lane); break;
+            case 5U: w2_compacted_group_body<5>(view, m, grp, h_slots, y_slots, r, scale, wts, lane); break;
+            case 6U: w2_compacted_group_body<6>(view, m, grp, h_slots, y_slots, r, scale, wts, lane); break;
+            case 7U: w2_compacted_group_body<7>(view, m, grp, h_slots, y_slots, r, scale, wts, lane); break;
+            default: w2_compacted_group_body<8>(view, m, grp, h_slots, y_slots, r, scale, wts, lane); break;
+        }
+    }
+}
+
 struct DeviceCompactLayer {
     rc::Geometry geom{};
     std::unique_ptr<gpu::Buffer<rc::ExpertMeta>> meta;
@@ -576,6 +798,20 @@ struct DeviceCompactLayer {
         const int blocks_w2 = int((geom.latent + kBlockRowsW2 - 1) / kBlockRowsW2);
         k_w2_compacted_routed<<<dim3(blocks_w2, top_k), kBlockRowsW2 * 32, 0, queue>>>(
             v, routed_ids, first_expert, act_slots, y_slots, scale, wts);
+    }
+
+    void run_grouped_slots(const MoeExpertGroup* groups, const unsigned* n_groups,
+                           unsigned max_groups,
+                           const float* inputs, float* act_slots, float* y_slots,
+                           float clamp, float scale, const float* wts,
+                           gpu::Queue queue = {}) const {
+        const rc::CompactLayerView v = view();
+        const int blocks_w1 = int((geom.hidden + kBlockRowsW1 - 1) / kBlockRowsW1);
+        k_w1_compacted_grouped<<<dim3(blocks_w1, max_groups), kBlockRowsW1 * 32, 0, queue>>>(
+            v, groups, n_groups, inputs, act_slots, clamp);
+        const int blocks_w2 = int((geom.latent + kBlockRowsW2 - 1) / kBlockRowsW2);
+        k_w2_compacted_grouped<<<dim3(blocks_w2, max_groups), kBlockRowsW2 * 32, 0, queue>>>(
+            v, groups, n_groups, act_slots, y_slots, scale, wts);
     }
 
     template <int C>
