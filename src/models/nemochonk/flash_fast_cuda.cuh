@@ -2938,15 +2938,20 @@ class FlashFastCudaRunner {
         prof_moe_host_s_ += std::chrono::duration<double>(th_end - th0).count();
     }
 
-    // Hit-first execution: launch all already-resident VRAM experts first (no hold, no sync)
-    // so they overlap with in-flight landing reads, then hold & run only Host/File misses.
+    // Hit-first execution: hold already-resident VRAM experts (records prompt heat and protects
+    // their slots while the first miss group is held), launch them to overlap with in-flight
+    // landing reads, then hold & run only Host/File misses.
     void run_ts_hits_then_misses(unsigned ts_slot, int g, unsigned T) {
         d_exp_w_bf16_.ensure(std::size_t(kHidden) * kLatent);
         const std::size_t w1_bytes = std::size_t(kHidden) * (kLatent >> 1);
         const std::size_t w2_bytes = std::size_t(kLatent) * (kHidden >> 1);
 
         // Phase 1: already-resident VRAM hits (writes into deterministic d_slot_idx_ positions).
+        bool hits_held = false;
         if (!h_hits_.empty()) {
+            const auto tw0 = std::chrono::steady_clock::now();
+            hits_held = (ts_bank_->hold(ts_slot, h_hits_, h_hits_.size()) == h_hits_.size());
+            prof_ts_wait_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tw0).count();
             const auto tg0 = std::chrono::steady_clock::now();
             for (unsigned eid : h_hits_)
                 launch_ts_expert(g, eid, w1_bytes, w2_bytes);
@@ -2955,8 +2960,10 @@ class FlashFastCudaRunner {
 
         // Phase 2: Host/File misses (only wait for queued GDP/DSA/shared_expert + hits if any miss exists).
         if (!h_misses_.empty()) {
-            // Sync stream_ so resident-hit kernels finish before hold() can evict unheld slots of this layer.
-            gpu::check(cudaStreamSynchronize(stream_));
+            // If resident hits could not be held for capacity, sync stream_ so their kernels
+            // finish before hold() can evict unheld slots of this layer.
+            if (!h_hits_.empty() && !hits_held)
+                gpu::check(cudaStreamSynchronize(stream_));
             const unsigned first_u = ts_bank_->first_unit();
             std::size_t pos = 0;
             std::size_t max_grp = 64;
@@ -2971,8 +2978,13 @@ class FlashFastCudaRunner {
                     max_grp /= 2;
                     if (!max_grp)
                         throw std::runtime_error("flash_fast_cuda: TierStream cannot hold one expert");
+                    if (hits_held) {
+                        gpu::check(cudaStreamSynchronize(stream_));
+                        hits_held = false;
+                    }
                     ts_bank_->release();
                 }
+                hits_held = false;
                 prof_ts_wait_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tw0).count();
 
                 // Overlap NVMe reads for the NEXT exact miss group of THIS layer (or next layer's
@@ -3006,6 +3018,9 @@ class FlashFastCudaRunner {
                 ts_bank_->release();
                 pos += taken;
             }
+        } else if (hits_held) {
+            gpu::check(cudaStreamSynchronize(stream_));
+            ts_bank_->release();
         }
 
         const std::size_t n_mix = std::size_t(T) * kLatent;
