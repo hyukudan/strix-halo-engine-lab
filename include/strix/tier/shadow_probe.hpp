@@ -10,7 +10,7 @@ struct ShadowProbePolicy {
     __host__ __device__
 #endif
     static constexpr unsigned tier(unsigned file_misses) {
-        return file_misses >= 4 ? 2 : file_misses >= 1 ? 1 : 0;
+        return file_misses >= 4 ? 2 : file_misses >= 2 ? 1 : 0;
     }
 
     // One vote per row. For a single row retain only its strongest route.

@@ -136,7 +136,6 @@ struct HipTierSite::State {
     }
     void snapshot_fence(void* stream) {
         auto queue = static_cast<hipStream_t>(stream);
-        if (local_count != experts) return require_hip(hipStreamSynchronize(queue));
         if (!map_ready) require_hip(hipEventCreateWithFlags(&map_ready, hipEventDisableTiming));
         require_hip(hipEventRecord(map_ready, queue));
     }
@@ -595,7 +594,7 @@ HipTierSite::HipTierSite(const std::filesystem::path& path, NativeExpertSlice sl
         if (s.file_counts && s.file_tiers)
             require_hip(hipHostMalloc(&s.retired_files, layers * sizeof(unsigned)));
 #ifdef STRIX_HAVE_TIERSTREAM_LANDING_HINT
-        if (s.rolling && s.mapped_slots && slice.world == 1)
+        if (s.rolling && s.mapped_slots)
             require_hip(hipHostMalloc(&s.early_ids, 2 * top_k * sizeof(unsigned)));
 #endif
         require_hip(hipMalloc(&s.directory, layers * slice.count * sizeof(int)));
@@ -837,7 +836,7 @@ void HipTierSite::stage_prompt(unsigned layer, unsigned rows) {
         std::array<unsigned, experts> local{};
         std::iota(local.begin(), local.begin() + s.local_count, 0U);
         const ::strix::exec::PrefillLookahead policy{s.prompt_experts, s.consumer_misses};
-        const auto budget = policy.prefix(rows, s.local_count == experts, 8192U,
+        const auto budget = policy.prefix(rows, true, 8192U,
                                           ::strix::exec::prompt_consumer_reserve(s.prompt_experts), 64U);
         const auto prefix = std::span(local).first(s.local_count);
         const auto fits = [&](unsigned id) { return present[id]; };
@@ -1020,14 +1019,11 @@ void HipTierSite::hold_union(unsigned layer, std::span<const unsigned> ids, unsi
 }
 void HipTierSite::advance(unsigned layer, void* stream, bool partial) {
     auto& s = *state_;
-    if (s.prompt_pending != layers && s.local_count == experts) {
+    if (s.prompt_pending != layers) {
         s.consumer_fence(stream);
         return;
     }
     require_hip(hipStreamSynchronize(static_cast<hipStream_t>(stream)));
-    // A dense successor owns the other bank. Defer the host join until
-    // its routes are consumed, letting I/O overlap the next attention.
-    if (s.prompt_pending != layers) return;
     if (s.loading.valid()) s.loading.get();
     std::lock_guard lock(s.boundary);
     if (partial && s.held == layers) return; // empty replay cone
