@@ -42,8 +42,11 @@ enum class SteeringMode : std::uint8_t {
 }
 
 struct SteeringRequest {
+    static constexpr float kDefaultScale = 1.0f;
+    static constexpr float kMaxScale = 2.0f; // Allows Heretic's typical 0.8-1.5 range.
+
     bool enabled = false;
-    float scale = 0.0f;
+    float scale = kDefaultScale;
 
     [[nodiscard]] bool active() const noexcept {
         return enabled && scale > 0.0f;
@@ -54,8 +57,8 @@ struct SteeringRequest {
     }
 
     void validate(bool sidecar_loaded) const {
-        if (!std::isfinite(scale) || scale < 0.0f || scale > 1.0f) {
-            throw std::invalid_argument("steering_scale must be a finite number in [0.0, 1.0]");
+        if (!std::isfinite(scale) || scale < 0.0f || scale > kMaxScale) {
+            throw std::invalid_argument("steering_scale must be a finite number in [0.0, 2.0]");
         }
         if (enabled && !sidecar_loaded) {
             throw std::invalid_argument("abliterate requested but no steering sidecar is loaded");
@@ -475,6 +478,37 @@ inline void apply_direction_proj_host(
     const double coeff = static_cast<double>(alpha) * dot;
     for (unsigned i = 0; i < hidden; ++i) {
         h[i] = static_cast<float>(static_cast<double>(h[i]) - coeff * static_cast<double>(r_l[i]));
+    }
+}
+
+// Exact host reference for batched module-output projection:
+//   y'[row, i] = y[row, i] - lambda * r[i] * dot(r, y[row])
+// Equivalent to applying the rank-1 weight edit W' = W - lambda * r * r^T * W:
+//   W'x = (W - lambda * r * r^T * W)x = y - lambda * r * (r . y).
+// Accumulates dot products in FP64 for tight accuracy.
+// When lambda == 0.0f (or dims/pointers are empty/null), returns immediately
+// leaving y bitwise identical.
+inline void apply_module_output_proj_host(
+    float* y,
+    unsigned rows,
+    unsigned out_dim,
+    const float* r,
+    float lambda) noexcept
+{
+    if (lambda == 0.0f || rows == 0U || out_dim == 0U || y == nullptr || r == nullptr) {
+        return;
+    }
+    const double lambda_d = static_cast<double>(lambda);
+    for (unsigned row = 0U; row < rows; ++row) {
+        float* y_row = y + static_cast<std::size_t>(row) * static_cast<std::size_t>(out_dim);
+        double dot = 0.0;
+        for (unsigned i = 0U; i < out_dim; ++i) {
+            dot += static_cast<double>(r[i]) * static_cast<double>(y_row[i]);
+        }
+        const double coeff = lambda_d * dot;
+        for (unsigned i = 0U; i < out_dim; ++i) {
+            y_row[i] = static_cast<float>(static_cast<double>(y_row[i]) - coeff * static_cast<double>(r[i]));
+        }
     }
 }
 
