@@ -247,6 +247,11 @@ class GatedBank {
             // A landing outlives the layers between its prediction and its demand.
             opt.dg_landing_ttl = 4;
             opt.dg_landing_max_queued = ::strix::exec::available_prefetch(opt.dg_landing_blocks, 0, 24);
+            // TierStream requires dg_disk_queue > 1 with landing blocks (dg_layout.cpp:254).
+            // Clamp TS_DG_DISK_QUEUE_AUTO to 8 here until planner() receives opt.weight_dirs:
+            // planner() runs above before opt.weight_dirs is set (so AUTO is budgeted for
+            // 1 location: q=8, staging=8), and leaving AUTO enabled with multi-location
+            // weight_dirs lets ts_open resolve q=clamp(6*L, 8, 24) and fail TS_E_CAPACITY.
             if (opt.dg_disk_queue == TS_DG_DISK_QUEUE_AUTO || opt.dg_disk_queue < 2)
                 opt.dg_disk_queue = 8;
         }
