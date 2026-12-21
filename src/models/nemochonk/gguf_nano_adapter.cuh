@@ -6001,6 +6001,9 @@ inline int run_main(int argc, char **argv) {
     DenseFmt dense_fmt = DenseFmt::BF16;
     HeadFmt head_fmt = HeadFmt::Auto;
     HeadFmt draft_head_fmt = HeadFmt::Auto;
+    std::string profile = "fast";
+    bool dense_fmt_set = false, head_fmt_set = false, draft_head_fmt_set = false;
+    bool screened_bits_set = false, mtp_draft_set = false;
     bool use_graph = true, profile_prefill = false, profile_decode = false, mtp_h_first = false, mtp_pre_norm = false;
     int device = 0;
 
@@ -6018,21 +6021,23 @@ inline int run_main(int argc, char **argv) {
         else if (a == "--ctx") ctx = unsigned(std::stoul(next()));
         else if (a == "--prefill-chunk") prefill_chunk = unsigned(std::stoul(next()));
         else if (a == "--mtp") mtp_path = next();
-        else if (a == "--mtp-draft" || a == "--mtp-max-drafts") mtp_draft = unsigned(std::stoul(next()));
+        else if (a == "--mtp-draft" || a == "--mtp-max-drafts") { mtp_draft = unsigned(std::stoul(next())); mtp_draft_set = true; }
         else if (a == "--mtp-h-first") mtp_h_first = true;
         else if (a == "--mtp-pre-norm") mtp_pre_norm = true;
         else if (a == "--no-graph") use_graph = false;
+        else if (a == "--profile") profile = next();
         else if (a == "--profile-prefill") profile_prefill = true;
         else if (a == "--profile-decode") profile_decode = true;
-        else if (a == "--screened-bits") screened_bits = unsigned(std::stoul(next()));
+        else if (a == "--screened-bits") { screened_bits = unsigned(std::stoul(next())); screened_bits_set = true; }
         else if (a == "--device") device = std::stoi(next());
         else if (a == "--screen-bits") { screen_bits = unsigned(std::stoul(next())); screen_bits_set = true; }
-        else if (a == "--dense-fmt") dense_fmt = parse_dense_fmt(next());
-        else if (a == "--head-fmt") head_fmt = parse_head_fmt(next());
-        else if (a == "--draft-head-fmt") draft_head_fmt = parse_head_fmt(next());
-        else if (a == "--target-only") mtp_draft = 0;
+        else if (a == "--dense-fmt") { dense_fmt = parse_dense_fmt(next()); dense_fmt_set = true; }
+        else if (a == "--head-fmt") { head_fmt = parse_head_fmt(next()); head_fmt_set = true; }
+        else if (a == "--draft-head-fmt") { draft_head_fmt = parse_head_fmt(next()); draft_head_fmt_set = true; }
+        else if (a == "--target-only") { mtp_draft = 0; mtp_draft_set = true; }
         else if (a == "--help" || a == "-h") {
             std::cout << "strix-nemochonk-run (GGUF Nano-95B fast path)\n"
+                      << "  --profile <exact|fast|turbo> Tier preset (default: fast)\n"
                       << "  --model/--model-dir <dir>  GGUF shard directory\n"
                       << "  --shard <path>             Explicit GGUF shard (repeatable)\n"
                       << "  --prompt-ids <csv>         Comma-separated prompt token IDs\n"
@@ -6040,13 +6045,49 @@ inline int run_main(int argc, char **argv) {
                       << "  --ctx <N>                  KV cache capacity (default: 8192)\n"
                       << "  --prefill-chunk <N>        Prefill chunk size (default: 2048; 1=ref)\n"
                       << "  --mtp <path>               MTP BF16 GGUF (blk.40.* only)\n"
-                      << "  --mtp-draft <K>            MTP draft depth 0..3 (default: 0)\n"
-                      << "  --no-graph                 Disable CUDA Graphs\n"
-                      << "  --profile-prefill          Print CUDA-event prefill profile\n"
+                      << "  --mtp-draft <K>            MTP draft depth 0..3 (default: 0 or 1 in fast/turbo w/ --mtp)\n"
+                      << "  --no-graph                 Disable CUDA/HIP Graphs\n"
+                      << "  --profile-prefill          Print event-based prefill profile\n"
                       << "  --device <idx>             GPU index (default: 0)\n";
             return 0;
         }
     }
+
+    // Apply verified tier defaults (explicit flags always win).
+    if (profile == "exact") {
+        if (!dense_fmt_set) dense_fmt = DenseFmt::BF16;
+        if (!head_fmt_set) head_fmt = HeadFmt::BF16;
+#ifdef __HIPCC__
+        if (!screen_bits_set) screen_bits = 8;
+#else
+        if (!screened_bits_set) screened_bits = 8;
+#endif
+    } else if (profile == "fast") {
+        if (!dense_fmt_set) dense_fmt = DenseFmt::Q8_0;
+        if (!head_fmt_set) head_fmt = HeadFmt::Q8_0;
+#ifdef __HIPCC__
+        if (!screen_bits_set) screen_bits = 6; // 128/128 bit-exact vs bf16
+#else
+        if (!screened_bits_set) screened_bits = 8;
+#endif
+        if (!mtp_draft_set && !mtp_path.empty()) mtp_draft = 1;
+    } else if (profile == "turbo") {
+        if (!dense_fmt_set) dense_fmt = DenseFmt::IU4;
+        if (!head_fmt_set) head_fmt = HeadFmt::IU4;
+#ifdef __HIPCC__
+        if (!mtp_draft_set && !mtp_path.empty()) mtp_draft = 1; // 60.61 tok/s on 1x Strix Halo
+#endif
+    } else {
+        throw std::invalid_argument("invalid --profile (expected exact|fast|turbo): " + profile);
+    }
+    std::cout << "Profile: " << profile << " (dense_fmt=" << dense_fmt_name(dense_fmt)
+              << ", head_fmt=" << head_fmt_name(head_fmt)
+#ifdef __HIPCC__
+              << ", screen_bits=" << screen_bits
+#else
+              << ", screened_bits=" << screened_bits
+#endif
+              << ", mtp_draft=" << mtp_draft << ")\n";
 
     if (mtp_draft > 3) throw std::invalid_argument("--mtp-draft must be in [0, 3]");
     gpu::check(STRIX_GN_API(SetDevice)(device));
