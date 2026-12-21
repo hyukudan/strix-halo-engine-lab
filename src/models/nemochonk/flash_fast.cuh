@@ -1348,82 +1348,158 @@ __global__ void route_batch_kernel(float *__restrict__ logits,
     for (unsigned j = 0; j < k; ++j) wt[j] /= sum;
 }
 
-// Planar MXFP4+E8M0 -> BF16 dequant for grouped-by-expert hipblasGemmEx prefill
+// Planar MXFP4+E8M0 -> BF16 dequant: 1 thread per uint32_t (8 nibbles -> 1 coalesced uint4 store).
+// Launch with grid = (n_groups * 4 + 255) / 256, block = 256.
 __global__ void dequant_planar_mxfp4_to_bf16_kernel(const std::uint8_t *__restrict__ W,
                                                     const std::uint8_t *__restrict__ S,
                                                     std::uint16_t *__restrict__ dst,
                                                     std::size_t n_groups) {
-    const std::size_t g = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (g >= n_groups) return;
+    const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n_groups * 4U) return;
+    const std::size_t g = i >> 2U;
     const float sc = 0.5f * dev_e8m0_fast(S[g]);
-    const uint4 wv = *reinterpret_cast<const uint4 *>(W + g * 16U);
-    std::uint16_t *o = dst + g * 32U;
-    auto emit_u32 = [&](std::uint32_t u, unsigned off) {
-        o[off + 0] = gguf_nano::f32_to_bf16_rne(dev_e2m1_2x(u) * sc);
-        o[off + 1] = gguf_nano::f32_to_bf16_rne(dev_e2m1_2x(u >> 4) * sc);
-        o[off + 2] = gguf_nano::f32_to_bf16_rne(dev_e2m1_2x(u >> 8) * sc);
-        o[off + 3] = gguf_nano::f32_to_bf16_rne(dev_e2m1_2x(u >> 12) * sc);
-        o[off + 4] = gguf_nano::f32_to_bf16_rne(dev_e2m1_2x(u >> 16) * sc);
-        o[off + 5] = gguf_nano::f32_to_bf16_rne(dev_e2m1_2x(u >> 20) * sc);
-        o[off + 6] = gguf_nano::f32_to_bf16_rne(dev_e2m1_2x(u >> 24) * sc);
-        o[off + 7] = gguf_nano::f32_to_bf16_rne(dev_e2m1_2x(u >> 28) * sc);
+    const std::uint32_t w = reinterpret_cast<const std::uint32_t *>(W)[i];
+    auto q2b = [&](unsigned shift) -> std::uint32_t {
+        const float v0 = dev_e2m1_2x(w >> shift) * sc;
+        const float v1 = dev_e2m1_2x(w >> (shift + 4U)) * sc;
+        return std::uint32_t(gguf_nano::f32_to_bf16_rne(v0)) |
+               (std::uint32_t(gguf_nano::f32_to_bf16_rne(v1)) << 16U);
     };
-    emit_u32(wv.x, 0U);
-    emit_u32(wv.y, 8U);
-    emit_u32(wv.z, 16U);
-    emit_u32(wv.w, 24U);
+    reinterpret_cast<uint4 *>(dst)[i] = make_uint4(q2b(0U), q2b(8U), q2b(16U), q2b(24U));
 }
 
-// Compacted ragged MXFP4+E8M0 -> BF16 dequant for grouped-by-expert hipblasGemmEx prefill
+// Compacted ragged MXFP4+E8M0 -> BF16 dequant (W1): 1 thread per uint32_t -> coalesced uint4 store.
+// Launch with grid = (alive_count * (L/32) * 4 + 255) / 256, block = 256.
 __global__ void dequant_compact_w1_to_bf16_kernel(rc::CompactLayerView view,
                                                   unsigned expert_id,
                                                   std::uint16_t *__restrict__ dst) {
     const rc::ExpertMeta m = view.meta[expert_id];
     const unsigned L = view.geom.latent;
     const unsigned n_grp_row = L >> 5;
-    const std::size_t total = std::size_t(m.alive_count) * n_grp_row;
-    const std::size_t g = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (g >= total) return;
-    const std::uint8_t s = view.w1_s[m.w1_s_offset + g];
-    const float sc = 0.5f * dev_e8m0_fast(s);
-    const uint4 wv = *reinterpret_cast<const uint4 *>(view.w1_w + m.w1_w_offset + g * 16U);
-    std::uint16_t *o = dst + g * 32U;
-    auto emit_u32 = [&](std::uint32_t u, unsigned off) {
-        o[off + 0] = gguf_nano::f32_to_bf16_rne(dev_e2m1_2x(u) * sc);
-        o[off + 1] = gguf_nano::f32_to_bf16_rne(dev_e2m1_2x(u >> 4) * sc);
-        o[off + 2] = gguf_nano::f32_to_bf16_rne(dev_e2m1_2x(u >> 8) * sc);
-        o[off + 3] = gguf_nano::f32_to_bf16_rne(dev_e2m1_2x(u >> 12) * sc);
-        o[off + 4] = gguf_nano::f32_to_bf16_rne(dev_e2m1_2x(u >> 16) * sc);
-        o[off + 5] = gguf_nano::f32_to_bf16_rne(dev_e2m1_2x(u >> 20) * sc);
-        o[off + 6] = gguf_nano::f32_to_bf16_rne(dev_e2m1_2x(u >> 24) * sc);
-        o[off + 7] = gguf_nano::f32_to_bf16_rne(dev_e2m1_2x(u >> 28) * sc);
+    const std::size_t total_u32 = std::size_t(m.alive_count) * n_grp_row * 4U;
+    const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total_u32) return;
+    const std::size_t g = i >> 2U;
+    const float sc = 0.5f * dev_e8m0_fast(view.w1_s[m.w1_s_offset + g]);
+    const std::uint32_t w = reinterpret_cast<const std::uint32_t *>(view.w1_w + m.w1_w_offset)[i];
+    auto q2b = [&](unsigned shift) -> std::uint32_t {
+        const float v0 = dev_e2m1_2x(w >> shift) * sc;
+        const float v1 = dev_e2m1_2x(w >> (shift + 4U)) * sc;
+        return std::uint32_t(gguf_nano::f32_to_bf16_rne(v0)) |
+               (std::uint32_t(gguf_nano::f32_to_bf16_rne(v1)) << 16U);
     };
-    emit_u32(wv.x, 0U);
-    emit_u32(wv.y, 8U);
-    emit_u32(wv.z, 16U);
-    emit_u32(wv.w, 24U);
+    reinterpret_cast<uint4 *>(dst)[i] = make_uint4(q2b(0U), q2b(8U), q2b(16U), q2b(24U));
 }
 
+// Compacted ragged W2 -> BF16 dequant: 2D grid (ceil(alive/8/256), L) — eliminates div/mod and writes uint2/uint4.
 __global__ void dequant_compact_w2_to_bf16_kernel(rc::CompactLayerView view,
                                                   unsigned expert_id,
                                                   std::uint16_t *__restrict__ dst) {
     const rc::ExpertMeta m = view.meta[expert_id];
+    const unsigned r = blockIdx.y;
     const unsigned L = view.geom.latent;
+    if (r >= L) return;
     const unsigned H = view.geom.hidden;
     const unsigned G = view.geom.group_size;
     const unsigned alive = m.alive_count;
+    const unsigned k0 = (blockIdx.x * blockDim.x + threadIdx.x) * 2U;
+    if (k0 >= alive) return;
     const unsigned row_bytes = m.padded_count >> 1;
     const unsigned s_stride = H / G;
+    const std::uint8_t byte = view.w2_w[m.w2_w_offset + std::size_t(r) * row_bytes + (k0 >> 1)];
+    const std::uint8_t *s_row = view.w2_s + m.w2_s_offset + std::size_t(r) * s_stride;
+    const unsigned orig0 = view.alive_idx[m.alive_offset + k0];
+    const float sc0 = 0.5f * dev_e8m0_fast(s_row[orig0 / G]);
+    const std::uint16_t b0 = gguf_nano::f32_to_bf16_rne(dev_e2m1_2x(byte & 15U) * sc0);
+    std::uint16_t *o = dst + std::size_t(r) * alive + k0;
+    if (k0 + 1U < alive) {
+        const unsigned orig1 = view.alive_idx[m.alive_offset + k0 + 1U];
+        const float sc1 = 0.5f * dev_e8m0_fast(s_row[orig1 / G]);
+        const std::uint16_t b1 = gguf_nano::f32_to_bf16_rne(dev_e2m1_2x(byte >> 4U) * sc1);
+        if ((std::size_t(r) * alive + k0) % 2U == 0U) {
+            *reinterpret_cast<std::uint32_t *>(o) = std::uint32_t(b0) | (std::uint32_t(b1) << 16U);
+        } else {
+            o[0] = b0;
+            o[1] = b1;
+        }
+    } else {
+        o[0] = b0;
+    }
+}
+
+// In-place BF16 clamped squared-ReLU (eliminates redundant bf16->f32->bf16 round-trip in MoE prefill!).
+__global__ void bf16_clamp_relu2_inplace_kernel(std::uint16_t *__restrict__ buf,
+                                                 std::size_t n, float clamp) {
     const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    const std::size_t total = std::size_t(L) * alive;
-    if (idx >= total) return;
-    const unsigned r = unsigned(idx / alive);
-    const unsigned k = unsigned(idx - std::size_t(r) * alive);
-    const unsigned orig_k = view.alive_idx[m.alive_offset + k];
-    const float sc = 0.5f * dev_e8m0_fast(view.w2_s[m.w2_s_offset + std::size_t(r) * s_stride + (orig_k / G)]);
-    const std::uint8_t byte = view.w2_w[m.w2_w_offset + std::size_t(r) * row_bytes + (k >> 1)];
-    const unsigned nib = (k & 1U) ? (byte >> 4U) : (byte & 15U);
-    dst[idx] = gguf_nano::f32_to_bf16_rne(dev_e2m1_2x(nib) * sc);
+    if (idx >= n) return;
+    float v = __uint_as_float(unsigned(buf[idx]) << 16U);
+    if (clamp >= 0.0f) {
+        v = fmaxf(v, 0.0f);
+        if (clamp > 0.0f) v = clamp * tanhf(v / clamp);
+        v *= v;
+    }
+    buf[idx] = gguf_nano::f32_to_bf16_rne(v);
+}
+
+// Fused unpack from single concatenated GDP6 BF16 GEMM output [T, 30880] ->
+// d_pf_qkv_ [T, 40*704], d_pf_beta_ [T, 120], d_pf_decay_ [T, 40], d_pf_gate_ [T, 2560].
+// Eliminates 6 bf16_to_f32 launches + scatter_qkv_batch_kernel + intermediate q/k/v R/W!
+__global__ void unpack_gdp6_bf16_batch_kernel(const std::uint16_t *__restrict__ c,
+                                              float *__restrict__ qkv,
+                                              float *__restrict__ beta,
+                                              float *__restrict__ decay,
+                                              float *__restrict__ gate,
+                                              unsigned T) {
+    const unsigned t = blockIdx.y;
+    const unsigned idx = blockIdx.x * blockDim.x + threadIdx.x;
+    constexpr unsigned kQ = 5120U, kK = 15360U, kV = 7680U, kB = 120U, kDec = 40U, kG = 2560U;
+    constexpr unsigned kTot = kQ + kK + kV + kB + kDec + kG; // 30880
+    if (t >= T || idx >= kTot) return;
+    const std::uint16_t *row = c + std::size_t(t) * kTot;
+    const float v = __uint_as_float(unsigned(row[idx]) << 16U);
+    if (idx < kQ) {
+        const unsigned h = idx >> 7U;
+        const unsigned ch = idx & 127U;
+        qkv[std::size_t(t) * (40U * 704U) + h * 704U + ch] = v;
+    } else if (idx < kQ + kK) {
+        const unsigned j = idx - kQ;
+        const unsigned h = j / 384U;
+        const unsigned ch = j - h * 384U;
+        qkv[std::size_t(t) * (40U * 704U) + h * 704U + 128U + ch] = v;
+    } else if (idx < kQ + kK + kV) {
+        const unsigned j = idx - (kQ + kK);
+        const unsigned h = j / 192U;
+        const unsigned ch = j - h * 192U;
+        qkv[std::size_t(t) * (40U * 704U) + h * 704U + 512U + ch] = v;
+    } else if (idx < kQ + kK + kV + kB) {
+        beta[std::size_t(t) * kB + (idx - (kQ + kK + kV))] = v;
+    } else if (idx < kQ + kK + kV + kB + kDec) {
+        decay[std::size_t(t) * kDec + (idx - (kQ + kK + kV + kB))] = v;
+    } else {
+        gate[std::size_t(t) * kG + (idx - (kQ + kK + kV + kB + kDec))] = v;
+    }
+}
+
+// GPU BF16 pack/unpack for commutative EP2 prefill wire (eliminates CPU loop over mapped memory!)
+__global__ void pf_ep2_pack_bf16_kernel(const float *__restrict__ src,
+                                        std::uint16_t *__restrict__ dst,
+                                        std::size_t n) {
+    const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    std::uint32_t u = __float_as_uint(src[i]);
+    u += 0x7FFFU + ((u >> 16U) & 1U);
+    dst[i] = std::uint16_t(u >> 16U);
+}
+
+__global__ void pf_ep2_sum_bf16_kernel(const std::uint16_t *__restrict__ local_bf16,
+                                       const std::uint16_t *__restrict__ peer_bf16,
+                                       float *__restrict__ dst,
+                                       std::size_t n) {
+    const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float a = __uint_as_float(std::uint32_t(local_bf16[i]) << 16U);
+    const float b = __uint_as_float(std::uint32_t(peer_bf16[i]) << 16U);
+    dst[i] = a + b;
 }
 
 __global__ void gather_bf16_rows_kernel(const float *__restrict__ src,
@@ -1593,6 +1669,48 @@ class PartialLink {
                 local_inout[i] += peer_f[i];
         }
     }
+
+    // Zero-copy BF16 wire exchange: GPU already packed tx_bf16 and will unpack+sum rx_bf16.
+    void exchange_bf16_raw(std::span<const unsigned> ids, const std::uint16_t *tx_bf16,
+                           std::uint16_t *rx_bf16, std::size_t n_elems) {
+        const std::size_t payload_bytes = n_elems * sizeof(std::uint16_t);
+        const std::size_t frame_bytes = sizeof(PartialHeader) + payload_bytes;
+        if (tx_.size() < frame_bytes) {
+            tx_.resize(frame_bytes);
+            rx_.resize(frame_bytes);
+        }
+        auto tx_s = std::span<std::byte>(tx_.data(), frame_bytes);
+        auto rx_s = std::span<std::byte>(rx_.data(), frame_bytes);
+        PartialHeader mine;
+        const auto ls = rounds_.header();
+        mine.rank = ls.rank;
+        mine.round = ls.round;
+        mine.ack_round = ls.ack_round;
+        mine.routes = dist::frame_checksum({reinterpret_cast<const std::uint8_t *>(ids.data()), ids.size_bytes()});
+        std::memcpy(tx_.data() + sizeof(PartialHeader), tx_bf16, payload_bytes);
+        const bool verified = transport_.verifies_delivery();
+        if (!verified)
+            mine.crc = dist::crc32c(tx_s.subspan(sizeof(PartialHeader)));
+        mine.checksum = seal(mine);
+        std::memcpy(tx_.data(), &mine, sizeof(mine));
+        transport_.exchange(tx_s, rx_s);
+        bytes_ += frame_bytes * 2U;
+
+        PartialHeader peer;
+        std::memcpy(&peer, rx_.data(), sizeof(peer));
+        if (peer.magic != PartialHeader::kMagic || peer.checksum != seal(peer))
+            throw pair::ProtocolError("partial sum bf16: damaged frame header");
+        const pair::LockstepHeader theirs{peer.round, peer.ack_round, peer.rank};
+        rounds_.check(theirs);
+        if (peer.routes != mine.routes)
+            throw pair::ProtocolError("partial sum bf16: ranks routed different experts in round " +
+                                      std::to_string(mine.round));
+        if (!verified &&
+            peer.crc != dist::crc32c(rx_s.subspan(sizeof(PartialHeader))))
+            throw pair::ProtocolError("partial sum bf16: damaged payload");
+        rounds_.accept(theirs);
+        std::memcpy(rx_bf16, rx_.data() + sizeof(PartialHeader), payload_bytes);
+    }
 };
 #endif
 
@@ -1678,14 +1796,22 @@ class FlashFastRunner {
     hipStream_t stream_ = nullptr;
     bool prof_en_ = false;
     bool pf_prof_en_ = false;
+    bool mtp_prof_en_ = false;
     bool use_hip_graphs_ = false;
     std::array<hipGraphExec_t, 92> g_layer_pre_{};
     std::array<hipGraphExec_t, 36> g_moe_post_{};
     std::array<std::array<hipGraphExec_t, 92>, 3> g_ver_pre_{};   // BM=2,3,4
     std::array<std::array<hipGraphExec_t, 36>, 3> g_ver_post_{};  // BM=2,3,4
     hipGraphExec_t g_lm_head_ = nullptr;
+    hipGraphExec_t g_mtp_pre_ = nullptr;
+    hipGraphExec_t g_mtp_post_ = nullptr;
+    hipGraphExec_t g_mtp_lm_[4]{};
     unsigned graphs_captured_ = 0;
     unsigned graphs_replayed_ = 0;
+    struct MtpProf {
+        double draft_s = 0, ver_s = 0, ver_gdp_s = 0, ver_dsa_s = 0, ver_comp_s = 0, ver_plan_s = 0, ver_ep2_s = 0, ver_lm_s = 0;
+        unsigned drafts = 0, vers = 0, comp_ex = 0, plan_ex = 0;
+    } mtp_prof_{};
 #ifdef STRIX_NANO_USE_HIPBLAS
     hipblasHandle_t blas_ = nullptr;
 #endif
@@ -1719,8 +1845,14 @@ class FlashFastRunner {
     float *h_pf_moe_mixed_ = nullptr;
     unsigned *h_pf_moe_ids_ = nullptr;        // [pf_cap, kTopK]
     float *h_pf_moe_wts_ = nullptr;           // [pf_cap, kTopK]
-    unsigned *d_pf_tok_idx_ = nullptr;        // [pf_cap]
-    float *d_pf_tok_wts_ = nullptr;           // [pf_cap]
+    unsigned *d_pf_tok_idx_ = nullptr;        // [pf_cap * kTopK]
+    float *d_pf_tok_wts_ = nullptr;           // [pf_cap * kTopK]
+    unsigned *h_pf_tok_idx_ = nullptr;        // pinned [pf_cap * kTopK]
+    float *h_pf_tok_wts_ = nullptr;           // pinned [pf_cap * kTopK]
+    std::uint16_t *d_pf_ep_tx_bf16_ = nullptr; // mapped pinned [pf_cap, kLatent]
+    std::uint16_t *h_pf_ep_tx_bf16_ = nullptr;
+    std::uint16_t *d_pf_ep_rx_bf16_ = nullptr; // mapped pinned [pf_cap, kLatent]
+    std::uint16_t *h_pf_ep_rx_bf16_ = nullptr;
     float *d_pf_moe_up_ = nullptr;            // [pf_cap, kD]
     float *d_pf_sh_act_ = nullptr;            // [pf_cap, kHidden]
     float *d_pf_sh_out_ = nullptr;            // [pf_cap, kD]
@@ -1971,6 +2103,7 @@ class FlashFastRunner {
           expert_count_(kExperts / world),
           prof_en_(std::getenv("STRIX_F422_PROF") != nullptr),
           pf_prof_en_(std::getenv("STRIX_F422_PF_PROF") != nullptr),
+          mtp_prof_en_(std::getenv("STRIX_F422_MTP_PROF") != nullptr),
           use_hip_graphs_(use_hip_graphs && !prof_en_) {
         if (layer_paths.size() < 36)
             throw std::invalid_argument("flash_fast: need at least 36 MoE layer files");
@@ -2288,6 +2421,10 @@ class FlashFastRunner {
         if (h_pf_moe_mixed_) { (void)hipHostFree(h_pf_moe_mixed_); h_pf_moe_mixed_ = nullptr; d_pf_moe_mixed_ = nullptr; }
         if (h_pf_moe_ids_) { (void)hipHostFree(h_pf_moe_ids_); h_pf_moe_ids_ = nullptr; }
         if (h_pf_moe_wts_) { (void)hipHostFree(h_pf_moe_wts_); h_pf_moe_wts_ = nullptr; }
+        if (h_pf_tok_idx_) { (void)hipHostFree(h_pf_tok_idx_); h_pf_tok_idx_ = nullptr; }
+        if (h_pf_tok_wts_) { (void)hipHostFree(h_pf_tok_wts_); h_pf_tok_wts_ = nullptr; }
+        if (h_pf_ep_tx_bf16_) { (void)hipHostFree(h_pf_ep_tx_bf16_); h_pf_ep_tx_bf16_ = nullptr; d_pf_ep_tx_bf16_ = nullptr; }
+        if (h_pf_ep_rx_bf16_) { (void)hipHostFree(h_pf_ep_rx_bf16_); h_pf_ep_rx_bf16_ = nullptr; d_pf_ep_rx_bf16_ = nullptr; }
         pf_cap_ = 0;
     }
 
@@ -2297,6 +2434,9 @@ class FlashFastRunner {
         for (auto &arr : g_ver_pre_) for (auto &g : arr) if (g) (void)hipGraphExecDestroy(g);
         for (auto &arr : g_ver_post_) for (auto &g : arr) if (g) (void)hipGraphExecDestroy(g);
         if (g_lm_head_) (void)hipGraphExecDestroy(g_lm_head_);
+        if (g_mtp_pre_) (void)hipGraphExecDestroy(g_mtp_pre_);
+        if (g_mtp_post_) (void)hipGraphExecDestroy(g_mtp_post_);
+        for (auto &g : g_mtp_lm_) if (g) (void)hipGraphExecDestroy(g);
         free_prefill_scratch();
 #ifdef STRIX_NANO_USE_HIPBLAS
         if (blas_) (void)hipblasDestroy(blas_);
@@ -2396,10 +2536,12 @@ class FlashFastRunner {
         }
 #endif
         const std::size_t T = max_t;
-        gpu::check(hipMalloc(&d_pf_w_bf16_, std::size_t(22528U) * kD * sizeof(std::uint16_t)));
+        // Sized for fused GDP 6-projection GEMM: (5120+15360+7680+120+40+2560) = 30880 rows
+        constexpr std::size_t kMaxPfRows = 30880U;
+        gpu::check(hipMalloc(&d_pf_w_bf16_, kMaxPfRows * kD * sizeof(std::uint16_t)));
         gpu::check(hipMalloc(&d_pf_w_bf16_2_, std::size_t(kLatent) * kHidden * sizeof(std::uint16_t)));
         gpu::check(hipMalloc(&d_pf_x_bf16_, T * 22528U * sizeof(std::uint16_t)));
-        gpu::check(hipMalloc(&d_pf_c_bf16_, T * 22528U * sizeof(std::uint16_t)));
+        gpu::check(hipMalloc(&d_pf_c_bf16_, T * kMaxPfRows * sizeof(std::uint16_t)));
         gpu::check(hipMalloc(&d_pf_emb_bf16_, T * kD * sizeof(std::uint16_t)));
         gpu::check(hipMalloc(&d_pf_lanes_, T * 3U * kD * sizeof(float)));
         gpu::check(hipMalloc(&d_pf_x_norm_, T * kD * sizeof(float)));
@@ -2423,8 +2565,14 @@ class FlashFastRunner {
         gpu::check(hipMalloc(&d_pf_moe_up_, T * kD * sizeof(float)));
         gpu::check(hipMalloc(&d_pf_sh_act_, T * kHidden * sizeof(float)));
         gpu::check(hipMalloc(&d_pf_sh_out_, T * kD * sizeof(float)));
-        gpu::check(hipMalloc(&d_pf_tok_idx_, T * sizeof(unsigned)));
-        gpu::check(hipMalloc(&d_pf_tok_wts_, T * sizeof(float)));
+        gpu::check(hipMalloc(&d_pf_tok_idx_, T * kTopK * sizeof(unsigned)));
+        gpu::check(hipMalloc(&d_pf_tok_wts_, T * kTopK * sizeof(float)));
+        gpu::check(hipHostMalloc(&h_pf_tok_idx_, T * kTopK * sizeof(unsigned), hipHostMallocDefault));
+        gpu::check(hipHostMalloc(&h_pf_tok_wts_, T * kTopK * sizeof(float), hipHostMallocDefault));
+        gpu::check(hipHostMalloc(&h_pf_ep_tx_bf16_, T * kLatent * sizeof(std::uint16_t), hipHostMallocMapped));
+        gpu::check(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_pf_ep_tx_bf16_), h_pf_ep_tx_bf16_, 0));
+        gpu::check(hipHostMalloc(&h_pf_ep_rx_bf16_, T * kLatent * sizeof(std::uint16_t), hipHostMallocMapped));
+        gpu::check(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_pf_ep_rx_bf16_), h_pf_ep_rx_bf16_, 0));
         gpu::check(hipHostMalloc(&h_pf_moe_mixed_, T * kLatent * sizeof(float), hipHostMallocMapped));
         gpu::check(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_pf_moe_mixed_), h_pf_moe_mixed_, 0));
         gpu::check(hipHostMalloc(&h_pf_moe_ids_, T * kTopK * sizeof(unsigned), hipHostMallocMapped));
@@ -2432,25 +2580,28 @@ class FlashFastRunner {
         pf_cap_ = max_t;
     }
 
-    const std::uint16_t *dequant_dense_to_bf16(const DenseMat &m) {
-        if (m.fmt == DenseFormat::BF16)
+    const std::uint16_t *dequant_dense_to_bf16(const DenseMat &m, std::uint16_t *dst_override = nullptr) {
+        if (m.fmt == DenseFormat::BF16 && !dst_override)
             return reinterpret_cast<const std::uint16_t *>(m.ptr);
+        std::uint16_t *dst = dst_override ? dst_override : d_pf_w_bf16_;
         const std::size_t n_elem = std::size_t(m.rows) * m.cols;
-        if (m.fmt == DenseFormat::IU4) {
+        if (m.fmt == DenseFormat::BF16) {
+            gpu::check(hipMemcpyAsync(dst, m.ptr, n_elem * 2U, hipMemcpyDeviceToDevice, stream_));
+        } else if (m.fmt == DenseFormat::IU4) {
             const std::size_t n_groups = n_elem / 64U;
             const std::size_t packed_bytes = n_elem / 2U;
-            gguf_nano::dequant_iu4_g64_soa_to_bf16_kernel<<<unsigned((n_groups + 255U) / 256U), 256, 0, stream_>>>(
+            gguf_nano::dequant_iu4_g64_soa_to_bf16_kernel<<<unsigned((n_groups * 8U + 255U) / 256U), 256, 0, stream_>>>(
                 m.ptr,
                 reinterpret_cast<const std::uint16_t *>(m.ptr + packed_bytes),
-                d_pf_w_bf16_, n_groups);
+                dst, n_groups);
         } else {
             const std::size_t n_blocks = n_elem / 32U;
             gguf_nano::dequant_q8_0_soa_to_bf16_kernel<<<unsigned((n_blocks + 255U) / 256U), 256, 0, stream_>>>(
                 reinterpret_cast<const std::int8_t *>(m.ptr),
                 reinterpret_cast<const std::uint16_t *>(m.ptr + n_elem),
-                d_pf_w_bf16_, n_blocks);
+                dst, n_blocks);
         }
-        return d_pf_w_bf16_;
+        return dst;
     }
 
     void gemm_bf16_raw(const std::uint16_t *W_bf16, const std::uint16_t *X_bf16,
@@ -2538,21 +2689,19 @@ class FlashFastRunner {
                     const std::size_t nx = std::size_t(T) * kD;
                     f32_to_bf16_batch_kernel<<<unsigned((nx + 255U) / 256U), 256, 0, stream_>>>(
                         d_pf_x_norm_, d_pf_x_bf16_, nx);
-                    auto proj_x = [&](const DenseMat &w, float *out) {
-                        const std::uint16_t *wb = dequant_dense_to_bf16(w);
-                        gemm_bf16_raw(wb, d_pf_x_bf16_, d_pf_c_bf16_, T, w.cols, w.rows);
-                        const std::size_t ny = std::size_t(T) * w.rows;
-                        bf16_to_f32_clamp_kernel<<<unsigned((ny + 255U) / 256U), 256, 0, stream_>>>(
-                            d_pf_c_bf16_, out, ny, -1.0f);
-                    };
-                    proj_x(g.wq, d_pf_q_);
-                    proj_x(g.wk, d_pf_k_);
-                    proj_x(g.wv, d_pf_v_);
-                    proj_x(g.w_beta, d_pf_beta_);
-                    proj_x(g.w_decay, d_pf_decay_);
-                    proj_x(g.wo_gate, d_pf_gate_);
-                    scatter_qkv_batch_kernel<<<dim3((40U * 704U + 255U) / 256U, T), 256, 0, stream_>>>(
-                        d_pf_q_, d_pf_k_, d_pf_v_, d_pf_qkv_, T);
+                    // Fused GDP6: dequant all 6 projections into contiguous rows of d_pf_w_bf16_,
+                    // run 1 hipblasGemmEx(M=T, N=30880, K=5120), and fused unpack directly into
+                    // d_pf_qkv_, d_pf_beta_, d_pf_decay_, d_pf_gate_!
+                    std::size_t row_off = 0;
+                    dequant_dense_to_bf16(g.wq, d_pf_w_bf16_ + row_off * kD); row_off += g.wq.rows;
+                    dequant_dense_to_bf16(g.wk, d_pf_w_bf16_ + row_off * kD); row_off += g.wk.rows;
+                    dequant_dense_to_bf16(g.wv, d_pf_w_bf16_ + row_off * kD); row_off += g.wv.rows;
+                    dequant_dense_to_bf16(g.w_beta, d_pf_w_bf16_ + row_off * kD); row_off += g.w_beta.rows;
+                    dequant_dense_to_bf16(g.w_decay, d_pf_w_bf16_ + row_off * kD); row_off += g.w_decay.rows;
+                    dequant_dense_to_bf16(g.wo_gate, d_pf_w_bf16_ + row_off * kD); row_off += g.wo_gate.rows;
+                    gemm_bf16_raw(d_pf_w_bf16_, d_pf_x_bf16_, d_pf_c_bf16_, T, kD, unsigned(row_off));
+                    unpack_gdp6_bf16_batch_kernel<<<dim3((unsigned(row_off) + 255U) / 256U, T), 256, 0, stream_>>>(
+                        d_pf_c_bf16_, d_pf_qkv_, d_pf_beta_, d_pf_decay_, d_pf_gate_, T);
                     pfsync();
                     const auto t0_gr = pf_prof_en_ ? pfnow() : PFClk::time_point{};
                     if (pf_prof_en_) pf_gdp_gemm += pfdiff(t0_gg, t0_gr);
@@ -2677,6 +2826,26 @@ class FlashFastRunner {
                         }
                     }
 
+                    // Pack ALL batched expert token indices & weights into pinned buffers -> 1 single H2D upload per layer!
+                    std::vector<unsigned> exp_off(expert_count_, 0U);
+                    std::size_t packed_n = 0;
+                    for (unsigned lid = 0; lid < expert_count_; ++lid) {
+                        const auto &bin = exp_bins[lid];
+                        if (bin.size() < 2U) continue;
+                        exp_off[lid] = unsigned(packed_n);
+                        for (const auto &[t, i] : bin) {
+                            h_pf_tok_idx_[packed_n] = t;
+                            h_pf_tok_wts_[packed_n] = h_pf_moe_wts_[size_t(t) * kTopK + i];
+                            ++packed_n;
+                        }
+                    }
+                    if (packed_n > 0) {
+                        gpu::check(hipMemcpyAsync(d_pf_tok_idx_, h_pf_tok_idx_, packed_n * sizeof(unsigned),
+                                                  hipMemcpyHostToDevice, stream_));
+                        gpu::check(hipMemcpyAsync(d_pf_tok_wts_, h_pf_tok_wts_, packed_n * sizeof(float),
+                                                  hipMemcpyHostToDevice, stream_));
+                    }
+
                     const auto t0_me = pf_prof_en_ ? pfnow() : PFClk::time_point{};
                     for (unsigned lid = 0; lid < expert_count_; ++lid) {
                         const auto &bin = exp_bins[lid];
@@ -2710,38 +2879,28 @@ class FlashFastRunner {
                             continue;
                         }
                         // Batched GEMM over all `cnt` tokens routed to expert `lid`
-                        h_tok_idx.resize(cnt);
-                        h_tok_wts.resize(cnt);
-                        for (unsigned b = 0; b < cnt; ++b) {
-                            h_tok_idx[b] = bin[b].first;
-                            h_tok_wts[b] = h_pf_moe_wts_[size_t(bin[b].first) * kTopK + bin[b].second];
-                        }
-                        gpu::check(hipMemcpyAsync(d_pf_tok_idx_, h_tok_idx.data(), cnt * sizeof(unsigned),
-                                                  hipMemcpyHostToDevice, stream_));
-                        gpu::check(hipMemcpyAsync(d_pf_tok_wts_, h_tok_wts.data(), cnt * sizeof(float),
-                                                  hipMemcpyHostToDevice, stream_));
+                        const unsigned *ti_ptr = d_pf_tok_idx_ + exp_off[lid];
+                        const float *tw_ptr = d_pf_tok_wts_ + exp_off[lid];
                         gather_bf16_rows_kernel<<<dim3((kLatent + 255U) / 256U, cnt), 256, 0, stream_>>>(
-                            d_pf_z_, d_pf_tok_idx_, d_pf_x_bf16_, kLatent, cnt);
+                            d_pf_z_, ti_ptr, d_pf_x_bf16_, kLatent, cnt);
                         if (slot < n_compact_) {
                             const auto &cl = *compact_slots_[slot];
                             const unsigned alive = cl.alive_counts[lid];
                             if (alive == 0) continue;
                             const auto view = cl.view();
-                            const std::size_t g1 = std::size_t(alive) * (kLatent / 32U);
-                            const std::size_t e2 = std::size_t(kLatent) * alive;
-                            dequant_compact_w1_to_bf16_kernel<<<unsigned((g1 + 255U) / 256U), 256, 0, stream_>>>(
+                            const std::size_t g1_u32 = std::size_t(alive) * (kLatent / 32U) * 4U;
+                            dequant_compact_w1_to_bf16_kernel<<<unsigned((g1_u32 + 255U) / 256U), 256, 0, stream_>>>(
                                 view, lid, d_pf_w_bf16_);
                             gemm_bf16_raw(d_pf_w_bf16_, d_pf_x_bf16_, d_pf_c_bf16_, cnt, kLatent, alive);
                             const std::size_t n_act = std::size_t(cnt) * alive;
-                            bf16_to_f32_clamp_kernel<<<unsigned((n_act + 255U) / 256U), 256, 0, stream_>>>(
-                                d_pf_c_bf16_, d_pf_moe_act_, n_act, kClamp);
-                            f32_to_bf16_batch_kernel<<<unsigned((n_act + 255U) / 256U), 256, 0, stream_>>>(
-                                d_pf_moe_act_, d_pf_x_bf16_, n_act);
-                            dequant_compact_w2_to_bf16_kernel<<<unsigned((e2 + 255U) / 256U), 256, 0, stream_>>>(
+                            bf16_clamp_relu2_inplace_kernel<<<unsigned((n_act + 255U) / 256U), 256, 0, stream_>>>(
+                                d_pf_c_bf16_, n_act, kClamp);
+                            const unsigned w2_pairs = (alive + 1U) >> 1U;
+                            dequant_compact_w2_to_bf16_kernel<<<dim3((w2_pairs + 255U) / 256U, kLatent), 256, 0, stream_>>>(
                                 view, lid, d_pf_w_bf16_2_);
-                            gemm_bf16_raw(d_pf_w_bf16_2_, d_pf_x_bf16_, d_pf_c_bf16_, cnt, alive, kLatent);
+                            gemm_bf16_raw(d_pf_w_bf16_2_, d_pf_c_bf16_, d_pf_x_bf16_, cnt, alive, kLatent);
                             scatter_accum_bf16_rows_kernel<<<dim3((kLatent + 255U) / 256U, cnt), 256, 0, stream_>>>(
-                                d_pf_c_bf16_, d_pf_tok_idx_, d_pf_tok_wts_, d_pf_moe_mixed_, kLatent, cnt, kRoutedScale);
+                                d_pf_x_bf16_, ti_ptr, tw_ptr, d_pf_moe_mixed_, kLatent, cnt, kRoutedScale);
                         } else {
                             const auto &pl = *planar_slots_[slot];
                             const std::uint8_t *eb = pl.bytes->p + std::size_t(lid) * pl.stride;
@@ -2750,20 +2909,18 @@ class FlashFastRunner {
                             const std::size_t w2_w_bytes = std::size_t(kLatent) * (kHidden / 2U);
                             const std::size_t g1 = std::size_t(kHidden) * (kLatent / 32U);
                             const std::size_t g2 = std::size_t(kLatent) * (kHidden / 32U);
-                            dequant_planar_mxfp4_to_bf16_kernel<<<unsigned((g1 + 255U) / 256U), 256, 0, stream_>>>(
+                            dequant_planar_mxfp4_to_bf16_kernel<<<unsigned((g1 * 4U + 255U) / 256U), 256, 0, stream_>>>(
                                 eb, eb + w1_w_bytes, d_pf_w_bf16_, g1);
                             gemm_bf16_raw(d_pf_w_bf16_, d_pf_x_bf16_, d_pf_c_bf16_, cnt, kLatent, kHidden);
                             const std::size_t n_act = std::size_t(cnt) * kHidden;
-                            bf16_to_f32_clamp_kernel<<<unsigned((n_act + 255U) / 256U), 256, 0, stream_>>>(
-                                d_pf_c_bf16_, d_pf_moe_act_, n_act, kClamp);
-                            f32_to_bf16_batch_kernel<<<unsigned((n_act + 255U) / 256U), 256, 0, stream_>>>(
-                                d_pf_moe_act_, d_pf_x_bf16_, n_act);
-                            dequant_planar_mxfp4_to_bf16_kernel<<<unsigned((g2 + 255U) / 256U), 256, 0, stream_>>>(
+                            bf16_clamp_relu2_inplace_kernel<<<unsigned((n_act + 255U) / 256U), 256, 0, stream_>>>(
+                                d_pf_c_bf16_, n_act, kClamp);
+                            dequant_planar_mxfp4_to_bf16_kernel<<<unsigned((g2 * 4U + 255U) / 256U), 256, 0, stream_>>>(
                                 eb + w1_w_bytes + w1_s_bytes, eb + w1_w_bytes + w1_s_bytes + w2_w_bytes,
                                 d_pf_w_bf16_2_, g2);
-                            gemm_bf16_raw(d_pf_w_bf16_2_, d_pf_x_bf16_, d_pf_c_bf16_, cnt, kHidden, kLatent);
+                            gemm_bf16_raw(d_pf_w_bf16_2_, d_pf_c_bf16_, d_pf_x_bf16_, cnt, kHidden, kLatent);
                             scatter_accum_bf16_rows_kernel<<<dim3((kLatent + 255U) / 256U, cnt), 256, 0, stream_>>>(
-                                d_pf_c_bf16_, d_pf_tok_idx_, d_pf_tok_wts_, d_pf_moe_mixed_, kLatent, cnt, kRoutedScale);
+                                d_pf_x_bf16_, ti_ptr, tw_ptr, d_pf_moe_mixed_, kLatent, cnt, kRoutedScale);
                         }
                     }
 
@@ -2775,12 +2932,26 @@ class FlashFastRunner {
                         else pf_moe_plan += pfdiff(t0_me, t0_ep);
                     }
                     if (world_ > 1) {
-                        gpu::check(hipStreamSynchronize(stream_));
-                        gemm_dense(m.shared_w1, d_pf_x_norm_, d_pf_sh_act_, T, kClamp);
-                        gemm_dense(m.shared_w2, d_pf_sh_act_, d_pf_sh_out_, T);
-                        exchange_batch(std::span<const unsigned>(h_pf_moe_ids_, std::size_t(T) * kTopK),
-                                       h_pf_moe_mixed_, std::size_t(T) * kLatent);
-                        std::atomic_thread_fence(std::memory_order_release);
+                        const std::size_t n_ep = std::size_t(T) * kLatent;
+                        if (n_ep > 8U * kLatent) {
+                            pf_ep2_pack_bf16_kernel<<<unsigned((n_ep + 255U) / 256U), 256, 0, stream_>>>(
+                                d_pf_moe_mixed_, d_pf_ep_tx_bf16_, n_ep);
+                            gpu::check(hipStreamSynchronize(stream_));
+                            // Overlap shared_experts GEMMs on GPU with CPU USB4 BF16 exchange!
+                            gemm_dense(m.shared_w1, d_pf_x_norm_, d_pf_sh_act_, T, kClamp);
+                            gemm_dense(m.shared_w2, d_pf_sh_act_, d_pf_sh_out_, T);
+                            exchange_batch(std::span<const unsigned>(h_pf_moe_ids_, std::size_t(T) * kTopK),
+                                           reinterpret_cast<float *>(h_pf_ep_tx_bf16_), n_ep | (std::size_t(1) << 63));
+                            pf_ep2_sum_bf16_kernel<<<unsigned((n_ep + 255U) / 256U), 256, 0, stream_>>>(
+                                d_pf_ep_tx_bf16_, d_pf_ep_rx_bf16_, d_pf_moe_mixed_, n_ep);
+                        } else {
+                            gpu::check(hipStreamSynchronize(stream_));
+                            gemm_dense(m.shared_w1, d_pf_x_norm_, d_pf_sh_act_, T, kClamp);
+                            gemm_dense(m.shared_w2, d_pf_sh_act_, d_pf_sh_out_, T);
+                            exchange_batch(std::span<const unsigned>(h_pf_moe_ids_, std::size_t(T) * kTopK),
+                                           h_pf_moe_mixed_, n_ep);
+                            std::atomic_thread_fence(std::memory_order_release);
+                        }
                     } else {
                         gemm_dense(m.shared_w1, d_pf_x_norm_, d_pf_sh_act_, T, kClamp);
                         gemm_dense(m.shared_w2, d_pf_sh_act_, d_pf_sh_out_, T);
@@ -3142,6 +3313,20 @@ class FlashFastRunner {
     void set_mtp_used(unsigned u) { if (mtp_) mtp_->dsa->used = u; }
     const float *hidden_ptr() const { return d_hidden_; }
     float *mtp_h_ptr(unsigned idx) { return mtp_->d_h_out[idx]; }
+    std::uint16_t *pf_ep_rx_bf16_ptr() const { return h_pf_ep_rx_bf16_; }
+    void print_mtp_prof() const {
+        if (!mtp_prof_en_ || (mtp_prof_.drafts == 0 && mtp_prof_.vers == 0)) return;
+        const double id = mtp_prof_.drafts ? 1000.0 / double(mtp_prof_.drafts) : 0.0;
+        const double iv = mtp_prof_.vers ? 1000.0 / double(mtp_prof_.vers) : 0.0;
+        std::fprintf(stderr,
+                     "MTP_PROF draft=%.2f ms/d (%u) | verify=%.2f ms/v (%u) [gdp=%.2f dsa=%.2f comp=%.2f(%u) plan=%.2f(%u) ep2=%.2f lm=%.2f]\n",
+                     mtp_prof_.draft_s * id, mtp_prof_.drafts,
+                     mtp_prof_.ver_s * iv, mtp_prof_.vers,
+                     mtp_prof_.ver_gdp_s * iv, mtp_prof_.ver_dsa_s * iv,
+                     mtp_prof_.ver_comp_s * iv, mtp_prof_.comp_ex,
+                     mtp_prof_.ver_plan_s * iv, mtp_prof_.plan_ex,
+                     mtp_prof_.ver_ep2_s * iv, mtp_prof_.ver_lm_s * iv);
+    }
 
     void bm_gemv(const DenseMat &m, const float *x, float *y, unsigned BM, float clamp = -1.0f) {
         if (BM == 1U) {
@@ -3166,6 +3351,7 @@ class FlashFastRunner {
 
     template <class ExchangeFn>
     unsigned draft_next(const float *h_prev, unsigned token_id, float *h_out, ExchangeFn &&exchange_partial) {
+        const auto mt0 = mtp_prof_en_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         auto &mtp = *mtp_;
         auto &d = *mtp.dsa;
         auto &m = *mtp.moe;
@@ -3177,15 +3363,21 @@ class FlashFastRunner {
         std::array<std::uint16_t, kD> row_bf16;
         weight::check_read(weight::read_slice(row_slice, std::as_writable_bytes(std::span(row_bf16))));
         gpu::check(hipMemcpyAsync(d_emb_row_, row_bf16.data(), kD * 2U, hipMemcpyHostToDevice, stream_));
-        bf16_to_f32_row_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(d_emb_row_, mtp.d_emb_f32, kD);
-
-        // 2. [rms_norm(embed, norm_e), rms_norm(h_prev, norm_h)] -> mtp_linear
-        rms_norm_out_kernel<<<1, 256, 0, stream_>>>(mtp.d_emb_f32, mtp.norm_e->p, nullptr, mtp.d_eh, kD, 1e-5f);
-        rms_norm_out_kernel<<<1, 256, 0, stream_>>>(h_prev, mtp.norm_h->p, nullptr, mtp.d_eh + kD, kD, 1e-5f);
-        gemv(mtp.eh_linear, mtp.d_eh, mtp.d_fused);
-
-        // 3. DSA attention (mtp_layers.0, causal=false matching run.cu:299)
-        rms_norm_out_kernel<<<1, 256, 0, stream_>>>(mtp.d_fused, mtp.attn_norm->p, nullptr, d_x_norm_, kD, 1e-5f);
+        if (h_prev == d_hidden_) {
+            capture_and_launch(g_mtp_pre_, [&]() {
+                bf16_to_f32_row_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(d_emb_row_, mtp.d_emb_f32, kD);
+                rms_norm_out_kernel<<<1, 256, 0, stream_>>>(mtp.d_emb_f32, mtp.norm_e->p, nullptr, mtp.d_eh, kD, 1e-5f);
+                rms_norm_out_kernel<<<1, 256, 0, stream_>>>(d_hidden_, mtp.norm_h->p, nullptr, mtp.d_eh + kD, kD, 1e-5f);
+                gemv(mtp.eh_linear, mtp.d_eh, mtp.d_fused);
+                rms_norm_out_kernel<<<1, 256, 0, stream_>>>(mtp.d_fused, mtp.attn_norm->p, nullptr, d_x_norm_, kD, 1e-5f);
+            });
+        } else {
+            bf16_to_f32_row_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(d_emb_row_, mtp.d_emb_f32, kD);
+            rms_norm_out_kernel<<<1, 256, 0, stream_>>>(mtp.d_emb_f32, mtp.norm_e->p, nullptr, mtp.d_eh, kD, 1e-5f);
+            rms_norm_out_kernel<<<1, 256, 0, stream_>>>(h_prev, mtp.norm_h->p, nullptr, mtp.d_eh + kD, kD, 1e-5f);
+            gemv(mtp.eh_linear, mtp.d_eh, mtp.d_fused);
+            rms_norm_out_kernel<<<1, 256, 0, stream_>>>(mtp.d_fused, mtp.attn_norm->p, nullptr, d_x_norm_, kD, 1e-5f);
+        }
         gemv(d.idx_wk, d_x_norm_, d_idx_k_);
         rms_norm_out_kernel<<<1, 256, 0, stream_>>>(d_idx_k_, d.idx_k_norm_w->p, d.idx_k_norm_b->p, d_idx_k_, 128U, 1e-6f);
         append_e4m3_kernel<<<1, 128, 0, stream_>>>(d_idx_k_, d.idx_keys->p + size_t(d.used) * 128U, d.idx_scales->p + d.used, 128U);
@@ -3248,17 +3440,43 @@ class FlashFastRunner {
             gemv(m.shared_w1, d_x_norm_, d_sh_act_, kClamp);
             gemv(m.shared_w2, d_sh_act_, d_sh_out_);
         }
-        rms_norm_out_kernel<<<1, 256, 0, stream_>>>(d_moe_mixed_, m.routed_norm->p, nullptr, d_moe_out_, kLatent, 1e-5f);
-        gemv(m.up_proj, d_moe_out_, d_moe_up_);
-        vec_add_into_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(d_tmp_, d_moe_up_, d_sh_out_, kD);
-        vec_add_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(mtp.d_fused, d_tmp_, kD);
-
-        rms_norm_out_kernel<<<1, 256, 0, stream_>>>(mtp.d_fused, mtp.norm_out->p, nullptr, h_out, kD, 1e-5f);
-        return select_from(h_out);
+        auto emit_mtp_post = [&]() {
+            rms_norm_out_kernel<<<1, 256, 0, stream_>>>(d_moe_mixed_, m.routed_norm->p, nullptr, d_moe_out_, kLatent, 1e-5f);
+            gemv(m.up_proj, d_moe_out_, d_moe_up_);
+            vec_add_into_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(d_tmp_, d_moe_up_, d_sh_out_, kD);
+            vec_add_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(mtp.d_fused, d_tmp_, kD);
+            rms_norm_out_kernel<<<1, 256, 0, stream_>>>(mtp.d_fused, mtp.norm_out->p, nullptr, h_out, kD, 1e-5f);
+        };
+        int h_slot = -1;
+        for (int s = 0; s < 4; ++s) if (h_out == mtp.d_h_out[s]) h_slot = s;
+        if (h_slot == 0)
+            capture_and_launch(g_mtp_post_, emit_mtp_post);
+        else
+            emit_mtp_post();
+        unsigned draft_id = 0;
+        if (h_slot >= 0 && h_slot < 4 && output_head_.fmt == DenseFormat::IU4) {
+            const unsigned lm_blocks = (kVocab + 3U) / 4U;
+            capture_and_launch(g_mtp_lm_[h_slot], [&]() {
+                lm_head_argmax_iu4_g64_soa_kernel<4><<<lm_blocks, 128, 0, stream_>>>(
+                    output_head_.ptr, h_out, d_lm_val_, d_lm_idx_, kD, kVocab);
+                argmax_reduce_final_kernel<<<1, 256, 0, stream_>>>(d_lm_val_, d_lm_idx_, lm_blocks, d_best_id_);
+            });
+            gpu::check(hipMemcpyAsync(&draft_id, d_best_id_, sizeof(unsigned), hipMemcpyDeviceToHost, stream_));
+            gpu::check(hipStreamSynchronize(stream_));
+        } else {
+            draft_id = select_from(h_out);
+        }
+        if (mtp_prof_en_) {
+            mtp_prof_.draft_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - mt0).count();
+            mtp_prof_.drafts++;
+        }
+        return draft_id;
     }
 
     template <class ExchangeBatchFn>
     std::array<unsigned, 4> verify_batch(std::span<const unsigned> tokens, ExchangeBatchFn &&exchange_batch) {
+        const auto vt0 = mtp_prof_en_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        if (mtp_prof_en_) mtp_prof_.vers++;
         const unsigned BM = unsigned(tokens.size());
         if (BM == 0 || BM > ver_max_bm_)
             throw std::invalid_argument("verify_batch: invalid BM");
@@ -3449,35 +3667,30 @@ class FlashFastRunner {
                         const auto &bin = exp_bins[lid];
                         if (bin.empty()) continue;
                         const unsigned cnt = unsigned(bin.size());
-                        if (slot < n_compact_ || cnt == 1U) {
-                            for (const auto &[t, i] : bin) {
-                                const float *zt = d_ver_z_ + size_t(t) * kLatent;
-                                float *mt = d_ver_moe_mixed_ + size_t(t) * kLatent;
-                                if (slot < n_compact_) {
-                                    compact_slots_[slot]->run_expert(lid, zt, d_moe_act_, d_moe_out_, kClamp, stream_);
-                                    gpu::accumulate<<<(kLatent + 255U) / 256U, 256, 0, stream_>>>(
-                                        mt, d_moe_out_, kLatent, kRoutedScale, d_ver_wts_ + size_t(t) * kTopK, i);
-                                } else {
-                                    const auto &pl = *planar_slots_[slot];
-                                    const std::uint8_t *eb = pl.bytes->p + std::size_t(lid) * pl.stride;
-                                    const std::size_t w1_w_bytes = std::size_t(kHidden) * (kLatent / 2U);
-                                    const std::size_t w1_s_bytes = std::size_t(kHidden) * (kLatent / 32U);
-                                    const std::size_t w2_w_bytes = std::size_t(kLatent) * (kHidden / 2U);
-                                    k_planar_matvec_fast<4, false><<<(kHidden + 3U) / 4U, 128, 0, stream_>>>(
-                                        eb, eb + w1_w_bytes, zt, d_moe_act_, kLatent, kHidden, kClamp);
-                                    k_planar_matvec_fast<4, true><<<(kLatent + 3U) / 4U, 128, 0, stream_>>>(
-                                        eb + w1_w_bytes + w1_s_bytes, eb + w1_w_bytes + w1_s_bytes + w2_w_bytes,
-                                        d_moe_act_, mt, kHidden, kLatent, -1.0f,
-                                        kRoutedScale, d_ver_wts_ + size_t(t) * kTopK, i);
-                                }
+                        const auto ve0 = mtp_prof_en_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                        if (cnt == 1U) {
+                            const unsigned t = bin[0].first;
+                            const unsigned i = bin[0].second;
+                            const float *zt = d_ver_z_ + size_t(t) * kLatent;
+                            float *mt = d_ver_moe_mixed_ + size_t(t) * kLatent;
+                            if (slot < n_compact_) {
+                                compact_slots_[slot]->run_expert(lid, zt, d_moe_act_, d_moe_out_, kClamp, stream_);
+                                gpu::accumulate<<<(kLatent + 255U) / 256U, 256, 0, stream_>>>(
+                                    mt, d_moe_out_, kLatent, kRoutedScale, d_ver_wts_ + size_t(t) * kTopK, i);
+                            } else {
+                                const auto &pl = *planar_slots_[slot];
+                                const std::uint8_t *eb = pl.bytes->p + std::size_t(lid) * pl.stride;
+                                const std::size_t w1_w_bytes = std::size_t(kHidden) * (kLatent / 2U);
+                                const std::size_t w1_s_bytes = std::size_t(kHidden) * (kLatent / 32U);
+                                const std::size_t w2_w_bytes = std::size_t(kLatent) * (kHidden / 2U);
+                                k_planar_matvec_fast<4, false><<<(kHidden + 3U) / 4U, 128, 0, stream_>>>(
+                                    eb, eb + w1_w_bytes, zt, d_moe_act_, kLatent, kHidden, kClamp);
+                                k_planar_matvec_fast<4, true><<<(kLatent + 3U) / 4U, 128, 0, stream_>>>(
+                                    eb + w1_w_bytes + w1_s_bytes, eb + w1_w_bytes + w1_s_bytes + w2_w_bytes,
+                                    d_moe_act_, mt, kHidden, kLatent, -1.0f,
+                                    kRoutedScale, d_ver_wts_ + size_t(t) * kTopK, i);
                             }
                         } else {
-                            // Deduplicated planar expert read ONCE across cnt in [2..4] tokens!
-                            const auto &pl = *planar_slots_[slot];
-                            const std::uint8_t *eb = pl.bytes->p + std::size_t(lid) * pl.stride;
-                            const std::size_t w1_w_bytes = std::size_t(kHidden) * (kLatent / 2U);
-                            const std::size_t w1_s_bytes = std::size_t(kHidden) * (kLatent / 32U);
-                            const std::size_t w2_w_bytes = std::size_t(kLatent) * (kHidden / 2U);
                             for (unsigned b = 0; b < cnt; ++b) {
                                 h_ti[b] = bin[b].first;
                                 h_tw[b] = h_ver_wts_[size_t(bin[b].first) * kTopK + bin[b].second];
@@ -3488,21 +3701,48 @@ class FlashFastRunner {
                                                       hipMemcpyHostToDevice, stream_));
                             gather_f32_rows_kernel<<<dim3((kLatent + 255U) / 256U, cnt), 256, 0, stream_>>>(
                                 d_ver_z_, d_ver_tok_idx_, d_ver_z_gather_, kLatent, cnt);
-                            auto launch_cnt = [&](auto cnt_tag) {
-                                constexpr int C = decltype(cnt_tag)::value;
-                                k_planar_matmat_batch<4, C, false><<<(kHidden + 3U) / 4U, 128, 0, stream_>>>(
-                                    eb, eb + w1_w_bytes, d_ver_z_gather_, d_ver_moe_act_, kLatent, kHidden, kClamp);
-                                k_planar_matmat_batch<4, C, true><<<(kLatent + 3U) / 4U, 128, 0, stream_>>>(
-                                    eb + w1_w_bytes + w1_s_bytes, eb + w1_w_bytes + w1_s_bytes + w2_w_bytes,
-                                    d_ver_moe_act_, d_ver_moe_mixed_, kHidden, kLatent, -1.0f,
-                                    kRoutedScale, d_ver_tok_idx_, d_ver_tok_wts_);
-                            };
-                            if (cnt == 2U) launch_cnt(std::integral_constant<int, 2>{});
-                            else if (cnt == 3U) launch_cnt(std::integral_constant<int, 3>{});
-                            else launch_cnt(std::integral_constant<int, 4>{});
+                            if (slot < n_compact_) {
+                                // Deduplicated compacted expert read ONCE across cnt in [2..4] tokens!
+                                const auto &cl = *compact_slots_[slot];
+                                if (cnt == 2U)
+                                    cl.run_expert_batch_accum<2>(lid, d_ver_z_gather_, d_ver_moe_act_, d_ver_moe_mixed_,
+                                                                 kClamp, kRoutedScale, d_ver_tok_idx_, d_ver_tok_wts_, stream_);
+                                else if (cnt == 3U)
+                                    cl.run_expert_batch_accum<3>(lid, d_ver_z_gather_, d_ver_moe_act_, d_ver_moe_mixed_,
+                                                                 kClamp, kRoutedScale, d_ver_tok_idx_, d_ver_tok_wts_, stream_);
+                                else
+                                    cl.run_expert_batch_accum<4>(lid, d_ver_z_gather_, d_ver_moe_act_, d_ver_moe_mixed_,
+                                                                 kClamp, kRoutedScale, d_ver_tok_idx_, d_ver_tok_wts_, stream_);
+                            } else {
+                                // Deduplicated planar expert read ONCE across cnt in [2..4] tokens!
+                                const auto &pl = *planar_slots_[slot];
+                                const std::uint8_t *eb = pl.bytes->p + std::size_t(lid) * pl.stride;
+                                const std::size_t w1_w_bytes = std::size_t(kHidden) * (kLatent / 2U);
+                                const std::size_t w1_s_bytes = std::size_t(kHidden) * (kLatent / 32U);
+                                const std::size_t w2_w_bytes = std::size_t(kLatent) * (kHidden / 2U);
+                                auto launch_cnt = [&](auto cnt_tag) {
+                                    constexpr int C = decltype(cnt_tag)::value;
+                                    k_planar_matmat_batch<4, C, false><<<(kHidden + 3U) / 4U, 128, 0, stream_>>>(
+                                        eb, eb + w1_w_bytes, d_ver_z_gather_, d_ver_moe_act_, kLatent, kHidden, kClamp);
+                                    k_planar_matmat_batch<4, C, true><<<(kLatent + 3U) / 4U, 128, 0, stream_>>>(
+                                        eb + w1_w_bytes + w1_s_bytes, eb + w1_w_bytes + w1_s_bytes + w2_w_bytes,
+                                        d_ver_moe_act_, d_ver_moe_mixed_, kHidden, kLatent, -1.0f,
+                                        kRoutedScale, d_ver_tok_idx_, d_ver_tok_wts_);
+                                };
+                                if (cnt == 2U) launch_cnt(std::integral_constant<int, 2>{});
+                                else if (cnt == 3U) launch_cnt(std::integral_constant<int, 3>{});
+                                else launch_cnt(std::integral_constant<int, 4>{});
+                            }
+                        }
+                        if (mtp_prof_en_) {
+                            gpu::check(hipStreamSynchronize(stream_));
+                            const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - ve0).count();
+                            if (slot < n_compact_) { mtp_prof_.ver_comp_s += dt; mtp_prof_.comp_ex++; }
+                            else { mtp_prof_.ver_plan_s += dt; mtp_prof_.plan_ex++; }
                         }
                     }
 
+                    const auto vx0 = mtp_prof_en_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                     if (world_ > 1) {
                         gpu::check(hipStreamSynchronize(stream_));
                         bm_gemv(m.shared_w1, d_ver_x_norm_, d_ver_sh_act_, BM, kClamp);
@@ -3514,6 +3754,7 @@ class FlashFastRunner {
                         bm_gemv(m.shared_w1, d_ver_x_norm_, d_ver_sh_act_, BM, kClamp);
                         bm_gemv(m.shared_w2, d_ver_sh_act_, d_ver_sh_out_, BM);
                     }
+                    if (mtp_prof_en_) mtp_prof_.ver_ep2_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - vx0).count();
 
                     auto emit_ver_post = [&]() {
                         rms_norm_out_batch_kernel<<<BM, 256, 0, stream_>>>(
@@ -3549,6 +3790,7 @@ class FlashFastRunner {
             d_ver_lanes_, final_read_, final_norm_->p, d_ver_hidden_, kD, 1e-5f);
 
         // Single-pass batched LM head argmax across all BM rows
+        const auto vlm0 = mtp_prof_en_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         std::array<unsigned, 4> truth{};
         const unsigned lm_blocks = (kVocab + 3U) / 4U;
         if (output_head_.fmt == DenseFormat::IU4 && BM >= 2U && BM <= 4U) {
@@ -3569,6 +3811,11 @@ class FlashFastRunner {
         } else {
             for (unsigned t = 0; t < BM; ++t)
                 truth[t] = select_from(d_ver_hidden_ + size_t(t) * kD);
+        }
+        if (mtp_prof_en_) {
+            const auto now = std::chrono::steady_clock::now();
+            mtp_prof_.ver_lm_s += std::chrono::duration<double>(now - vlm0).count();
+            mtp_prof_.ver_s += std::chrono::duration<double>(now - vt0).count();
         }
         return truth;
     }
