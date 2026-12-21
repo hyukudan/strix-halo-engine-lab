@@ -9861,18 +9861,20 @@ struct NanoRunner {
     struct EpFwdGraphSeq {
         DecodeGraph pre_graph;
         std::vector<std::unique_ptr<EpExchangePt>> exchanges;
+        const unsigned *d_pos0 = nullptr;
         bool captured = false;
         bool capturing = false;
         DecodeGraph *cur_graph = nullptr;
         void reset() {
             pre_graph.reset();
             exchanges.clear();
+            d_pos0 = nullptr;
             captured = false;
             capturing = false;
             cur_graph = nullptr;
         }
     };
-    EpFwdGraphSeq ep_fwd_graphs[kEpMaxGraphT + 1];
+    EpFwdGraphSeq ep_fwd_graphs[kEpMaxGraphT + 1][2];
     EpFwdGraphSeq *ep_active_seq = nullptr;
     struct EpMtpGraphPair {
         DecodeGraph pre_graph;
@@ -11308,14 +11310,25 @@ struct NanoRunner {
                 }
             } else
 #endif
-            matmat_bf16_gdp6_small_kernel<8, 4><<<(tot_r + 7) / 8, 256, 0, stream>>>(
-                reinterpret_cast<const std::uint16_t *>(tq.dev->p), pf.gdp_q->p, rq,
-                reinterpret_cast<const std::uint16_t *>(store.req(p + "attn_k.weight").dev->p), pf.gdp_k->p, rk,
-                reinterpret_cast<const std::uint16_t *>(store.req(p + "attn_v.weight").dev->p), pf.gdp_v->p, rv,
-                reinterpret_cast<const std::uint16_t *>(store.req(p + "ssm_beta.weight").dev->p), pf.gdp_beta->p, rb,
-                reinterpret_cast<const std::uint16_t *>(store.req(p + "ssm_alpha.weight").dev->p), pf.gdp_decay->p, ra,
-                reinterpret_cast<const std::uint16_t *>(store.req(p + "attn_gate.weight").dev->p), pf.gdp_gate->p, rg,
-                pf.x->p, T, cfg.hidden);
+            if (T > 4U) {
+                matmat_bf16_gdp6_small_kernel<8, 8><<<(tot_r + 7) / 8, 256, 0, stream>>>(
+                    reinterpret_cast<const std::uint16_t *>(tq.dev->p), pf.gdp_q->p, rq,
+                    reinterpret_cast<const std::uint16_t *>(store.req(p + "attn_k.weight").dev->p), pf.gdp_k->p, rk,
+                    reinterpret_cast<const std::uint16_t *>(store.req(p + "attn_v.weight").dev->p), pf.gdp_v->p, rv,
+                    reinterpret_cast<const std::uint16_t *>(store.req(p + "ssm_beta.weight").dev->p), pf.gdp_beta->p, rb,
+                    reinterpret_cast<const std::uint16_t *>(store.req(p + "ssm_alpha.weight").dev->p), pf.gdp_decay->p, ra,
+                    reinterpret_cast<const std::uint16_t *>(store.req(p + "attn_gate.weight").dev->p), pf.gdp_gate->p, rg,
+                    pf.x->p, T, cfg.hidden);
+            } else {
+                matmat_bf16_gdp6_small_kernel<8, 4><<<(tot_r + 7) / 8, 256, 0, stream>>>(
+                    reinterpret_cast<const std::uint16_t *>(tq.dev->p), pf.gdp_q->p, rq,
+                    reinterpret_cast<const std::uint16_t *>(store.req(p + "attn_k.weight").dev->p), pf.gdp_k->p, rk,
+                    reinterpret_cast<const std::uint16_t *>(store.req(p + "attn_v.weight").dev->p), pf.gdp_v->p, rv,
+                    reinterpret_cast<const std::uint16_t *>(store.req(p + "ssm_beta.weight").dev->p), pf.gdp_beta->p, rb,
+                    reinterpret_cast<const std::uint16_t *>(store.req(p + "ssm_alpha.weight").dev->p), pf.gdp_decay->p, ra,
+                    reinterpret_cast<const std::uint16_t *>(store.req(p + "attn_gate.weight").dev->p), pf.gdp_gate->p, rg,
+                    pf.x->p, T, cfg.hidden);
+            }
         } else if (gdp_iu4 && T >= 2 && T <= 4) {
 #ifdef __HIPCC__
             const unsigned rq = GH * 128, rk = GH * 384, rv = GH * 192;
@@ -11408,7 +11421,7 @@ struct NanoRunner {
                     f32_to_bf16_kernel<<<unsigned(std::min<size_t>((n + 255) / 256, 65535)), 256, 0, stream>>>(
                         pf.x->p, pf.x_bf16->p, n);
                 }
-                x_cast = true;
+                x_cast = !use_dense_a4w4;
 #else
                 const auto dt_q = store.req(p + "attn_q.weight").dtype;
                 const bool fp8_active = use_fp8_dense() && (T % 16U) == 0U &&
@@ -12742,7 +12755,7 @@ struct NanoRunner {
             x_cast = true;
         }
 #endif
-        launch_matmat_from(mtp_drafter->store, p + "attn_k.weight", pf.x->p, pf.attn_k->p, t_warm, H, cfg.head_dim, -1.f, x_cast);
+        launch_matmat_from(mtp_drafter->store, p + "attn_k.weight", pf.x->p, pf.attn_k->p, t_warm, H, cfg.head_dim, -1.f, false);
         launch_matmat_from(mtp_drafter->store, p + "attn_v.weight", pf.x->p, pf.attn_v->p, t_warm, H, cfg.head_dim, -1.f, x_cast);
         if (!skip_indexer) {
             launch_matmat_from(mtp_drafter->store, p + "indexer.attn_k.weight", pf.x->p, pf.idx_k->p, t_warm, H, cfg.idx_dim, -1.f, x_cast);
@@ -12779,8 +12792,8 @@ struct NanoRunner {
         const bool use_ep_graph = (ep_world > 1U && use_graph && T >= 1U && T <= kEpMaxGraphT &&
                                    !multislot && !(profile_decode && dec_prof_active));
         if (use_ep_graph) {
-            auto &seq = ep_fwd_graphs[T];
-            if (seq.captured) {
+            auto &seq = ep_fwd_graphs[T][save_gdp_snaps ? 1 : 0];
+            if (seq.captured && seq.d_pos0 == d_pos0) {
                 gpu::check(hipGraphLaunch(seq.pre_graph.exec, stream));
                 for (auto &ex : seq.exchanges) {
                     gpu::check(hipMemcpyAsync(ep_h_mixed.data(), ex->d_mixed, ex->n_floats * sizeof(float),
@@ -12813,6 +12826,7 @@ struct NanoRunner {
                 return;
             }
             seq.reset();
+            seq.d_pos0 = d_pos0;
             seq.capturing = true;
             seq.cur_graph = &seq.pre_graph;
             ep_active_seq = &seq;
@@ -13115,9 +13129,21 @@ struct NanoRunner {
         }
 #endif
         gpu::check(STRIX_GN_API(MemsetAsync)(bad_flag.p, 0, sizeof(unsigned), stream));
-        argmax_bf16_batch_partial_kernel<8, 4><<<argmax_blocks, 256, 0, stream>>>(
-            reinterpret_cast<const std::uint16_t *>(out_w.dev->p), h_batch, d_batch_part_val.p,
-            d_batch_part_id.p, bad_flag.p, M, cfg.hidden, cfg.vocab);
+        if (M <= 4U) {
+            argmax_bf16_batch_partial_kernel<8, 4><<<argmax_blocks, 256, 0, stream>>>(
+                reinterpret_cast<const std::uint16_t *>(out_w.dev->p), h_batch, d_batch_part_val.p,
+                d_batch_part_id.p, bad_flag.p, M, cfg.hidden, cfg.vocab);
+        } else {
+            for (unsigned off = 0; off < M; off += 8U) {
+                const unsigned chunk_m = std::min(8U, M - off);
+                argmax_bf16_batch_partial_kernel<8, 8><<<argmax_blocks, 256, 0, stream>>>(
+                    reinterpret_cast<const std::uint16_t *>(out_w.dev->p),
+                    h_batch + size_t(off) * cfg.hidden,
+                    d_batch_part_val.p + size_t(off) * argmax_blocks,
+                    d_batch_part_id.p + size_t(off) * argmax_blocks,
+                    bad_flag.p, chunk_m, cfg.hidden, cfg.vocab);
+            }
+        }
         argmax_batch_final_kernel<<<M, 256, 0, stream>>>(d_batch_part_val.p, d_batch_part_id.p, argmax_blocks,
                                                          d_batch_best_id.p, d_batch_best_val.p);
     }
@@ -13777,6 +13803,11 @@ inline int run_main(int argc, char **argv) {
         prompt[0] = set.cfg.bos_id;
     }
     if (prompt.empty()) prompt.push_back(set.cfg.bos_id);
+    if (size_t(prompt.size()) + size_t(max_tokens) > size_t(ctx)) {
+        throw std::invalid_argument("prompt length (" + std::to_string(prompt.size()) +
+                                    ") + max_tokens (" + std::to_string(max_tokens) +
+                                    ") exceeds --ctx (" + std::to_string(ctx) + ")");
+    }
     const bool force_indexer = (std::getenv("STRIX_NANO_INDEXER_FORCE") != nullptr);
     const unsigned max_seq_est = unsigned(prompt.size()) + max_tokens;
     runner.skip_indexer = !force_indexer && (ctx <= set.cfg.idx_top_k || max_seq_est <= set.cfg.idx_top_k);
@@ -14216,6 +14247,14 @@ inline int run_main(int argc, char **argv) {
             gpu::check(STRIX_GN_API(MemcpyAsync)(runner.mtp_prev_h.p, hv_src + size_t(accepted) * set.cfg.hidden,
                                                  set.cfg.hidden * sizeof(float),
                                                  STRIX_GN_API(MemcpyDeviceToDevice), runner.stream));
+            if (accepted == K && next_id != set.cfg.eos_id && generated.size() < max_tokens) {
+                const unsigned warm_pos = pos + K - 1U;
+                gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos.p, &warm_pos, sizeof(unsigned),
+                                                     STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+                runner.warm_mtp_kv_batch(1U, runner.pf.d_tok_ids->p + K,
+                                         hv_src + size_t(K - 1U) * set.cfg.hidden,
+                                         runner.d_pos.p, mtp_h_first);
+            }
             pos += accepted + 1;
         }
     } else {
