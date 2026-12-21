@@ -3158,6 +3158,7 @@ __global__ void dequant_mxfp4_soa_group_to_bf16_kernel(const Byte *__restrict__ 
 }
 
 // Planar MXFP4_SOA x MXFP8 (e4m3) MoE Prefill UP (16B-aligned uint32/uint4 code loads!)
+template <unsigned M_TILES = 4U>
 __global__ void moe_mxfp4_soa_up_mxf8f6f4_kernel(const Byte *__restrict__ up_exps,
                                                  const unsigned *__restrict__ offsets,
                                                  const unsigned *__restrict__ sorted_tok,
@@ -3167,7 +3168,7 @@ __global__ void moe_mxfp4_soa_up_mxf8f6f4_kernel(const Byte *__restrict__ up_exp
                                                  Byte *__restrict__ act_scales,
                                                  unsigned experts, unsigned k, unsigned inter, float clamp) {
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL)
-    constexpr unsigned M_TILES = 4U, TILE_M = 8U * M_TILES;
+    constexpr unsigned TILE_M = 8U * M_TILES;
     unsigned eid = 0U, start = 0U, end = 0U;
     if (!moe_b17_tile_lookup<TILE_M>(blockIdx.y, offsets, experts, eid, start, end)) return;
 
@@ -3271,6 +3272,7 @@ __global__ void moe_mxfp4_soa_up_mxf8f6f4_kernel(const Byte *__restrict__ up_exp
 }
 
 // Planar MXFP4_SOA x MXFP8 (e4m3) MoE Prefill DOWN (16B-aligned uint32/uint4 code loads!)
+template <unsigned M_TILES = 4U>
 __global__ void moe_mxfp4_soa_down_mxf8f6f4_kernel(const Byte *__restrict__ dn_exps,
                                                    const unsigned *__restrict__ offsets,
                                                    const Byte *__restrict__ act_codes,
@@ -3278,7 +3280,7 @@ __global__ void moe_mxfp4_soa_down_mxf8f6f4_kernel(const Byte *__restrict__ dn_e
                                                    float *__restrict__ dst_slots,
                                                    unsigned experts, unsigned inter, unsigned latent) {
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL)
-    constexpr unsigned M_TILES = 4U, TILE_M = 8U * M_TILES;
+    constexpr unsigned TILE_M = 8U * M_TILES;
     unsigned eid = 0U, start = 0U, end = 0U;
     if (!moe_b17_tile_lookup<TILE_M>(blockIdx.y, offsets, experts, eid, start, end)) return;
 
@@ -4535,6 +4537,125 @@ __global__ void hc_read_rmsnorm_pair_batch_kernel(const float *__restrict__ lane
 }
 
 // Fused HC write_add (b_b == nullptr) + next HC read + RMSNorm in 1 CTA/token (zero extra pf.lanes readback!)
+// Fused FFN hc_write_add(a + optional b) -> optional hc_read_rmsnorm(dst0) + hc_read_rmsnorm(dst1).
+// Eliminates 39 tiny launches and 39 lanes[] HBM round-trips per decode token across l=0..n_layers-2.
+// Exact fast path for Nano-95B (H=3072 = 768 float4s = 3 float4s/thread, n_lanes=3, zero global readback).
+__global__ void hc_write_add_read_rmsnorm_pair_batch_kernel(
+    float *__restrict__ lanes_b, const float *__restrict__ mix, const float *__restrict__ w_write,
+    const float *__restrict__ a_b, const float *__restrict__ b_b,
+    const float *__restrict__ w_read0, const float *__restrict__ gain0, float *__restrict__ dst0_b,
+    const float *__restrict__ w_read1, const float *__restrict__ gain1, float *__restrict__ dst1_b,
+    unsigned H, unsigned n_lanes, float eps) {
+    __shared__ float smem0[32];
+    __shared__ float smem1[32];
+    const unsigned t = blockIdx.x;
+    float *lanes = lanes_b + size_t(t) * n_lanes * H;
+    const float *a_ptr = a_b + size_t(t) * H;
+    const float *b_ptr = b_b ? (b_b + size_t(t) * H) : nullptr;
+    float *dst0 = dst0_b ? (dst0_b + size_t(t) * H) : nullptr;
+    float *dst1 = dst1_b ? (dst1_b + size_t(t) * H) : nullptr;
+    if (n_lanes == 3U && H == 3072U && blockDim.x == 256U) {
+        float4 *l0 = reinterpret_cast<float4 *>(lanes);
+        float4 *l1 = l0 + 768U;
+        float4 *l2 = l1 + 768U;
+        const float4 *a4 = reinterpret_cast<const float4 *>(a_ptr);
+        const float4 *b4 = b_ptr ? reinterpret_cast<const float4 *>(b_ptr) : nullptr;
+        const float ww0 = __ldg(w_write + 0), ww1 = __ldg(w_write + 1), ww2 = __ldg(w_write + 2);
+        const float m00 = __ldg(mix + 0), m01 = __ldg(mix + 1), m02 = __ldg(mix + 2);
+        const float m10 = __ldg(mix + 3), m11 = __ldg(mix + 4), m12 = __ldg(mix + 5);
+        const float m20 = __ldg(mix + 6), m21 = __ldg(mix + 7), m22 = __ldg(mix + 8);
+        const float wr00 = __ldg(w_read0 + 0), wr01 = __ldg(w_read0 + 1), wr02 = __ldg(w_read0 + 2);
+        const float wr10 = w_read1 ? __ldg(w_read1 + 0) : 0.f;
+        const float wr11 = w_read1 ? __ldg(w_read1 + 1) : 0.f;
+        const float wr12 = w_read1 ? __ldg(w_read1 + 2) : 0.f;
+        float4 v0[3], v1[3];
+        float ss0 = 0.f, ss1 = 0.f;
+#pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            const unsigned idx = threadIdx.x + unsigned(i) * 256U;
+            float4 y = __ldg(a4 + idx);
+            if (b4) {
+                const float4 bv = __ldg(b4 + idx);
+                y.x += bv.x; y.y += bv.y; y.z += bv.z; y.w += bv.w;
+            }
+            const float4 o0 = l0[idx], o1 = l1[idx], o2 = l2[idx];
+            const float4 n0 = make_float4(ww0 * y.x + m00 * o0.x + m01 * o1.x + m02 * o2.x,
+                                          ww0 * y.y + m00 * o0.y + m01 * o1.y + m02 * o2.y,
+                                          ww0 * y.z + m00 * o0.z + m01 * o1.z + m02 * o2.z,
+                                          ww0 * y.w + m00 * o0.w + m01 * o1.w + m02 * o2.w);
+            const float4 n1 = make_float4(ww1 * y.x + m10 * o0.x + m11 * o1.x + m12 * o2.x,
+                                          ww1 * y.y + m10 * o0.y + m11 * o1.y + m12 * o2.y,
+                                          ww1 * y.z + m10 * o0.z + m11 * o1.z + m12 * o2.z,
+                                          ww1 * y.w + m10 * o0.w + m11 * o1.w + m12 * o2.w);
+            const float4 n2 = make_float4(ww2 * y.x + m20 * o0.x + m21 * o1.x + m22 * o2.x,
+                                          ww2 * y.y + m20 * o0.y + m21 * o1.y + m22 * o2.y,
+                                          ww2 * y.z + m20 * o0.z + m21 * o1.z + m22 * o2.z,
+                                          ww2 * y.w + m20 * o0.w + m21 * o1.w + m22 * o2.w);
+            l0[idx] = n0; l1[idx] = n1; l2[idx] = n2;
+            v0[i] = make_float4(wr00 * n0.x + wr01 * n1.x + wr02 * n2.x,
+                                wr00 * n0.y + wr01 * n1.y + wr02 * n2.y,
+                                wr00 * n0.z + wr01 * n1.z + wr02 * n2.z,
+                                wr00 * n0.w + wr01 * n1.w + wr02 * n2.w);
+            ss0 = fmaf(v0[i].x, v0[i].x, fmaf(v0[i].y, v0[i].y, fmaf(v0[i].z, v0[i].z, fmaf(v0[i].w, v0[i].w, ss0))));
+            if (w_read1) {
+                v1[i] = make_float4(wr10 * n0.x + wr11 * n1.x + wr12 * n2.x,
+                                    wr10 * n0.y + wr11 * n1.y + wr12 * n2.y,
+                                    wr10 * n0.z + wr11 * n1.z + wr12 * n2.z,
+                                    wr10 * n0.w + wr11 * n1.w + wr12 * n2.w);
+                ss1 = fmaf(v1[i].x, v1[i].x, fmaf(v1[i].y, v1[i].y, fmaf(v1[i].z, v1[i].z, fmaf(v1[i].w, v1[i].w, ss1))));
+            }
+        }
+        const float inv0 = rsqrtf(block_sum(ss0, smem0) / 3072.f + eps);
+        const float inv1 = w_read1 ? rsqrtf(block_sum(ss1, smem1) / 3072.f + eps) : 0.f;
+        const float4 *g0 = reinterpret_cast<const float4 *>(gain0);
+        const float4 *g1 = gain1 ? reinterpret_cast<const float4 *>(gain1) : nullptr;
+        float4 *d0 = reinterpret_cast<float4 *>(dst0);
+        float4 *d1 = dst1 ? reinterpret_cast<float4 *>(dst1) : nullptr;
+#pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            const unsigned idx = threadIdx.x + unsigned(i) * 256U;
+            const float4 gv0 = __ldg(g0 + idx);
+            d0[idx] = make_float4(v0[i].x * inv0 * gv0.x, v0[i].y * inv0 * gv0.y,
+                                  v0[i].z * inv0 * gv0.z, v0[i].w * inv0 * gv0.w);
+            if (w_read1) {
+                const float4 gv1 = __ldg(g1 + idx);
+                d1[idx] = make_float4(v1[i].x * inv1 * gv1.x, v1[i].y * inv1 * gv1.y,
+                                      v1[i].z * inv1 * gv1.z, v1[i].w * inv1 * gv1.w);
+            }
+        }
+        return;
+    }
+    // Generic fallback
+    for (unsigned j = threadIdx.x; j < H; j += blockDim.x) {
+        const float y = a_ptr[j] + (b_ptr ? b_ptr[j] : 0.f);
+        float old[8];
+        for (unsigned r = 0; r < n_lanes; ++r) old[r] = lanes[r * H + j];
+        for (unsigned r = 0; r < n_lanes; ++r) {
+            float acc = w_write[r] * y;
+            for (unsigned c = 0; c < n_lanes; ++c) acc = fmaf(mix[r * n_lanes + c], old[c], acc);
+            lanes[r * H + j] = acc;
+        }
+    }
+    __syncthreads();
+    float ss0 = 0.f, ss1 = 0.f;
+    for (unsigned j = threadIdx.x; j < H; j += blockDim.x) {
+        float acc0 = 0.f, acc1 = 0.f;
+        for (unsigned r = 0; r < n_lanes; ++r) {
+            const float lv = lanes[r * H + j];
+            acc0 = fmaf(w_read0[r], lv, acc0);
+            if (w_read1) acc1 = fmaf(w_read1[r], lv, acc1);
+        }
+        dst0[j] = acc0; ss0 = fmaf(acc0, acc0, ss0);
+        if (w_read1) { dst1[j] = acc1; ss1 = fmaf(acc1, acc1, ss1); }
+    }
+    const float inv0 = rsqrtf(block_sum(ss0, smem0) / float(H) + eps);
+    const float inv1 = w_read1 ? rsqrtf(block_sum(ss1, smem1) / float(H) + eps) : 0.f;
+    for (unsigned j = threadIdx.x; j < H; j += blockDim.x) {
+        dst0[j] *= inv0 * gain0[j];
+        if (w_read1) dst1[j] *= inv1 * gain1[j];
+    }
+}
+
 __global__ void hc_write_add_read_rmsnorm_batch_kernel(float *__restrict__ lanes_b,
                                                        const float *__restrict__ mix,
                                                        const float *__restrict__ w_write,
@@ -5104,6 +5225,150 @@ __global__ void pack_gdp_qkv_batch_kernel(const float *__restrict__ q_b, const f
         out_qkv[dst] = val;
         if (tok == 0) {
             for (unsigned t = 0; t < TCONV; ++t) out_taps[dst * TCONV + t] = tc[src * TCONV + t];
+        }
+    }
+}
+
+// Fused prefill GDP pack + conv1d+SiLU + Q/K L2 norm + gate precompute (CUDA, !save_snaps, T > 8).
+// Eliminates gdp_qkv intermediate write/read (~35 GB HBM @ PF 8K), gdp_taps copy, and xconv L2-norm round-trip (~27 GB HBM).
+// Zero shared memory, zero __syncthreads(): warps 0..3 own Q,K0..K2 (4 ch/lane), warps 4..6 own V0..V2 (2 ch/lane),
+// warp 7 computes retain/beta for all BT tokens in parallel. Each thread slides a 4-tap window in registers.
+template <int K, int V, int R, int TCONV, int BT = 16>
+__global__ void __launch_bounds__(256)
+gdp_pack_conv_l2_gates_prefill_kernel(
+    const float *__restrict__ q_in, const float *__restrict__ k_in, const float *__restrict__ v_in,
+    const float *__restrict__ tc, const float *__restrict__ beta_rh, float *__restrict__ decay_io,
+    const float *__restrict__ log_a, const float *__restrict__ dt_bias,
+    const float *__restrict__ prev_hist, float *__restrict__ out_hist,
+    float *__restrict__ out_xconv, float *__restrict__ out_beta,
+    unsigned heads, unsigned n_tok, float qk_eps, float floor_val) {
+    constexpr int QW = K, KW = K * R, W = K + (K + V) * R;
+    const unsigned h = blockIdx.x;
+    const unsigned tok0 = blockIdx.y * BT;
+    if (h >= heads || tok0 >= n_tok) return;
+    const unsigned t_end = min(tok0 + unsigned(BT), n_tok);
+    const unsigned wid = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31U;
+
+    // Warp 7: precompute retain[tok, h] and beta[tok, h, 0..R-1] for the BT tokens in parallel.
+    if (wid == 7U) {
+        const float la_exp = expf(__ldg(log_a + h));
+        const float bias_h = __ldg(dt_bias + h);
+        for (unsigned ti = lane; ti < (t_end - tok0); ti += 32U) {
+            const unsigned tok = tok0 + ti;
+            const float dt = __ldg(decay_io + size_t(tok) * heads + h) + bias_h;
+            decay_io[size_t(tok) * heads + h] =
+                expf(fmaxf(floor_val, -la_exp * (fmaxf(dt, 0.f) + log1pf(expf(-fabsf(dt))))));
+            const float *bin = beta_rh + size_t(tok) * (size_t(R) * heads) + h;
+            float *bout = out_beta + (size_t(tok) * heads + h) * R;
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+                bout[r] = 1.f / (1.f + expf(-__ldg(bin + size_t(r) * heads)));
+        }
+        return;
+    }
+
+    const bool is_qk = (wid <= unsigned(R));
+    const unsigned n_per_lane = is_qk ? (K / 32) : (V / 32);  // 4 for Q/K, 2 for V
+    const unsigned ch_base_in_head = is_qk ? (wid * K) : (QW + KW + (wid - unsigned(R + 1)) * V);
+
+    // Input base pointer and token stride for this warp's segment (Q, K_r, or V_r).
+    const float *in_base;
+    size_t in_tok_stride;
+    unsigned src_base;
+    if (wid == 0U) {
+        in_base = q_in + h * QW;
+        in_tok_stride = size_t(heads) * QW;
+        src_base = h * QW;
+    } else if (is_qk) {
+        const unsigned r = wid - 1U;
+        const unsigned koff = (r * heads + h) * K;
+        in_base = k_in + koff;
+        in_tok_stride = size_t(heads) * KW;
+        src_base = heads * QW + koff;
+    } else {
+        const unsigned r = wid - unsigned(R + 1);
+        const unsigned voff = (r * heads + h) * V;
+        in_base = v_in + voff;
+        in_tok_stride = size_t(heads) * (size_t(R) * V);
+        src_base = heads * (QW + KW) + voff;
+    }
+
+    // Load 4-tap conv weights and seed sliding window [tok0-3 .. tok0-1] once per tile.
+    float w[4][TCONV];
+    float p[4][TCONV - 1];
+    const unsigned hc_base = h * W + ch_base_in_head;
+#pragma unroll
+    for (unsigned j = 0; j < 4U; ++j) {
+        if (j < n_per_lane) {
+            const unsigned d = lane + 32U * j;
+            const unsigned src = src_base + d;
+            const unsigned c = hc_base + d;
+#pragma unroll
+            for (int t = 0; t < TCONV; ++t) w[j][t] = __ldg(tc + size_t(src) * TCONV + t);
+#pragma unroll
+            for (int t = 0; t < TCONV - 1; ++t) {
+                const int st = int(tok0) + t - (TCONV - 1);
+                p[j][t] = (st < 0) ? __ldg(prev_hist + size_t(c) * TCONV + (st + TCONV))
+                                   : __ldg(in_base + size_t(st) * in_tok_stride + d);
+            }
+        }
+    }
+
+    const size_t out_tok_stride = size_t(heads) * W;
+    for (unsigned tok = tok0; tok < t_end; ++tok) {
+        float y[4];
+        float ss = 0.f;
+#pragma unroll
+        for (unsigned j = 0; j < 4U; ++j) {
+            if (j < n_per_lane) {
+                const unsigned d = lane + 32U * j;
+                const float cur = __ldg(in_base + size_t(tok) * in_tok_stride + d);
+                float a = 0.f;
+#pragma unroll
+                for (int t = 0; t < TCONV - 1; ++t) a = fmaf(p[j][t], w[j][t], a);
+                a = fmaf(cur, w[j][TCONV - 1], a);
+                // Shift sliding window in registers.
+#pragma unroll
+                for (int t = 0; t < TCONV - 2; ++t) p[j][t] = p[j][t + 1];
+                p[j][TCONV - 2] = cur;
+                const float v = a / (1.f + __expf(-a));
+                y[j] = v;
+                if (is_qk) ss = fmaf(v, v, ss);
+            }
+        }
+        float *out_ptr = out_xconv + size_t(tok) * out_tok_stride + hc_base;
+        if (is_qk) {
+            ss = warp_bcast32(warp_sum32(ss), 0) + qk_eps;
+            const float inv = rsqrtf(ss);
+#pragma unroll
+            for (unsigned j = 0; j < 4U; ++j) {
+                if (j < n_per_lane) out_ptr[lane + 32U * j] = y[j] * inv;
+            }
+        } else {
+#pragma unroll
+            for (unsigned j = 0; j < 4U; ++j) {
+                if (j < n_per_lane) out_ptr[lane + 32U * j] = y[j];
+            }
+        }
+    }
+
+    // Last tile saves final 4-tap history window directly (eliminates gdp_hist_tmp copy!).
+    if (t_end == n_tok) {
+#pragma unroll
+        for (unsigned j = 0; j < 4U; ++j) {
+            if (j < n_per_lane) {
+                const unsigned d = lane + 32U * j;
+                const unsigned c = hc_base + d;
+                // p[j][0..2] holds tokens [n_tok-3 .. n_tok-1]; slot 0 holds n_tok-4 (matches gdp_conv_silu_parallel_kernel).
+                const int st0 = int(n_tok) - TCONV;
+                out_hist[size_t(c) * TCONV + 0] = (st0 < 0)
+                    ? __ldg(prev_hist + size_t(c) * TCONV + (st0 + TCONV))
+                    : __ldg(in_base + size_t(st0) * in_tok_stride + d);
+#pragma unroll
+                for (int t = 1; t < TCONV; ++t)
+                    out_hist[size_t(c) * TCONV + t] = p[j][t - 1];
+            }
         }
     }
 }
@@ -6139,6 +6404,13 @@ __device__ __forceinline__ unsigned pack_f16(float lo, float hi) {
     return r;
 }
 
+__device__ __forceinline__ unsigned e4m3x2_to_f16x2_scaled(unsigned short e2, __half2 sc2) {
+    unsigned h2;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"(e2));
+    __half2 res = __hmul2(*reinterpret_cast<const __half2 *>(&h2), sc2);
+    return *reinterpret_cast<const unsigned *>(&res);
+}
+
 __device__ __forceinline__ void ldsm_x4(unsigned (&r)[4], const void *p) {
     const unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(p));
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
@@ -6175,8 +6447,9 @@ attn_prefill_dense_mqa_fa_sm120_kernel(const Byte *__restrict__ kv,
     constexpr float kScaleLog2 = 0.0625f * 1.44269504089f;
 
     extern __shared__ __align__(16) __half smem_raw[];
-    __half *s_K = smem_raw;
-    __half *s_V = smem_raw + size_t(Bc) * Stride;
+    constexpr size_t StageElems = 2ULL * Bc * Stride;
+    auto k_buf = [&](unsigned st) -> __half * { return smem_raw + st * StageElems; };
+    auto v_buf = [&](unsigned st) -> __half * { return smem_raw + st * StageElems + size_t(Bc) * Stride; };
 
     const unsigned tid = threadIdx.x;
     const unsigned wid = tid >> 5;
@@ -6194,6 +6467,7 @@ attn_prefill_dense_mqa_fa_sm120_kernel(const Byte *__restrict__ kv,
     const unsigned t_cnt = min(BT, T - tok0);
     const unsigned n_max = pos0 + tok0 + t_cnt;
     const unsigned n_tok = pos0 + tok + 1U;
+    const unsigned num_tiles = (n_max + Bc - 1U) / Bc;
 
     unsigned qa[16][4];
     const float *q_tok = q_b + size_t(tok_valid ? tok : tok0) * attn_heads * D;
@@ -6217,25 +6491,28 @@ attn_prefill_dense_mqa_fa_sm120_kernel(const Byte *__restrict__ kv,
     const unsigned v_row_off = (m & 1U) * 8U + r_ld;
     const unsigned v_col_off = (m >> 1) * 8U;
 
-    for (unsigned t0 = 0; t0 < n_max; t0 += Bc) {
+    auto fill_stage = [&](unsigned st, unsigned t0) {
         const unsigned cnt = min(Bc, n_max - t0);
+        __half *ks = k_buf(st);
+        __half *vs = v_buf(st);
         for (unsigned idx = tid; idx < Bc * 32U; idx += Threads) {
             const unsigned r = idx >> 5;
             const unsigned chunk = idx & 31U;
             const bool is_v = (chunk >= 16U);
             const unsigned col = (chunk & 15U) * 16U;
-            __half *dst = (is_v ? s_V : s_K) + size_t(r) * Stride + col;
+            __half *dst = (is_v ? vs : ks) + size_t(r) * Stride + col;
             if (r < cnt) {
                 const unsigned kt = t0 + r;
                 const unsigned grp = col >> 7;
                 const float sc = __ldg(kv_scales + (size_t(kt) * 2U + (is_v ? 1U : 0U)) * D_GROUPS + grp);
+                const __half2 sc2 = __float2half2_rn(sc);
                 const uint4 raw = __ldg(reinterpret_cast<const uint4 *>(
                     kv + (size_t(kt) * 2U + (is_v ? 1U : 0U)) * D + col));
-                const Byte *eb = reinterpret_cast<const Byte *>(&raw);
+                const unsigned short *e2 = reinterpret_cast<const unsigned short *>(&raw);
                 unsigned *dh = reinterpret_cast<unsigned *>(dst);
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
-                    dh[j] = pack_f16(sf::e4m3(eb[2 * j]) * sc, sf::e4m3(eb[2 * j + 1]) * sc);
+                    dh[j] = e4m3x2_to_f16x2_scaled(e2[j], sc2);
                 }
             } else {
                 uint4 z = make_uint4(0U, 0U, 0U, 0U);
@@ -6243,8 +6520,18 @@ attn_prefill_dense_mqa_fa_sm120_kernel(const Byte *__restrict__ kv,
                 reinterpret_cast<uint4 *>(dst)[1] = z;
             }
         }
-        __syncthreads();
+    };
 
+    if (num_tiles > 0U) fill_stage(0U, 0U);
+    __syncthreads();
+
+    for (unsigned step = 0U; step < num_tiles; ++step) {
+        const unsigned t0 = step * Bc;
+        const unsigned cur_st = step & 1U;
+        const __half *s_K = k_buf(cur_st);
+        const __half *s_V = v_buf(cur_st);
+
+        // 1. Dequant next tile into alternate stage buffer? No — interleave after sync using 1 barrier/tile!
         if (tok_valid && t0 < n_tok) {
             float s[KcTiles][4]{};
             #pragma unroll
@@ -6378,7 +6665,10 @@ attn_prefill_dense_mqa_fa_sm120_kernel(const Byte *__restrict__ kv,
                 den[1] += ps1;
             }
         }
-        __syncthreads();
+        if (step + 1U < num_tiles) {
+            fill_stage(cur_st ^ 1U, t0 + Bc);
+            __syncthreads();
+        }
     }
 
     if (tok_valid) {
@@ -6405,7 +6695,13 @@ inline void launch_mqa_fa_sm120(const Byte *kv, const float *kv_scales, const fl
     constexpr unsigned BT = 8U;
     constexpr unsigned Bc = 32U;
     constexpr unsigned Stride = 264U;
-    constexpr size_t SmemBytes = 2ULL * Bc * Stride * sizeof(__half);  // 33,792 B
+    constexpr size_t SmemBytes = 4ULL * Bc * Stride * sizeof(__half);  // 67,584 B (2-stage double buffer)
+    static bool smem_set = false;
+    if (!smem_set) {
+        gpu::check(cudaFuncSetAttribute(attn_prefill_dense_mqa_fa_sm120_kernel<BT, Bc>,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize, int(SmemBytes)));
+        smem_set = true;
+    }
     attn_prefill_dense_mqa_fa_sm120_kernel<BT, Bc><<<dim3(1, (T + BT - 1U) / BT), BT * 32U, SmemBytes, stream>>>(
         kv, kv_scales, q_b, out_b, d_pos0, T, attn_heads);
 }
@@ -8496,7 +8792,25 @@ struct NanoRunner {
             }
 #endif
         }
-        if (!hip_did_fused_gdp6) {
+        bool cuda_did_fused_gdp_pf = false;
+#ifndef __HIPCC__
+        static const bool gdp_fuse_pf = (std::getenv("STRIX_NANO_NO_GDP_FUSE_PF") == nullptr);
+        if (!hip_did_fused_gdp6 && gdp_fuse_pf && !save_snaps && T > 8U) {
+            constexpr unsigned kBT = 16U;
+            gdp_pack_conv_l2_gates_prefill_kernel<128, 64, 3, 4, kBT>
+                <<<dim3(cfg.gdp_heads, (T + kBT - 1U) / kBT), 256, 0, stream>>>(
+                    pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p, store.f32(p + "ssm_conv1d.weight"),
+                    pf.gdp_beta->p, pf.gdp_decay->p, gdp_log_a.at(l)->p, store.f32(p + "ssm_dt.bias"),
+                    st.history.p, pf.gdp_hist_tmp->p, pf.gdp_xconv->p, pf.gdp_beta_hr->p,
+                    cfg.gdp_heads, T, 1e-6f, -20.f);
+            gpu::check(STRIX_GN_API(MemcpyAsync)(st.history.p, pf.gdp_hist_tmp->p,
+                                                 size_t(cfg.gdp_heads) * 704 * 4 * sizeof(float),
+                                                 STRIX_GN_API(MemcpyDeviceToDevice), stream));
+            double mpf = prof_mark(); pf_prof.gdp_pack_ms += mpf;
+            cuda_did_fused_gdp_pf = true;
+        }
+#endif
+        if (!hip_did_fused_gdp6 && !cuda_did_fused_gdp_pf) {
             pack_gdp_qkv_batch_kernel<<<dim3(cfg.gdp_heads, T), 256, 0, stream>>>(
                 pf.gdp_q->p, pf.gdp_k->p, pf.gdp_v->p, store.f32(p + "ssm_conv1d.weight"), pf.gdp_beta->p,
                 pf.gdp_qkv->p, pf.gdp_taps->p, pf.gdp_beta_hr->p, cfg.gdp_heads);
@@ -8537,22 +8851,24 @@ struct NanoRunner {
             pf_prof.gdp_recur_ms += (wy_p_ms + wy_s_ms);
         } else {
 #endif
-        if (!save_snaps && T > 8) {
-            gdp_conv_silu_parallel_kernel<128, 64, 3, 4><<<dim3(cfg.gdp_heads, (704 + 255) / 256, T), 256, 0, stream>>>(
-                st.history.p, pf.gdp_hist_tmp->p, pf.gdp_qkv->p, pf.gdp_taps->p, pf.gdp_xconv->p, cfg.gdp_heads, T);
-            gpu::check(STRIX_GN_API(MemcpyAsync)(st.history.p, pf.gdp_hist_tmp->p,
-                                                 size_t(cfg.gdp_heads) * 704 * 4 * sizeof(float),
-                                                 STRIX_GN_API(MemcpyDeviceToDevice), stream));
-        } else {
-            gdp_conv_silu_batch_kernel<128, 64, 3, 4><<<dim3(cfg.gdp_heads, (704 + 127) / 128), 128, 0, stream>>>(
-                st.history.p, pf.gdp_qkv->p, pf.gdp_taps->p, pf.gdp_xconv->p, cfg.gdp_heads, T, sh, ssh);
+        if (!cuda_did_fused_gdp_pf) {
+            if (!save_snaps && T > 8) {
+                gdp_conv_silu_parallel_kernel<128, 64, 3, 4><<<dim3(cfg.gdp_heads, (704 + 255) / 256, T), 256, 0, stream>>>(
+                    st.history.p, pf.gdp_hist_tmp->p, pf.gdp_qkv->p, pf.gdp_taps->p, pf.gdp_xconv->p, cfg.gdp_heads, T);
+                gpu::check(STRIX_GN_API(MemcpyAsync)(st.history.p, pf.gdp_hist_tmp->p,
+                                                     size_t(cfg.gdp_heads) * 704 * 4 * sizeof(float),
+                                                     STRIX_GN_API(MemcpyDeviceToDevice), stream));
+            } else {
+                gdp_conv_silu_batch_kernel<128, 64, 3, 4><<<dim3(cfg.gdp_heads, (704 + 127) / 128), 128, 0, stream>>>(
+                    st.history.p, pf.gdp_qkv->p, pf.gdp_taps->p, pf.gdp_xconv->p, cfg.gdp_heads, T, sh, ssh);
+            }
+            gdp_qk_l2norm_batch_kernel<128, 64, 3><<<dim3(cfg.gdp_heads, T), 128, 0, stream>>>(
+                pf.gdp_xconv->p, cfg.gdp_heads, 1e-6f);
+            gdp_precompute_gates_kernel<3><<<dim3(cfg.gdp_heads, (T + 255) / 256), 256, 0, stream>>>(
+                pf.gdp_decay->p, pf.gdp_beta_hr->p, gdp_log_a.at(l)->p, store.f32(p + "ssm_dt.bias"),
+                cfg.gdp_heads, T, -20.f);
+            double mc = prof_mark(); pf_prof.gdp_conv_ms += mc;
         }
-        gdp_qk_l2norm_batch_kernel<128, 64, 3><<<dim3(cfg.gdp_heads, T), 128, 0, stream>>>(
-            pf.gdp_xconv->p, cfg.gdp_heads, 1e-6f);
-        gdp_precompute_gates_kernel<3><<<dim3(cfg.gdp_heads, (T + 255) / 256), 256, 0, stream>>>(
-            pf.gdp_decay->p, pf.gdp_beta_hr->p, gdp_log_a.at(l)->p, store.f32(p + "ssm_dt.bias"),
-            cfg.gdp_heads, T, -20.f);
-        double mc = prof_mark(); pf_prof.gdp_conv_ms += mc;
 
 #ifndef __HIPCC__
         const bool use_wy = (!save_snaps && T >= 16U && !std::getenv("STRIX_NANO_GDP_SERIAL"));
@@ -8810,7 +9126,9 @@ struct NanoRunner {
         prof_dec_mark(&dec_prof.hc_write_ms);
     }
 
-    void dense_ffn_batch(unsigned l, unsigned T, bool skip_hc_read = false) {
+    void dense_ffn_batch(unsigned l, unsigned T, bool skip_hc_read = false,
+                         const float *next_wr0 = nullptr, const float *next_gn0 = nullptr, float *next_dst0 = nullptr,
+                         const float *next_wr1 = nullptr, const float *next_gn1 = nullptr, float *next_dst1 = nullptr) {
         const std::string p = "blk." + std::to_string(l) + ".";
         prof_start();
         if (!skip_hc_read) {
@@ -8824,14 +9142,23 @@ struct NanoRunner {
         prof_dec_mark(&dec_prof.dense_ffn_ms);
         if (dec_prof_active)
             dec_prof.dense_ffn_bytes += mat_bytes_of(p + "ffn_up.weight") + mat_bytes_of(p + "ffn_down.weight");
-        hc_write_add_batch_kernel<<<dim3(hc_write_blocks(cfg.hidden, cfg.hc_count), T), 256, 0, stream>>>(
-            pf.lanes->p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"), pf.y->p,
-            nullptr, cfg.hidden, cfg.hc_count);
+        if (next_wr0 && next_gn0 && next_dst0) {
+            hc_write_add_read_rmsnorm_pair_batch_kernel<<<T, 256, 0, stream>>>(
+                pf.lanes->p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"),
+                pf.y->p, nullptr, next_wr0, next_gn0, next_dst0, next_wr1, next_gn1, next_dst1,
+                cfg.hidden, cfg.hc_count, cfg.rms_eps);
+        } else {
+            hc_write_add_batch_kernel<<<dim3(hc_write_blocks(cfg.hidden, cfg.hc_count), T), 256, 0, stream>>>(
+                pf.lanes->p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"), pf.y->p,
+                nullptr, cfg.hidden, cfg.hc_count);
+        }
         pf_prof.dense_ffn_ms += prof_mark();
         prof_dec_mark(&dec_prof.hc_write_ms);
     }
 
-    void moe_ffn_batch(unsigned l, unsigned T, bool skip_hc_read = false) {
+    void moe_ffn_batch(unsigned l, unsigned T, bool skip_hc_read = false,
+                       const float *next_wr0 = nullptr, const float *next_gn0 = nullptr, float *next_dst0 = nullptr,
+                       const float *next_wr1 = nullptr, const float *next_gn1 = nullptr, float *next_dst1 = nullptr) {
         const std::string p = "blk." + std::to_string(l) + ".";
         prof_start();
         if (!skip_hc_read) {
@@ -9035,8 +9362,13 @@ struct NanoRunner {
 
 #ifndef __HIPCC__
             static const bool force_bf16_moe = (std::getenv("STRIX_NANO_MOE_BF16") != nullptr);
-            const unsigned max_tiles = cfg.experts + ((total_slots + 31U) >> 5);
-            if (!force_bf16_moe && (cfg.latent % 128U) == 0U && (INTER % 128U) == 0U && max_tiles <= 65535U) {
+            static const unsigned moe_tile_m = []() -> unsigned {
+                const char *e = std::getenv("STRIX_NANO_MOE_TILE_M");
+                if (e && std::atoi(e) == 64) return 64U;
+                return 32U;
+            }();
+            const unsigned max_tiles32 = cfg.experts + ((total_slots + 31U) >> 5);
+            if (!force_bf16_moe && (cfg.latent % 128U) == 0U && (INTER % 128U) == 0U && max_tiles32 <= 65535U) {
                 // Zero extra VRAM: reuse pf.moe_act_bf16 (T * top_k * 4096 * 2 bytes)
                 // Layout (all 16B aligned): [z_codes][z_scales][act_codes][act_scales]
                 auto align16 = [](size_t x) { return (x + 15U) & ~size_t(15U); };
@@ -9052,23 +9384,33 @@ struct NanoRunner {
                     pf.moe_z->p, z_codes, z_scales, T, cfg.latent);
                 pf_prof.moe_deq_ms += prof_mark();
 
-                if (up_exps.dtype == GgmlType::MXFP4_SOA) {
-                    moe_mxfp4_soa_up_mxf8f6f4_kernel<<<dim3(INTER / 128U, max_tiles), 128, 0, stream>>>(
+                if (up_exps.dtype == GgmlType::MXFP4_SOA && dn_exps.dtype == GgmlType::MXFP4_SOA && moe_tile_m == 64U) {
+                    const unsigned max_tiles64 = cfg.experts + ((total_slots + 63U) >> 6);
+                    moe_mxfp4_soa_up_mxf8f6f4_kernel<8U><<<dim3(INTER / 128U, max_tiles64), 128, 0, stream>>>(
                         up_exps.dev->p, pf.offsets->p, pf.sorted_tok->p, z_codes, z_scales,
                         act_codes, act_scales, cfg.experts, cfg.latent, INTER, cfg.expert_clamp);
-                } else {
-                    moe_b17_up_mxf8f6f4_kernel<<<dim3(INTER / 128U, max_tiles), 128, 0, stream>>>(
-                        up_exps.dev->p, pf.offsets->p, pf.sorted_tok->p, z_codes, z_scales,
-                        act_codes, act_scales, cfg.experts, cfg.latent, INTER, cfg.expert_clamp);
-                }
-                if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
-                    moe_mxfp4_soa_down_mxf8f6f4_kernel<<<dim3(cfg.latent / 128U, max_tiles), 128, 0, stream>>>(
+                    moe_mxfp4_soa_down_mxf8f6f4_kernel<8U><<<dim3(cfg.latent / 128U, max_tiles64), 128, 0, stream>>>(
                         dn_exps.dev->p, pf.offsets->p, act_codes, act_scales,
                         pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
                 } else {
-                    moe_b17_down_mxf8f6f4_kernel<<<dim3(cfg.latent / 128U, max_tiles), 128, 0, stream>>>(
-                        dn_exps.dev->p, pf.offsets->p, act_codes, act_scales,
-                        pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
+                    if (up_exps.dtype == GgmlType::MXFP4_SOA) {
+                        moe_mxfp4_soa_up_mxf8f6f4_kernel<4U><<<dim3(INTER / 128U, max_tiles32), 128, 0, stream>>>(
+                            up_exps.dev->p, pf.offsets->p, pf.sorted_tok->p, z_codes, z_scales,
+                            act_codes, act_scales, cfg.experts, cfg.latent, INTER, cfg.expert_clamp);
+                    } else {
+                        moe_b17_up_mxf8f6f4_kernel<<<dim3(INTER / 128U, max_tiles32), 128, 0, stream>>>(
+                            up_exps.dev->p, pf.offsets->p, pf.sorted_tok->p, z_codes, z_scales,
+                            act_codes, act_scales, cfg.experts, cfg.latent, INTER, cfg.expert_clamp);
+                    }
+                    if (dn_exps.dtype == GgmlType::MXFP4_SOA) {
+                        moe_mxfp4_soa_down_mxf8f6f4_kernel<4U><<<dim3(cfg.latent / 128U, max_tiles32), 128, 0, stream>>>(
+                            dn_exps.dev->p, pf.offsets->p, act_codes, act_scales,
+                            pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
+                    } else {
+                        moe_b17_down_mxf8f6f4_kernel<<<dim3(cfg.latent / 128U, max_tiles32), 128, 0, stream>>>(
+                            dn_exps.dev->p, pf.offsets->p, act_codes, act_scales,
+                            pf.moe_slots->p, cfg.experts, INTER, cfg.latent);
+                    }
                 }
                 pf_prof.moe_gemm_ms += prof_mark();
 
@@ -9281,9 +9623,16 @@ struct NanoRunner {
         launch_matmat(p + "ffn_up_shexp.weight", pf.x->p, pf.shexp_act->p, T, cfg.hidden, INTER, cfg.expert_clamp);
         launch_matmat(p + "ffn_down_shexp.weight", pf.shexp_act->p, pf.shexp_out->p, T, INTER, cfg.hidden);
         prof_dec_mark(&dec_prof.moe_shexp_ms);
-        hc_write_add_batch_kernel<<<dim3(hc_write_blocks(cfg.hidden, cfg.hc_count), T), 256, 0, stream>>>(
-            pf.lanes->p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"),
-            pf.moe_up->p, pf.shexp_out->p, cfg.hidden, cfg.hc_count);
+        if (next_wr0 && next_gn0 && next_dst0) {
+            hc_write_add_read_rmsnorm_pair_batch_kernel<<<T, 256, 0, stream>>>(
+                pf.lanes->p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"),
+                pf.moe_up->p, pf.shexp_out->p, next_wr0, next_gn0, next_dst0, next_wr1, next_gn1, next_dst1,
+                cfg.hidden, cfg.hc_count, cfg.rms_eps);
+        } else {
+            hc_write_add_batch_kernel<<<dim3(hc_write_blocks(cfg.hidden, cfg.hc_count), T), 256, 0, stream>>>(
+                pf.lanes->p, store.f32(p + "hc_ffn_mix.weight"), store.f32(p + "hc_ffn_write.weight"),
+                pf.moe_up->p, pf.shexp_out->p, cfg.hidden, cfg.hc_count);
+        }
         pf_prof.moe_shexp_ms += prof_mark();
         prof_dec_mark(&dec_prof.hc_write_ms);
         if (dec_prof_active) {
@@ -9344,6 +9693,7 @@ struct NanoRunner {
             reinterpret_cast<const std::uint16_t *>(emb.dev->p), pf.d_tok_ids->p, pf.lanes->p, T, cfg.hidden,
             cfg.hc_count);
         prof_dec_mark(&dec_prof.embed_ms);
+        bool skip_next_layer_hc = false;
         for (unsigned l = 0; l < cfg.n_layers; ++l) {
             const std::string p = "blk." + std::to_string(l) + ".";
             const bool has_moe = store.map.count(p + "ffn_up_exps.weight") != 0;
@@ -9353,7 +9703,10 @@ struct NanoRunner {
             bool skip_ffn_hc = false;
             static const bool no_hc_fuse = (std::getenv("STRIX_NANO_NO_HC_FUSE") != nullptr);
             const bool has_attn_or_gdp = (gdp_state.count(l) != 0) || (attn_cache.count(l) != 0);
-            if (!no_hc_fuse && has_moe && has_attn_or_gdp && store.map.count(p + "hc_moe_read.weight")) {
+            if (skip_next_layer_hc) {
+                skip_attn_hc = true;
+                skip_next_layer_hc = false;
+            } else if (!no_hc_fuse && has_moe && has_attn_or_gdp && store.map.count(p + "hc_moe_read.weight")) {
                 hc_read_rmsnorm_pair_batch_kernel<<<T, 256, 0, stream>>>(
                     pf.lanes->p,
                     store.f32(p + "hc_moe_read.weight"), store.f32(p + "ffn_pre_exp_norm.weight"), pf.shortcut->p,
@@ -9374,8 +9727,28 @@ struct NanoRunner {
             if (fuse_wr_rd) skip_ffn_hc = true;
             if (gdp_state.count(l)) gdp_block_batch(l, T, save_gdp_snaps, skip_attn_hc, next_wr, next_gn, next_dst);
             else if (attn_cache.count(l)) attn_block_batch(l, T, d_pos0, skip_attn_hc, next_wr, next_gn, next_dst);
-            if (has_dense_ffn) dense_ffn_batch(l, T, skip_ffn_hc);
-            else if (has_moe) moe_ffn_batch(l, T, skip_ffn_hc);
+
+            // Fuse end-of-layer hc_write_add with next layer's hc_read_rmsnorm (pair if next is MoE!)
+            const float *nwr0 = nullptr, *ngn0 = nullptr, *nwr1 = nullptr, *ngn1 = nullptr;
+            float *ndst0 = nullptr, *ndst1 = nullptr;
+            if (!no_hc_fuse && has_ffn && (l + 1U) < cfg.n_layers) {
+                const std::string np = "blk." + std::to_string(l + 1U) + ".";
+                const bool n_moe = (store.map.count(np + "ffn_up_exps.weight") != 0) && (store.map.count(np + "hc_moe_read.weight") != 0);
+                const bool n_attn = (gdp_state.count(l + 1U) != 0) || (attn_cache.count(l + 1U) != 0);
+                if (n_attn) {
+                    nwr0 = store.f32(np + "hc_attn_read.weight");
+                    ngn0 = store.f32(np + "attn_norm.weight");
+                    ndst0 = pf.x->p;
+                    if (n_moe) {
+                        nwr1 = store.f32(np + "hc_moe_read.weight");
+                        ngn1 = store.f32(np + "ffn_pre_exp_norm.weight");
+                        ndst1 = pf.shortcut->p;
+                    }
+                    skip_next_layer_hc = true;
+                }
+            }
+            if (has_dense_ffn) dense_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1);
+            else if (has_moe) moe_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1);
         }
         prof_start();
         if (mtp_drafter) {
