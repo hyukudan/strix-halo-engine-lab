@@ -118,6 +118,9 @@ IdentityFields identity_fields(const qwen_prefill::Config& c, std::uint32_t bloc
     const char* gdn_chunk_raw = ::strix::envcfg::text("STRIX_QRTX_GDN_CHUNK");
     const int gdn_chunk_ov = (gdn_chunk_raw && gdn_chunk_raw[0]) ? std::atoi(gdn_chunk_raw) : -1;
     put("STRIX_QRTX_GDN_CHUNK", std::to_string(gdn_chunk_ov >= 0 ? gdn_chunk_ov : (turbo_prefill ? 3 : 0)));
+    const char* dense_chunk_raw = ::strix::envcfg::text("STRIX_QRTX_DENSE_LT_CHUNK");
+    const int dense_chunk_ov = (dense_chunk_raw && dense_chunk_raw[0]) ? std::atoi(dense_chunk_raw) : -1;
+    put("STRIX_QRTX_DENSE_LT_CHUNK", std::to_string(dense_chunk_ov >= 256 ? dense_chunk_ov : 2048));
     return f;
 }
 

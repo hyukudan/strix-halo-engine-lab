@@ -358,7 +358,7 @@ constexpr unsigned kSlot = kChunk * kPitch;  // 8,448 bf16 = 16,896 B
 constexpr unsigned kSmemBytes = 4U * kSlot * sizeof(std::uint16_t);  // 67,584 B (double-buffered K + V)
 constexpr float kScaleLog2 = 0.0625F * 1.44269504088896341F;
 
-static_assert(kG == 8U && kD == 256U, "qsa_fa assumes Qwen4 GQA8 D=256");
+constexpr bool kSupported = (kG == 8U && kD == 256U);
 
 __device__ __forceinline__ float ex2_fast(float x) {
     float y;
@@ -924,17 +924,28 @@ __global__ __launch_bounds__(256, 1) void fa_sparse_c32_kernel(
 }
 
 void launch_dense(const float* q_gate, std::uint32_t rows, std::uint64_t p0, const std::uint16_t* kv, float* out, cudaStream_t stream) {
-    static bool attr = false;
-    if (!attr) {
-        check(cudaFuncSetAttribute(fa_dense_c32_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmemBytes)), "qsa_fa smem");
-        attr = true;
+    if constexpr (kSupported) {
+        static std::uint64_t attr_mask = 0;
+        int dev = 0;
+        cudaGetDevice(&dev);
+        const std::uint64_t bit = (dev >= 0 && dev < 64) ? (std::uint64_t{1} << dev) : 0ULL;
+        if (!bit || (attr_mask & bit) == 0ULL) {
+            check(cudaFuncSetAttribute(fa_dense_c32_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmemBytes)), "qsa_fa smem");
+            attr_mask |= bit;
+        }
+        fa_dense_c32_kernel<<<dim3(kKvHeads, (rows + 7U) / 8U), 256, kSmemBytes, stream>>>(q_gate, rows, p0, kv, out);
+        check(cudaGetLastError(), "qsa_fa dense c32");
+    } else {
+        (void)q_gate; (void)rows; (void)p0; (void)kv; (void)out; (void)stream;
     }
-    fa_dense_c32_kernel<<<dim3(kKvHeads, (rows + 7U) / 8U), 256, kSmemBytes, stream>>>(q_gate, rows, p0, kv, out);
-    check(cudaGetLastError(), "qsa_fa dense c32");
 }
 
 void launch_sparse(const float* q_gate, std::uint32_t rows, std::uint64_t p0, const std::uint32_t* selected,
                    const std::uint16_t* kv, void* scratch, std::size_t scratch_bytes, float* out, cudaStream_t stream) {
+    if constexpr (!kSupported) {
+        (void)q_gate; (void)rows; (void)p0; (void)selected; (void)kv; (void)scratch; (void)scratch_bytes; (void)out; (void)stream;
+        return;
+    } else {
     const unsigned num_blocks = static_cast<unsigned>((p0 + rows + kRatio - 1ULL) / kRatio);
     if (num_blocks > kMaxUnionBlocks) {
         // Fallback for >64K contexts
@@ -951,10 +962,13 @@ void launch_sparse(const float* q_gate, std::uint32_t rows, std::uint64_t p0, co
     auto* tok = static_cast<std::uint32_t*>(scratch);
     auto* mask = static_cast<std::uint8_t*>(scratch) + off_mask;
     auto* cnt = reinterpret_cast<std::uint32_t*>(static_cast<std::uint8_t*>(scratch) + off_cnt);
-    static bool attr = false;
-    if (!attr) {
+    static std::uint64_t attr_mask = 0;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const std::uint64_t bit = (dev >= 0 && dev < 64) ? (std::uint64_t{1} << dev) : 0ULL;
+    if (!bit || (attr_mask & bit) == 0ULL) {
         check(cudaFuncSetAttribute(fa_sparse_c32_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmemBytes)), "qsa_fa sparse smem");
-        attr = true;
+        attr_mask |= bit;
     }
     const std::size_t bm_bytes = (std::size_t{num_blocks} + 3U) & ~std::size_t{3};
     static const bool qprof = envcfg::flag("STRIX_QRTX_QSA_PROF", false);
@@ -987,9 +1001,11 @@ void launch_sparse(const float* q_gate, std::uint32_t rows, std::uint64_t p0, co
             tu = ts = 0;
         }
     }
+    }
 }
 
 bool enabled() {
+    if constexpr (!kSupported) return false;
     static int env = -2;
     return qwen_turbo_mode::flag_or_turbo("STRIX_QRTX_QSA_FA_DENSE", env);
 }

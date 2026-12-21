@@ -611,7 +611,10 @@ bool commit_injection_requested() { return commit_injection_enabled(); }
 #if !defined(__HIPCC__)
 namespace moe_mxfp8 {
 
+constexpr bool kSupported = (experts == 256U);
+
 bool enabled() {
+    if constexpr (!kSupported) return false;
     static int env = -2;
     return qwen_turbo_mode::flag_or_turbo("STRIX_QRTX_MOE_MXFP8", env);
 }
@@ -835,7 +838,7 @@ __global__ __launch_bounds__(256) void csr_scan_kernel(
     Rows v, std::uint32_t rows, unsigned num_blocks,
     const unsigned* __restrict__ block_counts, unsigned* __restrict__ block_offsets,
     unsigned* __restrict__ fail_status) {
-    static_assert(experts == 256U, "csr_scan_kernel assumes 256 experts");
+    if constexpr (experts == 256U) {
     const unsigned e = threadIdx.x, lane = e & 31U, warp = e >> 5U;
     const Csr& csr = v.csr;
     const unsigned count = rows * top_k;
@@ -894,6 +897,7 @@ __global__ __launch_bounds__(256) void csr_scan_kernel(
     for (unsigned j = 0; j < nt; ++j) {
         csr.tile_experts[tbase + j] = e;
         csr.tile_begins[tbase + j] = off + j * kBM;
+    }
     }
 }
 
