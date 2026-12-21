@@ -214,35 +214,45 @@ struct DeviceCompactLayer {
     }
 };
 
-// Reads a planar moe-XX.bin file from local NVMe into a temporary host buffer,
-// compacts it losslessly with strix::moe::ragged::compact_layer, uploads the
-// compact arrays to GPU/UMA, and immediately frees the raw buffer.
-inline std::unique_ptr<DeviceCompactLayer> load_and_compact(const rc::Geometry& geom,
-                                                            const std::string& path,
-                                                            std::uint32_t n_threads = 0) {
-    const std::size_t expected = geom.layer_bytes_orig();
+// Reads a slice [first_expert, first_expert + n_experts) of a planar moe-XX.bin file
+// from local NVMe into a temporary host buffer, compacts it losslessly with
+// strix::moe::ragged::compact_layer, uploads the compact arrays to GPU/UMA, and
+// immediately frees the raw buffer.
+inline std::unique_ptr<DeviceCompactLayer> load_and_compact_slice(const rc::Geometry& full_geom,
+                                                                  const std::string& path,
+                                                                  std::uint32_t first_expert,
+                                                                  std::uint32_t count,
+                                                                  std::uint32_t n_threads = 0) {
+    if (first_expert + count > full_geom.n_experts || count == 0)
+        throw std::out_of_range("ragged_bank: invalid expert slice");
+    rc::Geometry slice_geom = full_geom;
+    slice_geom.n_experts = count;
+    const std::size_t stride = full_geom.expert_stride_orig();
+    const std::size_t expected = std::size_t(count) * stride;
     std::vector<std::uint8_t> raw(expected);
     std::ifstream f(path, std::ios::binary);
     if (!f)
         throw std::runtime_error("ragged_bank: cannot open " + path);
+    if (first_expert > 0)
+        f.seekg(std::streamoff(std::uint64_t(first_expert) * stride));
     f.read(reinterpret_cast<char*>(raw.data()), std::streamsize(expected));
     if (std::size_t(f.gcount()) != expected)
         throw std::runtime_error("ragged_bank: short read on " + path);
     f.close();
 
-    rc::CompactLayer host = rc::compact_layer(geom, raw.data(), n_threads);
+    rc::CompactLayer host = rc::compact_layer(slice_geom, raw.data(), n_threads);
     // Release raw buffer before allocating device/UMA copies to minimize peak memory on UMA.
     raw.clear();
     raw.shrink_to_fit();
 
     auto dev = std::make_unique<DeviceCompactLayer>();
-    dev->geom = geom;
+    dev->geom = slice_geom;
     dev->orig_bytes = expected;
     dev->compact_bytes = host.total_bytes();
     dev->total_alive = host.total_alive_neurons();
-    dev->total_neurons = std::uint64_t(geom.n_experts) * geom.hidden;
-    dev->padded_counts.resize(geom.n_experts);
-    for (std::uint32_t e = 0; e < geom.n_experts; ++e)
+    dev->total_neurons = std::uint64_t(count) * slice_geom.hidden;
+    dev->padded_counts.resize(count);
+    for (std::uint32_t e = 0; e < count; ++e)
         dev->padded_counts[e] = host.meta[e].padded_count;
 
     dev->meta = std::make_unique<gpu::Buffer<rc::ExpertMeta>>(std::span<const rc::ExpertMeta>(host.meta));
@@ -253,6 +263,12 @@ inline std::unique_ptr<DeviceCompactLayer> load_and_compact(const rc::Geometry& 
     dev->w2_w = std::make_unique<gpu::Buffer<std::uint8_t>>(std::span<const std::uint8_t>(host.w2_w));
     dev->w2_s = std::make_unique<gpu::Buffer<std::uint8_t>>(std::span<const std::uint8_t>(host.w2_s));
     return dev;
+}
+
+inline std::unique_ptr<DeviceCompactLayer> load_and_compact(const rc::Geometry& geom,
+                                                            const std::string& path,
+                                                            std::uint32_t n_threads = 0) {
+    return load_and_compact_slice(geom, path, 0, geom.n_experts, n_threads);
 }
 
 // Holds compacted layers [0, compact_count) resident in GPU/UMA, and stores
