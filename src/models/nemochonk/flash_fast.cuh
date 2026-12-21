@@ -1995,8 +1995,8 @@ class PartialLink {
     }
 
     void exchange_and_add_batch(std::span<const unsigned> ids, float *local_inout, std::size_t n_floats) {
-        // Use BF16 wire for large prefill batches (> 8 rows) to cut USB4 wire bytes in half!
-        const bool use_bf16 = (n_floats > 8U * width_);
+        // Use BF16 wire for TP2 hidden/prefill batches (>= 1024 floats) to cut USB4 wire bytes in half!
+        const bool use_bf16 = (n_floats >= 1024U);
         const std::size_t elem_bytes = use_bf16 ? sizeof(std::uint16_t) : sizeof(float);
         const std::size_t payload_bytes = n_floats * elem_bytes;
         const std::size_t frame_bytes = sizeof(PartialHeader) + payload_bytes;
