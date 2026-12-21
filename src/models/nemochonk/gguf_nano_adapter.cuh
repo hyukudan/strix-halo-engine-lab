@@ -610,7 +610,17 @@ __global__ void matmat_iu4_g64_soa_gdp6_hip_kernel(
         for (int m = 0; m < BM; ++m)
             sum[m] = fmaf(d, g[m], sum[m]);
     };
-    for (unsigned j = lane; j < n32; j += 32U) do_step(j);
+    unsigned j = lane;
+    if constexpr (BM == 1) {
+        for (; j + 96U < n32; j += 128U) {
+            do_step(j); do_step(j + 32U); do_step(j + 64U); do_step(j + 96U);
+        }
+    } else {
+        for (; j + 32U < n32; j += 64U) {
+            do_step(j); do_step(j + 32U);
+        }
+    }
+    for (; j < n32; j += 32U) do_step(j);
 #pragma unroll
     for (int m = 0; m < BM; ++m) {
         const float v = warp_sum32(sum[m]);
@@ -5708,7 +5718,7 @@ struct NanoRunner {
                     pf.x->p, cfg.hidden);
             } else if (gdp_iu4) {
 #ifdef __HIPCC__
-                matmat_iu4_g64_soa_gdp6_hip_kernel<4, 1><<<(tot_r + 3) / 4, 128, 0, stream>>>(
+                matmat_iu4_g64_soa_gdp6_hip_kernel<8, 1><<<(tot_r + 7) / 8, 256, 0, stream>>>(
                     tq.dev->p, pf.gdp_q->p, rq,
                     store.req(p + "attn_k.weight").dev->p, pf.gdp_k->p, rk,
                     store.req(p + "attn_v.weight").dev->p, pf.gdp_v->p, rv,
@@ -5830,7 +5840,7 @@ struct NanoRunner {
             const unsigned rb = cfg.gdp_heads * 3, ra = cfg.gdp_heads, rg = cfg.gdp_heads * 64;
             const unsigned tot_r = rq + rk + rv + rb + ra + rg;
             if (T == 2) {
-                matmat_iu4_g64_soa_gdp6_hip_kernel<4, 2><<<(tot_r + 3) / 4, 128, 0, stream>>>(
+                matmat_iu4_g64_soa_gdp6_hip_kernel<8, 2><<<(tot_r + 7) / 8, 256, 0, stream>>>(
                     store.req(p + "attn_q.weight").dev->p, pf.gdp_q->p, rq,
                     store.req(p + "attn_k.weight").dev->p, pf.gdp_k->p, rk,
                     store.req(p + "attn_v.weight").dev->p, pf.gdp_v->p, rv,
@@ -5839,7 +5849,7 @@ struct NanoRunner {
                     store.req(p + "attn_gate.weight").dev->p, pf.gdp_gate->p, rg,
                     pf.x->p, cfg.hidden);
             } else {
-                matmat_iu4_g64_soa_gdp6_hip_kernel<4, 3><<<(tot_r + 3) / 4, 128, 0, stream>>>(
+                matmat_iu4_g64_soa_gdp6_hip_kernel<8, 3><<<(tot_r + 7) / 8, 256, 0, stream>>>(
                     store.req(p + "attn_q.weight").dev->p, pf.gdp_q->p, rq,
                     store.req(p + "attn_k.weight").dev->p, pf.gdp_k->p, rk,
                     store.req(p + "attn_v.weight").dev->p, pf.gdp_v->p, rv,
