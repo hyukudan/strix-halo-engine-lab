@@ -267,6 +267,23 @@ inline Resolved resolve(const Request& r, Entry entry, std::string_view default_
             }
             out.choice = cp::choose(out.resolution);
             c.expert_arithmetic = qwen_packs::ExpertArithmetic::h32_iq4_nl;
+        } else if (profile == pr::Name::turbo &&
+                   c.expert_arithmetic == qwen_packs::ExpertArithmetic::incumbent && !c.expert_narrow &&
+                   !qwen_packs::admit_file(info, qwen_packs::gsq_i8_turbo_contract).pack) {
+            // Non-GSQ packs (e.g. Q4_K type 12 routed experts) cannot run gsq-iq-i8mma-turbo-cuda-v1 or
+            // gsq-iq-bf16mma-cuda-v1. Keep the pack's incumbent expert arithmetic unless those GSQ levers
+            // were requested explicitly, so --profile turbo uses nvfp4-a8-v1 on dense Q8_0 roles.
+            for (auto& row : out.resolution.entries) {
+                if (row.lever->name != "expert_fast" && row.lever->name != "expert_turbo" &&
+                    row.lever->name != "expert_turbo_rows") continue;
+                if (row.value.empty() || row.value == "0") continue;
+                if (row.status == pr::Status::explicit_cli || row.status == pr::Status::explicit_env) continue;
+                row.value = "0";
+                row.status = pr::Status::off;
+                row.ladder.clear();
+                row.reason = "routed experts are not GSQ; incumbent expert arithmetic kept for nvfp4-a8-v1 dense turbo";
+            }
+            out.choice = cp::choose(out.resolution);
         }
     }
     apply(out.choice, c);
