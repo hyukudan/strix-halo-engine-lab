@@ -186,4 +186,45 @@ __global__ void vae_scaled_residual_f16_kernel(
     x[idx] = dev_f32_to_f16_rne(dev_f16_to_f32(x[idx]) + dev_f16_to_f32(o[idx]) * dev_f16_to_f32(scale[c]));
 }
 
+// Transpose batched post_quant [B][24][np] FP32 -> [B][np][24] FP16 (bit-exact RNE via dev_f32_to_f16_rne).
+__global__ void vae_transpose_f32_to_f16_kernel(
+    const float* __restrict__ src, std::uint32_t batch, std::uint32_t np,
+    std::uint16_t* __restrict__ dst) {
+    const std::uint64_t idx = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::uint64_t tile_elems = static_cast<std::uint64_t>(np) * 24U;
+    const std::uint64_t total = static_cast<std::uint64_t>(batch) * tile_elems;
+    if (idx >= total) return;
+    const std::uint32_t b = static_cast<std::uint32_t>(idx / tile_elems);
+    const std::uint32_t rem = static_cast<std::uint32_t>(idx - static_cast<std::uint64_t>(b) * tile_elems);
+    const std::uint32_t p = rem / 24U;
+    const std::uint32_t c = rem - p * 24U;
+    dst[idx] = dev_f32_to_f16_rne(src[(static_cast<std::uint64_t>(b) * 24U + c) * np + p]);
+}
+
+// Unpatchify [B][ny*nx][3*16*16] FP16 -> [B][3][h_px][w_px] FP32 planar (raw, no 0.5*v+0.5 shift).
+// Grid: (div_up(w_px, 32), div_up(h_px, 8), B * 3), Block: (32, 8). Coalesced writes, zero per-element div/mod.
+__global__ void vae_unpatchify_f16_to_f32_kernel(
+    const std::uint16_t* __restrict__ proj, std::uint32_t batch,
+    std::uint32_t ny, std::uint32_t nx, std::uint32_t h_px, std::uint32_t w_px,
+    float* __restrict__ out) {
+    const std::uint32_t x = blockIdx.x * blockDim.x + threadIdx.x;
+    const std::uint32_t y = blockIdx.y * blockDim.y + threadIdx.y;
+    const std::uint32_t bc = blockIdx.z;
+    if (x >= w_px || y >= h_px || bc >= batch * 3U) return;
+
+    const std::uint32_t b = bc / 3U;
+    const std::uint32_t c = bc - b * 3U;
+    const std::uint32_t py = y >> 4U;
+    const std::uint32_t dy = y & 15U;
+    const std::uint32_t px = x >> 4U;
+    const std::uint32_t dx = x & 15U;
+    const std::uint32_t np = ny * nx;
+    const std::uint64_t src_idx =
+        (static_cast<std::uint64_t>(b) * np + static_cast<std::uint64_t>(py) * nx + px) * kVaePatchOut +
+        ((static_cast<std::uint64_t>(c) * 16U + dy) * 16U + dx);
+    const std::uint64_t dst_idx =
+        (static_cast<std::uint64_t>(bc) * h_px + y) * w_px + x;
+    out[dst_idx] = dev_f16_to_f32(proj[src_idx]);
+}
+
 }  // namespace strix::cuda::core::vae_vit_f16

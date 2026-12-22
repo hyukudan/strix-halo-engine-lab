@@ -15,6 +15,7 @@
 #include "h3/vae/vae_ref.hpp"
 
 #include "cuda/core/vae_vit_f16_kernels.cuh"
+#include "strix/env_flags.hpp"
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -57,14 +58,16 @@ struct CudaVaeDecoder::Impl {
     // Workspace (sized for max total_rows = B * L)
     std::uint32_t cap_rows = 0;
     std::uint32_t cap_patch_rows = 0;
-    DevBuf d_in, d_emb, d_x, d_h, d_qkv, d_ao, d_o, d_f1, d_sw, d_patch, d_proj;
+    std::uint64_t cap_rgb_elems = 0;
+    DevBuf d_in_f32, d_in, d_emb, d_x, d_h, d_qkv, d_ao, d_o, d_f1, d_sw, d_patch, d_proj, d_rgb;
 
     // Cached RoPE table keyed by (ny, nx)
     int cached_ny = -1, cached_nx = -1;
     std::uint32_t cached_pairs = 0;
     DevBuf d_rc, d_rs;
 
-    // Reusable host staging buffer for transposed FP16 input
+    // Reusable host staging buffers
+    std::vector<float> h_in_f32;
     std::vector<std::uint16_t> h_in;
 
     explicit Impl(const std::string& path) {
@@ -112,7 +115,6 @@ struct CudaVaeDecoder::Impl {
 
     void ensure(std::uint32_t total_rows, std::uint32_t total_patch_rows) {
         if (total_rows > cap_rows) {
-            cap_rows = total_rows;
             d_x.alloc(static_cast<std::size_t>(total_rows) * kVaeDim * 2);
             d_h.alloc(static_cast<std::size_t>(total_rows) * kVaeDim * 2);
             d_qkv.alloc(static_cast<std::size_t>(total_rows) * 3U * kVaeDim * 2);
@@ -120,13 +122,22 @@ struct CudaVaeDecoder::Impl {
             d_o.alloc(static_cast<std::size_t>(total_rows) * kVaeDim * 2);
             d_f1.alloc(static_cast<std::size_t>(total_rows) * 2U * kVaeFfn * 2);
             d_sw.alloc(static_cast<std::size_t>(total_rows) * kVaeFfn * 2);
+            cap_rows = total_rows;
         }
         if (total_patch_rows > cap_patch_rows) {
-            cap_patch_rows = total_patch_rows;
+            d_in_f32.alloc(static_cast<std::size_t>(total_patch_rows) * 24 * sizeof(float));
             d_in.alloc(static_cast<std::size_t>(total_patch_rows) * 24 * 2);
             d_emb.alloc(static_cast<std::size_t>(total_patch_rows) * kVaeDim * 2);
             d_patch.alloc(static_cast<std::size_t>(total_patch_rows) * kVaeDim * 2);
             d_proj.alloc(static_cast<std::size_t>(total_patch_rows) * kVaePatchOut * 2);
+            cap_patch_rows = total_patch_rows;
+        }
+    }
+
+    void ensure_rgb(std::uint64_t total_rgb_elems) {
+        if (total_rgb_elems > cap_rgb_elems) {
+            d_rgb.alloc(static_cast<std::size_t>(total_rgb_elems) * sizeof(float));
+            cap_rgb_elems = total_rgb_elems;
         }
     }
 
@@ -165,21 +176,46 @@ std::vector<std::vector<float>> CudaVaeDecoder::decode_tiles_batch(
     const std::uint32_t total_rows = B * L;
     const std::uint32_t total_patch = B * np;
 
+    // Default ON (GPU transpose + unpatchify). Set STRIX_H3_VAE_DEVICE_FINALIZE=0
+    // (or legacy STRIX_H3_VAE_HOST_FINALIZE=1) to force the host fallback.
+    static const bool host_finalize = []() {
+        const char* dev = strix::envcfg::lookup_unrecorded("STRIX_H3_VAE_DEVICE_FINALIZE");
+        if (dev != nullptr && dev[0] != '\0') return std::strcmp(dev, "0") == 0;
+        const char* host = strix::envcfg::lookup_unrecorded("STRIX_H3_VAE_HOST_FINALIZE");
+        return host != nullptr && std::strcmp(host, "1") == 0;
+    }();
+
     I.ensure_rope(ny, nx);
     I.ensure(total_rows, total_patch);
 
-    // Transpose each tile's post_quant [24][np] -> [np][24] and convert FP32 -> FP16
-    I.h_in.resize(static_cast<std::size_t>(total_patch) * 24);
-    for (std::uint32_t b = 0; b < B; ++b) {
-        const float* pq = patch_q_ptrs[b];
-        std::uint16_t* dst = I.h_in.data() + static_cast<std::size_t>(b) * np * 24;
-        for (std::uint32_t p = 0; p < np; ++p) {
-            for (std::uint32_t c = 0; c < 24U; ++c) {
-                dst[static_cast<std::size_t>(p) * 24U + c] = vae::f2h(pq[static_cast<std::size_t>(c) * np + p]);
+    if (host_finalize) {
+        // Host fallback: transpose each tile's post_quant [24][np] -> [np][24] and convert FP32 -> FP16
+        I.h_in.resize(static_cast<std::size_t>(total_patch) * 24);
+        for (std::uint32_t b = 0; b < B; ++b) {
+            const float* pq = patch_q_ptrs[b];
+            std::uint16_t* dst = I.h_in.data() + static_cast<std::size_t>(b) * np * 24;
+            for (std::uint32_t p = 0; p < np; ++p) {
+                for (std::uint32_t c = 0; c < 24U; ++c) {
+                    dst[static_cast<std::size_t>(p) * 24U + c] = vae::f2h(pq[static_cast<std::size_t>(c) * np + p]);
+                }
             }
         }
+        cuda_check(cudaMemcpyAsync(I.d_in.p, I.h_in.data(), I.h_in.size() * 2, cudaMemcpyHostToDevice, I.stream), "vae in");
+    } else {
+        // GPU path: contiguous copy into staging buffer, H2D, then transpose + FP32->FP16 on GPU.
+        const std::size_t tile_in_elems = static_cast<std::size_t>(np) * 24U;
+        I.h_in_f32.resize(static_cast<std::size_t>(total_patch) * 24U);
+        for (std::uint32_t b = 0; b < B; ++b) {
+            std::memcpy(I.h_in_f32.data() + static_cast<std::size_t>(b) * tile_in_elems,
+                        patch_q_ptrs[b], tile_in_elems * sizeof(float));
+        }
+        cuda_check(cudaMemcpyAsync(I.d_in_f32.p, I.h_in_f32.data(), I.h_in_f32.size() * sizeof(float),
+                                   cudaMemcpyHostToDevice, I.stream), "vae in f32");
+        const std::uint64_t total_in = static_cast<std::uint64_t>(total_patch) * 24U;
+        vae_transpose_f32_to_f16_kernel<<<div_up(total_in, 256), 256, 0, I.stream>>>(
+            I.d_in_f32.as<float>(), B, np, I.d_in.as<std::uint16_t>());
+        check_launch("vae_transpose_f32_to_f16");
     }
-    cuda_check(cudaMemcpyAsync(I.d_in.p, I.h_in.data(), I.h_in.size() * 2, cudaMemcpyHostToDevice, I.stream), "vae in");
 
     // 1. x_embedder on [B*np][24] -> scatter into [B][L][1024] + [4x register_tokens, 1x zero_row]
     launch_f16_mma_linear(I.d_in.as<std::uint16_t>(), total_patch,
@@ -236,28 +272,56 @@ std::vector<std::vector<float>> CudaVaeDecoder::decode_tiles_batch(
                           I.proj_out_w.as<std::uint16_t>(), I.proj_out_b.as<std::uint16_t>(),
                           kVaePatchOut, kVaeDim, I.d_proj.as<std::uint16_t>(), I.stream);
 
-    const auto h_proj = download_vec<std::uint16_t>(I.d_proj.p, static_cast<std::size_t>(total_patch) * kVaePatchOut, I.stream);
-
-    // 4. Unpatchify [B][ny*nx][3*16*16] -> B x RGB planar [3][h_px][w_px] (raw, no 0.5*v+0.5 shift!)
-    std::vector<std::vector<float>> out(B);
     const std::size_t plane = static_cast<std::size_t>(h_px) * w_px;
-    for (std::uint32_t b = 0; b < B; ++b) {
-        auto& rgb = out[b];
-        rgb.resize(static_cast<std::size_t>(3) * plane);
-        const std::uint16_t* bp = h_proj.data() + static_cast<std::size_t>(b) * np * kVaePatchOut;
-        for (int py = 0; py < ny; ++py) {
-            for (int px = 0; px < nx; ++px) {
-                const std::size_t tok = static_cast<std::size_t>(py * nx + px) * kVaePatchOut;
-                for (int c = 0; c < 3; ++c) {
-                    for (int dy = 0; dy < 16; ++dy) {
-                        for (int dx = 0; dx < 16; ++dx) {
-                            const float v = vae::h2f(bp[tok + (static_cast<std::size_t>(c) * 16 + dy) * 16 + dx]);
-                            rgb[static_cast<std::size_t>(c) * plane + static_cast<std::size_t>(py * 16 + dy) * w_px + (px * 16 + dx)] = v;
+    const std::size_t tile_rgb_elems = static_cast<std::size_t>(3) * plane;
+    std::vector<std::vector<float>> out(B);
+
+    if (host_finalize) {
+        const auto h_proj = download_vec<std::uint16_t>(I.d_proj.p, static_cast<std::size_t>(total_patch) * kVaePatchOut, I.stream);
+
+        // 4. Host fallback unpatchify [B][ny*nx][3*16*16] -> B x RGB planar [3][h_px][w_px] (raw, no 0.5*v+0.5 shift!)
+        for (std::uint32_t b = 0; b < B; ++b) {
+            auto& rgb = out[b];
+            rgb.resize(tile_rgb_elems);
+            const std::uint16_t* bp = h_proj.data() + static_cast<std::size_t>(b) * np * kVaePatchOut;
+            for (int py = 0; py < ny; ++py) {
+                for (int px = 0; px < nx; ++px) {
+                    const std::size_t tok = static_cast<std::size_t>(py * nx + px) * kVaePatchOut;
+                    for (int c = 0; c < 3; ++c) {
+                        for (int dy = 0; dy < 16; ++dy) {
+                            for (int dx = 0; dx < 16; ++dx) {
+                                const float v = vae::h2f(bp[tok + (static_cast<std::size_t>(c) * 16 + dy) * 16 + dx]);
+                                rgb[static_cast<std::size_t>(c) * plane + static_cast<std::size_t>(py * 16 + dy) * w_px + (px * 16 + dx)] = v;
+                            }
                         }
                     }
                 }
             }
         }
+    } else {
+        // 4. GPU unpatchify [B][ny*nx][3*16*16] FP16 -> [B][3][h_px][w_px] FP32 planar (bit-exact with vae::h2f).
+        const std::uint64_t total_rgb = static_cast<std::uint64_t>(B) * tile_rgb_elems;
+        I.ensure_rgb(total_rgb);
+        const dim3 block(32U, 8U);
+        const dim3 grid(div_up(static_cast<std::uint32_t>(w_px), 32U),
+                        div_up(static_cast<std::uint32_t>(h_px), 8U),
+                        B * 3U);
+        vae_unpatchify_f16_to_f32_kernel<<<grid, block, 0, I.stream>>>(
+            I.d_proj.as<std::uint16_t>(), B,
+            static_cast<std::uint32_t>(ny), static_cast<std::uint32_t>(nx),
+            static_cast<std::uint32_t>(h_px), static_cast<std::uint32_t>(w_px),
+            I.d_rgb.as<float>());
+        check_launch("vae_unpatchify_f16_to_f32");
+
+        const float* d_rgb_p = I.d_rgb.as<float>();
+        for (std::uint32_t b = 0; b < B; ++b) {
+            out[b].resize(tile_rgb_elems);
+            cuda_check(cudaMemcpyAsync(out[b].data(),
+                                       d_rgb_p + static_cast<std::size_t>(b) * tile_rgb_elems,
+                                       tile_rgb_elems * sizeof(float),
+                                       cudaMemcpyDeviceToHost, I.stream), "vae rgb D2H");
+        }
+        cuda_check(cudaStreamSynchronize(I.stream), "vae rgb sync");
     }
     return out;
 }

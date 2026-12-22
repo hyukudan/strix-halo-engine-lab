@@ -23,7 +23,7 @@ void launch_rmsnorm_mod(const std::uint16_t* x, const std::uint16_t* w,
                         const std::uint16_t* shift, std::uint32_t rows,
                         std::uint32_t n, float eps, std::uint16_t* h, void* stream) {
     if (rows == 0 || n == 0) return;
-    rmsnorm_mod_kernel<<<div_up(rows, 8), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+    rmsnorm_mod_kernel<<<div_up(rows, kRmsWarpsPerBlock), kRmsWarpsPerBlock * 32U, 0, static_cast<cudaStream_t>(stream)>>>(
         x, w, mod_row, s1, shift, rows, n, eps, h);
     check_launch("rmsnorm_mod");
 }
@@ -32,9 +32,21 @@ void launch_gate_residual(std::uint16_t* x, const std::uint16_t* o,
                           const std::uint32_t* mod_row, const std::uint16_t* g,
                           std::uint32_t rows, std::uint32_t n, void* stream) {
     if (rows == 0 || n == 0) return;
-    const std::uint64_t total = static_cast<std::uint64_t>(rows) * n;
-    gate_residual_kernel<<<div_up(total, 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        x, o, mod_row, g, rows, n);
+    const std::uint32_t grid_y = (rows < 65535U) ? rows : 65535U;
+    const bool vec8 =
+        ((n & 7U) == 0U) &&
+        ((reinterpret_cast<std::uintptr_t>(x) & 15U) == 0U) &&
+        ((reinterpret_cast<std::uintptr_t>(o) & 15U) == 0U) &&
+        ((reinterpret_cast<std::uintptr_t>(g) & 15U) == 0U);
+    if (vec8) {
+        dim3 grid(div_up(n >> 3U, 256U), grid_y);
+        gate_residual_vec8_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+            x, o, mod_row, g, rows, n);
+    } else {
+        dim3 grid(div_up(n, 256U), grid_y);
+        gate_residual_kernel<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+            x, o, mod_row, g, rows, n);
+    }
     check_launch("gate_residual");
 }
 
