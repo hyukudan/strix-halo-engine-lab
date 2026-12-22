@@ -5021,23 +5021,7 @@ class FlashFastRunner {
             return;
         }
         if (m.fmt == DenseFormat::IU4) {
-            const unsigned grid = (m.rows + 3U) / 4U;
-            if (BM == 2U)
-                gguf_nano::matmat_iu4_g64_soa_hip_kernel<4, 2><<<grid, 128, 0, stream_>>>(m.ptr, x, y, m.cols, m.rows, clamp);
-            else if (BM == 3U)
-                gguf_nano::matmat_iu4_g64_soa_hip_kernel<4, 3><<<grid, 128, 0, stream_>>>(m.ptr, x, y, m.cols, m.rows, clamp);
-            else if (BM == 4U)
-                gguf_nano::matmat_iu4_g64_soa_hip_kernel<4, 4><<<grid, 128, 0, stream_>>>(m.ptr, x, y, m.cols, m.rows, clamp);
-            else if (BM == 6U)
-                gguf_nano::matmat_iu4_g64_soa_hip_kernel<4, 6><<<grid, 128, 0, stream_>>>(m.ptr, x, y, m.cols, m.rows, clamp);
-            else if (BM == 8U)
-                gguf_nano::matmat_iu4_g64_soa_hip_kernel<4, 8><<<grid, 128, 0, stream_>>>(m.ptr, x, y, m.cols, m.rows, clamp);
-            else {
-                for (unsigned off = 0; off < BM; off += 4U) {
-                    const unsigned step = std::min(4U, BM - off);
-                    bm_gemv(m, x + size_t(off) * m.cols, y + size_t(off) * m.rows, step, clamp);
-                }
-            }
+            gguf_nano::dispatch_matmat_iu4_g64_soa_hip(m.ptr, x, y, BM, m.cols, m.rows, clamp, stream_);
             return;
         }
         for (unsigned r = 0; r < BM; ++r)
