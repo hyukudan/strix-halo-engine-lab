@@ -1,4 +1,5 @@
 #include "strix/cli/model_store.hpp"
+#include "strix/env_flags.hpp"
 
 #include <algorithm>
 #include <array>
@@ -23,7 +24,7 @@ std::string env_str(const char* name) {
     std::free(value);
     return out;
 #else
-    const char* value = std::getenv(name);
+    const char* value = strix::envcfg::lookup_unrecorded(name);
     return value ? std::string(value) : std::string();
 #endif
 }

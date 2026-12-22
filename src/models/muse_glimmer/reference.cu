@@ -1438,7 +1438,7 @@ public:
         }
         if (wmma_) {
             prefill_tile_ = 512U;
-            if (const char* env = std::getenv("STRIX_MUSE_PREFILL_TILE")) {
+            if (const char* env = envcfg::lookup_unrecorded("STRIX_MUSE_PREFILL_TILE")) {
                 const unsigned v = static_cast<unsigned>(std::strtoul(env, nullptr, 10));
                 if (v == 256U || v == 512U || v == 1024U) prefill_tile_ = v;
             }
@@ -2524,7 +2524,7 @@ public:
     unsigned cohort_tile_rows() const override {
 #if defined(__HIPCC__)
         if (wmma_) {
-            if (const char* env = std::getenv("STRIX_MUSE_COHORT_TILE_ROWS")) {
+            if (const char* env = envcfg::lookup_unrecorded("STRIX_MUSE_COHORT_TILE_ROWS")) {
                 const unsigned v = static_cast<unsigned>(std::strtoul(env, nullptr, 10));
                 if (v > 0U && v <= 256U) return v;
             }
