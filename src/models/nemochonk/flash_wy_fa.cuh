@@ -1312,18 +1312,16 @@ __global__ __launch_bounds__(256) void dsa_selected_wmma_merge_kernel(
 
     float l_glob = 0.0f;
     float o_glob = 0.0f;
-    if (m_glob > -INFINITY) {
-        for (unsigned s = 0; s < n_splits; ++s) {
-            const float ls = __ldg(&ws.part_l[std::size_t(s) * HEADS + h]);
-            if (ls != 0.0f) {
-                const float ms = __ldg(&ws.part_m[std::size_t(s) * HEADS + h]);
-                const float w = expf(ms - m_glob);
-                l_glob += ls * w;
-                o_glob = fmaf(w, __ldg(&ws.part_o[(std::size_t(s) * HEADS + h) * D + d]), o_glob);
-            }
+    for (unsigned s = 0; s < n_splits; ++s) {
+        const float ls = __ldg(&ws.part_l[std::size_t(s) * HEADS + h]);
+        if (ls != 0.0f) {
+            const float ms = __ldg(&ws.part_m[std::size_t(s) * HEADS + h]);
+            const float w = expf(ms - m_glob);
+            l_glob += ls * w;
+            o_glob = fmaf(w, __ldg(&ws.part_o[(std::size_t(s) * HEADS + h) * D + d]), o_glob);
         }
     }
-    out[std::size_t(h) * D + d] = (l_glob > 0.0f) ? (o_glob / l_glob) : 0.0f;
+    out[std::size_t(h) * D + d] = (l_glob != 0.0f) ? (o_glob / l_glob) : 0.0f;
 }
 
 // Convenience launcher for FAST split-K WMMA attention over DSA selected keys (e.g. top-2048).

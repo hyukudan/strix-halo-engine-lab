@@ -1098,7 +1098,6 @@ template <unsigned Waves, unsigned TC = 1U> struct CompactW2Mxfp4Cols {
                 } else {
                     // 2-group word (sb_lo/sb_hi prefetched) with cached refresh_sc fallback for >=3 groups.
                     refresh_sc(g_lo);
-                    const std::uint8_t sb_lo = prev_sb;
                     const float sc_lo = cur_sc_f32();
                     const std::uint8_t sb_hi = load_sc_byte(g_hi);
                     const float sc_hi = w4_e8m0_half(sb_hi);
@@ -1112,7 +1111,6 @@ template <unsigned Waves, unsigned TC = 1U> struct CompactW2Mxfp4Cols {
                     } else {
                         prev_sc = sc_hi;
                     }
-                    (void)sb_lo;
 #pragma unroll
                     for (unsigned p = 0; p < 4U; ++p) {
                         const unsigned k_even = kk + p * 2U;
