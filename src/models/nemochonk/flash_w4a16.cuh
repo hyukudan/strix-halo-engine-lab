@@ -923,7 +923,7 @@ __global__ __launch_bounds__(32 * Waves) void compact_w1_x16_kernel(
 
 // Compact W2: padded_in is rounded UP to a multiple of 128 so core<TC>'s in % 128 == 0 holds;
 // columns beyond alive_count are zeroed safely in stage_decode!
-template <unsigned Waves> struct CompactW2Mxfp4Cols {
+template <unsigned Waves, unsigned TC = 1U> struct CompactW2Mxfp4Cols {
     static constexpr unsigned kWaves = Waves;
     rc::CompactLayerView view;
     std::uint32_t expert_id, in_pad, count, rows, tile0;
@@ -948,7 +948,7 @@ template <unsigned Waves> struct CompactW2Mxfp4Cols {
         r.k0 = k0;
         r.alive = alive;
         r.o = o;
-        r.row_idx = static_cast<std::uint16_t>(16U * tile + col);
+        r.row_idx = static_cast<std::uint16_t>(16U * (tile % TC) + col);
         const unsigned row_bytes = m.padded_count >> 1;
         const std::uint8_t *w_row = view.w2_w + m.w2_w_offset + std::size_t(o) * row_bytes;
 #pragma unroll
@@ -1056,13 +1056,14 @@ __global__ __launch_bounds__(32 * Waves) void compact_w2_x16_kernel(
         }
     }
     if (use_w2s_lds) {
+        const unsigned cblock = f16t::kColumnFast<f16t::X16Cols<CompactW2Mxfp4Cols<Waves, TC>>> ? blockIdx.x : blockIdx.y;
         const unsigned n_rows = 16U * TC;
         const unsigned total = n_rows * s_stride;
         const std::uint8_t *w2s_base = view.w2_s + m.w2_s_offset;
         for (unsigned i = threadIdx.x; i < total; i += 32U * Waves) {
             const unsigned r = i / s_stride;
             const unsigned g = i - r * s_stride;
-            const unsigned o0 = 16U * tile0 + r;
+            const unsigned o0 = 16U * (tile0 + cblock * TC) + r;
             const unsigned o = o0 < latent ? o0 : latent - 1U;
             s_w2_s[i] = w2s_base[std::size_t(o) * s_stride + g];
         }
@@ -1070,7 +1071,7 @@ __global__ __launch_bounds__(32 * Waves) void compact_w2_x16_kernel(
     if (use_grp_lds || use_w2s_lds) __syncthreads();
 
     f16t::core<TC>(nullptr, in_pad, rows,
-                   f16t::X16Cols<CompactW2Mxfp4Cols<Waves>>{
+                   f16t::X16Cols<CompactW2Mxfp4Cols<Waves, TC>>{
                        {view, expert_id, in_pad, latent, rows, tile0,
                         use_grp_lds ? s_alive_grp : nullptr,
                         use_w2s_lds ? s_w2_s : nullptr},

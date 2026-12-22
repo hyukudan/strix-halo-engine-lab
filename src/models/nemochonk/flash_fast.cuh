@@ -4042,10 +4042,7 @@ class FlashFastRunner {
                             round_iq_e4m3_kernel<<<8, 128, 0, stream_>>>(d_idx_q_, d_idx_qr_, 128U, 8U);
                             gpu::index_scores<<<(n + 255U) / 256U, 256, 0, stream_>>>(
                                 d.idx_keys->p, d.idx_scales->p, d_idx_qr_, d_idx_w_, d_scores_, n, 128U, 8U);
-                            fill_iota_kernel<<<(n + 255U) / 256U, 256, 0, stream_>>>(d_idx_ids_, n);
-                            gpu::check(hipStreamSynchronize(stream_));
-                            thrust::stable_sort_by_key(thrust::device, d_scores_, d_scores_ + n, d_idx_ids_,
-                                                       thrust::greater<float>());
+                            dsa_topk_batch_kernel<2048U><<<1, 256, 0, stream_>>>(d_scores_, d_idx_ids_, n - 1U, n);
                             selected_fast_kernel<<<dsa_q_heads_, 256, size_t(2048U) * sizeof(float), stream_>>>(
                                 d.kv->p, d.kv_scales->p, d_idx_ids_,
                                 d_pf_q_ + size_t(tok) * dsa_q_dim_, d_pf_y_ + size_t(tok) * dsa_q_dim_, 2048U, 256U);
@@ -5039,9 +5036,7 @@ class FlashFastRunner {
             gemv(d.idx_weights, d_x_norm_, d_idx_w_);
             round_iq_e4m3_kernel<<<8, 128, 0, stream_>>>(d_idx_q_, d_idx_qr_, 128U, 8U);
             gpu::index_scores<<<(n + 255U) / 256U, 256, 0, stream_>>>(d.idx_keys->p, d.idx_scales->p, d_idx_qr_, d_idx_w_, d_scores_, n, 128U, 8U);
-            fill_iota_kernel<<<(n + 255U) / 256U, 256, 0, stream_>>>(d_idx_ids_, n);
-            gpu::check(hipStreamSynchronize(stream_));
-            thrust::stable_sort_by_key(thrust::device, d_scores_, d_scores_ + n, d_idx_ids_, thrust::greater<float>());
+            dsa_topk_batch_kernel<2048U><<<1, 256, 0, stream_>>>(d_scores_, d_idx_ids_, n - 1U, n);
             sel_ptr = d_idx_ids_;
             k_sel = 2048U;
         }
@@ -5273,10 +5268,7 @@ class FlashFastRunner {
                             round_iq_e4m3_kernel<<<8, 128, 0, stream_>>>(d_idx_q_, d_idx_qr_, 128U, 8U);
                             gpu::index_scores<<<(n + 255U) / 256U, 256, 0, stream_>>>(
                                 d.idx_keys->p, d.idx_scales->p, d_idx_qr_, d_idx_w_, d_scores_, n, 128U, 8U);
-                            fill_iota_kernel<<<(n + 255U) / 256U, 256, 0, stream_>>>(d_idx_ids_, n);
-                            gpu::check(hipStreamSynchronize(stream_));
-                            thrust::stable_sort_by_key(thrust::device, d_scores_, d_scores_ + n, d_idx_ids_,
-                                                       thrust::greater<float>());
+                            dsa_topk_batch_kernel<2048U><<<1, 256, 0, stream_>>>(d_scores_, d_idx_ids_, n - 1U, n);
                             sel_ptr = d_idx_ids_;
                             k_sel = 2048U;
                         }
@@ -5767,10 +5759,7 @@ class FlashFastRunner {
                 round_iq_e4m3_kernel<<<8, 128, 0, stream_>>>(d_idx_q_, d_idx_qr_, 128U, 8U);
                 gpu::index_scores<<<(n + 255U) / 256U, 256, 0, stream_>>>(
                     skv.idx_keys->p, skv.idx_scales->p, d_idx_qr_, d_idx_w_, d_scores_, n, 128U, 8U);
-                fill_iota_kernel<<<(n + 255U) / 256U, 256, 0, stream_>>>(d_idx_ids_, n);
-                gpu::check(hipStreamSynchronize(stream_));
-                thrust::stable_sort_by_key(thrust::device, d_scores_, d_scores_ + n, d_idx_ids_,
-                                           thrust::greater<float>());
+                dsa_topk_batch_kernel<2048U><<<1, 256, 0, stream_>>>(d_scores_, d_idx_ids_, n - 1U, n);
                 sel_ptr = d_idx_ids_;
                 k_sel = 2048U;
             }
