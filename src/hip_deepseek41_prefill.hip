@@ -5772,8 +5772,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         }
                         const auto published = route_fence.join(n);
                         ids.reserve(n);
-                        if (a_n) ids.insert(ids.end(), published.begin() + b_n, published.end());
-                        if (b_n) ids.insert(ids.end(), published.begin(), published.begin() + b_n);
+                        if (a_n) ids.insert(ids.end(), published.begin() + static_cast<std::ptrdiff_t>(b_n), published.end());
+                        if (b_n) ids.insert(ids.end(), published.begin(), published.begin() + static_cast<std::ptrdiff_t>(b_n));
                     } else {
                         if (a.rows) ids = download(a.ids, a_n, st);
                         if (b.rows) {

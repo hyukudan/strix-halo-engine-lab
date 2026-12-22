@@ -2609,7 +2609,7 @@ class FlashFastRunner {
     bool compact_w4a16_en_ = false;
     bool sh_overlap_en_ = false;
     bool pf_ar_overlap_en_ = true;
-    bool pf_2s_ar_en_ = true;
+    bool pf_2s_ar_en_ = false;
     unsigned w4a16_waves_ = 0U;
     bool ep2_int8_wire_en_ = true;
     bool prof_en_ = false;
@@ -3019,7 +3019,7 @@ class FlashFastRunner {
           compact_w4a16_en_(strix::envcfg::lookup_unrecorded("STRIX_F422_COMPACT_W4A16") != nullptr && std::atoi(strix::envcfg::lookup_unrecorded("STRIX_F422_COMPACT_W4A16")) != 0),
           sh_overlap_en_(strix::envcfg::lookup_unrecorded("STRIX_F422_SH_OVERLAP") != nullptr && std::atoi(strix::envcfg::lookup_unrecorded("STRIX_F422_SH_OVERLAP")) != 0),
           pf_ar_overlap_en_(strix::envcfg::lookup_unrecorded("STRIX_F422_PF_AR_OVERLAP") == nullptr || std::atoi(strix::envcfg::lookup_unrecorded("STRIX_F422_PF_AR_OVERLAP")) != 0),
-          pf_2s_ar_en_(strix::envcfg::lookup_unrecorded("STRIX_F422_2STREAM_AR") == nullptr || std::atoi(strix::envcfg::lookup_unrecorded("STRIX_F422_2STREAM_AR")) != 0),
+          pf_2s_ar_en_(strix::envcfg::lookup_unrecorded("STRIX_F422_2STREAM_AR") != nullptr && std::atoi(strix::envcfg::lookup_unrecorded("STRIX_F422_2STREAM_AR")) != 0),
           w4a16_waves_([&]() {
               const char *e = strix::envcfg::lookup_unrecorded("STRIX_F422_W4A16_WAVES");
               if (!e) return 0U;
