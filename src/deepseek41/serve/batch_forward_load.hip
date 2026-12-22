@@ -1,6 +1,7 @@
 #include "strix/tier/draft_admission.hpp"
 #include "batch_forward_impl.hpp"
 #include "strix/ds41_k2_slim.hpp"
+#include "strix/deepseek41_pair_defaults.hpp"
 #include "strix/deepseek41_prefill.hpp"
 #include "xport/decode_eager.hpp"
 #include "strix/profile/decline.hpp"
@@ -1342,24 +1343,17 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
                 throw std::runtime_error("deepseek41 batch forward: rank mismatch in decode channel capacity (" +
                                          std::to_string(local_cap) + " vs " + std::to_string(peer_cap) + ")");
             m.decode_channel_capacity = static_cast<std::size_t>(local_cap);
-            // STRIX_DS41_HALF_SUM_CHUNKS: the same chunk count on both ranks (each chunk is a message of the pair's
-            // sequence), else one message as before. At most the Channel's depth (four slots) is ever outstanding.
-            const auto requested_chunks = ::strix::envcfg::number<std::uint32_t>("STRIX_DS41_HALF_SUM_CHUNKS", 1U, 1U,
-                                                                                  Impl::max_half_sum_chunks);
-            const std::byte local_chunks{static_cast<unsigned char>(requested_chunks)};
-            std::byte peer_chunks{};
-            options.communicator->exchange_host({&local_chunks, 1U}, {&peer_chunks, 1U},
-                dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x68736368U, 0U});
-            m.half_sum_chunks = local_chunks == peer_chunks ? requested_chunks : 1U;
-            if (requested_chunks != 1U || m.half_sum_chunks != 1U)
-                std::fprintf(stderr, "ds41 decode half-sum chunks: requested=%u effective=%u\n", requested_chunks,
-                             m.half_sum_chunks);
         }
         // STRIX_DS41_DECODE_WIRE=fp32|bf16 (default fp32, exact; bf16 = FAST/TURBO opt-in via shared xport codec).
-        {
+        // Prefer the process's resolved profile (from --profile / Effective); fall back to STRIX_PROFILE only if
+        // Effective has not run yet (direct callers / tests).
+        const auto resolve_decode_wire_tier = []() -> profile::Name {
+            if (!pair_defaults::profile_json().empty()) return pair_defaults::profile_resolution().profile;
             const char* tier_raw = ::strix::envcfg::lookup_unrecorded("STRIX_PROFILE");
-            const profile::Name tier =
-                (tier_raw != nullptr && *tier_raw != '\0') ? profile::parse(tier_raw) : profile::Name::standard;
+            return (tier_raw != nullptr && *tier_raw != '\0') ? profile::parse(tier_raw) : profile::Name::standard;
+        };
+        {
+            const profile::Name tier = resolve_decode_wire_tier();
             const char* baseline_raw = ::strix::envcfg::lookup_unrecorded("STRIX_DS41_BASELINE");
             const bool baseline =
                 baseline_raw != nullptr && *baseline_raw != '\0' && std::string_view(baseline_raw) != "0";
@@ -1375,11 +1369,46 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
                 throw std::runtime_error("deepseek41 batch forward: rank mismatch in STRIX_DS41_DECODE_WIRE (" +
                                          std::string(xport::exchange_format_name(local_fmt)) + " vs " +
                                          std::string(xport::exchange_format_name(static_cast<xport::ExchangeFormat>(peer_word))) + ")");
-            if (local_fmt != xport::ExchangeFormat::f32 && !m.decode_xport)
-                throw std::invalid_argument("STRIX_DS41_DECODE_WIRE=bf16 requires STRIX_DS41_DECODE_XPORT=channel (both ranks)");
+            if (local_fmt != xport::ExchangeFormat::f32) {
+                if (!m.decode_xport)
+                    throw std::invalid_argument("STRIX_DS41_DECODE_WIRE=bf16 requires STRIX_DS41_DECODE_XPORT=channel (both ranks)");
+                const char* ob_raw = ::strix::envcfg::lookup_unrecorded("STRIX_DS41_OB_SPLIT");
+                const std::uint32_t ob_k = (ob_raw != nullptr && *ob_raw != '\0')
+                                               ? static_cast<std::uint32_t>(std::strtoul(ob_raw, nullptr, 10))
+                                               : 1U;
+                const std::byte local_ob_split{static_cast<unsigned char>(ob_k > 1U ? 1U : 0U)};
+                std::byte peer_ob_split{};
+                options.communicator->exchange_host({&local_ob_split, 1U}, {&peer_ob_split, 1U},
+                    dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x6f627370U, 0U});
+                if (local_ob_split != std::byte{0} || peer_ob_split != std::byte{0})
+                    throw std::invalid_argument("STRIX_DS41_DECODE_WIRE=bf16 does not support STRIX_DS41_OB_SPLIT > 1");
+            }
             m.decode_wire_fmt = local_fmt;
             if (m.decode_wire_fmt != xport::ExchangeFormat::f32)
                 m.decode_pair_join = xport::hip::PackedPairJoin("ds41", m.decode_wire_fmt);
+        }
+        if (m.decode_xport) {
+            // STRIX_DS41_HALF_SUM_CHUNKS: the same chunk count on both ranks (each chunk is a message of the pair's
+            // sequence), else one message as before. At most the Channel's depth (four slots) is ever outstanding.
+            // Packed wire (e.g. bf16) sends a single frame and ignores HALF_SUM_CHUNKS.
+            const auto requested_chunks = ::strix::envcfg::number<std::uint32_t>("STRIX_DS41_HALF_SUM_CHUNKS", 1U, 1U,
+                                                                                  Impl::max_half_sum_chunks);
+            const std::byte local_chunks{static_cast<unsigned char>(requested_chunks)};
+            std::byte peer_chunks{};
+            options.communicator->exchange_host({&local_chunks, 1U}, {&peer_chunks, 1U},
+                dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x68736368U, 0U});
+            if (m.decode_wire_fmt != xport::ExchangeFormat::f32) {
+                m.half_sum_chunks = 1U;
+                if (requested_chunks != 1U)
+                    std::fprintf(stderr,
+                                 "ds41 decode half-sum chunks: requested=%u effective=1 (packed %s wire ignores HALF_SUM_CHUNKS)\n",
+                                 requested_chunks, xport::exchange_format_name(m.decode_wire_fmt));
+            } else {
+                m.half_sum_chunks = local_chunks == peer_chunks ? requested_chunks : 1U;
+                if (requested_chunks != 1U || m.half_sum_chunks != 1U)
+                    std::fprintf(stderr, "ds41 decode half-sum chunks: requested=%u effective=%u\n", requested_chunks,
+                                 m.half_sum_chunks);
+            }
         }
         if (requested_channel || m.decode_xport || m.decode_wire_fmt != xport::ExchangeFormat::f32)
             std::fprintf(stderr, "ds41 decode xport: requested=%s effective=%s eager=%s wire=%s cap=%zu\n",
@@ -1391,9 +1420,11 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
             if (!m.logits_host.empty()) m.run_ahead_logits = Pinned<float>(m.logits_host.size());
         }
     } else {
-        const char* tier_raw = ::strix::envcfg::lookup_unrecorded("STRIX_PROFILE");
-        const profile::Name tier =
-            (tier_raw != nullptr && *tier_raw != '\0') ? profile::parse(tier_raw) : profile::Name::standard;
+        const profile::Name tier = [&]() -> profile::Name {
+            if (!pair_defaults::profile_json().empty()) return pair_defaults::profile_resolution().profile;
+            const char* tier_raw = ::strix::envcfg::lookup_unrecorded("STRIX_PROFILE");
+            return (tier_raw != nullptr && *tier_raw != '\0') ? profile::parse(tier_raw) : profile::Name::standard;
+        }();
         const char* baseline_raw = ::strix::envcfg::lookup_unrecorded("STRIX_DS41_BASELINE");
         const bool baseline =
             baseline_raw != nullptr && *baseline_raw != '\0' && std::string_view(baseline_raw) != "0";
