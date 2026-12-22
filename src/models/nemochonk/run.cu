@@ -648,7 +648,7 @@ int main(int argc, char **argv) try {
             if (ep_state->opened.direct)
                 std::cerr << " + direct=" << ep_state->opened.direct->name()
                           << " (" << ep_state->opened.direct->rings() << " rings, cap "
-                          << (ep_state->opened.direct->capacity() / (1024U * 1024U)) << " MiB)";
+                          << (ep_state->opened.direct->capacity() / 1024U) << " KiB)";
             std::cerr << "\n";
             gguf_nano::Ep2Hooks hooks;
             hooks.has_direct = (ep_state->opened.direct != nullptr && ep_state->opened.direct->capacity() > 0U);
@@ -726,7 +726,15 @@ int main(int argc, char **argv) try {
                     const auto ds = ep_state->opened.direct->stats();
                     if (ds.exchanges > 0)
                         os << "usb4-gpu-direct: exchanges=" << ds.exchanges
-                           << " tx=" << ds.bytes_tx << " B rx=" << ds.bytes_rx << " B\n";
+                           << " tx=" << ds.bytes_tx << " B rx=" << ds.bytes_rx << " B"
+                           << " producer_wait=" << ds.producer_wait << " s"
+                           << " submit=" << ds.submit << " s"
+                           << " rx_wait=" << ds.rx_wait << " s"
+                           << " tx_tail=" << ds.tx_tail << " s"
+                           << " completion_wait=" << ds.completion_wait << " s"
+                           << " preposted=" << ds.preposted
+                           << " prepost_misses=" << ds.prepost_misses
+                           << " eagain_retries=" << ds.eagain_retries << "\n";
                 }
             };
             return hooks;

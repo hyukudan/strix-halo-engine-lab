@@ -925,6 +925,7 @@ def pair_service_steps(driver, staged, settings):
     (staged / 'usb4stream-pair.service').write_text(
         '[Unit]\nDescription=Prepare two USB4STREAM channels per USB4 port (DeepSeek pair)\n'
         'After=systemd-modules-load.service\n\n[Service]\nType=oneshot\n'
+        'EnvironmentFile=-/etc/default/usb4stream-pair\n'
         'ExecStart=/usr/local/sbin/setup-usb4stream-lab\nRemainAfterExit=yes\nTimeoutStartSec=60\n\n'
         '[Install]\nWantedBy=multi-user.target\n')
     return lab_file_steps(driver, staged) + settings + [
