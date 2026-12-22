@@ -39,6 +39,12 @@
 #include <utility>
 #include <vector>
 
+#ifdef __HIPCC__
+#define STRIX_NANO_SERVE_API(name) hip##name
+#else
+#define STRIX_NANO_SERVE_API(name) cuda##name
+#endif
+
 namespace strix::nemochonk::nano_serve {
 
 namespace gn = strix::nemochonk::gguf_nano;
@@ -147,11 +153,11 @@ public:
                     return stats;
                 }
                 const auto t = static_cast<unsigned>(std::min<std::size_t>(chunk, job.prompt.size() - off));
-                gpu::check(STRIX_GN_API(MemcpyAsync)(runner_.pf.d_tok_ids->p, job.prompt.data() + off,
-                                                     t * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice),
+                gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(runner_.pf.d_tok_ids->p, job.prompt.data() + off,
+                                                     t * sizeof(unsigned), STRIX_NANO_SERVE_API(MemcpyHostToDevice),
                                                      runner_.stream));
-                gpu::check(STRIX_GN_API(MemcpyAsync)(runner_.d_pos.p, &pos, sizeof(unsigned),
-                                                     STRIX_GN_API(MemcpyHostToDevice), runner_.stream));
+                gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(runner_.d_pos.p, &pos, sizeof(unsigned),
+                                                     STRIX_NANO_SERVE_API(MemcpyHostToDevice), runner_.stream));
                 runner_.forward_batch_device(t, runner_.d_pos.p, false);
                 pos += t;
             }
@@ -159,11 +165,11 @@ public:
             runner_.argmax_single_device(runner_.x_buf.p, runner_.d_batch_best_id.p);
             unsigned next_id = 0U;
             unsigned bad = 0U;
-            gpu::check(STRIX_GN_API(MemcpyAsync)(&next_id, runner_.d_batch_best_id.p, sizeof(unsigned),
-                                                 STRIX_GN_API(MemcpyDeviceToHost), runner_.stream));
-            gpu::check(STRIX_GN_API(MemcpyAsync)(&bad, runner_.bad_flag.p, sizeof(unsigned),
-                                                 STRIX_GN_API(MemcpyDeviceToHost), runner_.stream));
-            gpu::check(STRIX_GN_API(StreamSynchronize)(runner_.stream));
+            gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(&next_id, runner_.d_batch_best_id.p, sizeof(unsigned),
+                                                 STRIX_NANO_SERVE_API(MemcpyDeviceToHost), runner_.stream));
+            gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(&bad, runner_.bad_flag.p, sizeof(unsigned),
+                                                 STRIX_NANO_SERVE_API(MemcpyDeviceToHost), runner_.stream));
+            gpu::check(STRIX_NANO_SERVE_API(StreamSynchronize)(runner_.stream));
             if (bad) throw std::runtime_error("non-finite logits on prefill");
 
             const auto t_decode = Clock::now();
@@ -190,10 +196,10 @@ public:
             for (std::uint32_t step = 1;
                  stats.finish == "length" && step < job.max_tokens && pos < context_;
                  ++step) {
-                gpu::check(STRIX_GN_API(MemcpyAsync)(runner_.pf.d_tok_ids->p, &next_id, sizeof(unsigned),
-                                                     STRIX_GN_API(MemcpyHostToDevice), runner_.stream));
-                gpu::check(STRIX_GN_API(MemcpyAsync)(runner_.d_pos.p, &pos, sizeof(unsigned),
-                                                     STRIX_GN_API(MemcpyHostToDevice), runner_.stream));
+                gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(runner_.pf.d_tok_ids->p, &next_id, sizeof(unsigned),
+                                                     STRIX_NANO_SERVE_API(MemcpyHostToDevice), runner_.stream));
+                gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(runner_.d_pos.p, &pos, sizeof(unsigned),
+                                                     STRIX_NANO_SERVE_API(MemcpyHostToDevice), runner_.stream));
                 if (runner_.use_graph) {
                     runner_.decode_graph.launch(runner_.stream, [&]() {
                         runner_.forward_batch_device(1U, runner_.d_pos.p, false);
@@ -203,11 +209,11 @@ public:
                     runner_.forward_batch_device(1U, runner_.d_pos.p, false);
                     runner_.argmax_single_device(runner_.x_buf.p, runner_.d_batch_best_id.p);
                 }
-                gpu::check(STRIX_GN_API(MemcpyAsync)(&next_id, runner_.d_batch_best_id.p, sizeof(unsigned),
-                                                     STRIX_GN_API(MemcpyDeviceToHost), runner_.stream));
-                gpu::check(STRIX_GN_API(MemcpyAsync)(&bad, runner_.bad_flag.p, sizeof(unsigned),
-                                                     STRIX_GN_API(MemcpyDeviceToHost), runner_.stream));
-                gpu::check(STRIX_GN_API(StreamSynchronize)(runner_.stream));
+                gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(&next_id, runner_.d_batch_best_id.p, sizeof(unsigned),
+                                                     STRIX_NANO_SERVE_API(MemcpyDeviceToHost), runner_.stream));
+                gpu::check(STRIX_NANO_SERVE_API(MemcpyAsync)(&bad, runner_.bad_flag.p, sizeof(unsigned),
+                                                     STRIX_NANO_SERVE_API(MemcpyDeviceToHost), runner_.stream));
+                gpu::check(STRIX_NANO_SERVE_API(StreamSynchronize)(runner_.stream));
                 if (bad) throw std::runtime_error("non-finite logits at decode step " + std::to_string(step));
 
                 ++pos;
@@ -380,7 +386,7 @@ std::string compute_file_identity(const std::string& path) {
 int run(int argc, char** argv) {
     const ServeOptions opts = parse_args(argc, argv);
 
-    gpu::check(STRIX_GN_API(SetDevice)(opts.device));
+    gpu::check(STRIX_NANO_SERVE_API(SetDevice)(opts.device));
 
     gn::GgufSet set;
     for (std::size_t i = 0; i < opts.shard_paths.size(); ++i) {
@@ -433,7 +439,7 @@ int run(int argc, char** argv) {
     runner.ensure_prefill_scratch(runner.prefill_chunk);
     const bool hc_f16_out = false;
 #endif
-    gpu::check(STRIX_GN_API(DeviceSynchronize)());
+    gpu::check(STRIX_NANO_SERVE_API(DeviceSynchronize)());
 
 #ifdef STRIX_NANO_USE_HIPBLAS
     const bool use_hipblas = true;
@@ -510,8 +516,8 @@ int run(int argc, char** argv) {
     config.device_memory_provider = [&runner, gpu_device] {
         sv::DeviceMemoryStatus mem;
         std::size_t free_b = 0, total_b = 0;
-        if (STRIX_GN_API(SetDevice)(gpu_device) == STRIX_GN_API(Success) &&
-            STRIX_GN_API(MemGetInfo)(&free_b, &total_b) == STRIX_GN_API(Success)) {
+        if (STRIX_NANO_SERVE_API(SetDevice)(gpu_device) == STRIX_NANO_SERVE_API(Success) &&
+            STRIX_NANO_SERVE_API(MemGetInfo)(&free_b, &total_b) == STRIX_NANO_SERVE_API(Success)) {
             mem.device_total_bytes = total_b;
             mem.device_free_bytes = free_b;
             mem.device_used_bytes = total_b >= free_b ? total_b - free_b : 0U;
@@ -566,7 +572,7 @@ int run(int argc, char** argv) {
     std::exception_ptr owner_error;
     std::thread owner_thread([&] {
         try {
-            gpu::check(STRIX_GN_API(SetDevice)(gpu_device));
+            gpu::check(STRIX_NANO_SERVE_API(SetDevice)(gpu_device));
             owner.runtime().run();
         } catch (...) {
             owner_error = std::current_exception();

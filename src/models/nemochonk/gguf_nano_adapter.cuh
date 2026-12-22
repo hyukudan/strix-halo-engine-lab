@@ -9661,6 +9661,7 @@ struct MtpDrafter {
     }
 
     void draft_step_ep2_post(float *out_hidden, STRIX_GN_API(Stream_t) stream) {
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         const std::string p = "blk." + std::to_string(layer_idx) + ".";
         const unsigned H = cfg.hidden;
         rmsnorm_rows_inplace_kernel<<<1, 256, 0, stream>>>(
@@ -9672,6 +9673,9 @@ struct MtpDrafter {
         rmsnorm_fast_kernel<<<1, 256, 0, stream>>>(h_buf.p, out_hidden,
                                                    store.f32(p + "nextn.shared_head_norm.weight"), H,
                                                    cfg.rms_eps);
+#else
+        (void)out_hidden; (void)stream;
+#endif
     }
 #endif
 
