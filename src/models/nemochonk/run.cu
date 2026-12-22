@@ -597,6 +597,8 @@ std::string pair_spec(const std::string &peer, unsigned rank) {
     auto colon = peer.rfind(':');
     if (colon == std::string::npos || colon + 1 == peer.size())
         throw std::invalid_argument("--ep2-peer takes HOST:PORT or a pair transport");
+    std::cerr << "WARNING: --ep2-peer " << peer
+              << " is bare HOST:PORT and falls back to TCP (prefer usb4auto or an explicit transport spec)\n";
     return rank ? "tcp-connect:" + peer : "tcp-listen:" + peer.substr(colon + 1);
 }
 // Both ranks replay the same rows, so they must hold the same build, model,
@@ -801,7 +803,7 @@ int main(int argc, char **argv) try {
     [[maybe_unused]] unsigned pair_wait = 180;
     std::string root, experts, prompt, probe;
     bool mtp_probe = false, chat = false, probability = false;
-    bool use_ragged = false;
+    bool use_ragged = false, no_ragged = false;
     unsigned ragged_layers = 16;
     bool use_fast = false, force_reference = false;
     std::string dense_fmt_str = "q8_0";
@@ -855,6 +857,12 @@ int main(int argc, char **argv) try {
         }
         if (arg == "--ragged-compact") {
             use_ragged = true;
+            no_ragged = false;
+            continue;
+        }
+        if (arg == "--no-ragged-compact") {
+            use_ragged = false;
+            no_ragged = true;
             continue;
         }
         if (arg == "--fast") {
@@ -921,9 +929,10 @@ int main(int argc, char **argv) try {
         } else if (arg == "--prompt-tokens") {
             prompt_tokens_repeat = number(value, 1, 65536);
         } else if (arg == "--concurrency") {
-            concurrency = number(value, 1, 8);
-            if (concurrency != 1U && concurrency != 2U && concurrency != 4U && concurrency != 8U)
-                throw std::invalid_argument("--concurrency must be 1, 2, 4, or 8");
+            concurrency = number(value, 1, 32);
+            if (concurrency != 1U && concurrency != 2U && concurrency != 4U &&
+                concurrency != 8U && concurrency != 16U && concurrency != 32U)
+                throw std::invalid_argument("--concurrency must be 1, 2, 4, 8, 16, or 32");
         }
 #ifdef STRIX_ROW_TIERSTREAM
         else if (arg == "--weight-dirs")
@@ -1076,11 +1085,24 @@ int main(int argc, char **argv) try {
             throw std::runtime_error("flash_fast: invalid hybrid_layer_pattern");
         const unsigned world = paired ? 2U : 1U;
         const unsigned rank = paired ? unsigned(pair_rank) : 0U;
+        if (!use_ragged && !no_ragged && (world == 1U || (vram > 0.0 && vram < 100.0))) {
+            std::cerr << "flash_fast: note: memory budget may benefit from --ragged-compact"
+                      << " (layers=" << ragged_layers
+                      << "); keeping opt-in because compact W2 changes reduction order\n";
+        }
         const unsigned rl = use_ragged ? ragged_layers : 0U;
         const auto dfmt = flash_fast::parse_dense_format(dense_fmt_str);
         const auto hfmt = flash_fast::parse_head_format(head_fmt_str, dfmt);
 
-        const unsigned mtp_k = (!target_only && depth_set) ? std::min<unsigned>(depth, 3U) : 0U;
+        const unsigned requested_mtp_k = (!target_only && depth_set) ? depth : 0U;
+        const unsigned mtp_k = std::min<unsigned>(requested_mtp_k, 3U);
+        if (concurrency > flash_fast::FlashFastRunner::max_supported_bm()) {
+            throw std::invalid_argument(
+                "--concurrency " + std::to_string(concurrency) +
+                " exceeds current FlashFastRunner kernel BM limit (" +
+                std::to_string(flash_fast::FlashFastRunner::max_supported_bm()) +
+                "); merge the WMMA/BM>8 kernel branch to raise it");
+        }
         using FastClock = std::chrono::steady_clock;
         const auto load_t0 = FastClock::now();
         flash_fast::FlashFastRunner fast_model(root, layer_paths, rl, dfmt, hfmt, fast_hip_graphs,
@@ -1105,6 +1127,11 @@ int main(int argc, char **argv) try {
             fast_model.set_tp_moe_sh_reduce([&](std::span<const unsigned> r_ids, float *buf, std::size_t n_floats) {
                 if (plink) plink->exchange_and_add_batch(r_ids, buf, n_floats);
             });
+            fast_model.set_bf16_exchange(
+                [&](std::span<const unsigned> r_ids, const std::uint16_t *tx_bf16,
+                    std::uint16_t *rx_bf16, std::size_t n_elems) {
+                    if (plink) plink->exchange_bf16_raw(r_ids, tx_bf16, rx_bf16, n_elems);
+                });
             std::cerr << "TP2+EP2 fast rank " << rank << " of 2 over " << opened.host->name();
             if (opened.direct)
                 std::cerr << " + direct=" << opened.direct->name()
@@ -1137,12 +1164,15 @@ int main(int argc, char **argv) try {
 
         // Prefill: batched hipblasGemmEx(BF16->BF16 WMMA) when T > 8, else exact token-by-token
         const auto pf_t0 = FastClock::now();
+        double pf_free_sec = 0.0;
         if (ids.size() > 8) {
             for (std::size_t off = 0; off < ids.size(); off += prefill_chunk) {
                 const std::size_t cnt = std::min<std::size_t>(prefill_chunk, ids.size() - off);
                 fast_model.forward_prefill_chunk(std::span<const unsigned>(ids.data() + off, cnt), exchange_batch_fn);
             }
+            const auto pf_free_t0 = FastClock::now();
             fast_model.free_prefill_scratch();
+            pf_free_sec = std::chrono::duration<double>(FastClock::now() - pf_free_t0).count();
         } else {
             for (std::size_t ti = 0; ti < ids.size(); ++ti) {
                 fast_model.forward_token(ids[ti], exchange_fn);
@@ -1151,7 +1181,7 @@ int main(int argc, char **argv) try {
                 }
             }
         }
-        const double pf_sec = std::chrono::duration<double>(FastClock::now() - pf_t0).count();
+        const double pf_sec = std::chrono::duration<double>(FastClock::now() - pf_t0).count() - pf_free_sec;
 #ifdef STRIX_ROW_EP2
         if (opened.direct) {
             const auto ds = opened.direct->stats();
@@ -1179,6 +1209,11 @@ int main(int argc, char **argv) try {
             ? ((concurrency == 2U) ? std::min<unsigned>(mtp_k, 2U)
                                    : (concurrency == 4U ? std::min<unsigned>(mtp_k, 1U) : 0U))
             : mtp_k;
+        if (eff_mtp_k != requested_mtp_k) {
+            std::cerr << "flash_fast: clamping MTP K from requested " << requested_mtp_k
+                      << " to effective " << eff_mtp_k
+                      << " for concurrency=" << concurrency << "\n";
+        }
         if (use_multislot) {
             fast_model.init_multislot(concurrency, 1U + eff_mtp_k, eff_mtp_k > 0 && fast_model.has_mtp());
         }
@@ -1215,6 +1250,9 @@ int main(int argc, char **argv) try {
             }
         }
         const auto dec_t0 = FastClock::now();
+        auto dec_steady_t0 = dec_t0;
+        bool dec_steady_started = false;
+        unsigned dec_steady_gen = 0;
         unsigned next = (use_multislot && distinct_prompts) ? slot_tok[0] : fast_model.select_next();
         output.push_back(next);
         if (use_multislot) {
@@ -1227,6 +1265,8 @@ int main(int argc, char **argv) try {
                 for (unsigned step = 1; step < count; ++step) {
                     const auto truth = fast_model.forward_slots_batch(
                         concurrency, 1U, std::span<const unsigned>(slot_tok.data(), concurrency), exchange_batch_fn);
+                    if (!dec_steady_started) { dec_steady_t0 = FastClock::now(); dec_steady_started = true; }
+                    else { dec_steady_gen += concurrency; }
                     for (unsigned c = 0; c < concurrency; ++c) {
                         slot_tok[c] = truth[c];
                         slot_gen[c].push_back(truth[c]);
@@ -1252,9 +1292,14 @@ int main(int argc, char **argv) try {
                     bool any_active = false;
                     bool any_stop = false;
                     for (unsigned c = 0; c < concurrency; ++c) {
+                        if (slot_done[c]) {
+                            kept[c] = 0U;
+                            acc_arr[c] = 0U;
+                            continue;
+                        }
                         mtp_start[c] = fast_model.slot_mtp_used(c);
                         draft_in[c] = slot_tok[c];
-                        if (!slot_done[c]) any_active = true;
+                        any_active = true;
                         if (slot_tok[c] == stop) any_stop = true;
                     }
                     if (!any_active || (!distinct_prompts && any_stop)) break;
@@ -1310,6 +1355,8 @@ int main(int argc, char **argv) try {
                         mtp_accepted += acc;
                     }
                     fast_model.rollback_verify_slots(concurrency, per_slot_bm, kept.data(), acc_arr.data());
+                    if (!dec_steady_started) { dec_steady_t0 = FastClock::now(); dec_steady_started = true; }
+                    else { for (unsigned c = 0; c < concurrency; ++c) dec_steady_gen += kept[c]; }
                     mtp_rounds++;
                     output = slot_gen[0];
                 }
@@ -1324,6 +1371,8 @@ int main(int argc, char **argv) try {
                 fast_model.forward_token(next, exchange_fn);
                 next = fast_model.select_next();
                 output.push_back(next);
+                if (!dec_steady_started) { dec_steady_t0 = FastClock::now(); dec_steady_started = true; }
+                else { ++dec_steady_gen; }
             }
         } else {
             while (output.size() < count && next != stop) {
@@ -1361,14 +1410,25 @@ int main(int argc, char **argv) try {
                 mtp_rounds++;
                 mtp_drafted += n_guess;
                 mtp_accepted += accepted;
-                for (unsigned i = 0; i < accepted && output.size() < count; ++i)
+                unsigned emitted = 0;
+                for (unsigned i = 0; i < accepted && output.size() < count; ++i) {
                     output.push_back(guesses[i]);
-                if (output.size() < count)
+                    ++emitted;
+                }
+                if (output.size() < count) {
                     output.push_back(bonus);
+                    ++emitted;
+                }
+                if (!dec_steady_started) { dec_steady_t0 = FastClock::now(); dec_steady_started = true; }
+                else { dec_steady_gen += emitted; }
                 next = bonus;
             }
         }
-        const double dec_sec = std::chrono::duration<double>(FastClock::now() - dec_t0).count();
+        const auto dec_t1 = FastClock::now();
+        const double dec_sec = std::chrono::duration<double>(dec_t1 - dec_t0).count();
+        const double dec_steady_sec = dec_steady_started
+            ? std::chrono::duration<double>(dec_t1 - dec_steady_t0).count()
+            : dec_sec;
         fast_model.print_prof("decode");
         fast_model.print_mtp_prof();
         const unsigned gen_n = output.size() > 1 ? unsigned(output.size() - 1) : 0U;
@@ -1381,6 +1441,15 @@ int main(int argc, char **argv) try {
                       << " tok) decode " << dec_sec
                       << " s (" << (dec_sec > 0 && gen_n ? double(gen_n) / dec_sec : 0.0) << " tok/s, " << gen_n
                       << " steps after 1st)\n";
+            if (pf_free_sec > 0.0 || dec_steady_started) {
+                std::cerr << "timing_setup prefill_free " << pf_free_sec << " s";
+                if (dec_steady_started && dec_steady_sec > 0.0) {
+                    std::cerr << " decode_steady " << dec_steady_sec << " s ("
+                              << (double(dec_steady_gen) / dec_steady_sec) << " tok/s, "
+                              << dec_steady_gen << " tok after warmup/capture)";
+                }
+                std::cerr << "\n";
+            }
             std::cerr << "path gpu-resident dense_fmt " << flash_fast::dense_format_name(dfmt)
                       << " head_fmt " << flash_fast::dense_format_name(hfmt)
                       << " hip_graphs " << fast_model.graphs_captured() << "/" << fast_model.graphs_replayed()
