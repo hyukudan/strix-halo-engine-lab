@@ -1417,6 +1417,10 @@ void interleaved_wmma() {
             lanes = width;
             return fresh && length >= 1024;
         }
+        std::uint32_t prefill(std::uint32_t slot, std::span<const std::uint32_t> t, std::uint64_t pos0) {
+            ++(arithmetic::profile_enabled() ? selected : plain);
+            return FakeEng::prefill(slot,t,pos0);
+        }
         std::uint32_t prefill_mtp(std::uint32_t slot, std::span<const std::uint32_t> t, std::uint64_t pos, bool last) {
             ++(arithmetic::profile_enabled() ? selected : plain);
             return FakeEng::prefill_mtp(slot,t,pos,last);
@@ -1440,6 +1444,7 @@ void interleaved_wmma() {
         Loopback link;
         gs::Channel c0(link.side(0),0), c1(link.side(1),1);
         auto hello = hello_for(4,65536,2);
+        hello.mtp = 1;
         hello.prefix_cache_bytes = 1U << 20;
         bool vote0 = true, vote1 = true;
         std::thread follower([&] { gs::follow(b,c1,hello,4,65536,false,&vote1); });
@@ -1517,7 +1522,9 @@ void interleaved_wmma() {
     piece.resets = 1U;
     CHECK(throws_with([&] { ch.check_prefill_route(piece); },"agreed"));
     bool vote = true;
-    ch.hello(hello_for(2,4096,1),false,&vote);
+    auto mtp_hello = hello_for(2,4096,1);
+    mtp_hello.mtp = 1;
+    ch.hello(mtp_hello,false,&vote);
     auto invalid_slot = piece;
     invalid_slot.pslot = 32U;
     CHECK(throws_with([&] { ch.check_prefill_route(invalid_slot); },"slot out of range"));
@@ -1546,8 +1553,9 @@ void interleaved_wmma() {
     ch.check_prefill_route(piece);  // cancel releases the in-progress unit session
     piece.budget = 1;
     CHECK(throws_with([&] { ch.check_prefill_route(piece); },"unmatched"));
-    // Plain WMMA (without kPrefillMtp): rejected without hello agreement, rejected with unit flags,
-    // accepted with hello agreement and a fresh slot reset, and continuation checks stay active.
+    // Plain WMMA (without kPrefillMtp): rejected without hello agreement, rejected on an MTP hello,
+    // rejected with kPrefillMtp or unit flags on a plain hello, accepted with plain hello + fresh reset,
+    // and continuation checks stay active.
     gs::Channel plain_unagreed({},0);
     gs::Control plain;
     plain.cmd = static_cast<std::uint32_t>(gs::Cmd::prefill);
@@ -1555,19 +1563,69 @@ void interleaved_wmma() {
     plain.plen = 32;
     plain.resets = 1U;
     CHECK(throws_with([&] { plain_unagreed.check_prefill_route(plain); },"agreed"));
+    CHECK(throws_with([&] { ch.check_prefill_route(plain); },"native"));
+    gs::Channel plain_ch({},0);
+    auto plain_hello = hello_for(2,4096,1);
+    plain_hello.mtp = 0;
+    vote = true;
+    plain_ch.hello(plain_hello,false,&vote);
+    auto plain_with_mtp = plain;
+    plain_with_mtp.pflags |= gs::kPrefillMtp;
+    CHECK(throws_with([&] { plain_ch.check_prefill_route(plain_with_mtp); },"native"));
     auto plain_units = plain;
     plain_units.pflags |= gs::kPrefillUnits | gs::kPrefillStart;
-    CHECK(throws_with([&] { ch.check_prefill_route(plain_units); },"native"));
+    CHECK(throws_with([&] { plain_ch.check_prefill_route(plain_units); },"native"));
     auto plain_no_reset = plain;
     plain_no_reset.resets = 0;
-    CHECK(throws_with([&] { ch.check_prefill_route(plain_no_reset); },"fresh slot"));
-    ch.check_prefill_route(plain);
+    CHECK(throws_with([&] { plain_ch.check_prefill_route(plain_no_reset); },"fresh slot"));
+    plain_ch.check_prefill_route(plain);
     plain.resets = 0;
     plain.ppos = 33;
-    CHECK(throws_with([&] { ch.check_prefill_route(plain); },"unmatched"));
+    CHECK(throws_with([&] { plain_ch.check_prefill_route(plain); },"unmatched"));
     plain.ppos = 32;
     plain.pflags = gs::kPrefillTurbo | gs::kPrefillLast;
-    ch.check_prefill_route(plain);
+    plain_ch.check_prefill_route(plain);
+
+    // Lead/follower: plain-only server (cfg.mtp=false) selects WMMA; MTP server (cfg.mtp=true) with
+    // set_mtp(false) (!mtp_ok request) stays on exact cores.
+    for (const bool server_mtp : {false, true}) {
+        Probe a(4), b(4);
+        a.stops = b.stops = false;
+        Loopback link;
+        gs::Channel c0(link.side(0),0), c1(link.side(1),1);
+        auto hello = hello_for(4,65536,2);
+        hello.mtp = server_mtp ? 1U : 0U;
+        bool v0 = true, v1 = true;
+        std::thread follower([&] { gs::follow(b,c1,hello,4,65536,false,&v1); });
+        c0.hello(hello,false,&v0);
+        sv::GenerationQueue queue(8);
+        gs::LeadConfig cfg;
+        cfg.slots = 4;
+        cfg.capacity = 65536;
+        cfg.mtp = server_mtp;
+        cfg.short_first = false;
+        cfg.prefill_chunk = 4096;
+        cfg.interleave.select = sv::PrefillInterleave::Select::off;
+        std::atomic<bool> stop{false};
+        gs::Lead<Probe> lead(a,c0,queue,cfg,stop);
+        if (server_mtp) lead.set_mtp(false);
+        sv::GenerationJob job;
+        job.prompt.assign(2048U,7U);
+        job.max_tokens = 2;
+        const auto ticket = queue.submit(std::move(job));
+        std::thread runner([&] { lead.loop(); });
+        bool done = false;
+        while (!done) (void)ticket->wait(std::chrono::milliseconds(100),done);
+        stop.store(true);
+        runner.join();
+        follower.join();
+        CHECK(v0 && v1 && !a.leaked && !b.leaked);
+        if (!server_mtp) {
+            CHECK(a.selected > 0 && b.selected == a.selected);
+        } else {
+            CHECK(a.selected == 0 && b.selected == 0);
+        }
+    }
 }
 
 // Host protocol regressions: geometry decline and imports ready inside/between pieces.

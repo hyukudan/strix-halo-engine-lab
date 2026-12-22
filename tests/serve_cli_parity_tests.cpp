@@ -732,6 +732,10 @@ void glm() {
     const auto c1_plain_cli = rd::resolve(c1_plain_rank, none, complete);
     const auto c1_plain_srv = rd::scan(rd::serve_request_args({"--world", "2", "--profile", "turbo", "--mtp-spec", "0"}, true));
     const auto c1_plain_serve = rd::resolve(c1_plain_srv, none, complete);
+    check(rd::cli_measured_prefill_admitted(true, true, c1_cli_config, true, true, true) &&
+          rd::cli_measured_prefill_admitted(true, false, c1_plain_cli, true, true, true) &&
+          !rd::cli_measured_prefill_admitted(true, false, c1_cli_config, true, true, true),
+          "CLI admission accepts MTP and plain-only states, and declines a post-resolve MTP fallback");
     check(rd::select_prefill_wmma(c1_plain_rank, c1_plain_cli, none, cli_prompt) &&
           rd::select_prefill_wmma(c1_plain_srv, c1_plain_serve, none, serve_prompt),
           "GLM plain-only TURBO selection matches between CLI and serve inside the FAST band");
