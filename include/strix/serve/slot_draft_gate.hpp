@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <limits>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 // Per-slot dynamic draft gate for batched cohort rounds.
@@ -22,6 +23,27 @@
 // the target as usual, so emitted token IDs never change (EXACT holds).
 namespace strix::serve {
 
+enum class SlotDraftSource : std::uint8_t {
+    device_draft = 0U,
+    lookup = 1U,
+};
+
+struct SlotDraftSourceStats {
+    double ewma = 0.0;
+    std::uint32_t observations = 0U;
+
+    void observe(bool first_hit, double ewma_alpha) noexcept {
+        const double sample = first_hit ? 1.0 : 0.0;
+        const double alpha = std::clamp(ewma_alpha, 0.01, 1.0);
+        const double ramp = std::max(1.0, std::round(1.0 / alpha));
+        const double weight = observations == 0U
+            ? 1.0
+            : std::max(alpha, 1.0 / std::min(static_cast<double>(observations + 1U), ramp));
+        ewma = observations == 0U ? sample : ewma + weight * (sample - ewma);
+        if (observations < std::numeric_limits<std::uint32_t>::max()) ++observations;
+    }
+};
+
 struct SlotDraftGateConfig {
     // Structural ceiling, independent of acceptance sampling and trial arms.
     std::uint32_t busy_lanes = 0U;
@@ -33,6 +55,9 @@ struct SlotDraftGateConfig {
     }
 
     bool enabled = false;
+    // Track separate acceptance EWMAs for zero-cost lookup/copy drafts vs paid device drafts (DSpark/MTP)
+    // and charge zero draft cost when scoring lookup drafts. Default false preserves legacy single-EWMA behavior.
+    bool source_aware = false;
     // Minimum decoding lanes in the round before per-slot gating engages.
     std::uint32_t min_lanes = 4U;
     // Initial verified draft rounds each new lane receives to measure its acceptance before gating.
@@ -60,8 +85,22 @@ struct SlotDraftGateState {
     std::uint32_t gated_rounds = 0U;
     std::uint32_t next_reprobe = 0U;
     bool last_was_reprobe = false;
+    SlotDraftSourceStats lookup{};
+    SlotDraftSourceStats device_draft{};
 
     void reset() noexcept { *this = {}; }
+
+    [[nodiscard]] SlotDraftSourceStats& source_stats(SlotDraftSource src) noexcept {
+        return src == SlotDraftSource::lookup ? lookup : device_draft;
+    }
+
+    [[nodiscard]] const SlotDraftSourceStats& source_stats(SlotDraftSource src) const noexcept {
+        return src == SlotDraftSource::lookup ? lookup : device_draft;
+    }
+
+    [[nodiscard]] double ewma_for(SlotDraftSource src, const SlotDraftGateConfig& cfg) const noexcept {
+        return cfg.source_aware ? source_stats(src).ewma : ewma;
+    }
 
     void observe(bool first_hit, const SlotDraftGateConfig& cfg) noexcept {
         const double sample = first_hit ? 1.0 : 0.0;
@@ -77,8 +116,23 @@ struct SlotDraftGateState {
         last_was_reprobe = false;
     }
 
+    void observe(bool first_hit, const SlotDraftGateConfig& cfg, SlotDraftSource src) noexcept {
+        if (!cfg.source_aware) {
+            observe(first_hit, cfg);
+            return;
+        }
+        source_stats(src).observe(first_hit, cfg.ewma_alpha);
+        gated_rounds = 0U;
+        next_reprobe = (last_was_reprobe && first_hit && cfg.reprobe_hit_interval != 0U) ? cfg.reprobe_hit_interval : 0U;
+        last_was_reprobe = false;
+    }
+
     [[nodiscard]] bool warming_up(const SlotDraftGateConfig& cfg) const noexcept {
         return observations < cfg.warmup_samples;
+    }
+
+    [[nodiscard]] bool warming_up(const SlotDraftGateConfig& cfg, SlotDraftSource src) const noexcept {
+        return cfg.source_aware ? source_stats(src).observations < cfg.warmup_samples : warming_up(cfg);
     }
 
     [[nodiscard]] bool reprobe_due(const SlotDraftGateConfig& cfg) const noexcept {
@@ -106,12 +160,28 @@ struct SlotDraftGatePrice {
                std::isfinite(draft_slot_cost) && draft_slot_cost >= 0.0;
     }
 
-    // Marginal acceptance rate required for one extra verify row to beat plain decode.
-    [[nodiscard]] double marginal_threshold(std::uint32_t lanes, double margin = 0.0) const noexcept {
+    // Marginal row cost for one extra verify row from `src`. Lookup/copy drafts charge zero draft cost.
+    [[nodiscard]] double marginal_row_cost(SlotDraftSource src) const noexcept {
+        return src == SlotDraftSource::lookup ? extra_row_cost : extra_row_cost + draft_slot_cost;
+    }
+
+    // Fixed draft invocation cost for `src`. Lookup/copy drafts charge zero fixed draft cost.
+    [[nodiscard]] double fixed_draft_cost(SlotDraftSource src) const noexcept {
+        return src == SlotDraftSource::lookup ? 0.0 : draft_fixed_cost;
+    }
+
+    // Marginal acceptance rate required for one extra verify row from `src` to beat plain decode.
+    [[nodiscard]] double marginal_threshold(std::uint32_t lanes, double margin,
+                                              SlotDraftSource src) const noexcept {
         if (!valid() || lanes == 0U) return 1.0;
         const double plain_per_token = plain_cost / static_cast<double>(lanes);
-        const double marginal = extra_row_cost + draft_slot_cost;
+        const double marginal = marginal_row_cost(src);
         return std::clamp((marginal / plain_per_token) * (1.0 + std::max(0.0, margin)), 0.0, 1.0);
+    }
+
+    // Marginal acceptance rate required for one extra verify row to beat plain decode.
+    [[nodiscard]] double marginal_threshold(std::uint32_t lanes, double margin = 0.0) const noexcept {
+        return marginal_threshold(lanes, margin, SlotDraftSource::device_draft);
     }
 };
 
@@ -159,70 +229,183 @@ public:
     SlotDraftGateResult apply(const SlotDraftGateConfig& cfg, std::uint32_t lanes,
                               std::span<std::uint32_t> rooms, std::span<SlotDraftGateState* const> states,
                               const SlotDraftGatePrice& price, std::span<std::uint8_t> reprobes) {
+        return apply(cfg, lanes, rooms, states, price, reprobes, {});
+    }
+
+    SlotDraftGateResult apply(const SlotDraftGateConfig& cfg, std::uint32_t lanes,
+                              std::span<std::uint32_t> rooms, std::span<SlotDraftGateState* const> states,
+                              const SlotDraftGatePrice& price, std::span<std::uint8_t> reprobes,
+                              std::span<const SlotDraftSource> sources) {
         SlotDraftGateResult result;
         const std::size_t n = rooms.size();
         if (reprobes.size() == n) std::fill(reprobes.begin(), reprobes.end(), std::uint8_t{0U});
         if (!cfg.enabled || lanes < cfg.min_lanes || n == 0U || states.size() != n || !price.valid()) return result;
 
-        settled_.clear();
+        if (cfg.source_aware && sources.size() != n) {
+            throw std::invalid_argument("SlotDraftGate::apply: source_aware requires sources.size() == rooms.size()");
+        }
+        if (!cfg.source_aware) {
+            settled_.clear();
+            for (std::size_t k = 0U; k < n; ++k) {
+                if (rooms[k] == 0U || states[k] == nullptr) continue;
+                auto& st = *states[k];
+                if (st.warming_up(cfg)) {
+                    st.last_was_reprobe = false;
+                    ++result.warmup;
+                    continue;
+                }
+                settled_.push_back({k, st.ewma});
+            }
+            if (settled_.empty()) return result;
+
+            std::sort(settled_.begin(), settled_.end(), [](const Entry& a, const Entry& b) {
+                return a.ewma != b.ewma ? a.ewma > b.ewma : a.index < b.index;
+            });
+
+            const double plain_rate = static_cast<double>(lanes) / price.plain_cost;
+            const double required_rate = plain_rate * (1.0 + std::max(0.0, cfg.margin));
+            const double marginal_row = price.extra_row_cost + price.draft_slot_cost;
+            double best_rate = required_rate;
+            std::size_t best_m = 0U;
+            double acc_sum = 0.0;
+            for (std::size_t m = 1U; m <= settled_.size(); ++m) {
+                acc_sum += settled_[m - 1U].ewma;
+                const double tokens = static_cast<double>(lanes) + acc_sum;
+                const double cost = price.plain_cost + price.draft_fixed_cost + static_cast<double>(m) * marginal_row;
+                if (!(cost > 0.0)) continue;
+                const double rate = tokens / cost;
+                if (rate > best_rate) {
+                    best_rate = rate;
+                    best_m = m;
+                }
+            }
+
+            // Admitted top-best_m lanes keep their draft rooms.
+            for (std::size_t i = 0U; i < best_m; ++i) {
+                auto& st = *states[settled_[i].index];
+                st.gated_rounds = 0U;
+                st.last_was_reprobe = false;
+                ++result.admitted;
+            }
+
+            // Among rejected settled lanes, pick at most one due re-probe (longest-gated first).
+            std::size_t reprobe_pick = n;
+            std::uint32_t longest_wait = 0U;
+            for (std::size_t i = best_m; i < settled_.size(); ++i) {
+                const std::size_t k = settled_[i].index;
+                const auto& st = *states[k];
+                if (!st.reprobe_due(cfg)) continue;
+                if (reprobe_pick == n || st.gated_rounds > longest_wait ||
+                    (st.gated_rounds == longest_wait && k < reprobe_pick)) {
+                    reprobe_pick = k;
+                    longest_wait = st.gated_rounds;
+                }
+            }
+
+            for (std::size_t i = best_m; i < settled_.size(); ++i) {
+                const std::size_t k = settled_[i].index;
+                auto& st = *states[k];
+                if (k == reprobe_pick) {
+                    rooms[k] = 1U;
+                    st.gated_rounds = 0U;
+                    st.last_was_reprobe = true;
+                    if (reprobes.size() == n) reprobes[k] = 1U;
+                    ++result.reprobes;
+                } else {
+                    rooms[k] = 0U;
+                    if (st.gated_rounds < std::numeric_limits<std::uint32_t>::max()) ++st.gated_rounds;
+                    st.last_was_reprobe = false;
+                    ++result.gated;
+                }
+            }
+            return result;
+        }
+
+        // Source-aware path: separate acceptance EWMAs and zero draft cost for lookup/copy drafts.
+        lookup_settled_.clear();
+        device_settled_.clear();
         for (std::size_t k = 0U; k < n; ++k) {
             if (rooms[k] == 0U || states[k] == nullptr) continue;
             auto& st = *states[k];
-            if (st.warming_up(cfg)) {
+            const SlotDraftSource src = sources[k];
+            if (st.warming_up(cfg, src)) {
                 st.last_was_reprobe = false;
                 ++result.warmup;
                 continue;
             }
-            settled_.push_back({k, st.ewma});
+            const Entry e{k, st.ewma_for(src, cfg)};
+            if (src == SlotDraftSource::lookup) lookup_settled_.push_back(e);
+            else device_settled_.push_back(e);
         }
-        if (settled_.empty()) return result;
+        if (lookup_settled_.empty() && device_settled_.empty()) return result;
 
-        std::sort(settled_.begin(), settled_.end(), [](const Entry& a, const Entry& b) {
+        const auto by_ewma_desc = [](const Entry& a, const Entry& b) {
             return a.ewma != b.ewma ? a.ewma > b.ewma : a.index < b.index;
-        });
+        };
+        std::sort(lookup_settled_.begin(), lookup_settled_.end(), by_ewma_desc);
+        std::sort(device_settled_.begin(), device_settled_.end(), by_ewma_desc);
 
         const double plain_rate = static_cast<double>(lanes) / price.plain_cost;
         const double required_rate = plain_rate * (1.0 + std::max(0.0, cfg.margin));
-        const double marginal_row = price.extra_row_cost + price.draft_slot_cost;
+        const double lookup_row = price.marginal_row_cost(SlotDraftSource::lookup);
+        const double device_row = price.marginal_row_cost(SlotDraftSource::device_draft);
+        const double device_fixed = price.fixed_draft_cost(SlotDraftSource::device_draft);
+
         double best_rate = required_rate;
-        std::size_t best_m = 0U;
-        double acc_sum = 0.0;
-        for (std::size_t m = 1U; m <= settled_.size(); ++m) {
-            acc_sum += settled_[m - 1U].ewma;
-            const double tokens = static_cast<double>(lanes) + acc_sum;
-            const double cost = price.plain_cost + price.draft_fixed_cost + static_cast<double>(m) * marginal_row;
-            if (!(cost > 0.0)) continue;
-            const double rate = tokens / cost;
-            if (rate > best_rate) {
-                best_rate = rate;
-                best_m = m;
+        std::size_t best_ml = 0U;
+        std::size_t best_md = 0U;
+        double acc_l = 0.0;
+        for (std::size_t ml = 0U; ml <= lookup_settled_.size(); ++ml) {
+            if (ml > 0U) acc_l += lookup_settled_[ml - 1U].ewma;
+            const double base_tokens = static_cast<double>(lanes) + acc_l;
+            const double base_cost = price.plain_cost + static_cast<double>(ml) * lookup_row;
+            if (ml > 0U && base_cost > 0.0) {
+                const double rate = base_tokens / base_cost;
+                if (rate > best_rate) {
+                    best_rate = rate;
+                    best_ml = ml;
+                    best_md = 0U;
+                }
+            }
+            double acc_d = 0.0;
+            for (std::size_t md = 1U; md <= device_settled_.size(); ++md) {
+                acc_d += device_settled_[md - 1U].ewma;
+                const double tokens = base_tokens + acc_d;
+                const double cost = base_cost + device_fixed + static_cast<double>(md) * device_row;
+                if (!(cost > 0.0)) continue;
+                const double rate = tokens / cost;
+                if (rate > best_rate) {
+                    best_rate = rate;
+                    best_ml = ml;
+                    best_md = md;
+                }
             }
         }
 
-        // Admitted top-best_m lanes keep their draft rooms.
-        for (std::size_t i = 0U; i < best_m; ++i) {
-            auto& st = *states[settled_[i].index];
+        const auto admit = [&](std::size_t k) {
+            auto& st = *states[k];
             st.gated_rounds = 0U;
             st.last_was_reprobe = false;
             ++result.admitted;
-        }
+        };
+        for (std::size_t i = 0U; i < best_ml; ++i) admit(lookup_settled_[i].index);
+        for (std::size_t i = 0U; i < best_md; ++i) admit(device_settled_[i].index);
 
-        // Among rejected settled lanes, pick at most one due re-probe (longest-gated first).
         std::size_t reprobe_pick = n;
         std::uint32_t longest_wait = 0U;
-        for (std::size_t i = best_m; i < settled_.size(); ++i) {
-            const std::size_t k = settled_[i].index;
+        const auto consider_reprobe = [&](std::size_t k) {
             const auto& st = *states[k];
-            if (!st.reprobe_due(cfg)) continue;
+            if (!st.reprobe_due(cfg)) return;
             if (reprobe_pick == n || st.gated_rounds > longest_wait ||
                 (st.gated_rounds == longest_wait && k < reprobe_pick)) {
                 reprobe_pick = k;
                 longest_wait = st.gated_rounds;
             }
-        }
+        };
+        for (std::size_t i = best_ml; i < lookup_settled_.size(); ++i) consider_reprobe(lookup_settled_[i].index);
+        for (std::size_t i = best_md; i < device_settled_.size(); ++i) consider_reprobe(device_settled_[i].index);
 
-        for (std::size_t i = best_m; i < settled_.size(); ++i) {
-            const std::size_t k = settled_[i].index;
+        const auto finalize_rejected = [&](std::size_t k) {
             auto& st = *states[k];
             if (k == reprobe_pick) {
                 rooms[k] = 1U;
@@ -236,7 +419,9 @@ public:
                 st.last_was_reprobe = false;
                 ++result.gated;
             }
-        }
+        };
+        for (std::size_t i = best_ml; i < lookup_settled_.size(); ++i) finalize_rejected(lookup_settled_[i].index);
+        for (std::size_t i = best_md; i < device_settled_.size(); ++i) finalize_rejected(device_settled_[i].index);
         return result;
     }
 
@@ -246,6 +431,8 @@ private:
         double ewma = 0.0;
     };
     std::vector<Entry> settled_;
+    std::vector<Entry> lookup_settled_;
+    std::vector<Entry> device_settled_;
 };
 
 }  // namespace strix::serve

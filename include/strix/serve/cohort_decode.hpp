@@ -1414,6 +1414,11 @@ struct CohortConfig {
     // rounds (>= min_lanes) admit drafts only for lanes whose EWMA first-draft acceptance beats the marginal
     // verify + draft cost of an extra row. Scheduling only: emitted IDs are unchanged (EXACT holds).
     SlotDraftGateConfig slot_draft_gate{};
+    // Optional cap on live lanes that may run the paid device drafter (e.g. DSpark/MTP) in non-model, non-wide
+    // cohort device-draft rounds (does not gate block_offers chains). Zero (default) leaves existing behavior
+    // unchanged; when non-zero, lanes above this width still keep their draft rooms for zero-cost lookup/copy
+    // drafts while device drafter proposals are withheld.
+    std::uint32_t device_draft_max_live = 0U;
 };
 
 // Resolve the shared startup override for the largest live cohort that may speculate lane by lane.
