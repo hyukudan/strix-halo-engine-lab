@@ -519,12 +519,12 @@ void test_mtp_default() {
         for (const char* tier : {"fast", "turbo"}) {
             const auto request = rd::scan(cat(cat(kDeploy, kDecodeWork), {"--profile", tier}));
             const auto startup = rd::resolve(request, getter(Env{}), facts);
+            CHECK(startup.wire_bf16_on && startup.wire_bf16_profile && !startup.wire_int8_on);
             if (std::string_view(tier) == "turbo") {
-                CHECK(startup.wire_int8_on && startup.wire_int8_profile && !startup.wire_bf16_on);
                 const auto i8_off = rd::resolve(request, getter(Env{{"STRIX_TP2_WIRE_INT8", "0"}}), facts);
                 CHECK(!i8_off.wire_int8_on && i8_off.wire_bf16_on);
-            } else {
-                CHECK(startup.wire_bf16_on && startup.wire_bf16_profile && !startup.wire_int8_on);
+                const auto i8_on = rd::resolve(request, getter(Env{{"STRIX_TP2_WIRE_INT8", "1"}}), facts);
+                CHECK(i8_on.wire_int8_on && !i8_on.wire_int8_profile && !i8_on.wire_bf16_on);
             }
             const Env exported{{"STRIX_GLM_PF_WIRE_BF16", "1"}};
             const rd::PrefillWork inside{true, 8192, 36864, rd::kTurboPrefillRows, 1, rd::kTurboPrefillGenerated, true};
