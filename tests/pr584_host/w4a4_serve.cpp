@@ -8,6 +8,7 @@
 #include "strix/ds41_attention.hpp"
 #include "strix/exec/arena.hpp"
 #include "strix/ds41_dense_geometry.hpp"
+#include "strix/ds41_expert_tp.hpp"
 #include "strix/ds41_w4a4_cache.hpp"
 #include "strix/hip_ds41_prefill.hpp"
 #include "strix/levers.hpp"
@@ -28,6 +29,7 @@
 #include <utility>
 #ifdef _WIN32
 #include <windows.h>
+#undef small
 #else
 #include <sys/mman.h>
 #endif
@@ -142,6 +144,8 @@ struct StoredMatrix { const std::uint8_t* base; std::size_t expert_bytes, row_by
 struct StoredExperts { StoredMatrix gate, up, down; unsigned gate_up_type, down_type; };
 unsigned searches = 0;
 std::optional<unsigned> traced_base;
+std::optional<std::size_t> expected_down_row_bytes;
+std::optional<unsigned> expected_inter;
 bool fail_next = false;
 std::vector<std::pair<unsigned, unsigned>> ranges;
 void commit_page(void* p) {
@@ -153,6 +157,8 @@ void commit_page(void* p) {
 }
 int enqueue_stream_gguf_steps(StoredExperts w, unsigned experts, unsigned hidden, unsigned inter, bool full,
                               rot::WeightRule, rot::WeightRule, float* table, hipStream_t) {
+    if (expected_down_row_bytes) require(w.down.row_bytes == *expected_down_row_bytes, "wrong down row stride");
+    if (expected_inter) require(inter == *expected_inter, "wrong intermediate width");
     require(pool.contains(table, step_table_floats(experts, hidden, inter, full) * sizeof(float)), "step table overflow");
     ++searches;
     commit_page(table);
@@ -161,6 +167,10 @@ int enqueue_stream_gguf_steps(StoredExperts w, unsigned experts, unsigned hidden
 }
 int enqueue_stream_gguf(StoredExperts w, unsigned experts, unsigned hidden, unsigned inter, bool full, const float* table,
                         std::uint8_t* codes, hipStream_t, rot::WeightRule, rot::WeightRule) {
+    if (expected_down_row_bytes) require(w.down.row_bytes == *expected_down_row_bytes, "wrong down row stride");
+    if (expected_inter) require(inter == *expected_inter, "wrong intermediate width");
+    require(w.down.expert_bytes == std::size_t{hidden} * w.down.row_bytes &&
+            w.gate.expert_bytes == std::size_t{inter} * w.gate.row_bytes, "wrong expert byte stride");
     require(pool.contains(codes, stream_layout(experts, hidden, inter, full).bytes) &&
             pool.contains(table, step_table_floats(experts, hidden, inter, full) * sizeof(float)), "image overflow");
     require(*table == *w.gate.base && *w.gate.base == *w.up.base && *w.up.base == *w.down.base,
@@ -182,7 +192,7 @@ int trace_pass(const unsigned* ids, unsigned n, unsigned cap, Owned owned, csr::
     require(owned.count() == image.experts, "wrong local image extent");
     if (std::exchange(csr::hip::fail_next, false)) *b.status |= kPlanFailed;
     const auto offset = csr::hip::traced_base ? owned.first - *csr::hip::traced_base : 0U;
-    require(*image.gate_up_steps == *image.gate_up_codes && *image.gate_up_codes == *ids + offset, "stale table or code hit");
+    require(*image.gate_up_steps == *image.gate_up_codes && *image.gate_up_codes == ((*ids + offset) & 0xFFU), "stale table or code hit");
     require(n <= cap && b.workspace == reinterpret_cast<std::uint8_t*>(b.plan) + S::plan(cap) &&
             b.workspace + S::workspace(cap, image.hidden, image.intermediate) <= reinterpret_cast<std::uint8_t*>(b.slots),
             "shared scratch overlapped live slots");
@@ -249,8 +259,6 @@ struct Rank {
     hipStream_t stream = nullptr;
     std::array<std::uint8_t, 40> labels{};
     Dev<float> sh_gate, sh_up, streams[2];
-    void* moe_tail = nullptr;
-    std::uint64_t moe_tail_bytes = 0;
     std::unique_ptr<ds41::PrefillMoe> moe;
     std::unique_ptr<w4a4::Routed> w4a4_routed;
     static unsigned prefill_moe_window_cap() { return 16384U; }
@@ -260,7 +268,8 @@ struct Rank {
         ds41::PrefillMoeWeights w;
         w.gate = w.up = w.down = this;
         w.hidden = w4a4::kHidden;
-        w.inter = w4a4::kInter;
+        w.inter = w4a4_inter();
+        w.down_width = expert_tp ? (ds41::expert_tp::half + 255U) / 256U * 256U : 0U;
         return w;
     }
 #include "w4a4_admission.inc"
@@ -1108,6 +1117,197 @@ void load() {
     }
 }
 
+// Exercise expert-TP W4A4 (384 experts x 1152 intermediate rows, dup 420 B down row stride).
+// Verifies Routed receives inter_=1152 and down_row_bytes_=420 (NOT truncated 336 B), and both
+// full and gate/up-only passes address raw slots and expert strides accurately.
+void expert_tp_test() {
+    namespace csr = w4a4::csr;
+    constexpr unsigned experts = 384U, tp_inter = 1152U, l = 4U;
+    constexpr auto gate_row = ds41::block_bytes(ds41::WeightFormat::iq2_xxs) *
+                              (w4a4::kHidden / ds41::super_block_elements);
+    constexpr auto down_row = ds41::expert_tp::down_row_bytes;
+    static_assert(down_row == 420U, "expert-TP dup down row stride must be 420 B (5 Q2_K blocks)");
+    constexpr auto gate_bytes = gate_row * tp_inter;
+    constexpr auto down_bytes = down_row * w4a4::kHidden;
+    for (bool gate_only : {false, true}) {
+        const auto fallback = gate_only ? cache::a8_layers("1-3,36-38,4-19:down").value() : extra;
+        const auto stride = gate_only ? tp_inter : w4a4::kHidden;
+        pool.reset(24U * kGiB, 24U * kGiB, 2U * kMiB);
+        Rank rank;
+        rank.options.expert_tp = true;
+        rank.expert_tp = true;
+        rank.expert_first = 0U;
+        rank.expert_end = experts;
+        rank.plan.expert_split = experts;
+        rank.cache_limit = 0U;
+        csr::hip::expected_down_row_bytes = down_row;
+        csr::hip::expected_inter = tp_inter;
+        Admission a(rank, fallback);
+        require(a.commit() && rank.w4a4_routed, "expert-TP W4A4 admission failed");
+        auto& routed = *rank.w4a4_routed;
+        require(routed.inter() == tp_inter && routed.down_row_bytes() == down_row,
+                "expert-TP Routed did not store inter=1152 and down_row_bytes=420");
+        // Verify rank's image size matches EP's 192 x 2304.
+        require(routed.steps().bytes == cache::allocation_charge(cache::step_table_bytes(192U, w4a4::kHidden, w4a4::kInter) + 256U),
+                "expert-TP step table bytes differ from EP");
+        Dev<std::uint8_t> gate(experts * gate_bytes), up(experts * gate_bytes), down(experts * down_bytes);
+        for (unsigned i = 0; i < experts; ++i) {
+            for (auto* p : {gate.p + i * gate_bytes, up.p + i * gate_bytes, down.p + i * down_bytes}) {
+                csr::hip::commit_page(p);
+                *p = static_cast<std::uint8_t>((i + l) & 0xFFU);
+            }
+        }
+        constexpr unsigned rows = 64U;
+        std::array<unsigned, w4a4::kExperts> ids{};
+        for (unsigned i = 0; i < ids.size(); ++i) ids[i] = (l + i) % w4a4::kExperts;
+        std::vector<std::int8_t> x(rows * w4a4::kHidden);
+        std::vector<float> scale(x.size() / 32U);
+        auto* slots = rank.moe->raw_slots();
+        for (std::size_t s = 0; s < ids.size(); ++s) {
+            auto* marker = slots + s * stride;
+            csr::hip::commit_page(marker);
+            *marker = -1.0F;
+        }
+        csr::hip::ranges.clear();
+        csr::hip::traced_base = 0U;
+        csr::hip::searches = 0U;
+        routed.begin_prompt();
+        routed.run(l, gate.p, up.p, down.p, ids.data(), rows, x.data(), scale.data(), 10.0F, *rank.moe,
+                   nullptr, {}, !gate_only);
+        const auto t = routed.settle(nullptr);
+        require(csr::hip::searches == 1U && t.encodes == 1U, "expert-TP did not search and encode once");
+        for (std::size_t s = 0; s < ids.size(); ++s)
+            require(slots[s * stride] == static_cast<float>(l + ids[s]), "expert-TP raw slot mismatch");
+        // Verify all 384 experts covered.
+        std::sort(csr::hip::ranges.begin(), csr::hip::ranges.end());
+        require(csr::hip::ranges.size() == 1U && csr::hip::ranges[0] == std::pair<unsigned, unsigned>{0U, experts},
+                "expert-TP did not cover [0, 384)");
+        csr::hip::traced_base.reset();
+        csr::hip::expected_down_row_bytes.reset();
+        csr::hip::expected_inter.reset();
+    }
+    // Verify negative control: wrong inter (e.g. 1280) is rejected by Routed constructor.
+    bool rejected = false;
+    try { w4a4::Routed bad(0U, 384U, 40U, 1280U); } catch (const std::invalid_argument&) { rejected = true; }
+    require(rejected, "Routed accepted unsupported inter width");
+
+    // Tight-memory boundary test catching P1-1: TP arena uses down_width=1280 (adds 135 MiB @ 16384 rows).
+    {
+        std::uint64_t exact_need = 0U;
+        {
+            pool.reset(24U * kGiB, 24U * kGiB, 2U * kMiB);
+            Rank rank;
+            rank.options.expert_tp = true;
+            rank.expert_tp = true;
+            rank.expert_first = 0U;
+            rank.expert_end = experts;
+            rank.plan.expert_split = experts;
+            rank.cache_limit = 0U;
+            const auto mask = rank.layers(extra);
+            const auto tp_padded_charge = cache::MoeStorage{}.pending(16384U, w4a4::pass_bytes(16384U, tp_inter),
+                                                                       experts, 6U, w4a4::kHidden, tp_inter, true, 1280U);
+            const auto tp_unpadded_charge = cache::MoeStorage{}.pending(16384U, w4a4::pass_bytes(16384U, tp_inter),
+                                                                         experts, 6U, w4a4::kHidden, tp_inter, true, 0U);
+            require(tp_padded_charge > tp_unpadded_charge, "padded TP charge must exceed unpadded");
+            require(rank.pending_moe_bytes(16384U) == tp_padded_charge,
+                    "Rank::pending_moe_bytes did not charge down_width=1280");
+            cache::Window w;
+            require(rank.check_w4a4(mask, prompt, w).empty() && w.rows == 16384U, "probe TP window failed");
+            exact_need = rank.w4a4_routed->missing_bytes() + rank.pending_shared_bytes() +
+                         w.staging + tp_padded_charge + 16U * rank.w4a4_routed->steps().bytes;
+            pool.host = pool.device = 4U * kGiB + exact_need;
+            Admission fits(rank, extra);
+            require(fits.commit() && rank.moe->chunk_rows() == 16384U &&
+                    pool.peak + fits.w4a4_window.staging + 4U * kGiB <= pool.host,
+                    "tight TP admission consumed UMA floor or missed padded arena");
+        }
+        // One byte short of the padded charge must NOT grant 16384 rows with 16 tables.
+        {
+            pool.reset(4U * kGiB + exact_need - 1U, 4U * kGiB + exact_need - 1U, 2U * kMiB);
+            Rank tight_rank;
+            tight_rank.options.expert_tp = true;
+            tight_rank.expert_tp = true;
+            tight_rank.expert_first = 0U;
+            tight_rank.expert_end = experts;
+            tight_rank.plan.expert_split = experts;
+            tight_rank.cache_limit = 0U;
+            Admission tight(tight_rank, extra);
+            require(tight.w4a4_window.rows < 16384U || tight.w4a4_window.tables < 16U,
+                    "one byte short of padded TP arena still admitted full 16384-row window");
+        }
+    }
+
+    // Rank 1 striping coverage under expert TP (both ranks own [0, 384) at 1152 inter).
+    {
+        pool.reset(24U * kGiB, 24U * kGiB);
+        Rank rank;
+        rank.options.rank = 1U;
+        rank.options.expert_tp = true;
+        rank.expert_tp = true;
+        rank.expert_first = 0U;
+        rank.expert_end = experts;
+        rank.plan.expert_split = experts;
+        for (auto& s : rank.streams) s = Dev<float>(16400U * 4U * w4a4::kHidden);
+        *rank.streams[0].p = 456.0F;
+        Dev<std::uint8_t> gate(experts * gate_bytes), up(experts * gate_bytes), down(experts * down_bytes);
+        for (unsigned i = 0; i < experts; ++i) {
+            for (auto* p : {gate.p + i * gate_bytes, up.p + i * gate_bytes, down.p + i * down_bytes}) {
+                csr::hip::commit_page(p);
+                *p = static_cast<std::uint8_t>((i + l) & 0xFFU);
+            }
+        }
+        csr::hip::expected_down_row_bytes = down_row;
+        csr::hip::expected_inter = tp_inter;
+        pool.host = pool.device = pool.live + 5U * kGiB;
+        Admission a(rank, extra);
+        require(a.commit({threshold, 16384U, 1U}) && a.w4a4_window.stripe > 0U && a.w4a4_window.stripe < experts,
+                "tight TP rank 1 must use expert striping");
+        auto& routed = *rank.w4a4_routed;
+        auto& spare = rank.streams[1];
+        constexpr unsigned rows = 64U;
+        std::array<unsigned, w4a4::kExperts> ids{};
+        for (unsigned i = 0; i < ids.size(); ++i) ids[i] = (l + i) % w4a4::kExperts;
+        std::vector<std::int8_t> x(rows * w4a4::kHidden);
+        std::vector<float> scale(x.size() / 32U);
+        auto* slots = rank.moe->raw_slots();
+        for (std::size_t s = 0; s < ids.size(); ++s) {
+            auto* marker = slots + s * w4a4::kHidden;
+            csr::hip::commit_page(marker);
+            *marker = -1.0F;
+        }
+        csr::hip::ranges.clear();
+        csr::hip::traced_base = 0U;
+        csr::hip::searches = 0U;
+        routed.begin_prompt();
+        routed.run(l, gate.p, up.p, down.p, ids.data(), rows, x.data(), scale.data(), 10.0F, *rank.moe,
+                   nullptr, {spare.p, spare.n}, true);
+        (void)routed.settle(nullptr);
+        require(*rank.streams[0].p == 456.0F, "TP striping clobbered live residual");
+        std::sort(csr::hip::ranges.begin(), csr::hip::ranges.end());
+        unsigned cursor = 0U;
+        for (auto [begin, end] : csr::hip::ranges) {
+            require(begin == cursor && end > begin, "TP striped range gap or overlap");
+            cursor = end;
+        }
+        require(cursor == experts, "TP striping missed tail of 384 experts");
+        csr::hip::traced_base.reset();
+        csr::hip::expected_down_row_bytes.reset();
+        csr::hip::expected_inter.reset();
+    }
+
+    // EP vs TP D1 vote mismatch: non-zero fingerprint + w4a4_vote_word must differ so EP and TP cannot pair.
+    {
+        constexpr std::uint64_t kD1W4a4Vote = 0x5734413444315734ULL;
+        constexpr std::uint64_t kD1W4a4TpVote = 0x5450313135325450ULL;
+        constexpr std::uint64_t kBaseFingerprint = 0x9E3779B97F4A7C15ULL;
+        const std::uint64_t ep_word = kBaseFingerprint ^ kD1W4a4Vote;
+        const std::uint64_t tp_word = kBaseFingerprint ^ kD1W4a4Vote ^ (kD1W4a4TpVote ^ std::uint64_t{tp_inter});
+        const std::uint64_t tp_wrong_width = kBaseFingerprint ^ kD1W4a4Vote ^ (kD1W4a4TpVote ^ std::uint64_t{2304U});
+        require(ep_word != 0U && tp_word != 0U && ep_word != tp_word && tp_word != tp_wrong_width,
+                "EP and TP D1 vote words must be non-zero and distinct");
+    }
+}
+
 int main(int argc, char** argv) {
     try {
         const std::string_view test = argc == 2 ? argv[1] : "";
@@ -1119,7 +1319,8 @@ int main(int argc, char** argv) {
         else if (test == "projections") projections();
         else if (test == "incumbent") policy(0U);
         else if (test == "load") load();
-        else throw std::invalid_argument("expected fit, pressure, reuse, startup, stripes, projections, incumbent or load");
+        else if (test == "expert-tp") expert_tp_test();
+        else throw std::invalid_argument("expected fit, pressure, reuse, startup, stripes, projections, incumbent, load or expert-tp");
         pool.reset(0, 0);
         return 0;
     } catch (const std::exception& e) {

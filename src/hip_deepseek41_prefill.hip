@@ -1284,6 +1284,10 @@ struct DevicePrefill::Impl : LayerTemps {
         return std::make_unique<ds41::PrefillMoe>(w, c.num_experts_per_tok, c.n_routed_experts,
             expert_tp ? c.n_routed_experts : plan.expert_split, rows, expert_first, expert_end, prefix, external_moe_only, moe_tail, moe_tail_bytes);
     }
+    [[nodiscard]] unsigned w4a4_inter() const noexcept { return expert_tp ? ds41::expert_tp::half : w4a4::kInter; }
+    [[nodiscard]] unsigned w4a4_down_width() const noexcept {
+        return expert_tp ? (ds41::expert_tp::half + 255U) / 256U * 256U : 0U;
+    }
     [[nodiscard]] ds41::w4a4_cache::MoeStorage moe_storage() const {
         if (!moe || !moe_persist) return {};
         return {moe->chunk_rows(), moe->slot_workspace_bytes(), moe->has_joint()};
@@ -1293,7 +1297,7 @@ struct DevicePrefill::Impl : LayerTemps {
         if (!w4a4_routed) return;
         w4a4_routed->release(stream, keep_steps);
         if (moe && moe->slot_workspace_bytes() > ds41::prefill_moe_layout(moe->chunk_rows(), w4a4::kTopK,
-                expert_end - expert_first, w4a4::kHidden, w4a4::kInter, 0U).o_raw)
+                expert_end - expert_first, w4a4::kHidden, w4a4_inter(), 0U).o_raw)
             moe.reset();  // return an enlarged workspace too, after the stream wait
     }
     // A readable host snapshot and a positive integrated-device query are
@@ -1320,15 +1324,17 @@ struct DevicePrefill::Impl : LayerTemps {
         return 2U * kSharedCharge;
     }
     [[nodiscard]] std::uint64_t pending_moe_bytes(unsigned rows) const {
-        return moe_storage().pending(rows, w4a4::pass_bytes(rows), expert_end - expert_first,
-                                     w4a4::kTopK, w4a4::kHidden, w4a4::kInter, distributed() && options.row_split);
+        const unsigned inter = w4a4_inter();
+        return moe_storage().pending(rows, w4a4::pass_bytes(rows, inter), expert_end - expert_first,
+                                     w4a4::kTopK, w4a4::kHidden, inter, distributed() && options.row_split,
+                                     w4a4_down_width());
     }
     [[nodiscard]] std::string check_w4a4(const std::vector<std::uint8_t>& mask, unsigned prompt_rows,
                                          ds41::w4a4_cache::Window& window, bool allow_trim = true) {
         namespace cache = ds41::w4a4_cache;
         const auto bits = cache::layer_bits(mask);
         if (!bits) return cache::kNoLayers;
-        if (!w4a4_routed) w4a4_routed = std::make_unique<w4a4::Routed>(expert_first, expert_end, model.config.num_hidden_layers);
+        if (!w4a4_routed) w4a4_routed = std::make_unique<w4a4::Routed>(expert_first, expert_end, model.config.num_hidden_layers, w4a4_inter());
         w4a4_routed->select(bits, cache::down_a8_bits(mask), stream);
         const auto widest = w4a4_capacity(prompt_rows);
         const auto steps = w4a4_routed->steps();
@@ -1388,8 +1394,9 @@ struct DevicePrefill::Impl : LayerTemps {
             // cannot repeat because it enters with no MoE allocation.
             const auto held = moe->scratch_bytes() + (moe->has_joint()
                 ? ds41::prefill_joint_layout(moe->chunk_rows(), w4a4::kTopK, w4a4::kHidden).bytes : 0U);
-            const auto cold = cache::MoeStorage{}.pending(chunk, w4a4::pass_bytes(chunk), expert_end - expert_first,
-                w4a4::kTopK, w4a4::kHidden, w4a4::kInter, distributed() && options.row_split);
+            const unsigned inter = w4a4_inter();
+            const auto cold = cache::MoeStorage{}.pending(chunk, w4a4::pass_bytes(chunk, inter), expert_end - expert_first,
+                w4a4::kTopK, w4a4::kHidden, inter, distributed() && options.row_split, w4a4_down_width());
             const auto need = mem->reserve() + tight + steps.cost(0U) + cold;
             const auto free = mem->host.ok ? std::min(mem->device_free, mem->host.available) : mem->device_free;
             if (need <= held || need - held <= free) {
@@ -1442,10 +1449,11 @@ struct DevicePrefill::Impl : LayerTemps {
             });
             if (moe_persist) {
                 std::unique_ptr<ds41::PrefillMoe> next;
-                if (!moe_storage().covers(rows, w4a4::pass_bytes(rows))) {
+                const unsigned inter = w4a4_inter();
+                if (!moe_storage().covers(rows, w4a4::pass_bytes(rows, inter))) {
                     if (moe) check(hipStreamSynchronize(stream), "w4a4 MoE workspace");
                     require_room(pending_moe_bytes(rows), "memory changed before MoE workspace");
-                    next = make_moe_scratch(moe_weights(0U), rows, w4a4::pass_bytes(rows));
+                    next = make_moe_scratch(moe_weights(0U), rows, w4a4::pass_bytes(rows, inter));
                 }
                 auto& moe_arena = next ? *next : *moe;
                 if (distributed() && options.row_split && !moe_arena.has_joint()) {
@@ -1493,7 +1501,7 @@ struct DevicePrefill::Impl : LayerTemps {
         const auto& c = model.config;
         for (std::uint32_t l = 0; l < options.layers; ++l)
             if (const char* why = w4a4::layer_reason(l, static_cast<std::uint32_t>(c.num_experts_per_tok), static_cast<std::uint32_t>(c.n_routed_experts),
-                                                     static_cast<std::uint32_t>(c.hidden_size), static_cast<std::uint32_t>(c.moe_intermediate_size));
+                                                     static_cast<std::uint32_t>(c.hidden_size), w4a4_inter());
                 why != nullptr && why[0] != 0)
                 return why;
         // The run's own mask rule (layer_mask) at the widest rows a fresh prompt gives each layer and the run's row
@@ -2774,7 +2782,12 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
     constexpr std::uint64_t kD1W4a4Vote = 0x5734413444315734ULL;
     // The weight rule enters the same word: a pair whose ranks name different rules has no paired D1.
     constexpr std::uint64_t kD1W4a4S16Vote = 0x5331364D53453136ULL;
-    const std::uint64_t w4a4_vote_word = d1_w4a4 ? kD1W4a4Vote ^ (ds41::w4a4_cache::weight_s16() ? kD1W4a4S16Vote : 0U) : 0U;
+    // Expert-TP partition and local intermediate width enter the same word: EP and TP (1152) are distinct numerical identities.
+    constexpr std::uint64_t kD1W4a4TpVote = 0x5450313135325450ULL;
+    const std::uint64_t w4a4_vote_word =
+        d1_w4a4 ? kD1W4a4Vote ^ (ds41::w4a4_cache::weight_s16() ? kD1W4a4S16Vote : 0U) ^
+                      (m.expert_tp ? (kD1W4a4TpVote ^ std::uint64_t{m.w4a4_inter()}) : 0U)
+                : 0U;
     using Vote = ds41::w4a4_cache::Vote;
     Vote w4a4_vote;
     if (local && d1_w4a4 && w4a4_memory.empty())
@@ -2858,7 +2871,7 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
 
     // The change is sequence-local. Explicit arms, group passes, continuations and later requests keep their own options.
     D1OptionsScope restore(m.options);
-    std::string route = w4a4_pair ? "d1+w4a4" : "d1";
+    std::string route = w4a4_pair ? (m.expert_tp ? "d1+w4a4+tp-i" + std::to_string(m.w4a4_inter()) : std::string("d1+w4a4")) : std::string("d1");
     if (w4a4_pair) std::fprintf(stderr, "deepseek41 D1: STRIX_MOE_EXPERT_GEMM=w4a4 (explicit, ungated): D1 + W4A4 routed experts on the A4 layers\n");
     if (const auto bound = pair_defaults::resolved_replay_rows(*resolution); !pieces && replay && bound != 0U && !prefix.resume && m.snap_next.empty()) {
         std::fprintf(stderr, "%s\n", replay->ladder.c_str());
@@ -5645,7 +5658,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 const bool admitted_w4a4 = w4a4_run == nullptr;
                 if (admitted_w4a4) desired_rows = m.w4a4_routed->window();
                 const auto make_moe = [&](std::uint32_t rows) {
-                    return m.make_moe_scratch(w, rows, admitted_w4a4 ? w4a4::pass_bytes(rows) : 0U);
+                    return m.make_moe_scratch(w, rows, admitted_w4a4 ? w4a4::pass_bytes(rows, m.w4a4_inter()) : 0U);
                 };
                 std::unique_ptr<ds41::PrefillMoe> layer_moe;
                 auto& scratch = m.moe_persist ? m.moe : layer_moe;
@@ -5701,7 +5714,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 // table is made on its first pass. A full image serves every piece, or the inactive residual holds one
                 // expert range at a time. The status survives all pieces and is read after the prompt (settle).
                 const char* w4a4_decline = w4a4_run;
-                if (w4a4_decline == nullptr) w4a4_decline = w4a4::layer_reason(layer, K, c.n_routed_experts, H, I);
+                if (w4a4_decline == nullptr) w4a4_decline = w4a4::layer_reason(layer, K, c.n_routed_experts, H, m.w4a4_inter());
                 w4a4::decline_once(w4a4_decline);
                 // below the row threshold (or not admitted) the layer keeps the A8 route: no step table, no encode
                 const bool use_w4a4 = w4a4_decline == nullptr && m.w4a4_routed != nullptr && layer < w4a4_layer.size() && w4a4_layer[layer] != 0U;
@@ -6435,6 +6448,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             result.w4a4_layers = on;
             result.w4a4_mask = ds41::w4a4_cache::layer_bits(w4a4_layer);
             const auto down_a8 = ds41::w4a4_cache::down_a8_bits(w4a4_layer);
+            result.w4a4_down_mask = down_a8;
             const auto a8 = ::strix::fast_profile::layer_ranges(m.options.layers, [&](unsigned l) { return !w4a4_layer[l]; });
             // cached_layers: this run's layers with resident codes; cache_hits: those that needed no encode this run
             std::fprintf(stderr, "ds41 w4a4 summary: layers_w4a4=%u layers_a8=%u encodes=%u encode_ms=%.1f steps_ms=%.1f min_rows=%u mc=%u rows=%u "

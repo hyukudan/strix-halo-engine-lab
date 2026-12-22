@@ -22,7 +22,7 @@ namespace strix::deepseek41::quality {
 // m16_sh_eng_fast3_w4a4: D1 through the voted two-rank route (DevicePrefill::run_full_prompt) instead of the explicit
 // options of m16_sh_eng_fast3. Its request is the incumbent (exact) options and the route applies D1 itself; with
 // STRIX_MOE_EXPERT_GEMM=w4a4 both ranks also vote the W4A4 routed experts of the A4 layers (the only way two ranks run
-// W4A4). The runner requires the route "d1+w4a4" with at least one W4A4 layer, and refuses the arm in gate mode.
+// W4A4). The runner requires the route "d1+w4a4" with at least one W4A4 layer (including in gate mode).
 inline constexpr std::string_view kVotedD1W4a4Arm = "m16_sh_eng_fast3_w4a4";
 inline bool arm_voted_route(std::string_view label) { return label == kVotedD1W4a4Arm; }
 
