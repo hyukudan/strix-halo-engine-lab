@@ -1457,8 +1457,12 @@ int main(int argc, char **argv) try {
         if (mtp_k == 0 || !fast_model.has_mtp()) {
             for (unsigned step = 1; step < count; ++step) {
                 if (next == stop) break;
-                fast_model.forward_token(next);
-                next = fast_model.select_next();
+                if (fast_model.cuda_graphs_enabled()) {
+                    next = fast_model.forward_token_and_select(next);
+                } else {
+                    fast_model.forward_token(next);
+                    next = fast_model.select_next();
+                }
                 output.push_back(next);
             }
         } else {
@@ -1526,6 +1530,7 @@ int main(int argc, char **argv) try {
                       << " s (" << (dec_sec > 0 && gen_n ? double(gen_n) / dec_sec : 0.0) << " tok/s, " << gen_n
                       << " steps after 1st)\n";
             std::cerr << "path cuda-fast-bf16-ts prefill_chunk " << prefill_chunk
+                      << " cuda_graphs " << fast_model.graphs_captured() << "/" << fast_model.graphs_replayed()
                       << " ragged_layers " << ts_slot_offset << " mtp_k " << mtp_k << "\n";
             if (mtp_k > 0) {
                 std::cerr << "MTP rounds " << mtp_rounds << " drafted " << mtp_drafted

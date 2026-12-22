@@ -438,6 +438,34 @@ class GatedBank {
         checked(s_enq);
         checked(s_end);
     }
+    void begin_pass_host(unsigned active_layers = 0) {
+        Wait wait{*this};
+        auto c = ctx.get();
+        const unsigned n = static_cast<unsigned>(rows.size());
+        std::fill(rows.begin(), rows.end(), 0);
+        const unsigned lim = (active_layers == 0 || active_layers >= n) ? n : active_layers;
+        for (unsigned i = 0; i < lim; ++i)
+            rows[i] = 1;
+        gate.join_rows();
+        checked(ts_begin(c, rows.data(), int(rows.size())));
+        std::fill(rows.begin(), rows.end(), 0);
+        open = true;
+    }
+    void enqueue_begin_pass(Queue stream) {
+        checked(ts_dg_enqueue_begin(ctx.get(), stream));
+    }
+    void enqueue_end_pass(Queue stream) {
+        checked(ts_dg_enqueue_end(ctx.get(), stream));
+    }
+    void end_pass_host() {
+        if (!std::exchange(open, false))
+            return;
+        gate.join_rows();
+        const auto s_end = ts_end(ctx.get());
+        local.reset();
+        g = -1;
+        checked(s_end);
+    }
     void abort_pass(Queue stream) noexcept {
         if (!std::exchange(open, false))
             return;
