@@ -1073,6 +1073,7 @@ public:
             ledger.scratch[0].fixed = strix::deepseek41::sched::prefill_piece_bytes(o.max_rows, a.context, o.row_split);
         }
         prefill_ = std::make_unique<strix::deepseek41::DevicePrefill>(a.model, o);
+        max_rows_ = o.max_rows;
         if (a.prefix_cache_mb != 0U) {
             // The configured size or a startup error that names the holder: never a smaller or an empty cache
             // (a zero budget made every capture vote decline on both ranks with only a bypass line to show for it).
@@ -1653,7 +1654,8 @@ public:
     // Cohort retention owns a complete lane, including any subsequently decoded rows.
     // Its caller advances to the next attention window before handing the suffix back.
     PrefillOutcome continue_slot(std::uint32_t slot, const std::vector<std::uint32_t>& history,
-                                 std::span<const std::uint32_t> tokens, std::vector<float>& scores, bool reusable_d1) {
+                                 std::span<const std::uint32_t> tokens, std::vector<float>& scores, bool reusable_d1,
+                                 const std::function<void()>& on_piece = {}) {
         namespace ds = strix::deepseek41;
         namespace pd = ds::pair_defaults;
         auto st = fwd_.export_state(slot);
@@ -1663,9 +1665,22 @@ public:
         auto prompt = std::move(st.tokens);
         prompt.insert(prompt.end(), tokens.begin(), tokens.end());
         const auto total = static_cast<std::uint32_t>(prompt.size());
+        const auto max_rows = max_rows_ != 0U ? max_rows_ : std::min(a_.prefill_rows, a_.context);
         const bool pinned = reusable_d1 && pd::served_d1_prefix(pd::whole_prompt_band(pd::profile_resolution()),
-            total, std::min(a_.prefill_rows, a_.context), BatchForward::max_rows, true, 0U, !a_.session_dir.empty());
-        auto r = pinned ? prefill_->run_full_prompt(prompt, {}, {BatchForward::max_rows, st.position}) : prefill_->extend(tokens);
+            total, max_rows, BatchForward::max_rows, true, 0U, !a_.session_dir.empty());
+        ds::PrefillResult r;
+        if (pinned) {
+            r = prefill_->run_full_prompt(prompt, {}, {BatchForward::max_rows, st.position});
+        } else {
+            prefill_->set_prompt_rows(total);
+            const auto ends = ds::plan_prefill_pieces(st.position, 0U, total, max_rows, max_rows, kMinRows);
+            auto at = st.position;
+            for (const auto end : ends) {
+                r = prefill_->extend(tokens.subspan(at - st.position, end - at));
+                at = end;
+                if (on_piece) on_piece();
+            }
+        }
         auto out = prefill_->export_state();
         out.tokens = std::move(prompt);
         out.next_token = r.next_token;
@@ -1775,6 +1790,7 @@ private:
     double disk_seconds_ = 0.0;
     std::vector<std::vector<std::uint32_t>> hist_;  // per slot: the tokens of positions [0, position)
     std::vector<std::uint32_t> last_out_;           // per slot: the greedy token of its last row
+    std::uint32_t max_rows_ = 0;                    // prefill_'s configured row limit per run/extend call
     std::uint32_t moe_chunk_rows_ = 0;              // phase B tasks' MoE chunk (STRIX_DS41_SERVE_SCHED_MOE_CHUNK)
 };
 
@@ -5233,7 +5249,8 @@ struct CohortEngineOps {
         }
         if (used < tokens.size()) {
             const auto rest = tokens.subspan(used);
-            const auto out = device.continue_slot(slot, h, rest, logits.prompt(), d1_prefix.at(slot));
+            const auto out = device.continue_slot(slot, h, rest, logits.prompt(), d1_prefix.at(slot),
+                                                  [this] { dog.progress(); });
             d1_prefix.at(slot) = out.reusable_d1;
             d1_nonreusable.at(slot) = out.d1 && !out.reusable_d1;
             if (!out.route.empty())
