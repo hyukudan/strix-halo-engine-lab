@@ -1840,6 +1840,26 @@ int main() {
         }
         for (const std::uint32_t n : {2U, 8U}) run_group_pair(n);
         for (const std::uint32_t n : {2U, 4U, 8U, 16U}) run_group_pair(n, true);
+        {   // Distinct grouped-prefill decline reasons.
+            struct ReasonEngine : GroupEngine {
+                using GroupEngine::GroupEngine;
+                unsigned pipeline = 2U;
+                [[nodiscard]] unsigned prefill_pipeline() const { return pipeline; }
+            };
+            ReasonEngine re(4U, 128U);
+            re.supported = false;
+            gs::CohortDecoderConfig media_cfg{4U, 128U, true};
+            media_cfg.media = true;
+            gs::GlmCohortDecoder<ReasonEngine> media_dec(re, media_cfg);
+            check(media_dec.prefill_group_capacity().reason == "glm-group-media", "group decline reason: media");
+            gs::GlmCohortDecoder<ReasonEngine> no_mtp_dec(re, {4U, 128U, false});
+            check(no_mtp_dec.prefill_group_capacity().reason == "glm-group-no-mtp", "group decline reason: no-mtp");
+            gs::GlmCohortDecoder<ReasonEngine> p2_dec(re, {4U, 128U, true});
+            check(p2_dec.prefill_group_capacity().reason == "glm-group-pipeline-2", "group decline reason: pipeline-2");
+            re.pipeline = 1U;
+            gs::GlmCohortDecoder<ReasonEngine> unsup_dec(re, {4U, 128U, true});
+            check(unsup_dec.prefill_group_capacity().reason == "glm-group-engine-unsupported", "group decline reason: engine-unsupported");
+        }
         for (const std::uint32_t n : {1U, 4U, 8U}) {
             const auto local = run_pair(n, 3U);
             const auto flush = run_pair(n, 3U, false);

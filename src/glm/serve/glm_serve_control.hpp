@@ -52,7 +52,7 @@ inline constexpr std::uint32_t kPrefillSample = 128U;  // final prefill chunk (p
 // rows, width, axes; checked before any allocation), then the bytes as 32-bit words. The follower re-interns the rows
 // and remaps the ids to its own handles.
 inline constexpr std::uint32_t kPrefillEmbeds = 256U;
-inline constexpr std::uint32_t kPrefillTurbo = 512U;  // every piece of one fresh MTP prompt, negotiated in hello
+inline constexpr std::uint32_t kPrefillTurbo = 512U;  // every piece of one fresh prompt, negotiated in hello
 // Each independent prefill pass processes one prompt. Reserved slots and lanes
 // decoding between pieces contribute no rows to the prefill execution key.
 inline constexpr std::uint32_t kPromptPrefillLanes = 1U;
@@ -415,6 +415,7 @@ public:
             if (!m.empty()) throw ProtocolError("hello mismatch between the ranks: " + m);
         });
         wmma_agreed_ = (c.pflags & peer.pflags & kHelloTurboPrefillVote) != 0;
+        wmma_mtp_ = mine.mtp != 0U;
         if (turbo_prefill) *turbo_prefill = wmma_agreed_;
         return (c.pflags & peer.pflags & kHelloSamplingVote) != 0;
     }
@@ -433,8 +434,9 @@ public:
             return;
         }
         constexpr auto allowed = kPrefillMtp | kPrefillLast | kPrefillTurbo | kPrefillUnits | kPrefillStart;
-        if (!wmma_agreed_ || !(c.pflags & kPrefillMtp) || (c.pflags & ~allowed) || (start && !units))
-            throw ProtocolError("control channel: WMMA requires an agreed native MTP prefill");
+        const bool mtp = (c.pflags & kPrefillMtp) != 0U;
+        if (!wmma_agreed_ || (c.pflags & ~allowed) || (start && !units) || (!mtp && units) || (mtp != wmma_mtp_))
+            throw ProtocolError("control channel: WMMA requires an agreed native prefill");
         if (fresh) {
             if (!(c.resets & (1U << c.pslot))) throw ProtocolError("control channel: WMMA requires a fresh slot");
         } else if (wmma_slot_ != c.pslot || wmma_next_ != c.ppos || units != wmma_units_ || start || c.resets) {
@@ -472,7 +474,7 @@ private:
     Wire wire_;
     FailureNotice notify_;
     bool notified_ = false;
-    bool wmma_agreed_ = false, wmma_units_ = false;
+    bool wmma_agreed_ = false, wmma_mtp_ = false, wmma_units_ = false;
     std::uint32_t wmma_slot_ = ~0U;
     std::uint64_t wmma_next_ = 0;
     strix::pair::Lockstep lock_;

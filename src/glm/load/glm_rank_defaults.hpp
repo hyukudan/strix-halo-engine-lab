@@ -428,6 +428,7 @@ struct PrefillWork {
     std::string_view product{};
     strix::profile::LadderScope scope{};
     bool promotion_only = false;
+    bool mtp = true;
 };
 
 // Whether a GLM run spells the promotion key: a sealed pf_wmma promotion row, or STRIX_PROMOTION_KEY=1 (the captures
@@ -503,7 +504,7 @@ inline std::optional<strix::profile::Resolution> resolve_product(const Request& 
     if (inputs.backend.empty()) inputs.backend = std::string(kWireStartupBackend);
     if (inputs.startup_device.empty() && r.world == 2)
         inputs.startup_device = r.startup_device.empty() ? std::string(kWireStartupDevice) : r.startup_device;
-    const auto settings = prefill_settings(work.link, work.routed_scratch);
+    const auto settings = prefill_settings(work.link, work.routed_scratch, work.mtp);
     const auto workload = prefill_workload(work);
     // Historical band receipts bind a compatibility key for this execution. Only supply that key for the measured
     // chunk; otherwise binding it would qualify an unmeasured chunk merely because its prompt lies in the band.
@@ -590,12 +591,29 @@ inline std::optional<strix::profile::Resolution> resolve_product(const Request& 
 // --allow-pending keeps that workload: the shared benchmark arm opens FAST cells only, and the FAST column proposes no
 // other prefill arithmetic (fast_column_prefill_is_bundle), so the rows still decide each prompt and the provisional
 // long band opens the same bundle (resolve_product keeps the benchmark cell there and nowhere else).
+inline bool plain_lossy_prefill(const Effective& e) noexcept {
+    return e.mtp_spec.value == "0" && e.mtp.value == "0" && e.spec.value == "0";
+}
+
+inline PrefillWork key_prefill_work(const Effective& e, PrefillWork work) noexcept {
+    if (plain_lossy_prefill(e)) work.mtp = false;
+    return work;
+}
+
+// CLI admission for the measured pair prefill regime: MTP runs require mtp_spec_on; plain runs require
+// !mtp_spec_on with the resolved plain-only state (so a post-resolve fallback of mtp_spec_on never keys as -mtp-).
+inline bool cli_measured_prefill_admitted(bool startup_handshake, bool mtp_spec_on, const Effective& e,
+                                          bool measured_layout, bool embeds_empty, bool bitcalc_empty) noexcept {
+    const bool mode_ok = mtp_spec_on ? e.mtp_spec.value == "1" : plain_lossy_prefill(e);
+    return startup_handshake && mode_ok && measured_layout && embeds_empty && bitcalc_empty;
+}
+
 inline bool ordinary_lossy_prefill(const Request& r, const Effective& e) {
     return (r.product.profile == strix::profile::Name::fast || r.product.profile == strix::profile::Name::turbo) &&
         !e.baseline && r.world == 2 && r.xch == "comm" && r.decode && !r.reference_gate &&
         !r.mem_plan && r.idcheck == 0 && e.prefill == "gemv" && e.identity.value == "r1b" &&
-        e.mtp_spec.value == "1" && e.decode_xch.value == "xfer" && e.kmax == 3 && e.adaptive &&
-        !e.kv_shard && !e.kv_shard_auto;
+        (e.mtp_spec.value == "1" || plain_lossy_prefill(e)) && e.decode_xch.value == "xfer" &&
+        e.kmax == 3 && e.adaptive && !e.kv_shard && !e.kv_shard_auto;
 }
 
 inline bool measured_prefill_switches(const Effective& e, const EnvGet& env) {
@@ -632,7 +650,7 @@ inline bool select_prefill_wmma(const Request& r, const Effective& e, const EnvG
     if (!work.pair_ready || !ordinary_lossy_prefill(r, e) || !measured_prefill_switches(e, env) ||
         work.prompt < kPrefillMinPrompt || work.rows == 0U || work.lanes == 0U)
         return false;
-    const auto product = resolve_product(r, env, e.baseline, work);
+    const auto product = resolve_product(r, env, e.baseline, key_prefill_work(e, work));
     const auto* wmma = product->find("pf_wmma");
     using strix::profile::Status;
     const bool admitted = wmma->status == Status::set || wmma->status == Status::explicit_env ||
@@ -845,7 +863,7 @@ inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& 
     e.spec_arbiter = arbiter == "1";
     e.world = r.world;
     resolve_sampled_mtp(e, env);
-    if (select_prefill_wmma(r, e, env, work)) e.product = resolve_product(r, env, e.baseline, work);
+    if (select_prefill_wmma(r, e, env, work)) e.product = resolve_product(r, env, e.baseline, key_prefill_work(e, work));
     // BF16 prefill wire (docs/engine/prefill/glm-wire-bf16.md). FAST and TURBO select it through the startup row of the
     // ladder (resolve_product names the backend and the pair device). Its route is the unsharded TP2 sequence-parallel
     // gemv prefill: elsewhere the tier default declines to the FP32 messages, and an explicit 1 is refused. EXACT, 0

@@ -1158,14 +1158,16 @@ int main(int argc, char** argv) {
                 if (peer != mine) throw std::runtime_error("prefill timer barrier: peer at prompt " + std::to_string(peer));
                 std::printf("rank %u prefill timer barrier: waited %.3f s for the peer\n", opt.rank, secs(tb, Clock::now()));
             }
-            const bool measured_prefill = startup_handshake && mtp_spec_on &&
-                rd::measured_prefill_layout(eng.prefill_pipeline()) && embed_splice.empty() && bitcalc_cases.empty();
+            const bool measured_prefill = rd::cli_measured_prefill_admitted(
+                startup_handshake, mtp_spec_on, eff, rd::measured_prefill_layout(eng.prefill_pipeline()),
+                embed_splice.empty(), bitcalc_cases.empty());
             auto work = rd::single_lane_prefill(measured_prefill && turbo_prefill_pair,
                 toks.size(), opt.capacity, opt.max_rows, decode_n, rd::routed_prefill_scratch(), pair_link);
+            work.mtp = mtp_spec_on && !rd::plain_lossy_prefill(eff);
             rd::apply_promotion_scope(work, promotion);
             if (promotion_capture && measured_prefill && measured_prefill_pair) {
                 // Capture the physical execution even when the score tap or an explicit arm bypasses ladder selection.
-                const auto key = rd::prefill_promotion_execution(work, rd::prefill_settings(work.link, work.routed_scratch));
+                const auto key = rd::prefill_promotion_execution(work, rd::prefill_settings(work.link, work.routed_scratch, work.mtp));
                 if (!key.empty())
                     std::fprintf(stderr, "rank %u glm prefill promotion execution: %s\n", opt.rank, key.c_str());
             }

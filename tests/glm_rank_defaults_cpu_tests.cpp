@@ -543,6 +543,18 @@ void test_mtp_default() {
         CHECK(!band("fast", w));
         CHECK(!band("fast", prompt(8192), {"--baseline"}));
         CHECK(!band("fast", prompt(8192), {}, {{"STRIX_GLM_PF_WMMA", "0"}}));
+        // Plain-only decode (--mtp-spec 0 -> mtp_spec=0, mtp=0, spec=0): FAST band rows admit it on their own
+        // -plain- key, while the literal MTP 31K TURBO receipt and mixed (--mtp-spec 0 --mtp 1) decline.
+        CHECK(rd::prefill_settings(rd::kMeasuredPrefillLayouts[0], true, false) == rd::kTurboPlainPrefillSettings);
+        CHECK(rd::prefill_settings(rd::kMeasuredPrefillLayouts[0], false, false) == rd::kFullScratchPlainPrefillSettings);
+        CHECK(rd::kTurboPlainPrefillSettings != rd::kTurboPrefillSettings);
+        CHECK(band("fast", prompt(1024), {"--mtp-spec", "0"}));
+        CHECK(band("fast", prompt(8192), {"--mtp-spec", "0"}));
+        CHECK(band("turbo", prompt(8192), {"--mtp-spec", "0"}));
+        CHECK(!band("turbo", prompt(31258), {"--mtp-spec", "0"}));
+        CHECK(!band("fast", prompt(8192), {"--mtp-spec", "0"}, {{"STRIX_GLM_PF_WMMA", "0"}}));
+        CHECK(!band("exact", prompt(8192), {"--mtp-spec", "0"}));
+        CHECK(!band("fast", prompt(8192), {"--mtp-spec", "0", "--mtp", "1"}));
         // Kernel admission is distinct from automatic qualification: explicit WMMA can run longer/multi-lane
         // workloads without pretending the 8K C1 receipt qualifies them. EXACT and each opt-out still win.
         for (const auto length : {16384U, 32768U, 65536U}) {

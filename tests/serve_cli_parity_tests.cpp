@@ -727,6 +727,23 @@ void glm() {
     check(!rd::select_prefill_wmma(c1_turbo, c1_turbo_config, none,
               rd::serve_prefill_work(true, true, 31258, 36864, 8192, 64, true)),
           "GLM serve does not select the CLI-only 32K TURBO receipt");
+    // Plain-only (--mtp-spec 0): CLI and serve match inside the FAST band and both decline the literal MTP 32K receipt.
+    const auto c1_plain_rank = rd::scan(rd::cli_request_args({"--world", "2", "--profile", "turbo", "--mtp-spec", "0"}));
+    const auto c1_plain_cli = rd::resolve(c1_plain_rank, none, complete);
+    const auto c1_plain_srv = rd::scan(rd::serve_request_args({"--world", "2", "--profile", "turbo", "--mtp-spec", "0"}, true));
+    const auto c1_plain_serve = rd::resolve(c1_plain_srv, none, complete);
+    check(rd::cli_measured_prefill_admitted(true, true, c1_cli_config, true, true, true) &&
+          rd::cli_measured_prefill_admitted(true, false, c1_plain_cli, true, true, true) &&
+          !rd::cli_measured_prefill_admitted(true, false, c1_cli_config, true, true, true),
+          "CLI admission accepts MTP and plain-only states, and declines a post-resolve MTP fallback");
+    check(rd::select_prefill_wmma(c1_plain_rank, c1_plain_cli, none, cli_prompt) &&
+          rd::select_prefill_wmma(c1_plain_srv, c1_plain_serve, none, serve_prompt),
+          "GLM plain-only TURBO selection matches between CLI and serve inside the FAST band");
+    check(!rd::select_prefill_wmma(c1_plain_rank, c1_plain_cli, none,
+              rd::single_lane_prefill(true, 31258, 36864, 8192, 64)) &&
+          !rd::select_prefill_wmma(c1_plain_srv, c1_plain_serve, none,
+              rd::serve_prefill_work(true, true, 31258, 36864, 8192, 64, true)),
+          "GLM plain-only TURBO declines the literal MTP 32K receipt on both CLI and serve");
     // The served prompt gate is the FAST band row's own upper edge (data), not a literal: today 8,192.
     static_assert(rd::kPrefillBandMaxPrompt == 8192, "GLM FAST pf_wmma band edge (gate v2 windows of 8,192 tokens)");
     const auto at_edge = rd::serve_prefill_work(true, true, rd::kPrefillBandMaxPrompt, 36864, 8192, 64, true);
