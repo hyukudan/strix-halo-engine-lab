@@ -993,6 +993,13 @@ if(BUILD_TESTING)
     add_test(NAME strix-moe-exact-plan-tests COMMAND strix-moe-exact-plan-tests)
     set_tests_properties(strix-moe-exact-plan-tests PROPERTIES LABELS "cpu;moe")
 
+    add_executable(strix-moe-core-wide-plan-tests tests/moe_core_wide_plan_tests.cpp)
+    target_include_directories(strix-moe-core-wide-plan-tests PRIVATE src)
+    target_compile_features(strix-moe-core-wide-plan-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-moe-core-wide-plan-tests)
+    add_test(NAME strix-moe-core-wide-plan-tests COMMAND strix-moe-core-wide-plan-tests)
+    set_tests_properties(strix-moe-core-wide-plan-tests PROPERTIES LABELS "cpu;moe")
+
     add_executable(strix-exact-reduce-contract-tests tests/exact_reduce_contract_tests.cpp)
     target_compile_features(strix-exact-reduce-contract-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-exact-reduce-contract-tests)
