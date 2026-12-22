@@ -6106,7 +6106,15 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
     if (!a.native_experts.empty() && !explicit_prefill_rows) a.prefill_rows_auto = true;
 #endif
     if (a.model.empty()) throw std::invalid_argument("usage: strix-deepseek41-serve MODEL.gguf --rank R --transport T | --group-manifest FILE | --describe-json | --deploy FILE|auto [--deploy-check]");
-    if (!a.manifest.empty()) apply_manifest(a);
+    if (!a.manifest.empty()) {
+        const std::uint32_t slots_before_manifest = a.slots;
+        apply_manifest(a);
+        if (slots_before_manifest != 1U && a.slots == 1U && !a.native_experts.empty() &&
+            !a.dspark.empty() && !a.hybrid_proposer && a.dspark_window.empty()) {
+            a.dspark.clear();
+            std::fprintf(stderr, "serve DSpark off (manifest --slots 1 with --native-experts: drafter memory evicts disk-tiered experts; pass --dspark to force)\n");
+        }
+    }
     if (a.transport == "single") a.world = 1U;  // world 1: one process, every expert, no peer
     // TP attention is a two-rank form: world 1 resolves it off unless --tp-attention was given (then refused below).
     if (a.single() && !tp_set) a.tp = false;

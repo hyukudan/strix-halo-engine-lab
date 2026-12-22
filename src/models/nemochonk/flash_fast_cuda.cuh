@@ -3264,9 +3264,13 @@ class FlashFastCudaRunner {
         cublas_check(cublasSetStream(cublas_, stream_), "cublasSetStream");
         cublas_check(cublasSetMathMode(cublas_, CUBLAS_TENSOR_OP_MATH), "cublasSetMathMode");
         dense_iu4_ = resolve_iu4("STRIX_F422_DENSE_FMT", dense_fmt, false);
+        const bool head_inherited = (head_fmt.empty() || head_fmt == "auto") &&
+                                    !(std::getenv("STRIX_F422_HEAD_FMT") && *std::getenv("STRIX_F422_HEAD_FMT"));
         head_iu4_ = resolve_iu4("STRIX_F422_HEAD_FMT",
                                 (head_fmt.empty() || head_fmt == "auto") ? std::string{} : head_fmt,
                                 dense_iu4_);
+        if (head_inherited && head_iu4_)
+            std::cerr << "[flash-cuda] head_fmt=auto inherited iu4 from dense_fmt=iu4 (pass --head-fmt bf16 to keep BF16 head)\n";
 
         layers_.resize(pattern_.size());
         unsigned slot = 0;

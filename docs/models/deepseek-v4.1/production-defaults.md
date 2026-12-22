@@ -428,7 +428,7 @@ serve C1 43.58 -> 48.00 tok/s; every run exact):
 | rank / batch `--tp-attention --engram-direct` | on (TP attention with two ranks) | `--no-tp-attention`, `--engram-mapped` |
 | prefill `STRIX_DS41_EXPERT_TP=0` (EP prefill) | on | an explicit value |
 | serve `--peer-timeout 120 --prefill-path device --slots 8 --prefill-rows auto` (largest piece of 16384 / 8192 / 4096 rows both ranks admit after the weights and the drafter load (32768-row pieces measured slower than 16384: 8.01 / 28.30 / 39.94 vs 7.94 / 27.44 / 38.98 s at 8,399 / 32,499 / 44,699 tokens, same logits and tokens); FAST / TURBO: a 32,768-row capacity first when it fits, so an in-band text prompt or its aligned prefix continuation can run as one D1 piece (default pieces stay 16384), else 2048 when it fits; when no piece fits both ranks refuse before READY with the numbers (pass `--prefill-rows N` to override); Pair, context 49152, fresh prompts: 8,399 tokens 14.57 -> 10.34 s, 32,499 tokens 60.8 -> 39.1 s (16384 vs 2048 rows), same logits and tokens) | on | the explicit flag (`--prefill-rows N`) |
-| serve `--dspark <model dir>/*-DSpark-MXFP4.gguf --dspark-vocab auto:<packs>/vocab` | on when the draft is found; the restricted vocabulary also requires `core48k.bin` and `core32k.bin`; explicit prefix session snapshots use the plain target | `--no-dspark`, `--dspark-vocab full` |
+| serve `--dspark <model dir>/*-DSpark-MXFP4.gguf --dspark-vocab auto:<packs>/vocab` | on when the draft is found (auto-off for `--native-experts --slots 1` unless `--dspark`, `--hybrid-proposer` or `--dspark-window` is passed, since drafter memory evicts disk-tiered experts); the restricted vocabulary also requires `core48k.bin` and `core32k.bin`; explicit prefix session snapshots use the plain target | `--no-dspark`, `--dspark-vocab full` |
 
 `<packs>` is `STRIX_DS41_PACKS` when set, else `<model dir>/packs`, else the model's directory (`STRIX_DS41_PACKS=0`:
 no packs). An argument on the command line wins over the default, a variable already in the environment is never changed,
@@ -571,7 +571,9 @@ TURBO inherits admitted FAST. IU4 has no TURBO cell (measured slower). Explicit 
 into experiments. Startup inspection reports D1 and R=512 pending because the prompt is
 unknown.
 
-DSpark is automatic in every tier for the eligible HIP pair route with its draft asset.
+DSpark is automatic in every tier for the eligible HIP pair route with its draft asset, except
+`--native-experts --slots 1` where it defaults off so drafter memory does not evict disk-tiered
+experts (pass `--dspark` to force).
 Use the [DSpark guide](dspark-drafter.md) for discovery and overrides. The HTTP pair enables
 [grouped prompt prefill](../../engine/serving/serving.md#grouped-prompt-prefill) where its
 own group route admits it.
