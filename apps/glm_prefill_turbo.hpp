@@ -78,11 +78,13 @@ inline void report_prefill_wmma(unsigned rank, const Request& r, const Effective
     const bool unmeasured_link = !raw_link.empty() &&
         std::none_of(std::begin(kMeasuredPrefillLayouts), std::end(kMeasuredPrefillLayouts),
                      [&](std::string_view m) { return m == raw_link; });
+    const bool explicit_off = env_is(env, "STRIX_GLM_PF_WMMA", "0");
     const char* why = selected && row && row->status == strix::profile::Status::explicit_env
         ? "explicit opt-in; wider qualification not implied"
         : selected && row && row->status == strix::profile::Status::unqualified
         ? "unqualified benchmark opt-in (--allow-pending)"
         : selected ? "matched 8060S TP2 ladder row"
+        : explicit_off ? "disabled (STRIX_GLM_PF_WMMA=0)"
         : !work.pair_ready && work.prompt > kPrefillBandMaxPrompt ? "outside measured execution: prompt above the FAST band"
         : !work.pair_ready && unmeasured_link ? "outside measured execution: unmeasured link layout"
         : !work.pair_ready ? "outside measured execution: pair device / link / layout / prompt route"
@@ -96,12 +98,15 @@ inline void report_prefill_wmma(unsigned rank, const Request& r, const Effective
     const char* raw_req = env("STRIX_GLM_PF_WMMA");
     const std::string_view requested = raw_req != nullptr && *raw_req != 0 ? raw_req : "default";
     const strix::route::Reason receipt_reason = selected ? strix::route::Reason::selected
-        : env_is(env, "STRIX_GLM_PF_WMMA", "0") ? strix::route::Reason::disabled
+        : explicit_off ? strix::route::Reason::disabled
         : !work.pair_ready || !ordinary_lossy_prefill(r, e) || !measured_prefill_switches(e, env)
             ? strix::route::Reason::wrong_route
         : work.rows != kTurboPrefillRows || work.lanes != 1 ? strix::route::Reason::shape
         : strix::route::Reason::no_match;
-    strix::route::lever("glm.pf_wmma", requested, selected ? "f16_wmma" : "exact", receipt_reason, true, why);
+    // Keep startup glm.pf_wmma (and the pair-hello numerical fingerprint) immutable; record the last evaluated
+    // prompt's full WMMA bundle decision as a separate non-numeric receipt lever.
+    strix::route::lever("glm.pf_wmma_prompt", requested, selected ? "f16_wmma" : "exact", receipt_reason, false,
+                        std::string("last evaluated prompt full WMMA bundle: ") + why);
     const bool unexpected_fallback = !selected && ordinary_lossy_prefill(r, e) &&
         !work.pair_ready && work.prompt <= kPrefillBandMaxPrompt &&
         !env_is(env, "STRIX_GLM_PF_WMMA", "0");
