@@ -41,6 +41,7 @@
 #include "core/hip_screened_head.hpp"
 #include "core/iu4_onfly.hpp"
 #include "hip/core/attn_splitkv_hip.cuh"
+#include "hip/core/nano_slot_kernels_hip.cuh"
 #include "models/nemochonk/flash_w4a16.cuh"
 #include "models/nemochonk/nano_hip_pf.cuh"
 #ifdef STRIX_NANO_USE_HIPBLAS
@@ -8784,6 +8785,7 @@ __global__ void attn_decode_mqa_multislot_dev_kernel(const Byte *__restrict__ kv
     }
     if (tid < d) out[tid] = o_acc / l_sum;
 }
+#endif
 
 struct MultiSlotAttnCache {
     unsigned capacity, slots, d, m;
@@ -8801,7 +8803,6 @@ struct MultiSlotAttnCache {
           kv_scales(size_t(n_slots) * kv_sc_stride),
           index_scales(idx_dim ? size_t(n_slots) * idx_sc_stride : 1ULL) {}
 };
-#endif
 
 // ---------------------------------------------------------------------------
 // Fused BF16 vocab projection + partial/final argmax (single & batched M<=4)
@@ -9981,7 +9982,6 @@ struct NanoRunner {
     std::map<unsigned, std::unique_ptr<gpu::Recurrent<128, 64, 3, 4>>> gdp_state;
     std::map<unsigned, std::unique_ptr<gpu::Buffer<float>>> gdp_log_a;
     std::map<unsigned, std::unique_ptr<DeviceAttnCache>> attn_cache;
-#ifndef __HIPCC__
     unsigned concurrency = 1U;
     std::map<unsigned, std::unique_ptr<gpu::Buffer<float>>> gdp_mem_slots;
     std::map<unsigned, std::unique_ptr<gpu::Buffer<float>>> gdp_hist_slots;
@@ -9989,6 +9989,8 @@ struct NanoRunner {
     std::map<unsigned, std::unique_ptr<gpu::Buffer<float>>> gdp_hist_snap_slots;
     std::map<unsigned, std::unique_ptr<MultiSlotAttnCache>> attn_cache_slots;
     std::unique_ptr<gpu::Buffer<unsigned>> d_pos_slots;
+    DecodeGraph multislot_decode_graph;
+#ifndef __HIPCC__
     std::unique_ptr<gpu::Buffer<unsigned>> d_mtp_pos_slots;
     std::unique_ptr<gpu::Buffer<unsigned>> d_slot_tok_ids;
     std::unique_ptr<gpu::Buffer<unsigned>> d_slot_draft_ids;
@@ -9997,7 +9999,6 @@ struct NanoRunner {
     std::unique_ptr<gpu::Buffer<float>> mtp_emb_slots;
     std::unique_ptr<gpu::Buffer<float>> mtp_eh_cat_slots;
     std::unique_ptr<gpu::Buffer<float>> mtp_h_out_slots;
-    DecodeGraph multislot_decode_graph;
     DecodeGraph multislot_mtp_graph;
 #endif
     struct GdpSnap {
@@ -10418,8 +10419,8 @@ struct NanoRunner {
 
     ~NanoRunner() {
         decode_graph.reset();
-#ifndef __HIPCC__
         multislot_decode_graph.reset();
+#ifndef __HIPCC__
         multislot_mtp_graph.reset();
 #endif
         for (auto &g : mtp_graphs) g.reset();
@@ -10613,7 +10614,6 @@ struct NanoRunner {
         }
     }
 
-#ifndef __HIPCC__
     void init_multislot(unsigned C, bool with_mtp = false) {
         concurrency = C;
         if (C <= 1U) return;
@@ -10625,15 +10625,15 @@ struct NanoRunner {
         for (const auto &[l, st] : gdp_state) {
             auto mem_b = std::make_unique<gpu::Buffer<float>>(size_t(C) * st->memory.n);
             auto hist_b = std::make_unique<gpu::Buffer<float>>(size_t(C) * st->history.n);
-            gpu::check(cudaMemsetAsync(mem_b->p, 0, mem_b->n * sizeof(float), stream));
-            gpu::check(cudaMemsetAsync(hist_b->p, 0, hist_b->n * sizeof(float), stream));
+            gpu::check(STRIX_GN_API(MemsetAsync)(mem_b->p, 0, mem_b->n * sizeof(float), stream));
+            gpu::check(STRIX_GN_API(MemsetAsync)(hist_b->p, 0, hist_b->n * sizeof(float), stream));
             gdp_mem_slots.emplace(l, std::move(mem_b));
             gdp_hist_slots.emplace(l, std::move(hist_b));
             if (with_mtp) {
                 auto mem_s = std::make_unique<gpu::Buffer<float>>(size_t(C) * st->memory.n);
                 auto hist_s = std::make_unique<gpu::Buffer<float>>(size_t(C) * st->history.n);
-                gpu::check(cudaMemsetAsync(mem_s->p, 0, mem_s->n * sizeof(float), stream));
-                gpu::check(cudaMemsetAsync(hist_s->p, 0, hist_s->n * sizeof(float), stream));
+                gpu::check(STRIX_GN_API(MemsetAsync)(mem_s->p, 0, mem_s->n * sizeof(float), stream));
+                gpu::check(STRIX_GN_API(MemsetAsync)(hist_s->p, 0, hist_s->n * sizeof(float), stream));
                 gdp_mem_snap_slots.emplace(l, std::move(mem_s));
                 gdp_hist_snap_slots.emplace(l, std::move(hist_s));
             }
@@ -10643,6 +10643,7 @@ struct NanoRunner {
             attn_cache_slots.emplace(
                 l, std::make_unique<MultiSlotAttnCache>(capacity, C, cfg.head_dim, skip_indexer ? 0U : cfg.idx_dim));
         }
+#ifndef __HIPCC__
         if (with_mtp && mtp_drafter) {
             d_mtp_pos_slots = std::make_unique<gpu::Buffer<unsigned>>(C);
             d_slot_tok_ids = std::make_unique<gpu::Buffer<unsigned>>(C);
@@ -10655,49 +10656,33 @@ struct NanoRunner {
             mtp_drafter->attn_cache_slots = std::make_unique<MultiSlotAttnCache>(
                 capacity, C, cfg.head_dim, skip_indexer ? 0U : cfg.idx_dim);
         }
+#endif
         ensure_prefill_scratch(std::max(prefill_chunk, with_mtp ? (C * 2U) : C));
-    }
-
-    void preconfigure_cuda_dyn_smem() {
-        ensure_cuda_dyn_smem(matmat_iu4_g64_soa_cuda_kernel<16, 2>, 52224U);
-        ensure_cuda_dyn_smem(matmat_iu4_g64_soa_cuda_kernel<16, 4>, 52224U);
-        ensure_cuda_dyn_smem(matmat_soa_gdp6_cuda_kernel<true, 16, 4>, 52224U);
-        ensure_cuda_dyn_smem(matmat_soa_attn4_cuda_kernel<true, 16, 4>, 52224U);
-        ensure_cuda_dyn_smem(matmat_soa_pair_cuda_kernel<true, 8, 4>, 52224U);
-        ensure_cuda_dyn_smem(argmax_soa_batch_partial_cuda_kernel<true, 8, 8>, 52224U);
-        ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup128_ih2_kernel<32, 8>, 69632U);
-        ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup128_ih2_kernel<64, 8>, 69632U);
-    }
-
-    void reset_single_gdp() {
-        for (auto &[l, st] : gdp_state) {
-            gpu::check(cudaMemsetAsync(st->memory.p, 0, st->memory.n * sizeof(float), stream));
-            gpu::check(cudaMemsetAsync(st->history.p, 0, st->history.n * sizeof(float), stream));
-        }
     }
 
     void copy_single_state_to_slot(unsigned slot) {
         for (const auto &[l, st] : gdp_state) {
             auto &ms = *gdp_mem_slots.at(l);
             auto &hs = *gdp_hist_slots.at(l);
-            gpu::check(cudaMemcpyAsync(ms.p + size_t(slot) * st->memory.n, st->memory.p,
-                                       st->memory.n * sizeof(float), cudaMemcpyDeviceToDevice, stream));
-            gpu::check(cudaMemcpyAsync(hs.p + size_t(slot) * st->history.n, st->history.p,
-                                       st->history.n * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(ms.p + size_t(slot) * st->memory.n, st->memory.p,
+                                                 st->memory.n * sizeof(float), STRIX_GN_API(MemcpyDeviceToDevice), stream));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(hs.p + size_t(slot) * st->history.n, st->history.p,
+                                                 st->history.n * sizeof(float), STRIX_GN_API(MemcpyDeviceToDevice), stream));
         }
         for (const auto &[l, ac] : attn_cache) {
             auto &as = *attn_cache_slots.at(l);
-            gpu::check(cudaMemcpyAsync(as.kv.p + size_t(slot) * as.kv_stride, ac->kv.p,
-                                       as.kv_stride * sizeof(Byte), cudaMemcpyDeviceToDevice, stream));
-            gpu::check(cudaMemcpyAsync(as.kv_scales.p + size_t(slot) * as.kv_sc_stride, ac->kv_scales.p,
-                                       as.kv_sc_stride * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(as.kv.p + size_t(slot) * as.kv_stride, ac->kv.p,
+                                                 as.kv_stride * sizeof(Byte), STRIX_GN_API(MemcpyDeviceToDevice), stream));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(as.kv_scales.p + size_t(slot) * as.kv_sc_stride, ac->kv_scales.p,
+                                                 as.kv_sc_stride * sizeof(float), STRIX_GN_API(MemcpyDeviceToDevice), stream));
             if (as.m > 0U) {
-                gpu::check(cudaMemcpyAsync(as.index.p + size_t(slot) * as.idx_stride, ac->index.p,
-                                           as.idx_stride * sizeof(Byte), cudaMemcpyDeviceToDevice, stream));
-                gpu::check(cudaMemcpyAsync(as.index_scales.p + size_t(slot) * as.idx_sc_stride, ac->index_scales.p,
-                                           as.idx_sc_stride * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                gpu::check(STRIX_GN_API(MemcpyAsync)(as.index.p + size_t(slot) * as.idx_stride, ac->index.p,
+                                                     as.idx_stride * sizeof(Byte), STRIX_GN_API(MemcpyDeviceToDevice), stream));
+                gpu::check(STRIX_GN_API(MemcpyAsync)(as.index_scales.p + size_t(slot) * as.idx_sc_stride, ac->index_scales.p,
+                                                     as.idx_sc_stride * sizeof(float), STRIX_GN_API(MemcpyDeviceToDevice), stream));
             }
         }
+#ifndef __HIPCC__
         if (mtp_drafter && mtp_drafter->attn_cache_slots && mtp_drafter->attn_cache) {
             auto &ac = *mtp_drafter->attn_cache;
             auto &as = *mtp_drafter->attn_cache_slots;
@@ -10715,6 +10700,26 @@ struct NanoRunner {
         if (mtp_prev_h_slots) {
             gpu::check(cudaMemcpyAsync(mtp_prev_h_slots->p + size_t(slot) * cfg.hidden, mtp_prev_h.p,
                                        cfg.hidden * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+        }
+#endif
+    }
+
+#ifndef __HIPCC__
+    void preconfigure_cuda_dyn_smem() {
+        ensure_cuda_dyn_smem(matmat_iu4_g64_soa_cuda_kernel<16, 2>, 52224U);
+        ensure_cuda_dyn_smem(matmat_iu4_g64_soa_cuda_kernel<16, 4>, 52224U);
+        ensure_cuda_dyn_smem(matmat_soa_gdp6_cuda_kernel<true, 16, 4>, 52224U);
+        ensure_cuda_dyn_smem(matmat_soa_attn4_cuda_kernel<true, 16, 4>, 52224U);
+        ensure_cuda_dyn_smem(matmat_soa_pair_cuda_kernel<true, 8, 4>, 52224U);
+        ensure_cuda_dyn_smem(argmax_soa_batch_partial_cuda_kernel<true, 8, 8>, 52224U);
+        ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup128_ih2_kernel<32, 8>, 69632U);
+        ensure_cuda_dyn_smem(moe_mxfp4_soa_down_sub16_dedup128_ih2_kernel<64, 8>, 69632U);
+    }
+
+    void reset_single_gdp() {
+        for (auto &[l, st] : gdp_state) {
+            gpu::check(cudaMemsetAsync(st->memory.p, 0, st->memory.n * sizeof(float), stream));
+            gpu::check(cudaMemsetAsync(st->history.p, 0, st->history.n * sizeof(float), stream));
         }
     }
 
@@ -11705,8 +11710,8 @@ struct NanoRunner {
             sm = sn.mem->p; sh = sn.hist->p; ssm = sn.stride_mem; ssh = sn.stride_hist;
         }
 #ifdef __HIPCC__
-        if (multislot || multislot_verify2) {
-            throw std::invalid_argument("GDP multislot kernels are not yet implemented on HIP");
+        if (multislot_verify2) {
+            throw std::invalid_argument("GDP multislot_verify2 kernels are not yet implemented on HIP");
         }
         static const bool hip_gdp_serial = (strix::envcfg::lookup_unrecorded("STRIX_NANO_GDP_SERIAL") != nullptr);
         const bool hip_use_wy = (!multislot && !save_snaps && T >= 16U && !hip_gdp_serial);
@@ -11745,6 +11750,13 @@ struct NanoRunner {
                         cfg.gdp_heads, st.history.n);
             } else if (multislot) {
                 gdp_conv_silu_multislot_kernel<128, 64, 3, 4>
+                    <<<dim3(GH, (704 + 127) / 128, T), 128, 0, stream>>>(
+                        gdp_hist_slots.at(l)->p, pf.gdp_qkv->p, pf.gdp_taps->p, pf.gdp_xconv->p,
+                        GH, st.history.n);
+            } else
+#else
+            if (multislot) {
+                strix::hip::core::nano_slot::gdp_conv_silu_multislot_kernel<128, 64, 3, 4>
                     <<<dim3(GH, (704 + 127) / 128, T), 128, 0, stream>>>(
                         gdp_hist_slots.at(l)->p, pf.gdp_qkv->p, pf.gdp_taps->p, pf.gdp_xconv->p,
                         GH, st.history.n);
@@ -11806,6 +11818,13 @@ struct NanoRunner {
                     pf.gdp_gate->p, pf.gdp_yraw->p, cfg.gdp_heads, st.memory.n);
         } else if (multislot) {
             gdp_state_recur_multislot_reg_kernel<128, 64, 3, 8>
+                <<<dim3(GH, 64 / 8, T), 256, 0, stream>>>(
+                    gdp_mem_slots.at(l)->p, pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
+                    pf.gdp_gate->p, pf.gdp_yraw->p, GH, st.memory.n);
+        } else
+#else
+        if (multislot) {
+            strix::hip::core::nano_slot::gdp_state_recur_multislot_reg_kernel<128, 64, 3, 8>
                 <<<dim3(GH, 64 / 8, T), 256, 0, stream>>>(
                     gdp_mem_slots.at(l)->p, pf.gdp_xconv->p, pf.gdp_beta_hr->p, pf.gdp_decay->p,
                     pf.gdp_gate->p, pf.gdp_yraw->p, GH, st.memory.n);
@@ -12038,7 +12057,24 @@ struct NanoRunner {
                                         (skip_indexer ? 0ULL : mat_bytes_of(p + "indexer.attn_k.weight"));
         }
 
-#ifndef __HIPCC__
+#ifdef __HIPCC__
+        if (multislot_verify2) {
+            throw std::invalid_argument("attention multislot_verify2 kernels are not yet implemented on HIP");
+        }
+        if (multislot) {
+            auto &as = *attn_cache_slots.at(l);
+            strix::hip::core::nano_slot::attn_cache_append_multislot_dev_kernel<<<T, 96, 0, stream>>>(
+                as.kv.p, as.kv_scales.p, as.index.p, as.index_scales.p,
+                pf.attn_k->p, pf.attn_v->p, pf.idx_k->p, d_pos0, as.d,
+                skip_indexer ? 0U : as.m,
+                as.kv_stride, as.kv_sc_stride, as.idx_stride, as.idx_sc_stride);
+            pf_prof.attn_kv_ms += prof_mark();
+            prof_dec_mark(&dec_prof.attn_kv_ms);
+            strix::hip::core::nano_slot::attn_decode_mqa_multislot_dev_kernel<<<dim3(AH, T), 256, as.d * sizeof(float), stream>>>(
+                as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, AH, as.d,
+                as.kv_stride, as.kv_sc_stride);
+        } else {
+#else
         if (multislot_verify2) {
             auto &as = *attn_cache_slots.at(l);
             attn_cache_append_multislot_verify2_dev_kernel<<<T, 96, 0, stream>>>(
@@ -12064,10 +12100,6 @@ struct NanoRunner {
                 as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, cfg.attn_heads, as.d,
                 as.kv_stride, as.kv_sc_stride);
         } else {
-#else
-        if (multislot || multislot_verify2) {
-            throw std::invalid_argument("attention multislot kernels are not yet implemented on HIP");
-        }
 #endif
         auto &ac = *attn_cache.at(l);
         attn_cache_append_batch_dev_kernel<<<T, 96, 0, stream>>>(
@@ -12111,9 +12143,7 @@ struct NanoRunner {
             attn_prefill_dense_batch_dev_kernel<<<dim3(AH, T), 256, ac.d * sizeof(float), stream>>>(
                 ac.kv.p, ac.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, AH, ac.d);
         }
-#ifndef __HIPCC__
         }
-#endif
         pf_prof.attn_dense_ms += prof_mark();
         prof_dec_mark(&dec_prof.attn_decode_ms);
 
@@ -13121,10 +13151,10 @@ struct NanoRunner {
         forward_batch_device_impl(T, d_pos0, save_gdp_snaps, false, false);
     }
 
-#ifndef __HIPCC__
     void forward_multislot_device(unsigned C, const unsigned *d_pos_per_slot) {
         forward_batch_device_impl(C, d_pos_per_slot, false, true, false);
     }
+#ifndef __HIPCC__
     void forward_multislot_verify2_device(unsigned C, const unsigned *d_pos_per_slot) {
         forward_batch_device_impl(C * 2U, d_pos_per_slot, false, true, true);
     }
@@ -14337,7 +14367,7 @@ inline int run_main(int argc, char **argv) {
                       << "  --prompt-ids <csv>         Comma-separated prompt token IDs\n"
                       << "  --tokens/--max-tokens <N>  Tokens to generate (default: 128)\n"
                       << "  --ctx <N>                  KV cache capacity (default: 8192)\n"
-                      << "  --concurrency <C>          Concurrent decode slots: 1|2|4|8 (default: 1)\n"
+                      << "  --concurrency <C>          Concurrent decode slots: 1|2|4|8 (HIP: 1|2|4, 1x only; default: 1)\n"
                       << "  --prefill-chunk <N>        Prefill chunk size (default: 2048; 1=ref)\n"
                       << "  --mtp <path>               MTP BF16 GGUF (blk.40.* only)\n"
                       << "  --mtp-draft <K>            MTP draft depth 0..3 (default: 0 or 1 in fast/turbo w/ --mtp)\n"
@@ -14400,7 +14430,12 @@ inline int run_main(int argc, char **argv) {
         throw std::invalid_argument("--concurrency must be 1, 2, 4, or 8");
     if (concurrency > 1U) {
 #ifdef __HIPCC__
-        throw std::invalid_argument("--concurrency > 1 is currently CUDA-only");
+        if (ep2_world > 1U || ep2_rank >= 0 || !ep2_peer.empty())
+            throw std::invalid_argument("--concurrency > 1 is not supported with EP2/TP2 on HIP");
+        if (concurrency > 4U)
+            throw std::invalid_argument("--concurrency > 4 on HIP awaits expert dedup > 64 slots");
+        if (mtp_draft > 0U)
+            throw std::invalid_argument("--concurrency > 1 with --mtp-draft > 0 (multislot_verify2) is not yet implemented on HIP");
 #endif
         if (mtp_draft > 1U)
             throw std::invalid_argument("--concurrency > 1 currently supports --mtp-draft 0 or 1");
@@ -14701,8 +14736,14 @@ inline int run_main(int argc, char **argv) {
     }
 #endif
     runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, std::max(mtp_draft + 1, concurrency * (mtp_draft > 0U ? 2U : 1U))));
+    if (concurrency > 1U) runner.init_multislot(concurrency,
+#ifdef __HIPCC__
+                                                false
+#else
+                                                mtp_draft > 0U && runner.mtp_drafter != nullptr
+#endif
+    );
 #ifndef __HIPCC__
-    if (concurrency > 1U) runner.init_multislot(concurrency, mtp_draft > 0U && runner.mtp_drafter != nullptr);
     runner.preconfigure_cuda_dyn_smem();
 #endif
 #ifdef __HIPCC__
@@ -14887,17 +14928,19 @@ inline int run_main(int argc, char **argv) {
             if (slot_gen[c].size() > 1) multislot_total_gen += slot_gen[c].size() - 1;
             if (slot_gen[c] != slot_gen[0]) multislot_parity_ok = false;
         }
-    } else if (concurrency > 1U) {
+    } else
+#endif
+    if (concurrency > 1U) {
         // Clone prefilled slot-0 state to all C slots (works identically for same-prompt parity verification).
         for (unsigned c = 0; c < concurrency; ++c) runner.copy_single_state_to_slot(c);
         std::vector<std::vector<unsigned>> slot_gen(concurrency, std::vector<unsigned>(1, next_id));
         std::vector<unsigned> slot_tok(concurrency, next_id);
         std::vector<unsigned> slot_pos(concurrency, pos);
         for (unsigned step = 1; step < max_tokens; ++step) {
-            gpu::check(cudaMemcpyAsync(runner.pf.d_tok_ids->p, slot_tok.data(),
-                                       concurrency * sizeof(unsigned), cudaMemcpyHostToDevice, runner.stream));
-            gpu::check(cudaMemcpyAsync(runner.d_pos_slots->p, slot_pos.data(),
-                                       concurrency * sizeof(unsigned), cudaMemcpyHostToDevice, runner.stream));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(runner.pf.d_tok_ids->p, slot_tok.data(),
+                                                 concurrency * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice), runner.stream));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(runner.d_pos_slots->p, slot_pos.data(),
+                                                 concurrency * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice), runner.stream));
             if (profile_decode && step >= 3 && step < 19) {
                 runner.prof_begin_decode_step();
                 runner.forward_multislot_device(concurrency, runner.d_pos_slots->p);
@@ -14912,11 +14955,11 @@ inline int run_main(int argc, char **argv) {
                 runner.forward_multislot_device(concurrency, runner.d_pos_slots->p);
                 runner.argmax_batch_device(runner.pf.h_all->p, concurrency);
             }
-            gpu::check(cudaMemcpyAsync(slot_tok.data(), runner.d_batch_best_id.p,
-                                       concurrency * sizeof(unsigned), cudaMemcpyDeviceToHost, runner.stream));
-            gpu::check(cudaMemcpyAsync(&bad, runner.bad_flag.p, sizeof(unsigned),
-                                       cudaMemcpyDeviceToHost, runner.stream));
-            gpu::check(cudaStreamSynchronize(runner.stream));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(slot_tok.data(), runner.d_batch_best_id.p,
+                                                 concurrency * sizeof(unsigned), STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(&bad, runner.bad_flag.p, sizeof(unsigned),
+                                                 STRIX_GN_API(MemcpyDeviceToHost), runner.stream));
+            gpu::check(STRIX_GN_API(StreamSynchronize)(runner.stream));
             if (bad) throw std::runtime_error("non-finite logits at multislot decode step " + std::to_string(step));
             for (unsigned c = 0; c < concurrency; ++c) {
                 slot_gen[c].push_back(slot_tok[c]);
@@ -14929,7 +14972,6 @@ inline int run_main(int argc, char **argv) {
             if (slot_gen[c] != slot_gen[0]) multislot_parity_ok = false;
         }
     } else
-#endif
     if (use_mtp) {
         runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, mtp_draft + 1));
         runner.ensure_gdp_snaps(mtp_draft + 1);
