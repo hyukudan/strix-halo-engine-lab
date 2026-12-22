@@ -231,6 +231,11 @@ void test_pieces() {
     expect(ds::plan_prefill_pieces(0, 0, 8192, 256, 4096, 9, true) == V{4096, 7936, 8192}, "before_tail: one block before an aligned end");
     expect(ds::plan_prefill_pieces(0, 0, 8000, 256, 4096, 9, true) == V{4096, 7680, 7936, 8000}, "before_tail: one block before the last full block");
     expect(ds::plan_prefill_pieces(7936, 7936, 8192, 256, 4096, 9, true) == V{8192}, "before_tail: nothing before the resume point");
+    // cohort resumed suffix (#1589): max_rows pieces aligned to window_rows (8), short follow-up stays one piece
+    expect(ds::plan_prefill_pieces(1024, 0, 31472, 4096, 4096, 9) == V{5120, 9216, 13312, 17408, 21504, 25600, 28672, 31472},
+           "resumed cohort suffix > max_rows splits into bounded aligned pieces");
+    expect(ds::plan_prefill_pieces(46992, 0, 47005, 4096, 4096, 9) == V{47005},
+           "resumed cohort suffix <= max_rows stays one piece");
 }
 
 namespace fs = std::filesystem;
