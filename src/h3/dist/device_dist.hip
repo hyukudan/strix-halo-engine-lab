@@ -678,7 +678,13 @@ struct DeviceDistRank::Impl {
         last_started = layer;
         bool ran = false;
         for (const auto& frame : w.request.frames) {
-            const std::size_t wire_bytes = i4_wire ? kv_wire_bytes(frame.bytes, KvFmt::i4) : frame.bytes;
+            const std::size_t header = (i4_wire && !frame.first)
+                ? std::max(w.g.block[w.own].result_bytes(), w.g.block[w.peer].result_bytes()) : 0U;
+            const std::size_t tx_prefix = (i4_wire && !frame.first) ? w.g.block[w.peer].result_bytes() : 0U;
+            const std::size_t rx_prefix = (i4_wire && !frame.first) ? w.g.block[w.own].result_bytes() : 0U;
+            const std::size_t tile_bf16_bytes = i4_wire ? (std::max(frame.tx, frame.rx) * wire::tile_bytes) : 0U;
+            const std::size_t wire_tiles = (i4_wire && tile_bf16_bytes) ? kv_wire_bytes(tile_bf16_bytes, KvFmt::i4) : 0U;
+            const std::size_t wire_bytes = i4_wire ? (header + wire_tiles) : frame.bytes;
             std::byte* mapped = nullptr;
             if (result.coherent_kv) {
                 // A short final frame may use a different direct route.
@@ -692,11 +698,21 @@ struct DeviceDistRank::Impl {
                 packed_tx[j] = true;
             }
             if (i4_wire) {
-                kv_loc_bf16.reserve(frame.bytes);
-                kv_rx_bf16.reserve(frame.bytes);
+                kv_loc_bf16.reserve(std::max(frame.bytes, tx_prefix + tile_bf16_bytes));
+                kv_rx_bf16.reserve(std::max(frame.bytes, rx_prefix + tile_bf16_bytes));
                 w.pack(sp, frame, local, kv_loc_bf16.as<std::byte>(), p.bound_rows, s);
-                launch_pack_kv(KvFmt::i4, kv_loc_bf16.as<std::uint16_t>(),
-                               mapped ? reinterpret_cast<std::uint8_t*>(mapped) : tx[j].as<std::uint8_t>(), frame.bytes, s);
+                std::byte* wire_tx = mapped ? mapped : tx[j].as<std::byte>();
+                if (tx_prefix)
+                    ck(hipMemcpyAsync(wire_tx, kv_loc_bf16.as<std::byte>(), tx_prefix, hipMemcpyDeviceToDevice, s), "wire i4 prefix");
+                if (header > tx_prefix)
+                    ck(hipMemsetAsync(wire_tx + tx_prefix, 0, header - tx_prefix, s), "wire i4 prefix pad");
+                if (tile_bf16_bytes) {
+                    if (frame.bytes < tx_prefix + tile_bf16_bytes)
+                        ck(hipMemsetAsync(kv_loc_bf16.as<std::byte>() + frame.bytes, 0, (tx_prefix + tile_bf16_bytes) - frame.bytes, s),
+                           "wire i4 tile pad");
+                    launch_pack_kv(KvFmt::i4, reinterpret_cast<const std::uint16_t*>(kv_loc_bf16.as<std::byte>() + tx_prefix),
+                                   reinterpret_cast<std::uint8_t*>(wire_tx + header), tile_bf16_bytes, s);
+                }
             } else {
                 w.pack(sp, frame, local, mapped ? mapped : tx[j].as<std::byte>(), p.bound_rows, s);
             }
@@ -721,8 +737,11 @@ struct DeviceDistRank::Impl {
                 std::chrono::steady_clock::now() - t0).count();
             result.sparse_wire_bytes += wire_bytes;
             if (i4_wire) {
-                launch_unpack_kv(KvFmt::i4, reinterpret_cast<const std::uint8_t*>(payload),
-                                 kv_rx_bf16.as<std::uint16_t>(), frame.bytes, s);
+                if (rx_prefix)
+                    ck(hipMemcpyAsync(kv_rx_bf16.as<std::byte>(), payload, rx_prefix, hipMemcpyDeviceToDevice, s), "wire i4 rx prefix");
+                if (tile_bf16_bytes)
+                    launch_unpack_kv(KvFmt::i4, reinterpret_cast<const std::uint8_t*>(payload + header),
+                                     reinterpret_cast<std::uint16_t*>(kv_rx_bf16.as<std::byte>() + rx_prefix), tile_bf16_bytes, s);
                 w.unpack(sp, frame, kv_rx_bf16.as<std::byte>(), rx[par].as<void>(), p, s);
             } else {
                 w.unpack(sp, frame, payload, rx[par].as<void>(), p, s);
@@ -1029,7 +1048,7 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
             const int j = static_cast<int>(i & 1U);
             unsigned* nb_i = I.norms.as<unsigned>() + std::size_t{i} * kAdmitPerBlock;
             launch_max_norm(I.q.as<std::uint16_t>(), std::uint64_t{n} * kHeads, nb_i, s);
-            launch_max_norm(kmsg(I.tx[j]), std::uint64_t{n} * kHeads, nb_i + 1, s);
+            launch_max_norm(kmsg_ptr(tx_stage(j)), std::uint64_t{n} * kHeads, nb_i + 1, s);
             launch_max_abs_v(qkv, n, nb_i + 2, s);
             pm(kpScans);
             const attn::KeyBlock kb_own = I.key_block(kmsg_ptr(tx_stage(j)), vto, n);

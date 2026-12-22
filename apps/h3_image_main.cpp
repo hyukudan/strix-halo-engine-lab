@@ -383,7 +383,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
             if(values.size()!=3 || std::any_of(values.begin(),values.end(),[](const auto& value){return value.num()!=0.5;}))
                 throw std::invalid_argument("image: unsupported vision normalization");
         }
-        for (auto& p : refs) frames.push_back({1, p.h, p.w, std::move(p.rgb), int(min_pixels), int(max_pixels)});
+        for (auto& p : refs) frames.push_back({1, p.h, p.w, a.daemon ? p.rgb : std::move(p.rgb), int(min_pixels), int(max_pixels)});
         std::vector<std::int32_t> presented_tags;
         const auto hidden = te::encode_presented(*encoder, vision.get(), pres, frames, {}, nullptr, nullptr, &presented_tags);
         text = narrow(hidden);
@@ -460,10 +460,29 @@ int run(const Args& a,const b::ImageConfig& cfg) {
             strix::dist::Tag{static_cast<std::uint32_t>(strix::dist::TagKind::control),tag,control_sequence++});
         if(mine!=peer) throw std::runtime_error("image: pair input, policy or output identity mismatch");
     };
+    static const bool allow_i4_split = [] {
+        const char* raw = strix::envcfg::lookup_unrecorded("STRIX_H3_I4_SPLIT_TAIL");
+        return raw && raw[0] == '1' && raw[1] == '\0';
+    }();
     static const bool allow_i4_prune = [] {
         const char* raw = strix::envcfg::lookup_unrecorded("STRIX_H3_I4_PRUNE");
         return raw && raw[0] == '1' && raw[1] == '\0';
     }();
+    const std::uint64_t kv_setup_word = static_cast<std::uint64_t>(a.pair.kv_fmt) |
+        (allow_i4_split ? (1ULL << 8) : 0ULL) | (allow_i4_prune ? (1ULL << 9) : 0ULL);
+    auto json_escape = [](const std::string& in) {
+        std::string out;
+        out.reserve(in.size());
+        for (unsigned char c : in) {
+            if (c == '\\' || c == '"') { out.push_back('\\'); out.push_back(static_cast<char>(c)); }
+            else if (c == '\n') out += "\\n";
+            else if (c == '\r') out += "\\r";
+            else if (c == '\t') out += "\\t";
+            else if (c < 0x20U) { char buf[8]; std::snprintf(buf, sizeof(buf), "\\u%04x", c); out += buf; }
+            else out.push_back(static_cast<char>(c));
+        }
+        return out;
+    };
     if(a.daemon) {
         // S1: resident daemon loop keeping DiT, VAE and pair USB4 link alive across prompts/seeds/outputs.
         // Stdin protocol: one line per request "SEED\tOUTPUT\tPROMPT", or "QUIT" to exit cleanly.
@@ -483,7 +502,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
         std::uint32_t resident_seq_len=0;
         const auto fn=a.latent_only ? v::ImageVae::TileFn{} : image->tile_fn();
         v::ImageVae::TileDispatch dispatch;
-        if(comm && a.vae_parallel) dispatch=[&](const auto& sizes,const auto& eval) {
+        if(a.work.sequence && a.vae_parallel) dispatch=[&](const auto& sizes,const auto& eval) {
             const d::ImageTileExchange layout(sizes);
             std::vector<std::vector<float>> tiles(sizes.size());
             for(auto i=layout.first(a.rank);i<layout.last(a.rank);++i) tiles[i]=eval(i);
@@ -519,6 +538,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
         std::string line;
         std::uint64_t req_idx=0;
         while(std::getline(std::cin,line)) {
+            if(!line.empty() && line.back()=='\r') line.pop_back();
             if(line.empty()) continue;
             if(line=="QUIT") break;
             const auto t1=line.find('\t');
@@ -536,6 +556,10 @@ int run(const Args& a,const b::ImageConfig& cfg) {
             }
             const std::string req_output=line.substr(t1+1,t2-t1-1);
             active_prompt=line.substr(t2+1);
+            if(req_output.empty() || active_prompt.empty()) {
+                std::cout<<"{\"image_daemon_error\":\"empty_output_or_prompt\"}"<<std::endl;
+                continue;
+            }
             run_te();
             const auto text_len=static_cast<std::uint32_t>(text.size()/5120);
             const auto L=b::ImageConfig::layout(text_len,a.width,a.height,shapes);
@@ -553,7 +577,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
                             1,std::uint64_t(a.vae_parallel),std::uint64_t(a.latent_only),hash(g.inv_freq),
                             hash(g.video_out.w),hash(g.video_out.b),hash(L.position_ids),hash(tags),
                             std::uint64_t(a.transport!="usb4-host"),sizeof(float),std::uint64_t(a.pair_fc1_fused),0ULL,
-                            static_cast<std::uint64_t>(a.pair.kv_fmt)};
+                            kv_setup_word};
                         const auto ty=v::split_tiles(int(a.height)),tx=v::split_tiles(int(a.width));
                         std::vector<std::size_t> sizes;
                         for(auto hh:ty.len) for(auto ww:tx.len) sizes.push_back(std::size_t(3)*std::size_t(hh)*std::size_t(ww));
@@ -578,7 +602,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
             b::StreamInputs input; input.T=1; input.H=a.height/16; input.W=a.width/16; input.text=text; input.cond_video=conditions;
             b::TorchCpuGenerator rng(req_seed);
             const auto noise=rng.randn(std::size_t(24)*input.H*input.W);
-            agree(std::array<std::uint64_t,2>{req_idx,hash(noise)},0x4AU);
+            agree(std::array<std::uint64_t,5>{req_idx,req_seed,hash(noise),hash(text),hash(tags)},0x4AU);
             const auto result=b::sample_image(cfg,noise,[&](const b::AvState& x,float sigma) {
                 input.video_x=narrow(x.video);
                 const auto plan=b::ForwardPlan::build(L,sigma,tags,b::ImageConfig::plan_policy());
@@ -604,7 +628,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
             }
             const double sec=std::chrono::duration<double>(std::chrono::steady_clock::now()-req_t0).count();
             std::cout<<"{\"image_daemon_complete\":true,\"request\":"<<req_idx<<",\"seed\":"<<req_seed
-                     <<",\"output\":\""<<req_output<<"\",\"seconds\":"<<sec<<"}"<<std::endl;
+                     <<",\"output\":\""<<json_escape(req_output)<<"\",\"seconds\":"<<sec<<"}"<<std::endl;
             ++req_idx;
         }
         return 0;
@@ -663,7 +687,7 @@ int run(const Args& a,const b::ImageConfig& cfg) {
                     a.requests,std::uint64_t(a.vae_parallel),std::uint64_t(a.latent_only),hash(g.inv_freq),
                     hash(g.video_out.w),hash(g.video_out.b),hash(L.position_ids),hash(tags),
                     std::uint64_t(a.transport!="usb4-host"),sizeof(float),std::uint64_t(a.pair_fc1_fused),fused_blocks,
-                    static_cast<std::uint64_t>(a.pair.kv_fmt)};
+                    kv_setup_word};
                 const auto ty=v::split_tiles(int(a.height)),tx=v::split_tiles(int(a.width));
                 std::vector<std::size_t> sizes;
                 for(auto h:ty.len) for(auto w:tx.len) sizes.push_back(std::size_t(3)*std::size_t(h)*std::size_t(w));
