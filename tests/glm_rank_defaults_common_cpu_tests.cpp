@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -903,6 +904,76 @@ void test_prefill_wire_admission() {
     CHECK(!plain.wire_bf16_on && !plain.product);
 }
 
+void test_pf_wmma_route_receipt() {
+    namespace rr = strix::route;
+    const auto find_lever = [](std::string_view name) -> std::optional<rr::Lever> {
+        for (const auto& l : rr::levers())
+            if (l.name == name) return l;
+        return std::nullopt;
+    };
+    const auto count_lever = [](std::string_view name) {
+        std::size_t n = 0;
+        for (const auto& l : rr::levers())
+            if (l.name == name) ++n;
+        return n;
+    };
+    rd::ModelFacts facts;
+    facts.mtp_complete = true;
+    const auto req = rd::scan({"--profile", "fast", "--world", "2", "--xch", "comm", "--decode", "16",
+                               "--prefill", "gemv", "--decode-xch", "xfer", "--identity", "r1b", "--mtp-spec", "1"});
+    const auto eff = rd::resolve(req, lookup(Env{}), facts);
+    const auto admitted_work = rd::single_lane_prefill(true, 8192, 16384, 8192, 64, true);
+
+    // 1. Startup record with STRIX_GLM_PF_WMMA unset records exact/disabled (apps/glm_route_levers.hpp).
+    rr::reset();
+    rr::lever("glm.pf_wmma", "default", "exact", rr::Reason::disabled);
+    const auto startup_fp = rr::fingerprint();
+    const auto initial = find_lever("glm.pf_wmma");
+    CHECK(initial.has_value());
+    CHECK(initial && initial->requested == "default" && initial->effective == "exact" &&
+          initial->reason == rr::Reason::disabled);
+
+    // 2. Pair vote selects glm-pf-wmma-x: glm.pf_wmma_prompt records f16_wmma/selected (numeric=false);
+    //    startup glm.pf_wmma and numerical fingerprint stay unchanged.
+    const bool selected = rd::select_prefill_wmma(req, eff, lookup(Env{}), admitted_work);
+    CHECK(selected);
+    rd::report_prefill_wmma(0, req, eff, lookup(Env{}), admitted_work, selected);
+    CHECK(rr::fingerprint() == startup_fp);
+    CHECK(count_lever("glm.pf_wmma_prompt") == 1U);
+    const auto after_select = find_lever("glm.pf_wmma_prompt");
+    CHECK(after_select.has_value());
+    CHECK(after_select && !after_select->numeric && after_select->requested == "default" &&
+          after_select->effective == "f16_wmma" && after_select->reason == rr::Reason::selected &&
+          after_select->detail.find("matched 8060S TP2 ladder row") != std::string::npos);
+    const auto startup_after_select = find_lever("glm.pf_wmma");
+    CHECK(startup_after_select && startup_after_select->effective == "exact" &&
+          startup_after_select->reason == rr::Reason::disabled);
+
+    // 3. Pair vote declines (pair_ready=false): glm.pf_wmma_prompt records exact/wrong_route; fingerprint unchanged.
+    const auto declined_work = rd::single_lane_prefill(false, 8192, 16384, 8192, 128);
+    const bool declined = rd::select_prefill_wmma(req, eff, lookup(Env{}), declined_work);
+    CHECK(!declined);
+    rd::report_prefill_wmma(0, req, eff, lookup(Env{}), declined_work, declined);
+    CHECK(rr::fingerprint() == startup_fp);
+    CHECK(count_lever("glm.pf_wmma_prompt") == 1U);
+    const auto after_decline = find_lever("glm.pf_wmma_prompt");
+    CHECK(after_decline.has_value());
+    CHECK(after_decline && !after_decline->numeric && after_decline->requested == "default" &&
+          after_decline->effective == "exact" && after_decline->reason == rr::Reason::wrong_route);
+
+    // 4. Explicit STRIX_GLM_PF_WMMA=0: reason and detail agree, fingerprint unchanged.
+    Env env_off;
+    env_off["STRIX_GLM_PF_WMMA"] = "0";
+    rd::report_prefill_wmma(0, req, eff, lookup(env_off), admitted_work, false);
+    CHECK(rr::fingerprint() == startup_fp);
+    CHECK(count_lever("glm.pf_wmma_prompt") == 1U);
+    const auto after_off = find_lever("glm.pf_wmma_prompt");
+    CHECK(after_off.has_value());
+    CHECK(after_off && !after_off->numeric && after_off->requested == "0" &&
+          after_off->effective == "exact" && after_off->reason == rr::Reason::disabled &&
+          after_off->detail.find("disabled (STRIX_GLM_PF_WMMA=0)") != std::string::npos);
+}
+
 int main() {
     test_prefill_wire_admission();
     test_weight_only_requests();
@@ -920,6 +991,7 @@ int main() {
     test_glm_turbo_pair_and_scope();
     test_glm_exact_index_score_routes();
     test_partial_receipt();
+    test_pf_wmma_route_receipt();
     std::printf("glm defaults common cpu tests: %d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }
