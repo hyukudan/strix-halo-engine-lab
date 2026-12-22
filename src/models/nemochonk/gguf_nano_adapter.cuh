@@ -9836,6 +9836,9 @@ struct MtpDrafter {
 // dist::open_pair / GpuDirectExchange without circular header inclusion).
 // ---------------------------------------------------------------------------
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+// Match src/dist_communicator.cpp mixed-layout 65536:host rule: smaller payloads use usb4-host.
+inline constexpr std::size_t kDirectMinBytes = 65536U;
+
 struct Ep2Hooks {
     std::function<void(std::span<const unsigned>, float *, std::size_t)> exchange_sum_f32;
     std::function<void(std::span<const unsigned>, const std::uint16_t *, std::uint16_t *, std::size_t)> exchange_raw_u16;
@@ -11162,25 +11165,26 @@ struct NanoRunner {
         const std::size_t bytes_moe = tp2_shexp
             ? std::size_t(dist::int8_g256_floats(T * (cfg.latent + cfg.hidden))) * sizeof(float)
             : std::size_t(dist::int8_g256_floats(T * cfg.latent)) * sizeof(float);
+        auto clamp_direct = [](std::size_t b) -> std::size_t { return b >= kDirectMinBytes ? b : 0U; };
         auto moe_first_bytes = [&](unsigned ml) -> std::size_t {
             if (can_ffn_overlap_layer(ml, T)) {
-                return ep_hooks.split_first_chunk_bytes ? ep_hooks.split_first_chunk_bytes(bytes_h) : bytes_h;
+                return clamp_direct(ep_hooks.split_first_chunk_bytes ? ep_hooks.split_first_chunk_bytes(bytes_h) : bytes_h);
             }
-            return bytes_moe;
+            return clamp_direct(bytes_moe);
         };
         if (phase == 0) {
             const std::string p = "blk." + std::to_string(l) + ".";
-            if (tp2_dense && store.map.count(p + "ffn_up.weight")) return bytes_h;
+            if (tp2_dense && store.map.count(p + "ffn_up.weight")) return clamp_direct(bytes_h);
             if (store.map.count(p + "ffn_up_exps.weight")) return moe_first_bytes(l);
         }
         for (unsigned nl = l + 1U; nl < cfg.n_layers; ++nl) {
             const std::string np = "blk." + std::to_string(nl) + ".";
             if ((tp2_gdp && gdp_state.count(nl)) || (tp2_attn && attn_cache.count(nl))) {
                 if (can_mixer_overlap_layer(nl, T) && ep_hooks.split_first_chunk_bytes)
-                    return ep_hooks.split_first_chunk_bytes(bytes_h);
-                return bytes_h;
+                    return clamp_direct(ep_hooks.split_first_chunk_bytes(bytes_h));
+                return clamp_direct(bytes_h);
             }
-            if (tp2_dense && store.map.count(np + "ffn_up.weight")) return bytes_h;
+            if (tp2_dense && store.map.count(np + "ffn_up.weight")) return clamp_direct(bytes_h);
             if (store.map.count(np + "ffn_up_exps.weight")) return moe_first_bytes(nl);
         }
         return 0U;
@@ -11225,12 +11229,9 @@ struct NanoRunner {
         (void)gtot;
     }
 
-    static bool pf_mixer_overlap_enabled() noexcept {
-        static const bool enabled = [] {
-            const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_PF_MIXER_OVERLAP");
-            if (v == nullptr || v[0] == '\0') return true;
-            return v[0] != '0' || v[1] != '\0';
-        }();
+    static bool pf_mixer_overlap_enabled() {
+        static const bool enabled =
+            strix::hip::core::nano_mapped_join::parse_strict_env_flag("STRIX_NANO_PF_MIXER_OVERLAP", true);
         return enabled;
     }
 
@@ -14392,8 +14393,16 @@ inline int run_main(int argc, char **argv) {
     runner.profile_decode = profile_decode;
     {
         const bool split_kv_default = (profile == "fast" || profile == "turbo");
-        const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_SPLIT_KV");
-        runner.split_kv_enabled = (v == nullptr || v[0] == '\0') ? split_kv_default : (v[0] != '0' || v[1] != '\0');
+        runner.split_kv_enabled =
+            strix::hip::core::nano_mapped_join::parse_strict_env_flag("STRIX_NANO_SPLIT_KV", split_kv_default);
+        if (profile == "exact" && runner.split_kv_enabled) {
+            throw std::invalid_argument("STRIX_NANO_SPLIT_KV=1 is disallowed under --profile exact (changes FP reduction order)");
+        }
+        const bool mixer_ovl = NanoRunner::pf_mixer_overlap_enabled();
+        const bool mapped_join = strix::hip::core::nano_mapped_join::mapped_decode_join_enabled();
+        std::cout << "Nano levers (rank " << eff_ep_rank << "): mixer_overlap=" << (mixer_ovl ? "on" : "off")
+                  << " mapped_decode_join=" << (mapped_join ? "on" : "off")
+                  << " split_kv=" << (runner.split_kv_enabled ? "on" : "off") << "\n";
     }
     auto prompt = parse_ids(prompt_ids_str);
     if (prompt_fill > 0) {

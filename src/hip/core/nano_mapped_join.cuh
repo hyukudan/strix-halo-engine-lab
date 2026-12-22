@@ -1,5 +1,5 @@
 #pragma once
-// Pinned host staging and opt-in GPU-mapped coherent BF16 decode join helpers for Nano EP2/TP2.
+// Pinned host staging and default-on GPU-mapped coherent BF16 decode join helpers for Nano EP2/TP2 (override with =0).
 // Mirrors the UMA coherent frame pattern in strix::dist::MappedReduction (include/strix/dist/mapped_reduction_hip.hpp)
 // while keeping kernels static in src/hip/core/ so multiple TUs never collide and layering stays clean.
 
@@ -19,13 +19,19 @@
 
 namespace strix::hip::core::nano_mapped_join {
 
-// GPU-mapped coherent BF16 decode joins (default on; set STRIX_NANO_MAPPED_DECODE_JOIN=0 to disable).
-inline bool mapped_decode_join_enabled() noexcept {
-    static const bool enabled = [] {
-        const char* raw = strix::envcfg::lookup_unrecorded("STRIX_NANO_MAPPED_DECODE_JOIN");
-        if (raw == nullptr || raw[0] == '\0') return true;
-        return raw[0] != '0' || raw[1] != '\0';
-    }();
+// Strict env boolean parser: unset/empty -> default_value; "0"/"false"/"off" -> false;
+// "1"/"true"/"on" -> true; anything else throws std::invalid_argument.
+inline bool parse_strict_env_flag(const char* name, bool default_value) {
+    const char* raw = strix::envcfg::lookup_unrecorded(name);
+    if (raw == nullptr || raw[0] == '\0') return default_value;
+    if (std::strcmp(raw, "1") == 0 || std::strcmp(raw, "true") == 0 || std::strcmp(raw, "on") == 0) return true;
+    if (std::strcmp(raw, "0") == 0 || std::strcmp(raw, "false") == 0 || std::strcmp(raw, "off") == 0) return false;
+    throw std::invalid_argument(std::string(name) + "=" + raw + ": expected 0|1|false|true|off|on");
+}
+
+// GPU-mapped coherent BF16 decode joins (default on; override with STRIX_NANO_MAPPED_DECODE_JOIN=0|false|off).
+inline bool mapped_decode_join_enabled() {
+    static const bool enabled = parse_strict_env_flag("STRIX_NANO_MAPPED_DECODE_JOIN", true);
     return enabled;
 }
 

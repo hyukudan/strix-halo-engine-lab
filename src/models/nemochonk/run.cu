@@ -671,8 +671,9 @@ int main(int argc, char **argv) try {
                                                std::size_t payload_bytes, unsigned layer,
                                                std::size_t next_payload_bytes) -> bool {
                 auto *direct = ep_state->opened.direct.get();
-                constexpr std::size_t kDirectMinBytes = 65536U; // Match dist_communicator.cpp mixed-layout 65536:host rule.
-                if (!direct || direct->capacity() == 0U || payload_bytes < kDirectMinBytes) return false;
+                if (!direct || direct->capacity() == 0U || payload_bytes < gguf_nano::kDirectMinBytes) return false;
+                const std::size_t hint_next =
+                    (next_payload_bytes >= gguf_nano::kDirectMinBytes) ? next_payload_bytes : 0U;
                 const std::size_t cap = direct->capacity();
                 const std::size_t max_chunk = (cap >= 4096U) ? (cap & ~std::size_t(4095U)) : cap;
                 static const bool pipeline_pieces = [] {
@@ -694,8 +695,8 @@ int main(int argc, char **argv) try {
                         const std::size_t next_off = off + max_chunk;
                         if (next_off < payload_bytes)
                             direct->expect_next(std::min(max_chunk, payload_bytes - next_off), 0U);
-                        else if (next_payload_bytes > 0U)
-                            direct->expect_next(std::min(max_chunk, next_payload_bytes), 0U);
+                        else if (hint_next > 0U)
+                            direct->expect_next(std::min(max_chunk, hint_next), 0U);
                         const dist::ExchangeIdentity eid{1ULL, ep_state->direct_req++, 0x4E393542U, layer};
                         direct->start(stream, tx_bytes + off, len, eid);
                         if (have_prev) direct->finish(stream, rx_bytes + prev_off);
@@ -709,8 +710,8 @@ int main(int argc, char **argv) try {
                         const std::size_t next_off = off + max_chunk;
                         if (next_off < payload_bytes)
                             direct->expect_next(std::min(max_chunk, payload_bytes - next_off), 0U);
-                        else if (next_payload_bytes > 0U)
-                            direct->expect_next(std::min(max_chunk, next_payload_bytes), 0U);
+                        else if (hint_next > 0U)
+                            direct->expect_next(std::min(max_chunk, hint_next), 0U);
                         const dist::ExchangeIdentity eid{1ULL, ep_state->direct_req++, 0x4E393542U, layer};
                         direct->start(stream, tx_bytes + off, len, eid);
                         direct->finish(stream, rx_bytes + off);
@@ -722,17 +723,18 @@ int main(int argc, char **argv) try {
                                                   std::size_t payload_bytes, unsigned layer,
                                                   std::size_t next_payload_bytes) -> gguf_nano::Ep2Hooks::SplitExchange {
                 auto *direct = ep_state->opened.direct.get();
-                constexpr std::size_t kDirectMinBytes = 65536U; // Match dist_communicator.cpp mixed-layout 65536:host rule.
-                if (!direct || direct->capacity() == 0U || payload_bytes < kDirectMinBytes) return {};
+                if (!direct || direct->capacity() == 0U || payload_bytes < gguf_nano::kDirectMinBytes) return {};
+                const std::size_t hint_next =
+                    (next_payload_bytes >= gguf_nano::kDirectMinBytes) ? next_payload_bytes : 0U;
                 const std::size_t max_chunk = dist::ring_max_chunk_bytes(direct->capacity());
                 if (max_chunk == 0U) return {};
                 auto make_id = [ep_state, layer]() {
                     return dist::ExchangeIdentity{1ULL, ep_state->direct_req++, 0x4E393542U, layer};
                 };
                 auto split = std::make_shared<decltype(dist::make_split_allreduce(
-                    direct, stream, tx_bytes, rx_bytes, payload_bytes, max_chunk, next_payload_bytes, make_id))>(
+                    direct, stream, tx_bytes, rx_bytes, payload_bytes, max_chunk, hint_next, make_id))>(
                     dist::make_split_allreduce(
-                        direct, stream, tx_bytes, rx_bytes, payload_bytes, max_chunk, next_payload_bytes, make_id));
+                        direct, stream, tx_bytes, rx_bytes, payload_bytes, max_chunk, hint_next, make_id));
                 split->start();
                 return gguf_nano::Ep2Hooks::SplitExchange{
                     [split]() { return split->has_more(); },
