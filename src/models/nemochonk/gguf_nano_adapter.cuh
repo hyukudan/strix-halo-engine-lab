@@ -9801,8 +9801,18 @@ struct Ep2Hooks {
     std::function<void(std::span<const unsigned>, float *, std::size_t)> exchange_sum_f32;
     std::function<void(std::span<const unsigned>, const std::uint16_t *, std::uint16_t *, std::size_t)> exchange_raw_u16;
     std::function<void(unsigned *, float *, unsigned)> exchange_argmax;
+    // Single-stream split exchange handle (owned by run.cu via strix::dist::SplitAllReduce).
+    struct SplitExchange {
+        std::function<bool()> has_more;
+        std::function<bool()> is_done;
+        std::function<bool()> advance;
+        std::function<void()> finish;
+        explicit operator bool() const noexcept { return bool(finish); }
+    };
     // Returns true if GPU-direct handled the exchange on `stream`.
     std::function<bool(hipStream_t, const std::byte *, std::byte *, std::size_t, unsigned, std::size_t)> direct_exchange;
+    std::function<SplitExchange(hipStream_t, const std::byte *, std::byte *, std::size_t, unsigned, std::size_t)> direct_split_start;
+    std::function<std::size_t(std::size_t)> split_first_chunk_bytes;
     std::function<void(hipStream_t)> direct_quiesce;
     std::function<void(std::ostream &)> print_stats;
     bool has_direct = false;
@@ -11063,6 +11073,27 @@ struct NanoRunner {
     }
 
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+    bool can_mixer_overlap_layer(unsigned l, unsigned T) const {
+#ifdef STRIX_NANO_HAS_BLAS
+        static const bool no_hc_fuse = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_HC_FUSE") != nullptr);
+        if (!pf_mixer_overlap_enabled()) return false;
+        if (no_hc_fuse) return false;
+        if (T <= 8U || ep_world <= 1U || !ep_hooks.has_direct || !ep_hooks.direct_split_start) return false;
+        if (((T * cfg.hidden) % 256U) != 0U) return false;
+        const std::string p = "blk." + std::to_string(l) + ".";
+        const bool has_dense = (store.map.count(p + "ffn_up.weight") != 0);
+        if (has_dense) return false;
+        const bool has_moe = (store.map.count(p + "ffn_up_exps.weight") != 0);
+        if (!has_moe) return false;
+        const bool is_gdp_l = (gdp_state.count(l) != 0);
+        const bool is_attn_l = !is_gdp_l && (attn_cache.count(l) != 0);
+        return (is_gdp_l && tp2_gdp) || (is_attn_l && tp2_attn);
+#else
+        (void)l; (void)T;
+        return false;
+#endif
+    }
+
     std::size_t next_ep_bytes(unsigned l, unsigned T, int phase) const {
         if (T <= 8U || ep_world <= 1U || !ep_hooks.has_direct) return 0U;
         const std::size_t bytes_h = std::size_t(dist::int8_g256_floats(T * cfg.hidden)) * sizeof(float);
@@ -11076,8 +11107,11 @@ struct NanoRunner {
         }
         for (unsigned nl = l + 1U; nl < cfg.n_layers; ++nl) {
             const std::string np = "blk." + std::to_string(nl) + ".";
-            if (tp2_gdp && gdp_state.count(nl)) return bytes_h;
-            if (tp2_attn && attn_cache.count(nl)) return bytes_h;
+            if ((tp2_gdp && gdp_state.count(nl)) || (tp2_attn && attn_cache.count(nl))) {
+                if (can_mixer_overlap_layer(nl, T) && ep_hooks.split_first_chunk_bytes)
+                    return ep_hooks.split_first_chunk_bytes(bytes_h);
+                return bytes_h;
+            }
             if (tp2_dense && store.map.count(np + "ffn_up.weight")) return bytes_h;
             if (store.map.count(np + "ffn_up_exps.weight")) return bytes_moe;
         }
@@ -11121,6 +11155,33 @@ struct NanoRunner {
                 pf.ep_tx_i8->p + w1, pf.ep_rx_i8->p + w1, d_buf2, g2);
         }
         (void)gtot;
+    }
+
+    static bool pf_mixer_overlap_enabled() noexcept {
+        static const bool enabled = [] {
+            const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_PF_MIXER_OVERLAP");
+            return v != nullptr && v[0] == '1' && v[1] == '\0';
+        }();
+        return enabled;
+    }
+
+    Ep2Hooks::SplitExchange ep2_start_i8_prefill_split(float *d_buf, unsigned n_ep, unsigned layer_tag,
+                                                       std::size_t next_payload_bytes) {
+        if ((n_ep % 256U) != 0U)
+            throw std::runtime_error("EP2 INT8_G256 requires n_ep % 256 == 0");
+        if (!ep_hooks.direct_split_start) return {};
+        const unsigned g1 = n_ep / 256U;
+        const std::size_t wire_bytes = std::size_t(dist::int8_g256_floats(n_ep)) * sizeof(float);
+        dist::pack_int8_g256<<<g1, 64, 0, stream>>>(d_buf, pf.ep_tx_i8->p, g1);
+        return ep_hooks.direct_split_start(stream,
+                                           reinterpret_cast<const std::byte *>(pf.ep_tx_i8->p),
+                                           reinterpret_cast<std::byte *>(pf.ep_rx_i8->p),
+                                           wire_bytes, layer_tag, next_payload_bytes);
+    }
+
+    void ep2_finish_i8_prefill_sum(float *d_buf, unsigned n_ep) {
+        const unsigned g1 = n_ep / 256U;
+        dist::sum_mapped_int8_g256<<<g1, 64, 0, stream>>>(pf.ep_tx_i8->p, pf.ep_rx_i8->p, d_buf, g1);
     }
 
     void ep2_do_decode_join(float *d_buf, size_t n_floats, const unsigned *d_ids, size_t n_ids,
@@ -11196,7 +11257,8 @@ struct NanoRunner {
 
     void gdp_block_batch(unsigned l, unsigned T, bool save_snaps, bool skip_hc_read = false,
                          const float *next_hc_read_w = nullptr, const float *next_norm_w = nullptr,
-                         float *next_x_dst = nullptr, bool multislot = false, bool multislot_verify2 = false) {
+                         float *next_x_dst = nullptr, bool multislot = false, bool multislot_verify2 = false,
+                         bool defer_ep_and_hc = false) {
         const std::string p = "blk." + std::to_string(l) + ".";
         prof_start();
         if (!skip_hc_read) {
@@ -11665,6 +11727,7 @@ struct NanoRunner {
 #endif
 
         launch_matmat(p + "attn_output.weight", pf.gdp_out->p, pf.y->p, T, GH * 64, cfg.hidden);
+        if (defer_ep_and_hc) return;
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         if (tp2_gdp) {
             if (T > 8U) {
@@ -11687,7 +11750,8 @@ struct NanoRunner {
 
     void attn_block_batch(unsigned l, unsigned T, const unsigned *d_pos0, bool skip_hc_read = false,
                           const float *next_hc_read_w = nullptr, const float *next_norm_w = nullptr,
-                          float *next_x_dst = nullptr, bool multislot = false, bool multislot_verify2 = false) {
+                          float *next_x_dst = nullptr, bool multislot = false, bool multislot_verify2 = false,
+                          bool defer_ep_and_hc = false) {
         const std::string p = "blk." + std::to_string(l) + ".";
         prof_start();
         if (!skip_hc_read) {
@@ -11940,6 +12004,7 @@ struct NanoRunner {
         prof_dec_mark(&dec_prof.attn_decode_ms);
 
         launch_matmat(p + "attn_output.weight", pf.attn_out->p, pf.y->p, T, AH * cfg.head_dim, cfg.hidden);
+        if (defer_ep_and_hc) return;
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         if (tp2_attn) {
             if (T > 8U) {
@@ -12035,7 +12100,12 @@ struct NanoRunner {
 
     void moe_ffn_batch(unsigned l, unsigned T, bool skip_hc_read = false,
                        const float *next_wr0 = nullptr, const float *next_gn0 = nullptr, float *next_dst0 = nullptr,
-                       const float *next_wr1 = nullptr, const float *next_gn1 = nullptr, float *next_dst1 = nullptr) {
+                       const float *next_wr1 = nullptr, const float *next_gn1 = nullptr, float *next_dst1 = nullptr
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+                       , Ep2Hooks::SplitExchange *mixer_split = nullptr,
+                       const std::function<void()> *finish_mixer_cb = nullptr
+#endif
+                       ) {
         const std::string p = "blk." + std::to_string(l) + ".";
         prof_start();
         if (!skip_hc_read) {
@@ -12300,10 +12370,21 @@ struct NanoRunner {
                     invert_perm_kernel<<<(total_slots + 255) / 256, 256, 0, stream>>>(
                         pf.sorted_orig_slot->p, pf.orig_to_sorted->p, total_slots);
                     prof_start();
-                    nano_hip_pf::launch_moe_b17_w4a16_wmma(
-                        up_exps.dev->p, dn_exps.dev->p, pf.offsets->p, pf.sorted_tok->p,
-                        pf.moe_z->p, pf.moe_z_bf16->p, pf.moe_act_bf16->p, pf.moe_slots->p,
-                        cfg.experts, total_slots, cfg.latent, MINTER, cfg.expert_clamp, stream);
+                    if (mixer_split && *mixer_split) {
+                        nano_hip_pf::launch_moe_b17_w4a16_wmma_up(
+                            up_exps.dev->p, pf.offsets->p, pf.sorted_tok->p,
+                            pf.moe_z->p, pf.moe_z_bf16->p, pf.moe_act_bf16->p,
+                            cfg.experts, total_slots, cfg.latent, MINTER, cfg.expert_clamp, stream);
+                        if (mixer_split->has_more()) (void)mixer_split->advance();
+                        nano_hip_pf::launch_moe_b17_w4a16_wmma_down(
+                            dn_exps.dev->p, pf.offsets->p, pf.moe_act_bf16->p, pf.moe_slots->p,
+                            cfg.experts, total_slots, cfg.latent, MINTER, stream);
+                    } else {
+                        nano_hip_pf::launch_moe_b17_w4a16_wmma(
+                            up_exps.dev->p, dn_exps.dev->p, pf.offsets->p, pf.sorted_tok->p,
+                            pf.moe_z->p, pf.moe_z_bf16->p, pf.moe_act_bf16->p, pf.moe_slots->p,
+                            cfg.experts, total_slots, cfg.latent, MINTER, cfg.expert_clamp, stream);
+                    }
                 } else {
                     ep_remap_ids_kernel<<<(total_slots + 255) / 256, 256, 0, stream>>>(
                         pf.moe_ids->p, pf.ep_local_ids->p, total_slots, ep_exp_start, ep_exp_count);
@@ -12318,15 +12399,34 @@ struct NanoRunner {
                         pf.ep_local_ids->p, total_slots, pf.cursors->p, pf.sorted_orig_slot->p,
                         pf.sorted_tok->p, pf.orig_to_sorted->p, cfg.top_k);
                     prof_start();
-                    nano_hip_pf::launch_moe_b17_w4a16_wmma(
-                        up_exps.dev->p, dn_exps.dev->p, pf.offsets->p, pf.sorted_tok->p,
-                        pf.moe_z->p, pf.moe_z_bf16->p, pf.moe_act_bf16->p, pf.moe_slots->p,
-                        ep_exp_count, total_slots, cfg.latent, INTER, cfg.expert_clamp, stream);
+                    if (mixer_split && *mixer_split) {
+                        nano_hip_pf::launch_moe_b17_w4a16_wmma_up(
+                            up_exps.dev->p, pf.offsets->p, pf.sorted_tok->p,
+                            pf.moe_z->p, pf.moe_z_bf16->p, pf.moe_act_bf16->p,
+                            ep_exp_count, total_slots, cfg.latent, INTER, cfg.expert_clamp, stream);
+                        if (mixer_split->has_more()) (void)mixer_split->advance();
+                        nano_hip_pf::launch_moe_b17_w4a16_wmma_down(
+                            dn_exps.dev->p, pf.offsets->p, pf.moe_act_bf16->p, pf.moe_slots->p,
+                            ep_exp_count, total_slots, cfg.latent, INTER, stream);
+                    } else {
+                        nano_hip_pf::launch_moe_b17_w4a16_wmma(
+                            up_exps.dev->p, dn_exps.dev->p, pf.offsets->p, pf.sorted_tok->p,
+                            pf.moe_z->p, pf.moe_z_bf16->p, pf.moe_act_bf16->p, pf.moe_slots->p,
+                            ep_exp_count, total_slots, cfg.latent, INTER, cfg.expert_clamp, stream);
+                    }
                 }
                 pf_prof.moe_gemm_ms += prof_mark();
                 moe_combine_partial_batch_kernel<<<T, 256, 0, stream>>>(
                     pf.moe_slots->p, pf.orig_to_sorted->p, nullptr, pf.moe_weights->p,
                     pf.moe_mixed->p, cfg.latent, cfg.top_k, cfg.expert_scale);
+
+                // Complete overlapped mixer exchange and its hc write/read BEFORE
+                // either run_shexp_local() reads pf.x or the FFN join packs ep_tx_i8.
+                if (mixer_split && *mixer_split) {
+                    while (mixer_split->has_more()) (void)mixer_split->advance();
+                    mixer_split->finish();
+                    if (finish_mixer_cb && *finish_mixer_cb) (*finish_mixer_cb)();
+                }
 
                 const unsigned n_ep = T * cfg.latent;
                 const std::size_t next_bytes = next_ep_bytes(l, T, 2);
@@ -12915,6 +13015,45 @@ struct NanoRunner {
             const float *next_gn = fuse_wr_rd ? store.f32(p + "ffn_norm.weight") : nullptr;
             float *next_dst = fuse_wr_rd ? pf.x->p : nullptr;
             if (fuse_wr_rd) skip_ffn_hc = true;
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+            const bool is_gdp_l = (gdp_state.count(l) != 0);
+            const bool can_mixer_overlap = can_mixer_overlap_layer(l, T) && has_moe && !has_dense_ffn && fuse_wr_rd;
+            Ep2Hooks::SplitExchange mixer_split;
+            std::function<void()> finish_mixer_cb;
+            if (can_mixer_overlap) {
+                static const bool force_bf16_moe_ep = (strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_BF16") != nullptr);
+                if (force_bf16_moe_ep)
+                    throw std::runtime_error("STRIX_NANO_MOE_BF16 is not supported with --ep2-world 2");
+                if (is_gdp_l)
+                    gdp_block_batch(l, T, save_gdp_snaps, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2, true);
+                else
+                    attn_block_batch(l, T, d_pos0, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2, true);
+                // Pre-size hip_x16_tmp before first split.start() so routed MoE cannot reallocate mid-flight.
+                const size_t x16_need = size_t(T) * cfg.hidden;
+                if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < x16_need)
+                    pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(x16_need);
+                const unsigned n_ep_mix = T * cfg.hidden;
+                const unsigned mix_tag = (l << 4U) | (is_gdp_l ? 1U : 2U);
+                mixer_split = ep2_start_i8_prefill_split(pf.y->p, n_ep_mix, mix_tag, next_ep_bytes(l, T, 0));
+                if (mixer_split) {
+                    finish_mixer_cb = [this, p, T, n_ep_mix, next_wr, next_gn, next_dst, is_gdp_l]() {
+                        ep2_finish_i8_prefill_sum(pf.y->p, n_ep_mix);
+                        hc_write_add_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
+                            pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
+                            pf.y->p, next_wr, next_gn, next_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps);
+                        if (is_gdp_l) pf_prof.gdp_out_ms += prof_mark();
+                        else pf_prof.attn_out_ms += prof_mark();
+                    };
+                } else {
+                    ep2_exchange_i8_prefill(pf.y->p, n_ep_mix, mix_tag, next_ep_bytes(l, T, 0));
+                    hc_write_add_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
+                        pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
+                        pf.y->p, next_wr, next_gn, next_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps);
+                    if (is_gdp_l) pf_prof.gdp_out_ms += prof_mark();
+                    else pf_prof.attn_out_ms += prof_mark();
+                }
+            } else
+#endif
             if (gdp_state.count(l)) gdp_block_batch(l, T, save_gdp_snaps, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2);
             else if (attn_cache.count(l)) attn_block_batch(l, T, d_pos0, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2);
 
@@ -12938,6 +13077,13 @@ struct NanoRunner {
                 }
             }
             if (has_dense_ffn) dense_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1);
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+            else if (has_moe && mixer_split) {
+                moe_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, &mixer_split, &finish_mixer_cb);
+                if (!mixer_split.is_done || !mixer_split.is_done())
+                    throw std::logic_error("split_allreduce: mixer split exchange did not finish inside moe_ffn_batch");
+            }
+#endif
             else if (has_moe) moe_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1);
         }
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)

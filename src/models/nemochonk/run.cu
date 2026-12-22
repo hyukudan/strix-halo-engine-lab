@@ -18,6 +18,7 @@
 #ifdef STRIX_ROW_EP2
 #include "core/sha256.hpp"
 #include "strix/dist/open_transport.hpp"
+#include "strix/dist/split_allreduce_hip.hpp"
 #include "strix/exec/ep_rows.hpp"
 #include "strix/pair/handshake_hip.hpp"
 #endif
@@ -715,6 +716,34 @@ int main(int argc, char **argv) try {
                     }
                 }
                 return true;
+            };
+            hooks.direct_split_start = [ep_state](hipStream_t stream, const std::byte *tx_bytes, std::byte *rx_bytes,
+                                                  std::size_t payload_bytes, unsigned layer,
+                                                  std::size_t next_payload_bytes) -> gguf_nano::Ep2Hooks::SplitExchange {
+                auto *direct = ep_state->opened.direct.get();
+                if (!direct || direct->capacity() == 0U || payload_bytes == 0U) return {};
+                const std::size_t max_chunk = dist::ring_max_chunk_bytes(direct->capacity());
+                if (max_chunk == 0U) return {};
+                auto make_id = [ep_state, layer]() {
+                    return dist::ExchangeIdentity{1ULL, ep_state->direct_req++, 0x4E393542U, layer};
+                };
+                auto split = std::make_shared<decltype(dist::make_split_allreduce(
+                    direct, stream, tx_bytes, rx_bytes, payload_bytes, max_chunk, next_payload_bytes, make_id))>(
+                    dist::make_split_allreduce(
+                        direct, stream, tx_bytes, rx_bytes, payload_bytes, max_chunk, next_payload_bytes, make_id));
+                split->start();
+                return gguf_nano::Ep2Hooks::SplitExchange{
+                    [split]() { return split->has_more(); },
+                    [split]() { return split->is_done(); },
+                    [split]() { return split->advance(); },
+                    [split]() { split->finish(); },
+                };
+            };
+            hooks.split_first_chunk_bytes = [ep_state](std::size_t payload_bytes) -> std::size_t {
+                auto *direct = ep_state->opened.direct.get();
+                if (!direct || direct->capacity() == 0U || payload_bytes == 0U) return payload_bytes;
+                const std::size_t max_chunk = dist::ring_max_chunk_bytes(direct->capacity());
+                return dist::validate_next_ep_hint(payload_bytes, max_chunk, /*next_is_equal_split=*/true, 4U);
             };
             hooks.direct_quiesce = [ep_state](hipStream_t stream) {
                 if (ep_state->opened.direct && ep_state->opened.direct->capacity() > 0U)
