@@ -25,7 +25,7 @@ cmake --build build-rtx --target strix-cuda-qwen-serve
 ```powershell
 .\build-rtx\strix-cuda-qwen-serve.exe --model Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00003.gguf `
   --mtp-sidecar MTP.gguf --draft-vocab DRAFT_VOCAB --tables TABLES_DIR --rope-table ROPE_TABLE `
-  --bind 127.0.0.1 --port 8090
+  --bind 127.0.0.1 --port 8080
 ```
 
 `--model`, `--tables` and `--rope-table` are required. Split GGUF parts are found from the first part.
@@ -35,7 +35,7 @@ beside the model. Omit `--mtp-sidecar` to use discovery, or keep it to select a 
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--bind`, `--port` | `127.0.0.1`, `8090` | Listen address. |
+| `--bind`, `--port` | `127.0.0.1`, `8080` | Listen address. |
 | `--api-key-file F` | none | Require the key in `F` as a bearer token. |
 | `--model-id ID` | `qwen3.8-flash-next` | Model name reported by the API. |
 | `--max-positions N` | 32768 | Context cap per session. A prompt longer than the context returns `context_length_exceeded`; a session never spills to system memory. |

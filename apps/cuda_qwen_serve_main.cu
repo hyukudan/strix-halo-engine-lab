@@ -6,7 +6,7 @@
 // hc_mma / qsa_mma forms run only on prefill blocks and act on decode through the prompt's K/V and recurrent state.
 //
 //   strix-cuda-qwen-serve --model M.gguf --tables DIR --rope-table rope_cs.bin [--mtp-sidecar S.gguf --draft-vocab V.bin]
-//       [--max-positions 32768] [--bind 127.0.0.1] [--port 8090] [--api-key-file F] [--model-id ID]
+//       [--max-positions 32768] [--bind 127.0.0.1] [--port 8080] [--api-key-file F] [--model-id ID]
 //       [--mtp-depth 7] [--min-p P (default 0.7, in [0,1])] [--max-queue 64] [--http-slots 16] [--prefill-chunk 1024|auto] [--prefill-overlap-rows 1024]
 //       [--admit-grace-ms 2] [--cohort-depth fair|max] [--slot-margin-mib 2048] [--block-rows N] [--mtp-defer-prompt on|off]
 //       [--http-anthropic-thinking-budget enforce|note]
@@ -153,7 +153,7 @@ struct Options {
     std::string vision;  // --vision MMPROJ.gguf: image_url content parts (Qwen4 projector, shared media bridge)
     std::vector<std::string> prompt_files;
     std::optional<std::uint32_t> generate;
-    int port = 8090;
+    int port = 8080;
     std::uint32_t mtp_depth = 7, max_queue = 64;
     float min_p = 0.7F;                         // resolved draft min-p (strix/mtp_draft_profiles.hpp, CUDA)
     std::optional<float> min_p_explicit;        // --min-p: always wins (0 is a real value)

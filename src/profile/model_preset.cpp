@@ -246,6 +246,36 @@ ModelLaunch load_model_launch(const std::filesystem::path& directory, std::strin
     return result;
 }
 
+namespace {
+std::vector<std::filesystem::path> launch_config_directories() {
+    std::vector<std::filesystem::path> dirs;
+    dirs.emplace_back(".");
+    const auto nonempty_env = [](const char* name) -> std::string {
+        const char* value = std::getenv(name);
+        return value && value[0] != '\0' ? std::string(value) : std::string();
+    };
+#ifdef _WIN32
+    if (const auto appdata = nonempty_env("APPDATA"); !appdata.empty())
+        dirs.push_back(std::filesystem::path(appdata) / "strix");
+    if (const auto program_data = nonempty_env("ProgramData"); !program_data.empty())
+        dirs.push_back(std::filesystem::path(program_data) / "Strix");
+#else
+    if (const auto xdg = nonempty_env("XDG_CONFIG_HOME"); !xdg.empty())
+        dirs.push_back(std::filesystem::path(xdg) / "strix");
+    else if (const auto home = nonempty_env("HOME"); !home.empty())
+        dirs.push_back(std::filesystem::path(home) / ".config" / "strix");
+#endif
+    return dirs;
+}
+} // namespace
+
+ModelLaunch load_model_launch_defaults(std::string_view model, std::string_view verb) {
+    for (const auto& dir : launch_config_directories()) {
+        if (auto found = load_model_launch(dir, model, verb); !found.asset.empty()) return found;
+    }
+    return {};
+}
+
 void ModelPreset::append_options(std::vector<std::string>& args, std::string_view kv_option) const {
     const auto has = [&args](std::string_view option) {
         return std::ranges::any_of(args, [option](std::string_view arg) {

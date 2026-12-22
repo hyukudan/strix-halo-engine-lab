@@ -506,7 +506,7 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
     if (!req.router_args.empty())
         invalid(req.router_args.front() + " is a strix-router option: it requires serve --pair --replica URL --replica URL");
     if (description && req.asset.empty() && req.args.empty() && alias(entry, req.model)) {
-        auto local = profile::load_model_launch(".", entry.name, req.verb == Verb::serve ? "serve" : "run");
+        auto local = profile::load_model_launch_defaults(entry.name, req.verb == Verb::serve ? "serve" : "run");
         req.asset = std::move(local.asset);
         req.args = std::move(local.args);
         req.moe_expansion.inherit(req.args);

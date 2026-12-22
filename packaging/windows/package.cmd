@@ -19,13 +19,16 @@ where cl >nul 2>nul || (echo package.cmd: no MSVC x64 compiler; run from a VS x6
 set "COMMON=-G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=cl -DBUILD_TESTING=OFF -DSTRIX_PACKAGING=ON -DCMAKE_SKIP_INSTALL_ALL_DEPENDENCY=ON -DCMAKE_CUDA_ARCHITECTURES=%ARCHS% "-DCMAKE_CUDA_COMPILER=%CUDA_PATH:\=/%/bin/nvcc.exe""
 if /i "%MODE%"=="qwen" (
   set "OPTS=-DSTRIX_CUDA_QWEN_ONLY=ON"
-  set "TARGETS=strix-cuda-qwen-serve strix-cuda-qwen-prefill-service"
 ) else if /i "%MODE%"=="ds41" (
   if "%TIERSTREAM%"=="" (echo %USAGE% & exit /b 2)
   set "OPTS=-DSTRIX_CUDA_DS41_ONLY=ON -DSTRIX_ENABLE_CUDA_DS41=ON -DSTRIX_FAMILY_DEEPSEEK41=ON -DSTRIX_ENABLE_HIP_RUNTIME=OFF -DSTRIX_TIERSTREAM_DIR=%TIERSTREAM%"
-  set "TARGETS=strix-cuda-ds41-replica strix-cuda-ds41-decode strix-cuda-ds41-prefill strix-cuda-ds41-prefill-service strix-cuda-ds41-pipeline-front strix-cuda-ds41-multi-front"
 ) else (echo %USAGE% & exit /b 2)
 cmake -S "%SRC%" -B "%BUILD%" %COMMON% %OPTS% > "%BUILD%-configure.log" 2>&1 || (echo configure failed: %BUILD%-configure.log & exit /b 1)
+set "RECEIPT=%BUILD%\packaging\build-cuda-%MODE%.txt"
+if not exist "%RECEIPT%" (echo missing build receipt: %RECEIPT% & exit /b 1)
+set "TARGETS="
+for /f "usebackq delims=" %%L in (`powershell -NoProfile -Command "$i=$false; (Get-Content -LiteralPath '%RECEIPT%' | ForEach-Object { if ($_ -eq 'executables:') { $i=$true } elseif ($i -and $_ -match '^  (core|tools|cuda):([A-Za-z0-9_.-]+)$') { $Matches[2] } elseif ($i) { $i=$false } }) -join ' '"`) do set "TARGETS=%%L"
+if "%TARGETS%"=="" (echo no packaged executables in %RECEIPT% & exit /b 1)
 cmake --build "%BUILD%" --target %TARGETS% > "%BUILD%-build.log" 2>&1 || (echo build failed: %BUILD%-build.log & exit /b 1)
 pushd "%BUILD%"
 cpack > cpack.log 2>&1 || (echo cpack failed: %BUILD%\cpack.log & popd & exit /b 1)
