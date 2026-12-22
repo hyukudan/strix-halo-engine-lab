@@ -118,9 +118,12 @@ bool Engine::Impl::bind_pair_forward_key(PairGraphBinding& key, unsigned phase, 
 template <class Enqueue>
 bool Engine::Impl::try_pair_forward(xfer::XferExchange& exchange, std::span<const Row> rows, unsigned layers_count,
                       const SpecRows* spec, Enqueue&& enqueue) {
-    auto diagnostics = forward_diagnostics(native_step_paths && moe_fast && boundary_fused && !units.active && !kv_shard);
-    diagnostics.workspace_guard = strix::envcfg::lookup_unrecorded("STRIX_GLM_WS_GUARD") != nullptr;
     const auto width = static_cast<unsigned>(rows.size());
+    // GlmPfPath::moe allocates/updates pinned expert tables lazily (hipHostMalloc / hipStreamSynchronize)
+    // when wide_decode runs single_pass_exact; keep those wide rounds eager so stream capture cannot poison.
+    const bool wide_pf_exact = width > decode_rows && pf_installed && pf && pf->exact_linears();
+    auto diagnostics = forward_diagnostics(native_step_paths && moe_fast && boundary_fused && !units.active && !kv_shard && !wide_pf_exact);
+    diagnostics.workspace_guard = strix::envcfg::lookup_unrecorded("STRIX_GLM_WS_GUARD") != nullptr;
     const ::strix::serve::PairForwardStep step{width, layers_count, spec != nullptr, defer_layer_flag};
     const ::strix::serve::PairForwardState state{X, X2, cur_layer, xb_publish_count};
     const auto ready = [&] {
