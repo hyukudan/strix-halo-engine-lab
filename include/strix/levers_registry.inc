@@ -272,6 +272,7 @@
 {"STRIX_DS41_DECODER_REPLAY", "number", "site", "unclassified", "docs/optimizations.json"},
 {"STRIX_DS41_DECODER_REPLAY_ORACLE", "flag", "off", "unclassified", ""},
 {"STRIX_DS41_DECODE_PREFETCH", "text", "site", "unclassified", "docs/models/deepseek-v4.1/production-defaults.md"},
+{"STRIX_DS41_DECODE_WIRE", "text", "site", "fast", ""},
 {"STRIX_DS41_DEFER_DECODER", "flag", "on", "unclassified", "docs/models/deepseek-v4.1/README.es.md"},
 {"STRIX_DS41_DENSE_FORM", "flag", "on", "unclassified", ""},
 {"STRIX_DS41_DENSE_SELECT", "text", "site", "unclassified", "docs/engine/optimization-table.md"},

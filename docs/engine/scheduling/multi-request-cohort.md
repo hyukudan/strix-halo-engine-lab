@@ -642,11 +642,10 @@ geometry prior), with bounded single-lane periodic re-probes to detect
 prose-to-code transitions. Gated lanes decode their anchor row only, so emitted
 token IDs remain bit-identical to plain decode (EXACT).
 
-With this gate enabled and at least five live lanes, verification has a
-12-row budget including anchors, even during warmup, trials and reprobes.
-Eight anchors leave at most four draft rows. A smaller backend limit wins.
-If anchors alone exceed twelve, all anchors progress without draft rows.
-Widths nine through twelve still count as `cohort_wide`.
+With this gate enabled and at least five live lanes, verification uses the
+configured `row_limit` budget (`gate.busy_rows = c.row_limit`) including
+anchors, even during warmup, trials and reprobes. A smaller backend limit wins.
+If anchors alone exceed `row_limit`, all anchors progress without draft rows.
 
 The same route decides a sampled row of a step with one logit gather, one
 stream wait, one sampler call and one token publish per row. With
