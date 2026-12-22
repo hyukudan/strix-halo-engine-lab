@@ -215,13 +215,14 @@ void test_chat_request_builder_and_sse_parser() {
         ": keepalive\r\n"
         "\r\n"
         "data: {\"id\":\"c1\",\"model\":\"qwen3.8-flash\",\"choices\":[{\"delta\":{\"reasoning_content\":\"think \"}}]}\r\n"
+        "\r\n"
         "data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"content\":\"Hi";
     const std::string_view part2 =
-        " there\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n"
-        "data: {\"error\":{\"message\":\"context limit exceeded\",\"type\":\"invalid_request_error\",\"code\":\"ctx_overflow\"}}\n"
-        "data: {\"error\":\"upstream unavailable\"}\n"
-        "data: {not-json}\n"
-        "data: [DONE]\n";
+        " there\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n"
+        "data: {\"error\":{\"message\":\"context limit exceeded\",\"type\":\"invalid_request_error\",\"code\":\"ctx_overflow\"}}\n\n"
+        "data: {\"error\":\"upstream unavailable\"}\n\n"
+        "data: {not-json}\n\n"
+        "data: [DONE]\n\n";
 
     auto events = parser.feed(part1);
     const auto more = parser.feed(part2);
@@ -287,8 +288,164 @@ void test_prompt_ids_separation_contract() {
 
     const auto ids_sep = strix::cli::classify_run_input({"--prompt-ids", "10, 20"});
     CHECK(ids_sep.mode == strix::cli::RunInputMode::prompt_ids);
+    CHECK(!ids_sep.error.has_value());
     CHECK(ids_sep.prompt_ids.size() == 2);
     CHECK(ids_sep.prompt_ids[0] == 10 && ids_sep.prompt_ids[1] == 20);
+
+    // Invalid token ids must return an explicit error instead of silently dropping tokens.
+    const auto bad_tok = strix::cli::classify_run_input({"--prompt-ids=1,foo,3"});
+    CHECK(bad_tok.mode == strix::cli::RunInputMode::prompt_ids);
+    CHECK(bad_tok.error.has_value());
+    CHECK(bad_tok.prompt_ids.empty());
+
+    const auto missing_val = strix::cli::classify_run_input({"--prompt-ids"});
+    CHECK(missing_val.mode == strix::cli::RunInputMode::prompt_ids);
+    CHECK(missing_val.error.has_value());
+
+    const auto empty_eq = strix::cli::classify_run_input({"--prompt-ids="});
+    CHECK(empty_eq.mode == strix::cli::RunInputMode::prompt_ids);
+    CHECK(empty_eq.error.has_value());
+}
+
+void test_review_fixes_planner() {
+    // 1. Missing execution_identity refused for every multi-node plan (even without pair_requested).
+    {
+        strix::cli::LaunchPlanInput in;
+        in.model_name = "qwen4-35b-a3b";
+        in.memory.weights_bytes = GiB(40);
+        in.overrides.pair_mode = strix::cli::PairModeOverride::replica;
+        in.overrides.pair_requested = false;
+        in.nodes.push_back({"n0", "A", GiB(128), GiB(100), true, "", 0});
+        in.nodes.push_back({"n1", "B", GiB(128), GiB(100), true, "", 0});
+        const auto plan = strix::cli::build_launch_plan(in);
+        CHECK(!plan.admitted());
+        CHECK(plan.refusal_code == "identity_mismatch");
+    }
+
+    // 2. Split refused when transport is "none".
+    {
+        strix::cli::LaunchPlanInput in;
+        in.model_name = "deepseek-v4.1-flash";
+        in.memory.weights_bytes = GiB(140);
+        in.memory.supports_split = true;
+        in.link = {"none", 0, false, 0.0, true, true, ""};
+        in.nodes.push_back({"n0", "A", GiB(128), GiB(110), true, "id-1", 0});
+        in.nodes.push_back({"n1", "B", GiB(128), GiB(110), true, "id-1", 0});
+        const auto auto_plan = strix::cli::build_launch_plan(in);
+        CHECK(!auto_plan.admitted());
+        CHECK(auto_plan.refusal_code == "no_link");
+
+        in.overrides.pair_mode = strix::cli::PairModeOverride::split;
+        const auto exp_plan = strix::cli::build_launch_plan(in);
+        CHECK(!exp_plan.admitted());
+        CHECK(exp_plan.refusal_code == "no_link");
+    }
+
+    // 3. Split capped to 2 nodes when 3 nodes exist; selects best 2 by free memory.
+    {
+        strix::cli::LaunchPlanInput in;
+        in.model_name = "deepseek-v4.1-flash";
+        in.memory.weights_bytes = GiB(140);
+        in.memory.supports_split = true;
+        in.link = {"usb4", 2, true, 30.0, true, true, ""};
+        in.nodes.push_back({"n0", "A", GiB(128), GiB(90), true, "id-1", 0});
+        in.nodes.push_back({"n1", "B", GiB(128), GiB(110), true, "id-1", 0});
+        in.nodes.push_back({"n2", "C", GiB(128), GiB(105), true, "id-1", 0});
+        const auto plan = strix::cli::build_launch_plan(in);
+        CHECK(plan.admitted());
+        CHECK(plan.mode == strix::cli::LaunchMode::split);
+        CHECK(plan.nodes.size() == 3);
+        CHECK(plan.nodes[0].role == strix::cli::NodeRole::idle);
+        CHECK(plan.nodes[1].role == strix::cli::NodeRole::split);
+        CHECK(plan.nodes[2].role == strix::cli::NodeRole::split);
+    }
+
+    // 4. Explicit split_rank_* overhead still accounts for context/slots KV share.
+    {
+        strix::cli::LaunchPlanInput in;
+        in.model_name = "deepseek-v4.1-flash";
+        in.memory.weights_bytes = GiB(140);
+        in.memory.kv_per_slot_bytes = GiB(10);
+        in.memory.split_rank_weights_bytes = GiB(70);
+        in.memory.split_rank_overhead_bytes = GiB(4);
+        in.memory.supports_split = true;
+        in.overrides.slots = 4; // kv_total = 40 GiB, kv_share = 20 GiB -> total per node = 94 GiB
+        in.link = {"usb4", 2, true, 30.0, true, true, ""};
+        in.nodes.push_back({"n0", "A", GiB(128), GiB(100), true, "id-1", 0});
+        in.nodes.push_back({"n1", "B", GiB(128), GiB(100), true, "id-1", 0});
+        const auto plan = strix::cli::build_launch_plan(in);
+        CHECK(plan.split_required_per_node_bytes == GiB(94));
+    }
+
+    // 5. Unsupported drafter/disk_tier explicitly refused.
+    {
+        strix::cli::LaunchPlanInput in;
+        in.model_name = "plain-model";
+        in.memory.weights_bytes = GiB(10);
+        in.memory.supports_drafter = false;
+        in.memory.supports_disk_tier = false;
+        in.nodes.push_back({"n0", "A", GiB(64), GiB(60), true, "id-1", 0});
+
+        in.overrides.drafter = true;
+        const auto d_plan = strix::cli::build_launch_plan(in);
+        CHECK(!d_plan.admitted());
+        CHECK(d_plan.refusal_code == "unsupported_option");
+
+        in.overrides.drafter = std::nullopt;
+        in.overrides.disk_tier = true;
+        const auto t_plan = strix::cli::build_launch_plan(in);
+        CHECK(!t_plan.admitted());
+        CHECK(t_plan.refusal_code == "unsupported_option");
+    }
+
+    // 6. Overflow safety in ceil_div(kv_total, 2) near UINT64_MAX.
+    {
+        strix::cli::LaunchPlanInput in;
+        in.model_name = "overflow-test";
+        in.memory.weights_bytes = 0;
+        in.memory.kv_per_slot_bytes = UINT64_MAX;
+        in.memory.supports_split = true;
+        in.link = {"usb4", 2, true, 30.0, true, true, ""};
+        in.nodes.push_back({"n0", "A", GiB(128), GiB(100), true, "id-1", 0});
+        in.nodes.push_back({"n1", "B", GiB(128), GiB(100), true, "id-1", 0});
+        const auto plan = strix::cli::build_launch_plan(in);
+        CHECK(!plan.admitted());
+        CHECK(plan.split_required_per_node_bytes == (UINT64_MAX - 1) / 2 + 1);
+    }
+}
+
+void test_review_fixes_chat() {
+    // 1. "error": null must be skipped (not treated as an error).
+    const auto null_err = strix::cli::parse_chat_sse_line(
+        "data: {\"id\":\"c2\",\"error\":null,\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}");
+    CHECK(null_err.has_value());
+    CHECK(!null_err->error.has_value());
+    CHECK(null_err->content_delta == "ok");
+
+    // 2. Multi-line `data:` event delimited by blank line.
+    strix::cli::SseChatParser multiline;
+    auto evs = multiline.feed("data: {\"choices\":[\n");
+    CHECK(evs.empty());
+    evs = multiline.feed("data: {\"delta\":{\"content\":\"joined\"}}]}\n\n");
+    CHECK(evs.size() == 1);
+    CHECK(evs[0].content_delta == "joined");
+
+    // 3. Buffer cap emits buffer_overflow instead of unbounded growth.
+    strix::cli::SseChatParser capped(32);
+    auto ov = capped.feed("data: " + std::string(64, 'x'));
+    CHECK(ov.size() == 1);
+    CHECK(ov[0].error.has_value());
+    CHECK(ov[0].error->type == "buffer_overflow");
+
+    // 4. Rollback pending user message on stream error.
+    strix::cli::ChatSession session;
+    session.add_user_message("first");
+    session.add_assistant_message("reply");
+    CHECK(!session.rollback_last_user_message()); // last is assistant
+    session.add_user_message("retry me");
+    CHECK(session.messages().size() == 3);
+    CHECK(session.rollback_last_user_message());
+    CHECK(session.messages().size() == 2);
 }
 
 } // namespace
@@ -301,6 +458,8 @@ int main() {
     test_does_not_fit_refusal();
     test_chat_request_builder_and_sse_parser();
     test_prompt_ids_separation_contract();
+    test_review_fixes_planner();
+    test_review_fixes_chat();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " test check(s) failed.\n";

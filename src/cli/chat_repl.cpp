@@ -50,14 +50,80 @@ std::optional<std::uint32_t> parse_u32(std::string_view token) {
     return value;
 }
 
-void append_prompt_ids_tokens(std::string_view raw, std::vector<std::uint32_t>& out) {
+std::optional<std::string> append_prompt_ids_tokens(std::string_view raw, std::vector<std::uint32_t>& out) {
+    if (trim_view(raw).empty()) {
+        return std::string("--prompt-ids requires at least one non-negative integer token id");
+    }
     std::size_t pos = 0;
-    while (pos < raw.size()) {
+    while (pos <= raw.size()) {
         const std::size_t comma = raw.find(',', pos);
         const std::string_view part = comma == std::string_view::npos ? raw.substr(pos) : raw.substr(pos, comma - pos);
-        if (auto id = parse_u32(part)) out.push_back(*id);
+        const std::string_view trimmed = trim_view(part);
+        auto id = parse_u32(trimmed);
+        if (!id.has_value()) {
+            out.clear();
+            return std::string("invalid token id in --prompt-ids: '") + std::string(trimmed) + "'";
+        }
+        out.push_back(*id);
         if (comma == std::string_view::npos) break;
         pos = comma + 1;
+    }
+    return std::nullopt;
+}
+
+std::optional<ChatSseEvent> parse_chat_sse_payload(std::string_view raw_payload) {
+    const std::string_view payload = trim_view(raw_payload);
+    if (payload.empty()) return std::nullopt;
+
+    if (payload == "[DONE]") {
+        ChatSseEvent ev;
+        ev.done = true;
+        return ev;
+    }
+
+    ChatSseEvent ev;
+    try {
+        const serve::Json root = serve::parse_json(payload);
+        if (!root.is_object()) {
+            ev.error = ChatError{"unexpected non-object SSE JSON payload", "parse_error", ""};
+            return ev;
+        }
+        if (const auto* err = root.find("error"); err && !err->is_null()) {
+            parse_error_field(*err, ev);
+            return ev;
+        }
+        if (const auto* id = root.find("id"); id && id->is_string()) ev.id = id->as_string();
+        if (const auto* model = root.find("model"); model && model->is_string()) ev.model = model->as_string();
+
+        if (const auto* choices = root.find("choices"); choices && choices->is_array() && !choices->as_array().empty()) {
+            const auto& c0 = choices->as_array().front();
+            if (c0.is_object()) {
+                if (const auto* delta = c0.find("delta"); delta && delta->is_object()) {
+                    if (const auto* content = delta->find("content"); content && content->is_string()) {
+                        ev.content_delta = content->as_string();
+                    }
+                    if (const auto* reasoning = delta->find("reasoning_content"); reasoning && reasoning->is_string()) {
+                        ev.reasoning_delta = reasoning->as_string();
+                    }
+                }
+                if (const auto* finish = c0.find("finish_reason"); finish && finish->is_string()) {
+                    ev.finish_reason = finish->as_string();
+                }
+            }
+        }
+
+        if (const auto* usage = root.find("usage"); usage && usage->is_object()) {
+            ChatUsage u;
+            u.present = true;
+            if (auto v = json_u64(usage->find("prompt_tokens"))) u.prompt_tokens = *v;
+            if (auto v = json_u64(usage->find("completion_tokens"))) u.completion_tokens = *v;
+            if (auto v = json_u64(usage->find("total_tokens"))) u.total_tokens = *v;
+            ev.usage = u;
+        }
+        return ev;
+    } catch (const serve::JsonError& e) {
+        ev.error = ChatError{e.what(), "parse_error", ""};
+        return ev;
     }
 }
 
@@ -98,86 +164,95 @@ std::optional<ChatSseEvent> parse_chat_sse_line(std::string_view line) {
 
     std::string_view payload = trimmed.substr(5);
     if (!payload.empty() && payload.front() == ' ') payload.remove_prefix(1);
-    payload = trim_view(payload);
-    if (payload.empty()) return std::nullopt;
+    return parse_chat_sse_payload(payload);
+}
 
-    if (payload == "[DONE]") {
-        ChatSseEvent ev;
-        ev.done = true;
-        return ev;
+void SseChatParser::dispatch_event(std::vector<ChatSseEvent>& out) {
+    if (!has_event_data_) return;
+    if (auto ev = parse_chat_sse_payload(event_data_)) {
+        out.push_back(std::move(*ev));
     }
+    event_data_.clear();
+    has_event_data_ = false;
+}
 
-    ChatSseEvent ev;
-    try {
-        const serve::Json root = serve::parse_json(payload);
-        if (!root.is_object()) {
-            ev.error = ChatError{"unexpected non-object SSE JSON payload", "parse_error", ""};
-            return ev;
+void SseChatParser::process_line(std::string_view line, std::vector<ChatSseEvent>& out) {
+    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+    if (line.empty()) {
+        dispatch_event(out);
+        return;
+    }
+    if (line.front() == ':') return; // SSE comment / keepalive.
+    if (line.starts_with("data:")) {
+        std::string_view payload = line.substr(5);
+        if (!payload.empty() && payload.front() == ' ') payload.remove_prefix(1);
+        const std::size_t extra = (has_event_data_ ? 1U : 0U) + payload.size();
+        if (event_data_.size() > max_buffer_bytes_ || max_buffer_bytes_ - event_data_.size() < extra) {
+            event_data_.clear();
+            has_event_data_ = false;
+            ChatSseEvent ev;
+            ev.error = ChatError{"SSE event exceeds maximum buffer size", "buffer_overflow", ""};
+            out.push_back(std::move(ev));
+            return;
         }
-        if (const auto* err = root.find("error")) {
-            parse_error_field(*err, ev);
-            return ev;
-        }
-        if (const auto* id = root.find("id"); id && id->is_string()) ev.id = id->as_string();
-        if (const auto* model = root.find("model"); model && model->is_string()) ev.model = model->as_string();
-
-        if (const auto* choices = root.find("choices"); choices && choices->is_array() && !choices->as_array().empty()) {
-            const auto& c0 = choices->as_array().front();
-            if (c0.is_object()) {
-                if (const auto* delta = c0.find("delta"); delta && delta->is_object()) {
-                    if (const auto* content = delta->find("content"); content && content->is_string()) {
-                        ev.content_delta = content->as_string();
-                    }
-                    if (const auto* reasoning = delta->find("reasoning_content"); reasoning && reasoning->is_string()) {
-                        ev.reasoning_delta = reasoning->as_string();
-                    }
-                }
-                if (const auto* finish = c0.find("finish_reason"); finish && finish->is_string()) {
-                    ev.finish_reason = finish->as_string();
-                }
-            }
-        }
-
-        if (const auto* usage = root.find("usage"); usage && usage->is_object()) {
-            ChatUsage u;
-            u.present = true;
-            if (auto v = json_u64(usage->find("prompt_tokens"))) u.prompt_tokens = *v;
-            if (auto v = json_u64(usage->find("completion_tokens"))) u.completion_tokens = *v;
-            if (auto v = json_u64(usage->find("total_tokens"))) u.total_tokens = *v;
-            ev.usage = u;
-        }
-        return ev;
-    } catch (const serve::JsonError& e) {
-        ev.error = ChatError{e.what(), "parse_error", ""};
-        return ev;
+        if (has_event_data_) event_data_.push_back('\n');
+        event_data_.append(payload);
+        has_event_data_ = true;
     }
 }
 
 std::vector<ChatSseEvent> SseChatParser::feed(std::string_view chunk) {
-    buffer_.append(chunk);
     std::vector<ChatSseEvent> events;
-    std::size_t start = 0;
-    while (true) {
-        const std::size_t nl = buffer_.find('\n', start);
-        if (nl == std::string::npos) break;
-        const std::string_view line(buffer_.data() + start, nl - start);
-        if (auto ev = parse_chat_sse_line(line)) {
-            events.push_back(std::move(*ev));
+    std::size_t pos = 0;
+    while (pos < chunk.size()) {
+        const std::size_t nl = chunk.find('\n', pos);
+        if (skipping_until_newline_) {
+            if (nl == std::string_view::npos) return events;
+            skipping_until_newline_ = false;
+            pos = nl + 1;
+            continue;
         }
-        start = nl + 1;
+        if (nl == std::string_view::npos) {
+            const std::string_view tail = chunk.substr(pos);
+            if (buffer_.size() > max_buffer_bytes_ || max_buffer_bytes_ - buffer_.size() < tail.size()) {
+                buffer_.clear();
+                skipping_until_newline_ = true;
+                ChatSseEvent ev;
+                ev.error = ChatError{"SSE line exceeds maximum buffer size", "buffer_overflow", ""};
+                events.push_back(std::move(ev));
+                return events;
+            }
+            buffer_.append(tail);
+            return events;
+        }
+        const std::string_view seg = chunk.substr(pos, nl - pos);
+        if (buffer_.empty()) {
+            process_line(seg, events);
+        } else {
+            if (buffer_.size() > max_buffer_bytes_ || max_buffer_bytes_ - buffer_.size() < seg.size()) {
+                buffer_.clear();
+                ChatSseEvent ev;
+                ev.error = ChatError{"SSE line exceeds maximum buffer size", "buffer_overflow", ""};
+                events.push_back(std::move(ev));
+            } else {
+                buffer_.append(seg);
+                process_line(buffer_, events);
+                buffer_.clear();
+            }
+        }
+        pos = nl + 1;
     }
-    if (start > 0) buffer_.erase(0, start);
     return events;
 }
 
 std::vector<ChatSseEvent> SseChatParser::flush() {
     std::vector<ChatSseEvent> events;
     if (!buffer_.empty()) {
-        if (auto ev = parse_chat_sse_line(buffer_)) {
-            events.push_back(std::move(*ev));
-        }
+        process_line(buffer_, events);
         buffer_.clear();
     }
+    dispatch_event(events);
+    skipping_until_newline_ = false;
     return events;
 }
 
@@ -259,6 +334,14 @@ void ChatSession::add_user_message(std::string content) {
     messages_.push_back(ChatMessage{"user", std::move(content)});
 }
 
+bool ChatSession::rollback_last_user_message() {
+    if (!messages_.empty() && messages_.back().role == "user") {
+        messages_.pop_back();
+        return true;
+    }
+    return false;
+}
+
 void ChatSession::add_assistant_message(std::string content, std::size_t reasoning_chars) {
     stats_.content_chars += content.size();
     stats_.reasoning_chars += reasoning_chars;
@@ -297,15 +380,17 @@ RunInputClassification classify_run_input(const std::vector<std::string>& args) 
         if (arg == "--prompt-ids") {
             result.mode = RunInputMode::prompt_ids;
             result.has_prompt_ids_flag = true;
-            if (i + 1 < args.size() && !args[i + 1].starts_with('-')) {
-                append_prompt_ids_tokens(args[i + 1], result.prompt_ids);
+            if (i + 1 >= args.size() || args[i + 1].starts_with('-')) {
+                result.error = "--prompt-ids requires a comma-separated list of token ids";
+                return result;
             }
+            result.error = append_prompt_ids_tokens(args[i + 1], result.prompt_ids);
             return result;
         }
         if (arg.starts_with("--prompt-ids=")) {
             result.mode = RunInputMode::prompt_ids;
             result.has_prompt_ids_flag = true;
-            append_prompt_ids_tokens(arg.substr(13), result.prompt_ids);
+            result.error = append_prompt_ids_tokens(arg.substr(13), result.prompt_ids);
             return result;
         }
     }

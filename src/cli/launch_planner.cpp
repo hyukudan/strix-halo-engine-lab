@@ -41,6 +41,15 @@ std::uint64_t scale_kv_bytes(const ModelMemoryEstimate& mem, std::uint32_t conte
     return static_cast<std::uint64_t>(std::ceil(scaled));
 }
 
+std::uint64_t ceil_div(std::uint64_t a, std::uint64_t d) noexcept {
+    if (a == 0 || d == 0) return 0;
+    return (a - 1) / d + 1;
+}
+
+bool has_link(const LinkSummary& link) noexcept {
+    return !link.transport.empty() && link.transport != "none";
+}
+
 std::uint64_t mul_sat(std::uint64_t a, std::uint64_t b) noexcept {
     if (a == 0 || b == 0) return 0;
     return (UINT64_MAX / a < b) ? UINT64_MAX : (a * b);
@@ -72,13 +81,16 @@ std::string format_link_line(const LinkSummary& link) {
 
 std::optional<std::pair<std::size_t, std::size_t>> find_identity_mismatch(
     const std::vector<DetectedNode>& nodes,
-    bool require_present) {
+    bool require_present = true) {
     if (nodes.size() < 2) return std::nullopt;
     const std::string& first = nodes[0].execution_identity;
+    if (require_present && first.empty()) {
+        return std::make_pair(std::size_t{0}, std::size_t{1});
+    }
     for (std::size_t i = 1; i < nodes.size(); ++i) {
         const std::string& cur = nodes[i].execution_identity;
         if (require_present) {
-            if (first.empty() || cur.empty() || first != cur) {
+            if (cur.empty() || first != cur) {
                 return std::make_pair(std::size_t{0}, i);
             }
         } else if (!first.empty() && !cur.empty() && first != cur) {
@@ -88,6 +100,28 @@ std::optional<std::pair<std::size_t, std::size_t>> find_identity_mismatch(
         }
     }
     return std::nullopt;
+}
+
+// Finds the best 2-node pair (highest combined free memory) that both fit `required_per_node`
+// and share the same non-empty execution_identity.
+std::optional<std::pair<std::size_t, std::size_t>> select_split_pair(
+    const std::vector<DetectedNode>& nodes,
+    std::uint64_t required_per_node) {
+    std::optional<std::pair<std::size_t, std::size_t>> best;
+    std::uint64_t best_free_sum = 0;
+    for (std::size_t i = 0; i < nodes.size(); ++i) {
+        if (nodes[i].execution_identity.empty() || nodes[i].free_bytes < required_per_node) continue;
+        for (std::size_t j = i + 1; j < nodes.size(); ++j) {
+            if (nodes[j].execution_identity != nodes[i].execution_identity) continue;
+            if (nodes[j].free_bytes < required_per_node) continue;
+            const std::uint64_t free_sum = sat_add(nodes[i].free_bytes, nodes[j].free_bytes);
+            if (!best.has_value() || free_sum > best_free_sum) {
+                best = std::make_pair(i, j);
+                best_free_sum = free_sum;
+            }
+        }
+    }
+    return best;
 }
 
 std::string identity_display(const std::string& id) {
@@ -137,18 +171,19 @@ std::uint64_t compute_whole_required(const ModelMemoryEstimate& mem,
 std::uint64_t compute_split_required_per_node(const ModelMemoryEstimate& mem,
                                               std::uint32_t context,
                                               std::uint32_t slots,
-                                              bool drafter,
-                                              std::size_t node_count) noexcept {
-    const std::uint64_t divisor = std::max<std::size_t>(2, node_count);
+                                              bool drafter) noexcept {
+    // Split is capped to a 2-node pair.
+    constexpr std::uint64_t kSplitRanks = 2;
     const std::uint64_t weights = mem.split_rank_weights_bytes > 0
         ? mem.split_rank_weights_bytes
-        : (mem.weights_bytes + divisor - 1) / divisor;
+        : ceil_div(mem.weights_bytes, kSplitRanks);
+    const std::uint64_t kv_total = mul_sat(scale_kv_bytes(mem, context), static_cast<std::uint64_t>(slots));
+    const std::uint64_t kv_share = ceil_div(kv_total, kSplitRanks);
     std::uint64_t overhead = 0;
     if (mem.split_rank_overhead_bytes > 0) {
-        overhead = mem.split_rank_overhead_bytes;
+        // Explicit split overhead still charges context/slots KV share to prevent OOM admission.
+        overhead = sat_add(mem.split_rank_overhead_bytes, kv_share);
     } else {
-        const std::uint64_t kv_total = mul_sat(scale_kv_bytes(mem, context), static_cast<std::uint64_t>(slots));
-        const std::uint64_t kv_share = (kv_total + divisor - 1) / divisor;
         overhead = sat_add(kv_share, mem.workspace_bytes);
         overhead = sat_add(overhead, mem.staging_bytes);
         overhead = sat_add(overhead, mem.safety_margin_bytes);
@@ -332,10 +367,7 @@ LaunchPlan build_launch_plan(const LaunchPlanInput& input) {
     plan.context = input.overrides.context > 0 ? input.overrides.context : input.memory.default_context;
     plan.slots = input.overrides.slots > 0 ? input.overrides.slots : std::max<std::uint32_t>(1, input.memory.default_slots);
     plan.drafter = input.overrides.drafter.value_or(input.memory.supports_drafter);
-    plan.disk_tier = input.overrides.disk_tier.value_or(false) && input.memory.supports_disk_tier;
-    if (input.overrides.disk_tier.has_value() && *input.overrides.disk_tier && input.memory.supports_disk_tier) {
-        plan.disk_tier = true;
-    }
+    plan.disk_tier = input.overrides.disk_tier.value_or(false);
     plan.link = input.link;
 
     const std::uint16_t worker_port = input.overrides.api_port ? input.overrides.api_port : kDefaultWorkerPort;
@@ -344,7 +376,7 @@ LaunchPlan build_launch_plan(const LaunchPlanInput& input) {
 
     plan.whole_required_bytes = compute_whole_required(input.memory, plan.context, plan.slots, plan.drafter);
     plan.split_required_per_node_bytes = compute_split_required_per_node(
-        input.memory, plan.context, plan.slots, plan.drafter, input.nodes.size());
+        input.memory, plan.context, plan.slots, plan.drafter);
 
     auto refuse = [&](std::string code, std::string reason, std::uint64_t required_for_nodes) {
         plan.mode = LaunchMode::refuse_does_not_fit;
@@ -358,6 +390,18 @@ LaunchPlan build_launch_plan(const LaunchPlanInput& input) {
         return plan;
     };
 
+    if (input.overrides.drafter.has_value() && *input.overrides.drafter && !input.memory.supports_drafter) {
+        return refuse("unsupported_option",
+                      "drafter requested, but model does not support drafter",
+                      plan.whole_required_bytes);
+    }
+    if (input.overrides.disk_tier.has_value() && *input.overrides.disk_tier && !input.memory.supports_disk_tier) {
+        return refuse("unsupported_option",
+                      "disk tier requested, but model does not support disk tier",
+                      plan.whole_required_bytes);
+    }
+    plan.disk_tier = plan.disk_tier && input.memory.supports_disk_tier;
+
     if (input.nodes.empty()) {
         return refuse("no_devices", "no compatible devices detected", plan.whole_required_bytes);
     }
@@ -367,18 +411,16 @@ LaunchPlan build_launch_plan(const LaunchPlanInput& input) {
                                     requested == PairModeOverride::replica ||
                                     requested == PairModeOverride::split;
 
-    // Safety invariant: never pair mismatched execution_identity in a --pair pool.
-    if (input.nodes.size() >= 2) {
-        const auto mismatch = find_identity_mismatch(input.nodes, /*require_present=*/input.overrides.pair_requested);
-        if (mismatch.has_value() && explicit_pair_pool) {
-            const auto [i, j] = *mismatch;
-            return refuse(
-                "identity_mismatch",
-                "cannot pair nodes with mismatched execution_identity (" +
-                    input.nodes[i].id + "=" + identity_display(input.nodes[i].execution_identity) + ", " +
-                    input.nodes[j].id + "=" + identity_display(input.nodes[j].execution_identity) + ")",
-                plan.whole_required_bytes);
-        }
+    // Safety invariant: EVERY multi-node plan (replica or split) requires non-empty matching execution_identity.
+    const auto identity_mismatch = find_identity_mismatch(input.nodes, /*require_present=*/true);
+    if (input.nodes.size() >= 2 && identity_mismatch.has_value() && explicit_pair_pool) {
+        const auto [i, j] = *identity_mismatch;
+        return refuse(
+            "identity_mismatch",
+            "cannot form multi-node pool without matching non-empty execution_identity (" +
+                input.nodes[i].id + "=" + identity_display(input.nodes[i].execution_identity) + ", " +
+                input.nodes[j].id + "=" + identity_display(input.nodes[j].execution_identity) + ")",
+            plan.whole_required_bytes);
     }
 
     std::size_t whole_fit_count = 0;
@@ -390,14 +432,10 @@ LaunchPlan build_launch_plan(const LaunchPlanInput& input) {
         }
     }
 
-    const bool has_identity_mismatch =
-        input.nodes.size() >= 2 && find_identity_mismatch(input.nodes, false).has_value();
-
-    const bool all_split_fit =
-        input.nodes.size() >= 2 && input.memory.supports_split &&
-        std::all_of(input.nodes.begin(), input.nodes.end(), [&](const DetectedNode& n) {
-            return n.free_bytes >= plan.split_required_per_node_bytes;
-        });
+    const bool has_identity_mismatch = identity_mismatch.has_value();
+    const auto split_pair = input.memory.supports_split
+        ? select_split_pair(input.nodes, plan.split_required_per_node_bytes)
+        : std::nullopt;
 
     auto apply_single = [&](std::size_t idx, std::string reason) {
         plan.mode = LaunchMode::single;
@@ -408,7 +446,7 @@ LaunchPlan build_launch_plan(const LaunchPlanInput& input) {
             plan.nodes.push_back(make_node_entry(
                 input.nodes[i],
                 i == idx ? NodeRole::single : NodeRole::idle,
-                plan.whole_required_bytes));
+                i == idx ? plan.whole_required_bytes : 0));
         }
         return plan;
     };
@@ -421,12 +459,12 @@ LaunchPlan build_launch_plan(const LaunchPlanInput& input) {
         for (const auto& n : input.nodes) {
             const bool fits = n.free_bytes >= plan.whole_required_bytes;
             plan.nodes.push_back(make_node_entry(
-                n, fits ? NodeRole::replica : NodeRole::idle, plan.whole_required_bytes));
+                n, fits ? NodeRole::replica : NodeRole::idle, fits ? plan.whole_required_bytes : 0));
         }
         return plan;
     };
 
-    auto apply_split = [&](std::string reason) {
+    auto apply_split = [&](std::pair<std::size_t, std::size_t> pair_idx, std::string reason) {
         plan.mode = LaunchMode::split;
         plan.api_url = make_api_url(input.overrides.api_host, worker_port);
         if (input.link.transport == "tcp") {
@@ -434,8 +472,12 @@ LaunchPlan build_launch_plan(const LaunchPlanInput& input) {
         }
         plan.reason = std::move(reason);
         plan.nodes.clear();
-        for (const auto& n : input.nodes) {
-            plan.nodes.push_back(make_node_entry(n, NodeRole::split, plan.split_required_per_node_bytes));
+        for (std::size_t i = 0; i < input.nodes.size(); ++i) {
+            const bool selected = (i == pair_idx.first || i == pair_idx.second);
+            plan.nodes.push_back(make_node_entry(
+                input.nodes[i],
+                selected ? NodeRole::split : NodeRole::idle,
+                selected ? plan.split_required_per_node_bytes : 0));
         }
         return plan;
     };
@@ -483,12 +525,20 @@ LaunchPlan build_launch_plan(const LaunchPlanInput& input) {
                           "model does not support split execution",
                           plan.whole_required_bytes);
         }
-        if (all_split_fit) {
-            return apply_split("requested split across " + std::to_string(input.nodes.size()) + " nodes");
+        if (!has_link(input.link)) {
+            return refuse("no_link",
+                          "split mode requires a measured or configured link (transport is none)",
+                          plan.split_required_per_node_bytes);
+        }
+        if (split_pair.has_value()) {
+            const std::string suffix = input.nodes.size() > 2
+                ? " (selected 2 of " + std::to_string(input.nodes.size()) + " nodes; split is capped to 2)"
+                : "";
+            return apply_split(*split_pair, "requested split across 2 nodes" + suffix);
         }
         return refuse("does_not_fit",
                       "split route requires " + format_gib(plan.split_required_per_node_bytes) +
-                          " per node and does not fit across available nodes",
+                          " per node and does not fit across any eligible 2-node pair",
                       plan.split_required_per_node_bytes);
     }
 
@@ -507,12 +557,12 @@ LaunchPlan build_launch_plan(const LaunchPlanInput& input) {
     if (has_identity_mismatch) {
         if (whole_fit_count > 0) {
             return apply_single(first_whole_fit,
-                                "fits on one node; skipping pair pool due to mismatched execution_identity");
+                                "fits on one node; skipping multi-node pool due to missing or mismatched execution_identity");
         }
-        const auto [i, j] = *find_identity_mismatch(input.nodes, false);
+        const auto [i, j] = *identity_mismatch;
         return refuse(
             "identity_mismatch",
-            "does not fit on one node and cannot split across mismatched execution_identity (" +
+            "does not fit on one node and cannot split without matching non-empty execution_identity (" +
                 input.nodes[i].id + "=" + identity_display(input.nodes[i].execution_identity) + ", " +
                 input.nodes[j].id + "=" + identity_display(input.nodes[j].execution_identity) + ")",
             plan.whole_required_bytes);
@@ -525,8 +575,17 @@ LaunchPlan build_launch_plan(const LaunchPlanInput& input) {
         return apply_single(first_whole_fit,
                             "fits on one node (" + input.nodes[first_whole_fit].id + "); other nodes idle");
     }
-    if (all_split_fit) {
-        return apply_split("does not fit on one node");
+    if (split_pair.has_value()) {
+        if (!has_link(input.link)) {
+            return refuse("no_link",
+                          "does not fit on one node and no inter-node link is available for split (transport is none)",
+                          plan.split_required_per_node_bytes);
+        }
+        std::string reason = "does not fit on one node";
+        if (input.nodes.size() > 2) {
+            reason += " (selected 2 of " + std::to_string(input.nodes.size()) + " nodes; split is capped to 2)";
+        }
+        return apply_split(*split_pair, std::move(reason));
     }
     if (!input.memory.supports_split) {
         return refuse("does_not_fit",

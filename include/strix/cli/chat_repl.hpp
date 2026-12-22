@@ -77,6 +77,7 @@ struct RunInputClassification {
     RunInputMode mode = RunInputMode::chat;
     bool has_prompt_ids_flag = false;
     std::vector<std::uint32_t> prompt_ids;
+    std::optional<std::string> error;
 };
 
 // Builds an OpenAI-compatible POST /v1/chat/completions JSON body.
@@ -86,15 +87,33 @@ struct RunInputClassification {
 // Returns std::nullopt when the line carries no event payload.
 [[nodiscard]] std::optional<ChatSseEvent> parse_chat_sse_line(std::string_view line);
 
-// Stateful SSE parser that buffers partial lines across arbitrary chunk boundaries.
+// Stateful SSE parser that buffers partial lines and multi-line `data:` events
+// delimited by empty lines, with a bounded buffer cap.
 class SseChatParser {
 public:
+    static constexpr std::size_t kDefaultMaxBufferBytes = 1024U * 1024U; // 1 MiB
+
+    explicit SseChatParser(std::size_t max_buffer_bytes = kDefaultMaxBufferBytes)
+        : max_buffer_bytes_(max_buffer_bytes) {}
+
     std::vector<ChatSseEvent> feed(std::string_view chunk);
     std::vector<ChatSseEvent> flush();
-    void reset() { buffer_.clear(); }
+    void reset() {
+        buffer_.clear();
+        event_data_.clear();
+        has_event_data_ = false;
+        skipping_until_newline_ = false;
+    }
 
 private:
+    std::size_t max_buffer_bytes_ = kDefaultMaxBufferBytes;
     std::string buffer_;
+    std::string event_data_;
+    bool has_event_data_ = false;
+    bool skipping_until_newline_ = false;
+
+    void process_line(std::string_view line, std::vector<ChatSseEvent>& out);
+    void dispatch_event(std::vector<ChatSseEvent>& out);
 };
 
 [[nodiscard]] SlashCommand parse_slash_command(std::string_view line);
@@ -105,6 +124,9 @@ public:
 
     SlashCommandResult apply_slash_command(const SlashCommand& cmd);
     void add_user_message(std::string content);
+    // Rolls back a trailing uncommitted user message (e.g. after a stream error)
+    // so a subsequent retry does not send consecutive user turns.
+    bool rollback_last_user_message();
     void add_assistant_message(std::string content, std::size_t reasoning_chars = 0);
     void record_usage(const ChatUsage& usage);
 
