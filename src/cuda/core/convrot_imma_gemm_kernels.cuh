@@ -311,44 +311,64 @@ __global__ __launch_bounds__(512) void convrot_quantize_kernel(
 // =================================================================================================
 // 2. Blackwell sm_120a INT8 IMMA GEMM (mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32)
 //    Exact int32 accumulation across full K, exact row*ch scale epilogue, optional fused SwiGLU.
-//    Tile: BM=128, BN=128, BK=64, 256 threads (8 warps = 2M x 4N), warp tile 64x32 (4x m16, 4x n8).
+//    Tile 0: BM=128, BN=128, BK=64, 256 threads (2M x 4N), scalar B loads, 2 barriers/stage.
+//    Tile 1: BM=128, BN=128, BK=64, 256 threads (2M x 4N), ldsm_x4 B loads, 2 barriers/stage (overlapped cp_async_wait<1>).
+//    Tile 2: BM=256, BN=128, BK=64, 512 threads (4M x 4N), ldsm_x4 B loads, 2 barriers/stage (overlapped cp_async_wait<1>), 60 KB dyn smem.
 // =================================================================================================
 
 constexpr int kBM = 128, kBN = 128, kBK = 64, kThreads = 256;
+constexpr int kBM2 = 256, kBN2 = 128, kThreads2 = 512;
 constexpr int kStrideB = 80;  // 64 + 16 bytes padding (16-byte aligned, conflict-free)
 constexpr int kStageBytesA = kBM * kStrideB;
 constexpr int kStageBytesB = kBN * kStrideB;
 constexpr int kStageBytes = kStageBytesA + kStageBytesB;
+constexpr int kStageBytes2 = (kBM2 + kBN2) * kStrideB;
+constexpr int kDynSmemBytes2 = 2 * kStageBytes2;
 
-template <bool FuseSwiGLU>
-__global__ __launch_bounds__(kThreads) void int8_imma_gemm_kernel(
+template <bool FuseSwiGLU, int BM, int BN, int Threads, bool UseLdsmB, bool SingleBarrier, bool DynamicSmem>
+__global__ __launch_bounds__(Threads) void int8_imma_gemm_tile_kernel(
     const std::int8_t* __restrict__ Q, const float* __restrict__ row_scale,
     const std::int8_t* __restrict__ W, const float* __restrict__ ch_scale,
     std::uint32_t M, std::uint32_t N, std::uint32_t K,
-    std::uint16_t* __restrict__ Y, const std::uint16_t* __restrict__ silu_table) {
-    __shared__ __align__(16) unsigned char smem[2 * kStageBytes];
+    std::uint16_t* __restrict__ Y, const std::uint16_t* __restrict__ silu_table,
+    std::uint32_t raster_m) {
+    static_assert((BM == 128 && Threads == 256) || (BM == 256 && Threads == 512));
+    static_assert(BN == 128);
+    constexpr int kStageA = BM * kStrideB;
+    constexpr int kStageB = BN * kStrideB;
+    constexpr int kStage = kStageA + kStageB;
+
+    unsigned char* smem = nullptr;
+    if constexpr (DynamicSmem) {
+        extern __shared__ __align__(16) unsigned char dyn_smem[];
+        smem = dyn_smem;
+    } else {
+        __shared__ __align__(16) unsigned char static_smem[2 * kStage];
+        smem = static_smem;
+    }
 
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const int gid = lane >> 2;
     const int tig = lane & 3;
-    const int wm = warp & 1;   // 0..1 -> 64 rows each
-    const int wn = warp >> 1;  // 0..3 -> 32 cols each
+    constexpr int kWarpMCount = BM / 64;  // 2 for BM=128, 4 for BM=256
+    const int wm = warp & (kWarpMCount - 1);
+    const int wn = warp / kWarpMCount;    // 0..3 -> 32 cols each
 
-    constexpr std::uint32_t kRasterM = 8U;
-    const std::uint32_t m_tiles = (M + kBM - 1U) / kBM;
-    const std::uint32_t n_tiles = (N + kBN - 1U) / kBN;
+    const std::uint32_t m_tiles = (M + BM - 1U) / BM;
+    const std::uint32_t n_tiles = (N + BN - 1U) / BN;
+    const std::uint32_t rm = min((raster_m == 0U) ? 8U : raster_m, max(m_tiles, 1U));
     const std::uint32_t bid = blockIdx.x;
-    const std::uint32_t group_tiles = kRasterM * n_tiles;
+    const std::uint32_t group_tiles = rm * n_tiles;
     const std::uint32_t group_id = bid / group_tiles;
     const std::uint32_t in_group = bid % group_tiles;
-    const std::uint32_t first_m = group_id * kRasterM;
-    const std::uint32_t group_m = min(m_tiles - first_m, kRasterM);
+    const std::uint32_t first_m = group_id * rm;
+    const std::uint32_t group_m = min(m_tiles - first_m, rm);
     const std::uint32_t m_tile = first_m + (in_group % group_m);
     const std::uint32_t n_tile = in_group / group_m;
-    const std::uint32_t m0 = m_tile * kBM;
-    const std::uint32_t n0 = n_tile * kBN;
+    const std::uint32_t m0 = m_tile * BM;
+    const std::uint32_t n0 = n_tile * BN;
     const std::uint32_t stages = (K + kBK - 1U) / kBK;
 
     // 4 x m16, 4 x n8 -> 64 int32 accumulators per thread
@@ -360,41 +380,43 @@ __global__ __launch_bounds__(kThreads) void int8_imma_gemm_kernel(
 #pragma unroll
             for (int c = 0; c < 4; ++c) acc[i][j][c] = 0;
 
-    // Each stage copies 128 x 64 bytes = 512 uint4 (16B) for A and 512 uint4 for B.
-    // 256 threads => 2 uint4 per thread per matrix.
+    // A: BM x 64B = BM*4 uint4; Threads copies 2 uint4 each (128x4=512=256*2, 256x4=1024=512*2).
+    // B: BN x 64B = 512 uint4; 256 threads => 2 uint4 each, 512 threads => 1 uint4 each.
+    constexpr int kItersA = (BM * 4) / Threads;
+    constexpr int kItersB = (BN * 4) / Threads;
     auto load_stage = [&](std::uint32_t s, int buf) {
-        unsigned char* base = smem + buf * kStageBytes;
+        unsigned char* base = smem + buf * kStage;
         unsigned char* sA = base;
-        unsigned char* sB = base + kStageBytesA;
+        unsigned char* sB = base + kStageA;
         const std::uint32_t k0 = s * kBK;
 #pragma unroll
-        for (int it = 0; it < 2; ++it) {
-            const int idx = tid + it * kThreads;
-            const int r = idx >> 2;          // 0..127
-            const int c = (idx & 3) << 4;    // 0, 16, 32, 48
+        for (int it = 0; it < kItersA; ++it) {
+            const int idx = tid + it * Threads;
+            const int r = idx >> 2;
+            const int c = (idx & 3) << 4;
             const std::uint32_t gm = m0 + r;
-            const std::uint32_t gn = n0 + r;
             const std::uint32_t gk = k0 + c;
             const bool validA = (gm < M) && (gk < K);
-            const bool validB = (gn < N) && (gk < K);
             cp_async16_zfill(smem_addr(sA + r * kStrideB + c),
                              validA ? (Q + static_cast<std::uint64_t>(gm) * K + gk) : Q, validA);
+        }
+#pragma unroll
+        for (int it = 0; it < kItersB; ++it) {
+            const int idx = tid + it * Threads;
+            const int r = idx >> 2;
+            const int c = (idx & 3) << 4;
+            const std::uint32_t gn = n0 + r;
+            const std::uint32_t gk = k0 + c;
+            const bool validB = (gn < N) && (gk < K);
             cp_async16_zfill(smem_addr(sB + r * kStrideB + c),
                              validB ? (W + static_cast<std::uint64_t>(gn) * K + gk) : W, validB);
         }
         cp_async_commit();
     };
 
-    if (stages > 0) load_stage(0, 0);
-    for (std::uint32_t s = 0; s < stages; ++s) {
-        const int cur = static_cast<int>(s & 1U);
-        if (s + 1U < stages) load_stage(s + 1U, cur ^ 1);
-        if (s + 1U < stages) cp_async_wait<1>();
-        else cp_async_wait<0>();
-        __syncthreads();
-
-        const unsigned char* sA = smem + cur * kStageBytes;
-        const unsigned char* sB = sA + kStageBytesA;
+    auto compute_stage = [&](int cur) {
+        const unsigned char* sA = smem + cur * kStage;
+        const unsigned char* sB = sA + kStageA;
 
 #pragma unroll
         for (int ks = 0; ks < 2; ++ks) {  // 2 x k32 per stage
@@ -409,19 +431,54 @@ __global__ __launch_bounds__(kThreads) void int8_imma_gemm_kernel(
                 ldsm_x4(r, p);
                 a[mi][0] = r[0]; a[mi][1] = r[1]; a[mi][2] = r[2]; a[mi][3] = r[3];
             }
+            if constexpr (UseLdsmB) {
 #pragma unroll
-            for (int ni = 0; ni < 4; ++ni) {
-                const int col = wn * 32 + ni * 8 + gid;
-                const unsigned char* bp = sB + col * kStrideB + k_off + tig * 4;
-                const std::uint32_t b0 = *reinterpret_cast<const std::uint32_t*>(bp);
-                const std::uint32_t b1 = *reinterpret_cast<const std::uint32_t*>(bp + 16);
+                for (int np = 0; np < 2; ++np) {
+                    const int b_row = wn * 32 + (np * 2 + (lane >> 4)) * 8 + (lane & 7);
+                    const int b_col = k_off + 16 * ((lane >> 3) & 1);
+                    unsigned b[4];
+                    ldsm_x4(b, sB + b_row * kStrideB + b_col);
 #pragma unroll
-                for (int mi = 0; mi < 4; ++mi) {
-                    mma_s8_accumulate(a[mi], b0, b1, acc[mi][ni]);
+                    for (int mi = 0; mi < 4; ++mi) {
+                        mma_s8_accumulate(a[mi], b[0], b[1], acc[mi][np * 2]);
+                        mma_s8_accumulate(a[mi], b[2], b[3], acc[mi][np * 2 + 1]);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    const int col = wn * 32 + ni * 8 + gid;
+                    const unsigned char* bp = sB + col * kStrideB + k_off + tig * 4;
+                    const std::uint32_t b0 = *reinterpret_cast<const std::uint32_t*>(bp);
+                    const std::uint32_t b1 = *reinterpret_cast<const std::uint32_t*>(bp + 16);
+#pragma unroll
+                    for (int mi = 0; mi < 4; ++mi) {
+                        mma_s8_accumulate(a[mi], b0, b1, acc[mi][ni]);
+                    }
                 }
             }
         }
-        __syncthreads();
+    };
+
+    if (stages > 0) load_stage(0, 0);
+    if constexpr (SingleBarrier) {
+        for (std::uint32_t s = 0; s < stages; ++s) {
+            const int cur = static_cast<int>(s & 1U);
+            cp_async_wait<0>();
+            __syncthreads();
+            if (s + 1U < stages) load_stage(s + 1U, cur ^ 1);
+            compute_stage(cur);
+        }
+    } else {
+        for (std::uint32_t s = 0; s < stages; ++s) {
+            const int cur = static_cast<int>(s & 1U);
+            if (s + 1U < stages) load_stage(s + 1U, cur ^ 1);
+            if (s + 1U < stages) cp_async_wait<1>();
+            else cp_async_wait<0>();
+            __syncthreads();
+            compute_stage(cur);
+            __syncthreads();
+        }
     }
 
     // Epilogue: exact float(acc) * (row_scale * ch_scale) -> bf16
@@ -457,6 +514,189 @@ __global__ __launch_bounds__(kThreads) void int8_imma_gemm_kernel(
         // ni=0 (8 cols) is gate for cols [0..7], ni=1 (8 cols) is up for cols [0..7];
         // ni=2 (8 cols) is gate for cols [8..15], ni=3 (8 cols) is up for cols [8..15].
         // (Matches swiglu_permute() layout for 16-col-pair interleaved weights!)
+        const std::uint32_t out_n = N / 2U;
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+            const std::uint32_t r0 = m0 + wm * 64 + mi * 16 + gid;
+            const std::uint32_t r1 = r0 + 8;
+            const float rs0 = r0 < M ? row_scale[r0] : 0.0F;
+            const float rs1 = r1 < M ? row_scale[r1] : 0.0F;
+#pragma unroll
+            for (int pair = 0; pair < 2; ++pair) {
+                const int ng = pair * 2;
+                const int nu = pair * 2 + 1;
+                const std::uint32_t cg0 = n0 + wn * 32 + ng * 8 + tig * 2;
+                const std::uint32_t cg1 = cg0 + 1;
+                const std::uint32_t cu0 = n0 + wn * 32 + nu * 8 + tig * 2;
+                const std::uint32_t cu1 = cu0 + 1;
+                const std::uint32_t oc0 = (n0 / 2U) + wn * 16 + pair * 8 + tig * 2;
+                const std::uint32_t oc1 = oc0 + 1;
+                if (oc0 < out_n) {
+                    const float csg0 = ch_scale[cg0], csu0 = ch_scale[cu0];
+                    if (r0 < M) {
+                        const std::uint16_t g = dev_f32_to_bf16_rne(static_cast<float>(acc[mi][ng][0]) * (rs0 * csg0));
+                        const std::uint16_t u = dev_f32_to_bf16_rne(static_cast<float>(acc[mi][nu][0]) * (rs0 * csu0));
+                        const float sg = dev_bf16_to_f32(silu_table[g]);
+                        Y[static_cast<std::uint64_t>(r0) * out_n + oc0] = dev_f32_to_bf16_rne(sg * dev_bf16_to_f32(u));
+                    }
+                    if (r1 < M) {
+                        const std::uint16_t g = dev_f32_to_bf16_rne(static_cast<float>(acc[mi][ng][2]) * (rs1 * csg0));
+                        const std::uint16_t u = dev_f32_to_bf16_rne(static_cast<float>(acc[mi][nu][2]) * (rs1 * csu0));
+                        const float sg = dev_bf16_to_f32(silu_table[g]);
+                        Y[static_cast<std::uint64_t>(r1) * out_n + oc0] = dev_f32_to_bf16_rne(sg * dev_bf16_to_f32(u));
+                    }
+                }
+                if (oc1 < out_n) {
+                    const float csg1 = ch_scale[cg1], csu1 = ch_scale[cu1];
+                    if (r0 < M) {
+                        const std::uint16_t g = dev_f32_to_bf16_rne(static_cast<float>(acc[mi][ng][1]) * (rs0 * csg1));
+                        const std::uint16_t u = dev_f32_to_bf16_rne(static_cast<float>(acc[mi][nu][1]) * (rs0 * csu1));
+                        const float sg = dev_bf16_to_f32(silu_table[g]);
+                        Y[static_cast<std::uint64_t>(r0) * out_n + oc1] = dev_f32_to_bf16_rne(sg * dev_bf16_to_f32(u));
+                    }
+                    if (r1 < M) {
+                        const std::uint16_t g = dev_f32_to_bf16_rne(static_cast<float>(acc[mi][ng][3]) * (rs1 * csg1));
+                        const std::uint16_t u = dev_f32_to_bf16_rne(static_cast<float>(acc[mi][nu][3]) * (rs1 * csu1));
+                        const float sg = dev_bf16_to_f32(silu_table[g]);
+                        Y[static_cast<std::uint64_t>(r1) * out_n + oc1] = dev_f32_to_bf16_rne(sg * dev_bf16_to_f32(u));
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <bool FuseSwiGLU>
+__global__ __launch_bounds__(kThreads) void int8_imma_gemm_kernel(
+    const std::int8_t* __restrict__ Q, const float* __restrict__ row_scale,
+    const std::int8_t* __restrict__ W, const float* __restrict__ ch_scale,
+    std::uint32_t M, std::uint32_t N, std::uint32_t K,
+    std::uint16_t* __restrict__ Y, const std::uint16_t* __restrict__ silu_table,
+    std::uint32_t raster_m = 8U) {
+    __shared__ __align__(16) unsigned char smem[2 * kStageBytes];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int gid = lane >> 2;
+    const int tig = lane & 3;
+    const int wm = warp & 1;   // 0..1 -> 64 rows each
+    const int wn = warp >> 1;  // 0..3 -> 32 cols each
+
+    const std::uint32_t m_tiles = (M + kBM - 1U) / kBM;
+    const std::uint32_t n_tiles = (N + kBN - 1U) / kBN;
+    const std::uint32_t rm = min((raster_m == 0U) ? 8U : raster_m, max(m_tiles, 1U));
+    const std::uint32_t bid = blockIdx.x;
+    const std::uint32_t group_tiles = rm * n_tiles;
+    const std::uint32_t group_id = bid / group_tiles;
+    const std::uint32_t in_group = bid % group_tiles;
+    const std::uint32_t first_m = group_id * rm;
+    const std::uint32_t group_m = min(m_tiles - first_m, rm);
+    const std::uint32_t m_tile = first_m + (in_group % group_m);
+    const std::uint32_t n_tile = in_group / group_m;
+    const std::uint32_t m0 = m_tile * kBM;
+    const std::uint32_t n0 = n_tile * kBN;
+    const std::uint32_t stages = (K + kBK - 1U) / kBK;
+
+    // 4 x m16, 4 x n8 -> 64 int32 accumulators per thread
+    std::int32_t acc[4][4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int c = 0; c < 4; ++c) acc[i][j][c] = 0;
+
+    auto load_stage = [&](std::uint32_t s, int buf) {
+        unsigned char* base = smem + buf * kStageBytes;
+        unsigned char* sA = base;
+        unsigned char* sB = base + kStageBytesA;
+        const std::uint32_t k0 = s * kBK;
+#pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            const int idx = tid + it * kThreads;
+            const int r = idx >> 2;
+            const int c = (idx & 3) << 4;
+            const std::uint32_t gm = m0 + r;
+            const std::uint32_t gn = n0 + r;
+            const std::uint32_t gk = k0 + c;
+            const bool validA = (gm < M) && (gk < K);
+            const bool validB = (gn < N) && (gk < K);
+            cp_async16_zfill(smem_addr(sA + r * kStrideB + c),
+                             validA ? (Q + static_cast<std::uint64_t>(gm) * K + gk) : Q, validA);
+            cp_async16_zfill(smem_addr(sB + r * kStrideB + c),
+                             validB ? (W + static_cast<std::uint64_t>(gn) * K + gk) : W, validB);
+        }
+        cp_async_commit();
+    };
+
+    if (stages > 0) load_stage(0, 0);
+    for (std::uint32_t s = 0; s < stages; ++s) {
+        const int cur = static_cast<int>(s & 1U);
+        if (s + 1U < stages) load_stage(s + 1U, cur ^ 1);
+        if (s + 1U < stages) cp_async_wait<1>();
+        else cp_async_wait<0>();
+        __syncthreads();
+
+        const unsigned char* sA = smem + cur * kStageBytes;
+        const unsigned char* sB = sA + kStageBytesA;
+
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            const int k_off = ks * 32;
+            std::uint32_t a[4][4];
+#pragma unroll
+            for (int mi = 0; mi < 4; ++mi) {
+                const int row_base = wm * 64 + mi * 16;
+                const unsigned char* p = sA + (row_base + (lane & 7) + 8 * ((lane >> 3) & 1)) * kStrideB +
+                                         k_off + 16 * (lane >> 4);
+                unsigned r[4];
+                ldsm_x4(r, p);
+                a[mi][0] = r[0]; a[mi][1] = r[1]; a[mi][2] = r[2]; a[mi][3] = r[3];
+            }
+#pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                const int col = wn * 32 + ni * 8 + gid;
+                const unsigned char* bp = sB + col * kStrideB + k_off + tig * 4;
+                const std::uint32_t b0 = *reinterpret_cast<const std::uint32_t*>(bp);
+                const std::uint32_t b1 = *reinterpret_cast<const std::uint32_t*>(bp + 16);
+#pragma unroll
+                for (int mi = 0; mi < 4; ++mi) {
+                    mma_s8_accumulate(a[mi], b0, b1, acc[mi][ni]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if constexpr (!FuseSwiGLU) {
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+            const std::uint32_t r0 = m0 + wm * 64 + mi * 16 + gid;
+            const std::uint32_t r1 = r0 + 8;
+            const float rs0 = r0 < M ? row_scale[r0] : 0.0F;
+            const float rs1 = r1 < M ? row_scale[r1] : 0.0F;
+#pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                const std::uint32_t c0 = n0 + wn * 32 + ni * 8 + tig * 2;
+                const std::uint32_t c1 = c0 + 1;
+                if (c0 < N) {
+                    const float cs0 = ch_scale[c0];
+                    if (r0 < M) Y[static_cast<std::uint64_t>(r0) * N + c0] =
+                        dev_f32_to_bf16_rne(static_cast<float>(acc[mi][ni][0]) * (rs0 * cs0));
+                    if (r1 < M) Y[static_cast<std::uint64_t>(r1) * N + c0] =
+                        dev_f32_to_bf16_rne(static_cast<float>(acc[mi][ni][2]) * (rs1 * cs0));
+                }
+                if (c1 < N) {
+                    const float cs1 = ch_scale[c1];
+                    if (r0 < M) Y[static_cast<std::uint64_t>(r0) * N + c1] =
+                        dev_f32_to_bf16_rne(static_cast<float>(acc[mi][ni][1]) * (rs0 * cs1));
+                    if (r1 < M) Y[static_cast<std::uint64_t>(r1) * N + c1] =
+                        dev_f32_to_bf16_rne(static_cast<float>(acc[mi][ni][3]) * (rs1 * cs1));
+                }
+            }
+        }
+    } else {
         const std::uint32_t out_n = N / 2U;
 #pragma unroll
         for (int mi = 0; mi < 4; ++mi) {

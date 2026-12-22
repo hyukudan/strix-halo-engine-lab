@@ -4,6 +4,7 @@
 #include "h3_cuda_backend.hpp"
 #include "h3_cuda_common.cuh"
 #include "h3/gemm/ref.hpp"
+#include "strix/env_flags.hpp"
 
 #include "cuda/core/convrot_imma_gemm_kernels.cuh"
 #include <cuda_bf16.h>
@@ -12,12 +13,57 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 
 namespace strix::h3::cuda {
 
 namespace {
 
 using namespace strix::cuda::core::convrot_imma_gemm;
+
+std::uint32_t gemm_raster_m() {
+    static const std::uint32_t v = []() -> std::uint32_t {
+        const char* s = strix::envcfg::lookup_unrecorded("STRIX_H3_CUDA_RASTER_M");
+        if (!s || s[0] == '\0') return 8U;
+        const long val = std::strtol(s, nullptr, 10);
+        return (val > 0L) ? static_cast<std::uint32_t>(val) : 8U;
+    }();
+    return v;
+}
+
+int gemm_tile_mode() {
+    static const int v = []() -> int {
+        const char* s = strix::envcfg::lookup_unrecorded("STRIX_H3_CUDA_GEMM_TILE");
+        if (!s || s[0] == '\0') return 0;
+        const long val = std::strtol(s, nullptr, 10);
+        if (val == 1L || val == 2L) return static_cast<int>(val);
+        return 0;
+    }();
+    return v;
+}
+
+template <bool FuseSwiGLU>
+void launch_tile2(const std::int8_t* d_q, const float* d_row_scale,
+                  const std::int8_t* d_w, const float* d_ch_scale,
+                  std::uint32_t m, std::uint32_t n, std::uint32_t k,
+                  std::uint16_t* d_y, const std::uint16_t* d_silu_table,
+                  std::uint32_t raster_m, cudaStream_t s) {
+    int dev = 0;
+    cuda_check(cudaGetDevice(&dev), "int8_imma_gemm tile2 get device");
+    static thread_local int configured_dev_mask[64] = {};
+    if (dev < 0 || dev >= 64 || !configured_dev_mask[dev]) {
+        auto fn = &int8_imma_gemm_tile_kernel<FuseSwiGLU, kBM2, kBN2, kThreads2, true, false, true>;
+        cuda_check(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, kDynSmemBytes2),
+                   "int8_imma_gemm tile2 max dyn smem");
+        if (dev >= 0 && dev < 64) configured_dev_mask[dev] = 1;
+    }
+    const std::uint32_t m_tiles = div_up(m, kBM2);
+    const std::uint32_t n_tiles = div_up(n, kBN2);
+    dim3 grid(m_tiles * n_tiles);
+    int8_imma_gemm_tile_kernel<FuseSwiGLU, kBM2, kBN2, kThreads2, true, false, true>
+        <<<grid, kThreads2, kDynSmemBytes2, s>>>(
+            d_q, d_row_scale, d_w, d_ch_scale, m, n, k, d_y, d_silu_table, raster_m);
+}
 
 }  // namespace
 
@@ -42,13 +88,33 @@ void launch_int8_imma_gemm(const std::int8_t* d_q, const float* d_row_scale,
                            const std::uint16_t* d_silu_table, void* stream) {
     if (m == 0 || n == 0 || k == 0) return;
     auto s = static_cast<cudaStream_t>(stream);
-    const std::uint32_t m_tiles = div_up(m, kBM);
-    const std::uint32_t n_tiles = div_up(n, kBN);
-    dim3 grid(m_tiles * n_tiles);
-    if (fuse_swiglu) {
-        int8_imma_gemm_kernel<true><<<grid, kThreads, 0, s>>>(d_q, d_row_scale, d_w, d_ch_scale, m, n, k, d_y, d_silu_table);
+    const std::uint32_t rm = gemm_raster_m();
+    const int tile_mode = gemm_tile_mode();
+    if (tile_mode == 2) {
+        if (fuse_swiglu) launch_tile2<true>(d_q, d_row_scale, d_w, d_ch_scale, m, n, k, d_y, d_silu_table, rm, s);
+        else launch_tile2<false>(d_q, d_row_scale, d_w, d_ch_scale, m, n, k, d_y, nullptr, rm, s);
+    } else if (tile_mode == 1) {
+        const std::uint32_t m_tiles = div_up(m, kBM);
+        const std::uint32_t n_tiles = div_up(n, kBN);
+        dim3 grid(m_tiles * n_tiles);
+        if (fuse_swiglu) {
+            int8_imma_gemm_tile_kernel<true, kBM, kBN, kThreads, true, false, false><<<grid, kThreads, 0, s>>>(
+                d_q, d_row_scale, d_w, d_ch_scale, m, n, k, d_y, d_silu_table, rm);
+        } else {
+            int8_imma_gemm_tile_kernel<false, kBM, kBN, kThreads, true, false, false><<<grid, kThreads, 0, s>>>(
+                d_q, d_row_scale, d_w, d_ch_scale, m, n, k, d_y, nullptr, rm);
+        }
     } else {
-        int8_imma_gemm_kernel<false><<<grid, kThreads, 0, s>>>(d_q, d_row_scale, d_w, d_ch_scale, m, n, k, d_y, nullptr);
+        const std::uint32_t m_tiles = div_up(m, kBM);
+        const std::uint32_t n_tiles = div_up(n, kBN);
+        dim3 grid(m_tiles * n_tiles);
+        if (fuse_swiglu) {
+            int8_imma_gemm_kernel<true><<<grid, kThreads, 0, s>>>(
+                d_q, d_row_scale, d_w, d_ch_scale, m, n, k, d_y, d_silu_table, rm);
+        } else {
+            int8_imma_gemm_kernel<false><<<grid, kThreads, 0, s>>>(
+                d_q, d_row_scale, d_w, d_ch_scale, m, n, k, d_y, nullptr, rm);
+        }
     }
     check_launch("int8_imma_gemm");
 }

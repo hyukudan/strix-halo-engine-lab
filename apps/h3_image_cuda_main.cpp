@@ -7,6 +7,7 @@
 #include "h3/cuda/h3_cuda_backend.hpp"
 #include "h3/gemm/ref.hpp"
 #include "h3/vae/image.hpp"
+#include "strix/env_flags.hpp"
 
 #include <cuda_runtime.h>
 
@@ -14,6 +15,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <fstream>
 #include <iostream>
@@ -135,9 +137,20 @@ int main(int argc, char** argv) try {
     // Use standard released PDD 6-step sigmas (same as ImageConfig::load fallback)
     const b::ImageConfig cfg = b::ImageConfig::load("");
     const auto L = b::ImageConfig::layout(a.text_len, a.width, a.height);
+    const char* env_prof = strix::envcfg::lookup_unrecorded("STRIX_H3_CUDA_PROF");
+    const char* env_rm = strix::envcfg::lookup_unrecorded("STRIX_H3_CUDA_RASTER_M");
+    const char* env_tile = strix::envcfg::lookup_unrecorded("STRIX_H3_CUDA_GEMM_TILE");
+    const long parsed_rm = (env_rm && env_rm[0] != '\0') ? std::strtol(env_rm, nullptr, 10) : 8L;
+    const std::uint32_t resolved_rm = (parsed_rm > 0L) ? static_cast<std::uint32_t>(parsed_rm) : 8U;
+    const long parsed_tile = (env_tile && env_tile[0] != '\0') ? std::strtol(env_tile, nullptr, 10) : 0L;
+    const int resolved_tile = (parsed_tile == 1L || parsed_tile == 2L) ? static_cast<int>(parsed_tile) : 0;
     std::cout << "{\"width\":" << a.width << ",\"height\":" << a.height
               << ",\"text_len\":" << a.text_len << ",\"packed_tokens\":" << L.seq_len
-              << ",\"steps\":6,\"cfg\":false}\n";
+              << ",\"steps\":6,\"cfg\":false"
+              << ",\"prof\":" << ((env_prof && env_prof[0] == '1' && env_prof[1] == '\0') ? "true" : "false")
+              << ",\"raster_m\":" << resolved_rm
+              << ",\"gemm_tile\":" << resolved_tile
+              << "}\n";
     std::cout << "{\"te_note\":\"ComfyUI qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors uses single-file format; "
                  "using deterministic synthetic conditioning for DiT+VAE GPU benchmark\"}\n";
 
