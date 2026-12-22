@@ -497,7 +497,6 @@ int main(int argc, char** argv) {
             turbo_prefill_pair = rd::agree_glm_pair(*transport, opt, eff, false, opened.direct != nullptr,
                 strix::dist::all_transport_capabilities, prompt_and_decode, 0U, turbo_prefill_pair,
                 &promotion, pair_link);
-            rd::disable_profile_wire_on_exact_fallback(opt.rank, eff, turbo_prefill_pair, strix::glm::pf::wmma_x::enabled());
             if (!receipt.empty()) std::printf("transport: %s\n", receipt.c_str());
             if (xch_kind == "xfer") {  // the module owns the transport; no Communicator (Options::external_exchange)
                 if (opt.spec) throw std::invalid_argument("--xch xfer has no speculative merge yet: use --xch comm with --spec 1");

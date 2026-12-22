@@ -1577,7 +1577,6 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
                 (std::uint64_t{mtp_cycles} << 32U);
             turbo_prefill_device = rd::agree_glm_pair(*transport, opt, eff, true, opened.direct != nullptr,
                 strix::dist::all_transport_capabilities, 0U, serving_contract, turbo_prefill_device);
-            rd::disable_profile_wire_on_exact_fallback(opt.rank, eff, turbo_prefill_device, strix::glm::pf::wmma_x::enabled());
             if (!receipt.empty()) std::printf("transport: %s\n", receipt.c_str());
             comm = strix::glm::rank_transport::make_communicator(opt.rank, std::move(transport), std::move(opened.direct), opt.exchange_rows);
             std::printf("connected: rank %u transport %s %.1f s\n", opt.rank, comm->transport_name().c_str(),

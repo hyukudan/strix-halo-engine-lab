@@ -77,9 +77,10 @@ template <class Streams>
     layout.direct = direct;
     std::vector<std::string> domains;
     std::vector<unsigned> per_domain;
-    std::vector<unsigned> domain_gbps;
+    std::vector<unsigned> stream_gbps;
     double rate = -1.0;
     bool mixed_rate = false;
+    bool mixed_within_cable = false;
     for (const auto& stream : streams) {
         const double gbps = stream.link_gbps;
         if (std::string_view(stream.xdomain).empty() || !(gbps > 0.0) || gbps != std::floor(gbps)) return {0, 0, 0, direct};
@@ -90,20 +91,26 @@ template <class Streams>
         if (at == domains.end()) {
             domains.emplace_back(stream.xdomain);
             per_domain.push_back(1U);
-            domain_gbps.push_back(ugbps);
+            stream_gbps.push_back(ugbps);
         } else {
             const auto idx = static_cast<std::size_t>(at - domains.begin());
             ++per_domain[idx];
-            if (domain_gbps[idx] != ugbps) mixed_rate = true;
+            if (stream_gbps[idx] != ugbps) mixed_within_cable = true;
         }
     }
     if (domains.empty()) return layout;
     const bool even = std::all_of(per_domain.begin(), per_domain.end(), [&](unsigned n) { return n == per_domain.front(); });
     layout.cables = static_cast<unsigned>(domains.size());
     layout.host_per_cable = even ? per_domain.front() : 0U;
-    if (mixed_rate) {
-        std::sort(domain_gbps.begin(), domain_gbps.end());
-        layout.cable_gbps = std::move(domain_gbps);
+    if (mixed_rate || mixed_within_cable) {
+        std::vector<unsigned> rates;
+        if (mixed_within_cable) {
+            for (const auto& stream : streams) rates.push_back(static_cast<unsigned>(stream.link_gbps));
+        } else {
+            rates = std::move(stream_gbps);
+        }
+        std::sort(rates.begin(), rates.end());
+        layout.cable_gbps = std::move(rates);
         layout.link_gbps = 0U;
         layout.kind = LinkKind::none;
         return layout;

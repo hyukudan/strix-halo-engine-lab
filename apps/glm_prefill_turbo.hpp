@@ -3,7 +3,6 @@
 #include "glm/load/glm_rank_defaults.hpp"
 #include "strix/device/hip_gate.hpp"
 #include "strix/dist/link_layout.hpp"
-#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -64,23 +63,6 @@ inline bool measured_prefill_layout(unsigned pipeline) {
 }
 inline bool routed_prefill_scratch() { return strix::glm::pf::capacity_layout().routed; }
 
-// When the pair vote falls back to exact-cores (not the WMMA bundle) and the user did not explicitly force a
-// compressed prefill wire, default the prefill wire back to FP32 so exact kernels never pay the pack/widen codec tax.
-// Called on both ranks immediately after agree_glm_pair so the wire ABI stays agreed across the pair.
-inline void disable_profile_wire_on_exact_fallback(unsigned rank, Effective& e, bool wmma_pair_ready,
-                                                   bool explicit_wmma) {
-    if (wmma_pair_ready || explicit_wmma) return;
-    if (!e.wire_bf16_profile && !e.wire_int8_profile) return;
-    e.wire_bf16_on = e.wire_bf16_profile = false;
-    e.wire_int8_on = e.wire_int8_profile = false;
-    e.wire_bf16_source = "exact-cores-fallback";
-    e.wire_bf16_qualification = "none";
-    (void)strix::levers::publish_and_export("STRIX_GLM_PF_WIRE_BF16", "0");
-    std::fprintf(stderr,
-                 "rank %u glm-pf-wire: defaulting prefill wire to fp32 (exact-cores fallback; avoiding pack/widen tax)\n",
-                 rank);
-}
-
 // Per-prompt receipt of the pf_wmma ladder decision (FAST band row / TURBO rows). When the prompt reached the ladder
 // (voted pair, ordinary workload), the second line is the shared strix-ladder/v1 route of that prompt's regime: it
 // names the deciding row (or why none applies).
@@ -110,7 +92,10 @@ inline void report_prefill_wmma(unsigned rank, const Request& r, const Effective
     std::fprintf(stderr, "rank %u glm-pf-wmma-x profile=%s prompt=%llu chunk=%u lanes=%u scratch=%s effective=%s (%s)\n",
                  rank, profile, static_cast<unsigned long long>(work.prompt), work.rows, work.lanes,
                  work.routed_scratch ? "routed" : "full", selected ? "wmma" : "exact-cores", why);
-    if (!selected && ordinary_lossy_prefill(r, e)) {
+    const bool unexpected_fallback = !selected && ordinary_lossy_prefill(r, e) &&
+        !work.pair_ready && work.prompt <= kPrefillBandMaxPrompt &&
+        !env_is(env, "STRIX_GLM_PF_WMMA", "0");
+    if (unexpected_fallback) {
         const std::string link_label = !raw_link.empty() ? std::string(raw_link) : std::string(work.link);
         std::fprintf(stderr,
                      "WARNING: rank %u %s prefill fell back to exact-cores (WMMA bundle inactive): %s "
