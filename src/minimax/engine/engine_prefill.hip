@@ -208,12 +208,16 @@ void Engine::Impl::prefill_begin(std::uint32_t slot, std::span<const std::uint32
     task.chunks = (toks.size() + opt.max_rows - 1) / opt.max_rows;
     const bool module = pf != nullptr && pf_on && !pf_force_comm;
     // Options::unit_chunks caps a unit (layer-cut: one unit per block); 1 = chunk-serial. Bit-neutral either way.
-    task.grouped = pf_interleave && (module || pf_comm_interleave) && !profiling && !(taps_on && tap_sink) && task.chunks >= 2 &&
+    // Interleaving runs in run_unit(), which has no per-member taps_d buffers and does not call capture_tap/tap_sink;
+    // keep streaming prefill taps on the m == 1 chunk-serial path to preserve tap bits and order.
+    const bool streaming_taps = taps_on && static_cast<bool>(tap_sink);
+    task.grouped = pf_interleave && (module || pf_comm_interleave) && !profiling && !streaming_taps && task.chunks >= 2 &&
                    opt.unit_chunks != 1;
     task.m = task.grouped ? std::min<std::size_t>(unit_width(), task.chunks) : 1;  // the first unit (as prefill_resume sets it)
     if (task.chunks > 1)
-        std::fprintf(stderr, "rank %u: MiniMax prefill rows=%zu chunks=%zu first_unit_chunks=%zu exchange=%s tap_sink=%u\n",
-                     opt.rank, toks.size(), task.chunks, task.m, module ? "pfx" : "comm", taps_on && tap_sink ? 1U : 0U);
+        std::fprintf(stderr, "rank %u: MiniMax prefill rows=%zu chunks=%zu first_unit_chunks=%zu exchange=%s tap_sink=%u grouped=%u\n",
+                     opt.rank, toks.size(), task.chunks, task.m, module ? "pfx" : "comm", streaming_taps ? 1U : 0U,
+                     task.grouped ? 1U : 0U);
     task.rows = route::unit_rows(task.m, opt.max_rows, toks.size());
     task.open = true;
     if (pf != nullptr) {  // TP2 exchange receipt (STRIX_TP2_EXCHANGE_FMT): this prefill's module messages
@@ -771,15 +775,18 @@ const float* Engine::Impl::run_unit(std::span<const UnitMember> unit, bool slots
     const bool pf_stats = task.open;
     if (i4_on) jit_begin();
     else if (pf_stats) jit_collect();
+    // run_unit() only runs when m >= 2 (interleaved) and never calls capture_tap/tap_sink; taps_on alone (e.g. set for
+    // another live drafter context while this prefill has no tap_sink) does not observe leading chunks' rows.
+    const bool unit_observed = (taps_on && static_cast<bool>(tap_sink)) || check_prompt_outputs;
     std::size_t last_skip0 = 0;  // headless chunks of the last layer (their final post is not run)
     for (unsigned L = L0; L < L1; ++L) {
         const Layer& y = layers[L];
         if (tl) tl->context(task.c, L);
         // Headless chunks (strix/prefill_headless.hpp): at the last layer every chunk but the last runs cache-only;
         // skip0 = the leading chunks that did, whose exchanges, post, router, FFN and final post are not run (both
-        // ranks decide from the same inputs). Rows of other chunks are observed with taps or output digests.
+        // ranks decide from the same inputs). Rows of other chunks are observed with an active tap sink or output digests.
         const unsigned headless = pf_headless && !slots ? strix::prefill_headless::headless_chunks(L, kLayers, static_cast<unsigned>(m),
-                                                                                          L1 == kLayers, taps_on || check_prompt_outputs)
+                                                                                          L1 == kLayers, unit_observed)
                                               : 0U;
         std::size_t skip0 = 0;
         for (std::size_t c = 0; c < m; ++c) {
@@ -848,7 +855,7 @@ const float* Engine::Impl::run_unit(std::span<const UnitMember> unit, bool slots
                         const std::size_t next_headless =
                             pf_headless && !slots ? strix::prefill_headless::headless_chunks(
                                                         L + 1, kLayers, static_cast<unsigned>(m), L1 == kLayers,
-                                                        taps_on || check_prompt_outputs)
+                                                        unit_observed)
                                                   : 0U;
                         if (next_headless < m)
                             next_bytes = strix::xport::exchange_payload_bytes(next_fmt, N[next_headless], kHidden);
@@ -890,7 +897,7 @@ const float* Engine::Impl::run_unit(std::span<const UnitMember> unit, bool slots
                     const std::size_t next_headless =
                         pf_headless && !slots ? strix::prefill_headless::headless_chunks(
                                                     L + 1, kLayers, static_cast<unsigned>(m), L1 == kLayers,
-                                                    taps_on || check_prompt_outputs)
+                                                    unit_observed)
                                               : 0U;
                     if (next_headless < m)
                         next_bytes = strix::xport::exchange_payload_bytes(next_fmt, N[next_headless], kHidden);
