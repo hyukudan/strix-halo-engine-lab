@@ -161,7 +161,7 @@ description = "models/nemochonk_nano_95b.toml"
 family = "nemochonk"
 select = "exact"
 defaults = ["models/nemochonk_nano_95b.toml"]
-apps = ["tests/nemochonk_nano_config_tests.cpp"]
+apps = ["tests/nemochonk_nano_config_tests.cpp", "apps/hip_nemochonk_nano_serve_main.cpp"]
 
 [models.muse_glimmer_15_30b]
 name = "muse-glimmer-1.5-30b"
