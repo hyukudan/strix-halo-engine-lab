@@ -52,7 +52,9 @@ EXPECTED = {'Half2': ('using Half2 =', 'b6555aa71356cdb36d3994f7842cbe84710742e3
                 # GLM declaration: 798aa9c356d1e7288aa37fbe191906a705d5375287c124ffb21c26b881458607.
                 '78f340a37a2994c35e2c1caaf19bf2f8c5cc47cb676212e621506bd13de16efc'),
  'reduce4': ('__device__ __forceinline__ float reduce4(',
-             '4ad51702f5a02a032a7c3729ec84949e8640c0366e58d31324ffb7cf861fd6d5'),
+             # DPP xor32<2/1, DppExchange> preserves (v0+v2)+(v1+v3) on (lane & 3) == 0; original GLM declaration:
+             # 4ad51702f5a02a032a7c3729ec84949e8640c0366e58d31324ffb7cf861fd6d5.
+             '01abe15a6c66b77ecad9753771c1761bae489e9716a18c198b7e5c9e1a63691c'),
  'Slot': ('template <int Bits, int R> struct Slot',
           '04ef312cc30c03ba24a21f800ab460a76af638be01bd2cbd6605bf4044b651a2'),
  'compute_slot': ('template <int Bits, int R, bool UseShort = true>\n__device__ __forceinline__ void compute_slot(',

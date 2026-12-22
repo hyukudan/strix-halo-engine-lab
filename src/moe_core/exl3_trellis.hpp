@@ -15,6 +15,7 @@
 #include <hip/hip_runtime.h>
 
 #include "../core/hadamard.hpp"
+#include "strix/hip_wave32_dpp.hpp"
 #include "../core/trellis_codec.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "../hip/weight/trellis_sources.hpp"
@@ -91,6 +92,32 @@ __device__ __forceinline__ void transform_values_batched(const float* x, const s
     for (int j = 0; j < 4; ++j) strix::wfmt_trace::trellis_trace(strix::wfmt_trace::kTrellisInput, v[j]);
 #endif
 }
+// transform_block_at with the lane's four x and four suh loads issued before any arithmetic. input_values loads each
+// suh[c] right before its RN32 boundary (an asm statement the compiler does not move loads across), so the four loads
+// cost four dependent memory round trips; here they share one. Same operations in the same order: same bits.
+__device__ __forceinline__ void transform_block_at_batched(const float* x, const std::uint16_t* suh, _Float16* out,
+                                                           unsigned begin, unsigned obegin, unsigned lane) {
+    float xv[4];
+    std::uint16_t sv[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const unsigned c = begin + lane + 32U * static_cast<unsigned>(j);
+        xv[j] = x[c];
+        sv[j] = suh[c];
+    }
+    float v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float scaled = materialize(xv[j] * half_bits(sv[j]));
+        v[j] = static_cast<float>(static_cast<_Float16>(scaled));
+    }
+    hadamard128(v, lane);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) out[obegin + lane + 32U * static_cast<unsigned>(j)] = static_cast<_Float16>(v[j]);
+#if defined(STRIX_WFMT_CAPTURE) && STRIX_WFMT_CAPTURE
+    for (int j = 0; j < 4; ++j) strix::wfmt_trace::trellis_trace(strix::wfmt_trace::kTrellisInput, static_cast<_Float16>(v[j]));
+#endif
+}
 
 // ---------------------------------------------------------------- mul1 decode (shared codec)
 using core::trellis::hash16;
@@ -145,8 +172,9 @@ __device__ __forceinline__ void core_tile(const unsigned char* tile, const LaneG
 
 // The 4-lane reduction of one sum; lane (lane & 3) == 0 holds output tile_col * 16 + lane / 4 + h * 8.
 __device__ __forceinline__ float reduce4(float v) {
-    v += __shfl_down(v, 2, 4);
-    v += __shfl_down(v, 1, 4);
+    // Only (lane & 3) == 0 consumes the result; xor32 stays within each 16-lane row and preserves (v0+v2)+(v1+v3).
+    v += strix::hip_wave32_dpp::xor32<2, strix::hip_wave32_dpp::DppExchange>(v);
+    v += strix::hip_wave32_dpp::xor32<1, strix::hip_wave32_dpp::DppExchange>(v);
 #if defined(STRIX_WFMT_CAPTURE) && STRIX_WFMT_CAPTURE
     strix::wfmt_trace::trellis_trace(strix::wfmt_trace::kTrellisPartial, v);
 #endif
