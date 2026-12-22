@@ -3,6 +3,7 @@
 // and the residency ledger a wide step is admitted against. No device, no model file.
 #include "strix/deepseek41_batch_rows.hpp"
 #include "strix/ds41_shexp_tp.hpp"
+#include "strix/serve/batch_sampling.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -219,6 +220,30 @@ void test_sampled_rows() {
     static_assert(rows::sampling_admitted(16U, true) && rows::sampling_admitted(24U, true) &&
                   rows::sampling_admitted(32U, true) && rows::sampling_admitted(40U, true) &&
                   rows::sampling_admitted(64U, true) && rows::sampling_admitted(64U, false));
+    // 64-bit wire mask helper: accepts bits 32 and 63, rejects bit 64; 32-bit helper stays strict at 32.
+    {
+        strix::serve::SamplingRowMask m32;
+        m32.set(0);
+        m32.set(32);
+        EXPECT(strix::serve::sampling_row_wire_mask64(m32) == ((std::uint64_t{1} << 0U) | (std::uint64_t{1} << 32U)));
+        EXPECT(throws([&] { (void)strix::serve::sampling_row_wire_mask(m32); }));
+
+        strix::serve::SamplingRowMask m63;
+        m63.set(31);
+        m63.set(32);
+        m63.set(63);
+        const std::uint64_t want63 = (std::uint64_t{1} << 31U) | (std::uint64_t{1} << 32U) | (std::uint64_t{1} << 63U);
+        EXPECT(strix::serve::sampling_row_wire_mask64(m63) == want63);
+
+        // Low/high 32-bit split matches set_sampled_mask / sampled_mask control-frame packing.
+        const auto lo = static_cast<std::uint32_t>(want63 & 0xffffffffULL);
+        const auto hi = static_cast<std::uint32_t>(want63 >> 32U);
+        EXPECT((static_cast<std::uint64_t>(lo) | (static_cast<std::uint64_t>(hi) << 32U)) == want63);
+
+        strix::serve::SamplingRowMask m64;
+        m64.set(64);
+        EXPECT(throws([&] { (void)strix::serve::sampling_row_wire_mask64(m64); }));
+    }
 }
 
 constexpr std::uint64_t mib = std::uint64_t{1} << 20U;

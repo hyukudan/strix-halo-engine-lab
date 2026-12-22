@@ -478,8 +478,8 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     const auto all_rows = batch_rows::wire_all_rows(R);
     if (sampled_rows != 0U && (!m.options.sampling || (sampled_rows & ~all_rows) != 0U || first_layer != 0U || front_cut != 0U))
         throw std::invalid_argument("deepseek41 batch forward: invalid sampled row mask");
-    // A forward with sampling keeps its limit at qualified_max_rows (refused at load otherwise), so this holds for
-    // every step a planner makes; a direct caller's mask is checked before any device work.
+    // A forward with sampling keeps its limit within sampled_mask_rows (64, refused at load otherwise), so this holds
+    // for every step a planner makes; a direct caller's mask is checked before any device work.
     if (!batch_rows::sampled_rows_admitted(sampled_rows, R))
         throw std::invalid_argument("deepseek41 batch forward: more sampled rows than one step carries");
     std::array<std::uint32_t, extended_max_rows> sample_indices{};

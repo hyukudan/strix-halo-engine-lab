@@ -430,9 +430,13 @@ std::uint32_t resolved_pool(const Args& a) {
 }
 
 std::uint32_t max_serve_slots(const Args& a) {
-    // Native slots: one row each in a step, their sampled rows in the control frame's 64-bit mask.
-    return a.cohort() ? BatchForward::max_slots
-                      : std::min(BatchForward::configured_row_limit(), strix::deepseek41::batch_rows::sampled_mask_rows);
+    // Native route slot bitsets (resets, snaps, writable, boundaries) are 32-bit and Control::op holds 63 pool ops;
+    // keep native slots capped at 32 independently of the 64-bit sampled row mask.
+    constexpr std::uint32_t kNativeMaxSlotMaskRows = 32U;
+    return a.cohort()
+               ? BatchForward::max_slots
+               : std::min({BatchForward::configured_row_limit(), strix::deepseek41::batch_rows::sampled_mask_rows,
+                           kNativeMaxSlotMaskRows});
 }
 
 strix::deepseek41::BatchForwardOptions forward_options(const Args& a, strix::dist::Communicator* comm, std::uint32_t rank) {
