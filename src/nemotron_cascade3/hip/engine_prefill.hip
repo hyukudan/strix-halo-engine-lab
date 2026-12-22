@@ -1,5 +1,7 @@
 #include "engine_internal.hpp"
 
+#include "strix/env_flags.hpp"
+
 #if defined(__HIPCC__) && !defined(STRIX_C3_MOCK_HIP)
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "attn_core/dense_flash_prefill.hpp"
@@ -1892,18 +1894,24 @@ __global__ __launch_bounds__(256) void moe_gather_weighted_add_kernel(
 }
 
 bool profile_enabled() noexcept {
-    static const bool on = (std::getenv("STRIX_C3_PROFILE") != nullptr && std::getenv("STRIX_C3_PROFILE")[0] == '1');
+    static const bool on = []() {
+        const char* ev = strix::envcfg::lookup_unrecorded("STRIX_C3_PROFILE");
+        return ev != nullptr && ev[0] == '1';
+    }();
     return on;
 }
 
 bool force_host_moe_csr() noexcept {
-    static const bool on = (std::getenv("STRIX_C3_MOE_HOST_CSR") != nullptr && std::getenv("STRIX_C3_MOE_HOST_CSR")[0] == '1');
+    static const bool on = []() {
+        const char* ev = strix::envcfg::lookup_unrecorded("STRIX_C3_MOE_HOST_CSR");
+        return ev != nullptr && ev[0] == '1';
+    }();
     return on;
 }
 
 bool two_stream_ar_enabled() noexcept {
     static const bool on = []() {
-        const char* ev = std::getenv("STRIX_C3_2STREAM_AR");
+        const char* ev = strix::envcfg::lookup_unrecorded("STRIX_C3_2STREAM_AR");
         if (ev == nullptr || ev[0] == '\0') return true;
         return ev[0] != '0';
     }();

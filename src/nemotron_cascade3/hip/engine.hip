@@ -1,5 +1,6 @@
 #include "engine_internal.hpp"
 
+#include "strix/env_flags.hpp"
 #include "core/row_layout.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/weight/admission.hpp"
@@ -1658,7 +1659,7 @@ void allocate_engine_storage(HipEngine::Impl& impl) {
         impl.d_attn_flash_fail = alloc_ws_u32(1U);
     }
 
-    const char* legacy_env = std::getenv("STRIX_C3_MOE_LEGACY_COMBINE");
+    const char* legacy_env = strix::envcfg::lookup_unrecorded("STRIX_C3_MOE_LEGACY_COMBINE");
     // Default to deterministic legacy combine (measured +2.6%..+8.9% faster than weighted_atomic_add on gfx1151).
     impl.moe_legacy_combine = (legacy_env == nullptr || legacy_env[0] != '0');
 

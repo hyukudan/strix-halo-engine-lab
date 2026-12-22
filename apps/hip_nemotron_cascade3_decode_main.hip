@@ -10,6 +10,7 @@
 //                               [--prompt-ids 1,2,3 | --text "Hello"] [--max-new-tokens 64]
 //                               [--max-positions 16384] [--max-prefill-chunk 2048] [--no-graph] [--bench]
 
+#include "strix/env_flags.hpp"
 #include "strix/nemotron_cascade3/hip_engine.hpp"
 #include "strix/nemotron_cascade3/reference_cpu.hpp"
 #include "strix/serve/json.hpp"
@@ -1181,16 +1182,16 @@ int main(int argc, char** argv) try {
     bool ring_chunk_explicit = false;
     bool run_bench = false;
     bool run_parity = false;
-    if (const char* ev = std::getenv("STRIX_C3_TP2_GRAPH"); ev && ev[0] == '1') {
+    if (const char* ev = strix::envcfg::lookup_unrecorded("STRIX_C3_TP2_GRAPH"); ev && ev[0] == '1') {
         opts.use_tp2_graph = true;
     }
-    if (const char* ev = std::getenv("STRIX_C3_MOE_IU4_TURBO"); ev && ev[0] == '1') {
+    if (const char* ev = strix::envcfg::lookup_unrecorded("STRIX_C3_MOE_IU4_TURBO"); ev && ev[0] == '1') {
         opts.moe_iu4_turbo = true;
     }
-    if (const char* ev = std::getenv("STRIX_C3_IU4_DENSE_TURBO"); ev && ev[0] == '1') {
+    if (const char* ev = strix::envcfg::lookup_unrecorded("STRIX_C3_IU4_DENSE_TURBO"); ev && ev[0] == '1') {
         opts.iu4_dense_turbo = true;
     }
-    if (const char* ev = std::getenv("STRIX_C3_DIRECT_RING_CHUNK"); ev && ev[0] != '\0') {
+    if (const char* ev = strix::envcfg::lookup_unrecorded("STRIX_C3_DIRECT_RING_CHUNK"); ev && ev[0] != '\0') {
         opts.max_ring_chunk_bytes = static_cast<std::size_t>(std::stoull(ev));
         ring_chunk_explicit = true;
     }
@@ -1319,7 +1320,7 @@ int main(int argc, char** argv) try {
             if (!ring_chunk_explicit) {
                 opts.max_ring_chunk_bytes = 0U;
             }
-            if (std::getenv("STRIX_DIST_ROUTE") == nullptr) {
+            if (strix::envcfg::lookup_unrecorded("STRIX_DIST_ROUTE") == nullptr) {
                 (void)setenv("STRIX_DIST_ROUTE", "gpu", 0);
             }
         } else if (wire_mode != TpWireMode::fp32 && !ring_chunk_explicit) {
@@ -1354,7 +1355,7 @@ int main(int argc, char** argv) try {
         auto opened = strix::dist::open_pair(tp_link, opts.rank, po);
         const std::size_t direct_cap = opened.direct ? opened.direct->capacity() : 0U;
         const bool ar_breakdown = []() {
-            const char* ev = std::getenv("STRIX_C3_AR_BREAKDOWN");
+            const char* ev = strix::envcfg::lookup_unrecorded("STRIX_C3_AR_BREAKDOWN");
             return ev != nullptr && ev[0] != '\0' && ev[0] != '0';
         }();
         struct ArBreakStats {

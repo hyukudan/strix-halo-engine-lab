@@ -251,7 +251,7 @@ std::vector<std::filesystem::path> launch_config_directories() {
     std::vector<std::filesystem::path> dirs;
     dirs.emplace_back(".");
     const auto nonempty_env = [](const char* name) -> std::string {
-        const char* value = std::getenv(name);
+        const char* value = strix::envcfg::lookup_unrecorded(name);
         return value && value[0] != '\0' ? std::string(value) : std::string();
     };
 #ifdef _WIN32
