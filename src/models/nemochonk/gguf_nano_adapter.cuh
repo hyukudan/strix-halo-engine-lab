@@ -9876,6 +9876,7 @@ struct NanoRunner {
     bool use_graph = true;
     bool profile_prefill = false;
     bool profile_decode = false;
+    bool split_kv_enabled = false;
     unsigned ep_rank = 0U;
     unsigned ep_world = 1U;
     unsigned ep_exp_start = 0U;
@@ -10502,11 +10503,7 @@ struct NanoRunner {
         pf.attn_out = std::make_unique<gpu::Buffer<float>>(T * local_attn_heads * cfg.head_dim);
         pf.idx_k = std::make_unique<gpu::Buffer<float>>(T * cfg.idx_dim);
 #ifdef __HIPCC__
-        static const bool splitkv_enabled = [] {
-            const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_SPLIT_KV");
-            return v != nullptr && v[0] == '1' && v[1] == '\0';
-        }();
-        if (splitkv_enabled && cfg.head_dim == strix::hip::core::attn_splitkv::kHeadDim) {
+        if (split_kv_enabled && cfg.head_dim == strix::hip::core::attn_splitkv::kHeadDim) {
             const unsigned t_sk = std::min<unsigned>(max_t, 16U);
             const size_t n_ml = size_t(t_sk) * local_attn_heads * strix::hip::core::attn_splitkv::kDefaultSplits;
             pf.attn_splitkv_m = std::make_unique<gpu::Buffer<float>>(n_ml);
@@ -10552,11 +10549,9 @@ struct NanoRunner {
                 const unsigned wire_f32 = dist::int8_g256_floats(max_n_ep);
                 pf.ep_tx_i8 = std::make_unique<gpu::Buffer<float>>(wire_f32);
                 pf.ep_rx_i8 = std::make_unique<gpu::Buffer<float>>(wire_f32);
-                if (!ep_hooks.has_direct) {
-                    const size_t wire_u16 = size_t(wire_f32) * 2U;
-                    ep_h_tx_u16.resize(wire_u16);
-                    ep_h_rx_u16.resize(wire_u16);
-                }
+                const size_t wire_u16 = size_t(wire_f32) * 2U;
+                ep_h_tx_u16.resize(wire_u16);
+                ep_h_rx_u16.resize(wire_u16);
             }
             ep_h_ids.resize(std::max<size_t>(ep_h_ids.size(), T * cfg.top_k));
             ep_h_vals.resize(std::max<size_t>(ep_h_vals.size(), 8U));
@@ -11233,7 +11228,8 @@ struct NanoRunner {
     static bool pf_mixer_overlap_enabled() noexcept {
         static const bool enabled = [] {
             const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_PF_MIXER_OVERLAP");
-            return v != nullptr && v[0] == '1' && v[1] == '\0';
+            if (v == nullptr || v[0] == '\0') return true;
+            return v[0] != '0' || v[1] != '\0';
         }();
         return enabled;
     }
@@ -12078,11 +12074,7 @@ struct NanoRunner {
             gpu::check(STRIX_GN_API(GetLastError)());
         } else {
 #ifdef __HIPCC__
-            static const bool splitkv_enabled = [] {
-                const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_SPLIT_KV");
-                return v != nullptr && v[0] == '1' && v[1] == '\0';
-            }();
-            if (splitkv_enabled && ac.d == strix::hip::core::attn_splitkv::kHeadDim &&
+            if (split_kv_enabled && ac.d == strix::hip::core::attn_splitkv::kHeadDim &&
                 T <= pf.attn_splitkv_cap_t && pf.attn_splitkv_m && pf.attn_splitkv_l && pf.attn_splitkv_o) {
                 strix::hip::core::attn_splitkv::launch_splitkv_d256(
                     ac.kv.p, ac.kv_scales.p, pf.attn_q->p, pf.attn_out->p,
@@ -14398,6 +14390,11 @@ inline int run_main(int argc, char **argv) {
     runner.prefill_chunk = std::max(1U, prefill_chunk);
     runner.profile_prefill = profile_prefill;
     runner.profile_decode = profile_decode;
+    {
+        const bool split_kv_default = (profile == "fast" || profile == "turbo");
+        const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_SPLIT_KV");
+        runner.split_kv_enabled = (v == nullptr || v[0] == '\0') ? split_kv_default : (v[0] != '0' || v[1] != '\0');
+    }
     auto prompt = parse_ids(prompt_ids_str);
     if (prompt_fill > 0) {
         prompt.assign(prompt_fill, 1327U);

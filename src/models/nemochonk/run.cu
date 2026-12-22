@@ -671,7 +671,8 @@ int main(int argc, char **argv) try {
                                                std::size_t payload_bytes, unsigned layer,
                                                std::size_t next_payload_bytes) -> bool {
                 auto *direct = ep_state->opened.direct.get();
-                if (!direct || direct->capacity() == 0U) return false;
+                constexpr std::size_t kDirectMinBytes = 65536U; // Match dist_communicator.cpp mixed-layout 65536:host rule.
+                if (!direct || direct->capacity() == 0U || payload_bytes < kDirectMinBytes) return false;
                 const std::size_t cap = direct->capacity();
                 const std::size_t max_chunk = (cap >= 4096U) ? (cap & ~std::size_t(4095U)) : cap;
                 static const bool pipeline_pieces = [] {
@@ -721,7 +722,8 @@ int main(int argc, char **argv) try {
                                                   std::size_t payload_bytes, unsigned layer,
                                                   std::size_t next_payload_bytes) -> gguf_nano::Ep2Hooks::SplitExchange {
                 auto *direct = ep_state->opened.direct.get();
-                if (!direct || direct->capacity() == 0U || payload_bytes == 0U) return {};
+                constexpr std::size_t kDirectMinBytes = 65536U; // Match dist_communicator.cpp mixed-layout 65536:host rule.
+                if (!direct || direct->capacity() == 0U || payload_bytes < kDirectMinBytes) return {};
                 const std::size_t max_chunk = dist::ring_max_chunk_bytes(direct->capacity());
                 if (max_chunk == 0U) return {};
                 auto make_id = [ep_state, layer]() {

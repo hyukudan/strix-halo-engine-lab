@@ -19,11 +19,12 @@
 
 namespace strix::hip::core::nano_mapped_join {
 
-// Opt-in switch for GPU-mapped coherent BF16 decode joins (default off).
+// GPU-mapped coherent BF16 decode joins (default on; set STRIX_NANO_MAPPED_DECODE_JOIN=0 to disable).
 inline bool mapped_decode_join_enabled() noexcept {
     static const bool enabled = [] {
         const char* raw = strix::envcfg::lookup_unrecorded("STRIX_NANO_MAPPED_DECODE_JOIN");
-        return raw != nullptr && raw[0] == '1' && raw[1] == '\0';
+        if (raw == nullptr || raw[0] == '\0') return true;
+        return raw[0] != '0' || raw[1] != '\0';
     }();
     return enabled;
 }
