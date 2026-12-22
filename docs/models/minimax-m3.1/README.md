@@ -22,7 +22,7 @@ FAST (the model preset) adds the admitted `mm-fast-pf-v2` bundle, one-term BF16 
 flash on the configured layer set, the WMMA router, and default `bf16` TP2 decode and
 (when PFX is eligible) prefill wires. TURBO inherits the FAST bundle and defaults both
 TP2 wires to `i8b64` (`STRIX_TP2_WIRE_INT8=0` drops them back to `bf16`; explicit
-`STRIX_MM_DECODE_WIRE_BF16=0` / `f32` restores FP32).
+`STRIX_MM_DECODE_WIRE_BF16=0` restores FP32).
 Transient IU4 prefill and the wider MSA layer set remain explicit candidates.
 See [grouped prefill](../../minimax-grouped-prefill.md) for the prompt scheduler and
 [USB4 integrity](../../coord/transport-routing.md#usb4-stream-integrity) for host streams.

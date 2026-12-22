@@ -256,7 +256,9 @@ Engine::Impl::Impl(Options o, dist::Communicator& c, const pair::TpBinding* stag
     fp32_prefill = route::fp32_profile(pid);
     {
         const auto tier = defaults::profile_resolution(strix::envcfg::text).profile;
-        wide_batched_decode_allowed = !defaults::baseline(strix::envcfg::text) &&
+        const bool is_baseline = defaults::baseline(strix::envcfg::text) ||
+                                 strix::envcfg::parse_flag(strix::envcfg::text("STRIX_BASELINE"), false, strix::EnvFlagMatch::exact);
+        wide_batched_decode_allowed = !is_baseline &&
                                       (tier == strix::profile::Name::fast || tier == strix::profile::Name::turbo);
     }
     if (fp32_prefill && (!linears_loaded || !moe_opt)) throw std::invalid_argument("STRIX_MM_PREFILL_IDENTITY=fp32 needs STRIX_MM_LINEARS and STRIX_MM_MOE on");

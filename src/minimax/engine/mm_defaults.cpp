@@ -536,6 +536,7 @@ profile::Resolution profile_resolution(const Lookup& env, std::optional<unsigned
         const char* raw = env(kDecodeWire.env.data());
         if (raw == nullptr || *raw == '\0') {
             for (auto& e : resolution.entries)
+                // Display/profile label only; STRIX_MM_DECODE_WIRE_BF16 itself only accepts 0 or 1.
                 if (e.lever != nullptr && e.lever->env == kDecodeWire.env) e.value = "i8b64";
         }
     }
