@@ -241,7 +241,7 @@
 {"src/minimax/engine/engine_prefill.hip", 0xe2c0077565aaefb8ULL},
 {"src/minimax/engine/engine_verify.hip", 0xb0a1a3f644260369ULL},
 {"src/minimax/engine/mm_common.hpp", 0x4593459899fa92e8ULL},
-{"src/minimax/engine/mm_defaults.cpp", 0x4f7e56f81414adbeULL},
+{"src/minimax/engine/mm_defaults.cpp", 0xb631cd0c993c1052ULL},
 {"src/minimax/engine/mm_defaults.hpp", 0x72909a1969cc673fULL},
 {"src/minimax/engine/mm_dimensions.hpp", 0xb230ef6325c01805ULL},
 {"src/minimax/engine/mm_fast_i4.hpp", 0xf38389905da1b740ULL},

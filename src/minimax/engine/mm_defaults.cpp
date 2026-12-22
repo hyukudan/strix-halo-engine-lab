@@ -161,6 +161,8 @@ namespace {
 bool prefill_wire_default_eligible(const Lookup& env) {
     const char* pfx = env("STRIX_MM_PFX");
     if (pfx != nullptr && *pfx != '\0' && std::string_view(pfx) != "on") return false;
+    const char* serve_pfx = env("STRIX_MM_SERVE_PFX");
+    if (serve_pfx != nullptr && *serve_pfx != '\0' && std::string_view(serve_pfx) != "1" && std::string_view(serve_pfx) != "on") return false;
     const char* interleave = env("STRIX_MM_PF_INTERLEAVE");
     if (interleave != nullptr && std::string_view(interleave) == "comm") return false;
     return true;
