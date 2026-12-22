@@ -450,6 +450,7 @@
 {"src/moe_core/split_trellis_kernels.hpp", 0x69072f72ec65b942ULL},
 {"src/moe_core/swiglu_h_tiles.hpp", 0x82970088829256acULL},
 {"src/moe_core/wave_raw_decode.hpp", 0x7449077ef52d323aULL},
+{"src/moe_core/wide_moe_plan.hpp", 0x026bdb299ac29b75ULL},
 {"src/serve/adaptive_cluster.cpp", 0xcd56e84e0ae8b154ULL},
 {"src/serve/cluster_handoff.cpp", 0x8e3c783c11996b3fULL},
 {"src/serve/cohort_decode.cpp", 0x84b8ffd47fcd9b3fULL},
