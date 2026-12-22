@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "../../cuda/core/bf16_f16_cvt.cuh"
 #include "../../cuda/core/ptx.cuh"
 
 namespace strix::h3::cuda {
@@ -100,26 +101,10 @@ inline std::vector<T> download_vec(const void* src, std::size_t n, cudaStream_t 
     return out;
 }
 
-// Bitwise BF16 <-> FP32 helpers for device code (RNE rounding, matches ref.hpp)
-__device__ __forceinline__ float dev_bf16_to_f32(std::uint16_t b) {
-    return __uint_as_float(static_cast<unsigned>(b) << 16U);
-}
-
-__device__ __forceinline__ std::uint16_t dev_f32_to_bf16_rne(float f) {
-    const unsigned u = __float_as_uint(f);
-    if ((u & 0x7fffffffU) > 0x7f800000U) {
-        return static_cast<std::uint16_t>((u >> 16U) | 0x0040U);
-    }
-    const unsigned lsb = (u >> 16U) & 1U;
-    return static_cast<std::uint16_t>((u + 0x7fffU + lsb) >> 16U);
-}
-
-__device__ __forceinline__ float dev_f16_to_f32(std::uint16_t h) {
-    return __half2float(__ushort_as_half(h));
-}
-
-__device__ __forceinline__ std::uint16_t dev_f32_to_f16_rne(float f) {
-    return __half_as_ushort(__float2half_rn(f));
-}
+// Bitwise BF16/FP16 <-> FP32 helpers for device code (reused from src/cuda/core/bf16_f16_cvt.cuh)
+using strix::cuda::core::dev_bf16_to_f32;
+using strix::cuda::core::dev_f32_to_bf16_rne;
+using strix::cuda::core::dev_f16_to_f32;
+using strix::cuda::core::dev_f32_to_f16_rne;
 
 }  // namespace strix::h3::cuda
