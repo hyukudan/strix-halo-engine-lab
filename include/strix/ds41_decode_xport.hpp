@@ -12,6 +12,8 @@
 
 #include "strix/lever.hpp"
 
+#include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -34,6 +36,16 @@ inline constexpr lever::Decl decode_xport_lever{
 }
 
 [[nodiscard]] inline const char* decode_xport_name(bool channel) noexcept { return channel ? "channel" : "communicator"; }
+
+// Floor of the DS41 decode Channel payload slot (1 MiB): keeps W <= 51 (H = 5120) at the original size while
+// sizing wider steps (e.g. W = 64 -> 1.25 MiB) so o_b / half_sum stay on the direct Channel path instead of
+// falling off at R >= 52.
+inline constexpr std::size_t kMinDecodeChannelCapacity = std::size_t{1} << 20U;
+
+[[nodiscard]] inline std::size_t decode_channel_capacity_bytes(std::uint32_t max_rows, std::uint32_t hidden) noexcept {
+    const std::size_t full = std::size_t{max_rows} * hidden * sizeof(float);
+    return full > kMinDecodeChannelCapacity ? full : kMinDecodeChannelCapacity;
+}
 
 // Logit collection does not change the transport. Qualification must fail if a
 // selected Channel cannot execute the step, instead of checking the fallback.
