@@ -1848,16 +1848,16 @@ int main() {
             };
             ReasonEngine re(4U, 128U);
             re.supported = false;
-            sg::Config media_cfg{4U, 128U, 0U, true};
+            gs::CohortDecoderConfig media_cfg{4U, 128U, true};
             media_cfg.media = true;
-            sg::GlmCohortDecoder<ReasonEngine> media_dec(re, media_cfg);
+            gs::GlmCohortDecoder<ReasonEngine> media_dec(re, media_cfg);
             check(media_dec.prefill_group_capacity().reason == "glm-group-media", "group decline reason: media");
-            sg::GlmCohortDecoder<ReasonEngine> no_mtp_dec(re, {4U, 128U, 0U, false});
+            gs::GlmCohortDecoder<ReasonEngine> no_mtp_dec(re, {4U, 128U, false});
             check(no_mtp_dec.prefill_group_capacity().reason == "glm-group-no-mtp", "group decline reason: no-mtp");
-            sg::GlmCohortDecoder<ReasonEngine> p2_dec(re, {4U, 128U, 0U, true});
+            gs::GlmCohortDecoder<ReasonEngine> p2_dec(re, {4U, 128U, true});
             check(p2_dec.prefill_group_capacity().reason == "glm-group-pipeline-2", "group decline reason: pipeline-2");
             re.pipeline = 1U;
-            sg::GlmCohortDecoder<ReasonEngine> unsup_dec(re, {4U, 128U, 0U, true});
+            gs::GlmCohortDecoder<ReasonEngine> unsup_dec(re, {4U, 128U, true});
             check(unsup_dec.prefill_group_capacity().reason == "glm-group-engine-unsupported", "group decline reason: engine-unsupported");
         }
         for (const std::uint32_t n : {1U, 4U, 8U}) {
