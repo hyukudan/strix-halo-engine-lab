@@ -1,4 +1,4 @@
-# Host inventory only. No executable route or numerical qualification.
+# NemoChonk-Nano-95B GGUF contract and DP2 replica route (apps/hip_nemochonk_nano_serve_main.cpp).
 # Verified read-only against UD-Q8_K_XL (2 shards, 1048 tensors) and mtp BF16 (29 tensors).
 schema = "strix-model/v1"
 name = "nemochonk_nano_95b"

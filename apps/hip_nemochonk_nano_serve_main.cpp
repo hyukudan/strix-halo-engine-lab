@@ -1,4 +1,4 @@
-// Minimal single-rank HTTP worker for NemoChonk-Nano-95B (GGUF) behind strix-router DP2 replicas.
+// Single-rank HTTP worker for NemoChonk-Nano-95B (GGUF) behind strix-router DP2 replicas.
 // Reuses strix::serve (ApiService, GenerationQueue, SerialSessionOwner, HttpServer,
 // bind_worker_execution_identity) and strix::nemochonk::gguf_nano::NanoRunner.
 // Does not define any device kernels or roll a custom HTTP server.
@@ -20,16 +20,23 @@
 #include <chrono>
 #include <csignal>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace strix::nemochonk::nano_serve {
@@ -98,6 +105,8 @@ public:
         return eos_id_;
     }
 
+    const strix::tokenizer::Tekken& raw() const noexcept { return tekken_; }
+
 private:
     strix::tokenizer::Tekken tekken_;
     std::uint32_t eos_id_;
@@ -132,6 +141,11 @@ public:
             unsigned pos = 0U;
             const unsigned chunk = std::max(1U, runner_.prefill_chunk);
             for (std::size_t off = 0; off < job.prompt.size(); off += chunk) {
+                if (job.client_gone && job.client_gone()) {
+                    stats.finish = "cancelled";
+                    stats.prefill_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
+                    return stats;
+                }
                 const auto t = static_cast<unsigned>(std::min<std::size_t>(chunk, job.prompt.size() - off));
                 gpu::check(STRIX_GN_API(MemcpyAsync)(runner_.pf.d_tok_ids->p, job.prompt.data() + off,
                                                      t * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice),
@@ -241,8 +255,12 @@ struct ServeOptions {
     unsigned prefill_chunk = 2048;
     unsigned default_max_tokens = 256;
     unsigned max_queue = 64;
+    unsigned screen_bits = 0;
     int device = 0;
     bool use_graph = true;
+    bool dense_fmt_set = false;
+    bool head_fmt_set = false;
+    bool screen_bits_set = false;
     gn::DenseFmt dense_fmt = gn::DenseFmt::BF16;
     gn::HeadFmt head_fmt = gn::HeadFmt::Auto;
 };
@@ -260,8 +278,9 @@ void print_usage(std::ostream& out) {
         << "  --prefill-chunk <tokens>  Prefill chunk size (default: 2048)\n"
         << "  --max-tokens <tokens>     Default max_tokens (default: 256)\n"
         << "  --max-queue <n>           Queue depth cap (default: 64)\n"
-        << "  --dense-fmt <fmt>         Dense weight format (default: bf16)\n"
-        << "  --head-fmt <fmt>          Output head format (default: auto)\n"
+        << "  --dense-fmt <fmt>         Dense weight format override\n"
+        << "  --head-fmt <fmt>          Output head format override\n"
+        << "  --screen-bits <n>         Screened head bits override\n"
         << "  --device <idx>            GPU device index (default: 0)\n"
         << "  --no-graph                Disable HIP/CUDA decode graph capture\n"
         << "  --api-key-file <path>     Optional bearer API key file\n";
@@ -289,8 +308,9 @@ ServeOptions parse_args(int argc, char** argv) {
         else if (arg == "--prefill-chunk") opts.prefill_chunk = static_cast<unsigned>(std::stoul(next()));
         else if (arg == "--max-tokens") opts.default_max_tokens = static_cast<unsigned>(std::stoul(next()));
         else if (arg == "--max-queue") opts.max_queue = static_cast<unsigned>(std::stoul(next()));
-        else if (arg == "--dense-fmt") opts.dense_fmt = gn::parse_dense_fmt(next());
-        else if (arg == "--head-fmt") opts.head_fmt = gn::parse_head_fmt(next());
+        else if (arg == "--dense-fmt") { opts.dense_fmt = gn::parse_dense_fmt(next()); opts.dense_fmt_set = true; }
+        else if (arg == "--head-fmt") { opts.head_fmt = gn::parse_head_fmt(next()); opts.head_fmt_set = true; }
+        else if (arg == "--screen-bits") { opts.screen_bits = static_cast<unsigned>(std::stoul(next())); opts.screen_bits_set = true; }
         else if (arg == "--device") opts.device = std::stoi(next());
         else if (arg == "--no-graph") opts.use_graph = false;
         else if (arg == "--api-key-file") opts.api_key_file = next();
@@ -301,6 +321,23 @@ ServeOptions parse_args(int argc, char** argv) {
             throw std::invalid_argument("unknown argument: " + std::string(arg));
         }
     }
+
+    // Apply verified tier defaults matching strix-nemochonk-run (explicit flags always win).
+    if (opts.profile == "exact") {
+        if (!opts.dense_fmt_set) opts.dense_fmt = gn::DenseFmt::BF16;
+        if (!opts.head_fmt_set) opts.head_fmt = gn::HeadFmt::BF16;
+        if (!opts.screen_bits_set) opts.screen_bits = 8U;
+    } else if (opts.profile == "fast") {
+        if (!opts.dense_fmt_set) opts.dense_fmt = gn::DenseFmt::Q8_0;
+        if (!opts.head_fmt_set) opts.head_fmt = gn::HeadFmt::Q8_0;
+        if (!opts.screen_bits_set) opts.screen_bits = 6U;
+    } else if (opts.profile == "turbo") {
+        if (!opts.dense_fmt_set) opts.dense_fmt = gn::DenseFmt::IU4;
+        if (!opts.head_fmt_set) opts.head_fmt = gn::HeadFmt::IU4;
+    } else {
+        throw std::invalid_argument("invalid --profile (expected exact|fast|turbo): " + opts.profile);
+    }
+
     if (!opts.model_dir.empty()) {
         auto found = gn::discover_gguf_shards(opts.model_dir);
         opts.shard_paths.insert(opts.shard_paths.end(), found.begin(), found.end());
@@ -329,6 +366,13 @@ std::string compute_weights_identity(const std::vector<std::string>& shards) {
         return a.logical_name < b.logical_name;
     });
     return strix::model_content_identity_hex(strix::build_model_content_identity(files));
+}
+
+std::string compute_file_identity(const std::string& path) {
+    const std::filesystem::path p(path);
+    const strix::ModelContentFile f{p.filename().string(), p};
+    return strix::model_content_identity_hex(
+        strix::hash_single_model_content_file(f, strix::FileHashPolicy::cached).content_identity);
 }
 
 } // namespace
@@ -372,19 +416,34 @@ int run(int argc, char** argv) {
         (opts.head_fmt == gn::HeadFmt::Auto)
             ? (opts.dense_fmt != gn::DenseFmt::BF16 ? gn::HeadFmt::Q8_0 : gn::HeadFmt::BF16)
             : opts.head_fmt;
+    unsigned eff_screen_bits = opts.screen_bits;
     if (eff_head_fmt == gn::HeadFmt::IU4) {
         runner.store.quantize_output_head_iu4(runner.stream, set.cfg.vocab);
         runner.use_iu4_head = true;
     } else if (eff_head_fmt == gn::HeadFmt::Q8_0) {
         runner.store.quantize_output_head_q8(runner.stream, set.cfg.vocab);
+        if (!opts.screen_bits_set) eff_screen_bits = 6U;
     }
+    runner.ensure_prefill_scratch(runner.prefill_chunk);
+    runner.init_screened_head(eff_screen_bits);
+    const bool hc_f16_out = gn::NanoRunner::hc_f16_out_enabled();
 #else
     const gn::HeadFmt eff_head_fmt = opts.head_fmt;
+    const unsigned eff_screen_bits = opts.screen_bits;
+    runner.ensure_prefill_scratch(runner.prefill_chunk);
+    const bool hc_f16_out = false;
 #endif
     gpu::check(STRIX_GN_API(DeviceSynchronize)());
 
+#ifdef STRIX_NANO_USE_HIPBLAS
+    const bool use_hipblas = true;
+#else
+    const bool use_hipblas = false;
+#endif
+
     auto tekken = strix::tokenizer::Tekken(opts.tokenizer_path);
     auto tokenizer = std::make_shared<TekkenApiTokenizer>(std::move(tekken), set.cfg.eos_id);
+    const std::string tok_identity = compute_file_identity(opts.tokenizer_path);
 
     sv::ApiConfig config;
     config.model_id = opts.model_id;
@@ -397,13 +456,49 @@ int run(int argc, char** argv) {
     config.request_timings = true;
     config.http_slots = 1U;
 
+    // Minimal Tekken chat handler: refuse multi-turn/system/tools explicitly rather than mis-rendering under a Qwen template.
+    config.prepare_chat = [tokenizer](const sv::Json& body) -> sv::ApiChatPrompt {
+        const auto* tools = body.find("tools");
+        if (tools && !tools->is_null() && !(tools->is_array() && tools->as_array().empty())) {
+            throw std::invalid_argument("nemochonk-nano-serve: tools are not supported on /v1/chat/completions");
+        }
+        const auto* msgs = body.find("messages");
+        if (!msgs || !msgs->is_array() || msgs->as_array().size() != 1U) {
+            throw std::invalid_argument(
+                "nemochonk-nano-serve: /v1/chat/completions supports only a single user message without tools; use /v1/completions");
+        }
+        const auto& m = msgs->as_array()[0];
+        const auto* role = m.find("role");
+        const auto* content = m.find("content");
+        if (!role || !role->is_string() || role->as_string() != "user" || !content || !content->is_string()) {
+            throw std::invalid_argument(
+                "nemochonk-nano-serve: /v1/chat/completions requires one string user message; use /v1/completions");
+        }
+        sv::ApiChatPrompt prompt;
+        prompt.tokens = tokenizer->raw().chat(content->as_string(), "high", {});
+        return prompt;
+    };
+
+    // Prepend BOS on /v1/completions when missing (models/nemochonk_nano_95b.toml: add_bos_token = true).
+    const std::uint32_t bos_id = set.cfg.bos_id;
+    config.prepare_job = [bos_id](const sv::HttpRequest& req, const sv::Json&, sv::GenerationJob& job) {
+        if (req.path == "/v1/completions" && (job.prompt.empty() || job.prompt.front() != bos_id)) {
+            job.prompt.insert(job.prompt.begin(), bos_id);
+        }
+    };
+
     const std::string weights_hex = compute_weights_identity(opts.shard_paths);
     std::ostringstream levers;
     levers << "dfmt=" << gn::dense_fmt_name(opts.dense_fmt)
            << ",hfmt=" << gn::head_fmt_name(eff_head_fmt)
+           << ",screen_bits=" << eff_screen_bits
            << ",split_kv=" << (runner.split_kv_enabled ? 1 : 0)
            << ",skip_idx=" << (runner.skip_indexer ? 1 : 0)
-           << ",ctx=" << opts.ctx;
+           << ",hc_f16_out=" << (hc_f16_out ? 1 : 0)
+           << ",prefill_chunk=" << runner.prefill_chunk
+           << ",ctx=" << opts.ctx
+           << ",hipblas=" << (use_hipblas ? 1 : 0)
+           << ",tok=" << tok_identity;
     sv::bind_worker_execution_identity(config.deployment, "nemochonk", weights_hex, opts.profile, levers.str());
 
     sv::GenerationQueue queue(opts.max_queue);
@@ -411,10 +506,12 @@ int run(int argc, char** argv) {
         const auto q = queue.snapshot();
         return sv::fixed_slot_capacity(1U, q.running, q.queued, std::nullopt);
     };
-    config.device_memory_provider = [&runner] {
+    const int gpu_device = opts.device;
+    config.device_memory_provider = [&runner, gpu_device] {
         sv::DeviceMemoryStatus mem;
         std::size_t free_b = 0, total_b = 0;
-        if (STRIX_GN_API(MemGetInfo)(&free_b, &total_b) == STRIX_GN_API(Success)) {
+        if (STRIX_GN_API(SetDevice)(gpu_device) == STRIX_GN_API(Success) &&
+            STRIX_GN_API(MemGetInfo)(&free_b, &total_b) == STRIX_GN_API(Success)) {
             mem.device_total_bytes = total_b;
             mem.device_free_bytes = free_b;
             mem.device_used_bytes = total_b >= free_b ? total_b - free_b : 0U;
@@ -422,14 +519,17 @@ int run(int argc, char** argv) {
         mem.weights_bytes = runner.store.total_bytes;
         return std::optional<sv::DeviceMemoryStatus>(mem);
     };
-    config.status_extra = [&runner, &opts, eff_head_fmt](sv::Json& status) {
+    config.status_extra = [&runner, &opts, eff_head_fmt, eff_screen_bits, hc_f16_out, use_hipblas](sv::Json& status) {
         status.set("model_family", sv::Json("nemochonk"));
         status.set("ctx", sv::Json(static_cast<std::uint64_t>(opts.ctx)));
         status.set("prefill_chunk", sv::Json(static_cast<std::uint64_t>(runner.prefill_chunk)));
         status.set("split_kv", sv::Json(runner.split_kv_enabled));
         status.set("skip_indexer", sv::Json(runner.skip_indexer));
+        status.set("hc_f16_out", sv::Json(hc_f16_out));
+        status.set("hipblas", sv::Json(use_hipblas));
         status.set("dense_fmt", sv::Json(std::string(gn::dense_fmt_name(opts.dense_fmt))));
         status.set("head_fmt", sv::Json(std::string(gn::head_fmt_name(eff_head_fmt))));
+        status.set("screen_bits", sv::Json(static_cast<std::uint64_t>(eff_screen_bits)));
         status.set("use_graph", sv::Json(runner.use_graph));
     };
 
@@ -449,10 +549,30 @@ int run(int argc, char** argv) {
     std::signal(SIGINT, handle_stop_signal);
     std::signal(SIGTERM, handle_stop_signal);
 
+    std::once_flag shutdown_once;
+    const auto shutdown_all = [&] {
+        std::call_once(shutdown_once, [&] {
+            owner.runtime().shutdown();
+            queue.shutdown();
+            server.stop();
+        });
+    };
+
     server.listen();
     api.set_state("ready");
     std::cerr << "strix serve: nemochonk nano listening on " << opts.bind << ':' << server.port()
               << " model " << opts.model_id << std::endl;
+
+    std::exception_ptr owner_error;
+    std::thread owner_thread([&] {
+        try {
+            gpu::check(STRIX_GN_API(SetDevice)(gpu_device));
+            owner.runtime().run();
+        } catch (...) {
+            owner_error = std::current_exception();
+        }
+        shutdown_all();
+    });
 
     std::atomic<bool> stopper_done{false};
     std::thread stopper([&] {
@@ -461,7 +581,7 @@ int run(int argc, char** argv) {
                 if (engine.failed()) {
                     try { api.set_state("failed"); } catch (...) {}
                 }
-                server.stop();
+                shutdown_all();
                 break;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -469,9 +589,12 @@ int run(int argc, char** argv) {
     });
 
     server.serve();
+    shutdown_all();
     stopper_done.store(true, std::memory_order_release);
     if (stopper.joinable()) stopper.join();
+    if (owner_thread.joinable()) owner_thread.join();
 
+    if (owner_error) std::rethrow_exception(owner_error);
     if (engine.failed()) {
         throw std::runtime_error("strix serve: nemochonk nano stopped after an engine failure");
     }
