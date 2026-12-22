@@ -309,32 +309,9 @@ class GatedBank {
                 in.load_staging_bytes = std::max(kGiB / 4, 4 * in.unit_bytes);
                 if (ts_budget_in_dg_library(&in, d, &opt) == TS_OK &&
                     in.dg_disk_queue >= 2 && in.dg_disk_queue <= 24) {
-                    if (in.dg_disk_queue <= 8) {
-                        opt.dg_disk_queue = in.dg_disk_queue;
-                    } else {
-                        ts_budget_out out{};
-                        out.struct_size = sizeof(out);
-                        if (ts_budget_plan(&in, &out) == TS_OK && !out.refused) {
-                            const auto hot = seed.order();
-                            if (hot.size() == size_t(in.keys) &&
-                                out.resident <= hot.size() &&
-                                out.pinned <= hot.size() - out.resident) {
-                                std::vector<uint8_t> tiers(hot.size(), TS_TIER_DISK);
-                                for (size_t i = 0; i < out.resident; ++i)
-                                    tiers[hot[i]] = TS_TIER_RESIDENT;
-                                for (size_t i = out.resident; i < out.resident + out.pinned; ++i)
-                                    tiers[hot[i]] = TS_TIER_PINNED;
-                                ts_plan *replan = nullptr;
-                                if (ts_plan_from_tiers(d, &budget, tiers.data(), tiers.size(), &replan) == TS_OK) {
-                                    plan.reset(replan);
-                                    p = replan;
-                                    opt.dg_disk_queue = in.dg_disk_queue;
-                                    if (!opt.dg_disk_staging)
-                                        opt.dg_disk_staging = in.staging;
-                                }
-                            }
-                        }
-                    }
+                    opt.dg_disk_queue = in.dg_disk_queue;
+                    if (!opt.dg_disk_staging)
+                        opt.dg_disk_staging = in.staging;
                 }
             }
             // TierStream requires dg_disk_queue > 1 with landing blocks (dg_layout.cpp:254).
@@ -423,13 +400,26 @@ class GatedBank {
     // Single-token multi-layer pass (DS41 pattern): open one TierStream token
     // on `stream` before the layer loop, export/wait each gated layer on the
     // same stream, and close once at the end of the forward pass.
-    void begin_pass(Queue stream) {
+    void begin_pass(Queue stream, unsigned active_layers = 0) {
         Wait wait{*this};
         auto c = ctx.get();
-        open = true;
+        std::vector<uint32_t> active_rows(layers, 0U);
+        if (active_layers == 0 || active_layers >= layers) {
+            std::fill(active_rows.begin(), active_rows.end(), 1U);
+        } else {
+            for (unsigned i = 0; i < active_layers; ++i)
+                active_rows[i] = 1U;
+        }
         gate.join_rows();
-        checked(ts_begin(c, nullptr, 0));
-        checked(ts_dg_enqueue_begin(c, stream));
+        checked(ts_begin(c, active_rows.data(), static_cast<unsigned>(active_rows.size())));
+        open = true;
+        try {
+            checked(ts_dg_enqueue_begin(c, stream));
+        } catch (...) {
+            open = false;
+            (void)ts_end(c);
+            throw;
+        }
     }
     void export_wait_layer(unsigned layer, const int32_t *d_ids, int count, Queue stream) {
         Wait wait{*this};
@@ -442,16 +432,17 @@ class GatedBank {
         if (!std::exchange(open, false))
             return;
         gate.join_rows();
-        checked(ts_dg_enqueue_end(ctx.get(), stream));
-        checked(ts_end(ctx.get()));
+        const auto s_enq = ts_dg_enqueue_end(ctx.get(), stream);
+        const auto s_end = ts_end(ctx.get());
         local.reset();
         g = -1;
+        checked(s_enq);
+        checked(s_end);
     }
     void abort_pass(Queue stream) noexcept {
         if (!std::exchange(open, false))
             return;
-        (void)ts_dg_enqueue_end(ctx.get(), stream);
-        (void)ts_end(ctx.get());
+        (void)stream;
         local.reset();
         g = -1;
     }

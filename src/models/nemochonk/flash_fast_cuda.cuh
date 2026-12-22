@@ -3435,7 +3435,10 @@ class FlashFastCudaRunner {
             }
         } ts_pass_guard{};
         if (ts_bank_ && ts_1pass_enabled_ && T == 1U) {
-            ts_bank_->begin_pass(stream_);
+            unsigned trunk_moe = 0U;
+            for (const auto &L : layers_)
+                if (L.has_moe) ++trunk_moe;
+            ts_bank_->begin_pass(stream_, trunk_moe);
             ts_1pass_open_ = true;
             ts_pass_guard = {ts_bank_, stream_, &ts_1pass_open_, false};
         }
