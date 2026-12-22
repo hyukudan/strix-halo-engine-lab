@@ -113,6 +113,7 @@ public:
     // the pair vote), so the decision is identical on both ranks.
     bool publishes(const MoeLayerWeights& w) const override { return !w.r325.on() && inner_->publishes(w); }
     bool publishes_split(const MoeLayerWeights& w) const override { return !w.r325.on() && inner_->publishes_split(w); }
+    std::uint64_t workspace_generation() const noexcept override { return ws_gen_ + inner_->workspace_generation(); }
 
 private:
     static std::size_t max_plan_groups(unsigned max_rows) noexcept {
@@ -140,6 +141,7 @@ private:
         auto* pr = next.device<std::uint32_t>(pairs);
         auto* pi = next.device<std::uint32_t>(pairs);
         owned_ = std::move(next);
+        ++ws_gen_;
         cap_rows_ = rows;
         cap_inter_ = inter;
         x_codes_ = xc;
@@ -228,11 +230,24 @@ private:
                            s),
            "down grouped walk");
 
-        // Shared expert once for the full tile (LinearRunner dispatches GEMM when R > 8).
-        c.lin->run(w.shared.gate, x, shared_gate_, R, s);
-        c.lin->run(w.shared.up, x, shared_up_, R, s);
-        D::swiglu(shared_gate_, shared_up_, shared_act_, std::size_t{R} * I, s);
-        c.lin->run(w.shared.down, shared_act_, shared_out_, R, s);
+        // Shared expert: during decode keep tiles <= 8 rows so LinearRunner stays on strix_gemv
+        // (matching single-request decode arithmetic); prefill runs the full tile at once.
+        if (c.decode && R > kInitialRows) {
+            for (unsigned r0 = 0U; r0 < R; r0 += kInitialRows) {
+                const unsigned n = std::min(kInitialRows, R - r0);
+                const std::size_t h_off = std::size_t{r0} * kHidden;
+                const std::size_t i_off = std::size_t{r0} * I;
+                c.lin->run(w.shared.gate, x + h_off, shared_gate_ + i_off, n, s);
+                c.lin->run(w.shared.up, x + h_off, shared_up_ + i_off, n, s);
+                D::swiglu(shared_gate_ + i_off, shared_up_ + i_off, shared_act_ + i_off, std::size_t{n} * I, s);
+                c.lin->run(w.shared.down, shared_act_ + i_off, shared_out_ + h_off, n, s);
+            }
+        } else {
+            c.lin->run(w.shared.gate, x, shared_gate_, R, s);
+            c.lin->run(w.shared.up, x, shared_up_, R, s);
+            D::swiglu(shared_gate_, shared_up_, shared_act_, std::size_t{R} * I, s);
+            c.lin->run(w.shared.down, shared_act_, shared_out_, R, s);
+        }
 
         // Exact R16 slot-ordered FMA fold using inverse + shared_out_ (bitwise identical to R == 1 decode).
         ok(gpu::combine_pairs({R, kTopE, kHidden, {pair_out_, std::size_t{P} * kHidden}, {wts, P}, plan_inverse_,
@@ -244,6 +259,7 @@ private:
     std::shared_ptr<MoePath> inner_;
     Workspace owned_;  // owns every pointer below
     unsigned cap_rows_ = 0U, cap_inter_ = 0U;
+    std::uint64_t ws_gen_ = 0U;
     std::int8_t *x_codes_ = nullptr, *a_codes_ = nullptr;
     float *x_steps_ = nullptr, *a_steps_ = nullptr, *act_ = nullptr, *pair_out_ = nullptr;
     float *shared_gate_ = nullptr, *shared_up_ = nullptr, *shared_act_ = nullptr, *shared_out_ = nullptr;

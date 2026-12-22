@@ -1,4 +1,5 @@
 #include "engine_impl.hpp"
+#include "glm/prefill/glm_pf_wmma.hpp"
 #include "strix/pair/tp_binding.hpp"
 #include "strix/profile/decline.hpp"
 
@@ -421,7 +422,10 @@ void Engine::Impl::enqueue_layer_body(std::span<const Row> rows, unsigned n_laye
                     pf->moe(w.moew, c, xn, ids, wts, part);
                 }
             } else if (wide_decode) {
-                const bool single_pass_exact = pf_installed && pf && !moe_rows_by_seam(w) && R <= opt.max_rows;
+                const unsigned exact_v = pf::exact_moe::selected_variant(R);
+                const bool wmma_moe = pf::wmma_x::enabled() && (exact_v == 11U || exact_v == 14U);
+                const bool single_pass_exact = pf_installed && pf && pf->exact_linears() && !w.moew.i4.on() &&
+                                               !wmma_moe && !moe_rows_by_seam(w) && R <= opt.max_rows;
                 const bool single_pass_seam = w.moew.r325.on() && R <= moe_seam_block(w);
                 if (single_pass_exact || single_pass_seam) {
                     // Route each decode_rows tile into its own rlog/ids/wts slice (identical router
@@ -432,8 +436,10 @@ void Engine::Impl::enqueue_layer_body(std::span<const Row> rows, unsigned n_laye
                         if (first == 0U) router_route(xn + offset, w.moew, n);
                         else router_route_impl(xn + offset, w.moew, n, first);
                     });
-                    if (single_pass_seam) moe->forward(w.moew, c, xn, ids, wts, part);
-                    else pf->moe(w.moew, c, xn, ids, wts, part);
+                    // Clear spec so GlmPfPath::moe -> rows_any accepts wide speculative verify batches.
+                    const CallCtx mc{&lib, c.rows, slot_d, pos_d, flag, stream, true, nullptr};
+                    if (single_pass_seam) moe->forward(w.moew, mc, xn, ids, wts, part);
+                    else pf->moe(w.moew, mc, xn, ids, wts, part);
                 } else {
                     ::strix::serve::for_each_row_tile(R, decode_rows, [&](unsigned first, unsigned n) {
                         const auto offset = std::size_t{first} * kHidden;
