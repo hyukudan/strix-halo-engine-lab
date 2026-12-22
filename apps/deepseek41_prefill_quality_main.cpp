@@ -107,7 +107,14 @@ std::string sha_hex(const std::string& s) { return sha_hex(s.data(), s.size()); 
 // configuration and the dumps this process wrote. Canonical numerical configuration: every precision field of the arm
 // except the null control (null_ulp_layer, null_seed), the loaded run form, the FAST dense threshold and the process's
 // STRIX_* environment, one "key=value" line each in a fixed order (environment sorted).
-std::string numerical_config(const PrefillOptions& a, const PrefillOptions& load, bool replay_oracle) {
+struct GateW4a4Meta {
+    std::string route;
+    std::uint32_t layers = 0;
+    std::uint64_t mask = 0;
+    std::uint64_t down_mask = 0;
+    unsigned tp_inter = 0;
+};
+std::string numerical_config(const PrefillOptions& a, const PrefillOptions& load, bool replay_oracle, const GateW4a4Meta& w4a4 = {}) {
     std::ostringstream o;
     o << "ds41-numcfg-v1\nfp16_dense=" << a.fp16_dense << "\nbf16_attention=" << a.bf16_attention << "\nfast_attention=" << a.fast_attention
       << "\nfast_attention_flash=" << a.fast_attention_flash << "\nfast_moe=" << a.fast_moe << "\nfast_dense=" << a.fast_dense
@@ -119,6 +126,10 @@ std::string numerical_config(const PrefillOptions& a, const PrefillOptions& load
       << "\nwindow_rows=" << load.window_rows << "\nworld=" << load.world
       << "\nfast_dense_min_rows=" << strix::ds41::fast_profile::dense_min_rows() << "\n";
     if (a.prompt_q8_f16) o << "prompt_q8=q8-prompt-f16-v1\n";
+    if (!w4a4.route.empty())
+        o << "route=" << w4a4.route << "\nw4a4_layers=" << w4a4.layers << "\nw4a4_mask=" << w4a4.mask
+          << "\nw4a4_down_mask=" << w4a4.down_mask << "\nexpert_tp_inter=" << w4a4.tp_inter
+          << "\nextend_precision=exact\n";
     std::vector<std::string> env;
     for (char** e = environ; e && *e; ++e)
         if (std::strncmp(*e, "STRIX_", 6) == 0) env.emplace_back(*e);
@@ -262,6 +273,7 @@ int main(int argc,char** argv) try {
                 const auto t0=std::chrono::steady_clock::now();
                 std::uint32_t next=0;
                 auto executed=precision;
+                GateW4a4Meta w4a4_meta;
                 bool replay_oracle=false;
                 std::uint64_t nudged=0;
                 auto pass=[&]{
@@ -272,9 +284,16 @@ int main(int argc,char** argv) try {
                         throw std::runtime_error("arm "+label+" case "+name+": route '"+a.profile_route+"' with "+std::to_string(a.w4a4_layers)+
                                                  " W4A4 layers, not D1 + W4A4 (STRIX_MOE_EXPERT_GEMM=w4a4, prompts of at least STRIX_DS41_W4A4_MIN_ROWS rows)");
                     nudged+=a.null_nudged;
-                    executed=strix::deepseek41::quality::executed_precision(precision,a);
+                    // For voted arms, run_full_prompt applies D1 internally; reflect the executed D1 options
+                    // (and actual replay rows) so the arm can never be recorded or certified as exact.
+                    auto base_precision=precision;
+                    if(voted){
+                        strix::deepseek41::apply_d1_prefill(base_precision);
+                        w4a4_meta={a.profile_route,a.w4a4_layers,a.w4a4_mask,a.w4a4_down_mask,prefill.expert_tp()?1152U:0U};
+                    }
+                    executed=strix::deepseek41::quality::executed_precision(base_precision,a);
                     replay_oracle=a.decoder_replay_oracle;
-                    prefill.set_cone(false);  // the 64 teacher rows: every row of every layer
+                    prefill.set_cone(false);  // the 64 teacher rows: every row of every layer (exact continuation under D1OptionsScope)
                     auto b=prefill.extend(all.subspan(P,64));
                     nudged+=b.null_nudged;
                     const std::size_t V=a.logits.size();
@@ -306,18 +325,22 @@ int main(int argc,char** argv) try {
                     auto& g=gate_arms[label];
                     if(g.run_id.empty()){
                         g.run_id=label+"-"+std::to_string(unix_now)+"-"+std::to_string(::getpid());
-                        g.profile=strix::deepseek41::quality::arm_profile(executed);
+                        // Voted W4A4 is ungated: always "diagnostic", never "exact" or "fast-prefill".
+                        g.profile=voted?std::string("diagnostic"):strix::deepseek41::quality::arm_profile(executed);
                         g.control=precision.null_ulp_layer<0?std::string("null"):"{\"kind\":\""+std::string(precision.null_ulp_layer==0?"layer0-null":"layer-null")+
                                   "\",\"layer\":"+std::to_string(precision.null_ulp_layer)+",\"magnitude\":1,\"unit\":\"ulp\"}";
-                        g.numcfg=numerical_config(executed,o,replay_oracle);
+                        g.numcfg=numerical_config(executed,o,replay_oracle,w4a4_meta);
                     }
                     std::ostringstream e;
                     e<<"{\"tokens\":"<<total<<",\"tokens_sha256\":\""<<sha_hex(all.data(),std::size_t(total)*4)<<"\",\"rows\":65,\"files\":{\"tf\":{\"name\":\""
                      <<dump_name<<"\",\"bytes\":"<<z.size()*4<<",\"sha256\":\""<<sha_hex(z.data(),z.size()*4)<<"\",\"width\":"<<V<<"}}}";
                     g.prompts[name]=e.str();
                 }
-                std::printf("{\"case\":\"%s\",\"arm\":\"%s\",\"rank\":%u,\"tokens\":%u,\"prefill\":%u,\"rows\":65,\"seconds\":%.6f,\"next\":%u,\"nonfinite\":%u,\"hash\":\"%016llx\"%s}\n",
-                            name.c_str(),label.c_str(),rank,total,P,seconds,next,nonfinite,static_cast<unsigned long long>(hash),null_field(nudged).c_str());
+                const std::string gate_route_field=voted?",\"route\":\""+w4a4_meta.route+"\",\"w4a4_layers\":"+std::to_string(w4a4_meta.layers)+
+                    ",\"w4a4_mask\":"+std::to_string(w4a4_meta.mask)+",\"w4a4_down_mask\":"+std::to_string(w4a4_meta.down_mask)+
+                    ",\"expert_tp_inter\":"+std::to_string(w4a4_meta.tp_inter):std::string();
+                std::printf("{\"case\":\"%s\",\"arm\":\"%s\",\"rank\":%u,\"tokens\":%u,\"prefill\":%u,\"rows\":65,\"seconds\":%.6f,\"next\":%u,\"nonfinite\":%u,\"hash\":\"%016llx\"%s%s}\n",
+                            name.c_str(),label.c_str(),rank,total,P,seconds,next,nonfinite,static_cast<unsigned long long>(hash),null_field(nudged).c_str(),gate_route_field.c_str());
                 if(label=="exact"){gate_ref=std::move(z);std::fflush(stdout);continue;}
                 if(gate_ref.size()!=z.size() || rank!=0){std::fflush(stdout);continue;}
                 double sum=0;unsigned top=0;std::ostringstream kl;kl.precision(9);

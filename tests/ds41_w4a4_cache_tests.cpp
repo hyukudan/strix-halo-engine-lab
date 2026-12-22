@@ -259,9 +259,18 @@ int main() {
         static_assert(strix::ds41::block_bytes(strix::ds41::WeightFormat::q2_k) *
                           (strix::ds41::expert_tp::half / strix::ds41::super_block_elements) == 336U,
                       "negative control: truncating division yields 336 B (wrong stride)");
-        // Expert-TP MoE scratch uses 384 experts x 1152 inter with down_width 1280 (no crash or overflow).
-        const auto tp_layout = strix::ds41::prefill_moe_layout(base, 6U, 384U, 5120U, 1152U, 1280U, 0U);
-        expect(tp_layout.bytes > tp_layout.o_raw, "expert-TP prefill MoE layout valid");
+        // Expert-TP MoE scratch uses 384 experts x 1152 inter with down_width 1280 (pads 1152 -> 1280).
+        // Verify MoeStorage::pending(down_width=1280) charges the padded arena, including the extra 135 MiB @ 16384 rows.
+        const auto tp_unpadded = strix::ds41::prefill_moe_layout(cap, 6U, 384U, 5120U, 1152U, 0U, 0U);
+        const auto tp_padded = strix::ds41::prefill_moe_layout(cap, 6U, 384U, 5120U, 1152U, 1280U, 0U);
+        const std::uint64_t expected_pad = std::uint64_t{cap} * 6U * (1280U + 1280U / 32U * 4U);
+        expect(expected_pad == 135U * hm::kMiB && tp_padded.bytes - tp_unpadded.bytes == expected_pad,
+               "expert-TP padded arena adds 135 MiB at 16384 rows");
+        const auto charged_unpadded = cache::MoeStorage{}.pending(cap, 0U, 384U, 6U, 5120U, 1152U, false, 0U);
+        const auto charged_padded = cache::MoeStorage{}.pending(cap, 0U, 384U, 6U, 5120U, 1152U, false, 1280U);
+        expect(charged_padded == cache::allocation_charge(tp_padded.bytes) &&
+                   charged_padded - charged_unpadded >= expected_pad - 2U * hm::kMiB,
+               "MoeStorage::pending charges the padded expert-TP arena");
     }
     {
         // The cluster witness (DeepSeek-V4.1-Flash-1017-Q2, STRIX_DS41_W4A4_A8_LAYERS=1-3,36-38, 32.5K prompt): the run reported

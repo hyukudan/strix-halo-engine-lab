@@ -279,6 +279,7 @@ struct PrefillResult {
     std::uint64_t null_nudged = 0;             // null_ulp_layer: stream elements enqueued for the one-ulp null by this run on this rank
     std::uint32_t w4a4_layers = 0;             // layers of this run on the W4A4 routed-expert body (STRIX_MOE_EXPERT_GEMM=w4a4)
     std::uint64_t w4a4_mask = 0;               // effective layer set, bit l = layer l, including policy and row exclusions
+    std::uint64_t w4a4_down_mask = 0;          // subset of w4a4_mask whose down projection fell back to A8 (:down)
     bool embed_dead_hash_checked = false, embed_image_router_checked = false; // verify_embed_extras evidence
     // Local sampled evidence only: every observed image residual stays bitwise unchanged,
     // and a text residual in the same run changes in at least one Engram layer.

@@ -117,27 +117,49 @@ void ds41_sizes() {
                   strix::ds41::expert_tp::down_row_bytes == 420U, "expert-TP dup down row stride is 420 B");
     static_assert(q2k * (tp_inter / sb) == 336U, "truncating division gives 336 B (wrong stride)");
     // Rank 1's local order moves whole 128-element rotation blocks: global 128-blocks 10..17, then 9 (tail of 128).
-    // Verify via a real Q2_K down row (9 blocks = 756 B) packed into rank 0 and rank 1 dup rows (5 blocks = 420 B each).
+    // Call the real expert_tp::pack_down_row / inter_index / group_index on a Q2_K row (9 blocks = 756 B) with a
+    // non-zero boundary block (block 4) and compare every decoded group against the unsplit row.
     std::vector<std::uint8_t> row(9U * q2k);
-    for (std::size_t b = 0; b < 9U; ++b)
-        for (std::size_t i = 0; i < q2k; ++i) row[b * q2k + i] = static_cast<std::uint8_t>(b * 16U + (i % 16U));
+    for (std::size_t b = 0; b < 9U; ++b) {
+        auto* blk = row.data() + b * q2k;
+        for (std::size_t i = 0; i < 16U; ++i) blk[i] = static_cast<std::uint8_t>(((b * 3U + i) & 0x0FU) | (((b + i * 2U) & 0x0FU) << 4U));
+        for (std::size_t i = 0; i < 64U; ++i) blk[16U + i] = static_cast<std::uint8_t>((b * 29U + i * 7U + 5U) & 0xFFU);
+        // Distinct non-zero FP16 d / dmin (small normal values) per block.
+        const std::uint16_t d = static_cast<std::uint16_t>(0x3000U + b * 0x0040U);
+        const std::uint16_t dmin = static_cast<std::uint16_t>(0x2800U + b * 0x0020U);
+        std::memcpy(blk + 80U, &d, 2U);
+        std::memcpy(blk + 82U, &dmin, 2U);
+    }
     std::vector<std::uint8_t> r0(strix::ds41::expert_tp::down_row_bytes), r1(strix::ds41::expert_tp::down_row_bytes);
-    // Expected rank 1 dup layout: global Q2_K blocks 5, 6, 7, 8 (128-blocks 10..17), then block 4's second half (128-block 9).
-    for (std::size_t b = 0; b < 4U; ++b) {
-        std::memcpy(r0.data() + b * q2k, row.data() + b * q2k, q2k);
-        std::memcpy(r1.data() + b * q2k, row.data() + (5U + b) * q2k, q2k);
-    }
-    std::memcpy(r0.data() + 4U * q2k, row.data() + 4U * q2k, q2k);
-    // Rank 1 boundary block 4 holds global 128-block 9 (groups 36..39, i.e., second half of block 4).
-    const unsigned b4_first_group_r0 = 4U * 8U;
-    const unsigned b4_first_group_r1 = 4U * 8U + 4U;
-    expect(b4_first_group_r0 == 32U && b4_first_group_r1 == 36U && (b4_first_group_r1 / 4U) == 9U,
-           "rank 1 boundary half is global 128-block 9 (groups 36..39)");
-    for (unsigned g = 0; g < 36U; ++g) {
-        const unsigned global_128_r1 = g < 32U ? (10U + g / 4U) : 9U;
-        expect(global_128_r1 >= 9U && global_128_r1 <= 17U, "rank 1 holds whole global 128-blocks 10..17 then 9");
-    }
+    strix::ds41::expert_tp::pack_down_row(row, 0U, r0);
+    strix::ds41::expert_tp::pack_down_row(row, 1U, r1);
     expect(r0.size() == 420U && r1.size() == 420U, "both ranks store 5 Q2_K blocks (420 B) per down row");
+    for (unsigned rank : {0U, 1U}) {
+        const auto& packed = rank == 0U ? r0 : r1;
+        for (unsigned j = 0; j < tp_inter; ++j) {
+            const unsigned gj = strix::ds41::expert_tp::inter_index(rank, j);
+            if (rank == 1U) {
+                const unsigned expect_gj = j < 1024U ? 1280U + j : 1152U + (j - 1024U);
+                expect(gj == expect_gj, "rank 1 inter_index matches [1280..2304), [1152..1280)");
+            } else {
+                expect(gj == j, "rank 0 inter_index is identity");
+            }
+        }
+        for (unsigned g = 0; g < strix::ds41::expert_tp::half_groups; ++g) {
+            const unsigned gg = strix::ds41::expert_tp::group_index(rank, g);
+            if (rank == 1U) {
+                const unsigned expect_128 = g < 32U ? (10U + g / 4U) : 9U;
+                expect(gg / 4U == expect_128, "rank 1 holds whole global 128-blocks 10..17 then 9");
+            }
+            const auto got = strix::ds41::q2_k_group(std::span<const std::uint8_t, 84>(packed.data() + (g / 8U) * q2k, q2k), g % 8U);
+            const auto want = strix::ds41::q2_k_group(std::span<const std::uint8_t, 84>(row.data() + (gg / 8U) * q2k, q2k), gg % 8U);
+            expect(std::memcmp(&got, &want, sizeof(got)) == 0, "pack_down_row decoded group matches unsplit row");
+        }
+    }
+    // Negative control: boundary block 4's two halves differ (rank 1 does not copy rank 0's half).
+    const auto b4_r0 = strix::ds41::q2_k_group(std::span<const std::uint8_t, 84>(r0.data() + 4U * q2k, q2k), 0U);
+    const auto b4_r1 = strix::ds41::q2_k_group(std::span<const std::uint8_t, 84>(r1.data() + 4U * q2k, q2k), 0U);
+    expect(std::memcmp(&b4_r0, &b4_r1, sizeof(b4_r0)) != 0, "rank 0 and rank 1 boundary halves differ");
 }
 
 void steps_only(std::mt19937& rng) {

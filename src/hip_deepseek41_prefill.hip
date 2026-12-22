@@ -1285,6 +1285,9 @@ struct DevicePrefill::Impl : LayerTemps {
             expert_tp ? c.n_routed_experts : plan.expert_split, rows, expert_first, expert_end, prefix, external_moe_only, moe_tail, moe_tail_bytes);
     }
     [[nodiscard]] unsigned w4a4_inter() const noexcept { return expert_tp ? ds41::expert_tp::half : w4a4::kInter; }
+    [[nodiscard]] unsigned w4a4_down_width() const noexcept {
+        return expert_tp ? (ds41::expert_tp::half + 255U) / 256U * 256U : 0U;
+    }
     [[nodiscard]] ds41::w4a4_cache::MoeStorage moe_storage() const {
         if (!moe || !moe_persist) return {};
         return {moe->chunk_rows(), moe->slot_workspace_bytes(), moe->has_joint()};
@@ -1323,7 +1326,8 @@ struct DevicePrefill::Impl : LayerTemps {
     [[nodiscard]] std::uint64_t pending_moe_bytes(unsigned rows) const {
         const unsigned inter = w4a4_inter();
         return moe_storage().pending(rows, w4a4::pass_bytes(rows, inter), expert_end - expert_first,
-                                     w4a4::kTopK, w4a4::kHidden, inter, distributed() && options.row_split);
+                                     w4a4::kTopK, w4a4::kHidden, inter, distributed() && options.row_split,
+                                     w4a4_down_width());
     }
     [[nodiscard]] std::string check_w4a4(const std::vector<std::uint8_t>& mask, unsigned prompt_rows,
                                          ds41::w4a4_cache::Window& window, bool allow_trim = true) {
@@ -1392,7 +1396,7 @@ struct DevicePrefill::Impl : LayerTemps {
                 ? ds41::prefill_joint_layout(moe->chunk_rows(), w4a4::kTopK, w4a4::kHidden).bytes : 0U);
             const unsigned inter = w4a4_inter();
             const auto cold = cache::MoeStorage{}.pending(chunk, w4a4::pass_bytes(chunk, inter), expert_end - expert_first,
-                w4a4::kTopK, w4a4::kHidden, inter, distributed() && options.row_split);
+                w4a4::kTopK, w4a4::kHidden, inter, distributed() && options.row_split, w4a4_down_width());
             const auto need = mem->reserve() + tight + steps.cost(0U) + cold;
             const auto free = mem->host.ok ? std::min(mem->device_free, mem->host.available) : mem->device_free;
             if (need <= held || need - held <= free) {
@@ -6444,6 +6448,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             result.w4a4_layers = on;
             result.w4a4_mask = ds41::w4a4_cache::layer_bits(w4a4_layer);
             const auto down_a8 = ds41::w4a4_cache::down_a8_bits(w4a4_layer);
+            result.w4a4_down_mask = down_a8;
             const auto a8 = ::strix::fast_profile::layer_ranges(m.options.layers, [&](unsigned l) { return !w4a4_layer[l]; });
             // cached_layers: this run's layers with resident codes; cache_hits: those that needed no encode this run
             std::fprintf(stderr, "ds41 w4a4 summary: layers_w4a4=%u layers_a8=%u encodes=%u encode_ms=%.1f steps_ms=%.1f min_rows=%u mc=%u rows=%u "

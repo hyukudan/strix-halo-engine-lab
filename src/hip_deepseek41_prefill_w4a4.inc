@@ -16,9 +16,10 @@
 // A layer with no rows on this rank builds and encodes nothing.
 // A decline for memory releases everything; any other decline keeps the step tables and their layout (release,
 // keep_steps), so a short prompt does not cost the next long one its tables.
-// Two ranks (expert parallel, not expert TP): each rank holds experts [first, end) of the bank (192 of 384); its step table,
-// codes and passes cover those experts only (routed_iu4a4::enqueue_owned), and its slot rows feed PrefillMoe::half_from_slots,
-// the half sum of that rank's half in the half-sum order, so y = (shared + low) + high keeps its canonical form.
+// Two ranks: in expert parallel each rank holds experts [first, end) of the bank (192 of 384); in expert TP each rank holds
+// all 384 experts at half intermediate width (1152 rows, dup 420 B Q2_K down rows, STRIX_DS41_EXPERT_TP_LAYOUT=dup). Either
+// way its step table, codes and passes cover its held bank (routed_iu4a4::enqueue_owned), and its slot rows feed
+// PrefillMoe::half_from_slots in the canonical half-sum order, so y = (shared + low) + high keeps its canonical form.
 // A full code image is encoded once and shared by all pieces of a layer. Under
 // pressure, a split run lends the inactive residual to the first range and
 // keeps the rest in a smaller allocation if possible. With no room for that
