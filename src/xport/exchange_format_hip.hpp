@@ -137,6 +137,46 @@ __device__ inline void widen_block_packet(const void* src, std::size_t packet, f
 
 inline constexpr unsigned kExchangePacket = dist::block_partials::kPacketValues;
 
+// True for formats whose producer epilogue can write each element independently
+// directly into the TX slot without cross-lane scale-group staging.
+inline constexpr bool exchange_scalar_pack_supported(ExchangeFormat f) noexcept {
+    return f == ExchangeFormat::f32 || f == ExchangeFormat::f16 || f == ExchangeFormat::bf16;
+}
+
+// Scalar producer epilogue: converts and stores one element at `idx` into `dst`.
+// Bitwise identical to ProducerPackWriter<Format>::store for f32, f16, and bf16.
+// Returns true if the format cannot carry this value (finite overflow for f16/bf16).
+template<ExchangeFormat Format>
+__device__ inline bool store_exchange_scalar(void* dst, std::size_t idx, float value) {
+    if constexpr (Format == ExchangeFormat::f32) {
+        static_cast<float*>(dst)[idx] = value;
+        return false;
+    } else if constexpr (Format == ExchangeFormat::bf16) {
+        const auto word = __float_as_uint(value);
+        static_cast<std::uint16_t*>(dst)[idx] = round_exchange_bf16(word);
+        return exchange_bf16_overflow(word);
+    } else {
+        static_assert(Format == ExchangeFormat::f16);
+        const auto half = static_cast<_Float16>(value);
+        const bool overflow = __builtin_isinf(static_cast<float>(half)) && !__builtin_isinf(value) && value == value;
+        std::uint16_t bits;
+        __builtin_memcpy(&bits, &half, sizeof(bits));
+        static_cast<std::uint16_t*>(dst)[idx] = bits;
+        return overflow;
+    }
+}
+
+// Trait describing direct producer-side pack-and-publish support for an ExchangeFormat.
+template<ExchangeFormat Format>
+struct ProducerPackPublishTrait {
+    static constexpr bool scalar = exchange_scalar_pack_supported(Format);
+    static constexpr unsigned element_bytes = Format == ExchangeFormat::f32 ? 4U
+                                            : (exchange_block_bits(Format) == 0 ? 2U : 0U);
+    __device__ static inline bool store_scalar(void* dst, std::size_t idx, float value) {
+        return store_exchange_scalar<Format>(dst, idx, value);
+    }
+};
+
 // Producer epilogue: stores packet `packet` (4 FP32 values held by this lane) of the segment at `segment`.
 //   f32:   the four words as they are (one 16-byte store). Never changes a bit.
 //   16-bit: four rounded halves (one 8-byte store).

@@ -9,6 +9,7 @@
 #include "minimax/engine/route_identity.hpp"
 // minimax-m3 decode MoE and dense EXL3 linears (identity and launch structure: mmx_moe.hpp).
 #include "minimax/moe/mmx_moe.hpp"
+#include "xport/exchange_format_hip.hpp"
 #include "xport/split_frame.hpp"
 #include "strix/levers.hpp"
 
@@ -172,6 +173,28 @@ __device__ __forceinline__ void lean_publish(const PublishTarget& p, unsigned bl
             __hip_atomic_store(p.flag, p.sequence, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
         }
     }
+}
+
+// Writes one 4-element output stripe either as FP32 to `y` or packed (f16/bf16) directly into `pub.wire`.
+// At most one system-scope invalid atomic per call when a finite value overflows the 16-bit wire format.
+__device__ __forceinline__ void linear_store_pub4(const PublishTarget& pub, float* y, std::size_t row_base, unsigned block,
+                                                  unsigned lane, const float (&val)[4]) {
+    if (pub.wire != nullptr && pub.fmt != 0U) {
+        bool overflow = false;
+        const bool bf = pub.fmt == static_cast<unsigned>(strix::xport::ExchangeFormat::bf16);
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const std::size_t idx = row_base + block * 128 + lane + 32U * static_cast<unsigned>(q);
+            if (bf) overflow |= strix::xport::hip::store_exchange_scalar<strix::xport::ExchangeFormat::bf16>(pub.wire, idx, val[q]);
+            else overflow |= strix::xport::hip::store_exchange_scalar<strix::xport::ExchangeFormat::f16>(pub.wire, idx, val[q]);
+        }
+        if (overflow && pub.invalid != nullptr)
+            __hip_atomic_fetch_add(pub.invalid, 1U, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        return;
+    }
+#pragma unroll
+    for (int q = 0; q < 4; ++q)
+        y[row_base + block * 128 + lane + 32U * static_cast<unsigned>(q)] = val[q];
 }
 
 // ---------------------------------------------------------------- router + top-4 + dispatch table
@@ -1832,11 +1855,20 @@ __global__ __launch_bounds__(128) void linear_core4_kernel(LinArgs a) {
             for (int q = 0; q < 4; ++q)
                 v[q] += load_agent(part + (static_cast<std::size_t>(sp) * rows + r) * j.w.output + block * 128 + lane + 32U * static_cast<unsigned>(q));
         d::hadamard128(v, lane);
+        if constexpr (Cols) {
 #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            const unsigned i = block * 128 + lane + 32U * static_cast<unsigned>(q);
-            if constexpr (Cols) j.y[static_cast<std::size_t>(r) * j.y_stride + (i - a.col_begin)] = v[q] * d::half_bits(j.w.svh[i]);
-            else j.y[static_cast<std::size_t>(r) * j.y_stride + i] = v[q] * d::half_bits(j.w.svh[i]);
+            for (int q = 0; q < 4; ++q) {
+                const unsigned i = block * 128 + lane + 32U * static_cast<unsigned>(q);
+                j.y[static_cast<std::size_t>(r) * j.y_stride + (i - a.col_begin)] = v[q] * d::half_bits(j.w.svh[i]);
+            }
+        } else {
+            float scaled[4];
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const unsigned i = block * 128 + lane + 32U * static_cast<unsigned>(q);
+                scaled[q] = v[q] * d::half_bits(j.w.svh[i]);
+            }
+            linear_store_pub4(a.pub, j.y, static_cast<std::size_t>(r) * j.y_stride, block, lane, scaled);
         }
     }
     lean_publish(a.pub, a.pub.tiles);  // the finisher of each 128-output tile counts once (STRIX_MM_XB_PUBLISH)
@@ -1844,7 +1876,7 @@ __global__ __launch_bounds__(128) void linear_core4_kernel(LinArgs a) {
 
 // Output transform of one 128-output block by the last-arriving CTA (shared by v4/v5/v6; v4 has its own copy).
 __device__ __forceinline__ void linear_finish(const LinJob& j, const float* part, unsigned block, unsigned rows, unsigned wave,
-                                              unsigned lane) {
+                                              unsigned lane, const PublishTarget& pub = {}) {
     for (unsigned r = wave; r < rows; r += 4) {  // output_transform: values = 0; += partial over splits ascending
         float v[4] = {0.0F, 0.0F, 0.0F, 0.0F};
         for (unsigned sp = 0; sp < j.splits; ++sp)
@@ -1852,11 +1884,13 @@ __device__ __forceinline__ void linear_finish(const LinJob& j, const float* part
             for (int q = 0; q < 4; ++q)
                 v[q] += load_agent(part + (static_cast<std::size_t>(sp) * rows + r) * j.w.output + block * 128 + lane + 32U * static_cast<unsigned>(q));
         d::hadamard128(v, lane);
+        float scaled[4];
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
             const unsigned i = block * 128 + lane + 32U * static_cast<unsigned>(q);
-            j.y[static_cast<std::size_t>(r) * j.y_stride + i] = v[q] * d::half_bits(j.w.svh[i]);
+            scaled[q] = v[q] * d::half_bits(j.w.svh[i]);
         }
+        linear_store_pub4(pub, j.y, static_cast<std::size_t>(r) * j.y_stride, block, lane, scaled);
     }
 }
 template <int R>
@@ -2253,7 +2287,10 @@ __global__ __launch_bounds__(128) void linear_core10_kernel(LinArgs a) {
 #pragma unroll
     for (unsigned h = 0; h < 2; ++h) {
         const unsigned block = group * 2U + h;
-        if (last_arrival(counters + j.block_begin + block, j.splits)) linear_finish(j, part, block, rows, wave, lane);
+        if (last_arrival(counters + j.block_begin + block, j.splits)) {
+            linear_finish(j, part, block, rows, wave, lane, a.pub);
+            lean_publish(a.pub, a.pub.tiles);  // the finisher of each 128-output tile counts once (STRIX_MM_XB_PUBLISH)
+        }
     }
 }
 
@@ -2643,7 +2680,17 @@ void enqueue_linears_impl(const LinearJob* jobs, unsigned count, unsigned rows, 
     const bool sched = force_version == 0 && (force_schedule || linear_version() == 0);
     const int v = force_version != 0 ? force_version : (sched ? scheduled_linear_version(jobs, count, rows) : linear_version());
     if (pub != nullptr && pub->flag != nullptr) {
-        if (v != 4) throw std::logic_error("minimax linears: the publish epilogue needs the v4 core (STRIX_MMX_LINEAR_V=4)");
+        if (v != 4 && v != 10)
+            throw std::logic_error("minimax linears: the publish epilogue needs the v4 or v10 core (STRIX_MMX_LINEAR_V=4 or 10)");
+        if (pub->wire != nullptr && pub->fmt != 0U) {
+            const auto fmt = static_cast<strix::xport::ExchangeFormat>(pub->fmt);
+            if (!strix::xport::hip::exchange_scalar_pack_supported(fmt) || fmt == strix::xport::ExchangeFormat::f32)
+                throw std::logic_error("minimax linears: direct packed publish supports f16/bf16 only");
+            if (pub->invalid == nullptr)
+                throw std::invalid_argument("minimax linears: direct packed publish needs an invalid-value counter");
+            if (p.args.col_count != 0)
+                throw std::logic_error("minimax linears: split-frame column ranges do not support direct packed publish");
+        }
         p.args.pub = *pub;
         p.args.pub.tiles = 0;
         for (unsigned i = 0; i < count; ++i) p.args.pub.tiles += (jobs[i].col_count != 0 ? jobs[i].col_count : jobs[i].w.output) / 128U;
