@@ -2999,7 +2999,7 @@ int main(int argc, char** argv) try {
         const auto& usage = at(full, "usage");
         check(at(usage, "input_tokens").as_int() + at(usage, "output_tokens").as_int() == at(usage, "total_tokens").as_int() &&
             at(at(usage, "input_tokens_details"), "cached_tokens").as_int() == 0, "responses usage");
-        check(at(at(usage, "output_tokens_details"), "reasoning_tokens").as_int() == 0, "responses output_tokens_details.reasoning_tokens default 0");
+        check(!at(usage, "output_tokens_details").find("reasoning_tokens"), "responses does not fabricate reasoning_tokens=0 when unmeasured");
         check(at(at(full, "strix"), "sampling_requested").as_string() == "sample" && at(at(full, "strix"), "sampling_effective").as_string() == "greedy" &&
             !at(at(full, "strix"), "note").as_string().empty(), "responses downgrade receipt");
         const auto incomplete_resp = http(port, "POST", "/v1/responses", R"({"input":"Hi","max_output_tokens":4,"instructions":"Be brief.","temperature":0.5,"top_p":0.9})", auth);
@@ -3423,13 +3423,17 @@ int main(int argc, char** argv) try {
     {
         const auto r = http(port, "POST", "/v1/completions",
             R"({"prompt":"Hi","stream":true,"stream_options":{"include_usage":true}})", auth);
+        int usage_frames = 0;
         bool trailing_usage = false;
         for (const auto& frame : sse_data(r.body)) {
-            const auto* choices = frame.find("choices");
-            if (choices && choices->is_array() && choices->size() == 0U && frame.find("usage"))
-                trailing_usage = true;
+            if (frame.find("usage")) {
+                ++usage_frames;
+                const auto* choices = frame.find("choices");
+                if (choices && choices->is_array() && choices->size() == 0U)
+                    trailing_usage = true;
+            }
         }
-        check(r.status == 200 && trailing_usage && r.body.ends_with("data: [DONE]\n\n"), "completions stream honors include_usage");
+        check(r.status == 200 && usage_frames == 1 && trailing_usage && r.body.ends_with("data: [DONE]\n\n"), "completions stream emits usage once in trailing chunk");
     }
     {
         // tool_choice "none" after a history with tool calls (Chat, Responses, Messages; streamed or not): the scripted

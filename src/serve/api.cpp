@@ -2134,8 +2134,7 @@ struct ApiService::Impl {
         return config.compact_chat_envelope ? std::string(prefix)+std::to_string(++chat_sequence) : random_id(prefix);
     }
     std::string public_finish(const Outcome& o) const {
-        if (o.finish == "cancelled" && !o.matched.empty()) return "stop";
-        return o.finish == "cancelled" && config.timed_completion_envelope ? "stop" : o.finish;
+        return o.finish == "cancelled" ? "stop" : o.finish;
     }
     void execution_error(const Outcome& o, const Json& body) const {
         if (config.session_error_envelope && named_session(body)) throw session_failure(o.error);
@@ -2785,7 +2784,8 @@ struct ApiService::Impl {
             Json details = Json::object(); details.set("cached_tokens", Json(o.stats.cached_tokens + o.stats.imported_tokens));
             usage.set("input_tokens_details", std::move(details)); usage.set("output_tokens", Json(o.output_tokens));
             Json out_details = Json::object();
-            out_details.set("reasoning_tokens", Json(static_cast<std::uint64_t>(o.stats.constraint ? o.stats.constraint->reasoning_tokens : 0U)));
+            if (o.stats.constraint)
+                out_details.set("reasoning_tokens", Json(static_cast<std::uint64_t>(o.stats.constraint->reasoning_tokens)));
             usage.set("output_tokens_details", std::move(out_details)); usage.set("total_tokens", Json(o.stats.prompt_tokens + o.output_tokens));
             out.set("usage", std::move(usage)); out.set("strix", config.stream_receipts || spec ? receipt(run, note, chat, limit, params, spec) : engine_json(o, note, chat));
             if (run && config.timed_completion_envelope) out.set("timings", timing_data(note, &o));
@@ -2969,7 +2969,7 @@ struct ApiService::Impl {
             out.set("model", Json(config.model_id));
             Json choices = Json::array(); choices.push(std::move(choice));
             out.set("choices", std::move(choices));
-            if (final_usage && outcome) { if (!stream || !config.timed_completion_envelope) out.set("usage", usage_json(*outcome)); if (config.timed_completion_envelope) completion_data(out,*outcome,body,note); else out.set("strix", (config.stream_receipts ? receipt(outcome, note, body, limit, sampling_params) : engine_json(*outcome, note, body))); }
+            if (final_usage && outcome) { if (!stream || (!config.timed_completion_envelope && !include_usage)) out.set("usage", usage_json(*outcome)); if (config.timed_completion_envelope) completion_data(out,*outcome,body,note); else out.set("strix", (config.stream_receipts ? receipt(outcome, note, body, limit, sampling_params) : engine_json(*outcome, note, body))); }
             if (final_usage && outcome && config.request_timings && !config.timed_completion_envelope) out.set("timings", request_timings_json(*outcome));
             if (stream && (config.stream_receipts || spec) && first_chunk && !outcome) out.set("strix", initial_receipt);
             first_chunk = false;
