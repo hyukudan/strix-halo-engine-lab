@@ -531,15 +531,13 @@ __global__ __launch_bounds__(512) void moe_b17_w4a16_wmma_64x128_512_bk64_kernel
     store_tile(acc1, n_base0 + 16U);
 }
 
-inline void launch_moe_b17_w4a16_wmma(
+inline void launch_moe_b17_w4a16_wmma_up(
     const std::uint8_t *up_exps,
-    const std::uint8_t *dn_exps,
     const unsigned *offsets,
     const unsigned *sorted_tok,
     const float *moe_z_f32,
     std::uint16_t *moe_z_f16_buf,
     std::uint16_t *moe_act_f16_buf,
-    float *moe_slots_f32,
     unsigned experts, unsigned total_slots,
     unsigned latent, unsigned inter, float clamp_val,
     hipStream_t stream) {
@@ -555,21 +553,62 @@ inline void launch_moe_b17_w4a16_wmma(
         const unsigned max_tiles = experts + ((total_slots + 31U) >> 5);
         moe_b17_w4a16_wmma_32x128_256_kernel<true><<<dim3(inter / 128U, max_tiles), 256, 0, stream>>>(
             up_exps, offsets, z_f16, act_f16, experts, latent, inter, clamp_val);
-        moe_b17_w4a16_wmma_32x128_256_kernel<false><<<dim3(latent / 128U, max_tiles), 256, 0, stream>>>(
-            dn_exps, offsets, act_f16, moe_slots_f32, experts, inter, latent, -1.0f);
     } else if (use_bk64 && ((latent & 63U) == 0U) && ((inter & 63U) == 0U)) {
         const unsigned max_tiles = experts + ((total_slots + 63U) >> 6);
         moe_b17_w4a16_wmma_64x128_512_bk64_kernel<true><<<dim3(inter / 128U, max_tiles), 512, 0, stream>>>(
             up_exps, offsets, z_f16, act_f16, experts, latent, inter, clamp_val);
-        moe_b17_w4a16_wmma_64x128_512_bk64_kernel<false><<<dim3(latent / 128U, max_tiles), 512, 0, stream>>>(
-            dn_exps, offsets, act_f16, moe_slots_f32, experts, inter, latent, -1.0f);
     } else {
         const unsigned max_tiles = experts + ((total_slots + 63U) >> 6);
         moe_b17_w4a16_wmma_64x128_512_kernel<true><<<dim3(inter / 128U, max_tiles), 512, 0, stream>>>(
             up_exps, offsets, z_f16, act_f16, experts, latent, inter, clamp_val);
+    }
+}
+
+inline void launch_moe_b17_w4a16_wmma_down(
+    const std::uint8_t *dn_exps,
+    const unsigned *offsets,
+    std::uint16_t *moe_act_f16_buf,
+    float *moe_slots_f32,
+    unsigned experts, unsigned total_slots,
+    unsigned latent, unsigned inter,
+    hipStream_t stream) {
+    auto *act_f16 = reinterpret_cast<_Float16 *>(moe_act_f16_buf);
+    static const bool use_bm32 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_BM32") != nullptr);
+    static const bool use_bk64 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_BK64") != nullptr);
+
+    if (use_bm32) {
+        const unsigned max_tiles = experts + ((total_slots + 31U) >> 5);
+        moe_b17_w4a16_wmma_32x128_256_kernel<false><<<dim3(latent / 128U, max_tiles), 256, 0, stream>>>(
+            dn_exps, offsets, act_f16, moe_slots_f32, experts, inter, latent, -1.0f);
+    } else if (use_bk64 && ((latent & 63U) == 0U) && ((inter & 63U) == 0U)) {
+        const unsigned max_tiles = experts + ((total_slots + 63U) >> 6);
+        moe_b17_w4a16_wmma_64x128_512_bk64_kernel<false><<<dim3(latent / 128U, max_tiles), 512, 0, stream>>>(
+            dn_exps, offsets, act_f16, moe_slots_f32, experts, inter, latent, -1.0f);
+    } else {
+        const unsigned max_tiles = experts + ((total_slots + 63U) >> 6);
         moe_b17_w4a16_wmma_64x128_512_kernel<false><<<dim3(latent / 128U, max_tiles), 512, 0, stream>>>(
             dn_exps, offsets, act_f16, moe_slots_f32, experts, inter, latent, -1.0f);
     }
+}
+
+inline void launch_moe_b17_w4a16_wmma(
+    const std::uint8_t *up_exps,
+    const std::uint8_t *dn_exps,
+    const unsigned *offsets,
+    const unsigned *sorted_tok,
+    const float *moe_z_f32,
+    std::uint16_t *moe_z_f16_buf,
+    std::uint16_t *moe_act_f16_buf,
+    float *moe_slots_f32,
+    unsigned experts, unsigned total_slots,
+    unsigned latent, unsigned inter, float clamp_val,
+    hipStream_t stream) {
+    launch_moe_b17_w4a16_wmma_up(
+        up_exps, offsets, sorted_tok, moe_z_f32, moe_z_f16_buf, moe_act_f16_buf,
+        experts, total_slots, latent, inter, clamp_val, stream);
+    launch_moe_b17_w4a16_wmma_down(
+        dn_exps, offsets, moe_act_f16_buf, moe_slots_f32,
+        experts, total_slots, latent, inter, stream);
 }
 
 // ============================================================================
