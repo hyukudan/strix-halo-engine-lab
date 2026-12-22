@@ -14368,7 +14368,7 @@ inline int run_main(int argc, char **argv) {
                       << "  --prompt-ids <csv>         Comma-separated prompt token IDs\n"
                       << "  --tokens/--max-tokens <N>  Tokens to generate (default: 128)\n"
                       << "  --ctx <N>                  KV cache capacity (default: 8192)\n"
-                      << "  --concurrency <C>          Concurrent decode slots: 1|2|4|8 (default: 1)\n"
+                      << "  --concurrency <C>          Concurrent decode slots: 1|2|4|8 (HIP: 1|2|4, 1x only; default: 1)\n"
                       << "  --prefill-chunk <N>        Prefill chunk size (default: 2048; 1=ref)\n"
                       << "  --mtp <path>               MTP BF16 GGUF (blk.40.* only)\n"
                       << "  --mtp-draft <K>            MTP draft depth 0..3 (default: 0 or 1 in fast/turbo w/ --mtp)\n"
@@ -14431,7 +14431,7 @@ inline int run_main(int argc, char **argv) {
         throw std::invalid_argument("--concurrency must be 1, 2, 4, or 8");
     if (concurrency > 1U) {
 #ifdef __HIPCC__
-        if (ep_world > 1U || ep2_rank >= 0 || !ep2_peer.empty())
+        if (ep2_world > 1U || ep2_rank >= 0 || !ep2_peer.empty())
             throw std::invalid_argument("--concurrency > 1 is not supported with EP2/TP2 on HIP");
         if (concurrency > 4U)
             throw std::invalid_argument("--concurrency > 4 on HIP awaits expert dedup > 64 slots");

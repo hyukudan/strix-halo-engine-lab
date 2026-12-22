@@ -1,6 +1,7 @@
 #pragma once
 // Multi-slot (T = C, 1 token per slot) HIP kernels for recurrent GDP state and
-// E4M3 MQA KV/indexer attention caches on gfx1151 (wave32).
+// E4M3 MQA KV/indexer attention caches on gfx1151 (wave32, -mno-wavefrontsize64).
+// All __shfl_* calls assume warp width 32 (wid = threadIdx.x >> 5, lane = threadIdx.x & 31U).
 //
 // Shared core header so model-owned files (e.g. gguf_nano_adapter.cuh) stay
 // free of new __global__ kernels and pass tools/ci/check_layering.py with 0
