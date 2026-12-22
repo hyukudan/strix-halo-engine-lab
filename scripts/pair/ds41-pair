@@ -925,6 +925,7 @@ def pair_service_steps(driver, staged, settings):
     (staged / 'usb4stream-pair.service').write_text(
         '[Unit]\nDescription=Prepare two USB4STREAM channels per USB4 port (DeepSeek pair)\n'
         'After=systemd-modules-load.service\n\n[Service]\nType=oneshot\n'
+        'EnvironmentFile=-/etc/default/usb4stream-pair\n'
         'ExecStart=/usr/local/sbin/setup-usb4stream-lab\nRemainAfterExit=yes\nTimeoutStartSec=60\n\n'
         '[Install]\nWantedBy=multi-user.target\n')
     return lab_file_steps(driver, staged) + settings + [
@@ -971,8 +972,12 @@ def driver_kernel(args, cfg, deps, driver, tree, kver, release, config_text, con
     else:
         steps = [['make', '-C', tree, 'modules_install', 'install']]
     lab = driver / 'tools' / 'lab'
+    (staged / 'usb4stream-pair-env.conf').write_text(
+        '[Service]\nEnvironmentFile=-/etc/default/usb4stream-pair\n')
     steps += [['install', '-m', '0644', lab / 'usb4stream-dedicated.conf', '/etc/modprobe.d/usb4stream-dedicated.conf'],
-              ['install', '-m', '0644', lab / 'usb4stream-lab.service', '/etc/systemd/system/usb4stream-lab.service']]
+              ['install', '-m', '0644', lab / 'usb4stream-lab.service', '/etc/systemd/system/usb4stream-lab.service'],
+              ['install', '-D', '-m', '0644', staged / 'usb4stream-pair-env.conf',
+               '/etc/systemd/system/usb4stream-lab.service.d/10-env.conf']]
     steps += lab_file_steps(driver, staged) + settings + [['systemctl', 'daemon-reload'],
                                                           ['systemctl', 'enable', 'usb4stream-lab.service']]
     notes = notes + [f'boot the new kernel once without making it the default: sudo grub-reboot "<menu entry of {newrel}>", '
