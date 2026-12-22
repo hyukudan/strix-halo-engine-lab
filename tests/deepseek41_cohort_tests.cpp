@@ -2733,7 +2733,7 @@ void test_source_aware_draft_gate() {
     {
         auto run_cap = [](std::uint32_t dev_max_live) {
             DraftOps ops(8U, 0U, 1U);
-            auto cfg = draft_config(2U);
+            auto cfg = draft_config(1U);
             cfg.context_draft = true;
             cfg.dynamic_draft_gate = false;
             auto backend = ds::make_ds41_cohort(ops, cfg);
@@ -2746,26 +2746,73 @@ void test_source_aware_draft_gate() {
             dec.set_fake_clock(1.0);
             std::vector<Rows> expected;
             for (std::uint32_t i = 0U; i < 8U; ++i) {
-                Rows p = prompt_of(12U, i);
-                p.insert(p.end(), p.begin(), p.end());
+                const Rows half = prompt_of(12U, i);
+                Rows p = half;
+                p.insert(p.end(), half.begin(), half.end());
                 expected.push_back(solo(p, 24U));
                 dec.submit(request(i + 1U, p, 24U));
             }
             dec.run();
             const auto finished = dec.take_finished();
             check(finished.size() == 8U, "device_draft_max_live C8: all 8 requests finished");
+            std::uint64_t total_drafted = 0U, total_accepted = 0U;
             for (const auto& r : finished) {
                 check(r.error.empty() && r.ids == expected.at(static_cast<std::size_t>(r.id - 1U)),
                       "device_draft_max_live C8: emitted IDs equal exact solo reference");
+                total_drafted += r.drafted;
+                total_accepted += r.accepted;
             }
-            return std::pair{ops.draft_calls, dec.physical_rows()};
+            return std::tuple{ops.draft_calls, total_drafted, total_accepted};
         };
 
-        const auto [uncapped_drafts, uncapped_rows] = run_cap(0U);
-        const auto [capped_drafts, capped_rows] = run_cap(4U);
+        const auto [uncapped_drafts, uncapped_drafted, uncapped_accepted] = run_cap(0U);
+        const auto [capped_drafts, capped_drafted, capped_accepted] = run_cap(4U);
+        (void)uncapped_drafted;
+        (void)uncapped_accepted;
         check(uncapped_drafts > 0U, "default device_draft_max_live=0 runs device drafts at C8");
-        check(capped_drafts == 0U && capped_rows > 64U,
+        check(capped_drafts == 0U && capped_drafted > 0U,
               "device_draft_max_live=4 skips paid device drafts at C8 while preserving exact lookup drafting");
+        check(capped_accepted <= capped_drafted,
+              "device_draft_max_live=4 accepted lookup drafts stay bounded by drafted count");
+    }
+
+    // 3. Cohort integration: source_aware=true on a mixed copy/prose C8 cohort preserves exact solo IDs.
+    {
+        DraftOps ops(8U, 0U, 1U);
+        ops.row_limit = 12U;
+        auto cfg = draft_config(1U);
+        cfg.context_draft = true;
+        cfg.dynamic_draft_gate = true;
+        auto backend = ds::make_ds41_cohort(ops, cfg);
+        auto sched = ds::ds41_cohort_scheduling(cfg);
+        sched.learn_cost = false;
+        sched.round_arms.enabled = false;
+        sched.exact_schedule = true;
+        sched.slot_draft_gate.source_aware = true;
+        sched.device_draft_max_live = 4U;
+        CohortDecoder dec(*backend, sched);
+        dec.set_fake_clock(1.0);
+        std::vector<Rows> expected;
+        for (std::uint32_t i = 0U; i < 8U; ++i) {
+            Rows p;
+            if (i < 4U) {
+                const Rows half = prompt_of(12U, i);
+                p = half;
+                p.insert(p.end(), half.begin(), half.end());
+            } else {
+                p = prompt_of(24U, i + 10U);
+            }
+            expected.push_back(solo(p, 32U));
+            dec.submit(request(i + 1U, p, 32U));
+        }
+        dec.run();
+        const auto finished = dec.take_finished();
+        check(finished.size() == 8U, "source_aware C8: all 8 requests finished");
+        for (const auto& r : finished) {
+            check(r.error.empty() && r.ids == expected.at(static_cast<std::size_t>(r.id - 1U)),
+                  "source_aware C8: emitted IDs equal exact solo reference");
+        }
+        check(ops.draft_calls == 0U, "source_aware C8 with device_draft_max_live=4 avoids paid device drafts");
     }
 }
 

@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <limits>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 // Per-slot dynamic draft gate for batched cohort rounds.
@@ -240,7 +241,10 @@ public:
         if (reprobes.size() == n) std::fill(reprobes.begin(), reprobes.end(), std::uint8_t{0U});
         if (!cfg.enabled || lanes < cfg.min_lanes || n == 0U || states.size() != n || !price.valid()) return result;
 
-        if (!cfg.source_aware || sources.size() != n) {
+        if (cfg.source_aware && sources.size() != n) {
+            throw std::invalid_argument("SlotDraftGate::apply: source_aware requires sources.size() == rooms.size()");
+        }
+        if (!cfg.source_aware) {
             settled_.clear();
             for (std::size_t k = 0U; k < n; ++k) {
                 if (rooms[k] == 0U || states[k] == nullptr) continue;

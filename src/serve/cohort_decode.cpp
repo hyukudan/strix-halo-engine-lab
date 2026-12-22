@@ -5674,7 +5674,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         round.slot_gate_sources.assign(n, SlotDraftSource::device_draft);
         for (std::size_t k = 0; k < n; ++k) {
             round.slot_gate_states[k] = &run[k]->slot_draft_gate;
-            const SlotDraftSource src = config_.slot_draft_gate.source_aware &&
+            const SlotDraftSource src = config_.slot_draft_gate.source_aware && !block_offers &&
                     (round.decode[k].copy_first ||
                      (!drafts_on_device && run[k]->drafter != nullptr && !run[k]->sampler && !run[k]->request.selection))
                 ? SlotDraftSource::lookup
@@ -5738,6 +5738,24 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         }
     } else if (adaptive || batch_speculate || cap_round_proposals) {
         spec::cap_round_proposal_rooms(rooms, round.bounded_rooms, spare, decode_passes_ % n);
+    }
+    if (probed_copy_first) {
+        active_copy_lanes = 0U;
+        copy_hits = 0U;
+        for (std::size_t k = 0; k < n; ++k) {
+            auto& temp = round.decode[k];
+            if (rooms[k] == 0U) {
+                if (temp.copy_first) {
+                    run[k]->drafter->discard_copy_selection();
+                    temp.copy_first = false;
+                    temp.drafts.clear();
+                    temp.copy_acc.clear();
+                }
+                continue;
+            }
+            ++active_copy_lanes;
+            if (temp.copy_first) ++copy_hits;
+        }
     }
     // Tail round of the fixed depth: the survivors draft the one depth with the best expected tokens per measured
     // round ms (tail_round_depth.hpp); the fixed cap stays the incumbent. Never EXACT (fixed_serve excludes it).
@@ -5837,6 +5855,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     const bool resident_drafts = (!model_round || wide_round || chains_resident()) && dynamic_depth_available &&
         config_.device_greedy_prefix &&
         n > 1U && !proposals.empty() && !windows_to_merge &&
+        !(config_.slot_draft_gate.source_aware && probed_copy_first && copy_hits != 0U) &&
         !co_forward && !block_offers && resident_round_inputs_enabled() &&
         resident_round_fits(rooms, physical) &&
         (!has_sampler || wide_round || (backend_.supports_resident_sampled() && backend_.samples_windows_in_round() &&
