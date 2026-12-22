@@ -28,6 +28,7 @@
 #include <iterator>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 #include "strix/lever_cache.hpp"
 
@@ -1214,10 +1215,16 @@ __device__ __forceinline__ void router_scores_body(const float* __restrict__ x, 
             if (lane == 0U) scores[static_cast<unsigned long long>(r) * experts + expert] = router_score(acc[r]);
         }
 }
-template <unsigned MaxRows>
+template <unsigned MaxRows, class W = void>
 __global__ __launch_bounds__(32U * router_waves) void router_scores_kernel(RouterView view) {
-    if (view.weight_bf16) router_scores_body<MaxRows>(view.x, view.weight_bf16, view.scores, view.rows, view.hidden, view.experts);
-    else router_scores_body<MaxRows>(view.x, view.weight, view.scores, view.rows, view.hidden, view.experts);
+    if constexpr (std::is_void_v<W>) {
+        if (view.weight_bf16) router_scores_body<MaxRows>(view.x, view.weight_bf16, view.scores, view.rows, view.hidden, view.experts);
+        else router_scores_body<MaxRows>(view.x, view.weight, view.scores, view.rows, view.hidden, view.experts);
+    } else if constexpr (sizeof(W) == 2) {
+        router_scores_body<MaxRows>(view.x, view.weight_bf16, view.scores, view.rows, view.hidden, view.experts);
+    } else {
+        router_scores_body<MaxRows>(view.x, view.weight, view.scores, view.rows, view.hidden, view.experts);
+    }
 }
 // The previous form (RouterView::staged = false, kept for A/B): 8 waves per block, x read from global
 // memory inside the lane loop. Same order, same bits.
@@ -2167,10 +2174,24 @@ void enqueue_combine(const CombineView& view, void* stream) {
 }
 
 static void enqueue_router_impl(const RouterView& view, void* stream, const BuildRoutesView* routes) {
-    if (view.rows > product_max_rows && view.rows <= route_entry_max_rows && view.x && view.scores && view.ids && view.weights) {
-        for (unsigned first = 0; first < view.rows; first += product_max_rows) {
+    constexpr unsigned router_wide_part_rows = 32U;
+    // router row waves by default (P11: -1.7 ms at R1, -7.6 ms per R6 window, same bits); STRIX_DS41_ROUTER_ROWS=0 off
+    static strix::lever_cache<bool> rows_env_cache{[] { return strix::envcfg::flag("STRIX_DS41_ROUTER_ROWS", true); }};
+    const bool rows_env = rows_env_cache.get();
+    // STRIX_DS41_ROUTER_FAST=1 (default off; RouterView::fast for tests): the one-wave selection, fused in the scores
+    // kernel's last block when RouterView::tickets is set, after the row-wave scores (1) or the wide ones (4 / 8 / 16).
+    // Same bits.
+    static strix::lever_cache<unsigned> fast_env{[] { const char* e = ::strix::levers::raw("STRIX_DS41_ROUTER_FAST"); return e && *e == '1' ? 1U : 0U; }};
+    const unsigned fast = view.fast ? view.fast : fast_env.get();
+    const bool row_wave_mode = !fast && (view.row_waves || rows_env) && view.hidden % (32U * router_row_ahead) == 0U;
+    const bool staged_wide_mode = !fast && !row_wave_mode && view.staged;
+    const bool wide_single_pass = !routes && (row_wave_mode || staged_wide_mode);
+    if (view.rows > (wide_single_pass ? router_wide_part_rows : product_max_rows) && view.rows <= route_entry_max_rows &&
+        view.x && view.scores && view.ids && view.weights) {
+        const unsigned part_cap = wide_single_pass ? router_wide_part_rows : product_max_rows;
+        for (unsigned first = 0; first < view.rows; first += part_cap) {
             RouterView part = view;
-            part.rows = std::min(product_max_rows, view.rows - first);
+            part.rows = std::min(part_cap, view.rows - first);
             part.x += static_cast<std::size_t>(first) * view.hidden;
             part.scores += static_cast<std::size_t>(first) * view.experts;
             part.ids += static_cast<std::size_t>(first) * view.top_k;
@@ -2180,20 +2201,13 @@ static void enqueue_router_impl(const RouterView& view, void* stream, const Buil
         }
         return;
     }
+    const unsigned row_cap = wide_single_pass ? router_wide_part_rows : product_max_rows;
     if (!view.x || !(view.weight || view.weight_bf16) || !view.bias || !view.scores || !view.ids || !view.weights || view.rows == 0U ||
-        view.rows > product_max_rows || view.hidden == 0U || view.experts == 0U || view.experts > 1024U || view.top_k == 0U ||
+        view.rows > row_cap || view.hidden == 0U || view.experts == 0U || view.experts > 1024U || view.top_k == 0U ||
         view.top_k > 16U || view.top_k > view.experts || (view.image_rows && !view.bias_image))
         throw std::invalid_argument("ds41 router view is inconsistent");
     const auto queue = static_cast<hipStream_t>(stream);
     const dim3 grid((view.experts + router_waves - 1U) / router_waves), block(32U * router_waves);
-    // router row waves by default (P11: -1.7 ms at R1, -7.6 ms per R6 window, same bits); STRIX_DS41_ROUTER_ROWS=0 off
-    static strix::lever_cache<bool> rows_env_cache{[] { return strix::envcfg::flag("STRIX_DS41_ROUTER_ROWS", true); }};
-    const bool rows_env = rows_env_cache.get();
-    // STRIX_DS41_ROUTER_FAST=1 (default off; RouterView::fast for tests): the one-wave selection, fused in the scores
-    // kernel's last block when RouterView::tickets is set, after the row-wave scores (1) or the wide ones (4 / 8 / 16).
-    // Same bits.
-    static strix::lever_cache<unsigned> fast_env{[] { const char* e = ::strix::levers::raw("STRIX_DS41_ROUTER_FAST"); return e && *e == '1' ? 1U : 0U; }};
-    const unsigned fast = view.fast ? view.fast : fast_env.get();
     if (fast == 1U && view.hidden % (32U * router_row_ahead) == 0U) {
         launch_router_row_select(view, queue);
         check(hipGetLastError(), "router launch");
@@ -2213,7 +2227,14 @@ static void enqueue_router_impl(const RouterView& view, void* stream, const Buil
     else if (view.rows <= 1U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_scores_kernel<1>, grid, block, 0, queue, view);
     else if (view.rows <= 2U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_scores_kernel<2>, grid, block, 0, queue, view);
     else if (view.rows <= 4U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_scores_kernel<4>, grid, block, 0, queue, view);
-    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_scores_kernel<8>, grid, block, 0, queue, view);
+    else if (view.rows <= 8U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_scores_kernel<8>, grid, block, 0, queue, view);
+    else if (view.rows <= 16U) {
+        if (view.weight_bf16) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(router_scores_kernel<16, std::uint16_t>), grid, block, 0, queue, view);
+        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(router_scores_kernel<16, float>), grid, block, 0, queue, view);
+    } else {
+        if (view.weight_bf16) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(router_scores_kernel<32, std::uint16_t>), grid, block, 0, queue, view);
+        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(router_scores_kernel<32, float>), grid, block, 0, queue, view);
+    }
     if (routes) {
         const bool fast_routes = routes_fast_enabled();
         const bool compact = fast_routes && view.rows > 1U && routes->end - routes->first <= 256U && grouped::selected();

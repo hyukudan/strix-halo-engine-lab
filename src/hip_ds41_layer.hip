@@ -960,21 +960,47 @@ __device__ __forceinline__ void q8_0_a8_body(const Q8A8View& v, const std::uint8
         if (more)
 #pragma unroll
             for (unsigned w = 0; w < W; ++w) next[w] = load_weights<P>(wrow[w], g + wave, table);
-        int4 x0[MaxRows], x1[MaxRows];
-        float delta[MaxRows];
+        if constexpr (MaxRows > 16U) {
 #pragma unroll
-        for (unsigned r = 0; r < MaxRows; ++r)
-            if (r < rows) {
-                const auto* x = reinterpret_cast<const int4*>(xg + static_cast<std::size_t>(r) * v.x_stride + 32U * g);
-                x0[r] = x[0]; x1[r] = x[1];
-                delta[r] = dg[static_cast<std::size_t>(r) * (v.x_stride / 32U) + g];
+            for (unsigned r0 = 0; r0 < MaxRows; r0 += 8U) {
+                int4 x0[8], x1[8];
+                float delta[8];
+#pragma unroll
+                for (unsigned i = 0; i < 8U; ++i) {
+                    const unsigned r = r0 + i;
+                    if (r < rows) {
+                        const auto* x = reinterpret_cast<const int4*>(xg + static_cast<std::size_t>(r) * v.x_stride + 32U * g);
+                        x0[i] = x[0]; x1[i] = x[1];
+                        delta[i] = dg[static_cast<std::size_t>(r) * (v.x_stride / 32U) + g];
+                    }
+                }
+#pragma unroll
+                for (unsigned w = 0; w < W; ++w) {
+                    const float scale = f16_to_float(current[w].d);
+#pragma unroll
+                    for (unsigned i = 0; i < 8U; ++i) {
+                        const unsigned r = r0 + i;
+                        if (r < rows) acc[w][r] = acc[w][r] + static_cast<float>(dot32(current[w].q, x0[i], x1[i])) * (scale * delta[i]);
+                    }
+                }
             }
-#pragma unroll
-        for (unsigned w = 0; w < W; ++w) {
-            const float scale = f16_to_float(current[w].d);
+        } else {
+            int4 x0[MaxRows], x1[MaxRows];
+            float delta[MaxRows];
 #pragma unroll
             for (unsigned r = 0; r < MaxRows; ++r)
-                if (r < rows) acc[w][r] = acc[w][r] + static_cast<float>(dot32(current[w].q, x0[r], x1[r])) * (scale * delta[r]);
+                if (r < rows) {
+                    const auto* x = reinterpret_cast<const int4*>(xg + static_cast<std::size_t>(r) * v.x_stride + 32U * g);
+                    x0[r] = x[0]; x1[r] = x[1];
+                    delta[r] = dg[static_cast<std::size_t>(r) * (v.x_stride / 32U) + g];
+                }
+#pragma unroll
+            for (unsigned w = 0; w < W; ++w) {
+                const float scale = f16_to_float(current[w].d);
+#pragma unroll
+                for (unsigned r = 0; r < MaxRows; ++r)
+                    if (r < rows) acc[w][r] = acc[w][r] + static_cast<float>(dot32(current[w].q, x0[r], x1[r])) * (scale * delta[r]);
+            }
         }
         if (more)
 #pragma unroll
@@ -1193,30 +1219,64 @@ __device__ __forceinline__ void fp8_a8_body(const Q8A8View& v, const std::uint8_
         if (more)
 #pragma unroll
             for (unsigned w = 0; w < W; ++w) next[w] = load_fp8(wrow[w], srow[w], g + wave);
-        int4 x0[MaxRows], x1[MaxRows];
-        float delta[MaxRows];
+        if constexpr (MaxRows > 16U) {
+            int n[W][32];
+            float scale[W];
 #pragma unroll
-        for (unsigned r = 0; r < MaxRows; ++r)
-            if (r < rows) {
-                const auto* x = reinterpret_cast<const int4*>(xg + static_cast<std::size_t>(r) * v.x_stride + 32U * g);
-                x0[r] = x[0]; x1[r] = x[1];
-                delta[r] = dg[static_cast<std::size_t>(r) * (v.x_stride / 32U) + g];
+            for (unsigned w = 0; w < W; ++w) {
+                fp8_decode(current[w], n[w]);
+                scale[w] = fp8_scale(current[w].e);
             }
-        int n[W][32];
-        float scale[W];
 #pragma unroll
-        for (unsigned w = 0; w < W; ++w) {
-            fp8_decode(current[w], n[w]);
-            scale[w] = fp8_scale(current[w].e);
+            for (unsigned r0 = 0; r0 < MaxRows; r0 += 8U) {
+                int4 x0[8], x1[8];
+                float delta[8];
+#pragma unroll
+                for (unsigned i = 0; i < 8U; ++i) {
+                    const unsigned r = r0 + i;
+                    if (r < rows) {
+                        const auto* x = reinterpret_cast<const int4*>(xg + static_cast<std::size_t>(r) * v.x_stride + 32U * g);
+                        x0[i] = x[0]; x1[i] = x[1];
+                        delta[i] = dg[static_cast<std::size_t>(r) * (v.x_stride / 32U) + g];
+                    }
+                }
+#pragma unroll
+                for (unsigned i = 0; i < 8U; ++i) {
+                    const unsigned r = r0 + i;
+                    if (r < rows) {
+                        int x[32];
+                        a8_unpack(x0[i], x1[i], x);
+#pragma unroll
+                        for (unsigned w = 0; w < W; ++w) acc[w][r] = acc[w][r] + static_cast<float>(fp8_dot32(n[w], x)) * (scale[w] * delta[i]);
+                    }
+                }
+            }
+        } else {
+            int4 x0[MaxRows], x1[MaxRows];
+            float delta[MaxRows];
+#pragma unroll
+            for (unsigned r = 0; r < MaxRows; ++r)
+                if (r < rows) {
+                    const auto* x = reinterpret_cast<const int4*>(xg + static_cast<std::size_t>(r) * v.x_stride + 32U * g);
+                    x0[r] = x[0]; x1[r] = x[1];
+                    delta[r] = dg[static_cast<std::size_t>(r) * (v.x_stride / 32U) + g];
+                }
+            int n[W][32];
+            float scale[W];
+#pragma unroll
+            for (unsigned w = 0; w < W; ++w) {
+                fp8_decode(current[w], n[w]);
+                scale[w] = fp8_scale(current[w].e);
+            }
+#pragma unroll
+            for (unsigned r = 0; r < MaxRows; ++r)
+                if (r < rows) {
+                    int x[32];
+                    a8_unpack(x0[r], x1[r], x);
+#pragma unroll
+                    for (unsigned w = 0; w < W; ++w) acc[w][r] = acc[w][r] + static_cast<float>(fp8_dot32(n[w], x)) * (scale[w] * delta[r]);
+                }
         }
-#pragma unroll
-        for (unsigned r = 0; r < MaxRows; ++r)
-            if (r < rows) {
-                int x[32];
-                a8_unpack(x0[r], x1[r], x);
-#pragma unroll
-                for (unsigned w = 0; w < W; ++w) acc[w][r] = acc[w][r] + static_cast<float>(fp8_dot32(n[w], x)) * (scale[w] * delta[r]);
-            }
         if (more)
 #pragma unroll
             for (unsigned w = 0; w < W; ++w) current[w] = next[w];
@@ -2331,8 +2391,15 @@ void launch_fp8_a8(const Q8A8View& v, hipStream_t stream) {
 namespace {
 std::uint32_t fp8_outputs_per_wave = 0;  // 0: STRIX_DS41_FP8_W or 1
 
+constexpr std::uint32_t q8_wide_part_rows = 32U;
+
 void enqueue_fp8_a8(const Q8A8View& view, hipStream_t q) {
-    require(view.scales && !view.planar && view.rows <= 16U, "native FP8 x A8 site: scales, interleaved rows, 1..16 rows");
+    require(view.scales && !view.planar && view.rows <= q8_wide_part_rows, "native FP8 x A8 site: scales, interleaved rows, 1..32 rows");
+    if (view.rows > site_part_rows) {
+        launch_fp8_a8<32, 1>(view, q);
+        hip_check(hipGetLastError(), "native FP8 x A8 thirty-two-row launch");
+        return;
+    }
     if (view.rows > max_rows) {
         launch_fp8_a8<16, 1>(view, q);
         hip_check(hipGetLastError(), "native FP8 x A8 sixteen-row launch");
@@ -2370,7 +2437,7 @@ static Q8A8View checked_q8_0_a8(const Q8A8View& v) {
     require(v.packed == 0U || (v.packed >= 4U && v.packed <= 6U), "Q8_0 x A8 site: packed must be 0, 4, 5 or 6");
     require(!v.planar || v.packed != 0U, "Q8_0 x A8 site: planar needs packed rows");
     require(!v.planar, "Q8_0 x A8 site: no planar packed kernel is registered yet");
-    require(v.weight && v.codes && v.deltas && v.out && v.count && v.width && v.width % 32U == 0 && v.rows >= 1 && v.rows <= 16U &&
+    require(v.weight && v.codes && v.deltas && v.out && v.count && v.width && v.width % 32U == 0 && v.rows >= 1 && v.rows <= q8_wide_part_rows &&
                 v.x_stride % 32U == 0 && view.count % view.per_group == 0 && reinterpret_cast<std::uintptr_t>(v.codes) % 16U == 0 &&
                 (v.rows == 1 || v.x_stride >= (view.count / view.per_group) * v.width) &&
                 (!v.row_width || (v.row_width % 32U == 0 && v.k_offset % 32U == 0 && v.k_offset + v.width <= v.row_width &&
@@ -2382,15 +2449,15 @@ static Q8A8View checked_q8_0_a8(const Q8A8View& v) {
 }
 
 void enqueue_q8_0_a8(const Q8A8View& v, void* stream) {
-    // More than site_part_rows rows (Q8_0, packed and native FP8 rows alike: a part offsets only the activation rows
-    // and the outputs): parts, each the launch a view of only those rows makes, then the output A8 over all rows.
-    if (v.rows > site_part_rows) {
+    // More than q8_wide_part_rows rows (Q8_0, packed and native FP8 rows alike: a part offsets only the activation rows
+    // and the outputs): parts of at most 32 rows, each reading the weights once, then the output A8 over all rows.
+    if (v.rows > q8_wide_part_rows) {
         require(v.codes && v.deltas && v.out && v.x_stride % 32U == 0 &&
                     (!v.a8_codes || (v.a8_deltas && v.a8_sums && !v.accumulate && v.count % 32U == 0 && v.out_stride == v.count)),
                 "Q8_0 x A8 site view: rows in parts");
-        for (std::uint32_t first = 0; first < v.rows; first += site_part_rows) {
+        for (std::uint32_t first = 0; first < v.rows; first += q8_wide_part_rows) {
             Q8A8View part = v;
-            part.rows = std::min(site_part_rows, v.rows - first);
+            part.rows = std::min(q8_wide_part_rows, v.rows - first);
             part.codes = v.codes + std::size_t{first} * v.x_stride;
             part.deltas = v.deltas + std::size_t{first} * (v.x_stride / 32U);
             part.out = v.out + std::size_t{first} * v.out_stride;
@@ -2422,6 +2489,14 @@ void enqueue_q8_0_a8(const Q8A8View& v, void* stream) {
     // A real sixteen-row product: each weight load serves every row. Keep all <=8
     // specializations and their LDS sizes unchanged. The separate output quantizer
     // has the same per-row bytes as the fused epilogue.
+    if (v.rows > site_part_rows) {
+        Q8A8View plain = view;
+        plain.a8_codes = nullptr;
+        launch_q8_0_a8<32, 1>(plain, as_stream(stream));
+        hip_check(hipGetLastError(), "Q8_0 x A8 thirty-two-row launch");
+        if (v.a8_codes) enqueue_quantize_a8(v.out, v.count, v.rows, v.a8_codes, v.a8_deltas, v.a8_sums, stream);
+        return;
+    }
     if (v.rows > max_rows) {
         Q8A8View plain = view;
         plain.a8_codes = nullptr;
