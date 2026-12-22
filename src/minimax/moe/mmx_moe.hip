@@ -1114,6 +1114,8 @@ Args make_args(const MoeView& v) {
         throw std::invalid_argument("minimax moe: controlled ids and weights must be supplied together");
     Args a{v.rows, v.h, v.part0, v.part1, v.norm_w, v.y, v.router_w, v.bias, v.experts, v.shared, v.out, v.ids, v.weights,
            static_cast<unsigned char*>(v.ws.base)};
+    if (v.pub.wire != nullptr)
+        throw std::invalid_argument("minimax moe: packed producer publish (pub.wire) is not supported in enqueue_moe yet");
     a.pub = v.pub;
     a.pub_head = v.pub_head;
     a.split_out = v.split;
@@ -1866,7 +1868,7 @@ __global__ __launch_bounds__(128) void linear_core4_kernel(LinArgs a) {
 #pragma unroll
             for (int q = 0; q < 4; ++q) {
                 const unsigned i = block * 128 + lane + 32U * static_cast<unsigned>(q);
-                scaled[q] = v[q] * d::half_bits(j.w.svh[i]);
+                scaled[q] = d::materialize(v[q] * d::half_bits(j.w.svh[i]));
             }
             linear_store_pub4(a.pub, j.y, static_cast<std::size_t>(r) * j.y_stride, block, lane, scaled);
         }
@@ -1888,7 +1890,7 @@ __device__ __forceinline__ void linear_finish(const LinJob& j, const float* part
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
             const unsigned i = block * 128 + lane + 32U * static_cast<unsigned>(q);
-            scaled[q] = v[q] * d::half_bits(j.w.svh[i]);
+            scaled[q] = d::materialize(v[q] * d::half_bits(j.w.svh[i]));
         }
         linear_store_pub4(pub, j.y, static_cast<std::size_t>(r) * j.y_stride, block, lane, scaled);
     }
