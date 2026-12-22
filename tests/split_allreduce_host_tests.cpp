@@ -472,6 +472,52 @@ void test_alignment_36_i4b64() {
         CHECK(p.chunk(2U).bytes == 36U);
         CHECK(p.chunk(3U).bytes == 28U);
     }
+
+    // max_chunk == alignment (73 @ max_chunk=36, align=36 -> [36, 36, 1])
+    {
+        const auto p = strix::dist::plan_equal_chunks(73U, 36U, kAlign);
+        check_aligned(p, 73U, 36U, 3U);
+        CHECK(p.chunk(0U).bytes == 36U);
+        CHECK(p.chunk(1U).bytes == 36U);
+        CHECK(p.chunk(2U).bytes == 1U);
+    }
+
+    // Realistic ring cap with alignment=36 and a remainder, plus hint agreement check
+    {
+        constexpr std::size_t kRing1024Usable = 2'084'864U;
+        constexpr std::size_t kPayload = 6'340'625U;  // not divisible by 36
+        const auto p = strix::dist::plan_equal_chunks(kPayload, kRing1024Usable, kAlign);
+        check_aligned(p, kPayload, kRing1024Usable, 4U);
+        const std::size_t hint = strix::dist::validate_next_ep_hint(kPayload, kRing1024Usable, true, kAlign);
+        CHECK(hint == p.chunk(0U).bytes);
+        CHECK(hint <= kRing1024Usable);
+        CHECK((hint % kAlign) == 0U);
+    }
+
+    // Small brute-force sweep verifying invariants for arbitrary (payload, max_chunk, alignment)
+    for (const std::size_t align : {std::size_t{0}, std::size_t{1}, std::size_t{4}, std::size_t{36}}) {
+        const std::size_t norm_align = align == 0U ? 1U : align;
+        for (const std::size_t max_chunk : {std::size_t{1}, std::size_t{3}, std::size_t{35}, std::size_t{36},
+                                            std::size_t{37}, std::size_t{50}, std::size_t{72}, std::size_t{100}}) {
+            for (std::size_t payload = 1U; payload <= 200U; ++payload) {
+                const auto p = strix::dist::plan_equal_chunks(payload, max_chunk, align);
+                CHECK(p.valid());
+                CHECK(p.alignment == norm_align);
+                std::size_t off = 0U;
+                for (std::size_t i = 0U; i < p.chunk_count(); ++i) {
+                    const auto& c = p.chunk(i);
+                    CHECK(c.offset == off);
+                    CHECK(c.bytes > 0U);
+                    CHECK(c.bytes <= max_chunk);
+                    if (norm_align <= max_chunk && i + 1U < p.chunk_count()) {
+                        CHECK((c.bytes % norm_align) == 0U);
+                    }
+                    off += c.bytes;
+                }
+                CHECK(off == payload);
+            }
+        }
+    }
 }
 
 void test_single_and_four_chunks() {

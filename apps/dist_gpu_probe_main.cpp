@@ -282,7 +282,8 @@ int main(int argc, char** argv) try {
                               << ",\"tx_tail_us\":" << (after.tx_tail - before.tx_tail) * 1e6 / n;
                 if (timed > 0)
                     std::cout << ",\"scatter_gpu_us\":" << (after.scatter_gpu - before.scatter_gpu) * 1e6 / timed << ",\"wait_gpu_us\":"
-                              << (after.wait_gpu - before.wait_gpu) * 1e6 / timed << ",\"gather_gpu_us\":"
+                              << (after.wait_gpu - before.wait_gpu) * 1e6 / timed << ",\"exposed_wait_gpu_us\":"
+                              << (after.exposed_wait_gpu - before.exposed_wait_gpu) * 1e6 / timed << ",\"gather_gpu_us\":"
                               << (after.gather_gpu - before.gather_gpu) * 1e6 / timed;
             }
             std::cout << "}\n" << std::flush;

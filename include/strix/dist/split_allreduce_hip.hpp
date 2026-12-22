@@ -64,7 +64,7 @@ struct SplitAllReducePlan {
     }
 
     const std::size_t eff_align = (plan.alignment <= max_chunk) ? plan.alignment : 1U;
-    std::size_t n_chunks = (payload_bytes + max_chunk - 1U) / max_chunk;
+    std::size_t n_chunks = 1U + (payload_bytes - 1U) / max_chunk;
 
     const std::size_t units = payload_bytes / eff_align;
     const std::size_t rem_bytes = payload_bytes % eff_align;
@@ -169,7 +169,7 @@ enum class SplitAllReduceState : unsigned char {
 //   - void expect_next(std::size_t bytes, unsigned rings)
 //   - void start(StreamT stream, const void* local, std::size_t bytes, const IdentityT& identity)
 //   - void finish(StreamT stream, void* remote)
-//   - bool signal_cancel(const char* reason) noexcept
+//   - bool signal_cancel(const char* reason) noexcept  (false: unsupported, nothing signalled)
 //   - std::string failure() const
 //
 // `IdentityFn` is called as `identity_fn()` for each chunk to assign sequential

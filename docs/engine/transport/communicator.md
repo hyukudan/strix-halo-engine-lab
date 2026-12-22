@@ -323,7 +323,7 @@ need separate two-rank device qualification before making a latency or model-ide
 | `STRIX_DIST_GPU_GAP_PREPOST` | 0 | With preposting enabled, `1` prepares the next RX while the current producer runs. Both ranks agree before use. |
 | `STRIX_DIST_GPU_SPIN_US` | 300 | Idle spin budget in microseconds for the Direct progress worker. |
 | `STRIX_DIST_GPU_RX_LEAD_US` | 0 | Diagnostic delay between posting RX and waiting for the producer. |
-| `STRIX_DIST_GPU_TIMING` | 0 | Record scatter and gather times using system-release events. |
+| `STRIX_DIST_GPU_TIMING` | 0 | Record scatter, exposed wait, and gather times using system-release events. |
 | `STRIX_DIST_GPU_AWAKE_CPUS` | unset | Optional comma-separated CPUs to keep awake during active exchanges. |
 | `STRIX_DIST_USB4_READ_CPUS`, `STRIX_DIST_USB4_WRITE_CPUS` | unset | Optional CPU lists with one entry per host stream. Invalid lists and failed affinity requests stop setup. |
 | `STRIX_XPORT_SMALL_SPIN` | unset | `auto` enables small-message spinning for a nonzero eager size. Explicit `0` and `1` select the policy directly. |
