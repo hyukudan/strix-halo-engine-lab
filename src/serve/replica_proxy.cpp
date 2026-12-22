@@ -503,15 +503,16 @@ Json ReplicaProxy::status() const {
 }
 
 void ReplicaProxy::handle(const HttpRequest& request, HttpResponseWriter& response) {
-    if (request.method == "GET" && (request.path == "/" || request.path == "/dashboard")) {
+    const bool is_get = request.method == "GET" || request.method == "HEAD";
+    if (is_get && (request.path == "/" || request.path == "/dashboard")) {
         response.send(200, "text/html; charset=utf-8", dashboard_html(), {{"Cache-Control", "no-store"}});
         return;
     }
-    if (request.method == "GET" && (request.path == "/router/status" || request.path == "/status")) {
+    if (is_get && (request.path == "/router/status" || request.path == "/status")) {
         response.send(200, "application/json", status().dump());
         return;
     }
-    if (request.method == "GET" && (request.path == "/health" || request.path == "/v1/health")) {
+    if (is_get && (request.path == "/health" || request.path == "/v1/health")) {
         std::uint64_t healthy = 0;
         for (const auto& s : states()) healthy += s.healthy ? 1U : 0U;
         Json out = Json::object();
