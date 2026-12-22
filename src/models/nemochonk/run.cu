@@ -749,6 +749,15 @@ int main(int argc, char **argv) try {
                 if (ep_state->opened.direct && ep_state->opened.direct->capacity() > 0U)
                     ep_state->opened.direct->quiesce(stream);
             };
+            hooks.host_send = [ep_state](std::span<const std::byte> data) {
+                ep_state->opened.host->send(data);
+            };
+            hooks.host_receive = [ep_state](std::span<std::byte> data) {
+                ep_state->opened.host->receive(data);
+            };
+            hooks.host_abort = [ep_state](const std::string &why) {
+                ep_state->opened.host->abort(why);
+            };
             hooks.print_stats = [ep_state](std::ostream &os) {
                 if (ep_state->plink)
                     os << "EP2 partial rounds " << ep_state->plink->rounds()

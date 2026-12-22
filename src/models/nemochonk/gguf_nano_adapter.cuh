@@ -30,6 +30,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -49,6 +50,8 @@
 #ifdef STRIX_ROW_EP2
 #include "hip/core/nano_mapped_join.cuh"
 #include "strix/dist/int8_g256_wire_hip.hpp"
+#include "strix/pair/link_mux.hpp"
+#include "strix/pair/window_ring.hpp"
 #include <span>
 #endif
 #define STRIX_GN_API(x) hip##x
@@ -9850,6 +9853,10 @@ struct Ep2Hooks {
     std::function<SplitExchange(hipStream_t, const std::byte *, std::byte *, std::size_t, unsigned, std::size_t)> direct_split_start;
     std::function<std::size_t(std::size_t)> split_first_chunk_bytes;
     std::function<void(hipStream_t)> direct_quiesce;
+    // Raw host transport hooks for pair wavefront prefill (LinkMux / window_ring).
+    std::function<void(std::span<const std::byte>)> host_send;
+    std::function<void(std::span<std::byte>)> host_receive;
+    std::function<void(const std::string &)> host_abort;
     std::function<void(std::ostream &)> print_stats;
     bool has_direct = false;
     explicit operator bool() const noexcept { return bool(exchange_sum_f32); }
@@ -11333,7 +11340,7 @@ struct NanoRunner {
     void gdp_block_batch(unsigned l, unsigned T, bool save_snaps, bool skip_hc_read = false,
                          const float *next_hc_read_w = nullptr, const float *next_norm_w = nullptr,
                          float *next_x_dst = nullptr, bool multislot = false, bool multislot_verify2 = false,
-                         bool defer_ep_and_hc = false) {
+                         bool defer_ep_and_hc = false, bool local_full_width = false) {
         const std::string p = "blk." + std::to_string(l) + ".";
         prof_start();
         if (!skip_hc_read) {
@@ -11804,13 +11811,15 @@ struct NanoRunner {
         launch_matmat(p + "attn_output.weight", pf.gdp_out->p, pf.y->p, T, GH * 64, cfg.hidden);
         if (defer_ep_and_hc) return;
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-        if (tp2_gdp) {
+        if (!local_full_width && tp2_gdp) {
             if (T > 8U) {
                 ep2_exchange_i8_prefill(pf.y->p, T * cfg.hidden, (l << 4U) | 1U, next_ep_bytes(l, T, 0));
             } else {
                 ep2_exchange_f32_decode(pf.y->p, size_t(T) * cfg.hidden, nullptr, 0U, (l << 4U) | 1U);
             }
         }
+#else
+        (void)local_full_width;
 #endif
         if (next_hc_read_w && next_norm_w && next_x_dst) {
 #ifdef __HIPCC__
@@ -11838,7 +11847,7 @@ struct NanoRunner {
     void attn_block_batch(unsigned l, unsigned T, const unsigned *d_pos0, bool skip_hc_read = false,
                           const float *next_hc_read_w = nullptr, const float *next_norm_w = nullptr,
                           float *next_x_dst = nullptr, bool multislot = false, bool multislot_verify2 = false,
-                          bool defer_ep_and_hc = false) {
+                          bool defer_ep_and_hc = false, bool local_full_width = false) {
         const std::string p = "blk." + std::to_string(l) + ".";
         prof_start();
         if (!skip_hc_read) {
@@ -12093,13 +12102,15 @@ struct NanoRunner {
         launch_matmat(p + "attn_output.weight", pf.attn_out->p, pf.y->p, T, AH * cfg.head_dim, cfg.hidden);
         if (defer_ep_and_hc) return;
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-        if (tp2_attn) {
+        if (!local_full_width && tp2_attn) {
             if (T > 8U) {
                 ep2_exchange_i8_prefill(pf.y->p, T * cfg.hidden, (l << 4U) | 2U, next_ep_bytes(l, T, 0));
             } else {
                 ep2_exchange_f32_decode(pf.y->p, size_t(T) * cfg.hidden, nullptr, 0U, (l << 4U) | 2U);
             }
         }
+#else
+        (void)local_full_width;
 #endif
         prof_dec_mark(&dec_prof.attn_out_proj_ms);
         if (dec_prof_active) dec_prof.attn_out_bytes += mat_bytes_of(p + "attn_output.weight");
@@ -12129,7 +12140,8 @@ struct NanoRunner {
 
     void dense_ffn_batch(unsigned l, unsigned T, bool skip_hc_read = false,
                          const float *next_wr0 = nullptr, const float *next_gn0 = nullptr, float *next_dst0 = nullptr,
-                         const float *next_wr1 = nullptr, const float *next_gn1 = nullptr, float *next_dst1 = nullptr) {
+                         const float *next_wr1 = nullptr, const float *next_gn1 = nullptr, float *next_dst1 = nullptr,
+                         bool local_full_width = false) {
         const std::string p = "blk." + std::to_string(l) + ".";
         prof_start();
         if (!skip_hc_read) {
@@ -12178,13 +12190,15 @@ struct NanoRunner {
             launch_matmat(p + "ffn_down.weight", pf.dense_act->p, pf.y->p, T, local_dinter, cfg.hidden);
         }
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-        if (tp2_dense) {
+        if (!local_full_width && tp2_dense) {
             if (T > 8U) {
                 ep2_exchange_i8_prefill(pf.y->p, T * cfg.hidden, (l << 4U) | 3U, next_ep_bytes(l, T, 1));
             } else {
                 ep2_exchange_f32_decode(pf.y->p, size_t(T) * cfg.hidden, nullptr, 0U, (l << 4U) | 3U);
             }
         }
+#else
+        (void)local_full_width;
 #endif
         prof_dec_mark(&dec_prof.dense_ffn_ms);
         if (dec_prof_active)
@@ -12208,7 +12222,10 @@ struct NanoRunner {
                        const float *next_wr1 = nullptr, const float *next_gn1 = nullptr, float *next_dst1 = nullptr
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
                        , Ep2Hooks::SplitExchange *mixer_split = nullptr,
-                       const std::function<void()> *finish_mixer_cb = nullptr
+                       const std::function<void()> *finish_mixer_cb = nullptr,
+                       bool local_full_width = false
+#else
+                       , bool local_full_width = false
 #endif
                        ) {
         const std::string p = "blk." + std::to_string(l) + ".";
@@ -12464,7 +12481,7 @@ struct NanoRunner {
         if (T > 8) {
             const unsigned total_slots = T * cfg.top_k;
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-            if (ep_world > 1U) {
+            if (!local_full_width && ep_world > 1U) {
                 static const bool force_bf16_moe_ep = (strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_BF16") != nullptr);
                 if (force_bf16_moe_ep)
                     throw std::runtime_error("STRIX_NANO_MOE_BF16 is not supported with --ep2-world 2");
@@ -12819,7 +12836,7 @@ struct NanoRunner {
         {
             const unsigned total_slots = T * cfg.top_k;
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-            if (ep_world > 1U) {
+            if (!local_full_width && ep_world > 1U) {
                 const unsigned MINTER = tp2_moe ? local_moe_inter : INTER;
                 const unsigned *ids_ptr = tp2_moe ? pf.moe_ids->p : pf.ep_local_ids->p;
                 if (!tp2_moe) {
@@ -13095,6 +13112,373 @@ struct NanoRunner {
     }
 #endif
 
+    void embed_batch_device(unsigned T) {
+        const auto &emb = store.req("token_embd.weight");
+        embed_replicate_batch_kernel<<<T, 256, 0, stream>>>(
+            reinterpret_cast<const std::uint16_t *>(emb.dev->p), pf.d_tok_ids->p, pf.lanes->p, T, cfg.hidden,
+            cfg.hc_count);
+        prof_dec_mark(&dec_prof.embed_ms);
+    }
+
+    void head_norm_batch_device(unsigned T) {
+        prof_start();
+        if (mtp_drafter) {
+            hc_read_batch_kernel<<<dim3((cfg.hidden + 255) / 256, T), 256, 0, stream>>>(
+                pf.lanes->p, store.f32("hc_head_read.weight"), pf.h_raw_all->p, cfg.hidden, cfg.hc_count);
+        }
+        hc_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
+            pf.lanes->p, store.f32("hc_head_read.weight"), store.f32("output_norm.weight"), pf.h_all->p,
+            cfg.hidden, cfg.hc_count, cfg.rms_eps);
+        gpu::check(STRIX_GN_API(MemcpyAsync)(x_buf.p, pf.h_all->p + size_t(T - 1) * cfg.hidden,
+                                             cfg.hidden * sizeof(float), STRIX_GN_API(MemcpyDeviceToDevice),
+                                             stream));
+        pf_prof.head_ms += prof_mark();
+        prof_dec_mark(&dec_prof.head_norm_ms);
+    }
+
+    // Resident per-layer forward step factored out of forward_batch_device_impl's layer loop.
+    // Preserves exact fused cross-layer HC reads via skip_next_layer_hc and exact bits when
+    // STRIX_NANO_PF_WINDOW_RING is off.
+    void forward_layer_batch_device(unsigned l, unsigned T, const unsigned *d_pos0, bool save_gdp_snaps,
+                                    bool multislot, bool multislot_verify2, bool &skip_next_layer_hc,
+                                    bool local_full_width = false) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        const bool has_moe = store.map.count(p + "ffn_up_exps.weight") != 0;
+        const bool has_dense_ffn = store.map.count(p + "ffn_up.weight") != 0;
+        const bool has_ffn = has_dense_ffn || has_moe;
+        bool skip_attn_hc = false;
+        bool skip_ffn_hc = false;
+        static const bool no_hc_fuse = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_HC_FUSE") != nullptr);
+        const bool has_attn_or_gdp = (gdp_state.count(l) != 0) || (attn_cache.count(l) != 0);
+        if (skip_next_layer_hc) {
+            skip_attn_hc = true;
+            skip_next_layer_hc = false;
+        } else if (!no_hc_fuse && has_moe && has_attn_or_gdp && store.map.count(p + "hc_moe_read.weight")) {
+            hc_read_rmsnorm_pair_batch_kernel<<<T, 256, 0, stream>>>(
+                pf.lanes->p,
+                store.f32(p + "hc_moe_read.weight"), store.f32(p + "ffn_pre_exp_norm.weight"), pf.shortcut->p,
+                store.f32(p + "hc_attn_read.weight"), store.f32(p + "attn_norm.weight"), pf.x->p,
+                cfg.hidden, cfg.hc_count, cfg.rms_eps);
+            prof_dec_mark(&dec_prof.hc_read_ms);
+            skip_attn_hc = true;
+        } else if (has_moe && store.map.count(p + "hc_moe_read.weight")) {
+            hc_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
+                pf.lanes->p, store.f32(p + "hc_moe_read.weight"), store.f32(p + "ffn_pre_exp_norm.weight"),
+                pf.shortcut->p, cfg.hidden, cfg.hc_count, cfg.rms_eps);
+            prof_dec_mark(&dec_prof.hc_read_ms);
+        }
+        const bool fuse_wr_rd = !no_hc_fuse && has_ffn && has_attn_or_gdp;
+        const float *next_wr = fuse_wr_rd ? store.f32(p + "hc_ffn_read.weight") : nullptr;
+        const float *next_gn = fuse_wr_rd ? store.f32(p + "ffn_norm.weight") : nullptr;
+        float *next_dst = fuse_wr_rd ? pf.x->p : nullptr;
+        if (fuse_wr_rd) skip_ffn_hc = true;
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+        const bool is_gdp_l = (gdp_state.count(l) != 0);
+        const bool can_mixer_overlap = !local_full_width && can_mixer_overlap_layer(l, T) && has_moe && !has_dense_ffn && fuse_wr_rd;
+        Ep2Hooks::SplitExchange mixer_split;
+        std::function<void()> finish_mixer_cb;
+        if (can_mixer_overlap) {
+            static const bool force_bf16_moe_ep = (strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_BF16") != nullptr);
+            if (force_bf16_moe_ep)
+                throw std::runtime_error("STRIX_NANO_MOE_BF16 is not supported with --ep2-world 2");
+            if (is_gdp_l)
+                gdp_block_batch(l, T, save_gdp_snaps, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2, true);
+            else
+                attn_block_batch(l, T, d_pos0, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2, true);
+            // Pre-size hip_x16_tmp before first split.start() so routed MoE cannot reallocate mid-flight.
+            const size_t x16_need = size_t(T) * cfg.hidden;
+            if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < x16_need)
+                pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(x16_need);
+            const unsigned n_ep_mix = T * cfg.hidden;
+            const unsigned mix_tag = (l << 4U) | (is_gdp_l ? 1U : 2U);
+            mixer_split = ep2_start_i8_prefill_split(pf.y->p, n_ep_mix, mix_tag, next_ep_bytes(l, T, 0));
+            if (mixer_split) {
+                finish_mixer_cb = [this, p, T, n_ep_mix, next_wr, next_gn, next_dst, is_gdp_l]() {
+                    ep2_finish_i8_prefill_sum(pf.y->p, n_ep_mix);
+                    _Float16 *fp16_dst = (hc_f16_out_enabled() && T >= 16U && next_dst == pf.x->p &&
+                                          (cfg.hidden & 63U) == 0U &&
+                                          pf.hip_x16_tmp && pf.hip_x16_tmp->n >= size_t(T) * cfg.hidden)
+                                             ? pf.hip_x16_tmp->p
+                                             : nullptr;
+                    hc_write_add_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
+                        pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
+                        pf.y->p, next_wr, next_gn, next_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps, fp16_dst);
+                    if (is_gdp_l) pf_prof.gdp_out_ms += prof_mark();
+                    else pf_prof.attn_out_ms += prof_mark();
+                };
+            } else {
+                ep2_exchange_i8_prefill(pf.y->p, n_ep_mix, mix_tag, next_ep_bytes(l, T, 0));
+                hc_write_add_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
+                    pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
+                    pf.y->p, next_wr, next_gn, next_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps);
+                if (is_gdp_l) pf_prof.gdp_out_ms += prof_mark();
+                else pf_prof.attn_out_ms += prof_mark();
+            }
+        } else
+#endif
+        if (gdp_state.count(l)) gdp_block_batch(l, T, save_gdp_snaps, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2, false, local_full_width);
+        else if (attn_cache.count(l)) attn_block_batch(l, T, d_pos0, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2, false, local_full_width);
+
+        // Fuse end-of-layer hc_write_add with next layer's hc_read_rmsnorm (pair if next is MoE!)
+        const float *nwr0 = nullptr, *ngn0 = nullptr, *nwr1 = nullptr, *ngn1 = nullptr;
+        float *ndst0 = nullptr, *ndst1 = nullptr;
+        if (!no_hc_fuse && has_ffn && (l + 1U) < cfg.n_layers) {
+            const std::string np = "blk." + std::to_string(l + 1U) + ".";
+            const bool n_moe = (store.map.count(np + "ffn_up_exps.weight") != 0) && (store.map.count(np + "hc_moe_read.weight") != 0);
+            const bool n_attn = (gdp_state.count(l + 1U) != 0) || (attn_cache.count(l + 1U) != 0);
+            if (n_attn) {
+                nwr0 = store.f32(np + "hc_attn_read.weight");
+                ngn0 = store.f32(np + "attn_norm.weight");
+                ndst0 = pf.x->p;
+                if (n_moe) {
+                    nwr1 = store.f32(np + "hc_moe_read.weight");
+                    ngn1 = store.f32(np + "ffn_pre_exp_norm.weight");
+                    ndst1 = pf.shortcut->p;
+                }
+                skip_next_layer_hc = true;
+            }
+        }
+        if (has_dense_ffn) dense_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, local_full_width);
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+        else if (has_moe && mixer_split) {
+            moe_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, &mixer_split, &finish_mixer_cb, local_full_width);
+            if (!mixer_split.is_done || !mixer_split.is_done())
+                throw std::logic_error("split_allreduce: mixer split exchange did not finish inside moe_ffn_batch");
+        }
+        else if (has_moe) moe_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, nullptr, nullptr, local_full_width);
+#else
+        else if (has_moe) moe_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, local_full_width);
+#endif
+    }
+
+    // -----------------------------------------------------------------------
+    // Window-ring state handoff helpers (strix::pair::ring::Ops contract)
+    // -----------------------------------------------------------------------
+    // Reset all GDP recurrent state (S + conv history) to zero on `stream`.
+    // Required on rank 0 before `window_ring::prefill`, because window 0 never calls `load`.
+    void reset_recurrent_state() {
+        for (auto &[l, st] : gdp_state) {
+            (void)l;
+            gpu::check(STRIX_GN_API(MemsetAsync)(st->memory.p, 0, st->memory.n * sizeof(float), stream));
+            gpu::check(STRIX_GN_API(MemsetAsync)(st->history.p, 0, st->history.n * sizeof(float), stream));
+        }
+        gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+    }
+
+    // Byte size of layer `l`'s wavefront handoff for window [win_start, win_start + win_rows).
+    // GDP layers: full fixed-size FP32 S + conv history (independent of win_rows).
+    // Attention layers: E4M3 KV rows + scales + (if enabled) index rows + scales for the window.
+    [[nodiscard]] std::size_t layer_state_bytes(unsigned l, unsigned win_start, unsigned win_rows) const {
+        if (auto it = gdp_state.find(l); it != gdp_state.end()) {
+            const auto &st = *it->second;
+            return (st.memory.n + st.history.n) * sizeof(float);
+        }
+        if (auto it = attn_cache.find(l); it != attn_cache.end()) {
+            const auto &ac = *it->second;
+            if (std::size_t(win_start) + std::size_t(win_rows) > std::size_t(ac.capacity))
+                throw std::out_of_range("layer_state_bytes: attention window exceeds cache capacity");
+            const std::size_t d_groups = (ac.d + 127U) >> 7U;
+            const std::size_t m_groups = (ac.m + 127U) >> 7U;
+            std::size_t total = std::size_t(win_rows) * 2U * ac.d;
+            total += std::size_t(win_rows) * 2U * d_groups * sizeof(float);
+            if (ac.m > 0U) {
+                total += std::size_t(win_rows) * ac.m;
+                total += std::size_t(win_rows) * m_groups * sizeof(float);
+            }
+            return total;
+        }
+        return 0U;
+    }
+
+    // Synchronously copy layer `l`'s post-window handoff bytes into `out` before returning.
+    void export_layer_state(unsigned l, unsigned win_start, unsigned win_rows, std::span<std::byte> out) {
+        const std::size_t want = layer_state_bytes(l, win_start, win_rows);
+        if (out.size() != want)
+            throw std::invalid_argument("export_layer_state: buffer size mismatch");
+        if (want == 0U) return;
+        std::byte *dst = out.data();
+        if (auto it = gdp_state.find(l); it != gdp_state.end()) {
+            const auto &st = *it->second;
+            const std::size_t mem_b = st.memory.n * sizeof(float);
+            const std::size_t hist_b = st.history.n * sizeof(float);
+            gpu::check(STRIX_GN_API(MemcpyAsync)(dst, st.memory.p, mem_b, STRIX_GN_API(MemcpyDeviceToHost), stream));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(dst + mem_b, st.history.p, hist_b, STRIX_GN_API(MemcpyDeviceToHost), stream));
+            gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+            return;
+        }
+        if (auto it = attn_cache.find(l); it != attn_cache.end()) {
+            const auto &ac = *it->second;
+            const std::size_t d_groups = (ac.d + 127U) >> 7U;
+            const std::size_t m_groups = (ac.m + 127U) >> 7U;
+            const std::size_t kv_off = std::size_t(win_start) * 2U * ac.d;
+            const std::size_t kv_b = std::size_t(win_rows) * 2U * ac.d;
+            const std::size_t kv_sc_off = std::size_t(win_start) * 2U * d_groups;
+            const std::size_t kv_sc_b = std::size_t(win_rows) * 2U * d_groups * sizeof(float);
+            gpu::check(STRIX_GN_API(MemcpyAsync)(dst, ac.kv.p + kv_off, kv_b, STRIX_GN_API(MemcpyDeviceToHost), stream));
+            dst += kv_b;
+            gpu::check(STRIX_GN_API(MemcpyAsync)(dst, ac.kv_scales.p + kv_sc_off, kv_sc_b, STRIX_GN_API(MemcpyDeviceToHost), stream));
+            dst += kv_sc_b;
+            if (ac.m > 0U) {
+                const std::size_t idx_off = std::size_t(win_start) * ac.m;
+                const std::size_t idx_b = std::size_t(win_rows) * ac.m;
+                const std::size_t idx_sc_off = std::size_t(win_start) * m_groups;
+                const std::size_t idx_sc_b = std::size_t(win_rows) * m_groups * sizeof(float);
+                gpu::check(STRIX_GN_API(MemcpyAsync)(dst, ac.index.p + idx_off, idx_b, STRIX_GN_API(MemcpyDeviceToHost), stream));
+                dst += idx_b;
+                gpu::check(STRIX_GN_API(MemcpyAsync)(dst, ac.index_scales.p + idx_sc_off, idx_sc_b, STRIX_GN_API(MemcpyDeviceToHost), stream));
+            }
+            gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+        }
+    }
+
+    // Synchronously restore layer `l`'s handoff bytes from `in` before returning.
+    // For GDP layers, overwrites the ENTIRE S + conv history (clearing stale state from window k-2).
+    void import_layer_state(unsigned l, unsigned win_start, unsigned win_rows, std::span<const std::byte> in) {
+        const std::size_t want = layer_state_bytes(l, win_start, win_rows);
+        if (in.size() != want)
+            throw std::invalid_argument("import_layer_state: buffer size mismatch");
+        if (want == 0U) return;
+        const std::byte *src = in.data();
+        if (auto it = gdp_state.find(l); it != gdp_state.end()) {
+            auto &st = *it->second;
+            const std::size_t mem_b = st.memory.n * sizeof(float);
+            const std::size_t hist_b = st.history.n * sizeof(float);
+            gpu::check(STRIX_GN_API(MemcpyAsync)(st.memory.p, src, mem_b, STRIX_GN_API(MemcpyHostToDevice), stream));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(st.history.p, src + mem_b, hist_b, STRIX_GN_API(MemcpyHostToDevice), stream));
+            gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+            return;
+        }
+        if (auto it = attn_cache.find(l); it != attn_cache.end()) {
+            auto &ac = *it->second;
+            const std::size_t d_groups = (ac.d + 127U) >> 7U;
+            const std::size_t m_groups = (ac.m + 127U) >> 7U;
+            const std::size_t kv_off = std::size_t(win_start) * 2U * ac.d;
+            const std::size_t kv_b = std::size_t(win_rows) * 2U * ac.d;
+            const std::size_t kv_sc_off = std::size_t(win_start) * 2U * d_groups;
+            const std::size_t kv_sc_b = std::size_t(win_rows) * 2U * d_groups * sizeof(float);
+            gpu::check(STRIX_GN_API(MemcpyAsync)(ac.kv.p + kv_off, src, kv_b, STRIX_GN_API(MemcpyHostToDevice), stream));
+            src += kv_b;
+            gpu::check(STRIX_GN_API(MemcpyAsync)(ac.kv_scales.p + kv_sc_off, src, kv_sc_b, STRIX_GN_API(MemcpyHostToDevice), stream));
+            src += kv_sc_b;
+            if (ac.m > 0U) {
+                const std::size_t idx_off = std::size_t(win_start) * ac.m;
+                const std::size_t idx_b = std::size_t(win_rows) * ac.m;
+                const std::size_t idx_sc_off = std::size_t(win_start) * m_groups;
+                const std::size_t idx_sc_b = std::size_t(win_rows) * m_groups * sizeof(float);
+                gpu::check(STRIX_GN_API(MemcpyAsync)(ac.index.p + idx_off, src, idx_b, STRIX_GN_API(MemcpyHostToDevice), stream));
+                src += idx_b;
+                gpu::check(STRIX_GN_API(MemcpyAsync)(ac.index_scales.p + idx_sc_off, src, idx_sc_b, STRIX_GN_API(MemcpyHostToDevice), stream));
+            }
+            gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+        }
+    }
+
+    // Convenience overloads using std::vector<uint8_t> for callers outside window_ring::Ops.
+    void export_layer_state(unsigned l, unsigned win_start, unsigned win_rows, std::vector<std::uint8_t> &out) {
+        out.resize(layer_state_bytes(l, win_start, win_rows));
+        export_layer_state(l, win_start, win_rows, std::as_writable_bytes(std::span(out)));
+    }
+    void import_layer_state(unsigned l, unsigned win_start, unsigned win_rows, const std::vector<std::uint8_t> &in) {
+        import_layer_state(l, win_start, win_rows, std::as_bytes(std::span(in)));
+    }
+
+    [[nodiscard]] bool has_full_width_weights() const noexcept {
+        return !tp2_shexp && !tp2_dense && !tp2_gdp && !tp2_attn && !tp2_moe &&
+               local_gdp_heads == cfg.gdp_heads && local_attn_heads == cfg.attn_heads &&
+               local_shexp_inter == 4096U && local_dinter == 12288U &&
+               (ep_world <= 1U || ep_exp_count == cfg.experts);
+    }
+
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+    // Opt-in wavefront prefill binding over strix::pair::ring::prefill + LinkMux.
+    // Refuses cleanly if full-width weights are not resident on this rank (today's EP2 loader
+    // shards experts/output and shard_dense_tp2() slices dense/GDP/attn weights in-place).
+    strix::pair::ring::Stats prefill_window_ring(const std::vector<unsigned> &prompt, unsigned window_width,
+                                                 std::uint64_t identity) {
+        namespace layers = strix::pair::layers;
+        namespace ring = strix::pair::ring;
+        if (ep_world != 2U)
+            throw std::runtime_error("STRIX_NANO_PF_WINDOW_RING=1 requires --ep2-world 2");
+        if (!has_full_width_weights()) {
+            std::ostringstream oss;
+            oss << "STRIX_NANO_PF_WINDOW_RING=1 refused: full-width weights are not resident on rank "
+                << ep_rank << " (active slices:"
+                << (tp2_shexp ? " tp2_shexp" : "")
+                << (tp2_dense ? " tp2_dense" : "")
+                << (tp2_gdp ? " tp2_gdp" : "")
+                << (tp2_attn ? " tp2_attn" : "")
+                << (tp2_moe ? " tp2_moe" : "")
+                << ", ep_exp_count=" << ep_exp_count << "/" << cfg.experts
+                << "). This is the window_ring foundation awaiting the dual full-width loader PR "
+                << "(load full-width prefill weights alongside TP2 decode slices).";
+            throw std::runtime_error(oss.str());
+        }
+        if (!ep_hooks.host_send || !ep_hooks.host_receive || !ep_hooks.host_abort)
+            throw std::runtime_error("STRIX_NANO_PF_WINDOW_RING=1 requires Ep2Hooks host_send/host_receive/host_abort");
+        if (!ring::admits(prompt.size(), window_width))
+            throw std::runtime_error("STRIX_NANO_PF_WINDOW_RING=1 requires at least two windows of --prefill-chunk");
+
+        // Precondition from window_ring.hpp: window 0 never calls load, so reset rank 0 recurrent state.
+        reset_recurrent_state();
+
+        const auto ws = layers::windows(prompt.size(), window_width);
+        bool skip_next_layer_hc = false;
+        unsigned ring_pos0 = 0U;  // Outlives async H2D copy inside ops.run.
+        ring::Ops ops;
+        ops.run = [&](std::size_t k, const layers::Window &w, std::uint32_t l) {
+            (void)k;
+            const auto t = static_cast<unsigned>(w.rows);
+            if (l == 0U) {
+                ring_pos0 = static_cast<unsigned>(w.start);
+                gpu::check(STRIX_GN_API(MemcpyAsync)(pf.d_tok_ids->p, prompt.data() + w.start,
+                                                     t * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice), stream));
+                gpu::check(STRIX_GN_API(MemcpyAsync)(d_pos.p, &ring_pos0, sizeof(unsigned),
+                                                     STRIX_GN_API(MemcpyHostToDevice), stream));
+                embed_batch_device(t);
+                skip_next_layer_hc = false;
+            }
+            forward_layer_batch_device(l, t, d_pos.p, false, false, false, skip_next_layer_hc, /*local_full_width=*/true);
+            if (l + 1U == cfg.n_layers) head_norm_batch_device(t);
+            // Attribute GPU layer compute to ring::Stats::run_ms rather than save_ms.
+            gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+        };
+        ops.bytes = [this](const layers::Window &w, std::uint32_t l) {
+            return layer_state_bytes(l, static_cast<unsigned>(w.start), static_cast<unsigned>(w.rows));
+        };
+        ops.save = [this](const layers::Window &w, std::uint32_t l, std::span<std::byte> out) {
+            export_layer_state(l, static_cast<unsigned>(w.start), static_cast<unsigned>(w.rows), out);
+        };
+        ops.load = [this](const layers::Window &w, std::uint32_t l, std::span<const std::byte> in) {
+            import_layer_state(l, static_cast<unsigned>(w.start), static_cast<unsigned>(w.rows), in);
+        };
+
+        strix::pair::LinkMux mux(ep_hooks.host_send, ep_hooks.host_receive, ep_hooks.host_abort, 1U, std::size_t{16} << 20U);
+        const ring::Link lk{[&mux](std::span<const std::byte> d) { mux.send(0U, d); },
+                            [&mux](std::span<std::byte> d) { mux.receive(0U, d); },
+                            [&mux](const std::string &why) { mux.abort(why); }};
+        const auto st = ring::prefill(ws, cfg.n_layers, ep_rank, identity, lk, ops);
+        mux.close();
+        // Sync final anchor hidden row (x_buf) from the last window's owner to peer so
+        // argmax_single_device scores the exact same position on both ranks.
+        const std::size_t last_w = ws.size() - 1U;
+        std::vector<float> anchor_h(cfg.hidden);
+        if (ep_rank == ring::owner(last_w)) {
+            gpu::check(STRIX_GN_API(MemcpyAsync)(anchor_h.data(), x_buf.p,
+                                                 anchor_h.size() * sizeof(float),
+                                                 STRIX_GN_API(MemcpyDeviceToHost), stream));
+            gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+            ep_hooks.host_send(std::as_bytes(std::span(anchor_h)));
+        } else {
+            ep_hooks.host_receive(std::as_writable_bytes(std::span(anchor_h)));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(x_buf.p, anchor_h.data(),
+                                                 anchor_h.size() * sizeof(float),
+                                                 STRIX_GN_API(MemcpyHostToDevice), stream));
+            gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+        }
+        return st;
+    }
+#endif
+
     void forward_batch_device_impl(unsigned T, const unsigned *d_pos0, bool save_gdp_snaps,
                                    bool multislot, bool multislot_verify2 = false) {
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
@@ -13119,136 +13503,16 @@ struct NanoRunner {
             gpu::check(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
         }
 #endif
-        const auto &emb = store.req("token_embd.weight");
-        embed_replicate_batch_kernel<<<T, 256, 0, stream>>>(
-            reinterpret_cast<const std::uint16_t *>(emb.dev->p), pf.d_tok_ids->p, pf.lanes->p, T, cfg.hidden,
-            cfg.hc_count);
-        prof_dec_mark(&dec_prof.embed_ms);
+        embed_batch_device(T);
         bool skip_next_layer_hc = false;
         for (unsigned l = 0; l < cfg.n_layers; ++l) {
-            const std::string p = "blk." + std::to_string(l) + ".";
-            const bool has_moe = store.map.count(p + "ffn_up_exps.weight") != 0;
-            const bool has_dense_ffn = store.map.count(p + "ffn_up.weight") != 0;
-            const bool has_ffn = has_dense_ffn || has_moe;
-            bool skip_attn_hc = false;
-            bool skip_ffn_hc = false;
-            static const bool no_hc_fuse = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_HC_FUSE") != nullptr);
-            const bool has_attn_or_gdp = (gdp_state.count(l) != 0) || (attn_cache.count(l) != 0);
-            if (skip_next_layer_hc) {
-                skip_attn_hc = true;
-                skip_next_layer_hc = false;
-            } else if (!no_hc_fuse && has_moe && has_attn_or_gdp && store.map.count(p + "hc_moe_read.weight")) {
-                hc_read_rmsnorm_pair_batch_kernel<<<T, 256, 0, stream>>>(
-                    pf.lanes->p,
-                    store.f32(p + "hc_moe_read.weight"), store.f32(p + "ffn_pre_exp_norm.weight"), pf.shortcut->p,
-                    store.f32(p + "hc_attn_read.weight"), store.f32(p + "attn_norm.weight"), pf.x->p,
-                    cfg.hidden, cfg.hc_count, cfg.rms_eps);
-                prof_dec_mark(&dec_prof.hc_read_ms);
-                skip_attn_hc = true;
-            } else if (has_moe && store.map.count(p + "hc_moe_read.weight")) {
-                hc_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
-                    pf.lanes->p, store.f32(p + "hc_moe_read.weight"), store.f32(p + "ffn_pre_exp_norm.weight"),
-                    pf.shortcut->p, cfg.hidden, cfg.hc_count, cfg.rms_eps);
-                prof_dec_mark(&dec_prof.hc_read_ms);
-            }
-            const bool fuse_wr_rd = !no_hc_fuse && has_ffn && has_attn_or_gdp;
-            const float *next_wr = fuse_wr_rd ? store.f32(p + "hc_ffn_read.weight") : nullptr;
-            const float *next_gn = fuse_wr_rd ? store.f32(p + "ffn_norm.weight") : nullptr;
-            float *next_dst = fuse_wr_rd ? pf.x->p : nullptr;
-            if (fuse_wr_rd) skip_ffn_hc = true;
-#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-            const bool is_gdp_l = (gdp_state.count(l) != 0);
-            const bool can_mixer_overlap = can_mixer_overlap_layer(l, T) && has_moe && !has_dense_ffn && fuse_wr_rd;
-            Ep2Hooks::SplitExchange mixer_split;
-            std::function<void()> finish_mixer_cb;
-            if (can_mixer_overlap) {
-                static const bool force_bf16_moe_ep = (strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_BF16") != nullptr);
-                if (force_bf16_moe_ep)
-                    throw std::runtime_error("STRIX_NANO_MOE_BF16 is not supported with --ep2-world 2");
-                if (is_gdp_l)
-                    gdp_block_batch(l, T, save_gdp_snaps, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2, true);
-                else
-                    attn_block_batch(l, T, d_pos0, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2, true);
-                // Pre-size hip_x16_tmp before first split.start() so routed MoE cannot reallocate mid-flight.
-                const size_t x16_need = size_t(T) * cfg.hidden;
-                if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < x16_need)
-                    pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(x16_need);
-                const unsigned n_ep_mix = T * cfg.hidden;
-                const unsigned mix_tag = (l << 4U) | (is_gdp_l ? 1U : 2U);
-                mixer_split = ep2_start_i8_prefill_split(pf.y->p, n_ep_mix, mix_tag, next_ep_bytes(l, T, 0));
-                if (mixer_split) {
-                    finish_mixer_cb = [this, p, T, n_ep_mix, next_wr, next_gn, next_dst, is_gdp_l]() {
-                        ep2_finish_i8_prefill_sum(pf.y->p, n_ep_mix);
-                        _Float16 *fp16_dst = (hc_f16_out_enabled() && T >= 16U && next_dst == pf.x->p &&
-                                              (cfg.hidden & 63U) == 0U &&
-                                              pf.hip_x16_tmp && pf.hip_x16_tmp->n >= size_t(T) * cfg.hidden)
-                                                 ? pf.hip_x16_tmp->p
-                                                 : nullptr;
-                        hc_write_add_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
-                            pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
-                            pf.y->p, next_wr, next_gn, next_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps, fp16_dst);
-                        if (is_gdp_l) pf_prof.gdp_out_ms += prof_mark();
-                        else pf_prof.attn_out_ms += prof_mark();
-                    };
-                } else {
-                    ep2_exchange_i8_prefill(pf.y->p, n_ep_mix, mix_tag, next_ep_bytes(l, T, 0));
-                    hc_write_add_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
-                        pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
-                        pf.y->p, next_wr, next_gn, next_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps);
-                    if (is_gdp_l) pf_prof.gdp_out_ms += prof_mark();
-                    else pf_prof.attn_out_ms += prof_mark();
-                }
-            } else
-#endif
-            if (gdp_state.count(l)) gdp_block_batch(l, T, save_gdp_snaps, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2);
-            else if (attn_cache.count(l)) attn_block_batch(l, T, d_pos0, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2);
-
-            // Fuse end-of-layer hc_write_add with next layer's hc_read_rmsnorm (pair if next is MoE!)
-            const float *nwr0 = nullptr, *ngn0 = nullptr, *nwr1 = nullptr, *ngn1 = nullptr;
-            float *ndst0 = nullptr, *ndst1 = nullptr;
-            if (!no_hc_fuse && has_ffn && (l + 1U) < cfg.n_layers) {
-                const std::string np = "blk." + std::to_string(l + 1U) + ".";
-                const bool n_moe = (store.map.count(np + "ffn_up_exps.weight") != 0) && (store.map.count(np + "hc_moe_read.weight") != 0);
-                const bool n_attn = (gdp_state.count(l + 1U) != 0) || (attn_cache.count(l + 1U) != 0);
-                if (n_attn) {
-                    nwr0 = store.f32(np + "hc_attn_read.weight");
-                    ngn0 = store.f32(np + "attn_norm.weight");
-                    ndst0 = pf.x->p;
-                    if (n_moe) {
-                        nwr1 = store.f32(np + "hc_moe_read.weight");
-                        ngn1 = store.f32(np + "ffn_pre_exp_norm.weight");
-                        ndst1 = pf.shortcut->p;
-                    }
-                    skip_next_layer_hc = true;
-                }
-            }
-            if (has_dense_ffn) dense_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1);
-#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-            else if (has_moe && mixer_split) {
-                moe_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, &mixer_split, &finish_mixer_cb);
-                if (!mixer_split.is_done || !mixer_split.is_done())
-                    throw std::logic_error("split_allreduce: mixer split exchange did not finish inside moe_ffn_batch");
-            }
-#endif
-            else if (has_moe) moe_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1);
+            forward_layer_batch_device(l, T, d_pos0, save_gdp_snaps, multislot, multislot_verify2, skip_next_layer_hc);
         }
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         if (T > 8U && ep_world > 1U && ep_hooks.has_direct && ep_hooks.direct_quiesce)
             ep_hooks.direct_quiesce(stream);
 #endif
-        prof_start();
-        if (mtp_drafter) {
-            hc_read_batch_kernel<<<dim3((cfg.hidden + 255) / 256, T), 256, 0, stream>>>(
-                pf.lanes->p, store.f32("hc_head_read.weight"), pf.h_raw_all->p, cfg.hidden, cfg.hc_count);
-        }
-        hc_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
-            pf.lanes->p, store.f32("hc_head_read.weight"), store.f32("output_norm.weight"), pf.h_all->p,
-            cfg.hidden, cfg.hc_count, cfg.rms_eps);
-        gpu::check(STRIX_GN_API(MemcpyAsync)(x_buf.p, pf.h_all->p + size_t(T - 1) * cfg.hidden,
-                                             cfg.hidden * sizeof(float), STRIX_GN_API(MemcpyDeviceToDevice),
-                                             stream));
-        pf_prof.head_ms += prof_mark();
-        prof_dec_mark(&dec_prof.head_norm_ms);
+        head_norm_batch_device(T);
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         if (ep_active_seq && ep_active_seq->capturing) {
             DecodeGraph *g = ep_active_seq->cur_graph;
@@ -14353,9 +14617,37 @@ inline int run_main(int argc, char **argv) {
 #endif
 
     // Prefill
+    static const bool pf_window_ring = [] {
+        const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_PF_WINDOW_RING");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
     auto p0 = Clock::now();
     unsigned pos = 0;
     const unsigned chunk = runner.prefill_chunk;
+    if (pf_window_ring) {
+        if (use_mtp)
+            throw std::invalid_argument("--mtp is not yet supported with STRIX_NANO_PF_WINDOW_RING=1");
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+        const std::string ring_spec = "nano-ring|L=" + std::to_string(set.cfg.n_layers) +
+                                      "|H=" + std::to_string(set.cfg.hidden) +
+                                      "|E=" + std::to_string(set.cfg.experts) +
+                                      "|skip_idx=" + std::to_string(runner.skip_indexer ? 1 : 0) +
+                                      "|W=" + std::to_string(chunk) +
+                                      "|P=" + std::to_string(prompt.size());
+        const std::uint64_t ring_id = strix::pair::layers::fnv(
+            strix::pair::layers::fnv(14695981039346656037ULL, ring_spec),
+            std::span<const std::uint32_t>(prompt.data(), prompt.size()));
+        const auto rs = runner.prefill_window_ring(prompt, chunk, ring_id);
+        pos = static_cast<unsigned>(prompt.size());
+        std::cout << "RING rank " << runner.ep_rank
+                  << " windows_here=" << rs.windows_here
+                  << " run_ms=" << rs.run_ms << " wait_ms=" << rs.wait_ms
+                  << " load_ms=" << rs.load_ms << " save_ms=" << rs.save_ms
+                  << " sent=" << rs.sent << " B recv=" << rs.received << " B\n";
+#else
+        throw std::runtime_error("STRIX_NANO_PF_WINDOW_RING=1 requires a HIP EP2 build (--ep2-world 2)");
+#endif
+    } else
     for (size_t off = 0; off < prompt.size(); off += chunk) {
         const unsigned t = unsigned(std::min<size_t>(chunk, prompt.size() - off));
         gpu::check(STRIX_GN_API(MemcpyAsync)(runner.pf.d_tok_ids->p, prompt.data() + off,
