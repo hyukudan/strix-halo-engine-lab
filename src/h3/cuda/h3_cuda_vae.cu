@@ -115,7 +115,6 @@ struct CudaVaeDecoder::Impl {
 
     void ensure(std::uint32_t total_rows, std::uint32_t total_patch_rows) {
         if (total_rows > cap_rows) {
-            cap_rows = total_rows;
             d_x.alloc(static_cast<std::size_t>(total_rows) * kVaeDim * 2);
             d_h.alloc(static_cast<std::size_t>(total_rows) * kVaeDim * 2);
             d_qkv.alloc(static_cast<std::size_t>(total_rows) * 3U * kVaeDim * 2);
@@ -123,21 +122,22 @@ struct CudaVaeDecoder::Impl {
             d_o.alloc(static_cast<std::size_t>(total_rows) * kVaeDim * 2);
             d_f1.alloc(static_cast<std::size_t>(total_rows) * 2U * kVaeFfn * 2);
             d_sw.alloc(static_cast<std::size_t>(total_rows) * kVaeFfn * 2);
+            cap_rows = total_rows;
         }
         if (total_patch_rows > cap_patch_rows) {
-            cap_patch_rows = total_patch_rows;
             d_in_f32.alloc(static_cast<std::size_t>(total_patch_rows) * 24 * sizeof(float));
             d_in.alloc(static_cast<std::size_t>(total_patch_rows) * 24 * 2);
             d_emb.alloc(static_cast<std::size_t>(total_patch_rows) * kVaeDim * 2);
             d_patch.alloc(static_cast<std::size_t>(total_patch_rows) * kVaeDim * 2);
             d_proj.alloc(static_cast<std::size_t>(total_patch_rows) * kVaePatchOut * 2);
+            cap_patch_rows = total_patch_rows;
         }
     }
 
     void ensure_rgb(std::uint64_t total_rgb_elems) {
         if (total_rgb_elems > cap_rgb_elems) {
-            cap_rgb_elems = total_rgb_elems;
             d_rgb.alloc(static_cast<std::size_t>(total_rgb_elems) * sizeof(float));
+            cap_rgb_elems = total_rgb_elems;
         }
     }
 
@@ -176,9 +176,13 @@ std::vector<std::vector<float>> CudaVaeDecoder::decode_tiles_batch(
     const std::uint32_t total_rows = B * L;
     const std::uint32_t total_patch = B * np;
 
+    // Default ON (GPU transpose + unpatchify). Set STRIX_H3_VAE_DEVICE_FINALIZE=0
+    // (or legacy STRIX_H3_VAE_HOST_FINALIZE=1) to force the host fallback.
     static const bool host_finalize = []() {
-        const char* raw = strix::envcfg::lookup_unrecorded("STRIX_H3_VAE_HOST_FINALIZE");
-        return raw != nullptr && std::strcmp(raw, "1") == 0;
+        const char* dev = strix::envcfg::lookup_unrecorded("STRIX_H3_VAE_DEVICE_FINALIZE");
+        if (dev != nullptr && dev[0] != '\0') return std::strcmp(dev, "0") == 0;
+        const char* host = strix::envcfg::lookup_unrecorded("STRIX_H3_VAE_HOST_FINALIZE");
+        return host != nullptr && std::strcmp(host, "1") == 0;
     }();
 
     I.ensure_rope(ny, nx);

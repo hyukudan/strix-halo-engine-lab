@@ -46,13 +46,11 @@ inline float default_sparse_tau() {
     // R7 (validity): CUDA defaults to tau=0.90F while HIP (src/h3/image/h3_image_main.cpp:481)
     // defaults to tau=0.75F under the same sparse identity. Do NOT flip the default until a
     // qualification gate receipt validates parity; override via STRIX_H3_CUDA_SPARSE_TAU.
+    // Strict parse: invalid or out-of-range values throw std::invalid_argument.
+    // Note: callers such as apps/h3_image_cuda_main.cpp:42 should initialize their default
+    // from default_sparse_tau() rather than a hardcoded 0.90F literal so the env override takes effect.
     constexpr float kDefaultTau = 0.90F;
-    const char* raw = strix::envcfg::lookup_unrecorded("STRIX_H3_CUDA_SPARSE_TAU");
-    if (raw == nullptr || raw[0] == '\0') return kDefaultTau;
-    char* end = nullptr;
-    const float v = std::strtof(raw, &end);
-    if (end == raw || *end != '\0' || !(v >= 0.0F && v <= 1.0F)) return kDefaultTau;
-    return v;
+    return strix::envcfg::number<float>("STRIX_H3_CUDA_SPARSE_TAU", kDefaultTau, 0.0F, 1.0F);
 }
 
 struct SparseOptions {

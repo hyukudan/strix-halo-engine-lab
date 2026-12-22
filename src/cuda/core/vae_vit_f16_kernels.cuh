@@ -227,19 +227,4 @@ __global__ void vae_unpatchify_f16_to_f32_kernel(
     out[dst_idx] = dev_f16_to_f32(proj[src_idx]);
 }
 
-// ImageNet denorm + clamp [0, 1] for assembled planar RGB [3][H][W] FP32.
-__global__ void vae_denorm_clamp_f32_kernel(
-    const float* __restrict__ in, std::uint32_t h, std::uint32_t w,
-    float* __restrict__ out) {
-    constexpr float kMu[3] = {0.485F, 0.456F, 0.406F};
-    constexpr float kSd[3] = {0.229F, 0.224F, 0.225F};
-    const std::uint32_t x = blockIdx.x * blockDim.x + threadIdx.x;
-    const std::uint32_t y = blockIdx.y * blockDim.y + threadIdx.y;
-    const std::uint32_t c = blockIdx.z;
-    if (x >= w || y >= h || c >= 3U) return;
-    const std::uint64_t idx = (static_cast<std::uint64_t>(c) * h + y) * w + x;
-    const float v = in[idx] * kSd[c] + kMu[c];
-    out[idx] = fminf(fmaxf(v, 0.0F), 1.0F);
-}
-
 }  // namespace strix::cuda::core::vae_vit_f16
