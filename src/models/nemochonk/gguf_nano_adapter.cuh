@@ -46,6 +46,7 @@
 #define STRIX_NANO_HAS_BLAS 1
 #endif
 #ifdef STRIX_ROW_EP2
+#include "hip/core/nano_mapped_join.cuh"
 #include "strix/dist/int8_g256_wire_hip.hpp"
 #include <span>
 #endif
@@ -9840,10 +9841,11 @@ struct NanoRunner {
     unsigned local_moe_inter = 4096U;
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
     Ep2Hooks ep_hooks;
-    std::vector<unsigned> ep_h_ids;
-    std::vector<float> ep_h_vals;
-    std::vector<float> ep_h_mixed;
-    std::vector<std::uint16_t> ep_h_tx_u16, ep_h_rx_u16;
+    strix::hip::core::nano_mapped_join::PinnedHostBuffer<unsigned> ep_h_ids;
+    strix::hip::core::nano_mapped_join::PinnedHostBuffer<float> ep_h_vals;
+    strix::hip::core::nano_mapped_join::PinnedHostBuffer<float> ep_h_mixed;
+    strix::hip::core::nano_mapped_join::PinnedHostBuffer<std::uint16_t> ep_h_tx_u16, ep_h_rx_u16;
+    strix::hip::core::nano_mapped_join::MappedJoinFrame ep_mapped_join;
     static constexpr unsigned kEpMaxGraphT = 4U;
     struct EpExchangePt {
         float *d_mixed = nullptr;
@@ -10485,7 +10487,11 @@ struct NanoRunner {
             }
             ep_h_ids.resize(std::max<size_t>(ep_h_ids.size(), T * cfg.top_k));
             ep_h_vals.resize(std::max<size_t>(ep_h_vals.size(), 8U));
-            ep_h_mixed.resize(std::max<size_t>(ep_h_mixed.size(), size_t(std::min<unsigned>(max_t, 8U)) * max_dec_w));
+            const size_t max_dec_elems = size_t(std::min<unsigned>(max_t, 8U)) * max_dec_w;
+            ep_h_mixed.resize(std::max<size_t>(ep_h_mixed.size(), max_dec_elems));
+            if (strix::hip::core::nano_mapped_join::mapped_decode_join_enabled() && ep_hooks.exchange_raw_u16) {
+                ep_mapped_join.ensure(max_dec_elems);
+            }
         }
 #endif
     }
@@ -11097,17 +11103,28 @@ struct NanoRunner {
         (void)gtot;
     }
 
-    void ep2_exchange_f32_decode(float *d_buf, size_t n_floats, const unsigned *d_ids, size_t n_ids,
-                                 unsigned tag, float *d_buf2 = nullptr, size_t n_floats2 = 0U) {
-        if (ep_active_seq && ep_active_seq->capturing) {
-            DecodeGraph *g = ep_active_seq->cur_graph;
-            gpu::check(hipStreamEndCapture(stream, &g->graph));
-            gpu::check(hipGraphInstantiate(&g->exec, g->graph, nullptr, nullptr, 0));
-            g->captured = true;
-            gpu::check(hipGraphLaunch(g->exec, stream));
-            ep_active_seq->exchanges.push_back(
-                std::make_unique<EpExchangePt>(d_buf, const_cast<unsigned *>(d_ids), n_floats, n_ids,
-                                               d_buf2, n_floats2, tag));
+    void ep2_do_decode_join(float *d_buf, size_t n_floats, const unsigned *d_ids, size_t n_ids,
+                            unsigned tag, float *d_buf2, size_t n_floats2) {
+        const size_t total_n = n_floats + n_floats2;
+        const bool use_mapped = strix::hip::core::nano_mapped_join::mapped_decode_join_enabled() &&
+                                bool(ep_hooks.exchange_raw_u16) &&
+                                ep_mapped_join.capacity() >= total_n;
+        if (use_mapped) {
+            strix::hip::core::nano_mapped_join::launch_pack_bf16_pair(
+                stream, d_buf, n_floats, d_buf2, n_floats2, ep_mapped_join.tx_gpu());
+            if (d_ids && n_ids > 0U) {
+                gpu::check(STRIX_GN_API(MemcpyAsync)(ep_h_ids.data(), d_ids, n_ids * sizeof(unsigned),
+                                                     STRIX_GN_API(MemcpyDeviceToHost), stream));
+            }
+            gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+            const std::span<const unsigned> ids_span = (d_ids && n_ids > 0U)
+                ? std::span<const unsigned>(ep_h_ids.data(), n_ids)
+                : std::span<const unsigned>(&tag, 1);
+            ep_hooks.exchange_raw_u16(ids_span, ep_mapped_join.tx_cpu(), ep_mapped_join.rx_cpu(), total_n);
+            strix::hip::core::nano_mapped_join::launch_sum_bf16_pair(
+                stream, ep_mapped_join.tx_gpu(), ep_mapped_join.rx_gpu(),
+                d_buf, n_floats, d_buf2, n_floats2);
+            return;
         }
         gpu::check(STRIX_GN_API(MemcpyAsync)(ep_h_mixed.data(), d_buf, n_floats * sizeof(float),
                                              STRIX_GN_API(MemcpyDeviceToHost), stream));
@@ -11122,10 +11139,10 @@ struct NanoRunner {
         gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
         if (d_ids && n_ids > 0U) {
             ep_hooks.exchange_sum_f32(std::span<const unsigned>(ep_h_ids.data(), n_ids),
-                                      ep_h_mixed.data(), n_floats + n_floats2);
+                                      ep_h_mixed.data(), total_n);
         } else {
             ep_hooks.exchange_sum_f32(std::span<const unsigned>(&tag, 1),
-                                      ep_h_mixed.data(), n_floats + n_floats2);
+                                      ep_h_mixed.data(), total_n);
         }
         gpu::check(STRIX_GN_API(MemcpyAsync)(d_buf, ep_h_mixed.data(), n_floats * sizeof(float),
                                              STRIX_GN_API(MemcpyHostToDevice), stream));
@@ -11133,6 +11150,21 @@ struct NanoRunner {
             gpu::check(STRIX_GN_API(MemcpyAsync)(d_buf2, ep_h_mixed.data() + n_floats, n_floats2 * sizeof(float),
                                                  STRIX_GN_API(MemcpyHostToDevice), stream));
         }
+    }
+
+    void ep2_exchange_f32_decode(float *d_buf, size_t n_floats, const unsigned *d_ids, size_t n_ids,
+                                 unsigned tag, float *d_buf2 = nullptr, size_t n_floats2 = 0U) {
+        if (ep_active_seq && ep_active_seq->capturing) {
+            DecodeGraph *g = ep_active_seq->cur_graph;
+            gpu::check(hipStreamEndCapture(stream, &g->graph));
+            gpu::check(hipGraphInstantiate(&g->exec, g->graph, nullptr, nullptr, 0));
+            g->captured = true;
+            gpu::check(hipGraphLaunch(g->exec, stream));
+            ep_active_seq->exchanges.push_back(
+                std::make_unique<EpExchangePt>(d_buf, const_cast<unsigned *>(d_ids), n_floats, n_ids,
+                                               d_buf2, n_floats2, tag));
+        }
+        ep2_do_decode_join(d_buf, n_floats, d_ids, n_ids, tag, d_buf2, n_floats2);
         if (ep_active_seq && ep_active_seq->capturing) {
             ep_active_seq->cur_graph = &ep_active_seq->exchanges.back()->post_graph;
             gpu::check(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
@@ -12797,31 +12829,8 @@ struct NanoRunner {
             if (seq.captured && seq.d_pos0 == d_pos0) {
                 gpu::check(hipGraphLaunch(seq.pre_graph.exec, stream));
                 for (auto &ex : seq.exchanges) {
-                    gpu::check(hipMemcpyAsync(ep_h_mixed.data(), ex->d_mixed, ex->n_floats * sizeof(float),
-                                              hipMemcpyDeviceToHost, stream));
-                    if (ex->d_mixed2 && ex->n_floats2 > 0U) {
-                        gpu::check(hipMemcpyAsync(ep_h_mixed.data() + ex->n_floats, ex->d_mixed2,
-                                                  ex->n_floats2 * sizeof(float), hipMemcpyDeviceToHost, stream));
-                    }
-                    if (ex->d_ids && ex->n_ids > 0U) {
-                        gpu::check(hipMemcpyAsync(ep_h_ids.data(), ex->d_ids, ex->n_ids * sizeof(unsigned),
-                                                  hipMemcpyDeviceToHost, stream));
-                    }
-                    gpu::check(hipStreamSynchronize(stream));
-                    if (ex->d_ids && ex->n_ids > 0U) {
-                        ep_hooks.exchange_sum_f32(std::span<const unsigned>(ep_h_ids.data(), ex->n_ids),
-                                                  ep_h_mixed.data(), ex->n_floats + ex->n_floats2);
-                    } else {
-                        const unsigned tg = ex->tag;
-                        ep_hooks.exchange_sum_f32(std::span<const unsigned>(&tg, 1),
-                                                  ep_h_mixed.data(), ex->n_floats + ex->n_floats2);
-                    }
-                    gpu::check(hipMemcpyAsync(ex->d_mixed, ep_h_mixed.data(), ex->n_floats * sizeof(float),
-                                              hipMemcpyHostToDevice, stream));
-                    if (ex->d_mixed2 && ex->n_floats2 > 0U) {
-                        gpu::check(hipMemcpyAsync(ex->d_mixed2, ep_h_mixed.data() + ex->n_floats,
-                                                  ex->n_floats2 * sizeof(float), hipMemcpyHostToDevice, stream));
-                    }
+                    ep2_do_decode_join(ex->d_mixed, ex->n_floats, ex->d_ids, ex->n_ids,
+                                       ex->tag, ex->d_mixed2, ex->n_floats2);
                     gpu::check(hipGraphLaunch(ex->post_graph.exec, stream));
                 }
                 return;
