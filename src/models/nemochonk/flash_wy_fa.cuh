@@ -8,6 +8,7 @@
 #include <hip/hip_runtime.h>
 #include <cstdint>
 #include <cmath>
+#include <stdexcept>
 
 namespace strix::nemochonk::flash_wy_fa {
 
@@ -1084,10 +1085,11 @@ __global__ __launch_bounds__(256) void dsa_mqa_wmma_fa_kernel(
 }
 
 // ============================================================================
-// 3. Split-K WMMA MQA Attention for DSA selected keys (e.g. top-2048 decode)
+// 3. FAST Split-K WMMA MQA Attention for DSA selected keys (e.g. top-2048 decode)
+//    Class: FAST (Q and P round to FP16 for WMMA).
 //    Maps 16 query heads (sharing the single KV head) to the 16 WMMA rows,
 //    splits the selected keys across `n_splits` CTAs (~32 for 40 CUs),
-//    and merges exact partial (m, l, o_acc) with zero atomics and zero spin-waits.
+//    and merges partial (m, l, o_acc) with zero atomics and zero spin-waits.
 //
 //    KV layout matches selected_fast_kernel:
 //      K row t: kv + (t * 2 + 0) * D, scales: kv_scales + (t * 2 + 0) * (D / 128)
@@ -1099,9 +1101,7 @@ __global__ __launch_bounds__(256) void dsa_mqa_wmma_fa_kernel(
 //      s_s_part :  8 * 256 * 4 B =  8,192 B
 //      s_p      : 16 *  16 * 2 B =    512 B
 //      s_alpha  : 16 *       4 B =     64 B
-//      s_m      : 16 *       4 B =     64 B
-//      s_l      : 16 *       4 B =     64 B
-//      total                     = 25,280 B (~24.7 KiB)
+//      total                     = 25,152 B (~24.6 KiB)
 // ============================================================================
 struct DsaSelectedWmmaWorkspace {
     float *part_m = nullptr;   // [max_splits * HEADS]
@@ -1110,17 +1110,17 @@ struct DsaSelectedWmmaWorkspace {
     unsigned max_splits = 0;
 };
 
-inline std::size_t dsa_sel_wmma_m_elems(unsigned max_splits, unsigned heads = 16U) {
+inline std::size_t dsa_sel_wmma_m_elems(unsigned max_splits, unsigned heads) {
     return std::size_t(max_splits) * heads;
 }
-inline std::size_t dsa_sel_wmma_l_elems(unsigned max_splits, unsigned heads = 16U) {
+inline std::size_t dsa_sel_wmma_l_elems(unsigned max_splits, unsigned heads) {
     return std::size_t(max_splits) * heads;
 }
-inline std::size_t dsa_sel_wmma_o_elems(unsigned max_splits, unsigned heads = 16U, unsigned d = 256U) {
+inline std::size_t dsa_sel_wmma_o_elems(unsigned max_splits, unsigned heads, unsigned d) {
     return std::size_t(max_splits) * heads * d;
 }
 
-template <int HEADS = 16, int D = 256, int TK = 16>
+template <int HEADS, int D = 256, int TK = 16>
 __global__ __launch_bounds__(256) void dsa_selected_wmma_splitk_kernel(
     const std::uint8_t *__restrict__ kv,
     const float *__restrict__ kv_scales,
@@ -1140,8 +1140,6 @@ __global__ __launch_bounds__(256) void dsa_selected_wmma_splitk_kernel(
     __shared__ float s_s_part[WARPS][16 * TK];    // 8,192 B
     __shared__ _Float16 s_p[16 * TK];             //   512 B
     __shared__ float s_alpha[16];                 //    64 B
-    __shared__ float s_m[16];                     //    64 B
-    __shared__ float s_l[16];                     //    64 B
 
     const unsigned tid = threadIdx.x;
     const unsigned wid = tid >> 5;
@@ -1256,8 +1254,6 @@ __global__ __launch_bounds__(256) void dsa_selected_wmma_splitk_kernel(
             s_p[h_soft * TK + l16] = static_cast<_Float16>(p);
             if (l16 == 0U) {
                 s_alpha[h_soft] = alpha;
-                s_m[h_soft] = m_new;
-                s_l[h_soft] = l_soft;
             }
         }
         __syncthreads();
@@ -1300,7 +1296,7 @@ __global__ __launch_bounds__(256) void dsa_selected_wmma_splitk_kernel(
     }
 }
 
-template <int HEADS = 16, int D = 256>
+template <int HEADS, int D = 256>
 __global__ __launch_bounds__(256) void dsa_selected_wmma_merge_kernel(
     DsaSelectedWmmaWorkspace ws,
     unsigned n_splits,
@@ -1319,7 +1315,7 @@ __global__ __launch_bounds__(256) void dsa_selected_wmma_merge_kernel(
     if (m_glob > -INFINITY) {
         for (unsigned s = 0; s < n_splits; ++s) {
             const float ls = __ldg(&ws.part_l[std::size_t(s) * HEADS + h]);
-            if (ls > 0.0f) {
+            if (ls != 0.0f) {
                 const float ms = __ldg(&ws.part_m[std::size_t(s) * HEADS + h]);
                 const float w = expf(ms - m_glob);
                 l_glob += ls * w;
@@ -1330,10 +1326,11 @@ __global__ __launch_bounds__(256) void dsa_selected_wmma_merge_kernel(
     out[std::size_t(h) * D + d] = (l_glob > 0.0f) ? (o_glob / l_glob) : 0.0f;
 }
 
-// Convenience launcher for split-K WMMA attention over DSA selected keys (e.g. top-2048).
-// Exact online-softmax split-K reduction with zero atomics and zero spin-waits.
-// Caller must provide `ws` sized for at least `n_splits` splits (recommend n_splits = 32 for n = 2048).
-template <int HEADS = 16, int D = 256, int TK = 16>
+// Convenience launcher for FAST split-K WMMA attention over DSA selected keys (e.g. top-2048).
+// Class: FAST (Q and P round to FP16). Zero atomics and zero spin-waits.
+// Caller must pass explicit HEADS (16 on TP2, 32 on single-rank) and a valid workspace
+// sized for at least `n_splits` splits (recommend n_splits = 32 for n = 2048).
+template <int HEADS, int D = 256, int TK = 16>
 inline void enqueue_dsa_selected_wmma_splitk(
     const std::uint8_t *kv,
     const float *kv_scales,
@@ -1344,8 +1341,11 @@ inline void enqueue_dsa_selected_wmma_splitk(
     unsigned n_splits,
     DsaSelectedWmmaWorkspace ws,
     hipStream_t stream) {
+    if (ws.max_splits == 0U || !ws.part_m || !ws.part_l || !ws.part_o) {
+        throw std::invalid_argument("enqueue_dsa_selected_wmma_splitk: workspace is uninitialized");
+    }
     if (n_splits == 0U) n_splits = 1U;
-    if (ws.max_splits > 0U && n_splits > ws.max_splits) n_splits = ws.max_splits;
+    if (n_splits > ws.max_splits) n_splits = ws.max_splits;
     const unsigned total_tiles = (n + TK - 1U) / TK;
     const unsigned tiles_per_split = (total_tiles + n_splits - 1U) / n_splits;
     const unsigned split_stride = (tiles_per_split == 0U ? 1U : tiles_per_split) * TK;
