@@ -1387,7 +1387,7 @@ __global__ void k_planar_w1_grouped_kernel(const std::uint8_t *__restrict__ base
     const unsigned r = blockIdx.x * RPB + wid;
     if (r >= rows) return;
     for (unsigned gid = blockIdx.y; gid < ng; gid += gridDim.y) {
-        const ragged_bank::MoeExpertGroup grp = groups[gid];
+        const auto &grp = groups[gid];
         const std::uint8_t *W = base + std::size_t(grp.lid) * stride;
         const std::uint8_t *S = W + std::size_t(rows) * (k >> 1);
         switch (grp.cnt) {
@@ -1420,7 +1420,7 @@ __global__ void k_planar_w2_grouped_kernel(const std::uint8_t *__restrict__ base
     if (r >= rows) return;
     const std::size_t w1_bytes = std::size_t(k) * (rows >> 1) + std::size_t(k) * (rows >> 5);
     for (unsigned gid = blockIdx.y; gid < ng; gid += gridDim.y) {
-        const ragged_bank::MoeExpertGroup grp = groups[gid];
+        const auto &grp = groups[gid];
         const std::uint8_t *W = base + std::size_t(grp.lid) * stride + w1_bytes;
         const std::uint8_t *S = W + std::size_t(rows) * (k >> 1);
         switch (grp.cnt) {
@@ -2604,6 +2604,8 @@ class FlashFastRunner {
 #endif
     bool w4a16_en_ = true;
     bool wy_en_ = true;
+    bool gdp_split2_en_ = false;
+    bool wmma_decode_en_ = false;
     bool dsa_wmma_en_ = true;
     bool batch_idx_en_ = true;
     bool plan_iu4a4_en_ = false;
@@ -2630,6 +2632,13 @@ class FlashFastRunner {
     std::array<std::array<hipGraphExec_t, 92>, 5> g_ms_attn_{};     // BM=2,3,4,6,8
     std::array<std::array<hipGraphExec_t, 36>, 5> g_ms_moe_pre_{};  // BM=2,3,4,6,8
     std::array<std::array<hipGraphExec_t, 36>, 5> g_ms_moe_post_{}; // BM=2,3,4,6,8
+    // TODO(F422 BM>8): Keep max_supported_bm() at 8U until all remaining planar/graph sites
+    // cleanly support BM=16/32 without dropping tokens:
+    //   - gpu_group_experts_kernel (line 1306): caps groups[g].cnt < 8U
+    //   - k_planar_w1_grouped_kernel / k_planar_w2_grouped_kernel (lines 1393/1426):
+    //     switch only handles planar_group_body<1..8>
+    //   - ms_bm_slot() / g_ms_*_ arrays: only sized for BM in {2,3,4,6,8}
+    //   - matmat_iu4_g64_soa_{gdp6,pair,attn4} and lm_head_argmax_iu4_g64_soa_batch: BM<=8
     static constexpr unsigned max_supported_bm() noexcept { return 8U; }
     static int ms_bm_slot(unsigned BM) {
         switch (BM) {
@@ -2662,6 +2671,8 @@ class FlashFastRunner {
     std::uint16_t *d_pf_c_bf16_ = nullptr;    // [pf_cap, 22528]
     _Float16 *d_pf_x16_ = nullptr;            // [pf_cap, 22528] FP16 x16 tiles (W4A16)
     _Float16 *d_pf_x16_sh_ = nullptr;         // [pf_cap, kHidden] private to stream_sh_
+    _Float16 *d_wmma_decode_x16_ = nullptr;   // [max_supported_bm, max_cols] scratch for WMMA decode
+    std::size_t wmma_decode_x16_cap_ = 0;
     _Float16 *d_pf_moe_z_x16_ = nullptr;      // [pf_cap, kLatent]
     _Float16 *d_pf_moe_h_x16_ = nullptr;      // [pf_cap, kHidden]
     std::uint16_t *d_pf_emb_bf16_ = nullptr;  // [pf_cap, kD]
@@ -2994,6 +3005,20 @@ class FlashFastRunner {
         gpu::check(hipHostMalloc(&h_tp_tmp_, kD * sizeof(float), hipHostMallocMapped | hipHostMallocCoherent));
         gpu::check(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_tp_tmp_), h_tp_tmp_, 0));
         gpu::check(hipHostMalloc(&h_moe_ids_, kTopK * sizeof(unsigned), hipHostMallocMapped | hipHostMallocCoherent));
+        if (wmma_decode_en_) {
+            const std::size_t max_cols = std::max({std::size_t(tp_dense_dim_), std::size_t(tp_sh_dim_), std::size_t(2U * kD)});
+            wmma_decode_x16_cap_ = std::size_t(max_supported_bm()) * max_cols;
+            gpu::check(hipMalloc(&d_wmma_decode_x16_, wmma_decode_x16_cap_ * sizeof(_Float16)));
+        }
+    }
+
+    static bool parse_strict_bool_env(const char *name, bool default_val) {
+        const char *raw = strix::envcfg::text(name);
+        if (raw == nullptr || raw[0] == '\0') return default_val;
+        if (std::strcmp(raw, "1") == 0 || std::strcmp(raw, "true") == 0 || std::strcmp(raw, "on") == 0) return true;
+        if (std::strcmp(raw, "0") == 0 || std::strcmp(raw, "false") == 0 || std::strcmp(raw, "off") == 0) return false;
+        throw std::invalid_argument(std::string(name) + "=" + raw +
+                                    ": expected 0|1|false|true|off|on");
     }
 
   public:
@@ -3019,6 +3044,7 @@ class FlashFastRunner {
           expert_count_(kExperts / world),
           w4a16_en_(strix::envcfg::integer("STRIX_F422_W4A16", 1) != 0),
           wy_en_(strix::envcfg::integer("STRIX_F422_WY", 1) != 0),
+          wmma_decode_en_(parse_strict_bool_env("STRIX_F422_WMMA_DECODE", false)),
           dsa_wmma_en_(strix::envcfg::integer("STRIX_F422_DSA_WMMA", 1) != 0),
           batch_idx_en_(strix::envcfg::integer("STRIX_F422_BATCH_IDX", 1) != 0),
           plan_iu4a4_en_(strix::envcfg::integer("STRIX_F422_PLAN_IU4A4", 0) != 0),
@@ -3061,6 +3087,7 @@ class FlashFastRunner {
         if (40U % world_ != 0 || 32U % world_ != 0 || 22528U % world_ != 0 || kHidden % world_ != 0)
             throw std::invalid_argument("flash_fast: TP dimensions must be divisible by ep_world");
         gdp_heads_ = 40U / world_;
+        gdp_split2_en_ = parse_strict_bool_env("STRIX_F422_GDP_SPLIT2", gdp_heads_ == 20U);
         gdp_h_off_ = rank_ * gdp_heads_;
         gdp_g_dim_ = gdp_heads_ * 64U;
         dsa_q_heads_ = 32U / world_;
@@ -3467,6 +3494,7 @@ class FlashFastRunner {
         (void)hipFree(d_lm_idx_);
         (void)hipFree(d_best_id_);
         (void)hipFree(d_best_val_);
+        if (d_wmma_decode_x16_) (void)hipFree(d_wmma_decode_x16_);
         (void)hipHostFree(h_ep_moe_sh_);
         (void)hipHostFree(h_tp_tmp_);
         (void)hipHostFree(h_moe_ids_);
@@ -3982,8 +4010,15 @@ class FlashFastRunner {
                         flash_wy_fa::gdp_wy_prep_kernel<<<dim3(gdp_heads_, n_chunks), 256, 0, stream_>>>(
                             g.history->p, d_pf_qkv_, g.taps->p, d_pf_beta_, d_pf_decay_,
                             g.a_log->p, g.dt_bias->p, T, -20.0f, 1e-6f, wy_ws_);
-                        flash_wy_fa::gdp_wy_scan_kernel<<<gdp_heads_, 256, 0, stream_>>>(
-                            g.memory->p, g.history->p, d_pf_qkv_, d_pf_gate_, g.o_norm->p, d_pf_y_, T, n_chunks, 1e-5f, wy_ws_);
+                        if (gdp_split2_en_) {
+                            flash_wy_fa::enqueue_gdp_wy_scan_split2(
+                                g.memory->p, g.history->p, d_pf_qkv_, d_pf_gate_, g.o_norm->p, d_pf_y_,
+                                gdp_heads_, T, n_chunks, 1e-5f, wy_ws_, stream_);
+                        } else {
+                            flash_wy_fa::gdp_wy_scan_kernel<<<gdp_heads_, 256, 0, stream_>>>(
+                                g.memory->p, g.history->p, d_pf_qkv_, d_pf_gate_, g.o_norm->p, d_pf_y_,
+                                T, n_chunks, 1e-5f, wy_ws_);
+                        }
                     } else {
                         recurrence_batch_kernel<128, 64, 3, 4><<<gdp_heads_, 256, 0, stream_>>>(
                             g.memory->p, g.history->p, d_pf_qkv_, g.taps->p, d_pf_beta_, d_pf_decay_,
@@ -5108,6 +5143,18 @@ class FlashFastRunner {
             return;
         }
         if (m.fmt == DenseFormat::IU4) {
+            if (wmma_decode_en_ && flash_w4a16::use_wmma_decode(BM) &&
+                (m.cols % 128U) == 0U && (m.rows % 16U) == 0U) {
+                const std::size_t need = std::size_t(BM) * m.cols;
+                if (need > wmma_decode_x16_cap_)
+                    throw std::runtime_error("flash_fast: d_wmma_decode_x16_ scratch too small for BM=" +
+                                             std::to_string(BM) + " cols=" + std::to_string(m.cols));
+                const std::uint8_t *w = m.ptr;
+                const auto *s = reinterpret_cast<const std::uint16_t *>(m.ptr + std::size_t(m.rows) * m.cols / 2U);
+                flash_w4a16::RmIu4View v{w, s, x, y, m.cols, m.rows, m.rows, BM, m.rows, 0U, 0U};
+                flash_w4a16::enqueue_rm_iu4_decode_wmma(v, d_wmma_decode_x16_, stream_, clamp);
+                return;
+            }
             gguf_nano::dispatch_matmat_iu4_g64_soa_hip(m.ptr, x, y, BM, m.cols, m.rows, clamp, stream_);
             return;
         }
