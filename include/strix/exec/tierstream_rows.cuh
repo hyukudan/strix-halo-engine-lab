@@ -289,11 +289,56 @@ class GatedBank {
             // A landing outlives the layers between its prediction and its demand.
             opt.dg_landing_ttl = 4;
             opt.dg_landing_max_queued = ::strix::exec::available_prefetch(opt.dg_landing_blocks, 0, 24);
+            // Resolve TS_DG_DISK_QUEUE_AUTO with opt.weight_dirs set so multi-NVMe
+            // setups (e.g. 3x NVMe -> q=18, staging=18) are properly budgeted before
+            // ts_open instead of being clamped to 8.
+            if (opt.dg_disk_queue == TS_DG_DISK_QUEUE_AUTO && opt.dg_disk_tier &&
+                !dirs.empty() && !opt.pin_planned && seed.pinned.empty()) {
+                constexpr uint64_t kGiB = 1ull << 30;
+                ts_budget_in in{};
+                ts_budget_in_defaults(&in);
+                in.keys = uint32_t(ts_desc_total_units(d));
+                in.slot_bytes = in.unit_bytes = (uint64_t(bytes) + 4095ULL) / 4096ULL * 4096ULL;
+                in.arena_spares = uint32_t(ts_desc_n_layers(d)) * budget.dynamic_slots_per_layer +
+                                  budget.ring_slots;
+                in.host_spares = budget.host_spare_units;
+                in.vram_total_bytes = budget.device_bytes;
+                in.vram_margin_bytes = uint64_t(budget.margin_gib * double(kGiB)) + (1ull << 20);
+                in.ram_total_bytes = budget.host_pinned_bytes;
+                in.max_pinned_bytes = budget.host_pinned_bytes;
+                in.load_staging_bytes = std::max(kGiB / 4, 4 * in.unit_bytes);
+                if (ts_budget_in_dg_library(&in, d, &opt) == TS_OK &&
+                    in.dg_disk_queue >= 2 && in.dg_disk_queue <= 24) {
+                    if (in.dg_disk_queue <= 8) {
+                        opt.dg_disk_queue = in.dg_disk_queue;
+                    } else {
+                        ts_budget_out out{};
+                        out.struct_size = sizeof(out);
+                        if (ts_budget_plan(&in, &out) == TS_OK && !out.refused) {
+                            const auto hot = seed.order();
+                            if (hot.size() == size_t(in.keys) &&
+                                out.resident <= hot.size() &&
+                                out.pinned <= hot.size() - out.resident) {
+                                std::vector<uint8_t> tiers(hot.size(), TS_TIER_DISK);
+                                for (size_t i = 0; i < out.resident; ++i)
+                                    tiers[hot[i]] = TS_TIER_RESIDENT;
+                                for (size_t i = out.resident; i < out.resident + out.pinned; ++i)
+                                    tiers[hot[i]] = TS_TIER_PINNED;
+                                ts_plan *replan = nullptr;
+                                if (ts_plan_from_tiers(d, &budget, tiers.data(), tiers.size(), &replan) == TS_OK) {
+                                    plan.reset(replan);
+                                    p = replan;
+                                    opt.dg_disk_queue = in.dg_disk_queue;
+                                    if (!opt.dg_disk_staging)
+                                        opt.dg_disk_staging = in.staging;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             // TierStream requires dg_disk_queue > 1 with landing blocks (dg_layout.cpp:254).
-            // Clamp TS_DG_DISK_QUEUE_AUTO to 8 here until planner() receives opt.weight_dirs:
-            // planner() runs above before opt.weight_dirs is set (so AUTO is budgeted for
-            // 1 location: q=8, staging=8), and leaving AUTO enabled with multi-location
-            // weight_dirs lets ts_open resolve q=clamp(6*L, 8, 24) and fail TS_E_CAPACITY.
+            // Fall back to 8 if AUTO was not resolved above.
             if (opt.dg_disk_queue == TS_DG_DISK_QUEUE_AUTO || opt.dg_disk_queue < 2)
                 opt.dg_disk_queue = 8;
         }
@@ -374,6 +419,41 @@ class GatedBank {
         checked(ts_dg_enqueue_end(ctx.get(), gate.stream));
         checked(ts_end(ctx.get()));
         local.reset();
+    }
+    // Single-token multi-layer pass (DS41 pattern): open one TierStream token
+    // on `stream` before the layer loop, export/wait each gated layer on the
+    // same stream, and close once at the end of the forward pass.
+    void begin_pass(Queue stream) {
+        Wait wait{*this};
+        auto c = ctx.get();
+        open = true;
+        gate.join_rows();
+        checked(ts_begin(c, nullptr, 0));
+        checked(ts_dg_enqueue_begin(c, stream));
+    }
+    void export_wait_layer(unsigned layer, const int32_t *d_ids, int count, Queue stream) {
+        Wait wait{*this};
+        auto c = ctx.get();
+        g = gated(layer);
+        checked(ts_dg_enqueue_export(c, g, d_ids, count, 0, stream));
+        checked(ts_dg_enqueue_wait(c, g, stream));
+    }
+    void end_pass(Queue stream) {
+        if (!std::exchange(open, false))
+            return;
+        gate.join_rows();
+        checked(ts_dg_enqueue_end(ctx.get(), stream));
+        checked(ts_end(ctx.get()));
+        local.reset();
+        g = -1;
+    }
+    void abort_pass(Queue stream) noexcept {
+        if (!std::exchange(open, false))
+            return;
+        (void)ts_dg_enqueue_end(ctx.get(), stream);
+        (void)ts_end(ctx.get());
+        local.reset();
+        g = -1;
     }
     // Between tokens. Keep the leading ids of a sorted global list on the
     // device without an export, at most limit of them. Returns how many

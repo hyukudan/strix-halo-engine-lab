@@ -432,6 +432,21 @@ __global__ void init_lanes_batch_kernel(const float *__restrict__ emb,
     base[2U * d + j] = v;
 }
 
+__global__ void init_lanes_bf16_batch_kernel(const std::uint16_t *__restrict__ emb,
+                                             float *__restrict__ lanes,
+                                             unsigned d, unsigned T) {
+    const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total = std::size_t(T) * d;
+    if (i >= total) return;
+    const unsigned t = unsigned(i / d);
+    const unsigned j = unsigned(i - std::size_t(t) * d);
+    const float v = __uint_as_float(std::uint32_t(emb[i]) << 16);
+    float *base = lanes + std::size_t(t) * 3U * d;
+    base[j] = v;
+    base[d + j] = v;
+    base[2U * d + j] = v;
+}
+
 // ---------------------------------------------------------------------------
 // Fast coalesced BF16 GEMV (T == 1, RPB=4 warps/block, uint4 = 8 BF16/load)
 // ---------------------------------------------------------------------------
@@ -2545,6 +2560,8 @@ class FlashFastCudaRunner {
 #ifdef STRIX_ROW_TIERSTREAM
     gpu::GatedBank *ts_bank_ = nullptr;
     ts_dg_device_view ts_view_{};
+    bool ts_1pass_enabled_ = true;
+    bool ts_1pass_open_ = false;
     std::unique_ptr<gpu::Buffer<unsigned>> ts_route_view_buf_;
     std::vector<std::vector<int32_t>> ts_last_hot_;
     DevBuf<uint32_t> d_res_mask_;
@@ -2580,6 +2597,11 @@ class FlashFastCudaRunner {
     DevBuf<float> d_arg_val_;
     DevBuf<unsigned> d_arg_idx_, d_arg_out_;
     std::vector<float> h_emb_buf_;
+    const weight::RawTensor *emb_tensor_ = nullptr;
+    weight::MappedBytes emb_map_{};
+    bool emb_mapped_ = false;
+    std::vector<std::uint16_t> h_emb_bf16_;
+    DevBuf<std::uint16_t> d_emb_bf16_;
     std::vector<unsigned> h_route_ids_, h_row_idx_, h_slot_idx_;
     std::vector<unsigned> h_union_, h_hot_;
     std::array<unsigned, kExperts> exp_cnt_{}, exp_off_{}, exp_cur_{};
@@ -3303,31 +3325,44 @@ class FlashFastCudaRunner {
             const unsigned ts_slot = m.slot - ts_slot_offset_;
             const int g = ts_bank_->gated_layer(ts_slot);
             if (T == 1U) {
-                gpu::check(cudaStreamSynchronize(stream_));
-                if (!ts_route_view_buf_)
-                    ts_route_view_buf_ = std::make_unique<gpu::Buffer<unsigned>>(1);
-                gpu::Buffer<unsigned> &route_view_buf = *ts_route_view_buf_;
-                unsigned *const orig_p = route_view_buf.p;
-                const std::size_t orig_n = route_view_buf.n;
-                route_view_buf.p = d_route_ids_.ptr;
-                route_view_buf.n = kTopK;
-                struct RestoreView {
-                    gpu::Buffer<unsigned> &b;
-                    unsigned *p;
-                    std::size_t n;
-                    ~RestoreView() { b.p = p; b.n = n; }
-                } restore_guard{route_view_buf, orig_p, orig_n};
-                ts_bank_->begin(ts_slot, route_view_buf, {}, 1U);
-                const dim3 g1((kHidden + 3U) / 4U, kTopK);
-                mxfp4_w1_routed_ts_kernel<<<g1, 128, 0, stream_>>>(
-                    ts_view_, g, d_route_ids_.ptr, d_z_.ptr, d_act_slots_.ptr, kClamp);
-                const dim3 g2((kLatent + 7U) / 8U, kTopK);
-                mxfp4_w2_routed_ts_kernel<<<g2, 256, 0, stream_>>>(
-                    ts_view_, g, d_route_ids_.ptr, d_act_slots_.ptr, d_y_slots_.ptr);
-                reduce_routed_slots_kernel<<<(kLatent + 255U) / 256U, 256, 0, stream_>>>(
-                    d_y_slots_.ptr, d_wts_.ptr, d_mixed_.ptr, kRoutedScale);
-                gpu::check(cudaStreamSynchronize(stream_));
-                ts_bank_->end();
+                if (ts_1pass_open_) {
+                    ts_bank_->export_wait_layer(
+                        ts_slot, reinterpret_cast<const int32_t *>(d_route_ids_.ptr), int(kTopK), stream_);
+                    const dim3 g1((kHidden + 3U) / 4U, kTopK);
+                    mxfp4_w1_routed_ts_kernel<<<g1, 128, 0, stream_>>>(
+                        ts_view_, g, d_route_ids_.ptr, d_z_.ptr, d_act_slots_.ptr, kClamp);
+                    const dim3 g2((kLatent + 7U) / 8U, kTopK);
+                    mxfp4_w2_routed_ts_kernel<<<g2, 256, 0, stream_>>>(
+                        ts_view_, g, d_route_ids_.ptr, d_act_slots_.ptr, d_y_slots_.ptr);
+                    reduce_routed_slots_kernel<<<(kLatent + 255U) / 256U, 256, 0, stream_>>>(
+                        d_y_slots_.ptr, d_wts_.ptr, d_mixed_.ptr, kRoutedScale);
+                } else {
+                    gpu::check(cudaStreamSynchronize(stream_));
+                    if (!ts_route_view_buf_)
+                        ts_route_view_buf_ = std::make_unique<gpu::Buffer<unsigned>>(1);
+                    gpu::Buffer<unsigned> &route_view_buf = *ts_route_view_buf_;
+                    unsigned *const orig_p = route_view_buf.p;
+                    const std::size_t orig_n = route_view_buf.n;
+                    route_view_buf.p = d_route_ids_.ptr;
+                    route_view_buf.n = kTopK;
+                    struct RestoreView {
+                        gpu::Buffer<unsigned> &b;
+                        unsigned *p;
+                        std::size_t n;
+                        ~RestoreView() { b.p = p; b.n = n; }
+                    } restore_guard{route_view_buf, orig_p, orig_n};
+                    ts_bank_->begin(ts_slot, route_view_buf, {}, 1U);
+                    const dim3 g1((kHidden + 3U) / 4U, kTopK);
+                    mxfp4_w1_routed_ts_kernel<<<g1, 128, 0, stream_>>>(
+                        ts_view_, g, d_route_ids_.ptr, d_z_.ptr, d_act_slots_.ptr, kClamp);
+                    const dim3 g2((kLatent + 7U) / 8U, kTopK);
+                    mxfp4_w2_routed_ts_kernel<<<g2, 256, 0, stream_>>>(
+                        ts_view_, g, d_route_ids_.ptr, d_act_slots_.ptr, d_y_slots_.ptr);
+                    reduce_routed_slots_kernel<<<(kLatent + 255U) / 256U, 256, 0, stream_>>>(
+                        d_y_slots_.ptr, d_wts_.ptr, d_mixed_.ptr, kRoutedScale);
+                    gpu::check(cudaStreamSynchronize(stream_));
+                    ts_bank_->end();
+                }
             } else {
                 // Batched prefill / MTP verify: route + residency hit/miss split + landing prefetch,
                 // then hit-first execution before holding only Host/File misses.
@@ -3356,14 +3391,55 @@ class FlashFastCudaRunner {
         ensure_scratch(T);
         last_row_ = T > 0 ? (T - 1U) : 0U;
         const auto te0 = std::chrono::steady_clock::now();
-        for (unsigned t = 0; t < T; ++t) {
-            auto emb = w_.embedding("tok_embeddings.weight", kVocab, kD, ids[t]);
-            std::copy_n(emb.data(), kD, h_emb_buf_.data() + std::size_t(t) * kD);
+        h_emb_bf16_.resize(std::size_t(T) * kD);
+        const std::size_t row_bytes = std::size_t(kD) * sizeof(std::uint16_t);
+        if (emb_mapped_) {
+            const auto *base = reinterpret_cast<const std::uint8_t *>(emb_map_.bytes.data());
+            for (unsigned t = 0; t < T; ++t) {
+                const unsigned id = ids[t];
+                if (id >= kVocab)
+                    throw std::out_of_range("tok_embeddings.weight");
+                std::memcpy(h_emb_bf16_.data() + std::size_t(t) * kD,
+                            base + std::size_t(id) * row_bytes, row_bytes);
+            }
+        } else {
+            for (unsigned t = 0; t < T; ++t) {
+                const unsigned id = ids[t];
+                if (id >= kVocab)
+                    throw std::out_of_range("tok_embeddings.weight");
+                weight::Slice sl;
+                weight::check_read(weight::subslice(
+                    emb_tensor_->payload, {std::uint64_t(id) * row_bytes, row_bytes}, sl));
+                weight::check_read(weight::read_slice(
+                    sl, std::as_writable_bytes(std::span<std::uint16_t>(
+                            h_emb_bf16_.data() + std::size_t(t) * kD, kD))));
+            }
         }
-        d_emb_.upload(h_emb_buf_.data(), std::size_t(T) * kD, stream_);
-        init_lanes_batch_kernel<<<(std::size_t(T) * kD + 255U) / 256U, 256, 0, stream_>>>(
-            d_emb_.ptr, d_lanes_.ptr, kD, T);
+        d_emb_bf16_.ensure(std::size_t(T) * kD);
+        d_emb_bf16_.upload(h_emb_bf16_.data(), std::size_t(T) * kD, stream_);
+        init_lanes_bf16_batch_kernel<<<(std::size_t(T) * kD + 255U) / 256U, 256, 0, stream_>>>(
+            d_emb_bf16_.ptr, d_lanes_.ptr, kD, T);
         prof_emb_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - te0).count();
+
+#ifdef STRIX_ROW_TIERSTREAM
+        struct TsPassGuard {
+            gpu::GatedBank *bank = nullptr;
+            cudaStream_t stream = nullptr;
+            bool *flag = nullptr;
+            bool committed = false;
+            ~TsPassGuard() {
+                if (!committed && bank && flag && *flag) {
+                    *flag = false;
+                    bank->abort_pass(stream);
+                }
+            }
+        } ts_pass_guard{};
+        if (ts_bank_ && ts_1pass_enabled_ && T == 1U) {
+            ts_bank_->begin_pass(stream_);
+            ts_1pass_open_ = true;
+            ts_pass_guard = {ts_bank_, stream_, &ts_1pass_open_, false};
+        }
+#endif
 
         for (unsigned l = 0; l < layers_.size(); ++l) {
             auto &L = layers_[l];
@@ -3475,6 +3551,13 @@ class FlashFastCudaRunner {
         wide_read_batch_kernel<<<(std::size_t(T) * kD + 255U) / 256U, 256, 0, stream_>>>(
             d_lanes_.ptr, d_x_.ptr, final_read_, kD, T);
         do_norm(d_x_.ptr, d_h_final_.ptr, final_norm_, nullptr, kD, T, 1e-5f);
+#ifdef STRIX_ROW_TIERSTREAM
+        if (ts_1pass_open_) {
+            ts_pass_guard.committed = true;
+            ts_1pass_open_ = false;
+            ts_bank_->end_pass(stream_);
+        }
+#endif
         prof_dense_s_ = prof_emb_s_ + prof_gdp_s_ + prof_dsa_s_ + prof_ffn_s_ + prof_moe_proj_s_;
     }
 
@@ -3501,6 +3584,15 @@ class FlashFastCudaRunner {
                                 dense_iu4_);
         if (head_inherited && head_iu4_)
             std::cerr << "[flash-cuda] head_fmt=auto inherited iu4 from dense_fmt=iu4 (pass --head-fmt bf16 to keep BF16 head)\n";
+#ifdef STRIX_ROW_TIERSTREAM
+        if (const char *v = std::getenv("STRIX_F422_TS_1PASS"))
+            ts_1pass_enabled_ = (v[0] != '0');
+#endif
+        emb_tensor_ = &w_.require("tok_embeddings.weight", {kVocab, kD}, "BF16");
+        if (emb_tensor_->payload.source) {
+            const auto ms = emb_tensor_->payload.source->map(emb_tensor_->payload.range, emb_map_);
+            emb_mapped_ = static_cast<bool>(ms) && emb_map_.bytes.size() == emb_tensor_->payload.range.bytes;
+        }
 
         layers_.resize(pattern_.size());
         unsigned slot = 0;
