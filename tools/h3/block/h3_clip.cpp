@@ -143,7 +143,7 @@ void usage() {
         "               FAST-class: preset strength / steps from the identity, Euler simple; file from H3_MODELS by default)\n"
         "              [--fbc 0.08 | --fbc-observe]\n"
         "              [--sparse 0.75 [--sparse-dense-layers 39-42] [--sparse-dense-calls 3] [--sparse-kv full|pruned]]\n"
-        "              [--fast-vae [--fast-vae-weights F] [--fast-vae-shard off|temporal]] (h3-vae-fast24-v1, FAST-class; temporal default for --world 2)\n"
+        "              [--fast-vae [--fast-vae-weights F] [--fast-vae-shard off|temporal]] (h3-vae-fast24-v1, FAST-class)\n"
         "              [--decode-only LATENT_DIR (1 node)]\n"
         "              [--dump-velocity] (per step: <out>/velocity/step_NN_{video,audio}_neg_v_bf16.bin + index.txt)\n"
         "              [--dit single|dist] [--world 1|2 --rank R --transport usb4auto|usb4gpu|usb4-host|emulate] [--vae-shift 1]\n"

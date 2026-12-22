@@ -64,7 +64,7 @@ int main() {
         }, "explicit coherent on 1 node throws");
     }
 
-    // 4. Default 2-node run keeps coherent=true and enables fast_shard when --fast-vae is set.
+    // 4. Default 2-node run keeps coherent=true and keeps fast_shard opt-in (off) by default.
     {
         dst::PairOptions p;
         bool fast_shard = false;
@@ -72,13 +72,19 @@ int main() {
                                        /*prune_sparse_kv=*/false, /*fast_vae=*/true,
                                        fast_shard, /*fast_shard_explicit=*/false);
         check(p.coherent, "2-node default keeps coherent");
-        check(fast_shard, "2-node --fast-vae enables fast_shard by default");
+        check(!fast_shard, "2-node --fast-vae keeps fast_shard opt-in by default");
     }
 
-    // 5. Explicit --fast-vae-shard off opts out on 2 nodes.
+    // 5. Explicit --fast-vae-shard temporal enables sharding on 2 nodes; off keeps it off.
     {
         dst::PairOptions p;
-        bool fast_shard = false;
+        bool fast_shard = true;
+        dst::resolve_clip_pair_options(p, /*world=*/2, /*staging_explicit=*/false,
+                                       /*prune_sparse_kv=*/false, /*fast_vae=*/true,
+                                       fast_shard, /*fast_shard_explicit=*/true);
+        check(fast_shard, "2-node --fast-vae-shard temporal enables sharding");
+
+        fast_shard = false;
         dst::resolve_clip_pair_options(p, /*world=*/2, /*staging_explicit=*/false,
                                        /*prune_sparse_kv=*/false, /*fast_vae=*/true,
                                        fast_shard, /*fast_shard_explicit=*/true);
@@ -96,12 +102,17 @@ int main() {
         }, "temporal shard on 1 node throws");
     }
 
-    // 7. --pair-kv-fmt i8/i4 parse and reject --sparse-kv pruned.
+    // 7. --pair-kv-fmt i8/i4 parse, reject --world 1, and reject --sparse-kv pruned.
     {
         dst::PairOptions p;
         p.kv("i8");
         check(p.kv_fmt == dst::KvFmt::i8, "kv_fmt parses i8");
         bool fast_shard = false;
+        check_throws([&] {
+            dst::resolve_clip_pair_options(p, /*world=*/1, /*staging_explicit=*/false,
+                                           /*prune_sparse_kv=*/false, /*fast_vae=*/false,
+                                           fast_shard, /*fast_shard_explicit=*/false);
+        }, "kv_fmt i8 on 1 node throws");
         dst::resolve_clip_pair_options(p, /*world=*/2, /*staging_explicit=*/false,
                                        /*prune_sparse_kv=*/false, /*fast_vae=*/false,
                                        fast_shard, /*fast_shard_explicit=*/false);
@@ -113,6 +124,11 @@ int main() {
 
         p.kv("i4");
         check(p.kv_fmt == dst::KvFmt::i4, "kv_fmt parses i4");
+        check_throws([&] {
+            dst::resolve_clip_pair_options(p, /*world=*/1, /*staging_explicit=*/false,
+                                           /*prune_sparse_kv=*/false, /*fast_vae=*/false,
+                                           fast_shard, /*fast_shard_explicit=*/false);
+        }, "kv_fmt i4 on 1 node throws");
         check_throws([&] { p.kv("fp8"); }, "invalid kv_fmt throws");
     }
 

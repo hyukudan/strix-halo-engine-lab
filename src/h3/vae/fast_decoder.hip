@@ -247,7 +247,7 @@ GpuDecoder::GpuDecoder(const std::string& weights) {
     // On exceptions, drain the queue before destroying its destinations.
     std::unique_ptr<core::HipWeightUploader> uploader;
     std::unique_ptr<core::WeightLoadQueue> queue;
-    if (strix::envcfg::flag("STRIX_H3_VAE_UPLOAD_BATCH", true)) {
+    if (strix::envcfg::flag("STRIX_H3_VAE_UPLOAD_BATCH", false)) {
         uploader = std::make_unique<core::HipWeightUploader>();
         queue = std::make_unique<core::WeightLoadQueue>(*uploader, core::WeightLoadOptions{});
     }
@@ -425,7 +425,7 @@ std::vector<float> GpuDecoder::decode_impl(const H16& z_norm, int T, int H, int 
         // for T >= 2; allocate a temporary device output buffer when opted in.
         const auto finish = [&]<class Pixel>(std::vector<Pixel>& result) {
             const auto n = 3 * shape.plane() * shape.frames;
-            auto* dst = (!shard || sizeof(Pixel) == 1) ? reinterpret_cast<Pixel*>(q) : sc.get<Pixel>(n);
+            auto* dst = !shard ? reinterpret_cast<Pixel*>(q) : sc.get<Pixel>(n);
             STRIX_HIP_LAUNCH(Rdna3Layout, ::strix::vision::patch_output_kernel<<<
                 dim3(unsigned((shape.plane() + 1023) / 1024), shape.frames), 256, 0, st>>>(pr, shape, dst));
             ck(hipGetLastError(), "finalize");
