@@ -1355,9 +1355,16 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
                 std::fprintf(stderr, "ds41 decode half-sum chunks: requested=%u effective=%u\n", requested_chunks,
                              m.half_sum_chunks);
         }
-        // STRIX_DS41_DECODE_WIRE=fp32|bf16 (default fp32, exact; bf16 = FAST opt-in via shared xport codec).
+        // STRIX_DS41_DECODE_WIRE=fp32|bf16 (default fp32, exact; bf16 = FAST/TURBO opt-in via shared xport codec).
         {
-            const auto local_fmt = parse_ds41_decode_wire(::strix::envcfg::lookup_unrecorded("STRIX_DS41_DECODE_WIRE"));
+            const char* tier_raw = ::strix::envcfg::lookup_unrecorded("STRIX_PROFILE");
+            const profile::Name tier =
+                (tier_raw != nullptr && *tier_raw != '\0') ? profile::parse(tier_raw) : profile::Name::standard;
+            const char* baseline_raw = ::strix::envcfg::lookup_unrecorded("STRIX_DS41_BASELINE");
+            const bool baseline =
+                baseline_raw != nullptr && *baseline_raw != '\0' && std::string_view(baseline_raw) != "0";
+            const auto local_fmt =
+                parse_ds41_decode_wire(::strix::envcfg::lookup_unrecorded("STRIX_DS41_DECODE_WIRE"), tier, baseline);
             const auto local_word = static_cast<std::uint32_t>(local_fmt);
             std::uint32_t peer_word = 0;
             options.communicator->exchange_host(
@@ -1384,7 +1391,13 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
             if (!m.logits_host.empty()) m.run_ahead_logits = Pinned<float>(m.logits_host.size());
         }
     } else {
-        (void)parse_ds41_decode_wire(::strix::envcfg::lookup_unrecorded("STRIX_DS41_DECODE_WIRE"));
+        const char* tier_raw = ::strix::envcfg::lookup_unrecorded("STRIX_PROFILE");
+        const profile::Name tier =
+            (tier_raw != nullptr && *tier_raw != '\0') ? profile::parse(tier_raw) : profile::Name::standard;
+        const char* baseline_raw = ::strix::envcfg::lookup_unrecorded("STRIX_DS41_BASELINE");
+        const bool baseline =
+            baseline_raw != nullptr && *baseline_raw != '\0' && std::string_view(baseline_raw) != "0";
+        (void)parse_ds41_decode_wire(::strix::envcfg::lookup_unrecorded("STRIX_DS41_DECODE_WIRE"), tier, baseline);
     }
     // Local file reads can release uploads independently of transport run-ahead.
     if (m.engram_async && m.engram_reader && (!m.engram_from_lead || options.rank == 0U))

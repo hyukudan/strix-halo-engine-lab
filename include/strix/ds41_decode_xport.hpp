@@ -42,8 +42,14 @@ inline constexpr lever::Decl decode_xport_lever{
 // falling off at R >= 52.
 inline constexpr std::size_t kMinDecodeChannelCapacity = std::size_t{1} << 20U;
 
-[[nodiscard]] inline std::size_t decode_channel_capacity_bytes(std::uint32_t max_rows, std::uint32_t hidden) noexcept {
-    const std::size_t full = std::size_t{max_rows} * hidden * sizeof(float);
+[[nodiscard]] inline std::size_t decode_channel_capacity_bytes(std::size_t max_rows, std::size_t hidden) {
+    constexpr std::uint64_t kMax = static_cast<std::uint64_t>(~std::size_t{0});
+    const std::uint64_t r = static_cast<std::uint64_t>(max_rows);
+    const std::uint64_t h = static_cast<std::uint64_t>(hidden);
+    if (h != 0 && r > kMax / h) throw std::overflow_error("deepseek41 decode channel capacity overflow");
+    const std::uint64_t elems = r * h;
+    if (elems > kMax / sizeof(float)) throw std::overflow_error("deepseek41 decode channel capacity overflow");
+    const std::size_t full = static_cast<std::size_t>(elems * sizeof(float));
     return full > kMinDecodeChannelCapacity ? full : kMinDecodeChannelCapacity;
 }
 

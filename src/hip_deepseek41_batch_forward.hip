@@ -556,7 +556,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         prefill_xport::Exchange::Options opt;
         opt.rank = m.options.rank;
         opt.stream = st;
-        opt.capacity = m.decode_channel_capacity;  // >= 1 MiB floor (R <= 51), sized from W * H * 4 above it
+        opt.capacity = m.decode_channel_capacity;  // slot follows W (configured max_rows), not live R; floor 1 MiB
         opt.depth = 4;                         // two layers of o_b + half-sum exchanges in flight
         opt.zero_copy = true;                  // zero-copy slots on a transport that offers them (RDMA)
         opt.eager_bytes = m.decode_eager ? opt.capacity : 0U;  // xport-decode-eager: latency-bound frames, same bits
@@ -1559,6 +1559,8 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                     v.codes = m.site_codes.p;
                     v.deltas = m.site_deltas.p;
                     if (const std::uint32_t ob_k = ob_split(H); ob_k > 1U) {
+                        if (m.decode_pair_join.packed())
+                            throw std::invalid_argument("STRIX_DS41_DECODE_WIRE=bf16 does not support STRIX_DS41_OB_SPLIT > 1");
                         const std::uint32_t ob_c = H / ob_k;
                         const std::size_t ob_chunk = std::size_t{R} * ob_c;
                         const auto product = [&](std::uint32_t k) {
