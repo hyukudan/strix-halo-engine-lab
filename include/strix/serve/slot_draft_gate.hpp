@@ -66,13 +66,19 @@ struct SlotDraftSourceStats {
         return prefix_observations >= std::max<std::uint32_t>(1U, warmup_samples);
     }
 
-    // Updates expected_prefix_tokens only when the sample is uncensored (accepted_tokens < depth).
-    // Returns true if the sample was recorded, false if skipped (non-finite, depth == 0, or right-censored).
+    // Updates expected_prefix_tokens with depth-aware censoring handling.
+    // Skips non-finite samples and depth == 0 (returning false).
+    // For right-censored samples (accepted_tokens >= depth), records
+    // max(expected_prefix_tokens, depth) as a lower bound so high-acceptance
+    // lanes do not suffer downward survivor bias. Callers should still skip
+    // 1-row re-probe hits so they do not pull down prefix estimates.
     bool observe_prefix_with_depth(double accepted_tokens, std::uint32_t depth, double ewma_alpha) noexcept {
-        if (depth == 0U || !std::isfinite(accepted_tokens) || accepted_tokens >= static_cast<double>(depth)) {
-            return false;
-        }
-        observe_prefix(accepted_tokens, ewma_alpha);
+        if (depth == 0U || !std::isfinite(accepted_tokens)) return false;
+        const double floor_est = std::isfinite(expected_prefix_tokens) ? expected_prefix_tokens : 0.0;
+        const double sample = accepted_tokens >= static_cast<double>(depth)
+            ? std::max(floor_est, static_cast<double>(depth))
+            : accepted_tokens;
+        observe_prefix(sample, ewma_alpha);
         return true;
     }
 
@@ -194,14 +200,20 @@ struct SlotDraftGateState {
         source_stats(src).observe_prefix(accepted_tokens, cfg.ewma_alpha);
     }
 
-    // Updates expected_prefix_tokens only when the sample is uncensored (accepted_tokens < depth).
-    // Returns true if the sample was recorded, false if skipped (non-finite, depth == 0, or right-censored).
+    // Updates expected_prefix_tokens with depth-aware censoring handling.
+    // Skips non-finite samples and depth == 0 (returning false).
+    // For right-censored samples (accepted_tokens >= depth), records
+    // max(expected_prefix_tokens, depth) as a lower bound so high-acceptance
+    // lanes do not suffer downward survivor bias. Callers should still skip
+    // 1-row re-probe hits so they do not pull down prefix estimates.
     bool observe_prefix_with_depth(double accepted_tokens, std::uint32_t depth,
                                    const SlotDraftGateConfig& cfg) noexcept {
-        if (depth == 0U || !std::isfinite(accepted_tokens) || accepted_tokens >= static_cast<double>(depth)) {
-            return false;
-        }
-        observe_prefix(accepted_tokens, cfg);
+        if (depth == 0U || !std::isfinite(accepted_tokens)) return false;
+        const double floor_est = std::isfinite(expected_prefix_tokens) ? expected_prefix_tokens : 0.0;
+        const double sample = accepted_tokens >= static_cast<double>(depth)
+            ? std::max(floor_est, static_cast<double>(depth))
+            : accepted_tokens;
+        observe_prefix(sample, cfg);
         return true;
     }
 
@@ -366,7 +378,8 @@ public:
     // Marks at most one due gated lane per round in `reprobes` (set to 1) so burst cohorts never spike together.
     // Note: admitted prefix lanes have rooms[k] clamped to planned_rows = ceil(expected_prefix_tokens) to keep
     // cost/credit consistent. Callers feeding verified draft lengths back should use observe_prefix_with_depth()
-    // (skipping right-censored samples where accepted == depth) or explore planned_rows + 1 to avoid downward bias.
+    // (which floors right-censored samples at max(expected_prefix_tokens, depth) instead of dropping them)
+    // and skip 1-row re-probe hits, or explore planned_rows + 1 to avoid downward bias.
     SlotDraftGateResult apply(const SlotDraftGateConfig& cfg, std::uint32_t lanes,
                               std::span<std::uint32_t> rooms, std::span<SlotDraftGateState* const> states,
                               const SlotDraftGatePrice& price, std::span<std::uint8_t> reprobes) {
@@ -388,13 +401,14 @@ public:
         const double plain_rate = static_cast<double>(lanes) / price.plain_cost;
         if (!std::isfinite(plain_rate)) return result;
         // +Inf margin gates all settled lanes; NaN fails closed (gates all);
+        // huge finite margins that overflow required_rate also gate all (matching +Inf);
         // -Inf is consistent with negative finite margins (clamped to 0.0).
-        const bool gate_all = std::isnan(cfg.margin) ||
-                              (std::isinf(cfg.margin) && cfg.margin > 0.0);
-        const double required_rate = gate_all
+        const double raw_required_rate = (std::isnan(cfg.margin) ||
+                                          (std::isinf(cfg.margin) && cfg.margin > 0.0))
             ? std::numeric_limits<double>::infinity()
             : plain_rate * (1.0 + std::max(0.0, cfg.margin));
-        if (!gate_all && !std::isfinite(required_rate)) return result;
+        const bool gate_all = !std::isfinite(raw_required_rate);
+        const double required_rate = gate_all ? std::numeric_limits<double>::infinity() : raw_required_rate;
 
         if (!cfg.source_aware) {
             settled_.clear();

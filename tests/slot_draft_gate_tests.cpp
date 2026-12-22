@@ -492,6 +492,14 @@ void test_numeric_safety() {
         std::vector<std::uint8_t> rep_neg(8U, 0U);
         const auto res_neg = gate.apply(neginf_margin, 8U, r_neg, ptrs_of(s_multi), price, rep_neg, srcs);
         check(res_neg.admitted > 0U, "-Inf margin clamps to 0.0 and admits profitable lanes");
+        // Huge finite margin overflowing required_rate also gates all (matching +Inf).
+        SlotDraftGateConfig huge_margin = cfg_source;
+        huge_margin.margin = std::numeric_limits<double>::max();
+        std::vector<std::uint32_t> r_huge(8U, 4U);
+        std::vector<std::uint8_t> rep_huge(8U, 0U);
+        const auto res_huge = gate.apply(huge_margin, 8U, r_huge, ptrs_of(s_multi), price, rep_huge, srcs);
+        check(res_huge.admitted == 0U && res_huge.gated == 8U,
+              "huge finite margin overflowing required_rate gates all lanes");
     }
 
     // SlotDraftGateState::observe saturates cleanly at UINT32_MAX (no wrap / div-by-zero).
@@ -515,27 +523,81 @@ void test_observe_prefix_with_depth() {
           "observe_prefix_with_depth skips depth == 0");
     check(!st.observe_prefix_with_depth(std::numeric_limits<double>::quiet_NaN(), 4U, cfg_legacy),
           "observe_prefix_with_depth skips NaN");
-    check(!st.observe_prefix_with_depth(3.0, 3U, cfg_legacy),
-          "observe_prefix_with_depth skips right-censored sample (accepted == depth)");
-    check(!st.observe_prefix_with_depth(4.0, 3U, cfg_legacy),
-          "observe_prefix_with_depth skips sample exceeding depth");
+    check(!st.observe_prefix_with_depth(std::numeric_limits<double>::infinity(), 4U, cfg_legacy),
+          "observe_prefix_with_depth skips Inf");
     check(st.prefix_observations == 0U && st.expected_prefix_tokens == 0.0,
           "skipped samples leave prefix stats untouched");
 
-    check(st.observe_prefix_with_depth(2.0, 3U, cfg_legacy),
+    // Right-censored sample (accepted >= depth) records max(expected_prefix_tokens, depth) instead of dropping.
+    check(st.observe_prefix_with_depth(3.0, 3U, cfg_legacy),
+          "observe_prefix_with_depth records right-censored sample (accepted == depth)");
+    check(st.prefix_observations == 1U && std::fabs(st.expected_prefix_tokens - 3.0) < 1e-12,
+          "right-censored sample initializes estimate to depth");
+
+    // When current estimate > depth, right-censored sample floors at current estimate (no downward pull).
+    st.expected_prefix_tokens = 3.5;
+    st.prefix_observations = 10U;
+    check(st.observe_prefix_with_depth(2.0, 2U, cfg_legacy),
+          "observe_prefix_with_depth records right-censored sample when est > depth");
+    check(st.prefix_observations == 11U && std::fabs(st.expected_prefix_tokens - 3.5) < 1e-12,
+          "right-censored sample does not pull estimate below current value");
+
+    // Uncensored sample updates normally.
+    SlotDraftGateState unc;
+    check(unc.observe_prefix_with_depth(2.0, 3U, cfg_legacy),
           "observe_prefix_with_depth records uncensored sample (accepted < depth)");
-    check(st.prefix_observations == 1U && std::fabs(st.expected_prefix_tokens - 2.0) < 1e-12,
+    check(unc.prefix_observations == 1U && std::fabs(unc.expected_prefix_tokens - 2.0) < 1e-12,
           "uncensored sample updates prefix estimate");
 
     // Source-aware overload isolates lookup vs device_draft.
     SlotDraftGateState src_st;
-    check(!src_st.observe_prefix_with_depth(4.0, 4U, cfg_source, SlotDraftSource::lookup),
-          "source-aware observe_prefix_with_depth skips censored lookup sample");
-    check(src_st.observe_prefix_with_depth(2.5, 4U, cfg_source, SlotDraftSource::lookup),
-          "source-aware observe_prefix_with_depth records uncensored lookup sample");
+    check(src_st.observe_prefix_with_depth(4.0, 4U, cfg_source, SlotDraftSource::lookup),
+          "source-aware observe_prefix_with_depth records censored lookup sample as lower bound");
     check(src_st.lookup.prefix_observations == 1U && src_st.device_draft.prefix_observations == 0U &&
-              std::fabs(src_st.lookup.expected_prefix_tokens - 2.5) < 1e-12,
+              std::fabs(src_st.lookup.expected_prefix_tokens - 4.0) < 1e-12,
           "source-aware observe_prefix_with_depth updates only targeted source");
+
+    // Closed-loop test: a 90%-per-token acceptance lane at room=4 MUST stay admitted across 100 rounds
+    // (dropping censored samples would collapse it to 0 and gate it).
+    {
+        SlotDraftGatePrice price;
+        price.plain_cost = 100.0;
+        price.extra_row_cost = 10.0;
+        price.draft_fixed_cost = 0.0;
+        price.draft_slot_cost = 0.0;
+        // plain_rate = 4/100 = 0.04, required_rate = 0.0408.
+        // At depth=4 with 90% per-token acceptance, E[accepted] ~= 3.10 -> 3.10 / 40 = 0.0775 >> 0.0408.
+
+        std::vector<SlotDraftGateState> states(4U);
+        for (auto& s : states) {
+            s.observations = 10U;
+            s.ewma = 0.90;
+            s.prefix_observations = 10U;
+            s.expected_prefix_tokens = 3.10;
+        }
+        SlotDraftGate gate;
+        // Deterministic 10-round pattern (~90% per-token acceptance at depth 4, interleaved):
+        // Under the old drop-censored behavior this collapses to ~0.30 and gets gated;
+        // flooring right-censored samples at max(expected_prefix_tokens, depth) keeps it admitted > 2.0.
+        constexpr std::uint32_t kUncensored[10] = {4U, 4U, 3U, 4U, 4U, 2U, 4U, 4U, 4U, 0U};
+        bool stayed_admitted = true;
+        for (std::size_t round = 0U; round < 100U; ++round) {
+            std::vector<std::uint32_t> rooms(4U, 4U);
+            std::vector<std::uint8_t> reprobes(4U, 0U);
+            const auto res = gate.apply(cfg_legacy, 4U, rooms, ptrs_of(states), price, reprobes);
+            if (res.admitted != 4U) {
+                stayed_admitted = false;
+                break;
+            }
+            const std::uint32_t raw_acc = kUncensored[round % 10U];
+            for (std::size_t i = 0U; i < 4U; ++i) {
+                const std::uint32_t observed = std::min(raw_acc, rooms[i]);
+                states[i].observe_prefix_with_depth(static_cast<double>(observed), rooms[i], cfg_legacy);
+            }
+        }
+        check(stayed_admitted && states[0].expected_prefix_tokens > 2.0,
+              "closed-loop 90%-acceptance lane at room=4 stays admitted under observe_prefix_with_depth");
+    }
 }
 
 void test_reprobe_hit_resets_prefix() {
