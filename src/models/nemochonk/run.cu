@@ -1086,15 +1086,16 @@ int main(int argc, char **argv) try {
         const unsigned world = paired ? 2U : 1U;
         const unsigned rank = paired ? unsigned(pair_rank) : 0U;
         if (!use_ragged && !no_ragged && (world == 1U || (vram > 0.0 && vram < 100.0))) {
-            use_ragged = true;
-            std::cerr << "flash_fast: auto-enabling --ragged-compact (layers=" << ragged_layers
-                      << ") for memory budget (disable with --no-ragged-compact)\n";
+            std::cerr << "flash_fast: note: memory budget may benefit from --ragged-compact"
+                      << " (layers=" << ragged_layers
+                      << "); keeping opt-in because compact W2 changes reduction order\n";
         }
         const unsigned rl = use_ragged ? ragged_layers : 0U;
         const auto dfmt = flash_fast::parse_dense_format(dense_fmt_str);
         const auto hfmt = flash_fast::parse_head_format(head_fmt_str, dfmt);
 
-        const unsigned mtp_k = (!target_only && depth_set) ? std::min<unsigned>(depth, 3U) : 0U;
+        const unsigned requested_mtp_k = (!target_only && depth_set) ? depth : 0U;
+        const unsigned mtp_k = std::min<unsigned>(requested_mtp_k, 3U);
         if (concurrency > flash_fast::FlashFastRunner::max_supported_bm()) {
             throw std::invalid_argument(
                 "--concurrency " + std::to_string(concurrency) +
@@ -1208,8 +1209,8 @@ int main(int argc, char **argv) try {
             ? ((concurrency == 2U) ? std::min<unsigned>(mtp_k, 2U)
                                    : (concurrency == 4U ? std::min<unsigned>(mtp_k, 1U) : 0U))
             : mtp_k;
-        if (eff_mtp_k != mtp_k) {
-            std::cerr << "flash_fast: clamping MTP K from requested " << mtp_k
+        if (eff_mtp_k != requested_mtp_k) {
+            std::cerr << "flash_fast: clamping MTP K from requested " << requested_mtp_k
                       << " to effective " << eff_mtp_k
                       << " for concurrency=" << concurrency << "\n";
         }
