@@ -2382,11 +2382,15 @@ class FlashFastCudaRunner {
         return v == "iu4" || v == "IU4" || v == "q4";
     }
     static bool resolve_iu4(const char *env_name, const std::string &cli_val, bool fallback) {
+        const auto parse = [&](const std::string &val, const char *src) {
+            if (val == "iu4" || val == "IU4" || val == "q4") return true;
+            if (val == "bf16" || val == "BF16") return false;
+            throw std::invalid_argument(std::string("unsupported CUDA format for ") + src + ": " + val +
+                                        " (supported: bf16, iu4)");
+        };
         const char *v = std::getenv(env_name);
-        if (v && *v)
-            return std::strcmp(v, "iu4") == 0 || std::strcmp(v, "IU4") == 0 || std::strcmp(v, "q4") == 0;
-        if (!cli_val.empty())
-            return str_is_iu4(cli_val);
+        if (v && *v) return parse(v, env_name);
+        if (!cli_val.empty()) return parse(cli_val, env_name);
         return fallback;
     }
 
@@ -3402,12 +3406,17 @@ class FlashFastCudaRunner {
         do_norm(d_lanes_.ptr, d_x_.ptr, mtp_->attn_norm, nullptr, kD, 1U, 1e-5f);
         linear_proj(d.wk, d_x_.ptr, d_k_.ptr, 1U);
         linear_proj(d.wv, d_x_.ptr, d_v_.ptr, 1U);
-        linear_proj(d.idx_wk, d_x_.ptr, d_ik_.ptr, 1U);
-        do_norm(d_ik_.ptr, d_ik_.ptr, d.idx_k_norm_w, &d.idx_k_norm_b, kDsaIdxDim, 1U, 1e-6f);
-        dsa_append_kv_e4m3_kernel<<<1U, 32, 0, stream_>>>(
-            d_k_.ptr, d_v_.ptr, d_ik_.ptr,
-            d.kv.ptr, d.kv_scales.ptr, d.idx_keys.ptr, d.idx_scales.ptr,
-            pos, 1U);
+        if (d.plain.count != 0) {
+            dsa_append_kv_plain_kernel<<<(kDsaDim + 255U) / 256U, 256, 0, stream_>>>(
+                d_k_.ptr, d_v_.ptr, d.plain.ptr, pos, 1U);
+        } else {
+            linear_proj(d.idx_wk, d_x_.ptr, d_ik_.ptr, 1U);
+            do_norm(d_ik_.ptr, d_ik_.ptr, d.idx_k_norm_w, &d.idx_k_norm_b, kDsaIdxDim, 1U, 1e-6f);
+            dsa_append_kv_e4m3_kernel<<<1U, 32, 0, stream_>>>(
+                d_k_.ptr, d_v_.ptr, d_ik_.ptr,
+                d.kv.ptr, d.kv_scales.ptr, d.idx_keys.ptr, d.idx_scales.ptr,
+                pos, 1U);
+        }
         d.used = pos + 1U;
     }
     const float *hidden_ptr(unsigned row) const { return d_h_final_.ptr + std::size_t(row) * kD; }

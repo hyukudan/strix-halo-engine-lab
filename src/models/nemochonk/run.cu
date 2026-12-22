@@ -1203,7 +1203,8 @@ int main(int argc, char **argv) try {
                         while (acc < eff_mtp_k && truth[base + acc] == guesses[c][acc] && truth[base + acc] != stop)
                             ++acc;
                         const unsigned bonus = truth[base + acc];
-                        kept[c] = acc + 1U;
+                        const unsigned rem = count > slot_gen[c].size() ? (count - unsigned(slot_gen[c].size())) : 0U;
+                        kept[c] = std::min<unsigned>(acc + 1U, rem);
                         acc_arr[c] = acc;
                         if (acc == eff_mtp_k && bonus != stop && slot_gen[c].size() + acc + 1U < count) {
                             fast_model.warm_mtp_kv_slot_from_ver_hidden(
