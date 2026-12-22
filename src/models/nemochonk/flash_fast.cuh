@@ -19,6 +19,7 @@
 #include "ragged_bank.cuh"
 #include "strix/exec/gpu_rows.cuh"
 #include "strix/env_flags.hpp"
+#include "hip/core/nano_mapped_join.cuh"
 #include "strix/weight/reference_checkpoint.hpp"
 #ifdef STRIX_ROW_EP2
 #include "strix/dist/communicator.hpp"
@@ -2612,19 +2613,24 @@ class FlashFastRunner {
     bool pf_2s_ar_en_ = false;
     unsigned w4a16_waves_ = 0U;
     bool ep2_int8_wire_en_ = true;
+    bool mapped_join_en_ = true;
     bool prof_en_ = false;
     bool pf_prof_en_ = false;
     bool mtp_prof_en_ = false;
     bool use_hip_graphs_ = false;
+    strix::hip::core::nano_mapped_join::MappedJoinFrame mapped_join_;
+    std::function<void(std::span<const unsigned>, const std::uint16_t *, std::uint16_t *, std::size_t)> bf16_exchange_fn_;
     std::array<hipGraphExec_t, 92> g_layer_pre_{};
     std::array<hipGraphExec_t, 36> g_moe_pre_{};
     std::array<hipGraphExec_t, 36> g_moe_post_{};
-    std::array<std::array<hipGraphExec_t, 92>, 3> g_ver_pre_{};     // BM=2,3,4
-    std::array<std::array<hipGraphExec_t, 36>, 3> g_ver_moe_pre_{}; // BM=2,3,4
-    std::array<std::array<hipGraphExec_t, 36>, 3> g_ver_post_{};    // BM=2,3,4
+    std::array<std::array<hipGraphExec_t, 92>, 3> g_ver_pre_{};         // BM=2,3,4
+    std::array<std::array<hipGraphExec_t, 92>, 3> g_ver_gdp_post_ar_{}; // BM=2,3,4 (world > 1)
+    std::array<std::array<hipGraphExec_t, 36>, 3> g_ver_moe_pre_{};     // BM=2,3,4
+    std::array<std::array<hipGraphExec_t, 36>, 3> g_ver_post_{};        // BM=2,3,4
     std::array<std::array<hipGraphExec_t, 92>, 5> g_ms_attn_{};     // BM=2,3,4,6,8
     std::array<std::array<hipGraphExec_t, 36>, 5> g_ms_moe_pre_{};  // BM=2,3,4,6,8
     std::array<std::array<hipGraphExec_t, 36>, 5> g_ms_moe_post_{}; // BM=2,3,4,6,8
+    static constexpr unsigned max_supported_bm() noexcept { return 8U; }
     static int ms_bm_slot(unsigned BM) {
         switch (BM) {
             case 2U: return 0;
@@ -2980,14 +2986,14 @@ class FlashFastRunner {
         gpu::check(hipMalloc(&d_best_val_, sizeof(float)));
 
         // Coherent host-mapped buffers for fused EP2+TP2 partial-sum exchange (zero hipMemcpy!)
-        gpu::check(hipHostMalloc(&h_ep_moe_sh_, (kLatent + kD) * sizeof(float), hipHostMallocMapped));
+        gpu::check(hipHostMalloc(&h_ep_moe_sh_, (kLatent + kD) * sizeof(float), hipHostMallocMapped | hipHostMallocCoherent));
         gpu::check(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_ep_moe_sh_), h_ep_moe_sh_, 0));
         h_moe_mixed_ = h_ep_moe_sh_;
         d_moe_mixed_ = d_ep_moe_sh_;
         d_sh_out_ = d_ep_moe_sh_ + kLatent;
-        gpu::check(hipHostMalloc(&h_tp_tmp_, kD * sizeof(float), hipHostMallocMapped));
+        gpu::check(hipHostMalloc(&h_tp_tmp_, kD * sizeof(float), hipHostMallocMapped | hipHostMallocCoherent));
         gpu::check(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_tp_tmp_), h_tp_tmp_, 0));
-        gpu::check(hipHostMalloc(&h_moe_ids_, kTopK * sizeof(unsigned), hipHostMallocMapped));
+        gpu::check(hipHostMalloc(&h_moe_ids_, kTopK * sizeof(unsigned), hipHostMallocMapped | hipHostMallocCoherent));
     }
 
   public:
@@ -3011,25 +3017,27 @@ class FlashFastRunner {
           world_(world),
           first_expert_(rank * (kExperts / world)),
           expert_count_(kExperts / world),
-          w4a16_en_(strix::envcfg::lookup_unrecorded("STRIX_F422_W4A16") == nullptr || std::atoi(strix::envcfg::lookup_unrecorded("STRIX_F422_W4A16")) != 0),
-          wy_en_(strix::envcfg::lookup_unrecorded("STRIX_F422_WY") == nullptr || std::atoi(strix::envcfg::lookup_unrecorded("STRIX_F422_WY")) != 0),
-          dsa_wmma_en_(strix::envcfg::lookup_unrecorded("STRIX_F422_DSA_WMMA") == nullptr || std::atoi(strix::envcfg::lookup_unrecorded("STRIX_F422_DSA_WMMA")) != 0),
-          batch_idx_en_(strix::envcfg::lookup_unrecorded("STRIX_F422_BATCH_IDX") == nullptr || std::atoi(strix::envcfg::lookup_unrecorded("STRIX_F422_BATCH_IDX")) != 0),
-          plan_iu4a4_en_(strix::envcfg::lookup_unrecorded("STRIX_F422_PLAN_IU4A4") != nullptr && std::atoi(strix::envcfg::lookup_unrecorded("STRIX_F422_PLAN_IU4A4")) != 0),
-          compact_w4a16_en_(strix::envcfg::lookup_unrecorded("STRIX_F422_COMPACT_W4A16") != nullptr && std::atoi(strix::envcfg::lookup_unrecorded("STRIX_F422_COMPACT_W4A16")) != 0),
-          sh_overlap_en_(strix::envcfg::lookup_unrecorded("STRIX_F422_SH_OVERLAP") != nullptr && std::atoi(strix::envcfg::lookup_unrecorded("STRIX_F422_SH_OVERLAP")) != 0),
-          pf_ar_overlap_en_(strix::envcfg::lookup_unrecorded("STRIX_F422_PF_AR_OVERLAP") == nullptr || std::atoi(strix::envcfg::lookup_unrecorded("STRIX_F422_PF_AR_OVERLAP")) != 0),
-          pf_2s_ar_en_(strix::envcfg::lookup_unrecorded("STRIX_F422_2STREAM_AR") != nullptr && std::atoi(strix::envcfg::lookup_unrecorded("STRIX_F422_2STREAM_AR")) != 0),
+          w4a16_en_(strix::envcfg::integer("STRIX_F422_W4A16", 1) != 0),
+          wy_en_(strix::envcfg::integer("STRIX_F422_WY", 1) != 0),
+          dsa_wmma_en_(strix::envcfg::integer("STRIX_F422_DSA_WMMA", 1) != 0),
+          batch_idx_en_(strix::envcfg::integer("STRIX_F422_BATCH_IDX", 1) != 0),
+          plan_iu4a4_en_(strix::envcfg::integer("STRIX_F422_PLAN_IU4A4", 0) != 0),
+          compact_w4a16_en_(strix::envcfg::integer("STRIX_F422_COMPACT_W4A16", 0) != 0),
+          sh_overlap_en_(strix::envcfg::integer("STRIX_F422_SH_OVERLAP", 0) != 0),
+          pf_ar_overlap_en_(strix::envcfg::integer("STRIX_F422_PF_AR_OVERLAP", 1) != 0),
+          pf_2s_ar_en_(strix::envcfg::integer("STRIX_F422_2STREAM_AR", 0) != 0),
           w4a16_waves_([&]() {
-              const char *e = strix::envcfg::lookup_unrecorded("STRIX_F422_W4A16_WAVES");
-              if (!e) return 0U;
-              const int v = std::atoi(e);
+              const int v = strix::envcfg::integer("STRIX_F422_W4A16_WAVES", 0);
               return (v == 8 || v == 16) ? unsigned(v) : 0U;
           }()),
-          ep2_int8_wire_en_(strix::envcfg::lookup_unrecorded("STRIX_F422_EP2_WIRE") == nullptr || std::strcmp(strix::envcfg::lookup_unrecorded("STRIX_F422_EP2_WIRE"), "bf16") != 0),
-          prof_en_(strix::envcfg::lookup_unrecorded("STRIX_F422_PROF") != nullptr),
-          pf_prof_en_(strix::envcfg::lookup_unrecorded("STRIX_F422_PF_PROF") != nullptr),
-          mtp_prof_en_(strix::envcfg::lookup_unrecorded("STRIX_F422_MTP_PROF") != nullptr),
+          ep2_int8_wire_en_([&]() {
+              const char *e = strix::envcfg::text("STRIX_F422_EP2_WIRE");
+              return e == nullptr || std::strcmp(e, "bf16") != 0;
+          }()),
+          mapped_join_en_(strix::envcfg::flag("STRIX_F422_MAPPED_JOIN", true)),
+          prof_en_(strix::envcfg::text("STRIX_F422_PROF") != nullptr),
+          pf_prof_en_(strix::envcfg::text("STRIX_F422_PF_PROF") != nullptr),
+          mtp_prof_en_(strix::envcfg::text("STRIX_F422_MTP_PROF") != nullptr),
           use_hip_graphs_(use_hip_graphs && !prof_en_) {
         if (layer_paths.size() < 36)
             throw std::invalid_argument("flash_fast: need at least 36 MoE layer files");
@@ -3351,12 +3359,12 @@ class FlashFastRunner {
         gpu::check(hipMalloc(&d_ver_lm_idx_, B * size_t(lm_blocks) * sizeof(unsigned)));
         gpu::check(hipMalloc(&d_ver_best_ids_, B * sizeof(unsigned)));
         gpu::check(hipMalloc(&d_ver_best_vals_, B * sizeof(float)));
-        gpu::check(hipHostMalloc(&h_ver_moe_mixed_, B * (kLatent + kD) * sizeof(float), hipHostMallocMapped));
+        gpu::check(hipHostMalloc(&h_ver_moe_mixed_, B * (kLatent + kD) * sizeof(float), hipHostMallocMapped | hipHostMallocCoherent));
         gpu::check(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_ver_moe_mixed_), h_ver_moe_mixed_, 0));
-        gpu::check(hipHostMalloc(&h_ver_tp_tmp_, B * kD * sizeof(float), hipHostMallocMapped));
+        gpu::check(hipHostMalloc(&h_ver_tp_tmp_, B * kD * sizeof(float), hipHostMallocMapped | hipHostMallocCoherent));
         gpu::check(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_ver_tp_tmp_), h_ver_tp_tmp_, 0));
-        gpu::check(hipHostMalloc(&h_ver_ids_, B * kTopK * sizeof(unsigned), hipHostMallocMapped));
-        gpu::check(hipHostMalloc(&h_ver_wts_, B * kTopK * sizeof(float), hipHostMallocMapped));
+        gpu::check(hipHostMalloc(&h_ver_ids_, B * kTopK * sizeof(unsigned), hipHostMallocMapped | hipHostMallocCoherent));
+        gpu::check(hipHostMalloc(&h_ver_wts_, B * kTopK * sizeof(float), hipHostMallocMapped | hipHostMallocCoherent));
 
         for (unsigned l = 0; l < 92; ++l) {
             if (layers_[l].kind == 'M' && layers_[l].gdp) {
@@ -3403,6 +3411,7 @@ class FlashFastRunner {
         for (auto &g : g_moe_pre_) if (g) (void)hipGraphExecDestroy(g);
         for (auto &g : g_moe_post_) if (g) (void)hipGraphExecDestroy(g);
         for (auto &arr : g_ver_pre_) for (auto &g : arr) if (g) (void)hipGraphExecDestroy(g);
+        for (auto &arr : g_ver_gdp_post_ar_) for (auto &g : arr) if (g) (void)hipGraphExecDestroy(g);
         for (auto &arr : g_ver_post_) for (auto &g : arr) if (g) (void)hipGraphExecDestroy(g);
         if (g_lm_head_) (void)hipGraphExecDestroy(g_lm_head_);
         if (g_mtp_pre_) (void)hipGraphExecDestroy(g_mtp_pre_);
@@ -3497,6 +3506,25 @@ class FlashFastRunner {
     void set_tp_moe_sh_reduce(std::function<void(std::span<const unsigned>, float *, std::size_t)> fn) {
         tp_moe_sh_reduce_fn_ = std::move(fn);
     }
+    void set_bf16_exchange(
+        std::function<void(std::span<const unsigned>, const std::uint16_t *, std::uint16_t *, std::size_t)> fn) {
+        bf16_exchange_fn_ = std::move(fn);
+    }
+    bool mapped_bf16_reduce_pair(std::span<const unsigned> r_ids,
+                                 float *d_buf1, std::size_t n1,
+                                 float *d_buf2, std::size_t n2) {
+        const std::size_t total = n1 + n2;
+        if (!mapped_join_en_ || !bf16_exchange_fn_ || total < 1024U) return false;
+        mapped_join_.ensure(total);
+        strix::hip::core::nano_mapped_join::launch_pack_bf16_pair(
+            stream_, d_buf1, n1, d_buf2, n2, mapped_join_.tx_gpu());
+        gpu::check(hipStreamSynchronize(stream_));
+        bf16_exchange_fn_(r_ids, mapped_join_.tx_cpu(), mapped_join_.rx_cpu(), total);
+        std::atomic_thread_fence(std::memory_order_release);
+        strix::hip::core::nano_mapped_join::launch_sum_bf16_pair(
+            stream_, mapped_join_.tx_gpu(), mapped_join_.rx_gpu(), d_buf1, n1, d_buf2, n2);
+        return true;
+    }
 #ifdef STRIX_ROW_EP2
     void set_direct_exchange(dist::DeviceExchange *direct) { direct_ = direct; }
 #endif
@@ -3590,14 +3618,14 @@ class FlashFastRunner {
         }
         gpu::check(hipHostMalloc(&h_pf_tok_idx_, T * kTopK * sizeof(unsigned), hipHostMallocDefault));
         gpu::check(hipHostMalloc(&h_pf_tok_wts_, T * kTopK * sizeof(float), hipHostMallocDefault));
-        gpu::check(hipHostMalloc(&h_pf_ep_tx_bf16_, T * kD * sizeof(std::uint16_t), hipHostMallocMapped));
+        gpu::check(hipHostMalloc(&h_pf_ep_tx_bf16_, T * kD * sizeof(std::uint16_t), hipHostMallocMapped | hipHostMallocCoherent));
         gpu::check(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_pf_ep_tx_bf16_), h_pf_ep_tx_bf16_, 0));
-        gpu::check(hipHostMalloc(&h_pf_ep_rx_bf16_, T * kD * sizeof(std::uint16_t), hipHostMallocMapped));
+        gpu::check(hipHostMalloc(&h_pf_ep_rx_bf16_, T * kD * sizeof(std::uint16_t), hipHostMallocMapped | hipHostMallocCoherent));
         gpu::check(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_pf_ep_rx_bf16_), h_pf_ep_rx_bf16_, 0));
         gpu::check(hipMalloc(&d_pf_moe_mixed_, T * kLatent * sizeof(float)));
         gpu::check(hipHostMalloc(&h_pf_moe_mixed_, T * kLatent * sizeof(float), hipHostMallocDefault));
-        gpu::check(hipHostMalloc(&h_pf_moe_ids_, T * kTopK * sizeof(unsigned), hipHostMallocMapped));
-        gpu::check(hipHostMalloc(&h_pf_moe_wts_, T * kTopK * sizeof(float), hipHostMallocMapped));
+        gpu::check(hipHostMalloc(&h_pf_moe_ids_, T * kTopK * sizeof(unsigned), hipHostMallocMapped | hipHostMallocCoherent));
+        gpu::check(hipHostMalloc(&h_pf_moe_wts_, T * kTopK * sizeof(float), hipHostMallocMapped | hipHostMallocCoherent));
         pf_cap_ = max_t;
     }
 
@@ -3689,11 +3717,13 @@ class FlashFastRunner {
         std::size_t next_bytes = 0;
         unsigned layer_id = 0;
         unsigned ep_groups = 0;
+        std::uint64_t route_hash = 0;
     };
 
     TpArState tp_allreduce_prefill_start(float *d_buf, std::size_t n_elems, unsigned layer_id,
                                          bool expect_more, std::size_t next_bytes_hint,
-                                         bool use_comm_stream = false) {
+                                         bool use_comm_stream = false,
+                                         std::span<const unsigned> route_ids = {}) {
         TpArState st{};
         if (world_ <= 1 || n_elems == 0) return st;
         st.active = true;
@@ -3702,6 +3732,12 @@ class FlashFastRunner {
         st.layer_id = layer_id;
         st.expect_more = expect_more;
         st.comm_stream = stream_;
+#ifdef STRIX_ROW_EP2
+        st.route_hash = dist::frame_checksum(
+            {reinterpret_cast<const std::uint8_t *>(route_ids.data()), route_ids.size_bytes()});
+#else
+        (void)route_ids;
+#endif
         if (n_elems < 1024U) return st;
 #ifdef STRIX_ROW_EP2
         const std::size_t direct_cap = direct_ ? direct_->capacity() : 0U;
@@ -3736,7 +3772,7 @@ class FlashFastRunner {
             } else if (expect_more) {
                 direct_->expect_next(std::min(st.max_chunk, st.next_bytes), 0U);
             }
-            const dist::ExchangeIdentity eid{1ULL, direct_req_++, 0x46343254U, layer_id};
+            const dist::ExchangeIdentity eid{st.route_hash, direct_req_++, 0x46343254U, st.layer_id};
             direct_->start(st.comm_stream, tx_bytes, len, eid);
             if (st.comm_stream != stream_) {
                 // Non-blocking: enqueues hipStreamWaitValue64 + gather on stream_comm_ and clears
@@ -3778,7 +3814,7 @@ class FlashFastRunner {
                     } else if (st.expect_more) {
                         direct_->expect_next(std::min(st.max_chunk, st.next_bytes), 0U);
                     }
-                    const dist::ExchangeIdentity eid{1ULL, direct_req_++, 0x46343254U, st.layer_id};
+                    const dist::ExchangeIdentity eid{st.route_hash, direct_req_++, 0x46343254U, st.layer_id};
                     direct_->start(ar_stream, tx_bytes + off, len, eid);
                     direct_->finish(ar_stream, rx_bytes + off);
                 }
@@ -4438,7 +4474,10 @@ class FlashFastRunner {
                                         // Next exchange is shared.w2 TP2 AR (non-overlapped) or next layer's TP2 AR (overlapped).
                                         direct_->expect_next(std::min(max_chunk, tp_wire_bytes), 0U);
                                     }
-                                    const dist::ExchangeIdentity eid{1ULL, direct_req_++, 0x46343232U, l};
+                                    const std::uint64_t route_hash = dist::frame_checksum(
+                                        {reinterpret_cast<const std::uint8_t *>(h_pf_moe_ids_),
+                                         std::size_t(T) * kTopK * sizeof(unsigned)});
+                                    const dist::ExchangeIdentity eid{route_hash, direct_req_++, 0x46343232U, l};
                                     direct_->start(ep_stream, tx_bytes + off, len, eid);
                                     if (ep_2s) {
                                         direct_->finish(ep_stream, rx_bytes + off);
@@ -4569,14 +4608,17 @@ class FlashFastRunner {
                 const std::size_t n_emb = std::size_t(M) * kD;
                 bf16_to_f32_clamp_kernel<<<unsigned((n_emb + 255U) / 256U), 256, 0, stream_>>>(
                     d_pf_emb_bf16_ + kD, d_pf_moe_up_, n_emb, -1.0f);
-                for (unsigned t = 0; t < M; ++t) {
-                    rms_norm_out_kernel<<<1, 256, 0, stream_>>>(
-                        d_pf_moe_up_ + std::size_t(t) * kD, mtp_->norm_e->p, nullptr,
-                        d_pf_y_ + std::size_t(t) * 2U * kD, kD, 1e-5f);
-                    rms_norm_out_kernel<<<1, 256, 0, stream_>>>(
-                        d_pf_shortcut_ + std::size_t(t) * kD, mtp_->norm_h->p, nullptr,
-                        d_pf_y_ + std::size_t(t) * 2U * kD + kD, kD, 1e-5f);
-                }
+                // Batch MTP warm norms (2 launches + 2 batched D2D copies instead of 2*M single-token launches).
+                // In-place rms_norm_out_batch_kernel is exact: each block reduces its row before writing it.
+                rms_norm_out_batch_kernel<<<M, 256, 0, stream_>>>(
+                    d_pf_moe_up_, mtp_->norm_e->p, nullptr, d_pf_moe_up_, kD, 1e-5f);
+                rms_norm_out_batch_kernel<<<M, 256, 0, stream_>>>(
+                    d_pf_shortcut_, mtp_->norm_h->p, nullptr, d_pf_shortcut_, kD, 1e-5f);
+                const std::size_t row_bytes = std::size_t(kD) * sizeof(float);
+                gpu::check(hipMemcpy2DAsync(d_pf_y_, 2U * row_bytes, d_pf_moe_up_, row_bytes,
+                                            row_bytes, M, hipMemcpyDeviceToDevice, stream_));
+                gpu::check(hipMemcpy2DAsync(d_pf_y_ + kD, 2U * row_bytes, d_pf_shortcut_, row_bytes,
+                                            row_bytes, M, hipMemcpyDeviceToDevice, stream_));
                 gemm_dense(mtp_->eh_linear, d_pf_y_, d_pf_tmp_, M);
                 rms_norm_out_batch_kernel<<<M, 256, 0, stream_>>>(
                     d_pf_tmp_, mtp_->attn_norm->p, nullptr, d_pf_x_norm_, kD, 1e-5f);
@@ -4705,16 +4747,25 @@ class FlashFastRunner {
                 }
             } else {
                 auto &d = *fl.dsa;
-                // Indexer keys
-                gemv(d.idx_wk, d_x_norm_, d_idx_k_);
+                // Indexer keys + Main Q, K, V (fused 4-matrix IU4 kernel when dense_fmt == IU4)
+                if (dense_fmt_ == DenseFormat::IU4) {
+                    const unsigned tot_r = 128U + dsa_q_dim_ + 256U + 256U;
+                    gguf_nano::matmat_iu4_g64_soa_attn4_hip_kernel<8, 1><<<(tot_r + 7U) / 8U, 256, 0, stream_>>>(
+                        d.idx_wk.ptr, d_idx_k_, 128U,
+                        d.wq.ptr, d_q_, dsa_q_dim_,
+                        d.wk.ptr, d_k_, 256U,
+                        d.wv.ptr, d_v_, 256U,
+                        d_x_norm_, kD);
+                } else {
+                    gemv(d.idx_wk, d_x_norm_, d_idx_k_);
+                    gemv(d.wq, d_x_norm_, d_q_);
+                    gemv(d.wk, d_x_norm_, d_k_);
+                    gemv(d.wv, d_x_norm_, d_v_);
+                }
                 rms_norm_out_kernel<<<1, 256, 0, stream_>>>(
                     d_idx_k_, d.idx_k_norm_w->p, d.idx_k_norm_b->p, d_idx_k_, 128U, 1e-6f);
                 append_e4m3_kernel<<<1, 128, 0, stream_>>>(
                     d_idx_k_, d.idx_keys->p + size_t(d.used) * 128U, d.idx_scales->p + d.used, 128U);
-                // Main Q, K, V
-                gemv(d.wq, d_x_norm_, d_q_);
-                gemv(d.wk, d_x_norm_, d_k_);
-                gemv(d.wv, d_x_norm_, d_v_);
                 append_e4m3_kernel<<<2, 128, 0, stream_>>>(
                     d_k_, d.kv->p + size_t(d.used * 2U) * 256U, d.kv_scales->p + size_t(d.used * 2U) * 2U, 256U);
                 append_e4m3_kernel<<<2, 128, 0, stream_>>>(
@@ -4752,9 +4803,11 @@ class FlashFastRunner {
                 emit_attn();
             }
             if (world_ > 1 && (fl.kind == 'M' || fl.kind == '*')) {
-                gpu::check(hipStreamSynchronize(stream_));
-                if (tp_reduce_fn_) tp_reduce_fn_(h_tp_tmp_, kD);
-                std::atomic_thread_fence(std::memory_order_release);
+                if (!mapped_bf16_reduce_pair(std::span<const unsigned>{}, d_tp_tmp_, kD, nullptr, 0U)) {
+                    gpu::check(hipStreamSynchronize(stream_));
+                    if (tp_reduce_fn_) tp_reduce_fn_(h_tp_tmp_, kD);
+                    std::atomic_thread_fence(std::memory_order_release);
+                }
                 wide_write_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(d_lanes_, fl.attn_write, d_tp_tmp_, kD);
             }
 
@@ -4774,8 +4827,16 @@ class FlashFastRunner {
                 capture_and_launch(g_moe_pre_[slot], [&]() {
                     wide_read_rms_norm_kernel<<<1, 256, 0, stream_>>>(
                         d_lanes_, fl.ffn_read, fl.ffn_norm->p, d_x_norm_, kD, 1e-5f);
-                    gemv(m.down_proj, d_shortcut_, d_z_);
-                    gemv(m.gate, d_shortcut_, d_moe_logits_);
+                    if (dense_fmt_ == DenseFormat::IU4) {
+                        const unsigned tot_r = kLatent + kExperts;
+                        gguf_nano::matmat_iu4_g64_soa_pair_hip_kernel<8, 1><<<(tot_r + 7U) / 8U, 256, 0, stream_>>>(
+                            m.down_proj.ptr, d_z_, kLatent,
+                            m.gate.ptr, d_moe_logits_, kExperts,
+                            d_shortcut_, kD);
+                    } else {
+                        gemv(m.down_proj, d_shortcut_, d_z_);
+                        gemv(m.gate, d_shortcut_, d_moe_logits_);
+                    }
                     gpu::route<<<1, 1, 0, stream_>>>(d_moe_logits_, m.router_biases->p, kExperts, kTopK,
                                                      d_moe_ids_, d_moe_wts_);
                     if (slot < n_compact_) {
@@ -4808,13 +4869,16 @@ class FlashFastRunner {
                 // Fused EP2+TP2 exchange: [moe_mixed(1536) | sh_out(5632)] in 1 round (0 extra rounds!)
                 if (world_ > 1) {
                     const auto px0 = prof_en_ ? pnow() : PClk::time_point{};
-                    gpu::check(hipStreamSynchronize(stream_));
-                    if (tp_moe_sh_reduce_fn_) {
-                        tp_moe_sh_reduce_fn_(std::span<const unsigned>(h_moe_ids_, kTopK), h_ep_moe_sh_, kLatent + kD);
-                    } else {
-                        exchange_partial(std::span<const unsigned>(h_moe_ids_, kTopK), h_moe_mixed_);
+                    const auto route_span = std::span<const unsigned>(h_moe_ids_, kTopK);
+                    if (!mapped_bf16_reduce_pair(route_span, d_moe_mixed_, kLatent, d_sh_out_, kD)) {
+                        gpu::check(hipStreamSynchronize(stream_));
+                        if (tp_moe_sh_reduce_fn_) {
+                            tp_moe_sh_reduce_fn_(route_span, h_ep_moe_sh_, kLatent + kD);
+                        } else {
+                            exchange_partial(route_span, h_moe_mixed_);
+                        }
+                        std::atomic_thread_fence(std::memory_order_release);
                     }
-                    std::atomic_thread_fence(std::memory_order_release);
                     if (prof_en_) prof_.moe_ep2_s += pdiff(px0, pnow());
                 }
 
@@ -5258,21 +5322,43 @@ class FlashFastRunner {
                     else
                         emit_ver_gdp();
                     if (world_ > 1) {
-                        gpu::check(hipStreamSynchronize(stream_));
-                        if (tp_reduce_fn_) tp_reduce_fn_(h_ver_tp_tmp_, std::size_t(BM) * kD);
-                        std::atomic_thread_fence(std::memory_order_release);
-                        wide_write_batch_kernel<<<dim3((kD + 255U) / 256U, BM), 256, 0, stream_>>>(
-                            d_ver_lanes_, fl.attn_write, d_ver_tp_tmp_, kD, BM);
-                        if (fl.has_moe) {
-                            auto &m = *fl.moe;
-                            wide_read_rms_norm_batch_kernel<<<BM, 256, 0, stream_>>>(
-                                d_ver_lanes_, fl.ffn_read, fl.ffn_norm->p, d_ver_x_norm_, kD, 1e-5f);
-                            bm_gemv(m.down_proj, d_ver_shortcut_, d_ver_z_, BM);
-                            bm_gemv(m.gate, d_ver_shortcut_, d_ver_logits_, BM);
-                            gguf_nano::route_fast_batch_kernel<<<BM, 32, 0, stream_>>>(
-                                d_ver_logits_, m.router_biases->p, kExperts, kTopK, d_ver_ids_, d_ver_wts_);
-                            gpu::check(hipMemsetAsync(d_ver_moe_mixed_, 0, std::size_t(BM) * kLatent * sizeof(float), stream_));
+                        if (!mapped_bf16_reduce_pair(std::span<const unsigned>{}, d_ver_tp_tmp_, std::size_t(BM) * kD, nullptr, 0U)) {
+                            gpu::check(hipStreamSynchronize(stream_));
+                            if (tp_reduce_fn_) tp_reduce_fn_(h_ver_tp_tmp_, std::size_t(BM) * kD);
+                            std::atomic_thread_fence(std::memory_order_release);
                         }
+                        auto emit_ver_gdp_post_ar = [&]() {
+                            wide_write_batch_kernel<<<dim3((kD + 255U) / 256U, BM), 256, 0, stream_>>>(
+                                d_ver_lanes_, fl.attn_write, d_ver_tp_tmp_, kD, BM);
+                            if (fl.has_moe) {
+                                auto &m = *fl.moe;
+                                wide_read_rms_norm_batch_kernel<<<BM, 256, 0, stream_>>>(
+                                    d_ver_lanes_, fl.ffn_read, fl.ffn_norm->p, d_ver_x_norm_, kD, 1e-5f);
+                                if (dense_fmt_ == DenseFormat::IU4 && BM >= 2U && BM <= 4U) {
+                                    const unsigned tot_r = kLatent + kExperts;
+                                    const unsigned grid = (tot_r + 7U) / 8U;
+                                    if (BM == 2U)
+                                        gguf_nano::matmat_iu4_g64_soa_pair_hip_kernel<8, 2><<<grid, 256, 0, stream_>>>(
+                                            m.down_proj.ptr, d_ver_z_, kLatent, m.gate.ptr, d_ver_logits_, kExperts, d_ver_shortcut_, kD);
+                                    else if (BM == 3U)
+                                        gguf_nano::matmat_iu4_g64_soa_pair_hip_kernel<8, 3><<<grid, 256, 0, stream_>>>(
+                                            m.down_proj.ptr, d_ver_z_, kLatent, m.gate.ptr, d_ver_logits_, kExperts, d_ver_shortcut_, kD);
+                                    else
+                                        gguf_nano::matmat_iu4_g64_soa_pair_hip_kernel<8, 4><<<grid, 256, 0, stream_>>>(
+                                            m.down_proj.ptr, d_ver_z_, kLatent, m.gate.ptr, d_ver_logits_, kExperts, d_ver_shortcut_, kD);
+                                } else {
+                                    bm_gemv(m.down_proj, d_ver_shortcut_, d_ver_z_, BM);
+                                    bm_gemv(m.gate, d_ver_shortcut_, d_ver_logits_, BM);
+                                }
+                                gguf_nano::route_fast_batch_kernel<<<BM, 32, 0, stream_>>>(
+                                    d_ver_logits_, m.router_biases->p, kExperts, kTopK, d_ver_ids_, d_ver_wts_);
+                                gpu::check(hipMemsetAsync(d_ver_moe_mixed_, 0, std::size_t(BM) * kLatent * sizeof(float), stream_));
+                            }
+                        };
+                        if (BM >= 2U && BM <= 4U)
+                            capture_and_launch(g_ver_gdp_post_ar_[BM - 2U][l], emit_ver_gdp_post_ar);
+                        else
+                            emit_ver_gdp_post_ar();
                     }
                 } else {
                     if (fl.has_moe) {
@@ -5282,14 +5368,31 @@ class FlashFastRunner {
                     wide_read_rms_norm_batch_kernel<<<BM, 256, 0, stream_>>>(
                         d_ver_lanes_, fl.attn_read, fl.attn_norm->p, d_ver_x_norm_, kD, 1e-5f);
                     auto &d = *fl.dsa;
-                    bm_gemv(d.idx_wk, d_ver_x_norm_, d_ver_idx_k_, BM);
+                    if (dense_fmt_ == DenseFormat::IU4 && BM >= 2U && BM <= 4U) {
+                        const unsigned tot_r = 128U + dsa_q_dim_ + 256U + 256U;
+                        const unsigned grid = (tot_r + 7U) / 8U;
+                        if (BM == 2U)
+                            gguf_nano::matmat_iu4_g64_soa_attn4_hip_kernel<8, 2><<<grid, 256, 0, stream_>>>(
+                                d.idx_wk.ptr, d_ver_idx_k_, 128U, d.wq.ptr, d_ver_q_, dsa_q_dim_,
+                                d.wk.ptr, d_ver_k_, 256U, d.wv.ptr, d_ver_v_, 256U, d_ver_x_norm_, kD);
+                        else if (BM == 3U)
+                            gguf_nano::matmat_iu4_g64_soa_attn4_hip_kernel<8, 3><<<grid, 256, 0, stream_>>>(
+                                d.idx_wk.ptr, d_ver_idx_k_, 128U, d.wq.ptr, d_ver_q_, dsa_q_dim_,
+                                d.wk.ptr, d_ver_k_, 256U, d.wv.ptr, d_ver_v_, 256U, d_ver_x_norm_, kD);
+                        else
+                            gguf_nano::matmat_iu4_g64_soa_attn4_hip_kernel<8, 4><<<grid, 256, 0, stream_>>>(
+                                d.idx_wk.ptr, d_ver_idx_k_, 128U, d.wq.ptr, d_ver_q_, dsa_q_dim_,
+                                d.wk.ptr, d_ver_k_, 256U, d.wv.ptr, d_ver_v_, 256U, d_ver_x_norm_, kD);
+                    } else {
+                        bm_gemv(d.idx_wk, d_ver_x_norm_, d_ver_idx_k_, BM);
+                        bm_gemv(d.wq, d_ver_x_norm_, d_ver_q_, BM);
+                        bm_gemv(d.wk, d_ver_x_norm_, d_ver_k_, BM);
+                        bm_gemv(d.wv, d_ver_x_norm_, d_ver_v_, BM);
+                    }
                     rms_norm_out_batch_kernel<<<BM, 256, 0, stream_>>>(
                         d_ver_idx_k_, d.idx_k_norm_w->p, d.idx_k_norm_b->p, d_ver_idx_k_, 128U, 1e-6f);
                     append_e4m3_batch_kernel<<<dim3(1, BM), 128, 0, stream_>>>(
                         d_ver_idx_k_, d.idx_keys->p, d.idx_scales->p, 128U, d.used, 1U);
-                    bm_gemv(d.wq, d_ver_x_norm_, d_ver_q_, BM);
-                    bm_gemv(d.wk, d_ver_x_norm_, d_ver_k_, BM);
-                    bm_gemv(d.wv, d_ver_x_norm_, d_ver_v_, BM);
                     append_e4m3_batch_kernel<<<dim3(2, BM), 128, 0, stream_>>>(
                         d_ver_k_, d.kv->p, d.kv_scales->p, 256U, d.used, 2U);
                     append_e4m3_batch_kernel<<<dim3(2, BM), 128, 0, stream_>>>(
@@ -5389,17 +5492,20 @@ class FlashFastRunner {
 
                     const auto vx0 = mtp_prof_en_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                     if (world_ > 1) {
-                        gpu::check(hipStreamSynchronize(stream_));
-                        if (tp_moe_sh_reduce_fn_) {
-                            tp_moe_sh_reduce_fn_(std::span<const unsigned>(h_ver_ids_, std::size_t(BM) * kTopK),
-                                                 h_ver_moe_mixed_, std::size_t(BM) * (kLatent + kD));
-                        } else {
-                            exchange_batch(std::span<const unsigned>(h_ver_ids_, std::size_t(BM) * kTopK),
-                                           h_ver_moe_mixed_, std::size_t(BM) * kLatent);
-                            if (tp_reduce_fn_)
-                                tp_reduce_fn_(h_ver_moe_mixed_ + std::size_t(BM) * kLatent, std::size_t(BM) * kD);
+                        const auto route_span = std::span<const unsigned>(h_ver_ids_, std::size_t(BM) * kTopK);
+                        float *d_ver_sh_out_fused = d_ver_moe_mixed_ + std::size_t(BM) * kLatent;
+                        if (!mapped_bf16_reduce_pair(route_span, d_ver_moe_mixed_, std::size_t(BM) * kLatent,
+                                                     d_ver_sh_out_fused, std::size_t(BM) * kD)) {
+                            gpu::check(hipStreamSynchronize(stream_));
+                            if (tp_moe_sh_reduce_fn_) {
+                                tp_moe_sh_reduce_fn_(route_span, h_ver_moe_mixed_, std::size_t(BM) * (kLatent + kD));
+                            } else {
+                                exchange_batch(route_span, h_ver_moe_mixed_, std::size_t(BM) * kLatent);
+                                if (tp_reduce_fn_)
+                                    tp_reduce_fn_(h_ver_moe_mixed_ + std::size_t(BM) * kLatent, std::size_t(BM) * kD);
+                            }
+                            std::atomic_thread_fence(std::memory_order_release);
                         }
-                        std::atomic_thread_fence(std::memory_order_release);
                     }
                     if (mtp_prof_en_) mtp_prof_.ver_ep2_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - vx0).count();
 
@@ -5531,6 +5637,7 @@ class FlashFastRunner {
             if (h_ver_ids_) { (void)hipHostFree(h_ver_ids_); h_ver_ids_ = nullptr; }
             if (h_ver_wts_) { (void)hipHostFree(h_ver_wts_); h_ver_wts_ = nullptr; }
             for (auto &arr : g_ver_pre_) for (auto &g : arr) if (g) { (void)hipGraphExecDestroy(g); g = nullptr; }
+            for (auto &arr : g_ver_gdp_post_ar_) for (auto &g : arr) if (g) { (void)hipGraphExecDestroy(g); g = nullptr; }
             for (auto &arr : g_ver_moe_pre_) for (auto &g : arr) if (g) { (void)hipGraphExecDestroy(g); g = nullptr; }
             for (auto &arr : g_ver_post_) for (auto &g : arr) if (g) { (void)hipGraphExecDestroy(g); g = nullptr; }
             for (auto &arr : g_ms_attn_) for (auto &g : arr) if (g) { (void)hipGraphExecDestroy(g); g = nullptr; }
@@ -5575,12 +5682,12 @@ class FlashFastRunner {
         gpu::check(hipMalloc(&d_ver_lm_idx_, B * size_t(lm_blocks) * sizeof(unsigned)));
         gpu::check(hipMalloc(&d_ver_best_ids_, B * sizeof(unsigned)));
         gpu::check(hipMalloc(&d_ver_best_vals_, B * sizeof(float)));
-        gpu::check(hipHostMalloc(&h_ver_moe_mixed_, B * (kLatent + kD) * sizeof(float), hipHostMallocMapped));
+        gpu::check(hipHostMalloc(&h_ver_moe_mixed_, B * (kLatent + kD) * sizeof(float), hipHostMallocMapped | hipHostMallocCoherent));
         gpu::check(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_ver_moe_mixed_), h_ver_moe_mixed_, 0));
-        gpu::check(hipHostMalloc(&h_ver_tp_tmp_, B * kD * sizeof(float), hipHostMallocMapped));
+        gpu::check(hipHostMalloc(&h_ver_tp_tmp_, B * kD * sizeof(float), hipHostMallocMapped | hipHostMallocCoherent));
         gpu::check(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_ver_tp_tmp_), h_ver_tp_tmp_, 0));
-        gpu::check(hipHostMalloc(&h_ver_ids_, B * kTopK * sizeof(unsigned), hipHostMallocMapped));
-        gpu::check(hipHostMalloc(&h_ver_wts_, B * kTopK * sizeof(float), hipHostMallocMapped));
+        gpu::check(hipHostMalloc(&h_ver_ids_, B * kTopK * sizeof(unsigned), hipHostMallocMapped | hipHostMallocCoherent));
+        gpu::check(hipHostMalloc(&h_ver_wts_, B * kTopK * sizeof(float), hipHostMallocMapped | hipHostMallocCoherent));
     }
 
     void init_multislot(unsigned C, unsigned per_slot_bm, bool with_mtp) {
@@ -6042,9 +6149,11 @@ class FlashFastRunner {
                 }
                 if (world_ > 1) {
                     const auto tx0 = prof_en_ ? mclk() : std::chrono::steady_clock::time_point{};
-                    gpu::check(hipStreamSynchronize(stream_));
-                    if (tp_reduce_fn_) tp_reduce_fn_(h_ver_tp_tmp_, std::size_t(BM) * kD);
-                    std::atomic_thread_fence(std::memory_order_release);
+                    if (!mapped_bf16_reduce_pair(std::span<const unsigned>{}, d_ver_tp_tmp_, std::size_t(BM) * kD, nullptr, 0U)) {
+                        gpu::check(hipStreamSynchronize(stream_));
+                        if (tp_reduce_fn_) tp_reduce_fn_(h_ver_tp_tmp_, std::size_t(BM) * kD);
+                        std::atomic_thread_fence(std::memory_order_release);
+                    }
                     if (prof_en_) t_tp_ar += mdiff(tx0, mclk());
                 }
                 if (!fl.has_moe) {
@@ -6064,8 +6173,22 @@ class FlashFastRunner {
                         }
                         wide_read_rms_norm_batch_kernel<<<BM, 256, 0, stream_>>>(
                             d_ver_lanes_, fl.ffn_read, fl.ffn_norm->p, d_ver_x_norm_, kD, 1e-5f);
-                        bm_gemv(m.down_proj, d_ver_shortcut_, d_ver_z_, BM);
-                        bm_gemv(m.gate, d_ver_shortcut_, d_ver_logits_, BM);
+                        if (dense_fmt_ == DenseFormat::IU4 && BM >= 2U && BM <= 4U) {
+                            const unsigned tot_r = kLatent + kExperts;
+                            const unsigned grid = (tot_r + 7U) / 8U;
+                            if (BM == 2U)
+                                gguf_nano::matmat_iu4_g64_soa_pair_hip_kernel<8, 2><<<grid, 256, 0, stream_>>>(
+                                    m.down_proj.ptr, d_ver_z_, kLatent, m.gate.ptr, d_ver_logits_, kExperts, d_ver_shortcut_, kD);
+                            else if (BM == 3U)
+                                gguf_nano::matmat_iu4_g64_soa_pair_hip_kernel<8, 3><<<grid, 256, 0, stream_>>>(
+                                    m.down_proj.ptr, d_ver_z_, kLatent, m.gate.ptr, d_ver_logits_, kExperts, d_ver_shortcut_, kD);
+                            else
+                                gguf_nano::matmat_iu4_g64_soa_pair_hip_kernel<8, 4><<<grid, 256, 0, stream_>>>(
+                                    m.down_proj.ptr, d_ver_z_, kLatent, m.gate.ptr, d_ver_logits_, kExperts, d_ver_shortcut_, kD);
+                        } else {
+                            bm_gemv(m.down_proj, d_ver_shortcut_, d_ver_z_, BM);
+                            bm_gemv(m.gate, d_ver_shortcut_, d_ver_logits_, BM);
+                        }
                         gguf_nano::route_fast_batch_kernel<<<BM, 32, 0, stream_>>>(
                             d_ver_logits_, m.router_biases->p, kExperts, kTopK, d_ver_ids_, d_ver_wts_);
                         gpu_group_experts_kernel<<<1, 1, 0, stream_>>>(
@@ -6108,17 +6231,20 @@ class FlashFastRunner {
                     }
                     const auto tx0 = prof_en_ ? mclk() : std::chrono::steady_clock::time_point{};
                     if (world_ > 1) {
-                        gpu::check(hipStreamSynchronize(stream_));
-                        if (tp_moe_sh_reduce_fn_) {
-                            tp_moe_sh_reduce_fn_(std::span<const unsigned>(h_ver_ids_, std::size_t(BM) * kTopK),
-                                                 h_ver_moe_mixed_, std::size_t(BM) * (kLatent + kD));
-                        } else {
-                            exchange_batch(std::span<const unsigned>(h_ver_ids_, std::size_t(BM) * kTopK),
-                                           h_ver_moe_mixed_, std::size_t(BM) * kLatent);
-                            if (tp_reduce_fn_)
-                                tp_reduce_fn_(h_ver_moe_mixed_ + std::size_t(BM) * kLatent, std::size_t(BM) * kD);
+                        const auto route_span = std::span<const unsigned>(h_ver_ids_, std::size_t(BM) * kTopK);
+                        float *d_ver_sh_out_fused = d_ver_moe_mixed_ + std::size_t(BM) * kLatent;
+                        if (!mapped_bf16_reduce_pair(route_span, d_ver_moe_mixed_, std::size_t(BM) * kLatent,
+                                                     d_ver_sh_out_fused, std::size_t(BM) * kD)) {
+                            gpu::check(hipStreamSynchronize(stream_));
+                            if (tp_moe_sh_reduce_fn_) {
+                                tp_moe_sh_reduce_fn_(route_span, h_ver_moe_mixed_, std::size_t(BM) * (kLatent + kD));
+                            } else {
+                                exchange_batch(route_span, h_ver_moe_mixed_, std::size_t(BM) * kLatent);
+                                if (tp_reduce_fn_)
+                                    tp_reduce_fn_(h_ver_moe_mixed_ + std::size_t(BM) * kLatent, std::size_t(BM) * kD);
+                            }
+                            std::atomic_thread_fence(std::memory_order_release);
                         }
-                        std::atomic_thread_fence(std::memory_order_release);
                     }
                     if (prof_en_) t_ep2 += mdiff(tx0, mclk());
                     const auto tp0 = prof_en_ ? mclk() : std::chrono::steady_clock::time_point{};
