@@ -1120,42 +1120,40 @@ inline std::size_t dsa_sel_wmma_o_elems(unsigned max_splits, unsigned heads, uns
     return std::size_t(max_splits) * heads * d;
 }
 
-template <int HEADS, int D = 256, int TK = 16>
-__global__ __launch_bounds__(256) void dsa_selected_wmma_splitk_kernel(
+// Shared FAST WMMA online-softmax core for DSA selected-keys attention.
+// Class: FAST (Q and P round to FP16 for WMMA).
+// Reused by both dsa_selected_wmma_splitk_kernel and dsa_selected_wmma_batch_kernel.
+template <int HEADS, int D, int TK, int WARPS>
+__device__ __forceinline__ void dsa_selected_wmma_core(
     const std::uint8_t *__restrict__ kv,
     const float *__restrict__ kv_scales,
-    const unsigned *__restrict__ ids, // may be nullptr for linear [0..n)
-    const float *__restrict__ q,      // [HEADS, D]
-    unsigned n,
-    unsigned split_stride,            // multiple of TK
-    DsaSelectedWmmaWorkspace ws) {
-    static_assert((HEADS % 16) == 0, "HEADS must be a multiple of 16");
-    static_assert(D == 256 && TK == 16, "dsa_selected_wmma_splitk_kernel assumes D=256, TK=16");
-    constexpr int WARPS = 8;
-    constexpr int GROUPS = D / 128;      // 2 scale groups per KV row
+    const unsigned *__restrict__ ids,        // may be nullptr for linear [start..end)
+    const float *__restrict__ q_tok,         // [HEADS, D] for this token
+    unsigned h_base,
+    unsigned start,
+    unsigned end,
+    _Float16 *__restrict__ s_k,              // [TK * D]
+    _Float16 *__restrict__ s_v,              // [TK * D]
+    float (*__restrict__ s_s_part)[16 * TK], // [WARPS][16 * TK]
+    _Float16 *__restrict__ s_p,              // [16 * TK]
+    float *__restrict__ s_alpha,             // [16]
+    F32x8 (&o_acc)[(D / 16) / WARPS],
+    float &m_soft,
+    float &l_soft) {
+    constexpr int GROUPS = D / 128;               // 2 scale groups per KV row
     constexpr int DT_PER_WARP = (D / 16) / WARPS; // 2 tiles of 16 along D per warp
-
-    __shared__ _Float16 s_k[TK * D];              // 8,192 B
-    __shared__ _Float16 s_v[TK * D];              // 8,192 B
-    __shared__ float s_s_part[WARPS][16 * TK];    // 8,192 B
-    __shared__ _Float16 s_p[16 * TK];             //   512 B
-    __shared__ float s_alpha[16];                 //    64 B
 
     const unsigned tid = threadIdx.x;
     const unsigned wid = tid >> 5;
     const unsigned lane = tid & 31U;
     const unsigned l16 = lane & 15U;
     const unsigned rh = lane >> 4;
-    const unsigned split = blockIdx.x;
-    const unsigned h_base = blockIdx.y * 16U;
-    const unsigned split_start = split * split_stride;
-    const unsigned split_end = (split_start < n) ? min(n, split_start + split_stride) : split_start;
     const float inv_sqrt_d = rsqrtf(float(D));
 
     // Preload this warp's 2 D-tiles of Q[h_base..h_base+16, wid*32..wid*32+32] into registers once.
     Half16 qf[DT_PER_WARP];
     {
-        const float *qp = q + std::size_t(h_base + l16) * D + wid * (DT_PER_WARP * 16U);
+        const float *qp = q_tok + std::size_t(h_base + l16) * D + wid * (DT_PER_WARP * 16U);
 #pragma unroll
         for (int dt = 0; dt < DT_PER_WARP; ++dt) {
 #pragma unroll
@@ -1164,14 +1162,13 @@ __global__ __launch_bounds__(256) void dsa_selected_wmma_splitk_kernel(
     }
 
     // Output accumulator for this warp's 2 D-tiles (16 FP32 VGPRs total).
-    F32x8 o_acc[DT_PER_WARP];
 #pragma unroll
     for (int dt = 0; dt < DT_PER_WARP; ++dt) o_acc[dt] = {};
 
     // Online softmax state: warp `wid` owns heads h_soft = wid * 2 + rh (0..15).
     const unsigned h_soft = wid * 2U + rh;
-    float m_soft = -INFINITY;
-    float l_soft = 0.0f;
+    m_soft = -INFINITY;
+    l_soft = 0.0f;
 
     // Cooperative uint4 E4M3 loader: 256 threads load TK=16 rows x D=256 (16 B / thread).
     const unsigned load_row = tid >> 4;
@@ -1185,9 +1182,9 @@ __global__ __launch_bounds__(256) void dsa_selected_wmma_splitk_kernel(
         dst[3] = static_cast<_Float16>(sf::e4m3((word >> 24) & 0xFFU) * sc);
     };
 
-    for (unsigned kt = split_start; kt < split_end; kt += TK) {
+    for (unsigned kt = start; kt < end; kt += TK) {
         const unsigned idx = kt + load_row;
-        if (idx < split_end) {
+        if (idx < end) {
             const unsigned row = ids ? __ldg(ids + idx) : idx;
             const std::uint8_t *kp = kv + std::size_t(row * 2U) * D + load_col;
             const std::uint8_t *vp = kv + std::size_t(row * 2U + 1U) * D + load_col;
@@ -1230,7 +1227,7 @@ __global__ __launch_bounds__(256) void dsa_selected_wmma_splitk_kernel(
             float score = 0.0f;
 #pragma unroll
             for (int p = 0; p < WARPS; ++p) score += s_s_part[p][h_soft * TK + l16];
-            const bool valid = (kt + l16 < split_end);
+            const bool valid = (kt + l16 < end);
             const float sc = valid ? (score * inv_sqrt_d) : -INFINITY;
             float m_tile = sc;
             m_tile = fmaxf(m_tile, __shfl_xor(m_tile, 1, 32));
@@ -1274,8 +1271,47 @@ __global__ __launch_bounds__(256) void dsa_selected_wmma_splitk_kernel(
             for (int kk = 0; kk < TK; ++kk) vf[kk] = s_v[kk * D + col];
             o_acc[dt] = wmma_f16(pf, vf, o_acc[dt]);
         }
-        if (kt + TK < split_end) __syncthreads();
+        if (kt + TK < end) __syncthreads();
     }
+}
+
+template <int HEADS, int D = 256, int TK = 16>
+__global__ __launch_bounds__(256) void dsa_selected_wmma_splitk_kernel(
+    const std::uint8_t *__restrict__ kv,
+    const float *__restrict__ kv_scales,
+    const unsigned *__restrict__ ids, // may be nullptr for linear [0..n)
+    const float *__restrict__ q,      // [HEADS, D]
+    unsigned n,
+    unsigned split_stride,            // multiple of TK
+    DsaSelectedWmmaWorkspace ws) {
+    static_assert((HEADS % 16) == 0, "HEADS must be a multiple of 16");
+    static_assert(D == 256 && TK == 16, "dsa_selected_wmma_splitk_kernel assumes D=256, TK=16");
+    constexpr int WARPS = 8;
+    constexpr int DT_PER_WARP = (D / 16) / WARPS;
+
+    __shared__ _Float16 s_k[TK * D];              // 8,192 B
+    __shared__ _Float16 s_v[TK * D];              // 8,192 B
+    __shared__ float s_s_part[WARPS][16 * TK];    // 8,192 B
+    __shared__ _Float16 s_p[16 * TK];             //   512 B
+    __shared__ float s_alpha[16];                 //    64 B
+
+    const unsigned tid = threadIdx.x;
+    const unsigned wid = tid >> 5;
+    const unsigned lane = tid & 31U;
+    const unsigned l16 = lane & 15U;
+    const unsigned rh = lane >> 4;
+    const unsigned split = blockIdx.x;
+    const unsigned h_base = blockIdx.y * 16U;
+    const unsigned h_soft = wid * 2U + rh;
+    const unsigned split_start = split * split_stride;
+    const unsigned split_end = (split_start < n) ? min(n, split_start + split_stride) : split_start;
+
+    F32x8 o_acc[DT_PER_WARP];
+    float m_soft;
+    float l_soft;
+    dsa_selected_wmma_core<HEADS, D, TK, WARPS>(
+        kv, kv_scales, ids, q, h_base, split_start, split_end,
+        s_k, s_v, s_s_part, s_p, s_alpha, o_acc, m_soft, l_soft);
 
     // Write partial (m, l) for this split's 16 heads.
     if (l16 == 0U) {
@@ -1357,8 +1393,8 @@ inline void enqueue_dsa_selected_wmma_splitk(
 // 4. FAST Batched WMMA MQA Attention for DSA selected keys (prefill)
 //    Class: FAST (Q and P round to FP16 for WMMA).
 //    Grid: dim3(T, HEADS / 16) -- each CTA handles 1 token x 16 query heads
-//    sharing the single KV head. For T=2048, HEADS=16 -> 2,048 CTAs across
-//    40 CUs with zero split-K merge overhead.
+//    sharing the single KV head. Under kIdxChunk = 64, each launch is 64 CTAs
+//    for HEADS=16 or 128 CTAs for HEADS=32 with zero split-K merge overhead.
 //
 //    KV layout matches selected_gathered_batch_kernel:
 //      K row t: kv + (t * 2 + 0) * D, scales: kv_scales + (t * 2 + 0) * (D / 128)
@@ -1384,8 +1420,7 @@ __global__ __launch_bounds__(256) void dsa_selected_wmma_batch_kernel(
     static_assert((HEADS % 16) == 0, "HEADS must be a multiple of 16");
     static_assert(D == 256 && TK == 16, "dsa_selected_wmma_batch_kernel assumes D=256, TK=16");
     constexpr int WARPS = 8;
-    constexpr int GROUPS = D / 128;               // 2 scale groups per KV row
-    constexpr int DT_PER_WARP = (D / 16) / WARPS; // 2 tiles of 16 along D per warp
+    constexpr int DT_PER_WARP = (D / 16) / WARPS;
 
     __shared__ _Float16 s_k[TK * D];              // 8,192 B
     __shared__ _Float16 s_v[TK * D];              // 8,192 B
@@ -1401,134 +1436,16 @@ __global__ __launch_bounds__(256) void dsa_selected_wmma_batch_kernel(
     const unsigned rh = lane >> 4;
     const unsigned tok = blockIdx.x;
     const unsigned h_base = blockIdx.y * 16U;
-    const float inv_sqrt_d = rsqrtf(float(D));
+    const unsigned h_soft = wid * 2U + rh;
     const unsigned *ids_tok = ids + std::size_t(tok) * k_sel;
     const float *q_tok = q + std::size_t(tok) * HEADS * D;
 
-    // Preload this warp's 2 D-tiles of Q[tok, h_base..h_base+16, wid*32..wid*32+32] once.
-    Half16 qf[DT_PER_WARP];
-    {
-        const float *qp = q_tok + std::size_t(h_base + l16) * D + wid * (DT_PER_WARP * 16U);
-#pragma unroll
-        for (int dt = 0; dt < DT_PER_WARP; ++dt) {
-#pragma unroll
-            for (int i = 0; i < 16; ++i) qf[dt][i] = static_cast<_Float16>(qp[dt * 16 + i]);
-        }
-    }
-
-    // Output accumulator for this warp's 2 D-tiles (16 FP32 VGPRs total).
     F32x8 o_acc[DT_PER_WARP];
-#pragma unroll
-    for (int dt = 0; dt < DT_PER_WARP; ++dt) o_acc[dt] = {};
-
-    // Online softmax state: warp `wid` owns heads h_soft = wid * 2 + rh (0..15).
-    const unsigned h_soft = wid * 2U + rh;
-    float m_soft = -INFINITY;
-    float l_soft = 0.0f;
-
-    // Cooperative uint4 E4M3 loader: 256 threads load TK=16 rows x D=256 (16 B / thread).
-    const unsigned load_row = tid >> 4;
-    const unsigned load_col = (tid & 15U) << 4;
-    const unsigned load_grp = load_col >> 7;
-
-    auto unpack_u32 = [](std::uint32_t word, float sc, _Float16 *dst) {
-        dst[0] = static_cast<_Float16>(sf::e4m3(word & 0xFFU) * sc);
-        dst[1] = static_cast<_Float16>(sf::e4m3((word >> 8) & 0xFFU) * sc);
-        dst[2] = static_cast<_Float16>(sf::e4m3((word >> 16) & 0xFFU) * sc);
-        dst[3] = static_cast<_Float16>(sf::e4m3((word >> 24) & 0xFFU) * sc);
-    };
-
-    for (unsigned kt = 0U; kt < k_sel; kt += TK) {
-        const unsigned idx = kt + load_row;
-        if (idx < k_sel) {
-            const unsigned row = __ldg(ids_tok + idx);
-            const std::uint8_t *kp = kv + std::size_t(row * 2U) * D + load_col;
-            const std::uint8_t *vp = kv + std::size_t(row * 2U + 1U) * D + load_col;
-            const float ks = __ldg(kv_scales + std::size_t(row * 2U) * GROUPS + load_grp);
-            const float vs = __ldg(kv_scales + std::size_t(row * 2U + 1U) * GROUPS + load_grp);
-            const uint4 ku4 = *reinterpret_cast<const uint4 *>(kp);
-            const uint4 vu4 = *reinterpret_cast<const uint4 *>(vp);
-            unpack_u32(ku4.x, ks, &s_k[load_row * D + load_col + 0]);
-            unpack_u32(ku4.y, ks, &s_k[load_row * D + load_col + 4]);
-            unpack_u32(ku4.z, ks, &s_k[load_row * D + load_col + 8]);
-            unpack_u32(ku4.w, ks, &s_k[load_row * D + load_col + 12]);
-            unpack_u32(vu4.x, vs, &s_v[load_row * D + load_col + 0]);
-            unpack_u32(vu4.y, vs, &s_v[load_row * D + load_col + 4]);
-            unpack_u32(vu4.z, vs, &s_v[load_row * D + load_col + 8]);
-            unpack_u32(vu4.w, vs, &s_v[load_row * D + load_col + 12]);
-        } else {
-#pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                s_k[load_row * D + load_col + i] = _Float16(0.0f);
-                s_v[load_row * D + load_col + i] = _Float16(0.0f);
-            }
-        }
-        __syncthreads();
-
-        // 1. Partial S[16, 16] = Q[:, wid*32..+32] * K[:, wid*32..+32]^T
-        F32x8 s_acc = {};
-#pragma unroll
-        for (int dt = 0; dt < DT_PER_WARP; ++dt) {
-            const Half16 kf = load_h16(s_k + l16 * D + (wid * DT_PER_WARP + dt) * 16U);
-            s_acc = wmma_f16(qf[dt], kf, s_acc);
-        }
-#pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            s_s_part[wid][(2U * e + rh) * TK + l16] = s_acc[e];
-        }
-        __syncthreads();
-
-        // 2. Reduce 8 partial S tiles & update online softmax (warp `wid` owns heads wid*2 + {0,1}).
-        {
-            float score = 0.0f;
-#pragma unroll
-            for (int p = 0; p < WARPS; ++p) score += s_s_part[p][h_soft * TK + l16];
-            const bool valid = (kt + l16 < k_sel);
-            const float sc = valid ? (score * inv_sqrt_d) : -INFINITY;
-            float m_tile = sc;
-            m_tile = fmaxf(m_tile, __shfl_xor(m_tile, 1, 32));
-            m_tile = fmaxf(m_tile, __shfl_xor(m_tile, 2, 32));
-            m_tile = fmaxf(m_tile, __shfl_xor(m_tile, 4, 32));
-            m_tile = fmaxf(m_tile, __shfl_xor(m_tile, 8, 32));
-
-            const float m_old = m_soft;
-            const float m_new = fmaxf(m_old, m_tile);
-            const float alpha = (m_new > -INFINITY && m_old > -INFINITY) ? expf(m_old - m_new) : 0.0f;
-            const float p = valid ? expf(sc - m_new) : 0.0f;
-
-            float l_tile = p;
-            l_tile += __shfl_xor(l_tile, 1, 32);
-            l_tile += __shfl_xor(l_tile, 2, 32);
-            l_tile += __shfl_xor(l_tile, 4, 32);
-            l_tile += __shfl_xor(l_tile, 8, 32);
-
-            m_soft = m_new;
-            l_soft = l_soft * alpha + l_tile;
-            s_p[h_soft * TK + l16] = static_cast<_Float16>(p);
-            if (l16 == 0U) {
-                s_alpha[h_soft] = alpha;
-            }
-        }
-        __syncthreads();
-
-        // 3. Rescale o_acc and accumulate P[16, 16] * V[16, wid*32..+32]
-#pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            const float alpha = s_alpha[2U * e + rh];
-#pragma unroll
-            for (int dt = 0; dt < DT_PER_WARP; ++dt) o_acc[dt][e] *= alpha;
-        }
-        const Half16 pf = load_h16(&s_p[l16 * TK]);
-#pragma unroll
-        for (int dt = 0; dt < DT_PER_WARP; ++dt) {
-            Half16 vf;
-            const unsigned col = (wid * DT_PER_WARP + dt) * 16U + l16;
-#pragma unroll
-            for (int kk = 0; kk < TK; ++kk) vf[kk] = s_v[kk * D + col];
-            o_acc[dt] = wmma_f16(pf, vf, o_acc[dt]);
-        }
-        if (kt + TK < k_sel) __syncthreads();
-    }
+    float m_soft;
+    float l_soft;
+    dsa_selected_wmma_core<HEADS, D, TK, WARPS>(
+        kv, kv_scales, ids_tok, q_tok, h_base, 0U, k_sel,
+        s_k, s_v, s_s_part, s_p, s_alpha, o_acc, m_soft, l_soft);
 
     // Publish final softmax denominators across warps; preserve NaNs (l != 0.0f).
     if (l16 == 0U) {
