@@ -148,25 +148,29 @@ __device__ __forceinline__ void core(Mat m, Rows rows, unsigned nr, Lds& lds, Ou
     const unsigned q1 = tid, r1 = q1 / 8U, c1 = q1 % 8U;
     const _Float16* src1 = (Q == 0 && stager && !Input::kFused) ? rows.input(r1 < nr ? r1 : 0U) : nullptr;
 
-    std::uint32_t raw[4][3];
-    U4 xa[Q > 0 ? Q : 1];
-    const auto fetch = [&](unsigned base, unsigned nk) {
+    struct StageRegs {
+        std::uint32_t raw[4][3];
+        U4 xa[Q > 0 ? Q : 1];
+    };
+    const auto fetch = [&](unsigned step, StageRegs& r) __attribute__((always_inline)) {
+        const unsigned base = step * 4U;
+        const unsigned nk = units - base < 4U ? units - base : 4U;
 #pragma unroll
         for (unsigned kk = 0; kk < 4U; ++kk) if (kk < nk) {
             const auto* tile = packed + (std::size_t{base + kk} * (m.output / 16U) + col0 / 16U + wave) * Bits * 32U;
-            raw[kk][0] = Dec::load_u32(tile, geo.oa);
-            raw[kk][1] = Dec::load_u32(tile, geo.ob);
-            raw[kk][2] = Dec::load_u32(tile, geo.oc);
+            r.raw[kk][0] = Dec::load_u32(tile, geo.oa);
+            r.raw[kk][1] = Dec::load_u32(tile, geo.ob);
+            r.raw[kk][2] = Dec::load_u32(tile, geo.oc);
         }
         if constexpr (!Input::kFused && Q > 0) {
 #pragma unroll
             for (unsigned j = 0; j < Q; ++j) {
-                xa[j] = U4{0, 0, 0, 0};
-                if (qcol[j] < nk * 2U) xa[j] = *reinterpret_cast<const U4*>(src[j] + base * 16U + qcol[j] * 8U);
+                r.xa[j] = U4{0, 0, 0, 0};
+                if (qcol[j] < nk * 2U) r.xa[j] = GroupedF16Issue::load16<U4>(src[j] + base * 16U + qcol[j] * 8U);
             }
         } else if constexpr (!Input::kFused) {
-            xa[0] = U4{0, 0, 0, 0};
-            if (stager && c1 < nk * 2U) xa[0] = *reinterpret_cast<const U4*>(src1 + base * 16U + c1 * 8U);
+            r.xa[0] = U4{0, 0, 0, 0};
+            if (stager && c1 < nk * 2U) r.xa[0] = GroupedF16Issue::load16<U4>(src1 + base * 16U + c1 * 8U);
         }
     };
     // Row fragment t (rows 16 t .. 16 t + 15) is live while it holds a row below nr. A ragged tile runs on the
@@ -175,12 +179,16 @@ __device__ __forceinline__ void core(Mat m, Rows rows, unsigned nr, Lds& lds, Ou
     // live fragments keep every operand and the order of their chain, so every stored value keeps its bits.
     const unsigned live = all_fragments ? MT : Dec::uni((nr + 15U) / 16U);
     Float8 acc[MT] = {};
-    fetch(0, units < 4U ? units : 4U);
-    for (unsigned base = 0; base < units; base += 4U) {
+    const unsigned steps = (units + 3U) / 4U;
+    unsigned cur_base = 0U, cur_nk = 0U;
+    const auto stage = [&](unsigned step, const StageRegs& r, unsigned) __attribute__((always_inline)) {
+        const unsigned base = step * 4U;
         const unsigned nk = units - base < 4U ? units - base : 4U;
+        cur_base = base;
+        cur_nk = nk;
 #pragma unroll
         for (unsigned kk = 0; kk < 4U; ++kk) if (kk < nk) {
-            const auto st = Dec::template TileStates<Bits>::from_words(raw[kk][0], raw[kk][1], raw[kk][2], geo.align);
+            const auto st = Dec::template TileStates<Bits>::from_words(r.raw[kk][0], r.raw[kk][1], r.raw[kk][2], geo.align);
             const unsigned o = wave * 16U + lane / 4U, p = kk * 8U + (lane & 3U);
             lds.stage.w[o][p] = __builtin_bit_cast(std::uint32_t, Dec::mul1_pair(st.template state<0>(), st.template state<1>()));
             lds.stage.w[o][p + 4U] = __builtin_bit_cast(std::uint32_t, Dec::mul1_pair(st.template state<2>(), st.template state<3>()));
@@ -191,24 +199,22 @@ __device__ __forceinline__ void core(Mat m, Rows rows, unsigned nr, Lds& lds, Ou
             input.template stage<NR>(m, nr, base, lds);
         } else if constexpr (Q > 0) {
 #pragma unroll
-            for (unsigned j = 0; j < Q; ++j) *reinterpret_cast<U4*>(&lds.stage.a[qrow[j]][qcol[j] * 4U]) = xa[j];
+            for (unsigned j = 0; j < Q; ++j) *reinterpret_cast<U4*>(&lds.stage.a[qrow[j]][qcol[j] * 4U]) = r.xa[j];
         } else if (stager) {
-            *reinterpret_cast<U4*>(&lds.stage.a[r1][c1 * 4U]) = xa[0];
+            *reinterpret_cast<U4*>(&lds.stage.a[r1][c1 * 4U]) = r.xa[0];
         }
-        __syncthreads();
-        if (base + 4U < units) {
-            const unsigned next = base + 4U;
-            fetch(next, units - next < 4U ? units - next : 4U);
-        }
+    };
+    // NT row fragments per wave; the first lim of them are live (wave-uniform scalar).
+    constexpr unsigned NT = CP == 1 ? MT : 4U;
+    const unsigned ot = CP == 1 ? wave : 2U * (wave & 3U), rt = CP == 1 ? 0U : 4U * (wave >> 2U);
+    const unsigned lim = Dec::uni(live > rt ? live - rt : 0U);
+    const auto step_fn = [&](unsigned) __attribute__((always_inline)) {
         asm volatile("" ::: "memory");
+        const unsigned base = cur_base, nk = cur_nk;
         const unsigned aoff = Input::kFused ? (base & 4U) * 8U : 0U;
         // The WMMA accumulator add is not round-to-nearest (synthetic drift grew linearly with K when one chain ran
         // over all of K): chain only the stage's k-units from +0, then fold the stage into the total with v_add_f32.
         Float8 part[MT] = {};
-        // NT row fragments per wave; the first lim of them are live (wave-uniform scalar).
-        constexpr unsigned NT = CP == 1 ? MT : 4U;
-        const unsigned ot = CP == 1 ? wave : 2U * (wave & 3U), rt = CP == 1 ? 0U : 4U * (wave >> 2U);
-        const unsigned lim = Dec::uni(live > rt ? live - rt : 0U);
         const auto full = [&] {
             for (unsigned kk = 0; kk < nk; ++kk) {
                 if constexpr (CP == 1) {
@@ -249,7 +255,12 @@ __device__ __forceinline__ void core(Mat m, Rows rows, unsigned nr, Lds& lds, Ou
         if (lim >= NT) full(); else masked();
 #pragma unroll
         for (unsigned t = 0; t < MT; ++t) acc[t] = acc[t] + part[t];  // a dead fragment adds +0 to +0
-        __syncthreads();
+    };
+    if (steps > 0U) {
+        // Two-stage prefetch with LDS-only barriers when steps is even (all K128+ matrices); fall back to OneStage otherwise.
+        if ((steps & 1U) == 0U) GroupedF16Issue::pipeline<false, StageRegs>(steps, fetch, stage, step_fn);
+        else GroupedF16Issue::pipeline<true, StageRegs>(steps, fetch, stage, step_fn);
+        GroupedF16Issue::barrier();  // drain lds.stage reads before lds.total overwrites the union
     }
     // acc[t][j] -> row index (16 t + 2 j + lane / 16), output wave * 16 + lane % 16; 64-row halves through lds.total.
     constexpr unsigned TH = MT < 4U ? MT : 4U;

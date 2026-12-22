@@ -808,27 +808,33 @@ __device__ __forceinline__ void split4_rows(const Exl3& w, unsigned output, unsi
 
 // Wide MoE core (STRIX_MMX_MOE_WIDE=1; the linear v10 scheme): CTA = 4 waves x 16 adjacent columns x one split; wave
 // owns 4 columns, streams their contiguous k-row runs (4 x Bits x 32 bytes) with 16-byte loads through a register
-// ring and a wave-private LDS row (rowbuf, 8 x Bits uint4 per wave; no barrier), reuses one activation read per k for
-// its 4 columns. Rows: static bucket R (rows past nrows read finite or stale LDS inputs; their results are never
-// stored). Same chains as split4_core (bitwise).
+// ring and a wave-private LDS row (rowbuf, 32 * UPL uint4 per wave, padded for unconditional stores; no barrier),
+// reuses one activation read per k for its 4 columns. Rows: static bucket R (rows past nrows read finite or stale LDS
+// inputs; their results are never stored). Same chains as split4_core (bitwise).
 constexpr unsigned kWideDepth = 4;
+constexpr unsigned kWideRowbufU = 64;  // max 32 * ceil(8 * Bits / 32) across Bits = 3, 5
 using WideV4 = std::uint32_t __attribute__((ext_vector_type(4)));
+using WideGV4 = const WideV4 __attribute__((address_space(1)));
 template <int Bits, int R>
 __device__ __forceinline__ void split16_core(const Exl3& w, unsigned output, unsigned kt, unsigned splits, unsigned col0,
                                              unsigned split, const _Float16* xs, unsigned nrows, unsigned wave, unsigned lane,
                                              WideV4* rowbuf_all, float* part0, std::size_t part_stride) {
-    constexpr unsigned runU = 8U * Bits, UPL = (runU + 31U) / 32U;
-    WideV4* rowbuf = rowbuf_all + wave * runU;
+    constexpr unsigned runU = 8U * Bits, UPL = (runU + 31U) / 32U, rowbufU = 32U * UPL;
+    static_assert(rowbufU <= kWideRowbufU, "kWideRowbufU must cover every wave's padded row buffer");
+    WideV4* rowbuf = rowbuf_all + wave * rowbufU;
     const unsigned k0 = kt * split / splits, k1 = kt * (split + 1) / splits, cols = output / 16U;
-    const auto* gw = reinterpret_cast<const WideV4*>(d::uniform(w.trellis));
+    // Global address space explicitly: the readfirstlane-rebuilt pointer is generic and would give flat loads, which
+    // also count on lgkmcnt, so any LDS wait would drain the weight ring.
+    const auto* gw = (WideGV4*)(reinterpret_cast<const WideV4*>(d::uniform(w.trellis)));
     const std::size_t kstride = static_cast<std::size_t>(cols) * 2U * Bits, cbase = static_cast<std::size_t>(col0) * 2U * Bits;
-    WideV4 ring[kWideDepth][UPL] = {};
+    WideV4 ring[kWideDepth][UPL];
+    // Branch-free: lanes past the run re-load its last 16 bytes (same cache line, never read from rowbuf).
     auto load = [&](unsigned k, auto slot) __attribute__((always_inline)) {
         constexpr unsigned q = decltype(slot)::value;
 #pragma unroll
         for (unsigned u = 0; u < UPL; ++u) {
             const unsigned e = lane + 32U * u;
-            if (e < runU) ring[q][u] = gw[static_cast<std::size_t>(k) * kstride + cbase + e];
+            ring[q][u] = gw[static_cast<std::size_t>(k) * kstride + cbase + (e < runU ? e : runU - 1U)];
         }
     };
     const d::LaneGeom<Bits> geo(lane);
@@ -839,14 +845,13 @@ __device__ __forceinline__ void split16_core(const Exl3& w, unsigned output, uns
         for (int r = 0; r < R; ++r) sums[c][r][0] = sums[c][r][1] = 0.0F;
     const auto* rl = (d::LocalU32*)(reinterpret_cast<const std::uint32_t*>(rowbuf));
     const auto* xw = (d::LocalU32*)(reinterpret_cast<const std::uint32_t*>(xs)) + (lane & 3U);
-    auto step = [&](unsigned k, auto slot) __attribute__((always_inline)) {
+    // Unconditional LDS store (padded rowbuf) and compile-time Load flag instead of `if (k + kWideDepth < k1)`:
+    // a divergent store block or conditionally issued load makes the waitcnt pass fall back to vmcnt(0) inside the loop.
+    auto step = [&](unsigned k, auto slot, auto with_load) __attribute__((always_inline)) {
         constexpr unsigned q = decltype(slot)::value;
 #pragma unroll
-        for (unsigned u = 0; u < UPL; ++u) {
-            const unsigned e = lane + 32U * u;
-            if (e < runU) rowbuf[e] = ring[q][u];
-        }
-        if (k + kWideDepth < k1) load(k + kWideDepth, slot);
+        for (unsigned u = 0; u < UPL; ++u) rowbuf[lane + 32U * u] = ring[q][u];
+        if constexpr (decltype(with_load)::value) load(k + kWideDepth, slot);
         d::Half2 act[R][2];
 #pragma unroll
         for (int r = 0; r < R; ++r) {
@@ -868,21 +873,37 @@ __device__ __forceinline__ void split16_core(const Exl3& w, unsigned output, uns
             }
             d::compute_slot<Bits, R>(cur, geo, static_cast<unsigned>(R), sums[c]);
         }
+        // Keep step boundaries: prevents hoisting LDS stores and sinking refill loads across steps.
+        __builtin_amdgcn_sched_barrier(0);
     };
     using S0 = std::integral_constant<unsigned, 0>;
     using S1 = std::integral_constant<unsigned, 1>;
     using S2 = std::integral_constant<unsigned, 2>;
     using S3 = std::integral_constant<unsigned, 3>;
-    if (k0 + 0 < k1) load(k0 + 0, S0{});
-    if (k0 + 1 < k1) load(k0 + 1, S1{});
-    if (k0 + 2 < k1) load(k0 + 2, S2{});
-    if (k0 + 3 < k1) load(k0 + 3, S3{});
-    for (unsigned k = k0; k < k1; k += 4) {
-        step(k, S0{});
-        if (k + 1 < k1) step(k + 1, S1{});
-        if (k + 2 < k1) step(k + 2, S2{});
-        if (k + 3 < k1) step(k + 3, S3{});
+    using Ld = std::true_type;
+    using NoLd = std::false_type;
+    // Issue order pinned (sched barriers) so in-order vmcnt tracks slot 0 oldest -> slot 3 youngest.
+    __builtin_amdgcn_sched_barrier(0);
+    load(k0 + 0, S0{});
+    __builtin_amdgcn_sched_barrier(0);
+    load(k0 + 1, S1{});
+    __builtin_amdgcn_sched_barrier(0);
+    load(k0 + 2, S2{});
+    __builtin_amdgcn_sched_barrier(0);
+    load(k0 + 3, S3{});
+    __builtin_amdgcn_sched_barrier(0);
+    // k-tiles [k0, k1) in groups of kWideDepth (MiniMax splits are 24 k-tiles = 6 * 4); last group peeled at compile time.
+    unsigned k = k0;
+    for (; k + kWideDepth < k1; k += kWideDepth) {
+        step(k + 0, S0{}, Ld{});
+        step(k + 1, S1{}, Ld{});
+        step(k + 2, S2{}, Ld{});
+        step(k + 3, S3{}, Ld{});
     }
+    step(k + 0, S0{}, NoLd{});
+    step(k + 1, S1{}, NoLd{});
+    step(k + 2, S2{}, NoLd{});
+    step(k + 3, S3{}, NoLd{});
 #pragma unroll
     for (unsigned c = 0; c < 4; ++c)
 #pragma unroll
@@ -921,7 +942,7 @@ __device__ __forceinline__ void publish_gu_ready(const Args& a, unsigned slot, u
 
 // One gate/up CTA of slot `slot` (rows: the slot's call rows, or 0..nrows-1 for the shared expert).
 // ready != 0: the pipelined launch; each finished block is published with that epoch.
-// Wide: cg indexes 16-column groups (2 output blocks per CTA) and the wide core runs (rowbuf: 4 x 8 x Bits uint4).
+// Wide: cg indexes 16-column groups (2 output blocks per CTA) and the wide core runs (rowbuf: 4 x kWideRowbufU uint4).
 struct MinimaxDecodeOps {
     template <class... T> static __device__ __forceinline__ decltype(auto) last_arrival(T&&... values) {
         return strix::minimax::moe::opt::last_arrival(static_cast<T&&>(values)...);
@@ -989,7 +1010,7 @@ __device__ __forceinline__ void gate_up4_cta(const Args& a, unsigned bxr, unsign
 template <int MaxR, int Depth, int W, int DepthBig, bool SkipShared, bool Wide = false, bool Single = false>
 __global__ __launch_bounds__(32 * W) void gate_up4_kernel(Args a) {
     __shared__ _Float16 xs[MaxR * kSplitCh];
-    __shared__ WideV4 rowbuf[Wide ? 4 * 8 * 5 : 1];
+    __shared__ WideV4 rowbuf[Wide ? 4 * kWideRowbufU : 1];
     gate_up4_cta<MaxR, Depth, W, DepthBig, SkipShared, Wide, Single>(a, blockIdx.x, blockIdx.y, blockIdx.z, xs, rowbuf);
 }
 
@@ -1002,7 +1023,7 @@ template <int MaxR, int Depth, int DepthBig, bool Wide = false>
 __global__ __launch_bounds__(128) void router_shared_kernel(Args a) {
     __shared__ float wsm[kRsChunk];
     __shared__ _Float16 xs[MaxR * kSplitCh];
-    __shared__ WideV4 rowbuf[Wide ? 4 * 8 * 5 : 1];
+    __shared__ WideV4 rowbuf[Wide ? 4 * kWideRowbufU : 1];
     const unsigned wave = threadIdx.x >> 5U, lane = threadIdx.x & 31U;
     if (blockIdx.x < kExperts) {
         const unsigned e = blockIdx.x;
@@ -1076,7 +1097,7 @@ template <int MaxR, int Depth, int W, int DepthBig, bool Wide = false, bool Sing
           bool Split = false>
 __global__ __launch_bounds__(32 * W) void down4_kernel(Args a) {
     alignas(16) __shared__ _Float16 xs[MaxR * kSplitCh];
-    __shared__ WideV4 rowbuf[Wide ? 4 * 8 * 5 : 1];
+    __shared__ WideV4 rowbuf[Wide ? 4 * kWideRowbufU : 1];
     if constexpr (Split) {
         constexpr unsigned groups = Wide ? kHidden / 256U : kHidden / (16U * W);
         const unsigned bx = a.dn_cg0 + blockIdx.x % a.dn_half + groups * (blockIdx.x / a.dn_half);
@@ -1094,7 +1115,7 @@ __global__ __launch_bounds__(32 * W) void down4_kernel(Args a) {
 template <int MaxR, int Depth, int W, int DepthBig, bool Wide, bool Single, bool SharedFirst>
 __global__ __launch_bounds__(32 * W) void moe_pipe4_kernel(Args a, unsigned gu_x, unsigned gu_z, unsigned slots, unsigned dn_x) {
     alignas(16) __shared__ _Float16 xs[MaxR * kSplitCh];
-    __shared__ WideV4 rowbuf[Wide ? 4 * 8 * 5 : 1];
+    __shared__ WideV4 rowbuf[Wide ? 4 * kWideRowbufU : 1];
     __shared__ unsigned s_ticket;
     DecodeCore::pipe4<MaxR, Depth, W, DepthBig, Wide, Single, SharedFirst>(a, gu_x, gu_z, slots, dn_x, xs, rowbuf, s_ticket);
 }
