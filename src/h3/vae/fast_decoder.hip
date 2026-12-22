@@ -419,12 +419,13 @@ std::vector<float> GpuDecoder::decode_impl(const H16& z_norm, int T, int H, int 
         unsigned(H), unsigned(W), kSuffix, unsigned(F),
         {rh(0.229F), rh(0.224F), rh(0.225F)}, {rh(0.485F), rh(0.456F), rh(0.406F)}};
     std::vector<float> out;
-    if (!shard && (device_finalize_ || rgb)) {  // whole-clip geometry only
-        // The entire Q,K,V region is dead. The projection precedes it and
-        // never aliases the destination, including for a partial last block.
+    if (device_finalize_ || (!shard && rgb)) {
+        // Unsharded: the entire Q,K,V region is dead and holds planar FP32 or RGB24.
+        // Sharded: Q,K,V are separate allocations so Q alone cannot hold planar FP32
+        // for T >= 2; allocate a temporary device output buffer when opted in.
         const auto finish = [&]<class Pixel>(std::vector<Pixel>& result) {
             const auto n = 3 * shape.plane() * shape.frames;
-            auto* dst = reinterpret_cast<Pixel*>(q);
+            auto* dst = !shard ? reinterpret_cast<Pixel*>(q) : sc.get<Pixel>(n);
             STRIX_HIP_LAUNCH(Rdna3Layout, ::strix::vision::patch_output_kernel<<<
                 dim3(unsigned((shape.plane() + 1023) / 1024), shape.frames), 256, 0, st>>>(pr, shape, dst));
             ck(hipGetLastError(), "finalize");
