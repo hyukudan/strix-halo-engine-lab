@@ -289,11 +289,33 @@ class GatedBank {
             // A landing outlives the layers between its prediction and its demand.
             opt.dg_landing_ttl = 4;
             opt.dg_landing_max_queued = ::strix::exec::available_prefetch(opt.dg_landing_blocks, 0, 24);
+            // Resolve TS_DG_DISK_QUEUE_AUTO with opt.weight_dirs set so multi-NVMe
+            // setups (e.g. 3x NVMe -> q=18, staging=18) are properly budgeted before
+            // ts_open instead of being clamped to 8.
+            if (opt.dg_disk_queue == TS_DG_DISK_QUEUE_AUTO && opt.dg_disk_tier &&
+                !dirs.empty() && !opt.pin_planned && seed.pinned.empty()) {
+                constexpr uint64_t kGiB = 1ull << 30;
+                ts_budget_in in{};
+                ts_budget_in_defaults(&in);
+                in.keys = uint32_t(ts_desc_total_units(d));
+                in.slot_bytes = in.unit_bytes = (uint64_t(bytes) + 4095ULL) / 4096ULL * 4096ULL;
+                in.arena_spares = uint32_t(ts_desc_n_layers(d)) * budget.dynamic_slots_per_layer +
+                                  budget.ring_slots;
+                in.host_spares = budget.host_spare_units;
+                in.vram_total_bytes = budget.device_bytes;
+                in.vram_margin_bytes = uint64_t(budget.margin_gib * double(kGiB)) + (1ull << 20);
+                in.ram_total_bytes = budget.host_pinned_bytes;
+                in.max_pinned_bytes = budget.host_pinned_bytes;
+                in.load_staging_bytes = std::max(kGiB / 4, 4 * in.unit_bytes);
+                if (ts_budget_in_dg_library(&in, d, &opt) == TS_OK &&
+                    in.dg_disk_queue >= 2 && in.dg_disk_queue <= 24) {
+                    opt.dg_disk_queue = in.dg_disk_queue;
+                    if (!opt.dg_disk_staging)
+                        opt.dg_disk_staging = in.staging;
+                }
+            }
             // TierStream requires dg_disk_queue > 1 with landing blocks (dg_layout.cpp:254).
-            // Clamp TS_DG_DISK_QUEUE_AUTO to 8 here until planner() receives opt.weight_dirs:
-            // planner() runs above before opt.weight_dirs is set (so AUTO is budgeted for
-            // 1 location: q=8, staging=8), and leaving AUTO enabled with multi-location
-            // weight_dirs lets ts_open resolve q=clamp(6*L, 8, 24) and fail TS_E_CAPACITY.
+            // Fall back to 8 if AUTO was not resolved above.
             if (opt.dg_disk_queue == TS_DG_DISK_QUEUE_AUTO || opt.dg_disk_queue < 2)
                 opt.dg_disk_queue = 8;
         }
@@ -374,6 +396,55 @@ class GatedBank {
         checked(ts_dg_enqueue_end(ctx.get(), gate.stream));
         checked(ts_end(ctx.get()));
         local.reset();
+    }
+    // Single-token multi-layer pass (DS41 pattern): open one TierStream token
+    // on `stream` before the layer loop, export/wait each gated layer on the
+    // same stream, and close once at the end of the forward pass.
+    void begin_pass(Queue stream, unsigned active_layers = 0) {
+        Wait wait{*this};
+        auto c = ctx.get();
+        std::vector<uint32_t> active_rows(layers, 0U);
+        if (active_layers == 0 || active_layers >= layers) {
+            std::fill(active_rows.begin(), active_rows.end(), 1U);
+        } else {
+            for (unsigned i = 0; i < active_layers; ++i)
+                active_rows[i] = 1U;
+        }
+        gate.join_rows();
+        checked(ts_begin(c, active_rows.data(), static_cast<unsigned>(active_rows.size())));
+        open = true;
+        try {
+            checked(ts_dg_enqueue_begin(c, stream));
+        } catch (...) {
+            open = false;
+            (void)ts_end(c);
+            throw;
+        }
+    }
+    void export_wait_layer(unsigned layer, const int32_t *d_ids, int count, Queue stream) {
+        Wait wait{*this};
+        auto c = ctx.get();
+        g = gated(layer);
+        checked(ts_dg_enqueue_export(c, g, d_ids, count, 0, stream));
+        checked(ts_dg_enqueue_wait(c, g, stream));
+    }
+    void end_pass(Queue stream) {
+        if (!std::exchange(open, false))
+            return;
+        gate.join_rows();
+        const auto s_enq = ts_dg_enqueue_end(ctx.get(), stream);
+        const auto s_end = ts_end(ctx.get());
+        local.reset();
+        g = -1;
+        checked(s_enq);
+        checked(s_end);
+    }
+    void abort_pass(Queue stream) noexcept {
+        if (!std::exchange(open, false))
+            return;
+        (void)stream;
+        local.reset();
+        g = -1;
     }
     // Between tokens. Keep the leading ids of a sorted global list on the
     // device without an export, at most limit of them. Returns how many
