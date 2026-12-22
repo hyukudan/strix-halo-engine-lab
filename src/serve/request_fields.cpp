@@ -72,6 +72,14 @@ void refuse_unexecuted(const Json& body, bool allow_constraints, bool allow_sele
     const auto set = [&](const char* key) -> const Json* { const auto* v = body.find(key); return v && !v->is_null() ? v : nullptr; };
     for (const char* key : {"prefill_exact_fp16", "prefill_disable"})
         if (set(key)) refuse(key, "prefill identity overrides are server-level only");
+    if (const auto* v = set("ignore_eos"); v && !(v->is_bool() && !v->as_bool()))
+        refuse("ignore_eos", "ignore_eos");
+    if (const auto* v = set("min_tokens"); v && (!v->is_number() || number_or_nan(*v) != 0.0))
+        refuse("min_tokens", "min_tokens");
+    if (const auto* v = set("stop_token_ids"); v && (!v->is_array() || v->size() != 0U))
+        refuse("stop_token_ids", "stop_token_ids");
+    for (const char* key : {"guided_json", "guided_regex", "guided_choice", "guided_grammar"})
+        if (set(key)) refuse(key, key);
     if (!allow_selection) {
         for (const char* key : {"presence_penalty", "frequency_penalty"})
             if (const auto* v = set(key); v && (!v->is_number() || number_or_nan(*v) != 0.0)) refuse(key, key);

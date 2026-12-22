@@ -2473,7 +2473,11 @@ int main(int argc, char** argv) try {
         auto responses = request("FORCE", 4, 20, 64);
         responses.set("input", Json("FORCE")); responses.set("max_output_tokens", Json(64));
         auto rr = http(port, "POST", "/v1/responses", responses.dump(), mode);
-        check(rr.status == 200 && at(at(parse_json(rr.body), "strix"), "thinking").find("forced_ids"), "Responses executes policy");
+        const auto rr_json = parse_json(rr.body);
+        check(rr.status == 200 && at(at(rr_json, "strix"), "thinking").find("forced_ids"), "Responses executes policy");
+        check(at(at(at(rr_json, "usage"), "output_tokens_details"), "reasoning_tokens").as_int() == 4, "Responses usage output_tokens_details.reasoning_tokens");
+        check(at(rr_json, "max_output_tokens").as_int() == 64, "Responses echoes max_output_tokens");
+        check(at(at(at(composed, "usage"), "completion_tokens_details"), "reasoning_tokens").as_int() > 0, "chat usage completion_tokens_details.reasoning_tokens");
         const auto before = engine.prompts().size();
         for (auto invalid : {request("FORCE", 0, 20, 64), request("FORCE", 5, 64, 64), request("FORCE", 5, 20, 1)})
             check(run(invalid).status == 400, "impossible budget rejected");
@@ -2995,10 +2999,14 @@ int main(int argc, char** argv) try {
         const auto& usage = at(full, "usage");
         check(at(usage, "input_tokens").as_int() + at(usage, "output_tokens").as_int() == at(usage, "total_tokens").as_int() &&
             at(at(usage, "input_tokens_details"), "cached_tokens").as_int() == 0, "responses usage");
+        check(!at(usage, "output_tokens_details").find("reasoning_tokens"), "responses does not fabricate reasoning_tokens=0 when unmeasured");
         check(at(at(full, "strix"), "sampling_requested").as_string() == "sample" && at(at(full, "strix"), "sampling_effective").as_string() == "greedy" &&
             !at(at(full, "strix"), "note").as_string().empty(), "responses downgrade receipt");
-        const auto incomplete = parse_json(http(port, "POST", "/v1/responses", R"({"input":"Hi","max_output_tokens":4})", auth).body);
+        const auto incomplete_resp = http(port, "POST", "/v1/responses", R"({"input":"Hi","max_output_tokens":4,"instructions":"Be brief.","temperature":0.5,"top_p":0.9})", auth);
+        const auto incomplete = parse_json(incomplete_resp.body);
         check(at(incomplete, "status").as_string() == "incomplete" && at(at(incomplete, "incomplete_details"), "reason").as_string() == "max_output_tokens", "responses non-stream incomplete");
+        check(at(incomplete, "instructions").as_string() == "Be brief." && at(incomplete, "max_output_tokens").as_int() == 4 &&
+            at(incomplete, "temperature").as_double() == 0.5 && at(incomplete, "top_p").as_double() == 0.9, "responses echoes request fields");
         const auto status = parse_json(http(port, "GET", "/api/status", "").body);
         check(at(at(status, "requests").as_array()[0], "route").as_string() == "responses", "responses recent request route");
         // Host power telemetry is not part of the open status: with an API key configured it needs the key.
@@ -3229,6 +3237,9 @@ int main(int argc, char** argv) try {
         const std::vector<std::pair<std::string, std::string>> refused = {
             {"prefill_exact_fp16", "true"}, {"prefill_exact_fp16", "false"},
             {"prefill_disable", R"(["gdn_chunked"])"},
+            {"ignore_eos", "true"}, {"min_tokens", "3"}, {"stop_token_ids", R"([42])"},
+            {"guided_json", R"({"type":"object"})"}, {"guided_regex", R"("abc")"},
+            {"guided_choice", R"(["a","b"])"}, {"guided_grammar", R"("root ::= 'a'")"},
             {"presence_penalty", R"(0.5)"}, {"frequency_penalty", R"(-1)"}, {"repetition_penalty", R"(1.1)"},
             {"logit_bias", R"({"5":-100})"}, {"logprobs", R"(true)"}, {"top_logprobs", R"(3)"},
             {"response_format", R"({"type":"json_object"})"}, {"parallel_tool_calls", R"(false)"}, {"tool_choice", R"("required")"},
@@ -3248,8 +3259,10 @@ int main(int argc, char** argv) try {
         check(any.status == 400, "messages forced tool_choice refused");
         for (const char* body : {R"({"input":"Hi","include":["reasoning.encrypted_content"]})", R"({"input":"Hi","truncation":"auto"})", R"({"input":"Hi","max_tool_calls":2})"})
             check(http(port, "POST", "/v1/responses", body, auth).status == 400, std::string("responses refuses ") + body);
+        const auto steer = http(port, "POST", "/v1/chat/completions", R"({"messages":[{"role":"user","content":"Hi"}],"steering_scale":0.5})", auth);
+        check(steer.status == 400 && at(at(parse_json(steer.body), "error"), "param").as_string() == "steering_scale", "steering_scale refused when unloaded");
         check(engine.prompts().size() == before, "refused requests never reach the engine");
-        const auto neutral = http(port, "POST", "/v1/chat/completions", R"({"messages":[{"role":"user","content":"Hi"}],"presence_penalty":0,"frequency_penalty":0,"logit_bias":{},"logprobs":false,"top_logprobs":0,"response_format":{"type":"text"},"parallel_tool_calls":true,"tool_choice":"auto"})", auth);
+        const auto neutral = http(port, "POST", "/v1/chat/completions", R"({"messages":[{"role":"user","content":"Hi"}],"ignore_eos":false,"min_tokens":0,"stop_token_ids":[],"presence_penalty":0,"frequency_penalty":0,"logit_bias":{},"logprobs":false,"top_logprobs":0,"response_format":{"type":"text"},"parallel_tool_calls":true,"tool_choice":"auto"})", auth);
         check(neutral.status == 200, "neutral values pass " + neutral.body);
         const auto neutral_messages = http(port, "POST", "/v1/messages", R"({"max_tokens":8,"messages":[{"role":"user","content":"Hi"}],"tool_choice":{"type":"auto"}})", auth);
         check(neutral_messages.status == 200, "messages auto tool_choice passes " + neutral_messages.body);
@@ -3406,6 +3419,21 @@ int main(int argc, char** argv) try {
         const auto content = stream_text(r.body, &reasoning, &finish, &usage, nullptr);
         check(content == "Hello there, friend." && reasoning == "Let me think.", "chat stream deltas [" + content + "] [" + reasoning + "]");
         check(finish == "stop" && usage && r.body.ends_with("data: [DONE]\n\n"), "chat stream finish, usage and [DONE]");
+    }
+    {
+        const auto r = http(port, "POST", "/v1/completions",
+            R"({"prompt":"Hi","stream":true,"stream_options":{"include_usage":true}})", auth);
+        int usage_frames = 0;
+        bool trailing_usage = false;
+        for (const auto& frame : sse_data(r.body)) {
+            if (frame.find("usage")) {
+                ++usage_frames;
+                const auto* choices = frame.find("choices");
+                if (choices && choices->is_array() && choices->size() == 0U)
+                    trailing_usage = true;
+            }
+        }
+        check(r.status == 200 && usage_frames == 1 && trailing_usage && r.body.ends_with("data: [DONE]\n\n"), "completions stream emits usage once in trailing chunk");
     }
     {
         // tool_choice "none" after a history with tool calls (Chat, Responses, Messages; streamed or not): the scripted

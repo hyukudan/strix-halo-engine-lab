@@ -2083,6 +2083,11 @@ struct ApiService::Impl {
         details.set("cached_tokens", Json(o.stats.cached_tokens + o.stats.imported_tokens));  // not prefilled for this request
         if (config.timed_completion_envelope) details.set("cached_tokens", Json(o.stats.cached_tokens));
         if (!config.compact_chat_envelope || config.timed_completion_envelope) usage.set("prompt_tokens_details", std::move(details));
+        if (!config.compact_chat_envelope && !config.timed_completion_envelope && o.stats.constraint && o.stats.constraint->reasoning_tokens > 0U) {
+            Json cdetails = Json::object();
+            cdetails.set("reasoning_tokens", Json(static_cast<std::uint64_t>(o.stats.constraint->reasoning_tokens)));
+            usage.set("completion_tokens_details", std::move(cdetails));
+        }
         return usage;
     }
     // Shared power receipt of a finished request, over the span the queue stamped on its stats (execution begin and
@@ -2129,7 +2134,7 @@ struct ApiService::Impl {
         return config.compact_chat_envelope ? std::string(prefix)+std::to_string(++chat_sequence) : random_id(prefix);
     }
     std::string public_finish(const Outcome& o) const {
-        return o.finish == "cancelled" && (config.timed_completion_envelope || !config.compact_chat_envelope) ? "stop" : o.finish;
+        return o.finish == "cancelled" ? "stop" : o.finish;
     }
     void execution_error(const Outcome& o, const Json& body) const {
         if (config.session_error_envelope && named_session(body)) throw session_failure(o.error);
@@ -2747,6 +2752,7 @@ struct ApiService::Impl {
         const auto spec = constraint(body, prompt, params, stops, limit, true);
         auto ticket = submit(prompt.tokens, limit, params, chat, prompt.stable_prefix, spec, prompt.context,
                              std::move(prompt.message_starts), prompt.session_anchor, prompt.thinking);
+        queue_headers(response, *ticket);
         const auto id = config.timed_completion_envelope ? completion_id("resp_") : random_id("resp_");
         const auto created = unix_now();
         RecentRequest entry{id, "responses", "ok", created};
@@ -2767,6 +2773,8 @@ struct ApiService::Impl {
             const Outcome& o = run ? *run : none;
             Json out = Json::object(); out.set("id", Json(id)); out.set("object", Json("response")); out.set("created_at", Json(created));
             out.set("status", Json(status)); out.set("model", Json(config.model_id)); out.set("output", std::move(output));
+            for (const char* echoed : {"instructions", "max_output_tokens", "temperature", "top_p"})
+                if (const auto* v = body.find(echoed); v && !v->is_null()) out.set(echoed, *v);
             if (status == "incomplete") {  // the budget ran out, or a tool call was cut (stop string, end of sequence)
                 Json d = Json::object(); d.set("reason", Json(o.stats.constraint ? o.stats.constraint->reason : o.finish == "length" ? "max_output_tokens" : "unfinished_tool_call"));
                 out.set("incomplete_details", std::move(d));
@@ -2775,7 +2783,10 @@ struct ApiService::Impl {
             Json usage = Json::object(); usage.set("input_tokens", Json(o.stats.prompt_tokens));
             Json details = Json::object(); details.set("cached_tokens", Json(o.stats.cached_tokens + o.stats.imported_tokens));
             usage.set("input_tokens_details", std::move(details)); usage.set("output_tokens", Json(o.output_tokens));
-            usage.set("output_tokens_details", Json::object()); usage.set("total_tokens", Json(o.stats.prompt_tokens + o.output_tokens));
+            Json out_details = Json::object();
+            if (o.stats.constraint)
+                out_details.set("reasoning_tokens", Json(static_cast<std::uint64_t>(o.stats.constraint->reasoning_tokens)));
+            usage.set("output_tokens_details", std::move(out_details)); usage.set("total_tokens", Json(o.stats.prompt_tokens + o.output_tokens));
             out.set("usage", std::move(usage)); out.set("strix", config.stream_receipts || spec ? receipt(run, note, chat, limit, params, spec) : engine_json(o, note, chat));
             if (run && config.timed_completion_envelope) out.set("timings", timing_data(note, &o));
             return out;
@@ -2935,7 +2946,7 @@ struct ApiService::Impl {
         const auto stops = stop_strings(body.find("stop"));
         const bool stream = bool_or(body, "stream", false);
         bool include_usage = false;
-        if (const auto* options = body.find("stream_options"); config.timed_completion_envelope && options && options->is_object()) include_usage = bool_or(*options,"include_usage",false);
+        if (const auto* options = body.find("stream_options"); options && options->is_object()) include_usage = bool_or(*options, "include_usage", false);
         const auto interval = keepalive_seconds(body);
         const auto progress_interval = progress_seconds(body);
         const auto limit = max_tokens(body, prompt.size());
@@ -2958,7 +2969,7 @@ struct ApiService::Impl {
             out.set("model", Json(config.model_id));
             Json choices = Json::array(); choices.push(std::move(choice));
             out.set("choices", std::move(choices));
-            if (final_usage && outcome) { if (!stream || !config.timed_completion_envelope) out.set("usage", usage_json(*outcome)); if (config.timed_completion_envelope) completion_data(out,*outcome,body,note); else out.set("strix", (config.stream_receipts ? receipt(outcome, note, body, limit, sampling_params) : engine_json(*outcome, note, body))); }
+            if (final_usage && outcome) { if (!stream || (!config.timed_completion_envelope && !include_usage)) out.set("usage", usage_json(*outcome)); if (config.timed_completion_envelope) completion_data(out,*outcome,body,note); else out.set("strix", (config.stream_receipts ? receipt(outcome, note, body, limit, sampling_params) : engine_json(*outcome, note, body))); }
             if (final_usage && outcome && config.request_timings && !config.timed_completion_envelope) out.set("timings", request_timings_json(*outcome));
             if (stream && (config.stream_receipts || spec) && first_chunk && !outcome) out.set("strix", initial_receipt);
             first_chunk = false;
@@ -2967,7 +2978,7 @@ struct ApiService::Impl {
         if (!stream) {
             auto outcome = drive(ticket, stops, {}, [&] { return !response.client_gone(); }, {}, spec);
             if (!outcome.error.empty()) execution_error(outcome, body);
-            const auto reply = chunk(outcome.text, Json(outcome.finish == "cancelled" ? "stop" : outcome.finish), true, &outcome).dump();
+            const auto reply = chunk(outcome.text, Json(public_finish(outcome)), true, &outcome).dump();
             finish_entry(entry, outcome);
             response.send(200, "application/json", reply);
             return;
@@ -2998,11 +3009,12 @@ struct ApiService::Impl {
             finish_entry(entry, outcome);
             return;
         }
-        writer.write("data: " + chunk("", Json(outcome.finish == "cancelled" ? "stop" : outcome.finish), true, &outcome).dump() + "\n\n");
-        if (config.timed_completion_envelope && include_usage) {
+        writer.write("data: " + chunk("", Json(public_finish(outcome)), true, &outcome).dump() + "\n\n");
+        if (include_usage) {
             Json out=Json::object(); out.set("id",Json(id)); out.set("object",Json("text_completion")); out.set("created",Json(created));
             out.set("model",Json(config.model_id)); out.set("choices",Json::array()); out.set("usage",usage_json(outcome));
-            completion_data(out,outcome,body,note,false); writer.write("data: "+out.dump()+"\n\n");
+            if (config.timed_completion_envelope) completion_data(out,outcome,body,note,false);
+            writer.write("data: "+out.dump()+"\n\n");
         }
         writer.write("data: [DONE]\n\n");
         response.end_stream();

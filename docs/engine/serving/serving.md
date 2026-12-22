@@ -1046,7 +1046,7 @@ window stream shared by all slots. The calibration replay runs once.
 - Generation fields the server does not execute yet are refused with a 400 naming the field, on every route:
   `response_format` other than text / `json_object` / `json_schema` ([constrained output](#constrained-json-output)), `parallel_tool_calls: false`, `required` or named
   `tool_choice` (Anthropic: `any` / `tool`, `disable_parallel_tool_use: true`), `strict` tools, legacy `functions` /
-  `function_call`; on completions also `n` / `best_of` other than 1, a `suffix`; on
+  `function_call`, `ignore_eos`, `min_tokens`, `stop_token_ids`, `guided_json` / `guided_regex` / `guided_choice` / `guided_grammar`; on completions also `n` / `best_of` other than 1, a `suffix`; on
   messages `thinking.type` other than `enabled` / `disabled` and non-null `output_config` members. Neutral values are accepted.
   Enabled `thinking.budget_tokens` is accepted and stated in `strix.note` as not enforced, unless the server runs
   with `--http-anthropic-thinking-budget enforce`, which maps it to `thinking-budget-v1` ([thinking budget](#thinking-budget)).
