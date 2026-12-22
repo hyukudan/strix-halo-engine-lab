@@ -3505,6 +3505,9 @@ class FlashFastCudaRunner {
             cudaStream_t stream = nullptr;
             bool *flag = nullptr;
             bool committed = false;
+            TsPassGuard() = default;
+            TsPassGuard(const TsPassGuard &) = delete;
+            TsPassGuard &operator=(const TsPassGuard &) = delete;
             ~TsPassGuard() {
                 if (!committed && bank && flag && *flag) {
                     *flag = false;
@@ -3521,7 +3524,9 @@ class FlashFastCudaRunner {
             if (ts_trunk_moe > 0U) {
                 ts_bank_->begin_pass(stream_, ts_trunk_moe);
                 ts_1pass_open_ = true;
-                ts_pass_guard = {ts_bank_, stream_, &ts_1pass_open_, false};
+                ts_pass_guard.bank = ts_bank_;
+                ts_pass_guard.stream = stream_;
+                ts_pass_guard.flag = &ts_1pass_open_;
             }
         }
 #endif
