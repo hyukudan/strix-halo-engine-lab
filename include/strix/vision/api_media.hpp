@@ -10,7 +10,8 @@
 //
 // encode() may be called from several request threads. Two locks keep hits off the device queue:
 // - state_mutex_ guards known_, clock_, in_flight_ and stats_ for brief in-memory operations only (never held across
-//   host preprocessing, cache/interner calls, or device encodes).
+//   host preprocessing, cache/interner lookups, or device encodes; assigning flight->lease may retain/release an
+//   EmbedLease under state_mutex_, which is safe because EmbedInterner never calls back into the bridge).
 // - device_mutex_ guards lazy initialization (started_) and the encoder backend call on a miss; cache and lease hits
 //   never acquire it.
 // The two mutexes are never held at the same time (deadlock-free). Per-digest single-flight ensures concurrent misses

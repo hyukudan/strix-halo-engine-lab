@@ -552,6 +552,34 @@ int main(int argc, char** argv) {
         sf_backend.set_throw_always(false);
         const auto retry_span = sf.encode(item_of(png, 81), 64);
         CHECK(retry_span.lease && retry_span.lease.rows().data == rows1 && sf_backend.calls() == 3U);
+
+        // Single-flight with cache == nullptr: waiters still receive the leader's lease directly and encode runs once.
+        {
+            BlockingBackend nc_backend(backend);
+            session::EmbedInterner nc_interner;
+            ApiMediaBridge nc(adapter, nc_backend, tower.w, nullptr, nc_interner, sfo);
+            nc_backend.arm_hold();
+            std::vector<serve::ApiMediaSpan> nc_spans(kWaiters);
+            std::vector<int> nc_statuses(kWaiters, -99);
+            std::vector<std::thread> nc_threads;
+            for (unsigned t = 0; t < kWaiters; ++t) {
+                nc_threads.emplace_back([&, t] {
+                    nc_statuses[t] = status_of([&] { nc_spans[t] = nc.encode(item_of(png, 82), 64); });
+                });
+            }
+            CHECK(nc_backend.wait_entered());
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            nc_backend.release();
+            for (auto& t : nc_threads) t.join();
+            CHECK(nc_backend.calls() == 1U);
+            const std::uint32_t nc_handle = nc_spans[0].lease ? nc_spans[0].lease.handle() : 0U;
+            for (unsigned t = 0; t < kWaiters; ++t) {
+                CHECK(nc_statuses[t] == 0 && nc_spans[t].lease && nc_spans[t].lease.rows().data == rows1);
+                CHECK(nc_spans[t].lease && nc_spans[t].lease.handle() == nc_handle);
+            }
+            const auto ncs = nc.stats();
+            CHECK(ncs.encodes == 1U && ncs.lease_hits == kWaiters - 1U);
+        }
     }
 
     // Finite-row validation (#1.6): NaN and Inf rows are rejected by EmbedCache::insert and encode_cached.

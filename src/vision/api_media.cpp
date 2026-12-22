@@ -70,6 +70,8 @@ serve::ApiMediaSpan ApiMediaBridge::encode(const serve::media::MediaItem& item, 
     session::EmbedLease lease;
 
     std::shared_ptr<InFlight> flight;
+    bool leader_have_known = false;
+    Known leader_known;
     for (;;) {
         bool have_known = false;
         Known known_copy;
@@ -116,6 +118,16 @@ serve::ApiMediaSpan ApiMediaBridge::encode(const serve::media::MediaItem& item, 
                 existing = fi->second;
                 existing->cv.wait(lock, [&] { return existing->done; });
             } else {
+                // Re-check known_ atomically with inserting the flight entry to close the check-then-act gap.
+                if (const auto ki = known_.find(digest); ki != known_.end()) {
+                    if (ki->second.layout.role.size() > budget) {
+                        ++stats_.refused;
+                        throw serve::media::MediaError(400, "image needs " + std::to_string(ki->second.layout.role.size()) + " rows; the request has room for " + std::to_string(budget), "image");
+                    }
+                    ki->second.last_use = ++clock_;
+                    leader_known = ki->second;
+                    leader_have_known = true;
+                }
                 flight = std::make_shared<InFlight>();
                 in_flight_.emplace(digest, flight);
                 break;  // this caller is the leader for `digest`
@@ -161,6 +173,40 @@ serve::ApiMediaSpan ApiMediaBridge::encode(const serve::media::MediaItem& item, 
     } guard{state_mutex_, in_flight_, digest, flight};
 
     try {
+        // If another thread published this digest between our initial fast-path lookup and acquiring leadership,
+        // serve directly from the interner or EmbedCache without decoding or acquiring device_mutex_.
+        if (leader_have_known) {
+            bool lease_hit = false;
+            lease = interner_.find(digest);
+            if (lease) {
+                lease_hit = true;
+            } else if (cache_) {
+                if (const auto rows = cache_->find(identity_, digest)) {
+                    lease = interner_.intern(span_embed_rows(leader_known.layout, *rows, digest, options_.axes));
+                }
+            }
+            if (lease) {
+                span.grid_h = leader_known.grid_h;
+                span.grid_w = leader_known.grid_w;
+                span.cache_hit = true;
+                span.preprocess_ms = ms_since(t0);
+                {
+                    const std::lock_guard lock(state_mutex_);
+                    ++(stats_.*(lease_hit ? &Stats::lease_hits : &Stats::cache_hits));
+                    flight->lease = lease;
+                    flight->grid_h = span.grid_h;
+                    flight->grid_w = span.grid_w;
+                    flight->done = true;
+                    in_flight_.erase(digest);
+                    guard.active = false;
+                }
+                flight->cv.notify_all();
+                span.layout = lease.ids();
+                span.lease = std::move(lease);
+                return span;
+            }
+        }
+
         // Host stage (completely unlocked): geometry check, decode, patchify, layout.
         if (item.bytes.size() <= options_.limits.max_bytes) {
             std::uint64_t rows = 0;
