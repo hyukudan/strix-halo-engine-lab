@@ -5967,14 +5967,15 @@ __global__ void hc_write_add_read_rmsnorm_batch_kernel(float *__restrict__ lanes
         for (int i = 0; i < 3; ++i) {
             const unsigned idx = threadIdx.x + unsigned(i) * 256U;
             const float4 gv = __ldg(g4 + idx);
-            const float4 ov = make_float4(v[i].x * gv.x * inv, v[i].y * gv.y * inv,
-                                          v[i].z * gv.z * inv, v[i].w * gv.w * inv);
+            float4 ov = make_float4(v[i].x * gv.x * inv, v[i].y * gv.y * inv,
+                                    v[i].z * gv.z * inv, v[i].w * gv.w * inv);
             d4[idx] = ov;
 #ifdef __HIPCC__
             if (fp16_out) {
                 const unsigned g = idx >> 4U;
                 const unsigned col = (idx & 15U) << 2U;
                 _Float16 *xt = fp16_out + (size_t(g) * gridDim.x + t) * 64U + col;
+                asm volatile("" : "+v"(ov.x), "+v"(ov.y), "+v"(ov.z), "+v"(ov.w));
                 xt[0] = static_cast<_Float16>(ov.x);
                 xt[1] = static_cast<_Float16>(ov.y);
                 xt[2] = static_cast<_Float16>(ov.z);
@@ -6030,14 +6031,15 @@ __global__ void hc_write_add_read_rmsnorm_batch_kernel(float *__restrict__ lanes
             const unsigned idx = threadIdx.x + unsigned(i) * 256U;
             if (idx < 800U) {
                 const float4 gv = __ldg(g4 + idx);
-                const float4 ov = make_float4(v[i].x * gv.x * inv, v[i].y * gv.y * inv,
-                                              v[i].z * gv.z * inv, v[i].w * gv.w * inv);
+                float4 ov = make_float4(v[i].x * gv.x * inv, v[i].y * gv.y * inv,
+                                        v[i].z * gv.z * inv, v[i].w * gv.w * inv);
                 d4[idx] = ov;
 #ifdef __HIPCC__
                 if (fp16_out) {
                     const unsigned g = idx >> 4U;
                     const unsigned col = (idx & 15U) << 2U;
                     _Float16 *xt = fp16_out + (size_t(g) * gridDim.x + t) * 64U + col;
+                    asm volatile("" : "+v"(ov.x), "+v"(ov.y), "+v"(ov.z), "+v"(ov.w));
                     xt[0] = static_cast<_Float16>(ov.x);
                     xt[1] = static_cast<_Float16>(ov.y);
                     xt[2] = static_cast<_Float16>(ov.z);
@@ -6065,10 +6067,11 @@ __global__ void hc_write_add_read_rmsnorm_batch_kernel(float *__restrict__ lanes
     }
     const float inv = rsqrtf(block_sum(ss, smem) / float(H) + eps);
     for (unsigned j = threadIdx.x; j < H; j += blockDim.x) {
-        const float ov = dst[j] * gain[j] * inv;
+        float ov = dst[j] * gain[j] * inv;
         dst[j] = ov;
 #ifdef __HIPCC__
         if (fp16_out) {
+            asm volatile("" : "+v"(ov));
             fp16_out[(size_t(j >> 6U) * gridDim.x + t) * 64U + (j & 63U)] = static_cast<_Float16>(ov);
         }
 #endif
@@ -11137,10 +11140,13 @@ struct NanoRunner {
     }
 
 #ifdef __HIPCC__
-    static bool hc_f16_out_enabled() noexcept {
+    static bool hc_f16_out_enabled() {
         static const bool enabled = [] {
             const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_HC_F16_OUT");
-            return v != nullptr && v[0] == '1' && v[1] == '\0';
+            if (v == nullptr || v[0] == '\0') return true;
+            if (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 || std::strcmp(v, "on") == 0) return true;
+            if (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 || std::strcmp(v, "off") == 0) return false;
+            throw std::invalid_argument(std::string("STRIX_NANO_HC_F16_OUT=") + v + ": expected 0|1|false|true|off|on");
         }();
         return enabled;
     }
@@ -11861,8 +11867,11 @@ struct NanoRunner {
         if (next_hc_read_w && next_norm_w && next_x_dst) {
 #ifdef __HIPCC__
             _Float16 *fp16_dst = nullptr;
+            const auto up_it = store.map.find(p + "ffn_up.weight");
+            const auto dn_it = store.map.find(p + "ffn_down.weight");
             if (hc_f16_out_enabled() && T >= 16U && next_x_dst == pf.x->p && (cfg.hidden & 63U) == 0U &&
-                store.map.count(p + "ffn_up.weight") != 0 &&
+                up_it != store.map.end() && up_it->second.dtype == GgmlType::IU4_G64_SOA &&
+                dn_it != store.map.end() && dn_it->second.dtype == GgmlType::IU4_G64_SOA &&
                 pf.hip_x16_tmp && pf.hip_x16_tmp->n >= size_t(T) * cfg.hidden) {
                 fp16_dst = pf.hip_x16_tmp->p;
             }
@@ -12165,8 +12174,11 @@ struct NanoRunner {
         if (next_hc_read_w && next_norm_w && next_x_dst) {
 #ifdef __HIPCC__
             _Float16 *fp16_dst = nullptr;
+            const auto up_it = store.map.find(p + "ffn_up.weight");
+            const auto dn_it = store.map.find(p + "ffn_down.weight");
             if (hc_f16_out_enabled() && T >= 16U && next_x_dst == pf.x->p && (cfg.hidden & 63U) == 0U &&
-                store.map.count(p + "ffn_up.weight") != 0 &&
+                up_it != store.map.end() && up_it->second.dtype == GgmlType::IU4_G64_SOA &&
+                dn_it != store.map.end() && dn_it->second.dtype == GgmlType::IU4_G64_SOA &&
                 pf.hip_x16_tmp && pf.hip_x16_tmp->n >= size_t(T) * cfg.hidden) {
                 fp16_dst = pf.hip_x16_tmp->p;
             }
@@ -13243,8 +13255,12 @@ struct NanoRunner {
             if (mixer_split) {
                 finish_mixer_cb = [this, p, T, n_ep_mix, next_wr, next_gn, next_dst, is_gdp_l]() {
                     ep2_finish_i8_prefill_sum(pf.y->p, n_ep_mix);
+                    const auto su_it = store.map.find(p + "ffn_up_shexp.weight");
+                    const auto sd_it = store.map.find(p + "ffn_down_shexp.weight");
                     _Float16 *fp16_dst = (hc_f16_out_enabled() && T >= 16U && next_dst == pf.x->p &&
                                           (cfg.hidden & 63U) == 0U &&
+                                          su_it != store.map.end() && su_it->second.dtype == GgmlType::IU4_G64_SOA &&
+                                          sd_it != store.map.end() && sd_it->second.dtype == GgmlType::IU4_G64_SOA &&
                                           pf.hip_x16_tmp && pf.hip_x16_tmp->n >= size_t(T) * cfg.hidden)
                                              ? pf.hip_x16_tmp->p
                                              : nullptr;
@@ -14368,7 +14384,7 @@ inline int run_main(int argc, char **argv) {
                       << "  --tokens/--max-tokens <N>  Tokens to generate (default: 128)\n"
                       << "  --ctx <N>                  KV cache capacity (default: 8192)\n"
                       << "  --concurrency <C>          Concurrent decode slots: 1|2|4|8 (HIP: 1|2|4, 1x only; default: 1)\n"
-                      << "  --prefill-chunk <N>        Prefill chunk size (default: 2048; 1=ref)\n"
+                      << "  --prefill-chunk <N>        Prefill chunk size (default: HIP 4096 (2048 if <4 GiB free), HIP EP2 2048, CUDA 8192 (2048 if <12 GiB free); 1=ref)\n"
                       << "  --mtp <path>               MTP BF16 GGUF (blk.40.* only)\n"
                       << "  --mtp-draft <K>            MTP draft depth 0..3 (default: 0 or 1 in fast/turbo w/ --mtp)\n"
                       << "  --no-graph                 Disable CUDA/HIP Graphs\n"
@@ -14543,6 +14559,11 @@ inline int run_main(int argc, char **argv) {
         if (profile == "exact" && runner.split_kv_enabled) {
             throw std::invalid_argument("STRIX_NANO_SPLIT_KV=1 is disallowed under --profile exact (changes FP reduction order)");
         }
+#ifdef __HIPCC__
+        const bool hc_f16_out = NanoRunner::hc_f16_out_enabled();
+#else
+        const bool hc_f16_out = false;
+#endif
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         const bool mixer_ovl = NanoRunner::pf_mixer_overlap_enabled();
         const bool mapped_join = strix::hip::core::nano_mapped_join::mapped_decode_join_enabled();
@@ -14553,6 +14574,7 @@ inline int run_main(int argc, char **argv) {
         std::cout << "Nano levers (rank " << eff_ep_rank << "): mixer_overlap=" << (mixer_ovl ? "on" : "off")
                   << " mapped_decode_join=" << (mapped_join ? "on" : "off")
                   << " split_kv=" << (runner.split_kv_enabled ? "on" : "off")
+                  << " hc_f16_out=" << (hc_f16_out ? "on" : "off")
                   << " window_ring=" << (runner.window_ring_mode ? "on" : "off") << "\n";
     }
     auto prompt = parse_ids(prompt_ids_str);
@@ -14733,6 +14755,12 @@ inline int run_main(int argc, char **argv) {
         size_t fb = 0, tb = 0;
         gpu::check(STRIX_GN_API(MemGetInfo)(&fb, &tb));
         if (fb >= (12ULL << 30)) runner.prefill_chunk = 8192U;
+    }
+#else
+    if (!prefill_chunk_set && eff_ep_world == 1U) {
+        size_t fb = 0, tb = 0;
+        gpu::check(STRIX_GN_API(MemGetInfo)(&fb, &tb));
+        if (fb >= (4ULL << 30)) runner.prefill_chunk = 4096U;
     }
 #endif
     runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, std::max(mtp_draft + 1, concurrency * (mtp_draft > 0U ? 2U : 1U))));
