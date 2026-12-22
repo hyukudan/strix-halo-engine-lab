@@ -219,6 +219,44 @@ StoreIO effective_io(const StoreIO& user) {
     return out;
 }
 
+bool is_dos_reserved_name(std::string_view component) noexcept {
+    // Strip extension (DOS reserves e.g. AUX.txt, CON.foo, etc.)
+    const auto dot = component.find('.');
+    const std::string_view stem = (dot == std::string_view::npos) ? component : component.substr(0, dot);
+    if (stem.empty()) return false;
+    std::string upper;
+    upper.reserve(stem.size());
+    for (unsigned char c : stem) upper.push_back(static_cast<char>(std::toupper(c)));
+    if (upper == "CON" || upper == "PRN" || upper == "AUX" || upper == "NUL") return true;
+    if (upper.size() == 4 &&
+        (upper.substr(0, 3) == "COM" || upper.substr(0, 3) == "LPT") &&
+        upper[3] >= '1' && upper[3] <= '9') {
+        return true;
+    }
+    return false;
+}
+
+bool has_profile(const CatalogEntry& entry, std::string_view profile) noexcept {
+    if (profile.empty() || eq_icase(profile, entry.default_profile)) return true;
+    for (const auto& f : entry.files) {
+        for (const auto& p : f.profiles) {
+            if (eq_icase(p, profile)) return true;
+        }
+    }
+    return false;
+}
+
+bool has_required_model_file(const std::vector<const FileSpec*>& files) noexcept {
+    for (const auto* f : files) {
+        if (f->role == "model" && f->required) return true;
+    }
+    return false;
+}
+
+std::string resolve_active_profile(const CatalogEntry& entry, std::string_view profile) {
+    return profile.empty() ? entry.default_profile : std::string(profile);
+}
+
 FileVerification verify_one(const FileSpec& spec, const fs::path& model_dir, const StoreIO& io) {
     FileVerification fv;
     fv.key = spec.key;
@@ -245,19 +283,22 @@ FileVerification verify_one(const FileSpec& spec, const fs::path& model_dir, con
                      " bytes, got " + std::to_string(fv.actual_size);
         return fv;
     }
-    if (!spec.sha256.empty()) {
-        try {
-            fv.actual_sha256 = to_lower_ascii(io.sha256_file(fv.full_path));
-        } catch (const std::exception& err) {
-            fv.state = VerifyState::io_error;
-            fv.message = std::string("failed to hash file: ") + err.what();
-            return fv;
-        }
-        if (fv.actual_sha256 != spec.sha256) {
-            fv.state = VerifyState::hash_mismatch;
-            fv.message = "sha256 mismatch: expected " + spec.sha256 + ", got " + fv.actual_sha256;
-            return fv;
-        }
+    if (spec.sha256.empty()) {
+        fv.state = VerifyState::unverified;
+        fv.message = "no pinned sha256 digest (verify against SHA256SUMS manifest)";
+        return fv;
+    }
+    try {
+        fv.actual_sha256 = to_lower_ascii(io.sha256_file(fv.full_path));
+    } catch (const std::exception& err) {
+        fv.state = VerifyState::io_error;
+        fv.message = std::string("failed to hash file: ") + err.what();
+        return fv;
+    }
+    if (fv.actual_sha256 != spec.sha256) {
+        fv.state = VerifyState::hash_mismatch;
+        fv.message = "sha256 mismatch: expected " + spec.sha256 + ", got " + fv.actual_sha256;
+        return fv;
     }
     fv.state = VerifyState::ok;
     fv.message = "ok";
@@ -352,14 +393,37 @@ bool is_valid_sha256_hex(std::string_view hex) noexcept {
     return std::all_of(hex.begin(), hex.end(), is_hex_lower_char);
 }
 
+bool is_safe_model_id(std::string_view id) noexcept {
+    if (id.empty()) return false;
+    auto is_first = [](char c) noexcept {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+    };
+    auto is_rest = [&](char c) noexcept { return is_first(c) || c == '.'; };
+    if (!is_first(id.front())) return false;
+    if (id.back() == '.') return false;
+    for (char c : id) {
+        if (!is_rest(c)) return false;
+    }
+    if (is_dos_reserved_name(id)) return false;
+    return true;
+}
+
 bool is_safe_relative_path(std::string_view rel) noexcept {
-    if (rel.empty() || rel.front() == '/' || rel.front() == '\\') return false;
-    if (rel.find('\\') != std::string_view::npos) return false;
-    if (rel.size() >= 2 && std::isalpha(static_cast<unsigned char>(rel[0])) && rel[1] == ':') return false;
-    const fs::path p(rel);
-    if (p.is_absolute()) return false;
-    for (const auto& part : p) {
-        if (part == "..") return false;
+    if (rel.empty() || rel.front() == '/') return false;
+    for (unsigned char c : rel) {
+        if (c < 0x20u || c == 0x7fu || c == '\\' || c == ':') return false;
+    }
+    std::size_t start = 0;
+    while (start <= rel.size()) {
+        const auto slash = rel.find('/', start);
+        const std::string_view part = (slash == std::string_view::npos)
+                                          ? rel.substr(start)
+                                          : rel.substr(start, slash - start);
+        if (part.empty() || part == "." || part == "..") return false;
+        if (part.back() == '.' || part.back() == ' ') return false;
+        if (is_dos_reserved_name(part)) return false;
+        if (slash == std::string_view::npos) break;
+        start = slash + 1;
     }
     return true;
 }
@@ -380,7 +444,7 @@ Catalog parse_catalog(const md::ModelDescription& doc) {
     std::set<std::string> seen_aliases;
     for (const auto& [id, value] : models_table) {
         const std::string where = "catalog.models." + id;
-        if (!is_safe_relative_path(id) || id.find('/') != std::string::npos) {
+        if (!is_safe_model_id(id)) {
             throw std::invalid_argument(where + ": invalid model id");
         }
         const auto& t = require_table(value, where);
@@ -394,11 +458,13 @@ Catalog parse_catalog(const md::ModelDescription& doc) {
         if (const auto prof = get_string(t, "default_profile", where, false); !prof.empty()) entry.default_profile = prof;
         entry.description = get_string(t, "description", where, false);
 
-        for (const auto& token : std::vector<std::string>{entry.id, entry.name}) {
-            const auto key = to_lower_ascii(token);
-            if (!seen_aliases.insert(key).second && token != entry.name) {
-                throw std::invalid_argument(where + ": duplicate model id/name '" + token + "'");
-            }
+        const std::string id_key = to_lower_ascii(entry.id);
+        const std::string name_key = to_lower_ascii(entry.name);
+        if (!seen_aliases.insert(id_key).second) {
+            throw std::invalid_argument(where + ": duplicate model id/name '" + entry.id + "'");
+        }
+        if (name_key != id_key && !seen_aliases.insert(name_key).second) {
+            throw std::invalid_argument(where + ": duplicate model name '" + entry.name + "'");
         }
         for (const auto& a : entry.aliases) {
             const auto key = to_lower_ascii(a);
@@ -454,6 +520,10 @@ ResolveResult resolve_alias(
     const fs::path& store_dir,
     std::string_view profile) {
     ResolveResult result;
+    if (store_dir.empty()) {
+        result.error = "model store directory is empty; set STRIX_MODEL_DIR or HOME/LOCALAPPDATA";
+        return result;
+    }
     const auto* entry = catalog.find(alias_or_name);
     if (!entry) {
         result.error = "unknown model alias '" + std::string(alias_or_name) + "'";
@@ -461,11 +531,22 @@ ResolveResult resolve_alias(
     }
     result.model_id = entry->id;
     result.model_name = entry->name;
-    result.profile = profile.empty() ? entry->default_profile : std::string(profile);
+    result.profile = resolve_active_profile(*entry, profile);
     result.model_dir = store_dir / entry->id;
 
+    if (!has_profile(*entry, profile)) {
+        result.error = "unknown profile '" + result.profile + "' for model '" + entry->name + "'";
+        return result;
+    }
+
+    const auto selected = entry->files_for_profile(result.profile);
+    if (selected.empty() || !has_required_model_file(selected)) {
+        result.error = "model '" + entry->name + "' profile '" + result.profile + "' has no pinned required model file in catalog";
+        return result;
+    }
+
     std::error_code ec;
-    for (const FileSpec* spec : entry->files_for_profile(result.profile)) {
+    for (const FileSpec* spec : selected) {
         const fs::path full = result.model_dir / fs::path(spec->path);
         const bool exists = fs::is_regular_file(full, ec);
         if (exists) {
@@ -493,12 +574,26 @@ PullPlan build_pull_plan(
     PullPlan plan;
     plan.model_id = entry.id;
     plan.model_name = entry.name;
-    plan.profile = profile.empty() ? entry.default_profile : std::string(profile);
+    plan.profile = resolve_active_profile(entry, profile);
+    if (store_dir.empty()) {
+        plan.error = "model store directory is empty; set STRIX_MODEL_DIR or HOME/LOCALAPPDATA";
+        return plan;
+    }
     plan.model_dir = store_dir / entry.id;
+
+    if (!has_profile(entry, profile)) {
+        plan.error = "unknown profile '" + plan.profile + "' for model '" + entry.name + "'";
+        return plan;
+    }
+    const auto selected = entry.files_for_profile(plan.profile);
+    if (selected.empty() || !has_required_model_file(selected)) {
+        plan.error = "model '" + entry.name + "' profile '" + plan.profile + "' has no pinned required model file in catalog";
+        return plan;
+    }
 
     std::size_t order = 0;
     bool all_verified = true;
-    for (const FileSpec* spec : entry.files_for_profile(plan.profile)) {
+    for (const FileSpec* spec : selected) {
         const auto check = verify_one(*spec, plan.model_dir, io);
         PullStep step;
         step.order = order++;
@@ -526,6 +621,10 @@ PullPlan build_pull_plan(
             plan.download_bytes += spec->size_bytes > step.existing_part_bytes
                                      ? spec->size_bytes - step.existing_part_bytes
                                      : spec->size_bytes;
+        } else if (check.state == VerifyState::unverified) {
+            step.action = PullAction::verify_manifest;
+            step.reason = check.message;
+            all_verified = false;
         } else {
             step.action = PullAction::redownload_corrupt;
             step.reason = check.message;
@@ -547,9 +646,23 @@ ModelVerification verify_model(
     ModelVerification mv;
     mv.model_id = entry.id;
     mv.model_name = entry.name;
+    if (store_dir.empty()) {
+        mv.error = "model store directory is empty; set STRIX_MODEL_DIR or HOME/LOCALAPPDATA";
+        return mv;
+    }
     mv.model_dir = store_dir / entry.id;
+    const std::string active = resolve_active_profile(entry, profile);
+    if (!has_profile(entry, profile)) {
+        mv.error = "unknown profile '" + active + "' for model '" + entry.name + "'";
+        return mv;
+    }
+    const auto selected = entry.files_for_profile(active);
+    if (selected.empty() || !has_required_model_file(selected)) {
+        mv.error = "model '" + entry.name + "' profile '" + active + "' has no pinned required model file in catalog";
+        return mv;
+    }
     mv.ok = true;
-    for (const FileSpec* spec : entry.files_for_profile(profile)) {
+    for (const FileSpec* spec : selected) {
         auto fv = verify_one(*spec, mv.model_dir, io);
         if (fv.state != VerifyState::ok && spec->required) mv.ok = false;
         mv.files.push_back(std::move(fv));
@@ -560,7 +673,7 @@ ModelVerification verify_model(
 std::vector<InstalledModel> list_installed(const fs::path& store_dir, const Catalog* catalog) {
     std::vector<InstalledModel> out;
     std::error_code ec;
-    if (!fs::is_directory(store_dir, ec)) return out;
+    if (store_dir.empty() || !fs::is_directory(store_dir, ec)) return out;
     for (const auto& entry : fs::directory_iterator(store_dir, ec)) {
         if (!entry.is_directory(ec)) continue;
         InstalledModel m;
@@ -587,15 +700,24 @@ std::vector<InstalledModel> list_installed(const fs::path& store_dir, const Cata
 }
 
 bool remove_model(std::string_view model_id_or_alias, const fs::path& store_dir, const Catalog* catalog) {
+    if (store_dir.empty()) {
+        throw std::invalid_argument("model store directory is empty; refusing to remove model");
+    }
+    std::error_code ec;
     std::string id(model_id_or_alias);
-    if (catalog) {
+    // Do not let a catalog alias shadow an existing literal directory name in the store.
+    const bool literal_exists = is_safe_model_id(id) && fs::exists(store_dir / id, ec);
+    if (!literal_exists && catalog) {
         if (const auto* ce = catalog->find(model_id_or_alias)) id = ce->id;
     }
-    if (!is_safe_relative_path(id) || id.find('/') != std::string::npos) {
+    if (!is_safe_model_id(id)) {
         throw std::invalid_argument("unsafe model id for removal: '" + id + "'");
     }
-    const fs::path target = store_dir / id;
-    std::error_code ec;
+    const fs::path norm_store = store_dir.lexically_normal();
+    const fs::path target = (norm_store / id).lexically_normal();
+    if (target.parent_path() != norm_store || target == norm_store) {
+        throw std::invalid_argument("refusing to remove path outside model store: '" + target.string() + "'");
+    }
     if (!fs::exists(target, ec)) return false;
     fs::remove_all(target, ec);
     if (ec) throw std::runtime_error("failed to remove model directory '" + target.string() + "': " + ec.message());

@@ -1,7 +1,13 @@
 # Pinned model download catalog for the per-user Strix model store.
 # Extracted from scripts/bench/lib/fetch_models.py.
 # Kept separate from models/registry.toml so strict registry schema tests remain unchanged.
-# Empty sha256 entries are verified at pull time against the pinned commit's SHA256SUMS manifest.
+# Empty sha256 entries are marked VerifyState::unverified until verified against the pinned
+# commit's SHA256SUMS manifest (never reported as already_complete).
+#
+# Globbed asset groups not yet expanded to pinned filenames/digests:
+#   - deepseek_v4_1_flash: aux/vocab/*.bin (U6), ours-K4/* and ours-K5/* (TRELLIS)
+#   - glm_5_3_flash:       *.safetensors, *.json, *.txt, *.jinja, *.model
+#   - minimax_m3_1_flash:  *.safetensors, *.json, *.txt, *.jinja, *.model, dspark/*
 schema = "strix-catalog/v1"
 
 [models.qwen3_8_flash_next]
@@ -13,10 +19,36 @@ revision = "b056e49fcdf2f3251f956c8a89512397e2d2470d"
 default_profile = "default"
 description = "models/qwen3.8-flash-next.toml"
 
+# Default profile downloads 4 split shards and merges them with llama-gguf-split --merge
+# into Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf (verified by the merged sha256 below).
+[models.qwen3_8_flash_next.files.shard_1]
+path = "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf"
+role = "shard"
+required = true
+profiles = ["default"]
+
+[models.qwen3_8_flash_next.files.shard_2]
+path = "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf"
+role = "shard"
+required = true
+profiles = ["default"]
+
+[models.qwen3_8_flash_next.files.shard_3]
+path = "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00003-of-00004.gguf"
+role = "shard"
+required = true
+profiles = ["default"]
+
+[models.qwen3_8_flash_next.files.shard_4]
+path = "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00004-of-00004.gguf"
+role = "shard"
+required = true
+profiles = ["default"]
+
+# Merged target produced locally by: llama-gguf-split --merge shard_1 Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf
 [models.qwen3_8_flash_next.files.model_default]
 path = "Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf"
 role = "model"
-remote_path = "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf"
 sha256 = "8003d03db822cb089ab55caa5fff0f82f6f4199fe6ac58368bc9989365b6f8c2"
 required = true
 profiles = ["default"]
@@ -74,8 +106,10 @@ revision = "289359b3992d3f7838c5c7cbde9390efa09fd870"
 required = true
 profiles = ["default"]
 
+# Local path avoids "aux" (reserved DOS device name on Windows); remote_path keeps repo layout.
 [models.deepseek_v4_1_flash.files.draft_keep_stats]
-path = "aux/draft-keep-stats.jsonl"
+path = "metadata/draft-keep-stats.jsonl"
+remote_path = "aux/draft-keep-stats.jsonl"
 role = "sidecar"
 repo = "hyukudan/DeepSeek-V4.1-Flash-1017-strix-dense-U6"
 revision = "289359b3992d3f7838c5c7cbde9390efa09fd870"

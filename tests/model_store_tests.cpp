@@ -66,11 +66,27 @@ void test_store_path_resolution() {
 void test_sha256_vectors() {
     expect(ms::sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "sha256 empty");
     expect(ms::sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "sha256 abc");
+    // Multi-block FIPS 180-4 / NIST vectors (56-byte boundary, 112-byte 2-block).
+    expect(ms::sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") ==
+               "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+           "sha256 56-byte padding boundary");
+    expect(ms::sha256_hex("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu") ==
+               "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1",
+           "sha256 112-byte multi-block");
     expect(ms::is_valid_sha256_hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"), "valid sha256");
     expect(!ms::is_valid_sha256_hex("short"), "short sha256 rejected");
     expect(!ms::is_safe_relative_path("../escape.gguf"), "parent traversal rejected");
     expect(!ms::is_safe_relative_path("/etc/passwd"), "absolute path rejected");
-    expect(ms::is_safe_relative_path("aux/tables.bin"), "safe nested path accepted");
+    expect(!ms::is_safe_relative_path("."), "dot path rejected");
+    expect(!ms::is_safe_relative_path("a/./b"), "nested dot rejected");
+    expect(!ms::is_safe_relative_path("aux/file.bin"), "DOS reserved AUX rejected");
+    expect(!ms::is_safe_relative_path("CON.txt"), "DOS reserved CON.txt rejected");
+    expect(!ms::is_safe_relative_path("foo."), "trailing dot rejected");
+    expect(!ms::is_safe_relative_path("a:b"), "colon rejected");
+    expect(!ms::is_safe_model_id("."), "model id '.' rejected");
+    expect(!ms::is_safe_model_id(".."), "model id '..' rejected");
+    expect(!ms::is_safe_model_id("aux"), "model id 'aux' rejected");
+    expect(ms::is_safe_relative_path("metadata/tables.bin"), "safe nested path accepted");
 }
 
 void test_catalog_parse_and_real_file(const fs::path& repo_root) {
@@ -83,7 +99,33 @@ void test_catalog_parse_and_real_file(const fs::path& repo_root) {
     if (qwen) {
         expect(qwen->revision == "b056e49fcdf2f3251f956c8a89512397e2d2470d", "qwen pinned revision");
         const auto files = qwen->files_for_profile("default");
-        expect(files.size() == 2, "qwen default profile has model + drafter");
+        expect(files.size() == 6, "qwen default profile has 4 shards + merged model + drafter");
+    }
+
+    // Duplicate model name across two distinct entries rejected.
+    bool dup_threw = false;
+    try {
+        (void)ms::parse_catalog(md::parse(
+            "schema = \"strix-catalog/v1\"\n"
+            "[models.a]\nname = \"shared-name\"\n"
+            "[models.b]\nname = \"shared-name\"\n"));
+    } catch (const std::invalid_argument&) { dup_threw = true; }
+    expect(dup_threw, "duplicate model name across entries rejected");
+
+    // Empty-file catalog entries (e.g. glm-5.3-flash) must NOT resolve ok or already_complete.
+    if (const auto* glm = catalog.find("glm")) {
+        TempDir empty_tmp("empty_glm");
+        expect(!ms::resolve_alias(catalog, "glm", empty_tmp.path).ok, "empty-files model does not resolve ok");
+        expect(!ms::verify_model(*glm, empty_tmp.path).ok, "empty-files model fails verify_model");
+        expect(!ms::build_pull_plan(*glm, empty_tmp.path).already_complete, "empty-files model not already_complete");
+    }
+
+    // Unknown profile must NOT resolve ok or already_complete.
+    if (qwen) {
+        TempDir prof_tmp("unknown_prof");
+        expect(!ms::resolve_alias(catalog, "qwen", prof_tmp.path, "typo-profile").ok, "unknown profile rejected by resolve_alias");
+        expect(!ms::verify_model(*qwen, prof_tmp.path, "typo-profile").ok, "unknown profile rejected by verify_model");
+        expect(!ms::build_pull_plan(*qwen, prof_tmp.path, "typo-profile").already_complete, "unknown profile not already_complete");
     }
 
     // Invalid schema rejected.
@@ -192,11 +234,41 @@ void test_resolve_verify_pull_list_remove() {
     }
     expect(found_redownload, "corrupt file triggers redownload_corrupt");
 
-    // 6. List installed & remove.
+    // 6. File with no pinned sha256 digest is VerifyState::unverified (never ok / already_complete).
+    const auto unpinned_cat = ms::parse_catalog(md::parse(
+        "schema = \"strix-catalog/v1\"\n"
+        "[models.unpinned]\nname = \"unpinned\"\n"
+        "[models.unpinned.files.model]\npath = \"m.gguf\"\nrole = \"model\"\nrequired = true\n"));
+    const auto* unpinned = unpinned_cat.find("unpinned");
+    write_bytes(tmp.path / "unpinned" / "m.gguf", "anything");
+    const auto v_unp = ms::verify_model(*unpinned, tmp.path);
+    expect(!v_unp.ok, "unverified file fails verify_model");
+    expect(v_unp.files.size() == 1 && v_unp.files[0].state == ms::VerifyState::unverified, "state is unverified");
+    const auto p_unp = ms::build_pull_plan(*unpinned, tmp.path);
+    expect(!p_unp.already_complete, "unverified file not already_complete");
+    expect(p_unp.steps.size() == 1 && p_unp.steps[0].action == ms::PullAction::verify_manifest, "unverified triggers verify_manifest");
+
+    // 7. remove_model safety: reject ".", "..", empty store_dir, and don't let alias shadow literal dir.
+    bool refused = false;
+    try { (void)ms::remove_model(".", tmp.path, &catalog); } catch (const std::invalid_argument&) { refused = true; }
+    expect(refused, "remove_model('.') refused");
+    refused = false;
+    try { (void)ms::remove_model("..", tmp.path, &catalog); } catch (const std::invalid_argument&) { refused = true; }
+    expect(refused, "remove_model('..') refused");
+    refused = false;
+    try { (void)ms::remove_model("demo_qwen", fs::path{}, &catalog); } catch (const std::invalid_argument&) { refused = true; }
+    expect(refused, "remove_model with empty store_dir refused");
+    write_bytes(tmp.path / "dq" / "keep.txt", "literal-dir");
+    expect(ms::remove_model("dq", tmp.path, &catalog), "literal dir 'dq' removed without alias shadowing");
+    expect(!fs::exists(tmp.path / "dq"), "literal dir 'dq' gone");
+    expect(fs::exists(tmp.path / "demo_qwen"), "aliased dir 'demo_qwen' untouched");
+
+    // 8. List installed & remove.
     const auto installed = ms::list_installed(tmp.path, &catalog);
-    expect(installed.size() == 1 && installed[0].model_id == "demo_qwen" && installed[0].in_catalog, "list_installed finds demo_qwen");
-    expect(ms::remove_model("dq", tmp.path, &catalog), "remove_model removes by alias");
+    expect(installed.size() == 2, "list_installed finds demo_qwen and unpinned");
+    expect(ms::remove_model("dq", tmp.path, &catalog), "remove_model removes demo_qwen by alias once literal gone");
     expect(!ms::remove_model("dq", tmp.path, &catalog), "second remove_model returns false");
+    expect(ms::remove_model("unpinned", tmp.path, &catalog), "remove_model removes unpinned");
     expect(ms::list_installed(tmp.path, &catalog).empty(), "store empty after remove");
 }
 

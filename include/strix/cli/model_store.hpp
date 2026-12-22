@@ -69,7 +69,7 @@ struct ResolveResult {
     [[nodiscard]] const std::filesystem::path* path_for_role(std::string_view role) const noexcept;
 };
 
-enum class VerifyState { ok, missing, size_mismatch, hash_mismatch, io_error };
+enum class VerifyState { ok, missing, size_mismatch, hash_mismatch, unverified, io_error };
 
 struct FileVerification {
     std::string key;
@@ -88,10 +88,11 @@ struct ModelVerification {
     std::string model_name;
     std::filesystem::path model_dir;
     bool ok = false;
+    std::string error;
     std::vector<FileVerification> files;
 };
 
-enum class PullAction { skip_verified, download, redownload_corrupt };
+enum class PullAction { skip_verified, download, redownload_corrupt, verify_manifest };
 
 struct PullStep {
     std::size_t order = 0;
@@ -116,6 +117,7 @@ struct PullPlan {
     std::uint64_t total_expected_bytes = 0;
     std::uint64_t download_bytes = 0;
     bool already_complete = false;
+    std::string error;
 };
 
 struct InstalledModel {
@@ -155,8 +157,10 @@ struct StoreIO {
 [[nodiscard]] Catalog parse_catalog(const model_description::ModelDescription& doc);
 [[nodiscard]] Catalog load_catalog(const std::filesystem::path& path);
 
-// Safe path validation: rejects absolute paths, "..", and backslash traversal.
+// Safe path & id validation: rejects empty, ".", "..", backslash, ":", control chars,
+// trailing dots/spaces, and Windows DOS reserved device names (CON, PRN, AUX, NUL, COM1..9, LPT1..9).
 [[nodiscard]] bool is_safe_relative_path(std::string_view rel) noexcept;
+[[nodiscard]] bool is_safe_model_id(std::string_view id) noexcept;
 
 // Resolve an alias/name strictly from `store_dir` using `catalog` (no silent fallback).
 [[nodiscard]] ResolveResult resolve_alias(
