@@ -733,7 +733,7 @@ struct Engine::Impl {
     void hc_pre(const float* x, const float* fn, const float* hc_base, const float* scale, float* f, float* m, float* c, unsigned R);
     void router_route(const float* x, const MoeLayerWeights& w, unsigned R);
     void pf_router(const float* x, const MoeLayerWeights& w, float* log, unsigned rows, std::size_t row0, hipStream_t s);
-    void router_route_impl(const float* x, const MoeLayerWeights& w, unsigned R);
+    void router_route_impl(const float* x, const MoeLayerWeights& w, unsigned R, std::size_t row_offset = 0U);
 
     void boundary(unsigned* c1, unsigned c1_stride, unsigned R, bool pfc = false, const float* produced = nullptr);
 
