@@ -249,12 +249,13 @@ struct Runner : Reference {
 #ifdef STRIX_ROW_TIERSTREAM
         if (site && slot >= ts_slot_offset)
             mixed = mix(gpu::GatedRow{*site, slot - ts_slot_offset});
-        else if (ragged)
+        else if (ragged) {
+            std::vector<std::uint8_t> raw_e;
             mixed = mix([&](unsigned id) -> moe::latent::Bytes {
-                std::vector<std::uint8_t> raw_e;
                 ragged->read_raw_expert(slot, id, raw_e);
                 return raw_e;
             });
+        }
 #else
         if (!dir.empty()) {
             if (slot >= banks)
