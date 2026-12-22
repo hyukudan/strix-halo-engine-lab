@@ -65,6 +65,21 @@ struct SlotDraftSourceStats {
     [[nodiscard]] bool has_prefix_estimate(std::uint32_t warmup_samples) const noexcept {
         return prefix_observations >= std::max<std::uint32_t>(1U, warmup_samples);
     }
+
+    // Updates expected_prefix_tokens only when the sample is uncensored (accepted_tokens < depth).
+    // Returns true if the sample was recorded, false if skipped (non-finite, depth == 0, or right-censored).
+    bool observe_prefix_with_depth(double accepted_tokens, std::uint32_t depth, double ewma_alpha) noexcept {
+        if (depth == 0U || !std::isfinite(accepted_tokens) || accepted_tokens >= static_cast<double>(depth)) {
+            return false;
+        }
+        observe_prefix(accepted_tokens, ewma_alpha);
+        return true;
+    }
+
+    void reset_prefix() noexcept {
+        expected_prefix_tokens = 0.0;
+        prefix_observations = 0U;
+    }
 };
 
 struct SlotDraftGateConfig {
@@ -179,17 +194,47 @@ struct SlotDraftGateState {
         source_stats(src).observe_prefix(accepted_tokens, cfg.ewma_alpha);
     }
 
+    // Updates expected_prefix_tokens only when the sample is uncensored (accepted_tokens < depth).
+    // Returns true if the sample was recorded, false if skipped (non-finite, depth == 0, or right-censored).
+    bool observe_prefix_with_depth(double accepted_tokens, std::uint32_t depth,
+                                   const SlotDraftGateConfig& cfg) noexcept {
+        if (depth == 0U || !std::isfinite(accepted_tokens) || accepted_tokens >= static_cast<double>(depth)) {
+            return false;
+        }
+        observe_prefix(accepted_tokens, cfg);
+        return true;
+    }
+
+    bool observe_prefix_with_depth(double accepted_tokens, std::uint32_t depth, const SlotDraftGateConfig& cfg,
+                                   SlotDraftSource src) noexcept {
+        if (!cfg.source_aware) return observe_prefix_with_depth(accepted_tokens, depth, cfg);
+        return source_stats(src).observe_prefix_with_depth(accepted_tokens, depth, cfg.ewma_alpha);
+    }
+
+    void reset_prefix() noexcept {
+        expected_prefix_tokens = 0.0;
+        prefix_observations = 0U;
+    }
+
+    void reset_prefix(SlotDraftSource src) noexcept {
+        source_stats(src).reset_prefix();
+    }
+
     void observe(bool first_hit, const SlotDraftGateConfig& cfg) noexcept {
         const double sample = first_hit ? 1.0 : 0.0;
         const double alpha = std::clamp(cfg.ewma_alpha, 0.01, 1.0);
         const double ramp = std::max(1.0, std::round(1.0 / alpha));
-        const double weight = observations == 0U
-            ? 1.0
-            : std::max(alpha, 1.0 / std::min(static_cast<double>(observations + 1U), ramp));
+        const double obs_next = static_cast<double>(observations) + 1.0;
+        const double weight = observations == 0U ? 1.0 : std::max(alpha, 1.0 / std::min(obs_next, ramp));
         ewma = observations == 0U ? sample : ewma + weight * (sample - ewma);
         if (observations < std::numeric_limits<std::uint32_t>::max()) ++observations;
         gated_rounds = 0U;
-        next_reprobe = (last_was_reprobe && first_hit && cfg.reprobe_hit_interval != 0U) ? cfg.reprobe_hit_interval : 0U;
+        if (last_was_reprobe && first_hit) {
+            reset_prefix();
+            next_reprobe = cfg.reprobe_hit_interval;
+        } else {
+            next_reprobe = 0U;
+        }
         last_was_reprobe = false;
     }
 
@@ -200,7 +245,12 @@ struct SlotDraftGateState {
         }
         source_stats(src).observe(first_hit, cfg.ewma_alpha);
         gated_rounds = 0U;
-        next_reprobe = (last_was_reprobe && first_hit && cfg.reprobe_hit_interval != 0U) ? cfg.reprobe_hit_interval : 0U;
+        if (last_was_reprobe && first_hit) {
+            source_stats(src).reset_prefix();
+            next_reprobe = cfg.reprobe_hit_interval;
+        } else {
+            next_reprobe = 0U;
+        }
         last_was_reprobe = false;
     }
 
@@ -314,6 +364,9 @@ class SlotDraftGate {
 public:
     // Gates rooms[k] to 0 for settled lanes whose acceptance does not improve expected tokens per unit cost.
     // Marks at most one due gated lane per round in `reprobes` (set to 1) so burst cohorts never spike together.
+    // Note: admitted prefix lanes have rooms[k] clamped to planned_rows = ceil(expected_prefix_tokens) to keep
+    // cost/credit consistent. Callers feeding verified draft lengths back should use observe_prefix_with_depth()
+    // (skipping right-censored samples where accepted == depth) or explore planned_rows + 1 to avoid downward bias.
     SlotDraftGateResult apply(const SlotDraftGateConfig& cfg, std::uint32_t lanes,
                               std::span<std::uint32_t> rooms, std::span<SlotDraftGateState* const> states,
                               const SlotDraftGatePrice& price, std::span<std::uint8_t> reprobes) {
@@ -334,7 +387,9 @@ public:
         }
         const double plain_rate = static_cast<double>(lanes) / price.plain_cost;
         if (!std::isfinite(plain_rate)) return result;
-        const bool gate_all = !std::isfinite(cfg.margin) ||
+        // +Inf margin gates all settled lanes; NaN fails closed (gates all);
+        // -Inf is consistent with negative finite margins (clamped to 0.0).
+        const bool gate_all = std::isnan(cfg.margin) ||
                               (std::isinf(cfg.margin) && cfg.margin > 0.0);
         const double required_rate = gate_all
             ? std::numeric_limits<double>::infinity()
@@ -359,7 +414,7 @@ public:
                     ? std::min(raw_credit, static_cast<double>(planned_rows))
                     : raw_credit;
                 if (planned_rows > 1U) has_multi_row = true;
-                settled_.push_back({k, credit, planned_rows, use_prefix, false});
+                settled_.push_back({k, credit, planned_rows, use_prefix});
             }
             if (settled_.empty()) return result;
 
@@ -391,7 +446,7 @@ public:
                 double best_rate = required_rate;
                 if (!gate_all) {
                     solve_dinkelbach(lanes, price.plain_cost, price.draft_fixed_cost, marginal_row,
-                                     settled_, false, best_rate, selected_mask_);
+                                     settled_, best_rate, selected_mask_);
                 }
             }
 
@@ -458,7 +513,7 @@ public:
                 ? std::min(raw_credit, static_cast<double>(planned_rows))
                 : raw_credit;
             if (planned_rows > 1U) has_multi_row = true;
-            const Entry e{k, credit, planned_rows, use_prefix, src == SlotDraftSource::device_draft};
+            const Entry e{k, credit, planned_rows, use_prefix};
             if (src == SlotDraftSource::lookup) lookup_settled_.push_back(e);
             else device_settled_.push_back(e);
         }
@@ -582,7 +637,6 @@ private:
         double credit = 0.0;
         std::uint32_t planned_rows = 1U;
         bool use_prefix = false;
-        bool is_device = false;
     };
 
     [[nodiscard]] static std::uint32_t plan_rows(bool use_prefix, double raw_credit, std::uint32_t room) noexcept {
@@ -593,9 +647,8 @@ private:
     }
 
     static void solve_dinkelbach(std::uint32_t lanes, double plain_cost, double fixed_cost, double marginal_row,
-                                 const std::vector<Entry>& entries, bool require_nonempty,
+                                 const std::vector<Entry>& entries,
                                  double& best_rate, std::vector<std::uint8_t>& best_mask) noexcept {
-        (void)require_nonempty;
         double lambda = best_rate;
         for (int iter = 0; iter < 64; ++iter) {
             double tokens = static_cast<double>(lanes);

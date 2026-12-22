@@ -444,6 +444,339 @@ void test_numeric_safety() {
     for (auto& s : states) s.ewma = 0.95;
     const auto res2 = gate.apply(inf_margin, 8U, rooms2, ptrs_of(states), price, reprobes2);
     check(res2.admitted == 0U && res2.gated == 8U, "+Inf margin gates all settled lanes");
+
+    // +Inf margin on source_aware=true AND multi-row paths.
+    {
+        SlotDraftGateConfig inf_src = cfg_source;
+        inf_src.margin = std::numeric_limits<double>::infinity();
+        std::vector<SlotDraftGateState> s_multi(8U);
+        std::vector<SlotDraftSource> srcs(8U, SlotDraftSource::lookup);
+        std::vector<std::uint32_t> r_multi(8U, 4U);
+        std::vector<std::uint8_t> rep_multi(8U, 0U);
+        for (std::size_t i = 0U; i < 8U; ++i) {
+            srcs[i] = (i % 2U == 0U) ? SlotDraftSource::lookup : SlotDraftSource::device_draft;
+            s_multi[i].observations = 10U;
+            s_multi[i].prefix_observations = 10U;
+            s_multi[i].expected_prefix_tokens = 3.5;
+            s_multi[i].lookup.observations = 10U;
+            s_multi[i].lookup.prefix_observations = 10U;
+            s_multi[i].lookup.expected_prefix_tokens = 3.5;
+            s_multi[i].device_draft.observations = 10U;
+            s_multi[i].device_draft.prefix_observations = 10U;
+            s_multi[i].device_draft.expected_prefix_tokens = 3.5;
+        }
+        const auto res_src = gate.apply(inf_src, 8U, r_multi, ptrs_of(s_multi), price, rep_multi, srcs);
+        check(res_src.admitted == 0U && res_src.gated == 8U,
+              "+Inf margin gates all lanes on source_aware=true multi-row path");
+
+        SlotDraftGateConfig inf_legacy_mr = cfg_legacy;
+        inf_legacy_mr.margin = std::numeric_limits<double>::infinity();
+        std::vector<std::uint32_t> r_legacy_mr(8U, 4U);
+        std::vector<std::uint8_t> rep_legacy_mr(8U, 0U);
+        const auto res_leg = gate.apply(inf_legacy_mr, 8U, r_legacy_mr, ptrs_of(s_multi), price, rep_legacy_mr);
+        check(res_leg.admitted == 0U && res_leg.gated == 8U,
+              "+Inf margin gates all lanes on legacy multi-row path");
+
+        // NaN margin fails closed (gates all).
+        SlotDraftGateConfig nan_margin = cfg_source;
+        nan_margin.margin = std::numeric_limits<double>::quiet_NaN();
+        std::vector<std::uint32_t> r_nan(8U, 4U);
+        std::vector<std::uint8_t> rep_nan(8U, 0U);
+        const auto res_nan = gate.apply(nan_margin, 8U, r_nan, ptrs_of(s_multi), price, rep_nan, srcs);
+        check(res_nan.admitted == 0U && res_nan.gated == 8U, "NaN margin fails closed and gates all lanes");
+
+        // -Inf margin behaves like 0.0 (admits profitable lanes).
+        SlotDraftGateConfig neginf_margin = cfg_source;
+        neginf_margin.margin = -std::numeric_limits<double>::infinity();
+        std::vector<std::uint32_t> r_neg(8U, 4U);
+        std::vector<std::uint8_t> rep_neg(8U, 0U);
+        const auto res_neg = gate.apply(neginf_margin, 8U, r_neg, ptrs_of(s_multi), price, rep_neg, srcs);
+        check(res_neg.admitted > 0U, "-Inf margin clamps to 0.0 and admits profitable lanes");
+    }
+
+    // SlotDraftGateState::observe saturates cleanly at UINT32_MAX (no wrap / div-by-zero).
+    {
+        SlotDraftGateState obs_sat;
+        obs_sat.observations = std::numeric_limits<std::uint32_t>::max();
+        obs_sat.ewma = 0.5;
+        obs_sat.observe(true, cfg_legacy);
+        check(obs_sat.observations == std::numeric_limits<std::uint32_t>::max() &&
+                  std::isfinite(obs_sat.ewma) && obs_sat.ewma > 0.5 && obs_sat.ewma <= 1.0,
+              "SlotDraftGateState::observe saturates cleanly at UINT32_MAX");
+    }
+}
+
+void test_observe_prefix_with_depth() {
+    const auto cfg_legacy = make_moe_config(false);
+    const auto cfg_source = make_moe_config(true);
+
+    SlotDraftGateState st;
+    check(!st.observe_prefix_with_depth(2.0, 0U, cfg_legacy),
+          "observe_prefix_with_depth skips depth == 0");
+    check(!st.observe_prefix_with_depth(std::numeric_limits<double>::quiet_NaN(), 4U, cfg_legacy),
+          "observe_prefix_with_depth skips NaN");
+    check(!st.observe_prefix_with_depth(3.0, 3U, cfg_legacy),
+          "observe_prefix_with_depth skips right-censored sample (accepted == depth)");
+    check(!st.observe_prefix_with_depth(4.0, 3U, cfg_legacy),
+          "observe_prefix_with_depth skips sample exceeding depth");
+    check(st.prefix_observations == 0U && st.expected_prefix_tokens == 0.0,
+          "skipped samples leave prefix stats untouched");
+
+    check(st.observe_prefix_with_depth(2.0, 3U, cfg_legacy),
+          "observe_prefix_with_depth records uncensored sample (accepted < depth)");
+    check(st.prefix_observations == 1U && std::fabs(st.expected_prefix_tokens - 2.0) < 1e-12,
+          "uncensored sample updates prefix estimate");
+
+    // Source-aware overload isolates lookup vs device_draft.
+    SlotDraftGateState src_st;
+    check(!src_st.observe_prefix_with_depth(4.0, 4U, cfg_source, SlotDraftSource::lookup),
+          "source-aware observe_prefix_with_depth skips censored lookup sample");
+    check(src_st.observe_prefix_with_depth(2.5, 4U, cfg_source, SlotDraftSource::lookup),
+          "source-aware observe_prefix_with_depth records uncensored lookup sample");
+    check(src_st.lookup.prefix_observations == 1U && src_st.device_draft.prefix_observations == 0U &&
+              std::fabs(src_st.lookup.expected_prefix_tokens - 2.5) < 1e-12,
+          "source-aware observe_prefix_with_depth updates only targeted source");
+}
+
+void test_reprobe_hit_resets_prefix() {
+    SlotDraftGatePrice price;
+    price.plain_cost = 100.0;
+    price.extra_row_cost = 10.0;
+    price.draft_fixed_cost = 0.0;
+    price.draft_slot_cost = 0.0;
+
+    // 1. Non-source-aware: gated prose prefix lane (0.3) gets re-probed and hits ->
+    //    prefix_observations and expected_prefix_tokens reset so it re-warms at full depth (room=4).
+    {
+        auto cfg = make_moe_config(false);
+        cfg.reprobe_interval = 2U;
+        cfg.reprobe_hit_interval = 4U;
+
+        std::vector<SlotDraftGateState> states(4U);
+        for (std::size_t i = 0U; i < 4U; ++i) {
+            states[i].observations = 10U;
+            states[i].ewma = 0.30;
+            states[i].prefix_observations = 10U;
+            states[i].expected_prefix_tokens = 0.30;
+        }
+        // Lane 0 is due for re-probe.
+        states[0].gated_rounds = 2U;
+
+        SlotDraftGate gate;
+        std::vector<std::uint32_t> rooms(4U, 4U);
+        std::vector<std::uint8_t> reprobes(4U, 0U);
+        const auto res1 = gate.apply(cfg, 4U, rooms, ptrs_of(states), price, reprobes);
+        check(res1.reprobes == 1U && reprobes[0] == 1U && rooms[0] == 1U && states[0].last_was_reprobe,
+              "due gated prefix lane is selected for 1-row re-probe");
+
+        // Simulate a re-probe hit on lane 0: resets prefix state and bumps ewma.
+        states[0].ewma = 0.90;
+        states[0].observe(true, cfg);
+        check(states[0].prefix_observations == 0U && states[0].expected_prefix_tokens == 0.0 &&
+                  !states[0].has_prefix_estimate(cfg) && states[0].next_reprobe == 4U,
+              "re-probe hit resets prefix_observations and expected_prefix_tokens");
+
+        // Next round: without prefix estimate, lane 0 uses ewma (0.92 > threshold 0.408)
+        // and keeps its full depth room=4 for re-warming!
+        std::vector<std::uint32_t> rooms2(4U, 4U);
+        std::vector<std::uint8_t> reprobes2(4U, 0U);
+        const auto res2 = gate.apply(cfg, 4U, rooms2, ptrs_of(states), price, reprobes2);
+        check(res2.admitted == 1U && rooms2[0] == 4U,
+              "recovered lane after re-probe hit is admitted at full depth (room=4) to re-warm");
+    }
+
+    // 2. Source-aware: re-probe hit resets ONLY the hit source's prefix stats.
+    {
+        auto cfg = make_moe_config(true);
+        cfg.reprobe_interval = 2U;
+        cfg.reprobe_hit_interval = 4U;
+
+        std::vector<SlotDraftGateState> states(4U);
+        std::vector<SlotDraftSource> sources(4U, SlotDraftSource::lookup);
+        for (std::size_t i = 0U; i < 4U; ++i) {
+            states[i].lookup.observations = 10U;
+            states[i].lookup.ewma = 0.30;
+            states[i].lookup.prefix_observations = 10U;
+            states[i].lookup.expected_prefix_tokens = 0.30;
+            states[i].device_draft.observations = 10U;
+            states[i].device_draft.ewma = 0.25;
+            states[i].device_draft.prefix_observations = 10U;
+            states[i].device_draft.expected_prefix_tokens = 0.25;
+        }
+        states[0].gated_rounds = 2U;
+
+        SlotDraftGate gate;
+        std::vector<std::uint32_t> rooms(4U, 4U);
+        std::vector<std::uint8_t> reprobes(4U, 0U);
+        const auto res1 = gate.apply(cfg, 4U, rooms, ptrs_of(states), price, reprobes, sources);
+        check(res1.reprobes == 1U && reprobes[0] == 1U,
+              "source-aware due gated prefix lane is selected for re-probe");
+
+        states[0].lookup.ewma = 0.90;
+        states[0].observe(true, cfg, SlotDraftSource::lookup);
+        check(states[0].lookup.prefix_observations == 0U && states[0].lookup.expected_prefix_tokens == 0.0 &&
+                  states[0].device_draft.prefix_observations == 10U &&
+                  std::fabs(states[0].device_draft.expected_prefix_tokens - 0.25) < 1e-12,
+              "source-aware re-probe hit resets only the hit source's prefix stats");
+    }
+}
+
+void test_dinkelbach_matches_bruteforce() {
+    struct CaseItem {
+        SlotDraftSource src;
+        bool use_prefix;
+        double credit_or_ewma;
+        std::uint32_t room;
+    };
+
+    const std::vector<CaseItem> items = {
+        {SlotDraftSource::lookup, true, 3.6, 4U},        // planned=4, credit=3.6
+        {SlotDraftSource::lookup, true, 2.2, 4U},        // planned=3, credit=2.2
+        {SlotDraftSource::lookup, false, 0.92, 4U},      // planned=1, credit=0.92
+        {SlotDraftSource::lookup, true, 0.35, 4U},       // planned=1, credit=0.35
+        {SlotDraftSource::device_draft, true, 3.1, 4U},  // planned=4, credit=3.1
+        {SlotDraftSource::device_draft, true, 1.8, 3U},  // planned=2, credit=1.8
+        {SlotDraftSource::device_draft, false, 0.85, 4U},// planned=1, credit=0.85
+        {SlotDraftSource::device_draft, true, 0.20, 4U}, // planned=1, credit=0.20
+    };
+    const std::uint32_t n = static_cast<std::uint32_t>(items.size());
+
+    auto make_states = [&](std::vector<SlotDraftGateState>& states, std::vector<std::uint32_t>& rooms,
+                           std::vector<SlotDraftSource>& sources) {
+        states.assign(n, SlotDraftGateState{});
+        rooms.assign(n, 0U);
+        sources.assign(n, SlotDraftSource::lookup);
+        for (std::size_t i = 0U; i < n; ++i) {
+            rooms[i] = items[i].room;
+            sources[i] = items[i].src;
+            states[i].observations = 10U;
+            states[i].lookup.observations = 10U;
+            states[i].device_draft.observations = 10U;
+            if (items[i].use_prefix) {
+                states[i].prefix_observations = 10U;
+                states[i].expected_prefix_tokens = items[i].credit_or_ewma;
+                auto& s = states[i].source_stats(items[i].src);
+                s.prefix_observations = 10U;
+                s.expected_prefix_tokens = items[i].credit_or_ewma;
+            } else {
+                states[i].ewma = items[i].credit_or_ewma;
+                states[i].source_stats(items[i].src).ewma = items[i].credit_or_ewma;
+            }
+        }
+    };
+
+    auto planned_for = [](const CaseItem& it) -> std::uint32_t {
+        if (!it.use_prefix || it.room <= 1U || it.credit_or_ewma <= 1.0) return 1U;
+        return static_cast<std::uint32_t>(std::min(std::ceil(it.credit_or_ewma), static_cast<double>(it.room)));
+    };
+    auto credit_for = [&](const CaseItem& it) -> double {
+        return it.use_prefix ? std::min(it.credit_or_ewma, static_cast<double>(planned_for(it))) : it.credit_or_ewma;
+    };
+
+    // Sweep several fixed/marginal cost regimes to stress both lookup-only and lookup+device trade-offs.
+    const double fixed_costs[] = {0.0, 5.0, 20.0, 80.0};
+    for (double draft_fixed : fixed_costs) {
+        SlotDraftGatePrice price;
+        price.plain_cost = 100.0;
+        price.extra_row_cost = 6.0;
+        price.draft_fixed_cost = draft_fixed;
+        price.draft_slot_cost = 3.0;
+
+        // 1. Source-aware Dinkelbach vs brute-force 2^n subsets.
+        {
+            const auto cfg = make_moe_config(true);
+            const double plain_rate = static_cast<double>(n) / price.plain_cost;
+            const double required_rate = plain_rate * (1.0 + cfg.margin);
+
+            double brute_best = required_rate;
+            for (std::uint32_t mask = 1U; mask < (1U << n); ++mask) {
+                double tokens = static_cast<double>(n);
+                double cost = price.plain_cost;
+                bool any_device = false;
+                for (std::size_t i = 0U; i < n; ++i) {
+                    if ((mask & (1U << i)) == 0U) continue;
+                    const std::uint32_t p = planned_for(items[i]);
+                    tokens += credit_for(items[i]);
+                    cost += static_cast<double>(p) * price.marginal_row_cost(items[i].src);
+                    if (items[i].src == SlotDraftSource::device_draft) any_device = true;
+                }
+                if (any_device) cost += price.draft_fixed_cost;
+                const double rate = tokens / cost;
+                if (rate > brute_best) brute_best = rate;
+            }
+
+            std::vector<SlotDraftGateState> states;
+            std::vector<std::uint32_t> rooms;
+            std::vector<SlotDraftSource> sources;
+            make_states(states, rooms, sources);
+            std::vector<std::uint8_t> reprobes(n, 0U);
+            SlotDraftGate gate;
+            gate.apply(cfg, n, rooms, ptrs_of(states), price, reprobes, sources);
+
+            double gate_rate = required_rate;
+            double tokens = static_cast<double>(n);
+            double cost = price.plain_cost;
+            bool any_admitted = false;
+            bool any_device = false;
+            for (std::size_t i = 0U; i < n; ++i) {
+                if (rooms[i] == 0U) continue;
+                any_admitted = true;
+                const std::uint32_t p = planned_for(items[i]);
+                tokens += credit_for(items[i]);
+                cost += static_cast<double>(p) * price.marginal_row_cost(items[i].src);
+                if (items[i].src == SlotDraftSource::device_draft) any_device = true;
+            }
+            if (any_admitted) {
+                if (any_device) cost += price.draft_fixed_cost;
+                gate_rate = tokens / cost;
+            }
+            check(std::fabs(gate_rate - brute_best) < 1e-12,
+                  "source-aware Dinkelbach matches global brute-force optimum");
+        }
+
+        // 2. Non-source-aware Dinkelbach vs brute-force 2^n subsets.
+        {
+            const auto cfg = make_moe_config(false);
+            const double plain_rate = static_cast<double>(n) / price.plain_cost;
+            const double required_rate = plain_rate * (1.0 + cfg.margin);
+            const double marginal_row = price.extra_row_cost + price.draft_slot_cost;
+
+            double brute_best = required_rate;
+            for (std::uint32_t mask = 1U; mask < (1U << n); ++mask) {
+                double tokens = static_cast<double>(n);
+                double cost = price.plain_cost + price.draft_fixed_cost;
+                for (std::size_t i = 0U; i < n; ++i) {
+                    if ((mask & (1U << i)) == 0U) continue;
+                    tokens += credit_for(items[i]);
+                    cost += static_cast<double>(planned_for(items[i])) * marginal_row;
+                }
+                const double rate = tokens / cost;
+                if (rate > brute_best) brute_best = rate;
+            }
+
+            std::vector<SlotDraftGateState> states;
+            std::vector<std::uint32_t> rooms;
+            std::vector<SlotDraftSource> sources;
+            make_states(states, rooms, sources);
+            std::vector<std::uint8_t> reprobes(n, 0U);
+            SlotDraftGate gate;
+            gate.apply(cfg, n, rooms, ptrs_of(states), price, reprobes);
+
+            double gate_rate = required_rate;
+            double tokens = static_cast<double>(n);
+            double cost = price.plain_cost + price.draft_fixed_cost;
+            bool any_admitted = false;
+            for (std::size_t i = 0U; i < n; ++i) {
+                if (rooms[i] == 0U) continue;
+                any_admitted = true;
+                tokens += credit_for(items[i]);
+                cost += static_cast<double>(planned_for(items[i])) * marginal_row;
+            }
+            if (any_admitted) gate_rate = tokens / cost;
+            check(std::fabs(gate_rate - brute_best) < 1e-12,
+                  "non-source-aware Dinkelbach matches global brute-force optimum");
+        }
+    }
 }
 
 }  // namespace
@@ -454,6 +787,9 @@ int main() {
     test_credit_cap_and_multirow_cost();
     test_ecospec_utility_high_concurrency();
     test_numeric_safety();
+    test_observe_prefix_with_depth();
+    test_reprobe_hit_resets_prefix();
+    test_dinkelbach_matches_bruteforce();
     if (g_failures != 0) {
         std::cerr << g_failures << " test(s) failed\n";
         return EXIT_FAILURE;
