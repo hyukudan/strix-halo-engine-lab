@@ -2537,6 +2537,168 @@ inline void launch_mxfp4_multi_ts_pair(ts_dg_device_view view,
     mxfp4_w2_multi_batch_ts_kernel<NROWS><<<g2, 128, 0, stream>>>(
         view, g, eid, act_buf, slots_p, y_slots_all);
 }
+
+// ---------------------------------------------------------------------------
+// Native Blackwell sm_120a mxf8f6f4 (FP4xFP8) prefill path for Flash-422B
+// 2-matrix clamped ReLU(x)^2 experts. Opt-in via STRIX_F422_PF_MXF8=1.
+// ---------------------------------------------------------------------------
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+__device__ __forceinline__ unsigned mxf8_expand4(unsigned short value) {
+    unsigned x = value;
+    x = (x | (x << 8)) & 0x00ff00ffU;
+    return ((x | (x << 4)) & 0x0f0f0f0fU) << 2;
+}
+
+__device__ __forceinline__ unsigned mxf8_slice4(unsigned a, unsigned b, unsigned u, unsigned t) {
+    const unsigned lo = __shfl_sync(0xffffffffU, a, u, 4);
+    const unsigned hi = __shfl_sync(0xffffffffU, b, u, 4);
+    return mxf8_expand4(static_cast<unsigned short>(__byte_perm(lo, hi, 0x10U + 0x22U * t)));
+}
+
+__device__ __forceinline__ void mxf8_quantize32(const float *x, unsigned base_k, unsigned t,
+                                                unsigned (&b)[2], unsigned &sb) {
+    const unsigned mask = 15U << (threadIdx.x & 28U);
+    float amax = 0.0f, vals[8];
+#pragma unroll
+    for (unsigned j = 0; j < 8; ++j) {
+        vals[j] = x[base_k + 4U * t + (j & 3U) + 16U * (j >> 2)];
+        amax = fmaxf(amax, fabsf(vals[j]));
+    }
+    amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 2));
+    sb = min(254U, max(1U, (__float_as_uint(amax / 448.0f) + 0x7fffffU) >> 23));
+    b[0] = b[1] = 0U;
+    const float scale = __uint_as_float(sb << 23);
+#pragma unroll
+    for (unsigned j = 0; j < 8; j += 2) {
+        unsigned short pair;
+        asm("cvt.rn.satfinite.e4m3x2.f32 %0,%1,%2;"
+            : "=h"(pair) : "f"(vals[j + 1] / scale), "f"(vals[j] / scale));
+        b[j >> 2] |= unsigned(pair) << (8U * (j & 3U));
+    }
+}
+#endif
+
+// Quantize rows [n_rows, K] (optionally gathered via row_idx) to E4M3 + UE8M0.
+template <unsigned K, bool Gather>
+__global__ void mxfp4_pack_e4m3_ts_kernel(const float *__restrict__ src,
+                                          const unsigned *__restrict__ row_idx,
+                                          std::uint8_t *__restrict__ codes_out,
+                                          std::uint8_t *__restrict__ scales_out,
+                                          unsigned n_rows) {
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+    const unsigned ri = blockIdx.x;
+    if (ri >= n_rows) return;
+    const unsigned src_row = Gather ? row_idx[ri] : ri;
+    const float *x = src + std::size_t(src_row) * K;
+    std::uint8_t *c_row = codes_out + std::size_t(ri) * K;
+    std::uint8_t *s_row = scales_out + std::size_t(ri) * (K >> 5);
+    const unsigned t = threadIdx.x & 3U;
+    for (unsigned i = (threadIdx.x >> 2) * 32U; i < K; i += blockDim.x * 8U) {
+        unsigned b[2], sb;
+        mxf8_quantize32(x, i, t, b, sb);
+        unsigned *words = reinterpret_cast<unsigned *>(c_row + i);
+        words[t] = b[0];
+        words[t + 4U] = b[1];
+        if (!t) s_row[i >> 5] = static_cast<std::uint8_t>(sb);
+    }
+#else
+    __trap();
+#endif
+}
+
+// Native sm_120a mxf8f6f4 block-scaled MMA for Flash-422B MXFP4 2-matrix experts.
+// First=true:  W1 [kHidden, kLatent] x X [n_rows, kLatent]^T -> clamped relu^2 [n_rows, kHidden]
+// First=false: W2 [kLatent, kHidden] x X [n_rows, kHidden]^T -> scatter to y_slots_all[slot_idx[r]]
+template <bool First, unsigned TILES = 4U>
+__global__ void mxfp4_mxf8_gemm_ts_kernel(ts_dg_device_view view,
+                                          int gated_layer,
+                                          unsigned unit,
+                                          const std::uint8_t *__restrict__ x_codes,
+                                          const std::uint8_t *__restrict__ x_scales,
+                                          const unsigned *__restrict__ slot_idx,
+                                          float *__restrict__ dst,
+                                          unsigned n_rows,
+                                          float clamp) {
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+    const int64_t ts_slot = ts_dg_slot(&view, gated_layer, int32_t(unit));
+    if (ts_slot < 0) return;
+
+    constexpr unsigned N_OUT = First ? kHidden : kLatent;
+    constexpr unsigned K = First ? kLatent : kHidden;
+    constexpr std::size_t W_OFF = First ? kW1WOff : kW2WOff;
+    constexpr std::size_t S_OFF = First ? kW1SOff : kW2SOff;
+
+    const auto part = view.parts[0];
+    const std::uint8_t *base = static_cast<const std::uint8_t *>(part.base) + std::size_t(ts_slot) * part.stride;
+    const std::uint8_t *w_codes = base + W_OFF;
+    const std::uint8_t *w_scales = base + S_OFF;
+
+    const unsigned warp_id = threadIdx.x >> 5;
+    const unsigned g = (threadIdx.x >> 2) & 7U;
+    const unsigned t = threadIdx.x & 3U;
+    const unsigned out = (blockIdx.x * 4U + warp_id) * 16U;
+    const unsigned first = blockIdx.y * (8U * TILES);
+    if (first >= n_rows || out >= N_OUT) return;
+
+    unsigned row[TILES];
+#pragma unroll
+    for (unsigned m = 0; m < TILES; ++m)
+        row[m] = min(first + 8U * m + g, n_rows - 1U);
+
+    float acc[TILES][4]{};
+    for (unsigned k_base = 0; k_base < K; k_base += 128U) {
+        const std::uint8_t *a_ptr = w_codes + (std::size_t(out + g) * K + k_base) / 2U + t * 16U;
+        const uint4 c0 = *reinterpret_cast<const uint4 *>(a_ptr);
+        const uint4 c1 = *reinterpret_cast<const uint4 *>(a_ptr + 4U * K);
+        const unsigned sa_idx = ((out + g + (t & 1U) * 8U) * K + k_base) >> 5;
+        const unsigned sa_pack = *reinterpret_cast<const unsigned *>(w_scales + sa_idx);
+
+#pragma unroll
+        for (unsigned u = 0; u < 4U; ++u) {
+            unsigned frag[4];
+            frag[0] = mxf8_slice4(c0.x, c0.y, u, t);
+            frag[1] = mxf8_slice4(c1.x, c1.y, u, t);
+            frag[2] = mxf8_slice4(c0.z, c0.w, u, t);
+            frag[3] = mxf8_slice4(c1.z, c1.w, u, t);
+            const unsigned sa = (sa_pack >> (8U * u)) & 255U;
+
+#pragma unroll
+            for (unsigned m = 0; m < TILES; ++m) {
+                const std::size_t pos = std::size_t(row[m]) * K + k_base + 32U * u;
+                const unsigned *bw = reinterpret_cast<const unsigned *>(x_codes + pos);
+                const unsigned b0 = bw[t];
+                const unsigned b1 = bw[t + 4U];
+                const unsigned sb = x_scales[pos >> 5];
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X"
+                    ".f32.e2m1.e4m3.f32.ue8m0 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0,0}, %11, {0,0};"
+                    : "+f"(acc[m][0]), "+f"(acc[m][1]), "+f"(acc[m][2]), "+f"(acc[m][3])
+                    : "r"(frag[0]), "r"(frag[1]), "r"(frag[2]), "r"(frag[3]),
+                      "r"(b0), "r"(b1), "r"(sa), "r"(sb));
+            }
+        }
+    }
+
+#pragma unroll
+    for (unsigned m = 0; m < TILES; ++m) {
+#pragma unroll
+        for (unsigned j = 0; j < 4U; ++j) {
+            const unsigned ri = first + 8U * m + 2U * t + (j & 1U);
+            if (ri < n_rows) {
+                const unsigned oc = out + g + 8U * (j >> 1);
+                if constexpr (First)
+                    dst[std::size_t(ri) * N_OUT + oc] = apply_sq_clamp(acc[m][j], clamp);
+                else
+                    dst[std::size_t(slot_idx[ri]) * N_OUT + oc] = acc[m][j];
+            }
+        }
+    }
+#else
+    __trap();
+#endif
+}
 #endif
 
 __global__ void reduce_routed_slots_batch_kernel(const float *__restrict__ y_slots_all,
@@ -2656,6 +2818,7 @@ class FlashFastCudaRunner {
     DevBuf<unsigned> d_route_ids_, d_row_idx_, d_slot_idx_;
     DevBuf<__nv_bfloat16> d_x_bf16_;
     DevBuf<__nv_bfloat16> d_exp_w_bf16_, d_exp_x_bf16_;
+    DevBuf<std::uint8_t> d_exp_x_q_, d_exp_x_s_;
     DevBuf<float> d_exp_y_f32_;
     double prof_ts_wait_s_ = 0.0, prof_moe_gpu_s_ = 0.0, prof_dense_s_ = 0.0;
     double prof_ts_release_s_ = 0.0, prof_ts_loop_pf_s_ = 0.0;
@@ -3086,6 +3249,19 @@ class FlashFastCudaRunner {
         }();
         return mode;
     }
+    static bool pf_mxf8_enabled() {
+        static const bool enabled = [] {
+            const char *v = std::getenv("STRIX_F422_PF_MXF8");
+            if (!v || !*v || std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0)
+                return false;
+            int dev = 0, major = 0;
+            if (cudaGetDevice(&dev) != cudaSuccess) return false;
+            if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess)
+                return false;
+            return major >= 12;
+        }();
+        return enabled;
+    }
     void launch_ts_expert(int g, unsigned eid, std::size_t w1_bytes, std::size_t w2_bytes, unsigned T = 1U) {
         const unsigned n_rows = exp_cnt_[eid];
         const unsigned off = exp_off_[eid];
@@ -3111,6 +3287,31 @@ class FlashFastCudaRunner {
                 case 7U: launch_mxfp4_multi_ts_pair<7U>(ts_view_, g, eid, d_z_.ptr, toks_p, slots_p, d_act_slots_.ptr, d_y_slots_.ptr, kClamp, stream_); break;
                 default: launch_mxfp4_multi_ts_pair<8U>(ts_view_, g, eid, d_z_.ptr, toks_p, slots_p, d_act_slots_.ptr, d_y_slots_.ptr, kClamp, stream_); break;
             }
+        } else if (pf_mxf8_enabled()) {
+            // Native sm_120a mxf8f6f4 (FP4xFP8) prefill path: zero BF16 weight expansion!
+            constexpr unsigned kMxf8Tiles = 4U;
+            constexpr unsigned kMxf8RowsPerBlk = 8U * kMxf8Tiles;
+            d_exp_x_q_.ensure(std::size_t(n_rows) * kHidden);
+            d_exp_x_s_.ensure(std::size_t(n_rows) * (kHidden >> 5));
+            d_exp_y_f32_.ensure(std::size_t(n_rows) * kHidden);
+
+            // 1. Gather x[n_rows, kLatent] -> E4M3 + UE8M0
+            mxfp4_pack_e4m3_ts_kernel<kLatent, true><<<n_rows, 128, 0, stream_>>>(
+                d_z_.ptr, toks_p, d_exp_x_q_.ptr, d_exp_x_s_.ptr, n_rows);
+
+            // 2. W1 native MMA [n_rows, kHidden] with fused clamp_relu2 -> F32
+            const dim3 g1(kHidden / 64U, (n_rows + kMxf8RowsPerBlk - 1U) / kMxf8RowsPerBlk);
+            mxfp4_mxf8_gemm_ts_kernel<true, kMxf8Tiles><<<g1, 128, 0, stream_>>>(
+                ts_view_, g, eid, d_exp_x_q_.ptr, d_exp_x_s_.ptr, nullptr, d_exp_y_f32_.ptr, n_rows, kClamp);
+
+            // 3. Quantize act[n_rows, kHidden] -> E4M3 + UE8M0
+            mxfp4_pack_e4m3_ts_kernel<kHidden, false><<<n_rows, 128, 0, stream_>>>(
+                d_exp_y_f32_.ptr, nullptr, d_exp_x_q_.ptr, d_exp_x_s_.ptr, n_rows);
+
+            // 4. W2 native MMA [n_rows, kLatent] with fused scatter -> d_y_slots_
+            const dim3 g2(kLatent / 64U, (n_rows + kMxf8RowsPerBlk - 1U) / kMxf8RowsPerBlk);
+            mxfp4_mxf8_gemm_ts_kernel<false, kMxf8Tiles><<<g2, 128, 0, stream_>>>(
+                ts_view_, g, eid, d_exp_x_q_.ptr, d_exp_x_s_.ptr, slots_p, d_y_slots_.ptr, n_rows, kClamp);
         } else {
             const float alpha = 1.0f, beta = 0.0f;
             // Fast path: dequantize W1/W2 ONCE into BF16 + cublasGemmEx BF16 TC!
