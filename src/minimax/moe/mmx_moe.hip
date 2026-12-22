@@ -934,7 +934,7 @@ struct MinimaxDecodeOps {
         return strix::minimax::moe::opt::single_stream_for<A>(static_cast<T&&>(values)...);
     }
     template <class... T> static __device__ __forceinline__ decltype(auto) transform_block_at(T&&... values) {
-        return d::transform_block_at(static_cast<T&&>(values)...);
+        return strix::moe_core::transform_block_at_batched(static_cast<T&&>(values)...);
     }
     template <class... T> static __device__ __forceinline__ decltype(auto) hadamard128(T&&... values) {
         return d::hadamard128(static_cast<T&&>(values)...);

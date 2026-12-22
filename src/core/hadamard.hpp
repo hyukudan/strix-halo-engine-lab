@@ -1,6 +1,7 @@
 #pragma once
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
+#include "strix/hip_wave32_dpp.hpp"
 namespace strix::core {
 // Preserve an observable RN32 boundary before a later RN16 conversion. Without
 // this register boundary LLVM selects mixed FP16-output arithmetic, which differs
@@ -29,7 +30,7 @@ __device__ __forceinline__ void hadamard128(float (&values)[4], unsigned lane, c
     for(int stride=1;stride<32;stride*=2) {
         #pragma unroll
         for(int j=0;j<4;++j) {
-            float peer=__shfl_xor(values[j],stride,32);
+            float peer=strix::hip_wave32_dpp::xor32<strix::hip_wave32_dpp::DppExchange>(values[j],stride);
             values[j]=(lane&static_cast<unsigned>(stride))?peer-values[j]:values[j]+peer;
             observe.step(values[j]);
         }
