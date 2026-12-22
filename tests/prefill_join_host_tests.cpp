@@ -36,6 +36,8 @@ void test_chunk_alignment() {
     require(x::prefill_wire_align_up(36U, 36U) == 36U, "align_up exact");
     require(x::prefill_wire_align_up(37U, 36U) == 72U, "align_up rounds up");
     require(x::prefill_wire_align_up(5U, 4U) == 8U, "align_up 4");
+    require(x::prefill_wire_align_up(5U, 0U) == 5U, "align_up alignment 0 is identity");
+    require(x::prefill_wire_align_up(5U, 1U) == 5U, "align_up alignment 1 is identity");
 }
 
 void test_wire_bytes() {
@@ -81,6 +83,7 @@ void test_traits_and_policy() {
     require(I4Trait::kUsesInvalidCounter, "i4b64 trait requires invalid counter");
 
     require(!x::prefill_wire_uses_invalid_counter(Kind::f32), "f32 needs no invalid counter");
+    require(!x::prefill_wire_uses_invalid_counter(Kind::int8_g256), "int8_g256 needs no invalid counter");
     require(x::prefill_wire_uses_invalid_counter(Kind::f16), "f16 needs invalid counter");
     require(x::prefill_wire_uses_invalid_counter(Kind::bf16), "bf16 needs invalid counter");
     require(x::prefill_wire_uses_invalid_counter(Kind::i4b64), "i4b64 needs invalid counter");

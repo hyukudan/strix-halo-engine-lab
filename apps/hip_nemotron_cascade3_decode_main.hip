@@ -1156,7 +1156,7 @@ void print_usage() {
         "  --tp-link <SPEC>             Pair link spec for TP2 (tcp-listen:P, tcp-connect:H:P, rdma-*, usb4-auto, usb4-gpu)\n"
         "  --moe-tp <STRATEGY>          TP2 MoE sharding: tp_split (default, 1856->928) or ep_experts (128->64/rank)\n"
         "  --profile <exact|turbo>      Execution profile: exact (default, FP32 wire) or turbo (INT8_G256 TP2 wire)\n"
-        "  --wire-format <FMT>          TP2 all-reduce wire format: fp32, bf16, int8_g256, or i4b64 (overrides --profile)\n"
+        "  --wire-format <FMT>          TP2 all-reduce wire format: fp32, bf16, int8_g256, or i4b64/int4 (requires --profile turbo; overrides --profile)\n"
         "  --no-lm-tp                   Disable vocab-sharded LM head in TP2 (default: enabled for TP2)\n"
         "  --tp2-graph                  Enable segmented HIP Graph capture for TP2 C=1 decode\n"
         "  --no-fused-norm              Disable fused tp_sum_add + residual + next RMSNorm in TP2 decode/prefill\n"

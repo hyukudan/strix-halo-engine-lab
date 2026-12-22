@@ -70,7 +70,7 @@ enum class PrefillWireKind : std::uint8_t {
     throw std::invalid_argument("prefill_join: unknown PrefillWireKind");
 }
 
-[[nodiscard]] inline constexpr PrefillWireKind from_exchange_format(ExchangeFormat f) noexcept {
+[[nodiscard]] inline constexpr PrefillWireKind from_exchange_format(ExchangeFormat f) {
     switch (f) {
     case ExchangeFormat::f32: return PrefillWireKind::f32;
     case ExchangeFormat::f16: return PrefillWireKind::f16;
@@ -79,7 +79,7 @@ enum class PrefillWireKind : std::uint8_t {
     case ExchangeFormat::i6b64: return PrefillWireKind::i6b64;
     case ExchangeFormat::i4b64: return PrefillWireKind::i4b64;
     }
-    return PrefillWireKind::f32;
+    throw std::invalid_argument("prefill_join: unknown ExchangeFormat");
 }
 
 // Block-scaled exchange formats (and int8_g256) require TURBO; 16-bit formats require FAST+; f32 is always allowed.
@@ -108,7 +108,8 @@ enum class PrefillWireKind : std::uint8_t {
 //   i8b64:     68 bytes (4-byte scale + 64-byte 8-bit codes per 64 elements)
 //   f16/bf16:   2 bytes
 //   f32:        4 bytes
-//   int8_g256:  4 bytes (uint32 word alignment of the incumbent layout)
+//   int8_g256:  4 bytes (4-byte word alignment; its scales trail the whole message, so it is sent whole rather than
+//                        split per chunk)
 [[nodiscard]] inline constexpr std::size_t prefill_wire_chunk_alignment(PrefillWireKind kind) noexcept {
     switch (kind) {
     case PrefillWireKind::i4b64: return dist::block_partials::kBlockBytes<4>;
@@ -263,13 +264,15 @@ class PrefillJoin {
     [[nodiscard]] std::size_t wire_bytes(std::size_t elems) const { return prefill_wire_bytes(kind_, elems); }
     [[nodiscard]] std::size_t chunk_alignment() const noexcept { return prefill_wire_chunk_alignment(kind_); }
 
+    // Binds a caller-owned device invalid counter. The caller must zero-initialize `*counter` before first use
+    // (or call reset_invalid(stream) before pack()).
     void bind_invalid_counter(unsigned* counter) noexcept {
         release_invalid();
         invalid_ = counter;
         owns_invalid_ = false;
     }
 
-    void ensure_invalid_counter(hipStream_t stream = nullptr) {
+    void ensure_invalid_counter(hipStream_t stream) {
         if (!uses_invalid_counter()) return;
         if (invalid_ == nullptr) {
             if (hipMalloc(reinterpret_cast<void**>(&invalid_), sizeof(unsigned)) != hipSuccess) {
@@ -280,7 +283,7 @@ class PrefillJoin {
         }
     }
 
-    void reset_invalid(hipStream_t stream = nullptr) {
+    void reset_invalid(hipStream_t stream) {
         if (!uses_invalid_counter() || invalid_ == nullptr) return;
         const hipError_t err = stream != nullptr ? hipMemsetAsync(invalid_, 0, sizeof(unsigned), stream)
                                                  : hipMemset(invalid_, 0, sizeof(unsigned));
@@ -292,17 +295,20 @@ class PrefillJoin {
 
     // Packs 1 or 2 producer segments. For formats requiring an invalid counter (including i4b64),
     // ensures/validates `invalid_` is present and passes it to exchange_join_hip.hpp verbatim.
+    // All segments are validated before any kernel launch.
     void pack(hipStream_t stream, std::span<const PrefillPackSegment> producers) {
         if (producers.empty() || producers.size() > 2U) {
             throw std::invalid_argument("PrefillJoin::pack: expected 1 or 2 producer segments");
-        }
-        if (uses_invalid_counter() && invalid_ == nullptr) {
-            ensure_invalid_counter(stream);
         }
         for (const PrefillPackSegment& seg : producers) {
             if (seg.src == nullptr || seg.wire == nullptr) {
                 throw std::invalid_argument("PrefillJoin::pack: null segment buffer");
             }
+        }
+        if (uses_invalid_counter() && invalid_ == nullptr) {
+            ensure_invalid_counter(stream);
+        }
+        for (const PrefillPackSegment& seg : producers) {
             hipError_t err = hipSuccess;
             if (kind_ == PrefillWireKind::int8_g256) {
                 err = Int8G256IncumbentTrait::pack(stream, seg.src, seg.wire, seg.elems);
@@ -324,22 +330,29 @@ class PrefillJoin {
 
     // Sums 1 or 2 peer wire segments into `out` with optional `base` residual.
     // For int8_g256, `base` must be nullptr and `elems` a multiple of 256 (callers with fused residual adds keep
-    // their incumbent kernel hook directly).
+    // their incumbent kernel hook directly). All segments are validated before any kernel launch.
     void sum(hipStream_t stream, std::span<const PrefillSumSegment> out, const float* base = nullptr) {
         if (out.empty() || out.size() > 2U) {
             throw std::invalid_argument("PrefillJoin::sum: expected 1 or 2 output segments");
         }
-        std::size_t base_offset = 0U;
         for (const PrefillSumSegment& seg : out) {
             if (seg.local == nullptr || seg.peer == nullptr || seg.out == nullptr) {
                 throw std::invalid_argument("PrefillJoin::sum: null segment buffer");
             }
-            hipError_t err = hipSuccess;
             if (kind_ == PrefillWireKind::int8_g256) {
                 if (base != nullptr) {
                     throw std::invalid_argument(
                         "PrefillJoin::sum(int8_g256): non-null base residual requires caller's incumbent fused hook");
                 }
+                if ((seg.elems % strix::pair::int8_g256_wire::kGroupElems) != 0U) {
+                    throw std::invalid_argument("prefill_join int8_g256: elems must be a multiple of 256 for sum");
+                }
+            }
+        }
+        std::size_t base_offset = 0U;
+        for (const PrefillSumSegment& seg : out) {
+            hipError_t err = hipSuccess;
+            if (kind_ == PrefillWireKind::int8_g256) {
                 err = Int8G256IncumbentTrait::sum(stream, seg.local, seg.peer, seg.out, seg.elems, rank_);
             } else {
                 const ExchangeFormat fmt = to_exchange_format(kind_);
@@ -360,9 +373,9 @@ class PrefillJoin {
         }
     }
 
-    // Reads back the device invalid counter, resets it to 0, and throws if any non-finite / out-of-range value was
-    // encountered during pack().
-    void settle(hipStream_t stream = nullptr) {
+    // Reads back the device invalid counter on `stream`, resets it to 0, and throws if any non-finite / out-of-range
+    // value was encountered during pack(). `stream` is mandatory so callers with non-blocking streams never race.
+    void settle(hipStream_t stream) {
         if (!uses_invalid_counter() || invalid_ == nullptr) return;
         unsigned count = 0U;
         hipError_t err = hipSuccess;
