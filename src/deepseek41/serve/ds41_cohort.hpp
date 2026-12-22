@@ -416,31 +416,33 @@ public:
                     }
                 }
             };
-            if (lanes.size() > batch) throw std::logic_error("DeepSeek cohort decoder: too many draft slots");
-            std::array<spec::pair_round::SlotDraft, batch> inputs{};
-            std::array<Wire, batch> results{};
-            for (std::size_t i = 0; i < lanes.size(); ++i) {
-                const auto& lane = lanes[i];
-                check_slot(lane.lane);
-                require_usable(lane.lane);
-                if (lane.position != 0U && lane.position != pos_[lane.lane])
-                    throw std::logic_error("DeepSeek cohort decoder: DSpark frontier is out of step");
-                const auto anchor = lane.position == 0U ? pending_[lane.lane] : lane.pending;
-                inputs[i] = {lane.lane, anchor, pos_[lane.lane], std::min(lane.room, dspark::block_size)};
-            }
             const bool lead_only = cfg_.rank == 0U && cfg_.local_slot_proposal_rounds &&
                                    ::strix::serve::lead_owns_proposal_round(lanes);
-            if (cfg_.draft_ranks == 2U && !cfg_.coop_draft && !lead_only) {
-                spec::pair_round::draft_from_slot_owners<words_per_lane, batch>(
-                    cfg_.rank, std::span(inputs).first(lanes.size()), std::span<Wire>(results).first(lanes.size()), draft,
-                    [this](auto out, auto in) { ops_.exchange_drafts(out, in); });
-            } else {
-                draft(std::span(inputs).first(lanes.size()), std::span(results).first(lanes.size()));
-            }
-            for (std::size_t i = 0; i < lanes.size(); ++i) {
-                auto& proposal = proposals_[lanes[i].lane];
-                proposal.words = results[i];
-                proposal.count = inputs[i].room;
+            std::array<spec::pair_round::SlotDraft, batch> inputs{};
+            std::array<Wire, batch> results{};
+            for (std::size_t offset = 0U; offset < lanes.size(); offset += batch) {
+                const auto chunk = lanes.subspan(offset, std::min(batch, lanes.size() - offset));
+                for (std::size_t i = 0; i < chunk.size(); ++i) {
+                    const auto& lane = chunk[i];
+                    check_slot(lane.lane);
+                    require_usable(lane.lane);
+                    if (lane.position != 0U && lane.position != pos_[lane.lane])
+                        throw std::logic_error("DeepSeek cohort decoder: DSpark frontier is out of step");
+                    const auto anchor = lane.position == 0U ? pending_[lane.lane] : lane.pending;
+                    inputs[i] = {lane.lane, anchor, pos_[lane.lane], std::min(lane.room, dspark::block_size)};
+                }
+                if (cfg_.draft_ranks == 2U && !cfg_.coop_draft && !lead_only) {
+                    spec::pair_round::draft_from_slot_owners<words_per_lane, batch>(
+                        cfg_.rank, std::span(inputs).first(chunk.size()), std::span<Wire>(results).first(chunk.size()),
+                        draft, [this](auto out, auto in) { ops_.exchange_drafts(out, in); });
+                } else {
+                    draft(std::span(inputs).first(chunk.size()), std::span<Wire>(results).first(chunk.size()));
+                }
+                for (std::size_t i = 0; i < chunk.size(); ++i) {
+                    auto& proposal = proposals_[chunk[i].lane];
+                    proposal.words = results[i];
+                    proposal.count = inputs[i].room;
+                }
             }
         }
     }
@@ -698,14 +700,17 @@ private:
     // can then choose plain or lookup-only when DSpark costs more than it saves.
     config.verify_first_device_draft = c.price_mixed_rows;
     if (c.draft_ranks != 0U && c.max_draft != 0U) {
-        const auto live = c.draft_live == 0U ? c.row_limit - 1U : std::min(c.draft_live, c.row_limit - 1U);
+        const std::uint32_t max_live = c.row_limit < 2U ? 0U : c.row_limit - 1U;
+        const auto live = c.dynamic_draft_gate
+                              ? max_live
+                              : (c.draft_live == 0U ? max_live : std::min(c.draft_live, max_live));
         for (std::uint32_t lanes = 1U; lanes <= live; ++lanes) {
             // Give each lane a depth that fits when all are ready; keep depth
             // one above half-width so the planner can spend the remaining rows.
             const auto depth = std::max(c.row_limit / lanes - 1U, 1U);
             config.max_draft_by_live.push_back(std::min(c.max_draft, depth));
         }
-        config.max_draft_by_live.push_back(0U);
+        if (!c.dynamic_draft_gate || config.max_draft_by_live.empty()) config.max_draft_by_live.push_back(0U);
         config.lane_speculation = {.enabled = true, .max_rows = 1U + std::min(c.max_draft, dspark::block_size), .log = true,
                                    .max_draft_by_live = {std::min(c.max_draft, dspark::block_size), 0U}};
         if (c.keep_draft_probes) {
@@ -717,10 +722,15 @@ private:
             arms.probe_drafts = true;
         }
         if (c.dynamic_draft_gate) {
+            // Keep paid DSpark capped at <= 4 live lanes while free lookup runs across wider steps.
+            config.device_draft_max_live = c.draft_live != 0U
+                                               ? std::min(c.draft_live, ::strix::serve::kLaneSpecRegimeMaxLive)
+                                               : ::strix::serve::kLaneSpecRegimeMaxLive;
             auto& gate = config.slot_draft_gate;
             gate.enabled = true;
+            gate.source_aware = true;
             gate.busy_lanes = 5U;
-            gate.busy_rows = 12U;
+            gate.busy_rows = c.row_limit;
             gate.min_lanes = model_data::deepseek_v4_1_flash::drafter::policy::slot_draft_gate::min_lanes;
             gate.warmup_samples = model_data::deepseek_v4_1_flash::drafter::policy::slot_draft_gate::warmup_samples;
             gate.ewma_alpha = model_data::deepseek_v4_1_flash::drafter::policy::slot_draft_gate::ewma_alpha;
