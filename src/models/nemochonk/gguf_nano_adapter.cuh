@@ -11108,6 +11108,16 @@ struct NanoRunner {
         }
     }
 
+#ifdef __HIPCC__
+    static bool hc_f16_out_enabled() noexcept {
+        static const bool enabled = [] {
+            const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_HC_F16_OUT");
+            return v != nullptr && v[0] == '1' && v[1] == '\0';
+        }();
+        return enabled;
+    }
+#endif
+
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
     bool can_mixer_overlap_layer(unsigned l, unsigned T) const {
 #ifdef STRIX_NANO_HAS_BLAS
@@ -11221,14 +11231,7 @@ struct NanoRunner {
         return enabled;
     }
 
-    static bool hc_f16_out_enabled() noexcept {
-        static const bool enabled = [] {
-            const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_HC_F16_OUT");
-            return v != nullptr && v[0] == '1' && v[1] == '\0';
-        }();
-        return enabled;
-    }
-
+    // Both ranks must configure identical STRIX_NANO_PF_FFN_OVERLAP values (matching STRIX_NANO_PF_MIXER_OVERLAP).
     static bool pf_ffn_overlap_enabled() noexcept {
         static const bool enabled = [] {
             const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_PF_FFN_OVERLAP");
