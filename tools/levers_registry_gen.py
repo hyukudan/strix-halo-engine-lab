@@ -44,6 +44,8 @@ NUMERICAL_TIERS = {"exact", "fast", "turbo"}
 SITE_TIERS = {
     # DS41 device-gated FILE placement and scheduling, opt-in at open.
     "STRIX_DS41_COHORT_DYNAMIC_DRAFT_GATE": "exact",
+    # DS41 decode wire format (fp32 default exact; bf16 = FAST/TURBO opt-in via shared xport codec).
+    "STRIX_DS41_DECODE_WIRE": "fast",
     # docs/models/deepseek-v4.1/production-defaults.md: opt-in launch geometry of the HIP K1/K2 decode / verify chunk
     # kernels; every split partial keeps the one-split chain (same bits).
     "STRIX_DS41_K2_GATE_GROUP": "exact",

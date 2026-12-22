@@ -1376,7 +1376,11 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
                 const std::uint32_t ob_k = (ob_raw != nullptr && *ob_raw != '\0')
                                                ? static_cast<std::uint32_t>(std::strtoul(ob_raw, nullptr, 10))
                                                : 1U;
-                if (ob_k > 1U)
+                const std::byte local_ob_split{static_cast<unsigned char>(ob_k > 1U ? 1U : 0U)};
+                std::byte peer_ob_split{};
+                options.communicator->exchange_host({&local_ob_split, 1U}, {&peer_ob_split, 1U},
+                    dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x6f627370U, 0U});
+                if (local_ob_split != std::byte{0} || peer_ob_split != std::byte{0})
                     throw std::invalid_argument("STRIX_DS41_DECODE_WIRE=bf16 does not support STRIX_DS41_OB_SPLIT > 1");
             }
             m.decode_wire_fmt = local_fmt;
