@@ -1,6 +1,7 @@
 // H3 K1 sparse key iterator (h3-attn-sparse-thr-v1). Dense and sparse
 // launches share every arithmetic operation through attn/flash.hpp.
 #include "h3/attn/flash.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "h3/levers/sparse/attn_sparse.hpp"
 
@@ -27,6 +28,8 @@ struct Args {
     attn::Output out;
     unsigned slot0;
     unsigned* lut_errors;
+    unsigned lut_heads;  // original head count when head-split launches one head at a time (0 = a.q.heads)
+    unsigned lut_head;   // head index within lut_heads when head-split is active
 };
 
 // Uniform traversal. A list can be empty, shorter than the LDS stage
@@ -44,8 +47,10 @@ template <unsigned Stage> struct LutTiles {
         entries = lut.entries;
         tile0 = lut.tile0;
         tiles = (keys + 63U) / 64U;
-        base = lut.offsets[list];
-        const unsigned end = lut.offsets[list + 1U];
+        const unsigned heads = a.lut_heads ? a.lut_heads : a.q.heads;
+        const unsigned list_idx = (list / a.q.heads) * heads + a.lut_head + (list % a.q.heads);
+        base = lut.offsets[list_idx];
+        const unsigned end = lut.offsets[list_idx + 1U];
         if (end < base || (end != base && !entries)) ++bad;
         else count = end - base;
         for (unsigned i = threadIdx.x; i < count && i < Stage; i += 256U) staged[i] = entries[base + i];
@@ -75,6 +80,19 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6))) void s
 }
 
 bool aligned16(const void* p) { return (reinterpret_cast<std::uintptr_t>(p) & 15U) == 0U; }
+
+// Per-head launch matches dense attn.hip: identical tile walk, accumulation order and bits.
+// Default 1 (exact bit-identical); set STRIX_H3_SPARSE_HEAD_SPLIT=0 to restore single-grid multi-head launch.
+bool sparse_head_split() {
+    static const bool on = [] {
+        const char* v = strix::envcfg::lookup_unrecorded("STRIX_H3_SPARSE_HEAD_SPLIT");
+        if (!v || !*v) return true;
+        if (v[0] == '0' && v[1] == '\0') return false;
+        if (v[0] == '1' && v[1] == '\0') return true;
+        throw std::invalid_argument(std::string("STRIX_H3_SPARSE_HEAD_SPLIT=") + v + ": expected 0 or 1");
+    }();
+    return on;
+}
 
 }  // namespace
 
@@ -109,9 +127,34 @@ static void launch_sparse_partials_stage(const Queries& q, const KeyBlock* block
         a.luts[b].offsets += std::uint64_t{first_row / 128U} * q.heads;
     const auto s = static_cast<hipStream_t>(stream);
     static_cast<void>(hipGetLastError());
-    const dim3 grid((a.q.rows + 127U) / 128U, q.heads, nblocks);
-    if (stage == 4U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, sparse_flash_kernel<4U>, grid, dim3(256), 0, s, a);
-    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, sparse_flash_kernel<kLutStage>, grid, dim3(256), 0, s, a);
+    if (q.heads > 1U && sparse_head_split()) {
+        const Args base = a;
+        const dim3 grid((base.q.rows + 127U) / 128U, 1U, 1U);
+        for (unsigned b = 0; b < nblocks; ++b) {
+            for (unsigned h = 0; h < q.heads; ++h) {
+                Args ha{};
+                ha.q = base.q;
+                ha.q.q += h * q.q_hs;
+                ha.q.heads = 1U;
+                ha.blocks[0] = base.blocks[b];
+                ha.blocks[0].k += h * base.blocks[b].k_hs;
+                ha.blocks[0].vt += h * base.blocks[b].vt_hs;
+                ha.luts[0] = base.luts[b];
+                const std::size_t pr = (std::size_t(slot0 + b) * p.heads + h) * p.rows;
+                ha.p = Partials{base.p.o + pr * p.dim, base.p.ml + 2U * pr, p.rows, 1U, p.dim, p.bound_rows};
+                ha.slot0 = 0U;
+                ha.lut_errors = lut_errors;
+                ha.lut_heads = q.heads;
+                ha.lut_head = h;
+                if (stage == 4U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, sparse_flash_kernel<4U>, grid, dim3(256), 0, s, ha);
+                else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, sparse_flash_kernel<kLutStage>, grid, dim3(256), 0, s, ha);
+            }
+        }
+    } else {
+        const dim3 grid((a.q.rows + 127U) / 128U, q.heads, nblocks);
+        if (stage == 4U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, sparse_flash_kernel<4U>, grid, dim3(256), 0, s, a);
+        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, sparse_flash_kernel<kLutStage>, grid, dim3(256), 0, s, a);
+    }
     const hipError_t e = hipGetLastError();
     if (e != hipSuccess) throw std::runtime_error(std::string("h3 sparse attn: launch: ") + hipGetErrorString(e));
 }
@@ -139,8 +182,22 @@ void launch_sparse_fused(const Queries& q, const KeyBlock& block, const BlockLut
     a.lut_errors = lut_errors;
     const auto s = static_cast<hipStream_t>(stream);
     static_cast<void>(hipGetLastError());
-    const dim3 grid((q.rows + 127U) / 128U, q.heads, 1U);
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (sparse_flash_kernel<kLutStage, true>), grid, dim3(256), 0, s, a);
+    const bool split = q.heads > 1U && sparse_head_split();
+    const dim3 grid((q.rows + 127U) / 128U, split ? 1U : q.heads, 1U);
+    for (unsigned h = 0; h < (split ? q.heads : 1U); ++h) {
+        Args ha = a;
+        if (split) {
+            ha.q.q += h * q.q_hs;
+            ha.q.heads = 1U;
+            ha.blocks[0].k += h * block.k_hs;
+            ha.blocks[0].vt += h * block.vt_hs;
+            ha.out.out += h * q.dim;
+            if (ha.out.out_f32) ha.out.out_f32 += h * q.dim;
+            ha.lut_heads = q.heads;
+            ha.lut_head = h;
+        }
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (sparse_flash_kernel<kLutStage, true>), grid, dim3(256), 0, s, ha);
+    }
     const hipError_t e = hipGetLastError();
     if (e != hipSuccess) throw std::runtime_error(std::string("h3 sparse attn: fused launch: ") + hipGetErrorString(e));
 }
