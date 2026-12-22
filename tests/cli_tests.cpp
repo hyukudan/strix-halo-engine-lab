@@ -12,6 +12,7 @@
 #include "../src/hy4/hy4_speculation.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -46,7 +47,8 @@ void refuses(F&& fn, std::string_view reason) {
 class Probes final : public DoctorProbes {
 public:
     Platform host = Platform::linux_host;
-    bool nodes_open = false, cuda_loaded = false;
+    bool nodes_open = false, hip_loaded = true, cuda_loaded = false;
+    bool kfd_skip = false, has_devices_file = false;
     std::vector<std::string> hip_archs{"gfx1151"};
 
 private:
@@ -55,7 +57,7 @@ private:
     Check cpu() const override { return {"cpu", Status::ok, "test \"CPU\""}; }
     Check ram() const override { return {"ram", Status::warn, "unavailable"}; }
     Check runtime(std::string_view name) const override {
-        return {std::string(name), name == "hip" || (name == "cuda" && cuda_loaded) ?
+        return {std::string(name), (name == "hip" && hip_loaded) || (name == "cuda" && cuda_loaded) ?
                 Status::ok : Status::warn, "load probe"};
     }
     std::vector<std::string> architectures(std::string_view backend) const override {
@@ -64,11 +66,13 @@ private:
         return {"x86_64"};
     }
     Check node(std::string_view name) const override {
+        if (name == "/dev/kfd" && kfd_skip) return {std::string(name), Status::skip, "absent"};
         return {std::string(name), nodes_open ? Status::ok : Status::fail, nodes_open ? "open" : "access denied"};
     }
     Check component(std::string_view name) const override {
         return {std::string(name), Status::skip, "no receipt\nfound"};
     }
+    bool devices_declared() const override { return has_devices_file; }
 };
 
 void model_catalog(const fs::path& data) {
@@ -273,6 +277,32 @@ void support_policy(const fs::path& data, const ExecutableExists& exists) {
     probes.cuda_loaded = true;
     require(invoke({"doctor"}).find("cuda/120/windows/serve (fixture-gguf) [implemented]") != std::string::npos,
             "Windows backend matched by architecture");
+    {
+        Probes next_probes;
+        const auto run_doctor = [&]() {
+            out.str("");
+            require(dispatch(parse({"doctor"}), "test bin", data, next_probes, exists, out) == 0, "doctor next");
+            return out.str();
+        };
+        next_probes.nodes_open = false;
+        require(run_doctor().ends_with("next: check /dev/kfd and /dev/dri permissions (groups render, video), then re-run strix doctor\n"),
+                "doctor suggests /dev/kfd and /dev/dri permissions on Linux HIP failure");
+        next_probes.hip_loaded = false;
+        next_probes.cuda_loaded = true;
+        next_probes.kfd_skip = true;
+        const auto nv_only = run_doctor();
+        require(nv_only.find("/dev/kfd permissions") == std::string::npos &&
+                nv_only.ends_with("next: strix devices init\n"),
+                "doctor avoids /dev/kfd hint on Linux NVIDIA-only host and suggests init");
+        next_probes.has_devices_file = true;
+        require(run_doctor().ends_with("next: strix devices\n"),
+                "doctor suggests strix devices when declaration already exists");
+        next_probes.cuda_loaded = false;
+        next_probes.kfd_skip = false;
+        next_probes.nodes_open = true;
+        require(run_doctor().ends_with("next: strix support\n"),
+                "doctor suggests strix support when no backend loaded");
+    }
     refuses([&] { (void)invoke({"serve", "fixture-qwen"}); },
             "qwen/cuda/120/windows/serve (fixture-gguf) [implemented] is below connected; Fixture server is pending.");
     refuses([&] { (void)invoke({"run", "fixture-qwen", "--dry-run"}); },
@@ -707,6 +737,68 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
             local.args == std::vector<std::string>{"--n-gen", "32"}, "local asset and arguments");
     require(profile::load_model_launch(base, "qwen3.8-27b", "serve").asset.empty(),
             "CLI settings are separate from serve");
+    {
+        struct EnvGuard {
+            std::string name;
+            std::optional<std::string> previous;
+            EnvGuard(std::string key, const std::string& value) : name(std::move(key)) {
+                if (const char* old = std::getenv(name.c_str())) previous = old;
+#ifdef _WIN32
+                _putenv_s(name.c_str(), value.c_str());
+#else
+                setenv(name.c_str(), value.c_str(), 1);
+#endif
+            }
+            ~EnvGuard() {
+#ifdef _WIN32
+                _putenv_s(name.c_str(), previous ? previous->c_str() : "");
+#else
+                if (previous) setenv(name.c_str(), previous->c_str(), 1);
+                else unsetenv(name.c_str());
+#endif
+            }
+        };
+        const auto cfg_root = fs::current_path() / "launch-defaults-test";
+        const auto write_launch = [](const fs::path& dir, std::string_view asset) {
+            fs::create_directories(dir / "launch");
+            std::ofstream cfg(dir / "launch/qwen3.8-27b.toml");
+            cfg << "[serve]\nasset = '" << asset << "'\n";
+        };
+#ifdef _WIN32
+        const auto user_root = cfg_root / "appdata";
+        const auto sys_root = cfg_root / "programdata";
+        const auto user_cfg = user_root / "strix";
+        const auto sys_cfg = sys_root / "Strix";
+        write_launch(sys_cfg, "system.gguf");
+        {
+            EnvGuard g_appdata("APPDATA", user_root.string());
+            EnvGuard g_prog("ProgramData", sys_root.string());
+            // System devices.toml exists, user devices.toml does not: APPDATA launch config must still win over ProgramData.
+            std::ofstream dev(sys_cfg / "devices.toml");
+            dev << "schema = \"strix-devices-v1\"\n";
+            require(profile::load_model_launch_defaults("qwen3.8-27b", "serve").asset == "system.gguf",
+                    "system launch fallback used when user launch absent");
+            write_launch(user_cfg, "user.gguf");
+            require(profile::load_model_launch_defaults("qwen3.8-27b", "serve").asset == "user.gguf",
+                    "user APPDATA launch config takes precedence over system ProgramData");
+        }
+#else
+        const auto xdg_root = cfg_root / "xdg";
+        const auto home_root = cfg_root / "home";
+        write_launch(home_root / ".config/strix", "home.gguf");
+        {
+            EnvGuard g_home("HOME", home_root.string());
+            EnvGuard g_xdg("XDG_CONFIG_HOME", "");
+            require(profile::load_model_launch_defaults("qwen3.8-27b", "serve").asset == "home.gguf",
+                    "HOME/.config/strix launch fallback used when XDG_CONFIG_HOME unset");
+            write_launch(xdg_root / "strix", "xdg.gguf");
+            EnvGuard g_xdg_set("XDG_CONFIG_HOME", xdg_root.string());
+            require(profile::load_model_launch_defaults("qwen3.8-27b", "serve").asset == "xdg.gguf",
+                    "XDG_CONFIG_HOME/strix launch config takes precedence over HOME");
+        }
+#endif
+        fs::remove_all(cfg_root);
+    }
     fs::remove(base / "launch/qwen3.8-27b.toml");
     fs::remove(base / "launch");
     fs::remove(base);

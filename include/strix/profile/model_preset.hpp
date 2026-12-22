@@ -58,6 +58,9 @@ struct ModelLaunch {
 };
 [[nodiscard]] ModelLaunch load_model_launch(const std::filesystem::path& directory,
                                             std::string_view model, std::string_view verb);
+// Searches cwd (`.`), then the per-user config directory (%APPDATA%\strix, $XDG_CONFIG_HOME/strix, or
+// $HOME/.config/strix), then the system config directory (%ProgramData%\Strix on Windows).
+[[nodiscard]] ModelLaunch load_model_launch_defaults(std::string_view model, std::string_view verb);
 
 // Legacy resolvers run both in the shell and in standalone processes.
 // Keep this scope alive through validation and startup, including exec.

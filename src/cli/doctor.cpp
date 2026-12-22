@@ -1,6 +1,7 @@
 #include "detail.hpp"
 #include "cpu/core/isa.hpp"
 #include "strix/deploy/device.hpp"
+#include "strix/device/gate.hpp"
 #include "strix/device/intel_enumerator.hpp"
 #include "strix/linux_uma_observation.hpp"
 
@@ -184,6 +185,10 @@ public:
         return {"component-" + name, Status::skip, "installed support receipt unavailable"};
     }
 
+    bool devices_declared() const override {
+        return !device::read_environment().devices_path.empty();
+    }
+
 private:
     static Check memory_check(std::optional<std::uint64_t> total, std::optional<std::uint64_t> available) {
         const auto format = [](auto value) { return value ? std::to_string(*value) : "unavailable"; };
@@ -206,10 +211,12 @@ std::string doctor(const DoctorProbes& probes, const support::Matrix& matrix, bo
     auto kfd = probes.node("/dev/kfd");
     auto dri = probes.node("/dev/dri");
     const bool hip_nodes_open = kfd.status == Status::ok && dri.status == Status::ok;
-    const bool hip_nodes_failed = kfd.status == Status::fail || dri.status == Status::fail;
+    const bool kfd_failed = kfd.status == Status::fail;
+    const bool hip_nodes_failed = kfd_failed || dri.status == Status::fail;
     std::vector<Check> checks{probes.os(), probes.cpu(), probes.ram(), std::move(kfd), std::move(dri)};
     std::string candidates;
     bool recommended = false;
+    bool hip_loaded = false;
     bool cuda_loaded = false;
     const auto platform = probes.platform();
     const auto os = platform_name(platform);
@@ -250,6 +257,7 @@ std::string doctor(const DoctorProbes& probes, const support::Matrix& matrix, bo
     for (const auto backend : backends) {
         auto runtime = probes.runtime(backend);
         if (runtime.status == Status::ok) {
+            if (backend == "hip") hip_loaded = true;
             if (backend == "cuda") cuda_loaded = true;
             match_rows(backend);
         }
@@ -265,11 +273,14 @@ std::string doctor(const DoctorProbes& probes, const support::Matrix& matrix, bo
         else output += check.name + " [" + std::string(status_name(check.status)) + "] " + check.detail + '\n';
     }
     if (json) return Json(Json::Object{{"checks", rows}}).dump() + '\n';
+    const bool show_kfd_hint =
+        platform == Platform::linux_host && !hip_nodes_open && hip_nodes_failed &&
+        (kfd_failed || hip_loaded) && !(cuda_loaded && !hip_loaded);
     const std::string_view next_step =
-        (platform == Platform::linux_host && !hip_nodes_open && hip_nodes_failed)
+        show_kfd_hint
             ? "check /dev/kfd and /dev/dri permissions (groups render, video), then re-run strix doctor"
         : recommended ? "strix devices"
-        : cuda_loaded ? "strix devices init"
+        : cuda_loaded ? (probes.devices_declared() ? "strix devices" : "strix devices init")
         : "strix support";
     output += "next: " + std::string(next_step) + '\n';
     return output;

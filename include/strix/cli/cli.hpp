@@ -66,6 +66,7 @@ public:
     [[nodiscard]] virtual std::vector<std::string> architectures(std::string_view backend) const = 0;
     [[nodiscard]] virtual Check node(std::string_view name) const = 0;
     [[nodiscard]] virtual Check component(std::string_view name) const = 0;
+    [[nodiscard]] virtual bool devices_declared() const { return false; }
 };
 
 struct Command {

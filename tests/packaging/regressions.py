@@ -142,6 +142,19 @@ set(STRIX_PACKAGE_BACKEND hip)
 set(STRIX_DPKG_DEB present)
 set(_strix_pkg_generators TGZ DEB)
 '''
+    extra_checks = ''
+    if args.version == 'fixed':
+        extra_checks = '''
+if(NOT CPACK_DEBIAN_HIP_PACKAGE_DEPENDS MATCHES "^strix-core, strix-tools, ")
+    message(FATAL_ERROR "HIP DEB missing strix-core, strix-tools dependency")
+endif()
+if(NOT CPACK_DEBIAN_CUDA_PACKAGE_DEPENDS STREQUAL "strix-core, strix-tools")
+    message(FATAL_ERROR "CUDA DEB missing strix-core, strix-tools dependency")
+endif()
+if(NOT CPACK_DEBIAN_HIP_PACKAGE_SUGGESTS STREQUAL "strix-docs")
+    message(FATAL_ERROR "HIP DEB suggests should only list strix-docs")
+endif()
+'''
     result = cmake(header + 'set(STRIX_DPKG_SHLIBDEPS present)\n' + block + '''
 if(NOT CPACK_DEBIAN_HIP_PACKAGE_SHLIBDEPS)
     message(FATAL_ERROR "HIP ABI scan disabled")
@@ -149,7 +162,7 @@ endif()
 if(CPACK_DEBIAN_HIP_PACKAGE_DEPENDS MATCHES "libc6|libstdc|libgcc-s1")
     message(FATAL_ERROR "unversioned runtimes replace the ABI scan")
 endif()
-''')
+''' + extra_checks)
     ok(result)
     missing = cmake(header + 'set(STRIX_PACKAGING ON)\nset(STRIX_DPKG_SHLIBDEPS FALSE)\n' + block)
     assert missing.returncode != 0 and 'HIP DEBs require' in missing.stdout

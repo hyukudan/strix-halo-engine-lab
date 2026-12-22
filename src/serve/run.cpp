@@ -307,7 +307,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             return shell.launch(selection, request, out);
         }
         if (request.asset.empty() && selection.arguments.empty() && selection.description.find("presets")) {
-            auto local = profile::load_model_launch(".", selection.model.name, "serve");
+            auto local = profile::load_model_launch_defaults(selection.model.name, "serve");
             request.asset = std::move(local.asset);
             selection.arguments = std::move(local.args);
             request.moe_expansion.inherit(selection.arguments);

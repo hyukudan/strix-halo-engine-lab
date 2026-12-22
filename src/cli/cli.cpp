@@ -1,6 +1,5 @@
 #include "strix/cli/cli.hpp"
 #include "strix/core/parse_number.hpp"
-#include "strix/device/gate.hpp"
 #include "strix/build_info.hpp"
 #include "strix/serve/replica_router.hpp"
 #include "strix/pair/link_flags.hpp"
@@ -507,14 +506,7 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
     if (!req.router_args.empty())
         invalid(req.router_args.front() + " is a strix-router option: it requires serve --pair --replica URL --replica URL");
     if (description && req.asset.empty() && req.args.empty() && alias(entry, req.model)) {
-        const auto verb = req.verb == Verb::serve ? "serve" : "run";
-        auto local = profile::load_model_launch(".", entry.name, verb);
-        if (local.asset.empty()) {
-            if (const auto devices_path = device::default_devices_path(); !devices_path.empty()) {
-                const auto config_dir = std::filesystem::path(devices_path).parent_path();
-                if (!config_dir.empty()) local = profile::load_model_launch(config_dir, entry.name, verb);
-            }
-        }
+        auto local = profile::load_model_launch_defaults(entry.name, req.verb == Verb::serve ? "serve" : "run");
         req.asset = std::move(local.asset);
         req.args = std::move(local.args);
         req.moe_expansion.inherit(req.args);
