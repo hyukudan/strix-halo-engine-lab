@@ -19,6 +19,7 @@
 #include "strix/dist/run_ahead.hpp"
 #include "hip_ds41_staged_ready.hpp"
 #include "xport/ds41_adapter.hpp"
+#include "xport/pair_exchange_adapter_hip.hpp"
 #include "hip_deepseek41_prefill_xport.hpp"
 #include "strix/ds41_decode_xport.hpp"
 #include "strix/ds41_stage_state.hpp"
@@ -81,6 +82,18 @@ namespace strix::deepseek41 {
 namespace batch_forward_detail {
 
 constexpr std::size_t control_bytes = 64U << 10U;
+
+inline constexpr xport::PairWireCapability kDs41DecodeWireCaps[] = {
+    {xport::ExchangeFormat::bf16, profile::Name::fast, "bf16-rne-v1"},
+};
+inline constexpr xport::PairWireBinding kDs41DecodeWire{"ds41", "STRIX_DS41_DECODE_WIRE", kDs41DecodeWireCaps};
+
+inline xport::ExchangeFormat parse_ds41_decode_wire(const char* raw, profile::Name tier, bool baseline) {
+    if (raw == nullptr || *raw == '\0') return xport::ExchangeFormat::f32;
+    const std::string_view v(raw);
+    const char* normalized = (v == "fp32") ? "f32" : raw;
+    return xport::resolve_pair_wire(kDs41DecodeWire, normalized, tier, baseline).format;
+}
 
 inline void check(hipError_t e, const char* what) {
     ::strix::hip_check_prefixed("deepseek41 batch forward: ", e, what);
@@ -510,6 +523,9 @@ struct BatchForward::Impl {
     // step start, drain at its end). The two never progress the transport together (as the prefill lease, prefill.hip).
     bool decode_xport = false;
     bool decode_eager = false;  // xport-decode-eager agreed at load: the decode Channel's frames on the eager loop
+    std::size_t decode_channel_capacity = ds41::kMinDecodeChannelCapacity;
+    xport::ExchangeFormat decode_wire_fmt = xport::ExchangeFormat::f32;
+    xport::hip::PackedPairJoin decode_pair_join;
     std::unique_ptr<::strix::device::HipDispatchKeepalive> keepalive;  // armed by run_step; nullptr = off
     std::optional<exec::HipRunAhead> run_ahead;
     std::optional<exec::HipHostReady> run_ahead_engram;

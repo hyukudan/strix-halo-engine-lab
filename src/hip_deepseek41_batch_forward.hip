@@ -556,7 +556,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         prefill_xport::Exchange::Options opt;
         opt.rank = m.options.rank;
         opt.stream = st;
-        opt.capacity = std::size_t{1} << 20U;  // >= 16 rows x hidden x 4 and every Engram piece; larger messages are chunked
+        opt.capacity = m.decode_channel_capacity;  // slot follows W (configured max_rows), not live R; floor 1 MiB
         opt.depth = 4;                         // two layers of o_b + half-sum exchanges in flight
         opt.zero_copy = true;                  // zero-copy slots on a transport that offers them (RDMA)
         opt.eager_bytes = m.decode_eager ? opt.capacity : 0U;  // xport-decode-eager: latency-bound frames, same bits
@@ -1447,6 +1447,17 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                         // Same add (a + b, rank 0's half first) as the ready view below: same bits.
                         const std::uint32_t n = R * H;
                         ds41::enqueue_trellis_linear(*ta.o_b[0], m.o_low.p, m.half_own.p, R, o_half, H, false, st);
+                        if (m.decode_pair_join.packed()) {
+                            auto& ch = *m.decode_channel;
+                            const auto plan = m.decode_pair_join.plan(ch, R, H);
+                            m.decode_pair_join.send(ch, plan, m.half_own.p,
+                                prefill_xport::Runtime::tag(dist::Tag{static_cast<std::uint32_t>(dist::TagKind::raw_slots), layer, 0U}), false);
+                            enqueue_late_mix();
+                            if (m.prefetch_bytes) prefetch_after(s);
+                            m.decode_pair_join.join(ch, plan, m.y.p, nullptr);
+                            ch.note_released(ch.sent());
+                            break;
+                        }
                         wire.start_staged_copy(st, m.half_own.p, std::size_t{n} * 4U,
                                                dist::Tag{static_cast<std::uint32_t>(dist::TagKind::raw_slots), layer, 0U});
                         enqueue_late_mix();
@@ -1548,6 +1559,8 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                     v.codes = m.site_codes.p;
                     v.deltas = m.site_deltas.p;
                     if (const std::uint32_t ob_k = ob_split(H); ob_k > 1U) {
+                        if (m.decode_pair_join.packed())
+                            throw std::invalid_argument("STRIX_DS41_DECODE_WIRE=bf16 does not support STRIX_DS41_OB_SPLIT > 1");
                         const std::uint32_t ob_c = H / ob_k;
                         const std::size_t ob_chunk = std::size_t{R} * ob_c;
                         const auto product = [&](std::uint32_t k) {
@@ -1598,6 +1611,19 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                                 ready_detail::add(m.options.rank == 0U ? own : other, m.options.rank == 0U ? other : own,
                                                   m.y.p, n, batch_peer_view, st);
                             });
+                        break;
+                    }
+                    if (m.decode_pair_join.packed() && wire.active() && std::size_t{R} * H * 4U <= wire.capacity()) {
+                        v.out = m.half_own.p;
+                        ds41::enqueue_q8_0_a8(v, st);
+                        auto& ch = *m.decode_channel;
+                        const auto plan = m.decode_pair_join.plan(ch, R, H);
+                        m.decode_pair_join.send(ch, plan, m.half_own.p,
+                            prefill_xport::Runtime::tag(dist::Tag{static_cast<std::uint32_t>(dist::TagKind::raw_slots), layer, 0U}), false);
+                        enqueue_late_mix();
+                        if (m.prefetch_bytes) prefetch_after(s);
+                        m.decode_pair_join.join(ch, plan, m.y.p, nullptr);
+                        ch.note_released(ch.sent());
                         break;
                     }
                     if (auto* staged = static_cast<float*>(wire.send_staging(std::size_t{R} * H * 4U))) {
@@ -2111,6 +2137,25 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 // STRIX_DS41_MOE_READY=1: the half sum straight into the coherent TX view, the combine straight from RX
                 // (lean releases, no copies or events); same sums, same order. Above the view limit: as below.
                 if (wire.active() && std::size_t{R} * H * 4U <= wire.capacity()) {
+                    if (m.decode_pair_join.packed()) {
+                        v.out = m.half_own.p;
+                        half_sum_plus(v, partial_shared ? m.shared.p : nullptr);
+                        auto& ch = *m.decode_channel;
+                        const auto plan = m.decode_pair_join.plan(ch, R, H);
+                        m.decode_pair_join.send(ch, plan, m.half_own.p,
+                            prefill_xport::Runtime::tag(dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, 0U}), false);
+                        if (!partial_shared) {
+                            if (deferred_shared) {
+                                enqueue_shared(*deferred_shared);
+                                deferred_shared = nullptr;
+                            } else if (m.prefetch_bytes) {
+                                prefetch_after(s);
+                            }
+                        }
+                        m.decode_pair_join.join(ch, plan, m.y.p, partial_shared ? nullptr : m.shared.p);
+                        ch.note_released(ch.sent());
+                        break;
+                    }
                     // STRIX_DS41_DECODE_XPORT=channel: the half sum straight into the Channel TX slot (published after it),
                     // the combine from the RX slot behind a GPU wait; no host wait. Same sums, same order:
                     //   replicated: (s + low) + high; partial: (S0 + P0) + (S1 + P1) with 0 extra wire bytes (P1-1).
@@ -2741,6 +2786,8 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         [&](std::uint64_t exchanges, std::uint64_t bytes, double producer_wait, double wire_seconds, double check_seconds) {
             m.options.communicator->account_borrowed_transport(exchanges, bytes, producer_wait, wire_seconds, check_seconds);
         });
+    if (channel_step && m.decode_pair_join.packed())
+        m.decode_pair_join.settle(m.decode_xport_steps);
     if (run_ahead_step) {
         if (m.options.gather_logits || m.options.slice_logits)
             std::copy_n(logit_reply, std::size_t{R} * (m.options.gather_logits ? V : m.head_slice.count), m.logits_host.data());

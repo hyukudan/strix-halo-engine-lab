@@ -1331,6 +1331,17 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
             const bool eager = xport::decode_eager_bytes(1U) != 0U;
             m.decode_eager = options.communicator->agree_exchange(eager, 1U, 1U,
                 dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x65616772U, 0U});
+            // Size the decode Channel from step row capacity (min 1 MiB floor for R <= 51) and verify both ranks agree.
+            const std::uint64_t local_cap = ds41::decode_channel_capacity_bytes(W, c.hidden_size);
+            std::uint64_t peer_cap = 0;
+            options.communicator->exchange_host(
+                {reinterpret_cast<const std::byte*>(&local_cap), sizeof(local_cap)},
+                {reinterpret_cast<std::byte*>(&peer_cap), sizeof(peer_cap)},
+                dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x64636170U, 0U});
+            if (local_cap != peer_cap)
+                throw std::runtime_error("deepseek41 batch forward: rank mismatch in decode channel capacity (" +
+                                         std::to_string(local_cap) + " vs " + std::to_string(peer_cap) + ")");
+            m.decode_channel_capacity = static_cast<std::size_t>(local_cap);
             // STRIX_DS41_HALF_SUM_CHUNKS: the same chunk count on both ranks (each chunk is a message of the pair's
             // sequence), else one message as before. At most the Channel's depth (four slots) is ever outstanding.
             const auto requested_chunks = ::strix::envcfg::number<std::uint32_t>("STRIX_DS41_HALF_SUM_CHUNKS", 1U, 1U,
@@ -1344,13 +1355,49 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
                 std::fprintf(stderr, "ds41 decode half-sum chunks: requested=%u effective=%u\n", requested_chunks,
                              m.half_sum_chunks);
         }
-        if (requested_channel || m.decode_xport)
-            std::fprintf(stderr, "ds41 decode xport: requested=%s effective=%s eager=%s\n", ds41::decode_xport_name(requested_channel),
-                         ds41::decode_xport_name(m.decode_xport), m.decode_eager ? "on" : "off");
+        // STRIX_DS41_DECODE_WIRE=fp32|bf16 (default fp32, exact; bf16 = FAST/TURBO opt-in via shared xport codec).
+        {
+            const char* tier_raw = ::strix::envcfg::lookup_unrecorded("STRIX_PROFILE");
+            const profile::Name tier =
+                (tier_raw != nullptr && *tier_raw != '\0') ? profile::parse(tier_raw) : profile::Name::standard;
+            const char* baseline_raw = ::strix::envcfg::lookup_unrecorded("STRIX_DS41_BASELINE");
+            const bool baseline =
+                baseline_raw != nullptr && *baseline_raw != '\0' && std::string_view(baseline_raw) != "0";
+            const auto local_fmt =
+                parse_ds41_decode_wire(::strix::envcfg::lookup_unrecorded("STRIX_DS41_DECODE_WIRE"), tier, baseline);
+            const auto local_word = static_cast<std::uint32_t>(local_fmt);
+            std::uint32_t peer_word = 0;
+            options.communicator->exchange_host(
+                {reinterpret_cast<const std::byte*>(&local_word), sizeof(local_word)},
+                {reinterpret_cast<std::byte*>(&peer_word), sizeof(peer_word)},
+                dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x64776972U, 0U});
+            if (local_word != peer_word)
+                throw std::runtime_error("deepseek41 batch forward: rank mismatch in STRIX_DS41_DECODE_WIRE (" +
+                                         std::string(xport::exchange_format_name(local_fmt)) + " vs " +
+                                         std::string(xport::exchange_format_name(static_cast<xport::ExchangeFormat>(peer_word))) + ")");
+            if (local_fmt != xport::ExchangeFormat::f32 && !m.decode_xport)
+                throw std::invalid_argument("STRIX_DS41_DECODE_WIRE=bf16 requires STRIX_DS41_DECODE_XPORT=channel (both ranks)");
+            m.decode_wire_fmt = local_fmt;
+            if (m.decode_wire_fmt != xport::ExchangeFormat::f32)
+                m.decode_pair_join = xport::hip::PackedPairJoin("ds41", m.decode_wire_fmt);
+        }
+        if (requested_channel || m.decode_xport || m.decode_wire_fmt != xport::ExchangeFormat::f32)
+            std::fprintf(stderr, "ds41 decode xport: requested=%s effective=%s eager=%s wire=%s cap=%zu\n",
+                         ds41::decode_xport_name(requested_channel),
+                         ds41::decode_xport_name(m.decode_xport), m.decode_eager ? "on" : "off",
+                         xport::exchange_format_name(m.decode_wire_fmt), m.decode_channel_capacity);
         if (m.decode_xport && dist::hip_run_ahead_enabled()) {
             m.run_ahead.emplace();
             if (!m.logits_host.empty()) m.run_ahead_logits = Pinned<float>(m.logits_host.size());
         }
+    } else {
+        const char* tier_raw = ::strix::envcfg::lookup_unrecorded("STRIX_PROFILE");
+        const profile::Name tier =
+            (tier_raw != nullptr && *tier_raw != '\0') ? profile::parse(tier_raw) : profile::Name::standard;
+        const char* baseline_raw = ::strix::envcfg::lookup_unrecorded("STRIX_DS41_BASELINE");
+        const bool baseline =
+            baseline_raw != nullptr && *baseline_raw != '\0' && std::string_view(baseline_raw) != "0";
+        (void)parse_ds41_decode_wire(::strix::envcfg::lookup_unrecorded("STRIX_DS41_DECODE_WIRE"), tier, baseline);
     }
     // Local file reads can release uploads independently of transport run-ahead.
     if (m.engram_async && m.engram_reader && (!m.engram_from_lead || options.rank == 0U))
