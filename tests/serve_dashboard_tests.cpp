@@ -142,6 +142,49 @@ int main() try {
             Sink sink;
             proxy.handle(req, sink);
             verify_dashboard_reply(sink, std::string("ReplicaProxy GET ") + path);
+            bool has_xfo = false, has_xcto = false, has_rp = false;
+            for (const auto& [k, v] : sink.headers) {
+                if (k == "X-Frame-Options" && v == "DENY") has_xfo = true;
+                if (k == "X-Content-Type-Options" && v == "nosniff") has_xcto = true;
+                if (k == "Referrer-Policy" && v == "no-referrer") has_rp = true;
+            }
+            check(has_xfo && has_xcto && has_rp,
+                  std::string("ReplicaProxy GET ") + path + " sets security headers");
+        }
+
+        // Dashboard SPA includes P0/P1 controls: Thinking view, Stop button, document.hidden pause, TPOT/live tok/s
+        {
+            const auto html = dashboard_html();
+            check(html.find("id=\"cx\"") != std::string_view::npos && html.find("AbortController") != std::string_view::npos,
+                  "dashboard includes Stop button with AbortController");
+            check(html.find("reasoning_content") != std::string_view::npos && html.find("id=\"cd\"") != std::string_view::npos,
+                  "dashboard renders reasoning/thinking stream");
+            check(html.find("document.hidden") != std::string_view::npos && html.find("visibilitychange") != std::string_view::npos,
+                  "dashboard pauses polling when tab is hidden");
+            check(html.find("TPOT ") != std::string_view::npos && html.find("'live'") != std::string_view::npos,
+                  "dashboard displays live throughput and TPOT");
+        }
+
+        // Router-native Prometheus metrics on GET/HEAD /metrics
+        for (const char* method : {"GET", "HEAD"}) {
+            HttpRequest req;
+            req.method = method;
+            req.path = "/metrics";
+            Sink sink;
+            proxy.handle(req, sink);
+            check(sink.status == 200, std::string("ReplicaProxy ") + method + " /metrics status 200");
+            check(sink.content_type == "text/plain; version=0.0.4; charset=utf-8",
+                  std::string("ReplicaProxy ") + method + " /metrics Prometheus content-type");
+            check(sink.body.find("strix_router_replicas_total 2") != std::string::npos,
+                  std::string("ReplicaProxy ") + method + " /metrics replicas_total");
+            check(sink.body.find("strix_router_replicas_healthy 0") != std::string::npos,
+                  std::string("ReplicaProxy ") + method + " /metrics replicas_healthy");
+            check(sink.body.find("strix_router_replica_healthy{replica=\"0\",endpoint=\"127.0.0.1:18081\"} 0") != std::string::npos,
+                  std::string("ReplicaProxy ") + method + " /metrics per-replica label 0");
+            check(sink.body.find("strix_router_replica_healthy{replica=\"1\",endpoint=\"127.0.0.1:18082\"} 0") != std::string::npos,
+                  std::string("ReplicaProxy ") + method + " /metrics per-replica label 1");
+            check(sink.body.find("strix_router_queue_waiting 0") != std::string::npos,
+                  std::string("ReplicaProxy ") + method + " /metrics queue_waiting");
         }
 
         for (const char* path : {"/router/status", "/status"}) {

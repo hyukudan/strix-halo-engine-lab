@@ -110,6 +110,7 @@ public:
 
     [[nodiscard]] std::vector<ReplicaState> states() const;
     [[nodiscard]] Json status() const;
+    [[nodiscard]] std::string metrics() const;
 
 private:
     struct Counters {
