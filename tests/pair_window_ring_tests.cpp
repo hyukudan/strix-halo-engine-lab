@@ -8,17 +8,20 @@
 #include "strix/pair/window_ring.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <map>
 #include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -182,6 +185,234 @@ void check_case(std::uint32_t P, std::uint32_t width, std::uint32_t nl, std::uin
     expect(res[0].st.sent == res[1].st.received && res[1].st.sent == res[0].st.received, tag + " every sent byte received");
 }
 
+// Hybrid GDP/DeltaNet + Attention toy model (fixed-size FP32 recurrent state S + conv history on recurrent layers,
+// by-position FP32 KV cache on attention layers). Simulates Nano-95B style layer mixes where recurrent layers carry
+// fixed-size state across windows independent of window width, and attention layers carry position-indexed KV rows.
+struct HybridToy {
+    static constexpr std::uint32_t kDim = 4U;
+    static constexpr std::uint32_t kConvK = 3U;  // conv history length (K-1 past samples, stored as K-1 floats per dim)
+    static constexpr std::uint32_t kConvHist = kConvK - 1U;
+    static constexpr std::size_t kRecFloats = std::size_t{kDim} * kDim + std::size_t{kConvHist} * kDim;
+
+    std::uint32_t P = 0, layers_n = 0;
+    std::vector<bool> is_attn;                  // true = attention layer, false = recurrent (GDP/DeltaNet) layer
+    std::vector<float> x;                       // [P * kDim]
+    std::vector<std::vector<float>> S;          // per layer: [kDim * kDim] (empty for attn)
+    std::vector<std::vector<float>> conv;       // per layer: [kConvHist * kDim] (empty for attn)
+    std::vector<std::vector<float>> K, V;       // per layer: [P * kDim] (empty for rec)
+
+    HybridToy(std::uint32_t p, std::vector<bool> attn_mask)
+        : P(p), layers_n(static_cast<std::uint32_t>(attn_mask.size())), is_attn(std::move(attn_mask)) {
+        x.assign(std::size_t{P} * kDim, 0.0f);
+        for (std::uint32_t i = 0; i < P; ++i) {
+            for (std::uint32_t d = 0; d < kDim; ++d) {
+                const std::uint64_t h = mix(std::uint64_t{i} * 31U + d, 12345ULL);
+                x[std::size_t{i} * kDim + d] = static_cast<float>(static_cast<std::int64_t>(h & 0xFFULL) - 128) * 0.015625f;
+            }
+        }
+        S.resize(layers_n);
+        conv.resize(layers_n);
+        K.resize(layers_n);
+        V.resize(layers_n);
+        for (std::uint32_t l = 0; l < layers_n; ++l) {
+            if (is_attn[l]) {
+                K[l].assign(std::size_t{P} * kDim, 0.0f);
+                V[l].assign(std::size_t{P} * kDim, 0.0f);
+            } else {
+                S[l].assign(std::size_t{kDim} * kDim, 0.0f);
+                conv[l].assign(std::size_t{kConvHist} * kDim, 0.0f);
+            }
+        }
+    }
+
+    void run(const layers::Window& w, std::uint32_t l) {
+        const std::uint32_t p0 = w.start;
+        const std::uint32_t p1 = w.start + w.rows;
+        const float l_scale = 0.0625f * static_cast<float>(l + 1U);
+        if (is_attn[l]) {
+            for (std::uint32_t p = p0; p < p1; ++p) {
+                for (std::uint32_t d = 0; d < kDim; ++d) {
+                    const float v = x[std::size_t{p} * kDim + d];
+                    K[l][std::size_t{p} * kDim + d] = v * (0.75f + l_scale) + static_cast<float>((p + d) & 3U) * 0.03125f;
+                    V[l][std::size_t{p} * kDim + d] = v * (0.5f - l_scale) - static_cast<float>((p + l) & 3U) * 0.015625f;
+                }
+            }
+            std::vector<float> nx(std::size_t{w.rows} * kDim, 0.0f);
+            for (std::uint32_t p = p0; p < p1; ++p) {
+                float denom = 1.0f;
+                float out[kDim]{};
+                for (std::uint32_t q = 0; q <= p; ++q) {
+                    float dot = 0.0f;
+                    for (std::uint32_t d = 0; d < kDim; ++d)
+                        dot += x[std::size_t{p} * kDim + d] * K[l][std::size_t{q} * kDim + d];
+                    const float wgt = 1.0f / (1.0f + (dot < 0.0f ? -dot : dot));
+                    denom += wgt;
+                    for (std::uint32_t d = 0; d < kDim; ++d) out[d] += wgt * V[l][std::size_t{q} * kDim + d];
+                }
+                for (std::uint32_t d = 0; d < kDim; ++d)
+                    nx[std::size_t{p - p0} * kDim + d] = x[std::size_t{p} * kDim + d] + out[d] / denom;
+            }
+            std::memcpy(x.data() + std::size_t{p0} * kDim, nx.data(), nx.size() * sizeof(float));
+        } else {
+            // Fixed-size recurrent layer: causal conv shift register + delta-rule-style S update.
+            std::vector<float> nx(std::size_t{w.rows} * kDim, 0.0f);
+            const float decay = 0.875f;
+            for (std::uint32_t p = p0; p < p1; ++p) {
+                float u[kDim]{};
+                for (std::uint32_t d = 0; d < kDim; ++d) {
+                    const float cur = x[std::size_t{p} * kDim + d];
+                    const float c0 = conv[l][0U * kDim + d];
+                    const float c1 = conv[l][1U * kDim + d];
+                    u[d] = cur * 0.5f + c1 * 0.25f + c0 * 0.125f;
+                    // Shift conv history forward
+                    conv[l][0U * kDim + d] = c1;
+                    conv[l][1U * kDim + d] = cur;
+                }
+                // Update S[i, j] = decay * S[i, j] + u[i] * (cur[j] + l_scale)
+                for (std::uint32_t i = 0; i < kDim; ++i) {
+                    float acc = 0.0f;
+                    for (std::uint32_t j = 0; j < kDim; ++j) {
+                        const float cur_j = x[std::size_t{p} * kDim + j];
+                        float& s = S[l][std::size_t{i} * kDim + j];
+                        s = decay * s + u[i] * (cur_j + l_scale);
+                        acc += s * u[j];
+                    }
+                    nx[std::size_t{p - p0} * kDim + i] = x[std::size_t{p} * kDim + i] + acc * 0.125f;
+                }
+            }
+            std::memcpy(x.data() + std::size_t{p0} * kDim, nx.data(), nx.size() * sizeof(float));
+        }
+    }
+
+    std::size_t bytes(const layers::Window& w, std::uint32_t l) const {
+        if (is_attn[l]) return std::size_t{w.rows} * kDim * 2U * sizeof(float);
+        return kRecFloats * sizeof(float);  // fixed-size, independent of w.rows
+    }
+
+    void save(const layers::Window& w, std::uint32_t l, std::span<std::byte> out) const {
+        if (is_attn[l]) {
+            const std::size_t nbytes = std::size_t{w.rows} * kDim * sizeof(float);
+            std::memcpy(out.data(), K[l].data() + std::size_t{w.start} * kDim, nbytes);
+            std::memcpy(out.data() + nbytes, V[l].data() + std::size_t{w.start} * kDim, nbytes);
+        } else {
+            const std::size_t s_bytes = S[l].size() * sizeof(float);
+            const std::size_t c_bytes = conv[l].size() * sizeof(float);
+            std::memcpy(out.data(), S[l].data(), s_bytes);
+            std::memcpy(out.data() + s_bytes, conv[l].data(), c_bytes);
+        }
+    }
+
+    void load(const layers::Window& w, std::uint32_t l, std::span<const std::byte> in) {
+        if (is_attn[l]) {
+            const std::size_t nbytes = std::size_t{w.rows} * kDim * sizeof(float);
+            std::memcpy(K[l].data() + std::size_t{w.start} * kDim, in.data(), nbytes);
+            std::memcpy(V[l].data() + std::size_t{w.start} * kDim, in.data() + nbytes, nbytes);
+        } else {
+            const std::size_t s_bytes = S[l].size() * sizeof(float);
+            const std::size_t c_bytes = conv[l].size() * sizeof(float);
+            std::memcpy(S[l].data(), in.data(), s_bytes);
+            std::memcpy(conv[l].data(), in.data() + s_bytes, c_bytes);
+        }
+    }
+};
+
+struct HybridResult {
+    HybridToy toy;
+    ring::Stats st;
+    std::string error;
+    std::size_t clobber_errors = 0;
+};
+
+struct SnapshotLog {
+    std::mutex m;
+    std::map<std::pair<std::uint32_t, std::uint32_t>, std::vector<std::byte>> saved;
+    void record(std::uint32_t w_start, std::uint32_t l, std::span<const std::byte> b) {
+        std::lock_guard<std::mutex> g(m);
+        saved[{w_start, l}] = std::vector<std::byte>(b.begin(), b.end());
+    }
+    bool matches(std::uint32_t w_start, std::uint32_t l, std::span<const std::byte> b) {
+        std::lock_guard<std::mutex> g(m);
+        auto it = saved.find({w_start, l});
+        if (it == saved.end() || it->second.size() != b.size()) return false;
+        return b.empty() || std::memcmp(it->second.data(), b.data(), b.size()) == 0;
+    }
+};
+
+void hybrid_ring_rank(Wire& wire, unsigned r, std::uint64_t identity, std::uint32_t width, std::size_t max_queued, int send_delay_ms,
+                      SnapshotLog* snaps, HybridResult& out) {
+    try {
+        strix::pair::LinkMux mux(
+            [&wire, r, send_delay_ms](std::span<const std::byte> d) {
+                if (send_delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(send_delay_ms));
+                wire.send(r, d);
+            },
+            [&wire, r](std::span<std::byte> d) { wire.receive(r, d); }, [&wire](const std::string&) { wire.abort(); }, 1U,
+            std::size_t{64});
+        ring::Link link{[&mux](std::span<const std::byte> d) { mux.send(0U, d); }, [&mux](std::span<std::byte> d) { mux.receive(0U, d); },
+                        [&mux](const std::string& why) { mux.abort(why); }};
+        HybridToy& t = out.toy;
+        ring::Ops ops;
+        ops.run = [&t](std::size_t, const layers::Window& w, std::uint32_t l) { t.run(w, l); };
+        ops.bytes = [&t](const layers::Window& w, std::uint32_t l) { return t.bytes(w, l); };
+        ops.save = [&t, snaps](const layers::Window& w, std::uint32_t l, std::span<std::byte> b) {
+            t.save(w, l, b);
+            if (snaps) snaps->record(w.start, l, b);
+        };
+        ops.load = [&t, snaps, &out](const layers::Window& w, std::uint32_t l, std::span<const std::byte> b) {
+            if (snaps && !snaps->matches(w.start, l, b)) ++out.clobber_errors;
+            t.load(w, l, b);
+        };
+        out.st = ring::prefill(layers::windows(t.P, width), t.layers_n, r, identity, link, ops, max_queued);
+        mux.close();
+    } catch (const std::exception& e) {
+        out.error = e.what();
+        wire.abort();
+    }
+}
+
+bool vec_bit_equal(const std::vector<float>& a, const std::vector<float>& b) {
+    if (a.size() != b.size()) return false;
+    return a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+}
+
+void check_hybrid_case(std::uint32_t P, std::uint32_t width, const std::vector<bool>& attn_mask, std::size_t max_queued = 2U,
+                       int send_delay_ms = 0) {
+    const auto ws = layers::windows(P, width);
+    const std::string tag = "Hybrid P=" + std::to_string(P) + " R=" + std::to_string(width) + " W=" + std::to_string(ws.size()) +
+                            " L=" + std::to_string(attn_mask.size()) + (send_delay_ms > 0 ? " delayed" : "");
+    HybridToy ref(P, attn_mask);
+    for (const auto& w : ws)
+        for (std::uint32_t l = 0; l < ref.layers_n; ++l) ref.run(w, l);
+    Wire wire;
+    SnapshotLog snaps;
+    HybridResult res[2]{{HybridToy(P, attn_mask), {}, {}, 0}, {HybridToy(P, attn_mask), {}, {}, 0}};
+    std::thread a(hybrid_ring_rank, std::ref(wire), 0U, 99ULL, width, max_queued, send_delay_ms, &snaps, std::ref(res[0]));
+    std::thread b(hybrid_ring_rank, std::ref(wire), 1U, 99ULL, width, max_queued, send_delay_ms, &snaps, std::ref(res[1]));
+    a.join();
+    b.join();
+    for (unsigned r = 0; r < 2U; ++r) {
+        expect(res[r].error.empty(), tag + " rank " + std::to_string(r) + " error: " + res[r].error);
+        expect(res[r].clobber_errors == 0U, tag + " rank " + std::to_string(r) + " no stale/clobbered in-flight save/load");
+        for (std::uint32_t l = 0; l < ref.layers_n; ++l) {
+            if (attn_mask[l]) {
+                expect(vec_bit_equal(res[r].toy.K[l], ref.K[l]), tag + " rank " + std::to_string(r) + " L" + std::to_string(l) + " K bit-exact");
+                expect(vec_bit_equal(res[r].toy.V[l], ref.V[l]), tag + " rank " + std::to_string(r) + " L" + std::to_string(l) + " V bit-exact");
+            } else {
+                expect(vec_bit_equal(res[r].toy.S[l], ref.S[l]), tag + " rank " + std::to_string(r) + " L" + std::to_string(l) + " S bit-exact");
+                expect(vec_bit_equal(res[r].toy.conv[l], ref.conv[l]),
+                       tag + " rank " + std::to_string(r) + " L" + std::to_string(l) + " conv bit-exact");
+            }
+        }
+        expect(res[r].st.windows_here == (ws.size() + 1U - r) / 2U, tag + " windows on rank " + std::to_string(r));
+    }
+    const auto& last = ws.back();
+    const auto& own = res[ring::owner(ws.size() - 1U)].toy;
+    const std::size_t off = std::size_t{last.start} * HybridToy::kDim;
+    const std::size_t nbytes = std::size_t{last.rows} * HybridToy::kDim * sizeof(float);
+    expect(std::memcmp(ref.x.data() + off, own.x.data() + off, nbytes) == 0, tag + " last window output rows bit-exact");
+    expect(res[0].st.sent == res[1].st.received && res[1].st.sent == res[0].st.received, tag + " every sent byte received");
+}
+
 }  // namespace
 
 int main() {
@@ -227,6 +458,47 @@ int main() {
         a.join();
         b.join();
         expect(!res[0].error.empty() && !res[1].error.empty(), "identity disagreement fails both ranks");
+    }
+    // Hybrid GDP/DeltaNet + Attention layer mix (Nano-95B style: recurrent layers + attention layers)
+    {
+        const std::vector<bool> nano_mix{false, false, true, false, false, true};  // 4 recurrent, 2 attention
+        // Even window counts
+        check_hybrid_case(32U, 16U, nano_mix);  // 2 windows
+        check_hybrid_case(64U, 16U, nano_mix);  // 4 windows
+        // Odd window counts
+        check_hybrid_case(48U, 16U, nano_mix);  // 3 windows
+        check_hybrid_case(80U, 16U, nano_mix);  // 5 windows
+        // Short last window (even and odd window counts)
+        check_hybrid_case(25U, 16U, nano_mix);  // 2 windows, last has 9 rows
+        check_hybrid_case(40U, 16U, nano_mix);  // 3 windows, last has 8 rows
+        check_hybrid_case(56U, 16U, nano_mix);  // 4 windows, last has 8 rows
+        check_hybrid_case(67U, 16U, nano_mix);  // 5 windows, last has 3 rows
+        // 1-row tail (< 2-row conv history): final conv state must preserve a row from the previous window
+        check_hybrid_case(33U, 16U, nano_mix);  // 3 windows (odd), last has 1 row
+        check_hybrid_case(49U, 16U, nano_mix);  // 4 windows (even), last has 1 row
+        // All-recurrent mix with delayed sender and small queue (max_queued=1) to exercise backpressure and verify
+        // recycled/queued send buffers are never clobbered by subsequent save/load calls.
+        const std::vector<bool> all_rec{false, false, false, false};
+        check_hybrid_case(80U, 16U, all_rec, 1U, 2);  // 5 windows, max_queued=1, 2 ms send delay
+        // Degenerate single window: ring::admits is false and ring::prefill throws (single-window runs stay outside the ring).
+        expect(!ring::admits(16U, 16U) && !ring::admits(12U, 16U), "hybrid single window not admitted by ring");
+        {
+            const auto ws = layers::windows(12U, 16U);
+            expect(ws.size() == 1U, "single window count");
+            HybridToy rank0(12U, nano_mix);
+            bool threw = false;
+            try {
+                ring::Link l{[](std::span<const std::byte>) {}, [](std::span<std::byte>) {}, [](const std::string&) {}};
+                ring::Ops o{[](std::size_t, const layers::Window&, std::uint32_t) {},
+                            [&rank0](const layers::Window& w, std::uint32_t layer) { return rank0.bytes(w, layer); },
+                            [&rank0](const layers::Window& w, std::uint32_t layer, std::span<std::byte> b) { rank0.save(w, layer, b); },
+                            [&rank0](const layers::Window& w, std::uint32_t layer, std::span<const std::byte> b) { rank0.load(w, layer, b); }};
+                (void)ring::prefill(ws, rank0.layers_n, 0U, 1ULL, l, o);
+            } catch (const std::invalid_argument&) {
+                threw = true;
+            }
+            expect(threw, "hybrid single window refused by ring::prefill");
+        }
     }
     if (failures == 0) std::printf("pair window ring tests: OK\n");
     return failures == 0 ? 0 : 1;

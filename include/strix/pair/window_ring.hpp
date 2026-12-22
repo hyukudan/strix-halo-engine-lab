@@ -14,7 +14,9 @@
 //
 // Message order: a rank consumes every peer message in the order the peer sends it (peer windows ascending, layers
 // ascending; the last window's messages last), so ONE ordered byte stream carries them and the next message a rank waits
-// for is always the head of the peer's stream: no circular wait on any link, even an unbuffered one. Each message is a
+// for is always the head of the peer's stream. The link must still drain incoming frames into memory (like LinkMux's
+// reader thread); with an unbuffered synchronous link, bounded sender queues (max_queued=4) and >=12 layers can block
+// both ranks in push. Each message is a
 // header {magic, identity, window, layer, bytes} + payload, checked on receipt (a mismatch aborts the link and throws).
 // Sends run on a sender thread with a bounded queue (pooled buffers), so the compute thread does not wait on the link.
 // The link's send and receive are called from two threads (LinkMux, strix/pair/link_mux.hpp, is the binding's link).
@@ -57,9 +59,20 @@ struct Link {
 struct Ops {
     // layer `layer` of window `k` (= ws[k]) on this rank; the window's rows stay resident between its layers
     std::function<void(std::size_t k, const layers::Window&, std::uint32_t layer)> run;
-    // bytes of the layer's cache rows of a window (both ranks must agree)
+    // bytes of the layer's state handoff for a window (both ranks must agree).
+    // For attention caches this is every cache slot the window writes (attn/cache_rows.hpp slot_spans).
+    // For fixed-size recurrent state (e.g., DeltaNet/GDP matrix S + conv history) this is the full state size,
+    // independent of w.rows (including for a short last window).
     std::function<std::size_t(const layers::Window&, std::uint32_t layer)> bytes;
+    // Synchronously copy the layer's post-window handoff bytes into `out` before returning.
+    // The caller queues `out` for sending immediately on return and later recycles the buffer, while the live layer
+    // buffer will be overwritten by the `load` of window k+1; so all bytes in `out` must be final on return (no
+    // deferred copy or alias referencing the live buffer).
     std::function<void(const layers::Window&, std::uint32_t layer, std::span<std::byte>)> save;
+    // Synchronously restore the layer's handoff bytes from `in` before returning.
+    // For fixed-size recurrent state, `load` must overwrite the ENTIRE state (S + conv history), because the
+    // receiver's live buffer still holds stale state from window k-2 (or initial zeros). Window 0 never calls `load`,
+    // so the caller must reset recurrent state on rank 0 before `prefill` (otherwise repeated requests start stale).
     std::function<void(const layers::Window&, std::uint32_t layer, std::span<const std::byte>)> load;
 };
 
