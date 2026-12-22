@@ -3042,7 +3042,9 @@ struct ApiService::Impl {
                     Json function = Json::object();
                     function.set("name", block.find("name") ? *block.find("name") : Json(""));
                     function.set("arguments", block.find("input") ? *block.find("input") : Json::object());
-                    Json call = Json::object(); call.set("type", Json("function")); call.set("function", std::move(function));
+                    Json call = Json::object();
+                    if (const auto* id = block.find("id"); id && id->is_string()) call.set("id", *id);
+                    call.set("type", Json("function")); call.set("function", std::move(function));
                     calls.push(std::move(call));
                 } else if (kind == "tool_result") {
                     std::string result;
@@ -3053,8 +3055,12 @@ struct ApiService::Impl {
                             else if (const auto* t = part.find("text"); t && t->is_string()) result += t->as_string();
                         }
                     }
+                    const auto* is_error = block.find("is_error");
+                    if (is_error && is_error->is_bool() && is_error->as_bool()) result = "Error: " + result;
                     if (!text.empty()) { Json m = Json::object(); m.set("role", *role); m.set("content", Json(text)); messages.push(std::move(m)); text.clear(); }
                     Json m = Json::object(); m.set("role", Json("tool")); m.set("content", Json(result));
+                    if (const auto* id = block.find("tool_use_id"); id && id->is_string()) m.set("tool_call_id", *id);
+                    if (is_error && is_error->is_bool()) m.set("is_error", *is_error);
                     messages.push(std::move(m));
                 } else if (kind == "redacted_thinking") {
                 } else throw ApiError(400, "invalid_request_error", "unsupported content block type " + kind, "messages");
@@ -3094,12 +3100,28 @@ struct ApiService::Impl {
         thinking = config.default_thinking || chat.find("reasoning_effort");
         if (const auto* t = body.find("thinking"); t && t->is_object())
             if (const auto* type = t->find("type"); type && type->is_string()) {
-                if (type->as_string() != "enabled" && type->as_string() != "disabled")
-                    throw ApiError(400, "invalid_request_error", "thinking.type must be enabled or disabled", "thinking.type");
-                thinking = type->as_string() == "enabled";
+                const auto& kind = type->as_string();
+                if (kind != "enabled" && kind != "disabled" && kind != "adaptive")
+                    throw ApiError(400, "invalid_request_error", "thinking.type must be enabled, disabled, or adaptive", "thinking.type");
+                thinking = kind != "disabled";
             }
         if (!config.explicit_thinking_only || body.find("thinking")) chat.set("enable_thinking", Json(thinking));
         return chat;
+    }
+
+    void messages_count_tokens(HttpResponseWriter& response, const Json& request_body) {
+        ApiMediaGuard media_guard;
+        const Json& body = media_in(request_body, media::Api::messages);
+        bool thinking = false;
+        auto chat = anthropic_to_chat(body, thinking);
+        if (config.prepare_chat) {
+            if (const auto* max = body.find("max_tokens")) chat.set("max_tokens", *max);
+            for (const auto& key : config.chat_extension_fields) if (const auto* value = body.find(key)) chat.set(key, *value);
+        }
+        const auto prompt = chat_prompt(chat);
+        Json out = Json::object();
+        out.set("input_tokens", Json(static_cast<std::uint64_t>(prompt.tokens.size())));
+        response.send(200, "application/json", out.dump());
     }
 
     void messages(const HttpRequest&, HttpResponseWriter& response, const Json& request_body) {
@@ -3204,7 +3226,11 @@ struct ApiService::Impl {
             message.set("id", Json(id)); message.set("type", Json("message")); message.set("role", Json("assistant"));
             message.set("model", Json(config.model_id)); message.set("content", Json::array());
             message.set("stop_reason", Json()); message.set("stop_sequence", Json());
-            Json u = Json::object(); u.set("input_tokens", Json(prompt.tokens.size())); u.set("output_tokens", Json(0));
+            Json u = Json::object();
+            u.set("input_tokens", Json(static_cast<std::uint64_t>(prompt.tokens.size())));
+            u.set("cache_read_input_tokens", Json(0));
+            u.set("cache_creation_input_tokens", Json(0));
+            u.set("output_tokens", Json(0));
             message.set("usage", std::move(u));
             if (config.stream_receipts || spec) message.set("strix", initial_receipt);
             Json start = Json::object(); start.set("type", Json("message_start")); start.set("message", std::move(message));
@@ -3545,7 +3571,7 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
     // the accepted id is echoed in the response head; the body and stream writes go to the connection directly
     if (!current_request_id.empty()) raw_response.add_response_header("X-Request-Id", current_request_id);
     ApiResponse response(raw_response, request_scope);
-    const bool anthropic = request.path == "/v1/messages";
+    const bool anthropic = request.path == "/v1/messages" || request.path == "/v1/messages/count_tokens";
     // Ollama-compatible routes (/api/* except the strix status document); their errors are {"error": message}
     const bool ollama_route = impl.config.ollama_api && ollama::enabled_by_default() && request.path.starts_with("/api/") && request.path != "/api/status";
     const auto error_body = [&](const ApiError& e) {
@@ -3663,9 +3689,9 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
             response.send(200, "application/json", impl.capabilities_document.dump());
             return;
         }
-        if (is_get && request.path == "/v1/models") {
+        const auto model_object = [&] {
             Json model = Json::object();
-            model.set("id", Json(impl.config.model_id)); model.set("object", Json("model")); if (!impl.config.minimal_metadata) model.set("created", Json(unix_now()));
+            model.set("id", Json(impl.config.model_id)); model.set("object", Json("model")); if (!impl.config.minimal_metadata) model.set("created", Json(impl.start_unix));
             if (impl.config.capabilities && !impl.config.minimal_metadata) model.set("capabilities_id", Json(impl.capabilities_id));
             if (!impl.config.minimal_metadata) model.set("owned_by", Json("strix"));
             model.set("context_length", Json(impl.context_tokens));
@@ -3674,19 +3700,31 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
                 for (const auto& entry : impl.media_kinds) adapters.set(entry.kind, Json(entry.adapter->identity()));
                 model.set("media_adapters", std::move(adapters));
             }
-            Json data = Json::array(); data.push(std::move(model));
+            return model;
+        };
+        if (is_get && request.path == "/v1/models") {
+            Json data = Json::array(); data.push(model_object());
             Json out = Json::object(); out.set("object", Json("list")); out.set("data", std::move(data));
             response.send(200, "application/json", out.dump());
+            return;
+        }
+        if (is_get && request.path.starts_with("/v1/models/") && request.path.size() > std::string_view("/v1/models/").size()) {
+            const auto id = std::string_view(request.path).substr(std::string_view("/v1/models/").size());
+            if (id != impl.config.model_id)
+                throw ApiError(404, "not_found_error", "model not found: " + std::string(id));
+            response.send(200, "application/json", model_object().dump());
             return;
         }
         const auto known_get_route = [&](std::string_view p) {
             return p == "/" || p == "/dashboard" || p == "/health" || p == "/v1/health" ||
                 p == "/metrics" || p == "/api/status" || p == "/status" || p == "/v1/models" ||
+                (p.starts_with("/v1/models/") && p.size() > std::string_view("/v1/models/").size()) ||
                 (p == "/v1/capabilities" && impl.config.capabilities) ||
                 (p == "/v1/cache/stats" && impl.config.state_cache_stats);
         };
         const auto known_post_route = [&](std::string_view p) {
             return p == "/v1/chat/completions" || p == "/v1/completions" || p == "/v1/messages" ||
+                p == "/v1/messages/count_tokens" ||
                 (p == "/v1/responses" && impl.config.responses) || p == "/tokenize" || p == "/detokenize";
         };
         if (request.method != "POST") {
@@ -3719,7 +3757,8 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
             throw ApiError(400, "invalid_request_error", "the request body must be a JSON object");
         }
         const bool token_route = request.path=="/v1/chat/completions" || request.path=="/v1/completions" ||
-            request.path=="/v1/messages" || request.path=="/v1/responses" || request.path=="/tokenize" || request.path=="/detokenize";
+            request.path=="/v1/messages" || request.path=="/v1/messages/count_tokens" || request.path=="/v1/responses" ||
+            request.path=="/tokenize" || request.path=="/detokenize";
         if (token_route && request.path.starts_with("/v1/")) {
             try { refuse_moe_overrides(body); }
             catch (const RequestFieldError& e) { throw ApiError(400, "invalid_request_error", e.what(), e.param); }
@@ -3730,6 +3769,7 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
         else if (request.path == "/v1/completions") impl.completions(request, response, body);
         else if (request.path == "/v1/responses" && impl.config.responses) impl.responses(request, response, body);
         else if (request.path == "/v1/messages") impl.messages(request, response, body);
+        else if (request.path == "/v1/messages/count_tokens") impl.messages_count_tokens(response, body);
         else if (request.path == "/tokenize") {
             std::vector<std::uint32_t> ids;
             ApiMediaGuard media_guard;

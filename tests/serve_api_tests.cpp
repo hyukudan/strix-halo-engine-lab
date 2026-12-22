@@ -3289,9 +3289,10 @@ int main(int argc, char** argv) try {
         for (const char* body : {
                  R"({"max_tokens":8,"messages":[{"role":"user","content":"Hi"}],"tool_choice":{"type":"auto","disable_parallel_tool_use":true}})",
                  R"({"max_tokens":8,"messages":[{"role":"user","content":"Hi"}],"tools":[{"name":"f","strict":true,"input_schema":{"type":"object"}}]})",
-                 R"({"max_tokens":8,"messages":[{"role":"user","content":"Hi"}],"thinking":{"type":"adaptive"}})",
                  R"({"max_tokens":8,"messages":[{"role":"user","content":"Hi"}],"output_config":{"effort":"low"}})"})
             check(http(port, "POST", "/v1/messages", body, auth).status == 400, std::string("messages refuses ") + body);
+        check(http(port, "POST", "/v1/messages", R"({"max_tokens":8,"messages":[{"role":"user","content":"Hi"}],"thinking":{"type":"adaptive"}})", auth).status == 200,
+              "messages accepts thinking.type adaptive");
         const auto budget = http(port, "POST", "/v1/messages", R"({"max_tokens":8,"messages":[{"role":"user","content":"Hi"}],"thinking":{"type":"enabled","budget_tokens":1024}})", auth);
         check(budget.status == 200 && budget.body.find("budget_tokens not enforced") != std::string::npos, "thinking budget stated as not enforced");
         const auto budget_stream = http(port, "POST", "/v1/messages", R"({"max_tokens":8,"stream":true,"messages":[{"role":"user","content":"Hi"}],"thinking":{"type":"enabled","budget_tokens":1024}})",
