@@ -9923,6 +9923,7 @@ struct NanoRunner {
     bool tp2_gdp = false;
     bool tp2_attn = false;
     bool tp2_moe = false;
+    bool window_ring_mode = false;
     unsigned local_gdp_heads = 24U;
     unsigned local_attn_heads = 16U;
     unsigned local_dinter = 12288U;
@@ -10432,7 +10433,7 @@ struct NanoRunner {
 
     void shard_dense_tp2() {
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-        if (ep_world != 2U) return;
+        if (ep_world != 2U || window_ring_mode) return;
         const bool any_tp2 = tp2_shexp || tp2_dense || tp2_gdp || tp2_attn;
         if (!any_tp2) return;
         const unsigned r = ep_rank;
@@ -10483,7 +10484,7 @@ struct NanoRunner {
     }
 
     void init_layers(const GgufSet &set) {
-        if (ep_world == 2U) shard_dense_tp2();
+        if (ep_world == 2U && !window_ring_mode) shard_dense_tp2();
         for (unsigned l = 0; l < cfg.n_layers; ++l) {
             std::string p = "blk." + std::to_string(l) + ".";
             if (store.map.count(p + "ffn_gate_inp.weight"))
@@ -10574,7 +10575,7 @@ struct NanoRunner {
             pf.moe_act_bf16 = std::make_unique<gpu::Buffer<std::uint16_t>>(T * cfg.top_k * 4096);
         }
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-        if (ep_world > 1U) {
+        if (ep_world > 1U && !window_ring_mode) {
             pf.ep_local_ids = std::make_unique<gpu::Buffer<unsigned>>(T * cfg.top_k);
             const size_t max_dec_w = tp2_shexp ? size_t(cfg.latent + cfg.hidden)
                                    : ((tp2_dense || tp2_gdp || tp2_attn) ? size_t(cfg.hidden) : size_t(cfg.latent));
@@ -13499,7 +13500,7 @@ struct NanoRunner {
     void forward_batch_device_impl(unsigned T, const unsigned *d_pos0, bool save_gdp_snaps,
                                    bool multislot, bool multislot_verify2 = false) {
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-        const bool use_ep_graph = (ep_world > 1U && use_graph && T >= 1U && T <= kEpMaxGraphT &&
+        const bool use_ep_graph = (ep_world > 1U && !window_ring_mode && use_graph && T >= 1U && T <= kEpMaxGraphT &&
                                    !multislot && !(profile_decode && dec_prof_active));
         if (use_ep_graph) {
             auto &seq = ep_fwd_graphs[T][save_gdp_snaps ? 1 : 0];
@@ -13523,10 +13524,11 @@ struct NanoRunner {
         embed_batch_device(T);
         bool skip_next_layer_hc = false;
         for (unsigned l = 0; l < cfg.n_layers; ++l) {
-            forward_layer_batch_device(l, T, d_pos0, save_gdp_snaps, multislot, multislot_verify2, skip_next_layer_hc);
+            forward_layer_batch_device(l, T, d_pos0, save_gdp_snaps, multislot, multislot_verify2,
+                                       skip_next_layer_hc, /*local_full_width=*/window_ring_mode);
         }
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-        if (T > 8U && ep_world > 1U && ep_hooks.has_direct && ep_hooks.direct_quiesce)
+        if (T > 8U && ep_world > 1U && !window_ring_mode && ep_hooks.has_direct && ep_hooks.direct_quiesce)
             ep_hooks.direct_quiesce(stream);
 #endif
         head_norm_batch_device(T);
@@ -13595,7 +13597,7 @@ struct NanoRunner {
 
     void argmax_draft_device(const float *h, unsigned *out_id) {
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-        if (ep_world > 1U) {
+        if (ep_world > 1U && !window_ring_mode) {
             if (draft_shortlist_enabled) {
                 if (draft_shortlist_replicated && draft_head_shortlist_iu4 && draft_shortlist_to_vocab &&
                     draft_shortlist_k > 0U) {
@@ -13662,7 +13664,7 @@ struct NanoRunner {
                                         " (expected 1..16)");
         }
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-        if (ep_world > 1U) {
+        if (ep_world > 1U && !window_ring_mode) {
             const auto &out_w = store.req("output.weight");
             if (use_iu4_head) {
                 if (out_w.dtype != GgmlType::IU4_G64_SOA) {
@@ -13818,7 +13820,7 @@ struct NanoRunner {
 
     void argmax_single_device(const float *h, unsigned *out_id) {
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-        if (ep_world > 1U) {
+        if (ep_world > 1U && !window_ring_mode) {
             const auto &out_w = store.req("output.weight");
             if (use_iu4_head) {
                 if (out_w.dtype != GgmlType::IU4_G64_SOA) {
@@ -14446,6 +14448,23 @@ inline int run_main(int argc, char **argv) {
         set.parse_shard(shard_paths[i], i == 0, false);
     if (!set.all_intact()) throw std::runtime_error("GGUF shard bounds check failed");
 
+    auto parse_strict_flag = [](const char *name, bool default_value) -> bool {
+        const char *raw = strix::envcfg::lookup_unrecorded(name);
+        if (raw == nullptr || raw[0] == '\0') return default_value;
+        if (std::strcmp(raw, "1") == 0 || std::strcmp(raw, "true") == 0 || std::strcmp(raw, "on") == 0) return true;
+        if (std::strcmp(raw, "0") == 0 || std::strcmp(raw, "false") == 0 || std::strcmp(raw, "off") == 0) return false;
+        throw std::invalid_argument(std::string(name) + "=" + raw + ": expected 0|1|false|true|off|on");
+    };
+    const bool pf_window_ring = parse_strict_flag("STRIX_NANO_PF_WINDOW_RING", false);
+    if (pf_window_ring) {
+        if (eff_ep_world != 2U)
+            throw std::runtime_error("STRIX_NANO_PF_WINDOW_RING=1 requires a HIP EP2 build (--ep2-world 2)");
+        if (!mtp_path.empty() && mtp_draft > 0U)
+            throw std::invalid_argument("--mtp is not yet supported with STRIX_NANO_PF_WINDOW_RING=1");
+#if !defined(__HIPCC__) || !defined(STRIX_ROW_EP2)
+        throw std::runtime_error("STRIX_NANO_PF_WINDOW_RING=1 requires a HIP EP2 build (--ep2-world 2)");
+#endif
+    }
     NanoRunner runner(set.cfg, ctx, use_graph);
     runner.ep_rank = eff_ep_rank;
     runner.ep_world = eff_ep_world;
@@ -14454,7 +14473,8 @@ inline int run_main(int argc, char **argv) {
     runner.local_dinter = 12288U;
     runner.local_shexp_inter = 4096U;
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-    if (eff_ep_world == 2U) {
+    runner.window_ring_mode = (eff_ep_world == 2U && pf_window_ring);
+    if (eff_ep_world == 2U && !runner.window_ring_mode) {
         runner.tp2_shexp = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_SHEXP") == nullptr);
         runner.tp2_dense = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_DENSE") == nullptr);
         runner.tp2_gdp = (strix::envcfg::lookup_unrecorded("STRIX_NANO_NO_TP2_GDP") == nullptr);
@@ -14469,22 +14489,23 @@ inline int run_main(int argc, char **argv) {
 #endif
     if ((set.cfg.experts % eff_ep_world) != 0U || (set.cfg.vocab % eff_ep_world) != 0U)
         throw std::runtime_error("experts and vocab must be divisible by --ep2-world");
-    runner.ep_exp_count = runner.tp2_moe ? set.cfg.experts : (set.cfg.experts / eff_ep_world);
-    runner.ep_exp_start = runner.tp2_moe ? 0U : (eff_ep_rank * runner.ep_exp_count);
-    runner.ep_vocab_count = set.cfg.vocab / eff_ep_world;
-    runner.ep_vocab_start = eff_ep_rank * runner.ep_vocab_count;
-    runner.ep_argmax_blocks = (runner.ep_vocab_count + 7U) / 8U;
+    if (runner.window_ring_mode) {
+        runner.ep_exp_count = set.cfg.experts;
+        runner.ep_exp_start = 0U;
+        runner.ep_vocab_count = set.cfg.vocab;
+        runner.ep_vocab_start = 0U;
+        runner.ep_argmax_blocks = runner.argmax_blocks;
+    } else {
+        runner.ep_exp_count = runner.tp2_moe ? set.cfg.experts : (set.cfg.experts / eff_ep_world);
+        runner.ep_exp_start = runner.tp2_moe ? 0U : (eff_ep_rank * runner.ep_exp_count);
+        runner.ep_vocab_count = set.cfg.vocab / eff_ep_world;
+        runner.ep_vocab_start = eff_ep_rank * runner.ep_vocab_count;
+        runner.ep_argmax_blocks = (runner.ep_vocab_count + 7U) / 8U;
+    }
     runner.prefill_chunk = std::max(1U, prefill_chunk);
     runner.profile_prefill = profile_prefill;
     runner.profile_decode = profile_decode;
     {
-        auto parse_strict_flag = [](const char *name, bool default_value) -> bool {
-            const char *raw = strix::envcfg::lookup_unrecorded(name);
-            if (raw == nullptr || raw[0] == '\0') return default_value;
-            if (std::strcmp(raw, "1") == 0 || std::strcmp(raw, "true") == 0 || std::strcmp(raw, "on") == 0) return true;
-            if (std::strcmp(raw, "0") == 0 || std::strcmp(raw, "false") == 0 || std::strcmp(raw, "off") == 0) return false;
-            throw std::invalid_argument(std::string(name) + "=" + raw + ": expected 0|1|false|true|off|on");
-        };
         const bool split_kv_default = (profile == "fast" || profile == "turbo");
         runner.split_kv_enabled = parse_strict_flag("STRIX_NANO_SPLIT_KV", split_kv_default);
         if (profile == "exact" && runner.split_kv_enabled) {
@@ -14499,7 +14520,8 @@ inline int run_main(int argc, char **argv) {
 #endif
         std::cout << "Nano levers (rank " << eff_ep_rank << "): mixer_overlap=" << (mixer_ovl ? "on" : "off")
                   << " mapped_decode_join=" << (mapped_join ? "on" : "off")
-                  << " split_kv=" << (runner.split_kv_enabled ? "on" : "off") << "\n";
+                  << " split_kv=" << (runner.split_kv_enabled ? "on" : "off")
+                  << " window_ring=" << (runner.window_ring_mode ? "on" : "off") << "\n";
     }
     auto prompt = parse_ids(prompt_ids_str);
     if (prompt_fill > 0) {
@@ -14516,8 +14538,9 @@ inline int run_main(int argc, char **argv) {
     const unsigned max_seq_est = unsigned(prompt.size()) + max_tokens;
     runner.skip_indexer = !force_indexer && (ctx <= set.cfg.idx_top_k || max_seq_est <= set.cfg.idx_top_k);
     auto t0 = Clock::now();
+    const unsigned load_ep_world = runner.window_ring_mode ? 1U : eff_ep_world;
     for (size_t i = 0; i < set.shards.size(); ++i)
-        runner.store.load_shard_fast(set, i, eff_ep_rank, eff_ep_world, runner.tp2_moe);
+        runner.store.load_shard_fast(set, i, eff_ep_rank, load_ep_world, runner.tp2_moe);
     runner.init_layers(set);
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
     if (eff_ep_world > 1U) {
@@ -14525,9 +14548,13 @@ inline int run_main(int argc, char **argv) {
             throw std::runtime_error("EP2 transport factory not provided by run.cu");
         runner.ep_hooks = ep2_factory(eff_ep_rank, eff_ep_world, ep2_peer, ep2_timeout, set.cfg.latent);
         std::cout << "EP2 rank " << eff_ep_rank << " of " << eff_ep_world
-                  << ": " << (runner.tp2_moe ? "tp_split INTER=2048/rank (all " : "experts [")
-                  << (runner.tp2_moe ? std::to_string(set.cfg.experts) + " experts)" :
-                      std::to_string(runner.ep_exp_start) + ".." + std::to_string(runner.ep_exp_start + runner.ep_exp_count - 1U) + "]")
+                  << ": " << (runner.window_ring_mode
+                      ? ("window_ring full-width (" + std::to_string(set.cfg.experts) + " experts")
+                      : (runner.tp2_moe
+                          ? ("tp_split INTER=2048/rank (all " + std::to_string(set.cfg.experts) + " experts")
+                          : ("experts [" + std::to_string(runner.ep_exp_start) + ".." +
+                             std::to_string(runner.ep_exp_start + runner.ep_exp_count - 1U) + "]")))
+                  << (runner.window_ring_mode || runner.tp2_moe ? ")" : "")
                   << ", vocab [" << runner.ep_vocab_start << ".." << (runner.ep_vocab_start + runner.ep_vocab_count - 1U)
                   << "]\n";
     }
@@ -14558,7 +14585,7 @@ inline int run_main(int argc, char **argv) {
     }
     const HeadFmt eff_head_fmt =
         (head_fmt == HeadFmt::Auto)
-            ? ((eff_ep_world > 1U) ? HeadFmt::IU4
+            ? ((eff_ep_world > 1U && !runner.window_ring_mode) ? HeadFmt::IU4
                                    : (dense_fmt != DenseFmt::BF16 ? HeadFmt::Q8_0 : HeadFmt::BF16))
             : head_fmt;
     if (draft_head_fmt == HeadFmt::IU4 && eff_head_fmt != HeadFmt::IU4) {
@@ -14568,7 +14595,7 @@ inline int run_main(int argc, char **argv) {
         runner.store.quantize_output_head_iu4(runner.stream, runner.ep_vocab_count);
         runner.use_iu4_head = true;
     } else if (eff_head_fmt == HeadFmt::Q8_0) {
-        if (eff_ep_world > 1U) {
+        if (eff_ep_world > 1U && !runner.window_ring_mode) {
             std::cerr << "WARNING: TP2 output_head uses BF16 argmax (not Q8_0 screened) for {val,id} reduction\n";
         } else {
             runner.store.quantize_output_head_q8(runner.stream, runner.ep_vocab_count);
@@ -14720,10 +14747,6 @@ inline int run_main(int argc, char **argv) {
 #endif
 
     // Prefill
-    static const bool pf_window_ring = [] {
-        const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_PF_WINDOW_RING");
-        return v != nullptr && v[0] == '1' && v[1] == '\0';
-    }();
     auto p0 = Clock::now();
     unsigned pos = 0;
     const unsigned chunk = runner.prefill_chunk;
@@ -14935,7 +14958,7 @@ inline int run_main(int argc, char **argv) {
                 runner.prof_begin_decode_step();
                 runner.mtp_round_body(K, mtp_h_first);
                 runner.prof_end_decode_step();
-            } else if (use_graph && runner.ep_world == 1U) {
+            } else if (use_graph && (runner.ep_world == 1U || runner.window_ring_mode)) {
                 if (profile_decode && mtp_rounds >= 18 && mtp_rounds < 34) {
                     runner.ensure_dev_events();
                     gpu::check(STRIX_GN_API(EventRecord)(runner.dev_ev[0], runner.stream));
@@ -15000,7 +15023,7 @@ inline int run_main(int argc, char **argv) {
                 runner.forward_batch_device(1, runner.d_pos.p, false);
                 runner.argmax_single_device(runner.x_buf.p, runner.d_batch_best_id.p);
                 runner.prof_end_decode_step();
-            } else if (use_graph && runner.ep_world == 1U) {
+            } else if (use_graph && (runner.ep_world == 1U || runner.window_ring_mode)) {
                 runner.decode_graph.launch(runner.stream, [&]() {
                     runner.forward_batch_device(1, runner.d_pos.p, false);
                     runner.argmax_single_device(runner.x_buf.p, runner.d_batch_best_id.p);
