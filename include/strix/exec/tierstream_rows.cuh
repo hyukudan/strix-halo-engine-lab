@@ -403,15 +403,14 @@ class GatedBank {
     void begin_pass(Queue stream, unsigned active_layers = 0) {
         Wait wait{*this};
         auto c = ctx.get();
-        std::vector<uint32_t> active_rows(layers, 0U);
-        if (active_layers == 0 || active_layers >= layers) {
-            std::fill(active_rows.begin(), active_rows.end(), 1U);
-        } else {
-            for (unsigned i = 0; i < active_layers; ++i)
-                active_rows[i] = 1U;
-        }
+        const unsigned n = static_cast<unsigned>(rows.size());
+        std::fill(rows.begin(), rows.end(), 0);
+        const unsigned lim = (active_layers == 0 || active_layers >= n) ? n : active_layers;
+        for (unsigned i = 0; i < lim; ++i)
+            rows[i] = 1;
         gate.join_rows();
-        checked(ts_begin(c, active_rows.data(), static_cast<unsigned>(active_rows.size())));
+        checked(ts_begin(c, rows.data(), int(rows.size())));
+        std::fill(rows.begin(), rows.end(), 0);
         open = true;
         try {
             checked(ts_dg_enqueue_begin(c, stream));
