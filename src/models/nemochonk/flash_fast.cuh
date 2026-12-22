@@ -4909,6 +4909,8 @@ class FlashFastRunner {
         auto &mtp = *mtp_;
         auto &d = *mtp.dsa;
         auto &skv = d.slots[c];
+        if (pos >= cap_)
+            throw std::out_of_range("warm_mtp_kv_slot_from_ver_hidden: MTP KV cache capacity exceeded");
         weight::Slice row_slice;
         auto st = weight::subslice(emb_slice_, {size_t(token_id) * kD * 2U, kD * 2U}, row_slice);
         if (!st) throw std::runtime_error(st.detail);
@@ -5744,6 +5746,8 @@ class FlashFastRunner {
         bm_gemv(d.wv, d_ver_x_norm_, d_ver_v_, C);
         for (unsigned c = 0; c < C; ++c) {
             auto &skv = d.slots[c];
+            if (skv.used >= cap_)
+                throw std::out_of_range("draft_slots_batch: MTP KV cache capacity exceeded");
             append_e4m3_kernel<<<1, 128, 0, stream_>>>(
                 d_ver_idx_k_ + std::size_t(c) * 128U,
                 skv.idx_keys->p + std::size_t(skv.used) * 128U, skv.idx_scales->p + skv.used, 128U);
@@ -5969,6 +5973,8 @@ class FlashFastRunner {
                     bm_gemv(d.wv, d_ver_x_norm_, d_ver_v_, BM);
                     for (unsigned c = 0; c < C; ++c) {
                         auto &skv = d.slots[c];
+                        if (skv.used + per_slot_bm > cap_)
+                            throw std::out_of_range("forward_slots_batch: DSA KV cache capacity exceeded");
                         const unsigned base_row = c * per_slot_bm;
                         append_e4m3_batch_kernel<<<dim3(1, per_slot_bm), 128, 0, stream_>>>(
                             d_ver_idx_k_ + std::size_t(base_row) * 128U,
@@ -6155,6 +6161,7 @@ class FlashFastRunner {
         const std::size_t mem_n = std::size_t(gdp_heads_) * 128U * 64U;
         const std::size_t hist_n = std::size_t(gdp_heads_) * 704U * 4U;
         for (unsigned c = 0; c < C; ++c) {
+            if (kept[c] == 0U) continue;
             gpu::check(hipMemcpyAsync(d_slot_hidden_ + std::size_t(c) * kD,
                                       d_ver_hidden_ + std::size_t(c * per_slot_bm + accepted_idx[c]) * kD,
                                       kD * sizeof(float), hipMemcpyDeviceToDevice, stream_));
@@ -6167,7 +6174,7 @@ class FlashFastRunner {
                 auto &fl = layers_[l];
                 if (fl.kind == 'M' && fl.gdp) {
                     for (unsigned c = 0; c < C; ++c) {
-                        if (kept[c] < per_slot_bm) {
+                        if (kept[c] > 0U && kept[c] < per_slot_bm) {
                             const std::size_t snap_idx = std::size_t(c) * per_slot_bm + (kept[c] - 1U);
                             gpu::check(hipMemcpyAsync(fl.gdp->slot_mem->p + std::size_t(c) * mem_n,
                                                       fl.gdp->slot_snap_mem->p + snap_idx * mem_n,

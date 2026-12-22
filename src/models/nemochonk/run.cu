@@ -952,7 +952,8 @@ int main(int argc, char **argv) try {
             if (dids.size() > max_prompt_len) max_prompt_len = dids.size();
         }
     }
-    size_t cap = max_prompt_len + size_t(count);
+    const size_t mtp_kv_spare = (!target_only && depth_set) ? std::min<size_t>(depth, 3U) : 0U;
+    size_t cap = max_prompt_len + size_t(count) + mtp_kv_spare;
     if (!probe.empty())
         cap = mtp_probe ? 3 : 2;
     constexpr size_t gib = 1ULL << 30;
@@ -1156,14 +1157,21 @@ int main(int argc, char **argv) try {
                 std::vector<std::array<unsigned, 2>> guesses(concurrency);
                 std::vector<unsigned> kept(concurrency, 1U);
                 std::vector<unsigned> acc_arr(concurrency, 0U);
-                while (output.size() < count) {
+                std::vector<bool> slot_done(concurrency, false);
+                for (unsigned c = 0; c < concurrency; ++c) {
+                    if (slot_gen[c].size() >= count || slot_tok[c] == stop)
+                        slot_done[c] = true;
+                }
+                while (true) {
+                    bool any_active = false;
                     bool any_stop = false;
                     for (unsigned c = 0; c < concurrency; ++c) {
                         mtp_start[c] = fast_model.slot_mtp_used(c);
                         draft_in[c] = slot_tok[c];
+                        if (!slot_done[c]) any_active = true;
                         if (slot_tok[c] == stop) any_stop = true;
                     }
-                    if (!distinct_prompts && any_stop) break;
+                    if (!any_active || (!distinct_prompts && any_stop)) break;
                     const float *h_prev = fast_model.slot_hidden_ptr();
                     for (unsigned k = 0; k < eff_mtp_k; ++k) {
                         fast_model.draft_slots_batch(
@@ -1184,6 +1192,12 @@ int main(int argc, char **argv) try {
                         concurrency, per_slot_bm, std::span<const unsigned>(v_ids.data(), v_ids.size()),
                         exchange_batch_fn);
                     for (unsigned c = 0; c < concurrency; ++c) {
+                        if (slot_done[c]) {
+                            kept[c] = 0U;
+                            acc_arr[c] = 0U;
+                            fast_model.set_slot_mtp_used(c, mtp_start[c]);
+                            continue;
+                        }
                         const unsigned base = c * per_slot_bm;
                         unsigned acc = 0;
                         while (acc < eff_mtp_k && truth[base + acc] == guesses[c][acc] && truth[base + acc] != stop)
@@ -1191,7 +1205,7 @@ int main(int argc, char **argv) try {
                         const unsigned bonus = truth[base + acc];
                         kept[c] = acc + 1U;
                         acc_arr[c] = acc;
-                        if (acc == eff_mtp_k && bonus != stop) {
+                        if (acc == eff_mtp_k && bonus != stop && slot_gen[c].size() + acc + 1U < count) {
                             fast_model.warm_mtp_kv_slot_from_ver_hidden(
                                 c, base + eff_mtp_k - 1U, v_ids[base + eff_mtp_k], mtp_start[c] + eff_mtp_k);
                             fast_model.set_slot_mtp_used(c, mtp_start[c] + eff_mtp_k + 1U);
@@ -1203,6 +1217,8 @@ int main(int argc, char **argv) try {
                         if (slot_gen[c].size() < count)
                             slot_gen[c].push_back(bonus);
                         slot_tok[c] = bonus;
+                        if (slot_gen[c].size() >= count || bonus == stop)
+                            slot_done[c] = true;
                         mtp_drafted += eff_mtp_k;
                         mtp_accepted += acc;
                     }
@@ -1350,7 +1366,8 @@ int main(int argc, char **argv) try {
         }
 
         flash_fast_cuda::FlashFastCudaRunner fast_model(root, pat, unsigned(cap), mtp_k,
-                                                        fast_ragged.get(), ts_slot_offset);
+                                                        fast_ragged.get(), ts_slot_offset,
+                                                        dense_fmt_str, head_fmt_str);
 
         // Open TierStream for remaining uncompacted layers [ts_slot_offset, total_layers)
         std::unique_ptr<gpu::GatedBank> ts_bank;
@@ -1387,8 +1404,10 @@ int main(int argc, char **argv) try {
             }
             const size_t total_vram_budget = vram ? size_t(vram * gib) : gpu::available_device();
             const size_t total_ram_budget = ram ? size_t(ram * gib) : gpu::available_host();
-            const size_t fixed_vram = fast_model.total_dense_bytes() +
-                                      (fast_ragged ? fast_ragged->total_compact_bytes : 0ULL) + state;
+            const size_t already_loaded_vram = vram
+                ? (fast_model.total_dense_bytes() + (fast_ragged ? fast_ragged->total_compact_bytes : 0ULL))
+                : 0ULL;
+            const size_t fixed_vram = already_loaded_vram + state;
             const size_t ts_vram = total_vram_budget > fixed_vram ? (total_vram_budget - fixed_vram) : 0;
             const size_t ts_ram = total_ram_budget > 2 * gib ? (total_ram_budget - 2 * gib) : 0;
             options.rows = serial ? 1 : 1 + depth;
@@ -1464,7 +1483,12 @@ int main(int argc, char **argv) try {
                     ++accepted;
                 const unsigned bonus = truth[accepted];
                 fast_model.rollback_verify(accepted + 1U, BM);
-                fast_model.set_mtp_used(mtp_start + accepted);
+                if (n_guess > 0U && accepted == n_guess && bonus != stop && output.size() + accepted + 1U < count) {
+                    fast_model.warm_mtp_kv_from_ver_hidden(n_guess - 1U, v_ids[n_guess], mtp_start + n_guess);
+                    fast_model.set_mtp_used(mtp_start + n_guess + 1U);
+                } else {
+                    fast_model.set_mtp_used(mtp_start + std::min<unsigned>(n_guess, accepted + 1U));
+                }
 
                 mtp_rounds++;
                 mtp_drafted += n_guess;
