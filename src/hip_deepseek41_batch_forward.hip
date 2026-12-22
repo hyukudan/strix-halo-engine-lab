@@ -560,6 +560,11 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         opt.depth = 4;                         // two layers of o_b + half-sum exchanges in flight
         opt.zero_copy = true;                  // zero-copy slots on a transport that offers them (RDMA)
         opt.eager_bytes = m.decode_eager ? opt.capacity : 0U;  // xport-decode-eager: latency-bound frames, same bits
+        // Resolve only small-spin (not full from_env()) so Traits::kSmallProgress and STRIX_XPORT_SMALL_SPIN apply
+        // without altering other decode channel options.
+        opt.small_spin = xport::SmallProgressPolicy::resolve(envcfg::lookup_unrecorded("STRIX_XPORT_SMALL_SPIN"),
+                                                             prefill_xport::Traits::kSmallProgress)
+                             .on(opt.eager_bytes);
         if (m.run_ahead) {
             const auto frames = [&](std::size_t bytes) { return bytes / opt.capacity + (bytes % opt.capacity != 0U); };
             const auto hidden = std::size_t{W} * H * sizeof(float);
