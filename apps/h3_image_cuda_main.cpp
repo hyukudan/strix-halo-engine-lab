@@ -41,7 +41,7 @@ struct Args {
     bool no_vae = false;
     bool no_png = false;
     bool fast_sparse = false;
-    float sparse_tau = 0.90F;
+    float sparse_tau = strix::h3::cuda::default_sparse_tau();
     std::uint32_t sparse_dense_calls = 1U;
 };
 
