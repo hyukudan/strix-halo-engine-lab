@@ -524,7 +524,9 @@ bool XferExchange::fused_boundary_rows(const float* part, const float* X, const 
 }
 
 XferExchange::ProducerSlot XferExchange::producer_slot(unsigned rows, hipStream_t s) {
-    if (rows == 0 || rows > frame_rows_ || join_.packed()) return {};  // a packed wire: the producer keeps its FP32 partial
+    // Packed wires fall back to exchange_pack_kernel (PackedPairJoin::send) until the producer seam carries
+    // a void* wire slot + invalid counter (returning a float* slot would overflow a 16-bit/block TX buffer).
+    if (rows == 0 || rows > frame_rows_ || join_.packed()) return {};
     Exchanger& x = ensure(s);
     const auto t = x.producer_target();
     auto* data = static_cast<float*>(x.tx());

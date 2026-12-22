@@ -114,13 +114,13 @@ Engine::Impl::Impl(Options o, dist::Communicator& c, const pair::TpBinding* stag
     // STRIX_MM_BASELINE=1) is in the environment before any switch below is read. The apps call it at start-up.
     defaults::apply();
     pf_msa_q16 = strix::envcfg::flag("STRIX_MM_PF_MSA_Q16", true, strix::EnvFlagMatch::exact);
-    // Per-site linear schedule (v8/v9/v10) stays OFF until an engine-level ABA shows it never
-    // slower (measurement inconclusive): linear v4. Wide expert kernels at N2-4 only (form 2) ON: measured processes
-    // W0/W2 alternated with pinned cable weights, rows == alone, N2 -3.0..-3.5 %, N4 -4..-6 %, N1/N8 the same
-    // kernels. An explicit value wins (STRIX_MMX_MOE_WIDE=0 = 4-column CTAs at every N).
+    // Per-site linear schedule (v8/v9/v10) is opt-in via STRIX_MMX_LINEAR_SCHED=1 (when STRIX_MMX_LINEAR_V is not
+    // explicitly set) until an engine-level ABA confirms it is never slower than pinned v4.
     // Exported defaults are noted so later reads record them as default (receipt "set" = user values only).
+    const bool linear_v_explicit = strix::envcfg::lookup_unrecorded("STRIX_MMX_LINEAR_V") != nullptr;
     for (const auto& [sw, dv] : {std::pair{"STRIX_MMX_LINEAR_V", "4"}, std::pair{"STRIX_MMX_MOE_WIDE", "2"}})
         if (strix::envcfg::lookup_unrecorded(sw) == nullptr && ::setenv(sw, dv, 0) == 0) strix::envcfg::note_default_export(sw, dv);
+    lin_sched_safe = !linear_v_explicit && strix::envcfg::flag("STRIX_MMX_LINEAR_SCHED", false, strix::EnvFlagMatch::exact);
     if (opt.max_rows < kMaxStepRows) throw std::invalid_argument("max_rows < 8");
     if (opt.step_rows < kMaxStepRows || opt.step_rows > std::min(opt.max_rows, exec::kCohortTableMaxRows))
         throw std::invalid_argument("MiniMax step rows exceed the resident workspace");

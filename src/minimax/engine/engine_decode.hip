@@ -373,6 +373,7 @@ bool Engine::Impl::stage_attn(unsigned L, std::size_t n, std::span<const Row> ro
             const mmoe::LinearJob j[3] = {{y.rq, hn, kHidden, q, kQLocal}, {y.rk, hn, kHidden, k, kKVLocal},
                                           {y.rv, hn, kHidden, v, kKVLocal}};
             if (xb_prepped) mmoe::enqueue_linears_prepared(j, 3, static_cast<unsigned>(n), lin_ws, nullptr);  // STRIX_MM_XB_PREP
+            else if (lin_sched_safe) mmoe::enqueue_linears_scheduled(j, 3, static_cast<unsigned>(n), lin_ws, nullptr);
             else mmoe::enqueue_linears(j, 3, static_cast<unsigned>(n), lin_ws, nullptr);
             xb_prepped = false;
         } else if (mmoe::PrefillDenseJob qkv[3] = {{y.rq, q}, {y.rk, k}, {y.rv, v}}; dense_qkv(n, qkv)) {
@@ -606,6 +607,8 @@ bool Engine::Impl::stage_attn(unsigned L, std::size_t n, std::span<const Row> ro
             } else if (xb_pt.flag != nullptr && out == xb_tx) {  // STRIX_MM_XB_PUBLISH: o_proj publishes its TX message
                 mmoe::enqueue_linears_publish(&j, 1, static_cast<unsigned>(n), lin_ws, nullptr, xb_pt, false);
                 xb_published = true;
+            } else if (lin_sched_safe) {
+                mmoe::enqueue_linears_scheduled(&j, 1, static_cast<unsigned>(n), lin_ws, nullptr);
             } else {
                 mmoe::enqueue_linears(&j, 1, static_cast<unsigned>(n), lin_ws, nullptr);
             }
@@ -658,12 +661,15 @@ void Engine::Impl::stage_ffn_impl(unsigned L, std::size_t n, float* out, const m
             } else if (lin_opt) {
                 const mmoe::LinearJob gu[2] = {{y.rdense.gate, hn, kHidden, big1, kDenseLocal},
                                                {y.rdense.up, hn, kHidden, big2, kDenseLocal}};
-                mmoe::enqueue_linears(gu, 2, static_cast<unsigned>(n), lin_ws, nullptr);
+                if (lin_sched_safe) mmoe::enqueue_linears_scheduled(gu, 2, static_cast<unsigned>(n), lin_ws, nullptr);
+                else mmoe::enqueue_linears(gu, 2, static_cast<unsigned>(n), lin_ws, nullptr);
                 STRIX_HIP_LAUNCH_GGL(Rdna3Layout, swiglu_kernel, dim3(grid(n * kDenseLocal)), dim3(256), 0, nullptr, big1, big2, big1, n * kDenseLocal);
                 const mmoe::LinearJob dn{y.rdense.down, big1, kDenseLocal, out, kHidden};
                 if (xb_pt.flag != nullptr && out == xb_tx) {  // STRIX_MM_XB_PUBLISH
                     mmoe::enqueue_linears_publish(&dn, 1, static_cast<unsigned>(n), lin_ws, nullptr, xb_pt, false);
                     xb_published = true;
+                } else if (lin_sched_safe) {
+                    mmoe::enqueue_linears_scheduled(&dn, 1, static_cast<unsigned>(n), lin_ws, nullptr);
                 } else {
                     mmoe::enqueue_linears(&dn, 1, static_cast<unsigned>(n), lin_ws, nullptr);
                 }

@@ -786,6 +786,7 @@ struct Engine::Impl {
     bool linears_loaded = true;  // STRIX_MM_LINEARS (load time; default on; =off: no raw copies, =load: loaded but off)
     bool dense_raw_only = false;  // true when raw q/k/v/o + dense MLP serve both decode and all prefill widths (no <strix_trellis.h> duplicate)
     bool linears_opt = true;     // decode linears on enqueue_linears (runtime switch once loaded)
+    bool lin_sched_safe = false; // non-publishing sites use per-site schedule unless STRIX_MMX_LINEAR_V was set explicitly
     void* lin_ws = nullptr;
     bool moe_opt = true;  // STRIX_MM_MOE (load time; default opt, =off: G4 chain): MoE layers on the src/minimax/moe kernels
     mmoe::MoeWorkspace moe_ws{};
