@@ -1167,7 +1167,7 @@ void HipTierSite::export_routes(unsigned layer, const ds41::BuildRoutesView& rou
     ds41::enqueue_route_probe(view, s.local_count, routes.experts, n, routes.counts,
                               s.local_ids, s.directory, s.mailbox, false, stream);
     const auto* ids = s.local_ids ? s.local_ids : routes.ids;
-    if (s.deferred_ids) {
+    if (s.deferred_admit.active() && s.deferred_ids) {
         const unsigned copy_n = std::min(n, s.pass_row_capacity * top_k);
         require_hip(hipMemcpyAsync(s.deferred_ids + std::size_t{layer} * s.pass_row_capacity * top_k, routes.ids,
                                    copy_n * sizeof(unsigned), hipMemcpyDeviceToHost,
