@@ -6152,8 +6152,11 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
     // drafter, rounds wider than kLaneSpecRegimeMaxLive stay plain; STRIX_DS41_LANE_SPEC=0 is the off switch.
     a.cohort_lane_spec = a.cohort() && !a.dspark.empty() && strix::serve::lane_spec_switch("STRIX_DS41_LANE_SPEC", true);
     a.cohort_sample_batch = a.cohort() && strix::envcfg::flag("STRIX_DS41_COHORT_SAMPLE_BATCH", false, strix::EnvFlagMatch::exact);
+    const bool cohort_dynamic_draft_gate =
+        a.cohort() && !a.dspark.empty() &&
+        strix::envcfg::flag("STRIX_DS41_COHORT_DYNAMIC_DRAFT_GATE", false, strix::EnvFlagMatch::exact);
     if (a.cohort_lane_spec && strix::serve::lane_spec_by_regime("STRIX_DS41_LANE_SPEC") &&
-        a.dspark_max_inflight == UINT32_MAX)
+        a.dspark_max_inflight == UINT32_MAX && !cohort_dynamic_draft_gate)
         a.dspark_max_inflight = strix::serve::lane_spec_regime_max_live();
     const auto expert = strix::ds41::dspark::expert_window(a.dspark_window);
     if (expert.bytes_per_second != 0.0 && (a.world != 2U || a.dspark.empty() || a.no_spec || a.decode_route == serve::DecodeRoute::cohort ||

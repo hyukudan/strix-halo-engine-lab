@@ -2444,12 +2444,18 @@ void test_dynamic_slot_draft_gate() {
         cfg.dynamic_draft_gate = true;
         const auto sched = ds::ds41_cohort_scheduling(cfg);
         const auto& g = sched.slot_draft_gate;
-        check(g.enabled && g.min_lanes == 4U && g.routed_experts == 384U && g.active_experts == 6U,
-              "DS41 dynamic draft gate binds model MoE geometry");
+        check(g.enabled && g.source_aware && g.min_lanes == 4U && g.routed_experts == 384U && g.active_experts == 6U,
+              "DS41 dynamic draft gate binds model MoE geometry and source awareness");
+        check(sched.device_draft_max_live == sv::kLaneSpecRegimeMaxLive,
+              "DS41 dynamic draft gate caps paid DSpark at <= 4 live lanes");
+        check(!sched.max_draft_by_live.empty() && sched.max_draft_by_live.back() != 0U &&
+                  sched.max_draft_by_live.size() == cfg.row_limit - 1U,
+              "DS41 dynamic draft gate keeps lookup drafts open without a trailing zero cap");
+        check(g.busy_rows == cfg.row_limit, "DS41 dynamic draft gate derives busy_rows from row_limit");
 
-        check(g.limit_rows(4U, 4U, 16U) == 16U && g.limit_rows(5U, 5U, 16U) == 12U &&
-              g.limit_rows(8U, 8U, 8U) == 8U && g.limit_rows(14U, 14U, 16U) == 14U,
-              "busy gate preserves anchors and tighter backend limits");
+        check(g.limit_rows(4U, 4U, 16U) == 16U && g.limit_rows(5U, 5U, 16U) == 16U &&
+              g.limit_rows(8U, 8U, 8U) == 8U && g.limit_rows(14U, 14U, 16U) == 16U,
+              "busy gate derives row ceiling from row_limit and preserves tighter backend limits");
         const sv::CycleCost prior{};
         const sv::SlotDraftGateLiveCost no_live{};
         const auto price4 = sv::resolve_slot_draft_gate_price(g, 4U, prior, no_live, false);
@@ -2816,11 +2822,74 @@ void test_source_aware_draft_gate() {
     }
 }
 
+void test_ds41_lookup_limits_and_batched_proposals() {
+    // 1. Wide scheduling config with dynamic_draft_gate enabled vs disabled (default unchanged).
+    for (const auto width : {32U, 64U}) {
+        auto cfg = draft_config(2U);
+        cfg.slots = width;
+        cfg.row_limit = width;
+        cfg.draft_live = sv::kLaneSpecRegimeMaxLive;
+        cfg.context_draft = true;
+
+        cfg.dynamic_draft_gate = false;
+        const auto off = ds::ds41_cohort_scheduling(cfg);
+        check(!off.slot_draft_gate.enabled && !off.slot_draft_gate.source_aware,
+              "default dynamic_draft_gate=false keeps gate disabled");
+        check(off.device_draft_max_live == 0U, "default dynamic_draft_gate=false leaves device_draft_max_live at 0");
+        check(off.max_draft_by_live.size() == sv::kLaneSpecRegimeMaxLive + 1U && off.max_draft_by_live.back() == 0U,
+              "default dynamic_draft_gate=false preserves trailing zero cap");
+
+        cfg.dynamic_draft_gate = true;
+        const auto on = ds::ds41_cohort_scheduling(cfg);
+        check(on.slot_draft_gate.enabled && on.slot_draft_gate.source_aware,
+              "dynamic_draft_gate=true enables source_aware gate");
+        check(on.device_draft_max_live == sv::kLaneSpecRegimeMaxLive,
+              "dynamic_draft_gate=true caps paid DSpark at <= 4 live lanes");
+        check(on.slot_draft_gate.busy_rows == width,
+              "dynamic_draft_gate=true derives busy_rows from row_limit");
+        check(on.slot_draft_gate.limit_rows(width / 2U, width / 2U, width) == width,
+              "dynamic_draft_gate=true allows drafting when spare rows exist at wide C");
+        check(on.max_draft_by_live.size() == width - 1U && on.max_draft_by_live.back() >= 1U,
+              "dynamic_draft_gate=true removes trailing zero cap for free lookup");
+    }
+
+    // 2. propose_slots splits >16 lanes into batches of up to 16 preserving exact lane order and parity.
+    {
+        constexpr std::uint32_t lanes = 20U;
+        DraftOps ops(lanes, 0U, 1U);
+        ops.row_limit = 32U;
+        auto cfg = draft_config(1U);
+        cfg.slots = lanes;
+        cfg.row_limit = 32U;
+        cfg.context_draft = true;
+        ds::Ds41CohortDecoder<DraftOps> decoder(ops, cfg);
+        std::vector<sv::CohortProposal> batch;
+        batch.reserve(lanes);
+        for (std::uint32_t slot = 0U; slot < lanes; ++slot) {
+            const Rows prompt = prompt_of(6U, slot);
+            const auto first = decoder.prefill_slot_first(slot, prompt, true);
+            batch.push_back({slot, 1U, 0U, static_cast<std::uint64_t>(prompt.size()), first});
+        }
+        decoder.propose_slots(batch);
+        check(ops.draft_calls == lanes, "propose_slots(>16): drafts every lane across split batches without throwing");
+        for (std::uint32_t slot = 0U; slot < lanes; ++slot) {
+            std::vector<std::uint32_t> tokens;
+            std::vector<double> probs;
+            decoder.propose_slot(slot, 1U, tokens, probs);
+            const Rows prompt = prompt_of(6U, slot);
+            const auto expected = synthetic_draft(prompt, next_id(prompt));
+            check(tokens.size() == 1U && probs.size() == 1U && tokens[0] == expected.tokens[1U],
+                  "propose_slots(>16): split-batch proposal matches lane's exact synthetic draft");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
     test_dynamic_slot_draft_gate();
     test_source_aware_draft_gate();
+    test_ds41_lookup_limits_and_batched_proposals();
     test_grouped_draft_preparation();
     test_owner_local_drafter();
     test_sample_batch();
