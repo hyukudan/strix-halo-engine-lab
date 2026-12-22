@@ -550,7 +550,7 @@ __global__ void matmat_q8_0_soa_hip_kernel(const std::uint8_t *__restrict__ W, c
     }
 }
 
-// Fast Wave32 NT SoA IU4 g64 GEMV/GEMM (BM = 1..4). Reads 32 int4 weights per uint4 NT load!
+// Fast Wave32 NT SoA IU4 g64 GEMV/GEMM (BM in {1, 2, 3, 4, 6, 8}). Reads 32 int4 weights per uint4 NT load!
 // Processes one uint32_t (8 nibbles = 2 float4s) at a time to keep VGPR pressure tiny (no spills on BM=2..4!).
 // Multiplies FP16 group scale ONCE per uint4 per token.
 template <int RPB = 4, int BM = 1>
@@ -8869,7 +8869,7 @@ __global__ void argmax_bf16_batch_partial_kernel(const std::uint16_t *__restrict
 }
 
 #ifdef __HIPCC__
-// Fast Wave32 NT SoA IU4 g64 fused vocab projection + partial argmax (BM = 1..4).
+// Fast Wave32 NT SoA IU4 g64 fused vocab projection + partial argmax (BM in {1, 2, 3, 4, 6, 8}).
 // Reads 32 int4 weights per uint4 NT load (408 MiB total for 262144 x 3072!).
 // Streams one uint32_t (8 nibbles = 2 float4s) at a time for minimal VGPR pressure.
 // 100% HIP Graph capturable, zero screening, zero fallback!
@@ -10131,7 +10131,7 @@ struct NanoRunner {
         screened_head = std::make_unique<NanoScreenedHead>(
             out_w.dev->p, out_w.dtype, cfg.vocab, cfg.hidden, bits, 4U, stream);
         if (!screened_head->usable()) {
-            std::cerr << "WARNING: hip_screened_head(" << bits << "-bit) unavailable; falling back to full head\n";
+            std::cerr << "WARNING: hip_screened_head(" << bits << "-bit) unavailable; falling back to full head (BF16 only)\n";
             screened_head.reset();
             screen_bits = 0;
             return;
@@ -10588,7 +10588,7 @@ struct NanoRunner {
                 ep_h_rx_u16.resize(wire_u16);
             }
             ep_h_ids.resize(std::max<size_t>(ep_h_ids.size(), T * cfg.top_k));
-            ep_h_vals.resize(std::max<size_t>(ep_h_vals.size(), 8U));
+            ep_h_vals.resize(std::max<size_t>(ep_h_vals.size(), 16U));
             const size_t max_dec_elems = size_t(std::min<unsigned>(max_t, 8U)) * max_dec_w;
             ep_h_mixed.resize(std::max<size_t>(ep_h_mixed.size(), max_dec_elems));
             if (strix::hip::core::nano_mapped_join::mapped_decode_join_enabled() && ep_hooks.exchange_raw_u16) {
@@ -11704,6 +11704,9 @@ struct NanoRunner {
             sm = sn.mem->p; sh = sn.hist->p; ssm = sn.stride_mem; ssh = sn.stride_hist;
         }
 #ifdef __HIPCC__
+        if (multislot || multislot_verify2) {
+            throw std::invalid_argument("GDP multislot kernels are not yet implemented on HIP");
+        }
         static const bool hip_gdp_serial = (strix::envcfg::lookup_unrecorded("STRIX_NANO_GDP_SERIAL") != nullptr);
         const bool hip_use_wy = (!multislot && !save_snaps && T >= 16U && !hip_gdp_serial);
         if (hip_use_wy) {
@@ -12060,6 +12063,10 @@ struct NanoRunner {
                 as.kv.p, as.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, cfg.attn_heads, as.d,
                 as.kv_stride, as.kv_sc_stride);
         } else {
+#else
+        if (multislot || multislot_verify2) {
+            throw std::invalid_argument("attention multislot kernels are not yet implemented on HIP");
+        }
 #endif
         auto &ac = *attn_cache.at(l);
         attn_cache_append_batch_dev_kernel<<<T, 96, 0, stream>>>(
@@ -13847,6 +13854,9 @@ struct NanoRunner {
 #ifdef __HIPCC__
         if (use_iu4_head) {
             const auto &out_w = store.req("output.weight");
+            if (out_w.dtype != GgmlType::IU4_G64_SOA) {
+                throw std::invalid_argument("argmax_single_device: use_iu4_head set but output.weight is not IU4_G64_SOA");
+            }
             argmax_iu4_device(out_w.dev->p, h, 1U, out_id);
             prof_dec_mark(&dec_prof.output_head_ms);
             if (dec_prof_active) dec_prof.output_head_bytes += out_w.dev->n;
@@ -14468,14 +14478,25 @@ inline int run_main(int argc, char **argv) {
     runner.profile_prefill = profile_prefill;
     runner.profile_decode = profile_decode;
     {
+        auto parse_strict_flag = [](const char *name, bool default_value) -> bool {
+            const char *raw = strix::envcfg::lookup_unrecorded(name);
+            if (raw == nullptr || raw[0] == '\0') return default_value;
+            if (std::strcmp(raw, "1") == 0 || std::strcmp(raw, "true") == 0 || std::strcmp(raw, "on") == 0) return true;
+            if (std::strcmp(raw, "0") == 0 || std::strcmp(raw, "false") == 0 || std::strcmp(raw, "off") == 0) return false;
+            throw std::invalid_argument(std::string(name) + "=" + raw + ": expected 0|1|false|true|off|on");
+        };
         const bool split_kv_default = (profile == "fast" || profile == "turbo");
-        runner.split_kv_enabled =
-            strix::hip::core::nano_mapped_join::parse_strict_env_flag("STRIX_NANO_SPLIT_KV", split_kv_default);
+        runner.split_kv_enabled = parse_strict_flag("STRIX_NANO_SPLIT_KV", split_kv_default);
         if (profile == "exact" && runner.split_kv_enabled) {
             throw std::invalid_argument("STRIX_NANO_SPLIT_KV=1 is disallowed under --profile exact (changes FP reduction order)");
         }
+#if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         const bool mixer_ovl = NanoRunner::pf_mixer_overlap_enabled();
         const bool mapped_join = strix::hip::core::nano_mapped_join::mapped_decode_join_enabled();
+#else
+        const bool mixer_ovl = false;
+        const bool mapped_join = false;
+#endif
         std::cout << "Nano levers (rank " << eff_ep_rank << "): mixer_overlap=" << (mixer_ovl ? "on" : "off")
                   << " mapped_decode_join=" << (mapped_join ? "on" : "off")
                   << " split_kv=" << (runner.split_kv_enabled ? "on" : "off") << "\n";
