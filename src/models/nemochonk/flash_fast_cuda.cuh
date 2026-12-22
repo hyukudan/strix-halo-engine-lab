@@ -3287,7 +3287,7 @@ class FlashFastCudaRunner {
                 case 7U: launch_mxfp4_multi_ts_pair<7U>(ts_view_, g, eid, d_z_.ptr, toks_p, slots_p, d_act_slots_.ptr, d_y_slots_.ptr, kClamp, stream_); break;
                 default: launch_mxfp4_multi_ts_pair<8U>(ts_view_, g, eid, d_z_.ptr, toks_p, slots_p, d_act_slots_.ptr, d_y_slots_.ptr, kClamp, stream_); break;
             }
-        } else if (pf_mxf8_enabled()) {
+        } else if (n_rows > 8U && pf_mxf8_enabled()) {
             // Native sm_120a mxf8f6f4 (FP4xFP8) prefill path: zero BF16 weight expansion!
             constexpr unsigned kMxf8Tiles = 4U;
             constexpr unsigned kMxf8RowsPerBlk = 8U * kMxf8Tiles;
