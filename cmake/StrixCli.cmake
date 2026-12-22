@@ -56,6 +56,7 @@ function(strix_add_cli)
 
     strix_generate_model_bindings("${CMAKE_CURRENT_BINARY_DIR}/generated")
     add_library(strix_cli STATIC "${root}/src/cli/cli.cpp" "${root}/src/cli/doctor.cpp"
+        "${root}/src/cli/link_doctor.cpp" "${root}/src/cli/adapter_caps.cpp"
         "${root}/src/cli/inspection.cpp" "${root}/src/cli/model_store.cpp" "${root}/src/cli/process.cpp"
         "${root}/src/linux_uma_observation.cpp" "${root}/src/uma_owner_inventory.cpp")
     target_include_directories(strix_cli PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
@@ -110,6 +111,11 @@ function(strix_add_cli)
         target_link_libraries(strix-model-store-tests PRIVATE strix_cli)
         strix_target_warnings(strix-model-store-tests)
         add_test(NAME strix-model-store-tests COMMAND strix-model-store-tests "${root}")
+        add_executable(strix-link-doctor-tests "${root}/tests/link_doctor_tests.cpp")
+        target_link_libraries(strix-link-doctor-tests PRIVATE strix_cli)
+        strix_target_warnings(strix-link-doctor-tests)
+        add_test(NAME strix-link-doctor-tests COMMAND strix-link-doctor-tests)
+        set_tests_properties(strix-link-doctor-tests PROPERTIES LABELS "cpu;cli")
         strix_family_catalog_test(valid)
         strix_family_catalog_test(duplicate "Invalid or duplicate model description")
         strix_family_catalog_test(engine "Duplicate model engine")
