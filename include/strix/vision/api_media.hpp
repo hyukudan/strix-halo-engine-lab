@@ -8,12 +8,15 @@
 // A repeated image (same SHA-256 of its bytes) costs no decode, resize or patchify (V7 gap (b)): a live lease in the
 // interner, or a cached encode whose span layout this bridge already holds, is used directly.
 //
-// encode() may be called from several request threads. The bridge serialises its own state and the encoder backend
-// with a mutex, and releases it for the host stage of a new image (probe, decode, resize, patchify, layout): those
-// read the request's bytes and call only const members of the adapter (rows_for_size, patches, layout), which an
-// adapter must therefore keep free of shared mutable state. Concurrent requests with new images preprocess in
-// parallel and queue only for the device encode; two requests that bring the same new image both preprocess it and
-// the second takes the first one's rows from the EmbedCache.
+// encode() may be called from several request threads. Two locks keep hits off the device queue:
+// - state_mutex_ guards known_, clock_, in_flight_ and stats_ for brief in-memory operations only (never held across
+//   host preprocessing, cache/interner lookups, or device encodes; assigning flight->lease may retain/release an
+//   EmbedLease under state_mutex_, which is safe because EmbedInterner never calls back into the bridge).
+// - device_mutex_ guards lazy initialization (started_) and the encoder backend call on a miss; cache and lease hits
+//   never acquire it.
+// The two mutexes are never held at the same time (deadlock-free). Per-digest single-flight ensures concurrent misses
+// for the same image digest run preprocessing and encoding only once; waiters block on the in-flight entry's
+// condition variable (releasing state_mutex_) and receive the resulting lease or propagated error via RAII.
 
 #include "strix/serve/api.hpp"
 #include "strix/session/embed_rows.hpp"
@@ -22,9 +25,12 @@
 #include "strix/vision/encoder.hpp"
 #include "strix/vision/image.hpp"
 
+#include <condition_variable>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 
@@ -71,6 +77,13 @@ private:
         SpanLayout layout;
         std::uint64_t last_use = 0;
     };
+    struct InFlight {
+        std::condition_variable cv;
+        bool done = false;
+        std::exception_ptr error;
+        session::EmbedLease lease;
+        unsigned grid_h = 0, grid_w = 0;
+    };
     VisionAdapter& adapter_;
     EncoderBackend& backend_;
     const EncoderWeights& weights_;
@@ -79,10 +92,12 @@ private:
     ApiMediaOptions options_;
     ColorPolicy color_;
     std::string identity_;
-    mutable std::mutex mutex_;        // known_, started_, the backend and the interner calls
-    mutable std::mutex stats_mutex_;  // stats_ (also counted from the unlocked host stage)
+    // Lock ordering: state_mutex_ and device_mutex_ are never held simultaneously.
+    mutable std::mutex state_mutex_;   // known_, clock_, in_flight_, stats_
+    mutable std::mutex device_mutex_;  // started_, on_first_encode*, encode_cached() on a miss
     bool started_ = false;
     std::map<session::EmbedDigest, Known> known_;
+    std::map<session::EmbedDigest, std::shared_ptr<InFlight>> in_flight_;
     std::uint64_t clock_ = 0;
     Stats stats_;
     static constexpr std::size_t kKnownCap = 4096;
