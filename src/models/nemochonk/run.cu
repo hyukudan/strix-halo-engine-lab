@@ -676,8 +676,10 @@ int main(int argc, char **argv) try {
                     return v != nullptr && v[0] == '1' && v[1] == '\0';
                 }();
                 // Only backends that permit concurrent in-flight exchanges (e.g., RdmaGpuDirect) can
-                // overlap start(k+1) before finish(k). GpuDirectExchange enforces single-in-flight via
-                // started_ (src/dist_gpu_direct.cpp:419) and preposts piece k+1 via expect_next().
+                // issue start(k+1) before finish(k). RDMA FIFO pipelining overlaps producer work and
+                // send of piece k+1 with RX copy of piece k (the progress thread holds one job on the
+                // wire). GpuDirectExchange enforces single-in-flight via started_
+                // (src/dist_gpu_direct.cpp:419) and preposts piece k+1 via expect_next().
                 const bool can_pipeline = pipeline_pieces && payload_bytes > max_chunk &&
                                           direct->name() == "rdma-gpu-direct";
                 if (can_pipeline) {

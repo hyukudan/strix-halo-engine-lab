@@ -185,7 +185,7 @@ __global__ __launch_bounds__(kThreadsPerBlock) void attn_splitkv_merge_d256_kern
     }
 
     float* out = out_b + size_t(tok) * attn_heads * kHeadDim + h * kHeadDim;
-    out[col] = (gl > 0.0f) ? (go / gl) : 0.0f;
+    out[col] = go / gl;
 }
 
 inline void launch_splitkv_d256(
