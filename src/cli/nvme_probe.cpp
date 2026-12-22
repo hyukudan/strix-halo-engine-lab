@@ -92,30 +92,27 @@ std::string normalize_physical_device_id(std::string_view raw) {
     }
     const std::string lower = to_lower_ascii(out);
 
-    // Windows PhysicalDriveN (e.g. //./PhysicalDrive0 or \\.\physicaldrive0)
-    constexpr std::string_view win_prefix = "//./physicaldrive";
-    if (lower.starts_with(win_prefix)) {
-        std::size_t idx = win_prefix.size();
+    // Windows PhysicalDriveN (e.g. \\.\PhysicalDrive0, //./physicaldrive0, or PhysicalDrive0)
+    constexpr std::string_view win_dev_prefix = "//./physicaldrive";
+    constexpr std::string_view win_short_prefix = "physicaldrive";
+    if (lower.starts_with(win_dev_prefix) || lower.starts_with(win_short_prefix)) {
+        const std::size_t prefix_len =
+            lower.starts_with(win_dev_prefix) ? win_dev_prefix.size() : win_short_prefix.size();
+        std::size_t idx = prefix_len;
         while (idx < lower.size() && is_digit(lower[idx])) ++idx;
-        if (idx > win_prefix.size()) {
-            return "PhysicalDrive" + lower.substr(win_prefix.size(), idx - win_prefix.size());
+        if (idx > prefix_len) {
+            return "physicaldrive" + lower.substr(prefix_len, idx - prefix_len);
         }
     }
 
-    // Linux NVMe partition: /dev/nvme0n1p1 -> /dev/nvme0n1
-    if (lower.starts_with("/dev/nvme")) {
-        const std::size_t p_pos = lower.rfind('p');
-        if (p_pos != std::string::npos && p_pos + 1 < lower.size()) {
-            bool all_digits = true;
-            for (std::size_t i = p_pos + 1; i < lower.size(); ++i) {
-                if (!is_digit(lower[i])) {
-                    all_digits = false;
-                    break;
-                }
-            }
-            if (all_digits && p_pos > 9 && is_digit(lower[p_pos - 1])) {
-                return lower.substr(0, p_pos);
-            }
+    // Linux NVMe namespace/partition -> controller: /dev/nvme0n1p1, /dev/nvme0n2 -> /dev/nvme0
+    constexpr std::string_view nvme_prefix = "/dev/nvme";
+    if (lower.starts_with(nvme_prefix)) {
+        std::size_t idx = nvme_prefix.size();
+        while (idx < lower.size() && is_digit(lower[idx])) ++idx;
+        if (idx > nvme_prefix.size() &&
+            (idx == lower.size() || lower[idx] == 'n')) {
+            return lower.substr(0, idx);
         }
         return lower;
     }
@@ -173,6 +170,10 @@ StripingAdvice advise_weight_striping(const std::vector<StorageVolume>& volumes,
             if (nvme_only && vol.kind != StorageKind::nvme) {
                 skipped.push_back(vol.mount_point + ": skipped because NVMe is preferred (" +
                                   std::string(storage_kind_name(vol.kind)) + ")");
+                continue;
+            }
+            if (!nvme_only && vol.kind == StorageKind::sata_ssd && !policy.allow_sata_ssd) {
+                skipped.push_back(vol.mount_point + ": skipped because allow_sata_ssd is false");
                 continue;
             }
             if (!nvme_only && vol.kind != StorageKind::nvme && vol.kind != StorageKind::sata_ssd) {
@@ -254,34 +255,40 @@ StripingAdvice advise_weight_striping(const std::vector<StorageVolume>& volumes,
     }
 
     double best_single = 0.0;
-    double aggregate = 0.0;
+    double min_rate = 0.0;
     std::uint64_t total_free = 0;
     advice.weight_dirs.reserve(candidates.size());
-    for (const auto& c : candidates) {
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+        const auto& c = candidates[i];
         advice.weight_dirs.push_back(c.mount_point);
         best_single = std::max(best_single, c.estimated_seq_read_gb_ps);
-        aggregate += c.estimated_seq_read_gb_ps;
+        min_rate = (i == 0) ? c.estimated_seq_read_gb_ps
+                            : std::min(min_rate, c.estimated_seq_read_gb_ps);
         total_free += c.free_bytes;
     }
 
+    // Conservative equal-stripe estimate: limited by the slowest participating device (n * min_rate).
+    const double aggregate = min_rate * static_cast<double>(candidates.size());
     advice.estimated_aggregate_gb_ps = aggregate;
     advice.estimated_throughput_factor = best_single > 0.0 ? (aggregate / best_single) : 0.0;
     advice.total_free_bytes = total_free;
-    advice.should_stripe = candidates.size() >= 2;
+    const bool meets_required_total =
+        policy.required_total_bytes == 0 || advice.total_free_bytes >= policy.required_total_bytes;
+    advice.should_stripe = candidates.size() >= 2 && meets_required_total;
     advice.selected = std::move(candidates);
 
     std::ostringstream reason;
     if (advice.should_stripe) {
         reason << "stripe across " << advice.selected.size() << " distinct physical devices ("
-               << format_factor(advice.estimated_throughput_factor) << " estimated sequential read, "
+               << format_factor(advice.estimated_throughput_factor) << " conservative equal-stripe estimate, "
                << format_gib(advice.total_free_bytes) << " free)";
+    } else if (!meets_required_total) {
+        reason << "combined free space (" << format_gib(advice.total_free_bytes)
+               << ") below required " << format_gib(policy.required_total_bytes)
+               << "; striping not recommended";
     } else {
         reason << "single eligible physical device (" << advice.selected.front().mount_point
                << ", " << format_gib(advice.total_free_bytes) << " free); striping not recommended";
-    }
-    if (policy.required_total_bytes > 0 && advice.total_free_bytes < policy.required_total_bytes) {
-        reason << "; warning: combined free space below required "
-               << format_gib(policy.required_total_bytes);
     }
     advice.reason = reason.str();
     return advice;
@@ -361,7 +368,8 @@ std::vector<StorageVolume> probe_storage_volumes() {
             DWORD bytes = 0;
             if (DeviceIoControl(handle, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0,
                                 &sdn, sizeof(sdn), &bytes, nullptr)) {
-                vol.physical_device_id = "PhysicalDrive" + std::to_string(sdn.DeviceNumber);
+                vol.physical_device_id =
+                    normalize_physical_device_id("PhysicalDrive" + std::to_string(sdn.DeviceNumber));
             }
             STORAGE_PROPERTY_QUERY query{};
             query.PropertyId = StorageDeviceProperty;
@@ -380,7 +388,7 @@ std::vector<StorageVolume> probe_storage_volumes() {
                                         &seek, sizeof(seek), &bytes, nullptr)) {
                         vol.kind = seek.IncursSeekPenalty ? StorageKind::hdd : StorageKind::sata_ssd;
                     } else {
-                        vol.kind = StorageKind::sata_ssd;
+                        vol.kind = StorageKind::unknown;
                     }
                 }
             }

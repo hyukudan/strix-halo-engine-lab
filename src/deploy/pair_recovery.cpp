@@ -43,24 +43,49 @@ std::uint32_t PairRecoveryStateMachine::compute_backoff_ms(std::uint32_t attempt
 
 std::string PairRecoveryStateMachine::verify_identity(const PairRecoveryConfig& config,
                                                       const PairIdentity& peer) {
+    if (config.expected_model_id.empty()) {
+        return "configuration missing expected_model_id";
+    }
+    if (config.expected_execution_identity.empty()) {
+        return "configuration missing expected_execution_identity";
+    }
     if (peer.peer_instance_id.empty()) {
         return "peer reported empty worker_instance_id";
     }
     if (!config.local_instance_id.empty() && peer.peer_instance_id == config.local_instance_id) {
         return "peer reported duplicate local worker_instance_id";
     }
-    if (!config.expected_model_id.empty() && peer.model_id != config.expected_model_id) {
+    if (peer.model_id.empty()) {
+        return "peer reported empty model_id";
+    }
+    if (peer.model_id != config.expected_model_id) {
         return "peer model mismatch (expected '" + config.expected_model_id + "', got '" +
                peer.model_id + "'); refusing silent model switch";
     }
-    if (!config.expected_execution_identity.empty() &&
-        peer.execution_identity != config.expected_execution_identity) {
+    if (peer.execution_identity.empty()) {
+        return "peer reported empty execution_identity";
+    }
+    if (peer.execution_identity != config.expected_execution_identity) {
         return "peer execution_identity mismatch (expected '" + config.expected_execution_identity +
                "', got '" + peer.execution_identity + "')";
     }
-    if (config.expected_world_size > 0 && peer.world_size != config.expected_world_size) {
+    if (config.expected_world_size == 0) {
+        return "configuration has invalid expected_world_size (0)";
+    }
+    if (peer.world_size != config.expected_world_size) {
         return "peer world_size mismatch (expected " + std::to_string(config.expected_world_size) +
                ", got " + std::to_string(peer.world_size) + ")";
+    }
+    if (peer.peer_rank >= config.expected_world_size) {
+        return "peer rank out of range (rank " + std::to_string(peer.peer_rank) +
+               " >= world_size " + std::to_string(config.expected_world_size) + ")";
+    }
+    if (peer.peer_rank == config.local_rank) {
+        return "peer reported duplicate local rank (" + std::to_string(peer.peer_rank) + ")";
+    }
+    if (config.expected_peer_rank.has_value() && peer.peer_rank != *config.expected_peer_rank) {
+        return "peer rank mismatch (expected " + std::to_string(*config.expected_peer_rank) +
+               ", got " + std::to_string(peer.peer_rank) + ")";
     }
     return {};
 }
@@ -73,31 +98,106 @@ PairTransition PairRecoveryStateMachine::on_event(const PairEvent& event) {
     tr.next_retry_at_ms = next_retry_at_ms_;
     tr.backoff_ms = current_backoff_ms_;
 
+    const auto local_or_retry = [&](const std::string& reason, bool force_abort) -> PairTransition {
+        if (config_.fits_locally) {
+            state_ = PairState::local_fallback;
+            serving_locally_ = true;
+            current_backoff_ms_ = 0;
+            next_retry_at_ms_ = 0;
+            phase_deadline_ms_ = 0;
+            tr.to = state_;
+            tr.action = PairActionKind::serve_local_only;
+            tr.http_status = 200;
+            tr.backoff_ms = 0;
+            tr.next_retry_at_ms = 0;
+            tr.reason = reason;
+            return tr;
+        }
+        if (force_abort || retry_count_ >= config_.max_retries) {
+            state_ = PairState::failed;
+            serving_locally_ = false;
+            phase_deadline_ms_ = 0;
+            tr.to = state_;
+            tr.action = PairActionKind::escalate_failed;
+            tr.http_status = 503;
+            tr.reason = reason;
+            return tr;
+        }
+        current_backoff_ms_ = compute_backoff_ms(retry_count_);
+        next_retry_at_ms_ = event.now_ms + current_backoff_ms_;
+        phase_deadline_ms_ = 0;
+        state_ = PairState::returning_503;
+        tr.to = state_;
+        tr.action = PairActionKind::return_503;
+        tr.http_status = 503;
+        tr.backoff_ms = current_backoff_ms_;
+        tr.next_retry_at_ms = next_retry_at_ms_;
+        tr.reason = reason;
+        return tr;
+    };
+
+    const std::uint32_t active_http = can_serve_requests() ? 200U : 503U;
+
     if (event.kind == PairEvent::Kind::manual_reset) {
         retry_count_ = 0;
         current_backoff_ms_ = 0;
-        if (state_ == PairState::failed || state_ == PairState::returning_503 ||
-            state_ == PairState::reconnecting || state_ == PairState::verifying_identity) {
-            state_ = PairState::returning_503;
-            next_retry_at_ms_ = event.now_ms;
+        if (state_ == PairState::local_fallback) {
+            // Never skip straight to Healthy with an unverified peer; reconnect & verify while serving locally.
+            serving_locally_ = true;
+            state_ = PairState::reconnecting;
+            next_retry_at_ms_ = 0;
+            phase_deadline_ms_ = event.now_ms + config_.reconnect_timeout_ms;
             tr.to = state_;
-            tr.action = PairActionKind::return_503;
-            tr.http_status = 503;
+            tr.action = PairActionKind::attempt_reconnect;
+            tr.http_status = 200;
             tr.attempt = 0;
-            tr.next_retry_at_ms = next_retry_at_ms_;
+            tr.next_retry_at_ms = 0;
             tr.backoff_ms = 0;
-            tr.reason = event.reason.empty() ? "manual reset; ready to reconnect" : event.reason;
+            tr.reason = event.reason.empty()
+                            ? "manual reset from LocalFallback; reconnecting while continuing locally"
+                            : event.reason;
             return tr;
         }
-        state_ = PairState::healthy;
-        next_retry_at_ms_ = 0;
+        if (state_ == PairState::healthy) {
+            serving_locally_ = false;
+            next_retry_at_ms_ = 0;
+            phase_deadline_ms_ = 0;
+            tr.to = PairState::healthy;
+            tr.action = PairActionKind::serve_sharded;
+            tr.http_status = 200;
+            tr.attempt = 0;
+            tr.next_retry_at_ms = 0;
+            tr.backoff_ms = 0;
+            tr.reason = event.reason.empty() ? "manual reset; already Healthy" : event.reason;
+            return tr;
+        }
+        if (config_.fits_locally) {
+            state_ = PairState::local_fallback;
+            serving_locally_ = true;
+            next_retry_at_ms_ = 0;
+            phase_deadline_ms_ = 0;
+            tr.to = state_;
+            tr.action = PairActionKind::serve_local_only;
+            tr.http_status = 200;
+            tr.attempt = 0;
+            tr.next_retry_at_ms = 0;
+            tr.backoff_ms = 0;
+            tr.reason = event.reason.empty()
+                            ? "manual reset; continuing locally until peer is verified"
+                            : event.reason;
+            return tr;
+        }
+        state_ = PairState::returning_503;
+        serving_locally_ = false;
+        next_retry_at_ms_ = event.now_ms;
+        phase_deadline_ms_ = 0;
         tr.to = state_;
-        tr.action = PairActionKind::serve_sharded;
-        tr.http_status = 200;
+        tr.action = PairActionKind::return_503;
+        tr.http_status = 503;
         tr.attempt = 0;
-        tr.next_retry_at_ms = 0;
+        tr.next_retry_at_ms = next_retry_at_ms_;
         tr.backoff_ms = 0;
-        tr.reason = event.reason.empty() ? "manual reset to Healthy" : event.reason;
+        tr.reason = event.reason.empty() ? "manual reset; ready to reconnect" : event.reason;
         return tr;
     }
 
@@ -107,8 +207,10 @@ PairTransition PairRecoveryStateMachine::on_event(const PairEvent& event) {
             retry_count_ = 0;
             if (config_.fits_locally) {
                 state_ = PairState::local_fallback;
+                serving_locally_ = true;
                 current_backoff_ms_ = 0;
                 next_retry_at_ms_ = 0;
+                phase_deadline_ms_ = 0;
                 tr.to = state_;
                 tr.action = PairActionKind::serve_local_only;
                 tr.http_status = 200;
@@ -119,8 +221,10 @@ PairTransition PairRecoveryStateMachine::on_event(const PairEvent& event) {
                                 : event.reason;
             } else {
                 state_ = PairState::returning_503;
+                serving_locally_ = false;
                 current_backoff_ms_ = compute_backoff_ms(0);
                 next_retry_at_ms_ = event.now_ms + current_backoff_ms_;
+                phase_deadline_ms_ = 0;
                 tr.to = state_;
                 tr.action = PairActionKind::return_503;
                 tr.http_status = 503;
@@ -139,14 +243,18 @@ PairTransition PairRecoveryStateMachine::on_event(const PairEvent& event) {
     case PairState::peer_lost:
         if (config_.fits_locally) {
             state_ = PairState::local_fallback;
+            serving_locally_ = true;
+            phase_deadline_ms_ = 0;
             tr.to = state_;
             tr.action = PairActionKind::serve_local_only;
             tr.http_status = 200;
             tr.reason = "model fits locally; continuing on single node";
         } else {
             state_ = PairState::returning_503;
+            serving_locally_ = false;
             current_backoff_ms_ = compute_backoff_ms(0);
             next_retry_at_ms_ = event.now_ms + current_backoff_ms_;
+            phase_deadline_ms_ = 0;
             tr.to = state_;
             tr.action = PairActionKind::return_503;
             tr.http_status = 503;
@@ -158,11 +266,13 @@ PairTransition PairRecoveryStateMachine::on_event(const PairEvent& event) {
 
     case PairState::local_fallback:
         if (event.kind == PairEvent::Kind::reconnect_transport_up) {
+            serving_locally_ = true;
             state_ = PairState::verifying_identity;
+            phase_deadline_ms_ = event.now_ms + config_.verify_timeout_ms;
             tr.to = state_;
             tr.action = PairActionKind::verify_identity;
-            tr.http_status = 503;
-            tr.reason = "peer returned during local fallback; verifying identity before rejoining";
+            tr.http_status = 200;
+            tr.reason = "peer returned during local fallback; verifying identity while serving locally";
             return tr;
         }
         tr.action = PairActionKind::serve_local_only;
@@ -173,6 +283,7 @@ PairTransition PairRecoveryStateMachine::on_event(const PairEvent& event) {
         if (event.kind == PairEvent::Kind::tick && event.now_ms >= next_retry_at_ms_) {
             if (retry_count_ >= config_.max_retries) {
                 state_ = PairState::failed;
+                phase_deadline_ms_ = 0;
                 tr.to = state_;
                 tr.action = PairActionKind::escalate_failed;
                 tr.http_status = 503;
@@ -181,6 +292,7 @@ PairTransition PairRecoveryStateMachine::on_event(const PairEvent& event) {
             }
             ++retry_count_;
             state_ = PairState::reconnecting;
+            phase_deadline_ms_ = event.now_ms + config_.reconnect_timeout_ms;
             tr.to = state_;
             tr.action = PairActionKind::attempt_reconnect;
             tr.http_status = 503;
@@ -195,61 +307,51 @@ PairTransition PairRecoveryStateMachine::on_event(const PairEvent& event) {
     case PairState::reconnecting:
         if (event.kind == PairEvent::Kind::reconnect_transport_up) {
             state_ = PairState::verifying_identity;
+            phase_deadline_ms_ = event.now_ms + config_.verify_timeout_ms;
             tr.to = state_;
             tr.action = PairActionKind::verify_identity;
-            tr.http_status = 503;
-            tr.reason = "transport connected; verifying peer identity";
+            tr.http_status = active_http;
+            tr.reason = config_.fits_locally && serving_locally_
+                            ? "transport connected; verifying peer identity while serving locally"
+                            : "transport connected; verifying peer identity";
             return tr;
         }
-        if (event.kind == PairEvent::Kind::reconnect_transport_failed) {
-            if (retry_count_ >= config_.max_retries) {
-                state_ = PairState::failed;
-                tr.to = state_;
-                tr.action = PairActionKind::escalate_failed;
-                tr.http_status = 503;
-                tr.reason = event.reason.empty()
-                                ? "max reconnect retries exhausted (" + std::to_string(config_.max_retries) + ")"
-                                : event.reason;
-                return tr;
-            }
-            current_backoff_ms_ = compute_backoff_ms(retry_count_);
-            next_retry_at_ms_ = event.now_ms + current_backoff_ms_;
-            state_ = PairState::returning_503;
-            tr.to = state_;
-            tr.action = PairActionKind::return_503;
-            tr.http_status = 503;
-            tr.backoff_ms = current_backoff_ms_;
-            tr.next_retry_at_ms = next_retry_at_ms_;
-            tr.reason = event.reason.empty() ? "reconnect attempt failed; backing off" : event.reason;
-            return tr;
+        if (event.kind == PairEvent::Kind::reconnect_transport_failed ||
+            event.kind == PairEvent::Kind::peer_lost) {
+            const std::string msg = event.reason.empty()
+                                        ? "reconnect attempt failed; backing off"
+                                        : event.reason;
+            return local_or_retry(msg, false);
         }
-        tr.action = PairActionKind::return_503;
-        tr.http_status = 503;
+        if (event.kind == PairEvent::Kind::tick && config_.reconnect_timeout_ms > 0 &&
+            event.now_ms >= phase_deadline_ms_) {
+            const std::string msg = event.reason.empty()
+                                        ? "reconnect attempt timed out"
+                                        : event.reason;
+            return local_or_retry(msg, false);
+        }
+        tr.action = (config_.fits_locally && serving_locally_)
+                        ? PairActionKind::serve_local_only
+                        : PairActionKind::return_503;
+        tr.http_status = active_http;
         return tr;
 
     case PairState::verifying_identity:
         if (event.kind == PairEvent::Kind::identity_received) {
             if (!event.identity.has_value()) {
-                state_ = PairState::failed;
-                tr.to = state_;
-                tr.action = PairActionKind::escalate_failed;
-                tr.http_status = 503;
-                tr.reason = "identity verification aborted: missing peer identity payload";
-                return tr;
+                return local_or_retry("identity verification aborted: missing peer identity payload",
+                                      true);
             }
             const std::string mismatch = verify_identity(config_, *event.identity);
             if (!mismatch.empty()) {
-                state_ = PairState::failed;
-                tr.to = state_;
-                tr.action = PairActionKind::escalate_failed;
-                tr.http_status = 503;
-                tr.reason = "identity verification aborted: " + mismatch;
-                return tr;
+                return local_or_retry("identity verification aborted: " + mismatch, true);
             }
             state_ = PairState::healthy;
+            serving_locally_ = false;
             retry_count_ = 0;
             current_backoff_ms_ = 0;
             next_retry_at_ms_ = 0;
+            phase_deadline_ms_ = 0;
             tr.to = state_;
             tr.action = PairActionKind::serve_sharded;
             tr.http_status = 200;
@@ -259,8 +361,24 @@ PairTransition PairRecoveryStateMachine::on_event(const PairEvent& event) {
             tr.reason = "peer identity verified; restored Healthy sharded state";
             return tr;
         }
-        tr.action = PairActionKind::return_503;
-        tr.http_status = 503;
+        if (event.kind == PairEvent::Kind::peer_lost ||
+            event.kind == PairEvent::Kind::reconnect_transport_failed) {
+            const std::string msg = event.reason.empty()
+                                        ? "peer lost during identity verification"
+                                        : event.reason;
+            return local_or_retry(msg, false);
+        }
+        if (event.kind == PairEvent::Kind::tick && config_.verify_timeout_ms > 0 &&
+            event.now_ms >= phase_deadline_ms_) {
+            const std::string msg = event.reason.empty()
+                                        ? "identity verification timed out"
+                                        : event.reason;
+            return local_or_retry(msg, false);
+        }
+        tr.action = (config_.fits_locally && serving_locally_)
+                        ? PairActionKind::serve_local_only
+                        : PairActionKind::return_503;
+        tr.http_status = active_http;
         return tr;
 
     case PairState::failed:

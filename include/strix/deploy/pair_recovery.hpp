@@ -49,6 +49,10 @@ struct PairRecoveryConfig {
     std::string expected_model_id;
     std::string local_instance_id;
     std::uint32_t expected_world_size = 2;
+    std::uint32_t local_rank = 0;
+    std::optional<std::uint32_t> expected_peer_rank = std::nullopt;
+    std::uint32_t reconnect_timeout_ms = 10000;
+    std::uint32_t verify_timeout_ms = 10000;
 };
 
 struct PairEvent {
@@ -89,12 +93,12 @@ public:
     [[nodiscard]] const PairRecoveryConfig& config() const noexcept { return config_; }
 
     [[nodiscard]] bool can_serve_requests() const noexcept {
-        return state_ == PairState::healthy || state_ == PairState::local_fallback;
+        return state_ == PairState::healthy || state_ == PairState::local_fallback ||
+               (config_.fits_locally && serving_locally_);
     }
 
     [[nodiscard]] bool should_return_503() const noexcept {
-        return state_ == PairState::returning_503 || state_ == PairState::reconnecting ||
-               state_ == PairState::verifying_identity || state_ == PairState::failed;
+        return !can_serve_requests();
     }
 
     [[nodiscard]] PairTransition on_event(const PairEvent& event);
@@ -109,7 +113,9 @@ private:
     PairState state_ = PairState::healthy;
     std::uint32_t retry_count_ = 0;
     std::uint64_t next_retry_at_ms_ = 0;
+    std::uint64_t phase_deadline_ms_ = 0;
     std::uint32_t current_backoff_ms_ = 0;
+    bool serving_locally_ = false;
 };
 
 } // namespace strix::deploy

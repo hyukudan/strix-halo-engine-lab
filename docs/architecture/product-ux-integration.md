@@ -120,8 +120,10 @@ Extends `GET /status` (served by both `ApiService` and `ReplicaProxy`) with opti
   "onboarding": {
     "first_run": false,
     "join_enabled": true,
-    "add_node_command": "strix join 7KQ4-M2XD",
+    "code_active": true,
     "code_expires_at": "2026-12-22T10:00:00Z"
   }
 }
 ```
+
+> **Security invariant:** `GET /status` never emits plaintext join codes. The one-time code is printed once by `strix cluster init` on the operator's terminal.
