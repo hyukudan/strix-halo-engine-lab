@@ -140,13 +140,15 @@ namespace {
 
 // Opt-in I4B64 (36B / 64 elems, exact for H=2688) vectorized pack + fused peer_order sum+add kernels.
 [[maybe_unused]] __global__ __launch_bounds__(256) void tp_pack_i4b64_kernel(
-    const float* __restrict__ src, void* __restrict__ dst, std::size_t elems) {
+    const float* __restrict__ src, void* __restrict__ dst, std::size_t elems,
+    unsigned* __restrict__ invalid_count) {
     using namespace strix::dist::block_partials;
     const auto thread = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const auto stride = static_cast<std::size_t>(gridDim.x) * blockDim.x / kPackets;
     const unsigned packet = threadIdx.x % kPackets;
     const auto count = blocks(elems);
     const bool aligned_src = (reinterpret_cast<std::uintptr_t>(src) & 15U) == 0U;
+    bool invalid_lane = false;
     for (std::size_t b = thread / kPackets; b < count; b += stride) {
         std::uint32_t words[kPacketValues], scale = 0U;
         const auto first = b * kValues + packet * kPacketValues;
@@ -165,7 +167,8 @@ namespace {
         #pragma unroll
         for (unsigned i = 0U; i < kPacketValues; ++i) {
             const auto mag = magnitude(words[i]);
-            if (mag < kInfinity && mag > scale) scale = mag;
+            if (mag >= kInfinity) invalid_lane = true;
+            else if (mag > scale) scale = mag;
         }
         #pragma unroll
         for (int step = static_cast<int>(kPackets) / 2; step != 0; step >>= 1) {
@@ -175,6 +178,9 @@ namespace {
         auto* block = static_cast<std::byte*>(dst) + b * kBlockBytes<4>;
         if (packet == 0U) write_word<kScaleBytes>(block, scale);
         pack_packet<4>(block + kScaleBytes + packet * kPacketBytes<4>, words, scale);
+    }
+    if (invalid_lane && invalid_count != nullptr) {
+        __hip_atomic_fetch_add(invalid_count, 1U, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
     }
 }
 
@@ -1286,7 +1292,13 @@ int main(int argc, char** argv) try {
         if (wire_override == "fp32" || wire_override == "f32") wire_mode = TpWireMode::fp32;
         else if (wire_override == "bf16") wire_mode = TpWireMode::bf16;
         else if (wire_override == "int8_g256" || wire_override == "int8") wire_mode = TpWireMode::int8_g256;
-        else if (wire_override == "i4b64" || wire_override == "int4") wire_mode = TpWireMode::i4b64;
+        else if (wire_override == "i4b64" || wire_override == "int4") {
+            if (!is_turbo) {
+                throw std::invalid_argument(
+                    "strix-hip-nemotron-cascade3: --wire-format i4b64 requires --profile turbo");
+            }
+            wire_mode = TpWireMode::i4b64;
+        }
         else throw std::invalid_argument("unknown --wire-format (expected fp32, bf16, int8_g256, or i4b64): " + wire_override);
     } else if (strix::pair::int8_g256_wire::int8_wire_enabled(is_turbo)) {
         wire_mode = TpWireMode::int8_g256;
@@ -1300,14 +1312,17 @@ int main(int argc, char** argv) try {
 
     void* d_wire_tx = nullptr;
     void* d_wire_rx = nullptr;
+    unsigned* d_i4b64_invalid = nullptr;
     struct WireBufGuard {
         void** tx = nullptr;
         void** rx = nullptr;
+        unsigned** i4b64_invalid = nullptr;
         ~WireBufGuard() noexcept {
             if (tx && *tx) (void)hipFree(*tx);
             if (rx && *rx) (void)hipFree(*rx);
+            if (i4b64_invalid && *i4b64_invalid) (void)hipFree(*i4b64_invalid);
         }
-    } wire_guard{&d_wire_tx, &d_wire_rx};
+    } wire_guard{&d_wire_tx, &d_wire_rx, &d_i4b64_invalid};
 
 #if !defined(STRIX_C3_MOCK_HIP)
     std::unique_ptr<strix::dist::Communicator> comm;
@@ -1347,7 +1362,10 @@ int main(int argc, char** argv) try {
             std::max<std::size_t>(wire_bytes_for(max_elems), static_cast<std::size_t>(cfg.vocab / 2U) * sizeof(float));
         if (hipSetDevice(opts.device_index) != hipSuccess ||
             hipMalloc(&d_wire_rx, max_wire_bytes) != hipSuccess ||
-            (wire_mode != TpWireMode::fp32 && hipMalloc(&d_wire_tx, max_wire_bytes) != hipSuccess)) {
+            (wire_mode != TpWireMode::fp32 && hipMalloc(&d_wire_tx, max_wire_bytes) != hipSuccess) ||
+            (wire_mode == TpWireMode::i4b64 &&
+             (hipMalloc(reinterpret_cast<void**>(&d_i4b64_invalid), sizeof(unsigned)) != hipSuccess ||
+              hipMemset(d_i4b64_invalid, 0, sizeof(unsigned)) != hipSuccess))) {
             throw std::runtime_error("strix-hip-nemotron-cascade3: failed to allocate TP2 wire buffers");
         }
         strix::dist::PairOptions po{};
@@ -1470,7 +1488,7 @@ int main(int argc, char** argv) try {
             }
         };
 
-        auto run_exchange_and_pack = [&comm, d_wire_tx, d_wire_rx, wire_mode, wire_bytes_for,
+        auto run_exchange_and_pack = [&comm, d_wire_tx, d_wire_rx, d_i4b64_invalid, wire_mode, wire_bytes_for,
                                       exchange_direct_subchunked, ar_breakdown, ar_bd](
                                          float* local_partial, std::size_t count, std::size_t next_count,
                                          hipStream_t stream, std::uint32_t layer_idx, std::uint32_t tag_kind) -> const void* {
@@ -1521,10 +1539,27 @@ int main(int argc, char** argv) try {
             const std::size_t total_blocks = strix::dist::block_partials::blocks(count);
             const std::uint32_t blocks =
                 static_cast<std::uint32_t>(std::clamp<std::size_t>((total_blocks * 16U + 255U) / 256U, 1U, 512U));
+            if (const hipError_t err = hipMemsetAsync(d_i4b64_invalid, 0, sizeof(unsigned), stream); err != hipSuccess) {
+                throw std::runtime_error(std::string("i4b64 invalid counter reset: ") + hipGetErrorString(err));
+            }
             hipLaunchKernelGGL(tp_pack_i4b64_kernel, dim3(blocks), dim3(256U), 0, stream,
-                               local_partial, d_wire_tx, count);
+                               local_partial, d_wire_tx, count, d_i4b64_invalid);
             if (const hipError_t err = hipGetLastError(); err != hipSuccess) {
                 throw std::runtime_error(std::string("tp_pack_i4b64_kernel: ") + hipGetErrorString(err));
+            }
+            unsigned invalid_count = 0U;
+            if (const hipError_t err =
+                    hipMemcpyAsync(&invalid_count, d_i4b64_invalid, sizeof(unsigned), hipMemcpyDeviceToHost, stream);
+                err != hipSuccess) {
+                throw std::runtime_error(std::string("i4b64 invalid counter copy: ") + hipGetErrorString(err));
+            }
+            if (const hipError_t err = hipStreamSynchronize(stream); err != hipSuccess) {
+                throw std::runtime_error(std::string("i4b64 invalid counter sync: ") + hipGetErrorString(err));
+            }
+            if (invalid_count != 0U) {
+                throw std::runtime_error(
+                    "strix-hip-nemotron-cascade3: tp_pack_i4b64_kernel encountered " +
+                    std::to_string(invalid_count) + " non-finite (NaN/Inf) lane(s)");
             }
             if (ar_breakdown) (void)hipEventRecord(ar_bd->e1, stream);
             exchange_direct_subchunked(stream, d_wire_tx, d_wire_rx, bytes, next_bytes,
