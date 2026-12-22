@@ -5454,7 +5454,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     }
                 }
             }
-            if ((native_union || publish_routes) && !split && no) {
+            if (((native_union && !split) || publish_routes) && no) {
                 if (!route_fence.ready) {
                     check(hipHostMalloc(reinterpret_cast<void**>(&route_fence.ids), std::size_t{T} * K * sizeof(unsigned),
                                         hipHostMallocDefault), "route staging");
@@ -5753,14 +5753,33 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         return;
                     }
                     const auto n = std::size_t{rows} * K;
+                    const auto a_n = std::size_t{a.rows} * K;
+                    const auto b_n = std::size_t{b.rows} * K;
                     std::vector<unsigned> ids;
                     if (publish_routes && !split) {
                         const auto published = route_fence.join(n);
                         ids.assign(published.begin(), published.end());
-                    } else if (a.rows) ids = download(a.ids, std::size_t{a.rows} * K, st);
-                    if (b.rows) {
-                        const auto more = download(b.ids, std::size_t{b.rows} * K, st);
-                        ids.insert(ids.end(), more.begin(), more.end());
+                    } else if (publish_routes && split && n <= std::size_t{T} * K) {
+                        if (a_n) {
+                            if (!route_fence.ready) {
+                                check(hipHostMalloc(reinterpret_cast<void**>(&route_fence.ids), std::size_t{T} * K * sizeof(unsigned),
+                                                    hipHostMallocDefault), "route staging");
+                                check(hipEventCreateWithFlags(&route_fence.ready, hipEventDisableTiming), "route event");
+                            }
+                            check(hipMemcpyAsync(route_fence.ids + b_n, a.ids, a_n * sizeof(unsigned),
+                                                 hipMemcpyDeviceToHost, st), "route copy");
+                            check(hipEventRecord(route_fence.ready, st), "route publication");
+                        }
+                        const auto published = route_fence.join(n);
+                        ids.reserve(n);
+                        if (a_n) ids.insert(ids.end(), published.begin() + b_n, published.end());
+                        if (b_n) ids.insert(ids.end(), published.begin(), published.begin() + b_n);
+                    } else {
+                        if (a.rows) ids = download(a.ids, a_n, st);
+                        if (b.rows) {
+                            const auto more = download(b.ids, b_n, st);
+                            ids.insert(ids.end(), more.begin(), more.end());
+                        }
                     }
                     const unsigned first = m.distributed() ? m.expert_first : 0U;
                     // Reuse the normal raw arena for the first window. Only

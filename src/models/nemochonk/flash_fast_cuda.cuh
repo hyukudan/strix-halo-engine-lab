@@ -1505,6 +1505,78 @@ __global__ void dsa_attend_causal_batch_kernel(const std::uint8_t *__restrict__ 
     }
 }
 
+// Fixed-shared-memory tiled online-softmax causal attention for long contexts (smem > 48 KiB).
+// Uses only kTile floats of static shared memory (1 KiB), avoiding dynamic smem launch failures past ~57K tokens.
+__global__ void dsa_attend_causal_batch_online_kernel(const std::uint8_t *__restrict__ kv,
+                                                      const float *__restrict__ kv_scales,
+                                                      const float *__restrict__ plain,
+                                                      const float *__restrict__ q_all,
+                                                      float *__restrict__ out_all,
+                                                      unsigned start_pos, unsigned T) {
+    constexpr unsigned kTile = 256U;
+    const unsigned h = blockIdx.x;
+    const unsigned t = blockIdx.y;
+    const unsigned n = start_pos + t + 1U;
+    const unsigned tid = threadIdx.x;
+    const float *q = q_all + (std::size_t(t) * kDsaHeads + h) * kDsaDim;
+    float *out = out_all + (std::size_t(t) * kDsaHeads + h) * kDsaDim;
+
+    __shared__ float scores[kTile];
+    const float inv_sqrt_d = 1.0f / sqrtf(float(kDsaDim));
+    float running_max = -INFINITY;
+    float running_sum = 0.0f;
+    float acc = 0.0f;
+
+    for (unsigned base = 0U; base < n; base += kTile) {
+        const unsigned cnt = min(kTile, n - base);
+        if (tid < cnt) {
+            const unsigned p = base + tid;
+            float a = 0.0f;
+            if (plain) {
+                const float *kp = plain + std::size_t(p) * 2U * kDsaDim;
+                for (unsigned i = 0; i < kDsaDim; ++i)
+                    a += q[i] * kp[i];
+            } else {
+                const std::uint8_t *kp = kv + std::size_t(p) * 2U * kDsaDim;
+                const float sc0 = kv_scales[std::size_t(p) * 4U];
+                const float sc1 = kv_scales[std::size_t(p) * 4U + 1U];
+                for (unsigned i = 0; i < 128U; ++i)
+                    a += q[i] * sf::e4m3(kp[i]) * sc0;
+                for (unsigned i = 128U; i < kDsaDim; ++i)
+                    a += q[i] * sf::e4m3(kp[i]) * sc1;
+            }
+            scores[tid] = a * inv_sqrt_d;
+        }
+        __syncthreads();
+        if (tid < kDsaDim) {
+            float tile_max = running_max;
+            for (unsigned j = 0; j < cnt; ++j)
+                tile_max = fmaxf(tile_max, scores[j]);
+            const float rescale = (running_max == -INFINITY) ? 0.0f : expf(running_max - tile_max);
+            float tile_sum = running_sum * rescale;
+            float tile_acc = acc * rescale;
+            for (unsigned j = 0; j < cnt; ++j) {
+                const unsigned p = base + j;
+                const float w = expf(scores[j] - tile_max);
+                tile_sum += w;
+                float v;
+                if (plain)
+                    v = plain[(std::size_t(p) * 2U + 1U) * kDsaDim + tid];
+                else
+                    v = sf::e4m3(kv[(std::size_t(p) * 2U + 1U) * kDsaDim + tid]) *
+                        kv_scales[std::size_t(p) * 4U + 2U + (tid >> 7)];
+                tile_acc += w * v;
+            }
+            running_max = tile_max;
+            running_sum = tile_sum;
+            acc = tile_acc;
+        }
+        __syncthreads();
+    }
+    if (tid < kDsaDim)
+        out[tid] = acc / running_sum;
+}
+
 __global__ void dsa_attend_selected_kernel(const std::uint8_t *__restrict__ kv,
                                            const float *__restrict__ kv_scales,
                                            const unsigned *__restrict__ ids,
@@ -2989,8 +3061,14 @@ class FlashFastCudaRunner {
                     nullptr, nullptr, d.plain.ptr, d_q_.ptr, d_att_out_.ptr, d.used, T, n_end);
             } else {
                 const dim3 grid(kDsaHeads, T);
-                dsa_attend_causal_batch_kernel<<<grid, 256, std::size_t(n_end) * sizeof(float), stream_>>>(
-                    nullptr, nullptr, d.plain.ptr, d_q_.ptr, d_att_out_.ptr, d.used, T);
+                const std::size_t smem = std::size_t(n_end) * sizeof(float);
+                if (smem <= (48ULL << 10)) {
+                    dsa_attend_causal_batch_kernel<<<grid, 256, smem, stream_>>>(
+                        nullptr, nullptr, d.plain.ptr, d_q_.ptr, d_att_out_.ptr, d.used, T);
+                } else {
+                    dsa_attend_causal_batch_online_kernel<<<grid, 256, 0, stream_>>>(
+                        nullptr, nullptr, d.plain.ptr, d_q_.ptr, d_att_out_.ptr, d.used, T);
+                }
             }
         }
         d.used += T;
