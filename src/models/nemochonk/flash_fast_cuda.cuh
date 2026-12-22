@@ -1996,8 +1996,14 @@ __global__ void ts_residency_mask_kernel(ts_dg_device_view view,
                                          uint32_t *__restrict__ mask_out) {
     const unsigned eid = threadIdx.x; // 0..511
     unsigned bit = 0U;
-    if (eid >= first_u && (eid - first_u) < unit_count) {
-        bit = (ts_dg_slot(&view, gated_layer, int32_t(eid - first_u)) >= 0) ? 1U : 0U;
+    if (eid >= first_u && (eid - first_u) < unit_count &&
+        *(volatile const uint32_t *)view.abort == 0U) {
+        const uint32_t b = view.unit_base[gated_layer];
+        const uint32_t id = eid - first_u;
+        if (id < view.unit_base[gated_layer + 1U] - b) {
+            const int32_t s = ((volatile const int32_t *)view.slot_of)[b + id];
+            bit = (s >= 0 && uint32_t(s) < view.slots && uint32_t(s) != view.guard_slot) ? 1U : 0U;
+        }
     }
     const uint32_t word = __ballot_sync(0xffffffffU, bit != 0U);
     if ((eid & 31U) == 0U)
