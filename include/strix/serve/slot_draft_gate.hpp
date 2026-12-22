@@ -31,6 +31,10 @@ enum class SlotDraftSource : std::uint8_t {
 struct SlotDraftSourceStats {
     double ewma = 0.0;
     std::uint32_t observations = 0U;
+    // Optional EcoSpec/Cascade expected accepted draft prefix length (tokens/round).
+    // When <= 0 or non-finite, callers fall back to legacy 1-token acceptance credit (`ewma`).
+    double expected_prefix_tokens = 0.0;
+    std::uint32_t prefix_observations = 0U;
 
     void observe(bool first_hit, double ewma_alpha) noexcept {
         const double sample = first_hit ? 1.0 : 0.0;
@@ -41,6 +45,18 @@ struct SlotDraftSourceStats {
             : std::max(alpha, 1.0 / std::min(static_cast<double>(observations + 1U), ramp));
         ewma = observations == 0U ? sample : ewma + weight * (sample - ewma);
         if (observations < std::numeric_limits<std::uint32_t>::max()) ++observations;
+    }
+
+    void observe_prefix(double accepted_tokens, double ewma_alpha) noexcept {
+        const double sample = (std::isfinite(accepted_tokens) && accepted_tokens > 0.0) ? accepted_tokens : 0.0;
+        const double alpha = std::isfinite(ewma_alpha) ? std::clamp(ewma_alpha, 0.01, 1.0) : 0.20;
+        const double ramp = std::max(1.0, std::round(1.0 / alpha));
+        const double weight = prefix_observations == 0U
+            ? 1.0
+            : std::max(alpha, 1.0 / std::min(static_cast<double>(prefix_observations + 1U), ramp));
+        expected_prefix_tokens =
+            prefix_observations == 0U ? sample : expected_prefix_tokens + weight * (sample - expected_prefix_tokens);
+        if (prefix_observations < std::numeric_limits<std::uint32_t>::max()) ++prefix_observations;
     }
 };
 
@@ -82,6 +98,8 @@ struct SlotDraftGateConfig {
 struct SlotDraftGateState {
     double ewma = 0.0;
     std::uint32_t observations = 0U;
+    double expected_prefix_tokens = 0.0;
+    std::uint32_t prefix_observations = 0U;
     std::uint32_t gated_rounds = 0U;
     std::uint32_t next_reprobe = 0U;
     bool last_was_reprobe = false;
@@ -100,6 +118,38 @@ struct SlotDraftGateState {
 
     [[nodiscard]] double ewma_for(SlotDraftSource src, const SlotDraftGateConfig& cfg) const noexcept {
         return cfg.source_aware ? source_stats(src).ewma : ewma;
+    }
+
+    [[nodiscard]] double expected_tokens() const noexcept {
+        if (std::isfinite(expected_prefix_tokens) && expected_prefix_tokens > 0.0) return expected_prefix_tokens;
+        return (std::isfinite(ewma) && ewma >= 0.0) ? ewma : 0.0;
+    }
+
+    [[nodiscard]] double expected_tokens_for(SlotDraftSource src, const SlotDraftGateConfig& cfg) const noexcept {
+        if (!cfg.source_aware) return expected_tokens();
+        const auto& s = source_stats(src);
+        if (std::isfinite(s.expected_prefix_tokens) && s.expected_prefix_tokens > 0.0) return s.expected_prefix_tokens;
+        return (std::isfinite(s.ewma) && s.ewma >= 0.0) ? s.ewma : 0.0;
+    }
+
+    void observe_prefix(double accepted_tokens, const SlotDraftGateConfig& cfg) noexcept {
+        const double sample = (std::isfinite(accepted_tokens) && accepted_tokens > 0.0) ? accepted_tokens : 0.0;
+        const double alpha = std::isfinite(cfg.ewma_alpha) ? std::clamp(cfg.ewma_alpha, 0.01, 1.0) : 0.20;
+        const double ramp = std::max(1.0, std::round(1.0 / alpha));
+        const double weight = prefix_observations == 0U
+            ? 1.0
+            : std::max(alpha, 1.0 / std::min(static_cast<double>(prefix_observations + 1U), ramp));
+        expected_prefix_tokens =
+            prefix_observations == 0U ? sample : expected_prefix_tokens + weight * (sample - expected_prefix_tokens);
+        if (prefix_observations < std::numeric_limits<std::uint32_t>::max()) ++prefix_observations;
+    }
+
+    void observe_prefix(double accepted_tokens, const SlotDraftGateConfig& cfg, SlotDraftSource src) noexcept {
+        if (!cfg.source_aware) {
+            observe_prefix(accepted_tokens, cfg);
+            return;
+        }
+        source_stats(src).observe_prefix(accepted_tokens, cfg.ewma_alpha);
     }
 
     void observe(bool first_hit, const SlotDraftGateConfig& cfg) noexcept {
@@ -183,6 +233,17 @@ struct SlotDraftGatePrice {
     [[nodiscard]] double marginal_threshold(std::uint32_t lanes, double margin = 0.0) const noexcept {
         return marginal_threshold(lanes, margin, SlotDraftSource::device_draft);
     }
+
+    // EcoSpec/Cascade speculation utility: expected accepted tokens per unit marginal row cost.
+    // Returns +inf when expected_accepted_tokens > 0 and marginal_row_cost == 0, or 0 for invalid inputs.
+    [[nodiscard]] double speculation_utility(double expected_accepted_tokens,
+                                             SlotDraftSource src) const noexcept {
+        if (!valid() || !std::isfinite(expected_accepted_tokens) || expected_accepted_tokens <= 0.0) return 0.0;
+        const double marginal = marginal_row_cost(src);
+        if (!std::isfinite(marginal) || marginal < 0.0) return 0.0;
+        if (marginal == 0.0) return std::numeric_limits<double>::infinity();
+        return expected_accepted_tokens / marginal;
+    }
 };
 
 struct SlotDraftGateResult {
@@ -254,25 +315,26 @@ public:
                     ++result.warmup;
                     continue;
                 }
-                settled_.push_back({k, st.ewma});
+                settled_.push_back({k, st.expected_tokens()});
             }
             if (settled_.empty()) return result;
 
             std::sort(settled_.begin(), settled_.end(), [](const Entry& a, const Entry& b) {
-                return a.ewma != b.ewma ? a.ewma > b.ewma : a.index < b.index;
+                return a.credit != b.credit ? a.credit > b.credit : a.index < b.index;
             });
 
             const double plain_rate = static_cast<double>(lanes) / price.plain_cost;
             const double required_rate = plain_rate * (1.0 + std::max(0.0, cfg.margin));
+            if (!std::isfinite(plain_rate) || !std::isfinite(required_rate)) return result;
             const double marginal_row = price.extra_row_cost + price.draft_slot_cost;
             double best_rate = required_rate;
             std::size_t best_m = 0U;
             double acc_sum = 0.0;
             for (std::size_t m = 1U; m <= settled_.size(); ++m) {
-                acc_sum += settled_[m - 1U].ewma;
+                acc_sum += settled_[m - 1U].credit;
                 const double tokens = static_cast<double>(lanes) + acc_sum;
                 const double cost = price.plain_cost + price.draft_fixed_cost + static_cast<double>(m) * marginal_row;
-                if (!(cost > 0.0)) continue;
+                if (!(cost > 0.0) || !std::isfinite(cost) || !std::isfinite(tokens)) continue;
                 const double rate = tokens / cost;
                 if (rate > best_rate) {
                     best_rate = rate;
@@ -333,20 +395,21 @@ public:
                 ++result.warmup;
                 continue;
             }
-            const Entry e{k, st.ewma_for(src, cfg)};
+            const Entry e{k, st.expected_tokens_for(src, cfg)};
             if (src == SlotDraftSource::lookup) lookup_settled_.push_back(e);
             else device_settled_.push_back(e);
         }
         if (lookup_settled_.empty() && device_settled_.empty()) return result;
 
-        const auto by_ewma_desc = [](const Entry& a, const Entry& b) {
-            return a.ewma != b.ewma ? a.ewma > b.ewma : a.index < b.index;
+        const auto by_credit_desc = [](const Entry& a, const Entry& b) {
+            return a.credit != b.credit ? a.credit > b.credit : a.index < b.index;
         };
-        std::sort(lookup_settled_.begin(), lookup_settled_.end(), by_ewma_desc);
-        std::sort(device_settled_.begin(), device_settled_.end(), by_ewma_desc);
+        std::sort(lookup_settled_.begin(), lookup_settled_.end(), by_credit_desc);
+        std::sort(device_settled_.begin(), device_settled_.end(), by_credit_desc);
 
         const double plain_rate = static_cast<double>(lanes) / price.plain_cost;
         const double required_rate = plain_rate * (1.0 + std::max(0.0, cfg.margin));
+        if (!std::isfinite(plain_rate) || !std::isfinite(required_rate)) return result;
         const double lookup_row = price.marginal_row_cost(SlotDraftSource::lookup);
         const double device_row = price.marginal_row_cost(SlotDraftSource::device_draft);
         const double device_fixed = price.fixed_draft_cost(SlotDraftSource::device_draft);
@@ -356,10 +419,10 @@ public:
         std::size_t best_md = 0U;
         double acc_l = 0.0;
         for (std::size_t ml = 0U; ml <= lookup_settled_.size(); ++ml) {
-            if (ml > 0U) acc_l += lookup_settled_[ml - 1U].ewma;
+            if (ml > 0U) acc_l += lookup_settled_[ml - 1U].credit;
             const double base_tokens = static_cast<double>(lanes) + acc_l;
             const double base_cost = price.plain_cost + static_cast<double>(ml) * lookup_row;
-            if (ml > 0U && base_cost > 0.0) {
+            if (ml > 0U && base_cost > 0.0 && std::isfinite(base_cost) && std::isfinite(base_tokens)) {
                 const double rate = base_tokens / base_cost;
                 if (rate > best_rate) {
                     best_rate = rate;
@@ -369,10 +432,10 @@ public:
             }
             double acc_d = 0.0;
             for (std::size_t md = 1U; md <= device_settled_.size(); ++md) {
-                acc_d += device_settled_[md - 1U].ewma;
+                acc_d += device_settled_[md - 1U].credit;
                 const double tokens = base_tokens + acc_d;
                 const double cost = base_cost + device_fixed + static_cast<double>(md) * device_row;
-                if (!(cost > 0.0)) continue;
+                if (!(cost > 0.0) || !std::isfinite(cost) || !std::isfinite(tokens)) continue;
                 const double rate = tokens / cost;
                 if (rate > best_rate) {
                     best_rate = rate;
@@ -428,7 +491,7 @@ public:
 private:
     struct Entry {
         std::size_t index = 0U;
-        double ewma = 0.0;
+        double credit = 0.0;
     };
     std::vector<Entry> settled_;
     std::vector<Entry> lookup_settled_;
