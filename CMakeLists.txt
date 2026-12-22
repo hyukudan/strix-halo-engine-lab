@@ -3645,6 +3645,13 @@ if(BUILD_TESTING)
     target_compile_features(strix-pair-int8-g256-wire-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-pair-int8-g256-wire-tests)
     add_test(NAME strix-pair-int8-g256-wire-tests COMMAND strix-pair-int8-g256-wire-tests)
+    add_executable(strix-prefill-join-host-tests tests/prefill_join_host_tests.cpp)
+    target_include_directories(strix-prefill-join-host-tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_features(strix-prefill-join-host-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-prefill-join-host-tests)
+    add_test(NAME strix-prefill-join-host-tests COMMAND strix-prefill-join-host-tests)
     add_executable(strix-spec-mtp-chain-tests tests/spec_mtp_chain_tests.cpp)
     target_link_libraries(strix-spec-mtp-chain-tests PRIVATE strix_spec)
     strix_target_warnings(strix-spec-mtp-chain-tests)
