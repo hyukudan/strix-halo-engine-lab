@@ -75,7 +75,10 @@ int main() try {
     require(classify_link(layout2bq, false).key() == "usb4-host-2x1x40");
     require(classify_link(layout2bq, true).key() == "usb4-host-2x1x40+direct");
     require(classify_link(std::vector<Stream>{{"a", 40.0}, {"a", 40.0}, {"b", 40.0}}, false).key() == "unknown");  // uneven
-    require(classify_link(std::vector<Stream>{{"a", 40.0}, {"b", 20.0}}, false).key() == "unknown");               // mixed rate
+    const auto mixed = classify_link(std::vector<Stream>{{"a", 40.0}, {"b", 20.0}}, false);
+    require(mixed.key() == "unknown" && !mixed.known());                                // mixed rate stays unqualified
+    require(mixed.cable_gbps == std::vector<unsigned>({20U, 40U}));
+    require(mixed.describe() == "unknown (mixed-rate 20+40 Gb/s, 1 stream/cable)");
     require(classify_link(std::vector<Stream>{{"", 40.0}, {"b", 40.0}}, false).key() == "unknown");                // no XDomain
     require(classify_link(std::vector<Stream>{}, false).key() == "unknown");
     constexpr std::string_view measured[] = {"usb4-host-2x2x40", "usb4-host-2x1x40"};

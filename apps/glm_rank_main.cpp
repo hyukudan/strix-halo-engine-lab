@@ -463,6 +463,7 @@ int main(int argc, char** argv) {
         std::shared_ptr<strix::glm::xfer::XferExchange> xfer_exchange;
         bool turbo_prefill_pair = false, measured_prefill_pair = false;
         std::string_view pair_link = rd::kMeasuredPrefillLayouts[0];  // the negotiated layout (execution key)
+        std::string pair_link_desc;                                  // diagnostic link description (may include mixed rates)
         // The promotion scope (device product, pack content identity, route, ranks): read once, only when this run
         // spells the promotion key (a sealed pf_wmma row or STRIX_PROMOTION_KEY=1).
         const bool promotion_wanted = rd::promotion_key_wanted(rd::process_env());
@@ -481,6 +482,7 @@ int main(int argc, char** argv) {
             // the DS/MiniMax 'hp' host path (STRIX_DIST_CRC_PARALLEL / HOST_CRC_OVERLAP / HOST_CHUNK_BYTES) is set by rank_defaults
             (void)::setenv("STRIX_DIST_WAIT_TIMEOUT_MS", "600000", 0);
             auto opened = strix::dist::open_pair(transport_spec, opt.rank);
+            pair_link_desc = opened.link_layout.describe();
             pair_link = rd::prefill_link(opened.link_layout);
             measured_prefill_pair = rd::ordinary_lossy_prefill(request, eff) &&
                 rd::measured_prefill_pair(opened.link_layout) && !deployment.plan;
@@ -495,6 +497,7 @@ int main(int argc, char** argv) {
             turbo_prefill_pair = rd::agree_glm_pair(*transport, opt, eff, false, opened.direct != nullptr,
                 strix::dist::all_transport_capabilities, prompt_and_decode, 0U, turbo_prefill_pair,
                 &promotion, pair_link);
+            rd::disable_profile_wire_on_exact_fallback(opt.rank, eff, turbo_prefill_pair, strix::glm::pf::wmma_x::enabled());
             if (!receipt.empty()) std::printf("transport: %s\n", receipt.c_str());
             if (xch_kind == "xfer") {  // the module owns the transport; no Communicator (Options::external_exchange)
                 if (opt.spec) throw std::invalid_argument("--xch xfer has no speculative merge yet: use --xch comm with --spec 1");
@@ -1169,7 +1172,7 @@ int main(int argc, char** argv) {
             }
             const bool turbo = rd::select_prefill_wmma(request, eff, rd::process_env(), work);
             if (rd::ordinary_lossy_prefill(request, eff) && !strix::glm::pf::wmma_x::enabled())
-                rd::report_prefill_wmma(opt.rank, request, eff, rd::process_env(), work, turbo);
+                rd::report_prefill_wmma(opt.rank, request, eff, rd::process_env(), work, turbo, pair_link_desc);
             const auto t0 = Clock::now();
             auto& control = decode_control;
             sp::Seed seed;
@@ -1271,12 +1274,18 @@ int main(int argc, char** argv) {
                 const auto whc = strix::glm::pf::hc_wmma::calls.exchange(0);
                 const auto whb = strix::glm::pf::hc_wmma::bank_calls.exchange(0);
                 // The wire policy composes with the arithmetic identity (it never replaces it).
-                std::printf("rank %u prefill identity %s%s (STRIX_GLM_PF_WMMA=%s, prefill %s, wmma calls dense %llu moe %llu)",
+                const char* wire_id = eff.wire_int8_on
+                    ? " + glm-pf-wire-i8b64-maxabs-v1 TURBO (INT8 layer AG/RS wire)"
+                    : eff.wire_bf16_on
+                    ? " + glm-pf-wire-bf16-v1 FAST (BF16 layer AG/RS wire)"
+                    : "";
+                const char* wire_name = eff.wire_int8_on ? "int8" : eff.wire_bf16_on ? "bf16" : "fp32";
+                std::printf("rank %u prefill identity %s%s (STRIX_GLM_PF_WMMA=%s, prefill %s, wire %s, wmma calls dense %llu moe %llu)",
                             opt.rank, eng.model_fast_i4() ? "glm-fast-i4 FAST (routed W4A4 g64)" :
                             wd + wmo ? (turbo && request.product.profile == strix::profile::Name::turbo ? "glm-pf-wmma-x TURBO" : wq ? "glm-pf-wmma-x+iu4 FAST" : "glm-pf-wmma-x FAST") :
                             whc ? rd::kHcWmmaIdentity.data() : prefill_mode == "wmma" ? "prefill-wmma route" : "exact",
-                            eff.wire_bf16_on ? " + glm-pf-wire-bf16-v1 FAST (BF16 layer AG/RS wire)" : "",
-                            wm ? wm : "unset", prefill_mode.c_str(), static_cast<unsigned long long>(wd), static_cast<unsigned long long>(wmo));
+                            wire_id, wm ? wm : "unset", prefill_mode.c_str(), wire_name,
+                            static_cast<unsigned long long>(wd), static_cast<unsigned long long>(wmo));
                 if (wq) std::printf(" iu4 moe %llu", static_cast<unsigned long long>(wq));  // STRIX_GLM_PF_IU4=1 only
                 if (whc) std::printf(" mHC WMMA calls %llu", static_cast<unsigned long long>(whc));
                 if (whb) std::printf(" resident fp16 %llu", static_cast<unsigned long long>(whb));  // STRIX_GLM_PF_HC_BANK=1

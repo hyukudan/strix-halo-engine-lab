@@ -858,7 +858,6 @@ inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& 
     const char* const raw_i8_pf = env(strix::xport::kInt8WireEnv);
     const bool i8_pf_set = raw_i8_pf != nullptr && *raw_i8_pf != '\0';
     const bool i8_pf_on = i8_pf_set && std::string_view(raw_i8_pf) == "1";
-    const bool i8_pf_off = i8_pf_set && std::string_view(raw_i8_pf) == "0";
     if (i8_pf_on) {
         if (!wire_route)
             throw std::invalid_argument(
@@ -885,11 +884,6 @@ inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& 
         }
     } else if (e.baseline) {
         e.wire_bf16_source = "baseline";
-    } else if (e.product && e.product->profile == strix::profile::Name::turbo && !i8_pf_off && wire_route &&
-               e.decode_xch.value == "xfer") {
-        e.wire_int8_on = e.wire_int8_profile = true;
-        e.wire_bf16_source = "profile";
-        e.wire_bf16_qualification = "turbo-default-int8";
     } else if (e.product) {
         for (auto& entry : e.product->entries) {
             using strix::profile::Status;

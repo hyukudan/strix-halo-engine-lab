@@ -1553,11 +1553,13 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
         std::unique_ptr<strix::dist::Communicator> comm;
         bool turbo_prefill_device = false;
         std::string_view pair_link = rd::kMeasuredPrefillLayouts[0];  // the negotiated layout (execution key)
+        std::string pair_link_desc;                                  // diagnostic link description (may include mixed rates)
         if (opt.world == 2) {
             if (transport_spec.empty()) throw std::invalid_argument("--world 2 needs --transport");
             (void)::setenv("STRIX_DIST_USB4_TIMEOUT_MS", "600000", 0);
             (void)::setenv("STRIX_DIST_WAIT_TIMEOUT_MS", "600000", 0);
             auto opened = strix::dist::open_pair(transport_spec, opt.rank);
+            pair_link_desc = opened.link_layout.describe();
             pair_link = rd::prefill_link(opened.link_layout);
             turbo_prefill_device = rd::ordinary_lossy_prefill(request, eff) && rd::measured_prefill_pair(opened.link_layout);
             auto transport = std::move(opened.host);
@@ -1575,6 +1577,7 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
                 (std::uint64_t{mtp_cycles} << 32U);
             turbo_prefill_device = rd::agree_glm_pair(*transport, opt, eff, true, opened.direct != nullptr,
                 strix::dist::all_transport_capabilities, 0U, serving_contract, turbo_prefill_device);
+            rd::disable_profile_wire_on_exact_fallback(opt.rank, eff, turbo_prefill_device, strix::glm::pf::wmma_x::enabled());
             if (!receipt.empty()) std::printf("transport: %s\n", receipt.c_str());
             comm = strix::glm::rank_transport::make_communicator(opt.rank, std::move(transport), std::move(opened.direct), opt.exchange_rows);
             std::printf("connected: rank %u transport %s %.1f s\n", opt.rank, comm->transport_name().c_str(),
@@ -1760,7 +1763,7 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
                                                          rows != 0U ? std::min(rows, opt.max_rows) : opt.max_rows,
                                                          generated, rd::routed_prefill_scratch(), pair_link, promotion, lanes);
                 const bool selected = rd::select_prefill_wmma(request, eff, rd::process_env(), work);
-                rd::report_prefill_wmma(opt.rank, request, eff, rd::process_env(), work, selected);
+                rd::report_prefill_wmma(opt.rank, request, eff, rd::process_env(), work, selected, pair_link_desc);
                 return selected;
             };
         }
