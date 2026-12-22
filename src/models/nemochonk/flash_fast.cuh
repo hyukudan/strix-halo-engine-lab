@@ -2639,7 +2639,9 @@ class FlashFastRunner {
     //     switch only handles planar_group_body<1..8>
     //   - ms_bm_slot() / g_ms_*_ arrays: only sized for BM in {2,3,4,6,8}
     //   - matmat_iu4_g64_soa_{gdp6,pair,attn4} and lm_head_argmax_iu4_g64_soa_batch: BM<=8
+public:
     static constexpr unsigned max_supported_bm() noexcept { return 8U; }
+private:
     static int ms_bm_slot(unsigned BM) {
         switch (BM) {
             case 2U: return 0;
@@ -3928,7 +3930,11 @@ class FlashFastRunner {
         unsigned pf_comp_cnt = 0, pf_plan_cnt = 0;
         const std::size_t tp_wire_bytes = prefill_wire_bytes(std::size_t(T) * kD);
         const std::size_t ep_wire_bytes = prefill_wire_bytes(std::size_t(T) * kLatent);
+#ifdef STRIX_ROW_EP2
         const bool direct_ready = (world_ > 1 && direct_ != nullptr && direct_->capacity() > 0U);
+#else
+        const bool direct_ready = false;
+#endif
         const auto pf_t_total0 = pf_prof_en_ ? pfnow() : PFClk::time_point{};
 
         // 1. Batch-fetch BF16 embedding rows into host staging and upload once
