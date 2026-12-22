@@ -4272,16 +4272,31 @@ private:
                                     d_pf_idx_scores_, base_pos, b_sz, max_n, pf_idx_score_cap_);
                                 dsa_topk_batch_kernel<2048U><<<b_sz, 256, 0, stream_>>>(
                                     d_pf_idx_scores_, d_pf_idx_ids_, base_pos, pf_idx_score_cap_);
+                                constexpr unsigned kSel = 2048U;
                                 if (dsa_q_heads_ == 16U) {
-                                    selected_gathered_batch_kernel<16, 256, 16><<<b_sz, 256, 0, stream_>>>(
-                                        d.kv->p, d.kv_scales->p, d_pf_idx_ids_,
-                                        d_pf_q_ + size_t(t_split + off) * dsa_q_dim_,
-                                        d_pf_y_ + size_t(t_split + off) * dsa_q_dim_, 2048U);
+                                    if (dsa_sel_wmma_en_ && kSel >= 64U) {
+                                        flash_wy_fa::enqueue_dsa_selected_wmma_batch<16>(
+                                            d.kv->p, d.kv_scales->p, d_pf_idx_ids_,
+                                            d_pf_q_ + size_t(t_split + off) * dsa_q_dim_,
+                                            d_pf_y_ + size_t(t_split + off) * dsa_q_dim_, b_sz, kSel, stream_);
+                                    } else {
+                                        selected_gathered_batch_kernel<16, 256, 16><<<b_sz, 256, 0, stream_>>>(
+                                            d.kv->p, d.kv_scales->p, d_pf_idx_ids_,
+                                            d_pf_q_ + size_t(t_split + off) * dsa_q_dim_,
+                                            d_pf_y_ + size_t(t_split + off) * dsa_q_dim_, kSel);
+                                    }
                                 } else {
-                                    selected_gathered_batch_kernel<32, 256, 16><<<b_sz, 256, 0, stream_>>>(
-                                        d.kv->p, d.kv_scales->p, d_pf_idx_ids_,
-                                        d_pf_q_ + size_t(t_split + off) * dsa_q_dim_,
-                                        d_pf_y_ + size_t(t_split + off) * dsa_q_dim_, 2048U);
+                                    if (dsa_sel_wmma_en_ && kSel >= 64U && dsa_q_heads_ == 32U) {
+                                        flash_wy_fa::enqueue_dsa_selected_wmma_batch<32>(
+                                            d.kv->p, d.kv_scales->p, d_pf_idx_ids_,
+                                            d_pf_q_ + size_t(t_split + off) * dsa_q_dim_,
+                                            d_pf_y_ + size_t(t_split + off) * dsa_q_dim_, b_sz, kSel, stream_);
+                                    } else {
+                                        selected_gathered_batch_kernel<32, 256, 16><<<b_sz, 256, 0, stream_>>>(
+                                            d.kv->p, d.kv_scales->p, d_pf_idx_ids_,
+                                            d_pf_q_ + size_t(t_split + off) * dsa_q_dim_,
+                                            d_pf_y_ + size_t(t_split + off) * dsa_q_dim_, kSel);
+                                    }
                                 }
                             }
                         }
