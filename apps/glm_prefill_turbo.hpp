@@ -3,6 +3,7 @@
 #include "glm/load/glm_rank_defaults.hpp"
 #include "strix/device/hip_gate.hpp"
 #include "strix/dist/link_layout.hpp"
+#include "strix/route_receipt.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -92,6 +93,15 @@ inline void report_prefill_wmma(unsigned rank, const Request& r, const Effective
     std::fprintf(stderr, "rank %u glm-pf-wmma-x profile=%s prompt=%llu chunk=%u lanes=%u scratch=%s effective=%s (%s)\n",
                  rank, profile, static_cast<unsigned long long>(work.prompt), work.rows, work.lanes,
                  work.routed_scratch ? "routed" : "full", selected ? "wmma" : "exact-cores", why);
+    const char* raw_req = env("STRIX_GLM_PF_WMMA");
+    const std::string_view requested = raw_req != nullptr && *raw_req != 0 ? raw_req : "default";
+    const strix::route::Reason receipt_reason = selected ? strix::route::Reason::selected
+        : env_is(env, "STRIX_GLM_PF_WMMA", "0") ? strix::route::Reason::disabled
+        : !work.pair_ready || !ordinary_lossy_prefill(r, e) || !measured_prefill_switches(e, env)
+            ? strix::route::Reason::wrong_route
+        : work.rows != kTurboPrefillRows || work.lanes != 1 ? strix::route::Reason::shape
+        : strix::route::Reason::no_match;
+    strix::route::lever("glm.pf_wmma", requested, selected ? "f16_wmma" : "exact", receipt_reason, true, why);
     const bool unexpected_fallback = !selected && ordinary_lossy_prefill(r, e) &&
         !work.pair_ready && work.prompt <= kPrefillBandMaxPrompt &&
         !env_is(env, "STRIX_GLM_PF_WMMA", "0");
