@@ -440,7 +440,8 @@ Catalog parse_catalog(const md::ModelDescription& doc) {
 
     const auto* models_val = doc.find("models");
     if (!models_val) throw std::invalid_argument("catalog: missing [models.*] tables");
-    const auto& models_table = require_table(*models_val, "models");
+    const std::string models_where = "models";
+    const auto& models_table = require_table(*models_val, models_where);
 
     std::set<std::string> seen_aliases;
     for (const auto& [id, value] : models_table) {
@@ -476,7 +477,8 @@ Catalog parse_catalog(const md::ModelDescription& doc) {
 
         const auto files_it = t.find("files");
         if (files_it != t.end()) {
-            const auto& files_table = require_table(files_it->second, where + ".files");
+            const std::string files_where = where + ".files";
+            const auto& files_table = require_table(files_it->second, files_where);
             for (const auto& [fkey, fval] : files_table) {
                 const std::string fwhere = where + ".files." + fkey;
                 const auto& ft = require_table(fval, fwhere);

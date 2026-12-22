@@ -1222,9 +1222,15 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         // The overlap runs the replicated shared expert before the routed experts: shared_mode 0 without shexp-tp
         // (world 1; world 2 only with STRIX_DS41_BATCH_SHARED=off, the default there hides it in the half-sum exchange).
         const bool admitted = m.shared_mode == 0 && !m.shexp_tp;
-        std::fprintf(stderr, "ds41 shared overlap: %s rank=%u world=%u shared_mode=%d shexp_tp=%d trellis_bytes=%llu\n",
-                     admitted ? "active" : "declined", options.rank, options.world, m.shared_mode, m.shexp_tp ? 1 : 0,
-                     static_cast<unsigned long long>(m.shared_stream_bytes));
+        if (admitted) {
+            std::fprintf(stderr, "ds41 shared overlap: active rank=%u world=%u shared_mode=%d shexp_tp=%d trellis_bytes=%llu\n",
+                         options.rank, options.world, m.shared_mode, m.shexp_tp ? 1 : 0,
+                         static_cast<unsigned long long>(m.shared_stream_bytes));
+        } else {
+            profile::record_decline({"ds41-shared-overlap", "active", "inactive",
+                profile::DeclineOrigin::load, "",
+                "requires shared_mode==0 without shexp_tp"}, std::cerr);
+        }
         if (!admitted) {
             if (m.shared_stream_trellis) m.trellis->release(m.shared_stream);
             check(hipStreamDestroy(m.shared_stream), "shared overlap stream");
