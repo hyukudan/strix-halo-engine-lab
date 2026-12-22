@@ -177,7 +177,7 @@ public:
     // which refuses it when: the rank's residency (the forward's bytes, the device bytes held at load, the caller's
     // resident_pending) exceeds the budget (the device's total bytes as reported at load, or
     // STRIX_DS41_RANK_BUDGET_MIB, 0 = no budget; other text throws); BatchForwardOptions::sampling is set above the
-    // 32-bit mask capacity (batch_rows::sampling_admitted); or the route builder that takes more than
+    // 64-bit mask capacity (batch_rows::sampling_admitted); or the route builder that takes more than
     // qualified_max_rows rows is switched off. Such a step is one pass over the weights and one exchange per join.
     static constexpr std::uint32_t default_row_limit =
         static_cast<std::uint32_t>(model_data::deepseek_v4_1_flash::drafter::policy::default_rows);
@@ -236,7 +236,7 @@ public:
     // One forward step over `rows` (1..row_limit(), at most max_rows per request's segment);
     // returns each row's greedy token, in the order of `rows`.
     const std::vector<std::uint32_t>& step(std::span<const BatchRow> rows);
-    const std::vector<std::uint32_t>& step(std::span<const BatchRow> rows, std::uint32_t sampled_rows,
+    const std::vector<std::uint32_t>& step(std::span<const BatchRow> rows, std::uint64_t sampled_rows,
                                           std::span<TokenSampler* const> samplers = {});
     // Collective FP32 read with no token selection or sampler updates. A nonempty prompt
     // supplies the local vocabulary slice. Otherwise index selects a resident decode row.
@@ -355,7 +355,7 @@ private:
                                         std::uint64_t position, TokenSampler* sampler);
     const std::vector<std::uint32_t>& run_step(std::span<const BatchRow> rows, std::uint32_t first_layer,
                                                std::span<const ds41::pipe::Boundary> boundaries, std::uint32_t front_cut,
-                                               std::vector<ds41::pipe::Boundary>* front_out, std::uint32_t sampled_rows = 0,
+                                               std::vector<ds41::pipe::Boundary>* front_out, std::uint64_t sampled_rows = 0,
                                                std::span<TokenSampler* const> samplers = {});
     std::unique_ptr<Impl> impl_;
     std::vector<std::uint32_t> tokens_;

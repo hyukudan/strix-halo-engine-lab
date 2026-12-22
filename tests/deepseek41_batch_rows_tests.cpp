@@ -179,31 +179,37 @@ void test_site_parts() {
 }
 
 void test_sampled_rows() {
-    // The wire mask of a step: every row below 32, and at 32 rows and above the whole word.
-    for (std::uint32_t r = 0; r < 32U; ++r) {
-        EXPECT(rows::wire_row_bit(r) == (std::uint32_t{1} << r));
-        EXPECT(rows::wire_all_rows(r) == (std::uint32_t{1} << r) - 1U);
+    static_assert(rows::sampled_mask_rows == 64U);
+    static_assert(rows::sampled_rows_per_step == 64U);
+    // The wire mask of a step: every row in 0..63, and at 64 rows the whole 64-bit word.
+    for (std::uint32_t r = 0; r < 64U; ++r) {
+        EXPECT(rows::wire_row_bit(r) == (std::uint64_t{1} << r));
+        EXPECT(rows::wire_all_rows(r) == (std::uint64_t{1} << r) - 1U);
     }
-    for (std::uint32_t r = 32; r <= 64U; ++r) {
-        EXPECT(rows::wire_row_bit(r) == 0U);
-        EXPECT(rows::wire_all_rows(r) == 0xffffffffU);
-    }
+    EXPECT(rows::wire_row_bit(64U) == 0U);
+    EXPECT(rows::wire_all_rows(64U) == ~std::uint64_t{0});
     // At or below the qualified rows every mask inside the step is admitted (the incumbent contract).
     for (std::uint32_t r = 1; r <= rows::qualified_rows; ++r) {
         EXPECT(rows::sampled_rows_admitted(rows::wire_all_rows(r), r));
         EXPECT(rows::sampled_rows_admitted(0U, r));
         EXPECT(!rows::sampled_rows_admitted(std::uint64_t{1} << r, r));
     }
-    // A wide step: at most 32 sampled rows, all below row 32.
+    // Wide steps: up to 64 sampled rows across the full 64-bit mask, including indices 32..63.
     EXPECT(rows::sampled_rows_admitted(0xffffU, 64U));
     EXPECT(rows::sampled_rows_admitted(0xffff0000U, 64U));
     EXPECT(rows::sampled_rows_admitted(0xffffffffU, 64U));
-    EXPECT(!rows::sampled_rows_admitted(std::uint64_t{1} << 32U, 64U));
-    EXPECT(!rows::sampled_rows_admitted(std::uint64_t{1} << 63U, 64U));
+    EXPECT(rows::sampled_rows_admitted(std::uint64_t{1} << 32U, 64U));
+    EXPECT(rows::sampled_rows_admitted(std::uint64_t{1} << 63U, 64U));
+    EXPECT(rows::sampled_rows_admitted(~std::uint64_t{0}, 64U));
+    for (std::uint32_t r = 32U; r < 64U; ++r) {
+        EXPECT(rows::sampled_rows_admitted(std::uint64_t{1} << r, 64U));
+        EXPECT(rows::sampled_rows_admitted(rows::wire_all_rows(r + 1U), r + 1U));
+        EXPECT(!rows::sampled_rows_admitted(std::uint64_t{1} << r, r));
+    }
     EXPECT(!rows::sampled_rows_admitted(std::uint64_t{1} << 40U, 40U));
     EXPECT(!rows::sampled_rows_admitted(1U, 65U));
     EXPECT(rows::sampled_rows_admitted(0U, 64U));
-    // A forward with the sampled head keeps its limit within the mask; a greedy one takes every limit.
+    // Every limit up to physical_rows (64) is admitted with sampling.
     for (std::uint32_t limit = rows::segment_rows; limit <= rows::physical_rows; limit += rows::segment_rows) {
         EXPECT(rows::sampling_admitted(limit, false));
         EXPECT(rows::sampling_admitted(limit, true) == (limit <= rows::sampled_mask_rows));
@@ -211,7 +217,8 @@ void test_sampled_rows() {
         if (rows::sampling_admitted(limit, true)) EXPECT(rows::sampled_rows_admitted(rows::wire_all_rows(limit), limit));
     }
     static_assert(rows::sampling_admitted(16U, true) && rows::sampling_admitted(24U, true) &&
-                  rows::sampling_admitted(32U, true) && !rows::sampling_admitted(40U, true) && rows::sampling_admitted(64U, false));
+                  rows::sampling_admitted(32U, true) && rows::sampling_admitted(40U, true) &&
+                  rows::sampling_admitted(64U, true) && rows::sampling_admitted(64U, false));
 }
 
 constexpr std::uint64_t mib = std::uint64_t{1} << 20U;

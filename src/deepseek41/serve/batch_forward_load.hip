@@ -500,8 +500,8 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     if (m.row_capacity > qualified_max_rows) {
         const std::string wide = "deepseek41 batch forward: a step limit of " + std::to_string(m.row_capacity) + " rows ";
         if (!batch_rows::sampling_admitted(m.row_capacity, options.sampling))
-            throw std::invalid_argument(wide + "carries greedy rows only (sampled rows travel in a 32-bit row mask and one capacity-sized exchange); "
-                                               "load without sampling or keep STRIX_DS41_BATCH_ROWS at 32 or below");
+            throw std::invalid_argument(wide + "carries greedy rows only (sampled rows travel in a 64-bit row mask and chunked exchanges); "
+                                               "load without sampling or keep STRIX_DS41_BATCH_ROWS at 64 or below");
         {
             const auto& cfg = m.model.config;
             const auto resident = plan::uniform_rank_range(cfg.n_routed_experts, options.world, options.rank);

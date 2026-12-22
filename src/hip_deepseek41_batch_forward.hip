@@ -20,10 +20,10 @@ static_assert(batch_rows::site_part_rows == ds41::site_part_rows && batch_rows::
 static_assert(batch_rows::physical_rows == ds41::route_entry_max_rows && batch_rows::qualified_rows == ds41::build_routes_base_rows);
 static_assert(BatchForward::extended_max_rows == batch_rows::physical_rows);
 
-// The pair control frame carries sampled rows as one 32-bit wire mask (serve::sampling_row_wire_mask). A step wider
-// than the mask (strix/deepseek41_batch_rows.hpp) has no bit for its rows past it: they are greedy rows.
+// The pair control frame carries sampled rows as one 64-bit wire mask (serve::sampling_row_wire_mask64, low 32 bits in
+// pflags, high 32 bits in reserved_prefill[0]). A step wider than the mask has no bit for its rows past it.
 template <class Row>
-[[nodiscard]] constexpr std::uint32_t wire_row_bit(Row row) {
+[[nodiscard]] constexpr std::uint64_t wire_row_bit(Row row) {
     static_assert(std::is_unsigned_v<Row>);
     return batch_rows::wire_row_bit(static_cast<std::uint32_t>(row));
 }
@@ -438,7 +438,7 @@ const std::vector<std::uint32_t>& BatchForward::step(std::span<const BatchRow> r
     return run_step(rows, 0U, {}, 0U, nullptr);
 }
 
-const std::vector<std::uint32_t>& BatchForward::step(std::span<const BatchRow> rows, std::uint32_t sampled_rows,
+const std::vector<std::uint32_t>& BatchForward::step(std::span<const BatchRow> rows, std::uint64_t sampled_rows,
                                                     std::span<TokenSampler* const> samplers) {
     if (impl_->options.first_layer != 0U)
         throw std::logic_error("deepseek41 batch forward: a pipeline TAIL only runs step_boundary");
@@ -466,7 +466,7 @@ const std::vector<std::uint32_t>& BatchForward::step_boundary(std::span<const Ba
 
 const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRow> rows, std::uint32_t first_layer,
                                                          std::span<const ds41::pipe::Boundary> boundaries, std::uint32_t front_cut,
-                                                         std::vector<ds41::pipe::Boundary>* front_out, std::uint32_t sampled_rows,
+                                                         std::vector<ds41::pipe::Boundary>* front_out, std::uint64_t sampled_rows,
                                                          std::span<TokenSampler* const> samplers) {
     auto& m = *impl_;
     const auto& c = m.model.config;

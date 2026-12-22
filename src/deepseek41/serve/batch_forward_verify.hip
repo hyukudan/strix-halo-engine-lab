@@ -77,15 +77,24 @@ void BatchForward::Impl::gather_sampled_logits(prefill_xport::Communicator& wire
         wire.exchange(stream, row + head_slice.first, row + other.first, std::size_t{pitch} * sizeof(float), tag);
         return;
     }
-    if (head_slice.count != pitch)
-        check(hipMemsetAsync(sample_tx.p, 0, indices.size() * pitch * sizeof(float), stream), "sample slice padding");
-    for (std::size_t i = 0; i < indices.size(); ++i)
-        check(hipMemcpyAsync(sample_tx.p + i * pitch, logits.p + std::size_t{indices[i]} * vocab + head_slice.first,
-                             std::size_t{head_slice.count} * sizeof(float), hipMemcpyDeviceToDevice, stream), "pack sampled logits");
-    wire.exchange(stream, sample_tx.p, sample_rx.p, indices.size() * pitch * sizeof(float), tag);
-    for (std::size_t i = 0; i < indices.size(); ++i)
-        check(hipMemcpyAsync(logits.p + std::size_t{indices[i]} * vocab + other.first, sample_rx.p + i * pitch,
-                             std::size_t{other.count} * sizeof(float), hipMemcpyDeviceToDevice, stream), "unpack sampled logits");
+    const std::size_t row_bytes = std::size_t{pitch} * sizeof(float);
+    const std::size_t comm_cap = options.communicator ? options.communicator->max_bytes() : 0U;
+    const std::size_t chunk_rows = (comm_cap == 0U || row_bytes == 0U)
+                                       ? indices.size()
+                                       : std::max<std::size_t>(1U, std::min(indices.size(), comm_cap / row_bytes));
+    for (std::size_t offset = 0; offset < indices.size(); offset += chunk_rows) {
+        const auto chunk = indices.subspan(offset, std::min(chunk_rows, indices.size() - offset));
+        const std::size_t bytes = chunk.size() * row_bytes;
+        if (head_slice.count != pitch)
+            check(hipMemsetAsync(sample_tx.p, 0, bytes, stream), "sample slice padding");
+        for (std::size_t i = 0; i < chunk.size(); ++i)
+            check(hipMemcpyAsync(sample_tx.p + i * pitch, logits.p + std::size_t{chunk[i]} * vocab + head_slice.first,
+                                 std::size_t{head_slice.count} * sizeof(float), hipMemcpyDeviceToDevice, stream), "pack sampled logits");
+        wire.exchange(stream, sample_tx.p, sample_rx.p, bytes, tag);
+        for (std::size_t i = 0; i < chunk.size(); ++i)
+            check(hipMemcpyAsync(logits.p + std::size_t{chunk[i]} * vocab + other.first, sample_rx.p + i * pitch,
+                                 std::size_t{other.count} * sizeof(float), hipMemcpyDeviceToDevice, stream), "unpack sampled logits");
+    }
 }
 
 void BatchForward::Impl::decide_sampled_logits(TokenSampler& sampler, std::span<const DeviceSampleRow> rows,

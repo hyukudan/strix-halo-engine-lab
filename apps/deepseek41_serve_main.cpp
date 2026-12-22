@@ -430,7 +430,7 @@ std::uint32_t resolved_pool(const Args& a) {
 }
 
 std::uint32_t max_serve_slots(const Args& a) {
-    // Native slots: one row each in a step, their sampled rows in the control frame's 32-bit mask.
+    // Native slots: one row each in a step, their sampled rows in the control frame's 64-bit mask.
     return a.cohort() ? BatchForward::max_slots
                       : std::min(BatchForward::configured_row_limit(), strix::deepseek41::batch_rows::sampled_mask_rows);
 }
@@ -2519,7 +2519,7 @@ void follow(const Args& initial, BatchForward& fwd, strix::dist::Communicator& c
         if (spec) spec->follow_lookup_windows(c.pend);  // for follow_stage of these rows (after this step)
         const strix::exec::GraphRouteScope target_route(c.plen ? strix::exec::GraphRoute::speculative_target
                                                               : strix::exec::GraphRoute::plain);
-        const auto& tokens = stage ? stage->step(rows) : fwd.step(rows, c.pflags);
+        const auto& tokens = stage ? stage->step(rows) : fwd.step(rows, strix::deepseek41::serve_control::sampled_mask(c));
         step_tokens.add(tokens);
         step_profile.add(fwd.last_stats());
         last_rows.assign(rows.begin(), rows.end());
@@ -4077,11 +4077,11 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         std::array<strix::TokenSampler*, 64> samplers{};
         for (const auto& r : running) samplers.at(r->seq.slot) = r->sampler.get();
         const auto sampled_rows = serve::sampling_row_mask(plan.rows, plan.emits, samplers);
-        std::uint32_t sampled_slots = 0;
+        std::uint64_t sampled_slots = 0;
         for (std::size_t row = 0; row < plan.rows.size(); ++row) {
             const auto slot = plan.rows[row].slot;
-            if (sampled_rows.test(row) && slot < std::numeric_limits<std::uint32_t>::digits)
-                sampled_slots |= std::uint32_t{1} << slot;
+            if (sampled_rows.test(row) && slot < std::numeric_limits<std::uint64_t>::digits)
+                sampled_slots |= std::uint64_t{1} << slot;
         }
         const auto run_work = run_on ? serve::run_step_work(plan.owner, [&](std::uint32_t i) { return seqs[i]->reading_prompt(); })
                                     : serve::RunStepWork{};
@@ -4091,7 +4091,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         c.command = static_cast<std::uint32_t>(Command::step);
         c.rows = static_cast<std::uint32_t>(plan.rows.size());
         c.pend = spec ? spec->lookup_window_slots() : 0U;  // step: the slots whose window came from prompt lookup
-        c.pflags = serve::sampling_row_wire_mask(sampled_rows);
+        strix::deepseek41::serve_control::set_sampled_mask(c, serve::sampling_row_wire_mask64(sampled_rows));
         // On a step, plen tags a verified continuation. Prompt rows do not emit in pairs.
         for (std::size_t i = 1; i < plan.rows.size(); ++i)
             if (plan.owner[i] == plan.owner[i - 1] && plan.emits[i] && plan.emits[i - 1]) c.plen = 1U;
@@ -4121,7 +4121,8 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
         if (stage && !pre) stage->submit(plan.rows);
         const strix::exec::GraphRouteScope target_route(c.plen ? strix::exec::GraphRoute::speculative_target
                                                               : strix::exec::GraphRoute::plain);
-        const auto& tokens = stage ? stage->step(plan.rows) : fwd.step(plan.rows, c.pflags, samplers);
+        const auto& tokens = stage ? stage->step(plan.rows)
+                                   : fwd.step(plan.rows, strix::deepseek41::serve_control::sampled_mask(c), samplers);
         if (a.decode_logits_fnv) {
             std::vector<float> logits(fwd.model().config.vocab_size);
             for (std::uint32_t row = 0; row < tokens.size(); ++row) {
@@ -4184,7 +4185,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator* com
             std::uint32_t writable = 0;
             for (const auto& r : running) writable |= static_cast<std::uint32_t>(r->writes.bit(r->seq.slot));
             const auto boundaries = spec ? prefill->on_step(kept_rows, kept_tokens) : prefill->on_step(plan.rows, tokens);
-            const auto cand = serve::CacheWrites::boundaries(boundaries, writable, sampled_slots);
+            const auto cand = serve::CacheWrites::boundaries(boundaries, writable, static_cast<std::uint32_t>(sampled_slots));
             if (cand != 0U) {
                 Control snap;
                 snap.command = static_cast<std::uint32_t>(Command::heartbeat);
