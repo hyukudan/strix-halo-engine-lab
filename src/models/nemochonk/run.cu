@@ -1442,6 +1442,7 @@ int main(int argc, char **argv) try {
             const std::size_t cnt = std::min<std::size_t>(prefill_chunk, ids.size() - off);
             fast_model.forward_prefill_chunk(std::span<const unsigned>(ids.data() + off, cnt));
         }
+        fast_model.sync();
         const double pf_sec = std::chrono::duration<double>(FastClock::now() - pf_t0).count();
         if (stats) fast_model.print_prof("prefill");
         const std::uint64_t hdig = digest ? fast_model.hidden_digest() : 0ULL;
