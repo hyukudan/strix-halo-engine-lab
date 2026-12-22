@@ -1785,9 +1785,12 @@ void TierSite::commit_spec_pass(std::uint32_t accepted_rows, const std::uint8_t*
             m.deferred_payload.end());
     }
     if constexpr (requires(ts_ctx* ctx, const ts_dg_unit* u, unsigned n) { ts_dg_commit_admit(ctx, u, n); }) {
-        (void)ts_dg_commit_admit(m.c.value,
-                                 m.deferred_payload.empty() ? nullptr : m.deferred_payload.data(),
-                                 static_cast<unsigned>(m.deferred_payload.size()));
+        const auto rc = ts_dg_commit_admit(m.c.value,
+                                           m.deferred_payload.empty() ? nullptr : m.deferred_payload.data(),
+                                           static_cast<unsigned>(m.deferred_payload.size()));
+        m.deferred_admit.finish_pass();
+        ts_check(rc, "commit deferred admit");
+        return;
     }
     m.deferred_admit.finish_pass();
 }

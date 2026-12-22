@@ -843,6 +843,8 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
             return cache.prefix_session && !cache.no_session && !cache.no_cache;
         }()) {
             notice("serve DSpark off (--prefix-session-snapshots is not exact with --dspark)");
+        } else if (has(user, "--native-experts") && last_value(user, "--slots") == "1") {
+            notice("serve DSpark off (--native-experts with --slots 1: drafter memory evicts disk-tiered experts; pass --dspark to force)");
         } else {
             const auto draft = find_draft();
             if (draft.empty()) {
