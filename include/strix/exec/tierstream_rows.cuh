@@ -466,6 +466,14 @@ class GatedBank {
         g = -1;
         checked(s_end);
     }
+    void abort_pass_host() noexcept {
+        if (!std::exchange(open, false))
+            return;
+        if (auto c = ctx.get())
+            (void)ts_end(c);
+        local.reset();
+        g = -1;
+    }
     void abort_pass(Queue stream) noexcept {
         if (!std::exchange(open, false))
             return;

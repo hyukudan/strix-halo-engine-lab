@@ -1658,7 +1658,7 @@ __global__ __launch_bounds__(128) void dsa_index_scores_batch_kernel(
     const unsigned load_k = tid >> 3U;          // 0..15
     const unsigned load_c = (tid & 7U) << 4U;   // 0,16,...,112
     const unsigned gk = kt + load_k;
-    if (gk < max_n && (!d_base_pos || gk <= bp)) {
+    if (gk < max_n && (!d_base_pos || gk < bp + n_tok)) {
         const uint4 kv = *reinterpret_cast<const uint4 *>(keys + std::size_t(gk) * M + load_c);
         const float sc = scales[gk];
         auto unpack = [&](std::uint32_t word, float *dst) {
@@ -2840,6 +2840,7 @@ class FlashFastCudaRunner {
     // Full-step T=1 AR decode CUDA Graph state (opt-in via STRIX_F422_CUDA_GRAPHS=1)
     bool cuda_graphs_enabled_ = false;
     bool graph_warmup_done_ = false;
+    bool graph_inelig_logged_ = false;
     cudaGraphExec_t decode_graph_exec_ = nullptr;
     int graph_mode_ = -1; // 0 = causal (n_end <= kDsaTop), 1 = selected (n_end > kDsaTop)
     unsigned graph_dsa_cap_ = 0U;
@@ -2937,6 +2938,7 @@ class FlashFastCudaRunner {
 
     void ensure_scratch(unsigned T) {
         if (T <= scratch_T_) return;
+        destroy_decode_graph();
         scratch_T_ = T;
         d_emb_.ensure(std::size_t(T) * kD);
         d_lanes_.ensure(std::size_t(T) * 3U * kD);
@@ -4052,7 +4054,7 @@ class FlashFastCudaRunner {
             for (char &c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
             if (s == "0" || s == "off" || s == "false" || s == "no") return false;
             if (s == "1" || s == "on" || s == "true" || s == "yes") return true;
-            return def_val;
+            throw std::invalid_argument(std::string("invalid boolean value for ") + name + ": " + v);
         };
 #ifdef STRIX_ROW_TIERSTREAM
         ts_1pass_enabled_ = parse_bool_env("STRIX_F422_TS_1PASS", true);
@@ -4148,6 +4150,7 @@ class FlashFastCudaRunner {
 
 #ifdef STRIX_ROW_TIERSTREAM
     void set_tierstream_bank(gpu::GatedBank *bank) {
+        destroy_decode_graph();
         ts_bank_ = bank;
         if (bank)
             gpu::checked(ts_dg_get_device_view(bank->context(), &ts_view_));
@@ -4234,11 +4237,18 @@ class FlashFastCudaRunner {
 
     unsigned forward_token_and_select(unsigned id) {
 #ifdef STRIX_ROW_TIERSTREAM
-        const bool use_ts_1pass = (ts_bank_ != nullptr && ts_1pass_enabled_);
+        const bool has_ts_bank = (ts_bank_ != nullptr);
+        const bool use_ts_1pass = (has_ts_bank && ts_1pass_enabled_);
 #else
+        constexpr bool has_ts_bank = false;
         constexpr bool use_ts_1pass = false;
 #endif
-        bool can_graph = cuda_graphs_enabled_ && (!ts_bank_ || use_ts_1pass);
+        const char *inelig_reason = nullptr;
+        bool can_graph = cuda_graphs_enabled_;
+        if (can_graph && has_ts_bank && !use_ts_1pass) {
+            can_graph = false;
+            inelig_reason = "STRIX_F422_TS_1PASS is disabled";
+        }
         if (can_graph && !graph_warmup_done_) {
             graph_warmup_done_ = true;
             forward_token(id);
@@ -4251,18 +4261,44 @@ class FlashFastCudaRunner {
             for (const auto &L : layers_) {
                 if (L.kind == 'E') continue;
                 if (L.has_moe) {
-                    if (ragged_ && ragged_->is_compacted(L.moe->slot)) { can_graph = false; break; }
+                    if (ragged_ && ragged_->is_compacted(L.moe->slot)) {
+                        can_graph = false;
+                        inelig_reason = "compacted ragged MoE layer present";
+                        break;
+                    }
+#ifdef STRIX_ROW_TIERSTREAM
                     if (ts_bank_ && L.moe->slot >= ts_slot_offset_) ++ts_trunk_moe;
-                    else { can_graph = false; break; }
+                    else {
+                        can_graph = false;
+                        inelig_reason = "MoE layer is not backed by TierStream";
+                        break;
+                    }
+#else
+                    can_graph = false;
+                    inelig_reason = "TierStream disabled at build time for MoE layer";
+                    break;
+#endif
                 }
                 if (L.dsa) {
-                    if (L.dsa->plain.count != 0) { can_graph = false; break; }
+                    if (L.dsa->plain.count != 0) {
+                        can_graph = false;
+                        inelig_reason = "plain (non-E4M3) DSA KV cache present";
+                        break;
+                    }
                     if (!has_dsa) { dsa_pos = L.dsa->used; has_dsa = true; }
-                    else if (L.dsa->used != dsa_pos) { can_graph = false; break; }
+                    else if (L.dsa->used != dsa_pos) {
+                        can_graph = false;
+                        inelig_reason = "DSA layers have mismatched KV positions";
+                        break;
+                    }
                 }
             }
         }
         if (!can_graph) {
+            if (cuda_graphs_enabled_ && inelig_reason && !graph_inelig_logged_) {
+                graph_inelig_logged_ = true;
+                std::cerr << "[flash-cuda] CUDA Graphs ineligible (" << inelig_reason << "); staying eager\n";
+            }
             forward_token(id);
             return select_next();
         }
@@ -4345,7 +4381,7 @@ class FlashFastCudaRunner {
             TsHostPassGuard(const TsHostPassGuard &) = delete;
             TsHostPassGuard &operator=(const TsHostPassGuard &) = delete;
             ~TsHostPassGuard() {
-                if (!committed && bank) bank->end_pass_host();
+                if (!committed && bank) bank->abort_pass_host();
             }
         } ts_host_guard{};
         if (use_ts_1pass && ts_trunk_moe > 0U) {
