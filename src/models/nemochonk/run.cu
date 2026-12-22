@@ -1329,6 +1329,7 @@ int main(int argc, char **argv) try {
     }
 #elif defined(STRIX_ROW_TIERSTREAM) && defined(STRIX_NANO_USE_CUBLAS)
     if (use_fast && !force_reference) {
+        if (!prefill_chunk_set) prefill_chunk = 2048;
         if (experts.empty())
             throw std::invalid_argument("--fast requires --experts-dir");
         if (!probe.empty() || !trace_path.empty())
