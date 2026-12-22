@@ -168,6 +168,7 @@ __global__ void k_w2_compacted(rc::CompactLayerView view,
         view.w2_s + m.w2_s_offset + std::size_t(r) * (H / G);
 
     float acc = 0.0F;
+    const std::uint32_t alive = m.alive_count;
     std::uint32_t prev_g = 0xFFFFFFFFU;
     float prev_sc = 0.0F;
     for (std::uint32_t u = lane; u < n_u4; u += 32) {
@@ -182,13 +183,16 @@ __global__ void k_w2_compacted(rc::CompactLayerView view,
             const float4 h1 = __ldg(reinterpret_cast<const float4*>(h + kb + 4U));
             const std::uint32_t g_lo = g0 & 0xFFU;
             const std::uint32_t g_hi = (g1 >> 24) & 0xFFU;
-            if (g_lo == g_hi) {
+            if (kb + 7U < alive && g_lo == g_hi) {
                 const float sc = rb_group_scale_cached(s_row, g_lo, prev_g, prev_sc);
-                float part = fmaf(dev_e2m1_2x(w), h0.x, fmaf(dev_e2m1_2x(w >> 4), h0.y,
-                             fmaf(dev_e2m1_2x(w >> 8), h0.z, dev_e2m1_2x(w >> 12) * h0.w)));
-                part = fmaf(dev_e2m1_2x(w >> 16), h1.x, fmaf(dev_e2m1_2x(w >> 20), h1.y,
-                       fmaf(dev_e2m1_2x(w >> 24), h1.z, fmaf(dev_e2m1_2x(w >> 28), h1.w, part))));
-                acc = fmaf(part, sc, acc);
+                acc = fmaf(dev_e2m1_2x(w) * sc, h0.x, acc);
+                acc = fmaf(dev_e2m1_2x(w >> 4) * sc, h0.y, acc);
+                acc = fmaf(dev_e2m1_2x(w >> 8) * sc, h0.z, acc);
+                acc = fmaf(dev_e2m1_2x(w >> 12) * sc, h0.w, acc);
+                acc = fmaf(dev_e2m1_2x(w >> 16) * sc, h1.x, acc);
+                acc = fmaf(dev_e2m1_2x(w >> 20) * sc, h1.y, acc);
+                acc = fmaf(dev_e2m1_2x(w >> 24) * sc, h1.z, acc);
+                acc = fmaf(dev_e2m1_2x(w >> 28) * sc, h1.w, acc);
             } else {
                 acc = fmaf(dev_e2m1_2x(w) * rb_group_scale_cached(s_row, g0 & 0xFFU, prev_g, prev_sc), h0.x, acc);
                 acc = fmaf(dev_e2m1_2x(w >> 4) * rb_group_scale_cached(s_row, (g0 >> 8) & 0xFFU, prev_g, prev_sc), h0.y, acc);
@@ -332,6 +336,7 @@ __global__ void k_w2_compacted_routed(rc::CompactLayerView view,
         view.w2_s + m.w2_s_offset + std::size_t(r) * (H / G);
 
     float acc = 0.0F;
+    const std::uint32_t alive = m.alive_count;
     std::uint32_t prev_g = 0xFFFFFFFFU;
     float prev_sc = 0.0F;
     for (std::uint32_t u = lane; u < n_u4; u += 32) {
@@ -346,13 +351,16 @@ __global__ void k_w2_compacted_routed(rc::CompactLayerView view,
             const float4 h1 = __ldg(reinterpret_cast<const float4*>(h + kb + 4U));
             const std::uint32_t g_lo = g0 & 0xFFU;
             const std::uint32_t g_hi = (g1 >> 24) & 0xFFU;
-            if (g_lo == g_hi) {
+            if (kb + 7U < alive && g_lo == g_hi) {
                 const float sc = rb_group_scale_cached(s_row, g_lo, prev_g, prev_sc);
-                float part = fmaf(dev_e2m1_2x(w), h0.x, fmaf(dev_e2m1_2x(w >> 4), h0.y,
-                             fmaf(dev_e2m1_2x(w >> 8), h0.z, dev_e2m1_2x(w >> 12) * h0.w)));
-                part = fmaf(dev_e2m1_2x(w >> 16), h1.x, fmaf(dev_e2m1_2x(w >> 20), h1.y,
-                       fmaf(dev_e2m1_2x(w >> 24), h1.z, fmaf(dev_e2m1_2x(w >> 28), h1.w, part))));
-                acc = fmaf(part, sc, acc);
+                acc = fmaf(dev_e2m1_2x(w) * sc, h0.x, acc);
+                acc = fmaf(dev_e2m1_2x(w >> 4) * sc, h0.y, acc);
+                acc = fmaf(dev_e2m1_2x(w >> 8) * sc, h0.z, acc);
+                acc = fmaf(dev_e2m1_2x(w >> 12) * sc, h0.w, acc);
+                acc = fmaf(dev_e2m1_2x(w >> 16) * sc, h1.x, acc);
+                acc = fmaf(dev_e2m1_2x(w >> 20) * sc, h1.y, acc);
+                acc = fmaf(dev_e2m1_2x(w >> 24) * sc, h1.z, acc);
+                acc = fmaf(dev_e2m1_2x(w >> 28) * sc, h1.w, acc);
             } else {
                 acc = fmaf(dev_e2m1_2x(w) * rb_group_scale_cached(s_row, g0 & 0xFFU, prev_g, prev_sc), h0.x, acc);
                 acc = fmaf(dev_e2m1_2x(w >> 4) * rb_group_scale_cached(s_row, (g0 >> 8) & 0xFFU, prev_g, prev_sc), h0.y, acc);
@@ -493,6 +501,7 @@ __global__ void k_w2_compacted_batch_accum(rc::CompactLayerView view,
 #pragma unroll
     for (int c = 0; c < C; ++c) acc[c] = 0.0F;
 
+    const std::uint32_t alive = m.alive_count;
     std::uint32_t prev_g = 0xFFFFFFFFU;
     float prev_sc = 0.0F;
     for (std::uint32_t u = lane; u < n_u4; u += 32) {
@@ -506,7 +515,7 @@ __global__ void k_w2_compacted_batch_accum(rc::CompactLayerView view,
             const std::uint32_t g_lo = g0 & 0xFFU;
             const std::uint32_t g_hi = (g1 >> 24) & 0xFFU;
             float w0, w1, w2, w3, w4, w5, w6, w7;
-            if (g_lo == g_hi) {
+            if (kb + 7U < alive && g_lo == g_hi) {
                 const float sc = rb_group_scale_cached(s_row, g_lo, prev_g, prev_sc);
                 w0 = dev_e2m1_2x(w) * sc;
                 w1 = dev_e2m1_2x(w >> 4) * sc;
@@ -568,6 +577,7 @@ template <int C>
 __device__ __forceinline__ void w1_compacted_group_body(const rc::CompactLayerView& view,
                                                         const rc::ExpertMeta& m,
                                                         const MoeExpertGroup& grp,
+                                                        unsigned base,
                                                         const float* __restrict__ x,
                                                         float* __restrict__ h_slots,
                                                         std::uint32_t k,
@@ -581,7 +591,7 @@ __device__ __forceinline__ void w1_compacted_group_body(const rc::CompactLayerVi
         if (lane == 0) {
 #pragma unroll
             for (int c = 0; c < C; ++c)
-                h_slots[std::size_t(grp.slot[c]) * H + k] = 0.0F;
+                h_slots[std::size_t(grp.slot[base + c]) * H + k] = 0.0F;
         }
         return;
     }
@@ -613,7 +623,7 @@ __device__ __forceinline__ void w1_compacted_group_body(const rc::CompactLayerVi
             const float w7 = dev_e2m1_2x(u >> 28) * sc;
 #pragma unroll
             for (int c = 0; c < C; ++c) {
-                const float4* xc = x4 + std::size_t(grp.tok[c]) * l4 + xb + off;
+                const float4* xc = x4 + std::size_t(grp.tok[base + c]) * l4 + xb + off;
                 const float4 xa = __ldg(xc);
                 const float4 xb4 = __ldg(xc + 1U);
                 float part = fmaf(w0, xa.x, fmaf(w1, xa.y, fmaf(w2, xa.z, w3 * xa.w)));
@@ -637,7 +647,7 @@ __device__ __forceinline__ void w1_compacted_group_body(const rc::CompactLayerVi
                     v = clamp * tanhf(v / clamp);
                 v *= v;
             }
-            h_slots[std::size_t(grp.slot[c]) * H + k] = v;
+            h_slots[std::size_t(grp.slot[base + c]) * H + k] = v;
         }
     }
 }
@@ -656,39 +666,19 @@ __global__ void k_w1_compacted_grouped(rc::CompactLayerView view,
         const MoeExpertGroup& grp = groups[gid];
         const rc::ExpertMeta m = view.meta[grp.lid];
         if (k >= m.padded_count) continue;
-        if (grp.cnt <= 8U) {
-            switch (grp.cnt) {
-                case 1U: w1_compacted_group_body<1>(view, m, grp, x, h_slots, k, clamp, wid, lane); break;
-                case 2U: w1_compacted_group_body<2>(view, m, grp, x, h_slots, k, clamp, wid, lane); break;
-                case 3U: w1_compacted_group_body<3>(view, m, grp, x, h_slots, k, clamp, wid, lane); break;
-                case 4U: w1_compacted_group_body<4>(view, m, grp, x, h_slots, k, clamp, wid, lane); break;
-                case 5U: w1_compacted_group_body<5>(view, m, grp, x, h_slots, k, clamp, wid, lane); break;
-                case 6U: w1_compacted_group_body<6>(view, m, grp, x, h_slots, k, clamp, wid, lane); break;
-                case 7U: w1_compacted_group_body<7>(view, m, grp, x, h_slots, k, clamp, wid, lane); break;
-                default: w1_compacted_group_body<8>(view, m, grp, x, h_slots, k, clamp, wid, lane); break;
-            }
-        } else {
-            // cnt in [9..32]: chunk in groups of 8 so scalar fallback handles BM <= 32 cleanly.
-            for (unsigned base = 0U; base < grp.cnt; base += 8U) {
-                const unsigned rem = grp.cnt - base;
-                const unsigned n = rem < 8U ? rem : 8U;
-                MoeExpertGroup sub{};
-                sub.lid = grp.lid;
-                sub.cnt = n;
-                for (unsigned c = 0U; c < n; ++c) {
-                    sub.tok[c] = grp.tok[base + c];
-                    sub.slot[c] = grp.slot[base + c];
-                }
-                switch (n) {
-                    case 1U: w1_compacted_group_body<1>(view, m, sub, x, h_slots, k, clamp, wid, lane); break;
-                    case 2U: w1_compacted_group_body<2>(view, m, sub, x, h_slots, k, clamp, wid, lane); break;
-                    case 3U: w1_compacted_group_body<3>(view, m, sub, x, h_slots, k, clamp, wid, lane); break;
-                    case 4U: w1_compacted_group_body<4>(view, m, sub, x, h_slots, k, clamp, wid, lane); break;
-                    case 5U: w1_compacted_group_body<5>(view, m, sub, x, h_slots, k, clamp, wid, lane); break;
-                    case 6U: w1_compacted_group_body<6>(view, m, sub, x, h_slots, k, clamp, wid, lane); break;
-                    case 7U: w1_compacted_group_body<7>(view, m, sub, x, h_slots, k, clamp, wid, lane); break;
-                    default: w1_compacted_group_body<8>(view, m, sub, x, h_slots, k, clamp, wid, lane); break;
-                }
+        // Chunk in groups of 8 directly via `base` offset (zero local struct copy).
+        for (unsigned base = 0U; base < grp.cnt; base += 8U) {
+            const unsigned rem = grp.cnt - base;
+            const unsigned n = rem < 8U ? rem : 8U;
+            switch (n) {
+                case 1U: w1_compacted_group_body<1>(view, m, grp, base, x, h_slots, k, clamp, wid, lane); break;
+                case 2U: w1_compacted_group_body<2>(view, m, grp, base, x, h_slots, k, clamp, wid, lane); break;
+                case 3U: w1_compacted_group_body<3>(view, m, grp, base, x, h_slots, k, clamp, wid, lane); break;
+                case 4U: w1_compacted_group_body<4>(view, m, grp, base, x, h_slots, k, clamp, wid, lane); break;
+                case 5U: w1_compacted_group_body<5>(view, m, grp, base, x, h_slots, k, clamp, wid, lane); break;
+                case 6U: w1_compacted_group_body<6>(view, m, grp, base, x, h_slots, k, clamp, wid, lane); break;
+                case 7U: w1_compacted_group_body<7>(view, m, grp, base, x, h_slots, k, clamp, wid, lane); break;
+                default: w1_compacted_group_body<8>(view, m, grp, base, x, h_slots, k, clamp, wid, lane); break;
             }
         }
     }
@@ -700,6 +690,7 @@ template <int C>
 __device__ __forceinline__ void w2_compacted_group_body(const rc::CompactLayerView& view,
                                                         const rc::ExpertMeta& m,
                                                         const MoeExpertGroup& grp,
+                                                        unsigned base,
                                                         const float* __restrict__ h_slots,
                                                         float* __restrict__ y_slots,
                                                         std::uint32_t r,
@@ -714,7 +705,7 @@ __device__ __forceinline__ void w2_compacted_group_body(const rc::CompactLayerVi
         if (lane == 0) {
 #pragma unroll
             for (int c = 0; c < C; ++c)
-                y_slots[std::size_t(grp.slot[c]) * L + r] = 0.0F;
+                y_slots[std::size_t(grp.slot[base + c]) * L + r] = 0.0F;
         }
         return;
     }
@@ -722,6 +713,7 @@ __device__ __forceinline__ void w2_compacted_group_body(const rc::CompactLayerVi
     const std::uint8_t* agrp = view.alive_grp + m.alive_offset;
     const std::uint32_t row_bytes = padded >> 1;
     const std::uint32_t n_u4 = padded >> 5;
+    const std::uint32_t alive = m.alive_count;
     const uint4* w_row_u4 = reinterpret_cast<const uint4*>(
         view.w2_w + m.w2_w_offset + std::size_t(r) * row_bytes);
     const std::uint8_t* s_row =
@@ -744,7 +736,7 @@ __device__ __forceinline__ void w2_compacted_group_body(const rc::CompactLayerVi
             const std::uint32_t g_lo = g0 & 0xFFU;
             const std::uint32_t g_hi = (g1 >> 24) & 0xFFU;
             float w0, w1, w2, w3, w4v, w5, w6, w7;
-            if (g_lo == g_hi) {
+            if (kb + 7U < alive && g_lo == g_hi) {
                 const float sc = rb_group_scale_cached(s_row, g_lo, prev_g, prev_sc);
                 w0 = dev_e2m1_2x(w) * sc;
                 w1 = dev_e2m1_2x(w >> 4) * sc;
@@ -766,7 +758,7 @@ __device__ __forceinline__ void w2_compacted_group_body(const rc::CompactLayerVi
             }
 #pragma unroll
             for (int c = 0; c < C; ++c) {
-                const float* hc = h_slots + std::size_t(grp.slot[c]) * H + kb;
+                const float* hc = h_slots + std::size_t(grp.slot[base + c]) * H + kb;
                 const float4 h0 = __ldg(reinterpret_cast<const float4*>(hc));
                 const float4 h1 = __ldg(reinterpret_cast<const float4*>(hc + 4U));
                 float part = fmaf(w0, h0.x, fmaf(w1, h0.y, fmaf(w2, h0.z, w3 * h0.w)));
@@ -784,7 +776,7 @@ __device__ __forceinline__ void w2_compacted_group_body(const rc::CompactLayerVi
     for (int c = 0; c < C; ++c) {
         const float v = warp_sum32(acc[c]);
         if (lane == 0) {
-            y_slots[std::size_t(grp.slot[c]) * L + r] = scale * __ldg(wts + grp.slot[c]) * v;
+            y_slots[std::size_t(grp.slot[base + c]) * L + r] = scale * __ldg(wts + grp.slot[base + c]) * v;
         }
     }
 }
@@ -804,38 +796,19 @@ __global__ void k_w2_compacted_grouped(rc::CompactLayerView view,
     for (unsigned gid = blockIdx.y; gid < ng; gid += gridDim.y) {
         const MoeExpertGroup& grp = groups[gid];
         const rc::ExpertMeta m = view.meta[grp.lid];
-        if (grp.cnt <= 8U) {
-            switch (grp.cnt) {
-                case 1U: w2_compacted_group_body<1>(view, m, grp, h_slots, y_slots, r, scale, wts, lane); break;
-                case 2U: w2_compacted_group_body<2>(view, m, grp, h_slots, y_slots, r, scale, wts, lane); break;
-                case 3U: w2_compacted_group_body<3>(view, m, grp, h_slots, y_slots, r, scale, wts, lane); break;
-                case 4U: w2_compacted_group_body<4>(view, m, grp, h_slots, y_slots, r, scale, wts, lane); break;
-                case 5U: w2_compacted_group_body<5>(view, m, grp, h_slots, y_slots, r, scale, wts, lane); break;
-                case 6U: w2_compacted_group_body<6>(view, m, grp, h_slots, y_slots, r, scale, wts, lane); break;
-                case 7U: w2_compacted_group_body<7>(view, m, grp, h_slots, y_slots, r, scale, wts, lane); break;
-                default: w2_compacted_group_body<8>(view, m, grp, h_slots, y_slots, r, scale, wts, lane); break;
-            }
-        } else {
-            for (unsigned base = 0U; base < grp.cnt; base += 8U) {
-                const unsigned rem = grp.cnt - base;
-                const unsigned n = rem < 8U ? rem : 8U;
-                MoeExpertGroup sub{};
-                sub.lid = grp.lid;
-                sub.cnt = n;
-                for (unsigned c = 0U; c < n; ++c) {
-                    sub.tok[c] = grp.tok[base + c];
-                    sub.slot[c] = grp.slot[base + c];
-                }
-                switch (n) {
-                    case 1U: w2_compacted_group_body<1>(view, m, sub, h_slots, y_slots, r, scale, wts, lane); break;
-                    case 2U: w2_compacted_group_body<2>(view, m, sub, h_slots, y_slots, r, scale, wts, lane); break;
-                    case 3U: w2_compacted_group_body<3>(view, m, sub, h_slots, y_slots, r, scale, wts, lane); break;
-                    case 4U: w2_compacted_group_body<4>(view, m, sub, h_slots, y_slots, r, scale, wts, lane); break;
-                    case 5U: w2_compacted_group_body<5>(view, m, sub, h_slots, y_slots, r, scale, wts, lane); break;
-                    case 6U: w2_compacted_group_body<6>(view, m, sub, h_slots, y_slots, r, scale, wts, lane); break;
-                    case 7U: w2_compacted_group_body<7>(view, m, sub, h_slots, y_slots, r, scale, wts, lane); break;
-                    default: w2_compacted_group_body<8>(view, m, sub, h_slots, y_slots, r, scale, wts, lane); break;
-                }
+        // Chunk in groups of 8 directly via `base` offset (zero local struct copy).
+        for (unsigned base = 0U; base < grp.cnt; base += 8U) {
+            const unsigned rem = grp.cnt - base;
+            const unsigned n = rem < 8U ? rem : 8U;
+            switch (n) {
+                case 1U: w2_compacted_group_body<1>(view, m, grp, base, h_slots, y_slots, r, scale, wts, lane); break;
+                case 2U: w2_compacted_group_body<2>(view, m, grp, base, h_slots, y_slots, r, scale, wts, lane); break;
+                case 3U: w2_compacted_group_body<3>(view, m, grp, base, h_slots, y_slots, r, scale, wts, lane); break;
+                case 4U: w2_compacted_group_body<4>(view, m, grp, base, h_slots, y_slots, r, scale, wts, lane); break;
+                case 5U: w2_compacted_group_body<5>(view, m, grp, base, h_slots, y_slots, r, scale, wts, lane); break;
+                case 6U: w2_compacted_group_body<6>(view, m, grp, base, h_slots, y_slots, r, scale, wts, lane); break;
+                case 7U: w2_compacted_group_body<7>(view, m, grp, base, h_slots, y_slots, r, scale, wts, lane); break;
+                default: w2_compacted_group_body<8>(view, m, grp, base, h_slots, y_slots, r, scale, wts, lane); break;
             }
         }
     }

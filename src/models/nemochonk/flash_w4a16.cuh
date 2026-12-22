@@ -396,13 +396,13 @@ __global__ __launch_bounds__(32 * Waves) void rm_iu4_x16_clamp_to_x16_kernel(
 
 inline constexpr unsigned kWmmaDecodeMinRows = 6U;
 inline constexpr unsigned kWmmaDecodeMaxRows = 32U;
-inline bool use_wmma_decode(unsigned bm) { return bm >= kWmmaDecodeMinRows; }
+inline bool use_wmma_decode(unsigned bm) { return bm >= kWmmaDecodeMinRows && bm <= kWmmaDecodeMaxRows; }
 
 inline void enqueue_rm_iu4_x16_clamp_to_x16(RmIu4View v, const _Float16 *xt, _Float16 *h_x16,
                                             hipStream_t stream, float clamp, unsigned waves = 0U) {
     const auto go_tc4 = [&](auto wv) {
         constexpr unsigned W = decltype(wv)::value;
-        const unsigned cols = (v.count / 16U + 3U) / 4U;
+        const unsigned cols = (v.count + 63U) / 64U;
         const unsigned gx = (v.rows + 16U * W - 1U) / (16U * W);
         v.tile0 = 0U;
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (rm_iu4_x16_clamp_to_x16_kernel<4U, W>), dim3(cols, gx), dim3(32U * W), 0, stream, v, xt, h_x16, clamp);
@@ -437,7 +437,7 @@ inline void enqueue_rm_iu4_x16(RmIu4View v, const _Float16 *xt, hipStream_t stre
                                float clamp = -1.0f, unsigned waves = 0U) {
     const auto go_tc4 = [&](auto wv) {
         constexpr unsigned W = decltype(wv)::value;
-        const unsigned cols = (v.count / 16U + 3U) / 4U;
+        const unsigned cols = (v.count + 63U) / 64U;
         const unsigned gx = (v.rows + 16U * W - 1U) / (16U * W);
         v.tile0 = 0U;
         if (clamp >= 0.0f) {
@@ -1088,7 +1088,7 @@ template <unsigned Waves, unsigned TC = 1U> struct CompactW2Mxfp4Cols {
                         }
                     }
                 } else {
-                    // Group boundary within the 8-nibble word (at most 2 distinct groups).
+                    // Group boundary within the 8-nibble word (compacted neurons may span >2 groups; cached via refresh_sc).
 #pragma unroll
                     for (unsigned p = 0; p < 4U; ++p) {
                         const unsigned k_even = kk + p * 2U;
