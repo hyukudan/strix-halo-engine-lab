@@ -2632,7 +2632,7 @@ class FlashFastCudaRunner {
 #ifdef STRIX_ROW_TIERSTREAM
     gpu::GatedBank *ts_bank_ = nullptr;
     ts_dg_device_view ts_view_{};
-    bool ts_1pass_enabled_ = false; // opt-in STRIX_F422_TS_1PASS=1 pending ss_begin-already-open fix
+    bool ts_1pass_enabled_ = true; // default on; override with STRIX_F422_TS_1PASS=0
     bool ts_1pass_open_ = false;
     std::unique_ptr<gpu::Buffer<unsigned>> ts_route_view_buf_;
     std::vector<std::vector<int32_t>> ts_last_hot_;
@@ -3513,12 +3513,16 @@ class FlashFastCudaRunner {
             }
         } ts_pass_guard{};
         if (ts_bank_ && ts_1pass_enabled_ && T == 1U) {
-            unsigned trunk_moe = 0U;
+            unsigned ts_trunk_moe = 0U;
             for (const auto &L : layers_)
-                if (L.has_moe) ++trunk_moe;
-            ts_bank_->begin_pass(stream_, trunk_moe);
-            ts_1pass_open_ = true;
-            ts_pass_guard = {ts_bank_, stream_, &ts_1pass_open_, false};
+                if (L.has_moe && L.moe->slot >= ts_slot_offset_ &&
+                    !(ragged_ && ragged_->is_compacted(L.moe->slot)))
+                    ++ts_trunk_moe;
+            if (ts_trunk_moe > 0U) {
+                ts_bank_->begin_pass(stream_, ts_trunk_moe);
+                ts_1pass_open_ = true;
+                ts_pass_guard = {ts_bank_, stream_, &ts_1pass_open_, false};
+            }
         }
 #endif
 
