@@ -775,8 +775,9 @@ const float* Engine::Impl::run_unit(std::span<const UnitMember> unit, bool slots
     const bool pf_stats = task.open;
     if (i4_on) jit_begin();
     else if (pf_stats) jit_collect();
-    // run_unit() only runs when m >= 2 (interleaved) and never calls capture_tap/tap_sink; taps_on alone (e.g. set for
-    // another live drafter context while this prefill has no tap_sink) does not observe leading chunks' rows.
+    // Prompt-chunk units have m >= 2; a multi-slot unit's tail may have m == 1 (slots: never headless).
+    // run_unit() never calls capture_tap/tap_sink; taps_on alone (e.g. set for another live drafter context while this
+    // prefill has no tap_sink) does not observe leading chunks' rows.
     const bool unit_observed = (taps_on && static_cast<bool>(tap_sink)) || check_prompt_outputs;
     std::size_t last_skip0 = 0;  // headless chunks of the last layer (their final post is not run)
     for (unsigned L = L0; L < L1; ++L) {
