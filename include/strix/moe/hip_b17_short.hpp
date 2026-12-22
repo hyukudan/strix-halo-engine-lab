@@ -1,7 +1,7 @@
 #pragma once
 #include "strix/exec/hip_graph_cache.hpp"
 #include "strix/hip/arch.hpp"
-#include "strix/hip_ds41_formats.hpp"
+#include "strix/moe/hip_routed_views.hpp"
 
 namespace strix::moe_core {
 inline constexpr unsigned short_b17_rows = 16;
