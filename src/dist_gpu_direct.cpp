@@ -273,7 +273,7 @@ public:
         check(hipStreamSynchronize(nullptr), "checksum scratch initialization");
         if (envcfg::flag("STRIX_DIST_GPU_TIMING", false)) {
             timing_ = true;
-            for (auto* e : {&t_scatter0_, &t_scatter1_, &t_gather0_, &t_gather1_}) check(hipEventCreateWithFlags(e, hipEventReleaseToSystem), "timing event");
+            for (auto* e : {&t_scatter0_, &t_scatter1_, &t_wait0_, &t_gather0_, &t_gather1_}) check(hipEventCreateWithFlags(e, hipEventReleaseToSystem), "timing event");
         }
         // Signal memory (fine-grained, written by the CPU, polled by the stream's wait packet).
         check(hipExtMallocWithFlags(reinterpret_cast<void**>(&flag_), 8, hipMallocSignalMemory), "flag");
@@ -325,7 +325,7 @@ public:
         if (produced_) (void)hipHostFree(produced_);
         if (dummy_local_) (void)hipFree(dummy_local_);
         if (dummy_remote_) (void)hipFree(dummy_remote_);
-        if (timing_) for (auto e : {t_scatter0_, t_scatter1_, t_gather0_, t_gather1_}) if (e) (void)hipEventDestroy(e);
+        if (timing_) for (auto e : {t_scatter0_, t_scatter1_, t_wait0_, t_gather0_, t_gather1_}) if (e) (void)hipEventDestroy(e);
     }
     [[nodiscard]] std::size_t capacity() const noexcept override { return capacity_ * links_.size() - gpu_direct_header_bytes; }
     [[nodiscard]] std::string name() const override {
@@ -544,6 +544,7 @@ public:
     void gather(hipStream_t stream, void* remote) {
         const auto& x = current_;
         trace("finish: wait + gather enqueued", x.sequence);
+        if (timing_) check(hipEventRecord(t_wait0_, stream), "timing event");
         // The stream waits until the progress thread has seen every RX part land (the flag is monotonic).
         check(hipStreamWaitValue64(stream, flag_device_, x.sequence, hipStreamWaitValueGte, ~std::uint64_t{0}),
               "wait for the received sequence");
@@ -896,13 +897,15 @@ private:
             if (timed_pending_) {
                 timed_pending_ = false;
                 spin_event(t_gather1_, "timed gather", deadline);
-                float a = 0, b = 0, c = 0;
+                float a = 0, b = 0, c = 0, w = 0;
                 if (hipEventElapsedTime(&a, t_scatter0_, t_scatter1_) == hipSuccess &&
                     hipEventElapsedTime(&b, t_scatter1_, t_gather0_) == hipSuccess &&
-                    hipEventElapsedTime(&c, t_gather0_, t_gather1_) == hipSuccess) {
+                    hipEventElapsedTime(&c, t_gather0_, t_gather1_) == hipSuccess &&
+                    hipEventElapsedTime(&w, t_wait0_, t_gather0_) == hipSuccess) {
                     std::lock_guard lock(stats_mutex_);
                     stats_.scatter_gpu += a * 1e-3;
                     stats_.wait_gpu += b * 1e-3;
+                    stats_.exposed_wait_gpu += w * 1e-3;
                     stats_.gather_gpu += c * 1e-3;
                     ++stats_.timed;
                 }
@@ -1160,7 +1163,7 @@ private:
     std::uint64_t* produced_ = nullptr;        // host view: the last sequence whose scatter completed
     std::uint64_t* produced_device_ = nullptr; // the same, for the scatter kernel
     bool timing_ = false, timed_pending_ = false;
-    hipEvent_t t_scatter0_{}, t_scatter1_{}, t_gather0_{}, t_gather1_{};
+    hipEvent_t t_scatter0_{}, t_scatter1_{}, t_wait0_{}, t_gather0_{}, t_gather1_{};
     std::uint64_t* flag_device_ = nullptr;
     Exchange current_;
     hipStream_t boot_stream_ = nullptr;

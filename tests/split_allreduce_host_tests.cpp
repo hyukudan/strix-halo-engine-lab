@@ -372,6 +372,108 @@ void test_abandon_cancels_and_move_disarms() {
     }
 }
 
+void test_alignment_36_i4b64() {
+    constexpr std::size_t kAlign = 36U;
+
+    // Helper: verify contiguous sum, max_chunk bound, and alignment of every non-final boundary.
+    auto check_aligned = [](const strix::dist::SplitAllReducePlan& p,
+                            std::size_t total,
+                            std::size_t max_chunk,
+                            std::size_t expected_chunks) {
+        CHECK(p.valid());
+        CHECK(p.alignment == kAlign);
+        CHECK(p.chunk_count() == expected_chunks);
+        std::size_t off = 0U;
+        for (std::size_t i = 0U; i < p.chunk_count(); ++i) {
+            const auto& c = p.chunk(i);
+            CHECK(c.offset == off);
+            CHECK(c.bytes > 0U);
+            CHECK(c.bytes <= max_chunk);
+            if (i + 1U < p.chunk_count()) {
+                CHECK((c.bytes % kAlign) == 0U);
+            }
+            off += c.bytes;
+        }
+        CHECK(off == total);
+    };
+
+    // Exact multiple, 3 chunks (3 * 36 = 108, max_chunk = 50)
+    check_aligned(strix::dist::plan_equal_chunks(108U, 50U, kAlign), 108U, 50U, 3U);
+
+    // Exact multiple, large balanced 3 chunks (9 * 36 = 324, max_chunk = 144)
+    {
+        const auto p = strix::dist::plan_equal_chunks(324U, 144U, kAlign);
+        check_aligned(p, 324U, 144U, 3U);
+        for (const auto& c : p.chunks) CHECK(c.bytes == 108U);
+    }
+
+    // Non-multiple where merging remainder into last chunk would exceed max_chunk:
+    // 100 bytes @ max_chunk=50, align=36 -> [0,36), [36,72), [72,100)
+    {
+        const auto p = strix::dist::plan_equal_chunks(100U, 50U, kAlign);
+        check_aligned(p, 100U, 50U, 3U);
+        CHECK(p.chunk(0U).bytes == 36U);
+        CHECK(p.chunk(1U).bytes == 36U);
+        CHECK(p.chunk(2U).bytes == 28U);
+    }
+
+    // Non-multiple where remainder fits in last aligned chunk:
+    // 100 bytes @ max_chunk=70, align=36 -> [0,36), [36,100)
+    {
+        const auto p = strix::dist::plan_equal_chunks(100U, 70U, kAlign);
+        check_aligned(p, 100U, 70U, 2U);
+        CHECK(p.chunk(0U).bytes == 36U);
+        CHECK(p.chunk(1U).bytes == 64U);
+    }
+
+    // Small buffer smaller than alignment -> single chunk
+    {
+        const auto p = strix::dist::plan_equal_chunks(20U, 100U, kAlign);
+        check_aligned(p, 20U, 100U, 1U);
+        CHECK(p.chunk(0U).bytes == 20U);
+    }
+
+    // chunks == 1 (exact multiple <= max_chunk)
+    {
+        const auto p = strix::dist::plan_equal_chunks(72U, 72U, kAlign);
+        check_aligned(p, 72U, 72U, 1U);
+        CHECK(p.chunk(0U).bytes == 72U);
+    }
+
+    // alignment == 0 is normalized to 1
+    {
+        const auto p = strix::dist::plan_equal_chunks(10U, 4U, 0U);
+        CHECK(p.valid());
+        CHECK(p.alignment == 1U);
+        CHECK(p.chunk_count() == 3U);
+        std::size_t sum = 0U;
+        for (const auto& c : p.chunks) {
+            CHECK(c.bytes > 0U && c.bytes <= 4U);
+            sum += c.bytes;
+        }
+        CHECK(sum == 10U);
+    }
+
+    // Non-multiple where 1-byte remainder merges into last aligned chunk (109 @ max_chunk=50, align=36)
+    {
+        const auto p = strix::dist::plan_equal_chunks(109U, 50U, kAlign);
+        check_aligned(p, 109U, 50U, 3U);
+        CHECK(p.chunk(0U).bytes == 36U);
+        CHECK(p.chunk(1U).bytes == 36U);
+        CHECK(p.chunk(2U).bytes == 37U);
+    }
+
+    // Non-multiple with 4 chunks where remainder cannot merge into last aligned chunk (136 @ max_chunk=50, align=36)
+    {
+        const auto p = strix::dist::plan_equal_chunks(136U, 50U, kAlign);
+        check_aligned(p, 136U, 50U, 4U);
+        CHECK(p.chunk(0U).bytes == 36U);
+        CHECK(p.chunk(1U).bytes == 36U);
+        CHECK(p.chunk(2U).bytes == 36U);
+        CHECK(p.chunk(3U).bytes == 28U);
+    }
+}
+
 void test_single_and_four_chunks() {
     std::byte tx[1]{};
     std::byte rx[1]{};
@@ -406,6 +508,7 @@ void test_single_and_four_chunks() {
 int main() {
     test_chunk_splitting_6_34mb();
     test_invalid_and_zero_sizes();
+    test_alignment_36_i4b64();
     test_preceding_hint_matches_split_first_chunk();
     test_state_transitions_two_chunks();
     test_error_propagation_and_exceptions();

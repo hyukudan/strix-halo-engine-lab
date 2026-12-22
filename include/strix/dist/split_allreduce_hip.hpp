@@ -70,6 +70,7 @@ struct SplitAllReducePlan {
     const std::size_t rem_bytes = payload_bytes % eff_align;
 
     // Ensure largest chunk (including any trailing unaligned remainder) fits in max_chunk.
+    bool separate_rem = false;
     while (true) {
         const std::size_t base_units = units / n_chunks;
         const std::size_t extra_units = units % n_chunks;
@@ -77,7 +78,20 @@ struct SplitAllReducePlan {
         const std::size_t last_bytes =
             (base_units + ((n_chunks - 1U) < extra_units ? 1U : 0U)) * eff_align + rem_bytes;
         if (base_units > 0U && max_aligned <= max_chunk && last_bytes <= max_chunk) {
+            separate_rem = false;
             break;
+        }
+        // If merging rem_bytes onto the last aligned chunk overflows max_chunk (or n_chunks > units),
+        // try placing rem_bytes in its own final chunk so all non-final boundaries stay aligned.
+        if (rem_bytes > 0U && n_chunks >= 2U) {
+            const std::size_t aligned_chunks = n_chunks - 1U;
+            const std::size_t sep_base = units / aligned_chunks;
+            const std::size_t sep_extra = units % aligned_chunks;
+            const std::size_t sep_max = (sep_base + (sep_extra > 0U ? 1U : 0U)) * eff_align;
+            if (sep_base > 0U && sep_max <= max_chunk && rem_bytes <= max_chunk) {
+                separate_rem = true;
+                break;
+            }
         }
         ++n_chunks;
         if (n_chunks > payload_bytes) {
@@ -86,18 +100,29 @@ struct SplitAllReducePlan {
         }
     }
 
-    const std::size_t base_units = units / n_chunks;
-    const std::size_t extra_units = units % n_chunks;
-
     plan.chunks.reserve(n_chunks);
     std::size_t offset = 0U;
-    for (std::size_t i = 0U; i < n_chunks; ++i) {
-        std::size_t len = (base_units + (i < extra_units ? 1U : 0U)) * eff_align;
-        if (i + 1U == n_chunks) {
-            len += rem_bytes;
+    if (separate_rem) {
+        const std::size_t aligned_chunks = n_chunks - 1U;
+        const std::size_t base_units = units / aligned_chunks;
+        const std::size_t extra_units = units % aligned_chunks;
+        for (std::size_t i = 0U; i < aligned_chunks; ++i) {
+            const std::size_t len = (base_units + (i < extra_units ? 1U : 0U)) * eff_align;
+            plan.chunks.push_back(SplitChunk{offset, len});
+            offset += len;
         }
-        plan.chunks.push_back(SplitChunk{offset, len});
-        offset += len;
+        plan.chunks.push_back(SplitChunk{offset, rem_bytes});
+    } else {
+        const std::size_t base_units = units / n_chunks;
+        const std::size_t extra_units = units % n_chunks;
+        for (std::size_t i = 0U; i < n_chunks; ++i) {
+            std::size_t len = (base_units + (i < extra_units ? 1U : 0U)) * eff_align;
+            if (i + 1U == n_chunks) {
+                len += rem_bytes;
+            }
+            plan.chunks.push_back(SplitChunk{offset, len});
+            offset += len;
+        }
     }
     return plan;
 }
@@ -144,6 +169,7 @@ enum class SplitAllReduceState : unsigned char {
 //   - void expect_next(std::size_t bytes, unsigned rings)
 //   - void start(StreamT stream, const void* local, std::size_t bytes, const IdentityT& identity)
 //   - void finish(StreamT stream, void* remote)
+//   - bool signal_cancel(const char* reason) noexcept
 //   - std::string failure() const
 //
 // `IdentityFn` is called as `identity_fn()` for each chunk to assign sequential
