@@ -249,6 +249,22 @@ levers = "fast"
 [presets.turbo]
 levers = "turbo"
 
+# Multi-device placement (strix-serve / strix-router). Each node holds the full Nano-95B GGUF and serves
+# independent requests as a DP2 replica through apps/hip_nemochonk_nano_serve_main.cpp (single-node identity).
+[multi_device]
+version = 1
+default = "single"
+fallback = "single"
+
+[multi_device.forms.replica]
+ranks = 2
+objective = "throughput"
+
+[multi_device.regimes.concurrent]
+phase = "request"
+min_ready_requests = 2
+prefer = ["replica"]
+
 [multi_device.partition]
 layers = 40
 width = 3072
