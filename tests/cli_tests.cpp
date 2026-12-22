@@ -590,8 +590,23 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
                 "CLI effective config is the shared resolver's");
         require(placed_command.preset->config.find("multi_device")->find("rule")->as_string() == "explicit",
                 "explicit placement is reported");
+        // Build a copy of qwen3.8-27b.toml with no [multi_device] section for negative placement assertions
+        // (the shipped models/qwen3.8-27b.toml now declares DP2 replica placement).
+        std::string raw_dense;
+        {
+            std::ifstream in(data / "models/qwen3.8-27b.toml");
+            std::stringstream buf;
+            buf << in.rdbuf();
+            raw_dense = buf.str();
+        }
+        const auto md_pos = raw_dense.find("\n[multi_device]");
+        const auto legacy_pos = raw_dense.find("\n[multi_device.legacy_env]", md_pos == std::string::npos ? 0 : md_pos + 1);
+        const std::string no_md_dense = (md_pos != std::string::npos && legacy_pos != std::string::npos)
+            ? raw_dense.substr(0, md_pos) + raw_dense.substr(legacy_pos)
+            : raw_dense;
+        const auto dense_no_md = strix::model_description::parse(no_md_dense);
         placed.placement = "replica";
-        refuses([&] { (void)resolve(placed, entries, matrix, probes, "bin", exists, &dense); }, "replica is not declared");
+        refuses([&] { (void)resolve(placed, entries, matrix, probes, "bin", exists, &dense_no_md); }, "replica is not declared");
         refuses([] { (void)parse({"run", "qwen3.8-27b", "--placement", "mirror"}); }, "--placement requires");
         refuses([] { (void)parse({"run", "qwen3.8-27b", "--device-count", "0"}); }, "--device-count");
         // --concurrency is the resolver's ready-request count (G21): parsed and bounded like --device-count.
@@ -601,10 +616,9 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
         refuses([] { (void)parse({"run", "qwen3.8-27b", "--concurrency", "0"}); }, "--concurrency");
         // Inspection vs execution: with a model whose two-device default is replica, --dry-run reports the command,
         // while a real launch is refused before anything executes (one engine process cannot run replicas).
-        std::stringstream text;
-        text << std::ifstream(data / "models/qwen3.8-27b.toml").rdbuf()
-             << "\n[multi_device]\nversion = 1\ndefault = \"replica\"\n[multi_device.forms.replica]\nranks = 2\n";
-        const auto replicated = strix::model_description::parse(text.str());
+        const std::string replicated_text = no_md_dense +
+            "\n[multi_device]\nversion = 1\ndefault = \"replica\"\n[multi_device.forms.replica]\nranks = 2\n";
+        const auto replicated = strix::model_description::parse(replicated_text);
         auto replica_run = parse({"run", "--model", "qwen3.8-27b", "--backend", "cuda", "--asset", "model.gguf",
                                   "--device-count", "2", "--dry-run"});
         std::ostringstream shown;
@@ -635,11 +649,20 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
             for (auto at = haystack.find(needle); at != std::string::npos; at = haystack.find(needle, at + 1)) ++n;
             return n;
         };
-        refuses([&] { (void)through_dispatch(data, with({"--device-count", "2", "--placement", "replica"},
-                                                        {"--profile", "fast", "--n-gen", "32"})); },
+        const auto no_md_root = fs::temp_directory_path() / "strix-cli-tests-no-replica-data";
+        fs::remove_all(no_md_root);
+        fs::create_directories(no_md_root / "models");
+        fs::create_directories(no_md_root / "support");
+        fs::copy_file(data / "support/matrix.toml", no_md_root / "support/matrix.toml");
+        for (const auto& item : fs::directory_iterator(data / "models"))
+            if (item.path().filename() != "qwen3.8-27b.toml") fs::copy_file(item.path(), no_md_root / "models" / item.path().filename());
+        std::ofstream(no_md_root / "models/qwen3.8-27b.toml") << no_md_dense;
+        refuses([&] { (void)through_dispatch(no_md_root, with({"--device-count", "2", "--placement", "replica"},
+                                                              {"--profile", "fast", "--n-gen", "32"})); },
                 "replica is not declared");
-        refuses([&] { (void)through_dispatch(data, with({"--device-count", "2", "--placement", "replica", "--dry-run"},
-                                                        {"--profile=fast"})); }, "replica is not declared");
+        refuses([&] { (void)through_dispatch(no_md_root, with({"--device-count", "2", "--placement", "replica", "--dry-run"},
+                                                              {"--profile=fast"})); }, "replica is not declared");
+        fs::remove_all(no_md_root);
         const auto passthrough = through_dispatch(data, with({"--dry-run"}, {"--profile", "fast", "--n-gen", "32"}));
         require(passthrough.first == 0 && count(passthrough.second, "--profile") == 1 &&
                 passthrough.second.find("# placement: single") != std::string::npos &&
@@ -652,7 +675,7 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
         fs::copy_file(data / "support/matrix.toml", root / "support/matrix.toml");
         for (const auto& item : fs::directory_iterator(data / "models"))
             if (item.path().filename() != "qwen3.8-27b.toml") fs::copy_file(item.path(), root / "models" / item.path().filename());
-        std::ofstream(root / "models/qwen3.8-27b.toml") << text.str();
+        std::ofstream(root / "models/qwen3.8-27b.toml") << replicated_text;
         refuses([&] { (void)through_dispatch(root, with({"--device-count", "2"}, {"--profile", "fast", "--n-gen", "32"})); },
                 "runs behind strix-router");
         const auto shown_replica = through_dispatch(root, with({"--device-count", "2", "--dry-run"},

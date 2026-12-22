@@ -33,6 +33,7 @@
 #include <atomic>
 #include <bit>
 #include <csignal>
+#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -316,6 +317,21 @@ private:
     sv::ApiConfig api_config(const Options& o) {
         sv::ApiConfig config;
         session_.configure_api(config);
+        if (std::error_code missing; !o.model.empty() && std::filesystem::exists(o.model, missing)) {
+            auto values = sv::Json::object();
+            values.set("mixed_prefill", sv::Json(o.mixed));
+            values.set("kv_layout", sv::Json(o.engine.packed_paged_kv ? "paged" : "linear"));
+            values.set("drafter", sv::Json(spec_.speculation_off ? "off" : engine_->has_mtp() ? "mtp+context" : "context"));
+            values.set("lane_speculation", sv::Json(!spec_.speculation_off && strix::envcfg::flag("STRIX_QWEN_LANE_SPEC", false)));
+#if defined(STRIX_QWEN_VISION_SERVE)
+            values.set("vision", sv::Json(vision_ && vision_->stack));
+#endif
+            const auto text = values.dump();
+            const auto tier = o.profile ? strix::profile::name(*o.profile) : "fast";
+            sv::bind_worker_execution_identity(config.deployment, "qwen35",
+                strix::model_content_identity_hex(strix::pack_content_identity(o.model)), tier,
+                "cfg=" + strix::model_content_identity_hex(strix::sha256_bytes_fast(std::as_bytes(std::span(text)))));
+        }
         config.model_id = "qwen3.8-27b";
         config.engine_description = "HIP dense packed CohortDecoder";
         q::hip_packed.bind(config, *tokenizer_);
