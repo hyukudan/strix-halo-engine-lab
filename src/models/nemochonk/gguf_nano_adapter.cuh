@@ -5878,7 +5878,11 @@ __global__ void hc_write_add_read_rmsnorm_batch_kernel(float *__restrict__ lanes
                                                        const float *__restrict__ w_read,
                                                        const float *__restrict__ gain,
                                                        float *__restrict__ dst_b,
-                                                       unsigned H, unsigned n_lanes, float eps) {
+                                                       unsigned H, unsigned n_lanes, float eps
+#ifdef __HIPCC__
+                                                       , _Float16 *__restrict__ fp16_out = nullptr
+#endif
+                                                       ) {
     __shared__ float smem[32];
     const unsigned t = blockIdx.x;
     float *lanes = lanes_b + size_t(t) * n_lanes * H;
@@ -5928,8 +5932,20 @@ __global__ void hc_write_add_read_rmsnorm_batch_kernel(float *__restrict__ lanes
         for (int i = 0; i < 3; ++i) {
             const unsigned idx = threadIdx.x + unsigned(i) * 256U;
             const float4 gv = __ldg(g4 + idx);
-            d4[idx] = make_float4(v[i].x * gv.x * inv, v[i].y * gv.y * inv,
-                                  v[i].z * gv.z * inv, v[i].w * gv.w * inv);
+            const float4 ov = make_float4(v[i].x * gv.x * inv, v[i].y * gv.y * inv,
+                                          v[i].z * gv.z * inv, v[i].w * gv.w * inv);
+            d4[idx] = ov;
+#ifdef __HIPCC__
+            if (fp16_out) {
+                const unsigned g = idx >> 4U;
+                const unsigned col = (idx & 15U) << 2U;
+                _Float16 *xt = fp16_out + (size_t(g) * gridDim.x + t) * 64U + col;
+                xt[0] = static_cast<_Float16>(ov.x);
+                xt[1] = static_cast<_Float16>(ov.y);
+                xt[2] = static_cast<_Float16>(ov.z);
+                xt[3] = static_cast<_Float16>(ov.w);
+            }
+#endif
         }
         return;
     }
@@ -5979,8 +5995,20 @@ __global__ void hc_write_add_read_rmsnorm_batch_kernel(float *__restrict__ lanes
             const unsigned idx = threadIdx.x + unsigned(i) * 256U;
             if (idx < 800U) {
                 const float4 gv = __ldg(g4 + idx);
-                d4[idx] = make_float4(v[i].x * gv.x * inv, v[i].y * gv.y * inv,
-                                      v[i].z * gv.z * inv, v[i].w * gv.w * inv);
+                const float4 ov = make_float4(v[i].x * gv.x * inv, v[i].y * gv.y * inv,
+                                              v[i].z * gv.z * inv, v[i].w * gv.w * inv);
+                d4[idx] = ov;
+#ifdef __HIPCC__
+                if (fp16_out) {
+                    const unsigned g = idx >> 4U;
+                    const unsigned col = (idx & 15U) << 2U;
+                    _Float16 *xt = fp16_out + (size_t(g) * gridDim.x + t) * 64U + col;
+                    xt[0] = static_cast<_Float16>(ov.x);
+                    xt[1] = static_cast<_Float16>(ov.y);
+                    xt[2] = static_cast<_Float16>(ov.z);
+                    xt[3] = static_cast<_Float16>(ov.w);
+                }
+#endif
             }
         }
         return;
@@ -6001,7 +6029,15 @@ __global__ void hc_write_add_read_rmsnorm_batch_kernel(float *__restrict__ lanes
         ss += r * r;
     }
     const float inv = rsqrtf(block_sum(ss, smem) / float(H) + eps);
-    for (unsigned j = threadIdx.x; j < H; j += blockDim.x) dst[j] = dst[j] * gain[j] * inv;
+    for (unsigned j = threadIdx.x; j < H; j += blockDim.x) {
+        const float ov = dst[j] * gain[j] * inv;
+        dst[j] = ov;
+#ifdef __HIPCC__
+        if (fp16_out) {
+            fp16_out[(size_t(j >> 6U) * gridDim.x + t) * 64U + (j & 63U)] = static_cast<_Float16>(ov);
+        }
+#endif
+    }
 }
 
 __global__ void hc_read_batch_kernel(const float *__restrict__ lanes_b, const float *__restrict__ w,
@@ -11072,6 +11108,16 @@ struct NanoRunner {
         }
     }
 
+#ifdef __HIPCC__
+    static bool hc_f16_out_enabled() noexcept {
+        static const bool enabled = [] {
+            const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_HC_F16_OUT");
+            return v != nullptr && v[0] == '1' && v[1] == '\0';
+        }();
+        return enabled;
+    }
+#endif
+
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
     bool can_mixer_overlap_layer(unsigned l, unsigned T) const {
 #ifdef STRIX_NANO_HAS_BLAS
@@ -11094,16 +11140,36 @@ struct NanoRunner {
 #endif
     }
 
+    bool can_ffn_overlap_layer(unsigned l, unsigned T) const {
+#ifdef STRIX_NANO_HAS_BLAS
+        if (!pf_ffn_overlap_enabled()) return false;
+        if (!tp2_shexp) return false;
+        if (T <= 8U || ep_world <= 1U || !ep_hooks.has_direct || !ep_hooks.direct_split_start) return false;
+        if (((T * cfg.hidden) % 256U) != 0U || ((T * cfg.latent) % 256U) != 0U) return false;
+        const std::string p = "blk." + std::to_string(l) + ".";
+        return store.map.count(p + "ffn_up_exps.weight") != 0;
+#else
+        (void)l; (void)T;
+        return false;
+#endif
+    }
+
     std::size_t next_ep_bytes(unsigned l, unsigned T, int phase) const {
         if (T <= 8U || ep_world <= 1U || !ep_hooks.has_direct) return 0U;
         const std::size_t bytes_h = std::size_t(dist::int8_g256_floats(T * cfg.hidden)) * sizeof(float);
         const std::size_t bytes_moe = tp2_shexp
             ? std::size_t(dist::int8_g256_floats(T * (cfg.latent + cfg.hidden))) * sizeof(float)
             : std::size_t(dist::int8_g256_floats(T * cfg.latent)) * sizeof(float);
+        auto moe_first_bytes = [&](unsigned ml) -> std::size_t {
+            if (can_ffn_overlap_layer(ml, T)) {
+                return ep_hooks.split_first_chunk_bytes ? ep_hooks.split_first_chunk_bytes(bytes_h) : bytes_h;
+            }
+            return bytes_moe;
+        };
         if (phase == 0) {
             const std::string p = "blk." + std::to_string(l) + ".";
             if (tp2_dense && store.map.count(p + "ffn_up.weight")) return bytes_h;
-            if (store.map.count(p + "ffn_up_exps.weight")) return bytes_moe;
+            if (store.map.count(p + "ffn_up_exps.weight")) return moe_first_bytes(l);
         }
         for (unsigned nl = l + 1U; nl < cfg.n_layers; ++nl) {
             const std::string np = "blk." + std::to_string(nl) + ".";
@@ -11113,7 +11179,7 @@ struct NanoRunner {
                 return bytes_h;
             }
             if (tp2_dense && store.map.count(np + "ffn_up.weight")) return bytes_h;
-            if (store.map.count(np + "ffn_up_exps.weight")) return bytes_moe;
+            if (store.map.count(np + "ffn_up_exps.weight")) return moe_first_bytes(nl);
         }
         return 0U;
     }
@@ -11160,6 +11226,15 @@ struct NanoRunner {
     static bool pf_mixer_overlap_enabled() noexcept {
         static const bool enabled = [] {
             const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_PF_MIXER_OVERLAP");
+            return v != nullptr && v[0] == '1' && v[1] == '\0';
+        }();
+        return enabled;
+    }
+
+    // Both ranks must configure identical STRIX_NANO_PF_FFN_OVERLAP values (matching STRIX_NANO_PF_MIXER_OVERLAP).
+    static bool pf_ffn_overlap_enabled() noexcept {
+        static const bool enabled = [] {
+            const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_PF_FFN_OVERLAP");
             return v != nullptr && v[0] == '1' && v[1] == '\0';
         }();
         return enabled;
@@ -11738,9 +11813,21 @@ struct NanoRunner {
         }
 #endif
         if (next_hc_read_w && next_norm_w && next_x_dst) {
+#ifdef __HIPCC__
+            _Float16 *fp16_dst = nullptr;
+            if (hc_f16_out_enabled() && T >= 16U && next_x_dst == pf.x->p && (cfg.hidden & 63U) == 0U &&
+                store.map.count(p + "ffn_up.weight") != 0 &&
+                pf.hip_x16_tmp && pf.hip_x16_tmp->n >= size_t(T) * cfg.hidden) {
+                fp16_dst = pf.hip_x16_tmp->p;
+            }
+            hc_write_add_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
+                pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
+                pf.y->p, next_hc_read_w, next_norm_w, next_x_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps, fp16_dst);
+#else
             hc_write_add_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
                 pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
                 pf.y->p, next_hc_read_w, next_norm_w, next_x_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps);
+#endif
         } else
         hc_write_add_batch_kernel<<<dim3(hc_write_blocks(cfg.hidden, cfg.hc_count), T), 256, 0, stream>>>(
             pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"), pf.y->p,
@@ -12017,9 +12104,21 @@ struct NanoRunner {
         prof_dec_mark(&dec_prof.attn_out_proj_ms);
         if (dec_prof_active) dec_prof.attn_out_bytes += mat_bytes_of(p + "attn_output.weight");
         if (next_hc_read_w && next_norm_w && next_x_dst) {
+#ifdef __HIPCC__
+            _Float16 *fp16_dst = nullptr;
+            if (hc_f16_out_enabled() && T >= 16U && next_x_dst == pf.x->p && (cfg.hidden & 63U) == 0U &&
+                store.map.count(p + "ffn_up.weight") != 0 &&
+                pf.hip_x16_tmp && pf.hip_x16_tmp->n >= size_t(T) * cfg.hidden) {
+                fp16_dst = pf.hip_x16_tmp->p;
+            }
+            hc_write_add_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
+                pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
+                pf.y->p, next_hc_read_w, next_norm_w, next_x_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps, fp16_dst);
+#else
             hc_write_add_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
                 pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
                 pf.y->p, next_hc_read_w, next_norm_w, next_x_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps);
+#endif
         } else
         hc_write_add_batch_kernel<<<dim3(hc_write_blocks(cfg.hidden, cfg.hc_count), T), 256, 0, stream>>>(
             pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"), pf.y->p,
@@ -12050,11 +12149,17 @@ struct NanoRunner {
             up_t.dtype == GgmlType::IU4_G64_SOA && dn_t.dtype == GgmlType::IU4_G64_SOA) {
             const size_t x_need = size_t(T) * cfg.hidden;
             const size_t h_need = size_t(T) * DINTER;
-            if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < x_need)
+            const bool x16_existed = (pf.hip_x16_tmp && pf.hip_x16_tmp->n >= x_need);
+            if (!x16_existed)
                 pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(x_need);
             if (!pf.hip_x16_act || pf.hip_x16_act->n < h_need)
                 pf.hip_x16_act = std::make_unique<gpu::Buffer<_Float16>>(h_need);
-            flash_w4a16::enqueue_f32_to_x16(pf.x->p, pf.hip_x16_tmp->p, T, cfg.hidden, stream);
+            const bool have_x16 = hc_f16_out_enabled() && x16_existed && skip_hc_read &&
+                                  (cfg.hidden & 63U) == 0U &&
+                                  (gdp_state.count(l) != 0 || attn_cache.count(l) != 0);
+            if (!have_x16) {
+                flash_w4a16::enqueue_f32_to_x16(pf.x->p, pf.hip_x16_tmp->p, T, cfg.hidden, stream);
+            }
             const auto *up_b = static_cast<const std::uint8_t *>(up_t.dev->p);
             flash_w4a16::RmIu4View v_up{
                 up_b, reinterpret_cast<const std::uint16_t *>(up_b + (size_t(DINTER) * cfg.hidden) / 2U),
@@ -12327,11 +12432,16 @@ struct NanoRunner {
                 su_t.dtype == GgmlType::IU4_G64_SOA && sd_t.dtype == GgmlType::IU4_G64_SOA) {
                 const size_t x_need = size_t(T) * cfg.hidden;
                 const size_t h_need = size_t(T) * SINTER;
-                if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < x_need)
+                const bool x16_existed = (pf.hip_x16_tmp && pf.hip_x16_tmp->n >= x_need);
+                if (!x16_existed)
                     pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(x_need);
                 if (!pf.hip_x16_act || pf.hip_x16_act->n < h_need)
                     pf.hip_x16_act = std::make_unique<gpu::Buffer<_Float16>>(h_need);
-                flash_w4a16::enqueue_f32_to_x16(pf.x->p, pf.hip_x16_tmp->p, T, cfg.hidden, stream);
+                const bool have_x16 = hc_f16_out_enabled() && x16_existed && (mixer_split && *mixer_split) &&
+                                      T >= 16U && (cfg.hidden & 63U) == 0U;
+                if (!have_x16) {
+                    flash_w4a16::enqueue_f32_to_x16(pf.x->p, pf.hip_x16_tmp->p, T, cfg.hidden, stream);
+                }
                 const auto *su_b = static_cast<const std::uint8_t *>(su_t.dev->p);
                 flash_w4a16::RmIu4View v_su{
                     su_b, reinterpret_cast<const std::uint16_t *>(su_b + (size_t(SINTER) * cfg.hidden) / 2U),
@@ -12359,7 +12469,6 @@ struct NanoRunner {
                 if (force_bf16_moe_ep)
                     throw std::runtime_error("STRIX_NANO_MOE_BF16 is not supported with --ep2-world 2");
                 if (tp2_moe) {
-                    const unsigned MINTER = local_moe_inter;
                     gpu::check(STRIX_GN_API(MemsetAsync)(pf.counts->p, 0, cfg.experts * sizeof(unsigned), stream));
                     moe_group_count_kernel<<<(total_slots + 255) / 256, 256, 0, stream>>>(
                         pf.moe_ids->p, total_slots, pf.counts->p);
@@ -12369,22 +12478,6 @@ struct NanoRunner {
                         pf.moe_ids->p, total_slots, pf.cursors->p, pf.sorted_orig_slot->p, pf.sorted_tok->p, cfg.top_k);
                     invert_perm_kernel<<<(total_slots + 255) / 256, 256, 0, stream>>>(
                         pf.sorted_orig_slot->p, pf.orig_to_sorted->p, total_slots);
-                    prof_start();
-                    if (mixer_split && *mixer_split) {
-                        nano_hip_pf::launch_moe_b17_w4a16_wmma_up(
-                            up_exps.dev->p, pf.offsets->p, pf.sorted_tok->p,
-                            pf.moe_z->p, pf.moe_z_bf16->p, pf.moe_act_bf16->p,
-                            cfg.experts, total_slots, cfg.latent, MINTER, cfg.expert_clamp, stream);
-                        if (mixer_split->has_more()) (void)mixer_split->advance();
-                        nano_hip_pf::launch_moe_b17_w4a16_wmma_down(
-                            dn_exps.dev->p, pf.offsets->p, pf.moe_act_bf16->p, pf.moe_slots->p,
-                            cfg.experts, total_slots, cfg.latent, MINTER, stream);
-                    } else {
-                        nano_hip_pf::launch_moe_b17_w4a16_wmma(
-                            up_exps.dev->p, dn_exps.dev->p, pf.offsets->p, pf.sorted_tok->p,
-                            pf.moe_z->p, pf.moe_z_bf16->p, pf.moe_act_bf16->p, pf.moe_slots->p,
-                            cfg.experts, total_slots, cfg.latent, MINTER, cfg.expert_clamp, stream);
-                    }
                 } else {
                     ep_remap_ids_kernel<<<(total_slots + 255) / 256, 256, 0, stream>>>(
                         pf.moe_ids->p, pf.ep_local_ids->p, total_slots, ep_exp_start, ep_exp_count);
@@ -12398,72 +12491,120 @@ struct NanoRunner {
                     moe_group_scatter_ep_kernel<<<(total_slots + 255) / 256, 256, 0, stream>>>(
                         pf.ep_local_ids->p, total_slots, pf.cursors->p, pf.sorted_orig_slot->p,
                         pf.sorted_tok->p, pf.orig_to_sorted->p, cfg.top_k);
+                }
+                const unsigned moe_exp_n = tp2_moe ? cfg.experts : ep_exp_count;
+                const unsigned moe_inter_n = tp2_moe ? local_moe_inter : INTER;
+                const bool use_ffn_overlap = can_ffn_overlap_layer(l, T);
+                if (use_ffn_overlap) {
+                    // Stage A (STRIX_NANO_PF_FFN_OVERLAP=1):
+                    // 1) UP runs under mixer_split.
+                    // 2) Finish mixer_split and its HC write/read so pf.x is ready.
+                    // 3) Run shared expert locally.
+                    // 4) Start shared-expert-only all-reduce; run DOWN + combine under it.
+                    // 5) Finish shared-expert all-reduce, then run small latent-only all-reduce.
+                    prof_start();
+                    nano_hip_pf::launch_moe_b17_w4a16_wmma_up(
+                        up_exps.dev->p, pf.offsets->p, pf.sorted_tok->p,
+                        pf.moe_z->p, pf.moe_z_bf16->p, pf.moe_act_bf16->p,
+                        moe_exp_n, total_slots, cfg.latent, moe_inter_n, cfg.expert_clamp, stream);
+                    if (mixer_split && *mixer_split) {
+                        while (mixer_split->has_more()) (void)mixer_split->advance();
+                        mixer_split->finish();
+                        if (finish_mixer_cb && *finish_mixer_cb) (*finish_mixer_cb)();
+                    }
+                    run_shexp_local();
+                    shexp_done_pre_ep = true;
+                    const unsigned n_ep_h = T * cfg.hidden;
+                    const unsigned n_ep_lat = T * cfg.latent;
+                    const std::size_t bytes_lat = std::size_t(dist::int8_g256_floats(n_ep_lat)) * sizeof(float);
+                    const unsigned shexp_tag = (l << 4U) | 5U;
+                    const unsigned lat_tag = (l << 4U) | 4U;
+                    Ep2Hooks::SplitExchange shexp_split =
+                        ep2_start_i8_prefill_split(pf.shexp_out->p, n_ep_h, shexp_tag, bytes_lat);
+                    if (!shexp_split) {
+                        ep2_exchange_i8_prefill(pf.shexp_out->p, n_ep_h, shexp_tag, bytes_lat);
+                    }
+                    nano_hip_pf::launch_moe_b17_w4a16_wmma_down(
+                        dn_exps.dev->p, pf.offsets->p, pf.moe_act_bf16->p, pf.moe_slots->p,
+                        moe_exp_n, total_slots, cfg.latent, moe_inter_n, stream);
+                    if (shexp_split && shexp_split.has_more()) (void)shexp_split.advance();
+                    pf_prof.moe_gemm_ms += prof_mark();
+                    moe_combine_partial_batch_kernel<<<T, 256, 0, stream>>>(
+                        pf.moe_slots->p, pf.orig_to_sorted->p, nullptr, pf.moe_weights->p,
+                        pf.moe_mixed->p, cfg.latent, cfg.top_k, cfg.expert_scale);
+                    if (shexp_split) {
+                        while (shexp_split.has_more()) (void)shexp_split.advance();
+                        shexp_split.finish();
+                        ep2_finish_i8_prefill_sum(pf.shexp_out->p, n_ep_h);
+                    }
+                    ep2_exchange_i8_prefill(pf.moe_mixed->p, n_ep_lat, lat_tag, next_ep_bytes(l, T, 2));
+                } else {
                     prof_start();
                     if (mixer_split && *mixer_split) {
                         nano_hip_pf::launch_moe_b17_w4a16_wmma_up(
                             up_exps.dev->p, pf.offsets->p, pf.sorted_tok->p,
                             pf.moe_z->p, pf.moe_z_bf16->p, pf.moe_act_bf16->p,
-                            ep_exp_count, total_slots, cfg.latent, INTER, cfg.expert_clamp, stream);
+                            moe_exp_n, total_slots, cfg.latent, moe_inter_n, cfg.expert_clamp, stream);
                         if (mixer_split->has_more()) (void)mixer_split->advance();
                         nano_hip_pf::launch_moe_b17_w4a16_wmma_down(
                             dn_exps.dev->p, pf.offsets->p, pf.moe_act_bf16->p, pf.moe_slots->p,
-                            ep_exp_count, total_slots, cfg.latent, INTER, stream);
+                            moe_exp_n, total_slots, cfg.latent, moe_inter_n, stream);
                     } else {
                         nano_hip_pf::launch_moe_b17_w4a16_wmma(
                             up_exps.dev->p, dn_exps.dev->p, pf.offsets->p, pf.sorted_tok->p,
                             pf.moe_z->p, pf.moe_z_bf16->p, pf.moe_act_bf16->p, pf.moe_slots->p,
-                            ep_exp_count, total_slots, cfg.latent, INTER, cfg.expert_clamp, stream);
+                            moe_exp_n, total_slots, cfg.latent, moe_inter_n, cfg.expert_clamp, stream);
                     }
-                }
-                pf_prof.moe_gemm_ms += prof_mark();
-                moe_combine_partial_batch_kernel<<<T, 256, 0, stream>>>(
-                    pf.moe_slots->p, pf.orig_to_sorted->p, nullptr, pf.moe_weights->p,
-                    pf.moe_mixed->p, cfg.latent, cfg.top_k, cfg.expert_scale);
+                    pf_prof.moe_gemm_ms += prof_mark();
+                    moe_combine_partial_batch_kernel<<<T, 256, 0, stream>>>(
+                        pf.moe_slots->p, pf.orig_to_sorted->p, nullptr, pf.moe_weights->p,
+                        pf.moe_mixed->p, cfg.latent, cfg.top_k, cfg.expert_scale);
 
-                // Complete overlapped mixer exchange and its hc write/read BEFORE
-                // either run_shexp_local() reads pf.x or the FFN join packs ep_tx_i8.
-                if (mixer_split && *mixer_split) {
-                    while (mixer_split->has_more()) (void)mixer_split->advance();
-                    mixer_split->finish();
-                    if (finish_mixer_cb && *finish_mixer_cb) (*finish_mixer_cb)();
-                }
+                    // Complete overlapped mixer exchange and its hc write/read BEFORE
+                    // either run_shexp_local() reads pf.x or the FFN join packs ep_tx_i8.
+                    if (mixer_split && *mixer_split) {
+                        while (mixer_split->has_more()) (void)mixer_split->advance();
+                        mixer_split->finish();
+                        if (finish_mixer_cb && *finish_mixer_cb) (*finish_mixer_cb)();
+                    }
 
-                const unsigned n_ep = T * cfg.latent;
-                const std::size_t next_bytes = next_ep_bytes(l, T, 2);
-                if (tp2_shexp) {
-                    run_shexp_local();
-                    shexp_done_pre_ep = true;
-                    ep2_exchange_i8_prefill(pf.moe_mixed->p, n_ep, (l << 4U) | 4U, next_bytes,
-                                            pf.shexp_out->p, T * cfg.hidden);
-                } else {
-                    if ((n_ep % 256U) != 0U)
-                        throw std::runtime_error("EP2 INT8_G256 requires (T * latent) % 256 == 0");
-                    const unsigned ep_groups = n_ep / 256U;
-                    const std::size_t wire_f32 = dist::int8_g256_floats(n_ep);
-                    const std::size_t wire_bytes = wire_f32 * sizeof(float);
-                    dist::pack_int8_g256<<<ep_groups, 64, 0, stream>>>(
-                        pf.moe_mixed->p, pf.ep_tx_i8->p, ep_groups);
-                    if (ep_hooks.direct_exchange &&
-                        ep_hooks.direct_exchange(stream,
-                                                 reinterpret_cast<const std::byte *>(pf.ep_tx_i8->p),
-                                                 reinterpret_cast<std::byte *>(pf.ep_rx_i8->p),
-                                                 wire_bytes, l, next_bytes)) {
-                        // Completed via USB4 GPU-direct rings.
+                    const unsigned n_ep = T * cfg.latent;
+                    const std::size_t next_bytes = next_ep_bytes(l, T, 2);
+                    if (tp2_shexp) {
+                        run_shexp_local();
+                        shexp_done_pre_ep = true;
+                        ep2_exchange_i8_prefill(pf.moe_mixed->p, n_ep, (l << 4U) | 4U, next_bytes,
+                                                pf.shexp_out->p, T * cfg.hidden);
                     } else {
-                        const std::size_t wire_u16 = wire_bytes / sizeof(std::uint16_t);
-                        gpu::check(STRIX_GN_API(MemcpyAsync)(ep_h_tx_u16.data(), pf.ep_tx_i8->p, wire_bytes,
-                                                             STRIX_GN_API(MemcpyDeviceToHost), stream));
-                        gpu::check(STRIX_GN_API(MemcpyAsync)(ep_h_ids.data(), pf.moe_ids->p,
-                                                             size_t(total_slots) * sizeof(unsigned),
-                                                             STRIX_GN_API(MemcpyDeviceToHost), stream));
-                        gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
-                        ep_hooks.exchange_raw_u16(std::span<const unsigned>(ep_h_ids.data(), total_slots),
-                                                  ep_h_tx_u16.data(), ep_h_rx_u16.data(), wire_u16);
-                        gpu::check(STRIX_GN_API(MemcpyAsync)(pf.ep_rx_i8->p, ep_h_rx_u16.data(), wire_bytes,
-                                                             STRIX_GN_API(MemcpyHostToDevice), stream));
+                        if ((n_ep % 256U) != 0U)
+                            throw std::runtime_error("EP2 INT8_G256 requires (T * latent) % 256 == 0");
+                        const unsigned ep_groups = n_ep / 256U;
+                        const std::size_t wire_f32 = dist::int8_g256_floats(n_ep);
+                        const std::size_t wire_bytes = wire_f32 * sizeof(float);
+                        dist::pack_int8_g256<<<ep_groups, 64, 0, stream>>>(
+                            pf.moe_mixed->p, pf.ep_tx_i8->p, ep_groups);
+                        if (ep_hooks.direct_exchange &&
+                            ep_hooks.direct_exchange(stream,
+                                                     reinterpret_cast<const std::byte *>(pf.ep_tx_i8->p),
+                                                     reinterpret_cast<std::byte *>(pf.ep_rx_i8->p),
+                                                     wire_bytes, l, next_bytes)) {
+                            // Completed via USB4 GPU-direct rings.
+                        } else {
+                            const std::size_t wire_u16 = wire_bytes / sizeof(std::uint16_t);
+                            gpu::check(STRIX_GN_API(MemcpyAsync)(ep_h_tx_u16.data(), pf.ep_tx_i8->p, wire_bytes,
+                                                                 STRIX_GN_API(MemcpyDeviceToHost), stream));
+                            gpu::check(STRIX_GN_API(MemcpyAsync)(ep_h_ids.data(), pf.moe_ids->p,
+                                                                 size_t(total_slots) * sizeof(unsigned),
+                                                                 STRIX_GN_API(MemcpyDeviceToHost), stream));
+                            gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+                            ep_hooks.exchange_raw_u16(std::span<const unsigned>(ep_h_ids.data(), total_slots),
+                                                      ep_h_tx_u16.data(), ep_h_rx_u16.data(), wire_u16);
+                            gpu::check(STRIX_GN_API(MemcpyAsync)(pf.ep_rx_i8->p, ep_h_rx_u16.data(), wire_bytes,
+                                                                 STRIX_GN_API(MemcpyHostToDevice), stream));
+                        }
+                        dist::sum_mapped_int8_g256<<<ep_groups, 64, 0, stream>>>(
+                            pf.ep_tx_i8->p, pf.ep_rx_i8->p, pf.moe_mixed->p, ep_groups);
                     }
-                    dist::sum_mapped_int8_g256<<<ep_groups, 64, 0, stream>>>(
-                        pf.ep_tx_i8->p, pf.ep_rx_i8->p, pf.moe_mixed->p, ep_groups);
                 }
                 rmsnorm_rows_inplace_kernel<<<T, 256, 0, stream>>>(
                     pf.moe_mixed->p, store.f32(p + "ffn_routed_norm.weight"), cfg.latent, cfg.rms_eps);
@@ -13038,9 +13179,14 @@ struct NanoRunner {
                 if (mixer_split) {
                     finish_mixer_cb = [this, p, T, n_ep_mix, next_wr, next_gn, next_dst, is_gdp_l]() {
                         ep2_finish_i8_prefill_sum(pf.y->p, n_ep_mix);
+                        _Float16 *fp16_dst = (hc_f16_out_enabled() && T >= 16U && next_dst == pf.x->p &&
+                                              (cfg.hidden & 63U) == 0U &&
+                                              pf.hip_x16_tmp && pf.hip_x16_tmp->n >= size_t(T) * cfg.hidden)
+                                                 ? pf.hip_x16_tmp->p
+                                                 : nullptr;
                         hc_write_add_read_rmsnorm_batch_kernel<<<T, 256, 0, stream>>>(
                             pf.lanes->p, store.f32(p + "hc_attn_mix.weight"), store.f32(p + "hc_attn_write.weight"),
-                            pf.y->p, next_wr, next_gn, next_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps);
+                            pf.y->p, next_wr, next_gn, next_dst, cfg.hidden, cfg.hc_count, cfg.rms_eps, fp16_dst);
                         if (is_gdp_l) pf_prof.gdp_out_ms += prof_mark();
                         else pf_prof.attn_out_ms += prof_mark();
                     };
