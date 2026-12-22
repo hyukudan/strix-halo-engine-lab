@@ -3537,6 +3537,7 @@ class FlashFastCudaRunner {
                 L.dsa->used -= (total - kept);
         }
         gpu::check(cudaStreamSynchronize(stream_));
+        last_row_ = kept - 1U;
     }
 
     std::uint64_t hidden_digest() { return hidden_digest(last_row_); }
