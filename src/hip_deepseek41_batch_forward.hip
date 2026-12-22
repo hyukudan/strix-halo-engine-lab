@@ -20,10 +20,10 @@ static_assert(batch_rows::site_part_rows == ds41::site_part_rows && batch_rows::
 static_assert(batch_rows::physical_rows == ds41::route_entry_max_rows && batch_rows::qualified_rows == ds41::build_routes_base_rows);
 static_assert(BatchForward::extended_max_rows == batch_rows::physical_rows);
 
-// The pair control frame carries sampled rows as one 32-bit wire mask (serve::sampling_row_wire_mask). A step wider
-// than the mask (strix/deepseek41_batch_rows.hpp) has no bit for its rows past it: they are greedy rows.
+// The pair control frame carries sampled rows as one 64-bit wire mask (serve::sampling_row_wire_mask64, low 32 bits in
+// pflags, high 32 bits in reserved_prefill[0]). A step wider than the mask has no bit for its rows past it.
 template <class Row>
-[[nodiscard]] constexpr std::uint32_t wire_row_bit(Row row) {
+[[nodiscard]] constexpr std::uint64_t wire_row_bit(Row row) {
     static_assert(std::is_unsigned_v<Row>);
     return batch_rows::wire_row_bit(static_cast<std::uint32_t>(row));
 }
@@ -438,7 +438,7 @@ const std::vector<std::uint32_t>& BatchForward::step(std::span<const BatchRow> r
     return run_step(rows, 0U, {}, 0U, nullptr);
 }
 
-const std::vector<std::uint32_t>& BatchForward::step(std::span<const BatchRow> rows, std::uint32_t sampled_rows,
+const std::vector<std::uint32_t>& BatchForward::step(std::span<const BatchRow> rows, std::uint64_t sampled_rows,
                                                     std::span<TokenSampler* const> samplers) {
     if (impl_->options.first_layer != 0U)
         throw std::logic_error("deepseek41 batch forward: a pipeline TAIL only runs step_boundary");
@@ -466,7 +466,7 @@ const std::vector<std::uint32_t>& BatchForward::step_boundary(std::span<const Ba
 
 const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRow> rows, std::uint32_t first_layer,
                                                          std::span<const ds41::pipe::Boundary> boundaries, std::uint32_t front_cut,
-                                                         std::vector<ds41::pipe::Boundary>* front_out, std::uint32_t sampled_rows,
+                                                         std::vector<ds41::pipe::Boundary>* front_out, std::uint64_t sampled_rows,
                                                          std::span<TokenSampler* const> samplers) {
     auto& m = *impl_;
     const auto& c = m.model.config;
@@ -478,8 +478,8 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     const auto all_rows = batch_rows::wire_all_rows(R);
     if (sampled_rows != 0U && (!m.options.sampling || (sampled_rows & ~all_rows) != 0U || first_layer != 0U || front_cut != 0U))
         throw std::invalid_argument("deepseek41 batch forward: invalid sampled row mask");
-    // A forward with sampling keeps its limit at qualified_max_rows (refused at load otherwise), so this holds for
-    // every step a planner makes; a direct caller's mask is checked before any device work.
+    // A forward with sampling keeps its limit within sampled_mask_rows (64, refused at load otherwise), so this holds
+    // for every step a planner makes; a direct caller's mask is checked before any device work.
     if (!batch_rows::sampled_rows_admitted(sampled_rows, R))
         throw std::invalid_argument("deepseek41 batch forward: more sampled rows than one step carries");
     std::array<std::uint32_t, extended_max_rows> sample_indices{};
