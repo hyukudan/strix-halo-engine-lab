@@ -2643,10 +2643,137 @@ void test_dynamic_slot_draft_gate() {
     }
 }
 
+void test_source_aware_draft_gate() {
+    // 1. Unit tests: separate EWMAs, zero draft cost for lookup, lookup admitted when device_draft is declined.
+    {
+        sv::SlotDraftGateConfig g;
+        g.enabled = true;
+        g.source_aware = true;
+        g.min_lanes = 4U;
+        g.warmup_samples = 2U;
+        g.ewma_alpha = 0.25;
+        g.reprobe_interval = 0U;
+        g.margin = 0.02;
+
+        // Legacy mode (source_aware = false) leaves per-source stats untouched and updates single EWMA.
+        {
+            sv::SlotDraftGateConfig legacy = g;
+            legacy.source_aware = false;
+            sv::SlotDraftGateState st;
+            st.observe(true, legacy, sv::SlotDraftSource::lookup);
+            st.observe(false, legacy, sv::SlotDraftSource::device_draft);
+            check(st.observations == 2U && st.lookup.observations == 0U && st.device_draft.observations == 0U,
+                  "source_aware=false keeps legacy single-EWMA behavior");
+        }
+
+        // Source-aware mode tracks lookup and device_draft EWMAs independently.
+        {
+            sv::SlotDraftGateState st;
+            for (int i = 0; i < 6; ++i) st.observe(true, g, sv::SlotDraftSource::lookup);
+            for (int i = 0; i < 6; ++i) st.observe(false, g, sv::SlotDraftSource::device_draft);
+            check(st.lookup.observations == 6U && st.device_draft.observations == 6U,
+                  "source-aware observations increment independently");
+            check(st.ewma_for(sv::SlotDraftSource::lookup, g) > 0.99 &&
+                      st.ewma_for(sv::SlotDraftSource::device_draft, g) < 0.01,
+                  "source-aware EWMAs isolate lookup hits from device_draft misses");
+            check(!st.warming_up(g, sv::SlotDraftSource::lookup) &&
+                      !st.warming_up(g, sv::SlotDraftSource::device_draft),
+                  "source-aware warmup completes per source");
+            sv::SlotDraftGateState half;
+            for (int i = 0; i < 2; ++i) half.observe(true, g, sv::SlotDraftSource::lookup);
+            check(!half.warming_up(g, sv::SlotDraftSource::lookup) &&
+                      half.warming_up(g, sv::SlotDraftSource::device_draft),
+                  "lookup warmup does not warm up device_draft");
+        }
+
+        // Zero draft cost for lookup drafts lowers its marginal threshold vs device_draft.
+        sv::SlotDraftGatePrice price;
+        price.plain_cost = 100.0;
+        price.extra_row_cost = 2.0;      // DeltaU * e + row
+        price.draft_fixed_cost = 10.4;   // measured single DSpark cost
+        price.draft_slot_cost = 1.5;     // per-slot draft cost
+        check(price.marginal_row_cost(sv::SlotDraftSource::lookup) == 2.0 &&
+                  price.fixed_draft_cost(sv::SlotDraftSource::lookup) == 0.0 &&
+                  price.marginal_row_cost(sv::SlotDraftSource::device_draft) == 3.5 &&
+                  price.fixed_draft_cost(sv::SlotDraftSource::device_draft) == 10.4,
+              "lookup charges zero fixed and per-slot draft cost");
+        const double theta_lookup = price.marginal_threshold(32U, g.margin, sv::SlotDraftSource::lookup);
+        const double theta_device = price.marginal_threshold(32U, g.margin, sv::SlotDraftSource::device_draft);
+        check(theta_lookup < theta_device,
+              "lookup marginal acceptance threshold is strictly lower than device_draft threshold");
+
+        // At B=32 with equal acceptance (0.75), lookup lanes are admitted while device_draft lanes are declined.
+        {
+            sv::SlotDraftGate gate;
+            std::vector<sv::SlotDraftGateState> states(32U);
+            std::vector<sv::SlotDraftGateState*> state_ptrs(32U);
+            std::vector<sv::SlotDraftSource> sources(32U);
+            std::vector<std::uint32_t> rooms(32U, 1U);
+            std::vector<std::uint8_t> reprobes(32U, 0U);
+            for (std::size_t i = 0U; i < 32U; ++i) {
+                const bool is_lookup = (i % 2U) == 0U;
+                sources[i] = is_lookup ? sv::SlotDraftSource::lookup : sv::SlotDraftSource::device_draft;
+                states[i].lookup.ewma = 0.75;
+                states[i].lookup.observations = 10U;
+                states[i].device_draft.ewma = 0.75;
+                states[i].device_draft.observations = 10U;
+                state_ptrs[i] = &states[i];
+            }
+            const auto res = gate.apply(g, 32U, rooms, state_ptrs, price, reprobes, sources);
+            check(res.admitted == 16U && res.gated == 16U,
+                  "source-aware gate admits all 16 lookup lanes and declines all 16 device_draft lanes");
+            for (std::size_t i = 0U; i < 32U; ++i) {
+                const std::uint32_t expected_room = (i % 2U) == 0U ? 1U : 0U;
+                check(rooms[i] == expected_room, "lookup lanes keep room while device_draft lanes are gated");
+            }
+        }
+    }
+
+    // 2. Cohort integration: device_draft_max_live=4 stops paid device drafts at C8 while lookup drafts keep running.
+    {
+        auto run_cap = [](std::uint32_t dev_max_live) {
+            DraftOps ops(8U, 0U, 1U);
+            auto cfg = draft_config(2U);
+            cfg.context_draft = true;
+            cfg.dynamic_draft_gate = false;
+            auto backend = ds::make_ds41_cohort(ops, cfg);
+            auto sched = ds::ds41_cohort_scheduling(cfg);
+            sched.learn_cost = false;
+            sched.round_arms.enabled = false;
+            sched.exact_schedule = true;
+            sched.device_draft_max_live = dev_max_live;
+            CohortDecoder dec(*backend, sched);
+            dec.set_fake_clock(1.0);
+            std::vector<Rows> expected;
+            for (std::uint32_t i = 0U; i < 8U; ++i) {
+                Rows p = prompt_of(12U, i);
+                p.insert(p.end(), p.begin(), p.end());
+                expected.push_back(solo(p, 24U));
+                dec.submit(request(i + 1U, p, 24U));
+            }
+            dec.run();
+            const auto finished = dec.take_finished();
+            check(finished.size() == 8U, "device_draft_max_live C8: all 8 requests finished");
+            for (const auto& r : finished) {
+                check(r.error.empty() && r.ids == expected.at(static_cast<std::size_t>(r.id - 1U)),
+                      "device_draft_max_live C8: emitted IDs equal exact solo reference");
+            }
+            return std::pair{ops.draft_calls, dec.physical_rows()};
+        };
+
+        const auto [uncapped_drafts, uncapped_rows] = run_cap(0U);
+        const auto [capped_drafts, capped_rows] = run_cap(4U);
+        check(uncapped_drafts > 0U, "default device_draft_max_live=0 runs device drafts at C8");
+        check(capped_drafts == 0U && capped_rows > 64U,
+              "device_draft_max_live=4 skips paid device drafts at C8 while preserving exact lookup drafting");
+    }
+}
+
 }  // namespace
 
 int main() {
     test_dynamic_slot_draft_gate();
+    test_source_aware_draft_gate();
     test_grouped_draft_preparation();
     test_owner_local_drafter();
     test_sample_batch();

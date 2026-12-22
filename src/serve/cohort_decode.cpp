@@ -847,6 +847,7 @@ struct CohortDecoder::StepScratch {
     ProposalDepthPlanner proposal_depth;
     SlotDraftGate slot_draft_gate;
     std::vector<SlotDraftGateState*> slot_gate_states;
+    std::vector<SlotDraftSource> slot_gate_sources;
     std::vector<std::uint8_t> slot_gate_reprobes;
     std::vector<std::uint8_t> slot_gate_warmup;
     // Post-draft priced rounds: the depth class drafted, priced before the drafter (round_class_price.hpp).
@@ -5288,7 +5289,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         if (select_arm) ++round_arm_rounds_[round_kind];
         if (round_kind == 2U) draft_cap = 0U;
     }
-    const bool drafts_on_device = device_on && round_kind == 0U;
+    const bool device_draft_allowed = config_.device_draft_max_live == 0U || live_lanes <= config_.device_draft_max_live;
+    const bool drafts_on_device = device_on && round_kind == 0U && device_draft_allowed;
     const bool balance = config_.balance_verify_windows && balanced_width(n) && riders.empty() && !prompt_rows;
     if (balance) {
         if (round.window_prices.size() <= n) round.window_prices.resize(n + 1U);
@@ -5619,15 +5621,66 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         row_cost = {plain, 0.0, 0.0, config_.prior.row_ms + config_.prior.draft_row_ms,
                     config_.prior.draft_fixed_ms, base_row_cost.measured_verify_ms};
     }
+    for (std::size_t k = 0; k < n; ++k) {
+        round.decode[k].copy_first = false;
+        round.decode[k].copy_acc.clear();
+    }
+    const auto lane_copy_eligible = [&](std::size_t k) {
+        const Lane& l = *run[k];
+        if (!l.drafter || l.sampler || l.request.selection || rooms[k] == 0U) return false;
+        const bool cold = cold_lookup_enabled() && l.empty_lookups >= kColdLookups &&
+                          (l.empty_lookups - kColdLookups) % kColdProbe != 0U;
+        return !cold;
+    };
+    std::size_t active_copy_lanes = 0U, copy_hits = 0U;
+    bool probed_copy_first = false;
+    const auto probe_copy_first = [&] {
+        probed_copy_first = true;
+        active_copy_lanes = 0U;
+        copy_hits = 0U;
+        for (std::size_t k = 0; k < n; ++k) {
+            const auto room = rooms[k];
+            if (room == 0U) continue;
+            ++active_copy_lanes;
+            if (!lane_copy_eligible(k)) continue;
+            Lane& l = *run[k];
+            double mtp_expected = 0.0, chain_p = 1.0;
+            const double w = config_.accept_weight;
+            for (std::uint32_t d = 0; d < room; ++d) {
+                const double p = w > 0.0 && d < l.tried.size()
+                    ? (l.kept[d] + w * config_.accept_prior) / (l.tried[d] + w)
+                    : config_.accept_prior;
+                mtp_expected += chain_p *= p;
+            }
+            auto& temp = round.decode[k];
+            const auto copy = l.drafter->begin_copy_cycle_view(l.pending, room, temp.copy_acc, config_.min_p,
+                                                               mtp_expected);
+            if (!copy.empty()) {
+                temp.copy_first = true;
+                temp.drafts.assign(copy.begin(), copy.end());
+                ++copy_hits;
+            }
+        }
+    };
     const bool apply_slot_gate = config_.slot_draft_gate.enabled && !startup_trial && !wide_round && !fixed_serve &&
                                  forced_round == 0U && draft_cap != 0U && width >= config_.slot_draft_gate.min_lanes;
     round.slot_gate_reprobes.assign(n, std::uint8_t{0U});
     round.slot_gate_warmup.assign(n, std::uint8_t{0U});
     if (apply_slot_gate) {
+        if (config_.slot_draft_gate.source_aware && drafts_on_device && !model_round && !block_offers) {
+            probe_copy_first();
+        }
         round.slot_gate_states.resize(n);
+        round.slot_gate_sources.assign(n, SlotDraftSource::device_draft);
         for (std::size_t k = 0; k < n; ++k) {
             round.slot_gate_states[k] = &run[k]->slot_draft_gate;
-            if (rooms[k] != 0U && run[k]->slot_draft_gate.warming_up(config_.slot_draft_gate))
+            const SlotDraftSource src = config_.slot_draft_gate.source_aware &&
+                    (round.decode[k].copy_first ||
+                     (!drafts_on_device && run[k]->drafter != nullptr && !run[k]->sampler && !run[k]->request.selection))
+                ? SlotDraftSource::lookup
+                : SlotDraftSource::device_draft;
+            round.slot_gate_sources[k] = src;
+            if (rooms[k] != 0U && run[k]->slot_draft_gate.warming_up(config_.slot_draft_gate, src))
                 round.slot_gate_warmup[k] = 1U;
         }
         SlotDraftGateLiveCost live_cost;
@@ -5640,11 +5693,32 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         const bool use_measured = !config_.exact_schedule && !config_.deterministic_mixed_rounds;
         const auto gate_price = resolve_slot_draft_gate_price(config_.slot_draft_gate, width, row_cost, live_cost,
                                                               use_measured);
-        const auto gated = round.slot_draft_gate.apply(config_.slot_draft_gate, width, rooms, round.slot_gate_states,
-                                                       gate_price, round.slot_gate_reprobes);
+        const auto gated = config_.slot_draft_gate.source_aware
+            ? round.slot_draft_gate.apply(config_.slot_draft_gate, width, rooms, round.slot_gate_states,
+                                          gate_price, round.slot_gate_reprobes, round.slot_gate_sources)
+            : round.slot_draft_gate.apply(config_.slot_draft_gate, width, rooms, round.slot_gate_states,
+                                          gate_price, round.slot_gate_reprobes);
         slot_gate_admitted_ += gated.admitted;
         slot_gate_gated_ += gated.gated;
         slot_gate_reprobes_ += gated.reprobes;
+        if (probed_copy_first) {
+            active_copy_lanes = 0U;
+            copy_hits = 0U;
+            for (std::size_t k = 0; k < n; ++k) {
+                auto& temp = round.decode[k];
+                if (rooms[k] == 0U) {
+                    if (temp.copy_first) {
+                        run[k]->drafter->discard_copy_selection();
+                        temp.copy_first = false;
+                        temp.drafts.clear();
+                        temp.copy_acc.clear();
+                    }
+                    continue;
+                }
+                ++active_copy_lanes;
+                if (temp.copy_first) ++copy_hits;
+            }
+        }
     }
     if (dynamic_depth) {
         auto& lanes = round.proposal_depth_lanes;
@@ -5685,10 +5759,6 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             lane_cost_reason = "fixed-depth-tail";
             ++tail_trimmed_;
         }
-    }
-    for (std::size_t k = 0; k < n; ++k) {
-        round.decode[k].copy_first = false;
-        round.decode[k].copy_acc.clear();
     }
     const auto grant_proposals = [&] {
         if (!drafts_on_device) return;
@@ -5743,43 +5813,6 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     };
     // Probe unanimous long-anchor lookup copies for eligible lanes. When every active lane in a resident-capable
     // cohort hits copy-first, pre-empt reserve_resident() so the device drafter (e.g. DFlash2) is skipped completely.
-    const auto lane_copy_eligible = [&](std::size_t k) {
-        const Lane& l = *run[k];
-        if (!l.drafter || l.sampler || l.request.selection || rooms[k] == 0U) return false;
-        const bool cold = cold_lookup_enabled() && l.empty_lookups >= kColdLookups &&
-                          (l.empty_lookups - kColdLookups) % kColdProbe != 0U;
-        return !cold;
-    };
-    std::size_t active_copy_lanes = 0U, copy_hits = 0U;
-    bool probed_copy_first = false;
-    const auto probe_copy_first = [&] {
-        probed_copy_first = true;
-        active_copy_lanes = 0U;
-        copy_hits = 0U;
-        for (std::size_t k = 0; k < n; ++k) {
-            const auto room = rooms[k];
-            if (room == 0U) continue;
-            ++active_copy_lanes;
-            if (!lane_copy_eligible(k)) continue;
-            Lane& l = *run[k];
-            double mtp_expected = 0.0, chain_p = 1.0;
-            const double w = config_.accept_weight;
-            for (std::uint32_t d = 0; d < room; ++d) {
-                const double p = w > 0.0 && d < l.tried.size()
-                    ? (l.kept[d] + w * config_.accept_prior) / (l.tried[d] + w)
-                    : config_.accept_prior;
-                mtp_expected += chain_p *= p;
-            }
-            auto& temp = round.decode[k];
-            const auto copy = l.drafter->begin_copy_cycle_view(l.pending, room, temp.copy_acc, config_.min_p,
-                                                               mtp_expected);
-            if (!copy.empty()) {
-                temp.copy_first = true;
-                temp.drafts.assign(copy.begin(), copy.end());
-                ++copy_hits;
-            }
-        }
-    };
     bool unanimous_copy_first = false;
     if (drafts_on_device && !model_round && !block_offers && !proposals.empty() && n > 1U &&
         config_.resident_drafts_with_lookup) {
@@ -5794,7 +5827,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             }
         }
         if (any_active && all_eligible) {
-            probe_copy_first();
+            if (!probed_copy_first) probe_copy_first();
             if (active_copy_lanes != 0U && copy_hits == active_copy_lanes) {
                 unanimous_copy_first = true;
                 proposals.clear();
@@ -7050,10 +7083,13 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         if (!l.request.selection && lane_speculation.adaptive_draft.enabled())
             l.adaptive_acceptance.observe(delivered, hits);
         if (config_.slot_draft_gate.enabled) {
+            const SlotDraftSource source = (picked.device_rows > 0U || resident_drafts || picked.offer.has_value())
+                ? SlotDraftSource::device_draft
+                : SlotDraftSource::lookup;
             if (delivered > 0U) {
-                l.slot_draft_gate.observe(hits > 0U, config_.slot_draft_gate);
+                l.slot_draft_gate.observe(hits > 0U, config_.slot_draft_gate, source);
             } else if (!resident_drafts && !picked.drafts.empty()) {
-                l.slot_draft_gate.observe(picked.drafts[0] == emitted[0], config_.slot_draft_gate);
+                l.slot_draft_gate.observe(picked.drafts[0] == emitted[0], config_.slot_draft_gate, source);
             }
         }
         l.last_draft_depth = delivered;
