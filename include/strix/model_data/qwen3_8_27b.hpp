@@ -79,6 +79,14 @@ inline constexpr std::int64_t passes_max = 8;
 inline constexpr std::int64_t passes_native = 1;
 } // namespace loop
 namespace multi_device {
+inline constexpr std::string_view default_ = "single";
+inline constexpr std::string_view fallback = "single";
+namespace forms {
+namespace replica {
+inline constexpr std::string_view objective = "throughput";
+inline constexpr std::int64_t ranks = 2;
+} // namespace replica
+} // namespace forms
 namespace legacy_env {
 inline constexpr std::string_view STRIX_TP_F16_GATHER = "forms.tensor.wire";
 inline constexpr std::string_view STRIX_TP_SPLIT_DRAFT = "forms.tensor.draft_placement";
@@ -98,6 +106,14 @@ inline constexpr std::int64_t top_k = 0;
 inline constexpr std::int64_t vocab_units = 248320;
 inline constexpr std::int64_t width = 5120;
 } // namespace partition
+namespace regimes {
+namespace concurrent {
+inline constexpr std::int64_t min_ready_requests = 2;
+inline constexpr std::string_view phase = "request";
+inline constexpr std::string_view prefer[] = {"replica"};
+} // namespace concurrent
+} // namespace regimes
+inline constexpr std::int64_t version = 1;
 } // namespace multi_device
 inline constexpr std::string_view name = "qwen3.8-27b";
 namespace presets {
