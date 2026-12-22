@@ -70,7 +70,7 @@ void test_legacy_parity() {
         st.ewma = 0.72;
         st.lookup.ewma = 0.88;
         st.device_draft.ewma = 0.31;
-        check(st.expected_tokens() == 0.72, "legacy expected_tokens matches ewma when prefix unset");
+        check(st.expected_tokens(cfg_legacy) == 0.72, "legacy expected_tokens matches ewma when prefix unset");
         check(st.expected_tokens_for(SlotDraftSource::lookup, cfg_legacy) == 0.72,
               "non-source-aware expected_tokens_for matches legacy ewma");
         check(st.expected_tokens_for(SlotDraftSource::lookup, cfg_source) == 0.88 &&
@@ -87,13 +87,13 @@ void test_legacy_parity() {
             states[i].ewma = ewm[i];
             states[i].observations = 10U;
         }
-        std::vector<std::uint32_t> rooms(8U, 1U);
+        std::vector<std::uint32_t> rooms(8U, 3U);
         std::vector<std::uint8_t> reprobes(8U, 0U);
         const auto res = gate.apply(cfg_legacy, 8U, rooms, ptrs_of(states), price8, reprobes);
         check(res.admitted == 4U && res.gated == 4U && res.reprobes == 0U,
               "legacy C8 mixed admits only the 4 high-acceptance slots");
         for (std::size_t i = 0U; i < 8U; ++i) {
-            check(rooms[i] == (i % 2U == 0U ? 1U : 0U), "legacy C8 mixed room mask unchanged");
+            check(rooms[i] == (i % 2U == 0U ? 3U : 0U), "legacy C8 mixed preserves room depth on admitted slots");
         }
     }
 
@@ -127,16 +127,28 @@ void test_prefix_ewma_helpers() {
     const auto cfg_legacy = make_moe_config(false);
     const auto cfg_source = make_moe_config(true);
 
-    // observe_prefix tracks prefix_observations independently of warmup `observations`.
+    // observe_prefix tracks prefix_observations independently of warmup `observations`
+    // and does not activate until prefix_observations >= max(1, cfg.warmup_samples).
     SlotDraftGateState st;
     st.observe(true, cfg_legacy);
     st.observe_prefix(3.5, cfg_legacy);
     check(st.observations == 1U && st.prefix_observations == 1U,
           "observe_prefix does not double-count warmup observations");
-    check(std::fabs(st.expected_prefix_tokens - 3.5) < 1e-12, "first observe_prefix sets exact sample");
+    check(!st.has_prefix_estimate(cfg_legacy) && st.expected_tokens(cfg_legacy) == 1.0,
+          "single prefix sample does not override settled legacy ewma before warmup");
     st.observe_prefix(3.5, cfg_legacy);
-    check(st.prefix_observations == 2U && std::fabs(st.expected_prefix_tokens - 3.5) < 1e-12,
-          "repeated equal prefix samples preserve mean");
+    check(!st.has_prefix_estimate(cfg_legacy), "two prefix samples still below warmup_samples=3");
+    st.observe_prefix(3.5, cfg_legacy);
+    check(st.has_prefix_estimate(cfg_legacy) && std::fabs(st.expected_tokens(cfg_legacy) - 3.5) < 1e-12,
+          "prefix estimate activates at warmup_samples=3");
+
+    // Measured 0.0 (after warmup) MUST NOT fall back to a stale high legacy EWMA.
+    SlotDraftGateState zero_st;
+    zero_st.ewma = 0.90;
+    zero_st.observations = 10U;
+    for (int i = 0; i < 3; ++i) zero_st.observe_prefix(0.0, cfg_legacy);
+    check(zero_st.has_prefix_estimate(cfg_legacy) && zero_st.expected_tokens(cfg_legacy) == 0.0,
+          "measured 0.0 prefix overrides stale 0.90 legacy ewma");
 
     // Per-source observe_prefix isolates lookup and device_draft.
     SlotDraftGateState src_st;
@@ -150,13 +162,30 @@ void test_prefix_ewma_helpers() {
               std::fabs(src_st.expected_tokens_for(SlotDraftSource::device_draft, cfg_source) - 0.3) < 1e-12,
           "per-source expected_tokens_for returns tracked EcoSpec prefix");
 
-    // Non-finite and negative samples clamp to 0.0 safely.
+    // Non-finite samples (NaN/Inf) are IGNORED (do not halve 3.5 to 1.75 or increment count).
     SlotDraftGateState safe_st;
+    safe_st.observe_prefix(3.5, cfg_source, SlotDraftSource::lookup);
     safe_st.observe_prefix(std::numeric_limits<double>::quiet_NaN(), cfg_source, SlotDraftSource::lookup);
     safe_st.observe_prefix(std::numeric_limits<double>::infinity(), cfg_source, SlotDraftSource::lookup);
+    safe_st.observe_prefix(-std::numeric_limits<double>::infinity(), cfg_source, SlotDraftSource::lookup);
+    check(safe_st.lookup.prefix_observations == 1U &&
+              std::fabs(safe_st.lookup.expected_prefix_tokens - 3.5) < 1e-12,
+          "non-finite samples are ignored without updating prefix EWMA or count");
+
+    // Negative finite samples clamp to 0.0.
     safe_st.observe_prefix(-5.0, cfg_source, SlotDraftSource::lookup);
-    check(std::isfinite(safe_st.lookup.expected_prefix_tokens) && safe_st.lookup.expected_prefix_tokens == 0.0,
-          "observe_prefix clamps NaN/Inf/negative to 0.0");
+    check(safe_st.lookup.prefix_observations == 2U &&
+              std::fabs(safe_st.lookup.expected_prefix_tokens - 1.75) < 1e-12,
+          "negative finite prefix sample clamps to 0.0");
+
+    // UINT32_MAX saturation safety (no wrap).
+    SlotDraftGateState sat_st;
+    sat_st.prefix_observations = std::numeric_limits<std::uint32_t>::max();
+    sat_st.expected_prefix_tokens = 2.0;
+    sat_st.observe_prefix(4.0, cfg_legacy);
+    check(sat_st.prefix_observations == std::numeric_limits<std::uint32_t>::max() &&
+              std::isfinite(sat_st.expected_prefix_tokens) && sat_st.expected_prefix_tokens > 2.0,
+          "prefix_observations saturates cleanly at UINT32_MAX");
 
     // Invalid ewma_alpha falls back safely without producing NaN.
     SlotDraftGateConfig bad_alpha = cfg_legacy;
@@ -167,6 +196,102 @@ void test_prefix_ewma_helpers() {
           "observe_prefix handles NaN ewma_alpha safely");
 }
 
+void test_credit_cap_and_multirow_cost() {
+    const auto cfg_source = make_moe_config(true);
+    const auto cfg_legacy = make_moe_config(false);
+    SlotDraftGate gate;
+
+    // 1. Credit MUST be capped at rooms[k]: a lane with expected_prefix_tokens = 3.5 and rooms[k] = 1
+    //    can only earn 1.0 token, NOT 3.5!
+    //    Here plain_rate = 8/100 = 0.08, required_rate = 0.08 * 1.02 = 0.0816.
+    //    With extra_row_cost = 15.0:
+    //      - If uncapped (3.5/15 = 0.233 > 0.0816), it would wrongly be admitted!
+    //      - Properly capped (1.0/15 = 0.0667 < 0.0816), it MUST be gated!
+    {
+        SlotDraftGatePrice price;
+        price.plain_cost = 100.0;
+        price.extra_row_cost = 15.0;
+        price.draft_fixed_cost = 0.0;
+        price.draft_slot_cost = 0.0;
+        std::vector<SlotDraftGateState> states(8U);
+        std::vector<SlotDraftSource> sources(8U, SlotDraftSource::lookup);
+        std::vector<std::uint32_t> rooms(8U, 1U);
+        std::vector<std::uint8_t> reprobes(8U, 0U);
+        for (auto& s : states) {
+            s.lookup.observations = 10U;
+            s.lookup.prefix_observations = 10U;
+            s.lookup.expected_prefix_tokens = 3.5;
+        }
+        const auto res = gate.apply(cfg_source, 8U, rooms, ptrs_of(states), price, reprobes, sources);
+        check(res.admitted == 0U && res.gated == 8U,
+              "credit capped at rooms[k]=1 prevents over-crediting 3.5 tokens");
+    }
+
+    // 2. A lane with rooms[k] = 4 and expected_prefix_tokens = 3.5 MUST pay 4 rows of cost!
+    //    plain_cost = 100, extra_row_cost = 31.25 -> plain_rate = 8/100 = 0.08.
+    //    2 Edit lanes (each 3.5 tok, 4 rows) give:
+    //      (8 + 7) / (100 + 2 * 4 * 31.25) = 15 / 350 = 0.0429 < 0.08 -> MUST be gated!
+    {
+        SlotDraftGatePrice price;
+        price.plain_cost = 100.0;
+        price.extra_row_cost = 31.25;
+        price.draft_fixed_cost = 0.0;
+        price.draft_slot_cost = 0.0;
+        std::vector<SlotDraftGateState> states(8U);
+        std::vector<SlotDraftSource> sources(8U, SlotDraftSource::lookup);
+        std::vector<std::uint32_t> rooms(8U, 4U);
+        std::vector<std::uint8_t> reprobes(8U, 0U);
+        for (std::size_t i = 0U; i < 8U; ++i) {
+            states[i].lookup.observations = 10U;
+            states[i].lookup.prefix_observations = 10U;
+            states[i].lookup.expected_prefix_tokens = (i < 2U) ? 3.5 : 0.0;
+        }
+        const auto res = gate.apply(cfg_source, 8U, rooms, ptrs_of(states), price, reprobes, sources);
+        check(res.admitted == 0U && res.gated == 8U,
+              "multi-row lane paying 4 rows of cost is gated when (8+7)/350 < plain_rate");
+    }
+
+    // 3. Mixed legacy (1-row) + prefix (multi-row) lanes in the same apply() call,
+    //    plus clamping admitted prefix lane rooms to planned_rows = ceil(2.5) = 3.
+    {
+        SlotDraftGatePrice price;
+        price.plain_cost = 100.0;
+        price.extra_row_cost = 4.0;
+        price.draft_fixed_cost = 0.0;
+        price.draft_slot_cost = 0.0;
+        // plain_rate = 8/100 = 0.08, required_rate = 0.0816.
+        // - Lanes 0..1: legacy (no prefix), ewma = 0.90, planned_rows = 1 -> 0.90 / 4.0 = 0.225 (ADMIT, room stays 4)
+        // - Lanes 2..3: prefix = 2.5, rooms = 4 -> planned_rows = 3, credit = 2.5 -> 2.5 / 12.0 = 0.208 (ADMIT, room clamped to 3)
+        // - Lanes 4..5: prefix = 0.2, rooms = 4 -> planned_rows = 1, credit = 0.2 -> 0.2 / 4.0 = 0.05 (GATE)
+        // - Lanes 6..7: legacy, ewma = 0.20 -> 0.20 / 4.0 = 0.05 (GATE)
+        std::vector<SlotDraftGateState> states(8U);
+        std::vector<std::uint32_t> rooms(8U, 4U);
+        std::vector<std::uint8_t> reprobes(8U, 0U);
+        for (std::size_t i = 0U; i < 8U; ++i) {
+            states[i].observations = 10U;
+            if (i < 2U) {
+                states[i].ewma = 0.90;
+            } else if (i < 4U) {
+                states[i].prefix_observations = 10U;
+                states[i].expected_prefix_tokens = 2.5;
+            } else if (i < 6U) {
+                states[i].prefix_observations = 10U;
+                states[i].expected_prefix_tokens = 0.2;
+                states[i].ewma = 0.95;  // stale high ewma overridden by settled prefix
+            } else {
+                states[i].ewma = 0.20;
+            }
+        }
+        const auto res = gate.apply(cfg_legacy, 8U, rooms, ptrs_of(states), price, reprobes);
+        check(res.admitted == 4U && res.gated == 4U,
+              "mixed legacy + prefix lanes admit profitable lanes and gate weak ones");
+        check(rooms[0] == 4U && rooms[1] == 4U, "legacy admitted lanes keep original rooms");
+        check(rooms[2] == 3U && rooms[3] == 3U, "prefix admitted lanes clamp rooms to planned_rows=ceil(2.5)=3");
+        check(rooms[4] == 0U && rooms[5] == 0U && rooms[6] == 0U && rooms[7] == 0U,
+              "weak prefix and weak legacy lanes are gated");
+    }
+}
+
 void test_ecospec_utility_high_concurrency() {
     const auto cfg_source = make_moe_config(true);
     const auto cfg_legacy = make_moe_config(false);
@@ -174,51 +299,51 @@ void test_ecospec_utility_high_concurrency() {
     const SlotDraftGateLiveCost no_live{};
 
     // Across C = 8, 16, 32, 64:
-    // - Free lookup/copy Edit lanes (expected_prefix_tokens = 3.5, zero draft cost) beat Prose (0.3)
-    //   and pass break-even even when marginal expert-union cost (DeltaU) is non-zero.
-    // - Paid device_draft (DSpark) lanes with low/moderate prefix are rejected when utility < DeltaU cost.
+    // - Free lookup/copy Edit lanes (expected_prefix_tokens = 3.5, rooms = 4 -> planned_rows = 4)
+    //   beat Prose (0.3) and paid DSpark (0.8) even when marginal expert-union cost (DeltaU) is non-zero.
     for (const std::uint32_t C : {8U, 16U, 32U, 64U}) {
-        // Explicit MoE price with non-zero DeltaU cost and substantial paid draft cost.
         SlotDraftGatePrice price;
         price.plain_cost = 100.0;
-        // Scale marginal expert-union cost so plain_rate = C / 100:
-        // At C=64 plain_rate = 0.64 tok/cost; with extra_row_cost = 4.0:
-        //   Edit lookup utility = 3.5 / 4.0 = 0.875 > 0.64 * 1.02 (ADMIT)
-        //   Prose lookup utility = 0.3 / 4.0 = 0.075 < 0.64 * 1.02 (GATE)
-        //   DSpark device_draft (0.8 tok) with draft_slot_cost = 2.0 -> 0.8 / 6.0 = 0.133 < plain_rate (GATE)
-        price.extra_row_cost = (100.0 / static_cast<double>(C)) * 2.5;
+        // Scale marginal row cost relative to plain_cost/C:
+        // plain_rate = C / 100.
+        // With extra_row_cost = (100/C) * 0.75:
+        //   Edit lookup (3.5 tok, 4 rows): rate/row = (3.5/4) / extra_row_cost = 0.875 / 0.75 * plain_rate = 1.167 * plain_rate (ADMIT)
+        //   Prose lookup (0.3 tok, 1 row): 0.3 / 0.75 * plain_rate = 0.40 * plain_rate (GATE)
+        //   DSpark (0.8 tok, 1 row, +draft_slot_cost): < 0.40 * plain_rate (GATE)
+        price.extra_row_cost = (100.0 / static_cast<double>(C)) * 0.75;
         price.draft_fixed_cost = 25.0;
         price.draft_slot_cost = (100.0 / static_cast<double>(C)) * 1.5;
 
-        // Verify speculation_utility math directly.
-        const double u_edit = price.speculation_utility(3.5, SlotDraftSource::lookup);
+        const double u_edit = price.speculation_utility(3.5 / 4.0, SlotDraftSource::lookup);
         const double u_prose = price.speculation_utility(0.3, SlotDraftSource::lookup);
         const double u_dspark = price.speculation_utility(0.8, SlotDraftSource::device_draft);
         const double required_rate = (static_cast<double>(C) / price.plain_cost) * (1.0 + cfg_source.margin);
         check(u_edit > required_rate && u_prose < required_rate && u_dspark < required_rate,
-              "EcoSpec utility orders Edit lookup above break-even and Prose/DSpark below");
+              "EcoSpec per-row utility orders Edit lookup above break-even and Prose/DSpark below");
 
-        // Split C lanes into: 1/4 Edit lookup (3.5), 1/4 Prose lookup (0.3), 1/2 DSpark device_draft (0.8).
         const std::size_t n_edit = C / 4U;
         const std::size_t n_prose = C / 4U;
         std::vector<SlotDraftGateState> states(C);
         std::vector<SlotDraftSource> sources(C);
-        std::vector<std::uint32_t> rooms(C, 1U);
+        std::vector<std::uint32_t> rooms(C, 4U);
         std::vector<std::uint8_t> reprobes(C, 0U);
         for (std::size_t i = 0U; i < C; ++i) {
             if (i < n_edit) {
                 sources[i] = SlotDraftSource::lookup;
                 states[i].lookup.observations = 10U;
+                states[i].lookup.prefix_observations = 10U;
                 states[i].lookup.expected_prefix_tokens = 3.5;
-                states[i].lookup.ewma = 0.0;  // verify prefix credit works even with zero legacy ewma
+                states[i].lookup.ewma = 0.0;
             } else if (i < n_edit + n_prose) {
                 sources[i] = SlotDraftSource::lookup;
                 states[i].lookup.observations = 10U;
+                states[i].lookup.prefix_observations = 10U;
                 states[i].lookup.expected_prefix_tokens = 0.3;
-                states[i].lookup.ewma = 0.9;  // low EcoSpec prefix must override stale high legacy ewma
+                states[i].lookup.ewma = 0.9;
             } else {
                 sources[i] = SlotDraftSource::device_draft;
                 states[i].device_draft.observations = 10U;
+                states[i].device_draft.prefix_observations = 10U;
                 states[i].device_draft.expected_prefix_tokens = 0.8;
             }
         }
@@ -227,17 +352,18 @@ void test_ecospec_utility_high_concurrency() {
         check(res.admitted == n_edit && res.gated == C - n_edit,
               "source-aware EcoSpec admits only Edit lookup lanes at C=8/16/32/64");
         for (std::size_t i = 0U; i < C; ++i) {
-            check(rooms[i] == (i < n_edit ? 1U : 0U),
-                  "source-aware EcoSpec keeps Edit rooms and gates Prose/DSpark rooms");
+            check(rooms[i] == (i < n_edit ? 4U : 0U),
+                  "source-aware EcoSpec keeps Edit rooms=4 and gates Prose/DSpark rooms");
         }
 
         // Non-source-aware EcoSpec path also admits Edit (3.5) over Prose (0.3) with real MoE price.
         const auto moe_price = resolve_slot_draft_gate_price(cfg_legacy, C, prior, no_live, false);
         std::vector<SlotDraftGateState> legacy_states(C);
-        std::vector<std::uint32_t> legacy_rooms(C, 1U);
+        std::vector<std::uint32_t> legacy_rooms(C, 4U);
         std::vector<std::uint8_t> legacy_reprobes(C, 0U);
         for (std::size_t i = 0U; i < C; ++i) {
             legacy_states[i].observations = 10U;
+            legacy_states[i].prefix_observations = 10U;
             legacy_states[i].expected_prefix_tokens = (i % 2U == 0U) ? 3.5 : 0.3;
         }
         const auto legacy_res =
@@ -286,11 +412,12 @@ void test_numeric_safety() {
 
     std::vector<SlotDraftGateState> states(8U);
     std::vector<SlotDraftSource> sources(8U, SlotDraftSource::lookup);
-    std::vector<std::uint32_t> rooms(8U, 1U);
+    std::vector<std::uint32_t> rooms(8U, 4U);
     std::vector<std::uint8_t> reprobes(8U, 0U);
     for (auto& s : states) {
         s.observations = 10U;
         s.lookup.observations = 10U;
+        s.lookup.prefix_observations = 10U;
     }
     states[0].lookup.expected_prefix_tokens = std::numeric_limits<double>::quiet_NaN();
     states[0].lookup.ewma = -1.0;
@@ -306,16 +433,17 @@ void test_numeric_safety() {
 
     SlotDraftGate gate;
     const auto res = gate.apply(cfg_source, 8U, rooms, ptrs_of(states), price, reprobes, sources);
-    check(res.admitted == 1U && res.gated == 7U && rooms[3] == 1U && rooms[0] == 0U && rooms[1] == 0U && rooms[2] == 0U,
+    check(res.admitted == 1U && res.gated == 7U && rooms[3] == 4U && rooms[0] == 0U && rooms[1] == 0U && rooms[2] == 0U,
           "NaN/Inf/negative prefix and ewma lanes are safely treated as 0 credit");
 
-    // Non-finite margin returns safely without crashing or corrupting rooms.
-    SlotDraftGateConfig bad_margin = cfg_legacy;
-    bad_margin.margin = std::numeric_limits<double>::infinity();
-    std::vector<std::uint32_t> rooms2(8U, 1U);
+    // +Inf margin MUST gate all settled lanes (do not return early leaving them drafting).
+    SlotDraftGateConfig inf_margin = cfg_legacy;
+    inf_margin.margin = std::numeric_limits<double>::infinity();
+    std::vector<std::uint32_t> rooms2(8U, 4U);
     std::vector<std::uint8_t> reprobes2(8U, 0U);
-    const auto res2 = gate.apply(bad_margin, 8U, rooms2, ptrs_of(states), price, reprobes2);
-    check(res2.admitted == 0U && res2.gated == 0U, "non-finite margin short-circuits safely");
+    for (auto& s : states) s.ewma = 0.95;
+    const auto res2 = gate.apply(inf_margin, 8U, rooms2, ptrs_of(states), price, reprobes2);
+    check(res2.admitted == 0U && res2.gated == 8U, "+Inf margin gates all settled lanes");
 }
 
 }  // namespace
@@ -323,6 +451,7 @@ void test_numeric_safety() {
 int main() {
     test_legacy_parity();
     test_prefix_ewma_helpers();
+    test_credit_cap_and_multirow_cost();
     test_ecospec_utility_high_concurrency();
     test_numeric_safety();
     if (g_failures != 0) {
