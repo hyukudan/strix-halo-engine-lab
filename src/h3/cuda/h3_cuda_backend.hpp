@@ -3,12 +3,14 @@
 // Strictly separate from HIP targets so HIP builds remain 100% untouched.
 
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "h3/block/host_ref.hpp"
 #include "h3/block/image_policy.hpp"
+#include "strix/env_flags.hpp"
 
 namespace strix::h3::cuda {
 
@@ -40,9 +42,23 @@ void launch_flash_attn_bf16_d128(const std::uint16_t* d_q, const std::uint16_t* 
                                  std::uint32_t rows, std::uint32_t keys,
                                  std::uint16_t* d_out, void* stream);
 
+inline float default_sparse_tau() {
+    // R7 (validity): CUDA defaults to tau=0.90F while HIP (src/h3/image/h3_image_main.cpp:481)
+    // defaults to tau=0.75F under the same sparse identity. Do NOT flip the default until a
+    // qualification gate receipt validates parity; override via STRIX_H3_CUDA_SPARSE_TAU.
+    constexpr float kDefaultTau = 0.90F;
+    const char* raw = strix::envcfg::lookup_unrecorded("STRIX_H3_CUDA_SPARSE_TAU");
+    if (raw == nullptr || raw[0] == '\0') return kDefaultTau;
+    char* end = nullptr;
+    const float v = std::strtof(raw, &end);
+    if (end == raw || *end != '\0' || !(v >= 0.0F && v <= 1.0F)) return kDefaultTau;
+    return v;
+}
+
 struct SparseOptions {
     bool enabled = false;
-    float tau = 0.90F;
+    // R7: 0.90F CUDA default vs 0.75F HIP default pending gate qualification.
+    float tau = default_sparse_tau();
     std::uint32_t dense_calls = 1U;
     std::uint32_t dense_layers = 2U;
     std::uint32_t band = 1U;

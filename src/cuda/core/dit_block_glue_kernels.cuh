@@ -19,17 +19,110 @@ __device__ __forceinline__ float warp_sum_f32(float v) {
     return v;
 }
 
+__device__ __forceinline__ bool is_aligned16(const void* p) {
+    return (reinterpret_cast<std::uintptr_t>(p) & 15U) == 0U;
+}
+
+__device__ __forceinline__ uint4 pack_bf16x8(const std::uint16_t v[8]) {
+    uint4 out;
+    out.x = static_cast<std::uint32_t>(v[0]) | (static_cast<std::uint32_t>(v[1]) << 16U);
+    out.y = static_cast<std::uint32_t>(v[2]) | (static_cast<std::uint32_t>(v[3]) << 16U);
+    out.z = static_cast<std::uint32_t>(v[4]) | (static_cast<std::uint32_t>(v[5]) << 16U);
+    out.w = static_cast<std::uint32_t>(v[6]) | (static_cast<std::uint32_t>(v[7]) << 16U);
+    return out;
+}
+
+__device__ __forceinline__ void unpack_bf16x8(uint4 in, std::uint16_t v[8]) {
+    v[0] = static_cast<std::uint16_t>(in.x & 0xffffU);
+    v[1] = static_cast<std::uint16_t>(in.x >> 16U);
+    v[2] = static_cast<std::uint16_t>(in.y & 0xffffU);
+    v[3] = static_cast<std::uint16_t>(in.y >> 16U);
+    v[4] = static_cast<std::uint16_t>(in.z & 0xffffU);
+    v[5] = static_cast<std::uint16_t>(in.z >> 16U);
+    v[6] = static_cast<std::uint16_t>(in.w & 0xffffU);
+    v[7] = static_cast<std::uint16_t>(in.w >> 16U);
+}
+
+// 4 warps/block (128 threads) so 4 * kHidden * 2B = 42 KB fits in default static shared memory.
+// Single global read of x via uint4 loads into shared memory; ss accumulation order is preserved
+// identically (c = lane, lane+32, ...) for bit-exact RMSNorm + mod rounding.
+constexpr std::uint32_t kRmsWarpsPerBlock = 4U;
+
 __global__ void rmsnorm_mod_kernel(
     const std::uint16_t* __restrict__ x, const std::uint16_t* __restrict__ w,
     const std::uint32_t* __restrict__ mod_row, const std::uint16_t* __restrict__ s1,
     const std::uint16_t* __restrict__ shift, std::uint32_t rows, std::uint32_t n,
     float eps, std::uint16_t* __restrict__ h) {
-    const std::uint32_t r = blockIdx.x * 8U + (threadIdx.x >> 5U);
+    const unsigned warp = threadIdx.x >> 5U;
     const unsigned lane = threadIdx.x & 31U;
+    const std::uint32_t r = blockIdx.x * kRmsWarpsPerBlock + warp;
     if (r >= rows) return;
 
     const std::uint16_t* xr = x + static_cast<std::uint64_t>(r) * n;
     std::uint16_t* hr = h + static_cast<std::uint64_t>(r) * n;
+    const std::uint32_t mr = mod_row ? mod_row[r] : 0U;
+    const std::uint16_t* s1r = s1 ? (s1 + static_cast<std::uint64_t>(mr) * n) : nullptr;
+    const std::uint16_t* shr = shift ? (shift + static_cast<std::uint64_t>(mr) * n) : nullptr;
+
+    const bool use_smem_vec8 =
+        (n <= kHidden) && ((n & 7U) == 0U) &&
+        is_aligned16(xr) && is_aligned16(w) && is_aligned16(hr) &&
+        (!s1r || is_aligned16(s1r)) && (!shr || is_aligned16(shr));
+
+    if (use_smem_vec8) {
+        __shared__ alignas(16) std::uint16_t s_row[kRmsWarpsPerBlock][kHidden];
+        const std::uint32_t n8 = n >> 3U;
+        const auto* xr4 = reinterpret_cast<const uint4*>(xr);
+        auto* sr4 = reinterpret_cast<uint4*>(s_row[warp]);
+
+        // Pass 1: single vectorized global load into shared memory.
+        for (std::uint32_t c8 = lane; c8 < n8; c8 += 32U) {
+            sr4[c8] = xr4[c8];
+        }
+        __syncwarp();
+
+        // Exact reduction order: c = lane, lane+32, lane+64, ...
+        float ss = 0.0F;
+        for (std::uint32_t c = lane; c < n; c += 32U) {
+            const float v = dev_bf16_to_f32(s_row[warp][c]);
+            ss += v * v;
+        }
+        ss = warp_sum_f32(ss);
+        const float inv = rsqrtf(ss / static_cast<float>(n) + eps);
+
+        // Pass 2: vectorized uint4 reads of w/s1/shift + vectorized uint4 store to h.
+        const auto* w4 = reinterpret_cast<const uint4*>(w);
+        const auto* s14 = s1r ? reinterpret_cast<const uint4*>(s1r) : nullptr;
+        const auto* sh4 = shr ? reinterpret_cast<const uint4*>(shr) : nullptr;
+        auto* hr4 = reinterpret_cast<uint4*>(hr);
+
+        for (std::uint32_t c8 = lane; c8 < n8; c8 += 32U) {
+            std::uint16_t xv[8], wv[8], hv[8];
+            unpack_bf16x8(sr4[c8], xv);
+            unpack_bf16x8(w4[c8], wv);
+            if (s14 && sh4) {
+                std::uint16_t sv[8], shv[8];
+                unpack_bf16x8(s14[c8], sv);
+                unpack_bf16x8(sh4[c8], shv);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float y = dev_bf16_to_f32(xv[i]) * inv * dev_bf16_to_f32(wv[i]);
+                    const std::uint16_t ys = dev_f32_to_bf16_rne(y * dev_bf16_to_f32(sv[i]));
+                    hv[i] = dev_f32_to_bf16_rne(dev_bf16_to_f32(ys) + dev_bf16_to_f32(shv[i]));
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float y = dev_bf16_to_f32(xv[i]) * inv * dev_bf16_to_f32(wv[i]);
+                    hv[i] = dev_f32_to_bf16_rne(y);
+                }
+            }
+            hr4[c8] = pack_bf16x8(hv);
+        }
+        return;
+    }
+
+    // Scalar fallback for unaligned pointers, n % 8 != 0, or n > kHidden.
     float ss = 0.0F;
     for (std::uint32_t c = lane; c < n; c += 32U) {
         const float v = dev_bf16_to_f32(xr[c]);
@@ -37,9 +130,6 @@ __global__ void rmsnorm_mod_kernel(
     }
     ss = warp_sum_f32(ss);
     const float inv = rsqrtf(ss / static_cast<float>(n) + eps);
-    const std::uint32_t mr = mod_row ? mod_row[r] : 0U;
-    const std::uint16_t* s1r = s1 ? (s1 + static_cast<std::uint64_t>(mr) * n) : nullptr;
-    const std::uint16_t* shr = shift ? (shift + static_cast<std::uint64_t>(mr) * n) : nullptr;
 
     for (std::uint32_t c = lane; c < n; c += 32U) {
         const float y = dev_bf16_to_f32(xr[c]) * inv * dev_bf16_to_f32(w[c]);
@@ -52,20 +142,46 @@ __global__ void rmsnorm_mod_kernel(
     }
 }
 
+// Vectorized 2D-grid gate residual (no per-element 64-bit div/mod, 8 BF16 elements per thread).
+__global__ void gate_residual_vec8_kernel(
+    std::uint16_t* __restrict__ x, const std::uint16_t* __restrict__ o,
+    const std::uint32_t* __restrict__ mod_row, const std::uint16_t* __restrict__ g,
+    std::uint32_t rows, std::uint32_t n) {
+    const std::uint32_t n8 = n >> 3U;
+    const std::uint32_t c8 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c8 >= n8) return;
+    for (std::uint32_t r = blockIdx.y; r < rows; r += gridDim.y) {
+        const std::uint32_t mr = mod_row[r];
+        auto* xr4 = reinterpret_cast<uint4*>(x + static_cast<std::uint64_t>(r) * n);
+        const auto* or4 = reinterpret_cast<const uint4*>(o + static_cast<std::uint64_t>(r) * n);
+        const auto* gr4 = reinterpret_cast<const uint4*>(g + static_cast<std::uint64_t>(mr) * n);
+        std::uint16_t xv[8], ov[8], gv[8], rv[8];
+        unpack_bf16x8(xr4[c8], xv);
+        unpack_bf16x8(or4[c8], ov);
+        unpack_bf16x8(gr4[c8], gv);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            rv[i] = dev_f32_to_bf16_rne(dev_bf16_to_f32(xv[i]) + dev_bf16_to_f32(ov[i]) * dev_bf16_to_f32(gv[i]));
+        }
+        xr4[c8] = pack_bf16x8(rv);
+    }
+}
+
+// Scalar 2D-grid fallback gate residual (no per-element 64-bit div/mod).
 __global__ void gate_residual_kernel(
     std::uint16_t* __restrict__ x, const std::uint16_t* __restrict__ o,
     const std::uint32_t* __restrict__ mod_row, const std::uint16_t* __restrict__ g,
     std::uint32_t rows, std::uint32_t n) {
-    const std::uint64_t idx = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const std::uint64_t total = static_cast<std::uint64_t>(rows) * n;
-    if (idx >= total) return;
-    const std::uint32_t r = static_cast<std::uint32_t>(idx / n);
-    const std::uint32_t c = static_cast<std::uint32_t>(idx % n);
-    const std::uint32_t mr = mod_row[r];
-    const float xv = dev_bf16_to_f32(x[idx]);
-    const float ov = dev_bf16_to_f32(o[idx]);
-    const float gv = dev_bf16_to_f32(g[static_cast<std::uint64_t>(mr) * n + c]);
-    x[idx] = dev_f32_to_bf16_rne(xv + ov * gv);
+    const std::uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n) return;
+    for (std::uint32_t r = blockIdx.y; r < rows; r += gridDim.y) {
+        const std::uint32_t mr = mod_row[r];
+        const std::uint64_t idx = static_cast<std::uint64_t>(r) * n + c;
+        const float xv = dev_bf16_to_f32(x[idx]);
+        const float ov = dev_bf16_to_f32(o[idx]);
+        const float gv = dev_bf16_to_f32(g[static_cast<std::uint64_t>(mr) * n + c]);
+        x[idx] = dev_f32_to_bf16_rne(xv + ov * gv);
+    }
 }
 
 __global__ void qk_norm_rope_kernel(
