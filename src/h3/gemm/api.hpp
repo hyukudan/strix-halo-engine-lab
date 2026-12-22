@@ -284,6 +284,7 @@ inline void linear(const std::uint16_t* x, std::uint64_t x_ld, std::uint32_t row
     detail::launched("quantize launch");
     dev::GemmArgs a;
     a.a = ws.codes(); a.b = w.codes; a.row_scale = ws.row_scale(); a.ch_scale = w.scales; a.m = rows; a.n = w.n; a.k = w.k;
+    a.raster_m = default_raster_m();
     a.out.ptr[0] = y; a.out.ld = y_ld; a.out.seg_cols = w.n;
     set_operand(a, w);
     const unsigned bm = detail::tile_m(rows);
@@ -314,6 +315,7 @@ inline void linear_fc1_swiglu(const std::uint16_t* x, std::uint64_t x_ld, std::u
     dev::GemmArgs a;
     a.a = ws.codes(); a.b = permuted.codes; a.row_scale = ws.row_scale(); a.ch_scale = permuted.scales; a.silu = table;
     a.m = rows; a.n = permuted.n; a.k = permuted.k;
+    a.raster_m = default_raster_m();
     set_operand(a, permuted);
     a.out.ptr[0] = h; a.out.ld = h_ld; a.out.seg_cols = permuted.n / 2U;
     if (detail::tile_m(rows) == 128U) launch_gemm<256U, dev::Epi::swiglu, 128U>(a, stream);

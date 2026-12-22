@@ -15,6 +15,7 @@
 //   seg[n / seg_cols] + row * ld + n % seg_cols (plain row-major = 1 segment; q | k | v into three buffers = 3).
 
 #include <hip/hip_runtime.h>
+#include "strix/env_flags.hpp"
 #include "strix/levers.hpp"
 
 #include <cstdint>
@@ -489,6 +490,19 @@ inline void launch_quantize(const std::uint16_t* x, std::uint64_t x_ld, std::uin
     else if (k <= 2U * dev::kQTeams * 256U)
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(dev::quantize_kernel<false, 2U>), dim3(m), dim3(dev::kQThreads), 0, stream, x, x_ld, k, q, scale, flushed);
     else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(dev::quantize_kernel<false, dev::kQMaxIters>), dim3(m), dim3(dev::kQThreads), 0, stream, x, x_ld, k, q, scale, flushed);
+}
+inline std::uint32_t default_raster_m() {
+    static const std::uint32_t r = []() -> std::uint32_t {
+        const char* raw = strix::envcfg::lookup_unrecorded("STRIX_H3_GEMM_RASTER_M");
+        if (!raw || raw[0] == '\0') return 8U;
+        char* end = nullptr;
+        errno = 0;
+        const long long v = std::strtoll(raw, &end, 10);
+        if (end == raw || *end != '\0' || errno == ERANGE || v < 1 || v > 64)
+            throw std::invalid_argument(std::string("STRIX_H3_GEMM_RASTER_M=") + raw + ": expected integer in [1, 64]");
+        return static_cast<std::uint32_t>(v);
+    }();
+    return r;
 }
 template <unsigned BN, dev::Epi E, unsigned BM = dev::kBM> inline void launch_gemm(const dev::GemmArgs& args, hipStream_t stream) {
     static_assert(BM == 128U || BM == 256U, "h3 gemm: BM must be 128 or 256");
