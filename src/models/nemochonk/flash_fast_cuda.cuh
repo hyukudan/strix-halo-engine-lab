@@ -2378,10 +2378,20 @@ class FlashFastCudaRunner {
     unsigned dsa_layers_ = 0;
 
     // Host read helpers
-    static bool env_is_iu4(const char *name) {
-        const char *v = std::getenv(name);
-        if (!v || !*v) return false;
-        return std::strcmp(v, "iu4") == 0 || std::strcmp(v, "IU4") == 0 || std::strcmp(v, "q4") == 0;
+    static bool str_is_iu4(const std::string &v) {
+        return v == "iu4" || v == "IU4" || v == "q4";
+    }
+    static bool resolve_iu4(const char *env_name, const std::string &cli_val, bool fallback) {
+        const auto parse = [&](const std::string &val, const char *src) {
+            if (val == "iu4" || val == "IU4" || val == "q4") return true;
+            if (val == "bf16" || val == "BF16") return false;
+            throw std::invalid_argument(std::string("unsupported CUDA format for ") + src + ": " + val +
+                                        " (supported: bf16, iu4)");
+        };
+        const char *v = std::getenv(env_name);
+        if (v && *v) return parse(v, env_name);
+        if (!cli_val.empty()) return parse(cli_val, env_name);
+        return fallback;
     }
 
     void read_f32_vec(const std::string &name, std::size_t expected, DevBuf<float> &dst) {
@@ -3240,7 +3250,8 @@ class FlashFastCudaRunner {
 
   public:
     FlashFastCudaRunner(const std::string &root, const std::string &pattern, unsigned cap,
-                        unsigned mtp_k, ragged_bank::RaggedExpertBank *ragged, unsigned ts_slot_offset)
+                        unsigned mtp_k, ragged_bank::RaggedExpertBank *ragged, unsigned ts_slot_offset,
+                        const std::string &dense_fmt = {}, const std::string &head_fmt = {})
         : w_(root + "/consolidated.safetensors.index.json"),
           pattern_(pattern),
           cap_(cap),
@@ -3252,8 +3263,10 @@ class FlashFastCudaRunner {
         cublas_check(cublasCreate(&cublas_), "cublasCreate");
         cublas_check(cublasSetStream(cublas_, stream_), "cublasSetStream");
         cublas_check(cublasSetMathMode(cublas_, CUBLAS_TENSOR_OP_MATH), "cublasSetMathMode");
-        dense_iu4_ = env_is_iu4("STRIX_F422_DENSE_FMT");
-        head_iu4_ = env_is_iu4("STRIX_F422_HEAD_FMT");
+        dense_iu4_ = resolve_iu4("STRIX_F422_DENSE_FMT", dense_fmt, false);
+        head_iu4_ = resolve_iu4("STRIX_F422_HEAD_FMT",
+                                (head_fmt.empty() || head_fmt == "auto") ? std::string{} : head_fmt,
+                                dense_iu4_);
 
         layers_.resize(pattern_.size());
         unsigned slot = 0;
@@ -3377,6 +3390,35 @@ class FlashFastCudaRunner {
     bool has_mtp() const { return mtp_ != nullptr; }
     unsigned mtp_used() const { return mtp_ ? mtp_->dsa->used : 0U; }
     void set_mtp_used(unsigned u) { if (mtp_) mtp_->dsa->used = u; }
+    void warm_mtp_kv_from_ver_hidden(unsigned ver_row, unsigned token_id, unsigned pos) {
+        if (!mtp_ || !mtp_->dsa) return;
+        auto &d = *mtp_->dsa;
+        if (pos >= cap_)
+            throw std::runtime_error("MTP KV cache capacity exceeded");
+        ensure_scratch(1U);
+        auto emb = w_.embedding("tok_embeddings.weight", kVocab, kD, token_id);
+        d_emb_.upload(emb.data(), kD, stream_);
+        do_norm(d_emb_.ptr, d_eh_e_.ptr, mtp_->norm_e, nullptr, kD, 1U, 1e-5f);
+        do_norm(hidden_ptr(ver_row), d_eh_h_.ptr, mtp_->norm_h, nullptr, kD, 1U, 1e-5f);
+        concat_eh_batch_kernel<<<(kD + 255U) / 256U, 256, 0, stream_>>>(
+            d_eh_e_.ptr, d_eh_h_.ptr, d_eh_cat_.ptr, kD, 1U);
+        linear_proj(mtp_->eh_linear, d_eh_cat_.ptr, d_lanes_.ptr, 1U);
+        do_norm(d_lanes_.ptr, d_x_.ptr, mtp_->attn_norm, nullptr, kD, 1U, 1e-5f);
+        linear_proj(d.wk, d_x_.ptr, d_k_.ptr, 1U);
+        linear_proj(d.wv, d_x_.ptr, d_v_.ptr, 1U);
+        if (d.plain.count != 0) {
+            dsa_append_kv_plain_kernel<<<(kDsaDim + 255U) / 256U, 256, 0, stream_>>>(
+                d_k_.ptr, d_v_.ptr, d.plain.ptr, pos, 1U);
+        } else {
+            linear_proj(d.idx_wk, d_x_.ptr, d_ik_.ptr, 1U);
+            do_norm(d_ik_.ptr, d_ik_.ptr, d.idx_k_norm_w, &d.idx_k_norm_b, kDsaIdxDim, 1U, 1e-6f);
+            dsa_append_kv_e4m3_kernel<<<1U, 32, 0, stream_>>>(
+                d_k_.ptr, d_v_.ptr, d_ik_.ptr,
+                d.kv.ptr, d.kv_scales.ptr, d.idx_keys.ptr, d.idx_scales.ptr,
+                pos, 1U);
+        }
+        d.used = pos + 1U;
+    }
     const float *hidden_ptr(unsigned row) const { return d_h_final_.ptr + std::size_t(row) * kD; }
     const float *hidden_ptr() const { return d_h_final_.ptr + std::size_t(last_row_) * kD; }
     float *mtp_h_ptr(unsigned i) { return d_mtp_h_[i].ptr; }
