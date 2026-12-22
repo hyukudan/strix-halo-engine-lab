@@ -21,6 +21,13 @@ if(BUILD_TESTING)
     # fixture modes (G2 pieces, sampler / RNG replay): SKIPPED (77) without H3_FIXTURES / H3_CKPT
     add_test(NAME strix-h3-block-ref-fixtures COMMAND strix-h3-block-ref-tests sampler-unit weights layout block0 block0-fl2va refiner)
     set_tests_properties(strix-h3-block-ref-fixtures PROPERTIES TIMEOUT 1800 LABELS "h3" SKIP_RETURN_CODE 77)
+    # host-only clip/pair option resolution tests (no GPU, no assets)
+    add_executable(strix-h3-clip-pair-args-test tests/h3/dist/clip_pair_args_test.cpp)
+    target_include_directories(strix-h3-clip-pair-args-test PRIVATE src include)
+    target_compile_features(strix-h3-clip-pair-args-test PRIVATE cxx_std_20)
+    strix_target_warnings(strix-h3-clip-pair-args-test)
+    add_test(NAME strix-h3-clip-pair-args-test COMMAND strix-h3-clip-pair-args-test)
+    set_tests_properties(strix-h3-clip-pair-args-test PROPERTIES TIMEOUT 30 LABELS "h3")
 endif()
 if(STRIX_ENABLE_HIP_RUNTIME AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/h3/block/glue.hip")
     add_library(strix_h3_block_hip STATIC src/h3/block/glue.hip src/h3/block/device_forward.hip src/h3/block/turbo_accel.hip src/h3/block/sparse_accel.hip

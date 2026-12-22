@@ -35,6 +35,18 @@ struct PairOptions {
     }
 };
 
+// Resolve default pair / fast-VAE-shard settings and validate them against world size.
+inline void resolve_clip_pair_options(PairOptions& pair, int world, bool staging_explicit, bool prune_sparse_kv,
+                                      bool fast_vae, bool& fast_shard, bool fast_shard_explicit) {
+    if (!staging_explicit && world != 2) pair.coherent = false;
+    if (pair.coherent && world != 2) throw std::invalid_argument("coherent K/V requires --world 2");
+    if (prune_sparse_kv && pair.kv_fmt != KvFmt::bf16)
+        throw std::invalid_argument("--sparse-kv pruned requires --pair-kv-fmt bf16");
+    if (!fast_shard_explicit && fast_vae && world == 2) fast_shard = true;
+    if (fast_shard && (!fast_vae || world != 2))
+        throw std::invalid_argument("--fast-vae-shard temporal requires --fast-vae and --world 2");
+}
+
 inline std::size_t kv_wire_bytes(std::size_t bf16_bytes, KvFmt fmt) {
     const std::size_t elems = bf16_bytes / 2U;
     if (fmt == KvFmt::i8) {

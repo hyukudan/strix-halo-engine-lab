@@ -143,11 +143,11 @@ void usage() {
         "               FAST-class: preset strength / steps from the identity, Euler simple; file from H3_MODELS by default)\n"
         "              [--fbc 0.08 | --fbc-observe]\n"
         "              [--sparse 0.75 [--sparse-dense-layers 39-42] [--sparse-dense-calls 3] [--sparse-kv full|pruned]]\n"
-        "              [--fast-vae [--fast-vae-weights F] [--fast-vae-shard off|temporal]] (h3-vae-fast24-v1, FAST-class)\n"
+        "              [--fast-vae [--fast-vae-weights F] [--fast-vae-shard off|temporal]] (h3-vae-fast24-v1, FAST-class; temporal default for --world 2)\n"
         "              [--decode-only LATENT_DIR (1 node)]\n"
         "              [--dump-velocity] (per step: <out>/velocity/step_NN_{video,audio}_neg_v_bf16.bin + index.txt)\n"
         "              [--dit single|dist] [--world 1|2 --rank R --transport usb4auto|usb4gpu|usb4-host|emulate] [--vae-shift 1]\n"
-        "              [--pair-staging copy|coherent] [--pair-crc inline|deferred]\n"
+        "              [--pair-staging copy|coherent] [--pair-crc inline|deferred] [--pair-kv-fmt bf16|i8|i4]\n"
         "              [--serial-te] [--serial-vae] [--prepare auto|eager|lazy] (preparation overlaps; same bits)\n"
         "asset paths: flags, or env H3_TOKENIZER_DIR, H3_TE_PACK, H3_CKPT, H3_VAE_WEIGHTS, H3_AUDIO_VAE_WEIGHTS, H3_TURBO_LORA,\n"
         "H3_TURBO_MERGED_FC2, H3_TURBO_EGRID, or H3_MODELS (a directory holding the default file names); no built-in location.\n"
@@ -156,6 +156,8 @@ void usage() {
 
 Args parse(int argc, char** argv) {
     Args a;
+    bool staging_explicit = false;
+    bool fast_shard_explicit = false;
     const std::string models = env_or("H3_MODELS", "");
     auto def = [&](const char* env, const char* file) { return env_or(env, models.empty() ? std::string() : models + "/" + file); };
     a.tok = env_or("H3_TOKENIZER_DIR", "");
@@ -208,6 +210,7 @@ Args parse(int argc, char** argv) {
             const auto v = val();
             if (v != "off" && v != "temporal") throw std::invalid_argument("--fast-vae-shard must be off or temporal");
             a.fast_shard = v == "temporal";
+            fast_shard_explicit = true;
         }
         else if (k == "--fast-vae-weights") a.fast_vae_weights = val();
         else if (k == "--decode-only") a.decode_only = val();
@@ -217,8 +220,12 @@ Args parse(int argc, char** argv) {
         else if (k == "--world") a.world = std::stoi(val());
         else if (k == "--rank") a.rank = std::stoi(val());
         else if (k == "--transport") a.transport = val();
-        else if (k == "--pair-staging") a.pair.staging(val());
+        else if (k == "--pair-staging") {
+            a.pair.staging(val());
+            staging_explicit = true;
+        }
         else if (k == "--pair-crc") a.pair.crc(val());
+        else if (k == "--pair-kv-fmt") a.pair.kv(val());
         else if (k == "--vae-shift") a.vae_shift = std::stoi(val());
         else if (k == "--turbo") a.turbo = true;
         else if (k == "--strength") a.strength = std::stof(val());
@@ -295,11 +302,10 @@ Args parse(int argc, char** argv) {
 #endif
     if (a.transport != "usb4auto" && a.transport != "usb4gpu" && a.transport != "usb4-host" && a.transport != "emulate")
         throw std::runtime_error("--transport usb4auto | usb4gpu | usb4-host | emulate");
-    if (a.pair.coherent && a.world != 2) throw std::invalid_argument("coherent K/V requires --world 2");
+    strix::h3::dist::resolve_clip_pair_options(a.pair, a.world, staging_explicit, a.prune_sparse_kv,
+                                               a.fast_vae, a.fast_shard, fast_shard_explicit);
     if (a.prune_sparse_kv && (!a.sparse || a.world != 2))
         throw std::invalid_argument("--sparse-kv pruned requires --sparse and --world 2");
-    if (a.fast_shard && (!a.fast_vae || a.world != 2))
-        throw std::invalid_argument("--fast-vae-shard temporal requires --fast-vae and --world 2");
     if (!a.decode_only.empty() && a.world != 1) throw std::runtime_error("--decode-only: one node");
     const bool needs_prompt = a.decode_only.empty() && (a.rank == 0 || (a.world == 2 && a.transport == "emulate"));
     if (needs_prompt && a.tok.empty()) throw std::runtime_error("tokenizer dir required (--tok or H3_TOKENIZER_DIR)");
@@ -509,7 +515,9 @@ std::string shared_assets(const Args& a) {
         o << "step_lora=" << a.step_lora << " " << content_id(a.step_lora_file) << " strength=" << hexf(a.lora_strength) << "\n";
     o << "accel turbo=" << a.turbo << " strength=" << hexf(a.strength) << " fbc=" << a.fbc << " observe=" << a.fbc_observe
       << " threshold=" << hexf(a.fbc_threshold) << "\n";
-    o << "pair staging=" << a.pair.coherent << " defer=" << a.pair.defer_crc << " prune=" << a.prune_sparse_kv << "\n";
+    o << "pair staging=" << a.pair.coherent << " defer=" << a.pair.defer_crc
+      << " kv_fmt=" << static_cast<std::uint32_t>(a.pair.kv_fmt)
+      << " prune=" << a.prune_sparse_kv << "\n";
     if (a.fast_shard) o << "temporal=" << vae::fast::kIdentity << " " << content_id(a.fast_vae_weights) << "\n";
     if (a.sparse) o << "sparse tau=" << hexf(a.sparse_tau) << " dense_calls=" << a.sparse_dense_calls << " dense_layers=" << a.sparse_dense_layers << "\n";
     return o.str();
@@ -823,6 +831,7 @@ std::vector<std::uint8_t> temporal_decode(Link& link, vae::fast::GpuDecoder& dec
 std::uint64_t accel_flags(const Args& a) {
     return (a.turbo ? 1ULL : 0ULL) | (a.fbc ? 2ULL : 0ULL) | (a.fbc_observe ? 4ULL : 0ULL) | (a.sparse ? 8ULL : 0ULL) |
            (a.step_lora.empty() ? 0ULL : 16ULL) | (a.prune_sparse_kv ? 32ULL : 0ULL) |
+           (static_cast<std::uint64_t>(a.pair.kv_fmt) << 6) |
            (static_cast<std::uint64_t>(f2bits(a.step_lora.empty() ? a.strength : a.lora_strength)) << 32);
 }
 // The LoRA bypass holder of a run: Turbo v4 (E-grid adaLN + merged fc2) or a step-LoRA identity (run-time fc2).
@@ -940,6 +949,7 @@ public:
         tables_.update(g_, L_, p);
         dst::DeviceRunOptions opt;
         opt.coherent_kv = args_.pair.coherent;
+        opt.kv_fmt = args_.pair.kv_fmt;
         opt.prune_sparse_kv = args_.prune_sparse_kv;
         opt.hashes = false;
         opt.timing = false;
@@ -1151,6 +1161,7 @@ int serve_rank1(const Args& a, const std::function<sd::Communicator&()>& connect
             tables.update(g, *lay, p);
             dst::DeviceRunOptions opt;
             opt.coherent_kv = a.pair.coherent;
+            opt.kv_fmt = a.pair.kv_fmt;
             opt.prune_sparse_kv = a.prune_sparse_kv;
             opt.hashes = false;
             opt.timing = false;
