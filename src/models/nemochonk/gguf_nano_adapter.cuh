@@ -11131,10 +11131,13 @@ struct NanoRunner {
     }
 
 #ifdef __HIPCC__
-    static bool hc_f16_out_enabled() noexcept {
+    static bool hc_f16_out_enabled() {
         static const bool enabled = [] {
             const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_HC_F16_OUT");
-            return v != nullptr && v[0] == '1' && v[1] == '\0';
+            if (v == nullptr || v[0] == '\0') return true;
+            if (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 || std::strcmp(v, "on") == 0) return true;
+            if (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 || std::strcmp(v, "off") == 0) return false;
+            throw std::invalid_argument(std::string("STRIX_NANO_HC_F16_OUT=") + v + ": expected 0|1|false|true|off|on");
         }();
         return enabled;
     }
@@ -14339,7 +14342,7 @@ inline int run_main(int argc, char **argv) {
                       << "  --tokens/--max-tokens <N>  Tokens to generate (default: 128)\n"
                       << "  --ctx <N>                  KV cache capacity (default: 8192)\n"
                       << "  --concurrency <C>          Concurrent decode slots: 1|2|4|8 (default: 1)\n"
-                      << "  --prefill-chunk <N>        Prefill chunk size (default: 2048; 1=ref)\n"
+                      << "  --prefill-chunk <N>        Prefill chunk size (default: 4096 HIP-1x/2048 EP2; 1=ref)\n"
                       << "  --mtp <path>               MTP BF16 GGUF (blk.40.* only)\n"
                       << "  --mtp-draft <K>            MTP draft depth 0..3 (default: 0 or 1 in fast/turbo w/ --mtp)\n"
                       << "  --no-graph                 Disable CUDA/HIP Graphs\n"
@@ -14675,6 +14678,8 @@ inline int run_main(int argc, char **argv) {
         gpu::check(STRIX_GN_API(MemGetInfo)(&fb, &tb));
         if (fb >= (12ULL << 30)) runner.prefill_chunk = 8192U;
     }
+#else
+    if (!prefill_chunk_set && eff_ep_world == 1U) runner.prefill_chunk = 4096U;
 #endif
     runner.ensure_prefill_scratch(std::max(runner.prefill_chunk, std::max(mtp_draft + 1, concurrency * (mtp_draft > 0U ? 2U : 1U))));
 #ifndef __HIPCC__
