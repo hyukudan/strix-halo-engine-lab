@@ -1232,7 +1232,8 @@ void pair_grouped() {
         check(!one.rank0.groups.empty(), "pair grouped drafter 1: grouped");
         check(two.rank0.groups.empty(), "pair grouped drafter 2: no groups (contexts may live on two lanes)");
         check(std::ranges::any_of(strix::profile::process_declines().snapshot(), [](const auto& decline) {
-            return decline.lever == "STRIX_SERVE_PREFILL_GROUP" && decline.reason == "minimax: drafter contexts on >= 2 lanes";
+            return decline.lever == "STRIX_SERVE_PREFILL_GROUP" &&
+                   decline.reason == "minimax: grouped prefill cannot capture per-member drafter taps (drafter_inflight >= 2)";
         }), "explicit grouping refused for two retained contexts emits a decline receipt");
         for (std::size_t i = 0; i < std::min<std::size_t>(4U, one.results.size()); ++i)
             check(one.results[i].ids == solo_greedy(reqs[i], 256), "pair grouped drafter 1: ids == solo");

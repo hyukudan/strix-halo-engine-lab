@@ -266,14 +266,17 @@ public:
     // state and first id are those of prefill_slot_first(slot, prompt, true): cold prompts only (a restored prefix
     // restarts one lane's prefill, the scheduler never groups it), and no member keeps a drafter context: a group
     // admits >= 2 lanes, so with drafter_inflight <= 1 the solo calls would have retired every context before any
-    // decode (the admission rule of prefill_slot_first). A drafter allowing more live contexts offers no groups.
+    // decode (the admission rule of prefill_slot_first). When drafter_inflight >= 2, Engine::prefill_slots clears
+    // tap_sink and run_unit has no per-member tap buffers, so grouped prefill is refused to preserve DSpark contexts.
     // Score rows: member i is row i (sample_slot_rows reads them like a step's rows).
     [[nodiscard]] strix::serve::PrefillGroupCapacity prefill_group_capacity() const {
         strix::serve::PrefillGroupCapacity c;
         const unsigned width = native_.group_width();
         if (width < 2U || (drafter_enabled() && options_.drafter_inflight >= 2U)) {
             c.members = 0U;
-            c.reason = width < 2U ? "minimax: no interleaved multi-slot prefill unit" : "minimax: drafter contexts on >= 2 lanes";
+            c.reason = width < 2U
+                           ? "minimax: no interleaved multi-slot prefill unit"
+                           : "minimax: grouped prefill cannot capture per-member drafter taps (drafter_inflight >= 2)";
             return c;
         }
         const std::uint64_t lanes = std::min<std::uint64_t>(frontier_.size(), kStepRows);  // one head call's rows
