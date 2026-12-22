@@ -1,8 +1,8 @@
 #include "moe_core/wide_moe_plan.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -12,31 +12,30 @@
 #include <vector>
 
 namespace {
+thread_local std::size_t* allocation_count = nullptr;
 
-std::atomic<std::size_t> g_alloc_count{0};
-thread_local bool g_track_allocs = false;
-
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+void free_test_allocation(void* ptr) noexcept { std::free(ptr); }
 }  // namespace
 
 void* operator new(std::size_t size) {
-    if (g_track_allocs) {
-        g_alloc_count.fetch_add(1U, std::memory_order_relaxed);
-    }
-    if (void* p = std::malloc(size)) {
-        return p;
-    }
-    throw std::bad_alloc();
+    if (allocation_count != nullptr) ++*allocation_count;
+    if (void* ptr = std::malloc(size == 0 ? 1 : size)) return ptr;
+    throw std::bad_alloc{};
 }
 
-void operator delete(void* p) noexcept {
-    std::free(p);
-}
-
-void operator delete(void* p, std::size_t) noexcept {
-    std::free(p);
-}
+void operator delete(void* ptr) noexcept { free_test_allocation(ptr); }
+void operator delete(void* ptr, std::size_t) noexcept { ::operator delete(ptr); }
 
 namespace {
+
+struct CountAllocations {
+    std::size_t count = 0;
+    CountAllocations() { allocation_count = &count; }
+    ~CountAllocations() { allocation_count = nullptr; }
+};
 
 using namespace strix::moe_core::wide_moe;
 
@@ -248,13 +247,24 @@ void test_tiled_reads_strictly_greater_than_union() {
     std::mt19937 rng(20261222U);
     const auto ids = make_routes(rng, R, K, E);
     const auto plan = build_wide_moe_plan(R, K, E, ids.data());
+    // Single-pass reads == union_size; verify 7-arg tiled counter with partial shards.
     const std::size_t single = count_expert_reads_if_tiled(R, K, E, ids.data(), R);
     const std::size_t tiled8 = count_expert_reads_if_tiled(R, K, E, ids.data(), 8U);
     CHECK(single == plan.union_size);
     CHECK(tiled8 > plan.union_size);
+
+    const std::size_t shard0_tiled8 = count_expert_reads_if_tiled(R, K, E, ids.data(), 8U, 0U, E / 2U);
+    const std::size_t shard1_tiled8 = count_expert_reads_if_tiled(R, K, E, ids.data(), 8U, E / 2U, E);
+    CHECK(shard0_tiled8 + shard1_tiled8 == tiled8);
 }
 
 void test_empty_and_zero_alloc_reuse() {
+    // Default-constructed view must not report valid/non-empty state.
+    WideMoePlanView default_view;
+    CHECK(!default_view.ok());
+    CHECK(default_view.active_expert_span().empty());
+    CHECK(default_view.offset_span().empty());
+
     // Empty rows / empty shard.
     const std::uint32_t dummy_id = 0U;
     const auto empty_rows = build_wide_moe_plan(0U, 8U, 288U, &dummy_id);
@@ -269,6 +279,14 @@ void test_empty_and_zero_alloc_reuse() {
     CHECK(empty_shard.union_size == 0U);
     CHECK(empty_shard.total_visits == 0U);
 
+    // Positive control: allocation counter detects a real heap allocation.
+    {
+        CountAllocations guard;
+        std::vector<std::uint32_t> probe;
+        probe.reserve(16U);
+        CHECK(guard.count > 0U);
+    }
+
     // Zero heap allocations across repeated plan_into calls after workspace reservation.
     constexpr std::uint32_t max_R = 64U;
     constexpr std::uint32_t max_K = 10U;
@@ -280,17 +298,17 @@ void test_empty_and_zero_alloc_reuse() {
     const auto ids = make_routes(rng, max_R, max_K, max_E);
     const auto weights = make_weights(rng, max_R, max_K);
 
-    g_alloc_count.store(0U, std::memory_order_relaxed);
-    g_track_allocs = true;
-    WideMoePlanView view;
-    for (int iter = 0; iter < 50; ++iter) {
-        const std::uint32_t r = kBatchWidths[static_cast<std::size_t>(iter) % 5U];
-        const WideMoeStatus st = plan_into(ws, view, r, max_K, max_E, ids.data(), weights.data());
-        CHECK(st == WideMoeStatus::ok);
-        CHECK(view.ok());
+    {
+        CountAllocations guard;
+        WideMoePlanView view;
+        for (int iter = 0; iter < 50; ++iter) {
+            const std::uint32_t r = kBatchWidths[static_cast<std::size_t>(iter) % 5U];
+            const WideMoeStatus st = plan_into(ws, view, r, max_K, max_E, ids.data(), weights.data());
+            CHECK(st == WideMoeStatus::ok);
+            CHECK(view.ok());
+        }
+        CHECK(guard.count == 0U);
     }
-    g_track_allocs = false;
-    CHECK(g_alloc_count.load(std::memory_order_relaxed) == 0U);
 }
 
 void test_invalid_inputs() {
@@ -311,10 +329,13 @@ void test_invalid_inputs() {
     const std::uint32_t huge = std::numeric_limits<std::uint32_t>::max();
     CHECK(build_wide_moe_plan(huge, 2U, 128U, ok_ids).status == WideMoeStatus::overflow);
 
-    // Invalid tile_rows returns 0.
+    // Invalid tile_rows / top_k == 0 / invalid shard range return 0.
     CHECK(count_expert_reads_if_tiled(1U, 4U, 128U, ok_ids, 0U) == 0U);
     CHECK(count_expert_reads_if_tiled(1U, 4U, 0U, ok_ids, 8U) == 0U);
     CHECK(count_expert_reads_if_tiled(1U, 4U, 128U, bad_ids, 8U) == 0U);
+    CHECK(count_expert_reads_if_tiled(1U, 0U, 128U, ok_ids, 8U) == 0U);
+    CHECK(count_expert_reads_if_tiled(1U, 4U, 128U, ok_ids, 8U, 64U, 32U) == 0U);
+    CHECK(count_expert_reads_if_tiled(1U, 4U, 128U, ok_ids, 8U, 0U, 129U) == 0U);
 }
 
 }  // namespace

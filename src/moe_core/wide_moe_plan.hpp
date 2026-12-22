@@ -3,6 +3,13 @@
 // Canonical single-pass weight-major MoE planner shared across all MoE engines
 // (GLM, MiniMax, DS41, Nano-95B, Flash-422B).
 //
+// Unlike src/moe_plan.cpp::build_moe_route_plan (which throws on duplicate
+// (row, expert) assignments), this is a zero-alloc, workspace-reusing,
+// EP2-shardable weight-major CSR helper that accepts duplicate (row, expert)
+// entries and preserves each assignment's original (row, slot, weight).
+// EXACT consumers needing slot-order combine should sort/accumulate using
+// entry.slot.
+//
 // Given arbitrary batch width R >= 0 (no hardcoded 8-row cap), top-K routing K,
 // total expert count E, optional EP shard range [expert_begin, expert_end),
 // flat token-major expert_ids[R * K], and optional weights[R * K], this builds
@@ -13,15 +20,19 @@
 //     offsets[U] == total_visits.
 //   - entries[offsets[u]..offsets[u + 1]) holds {row, slot, weight} sorted
 //     deterministically by (row, slot) so combine accumulation is reproducible.
+//   - max_rows_per_expert counts assignment visits (including duplicate
+//     (row, expert) entries if present).
 //
 // Use plan_into(workspace, ...) in hot decode loops: after workspace.reserve(...),
-// repeated calls perform zero heap allocations.
+// repeated calls perform zero heap allocations. The next call to plan_into on
+// the same workspace invalidates any previously populated view, even on error.
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <span>
+#include <utility>
 #include <vector>
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
@@ -45,7 +56,6 @@ enum class WideMoeStatus : std::uint8_t {
     overflow,
     null_expert_ids,
     expert_id_out_of_range,
-    invalid_tile_rows,
 };
 
 STRIX_WIDE_MOE_HD inline constexpr const char* status_name(WideMoeStatus status) noexcept {
@@ -56,7 +66,6 @@ STRIX_WIDE_MOE_HD inline constexpr const char* status_name(WideMoeStatus status)
         case WideMoeStatus::overflow: return "overflow";
         case WideMoeStatus::null_expert_ids: return "null_expert_ids";
         case WideMoeStatus::expert_id_out_of_range: return "expert_id_out_of_range";
-        case WideMoeStatus::invalid_tile_rows: return "invalid_tile_rows";
     }
     return "unknown";
 }
@@ -111,11 +120,11 @@ struct WideMoePlanView {
 
     std::uint32_t union_size = 0;
     std::uint32_t total_visits = 0;
-    std::uint32_t max_rows_per_expert = 0;
+    std::uint32_t max_rows_per_expert = 0;  // Counts visits (including duplicate (row, expert)).
     double mean_rows_per_active_expert = 0.0;
 
-    STRIX_WIDE_MOE_HD constexpr bool ok() const noexcept {
-        return status == WideMoeStatus::ok;
+    STRIX_WIDE_MOE_HD bool ok() const noexcept {
+        return status == WideMoeStatus::ok && offsets != nullptr;
     }
 
     STRIX_WIDE_MOE_HD constexpr std::uint32_t expert_count(std::uint32_t active_idx) const noexcept {
@@ -123,11 +132,13 @@ struct WideMoePlanView {
     }
 
     std::span<const std::uint32_t> active_expert_span() const noexcept {
-        return {active_experts, union_size};
+        return active_experts ? std::span<const std::uint32_t>{active_experts, union_size}
+                              : std::span<const std::uint32_t>{};
     }
 
     std::span<const std::uint32_t> offset_span() const noexcept {
-        return {offsets, std::size_t{union_size} + 1U};
+        return offsets ? std::span<const std::uint32_t>{offsets, std::size_t{union_size} + 1U}
+                       : std::span<const std::uint32_t>{};
     }
 
     std::span<const WideMoeEntry> expert_entries(std::uint32_t active_idx) const noexcept {
@@ -177,11 +188,11 @@ struct WideMoePlan {
 
     std::uint32_t union_size = 0;
     std::uint32_t total_visits = 0;
-    std::uint32_t max_rows_per_expert = 0;
+    std::uint32_t max_rows_per_expert = 0;  // Counts visits (including duplicate (row, expert)).
     double mean_rows_per_active_expert = 0.0;
 
-    constexpr bool ok() const noexcept {
-        return status == WideMoeStatus::ok;
+    bool ok() const noexcept {
+        return status == WideMoeStatus::ok && !offsets.empty();
     }
 
     std::span<const WideMoeEntry> expert_entries(std::uint32_t active_idx) const noexcept {
@@ -212,6 +223,7 @@ struct WideMoePlan {
 // Build a single-pass weight-major compact CSR plan for shard [expert_begin, expert_end)
 // into a caller-owned workspace. Performs zero heap allocations when workspace has
 // been reserved for at least (rows, top_k, expert_end - expert_begin).
+// Calling plan_into again on the same workspace invalidates any previous view, even on error.
 inline WideMoeStatus plan_into(
     WideMoePlanWorkspace& ws,
     WideMoePlanView& out,
@@ -395,8 +407,8 @@ inline std::size_t count_expert_reads_if_tiled(
     std::uint32_t epoch = 0U;
     std::size_t total_reads = 0U;
 
-    for (std::uint32_t row_begin = 0U; row_begin < rows; row_begin += tile_rows) {
-        const std::uint32_t row_end = std::min(row_begin + tile_rows, rows);
+    for (std::uint32_t row_begin = 0U; row_begin < rows;) {
+        const std::uint32_t row_end = row_begin + std::min(tile_rows, rows - row_begin);
         ++epoch;
         if (epoch == 0U) {
             std::fill(seen_epoch.begin(), seen_epoch.end(), 0U);
@@ -418,6 +430,7 @@ inline std::size_t count_expert_reads_if_tiled(
                 }
             }
         }
+        row_begin = row_end;
     }
     return total_reads;
 }
