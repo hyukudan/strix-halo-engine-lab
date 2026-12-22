@@ -54,11 +54,14 @@ std::string_view http_status_text(int status) {
     case 404: return "Not Found";
     case 405: return "Method Not Allowed";
     case 408: return "Request Timeout";
+    case 409: return "Conflict";
     case 413: return "Payload Too Large";
+    case 422: return "Unprocessable Entity";
     case 429: return "Too Many Requests";
     case 431: return "Request Header Fields Too Large";
     case 500: return "Internal Server Error";
     case 501: return "Not Implemented";
+    case 502: return "Bad Gateway";
     case 503: return "Service Unavailable";
     default: return "Status";
     }
@@ -203,19 +206,23 @@ public:
         responded_ = true;
         auto out = head(status, content_type, headers);
         out += "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n";
-        out += body;
+        if (!head_only) out += body;
         send_all(out);
     }
     bool begin_stream(int status, std::string_view content_type, const std::vector<std::pair<std::string, std::string>>& headers = {}) override {
         if (responded_) return false;
         responded_ = streaming_ = true;
+        if (http_10) keep_alive = false;
         auto out = head(status, content_type, headers);
-        out += "Transfer-Encoding: chunked\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\n\r\n";
+        if (!http_10 && !head_only) out += "Transfer-Encoding: chunked\r\n";
+        out += "Cache-Control: no-cache\r\nX-Accel-Buffering: no\r\n\r\n";
         return send_all(out);
     }
     bool write(std::string_view data) override {
         if (!streaming_ || gone_) return false;
+        if (head_only) return !peer_closed();
         if (data.empty()) return !peer_closed();
+        if (http_10) return send_all(data) && !peer_closed();
         char size[32];
         const auto n = std::snprintf(size, sizeof(size), "%zx\r\n", data.size());
         std::string chunk(size, static_cast<std::size_t>(n));
@@ -226,7 +233,7 @@ public:
     void end_stream() override {
         if (!streaming_) return;
         streaming_ = false;
-        send_all("0\r\n\r\n");
+        if (!http_10 && !head_only) send_all("0\r\n\r\n");
     }
     bool client_gone() const override { return gone_ || const_cast<Connection*>(this)->peer_closed(); }
     // A readable socket with no data pending (orderly shutdown) or an error means the client left.
@@ -243,11 +250,13 @@ public:
     }
     void add_response_header(std::string name, std::string value) override { extra_.emplace_back(std::move(name), std::move(value)); }
     void reset() {
-        responded_ = streaming_ = false;
+        responded_ = streaming_ = head_only = http_10 = false;
         extra_.clear();
     }
     bool responded() const { return responded_; }
     bool keep_alive = true;
+    bool head_only = false;
+    bool http_10 = false;
 private:
     Socket fd_;
     bool cors_;
@@ -453,6 +462,8 @@ struct HttpServer::Impl {
             const auto connection_header = lower(request.header("connection"));
             connection.keep_alive = request.version == "HTTP/1.1" ? connection_header != "close" : connection_header == "keep-alive";
             connection.reset();
+            connection.head_only = (request.method == "HEAD");
+            connection.http_10 = (request.version == "HTTP/1.0");
             if (request.method == "OPTIONS" && config.cors) connection.send(204, "", "");
             else {
                 try { handler(request, connection); }
