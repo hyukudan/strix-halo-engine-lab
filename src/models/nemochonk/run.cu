@@ -24,8 +24,10 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <memory>
+#include <sstream>
 
 namespace strix::nemochonk {
 namespace gpu = exec::gpu_rows;
@@ -724,17 +726,21 @@ int main(int argc, char **argv) try {
                        << " wire " << ep_state->plink->bytes() << " B\n";
                 if (ep_state->opened.direct) {
                     const auto ds = ep_state->opened.direct->stats();
-                    if (ds.exchanges > 0)
-                        os << "usb4-gpu-direct: exchanges=" << ds.exchanges
-                           << " tx=" << ds.bytes_tx << " B rx=" << ds.bytes_rx << " B"
-                           << " producer_wait=" << ds.producer_wait << " s"
-                           << " submit=" << ds.submit << " s"
-                           << " rx_wait=" << ds.rx_wait << " s"
-                           << " tx_tail=" << ds.tx_tail << " s"
-                           << " completion_wait=" << ds.completion_wait << " s"
-                           << " preposted=" << ds.preposted
-                           << " prepost_misses=" << ds.prepost_misses
-                           << " eagain_retries=" << ds.eagain_retries << "\n";
+                    if (ds.exchanges > 0) {
+                        std::ostringstream oss;
+                        oss << std::fixed << std::setprecision(6)
+                            << "usb4-gpu-direct: exchanges=" << ds.exchanges
+                            << " tx=" << ds.bytes_tx << " B rx=" << ds.bytes_rx << " B"
+                            << " producer_wait=" << ds.producer_wait << " s"
+                            << " submit=" << ds.submit << " s"
+                            << " rx_wait=" << ds.rx_wait << " s"
+                            << " tx_tail=" << ds.tx_tail << " s"
+                            << " completion_wait=" << ds.completion_wait << " s"
+                            << " preposted=" << ds.preposted
+                            << " prepost_misses=" << ds.prepost_misses
+                            << " eagain_retries=" << std::uint64_t(ds.eagain_retries) << "\n";
+                        os << oss.str();
+                    }
                 }
             };
             return hooks;

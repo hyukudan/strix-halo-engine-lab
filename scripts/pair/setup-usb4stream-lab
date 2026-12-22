@@ -40,6 +40,7 @@ PROFILES = {
 DEFAULT_PROFILE = 'host'
 DEFAULT_RING_SIZE = '1024'
 MIN_RING_SIZE = 16
+MIN_DIRECT_RING_SIZE = 32
 MAX_RING_SIZE = 4096
 SETTINGS = [('ring_size', DEFAULT_RING_SIZE), ('throttling', '8192'), ('busy_poll', '0'),
             ('gpu_direct', '0'), ('in_hopid', '-1'), ('out_hopid', '-1')]
@@ -66,23 +67,41 @@ def read_attr(path):
         return None
 
 
-def parse_ring_size(raw):
+def parse_ring_size(raw, has_direct=False):
+    min_val = MIN_DIRECT_RING_SIZE if has_direct else MIN_RING_SIZE
     if raw is None:
         return DEFAULT_RING_SIZE
     if not raw.isascii() or not raw.isdigit():
-        raise ValueError(f"invalid USB4STREAM_RING_SIZE={raw!r} (expected integer in {MIN_RING_SIZE}..{MAX_RING_SIZE})")
+        raise ValueError(f"invalid USB4STREAM_RING_SIZE={raw!r} (expected integer in {min_val}..{MAX_RING_SIZE})")
     val = int(raw, 10)
-    if val < MIN_RING_SIZE or val > MAX_RING_SIZE:
-        raise ValueError(f"invalid USB4STREAM_RING_SIZE={raw!r} (expected {MIN_RING_SIZE}..{MAX_RING_SIZE})")
+    if val < min_val or val > MAX_RING_SIZE:
+        raise ValueError(f"invalid USB4STREAM_RING_SIZE={raw!r} (expected {min_val}..{MAX_RING_SIZE})")
     return str(val)
 
 
-def stream_is_open(stream_dir):
-    for attr in ('open', 'in_use'):
-        val = read_attr(stream_dir / attr)
-        if val is not None and val not in ('0', ''):
-            return True
-    return False
+def probe_stream_idle(stream_dir, label):
+    """Write back an existing ring_size (or throttling) value to detect EBUSY without mutating config."""
+    for attr in ('ring_size', 'throttling'):
+        path = stream_dir / attr
+        val = read_attr(path)
+        if val is None:
+            continue
+        try:
+            path.write_text(val + '\n')
+        except OSError as exc:
+            if exc.errno == errno.EBUSY:
+                return f"stream {label} is busy (EBUSY on {attr} write-back); refusing to reconfigure"
+            return f"failed to probe {label}/{attr}: {exc}"
+        return None
+    return None
+
+
+def rollback_dirs(created_dirs):
+    for d in reversed(created_dirs):
+        try:
+            d.rmdir()
+        except OSError:
+            pass
 
 
 def main():
@@ -92,6 +111,7 @@ def main():
         return 2
     profile = PROFILES[profile_name]
     desired_names = {name for name, _ in profile}
+    has_direct = any(want == '1' for _, want in profile)
 
     gpu_poll_opt = os.environ.get('USB4STREAM_GPU_POLL')
     if gpu_poll_opt is not None and gpu_poll_opt not in ('-1', '0', '1'):
@@ -99,22 +119,50 @@ def main():
         return 2
 
     try:
-        ring_size = parse_ring_size(os.environ.get('USB4STREAM_RING_SIZE'))
+        ring_size = parse_ring_size(os.environ.get('USB4STREAM_RING_SIZE'), has_direct=has_direct)
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
 
     subprocess.run(['modprobe', 'thunderbolt-stream'], check=True)
 
-    # Refuse to mutate if any existing stream is open.
+    # B1: Probe every existing stream by writing back its current ring_size/throttling before ANY mutation.
     for service in SERVICES:
         group = ROOT / service
         if not group.is_dir():
             continue
         for entry in sorted(group.iterdir()):
-            if entry.is_dir() and stream_is_open(entry):
-                print(f"stream {service}/{entry.name} is open (EBUSY); refusing to reconfigure", file=sys.stderr)
+            if entry.is_dir():
+                err = probe_stream_idle(entry, f'{service}/{entry.name}')
+                if err:
+                    print(err, file=sys.stderr)
+                    return 1
+
+    # B2: For profiles requiring gpu_direct=1, verify the attribute exists on every direct stream
+    # across all services before any destructive step; roll back only dirs created by this run.
+    created_dirs = []
+    for name, want_gpu_direct in profile:
+        if want_gpu_direct != '1':
+            continue
+        for service in SERVICES:
+            group = ROOT / service
+            if not group.exists():
+                group.mkdir(exist_ok=True)
+                created_dirs.append(group)
+            stream = group / name
+            if not stream.exists():
+                stream.mkdir(exist_ok=True)
+                created_dirs.append(stream)
+            try:
+                (stream / 'gpu_direct').stat()
+            except FileNotFoundError:
+                rollback_dirs(created_dirs)
+                print(f"gpu_direct absent on {service}/{name} but profile {profile_name!r} requires gpu_direct=1",
+                      file=sys.stderr)
                 return 1
+
+    # Unlink stale layout right before the first destructive step.
+    LAYOUT.unlink(missing_ok=True)
 
     # Remove streams outside the selected profile.
     for service in SERVICES:
