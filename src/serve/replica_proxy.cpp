@@ -521,12 +521,12 @@ std::string ReplicaProxy::metrics() const {
     const auto metric = [&](const char* name, const char* help, const char* type, auto value) {
         m << "# HELP " << name << ' ' << help << "\n# TYPE " << name << ' ' << type << '\n' << name << ' ' << value << '\n';
     };
-    metric("strix_router_replicas_total", "Configured replica count.", "gauge", states_.size());
+    metric("strix_router_replicas", "Configured replica count.", "gauge", states_.size());
     metric("strix_router_replicas_healthy", "Healthy replica count.", "gauge", healthy);
     metric("strix_router_status_sweeps_total", "Completed replica status refresh sweeps.", "counter", status_sweep_);
     metric("strix_router_queue_waiting", "Requests currently queued waiting for a replica slot.", "gauge",
            static_cast<std::uint64_t>(queue_.queued()));
-    metric("strix_router_queue_total", "Total requests that entered the router queue.", "counter", queued_total_.load());
+    metric("strix_router_queued_requests_total", "Total requests that entered the router queue.", "counter", queued_total_.load());
     metric("strix_router_queue_timeouts_total", "Queued requests that timed out waiting for a slot.", "counter",
            queue_timeouts_.load());
     metric("strix_router_queue_rejected_total", "Requests rejected because the router queue was full.", "counter",
@@ -556,7 +556,7 @@ std::string ReplicaProxy::metrics() const {
                 [&](std::size_t r) { return counters_[r].failed; });
     per_replica("strix_router_replica_slots_busy", "Busy slots reported by replica.", "gauge",
                 [&](std::size_t r) { return states_[r].capacity.slots_busy; });
-    per_replica("strix_router_replica_slots_total", "Total slots reported by replica.", "gauge",
+    per_replica("strix_router_replica_slots", "Total slots reported by replica.", "gauge",
                 [&](std::size_t r) { return states_[r].capacity.slots_total; });
     per_replica("strix_router_replica_queue_depth", "Queue depth reported by replica.", "gauge",
                 [&](std::size_t r) { return states_[r].capacity.queue_depth; });

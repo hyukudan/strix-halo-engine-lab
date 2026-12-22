@@ -91,7 +91,8 @@ public:
     // was healthy and is not any more loses its recorded sessions and prefixes (it may have restarted).
     void refresh();
 
-    // HttpHandler body. Routes owned by the router: GET /router/status, GET /health and /v1/health.
+    // HttpHandler body. Routes owned by the router: GET/HEAD /, /dashboard, /metrics (router-native Prometheus
+    // series; scrape workers directly for worker strix_* metrics), /router/status, /status, /health and /v1/health.
     // A session delete (DELETE /v1/sessions/<id>) is sent to every healthy replica: a session that moved while its
     // holder was away, or that an earlier router placed elsewhere, can exist on more than one worker. The answer
     // relayed is a success when any replica deleted it (the holder's first), else the holder's, else the first;

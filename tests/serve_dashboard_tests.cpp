@@ -161,8 +161,10 @@ int main() try {
                   "dashboard renders reasoning/thinking stream");
             check(html.find("document.hidden") != std::string_view::npos && html.find("visibilitychange") != std::string_view::npos,
                   "dashboard pauses polling when tab is hidden");
-            check(html.find("TPOT ") != std::string_view::npos && html.find("'live'") != std::string_view::npos,
-                  "dashboard displays live throughput and TPOT");
+            check(html.find("TPOT ") != std::string_view::npos && html.find("'last · TPOT ") != std::string_view::npos,
+                  "dashboard displays honest last-request TPOT");
+            check(html.find("'live'") == std::string_view::npos,
+                  "dashboard does not mislabel completion-delta as live throughput");
         }
 
         // Router-native Prometheus metrics on GET/HEAD /metrics
@@ -175,14 +177,18 @@ int main() try {
             check(sink.status == 200, std::string("ReplicaProxy ") + method + " /metrics status 200");
             check(sink.content_type == "text/plain; version=0.0.4; charset=utf-8",
                   std::string("ReplicaProxy ") + method + " /metrics Prometheus content-type");
-            check(sink.body.find("strix_router_replicas_total 2") != std::string::npos,
-                  std::string("ReplicaProxy ") + method + " /metrics replicas_total");
+            check(sink.body.find("strix_router_replicas 2") != std::string::npos,
+                  std::string("ReplicaProxy ") + method + " /metrics replicas");
             check(sink.body.find("strix_router_replicas_healthy 0") != std::string::npos,
                   std::string("ReplicaProxy ") + method + " /metrics replicas_healthy");
             check(sink.body.find("strix_router_replica_healthy{replica=\"0\",endpoint=\"127.0.0.1:18081\"} 0") != std::string::npos,
                   std::string("ReplicaProxy ") + method + " /metrics per-replica label 0");
             check(sink.body.find("strix_router_replica_healthy{replica=\"1\",endpoint=\"127.0.0.1:18082\"} 0") != std::string::npos,
                   std::string("ReplicaProxy ") + method + " /metrics per-replica label 1");
+            check(sink.body.find("strix_router_replica_slots{replica=\"0\",endpoint=\"127.0.0.1:18081\"} 0") != std::string::npos,
+                  std::string("ReplicaProxy ") + method + " /metrics per-replica slots gauge");
+            check(sink.body.find("strix_router_queued_requests_total 0") != std::string::npos,
+                  std::string("ReplicaProxy ") + method + " /metrics queued_requests_total");
             check(sink.body.find("strix_router_queue_waiting 0") != std::string::npos,
                   std::string("ReplicaProxy ") + method + " /metrics queue_waiting");
         }
