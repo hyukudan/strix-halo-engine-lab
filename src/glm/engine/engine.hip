@@ -2174,6 +2174,10 @@ std::string Engine::hybrid_head_identity() const { return impl_->hybrid_head_id;
 std::string Engine::hybrid_routed_identity() const { return impl_->hybrid_routed_identity(); }
 void Engine::set_prefill(std::shared_ptr<PrefillPath> p) {
     // Before load() the path is only stored; load() installs it once the weights exist (Impl::install_prefill).
+    if (impl_->loaded) {
+        hip_ok(hipStreamSynchronize(impl_->stream), "set_prefill sync");
+        impl_->pair_graphs.clear();
+    }
     if (p && impl_->loaded) impl_->install_prefill(*p);
     impl_->pf = std::move(p);
     impl_->pf_installed = impl_->pf != nullptr;

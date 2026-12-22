@@ -1,4 +1,5 @@
 #include "engine_impl.hpp"
+#include "glm/prefill/glm_pf_wmma.hpp"
 #include "strix/pair/tp_binding.hpp"
 #include "strix/profile/decline.hpp"
 
@@ -53,19 +54,22 @@ void Engine::Impl::router_route(const float* x, const MoeLayerWeights& w, unsign
         hip_ok(hipMemcpyAsync(route_log_d + static_cast<std::size_t>(cur_layer) * kTopE, ids, kTopE * 4, hipMemcpyDeviceToDevice, stream), "route log");
 }
 
-void Engine::Impl::router_route_impl(const float* x, const MoeLayerWeights& w, unsigned R) {
+void Engine::Impl::router_route_impl(const float* x, const MoeLayerWeights& w, unsigned R, std::size_t row_offset) {
+    float* const layer_rlog = rlog + row_offset * kExperts;
+    std::uint32_t* const layer_ids = ids + row_offset * kTopE;
+    float* const layer_wts = wts + row_offset * kTopE;
     if (r1b) {  // default generated identity: blocked router logits; selection / weights (R5 / R14) unchanged
         const int variant = strix::glm::r1b::dense_variant();
         const bool packed = (variant == 7 || variant == 6 || (variant == 5 && R == 1)) && w.router_packed != nullptr;
-        strix::glm::r1b::router_dense(x, packed ? w.router_packed : w.router, rlog, R, stream,
+        strix::glm::r1b::router_dense(x, packed ? w.router_packed : w.router, layer_rlog, R, stream,
                                      variant == 5 || variant == 6 || variant == 7 ? (packed ? variant : 2) : variant);
-        xfer::route_v2(rlog, w.bias, ids, wts, R, stream);
+        xfer::route_v2(layer_rlog, w.bias, layer_ids, layer_wts, R, stream);
     } else if (post_ref) {
-        D::dense(x, w.router, D::WType::F16, kHidden, 0, kExperts, rlog, R, stream);
-        D::route(rlog, w.bias, ids, wts, R, stream);
+        D::dense(x, w.router, D::WType::F16, kHidden, 0, kExperts, layer_rlog, R, stream);
+        D::route(layer_rlog, w.bias, layer_ids, layer_wts, R, stream);
     } else {
-        xfer::router_dense(x, w.router, rlog, R, stream, -1);
-        xfer::route_v2(rlog, w.bias, ids, wts, R, stream);
+        xfer::router_dense(x, w.router, layer_rlog, R, stream, -1);
+        xfer::route_v2(layer_rlog, w.bias, layer_ids, layer_wts, R, stream);
     }
 }
 
@@ -418,14 +422,34 @@ void Engine::Impl::enqueue_layer_body(std::span<const Row> rows, unsigned n_laye
                     pf->moe(w.moew, c, xn, ids, wts, part);
                 }
             } else if (wide_decode) {
-                ::strix::serve::for_each_row_tile(R, decode_rows, [&](unsigned first, unsigned n) {
-                    const auto offset = std::size_t{first} * kHidden;
-                    const CallCtx tile{&lib, c.rows.subspan(first, n), slot_d + first, pos_d + first,
-                                       flag, stream, true, nullptr};
-                    if (first == 0U) router_route(xn + offset, w.moew, n);
-                    else router_route_impl(xn + offset, w.moew, n);
-                    moe->forward(w.moew, tile, xn + offset, ids, wts, part + offset);
-                });
+                const unsigned exact_v = pf::exact_moe::selected_variant(R);
+                const bool wmma_moe = pf::wmma_x::enabled() && (exact_v == 11U || exact_v == 14U);
+                const bool single_pass_exact = pf_installed && pf && pf->exact_linears() && !w.moew.i4.on() &&
+                                               !wmma_moe && !moe_rows_by_seam(w) && R <= opt.max_rows;
+                const bool single_pass_seam = w.moew.r325.on() && R <= moe_seam_block(w);
+                if (single_pass_exact || single_pass_seam) {
+                    // Route each decode_rows tile into its own rlog/ids/wts slice (identical router
+                    // bits), then execute all R rows in one expert-grouped pass so each active
+                    // expert's weights are read once instead of once per 8-row tile.
+                    ::strix::serve::for_each_row_tile(R, decode_rows, [&](unsigned first, unsigned n) {
+                        const auto offset = std::size_t{first} * kHidden;
+                        if (first == 0U) router_route(xn + offset, w.moew, n);
+                        else router_route_impl(xn + offset, w.moew, n, first);
+                    });
+                    // Clear spec so GlmPfPath::moe -> rows_any accepts wide speculative verify batches.
+                    const CallCtx mc{&lib, c.rows, slot_d, pos_d, flag, stream, true, nullptr};
+                    if (single_pass_seam) moe->forward(w.moew, mc, xn, ids, wts, part);
+                    else pf->moe(w.moew, mc, xn, ids, wts, part);
+                } else {
+                    ::strix::serve::for_each_row_tile(R, decode_rows, [&](unsigned first, unsigned n) {
+                        const auto offset = std::size_t{first} * kHidden;
+                        const CallCtx tile{&lib, c.rows.subspan(first, n), slot_d + first, pos_d + first,
+                                           flag, stream, true, nullptr};
+                        if (first == 0U) router_route(xn + offset, w.moew, n);
+                        else router_route_impl(xn + offset, w.moew, n);
+                        moe->forward(w.moew, tile, xn + offset, ids, wts, part + offset);
+                    });
+                }
             } else {
                 if (boundary_fused && xb_publish_on() && moe->publishes(w.moew)) {  // per layer: a rot-lut325 layer does not publish
                     // The down kernel writes the partial into the TX slot and publishes it (pair/producer_publish).

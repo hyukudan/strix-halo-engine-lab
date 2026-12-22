@@ -283,6 +283,8 @@ public:
     virtual bool publishes(const MoeLayerWeights&) const { return false; }
     // True when forward() of these weights honours CallCtx::split_cols (the down projection as two column-half launches).
     virtual bool publishes_split(const MoeLayerWeights&) const { return false; }
+    // Bumped when an internal workspace reallocates so captured graphs invalidate instead of holding stale pointers.
+    virtual std::uint64_t workspace_generation() const noexcept { return 0U; }
 };
 // TP reduction: p [R][4096] in place -> p0 + p1 (rank order) on both ranks; head argmax merge. world = 1: identity.
 class Exchange {

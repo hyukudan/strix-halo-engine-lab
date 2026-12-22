@@ -287,7 +287,7 @@ struct Engine::Impl {
     // Layer and pair graphs address both the linear workspace and the attention seam's scratch: either changing
     // (both are monotone counters, so the sum never repeats) retires every graph recorded against the old address.
     [[nodiscard]] std::uint64_t forward_workspace_generation() const noexcept {
-        return lib.workspace_generation() + (attn ? attn->graph_generation() : 0U);
+        return lib.workspace_generation() + (attn ? attn->graph_generation() : 0U) + (moe ? moe->workspace_generation() : 0U);
     }
     struct LayerGraphBinding {
         const float* residual;
@@ -733,7 +733,7 @@ struct Engine::Impl {
     void hc_pre(const float* x, const float* fn, const float* hc_base, const float* scale, float* f, float* m, float* c, unsigned R);
     void router_route(const float* x, const MoeLayerWeights& w, unsigned R);
     void pf_router(const float* x, const MoeLayerWeights& w, float* log, unsigned rows, std::size_t row0, hipStream_t s);
-    void router_route_impl(const float* x, const MoeLayerWeights& w, unsigned R);
+    void router_route_impl(const float* x, const MoeLayerWeights& w, unsigned R, std::size_t row_offset = 0U);
 
     void boundary(unsigned* c1, unsigned c1_stride, unsigned R, bool pfc = false, const float* produced = nullptr);
 
