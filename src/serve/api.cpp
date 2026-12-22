@@ -3227,7 +3227,7 @@ struct ApiService::Impl {
             message.set("model", Json(config.model_id)); message.set("content", Json::array());
             message.set("stop_reason", Json()); message.set("stop_sequence", Json());
             Json u = Json::object();
-            u.set("input_tokens", Json(0));
+            u.set("input_tokens", Json(static_cast<std::uint64_t>(prompt.tokens.size())));
             u.set("cache_read_input_tokens", Json(0));
             u.set("cache_creation_input_tokens", Json(0));
             u.set("output_tokens", Json(0));
