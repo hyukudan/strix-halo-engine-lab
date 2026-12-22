@@ -39,6 +39,7 @@
 #include <hip/hip_runtime.h>
 #include "core/hip_screened_head.hpp"
 #include "core/iu4_onfly.hpp"
+#include "hip/core/attn_splitkv_hip.cuh"
 #include "models/nemochonk/flash_w4a16.cuh"
 #include "models/nemochonk/nano_hip_pf.cuh"
 #ifdef STRIX_NANO_USE_HIPBLAS
@@ -10287,6 +10288,10 @@ struct NanoRunner {
 #endif
         std::unique_ptr<gpu::Buffer<float>> dense_act;
         std::unique_ptr<gpu::Buffer<float>> attn_q, attn_k, attn_v, attn_out, idx_k;
+#ifdef __HIPCC__
+        std::unique_ptr<gpu::Buffer<float>> attn_splitkv_m, attn_splitkv_l, attn_splitkv_o;
+        unsigned attn_splitkv_cap_t = 0;
+#endif
         std::unique_ptr<gpu::Buffer<float>> moe_z, moe_mixed, moe_up, moe_logits, moe_weights, moe_act, moe_slots;
         std::unique_ptr<gpu::Buffer<float>> shexp_act, shexp_out;
         std::unique_ptr<gpu::Buffer<unsigned>> d_tok_ids, moe_ids, counts, offsets, cursors,
@@ -10441,6 +10446,21 @@ struct NanoRunner {
         pf.attn_v = std::make_unique<gpu::Buffer<float>>(T * cfg.head_dim);
         pf.attn_out = std::make_unique<gpu::Buffer<float>>(T * local_attn_heads * cfg.head_dim);
         pf.idx_k = std::make_unique<gpu::Buffer<float>>(T * cfg.idx_dim);
+#ifdef __HIPCC__
+        static const bool splitkv_enabled = [] {
+            const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_SPLIT_KV");
+            return v != nullptr && v[0] == '1' && v[1] == '\0';
+        }();
+        if (splitkv_enabled && cfg.head_dim == strix::hip::core::attn_splitkv::kHeadDim) {
+            const unsigned t_sk = std::min<unsigned>(max_t, 16U);
+            const size_t n_ml = size_t(t_sk) * local_attn_heads * strix::hip::core::attn_splitkv::kDefaultSplits;
+            pf.attn_splitkv_m = std::make_unique<gpu::Buffer<float>>(n_ml);
+            pf.attn_splitkv_l = std::make_unique<gpu::Buffer<float>>(n_ml);
+            pf.attn_splitkv_o = std::make_unique<gpu::Buffer<float>>(
+                n_ml * strix::hip::core::attn_splitkv::kHeadDim);
+            pf.attn_splitkv_cap_t = t_sk;
+        }
+#endif
         pf.moe_z = std::make_unique<gpu::Buffer<float>>(T * cfg.latent);
         pf.moe_mixed = std::make_unique<gpu::Buffer<float>>(T * cfg.latent);
         pf.moe_up = std::make_unique<gpu::Buffer<float>>(T * H);
@@ -11863,6 +11883,19 @@ struct NanoRunner {
                 ac.kv.p, ac.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, T, AH);
             gpu::check(STRIX_GN_API(GetLastError)());
         } else {
+#ifdef __HIPCC__
+            static const bool splitkv_enabled = [] {
+                const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_SPLIT_KV");
+                return v != nullptr && v[0] == '1' && v[1] == '\0';
+            }();
+            if (splitkv_enabled && ac.d == strix::hip::core::attn_splitkv::kHeadDim &&
+                T <= pf.attn_splitkv_cap_t && pf.attn_splitkv_m && pf.attn_splitkv_l && pf.attn_splitkv_o) {
+                strix::hip::core::attn_splitkv::launch_splitkv_d256(
+                    ac.kv.p, ac.kv_scales.p, pf.attn_q->p, pf.attn_out->p,
+                    pf.attn_splitkv_m->p, pf.attn_splitkv_l->p, pf.attn_splitkv_o->p,
+                    d_pos0, AH, T, strix::hip::core::attn_splitkv::kDefaultSplits, stream);
+            } else
+#endif
             attn_prefill_dense_batch_dev_kernel<<<dim3(AH, T), 256, ac.d * sizeof(float), stream>>>(
                 ac.kv.p, ac.kv_scales.p, pf.attn_q->p, pf.attn_out->p, d_pos0, AH, ac.d);
         }

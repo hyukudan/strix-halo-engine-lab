@@ -671,16 +671,44 @@ int main(int argc, char **argv) try {
                 if (!direct || direct->capacity() == 0U) return false;
                 const std::size_t cap = direct->capacity();
                 const std::size_t max_chunk = (cap >= 4096U) ? (cap & ~std::size_t(4095U)) : cap;
-                for (std::size_t off = 0; off < payload_bytes; off += max_chunk) {
-                    const std::size_t len = std::min(max_chunk, payload_bytes - off);
-                    const std::size_t next_off = off + max_chunk;
-                    if (next_off < payload_bytes)
-                        direct->expect_next(std::min(max_chunk, payload_bytes - next_off), 0U);
-                    else if (next_payload_bytes > 0U)
-                        direct->expect_next(std::min(max_chunk, next_payload_bytes), 0U);
-                    const dist::ExchangeIdentity eid{1ULL, ep_state->direct_req++, 0x4E393542U, layer};
-                    direct->start(stream, tx_bytes + off, len, eid);
-                    direct->finish(stream, rx_bytes + off);
+                static const bool pipeline_pieces = [] {
+                    const char *v = strix::envcfg::lookup_unrecorded("STRIX_NANO_PIPELINE_PIECES");
+                    return v != nullptr && v[0] == '1' && v[1] == '\0';
+                }();
+                // Only backends that permit concurrent in-flight exchanges (e.g., RdmaGpuDirect) can
+                // overlap start(k+1) before finish(k). GpuDirectExchange enforces single-in-flight via
+                // started_ (src/dist_gpu_direct.cpp:419) and preposts piece k+1 via expect_next().
+                const bool can_pipeline = pipeline_pieces && payload_bytes > max_chunk &&
+                                          direct->name() == "rdma-gpu-direct";
+                if (can_pipeline) {
+                    std::size_t prev_off = 0;
+                    bool have_prev = false;
+                    for (std::size_t off = 0; off < payload_bytes; off += max_chunk) {
+                        const std::size_t len = std::min(max_chunk, payload_bytes - off);
+                        const std::size_t next_off = off + max_chunk;
+                        if (next_off < payload_bytes)
+                            direct->expect_next(std::min(max_chunk, payload_bytes - next_off), 0U);
+                        else if (next_payload_bytes > 0U)
+                            direct->expect_next(std::min(max_chunk, next_payload_bytes), 0U);
+                        const dist::ExchangeIdentity eid{1ULL, ep_state->direct_req++, 0x4E393542U, layer};
+                        direct->start(stream, tx_bytes + off, len, eid);
+                        if (have_prev) direct->finish(stream, rx_bytes + prev_off);
+                        prev_off = off;
+                        have_prev = true;
+                    }
+                    if (have_prev) direct->finish(stream, rx_bytes + prev_off);
+                } else {
+                    for (std::size_t off = 0; off < payload_bytes; off += max_chunk) {
+                        const std::size_t len = std::min(max_chunk, payload_bytes - off);
+                        const std::size_t next_off = off + max_chunk;
+                        if (next_off < payload_bytes)
+                            direct->expect_next(std::min(max_chunk, payload_bytes - next_off), 0U);
+                        else if (next_payload_bytes > 0U)
+                            direct->expect_next(std::min(max_chunk, next_payload_bytes), 0U);
+                        const dist::ExchangeIdentity eid{1ULL, ep_state->direct_req++, 0x4E393542U, layer};
+                        direct->start(stream, tx_bytes + off, len, eid);
+                        direct->finish(stream, rx_bytes + off);
+                    }
                 }
                 return true;
             };
