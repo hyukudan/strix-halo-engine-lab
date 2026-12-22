@@ -1364,7 +1364,7 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
             const bool baseline =
                 baseline_raw != nullptr && *baseline_raw != '\0' && std::string_view(baseline_raw) != "0";
             const auto local_fmt =
-                parse_ds41_decode_wire(::strix::envcfg::lookup_unrecorded("STRIX_DS41_DECODE_WIRE"), tier, baseline);
+                batch_forward_detail::parse_ds41_decode_wire(::strix::envcfg::lookup_unrecorded("STRIX_DS41_DECODE_WIRE"), tier, baseline);
             const auto local_word = static_cast<std::uint32_t>(local_fmt);
             std::uint32_t peer_word = 0;
             options.communicator->exchange_host(
@@ -1397,7 +1397,7 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         const char* baseline_raw = ::strix::envcfg::lookup_unrecorded("STRIX_DS41_BASELINE");
         const bool baseline =
             baseline_raw != nullptr && *baseline_raw != '\0' && std::string_view(baseline_raw) != "0";
-        (void)parse_ds41_decode_wire(::strix::envcfg::lookup_unrecorded("STRIX_DS41_DECODE_WIRE"), tier, baseline);
+        (void)batch_forward_detail::parse_ds41_decode_wire(::strix::envcfg::lookup_unrecorded("STRIX_DS41_DECODE_WIRE"), tier, baseline);
     }
     // Local file reads can release uploads independently of transport run-ahead.
     if (m.engram_async && m.engram_reader && (!m.engram_from_lead || options.rank == 0U))
