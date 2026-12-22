@@ -69,7 +69,7 @@ if(STRIX_K10C_CUDA_FIXTURE OR CMAKE_SCRIPT_MODE_FILE)
 
     set(hc cuda/models/qwen/qwen_hc.cu)
     strix_k10c_incumbent(${hc} "__device__ __forceinline__ std::uint16_t float_to_bf16(" "// sigmoid(x)" hc_math)
-    strix_k10c_incumbent(${hc} "__global__ void embedding_kernel(" "__global__ void expand_kernel(" hc_kernel)
+    strix_k10c_incumbent(cuda/core/hc_elementwise_body.inc "__global__ void embedding_kernel(" "__global__ void expand_kernel(" hc_kernel)
 
     set(mtp cuda/models/qwen/qwen_plemtp.cu)
     strix_k10c_incumbent(${mtp} "__host__ __device__ __forceinline__ std::uint16_t f2bf(" "// Host: hash contract" mtp_round)
