@@ -8,14 +8,17 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <mutex>
 #include <new>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -141,6 +144,85 @@ public:
 private:
     EncoderBackend& inner_;
     std::atomic<unsigned> inside_{0}, peak_{0};
+};
+
+// Blocking/failing backend probe for lock-split and single-flight tests.
+class BlockingBackend final : public EncoderBackend {
+public:
+    explicit BlockingBackend(EncoderBackend& inner) : inner_(inner) {}
+    EncoderOutput encode(const PatchGrid& g, const PositionInputs& p) override {
+        const unsigned n = ++calls_;
+        {
+            std::unique_lock lock(m_);
+            entered_ = true;
+            cv_.notify_all();
+            if (hold_) cv_.wait(lock, [&] { return !hold_; });
+        }
+        if (throw_on_call_ == n || throw_always_.load()) throw std::runtime_error("fake encode failure");
+        return inner_.encode(g, p);
+    }
+    void linear(const Tensor& w, const Tensor& bias, const float* x, std::size_t rows, float* y) override { inner_.linear(w, bias, x, rows, y); }
+    const char* arithmetic() const override { return inner_.arithmetic(); }
+
+    void arm_hold() {
+        const std::lock_guard lock(m_);
+        entered_ = false;
+        hold_ = true;
+    }
+    bool wait_entered() {
+        std::unique_lock lock(m_);
+        return cv_.wait_for(lock, std::chrono::seconds(5), [&] { return entered_; });
+    }
+    void release() {
+        {
+            const std::lock_guard lock(m_);
+            hold_ = false;
+        }
+        cv_.notify_all();
+    }
+    void set_throw_always(bool v) { throw_always_.store(v); }
+    void set_throw_on_call(unsigned n) { throw_on_call_.store(n); }
+    unsigned calls() const { return calls_.load(); }
+
+private:
+    EncoderBackend& inner_;
+    mutable std::mutex m_;
+    mutable std::condition_variable cv_;
+    bool entered_ = false;
+    bool hold_ = false;
+    std::atomic<bool> throw_always_{false};
+    std::atomic<unsigned> throw_on_call_{0};
+    std::atomic<unsigned> calls_{0};
+};
+
+// Adapter that injects a chosen non-finite BF16 value into projected rows (for #1.6).
+class NonFiniteToy final : public VisionAdapter {
+public:
+    NonFiniteToy(vision_toy::Tower& t, float bad_val, bool in_deep = false)
+        : tower_(t), inner_(t), bad_val_(bad_val), in_deep_(in_deep) {}
+    EncoderConfig config() const override { return inner_.config(); }
+    std::string identity() const override { return inner_.identity(); }
+    ResizeRule resize() const override { return inner_.resize(); }
+    PatchGrid patches(const Image& image) const override {
+        return vision_toy::make_grid(tower_.cfg, 2, 2, static_cast<std::uint64_t>(image.width) * 131U + static_cast<std::uint64_t>(image.height));
+    }
+    void bind(WeightSource& s, EncoderWeights& w) override { inner_.bind(s, w); }
+    void project(EncoderOutput& h, const PatchGrid& g, DenseOps& d, ProjectedRows& out) override {
+        inner_.project(h, g, d, out);
+        if (in_deep_) {
+            out.deep.push_back(out.bf16);
+            out.deep[0][0] = to_bf16(bad_val_);
+        } else {
+            out.bf16[0] = to_bf16(bad_val_);
+        }
+    }
+    SpanLayout layout(const PatchGrid& g) const override { return inner_.layout(g); }
+
+private:
+    vision_toy::Tower& tower_;
+    vision_toy::ToyAdapter inner_;
+    float bad_val_;
+    bool in_deep_;
 };
 
 // One safetensors file with "late.weight" F32 [2][3] = 1..6 (sum 21).
@@ -362,6 +444,159 @@ int main(int argc, char** argv) {
         for (std::size_t i = 0; i < 6; ++i) CHECK(probe->late.at(i) == static_cast<float>(i + 1U));
         const auto span = media.adapter().encode(item_of(png, 9), 64);
         CHECK(span.lease && span.lease.rows().data == rows1 && probe->late_sum == 21.0F && filler[0] == -1.0F);
+    }
+
+    // Lock split (#1.2): a cache hit AND a live-lease hit complete immediately while another thread
+    // is blocked inside a slow device encode (must not wait behind device_mutex_).
+    {
+        BlockingBackend blocker(backend);
+        EmbedCache split_cache;
+        session::EmbedInterner split_interner;
+        ApiMediaOptions so;
+        so.placeholder = "<image>";
+        so.max_rows = 64;
+        so.lm_width = 8;
+        ApiMediaBridge split(adapter, blocker, tower.w, &split_cache, split_interner, so);
+
+        // Warm digest 70, then drop the lease so the next lookup takes the EmbedCache hit path.
+        {
+            const auto warm = split.encode(item_of(png, 70), 64);
+            CHECK(warm.lease && !warm.cache_hit);
+        }
+        CHECK(blocker.calls() == 1U);
+
+        // Block a miss (digest 71) inside the fake device encode.
+        blocker.arm_hold();
+        serve::ApiMediaSpan miss_span;
+        int miss_status = -99;
+        std::thread miss_thread([&] {
+            miss_status = status_of([&] { miss_span = split.encode(item_of(png, 71), 64); });
+        });
+        CHECK(blocker.wait_entered());
+
+        // While miss_thread is held inside encode(), a cache hit on digest 70 MUST return immediately.
+        const auto cache_hit = split.encode(item_of(png, 70), 64);
+        CHECK(cache_hit.lease && cache_hit.cache_hit && cache_hit.lease.rows().data == rows1);
+        // And a live-lease hit on digest 70 while miss_thread is still held MUST also return immediately.
+        const auto lease_hit = split.encode(item_of(png, 70), 64);
+        CHECK(lease_hit.lease && lease_hit.cache_hit && lease_hit.lease.rows().data == rows1);
+
+        // Also stats() must remain readable without blocking.
+        const auto mid_stats = split.stats();
+        CHECK(mid_stats.encodes == 1U && mid_stats.cache_hits == 1U && mid_stats.lease_hits == 1U);
+
+        blocker.release();
+        miss_thread.join();
+        CHECK(miss_status == 0 && miss_span.lease && !miss_span.cache_hit && blocker.calls() == 2U);
+    }
+
+    // Per-digest single-flight (#1.2): concurrent misses for the same digest invoke the encoder only once,
+    // and an exception thrown by the leader wakes all waiters and propagates cleanly (no deadlock).
+    {
+        BlockingBackend sf_backend(backend);
+        EmbedCache sf_cache;
+        session::EmbedInterner sf_interner;
+        ApiMediaOptions sfo;
+        sfo.placeholder = "<image>";
+        sfo.max_rows = 64;
+        sfo.lm_width = 8;
+        ApiMediaBridge sf(adapter, sf_backend, tower.w, &sf_cache, sf_interner, sfo);
+
+        constexpr unsigned kWaiters = 3;
+        sf_backend.arm_hold();
+        std::vector<serve::ApiMediaSpan> spans(kWaiters);
+        std::vector<int> statuses(kWaiters, -99);
+        std::vector<std::thread> threads;
+        for (unsigned t = 0; t < kWaiters; ++t) {
+            threads.emplace_back([&, t] {
+                statuses[t] = status_of([&] { spans[t] = sf.encode(item_of(png, 80), 64); });
+            });
+        }
+        CHECK(sf_backend.wait_entered());
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        sf_backend.release();
+        for (auto& t : threads) t.join();
+
+        CHECK(sf_backend.calls() == 1U);
+        const std::uint32_t expected_handle = spans[0].lease ? spans[0].lease.handle() : 0U;
+        for (unsigned t = 0; t < kWaiters; ++t) {
+            CHECK(statuses[t] == 0 && spans[t].lease && spans[t].lease.rows().data == rows1);
+            CHECK(spans[t].lease && spans[t].lease.handle() == expected_handle);
+        }
+        const auto sfs = sf.stats();
+        CHECK(sfs.encodes == 1U && sfs.lease_hits == kWaiters - 1U);
+
+        // Exception propagation: all waiters receive the error and never deadlock; a retry succeeds.
+        sf_backend.arm_hold();
+        sf_backend.set_throw_always(true);
+        std::vector<std::string> errors(kWaiters);
+        threads.clear();
+        for (unsigned t = 0; t < kWaiters; ++t) {
+            threads.emplace_back([&, t] {
+                try {
+                    (void)sf.encode(item_of(png, 81), 64);
+                } catch (const std::runtime_error& e) {
+                    errors[t] = e.what();
+                }
+            });
+        }
+        CHECK(sf_backend.wait_entered());
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        sf_backend.release();
+        for (auto& t : threads) t.join();
+
+        CHECK(sf_backend.calls() == 2U);  // only one encode attempt for digest 81
+        for (unsigned t = 0; t < kWaiters; ++t) CHECK(errors[t] == "fake encode failure");
+
+        // Retry after clearing failure must succeed cleanly (in_flight_ was cleaned up by RAII).
+        sf_backend.set_throw_always(false);
+        const auto retry_span = sf.encode(item_of(png, 81), 64);
+        CHECK(retry_span.lease && retry_span.lease.rows().data == rows1 && sf_backend.calls() == 3U);
+    }
+
+    // Finite-row validation (#1.6): NaN and Inf rows are rejected by EmbedCache::insert and encode_cached.
+    {
+        EmbedCache fin_cache;
+        Digest d{};
+        d.fill(90);
+        const auto make_bad_rows = [&](float bad, bool in_deep) {
+            ProjectedRows r;
+            r.rows = 1;
+            r.width = 4;
+            r.bf16 = {to_bf16(1.0F), to_bf16(2.0F), to_bf16(3.0F), to_bf16(4.0F)};
+            if (in_deep) {
+                r.deep.push_back(r.bf16);
+                r.deep[0][2] = to_bf16(bad);
+            } else {
+                r.bf16[1] = to_bf16(bad);
+            }
+            return r;
+        };
+        const auto throws_runtime = [](auto&& fn) {
+            try { fn(); } catch (const std::runtime_error&) { return true; }
+            return false;
+        };
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float pinf = std::numeric_limits<float>::infinity();
+        const float ninf = -std::numeric_limits<float>::infinity();
+
+        CHECK(throws_runtime([&] { (void)fin_cache.insert("id", d, make_bad_rows(qnan, false)); }));
+        CHECK(throws_runtime([&] { (void)fin_cache.insert("id", d, make_bad_rows(pinf, false)); }));
+        CHECK(throws_runtime([&] { (void)fin_cache.insert("id", d, make_bad_rows(ninf, false)); }));
+        CHECK(throws_runtime([&] { (void)fin_cache.insert("id", d, make_bad_rows(qnan, true)); }));
+        CHECK(!fin_cache.find("id", d));
+        CHECK(fin_cache.stats().entries == 0U);
+
+        // encode_cached rejects non-finite rows both with and without a cache.
+        const PatchGrid g = vision_toy::make_grid(tower.cfg, 2, 2, 42);
+        NonFiniteToy nan_adapter(tower, qnan, false);
+        CHECK(throws_runtime([&] { (void)encode_cached(nan_adapter, backend, tower.w, &fin_cache, d, g); }));
+        CHECK(!fin_cache.find(nan_adapter.identity() + "|" + backend.arithmetic(), d));
+        CHECK(throws_runtime([&] { (void)encode_cached(nan_adapter, backend, tower.w, nullptr, d, g); }));
+
+        NonFiniteToy inf_deep_adapter(tower, pinf, true);
+        CHECK(throws_runtime([&] { (void)encode_cached(inf_deep_adapter, backend, tower.w, &fin_cache, d, g); }));
+        CHECK(fin_cache.stats().entries == 0U);
     }
 
     if (failures) { std::fprintf(stderr, "%d failure(s)\n", failures); return 1; }
