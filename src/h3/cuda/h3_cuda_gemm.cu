@@ -48,14 +48,15 @@ void launch_tile2(const std::int8_t* d_q, const float* d_row_scale,
                   std::uint32_t m, std::uint32_t n, std::uint32_t k,
                   std::uint16_t* d_y, const std::uint16_t* d_silu_table,
                   std::uint32_t raster_m, cudaStream_t s) {
-    using K = decltype(&int8_imma_gemm_tile_kernel<FuseSwiGLU, kBM2, kBN2, kThreads2, true, false, true>);
-    static const bool attr_ok = []() {
-        K fn = &int8_imma_gemm_tile_kernel<FuseSwiGLU, kBM2, kBN2, kThreads2, true, false, true>;
+    int dev = 0;
+    cuda_check(cudaGetDevice(&dev), "int8_imma_gemm tile2 get device");
+    static thread_local int configured_dev_mask[64] = {};
+    if (dev < 0 || dev >= 64 || !configured_dev_mask[dev]) {
+        auto fn = &int8_imma_gemm_tile_kernel<FuseSwiGLU, kBM2, kBN2, kThreads2, true, false, true>;
         cuda_check(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, kDynSmemBytes2),
                    "int8_imma_gemm tile2 max dyn smem");
-        return true;
-    }();
-    (void)attr_ok;
+        if (dev >= 0 && dev < 64) configured_dev_mask[dev] = 1;
+    }
     const std::uint32_t m_tiles = div_up(m, kBM2);
     const std::uint32_t n_tiles = div_up(n, kBN2);
     dim3 grid(m_tiles * n_tiles);

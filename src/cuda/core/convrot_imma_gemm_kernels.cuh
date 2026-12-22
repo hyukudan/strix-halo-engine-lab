@@ -312,8 +312,8 @@ __global__ __launch_bounds__(512) void convrot_quantize_kernel(
 // 2. Blackwell sm_120a INT8 IMMA GEMM (mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32)
 //    Exact int32 accumulation across full K, exact row*ch scale epilogue, optional fused SwiGLU.
 //    Tile 0: BM=128, BN=128, BK=64, 256 threads (2M x 4N), scalar B loads, 2 barriers/stage.
-//    Tile 1: BM=128, BN=128, BK=64, 256 threads (2M x 4N), ldsm_x4 B loads, 1 barrier/stage.
-//    Tile 2: BM=256, BN=128, BK=64, 512 threads (4M x 4N), ldsm_x4 B loads, 1 barrier/stage, 60 KB dyn smem.
+//    Tile 1: BM=128, BN=128, BK=64, 256 threads (2M x 4N), ldsm_x4 B loads, 2 barriers/stage (overlapped cp_async_wait<1>).
+//    Tile 2: BM=256, BN=128, BK=64, 512 threads (4M x 4N), ldsm_x4 B loads, 2 barriers/stage (overlapped cp_async_wait<1>), 60 KB dyn smem.
 // =================================================================================================
 
 constexpr int kBM = 128, kBN = 128, kBK = 64, kThreads = 256;
