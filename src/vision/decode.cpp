@@ -1,13 +1,82 @@
 #include "strix/vision/image.hpp"
 #include "cpu/core/isa.hpp"
 
+#include <algorithm>
 #include <climits>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <utility>
 
+namespace strix::vision::detail {
+
+// Per-thread allocation ceiling for the vendored decoder. Guards against PNG decompression bombs where a tiny header
+// (e.g. 1x1) carries a deflate stream that inflates to GiB because stb_image doubles its inflate buffer without
+// checking the header size and accepts extra trailing bytes (raw_len < img_len).
+inline thread_local std::size_t g_stb_budget = std::numeric_limits<std::size_t>::max();
+inline thread_local std::size_t g_stb_live = 0;
+
+struct alignas(std::max_align_t) StbAllocHeader {
+    std::size_t size;
+};
+
+inline void* stb_tracked_malloc(std::size_t sz) noexcept {
+    if (sz > std::numeric_limits<std::size_t>::max() - sizeof(StbAllocHeader)) return nullptr;
+    if (sz > g_stb_budget || g_stb_live > g_stb_budget - sz) return nullptr;
+    auto* hdr = static_cast<StbAllocHeader*>(std::malloc(sizeof(StbAllocHeader) + sz));
+    if (!hdr) return nullptr;
+    hdr->size = sz;
+    g_stb_live += sz;
+    return hdr + 1;
+}
+
+inline void* stb_tracked_realloc_sized(void* p, std::size_t /*oldsz*/, std::size_t newsz) noexcept {
+    if (!p) return stb_tracked_malloc(newsz);
+    auto* old_hdr = static_cast<StbAllocHeader*>(p) - 1;
+    const std::size_t old_sz = old_hdr->size;
+    if (newsz > std::numeric_limits<std::size_t>::max() - sizeof(StbAllocHeader)) return nullptr;
+    const std::size_t base = g_stb_live >= old_sz ? g_stb_live - old_sz : 0;
+    if (newsz > g_stb_budget || base > g_stb_budget - newsz) return nullptr;
+    auto* hdr = static_cast<StbAllocHeader*>(std::realloc(old_hdr, sizeof(StbAllocHeader) + newsz));
+    if (!hdr) return nullptr;
+    hdr->size = newsz;
+    g_stb_live = base + newsz;
+    return hdr + 1;
+}
+
+inline void stb_tracked_free(void* p) noexcept {
+    if (!p) return;
+    auto* hdr = static_cast<StbAllocHeader*>(p) - 1;
+    const std::size_t old_sz = hdr->size;
+    if (g_stb_live >= old_sz) g_stb_live -= old_sz;
+    std::free(hdr);
+}
+
+class StbBudgetGuard {
+public:
+    explicit StbBudgetGuard(std::size_t budget) noexcept : prev_budget_(g_stb_budget), prev_live_(g_stb_live) {
+        g_stb_budget = budget;
+        g_stb_live = 0;
+    }
+    ~StbBudgetGuard() noexcept {
+        g_stb_budget = prev_budget_;
+        g_stb_live = prev_live_;
+    }
+    StbBudgetGuard(const StbBudgetGuard&) = delete;
+    StbBudgetGuard& operator=(const StbBudgetGuard&) = delete;
+
+private:
+    std::size_t prev_budget_;
+    std::size_t prev_live_;
+};
+
+}  // namespace strix::vision::detail
+
 // The vendored decoder is compiled into this translation unit only: static linkage, memory input only, PNG and JPEG
-// only, and no assert on untrusted input (a decode failure is reported, never an abort).
+// only, no assert on untrusted input (a decode failure is reported, never an abort), and a per-decode allocation cap.
 #define STB_IMAGE_IMPLEMENTATION
 #define STB_IMAGE_STATIC
 #define STBI_NO_STDIO
@@ -16,6 +85,9 @@
 #define STBI_ASSERT(x) ((void)0)
 #define STBI_MAX_DIMENSIONS (1 << 20)
 #define STBI_SSE2_AVAILABLE() (::strix::cpu::caps().sse2)
+#define STBI_MALLOC(sz) ::strix::vision::detail::stb_tracked_malloc(sz)
+#define STBI_REALLOC_SIZED(p, oldsz, newsz) ::strix::vision::detail::stb_tracked_realloc_sized(p, oldsz, newsz)
+#define STBI_FREE(p) ::strix::vision::detail::stb_tracked_free(p)
 #if defined(_MSC_VER)
 #pragma warning(push, 0)
 #endif
@@ -94,6 +166,24 @@ int png_orientation(Bytes b) {
 struct StbFree {
     void operator()(stbi_uc* p) const noexcept { stbi_image_free(p); }
 };
+
+std::size_t stb_decode_budget(const ImageInfo& info, std::size_t encoded_size) noexcept {
+    constexpr std::uint64_t kMax = std::numeric_limits<std::size_t>::max();
+    constexpr std::uint64_t kMinSlack = std::uint64_t(1) << 20;   // 1 MiB
+    constexpr std::uint64_t kMaxSlack = std::uint64_t(64) << 20;  // 64 MiB
+    const auto sat_add = [](std::uint64_t a, std::uint64_t b) noexcept {
+        return a > kMax - b ? kMax : a + b;
+    };
+    const auto sat_mul = [](std::uint64_t a, std::uint64_t b) noexcept {
+        return (a != 0 && b > kMax / a) ? kMax : a * b;
+    };
+    // Up to 16-bit RGBA (8 bytes/pixel) + PNG filter bytes (1/row) + doubled IDAT buffer.
+    const std::uint64_t pixels = std::uint64_t(info.width) * std::uint64_t(info.height);
+    const std::uint64_t expected = sat_add(sat_add(sat_mul(pixels, 8), std::uint64_t(info.height)),
+                                           sat_mul(std::uint64_t(encoded_size), 2));
+    const std::uint64_t slack = std::min(kMaxSlack, std::max(kMinSlack, expected));
+    return std::size_t(sat_add(sat_mul(expected, 4), slack));
+}
 
 }  // namespace
 
@@ -175,6 +265,7 @@ Image decode(Bytes bytes, const DecodeLimits& limits, const ColorPolicy& color) 
     const ImageInfo info = probe(bytes);
     const std::uint64_t pixels = std::uint64_t(info.width) * std::uint64_t(info.height);
     if (pixels > limits.max_pixels) fail(ImageErrorCode::too_many_pixels, "image over the pixel limit");
+    const detail::StbBudgetGuard budget_guard(stb_decode_budget(info, bytes.size()));
     int w = 0, h = 0, n = 0;
     const std::unique_ptr<stbi_uc, StbFree> data(stbi_load_from_memory(bytes.data(), int(bytes.size()), &w, &h, &n, 0));
     if (!data || w != info.width || h != info.height || n < 1 || n > 4)

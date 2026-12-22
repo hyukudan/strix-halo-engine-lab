@@ -206,6 +206,85 @@ void decode_tests() {
     check(error_of(header(16000)) == ImageErrorCode::too_many_pixels, "bomb is refused on the header");
     check(error_of(header(60000)) == ImageErrorCode::too_many_pixels, "a header over the decoder limit is a size refusal");
     check(error_of(header(0)) == ImageErrorCode::corrupt, "zero-size header");
+
+    // Helper to build a valid 1x1 RGB8 PNG whose IDAT inflates to prefix + extra zero bytes using fixed Huffman deflate.
+    const auto make_1x1_png = [](const std::vector<std::uint8_t>& prefix, std::size_t zero_repeat_258) {
+        const auto put_be32 = [](std::vector<std::uint8_t>& v, std::uint32_t x) {
+            v.push_back(std::uint8_t((x >> 24) & 0xFF));
+            v.push_back(std::uint8_t((x >> 16) & 0xFF));
+            v.push_back(std::uint8_t((x >> 8) & 0xFF));
+            v.push_back(std::uint8_t(x & 0xFF));
+        };
+        const auto crc32 = [](const std::uint8_t* p, std::size_t n) {
+            std::uint32_t c = 0xFFFFFFFFU;
+            for (std::size_t i = 0; i < n; ++i) {
+                c ^= p[i];
+                for (int k = 0; k < 8; ++k) c = (c >> 1) ^ (0xEDB88320U & (0U - (c & 1U)));
+            }
+            return ~c;
+        };
+        const auto add_chunk = [&](std::vector<std::uint8_t>& out, const char type[4], const std::vector<std::uint8_t>& body) {
+            put_be32(out, std::uint32_t(body.size()));
+            const std::size_t start = out.size();
+            out.insert(out.end(), type, type + 4);
+            out.insert(out.end(), body.begin(), body.end());
+            put_be32(out, crc32(out.data() + start, out.size() - start));
+        };
+        // Zlib stream: fixed Huffman block (BFINAL=1, BTYPE=01).
+        std::vector<std::uint8_t> z{0x78, 0x9C};
+        std::uint32_t bits = 0;
+        int nbits = 0;
+        const auto emit_lsb = [&](std::uint32_t v, int count) {
+            bits |= (v << nbits);
+            nbits += count;
+            while (nbits >= 8) {
+                z.push_back(std::uint8_t(bits & 0xFF));
+                bits >>= 8;
+                nbits -= 8;
+            }
+        };
+        const auto emit_msb = [&](std::uint32_t v, int count) {
+            for (int i = count - 1; i >= 0; --i) emit_lsb((v >> i) & 1U, 1);
+        };
+        emit_lsb(1U, 1);  // BFINAL=1
+        emit_lsb(1U, 2);  // BTYPE=01 (fixed Huffman)
+        std::uint32_t s1 = 1, s2 = 0;
+        for (const std::uint8_t byte : prefix) {
+            if (byte <= 143) emit_msb(0x30U + byte, 8);
+            else emit_msb(0x190U + (byte - 144U), 9);
+            s1 = (s1 + byte) % 65521U;
+            s2 = (s2 + s1) % 65521U;
+        }
+        // Emit zero_repeat_258 copies of (len=258, dist=1) referencing the final zero byte in prefix.
+        for (std::size_t r = 0; r < zero_repeat_258; ++r) {
+            emit_msb(197U, 8);  // symbol 285 -> length 258
+            emit_msb(0U, 5);    // distance symbol 0 -> distance 1
+            for (int k = 0; k < 258; ++k) s2 = (s2 + s1) % 65521U;
+        }
+        emit_msb(0U, 7);  // end of block (256)
+        if (nbits > 0) z.push_back(std::uint8_t(bits & 0xFF));
+        put_be32(z, (s2 << 16) | s1);
+
+        std::vector<std::uint8_t> out{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+        add_chunk(out, "IHDR", {0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0});
+        add_chunk(out, "IDAT", z);
+        add_chunk(out, "IEND", {});
+        return out;
+    };
+
+    // Tiny 1x1 PNG whose zlib stream inflates to ~8 MiB of zeros (decompression bomb) is rejected.
+    const auto inflate_bomb = make_1x1_png({0}, 32768);
+    check(probe(inflate_bomb).width == 1 && probe(inflate_bomb).height == 1, "1x1 inflate bomb header is readable");
+    check(error_of(inflate_bomb) == ImageErrorCode::corrupt, "1x1 PNG inflate bomb is rejected");
+
+    // Valid 1x1 PNG with modest trailing zero bytes after the scanline decodes identically to the clean 1x1 PNG.
+    const auto clean_1x1 = make_1x1_png({0, 12, 34, 56}, 0);
+    const auto trailing_1x1 = make_1x1_png({0, 12, 34, 56, 0}, 16);  // +4,129 trailing zero bytes
+    const Image im_clean = decode(clean_1x1);
+    const Image im_trailing = decode(trailing_1x1);
+    check(im_clean.width == 1 && im_clean.height == 1 && im_clean.rgb == std::vector<std::uint8_t>{12, 34, 56},
+          "clean 1x1 PNG decodes exact pixel");
+    check(same(im_clean, im_trailing), "1x1 PNG with modest trailing bytes decodes identically");
 }
 
 void resize_tests() {
