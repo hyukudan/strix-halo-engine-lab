@@ -92,7 +92,6 @@ model-kernel src/glm/spec/glm_spec_dev.hip 4
 model-kernel src/glm/xfer/glm_post_fast.hip 7
 model-kernel src/glm/xfer/glm_xfer_exchange.hip 3
 model-kernel src/h3/attn/attn.hip 3
-model-kernel src/h3/dist/device_dist.hip 5
 model-kernel src/h3/gemm/kernels.hpp 2
 model-kernel src/h3/levers/fbc/fbc.hpp 3
 model-kernel src/h3/levers/lora/bypass.hpp 2
