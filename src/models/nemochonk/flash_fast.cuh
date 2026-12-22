@@ -18,6 +18,7 @@
 #include "nemochonk/reference.hpp"
 #include "ragged_bank.cuh"
 #include "strix/exec/gpu_rows.cuh"
+#include "strix/env_flags.hpp"
 #include "strix/weight/reference_checkpoint.hpp"
 #ifdef STRIX_ROW_EP2
 #include "strix/dist/communicator.hpp"
@@ -3010,25 +3011,25 @@ class FlashFastRunner {
           world_(world),
           first_expert_(rank * (kExperts / world)),
           expert_count_(kExperts / world),
-          w4a16_en_(std::getenv("STRIX_F422_W4A16") == nullptr || std::atoi(std::getenv("STRIX_F422_W4A16")) != 0),
-          wy_en_(std::getenv("STRIX_F422_WY") == nullptr || std::atoi(std::getenv("STRIX_F422_WY")) != 0),
-          dsa_wmma_en_(std::getenv("STRIX_F422_DSA_WMMA") == nullptr || std::atoi(std::getenv("STRIX_F422_DSA_WMMA")) != 0),
-          batch_idx_en_(std::getenv("STRIX_F422_BATCH_IDX") == nullptr || std::atoi(std::getenv("STRIX_F422_BATCH_IDX")) != 0),
-          plan_iu4a4_en_(std::getenv("STRIX_F422_PLAN_IU4A4") != nullptr && std::atoi(std::getenv("STRIX_F422_PLAN_IU4A4")) != 0),
-          compact_w4a16_en_(std::getenv("STRIX_F422_COMPACT_W4A16") != nullptr && std::atoi(std::getenv("STRIX_F422_COMPACT_W4A16")) != 0),
-          sh_overlap_en_(std::getenv("STRIX_F422_SH_OVERLAP") != nullptr && std::atoi(std::getenv("STRIX_F422_SH_OVERLAP")) != 0),
-          pf_ar_overlap_en_(std::getenv("STRIX_F422_PF_AR_OVERLAP") == nullptr || std::atoi(std::getenv("STRIX_F422_PF_AR_OVERLAP")) != 0),
-          pf_2s_ar_en_(std::getenv("STRIX_F422_2STREAM_AR") == nullptr || std::atoi(std::getenv("STRIX_F422_2STREAM_AR")) != 0),
+          w4a16_en_(strix::envcfg::lookup_unrecorded("STRIX_F422_W4A16") == nullptr || std::atoi(strix::envcfg::lookup_unrecorded("STRIX_F422_W4A16")) != 0),
+          wy_en_(strix::envcfg::lookup_unrecorded("STRIX_F422_WY") == nullptr || std::atoi(strix::envcfg::lookup_unrecorded("STRIX_F422_WY")) != 0),
+          dsa_wmma_en_(strix::envcfg::lookup_unrecorded("STRIX_F422_DSA_WMMA") == nullptr || std::atoi(strix::envcfg::lookup_unrecorded("STRIX_F422_DSA_WMMA")) != 0),
+          batch_idx_en_(strix::envcfg::lookup_unrecorded("STRIX_F422_BATCH_IDX") == nullptr || std::atoi(strix::envcfg::lookup_unrecorded("STRIX_F422_BATCH_IDX")) != 0),
+          plan_iu4a4_en_(strix::envcfg::lookup_unrecorded("STRIX_F422_PLAN_IU4A4") != nullptr && std::atoi(strix::envcfg::lookup_unrecorded("STRIX_F422_PLAN_IU4A4")) != 0),
+          compact_w4a16_en_(strix::envcfg::lookup_unrecorded("STRIX_F422_COMPACT_W4A16") != nullptr && std::atoi(strix::envcfg::lookup_unrecorded("STRIX_F422_COMPACT_W4A16")) != 0),
+          sh_overlap_en_(strix::envcfg::lookup_unrecorded("STRIX_F422_SH_OVERLAP") != nullptr && std::atoi(strix::envcfg::lookup_unrecorded("STRIX_F422_SH_OVERLAP")) != 0),
+          pf_ar_overlap_en_(strix::envcfg::lookup_unrecorded("STRIX_F422_PF_AR_OVERLAP") == nullptr || std::atoi(strix::envcfg::lookup_unrecorded("STRIX_F422_PF_AR_OVERLAP")) != 0),
+          pf_2s_ar_en_(strix::envcfg::lookup_unrecorded("STRIX_F422_2STREAM_AR") == nullptr || std::atoi(strix::envcfg::lookup_unrecorded("STRIX_F422_2STREAM_AR")) != 0),
           w4a16_waves_([&]() {
-              const char *e = std::getenv("STRIX_F422_W4A16_WAVES");
+              const char *e = strix::envcfg::lookup_unrecorded("STRIX_F422_W4A16_WAVES");
               if (!e) return 0U;
               const int v = std::atoi(e);
               return (v == 8 || v == 16) ? unsigned(v) : 0U;
           }()),
-          ep2_int8_wire_en_(std::getenv("STRIX_F422_EP2_WIRE") == nullptr || std::strcmp(std::getenv("STRIX_F422_EP2_WIRE"), "bf16") != 0),
-          prof_en_(std::getenv("STRIX_F422_PROF") != nullptr),
-          pf_prof_en_(std::getenv("STRIX_F422_PF_PROF") != nullptr),
-          mtp_prof_en_(std::getenv("STRIX_F422_MTP_PROF") != nullptr),
+          ep2_int8_wire_en_(strix::envcfg::lookup_unrecorded("STRIX_F422_EP2_WIRE") == nullptr || std::strcmp(strix::envcfg::lookup_unrecorded("STRIX_F422_EP2_WIRE"), "bf16") != 0),
+          prof_en_(strix::envcfg::lookup_unrecorded("STRIX_F422_PROF") != nullptr),
+          pf_prof_en_(strix::envcfg::lookup_unrecorded("STRIX_F422_PF_PROF") != nullptr),
+          mtp_prof_en_(strix::envcfg::lookup_unrecorded("STRIX_F422_MTP_PROF") != nullptr),
           use_hip_graphs_(use_hip_graphs && !prof_en_) {
         if (layer_paths.size() < 36)
             throw std::invalid_argument("flash_fast: need at least 36 MoE layer files");

@@ -20,6 +20,7 @@
 #include "nemochonk/reference.hpp"
 #include "ragged_bank.cuh"
 #include "strix/exec/gpu_rows.cuh"
+#include "strix/env_flags.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
 #include "strix/weight/reference_checkpoint.hpp"
 #ifdef STRIX_ROW_TIERSTREAM
@@ -2876,7 +2877,7 @@ class FlashFastCudaRunner {
             throw std::invalid_argument(std::string("unsupported CUDA format for ") + src + ": " + val +
                                         " (supported: bf16, iu4)");
         };
-        const char *v = std::getenv(env_name);
+        const char *v = strix::envcfg::lookup_unrecorded(env_name);
         if (v && *v) return parse(v, env_name);
         if (!cli_val.empty()) return parse(cli_val, env_name);
         return fallback;
@@ -3258,7 +3259,7 @@ class FlashFastCudaRunner {
 #ifdef STRIX_ROW_TIERSTREAM
     static int mxfp4_multi_mode() {
         static const int mode = [] {
-            const char *v = std::getenv("STRIX_F422_MXFP4_MULTI");
+            const char *v = strix::envcfg::lookup_unrecorded("STRIX_F422_MXFP4_MULTI");
             if (!v || !*v) return 1; // default: verify / small T <= 4
             if (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0) return 0;
             if (std::strcmp(v, "2") == 0 || std::strcmp(v, "all") == 0) return 2; // also prefill n_rows <= 8
@@ -3268,7 +3269,7 @@ class FlashFastCudaRunner {
     }
     static bool pf_mxf8_enabled() {
         static const bool enabled = [] {
-            const char *v = std::getenv("STRIX_F422_PF_MXF8");
+            const char *v = strix::envcfg::lookup_unrecorded("STRIX_F422_PF_MXF8");
             if (!v || !*v || std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0)
                 return false;
             int dev = 0, major = 0;
@@ -4041,14 +4042,14 @@ class FlashFastCudaRunner {
         cublas_check(cublasSetMathMode(cublas_, CUBLAS_TENSOR_OP_MATH), "cublasSetMathMode");
         dense_iu4_ = resolve_iu4("STRIX_F422_DENSE_FMT", dense_fmt, false);
         const bool head_inherited = (head_fmt.empty() || head_fmt == "auto") &&
-                                    !(std::getenv("STRIX_F422_HEAD_FMT") && *std::getenv("STRIX_F422_HEAD_FMT"));
+                                    !(strix::envcfg::lookup_unrecorded("STRIX_F422_HEAD_FMT") && *strix::envcfg::lookup_unrecorded("STRIX_F422_HEAD_FMT"));
         head_iu4_ = resolve_iu4("STRIX_F422_HEAD_FMT",
                                 (head_fmt.empty() || head_fmt == "auto") ? std::string{} : head_fmt,
                                 dense_iu4_);
         if (head_inherited && head_iu4_)
             std::cerr << "[flash-cuda] head_fmt=auto inherited iu4 from dense_fmt=iu4 (pass --head-fmt bf16 to keep BF16 head)\n";
         auto parse_bool_env = [](const char *name, bool def_val) -> bool {
-            const char *v = std::getenv(name);
+            const char *v = strix::envcfg::lookup_unrecorded(name);
             if (!v || !*v) return def_val;
             std::string s(v);
             for (char &c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
