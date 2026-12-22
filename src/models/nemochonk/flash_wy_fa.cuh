@@ -678,6 +678,248 @@ __global__ __launch_bounds__(256) void gdp_wy_scan_kernel(
     }
 }
 
+// 2x32-row split GDP scan kernel (EXACT):
+// Launches grid = dim3(H, 2), block = 256 (8 warps).
+// On TP2 (H=20), 20 * 2 = 40 CTAs fill all 40 CUs on gfx1151 instead of 20.
+// Each CTA owns one 32-row half of S[64, 128] (2 tiles/warp -> half VGPRs and LDS)
+// and writes raw O_half[T, H, 32] into `out`. Final full-row RMSNorm runs in
+// `gdp_wy_out_norm_kernel` (zero atomics, zero spin-waits, bit-exact over all 64 V).
+__global__ __launch_bounds__(256) void gdp_wy_scan_split2_kernel(
+    float *__restrict__ memory,         // [H, V, K] = [H, 64, 128]
+    float *__restrict__ history,        // [H, W, HIST]
+    const float *__restrict__ input,    // [T, H, W]
+    float *__restrict__ out,            // [T, H, V] (raw O written here before norm)
+    unsigned n_tok,
+    unsigned n_chunks,
+    GdpWyWorkspace ws) {
+    constexpr int K = 128;
+    constexpr int V = 64;
+    constexpr int VH = 32;
+    constexpr int C = 16;
+    constexpr int M = 48;
+
+    const unsigned h = blockIdx.x;
+    const unsigned v_half = blockIdx.y; // 0 or 1
+    const unsigned v_base = v_half * VH;
+    const unsigned H = gridDim.x;
+    const unsigned tid = threadIdx.x;
+    const unsigned wid = tid >> 5;
+    const unsigned lane = tid & 31U;
+    const unsigned l16 = lane & 15U;
+    const unsigned rh = lane >> 4;
+
+    __shared__ _Float16 s_S[VH * K];    // 8 KiB  (half state S[32, 128] for WMMA)
+    __shared__ _Float16 s_U[M * VH];    // 3 KiB  (effective delta U_half = W_half - A * S_half^T)
+    __shared__ _Float16 s_A[M * K];     // 12 KiB
+    __shared__ _Float16 s_Ke[M * K];    // 12 KiB
+    __shared__ float s_O[C * VH];       // 2 KiB
+
+    // Each warp owns 2 output tiles of S_half[32, 128] (2x8 = 16 tiles across 8 warps):
+    // tile row block: s_vr = (wid >> 2) * 16 (0 or 16; global V row = v_base + s_vr)
+    // tile col block base: s_kc0 = (wid & 3) * 32 (0, 32, 64, 96) -> 2 tiles along K
+    const unsigned s_vr = (wid >> 2) * 16U;
+    const unsigned s_kc0 = (wid & 3U) * 32U;
+
+    F32x8 s_acc[2];
+#pragma unroll
+    for (int kt = 0; kt < 2; ++kt) {
+        const unsigned kc = s_kc0 + kt * 16U;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const unsigned r = s_vr + 2U * e + rh;
+            const unsigned c = kc + l16;
+            s_acc[kt][e] = memory[(std::size_t(h) * V + (v_base + r)) * K + c];
+            s_S[r * K + c] = static_cast<_Float16>(s_acc[kt][e]);
+        }
+    }
+    __syncthreads();
+
+    for (unsigned ch = 0; ch < n_chunks; ++ch) {
+        const std::size_t hc = std::size_t(h) * n_chunks + ch;
+        const _Float16 *g_A = ws.a_mat + hc * (M * K);
+        const _Float16 *g_W = ws.w_mat + hc * (M * V);
+        const _Float16 *g_Q = ws.q_dec + hc * (C * K);
+        const _Float16 *g_P = ws.p_mat + hc * (C * M);
+        const _Float16 *g_Ke = ws.k_end + hc * (M * K);
+        const float ge = ws.gamma_end[hc];
+
+        {
+            const uint4 *srcA = reinterpret_cast<const uint4 *>(g_A);
+            uint4 *dstA = reinterpret_cast<uint4 *>(s_A);
+            const uint4 *srcK = reinterpret_cast<const uint4 *>(g_Ke);
+            uint4 *dstK = reinterpret_cast<uint4 *>(s_Ke);
+            for (unsigned i = tid; i < (M * K) / 8U; i += 256U) {
+                dstA[i] = srcA[i];
+                dstK[i] = srcK[i];
+            }
+        }
+        __syncthreads();
+
+        // 1. U_half[48, 32] = W_half[48, 32] - A[48, 128] * S_half[32, 128]^T
+        //    6 tiles of 16x16 across warps 0..5.
+        if (wid < 6U) {
+            const unsigned tr = (wid >> 1) * 16U;      // 0, 16, 32
+            const unsigned tc = (wid & 1U) * 16U;      // 0, 16
+            F32x8 acc = {};
+#pragma unroll
+            for (unsigned p = 0; p < K / 16U; ++p) {
+                const Half16 a = load_h16(s_A + (tr + l16) * K + p * 16U);
+                const Half16 b = load_h16(s_S + (tc + l16) * K + p * 16U);
+                acc = wmma_f16(a, b, acc);
+            }
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const unsigned r = tr + 2U * e + rh;
+                const unsigned c = tc + l16;
+                s_U[r * VH + c] = static_cast<_Float16>(float(g_W[r * V + (v_base + c)]) - acc[e]);
+            }
+        }
+        __syncthreads();
+
+        // 2. O_half[16, 32] = Q_dec[16, 128] * S_half[32, 128]^T + P[16, 48] * U_half[48, 32]
+        //    2 tiles of 16x16 (warps 0..1).
+        if (wid < 2U) {
+            const unsigned tc = wid * 16U;
+            F32x8 acc = {};
+#pragma unroll
+            for (unsigned p = 0; p < K / 16U; ++p) {
+                const Half16 a = load_h16(g_Q + l16 * K + p * 16U);
+                const Half16 b = load_h16(s_S + (tc + l16) * K + p * 16U);
+                acc = wmma_f16(a, b, acc);
+            }
+#pragma unroll
+            for (unsigned p = 0; p < M / 16U; ++p) {
+                const Half16 a = load_h16(g_P + l16 * M + p * 16U);
+                Half16 b;
+#pragma unroll
+                for (unsigned kk = 0; kk < 16U; ++kk) b[kk] = s_U[(p * 16U + kk) * VH + tc + l16];
+                acc = wmma_f16(a, b, acc);
+            }
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const unsigned r = 2U * e + rh;
+                const unsigned c = tc + l16;
+                s_O[r * VH + c] = acc[e];
+            }
+        }
+
+        // 3. S_half[32, 128] = ge * S_half + U_half[48, 32]^T * K_end[48, 128]
+#pragma unroll
+        for (int kt = 0; kt < 2; ++kt) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) s_acc[kt][e] *= ge;
+        }
+#pragma unroll
+        for (unsigned p = 0; p < M / 16U; ++p) {
+            Half16 u_frag;
+#pragma unroll
+            for (unsigned kk = 0; kk < 16U; ++kk) u_frag[kk] = s_U[(p * 16U + kk) * VH + s_vr + l16];
+#pragma unroll
+            for (int kt = 0; kt < 2; ++kt) {
+                const unsigned kc = s_kc0 + kt * 16U;
+                Half16 k_frag;
+#pragma unroll
+                for (unsigned kk = 0; kk < 16U; ++kk) k_frag[kk] = s_Ke[(p * 16U + kk) * K + kc + l16];
+                s_acc[kt] = wmma_f16(u_frag, k_frag, s_acc[kt]);
+            }
+        }
+        __syncthreads();
+
+        if (ch + 1U < n_chunks) {
+#pragma unroll
+            for (int kt = 0; kt < 2; ++kt) {
+                const unsigned kc = s_kc0 + kt * 16U;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    s_S[(s_vr + 2U * e + rh) * K + kc + l16] = static_cast<_Float16>(s_acc[kt][e]);
+                }
+            }
+        }
+
+        // Write raw O_half[16, 32] into global `out`; exact full-row RMSNorm follows.
+        const unsigned first = ch * C;
+        const unsigned m_tok = min(unsigned(C), n_tok - first);
+        for (unsigned t = wid; t < m_tok; t += 8U) {
+            const unsigned tok = first + t;
+            out[(std::size_t(tok) * H + h) * V + v_base + lane] = s_O[t * VH + lane];
+        }
+        if (ch + 1U < n_chunks) __syncthreads();
+    }
+
+    // Write final FP32 state half back to global memory
+#pragma unroll
+    for (int kt = 0; kt < 2; ++kt) {
+        const unsigned kc = s_kc0 + kt * 16U;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            memory[(std::size_t(h) * V + (v_base + s_vr + 2U * e + rh)) * K + kc + l16] = s_acc[kt][e];
+        }
+    }
+
+    // Update conv1d history once per head (v_half == 0)
+    if (v_half == 0U) {
+        constexpr int R = 3;
+        constexpr int HIST = 4;
+        constexpr int W = K + (K + V) * R;
+        for (int i = int(tid); i < W; i += 256) {
+            const int g_ch = int(h) * W + i;
+            float *hp = history + g_ch * HIST;
+            float saved[HIST];
+#pragma unroll
+            for (int u = 0; u < HIST; ++u) {
+                const int src_t = int(n_tok) - HIST + u;
+                saved[u] = (src_t < 0)
+                    ? hp[src_t + HIST]
+                    : input[(std::size_t(src_t) * H + h) * W + i];
+            }
+#pragma unroll
+            for (int u = 0; u < HIST; ++u) hp[u] = saved[u];
+        }
+    }
+}
+
+// Exact full-row inv_sqrt_k * silu(gate) + RMSNorm + gain over V=64 rows written by
+// `gdp_wy_scan_split2_kernel`. Zero atomics, bit-identical math to gdp_wy_scan_kernel step 4.
+__global__ __launch_bounds__(256) void gdp_wy_out_norm_kernel(
+    const float *__restrict__ gate,     // [T, H, V]
+    const float *__restrict__ gain,     // [H, V]
+    float *__restrict__ out,            // [T, H, V]
+    unsigned n_tok,
+    unsigned H,
+    float eps) {
+    constexpr int K = 128;
+    constexpr int V = 64;
+    const unsigned h = blockIdx.x;
+    const unsigned wid = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned tok = blockIdx.y * 8U + wid;
+    if (tok >= n_tok || h >= H) return;
+    const float inv_sqrt_k = rsqrtf(float(K));
+    const float *gp = gate + (std::size_t(tok) * H + h) * V;
+    float *op = out + (std::size_t(tok) * H + h) * V;
+    const float *gn = gain + std::size_t(h) * V;
+    const float g0 = gp[lane];
+    const float g1 = gp[lane + 32U];
+    const float y0 = op[lane] * inv_sqrt_k * (g0 / (1.0f + expf(-g0)));
+    const float y1 = op[lane + 32U] * inv_sqrt_k * (g1 / (1.0f + expf(-g1)));
+    const float ss = warp_sum32(y0 * y0 + y1 * y1);
+    const float inv = rsqrtf(ss / float(V) + eps);
+    op[lane] = y0 * inv * gn[lane];
+    op[lane + 32U] = y1 * inv * gn[lane + 32U];
+}
+
+// Convenience launcher for the 2x32-row split GDP scan + exact full-row RMSNorm.
+inline void enqueue_gdp_wy_scan_split2(
+    float *memory, float *history, const float *input,
+    const float *gate, const float *gain, float *out,
+    unsigned heads, unsigned n_tok, unsigned n_chunks,
+    float eps, GdpWyWorkspace ws, hipStream_t stream) {
+    gdp_wy_scan_split2_kernel<<<dim3(heads, 2U), 256, 0, stream>>>(
+        memory, history, input, out, n_tok, n_chunks, ws);
+    gdp_wy_out_norm_kernel<<<dim3(heads, (n_tok + 7U) / 8U), 256, 0, stream>>>(
+        gate, gain, out, n_tok, heads, eps);
+}
+
 // ============================================================================
 // 2. BQ=16 WMMA MQA FlashAttention over E4M3 KV cache (HEADS=32, D=256, TK=16)
 //    grid = (ceil(T/BQ), HEADS/8), block = 256 (8 warps, 1 Q head per warp => zero VGPR spills!).

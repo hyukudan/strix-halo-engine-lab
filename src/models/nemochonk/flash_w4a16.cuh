@@ -394,8 +394,19 @@ __global__ __launch_bounds__(32 * Waves) void rm_iu4_x16_clamp_to_x16_kernel(
                    ClampRelu2X16Store{h_x16, v.rows, v.count, v.tile0, clamp});
 }
 
+inline constexpr unsigned kWmmaDecodeMinRows = 6U;
+inline constexpr unsigned kWmmaDecodeMaxRows = 32U;
+inline bool use_wmma_decode(unsigned bm) { return bm >= kWmmaDecodeMinRows && bm <= kWmmaDecodeMaxRows; }
+
 inline void enqueue_rm_iu4_x16_clamp_to_x16(RmIu4View v, const _Float16 *xt, _Float16 *h_x16,
                                             hipStream_t stream, float clamp, unsigned waves = 0U) {
+    const auto go_tc4 = [&](auto wv) {
+        constexpr unsigned W = decltype(wv)::value;
+        const unsigned cols = (v.count + 63U) / 64U;
+        const unsigned gx = (v.rows + 16U * W - 1U) / (16U * W);
+        v.tile0 = 0U;
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (rm_iu4_x16_clamp_to_x16_kernel<4U, W>), dim3(cols, gx), dim3(32U * W), 0, stream, v, xt, h_x16, clamp);
+    };
     const auto go = [&](auto wv) {
         constexpr unsigned W = decltype(wv)::value;
         const unsigned tiles = (v.count + 15U) / 16U;
@@ -413,13 +424,28 @@ inline void enqueue_rm_iu4_x16_clamp_to_x16(RmIu4View v, const _Float16 *xt, _Fl
         if (pl.tc == 2U) launch_one(std::integral_constant<unsigned, 2U>{}, pl.gy);
         if (pl.tc == 4U) launch_one(std::integral_constant<unsigned, 4U>{}, pl.gy);
     };
-    const unsigned pick = (waves == 8U || waves == 16U) ? waves : ((v.rows >= 256U) ? 16U : 8U);
-    if (pick == 16U) go(std::integral_constant<unsigned, 16U>{});
+    const unsigned pick = (waves == 2U || waves == 4U || waves == 8U || waves == 16U)
+        ? waves
+        : ((v.rows <= 32U) ? 2U : ((v.rows <= 64U) ? 4U : ((v.rows >= 256U) ? 16U : 8U)));
+    if (pick == 2U) go_tc4(std::integral_constant<unsigned, 2U>{});
+    else if (pick == 4U) go_tc4(std::integral_constant<unsigned, 4U>{});
+    else if (pick == 16U) go(std::integral_constant<unsigned, 16U>{});
     else go(std::integral_constant<unsigned, 8U>{});
 }
 
 inline void enqueue_rm_iu4_x16(RmIu4View v, const _Float16 *xt, hipStream_t stream,
                                float clamp = -1.0f, unsigned waves = 0U) {
+    const auto go_tc4 = [&](auto wv) {
+        constexpr unsigned W = decltype(wv)::value;
+        const unsigned cols = (v.count + 63U) / 64U;
+        const unsigned gx = (v.rows + 16U * W - 1U) / (16U * W);
+        v.tile0 = 0U;
+        if (clamp >= 0.0f) {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (rm_iu4_x16_clamp_kernel<4U, W>), dim3(cols, gx), dim3(32U * W), 0, stream, v, xt, clamp);
+        } else {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (rm_iu4_x16_kernel<4U, W>), dim3(cols, gx), dim3(32U * W), 0, stream, v, xt);
+        }
+    };
     const auto go = [&](auto wv) {
         constexpr unsigned W = decltype(wv)::value;
         const unsigned tiles = (v.count + 15U) / 16U;
@@ -441,9 +467,22 @@ inline void enqueue_rm_iu4_x16(RmIu4View v, const _Float16 *xt, hipStream_t stre
         if (pl.tc == 2U) launch_one(std::integral_constant<unsigned, 2U>{}, pl.gy);
         if (pl.tc == 4U) launch_one(std::integral_constant<unsigned, 4U>{}, pl.gy);
     };
-    const unsigned pick = (waves == 8U || waves == 16U) ? waves : ((v.rows >= 256U) ? 16U : 8U);
-    if (pick == 16U) go(std::integral_constant<unsigned, 16U>{});
+    const unsigned pick = (waves == 2U || waves == 4U || waves == 8U || waves == 16U)
+        ? waves
+        : ((v.rows <= 32U) ? 2U : ((v.rows <= 64U) ? 4U : ((v.rows >= 256U) ? 16U : 8U)));
+    if (pick == 2U) go_tc4(std::integral_constant<unsigned, 2U>{});
+    else if (pick == 4U) go_tc4(std::integral_constant<unsigned, 4U>{});
+    else if (pick == 16U) go(std::integral_constant<unsigned, 16U>{});
     else go(std::integral_constant<unsigned, 8U>{});
+}
+
+// Single-call dense IU4 g64 decode wrapper for BM >= 6 (up to BM = 32):
+// converts v.x [rows, in] FP32 -> xt_scratch, then runs TC=4, W=2 WMMA kernel.
+inline void enqueue_rm_iu4_decode_wmma(RmIu4View v, _Float16 *xt_scratch,
+                                       hipStream_t stream, float clamp = -1.0f) {
+    enqueue_f32_to_x16(v.x, xt_scratch, v.rows, v.in, stream);
+    const unsigned w = (v.rows <= 32U) ? 2U : ((v.rows <= 64U) ? 4U : 8U);
+    enqueue_rm_iu4_x16(v, xt_scratch, stream, clamp, w);
 }
 
 // ============================================================================
@@ -667,8 +706,21 @@ inline void enqueue_planar_moe_w1_w2_x16(
     const unsigned *tok_idx, const float *tok_wts,
     unsigned cnt, unsigned latent, unsigned hidden,
     float clamp, float routed_scale, hipStream_t stream) {
-    // Note: core<TC> requires 32 * W >= 16 * TC stager threads (so TC=16 needs W>=8; W=4 uses TC=4).
-    if (cnt <= 64U) {
+    // Note: core<TC> requires 32 * W >= 16 * TC stager threads (so TC=16 needs W>=8; W=2,4 use TC=4).
+    if (cnt <= 32U) {
+        constexpr unsigned W = 2U;
+        const unsigned gx = (cnt + 16U * W - 1U) / (16U * W);
+        {
+            PlanarMxfp4View v1{w1_w, w1_s, latent, hidden, hidden, cnt, hidden, 0U};
+            const unsigned cols = (hidden / 16U + 3U) / 4U;
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (planar_w1_x16_kernel<4U, W>), dim3(cols, gx), dim3(32U * W), 0, stream, v1, z_x16, h_x16, clamp);
+        }
+        {
+            PlanarMxfp4View v2{w2_w, w2_s, hidden, latent, latent, cnt, latent, 0U};
+            const unsigned cols = (latent / 16U + 3U) / 4U;
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (planar_w2_x16_kernel<4U, W>), dim3(cols, gx), dim3(32U * W), 0, stream, v2, h_x16, moe_mixed, tok_idx, tok_wts, routed_scale);
+        }
+    } else if (cnt <= 64U) {
         constexpr unsigned W = 4U;
         const unsigned gx = (cnt + 16U * W - 1U) / (16U * W);
         {
@@ -929,6 +981,7 @@ template <unsigned Waves, unsigned TC = 1U> struct CompactW2Mxfp4Cols {
     std::uint32_t expert_id, in_pad, count, rows, tile0;
     const std::uint8_t *s_alive_grp = nullptr;
     const std::uint8_t *s_w2_s = nullptr;
+    unsigned s_w2_s_cols = 0U;
     __device__ __forceinline__ f16t::ColumnTile tile(unsigned i) const {
         const unsigned o = 16U * (tile0 + i);
         return {nullptr, nullptr, count, o < count};
@@ -974,25 +1027,85 @@ template <unsigned Waves, unsigned TC = 1U> struct CompactW2Mxfp4Cols {
         const rc::ExpertMeta m = view.meta[expert_id];
         const unsigned s_stride = view.geom.hidden / view.geom.group_size;
         const unsigned G = view.geom.group_size;
-        const std::uint8_t *s_row = s_w2_s
-            ? (s_w2_s + std::size_t(raw.row_idx) * s_stride)
-            : (view.w2_s + m.w2_s_offset + std::size_t(raw.o) * s_stride);
+        const std::uint8_t *s_row_lds = s_w2_s
+            ? (s_w2_s + std::size_t(raw.row_idx) * s_w2_s_cols)
+            : nullptr;
+        const std::uint8_t *s_row_glb =
+            view.w2_s + m.w2_s_offset + std::size_t(raw.o) * s_stride;
         const std::uint8_t *g_ptr = s_alive_grp
             ? s_alive_grp
             : (view.alive_grp ? (view.alive_grp + m.alive_offset) : nullptr);
         const std::uint16_t *a_ptr = view.alive_idx + m.alive_offset;
+        auto load_sc_byte = [&](unsigned g) __attribute__((always_inline)) -> std::uint8_t {
+            return (s_row_lds && g < s_w2_s_cols) ? s_row_lds[g] : __ldg(s_row_glb + g);
+        };
         Raw r = raw;
 #pragma unroll
         for (unsigned q = 0; q < 8U; ++q) asm volatile("" : "+v"(r.w[q]));
         unsigned prev_g = 0xFFFFFFFFU;
+        std::uint8_t prev_sb = 0U;
         float prev_sc = 0.0f;
+        Half2 prev_s2 = Half2{_Float16(0.0f), _Float16(0.0f)};
+        bool prev_fast = false;
+        auto refresh_sc = [&](unsigned g) __attribute__((always_inline)) {
+            if (g != prev_g) {
+                prev_g = g;
+                prev_sb = load_sc_byte(g);
+                prev_fast = (prev_sb >= 115U && prev_sb <= 139U);
+                if (prev_fast) {
+                    const std::uint32_t sh = std::uint32_t((prev_sb - 112U) << 10U);
+                    prev_s2 = __builtin_bit_cast(Half2, sh | (sh << 16U));
+                } else {
+                    prev_sc = w4_e8m0_half(prev_sb);
+                }
+            }
+        };
 #pragma unroll
         for (unsigned q = 0; q < 8U; ++q) {
             const unsigned kk = r.k0 + q * 8U;
             U4 h;
             if (kk >= r.alive) {
                 h[0] = h[1] = h[2] = h[3] = 0U;
+            } else if (kk + 7U < r.alive) {
+                const unsigned g_lo = g_ptr ? unsigned(g_ptr[kk]) : (a_ptr[kk] / G);
+                const unsigned g_hi = g_ptr ? unsigned(g_ptr[kk + 7U]) : (a_ptr[kk + 7U] / G);
+                if (g_lo == g_hi) {
+                    // Hoisted: all 8 nibbles share one E8M0 scale group (common case ~90%+).
+                    refresh_sc(g_lo);
+                    if (prev_fast) {
+#pragma unroll
+                        for (unsigned p = 0; p < 4U; ++p) {
+                            const std::uint32_t t = r.w[q] >> (8U * p);
+                            const std::uint32_t bits =
+                                std::uint32_t(w4_e2m1_f16_bits(t & 0xFU)) |
+                                (std::uint32_t(w4_e2m1_f16_bits((t >> 4U) & 0xFU)) << 16U);
+                            h[p] = __builtin_bit_cast(std::uint32_t, __builtin_bit_cast(Half2, bits) * prev_s2);
+                        }
+                    } else {
+#pragma unroll
+                        for (unsigned p = 0; p < 4U; ++p) {
+                            h[p] = w4_mxfp4_pair_f16(r.w[q], p, prev_sc);
+                        }
+                    }
+                } else {
+                    // Group boundary within the 8-nibble word (compacted neurons may span >2 groups; cached via refresh_sc).
+#pragma unroll
+                    for (unsigned p = 0; p < 4U; ++p) {
+                        const unsigned k_even = kk + p * 2U;
+                        const unsigned g0 = g_ptr ? unsigned(g_ptr[k_even]) : (a_ptr[k_even] / G);
+                        refresh_sc(g0);
+                        const float sc0 = prev_fast ? w4_e8m0_half(prev_sb) : prev_sc;
+                        const unsigned g1 = g_ptr ? unsigned(g_ptr[k_even + 1U]) : (a_ptr[k_even + 1U] / G);
+                        refresh_sc(g1);
+                        const float sc1 = prev_fast ? w4_e8m0_half(prev_sb) : prev_sc;
+                        const std::uint32_t t = r.w[q] >> (8U * p);
+                        const _Float16 h0 = static_cast<_Float16>(w4_e2m1_2x(t & 0xFU) * sc0);
+                        const _Float16 h1 = static_cast<_Float16>(w4_e2m1_2x((t >> 4U) & 0xFU) * sc1);
+                        h[p] = __builtin_bit_cast(std::uint32_t, Half2{h0, h1});
+                    }
+                }
             } else {
+                // Tail word past alive_count: zero out-of-range lanes.
 #pragma unroll
                 for (unsigned p = 0; p < 4U; ++p) {
                     const unsigned k_even = kk + p * 2U;
@@ -1000,20 +1113,14 @@ template <unsigned Waves, unsigned TC = 1U> struct CompactW2Mxfp4Cols {
                     float sc0 = 0.0f;
                     if (k_even < r.alive) {
                         const unsigned g0 = g_ptr ? unsigned(g_ptr[k_even]) : (a_ptr[k_even] / G);
-                        if (g0 != prev_g) {
-                            prev_g = g0;
-                            prev_sc = w4_e8m0_half(s_row[g0]);
-                        }
-                        sc0 = prev_sc;
+                        refresh_sc(g0);
+                        sc0 = prev_fast ? w4_e8m0_half(prev_sb) : prev_sc;
                     }
                     float sc1 = 0.0f;
                     if (k_odd < r.alive) {
                         const unsigned g1 = g_ptr ? unsigned(g_ptr[k_odd]) : (a_ptr[k_odd] / G);
-                        if (g1 != prev_g) {
-                            prev_g = g1;
-                            prev_sc = w4_e8m0_half(s_row[g1]);
-                        }
-                        sc1 = prev_sc;
+                        refresh_sc(g1);
+                        sc1 = prev_fast ? w4_e8m0_half(prev_sb) : prev_sc;
                     }
                     const std::uint32_t t = r.w[q] >> (8U * p);
                     const _Float16 h0 = static_cast<_Float16>(w4_e2m1_2x(t & 0xFU) * sc0);
@@ -1033,8 +1140,12 @@ template <unsigned TC, unsigned Waves>
 __global__ __launch_bounds__(32 * Waves) void compact_w2_x16_kernel(
     rc::CompactLayerView view, unsigned expert_id, unsigned in_pad, unsigned latent, unsigned rows, unsigned tile0,
     const _Float16 *xt, float *out, const unsigned *tok_idx, const float *tok_wts, float routed_scale) {
+    // RDNA3 LDS is 64 KiB; Storage<16>=36,864 B + s_alive_grp=7,168 B leaves 21,504 B,
+    // so TC=16 caches the first 64 E8M0 scale groups (16*16*64=16,384 B; total 60,416 B).
+    // TC<=4 caches all up to 224 scale groups per row (TC=4 total 30,720 B).
     constexpr unsigned kMaxAliveLds = 7168U;
-    constexpr unsigned kMaxW2ScalesLds = (TC <= 4U) ? (16U * TC * 224U) : 1U;
+    constexpr unsigned kMaxW2ScaleCols = (TC <= 4U) ? 224U : 64U;
+    constexpr unsigned kMaxW2ScalesLds = 16U * TC * kMaxW2ScaleCols;
     __shared__ f16t::Storage<TC> lds;
     __shared__ std::uint8_t s_alive_grp[kMaxAliveLds];
     __shared__ std::uint8_t s_w2_s[kMaxW2ScalesLds];
@@ -1043,8 +1154,9 @@ __global__ __launch_bounds__(32 * Waves) void compact_w2_x16_kernel(
     const unsigned alive = m.alive_count;
     const unsigned G = view.geom.group_size;
     const unsigned s_stride = view.geom.hidden / G;
+    const unsigned lds_s_cols = (s_stride < kMaxW2ScaleCols) ? s_stride : kMaxW2ScaleCols;
     const bool use_grp_lds = (alive <= kMaxAliveLds) && (s_stride <= 256U);
-    const bool use_w2s_lds = (TC <= 4U) && ((16U * TC * s_stride) <= kMaxW2ScalesLds);
+    const bool use_w2s_lds = (lds_s_cols > 0U);
     if (use_grp_lds) {
         if (view.alive_grp) {
             const std::uint8_t *src = view.alive_grp + m.alive_offset;
@@ -1058,11 +1170,11 @@ __global__ __launch_bounds__(32 * Waves) void compact_w2_x16_kernel(
     if (use_w2s_lds) {
         const unsigned cblock = f16t::kColumnFast<f16t::X16Cols<CompactW2Mxfp4Cols<Waves, TC>>> ? blockIdx.x : blockIdx.y;
         const unsigned n_rows = 16U * TC;
-        const unsigned total = n_rows * s_stride;
+        const unsigned total = n_rows * lds_s_cols;
         const std::uint8_t *w2s_base = view.w2_s + m.w2_s_offset;
         for (unsigned i = threadIdx.x; i < total; i += 32U * Waves) {
-            const unsigned r = i / s_stride;
-            const unsigned g = i - r * s_stride;
+            const unsigned r = i / lds_s_cols;
+            const unsigned g = i - r * lds_s_cols;
             const unsigned o0 = 16U * (tile0 + cblock * TC) + r;
             const unsigned o = o0 < latent ? o0 : latent - 1U;
             s_w2_s[i] = w2s_base[std::size_t(o) * s_stride + g];
@@ -1074,7 +1186,8 @@ __global__ __launch_bounds__(32 * Waves) void compact_w2_x16_kernel(
                    f16t::X16Cols<CompactW2Mxfp4Cols<Waves, TC>>{
                        {view, expert_id, in_pad, latent, rows, tile0,
                         use_grp_lds ? s_alive_grp : nullptr,
-                        use_w2s_lds ? s_w2_s : nullptr},
+                        use_w2s_lds ? s_w2_s : nullptr,
+                        use_w2s_lds ? lds_s_cols : 0U},
                        xt, rows},
                    lds, WeightedScatterAddStore{out, tok_idx, tok_wts, latent, tile0, latent, routed_scale});
 }
@@ -1087,7 +1200,18 @@ inline void enqueue_compact_moe_w1_w2_x16(
     float clamp, float routed_scale, hipStream_t stream) {
     if (alive == 0U) return;
     const unsigned alive_pad128 = (alive + 127U) & ~127U;
-    if (cnt <= 64U) {
+    if (cnt <= 32U) {
+        constexpr unsigned W = 2U;
+        const unsigned gx = (cnt + 16U * W - 1U) / (16U * W);
+        {
+            const unsigned cols = (alive_pad128 / 16U + 3U) / 4U;
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (compact_w1_x16_kernel<4U, W>), dim3(cols, gx), dim3(32U * W), 0, stream, view, expert_id, latent, alive, alive_pad128, cnt, 0U, z_x16, h_x16, clamp);
+        }
+        {
+            const unsigned cols = (latent / 16U + 3U) / 4U;
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (compact_w2_x16_kernel<4U, W>), dim3(cols, gx), dim3(32U * W), 0, stream, view, expert_id, alive_pad128, latent, cnt, 0U, h_x16, moe_mixed, tok_idx, tok_wts, routed_scale);
+        }
+    } else if (cnt <= 64U) {
         constexpr unsigned W = 4U;
         const unsigned gx = (cnt + 16U * W - 1U) / (16U * W);
         {
@@ -1097,6 +1221,27 @@ inline void enqueue_compact_moe_w1_w2_x16(
         {
             const unsigned cols = (latent / 16U + 3U) / 4U;
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (compact_w2_x16_kernel<4U, W>), dim3(cols, gx), dim3(32U * W), 0, stream, view, expert_id, alive_pad128, latent, cnt, 0U, h_x16, moe_mixed, tok_idx, tok_wts, routed_scale);
+        }
+    } else if (cnt >= 256U) {
+        constexpr unsigned W = 16U;
+        const unsigned gx = (cnt + 16U * W - 1U) / (16U * W);
+        {
+            const f16t::Plan pl = f16t::plan(alive_pad128 / 16U, cnt, true);
+            unsigned tile0 = 0U;
+            if (pl.full) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (compact_w1_x16_kernel<16U, W>), dim3(pl.full, gx), dim3(32U * W), 0, stream, view, expert_id, latent, alive, alive_pad128, cnt, tile0, z_x16, h_x16, clamp);
+            tile0 = 16U * pl.full;
+            if (pl.tc == 1U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (compact_w1_x16_kernel<1U, W>), dim3(pl.gy, gx), dim3(32U * W), 0, stream, view, expert_id, latent, alive, alive_pad128, cnt, tile0, z_x16, h_x16, clamp);
+            if (pl.tc == 2U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (compact_w1_x16_kernel<2U, W>), dim3(pl.gy, gx), dim3(32U * W), 0, stream, view, expert_id, latent, alive, alive_pad128, cnt, tile0, z_x16, h_x16, clamp);
+            if (pl.tc == 4U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (compact_w1_x16_kernel<4U, W>), dim3(pl.gy, gx), dim3(32U * W), 0, stream, view, expert_id, latent, alive, alive_pad128, cnt, tile0, z_x16, h_x16, clamp);
+        }
+        {
+            const f16t::Plan pl = f16t::plan(latent / 16U, cnt, true);
+            unsigned tile0 = 0U;
+            if (pl.full) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (compact_w2_x16_kernel<16U, W>), dim3(pl.full, gx), dim3(32U * W), 0, stream, view, expert_id, alive_pad128, latent, cnt, tile0, h_x16, moe_mixed, tok_idx, tok_wts, routed_scale);
+            tile0 = 16U * pl.full;
+            if (pl.tc == 1U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (compact_w2_x16_kernel<1U, W>), dim3(pl.gy, gx), dim3(32U * W), 0, stream, view, expert_id, alive_pad128, latent, cnt, tile0, h_x16, moe_mixed, tok_idx, tok_wts, routed_scale);
+            if (pl.tc == 2U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (compact_w2_x16_kernel<2U, W>), dim3(pl.gy, gx), dim3(32U * W), 0, stream, view, expert_id, alive_pad128, latent, cnt, tile0, h_x16, moe_mixed, tok_idx, tok_wts, routed_scale);
+            if (pl.tc == 4U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (compact_w2_x16_kernel<4U, W>), dim3(pl.gy, gx), dim3(32U * W), 0, stream, view, expert_id, alive_pad128, latent, cnt, tile0, h_x16, moe_mixed, tok_idx, tok_wts, routed_scale);
         }
     } else {
         constexpr unsigned W = 8U;
