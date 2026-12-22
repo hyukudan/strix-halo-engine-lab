@@ -551,6 +551,37 @@ __global__ void matmat_q8_0_soa_hip_kernel(const std::uint8_t *__restrict__ W, c
     }
 }
 
+// Shared row-group dispatcher for Wave32 NT SoA Q8_0 GEMV/GEMM (BM in {1, 2, 3, 4, 6, 8}).
+inline void dispatch_matmat_q8_0_soa_hip(const std::uint8_t *w, const float *X, float *Y,
+                                         unsigned T, unsigned k, unsigned rows, float clamp,
+                                         hipStream_t stream) {
+    const unsigned grid = (rows + 3U) / 4U;
+    for (unsigned off = 0U; off < T;) {
+        const unsigned rem = T - off;
+        const float *xo = X + size_t(off) * k;
+        float *yo = Y + size_t(off) * rows;
+        if (rem >= 8U) {
+            matmat_q8_0_soa_hip_kernel<4, 8><<<grid, 128, 0, stream>>>(w, xo, yo, k, rows, clamp);
+            off += 8U;
+        } else if (rem >= 6U) {
+            matmat_q8_0_soa_hip_kernel<4, 6><<<grid, 128, 0, stream>>>(w, xo, yo, k, rows, clamp);
+            off += 6U;
+        } else if (rem >= 4U) {
+            matmat_q8_0_soa_hip_kernel<4, 4><<<grid, 128, 0, stream>>>(w, xo, yo, k, rows, clamp);
+            off += 4U;
+        } else if (rem == 3U) {
+            matmat_q8_0_soa_hip_kernel<4, 3><<<grid, 128, 0, stream>>>(w, xo, yo, k, rows, clamp);
+            off += 3U;
+        } else if (rem == 2U) {
+            matmat_q8_0_soa_hip_kernel<4, 2><<<grid, 128, 0, stream>>>(w, xo, yo, k, rows, clamp);
+            off += 2U;
+        } else {
+            matmat_q8_0_soa_hip_kernel<4, 1><<<grid, 128, 0, stream>>>(w, xo, yo, k, rows, clamp);
+            off += 1U;
+        }
+    }
+}
+
 // Fast Wave32 NT SoA IU4 g64 GEMV/GEMM (BM in {1, 2, 3, 4, 6, 8}). Reads 32 int4 weights per uint4 NT load!
 // Processes one uint32_t (8 nibbles = 2 float4s) at a time to keep VGPR pressure tiny (no spills on BM=2..4!).
 // Multiplies FP16 group scale ONCE per uint4 per token.
@@ -10980,22 +11011,8 @@ struct NanoRunner {
 #endif
 #ifdef __HIPCC__
         if (type == GgmlType::Q8_0_SOA) {
-            if (T == 1)
-                matmat_q8_0_soa_hip_kernel<4, 1><<<(rows + 3) / 4, 128, 0, stream>>>(
-                    static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
-            else if (T == 2)
-                matmat_q8_0_soa_hip_kernel<4, 2><<<(rows + 3) / 4, 128, 0, stream>>>(
-                    static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
-            else if (T == 3)
-                matmat_q8_0_soa_hip_kernel<4, 3><<<(rows + 3) / 4, 128, 0, stream>>>(
-                    static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
-            else if (T == 4)
-                matmat_q8_0_soa_hip_kernel<4, 4><<<(rows + 3) / 4, 128, 0, stream>>>(
-                    static_cast<const std::uint8_t *>(w), X, Y, k, rows, clamp);
-            else
-                for (unsigned t = 0; t < T; ++t)
-                    matmat_q8_0_soa_hip_kernel<4, 1><<<(rows + 3) / 4, 128, 0, stream>>>(
-                        static_cast<const std::uint8_t *>(w), X + size_t(t) * k, Y + size_t(t) * rows, k, rows, clamp);
+            dispatch_matmat_q8_0_soa_hip(
+                static_cast<const std::uint8_t *>(w), X, Y, T, k, rows, clamp, stream);
             return;
         }
         if (type == GgmlType::IU4_G64_SOA) {
