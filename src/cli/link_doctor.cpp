@@ -70,6 +70,23 @@ void append_json_escaped(std::string& out, std::string_view value) {
     out.push_back('"');
 }
 
+std::string sanitize_terminal_text(std::string_view input) {
+    std::string out;
+    out.reserve(input.size());
+    for (unsigned char c : input) {
+        if (c < 0x20U || c == 0x7fU) continue;
+        out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+
+std::string scrub_iommu_suggestion(std::string_view text) {
+    if (suggests_disabling_iommu(text)) {
+        return "[redacted: IOMMU-disabling advice is never permitted]";
+    }
+    return std::string(text);
+}
+
 std::string read_trimmed_file(const fs::path& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) return {};
@@ -205,10 +222,21 @@ bool suggests_disabling_iommu(std::string_view text) noexcept {
         "amd_iommu=off",
         "intel_iommu=off",
         "iommu.passthrough=1",
+        "iommu.passthrough=on",
+        "iommu.passthrough=y",
+        "iommu.passthrough=yes",
         "iommu.strict=0",
+        "passthrough=on",
+        "passthrough=y",
         "disable iommu",
         "disable the iommu",
+        "disable amd iommu",
+        "disable intel iommu",
+        "disable vt-d",
+        "disable amd-vi",
         "turn off iommu",
+        "turn the iommu off",
+        "vt-d off",
     };
     for (const auto pattern : kForbidden) {
         if (lower.find(pattern) != std::string_view::npos) return true;
@@ -217,8 +245,10 @@ bool suggests_disabling_iommu(std::string_view text) noexcept {
 }
 
 LinkCheck evaluate_usb4_link(const Usb4LinkObservation& link) {
-    const std::string peer = link.peer.empty() ? "?" : link.peer;
-    const std::string desc = link.name + " to " + peer + ": rx " + format_gbps(link.rx_gbps_per_lane) +
+    const std::string clean_peer = sanitize_terminal_text(link.peer);
+    const std::string peer = clean_peer.empty() ? "?" : clean_peer;
+    const std::string desc = sanitize_terminal_text(link.name) + " to " + peer + ": rx " +
+        format_gbps(link.rx_gbps_per_lane) +
         " Gb/s x" + std::to_string(link.rx_lanes) + ", tx " + format_gbps(link.tx_gbps_per_lane) +
         " Gb/s x" + std::to_string(link.tx_lanes);
 
@@ -270,13 +300,20 @@ LinkCheck evaluate_netdev_errors(const NetdevErrorSample& current, const NetdevE
     }
 
     if (rx_packets == 0) {
+        if (rx_errors > 0) {
+            return {name, LinkHealth::warn,
+                    current.name + ": " + std::to_string(rx_errors) +
+                        (using_delta ? " new rx_errors" : " rx_errors since boot") +
+                        " with 0 frames received",
+                    "sudo ethtool -S " + current.name};
+        }
         return {name, LinkHealth::ok,
                 current.name + ": carrier up, no " + (using_delta ? "new " : "") + "frames received", {}};
     }
 
     const double rate = static_cast<double>(rx_errors) / static_cast<double>(rx_packets);
     const std::string detail = current.name + ": " + std::to_string(rx_errors) +
-        (using_delta ? " new rx_errors in " : " rx_errors in ") + std::to_string(rx_packets) +
+        (using_delta ? " new rx_errors in " : " rx_errors since boot in ") + std::to_string(rx_packets) +
         " frames (" + format_double(rate * 100.0, 2) + "%), rx_dropped " + std::to_string(rx_dropped) +
         ", rx_length_errors " + std::to_string(rx_length_errors);
 
@@ -296,7 +333,7 @@ LinkCheck evaluate_clx(std::string_view raw_policy) {
     case ClxState::enabled:
         return {"usb4-clx", LinkHealth::warn,
                 "CLX enabled (may add USB4 wake latency; advisory only)",
-                "sudo tee /sys/module/thunderbolt/parameters/clx <<< 0"};
+                "echo 0 | sudo tee /sys/module/thunderbolt/parameters/clx"};
     case ClxState::unsupported:
         return {"usb4-clx", LinkHealth::skip, "CLX policy unsupported by this kernel", {}};
     case ClxState::unknown:
@@ -312,7 +349,7 @@ LinkCheck evaluate_gpu_poll(GpuPollState state) {
     case GpuPollState::off:
         return {"gpu-poll", LinkHealth::warn,
                 "gpu_poll off (advisory: enable for lower GPU-direct tail latency)",
-                "sudo tee /sys/kernel/config/thunderbolt/stream/<service>/<stream>/gpu_poll <<< 1"};
+                "echo 1 | sudo tee /sys/kernel/config/thunderbolt/stream/SERVICE/STREAM/gpu_poll"};
     case GpuPollState::unsupported:
         return {"gpu-poll", LinkHealth::skip, "gpu_poll unsupported on this driver", {}};
     case GpuPollState::unknown:
@@ -353,6 +390,7 @@ LinkReport evaluate_links(const LinkSnapshot& snapshot) {
     report.overall = LinkHealth::skip;
 
     const auto record = [&](LinkCheck check) {
+        check.detail = scrub_iommu_suggestion(check.detail);
         if (suggests_disabling_iommu(check.advisory_command)) {
             check.advisory_command.clear();
         }
@@ -415,10 +453,18 @@ LinkReport evaluate_links(const LinkSnapshot& snapshot) {
             parts.push_back(std::to_string(snapshot.stream_device_count) + " stream(s)");
         }
         if (!snapshot.netdevs.empty()) {
-            const bool rx_warn = std::any_of(report.checks.begin(), report.checks.end(), [](const LinkCheck& c) {
-                return c.name.starts_with("netdev-") && c.status != LinkHealth::ok;
+            const bool no_carrier = std::any_of(report.checks.begin(), report.checks.end(), [](const LinkCheck& c) {
+                return c.name.starts_with("netdev-") && c.status != LinkHealth::ok &&
+                       c.detail.find("no carrier") != std::string::npos;
             });
-            parts.push_back(rx_warn ? "RX errors WARN" : "RX errors OK");
+            const bool rx_warn = std::any_of(report.checks.begin(), report.checks.end(), [](const LinkCheck& c) {
+                return c.name.starts_with("netdev-") && c.status != LinkHealth::ok &&
+                       c.detail.find("no carrier") == std::string::npos;
+            });
+            if (no_carrier && rx_warn) parts.push_back("no carrier / RX errors WARN");
+            else if (no_carrier) parts.push_back("no carrier");
+            else if (rx_warn) parts.push_back("RX errors WARN");
+            else parts.push_back("RX errors OK");
         }
         if (snapshot.gpu_poll == GpuPollState::off) {
             parts.push_back("gpu_poll off (advisory)");
@@ -471,7 +517,7 @@ LinkSnapshot probe_local_links(const fs::path& sysfs_root, const fs::path& dev_r
             if (!rx && !tx) continue;
             Usb4LinkObservation obs;
             obs.name = name;
-            obs.peer = read_trimmed_file(dir / "device_name");
+            obs.peer = sanitize_terminal_text(read_trimmed_file(dir / "device_name"));
             if (obs.peer.empty()) obs.peer = "?";
             obs.rx_gbps_per_lane = rx;
             obs.tx_gbps_per_lane = tx;
@@ -509,12 +555,16 @@ LinkSnapshot probe_local_links(const fs::path& sysfs_root, const fs::path& dev_r
                 if (!fs::is_regular_file(index_file, f_ec)) continue;
                 ++snapshot.gpu_direct_total;
                 const auto gd_path = st->path() / "gpu_direct";
+                bool gd_enabled = false;
                 if (fs::is_regular_file(gd_path, f_ec)) {
                     ++snapshot.gpu_direct_exposed;
-                    if (read_trimmed_file(gd_path) == "1") ++snapshot.gpu_direct_enabled;
+                    if (read_trimmed_file(gd_path) == "1") {
+                        ++snapshot.gpu_direct_enabled;
+                        gd_enabled = true;
+                    }
                 }
                 const auto gp_path = st->path() / "gpu_poll";
-                if (fs::is_regular_file(gp_path, f_ec)) {
+                if (gd_enabled && fs::is_regular_file(gp_path, f_ec)) {
                     const auto v = read_trimmed_file(gp_path);
                     if (v == "1") ++poll_on;
                     else if (v == "0") ++poll_off;
@@ -582,14 +632,16 @@ LinkSnapshot probe_local_links(const fs::path& sysfs_root, const fs::path& dev_r
 }
 
 std::string format_link_status_line(const LinkReport& report) {
-    return "Link [" + std::string(link_health_name(report.overall)) + "] " + report.summary_line;
+    return "Link [" + std::string(link_health_name(report.overall)) + "] " +
+        scrub_iommu_suggestion(report.summary_line);
 }
 
 std::string format_link_report_text(const LinkReport& report) {
     std::ostringstream out;
     out << format_link_status_line(report) << '\n';
     for (const auto& check : report.checks) {
-        out << check.name << " [" << link_health_name(check.status) << "] " << check.detail << '\n';
+        out << check.name << " [" << link_health_name(check.status) << "] "
+            << scrub_iommu_suggestion(check.detail) << '\n';
     }
     if (!report.advisories.empty()) {
         out << "advisory (run manually as root if desired; never applied automatically):\n";
@@ -599,7 +651,7 @@ std::string format_link_report_text(const LinkReport& report) {
         }
     }
     if (!report.next_command.empty()) {
-        out << "next: " << report.next_command << '\n';
+        out << "next: " << scrub_iommu_suggestion(report.next_command) << '\n';
     }
     return out.str();
 }
@@ -610,7 +662,7 @@ std::string format_link_report_json(const LinkReport& report) {
     out += "{\"overall\":";
     append_json_escaped(out, link_health_name(report.overall));
     out += ",\"summary\":";
-    append_json_escaped(out, report.summary_line);
+    append_json_escaped(out, scrub_iommu_suggestion(report.summary_line));
     out += ",\"checks\":[";
     for (std::size_t i = 0; i < report.checks.size(); ++i) {
         if (i > 0) out.push_back(',');
@@ -620,7 +672,7 @@ std::string format_link_report_json(const LinkReport& report) {
         out += ",\"status\":";
         append_json_escaped(out, link_health_name(c.status));
         out += ",\"detail\":";
-        append_json_escaped(out, c.detail);
+        append_json_escaped(out, scrub_iommu_suggestion(c.detail));
         if (!c.advisory_command.empty() && !suggests_disabling_iommu(c.advisory_command)) {
             out += ",\"advisory_command\":";
             append_json_escaped(out, c.advisory_command);
@@ -636,7 +688,7 @@ std::string format_link_report_json(const LinkReport& report) {
         append_json_escaped(out, cmd);
     }
     out += "],\"next_command\":";
-    append_json_escaped(out, report.next_command);
+    append_json_escaped(out, scrub_iommu_suggestion(report.next_command));
     out.push_back('}');
     return out;
 }

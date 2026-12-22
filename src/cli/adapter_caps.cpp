@@ -59,52 +59,11 @@ bool has_adapter(const CompiledBackendFlags& flags, std::string_view family) {
 } // namespace
 
 CompiledBackendFlags compiled_backend_flags_from_build() {
+    // No compile-time backend/adapter macro contract exists uniformly across the tree.
+    // Report unknown honestly so callers without a build manifest do not falsely refuse
+    // valid GPU builds. Prefer load_adapter_manifest() against build-<component>.txt.
     CompiledBackendFlags flags;
-#if defined(STRIX_HAVE_HIP_RUNTIME) && STRIX_HAVE_HIP_RUNTIME
-    flags.hip = true;
-#endif
-#if defined(STRIX_HAVE_CUDA_RUNTIME) && STRIX_HAVE_CUDA_RUNTIME
-    flags.cuda = true;
-#endif
-#if defined(STRIX_HAVE_INTEL_RUNTIME) && STRIX_HAVE_INTEL_RUNTIME
-    flags.intel = true;
-#endif
-#if defined(STRIX_HAVE_VULKAN_RUNTIME) && STRIX_HAVE_VULKAN_RUNTIME
-    flags.vulkan = true;
-#endif
-#if defined(STRIX_HAVE_METAL_RUNTIME) && STRIX_HAVE_METAL_RUNTIME
-    flags.metal = true;
-#endif
-#if defined(STRIX_HAVE_TIERSTREAM_MFILE) && STRIX_HAVE_TIERSTREAM_MFILE
-    flags.tierstream = true;
-#endif
-#if defined(STRIX_DS41_TRELLIS_LIB) && STRIX_DS41_TRELLIS_LIB
-    flags.trellis = true;
-#endif
-#if defined(STRIX_SERVE_MINIMAX) && STRIX_SERVE_MINIMAX
-    flags.serve_adapters.emplace_back("minimax");
-#endif
-#if defined(STRIX_SERVE_GEMMA4) && STRIX_SERVE_GEMMA4
-    flags.serve_adapters.emplace_back("gemma4");
-#endif
-#if defined(STRIX_SERVE_GLM5) && STRIX_SERVE_GLM5
-    flags.serve_adapters.emplace_back("glm5");
-#endif
-#if defined(STRIX_SERVE_DS41) && STRIX_SERVE_DS41
-    flags.serve_adapters.emplace_back("deepseek41");
-#endif
-#if defined(STRIX_SERVE_HY4) && STRIX_SERVE_HY4
-    flags.serve_adapters.emplace_back("hy4_flash");
-#endif
-#if defined(STRIX_SERVE_INKLING2) && STRIX_SERVE_INKLING2
-    flags.serve_adapters.emplace_back("inkling2");
-#endif
-#if defined(STRIX_SERVE_ERNIE) && STRIX_SERVE_ERNIE
-    flags.serve_adapters.emplace_back("ernie");
-#endif
-#if defined(STRIX_SERVE_QWEN) && STRIX_SERVE_QWEN
-    flags.serve_adapters.emplace_back("qwen");
-#endif
+    flags.capabilities_known = false;
     return flags;
 }
 
@@ -119,14 +78,28 @@ std::optional<CompiledBackendFlags> parse_adapter_manifest(std::string_view text
 
         const auto line = trim(line_view);
         if (line.empty() || line.starts_with('#')) continue;
-        const auto eq = line.find('=');
-        if (eq == std::string::npos) continue;
+        // Support both `key=value` and packaging `build-<flavor>.txt` `key: value` lines.
+        const auto sep = line.find_first_of("=:");
+        if (sep == std::string::npos) continue;
 
-        const auto key = to_lower(trim(std::string_view(line).substr(0, eq)));
-        const auto val = trim(std::string_view(line).substr(eq + 1));
+        const auto key = to_lower(trim(std::string_view(line).substr(0, sep)));
+        const auto val = trim(std::string_view(line).substr(sep + 1));
 
         bool b = false;
-        if (key == "hip" && parse_bool_token(val, b)) { flags.hip = b; recognized = true; }
+        if (key == "build-mode") {
+            const auto mode = to_lower(val);
+            if (mode == "host") {
+                flags.hip = false;
+                flags.cuda = false;
+                recognized = true;
+            } else if (mode == "hip") {
+                flags.hip = true;
+                recognized = true;
+            } else if (mode == "cuda" || mode == "cuda-qwen" || mode.starts_with("cuda-")) {
+                flags.cuda = true;
+                recognized = true;
+            }
+        } else if (key == "hip" && parse_bool_token(val, b)) { flags.hip = b; recognized = true; }
         else if (key == "cuda" && parse_bool_token(val, b)) { flags.cuda = b; recognized = true; }
         else if (key == "intel" && parse_bool_token(val, b)) { flags.intel = b; recognized = true; }
         else if (key == "vulkan" && parse_bool_token(val, b)) { flags.vulkan = b; recognized = true; }
@@ -137,10 +110,10 @@ std::optional<CompiledBackendFlags> parse_adapter_manifest(std::string_view text
             recognized = true;
             std::size_t p = 0;
             while (p <= val.size()) {
-                const auto sep = val.find_first_of(",;", p);
-                const auto token = trim(sep == std::string::npos
+                const auto csep = val.find_first_of(",;", p);
+                const auto token = trim(csep == std::string::npos
                     ? std::string_view(val).substr(p)
-                    : std::string_view(val).substr(p, sep - p));
+                    : std::string_view(val).substr(p, csep - p));
                 if (!token.empty()) {
                     const auto lower = to_lower(token);
                     if (std::find(flags.serve_adapters.begin(), flags.serve_adapters.end(), lower) ==
@@ -148,12 +121,13 @@ std::optional<CompiledBackendFlags> parse_adapter_manifest(std::string_view text
                         flags.serve_adapters.push_back(lower);
                     }
                 }
-                if (sep == std::string::npos) break;
-                p = sep + 1;
+                if (csep == std::string::npos) break;
+                p = csep + 1;
             }
         }
     }
     if (!recognized) return std::nullopt;
+    flags.capabilities_known = true;
     return flags;
 }
 
@@ -185,6 +159,10 @@ AdapterProbeResult probe_adapter_capability(std::string_view binary_name,
 
     if (!binary_exists) {
         return {false, "executable '" + cap.binary + "' is not installed", std::move(cap)};
+    }
+    if (!flags.capabilities_known) {
+        cap.source = "unknown";
+        return {true, {}, std::move(cap)};
     }
     if (!cap.backend_compiled) {
         return {false,

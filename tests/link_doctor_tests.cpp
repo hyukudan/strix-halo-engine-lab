@@ -25,6 +25,28 @@ void test_healthy_link() {
     snap.gpu_poll = GpuPollState::on;
     snap.rdma_links.push_back({"mlx5_0", "1", true, 100.0, 4, 16});
 
+    // Zero packets with nonzero errors must WARN (never OK).
+    const NetdevErrorSample zero_pkt_err{"thunderbolt2", true, 0, 3, 0, 0, 0, 0};
+    const auto zero_check = evaluate_netdev_errors(zero_pkt_err);
+    require(zero_check.status == LinkHealth::warn, "0 rx_packets with rx_errors > 0 must warn");
+    require(zero_check.detail.find("since boot") != std::string::npos,
+            "lifetime sample without baseline should be labelled since boot");
+
+    // No-carrier netdev must not be reported as RX errors WARN.
+    LinkSnapshot no_carrier_snap;
+    no_carrier_snap.netdevs.push_back({"thunderbolt0", false, 0, 0, 0, 0, 0, 0});
+    const auto nc_report = evaluate_links(no_carrier_snap);
+    require(nc_report.summary_line.find("no carrier") != std::string::npos,
+            "no-carrier summary must say no carrier");
+    require(nc_report.summary_line.find("RX errors WARN") == std::string::npos,
+            "no-carrier summary must not say RX errors WARN");
+
+    // Control characters in peer device_name must be stripped.
+    const Usb4LinkObservation esc_peer{"0-1", "bad\x1b[31mpeer\n", 20.0, 20.0, 2, 2};
+    const auto esc_check = evaluate_usb4_link(esc_peer);
+    require(esc_check.detail.find('\x1b') == std::string::npos && esc_check.detail.find('\n') == std::string::npos,
+            "control characters must be stripped from peer device_name");
+
     const auto report = evaluate_links(snap);
     require(report.overall == LinkHealth::ok, "expected healthy overall status");
     require(report.advisories.empty(), "healthy link should emit no advisories");
@@ -92,7 +114,12 @@ void test_iommu_never_suggested_guard() {
     require(suggests_disabling_iommu("kernel arg iommu=pt"), "must catch iommu=pt");
     require(suggests_disabling_iommu("kernel arg iommu=off"), "must catch iommu=off");
     require(suggests_disabling_iommu("set iommu.passthrough=1"), "must catch iommu.passthrough=1");
+    require(suggests_disabling_iommu("set iommu.passthrough=on"), "must catch iommu.passthrough=on");
     require(suggests_disabling_iommu("Disable the IOMMU in BIOS"), "must catch disable the iommu");
+    require(suggests_disabling_iommu("disable AMD IOMMU"), "must catch disable amd iommu");
+    require(suggests_disabling_iommu("disable VT-d"), "must catch disable vt-d");
+    require(suggests_disabling_iommu("disable AMD-Vi"), "must catch disable amd-vi");
+    require(suggests_disabling_iommu("turn the IOMMU off"), "must catch turn the iommu off");
     require(!suggests_disabling_iommu("sudo ethtool -S thunderbolt0"), "must allow benign ethtool command");
 
     // Verify no emitted check or advisory ever suggests disabling IOMMU across all states.
@@ -142,6 +169,21 @@ void test_adapter_capability_refusal() {
 
     const auto missing_bin = probe_adapter_capability("strix-deepseek41-rank", "deepseek41", "hip", false, *parsed);
     require(!missing_bin.ok, "missing binary must be refused");
+
+    // Unknown compile-time state (no manifest) must not falsely refuse valid GPU binaries.
+    const auto unknown_flags = compiled_backend_flags_from_build();
+    require(!unknown_flags.capabilities_known, "default build flags without manifest must be unknown");
+    const auto unknown_probe = probe_adapter_capability("strix-hip-decode-token", "qwen", "hip", true, unknown_flags);
+    require(unknown_probe.ok, "unknown capabilities must not falsely refuse an existing GPU binary");
+    require(unknown_probe.capability.source == "unknown", "source should be unknown");
+
+    // Packaging build-<flavor>.txt uses `key: value` lines.
+    const auto build_hip = parse_adapter_manifest(
+        "format: strix-package-build/1\n"
+        "version: 0.1.0-1\n"
+        "build-mode: hip\n");
+    require(build_hip.has_value() && build_hip->capabilities_known && build_hip->hip && !build_hip->cuda,
+            "build-hip.txt key: value format should parse hip=true, cuda=false");
 }
 
 } // namespace

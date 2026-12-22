@@ -260,8 +260,8 @@ backend = "hip"
 arch = "gfx1151"
 os = "linux"
 function = "pair/multi-node"
-# packaging/package.sh does not enable TierStream (STRIX_TIERSTREAM_DIR) or trellis
-# (STRIX_DS41_TRELLIS_LIBRARY/INCLUDE_DIR), so the trellis dense pack is validated, not packaged.
+# The default package build in packaging/package.sh omits TierStream (STRIX_TIERSTREAM_DIR)
+# and trellis (STRIX_DS41_TRELLIS_LIBRARY/INCLUDE_DIR), so the trellis dense pack is validated, not packaged.
 state = "validated"
 sources = ["apps/deepseek41_rank_main.cpp"]
 entrypoint = "strix-deepseek41-rank MODEL.gguf --rank R --transport usb4auto --prompt-ids IDS"
@@ -270,7 +270,7 @@ device = "Radeon 8060S (Strix Halo) x2, USB4"
 toolchain = "HIP/ROCm"
 model = "deepseek-v4.1-flash"
 profile = "Published pair default"
-note = "Receipt is scoped to checkpoint 1017 with Q2 experts and 6.5-bit/trellis dense weights. Not marked packaged because packaging/package.sh omits TierStream and trellis archives."
+note = "Receipt is scoped to checkpoint 1017 with Q2 experts and 6.5-bit/trellis dense weights. Not marked packaged because the default package build omits TierStream and trellis archives."
 
 [[support]]
 family = "deepseek41"

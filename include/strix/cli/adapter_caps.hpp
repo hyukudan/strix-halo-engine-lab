@@ -9,6 +9,8 @@
 namespace strix::cli {
 
 struct CompiledBackendFlags {
+    // True when populated from an explicit manifest or caller; false when unknown.
+    bool capabilities_known = true;
     bool hip = false;
     bool cuda = false;
     bool intel = false;
