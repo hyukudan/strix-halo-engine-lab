@@ -974,20 +974,17 @@ __global__ __launch_bounds__(32 * Waves) void compact_w1_x16_kernel(
 }
 
 // Compact W2: padded_in is rounded UP to a multiple of 128 so core<TC>'s in % 128 == 0 holds;
-// columns beyond alive_count are zeroed safely.
-// ExpertMeta fields are hoisted to CTA setup. stage_load issues only weight loads (no variable-trip
-// byte loop, no branches on loaded group bytes before WMMAs). stage_decode keeps LDS and global
-// alive_grp pointers separate and switches per word with fast 1-group, 2-group (sb_lo/sb_hi),
-// and cached refresh_sc >=3-group paths.
+// padding nibbles beyond alive_count are already zero and s_alive_grp is filled monotonically
+// through in_pad with alive - 1U, so no tail branch is needed.
+// stage_load issues two aligned 16-byte U4 loads; stage_decode uses scalar uni() group checks
+// (fast single-scale path when first == last in a sorted 8-nibble word).
 template <unsigned Waves, unsigned TC = 1U> struct CompactW2Mxfp4Cols {
     static constexpr unsigned kWaves = Waves;
     std::uint32_t in_pad, count, rows, tile0;
-    std::uint32_t alive, row_bytes, s_stride, G;
+    std::uint32_t row_bytes, s_stride;
     const std::uint8_t *w2_w_base = nullptr;
     const std::uint8_t *w2_s_base = nullptr;
-    const std::uint8_t *s_alive_grp = nullptr;  // LDS pointer when cached (distinct from global!)
-    const std::uint8_t *g_alive_grp = nullptr;  // global pointer when alive_grp is not LDS-cached
-    const std::uint16_t *g_alive_idx = nullptr; // global fallback when alive_grp is null
+    const std::uint8_t *s_alive_grp = nullptr;
     const std::uint8_t *s_w2_s = nullptr;
     unsigned s_w2_s_cols = 0U;
     __device__ __forceinline__ f16t::ColumnTile tile(unsigned i) const {
@@ -1009,146 +1006,40 @@ template <unsigned Waves, unsigned TC = 1U> struct CompactW2Mxfp4Cols {
         r.o = o;
         r.row_idx = static_cast<std::uint16_t>(16U * (tile % TC) + col);
 #pragma unroll
-        for (unsigned q = 0; q < 8U; ++q) {
-            const unsigned kk = k0 + q * 8U;
-            std::uint32_t word = 0U;
-            if (kk + 8U <= alive) {
-                memcpy(&word, w_row + (kk >> 1), 4);
-            } else if (kk < alive) {
-                // Fixed-trip predicated tail load (no variable-trip byte loop).
-                const unsigned rem = (alive - kk + 1U) >> 1;
-                const std::uint8_t *bp = w_row + (kk >> 1);
-                const std::uint32_t b0 = bp[0];
-                const std::uint32_t b1 = (rem > 1U) ? bp[1] : 0U;
-                const std::uint32_t b2 = (rem > 2U) ? bp[2] : 0U;
-                const std::uint32_t b3 = (rem > 3U) ? bp[3] : 0U;
-                word = b0 | (b1 << 8U) | (b2 << 16U) | (b3 << 24U);
-            }
-            r.w[q] = word;
+        for (unsigned b = 0; b < 2U; ++b) {
+            const unsigned byte = (k0 >> 1) + 16U * b;
+            U4 v{};
+            if (byte < row_bytes) v = *reinterpret_cast<const U4 *>(w_row + byte);
+#pragma unroll
+            for (unsigned j = 0; j < 4U; ++j) r.w[4U * b + j] = v[j];
         }
         return r;
     }
-    __device__ __forceinline__ unsigned load_grp(unsigned k) const {
-        if (s_alive_grp) return unsigned(s_alive_grp[k]);
-        if (g_alive_grp) return unsigned(__ldg(g_alive_grp + k));
-        return unsigned(__ldg(g_alive_idx + k)) / G;
-    }
     __device__ __forceinline__ void stage_decode(const Raw &raw, U4 *nb) const {
-        const std::uint8_t *s_row_lds = s_w2_s
-            ? (s_w2_s + std::size_t(raw.row_idx) * s_w2_s_cols)
-            : nullptr;
-        const std::uint8_t *s_row_glb = w2_s_base + std::size_t(raw.o) * s_stride;
-        auto load_sc_byte = [&](unsigned g) __attribute__((always_inline)) -> std::uint8_t {
-            return (s_row_lds && g < s_w2_s_cols) ? s_row_lds[g] : __ldg(s_row_glb + g);
-        };
         Raw r = raw;
 #pragma unroll
         for (unsigned q = 0; q < 8U; ++q) asm volatile("" : "+v"(r.w[q]));
-
-        // Single-entry E8M0 scale cache reused across all 8 words and >=3-group fallbacks.
-        unsigned prev_g = 0xFFFFFFFFU;
-        std::uint8_t prev_sb = 0U;
-        float prev_sc = 0.0f;
-        Half2 prev_s2 = Half2{_Float16(0.0f), _Float16(0.0f)};
-        bool prev_fast = false;
-        auto refresh_sc = [&](unsigned g) __attribute__((always_inline)) {
-            if (g != prev_g) {
-                prev_g = g;
-                prev_sb = load_sc_byte(g);
-                prev_fast = (prev_sb >= 115U && prev_sb <= 139U);
-                if (prev_fast) {
-                    const std::uint32_t sh = std::uint32_t((prev_sb - 112U) << 10U);
-                    prev_s2 = __builtin_bit_cast(Half2, sh | (sh << 16U));
-                } else {
-                    prev_sc = w4_e8m0_half(prev_sb);
-                }
-            }
+        const std::uint8_t *row_lds = s_w2_s + std::size_t(r.row_idx) * s_w2_s_cols;
+        const std::uint8_t *row_glb = w2_s_base + std::size_t(r.o) * s_stride;
+        const auto scale = [&](unsigned g) __attribute__((always_inline)) -> float {
+            return w4_e8m0_half(g < s_w2_s_cols ? row_lds[g] : __ldg(row_glb + g));
         };
-        auto cur_sc_f32 = [&]() __attribute__((always_inline)) -> float {
-            return prev_fast ? w4_e8m0_half(prev_sb) : prev_sc;
-        };
-
-        // Per-word dispatch with fixed compile-time trip count.
 #pragma unroll
         for (unsigned q = 0; q < 8U; ++q) {
-            const unsigned kk = r.k0 + q * 8U;
-            const std::uint32_t wq = r.w[q];
+            const auto *gp = reinterpret_cast<const std::uint32_t *>(s_alive_grp + r.k0 + 8U * q);
+            const std::uint32_t g0 = f16t::detail::uni(gp[0]), g1 = f16t::detail::uni(gp[1]);
             U4 h;
-            if (kk >= alive) {
-                h[0] = h[1] = h[2] = h[3] = 0U;
-            } else if (kk + 8U <= alive) {
-                const unsigned g_lo = load_grp(kk);
-                const unsigned g_hi = load_grp(kk + 7U);
-                if (g_lo == g_hi) {
-                    // 1-group word: all 8 nibbles share one E8M0 scale.
-                    refresh_sc(g_lo);
-                    if (prev_fast) {
+            if ((g0 & 0xFFU) == (g1 >> 24U)) { // sorted groups: first == last means one scale
+                const float sc = scale(g0 & 0xFFU);
 #pragma unroll
-                        for (unsigned p = 0; p < 4U; ++p) {
-                            const std::uint32_t t = wq >> (8U * p);
-                            const std::uint32_t bits =
-                                std::uint32_t(w4_e2m1_f16_bits(t & 0xFU)) |
-                                (std::uint32_t(w4_e2m1_f16_bits((t >> 4U) & 0xFU)) << 16U);
-                            h[p] = __builtin_bit_cast(std::uint32_t, __builtin_bit_cast(Half2, bits) * prev_s2);
-                        }
-                    } else {
-#pragma unroll
-                        for (unsigned p = 0; p < 4U; ++p) h[p] = w4_mxfp4_pair_f16(wq, p, prev_sc);
-                    }
-                } else {
-                    // 2-group word (sb_lo/sb_hi prefetched) with cached refresh_sc fallback for >=3 groups.
-                    refresh_sc(g_lo);
-                    const float sc_lo = cur_sc_f32();
-                    const std::uint8_t sb_hi = load_sc_byte(g_hi);
-                    const float sc_hi = w4_e8m0_half(sb_hi);
-                    // Update single-entry cache to g_hi so the next word hits immediately.
-                    prev_g = g_hi;
-                    prev_sb = sb_hi;
-                    prev_fast = (sb_hi >= 115U && sb_hi <= 139U);
-                    if (prev_fast) {
-                        const std::uint32_t sh = std::uint32_t((sb_hi - 112U) << 10U);
-                        prev_s2 = __builtin_bit_cast(Half2, sh | (sh << 16U));
-                    } else {
-                        prev_sc = sc_hi;
-                    }
-#pragma unroll
-                    for (unsigned p = 0; p < 4U; ++p) {
-                        const unsigned k_even = kk + p * 2U;
-                        const unsigned g0 = load_grp(k_even);
-                        float sc0;
-                        if (g0 == g_lo) sc0 = sc_lo;
-                        else if (g0 == g_hi) sc0 = sc_hi;
-                        else { refresh_sc(g0); sc0 = cur_sc_f32(); }
-                        const unsigned g1 = load_grp(k_even + 1U);
-                        float sc1;
-                        if (g1 == g_lo) sc1 = sc_lo;
-                        else if (g1 == g_hi) sc1 = sc_hi;
-                        else { refresh_sc(g1); sc1 = cur_sc_f32(); }
-                        const std::uint32_t t = wq >> (8U * p);
-                        const _Float16 h0 = static_cast<_Float16>(w4_e2m1_2x(t & 0xFU) * sc0);
-                        const _Float16 h1 = static_cast<_Float16>(w4_e2m1_2x((t >> 4U) & 0xFU) * sc1);
-                        h[p] = __builtin_bit_cast(std::uint32_t, Half2{h0, h1});
-                    }
-                }
+                for (unsigned p = 0; p < 4U; ++p) h[p] = w4_mxfp4_pair_f16(r.w[q], p, sc);
             } else {
-                // Tail word past alive_count: zero out-of-range lanes with cached refresh_sc.
 #pragma unroll
                 for (unsigned p = 0; p < 4U; ++p) {
-                    const unsigned k_even = kk + p * 2U;
-                    const unsigned k_odd = k_even + 1U;
-                    float sc0 = 0.0f;
-                    if (k_even < alive) {
-                        refresh_sc(load_grp(k_even));
-                        sc0 = cur_sc_f32();
-                    }
-                    float sc1 = 0.0f;
-                    if (k_odd < alive) {
-                        refresh_sc(load_grp(k_odd));
-                        sc1 = cur_sc_f32();
-                    }
-                    const std::uint32_t t = wq >> (8U * p);
-                    const _Float16 h0 = static_cast<_Float16>(w4_e2m1_2x(t & 0xFU) * sc0);
-                    const _Float16 h1 = static_cast<_Float16>(w4_e2m1_2x((t >> 4U) & 0xFU) * sc1);
+                    const std::uint32_t g = (p < 2U ? g0 : g1) >> (16U * (p & 1U));
+                    const std::uint32_t t = r.w[q] >> (8U * p);
+                    const _Float16 h0 = static_cast<_Float16>(w4_e2m1_2x(t & 0xFU) * scale(g & 0xFFU));
+                    const _Float16 h1 = static_cast<_Float16>(w4_e2m1_2x((t >> 4U) & 0xFU) * scale((g >> 8U) & 0xFFU));
                     h[p] = __builtin_bit_cast(std::uint32_t, Half2{h0, h1});
                 }
             }
@@ -1175,28 +1066,21 @@ __global__ __launch_bounds__(32 * Waves) void compact_w2_x16_kernel(
     static_assert(sizeof(f16t::Storage<TC>) + kMaxAliveLds + kMaxW2ScalesLds <= ((TC <= 4U) ? 32768U : 65536U),
                   "compact_w2_x16_kernel LDS budget exceeded");
     __shared__ f16t::Storage<TC> lds;
-    __shared__ std::uint8_t s_alive_grp[kMaxAliveLds];
+    __shared__ alignas(16) std::uint8_t s_alive_grp[kMaxAliveLds];
     __shared__ std::uint8_t s_w2_s[kMaxW2ScalesLds];
 
     const rc::ExpertMeta m = view.meta[expert_id];
     const unsigned alive = m.alive_count;
+    if (alive == 0U) return;
     const unsigned row_bytes = m.padded_count >> 1;
     const unsigned G = view.geom.group_size;
     const unsigned s_stride = view.geom.hidden / G;
     const unsigned lds_s_cols = (s_stride < kMaxW2ScaleCols) ? s_stride : kMaxW2ScaleCols;
-    const bool use_grp_lds = (alive <= kMaxAliveLds) && (s_stride <= 256U);
-    const bool use_w2s_lds = (lds_s_cols > 0U);
-    if (use_grp_lds) {
-        if (view.alive_grp) {
-            const std::uint8_t *src = view.alive_grp + m.alive_offset;
-            for (unsigned i = threadIdx.x; i < alive; i += 32U * Waves) s_alive_grp[i] = src[i];
-        } else {
-            const std::uint16_t *src = view.alive_idx + m.alive_offset;
-            for (unsigned i = threadIdx.x; i < alive; i += 32U * Waves)
-                s_alive_grp[i] = static_cast<std::uint8_t>(src[i] / G);
-        }
+    for (unsigned i = threadIdx.x; i < in_pad; i += 32U * Waves) {
+        const unsigned k = m.alive_offset + (i < alive ? i : alive - 1U);
+        s_alive_grp[i] = view.alive_grp ? view.alive_grp[k] : std::uint8_t(view.alive_idx[k] / G);
     }
-    if (use_w2s_lds) {
+    if (lds_s_cols > 0U) {
         const unsigned cblock = f16t::kColumnFast<f16t::X16Cols<CompactW2Mxfp4Cols<Waves, TC>>> ? blockIdx.x : blockIdx.y;
         const unsigned n_rows = 16U * TC;
         const unsigned total = n_rows * lds_s_cols;
@@ -1209,19 +1093,17 @@ __global__ __launch_bounds__(32 * Waves) void compact_w2_x16_kernel(
             s_w2_s[i] = w2s_base[std::size_t(o) * s_stride + g];
         }
     }
-    if (use_grp_lds || use_w2s_lds) __syncthreads();
+    __syncthreads();
 
     f16t::core<TC>(nullptr, in_pad, rows,
                    f16t::X16Cols<CompactW2Mxfp4Cols<Waves, TC>>{
                        {in_pad, latent, rows, tile0,
-                        alive, row_bytes, s_stride, G,
+                        row_bytes, s_stride,
                         view.w2_w + m.w2_w_offset,
                         view.w2_s + m.w2_s_offset,
-                        use_grp_lds ? s_alive_grp : nullptr,
-                        (!use_grp_lds && view.alive_grp) ? (view.alive_grp + m.alive_offset) : nullptr,
-                        (!use_grp_lds && !view.alive_grp) ? (view.alive_idx + m.alive_offset) : nullptr,
-                        use_w2s_lds ? s_w2_s : nullptr,
-                        use_w2s_lds ? lds_s_cols : 0U},
+                        s_alive_grp,
+                        s_w2_s,
+                        lds_s_cols},
                        xt, rows},
                    lds, WeightedScatterAddStore{out, tok_idx, tok_wts, latent, tile0, latent, routed_scale});
 }
@@ -1234,6 +1116,14 @@ inline void enqueue_compact_moe_w1_w2_x16(
     float clamp, float routed_scale, hipStream_t stream) {
     if (alive == 0U) return;
     const unsigned alive_pad128 = (alive + 127U) & ~127U;
+    if (alive_pad128 > 7168U ||
+        view.geom.group_size == 0U ||
+        (view.geom.hidden / view.geom.group_size) > 256U ||
+        (view.geom.align_pad % 32U) != 0U) {
+        throw std::invalid_argument(
+            "enqueue_compact_moe_w1_w2_x16: requires alive_pad128 <= 7168, "
+            "hidden/group_size <= 256, and align_pad % 32 == 0");
+    }
     if (cnt <= 32U) {
         constexpr unsigned W = 2U;
         const unsigned gx = (cnt + 16U * W - 1U) / (16U * W);
