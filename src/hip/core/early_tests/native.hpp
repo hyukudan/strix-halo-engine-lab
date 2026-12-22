@@ -1,6 +1,6 @@
 #pragma once
 #ifdef __HIPCC__
-#include "strix/hip_ds41_formats.hpp"
+#include "strix/moe/hip_routed_views.hpp"
 #else
 #include "strix/cuda/moe_mxfp4.hpp"
 #endif

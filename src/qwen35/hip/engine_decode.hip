@@ -378,39 +378,6 @@ void HipEngine::Impl::extend_slot(Slot& slot, unsigned length) {
                          (count - before) * sizeof(std::uint16_t*), hipMemcpyHostToDevice, stream));
 }
 
-namespace {
-struct MropeAxisTable {
-    std::uint8_t axis[32];
-};
-
-__global__ void __launch_bounds__(256) image_embed_splice_kernel(const std::uint16_t* rows, unsigned hidden,
-                                                                  unsigned win_row0, unsigned count,
-                                                                  std::uint64_t src_row0, float* x) {
-    const unsigned local = blockIdx.x;
-    if (local >= count) return;
-    const std::uint16_t* src = rows + (src_row0 + local) * std::size_t(hidden);
-    float* dst = x + std::size_t(win_row0 + local) * hidden;
-    for (unsigned i = threadIdx.x; i < hidden; i += blockDim.x)
-        dst[i] = core::weight_decode::bf16_to_float(src[i]);
-}
-
-__global__ void __launch_bounds__(256) mrope_table_kernel(attn_core::dense_decode::Params p,
-                                                           const std::int64_t* positions,
-                                                           std::uint32_t pos_extent,
-                                                           MropeAxisTable map, float* rope) {
-    const unsigned half = p.rot_dim / 2U;
-    const unsigned idx = blockIdx.x * 256U + threadIdx.x;
-    if (idx >= p.rows * half) return;
-    const unsigned row = idx / half, pair = idx % half;
-    const unsigned kv_pos = p.pos0 + row;
-    const std::int64_t axis_pos = kv_pos < pos_extent ? positions[std::size_t(kv_pos) * 3U + map.axis[pair]] : kv_pos;
-    float c, s;
-    attn_core::dense_decode::rope_cs(p, static_cast<unsigned>(axis_pos), pair, c, s);
-    rope[2U * idx] = c;
-    rope[2U * idx + 1U] = s;
-}
-}  // namespace
-
 const float* HipEngine::Impl::prepare_mrope(const attn_core::dense_decode::Params& p, const SlotImage& img) {
     const unsigned half = p.rot_dim / 2U;
     const std::size_t need = std::size_t(p.rows) * half * 2U;
@@ -419,10 +386,10 @@ const float* HipEngine::Impl::prepare_mrope(const attn_core::dense_decode::Param
         HK(hipMalloc(&mrope_buf, need * sizeof(float)));
         mrope_floats = need;
     }
-    MropeAxisTable map{};
+    attn_core::dense_decode::MropeAxisTable map{};
     for (unsigned j = 0; j < 32U; ++j) map.axis[j] = img.axis[j];
     const unsigned blocks = (p.rows * half + 255U) / 256U;
-    STRIX_HIP_LAUNCH(Rdna3Layout, mrope_table_kernel<<<blocks, 256, 0, stream>>>(p, img.positions, img.pos_extent, map, mrope_buf));
+    STRIX_HIP_LAUNCH(Rdna3Layout, attn_core::dense_decode::mrope_table_kernel<<<blocks, 256, 0, stream>>>(p, img.positions, img.pos_extent, map, mrope_buf));
     return mrope_buf;
 }
 
@@ -1059,7 +1026,7 @@ HipRowsOut HipEngine::Impl::run_range(unsigned first, unsigned last, const std::
                 const unsigned cnt = static_cast<unsigned>(hi - lo);
                 const unsigned win_row0 = static_cast<unsigned>(lo - win_base);
                 const std::uint64_t src_row0 = s.row + (lo - s.first);
-                STRIX_HIP_LAUNCH(Rdna3Layout, image_embed_splice_kernel<<<cnt, 256, 0, stream>>>(
+                STRIX_HIP_LAUNCH(Rdna3Layout, core::embedding::image_embed_splice_kernel<<<cnt, 256, 0, stream>>>(
                     active_image->rows, H, win_row0, cnt, src_row0, x));
             }
         }
