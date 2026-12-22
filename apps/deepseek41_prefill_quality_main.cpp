@@ -234,7 +234,6 @@ int main(int argc,char** argv) try {
             if(label.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_")!=std::string::npos)throw std::runtime_error("arm label "+label);
             auto precision=arm_precision(label);precision.trace=trace;
             const bool voted=arm_voted_route(label);
-            if(voted && !gate_dir.empty())throw std::runtime_error("gate mode: arm "+label+" runs only the head-dump form");
             if(voted && !voted_profile){
                 // run_full_prompt resolves the band rows of the process's startup tier; nothing else reads it here
                 strix::deepseek41::pair_defaults::use_profile(strix::profile::Name::fast);
@@ -268,7 +267,10 @@ int main(int argc,char** argv) try {
                 auto pass=[&]{
                     nudged=0;
                     prefill.set_cone(true);  // the prefill as served (exact suffix replay, or the arm's bounded plan)
-                    auto a=prefill.run(all.first(P));
+                    auto a=voted?prefill.run_full_prompt(all.first(P)):prefill.run(all.first(P));
+                    if(voted && (a.profile_route.rfind("d1+w4a4",0)!=0 || a.w4a4_layers==0U))
+                        throw std::runtime_error("arm "+label+" case "+name+": route '"+a.profile_route+"' with "+std::to_string(a.w4a4_layers)+
+                                                 " W4A4 layers, not D1 + W4A4 (STRIX_MOE_EXPERT_GEMM=w4a4, prompts of at least STRIX_DS41_W4A4_MIN_ROWS rows)");
                     nudged+=a.null_nudged;
                     executed=strix::deepseek41::quality::executed_precision(precision,a);
                     replay_oracle=a.decoder_replay_oracle;

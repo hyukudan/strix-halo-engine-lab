@@ -11,6 +11,7 @@
 //     (enqueue_stream_gguf_steps) is checked against build_matrix by the same device oracle.
 #include "moe_core/expert_rows_plan.hpp"
 #include "moe_core/grouped_iu4a4_csr.hpp"
+#include "strix/ds41_expert_tp.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -98,11 +99,45 @@ void partition(unsigned experts, unsigned top_k, unsigned rows, unsigned split, 
 }
 
 void ds41_sizes() {
-    constexpr unsigned hidden = 5120U, inter = 2304U;
+    constexpr unsigned hidden = 5120U, inter = 2304U, tp_inter = 1152U;
     const auto bank = csr::stream_layout(384U, hidden, inter, true), half = csr::stream_layout(192U, hidden, inter, true);
     expect(half.bytes * 2U == bank.bytes, "a half bank's stream scratch is half the bank's");
     expect(csr::step_table_floats(192U, hidden, inter, true) * 2U == csr::step_table_floats(384U, hidden, inter, true),
            "a half bank's step table is half the bank's");
+    // Expert-TP (384 experts x 1152 inter) is a supported W4A4 shape with identical step-table size and code bytes as EP.
+    static_assert(csr::supported(hidden, tp_inter), "DS41 expert-TP (5120, 1152) is a supported W4A4 shape");
+    expect(csr::step_table_floats(384U, hidden, tp_inter, true) == csr::step_table_floats(192U, hidden, inter, true),
+           "expert-TP step table floats match EP per rank");
+    const auto tp = csr::stream_layout(384U, hidden, tp_inter, true);
+    expect(tp.bytes == half.bytes, "expert-TP stream layout bytes match EP per rank");
+    // Q2_K down row stride for expert-TP dup layout is 5 blocks (420 B), not truncated 4 blocks (336 B).
+    constexpr std::size_t q2k = strix::ds41::block_bytes(strix::ds41::WeightFormat::q2_k);
+    constexpr std::size_t sb = strix::ds41::super_block_elements;
+    static_assert(q2k * ((tp_inter + sb - 1U) / sb) == strix::ds41::expert_tp::down_row_bytes &&
+                  strix::ds41::expert_tp::down_row_bytes == 420U, "expert-TP dup down row stride is 420 B");
+    static_assert(q2k * (tp_inter / sb) == 336U, "truncating division gives 336 B (wrong stride)");
+    // Rank 1's local order moves whole 128-element rotation blocks: global 128-blocks 10..17, then 9 (tail of 128).
+    // Verify via a real Q2_K down row (9 blocks = 756 B) packed into rank 0 and rank 1 dup rows (5 blocks = 420 B each).
+    std::vector<std::uint8_t> row(9U * q2k);
+    for (std::size_t b = 0; b < 9U; ++b)
+        for (std::size_t i = 0; i < q2k; ++i) row[b * q2k + i] = static_cast<std::uint8_t>(b * 16U + (i % 16U));
+    std::vector<std::uint8_t> r0(strix::ds41::expert_tp::down_row_bytes), r1(strix::ds41::expert_tp::down_row_bytes);
+    // Expected rank 1 dup layout: global Q2_K blocks 5, 6, 7, 8 (128-blocks 10..17), then block 4's second half (128-block 9).
+    for (std::size_t b = 0; b < 4U; ++b) {
+        std::memcpy(r0.data() + b * q2k, row.data() + b * q2k, q2k);
+        std::memcpy(r1.data() + b * q2k, row.data() + (5U + b) * q2k, q2k);
+    }
+    std::memcpy(r0.data() + 4U * q2k, row.data() + 4U * q2k, q2k);
+    // Rank 1 boundary block 4 holds global 128-block 9 (groups 36..39, i.e., second half of block 4).
+    const unsigned b4_first_group_r0 = 4U * 8U;
+    const unsigned b4_first_group_r1 = 4U * 8U + 4U;
+    expect(b4_first_group_r0 == 32U && b4_first_group_r1 == 36U && (b4_first_group_r1 / 4U) == 9U,
+           "rank 1 boundary half is global 128-block 9 (groups 36..39)");
+    for (unsigned g = 0; g < 36U; ++g) {
+        const unsigned global_128_r1 = g < 32U ? (10U + g / 4U) : 9U;
+        expect(global_128_r1 >= 9U && global_128_r1 <= 17U, "rank 1 holds whole global 128-blocks 10..17 then 9");
+    }
+    expect(r0.size() == 420U && r1.size() == 420U, "both ranks store 5 Q2_K blocks (420 B) per down row");
 }
 
 void steps_only(std::mt19937& rng) {

@@ -1,6 +1,7 @@
 // DS41 prefill W4A4 resident codes: the budget clamps to the host's MemAvailable and keeps the host floor, the layer
 // count fits the budget, and the admission check does not wrap (include/strix/ds41_w4a4_cache.hpp).
 #include "strix/ds41_w4a4_cache.hpp"
+#include "strix/ds41_expert_tp.hpp"
 
 #include <bit>
 #include <cstdio>
@@ -246,6 +247,21 @@ int main() {
         expect(16U * cache::step_table_bytes(192U, 5120U, 2304U) == 3397386240ULL, "16 measured layers: 3.16 GiB per rank");
         expect(cache::step_table_bytes(192U, 5120U, 2304U) != cache::step_table_bytes(192U, 5120U, 2304U + 128U),
                "negative control: another inter changes the bytes");
+        // Expert-TP halves: 384 experts x 1152 inter matches 192 experts x 2304 inter per rank (202.5 MiB/layer).
+        static_assert(cache::step_table_bytes(384U, 5120U, 1152U) == cache::step_table_bytes(192U, 5120U, 2304U),
+                      "expert-TP step table bytes match EP per rank");
+        static_assert(strix::ds41::expert_tp::half == 1152U && strix::ds41::expert_tp::down_row_bytes == 420U,
+                      "expert-TP dup down row stride is 5 Q2_K blocks (420 B), not truncated 4 blocks (336 B)");
+        static_assert(strix::ds41::block_bytes(strix::ds41::WeightFormat::q2_k) *
+                          ((strix::ds41::expert_tp::half + strix::ds41::super_block_elements - 1U) /
+                           strix::ds41::super_block_elements) == 420U,
+                      "ceiling Q2_K block count gives 420 B");
+        static_assert(strix::ds41::block_bytes(strix::ds41::WeightFormat::q2_k) *
+                          (strix::ds41::expert_tp::half / strix::ds41::super_block_elements) == 336U,
+                      "negative control: truncating division yields 336 B (wrong stride)");
+        // Expert-TP MoE scratch uses 384 experts x 1152 inter with down_width 1280 (no crash or overflow).
+        const auto tp_layout = strix::ds41::prefill_moe_layout(base, 6U, 384U, 5120U, 1152U, 1280U, 0U);
+        expect(tp_layout.bytes > tp_layout.o_raw, "expert-TP prefill MoE layout valid");
     }
     {
         // The cluster witness (DeepSeek-V4.1-Flash-1017-Q2, STRIX_DS41_W4A4_A8_LAYERS=1-3,36-38, 32.5K prompt): the run reported

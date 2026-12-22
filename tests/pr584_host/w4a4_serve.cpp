@@ -8,6 +8,7 @@
 #include "strix/ds41_attention.hpp"
 #include "strix/exec/arena.hpp"
 #include "strix/ds41_dense_geometry.hpp"
+#include "strix/ds41_expert_tp.hpp"
 #include "strix/ds41_w4a4_cache.hpp"
 #include "strix/hip_ds41_prefill.hpp"
 #include "strix/levers.hpp"
@@ -28,6 +29,7 @@
 #include <utility>
 #ifdef _WIN32
 #include <windows.h>
+#undef small
 #else
 #include <sys/mman.h>
 #endif
@@ -142,6 +144,8 @@ struct StoredMatrix { const std::uint8_t* base; std::size_t expert_bytes, row_by
 struct StoredExperts { StoredMatrix gate, up, down; unsigned gate_up_type, down_type; };
 unsigned searches = 0;
 std::optional<unsigned> traced_base;
+std::optional<std::size_t> expected_down_row_bytes;
+std::optional<unsigned> expected_inter;
 bool fail_next = false;
 std::vector<std::pair<unsigned, unsigned>> ranges;
 void commit_page(void* p) {
@@ -153,6 +157,8 @@ void commit_page(void* p) {
 }
 int enqueue_stream_gguf_steps(StoredExperts w, unsigned experts, unsigned hidden, unsigned inter, bool full,
                               rot::WeightRule, rot::WeightRule, float* table, hipStream_t) {
+    if (expected_down_row_bytes) require(w.down.row_bytes == *expected_down_row_bytes, "wrong down row stride");
+    if (expected_inter) require(inter == *expected_inter, "wrong intermediate width");
     require(pool.contains(table, step_table_floats(experts, hidden, inter, full) * sizeof(float)), "step table overflow");
     ++searches;
     commit_page(table);
@@ -161,6 +167,10 @@ int enqueue_stream_gguf_steps(StoredExperts w, unsigned experts, unsigned hidden
 }
 int enqueue_stream_gguf(StoredExperts w, unsigned experts, unsigned hidden, unsigned inter, bool full, const float* table,
                         std::uint8_t* codes, hipStream_t, rot::WeightRule, rot::WeightRule) {
+    if (expected_down_row_bytes) require(w.down.row_bytes == *expected_down_row_bytes, "wrong down row stride");
+    if (expected_inter) require(inter == *expected_inter, "wrong intermediate width");
+    require(w.down.expert_bytes == std::size_t{hidden} * w.down.row_bytes &&
+            w.gate.expert_bytes == std::size_t{inter} * w.gate.row_bytes, "wrong expert byte stride");
     require(pool.contains(codes, stream_layout(experts, hidden, inter, full).bytes) &&
             pool.contains(table, step_table_floats(experts, hidden, inter, full) * sizeof(float)), "image overflow");
     require(*table == *w.gate.base && *w.gate.base == *w.up.base && *w.up.base == *w.down.base,
@@ -249,8 +259,6 @@ struct Rank {
     hipStream_t stream = nullptr;
     std::array<std::uint8_t, 40> labels{};
     Dev<float> sh_gate, sh_up, streams[2];
-    void* moe_tail = nullptr;
-    std::uint64_t moe_tail_bytes = 0;
     std::unique_ptr<ds41::PrefillMoe> moe;
     std::unique_ptr<w4a4::Routed> w4a4_routed;
     static unsigned prefill_moe_window_cap() { return 16384U; }
@@ -260,7 +268,8 @@ struct Rank {
         ds41::PrefillMoeWeights w;
         w.gate = w.up = w.down = this;
         w.hidden = w4a4::kHidden;
-        w.inter = w4a4::kInter;
+        w.inter = w4a4_inter();
+        w.down_width = expert_tp ? (ds41::expert_tp::half + 255U) / 256U * 256U : 0U;
         return w;
     }
 #include "w4a4_admission.inc"
@@ -1108,6 +1117,81 @@ void load() {
     }
 }
 
+// Exercise expert-TP W4A4 (384 experts x 1152 intermediate rows, dup 420 B down row stride).
+// Verifies Routed receives inter_=1152 and down_row_bytes_=420 (NOT truncated 336 B), and both
+// full and gate/up-only passes address raw slots and expert strides accurately.
+void expert_tp_test() {
+    namespace csr = w4a4::csr;
+    constexpr unsigned experts = 384U, tp_inter = 1152U, l = 4U;
+    constexpr auto gate_row = ds41::block_bytes(ds41::WeightFormat::iq2_xxs) *
+                              (w4a4::kHidden / ds41::super_block_elements);
+    constexpr auto down_row = ds41::expert_tp::down_row_bytes;
+    static_assert(down_row == 420U, "expert-TP dup down row stride must be 420 B (5 Q2_K blocks)");
+    constexpr auto gate_bytes = gate_row * tp_inter;
+    constexpr auto down_bytes = down_row * w4a4::kHidden;
+    for (bool gate_only : {false, true}) {
+        const auto fallback = gate_only ? cache::a8_layers("1-3,36-38,4-19:down").value() : extra;
+        const auto stride = gate_only ? tp_inter : w4a4::kHidden;
+        pool.reset(24U * kGiB, 24U * kGiB, 2U * kMiB);
+        Rank rank;
+        rank.options.expert_tp = true;
+        rank.expert_tp = true;
+        rank.expert_first = 0U;
+        rank.expert_end = experts;
+        rank.plan.expert_split = experts;
+        rank.cache_limit = 0U;
+        csr::hip::expected_down_row_bytes = down_row;
+        csr::hip::expected_inter = tp_inter;
+        Admission a(rank, fallback);
+        require(a.commit() && rank.w4a4_routed, "expert-TP W4A4 admission failed");
+        auto& routed = *rank.w4a4_routed;
+        require(routed.inter() == tp_inter && routed.down_row_bytes() == down_row,
+                "expert-TP Routed did not store inter=1152 and down_row_bytes=420");
+        // Verify rank's image size matches EP's 192 x 2304.
+        require(routed.steps().bytes == cache::allocation_charge(cache::step_table_bytes(192U, w4a4::kHidden, w4a4::kInter) + 256U),
+                "expert-TP step table bytes differ from EP");
+        Dev<std::uint8_t> gate(experts * gate_bytes), up(experts * gate_bytes), down(experts * down_bytes);
+        for (unsigned i = 0; i < experts; ++i) {
+            for (auto* p : {gate.p + i * gate_bytes, up.p + i * gate_bytes, down.p + i * down_bytes}) {
+                csr::hip::commit_page(p);
+                *p = static_cast<std::uint8_t>((i + l) & 0xFFU);
+            }
+        }
+        constexpr unsigned rows = 64U;
+        std::array<unsigned, w4a4::kExperts> ids{};
+        for (unsigned i = 0; i < ids.size(); ++i) ids[i] = (l + i) % w4a4::kExperts;
+        std::vector<std::int8_t> x(rows * w4a4::kHidden);
+        std::vector<float> scale(x.size() / 32U);
+        auto* slots = rank.moe->raw_slots();
+        for (std::size_t s = 0; s < ids.size(); ++s) {
+            auto* marker = slots + s * stride;
+            csr::hip::commit_page(marker);
+            *marker = -1.0F;
+        }
+        csr::hip::ranges.clear();
+        csr::hip::traced_base = 0U;
+        csr::hip::searches = 0U;
+        routed.begin_prompt();
+        routed.run(l, gate.p, up.p, down.p, ids.data(), rows, x.data(), scale.data(), 10.0F, *rank.moe,
+                   nullptr, {}, !gate_only);
+        const auto t = routed.settle(nullptr);
+        require(csr::hip::searches == 1U && t.encodes == 1U, "expert-TP did not search and encode once");
+        for (std::size_t s = 0; s < ids.size(); ++s)
+            require(slots[s * stride] == static_cast<float>(l + ids[s]), "expert-TP raw slot mismatch");
+        // Verify all 384 experts covered.
+        std::sort(csr::hip::ranges.begin(), csr::hip::ranges.end());
+        require(csr::hip::ranges.size() == 1U && csr::hip::ranges[0] == std::pair<unsigned, unsigned>{0U, experts},
+                "expert-TP did not cover [0, 384)");
+        csr::hip::traced_base.reset();
+        csr::hip::expected_down_row_bytes.reset();
+        csr::hip::expected_inter.reset();
+    }
+    // Verify negative control: wrong inter (e.g. 1280) is rejected by Routed constructor.
+    bool rejected = false;
+    try { w4a4::Routed bad(0U, 384U, 40U, 1280U); } catch (const std::invalid_argument&) { rejected = true; }
+    require(rejected, "Routed accepted unsupported inter width");
+}
+
 int main(int argc, char** argv) {
     try {
         const std::string_view test = argc == 2 ? argv[1] : "";
@@ -1119,7 +1203,8 @@ int main(int argc, char** argv) {
         else if (test == "projections") projections();
         else if (test == "incumbent") policy(0U);
         else if (test == "load") load();
-        else throw std::invalid_argument("expected fit, pressure, reuse, startup, stripes, projections, incumbent or load");
+        else if (test == "expert-tp") expert_tp_test();
+        else throw std::invalid_argument("expected fit, pressure, reuse, startup, stripes, projections, incumbent, load or expert-tp");
         pool.reset(0, 0);
         return 0;
     } catch (const std::exception& e) {
