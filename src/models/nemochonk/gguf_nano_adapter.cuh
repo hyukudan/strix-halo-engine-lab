@@ -11340,7 +11340,7 @@ struct NanoRunner {
     void gdp_block_batch(unsigned l, unsigned T, bool save_snaps, bool skip_hc_read = false,
                          const float *next_hc_read_w = nullptr, const float *next_norm_w = nullptr,
                          float *next_x_dst = nullptr, bool multislot = false, bool multislot_verify2 = false,
-                         bool defer_ep_and_hc = false) {
+                         bool defer_ep_and_hc = false, bool local_full_width = false) {
         const std::string p = "blk." + std::to_string(l) + ".";
         prof_start();
         if (!skip_hc_read) {
@@ -11811,13 +11811,15 @@ struct NanoRunner {
         launch_matmat(p + "attn_output.weight", pf.gdp_out->p, pf.y->p, T, GH * 64, cfg.hidden);
         if (defer_ep_and_hc) return;
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-        if (tp2_gdp) {
+        if (!local_full_width && tp2_gdp) {
             if (T > 8U) {
                 ep2_exchange_i8_prefill(pf.y->p, T * cfg.hidden, (l << 4U) | 1U, next_ep_bytes(l, T, 0));
             } else {
                 ep2_exchange_f32_decode(pf.y->p, size_t(T) * cfg.hidden, nullptr, 0U, (l << 4U) | 1U);
             }
         }
+#else
+        (void)local_full_width;
 #endif
         if (next_hc_read_w && next_norm_w && next_x_dst) {
 #ifdef __HIPCC__
@@ -11845,7 +11847,7 @@ struct NanoRunner {
     void attn_block_batch(unsigned l, unsigned T, const unsigned *d_pos0, bool skip_hc_read = false,
                           const float *next_hc_read_w = nullptr, const float *next_norm_w = nullptr,
                           float *next_x_dst = nullptr, bool multislot = false, bool multislot_verify2 = false,
-                          bool defer_ep_and_hc = false) {
+                          bool defer_ep_and_hc = false, bool local_full_width = false) {
         const std::string p = "blk." + std::to_string(l) + ".";
         prof_start();
         if (!skip_hc_read) {
@@ -12100,13 +12102,15 @@ struct NanoRunner {
         launch_matmat(p + "attn_output.weight", pf.attn_out->p, pf.y->p, T, AH * cfg.head_dim, cfg.hidden);
         if (defer_ep_and_hc) return;
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-        if (tp2_attn) {
+        if (!local_full_width && tp2_attn) {
             if (T > 8U) {
                 ep2_exchange_i8_prefill(pf.y->p, T * cfg.hidden, (l << 4U) | 2U, next_ep_bytes(l, T, 0));
             } else {
                 ep2_exchange_f32_decode(pf.y->p, size_t(T) * cfg.hidden, nullptr, 0U, (l << 4U) | 2U);
             }
         }
+#else
+        (void)local_full_width;
 #endif
         prof_dec_mark(&dec_prof.attn_out_proj_ms);
         if (dec_prof_active) dec_prof.attn_out_bytes += mat_bytes_of(p + "attn_output.weight");
@@ -12136,7 +12140,8 @@ struct NanoRunner {
 
     void dense_ffn_batch(unsigned l, unsigned T, bool skip_hc_read = false,
                          const float *next_wr0 = nullptr, const float *next_gn0 = nullptr, float *next_dst0 = nullptr,
-                         const float *next_wr1 = nullptr, const float *next_gn1 = nullptr, float *next_dst1 = nullptr) {
+                         const float *next_wr1 = nullptr, const float *next_gn1 = nullptr, float *next_dst1 = nullptr,
+                         bool local_full_width = false) {
         const std::string p = "blk." + std::to_string(l) + ".";
         prof_start();
         if (!skip_hc_read) {
@@ -12185,13 +12190,15 @@ struct NanoRunner {
             launch_matmat(p + "ffn_down.weight", pf.dense_act->p, pf.y->p, T, local_dinter, cfg.hidden);
         }
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-        if (tp2_dense) {
+        if (!local_full_width && tp2_dense) {
             if (T > 8U) {
                 ep2_exchange_i8_prefill(pf.y->p, T * cfg.hidden, (l << 4U) | 3U, next_ep_bytes(l, T, 1));
             } else {
                 ep2_exchange_f32_decode(pf.y->p, size_t(T) * cfg.hidden, nullptr, 0U, (l << 4U) | 3U);
             }
         }
+#else
+        (void)local_full_width;
 #endif
         prof_dec_mark(&dec_prof.dense_ffn_ms);
         if (dec_prof_active)
@@ -12215,7 +12222,10 @@ struct NanoRunner {
                        const float *next_wr1 = nullptr, const float *next_gn1 = nullptr, float *next_dst1 = nullptr
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
                        , Ep2Hooks::SplitExchange *mixer_split = nullptr,
-                       const std::function<void()> *finish_mixer_cb = nullptr
+                       const std::function<void()> *finish_mixer_cb = nullptr,
+                       bool local_full_width = false
+#else
+                       , bool local_full_width = false
 #endif
                        ) {
         const std::string p = "blk." + std::to_string(l) + ".";
@@ -12471,7 +12481,7 @@ struct NanoRunner {
         if (T > 8) {
             const unsigned total_slots = T * cfg.top_k;
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-            if (ep_world > 1U) {
+            if (!local_full_width && ep_world > 1U) {
                 static const bool force_bf16_moe_ep = (strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_BF16") != nullptr);
                 if (force_bf16_moe_ep)
                     throw std::runtime_error("STRIX_NANO_MOE_BF16 is not supported with --ep2-world 2");
@@ -12826,7 +12836,7 @@ struct NanoRunner {
         {
             const unsigned total_slots = T * cfg.top_k;
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
-            if (ep_world > 1U) {
+            if (!local_full_width && ep_world > 1U) {
                 const unsigned MINTER = tp2_moe ? local_moe_inter : INTER;
                 const unsigned *ids_ptr = tp2_moe ? pf.moe_ids->p : pf.ep_local_ids->p;
                 if (!tp2_moe) {
@@ -13130,7 +13140,8 @@ struct NanoRunner {
     // Preserves exact fused cross-layer HC reads via skip_next_layer_hc and exact bits when
     // STRIX_NANO_PF_WINDOW_RING is off.
     void forward_layer_batch_device(unsigned l, unsigned T, const unsigned *d_pos0, bool save_gdp_snaps,
-                                    bool multislot, bool multislot_verify2, bool &skip_next_layer_hc) {
+                                    bool multislot, bool multislot_verify2, bool &skip_next_layer_hc,
+                                    bool local_full_width = false) {
         const std::string p = "blk." + std::to_string(l) + ".";
         const bool has_moe = store.map.count(p + "ffn_up_exps.weight") != 0;
         const bool has_dense_ffn = store.map.count(p + "ffn_up.weight") != 0;
@@ -13163,7 +13174,7 @@ struct NanoRunner {
         if (fuse_wr_rd) skip_ffn_hc = true;
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         const bool is_gdp_l = (gdp_state.count(l) != 0);
-        const bool can_mixer_overlap = can_mixer_overlap_layer(l, T) && has_moe && !has_dense_ffn && fuse_wr_rd;
+        const bool can_mixer_overlap = !local_full_width && can_mixer_overlap_layer(l, T) && has_moe && !has_dense_ffn && fuse_wr_rd;
         Ep2Hooks::SplitExchange mixer_split;
         std::function<void()> finish_mixer_cb;
         if (can_mixer_overlap) {
@@ -13205,8 +13216,8 @@ struct NanoRunner {
             }
         } else
 #endif
-        if (gdp_state.count(l)) gdp_block_batch(l, T, save_gdp_snaps, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2);
-        else if (attn_cache.count(l)) attn_block_batch(l, T, d_pos0, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2);
+        if (gdp_state.count(l)) gdp_block_batch(l, T, save_gdp_snaps, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2, false, local_full_width);
+        else if (attn_cache.count(l)) attn_block_batch(l, T, d_pos0, skip_attn_hc, next_wr, next_gn, next_dst, multislot, multislot_verify2, false, local_full_width);
 
         // Fuse end-of-layer hc_write_add with next layer's hc_read_rmsnorm (pair if next is MoE!)
         const float *nwr0 = nullptr, *ngn0 = nullptr, *nwr1 = nullptr, *ngn1 = nullptr;
@@ -13227,15 +13238,17 @@ struct NanoRunner {
                 skip_next_layer_hc = true;
             }
         }
-        if (has_dense_ffn) dense_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1);
+        if (has_dense_ffn) dense_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, local_full_width);
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         else if (has_moe && mixer_split) {
-            moe_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, &mixer_split, &finish_mixer_cb);
+            moe_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, &mixer_split, &finish_mixer_cb, local_full_width);
             if (!mixer_split.is_done || !mixer_split.is_done())
                 throw std::logic_error("split_allreduce: mixer split exchange did not finish inside moe_ffn_batch");
         }
+        else if (has_moe) moe_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, nullptr, nullptr, local_full_width);
+#else
+        else if (has_moe) moe_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, local_full_width);
 #endif
-        else if (has_moe) moe_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1);
     }
 
     // -----------------------------------------------------------------------
@@ -13396,7 +13409,8 @@ struct NanoRunner {
                 << (tp2_attn ? " tp2_attn" : "")
                 << (tp2_moe ? " tp2_moe" : "")
                 << ", ep_exp_count=" << ep_exp_count << "/" << cfg.experts
-                << "). Load full-width prefill weights alongside TP2 decode slices first.";
+                << "). This is the window_ring foundation awaiting the dual full-width loader PR "
+                << "(load full-width prefill weights alongside TP2 decode slices).";
             throw std::runtime_error(oss.str());
         }
         if (!ep_hooks.host_send || !ep_hooks.host_receive || !ep_hooks.host_abort)
@@ -13409,21 +13423,24 @@ struct NanoRunner {
 
         const auto ws = layers::windows(prompt.size(), window_width);
         bool skip_next_layer_hc = false;
+        unsigned ring_pos0 = 0U;  // Outlives async H2D copy inside ops.run.
         ring::Ops ops;
         ops.run = [&](std::size_t k, const layers::Window &w, std::uint32_t l) {
             (void)k;
             const auto t = static_cast<unsigned>(w.rows);
             if (l == 0U) {
-                const auto pos0 = static_cast<unsigned>(w.start);
+                ring_pos0 = static_cast<unsigned>(w.start);
                 gpu::check(STRIX_GN_API(MemcpyAsync)(pf.d_tok_ids->p, prompt.data() + w.start,
                                                      t * sizeof(unsigned), STRIX_GN_API(MemcpyHostToDevice), stream));
-                gpu::check(STRIX_GN_API(MemcpyAsync)(d_pos.p, &pos0, sizeof(unsigned),
+                gpu::check(STRIX_GN_API(MemcpyAsync)(d_pos.p, &ring_pos0, sizeof(unsigned),
                                                      STRIX_GN_API(MemcpyHostToDevice), stream));
                 embed_batch_device(t);
                 skip_next_layer_hc = false;
             }
-            forward_layer_batch_device(l, t, d_pos.p, false, false, false, skip_next_layer_hc);
+            forward_layer_batch_device(l, t, d_pos.p, false, false, false, skip_next_layer_hc, /*local_full_width=*/true);
             if (l + 1U == cfg.n_layers) head_norm_batch_device(t);
+            // Attribute GPU layer compute to ring::Stats::run_ms rather than save_ms.
+            gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
         };
         ops.bytes = [this](const layers::Window &w, std::uint32_t l) {
             return layer_state_bytes(l, static_cast<unsigned>(w.start), static_cast<unsigned>(w.rows));
@@ -13441,6 +13458,23 @@ struct NanoRunner {
                             [&mux](const std::string &why) { mux.abort(why); }};
         const auto st = ring::prefill(ws, cfg.n_layers, ep_rank, identity, lk, ops);
         mux.close();
+        // Sync final anchor hidden row (x_buf) from the last window's owner to peer so
+        // argmax_single_device scores the exact same position on both ranks.
+        const std::size_t last_w = ws.size() - 1U;
+        std::vector<float> anchor_h(cfg.hidden);
+        if (ep_rank == ring::owner(last_w)) {
+            gpu::check(STRIX_GN_API(MemcpyAsync)(anchor_h.data(), x_buf.p,
+                                                 anchor_h.size() * sizeof(float),
+                                                 STRIX_GN_API(MemcpyDeviceToHost), stream));
+            gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+            ep_hooks.host_send(std::as_bytes(std::span(anchor_h)));
+        } else {
+            ep_hooks.host_receive(std::as_writable_bytes(std::span(anchor_h)));
+            gpu::check(STRIX_GN_API(MemcpyAsync)(x_buf.p, anchor_h.data(),
+                                                 anchor_h.size() * sizeof(float),
+                                                 STRIX_GN_API(MemcpyHostToDevice), stream));
+            gpu::check(STRIX_GN_API(StreamSynchronize)(stream));
+        }
         return st;
     }
 #endif
@@ -14591,10 +14625,17 @@ inline int run_main(int argc, char **argv) {
     unsigned pos = 0;
     const unsigned chunk = runner.prefill_chunk;
     if (pf_window_ring) {
+        if (use_mtp)
+            throw std::invalid_argument("--mtp is not yet supported with STRIX_NANO_PF_WINDOW_RING=1");
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
+        const std::string ring_spec = "nano-ring|L=" + std::to_string(set.cfg.n_layers) +
+                                      "|H=" + std::to_string(set.cfg.hidden) +
+                                      "|E=" + std::to_string(set.cfg.experts) +
+                                      "|skip_idx=" + std::to_string(runner.skip_indexer ? 1 : 0) +
+                                      "|W=" + std::to_string(chunk) +
+                                      "|P=" + std::to_string(prompt.size());
         const std::uint64_t ring_id = strix::pair::layers::fnv(
-            strix::pair::layers::fnv(14695981039346656037ULL,
-                                     "nano-ring|" + std::to_string(set.cfg.n_layers) + "|" + std::to_string(chunk)),
+            strix::pair::layers::fnv(14695981039346656037ULL, ring_spec),
             std::span<const std::uint32_t>(prompt.data(), prompt.size()));
         const auto rs = runner.prefill_window_ring(prompt, chunk, ring_id);
         pos = static_cast<unsigned>(prompt.size());
