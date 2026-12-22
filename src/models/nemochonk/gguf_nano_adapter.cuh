@@ -10121,7 +10121,7 @@ struct NanoRunner {
                       << " MiB UMA, single-pass, graph-safe)\n";
             return;
         }
-        if (ep_world > 1U) {
+        if (ep_world > 1U && !window_ring_mode) {
             std::cout << "LM head: TP2 " << (out_w.dtype == GgmlType::BF16 ? "BF16" : "raw")
                       << " argmax over " << ep_vocab_count << " local rows ("
                       << std::fixed << std::setprecision(1)
@@ -13409,8 +13409,7 @@ struct NanoRunner {
 
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
     // Opt-in wavefront prefill binding over strix::pair::ring::prefill + LinkMux.
-    // Refuses cleanly if full-width weights are not resident on this rank (today's EP2 loader
-    // shards experts/output and shard_dense_tp2() slices dense/GDP/attn weights in-place).
+    // Requires full-width weights resident on both ranks (enabled automatically by window_ring_mode).
     strix::pair::ring::Stats prefill_window_ring(const std::vector<unsigned> &prompt, unsigned window_width,
                                                  std::uint64_t identity) {
         namespace layers = strix::pair::layers;
@@ -13426,9 +13425,7 @@ struct NanoRunner {
                 << (tp2_gdp ? " tp2_gdp" : "")
                 << (tp2_attn ? " tp2_attn" : "")
                 << (tp2_moe ? " tp2_moe" : "")
-                << ", ep_exp_count=" << ep_exp_count << "/" << cfg.experts
-                << "). This is the window_ring foundation awaiting the dual full-width loader PR "
-                << "(load full-width prefill weights alongside TP2 decode slices).";
+                << ", ep_exp_count=" << ep_exp_count << "/" << cfg.experts << ").";
             throw std::runtime_error(oss.str());
         }
         if (!ep_hooks.host_send || !ep_hooks.host_receive || !ep_hooks.host_abort)
@@ -14459,7 +14456,7 @@ inline int run_main(int argc, char **argv) {
     if (pf_window_ring) {
         if (eff_ep_world != 2U)
             throw std::runtime_error("STRIX_NANO_PF_WINDOW_RING=1 requires a HIP EP2 build (--ep2-world 2)");
-        if (!mtp_path.empty() && mtp_draft > 0U)
+        if (!mtp_path.empty())
             throw std::invalid_argument("--mtp is not yet supported with STRIX_NANO_PF_WINDOW_RING=1");
 #if !defined(__HIPCC__) || !defined(STRIX_ROW_EP2)
         throw std::runtime_error("STRIX_NANO_PF_WINDOW_RING=1 requires a HIP EP2 build (--ep2-world 2)");
@@ -14750,13 +14747,17 @@ inline int run_main(int argc, char **argv) {
     auto p0 = Clock::now();
     unsigned pos = 0;
     const unsigned chunk = runner.prefill_chunk;
-    if (pf_window_ring) {
+    if (pf_window_ring && prompt.size() > chunk) {
         if (use_mtp)
             throw std::invalid_argument("--mtp is not yet supported with STRIX_NANO_PF_WINDOW_RING=1");
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         const std::string ring_spec = "nano-ring|L=" + std::to_string(set.cfg.n_layers) +
                                       "|H=" + std::to_string(set.cfg.hidden) +
                                       "|E=" + std::to_string(set.cfg.experts) +
+                                      "|prof=" + profile +
+                                      "|dfmt=" + dense_fmt_name(dense_fmt) +
+                                      "|hfmt=" + head_fmt_name(head_fmt) +
+                                      "|split_kv=" + std::to_string(runner.split_kv_enabled ? 1 : 0) +
                                       "|skip_idx=" + std::to_string(runner.skip_indexer ? 1 : 0) +
                                       "|W=" + std::to_string(chunk) +
                                       "|P=" + std::to_string(prompt.size());
@@ -14958,7 +14959,7 @@ inline int run_main(int argc, char **argv) {
                 runner.prof_begin_decode_step();
                 runner.mtp_round_body(K, mtp_h_first);
                 runner.prof_end_decode_step();
-            } else if (use_graph && (runner.ep_world == 1U || runner.window_ring_mode)) {
+            } else if (use_graph && runner.ep_world == 1U) {
                 if (profile_decode && mtp_rounds >= 18 && mtp_rounds < 34) {
                     runner.ensure_dev_events();
                     gpu::check(STRIX_GN_API(EventRecord)(runner.dev_ev[0], runner.stream));
