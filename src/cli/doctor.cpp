@@ -206,9 +206,11 @@ std::string doctor(const DoctorProbes& probes, const support::Matrix& matrix, bo
     auto kfd = probes.node("/dev/kfd");
     auto dri = probes.node("/dev/dri");
     const bool hip_nodes_open = kfd.status == Status::ok && dri.status == Status::ok;
+    const bool hip_nodes_failed = kfd.status == Status::fail || dri.status == Status::fail;
     std::vector<Check> checks{probes.os(), probes.cpu(), probes.ram(), std::move(kfd), std::move(dri)};
     std::string candidates;
     bool recommended = false;
+    bool cuda_loaded = false;
     const auto platform = probes.platform();
     const auto os = platform_name(platform);
     const auto append = [&](const std::string& detail) {
@@ -247,7 +249,10 @@ std::string doctor(const DoctorProbes& probes, const support::Matrix& matrix, bo
     match_rows("cpu");
     for (const auto backend : backends) {
         auto runtime = probes.runtime(backend);
-        if (runtime.status == Status::ok) match_rows(backend);
+        if (runtime.status == Status::ok) {
+            if (backend == "cuda") cuda_loaded = true;
+            match_rows(backend);
+        }
         checks.push_back(std::move(runtime));
     }
     for (const auto component : components) checks.push_back(probes.component(component));
@@ -259,7 +264,15 @@ std::string doctor(const DoctorProbes& probes, const support::Matrix& matrix, bo
         if (json) rows.push(Json::Object{{"name", check.name}, {"status", status_name(check.status)}, {"detail", check.detail}});
         else output += check.name + " [" + std::string(status_name(check.status)) + "] " + check.detail + '\n';
     }
-    return json ? Json(Json::Object{{"checks", rows}}).dump() + '\n' : output;
+    if (json) return Json(Json::Object{{"checks", rows}}).dump() + '\n';
+    const std::string_view next_step =
+        (platform == Platform::linux_host && !hip_nodes_open && hip_nodes_failed)
+            ? "check /dev/kfd and /dev/dri permissions (groups render, video), then re-run strix doctor"
+        : recommended ? "strix devices"
+        : cuda_loaded ? "strix devices init"
+        : "strix support";
+    output += "next: " + std::string(next_step) + '\n';
+    return output;
 }
 
 fs::path data_directory(const fs::path& bin) {
