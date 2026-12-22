@@ -673,16 +673,23 @@ struct DeviceDistRank::Impl {
     // RX on s, so only the request's tiles are valid for the sparse walk.
     template <class Local>
     void exchange_pruned(SparseWire& w, int par, unsigned layer, std::uint64_t id, const attn::KeyBlock& local,
-                         const attn::Partials& p, DeviceRunResult& result, Local run_local) {
+                         const attn::Partials& p, DeviceRunResult& result, Local run_local, bool i4_wire = false) {
         const int j = 1 - par;
         last_started = layer;
         bool ran = false;
         for (const auto& frame : w.request.frames) {
+            const std::size_t header = (i4_wire && !frame.first)
+                ? std::max(w.g.block[w.own].result_bytes(), w.g.block[w.peer].result_bytes()) : 0U;
+            const std::size_t tx_prefix = (i4_wire && !frame.first) ? w.g.block[w.peer].result_bytes() : 0U;
+            const std::size_t rx_prefix = (i4_wire && !frame.first) ? w.g.block[w.own].result_bytes() : 0U;
+            const std::size_t tile_bf16_bytes = i4_wire ? (std::max(frame.tx, frame.rx) * wire::tile_bytes) : 0U;
+            const std::size_t wire_tiles = (i4_wire && tile_bf16_bytes) ? kv_wire_bytes(tile_bf16_bytes, KvFmt::i4) : 0U;
+            const std::size_t wire_bytes = i4_wire ? (header + wire_tiles) : frame.bytes;
             std::byte* mapped = nullptr;
             if (result.coherent_kv) {
                 // A short final frame may use a different direct route.
-                mapped = static_cast<std::byte*>(comm->send_staging(frame.bytes));
-                if (!comm->agree_exchange(mapped != nullptr, frame.bytes, comm->max_bytes(),
+                mapped = static_cast<std::byte*>(comm->send_staging(wire_bytes));
+                if (!comm->agree_exchange(mapped != nullptr, wire_bytes, comm->max_bytes(),
                         {static_cast<unsigned>(strix::dist::TagKind::control), 0xAFU, id})) mapped = nullptr;
                 ++result.sparse_wire_bytes;
             }
@@ -690,12 +697,30 @@ struct DeviceDistRank::Impl {
                 wait_tx(j);
                 packed_tx[j] = true;
             }
-            w.pack(sp, frame, local, mapped ? mapped : tx[j].as<std::byte>(), p.bound_rows, s);
+            if (i4_wire) {
+                kv_loc_bf16.reserve(std::max(frame.bytes, tx_prefix + tile_bf16_bytes));
+                kv_rx_bf16.reserve(std::max(frame.bytes, rx_prefix + tile_bf16_bytes));
+                w.pack(sp, frame, local, kv_loc_bf16.as<std::byte>(), p.bound_rows, s);
+                std::byte* wire_tx = mapped ? mapped : tx[j].as<std::byte>();
+                if (tx_prefix)
+                    ck(hipMemcpyAsync(wire_tx, kv_loc_bf16.as<std::byte>(), tx_prefix, hipMemcpyDeviceToDevice, s), "wire i4 prefix");
+                if (header > tx_prefix)
+                    ck(hipMemsetAsync(wire_tx + tx_prefix, 0, header - tx_prefix, s), "wire i4 prefix pad");
+                if (tile_bf16_bytes) {
+                    if (frame.bytes < tx_prefix + tile_bf16_bytes)
+                        ck(hipMemsetAsync(kv_loc_bf16.as<std::byte>() + frame.bytes, 0, (tx_prefix + tile_bf16_bytes) - frame.bytes, s),
+                           "wire i4 tile pad");
+                    launch_pack_kv(KvFmt::i4, reinterpret_cast<const std::uint16_t*>(kv_loc_bf16.as<std::byte>() + tx_prefix),
+                                   reinterpret_cast<std::uint8_t*>(wire_tx + header), tile_bf16_bytes, s);
+                }
+            } else {
+                w.pack(sp, frame, local, mapped ? mapped : tx[j].as<std::byte>(), p.bound_rows, s);
+            }
             const strix::dist::Tag message{static_cast<unsigned>(strix::dist::TagKind::raw_slots),
                 0xC0000000U | static_cast<unsigned>(frame.first), id};
             in_flight = true;
-            if (mapped) comm->start_staged(s, frame.bytes, message);
-            else src_pending[j] = comm->start_async(s, tx[j].as<void>(), rx[j].as<void>(), frame.bytes, message,
+            if (mapped) comm->start_staged(s, wire_bytes, message);
+            else src_pending[j] = comm->start_async(s, tx[j].as<void>(), rx[j].as<void>(), wire_bytes, message,
                                                      last_use[j], source_free[j]);
             if (!ran) {
                 run_local();
@@ -710,8 +735,17 @@ struct DeviceDistRank::Impl {
             }
             result.timing[layer].finish_host_ms += std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t0).count();
-            result.sparse_wire_bytes += frame.bytes;
-            w.unpack(sp, frame, payload, rx[par].as<void>(), p, s);
+            result.sparse_wire_bytes += wire_bytes;
+            if (i4_wire) {
+                if (rx_prefix)
+                    ck(hipMemcpyAsync(kv_rx_bf16.as<std::byte>(), payload, rx_prefix, hipMemcpyDeviceToDevice, s), "wire i4 rx prefix");
+                if (tile_bf16_bytes)
+                    launch_unpack_kv(KvFmt::i4, reinterpret_cast<const std::uint8_t*>(payload + header),
+                                     reinterpret_cast<std::uint16_t*>(kv_rx_bf16.as<std::byte>() + rx_prefix), tile_bf16_bytes, s);
+                w.unpack(sp, frame, kv_rx_bf16.as<std::byte>(), rx[par].as<void>(), p, s);
+            } else {
+                w.unpack(sp, frame, payload, rx[par].as<void>(), p, s);
+            }
             if (mapped) {
                 comm->release_staged(s);
                 in_flight = false;
@@ -894,13 +928,28 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
         ? (mx * (100U - opt.pair_split_tail_pct) / 100U) / 64U * 64U : 0U;
     bool dense_all = true;
     for (std::uint32_t i = 0; i < nblocks; ++i) dense_all = dense_all && !M.blocks[i].dense_bf16;
+    static const bool allow_i4_split = [] {
+        const char* raw = strix::envcfg::lookup_unrecorded("STRIX_H3_I4_SPLIT_TAIL");
+        return raw && raw[0] == '1' && raw[1] == '\0';
+    }();
+    static const bool allow_i4_prune = [] {
+        const char* raw = strix::envcfg::lookup_unrecorded("STRIX_H3_I4_PRUNE");
+        return raw && raw[0] == '1' && raw[1] == '\0';
+    }();
+    const bool split_kv_ok = opt.kv_fmt == KvFmt::bf16 || (allow_i4_split && opt.kv_fmt == KvFmt::i4);
     const bool use_split = nblocks && role.world == 2U && split_a >= 64U && split_a + 64U <= std::min(sp.rows(0), sp.rows(1)) && dense_all &&
-        !sparse_fw && !fbc_on && !turbo && !opt.hashes && opt.inject == Inject::none && opt.kv_fmt == KvFmt::bf16;
+        !sparse_fw && !fbc_on && !turbo && !opt.hashes && opt.inject == Inject::none && split_kv_ok;
+    const bool split_i4 = use_split && opt.kv_fmt == KvFmt::i4;
+    const bool i4_prune = role.world == 2U && !use_split && opt.prune_sparse_kv && allow_i4_prune && opt.kv_fmt == KvFmt::i4;
     const bool use_quant_kv = role.world == 2U && !use_split && opt.kv_fmt != KvFmt::bf16 && !opt.prune_sparse_kv;
     const std::size_t kv_bytes_wire = use_quant_kv ? kv_wire_bytes(sp.message_bytes(), opt.kv_fmt) : sp.message_bytes();
     if (use_quant_kv) {
         I.kv_loc_bf16.reserve(sp.message_bytes());
         I.kv_rx_bf16.reserve(sp.message_bytes());
+    }
+    if (split_i4) {
+        I.kv_loc_bf16.reserve(2U * sp.message_bytes());
+        I.kv_rx_bf16.reserve(2U * sp.message_bytes());
     }
     if (role.world == 2U && opt.coherent_kv && !use_split) {
         res.coherent_kv = I.comm->agree_exchange(I.comm->send_staging(kv_bytes_wire) != nullptr, kv_bytes_wire, I.comm->max_bytes(),
@@ -910,7 +959,14 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
         I.ensure_split();
         const std::uint32_t a = split_a, np = sp.rows(role.peer_block());
         const unsigned own = role.block(), peer = role.peer_block();
-        const std::size_t head_bytes = std::size_t{2U * a} * kInner * 2U, tail_bytes = std::size_t{2U * (mx - a)} * kInner * 2U;
+        const std::size_t head_bf16_bytes = std::size_t{2U * a} * kInner * 2U, tail_bf16_bytes = std::size_t{2U * (mx - a)} * kInner * 2U;
+        const std::size_t head_bytes = split_i4 ? kv_wire_bytes(head_bf16_bytes, KvFmt::i4) : head_bf16_bytes;
+        const std::size_t tail_bytes = split_i4 ? kv_wire_bytes(tail_bf16_bytes, KvFmt::i4) : tail_bf16_bytes;
+        if (head_bytes + tail_bytes > sp.message_bytes())
+            throw std::logic_error("h3 dist: split wire message exceeds buffer capacity");
+        // Double-buffered BF16 staging slices used only when split_i4 is enabled.
+        auto loc_bf16 = [&](int j) { return I.kv_loc_bf16.as<std::uint16_t>() + std::size_t(j) * (sp.message_bytes() / 2U); };
+        auto rx_bf16 = [&](int j) { return I.kv_rx_bf16.as<std::uint16_t>() + std::size_t(j) * (sp.message_bytes() / 2U); };
         // start_async reports the host chunk pipeline actually taken.
         // A direct route or a message at/below the chunk size returns false.
         unsigned pipeline_heads = 0, pipeline_tails = 0;
@@ -923,7 +979,16 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
             mods[0][j] = mod[j];
             mods[1][j] = d_mod_next[j].as<std::uint16_t>();
         }
-        auto kmsg = [&](const Buf& b) { return b.as<std::uint16_t>() + std::size_t{a} * kInner; };
+        auto kmsg_ptr = [&](std::uint16_t* base) { return base + std::size_t{a} * kInner; };
+        auto tx_stage = [&](int j) { return split_i4 ? loc_bf16(j) : I.tx[j].as<std::uint16_t>(); };
+        auto rx_stage = [&](int j) { return split_i4 ? rx_bf16(j) : I.rx[j].as<std::uint16_t>(); };
+        auto pack_split_part = [&](int j, int part) {
+            if (!split_i4) return;
+            if (part == 0)
+                launch_pack_kv(KvFmt::i4, loc_bf16(j), I.tx[j].as<std::uint8_t>(), head_bf16_bytes, s);
+            else
+                launch_pack_kv(KvFmt::i4, loc_bf16(j) + head_bf16_bytes / 2U, I.tx[j].as<std::uint8_t>() + head_bytes, tail_bf16_bytes, s);
+        };
         auto adaln = [&](std::uint32_t i) {
             const auto& W = M.blocks[i];
             rec(i, 0);
@@ -943,14 +1008,15 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
             gemm::linear(h + std::size_t{r} * kHidden, kHidden, m, W.qkv, I.ws, qkv + std::size_t{r} * 3U * kInner, 3U * kInner, s);
             pm(kpQkv);
             I.wait_part(j, part);
-            std::uint16_t* tx = I.tx[j].as<std::uint16_t>();
+            std::uint16_t* tx = tx_stage(j);
             const std::uint16_t* src = qkv + std::size_t{r} * 3U * kInner;
             block::gpu::launch_qk_norm_rope(src, m, W.qn.as<std::uint16_t>(), W.kn.as<std::uint16_t>(), rc + std::size_t{r} * 48U,
-                rs + std::size_t{r} * 48U, kNormEps, I.q.as<std::uint16_t>() + std::size_t{r} * kInner, kmsg(I.tx[j]) + std::size_t{r} * kInner, sv);
+                rs + std::size_t{r} * 48U, kNormEps, I.q.as<std::uint16_t>() + std::size_t{r} * kInner, kmsg_ptr(tx) + std::size_t{r} * kInner, sv);
             attn::launch_transpose_v(src + 2U * kInner, kHeadDim, 3U * kInner, m, kHeads, vto + r, kHeadDim * I.pitch, I.pitch, sv);
             std::uint16_t* vdst = part == 0 ? tx + std::size_t{r} * kInner : tx + (std::size_t{a} + mx + (r - a)) * kInner;
             ck(hipMemcpy2DAsync(vdst, std::size_t{kInner} * 2U, src + 2U * kInner, std::size_t{3U * kInner} * 2U, std::size_t{kInner} * 2U, m,
                 hipMemcpyDeviceToDevice, s), "v rows");
+            pack_split_part(j, part);
             pm(kpRope);
         };
         // out projection + gate + norm2 + MLP + gate of rows [r, r + m) of block i (attention output in ao)
@@ -982,10 +1048,10 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
             const int j = static_cast<int>(i & 1U);
             unsigned* nb_i = I.norms.as<unsigned>() + std::size_t{i} * kAdmitPerBlock;
             launch_max_norm(I.q.as<std::uint16_t>(), std::uint64_t{n} * kHeads, nb_i, s);
-            launch_max_norm(kmsg(I.tx[j]), std::uint64_t{n} * kHeads, nb_i + 1, s);
+            launch_max_norm(kmsg_ptr(tx_stage(j)), std::uint64_t{n} * kHeads, nb_i + 1, s);
             launch_max_abs_v(qkv, n, nb_i + 2, s);
             pm(kpScans);
-            const attn::KeyBlock kb_own = I.key_block(kmsg(I.tx[j]), vto, n);
+            const attn::KeyBlock kb_own = I.key_block(kmsg_ptr(tx_stage(j)), vto, n);
             attn::launch_partials(Q, &kb_own, 1, P, own, sv);
             rec(i, 2);
             pm(kpAttnLocal);
@@ -996,11 +1062,15 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
             ck(hipStreamWaitEvent(s, I.ev_rx, 0), "rx wait");
             rec(i, 3);
             pm(kpExchWait);
-            const std::uint16_t* rxm = I.rx[j].as<std::uint16_t>();
+            if (split_i4) {
+                launch_unpack_kv(KvFmt::i4, I.rx[j].as<std::uint8_t>(), rx_bf16(j), head_bf16_bytes, s);
+                launch_unpack_kv(KvFmt::i4, I.rx[j].as<std::uint8_t>() + head_bytes, rx_bf16(j) + head_bf16_bytes / 2U, tail_bf16_bytes, s);
+            }
+            const std::uint16_t* rxm = rx_stage(j);
             attn::launch_transpose_v(rxm, kHeadDim, kInner, std::min(a, np), kHeads, vtp, kHeadDim * I.pitch, I.pitch, sv);
             if (np > a)
                 attn::launch_transpose_v(rxm + (std::size_t{a} + mx) * kInner, kHeadDim, kInner, np - a, kHeads, vtp + a, kHeadDim * I.pitch, I.pitch, sv);
-            const attn::KeyBlock kb_peer = I.key_block(kmsg(I.rx[j]), vtp, np);
+            const attn::KeyBlock kb_peer = I.key_block(kmsg_ptr(rx_stage(j)), vtp, np);
             attn::launch_partials(Q, &kb_peer, 1, P, peer, sv);
             ck(hipEventRecord(I.last_use[j], s), "rx last use");  // the H2D of block i + 2 into RX[j] waits on it
             attn::launch_merge(P, 2, attn::Output{ao, nullptr, kInner}, sv);
@@ -1041,6 +1111,7 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
             }
         }
         res.comm_stats = "split_bytes=" + std::to_string(head_bytes) + "/" + std::to_string(tail_bytes) +
+            (split_i4 ? " kv=i4" : " kv=bf16") +
             " host_pipeline=" + std::to_string(pipeline_heads) + "/" + std::to_string(pipeline_tails) +
             " blocks=" + std::to_string(nblocks) + " ";
     };
@@ -1240,7 +1311,7 @@ DeviceRunResult DeviceDistRank::run_blocks(const ForwardTables& t, std::uint32_t
                 if (prune) {
                     peer_lut = prepare_lut(peer);
                     prune->plan(*I.comm, A->lut[peer].mask.as<unsigned>(), sparse_id, s, res);
-                    I.exchange_pruned(*prune, par, i, sparse_id, kb_own, P, res, run_local);
+                    I.exchange_pruned(*prune, par, i, sparse_id, kb_own, P, res, run_local, i4_prune);
                     remote = I.msg_k(I.rx[par]);
                 } else {
                     run_local();

@@ -100,12 +100,22 @@ struct GpuDecoder::Dev {
     std::tuple<int, int, int> rope_uploaded{0, 0, 0};  // skip H2D re-upload across identical-shape tiles
     hipStream_t st = nullptr;
     hipEvent_t ev[4] = {};
+    // Opt-in STRIX_H3_VAE_PIPELINED=1: double-buffered pinned D2H staging for tiled image decodes.
+    std::uint16_t* pinned_rows[2] = {nullptr, nullptr};
+    hipEvent_t d2h_done[2] = {};
+    bool d2h_pending[2] = {false, false};
+    std::size_t pinned_cap = 0;
+    unsigned pipe_slot = 0;
     std::vector<void*> owned;
 
     ~Dev() {
         (void)hipDeviceSynchronize();
         for (void* p : owned) (void)hipFree(p);
         for (auto& e : ev) if (e) (void)hipEventDestroy(e);
+        for (int i = 0; i < 2; ++i) {
+            if (d2h_done[i]) (void)hipEventDestroy(d2h_done[i]);
+            if (pinned_rows[i]) (void)hipHostFree(pinned_rows[i]);
+        }
         if (st) (void)hipStreamDestroy(st);
     }
     _Float16* alloc(std::size_t halves) {
@@ -266,9 +276,42 @@ H16 GpuDecoder::decode_call(const H16& dec_in, int nt, int ny, int nx, CallTimin
     const unsigned projection = image_ ? 768U : kProj;
     gpu::gemm(d_->a, kDim, d_->proj.w, d_->proj.b, d_->proj_out, projection, P, projection, kDim, st);
     if (timing) ck(hipEventRecord(d_->ev[3], st), "ev");
-    H16 rows(std::size_t(P) * projection);
-    ck(hipMemcpyAsync(rows.data(), d_->proj_out, rows.size() * 2, hipMemcpyDeviceToHost, st), "proj rows");
-    ck(hipStreamSynchronize(st), "sync");
+    static const bool vae_pipelined = [] {
+        const char* raw = strix::envcfg::lookup_unrecorded("STRIX_H3_VAE_PIPELINED");
+        return raw && raw[0] == '1' && raw[1] == '\0';
+    }();
+    const std::size_t row_elems = std::size_t(P) * projection;
+    H16 rows;
+    if (vae_pipelined && !h_out) {
+        if (d_->pinned_cap < row_elems) {
+            const std::size_t cap = std::size_t(Dev::kMaxP) * std::max<std::size_t>(projection, kProj);
+            for (int i = 0; i < 2; ++i) {
+                if (!d_->d2h_done[i]) ck(hipEventCreateWithFlags(&d_->d2h_done[i], hipEventDisableTiming), "d2h event");
+                if (d_->pinned_rows[i]) { (void)hipHostFree(d_->pinned_rows[i]); d_->pinned_rows[i] = nullptr; }
+                void* hp = nullptr;
+                ck(hipHostMalloc(&hp, cap * sizeof(std::uint16_t), hipHostMallocDefault), "pinned rows");
+                d_->pinned_rows[i] = static_cast<std::uint16_t*>(hp);
+                d_->d2h_pending[i] = false;
+            }
+            d_->pinned_cap = cap;
+        }
+        const unsigned slot = d_->pipe_slot & 1U;
+        d_->pipe_slot ^= 1U;
+        if (d_->d2h_pending[slot]) {
+            ck(hipEventSynchronize(d_->d2h_done[slot]), "d2h wait prev");
+            d_->d2h_pending[slot] = false;
+        }
+        ck(hipMemcpyAsync(d_->pinned_rows[slot], d_->proj_out, row_elems * 2, hipMemcpyDeviceToHost, st), "proj rows pinned");
+        ck(hipEventRecord(d_->d2h_done[slot], st), "d2h record");
+        d_->d2h_pending[slot] = true;
+        ck(hipEventSynchronize(d_->d2h_done[slot]), "d2h wait");
+        d_->d2h_pending[slot] = false;
+        rows.assign(d_->pinned_rows[slot], d_->pinned_rows[slot] + row_elems);
+    } else {
+        rows.resize(row_elems);
+        ck(hipMemcpyAsync(rows.data(), d_->proj_out, rows.size() * 2, hipMemcpyDeviceToHost, st), "proj rows");
+        ck(hipStreamSynchronize(st), "sync");
+    }
     H16 out;
     if (rows_out) *rows_out = std::move(rows);  // caller unpatchifies (off the GPU's critical path)
     else out = image_ ? precision::unpatchify<half_bits>(rows, nt, ny, nx, 1) : unpatchify(rows, nt, ny, nx);
