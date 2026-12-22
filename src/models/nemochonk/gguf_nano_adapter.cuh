@@ -10137,15 +10137,16 @@ struct NanoRunner {
             return;
         }
         if (out_w.dtype != GgmlType::BF16 && out_w.dtype != GgmlType::Q8_0) return;
+        const unsigned screen_lanes = std::max(4U, concurrency);
         screened_head = std::make_unique<NanoScreenedHead>(
-            out_w.dev->p, out_w.dtype, cfg.vocab, cfg.hidden, bits, 4U, stream);
+            out_w.dev->p, out_w.dtype, cfg.vocab, cfg.hidden, bits, screen_lanes, stream);
         if (!screened_head->usable()) {
             std::cerr << "WARNING: hip_screened_head(" << bits << "-bit) unavailable; falling back to full head (BF16 only)\n";
             screened_head.reset();
             screen_bits = 0;
             return;
         }
-        d_screen_replies = std::make_unique<gpu::Buffer<HipGreedyRowsReply>>(4);
+        d_screen_replies = std::make_unique<gpu::Buffer<HipGreedyRowsReply>>(screen_lanes);
         std::cout << "Screened LM head: " << bits << "-bit exact identity over "
                   << (out_w.dtype == GgmlType::Q8_0 ? "Q8_0" : "BF16") << " ("
                   << std::fixed << std::setprecision(1)
@@ -12287,9 +12288,11 @@ struct NanoRunner {
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
                        , Ep2Hooks::SplitExchange *mixer_split = nullptr,
                        const std::function<void()> *finish_mixer_cb = nullptr,
-                       bool local_full_width = false
+                       bool local_full_width = false,
+                       bool multislot = false
 #else
-                       , bool local_full_width = false
+                       , bool local_full_width = false,
+                       bool multislot = false
 #endif
                        ) {
         const std::string p = "blk." + std::to_string(l) + ".";
@@ -12970,7 +12973,7 @@ struct NanoRunner {
                         dn_exps.dev->p, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p,
                         pf.moe_act->p, pf.moe_slots->p, INTER, cfg.latent);
                 }
-            } else if (T >= 2 && T <= 8 && total_slots <= 128U) {
+            } else if (multislot && T >= 2 && T <= 8 && total_slots <= 128U) {
                 strix::hip::core::nano_slot::moe_dedup_slots128_kernel<<<1, 1, 0, stream>>>(
                     pf.moe_ids->p, total_slots, pf.d_uniq_eid->p, pf.d_uniq_mask->p, pf.d_uniq_count->p);
                 if (up_exps.dtype == GgmlType::MXFP4_SOA) {
@@ -13330,13 +13333,13 @@ struct NanoRunner {
         if (has_dense_ffn) dense_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, local_full_width);
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         else if (has_moe && mixer_split) {
-            moe_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, &mixer_split, &finish_mixer_cb, local_full_width);
+            moe_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, &mixer_split, &finish_mixer_cb, local_full_width, multislot);
             if (!mixer_split.is_done || !mixer_split.is_done())
                 throw std::logic_error("split_allreduce: mixer split exchange did not finish inside moe_ffn_batch");
         }
-        else if (has_moe) moe_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, nullptr, nullptr, local_full_width);
+        else if (has_moe) moe_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, nullptr, nullptr, local_full_width, multislot);
 #else
-        else if (has_moe) moe_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, local_full_width);
+        else if (has_moe) moe_ffn_batch(l, T, skip_ffn_hc, nwr0, ngn0, ndst0, nwr1, ngn1, ndst1, local_full_width, multislot);
 #endif
     }
 
