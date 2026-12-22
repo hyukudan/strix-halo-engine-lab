@@ -532,6 +532,13 @@ profile::Resolution profile_resolution(const Lookup& env, std::optional<unsigned
     };
     // Product profile: '--profile NAME' of rank and serve, exported by print_or_apply() (one value for both apps).
     auto resolution = resolve_startup_profile(env, settings, true);
+    if (const auto wire = decode_wire(env); wire.format == xport::ExchangeFormat::i8b64) {
+        const char* raw = env(kDecodeWire.env.data());
+        if (raw == nullptr || *raw == '\0') {
+            for (auto& e : resolution.entries)
+                if (e.lever != nullptr && e.lever->env == kDecodeWire.env) e.value = "i8b64";
+        }
+    }
     resolution.decision_regime = profile::decline_regime("prefill", 0, 0, {}, rank);
     for (const auto& row : p.declines) resolution.add_decline(row);
     return resolution;

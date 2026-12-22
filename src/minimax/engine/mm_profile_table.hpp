@@ -132,7 +132,7 @@ inline constexpr std::array<strix::profile::Lever, 14> profile_table{{
                "KL 0.0042, top-1 0.9971, dNLL -0.0035, flip ratio 0.21; free arm PASS under null floor); C1 +15.0%, C8 +3.3%",
      .native_option = true,
      .provisional = {}, .omit_builtin_fingerprint = true, .same_bits = {},
-     .identity = {{{"0", "v1"}, {"1", "minimax-decode-xjoin-bf16-rne-v1"}}}},
+     .identity = {{{"0", "v1"}, {"1", "minimax-decode-xjoin-bf16-rne-v1"}, {"i8b64", "minimax-decode-xjoin-i8b64-maxabs-v1"}}}},
     // Decode only (rows <= 8): attention q/k/v/o and the head slice read as Strix pack SP4 rows (fixed table) through the
     // shared small-M SP4 launch, transcoded from the EXL3 tensors by strix-lowbit-calib-pack (a pack file next to the
     // model, pinned identity, absent or different = declines to the trellis incumbent with a receipt line). Prefill and

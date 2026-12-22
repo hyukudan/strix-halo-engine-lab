@@ -99,15 +99,19 @@ struct PrefillPolicy {
     bool bundle_column = false;                    // the product profile's column applies the bundle members
     bool bundle_from_profile = false;              // ... and the switch is unset: the word selected the bundle
     // STRIX_TP2_EXCHANGE_FMT (shared trait, xport/exchange_format.hpp): an explicit f16 = named FAST policy
-    // tp2-xchg-f16-v0 (throws under STRIX_MM_BASELINE=1); default f32 in every profile (the FAST bundle does not select it).
+    // tp2-xchg-f16-v0 (throws under STRIX_MM_BASELINE=1); default f32 under EXACT/quality/standard/baseline, bf16 under
+    // --profile fast and i8b64 under --profile turbo when the packed prefill route is eligible (STRIX_MM_PFX=on,
+    // STRIX_MM_SERVE_PFX not 0; STRIX_TP2_WIRE_INT8=0 drops turbo back to bf16).
     strix::xport::ExchangeFormat exchange_fmt = strix::xport::ExchangeFormat::f32;
     std::string exchange_fmt_reason;
 };
 // STRIX_MINIMAX_XPORT_FMT (xport/pair_exchange_adapter.hpp, the per-engine switch of the shared pair adapter): the wire
 // format of the TP2 prefill joins (the attention and the MoE partial of every layer), f32 | bf16 | i8b64 | i4b64,
-// default f32. It selects the format the packed prefill route already runs, so a value has the policy, the cache
-// identity and the rank fingerprint of the same value of STRIX_TP2_EXCHANGE_FMT (same kernels, same bits). bf16 needs
-// --profile fast or turbo, the block formats turbo; a baseline refuses both.
+// default f32 under EXACT/quality/standard/baseline, bf16 under --profile fast and i8b64 under --profile turbo (when
+// PFX is eligible; STRIX_TP2_WIRE_INT8=0 drops turbo back to bf16). It selects the format the packed prefill route
+// already runs, so a value has the policy, the cache identity and the rank fingerprint of the same value of
+// STRIX_TP2_EXCHANGE_FMT (same kernels, same bits). bf16 needs --profile fast or turbo, the block formats turbo; a
+// baseline refuses both.
 inline constexpr strix::xport::PairWireBinding kPrefillWire{
     .engine = "minimax", .env = "STRIX_MINIMAX_XPORT_FMT", .formats = strix::xport::kPairJoinFormats};
 // STRIX_MM_DECODE_WIRE_BF16 = 0 | 1 (unset: bf16 under --profile fast, i8b64 under --profile turbo, else f32;

@@ -254,6 +254,11 @@ Engine::Impl::Impl(Options o, dist::Communicator& c, const pair::TpBinding* stag
     const char* pid = ::strix::levers::raw("STRIX_MM_PREFILL_IDENTITY");
     bind_decode_join(defaults::decode_wire(strix::envcfg::text).format);
     fp32_prefill = route::fp32_profile(pid);
+    {
+        const auto tier = defaults::profile_resolution(strix::envcfg::text).profile;
+        wide_batched_decode_allowed = !defaults::baseline(strix::envcfg::text) &&
+                                      (tier == strix::profile::Name::fast || tier == strix::profile::Name::turbo);
+    }
     if (fp32_prefill && (!linears_loaded || !moe_opt)) throw std::invalid_argument("STRIX_MM_PREFILL_IDENTITY=fp32 needs STRIX_MM_LINEARS and STRIX_MM_MOE on");
     // FAST_I4 is opt-in and lossy: EXL3 stays resident, with per-layer conversion into two
     // reusable IU4 buffers during prefill. Decode, including MTP, always reads EXL3.
