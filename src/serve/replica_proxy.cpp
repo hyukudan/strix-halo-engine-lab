@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdint>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 
 namespace strix::serve {
@@ -502,10 +503,78 @@ Json ReplicaProxy::status() const {
     return out;
 }
 
+std::string ReplicaProxy::metrics() const {
+    const auto prom_label = [](std::string_view v) {
+        std::string out;
+        out.reserve(v.size());
+        for (const char c : v) {
+            if (c == '\\' || c == '"') { out.push_back('\\'); out.push_back(c); }
+            else if (c == '\n') out += "\\n";
+            else out.push_back(c);
+        }
+        return out;
+    };
+    const std::lock_guard lock(mutex_);
+    std::uint64_t healthy = 0;
+    for (const auto& s : states_) healthy += s.healthy ? 1U : 0U;
+    std::ostringstream m;
+    const auto metric = [&](const char* name, const char* help, const char* type, auto value) {
+        m << "# HELP " << name << ' ' << help << "\n# TYPE " << name << ' ' << type << '\n' << name << ' ' << value << '\n';
+    };
+    metric("strix_router_replicas", "Configured replica count.", "gauge", states_.size());
+    metric("strix_router_replicas_healthy", "Healthy replica count.", "gauge", healthy);
+    metric("strix_router_status_sweeps_total", "Completed replica status refresh sweeps.", "counter", status_sweep_);
+    metric("strix_router_queue_waiting", "Requests currently queued waiting for a replica slot.", "gauge",
+           static_cast<std::uint64_t>(queue_.queued()));
+    metric("strix_router_queued_requests_total", "Total requests that entered the router queue.", "counter", queued_total_.load());
+    metric("strix_router_queue_timeouts_total", "Queued requests that timed out waiting for a slot.", "counter",
+           queue_timeouts_.load());
+    metric("strix_router_queue_rejected_total", "Requests rejected because the router queue was full.", "counter",
+           queue_rejected_.load());
+    metric("strix_router_unplaced_total", "Requests that could not be placed on any replica.", "counter", unplaced_.load());
+    metric("strix_router_retried_before_send_total", "Requests retried on another replica before sending bytes.", "counter",
+           retried_.load());
+    metric("strix_router_unmeasured_generations_total", "Non-SSE generation requests not timed by the router estimator.", "counter",
+           unmeasured_.load());
+
+    const auto per_replica = [&](const char* name, const char* help, const char* type, auto fn) {
+        m << "# HELP " << name << ' ' << help << "\n# TYPE " << name << ' ' << type << '\n';
+        for (std::size_t r = 0; r < states_.size(); ++r) {
+            const std::string ep = prom_label(config_.replicas[r].host + ":" + std::to_string(config_.replicas[r].port));
+            m << name << "{replica=\"" << r << "\",endpoint=\"" << ep << "\"} " << fn(r) << '\n';
+        }
+    };
+    per_replica("strix_router_replica_healthy", "1 if replica is healthy, 0 otherwise.", "gauge",
+                [&](std::size_t r) { return states_[r].healthy ? 1 : 0; });
+    per_replica("strix_router_replica_inflight", "Requests currently in flight to replica.", "gauge",
+                [&](std::size_t r) { return router_.inflight(r); });
+    per_replica("strix_router_replica_decode_inflight", "Decode slots currently in flight to replica.", "gauge",
+                [&](std::size_t r) { return router_.decode_slots_inflight(r); });
+    per_replica("strix_router_replica_forwarded_total", "Requests forwarded to replica.", "counter",
+                [&](std::size_t r) { return counters_[r].forwarded; });
+    per_replica("strix_router_replica_failed_total", "Requests that failed on replica.", "counter",
+                [&](std::size_t r) { return counters_[r].failed; });
+    per_replica("strix_router_replica_slots_busy", "Busy slots reported by replica.", "gauge",
+                [&](std::size_t r) { return states_[r].capacity.slots_busy; });
+    per_replica("strix_router_replica_slots", "Total slots reported by replica.", "gauge",
+                [&](std::size_t r) { return states_[r].capacity.slots_total; });
+    per_replica("strix_router_replica_queue_depth", "Queue depth reported by replica.", "gauge",
+                [&](std::size_t r) { return states_[r].capacity.queue_depth; });
+    return m.str();
+}
+
 void ReplicaProxy::handle(const HttpRequest& request, HttpResponseWriter& response) {
     const bool is_get = request.method == "GET" || request.method == "HEAD";
     if (is_get && (request.path == "/" || request.path == "/dashboard")) {
-        response.send(200, "text/html; charset=utf-8", dashboard_html(), {{"Cache-Control", "no-store"}});
+        response.send(200, "text/html; charset=utf-8", dashboard_html(),
+                      {{"Cache-Control", "no-store"},
+                       {"X-Frame-Options", "DENY"},
+                       {"X-Content-Type-Options", "nosniff"},
+                       {"Referrer-Policy", "no-referrer"}});
+        return;
+    }
+    if (is_get && request.path == "/metrics") {
+        response.send(200, "text/plain; version=0.0.4; charset=utf-8", metrics());
         return;
     }
     if (is_get && (request.path == "/router/status" || request.path == "/status")) {

@@ -236,6 +236,8 @@ resolves them with the same resolver as the single-request CLI of its family.
 ## Check
 
 - `GET /health`: 200 while at least one replica is healthy.
+- `GET /metrics`: router-native Prometheus metrics (`strix_router_*` gauges, counters, and per-replica series). Scrape each
+  worker's `/metrics` directly for worker-level `strix_*` series.
 - `GET /router/status`: per replica health, capacity, requests in flight, both ledgers and both estimators, and how
   requests were placed (`by_session`, `by_prefix`, `by_load`, `by_fanout` for session deletes); the active policy
   (`policy_preset`, `work_policy`, `idle_peer_guard`,

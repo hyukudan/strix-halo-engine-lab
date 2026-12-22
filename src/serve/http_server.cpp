@@ -167,6 +167,16 @@ std::string trim(std::string_view text) {
     return std::string(text.substr(a, b - a));
 }
 
+void send_503_busy(Socket fd, bool cors, std::string_view message) {
+    std::string body = R"({"error":{"type":"server_error","message":")";
+    body += message;
+    body += R"("}})";
+    std::string out = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nRetry-After: 1\r\n";
+    if (cors) out += "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *, Authorization\r\nAccess-Control-Allow-Methods: GET, HEAD, POST, DELETE, OPTIONS\r\n";
+    out += "Content-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+    (void)::send(fd, out.data(), static_cast<IoSize>(out.size()), MSG_NOSIGNAL);
+}
+
 class Connection final : public HttpResponseWriter {
 public:
     Connection(Socket fd, bool cors, const std::atomic<bool>& stopping, int write_seconds)
@@ -194,7 +204,7 @@ public:
     std::string head(int status, std::string_view content_type, const std::vector<std::pair<std::string, std::string>>& headers) const {
         std::string out = "HTTP/1.1 " + std::to_string(status) + " " + std::string(http_status_text(status)) + "\r\n";
         if (!content_type.empty()) out += "Content-Type: " + std::string(content_type) + "\r\n";
-        if (cors_) out += "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
+        if (cors_) out += "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *, Authorization\r\nAccess-Control-Allow-Methods: GET, HEAD, POST, DELETE, OPTIONS\r\n";
         for (const auto& [name, value] : headers) out += name + ": " + value + "\r\n";
         for (const auto& [name, value] : extra_) out += name + ": " + value + "\r\n";
         out += keep_alive ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
@@ -590,8 +600,7 @@ void HttpServer::serve() {
         ::getnameinfo(reinterpret_cast<sockaddr*>(&peer), size, host, sizeof(host), nullptr, 0, NI_NUMERICHOST);
         if (!admitted) {
             // Closed at once, not drained: the accept loop never waits on one client (the 503 is best effort).
-            const char* busy = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            (void)::send(fd, busy, static_cast<IoSize>(std::strlen(busy)), MSG_NOSIGNAL);
+            send_503_busy(fd, impl.config.cors, "max connections reached");
             ::close(fd);
             continue;
         }
@@ -615,8 +624,7 @@ void HttpServer::serve() {
             }).detach();
         } catch (...) {
             // No thread for this connection (e.g. EAGAIN): refuse it like a full server and keep serving.
-            const char* busy = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            (void)::send(fd, busy, static_cast<IoSize>(std::strlen(busy)), MSG_NOSIGNAL);
+            send_503_busy(fd, impl.config.cors, "server busy");
             retire(impl);
         }
     }

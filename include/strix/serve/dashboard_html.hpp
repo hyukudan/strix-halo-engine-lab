@@ -112,17 +112,19 @@ function rW(s,hl){
  $('hx').textContent=[s.engine,s.context_tokens?'ctx '+s.context_tokens:'','up '+D(s.uptime_seconds)].filter(Boolean).join(' · ');
  const rs=Array.isArray(s.requests)?s.requests:[],la=rs.find(r=>r.status==='done')||rs[0];
  const ob=s.observed||s.latency||{},ht=ob.ttft_seconds,hd=ob.decode_tokens_per_second||ob.decode_tok_s;
+ const cp=s.capacity||{},sl=s.slots||{},q=s.queue||{},to=s.totals||{};
+ const dtps=la&&la.decode_tok_s>0?la.decode_tok_s:null;
  $('kd').textContent=la?F(la.decode_tok_s)+' tok/s':'-';
- $('kds').textContent=hd&&hd.count?`n=${hd.count} · p50 ${F(hq(hd,.5))} · p95 ${F(hq(hd,.95))}`:(la?`${la.output_tokens||0} tok/${F(la.decode_ms,0)}ms`:'no samples');
+ const ds=[dtps?'last · TPOT '+F(1e3/dtps,1)+' ms':'',hd&&hd.count?`n=${hd.count} · p50 ${F(hq(hd,.5))} · p95 ${F(hq(hd,.95))}`:(la?`${la.output_tokens||0} tok/${F(la.decode_ms,0)}ms`:'no samples')].filter(Boolean);
+ $('kds').textContent=ds.join(' · ');
  $('kp').textContent=la?F(la.prefill_tok_s,0)+' tok/s':'-';
  $('kps').textContent=la?`${la.prompt_tokens||0} (${la.reused_tokens||la.cached_tokens||0} cache)`:'-';
  const lt=la&&(la.first_token_ms??la.ttft_ms)!=null?(la.first_token_ms??la.ttft_ms):null;
  $('kt').textContent=lt!=null?F(lt,1)+' ms':(ht&&ht.count?F(1e3*ht.sum/ht.count,1)+' ms':'-');
  $('kts').textContent=ht&&ht.count?`n=${ht.count} · p50 ${F(hq(ht,.5)*1e3,0)} · p95 ${F(hq(ht,.95)*1e3,0)} ms`:'no TTFT';
- const cp=s.capacity||{},sl=s.slots||{},q=s.queue||{};
  const bu=cp.slots_busy??sl.busy??q.running??0,ts=cp.slots_total??sl.total??0;
  $('ks').textContent=ts?`${bu}/${ts}`:`${q.running||0} run`;$('kss').textContent=`q ${cp.queue_depth??q.queued??0} · done ${q.completed||0} · err ${q.failed||0}`;
- const to=s.totals||{},pw=s.power&&s.power.latest;
+ const pw=s.power&&s.power.latest;
  if(pw&&Number.isFinite(pw.watts)){$('ko').textContent=F(pw.watts,1)+' W';$('kos').textContent=(pw.gpu_mhz?F(pw.gpu_mhz,0)+' MHz · ':'')+`${to.generated_tokens||0} tok`;}
  else{$('ko').textContent=(to.generated_tokens||0)+' tok';$('kos').textContent=`${to.requests||0} req · cache ${F(to.prompt_tokens?100*(to.cached_tokens||0)/to.prompt_tokens:0,0)}%`;}
  const mm=s.memory||{},ld=s.load||{},tb=mm.device_total_bytes||0,fb=mm.device_free_bytes;
