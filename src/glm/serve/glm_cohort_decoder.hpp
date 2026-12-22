@@ -386,6 +386,10 @@ public:
                 c.members = cfg_.slots;
                 c.rows = ops_.prefill_group_rows();
                 c.member_rows = group_member_rows();
+                if (c.members >= 2U && c.rows >= 2U) {
+                    c.max_members_per_pass = std::min<std::uint64_t>(c.members, 64U);
+                    c.max_rows_per_pass = c.rows;
+                }
                 c.reason = "glm-grouped-mtp-bootstrap";
                 return c.with_opt_in_burst(c.rows);
             }
@@ -974,6 +978,8 @@ private:
     config.prompt_group.short_rows = kGroupShortRows;
     if (c.lane_spec != ::strix::serve::PairLaneSpec::legacy) {
         config.burst_admission = true;
+        // Opt-in one-pass burst admission (STRIX_SERVE_BURST_ONE_PASS=1): preserves default C1/C8 and EXACT timing.
+        config.burst_one_pass = false;
         if (c.lane_spec == ::strix::serve::PairLaneSpec::speculate) {
             ::strix::serve::configure_pair_lane_spec(config, c.slots, c.step_rows, c.mtp_rows, 0.0,
                                                       static_cast<double>(spec::kSeededMtpStepMs),

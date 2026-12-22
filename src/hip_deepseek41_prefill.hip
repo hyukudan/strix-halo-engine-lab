@@ -6739,6 +6739,10 @@ serve::PrefillGroupCapacity DevicePrefill::group_capacity() const noexcept {
     cap.members = declined == nullptr ? m.group.size() : 0U;
     cap.rows = std::min(o.chunk_rows, o.max_rows != 0U ? o.max_rows : o.max_positions);
     cap.member_rows = group_rows();
+    if (cap.members >= 2U && cap.rows >= 2U) {
+        cap.max_members_per_pass = cap.members;
+        cap.max_rows_per_pass = cap.rows;
+    }
     cap.window_rows = o.window_rows;
     if (m.cand_window_words != 0U) cap.windows = m.cand_slots;
     cap.local_rows = m.streams[0].n / (std::size_t{m.model.config.hc_mult} * m.model.config.hidden_size);

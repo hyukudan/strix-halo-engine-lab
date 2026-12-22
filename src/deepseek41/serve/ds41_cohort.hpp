@@ -749,6 +749,8 @@ private:
     config.prompt_slice = c.capacity;
     config.prompt_share = 0.0;
     config.burst_admission = true;
+    // Opt-in one-pass burst admission (STRIX_SERVE_BURST_ONE_PASS=1): preserves default C1/C8 and EXACT timing.
+    config.burst_one_pass = false;
     // Use the pair's agreed policy and let the capacity report any executor refusal.
     config.prompt_group = c.group_policy;
     // requests of a burst sharing a prompt prefix (the same document, edit C8): the first reads it, the others restore
