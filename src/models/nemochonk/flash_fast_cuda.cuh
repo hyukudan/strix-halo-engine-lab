@@ -2914,7 +2914,17 @@ class FlashFastCudaRunner {
     }
 
 #ifdef STRIX_ROW_TIERSTREAM
-    void launch_ts_expert(int g, unsigned eid, std::size_t w1_bytes, std::size_t w2_bytes) {
+    static int mxfp4_multi_mode() {
+        static const int mode = [] {
+            const char *v = std::getenv("STRIX_F422_MXFP4_MULTI");
+            if (!v || !*v) return 1; // default: verify / small T <= 4
+            if (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0) return 0;
+            if (std::strcmp(v, "2") == 0 || std::strcmp(v, "all") == 0) return 2; // also prefill n_rows <= 8
+            return 1;
+        }();
+        return mode;
+    }
+    void launch_ts_expert(int g, unsigned eid, std::size_t w1_bytes, std::size_t w2_bytes, unsigned T = 1U) {
         const unsigned n_rows = exp_cnt_[eid];
         const unsigned off = exp_off_[eid];
         const unsigned *toks_p = d_row_idx_.ptr + off;
@@ -2928,7 +2938,7 @@ class FlashFastCudaRunner {
             const dim3 g2((kLatent + 7U) / 8U, 1);
             mxfp4_w2_one_batch_ts_kernel<<<g2, 256, 0, stream_>>>(
                 ts_view_, g, eid, d_act_slots_.ptr, slots_p, 1U, d_y_slots_.ptr);
-        } else if (n_rows <= 8U) {
+        } else if (n_rows <= 8U && ((mxfp4_multi_mode() == 1 && T <= 4U) || mxfp4_multi_mode() == 2)) {
             d_act_slots_.ensure(std::size_t(n_rows) * kHidden);
             switch (n_rows) {
                 case 2U: launch_mxfp4_multi_ts_pair<2U>(ts_view_, g, eid, d_z_.ptr, toks_p, slots_p, d_act_slots_.ptr, d_y_slots_.ptr, kClamp, stream_); break;
@@ -3127,7 +3137,7 @@ class FlashFastCudaRunner {
             prof_ts_wait_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tw0).count();
             const auto tg0 = std::chrono::steady_clock::now();
             for (unsigned eid : h_hits_)
-                launch_ts_expert(g, eid, w1_bytes, w2_bytes);
+                launch_ts_expert(g, eid, w1_bytes, w2_bytes, T);
             prof_moe_gpu_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tg0).count();
         }
 
@@ -3185,7 +3195,7 @@ class FlashFastCudaRunner {
 
                 const auto tg0 = std::chrono::steady_clock::now();
                 for (std::size_t ui = 0; ui < taken; ++ui)
-                    launch_ts_expert(g, h_misses_[pos + ui], w1_bytes, w2_bytes);
+                    launch_ts_expert(g, h_misses_[pos + ui], w1_bytes, w2_bytes, T);
                 gpu::check(cudaStreamSynchronize(stream_));
                 prof_moe_gpu_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tg0).count();
                 ts_bank_->release();
