@@ -524,6 +524,22 @@ void test_fallbacks() {
 
         check_notices(pd::App::serve, p, {"deepseek41 defaults: serve DSpark off (--prefix-session-snapshots is not exact with --dspark)"},
                       "route not yet GPU-qualified: tp2-http-target", "serve: snapshot notices");
+        const auto disk_c1 = World().run(pd::App::serve, {MODEL, "--rank", "0", "--transport", "usb4auto",
+                                                          "--native-experts", "desc.json", "--slots", "1"});
+        check(!has_arg(disk_c1, "--dspark"), "serve: disk-tiered C=1: auto DSpark off");
+        check_notices(pd::App::serve, disk_c1,
+                      {"deepseek41 defaults: serve DSpark off (--native-experts with --slots 1: drafter memory evicts disk-tiered experts; pass --dspark to force)"},
+                      "route not yet GPU-qualified: tp2-http-target", "serve: disk-tiered C=1 notice");
+        const auto disk_c1_forced = World().run(pd::App::serve, {MODEL, "--rank", "0", "--transport", "usb4auto",
+                                                                 "--native-experts", "desc.json", "--slots", "1",
+                                                                 "--dspark", DRAFT});
+        check(flags(disk_c1_forced.args).at("--dspark") == DRAFT, "serve: disk-tiered C=1: explicit --dspark kept");
+        const auto disk_c2 = World().run(pd::App::serve, {MODEL, "--rank", "0", "--transport", "usb4auto",
+                                                          "--native-experts", "desc.json", "--slots", "2"});
+        check(has_arg(disk_c2, "--dspark"), "serve: disk-tiered C=2: auto DSpark stays on");
+        const auto nondisk_c1 = World().run(pd::App::serve, {MODEL, "--rank", "0", "--transport", "usb4auto",
+                                                             "--slots", "1"});
+        check(has_arg(nondisk_c1, "--dspark"), "serve: non-disk-tiered C=1: auto DSpark stays on");
     }
     {
         const World w;
