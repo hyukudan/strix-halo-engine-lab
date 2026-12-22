@@ -180,16 +180,53 @@ public:
         }
     }
 
+    SplitAllReduce(const SplitAllReduce&) = delete;
+    SplitAllReduce& operator=(const SplitAllReduce&) = delete;
+
+    SplitAllReduce(SplitAllReduce&& other) noexcept
+        : direct_(std::exchange(other.direct_, nullptr)),
+          stream_(other.stream_),
+          tx_(other.tx_),
+          rx_(other.rx_),
+          plan_(std::move(other.plan_)),
+          next_hint_bytes_(other.next_hint_bytes_),
+          identity_fn_(std::move(other.identity_fn_)),
+          idx_(other.idx_),
+          state_(std::exchange(other.state_, SplitAllReduceState::done)) {}
+
+    SplitAllReduce& operator=(SplitAllReduce&& other) noexcept {
+        if (this != &other) {
+            abandon_if_in_flight();
+            direct_ = std::exchange(other.direct_, nullptr);
+            stream_ = other.stream_;
+            tx_ = other.tx_;
+            rx_ = other.rx_;
+            plan_ = std::move(other.plan_);
+            next_hint_bytes_ = other.next_hint_bytes_;
+            identity_fn_ = std::move(other.identity_fn_);
+            idx_ = other.idx_;
+            state_ = std::exchange(other.state_, SplitAllReduceState::done);
+        }
+        return *this;
+    }
+
+    ~SplitAllReduce() noexcept { abandon_if_in_flight(); }
+
     // Starts chunk 0 on the compute stream.
     void start() {
         if (state_ != SplitAllReduceState::idle) {
             throw std::logic_error("split_allreduce: start() called outside idle state");
         }
         idx_ = 0U;
-        post_hint_for_current();
-        const auto& c = plan_.chunk(idx_);
-        direct_->start(stream_, tx_ + c.offset, c.bytes, identity_fn_());
-        state_ = SplitAllReduceState::in_flight;
+        try {
+            post_hint_for_current();
+            const auto& c = plan_.chunk(idx_);
+            direct_->start(stream_, tx_ + c.offset, c.bytes, identity_fn_());
+            state_ = SplitAllReduceState::in_flight;
+        } catch (...) {
+            state_ = SplitAllReduceState::failed;
+            throw;
+        }
     }
 
     // Finishes the in-flight chunk, checks direct->failure(), and starts the next chunk.
@@ -203,10 +240,15 @@ public:
         }
         finish_current();
         ++idx_;
-        post_hint_for_current();
-        const auto& c = plan_.chunk(idx_);
-        direct_->start(stream_, tx_ + c.offset, c.bytes, identity_fn_());
-        return has_more();
+        try {
+            post_hint_for_current();
+            const auto& c = plan_.chunk(idx_);
+            direct_->start(stream_, tx_ + c.offset, c.bytes, identity_fn_());
+            return has_more();
+        } catch (...) {
+            state_ = SplitAllReduceState::failed;
+            throw;
+        }
     }
 
     // Finishes the final in-flight chunk and checks direct->failure().
@@ -224,12 +266,23 @@ public:
     [[nodiscard]] bool has_more() const noexcept {
         return state_ == SplitAllReduceState::in_flight && (idx_ + 1U) < plan_.chunk_count();
     }
+    [[nodiscard]] bool is_done() const noexcept { return state_ == SplitAllReduceState::done; }
     [[nodiscard]] std::size_t current_chunk() const noexcept { return idx_; }
     [[nodiscard]] std::size_t chunk_count() const noexcept { return plan_.chunk_count(); }
     [[nodiscard]] std::size_t next_hint_bytes() const noexcept { return next_hint_bytes_; }
     [[nodiscard]] SplitAllReduceState state() const noexcept { return state_; }
 
 private:
+    void abandon_if_in_flight() noexcept {
+        if (direct_ != nullptr && state_ == SplitAllReduceState::in_flight) {
+            try {
+                (void)direct_->signal_cancel("split all-reduce abandoned");
+            } catch (...) {
+            }
+            state_ = SplitAllReduceState::failed;
+        }
+    }
+
     void post_hint_for_current() {
         if (idx_ + 1U < plan_.chunk_count()) {
             direct_->expect_next(plan_.chunk(idx_ + 1U).bytes, 0U);
@@ -240,11 +293,16 @@ private:
 
     void finish_current() {
         const auto& c = plan_.chunk(idx_);
-        direct_->finish(stream_, rx_ + c.offset);
-        const std::string err = direct_->failure();
-        if (!err.empty()) {
+        try {
+            direct_->finish(stream_, rx_ + c.offset);
+            const std::string err = direct_->failure();
+            if (!err.empty()) {
+                state_ = SplitAllReduceState::failed;
+                throw std::runtime_error("split_allreduce: " + err);
+            }
+        } catch (...) {
             state_ = SplitAllReduceState::failed;
-            throw std::runtime_error("split_allreduce: " + err);
+            throw;
         }
     }
 

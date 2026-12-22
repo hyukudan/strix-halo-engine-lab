@@ -734,9 +734,16 @@ int main(int argc, char **argv) try {
                 split->start();
                 return gguf_nano::Ep2Hooks::SplitExchange{
                     [split]() { return split->has_more(); },
+                    [split]() { return split->is_done(); },
                     [split]() { return split->advance(); },
                     [split]() { split->finish(); },
                 };
+            };
+            hooks.split_first_chunk_bytes = [ep_state](std::size_t payload_bytes) -> std::size_t {
+                auto *direct = ep_state->opened.direct.get();
+                if (!direct || direct->capacity() == 0U || payload_bytes == 0U) return payload_bytes;
+                const std::size_t max_chunk = dist::ring_max_chunk_bytes(direct->capacity());
+                return dist::validate_next_ep_hint(payload_bytes, max_chunk, /*next_is_equal_split=*/true, 4U);
             };
             hooks.direct_quiesce = [ep_state](hipStream_t stream) {
                 if (ep_state->opened.direct && ep_state->opened.direct->capacity() > 0U)
