@@ -70,8 +70,10 @@ inline bool routed_prefill_scratch() { return strix::glm::pf::capacity_layout().
 inline void report_prefill_wmma(unsigned rank, const Request& r, const Effective& e, const EnvGet& env,
                                 const PrefillWork& work, bool selected, std::string_view raw_link = {}) {
     const char* profile = r.product.profile ? strix::profile::name(*r.product.profile) : "default";
+    auto keyed_work = work;
+    if (e.mtp_spec.value == "0" && e.mtp.value == "0" && e.spec.value == "0") keyed_work.mtp = false;
     const auto product = work.pair_ready && ordinary_lossy_prefill(r, e)
-        ? resolve_product(r, env, e.baseline, work) : std::nullopt;
+        ? resolve_product(r, env, e.baseline, keyed_work) : std::nullopt;
     const auto* row = product ? product->find("pf_wmma") : nullptr;
     // The first unmet condition of select_prefill_wmma, in its order (the pair_ready vote folds device, link, layout
     // and the whole-prompt route of the entry point).
@@ -88,7 +90,10 @@ inline void report_prefill_wmma(unsigned rank, const Request& r, const Effective
         : !work.pair_ready && work.prompt > kPrefillBandMaxPrompt ? "outside measured execution: prompt above the FAST band"
         : !work.pair_ready && unmeasured_link ? "outside measured execution: unmeasured link layout"
         : !work.pair_ready ? "outside measured execution: pair device / link / layout / prompt route"
-        : !ordinary_lossy_prefill(r, e) ? "outside measured execution: not the ordinary pair workload"
+        : !ordinary_lossy_prefill(r, e)
+            ? (e.mtp_spec.value == "0"
+                   ? "outside measured execution: mtp-spec=0 (mixed or non-plain MTP state)"
+                   : "outside measured execution: not the ordinary pair workload")
         : !measured_prefill_switches(e, env) ? "outside measured execution: prefill composition"
         : work.rows != kTurboPrefillRows ? "outside measured execution: chunk"
         : work.lanes != 1 ? "outside measured execution: lanes" : "no ladder row applies";
@@ -107,8 +112,10 @@ inline void report_prefill_wmma(unsigned rank, const Request& r, const Effective
     // prompt's full WMMA bundle decision as a separate non-numeric receipt lever.
     strix::route::lever("glm.pf_wmma_prompt", requested, selected ? "f16_wmma" : "exact", receipt_reason, false,
                         std::string("last evaluated prompt full WMMA bundle: ") + why);
-    const bool unexpected_fallback = !selected && ordinary_lossy_prefill(r, e) &&
-        !work.pair_ready && work.prompt <= kPrefillBandMaxPrompt &&
+    const bool lossy_profile = r.product.profile == strix::profile::Name::fast ||
+                               r.product.profile == strix::profile::Name::turbo;
+    const bool unexpected_fallback = !selected && lossy_profile && !e.baseline &&
+        (!ordinary_lossy_prefill(r, e) || !work.pair_ready) && work.prompt <= kPrefillBandMaxPrompt &&
         !env_is(env, "STRIX_GLM_PF_WMMA", "0");
     if (unexpected_fallback) {
         const std::string link_label = !raw_link.empty() ? std::string(raw_link) : std::string(work.link);

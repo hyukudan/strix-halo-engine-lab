@@ -433,8 +433,9 @@ public:
             return;
         }
         constexpr auto allowed = kPrefillMtp | kPrefillLast | kPrefillTurbo | kPrefillUnits | kPrefillStart;
-        if (!wmma_agreed_ || !(c.pflags & kPrefillMtp) || (c.pflags & ~allowed) || (start && !units))
-            throw ProtocolError("control channel: WMMA requires an agreed native MTP prefill");
+        const bool mtp = (c.pflags & kPrefillMtp) != 0U;
+        if (!wmma_agreed_ || (c.pflags & ~allowed) || (start && !units) || (!mtp && units))
+            throw ProtocolError("control channel: WMMA requires an agreed native prefill");
         if (fresh) {
             if (!(c.resets & (1U << c.pslot))) throw ProtocolError("control channel: WMMA requires a fresh slot");
         } else if (wmma_slot_ != c.pslot || wmma_next_ != c.ppos || units != wmma_units_ || start || c.resets) {

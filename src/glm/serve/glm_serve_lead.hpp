@@ -731,7 +731,7 @@ private:
         if constexpr (requires { eng_.select_turbo_prefill(n, request(p.a).max_tokens, false, kPromptPrefillLanes, 0U); }) {
             if (!p.prefill_route_resolved) {
                 p.prefill_route_resolved = true;
-                const bool fresh = p.done == 0 && p.root == 0 && p.a.mtp_ok &&
+                const bool fresh = p.done == 0 && p.root == 0 && (p.a.mtp_ok || !cfg_.mtp) &&
                     !p.a.sampler && !request(p.a).embeds && p.import_id == 0;
                 const auto rows = p.units ? cfg_.prefill_units_rows : last ? 0U : static_cast<unsigned>(m);
                 p.a.wmma_prefill = eng_.select_turbo_prefill(n, request(p.a).max_tokens, fresh, kPromptPrefillLanes, rows);

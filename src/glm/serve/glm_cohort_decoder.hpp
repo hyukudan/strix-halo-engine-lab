@@ -393,9 +393,21 @@ public:
                 c.reason = "glm-grouped-mtp-bootstrap";
                 return c.with_opt_in_burst(c.rows);
             }
+            c.members = 1U;
+            if (cfg_.media) {
+                c.reason = "glm-group-media";
+            } else if (!cfg_.mtp) {
+                c.reason = "glm-group-no-mtp";
+            } else if constexpr (requires { ops_.prefill_pipeline(); }) {
+                if (ops_.prefill_pipeline() == 2U) c.reason = "glm-group-pipeline-2";
+                else c.reason = "glm-group-engine-unsupported";
+            } else {
+                c.reason = "glm-group-engine-unsupported";
+            }
+            return c;
         }
         c.members = 1U;
-        c.reason = "glm-no-exact-chunked-mtp-bootstrap";
+        c.reason = "glm-group-engine-unsupported";
         return c;
     }
     // Group membership is known only at dispatch. The engine keeps each

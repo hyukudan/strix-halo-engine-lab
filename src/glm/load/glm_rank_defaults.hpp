@@ -428,6 +428,7 @@ struct PrefillWork {
     std::string_view product{};
     strix::profile::LadderScope scope{};
     bool promotion_only = false;
+    bool mtp = true;
 };
 
 // Whether a GLM run spells the promotion key: a sealed pf_wmma promotion row, or STRIX_PROMOTION_KEY=1 (the captures
@@ -503,7 +504,7 @@ inline std::optional<strix::profile::Resolution> resolve_product(const Request& 
     if (inputs.backend.empty()) inputs.backend = std::string(kWireStartupBackend);
     if (inputs.startup_device.empty() && r.world == 2)
         inputs.startup_device = r.startup_device.empty() ? std::string(kWireStartupDevice) : r.startup_device;
-    const auto settings = prefill_settings(work.link, work.routed_scratch);
+    const auto settings = prefill_settings(work.link, work.routed_scratch, work.mtp);
     const auto workload = prefill_workload(work);
     // Historical band receipts bind a compatibility key for this execution. Only supply that key for the measured
     // chunk; otherwise binding it would qualify an unmeasured chunk merely because its prompt lies in the band.
@@ -591,10 +592,12 @@ inline std::optional<strix::profile::Resolution> resolve_product(const Request& 
 // other prefill arithmetic (fast_column_prefill_is_bundle), so the rows still decide each prompt and the provisional
 // long band opens the same bundle (resolve_product keeps the benchmark cell there and nowhere else).
 inline bool ordinary_lossy_prefill(const Request& r, const Effective& e) {
+    const bool mtp_mode = e.mtp_spec.value == "1";
+    const bool plain_mode = e.mtp_spec.value == "0" && e.mtp.value == "0" && e.spec.value == "0";
     return (r.product.profile == strix::profile::Name::fast || r.product.profile == strix::profile::Name::turbo) &&
         !e.baseline && r.world == 2 && r.xch == "comm" && r.decode && !r.reference_gate &&
         !r.mem_plan && r.idcheck == 0 && e.prefill == "gemv" && e.identity.value == "r1b" &&
-        e.mtp_spec.value == "1" && e.decode_xch.value == "xfer" && e.kmax == 3 && e.adaptive &&
+        (mtp_mode || plain_mode) && e.decode_xch.value == "xfer" && e.kmax == 3 && e.adaptive &&
         !e.kv_shard && !e.kv_shard_auto;
 }
 
@@ -632,7 +635,9 @@ inline bool select_prefill_wmma(const Request& r, const Effective& e, const EnvG
     if (!work.pair_ready || !ordinary_lossy_prefill(r, e) || !measured_prefill_switches(e, env) ||
         work.prompt < kPrefillMinPrompt || work.rows == 0U || work.lanes == 0U)
         return false;
-    const auto product = resolve_product(r, env, e.baseline, work);
+    auto keyed_work = work;
+    if (e.mtp_spec.value == "0" && e.mtp.value == "0" && e.spec.value == "0") keyed_work.mtp = false;
+    const auto product = resolve_product(r, env, e.baseline, keyed_work);
     const auto* wmma = product->find("pf_wmma");
     using strix::profile::Status;
     const bool admitted = wmma->status == Status::set || wmma->status == Status::explicit_env ||

@@ -693,6 +693,7 @@ struct EngineOps {
     [[nodiscard]] bool prefill_group_supported() const {
         return bootstrap == sp::BootstrapPolicy::Chunked && eng.prefill_mtp_group_supported();
     }
+    [[nodiscard]] unsigned prefill_pipeline() const { return eng.prefill_pipeline(); }
     [[nodiscard]] std::uint64_t prefill_group_rows() const { return eng.prefill_max_rows(); }
     void prefill_mtp_group(std::span<const std::uint32_t> slots, std::span<const std::span<const std::uint32_t>> prompts,
                            std::span<std::uint32_t> firsts) {
@@ -1765,6 +1766,12 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
                 rd::report_prefill_wmma(opt.rank, request, eff, rd::process_env(), work, selected, pair_link_desc);
                 return selected;
             };
+        } else if ((request.product.profile == strix::profile::Name::fast ||
+                    request.product.profile == strix::profile::Name::turbo) &&
+                   !eff.baseline && !strix::glm::pf::wmma_x::enabled()) {
+            const auto work = rd::serve_prefill_work(false, false, 0U, opt.capacity, opt.max_rows,
+                                                     0U, rd::routed_prefill_scratch(), pair_link, promotion);
+            rd::report_prefill_wmma(opt.rank, request, eff, rd::process_env(), work, false, pair_link_desc);
         }
         if (!import_listen.empty()) {
             if (import_key_file.empty() || import_model_sha.empty())

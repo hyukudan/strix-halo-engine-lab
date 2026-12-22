@@ -87,15 +87,20 @@ inline constexpr std::string_view kMeasuredPrefillLayouts[] = {
     "usb4-host-2x2x40", "usb4-host-2x1x40", "usb4-host-2x1x20", "rdma-host-25+direct"};
 // The execution settings of a measured prefill: the link layout is part of the key, so a literal row decides only the
 // layout it was timed on. prefill_settings(kMeasuredPrefillLayouts[0], routed) spells the two constants below.
-inline std::string prefill_settings(std::string_view link, bool routed_scratch) {
+inline std::string prefill_settings(std::string_view link, bool routed_scratch, bool mtp = true) {
     return "tp2-" + std::string(link) + "-r1b-gemv-exl3-pipeline2-" + (routed_scratch ? "routed" : "full") +
-           "-qwin0-mtp-wmma-x3-mla-kda-attn16";
+           (mtp ? "-qwin0-mtp-wmma-x3-mla-kda-attn16" : "-qwin0-plain-wmma-x3-mla-kda-attn16");
 }
 inline constexpr std::string_view kTurboPrefillSettings =
     "tp2-usb4-host-2x2x40-r1b-gemv-exl3-pipeline2-routed-qwin0-mtp-wmma-x3-mla-kda-attn16";
 // The same execution on the original full scratch arena (storage only; STRIX_GLM_PF_SCRATCH auto picks it when it fits).
 inline constexpr std::string_view kFullScratchPrefillSettings =
     "tp2-usb4-host-2x2x40-r1b-gemv-exl3-pipeline2-full-qwin0-mtp-wmma-x3-mla-kda-attn16";
+// Plain-only decode (mtp-spec=0, mtp=0, spec=0): separate key so the literal MTP 31K TURBO receipt never matches plain.
+inline constexpr std::string_view kTurboPlainPrefillSettings =
+    "tp2-usb4-host-2x2x40-r1b-gemv-exl3-pipeline2-routed-qwin0-plain-wmma-x3-mla-kda-attn16";
+inline constexpr std::string_view kFullScratchPlainPrefillSettings =
+    "tp2-usb4-host-2x2x40-r1b-gemv-exl3-pipeline2-full-qwin0-plain-wmma-x3-mla-kda-attn16";
 // The measured prefill chunk and the generation budget of the timed runs. The slot capacity is not a coordinate of
 // the band admission: storage reserved beyond the prompt changes no prefill arithmetic, and the admitted scratch
 // layout is spelled in the settings above.

@@ -1546,6 +1546,28 @@ void interleaved_wmma() {
     ch.check_prefill_route(piece);  // cancel releases the in-progress unit session
     piece.budget = 1;
     CHECK(throws_with([&] { ch.check_prefill_route(piece); },"unmatched"));
+    // Plain WMMA (without kPrefillMtp): rejected without hello agreement, rejected with unit flags,
+    // accepted with hello agreement and a fresh slot reset, and continuation checks stay active.
+    gs::Channel plain_unagreed({},0);
+    gs::Control plain;
+    plain.cmd = static_cast<std::uint32_t>(gs::Cmd::prefill);
+    plain.pflags = gs::kPrefillTurbo;
+    plain.plen = 32;
+    plain.resets = 1U;
+    CHECK(throws_with([&] { plain_unagreed.check_prefill_route(plain); },"agreed"));
+    auto plain_units = plain;
+    plain_units.pflags |= gs::kPrefillUnits | gs::kPrefillStart;
+    CHECK(throws_with([&] { ch.check_prefill_route(plain_units); },"native"));
+    auto plain_no_reset = plain;
+    plain_no_reset.resets = 0;
+    CHECK(throws_with([&] { ch.check_prefill_route(plain_no_reset); },"fresh slot"));
+    ch.check_prefill_route(plain);
+    plain.resets = 0;
+    plain.ppos = 33;
+    CHECK(throws_with([&] { ch.check_prefill_route(plain); },"unmatched"));
+    plain.ppos = 32;
+    plain.pflags = gs::kPrefillTurbo | gs::kPrefillLast;
+    ch.check_prefill_route(plain);
 }
 
 // Host protocol regressions: geometry decline and imports ready inside/between pieces.
