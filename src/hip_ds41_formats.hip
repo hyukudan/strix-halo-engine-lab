@@ -28,6 +28,7 @@
 #include <iterator>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 #include "strix/lever_cache.hpp"
 
@@ -1214,10 +1215,16 @@ __device__ __forceinline__ void router_scores_body(const float* __restrict__ x, 
             if (lane == 0U) scores[static_cast<unsigned long long>(r) * experts + expert] = router_score(acc[r]);
         }
 }
-template <unsigned MaxRows>
+template <unsigned MaxRows, class W = void>
 __global__ __launch_bounds__(32U * router_waves) void router_scores_kernel(RouterView view) {
-    if (view.weight_bf16) router_scores_body<MaxRows>(view.x, view.weight_bf16, view.scores, view.rows, view.hidden, view.experts);
-    else router_scores_body<MaxRows>(view.x, view.weight, view.scores, view.rows, view.hidden, view.experts);
+    if constexpr (std::is_void_v<W>) {
+        if (view.weight_bf16) router_scores_body<MaxRows>(view.x, view.weight_bf16, view.scores, view.rows, view.hidden, view.experts);
+        else router_scores_body<MaxRows>(view.x, view.weight, view.scores, view.rows, view.hidden, view.experts);
+    } else if constexpr (sizeof(W) == 2) {
+        router_scores_body<MaxRows>(view.x, view.weight_bf16, view.scores, view.rows, view.hidden, view.experts);
+    } else {
+        router_scores_body<MaxRows>(view.x, view.weight, view.scores, view.rows, view.hidden, view.experts);
+    }
 }
 // The previous form (RouterView::staged = false, kept for A/B): 8 waves per block, x read from global
 // memory inside the lane loop. Same order, same bits.
@@ -2221,8 +2228,13 @@ static void enqueue_router_impl(const RouterView& view, void* stream, const Buil
     else if (view.rows <= 2U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_scores_kernel<2>, grid, block, 0, queue, view);
     else if (view.rows <= 4U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_scores_kernel<4>, grid, block, 0, queue, view);
     else if (view.rows <= 8U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_scores_kernel<8>, grid, block, 0, queue, view);
-    else if (view.rows <= 16U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_scores_kernel<16>, grid, block, 0, queue, view);
-    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_scores_kernel<32>, grid, block, 0, queue, view);
+    else if (view.rows <= 16U) {
+        if (view.weight_bf16) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(router_scores_kernel<16, std::uint16_t>), grid, block, 0, queue, view);
+        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(router_scores_kernel<16, float>), grid, block, 0, queue, view);
+    } else {
+        if (view.weight_bf16) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(router_scores_kernel<32, std::uint16_t>), grid, block, 0, queue, view);
+        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(router_scores_kernel<32, float>), grid, block, 0, queue, view);
+    }
     if (routes) {
         const bool fast_routes = routes_fast_enabled();
         const bool compact = fast_routes && view.rows > 1U && routes->end - routes->first <= 256U && grouped::selected();

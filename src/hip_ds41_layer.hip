@@ -960,47 +960,48 @@ __device__ __forceinline__ void q8_0_a8_body(const Q8A8View& v, const std::uint8
         if (more)
 #pragma unroll
             for (unsigned w = 0; w < W; ++w) next[w] = load_weights<P>(wrow[w], g + wave, table);
-    if constexpr (MaxRows > 16U) {
-        for (unsigned r0 = 0; r0 < MaxRows; r0 += 8U) {
-            int4 x0[8], x1[8];
-            float delta[8];
+        if constexpr (MaxRows > 16U) {
 #pragma unroll
-            for (unsigned i = 0; i < 8U; ++i) {
-                const unsigned r = r0 + i;
-                if (r < rows) {
-                    const auto* x = reinterpret_cast<const int4*>(xg + static_cast<std::size_t>(r) * v.x_stride + 32U * g);
-                    x0[i] = x[0]; x1[i] = x[1];
-                    delta[i] = dg[static_cast<std::size_t>(r) * (v.x_stride / 32U) + g];
+            for (unsigned r0 = 0; r0 < MaxRows; r0 += 8U) {
+                int4 x0[8], x1[8];
+                float delta[8];
+#pragma unroll
+                for (unsigned i = 0; i < 8U; ++i) {
+                    const unsigned r = r0 + i;
+                    if (r < rows) {
+                        const auto* x = reinterpret_cast<const int4*>(xg + static_cast<std::size_t>(r) * v.x_stride + 32U * g);
+                        x0[i] = x[0]; x1[i] = x[1];
+                        delta[i] = dg[static_cast<std::size_t>(r) * (v.x_stride / 32U) + g];
+                    }
+                }
+#pragma unroll
+                for (unsigned w = 0; w < W; ++w) {
+                    const float scale = f16_to_float(current[w].d);
+#pragma unroll
+                    for (unsigned i = 0; i < 8U; ++i) {
+                        const unsigned r = r0 + i;
+                        if (r < rows) acc[w][r] = acc[w][r] + static_cast<float>(dot32(current[w].q, x0[i], x1[i])) * (scale * delta[i]);
+                    }
                 }
             }
+        } else {
+            int4 x0[MaxRows], x1[MaxRows];
+            float delta[MaxRows];
+#pragma unroll
+            for (unsigned r = 0; r < MaxRows; ++r)
+                if (r < rows) {
+                    const auto* x = reinterpret_cast<const int4*>(xg + static_cast<std::size_t>(r) * v.x_stride + 32U * g);
+                    x0[r] = x[0]; x1[r] = x[1];
+                    delta[r] = dg[static_cast<std::size_t>(r) * (v.x_stride / 32U) + g];
+                }
 #pragma unroll
             for (unsigned w = 0; w < W; ++w) {
                 const float scale = f16_to_float(current[w].d);
 #pragma unroll
-                for (unsigned i = 0; i < 8U; ++i) {
-                    const unsigned r = r0 + i;
-                    if (r < rows) acc[w][r] = acc[w][r] + static_cast<float>(dot32(current[w].q, x0[i], x1[i])) * (scale * delta[i]);
-                }
+                for (unsigned r = 0; r < MaxRows; ++r)
+                    if (r < rows) acc[w][r] = acc[w][r] + static_cast<float>(dot32(current[w].q, x0[r], x1[r])) * (scale * delta[r]);
             }
         }
-    } else {
-        int4 x0[MaxRows], x1[MaxRows];
-        float delta[MaxRows];
-#pragma unroll
-        for (unsigned r = 0; r < MaxRows; ++r)
-            if (r < rows) {
-                const auto* x = reinterpret_cast<const int4*>(xg + static_cast<std::size_t>(r) * v.x_stride + 32U * g);
-                x0[r] = x[0]; x1[r] = x[1];
-                delta[r] = dg[static_cast<std::size_t>(r) * (v.x_stride / 32U) + g];
-            }
-#pragma unroll
-        for (unsigned w = 0; w < W; ++w) {
-            const float scale = f16_to_float(current[w].d);
-#pragma unroll
-            for (unsigned r = 0; r < MaxRows; ++r)
-                if (r < rows) acc[w][r] = acc[w][r] + static_cast<float>(dot32(current[w].q, x0[r], x1[r])) * (scale * delta[r]);
-        }
-    }
         if (more)
 #pragma unroll
             for (unsigned w = 0; w < W; ++w) current[w] = next[w];
@@ -1218,56 +1219,64 @@ __device__ __forceinline__ void fp8_a8_body(const Q8A8View& v, const std::uint8_
         if (more)
 #pragma unroll
             for (unsigned w = 0; w < W; ++w) next[w] = load_fp8(wrow[w], srow[w], g + wave);
-        int n[W][32];
-        float scale[W];
+        if constexpr (MaxRows > 16U) {
+            int n[W][32];
+            float scale[W];
 #pragma unroll
-        for (unsigned w = 0; w < W; ++w) {
-            fp8_decode(current[w], n[w]);
-            scale[w] = fp8_scale(current[w].e);
-        }
-    if constexpr (MaxRows > 16U) {
-        for (unsigned r0 = 0; r0 < MaxRows; r0 += 8U) {
-            int4 x0[8], x1[8];
-            float delta[8];
+            for (unsigned w = 0; w < W; ++w) {
+                fp8_decode(current[w], n[w]);
+                scale[w] = fp8_scale(current[w].e);
+            }
 #pragma unroll
-            for (unsigned i = 0; i < 8U; ++i) {
-                const unsigned r = r0 + i;
+            for (unsigned r0 = 0; r0 < MaxRows; r0 += 8U) {
+                int4 x0[8], x1[8];
+                float delta[8];
+#pragma unroll
+                for (unsigned i = 0; i < 8U; ++i) {
+                    const unsigned r = r0 + i;
+                    if (r < rows) {
+                        const auto* x = reinterpret_cast<const int4*>(xg + static_cast<std::size_t>(r) * v.x_stride + 32U * g);
+                        x0[i] = x[0]; x1[i] = x[1];
+                        delta[i] = dg[static_cast<std::size_t>(r) * (v.x_stride / 32U) + g];
+                    }
+                }
+#pragma unroll
+                for (unsigned i = 0; i < 8U; ++i) {
+                    const unsigned r = r0 + i;
+                    if (r < rows) {
+                        int x[32];
+                        a8_unpack(x0[i], x1[i], x);
+#pragma unroll
+                        for (unsigned w = 0; w < W; ++w) acc[w][r] = acc[w][r] + static_cast<float>(fp8_dot32(n[w], x)) * (scale[w] * delta[i]);
+                    }
+                }
+            }
+        } else {
+            int4 x0[MaxRows], x1[MaxRows];
+            float delta[MaxRows];
+#pragma unroll
+            for (unsigned r = 0; r < MaxRows; ++r)
                 if (r < rows) {
                     const auto* x = reinterpret_cast<const int4*>(xg + static_cast<std::size_t>(r) * v.x_stride + 32U * g);
-                    x0[i] = x[0]; x1[i] = x[1];
-                    delta[i] = dg[static_cast<std::size_t>(r) * (v.x_stride / 32U) + g];
+                    x0[r] = x[0]; x1[r] = x[1];
+                    delta[r] = dg[static_cast<std::size_t>(r) * (v.x_stride / 32U) + g];
                 }
+            int n[W][32];
+            float scale[W];
+#pragma unroll
+            for (unsigned w = 0; w < W; ++w) {
+                fp8_decode(current[w], n[w]);
+                scale[w] = fp8_scale(current[w].e);
             }
 #pragma unroll
-            for (unsigned i = 0; i < 8U; ++i) {
-                const unsigned r = r0 + i;
+            for (unsigned r = 0; r < MaxRows; ++r)
                 if (r < rows) {
                     int x[32];
-                    a8_unpack(x0[i], x1[i], x);
+                    a8_unpack(x0[r], x1[r], x);
 #pragma unroll
-                    for (unsigned w = 0; w < W; ++w) acc[w][r] = acc[w][r] + static_cast<float>(fp8_dot32(n[w], x)) * (scale[w] * delta[i]);
+                    for (unsigned w = 0; w < W; ++w) acc[w][r] = acc[w][r] + static_cast<float>(fp8_dot32(n[w], x)) * (scale[w] * delta[r]);
                 }
-            }
         }
-    } else {
-        int4 x0[MaxRows], x1[MaxRows];
-        float delta[MaxRows];
-#pragma unroll
-        for (unsigned r = 0; r < MaxRows; ++r)
-            if (r < rows) {
-                const auto* x = reinterpret_cast<const int4*>(xg + static_cast<std::size_t>(r) * v.x_stride + 32U * g);
-                x0[r] = x[0]; x1[r] = x[1];
-                delta[r] = dg[static_cast<std::size_t>(r) * (v.x_stride / 32U) + g];
-            }
-#pragma unroll
-        for (unsigned r = 0; r < MaxRows; ++r)
-            if (r < rows) {
-                int x[32];
-                a8_unpack(x0[r], x1[r], x);
-#pragma unroll
-                for (unsigned w = 0; w < W; ++w) acc[w][r] = acc[w][r] + static_cast<float>(fp8_dot32(n[w], x)) * (scale[w] * delta[r]);
-            }
-    }
         if (more)
 #pragma unroll
             for (unsigned w = 0; w < W; ++w) current[w] = next[w];
