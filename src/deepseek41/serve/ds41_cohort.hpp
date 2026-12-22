@@ -700,16 +700,17 @@ private:
     // can then choose plain or lookup-only when DSpark costs more than it saves.
     config.verify_first_device_draft = c.price_mixed_rows;
     if (c.draft_ranks != 0U && c.max_draft != 0U) {
+        const std::uint32_t max_live = c.row_limit < 2U ? 0U : c.row_limit - 1U;
         const auto live = c.dynamic_draft_gate
-                              ? c.row_limit - 1U
-                              : (c.draft_live == 0U ? c.row_limit - 1U : std::min(c.draft_live, c.row_limit - 1U));
+                              ? max_live
+                              : (c.draft_live == 0U ? max_live : std::min(c.draft_live, max_live));
         for (std::uint32_t lanes = 1U; lanes <= live; ++lanes) {
             // Give each lane a depth that fits when all are ready; keep depth
             // one above half-width so the planner can spend the remaining rows.
             const auto depth = std::max(c.row_limit / lanes - 1U, 1U);
             config.max_draft_by_live.push_back(std::min(c.max_draft, depth));
         }
-        if (!c.dynamic_draft_gate) config.max_draft_by_live.push_back(0U);
+        if (!c.dynamic_draft_gate || config.max_draft_by_live.empty()) config.max_draft_by_live.push_back(0U);
         config.lane_speculation = {.enabled = true, .max_rows = 1U + std::min(c.max_draft, dspark::block_size), .log = true,
                                    .max_draft_by_live = {std::min(c.max_draft, dspark::block_size), 0U}};
         if (c.keep_draft_probes) {

@@ -2593,6 +2593,7 @@ void test_dynamic_slot_draft_gate() {
         sched.learn_cost = false;
         sched.round_arms.enabled = false;
         sched.exact_schedule = exact_sched;
+        sched.device_draft_max_live = 0U;  // paid-draft gate test exercises 8 live lanes without the <=4 DSpark cap
         CohortDecoder dec(*backend, sched);
         dec.set_fake_clock(1.0);
         std::vector<Rows> expected;
