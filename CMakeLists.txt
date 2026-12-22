@@ -1060,6 +1060,12 @@ if(BUILD_TESTING)
     target_compile_features(strix-dist-gpu-direct-parts-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-dist-gpu-direct-parts-tests)
     add_test(NAME strix-dist-gpu-direct-parts-tests COMMAND strix-dist-gpu-direct-parts-tests)
+    # Single-stream split all-reduce planner and state machine: header-only, no stream and no device.
+    add_executable(strix-split-allreduce-host-tests tests/split_allreduce_host_tests.cpp)
+    target_include_directories(strix-split-allreduce-host-tests PRIVATE include)
+    target_compile_features(strix-split-allreduce-host-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-split-allreduce-host-tests)
+    add_test(NAME strix-split-allreduce-host-tests COMMAND strix-split-allreduce-host-tests)
     # Fused replay pair plan (one launch for a scatter + gather with nothing between them) and a host model of its
     # bit identity with the two-launch form: header-only, no stream and no device.
     add_executable(strix-dist-gpu-direct-pair-plan-tests tests/dist_gpu_direct_pair_plan_tests.cpp)
