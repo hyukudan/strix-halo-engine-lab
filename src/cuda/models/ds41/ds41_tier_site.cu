@@ -1789,6 +1789,10 @@ void TierSite::commit_spec_pass(std::uint32_t accepted_rows, const std::uint8_t*
                                            m.deferred_payload.empty() ? nullptr : m.deferred_payload.data(),
                                            static_cast<unsigned>(m.deferred_payload.size()));
         m.deferred_admit.finish_pass();
+        if (rc == SS_E_CAPACITY) {
+            std::cerr << "[ds41 tier site] commit deferred admit skipped (capacity): " << ts_last_error() << "\n";
+            return;
+        }
         ts_check(rc, "commit deferred admit");
         return;
     }
