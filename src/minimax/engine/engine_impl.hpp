@@ -925,6 +925,9 @@ struct Engine::Impl {
     // experts, shared) in the FP32 identity of src/minimax/rtxpf (FP32 activations, one fmaf chain per output), which the
     // RTX PRO prefill service reproduces bit for bit. Decode steps are unchanged.
     bool fp32_prefill = false;
+    // Wide decode (> 8 rows) single-pass prefill MoE / dense MLP / head GEMM are bit-changing relative to <= 8-row
+    // decode tiles; enabled only under FAST / TURBO (not EXACT, quality, or baseline).
+    bool wide_batched_decode_allowed = false;
     bool model_fast_i4 = false;   // transient IU4 policy from defaults::prefill_policy
     bool i4_shadow = false;      // STRIX_MMX_FAST_I4_SHADOW (measurement only)
     float* i4_shadow_outputs = nullptr;  // two max_rows x kHidden buffers: exact and fakeq

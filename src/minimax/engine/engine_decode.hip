@@ -266,9 +266,10 @@ void Engine::Impl::layers_range(std::size_t n, std::span<const Row> rows, std::u
     xb_prepped = false;
     const bool i4_on = !gemv && model_fast_i4 && task.i4.on && mmoe::prefill_iu4();
     const bool wide_decode = gemv && !decode_tiles.empty();
-    // Wide decode (C16/C64, n > 8): run the router once in exchange_post and dispatch FFN (grouped MoE on pf_ws
-    // and dense prefix layers 0..2) once across all n rows instead of re-reading expert weights per 8-row tile.
-    const bool wide_batched_ffn = wide_decode && moe_opt && pf_ws != nullptr &&
+    // Wide decode (C16/C64, n > 8): under FAST/TURBO run the router once in exchange_post and dispatch FFN (grouped
+    // MoE on pf_ws and dense prefix layers 0..2) once across all n rows instead of re-reading expert weights per
+    // 8-row tile. Under EXACT/quality/baseline stay on <= 8-row decode tiles for bitwise single-request identity.
+    const bool wide_batched_ffn = wide_decode && wide_batched_decode_allowed && moe_opt && pf_ws != nullptr &&
                                   !strix::moe_core::route_tap_active() &&
                                   mmoe::prefill_moe_device_plan(static_cast<std::uint32_t>(n));
     const auto run_tiles = [&](float* output, const auto& stage) {
@@ -676,7 +677,7 @@ void Engine::Impl::stage_ffn_impl(unsigned L, std::size_t n, float* out, const m
             } else if (const mmoe::PrefillDenseJob gu[2] = {{y.rdense.gate, big1}, {y.rdense.up, big2}},
                        dn[1] = {{y.rdense.down, out}};
                        (!gemv && dense_mlp(n, gu, dn)) ||
-                       (gemv && n > kMaxStepRows && pf_ws != nullptr && dense_available(n, gu) && dense_available(n, dn))) {  // STRIX_MM_PF_DENSE_MLP / wide decode
+                       (gemv && wide_batched_decode_allowed && n > kMaxStepRows && pf_ws != nullptr && dense_available(n, gu) && dense_available(n, dn))) {  // STRIX_MM_PF_DENSE_MLP / wide decode
                 mmoe::enqueue_prefill_dense(gu, 2, hn, static_cast<unsigned>(n), pf_ws, pf_ws_bytes, nullptr);
                 STRIX_HIP_LAUNCH_GGL(Rdna3Layout, swiglu_kernel, dim3(grid(n * kDenseLocal)), dim3(256), 0, nullptr, big1, big2, big1, n * kDenseLocal);
                 mmoe::enqueue_prefill_dense(dn, 1, big1, static_cast<unsigned>(n), pf_ws, pf_ws_bytes, nullptr);
@@ -882,8 +883,9 @@ void Engine::Impl::sp4_one(const strix::weight::ResidentMatrixView& m, unsigned 
 void Engine::Impl::enqueue_head_tiles(const float* rows_in, std::size_t n, float* out,
                                       std::size_t tile_rows, hipStream_t stream,
                                       ::strix::weight::hybrid_rot_lut::Pass pass) {
-    // Wide decode (C16/C64, n > 8): execute the LM head once across all n rows instead of re-reading weights per 8-row tile.
-    if (!sp4_head_on && n > kMaxStepRows && tile_rows >= n) {
+    // Wide decode (C16/C64, n > 8): under FAST/TURBO execute the LM head once across all n rows instead of re-reading
+    // weights per 8-row tile. Under EXACT/quality/baseline stay on <= 8-row decode GEMV tiles.
+    if (!sp4_head_on && wide_batched_decode_allowed && n > kMaxStepRows && tile_rows >= n) {
         if (hybrid_head_rows(rows_in, n, out, pass, stream)) return;
         lib.mm(head, rows_in, out, n, false, stream);
         return;
@@ -900,7 +902,7 @@ void Engine::Impl::enqueue_head_tiles(const float* rows_in, std::size_t n, float
 
 void Engine::Impl::head_decode(const float* rows_in, std::size_t n, ::strix::weight::hybrid_rot_lut::Pass pass) {
     const auto enqueue = [&](hipStream_t stream) {
-        const std::size_t tile = (!sp4_head_on && n > kMaxStepRows) ? n : kMaxStepRows;
+        const std::size_t tile = (!sp4_head_on && wide_batched_decode_allowed && n > kMaxStepRows) ? n : kMaxStepRows;
         enqueue_head_tiles(rows_in, n, logits, tile, stream, pass);
     };
     // One graph per head call of at most one step of rows; a wider call runs its slices eagerly.
