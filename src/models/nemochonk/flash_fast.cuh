@@ -2590,9 +2590,12 @@ class FlashFastRunner {
     unsigned tp_sh_off_ = 0U;
     hipStream_t stream_ = nullptr;
     hipStream_t stream_sh_ = nullptr;
+    hipStream_t stream_comm_ = nullptr;
     hipEvent_t ev_ffn_norm_ = nullptr;
     hipEvent_t ev_sh_done_ = nullptr;
     hipEvent_t ev_ep_pack_ = nullptr;
+    hipEvent_t ev_ar_comp_ = nullptr;
+    hipEvent_t ev_ar_done_ = nullptr;
 #ifdef STRIX_ROW_EP2
     dist::DeviceExchange *direct_ = nullptr;
     std::uint64_t direct_req_ = 0;
@@ -2605,6 +2608,7 @@ class FlashFastRunner {
     bool compact_w4a16_en_ = false;
     bool sh_overlap_en_ = false;
     bool pf_ar_overlap_en_ = true;
+    bool pf_2s_ar_en_ = true;
     unsigned w4a16_waves_ = 0U;
     bool ep2_int8_wire_en_ = true;
     bool prof_en_ = false;
@@ -3014,6 +3018,7 @@ class FlashFastRunner {
           compact_w4a16_en_(std::getenv("STRIX_F422_COMPACT_W4A16") != nullptr && std::atoi(std::getenv("STRIX_F422_COMPACT_W4A16")) != 0),
           sh_overlap_en_(std::getenv("STRIX_F422_SH_OVERLAP") != nullptr && std::atoi(std::getenv("STRIX_F422_SH_OVERLAP")) != 0),
           pf_ar_overlap_en_(std::getenv("STRIX_F422_PF_AR_OVERLAP") == nullptr || std::atoi(std::getenv("STRIX_F422_PF_AR_OVERLAP")) != 0),
+          pf_2s_ar_en_(std::getenv("STRIX_F422_2STREAM_AR") == nullptr || std::atoi(std::getenv("STRIX_F422_2STREAM_AR")) != 0),
           w4a16_waves_([&]() {
               const char *e = std::getenv("STRIX_F422_W4A16_WAVES");
               if (!e) return 0U;
@@ -3029,9 +3034,12 @@ class FlashFastRunner {
             throw std::invalid_argument("flash_fast: need at least 36 MoE layer files");
         gpu::check(hipStreamCreate(&stream_));
         gpu::check(hipStreamCreateWithFlags(&stream_sh_, hipStreamNonBlocking));
+        gpu::check(hipStreamCreateWithFlags(&stream_comm_, hipStreamNonBlocking));
         gpu::check(hipEventCreateWithFlags(&ev_ffn_norm_, hipEventDisableTiming));
         gpu::check(hipEventCreateWithFlags(&ev_sh_done_, hipEventDisableTiming));
         gpu::check(hipEventCreateWithFlags(&ev_ep_pack_, hipEventDisableTiming));
+        gpu::check(hipEventCreateWithFlags(&ev_ar_comp_, hipEventDisableTiming));
+        gpu::check(hipEventCreateWithFlags(&ev_ar_done_, hipEventDisableTiming));
         if (kVocab % world_ != 0)
             throw std::invalid_argument("flash_fast: kVocab must be divisible by ep_world");
         if (40U % world_ != 0 || 32U % world_ != 0 || 22528U % world_ != 0 || kHidden % world_ != 0)
@@ -3472,6 +3480,9 @@ class FlashFastRunner {
         if (ev_ffn_norm_) (void)hipEventDestroy(ev_ffn_norm_);
         if (ev_sh_done_) (void)hipEventDestroy(ev_sh_done_);
         if (ev_ep_pack_) (void)hipEventDestroy(ev_ep_pack_);
+        if (ev_ar_comp_) (void)hipEventDestroy(ev_ar_comp_);
+        if (ev_ar_done_) (void)hipEventDestroy(ev_ar_done_);
+        if (stream_comm_) (void)hipStreamDestroy(stream_comm_);
         if (stream_sh_) (void)hipStreamDestroy(stream_sh_);
         if (stream_) (void)hipStreamDestroy(stream_);
     }
@@ -3668,6 +3679,8 @@ class FlashFastRunner {
         bool use_direct = false;
         bool use_int8 = false;
         bool expect_more = false;
+        bool chunk0_finished = false;
+        hipStream_t comm_stream = nullptr;
         float *d_buf = nullptr;
         std::size_t n_elems = 0;
         std::size_t payload_bytes = 0;
@@ -3678,7 +3691,8 @@ class FlashFastRunner {
     };
 
     TpArState tp_allreduce_prefill_start(float *d_buf, std::size_t n_elems, unsigned layer_id,
-                                         bool expect_more, std::size_t next_bytes_hint) {
+                                         bool expect_more, std::size_t next_bytes_hint,
+                                         bool use_comm_stream = false) {
         TpArState st{};
         if (world_ <= 1 || n_elems == 0) return st;
         st.active = true;
@@ -3686,24 +3700,33 @@ class FlashFastRunner {
         st.n_elems = n_elems;
         st.layer_id = layer_id;
         st.expect_more = expect_more;
+        st.comm_stream = stream_;
         if (n_elems < 1024U) return st;
 #ifdef STRIX_ROW_EP2
+        const std::size_t direct_cap = direct_ ? direct_->capacity() : 0U;
+        st.use_direct = (direct_ != nullptr && direct_cap > 0U);
+        if (st.use_direct && use_comm_stream && pf_2s_ar_en_ && stream_comm_ != nullptr) {
+            // Order stream_comm_ after stream_'s producer kernels for d_buf, then run
+            // pack + ALL direct chunks + sum asynchronously on stream_comm_.
+            st.comm_stream = stream_comm_;
+            gpu::check(hipEventRecord(ev_ar_comp_, stream_));
+            gpu::check(hipStreamWaitEvent(stream_comm_, ev_ar_comp_, 0));
+        }
         st.use_int8 = ep2_int8_wire_en_ && ((n_elems % 256U) == 0U);
         st.ep_groups = static_cast<unsigned>(n_elems / 256U);
         st.payload_bytes = st.use_int8
             ? std::size_t(dist::int8_g256_floats(static_cast<unsigned>(n_elems))) * sizeof(float)
             : n_elems * sizeof(std::uint16_t);
         if (st.use_int8) {
-            dist::pack_int8_g256<<<st.ep_groups, 64, 0, stream_>>>(
+            dist::pack_int8_g256<<<st.ep_groups, 64, 0, st.comm_stream>>>(
                 d_buf, reinterpret_cast<float *>(d_pf_ep_tx_bf16_), st.ep_groups);
         } else {
-            pf_ep2_pack_bf16_kernel<<<unsigned((n_elems + 255U) / 256U), 256, 0, stream_>>>(
+            pf_ep2_pack_bf16_kernel<<<unsigned((n_elems + 255U) / 256U), 256, 0, st.comm_stream>>>(
                 d_buf, d_pf_ep_tx_bf16_, n_elems);
         }
-        const std::size_t direct_cap = direct_ ? direct_->capacity() : 0U;
-        st.use_direct = (direct_ != nullptr && direct_cap > 0U);
         if (st.use_direct) {
             const auto *tx_bytes = reinterpret_cast<const std::byte *>(d_pf_ep_tx_bf16_);
+            auto *rx_bytes = reinterpret_cast<std::byte *>(d_pf_ep_rx_bf16_);
             st.max_chunk = (direct_cap >= 4096U) ? (direct_cap & ~std::size_t(4095U)) : direct_cap;
             st.next_bytes = next_bytes_hint ? next_bytes_hint : st.payload_bytes;
             const std::size_t len = std::min(st.max_chunk, st.payload_bytes);
@@ -3713,7 +3736,14 @@ class FlashFastRunner {
                 direct_->expect_next(std::min(st.max_chunk, st.next_bytes), 0U);
             }
             const dist::ExchangeIdentity eid{1ULL, direct_req_++, 0x46343254U, layer_id};
-            direct_->start(stream_, tx_bytes, len, eid);
+            direct_->start(st.comm_stream, tx_bytes, len, eid);
+            if (st.comm_stream != stream_) {
+                // Non-blocking: enqueues hipStreamWaitValue64 + gather on stream_comm_ and clears
+                // DeviceExchange::started_, allowing remaining chunks to stream on stream_comm_
+                // while stream_ executes independent expert compute.
+                direct_->finish(st.comm_stream, rx_bytes);
+                st.chunk0_finished = true;
+            }
         }
 #else
         st.use_int8 = false;
@@ -3728,14 +3758,17 @@ class FlashFastRunner {
     template <class ExchangeBatchFn>
     void tp_allreduce_prefill_finish(const TpArState &st, ExchangeBatchFn &&exchange_batch) {
         if (!st.active) return;
+        const hipStream_t ar_stream = st.comm_stream ? st.comm_stream : stream_;
         if (st.n_elems >= 1024U) {
             if (st.use_direct) {
 #ifdef STRIX_ROW_EP2
                 const auto *tx_bytes = reinterpret_cast<const std::byte *>(d_pf_ep_tx_bf16_);
                 auto *rx_bytes = reinterpret_cast<std::byte *>(d_pf_ep_rx_bf16_);
-                // Finish chunk 0 (started in tp_allreduce_prefill_start)
-                direct_->finish(stream_, rx_bytes);
-                // Finish any remaining chunks if payload exceeded single-slot max_chunk
+                // Finish chunk 0 if not already finished asynchronously on stream_comm_.
+                if (!st.chunk0_finished) {
+                    direct_->finish(ar_stream, rx_bytes);
+                }
+                // Stream any remaining chunks on ar_stream (concurrently with stream_ when 2-stream).
                 for (std::size_t off = st.max_chunk; off < st.payload_bytes; off += st.max_chunk) {
                     const std::size_t len = std::min(st.max_chunk, st.payload_bytes - off);
                     const std::size_t next_off = off + st.max_chunk;
@@ -3745,8 +3778,8 @@ class FlashFastRunner {
                         direct_->expect_next(std::min(st.max_chunk, st.next_bytes), 0U);
                     }
                     const dist::ExchangeIdentity eid{1ULL, direct_req_++, 0x46343254U, st.layer_id};
-                    direct_->start(stream_, tx_bytes + off, len, eid);
-                    direct_->finish(stream_, rx_bytes + off);
+                    direct_->start(ar_stream, tx_bytes + off, len, eid);
+                    direct_->finish(ar_stream, rx_bytes + off);
                 }
 #endif
             } else {
@@ -3758,18 +3791,22 @@ class FlashFastRunner {
             }
 #ifdef STRIX_ROW_EP2
             if (st.use_int8) {
-                dist::sum_mapped_int8_g256<<<st.ep_groups, 64, 0, stream_>>>(
+                dist::sum_mapped_int8_g256<<<st.ep_groups, 64, 0, ar_stream>>>(
                     reinterpret_cast<const float *>(d_pf_ep_tx_bf16_),
                     reinterpret_cast<const float *>(d_pf_ep_rx_bf16_),
                     st.d_buf, st.ep_groups);
             } else {
-                pf_ep2_sum_bf16_kernel<<<unsigned((st.n_elems + 255U) / 256U), 256, 0, stream_>>>(
+                pf_ep2_sum_bf16_kernel<<<unsigned((st.n_elems + 255U) / 256U), 256, 0, ar_stream>>>(
                     d_pf_ep_tx_bf16_, d_pf_ep_rx_bf16_, st.d_buf, st.n_elems);
             }
 #else
-            pf_ep2_sum_bf16_kernel<<<unsigned((st.n_elems + 255U) / 256U), 256, 0, stream_>>>(
+            pf_ep2_sum_bf16_kernel<<<unsigned((st.n_elems + 255U) / 256U), 256, 0, ar_stream>>>(
                 d_pf_ep_tx_bf16_, d_pf_ep_rx_bf16_, st.d_buf, st.n_elems);
 #endif
+            if (ar_stream != stream_) {
+                gpu::check(hipEventRecord(ev_ar_done_, ar_stream));
+                gpu::check(hipStreamWaitEvent(stream_, ev_ar_done_, 0));
+            }
         } else {
             gpu::check(hipMemcpyAsync(h_pf_moe_mixed_, st.d_buf, st.n_elems * sizeof(float),
                                       hipMemcpyDeviceToHost, stream_));
@@ -3906,7 +3943,7 @@ class FlashFastRunner {
                     if (pf_prof_en_) pf_gdp_gemm += pfdiff(t0_go, t0_gw);
                     if (do_ar_overlap) {
                         // Next exchange in overlapped order is shared.w2 TP2 AR (same size: tp_wire_bytes).
-                        attn_ar = tp_allreduce_prefill_start(d_pf_tmp_, std::size_t(T) * kD, l, true, tp_wire_bytes);
+                        attn_ar = tp_allreduce_prefill_start(d_pf_tmp_, std::size_t(T) * kD, l, true, tp_wire_bytes, true);
                     } else {
                         if (world_ > 1) {
                             const std::size_t next_b = fl.has_moe ? ep_wire_bytes : (has_next_layer ? tp_wire_bytes : 0U);
@@ -4057,7 +4094,7 @@ class FlashFastRunner {
                     const auto t0_dw = pf_prof_en_ ? pfnow() : PFClk::time_point{};
                     if (pf_prof_en_) pf_dsa_gemm += pfdiff(t0_do, t0_dw);
                     if (do_ar_overlap) {
-                        attn_ar = tp_allreduce_prefill_start(d_pf_tmp_, std::size_t(T) * kD, l, true, tp_wire_bytes);
+                        attn_ar = tp_allreduce_prefill_start(d_pf_tmp_, std::size_t(T) * kD, l, true, tp_wire_bytes, true);
                     } else {
                         if (world_ > 1) {
                             const std::size_t next_b = fl.has_moe ? ep_wire_bytes : (has_next_layer ? tp_wire_bytes : 0U);
@@ -4334,7 +4371,7 @@ class FlashFastRunner {
                         gemm_dense(m.shared_w2, d_pf_sh_act_, d_pf_sh_out_, T);
                         // 4. Start shared-expert TP2 AR (next exchange: MoE partial ep_wire_bytes)
                         const auto sh_ar = tp_allreduce_prefill_start(
-                            d_pf_sh_out_, std::size_t(T) * kD, l, true, ep_wire_bytes);
+                            d_pf_sh_out_, std::size_t(T) * kD, l, true, ep_wire_bytes, true);
                         // 5. Run second half of routed experts behind in-flight shared TP2 AR
                         run_expert_range(lid_split, expert_count_);
                         // 6. Finish shared-expert TP2 AR before MoE partial exchange
@@ -4353,21 +4390,29 @@ class FlashFastRunner {
                     if (world_ > 1) {
                         const std::size_t n_ep = std::size_t(T) * kLatent;
                         if (n_ep > 8U * kLatent) {
+                            hipStream_t ep_stream = stream_;
 #ifdef STRIX_ROW_EP2
+                            const std::size_t direct_cap = direct_ ? direct_->capacity() : 0U;
+                            const bool use_direct = (direct_ != nullptr && direct_cap > 0U);
+                            const bool ep_2s = use_direct && !sh_async && !do_ar_overlap &&
+                                               pf_2s_ar_en_ && stream_comm_ != nullptr;
+                            if (ep_2s) {
+                                ep_stream = stream_comm_;
+                                gpu::check(hipEventRecord(ev_ar_comp_, stream_));
+                                gpu::check(hipStreamWaitEvent(stream_comm_, ev_ar_comp_, 0));
+                            }
                             const bool use_int8 = ep2_int8_wire_en_ && ((n_ep % 256U) == 0U);
                             const unsigned ep_groups = static_cast<unsigned>(n_ep / 256U);
                             const std::size_t payload_bytes = use_int8
                                 ? std::size_t(dist::int8_g256_floats(static_cast<unsigned>(n_ep))) * sizeof(float)
                                 : n_ep * sizeof(std::uint16_t);
                             if (use_int8) {
-                                dist::pack_int8_g256<<<ep_groups, 64, 0, stream_>>>(
+                                dist::pack_int8_g256<<<ep_groups, 64, 0, ep_stream>>>(
                                     d_pf_moe_mixed_, reinterpret_cast<float *>(d_pf_ep_tx_bf16_), ep_groups);
                             } else {
-                                pf_ep2_pack_bf16_kernel<<<unsigned((n_ep + 255U) / 256U), 256, 0, stream_>>>(
+                                pf_ep2_pack_bf16_kernel<<<unsigned((n_ep + 255U) / 256U), 256, 0, ep_stream>>>(
                                     d_pf_moe_mixed_, d_pf_ep_tx_bf16_, n_ep);
                             }
-                            const std::size_t direct_cap = direct_ ? direct_->capacity() : 0U;
-                            const bool use_direct = (direct_ != nullptr && direct_cap > 0U);
 #else
                             const bool use_int8 = false;
                             const std::size_t payload_bytes = n_ep * sizeof(std::uint16_t);
@@ -4393,13 +4438,18 @@ class FlashFastRunner {
                                         direct_->expect_next(std::min(max_chunk, tp_wire_bytes), 0U);
                                     }
                                     const dist::ExchangeIdentity eid{1ULL, direct_req_++, 0x46343232U, l};
-                                    direct_->start(stream_, tx_bytes + off, len, eid);
+                                    direct_->start(ep_stream, tx_bytes + off, len, eid);
+                                    if (ep_2s) {
+                                        direct_->finish(ep_stream, rx_bytes + off);
+                                    }
                                     if (!sh_launched) {
                                         gemm_dense(m.shared_w1, d_pf_x_norm_, d_pf_sh_act_, T, kClamp);
                                         gemm_dense(m.shared_w2, d_pf_sh_act_, d_pf_sh_out_, T);
                                         sh_launched = true;
                                     }
-                                    direct_->finish(stream_, rx_bytes + off);
+                                    if (!ep_2s) {
+                                        direct_->finish(ep_stream, rx_bytes + off);
+                                    }
                                 }
 #endif
                             } else {
@@ -4418,18 +4468,22 @@ class FlashFastRunner {
                             }
 #ifdef STRIX_ROW_EP2
                             if (use_int8) {
-                                dist::sum_mapped_int8_g256<<<ep_groups, 64, 0, stream_>>>(
+                                dist::sum_mapped_int8_g256<<<ep_groups, 64, 0, ep_stream>>>(
                                     reinterpret_cast<const float *>(d_pf_ep_tx_bf16_),
                                     reinterpret_cast<const float *>(d_pf_ep_rx_bf16_),
                                     d_pf_moe_mixed_, ep_groups);
                             } else {
-                                pf_ep2_sum_bf16_kernel<<<unsigned((n_ep + 255U) / 256U), 256, 0, stream_>>>(
+                                pf_ep2_sum_bf16_kernel<<<unsigned((n_ep + 255U) / 256U), 256, 0, ep_stream>>>(
                                     d_pf_ep_tx_bf16_, d_pf_ep_rx_bf16_, d_pf_moe_mixed_, n_ep);
                             }
 #else
                             pf_ep2_sum_bf16_kernel<<<unsigned((n_ep + 255U) / 256U), 256, 0, stream_>>>(
                                 d_pf_ep_tx_bf16_, d_pf_ep_rx_bf16_, d_pf_moe_mixed_, n_ep);
 #endif
+                            if (ep_stream != stream_) {
+                                gpu::check(hipEventRecord(ev_ar_done_, ep_stream));
+                                gpu::check(hipStreamWaitEvent(stream_, ev_ar_done_, 0));
+                            }
                         } else {
                             gpu::check(hipMemcpyAsync(h_pf_moe_mixed_, d_pf_moe_mixed_, n_ep * sizeof(float),
                                                       hipMemcpyDeviceToHost, stream_));
