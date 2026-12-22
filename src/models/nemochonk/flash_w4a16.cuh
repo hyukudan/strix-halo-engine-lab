@@ -927,6 +927,8 @@ template <unsigned Waves> struct CompactW2Mxfp4Cols {
     static constexpr unsigned kWaves = Waves;
     rc::CompactLayerView view;
     std::uint32_t expert_id, in_pad, count, rows, tile0;
+    const std::uint8_t *s_alive_grp = nullptr;
+    const std::uint8_t *s_w2_s = nullptr;
     __device__ __forceinline__ f16t::ColumnTile tile(unsigned i) const {
         const unsigned o = 16U * (tile0 + i);
         return {nullptr, nullptr, count, o < count};
@@ -934,6 +936,7 @@ template <unsigned Waves> struct CompactW2Mxfp4Cols {
     struct Raw {
         std::uint32_t w[8];
         unsigned k0, alive, o;
+        std::uint16_t row_idx;
     };
     __device__ __forceinline__ Raw stage_load(unsigned tile, unsigned col, unsigned unit) const {
         const rc::ExpertMeta m = view.meta[expert_id];
@@ -945,6 +948,7 @@ template <unsigned Waves> struct CompactW2Mxfp4Cols {
         r.k0 = k0;
         r.alive = alive;
         r.o = o;
+        r.row_idx = static_cast<std::uint16_t>(16U * tile + col);
         const unsigned row_bytes = m.padded_count >> 1;
         const std::uint8_t *w_row = view.w2_w + m.w2_w_offset + std::size_t(o) * row_bytes;
 #pragma unroll
@@ -970,12 +974,18 @@ template <unsigned Waves> struct CompactW2Mxfp4Cols {
         const rc::ExpertMeta m = view.meta[expert_id];
         const unsigned s_stride = view.geom.hidden / view.geom.group_size;
         const unsigned G = view.geom.group_size;
-        const std::uint8_t *s_row = view.w2_s + m.w2_s_offset + std::size_t(raw.o) * s_stride;
-        const std::uint8_t *g_ptr = view.alive_grp ? (view.alive_grp + m.alive_offset) : nullptr;
+        const std::uint8_t *s_row = s_w2_s
+            ? (s_w2_s + std::size_t(raw.row_idx) * s_stride)
+            : (view.w2_s + m.w2_s_offset + std::size_t(raw.o) * s_stride);
+        const std::uint8_t *g_ptr = s_alive_grp
+            ? s_alive_grp
+            : (view.alive_grp ? (view.alive_grp + m.alive_offset) : nullptr);
         const std::uint16_t *a_ptr = view.alive_idx + m.alive_offset;
         Raw r = raw;
 #pragma unroll
         for (unsigned q = 0; q < 8U; ++q) asm volatile("" : "+v"(r.w[q]));
+        unsigned prev_g = 0xFFFFFFFFU;
+        float prev_sc = 0.0f;
 #pragma unroll
         for (unsigned q = 0; q < 8U; ++q) {
             const unsigned kk = r.k0 + q * 8U;
@@ -987,8 +997,24 @@ template <unsigned Waves> struct CompactW2Mxfp4Cols {
                 for (unsigned p = 0; p < 4U; ++p) {
                     const unsigned k_even = kk + p * 2U;
                     const unsigned k_odd = k_even + 1U;
-                    const float sc0 = (k_even < r.alive) ? w4_e8m0_half(s_row[g_ptr ? g_ptr[k_even] : (a_ptr[k_even] / G)]) : 0.0f;
-                    const float sc1 = (k_odd < r.alive) ? w4_e8m0_half(s_row[g_ptr ? g_ptr[k_odd] : (a_ptr[k_odd] / G)]) : 0.0f;
+                    float sc0 = 0.0f;
+                    if (k_even < r.alive) {
+                        const unsigned g0 = g_ptr ? unsigned(g_ptr[k_even]) : (a_ptr[k_even] / G);
+                        if (g0 != prev_g) {
+                            prev_g = g0;
+                            prev_sc = w4_e8m0_half(s_row[g0]);
+                        }
+                        sc0 = prev_sc;
+                    }
+                    float sc1 = 0.0f;
+                    if (k_odd < r.alive) {
+                        const unsigned g1 = g_ptr ? unsigned(g_ptr[k_odd]) : (a_ptr[k_odd] / G);
+                        if (g1 != prev_g) {
+                            prev_g = g1;
+                            prev_sc = w4_e8m0_half(s_row[g1]);
+                        }
+                        sc1 = prev_sc;
+                    }
                     const std::uint32_t t = r.w[q] >> (8U * p);
                     const _Float16 h0 = static_cast<_Float16>(w4_e2m1_2x(t & 0xFU) * sc0);
                     const _Float16 h1 = static_cast<_Float16>(w4_e2m1_2x((t >> 4U) & 0xFU) * sc1);
@@ -1007,9 +1033,48 @@ template <unsigned TC, unsigned Waves>
 __global__ __launch_bounds__(32 * Waves) void compact_w2_x16_kernel(
     rc::CompactLayerView view, unsigned expert_id, unsigned in_pad, unsigned latent, unsigned rows, unsigned tile0,
     const _Float16 *xt, float *out, const unsigned *tok_idx, const float *tok_wts, float routed_scale) {
+    constexpr unsigned kMaxAliveLds = 7168U;
+    constexpr unsigned kMaxW2ScalesLds = (TC <= 4U) ? (16U * TC * 224U) : 1U;
     __shared__ f16t::Storage<TC> lds;
+    __shared__ std::uint8_t s_alive_grp[kMaxAliveLds];
+    __shared__ std::uint8_t s_w2_s[kMaxW2ScalesLds];
+
+    const rc::ExpertMeta m = view.meta[expert_id];
+    const unsigned alive = m.alive_count;
+    const unsigned G = view.geom.group_size;
+    const unsigned s_stride = view.geom.hidden / G;
+    const bool use_grp_lds = (alive <= kMaxAliveLds) && (s_stride <= 256U);
+    const bool use_w2s_lds = (TC <= 4U) && ((16U * TC * s_stride) <= kMaxW2ScalesLds);
+    if (use_grp_lds) {
+        if (view.alive_grp) {
+            const std::uint8_t *src = view.alive_grp + m.alive_offset;
+            for (unsigned i = threadIdx.x; i < alive; i += 32U * Waves) s_alive_grp[i] = src[i];
+        } else {
+            const std::uint16_t *src = view.alive_idx + m.alive_offset;
+            for (unsigned i = threadIdx.x; i < alive; i += 32U * Waves)
+                s_alive_grp[i] = static_cast<std::uint8_t>(src[i] / G);
+        }
+    }
+    if (use_w2s_lds) {
+        const unsigned n_rows = 16U * TC;
+        const unsigned total = n_rows * s_stride;
+        const std::uint8_t *w2s_base = view.w2_s + m.w2_s_offset;
+        for (unsigned i = threadIdx.x; i < total; i += 32U * Waves) {
+            const unsigned r = i / s_stride;
+            const unsigned g = i - r * s_stride;
+            const unsigned o0 = 16U * tile0 + r;
+            const unsigned o = o0 < latent ? o0 : latent - 1U;
+            s_w2_s[i] = w2s_base[std::size_t(o) * s_stride + g];
+        }
+    }
+    if (use_grp_lds || use_w2s_lds) __syncthreads();
+
     f16t::core<TC>(nullptr, in_pad, rows,
-                   f16t::X16Cols<CompactW2Mxfp4Cols<Waves>>{{view, expert_id, in_pad, latent, rows, tile0}, xt, rows},
+                   f16t::X16Cols<CompactW2Mxfp4Cols<Waves>>{
+                       {view, expert_id, in_pad, latent, rows, tile0,
+                        use_grp_lds ? s_alive_grp : nullptr,
+                        use_w2s_lds ? s_w2_s : nullptr},
+                       xt, rows},
                    lds, WeightedScatterAddStore{out, tok_idx, tok_wts, latent, tile0, latent, routed_scale});
 }
 
