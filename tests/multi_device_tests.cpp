@@ -582,7 +582,7 @@ void registered_models(const std::filesystem::path& root) {
         }
         // Whole-model engines that fit one node and serve one request or concurrent replicas by default.
         if (entry.name == "inkling2-mini" || entry.name == "qwen3.8-flash-next" || entry.name == "qwen4-35b-a3b" ||
-            entry.name == "nemotron-3.5-bolt-e4b") {
+            entry.name == "nemotron-3.5-bolt-e4b" || entry.name == "qwen3.8-27b") {
             const std::string name = entry.name;
             // Two whole-model devices: single for one ready request, replicas for two or more (G21), explicit replicas
             // for every tier and phase.
