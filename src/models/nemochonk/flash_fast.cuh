@@ -2634,6 +2634,7 @@ class FlashFastRunner {
     bool gdp_split2_en_ = false;
     bool wmma_decode_en_ = false;
     bool dsa_wmma_en_ = true;
+    bool dsa_sel_wmma_en_ = false;
     bool batch_idx_en_ = true;
     bool plan_iu4a4_en_ = false;
     bool compact_w4a16_en_ = false;
@@ -2752,6 +2753,7 @@ private:
     float *d_pf_sh_act_ = nullptr;            // [pf_cap, kHidden]
     float *d_pf_sh_out_ = nullptr;            // [pf_cap, kD]
     flash_wy_fa::GdpWyWorkspace wy_ws_{};
+    flash_wy_fa::DsaSelectedWmmaWorkspace dsa_sel_wmma_ws_{};
 
     // Embeddings (mmap/seek read 11 KiB/token to save 2.75 GiB UMA)
     weight::Slice emb_slice_{};
@@ -3044,6 +3046,40 @@ private:
             wmma_decode_x16_cap_ = std::size_t(max_supported_bm()) * max_cols;
             gpu::check(hipMalloc(&d_wmma_decode_x16_, wmma_decode_x16_cap_ * sizeof(_Float16)));
         }
+        if (dsa_sel_wmma_en_ && (dsa_q_heads_ == 16U || dsa_q_heads_ == 32U)) {
+            constexpr unsigned kMaxSplits = 32U;
+            gpu::check(hipMalloc(&dsa_sel_wmma_ws_.part_m,
+                                 flash_wy_fa::dsa_sel_wmma_m_elems(kMaxSplits, dsa_q_heads_) * sizeof(float)));
+            gpu::check(hipMalloc(&dsa_sel_wmma_ws_.part_l,
+                                 flash_wy_fa::dsa_sel_wmma_l_elems(kMaxSplits, dsa_q_heads_) * sizeof(float)));
+            gpu::check(hipMalloc(&dsa_sel_wmma_ws_.part_o,
+                                 flash_wy_fa::dsa_sel_wmma_o_elems(kMaxSplits, dsa_q_heads_, 256U) * sizeof(float)));
+            dsa_sel_wmma_ws_.max_splits = kMaxSplits;
+        }
+    }
+
+    void launch_dsa_selected_attn(const std::uint8_t *kv,
+                                  const float *kv_scales,
+                                  const unsigned *ids,
+                                  const float *q,
+                                  float *out,
+                                  unsigned n,
+                                  hipStream_t stream) {
+        if (dsa_sel_wmma_en_ && n >= 64U && dsa_sel_wmma_ws_.max_splits > 0U) {
+            constexpr unsigned kSplits = 32U;
+            if (dsa_q_heads_ == 16U) {
+                flash_wy_fa::enqueue_dsa_selected_wmma_splitk<16>(
+                    kv, kv_scales, ids, q, out, n, kSplits, dsa_sel_wmma_ws_, stream);
+                return;
+            }
+            if (dsa_q_heads_ == 32U) {
+                flash_wy_fa::enqueue_dsa_selected_wmma_splitk<32>(
+                    kv, kv_scales, ids, q, out, n, kSplits, dsa_sel_wmma_ws_, stream);
+                return;
+            }
+        }
+        selected_fast_kernel<<<dsa_q_heads_, 256, size_t(n) * sizeof(float), stream>>>(
+            kv, kv_scales, ids, q, out, n, 256U);
     }
 
     static bool parse_strict_bool_env(const char *name, bool default_val) {
@@ -3080,6 +3116,7 @@ private:
           wy_en_(strix::envcfg::integer("STRIX_F422_WY", 1) != 0),
           wmma_decode_en_(parse_strict_bool_env("STRIX_F422_WMMA_DECODE", false)),
           dsa_wmma_en_(strix::envcfg::integer("STRIX_F422_DSA_WMMA", 1) != 0),
+          dsa_sel_wmma_en_(parse_strict_bool_env("STRIX_F422_DSA_SEL_WMMA", false)),
           batch_idx_en_(strix::envcfg::integer("STRIX_F422_BATCH_IDX", 1) != 0),
           plan_iu4a4_en_(strix::envcfg::integer("STRIX_F422_PLAN_IU4A4", 0) != 0),
           compact_w4a16_en_(strix::envcfg::integer("STRIX_F422_COMPACT_W4A16", 0) != 0),
@@ -3530,6 +3567,9 @@ private:
         (void)hipFree(d_best_id_);
         (void)hipFree(d_best_val_);
         if (d_wmma_decode_x16_) (void)hipFree(d_wmma_decode_x16_);
+        if (dsa_sel_wmma_ws_.part_m) (void)hipFree(dsa_sel_wmma_ws_.part_m);
+        if (dsa_sel_wmma_ws_.part_l) (void)hipFree(dsa_sel_wmma_ws_.part_l);
+        if (dsa_sel_wmma_ws_.part_o) (void)hipFree(dsa_sel_wmma_ws_.part_o);
         (void)hipHostFree(h_ep_moe_sh_);
         (void)hipHostFree(h_tp_tmp_);
         (void)hipHostFree(h_moe_ids_);
@@ -4257,9 +4297,9 @@ private:
                             gpu::index_scores<<<(n + 255U) / 256U, 256, 0, stream_>>>(
                                 d.idx_keys->p, d.idx_scales->p, d_idx_qr_, d_idx_w_, d_scores_, n, 128U, 8U);
                             dsa_topk_batch_kernel<2048U><<<1, 256, 0, stream_>>>(d_scores_, d_idx_ids_, n - 1U, n);
-                            selected_fast_kernel<<<dsa_q_heads_, 256, size_t(2048U) * sizeof(float), stream_>>>(
+                            launch_dsa_selected_attn(
                                 d.kv->p, d.kv_scales->p, d_idx_ids_,
-                                d_pf_q_ + size_t(tok) * dsa_q_dim_, d_pf_y_ + size_t(tok) * dsa_q_dim_, 2048U, 256U);
+                                d_pf_q_ + size_t(tok) * dsa_q_dim_, d_pf_y_ + size_t(tok) * dsa_q_dim_, 2048U, stream_);
                         }
                     }
                     pfsync();
@@ -4928,8 +4968,8 @@ private:
                     sel_ptr = d_idx_ids_;
                     k_sel = 2048U;
                 }
-                selected_fast_kernel<<<dsa_q_heads_, 256, size_t(k_sel) * sizeof(float), stream_>>>(
-                    d.kv->p, d.kv_scales->p, sel_ptr, d_q_, d_y_, k_sel, 256U);
+                launch_dsa_selected_attn(
+                    d.kv->p, d.kv_scales->p, sel_ptr, d_q_, d_y_, k_sel, stream_);
                 d.used = n;
                 gemv(d.wo, d_y_, world_ > 1 ? d_tp_tmp_ : d_tmp_);
                 if (world_ <= 1) {
@@ -5304,7 +5344,7 @@ private:
             sel_ptr = d_idx_ids_;
             k_sel = 2048U;
         }
-        selected_fast_kernel<<<dsa_q_heads_, 256, size_t(k_sel) * sizeof(float), stream_>>>(d.kv->p, d.kv_scales->p, sel_ptr, d_q_, d_y_, k_sel, 256U);
+        launch_dsa_selected_attn(d.kv->p, d.kv_scales->p, sel_ptr, d_q_, d_y_, k_sel, stream_);
         if (mtp_prof_en_) {
             gpu::check(hipStreamSynchronize(stream_));
             mtp_prof_.draft_dsa_sel_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - ds0).count();
@@ -5653,9 +5693,9 @@ private:
                             sel_ptr = d_idx_ids_;
                             k_sel = 2048U;
                         }
-                        selected_fast_kernel<<<dsa_q_heads_, 256, size_t(k_sel) * sizeof(float), stream_>>>(
+                        launch_dsa_selected_attn(
                             d.kv->p, d.kv_scales->p, sel_ptr,
-                            d_ver_q_ + size_t(t) * dsa_q_dim_, d_ver_y_ + size_t(t) * dsa_q_dim_, k_sel, 256U);
+                            d_ver_q_ + size_t(t) * dsa_q_dim_, d_ver_y_ + size_t(t) * dsa_q_dim_, k_sel, stream_);
                     }
                     if (mtp_prof_en_) {
                         gpu::check(hipStreamSynchronize(stream_));
@@ -6175,9 +6215,9 @@ private:
                 sel_ptr = d_idx_ids_;
                 k_sel = 2048U;
             }
-            selected_fast_kernel<<<dsa_q_heads_, 256, size_t(k_sel) * sizeof(float), stream_>>>(
+            launch_dsa_selected_attn(
                 skv.kv->p, skv.kv_scales->p, sel_ptr,
-                d_ver_q_ + std::size_t(c) * dsa_q_dim_, d_ver_y_ + std::size_t(c) * dsa_q_dim_, k_sel, 256U);
+                d_ver_q_ + std::size_t(c) * dsa_q_dim_, d_ver_y_ + std::size_t(c) * dsa_q_dim_, k_sel, stream_);
             skv.used = n;
         }
         if (world_ > 1) {
@@ -6407,10 +6447,10 @@ private:
                                 sel_ptr = d_idx_ids_;
                                 k_sel = 2048U;
                             }
-                            selected_fast_kernel<<<dsa_q_heads_, 256, size_t(k_sel) * sizeof(float), stream_>>>(
+                            launch_dsa_selected_attn(
                                 skv.kv->p, skv.kv_scales->p, sel_ptr,
                                 d_ver_q_ + std::size_t(row) * dsa_q_dim_,
-                                d_ver_y_ + std::size_t(row) * dsa_q_dim_, k_sel, 256U);
+                                d_ver_y_ + std::size_t(row) * dsa_q_dim_, k_sel, stream_);
                         }
                         skv.used += per_slot_bm;
                     }
