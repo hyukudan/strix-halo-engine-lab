@@ -2298,6 +2298,158 @@ __global__ void mxfp4_w2_one_batch_ts_kernel(ts_dg_device_view view,
     if (lane == 0)
         y_slots_all[std::size_t(slot_idx[ri]) * kLatent + r] = acc;
 }
+
+// Fused multi-row single-expert W1/W2 (n_rows in 2..8): decodes each packed MXFP4
+// byte + E8M0 scale ONCE in registers and reuses across all NROWS token-routes.
+// Matches the T=1 FP32 accumulation & ReLU^2+tanh clamp arithmetic exactly
+// (zero BF16 weight expansion, zero BF16 activation rounding, 2 launches vs 7).
+template <unsigned NROWS>
+__device__ __forceinline__ void mxfp4_dot_row_multi_ts(const std::uint8_t *__restrict__ w_base,
+                                                       const std::uint8_t *__restrict__ s_row,
+                                                       unsigned n_grp,
+                                                       unsigned lane,
+                                                       const float4 *(&x4_rows)[NROWS],
+                                                       float (&acc)[NROWS]) {
+    const uint4 *w4 = reinterpret_cast<const uint4 *>(w_base);
+#pragma unroll
+    for (unsigned ri = 0; ri < NROWS; ++ri) acc[ri] = 0.0f;
+
+    for (unsigned g = lane; g < n_grp; g += 32U) {
+        const uint4 wv = __ldg(w4 + g);
+        const float sc = 0.5f * dev_e8m0(__ldg(s_row + g));
+        const unsigned xb = g << 3;
+        float part_sum[NROWS];
+#pragma unroll
+        for (unsigned ri = 0; ri < NROWS; ++ri) part_sum[ri] = 0.0f;
+
+        auto dot_u32 = [&](std::uint32_t u, unsigned off) {
+            const float w0 = dev_e2m1_2x(u);
+            const float w1 = dev_e2m1_2x(u >> 4);
+            const float w2 = dev_e2m1_2x(u >> 8);
+            const float w3 = dev_e2m1_2x(u >> 12);
+            const float w4v = dev_e2m1_2x(u >> 16);
+            const float w5 = dev_e2m1_2x(u >> 20);
+            const float w6 = dev_e2m1_2x(u >> 24);
+            const float w7 = dev_e2m1_2x(u >> 28);
+#pragma unroll
+            for (unsigned ri = 0; ri < NROWS; ++ri) {
+                const float4 a = __ldg(x4_rows[ri] + xb + off);
+                const float4 b = __ldg(x4_rows[ri] + xb + off + 1U);
+                float ps = part_sum[ri];
+                ps = fmaf(w0, a.x, ps);
+                ps = fmaf(w1, a.y, ps);
+                ps = fmaf(w2, a.z, ps);
+                ps = fmaf(w3, a.w, ps);
+                ps = fmaf(w4v, b.x, ps);
+                ps = fmaf(w5, b.y, ps);
+                ps = fmaf(w6, b.z, ps);
+                ps = fmaf(w7, b.w, ps);
+                part_sum[ri] = ps;
+            }
+        };
+        dot_u32(wv.x, 0U);
+        dot_u32(wv.y, 2U);
+        dot_u32(wv.z, 4U);
+        dot_u32(wv.w, 6U);
+#pragma unroll
+        for (unsigned ri = 0; ri < NROWS; ++ri)
+            acc[ri] = fmaf(part_sum[ri], sc, acc[ri]);
+    }
+}
+
+template <unsigned NROWS>
+__global__ void mxfp4_w1_multi_batch_ts_kernel(ts_dg_device_view view,
+                                               int gated_layer,
+                                               unsigned unit,
+                                               const float *__restrict__ z_all,
+                                               const unsigned *__restrict__ row_idx,
+                                               float *__restrict__ act_out,
+                                               float clamp) {
+    const int64_t ts_slot = ts_dg_slot(&view, gated_layer, int32_t(unit));
+    if (ts_slot < 0) return;
+
+    const unsigned wid = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned r = blockIdx.x * 4U + wid;
+    if (r >= kHidden) return;
+
+    const auto part = view.parts[0];
+    const std::uint8_t *base = static_cast<const std::uint8_t *>(part.base) + std::size_t(ts_slot) * part.stride;
+    constexpr unsigned n_grp = kLatent >> 5; // 48
+    const std::uint8_t *w_row = base + kW1WOff + std::size_t(r) * (kLatent >> 1);
+    const std::uint8_t *s_row = base + kW1SOff + std::size_t(r) * n_grp;
+
+    const float4 *x4_rows[NROWS];
+#pragma unroll
+    for (unsigned ri = 0; ri < NROWS; ++ri)
+        x4_rows[ri] = reinterpret_cast<const float4 *>(z_all + std::size_t(row_idx[ri]) * kLatent);
+
+    float acc[NROWS];
+    mxfp4_dot_row_multi_ts<NROWS>(w_row, s_row, n_grp, lane, x4_rows, acc);
+
+#pragma unroll
+    for (unsigned ri = 0; ri < NROWS; ++ri) {
+        const float v = warp_sum32(acc[ri]);
+        if (lane == 0)
+            act_out[std::size_t(ri) * kHidden + r] = apply_sq_clamp(v, clamp);
+    }
+}
+
+template <unsigned NROWS>
+__global__ void mxfp4_w2_multi_batch_ts_kernel(ts_dg_device_view view,
+                                               int gated_layer,
+                                               unsigned unit,
+                                               const float *__restrict__ act_in,
+                                               const unsigned *__restrict__ slot_idx,
+                                               float *__restrict__ y_slots_all) {
+    const int64_t ts_slot = ts_dg_slot(&view, gated_layer, int32_t(unit));
+    if (ts_slot < 0) return;
+
+    const unsigned wid = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31U;
+    const unsigned r = blockIdx.x * 4U + wid;
+    if (r >= kLatent) return;
+
+    const auto part = view.parts[0];
+    const std::uint8_t *base = static_cast<const std::uint8_t *>(part.base) + std::size_t(ts_slot) * part.stride;
+    constexpr unsigned n_grp = kHidden >> 5; // 224
+    const std::uint8_t *w_row = base + kW2WOff + std::size_t(r) * (kHidden >> 1);
+    const std::uint8_t *s_row = base + kW2SOff + std::size_t(r) * n_grp;
+
+    const float4 *x4_rows[NROWS];
+#pragma unroll
+    for (unsigned ri = 0; ri < NROWS; ++ri)
+        x4_rows[ri] = reinterpret_cast<const float4 *>(act_in + std::size_t(ri) * kHidden);
+
+    float acc[NROWS];
+    mxfp4_dot_row_multi_ts<NROWS>(w_row, s_row, n_grp, lane, x4_rows, acc);
+
+#pragma unroll
+    for (unsigned ri = 0; ri < NROWS; ++ri) {
+        const float v = warp_sum32(acc[ri]);
+        if (lane == 0)
+            y_slots_all[std::size_t(slot_idx[ri]) * kLatent + r] = v;
+    }
+}
+
+template <unsigned NROWS>
+inline void launch_mxfp4_multi_ts_pair(ts_dg_device_view view,
+                                       int g,
+                                       unsigned eid,
+                                       const float *z_all,
+                                       const unsigned *toks_p,
+                                       const unsigned *slots_p,
+                                       float *act_buf,
+                                       float *y_slots_all,
+                                       float clamp,
+                                       cudaStream_t stream) {
+    const dim3 g1((kHidden + 3U) / 4U, 1);
+    mxfp4_w1_multi_batch_ts_kernel<NROWS><<<g1, 128, 0, stream>>>(
+        view, g, eid, z_all, toks_p, act_buf, clamp);
+    const dim3 g2((kLatent + 3U) / 4U, 1);
+    mxfp4_w2_multi_batch_ts_kernel<NROWS><<<g2, 128, 0, stream>>>(
+        view, g, eid, act_buf, slots_p, y_slots_all);
+}
 #endif
 
 __global__ void reduce_routed_slots_batch_kernel(const float *__restrict__ y_slots_all,
@@ -2824,7 +2976,17 @@ class FlashFastCudaRunner {
     }
 
 #ifdef STRIX_ROW_TIERSTREAM
-    void launch_ts_expert(int g, unsigned eid, std::size_t w1_bytes, std::size_t w2_bytes) {
+    static int mxfp4_multi_mode() {
+        static const int mode = [] {
+            const char *v = std::getenv("STRIX_F422_MXFP4_MULTI");
+            if (!v || !*v) return 1; // default: verify / small T <= 4
+            if (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0) return 0;
+            if (std::strcmp(v, "2") == 0 || std::strcmp(v, "all") == 0) return 2; // also prefill n_rows <= 8
+            return 1;
+        }();
+        return mode;
+    }
+    void launch_ts_expert(int g, unsigned eid, std::size_t w1_bytes, std::size_t w2_bytes, unsigned T = 1U) {
         const unsigned n_rows = exp_cnt_[eid];
         const unsigned off = exp_off_[eid];
         const unsigned *toks_p = d_row_idx_.ptr + off;
@@ -2838,6 +3000,17 @@ class FlashFastCudaRunner {
             const dim3 g2((kLatent + 7U) / 8U, 1);
             mxfp4_w2_one_batch_ts_kernel<<<g2, 256, 0, stream_>>>(
                 ts_view_, g, eid, d_act_slots_.ptr, slots_p, 1U, d_y_slots_.ptr);
+        } else if (n_rows <= 8U && ((mxfp4_multi_mode() == 1 && T <= 4U) || mxfp4_multi_mode() == 2)) {
+            d_act_slots_.ensure(std::size_t(n_rows) * kHidden);
+            switch (n_rows) {
+                case 2U: launch_mxfp4_multi_ts_pair<2U>(ts_view_, g, eid, d_z_.ptr, toks_p, slots_p, d_act_slots_.ptr, d_y_slots_.ptr, kClamp, stream_); break;
+                case 3U: launch_mxfp4_multi_ts_pair<3U>(ts_view_, g, eid, d_z_.ptr, toks_p, slots_p, d_act_slots_.ptr, d_y_slots_.ptr, kClamp, stream_); break;
+                case 4U: launch_mxfp4_multi_ts_pair<4U>(ts_view_, g, eid, d_z_.ptr, toks_p, slots_p, d_act_slots_.ptr, d_y_slots_.ptr, kClamp, stream_); break;
+                case 5U: launch_mxfp4_multi_ts_pair<5U>(ts_view_, g, eid, d_z_.ptr, toks_p, slots_p, d_act_slots_.ptr, d_y_slots_.ptr, kClamp, stream_); break;
+                case 6U: launch_mxfp4_multi_ts_pair<6U>(ts_view_, g, eid, d_z_.ptr, toks_p, slots_p, d_act_slots_.ptr, d_y_slots_.ptr, kClamp, stream_); break;
+                case 7U: launch_mxfp4_multi_ts_pair<7U>(ts_view_, g, eid, d_z_.ptr, toks_p, slots_p, d_act_slots_.ptr, d_y_slots_.ptr, kClamp, stream_); break;
+                default: launch_mxfp4_multi_ts_pair<8U>(ts_view_, g, eid, d_z_.ptr, toks_p, slots_p, d_act_slots_.ptr, d_y_slots_.ptr, kClamp, stream_); break;
+            }
         } else {
             const float alpha = 1.0f, beta = 0.0f;
             // Fast path: dequantize W1/W2 ONCE into BF16 + cublasGemmEx BF16 TC!
@@ -3013,7 +3186,7 @@ class FlashFastCudaRunner {
             prof_ts_wait_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tw0).count();
             const auto tg0 = std::chrono::steady_clock::now();
             for (unsigned eid : h_hits_)
-                launch_ts_expert(g, eid, w1_bytes, w2_bytes);
+                launch_ts_expert(g, eid, w1_bytes, w2_bytes, T);
             prof_moe_gpu_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tg0).count();
         }
 
@@ -3075,7 +3248,7 @@ class FlashFastCudaRunner {
 
                 const auto tg0 = std::chrono::steady_clock::now();
                 for (std::size_t ui = 0; ui < taken; ++ui)
-                    launch_ts_expert(g, h_misses_[pos + ui], w1_bytes, w2_bytes);
+                    launch_ts_expert(g, h_misses_[pos + ui], w1_bytes, w2_bytes, T);
                 gpu::check(cudaStreamSynchronize(stream_));
                 prof_moe_gpu_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tg0).count();
                 const auto tr1 = std::chrono::steady_clock::now();
