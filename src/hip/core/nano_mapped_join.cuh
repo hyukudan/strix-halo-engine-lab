@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
 #include <utility>
 
@@ -117,8 +118,10 @@ public:
     const T& operator[](std::size_t i) const noexcept { return ptr_[i]; }
 };
 
-// Coherent GPU-mapped host frame pair (TX/RX) for zero-copy BF16 decode joins.
+// Coherent GPU-mapped host frame pair (TX/RX) for BF16 decode joins.
 // Mirrors strix::dist::MappedReduction::Storage (hipHostMallocMapped | hipHostMallocCoherent).
+// Eliminates HIP payload D2H/H2D staging copies and host BF16 scalar loops; note that
+// exchange_bf16_raw (flash_fast.cuh) still copies the packed BF16 payload through its own tx_/rx_ frame buffers.
 class MappedJoinFrame {
     struct Slot {
         std::uint16_t* cpu = nullptr;
@@ -168,6 +171,7 @@ public:
 
     void ensure(std::size_t n_elems) {
         if (n_elems <= cap_elems_) return;
+        cap_elems_ = 0;
         tx_.alloc(n_elems);
         rx_.alloc(n_elems);
         cap_elems_ = n_elems;
@@ -217,10 +221,10 @@ static __global__ void sum_bf16_pair_kernel(const std::uint16_t* __restrict__ lo
     else dst2[i - n1] = sum;
 }
 
-inline void launch_pack_bf16_pair(hipStream_t stream,
-                                  const float* src1, std::size_t n1,
-                                  const float* src2, std::size_t n2,
-                                  std::uint16_t* dst_bf16) {
+static inline void launch_pack_bf16_pair(hipStream_t stream,
+                                         const float* src1, std::size_t n1,
+                                         const float* src2, std::size_t n2,
+                                         std::uint16_t* dst_bf16) {
     const std::size_t total = n1 + n2;
     if (total == 0) return;
     constexpr unsigned kThreads = 256U;
@@ -228,11 +232,11 @@ inline void launch_pack_bf16_pair(hipStream_t stream,
     pack_bf16_pair_kernel<<<blocks, kThreads, 0, stream>>>(src1, n1, src2, n2, dst_bf16);
 }
 
-inline void launch_sum_bf16_pair(hipStream_t stream,
-                                 const std::uint16_t* local_bf16,
-                                 const std::uint16_t* remote_bf16,
-                                 float* dst1, std::size_t n1,
-                                 float* dst2, std::size_t n2) {
+static inline void launch_sum_bf16_pair(hipStream_t stream,
+                                        const std::uint16_t* local_bf16,
+                                        const std::uint16_t* remote_bf16,
+                                        float* dst1, std::size_t n1,
+                                        float* dst2, std::size_t n2) {
     const std::size_t total = n1 + n2;
     if (total == 0) return;
     constexpr unsigned kThreads = 256U;

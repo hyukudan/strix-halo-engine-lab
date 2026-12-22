@@ -11108,6 +11108,8 @@ struct NanoRunner {
         const size_t total_n = n_floats + n_floats2;
         const bool use_mapped = strix::hip::core::nano_mapped_join::mapped_decode_join_enabled() &&
                                 bool(ep_hooks.exchange_raw_u16) &&
+                                total_n >= 1024U &&
+                                total_n != cfg.latent &&
                                 ep_mapped_join.capacity() >= total_n;
         if (use_mapped) {
             strix::hip::core::nano_mapped_join::launch_pack_bf16_pair(
