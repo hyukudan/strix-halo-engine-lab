@@ -12,6 +12,7 @@
 #include "models/nemochonk/flash_wy_fa.cuh"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include <hip/hip_runtime.h>
+#include "strix/env_flags.hpp"
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -544,8 +545,8 @@ inline void launch_moe_b17_w4a16_wmma(
     hipStream_t stream) {
     auto *z_f16 = reinterpret_cast<_Float16 *>(moe_z_f16_buf);
     auto *act_f16 = reinterpret_cast<_Float16 *>(moe_act_f16_buf);
-    static const bool use_bm32 = (std::getenv("STRIX_NANO_MOE_BM32") != nullptr);
-    static const bool use_bk64 = (std::getenv("STRIX_NANO_MOE_BK64") != nullptr);
+    static const bool use_bm32 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_BM32") != nullptr);
+    static const bool use_bk64 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_MOE_BK64") != nullptr);
 
     gather_f32_to_f16_kernel<<<dim3(1U, total_slots), 128, 0, stream>>>(
         moe_z_f32, sorted_tok, z_f16, total_slots, latent);
