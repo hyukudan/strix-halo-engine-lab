@@ -5,12 +5,15 @@
 #include "h3_cuda_backend.hpp"
 #include "h3_cuda_common.cuh"
 #include "h3/gemm/ref.hpp"
+#include "strix/env_flags.hpp"
 
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <future>
 #include <iostream>
 #include <stdexcept>
+#include <unordered_map>
 #include <vector>
 
 namespace strix::h3::cuda {
@@ -18,6 +21,41 @@ namespace strix::h3::cuda {
 namespace {
 
 using namespace strix::h3::block;
+
+bool prof_enabled() {
+    static const bool on = []() {
+        const char* s = strix::envcfg::lookup_unrecorded("STRIX_H3_CUDA_PROF");
+        return s && s[0] == '1' && s[1] == '\0';
+    }();
+    return on;
+}
+
+std::uint64_t hash_adaln_key(std::uint32_t nt, std::uint32_t mrows, const std::vector<float>& t_vals) {
+    std::uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](const void* p, std::size_t n) {
+        const auto* b = static_cast<const unsigned char*>(p);
+        for (std::size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ULL;
+    };
+    mix(&nt, sizeof(nt));
+    mix(&mrows, sizeof(mrows));
+    mix(t_vals.data(), t_vals.size() * sizeof(float));
+    return h;
+}
+
+struct BlockModCache {
+    DevBuf mod[6];
+};
+
+struct AdaCacheEntry {
+    std::vector<BlockModCache> blocks;
+    std::uint64_t bytes = 0;
+};
+
+struct ProfSlot {
+    cudaEvent_t a = nullptr;
+    cudaEvent_t b = nullptr;
+    int kind = 0;  // 0=ada, 1=quant, 2=gemm, 3=attn, 4=glue, 5=head
+};
 
 struct LinearDev {
     DevBuf w, ws;
@@ -118,8 +156,41 @@ struct CudaDitEngine::Impl {
     // Refiner scratch
     DevBuf d_rx, d_rh, d_ro, d_rqkv, d_rq, d_rk, d_rao, d_rf1, d_rsw;
 
-    explicit Impl(const GlobalWeights& gw) : g(gw) {
+    // R10: adaLN cache keyed by (nt, mrows, t_vals)
+    std::unordered_map<std::uint64_t, AdaCacheEntry> ada_cache;
+    std::uint64_t ada_cache_bytes = 0;
+
+    // P0.1: opt-in CUDA event stage profiling (STRIX_H3_CUDA_PROF=1)
+    bool prof = false;
+    cudaEvent_t prof_step_start = nullptr;
+    cudaEvent_t prof_step_end = nullptr;
+    std::vector<ProfSlot> prof_slots;
+    std::size_t prof_used = 0;
+
+    void prof_reset() {
+        prof_used = 0;
+    }
+
+    ProfSlot& prof_next(int kind) {
+        if (prof_used >= prof_slots.size()) {
+            ProfSlot s{};
+            s.kind = kind;
+            cuda_check(cudaEventCreate(&s.a), "prof event create a");
+            cuda_check(cudaEventCreate(&s.b), "prof event create b");
+            prof_slots.push_back(s);
+        }
+        ProfSlot& slot = prof_slots[prof_used++];
+        slot.kind = kind;
+        return slot;
+    }
+
+    explicit Impl(const GlobalWeights& gw) : g(gw), prof(prof_enabled()) {
         cuda_check(cudaStreamCreate(&stream), "create stream");
+        if (prof) {
+            cuda_check(cudaEventCreate(&prof_step_start), "prof step start");
+            cuda_check(cudaEventCreate(&prof_step_end), "prof step end");
+            prof_slots.reserve(700);
+        }
 
         std::vector<std::uint16_t> silu;
         build_silu_table(silu);
@@ -179,6 +250,12 @@ struct CudaDitEngine::Impl {
     }
 
     ~Impl() {
+        for (auto& s : prof_slots) {
+            if (s.a) cudaEventDestroy(s.a);
+            if (s.b) cudaEventDestroy(s.b);
+        }
+        if (prof_step_start) cudaEventDestroy(prof_step_start);
+        if (prof_step_end) cudaEventDestroy(prof_step_end);
         if (stream) cudaStreamDestroy(stream);
     }
 
@@ -218,20 +295,37 @@ struct CudaDitEngine::Impl {
 
     void run_linear(const LinearDev& lin, const std::uint16_t* d_in, std::uint32_t m,
                     std::uint16_t* d_out, bool fuse_swiglu) {
+        if (!prof) {
+            launch_convrot_quantize(d_in, lin.k, m, lin.k,
+                                    d_q_i8.as<std::int8_t>(), d_q_scale.as<float>(),
+                                    d_flushed.as<unsigned>(), stream);
+            launch_int8_imma_gemm(d_q_i8.as<std::int8_t>(), d_q_scale.as<float>(),
+                                  lin.w.as<std::int8_t>(), lin.ws.as<float>(),
+                                  m, lin.n, lin.k, d_out, fuse_swiglu,
+                                  silu_table.as<std::uint16_t>(), stream);
+            return;
+        }
+        ProfSlot& sq = prof_next(1);
+        cudaEventRecord(sq.a, stream);
         launch_convrot_quantize(d_in, lin.k, m, lin.k,
                                 d_q_i8.as<std::int8_t>(), d_q_scale.as<float>(),
                                 d_flushed.as<unsigned>(), stream);
+        cudaEventRecord(sq.b, stream);
+
+        ProfSlot& sg = prof_next(2);
+        cudaEventRecord(sg.a, stream);
         launch_int8_imma_gemm(d_q_i8.as<std::int8_t>(), d_q_scale.as<float>(),
                               lin.w.as<std::int8_t>(), lin.ws.as<float>(),
                               m, lin.n, lin.k, d_out, fuse_swiglu,
                               silu_table.as<std::uint16_t>(), stream);
+        cudaEventRecord(sg.b, stream);
     }
 };
 
 CudaDitEngine::CudaDitEngine(const GlobalWeights& g) : impl_(std::make_unique<Impl>(g)) {}
 CudaDitEngine::~CudaDitEngine() = default;
 
-std::uint64_t CudaDitEngine::resident_bytes() const { return impl_->resident + impl_->sparse_ws.bytes; }
+std::uint64_t CudaDitEngine::resident_bytes() const { return impl_->resident + impl_->sparse_ws.bytes + impl_->ada_cache_bytes; }
 
 void CudaDitEngine::set_sparse_options(const SparseOptions& opts) {
     impl_->sparse_opts = opts;
@@ -244,9 +338,26 @@ void CudaDitEngine::load_blocks(BlockSource& source, std::uint32_t max_rows) {
     auto& I = *impl_;
     const std::uint32_t nblk = source.num_blocks();
     I.blocks.resize(nblk);
+
+    // R9: 1-block-ahead async prefetch overlaps host block load with fc1 permute + PCIe upload.
+    std::future<std::shared_ptr<const BlockWeights>> next_blk;
+    if (nblk > 0) {
+        next_blk = std::async(std::launch::async, [&source]() { return source.block(0); });
+    }
     for (std::uint32_t i = 0; i < nblk; ++i) {
-        const auto b = source.block(i);
+        std::shared_ptr<const BlockWeights> b;
+        try {
+            b = next_blk.get();
+            if (i + 1U < nblk) {
+                const std::uint32_t ni = i + 1U;
+                next_blk = std::async(std::launch::async, [&source, ni]() { return source.block(ni); });
+            }
+        } catch (...) {
+            if (next_blk.valid()) next_blk.wait();
+            throw;
+        }
         if (b->qkv.operand != gemm::Operand::int8_convrot) {
+            if (next_blk.valid()) next_blk.wait();
             throw std::runtime_error("h3 cuda: currently supports int8_convrot checkpoints");
         }
         auto& bd = I.blocks[i];
@@ -420,49 +531,149 @@ StreamOutputs CudaDitEngine::forward_step(const PackedLayout& L,
     auto* o = I.d_o.as<std::uint16_t>();
     auto* mr = I.d_mod_row.as<std::uint32_t>();
 
+    // R10: look up or populate cached adaLN modulation vectors for this (nt, mrows, t_vals).
+    const std::uint64_t ada_key = hash_adaln_key(nt, mrows, p.t_vals);
+    AdaCacheEntry* ada_entry = nullptr;
+    bool ada_hit = false;
+    {
+        auto it = I.ada_cache.find(ada_key);
+        if (it != I.ada_cache.end() && it->second.blocks.size() == I.blocks.size()) {
+            ada_entry = &it->second;
+            ada_hit = true;
+        } else if (I.ada_cache.size() < 16U) {
+            AdaCacheEntry entry;
+            entry.blocks.resize(I.blocks.size());
+            const std::size_t mod_bytes = static_cast<std::size_t>(mrows) * kHidden * 2;
+            for (auto& bm : entry.blocks) {
+                for (int j = 0; j < 6; ++j) {
+                    bm.mod[j].alloc(mod_bytes);
+                    entry.bytes += mod_bytes;
+                }
+            }
+            I.ada_cache_bytes += entry.bytes;
+            auto [ins_it, _] = I.ada_cache.emplace(ada_key, std::move(entry));
+            ada_entry = &ins_it->second;
+        }
+    }
+
+    if (I.prof) {
+        I.prof_reset();
+        cudaEventRecord(I.prof_step_start, I.stream);
+    }
+
     // 2. Run all 50 DiT blocks (zero host syncs inside loop!)
     for (std::size_t i = 0; i < I.blocks.size(); ++i) {
         const auto& bd = I.blocks[i];
-        launch_linear_f64(I.d_temb.as<float>(), I.g.basis, nt,
-                          bd.ada_w.as<float>(), bd.ada_b.as<float>(),
-                          bd.ada_n, I.g.basis, I.d_ada.as<float>(), I.stream);
-        launch_mod_vectors(I.d_ada.as<float>(), mrows, mod_ptr, I.stream);
+        if (ada_entry) {
+            for (int j = 0; j < 6; ++j) mod_ptr[j] = ada_entry->blocks[i].mod[j].as<std::uint16_t>();
+        }
+        if (!ada_hit) {
+            if (I.prof) {
+                ProfSlot& sa = I.prof_next(0);
+                cudaEventRecord(sa.a, I.stream);
+                launch_linear_f64(I.d_temb.as<float>(), I.g.basis, nt,
+                                  bd.ada_w.as<float>(), bd.ada_b.as<float>(),
+                                  bd.ada_n, I.g.basis, I.d_ada.as<float>(), I.stream);
+                launch_mod_vectors(I.d_ada.as<float>(), mrows, mod_ptr, I.stream);
+                cudaEventRecord(sa.b, I.stream);
+            } else {
+                launch_linear_f64(I.d_temb.as<float>(), I.g.basis, nt,
+                                  bd.ada_w.as<float>(), bd.ada_b.as<float>(),
+                                  bd.ada_n, I.g.basis, I.d_ada.as<float>(), I.stream);
+                launch_mod_vectors(I.d_ada.as<float>(), mrows, mod_ptr, I.stream);
+            }
+        }
 
         // Attention sublayer
-        launch_rmsnorm_mod(x, bd.norm1.as<std::uint16_t>(), mr, mod_ptr[1], mod_ptr[0],
-                           S, kHidden, kNormEps, h, I.stream);
+        if (I.prof) {
+            ProfSlot& sg = I.prof_next(4);
+            cudaEventRecord(sg.a, I.stream);
+            launch_rmsnorm_mod(x, bd.norm1.as<std::uint16_t>(), mr, mod_ptr[1], mod_ptr[0],
+                               S, kHidden, kNormEps, h, I.stream);
+            cudaEventRecord(sg.b, I.stream);
+        } else {
+            launch_rmsnorm_mod(x, bd.norm1.as<std::uint16_t>(), mr, mod_ptr[1], mod_ptr[0],
+                               S, kHidden, kNormEps, h, I.stream);
+        }
         I.run_linear(bd.qkv, h, S, I.d_qkv.as<std::uint16_t>(), false);
-        launch_qk_norm_rope(I.d_qkv.as<std::uint16_t>(), S,
-                            bd.q_norm.as<std::uint16_t>(), bd.k_norm.as<std::uint16_t>(),
-                            I.d_rc.as<std::uint16_t>(), I.d_rs.as<std::uint16_t>(),
-                            kNormEps, I.d_q.as<std::uint16_t>(), I.d_k.as<std::uint16_t>(), I.stream);
+        if (I.prof) {
+            ProfSlot& sg = I.prof_next(4);
+            cudaEventRecord(sg.a, I.stream);
+            launch_qk_norm_rope(I.d_qkv.as<std::uint16_t>(), S,
+                                bd.q_norm.as<std::uint16_t>(), bd.k_norm.as<std::uint16_t>(),
+                                I.d_rc.as<std::uint16_t>(), I.d_rs.as<std::uint16_t>(),
+                                kNormEps, I.d_q.as<std::uint16_t>(), I.d_k.as<std::uint16_t>(), I.stream);
+            cudaEventRecord(sg.b, I.stream);
+        } else {
+            launch_qk_norm_rope(I.d_qkv.as<std::uint16_t>(), S,
+                                bd.q_norm.as<std::uint16_t>(), bd.k_norm.as<std::uint16_t>(),
+                                I.d_rc.as<std::uint16_t>(), I.d_rs.as<std::uint16_t>(),
+                                kNormEps, I.d_q.as<std::uint16_t>(), I.d_k.as<std::uint16_t>(), I.stream);
+        }
         const bool use_sparse = I.sparse_opts.enabled &&
                                 S >= 256U && vseg.start < S &&
                                 model_call >= I.sparse_opts.dense_calls &&
                                 i >= I.sparse_opts.dense_layers &&
                                 !(i < 64U && ((I.sparse_opts.dense_layer_mask >> i) & 1ULL));
-        if (use_sparse) {
-            launch_flash_attn_bf16_d128_sparse(I.d_q.as<std::uint16_t>(), I.d_k.as<std::uint16_t>(),
-                                               I.d_qkv.as<std::uint16_t>() + 2U * kInner, 3U * kInner,
-                                               S, vseg.start, I.sparse_opts, I.sparse_ws,
-                                               I.d_ao.as<std::uint16_t>(), I.stream);
+        auto run_attn = [&]() {
+            if (use_sparse) {
+                launch_flash_attn_bf16_d128_sparse(I.d_q.as<std::uint16_t>(), I.d_k.as<std::uint16_t>(),
+                                                   I.d_qkv.as<std::uint16_t>() + 2U * kInner, 3U * kInner,
+                                                   S, vseg.start, I.sparse_opts, I.sparse_ws,
+                                                   I.d_ao.as<std::uint16_t>(), I.stream);
+            } else {
+                launch_flash_attn_bf16_d128(I.d_q.as<std::uint16_t>(), I.d_k.as<std::uint16_t>(),
+                                            I.d_qkv.as<std::uint16_t>() + 2U * kInner, 3U * kInner, S, S,
+                                            I.d_ao.as<std::uint16_t>(), I.stream);
+            }
+        };
+        if (I.prof) {
+            ProfSlot& sat = I.prof_next(3);
+            cudaEventRecord(sat.a, I.stream);
+            run_attn();
+            cudaEventRecord(sat.b, I.stream);
         } else {
-            launch_flash_attn_bf16_d128(I.d_q.as<std::uint16_t>(), I.d_k.as<std::uint16_t>(),
-                                        I.d_qkv.as<std::uint16_t>() + 2U * kInner, 3U * kInner, S, S,
-                                        I.d_ao.as<std::uint16_t>(), I.stream);
+            run_attn();
         }
         I.run_linear(bd.out, I.d_ao.as<std::uint16_t>(), S, o, false);
-        launch_gate_residual(x, o, mr, mod_ptr[2], S, kHidden, I.stream);
+        if (I.prof) {
+            ProfSlot& sg = I.prof_next(4);
+            cudaEventRecord(sg.a, I.stream);
+            launch_gate_residual(x, o, mr, mod_ptr[2], S, kHidden, I.stream);
+            cudaEventRecord(sg.b, I.stream);
+        } else {
+            launch_gate_residual(x, o, mr, mod_ptr[2], S, kHidden, I.stream);
+        }
 
         // MLP sublayer (fused fc1 + SwiGLU!)
-        launch_rmsnorm_mod(x, bd.norm2.as<std::uint16_t>(), mr, mod_ptr[4], mod_ptr[3],
-                           S, kHidden, kNormEps, h, I.stream);
+        if (I.prof) {
+            ProfSlot& sg = I.prof_next(4);
+            cudaEventRecord(sg.a, I.stream);
+            launch_rmsnorm_mod(x, bd.norm2.as<std::uint16_t>(), mr, mod_ptr[4], mod_ptr[3],
+                               S, kHidden, kNormEps, h, I.stream);
+            cudaEventRecord(sg.b, I.stream);
+        } else {
+            launch_rmsnorm_mod(x, bd.norm2.as<std::uint16_t>(), mr, mod_ptr[4], mod_ptr[3],
+                               S, kHidden, kNormEps, h, I.stream);
+        }
         I.run_linear(bd.fc1, h, S, I.d_sw.as<std::uint16_t>(), true);
         I.run_linear(bd.fc2, I.d_sw.as<std::uint16_t>(), S, o, false);
-        launch_gate_residual(x, o, mr, mod_ptr[5], S, kHidden, I.stream);
+        if (I.prof) {
+            ProfSlot& sg = I.prof_next(4);
+            cudaEventRecord(sg.a, I.stream);
+            launch_gate_residual(x, o, mr, mod_ptr[5], S, kHidden, I.stream);
+            cudaEventRecord(sg.b, I.stream);
+        } else {
+            launch_gate_residual(x, o, mr, mod_ptr[5], S, kHidden, I.stream);
+        }
     }
 
     // 3. Final layer & PDD output head selection
+    ProfSlot* head_slot = nullptr;
+    if (I.prof) {
+        head_slot = &I.prof_next(5);
+        cudaEventRecord(head_slot->a, I.stream);
+    }
     launch_linear_f64(I.d_temb.as<float>(), I.g.basis, nt,
                       I.final_ada_w.as<float>(), I.final_ada_b.as<float>(),
                       2U * kHidden, I.g.basis, I.d_fada.as<float>(), I.stream);
@@ -499,15 +710,39 @@ StreamOutputs CudaDitEngine::forward_step(const PackedLayout& L,
     }
     launch_linear_f64(I.d_f.as<float>(), kHidden, mv, head_w, head_b,
                       kVideoPatch, kHidden, I.d_out_rows.as<float>(), I.stream);
+    if (I.prof && head_slot) {
+        cudaEventRecord(head_slot->b, I.stream);
+        cudaEventRecord(I.prof_step_end, I.stream);
+    }
 
     const auto out_rows = download_vec<float>(I.d_out_rows.p, static_cast<std::size_t>(mv) * kVideoPatch, I.stream);
     const auto fl_vec = download_vec<unsigned>(I.d_flushed.p, 1, I.stream);
 
     const double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (I.prof) {
+        double kind_ms[6] = {};
+        for (std::size_t k = 0; k < I.prof_used; ++k) {
+            float dt = 0.0F;
+            cudaEventElapsedTime(&dt, I.prof_slots[k].a, I.prof_slots[k].b);
+            kind_ms[I.prof_slots[k].kind] += static_cast<double>(dt);
+        }
+        float total_gpu_ms = 0.0F;
+        cudaEventElapsedTime(&total_gpu_ms, I.prof_step_start, I.prof_step_end);
+        std::cout << "{\"stage\":\"cuda_prof\",\"call\":" << model_call
+                  << ",\"ada_hit\":" << (ada_hit ? "true" : "false")
+                  << ",\"ada_ms\":" << kind_ms[0]
+                  << ",\"quant_ms\":" << kind_ms[1]
+                  << ",\"gemm_ms\":" << kind_ms[2]
+                  << ",\"attn_ms\":" << kind_ms[3]
+                  << ",\"glue_ms\":" << kind_ms[4]
+                  << ",\"head_ms\":" << kind_ms[5]
+                  << ",\"total_gpu_ms\":" << total_gpu_ms
+                  << ",\"wall_ms\":" << step_ms << "}\n";
+    }
     if (timings) {
         timings->step_ms = step_ms;
         timings->flushed_groups = fl_vec[0];
-        timings->resident_gb = static_cast<double>(I.resident) / (1024.0 * 1024.0 * 1024.0);
+        timings->resident_gb = static_cast<double>(I.resident + I.ada_cache_bytes) / (1024.0 * 1024.0 * 1024.0);
     }
 
     StreamOutputs so;

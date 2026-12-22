@@ -7,6 +7,7 @@
 #include "h3/cuda/h3_cuda_backend.hpp"
 #include "h3/gemm/ref.hpp"
 #include "h3/vae/image.hpp"
+#include "strix/env_flags.hpp"
 
 #include <cuda_runtime.h>
 
@@ -135,9 +136,16 @@ int main(int argc, char** argv) try {
     // Use standard released PDD 6-step sigmas (same as ImageConfig::load fallback)
     const b::ImageConfig cfg = b::ImageConfig::load("");
     const auto L = b::ImageConfig::layout(a.text_len, a.width, a.height);
+    const char* env_prof = strix::envcfg::lookup_unrecorded("STRIX_H3_CUDA_PROF");
+    const char* env_rm = strix::envcfg::lookup_unrecorded("STRIX_H3_CUDA_RASTER_M");
+    const char* env_tile = strix::envcfg::lookup_unrecorded("STRIX_H3_CUDA_GEMM_TILE");
     std::cout << "{\"width\":" << a.width << ",\"height\":" << a.height
               << ",\"text_len\":" << a.text_len << ",\"packed_tokens\":" << L.seq_len
-              << ",\"steps\":6,\"cfg\":false}\n";
+              << ",\"steps\":6,\"cfg\":false"
+              << ",\"prof\":" << ((env_prof && env_prof[0] == '1' && env_prof[1] == '\0') ? "true" : "false")
+              << ",\"raster_m\":" << ((env_rm && env_rm[0] != '\0') ? env_rm : "8")
+              << ",\"gemm_tile\":" << ((env_tile && env_tile[0] != '\0') ? env_tile : "0")
+              << "}\n";
     std::cout << "{\"te_note\":\"ComfyUI qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors uses single-file format; "
                  "using deterministic synthetic conditioning for DiT+VAE GPU benchmark\"}\n";
 
