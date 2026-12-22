@@ -29,6 +29,8 @@ __device__ __forceinline__ std::uint16_t f32_to_bf16_rne(float f) {
 }
 
 // t[m, n] = bf16(sum_k x[m, k] * w[n, k]), ascending K16 FP32 accumulators via WMMA.
+// Template parameter gives weak/comdat linkage so headers included by multiple TUs never collide.
+template <int = 0>
 __global__ __launch_bounds__(128) void down_wmma_kernel(const std::uint16_t* __restrict__ x,
                                                         std::uint64_t x_ld,
                                                         const std::uint16_t* __restrict__ w,
@@ -77,6 +79,7 @@ __global__ __launch_bounds__(128) void down_wmma_kernel(const std::uint16_t* __r
 }
 
 // y[m, o] = bf16(fmaf(s, bf16(sum_j t[m, j] * b[o, j]), y[m, o])), ascending K16 FP32 accumulators via WMMA.
+template <int = 0>
 __global__ __launch_bounds__(128) void up_add_wmma_kernel(const std::uint16_t* __restrict__ t,
                                                           std::uint32_t m,
                                                           const std::uint16_t* __restrict__ b,
@@ -129,14 +132,14 @@ __global__ __launch_bounds__(128) void up_add_wmma_kernel(const std::uint16_t* _
 
 inline void launch_down(const std::uint16_t* x, std::uint64_t x_ld, std::uint32_t rows, std::uint32_t k,
                         const std::uint16_t* a, std::uint16_t* t, hipStream_t stream, std::uint32_t rank) {
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, down_wmma_kernel,
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, down_wmma_kernel<0>,
                          dim3((rank + 63U) / 64U, (rows + 63U) / 64U), dim3(128), 0, stream,
                          x, x_ld, a, rows, rank, k, t);
 }
 
 inline void launch_up_add(const std::uint16_t* t, std::uint32_t rows, const std::uint16_t* b, std::uint32_t n,
                           float s, std::uint16_t* y, std::uint64_t y_ld, hipStream_t stream, std::uint32_t rank) {
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, up_add_wmma_kernel,
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, up_add_wmma_kernel<0>,
                          dim3((n + 63U) / 64U, (rows + 63U) / 64U), dim3(128), 0, stream,
                          t, rows, b, rank, n, s, y, y_ld);
 }

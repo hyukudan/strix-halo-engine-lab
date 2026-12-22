@@ -171,7 +171,8 @@ inline void check_bypass_args(const std::uint16_t* x, std::uint64_t x_ld, std::u
         rank > kMaxRank)
         throw std::invalid_argument("h3 lora: invalid bypass arguments");
 }
-// Opt-in BF16/FP32-acc WMMA rows kernel (default 0: keep exact scalar FP32 kernel until gated on gfx1151).
+// Opt-in BF16/FP32-acc WMMA rows kernel (FAST candidate: changes accumulation order and output bits vs the scalar
+// FP32 chain). Default 0 keeps the exact scalar FP32 kernel until gated on gfx1151.
 inline bool lora_wmma_enabled() {
     static const bool on = [] {
         const char* v = strix::envcfg::lookup_unrecorded("STRIX_H3_LORA_WMMA");

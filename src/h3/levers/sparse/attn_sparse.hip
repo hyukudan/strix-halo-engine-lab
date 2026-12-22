@@ -82,11 +82,11 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6))) void s
 bool aligned16(const void* p) { return (reinterpret_cast<std::uintptr_t>(p) & 15U) == 0U; }
 
 // Per-head launch matches dense attn.hip: identical tile walk, accumulation order and bits.
-// Default 1 (exact bit-identical); set STRIX_H3_SPARSE_HEAD_SPLIT=0 to restore single-grid multi-head launch.
+// Default 0 (opt-in until gfx1151 receipts are measured so short sequences avoid extra launches).
 bool sparse_head_split() {
     static const bool on = [] {
         const char* v = strix::envcfg::lookup_unrecorded("STRIX_H3_SPARSE_HEAD_SPLIT");
-        if (!v || !*v) return true;
+        if (!v || !*v) return false;
         if (v[0] == '0' && v[1] == '\0') return false;
         if (v[0] == '1' && v[1] == '\0') return true;
         throw std::invalid_argument(std::string("STRIX_H3_SPARSE_HEAD_SPLIT=") + v + ": expected 0 or 1");
