@@ -98,7 +98,7 @@ std::vector<std::string> check(const std::vector<Entry>& entries, const std::str
         if (e.defaults.empty() || e.apps.empty()) problems.push_back(e.id + ": defaults and apps must not be empty");
     }
     for (const auto& item : fs::directory_iterator(fs::path(root) / "models")) {
-        if (item.path().extension() != ".toml" || item.path().filename() == "registry.toml") continue;
+        if (item.path().extension() != ".toml" || item.path().filename() == "registry.toml" || item.path().filename() == "catalog.toml") continue;
         const auto rel = "models/" + item.path().filename().generic_string();
         if (!described.count(rel)) problems.push_back("models file without a registry row: " + rel);
     }
