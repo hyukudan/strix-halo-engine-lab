@@ -18,8 +18,8 @@
 // Opt-in policy (strictly opt-in / turbo only):
 //   - KV4 NEVER changes `exact`, `fast`, `quality`, or default `turbo` behavior.
 //   - Until a backend kernel holds a GPU quality/KLD gate v2 receipt, engines must keep KV4 off by default and admit
-//     it ONLY under `--profile turbo` with an explicit opt-in (`--kv-cache kv4`, `--kv-cache kv4-g32`,
-//     `--kv-cache kv4-g64`, or `STRIX_KV_CACHE=kv4|kv4-g32|kv4-g64`).
+//     it ONLY under `--profile turbo` with an explicit CLI opt-in (`--kv-cache kv4`, `--kv-cache kv4-g32`,
+//     or `--kv-cache kv4-g64`).
 //
 // Portability:
 //   - Zero CUDA/HIP hard dependencies in this header.
@@ -65,12 +65,11 @@ inline constexpr unsigned flag_ok = 0U;
 inline constexpr unsigned flag_nonfinite = 1U;  // input contained NaN or +/-Inf
 inline constexpr unsigned flag_overflow = 2U;   // amax / 7 exceeded FP16 max (scale clamped to 65504.0F)
 
-// CLI / environment opt-in contract (strictly opt-in under --profile turbo).
+// CLI opt-in contract (strictly opt-in under --profile turbo).
 inline constexpr std::string_view kCliFlag = "--kv-cache";
 inline constexpr std::string_view kCliWord = "kv4";
 inline constexpr std::string_view kCliWordG32 = "kv4-g32";
 inline constexpr std::string_view kCliWordG64 = "kv4-g64";
-inline constexpr std::string_view kEnvOptIn = "STRIX_KV_CACHE";
 
 [[nodiscard]] STRIX_KV4_HD constexpr bool valid_group_size(unsigned group_size) noexcept {
     return group_size == kDefaultGroupSize || group_size == kAltGroupSize;
