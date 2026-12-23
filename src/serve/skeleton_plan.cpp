@@ -400,11 +400,16 @@ PlanParser::Status PlanParser::parse_buffer(bool eof) {
     if (!first_has_eol) {
         if (is_prefix_of(first, "SEQ") ||
             is_prefix_of(first, "LIST") ||
-            is_prefix_of(first, "CODE")) {
+            is_prefix_of(first, "CODE") ||
+            is_prefix_of(first, "@@FILE") ||
+            first.starts_with("@@FILE ")) {
             return Status::more;
         }
         return set_invalid("expected SEQ, LIST, or CODE as first word");
     }
+
+    const bool implicit_code_file = first.starts_with("@@FILE ");
+    const std::size_t body_start = implicit_code_file ? first_idx : first_idx + 1;
 
     if (first == "LIST") {
         plan_.kind = PlanClass::sections;
@@ -459,13 +464,13 @@ PlanParser::Status PlanParser::parse_buffer(bool eof) {
         return Status::more;
     }
 
-    if (first == "CODE") {
+    if (first == "CODE" || implicit_code_file) {
         plan_.kind = PlanClass::contract;
         bool seen_file = false;
         std::string current_file;
         std::string pending_shell;
 
-        for (std::size_t i = first_idx + 1; i < lines.size(); ++i) {
+        for (std::size_t i = body_start; i < lines.size(); ++i) {
             const auto [raw_line, has_eol] = lines[i];
             const std::string_view trimmed = trim_hws(raw_line);
             if (!has_eol) {
