@@ -197,6 +197,225 @@ void placement_prices_wire() {
     const auto slow = ep::balance_dispatch_partition(base, samples, cost, {4U, 4U}, {10., 0.1, 0.});
     check(slow.owner == std::vector<std::uint32_t>{0, 0, 1, 1}, "wire prices keep the incumbent placement");
 }
+
+void three_rank_partition_and_routing() {
+    // 3x Strix balanced partition over 128 experts.
+    constexpr std::uint32_t kExperts = 128U;
+    const std::array<double, 3> rates{1.0, 1.0, 1.0};
+    const auto residency = ep::Residency::by_rates(kExperts, rates);
+    check(residency.ranks() == 3U, "expected 3-rank residency");
+    check(residency.count(0) + residency.count(1) + residency.count(2) == kExperts, "3-rank residency full coverage");
+    check(residency.count(0) >= 42U && residency.count(1) >= 42U && residency.count(2) >= 42U,
+          "3-rank residency balanced");
+
+    ep::ExpertPartition partition;
+    partition.owner.resize(kExperts);
+    for (std::uint32_t e = 0; e < kExperts; ++e) partition.owner[e] = residency.owner(e);
+
+    // 6 rows x top_k = 3 touching experts across all 3 ranks.
+    const std::array<std::uint32_t, 18> ids{
+        0U, 45U, 90U,
+        1U, 2U, 3U,
+        44U, 88U, 127U,
+        10U, 50U, 100U,
+        43U, 44U, 45U,
+        86U, 87U, 0U,
+    };
+    const std::array<std::uint32_t, 6> owners{0U, 0U, 1U, 2U, 1U, 2U};
+    constexpr std::size_t top_k = 3U;
+
+    for (bool replicated : {false, true}) {
+        const auto plan = ep::dispatch_experts<3>(
+            partition, ids, top_k,
+            replicated ? std::span<const std::uint32_t>{} : std::span<const std::uint32_t>(owners));
+
+        // Zero overlap and full coverage across all 3 ranks' compute lists.
+        std::vector<unsigned> seen(ids.size(), 0U);
+        for (std::uint32_t r = 0; r < 3U; ++r) {
+            for (const auto& slot : plan[r].compute) {
+                check(slot.index < ids.size(), "3-rank slot index in range");
+                check(partition.owner[slot.expert] == r, "3-rank compute assigned to wrong owner");
+                check(slot.row == slot.index / top_k, "3-rank slot row mismatch");
+                ++seen[slot.index];
+            }
+        }
+        for (std::size_t i = 0; i < ids.size(); ++i)
+            check(seen[i] == 1U, "3-rank compute must have zero overlap and full coverage");
+
+        if (replicated) {
+            for (std::uint32_t r = 0; r < 3U; ++r) {
+                check(plan[r].dispatch.empty(), "3-rank replicated dispatch must be empty");
+                check(plan[r].combine.size() == ids.size(), "3-rank replicated combine full size");
+                check(plan[r].returns.size() == plan[r].compute.size(), "3-rank replicated returns all local compute");
+            }
+            const auto cost = ep::price_expert_frames(plan, {4U, 4U}, {34., 1. / 3500., 0.});
+            check(cost[0] == 0. && cost[1] > 34., "3-rank replicated wire pricing");
+        } else {
+            // Row 1 is owned by rank 0 and all 3 experts (1, 2, 3) are on rank 0 -> must NOT be dispatched.
+            check(plan[0].dispatch == std::vector<std::size_t>{0}, "3-rank rank-0 dispatch deduplication");
+            // Row 2 (rank 1) touches 88, 127 (rank 2); Row 4 (rank 1) touches 43, 44, 45 (all rank 1) -> only row 2.
+            check(plan[1].dispatch == std::vector<std::size_t>{2}, "3-rank rank-1 dispatch deduplication");
+            // Row 3 (rank 2) touches 10, 50; Row 5 (rank 2) touches 0 -> rows 3, 5.
+            check(plan[2].dispatch == std::vector<std::size_t>{3, 5}, "3-rank rank-2 dispatch deduplication");
+            std::size_t total_combine = 0;
+            for (std::uint32_t r = 0; r < 3U; ++r) total_combine += plan[r].combine.size();
+            check(total_combine == ids.size(), "3-rank sharded combine covers all slots");
+            const auto cost = ep::price_expert_frames(plan, {4U, 4U}, {34., 1. / 3500., 0.});
+            check(cost[0] == 34. + 8. / 3500., "3-rank sharded dispatch pricing");
+            check(cost[1] > 34., "3-rank sharded combine pricing");
+        }
+    }
+
+    // Out-of-range rejection checks.
+    auto expect_invalid = [](auto&& fn, const char* msg) {
+        bool caught = false;
+        try { fn(); } catch (const std::invalid_argument&) { caught = true; }
+        check(caught, msg);
+    };
+    auto expect_oor = [](auto&& fn, const char* msg) {
+        bool caught = false;
+        try { fn(); } catch (const std::out_of_range&) { caught = true; }
+        check(caught, msg);
+    };
+    expect_invalid([&] { (void)ep::dispatch_experts<2>(partition, ids, top_k); },
+                   "world=2 must reject rank 2 in partition.owner");
+    expect_invalid([&] {
+        ep::ExpertPartition bad{{0U, 1U, 2U, 3U}};
+        (void)ep::dispatch_experts<3>(bad, std::array{0U, 1U, 2U}, 3U);
+    }, "world=3 must reject rank 3 in partition.owner");
+    expect_invalid([&] {
+        const std::array bad_owners{0U, 1U, 3U, 0U, 1U, 2U};
+        (void)ep::dispatch_experts<3>(partition, ids, top_k, bad_owners);
+    }, "world=3 must reject rank 3 in row_owners");
+    expect_oor([&] {
+        const std::array bad_ids{0U, 1U, kExperts};
+        (void)ep::dispatch_experts<3>(partition, bad_ids, 3U);
+    }, "world=3 must reject out-of-range expert id");
+}
+
+void roundtrip_three_ranks(bool replicated) {
+    const ep::ExpertPartition partition{{0U, 1U, 2U, 0U, 1U, 2U}};
+    const std::array<std::uint32_t, 5> owners{0U, 1U, 2U, 0U, 2U};
+    const std::array<std::uint32_t, 15> ids{
+        1U, 2U, 0U,
+        3U, 4U, 5U,
+        2U, 5U, 1U,
+        0U, 3U, 0U,
+        4U, 1U, 2U,
+    };
+    constexpr std::size_t top_k = 3U;
+    const auto plan = ep::dispatch_experts<3>(
+        partition, ids, top_k,
+        replicated ? std::span<const std::uint32_t>{} : std::span<const std::uint32_t>(owners));
+
+    const std::array values{1.F, 2.F, 3.F, 4.F, 5.F};
+    const auto contribution = [](std::size_t index, unsigned id, float row) {
+        constexpr std::array factor{1.e20F, 1.F, -1.e20F};
+        return factor[index % top_k] * row + static_cast<float>(id);
+    };
+
+    // Pairwise loopback links for the 3 unordered pairs: (0,1), (0,2), (1,2).
+    std::array<Loopback, 3> links;
+    auto link_index = [](unsigned a, unsigned b) -> std::size_t {
+        const unsigned lo = std::min(a, b);
+        const unsigned hi = std::max(a, b);
+        if (lo == 0U && hi == 1U) return 0U;
+        if (lo == 0U && hi == 2U) return 1U;
+        return 2U;
+    };
+
+    std::array<std::vector<std::byte>, 3> result;
+    std::array<std::exception_ptr, 3> errors{};
+    std::array<unsigned, 3> dense_masks{};
+    std::atomic_uint jobs{0U};
+
+    auto worker = [&](unsigned rank) {
+        try {
+            result[rank] = ep::run_expert_step(plan, rank, {sizeof(float), sizeof(float)},
+                [&](std::size_t where) {
+                    check(replicated || owners[where] == rank, "3-rank read nonlocal input directly");
+                    return std::as_bytes(std::span(&values[where], 1));
+                },
+                [&](auto slots, auto row, std::span<std::byte> result_bytes) {
+                    jobs += static_cast<unsigned>(slots.size());
+                    for (std::size_t i = 0; i < slots.size(); ++i) {
+                        const auto slot = slots[i];
+                        check(partition.owner[slot.expert] == rank, "3-rank nonresident expert executed");
+                        float x;
+                        std::memcpy(&x, row(slot.row).data(), sizeof(x));
+                        const auto y = contribution(slot.index, slot.expert, x);
+                        std::memcpy(result_bytes.data() + i * sizeof(y), &y, sizeof(y));
+                    }
+                },
+                [&](std::uint32_t peer, ep::ExpertFrame, auto out, auto in, auto hook) {
+                    Endpoint endpoint(links[link_index(rank, peer)], rank < peer ? 0U : 1U);
+                    ep::exchange_expert_frame(endpoint, out, in, hook);
+                },
+                [&](ep::ExpertFrame phase) {
+                    const auto bit = phase == ep::ExpertFrame::dispatch ? 1U : 2U;
+                    check((dense_masks[rank] & bit) == 0U, "3-rank dense hook ran more than once per phase");
+                    dense_masks[rank] |= bit;
+                });
+        } catch (...) {
+            errors[rank] = std::current_exception();
+        }
+    };
+
+    std::jthread t0(worker, 0U), t1(worker, 1U), t2(worker, 2U);
+    t0.join();
+    t1.join();
+    t2.join();
+
+    check(jobs == ids.size(), "3-rank missing or repeated expert evaluation");
+    for (unsigned rank = 0; rank < 3U; ++rank) {
+        if (errors[rank]) std::rethrow_exception(errors[rank]);
+        check(dense_masks[rank] == 3U, "3-rank overlap phases lost");
+        std::size_t offset = 0;
+        for (std::size_t row = 0; row < owners.size(); ++row) {
+            if (!replicated && owners[row] != rank) continue;
+            float expected = 0.25F, combined = 0.25F;
+            for (std::size_t k = 0; k < top_k; ++k) {
+                const auto index = row * top_k + k;
+                float slot;
+                check(offset + sizeof(slot) <= result[rank].size(), "3-rank missing output slot");
+                std::memcpy(&slot, result[rank].data() + offset, sizeof(slot));
+                offset += sizeof(slot);
+                const auto reference = contribution(index, ids[index], values[row]);
+                check(std::bit_cast<std::uint32_t>(slot) == std::bit_cast<std::uint32_t>(reference),
+                      "3-rank slot bits or order");
+                expected += reference;
+                combined += slot;
+            }
+            check(std::bit_cast<std::uint32_t>(expected) == std::bit_cast<std::uint32_t>(combined),
+                  "3-rank combine order");
+        }
+        check(offset == result[rank].size(), "3-rank unexpected output slots");
+    }
+}
+
+void empty_route_three_ranks() {
+    const auto plan = ep::dispatch_experts<3>(ep::ExpertPartition{{0U, 1U, 2U}}, {}, 2U);
+    for (unsigned rank = 0; rank < 3U; ++rank) {
+        unsigned dense = 0;
+        const auto joined = ep::run_expert_step(plan, rank, {4U, 4U},
+            [](std::size_t) -> std::span<const std::byte> { throw std::logic_error("unexpected row"); },
+            [](auto, auto, auto) { throw std::logic_error("unexpected expert computation"); },
+            [](std::uint32_t, ep::ExpertFrame, auto, auto, auto) { throw std::logic_error("unexpected exchange"); },
+            [&](ep::ExpertFrame) { ++dense; });
+        check(joined.empty() && dense == 2U, "3-rank empty routes still run independent work");
+    }
+    bool caught = false;
+    try {
+        (void)ep::run_expert_step(plan, 3U, {4U, 4U},
+            [](std::size_t) -> std::span<const std::byte> { return {}; },
+            [](auto, auto, auto) {},
+            [](std::uint32_t, ep::ExpertFrame, auto, auto, auto) {},
+            [](ep::ExpertFrame) {});
+    } catch (const std::out_of_range&) {
+        caught = true;
+    }
+    check(caught, "3-rank run_expert_step must reject rank >= 3");
+}
 } // namespace
 
 int main() {
@@ -206,6 +425,10 @@ int main() {
         roundtrip(false);
         roundtrip(true);
         empty_route();
+        three_rank_partition_and_routing();
+        roundtrip_three_ranks(false);
+        roundtrip_three_ranks(true);
+        empty_route_three_ranks();
     } catch (const std::exception& e) {
         std::cerr << "expert pair: " << e.what() << '\n';
         return 1;
