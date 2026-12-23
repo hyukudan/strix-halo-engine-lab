@@ -353,7 +353,7 @@ void test_refill_and_order_with_slots_below_sections() {
     request.max_tokens = 2048;
     request.stop_tokens = {0};
     SkeletonOrchestrator runner{queue, tokenizer, 4096, 2, ""};
-    check(runner.max_sections == SkeletonOrchestrator::kDefaultMaxSections, "default max_sections mismatch");
+    check(runner.max_sections == 0, "default max_sections must be 0 (auto)");
     runner.max_sections = 6;
     std::jthread worker([&] { runner.run(request, parent, "refill-order"); });
 
@@ -439,6 +439,92 @@ void test_refill_cancel_cleans_active_tickets() {
     check(!queue.take(false).has_value(), "cancelled refill must not submit pending sections");
     check(parent.stats().finish == "cancelled", "parent finish must be cancelled");
 }
+
+void test_explicit_max_sections_8_with_slots_2() {
+    GenerationQueue queue;
+    Bytes tokenizer;
+    GenerationTicket parent;
+    GenerationJob request;
+    request.prompt = {'Q'};
+    request.max_tokens = 2048;
+    request.stop_tokens = {0};
+    SkeletonOrchestrator runner{queue, tokenizer, 4096, 2, ""};
+    runner.max_sections = 8; // Explicit 8 must work even when slots=2.
+    std::jthread worker([&] { runner.run(request, parent, "refill-8"); });
+
+    auto plan = queue.take(true).value();
+    plan.job.on_tokens(tokenizer.encode(R"(["1","2","3","4","5","6","7","8"])", false));
+    queue.finish(plan, {});
+
+    std::vector<TakenJob> active;
+    active.emplace_back(queue.take(true).value());
+    active.emplace_back(queue.take(true).value());
+    check(!queue.take(false).has_value(), "initial wave must not exceed slots=2");
+    for (unsigned idx = 0; idx < 8; ++idx) {
+        auto job = std::move(active.front());
+        active.erase(active.begin());
+        job.job.on_tokens(Ids{static_cast<std::uint32_t>('1' + idx), 0});
+        queue.finish(job, {});
+        if (idx < 6) {
+            active.emplace_back(queue.take(true).value());
+            check(!queue.take(false).has_value(), "refill must not exceed slots=2");
+        }
+    }
+    worker.join();
+    bool done = false;
+    auto ids = parent.wait(1ms, done);
+    check(done && parent.error().empty(), "explicit max_sections=8 run should succeed");
+    check(ids == Ids{'1', '2', '3', '4', '5', '6', '7', '8'}, "explicit max_sections=8 order mismatch");
+    check(extra_value(parent.stats(), "skeleton_branches") == "8", "expected 8 branches");
+}
+
+void test_refill_queue_full_retries() {
+    GenerationQueue queue(2);
+    Bytes tokenizer;
+    GenerationTicket parent;
+    GenerationJob request;
+    request.prompt = {'Q'};
+    request.max_tokens = 1024;
+    request.stop_tokens = {0};
+    SkeletonOrchestrator runner{queue, tokenizer, 4096, 2, ""};
+    runner.max_sections = 3;
+    std::jthread worker([&] { runner.run(request, parent, "refill-retry"); });
+
+    auto plan = queue.take(true).value();
+    plan.job.on_tokens(tokenizer.encode(R"(["A","B","C"])", false));
+    queue.finish(plan, {});
+
+    auto b0 = queue.take(true).value();
+    auto b1 = queue.take(true).value();
+    // Fill both queue slots with unrelated jobs before finishing b0 so refill gets nullptr once.
+    GenerationJob filler;
+    filler.prompt = {'X'};
+    filler.max_tokens = 8;
+    auto f0 = queue.submit(filler);
+    auto f1 = queue.submit(filler);
+    check(f0 && f1, "fill bounded queue");
+
+    b0.job.on_tokens(Ids{'A', 0});
+    queue.finish(b0, {});
+    std::this_thread::sleep_for(25ms);
+    // Drain the fillers so the orchestrator's pending section C can refill cleanly.
+    auto tf0 = queue.take(true).value();
+    auto tf1 = queue.take(true).value();
+    queue.finish(tf0, {});
+    queue.finish(tf1, {});
+
+    auto b2 = queue.take(true).value();
+    b2.job.on_tokens(Ids{'C', 0});
+    queue.finish(b2, {});
+    b1.job.on_tokens(Ids{'B', 0});
+    queue.finish(b1, {});
+
+    worker.join();
+    bool done = false;
+    auto ids = parent.wait(1ms, done);
+    check(done && parent.error().empty(), "queue-full refill should retry and succeed");
+    check(ids == Ids{'A', 'B', 'C'}, "queue-full refill order mismatch");
+}
 } // namespace
 
 int main() {
@@ -517,5 +603,7 @@ int main() {
     test_mode_hint_and_planner_declined();
     test_refill_and_order_with_slots_below_sections();
     test_refill_cancel_cleans_active_tickets();
+    test_explicit_max_sections_8_with_slots_2();
+    test_refill_queue_full_retries();
     std::cout << "PASS skeleton\n";
 }

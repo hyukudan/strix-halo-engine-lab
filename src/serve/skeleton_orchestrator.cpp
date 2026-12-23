@@ -6,6 +6,7 @@
 #include <charconv>
 #include <cctype>
 #include <cstdio>
+#include <thread>
 
 namespace strix::serve {
 
@@ -317,10 +318,9 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         children.tickets.clear();
     };
     const auto execute = [&] {
-        const auto section_cap = std::min<std::size_t>(max_sections, kMaxBudgetSections);
-        const auto k = (max_sections == kDefaultMaxSections)
+        const auto k = (max_sections == 0)
             ? std::min<std::size_t>(slots, kDefaultMaxSections)
-            : section_cap;
+            : std::min<std::size_t>(max_sections, kMaxBudgetSections);
         if (slots < 2 || k < 2) return single(request, nullptr, "slots");
         if (request.max_tokens < 2U * kMinSectionTokens + 1U) return single(request, nullptr, "budget");
         auto planner = request;
@@ -474,6 +474,26 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         std::vector<std::size_t> branch_tokens(count, 0);
         std::vector<double> branch_ms(count, 0.0);
         std::size_t next_to_submit = initial_wave;
+        std::size_t active = initial_wave;
+        unsigned refill_retries = 0;
+        const auto try_refill = [&] {
+            static constexpr unsigned kMaxRefillRetries = 200;
+            while (next_to_submit < count && active < slots && !parent.cancelled()) {
+                const std::size_t j = next_to_submit;
+                auto next_job = branch_jobs[j];
+                auto next_ticket = queue.submit(std::move(next_job));
+                if (!next_ticket) {
+                    if (active == 0 && (queue.draining() || ++refill_retries >= kMaxRefillRetries))
+                        throw QueueUnavailableError(queue.draining());
+                    return; // Keep pending section for retry on subsequent iterations.
+                }
+                refill_retries = 0;
+                children.tickets[j] = std::move(next_ticket);
+                branch_start[j] = std::chrono::steady_clock::now();
+                ++next_to_submit;
+                ++active;
+            }
+        };
         {
             std::vector<GenerationJob> initial_jobs;
             initial_jobs.reserve(initial_wave);
@@ -495,6 +515,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         std::vector<bool> emitted(count, false);
         for (auto left = count; left && !parent.cancelled();) {
             bool waited = false;
+            try_refill();
             for (std::size_t i = 0; i < count; ++i) {
                 auto& ticket = children.tickets[i];
                 if (!ticket) continue;
@@ -532,17 +553,13 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                     if (child.finish != "stop") stats.finish = child.finish;
                     stats.sampling = child.sampling;
                     ticket.reset();
+                    --active;
                     --left;
-                    if (next_to_submit < count && !parent.cancelled()) {
-                        const std::size_t j = next_to_submit++;
-                        auto next_job = branch_jobs[j];
-                        auto next_ticket = queue.submit(std::move(next_job));
-                        if (!next_ticket) throw QueueUnavailableError(queue.draining());
-                        children.tickets[j] = std::move(next_ticket);
-                        branch_start[j] = std::chrono::steady_clock::now();
-                    }
+                    try_refill();
                 }
             }
+            if (!waited && active == 0 && next_to_submit < count && !parent.cancelled())
+                std::this_thread::sleep_for(5ms);
         }
         stats.cached_tokens = std::min(planner_cached_tokens, stats.prompt_tokens);
         const auto end = std::chrono::steady_clock::now();
