@@ -11268,12 +11268,11 @@ struct NanoRunner {
             if (T <= 4U) {
                 gpu::check(dl::enqueue_tight_rows<wd::Format::bf16_band128>(view, X, Y, T, stream));
             } else {
-                // Chunk at <= 4 rows per call to stay within the spill-free tile (dense_linear.hpp:219-230).
-                for (unsigned offset = 0U; offset < T; offset += 4U) {
-                    const unsigned chunk = std::min(4U, T - offset);
-                    gpu::check(dl::enqueue_tight_rows<wd::Format::bf16_band128>(
-                        view, X + size_t(offset) * k, Y + size_t(offset) * rows, chunk, stream));
-                }
+                // kLongDecode<bf16_band128> selects the spill-free 4-row internal group and 2 outputs/wave tile
+                // for Rows=8/16 (dense_linear.hpp:224-230,819-820), so enqueue_tight_row_chunks handles T=5..15
+                // in one launch (bucket 8 for 5..8, bucket 16 for 9..15) and T>=16 in 16-row chunks (4x fewer
+                // weight reads than 4-row chunks).
+                gpu::check(dl::enqueue_tight_row_chunks<wd::Format::bf16_band128>(view, X, Y, T, stream));
             }
             if (clamp >= 0.f) {
                 const size_t n = size_t(T) * rows;
@@ -11664,8 +11663,14 @@ struct NanoRunner {
         auto &st = *gdp_state.at(l);
         const unsigned GH = local_gdp_heads;
         const GgmlType gdp_dt = store.req(p + "attn_q.weight").dtype;
-        const bool gdp_bf16 = (gdp_dt == GgmlType::BF16);
-        const bool gdp_iu4 = (gdp_dt == GgmlType::IU4_G64_SOA);
+        const bool gdp_all_same =
+            store.req(p + "attn_k.weight").dtype == gdp_dt &&
+            store.req(p + "attn_v.weight").dtype == gdp_dt &&
+            store.req(p + "ssm_beta.weight").dtype == gdp_dt &&
+            store.req(p + "ssm_alpha.weight").dtype == gdp_dt &&
+            store.req(p + "attn_gate.weight").dtype == gdp_dt;
+        const bool gdp_bf16 = gdp_all_same && (gdp_dt == GgmlType::BF16);
+        const bool gdp_iu4 = gdp_all_same && (gdp_dt == GgmlType::IU4_G64_SOA);
         if (T == 1 && !save_snaps) {
             const unsigned rq = GH * 128, rk = GH * 384, rv = GH * 192;
             const unsigned rb = GH * 3, ra = GH, rg = GH * 64;
@@ -11703,7 +11708,7 @@ struct NanoRunner {
 #endif
             }
 #ifndef __HIPCC__
-            else if (gdp_dt == GgmlType::Q8_0_SOA) {
+            else if (gdp_all_same && gdp_dt == GgmlType::Q8_0_SOA) {
                 matmat_soa_gdp6_cuda_kernel<false, 4, 1><<<(tot_r + 3) / 4, 128, 0, stream>>>(
                     tq.dev->p, pf.gdp_q->p, rq,
                     store.req(p + "attn_k.weight").dev->p, pf.gdp_k->p, rk,
@@ -11768,7 +11773,7 @@ struct NanoRunner {
         bool hip_did_fused_gdp6 = false;
         if ((gdp_bf16
 #ifndef __HIPCC__
-             || gdp_dt == GgmlType::IU4_G64_SOA || gdp_dt == GgmlType::Q8_0_SOA
+             || (gdp_all_same && (gdp_dt == GgmlType::IU4_G64_SOA || gdp_dt == GgmlType::Q8_0_SOA))
 #endif
              ) && ((T >= 2 && T <= 4)
 #ifndef __HIPCC__
@@ -12196,13 +12201,17 @@ struct NanoRunner {
 
         const unsigned AH = local_attn_heads;
         const auto attn_dt = store.req(p + "attn_q.weight").dtype;
-        const bool attn_bf16 = (attn_dt == GgmlType::BF16)
+        const bool attn_all_same =
+            store.req(p + "attn_k.weight").dtype == attn_dt &&
+            store.req(p + "attn_v.weight").dtype == attn_dt &&
+            (skip_indexer || store.req(p + "indexer.attn_k.weight").dtype == attn_dt);
+        const bool attn_bf16 = attn_all_same && ((attn_dt == GgmlType::BF16)
 #ifndef __HIPCC__
             || (attn_dt == GgmlType::IU4_G64_SOA) || (attn_dt == GgmlType::Q8_0_SOA)
 #else
             || (attn_dt == GgmlType::IU4_G64_SOA)
 #endif
-            ;
+            );
         if (attn_bf16 && T == 1) {
             const unsigned ri = skip_indexer ? 0U : cfg.idx_dim;
             const unsigned rq = AH * cfg.head_dim, rk = cfg.head_dim, rv = cfg.head_dim;
@@ -12598,13 +12607,15 @@ struct NanoRunner {
         }
 
         const auto moe_pair_dt = store.req(p + "ffn_gate_inp.weight").dtype;
-        const bool moe_pair_bf16 = (moe_pair_dt == GgmlType::BF16)
+        const bool moe_pair_same =
+            store.req(p + "ffn_latent_down.weight").dtype == moe_pair_dt;
+        const bool moe_pair_bf16 = moe_pair_same && ((moe_pair_dt == GgmlType::BF16)
 #ifndef __HIPCC__
             || (moe_pair_dt == GgmlType::IU4_G64_SOA) || (moe_pair_dt == GgmlType::Q8_0_SOA)
 #else
             || (moe_pair_dt == GgmlType::IU4_G64_SOA)
 #endif
-            ;
+            );
         if (moe_pair_bf16 && T == 1) {
             // Fused gate_inp + latent_down (1 launch instead of 2!)
             const auto &tg = store.req(p + "ffn_gate_inp.weight");
@@ -12649,8 +12660,9 @@ struct NanoRunner {
 #endif
                     ) && (moe_pair_bf16 ||
 #ifndef __HIPCC__
-                   store.req(p + "ffn_gate_inp.weight").dtype == GgmlType::IU4_G64_SOA ||
-                   store.req(p + "ffn_gate_inp.weight").dtype == GgmlType::Q8_0_SOA ||
+                   (moe_pair_same &&
+                    (store.req(p + "ffn_gate_inp.weight").dtype == GgmlType::IU4_G64_SOA ||
+                     store.req(p + "ffn_gate_inp.weight").dtype == GgmlType::Q8_0_SOA)) ||
 #endif
                    false)) {
             const auto &tg = store.req(p + "ffn_gate_inp.weight");
