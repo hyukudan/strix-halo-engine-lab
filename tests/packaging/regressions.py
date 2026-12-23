@@ -607,6 +607,47 @@ return $p
     conflict = ps(f'& {ps_quote(merger)} -QwenZip {ps_quote(qwen_zip)} -Ds41Zip {ps_quote(bad_ds41_zip)} -OutDir {ps_quote(out_dir)}\n')
     assert conflict.returncode != 0 and 'conflicting file' in conflict.stdout
 
+    # 3. Generalized multi-family merge via -Archives (3 archives: qwen + ds41 + full).
+    full_dir = tmp / 'pkg-full'
+    full_meta = '{"binary":"strix-cuda-nemotron-cascade3","inspect":"--help","health":false}'
+    make_flavor(full_dir, 'full', 'strix-cuda-nemotron-cascade3.exe', full_meta, 'strix-core-build-full')
+    write(full_dir / 'bin/strix-h3-image-cuda.exe', 'h3-binary-bytes')
+    write(full_dir / 'share/strix/support/executables-cuda.txt',
+          'strix-cuda-nemotron-cascade3.exe\nstrix-h3-image-cuda.exe\n')
+    full_zip = tmp / 'strix-cuda-full-0.1.0-windows-x86_64.zip'
+    zip_dir(full_dir, 'strix-cuda-full-0.1.0-windows-x86_64', full_zip)
+    out_all_dir = tmp / 'merged-all-out'
+    ok(ps(f'& {ps_quote(merger)} -Archives @({ps_quote(qwen_zip)}, {ps_quote(ds41_zip)}, {ps_quote(full_zip)}) '
+          f'-OutDir {ps_quote(out_all_dir)}\n'))
+    all_zip = out_all_dir / 'strix-cuda-0.1.0-windows-x86_64.zip'
+    all_sha = out_all_dir / 'strix-cuda-0.1.0-windows-x86_64.zip.sha256'
+    assert all_zip.is_file() and all_sha.is_file()
+    extracted_all = tmp / 'extracted-all'
+    with zipfile.ZipFile(all_zip) as zf:
+        zf.extractall(extracted_all)
+    all_root = extracted_all / 'strix-cuda-0.1.0-windows-x86_64'
+    all_exes = (all_root / 'share/strix/support/executables-cuda.txt').read_text(encoding='utf-8').splitlines()
+    assert set(all_exes) == {
+        'strix-cuda-qwen-serve.exe',
+        'strix-cuda-ds41-replica.exe',
+        'strix-cuda-nemotron-cascade3.exe',
+        'strix-h3-image-cuda.exe',
+    }, all_exes
+    all_meta = json.loads((all_root / 'share/strix/support/server.json').read_text(encoding='utf-8'))
+    assert all_meta['binary'] == 'strix-cuda-qwen-serve' and all_meta['health'] is True, all_meta
+    all_receipt = (all_root / 'share/strix/support/build-cuda.txt').read_text(encoding='utf-8')
+    assert 'build-mode: cuda-all\n' in all_receipt
+    assert (all_root / 'share/strix/support/build-cuda-qwen.txt').is_file()
+    assert (all_root / 'share/strix/support/build-cuda-ds41.txt').is_file()
+    assert (all_root / 'share/strix/support/build-cuda-full.txt').is_file()
+    all_prefix = tmp / 'installed-all'
+    all_config = tmp / 'config-all'
+    ok(ps(f'& {ps_quote(all_root / "install.ps1")} -Prefix {ps_quote(all_prefix)} -ConfigDir {ps_quote(all_config)}\n'))
+    ok(ps(smoke_mocks + f'& {ps_quote(all_prefix / "smoke.ps1")} -Prefix {ps_quote(all_prefix)}\n'))
+    ok(ps('function Get-ScheduledTask {}\n' +
+          f'& {ps_quote(all_prefix / "uninstall.ps1")} -Prefix {ps_quote(all_prefix)}\n'))
+    assert not all_prefix.exists()
+
 
 with tempfile.TemporaryDirectory(prefix=f'package-685-{args.finding}-', dir=work) as directory:
     tmp = Path(directory).resolve()
