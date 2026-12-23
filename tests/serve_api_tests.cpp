@@ -2164,7 +2164,7 @@ int main(int argc, char** argv) try {
         check(at(constrained, "requested").as_string() == "on" && at(constrained, "effective").as_string() == "off" &&
               at(constrained, "reason").as_string() == "constraint", "skeleton constraint bypass");
         const auto automatic = decision(
-            R"({"messages":[{"role":"system","content":"list items"},{"role":"user","content":"FANOUT"}],"max_tokens":256,"strix":{"skeleton":"auto"}})");
+            R"({"messages":[{"role":"system","content":"list items"},{"role":"user","content":"FANOUT"}],"max_tokens":512,"strix":{"skeleton":"auto"}})");
         check(at(automatic, "requested").as_string() == "auto" && at(automatic, "effective").as_string() == "off" &&
               at(automatic, "reason").as_string() == "classifier", "ignore system list instruction");
         const auto events = http(port, "POST", path_chat,
