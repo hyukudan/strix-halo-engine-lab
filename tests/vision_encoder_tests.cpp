@@ -447,6 +447,7 @@ void test_arithmetic_identity() {
     same.forms.hilo = same.forms.mlp_pair = same.forms.norm_wave = same.forms.column_fast = true;
     same.forms.pack_tiled = same.forms.stage_f16 = true;
     same.mlp_workspace_bytes = 1U << 20U;
+    same.attn_query_slice_rows = 128U;
     CHECK(Encoder::effective_arithmetic(same) == Encoder::effective_arithmetic(o));
     // A packed-cell projector without the packed device form runs the host graph: no device projector suffix.
     EncoderOptions cells = o;
