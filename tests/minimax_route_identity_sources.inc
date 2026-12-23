@@ -277,7 +277,7 @@
 {"src/minimax/rtxpf/fp32_identity_device.inc", 0xbf14d0d63036a622ULL},
 {"src/minimax/rtxpf/fp32_identity_ref.hpp", 0x0a4c42b5bc11e092ULL},
 {"src/minimax/serve/fixtures/minimax_tokenizer_fixtures.json", 0x9ddf67438eb479f7ULL},
-{"src/minimax/serve/minimax_api.cpp", 0x47b6df9a213beba3ULL},
+{"src/minimax/serve/minimax_api.cpp", 0xe182cc4e55d8f512ULL},
 {"src/minimax/serve/minimax_api.hpp", 0x6086e99efa257db9ULL},
 {"src/minimax/serve/minimax_chat.cpp", 0x6599cc966019ebd6ULL},
 {"src/minimax/serve/minimax_chat.hpp", 0xe085dc74d815ed27ULL},
