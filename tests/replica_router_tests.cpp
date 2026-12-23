@@ -1429,9 +1429,12 @@ void option_validation() {
 
 void cohort_dilation_steers_from_heavy_decode() {
     const std::vector<ReplicaState> states{worker(64), worker(64)};
-    const auto prefill_job = job(std::string(2000, 'p'), 256);   // 500 prompt tokens
-    const auto decode_job = job(std::string(16, 'd'), 256);      // 4 prompt tokens
-    const auto short_req = job(std::string(400, 's'), 256);      // 100 prompt tokens
+    const std::string prefill_bytes(2000, 'p');
+    const std::string decode_bytes(16, 'd');
+    const std::string short_bytes(400, 's');
+    const auto prefill_job = job(prefill_bytes, 256);   // 500 prompt tokens
+    const auto decode_job = job(decode_bytes, 256);      // 4 prompt tokens
+    const auto short_req = job(short_bytes, 256);        // 100 prompt tokens
 
     // Before speed estimates diverge, cohort_dilation > 0 prevents piling a short prefill onto 30 active decoders.
     auto dilated = smart();
