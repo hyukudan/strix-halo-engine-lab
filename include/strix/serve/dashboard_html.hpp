@@ -47,9 +47,10 @@ th,td{text-align:left;padding:6px;border-bottom:1px solid var(--bd);white-space:
 <div class="w">
 <header>
 <div class="id"><span class="ti" id="ht">Strix</span><span class="bg ac" id="hm">CONNECTING</span><span class="bg" id="hp">-</span><span class="bg" id="hs">-</span><span class="s m" id="hx"></span><button id="bc" class="h">Copy ID</button></div>
-<div class="ct"><input id="ak" type="password" placeholder="API key" size="13" autocomplete="off"><button id="bp">Pause</button><button id="bt">Light</button></div>
+<div class="ct"><button id="tm-mon" class="bp">Monitor</button><button id="tm-ben">Benchmark</button><input id="ak" type="password" placeholder="API key" size="13" autocomplete="off"><button id="bp">Pause</button><button id="bt">Light</button></div>
 </header>
 <div id="err" class="e h"></div>
+<div id="vm">
 <section id="vw">
 <div class="g">
 <div class="c"><h3>Decode</h3><div class="k" id="kd">-</div><div class="s" id="kds">waiting</div></div>
@@ -75,6 +76,8 @@ th,td{text-align:left;padding:6px;border-bottom:1px solid var(--bd);white-space:
 </section>
 <section class="c"><h3>Chat Playground (/v1/chat/completions)</h3><div class="ch"><div class="cr"><textarea id="ci" placeholder="Prompt..."></textarea><button id="cs" class="bp">Send</button><button id="cx" disabled>Stop</button></div><div class="co"><details id="cd" class="rs h"><summary>Thinking</summary><div id="ct"></div></details><div id="co">Ready.</div></div><div id="cr" class="s m"></div></div></section>
 </div>
+<section id="vb" class="h"><div class="c"><h3>Benchmark</h3><div class="s">Loading benchmark UI...</div></div></section>
+</div>
 )STRIX_DASH";
 
 inline constexpr std::string_view kDashboardHtmlScript = R"STRIX_DASH(<script>
@@ -84,14 +87,26 @@ const F=(n,d=1)=>Number.isFinite(n)?n.toFixed(d):'-',G=b=>Number.isFinite(b)&&b>
 const D=s=>{if(!Number.isFinite(s))return'-';s=Math.floor(s);const h=s/3600|0,m=s%3600/60|0;return h?h+'h '+m+'m':m?m+'m '+s%60+'s':s+'s';};
 const KV=(e,rs)=>{e.innerHTML=rs.map(([l,v])=>`<div><div class="l">${E(l)}</div><div class="v">${E(v)}</div></div>`).join('');};
 const B=(e,t,c)=>{e.textContent=t;e.className='bg '+(c||'');};
-let mode=null,paused=false,tm=null,eid='',mid='',ac=null;
+let mode=null,paused=false,benchBusy=false,benchLd=false,tm=null,eid='',mid='',ac=null;
 const ak=$('ak');ak.value=sessionStorage.getItem('strix_key')||'';ak.onchange=()=>sessionStorage.setItem('strix_key',ak.value);
 const H=()=>ak.value.trim()?{Authorization:'Bearer '+ak.value.trim()}:{};
 const T=t=>{document.documentElement.dataset.theme=t;$('bt').textContent=t==='light'?'Dark':'Light';localStorage.setItem('strix_theme',t);};
 T(localStorage.getItem('strix_theme')||'dark');
 $('bt').onclick=()=>T(document.documentElement.dataset.theme==='light'?'dark':'light');
-$('bp').onclick=()=>{paused=!paused;$('bp').textContent=paused?'Resume':'Pause';if(!paused)tick();};
+$('bp').onclick=()=>{paused=!paused;$('bp').textContent=paused?'Resume':'Pause';if(!paused&&!benchBusy)tick();};
 $('bc').onclick=()=>{if(eid&&navigator.clipboard)navigator.clipboard.writeText(eid);};
+window.__strixDash={setBenchBusy(b){benchBusy=!!b;if(benchBusy)clearTimeout(tm);else if(!paused&&!document.hidden){clearTimeout(tm);tick();}},getModel:()=>mid,getMode:()=>mode,escape:E};
+function setTab(t){
+ const b=t==='bench';
+ $('vm').classList.toggle('h',b);$('vb').classList.toggle('h',!b);
+ $('tm-mon').classList.toggle('bp',!b);$('tm-ben').classList.toggle('bp',b);
+ if(b){
+  if(window.__strixBench){window.__strixBench.onShow();return;}
+  if(!benchLd){benchLd=true;const s=document.createElement('script');s.src='/dashboard/bench.js';s.onerror=()=>{benchLd=false;$('vb').innerHTML='<div class="c"><h3>Benchmark</h3><div class="e">Failed to load /dashboard/bench.js</div></div>';};document.head.appendChild(s);}
+ }
+}
+$('tm-mon').onclick=()=>setTab('mon');
+$('tm-ben').onclick=()=>setTab('bench');
 function hq(h,p){
  if(!h||!h.count)return null;const t=h.count*p;let pv=0,pb=0;
  const bs=Array.isArray(h.buckets)?h.buckets:(Array.isArray(h.counts)?h.counts.map((c,i)=>({count:c,le:i<(h.le||[]).length?h.le[i]:'+Inf'})):[]);
@@ -165,7 +180,7 @@ function rR(s){
  $('rpt').innerHTML=rp.map(r=>{const c=r.capacity||{},ms=r.ewma_ms_per_token;return`<tr><td>${r.index}</td><td class="m">${E(r.endpoint)}</td><td><span class="bg ${r.healthy?'ok':'er'}">${r.healthy?'up':'down'}</span></td><td>${c.slots_busy||0}/${c.slots_total||0}</td><td>${c.queue_depth||0}</td><td>${r.inflight||0} (${r.decode_slots_inflight||0}d)</td><td>${ms>0?F(1e3/ms,1)+' tok/s':'-'}</td><td>${r.ewma_prefill_ms_per_ktok>0?F(r.ewma_prefill_ms_per_ktok,0)+' ms/k':'-'}</td><td>${r.forwarded||0}/${r.failed||0}</td><td>${r.by_session||0}/${r.by_prefix||0}/${r.by_load||0}/${r.by_fanout||0}</td></tr>`;}).join('');
 }
 async function tick(){
- if(paused||document.hidden)return;
+ if(paused||benchBusy||document.hidden)return;
  try{
   if(mode===null){
    const pr=await fetch('/router/status',{headers:H()});
@@ -179,9 +194,9 @@ async function tick(){
   }
   $('err').classList.add('h');
  }catch(e){$('err').textContent='Poll: '+e.message;$('err').classList.remove('h');}
- finally{clearTimeout(tm);if(!paused&&!document.hidden)tm=setTimeout(tick,1500);}
+ finally{clearTimeout(tm);if(!paused&&!benchBusy&&!document.hidden)tm=setTimeout(tick,1500);}
 }
-document.addEventListener('visibilitychange',()=>{if(!document.hidden&&!paused){clearTimeout(tm);tick();}});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&!paused&&!benchBusy){clearTimeout(tm);tick();}});
 $('cx').onclick=()=>{if(ac)ac.abort();};
 $('cs').onclick=async()=>{
  const p=$('ci').value.trim();if(!p)return;
@@ -212,6 +227,7 @@ $('cs').onclick=async()=>{
  }catch(e){rc.textContent=e.name==='AbortError'?'Stopped.':'Err: '+e.message;}
  finally{ac=null;$('cs').disabled=false;$('cx').disabled=true;}
 };
+if(location.hash.includes('bench'))setTab('bench');
 tick();
 })();
 </script>

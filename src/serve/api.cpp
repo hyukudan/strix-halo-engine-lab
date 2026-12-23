@@ -1,6 +1,7 @@
 #include "thinking_loop_guard.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/dashboard_html.hpp"
+#include "strix/serve/dashboard_bench_js.hpp"
 #include "strix/serve/remote_planner.hpp"
 #include "strix/serve/skeleton_orchestrator.hpp"
 #include <thread>
@@ -3692,6 +3693,10 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
             response.send(200, "text/html; charset=utf-8", dashboard_html(), {{"Cache-Control", "no-store"}});
             return;
         }
+        if (is_get && request.path == "/dashboard/bench.js") {
+            response.send(200, "application/javascript; charset=utf-8", dashboard_bench_js(), {{"Cache-Control", "no-store"}});
+            return;
+        }
         if (is_get && (request.path == "/health" || request.path == "/v1/health")) {
             std::string state;
             { const std::lock_guard lock(impl.mutex); state = impl.state; }
@@ -3811,7 +3816,7 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
             return;
         }
         const auto known_get_route = [&](std::string_view p) {
-            return p == "/" || p == "/dashboard" || p == "/health" || p == "/v1/health" ||
+            return p == "/" || p == "/dashboard" || p == "/dashboard/bench.js" || p == "/health" || p == "/v1/health" ||
                 p == "/metrics" || p == "/api/status" || p == "/status" || p == "/v1/models" ||
                 (p.starts_with("/v1/models/") && p.size() > std::string_view("/v1/models/").size()) ||
                 (p == "/v1/capabilities" && impl.config.capabilities) ||
