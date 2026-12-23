@@ -99,7 +99,7 @@ const bool qpf2k_startup_policy = [] {
     static const auto defaults = strix::qpf2k::resolve_startup(strix::envcfg::lookup_unrecorded);
     static const strix::qpf2k::ResolvedLeversScope scope(defaults);
     // STRIX_QWEN_ALLON (include/strix/qwen_allon.hpp): fills the opt-in levers that are still unset. Unset = no effect.
-    const auto get = [](const char* name) { return std::getenv(name); };
+    const auto get = [](const char* name) { return strix::envcfg::lookup_unrecorded(name); };
     if (strix::qwen_allon::mode(get) == strix::qwen_allon::Mode::invalid) {
         std::fprintf(stderr, "STRIX_QWEN_ALLON must be 0, 1, exact or fast\n");
         std::exit(2);

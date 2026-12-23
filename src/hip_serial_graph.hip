@@ -442,7 +442,7 @@ HipSerialGraph::HipSerialGraph(CompiledSerialExecution compiled, std::shared_ptr
             if (overlaps(read_only, range)) throw std::invalid_argument("graph weights alias writable resources");
     }
     hipDeviceProp_t device_properties{}; hip_check(hipGetDeviceProperties(&device_properties, p.device), "graph device properties");
-    const auto* override_arch = std::getenv("HSA_OVERRIDE_GFX_VERSION");
+    const auto* override_arch = envcfg::lookup_unrecorded("HSA_OVERRIDE_GFX_VERSION");
     if (std::string(device_properties.gcnArchName).substr(0, 7) != "gfx1151" || (override_arch && *override_arch))
         throw std::invalid_argument("whole graph requires actual gfx1151 without architecture override");
     const bool uma_zero_copy = device_properties.integrated != 0 &&

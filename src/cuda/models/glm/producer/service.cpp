@@ -212,7 +212,7 @@ int main(int argc,char** argv){p::install_crash_report();try{
     // tierstream's own preload guard against): CUDA modules load eagerly, set here before any
     // CUDA call, unless CUDA_MODULE_LOADING is set explicitly (the tierstream decode service
     // then still refuses a lazy driver below).
-    std::string module_loading;{const char* v=std::getenv("CUDA_MODULE_LOADING");
+    std::string module_loading;{const char* v=::strix::envcfg::lookup_unrecorded("CUDA_MODULE_LOADING");
         if(v&&*v)module_loading=std::string(v)+" (environment)";else{_putenv_s("CUDA_MODULE_LOADING","EAGER");module_loading="EAGER (set by the service)";}}
     std::string dgpu_value;bool dgpu_given=false; // --dgpu auto|off|<uuid> (dgpu.hpp): the card, set before any CUDA call
     std::string command_file,command_out; // --decode-commands from a file (e.g. under a profiler that keeps stdin), results also to a file
@@ -362,7 +362,7 @@ int main(int argc,char** argv){p::install_crash_report();try{
     if(dgpu_given){const auto card=p::dgpu::apply(dgpu_value);allow=true;
         std::cerr<<"dgpu: "<<card.uuid<<(card.name.empty()?"":" ("+card.name+")")<<(card.memory?", "+std::to_string(card.memory>>20)+" MiB":"")<<"\n";}
     w::require(allow,"requires explicit --allow-gpu (or --dgpu) during an authorized PRO window");
-    const char* visible=std::getenv("CUDA_VISIBLE_DEVICES");p::require_pro_uuid(visible?visible:"");
+    const char* visible=::strix::envcfg::lookup_unrecorded("CUDA_VISIBLE_DEVICES");p::require_pro_uuid(visible?visible:"");
     if(!dgpu_given)p::dgpu::check_visible(visible,p::dgpu::enumerate()); // a non-PRO card is refused before any CUDA resource
     w::require((cache.empty()!=model.empty())&&(!cache.empty()? !manifest_hash.empty():manifest_hash.empty())&&(!key_file.empty()||!export_dir.empty()||self_check||decode_tokens||decode_commands)&&port>0&&port<=65535,"exactly one of --model or --cache (with pinned manifest SHA), key-file (HTTP) and valid port required");
     if(const char* off=::strix::levers::raw("STRIX_GLM_RTX_PREFILL"))w::require(std::string(off)!="0","native prefill disabled");

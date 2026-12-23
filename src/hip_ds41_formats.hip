@@ -1995,7 +1995,7 @@ MoeKernelTuning& moe_kernel_tuning() {
     static MoeKernelTuning tuning = [] {
         MoeKernelTuning t;
         const auto read = [](const char* name, int& form) {
-            if (const char* v = std::getenv(name); v && *v) form = std::atoi(v);
+            if (const char* v = ::strix::envcfg::lookup_unrecorded(name); v && *v) form = std::atoi(v);
         };
         read("STRIX_DS41_MOE_ROUTED", t.routed);
         read("STRIX_DS41_MOE_SHARED", t.shared);

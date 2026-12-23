@@ -4,6 +4,7 @@
 #include "strix/serve/deployment.hpp"
 #include "serve_runtime.hpp"
 #include <stdexcept>
+#include "strix/env_flags.hpp"
 #include "strix/levers.hpp"
 #ifdef STRIX_MINIMAX_NATIVE
 #include "strix/dist/communicator_hip.hpp"
@@ -249,7 +250,7 @@ public:
             if(!strix::minimax::session::parse_option(session_options,a,[&] {return p.session_arguments.at(++i);}))
                 throw std::invalid_argument("unknown session option " + a);
         }
-        const strix::minimax::defaults::Lookup lookup=[](const char* key){return std::getenv(key);};
+        const strix::minimax::defaults::Lookup lookup=[](const char* key){return strix::envcfg::lookup_unrecorded(key);};
         strix::minimax::defaults::Cli cli;cli.app="serve";cli.transport=transport_spec;
         cli.slots=opt.slots;cli.capacity=opt.capacity;cli.max_rows=opt.max_rows;
         strix::minimax::defaults::SessionConfig session_config;
@@ -291,7 +292,7 @@ public:
         const std::size_t max_bytes = std::max<std::size_t>(std::size_t{opt.max_rows} * 6144, 256 * 782 * 128) * sizeof(float);
         // exchange module for the decode steps (default on, STRIX_MM_XFER=off disables)
         namespace md = strix::minimax::defaults;
-        const auto xfer_mode = md::decode_exchange([](const char* key) { return std::getenv(key); });
+        const auto xfer_mode = md::decode_exchange([](const char* key) { return strix::envcfg::lookup_unrecorded(key); });
         if (xfer_mode != md::DecodeExchange::off) {
             strix::minimax::xfer::Options xo;
             xo.rank = opt.rank;

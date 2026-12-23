@@ -215,7 +215,7 @@ std::uint32_t ob_split(std::uint32_t hidden) {
 bool late_hc_layer(std::uint32_t layer) {
     static const std::vector<bool> on = [] {
         constexpr const char* key = "STRIX_DS41_LATE_HC_LAYERS";
-        return strix::ds41::exact_layer_switch(key, std::getenv(key));
+        return strix::ds41::exact_layer_switch(key, ::strix::envcfg::lookup_unrecorded(key));
     }();
     return layer < on.size() && on[layer];
 }
@@ -504,7 +504,7 @@ DeviceForwardOptions with_env_overlay(DeviceForwardOptions o) {
             if (const char* c = ::strix::levers::raw("STRIX_DS41_CB4"); c != nullptr && *c == '1') o.cb4_overlay = true;
         }
     const auto flag = [](const char* name, bool& value) {
-        if (const char* v = std::getenv(name); v != nullptr && (*v == '0' || *v == '1')) value = *v == '1';
+        if (const char* v = ::strix::envcfg::lookup_unrecorded(name); v != nullptr && (*v == '0' || *v == '1')) value = *v == '1';
     };
     flag("STRIX_DS41_ROUTER_BF16", o.router_bf16);
     flag("STRIX_DS41_OP_TIMING", o.op_timing);

@@ -937,7 +937,7 @@ struct DeviceDrafter::Impl {
         shared_begins = Buffer<std::uint32_t>(sb.data(), sb.size());
         shared_rows = Buffer<std::uint32_t>(rows_list.data(), rows_list.size());
         const auto flag = [](const char* name) {
-            const char* v = std::getenv(name);
+            const char* v = ::strix::envcfg::lookup_unrecorded(name);
             return !(v && v[0] == '0');
         };
         if (const char* v = ::strix::levers::raw("STRIX_DS41_DSPARK_WIDE_ROWS")) wide_rows = static_cast<unsigned>(v[0] - '0');
@@ -1990,7 +1990,7 @@ DeviceDrafter::MarkovConfig DeviceDrafter::markov_config() {
     if (mode != "full" && mode != "cand") throw std::invalid_argument("STRIX_DS41_DSPARK_MARKOV must be full or cand");
     c.cand = mode == "cand";
     const auto number = [](const char* name, std::uint32_t fallback, std::uint32_t most) {
-        const char* v = std::getenv(name);
+        const char* v = ::strix::envcfg::lookup_unrecorded(name);
         if (v == nullptr || *v == '\0') return fallback;
         char* end = nullptr;
         const unsigned long n = std::strtoul(v, &end, 10);

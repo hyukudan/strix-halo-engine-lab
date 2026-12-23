@@ -10,6 +10,7 @@
 #include <array>
 #include <charconv>
 #include "strix/cli/registry_root.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/levers.hpp"
 
 #include <filesystem>
@@ -474,7 +475,7 @@ void install_session_service(sv::ServiceFactories& factories, SessionAssetLoader
         const auto& p=prepared(s);
         defaults::Cli cli;cli.app="serve";cli.transport=p.transport_spec;cli.slots=p.opt.slots;cli.capacity=p.opt.capacity;cli.max_rows=p.opt.max_rows;
         out << p.kv.receipt() << '\n';
-        out<<defaults::effective_config(cli,[](const char* k){return std::getenv(k);});
+        out<<defaults::effective_config(cli,[](const char* k){return strix::envcfg::lookup_unrecorded(k);});
     };
     f.create=[loader](const sv::ServiceSelection& s) {
         const auto& p=prepared(s);

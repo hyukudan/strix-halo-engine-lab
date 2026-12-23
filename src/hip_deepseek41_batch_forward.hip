@@ -2,6 +2,7 @@
 #include "deepseek41/serve/batch_forward_impl.hpp"
 #include "strix/ds41_a8_readers.hpp"
 #include "strix/ds41_pipeline_export.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/levers.hpp"
 
 // The step mirrors DeviceForward::step_window op by op (same kernels, same views, same declared orders); what
@@ -43,7 +44,7 @@ std::uint32_t ob_split(std::uint32_t hidden) {
 bool late_hc_layer(std::uint32_t layer) {
     static const std::vector<bool> on = [] {
         constexpr const char* key = "STRIX_DS41_LATE_HC_LAYERS";
-        return strix::ds41::exact_layer_switch(key, std::getenv(key));
+        return strix::ds41::exact_layer_switch(key, ::strix::envcfg::lookup_unrecorded(key));
     }();
     return layer < on.size() && on[layer];
 }

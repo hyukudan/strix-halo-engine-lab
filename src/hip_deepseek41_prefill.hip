@@ -631,7 +631,7 @@ bool prefill_hc_collapse() {
 bool prefill_final_kv(std::uint32_t layer) {
     static strix::lever_cache<std::vector<bool>> on_cache{[] {
         constexpr const char* key = "STRIX_DS41_PREFILL_FINAL_KV";
-        return strix::ds41::exact_layer_switch(key, std::getenv(key));
+        return strix::ds41::exact_layer_switch(key, ::strix::envcfg::lookup_unrecorded(key));
     }};
     const std::vector<bool> on = on_cache.get();
     return layer < on.size() && on[layer];
@@ -3438,7 +3438,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     // Draft structural paths remain opt-in until the paired device gates pass.
     const auto structure_enabled = [](const char* name, bool fallback = false) {
         const char* baseline = ::strix::levers::raw("STRIX_DS41_BASELINE");
-        const char* value = std::getenv(name);
+        const char* value = ::strix::envcfg::lookup_unrecorded(name);
         return !(baseline && std::strcmp(baseline, "1") == 0) && (value ? std::strcmp(value, "1") == 0 : fallback);
     };
     // The communicator and Channel must never progress the same transport together. Task scheduling can park and run
