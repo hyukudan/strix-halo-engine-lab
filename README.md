@@ -19,8 +19,9 @@ It supports CLI generation, OpenAI-compatible HTTP serving and CUDA for selected
 
 - **AMD Strix Halo** (`gfx1151`), Linux and ROCm/HIP. The measurements below use Ryzen AI Max+ 395
   with Radeon 8060S and 128 GiB per node. A USB4 pair can split a model or run separate replicas.
-- **NVIDIA RTX** with CUDA on selected routes, including RTX PRO 6000 (96 GB).
-  Check the [discrete GPU guide](docs/discrete-gpu.md) for backend and asset requirements.
+- **NVIDIA RTX** with CUDA on selected routes, including RTX PRO 6000 (96 GB). A single discrete GPU
+  works implicitly without requiring `devices.toml` or a device UUID; check the
+  [discrete GPU guide](docs/discrete-gpu.md) for backend and asset requirements.
 - **Metal** is compile-only at the reference stage. Check the [support matrix](docs/support-matrix.md)
   for route availability, validation and packaging.
 
@@ -51,8 +52,10 @@ to restore target-only TP2 serving. See the [TP2 launch and restrictions](docs/m
 ### 1. Install or build
 
 For prebuilt Linux (`.deb` / `.rpm` / `.tar.gz`) and Windows CUDA packages, plus GPU group access (`/dev/kfd`,
-`/dev/dri`), follow the [installation guide](docs/install.md). To build from source on a Linux Strix Halo node
-(ROCm/HIP, CMake 3.24+, C++20 compiler, Ninja, OpenSSL headers):
+`/dev/dri`), follow the [installation guide](docs/install.md). In Linux packages, the `strix` CLI ships in
+`strix-core` (without pulling `python3-numpy`), `/etc/strix/serve.toml` uses flat root keys matching
+`strix-serve --serve-config`, and the default `strix.service` unit reads `/etc/strix/strix.env`. To build from
+source on a Linux Strix Halo node (ROCm/HIP, CMake 3.24+, C++20 compiler, Ninja, OpenSSL headers):
 
 ```bash
 git clone https://github.com/hyukudan/strix-halo-engine-lab.git
@@ -117,12 +120,13 @@ Every HTTP model server and `strix-router` serves a built-in, zero-dependency **
 `http://127.0.0.1:8080/` (and `/dashboard`) with live tok/s, TTFT, UMA/VRAM memory, slot occupancy, speculation
 acceptance, cluster transport and an interactive chat playground.
 
-For Qwen4 single-node tiled MTP, provide a plain-text `calibration.txt` producing at least 17 tokens once at startup:
+For Qwen4 single-node tiled MTP, provide a plain-text `calibration.txt` producing at least 17 tokens once at startup
+(`--prompt-ids` accepts both comma-separated `1,2,3` and space-separated `1 2 3` token IDs):
 
 **Terminal 1 · Server**
 
 ```bash
-./build/strix-tokenize qwen4-35b-a3b-q4_k.gguf plain calibration.txt | tr ',' ' ' > calibration.ids
+./build/strix-tokenize qwen4-35b-a3b-q4_k.gguf plain calibration.txt > calibration.ids
 ./build/strix-serve --model qwen4-35b-a3b --backend hip \
   --asset qwen4-35b-a3b-q4_k.gguf --bind 127.0.0.1 --port 8080 \
   -- --prompt-ids calibration.ids --generate 64
@@ -148,7 +152,7 @@ Save your prompt as `prompt.txt`. The target-only CLI command works without a si
 17 prompt IDs) to enable the installed drafter.
 
 ```bash
-./build/strix-tokenize qwen4-35b-a3b-q4_k.gguf plain prompt.txt | tr ',' ' ' > prompt.ids
+./build/strix-tokenize qwen4-35b-a3b-q4_k.gguf plain prompt.txt > prompt.ids
 ./build/strix run qwen4-35b-a3b --backend hip --asset qwen4-35b-a3b-q4_k.gguf \
   -- --prompt-ids prompt.ids --generate 64 --no-mtp
 ```
@@ -191,7 +195,7 @@ delegates to the engine. Supply an explicit profile to compare runs under the sa
 
 ### Inspect effective configuration
 
-Add `--print-effective-config` to the launch command. For `strix run` and `strix-serve`,
+Add `--print-effective-config` (or its alias `--print-config`) to the launch command. For `strix run` and `strix-serve`,
 place it before `--` and keep the same asset and family arguments. Inspect the resolved profile,
 weights, KV policy and drafter, then use `/v1/capabilities` to verify serving behavior after startup.
 See the [CLI reference](docs/getting-started/strix-cli.md), [controls](docs/toggles.md) and
