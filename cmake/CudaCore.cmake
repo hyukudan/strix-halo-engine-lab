@@ -387,6 +387,42 @@ if(TARGET strix_inkling2_mini_checkpoint)
     endforeach()
 endif()
 
+if(TARGET strix_spec_dflash)
+    # Resident block drafter over a post-mix tap target (strix/spec/dflash/post_mix_drafter.hpp): the one CUDA
+    # instantiation of the shared drafter for a target that lends its tables in their checkpoint layout (Q8_0, Q5_1,
+    # Q4_K, Q6_K, BF16, F16, F32 rows read in place). An entry point binds it through the host interface and compiles
+    # no drafter kernel itself.
+    add_library(strix_spec_dflash_post_mix_cuda STATIC ${_cc_root}/src/spec/dflash/post_mix_drafter.cu)
+    target_include_directories(strix_spec_dflash_post_mix_cuda PUBLIC ${_cc_root}/include PRIVATE ${_cc_root}/src)
+    target_link_libraries(strix_spec_dflash_post_mix_cuda PUBLIC strix_spec_dflash
+        PRIVATE strix_cuda_core_kernels strix_draft_runner)
+    target_compile_features(strix_spec_dflash_post_mix_cuda PUBLIC cxx_std_20 cuda_std_20)
+    target_compile_options(strix_spec_dflash_post_mix_cuda PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false;--expt-relaxed-constexpr>)
+    target_compile_options(strix_spec_dflash_post_mix_cuda PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:${_cc_mini_warnings}>")
+    if(MSVC)
+        target_compile_options(strix_spec_dflash_post_mix_cuda PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8,/bigobj>)
+    endif()
+    if(BUILD_TESTING)
+        add_executable(strix-cuda-dflash-post-mix-tests ${_cc_root}/tests/cuda/dflash_post_mix_tests.cu)
+        target_include_directories(strix-cuda-dflash-post-mix-tests PRIVATE ${_cc_root}/include ${_cc_root}/src)
+        target_link_libraries(strix-cuda-dflash-post-mix-tests PRIVATE
+            strix_spec_dflash_post_mix_cuda strix_cuda_core_kernels)
+        target_compile_features(strix-cuda-dflash-post-mix-tests PRIVATE cxx_std_20 cuda_std_20)
+        target_compile_options(strix-cuda-dflash-post-mix-tests PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false;--expt-relaxed-constexpr>)
+        target_compile_options(strix-cuda-dflash-post-mix-tests PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:${_cc_mini_warnings}>")
+        if(MSVC)
+            target_compile_options(strix-cuda-dflash-post-mix-tests PRIVATE
+                $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8>)
+        endif()
+        add_test(NAME strix-cuda-dflash-post-mix-tests COMMAND strix-cuda-dflash-post-mix-tests)
+        set_tests_properties(strix-cuda-dflash-post-mix-tests PROPERTIES SKIP_RETURN_CODE 77
+            LABELS "gpu;cuda;spec;exactness")
+    endif()
+endif()
+
 if(BUILD_TESTING)
     # STRIX_SPEC_DEVICE_ACCEPT kernel entry: compile-only (the host test checks the shared accept body).
     add_executable(cuda_core_spec_accept_compile ${_cc_root}/tests/cuda_core/spec_accept_compile.cu)

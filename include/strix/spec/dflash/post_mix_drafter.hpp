@@ -3,8 +3,8 @@
 // (src/spec/dflash/post_mix_target.hpp), behind a host interface: an entry point that owns a target whose tap point
 // is one of the shared TargetTapPoint rows (PostMixDrafterBinding::tap_point, stream 0 of the post-mix rows unless
 // declared otherwise) and whose embedding and head are resident checkpoint matrices (GGML Q8_0, Q5_1, Q4_K, Q6_K,
-// BF16, F16 or F32 rows, read in place) binds the drafter without compiling a device kernel. The kernels are the
-// shared drafter's, instantiated once in src/spec/dflash/post_mix_drafter.hip. HIP only.
+// interface and compiles no drafter kernel itself. The kernels are the shared drafter's, instantiated once per
+// backend (src/spec/dflash/post_mix_drafter.hip on HIP, src/spec/dflash/post_mix_drafter.cu on CUDA).
 //
 // The head of the proposal rows (drafts only: the target verifies every emitted id):
 //   - the stored head read in place, or a head image the binding holds (PostMixDrafterBinding::head, e.g. the
@@ -257,7 +257,7 @@ public:
 
 private:
     struct Impl;
-    friend struct SpeculationOps;  // the speculation arm's drafter operations (post_mix_drafter.hip)
+    friend struct SpeculationOps;  // the speculation arm's drafter operations (post_mix_drafter_impl.hpp)
     std::unique_ptr<Impl> impl_;
 };
 
