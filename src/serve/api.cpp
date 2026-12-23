@@ -2024,6 +2024,7 @@ struct ApiService::Impl {
         std::shared_ptr<GenerationTicket> ticket;
         SkeletonMode mode = SkeletonMode::off;
         bool plan_v2 = false;
+        PlanClassHint plan_class = PlanClassHint::auto_select;
         if (api_request_scope) {
             auto value = api_request_scope->request.header("x-strix-skeleton");
             const auto* options = body.find("strix");
@@ -2049,6 +2050,17 @@ struct ApiService::Impl {
             if (plan_value == "v2") plan_v2 = true;
             else if (!plan_value.empty() && plan_value != "v1")
                 throw ApiError(400, "invalid_request_error", "expected v1 or v2", "strix.plan");
+
+            const auto* plan_class_field = options ? options->find("plan_class") : nullptr;
+            if (plan_class_field && !plan_class_field->is_null()) {
+                if (!plan_class_field->is_string())
+                    throw ApiError(400, "invalid_request_error", "expected auto, list or code", "strix.plan_class");
+                const auto& pc = plan_class_field->as_string();
+                if (pc == "auto") plan_class = PlanClassHint::auto_select;
+                else if (pc == "list") plan_class = PlanClassHint::list;
+                else if (pc == "code") plan_class = PlanClassHint::code;
+                else throw ApiError(400, "invalid_request_error", "expected auto, list or code", "strix.plan_class");
+            }
         }
         // A stateful session, structured decoder or family parser owns a
         // single continuation. Preserve its original admission and output.
@@ -2076,6 +2088,7 @@ struct ApiService::Impl {
                                         thinking ? config.reasoning_end_marker : std::string{}, &api_request_scope->thinking_guard,
                                         config.planner_max_tokens, mode};
             runner.plan_v2 = plan_v2;
+            runner.plan_class = plan_class;
             runner.engine_samples = engine_samples;
             api_request_scope->skeleton_worker = std::jthread(
                 [runner, ticket, job = std::move(job), id = current_request_id] {

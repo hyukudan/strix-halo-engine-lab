@@ -402,6 +402,50 @@ void test_planner_prompt() {
     const std::string p2 = build_v2_planner_prompt(8, false);
     check(p2.find("SEQ  if") == std::string::npos, "allow_seq=false should omit SEQ rule");
     check(p2.find("2 to 8 lines") != std::string::npos, "allow_seq=false should keep LIST max_units");
+
+    // Deliverable-type decision order in auto: CODE must appear before LIST, and frame integrity rule must be present.
+    const std::size_t code_rule_pos = p1.find("CODE if the deliverable is one or more files or a program");
+    const std::size_t list_rule_pos = p1.find("LIST only if the deliverable is prose whose parts can be written separately.");
+    check(code_rule_pos != std::string::npos, "auto prompt must include deliverable-type CODE rule");
+    check(list_rule_pos != std::string::npos, "auto prompt must include deliverable-type LIST rule");
+    check(code_rule_pos < list_rule_pos, "auto prompt must put CODE before LIST");
+    const std::string frame_rule =
+        "The frame must be the complete valid file once units are filled in: units sit inside\n"
+        "their wrappers (e.g. script tags), closers come after the last unit, never abbreviate with \"...\".\n";
+    check(p1.find(frame_rule) != std::string::npos, "auto prompt must include frame integrity rule");
+
+    // Fixed plan_class == code: describe ONLY CODE grammar.
+    const std::string p_code = build_v2_planner_prompt(8, true, PlanClassHint::code);
+    check(p_code.find("First line: CODE") != std::string::npos, "code-only prompt must specify CODE");
+    check(p_code.find("@@FILE") != std::string::npos && p_code.find("@@UNIT") != std::string::npos,
+          "code-only prompt must include CODE grammar");
+    check(p_code.find(frame_rule) != std::string::npos, "code-only prompt must include frame integrity rule");
+    check(p_code.find("LIST") == std::string::npos && p_code.find("SEQ") == std::string::npos,
+          "code-only prompt must omit LIST and SEQ");
+    check(p_code.find("<!DOCTYPE html>") == std::string::npos && p_code.find("</html>") == std::string::npos,
+          "code-only prompt must avoid literal HTML tags");
+
+    // Fixed plan_class == list: describe ONLY LIST grammar.
+    const std::string p_list = build_v2_planner_prompt(8, true, PlanClassHint::list);
+    check(p_list.find("First line: LIST") != std::string::npos, "list-only prompt must specify LIST");
+    check(p_list.find("2 to 8 lines") != std::string::npos, "list-only prompt must include max_units");
+    check(p_list.find("CODE") == std::string::npos &&
+          p_list.find("@@FILE") == std::string::npos &&
+          p_list.find("@@UNIT") == std::string::npos &&
+          p_list.find("SEQ") == std::string::npos,
+          "list-only prompt must omit CODE and SEQ");
+
+    // LIST parser must reject outline lines starting with @@UNIT or @@FILE (with or without size|).
+    for (const char* bad_list : {
+             "LIST\n5|@@UNIT gl_core|5|init\n5|Normal\nEND\n",
+             "LIST\n5|  @@FILE index.html\n5|Normal\nEND\n",
+             "LIST\n@@UNIT gl_core|5|init\n5|Normal\nEND\n",
+             "LIST\n@@FILE index.html\n5|Normal\nEND\n"
+         }) {
+        PlanParser bad_p;
+        check(bad_p.feed(bad_list) == PlanParser::Status::invalid,
+              "LIST parser must reject @@UNIT / @@FILE directive lines");
+    }
 }
 
 void test_compact_code_contract() {

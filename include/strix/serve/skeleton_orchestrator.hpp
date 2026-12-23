@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/serve/engine.hpp"
+#include "strix/serve/skeleton_plan.hpp"
 #include "strix/serve/tokenizer.hpp"
 
 namespace strix::serve {
@@ -40,6 +41,7 @@ struct SkeletonOrchestrator {
     std::size_t max_sections = 0; // 0 = auto (min(slots, kDefaultMaxSections))
     bool plan_v2 = false;
     bool engine_samples = true; // false on greedy-only backends that cannot read final logits / apply SamplingHistory
+    PlanClassHint plan_class = PlanClassHint::auto_select;
     static bool should_parallelize(SkeletonMode mode, std::string_view prompt, std::uint32_t budget);
     static std::vector<std::string> parse_outline(std::string_view text, std::size_t max_sections = kDefaultMaxSections);
     // Runs outside the engine owner thread. The caller owns and drains the parent ticket.

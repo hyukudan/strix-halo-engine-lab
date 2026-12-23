@@ -16,6 +16,12 @@ enum class PlanClass : std::uint8_t {
     contract
 };
 
+enum class PlanClassHint : std::uint8_t {
+    auto_select,
+    list,
+    code
+};
+
 struct PlanUnit {
     std::string id;
     std::string opening;
@@ -64,7 +70,10 @@ private:
     bool thinking_open_ = false;
 };
 
-std::string build_v2_planner_prompt(std::size_t max_units, bool allow_seq);
+std::string build_v2_planner_prompt(
+    std::size_t max_units,
+    bool allow_seq,
+    PlanClassHint hint = PlanClassHint::auto_select);
 
 std::string build_compact_code_contract(
     const SkeletonPlan& plan,
