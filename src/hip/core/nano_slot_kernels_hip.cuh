@@ -216,6 +216,92 @@ __global__ void attn_decode_mqa_multislot_dev_kernel(const std::uint8_t *__restr
     float *out = out_b + size_t(slot) * attn_heads * d + h * d;
 
     if (d == 256U) {
+        __shared__ float s_m[8], s_l[8], s_o[8][256];
+        const bool aligned4 = ((reinterpret_cast<std::uintptr_t>(kv) & 3U) == 0U) &&
+                              ((kv_stride & 3U) == 0U);
+        if (aligned4) {
+            float qv[8], ov[8]{};
+#pragma unroll
+            for (int k = 0; k < 8; ++k) qv[k] = q[lane + k * 32U];
+            const unsigned bshift = (lane & 3U) * 8U;
+            const unsigned base_src = lane >> 2;
+            float m_max = -sf::u2f(0x7f800000U), l_sum = 0.f;
+            for (unsigned t = wid; t < n; t += 8U) {
+                const auto *k_u32 = reinterpret_cast<const std::uint32_t *>(kv + size_t(t) * 512U);
+                const std::uint32_t k0 = k_u32[lane];
+                const std::uint32_t k1 = k_u32[lane + 32U];
+                const float *k_sc = kv_scales + size_t(t) * 2U * d_groups;
+                const float ks0 = k_sc[0];
+                const float ks1 = k_sc[1];
+                float dot = 0.f;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const std::uint32_t w = __shfl(k0, static_cast<int>(base_src + unsigned(k) * 8U), 32);
+                    const std::uint8_t kb = static_cast<std::uint8_t>((w >> bshift) & 0xffU);
+                    dot = fmaf(qv[k], sf::e4m3(kb) * ks0, dot);
+                }
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const std::uint32_t w = __shfl(k1, static_cast<int>(base_src + unsigned(k) * 8U), 32);
+                    const std::uint8_t kb = static_cast<std::uint8_t>((w >> bshift) & 0xffU);
+                    dot = fmaf(qv[4 + k], sf::e4m3(kb) * ks1, dot);
+                }
+                const float score = warp_bcast32(warp_sum32(dot), 0) * inv_sqrt_d;
+                const float new_max = fmaxf(m_max, score);
+                const float alpha = expf(m_max - new_max);
+                const float beta = expf(score - new_max);
+                const auto *v_u32 = reinterpret_cast<const std::uint32_t *>(kv + (size_t(t) * 2U + 1U) * 256U);
+                const std::uint32_t v0 = v_u32[lane];
+                const std::uint32_t v1 = v_u32[lane + 32U];
+                const float *v_sc = kv_scales + (size_t(t) * 2U + 1U) * d_groups;
+                const float vs0 = v_sc[0];
+                const float vs1 = v_sc[1];
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const std::uint8_t vb0 = static_cast<std::uint8_t>((v0 >> (b * 8)) & 0xffU);
+                    const float v_val0 = sf::e4m3(vb0) * vs0;
+                    ov[b] = ov[b] * alpha + beta * v_val0;
+                }
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const std::uint8_t vb1 = static_cast<std::uint8_t>((v1 >> (b * 8)) & 0xffU);
+                    const float v_val1 = sf::e4m3(vb1) * vs1;
+                    ov[4 + b] = ov[4 + b] * alpha + beta * v_val1;
+                }
+                l_sum = l_sum * alpha + beta;
+                m_max = new_max;
+            }
+            if (lane == 0) { s_m[wid] = m_max; s_l[wid] = l_sum; }
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                s_o[wid][lane * 4U + b] = ov[b];
+                s_o[wid][128U + lane * 4U + b] = ov[4 + b];
+            }
+            __syncthreads();
+            if (wid == 0) {
+                float gm = -sf::u2f(0x7f800000U);
+                for (int w = 0; w < 8; ++w) gm = fmaxf(gm, s_m[w]);
+                float gl = 0.f;
+                float go[8]{};
+                for (int w = 0; w < 8; ++w) {
+                    if (s_l[w] > 0.f) {
+                        const float sc = expf(s_m[w] - gm);
+                        gl += s_l[w] * sc;
+#pragma unroll
+                        for (int b = 0; b < 4; ++b) {
+                            go[b] = fmaf(s_o[w][lane * 4U + b], sc, go[b]);
+                            go[4 + b] = fmaf(s_o[w][128U + lane * 4U + b], sc, go[4 + b]);
+                        }
+                    }
+                }
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    out[lane * 4U + b] = go[b] / gl;
+                    out[128U + lane * 4U + b] = go[4 + b] / gl;
+                }
+            }
+            return;
+        }
         float qv[8], ov[8]{};
 #pragma unroll
         for (int k = 0; k < 8; ++k) qv[k] = q[lane + k * 32U];
@@ -244,7 +330,6 @@ __global__ void attn_decode_mqa_multislot_dev_kernel(const std::uint8_t *__restr
             l_sum = l_sum * alpha + beta;
             m_max = new_max;
         }
-        __shared__ float s_m[8], s_l[8], s_o[8][256];
         if (lane == 0) { s_m[wid] = m_max; s_l[wid] = l_sum; }
 #pragma unroll
         for (int k = 0; k < 8; ++k) s_o[wid][lane + k * 32U] = ov[k];
