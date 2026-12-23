@@ -186,6 +186,28 @@ void decisions() {
     require(mode() == Mode::lockstep_pair, "measured joint prefill");
     p.curve.lockstep_ms[0] = 10.1;
     require(mode() == Mode::local_single, "prefill qualified losing decode");
+    // Decoupled window_ring prefill + independent decode (opt-in).
+    {
+        const auto off = choose_cluster_mode(p, d);
+        require(off.mode == Mode::local_single && !off.prefill_ring, "incumbent refusal leaked");
+        p.allow_ring_prefill_dp_decode = true;
+        // (b) Opt-in on, idle peer, long prompt, winning ring prefill, losing lockstep decode.
+        const auto on = choose_cluster_mode(p, d);
+        require(on.mode == Mode::local_single && on.prefill_ring &&
+                on.reason == "ring_prefill_dp_decode", "decoupled ring prefill missed");
+        // Short prompt does not trigger decoupled ring prefill.
+        d.prompt_tokens = p.long_prefill_tokens - 1;
+        require(!choose_cluster_mode(p, d).prefill_ring, "short prompt chose ring prefill");
+        d.prompt_tokens = 32768;
+        // Losing ring prefill does not trigger decoupled ring prefill.
+        p.pair_prefill_ms_per_ktok = 150;
+        require(!choose_cluster_mode(p, d).prefill_ring, "slow ring prefill selected");
+        p.pair_prefill_ms_per_ktok = 50;
+        // (c) Busy peer stays on independent replica prefill.
+        d.requests = 2;
+        const auto busy = choose_cluster_mode(p, d);
+        require(busy.mode == Mode::replicated_dp && !busy.prefill_ring, "busy peer chose ring prefill");
+    }
     p = policy();
     require(!cluster_rejoin_worthwhile(p, {1, 50, true, true}), "short rejoin");
     require(!cluster_rejoin_worthwhile(p, {100, 50, false, true}), "busy rejoin");

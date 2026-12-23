@@ -101,7 +101,8 @@ void validate_cluster_policy(const ClusterPolicy& p) {
 ClusterPolicy parse_cluster_policy(const Json& j) {
     fields(j, {"version", "execution_identity", "profile", "memory_fit_single_node", "local_ms", "lockstep_ms",
                "prefill_ms_per_ktok", "long_prefill_tokens", "prefix_credit", "min_gain", "pair_setup_ms",
-               "pair_prefill_ms_per_ktok", "defer_unprotected_prefill", "arrival_gather_ms", "rejoin_dwell_ms"});
+               "pair_prefill_ms_per_ktok", "defer_unprotected_prefill", "allow_ring_prefill_dp_decode",
+               "arrival_gather_ms", "rejoin_dwell_ms"});
     if (count(j, "version") != 1) invalid("version");
     ClusterPolicy p;
     p.execution_identity = field(j, "execution_identity").as_string();
@@ -119,6 +120,7 @@ ClusterPolicy parse_cluster_policy(const Json& j) {
     p.pair_setup_ms = field(j, "pair_setup_ms").as_double();
     if (const auto* v = j.find("pair_prefill_ms_per_ktok")) p.pair_prefill_ms_per_ktok = v->as_double();
     if (const auto* v = j.find("defer_unprotected_prefill")) p.defer_unprotected_prefill = v->as_bool();
+    if (const auto* v = j.find("allow_ring_prefill_dp_decode")) p.allow_ring_prefill_dp_decode = v->as_bool();
     validate_cluster_policy(p);
     return p;
 }
@@ -132,7 +134,8 @@ Json cluster_policy_json(const ClusterPolicy& p) {
         {"arrival_gather_ms", std::uint64_t{p.arrival_gather_ms}},
         {"min_gain", p.min_gain}, {"pair_setup_ms", p.pair_setup_ms},
         {"pair_prefill_ms_per_ktok", p.pair_prefill_ms_per_ktok},
-        {"defer_unprotected_prefill", p.defer_unprotected_prefill}};
+        {"defer_unprotected_prefill", p.defer_unprotected_prefill},
+        {"allow_ring_prefill_dp_decode", p.allow_ring_prefill_dp_decode}};
 }
 
 Json cluster_worker_json(const ClusterWorker& w) {
@@ -243,9 +246,25 @@ ClusterDecision choose_cluster_mode(const ClusterPolicy& p, const ClusterDemand&
         d.prompt_tokens / 1000;
     const double switch_ms = (d.pair_active ? 0 : p.pair_setup_ms) + d.prefix_saved_ms + prefill_delta;
     const double price = result.pair_ms + switch_ms / std::max(1.0, d.output_tokens);
-    // Prefill savings cannot qualify a losing decode partition.
-    if (single_fits && result.pair_ms >= local(priced)) return decide(independent, "one_worker_faster");
-    if (result.pair_ms > target * (1 + p.min_gain)) return decide(independent, "independent_gain");
+    // Prefill savings cannot qualify a losing decode partition. When opted in,
+    // allow decoupled window_ring prefill with independent decode if the peer
+    // is idle and ring prefill wins after setup and prefix costs.
+    const bool decode_loses = (single_fits && result.pair_ms >= local(priced)) ||
+        result.pair_ms > target * (1 + p.min_gain);
+    if (decode_loses) {
+        if (p.allow_ring_prefill_dp_decode && d.requests == 1 && !multiple &&
+            d.prompt_tokens >= p.long_prefill_tokens && p.pair_prefill_ms_per_ktok > 0) {
+            const double local_prefill_ms = local_prefill * d.prompt_tokens / 1000;
+            const double ring_prefill_ms = (d.pair_active ? 0 : p.pair_setup_ms) + d.prefix_saved_ms +
+                pair_prefill * d.prompt_tokens / 1000;
+            if (ring_prefill_ms * (1 + p.min_gain) < local_prefill_ms) {
+                result.prefill_ring = true;
+                return decide(independent, "ring_prefill_dp_decode");
+            }
+        }
+        if (single_fits && result.pair_ms >= local(priced)) return decide(independent, "one_worker_faster");
+        return decide(independent, "independent_gain");
+    }
     if (price * (1 + p.min_gain) < target)
         return decide(Mode::lockstep_pair, priced > d.requests ? "batch_gain" : "pair_gain");
     if (price <= target * (1 + p.min_gain)) {

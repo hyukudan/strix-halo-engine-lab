@@ -38,6 +38,7 @@ struct ClusterPolicy {
     std::uint32_t long_prefill_tokens = 0;
     bool memory_fit_single_node = true;
     bool defer_unprotected_prefill = true; // wait for idle if bounded mixing is unavailable
+    bool allow_ring_prefill_dp_decode = false; // decouple ring prefill from lockstep decode when peer is idle
     std::uint32_t rejoin_dwell_ms = 100; // minimum time after a confirmed split
     std::uint32_t arrival_gather_ms = 0; // optional bounded lookahead at an idle, detachable pair
 };
@@ -109,6 +110,7 @@ struct ClusterDecision {
     double dp_worst_ms = 0, pair_ms = 0;
     double prefix_saved_ms = 0;
     bool held = false;
+    bool prefill_ring = false; // use joint window_ring prefill even when decode stays independent
     double marginal_ms = 0;
     double uncached_tokens = 0;
     std::size_t selected = 0;
