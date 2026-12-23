@@ -376,39 +376,15 @@ add_library(strix_core STATIC
     src/host_upload.cpp
     src/qwen_moe_prepared.cpp
     src/compiled_execution.cpp
-    src/direct_transport_gpu_export.cpp
-    src/direct_gpu_boundary_staging.cpp
-    src/linux_direct_transport_driver.cpp
-    src/direct_gpu_stream_commissioning.cpp
     src/raw_baseline_recording.cpp
     src/spec/mtp/compiled_mtp_draft_plan.cpp
     src/spec/verify/compiled_speculative_verify.cpp
     src/spec/verify/compiled_speculation_backend.cpp
     src/spec/verify/compiled_sampled_speculation_backend.cpp
     src/dispatch_resources.cpp
-    src/distributed_flow.cpp
     src/distributed_placement.cpp
-    src/distributed_data_plane.cpp
-    src/distributed_native_backend.cpp
-    src/distributed_token_transaction.cpp
     src/distributed_stage_resources.cpp
     src/distributed_stage_state.cpp
-    src/distributed_greedy_control.cpp
-    src/distributed_remote_control.cpp
-    src/distributed_control_wire.cpp
-    src/distributed_runtime.cpp
-    src/distributed_session.cpp
-    src/direct_transport_completion.cpp
-    src/direct_transport_driver.cpp
-    src/direct_stream_control.cpp
-    src/direct_transport_native_backend.cpp
-    src/direct_transport_native_session.cpp
-    src/direct_transport_frames.cpp
-    src/direct_transport_lease.cpp
-    src/direct_transport_pool.cpp
-    src/direct_transport_pool_memory.cpp
-    src/dual_link_runtime.cpp
-    src/dual_link_telemetry.cpp
     src/spec/draft/draft_proposal_state.cpp
     src/execution_arena.cpp
     src/execution_binding.cpp
@@ -3008,16 +2984,6 @@ add_executable(strix-audit-execution-tensors apps/execution_tensor_audit_main.cp
 target_link_libraries(strix-audit-execution-tensors PRIVATE strix_core)
 strix_target_warnings(strix-audit-execution-tensors)
 
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    add_library(strix_observe_driver OBJECT lab/direct_gpu_stream/observe_driver.cpp)
-    target_link_libraries(strix_observe_driver PRIVATE strix_core)
-    strix_target_warnings(strix_observe_driver)
-    add_executable(strix-direct-gpu-observe-driver
-        lab/direct_gpu_stream/observe_main.cpp $<TARGET_OBJECTS:strix_observe_driver>)
-    target_link_libraries(strix-direct-gpu-observe-driver PRIVATE strix_core)
-    strix_target_warnings(strix-direct-gpu-observe-driver)
-endif()
-
 if(BUILD_TESTING OR STRIX_ENABLE_HIP_RUNTIME)
     add_library(strix_q4k_a8_contract STATIC src/moe_q4k_a8_contract.cpp src/moe_a8_down_contract.cpp)
     target_include_directories(strix_q4k_a8_contract PUBLIC include PRIVATE src)
@@ -5111,25 +5077,11 @@ if(BUILD_TESTING)
     target_compile_features(strix-virtual-q8-oracle-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-virtual-q8-oracle-tests)
     add_test(NAME strix-virtual-q8-oracle-tests COMMAND strix-virtual-q8-oracle-tests)
-    add_executable(strix-direct-gpu-stream-commissioning-tests
-        tests/direct_gpu_stream_commissioning_tests.cpp
-        lab/direct_gpu_stream/bounded_tcp_control.cpp)
-    target_link_libraries(strix-direct-gpu-stream-commissioning-tests PRIVATE strix_core)
-    strix_target_warnings(strix-direct-gpu-stream-commissioning-tests)
-    add_test(NAME strix-direct-gpu-stream-commissioning-tests COMMAND strix-direct-gpu-stream-commissioning-tests)
     add_executable(strix-raw-baseline-recording-tests tests/raw_baseline_recording_tests.cpp)
     target_link_libraries(strix-raw-baseline-recording-tests PRIVATE strix_core)
     strix_target_warnings(strix-raw-baseline-recording-tests)
     add_test(NAME strix-raw-baseline-recording-tests COMMAND strix-raw-baseline-recording-tests)
-    add_executable(strix-direct-transport-gpu-export-tests tests/direct_transport_gpu_export_tests.cpp)
-    target_link_libraries(strix-direct-transport-gpu-export-tests PRIVATE strix_core)
-    strix_target_warnings(strix-direct-transport-gpu-export-tests)
-    add_test(NAME strix-direct-transport-gpu-export-tests COMMAND strix-direct-transport-gpu-export-tests)
     add_executable(strix-graph-ple-tests tests/graph_ple_tests.cpp)
-    add_executable(strix-direct-gpu-boundary-staging-tests tests/direct_gpu_boundary_staging_tests.cpp)
-    target_link_libraries(strix-direct-gpu-boundary-staging-tests PRIVATE strix_core)
-    strix_target_warnings(strix-direct-gpu-boundary-staging-tests)
-    add_test(NAME strix-direct-gpu-boundary-staging-tests COMMAND strix-direct-gpu-boundary-staging-tests)
     target_link_libraries(strix-graph-ple-tests PRIVATE strix_core)
     strix_target_warnings(strix-graph-ple-tests)
     add_test(NAME strix-graph-ple-tests COMMAND strix-graph-ple-tests)
@@ -5144,16 +5096,7 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-ple-device-gather-tests)
     add_test(NAME strix-ple-device-gather-tests COMMAND strix-ple-device-gather-tests)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-        add_executable(strix-direct-gpu-stream-driver-observation-tests
-            tests/direct_gpu_stream_driver_observation_tests.cpp $<TARGET_OBJECTS:strix_observe_driver>)
-        target_link_libraries(strix-direct-gpu-stream-driver-observation-tests PRIVATE strix_core)
-        strix_target_warnings(strix-direct-gpu-stream-driver-observation-tests)
-        add_test(NAME strix-direct-gpu-stream-driver-observation-tests COMMAND strix-direct-gpu-stream-driver-observation-tests)
         enable_language(C)
-        add_executable(strix-linux-direct-transport-driver-tests tests/linux_direct_transport_driver_tests.cpp)
-        target_link_libraries(strix-linux-direct-transport-driver-tests PRIVATE strix_core)
-        strix_target_warnings(strix-linux-direct-transport-driver-tests)
-        add_test(NAME strix-linux-direct-transport-driver-tests COMMAND strix-linux-direct-transport-driver-tests)
         add_executable(strix-linux-direct-gpu-stream-logic-tests lab/direct_gpu_stream/kernel/logic_tests.c)
         target_include_directories(strix-linux-direct-gpu-stream-logic-tests PRIVATE include lab/direct_gpu_stream/kernel)
         target_compile_features(strix-linux-direct-gpu-stream-logic-tests PRIVATE c_std_11)
@@ -5181,14 +5124,6 @@ if(BUILD_TESTING)
     target_link_libraries(strix-graph-attention-state-tests PRIVATE strix_core)
     strix_target_warnings(strix-graph-attention-state-tests)
     add_test(NAME strix-graph-attention-state-tests COMMAND strix-graph-attention-state-tests)
-    add_executable(strix-direct-stream-control-tests tests/direct_stream_control_tests.cpp)
-    target_link_libraries(strix-direct-stream-control-tests PRIVATE strix_core)
-    strix_target_warnings(strix-direct-stream-control-tests)
-    add_test(NAME strix-direct-stream-control-tests COMMAND strix-direct-stream-control-tests)
-    add_executable(strix-direct-transport-driver-tests tests/direct_transport_driver_tests.cpp)
-    target_link_libraries(strix-direct-transport-driver-tests PRIVATE strix_core)
-    strix_target_warnings(strix-direct-transport-driver-tests)
-    add_test(NAME strix-direct-transport-driver-tests COMMAND strix-direct-transport-driver-tests)
     add_executable(strix-integer-projection-tests tests/integer_projection_tests.cpp)
     target_link_libraries(strix-integer-projection-tests PRIVATE strix_core)
     strix_target_warnings(strix-integer-projection-tests)
@@ -5276,51 +5211,6 @@ if(BUILD_TESTING)
     target_link_libraries(strix-transport-tests PRIVATE strix_core)
     strix_target_warnings(strix-transport-tests)
     add_test(NAME strix-transport-tests COMMAND strix-transport-tests)
-
-    add_executable(strix-direct-transport-frame-tests tests/direct_transport_frames_tests.cpp)
-    target_link_libraries(strix-direct-transport-frame-tests PRIVATE strix_core)
-    strix_target_warnings(strix-direct-transport-frame-tests)
-    add_test(NAME strix-direct-transport-frame-tests COMMAND strix-direct-transport-frame-tests)
-
-    add_executable(strix-direct-transport-pool-tests tests/direct_transport_pool_tests.cpp)
-    target_link_libraries(strix-direct-transport-pool-tests PRIVATE strix_core)
-    strix_target_warnings(strix-direct-transport-pool-tests)
-    add_test(NAME strix-direct-transport-pool-tests COMMAND strix-direct-transport-pool-tests)
-
-    add_executable(strix-direct-transport-pool-memory-tests tests/direct_transport_pool_memory_tests.cpp)
-    target_link_libraries(strix-direct-transport-pool-memory-tests PRIVATE strix_core)
-    strix_target_warnings(strix-direct-transport-pool-memory-tests)
-    add_test(NAME strix-direct-transport-pool-memory-tests COMMAND strix-direct-transport-pool-memory-tests)
-
-    add_executable(strix-direct-transport-lease-tests tests/direct_transport_lease_tests.cpp)
-    target_link_libraries(strix-direct-transport-lease-tests PRIVATE strix_core)
-    strix_target_warnings(strix-direct-transport-lease-tests)
-    add_test(NAME strix-direct-transport-lease-tests COMMAND strix-direct-transport-lease-tests)
-
-    add_executable(strix-direct-transport-completion-tests tests/direct_transport_completion_tests.cpp)
-    target_link_libraries(strix-direct-transport-completion-tests PRIVATE strix_core)
-    strix_target_warnings(strix-direct-transport-completion-tests)
-    add_test(NAME strix-direct-transport-completion-tests COMMAND strix-direct-transport-completion-tests)
-
-    add_executable(strix-direct-transport-native-backend-tests tests/direct_transport_native_backend_tests.cpp)
-    target_link_libraries(strix-direct-transport-native-backend-tests PRIVATE strix_core)
-    strix_target_warnings(strix-direct-transport-native-backend-tests)
-    add_test(NAME strix-direct-transport-native-backend-tests COMMAND strix-direct-transport-native-backend-tests)
-
-    add_executable(strix-direct-transport-native-session-tests tests/direct_transport_native_session_tests.cpp)
-    target_link_libraries(strix-direct-transport-native-session-tests PRIVATE strix_core)
-    strix_target_warnings(strix-direct-transport-native-session-tests)
-    add_test(NAME strix-direct-transport-native-session-tests COMMAND strix-direct-transport-native-session-tests)
-
-    add_executable(strix-dual-link-runtime-tests tests/dual_link_runtime_tests.cpp)
-    target_link_libraries(strix-dual-link-runtime-tests PRIVATE strix_core)
-    strix_target_warnings(strix-dual-link-runtime-tests)
-    add_test(NAME strix-dual-link-runtime-tests COMMAND strix-dual-link-runtime-tests)
-
-    add_executable(strix-dual-link-telemetry-tests tests/dual_link_telemetry_tests.cpp)
-    target_link_libraries(strix-dual-link-telemetry-tests PRIVATE strix_core)
-    strix_target_warnings(strix-dual-link-telemetry-tests)
-    add_test(NAME strix-dual-link-telemetry-tests COMMAND strix-dual-link-telemetry-tests)
 
     add_executable(strix-kernel-registry-tests tests/kernel_registry_tests.cpp)
     target_link_libraries(strix-kernel-registry-tests PRIVATE strix_core)
@@ -5625,55 +5515,10 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-distributed-stage-state-tests)
     add_test(NAME strix-distributed-stage-state-tests COMMAND strix-distributed-stage-state-tests)
 
-    add_executable(strix-distributed-greedy-control-tests tests/distributed_greedy_control_tests.cpp)
-    target_link_libraries(strix-distributed-greedy-control-tests PRIVATE strix_core)
-    strix_target_warnings(strix-distributed-greedy-control-tests)
-    add_test(NAME strix-distributed-greedy-control-tests COMMAND strix-distributed-greedy-control-tests)
-
-    add_executable(strix-distributed-token-transaction-tests tests/distributed_token_transaction_tests.cpp)
-    target_link_libraries(strix-distributed-token-transaction-tests PRIVATE strix_core)
-    strix_target_warnings(strix-distributed-token-transaction-tests)
-    add_test(NAME strix-distributed-token-transaction-tests COMMAND strix-distributed-token-transaction-tests)
-
     add_executable(strix-distributed-placement-tests tests/distributed_placement_tests.cpp)
     target_link_libraries(strix-distributed-placement-tests PRIVATE strix_core)
     strix_target_warnings(strix-distributed-placement-tests)
     add_test(NAME strix-distributed-placement-tests COMMAND strix-distributed-placement-tests)
-
-    add_executable(strix-distributed-flow-tests tests/distributed_flow_tests.cpp)
-    target_link_libraries(strix-distributed-flow-tests PRIVATE strix_core)
-    strix_target_warnings(strix-distributed-flow-tests)
-    add_test(NAME strix-distributed-flow-tests COMMAND strix-distributed-flow-tests)
-
-    add_executable(strix-distributed-data-plane-tests tests/distributed_data_plane_tests.cpp)
-    target_link_libraries(strix-distributed-data-plane-tests PRIVATE strix_core)
-    strix_target_warnings(strix-distributed-data-plane-tests)
-    add_test(NAME strix-distributed-data-plane-tests COMMAND strix-distributed-data-plane-tests)
-
-    add_executable(strix-distributed-runtime-tests tests/distributed_runtime_tests.cpp)
-    target_link_libraries(strix-distributed-runtime-tests PRIVATE strix_core)
-    strix_target_warnings(strix-distributed-runtime-tests)
-    add_test(NAME strix-distributed-runtime-tests COMMAND strix-distributed-runtime-tests)
-
-    add_executable(strix-distributed-native-backend-tests tests/distributed_native_backend_tests.cpp)
-    target_link_libraries(strix-distributed-native-backend-tests PRIVATE strix_core)
-    strix_target_warnings(strix-distributed-native-backend-tests)
-    add_test(NAME strix-distributed-native-backend-tests COMMAND strix-distributed-native-backend-tests)
-
-    add_executable(strix-distributed-remote-control-tests tests/distributed_remote_control_tests.cpp)
-    target_link_libraries(strix-distributed-remote-control-tests PRIVATE strix_core)
-    strix_target_warnings(strix-distributed-remote-control-tests)
-    add_test(NAME strix-distributed-remote-control-tests COMMAND strix-distributed-remote-control-tests)
-
-    add_executable(strix-distributed-control-wire-tests tests/distributed_control_wire_tests.cpp)
-    target_link_libraries(strix-distributed-control-wire-tests PRIVATE strix_core)
-    strix_target_warnings(strix-distributed-control-wire-tests)
-    add_test(NAME strix-distributed-control-wire-tests COMMAND strix-distributed-control-wire-tests)
-
-    add_executable(strix-distributed-session-tests tests/distributed_session_tests.cpp)
-    target_link_libraries(strix-distributed-session-tests PRIVATE strix_core)
-    strix_target_warnings(strix-distributed-session-tests)
-    add_test(NAME strix-distributed-session-tests COMMAND strix-distributed-session-tests)
 
     add_executable(strix-execution-tensor-access-tests tests/execution_tensor_access_tests.cpp)
     target_link_libraries(strix-execution-tensor-access-tests PRIVATE strix_core)
@@ -7407,9 +7252,6 @@ int main() { return 0; }"
         src/hip_qwen_qsa_score_batch.hip
         tools/bench/hip/hip_sparse_key_selection_diagnostic.hip
         src/hip_serial_graph.hip
-        src/hip_direct_transport_gpu_export.cpp
-        src/hip_direct_gpu_pool_allocator.cpp
-        src/hip_direct_gpu_stream_gpu.cpp
         src/hip_integer_projection.hip
         src/hip_integer_projection_runtime.hip
         src/hip_lm_head_launcher.hip
@@ -7771,16 +7613,6 @@ int main() { return 0; }"
     )
     strix_target_warnings(strix-hip-runtime-allocator)
 
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-        add_executable(strix-direct-gpu-commission
-            lab/direct_gpu_stream/commission_main.hip
-            lab/direct_gpu_stream/bounded_tcp_control.cpp)
-        set_target_properties(strix-direct-gpu-commission PROPERTIES
-            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
-        target_link_libraries(strix-direct-gpu-commission PRIVATE strix_hip_runtime)
-        strix_target_warnings(strix-direct-gpu-commission)
-    endif()
-
     if(BUILD_TESTING)
         add_executable(
             strix-hip-runtime-launchers-tests
@@ -7907,22 +7739,10 @@ int main() { return 0; }"
         strix_target_warnings(strix-hip-integer-projection-runtime-tests)
         add_test(NAME strix-hip-integer-projection-runtime-tests COMMAND strix-hip-integer-projection-runtime-tests)
         set_tests_properties(strix-hip-integer-projection-runtime-tests PROPERTIES SKIP_RETURN_CODE 77)
-        add_executable(strix-hip-direct-transport-gpu-export-tests tests/hip_direct_transport_gpu_export_tests.cpp)
-        add_executable(strix-hip-direct-gpu-pool-allocator-tests tests/hip_direct_gpu_pool_allocator_tests.cpp)
-        add_executable(strix-hip-direct-gpu-stream-gpu-tests tests/hip_direct_gpu_stream_gpu_tests.cpp)
-        target_link_libraries(strix-hip-direct-gpu-stream-gpu-tests PRIVATE strix_hip_runtime)
-        strix_target_warnings(strix-hip-direct-gpu-stream-gpu-tests)
-        add_test(NAME strix-hip-direct-gpu-stream-gpu-tests COMMAND strix-hip-direct-gpu-stream-gpu-tests)
-        target_link_libraries(strix-hip-direct-gpu-pool-allocator-tests PRIVATE strix_hip_runtime)
-        strix_target_warnings(strix-hip-direct-gpu-pool-allocator-tests)
-        add_test(NAME strix-hip-direct-gpu-pool-allocator-tests COMMAND strix-hip-direct-gpu-pool-allocator-tests)
         add_executable(strix-hip-launch-context-tests tests/hip_launch_context_tests.cpp)
         target_link_libraries(strix-hip-launch-context-tests PRIVATE strix_hip_runtime)
         strix_target_warnings(strix-hip-launch-context-tests)
         add_test(NAME strix-hip-launch-context-tests COMMAND strix-hip-launch-context-tests)
-        target_link_libraries(strix-hip-direct-transport-gpu-export-tests PRIVATE strix_hip_runtime)
-        strix_target_warnings(strix-hip-direct-transport-gpu-export-tests)
-        add_test(NAME strix-hip-direct-transport-gpu-export-tests COMMAND strix-hip-direct-transport-gpu-export-tests)
         add_executable(strix-hip-graph-attention-state-tests tests/hip_graph_attention_state_tests.hip)
         set_target_properties(strix-hip-graph-attention-state-tests PROPERTIES
             HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
