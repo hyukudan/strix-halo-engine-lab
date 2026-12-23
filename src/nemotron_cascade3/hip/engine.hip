@@ -2603,6 +2603,106 @@ void HipEngine::copy_last_logits(std::span<float> dst) const {
     C3_HIP_CK(hipStreamSynchronize(impl_->stream));
 }
 
+std::size_t HipEngine::state_row_bytes(std::uint32_t layer, std::uint32_t row_begin,
+                                       std::uint32_t row_end) const {
+    if (layer >= impl_->config.layers) {
+        throw std::out_of_range("nemotron_cascade3 HIP: state_row_bytes layer out of range");
+    }
+    if (row_begin >= row_end || row_end > impl_->options.max_positions) {
+        throw std::invalid_argument("nemotron_cascade3 HIP: state_row_bytes invalid row range");
+    }
+    const auto& ld = impl_->layers[layer];
+    switch (ld.kind) {
+    case LayerKind::mamba2: {
+        const std::size_t ssm_bytes =
+            static_cast<std::size_t>(impl_->tp.mamba_local.ssm_state_elements()) * sizeof(float);
+        const std::size_t conv_bytes =
+            static_cast<std::size_t>(impl_->tp.mamba_local.conv_state_elements()) * sizeof(float);
+        return ssm_bytes + conv_bytes;
+    }
+    case LayerKind::attention: {
+        const std::size_t row_elems =
+            static_cast<std::size_t>(impl_->tp.local_kv_heads) * impl_->config.head_dim;
+        return 2U * static_cast<std::size_t>(row_end - row_begin) * row_elems * sizeof(std::uint16_t);
+    }
+    case LayerKind::moe:
+        return 0U;
+    }
+    return 0U;
+}
+
+void HipEngine::export_state_rows(std::uint32_t layer, std::uint32_t row_begin, std::uint32_t row_end,
+                                  void* host) const {
+    const std::size_t need = state_row_bytes(layer, row_begin, row_end);
+    if (need == 0U) return;
+    if (host == nullptr) {
+        throw std::invalid_argument("nemotron_cascade3 HIP: export_state_rows null host buffer");
+    }
+    C3_HIP_CK(hipSetDevice(impl_->options.device_index));
+    auto* out = static_cast<std::byte*>(host);
+    const auto copy = [&](const void* src, std::size_t bytes) {
+        if (bytes == 0U) return;
+        C3_HIP_CK(hipMemcpyAsync(out, src, bytes, hipMemcpyDeviceToHost, impl_->stream));
+        out += bytes;
+    };
+    const auto& ld = impl_->layers[layer];
+    if (ld.kind == LayerKind::mamba2) {
+        const std::size_t ssm_bytes =
+            static_cast<std::size_t>(impl_->tp.mamba_local.ssm_state_elements()) * sizeof(float);
+        const std::size_t conv_bytes =
+            static_cast<std::size_t>(impl_->tp.mamba_local.conv_state_elements()) * sizeof(float);
+        copy(impl_->mamba_ssm_states[ld.kind_index], ssm_bytes);
+        copy(impl_->mamba_conv_states[ld.kind_index], conv_bytes);
+    } else if (ld.kind == LayerKind::attention) {
+        const std::size_t row_elems =
+            static_cast<std::size_t>(impl_->tp.local_kv_heads) * impl_->config.head_dim;
+        const std::size_t off = static_cast<std::size_t>(row_begin) * row_elems;
+        const std::size_t plane_bytes =
+            static_cast<std::size_t>(row_end - row_begin) * row_elems * sizeof(std::uint16_t);
+        copy(impl_->attn_k_caches[ld.kind_index] + off, plane_bytes);
+        copy(impl_->attn_v_caches[ld.kind_index] + off, plane_bytes);
+    }
+    C3_HIP_CK(hipStreamSynchronize(impl_->stream));
+}
+
+void HipEngine::import_state_rows(std::uint32_t layer, std::uint32_t row_begin, std::uint32_t row_end,
+                                  const void* host) {
+    const std::size_t need = state_row_bytes(layer, row_begin, row_end);
+    if (need == 0U) return;
+    if (host == nullptr) {
+        throw std::invalid_argument("nemotron_cascade3 HIP: import_state_rows null host buffer");
+    }
+    C3_HIP_CK(hipSetDevice(impl_->options.device_index));
+    const auto* in = static_cast<const std::byte*>(host);
+    const auto copy = [&](void* dst, std::size_t bytes) {
+        if (bytes == 0U) return;
+        C3_HIP_CK(hipMemcpyAsync(dst, in, bytes, hipMemcpyHostToDevice, impl_->stream));
+        in += bytes;
+    };
+    const auto& ld = impl_->layers[layer];
+    if (ld.kind == LayerKind::mamba2) {
+        const std::size_t ssm_bytes =
+            static_cast<std::size_t>(impl_->tp.mamba_local.ssm_state_elements()) * sizeof(float);
+        const std::size_t conv_bytes =
+            static_cast<std::size_t>(impl_->tp.mamba_local.conv_state_elements()) * sizeof(float);
+        copy(impl_->mamba_ssm_states[ld.kind_index], ssm_bytes);
+        copy(impl_->mamba_conv_states[ld.kind_index], conv_bytes);
+    } else if (ld.kind == LayerKind::attention) {
+        const std::size_t row_elems =
+            static_cast<std::size_t>(impl_->tp.local_kv_heads) * impl_->config.head_dim;
+        const std::size_t off = static_cast<std::size_t>(row_begin) * row_elems;
+        const std::size_t plane_bytes =
+            static_cast<std::size_t>(row_end - row_begin) * row_elems * sizeof(std::uint16_t);
+        copy(impl_->attn_k_caches[ld.kind_index] + off, plane_bytes);
+        copy(impl_->attn_v_caches[ld.kind_index] + off, plane_bytes);
+    }
+    C3_HIP_CK(hipStreamSynchronize(impl_->stream));
+}
+
+bool HipEngine::has_full_weights() const noexcept {
+    return impl_->tp.world_size == 1U;
+}
+
 void HipEngine::set_use_hip_graph(bool enabled) {
     impl_->options.use_hip_graph = enabled;
     if (!enabled) {

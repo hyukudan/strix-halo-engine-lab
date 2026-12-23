@@ -13,6 +13,9 @@
 #include "strix/env_flags.hpp"
 #include "strix/nemotron_cascade3/hip_engine.hpp"
 #include "strix/nemotron_cascade3/reference_cpu.hpp"
+#include "strix/pair/layer_pipeline.hpp"
+#include "strix/pair/link_mux.hpp"
+#include "strix/pair/window_ring.hpp"
 #include "strix/serve/json.hpp"
 
 #include <hip/hip_runtime.h>
@@ -1721,6 +1724,32 @@ int main(int argc, char** argv) try {
             if (tok.loaded()) {
                 std::printf("Prompt text: %s\n", tok.decode(prompt_ids).c_str());
             }
+        }
+
+        // Opt-in context-parallel window_ring prefill (strix/pair/window_ring.hpp, default off until hardware-gated).
+        // Window k runs on rank k % 2 through every layer with LinkMux framing and per-layer state_row_bytes /
+        // export_state_rows / import_state_rows handoff. Requires world == 2, full unsharded weights on both ranks,
+        // and >= 2 prefill windows. Today Cascade-3 TP2 loads only rank-local TP shards (has_full_weights() == false),
+        // so STRIX_CASCADE3_PF_WINDOW_RING=1 emits an explicit notice and falls back cleanly to standard prefill.
+        const bool pf_window_ring = strix::envcfg::flag("STRIX_CASCADE3_PF_WINDOW_RING", false);
+        const std::uint32_t pf_window_width = std::max(1U, opts.max_prefill_chunk);
+        const bool ring_has_windows = strix::pair::ring::admits(prompt_ids.size(), pf_window_width);
+        const bool ring_prefill = pf_window_ring && engine->world_size() == 2U && engine->has_full_weights() &&
+                                  ring_has_windows && engine->config().layers >= 2U;
+        if (pf_window_ring && !ring_prefill) {
+            std::string reason;
+            auto add_reason = [&](const char* r) {
+                if (!reason.empty()) reason += ", ";
+                reason += r;
+            };
+            if (engine->world_size() != 2U) add_reason("world != 2");
+            if (!engine->has_full_weights()) add_reason("TP shards only (no full weights on both ranks)");
+            if (!ring_has_windows) add_reason("prompt too short for >= 2 windows");
+            if (engine->config().layers < 2U) add_reason("layers < 2");
+            std::fprintf(stderr,
+                         "[cascade3-hip] STRIX_CASCADE3_PF_WINDOW_RING=1 ignored (%s); "
+                         "falling back to standard prefill (%zu tokens, chunk=%u)\n",
+                         reason.c_str(), prompt_ids.size(), pf_window_width);
         }
 
         const auto t_pf0 = std::chrono::steady_clock::now();
