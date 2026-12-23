@@ -9940,10 +9940,9 @@ using Ep2Factory = std::function<Ep2Hooks(unsigned rank, unsigned world, const s
 
 inline bool dense_iu4a4_enabled() {
     static const bool enabled = []() -> bool {
-        constexpr const char *kName = "STRIX_NANO_DENSE_IU4A4";
-        const char *raw = strix::envcfg::text(kName);
+        const char *raw = strix::envcfg::text("STRIX_NANO_DENSE_IU4A4");
         if (raw == nullptr || raw[0] == '\0') {
-            strix::envcfg::record(kName, raw, "0");
+            strix::envcfg::record("STRIX_NANO_DENSE_IU4A4", raw, "0");
             return false;
         }
         bool on = false;
@@ -9952,9 +9951,9 @@ inline bool dense_iu4a4_enabled() {
         } else if (std::strcmp(raw, "0") == 0 || std::strcmp(raw, "false") == 0 || std::strcmp(raw, "off") == 0) {
             on = false;
         } else {
-            throw std::invalid_argument(std::string(kName) + "=" + raw + ": expected 0|1|false|true|off|on");
+            throw std::invalid_argument(std::string("STRIX_NANO_DENSE_IU4A4=") + raw + ": expected 0|1|false|true|off|on");
         }
-        strix::envcfg::record(kName, raw, on ? "1" : "0");
+        strix::envcfg::record("STRIX_NANO_DENSE_IU4A4", raw, on ? "1" : "0");
         return on;
     }();
     return enabled;
@@ -14624,6 +14623,9 @@ inline int run_main(int argc, char **argv) {
         runner.split_kv_enabled = parse_strict_flag("STRIX_NANO_SPLIT_KV", split_kv_default);
         if (profile == "exact" && runner.split_kv_enabled) {
             throw std::invalid_argument("STRIX_NANO_SPLIT_KV=1 is disallowed under --profile exact (changes FP reduction order)");
+        }
+        if (dense_iu4a4_enabled() && dense_fmt != DenseFmt::IU4) {
+            std::cerr << "WARNING: STRIX_NANO_DENSE_IU4A4 is enabled but --dense-fmt is not iu4; A4W4 dense tables will not be built\n";
         }
 #ifdef __HIPCC__
         const bool hc_f16_out = NanoRunner::hc_f16_out_enabled();
