@@ -85,6 +85,15 @@ struct Block {
     Dev n1w, n1b, n2w, n2b;
 };
 
+std::size_t tensor_scratch_bytes(const EncoderConfig& c, unsigned rows, unsigned chunk) {
+    const auto width = std::size_t{c.width};
+    const auto longest = std::size_t{rows};
+    const auto linear = std::max({longest * (width + c.patch_dim()), longest * 4 * width,
+                                  std::size_t{chunk} * (width + c.mlp_out())});
+    const auto attention = longest * (12 * width + 8 * c.heads * std::min(rows, 256U));
+    return std::max(linear * sizeof(float), attention);
+}
+
 }  // namespace
 
 bool cuda_supported(const EncoderConfig& c, std::string* why) {
@@ -304,14 +313,7 @@ EncoderOutput CudaEncoder::run(const PatchGrid& grid, const PositionInputs& pos,
     }
     // Reserve all tower temporaries before the first transfer. No allocation
     // inside a layer, including the first image or a larger grid.
-    if (im.blas) {
-        const auto width = std::size_t{c.width};
-        const auto longest = std::size_t{N};
-        const auto linear = std::max({longest * (width + c.patch_dim()), longest * 4 * width,
-                                      std::size_t{chunk} * (width + c.mlp_out())});
-        const auto attention = longest * (12 * width + 8 * c.heads * std::min(N, 256U));
-        im.scratch.reserve(std::max(linear * sizeof(float), attention));
-    }
+    if (im.blas) im.scratch.reserve(tensor_scratch_bytes(c, N, chunk));
     im.N = N;
     float* cur = im.ws.f();
     const auto take = [&](std::size_t count) {
@@ -389,9 +391,13 @@ void CudaEncoder::reserve(unsigned rows, unsigned tiles) {
     const tower::Buffers b = tower::buffers(c, rows, chunk, c.has_learned());
     const std::size_t bytes = b.total() * 4U;
     if (im.ws.n < bytes) {
+        im.hidden = nullptr;
+        ++im.epoch;
         im.ws.reset();
         im.ws = Dev(bytes);
     }
+    if (im.blas) im.scratch.reserve(tensor_scratch_bytes(c, rows, chunk));
+    im.reserve_host(std::max(b.x, b.patches + b.pos + 2 * b.trig));
 }
 
 void CudaEncoder::linear(const Tensor& w, const Tensor& bias, const float* x, std::size_t rows, float* y) {

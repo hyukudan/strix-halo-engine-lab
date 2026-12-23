@@ -200,7 +200,7 @@ std::unique_ptr<vis::CudaEncoder> make_device_encoder(const vis::EncoderConfig& 
 #endif
 
 std::uint64_t fnv1a_f32(const std::vector<float>& values) {
-    std::uint64_t h = 1469598103934665603ULL;
+    std::uint64_t h = 14695981039346656037ULL;
     const auto* bytes = reinterpret_cast<const std::uint8_t*>(values.data());
     for (std::size_t i = 0; i < values.size() * sizeof(float); ++i)
         h = (h ^ bytes[i]) * 1099511628211ULL;
