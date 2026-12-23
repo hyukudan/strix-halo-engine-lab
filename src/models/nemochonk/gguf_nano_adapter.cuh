@@ -10617,7 +10617,7 @@ struct NanoRunner {
                 size_t(local_gdp_heads) * 64U,
                 size_t(local_attn_heads) * cfg.head_dim,
             });
-            const size_t x16_need = T * max_k;
+            const size_t x16_need = std::max(T * H, size_t(std::min<unsigned>(max_t, 15U)) * max_k);
             if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < x16_need)
                 pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(x16_need);
         }
@@ -14815,6 +14815,9 @@ inline int run_main(int argc, char **argv) {
         if (profile == "exact" && runner.split_kv_enabled) {
             throw std::invalid_argument("STRIX_NANO_SPLIT_KV=1 is disallowed under --profile exact (changes FP reduction order)");
         }
+        if (profile == "exact" && wmma_decode_enabled()) {
+            throw std::invalid_argument("STRIX_NANO_WMMA_DECODE=1 is disallowed under --profile exact (FP16 activation rounding)");
+        }
         if (dense_iu4a4_enabled() && dense_fmt != DenseFmt::IU4) {
             std::cerr << "WARNING: STRIX_NANO_DENSE_IU4A4 is enabled but --dense-fmt is not iu4; A4W4 dense tables will not be built\n";
         }
@@ -14833,6 +14836,7 @@ inline int run_main(int argc, char **argv) {
         std::cout << "Nano levers (rank " << eff_ep_rank << "): mixer_overlap=" << (mixer_ovl ? "on" : "off")
                   << " mapped_decode_join=" << (mapped_join ? "on" : "off")
                   << " split_kv=" << (runner.split_kv_enabled ? "on" : "off")
+                  << " wmma_decode=" << (wmma_decode_enabled() ? "on" : "off")
                   << " hc_f16_out=" << (hc_f16_out ? "on" : "off")
                   << " window_ring=" << (runner.window_ring_mode ? "on" : "off") << "\n";
     }
