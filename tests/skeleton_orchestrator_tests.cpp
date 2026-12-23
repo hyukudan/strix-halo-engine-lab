@@ -39,6 +39,14 @@ void cycle(unsigned k, bool cancel, unsigned cap = 512, unsigned req_max = 1200)
     auto plan = queue.take(true).value();
     // B2: planner must always run greedy.
     check(plan.job.sampling.temperature == 0.0 && plan.job.sampling.top_p == 1.0, "planner must be greedy");
+    // Planner hint must never contain literal <think> / </think> control tags (glm4 encodes them as special tokens).
+    const auto plan_prompt_text = tokenizer.decode(plan.job.prompt, false);
+    check(plan_prompt_text.find("<think>") == std::string::npos &&
+          plan_prompt_text.find("</think>") == std::string::npos,
+          "planner hint must not contain think tags");
+    // When reasoning_end is set, the hint must not instruct the model to skip reasoning.
+    check(plan_prompt_text.find("without reasoning") == std::string::npos,
+          "thinking planner hint must not say without reasoning");
     // B11: default planner cap (512) = clamp(max_tokens / 4, 48, 256); explicit overrides apply up to max_tokens / 2.
     const auto expected_cap = (cap == 512U)
         ? std::min(std::clamp<unsigned>(req_max / 4U, 48U, 256U), req_max / 2U)
@@ -129,6 +137,12 @@ void test_budget_reduction_and_fallback() {
     SkeletonOrchestrator runner{queue, tokenizer, 4096, 8, ""};
     std::jthread worker([&] { runner.run(request, parent, "budget-test"); });
     auto plan = queue.take(true).value();
+    const auto plan_prompt_text = tokenizer.decode(plan.job.prompt, false);
+    check(plan_prompt_text.find("<think>") == std::string::npos &&
+          plan_prompt_text.find("</think>") == std::string::npos,
+          "non-thinking planner hint must not contain think tags");
+    check(plan_prompt_text.find("without reasoning") != std::string::npos,
+          "non-thinking planner hint should discourage reasoning");
     const std::string outline = R"(["Alpha","Beta","Gamma","Delta"])";
     plan.job.on_tokens(tokenizer.encode(outline, false));
     queue.finish(plan, {});

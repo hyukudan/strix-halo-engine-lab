@@ -241,9 +241,11 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         if (k < 2) return single(request, nullptr, "slots");
         if (request.max_tokens < 2U * kMinSectionTokens + 1U) return single(request, nullptr, "budget");
         auto planner = request;
-        const auto hint = tokenizer.encode("\nPlan the answer in the user's language without reasoning or <think> tags. "
-            "Return only a JSON array of 2 to " +
-            std::to_string(k) + " independent section titles, or [] for a sequential task.\n", false);
+        const std::string hint_text = "\nPlan the answer in the user's language" +
+            std::string(reasoning_end.empty() ? " without reasoning" : "") +
+            ". Return only a JSON array of 2 to " +
+            std::to_string(k) + " independent section titles, or [] for a sequential task.\n";
+        const auto hint = tokenizer.encode(hint_text, false);
         planner.prompt.insert(planner.prompt.end(), hint.begin(), hint.end());
         // Force greedy sampling for the planner so outline structure is deterministic.
         planner.sampling.temperature = 0.0;
