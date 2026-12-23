@@ -38,13 +38,39 @@ __global__ void __launch_bounds__(128) pool_kernel(PoolArgs a) {
     const unsigned c = blockIdx.y * 128U + threadIdx.x;
     if (c >= a.dim) return;
     const unsigned g = a.first_group + blockIdx.x;
-    float logits[R], values[R];
-    for (unsigned j = 0; j < R; ++j) {
+    const auto load_logit = [&](unsigned j) {
         const unsigned q = g * R + j;
         const bool fresh = q >= a.pos0;
         const std::size_t at = (fresh ? std::size_t{q - a.pos0} : std::size_t{j}) * a.dim + c;
-        logits[j] = (fresh ? a.logit[at] : a.ring_logit[at]) + a.ape[std::size_t{j} * a.dim + c];
-        values[j] = fresh ? a.value[at] : a.ring_value[at];
+        return (fresh ? a.logit[at] : a.ring_logit[at]) + a.ape[std::size_t{j} * a.dim + c];
+    };
+    const auto load_value = [&](unsigned j) {
+        const unsigned q = g * R + j;
+        const bool fresh = q >= a.pos0;
+        const std::size_t at = (fresh ? std::size_t{q - a.pos0} : std::size_t{j}) * a.dim + c;
+        return fresh ? a.value[at] : a.ring_value[at];
+    };
+    if constexpr (R > 16U) {
+        static_assert(R >= 2U, "a group pools at least two slots");
+        float maximum = load_logit(0U);
+        for (unsigned j = 1U; j < R; ++j) {
+            const float logit = load_logit(j);
+            maximum = logit > maximum ? logit : maximum;
+        }
+        float sum = DeclaredExp{}(load_logit(0U) - maximum);
+        for (unsigned j = 1U; j < R; ++j) sum = sum + DeclaredExp{}(load_logit(j) - maximum);
+        float acc = (DeclaredExp{}(load_logit(0U) - maximum) / sum) * load_value(0U);
+        for (unsigned j = 1U; j < R; ++j) {
+            const float probability = DeclaredExp{}(load_logit(j) - maximum) / sum;
+            acc = acc + probability * load_value(j);
+        }
+        a.out[std::size_t{blockIdx.x} * a.dim + c] = acc;
+        return;
+    }
+    float logits[R], values[R];
+    for (unsigned j = 0; j < R; ++j) {
+        logits[j] = load_logit(j);
+        values[j] = load_value(j);
     }
     a.out[std::size_t{blockIdx.x} * a.dim + c] = attn::group_indexer::gated_pool_channel<R>(logits, values, DeclaredExp{});
 }

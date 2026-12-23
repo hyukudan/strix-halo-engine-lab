@@ -3435,7 +3435,8 @@ __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8))) void r
     static_assert(Prefetch >= 1U && Prefetch <= kStaticUnits);
     constexpr std::uint32_t kBlocks = HcwGeometry::rank_blocks, kRowBytes = kBlocks * 34U, kWords = kRowBytes / 4U;
     constexpr std::uint32_t kLeaves = kPersistHidden / kThreads;
-    constexpr unsigned kUnitOutputs = kPersistUnitOutputs, kGroup = Count < 4U ? Count : 4U;
+    constexpr unsigned kUnitOutputs = kPersistUnitOutputs;
+    constexpr unsigned kGroup = (Prefetch >= 4U && Count >= 4U && !Coalesced) ? 1U : (Count < 4U ? Count : 4U);
     __shared__ float leaf[2][kThreads];
     __shared__ float inverse_lds[2];
     __shared__ float red[Count][kHcTiles][kStaticOutputs];
@@ -3585,67 +3586,43 @@ __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8))) void r
     if (threadIdx.x == 0U) mark(1U);
     persist_grid_barrier(counter, base + kPersistBlocks, 0U);
     if (threadIdx.x == 0U) mark(2U);
-    // C weights (as the queue form): lane's 340-byte up row.
+    // C weights (as the queue form): lane's 340-byte up row (10 blocks = 5 two-block slices of 17 dwords).
     const bool c_wave = wave < 8U;
     const unsigned c_stream = wave % 4U, c_group = (wave / 4U) % 2U, feature = 64U * g + 32U * c_group + lane;
-    unsigned held[kWords];
+    static_assert(kBlocks % 2U == 0U);
+    constexpr std::uint32_t kSliceWords = 17U; // two 34-byte Q8_0 blocks = 68 bytes
+    unsigned up_slice[UpCoalesced ? 1U : kSliceWords];
     constexpr unsigned kQuarter = 8U * kRowBytes / 16U; // 170 uint4: eight rows
     static_assert(kQuarter == 2U * kRun && 8U * kRowBytes % 16U == 0U);
-    uint4 uq0[6], uq1[6], uq2[6], uq3[6]; // the four quarters (separate arrays: a 2-D one stays in scratch)
-    const auto quarter = [&]<unsigned Q>() -> uint4(&)[6] {
-        if constexpr (Q == 0U) return uq0; else if constexpr (Q == 1U) return uq1; else if constexpr (Q == 2U) return uq2; else return uq3;
-    };
-    const auto load_up_coalesced = [&] {
-        const auto* rows0 = reinterpret_cast<const uint4*>(up + (static_cast<std::uint64_t>(c_stream) * kPersistHidden +
-            64U * g + 32U * c_group) * kRowBytes);
-        const auto one = [&]<unsigned Q>() {
-            auto& dst = quarter.template operator()<Q>();
+    const auto load_up_slice = [&](std::uint32_t slice) {
+        if constexpr (!UpCoalesced) {
+            const auto* row = up + (static_cast<std::uint64_t>(c_stream) * kPersistHidden + feature) * kRowBytes +
+                static_cast<std::uint64_t>(slice) * (kSliceWords * 4U);
 #pragma unroll
-            for (unsigned k = 0; k < 6U; ++k) if (lane + 32U * k < kQuarter) dst[k] = rows0[kQuarter * Q + lane + 32U * k];
-        };
-        one.template operator()<0U>(); one.template operator()<1U>(); one.template operator()<2U>(); one.template operator()<3U>();
-    };
-    // Quarter q: the wave stores its 170 uint4 in its LDS rows, lanes 8q..8q+7 take their 340-byte row.
-    const auto transpose_up = [&] {
-        auto* region = reinterpret_cast<uint4*>(&stage[wave][0][0]);
-        const auto one = [&]<unsigned Q>() {
-            const auto& src = quarter.template operator()<Q>();
-#pragma unroll
-            for (unsigned k = 0; k < 6U; ++k) if (lane + 32U * k < kQuarter) region[lane + 32U * k] = src[k];
-            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
-            __builtin_amdgcn_wave_barrier();
-            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
-            {   // every lane reads, the lanes of quarter Q keep it (no divergent writes of the row registers)
-                const auto* row = reinterpret_cast<const unsigned*>(reinterpret_cast<const unsigned char*>(region) + (lane % 8U) * kRowBytes);
-                const bool mine = lane / 8U == Q;
-#pragma unroll
-                for (unsigned w = 0; w < kWords; ++w) { const unsigned v = row[w]; held[w] = mine ? v : held[w]; }
+            for (std::uint32_t q = 0; q < 4U; ++q) {
+                const uint4 v = *reinterpret_cast<const uint4*>(row + 16U * q);
+                up_slice[4U * q] = v.x; up_slice[4U * q + 1U] = v.y; up_slice[4U * q + 2U] = v.z; up_slice[4U * q + 3U] = v.w;
             }
-            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
-            __builtin_amdgcn_wave_barrier();
-            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
-        };
-        one.template operator()<0U>(); one.template operator()<1U>(); one.template operator()<2U>(); one.template operator()<3U>();
+            up_slice[16U] = *reinterpret_cast<const unsigned*>(row + 64U);
+        }
     };
     const auto load_up = [&] {
-        if constexpr (UpCoalesced) { load_up_coalesced(); return; }
-        const auto* row = up + (static_cast<std::uint64_t>(c_stream) * kPersistHidden + feature) * kRowBytes;
-#pragma unroll
-        for (std::uint32_t q = 0; q < kWords / 4U; ++q) {
-            const uint4 v = *reinterpret_cast<const uint4*>(row + 16U * q);
-            held[4U * q] = v.x; held[4U * q + 1U] = v.y; held[4U * q + 2U] = v.z; held[4U * q + 3U] = v.w;
-        }
-#pragma unroll
-        for (std::uint32_t w = (kWords / 4U) * 4U; w < kWords; ++w) held[w] = *reinterpret_cast<const unsigned*>(row + 4U * w);
+        if constexpr (!UpCoalesced) load_up_slice(0U);
     };
     // B: the tile of the group's rows, read once per group (once per launch up to four rows).
-    float4 x[kGroup][kHcParts];
+    // When Prefetch == 4 && Count >= 4 && !Coalesced, kGroup == 1 and each part's float4 is
+    // loaded inside the s loop (4 VGPRs instead of 20 VGPRs) to stay within the 192-VGPR
+    // persistent residency budget with zero spills.
+    constexpr bool kStreamX = Prefetch >= 4U && Count >= 4U && !Coalesced;
+    [[maybe_unused]] float4 x[kStreamX ? 1U : kGroup][kStreamX ? 1U : kHcParts];
     const auto load_x = [&](unsigned t0) {
+        if constexpr (!kStreamX) {
 #pragma unroll
-        for (unsigned t = 0; t < kGroup; ++t)
+            for (unsigned t = 0; t < kGroup; ++t)
 #pragma unroll
-            for (unsigned s = 0; s < kHcParts; ++s)
-                x[t][s] = *reinterpret_cast<const float4*>(rows.normalized[t0 + t] + tile * kHcTile + s * kHcPart + lane * 4U);
+                for (unsigned s = 0; s < kHcParts; ++s)
+                    x[t][s] = *reinterpret_cast<const float4*>(rows.normalized[t0 + t] + tile * kHcTile + s * kHcPart + lane * 4U);
+        }
     };
     // The tile reads (L2) go ahead of the first weight unit: a load queued behind the weight stream waits for it.
     if constexpr (Count == kGroup) load_x(0U);
@@ -3653,13 +3630,8 @@ __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8))) void r
     // More than four rows with every unit's weights held: groups outside, units inside, so that only one
     // group's tile is live (unit-outer, the compiler keeps both groups' loads and spills).
     constexpr bool kGroupOuter = Count != kGroup && Prefetch == kStaticUnits;
-#pragma unroll
-    for (unsigned it = 0; it < kStaticUnits * (Count / kGroup); ++it) {
-        const unsigned u = kGroupOuter ? it % kStaticUnits : it / (Count / kGroup);
-        const unsigned t0 = kGroup * (kGroupOuter ? it / kStaticUnits : it % (Count / kGroup));
-        const bool unit_end = kGroupOuter ? it + kStaticUnits >= kStaticUnits * (Count / kGroup) : t0 + kGroup == Count;
+    const auto run_unit = [&](unsigned it, unsigned u, unsigned t0, bool unit_end) {
         const unsigned slot = u % Prefetch;
-        if constexpr (UpEarly) if (u + 1U == kStaticUnits && t0 + kGroup == Count && c_wave) load_up();
         {
             if constexpr (Count != kGroup) if (kGroupOuter ? u == 0U : true) {
                 // Reload, never merge with an earlier load of the same rows (that keeps both groups live).
@@ -3673,7 +3645,10 @@ __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8))) void r
 #pragma unroll
                 for (unsigned r = 0; r < kUnitOutputs; ++r) sums[t][r] = 0.0F;
 #pragma unroll
-            for (unsigned s = 0; s < kHcParts; ++s)
+            for (unsigned s = 0; s < kHcParts; ++s) {
+                float4 xs_part;
+                if constexpr (kStreamX)
+                    xs_part = *reinterpret_cast<const float4*>(rows.normalized[t0] + tile * kHcTile + s * kHcPart + lane * 4U);
 #pragma unroll
                 for (unsigned r = 0; r < kUnitOutputs; ++r) {
                     const float scale = __half2float(__ushort_as_half(static_cast<unsigned short>(ubits[s] >> (16U * r))));
@@ -3684,11 +3659,14 @@ __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8))) void r
                         const float coefficient = scale * static_cast<float>(code);
 #pragma unroll
                         for (unsigned t = 0; t < kGroup; ++t) {
-                            const float input = j == 0U ? x[t][s].x : j == 1U ? x[t][s].y : j == 2U ? x[t][s].z : x[t][s].w;
+                            const float4 xv = [&] { if constexpr (kStreamX) return xs_part; else return x[t][s]; }();
+                            const float input = j == 0U ? xv.x : j == 1U ? xv.y : j == 2U ? xv.z : xv.w;
                             sums[t][r] = fmaf(input, coefficient, sums[t][r]);
                         }
                     }
                 }
+                if constexpr (kStreamX) __builtin_amdgcn_sched_barrier(0);
+            }
 #pragma unroll
             for (unsigned t = 0; t < kGroup; ++t)
 #pragma unroll
@@ -3699,9 +3677,30 @@ __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8))) void r
         }
         if (it == 0U && threadIdx.x == 0U) mark(7U); // the first unit reduced (tile and weights arrived)
         if (unit_end && u + Prefetch < kStaticUnits) load_unit(u + Prefetch, slot);
-        if (unit_end && u + Prefetch == kStaticUnits) load_inject();
+        if constexpr (!kStreamX) {
+            if (unit_end && u + 1U == kStaticUnits) load_inject();
+        }
+        __builtin_amdgcn_sched_barrier(0);
+    };
+    if constexpr (kStreamX) {
+#pragma unroll 1
+        for (unsigned t0 = 0; t0 < Count; ++t0) {
+#pragma unroll
+            for (unsigned u = 0; u < kStaticUnits; ++u) {
+                run_unit(t0 * kStaticUnits + u, u, t0, t0 + 1U == Count);
+            }
+        }
+    } else {
+#pragma unroll
+        for (unsigned it = 0; it < kStaticUnits * (Count / kGroup); ++it) {
+            const unsigned u = kGroupOuter ? it % kStaticUnits : it / (Count / kGroup);
+            const unsigned t0 = kGroup * (kGroupOuter ? it / kStaticUnits : it % (Count / kGroup));
+            const bool unit_end = kGroupOuter ? it + kStaticUnits >= kStaticUnits * (Count / kGroup) : t0 + kGroup == Count;
+            run_unit(it, u, t0, unit_end);
+        }
     }
     if (inject_block) {
+        if constexpr (kStreamX) load_inject();
 #pragma unroll
         for (unsigned t0 = 0; t0 < Count; t0 += kGroup) {
             if constexpr (Count != kGroup) load_x(t0);
@@ -3710,10 +3709,15 @@ __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8))) void r
                 float sum = 0.0F;
 #pragma unroll
                 for (unsigned s = 0; s < kHcParts; ++s) {
-                    sum = fmaf(x[t][s].x, inject_w[s].x, sum);
-                    sum = fmaf(x[t][s].y, inject_w[s].y, sum);
-                    sum = fmaf(x[t][s].z, inject_w[s].z, sum);
-                    sum = fmaf(x[t][s].w, inject_w[s].w, sum);
+                    const float4 xv = [&] {
+                        if constexpr (kStreamX)
+                            return *reinterpret_cast<const float4*>(rows.normalized[t0 + t] + tile * kHcTile + s * kHcPart + lane * 4U);
+                        else return x[t][s];
+                    }();
+                    sum = fmaf(xv.x, inject_w[s].x, sum);
+                    sum = fmaf(xv.y, inject_w[s].y, sum);
+                    sum = fmaf(xv.z, inject_w[s].z, sum);
+                    sum = fmaf(xv.w, inject_w[s].w, sum);
                 }
                 sum = static_xor_sum(sum);
                 if (lane == 0U) red_inject[t0 + t][tile] = sum;
@@ -3722,7 +3726,7 @@ __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8))) void r
     }
     // STRIX_HC_PERSISTENT_TRACE: when each wave finished its units (after the block marks and the row sums).
     if (trace && lane == 0U) trace[kPersistBlocks * 8U + 16U + g * 16U + wave] = static_cast<unsigned long long>(wall_clock64());
-    if constexpr (!UpEarly) if (c_wave) load_up();
+    if (c_wave) load_up();
     persist_lds_barrier();
     if (threadIdx.x < Count * kStaticOutputs) {
         const unsigned t = threadIdx.x / kStaticOutputs, r = threadIdx.x % kStaticOutputs;
@@ -3743,7 +3747,6 @@ __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8))) void r
     persist_wait_stores();
     persist_grid_barrier(counter, base + 2U * kPersistBlocks, 8U); // wave 8 has no up rows in flight
     if (threadIdx.x == 0U) mark(4U);
-    if constexpr (UpCoalesced) if (c_wave) transpose_up();
     // C: as the queue form.
     if (!c_wave) {
         for (unsigned e = threadIdx.x - 256U; e < Count * kPersistRank; e += 256U)
@@ -3751,20 +3754,76 @@ __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8))) void r
     }
     persist_lds_barrier();
     if (c_wave) {
-        const auto byte_at = [&](std::uint32_t i) -> unsigned { return (held[i / 4U] >> (8U * (i % 4U))) & 255U; };
-        float gate[Count];
+        if constexpr (UpCoalesced) {
+            // Stream each 8-row quarter from global memory through the wave's disjoint LDS slice
+            // (2 * 1360 = 2720 B) directly into the lane chains (no 384-byte uq0..uq3 or held[] frame).
+            const auto* rows0 = reinterpret_cast<const uint4*>(up + (static_cast<std::uint64_t>(c_stream) * kPersistHidden +
+                64U * g + 32U * c_group) * kRowBytes);
+            auto* region = reinterpret_cast<uint4*>(&stage[2U * wave][0][0]);
+            const auto run_quarter = [&]<unsigned Q>() {
+                uint4 q0, q1, q2, q3, q4, q5;
+                if (lane < kQuarter) q0 = rows0[kQuarter * Q + lane];
+                if (lane + 32U < kQuarter) q1 = rows0[kQuarter * Q + lane + 32U];
+                if (lane + 64U < kQuarter) q2 = rows0[kQuarter * Q + lane + 64U];
+                if (lane + 96U < kQuarter) q3 = rows0[kQuarter * Q + lane + 96U];
+                if (lane + 128U < kQuarter) q4 = rows0[kQuarter * Q + lane + 128U];
+                if (lane + 160U < kQuarter) q5 = rows0[kQuarter * Q + lane + 160U];
+                if (lane < kQuarter) region[lane] = q0;
+                if (lane + 32U < kQuarter) region[lane + 32U] = q1;
+                if (lane + 64U < kQuarter) region[lane + 64U] = q2;
+                if (lane + 96U < kQuarter) region[lane + 96U] = q3;
+                if (lane + 128U < kQuarter) region[lane + 128U] = q4;
+                if (lane + 160U < kQuarter) region[lane + 160U] = q5;
+                __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
+                __builtin_amdgcn_wave_barrier();
+                __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
+                if (lane / 8U == Q) {
+                    const auto* row = reinterpret_cast<const unsigned char*>(region) + (lane % 8U) * kRowBytes;
+                    float gate[Count];
 #pragma unroll
-        for (std::uint32_t t = 0; t < Count; ++t) gate[t] = 0.0F;
+                    for (std::uint32_t t = 0; t < Count; ++t) gate[t] = 0.0F;
 #pragma unroll
-        for (std::uint32_t block = 0; block < kBlocks; ++block) {
-            const auto scale_bits = static_cast<unsigned short>(byte_at(block * 34U) | (byte_at(block * 34U + 1U) << 8U));
-            const float scale = __half2float(__ushort_as_half(scale_bits));
+                    for (std::uint32_t block = 0; block < kBlocks; ++block) {
+                        const auto scale_bits = static_cast<unsigned short>(
+                            static_cast<unsigned>(row[block * 34U]) | (static_cast<unsigned>(row[block * 34U + 1U]) << 8U));
+                        const float scale = __half2float(__ushort_as_half(scale_bits));
 ::strix::core::hc::lane_chain_block<true, Count>(scale,
-    [&](std::uint32_t k) STRIX_HC_LANE_ACCESSOR { return static_cast<signed char>(byte_at(block * 34U + 2U + k)); },
-    [&](std::uint32_t t, std::uint32_t k) STRIX_HC_LANE_ACCESSOR { return low_lds[block * 32U + k][t]; }, [&](std::uint32_t t) STRIX_HC_LANE_ACCESSOR -> float& { return gate[t]; });
-        }
+    [&](std::uint32_t k) STRIX_HC_LANE_ACCESSOR { return static_cast<signed char>(row[block * 34U + 2U + k]); },
+    [&](std::uint32_t t, std::uint32_t k) STRIX_HC_LANE_ACCESSOR { return low_lds[block * 32U + k][t]; },
+    [&](std::uint32_t t) STRIX_HC_LANE_ACCESSOR -> float& { return gate[t]; });
+                    }
 #pragma unroll
-        for (std::uint32_t t = 0; t < Count; ++t) sig[t][c_stream][32U * c_group + lane] = sigmoid(gate[t]);
+                    for (std::uint32_t t = 0; t < Count; ++t) sig[t][c_stream][32U * c_group + lane] = sigmoid(gate[t]);
+                }
+                __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
+                __builtin_amdgcn_wave_barrier();
+                __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
+            };
+            run_quarter.template operator()<0U>(); run_quarter.template operator()<1U>();
+            run_quarter.template operator()<2U>(); run_quarter.template operator()<3U>();
+        } else {
+            const auto byte_at = [&](std::uint32_t i) -> unsigned { return (up_slice[i / 4U] >> (8U * (i % 4U))) & 255U; };
+            float gate[Count];
+#pragma unroll
+            for (std::uint32_t t = 0; t < Count; ++t) gate[t] = 0.0F;
+#pragma unroll 1
+            for (std::uint32_t slice = 0; slice < kBlocks / 2U; ++slice) {
+                if (slice != 0U) load_up_slice(slice);
+#pragma unroll
+                for (std::uint32_t b = 0; b < 2U; ++b) {
+                    const std::uint32_t block = 2U * slice + b;
+                    const auto scale_bits = static_cast<unsigned short>(byte_at(b * 34U) | (byte_at(b * 34U + 1U) << 8U));
+                    const float scale = __half2float(__ushort_as_half(scale_bits));
+::strix::core::hc::lane_chain_block<true, Count>(scale,
+    [&](std::uint32_t k) STRIX_HC_LANE_ACCESSOR { return static_cast<signed char>(byte_at(b * 34U + 2U + k)); },
+    [&](std::uint32_t t, std::uint32_t k) STRIX_HC_LANE_ACCESSOR { return low_lds[block * 32U + k][t]; },
+    [&](std::uint32_t t) STRIX_HC_LANE_ACCESSOR -> float& { return gate[t]; });
+                }
+                __builtin_amdgcn_sched_barrier(0);
+            }
+#pragma unroll
+            for (std::uint32_t t = 0; t < Count; ++t) sig[t][c_stream][32U * c_group + lane] = sigmoid(gate[t]);
+        }
     }
     if (threadIdx.x == 0U) mark(5U);
     persist_lds_barrier();
