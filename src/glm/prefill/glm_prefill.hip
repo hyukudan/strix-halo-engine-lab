@@ -3377,6 +3377,7 @@ static void mla_flash_rows(const DsaSlot& sl, const std::uint32_t* tokens, const
     else M::launch_flash_rows<GlmMlaFlashPolicy, 32>(a, C, s, mk);
     ok(hipGetLastError(), "glm pf mla flash (attn-wmma)");
     attn_wmma::calls.fetch_add(1, std::memory_order_relaxed);
+    ::strix::route::launched(::strix::route::Product::attention, ::strix::route::Family::f16_wmma, C);
 }
 
 namespace {
@@ -3416,6 +3417,7 @@ bool mla_gemm_wmma(const float* x, const std::uint16_t* kv_b, unsigned heads, un
     if (!mla_wmma_selected(x, kv_b, heads, C, dispatch)) return false;
     mla_wmma::gemm<kKvLora, kMlaDim, kOut>(x, kv_b, heads, C, y, s, image, a16);
     mla_wmma::calls.fetch_add(1, std::memory_order_relaxed);
+    ::strix::route::launched(::strix::route::Product::attention, ::strix::route::Family::f16_wmma, C);
     return true;
 }
 
