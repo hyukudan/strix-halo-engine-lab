@@ -2177,8 +2177,10 @@ bool CohortDecoder::burst_prefix_wait(const CohortRequest& request) {
         const bool native_fork = backend_.supports_lane_fork();
         const bool checkpoint_home = config_.lane_home != nullptr && config_.burst_prefix_rows != 0U;
         if (native_fork || (checkpoint_home && !request.turn)) {
-            const std::uint64_t align =
-                native_fork ? 1U : std::max<std::uint32_t>(config_.burst_prefix_align, 1U);
+            const std::uint64_t align = native_fork
+                ? std::max<std::uint64_t>(backend_.lane_restore_alignment(),
+                                          std::max<std::uint64_t>(backend_.paged_kv_block_rows(), 1U))
+                : std::max<std::uint32_t>(config_.burst_prefix_align, 1U);
             const std::uint64_t n = (static_cast<std::uint64_t>(*request.fork_frontier) / align) * align;
             if (n != 0U) {
                 for (auto& lane : lanes_) {
@@ -2669,7 +2671,10 @@ void CohortDecoder::admit() {
                 l.result.leaf_replayed = bool(l.replay);
             }
             if (!restored && l.request.fork_frontier && !l.request.prompt_scores && backend_.supports_lane_fork()) {
-                const auto n = *l.request.fork_frontier;
+                const std::uint64_t align = std::max<std::uint64_t>(
+                    backend_.lane_restore_alignment(),
+                    std::max<std::uint64_t>(backend_.paged_kv_block_rows(), 1U));
+                const auto n = (static_cast<std::uint64_t>(*l.request.fork_frontier) / align) * align;
                 for (std::uint32_t src = 0; src < lanes_.size(); ++src) {
                     const auto& peer = lanes_[src];
                     if (src == index || !peer || peer->request.fork_frontier != l.request.fork_frontier ||
