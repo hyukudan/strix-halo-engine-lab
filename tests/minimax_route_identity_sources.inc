@@ -567,7 +567,7 @@
 {"tools/minimax/dspark/ref/target_taps.py", 0x9fb1576aa32325f7ULL},
 {"include/strix/serve/skeleton_orchestrator.hpp", 0x7a177be0b6ff226dULL},
 {"src/minimax/serve/minimax_verified_rows.hpp", 0x54a18fd969820302ULL},
-{"src/serve/skeleton_orchestrator.cpp", 0x867235c5d8bd109bULL},
+{"src/serve/skeleton_orchestrator.cpp", 0x44c4908c52901e5eULL},
 {"cmake/families/nemotron_cascade3.cmake", 0x27eb40ae4d7823efULL},
 {"include/strix/serve/cohort_burst_scheduler.hpp", 0x8e77a77b649556c5ULL},
 {"include/strix/session/page_locked_host_pool.hpp", 0x986afe2ed511be56ULL},

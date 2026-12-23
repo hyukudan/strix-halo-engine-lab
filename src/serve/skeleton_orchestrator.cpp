@@ -250,21 +250,48 @@ void log_planner_fallback(std::string_view reason, std::string_view request_id,
         sanitize_preview(text).c_str());
 }
 
+void log_branch_retry(std::string_view request_id, std::size_t branch,
+                      std::string_view reason, double ms, std::string_view finish) {
+    std::fprintf(stderr,
+        "strix-sot-branch-retry/v1 req=%.*s branch=%zu reason=%.*s ms=%.1f finish=%.*s\n",
+        static_cast<int>(request_id.size()), request_id.data(),
+        branch,
+        static_cast<int>(reason.size()), reason.data(),
+        ms,
+        static_cast<int>(finish.size()), finish.data());
+}
+
 void log_branches(std::string_view request_id, std::uint32_t slots,
                   std::size_t planned, double wall_ms,
                   const std::vector<std::size_t>& tokens,
-                  const std::vector<double>& ms) {
+                  const std::vector<double>& ms,
+                  const std::vector<bool>& retried,
+                  const std::vector<bool>& retry_err) {
     std::string branches;
+    std::string retry_list;
+    std::string err_list;
+    std::string zero_list;
+    const auto append_idx = [](std::string& dst, std::size_t i) {
+        if (!dst.empty()) dst.push_back(',');
+        dst += std::to_string(i);
+    };
     for (std::size_t i = 0; i < tokens.size(); ++i) {
         if (i) branches.push_back(',');
         char buf[64];
         std::snprintf(buf, sizeof(buf), "%zu:%zu:%.1f", i, tokens[i], ms[i]);
         branches += buf;
+        if (retried[i]) append_idx(retry_list, i);
+        if (retry_err[i]) append_idx(err_list, i);
+        if (tokens[i] == 0) append_idx(zero_list, i);
     }
+    std::string extra;
+    if (!retry_list.empty()) extra += " retry=" + retry_list;
+    if (!err_list.empty()) extra += " err=" + err_list;
+    if (!zero_list.empty()) extra += " zero=" + zero_list;
     std::fprintf(stderr,
-        "strix-sot-branches/v1 req=%.*s slots=%u planned=%zu wall_ms=%.1f branches=%s\n",
+        "strix-sot-branches/v1 req=%.*s slots=%u planned=%zu wall_ms=%.1f branches=%s%s\n",
         static_cast<int>(request_id.size()), request_id.data(),
-        slots, planned, wall_ms, branches.c_str());
+        slots, planned, wall_ms, branches.c_str(), extra.c_str());
 }
 } // namespace
 
@@ -512,7 +539,29 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         stats.prompt_tokens = request.prompt.size();
         stats.finish = "stop";
         std::vector<bool> retried(count, false);
+        std::vector<bool> empty_retried(count, false);
+        std::vector<bool> retry_err(count, false);
         std::vector<bool> emitted(count, false);
+        const auto retry_branch = [&](std::size_t i, bool clear_frontier, std::string_view reason,
+                                      bool required, double elapsed_ms, std::string_view finish) -> bool {
+            auto retry_job = branch_jobs[i];
+            if (clear_frontier) retry_job.fork_frontier.reset();
+            if (retry_job.sampling.history) {
+                retry_job.sampling.history = retry_job.sampling.history->fresh(retry_job.max_tokens);
+                if (!thought.empty()) retry_job.sampling.history->commit(thought.back());
+            }
+            auto replacement = queue.submit(std::move(retry_job));
+            if (!replacement) {
+                if (required) throw QueueUnavailableError(queue.draining());
+                return false;
+            }
+            log_branch_retry(plan.request_id, i, reason, elapsed_ms, finish);
+            retried[i] = true;
+            if (clear_frontier) empty_retried[i] = true;
+            children.tickets[i] = std::move(replacement);
+            branch_start[i] = std::chrono::steady_clock::now();
+            return true;
+        };
         for (auto left = count; left && !parent.cancelled();) {
             bool waited = false;
             try_refill();
@@ -524,17 +573,23 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                 waited = true;
                 if (parent.cancelled()) return;
                 if (done && !ticket->error().empty()) {
+                    if (empty_retried[i] && !emitted[i] && branch_tokens[i] == 0) {
+                        retry_err[i] = true;
+                        const auto finish_time = std::chrono::steady_clock::now();
+                        branch_ms[i] = std::chrono::duration<double, std::milli>(finish_time - branch_start[i]).count();
+                        accumulate(ticket->stats());
+                        if (!stream.push(i, {}, true)) return;
+                        ticket.reset();
+                        --active;
+                        --left;
+                        try_refill();
+                        continue;
+                    }
                     if (!retried[i] && !emitted[i] && ids.empty()) {
-                        retried[i] = true;
-                        auto retry_job = branch_jobs[i];
-                        if (retry_job.sampling.history) {
-                            retry_job.sampling.history = retry_job.sampling.history->fresh(retry_job.max_tokens);
-                            if (!thought.empty()) retry_job.sampling.history->commit(thought.back());
-                        }
-                        auto replacement = queue.submit(std::move(retry_job));
-                        if (!replacement) throw QueueUnavailableError(queue.draining());
-                        ticket = std::move(replacement);
-                        branch_start[i] = std::chrono::steady_clock::now();
+                        const auto elapsed_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - branch_start[i]).count();
+                        retry_err[i] = true;
+                        retry_branch(i, false, "error", true, elapsed_ms, "error");
                         continue;
                     }
                     throw std::runtime_error(ticket->error());
@@ -543,6 +598,13 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                 if (!ids.empty()) {
                     emitted[i] = true;
                     branch_tokens[i] += ids.size();
+                }
+                if (done && !emitted[i] && branch_tokens[i] == 0 && !retried[i]) {
+                    const auto elapsed_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - branch_start[i]).count();
+                    const auto child = ticket->stats();
+                    if (retry_branch(i, true, "empty", false, elapsed_ms, child.finish))
+                        continue;
                 }
                 if (!stream.push(i, ids, done)) return;
                 if (done) {
@@ -567,7 +629,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
             stats.decode_ms = std::chrono::duration<double, std::milli>(end - first_emit).count();
         const auto wall_ms = std::chrono::duration<double, std::milli>(end - start).count();
         const auto seconds = wall_ms / 1000.0;
-        log_branches(plan.request_id, slots, planned_count, wall_ms, branch_tokens, branch_ms);
+        log_branches(plan.request_id, slots, planned_count, wall_ms, branch_tokens, branch_ms, retried, retry_err);
         stats.engine_extra.emplace_back("skeleton_branches", std::to_string(count));
         if (planned_count > count)
             stats.engine_extra.emplace_back("skeleton_planned_branches", std::to_string(planned_count));

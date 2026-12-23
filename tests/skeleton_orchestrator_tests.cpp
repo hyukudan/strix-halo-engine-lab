@@ -257,6 +257,119 @@ void test_section_retry_exhausted() {
     check(parent.error() == "second failure", "second failure should fail parent");
 }
 
+void test_section_empty_retry_once() {
+    GenerationQueue queue;
+    Bytes tokenizer;
+    GenerationTicket parent;
+    GenerationJob request;
+    request.prompt = {'Q'};
+    request.max_tokens = 512;
+    request.stop_tokens = {0};
+    SkeletonOrchestrator runner{queue, tokenizer, 4096, 4, ""};
+    std::jthread worker([&] { runner.run(request, parent, "empty-retry-test"); });
+    auto plan = queue.take(true).value();
+    plan.job.on_tokens(tokenizer.encode(R"(["One","Two"])", false));
+    queue.finish(plan, {});
+    auto b0 = queue.take(true).value();
+    auto b1 = queue.take(true).value();
+    // Simulate immediate EOS on branch 0 -> 0 tokens after stop stripping.
+    b0.job.on_tokens(Ids{0});
+    queue.finish(b0, {});
+    auto b0_retry = queue.take(true).value();
+    check(!b0_retry.job.fork_frontier, "empty retry must run without sibling fork_frontier");
+    b0_retry.job.on_tokens(Ids{'A', 0});
+    queue.finish(b0_retry, {});
+    b1.job.on_tokens(Ids{'B', 0});
+    queue.finish(b1, {});
+    worker.join();
+    bool done = false;
+    auto ids = parent.wait(1ms, done);
+    check(done && parent.error().empty() && ids == Ids{'A', 'B'}, "single empty retry should succeed");
+}
+
+void test_section_empty_retry_exhausted() {
+    GenerationQueue queue;
+    Bytes tokenizer;
+    GenerationTicket parent;
+    GenerationJob request;
+    request.prompt = {'Q'};
+    request.max_tokens = 512;
+    request.stop_tokens = {0};
+    SkeletonOrchestrator runner{queue, tokenizer, 4096, 4, ""};
+    std::jthread worker([&] { runner.run(request, parent, "empty-retry-exhausted"); });
+    auto plan = queue.take(true).value();
+    plan.job.on_tokens(tokenizer.encode(R"(["One","Two"])", false));
+    queue.finish(plan, {});
+    auto b0 = queue.take(true).value();
+    auto b1 = queue.take(true).value();
+    queue.finish(b0, {});
+    auto b0_retry = queue.take(true).value();
+    check(!b0_retry.job.fork_frontier, "empty retry must clear fork_frontier");
+    queue.finish(b0_retry, {});
+    b1.job.on_tokens(Ids{'B', 0});
+    queue.finish(b1, {});
+    worker.join();
+    bool done = false;
+    auto ids = parent.wait(1ms, done);
+    check(done && parent.error().empty() && ids == Ids{'B'}, "exhausted empty retry must finish cleanly without looping");
+    check(!queue.take(false).has_value(), "empty retry must run at most once");
+}
+
+void test_section_empty_retry_draining() {
+    GenerationQueue queue;
+    Bytes tokenizer;
+    GenerationTicket parent;
+    GenerationJob request;
+    request.prompt = {'Q'};
+    request.max_tokens = 512;
+    request.stop_tokens = {0};
+    SkeletonOrchestrator runner{queue, tokenizer, 4096, 4, ""};
+    std::jthread worker([&] { runner.run(request, parent, "empty-retry-drain"); });
+    auto plan = queue.take(true).value();
+    plan.job.on_tokens(tokenizer.encode(R"(["One","Two"])", false));
+    queue.finish(plan, {});
+    auto b0 = queue.take(true).value();
+    auto b1 = queue.take(true).value();
+    queue.begin_drain();
+    // Optional empty retry must not abort the already-accepted request during drain.
+    b0.job.on_tokens(Ids{0});
+    queue.finish(b0, {});
+    b1.job.on_tokens(Ids{'B', 0});
+    queue.finish(b1, {});
+    worker.join();
+    bool done = false;
+    auto ids = parent.wait(1ms, done);
+    check(done && parent.error().empty() && ids == Ids{'B'}, "draining empty retry must close empty without aborting parent");
+}
+
+void test_section_empty_retry_error() {
+    GenerationQueue queue;
+    Bytes tokenizer;
+    GenerationTicket parent;
+    GenerationJob request;
+    request.prompt = {'Q'};
+    request.max_tokens = 512;
+    request.stop_tokens = {0};
+    SkeletonOrchestrator runner{queue, tokenizer, 4096, 4, ""};
+    std::jthread worker([&] { runner.run(request, parent, "empty-retry-error"); });
+    auto plan = queue.take(true).value();
+    plan.job.on_tokens(tokenizer.encode(R"(["One","Two"])", false));
+    queue.finish(plan, {});
+    auto b0 = queue.take(true).value();
+    auto b1 = queue.take(true).value();
+    b0.job.on_tokens(Ids{0});
+    queue.finish(b0, {});
+    auto b0_retry = queue.take(true).value();
+    check(!b0_retry.job.fork_frontier, "empty retry must run without sibling fork_frontier");
+    queue.finish(b0_retry, {}, "retry backend error");
+    b1.job.on_tokens(Ids{'B', 0});
+    queue.finish(b1, {});
+    worker.join();
+    bool done = false;
+    auto ids = parent.wait(1ms, done);
+    check(done && parent.error().empty() && ids == Ids{'B'}, "errored empty retry must close empty without failing sibling");
+}
+
 void test_overload_status() {
     GenerationQueue queue;
     queue.begin_drain();
@@ -598,6 +711,10 @@ int main() {
     test_fail_fast_before_planner();
     test_section_retry_once();
     test_section_retry_exhausted();
+    test_section_empty_retry_once();
+    test_section_empty_retry_exhausted();
+    test_section_empty_retry_draining();
+    test_section_empty_retry_error();
     test_overload_status();
     test_control_token_think_stripped_when_reasoning_end_empty();
     test_mode_hint_and_planner_declined();
