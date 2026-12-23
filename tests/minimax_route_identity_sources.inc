@@ -26,6 +26,8 @@
 // include/strix/moe/b17_decode.cuh. The moved body is unchanged.
 // src/moe_core/hip_b17_short.inc is included only by the DS41 HIP format unit.
 // CMakeLists.txt adds standalone strix_glm_loop_config and strix-glm-loop-config-tests; no MiniMax selector changed.
+// Propagate CohortRequest::stable_prefix for system/tools root checkpoints and expose CohortCacheStats
+// (capture_failed, restore_declined, miss reasons); no MiniMax rank arithmetic selector changed.
 {"CMakeLists.txt", 0x02440e73ea279f06ULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0xb6a0502a8a164cbbULL},
@@ -70,16 +72,16 @@
 {"include/strix/serve/cluster_handoff.hpp", 0xe182b7e376e8265fULL},
 {"include/strix/serve/co_forward_policy.hpp", 0xcf19e0903de7a2d7ULL},
 {"include/strix/serve/cohort_budget_tail.hpp", 0xb678a943f8e229bbULL},
-{"include/strix/serve/cohort_decode.hpp", 0x9484798922f41160ULL},
+{"include/strix/serve/cohort_decode.hpp", 0x0c1834c6269af3e9ULL},
 {"include/strix/serve/cohort_draft_context.hpp", 0x6cdbaab32fc21d3cULL},
 {"include/strix/serve/cohort_draft_context_hip.hpp", 0x8d8bb9a7a4109e90ULL},
 {"include/strix/serve/cohort_host_timing.hpp", 0x3e7673655c3191cfULL},
-{"include/strix/serve/cohort_lane_store.hpp", 0xadc15e91c8732c26ULL},
+{"include/strix/serve/cohort_lane_store.hpp", 0xc2341fdf41125c8cULL},
 {"include/strix/serve/cohort_pair_hello.hpp", 0xe36300ad93f7b747ULL},
 {"include/strix/serve/cohort_pass_limits.hpp", 0x54d35753293c0e71ULL},
 {"include/strix/serve/cohort_passes.hpp", 0x477132aab5773494ULL},
 {"include/strix/serve/cohort_regimes.hpp", 0xddeae24d1f54e598ULL},
-{"include/strix/serve/cohort_session.hpp", 0x7c67357296aaa7e6ULL},
+{"include/strix/serve/cohort_session.hpp", 0x00a608f1c28e9ddbULL},
 {"include/strix/serve/cohort_session_cli.hpp", 0xba2b71166791aa26ULL},
 {"include/strix/serve/cohort_weight_reuse.hpp", 0x515d0503435dee49ULL},
 {"include/strix/serve/cohort_window_plan.hpp", 0xd1e46116891645f2ULL},
@@ -454,10 +456,10 @@
 {"src/moe_core/wide_moe_plan.hpp", 0x026bdb299ac29b75ULL},
 {"src/serve/adaptive_cluster.cpp", 0x90d0c2a4b13ac1f9ULL},
 {"src/serve/cluster_handoff.cpp", 0x8e3c783c11996b3fULL},
-{"src/serve/cohort_decode.cpp", 0x4224372f0ad1b779ULL},
+{"src/serve/cohort_decode.cpp", 0x33100e08cc941b42ULL},
 {"src/serve/cohort_lane_store.cpp", 0xef66451b3848acd0ULL},
 {"src/serve/cohort_passes.cpp", 0xa3835a5cd68821d5ULL},
-{"src/serve/cohort_session.cpp", 0xf409cba7366f7a4cULL},
+{"src/serve/cohort_session.cpp", 0x8bf8be252f6d03aeULL},
 {"src/serve/cohort_session_cli.cpp", 0x57584dc2a75a42a3ULL},
 {"src/serve/engine.cpp", 0x535f2323e0f9460fULL},
 {"src/serve/replicated_cohort.cpp", 0xb7f0f8eb61b8a073ULL},

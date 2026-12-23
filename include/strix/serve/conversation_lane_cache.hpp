@@ -25,6 +25,21 @@ class ConversationLaneCache final : public CohortLaneHome {
 public:
     enum class Storage { lane, paged };
 
+    struct Stats {
+        std::uint64_t hits = 0;
+        std::uint64_t leaf_hits = 0;
+        std::uint64_t misses = 0;
+        std::uint64_t restored_rows = 0;
+        std::uint64_t captures = 0;
+        std::uint64_t capture_failed = 0;
+        std::uint64_t restore_declined = 0;
+        std::uint64_t restore_failed = 0;
+        std::uint64_t miss_no_match = 0;
+        std::uint64_t miss_ineligible = 0;
+        std::uint64_t miss_declined = 0;
+        std::uint64_t miss_failed = 0;
+    };
+
     ConversationLaneCache(CohortBackend& backend, std::uint64_t bytes, std::uint32_t slice,
                           Storage storage = Storage::lane)
         : backend_(backend), cache_(storage == Storage::lane ? bytes : 0U),
@@ -73,15 +88,32 @@ public:
 
     std::uint64_t admit(std::uint32_t lane, const CohortRequest& request) override {
         if (paged_) {
-            if (!request.reuse || !eligible(request)) return 0U;
+            if (!request.reuse || !eligible(request)) {
+                ++stats_.misses;
+                ++stats_.miss_ineligible;
+                return 0U;
+            }
             try {
                 const auto hit = paged_match(request);
-                if (hit.entry && backend_.restore_lane_prefix(lane, hit.tokens, paged_->state(hit.entry))) {
+                if (!hit.entry) {
+                    ++stats_.misses;
+                    ++stats_.miss_no_match;
+                    return 0U;
+                }
+                if (backend_.restore_lane_prefix(lane, hit.tokens, paged_->state(hit.entry))) {
                     paged_->touch(hit.entry);
+                    ++stats_.hits;
+                    stats_.restored_rows += hit.tokens;
                     return hit.tokens;
                 }
+                ++stats_.restore_declined;
+                ++stats_.misses;
+                ++stats_.miss_declined;
             } catch (const std::exception&) {
                 // A failed restore falls back to the lane's fresh prefill.
+                ++stats_.restore_failed;
+                ++stats_.misses;
+                ++stats_.miss_failed;
             }
             return 0U;
         }
@@ -92,12 +124,26 @@ public:
                     if (backend_.restore_lane_checkpoint(lane, entry->frontier, *cache_.state(entry->id))) {
                         cache_.touch(entry->id);
                         (void)cache_.acquire(entry->id);
+                        ++stats_.hits;
+                        stats_.restored_rows += entry->frontier;
                         return entry->frontier;
                     }
+                    ++stats_.restore_declined;
+                    ++stats_.misses;
+                    ++stats_.miss_declined;
                 } catch (const std::exception&) {
                     // Cold prefill resets the lane if restoring its image failed.
+                    ++stats_.restore_failed;
+                    ++stats_.misses;
+                    ++stats_.miss_failed;
                 }
+            } else {
+                ++stats_.misses;
+                ++stats_.miss_no_match;
             }
+        } else {
+            ++stats_.misses;
+            ++stats_.miss_ineligible;
         }
         forget_resident(lane);
         return 0U;
@@ -109,10 +155,16 @@ public:
         if (request.reuse && eligible(request) && !held_back_) {
             if (paged_) {
                 const auto hit = paged_->find_leaf(key, request.prompt);
-                if (hit.entry && backend_.restore_lane_prefix(lane, hit.tokens, paged_->state(hit.entry))) {
-                    leaf = paged_->leaf(hit.entry);
-                    paged_->touch(hit.entry);
-                    return hit.tokens;
+                if (hit.entry) {
+                    if (backend_.restore_lane_prefix(lane, hit.tokens, paged_->state(hit.entry))) {
+                        leaf = paged_->leaf(hit.entry);
+                        paged_->touch(hit.entry);
+                        ++stats_.hits;
+                        ++stats_.leaf_hits;
+                        stats_.restored_rows += hit.tokens;
+                        return hit.tokens;
+                    }
+                    ++stats_.restore_declined;
                 }
             } else if (const auto& saved = leaves_.at(lane); saved && saved->matches(key, request.prompt.size())) {
                 const auto* entry = cache_.keep().find_prompt(leaf_identity(lane), request.prompt);
@@ -121,8 +173,12 @@ public:
                     if (image && backend_.restore_lane_checkpoint(lane, entry->frontier, *image)) {
                         leaf = saved;
                         cache_.touch(entry->id);
+                        ++stats_.hits;
+                        ++stats_.leaf_hits;
+                        stats_.restored_rows += entry->frontier;
                         return entry->frontier;
                     }
+                    if (image) ++stats_.restore_declined;
                     cache_.release(entry->id);
                 }
             }
@@ -142,8 +198,11 @@ public:
                 if (!bytes || bytes > UINT64_MAX - leaf->bytes()) return;
                 const auto charge = PagedEntries::charge(bytes + leaf->bytes(), committed.size());
                 if (!paged_->admits(charge)) return;
-                if (auto image = backend_.capture_lane_prefix(lane, committed.size()))
-                    (void)paged_->insert(committed, charge, std::move(image), std::move(leaf));
+                if (auto image = backend_.capture_lane_prefix(lane, committed.size())) {
+                    if (paged_->insert(committed, charge, std::move(image), std::move(leaf))) ++stats_.captures;
+                } else {
+                    ++stats_.capture_failed;
+                }
             } else {
                 // Capture before dropping a borrowed cut. The old and staged
                 // images must fit together until the transfer has completed.
@@ -151,16 +210,21 @@ public:
                 if (!bytes || bytes > UINT64_MAX - leaf->bytes() ||
                     !cache_.can_stage(bytes + leaf->bytes(), committed.size())) return;
                 auto state = backend_.capture_lane_checkpoint(lane, committed.size());
-                if (state.size() != bytes) return;
+                if (state.size() != bytes) {
+                    ++stats_.capture_failed;
+                    return;
+                }
                 KeepCandidate candidate{id(lane), leaf_identity(lane), KeepKind::prompt_end,
                                         {committed.begin(), committed.end()}, committed.size(), bytes};
                 forget_resident(lane);
                 if (!cache_.prepare(std::move(candidate), std::move(state), leaf->bytes())) return;
                 cache_.commit(true);
+                ++stats_.captures;
                 if (cache_.acquire(id(lane))) leaves_.at(lane) = std::move(leaf);
             }
         } catch (const std::exception&) {
             // An optional snapshot failure never publishes a score by itself.
+            ++stats_.capture_failed;
         }
     }
 
@@ -173,6 +237,7 @@ public:
                     capture_paged(lane, key, std::span(request.prompt).first(key.size() + 1U));
                 } catch (const std::exception&) {
                     // Retention is optional; the committed lane stays usable.
+                    ++stats_.capture_failed;
                 }
             }
             return;
@@ -192,15 +257,20 @@ public:
             // Capture before the lane's previous checkpoint goes: a capture that throws or returns another size
             // stores nothing, and then the previous checkpoint must still be there.
             auto state = backend_.capture_lane_checkpoint(lane, key.size());
-            if (state.size() != bytes) return;
+            if (state.size() != bytes) {
+                ++stats_.capture_failed;
+                return;
+            }
             forget_resident(lane);
             KeepCandidate candidate{lane_id, identity(lane), KeepKind::prompt_end,
                                     {key.begin(), key.end()}, key.size(), bytes};
             if (!cache_.prepare(std::move(candidate), std::move(state))) return;
             cache_.commit(true);
+            ++stats_.captures;
             (void)cache_.acquire(lane_id);
         } catch (const std::exception&) {
             // Retention is optional. Capture only reads committed state.
+            ++stats_.capture_failed;
         }
     }
 
@@ -222,6 +292,23 @@ public:
     // Kept entries and their charged bytes (paged home: shared prefix images; lane home: lane checkpoints).
     [[nodiscard]] std::size_t entries() const noexcept { return paged_ ? paged_->size() : cache_.size(); }
     [[nodiscard]] std::uint64_t retained_bytes() const noexcept { return paged_ ? paged_->bytes() : cache_.bytes(); }
+    [[nodiscard]] const Stats& stats() const noexcept { return stats_; }
+    [[nodiscard]] CohortCacheStats cache_stats() const noexcept override {
+        return {
+            .entries = entries(),
+            .bytes = retained_bytes(),
+            .hits = stats_.hits,
+            .misses = stats_.misses,
+            .restored_rows = stats_.restored_rows,
+            .capture_failed = stats_.capture_failed,
+            .restore_declined = stats_.restore_declined,
+            .restore_failed = stats_.restore_failed,
+            .miss_no_match = stats_.miss_no_match,
+            .miss_ineligible = stats_.miss_ineligible,
+            .miss_declined = stats_.miss_declined,
+            .miss_failed = stats_.miss_failed,
+        };
+    }
 
 private:
     class PagedEntries {
@@ -316,8 +403,11 @@ private:
         const auto charge = PagedEntries::charge(bytes, key.size());
         if (!paged_->admits(charge)) return;
         // Capture first, evict after: a capture that returns nothing or throws leaves every warm entry in place.
-        if (auto image = backend_.capture_lane_prefix(lane, key.size()))
-            (void)paged_->insert(key, charge, std::move(image));
+        if (auto image = backend_.capture_lane_prefix(lane, key.size())) {
+            if (paged_->insert(key, charge, std::move(image))) ++stats_.captures;
+        } else {
+            ++stats_.capture_failed;
+        }
     }
 
     [[nodiscard]] std::uint64_t restore_alignment() const {
@@ -339,6 +429,7 @@ private:
             capture_paged(lane, committed, probe);
         } catch (const std::exception&) {
             // Retention is optional; the reply is already delivered.
+            ++stats_.capture_failed;
         }
     }
 
@@ -381,6 +472,7 @@ private:
     std::vector<std::shared_ptr<const session::PromptLeaf>> leaves_;
     std::size_t slice_, tail_;
     bool held_back_;
+    Stats stats_{};
 };
 
 } // namespace strix::serve

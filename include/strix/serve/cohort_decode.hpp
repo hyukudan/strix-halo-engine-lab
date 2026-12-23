@@ -916,6 +916,21 @@ private:
     std::shared_ptr<CohortRoundCosts> round_costs_;
 };
 
+struct CohortCacheStats {
+    std::uint64_t entries = 0;
+    std::uint64_t bytes = 0;
+    std::uint64_t hits = 0;
+    std::uint64_t misses = 0;
+    std::uint64_t restored_rows = 0;
+    std::uint64_t capture_failed = 0;
+    std::uint64_t restore_declined = 0;
+    std::uint64_t restore_failed = 0;
+    std::uint64_t miss_no_match = 0;
+    std::uint64_t miss_ineligible = 0;
+    std::uint64_t miss_declined = 0;
+    std::uint64_t miss_failed = 0;
+};
+
 struct CohortRequest;
 struct CohortTurn;  // serve/cohort_lane_store.hpp
 // The shared KV home of a cohort (named sessions, retained prefixes, progress checkpoints, complete-turn snapshots).
@@ -930,6 +945,9 @@ public:
     virtual void forget_resident(std::uint32_t) noexcept {}
     // Tie-break equal prefix lengths on idle lanes. Zero preserves lane order.
     [[nodiscard]] virtual unsigned idle_lane_priority(std::uint32_t) const noexcept { return 0U; }
+    // True when the home can keep an interior root checkpoint (CohortRequest::stable_prefix) via prompt_read.
+    [[nodiscard]] virtual bool supports_root_checkpoint() const noexcept { return false; }
+    [[nodiscard]] virtual CohortCacheStats cache_stats() const noexcept { return {}; }
     // A prefill piece just committed these rows, before first-token publication.
     virtual void prefill_checkpoint(std::uint32_t, const CohortRequest&,
                                     std::span<const std::uint32_t>) noexcept {}
@@ -1007,6 +1025,8 @@ struct CohortRequest {
     std::function<double()> visible_age_ms{};  // negative for non-streaming consumers
     // Unique per validated parallel job. Only siblings may fork this frontier.
     std::shared_ptr<const std::size_t> fork_frontier = {};
+    // Leading system/tools token boundary (GenerationJob::stable_prefix); 0 = unknown/none.
+    std::uint32_t stable_prefix = 0;
 };
 
 struct CohortResult {
@@ -1646,6 +1666,7 @@ public:
     [[nodiscard]] std::array<std::uint64_t, 2> lagged_commit_reads() const noexcept {
         return {lag_gate_.rounds(), lag_gate_.fence_waits()};
     }
+    [[nodiscard]] CohortCacheStats cache_stats() const noexcept;
 
 private:
     struct Lane;

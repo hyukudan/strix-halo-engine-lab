@@ -122,6 +122,27 @@ public:
     [[nodiscard]] std::uint64_t resident_prefix_rows(std::uint32_t lane, const CohortRequest& request) const noexcept override;
     [[nodiscard]] std::uint64_t restored_reply_rows(std::uint32_t lane) const noexcept override;
     void forget_resident(std::uint32_t lane) noexcept override;
+    [[nodiscard]] bool supports_root_checkpoint() const noexcept override {
+        return prompt_mode() && retention_.policy.store;
+    }
+    [[nodiscard]] CohortCacheStats cache_stats() const noexcept override {
+        const auto s = stats();
+        const auto miss_declined = std::min(s.misses, s.restore_declined);
+        return {
+            .entries = s.entries,
+            .bytes = s.bytes,
+            .hits = s.hits,
+            .misses = s.misses,
+            .restored_rows = s.restored_rows,
+            .capture_failed = s.capture_failed,
+            .restore_declined = s.restore_declined,
+            .restore_failed = s.restore_failed,
+            .miss_no_match = s.misses - miss_declined,
+            .miss_ineligible = 0U,
+            .miss_declined = miss_declined,
+            .miss_failed = s.restore_failed,
+        };
+    }
     void prompt_read(std::uint32_t lane, const CohortRequest& request,
                      std::span<const std::uint32_t> committed) noexcept override;
     void retire(std::uint32_t lane, const CohortRequest& request, std::span<const std::uint32_t> committed,
