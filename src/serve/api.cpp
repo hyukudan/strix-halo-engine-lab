@@ -762,14 +762,27 @@ struct ApiService::Impl {
         for (const auto& [key, value] : receipt.as_object()) out.set(key, value);
         if (media) for (const auto& [key, value] : api_media->receipts.as_object()) out.set(key, value);
         if (skeleton_requested()) {
-            const bool parallel = stats && std::any_of(stats->engine_extra.begin(), stats->engine_extra.end(),
-                [](const auto& field) { return field.first == "skeleton_branches"; });
+            const auto find_extra = [&](std::string_view key) -> std::string {
+                if (!stats) return {};
+                const auto it = std::find_if(stats->engine_extra.begin(), stats->engine_extra.end(),
+                    [key](const auto& field) { return field.first == key; });
+                return it == stats->engine_extra.end() ? std::string{} : it->second;
+            };
+            const bool parallel = !find_extra("skeleton_branches").empty();
             auto reason = api_request_scope->skeleton_decline;
-            if (reason.empty()) reason = parallel ? "parallel" : stats ? "fallback" : "pending";
+            if (reason.empty()) {
+                if (parallel) reason = "parallel";
+                else if (stats) {
+                    const auto fallback = find_extra("skeleton_fallback_reason");
+                    reason = fallback.empty() ? "fallback" : fallback;
+                } else reason = "pending";
+            }
             Json decision = Json::object();
             decision.set("requested", Json(api_request_scope->skeleton_requested));
             decision.set("effective", Json(parallel ? "on" : "off"));
             decision.set("reason", Json(reason));
+            const auto planner_ms = find_extra("skeleton_planner_ms");
+            if (!planner_ms.empty()) decision.set("planner_ms", Json(std::stod(planner_ms)));
             out.set("skeleton", std::move(decision));
         }
         return out;
@@ -2037,7 +2050,7 @@ struct ApiService::Impl {
             else if (job.embeds) reason = "embeds";
             else if (job.trace_emissions) reason = "trace";
             else if (job.prompt_tail) reason = "prompt_tail";
-            else if (max_tokens < 4 || (mode == SkeletonMode::automatic && max_tokens < 128)) reason = "budget";
+            else if (max_tokens < 2U * SkeletonOrchestrator::kMinSectionTokens + 1U) reason = "budget";
             else if (mode == SkeletonMode::automatic &&
                      !SkeletonOrchestrator::should_parallelize(mode, last_user_text(body), max_tokens)) reason = "classifier";
         }
@@ -2380,7 +2393,9 @@ struct ApiService::Impl {
             auto outcome = drive(ticket, stops, {}, [&] { return !response.client_gone(); }, {}, spec);
             if (!outcome.error.empty()) {
                 if (config.timed_completion_envelope) execution_error(outcome, body);
-                ApiError error(outcome.stats.error_status ? outcome.stats.error_status : 500, "server_error", outcome.error, "", outcome.stats.error_code);
+                ApiError error(outcome.stats.error_status ? outcome.stats.error_status : 500,
+                    outcome.stats.error_status == 429 ? "rate_limit_error" : "server_error",
+                    outcome.error, "", outcome.stats.error_code);
                 if (spec && outcome.stats.constraint) {
                     error.strix = Json::object();
                     selection_json(error.strix, *spec, *outcome.stats.constraint, sampling_params.temperature > 0.0);
