@@ -8,6 +8,21 @@ namespace strix::serve {
 
 enum class SkeletonMode { off, automatic, on };
 
+struct RemotePlanReply {
+    bool ok = false;
+    std::string content;
+    std::string error;
+    std::uint32_t tokens = 0;
+    double elapsed_ms = 0.0;
+};
+
+using RemotePlannerFn = std::function<RemotePlanReply(
+    std::string_view url,
+    std::string_view model,
+    std::string_view user_prompt,
+    std::string_view planner_prompt,
+    std::uint32_t max_tokens)>;
+
 // Single consumer of multiple independently produced ticket streams.
 class OrderedBranchStreamer {
 public:
@@ -42,6 +57,9 @@ struct SkeletonOrchestrator {
     bool plan_v2 = false;
     bool engine_samples = true; // false on greedy-only backends that cannot read final logits / apply SamplingHistory
     PlanClassHint plan_class = PlanClassHint::auto_select;
+    std::string planner_url;
+    std::string planner_model;
+    RemotePlannerFn remote_planner;
     static bool should_parallelize(SkeletonMode mode, std::string_view prompt, std::uint32_t budget);
     static std::vector<std::string> parse_outline(std::string_view text, std::size_t max_sections = kDefaultMaxSections);
     // Runs outside the engine owner thread. The caller owns and drains the parent ticket.
