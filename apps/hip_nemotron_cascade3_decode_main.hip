@@ -24,6 +24,7 @@
 #include "strix/dist/communicator_hip.hpp"
 #include "strix/dist/open_transport.hpp"
 #include "xport/exchange_format_hip.hpp"
+#include "xport/exchange_join_hip.hpp"
 #include "xport/int8_g256_wire_hip.hpp"
 #endif
 
@@ -138,76 +139,6 @@ namespace {
         if (base + 1U < count) dst_h[base + 1U] += dec(8U);
         if (base + 2U < count) dst_h[base + 2U] += dec(16U);
         if (base + 3U < count) dst_h[base + 3U] += dec(24U);
-    }
-}
-
-// Opt-in I4B64 (36B / 64 elems, exact for H=2688) vectorized pack + fused peer_order sum+add kernels.
-[[maybe_unused]] __global__ __launch_bounds__(256) void tp_pack_i4b64_kernel(
-    const float* __restrict__ src, void* __restrict__ dst, std::size_t elems,
-    unsigned* __restrict__ invalid_count) {
-    using namespace strix::dist::block_partials;
-    const auto thread = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const auto stride = static_cast<std::size_t>(gridDim.x) * blockDim.x / kPackets;
-    const unsigned packet = threadIdx.x % kPackets;
-    const auto count = blocks(elems);
-    const bool aligned_src = (reinterpret_cast<std::uintptr_t>(src) & 15U) == 0U;
-    bool invalid_lane = false;
-    for (std::size_t b = thread / kPackets; b < count; b += stride) {
-        std::uint32_t words[kPacketValues], scale = 0U;
-        const auto first = b * kValues + packet * kPacketValues;
-        if (aligned_src && first + kPacketValues <= elems) {
-            const float4 v = *reinterpret_cast<const float4*>(src + first);
-            words[0] = float_word(v.x);
-            words[1] = float_word(v.y);
-            words[2] = float_word(v.z);
-            words[3] = float_word(v.w);
-        } else {
-            #pragma unroll
-            for (unsigned i = 0U; i < kPacketValues; ++i) {
-                words[i] = first + i < elems ? float_word(src[first + i]) : 0U;
-            }
-        }
-        #pragma unroll
-        for (unsigned i = 0U; i < kPacketValues; ++i) {
-            const auto mag = magnitude(words[i]);
-            if (mag >= kInfinity) invalid_lane = true;
-            else if (mag > scale) scale = mag;
-        }
-        #pragma unroll
-        for (int step = static_cast<int>(kPackets) / 2; step != 0; step >>= 1) {
-            const auto peer = __shfl_xor(scale, step, static_cast<int>(kPackets));
-            if (peer > scale) scale = peer;
-        }
-        auto* block = static_cast<std::byte*>(dst) + b * kBlockBytes<4>;
-        if (packet == 0U) write_word<kScaleBytes>(block, scale);
-        pack_packet<4>(block + kScaleBytes + packet * kPacketBytes<4>, words, scale);
-    }
-    if (invalid_lane && invalid_count != nullptr) {
-        __hip_atomic_fetch_add(invalid_count, 1U, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-    }
-}
-
-[[maybe_unused]] __global__ __launch_bounds__(256) void tp_sum_add_i4b64_kernel(
-    float* __restrict__ dst_h, const void* __restrict__ rank0_wire,
-    const void* __restrict__ rank1_wire, std::size_t count) {
-    const std::size_t packets = (count + 3U) / 4U;
-    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
-    for (std::size_t p = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; p < packets; p += stride) {
-        float sum[4];
-        strix::xport::hip::load_peer_sum<strix::xport::ExchangeFormat::i4b64>(rank0_wire, rank1_wire, p, sum);
-        const std::size_t base = p * 4U;
-        if (base + 4U <= count) {
-            float4 h = *reinterpret_cast<const float4*>(dst_h + base);
-            h.x = strix::xport::rank_order_sum(h.x, sum[0]);
-            h.y = strix::xport::rank_order_sum(h.y, sum[1]);
-            h.z = strix::xport::rank_order_sum(h.z, sum[2]);
-            h.w = strix::xport::rank_order_sum(h.w, sum[3]);
-            *reinterpret_cast<float4*>(dst_h + base) = h;
-        } else {
-            for (unsigned i = 0U; i < 4U && base + i < count; ++i) {
-                dst_h[base + i] = strix::xport::rank_order_sum(dst_h[base + i], sum[i]);
-            }
-        }
     }
 }
 
@@ -1539,16 +1470,15 @@ int main(int argc, char** argv) try {
                 return d_wire_tx;
             }
             // i4b64: 36 bytes per 64 elements (interleaved blocks -> trivially subchunkable at 36B boundary!)
-            const std::size_t total_blocks = strix::dist::block_partials::blocks(count);
-            const std::uint32_t blocks =
-                static_cast<std::uint32_t>(std::clamp<std::size_t>((total_blocks * 16U + 255U) / 256U, 1U, 512U));
             if (const hipError_t err = hipMemsetAsync(d_i4b64_invalid, 0, sizeof(unsigned), stream); err != hipSuccess) {
                 throw std::runtime_error(std::string("i4b64 invalid counter reset: ") + hipGetErrorString(err));
             }
-            hipLaunchKernelGGL(tp_pack_i4b64_kernel, dim3(blocks), dim3(256U), 0, stream,
-                               local_partial, d_wire_tx, count, d_i4b64_invalid);
-            if (const hipError_t err = hipGetLastError(); err != hipSuccess) {
-                throw std::runtime_error(std::string("tp_pack_i4b64_kernel: ") + hipGetErrorString(err));
+            if (count > 0U) {
+                const strix::xport::hip::PackArgs pack_args{d_wire_tx, local_partial, count, d_i4b64_invalid};
+                if (const hipError_t err = strix::xport::hip::enqueue_pack(strix::xport::ExchangeFormat::i4b64, stream, pack_args);
+                    err != hipSuccess) {
+                    throw std::runtime_error(std::string("i4b64 enqueue_pack: ") + hipGetErrorString(err));
+                }
             }
             unsigned invalid_count = 0U;
             if (const hipError_t err =
@@ -1561,7 +1491,7 @@ int main(int argc, char** argv) try {
             }
             if (invalid_count != 0U) {
                 throw std::runtime_error(
-                    "strix-hip-nemotron-cascade3: tp_pack_i4b64_kernel encountered " +
+                    "strix-hip-nemotron-cascade3: i4b64 enqueue_pack encountered " +
                     std::to_string(invalid_count) + " non-finite (NaN/Inf) lane(s)");
             }
             if (ar_breakdown) (void)hipEventRecord(ar_bd->e1, stream);
@@ -1614,12 +1544,12 @@ int main(int argc, char** argv) try {
                 hipLaunchKernelGGL(tp_sum_add_int8_g256_kernel, dim3(static_cast<std::uint32_t>(groups)), dim3(64U),
                                    0, stream, dst_h, static_cast<const std::uint32_t*>(rank0_w),
                                    static_cast<const std::uint32_t*>(rank1_w), count, groups);
-            } else {
-                const std::size_t packets = (count + 3U) / 4U;
-                const std::uint32_t blocks =
-                    static_cast<std::uint32_t>(std::clamp<std::size_t>((packets + 255U) / 256U, 1U, 512U));
-                hipLaunchKernelGGL(tp_sum_add_i4b64_kernel, dim3(blocks), dim3(256U), 0, stream,
-                                   dst_h, rank0_w, rank1_w, count);
+            } else if (count > 0U) {
+                const strix::xport::hip::PeerSumArgs sum_args{rank0_w, rank1_w, dst_h, dst_h, count};
+                if (const hipError_t err = strix::xport::hip::enqueue_peer_sum(strix::xport::ExchangeFormat::i4b64, stream, sum_args);
+                    err != hipSuccess) {
+                    throw std::runtime_error(std::string("i4b64 enqueue_peer_sum: ") + hipGetErrorString(err));
+                }
             }
             if (const hipError_t err = hipGetLastError(); err != hipSuccess) {
                 throw std::runtime_error(std::string("tp_sum_add_kernel: ") + hipGetErrorString(err));
