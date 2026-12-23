@@ -42,7 +42,7 @@ using HttpPostFn = std::function<bool(
 // Parses an OpenAI-compatible /v1/chat/completions JSON response body.
 [[nodiscard]] RemotePlannerResult parse_remote_planner_response(std::string_view response_json);
 
-// Calls the remote planner endpoint (using post_fn when provided, or the default curl transport).
+// Calls the remote planner endpoint (using post_fn when provided, or the default in-process HTTP client).
 [[nodiscard]] RemotePlannerResult call_remote_planner(
     const RemotePlannerConfig& cfg,
     std::string_view user_prompt,
