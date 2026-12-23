@@ -3,11 +3,17 @@
 //   strix-serve-deepseek-chat-tests tests/data/serve/deepseek_v41_chat_cases.json
 #include "strix/serve/deepseek_chat.hpp"
 #include "strix/serve/json.hpp"
+#include "strix/serve/message_starts.hpp"
 
+#include <algorithm>
+#include <cstdint>
 #include <fstream>
 #include <iostream>
 #include <iterator>
 #include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -91,6 +97,132 @@ int main(int argc, char** argv) try {
         ++prefixes;
     }
     std::cout << "deepseek chat: " << prefixes << " stable prefixes checked\n";
+
+    // multi-turn generation boundary: zero character & token drift inside [0, boundary) across turns,
+    // even when drop_thinking flips the trailing `<think>` on turn 1 into `</think>` in turn 2 history.
+    {
+        const auto encode_ds = [](std::string_view text) {
+            static constexpr std::pair<std::string_view, std::uint32_t> specials[] = {
+                {"<\xEF\xBD\x9C" "begin\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>", 1000},
+                {"<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>", 1001},
+                {"<\xEF\xBD\x9CSystem\xEF\xBD\x9C>", 1002},
+                {"<\xEF\xBD\x9CUser\xEF\xBD\x9C>", 1003},
+                {"<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>", 1004},
+                {"<think>", 1005},
+                {"</think>", 1006},
+            };
+            std::vector<std::uint32_t> ids;
+            while (!text.empty()) {
+                bool matched = false;
+                for (const auto& [tok, id] : specials) {
+                    if (text.starts_with(tok)) {
+                        ids.push_back(id);
+                        text.remove_prefix(tok.size());
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) {
+                    ids.push_back(static_cast<unsigned char>(text.front()));
+                    text.remove_prefix(1);
+                }
+            }
+            return ids;
+        };
+
+        struct Mode {
+            const char* name;
+            bool thinking;
+            bool preserve;
+            bool with_tools;
+            bool expects_drift_at_boundary;
+        };
+        const Mode modes[] = {
+            {"thinking+drop", true, false, false, true},
+            {"thinking+preserve", true, true, false, false},
+            {"thinking+tools", true, false, true, false},
+            {"no-thinking", false, false, false, false},
+        };
+        const Json tools = parse_json(R"([{"type":"function","function":{"name":"lookup","description":"Lookup.","parameters":{"type":"object","properties":{"q":{"type":"string"}}}}}])");
+        const MessageStartIdentity id{"deepseek-v41", {}};
+
+        for (const auto& mode : modes) {
+            ChatTemplateInput t1;
+            t1.messages = parse_json(R"([{"role":"system","content":"Be brief."},{"role":"user","content":"What is 2+2?"}])");
+            t1.enable_thinking = mode.thinking;
+            t1.preserve_thinking = mode.preserve;
+            if (mode.with_tools) t1.tools = tools;
+
+            ChatTemplateInput t2 = t1;
+            t2.messages = parse_json(R"([
+                {"role":"system","content":"Be brief."},
+                {"role":"user","content":"What is 2+2?"},
+                {"role":"assistant","reasoning_content":"2+2 is 4.","content":"4."},
+                {"role":"user","content":"And 3+3?"}
+            ])");
+
+            ChatTemplateInput t3 = t1;
+            t3.messages = parse_json(R"([
+                {"role":"system","content":"Be brief."},
+                {"role":"user","content":"What is 2+2?"},
+                {"role":"assistant","reasoning_content":"2+2 is 4.","content":"4."},
+                {"role":"user","content":"And 3+3?"},
+                {"role":"assistant","reasoning_content":"3+3 is 6.","content":"6."},
+                {"role":"user","content":"And 4+4?"}
+            ])");
+
+            const auto r1 = render_with_generation_boundary(render_deepseek_v41_chat, t1);
+            const auto r2 = render_with_generation_boundary(render_deepseek_v41_chat, t2);
+            const auto r3 = render_with_generation_boundary(render_deepseek_v41_chat, t3);
+
+            // Bit-identical to plain render_deepseek_v41_chat.
+            check(r1.text == render_deepseek_v41_chat(t1), std::string("deepseek boundary does not alter bytes (") + mode.name + ")");
+            const std::string want_tail = mode.thinking ? "<think>" : "</think>";
+            check(r1.generation_boundary < r1.text.size() && r1.text.substr(r1.generation_boundary) == want_tail,
+                  std::string("deepseek boundary sits right before generation control token (") + mode.name + ")");
+            check(r2.generation_boundary < r2.text.size() && r2.text.substr(r2.generation_boundary) == want_tail,
+                  std::string("deepseek turn 2 boundary sits right before generation control token (") + mode.name + ")");
+
+            // Zero character drift inside [0, boundary) from turn 1 -> turn 2 and turn 2 -> turn 3.
+            check(std::string_view(r2.text).starts_with(r1.stable_turn_prefix()),
+                  std::string("deepseek turn 1->2 zero char drift inside [0, boundary) (") + mode.name + ")");
+            check(std::string_view(r3.text).starts_with(r2.stable_turn_prefix()),
+                  std::string("deepseek turn 2->3 zero char drift inside [0, boundary) (") + mode.name + ")");
+
+            // When drop_thinking is active, turn 1 and turn 2 diverge right AT boundary (`<think>` vs `</think>`).
+            if (mode.expects_drift_at_boundary) {
+                check(std::string_view(r2.text).substr(r1.generation_boundary).starts_with("</think>"),
+                      "deepseek drop_thinking diverges immediately at generation_boundary (<think> vs </think>)");
+            }
+
+            // Zero token drift inside [0, boundary) and valid message_start token seam.
+            const auto tok1 = encode_ds(r1.text);
+            const auto tok2 = encode_ds(r2.text);
+            const auto tok3 = encode_ds(r3.text);
+            const auto cut1 = message_start(r1.text, tok1, r1.stable_turn_prefix(), id, id, encode_ds);
+            const auto cut2 = message_start(r2.text, tok2, r2.stable_turn_prefix(), id, id, encode_ds);
+            check(cut1.has_value() && *cut1 < tok1.size() && *cut1 <= tok2.size() &&
+                  std::equal(tok1.begin(), tok1.begin() + static_cast<std::ptrdiff_t>(*cut1), tok2.begin()),
+                  std::string("deepseek turn 1->2 zero token drift inside [0, boundary) (") + mode.name + ")");
+            check(cut2.has_value() && *cut2 < tok2.size() && *cut2 <= tok3.size() &&
+                  std::equal(tok2.begin(), tok2.begin() + static_cast<std::ptrdiff_t>(*cut2), tok3.begin()),
+                  std::string("deepseek turn 2->3 zero token drift inside [0, boundary) (") + mode.name + ")");
+        }
+
+        // Non-generation endings: boundary equals full rendered size.
+        {
+            ChatTemplateInput sys_only;
+            sys_only.messages = parse_json(R"([{"role":"system","content":"Only system."}])");
+            const auto r = render_with_generation_boundary(render_deepseek_v41_chat, sys_only);
+            check(r.generation_boundary == r.text.size(), "deepseek system-only boundary == text.size()");
+        }
+        {
+            ChatTemplateInput ends_asst;
+            ends_asst.messages = parse_json(R"([{"role":"user","content":"Hi"},{"role":"assistant","content":"Hello"}])");
+            const auto r = render_with_generation_boundary(render_deepseek_v41_chat, ends_asst);
+            check(r.generation_boundary == r.text.size(), "deepseek assistant-ended boundary == text.size()");
+        }
+    }
 
     // output parsing
     const std::string dsml = "\xEF\xBD\x9C" "DSML\xEF\xBD\x9C";
