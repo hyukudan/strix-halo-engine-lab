@@ -46,41 +46,100 @@ bool SkeletonOrchestrator::should_parallelize(SkeletonMode mode, std::string_vie
     return false;
 }
 
-std::vector<std::string> SkeletonOrchestrator::parse_outline(std::string_view text) {
+std::vector<std::string> SkeletonOrchestrator::parse_outline(std::string_view text, std::size_t max_sections) {
+    if (max_sections < 2) return {};
     std::vector<std::string> titles;
+    const auto trim = [](std::string_view s) {
+        const auto start = s.find_first_not_of(" \t\r\n");
+        if (start == s.npos) return std::string_view{};
+        return s.substr(start, s.find_last_not_of(" \t\r\n") - start + 1);
+    };
     const auto add = [&](std::string_view title) {
-        const auto start = title.find_first_not_of(" \t\r\n");
-        if (start == title.npos) return;
-        title = title.substr(start, title.find_last_not_of(" \t\r\n") - start + 1);
+        title = trim(title);
+        if (title.empty()) return;
         if (title.size() <= 512 && std::find(titles.begin(), titles.end(), title) == titles.end())
             titles.emplace_back(title);
     };
-    text.remove_prefix(std::min(text.size(), text.find_first_not_of(" \t\r\n")));
-    if (text.starts_with('{') || text.starts_with('[')) {
+    const auto try_json = [&](std::string_view candidate) {
         try {
-            const auto root = parse_json_unique(text);
+            const auto root = parse_json_unique(candidate);
             if (const auto* mode = root.find("mode"); mode && (!mode->is_string() || mode->as_string() != "parallel"))
-                return {};
+                return true; // explicit non-parallel mode: stop parsing
             const auto* points = root.is_array() ? &root : root.find("points");
-            if (!points || !points->is_array()) return {};
+            if (!points || !points->is_array()) return false;
             for (const auto& point : points->as_array()) {
                 const auto* title = point.is_string() ? &point : point.find("title");
                 if (title && title->is_string()) add(title->as_string());
             }
-        } catch (const JsonError&) { return {}; }
+            return true;
+        } catch (const JsonError&) { return false; }
+    };
+    text = trim(text);
+    // Strip optional outer markdown code fence (```json ... ``` or ``` ... ```).
+    if (text.starts_with("```")) {
+        const auto nl = text.find('\n');
+        if (nl != text.npos) {
+            text.remove_prefix(nl + 1);
+            if (const auto close = text.rfind("```"); close != text.npos) text = text.substr(0, close);
+            text = trim(text);
+        }
+    }
+    bool parsed_json = false;
+    if (text.starts_with('{') || text.starts_with('[')) {
+        parsed_json = try_json(text);
     } else {
+        // Tolerate leading/trailing prose around a JSON array or object.
+        const auto arr_start = text.find('[');
+        const auto arr_end = text.rfind(']');
+        if (arr_start != text.npos && arr_end != text.npos && arr_end > arr_start)
+            parsed_json = try_json(text.substr(arr_start, arr_end - arr_start + 1));
+        if (!parsed_json) {
+            const auto obj_start = text.find('{');
+            const auto obj_end = text.rfind('}');
+            if (obj_start != text.npos && obj_end != text.npos && obj_end > obj_start)
+                parsed_json = try_json(text.substr(obj_start, obj_end - obj_start + 1));
+        }
+    }
+    if (!parsed_json && !text.starts_with('{') && !text.starts_with('[')) {
         while (!text.empty()) {
             auto line = text.substr(0, text.find('\n'));
             text.remove_prefix(std::min(text.size(), line.size() + 1));
-            line.remove_prefix(std::min(line.size(), line.find_first_not_of(" \t")));
+            line = trim(line);
+            if (line.empty()) continue;
+            // Bullet list items: "- ", "* ", "• "
+            if (line.starts_with("- ") || line.starts_with("* ")) {
+                add(line.substr(2));
+                continue;
+            }
+            if (line.starts_with("\xE2\x80\xA2 ")) {
+                add(line.substr(4));
+                continue;
+            }
+            // Bold numbered lines: "**1.** title" or "**1)** title" or "**1**. title"
+            bool bold = false;
+            if (line.starts_with("**")) {
+                bold = true;
+                line.remove_prefix(2);
+            }
             unsigned number = 0;
             const auto end = line.data() + line.size();
             const auto [ptr, error] = std::from_chars(line.data(), end, number);
-            if (error == std::errc{} && number && ptr != end && (*ptr == '.' || *ptr == ')'))
-                add(std::string_view(ptr + 1, end));
+            if (error == std::errc{} && number && ptr != end && (*ptr == '.' || *ptr == ')')) {
+                auto rest = std::string_view(ptr + 1, end);
+                if (bold && rest.starts_with("**")) rest.remove_prefix(2);
+                add(rest);
+            } else if (bold && error == std::errc{} && number) {
+                auto rest = std::string_view(ptr, end);
+                if (rest.starts_with("**")) {
+                    rest.remove_prefix(2);
+                    if (!rest.empty() && (rest.front() == '.' || rest.front() == ')'))
+                        add(rest.substr(1));
+                }
+            }
         }
     }
-    if (titles.size() < 2 || titles.size() > 16) return {};
+    if (titles.size() < 2) return {};
+    if (titles.size() > max_sections) titles.resize(max_sections);
     return titles;
 }
 
@@ -89,6 +148,15 @@ using Ids = std::vector<std::uint32_t>;
 using Ticket = std::shared_ptr<GenerationTicket>;
 using namespace std::chrono_literals;
 
+struct QueueUnavailableError : std::runtime_error {
+    int status;
+    std::string code;
+    explicit QueueUnavailableError(bool draining)
+        : std::runtime_error(draining ? "the server is draining" : "the request queue is full"),
+          status(draining ? 503 : 429),
+          code(draining ? "draining" : "queue_full") {}
+};
+
 struct Children {
     std::vector<Ticket> tickets;
     ~Children() {
@@ -96,7 +164,7 @@ struct Children {
     }
     void submit(GenerationQueue& queue, GenerationJob job) {
         auto ticket = queue.submit(std::move(job));
-        if (!ticket) throw std::runtime_error("skeleton queue unavailable");
+        if (!ticket) throw QueueUnavailableError(queue.draining());
         tickets.push_back(std::move(ticket));
     }
 };
@@ -109,12 +177,14 @@ session::TokenReference reference(const Ids& ids) {
 void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& parent, std::string request_id) const {
     const auto start = std::chrono::steady_clock::now();
     Children children;
-    children.tickets.reserve(16);
+    children.tickets.reserve(kDefaultMaxSections);
     GenerationStats stats;
     auto first_emit = start;
+    bool planner_ran = false;
+    double planner_ms = 0.0;
     const auto accumulate = [&](const GenerationStats& part) {
         stats.prefill_ms += part.prefill_ms;
-        stats.cached_tokens += part.cached_tokens;
+        stats.cached_tokens = std::max(stats.cached_tokens, part.cached_tokens);
         stats.cycles += part.cycles;
         stats.proposed += part.proposed;
         stats.accepted += part.accepted;
@@ -125,7 +195,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         stats.generated_tokens += ids.size();
         return true;
     };
-    const auto single = [&](GenerationJob job, Ids* outline) {
+    const auto single = [&](GenerationJob job, Ids* outline, std::string_view fallback_reason = {}) {
         if (job.sampling.history) job.sampling.history = job.sampling.history->fresh(job.max_tokens);
         // The planner owns the published thought unless a single-job fallback replaces it.
         if (published_history) *published_history = job.sampling.history;
@@ -140,53 +210,89 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         if (parent.cancelled()) return;
         if (!ticket->error().empty()) throw std::runtime_error(ticket->error());
         if (outline) accumulate(ticket->stats());
-        else stats = ticket->stats();
+        else {
+            stats = ticket->stats();
+            if (!stats.prompt_tokens) stats.prompt_tokens = request.prompt.size();
+            stats.cached_tokens = std::min(stats.cached_tokens, stats.prompt_tokens);
+            if (!fallback_reason.empty())
+                stats.engine_extra.emplace_back("skeleton_fallback_reason", std::string(fallback_reason));
+            if (planner_ran)
+                stats.engine_extra.emplace_back("skeleton_planner_ms", std::to_string(planner_ms));
+        }
         children.tickets.clear();
     };
     const auto execute = [&] {
-        const auto k = std::min(slots, 16U);
-        if (k < 2 || request.max_tokens < 4) return single(request, nullptr);
+        const auto k = std::min(slots, kDefaultMaxSections);
+        if (k < 2) return single(request, nullptr, "slots");
+        if (request.max_tokens < 4) return single(request, nullptr, "budget");
         auto planner = request;
         const auto hint = tokenizer.encode("\nPlan the answer in the user's language. Return only a JSON array of 2 to " +
             std::to_string(k) + " independent section titles, or [] for a sequential task.\n", false);
         planner.prompt.insert(planner.prompt.end(), hint.begin(), hint.end());
-        planner.max_tokens = std::min(planner_max_tokens, request.max_tokens / 2);
-        if (!planner.max_tokens || planner.prompt.size() + planner.max_tokens > context) return single(request, nullptr);
+        // Force greedy sampling for the planner so outline structure is deterministic.
+        planner.sampling.temperature = 0.0;
+        planner.sampling.top_p = 1.0;
+        // Cap planner tokens at min(128, max_tokens / 4) with a floor of 48 (bounded by caller cap and max_tokens / 2).
+        const auto scaled_cap = std::clamp<std::uint32_t>(request.max_tokens / 4U, 48U, 128U);
+        planner.max_tokens = std::min({planner_max_tokens, scaled_cap, request.max_tokens / 2U});
+        if (!planner.max_tokens || planner.prompt.size() + planner.max_tokens > context)
+            return single(request, nullptr, "planner_context");
         Ids outline;
-        single(planner, &outline);
+        const auto planner_start = std::chrono::steady_clock::now();
+        planner_ran = true;
+        try {
+            single(planner, &outline);
+        } catch (const QueueUnavailableError&) {
+            throw;
+        } catch (const std::exception&) {
+            planner_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - planner_start).count();
+            children.tickets.clear();
+            if (parent.cancelled()) return;
+            return single(request, nullptr, "planner_error");
+        }
+        planner_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - planner_start).count();
         if (parent.cancelled()) return;
         const auto stop = [&](auto id) {
             return std::find(request.stop_tokens.begin(), request.stop_tokens.end(), id) != request.stop_tokens.end();
         };
         const auto spent = outline.size();
+        if (spent == 0) return single(request, nullptr, "planner_empty");
         if (!outline.empty() && stop(outline.back())) outline.pop_back();
         Ids thought;
         if (!reasoning_end.empty()) {
             const auto marker = tokenizer.find(reasoning_end);
             const auto it = std::find(outline.begin(), outline.end(), marker);
-            if (it == outline.end() || marker >= tokenizer.vocab_size()) return single(request, nullptr);
+            if (it == outline.end() || marker >= tokenizer.vocab_size())
+                return single(request, nullptr, "planner_no_reasoning_end");
             thought.assign(outline.begin(), it + 1);
             outline.erase(outline.begin(), it + 1);
         }
-        const auto titles = parse_outline(tokenizer.decode(outline, true));
-        if (titles.empty() || titles.size() > k || spent + titles.size() > request.max_tokens)
-            return single(request, nullptr);
+        if (outline.empty()) return single(request, nullptr, "planner_empty");
+        auto titles = parse_outline(tokenizer.decode(outline, true), k);
+        if (titles.empty()) return single(request, nullptr, "planner_parse_failed");
+        if (spent + titles.size() > request.max_tokens)
+            return single(request, nullptr, "budget");
+        const auto budget = request.max_tokens - static_cast<std::uint32_t>(spent);
+        const auto max_fit = budget / kMinSectionTokens;
+        if (max_fit < 2) return single(request, nullptr, "budget");
+        if (titles.size() > max_fit) titles.resize(max_fit);
+        if (titles.size() > k) titles.resize(k);
 
         Ids prefix = std::move(planner.prompt);
         prefix.insert(prefix.end(), thought.begin(), thought.end());
-        if (thought.empty()) prefix.insert(prefix.end(), outline.begin(), outline.end());
+        prefix.insert(prefix.end(), outline.begin(), outline.end());
         session::ParallelJob plan;
         plan.request_id = request_id.empty() ? "skeleton" : request_id;
         plan.prefix = reference(prefix);
         const auto count = static_cast<std::uint32_t>(titles.size());
-        const auto budget = request.max_tokens - static_cast<std::uint32_t>(spent);
         plan.policy = {budget, count};
         for (std::uint32_t i = 0; i < count; ++i) {
             auto id = std::to_string(i + 1);
             auto suffix = tokenizer.encode("\nWrite only section " + id + " (" + titles[i] +
                 "), starting with a newline and its heading. Answer directly without further reasoning.\n", false);
             const auto limit = budget / count + (i < budget % count ? 1U : 0U);
-            if (suffix.empty() || prefix.size() + suffix.size() + limit > context) return single(request, nullptr);
+            if (suffix.empty() || prefix.size() + suffix.size() + limit > context)
+                return single(request, nullptr, "section_context");
             plan.points.push_back({id, {titles[i], 1, limit, {}}, reference(suffix)});
             plan.merge.point_order.push_back(id);
         }
@@ -209,12 +315,15 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
             branches.push_back(std::move(child));
         }
         if (parent.cancelled()) return;
+        std::vector<GenerationJob> branch_jobs = branches;
         children.tickets = queue.submit_group(std::move(branches));
-        if (children.tickets.empty()) return single(request, nullptr);
+        if (children.tickets.empty()) return single(request, nullptr, "group_submit_failed");
         if (!thought.empty() && !emit(thought)) return;
         OrderedBranchStreamer stream(count, emit);
         stats.prompt_tokens = request.prompt.size();
         stats.finish = "stop";
+        std::vector<bool> retried(count, false);
+        std::vector<bool> emitted(count, false);
         for (auto left = count; left && !parent.cancelled();) {
             bool waited = false;
             for (std::size_t i = 0; i < count; ++i) {
@@ -223,8 +332,24 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                 bool done = false;
                 auto ids = ticket->wait(waited ? 0ms : 5ms, done);
                 waited = true;
-                if (done && !ticket->error().empty()) throw std::runtime_error(ticket->error());
+                if (parent.cancelled()) return;
+                if (done && !ticket->error().empty()) {
+                    if (!retried[i] && !emitted[i] && ids.empty()) {
+                        retried[i] = true;
+                        auto retry_job = branch_jobs[i];
+                        if (retry_job.sampling.history) {
+                            retry_job.sampling.history = retry_job.sampling.history->fresh(retry_job.max_tokens);
+                            if (!thought.empty()) retry_job.sampling.history->commit(thought.back());
+                        }
+                        auto replacement = queue.submit(std::move(retry_job));
+                        if (!replacement) throw QueueUnavailableError(queue.draining());
+                        ticket = std::move(replacement);
+                        continue;
+                    }
+                    throw std::runtime_error(ticket->error());
+                }
                 ids.erase(std::find_if(ids.begin(), ids.end(), stop), ids.end());
+                if (!ids.empty()) emitted[i] = true;
                 if (!stream.push(i, ids, done)) return;
                 if (done) {
                     const auto child = ticket->stats();
@@ -236,11 +361,13 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                 }
             }
         }
+        stats.cached_tokens = std::min(stats.cached_tokens, stats.prompt_tokens);
         const auto end = std::chrono::steady_clock::now();
         if (stats.generated_tokens)
             stats.decode_ms = std::chrono::duration<double, std::milli>(end - first_emit).count();
         const auto seconds = std::chrono::duration<double>(end - start).count();
         stats.engine_extra.emplace_back("skeleton_branches", std::to_string(count));
+        stats.engine_extra.emplace_back("skeleton_planner_ms", std::to_string(planner_ms));
         stats.engine_extra.emplace_back("effective_wall_tps",
             std::to_string(seconds > 0 ? static_cast<double>(stats.generated_tokens) / seconds : 0.0));
     };
@@ -248,6 +375,10 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         execute();
         if (parent.cancelled()) stats.finish = "cancelled";
         parent.finish(std::move(stats));
+    } catch (const QueueUnavailableError& e) {
+        stats.error_status = e.status;
+        stats.error_code = e.code;
+        parent.finish(std::move(stats), e.what());
     } catch (const std::exception& e) {
         parent.finish(std::move(stats), e.what());
     }

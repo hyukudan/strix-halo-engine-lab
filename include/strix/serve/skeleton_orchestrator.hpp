@@ -33,8 +33,10 @@ struct SkeletonOrchestrator {
     // Written by the worker before parent.finish(). The caller reads only after draining.
     std::shared_ptr<SamplingHistory>* published_history = nullptr;
     std::uint32_t planner_max_tokens = 512;
+    static constexpr std::uint32_t kDefaultMaxSections = 8;
+    static constexpr std::uint32_t kMinSectionTokens = 128;
     static bool should_parallelize(SkeletonMode mode, std::string_view prompt, std::uint32_t budget);
-    static std::vector<std::string> parse_outline(std::string_view text);
+    static std::vector<std::string> parse_outline(std::string_view text, std::size_t max_sections = kDefaultMaxSections);
     // Runs outside the engine owner thread. The caller owns and drains the parent ticket.
     void run(const GenerationJob& request, GenerationTicket& parent, std::string request_id) const;
 };

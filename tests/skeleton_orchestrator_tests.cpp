@@ -1,5 +1,6 @@
 #include "strix/serve/skeleton_orchestrator.hpp"
 
+#include <algorithm>
 #include <iostream>
 #include <thread>
 
@@ -7,8 +8,13 @@ using namespace strix::serve;
 using namespace std::chrono_literals;
 namespace {
 using Ids = std::vector<std::uint32_t>;
-void check(bool ok) {
-    if (!ok) throw std::runtime_error("skeleton test failed");
+void check(bool ok, const char* msg = "skeleton test failed") {
+    if (!ok) { std::cerr << "FAIL: " << msg << "\n"; throw std::runtime_error(msg); }
+}
+std::string extra_value(const GenerationStats& stats, std::string_view key) {
+    const auto it = std::find_if(stats.engine_extra.begin(), stats.engine_extra.end(),
+        [key](const auto& field) { return field.first == key; });
+    return it == stats.engine_extra.end() ? std::string{} : it->second;
 }
 struct Bytes final : ApiTokenizer {
     Ids encode(std::string_view s, bool) const override { return {s.begin(), s.end()}; }
@@ -17,22 +23,30 @@ struct Bytes final : ApiTokenizer {
     std::size_t vocab_size() const override { return 256; }
     std::uint32_t find(std::string_view) const override { return '!'; }
 };
-void cycle(unsigned k, bool cancel, unsigned cap = 512) {
+void cycle(unsigned k, bool cancel, unsigned cap = 512, unsigned req_max = 1200) {
     GenerationQueue queue;
     Bytes tokenizer;
     GenerationTicket parent;
     GenerationJob request;
     request.prompt = {'Q'};
-    request.max_tokens = 512;
+    request.max_tokens = req_max;
     request.stop_tokens = {0};
-    SkeletonOrchestrator runner{queue, tokenizer, 1024, 16, "!"};
+    request.sampling.temperature = 0.7;
+    request.sampling.top_p = 0.9;
+    SkeletonOrchestrator runner{queue, tokenizer, 4096, 16, "!"};
     runner.planner_max_tokens = cap;
     std::jthread worker([&] { runner.run(request, parent, "test"); });
     auto plan = queue.take(true).value();
+    // B2: planner must always run greedy.
+    check(plan.job.sampling.temperature == 0.0 && plan.job.sampling.top_p == 1.0, "planner must be greedy");
+    // B11: planner cap = min(cap, clamp(max_tokens / 4, 48, 128), max_tokens / 2).
+    const auto expected_cap = std::min({cap, std::clamp<unsigned>(req_max / 4U, 48U, 128U), req_max / 2U});
+    check(plan.job.max_tokens == expected_cap, "unexpected planner max_tokens cap");
     std::string outline = "T!";
-    for (unsigned i = 0; i < k; ++i) outline += std::to_string(i + 1) + ". topic" + std::to_string(i) + "\n";
+    std::string body;
+    for (unsigned i = 0; i < k; ++i) body += std::to_string(i + 1) + ". topic" + std::to_string(i) + "\n";
+    outline += body;
     if (cap == 1) outline += "2. second\n";
-    check(plan.job.max_tokens == std::min(cap, 256U));
     outline.resize(std::min<std::size_t>(outline.size(), plan.job.max_tokens));
     plan.job.on_tokens(tokenizer.encode(outline, false));
     GenerationStats part;
@@ -43,17 +57,23 @@ void cycle(unsigned k, bool cancel, unsigned cap = 512) {
     part.proposed = 6;
     part.accepted = 5;
     queue.finish(plan, part);
+    const unsigned expected_branches = (k == 1) ? 1U : std::min(k, SkeletonOrchestrator::kDefaultMaxSections);
     std::vector<TakenJob> jobs;
     auto total = outline.size();
-    for (unsigned i = 0; i < k; ++i) {
+    for (unsigned i = 0; i < expected_branches; ++i) {
         auto& job = jobs.emplace_back(queue.take(true).value()).job;
-        if (k == 1) check(job.prompt == request.prompt && !job.fork_frontier);
+        if (k == 1) check(job.prompt == request.prompt && !job.fork_frontier, "fallback must run raw prompt");
         else {
             const auto n = plan.job.prompt.size();
-            check(n > request.prompt.size() && job.fork_frontier == jobs.front().job.fork_frontier &&
-                  *job.fork_frontier == n + 2);
-            check(job.prompt.at(n) == 'T' && job.prompt.at(n + 1) == '!');
-            check(std::equal(plan.job.prompt.begin(), plan.job.prompt.end(), job.prompt.begin()));
+            check(n > request.prompt.size() && job.fork_frontier == jobs.front().job.fork_frontier, "fork_frontier mismatch");
+            // B4: sections always see thought AND full outline.
+            const auto outline_bytes = outline.size() - 2;
+            check(*job.fork_frontier == n + 2 + outline_bytes, "fork_frontier must include full outline");
+            check(job.prompt.at(n) == 'T' && job.prompt.at(n + 1) == '!', "missing thought prefix");
+            check(std::equal(outline.begin() + 2, outline.end(), job.prompt.begin() + n + 2), "missing outline in section prefix");
+            check(std::equal(plan.job.prompt.begin(), plan.job.prompt.end(), job.prompt.begin()), "missing planner prompt");
+            // B5: minimum section budget >= 128.
+            check(job.max_tokens >= SkeletonOrchestrator::kMinSectionTokens, "section budget below minimum");
             total += job.max_tokens;
         }
     }
@@ -61,13 +81,13 @@ void cycle(unsigned k, bool cancel, unsigned cap = 512) {
         parent.cancel();
         worker.join();
         for (auto& job : jobs) {
-            check(job.ticket->cancelled());
+            check(job.ticket->cancelled(), "child must be cancelled");
             queue.finish(job, {});
         }
-        check(parent.stats().finish == "cancelled");
+        check(parent.stats().finish == "cancelled", "parent finish must be cancelled");
         return;
     }
-    for (auto i = k; i > 0; --i) {
+    for (auto i = expected_branches; i > 0; --i) {
         auto& job = jobs[i - 1];
         job.job.on_tokens(Ids{i, 0});
         queue.finish(job, part);
@@ -75,17 +95,122 @@ void cycle(unsigned k, bool cancel, unsigned cap = 512) {
     worker.join();
     bool done = false;
     auto ids = parent.wait(1ms, done);
-    check(done && parent.error().empty());
-    if (k == 1) check(ids == Ids{1, 0});
-    else {
-        check(total == request.max_tokens && ids.size() == k + 2 && ids[0] == 'T' && ids[1] == '!');
-        for (unsigned i = 0; i < k; ++i) check(ids[2 + i] == i + 1);
+    check(done && parent.error().empty(), "parent should finish cleanly");
+    if (k == 1) {
+        check(ids == Ids{1, 0}, "fallback ids mismatch");
+        check(!extra_value(parent.stats(), "skeleton_fallback_reason").empty(), "missing fallback reason");
+        check(!extra_value(parent.stats(), "skeleton_planner_ms").empty(), "missing planner_ms on fallback");
+    } else {
+        check(total == request.max_tokens && ids.size() == expected_branches + 2 && ids[0] == 'T' && ids[1] == '!', "output ids mismatch");
+        for (unsigned i = 0; i < expected_branches; ++i) check(ids[2 + i] == i + 1, "branch order mismatch");
         const auto stats = parent.stats();
-        check(stats.prefill_ms == (k + 1) * 2.5 && stats.cached_tokens == (k + 1) * 3);
-        check(stats.cycles == (k + 1) * 4 && stats.proposed == (k + 1) * 6 && stats.accepted == (k + 1) * 5);
-        check(stats.decode_ms > 0 && stats.decode_ms < part.decode_ms);
-        check(stats.engine_extra.at(0).second == std::to_string(k));
+        // B10: cached_tokens clamped to prompt_tokens (never summed above prompt_tokens).
+        check(stats.prefill_ms == (expected_branches + 1) * 2.5, "prefill_ms mismatch");
+        check(stats.cached_tokens <= stats.prompt_tokens, "cached_tokens must not exceed prompt_tokens");
+        check(stats.cycles == (expected_branches + 1) * 4 && stats.proposed == (expected_branches + 1) * 6 && stats.accepted == (expected_branches + 1) * 5, "spec stats mismatch");
+        check(stats.decode_ms > 0 && stats.decode_ms < part.decode_ms, "decode_ms mismatch");
+        check(extra_value(stats, "skeleton_branches") == std::to_string(expected_branches), "skeleton_branches mismatch");
+        check(!extra_value(stats, "skeleton_planner_ms").empty(), "skeleton_planner_ms missing");
     }
+}
+
+void test_budget_reduction_and_fallback() {
+    GenerationQueue queue;
+    Bytes tokenizer;
+    GenerationTicket parent;
+    GenerationJob request;
+    request.prompt = {'Q'};
+    request.max_tokens = 320; // After planner spends ~30 tokens, ~290 left -> only 2 sections fit at >=128.
+    request.stop_tokens = {0};
+    SkeletonOrchestrator runner{queue, tokenizer, 4096, 8, ""};
+    std::jthread worker([&] { runner.run(request, parent, "budget-test"); });
+    auto plan = queue.take(true).value();
+    const std::string outline = R"(["Alpha","Beta","Gamma","Delta"])";
+    plan.job.on_tokens(tokenizer.encode(outline, false));
+    queue.finish(plan, {});
+    std::vector<TakenJob> jobs;
+    jobs.emplace_back(queue.take(true).value());
+    jobs.emplace_back(queue.take(true).value());
+    check(!queue.take(false).has_value(), "should reduce to 2 sections for budget");
+    for (unsigned i = 0; i < 2; ++i) {
+        check(jobs[i].job.max_tokens >= SkeletonOrchestrator::kMinSectionTokens, "reduced section below min budget");
+        jobs[i].job.on_tokens(Ids{static_cast<std::uint32_t>(i + 1), 0});
+        queue.finish(jobs[i], {});
+    }
+    worker.join();
+    check(parent.error().empty() && extra_value(parent.stats(), "skeleton_branches") == "2", "expected 2 reduced branches");
+}
+
+void test_section_retry_once() {
+    GenerationQueue queue;
+    Bytes tokenizer;
+    GenerationTicket parent;
+    GenerationJob request;
+    request.prompt = {'Q'};
+    request.max_tokens = 512;
+    request.stop_tokens = {0};
+    SkeletonOrchestrator runner{queue, tokenizer, 4096, 4, ""};
+    std::jthread worker([&] { runner.run(request, parent, "retry-test"); });
+    auto plan = queue.take(true).value();
+    plan.job.on_tokens(tokenizer.encode(R"(["One","Two"])", false));
+    queue.finish(plan, {});
+    auto b0 = queue.take(true).value();
+    auto b1 = queue.take(true).value();
+    // Fail branch 0 once with no emitted tokens -> orchestrator should retry it once.
+    queue.finish(b0, {}, "transient failure");
+    auto b0_retry = queue.take(true).value();
+    b0_retry.job.on_tokens(Ids{'A', 0});
+    queue.finish(b0_retry, {});
+    b1.job.on_tokens(Ids{'B', 0});
+    queue.finish(b1, {});
+    worker.join();
+    bool done = false;
+    auto ids = parent.wait(1ms, done);
+    check(done && parent.error().empty() && ids == Ids{'A', 'B'}, "single retry should succeed");
+}
+
+void test_section_retry_exhausted() {
+    GenerationQueue queue;
+    Bytes tokenizer;
+    GenerationTicket parent;
+    GenerationJob request;
+    request.prompt = {'Q'};
+    request.max_tokens = 512;
+    request.stop_tokens = {0};
+    SkeletonOrchestrator runner{queue, tokenizer, 4096, 4, ""};
+    std::jthread worker([&] { runner.run(request, parent, "retry-fail"); });
+    auto plan = queue.take(true).value();
+    plan.job.on_tokens(tokenizer.encode(R"(["One","Two"])", false));
+    queue.finish(plan, {});
+    auto b0 = queue.take(true).value();
+    auto b1 = queue.take(true).value();
+    queue.finish(b0, {}, "first failure");
+    auto b0_retry = queue.take(true).value();
+    queue.finish(b0_retry, {}, "second failure");
+    worker.join();
+    queue.finish(b1, {});
+    check(parent.error() == "second failure", "second failure should fail parent");
+}
+
+void test_overload_status() {
+    GenerationQueue queue;
+    queue.begin_drain();
+    Bytes tokenizer;
+    GenerationTicket parent;
+    GenerationJob request;
+    request.prompt = {'Q'};
+    request.max_tokens = 512;
+    SkeletonOrchestrator runner{queue, tokenizer, 4096, 4, ""};
+    runner.run(request, parent, "drain-test");
+    check(parent.stats().error_status == 503, "draining queue must return 503");
+
+    GenerationQueue full(1);
+    check(full.submit(request) != nullptr, "fill bounded queue");
+    GenerationTicket parent2;
+    SkeletonOrchestrator runner2{full, tokenizer, 4096, 4, ""};
+    runner2.run(request, parent2, "full-test");
+    check(parent2.stats().error_status == 429, "full queue must return 429");
+    full.shutdown();
 }
 } // namespace
 
@@ -93,6 +218,12 @@ int main() {
     using S = SkeletonOrchestrator;
     check(S::parse_outline(R"({"points":[{"title":"a"},{"title":"b"}]})").size() == 2);
     check(S::parse_outline(R"(["a","b"])").size() == 2);
+    check(S::parse_outline("```json\n[\"a\",\"b\"]\n```").size() == 2, "markdown fence parse");
+    check(S::parse_outline("Sure, here is the outline:\n[\"a\",\"b\",\"c\"]\nDone.").size() == 3, "prose-wrapped JSON");
+    check(S::parse_outline("- first\n- second\n* third").size() == 3, "bullet list parse");
+    check(S::parse_outline("**1.** Alpha\n**2.** Beta\n**3**. Gamma").size() == 3, "bold numbered parse");
+    // Excess titles trimmed to max_sections (default 8) instead of returning empty.
+    check(S::parse_outline(R"(["1","2","3","4","5","6","7","8","9","10"])").size() == 8, "trim to default 8");
     check(S::parse_outline("1. a\n2) a").empty() && S::parse_outline("[bad").empty());
     check(!S::should_parallelize(SkeletonMode::off, "compare", 512));
     check(S::should_parallelize(SkeletonMode::automatic, "Compare 4 countries", 512));
@@ -113,8 +244,12 @@ int main() {
     bounded.shutdown();
     cycle(1, false);
     cycle(1, false, 1); // No room for the reasoning end marker.
-    cycle(16, false);
+    cycle(16, false);   // Trimmed to default max 8 sections.
     for (unsigned k = 4; k <= 8; ++k) cycle(k, false);
     cycle(4, true);
+    test_budget_reduction_and_fallback();
+    test_section_retry_once();
+    test_section_retry_exhausted();
+    test_overload_status();
     std::cout << "PASS skeleton\n";
 }
