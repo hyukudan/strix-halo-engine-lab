@@ -302,6 +302,7 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_SERVE_LAZY_CONTEXT_DRAFT` | shared cohort | on | Build the context drafter's prompt index at its first round. A greedy request capped at one output skips its draft scratch. Set to `0` before startup to prepare both at admission. |
 | `STRIX_PREFIX_CACHE_DISK` | qwen | ON: joining wherever the prefix cache... | [certified-restart-and-in-flight-joining](engine/serving/prefix-state-cache.md#certified-restart-and-in-flight-joining) |
 | `STRIX_PREFIX_CACHE_DURABLE` | qwen | ON: joining wherever the prefix cache... | [certified-restart-and-in-flight-joining](engine/serving/prefix-state-cache.md#certified-restart-and-in-flight-joining) |
+| `STRIX_PREFIX_CACHE_FAIR_EVICT` | shared session | off (`0`, strict flag) | `1` selects fair retention (`PrefixCacheRetention::fair`) instead of LRU in `make_cache_owner()` (`src/session/prefix_cache.cpp`). |
 | `STRIX_PREFIX_CACHE_INFLIGHT` | qwen | ON: joining wherever the prefix cache... | [certified-restart-and-in-flight-joining](engine/serving/prefix-state-cache.md#certified-restart-and-in-flight-joining) |
 | `STRIX_PREFIX_CACHE_RETENTION` | qwen | ON on the qualified single tiled-MTP ... | [prefix-retention-policy](engine/serving/prefix-state-cache.md#prefix-retention-policy) |
 | `STRIX_PREFIX_CACHE_STAGING_BYTES` | qwen | ON on the qualified single tiled-MTP ... | [certified-mtp-subset](engine/serving/prefix-state-cache.md#certified-mtp-subset) |
@@ -488,6 +489,10 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | Toggle | Engine | Default | Details |
 |---|---|---|---|
 | `STRIX_DIST_ASYNC_START` | glm | 2 / 1 | [prefill-pipeline-and-async-exchange-start](optimizations.md#prefill-pipeline-and-async-exchange-start) |
+| `STRIX_DIST_GPU_PREFLIGHT_MS` | pair transport | `0` (range `0..60000` ms) | `0` skips hot-path ConfigFS `gpu_direct` re-reads after setup (re-verifies on ioctl error or recovery); `> 0` opts into periodic ConfigFS re-checks every N ms (`src/dist_gpu_direct_setup.cpp`). |
+| `STRIX_DIST_ROUTE` | pair transport | `table` | Size-router mode for device exchanges: `table` (measured default), `gpu_table` (lockstep GPU-direct routes), `gpu`, `host`, `auto`, `auto_loaded`, or an explicit table string ([transport-routing.md](coord/transport-routing.md)). |
+| `STRIX_DIST_ROUTE_HOST_MAX_BYTES` | pair transport | `65536` (range `0..1048576`) | Upper bound of the small-message host band when `STRIX_DIST_ROUTE=table` and host streams exist; `0` routes decode messages `<= 64 KiB` straight to GPU-direct (`include/strix/dist/transport_spec.hpp`). |
+| `STRIX_DIST_ROUTE_LARGE` | pair transport | `host` (`host\|gpu\|mix`) | Large-message (`> 1 MiB`) path when `STRIX_DIST_ROUTE=table` and host streams exist: `host` (host up to `max_bytes`, mix beyond), `gpu` (all rings GPU-direct), or `mix` (35% host + all rings) (`include/strix/dist/transport_spec.hpp`). |
 | `STRIX_DIST_CRC_DEFER` | deepseek | auto | [ds-ready](optimizations.md#ds-ready) |
 | `STRIX_DIST_CRC_PARALLEL` | deepseek, glm, minimax | auto | [ds-ready](optimizations.md#ds-ready) |
 | `STRIX_DIST_HOST_CHUNK_BYTES` | deepseek, glm, minimax | auto | [ds-ready](optimizations.md#ds-ready) |
@@ -591,6 +596,11 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_DS41_TRELLIS_ROW_VIEWS` | deepseek | on | [ds-exact-decode-launches](optimizations.md#ds-exact-decode-launches) |
 | `STRIX_DS41_TRELLIS_SITES` | deepseek | auto | [ds-packs-trellis](optimizations.md#ds-packs-trellis) |
 | `STRIX_EAGER_CODE_LOAD` | qwen | ON | [eager-code-object-loading](optimizations.md#eager-code-object-loading) |
+| `STRIX_F422_TS_T1_OVERLAP` | nemochonk (CUDA) | on (`1`, strict flag) | TierStream T1 overlap when built with `STRIX_ROW_TIERSTREAM`; `0` disables overlap (`src/models/nemochonk/flash_fast_cuda.cuh`). |
+| `STRIX_FORWARD_GRAPH_UMA_ZERO_COPY` | shared serve (HIP UMA) | on (`1`, exact flag) | Enables UMA zero-copy graph input staging on integrated HIP devices (discrete GPUs and CUDA always keep separate pinned host + device staging); `0` disables (`include/strix/serve/forward_graphs.hpp`). |
+| `STRIX_HY4_SCREENED_LM_HEAD` | hy4 (HIP) | off (`0`, strict flag) | Opt-in EXACT Cauchy-Schwarz screened greedy LM head (`src/hy4/hip/hy4_hip_forward.hip`). |
+| `STRIX_MUSE_KV4_PACK` | muse_glimmer | off (`0`, strict flag) | Opt-in 4-bit KV cache packing when `nvfp4` is not active (`src/models/muse_glimmer/reference.cu`). |
+| `STRIX_SERIAL_GRAPH_UMA_ZERO_COPY` | qwen (HIP UMA) | on (`1`, exact flag) | Uses mapped coherent UMA zero-copy auxiliary allocation for whole-graph execution on integrated `gfx1151` devices; `0` forces separate device `hipMalloc` (`src/hip_serial_graph.hip`). |
 | `STRIX_EMBED_BUILD_INFO` | qwen | ON | [configured-build-evidence](operations/startup-preflight.md#configured-build-evidence) |
 | `STRIX_GLM_ATTN` | glm | fast | [glm-attn-fast](optimizations.md#glm-attn-fast) |
 | `STRIX_GLM_BASELINE` | glm | fast path | [glm-identity](optimizations.md#glm-identity) |
