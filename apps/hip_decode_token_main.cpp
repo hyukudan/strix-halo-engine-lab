@@ -6073,6 +6073,9 @@ static int run_decode_entry(
         // session over the same loaded model; one receipt per request.
         const auto fresh_session = session;
         auto request_options = options;
+        if (options.http_auto_calibration)
+            std::cerr << "strix-mtp-calibration/v1 source=auto tokens=" << options.tokens.size()
+                      << " rows=" << strix::decode_cli::mtp_calibration_rows(options) << '\n';
         if (!options.mtp_bundle_path.empty()) {
             strix::decode_cli::with_mtp_bundle_golden_errors([&] {
                 const auto identity=strix::decode_cli::mtp_bundle_golden_identity(options,model);

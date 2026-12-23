@@ -150,9 +150,9 @@ Options parse_options(
         speculation.baseline=baseline;
         speculation.explicit_speculation=explicit_mtp || !bundle.empty();
         // 16 calibration rows and the first generated row need 17 prompt tokens. The HTTP server's command line
-        // carries the calibration prompt as its leading ids (or --prompt-ids FILE); its other options do not own
-        // the route, because the server always runs the tiled MTP route and takes the same drafter as the CLI.
-        speculation.explicit_route=!yarn && (http_serve ? ((leading_tokens<17U && !prompt_ids_file) || generate<1U)
+        // may carry the calibration prompt as its leading ids or --prompt-ids FILE; when neither is supplied, HTTP
+        // MTP synthesizes a deterministic calibration sequence automatically (explicit <17 ids still own the route).
+        speculation.explicit_route=!yarn && (http_serve ? (leading_tokens>0U && leading_tokens<17U && !prompt_ids_file)
             : (!plain || prompt_tokens<17U || generate<2U));
         const bool bundle_explicit=!bundle.empty();
         const std::string discovered=std::string(argv[1])+".mtp-bundle.json";
@@ -1857,6 +1857,7 @@ Options parse_options(
 
     // Baseline keeps the same semantic validators as historical argv resolution.
     validate_model_copy_cli(options);
+    apply_http_mtp_auto_calibration(options);
     if (!options.print_model_graph && !options.print_plan && options.tokens.empty() && options.serving_prefix_files.empty() &&
         !(options.http_serve && serial_pair_http(options)) && !serial_moe_http(options) &&
         options.reference_path.empty()) {

@@ -840,6 +840,7 @@ struct Options {
     // OpenAI/Anthropic-compatible requests until SIGINT/SIGTERM. The command-line prompt is the
     // calibration prompt only. Port 0 binds any free port (printed on stderr).
     bool http_serve = false;
+    bool http_auto_calibration = false;
     bool http_constraints = true;
     bool http_selection_mtp = true;
     bool http_selection_fast = true;
@@ -1790,6 +1791,23 @@ inline void bind_moe_expansion(Options& o, const ModelContract& model) {
 [[nodiscard]] inline std::uint32_t mtp_calibration_rows(const Options& o) noexcept {
     return o.mtp.calibration_rows ? o.mtp.calibration_rows : 8U;
 }
+// Deterministic fallback calibration tokens when --http-serve runs MTP without
+// --prompt-ids or positional token IDs. All IDs stay in [1, 127] (ordinary ASCII
+// tokens valid in every Qwen and test vocabulary, avoiding token 0 and high
+// special IDs) with deterministic mixing so MoE routers see varied inputs.
+[[nodiscard]] inline std::vector<std::uint32_t> default_http_mtp_calibration_tokens(
+    std::uint32_t calibration_rows) {
+    const std::size_t count = static_cast<std::size_t>(calibration_rows) + 1U;
+    std::vector<std::uint32_t> ids;
+    ids.reserve(count);
+    constexpr std::uint64_t kSpan = 127U;
+    std::uint64_t state = 0x9E3779B97F4A7C15ULL;
+    for (std::size_t i = 0; i < count; ++i) {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        ids.push_back(static_cast<std::uint32_t>(1U + ((state >> 33U) % kSpan)));
+    }
+    return ids;
+}
 
 [[nodiscard]] inline bool prefix_state_cache_requested(const Options& o) noexcept {
     return o.prefix_cache_host_bytes || !o.prefix_cache_dir.empty() || o.prefix_cache_disk_bytes_explicit ||
@@ -2001,6 +2019,21 @@ inline std::string http_batch_incompatibility(const Options& o) {
 // The serial target-only pair HTTP executors: one fresh greedy request at a time, rank 0 owns the listener.
 [[nodiscard]] inline bool serial_pair_http(const Options& o) {
     return resident_pair_requested(o) || disaggregate_http_requested(o);
+}
+
+// Populate deterministic startup calibration tokens (and a minimal positive
+// startup budget if --generate was omitted) when --http-serve runs MTP without
+// explicit --prompt-ids or positional token IDs. Explicit tokens are untouched.
+inline void apply_http_mtp_auto_calibration(Options& options) {
+    if (!options.http_serve || !options.mtp.enabled || serial_pair_http(options) || serial_moe_http(options) ||
+        options.print_model_graph || options.print_plan || !options.reference_path.empty() ||
+        !options.serving_prefix_files.empty())
+        return;
+    if (options.tokens.empty()) {
+        options.tokens = default_http_mtp_calibration_tokens(mtp_calibration_rows(options));
+        options.http_auto_calibration = true;
+    }
+    if (options.generate_tokens == 0U) options.generate_tokens = 1U;
 }
 
 // Why the HTTP disaggregate executor cannot serve this launch ("" when it can). The pair-mode decision carries it as
