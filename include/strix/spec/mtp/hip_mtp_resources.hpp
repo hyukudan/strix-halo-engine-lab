@@ -68,6 +68,9 @@ struct MtpNativeContext {
     // Stage gate of an armed draft chain (HipMtpDraftHead::armed_halt): every draft-step kernel exits at entry
     // once the word is non-zero. nullptr outside an armed chain step: the stages run ungated.
     const std::uint32_t* halt=nullptr;
+    // Optional device-side position pointer for HipMtpWindowGraph capture/replay across advancing positions.
+    // nullptr outside fixed-chain graph capture: kernels use scalar `position` as before.
+    const std::uint64_t* device_position=nullptr;
 };
 // Independent proposal allocations; no SerialSessionContext or target state
 // identity is synthesized. One caller owns progress and keeps metadata stable.
