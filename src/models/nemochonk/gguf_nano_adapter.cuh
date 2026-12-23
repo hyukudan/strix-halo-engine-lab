@@ -9942,6 +9942,11 @@ using Ep2Factory = std::function<Ep2Hooks(unsigned rank, unsigned world, const s
                                           unsigned timeout_s, std::size_t width)>;
 #endif
 
+inline bool wmma_decode_enabled() {
+    static const bool enabled = strix::envcfg::flag("STRIX_NANO_WMMA_DECODE", false);
+    return enabled;
+}
+
 inline bool dense_iu4a4_enabled() {
     static const bool enabled = []() -> bool {
         const char *raw = strix::envcfg::text("STRIX_NANO_DENSE_IU4A4");
@@ -10603,6 +10608,19 @@ struct NanoRunner {
         pf.attn_out = std::make_unique<gpu::Buffer<float>>(T * local_attn_heads * cfg.head_dim);
         pf.idx_k = std::make_unique<gpu::Buffer<float>>(T * cfg.idx_dim);
 #ifdef __HIPCC__
+        if (wmma_decode_enabled()) {
+            const size_t max_k = std::max<size_t>({
+                H,
+                size_t(local_dinter),
+                size_t(local_shexp_inter),
+                size_t(cfg.latent),
+                size_t(local_gdp_heads) * 64U,
+                size_t(local_attn_heads) * cfg.head_dim,
+            });
+            const size_t x16_need = T * max_k;
+            if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < x16_need)
+                pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(x16_need);
+        }
         if (split_kv_enabled && cfg.head_dim == strix::hip::core::attn_splitkv::kHeadDim) {
             const unsigned t_sk = std::min<unsigned>(max_t, 16U);
             const size_t n_ml = size_t(t_sk) * local_attn_heads * strix::hip::core::attn_splitkv::kDefaultSplits;
@@ -10932,6 +10950,22 @@ struct NanoRunner {
                             bool reuse_x_bf16 = false) {
         GgmlType type{};
         const void *w = st.mat_ptr(name, type);
+#ifdef __HIPCC__
+        // F1: Opt-in in-LDS W4A16 WMMA decode for IU4_G64_SOA when BM in [6..15] (e.g. C=8, T=9..15).
+        // Avoids the scalar FP32 fallback that reloads X for every weight word (~133 GB cache traffic at C=8).
+        if (wmma_decode_enabled() && type == GgmlType::IU4_G64_SOA &&
+            flash_w4a16::use_wmma_decode(T) && T < 16U &&
+            (k % 128U) == 0U && (rows % 16U) == 0U &&
+            pf.hip_x16_tmp && pf.hip_x16_tmp->n >= size_t(T) * k) {
+            const auto *bytes = static_cast<const std::uint8_t *>(w);
+            flash_w4a16::RmIu4View v{
+                bytes,
+                reinterpret_cast<const std::uint16_t *>(bytes + (size_t(rows) * k) / 2U),
+                X, Y, k, rows, rows, T, rows, 0U, 0U};
+            flash_w4a16::enqueue_rm_iu4_decode_wmma(v, pf.hip_x16_tmp->p, stream, clamp);
+            return;
+        }
+#endif
 #ifdef STRIX_NANO_HAS_BLAS
         if (T > 8
 #ifndef __HIPCC__
