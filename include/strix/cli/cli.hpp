@@ -14,7 +14,7 @@
 
 namespace strix::cli {
 
-enum class Verb { help, version, doctor, support, devices, models, inspect, plan, run, serve };
+enum class Verb { help, version, doctor, support, devices, models, inspect, plan, pull, run, serve };
 
 struct Request {
     Verb verb = Verb::help;
@@ -49,6 +49,9 @@ struct Request {
     // `--vision FILE` option (to strix-serve as the shell option); an engine without image input refuses it by name.
     std::string vision = {};
     profile::moe_expansion::Request moe_expansion{};
+    std::string pull_profile;
+    std::string store_dir;
+    std::string catalog;
 };
 
 enum class Platform { linux_host, windows_host, macos_host, other };
