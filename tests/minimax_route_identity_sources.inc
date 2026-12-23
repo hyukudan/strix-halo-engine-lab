@@ -519,7 +519,7 @@
 {"src/xport/framed_exchange.hpp", 0xdbb896d8223a1c6bULL},
 {"src/xport/half_sum_wire.hpp", 0x9fcc0ec2756b5ad5ULL},
 {"src/xport/hip_bulk_channel.hpp", 0xa37b202e4f1e8bf2ULL},
-{"src/xport/hip_bulk_channel_impl.hpp", 0x2006b31cabeafdfaULL},
+{"src/xport/hip_bulk_channel_impl.hpp", 0x111d1a1dcce1528dULL},
 {"src/xport/hip_channel_runtime.hpp", 0x59fc216891ea1d95ULL},
 {"src/xport/hip_pipe_staging.hpp", 0xfabd79f94296eabcULL},
 {"src/xport/hip_state_staging.hpp", 0xd4194a66a242801cULL},

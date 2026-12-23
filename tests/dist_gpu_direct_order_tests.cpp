@@ -27,12 +27,14 @@ struct Script {
     unsigned tx_submits = 0, rx_retires = 0;
     std::atomic<unsigned> queries{0}, caller_queries{0};
     std::atomic<bool> witnessed{false}, hold{false}, unexpected_query{false};
-    bool tx_first = true, on_receive = false, fault = false, stall = false;
+    bool tx_first = true, on_receive = false, fault = false, stall = false, complete_tx = true;
     bool hold_first_scatter = false;
     std::uint64_t* produced = nullptr;
     unsigned depth = 2, recorded = 0, epoch_loads = 0;
+    unsigned fused_blocks_per_mp = 4, last_fused_limit = 0;
     bool coherent = false;
     bool unsafe_tx = false;
+    std::array<std::weak_ptr<void>, 3> pool_lifetimes;
     std::array<std::vector<std::byte>, 6> arenas;
     GpuDirectOptions options{1, 2};
     std::uint64_t flag() const {
@@ -65,14 +67,14 @@ struct Script {
             ++tx_submits;
             tx_bytes[ring] = op.prep.operation.payload_bytes;
             unsafe_tx |= !witnessed.load();
-            if (tx_first) side.complete(op, false);
+            if (tx_first && complete_tx) side.complete(op, false);
             if (!stall && !on_receive) {
                 for (auto& [key, rx] : side.ops) {
                     if (rx.prep.operation.direction == SGU_DIRECTION_RX && rx.prep.operation.sequence == action.sequence)
                         side.complete(rx, fault);
                 }
             }
-            if (!tx_first) side.complete(op, false);
+            if (!tx_first && complete_tx) side.complete(op, false);
         }
         return result;
     }
@@ -111,7 +113,9 @@ std::unique_ptr<GpuDirectLinks> Script::open(unsigned rings, std::chrono::millis
         tx.resize(ring_frames * SGU_FRAME_BYTES);
         rx.resize(tx.size());
         endpoint.expected.depth = depth;
-        links.push_back({std::to_string(j), endpoint.io, endpoint.expected, {tx.data(), rx.data(), Endpoint::pool(), coherent}});
+        auto pool = Endpoint::pool();
+        pool_lifetimes[j] = pool.lifetime;
+        links.push_back({std::to_string(j), endpoint.io, endpoint.expected, {tx.data(), rx.data(), std::move(pool), coherent}});
         links.back().cable = j % 2U + 1U;
     }
     options.timeout = timeout;
@@ -389,15 +393,65 @@ void replay() {
     direct->quiesce(nullptr);
     require(script.queries == 2 && direct->stats().exchanges == 18 && script.flag() == 18, "eager after replay");
     require(!graph->prepare_replay(round, messages), "a recording was replayed on another ring phase");
+    require(script.last_fused_limit == 0U, "fused pair off passed nonzero limit");
+}
+
+void fused_limit_occupancy() {
+    StubStream stream;
+    static std::uint64_t data[1024];
+    for (const unsigned per_mp : {8U, 0U}) {
+        ::setenv("STRIX_DIST_GPU_FUSED_PAIR", "1", 1);
+        Script script;
+        script.depth = 4;
+        script.coherent = true;
+        script.fused_blocks_per_mp = per_mp;
+        auto direct = script.open(1);
+        auto* graph = direct->replay(&stream);
+        require(graph != nullptr, "replay binding for fused limit");
+        DeviceReplay::Round round;
+        graph->begin_replay(round, 1U);
+        graph->record_exchange(round, data, data, sizeof data, 1U, {1, 0, 2, 0}, {});
+        // Stub hipDeviceAttributeMultiprocessorCount returns 40.
+        require(script.last_fused_limit == 40U * per_mp, "fused limit did not multiply multiprocessors by active blocks");
+        ::unsetenv("STRIX_DIST_GPU_FUSED_PAIR");
+    }
+}
+
+void dummy_failure_does_not_leak_dmabuf() {
+    ::setenv("STRIX_DIST_GPU_LAZY_TX", "1", 1);
+    ::setenv("STRIX_DIST_GPU_GAP_PREPOST", "0", 1);
+    Script script;
+    {
+        auto direct = script.open(1, 50ms);
+        // Leave lazy TX pending in slot 0 while RX completes; exchange 1 uses slot 1 and preposts exchange 2 (slot 0).
+        script.on_receive = true;
+        script.complete_tx = false;
+        direct->expect_next(128, 1);
+        exchange(*direct, 128);
+        direct->expect_next(128, 1);
+        exchange(*direct, 128);
+        // quiesce() invokes dummy() for preposted exchange 2 (slot 0); begin()->drain_tx(0) throws after hipMemsetAsync.
+        bool threw = false;
+        try {
+            direct->quiesce(nullptr);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        require(threw, "dummy begin() drain_tx failure did not throw");
+    }
+    // Teardown must NOT falsely quarantine the DMA-BUF pool when dummy() threw before scatter.
+    require(script.pool_lifetimes[0].expired(), "dummy() failure leaked DMA-BUF pool / queue");
 }
 } // namespace
 
 namespace strix::dist {
 void enqueue_direct_epoch(std::uint64_t*, const std::uint64_t*, hipStream_t) { ++::test->epoch_loads; }
+unsigned direct_replay_fused_blocks_per_mp() noexcept { return ::test ? ::test->fused_blocks_per_mp : 0U; }
 void enqueue_direct_pair(const GpuDirectParts&, const GpuDirectParts&, const void*, void*, GpuDirectIdentity, GpuDirectScratch*,
                          std::uint64_t* produced, const std::uint64_t*, GpuDirectError*, GpuReplayView, hipStream_t,
-                         const std::function<void()>& independent, unsigned int) {
+                         const std::function<void()>& independent, unsigned int fused_limit) {
     ::test->produced = produced;
+    ::test->last_fused_limit = fused_limit;
     ++::test->recorded;
     if (independent) independent();
 }
@@ -427,4 +481,6 @@ int main() {
     bootstrap_and_diagnose();
     failures();
     replay();
+    fused_limit_occupancy();
+    dummy_failure_does_not_leak_dmabuf();
 }
