@@ -234,7 +234,7 @@ void HipEngine::Impl::mtp_slot_rows(const HipEngine::MtpSlotRow* rows, unsigned 
     MtpOneLaunch one;
     bool one_launch = attn_one_launch() && n >= 2U;
     unsigned shift = 0;
-    one_launch = one_launch && slot_shift(shift);
+    one_launch = one_launch && slot_shift(n, shift);
     std::array<unsigned, kMaxRows> group_slot{};
     std::array<std::int64_t, kMaxRows> last_pos{};
     unsigned groups = 0;

@@ -148,7 +148,7 @@
 {"include/strix/session/resident_kv_pages.hpp", 0x12ca943604d5013aULL},
 {"include/strix/session/ring_plan.hpp", 0xf255978df6911ff4ULL},
 {"include/strix/session/slot_book.hpp", 0x3af256604315d815ULL},
-{"include/strix/session/slot_row_map.hpp", 0x527d79453c1606cfULL},
+{"include/strix/session/slot_row_map.hpp", 0xe4540ab4d49ecadeULL},
 {"include/strix/session/slot_rows.hpp", 0xa3173ae430c4fa56ULL},
 {"include/strix/session/speculation_default.hpp", 0x4f0f7370773bb4caULL},
 {"include/strix/session/staged_commit_counters.hpp", 0xe1dc659c0fb82acdULL},

@@ -330,8 +330,12 @@ bool HipEngine::Impl::try_screen_head(const float* normalized, unsigned rows, in
 
 void HipEngine::Impl::materialize_head(DeferredHead& d) {
     if (!d.rows) return;
-    for (unsigned r = 0; r < d.rows; r += kMaxRows)
-        linear(head, d.input + std::size_t(r) * H, d.output + std::size_t(r) * V, std::min(kMaxRows, d.rows - r), stream, wide, iu4);
+    if (opt.wide_exact) {
+        linear(head, d.input, d.output, d.rows, stream, wide, iu4);
+    } else {
+        for (unsigned r = 0; r < d.rows; r += kMaxRows)
+            linear(head, d.input + std::size_t(r) * H, d.output + std::size_t(r) * V, std::min(kMaxRows, d.rows - r), stream, wide, iu4);
+    }
     d = {};
 }
 
@@ -603,7 +607,8 @@ bool HipEngine::Impl::attention_slots_one(const Layer& y, unsigned layer, std::s
     unsigned shift = 0;
     unsigned rows = 0;
     for (const auto& item : packed) rows += item.rows;
-    if (packed.size() < 2U || packed.size() > session::kRowMapRows || rows > session::kRowMapRows || !slot_shift(shift))
+    if (packed.size() < 2U || packed.size() > session::kRowMapRows || rows > session::kRowMapRows ||
+        !slot_shift(static_cast<unsigned>(packed.size()), shift))
         return false;
     session::RowSlotMap map;
     try {
@@ -1025,8 +1030,12 @@ HipRowsOut HipEngine::Impl::run_looped(unsigned first, unsigned last, const std:
         if (!wide_diagnostic && try_screen_head(normalized, m, d_arg, pick.dev)) {
             deferred_trunk_head = {normalized, lg, m};
         } else {
-            for (unsigned r = 0; r < m; r += kMaxRows)
-                linear(head, normalized + std::size_t(r) * H, lg + std::size_t(r) * V, std::min(kMaxRows, m - r), stream, wide, iu4);
+            if (!wide_diagnostic || opt.wide_exact) {
+                linear(head, normalized, lg, m, stream, wide, iu4);
+            } else {
+                for (unsigned r = 0; r < m; r += kMaxRows)
+                    linear(head, normalized + std::size_t(r) * H, lg + std::size_t(r) * V, std::min(kMaxRows, m - r), stream, wide, iu4);
+            }
             if (wide_diagnostic)
                 STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<1, 1024, 0, stream>>>(lg + std::size_t(m - 1U) * V, V, d_arg, pick.dev));
             else
@@ -1215,8 +1224,8 @@ HipRowsOut HipEngine::Impl::run_range(unsigned first, unsigned last, const std::
     if (want != LogitRows::none) {
         const unsigned score_start = want == LogitRows::last ? n - 1U : 0U;
         const unsigned m = grouped ? static_cast<unsigned>(packed.size()) : want == LogitRows::last ? 1U : n;
-        // All rows of a wide window (quality-gate dumps): the head in 16-row slices (the arithmetic of the
-        // last-row path) into wide_logits; top = the last row's argmax.
+        // All rows of a wide window (quality-gate dumps): in FAST mode keep 16-row exact slices (the arithmetic of the
+        // last-row path); in EXACT mode and packed batches dispatch linear() directly so wide IU4 takes one Grid2 pass.
         float* lg = logits;
         const bool wide_diagnostic = packed.empty() && m > kMaxRows;
         if (wide_diagnostic) {
@@ -1237,8 +1246,12 @@ HipRowsOut HipEngine::Impl::run_range(unsigned first, unsigned last, const std::
         if (!wide_diagnostic && try_screen_head(xn, m, output, status)) {
             if (!resident) deferred_trunk_head = {xn, lg, m};
         } else {
-            for (unsigned r = 0; r < m; r += kMaxRows)
-                linear(head, xn + std::size_t(r) * H, lg + std::size_t(r) * V, std::min(kMaxRows, m - r), stream, wide, iu4);
+            if (!wide_diagnostic || opt.wide_exact) {
+                linear(head, xn, lg, m, stream, wide, iu4);
+            } else {
+                for (unsigned r = 0; r < m; r += kMaxRows)
+                    linear(head, xn + std::size_t(r) * H, lg + std::size_t(r) * V, std::min(kMaxRows, m - r), stream, wide, iu4);
+            }
             if (wide_diagnostic) STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<1, 1024, 0, stream>>>(lg + std::size_t(m - 1U) * V, V, output, status));
             else STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<m, 1024, 0, stream>>>(lg, V, output, status));
         }
