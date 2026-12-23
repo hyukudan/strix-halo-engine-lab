@@ -711,7 +711,7 @@ template <class Site, unsigned Outs, unsigned Sub>
 __global__ __launch_bounds__(kThreads) void project_wide_rows_kernel(Site site) {
     using Input = typename Site::Input;
     constexpr unsigned Rows = Site::rows, Batches = Rows / Sub, Pairs = Outs * Sub, N = pow2u(Pairs) * 8U;
-    constexpr unsigned Depth = wide_prefetch_of<Site>();
+    constexpr unsigned Depth = Outs >= 4U ? 1U : wide_prefetch_of<Site>();
     static_assert(Rows > 8U && Rows % Sub == 0U && Pairs <= 32U);
     const unsigned lane = threadIdx.x & 31U, wave = threadIdx.x / 32U;
     const std::uint32_t width = site.width, groups = (site.outputs + Outs - 1U) / Outs;
@@ -736,21 +736,45 @@ __global__ __launch_bounds__(kThreads) void project_wide_rows_kernel(Site site) 
         const auto current = next[0];
 #pragma unroll
         for (unsigned d = 1; d < Depth; ++d) next[d - 1U] = next[d];
-        if (base + 256U * Depth < width) next[Depth - 1U].load(w, base + 256U * Depth);
-        float coefficient[Outs][8];
+        if constexpr (Outs < 8U) {
+            if (base + 256U * Depth < width) next[Depth - 1U].load(w, base + 256U * Depth);
+        }
+        if constexpr (Sub <= 2U) {
+            float x[Sub][8];
 #pragma unroll
-        for (unsigned o = 0; o < Outs; ++o)
+            for (unsigned r = 0; r < Sub; ++r) raw[r].unpack(x[r]);
 #pragma unroll
-            for (unsigned l = 0; l < 8U; ++l)
-                coefficient[o][l] = Site::coefficient(current.scale[o], static_cast<std::int8_t>(current.codes[o] >> (8U * l)));
+            for (unsigned o = 0; o < Outs; ++o) {
+                float coef[8];
 #pragma unroll
-        for (unsigned r = 0; r < Sub; ++r) {
-            float x[8];
-            raw[r].unpack(x);
+                for (unsigned l = 0; l < 8U; ++l)
+                    coef[l] = Site::coefficient(current.scale[o], static_cast<std::int8_t>(current.codes[o] >> (8U * l)));
+#pragma unroll
+                for (unsigned r = 0; r < Sub; ++r)
+#pragma unroll
+                    for (unsigned l = 0; l < 8U; ++l) Site::fma(v[(o * Sub + r) * 8U + l], coef[l], x[r][l]);
+                __builtin_amdgcn_sched_barrier(0);
+            }
+        } else {
+            float coefficient[Outs][8];
 #pragma unroll
             for (unsigned o = 0; o < Outs; ++o)
 #pragma unroll
-                for (unsigned l = 0; l < 8U; ++l) Site::fma(v[(o * Sub + r) * 8U + l], coefficient[o][l], x[l]);
+                for (unsigned l = 0; l < 8U; ++l)
+                    coefficient[o][l] = Site::coefficient(current.scale[o], static_cast<std::int8_t>(current.codes[o] >> (8U * l)));
+#pragma unroll
+            for (unsigned r = 0; r < Sub; ++r) {
+                float x[8];
+                raw[r].unpack(x);
+#pragma unroll
+                for (unsigned o = 0; o < Outs; ++o)
+#pragma unroll
+                    for (unsigned l = 0; l < 8U; ++l) Site::fma(v[(o * Sub + r) * 8U + l], coefficient[o][l], x[l]);
+                __builtin_amdgcn_sched_barrier(0);
+            }
+        }
+        if constexpr (Outs >= 8U) {
+            if (base + 256U * Depth < width) next[Depth - 1U].load(w, base + 256U * Depth);
         }
     }
     reduce_wide<Site, N, 8U>(v, lane);
@@ -781,7 +805,7 @@ template <class Site, unsigned Outs, unsigned Sub>
 __global__ __launch_bounds__(kThreads) void project_wide_rows_staged_kernel(Site site) {
     using Input = typename Site::Input;
     constexpr unsigned Rows = Site::rows, Batches = Rows / Sub, Pairs = Outs * Sub, N = pow2u(Pairs) * 8U;
-    constexpr unsigned Depth = wide_prefetch_of<Site>(), Vectors = stage_vectors<Input, Sub>(), RowVectors = Vectors / Sub;
+    constexpr unsigned Depth = (Outs >= 4U || Sub >= 8U) ? 1U : wide_prefetch_of<Site>(), Vectors = stage_vectors<Input, Sub>(), RowVectors = Vectors / Sub;
     constexpr unsigned PerThread = (Vectors + kThreads - 1U) / kThreads;
     static_assert(Rows > 8U && Rows % Sub == 0U && Pairs <= 32U && kThreads % RowVectors == 0U);
     // Staged as FP32 (BF16 rows widened once per block, the exact bit shift of load8).
@@ -843,21 +867,44 @@ __global__ __launch_bounds__(kThreads) void project_wide_rows_staged_kernel(Site
         for (unsigned d = 1; d < Depth; ++d) next[d - 1U] = next[d];
         if (base + 256U * Depth < width) next[Depth - 1U].load(w, base + 256U * Depth);
         if (!decltype(tail)::value || base < width) {
-            float coefficient[Outs][8];
-#pragma unroll
-            for (unsigned o = 0; o < Outs; ++o)
-#pragma unroll
-                for (unsigned l = 0; l < 8U; ++l)
-                    coefficient[o][l] = Site::coefficient(current.scale[o], static_cast<std::int8_t>(current.codes[o] >> (8U * l)));
             const float4* chunk = stage[k & 1U];
+            if constexpr (Sub <= 2U) {
+                float x[Sub][8];
 #pragma unroll
-            for (unsigned r = 0; r < Sub; ++r) {
-                const float4 lo = chunk[r * 64U + 2U * lane], hi = chunk[r * 64U + 2U * lane + 1U];
-                const float x[8]{lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+                for (unsigned r = 0; r < Sub; ++r) {
+                    const float4 lo = chunk[r * 64U + 2U * lane], hi = chunk[r * 64U + 2U * lane + 1U];
+                    x[r][0] = lo.x; x[r][1] = lo.y; x[r][2] = lo.z; x[r][3] = lo.w;
+                    x[r][4] = hi.x; x[r][5] = hi.y; x[r][6] = hi.z; x[r][7] = hi.w;
+                }
+#pragma unroll
+                for (unsigned o = 0; o < Outs; ++o) {
+                    float coef[8];
+#pragma unroll
+                    for (unsigned l = 0; l < 8U; ++l)
+                        coef[l] = Site::coefficient(current.scale[o], static_cast<std::int8_t>(current.codes[o] >> (8U * l)));
+#pragma unroll
+                    for (unsigned r = 0; r < Sub; ++r)
+#pragma unroll
+                        for (unsigned l = 0; l < 8U; ++l) Site::fma(v[(o * Sub + r) * 8U + l], coef[l], x[r][l]);
+                    __builtin_amdgcn_sched_barrier(0);
+                }
+            } else {
+                float coefficient[Outs][8];
 #pragma unroll
                 for (unsigned o = 0; o < Outs; ++o)
 #pragma unroll
-                    for (unsigned l = 0; l < 8U; ++l) Site::fma(v[(o * Sub + r) * 8U + l], coefficient[o][l], x[l]);
+                    for (unsigned l = 0; l < 8U; ++l)
+                        coefficient[o][l] = Site::coefficient(current.scale[o], static_cast<std::int8_t>(current.codes[o] >> (8U * l)));
+#pragma unroll
+                for (unsigned r = 0; r < Sub; ++r) {
+                    const float4 lo = chunk[r * 64U + 2U * lane], hi = chunk[r * 64U + 2U * lane + 1U];
+                    const float x[8]{lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+#pragma unroll
+                    for (unsigned o = 0; o < Outs; ++o)
+#pragma unroll
+                        for (unsigned l = 0; l < 8U; ++l) Site::fma(v[(o * Sub + r) * 8U + l], coefficient[o][l], x[l]);
+                    __builtin_amdgcn_sched_barrier(0);
+                }
             }
         }
         if (k + 1U < chunks) commit(k + 1U);
