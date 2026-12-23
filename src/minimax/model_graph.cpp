@@ -1,4 +1,5 @@
 #include "model_graph.hpp"
+#include "strix/env_flags.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -222,7 +223,7 @@ mg::ExecutionPlan common_decode_plan(const Description& d, const mg::ModelGraph&
 }
 
 bool requested(const char* environment) {
-    const char* value = std::getenv(environment);
+    const char* value = ::strix::envcfg::lookup_unrecorded(environment);
     return value != nullptr && std::string_view(value) == "1";
 }
 bool inspect_or_check(const std::string& directory, std::uint32_t rank, Attachments attachments,
@@ -231,7 +232,7 @@ bool inspect_or_check(const std::string& directory, std::uint32_t rank, Attachme
     const auto d = description::load((std::filesystem::path(directory) / "minimax-m3.1-flash.toml").string());
     const auto g = build_model_graph(d, attachments);
     assert_matches(d, g, attachments);
-    const auto p = common_decode_plan(d, g, rank, [](const char* key) { return std::getenv(key); }, attachments);
+    const auto p = common_decode_plan(d, g, rank, [](const char* key) { return ::strix::envcfg::lookup_unrecorded(key); }, attachments);
     if (print_graph) std::fputs(mg::dump(g).c_str(), stdout);
     if (print_plan) std::fputs(mg::dump(p).c_str(), stdout);
     return print_graph || print_plan;

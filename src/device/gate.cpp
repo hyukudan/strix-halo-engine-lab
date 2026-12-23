@@ -1,6 +1,7 @@
 #include "strix/device/gate.hpp"
 #include "strix/device/process_budget.hpp"
 #include "strix/device/profiles.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/hip/arch.hpp"
 #include "strix/r1_rows_tiles.hpp"
 
@@ -15,7 +16,7 @@
 namespace strix::device {
 namespace {
 std::string env(const char* name) {
-    const char* value = std::getenv(name);
+    const char* value = ::strix::envcfg::lookup_unrecorded(name);
     return value ? std::string(value) : std::string();
 }
 

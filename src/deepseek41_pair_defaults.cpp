@@ -951,7 +951,7 @@ Effective::Effective(App app, int& argc, char**& argv, const Build& build) {
     };
     probe.gguf_source_revision = [](const std::string& p) { return read_gguf_source_revision(p); };
     probe.trellis_source_revision = [](const std::string& d) { return read_trellis_dir_source_revision(d); };
-    auto r = resolve(app, in, [](const char* n) { return static_cast<const char*>(std::getenv(n)); }, probe, build, kv_request,
+    auto r = resolve(app, in, [](const char* n) { return ::strix::envcfg::lookup_unrecorded(n); }, probe, build, kv_request,
                      app == App::serve ? std::optional<strix::profile::Name>(kImplicitServeProfile) : std::nullopt);
     kvp::emit_receipt(r.kv);
     if (!r.print_only && r.profile) r.profile->weights.require_honoured();
