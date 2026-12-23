@@ -425,6 +425,11 @@ int run(int argc, char** argv) {
     if (opts.profile == "exact" && runner.split_kv_enabled) {
         throw std::invalid_argument("STRIX_NANO_SPLIT_KV=1 is disallowed under --profile exact");
     }
+    if (gn::dense_iu4a4_enabled()) {
+        throw std::invalid_argument(
+            "STRIX_NANO_DENSE_IU4A4 is not supported by hip_nemochonk_nano_serve "
+            "(HTTP worker does not call build_all_a4w4_dense); unset it or set STRIX_NANO_DENSE_IU4A4=0");
+    }
 
     const bool force_indexer = (strix::envcfg::lookup_unrecorded("STRIX_NANO_INDEXER_FORCE") != nullptr);
     runner.skip_indexer = !force_indexer && (opts.ctx <= set.cfg.idx_top_k);

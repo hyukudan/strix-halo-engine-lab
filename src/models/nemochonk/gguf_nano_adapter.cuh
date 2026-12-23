@@ -9938,6 +9938,27 @@ using Ep2Factory = std::function<Ep2Hooks(unsigned rank, unsigned world, const s
                                           unsigned timeout_s, std::size_t width)>;
 #endif
 
+inline bool dense_iu4a4_enabled() {
+    static const bool enabled = []() -> bool {
+        const char *raw = strix::envcfg::text("STRIX_NANO_DENSE_IU4A4");
+        if (raw == nullptr || raw[0] == '\0') {
+            strix::envcfg::record("STRIX_NANO_DENSE_IU4A4", raw, "0");
+            return false;
+        }
+        bool on = false;
+        if (std::strcmp(raw, "1") == 0 || std::strcmp(raw, "true") == 0 || std::strcmp(raw, "on") == 0) {
+            on = true;
+        } else if (std::strcmp(raw, "0") == 0 || std::strcmp(raw, "false") == 0 || std::strcmp(raw, "off") == 0) {
+            on = false;
+        } else {
+            throw std::invalid_argument(std::string("STRIX_NANO_DENSE_IU4A4=") + raw + ": expected 0|1|false|true|off|on");
+        }
+        strix::envcfg::record("STRIX_NANO_DENSE_IU4A4", raw, on ? "1" : "0");
+        return on;
+    }();
+    return enabled;
+}
+
 // ---------------------------------------------------------------------------
 // Unified Resident Nano Runner (Blackwell BF16 TC MoE + reg GDP + MTP Graphs)
 // ---------------------------------------------------------------------------
@@ -10869,7 +10890,7 @@ struct NanoRunner {
         ) {
 #ifdef __HIPCC__
             static const bool force_dense_bf16 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_BF16") != nullptr);
-            static const bool use_dense_a4w4 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_IU4A4") != nullptr);
+            static const bool use_dense_a4w4 = dense_iu4a4_enabled();
             if (use_dense_a4w4 && T >= 16U) {
                 auto it_a4 = st.a4_map.find(name);
                 if (it_a4 != st.a4_map.end()) {
@@ -11613,7 +11634,7 @@ struct NanoRunner {
         } else {
 #ifdef __HIPCC__
             static const bool force_dense_bf16 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_BF16") != nullptr);
-            static const bool use_dense_a4w4 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_IU4A4") != nullptr);
+            static const bool use_dense_a4w4 = dense_iu4a4_enabled();
             const bool hip_fused_gdp6 = (!multislot && !force_dense_bf16 && !use_dense_a4w4 && gdp_iu4 && T >= 16U && (GH == 24U || GH == 12U) && (cfg.hidden % 128U) == 0U);
             if (hip_fused_gdp6) {
                 const size_t n = size_t(T) * cfg.hidden;
@@ -11646,7 +11667,7 @@ struct NanoRunner {
             if (T > 8) {
 #ifdef __HIPCC__
                 const size_t n = size_t(T) * cfg.hidden;
-                static const bool use_dense_a4w4 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_IU4A4") != nullptr);
+                static const bool use_dense_a4w4 = dense_iu4a4_enabled();
                 if (!use_dense_a4w4) {
                     if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < n)
                         pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(n);
@@ -12042,7 +12063,7 @@ struct NanoRunner {
             if (T > 8) {
 #ifdef __HIPCC__
                 const size_t n = size_t(T) * cfg.hidden;
-                static const bool use_dense_a4w4 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_IU4A4") != nullptr);
+                static const bool use_dense_a4w4 = dense_iu4a4_enabled();
                 if (!use_dense_a4w4) {
                     if (!pf.hip_x16_tmp || pf.hip_x16_tmp->n < n)
                         pf.hip_x16_tmp = std::make_unique<gpu::Buffer<_Float16>>(n);
@@ -12062,12 +12083,13 @@ struct NanoRunner {
                     f32_to_bf16_kernel<<<unsigned(std::min<size_t>((n + 255) / 256, 65535)), 256, 0, stream>>>(
                         pf.x->p, pf.x_bf16->p, n);
                 }
+                x_cast = !use_dense_a4w4;
 #else
                 const size_t n_b = size_t(T) * cfg.hidden;
                 f32_to_bf16_kernel<<<unsigned(std::min<size_t>((n_b + 255) / 256, 65535)), 256, 0, stream>>>(
                     pf.x->p, pf.x_bf16->p, n_b);
-#endif
                 x_cast = true;
+#endif
             }
 #endif
             launch_matmat(p + "attn_q.weight", pf.x->p, pf.attn_q->p, T, cfg.hidden, AH * cfg.head_dim, -1.f, x_cast);
@@ -12234,7 +12256,7 @@ struct NanoRunner {
         }
 #ifdef __HIPCC__
         static const bool force_dense_bf16 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_BF16") != nullptr);
-        static const bool use_dense_a4w4 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_IU4A4") != nullptr);
+        static const bool use_dense_a4w4 = dense_iu4a4_enabled();
         const auto &up_t = store.req(p + "ffn_up.weight");
         const auto &dn_t = store.req(p + "ffn_down.weight");
         const unsigned DINTER = local_dinter;
@@ -12524,7 +12546,7 @@ struct NanoRunner {
 #if defined(__HIPCC__) && defined(STRIX_ROW_EP2)
         auto run_shexp_local = [&]() {
             static const bool force_dense_bf16 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_BF16") != nullptr);
-            static const bool use_dense_a4w4 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_IU4A4") != nullptr);
+            static const bool use_dense_a4w4 = dense_iu4a4_enabled();
             const auto &su_t = store.req(p + "ffn_up_shexp.weight");
             const auto &sd_t = store.req(p + "ffn_down_shexp.weight");
             const unsigned SINTER = local_shexp_inter;
@@ -13107,7 +13129,7 @@ struct NanoRunner {
         if (!shexp_done_pre_ep) {
 #ifdef __HIPCC__
         static const bool force_dense_bf16 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_BF16") != nullptr);
-        static const bool use_dense_a4w4 = (strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_IU4A4") != nullptr);
+        static const bool use_dense_a4w4 = dense_iu4a4_enabled();
         const auto &su_t = store.req(p + "ffn_up_shexp.weight");
         const auto &sd_t = store.req(p + "ffn_down_shexp.weight");
         const unsigned SINTER = local_shexp_inter;
@@ -14602,6 +14624,9 @@ inline int run_main(int argc, char **argv) {
         if (profile == "exact" && runner.split_kv_enabled) {
             throw std::invalid_argument("STRIX_NANO_SPLIT_KV=1 is disallowed under --profile exact (changes FP reduction order)");
         }
+        if (dense_iu4a4_enabled() && dense_fmt != DenseFmt::IU4) {
+            std::cerr << "WARNING: STRIX_NANO_DENSE_IU4A4 is enabled but --dense-fmt is not iu4; A4W4 dense tables will not be built\n";
+        }
 #ifdef __HIPCC__
         const bool hc_f16_out = NanoRunner::hc_f16_out_enabled();
 #else
@@ -14676,7 +14701,7 @@ inline int run_main(int argc, char **argv) {
     }
     if (dense_fmt != DenseFmt::BF16) {
         runner.store.quantize_all_dense(dense_fmt, runner.stream, "Main");
-        if (strix::envcfg::lookup_unrecorded("STRIX_NANO_DENSE_IU4A4") && dense_fmt == DenseFmt::IU4) {
+        if (dense_iu4a4_enabled() && dense_fmt == DenseFmt::IU4) {
             runner.store.build_all_a4w4_dense(runner.stream, "Main");
         }
     }
