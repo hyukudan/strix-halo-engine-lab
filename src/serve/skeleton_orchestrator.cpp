@@ -253,10 +253,12 @@ bool is_markdown_file(std::string_view path) {
 }
 
 // Prepares a CODE branch body emitted after a seeded opening fence ("```\n"):
-// - strips any reasoning prefix ending in </think> or </thinking> (and optional opening ```lang line)
-// - for non-markdown files, cuts at the first line starting with ``` (dropping closing fence + trailing prose)
+// - strips any reasoning prefix ending in reasoning_end, </think>, or </thinking>
+// - drops any redundant opening fence (```lang or leading ``` with a matching close) and any
+//   prose preamble that precedes an opening ```lang fence
+// - for non-markdown files, cuts at the closing ``` fence line (dropping closing fence + trailing prose)
 // Never prepends "```\n" so valid bodies without a closing fence or truncated partial code are preserved.
-std::string prepare_seeded_code_body(std::string_view raw, bool is_markdown) {
+std::string prepare_seeded_code_body(std::string_view raw, bool is_markdown, std::string_view reasoning_end = {}) {
     std::string norm;
     norm.reserve(raw.size());
     for (std::size_t i = 0; i < raw.size(); ++i) {
@@ -269,12 +271,16 @@ std::string prepare_seeded_code_body(std::string_view raw, bool is_markdown) {
     }
     std::string_view sv = norm;
     std::size_t best_end = std::string_view::npos;
-    for (const std::string_view close_tag : {"</think>", "</thinking>"}) {
+    const auto check_close = [&](std::string_view close_tag) {
+        if (close_tag.empty()) return;
         if (const auto pos = sv.rfind(close_tag); pos != std::string_view::npos) {
             const std::size_t end = pos + close_tag.size();
             if (best_end == std::string_view::npos || end > best_end) best_end = end;
         }
-    }
+    };
+    check_close("</think>");
+    check_close("</thinking>");
+    check_close(reasoning_end);
     if (best_end != std::string_view::npos) {
         sv.remove_prefix(best_end);
         while (!sv.empty()) {
@@ -290,20 +296,94 @@ std::string prepare_seeded_code_body(std::string_view raw, bool is_markdown) {
         }
     }
     if (!is_markdown) {
+        const auto has_later_fence = [](std::string_view rest) {
+            std::size_t p = 0;
+            while (p < rest.size()) {
+                const auto nl = rest.find('\n', p);
+                const auto line = (nl == std::string_view::npos) ? rest.substr(p) : rest.substr(p, nl - p);
+                const auto nh = line.find_first_not_of(" \t");
+                if (nh != std::string_view::npos && line.substr(nh).starts_with("```")) return true;
+                if (nl == std::string_view::npos) break;
+                p = nl + 1;
+            }
+            return false;
+        };
         std::size_t start = 0;
+        bool saw_non_blank = false;
+        bool stripped_inner_open = false;
         while (start < sv.size()) {
             const auto nl = sv.find('\n', start);
             const auto line = (nl == std::string_view::npos) ? sv.substr(start) : sv.substr(start, nl - start);
             const auto first_non_hws = line.find_first_not_of(" \t");
             if (first_non_hws != std::string_view::npos && line.substr(first_non_hws).starts_with("```")) {
+                auto after = line.substr(first_non_hws);
+                while (!after.empty() && after.front() == '`') after.remove_prefix(1);
+                const bool has_lang = after.find_first_not_of(" \t") != std::string_view::npos;
+                const std::string_view rest = (nl == std::string_view::npos) ? std::string_view{} : sv.substr(nl + 1);
+                if (!stripped_inner_open && (has_lang || (!saw_non_blank && has_later_fence(rest)))) {
+                    // Opening fence (with language tag or leading redundant fence): drop preamble/fence line.
+                    sv = rest;
+                    start = 0;
+                    saw_non_blank = false;
+                    stripped_inner_open = true;
+                    continue;
+                }
                 sv = (start > 0 && sv[start - 1] == '\n') ? sv.substr(0, start - 1) : sv.substr(0, start);
                 break;
             }
+            if (first_non_hws != std::string_view::npos) saw_non_blank = true;
             if (nl == std::string_view::npos) break;
             start = nl + 1;
         }
     }
     return std::string(sv);
+}
+
+// Decodes a CODE branch buffer while keeping control/special reasoning tokens visible so
+// skip_control=true cannot silently erase </think> or <think> and leak thinking prose.
+std::string decode_seeded_code_body(const ApiTokenizer& tokenizer,
+                                    std::span<const std::uint32_t> tokens,
+                                    std::string_view reasoning_end,
+                                    bool is_markdown,
+                                    bool& has_unclosed_think) {
+    has_unclosed_think = false;
+    std::size_t after_close_tok = 0;
+    const auto check_close_tok = [&](std::string_view tag) {
+        if (tag.empty()) return;
+        const auto id = tokenizer.find(tag);
+        if (id >= tokenizer.vocab_size() || tokenizer.token_bytes(id) != tag) return;
+        for (std::size_t i = tokens.size(); i > after_close_tok; --i) {
+            if (tokens[i - 1] == id) {
+                after_close_tok = i;
+                break;
+            }
+        }
+    };
+    check_close_tok("</think>");
+    check_close_tok("</thinking>");
+    check_close_tok(reasoning_end);
+    if (after_close_tok > 0) tokens = tokens.subspan(after_close_tok);
+
+    const std::string raw_ctrl = tokenizer.decode(tokens, false);
+    std::string_view ctrl_tail = raw_ctrl;
+    std::size_t text_close_end = std::string_view::npos;
+    const auto check_text_close = [&](std::string_view tag) {
+        if (tag.empty()) return;
+        if (const auto pos = ctrl_tail.rfind(tag); pos != std::string_view::npos) {
+            const std::size_t end = pos + tag.size();
+            if (text_close_end == std::string_view::npos || end > text_close_end) text_close_end = end;
+        }
+    };
+    check_text_close("</think>");
+    check_text_close("</thinking>");
+    check_text_close(reasoning_end);
+    if (text_close_end != std::string_view::npos) ctrl_tail.remove_prefix(text_close_end);
+    has_unclosed_think =
+        ctrl_tail.find("<think>") != std::string_view::npos ||
+        ctrl_tail.find("<thinking>") != std::string_view::npos;
+
+    const std::string clean_raw = tokenizer.decode(tokens, true);
+    return prepare_seeded_code_body(clean_raw, is_markdown, reasoning_end);
 }
 
 void log_planner_fallback(std::string_view reason, std::string_view request_id,
@@ -589,7 +669,8 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                         s += "Respect these decisions:\n";
                         for (const auto& dec : v2_plan.decisions) s += "- " + dec + "\n";
                     }
-                    s += "Output only the complete code for this unit, starting immediately with no preamble and no reasoning.\n```\n";
+                    s += "The plan is already final. Do not deliberate, re-plan, or explain. "
+                         "Output only the complete code for this unit, starting immediately with no preamble and no reasoning.\n";
                     suffix_texts.push_back(std::move(s));
                 } else {
                     titles.push_back(u.opening);
@@ -709,12 +790,36 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
         plan.prefix = reference(prefix);
         const auto count = static_cast<std::uint32_t>(titles.size());
         plan.policy = {budget, count};
+        const auto close_reason_id = [&]() -> std::uint32_t {
+            if (!is_contract || reasoning_end.empty()) return std::numeric_limits<std::uint32_t>::max();
+            const auto id = tokenizer.find(reasoning_end);
+            return (id < tokenizer.vocab_size() && tokenizer.token_bytes(id) == reasoning_end)
+                ? id
+                : std::numeric_limits<std::uint32_t>::max();
+        }();
+        const Ids fence_after_close = (is_contract && close_reason_id < tokenizer.vocab_size())
+            ? tokenizer.encode("\n```\n", false)
+            : Ids{};
+        const Ids fence_plain = is_contract ? tokenizer.encode("```\n", false) : Ids{};
         for (std::uint32_t i = 0; i < count; ++i) {
             auto id = std::to_string(i + 1);
             auto suffix = tokenizer.encode(suffix_texts[i], false);
-            const auto limit = unit_budgets[i];
+            if (is_contract) {
+                if (close_reason_id < tokenizer.vocab_size()) {
+                    suffix.push_back(close_reason_id);
+                    suffix.insert(suffix.end(), fence_after_close.begin(), fence_after_close.end());
+                } else {
+                    suffix.insert(suffix.end(), fence_plain.begin(), fence_plain.end());
+                }
+            }
+            std::uint32_t limit = unit_budgets[i];
             if (suffix.empty() || prefix.size() + suffix.size() + limit > context)
                 return single(request, nullptr, "section_context");
+            if (is_contract) {
+                const std::uint64_t avail = context - prefix.size() - suffix.size();
+                const std::uint64_t boosted = static_cast<std::uint64_t>(limit) * 2U;
+                limit = static_cast<std::uint32_t>(std::min<std::uint64_t>({boosted, budget, avail}));
+            }
             plan.points.push_back({id, {titles[i], 1, limit, {}}, reference(suffix)});
             plan.merge.point_order.push_back(id);
         }
@@ -728,7 +833,10 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
             const auto suffix = point.suffix.tokens();
             child.prompt.insert(child.prompt.end(), suffix.begin(), suffix.end());
             child.max_tokens = point.contract.max_tokens;
-            if (child.sampling.history) {
+            if (is_contract) {
+                // CODE workers generate raw code inside a seeded fence with no thinking phase.
+                child.sampling.history.reset();
+            } else if (child.sampling.history) {
                 child.sampling.history = child.sampling.history->fresh(child.max_tokens);
                 // The shared prefix already ends reasoning. Sections generate answer text.
                 if (!thought.empty()) child.sampling.history->commit(thought.back());
@@ -865,18 +973,17 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                     }
                     if (done) {
                         const auto child = ticket->stats();
-                        const auto raw_body = tokenizer.decode(unit_token_buffers[i], true);
                         const bool is_md = i < unit_files.size() && is_markdown_file(unit_files[i]);
-                        const std::string prepared = prepare_seeded_code_body(raw_body, is_md);
+                        bool has_unclosed_think = false;
+                        const std::string prepared = decode_seeded_code_body(
+                            tokenizer, unit_token_buffers[i], reasoning_end, is_md, has_unclosed_think);
                         std::string invalid_reason;
                         const bool trivial_stub =
                             branch_tokens[i] < 8 &&
                             prepared.find_first_of("{}();=<>[]:") == std::string::npos;
                         const bool structurally_valid =
-                            !prepared.empty() && !trivial_stub && validate_code_unit(prepared, invalid_reason);
-                        const bool has_unclosed_think =
-                            prepared.find("<think>") != std::string::npos ||
-                            prepared.find("<thinking>") != std::string::npos;
+                            !has_unclosed_think && !prepared.empty() && !trivial_stub &&
+                            validate_code_unit(prepared, invalid_reason);
                         const bool keep_partial =
                             child.finish == "length" && !prepared.empty() && !has_unclosed_think &&
                             prepared.find("@@FILE") == std::string::npos &&
@@ -885,7 +992,7 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
                         if (!valid && !retried[i]) {
                             const auto elapsed_ms = std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - branch_start[i]).count();
-                            if (retry_branch(i, true, raw_body.empty() ? "empty" : "invalid_code_unit",
+                            if (retry_branch(i, true, unit_token_buffers[i].empty() ? "empty" : "invalid_code_unit",
                                              false, elapsed_ms, child.finish)) {
                                 unit_token_buffers[i].clear();
                                 branch_tokens[i] = 0;
@@ -944,8 +1051,9 @@ void SkeletonOrchestrator::run(const GenerationJob& request, GenerationTicket& p
             for (std::size_t i = 0; i < count; ++i) {
                 if (!unit_invalid[i]) {
                     const bool is_md = i < unit_files.size() && is_markdown_file(unit_files[i]);
-                    unit_bodies[i] = strip_code_fence(
-                        prepare_seeded_code_body(tokenizer.decode(unit_token_buffers[i], true), is_md));
+                    bool ignored_unclosed = false;
+                    unit_bodies[i] = strip_code_fence(decode_seeded_code_body(
+                        tokenizer, unit_token_buffers[i], reasoning_end, is_md, ignored_unclosed));
                 }
             }
             const std::string stitched = stitch_contract_plan(v2_plan, unit_bodies);
