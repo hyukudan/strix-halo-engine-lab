@@ -8,7 +8,7 @@
 //   fn               F16 or F32 mix weights;
 //   store            FP32 or the bfloat16 rounding of every collapse / expand output;
 //   post_magnitude, post_eps   compile-time constants of the post coefficient (post_eps 0: no add, as DS41);
-//   norm_eps_outside_sqrt      the RMS eps after the root (mix_rms_inverse), compile-time (false: DS41 / Hy4).
+// The mix launch selects the RMS epsilon position independently of the structural Spec.
 // hidden, the Sinkhorn iterations, the pre/comb eps (hc_eps) and the RMS eps (norm_eps) are runtime arguments, so
 // Spec::hidden / sinkhorn_iters / pre_eps / comb_eps / norm_eps are not read here.
 //
@@ -46,6 +46,7 @@ namespace strix::core::hc {
 
 using strix::hc::Comb;
 using strix::hc::FnType;
+using strix::hc::MixEpsilon;
 using strix::hc::Spec;
 using strix::hc::Store;
 
@@ -434,7 +435,7 @@ __device__ __forceinline__ void mix_partial_block(const float* __restrict__ stre
 // One wave per row: the ascending chunk sums (lane t <= mix_rows holds dot t), the RMS factor, the split and, for
 // Comb::sinkhorn, the Sinkhorn on the lanes: lane t (and t + 16) holds comb entry (j, k) = (t / 4, t % 4); every row or
 // column sum is gathered from its four lanes and added in ascending order from 0, as on the host.
-template <Spec S, class M>
+template <Spec S, MixEpsilon Epsilon = MixEpsilon::inside_sqrt, class M>
 __device__ __forceinline__ void mix_final_wave(const float* __restrict__ partial, const float* __restrict__ base,
                                                const float* __restrict__ scale, unsigned n, unsigned chunks, unsigned iters,
                                                float hc_eps, float norm_eps, M* __restrict__ out, unsigned r) {
@@ -447,8 +448,12 @@ __device__ __forceinline__ void mix_final_wave(const float* __restrict__ partial
         for (unsigned c = 0; c < chunks; ++c) d = d + p[c];
     }
     constexpr unsigned h = S.streams;
-    const float rr = ::strix::hc::mix_rms_inverse(__shfl(d, static_cast<int>(mix_rows<S>), wave) / static_cast<float>(n),
-                                                  norm_eps, S.norm_eps_outside_sqrt);
+    const float mean_square = __shfl(d, static_cast<int>(mix_rows<S>), wave) / static_cast<float>(n);
+    float rr;
+    if constexpr (Epsilon == MixEpsilon::inside_sqrt)
+        rr = ::strix::numeric::declared_rsqrt(mean_square + norm_eps);
+    else
+        rr = ::strix::hc::mix_rms_inverse(mean_square, norm_eps, Epsilon);
     M& o = out[r];
     if constexpr (S.post_rows() == 0U) {
         if (t < h) o.pre[t] = ::strix::numeric::declared_sigmoid((d * rr) * scale[0] + base[t]) + hc_eps;
@@ -487,11 +492,11 @@ __global__ __launch_bounds__(32 * mix_waves<S>) void mix_partial_kernel(const fl
                                                                         unsigned rows, unsigned chunks, float* __restrict__ partial) {
     mix_partial_block<S>(stream, fn, partial, hidden, rows, chunks, blockIdx.x, blockIdx.y * mix_tile);
 }
-template <Spec S, class M>
+template <Spec S, MixEpsilon Epsilon, class M>
 __global__ __launch_bounds__(32) void mix_final_kernel(const float* __restrict__ partial, const float* __restrict__ base,
                                                        const float* __restrict__ scale, unsigned n, unsigned chunks, unsigned iters,
                                                        float hc_eps, float norm_eps, M* __restrict__ out) {
-    mix_final_wave<S>(partial, base, scale, n, chunks, iters, hc_eps, norm_eps, out, blockIdx.x);
+    mix_final_wave<S, Epsilon>(partial, base, scale, n, chunks, iters, hc_eps, norm_eps, out, blockIdx.x);
 }
 // out[r][i] = store(0 + pre[0] * x[0][i] + ... ascending); null mixes: pre = (1, 0, ..., 0) (a first layer's copy 0).
 template <Spec S, class M>
@@ -638,13 +643,13 @@ inline unsigned blocks_for(unsigned long long total, unsigned threads) {
 }
 // Mixes of `rows` rows of streams [rows][N * hidden]: partial needs mix_partial_floats<S>(rows, hidden) floats.
 // iters is read only for Comb::sinkhorn. hidden * N must be a multiple of 32.
-template <Spec S, class M>
+template <Spec S, MixEpsilon Epsilon = MixEpsilon::inside_sqrt, class M>
 hipError_t enqueue_mixes(const float* stream, const FnElem<S>* fn, const float* base, const float* scale, unsigned rows,
                          unsigned hidden, unsigned iters, float hc_eps, float norm_eps, M* out, float* partial, hipStream_t s) {
     const unsigned n = hidden * S.streams, chunks = (n + chunk - 1U) / chunk;
     hipLaunchKernelGGL((mix_partial_kernel<S>), dim3(chunks, (rows + mix_tile - 1U) / mix_tile), dim3(wave * mix_waves<S>), 0, s,
                        stream, fn, hidden, rows, chunks, partial);
-    hipLaunchKernelGGL((mix_final_kernel<S, M>), dim3(rows), dim3(wave), 0, s, partial, base, scale, n, chunks, iters, hc_eps,
+    hipLaunchKernelGGL((mix_final_kernel<S, Epsilon, M>), dim3(rows), dim3(wave), 0, s, partial, base, scale, n, chunks, iters, hc_eps,
                        norm_eps, out);
     return hipGetLastError();
 }
